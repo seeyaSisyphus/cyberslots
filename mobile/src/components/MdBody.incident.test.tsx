@@ -25,6 +25,12 @@ import {
   MD_FENCE_INCIDENT_TEXT,
   mdIncidentShapeOf,
 } from '../../../src/shared/mdFenceIncident';
+import {
+  MD_FENCE_OUTER_INCIDENT_EXPECTED,
+  MD_FENCE_OUTER_INCIDENT_SHAPE,
+  MD_FENCE_OUTER_INCIDENT_SHAPE_SEQ,
+  MD_FENCE_OUTER_INCIDENT_TEXT,
+} from '../../../src/shared/mdFenceOuterIncident';
 
 type IOCallback = IntersectionObserverCallback;
 class MockIntersectionObserver {
@@ -132,6 +138,59 @@ describe('事故固件（手机端）：正文不得被误渲染成代码块', (
     }
     expect(shape).toEqual([...MD_FENCE_INCIDENT_SHAPE_SEQ]);
     // 形状里不得出现任何围栏字面量
+    expect(shape.join('\n')).not.toContain('```');
+  });
+});
+
+/**
+ * 形态 D 事故固件（手机端）—— 与桌面端共用同一输入与同一 mdast 形状快照。
+ *
+ * 输入 `@shared/mdFenceOuterIncident` 的逐字节原文（会话 af0ab84c…／消息 7de407fc-…）：
+ * 第 0 行错位外层围栏抢占内层闭栏 → 正文被吞。修复 = 只摘第 0 行。
+ */
+describe('形态 D 事故固件（手机端）：错位外层围栏修复', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+    useRemoteStore.setState({ settings: { codeCollapseThreshold: 20 } as unknown as PublicSettings });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it('h3 标题归位、有序列表归位、两个 ASCII 线框图成为 pre', async () => {
+    await renderMd(MD_FENCE_OUTER_INCIDENT_TEXT);
+
+    const h3s = [...host.querySelectorAll('h3')];
+    expect(h3s).toHaveLength(MD_FENCE_OUTER_INCIDENT_EXPECTED.headings);
+    expect(h3s.some((h) => h.textContent?.includes('问题根因剖析'))).toBe(true);
+
+    const listItems = host.querySelectorAll('ol > li, ul > li');
+    expect(listItems.length).toBeGreaterThanOrEqual(5);
+
+    const pres = [...host.querySelectorAll('pre')];
+    expect(pres).toHaveLength(MD_FENCE_OUTER_INCIDENT_EXPECTED.pres);
+    for (const p of pres) expect((p.textContent ?? '').length).toBeLessThan(500);
+
+    const outside = [...host.querySelectorAll('p, li, h3, h4')].map((el) => el.textContent ?? '').join('\n');
+    expect(outside).toContain('问题根因剖析');
+    expect(outside).toContain('亲密性原则');
+  });
+
+  it('mdast 形状快照：与桌面端断言**同一**快照（双端同源）', async () => {
+    await renderMd(MD_FENCE_OUTER_INCIDENT_TEXT);
+    const shape = mdIncidentShapeOf(host);
+
+    const counts = shape.reduce<Record<string, number>>((m, t) => ((m[t] = (m[t] ?? 0) + 1), m), {});
+    for (const [tag, n] of Object.entries(MD_FENCE_OUTER_INCIDENT_SHAPE)) {
+      expect(counts[tag], `结构节点 ${tag} 计数应与共享快照一致`).toBe(n);
+    }
+    expect(shape).toEqual([...MD_FENCE_OUTER_INCIDENT_SHAPE_SEQ]);
     expect(shape.join('\n')).not.toContain('```');
   });
 });

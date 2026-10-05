@@ -154,4 +154,25 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
 - **全量测试**：`mobile/src/pages/HomePage*.test.tsx` 全量 11 个测试文件、67 个测试全部绿灯通过；
 - **类型检查**：`npm run typecheck:mobile` 零错误通过。
 
+## 引擎短名 DSH 采用与附翼模式选择器色彩层级纠偏（2026-10-02，契约 325 / 契约 261）
+
+用户实拍截图反馈两处体验缺陷：1）“引擎是白色，模式是金色，看起来有点高亮效果，是不是有点反了？这块应该怎么设计？”；2）“DeepSeek harness 这个名字太长了，有些位置都有点摆不下，怎么设计呢？用缩写 dsh？”。
+
+### 1. 根因分析
+- **色彩层级倒错**：一级主维度（引擎网格）采用默认中性白底大滑块；二级次维度（模式附翼）此前误设 `variant="accent"` 柔金底色与金色文字，导致次级衍生选项比一级主入口更吸睛抢眼，视觉权重反客为主；
+- **名称过长撑爆折行**：`DeepSeek Harness` 达 16 字符（其他引擎仅 5~11 字符），在手机紧凑视口下占用大量横向空间，导致网格第二行过宽不对称。
+
+### 2. 落地设计与实现细节
+1. **模式附翼色彩层级纠偏**：
+   - 附翼内次级 `Segmented` 统一移除 `variant="accent"`，改回默认中性小滑块（`variant="default"`，`size="sm"`）；
+   - 左侧保留 12px 金色小鲸鱼图标与软墨色「模式」标签作为身份点睛，右侧滑块回归纯净白底深灰字，与主维度保持一致材质；
+   - 主次层级完全依靠 `size="md"` vs `size="sm"` 的尺寸与留白阶梯表达，安静协调。
+2. **空间敏感位精简短名 `DSH`（3字符）**：
+   - 在 `mobile/src/pages/HomePage.tsx` 的 `EnginePicker` 渲染中，通过 `@shared/types` 的 `engineLabel(id, { short: true })` 接入短名 `DSH`；
+   - 原 16 字符缩短为 3 字符，彻底消除第二行被撑爆和折行，网格排版工整舒展。
+
+### 3. 验证
+- **单元测试**：`mobile/src/pages/HomePage.dshMode.test.tsx` 4 项测试全部通过（断言 DSH 短名与附翼交互）；
+- **类型检查**：`npm run typecheck:mobile` 零错误通过。
+
 > [← 返回总览](../index.md)

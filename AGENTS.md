@@ -2,38 +2,372 @@
 
 CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端（codex / kimi / opencode / omp）。
 主进程 `src/main`，渲染层 `src/renderer/src`（React + Tailwind + zustand），共享类型 `src/shared`。
-`src/main/browser/` 是 browser use 工具服务层（受管 Chrome + playwright-core CDP + MCP server 喂给各引擎，`settings.browserUse` 全局开关默认关；工具含 navigate/click/type/scroll/eval + snapshot/find/fill_form，uid 回指，read/navigate/write 分级审批；token 工程：extract_content/get_console/get_network 超 60k 字符落盘 `userData/browser-payloads/<sessionId>/` 返路径+头部摘录、写动作后 ≤600ms DOM 静默 settle、snapshot 采集失败降级链=10s 超时→stale 缓存快照→结构态探针、find 输出带祖先路径行；内置浏览器面板不可见时静默改用 agent 后台 tab 运行，彻底废弃强弹面板 IPC 通道（不抢焦点不打扰用户），通过 CDP 注入 1280×800 虚拟桌面视口（DPR=1）保响应式与几何布局，无 rAF 环境自动 force 直投防挂死，后台运行明确降级截图并引导文本工具，观测旁路只复用已有后台页；数据访问审批（inspect 档）分级闸口：get_network(includeBody=true) 恒审批不吃 auto/yolo 全局免审批，但提供「本会话允许」（allow_session）按 inspect:get_network_body:host 单独精准归键授权，与网络摘要档及其他 inspect 互不连带；get_storage(values=true) 与密码/支付敏感输入作为安全底线保持 forcedApproval 逐次强制审批，绝不提供记忆）。`src/main/computer/` 是 computer use 工具服务层（C# UIA 侧车 `resources/computer-sidecar/DesktopSidecar.cs`（dist 打包期 `scripts/build-sidecar.mjs` 预编译随包分发——版本资源/asInvoker 清单/图标嵌入 + 全用户同哈希，降低杀软误报并支持厂商误报提交；运行时校验 `sidecar.dist.json` 源码 sha1，匹配直接拷贝、不匹配回退 csc.exe 运行时编译）+ SendInput 输入注入 + desktopCapturer 截屏，`settings.computerUse` 全局开关默认关，Windows-only；锁屏下 write 工具拒绝；screenshot 主屏取帧前先测锁屏直接硬拒（锁屏安全桌面必返空帧；窗口截图放行）、空帧 250ms 重试一次吸收驱动瞬态抖动；截图超 600k 预算先降 q60 再降 1024px 两档重编防白丢；侧车连续 3 次超时看门狗树杀自愈；推流日志节流（首条 warn + 恢复 info）；playbook 为 tree-first：写动作结果自带 screenDiff `[verify]` 像素 diff verdict，截图是按需兜底而非每步验证；前台坐标默认 screen 桌面物理像素（tree bbox 直接可用），用最近截图像素需显式 `space:"shot"`）。write 占用随回合结束释放（releaseOwnerForSession，SessionManager turn.ended 接线）；渲染层在占用期禁用图片灯箱点击放大作防自扰保护。（原 FocusGuard 主窗鼠标穿透机制已按用户决策整体移除，勿恢复。）敏感目录权限控制表：`settings.fsGuard` 规则 + `src/shared/fsGuard.ts` 纯函数匹配器，面板写文件（fsService.writeFileChecked）已接入闸口；工作区文件操作（fsService.copyEntry）遵循操作系统心智：复制冲突生成「name - 副本 (n).ext」自增防覆，移动（moveEntry）冲突阻断；删除（deleteEntry）与重命名（renameEntry）底层遇到 EBUSY/EPERM/EACCES 必须友好化为占用与权限提示；渲染层删除确认模态窗必须接入异步生命周期与 BrandSpinner 在途防重，删除失败弹窗不得自动关闭且就地展示错误卡片，严禁静默吞噬未捕获 Promise。新建条目（fsService.createEntry）严格受 assertInside 边界与 fsGuard 敏感闸口管控，flag:'wx' 独占创建同名防覆，目录不递归建树；文件树新建（FileTree）优先继承当前选区或所选节点父级路径，右键呼出菜单保持该行选中高亮。`src/main/notify/` 是系统通知层：`src/main/notify/ToastRegistrar.ts` 每次启动幂等注册带 AUMID 的开始菜单快捷方式（C# 侧车 `resources/notify-sidecar/ToastRegistrar.cs`，csc.exe 首发编译，同 computer-sidecar 模式）——早期 OS toast 方案遗留，当前通知走自绘悬浮窗不经 OS toast，该注册保留无害。`src/main/notify/NotificationCenter.ts` 是应用内通知中心单例（永不丢兜底通道）：taskComplete/question/error/goal/cron 事件无论如何都落库 `userData/notifications.json`（上限 200 条）+ 全量推送渲染层（`IPC.notificationCenterPush`），未读角标经铃铛查看（`src/renderer/src/components/NotificationCenterButton.tsx`）；失焦时弹自绘品牌悬浮窗（`NotifyPopupWindow` + `resources/notify-popup/`，非 OS toast；`focusedAtCreate` 控制——聚焦期由渲染层 `NotificationBanner.tsx` 浮出气泡）。悬浮窗整卡可点、悬停暂停自动消失（页面侧 4.5s、鼠标移出 1.5s 后关；主进程 30s 定时仅作页面卡死兜底）；点击经 `session:activate` 定位会话（主窗引用由 `initNotificationCenter(settings, () => mainWindow)` 注入，不靠 getAllWindows 顺序猜；渲染层 `activateSessionFromNotification` 关全部覆盖层与模态、`restoreRace:false` 不恢复停驻的赛马页、赛马角色会话快照缺失时兜底进会话本体）。侧栏定位信号 `chatStore.sidebarReveal`（`requestSidebarReveal` 触发，nonce 驱动）：退出搜索面板、展开目标所在顶层分组/嵌套分支祖先、「显示更多」分页放大、滚动到该行；sidechat 分支与赛马角色会话不入侧栏跳过，被筛选器滤掉的静默放弃。当前由通知定位与总控台打开对话（卡片点击/Enter/cron 最近会话钮）消费；`selectSession` 本体不内嵌，新导航入口需显式调用。统一出口 `src/main/notify.ts` 的 `notifyWithSession(opts)` 带 `kind`，先落库再判失焦弹悬浮窗；定时任务失败通知带执行会话 sessionId（还没建出会话就失败的除外）；定时任务直发新建会话必须复用 autoTitleFirstPrompt 自动生成标题，杜绝会话残留「新会话」默认哨兵标题。通知中心为唯一权威源（SSOT），源头消费即已读（进会话查看 markReadForSession、审批完成 markReadForRequest（requestId 精确消除）、归档/删除同步清理）；手机端系统通知栏（OS Web Push）与应用内权威状态自动对账销毁（pushDismiss.ts）。
-`src/main/extension/` 是统一扩展管理子系统（skill / MCP）：注册表存 settings.json（`settings.mcpServers / skills` + `mcpManager / skillManager` flag，SSOT；`src/shared/extensionRegistry.ts` 运行时校验，非法条目丢弃计数不阻塞启动）；MCP 按会话投影（`mcpProjection.ts`：codex `-c mcp_servers.*` 走 smol-toml 序列化、长度上限显式报错 / kimi ACP / claude 合并 JSON 临时文件，同名 server 加 `origin__` 命名空间前缀；永不改写引擎 live 配置，opencode/antigravity/kimi-KAP 降级不报错）；codex 另有 Deferred 暴露补丁：确有 MCP 注入时 `src/main/engine/codex/directExposureCatalog.ts` 把用户 model_catalog_json 全部模型 supports_search_tool 显式置 false 写副本到 userData，`-c model_catalog_json=` 覆盖注入（codex 0.146+ 的 tool_search 延迟发现 + namespace 调用约定与三方代理/模型不兼容，Direct 前置暴露绕开）；引擎侧无「协议路由」：codex / kimi 恒定直连用户 `~/.codex` / `~/.kimi-code` 配置（无内置 ai-server 代理、无路由镜像 home、无 model_provider 覆盖），本程序只做进程级 `-c` 参数注入（MCP / developer_instructions / catalog 补丁）；托管 skill 在 `userData/skills/<name>/`，`skillProjector.ts` 单点投影引擎目录（symlink 优先 copy 回退、只增不覆盖、origin 自证 + projections 清单清理、copy 漂移检测一键重投影；omp 目标待实测暂不开放）。日志 scope `extension` / `extension.mcp`，只记 id/计数/耗时/成败摘要。设置页 UI：`src/renderer/src/components/SettingsExtensions.tsx`。
-视觉 MCP（Vision Bridge，`src/main/vision/` + `src/main/engine/visionBridge.ts` + `src/main/engine/historySeed.ts`，设置 `settings.vision`，文档 `docs/vision-mcp.md`）：给纯文本模型补眼睛 —— 命中「引擎+模型名单」的新消息图片自动转写为文本注入（prompt/steer/command/skill 共用）；引擎切换/fork/回退的种子序列化（historySeed.ts，可单测）与模型切换/续接场景批量转写**历史**图片描述（转写成功登记 textedImages 防重复，VisionService 按 path+size+mtime 指纹缓存防重复 API 消耗）；转写失败在历史重建场景永远降级不阻塞；发送等待上限（`effectiveVisionDeadlineMs = max(deadlineMs, 2×timeoutMs)`，默认 90s）超限按 `degradeOnDeadline` 降级 = **移除图片 + 正文附注**（绝不把原图塞给命中名单的纯文本模型，block 策略阻止发送），转写进度经 `vision.progress` 事件 + 降级/失败 system 公告对用户可见（`SessionManager.announceVisionOutcome`）；主进程来源 prompt（cron/赛马/回退重放）经 `session.dispatching` 事件挂载「执行中」状态（渲染层 `chatStore.dispatching`，与 sending 同语义不同来源，busy 判定全量接入；投递期刻意不给中止钮）。精确属性走「感知/测量分离」：`sample_color`（color.ts，读原始字节像素级取色、零 API 零幻觉）、`measure`（measure.ts，视觉模型出 bbox JSON → 主进程算距离/对齐/尺寸，`origin=screen` 供 computer click 联动）、`compare`（多图同请求对比）+ 问题感知转写（visionQuery.ts 检测颜色/距离/对齐/布局关键词改写转写指令，`settings.vision.queryConditioned` 默认开；注入用户问题时前置转写器角色声明并紧跟负向约束禁止作答，防止视觉模型越界解答）——颜色像素级精确、距离/对齐 bbox 级近似，视觉模型不给 bbox 时降级纯描述绝不猜。模型名单从各引擎 catalog 目录精确勾选（matchVisionModel 大小写不敏感全等匹配，不兼容旧通配符防子串误串，就绪后清扫失效条目；弹层下方空间不足 240px 自动向上翻转展开且 maxHeight 动态夹紧防视口截断）；claude 别名槽位与第三方网关实际模型映射收敛至单一真源 `readClaudeAliasModelMap`（实际下发 ID `actualModels` 供快照展示与勾选，`SessionManager.visionModelId` 运行时同源精确匹配，否则别名永远命中不了纯文本 deepseek）。
-影子 git（变更回退底座，`src/main/engine/shadowGit.ts` + `changeTracker.ts`）：影子仓库按 sha1(cwd) 组织、同 root 多会话共享；`SessionManager.delete` 在最后一个同 cwd 会话删除时整仓销毁（destroyRoot，归档会话仍占引用）；启动后 20s 延迟维护（`SessionManager.shadowMaintenance` 单飞，startup/clean/gc 三模式）= 孤儿仓库 + 陈旧 tmp_pack 残骸清扫（sweepShadow）+ 到期（7 天，`shadow-git/maintenance.json` 节流）安全 gc。**gc 红线：必须先把台账引用的 tree hash 落成 `refs/shadow/<hash>` 再 `gc --prune=now`**——快照对象对 git 本不可达，裸 prune 会把活会话的回退能力一起删掉（refs 每次全量重建为当前台账投影，已删会话旧快照随之清除；index 引用的当前工作树对象天然存活）。设置-存储页「存储占用」卡（`src/main/storage/storageUsage.ts` 分类字节统计带缓存 + `storage:usage-get / storage:shadow-clean / storage:shadow-gc` IPC）展示各类别磁盘占用 + 手动清理/压缩入口。容量闸门（防整盘 cwd 塞爆系统盘，阈值 `settings.shadowGit`）：cwd 为盘根（`E:\` / UNC 根）或工作树超阈值（默认 20 万文件 / 4GB，BFS 扫描跳过 exclude/.git/symlink、30s 超时保守拒）时影子 git 整体拒用并销毁遗留影子仓库释放磁盘；userData 盘空闲 <1.5GB 跳过快照（不判拒）；单库 >2GB 转拒绝态（保库，可存储页 gc）；拒绝态进程内缓存，判拒经 `ShadowGit.onRefused` → `SessionManager` 的 `shadowRefusalByRoot` 单点持有 + `session.shadowRefusal` 事件下发给该 root 下各会话，双端以**工作区级行条**呈现（桌面 `ShadowGitRail` / 手机 `ShadowGitPill`，可关闭且 `dismissedRails` 持久化 —— 关闭记忆存的是判拒**签名** `reason:files:bytes`，同原因同规模保持隐藏、真变化即重现；**严禁再落对话流系统公告** —— 判拒是工作区级事实，落公告会在每个会话各贴一条且跨启动重刷，历史公告行由 `isLegacyShadowRefusalNote` 在加载期剥离；任务照跑、该会话无回退保险）。判拒是**状态类推送**（只在变化时下发），故两端必须各有一条补拉通道，缺一即「切会话/冷启动/重连后行条丢失」：桌面 `hydrateSession` 内调 `sessionShadowRefusal` IPC，手机经 `SessionRuntimeView.shadowRefusal` 投影（事件喂 runtime + `buildRuntimeView` 回落 `shadowRefusalFor`，与 `bg` 同形 —— 不写消息、不动签名，故必须 `markUpdated` 驱动首页摘要刷新）。`ShadowRefusal` 类型单一真源在 `@shared/types`（它是展示面输入，不得由主进程内部模块再定义或转发）。数据目录切换（`src/main/config/dataDir.ts` 指针文件机制）支持迁移：选目录后弹确认框可选「迁移数据并重启」（`migrateDataDir` 前置探测目标写权限与 `statfs` 剩余磁盘空间，空间不足或不可写强力阻断绝不写指针；置位 `process.noAsar = true` 旁路 Electron ASAR 拦截、收尾复原；任意层级跳过 `node_modules`，符号链接/junction 复制为链接本身不穿透；全量复制 userData、`MIGRATE_SKIP` 跳过 Chromium 缓存/锁文件等纯易失顶级条目、`preserveTimestamps` 保 vision 指纹缓存、current↔target 嵌套拒绝、复制完成才写指针并自愈隔离工作区路径 `repairMigratedWorktrees`、旧目录保留不删；`data-dir:inspect / data-dir:migrate / app:relaunch` IPC）或「仅切换」写指针；弹窗四态（checking 预检态 + BrandSpinner 消除假死 + `migSeq` 序号防抖）；迁移进度经 `data-dir:migrate-progress` 节流推送（cp filter 逐条计数 + 条目边界），中断安全 = 指针复制完成后才写，断在半途重试同名覆盖收敛。验证探针 `scripts/probe-datadir-migrate.mjs`（esbuild + stub 跑真实代码，29 项断言全通）。
-会话级 Git Worktree 隔离开发规范（WorktreeService.ts）：隔离检出目录必须落盘在 userData/worktrees/<repoHash>/<branch>/（源码仓库之外，绝不污染用户主工作树）；主仓工作树零接触原则 —— 在任务独立 worktree 内 merge 基分支（冲突留在隔离区），源侧基分支只做纯原子 fast-forward（基分支有检出 ff-only，无检出 update-ref CAS 防竞态）；所有只读 git 命令一律携带环境变量 GIT_OPTIONAL_LOCKS=0，杜绝与引擎并发 commit 争抢 .git/index.lock；远程与移动端合流规范：合流全链路动作（precheck/apply/abort/finalize）必须全量复用 SessionManager 既有编排（忙闸 4009、末引用卡口与回源热重启零分叉继承），AI 派发提示词（mergeDispatch）必须由主进程统一读取 settings 模板与语言拼装后走会话通道投递，移动端严禁硬编码或拷贝提示词模板，杜绝跨端模板漂移。回源/迁移热重启对 cwd 绑死会话存储的引擎（dsh 服务端 id↔cwd 焊死、omp/opencode 按 cwd 分目录存会话，名单 `src/main/engine/sessionCwdBinding.ts` 的 `CWD_BOUND_SESSION_ENGINES`；kimi/codex/claude 全局 id 恢复不受影响，勿加进名单）跳过必败的 resume：`meta.engineSessionCwd` 锚点与 cwd 失配即直接新建引擎会话，历史经 contextSeed 降级重播（note-only 种子前置全量历史、已是全量不重复灌），dsh 侧 session/conflict 另由 DshAdapter 换全新 UUID 重建兜底（服务端无释放端点）。合流脏阻断 AI 提交派发（mergeDispatch）必须在提示词中严格注入「只提交不修改任何代码/配置/注释、禁止格式化或 lint --fix」红线，发现问题只在回复中说明、严禁顺手修改；合流条在会话 busy 时仅切换 BrandSpinner 动效，文案恒定保持真实合流状态，严禁以「AI 正在处理」覆盖合流语义；工作区管理界面中隔离检出路径一律通过源映射还原为源仓库项目名展示，严禁向用户暴露无意义的临时检出分支目录名；隔离会话动态加目录演进为命名工作区（`settings.workspaces`）时，指纹查找与实体持久化前必须先通过 `mapWorktreeToRoot` 将检出路径反映射回用户侧源目录，启动期自动清扫（`sweepWorktreeWorkspaceEntities`）含 `userData/worktrees/` 的残留脏实体，严禁将临时检出路径或分支名落盘为命名工作区实体。删除检出或任何目录树前必须先摘除其中的 junction/symlink（只解链、绝不触碰链接目标，见 `stripLinks`）——Windows 上 `git worktree remove --force` 会穿透 junction 删除目标内容（本机实测；Node `fs.rm`、pwsh `Remove-Item`、Git Bash `rm -rf` 均不穿透），曾因检出内 `node_modules` junction 指主仓导致合流清理连环清空主仓依赖。隔离检出创建/重建（create/ensureAlive/forkFrom）自动建共享依赖软链（`src/main/worktree/sharedDeps.ts`）：检出内各 package 根（浅扫 ≤3 层）的 `node_modules` 在两侧 `package-lock.json`（任一侧缺则退比 `package.json`）逐字节一致时 junction 到源仓对应目录，检出开箱即可跑 typecheck/vitest；漂移（检出基于旧提交或分支改过依赖）/目标已存在/源仓无依赖一律跳过不阻断（漂移经创建/fork 警告透出），建链幂等只增不覆盖、失败只记日志。**红线：严禁经此 junction 执行 `npm install/ci/prune`**——junction 透明可写会穿透写源仓依赖造成静默漂移，任务需改依赖时必须先摘链再真实安装。会话分叉与换引擎独立检出历史种子路径重写契约：切换引擎（`forkToEngine`）同 fork 一律通过 `forkFrom` 派生全新独立检出与分支（携带未提交改动）；历史种子（`contextSeed`）必须按 `pathMap` 映射将父会话历史文本与工具调用中的旧工作区绝对路径全面转写为新工作区路径，并注入当前生效检出目录声明，严禁原样透传父会话绝对路径导致新引擎沿历史旧路径越界写回旧检出引发新检出虚假无变更。隔离检出写操作占用闸与跨会话互斥契约：`SessionManager.runWorktreeOp` 统一接管 quickCommit/mergeApply/mergeAbort/mergeFinalize/migrate 等隔离区写操作，执行期将会话加入 `worktreeOpsBusy` 并广播 `session.dispatching`（active: true）拦截 prompt/steer，cron 视忙改排队；同会话重入与共享同一检出的多会话并发写操作强阻断，杜绝 AI 在检出写文件撞上 cleanup 强删；`mergeCleanupEntry` 物理删除前增加 `git status --porcelain` 校验，在 finalize 到 cleanup 之间被塞入未提交改动时放弃删除并返回 `'kept'`，任务分支与物理检出完整保留并在公告点名，杜绝未提交代码丢失；主进程在隔离区写操作直写系统公告（`appendSystemNote`）后必须通过 `session.noteAppended` 事件即时同步渲染层内存，`chatStore` 折叠该事件按 id 去重追加进消息流且不重复触发落盘，杜绝桌面端打开中会话持旧内存副本在后续防抖落盘时将磁盘新公告抹除覆盖；未提交改动携带（carryChanges）补丁保真契约（强制）：Worktree 检出间迁移未提交改动（carryOne）生成 unified diff 补丁必须使用原样输出执行器（`gitExact`，`maxBuffer` 提升至 256MB），严禁对 diff 内容执行 `.trim()`——unified diff 规范下空上下文行（首字符空格或空行）及末尾换行是 hunk 行数声明（`在 -a,b +c,d 在`）的有机组成部分，`trim()` 截断末尾空行会导致 `git apply` 报 `corrupt patch` 进而引发 `WORKTREE_MIGRATE_FAILED` 迁移回滚。跨端 RPC Worktree 错误分流与非 Git 降级确认契约（强制）：主进程捕获 `WorktreeError` 经 RPC 统一透传带有 `WORKTREE_` 类型化前缀的错误码（`-32602` 无效参数）时，移动端等消费端 catch 错误处理链必须优先依据 message 的类型化特征（如 `NOT_GIT`）进行业务归因与降级（就地弹出未检测到 Git 仓库确认层并支持一键转普通模式创建），严禁将通用 `-32602` 错误码分支前置导致业务降级确认被粗暴拦截截胡；单测中模拟此类 RPC 错误必须严格与服务端真实错误码保持一致，杜绝脱节伪 mock 掩盖真实逻辑分支。
-会话级状态与待办回填规范：引擎恢复会话时的后台全量拉账（如 opencode resume 的 `GET /session/:id/todo`）属于会话级状态同步，严禁作为无回合或哨兵回合号（`turnId=0`）落成普通对话卡片（会导致恢复会话后在最后一回合统计行后追加陈旧内联卡）；必须携带 `sessionLevel: true` 标记，由渲染层 `buildStream` 彻底过滤对话流渲染，仅作为输入框上方 `PlanWidget` 或外部指示器的权威数据源；`chatStore` 归约时重挂数组尾部确保尾扫取到最新快照。
-思考过程折叠展开契约：桌面端流式思考过程（独立 `ThinkingBlock` 与工具活动窗 `ActivityWindow` 内思考行）默认自动展开正文并自动贴底跟随，流式结束后平滑自动收起为 `Thought for Ns` 紧凑态；用户手动点按展开/收起具有最高优先级（覆盖自动状态机）；移动端因弱网流量与窄屏视口约束，流式期间保持单行状态条折叠（脑子图标 + 中性墨流光），支持用户按需手动展开；父级工具组（`ToolGroup` / `ActivityGroup`）跨 `active` 边界受控持有思考展开与摘要开合状态，防止活动窗与完成态摘要切换时因子树卸载重挂载导致用户展开丢失，组收拢为摘要时若用户正展开思考正文则同帧自动展开摘要外层确保连续可见；思考开合状态按 id 独立映射持有（`thinkOverrides: Record<string, boolean>`），支持多条历史思考及流式与历史思考同时独立并存展开，严禁手风琴式单选互斥顶折叠。移动端思考卡的收尾不得只依赖落盘快照（节流 refetch，最长滞后数秒）：实时正文一旦超出快照覆盖范围，即按桌面 `foldMessage` 同契约同帧收尾为 `Thought for Xs`（`mergeStreamEcho` 的 `endStaleThinking`，观测层 `LiveTicker` 同口径），严禁正文已开写而思考行仍挂 Thinking 流光。
-多引擎切换与用量归属契约：会话支持跨引擎切换与分叉，用量行（`UsageRow`）与统计聚合必须基于回合实际发生时的引擎快照（`turn_end.engine`）逐行归属，严禁按会话当前引擎（`meta.engine`）对历史回合整会话粗暴过滤，防止早期消耗在原引擎标签下丢失或被新引擎冒领。
-引擎协议假正常收尾改判与自动重试契约：上游引擎在模型生成失败（如畸形工具调用 `MALFORMED_FUNCTION_CALL`/`UNEXPECTED_TOOL_CALL`）时若作为普通文本流回且以 `end_turn` 正常收尾，适配层严禁盲目放行，必须通过文本缓冲区尾部特征后置改判为 `error` 结束态并派发 `provider` 错误（保留引擎上下文不发 `session.contextLost`）；`turnRetry` 必须将其纳为瞬时重试类，触发自动继续重试链，杜绝无人值守自动化任务静默停摆。
-LLM 输出流速率（t/s）与耗时口径契约：模型生成速率（单回合 t/s 与会话聚合 tok/s）必须严格以 LLM 输出区间耗时（outputDurationMs，由 TurnOutputDurationTracker 跨工具循环多段求和）为分母，严禁将工具执行与审批等待混入计算导致流速拉低失真；**段起点必须取「上一个边界结束时刻」（工具终态 / 审批答复 / 回合起跑 / 上一段收尾），严禁取「首个 delta 到达时刻」**—— 突发投递引擎把整段生成压成一个到达时刻，后者会把分母塌缩成毫秒级、t/s 虚高数十倍（实测 omp 一个 thinking 块 97ms 到齐、该回合 10 次调用共 73.5s 却只量到 939ms ⇒ 3012.8 t/s，同回合真实 ~47 t/s）；该口径下段长恒等于一次 LLM 调用区间（含首 token 等待，**刻意不承诺排除 TTFT**：两种投递形态下 TTFT 与生成时间在到达时刻上不可分，只向「率更保守」方向容错）；无该值时方可按 apiDurationMs ?? durationMs 逐级向后兼容回退。
-引擎进程销毁与热重启串行等死透契约：`adapter.dispose()` 杀子进程（Windows `taskkill` / POSIX 信号）属于异步派单，热重启（合流回源/工作区变更/迁移）紧跟重 spawn；若旧进程尚未退出，残留状态锁（如 codex sqlite state 锁）会导致新进程启动即崩（`code=1`）；`dispose` 必须通过 `awaitEngineTreeExit(child)` 串行等待子进程真正退出（超时兜底放行），严禁裸发信号立即返回。
-赛马角色消耗归并宿主对话契约：赛马角色会话不入侧栏，其消耗在展示层作为宿主对话的一部分归并（`SessionUsageCost.race` 拆分：`{ sessions, calls, input, output, cached, costUsd }`），面板总额与模型分布含赛马且拆行展示「其中赛马」；主进程归并走只读投影（零转写、零复制 turn_end 行到宿主消息文件，确保全局统计与台账独立聚合零双计），角色会话自身（`meta.raceId`）不可递归归并，已删角色会话跳过；SessionManager 通过依赖注入 `RaceRoleSessionsResolver` 回调解耦 RaceManager 避免模块循环引用。
-后台挂起账本终结减记与绝对超时契约：引擎后台任务挂起账本（如 CodexAdapter `bgAlive` 与 `backgroundActiveAgents`、OmpAdapter `bgJobs` 与 `sniffBackgroundSettle`）在启动嗅探后，必须在观测到子代理终态（completed/interrupted/turn_completed）或同回合 hub wait/jobs/cancel 终态快照时即刻精准减记，严禁仅依赖起跑清零或注入接续回合导致父回合内消费完成时发生假阳性无限挂起死锁（omp 模型同回合轮询消费会触发 acknowledgeDeliveries 抑制注入，必须依赖回执终态嗅探在途结清）；omp 另有收账路径④ 带内收账/守卫（`settleInBandBackground` + `sniffBackgroundDispatch` 守卫，2026-09-13 bash 作业前台返回致台账挂 1 整夜、等待队列死锁实证）：作业自动后台化后结果随原工具调用前台返回时（宿主卡终态且无 `Backgrounded as job` 回执标记）即时结清、并拒绝登记迟到的 running 残帧回执，task 型「派发即完成」回执卡同形态不收，全程只向「少计」方向容错（omp 修复回执语义后守卫自然失效，绝不向多计卡死方向错）；⑤ 生命周期上界兜底（2026-09-17 实证：omp 18.1.18 服务端不转发引擎自发接续回合、异步结果注入无 wire 事件，台账曾挂死显「后台任务运行中」假态）——按派发回执 `details.timeoutSeconds` 记作业硬上界（未声明者 15 分钟绝对上限）+15s 宽限到点自动收账，只向「少计」方向容错；`session/prompt` 被 `-32003 session_busy` 拒绝（引擎自发接续回合占用、消息尚未送达）必须退避原样重投，严禁判错丢用户消息；编排层（RaceManager `awaitingBgDrain`）后台挂起等待必须挂载绝对超时定时器（15 分钟），超时强制按已有产物交卷兜底防死锁；进程重启时判定初审在飞（`preJudgeInflight`）必须作为中断恢复以重启评审链。
-用量与费用估算展示币种全局消费契约：全应用所有费用估算展示卡片与文本（含桌面端与移动端赛马统计卡 `RaceStatsCard`、会话顶栏 `SessionUsageChip`/`SessionUsageSheet`、用量看板等）严禁硬编码 `$` 美元符号或依赖缺省 usd 参数；必须统一消费 `settings.displayCurrency`（'usd' | 'cny'）与 `settings.cnyRate` 汇率折算，保证用户设置 CNY 时全链路展示人民币（`¥`）金额与 `<¥0.07` 极小额阈值。
-权限弹窗异步辅助解读与零延迟出弹契约：安全审批弹窗（`ApprovalCard`）必须优先保证零延迟弹出展示原始代码/命令，严禁等待 AI 分析前置阻断弹窗渲染；辅助模型意图分析必须在后台异步发起，结合 `BrandSpinner` 脉冲与双层中性墨流光（`.activity-text`）指示分析进度、分析完成后就地平滑展开审计卡片，并在前端模块级内存缓存分析结果防止翻页与恢复时重复调用；未配置辅助模型或分析失败必须静默降级，绝不影响常规手动审批。
-引擎上下文压缩后用量水位即时回填契约：引擎在 slash 命令路径（如 omp /compact）执行压缩后若不经协议层自推 usage_update，适配器必须在 compact 回合收尾前从命令回执文本解析压缩后 token 水位，主动回填 lastUsage 并即刻派发 usage.update 事件，严禁推迟至下个回合刷新导致 ContextRing 界面滞后或假满窗。
-引擎上下文压缩卡片（CompactionCard）全链路状态机与极简无嵌套排版契约（强制）：全引擎上下文压缩完成提示（omp / Codex / Claude / Kimi KAP / Opencode）统一采用「前后成对绑定百分比 + 释放量」（`已压缩上下文：before (beforePct) → after (afterPct) · 释放 saved (savedPct)`，英文 `Context compacted: ...`）格式，释放百分比按占总窗口比例计算，缺失窗口时优雅降级纯 Token 展示；发射通道全量统一收拢至 `tool.upsert`（`toolKind: 'compact'`），起跑发 `in_progress`，收尾发 `completed`，严禁作为 `text.delta` 混入正文流（杜绝正文污染与赛马交接冲空，`SessionManager.trackTurnText` 排除重置）；在 `@shared/turnFold` 中排除出过程块，不折入 `Worked for` 保持常驻可见；双端统一采用 `CompactionCard` 单层容器渲染，严禁内部堆叠图标方底槽、绿色胶囊底块、第二行全宽长条槽等多重嵌套盒（Box-in-Box）；移动端采用两层绝对贯通排版（首行状态与释放量两端对齐总宽 ~205px，次行挂载 `pl-[21px]` 绝对对齐首字总宽 ~186px），完美自适应 360px~390px 窄屏视口防折断；存量历史纯文本由双端渲染层智能拦截自愈为卡片。
-会话展示时间与家族排序键解耦契约（强制）：会话 `updatedAt` 恒定表达其自身真实的最后对话活动时间（仅限用户 prompt 派发与模型回合开跑/完成时刷新），置顶（setPinned）、锁定（setLocked）、归档（setArchived）、标已读（markRead）、重命名（rename）及切模型/深度/权限/工作区/切引擎等纯展示态与配置操作一律直接持久化元数据（`persistMetas`），严禁调用 `touch()` 刷新 `updatedAt` 污染真实活动时间；严禁为了列表或侧栏排序沿 `parentId` 祖先链物理改写父级或祖先的 `updatedAt`（杜绝旧版 `bumpChain` 导致已完成的父会话在看板/列表中被冲刷为“刚刚”）；分支活动引发的整树上浮必须通过纯函数 `computeFamilyTimestamps`（`@shared/sessionFamily`）在排序期推导家族时间戳作为排序键，展示时间与排序键严格解耦；**家族宇宙必须取全量会话**（含 sidechat / 赛马角色 / 已归档 / 被筛选隐藏者），侧栏与看板会在排序前滤掉这些成员——用展示子集当宇宙会让不可见子孙的活动顶不起父行；归档页保持用户显式排序选择器口径，不套家族冒泡。**家族聚合仅限排序期时间推导（强制）**：对话集唯一的数据协同是排序时的家族时间戳——各端在排序期用 `computeFamilyTimestamps`（`@shared/sessionFamily`）内存实时推导（移动端在本地全量宇宙即展示集 ∪ 归档集 `treeUniverse` 上内存实时推导，严禁仅传过滤后的展示集导致中间层归档后深层子孙活动断链顶不起根行），计算的排序键为内存衍生数据、严禁落盘写回 meta；「进行中/未读」排序键与未读黄点一律使用会话自身 `status` / `unread`（`SESSION_STATUS_RANK` 为状态权重 SSOT），严禁跨对话集聚合状态或未读（杜绝子孙未读在父行亮黄点），严禁服务端把任何家族键盖章进 `SessionSummary` 下发（不设 `familyAt` / `familyStatus` / `familyUnread` 投影字段）。**赛马角色会话家族挂接（强制）**：赛马角色会话（`raceId`）作为宿主对话的后代，派发创建时必须挂接 `parentId: parentSessionId`（主进程 `linkRaceRoleFamilies` 启动期对存量无挂接者执行幂等自愈补齐），确保家族时间戳冒泡能将赛马活跃的宿主对话顶到「最近更新」前列；角色会话虽持有 `parentId` 但非 fork 分支，不参与分支继承或历史补种豁免。移动端因 `isRemoteVisible` 白名单排除了角色会话，家族宇宙内天然缺失该边，必须由服务端在 `RemoteRaceGroup` 中投影 `activeAt`（角色会话最大 `updatedAt`），前端排序期通过 `raceFamilyUniverse` 合成虚拟家族后代节点（`__race__${hostId}`）补全冒泡链路；同时在「进行中优先」排序下，宿主自身空闲时必须由名下赛马信号（`raceHostSignals`）接管梯队，严禁赛马在跑而宿主因自身旧时间或 idle 状态沉底。
-会话已读与被打断状态原子清理契约（强制）：查看会话（selectSession）、标记已读（markRead / session.markRead）或总控台点击已读时，主进程与渲染层必须原子同步清除 unread 与 interrupted 两项状态，严禁会话已阅后仍残留被打断琥珀点或中断卡片；主进程启动恢复历史会话（loadPersistedMetas）必须执行兼容自愈，对已读（unread === false）会话自动剔除陈旧 interrupted 标记。
-跨端共享纯逻辑单实现契约（强制）：平台无关纯逻辑（如会话家族时间戳推导）单一实现放在桌面 `src/shared/`，移动端 PWA 经 `mobile/vite.config.ts` 的 `@shared` 别名（dev 需 `server.fs.allow` 放行仓库根）+ `mobile/tsconfig.json` 的 `paths` 复用同一份源码（构建期打包进产物、运行时无跨端依赖），严禁在 `mobile/src` 再抄副本；`include` 保持 `["src"]`，共享文件经 import 传递类型检查，不得把整个 `src/shared` 拉进移动端编译。
-子代理与后台任务派发回执正名与活跃态防提前收敛契约：`ToolCallContent` 显式维护 `receipt` 与 `background` 跨引擎通用标记；上游引擎在派发后台任务或异步子代理时返回的系统派发确认（ack/XML/task_id）属于派发回执而非执行产物，适配层必须收敛为友好文案并标记 `receipt: true`，UI 展开摘要标签正名为「派发回执」，严禁作为执行结果混淆视听；真实在后台运行的独立子代理必须打上 `background: true`，回合结束（`turn.ended`）严禁因无增量输出将其粗暴收敛为已完成，真实终态恒由引擎后续异步事件驱动。
-子代理任务卡展开内容状态机与等待卡具名化契约：双端任务卡（`TaskCard`）展开摘要标签必须随卡片生命周期状态机精准分流：进行中（running）且非回执时严格展示「任务 / Task」（此时正文为派发任务书，严禁提前显示「执行结果」造成认知倒错），终态完成时切换为「结果 / Result」，派发回执卡优先展示「派发回执」；Kimi 等引擎后台等待卡（`Waiting up to Ns for task <id>`）必须结合 `background.task.started` 与回执 `description` 具名映射为可读任务名（`等待后台任务：xxx`），严禁向用户暴露裸任务 ID。
-引擎内置子代理角色模型覆盖与自定义角色分流契约（强制）：对具备固有内置角色的引擎（omp 5 角色（librarian/designer 已被上游移除）/codex 3 角色/opencode 2 角色），设置页与选择器统一通过 `mergedSubagentRoles` 直出内置角色列表，以只读卡片形式仅提供模型覆盖选择（「跟随主模型」不写覆盖保持引擎默认），严禁迫使用户重复手工新建内置角色；投影层（SessionManager）对内置角色严格保持原名 slug，且 opencode 等引擎仅注入 `{ model }` 覆盖项，严禁覆写引擎原生 prompt/description/mode/tools 造成内置行为断层；仅对 CLI 原生角色无法按角色绑定模型的引擎（Claude Code）开放完整自定义角色创建，并经 `initialize.agents` 动态下发。「不覆盖」的真实语义由单一真源 `BUILTIN_ROLE_INHERIT_PATTERN`（`@shared/subagentPresets`）如实标注：omp 的 scout/sonic 走 `@smol`、reviewer 走 `@slow`（均解析到该会话**进程启动时**的 `modelRoles.default`，运行时不跟随主模型切换），task 与 security-reviewer 才跟随当前主模型，双端 inherit 文案严禁笼统写「跟随主模型」。引擎级子代理配置（kimi 统一子代理模型、opencode 角色表）的改动必须在设置写入路径（桌面 IPC 与手机 RPC）显式请求「该引擎全空闲时换代重启」，严禁改回 host 内指纹自动换代（会打断在途回合）；待生效集合必须在后台账本归零与会话关闭时重新收敛，忙（running/awaiting/派发在途/goal/bgAlive/bgPending/race/sidechat）时绝不挂起。配置清空（改回「引擎默认」）必须是**显式清除**而非「不覆盖」：opencode 下次 spawn 不得再注入 `OPENCODE_CONFIG_CONTENT`，kimi 必须用 `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL=0` 压过 config.toml 里 merge 语义清不掉的残留 `[secondary_model]`；共享 server 换代的安全判据以 `engineBusySessions` 为准（启动窗口算忙、`closed` 不挡换代），挂起后下一次 spawn 前必须串行等 dispose 死透；kimi 复用用户自跑的 web 实例时配置写不进去，必须推 `degraded` 明示「未应用」，严禁谎报已生效。跨端角色表一律逐引擎增量写（缺键=保留、空数组=清空该引擎，合并唯一真源在 `SettingsStore.set` 且必须先于 sanitize），角色模型值统一过 `isValidSubagentModel`（claude 的 `default` 槽位非法）；codex `agents.<slug>.config_file` 只覆盖文件里写了的字段（`description` 必填，缺则整角色被丢弃；`model` 生效，不写 `developer_instructions` 不会清空内置角色指令）。**显示真源与准入/下发必须同源（强制）**：列表由 `mergedSubagentRoles`（内置 ⊕ 已存）直出，故 `setSubagentModel` 准入与 `resolveSubagentDefs` 下发也必须按**合并表**判定与遍历 —— 只读已存表（`settings.subagentRoles[engine]`，缺省空数组）会让「面板上看得见的内置角色」首次选择即被拒（`子代理角色不存在`）、或覆盖静默到不了引擎；**未改动的内置角色不得下发**（`model === 'inherit'` 且 `prompt` 为空时剔除），否则凭空产生非空 defs 指纹会把「零配置」误报成「有改动待生效」，codex 还会拿空 description/prompt 写壳覆盖引擎原生角色指令。凡 spawn 级投影（codex `agents.*` / omp `task.agentModelOverrides`）一律消费 `resolveSubagentDefs(meta)`（含会话级 `meta.subagentOverrides`），严禁只读 `settings.subagentRoles` 全局表 —— 那会让会话级覆盖永远进不了进程。**子代理模型受控下拉候选项保真（强制）**：桌面端（`SettingsSubagents.tsx`）与移动端（`SettingsPage.tsx`）子代理模型受控 `<select>` / `MobileSelect` 必须确保已存配置值恒在 `<option>` 候选项内（`cfg.model !== 'inherit' && !models.some(...)` 时就地补入），严禁因引擎目录未就绪、异步在途或模型未匹配导致浏览器受控 select 静默回退显示第一项「引擎默认」，杜绝配置已落盘却向用户假报「还是引擎默认」的视觉认知倒错。
-子代理真实解析模型上报与卡片模型徽标回填契约（强制）：对具备原生执行进度与结果报告的引擎（如 omp ≥15.5 rawOutput.details 与 Claude tool_use_result），适配层必须实时提取 progress[].resolvedModel（及终态 results[].resolvedModel）并回填至 ToolCallContent.subagent.model；批量并行（fanout）拆卡分派必须结合 agentId 与槽位下标双级匹配，通过无 status 的 tool.upsert 增量推送模型徽标（杜绝触发虚假状态收敛），并在后续进度与终态收账时复挂徽标保常驻，杜绝仅凭静态配置推测导致重试回退等实际生效模型失真。
-定时任务跨端归档联动与全端变更响应自愈契约：会话归档（桌面 IPC 与手机 RPC session.setArchived）必须跨端严格联动调用 cron.setSessionArchived 暂停绑定任务调度（enabled=false, pausedByArchive=true），还原时精准恢复，严禁跨端漏调导致失效任务挂起；定时任务列表变更统一经 CronService.onChanged（persist 落盘单点）向桌面推送 IPC.cronChanged 与手机端推送 cron.updated，杜绝各端持陈旧内存副本展示已失效的「即将触发」；CronService 启动期必须执行 reconcileArchivedBindings 自动扫描纠偏历史残留脏任务，总控台临近触发列表必须对绑定已归档会话的任务进行防御性过滤。**归档暂停标记必须双向对账**：`pausedByArchive` 的暂停理由恒为「绑定集全部已归档」，而绑定集可变（会话选择器整体替换目标、rail 迁移换绑、绑定会话被删），故任何改变绑定集的路径（`upsert` / `deleteBySession` / 启动自愈）都必须复检理由并清标记恢复调度（`reconcileArchivePause`）——只写不查会让标记永久残留，造成「桌面按实时绑定集算可跑、手机信标记锁死」的双端口径分裂；恢复前必须要求绑定集中至少一个会话在册（`hasSession` 守卫），防会话全消失时复活成无头任务产生真实 API 消耗。**移动端归档任务可见性与暂停态同构（强制）**：桌面 ScheduledView 保持展示归档暂停任务（置灰+说明），RPC 投影（`toRemoteCronTask`）严禁将绑定会话全归档的任务当成不可见过滤抛弃（仅过滤纯内部 sidechat/race 会话），必须透传 `pausedByArchive` 标记；移动端 CronSheet 卡片同构呈现归档暂停态（开关置灰带 Toast 提示、立即运行禁用、卡内黄色提示行），且 `CronService.upsert` 在局部更新缺少该字段时必须继承既有标记，杜绝编辑保存导致归档暂停标记丢失。
-定时任务切换引擎增配模型与思考深度契约：定时任务绑定多会话配置统一切换引擎（switchEngine）时，表单必须动态展开目标引擎的模型与思考深度下拉，切引擎变动时原子重置 modelId/effort 防跨引擎残留；主进程 SessionManager.forkToEngine 与 CronService.switchTargetEngine 必须透传目标配置，同引擎调用 setModel、切引擎随 fork 生效；执行方式与失败策略各包裹为独立 flex 项，窄屏折行严禁键值跨行断裂。
-会话选择器树形层级导轨与祖先穿透契约：桌面（SessionPickerModal）与移动端（SessionPickerSheet）选择会话弹窗呈现层级血统时，组内会话必须沿 parentId 链解析树形深度；父会话因搜索或时间筛选不可见时自动挂靠最近存活祖先、整链不可见时兜底 root 确保活跃子分支零漏单；移动端深度硬封顶 2 级防挤压，拐角导轨统一采用 1.5px 极简半透明圆角引线并保留独立盲操盲区；内置防环破环与孤岛遍历补全兜底；三态全选恒以当前组内可见有效全集为准。选择器为双向管理：已绑定会话照常打勾且可取消勾选（不置灰锁定），确认回调返回勾选全集由父级整体替换目标集（非并集合并），编辑表单目标列表行内 X 移除通道保留。
-定时任务中断恢复卡与执行中目标集动态对账契约：定时任务程序退出中断自愈（interrupted: true）必须在桌面总控台与移动端定时任务抽屉顶部挂载常驻恢复卡（InterruptedCronCard，展示任务名、已完成进度、点击查看详情与一键继续剩余目标），继续运行严格以未完成项生成全新 run 并自动消费原中断卡，暂缓仅当次运行期有效防遗漏；执行中编辑任务仅动态对账目标集（新目标追加 pending 串并行即时捞起、移除 pending 标记 canceled，去重双重比对当前与源会话 ID），Prompt 与执行策略严格维持起跑快照隔离；执行中严禁重复触发立即运行并升级删除二段武装确认。
-桌面端变更 Diff 两栏视图对齐与滚动同步及批注等高契约（强制）：桌面端 DiffView 支持单栏（inline）、左右（side）与上下（stack）三档布局切换并持久化记忆；两栏模式下两侧必须保持纵向滚动实时同步（互锁防死循环）、横向滚动各自独立；行级排布通过 alignRows 配对保证逐行等高，对侧缺失行必须渲染斜纹占位行（.diff-filler）；行批注仅挂载在改后侧，改前侧必须渲染等高不可见副本占位，杜绝批注块展开导致两栏代码基线错位。
-桌面端代码预览变更概览条短文件尺度映射契约（强制）：桌面端文件预览（FilePreview）右侧 DiffOverview 变更概览条按整文件行数等比映射变更标记时，每行映射步长（step）必须严格以单行编辑器行高（20px）为上限封顶（Math.min(height / total, 20)）；文档不足一屏时退化为 1:1 映射（minimap 语义），严禁在极端短文件（1~2 行）下无界放大导致单行修改占据半屏或全屏。
-Claude Code CLI 协议演进与适配状态机契约（强制）：适配层必须通过 CLAUDE_CODE_ENABLE_TODO_TOOLS=1 环境变量兜底确保 Opus/Sonnet/Fable 等新模型下 Task* 任务清单工具族完整恢复以保障计划面板可用；CLAUDE_CODE_SUBAGENT_MODEL 覆盖警告必须加挂版本门控（>=2.1.251 降级为默认、逐角色配置优先，严禁误报覆盖冲突）；mcp_server_errors 必须与 mcp_servers failed 合并消费向用户透出配置无效被跳过的 MCP 服务；切模型或 spawn 时必须主动复位/同步 appliedEffort 记账，杜绝 CLI 按模型持久化 effort 引发的档位静默漂移；--effort 启动旗标必须钳位至 high 防旧版 CLI 抛错崩溃，由首回合 /effort 热切回执核对可用值域自动降级；spawn 必须携带 --allow-dangerously-skip-permissions 确保运行期 bypassPermissions 免审可达；set_permission_mode 被拒时必须回滚界面档位并公告原因，杜绝静默假生效。
-36 赛马摘录（contextSeed）编辑与分发契约（强制）：赛马从对话中途发起时，用户此前的要求以**条目**形式进入摘录，且必须**可见可编辑**（桌面 `RaceSetup` 的 `ContextSeedEditor`、手机 `RaceFireSheet` 摘录区，双端能力对等）；条目分类（确认类／操作指令／无信息量／与任务书重复）与序列化（标题＋编号列表＋按条目边界截断，上限 `SEED_TEXT_MAX`）唯一真源在 `src/shared/raceSeed.ts`，双端经 `@shared/raceSeed` 复用同一实现（契约 24），严禁复制副本。摘录**只收用户原话**：助手正文不进（它是宿主 agent 的方案，整段喂给选手会锚定两份方案、吃掉赛马「独立竞速」的核心价值），且编辑只改摘录条目、**绝不回写宿主对话原消息**。分发面以 `SEED_RECEIVER_ROLES` / `SEED_EXCLUDED_ROLES` 为准：选手（规划回合）、裁判、AI 初审收到；**执行(Builder)与审计不收到**——执行只吃最终方案（它越界会直接写盘，而审计按「是否符合方案」判、越界恰是它最看不见的），用户约束因此由裁判在最终方案的【约束与不做的事】小节承载，该小节是执行者唯一的约束来源；分发若变更，必须同步该契约表（发令面板说明图标的收件人清单**由该表渲染**，严禁手写文案，防 UI 与后端脱钩）。`race.create` 的 `contextSeed` 参数**存在即为权威**：传空串＝用户关掉携带，服务端绝不回落自动生成；仅参数缺席（老客户端）才由 `buildRaceContextSeed` 按同口径兜底。宿主对话此前没有用户提问时不展示该选项；条目全不勾或全删亦按未携带处理（传 undefined，防拼出空标题）。摘录随 `RaceGroup` 持久化，赛马视图提供只读回看入口；`RemoteRaceGroup` 等 RPC 投影**不得**外发 contextSeed（沿用「API key / contextSeed / engineSessionId / token / hostSecret 永不进任何 RPC 返回或事件」）。
+
+各子系统架构与模块职责详见 [`docs/agents/architecture.md`](docs/agents/architecture.md)。
+
+## 规则索引（强制）
+
+**动手前必须按领域读取对应规则文件**；本索引只列契约标题，**正文在 `docs/agents/<域>.md`**。
+新增或修改强制契约：编辑对应领域文件，然后运行 `node scripts/agents-md.mjs sync` 重生成本索引区（勿手改标记区）。
+代码中以「契约 N」引用契约编号（全局稳定 ID，编号不随分域改变）。
+
+<!-- agents-index:start -->
+### 移动端 / PWA → [`docs/agents/mobile.md`](docs/agents/mobile.md)
+1. 去硬线
+2. 去嵌套框
+5. 顶部 UI 取色跟随主题（独立窗口防锁死兜底）
+8. 多阶段状态指示分层与互斥
+11. 控件行单行自适应与延迟分级
+13. PWA 图标与启动屏苹果风分工规范
+14. Header/Footer 悬浮去线与幽灵控件流
+15. 单行折叠摘要箭头紧随文字（防右边缘漂移）
+18. 锁屏/后台回前台重试对账与僵尸 Socket 探活
+20. 独立 PWA 杀后台多层持久化保障
+25. 移动端国际化分流与内嵌选项分段 i18n 规范
+26. 移动端流内审批待办引导与计划评审全链路闭环
+28. 移动端语音输入轻量微抽屉与单手黄金操作区规范
+30. 语音转写直连握手与错误透传规范
+31. 移动端 Markdown 裸围栏代码块解析与节点提取规范
+32. 移动端语音输入光标定位与选区智能替换规范
+33. 网络延迟卡片极简化与多链路选择抽屉
+36. 移动端输入框自适应撑高与长文放大快捷直达规范
+37. 移动端文件编辑卡片专属分派与长路径截断
+38. 移动端 Popover 操作菜单等高与单容器纵向网格节奏
+39. 移动端提问卡单行贯穿与双端同构规范
+42. 移动端半屏抽屉与弹窗手势关闭防误触规范
+44. 移动端画面观测层零权限 CSS 横屏与双端钟差消除
+45. 移动端发送与在途操作 BrandSpinner 动效与状态机分流规范
+49. 移动端输入框上方 Rail 行条交互与同轴贯通对齐规范
+52. 客户端与移动端构建时间与元数据本地时区自适应规范
+53. 移动端表单与设置列表一体化分组卡片（Inset Grouped Card）规范
+54. 移动端重度任务顶格全屏沉浸与吸顶毛玻璃规范
+55. 移动端全屏弹层 Portal 顶层提升与图片手势缩放规范
+56. 移动端 PWA 非侵入式更新与视口溢出防沉底规范
+57. 移动端抽屉与弹出菜单同心圆角几何规范
+60. 移动端列表双向手势与动作圆盘安全边距契约
+61. 移动端高危不可逆操作管理专区卡片规范
+66. 移动端计划评审贴底大抽屉与主次操作收口契约
+70. 移动端输入框内嵌图片草稿与顶栏 Rail 咬合契约
+72. 首屏加载窗口触控意图捕获契约
+85. 移动端横向滚动容器角标零溢出与防裁剪契约
+86. 移动端套餐余量网格对齐与重置倒计时纵向贯通契约
+87. 移动端时间与日期选择主题化抽屉契约
+90. 移动端整页/面板级等待与大场面拉霸动效契约
+91. 移动端二级抽屉高抽屉压制与防底层透出契约
+92. 移动端下拉浮层零文档流挤占与绝对定位契约
+96. 移动端列表容器滚动条槽位恒定防抖规范
+99. 移动端设置项准入与桌面专有入口彻底下架契约
+101. 移动端弹出菜单测量式锚定与实体背景遮蔽契约
+103. 双端 Sidechat 分支输入框圆角同构与幽灵语音按钮及同心圆环契约
+106. 移动端滚动容器顶部动态羽化渐变遮罩与上下对称契约
+107. 移动端模型与思考深度纯净微排版与色彩契约
+118. 移动端长对话首屏加载与流式上滑两级打断与回滚复挂契约
+122. 移动端 Sidechat 语音输入闭环与删除应用内弹窗契约
+127. 移动端全面消除系统原生单选与确认弹层契约
+129. 移动端网络层性能优化与静态缓存契约
+137. 移动端软键盘动态避让与盲区内核兜底契约
+148. 预览放大画布手势与滚动契约
+156. 移动端 PWA 双端全量部署与版本对账契约
+165. 移动端提问气泡中性实体底与大圆角呼吸节奏及 QuestionPin 右对齐去箭头同轴契约
+167. 移动端语音识别异步收尾冲刷与两段式结算契约
+176. 移动端触觉反馈（Haptics）分级标准与可交互元素全链路闭环契约
+182. 移动端二级创建流转就地闭环与常驻吸底在途指示契约
+191. 移动端边到边沉浸式软键盘接管与动效同频契约
+193. 移动端系统消息与公告左对齐及双端同构契约
+194. 移动端权限模式命名与桌面端同构契约
+269. 左滑手势拖拽反馈与状态同源契约
+279. 移动端提问胶囊定位事务与后台续载并发互斥及防拉扯去闪烁契约
+293. 大弹窗/灯箱视口沉浸与悬浮 HUD 及同心圆角关闭按钮契约
+315. 移动端流式渲染每拍成本与 memo 身份稳定契约
+317. 移动端切模型即时乐观更新与主进程广播对齐契约
+332. 手机端首页位置组组头双向滑动动作族与 cwd 下发单一真源契约
+
+### 赛马（模型竞速） → [`docs/agents/race.md`](docs/agents/race.md)
+71. 移动端赛马全链路天体星轨动效与去文字噪声规范
+73. 移动端赛马初审实时预览、断连状态保留与完赛冲线契约
+74. 移动端赛马决策闭环、人工放行二段确认与按需快轮询贴底契约
+76. 赛马结果汇报跨端投影与宿主回看入口存续契约
+80. 输入框上方叠层行条（TopRails）层级顺序与赛马横条原地展开契约
+94. 赛马环节重跑与改选手入口上下文收归契约
+95. 移动端赛马执行过程抽屉与主对话统一流渲染管线契约
+105. 移动端赛马全链路回路与克制苹果风规范
+177. 赛马环节双端名称统一与三选手自适应及产物双列对齐契约
+181. 移动端赛马产物审阅四态状态机与本地摘要降级重试契约
+217. 计划模式方案通道与赛马产物交接契约
+250. 赛马终局性质与双端判据单一真源契约
+255. 移动端赛马审计问题行内 Markdown 渲染与产物抽屉顶栏间距契约
+257. 移动端赛马卡型号名自适应收缩与多余省略号根除契约
+261. 赛马发令角色卡主行核心维度同构与引擎特有模式附属行契约
+271. 赛马审计阶段实时进展可见性契约
+273. 赛马 rail 徽标短名、走针口径与单一 loading 契约
+281. 赛马 AI 初审意见产出物全关口可达契约
+302. 赛马环节产物魔法贴引用与双端闭环及选区快照去重契约
+321. 赛马展示面 claude 别名槽位正名与跨端同源契约
+339. 赛马单选手补跑链失败隔离、剔除清账与泳道陈旧缓存契约
+
+### 引擎适配层 → [`docs/agents/engine.md`](docs/agents/engine.md)
+29. 子代理任务卡动效赋能与极简紧凑状态机
+62. 引擎会话级状态跨端投影规范
+69. 移动端派生会话（Fork/切引擎）历史栈覆盖与草稿继承契约
+79. 移动端会话列表引擎启动态去金点降噪契约
+133. 局域网内置中继端口自愈与父进程看门狗契约
+141. 引擎思考档位值域的模型归属契约
+143. 定时任务编辑表单选择引擎紧凑同构与滚动条消除契约
+145. 子代理委派交由模型自主与 Capability 开关三原则契约
+150. 子代理执行过程转录流与双端对话视图渲染契约
+154. 子代理转录与增量过程流下发契约（强制，2026-09-17 收口）
+158. 引擎原生 Goal 运行时替换（Live Edit）与编辑门禁契约
+169. 移动端用户消息 sent as goal 底部对齐与跨端同构契约
+173. 引擎模型目录可用性守卫与失败自愈及刷新通道契约
+189. 子代理真实派发任务书（taskPrompt）捕获与双端任务卡及转录首条保真契约
+190. 引擎原生 Goal 模式入口显隐能力门禁与不支持整体隐藏契约
+198. 待办槽单一语义契约
+199. 引擎后台任务表达契约：标题取值、派发态识别与双端同构
+200. 引擎接入逐面门禁与公共能力不得重复实现契约
+212. 子代理任务卡执行态三态微标与去复读契约
+213. 子代理用量必须全量入账（同步与异步一视同仁）契约
+218. 引擎上报的累计口径字段必须按帧差分
+225. 子代理转录与工具卡正文的「数据层去截断 / 显示层收缩 / 大正文按需下发」契约
+236. 移动端子代理任务卡双行自适应与动作去重契约
+241. 子代理内嵌卡片视图去悬浮回底 FAB 与任务卡耗时超 60 秒分秒格式化契约
+243. 引擎提问表单（elicitation）全形态分流与「取消 ≠ 作答」契约
+244. 命令卡展开区的引擎命令回显段必须剥除
+247. 适配器的「回合活性」判据必须覆盖全部零协议帧在途形态
+260. 目录型引擎模型展示名跨端投影与移动端同构契约
+263. 引擎进度语义按引擎实际能力选取契约
+265. 移动端新建对话引擎衍生模式一体化附翼收纳契约
+266. 子代理任务卡展开内容区底部留白（移动端 `pb-2.5` / 桌面端 `py-2`）契约
+268. dsh 模式（agent preset）入口收口与会话内可见性契约
+282. 引擎「无此能力」结论必须以探针区分「协议没有」与「本端没读」契约
+286. OMP 引擎 resume 期望模型对齐契约
+295. 移动端子代理后台状态徽标文字垂直居中与留白对称契约
+300. 子代理任务卡底边流光分行受控与单行去重影契约
+303. 引擎挂起态用户停止兑现与杀树期旧代输出隔离契约
+304. 桌面侧栏会话行引擎图标呈现分流与分支多引擎对称契约
+305. 桌面端子代理卡过程流正文左侧对齐与留白呼吸契约
+307. 引擎回合收尾通道与丢帧自愈契约
+309. 引擎机器前缀与显示文本双轨契约
+310. 切换引擎分割线单行精炼与交接明细 ⓘ 弹层渐进式披露契约
+311. 引擎能力判定禁止硬编码、必须走能力面单一真源
+319. 新建会话落地页引擎子模式选择器正下方居中与顶部基石锚定单向推移契约
+325. 引擎展示名双轨制与模式附翼中性色彩契约
+326. 提问/审批流 requestId 全局唯一契约
+333. 引擎提问表单的载荷键、结算信号与在途互斥契约
+334. 引擎配置面「候选项与写入准入必须同源」+「merge 语义配置的 wire 形态与残留如实上报」契约
+336. 引擎 CLI 版本探测缓存失效与升级锚定契约
+338. 引擎能力随会话子模式（preset）分档时的闸口契约
+
+### 会话 / 消息库 / 用量与费用 → [`docs/agents/session.md`](docs/agents/session.md)
+16. 微型辅助状态指示与垂直留白压缩
+17. 新建会话即时快照与启动态直发投递
+21. 首页品牌大标题常驻与 Tab 切换拉霸动效联动
+22. 移动端图片发送压缩与动态超时及队列自动补发保障
+23. 流式正文滴漏平滑与回合收尾无缝交接
+35. 移动端草稿图片自包含 Data URL 闭环与按会话纯内存生命周期
+50. 移动端会话首屏加载期发送与排队禁用守卫
+78. 跨平台项目路径身份与会话分组归一规范
+82. 移动端手势深滑与按钮归档状态解耦契约
+84. 移动端会话列表树形血统导轨与折叠高亮契约
+98. 定时任务绑定目标不设限与并行全局并发窗口信号量受控契约
+100. 会话专属定时任务视图精简与去向抽屉信息/操作层级分流契约
+108. 向用户提问自定义回答全链路持久化与状态机闭环契约
+109. 移动端提问回退原图恢复与草稿闭环契约
+117. 各类魔法贴快照查看与提问回退选区保真契约
+119. 双端会话操作菜单四大功能区块分组与通透分隔线契约
+120. 回合错误自动重试生命周期与未读防打扰及就地取消契约
+126. 定时任务管理面板全局运行态聚合与编辑态互斥契约
+128. 移动端会话上下文压缩主动触发与状态机闭环契约
+134. 侧栏会话成员谓词与展示集同源契约
+135. 总控台会话卡片操作栏悬浮置换与键盘流一键追加契约
+142. 双端已归档会话批量多选与按项目全选交互契约
+144. 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位契约
+155. 自绘标题栏窗口落位校验与拖拽条可达契约
+159. 导航期覆盖层清理与新建会话落地页单一真源契约
+163. 桌面侧栏归档栏目常驻与数量角标轻量化契约
+174. 外部目标项目事件幂等去重与新建会话路由防回退契约
+175. 移动端弹出菜单 CSS 上下文锚定与静止态几何及锚定角进场契约
+178. 用量统计看板专用大数展示与口径解耦契约
+183. 移动端会话树全量宇宙装配与归档穿透挂靠及排序同源契约
+184. 自动化任务体系正名与可见文案和底层标识解耦契约
+186. 移动端底部栏常驻用量与设置双入口同构契约
+188. 双端归档会话批量删除全局互斥闸与实时进度及随时中止契约
+196. 移动端归档搜索卡片右滑还原与左滑删除同构及实时对账契约
+210. 工具卡终态归属：收敛唯一真源在主进程消息库，视图层水合禁改判
+215. 在途用量必须与结算口径分离且可兜底
+216. 模型展示名与计费键必须分离
+228. 无边框自绘标题栏拖拽条与 Portal 浮层的点击归属契约
+229. 移动端回合统计行自适应换行与 Token 统计下沉契约
+230. 会话工作目录预检与自管 scratch 目录豁免契约
+231. AI 会话标题生成 Markdown/JSON 代码块解包与残渣拦截契约
+232. 自动任务触发去向落库与排队结果回填契约
+242. 会话作用域模态弹窗离场快照锁定与开关精准过渡契约
+251. 回合起跑开账与在途快照的「本回合」语义契约
+253. 自动任务启停开关语义收敛为自动调度与纯手动任务无计划隐藏契约
+264. 恢复会话免跑回合即显上下文用量契约
+272. 上下文超窗提示「状态化」契约
+276. 主进程消息库的计数清账与读路径重活归属契约
+278. 持久化状态的「翻案」必须落在主进程权威库，视图侧只许同步
+280. 用量趋势图横轴刻度时间瘦身与基轴同心微圆点契约
+285. 切模型上下文窗口即时同步与满窗自动降切宽限契约
+287. 移动端归档在途回声与乱序让位契约
+289. 浅色模式侧栏选中高亮与会话内局部弹窗零蒙层悬浮规范
+299. 移动端会话选择器 Project 组头独立 Section Header 底衬与树形导轨线同轴贯通契约
+320. 消息库常驻预算与读路径零加载契约
+324. 删除会话的级联完整性契约
+327. 提问回退与投递中止草稿回填全输入面闭环契约
+328. 用户主动停止回合过程块保留现场与已停止状态对齐契约
+
+### 远程控制 / 中继 / 跨端 → [`docs/agents/remote.md`](docs/agents/remote.md)
+19. 远程隐藏会话定位与通知跳转文案精细化
+24. 远程发送队列操作回环确认与状态自愈
+27. 会话锁定防误归档与跨端置顶状态机
+34. 跨端设置重写白名单透传守卫
+40. 供应商凭据链探测与用量配额跨端同构
+41. 已归档会话远程搜索白名单放行与归档专属作用域
+46. 跨端设置增量合并与主进程实时广播防覆盖规范
+63. 跨端目录选择器平滑过渡与多选分流契约
+75. 跨端 RPC 结果 null 语义保真与移动端数据容错契约
+93. 跨端图片灯箱受控画廊与多图切换契约
+123. 跨端纯图片无文字消息发送与全链路放行契约
+130. 移动端远程终端触控原生滚动穿透与包含块遮罩 Portal 提升契约
+160. 状态落盘原子化与远程身份分离防截断契约
+171. Claude Code 模型友好名与网关别名映射跨端同构契约
+214. 中继链路与代理软件共存：域名解析绕行与直连规则兜底契约
+222. 跨端事件推送的收敛与消费契约
+224. 跨端观测面归属契约
+246. 截断类通知的信封序与视图水合权威契约
+274. 硬件性能监控与告警的时长口径、推送门与投影生命周期契约
+283. 跨端排队引导（steer）降级同构与能力短路契约
+284. 用户手动中止与等待队列扣留及跨端同构契约
+308. 远程发送类文本无产品级字数上限与草稿持久化不裁剪契约
+
+### 工作区 / Worktree / Git → [`docs/agents/worktree.md`](docs/agents/worktree.md)
+47. 普通对话与工作区会话元信息分流与防内部临时路径暴露
+67. 跨端编辑态 git gutter 口径统一契约
+77. 待合流分支徽标无界纯色块与去描边契约
+83. 移动端合流抽屉极简无感闭环与就地微动效契约
+88. 隔离工作区快速提交零产出（noop）中性反馈契约
+97. 移动端变更对比在途状态保持与关闭按钮视觉对齐契约
+114. 移动端工作区代码在线编辑与防丢防冲突保护契约
+115. 桌面端文件预览容器全选收敛与大文件降级复制契约
+116. 工作区变更清单多端并发消费与全局刷新闭环契约
+180. 双端隔离区合流改动文件清单全量独立滚动契约
+185. 跨端工作区与项目路径展示基名（pathBaseName）单一真源与盘根防空契约
+187. 数据目录迁移目标前置健康检查与无损复制契约
+207. 并发编辑工作区：红先归因，再认领
+208. 未跟踪产物无 git 兜底：新建与改写文件的两条纪律
+235. 工作区文件预览读盘口径与截断语义契约
+248. 跨端命名工作区位置组与手机端不提供工作区移除入口契约
+249. 多根工作区操作菜单轻量化与外部打开职责分离契约
+262. 移动端工作区与项目分组折叠态天体星轨与去展开横条及名片化设置契约
+288. 新建工作区主目录切换与双端去常驻按钮极简交互契约
+294. 工作区文件预览实时变更监听与代码横向滚动条命中区契约
+318. 命名工作区显示名与空名兜底单一真源契约
+323. 数据目录权威指针与兜底锚点防污染契约
+337. 「资源已消失」判据必须用存在性探针且只认确定不存在
+
+### 内置浏览器 / 电脑控制 → [`docs/agents/browser-computer.md`](docs/agents/browser-computer.md)
+89. 内置浏览器弹出窗双层顶栏对齐与书签条心智契约
+104. 内置浏览器弹出窗会话微胶囊归属标识与点击定位契约
+113. 桌面端网页外链点击与内置浏览器修饰键分流契约
+121. 计划批注重审与计划审批卡生命周期闭环契约
+131. 内置浏览器弹出页与原生客窗策略决策及生命周期契约
+151. 页面操作录制采集与人机区分契约
+152. 本地文件「打开到浏览器」类型闸门契约
+153. 跨文档滚动条真源与手机端非网页 href 禁导航契约
+161. 内置浏览器全量权限自绘确认闸与本对话记忆契约
+164. 跨端魔法贴（文件引用/选区/批注）投影与移动端快照查看及回退还原契约
+179. 桌面端内置浏览器侧栏折叠态图标高亮与感知气泡契约
+197. 内置浏览器下载面板真源与路径不出主进程契约
+209. 内置浏览器网络采集：首次导航前必须过预热闸门；子 target 事件不得透传给 agent 桥
+211. 内置浏览器网络身份（UA）唯一真源与只剥不伪造契约
+226. 内置浏览器「发给 Agent」输入面统一贴图与复核契约
+233. 内置浏览器调试抽屉模态弹窗视口防溢出契约
+267. 内置浏览器窗口几何与缩放口径契约
+
+### 双端 UI 规范 → [`docs/agents/ui.md`](docs/agents/ui.md)
+3. 操作按钮
+6. 操作菜单图标对称与纯净单行
+7. 消息流与输入框呼吸间距
+9. 极简轻量通透滚动条
+10. 折叠列表展开箭头与项手柄同轴对齐
+12. 多语言均衡排版与状态栏/启动屏消线
+43. 圆角同心与药丸（rounded-full）准入契约
+48. 双端 Markdown 技术排版与版面灰度平衡规范
+51. 卡片进行态动效去边缘重叠与品牌星芒脉冲规范
+58. 双端输入框底栏首位等距与控制流去文字纯图标契约
+59. 多层嵌套弹层系统返回键自包含入栈与独立栈帧契约
+64. 双端代码块折叠阈值与剩余行数对账契约
+65. 双端 Markdown 表格容器防溢出与单元格元素列宽契约
+68. 双端 Mermaid 语法容错自愈与沙盒校验契约
+81. 双端工具与任务卡片失败态去红框与中性边框收敛契约
+102. 桌面端模型选择器统一与单体算力卡归口契约
+110. 双端代码编辑卡片真实数据呈现、去伪 M 与 Hunk 折叠契约
+111. 双端现代几何层级与输入框同心贯穿对齐契约
+112. 双端全局搜索视窗交互与直达高亮闭环契约
+125. 悬浮提示动态内容重定位与全等防抖契约
+132. 安全敏感凭据交互反馈与空态显式化契约
+136. 轻量详情卡锁定常驻与外部点击关闭契约
+138. 输入框文件与目录胶囊多处引用与去重拦截放开契约
+139. 全端动效平滑缓动曲线与 DockReveal 轨道右对齐锁死契约
+140. 屏幕边缘发光指示（ControlGlow）控制源分流与安全兜底契约
+147. HTML 代码块沙箱预览与双端同策契约
+149. 列表选择态指示单一真源与去彩色行底契约
+157. 桌面端树形导轨线几何与双端祖先穿透防断线契约
+162. 输入框占位符（placeholder）对比度与全端 ink-faint 规范契约
+168. 桌面萌宠伴随气泡无焦展现与静默预载及多任务生命周期契约
+170. 桌面端输入框有序草稿快照与批量胶囊补插事务化对账契约
+172. 双端长文输入框光标落点继承与末尾兜底契约
+192. 总控台卡片状态徽章配色解耦与已完成统一收敛契约
+195. 桌面萌宠任务态势与总控台展示集同源及伴随气泡内容自适应度量契约
+201. 「提交后迟滞布局」视口锚定与超长提问限高首帧定态契约
+219. 桌面端消除系统原生控件与原生对话框契约
+220. 滚动位置记忆与「程序化回贴 vs 用户滚动」判据契约
+221. 流式贴底跟随的输入层打断与位置归属契约
+227. 搜索结果分组折叠契约
+234. 全工程弹窗关闭按钮 1:1 正圆与顶栏去硬线契约
+237. 气泡文本折叠羽化平直矩形遮罩与禁内部圆角契约
+239. 提问气泡内实体卡片边距对称与纯卡片等宽环带契约
+240. 右侧快捷 Rail 展开按钮四向等距与分割线底边像素级齐平契约
+245. 模型正文的围栏修复与噪声过滤必须共用 `@shared/mdFence` 真源并逐站点接线
+254. 内容型悬浮浮层可交互接管与视口自适应内部滚动契约
+256. 输入框上方行条（TopRails）内部次级说明与正文列垂直基准对齐契约
+258. 桌面萌宠报错态高频抽搐消除与有界报警震颤及持续动效地板契约
+259. 弹出菜单内边距与同心圆角匹配契约
+270. 文本截断与行高下伸部（Descender）安全契约
+275. contenteditable 大段文本落盘通道与保真契约
+277. 模型正文 Markdown 渲染唯一壳收敛与内容检验归一及 prose 兜底契约
+290. 工具调用命令卡三段式视觉隔离与独立标头及复制收口契约
+291. 桌面侧栏首列图标 15px 定宽居中插槽与垂直贯通对齐契约
+292. 总控台双区工作台与三类在途任务行级物理分流契约
+296. 双端输入框一键清空显隐与防失焦及触觉反馈契约
+297. 投递期「未送达」如实回报与乐观气泡收敛契约
+312. 自动任务运行详情「取消剩余」三阶段演进式状态机契约
+313. 错误卡恢复入口双态分流契约
+314. 总控台无条带幽灵占位消除与看板泳道水平贯通契约
+316. 搜索面板开关单一写入者与「取反入口」防重开契约
+329. 三端检索回车提交制与主进程异步检索让位双闸缓存契约
+330. 极小控件翻转动效纯 2D 正射投影与图层退阶闪烁根除契约
+331. 报错卡分层诊断与原文出口脱敏契约
+
+### 工程流程 / 门禁 / 测试 → [`docs/agents/process.md`](docs/agents/process.md)
+4. 滚动守卫与等高骨架
+124. 视觉转写提示词注入守卫与角色防越界契约
+146. Codex 原生协作 Plan 模式与正文启发式门禁契约
+166. Windows 桌面客户端 PE 品牌版本资源注入与开机自启品牌注册表值名及自愈迁移契约
+202. 公共件提取的「收口」契约：禁止半迁移
+203. 测试必须「能红」：可失败性自检与逐出口覆盖
+204. 共享测试替身 + 「真实类公开面」parity 守卫
+205. 护栏/门禁自身的四条纪律
+206. i18n 新增键四处齐备 + 占位符双向一致
+223. 诊断数据的判据必须用「与样本长度无关」的口径
+238. 浮点刻度的跨运行时确定性契约
+252. 静态托管的 hash 产物回落契约
+298. 原子写 tmp 唯一化与写失败不丢数据契约
+301. 系统右键菜单状态查询三态分流与启动静默自愈及偏好持久化事务契约
+306. 瞬态 UI 反馈禁持久化与存量自愈契约
+322. Vite 工具链升级兼容与 Vitest 4 仿真时钟守卫契约
+<!-- agents-index:end -->
 
 ## 常用命令
 
@@ -44,6 +378,21 @@ Claude Code CLI 协议演进与适配状态机契约（强制）：适配层必�
 - 打包闸口两档（`scripts/dist.mjs`）：**通用档**（typecheck + `test/packGate.smoke.test.ts` 测试基建自检，秒级）每个 dist 入口都跑；**全量档**（`npm test`）只在发布态入口（`dist` / `dist:win` / `dist:installer` / `dist:portable`）默认跑。`pack:dir` 是开发自测产物，默认免全量（要跑加 `--full-test`）。理由：全量里有一批负载敏感用例（真 git 子进程 / 墙钟性能断言）在 8 核满载下会假红，会把「打包失败」与「代码有问题」搅成同一信号。**单测超时口径**：全局 `testTimeout` 为 60s（`vitest.config.ts`），显式超时一律 ≥60s —— 真 git/文件系统子进程在满载下会被 I/O 争用顶到 20s 以上，健康用例会精确卡在超时线上假红；超时不削弱断言强度，退化实现照样会红。墙钟性能断言取宽阈值并注明实测依据（隔离值 + 满载值 + 退化基线）。**测试基建自检不可省**：`createRoot` 挂载后清空 `document.body` 却不 `unmount()` 会让 vitest 记 unhandled error —— 用例全绿也把退出码打成 1（2026-09-29 `Composer.goalRounds` 事故，pack:dir 每次必挂）。
 - OS 图标重新生成：`node scripts/gen-icon.mjs` → 产出 `resources/icon.png`
 - 移动端 PWA 双端全量部署（LAN + WAN 对齐）：`npm run deploy:all`（自动检测依赖自愈、本地局域网免重启热生效与云端 VPS 原子部署对账）
+
+### 机器化门禁（棘轮模式：存量记基线，只减不增）
+
+约定：**每条写进本文档的规则，都必须有一个可执行门禁**，且门禁统一编排进 CI。新增门禁必须带 `--selftest` 反例（证明它真会红，而不是永远返回「通过」）。
+
+- **一次跑齐**：`npm run check:ci`（= 调度器 `scripts/run-gates.mjs` 的 `ci-all` 聚合）。本地与 CI 读**同一份**门禁声明，口径不可能分叉；`npm run check:ci:static|behavior|coverage` 对应 CI 三条 lane。`npm run gates:list` 看依赖图。
+- **仓库卫生** `npm run verify:artifacts`：拦住一次性散落物入库（数字名 / `$null` / `.tmp-*` / `patch*.txt` / `__patch_*.py` / `scripts/probe-*.mjs` / `scripts/tmp-*`）。存量见 [清理清单](docs/tracked-artifacts-cleanup.md)，逐个人工确认后 `git rm --cached`（**保留磁盘文件**）再 `--update-baseline` 收紧。
+- **最小规则集 lint** `npm run lint`（oxlint，仅 `no-unused-vars` + `no-floating-promises`）：规则面刻意只有 2 条，不引入风格规则。**改代码时不要顺手全量 `--fix`**（见「改动边界」）。
+- **覆盖率棘轮** `npm run test:coverage && npm run coverage:guard`：按顶层目录（`src/main`、`src/renderer`、`src/shared`、`src/preload`、`mobile/src`）记基线，只许涨不许跌。基线在 `scripts/coverage-baseline.json`。
+- **决策记录** `.agents/notes/`：只在取舍过程值得留存时写（机械改动不写）。强制 `## Alternatives considered` 章节；`archived/` 冻结（sha256 封印，改一个字节即红）。见 [notes/README](.agents/notes/README.md)。门禁 `npm run notes:guard` 已挂进 `typecheck` 链。
+- **会话回放快照** `test/snapshots/<engine>/<scenario>/`：录制的 wire 帧经**真实**适配器归一化后与 `expected.json` 比对，防上游 wire 格式漂移（字段改名/搬层会导致消息静默丢失且不报错）。`CS_SNAPSHOT=replay`（默认，CI 用）/ `record` / `refresh`；后两者需 `CS_SNAPSHOT_ALLOW_WRITE=1` 才写盘。**上游升级导致快照红时，先看 diff 判断新行为是否正确，再决定改代码还是刷新期望**。
+- **持久化版本纪律** `src/main/config/schemaVersion.ts`：单一 `SCHEMA_VERSION` + append-only 迁移（每代一个 `migrate-vN-vN+1`，**永不改写历史迁移**）。迁移前旧文件另存为 `*.v<N>.bak`（**旧文件永不静默改写**），已是当前代则不写盘。
+- **本地 pre-commit 钩子**：`node scripts/install-hooks.mjs` 安装（`.git/hooks` 不进版本库，新克隆必须跑一次）。钩子只对**暂存文件**跑秒级 lint；全量门禁在 CI。
+- **门禁自检**：每个门禁都支持 `--selftest`。改动门禁本身后必须跑它，并在 CI 里保留该步骤 —— 否则门禁可能已经瞎了却没人知道。
+
 
 ## 改动边界（强制）
 
@@ -72,25 +421,9 @@ Claude Code CLI 协议演进与适配状态机契约（强制）：适配层必�
 - 文档由用户自己选择时机编写；用户会切换到便宜的模型专门写文档，执行开发任务的贵模型不负责写文档。
 - 开发回合结束时不要额外产出文档改动。
 
-## 快捷键体系约定
-
-新增全局快捷键一律走 `src/renderer/src/shortcuts.ts` 的 `installGlobalShortcuts` 统一注册，守卫 predicate（`isEditableTarget` / `inTerminal` / `inCodeMirror`）复用该模块；弹层 Esc 关闭用 `src/renderer/src/hooks/useEscClose.ts` 共享 hook。不要再散落写 window keydown。完整键位表见设置页「快捷键」。
-
-## 弹窗点击外部关闭策略（强制）
-
-编辑/输入类弹窗（含表单、文本框、日期选择等有用户输入的弹窗）禁止 click-outside 关闭——防止误触丢失编辑中的数据，只允许通过取消/关闭按钮或 Esc 关闭。通知、只读详情、下拉菜单、图片预览等无输入数据损失风险的浮层允许 click-outside 关闭。确认对话框（纯按钮选择，无输入框）可保留 click-outside 关闭。轻量只读详情卡（如顶栏用量）的外部点击关闭优先采用 document 捕获阶段 pointerdown 坐标命中测试，避免使用全屏阻断遮罩影响底层正文或控件交互。
-
 ## React Hook 规则与静态守卫（强制）
 
 所有 React 函数组件与自定义 Hook 必须在顶层无条件执行，严禁在 early return 之后或在 `if / switch / for / while / try` 等条件/循环块内部调用 Hook（违反会导致前后渲染调度链表错位引发 React #310 错误乃至整树黑屏卸载，2026-08-27 事故）；构建链已通过 `scripts/hooks-guard.mjs`（`typecheck:web` 挂钩）在静态 AST 层面硬性守卫，违规直接阻断编译。
-
-## 可点元素的「可点性」与「点击目标」同源（强制）
-
-任何「点了会发生什么」由运行时状态决定的可点元素（回看入口、条件按钮、按状态切换目标的入口），其**可点性判定**与**点击处理的目标选择**必须抽成同一个纯函数（或同一次求值结果），严禁在两处各写一遍判据——两处判据分叉会产生只有上手才发现的错位：看着能点却点不动、或点了立刻被状态归位弹回等于没点。同时，「当前/正在进行的对象」不算可回看/可重进的历史目标（它是现场不是历史），入口应在无历史目标时保持可见但不可点（`onClick` 不挂），而不是藏起来让人以为功能不存在。2026-09-26 赛马修复回环逐轮回看入口实测踩坑（`@shared/raceTranscript.repairReviewRound`）。
-
-## Tooltip 规范（强制）
-
-所有悬浮提示一律使用本程序自己的 `src/renderer/src/components/Tip.tsx` 的 `<Tip content={…}>` 组件；禁止原生 `title` 属性，禁止再引入其他 tooltip 库或自造浮层。`content` 支持 `string | ReactNode`——多行/表格类内容直接传 ReactNode（自带布局），不要传 `\n` 字符串（Tip 不做 pre-line 处理，换行会被折叠成空格）。数据列表与文本行（如 Headers、URL、日志、键值等）上的文本 Tip 必须携带 `onlyOverflow` 属性，仅在文本实际发生截断省略时才弹出，未截断的简短内容严禁弹窗遮挡。超长截断文本（如侧栏会话标题）悬浮展示完整内容必须搭配 `delay={500}` 防抖延时与 `onlyOverflow` 门禁，避免鼠标划过列表频繁误触发遮挡；结构化浮层（如目录窥探器）严禁复读触发宿主行已有标题/数量等显性信息造成信息冗余，严禁套用带边框小方盒（Box-in-Box）导致浮层笨重；列表项采用极淡微细线（divide-y）一体化排版并依主次属性做视觉阶梯与超长省略保护，应按需声明 `maxWidth`（如 380px）与 `w-max` 动态自适应，保障路径等长内容舒展排版；动态变化内容（如二段确认文案切换）下 Tip 必须在绘制前（`useLayoutEffect`）按最新测量宽高自动重算锚定坐标，坐标未变时复用旧引用阻断重渲染死循环，严禁浮层沿用旧坐标产生错位悬空。可换行内联触发元素（正文链接、行内路径 chip）的锚定必须按 `@shared/tooltipAnchor` 取**指针所在的行片段**，严禁用 `getBoundingClientRect()` 的并集矩形居中（tip 会飘到段落中部、悬在无关文字上）。承载长列表/目录结构等内容型浮层必须显式开启 `interactive: true` 走 hover 宽限接管与 `--tip-avail-h` 视口自适应内部滚动，严禁沿用被动只读模式导致指针无法移入与滚动被拒（见契约 254）。
 
 ## 日志系统规范（强制）
 
@@ -104,683 +437,3 @@ Claude Code CLI 协议演进与适配状态机契约（强制）：适配层必�
 - `data` 只放摘要（id/计数/耗时/路径），禁止正文/payload/消息流（`text.delta` 等事件流绝不入日志）；敏感字段名自动打码，但密钥本身永不入参。
 - IPC handler 抛错由 `src/main/ipc.ts` 的统一 `handle()` 包装自动记 error，handler 内不要重复记同一个错。
 
-## 品牌 loading 动效规范（强制）
-
-所有「进行中 / 等待 / 加载」指示一律使用品牌组件 `src/renderer/src/components/brand.tsx`，禁止通用 spinner。
-实现任何 loading / 等待 / 进行中效果时，**必须先查本节**，按决策树选型，不得引入 lucide / 系统 spinner。
-
-### 三级品牌动效层级
-
-品牌动效共三级，级别越高视觉分量越重，按容器大小和场景语义选择：
-
-#### Lv1 — BrandSpinner（行内脉冲）
-
-```tsx
-<BrandSpinner size={14} />           // 默认 14px，running 态
-<BrandSpinner size={16} spinning />  // 显式 running
-<BrandSpinner size={14} spinning={false} />  // 暂停/停止态：三星定格，不闪
-```
-
-- **动效**：三颗 AI 星芒 ✦✦✦ 错峰脉冲（1.2s 周期，各错开 0.4s），视觉语义 = 「三个 agent 轮流思考」
-- **尺寸范围**：11–18px（`size < 11` 三星退化为灰点，失去品牌辨识度）
-- **适用场景**：按钮进行中态、列表行 loading、输入框附属指示、Toast 角标、任何行内小图标位
-- **典型写法**：`{busy ? <BrandSpinner size={14} /> : <OriginalIcon />}`
-
-#### Lv2 — BrandHero（大场面全叙事）
-
-```tsx
-<BrandHero size={48} />   // 面板级，最小推荐
-<BrandHero size={96} />   // 启动屏 / 空状态页，默认
-```
-
-- **动效**：完整拉霸仪式（3.2s 循环）— 拉杆下压 100° → 弹性回弹 → 机身微震 → 三颗星芒逐颗点亮 → 齐亮 → 同步熄灭；金色三档渐变（`--brand-hi/mid/lo`，暗色为 Onyx 香槟金）
-- **尺寸范围**：≥ 48px（小于 48 细节退化，请降级到 BrandSpinner）
-- **适用场景**：整页/面板级等待（面板宽 ≥300px 且高 ≥60px）、空状态占位、启动屏、仪式感操作（赛马开跑、会话 fork 等）
-- **布局**：居中 flex 列，图标下方配说明文字（如 `正在加载…`）
-
-#### Lv0 — BrandMark（静态 logo，非动效）
-
-```tsx
-<BrandMark size={16} />   // 程序名前缀，size < 20 自动省略窗内细节
-<BrandMark size={24} />   // 含窗内细节的完整线稿
-```
-
-- **动效**：无，纯静态 SVG 线稿
-- **用途**：标题栏 / 侧栏程序名前缀、关于页、版权行等**非 loading 场景**
-- **注意**：不表达任何「进行中」语义，不要用于 loading
-
-### AI 选型决策树
-
-实现 loading / 等待效果时，按以下顺序判断：
-
-```
-需要表达「进行中 / 等待 / 加载」？
-│
-├─ 是会话/任务状态徽章（执行中 / 等待操作 / 被打断 / 已完成…）
-│   └─→ 查「会话状态图标统一映射」表（执行中=BrandSpinner，纯状态=静态圆点）
-│
-├─ 容器宽 ≥300px 且高 ≥60px（面板级 / 整页占位）
-│   └─→ BrandHero size={48~96}（Lv2）
-│
-├─ 行内 / 按钮 / 列表行 / 小区域（容器 < 60px）
-│   ├─ running 态  → BrandSpinner size={11~18} spinning（Lv1）
-│   └─ 暂停/停止态 → BrandSpinner size={11~18} spinning={false}（Lv1 定格）
-│
-└─ 非 loading（程序名 / 关于 / 版权等静态展示）
-    └─→ BrandMark（Lv0，无动效）
-```
-
-### 会话状态图标统一映射（SSOT）
-
-「会话/任务当前处于什么状态」的**状态徽章 / 状态指示**，与「操作进行中」的 loading 是两件事：
-loading 按上方决策树选型；状态指示必须按下表，**全应用同一表达**（同一状态不得一处 spinner 一处圆点）。
-
-| 状态 | 图标 | 写法 |
-|---|---|---|
-| running（执行中，含发送/投递在途 dispatching） | BrandSpinner（Lv1） | `<BrandSpinner size={12~13} />` |
-|starting（引擎启动中；**不是对话进行中**）|桌面侧栏无图标（显时间） / 总控台金点 / 手机端无图标|桌面侧栏直接显示相对时间、不绘制任何图标与圆点（防与未读金点混淆）；总控台等面板单独出现用静态金点；手机端列表不绘制|
-| awaiting（等待操作） | 黄问号呼吸 | `<CircleHelp size={13~14} className="animate-pulse text-warn" />` |
-| interrupted（被打断） | 琥珀静态圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-warn" />` |
-| error（出错） | 红点或红叹号 | `bg-err` 圆点 / `<CircleAlert className="text-err" />` |
-| idle / closed（已完成） | 绿点（看板卡片已完成统一绿点与文字，消除生命周期同文案异色；纯关闭态指示灰点） | `bg-ok` / `bg-ink-faint` |
-| unread（未读） | 金色小圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-accent" />` |
-
-规则：
-
-- 新增或修改任何会话状态展示（侧栏、总控台、计划面板、通知等），必须同步 `src/renderer/src/components/Sidebar.tsx` 的 `RowIndicator` 与 `src/renderer/src/components/mission/SessionCard.tsx` 两处既有实现，禁止同一状态在不同位置长得不一样。
-- 「执行中」是对话进行中语义，一律用 BrandSpinner（Lv1）。**引擎启动中（starting）是引擎生命周期状态，与对话是否进行中无关**：桌面侧栏会话行单独出现时直接显示相对时间、不绘制任何图标与圆点（防误判为未读小黄点），总控台等面板单独出现时用静态金点（可配「正在启动」文字），不得用 BrandSpinner / 流光 / 呼吸动效；手机端列表一律不绘制指示图标（用户决策：移动端无人关注引擎握手进度，勿把金点移植回手机端）；仅当 `starting` 叠加发送或主进程投递在途（dispatching）时，才按对话进行中展示。
-- 状态徽章行内 BrandSpinner 推荐 12–13px（侧栏 13 / 总控台 12），保持 11–18px 红线内；行内需配状态文字时保持 `gap-1` 混排。
-
-### 硬性规则
-
-- 禁止 `lucide Loader2` / `animate-spin` / `animate-pulse` 表达 loading；禁止无动效的纯文字「加载中…」——文字可保留，但必须搭配 BrandSpinner 或 BrandHero。
-- 图标按钮的进行中态写法：`{busy ? <BrandSpinner size={n} /> : <原图标 />}`。
-- 面板横幅类等待（宽 ≥300px、高 ≥60px）必须用 `BrandHero`，不要塞 15px 以下的 BrandSpinner（三星过小会退化成「三个灰点」，无品牌辨识度）。
-- 暂停/停止态用 `<BrandSpinner spinning={false} />` 定格，不要让动画误导「仍在运行」。
-- 品牌动画不加 `prefers-reduced-motion` 降级——loading 是运行状态语义而非装饰（历史决策，勿「规范化」回来）。
-- 同一状态语义全应用必须同一表达（见「会话状态图标统一映射」），禁止一处 BrandSpinner、另一处呼吸灯圆点表达同一个「执行中」。
-- 进行态文字禁止把 `background-clip:text` / `-webkit-background-clip: text` 渐变遮罩直接挂到正文：遮罩绘制路径丢 LCD 亚像素抗锯齿，文字发虚。如需流光动效，一律用 `.activity-text` + `data-text` 双层流光（底层 `ink-faint` 实色文字保 LCD 清晰，`::after` 以 `content: attr(data-text)` 复制一层、只让这层高光 ramp 到 `--shimmer-hi` 走遮罩流光——全主题 `--shimmer-hi` 统一为 `var(--ink)` 主墨色拉开对比度，波形统一为 `38%~62%` 紧凑短光束搭配 `44%/56%` 处 `color-mix 60%` 双翼羽化，光斑聚拢在 2~3 字符宽轻盈掠过，杜绝过宽大面积发黑或窄尖峰闪黑带）并搭配 BrandSpinner。进行态文字一律中性墨配色、不用金色。思考深度等静态配置文字严禁挂载流光动效（动效专属于在途进行态）；思考深度各档位（含最大档）双端同构统一采用中性墨色（`text-ink-soft`，与普通档完全一致），不加粗（保持 `font-medium`）、不带金色、无流光动效，界面克制纯净。
-- BrandSpinner 内部默认绑定品牌主体色（`var(--accent)`），无需调用方手动传参；仅在定制语义（实色按钮 `color="#fff"`、警告 `text-warn`、错误 `text-err`、定格 `text-ink-faint` 或大占位 `var(--brand-star)`）时显式覆盖；文字与图标混排时，文字保持中性墨色流光，图标保持金色主体色，严禁把 BrandSpinner 与文字打包置于同色深灰容器中。
-- **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、引擎启动中（starting）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中」是进行中语义，必须用 BrandSpinner，不适用本例外。
-
-### SVG 动效技术红线（改 brand.tsx 时）
-
-- 渐变必须 `gradientUnits="userSpaceOnUse"`——纯横/竖线段的 objectBoundingBox 为零面积，渐变会失效导致线段不渲染。
-- 定位平移必须放外层 `<g transform="translate(…)">`，动画类只挂内层元素——CSS 动画的 transform 会整体覆盖元素自身的 SVG transform 属性，同层会让图形飞回原点。
-
-
-
-## 页面过渡动画规范（强制）
-
-所有页面级视图切换（全屏覆盖层弹出/收起、模态弹窗开合）必须有优雅的进/出场动画过渡，禁止硬切（瞬间出现/消失）。
-
-### 基础设施
-
-- **`useOverlayTransition(open, duration?)`** — `src/renderer/src/hooks/useOverlayTransition.ts`：页面过渡状态机 hook。接管「关闭时保持渲染播离场动画」的生命周期，返回 `{ mounted, stage }`（`stage: 'entering' | 'visible' | 'leaving'`）。所有覆盖层/弹窗组件必须使用此 hook 而非直接 `if (!open) return null`。**内部状态翻转必须用 `useLayoutEffect`（勿改回 `useEffect`）**——见下方硬性规则「useLayoutEffect 红线」。
-- **`useMenuAnimation(open)`** — `src/renderer/src/hooks/useMenuAnimation.ts`：下拉浮层/悬浮小窗开合状态机，返回 `{ menuOpen, leaving }`（`leaving` 期间挂 `pointer-events-none`）。默认时长 `MENU_SWAP_MS=160ms`（与 pop-in/out CSS 同步）。**同样必须用 `useLayoutEffect`**。
-- **CSS 动画类** — `src/renderer/src/styles/index.css`：
-  - 全屏覆盖层：`overlay-slide-in` / `overlay-slide-out`（右侧滑入 + 淡入，280ms）
-  - 模态弹窗本体：`modal-scale-in` / `modal-scale-out`（中心缩放 + 轻浮，200ms）
-  - 模态弹窗遮罩：`overlay-fade-in` / `overlay-fade-out`（纯淡入淡出，200ms）
-  - 侧栏分组折叠/展开：`group-collapse` + `.expanded`（CSS grid-template-rows 0fr↔1fr，240ms，`cubic-bezier(0.32,0.72,0,1)`）
-  - 主视图淡入：`view-enter`（淡入 + 轻微上浮，220ms）
-  - 下拉弹出菜单：`pop-in` / `pop-out`（缩放弹入弹出，160ms，配合 `useMenuAnimation`）
-  - RightDock tab 条开合：`tab-in` / `tab-out`（右滑入/滑出，160ms）
-  - RightDock 内容面板切换：`panel-in`（右侧滑入 + 淡入，240ms，`cubic-bezier(0.32,0.72,0,1)`）
-  - RightDock 展开/收合：`DockReveal`（CSS grid-template-columns 0fr↔1fr，280ms，`cubic-bezier(0.32,0.72,0,1)` + 外层 `justify-end` 轨道右对齐）
-
-### 用法模式
-
-#### 全屏覆盖层（设置页、用量统计等 `absolute inset-0 z-30` 的页面）
-
-```tsx
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
-
-const { mounted, stage } = useOverlayTransition(open);
-if (!mounted) return null;
-
-return (
-  <div className={`absolute inset-0 z-30 … ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
-    …
-  </div>
-);
-```
-
-#### 模态弹窗（定时任务、归档会话、赛马配置等 `fixed inset-0 z-40` + 居中卡片）
-
-```tsx
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
-
-const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
-if (!mounted) return null;
-
-return (
-  <div className={`fixed inset-0 z-40 … bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
-    <div className={`… rounded-2xl bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
-      …
-    </div>
-  </div>
-);
-```
-
-#### 侧栏分组折叠/展开（Workspaces / Projects / Chats 等分组）
-
-```tsx
-import { CollapsibleGroup } from './CollapsibleGroup';
-
-<GroupHeader collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} />
-<CollapsibleGroup expanded={!collapsed}>
-  {/* 分组内容 */}
-</CollapsibleGroup>
-```
-
-`CollapsibleGroup` 利用 CSS `grid-template-rows: 0fr↔1fr` 实现高度平滑动画，内容高度任意变化均可自适应。首次渲染 expanded=true 时跳过动画（避免页面加载时全部分组一起滑出）。
-
-#### 主视图切换（NewSessionView / MissionControl / ChatView / RaceView）
-
-主内容区域视图切换（条件渲染 unmount/remount）时，外层 div 加 `view-enter` 类即可获得淡入 + 轻微上浮动画：
-
-```tsx
-return <div className="view-enter flex h-full ...">…</div>;
-```
-
-#### 下拉弹出菜单（输入框 + 号 / 模型选择 / 思考深度 / 权限选择）
-
-使用 `useMenuAnimation(open)` 管理离场动画生命周期，`pop-in` / `pop-out` CSS 类控制弹入弹出，`overlay-in` / `overlay-out` 控制遮罩淡入淡出：
-
-```tsx
-import { useMenuAnimation } from '../hooks/useMenuAnimation';
-
-const [open, setOpen] = useState(false);
-const { menuOpen, leaving } = useMenuAnimation(open);
-
-{menuOpen && (
-  <>
-    <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} />
-    <div className={`… ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>…</div>
-  </>
-)}
-```
-
-#### RightDock tab 条与内容面板（右侧辅助面板开合 / 切换）
-
-- **tab 条开合**：`DockTab` 始终挂 `tab-in`（新增 tab 滑入）；关闭走延迟卸载——先把 tab id 记入 `closingTabs` 集合播 `tab-out`（160ms），动画结束后才真正调 `onCloseTab`，两处卸载时机与 CSS 时长同步（RightDock 内 `requestCloseTab` 已封装，新增 tab 关闭必须走它）。
-- **内容面板切换**：条件渲染的面板（SideChat / PlanDoc / Browser / Computer / pending）根元素挂 `panel-in`，随挂载播放滑入动画；终端面板用 `hidden` 保活缓冲，可见时挂 `panel-in`（display:none→flex 会重新触发 animation，每次唤起都重播）；WorkspacePanel 内部文件↔变更切换用 `key={tab}` + `panel-in` wrapper 重播。
-- **RightDock 下拉**（「全部标签页」列表 / "+" 菜单）：同 `useMenuAnimation` + `pop-in`/`pop-out` 模式。
-
-### 硬性规则
-
-- **禁止硬切**：新增任何全屏覆盖层或模态弹窗时，必须使用 `useOverlayTransition` + 对应 CSS 动画类。直接 `if (!open) return null` 无过渡的写法会被 review 打回。
-- **时长同步**：CSS keyframes 时长必须与 hook 的 `OVERLAY_DURATION`（280ms）/ `MODAL_DURATION`（200ms）保持一致。修改任一处时必须同步另一处。
-- **离场期 pointer-events**：离场动画期间 CSS 类已自带 `pointer-events: none`（`overlay-slide-out` / `modal-scale-out` / `overlay-fade-out`），不要重复添加。
-- **缓动曲线**：全屏滑入用 `cubic-bezier(0.32, 0.72, 0, 1)`（与侧栏滑动同曲线），模态弹入用同一曲线，弹出用 `ease-in`。结构性位移与大面板开合（DockReveal / group-collapse / panel-in / sheet-dock / Segmented 胶囊）一律采用平滑减速贝塞尔曲线（`cubic-bezier(0.32, 0.72, 0, 1)` 或移动端 Decelerate `cubic-bezier(0.22, 1, 0.36, 1)`），严禁使用末端缺乏阻尼刹车的裸 `ease-out` 或线性动画。
-- **useLayoutEffect 红线**：`useOverlayTransition` / `useMenuAnimation` 的状态翻转**必须保持 `useLayoutEffect`（勿改回 `useEffect`）**——`useEffect` 在浏览器绘制后才跑，open→false 时派生值（`menuOpen=open||leaving` / `mounted=open||stage==='leaving'`）会先变 false 把浮层**硬切卸载一帧**、effect 再置 leaving 重挂载播离场动画——表现为「闪一下 + 离场动画根本没播」（pop-out/slide-out 每次都是先硬切消失再重挂载）。`useLayoutEffect` 绘制前同步跑、二次渲染合并进同一帧。改回 `useEffect` 会重新引入此 bug（实测踩坑）。
-- **动画只用 transform/opacity；will-change 只给离场类**：进场/常驻类（`view-enter` / `panel-in` / `tab-in` / `pop-in` 等）不再挂 `will-change`——它们常在动画结束后继续留在 DOM，常驻 `will-change: transform, opacity` 会让整棵子树停在 GPU 合成层，小号文字纹理化后丢失亚像素抗锯齿、表现为发虚（Windows 低 DPI 尤甚，2026-08-18 清晰度收口）。只有 `*-out` 离场类（动画结束即随 DOM 卸载）保留 will-change 防首帧掉帧。新增动画**只用 transform/opacity 两个 compositor 可处理属性**（不触发 layout/paint），禁止动画 layout 属性（margin/top/width/height 等；侧栏折叠的 `grid-template-rows` 是唯一例外，见下条）。
-- **group-collapse 禁 opacity（侧栏分组折叠）**：`.group-collapse` 容器**禁止加 opacity 过渡**——侧栏频繁重渲染（会话状态变更等 store 更新）时 `opacity 0→1` 过渡会被样式重算意外重播、分组内容闪烁；`grid-template-rows: 0fr` + 内层 `overflow:hidden` 已足够隐藏折叠内容。内层 `.group-collapse-inner` 已挂 `contain: layout style` 隔离 grid 过渡的重排范围，勿移除。
-- **大小窗串行衔接**：`fixed z-50` 浮层与 `z-30` 覆盖层同屏时，浮层层级更高会叠在覆盖层之上——浮层收起与覆盖层开启动画必须**串行**（先播完浮层收起再开覆盖层，延迟 = 浮层收起动画时长）；悬浮触发的浮层在「覆盖层已打开、或正等串行开覆盖层的窗口期」内不得弹出（守卫在 show 的延迟回调里查覆盖层 open 状态 + 等待定时器，按同类实现`show()`/`openBig()` 的 `bigTimer` 模式）。
-- **fixed 定位必须 portal 到 body**：主视图根挂 `view-enter` 动画类；虽然该 class 已不再常驻 will-change（见上条），但动画运行中的 transform 仍会暂时让 fixed 后代相对该元素定位，按视口坐标（getBoundingClientRect）定位的浮层会偏移。主视图内任何 `position: fixed` 浮层（下拉、tooltip 等）一律 `createPortal(…, document.body)`（RightDock 下拉、DotMenu、Sidebar 菜单已接入）。
-- **已应用的组件**：SettingsView / UsageView（全屏覆盖层）、ScheduledView / ArchivedView / RaceSetup / RoleTuneDialog（模态弹窗）、Sidebar 四大分组 + WorkspaceGroup / ProjectGroup（折叠展开）、NewSessionView / MissionControl / ChatView / RaceView（主视图淡入）、Composer 全部弹出菜单（pop-in/pop-out）、RightDock tab 条 + 内容面板 + 下拉（tab-in/tab-out/panel-in/pop-in）、用量悬浮小窗（pop-in/pop-out + 大小窗串行）已全部接入。新增同类组件必须遵循。
-- **主视图动态列表独立限高与内部滚动防顶出**：主视图（如 `NewSessionView`）整体居中且主视口 `overflow-clip` 时，内部动态衍生列表（Projects/Workspaces 等）严禁无界平铺；必须抽取常量显式封顶（`maxHeight`）并开启内部静默滚动（`overflow-y-auto overscroll-contain scroll-quiet`），确保顶部引擎选择器等核心入口在任何条目数量下均锁定在可见视窗。
-- **滑动高亮胶囊几何与宽度同构（导航/分段选择器）**：选项切换的平移高亮胶囊（如 `SettingsView` 侧栏导航、`NewSessionView` 引擎选择、`Segmented` 组件）必须严格基于选中按钮真实 DOM 测量（`left: el.offsetLeft, width: el.offsetWidth`）并保持 `rounded-lg/rounded-md` 圆角；严禁改写为 `left: 0; width: 100%` 直角通栏或添加单边偏移（如 `PILL_PAD_L`），确保未选中 hover 态与选中态的背景尺寸、位置与圆角 100% 同构对齐，切项与悬停期间宽度恒定无跳变。
-- **浮层防悬空 scroll 监听与内部滚动穿透隔离**：为防止页面滚动时 fixed 浮层与锚点脱节悬空而在 `window` 上捕获监听 `scroll` 关闭浮层时，回调必须首先判断事件源是否位于浮层内部（`popRef.current?.contains(e.target as Node)`），若在内部必须直接忽略，严禁将浮层自身内容滚动误判为页面滚动而意外收起；同时浮层内可滚动列表必须挂载 `overscroll-contain`，杜绝边缘滑动穿透联动外部页面。
-- **下拉浮层二级导航头规范（Header Bar）**：从主菜单深入二级子视图（如子代理模型选择）时，顶部严禁使用普通菜单项或名词（如「主模型」）充当返回按钮（易被误判为页面标题或选项引发层级倒错）；必须采用带返回箭头的二级导航头（`‹` + 当前视图标题，如 `‹ 子代理模型`）并配合整行点击大热区与底部分割线，与主菜单入口文案 100% 同构，消除操作歧义。
-- **输入框底栏响应式收纳与平滑动效规范**：控件条挤压收缩时，核心认知资产（模型名与发送按钮）死守到底，严禁无视可用宽度对模型名施加 `max-w-[100px]` 等死板截断限制；左侧低频与模式开关必须按留存优先级（Plan > Permission > Swarm > Race > Goal）单项精确识别逐个收纳进 `+` 菜单，禁止一锅端打包粗暴收起；收纳与展开必须通过 `AnimatedBarItem` 包装实现 200ms 平滑进出场动效（宽/透明度/微缩放协同），并以负 margin 消除 Flex 容器 gap；`AnimatedBarItem` 容器挂载 `overflow-hidden` 与 `scale(transform)` 会裁剪后代浮层并将 `position:fixed` 降级为相对本容器定位，其内部子控件的弹出层（如 `PermissionPicker` 权限菜单、`RaceToggle` 赛马菜单、`ContextRing` 上下文卡片）必须严格通过 `createPortal(..., document.body)` 逃逸至顶层并按触发按钮 rect 执行 fixed 定位，严禁就地 absolute/fixed 渲染导致浮层被裁成 0 高度。
-- **文件树与上下文浮层菜单防遮挡与锚定规范（强制）**：无论向上翻转还是向下展开，右键菜单等上下文浮层任何时候都严禁遮挡触发目标所在行（`rect.top` ~ `rect.bottom`）：向下展开时顶部锚定在目标行底边下方（`top = rect.bottom + GAP`），向上翻转时底部锚定在目标行顶边上方（`bottom = vh - rect.top + GAP`），两向均留 $4\text{px}$ 呼吸间隙，目标行完整高亮暴露；下方可用高度不足（$< 430\text{px}$）且上方空间更充裕时必须自动向上翻转（Flip-Up），并结合 `maxHeight` 约束与 `overflow-y-auto overscroll-contain scroll-quiet` 确保不溢出视口。
-- **桌面萌宠与伴随气泡进离场与视口边界守卫**：萌宠（PetWindow）与伴随气泡（PetBubbleWindow）全链路严禁瞬间显隐硬切；萌宠出现必配果冻冒泡弹入（`pet-spawn`），离场（恢复主窗、失焦复原、点击萌宠）必须经主进程状态机下发 `pet:leaving` 播完 200ms 潜水钻回动画后再调用 `win.hide()`（支持重入打断自愈）；气泡全量隐藏（超时、鼠标离开、任务切换）必须走 160ms `bubble-out` 柔和渐隐收拢后再隐藏窗口；伴随气泡指示箭头必须按目标中心与气泡视口的绝对几何差动态 clamp 锚定在安全圆角内（`[33, BUBBLE_W-33]`），严禁硬编码固定百分比导致边缘脱节；紧凑独立小窗（如 100×96 萌宠）内部件旋转必须结合透视形变（scaleY+translateY）严格收在物理包围盒内（如拉杆旋转约束在 $\le 10^\circ$ 并伴随透视缩短），严禁大幅甩出窗口透明边界导致光栅化硬切；伴随气泡展示（`showBubble`）必须通过 `showInactive()` 无焦展现，严禁因缺省显式展现调用导致窗口滞留隐藏态或抢占前台焦点；萌宠就绪时必须调用 `bubble.warmup()` 静默预载并结合 `did-finish-load` 补发数据，杜绝首次冷启动延迟与 IPC 丢帧；多任务活跃采集必须覆盖 `isDispatching` 并排除已归档会话。
-
-## 行内混排对齐规范（强制）
-
-单行内混排「图标/刻度/spinner + 不同字号、不同字体（sans/mono）的文字」时（工具行、状态行、卡片头、队列行等），一律按此配方，已全量实测（基线 delta = 0，图标/文本中心差 ≤1px）：
-
-1. 行容器用 `items-baseline`；**非文本项**（图标、刻度条、BrandSpinner、徽章 chip、按钮）一律加 `self-center`。
-2. 当行内最高项不是文字（图标按钮 19/20px、或定高行）时，**主文本 span 的行高必须设为行内容高**（如 20px 行用 `leading-[20px]`，GoalBar 用 `leading-[19px]`）让文本盒填满行——否则 baseline 文本组顶格打包、图标却居中，二者错位（竖线与 Ran 错位、loading 与 Exploring 错位都是这个病）。
-3. 文本天然是最高项的行（`text-ui` 13/20、卡片标题行）直接 `items-baseline` 即可，无需改行高。
-4. **禁止用 `leading-none` 修混字号对齐**——em 盒居中 ≠ 基线对齐，sans/mono ascent 比例不同，实测反而更糟（-1.5px → -1.75px）。
-5. svg 直子的图标按钮一律 `flex items-center justify-center`（inline 按钮里 svg 按基线排版会偏高 ~2px）。
-6. 输入框胶囊（`.oc-file-chip`）：外对齐 `vertical-align: text-top`（不能用 baseline——首 flex 项有无基线三种胶囊各不相同）；内部小字（`</>`、行号）`line-height: 1`。
-7. 聊天正文行内代码胶囊（`.md-body :not(pre) > code`）：居中校准 = `inline-block + line-height:1` 收行盒 + 上下对称 padding（0.3em；旧版上薄下厚 0.2em/0.4em 实测过度补偿，墨迹心偏高 ~1–1.2px）+ `vertical-align: 0.10em` 上抬至 CJK/拉丁视心中点（0.2em 时 CJK 偏高 1.9px、拉丁偏高 0.6~0.9px；0.10em 后 CJK 收敛 ≈0、拉丁偏低 ≤1.3px——CJK 为用户主感知路径，优先收敛）+ 回退栈插 DengXian（等线墨迹心天然低 ~0.5px，拉丁/CJK 同收敛 ±0.5px 内；非 Windows 无等线落回 monospace 原行为）。**禁止加 `overflow:hidden`/`text-overflow`**——overflow 非 visible 的 inline-block 基线退化为盒底边，胶囊整体飞天 ~11px；超长胶囊用 `max-width:100%` 盒内换行兜底。完整实测推理见 index.css 该规则上方注释。
-8. BrandSpinner 全实例相位已由 `animationstart` 监听把 `startTime` 钉零全局同步——不要在实例上用 `Date.now()` 之类重算 `animation-delay`（重渲染会重定时导致漂移）。
-9. **行内胶囊与正文语种混排的纵向对齐（强制）**：胶囊（`.md-body code` / `.file-chip` / `.oc-file-chip` / 任何新增行内胶囊）插入正文中与 CJK/拉丁文字混排时，胶囊墨迹质心相对邻居文字的纵向偏差收敛到 ±1px 内是**设计契约**——任何「魔法贴里文字偏高/偏低」的反馈都属本契约被打破，需以「按语种微调 vertical-align / transform」收口而非修邻居文字：① 行内代码胶囊 `.md-body code` 走 `rehypeCodeContext` 注入 `code-latin-ctx` 区分上下文 = CJK 邻居保持 `vertical-align: 0.10em`，**纯拉丁上下文降至 0.06em**（实测 0.10em 英文偏差 −1.2px、0.06em 收敛 −0.2px——详见 index.css ⑤ 号注释与 2026-08-13 复测）；② FileChip（AI 正文可点文件 chip，`align-baseline` 锚定 = 图标 border box 底边）：15px/1.7 真实正文实测锚定几何居中（混合字形 ≈+0.1px、纯小写路径串 −0.03px），但人眼对「纯小写拉丁串 x-height 带 vs CJK 中间带」仍有亚像素级偏高感知（用户实拍裁决「还要再低一点」）——最终定案 **`.file-chip` 基础下移 1px + `.md-body button.code-latin-ctx` 同值 1px 覆盖**（latin 场景**勿叠加成 2px**：latin 只需补拉丁视心天然低 ~1px 的差额，实测 −0.21px 收敛）；实现用 `position: relative; top: 1px` 而非 translateY——2026-08-20 文字模糊排查定案：1px 整数档二者视觉位移相同，但常驻 transform 会让胶囊进合成层、文字丢 LCD 亚像素抗锯齿变灰阶 AA 发虚，relative 不产合成层保 ClearType；**dpr=1 下无稳定 0.5px 中间档**（transform 0.5px 被光栅化吸附成整 1px、relative top 0.5px 按各行 y 坐标小数部分随机吸附 0/1px 行级混沌）——0/1px 二选一，0px 已被实拍判偏高，取 1px（纯小写路径质心 +0.93~0.99 贴契约上限、混合字形 +0.49~+1.10）；此前曾因 13px 孤立测试页失真误判「偏高 −0.8/−1.9px」加过「基础 1px + latin 2px + 组件内文字 span translate-y-px」共三层下移，真实环境叠加偏低 +2.1px（用户实拍「明显偏低」），已撤除——组件内文字 span **禁止 translate-y-px**（同属 13px 失真校正）；③ `.oc-file-chip`（输入框 + 用户气泡共用，`text-top` 盒几何对齐）实测无明显语种偏差，**不要画蛇添足加 transform 上移补偿**——曾误判偏下加 `translateY(-2px)` 导致真实输入框里偏高，已回滚；其**内部**小字（`</>` 图标 / 行数徽标）则是另一回事——10px Consolas 字形墨迹心天然高于 12.5px 纯小写文件名（app-ui/main.ts）~1.2~1.9px（2026-08-14 用户实拍「app-ui 偏低」复测确认，em 盒同心 ≠ 墨迹同心），已统一下移 1px（relative top，同上不产合成层）向文件名收敛（两两差 ≤0.9px，整簇相对盒心仅低 ~0.6px）——该 1px 是内部重平衡、不碰外部 text-top 对齐，勿回退；实测基建 `scripts/oc-chip-probe.cjs` + `oc-chip-test.html`（双墨迹检测：浅色文字 + accent 金徽标分通道识别）；④ 新增行内胶囊**必须在真实环境实测**（墨迹质心差 ≤1px）才能认为对齐合格：真实编译产物 CSS（`npm run build` 后 `out/renderer/assets/*.css`）+ 完整复刻组件真实 DOM/类名 + 真实字号上下文（`.md-body` = 15px/1.7，`text-ui` = 13px/20px）——**孤立手写测试页两次失真**（13px 页面测 oc-file-chip 误判偏下、测 FileChip 误判偏高，方向均与真实环境相反），实测基建 `scripts/chip15-probe.cjs` + `chip15-test.html`（Electron 离屏截屏按 probe rect 分离墨迹算质心，ToolLine 另有 `scripts/_align-probe.cjs`）；⑤ 改动任何胶囊对齐值前先看 `index.css` 注释链（已含实测推导），不要凭直觉调 padding/margin；⑥ 工具明细行与活动窗行（`ToolLine` / `ToolRow` / `CompactRow` / `ThinkRow`，统一定高 20px）：行容器统一用 **`items-center gap-2`**，文本 span 挂 **`leading-none`**（em 盒与 20px 容器同心）；左侧刻度条高度统一为 **`h-[9px] w-[3px]`**（精准匹配 12px 字体大写 Cap-height ~8.5px，严禁 11px/12px 过高导致顶端耸出悬空），在 14px `<RowIconSlot>` 中依靠自然居中，**严禁添加 `translate-y` 手动补丁**；整行刻度条中心、动词中心与命令行 mono 文本中心在 $y=10.0\text{px}$ 一线贯穿（垂直中心残差 $0.00\text{px}$，彻底根除竖条浮空错位感）。总控台定时任务行（CronRow，MissionControl.tsx）同法实测收口：行 `items-baseline` + 全部文本 `leading-[19px]`（行内容高 = 19px 图标按钮）+ cron chip / 按钮组 `self-center`；chip 挂 `relative top-px` 补齐 self-center 盒中心与 baseline 文本墨迹低 ~1px 差额；一次性任务（`task.onceAt != null`）自然语言标签用 `font-sans` 避免 monospace 中文字形回退上浮失真（修复后一次性/普通/多 cron 残差均在 ±0.59px 内）；mono 的 `*` 字形天然上浮 2.7px（相对 eta 文字质心），拆成 `inline-block translate-y-[1.5px]` 后与同行数字质心残差 0.1px；定时任务行终止/暂停与会话卡片统一收归 OctagonX 八角停标，上下左右严格对称天然居中（旧版 Power 图标已弃用；Search/Play/OctagonX 图标在 baseline 配方下本就 ≤0.31px，不要套 ToolLine 的图标统一下移）；实测脚本 `scripts/_cron-align.cjs` + `_cron-once-probe.cjs`。
-10. 上文 6/7/9 条背后的共性原则——**box 几何 / baseline / vertical-align 数值三种对齐方式会因中英文墨迹视心高度不同产生不同方向的偏差**：盒几何对齐（text-top）对齐到 em 盒顶，与语种无关；baseline 锚定胶囊位置固定、视觉偏差全由邻居文字视心差异承担（胶囊内 mono 文字自身视心低 + 基线衰退会偏移）；vertical-align 数值（N em）相对基线抬高 N em 同样受基线位置影响。**选哪种对齐 + 需不需要数学校准 = 取决于胶囊是否与外语种混排**——纯中文环境三类等价；中英混排必须按第 9 条实测校准。
-11. **单行左侧图标/刻度与展开时间线中心对齐（强制）**：工具行（`ToolLine` / `ToolRow`）、思考行（`ThinkingBlock` / `ThinkRow`）、摘要行（`ToolSummary`）左侧一律使用 14px 定宽定高居中插槽 `<RowIconSlot>`，使 13px 图标、12px/14px spinner 与 3px 竖刻度在同一垂线上绝对中心对齐（残差 0.0px）；其下级展开手风琴容器的左边框统一为 `border-l-2` + `ml-[6px] pl-3.5`，使 2px 边框中心（x=7px）与上方 14px 插槽中心线（x=7px）精确贯通。**卡内分段块（任务书 / 结果摘要等）的 markdown 左缘强调条同用该口径**，且段在**已自带 padding 的容器**内必须走 `bare` 档（段不再自带 `px-3`），否则比同卡过程流多缩进一格、三轴（卡头图标 / 强调条 / 过程流行图标）对不齐。**严禁「分隔线 + 底缘扫描线」同位叠线**：卡头挂 `card-sweep` 时，其正下方紧邻的行（在途进度行等）不得再挂 `border-t`，分段改由底衬色承担；同理「容器已有 `border-t`」时其内嵌段不得再叠一条。
-12. **编辑卡片行数统计与 DiffStat 双列网格规范**：文件编辑卡片（`EditCard`）与输入框上方变更卡（`ChangesBar`）共享 `DiffStat` 双列网格（`gridTemplateColumns: ${colCh.addsCh}ch ${colCh.delsCh}ch`，保底 `4ch 4ch` + `gap-x-2` 8px 恒定间距）；严禁倒退为平铺的 `min-w-[3ch]` 伪对齐（会产生单数字 13.2px 幽灵空格及三位数挤推错位）；`EditCard` 不渲染任何独立展开折叠箭头/按钮 —— 这类卡默认即支持展开折叠，整卡（卡头行）就是开关（有明细时点击卡面任意位置展开/折叠卡内 diff，无明细但可定位时回退跳变更面板；右侧在变更面板中打开的独立冗余按钮与 32px 动作槽位已按用户裁决移除）；卡面采用纯净整卡交互与 `px-3` 对称内边距；单边增删时缺失列采用 `invisible` 占位保列位不塌缩；减号一律使用数学真减号 `−`（U+2212）；双端增删两列均依靠 items-baseline 与 leading-none 锁定同一自然文本基线，严禁在加减列挂载 relative top-px 等多余偏移打破物理字形基线。
-13. **句子内按键胶囊与文字混排规范（`<kbd>`）**：在自然语言句子中混排 `<kbd>` 按键小胶囊时，胶囊必须使用定高 `inline-flex h-4 items-center justify-center leading-none px-1.5`（严格定高 16px，严禁依赖字体默认 line-height 导致 21px 盒体外凸下垂）+ `relative -top-px`（补偿汉字字形墨迹天然偏上的视心差额，使字母基线与汉字基线、质心绝对横向贯通），提示文本严格按分段 i18n key（如 `pressKey`/`toStartOr`）拼接，杜绝硬编码。
-14. **桌面侧栏状态指示与操作槽位 17px 定宽贯通及二段确认规范（强制）**：侧栏会话行（`SessionRow`）右侧状态指示器（`RowIndicator`）为所有状态图标与圆点（未读金点 `bg-accent`、被打断琥珀点 `bg-warn`、BrandSpinner loading、CircleHelp 问号、CircleAlert 叹号等）统一采用 `w-[17px] h-[17px] flex items-center justify-center` 定宽居中插槽，与悬浮归档按钮（13px 图标 + `p-0.5` 2px 内边距 = 17px）中线绝对重合（距行右内边缘恒定 8.5px，残差 0.0px），彻底消除未读金点裸放贴右（4.0px）导致的 4.5px 横向锯齿参差；悬浮归档与取消置顶按钮显式声明 `h-[17px] w-[17px]`，归档二段确认按钮显示类名严格采用条件分支 `${confirming ? 'flex' : 'hidden group-hover:flex'}` 消除 Tailwind 静态 `hidden` 与 `flex` 同级权重覆盖冲突，并在确认态互斥隐藏 `RowIndicator`；空闲已读相对时间保持自然文本排版。
-15. **检索弹窗同轴对齐、同心圆角与右上角 X 关闭规范（强制）**：全局检索弹窗（`GlobalSearchDialog`）宽度必须与下方会话输入框（Composer）及正文列严格保持同宽同轴（`w-[768px] max-w-[calc(100vw-32px)]`），杜绝因定宽过窄导致居中视线错位与长文本截断；输入框右侧**严禁再提供一键清空控件**（无论裸 X 还是圆圈叉 `CircleX`）——检索词清空一律由用户自行全选删除，关闭控件必须且只能是右上角清晰直观的 `X` 图标按钮（`Tip`「退出 (Esc)」），严禁改回 `<kbd>Esc</kbd>` 键帽文字形态，也严禁在输入框内挂第二个 X 造成清空/关闭视觉隐喻冲突与误触；弹窗打开期间 Escape 由 `DialogFrame` 在 document 捕获阶段统一接管为**直接关闭**（严禁保留「先清空再关闭」的渐进退出链路，该分支在捕获阶段永不可达、属死代码）；搜索高亮项严禁使用边缘描边（`ring-*`）与左侧竖向黄条（消除多余视觉干扰），一律采用温润的 `bg-bg-hover` 纯背景色指示；外层遮罩必须支持点击外部（`closeOnBackdrop: true`）自然关闭退出；主进程全文搜索必须基于文件修改时间戳（`mtimeMs`）建立 `searchIndexCache` 纯内存纯文本索引，严禁每次打字同步读盘与 JSON.parse 阻塞主线程事件循环；空状态标题行必须与下方卡片保持相同内边距（桌面 `px-3.5` / 移动 `px-3`）及相同图标定宽插槽与间距（`gap-2.5`），使图标垂线与标题首字绝对贯通，严禁右侧堆叠冗余说明小字；列表项右侧元信息（项目名胶囊、相对时间、操作指示）必须解耦独立于左侧弹性容器，相对时间严格定宽右对齐（桌面 `w-[62px]` / 移动 `w-[58px]` + `text-right tabular-nums`），回车图标定宽居中，杜绝因字符长短导致项目名锯齿漂移与列错位；列表项一律使用现代饱满大圆角 `rounded-2xl`，内部命中条目升阶为 `rounded-xl`，保持 `外框 24px → 卡片 16px → 条目 12px` 递进同心圆角韵律。
-16. **完成态工具摘要（`ToolSummary`）全文字号统一与状态词契约（强制）**：完成态工具折叠摘要行（`Explored N files · M searches` / `Ran N commands`）中，紧随其后的失败统计文本（`N failed`）与前置摘要文本构成连续单行阅读短语，必须统一继承整行标准字号（桌面端 `text-ui` 13px / 移动端 `text-[13px]`），严禁在此类无底衬裸文字混排中降级为 11.5px/10.5px 等小号角标字号导致整行字号断层与基线塌陷；失败警示级别完全由红色（`text-err` / `var(--err)`）承担，杜绝过度弱化。
-17. **待办清单图标定宽插槽与文字左侧绝对贯通对齐（强制）**：双端待办清单卡片（`TodoCard`，移动端与桌面端同构）条目行状态图标一律使用 14px 定宽定高居中插槽 `<RowIconSlot>`（`h-3.5 w-3.5` + `items-center justify-center self-center`），严禁将图标裸放于 flex 容器中；待处理空心圆（`CircleIcon` / `Circle`）尺寸收敛为 13px，与已完成状态 `CircleCheck` 外圆同构（相同的圆心与 10px 半径）；确保已完成、进行中与待处理三类条目的图标中心线（$x=7.00\text{px}$）与右侧文字起始位置（$x=22.00\text{px}$，`gap-2` 8px 恒定间距）绝对贯通对齐，根除待办圆圈缺少 2px 物理宽度导致的文字左侧内缩参差。
-18. **嵌套矢量图（SVG）flex 容器与普通文本混排防基线塌陷规范（强制）**：当行内容器首项为包含 `<svg>` 图标的嵌套 flex 容器（如总控台 `SessionCard` 的 `FileDiff` 11px 图标 + 文件数），而后续项为普通 inline 纯文本（如 `+N / −N`）时，**外层容器必须使用 `items-center` 垂直居中对齐，严禁滥用 `items-baseline`**（Flexbox 规范下嵌套无基线 SVG 的 flex 容器基线定格于底边，与后方文字基线强行对齐会导致文字下沉整整 2.00px 出现严重视觉台阶，整行行高亦被虚高撑大）；仅当行内所有文本项均具备有效字体基线且非文本项严格挂载 `self-center` 时方可使用 `items-baseline`。
-19. **桌面账号配额卡片数据列定宽成列与全行基线贯通规范（强制）**：桌面用量统计/配额卡片（如 `OmpAccountsGrid`）展示时间窗、剩余百分比与重置倒计时多行并列时，严禁使用未定宽内联容器加 `justify-between` 粗暴推向右侧（会导致因百分比与倒计时字符数动态浮动产生明显的水平锯齿错位，且行内字号字重不同破坏垂直基线）；剩余百分比必须定宽右对齐并开启等宽数字（`w-[34px] shrink-0 text-right font-mono font-semibold tabular-nums`），倒计时定宽右对齐（`w-[48px] shrink-0 text-right text-[10px] tabular-nums`），并以账号级 `hasCd` 保位防止无倒计时行百分比右跳；容器与文本统一采用 `items-baseline`，时间窗图标挂载 `self-center`，实现全行文本基线水平绝对贯通（残差 $\le 0.5\text{px}$）。
-## 移动端无硬线/无生硬嵌套框一体化规范（强制）
-
-移动端（Header、Sheet 抽屉、弹出菜单、确认弹窗等）严禁使用生硬分割线（`border-b`/`border-t`）与层层嵌套的带实线边框小方盒（`border` + `bg-input/bg-panel`）：
-1. **去硬线**：页面顶栏、抽屉头尾、菜单项之间严禁使用任何 `border-b` / `borderBottom` 水平实线分割线，依靠自然留白、字阶或高通透毛玻璃（`color-mix` + `backdrop-filter: blur(20px)`）过渡；
-2. **去嵌套框**：弹窗正文、说明文字、回顾信息优先采用纯净排版（`text-ink-soft leading-relaxed`），次级容器仅允许轻柔无边框底衬（`bg-bg-panel rounded-2xl`），禁止套层带实线边框的小方盒；
-3. **操作按钮**：取消/辅助类使用无边框浅色底钮（`bg-bg-panel text-ink`），强调类使用实色危险/品牌大钮，按压统一 `active:scale-[0.98]`。
-4. **滚动守卫与等高骨架**：切会话/恢复滚动等程序化贴底守卫必须在用户主动触控/滚轮（`pointerdown`/`wheel`）介入或物理滚动向上移动（`step < -2` 且非高度收缩与离底）时即刻解除，防执行中流式推流或渐进式前插将用户上划视口强拽回底部；异步加载资源（如图片附件）占位必须与真实已加载网格完全同构（同容器/间距/单格尺寸），保证尺寸逐像素等高，防回包布局突变顶偏视口；切会话首屏历史位置恢复必须在 `useLayoutEffect`（Paint 之前）同步应用且首屏提交需尊重非贴底缓存，严禁在 `useEffect`（Paint 之后）跳变产生首帧正文至工具调用区的闪变；长会话已结束回合首屏必须持续补页至包含本回合 `user` 提问，严禁半截正文先上屏再被前插冲跑。
-5. **顶部 UI 取色跟随主题（独立窗口防锁死兜底）**：浏览器标签页模式下 Chrome 顶部工具栏/状态栏必须跟随当前主题实时取色（`theme/index.ts` 的 `statusBarColorFor` 单点派生：浅色 `#ffffff` / 深色 `#1b1814`，`index.html` 首帧预载脚本同口径），禁止固定单一颜色造成深浅主题下的白条/黑条断层；已安装 PWA（WebAPK standalone）存在 Chromium 缺陷（issue 554055703：状态栏锁死安装期 manifest 色、忽略运行时 meta 变更），该模式下 `setStatusBarThemeColor` 必须识别 `display-mode: standalone` 且状态栏未覆盖页面（`statusBarOverlayInset() = 0`）时降级为 manifest 烘焙兜底色 `#1b1814`（manifest `theme_color` 与 `background_color` 保持同色），防止误设纯白导致系统选用深色图标压深底不可读；若该独立窗口已进边到边（状态栏透明、页面铺到状态栏之下，如开启 `chrome://flags/#web-app-short-edges-cutout-mode`），则必须跟随主题色，且应用外壳须以 `env(safe-area-inset-top)` 预留顶部安全区（与底部 `env(safe-area-inset-bottom)` 对称）。
-6. **操作菜单图标对称与纯净单行**：移动端 Popover 菜单项（如会话操作弹窗）严禁裸放 emoji 与文本混排，必须使用定宽居中图标插槽（`w-5 flex items-center justify-center`）配合对称内边距与间距（`px-2.5` + `gap-2.5`），确保图标距边框与距文本左右对称等距且文本起始列严格左对齐；禁止在右侧堆叠次级小字或冗余箭头，保持单行纯左对齐，防止窄屏下主文本被挤压折行。
-7. **消息流与输入框呼吸间距**：移动端会话流底部（`session-scroll`）与输入框外层容器保持 12px 标准呼吸留白（`pb-3` + `pt-1`），消除输出过程与回合统计栏贴紧输入卡片的局促感，兼顾视觉舒展与小屏空间利用。
-8. **多阶段状态指示分层与互斥**：移动端会话状态呈现严格分层 —— 头部胶囊承载全局粗粒度阶段（派发中/排队中/启动中/执行中），消息流尾指示器（`BrandSpinner` + `activity-text`）严格绑定真实回合执行（`turnBusy` = running/awaiting/dispatching/sending，排除纯冷启动 `starting`），且必须受 `tailLoaded && items.length > 0 && !hasVisibleActivity(shown)` 门控约束，禁止与首屏加载中、空会话引导卡或流内既有活动块共现造成虚假 Working… 或多重 loading 污染。
-9. **极简轻量通透滚动条（强制）**：桌面端与移动端统一采用 4px 极细纯视觉位置指示尺寸与低不透明度半透明滑块（`color-mix(in srgb, var(--ink) 12%~14%, transparent)`）+ 胶囊全圆角（`border-radius: 9999px`）；严禁在需自绘样式的容器上挂载 `scrollbar-width: thin` 或 `scrollbar-color`（Chromium/Blink 在 Windows 等平台会因此抑制 `::-webkit-scrollbar` 并退化为 12~17px 原生粗边、直角矩形与带箭头小三角控件，导致自绘圆角全盘失效），必须坚决采用 WebKit 伪元素自绘闭环并显式隐藏上下箭头按钮（`::-webkit-scrollbar-button { display: none; width: 0; height: 0; }`），彻底消除系统原生粗实线对界面的视觉分割与压迫感。
-10. **折叠列表展开箭头与项手柄同轴对齐**：移动端折叠/展开行条卡（如等待发送队列）头部展开箭头（ChevronRight）与列表项首位手柄/图标（GripVertical）必须使用统一尺寸的定宽居中插槽（`h-5 w-5 flex items-center justify-center`）并保持同款间距（`gap-1.5`），严禁头部裸放小图标而列表项带 button 内边距导致纵向中心轴横向错位。
-11. **控件行单行自适应与延迟分级**：移动端 Composer 底栏严禁使用 `flex-wrap` 导致模型与思考深度折行，必须保持单行（`flex min-w-0 items-center`）并由 ModelPicker 自适应 `truncate` 截断；已连接延迟指示器统一按三级颜色分级（$\le 1500\text{ms}$ 绿、$>1500\sim 3000\text{ms}$ 黄、$>3000\text{ms}$ 红），首页与会话页全局同构。
-12. **多语言均衡排版与状态栏/启动屏消线**：移动端分段 Tab 栏等分宽度时，英文标签须采用字符长度均衡的精炼词汇（如 Sessions / Approvals / Crons / Usage，4 Tab 黄金等分）；PWA manifest 与 index.html 预载脚本须在首帧前将 theme-color 与 html 背景同步染为当前主题色，彻底消除 Android Chromium 状态栏 1dp 对比 Hairline；部分 Android 系统（如小米澎湃 OS/MIUI）在浅色状态栏下由 SystemUI 强制绘制 2~3px 灰色对比度分割线（`statusBarContrastEnforced` 机制，采样均匀 `#e6e6e6`），虽两侧均为纯白但该线由系统在 WebView 外层绘制、Web 端无权关闭，严禁盲目篡改 theme-color 或在页面顶端追加负边距试图修线导致更大色带割裂。
-13. **PWA 图标与启动屏苹果风分工规范**：`any` 图标保持纯透明底金标（`icon-512.png`，内缩 62% 精致比例）；`maskable` 必须指向实底深色自适应图标（`icon-maskable-512.png`，满铺 `#1b1814` + 金标 74% 安全区）——WebAPK 自适应图标背景层是 Chromium 壳模板写死的纯白（`white_adaptive_ic_launcher_background`），透明 maskable 会让桌面图标呈现白底，故 maskable 必须自带不透明深底；`manifest.background_color` 与 `theme_color` 必须同为 `#1b1814`（前者=启动闪屏底色、后者=启动屏状态栏色，与 maskable 底色三者同源，杜绝启动时顶部白条或深色方块边界），代码侧 `FIXED_STATUS_BAR_COLOR` 也必须与该烘焙色一致（Chromium 锁色缺陷下状态栏底色锁死、仅图标跟随 meta，两者不同色会导致同色压同色不可读）；严禁外溢半透明 glow 漫射光晕导致浅色底泛黄发虚与顶部模糊；移动端 PWA 禁止声明桌面端 `window-controls-overlay`，杜绝系统冷启动 1dp 标题/导航分割线。
-14. **Header/Footer 悬浮去线与幽灵控件流**：移动端顶部 Header（Logo 标题 + Tab 栏）与底部 Footer 严禁使用 100% 满宽水平实线（`border-b`/`border-t`），一律采用 `backdrop-filter: blur(16px)` 半透明悬浮底（`color-mix` 92% 主底色）；Tab 栏采用整体圆角内嵌底槽（Segmented Track）搭配绝对定位滑动高亮胶囊（`transition-all 200ms ease-out`）；Composer 内部子控件（模型选择、思考深度）严禁在卡片内再套小圆角边框（Box-in-Box），一律采用无边框幽灵触发器（Ghost Pill，`text-ink-soft` + 极淡微箭头 + `active:bg-bg-hover`），彻底释放 20% 横向排版空间防文字截断。
-15. **单行折叠摘要箭头紧随文字（防右边缘漂移）**：移动端完成态工具摘要（`ToolSummary` / `WorkedForRow` / `ThinkingBlock`）等单行折叠条，标题文本严禁加 `flex-1` 且外层按钮严禁加 `w-full`；折叠箭头（`chevR`/`chevD`）必须紧挨摘要文本与状态徽标之后（`gap-2`），保持内容紧凑整体感，杜绝箭头被推至视口右边缘产生视觉断层。
-16. **微型辅助状态指示与垂直留白压缩**：输入框底栏或辅助状态指示（如延迟 RTT、小字说明等）必须使用极微字号（`text-[9.5px]`）搭配 `leading-none` 消除 em 盒行高撑高，状态圆点采用定尺寸 CSS 徽标（`h-1.5 w-1.5`）而非文字字符；容器外边距严格控制（`mt-1` + `pb-1.5`），确保附加指示器后输入区底部总高度不膨胀，避免侵占上方消息可视流。
-17. **新建会话即时快照与启动态直发投递**：远程新建会话 RPC（`session.create`）必须随响应携带完整会话投影（`SessionSummary`），移动端收到后先就地插入列表（`upsertSession`）再切路由，杜绝二次往返与白屏卡顿；发送入口排队忙碌判定（`queueBusy`）必须排除 `session.status === 'starting'`，启动期消息直接走 `session.send` 由服务端后台自动投递，杜绝首条消息滞留排队队列。
-18. **锁屏/后台回前台重试对账与僵尸 Socket 探活（强制）**：移动端检测到回前台（`visibilitychange`/`pageshow`）时，严禁盲信 `connState === 'ready'` 假就绪态（锁屏挂起会导致底层 TCP 掐死但未派发 `onclose` 的僵尸连接），必须先以**短超时**探活（`probeAlive`，超时值统一取 `PROBE_ALIVE_TIMEOUT_MS`，当前 6s）；探死立即强刷重建（`forceReconnect` 须预先摘除旧 socket 的全部事件监听防污染新连接，并清空在途请求），严禁放任尾窗请求在黑洞连接中耗满 20s 超时；对账循环（`syncForeground`）在连接未就绪时主动踢掉重连退避，对账失败以浮动悬浮胶囊提示重试，严禁插入文档流破坏滚动锚点；Header 刷新按钮 loading 必须持续锁定至网络与数据真实落地，并给出成功/失败触感与 Toast 反馈。（注：超时值**不再**写死 2.5~3s —— 对底噪 100–300ms 的远链路，3s 会被一次 GC 或大响应解析顶穿而误判成僵尸 socket，触发 `forceReconnect` → 全量刷新 → 更多负载的自激回路。`SessionPage` 里另有一处 `probeAlive(1500)` 是**首屏低延迟采样**（决定走不走整段加载），语义不同，不适用本条。）
-19. **远程隐藏会话定位与通知跳转文案精细化**：手机端可见性白名单（`isRemoteVisible`）过滤的会话（已归档/赛马/分支）在通知跳转与直达页缺失判定时，严禁使用粗暴笼统的「不可在手机查看」或误报「会话已删除」；必须通过 `session.locate` 轻量 RPC 精确查询生命周期类别（`archived`/`race`/`sidechat`），针对已归档明确提示「该会话已归档，请在电脑端还原后再查看」，杜绝把归档误报为删除或不可见。
-20. **独立 PWA 杀后台多层持久化保障**：移动端独立 PWA 凭据持久化（`dualStorage`）必须采用 `localStorage + IndexedDB + Secure Cookie` 三层冗余架构；Cookie 仅保留必要凭据安全子集（`cookieSubset`，过滤易膨胀队列/草稿以严格满足 4KB 限制），在 Web Storage 被移动操作系统激进回收时作为底层降级自动双向水合回填，杜绝杀后台后凭据丢失掉回配对页。
-21. **首页品牌大标题常驻与 Tab 切换拉霸动效联动**：移动端首页左上角严禁随 Tab 切换将大标题替换为汉字分区名（Tab 栏已承载导航心智），必须恒定常驻展示品牌 Logo + CyberSlots 文本；Logo 尺寸必须使用 36px 与 21px 半粗体文本墨迹（~20.5px）严格居中齐高（并与右侧 36px 搜索圆钮对称）；切换 Tab 必须通过 `pullingNonce` 驱动 3.2s 单次拉霸仪式动效（拉杆下压 100° → 回弹微震 → 三星依次爆亮），动效收敛后平滑切回常亮静态 BrandMark，赋予分段导航鲜活品牌互动反馈。
-22. **移动端图片发送压缩与动态超时及队列自动补发保障**：移动端选图发送必须在前端经 Canvas 统一重采样压缩（最大边长 2048px，JPEG q0.9，PNG 预填白底防透明转黑；GIF/WebP 动图保留原样），严格将单图体积控制在 1MB 内；RPC 超时时间必须按载荷体积动态缩放（`15s + 8s/MB` 动态阶梯，上限 120s 对齐服务端去重 TTL）；超时退入本机兜底队列的消息必须挂载 5s 周期定时扫描器（`setInterval`）进行指数退避自动重派（5s→10s→…→120s）并复用原 `nonce` 幂等去重，杜绝因会话 idle 导致兜底消息永久卡死不再发送。
-23. **流式正文滴漏平滑与回合收尾无缝交接**：移动端正文流式输出严禁以大块 dump 形式粗暴跳动，必须通过客户端滴漏缓冲区（`useDripText`，40ms 匀速释放 + ~320ms 有界排空）实现平滑打字机观感；严禁在构建展示列表时将同回合已落盘文字整段过滤置底（必须通过 `mergeStreamEcho` 分段前缀对齐原位保留已落盘正文并原位并入/追加流式尾巴；分叉退避模式下落盘正文仍原位不动、从尾部精准定位，保证文字与工具交错时序与桌面绝对一致）；思考过程（`ThinkingBlock`）在流式中默认折叠为单行状态条（脑子图标 + 中性墨流光 + 走表）降噪并支持手动展开；回合收尾（`turnEnded`/`updated`）严禁立即删除 `streamBySession` 实时气泡，必须标记 `ended` 定格并交由 `mergeStreamEcho` 与三段式落盘 refetch 逐步自然让位替换，杜绝收尾期消息列表回跳闪烁与正文短暂消失。
-24. **远程发送队列操作回环确认与状态自愈**：跨端排队操作（enqueue/remove/move/steer）必须携带 `opId` 走渲染层 `remote:queue-op-ack` 真实双向回环确认，严禁在渲染层未实际落地前向手机返回假成功；遇到渲染重载/销毁必须立即失败触发手机端本机兜底队列，杜绝丢单；计划实施标记（`markPlanImplemented`）必须主进程落盘并广播渲染层双向对账，消除二次防抖覆盖。
-25. **移动端国际化分流与内嵌选项分段 i18n 规范**：移动端中英文语言包必须严格纯净分流，中文文案禁止携带英文括号后缀（如 (Vision Bridge)/(STT) 等）以保持紧凑排版；设置页与表单内所有分段选择器（Segmented）与二级弹层（PushSettings/PushDeviceManager/SlashSheet）选项/提示/按钮必须全量接入 i18n 字典，严禁硬编码英文或写死中英混合；开启子项后的次级设置行必须使用独立语义标题（如「浏览器实例」/「运行模式」），严禁复用父级总开关 label 导致重名。
-26. **移动端流内审批待办引导与计划评审全链路闭环**：流内等待审批行（`PermissionWaitRow`）严禁使用单薄易被忽略的纯文字行，必须采用微光底色胶囊卡片（`BrandSpinner` 脉冲 + 双层中性墨流光 + 副标题请求描述 + 右侧「去审批 →」快捷按钮）；计划评审抽屉卡（`ApprovalCard`）必须采用富文本 Markdown 排版（代码高亮与表格）并以金色宽幅主按钮（批准并执行）与次级线框按钮分层呈现；消息流内 Plan 计划卡（`PlanDocCard`）文末必须提供「按此计划实施」执行入口；计划实施（`markPlanImplemented`）必须与桌面端同构维护 `planImplemented` 状态机（未实施可点 -> 执行中 busy 置灰防重 -> 已实施 Check 勾选永久禁点），经 RPC 持久化与广播全端对账。
-27. **会话锁定防误归档与跨端置顶状态机（强制）**：会话锁定（`meta.locked`）是核心防御性状态 —— 桌面端与移动端锁定会话一律禁用归档（悬浮/滑动提示「对话已锁定，请先解锁后再归档」），批量归档自动跳过；主进程 `SessionManager.setArchived` 与远程 RPC `session.setArchived` 统一硬拦截（RPC 拒绝并回 4011 错误码，前端回滚乐观移除）；移动端置顶会话从 Project/Chat 分组提出，归入列表最顶部独立 `PinnedGroup` 区块并与桌面同构展示 📌 徽标，锁定会话双端展示 🔒 徽标；跨端文案统一规范为「置顶对话 / 取消置顶」与「锁定对话 / 解锁对话」。
-28. **移动端语音输入轻量微抽屉与单手黄金操作区规范（强制）**：语音转写浮层（`VoiceInputOverlay`）严禁使用多行分割、独立大停止按钮与绝对定位（`bottom-28`）悬空魔法值，必须作为输入卡片正上方的附着微抽屉（随输入框高度自然自适应升降，杜绝断层与遮挡）；一律采用轻柔通透毛玻璃卡片（`color-mix` + `backdrop-filter: blur(24px)` + 顶边高光内描边 `inset 0 1px 0`）；音频声浪柱（`VoiceWaveform`）采用 5 根对称高斯正弦分布，静音/倾听态挂载错峰微波呼吸动效（`.voice-wave-bar`，严禁缩退为点状横排省略号），发声随音量弹性拉伸；倾听态接入 `.activity-text` 双层流光，转写态尾随 2px 细圆角发光金色胶囊光标（`.voice-cursor`）；录音期间严格不回显至输入框（避免跳字干扰），仅在抽屉流式预览，结束录音时由 `finishVoiceInput` 一次性回显至输入框；录音控制按钮必须布局在输入框右侧（发送按钮左邻）大拇指单手舒适热区（Thumb Zone），录音中就地变形为红底白方块并挂载双层同心雷达波纹（`.voice-recording-active`），支持点按原位停止录音，发送按钮保持激活且录音中点击发送自动收敛语音并投递；表单/子抽屉/长文放大框（ExpandedInputSheet/CronSheet/RaceFireSheet）接入语音输入必须同构遵循此规范；录音期间直接点击保存/提交/发送按钮必须同步收录在途已识别与临时文本（两段式收尾 completeVoiceFinish），杜绝文本丢失；弹层关闭或组件卸载必须主动 abort 客户端连接并递增 epoch 销毁生命周期，防麦克风与异步回调悬挂。
-29. **子代理任务卡动效赋能与极简紧凑状态机（强制）**：子代理卡片（`TaskCard`）双端严禁堆叠 `Delegating`、`Done` 或免审批（`autoApproved`）等冗余标签；执行态统一通过左侧 Bot 圆片挂载微型金色引力星轨 + 3 颗错峰脉冲星芒公转绕转（`engine-orbit-ring` + `brand-sparkle`），将 50~60px 横向空间全量释放给任务标题防截断；完成态静默收敛为纤细边框与静态中性浅底图标（去 Done，仅异常显式标红 Failed/标灰 Canceled），展开首位呈现性能指标与结论摘要。
-30. **语音转写直连握手与错误透传规范（强制）**：移动端实时语音识别（STT）严禁在 WebSocket `onopen` 未确认阶段立即推送音频分片，必须等待服务端首帧确认（`code === 0`）后方可开启麦克风推流，防止触发服务端协议违规断连；连接关闭（如 1006 异常断开）时严禁以通用错误覆盖服务端下发的业务错误帧，必须优先透传 `lastServerError` 真实原因；腾讯云 ASR 等 URL 路径含参数的协议必须前置强校验必填参数（如 AppId），杜绝因参数残缺导致握手静默掐断。
-    **双 provider（腾讯云 / Vertex Gemini Live）补充（强制）**：① 两条链路的**音频都不过桌面** —— 桌面只为各自签发凭据（腾讯云 HMAC-SHA1 预签名 URL / Vertex 1 小时短期 `access_token`），Vertex 私钥只存桌面 `settings.json`，任何 RPC 返回、事件推送与公开投影都只给 `hasPrivateKey` 布尔。② 浏览器 `new WebSocket()` 只接受 url + protocols，**设不了 `Authorization` 头**；Vertex 侧唯一可行通道是 `?access_token=` 查询参数（`Sec-WebSocket-Protocol` 被服务端拒绝），故 token 必须短期且按需签发，绝不用长期凭据。③ GCP 导出的 SA JSON 里 `private_key` 的换行是 JSON 转义的**字面两字符 `\n`**，直接喂 `createSign` 必抛 `DECODER routines::unsupported` 而它又能通过 `includes('PRIVATE KEY')` 校验入库（存得进、用起来必炸）—— 必须在解析、签名前、sanitize **三处**走同一 `normalizePrivateKeyPem`，并优先提供「粘贴整段 SA JSON」导入。④ provider 可切换后，**语音客户端实例必须按 provider 键控重建**（`VoiceClientHolder`）且每次开始录音读 store 最新 settings —— 常驻挂载的 composer（只靠 `open` 控显隐）没有重挂载自愈机会，缓存旧实例会静默沿用旧服务商。⑤ `sanitizeSTTSettings` 的写入路径必须传 `currentVertex`（加载期不传）：用户清空某字段准备重输时，无兜底会把整套凭据连同私钥静默删除且重输救不回。
-31. **移动端 Markdown 裸围栏代码块解析与节点提取规范（强制）**：在 Markdown 围栏代码块渲染（`MdPre`/`MdCodeBlock`）中，裸 ``` 围栏（不带语言标识）由 react-markdown 产出的 `<code>` 子节点其 `className` 为 `undefined` 而非字符串；查找代码子节点时严禁按 `typeof className === 'string'` 过滤（会导致裸围栏子节点被判空、触发空块过滤而整块消失），必须统一取首个有效 ReactElement 子节点（`isValidElement(c)`），仅当 className 为 string 时再做 `language-` 解析，确保 ASCII 结构图、纯文本与无语言标记代码块完整渲染。
-32. **移动端语音输入光标定位与选区智能替换规范（强制）**：移动端语音识别（STT）结束写回输入框时，严禁无脑追加拼接到文本末尾；必须优先基于用户当前光标位置插入（双重守卫：输入框交互实时记录 + 开始录音瞬间快照），存在选区时精准替换选中文本；纯中文相接严禁插入多余空格防汉字断裂，仅当英文/数字相接时智能补充单空格防单词粘连；写回后必须通过 setSelectionRange 将光标自动同步至插入内容末尾，实现连续无感输入。
-33. **网络延迟卡片极简化与多链路选择抽屉（强制）**：移动端连接指示器（`ConnIndicator`）在已连接（`ready`）状态下严禁堆叠冗余「已连接」文字，仅保留状态圆点与延迟数（`● Nms`）；当可用连接服务器数量 $>1$ 时，首页底栏延迟卡片自动赋予微胶囊按钮交互与微型下拉箭头（`ChevronDown size={11}`），点击通过 `ServerSelectSheet` 悬浮抽屉即时切换网络链路；选择器抽屉严禁堆砌冗余解释说明文字，严格遵循去硬线纯净排版。
-34. **跨端设置重写白名单透传守卫（强制）**：桌面端处理移动端心跳、设备注册或局部配置更新（如 `touchLastSeen` 重写 `settings.remote`）时，严禁使用排他性白名单重建配置对象，所有非受管扩展字段（如 `lanRelayEnabled`、`relayExtraUrls`、主题/语言偏好）必须全量透传保活，防止心跳节流回写时静默抹掉用户在桌面配置的独立开关与地址列表。
-35. **移动端草稿图片自包含 Data URL 闭环与按会话纯内存生命周期（强制）**：移动端输入框图片附件（相册选图/剪贴板粘贴）经重采样压缩或 FileReader 读取完成后，必须同步将预览 URL（`previewUrl`）由临时的 `blob:` 升级为自包含 Base64 Data URL（`data:${mime};base64,...`）并主动调用 `URL.revokeObjectURL` 释放临时句柄，杜绝会话切换/DOM 卸载后因临时文件授权过期导致缩略图破裂或 `onerror` 误删；草稿图片仅在 `useRemoteStore.draftImages[sessionId]` 纯内存按会话隔离维护，严禁持久化至 localStorage（防超额撑爆），确保切会话原样恢复、发送成功即时清空、关闭应用自然释放。
-36. **移动端输入框自适应撑高与长文放大快捷直达规范（强制）**：输入框采用 `scrollHeight` 动态撑高（初始保底 2 行 56px，对齐桌面端黄金触控比例防过矮失衡），最大高度封顶在 6 行（`max-h-44`）；双端会话、分支及展开模态输入框一律强制挂载 `.no-scrollbar` 视觉隐藏滚动条（严禁裸露细滑块破坏输入卡片一体感），同时完整保留手势与滚轮平滑滚动能力；内容超过五行（`input.split('\n').length > 5 || scrollHeight > 108`）时加号右侧默认直显放大按钮（`Maximize2`，`h-7 w-7` 圆角方块），点击直达长文全屏编辑弹层（`ExpandedInputSheet`），退回 $\le 5$ 行自动隐藏；长文编辑抽屉必须采用 `Sheet dock` 通栏贴底大抽屉模式（`h-[82vh]`）且 `textarea` 铺满整屏剩余高度，顶部增设把手与标题栏，底部关闭操作统一正名为「收起」（`collapse`），杜绝「取消」误导丢稿，与原输入框草稿无损保留心智严格对齐；长文弹窗打开必须精准继承原输入框当前/最后光标落点（无落点兜底文本末尾），严禁沿用 textarea autoFocus 恒落开头（0）打破编辑连续性。
-37. **移动端文件编辑卡片专属分派与长路径截断（强制）**：文件编辑工具（`toolKind === 'edit'`）必须在 `ToolStandalone` 中独立分派为 `EditCard` 矩形卡片（展示 `FileTypeIcon` 官方品牌图标与纯文件名截断，支持卡内展开 diff/patch 与 `+N / −N / A·M·D` 行数变更），严禁回退为普通工具行；`toolLabel` 与 `ToolLine` 动词与对象严格分工：存在独立对象时动词位恒定 `shrink-0` 绝不参与 flex 收缩与省略号截断（杜绝动词被压缩打上省略号如 `Searc...`），变长内容由对象位独占 `min-w-0 truncate` 吸收溢出；仅无独立对象时动词位才挂载 `min-w-0 truncate` 防撑宽单行推挤折叠箭头；行数变更必须采用 `inline-grid` 双列网格（`gridTemplateColumns: '4ch 4ch'` + `gap-x-2` 8px 恒定间距，单边增删缺失项以 `invisible` 占位保列位，杜绝单边增加时加号跑入减号列），文件编辑卡（`EditCard`）严禁再渲染独立展开折叠箭头与 `w-4` 定宽右插槽（2026-09-18 用户裁决：这类卡默认支持展开折叠，整卡卡头即开关），行数统计直接右对齐卡片 `px-3` 内边距；`ToolLine` 明细行自身的 chevron 槽位不受影响。
-38. **移动端 Popover 操作菜单等高与单容器纵向网格节奏（强制）**：移动端浮层选项菜单（如会话选项 ＋ 菜单）内部所有选项无论交互形式（整行点击按钮或内嵌胶囊选择器），必须使用统一的单项对称内边距（`px-2.5 py-2`）与绝对等高设计（`h-5` 插槽 + 内边距 = 36px），消除上疏下密；所有选项必须平铺在同一个父级单层容器下（`space-y-0.5` 统一 2px 垂直间隙），严禁在中间套层或硬塞额外的 `mt-*`/`pt-*` 导致行间距断层与不规则视觉断裂；纯文本标题（如「会话选项」）必须使用 `pl-[13px] pr-2.5` 精准补偿下方 `h-5`（20px）插槽居中 14px 图标带来的 3px 留白，使首字与首列图标墨迹在垂线上绝对贯通对齐（残差 0px），严禁直接套用 `px-2.5` 导致文字向外凸出；底部严禁常驻低频说明注脚，保持菜单轻量纯净。
-39. **移动端提问卡单行贯穿与双端同构规范（强制）**：向用户提问卡片（`card.isQuestion`）严禁复用权限审批的横向挤压按钮（`flex-wrap flex-1`），每个预设选项必须独立占满一行（`w-full`），左侧统一为 22px 序号徽标（单选 1,2,3... / 多选未选序号、已选实色 `<Check>` 勾选），中间方案文本允许自然换行（`break-words leading-snug`）杜绝截断变形，右侧单选常驻浅色向右箭头；跳过选项（`reject_once`）自动抽离移至底部输入栏右侧，与自定义回答输入框（带文字变金色发送，空文字展示跳过/确认）动态联动；标题行必须独占全宽并声明 `break-words [overflow-wrap:anywhere]`，严禁与右上角控制按钮（上一题/来源徽标/关闭X）在同一行并排挤压或使用 `items-center` 垂直居中穿透重叠，顶栏元信息与操作栏必须独立成行。
-40. **供应商凭据链探测与用量配额跨端同构（强制）**：供应商套餐余量与余额探测（`providerQuota`）由主进程作为 SSOT 统筹拉取，密钥只读探测必须覆盖全量受支持引擎配置链（含 DSH `.credentials.yaml`），严禁向渲染层或移动端泄露密钥明文；远程 RPC（`usage.providerQuota`）必须与桌面 IPC 保持同构参数透传（如 `dshEnabled`），确保双端配额展示数据源与生命周期绝对一致。
-41. **已归档会话远程搜索白名单放行与归档专属作用域（强制）**：移动端检索已归档会话时严禁破坏 `isRemoteVisible` 普通活跃会话安全白名单；必须通过 `SearchSheet` 的 `archivedOnly` 模式携带归档 `sessionIds` 作用域向服务端发起 `session.search`，RPC 服务端定向放行该作用域内的已归档普通会话（仍排除 sidechat 与 race 角色会话）；正文命中跳转至 `#session/:id?archive=1` 携带 `searchHighlight` 实现只读消息平滑滚动与高亮引导。
-42. **移动端半屏抽屉与弹窗手势关闭防误触规范（强制）**：移动端所有贴底抽屉与小弹窗（`Sheet dock` / 模型与思考深度 / 工作区文件 / 导出等）一律**彻底移除并禁用下拉拖拽手势关闭**（`Sheet` 底层彻底移除 touch 拖拽监听与橡皮筋阻尼）；`dismissable` 默认收拢为 `false` 杜绝点击外部遮罩误触关闭，弹窗**只能通过点击关闭按钮或系统回退键（`useBackIntercept`）关闭**；所有弹窗必须配备显式关闭按钮（X 或取消）；抽屉顶部严禁渲染多余的指示下拉小横杠手柄（handlebar/grabber/pill），顶栏保持平整纯净。
-43. **圆角同心与药丸（rounded-full）准入契约（强制）**：嵌套容器内外圆角必须满足几何同心 $R_{\text{inner}} = R_{\text{outer}} - \text{padding}$（外层 `rounded-2xl` 必配内层 `rounded-xl`，外层 `rounded-xl` 必配内层 `rounded-lg`）；三级尺度阶梯：大容器/底槽 `rounded-2xl`、交互项/分段选项/过滤标签 `rounded-xl`、微角标 `rounded-md`；`rounded-full` 仅限 1:1 正圆（图标圆钮/状态点）与独立悬浮岛（如 FAB 坞），严禁在 `flex-wrap` 折行容器、`grid` 网格或矩形底槽选项卡内使用，多选/分段一律使用 `rounded-xl` 软圆角矩形并优先复用 `Segmented` 组件；`Segmented` 嵌套圆角严格几何平行：sm 档外层 `rounded-xl p-0.5`（12px 外角、2px 边距）内层滑块与按钮严格锁定 `rounded-[10px]`（$12 - 2 = 10\text{px}$，严禁误配 8px `rounded-lg` 导致滑块偏方与拐角留白断层），md 档外层 `rounded-2xl p-1` 内层锁定 `rounded-xl`（$16 - 4 = 12\text{px}$）。
-44. **移动端画面观测层零权限 CSS 横屏与双端钟差消除（强制）**：全屏画面观测（`LiveScreenOverlay`）横屏严禁依赖 `requestFullscreen` 与 `screen.orientation.lock`（在 iOS/非 PWA/系统方向锁下必挂且伴随系统提示弹窗），必须采用容器宽高互换与 `rotate(90deg)` 的纯 CSS 旋转方案铺满长边；手势落点、捏合平移与滚轮注入坐标必须同步执行逆旋转变换（$R(-90^\circ)$）防触控错位；手机物理旋转进入真横屏时自动退出 CSS 旋转防双重旋转；跨设备帧延迟计算严禁裸减时钟（双端非 NTP 对齐会产生负数延迟或误判超时丢帧），必须以观测到的最小滞后为动态物理基线（`skewRef`）做归零对齐，有效延迟与降级统计恒严格计算为 $\max(0, \text{rawLag} - \text{skewRef})$。
-45. **移动端发送与在途操作 BrandSpinner 动效与状态机分流规范（强制）**：输入框发送按钮在消息派发或排队入队期间（`sending || enqueuing`）必须作为顶层在途分支渲染实色背景与白色 `BrandSpinner size={15}`，严禁仅以 `opacity` 变淡维持静态发送箭头，严禁因 `turnBusy` 粗暴包揽 `sending` 导致清空输入框瞬间误判闪现黑底「停止」方块按钮；仅当服务端确认接单且回合真实进入 `running/awaiting` 后方可平滑切入「停止」按钮；新建抽屉（`HomePage`）创建在途期间严禁使用全局粗粒度 `creating` 盲目触发 Chat 卡 loading，必须按目标级别（`creatingTarget`：chat/project/workspace）精确分流：仅当创建普通 Chat 时 Chat 卡展示 20px `BrandSpinner` 与「正在创建…」；点击项目或工作区时由被点击条目就地呈现 `BrandSpinner` 与金色高亮，Chat 卡恒定保持静态气泡与普通聊天文案，杜绝点项目引发 Chat 卡假 loading 错觉。
-46. **跨端设置增量合并与主进程实时广播防覆盖规范（强制）**：复合配置对象（如 `engineDefaults`）在跨端修改时必须通过纯函数（`mergeEngineDefaultsPatch`）按引擎等逻辑维度细粒度合并，严禁使用端侧快照整表覆盖；空值（`''`/`null`）显式清空，`undefined` 保留原值防序列化丢键；所有修改 `settings` 的远程 RPC 入口（含 `settings.update`、`workspace.create` 与 `session.workspaceUpdate` 等）在落盘后必须统一通过 `broadcastSettings` 向桌面渲染层（`IPC.settingsChanged`）与移动端（`settings.updated`）即时广播最新快照，渲染层 `chatStore` 必须即时同步快照，彻底根除桌面端持陈旧快照在后续保存时回写覆盖踩踏，防止远程新建工作区被桌面侧栏降级为普通项目丢失命名。
-47. **普通对话与工作区会话元信息分流与防内部临时路径暴露（强制）**：非代码项目的普通聊天会话（`chatMode !== 'work'`）底层在主进程会分配临时隔离 scratch 目录（如 `userData/scratch/<uuid>`），移动端全应用列表与卡片（会话卡片 `SessionCard`、搜索列表 `SearchSheet`、已归档列表 `ArchivePage`、首页项目分组 `HomePage`）严禁无守卫直取 `cwd` 导致 36 位内部 UUID 乱码暴露；必须以 `session.chatMode === 'work'` 为门禁分流：工作区会话显示文件夹图标（`folder`）+ 真实项目名，普通对话统一展示对话气泡图标（`MessageSquare`）+ `chat` 标识（项目分组展示 `聊天` / `Chats`），全端彻底杜绝底层临时路径与 UUID 泄露。
-48. **双端 Markdown 技术排版与版面灰度平衡规范（强制）**：移动端正文行高恒定 1.78 + 93% 中性墨色，次级嵌套列表缩进紧凑收紧至 1.15em 防窄屏技术长句碎折行；桌面端段间距 0.7em（~10.5px）+ li 项间距 0.45em，表格去除封闭竖网格，仅保留极淡行横线 + 桌面端专属 tr:hover td 鼠标悬停行追踪防宽屏多列串行；坚决严守 Windows ClearType LCD 亚像素抗锯齿红线，禁止在正文使用产合成层的常驻 transform。
-49. **移动端输入框上方 Rail 行条交互与同轴贯通对齐规范（强制）**：输入框上方可交互行条（待办 `PlanWidget` / 变更 `ChangesStatusPill` / 合流 `mergeBar` / 画面观测 `LiveScreenPill`）严禁右侧裸放生硬常驻 `X` 按钮破坏行动引导与视觉整洁；最右侧统一采用 `flex h-5 w-5 shrink-0 items-center justify-center` 定宽居中插槽内置 12px 浅灰微箭头（`ChevronRight`），箭头中心线固定在 $x = \text{width} - 22.0\text{px}$；箭头左侧附属文本统一采用 `gap-1.5`（6px 间距，严禁叠加 `mr-*`），右边缘绝对锁定在 $x = \text{width} - 38.0\text{px}$；关闭/忽略统一采用向左轻滑手势（`SwipeRail`，左滑露出胶囊形隐藏按钮或贯穿长滑直接隐藏，并带 4.5s 撤销 Toast 安全网）；**常驻状态提示（输入框上方各行条与首页赛马提示卡）一律遵循同一「左滑隐藏 → 状态真变化自动重现」Snooze 契约**：关闭记忆按「提示签名」落 localStorage（签名必须含能区分「同一条通知」与「有新进展」的字段，如赛马的 `updatedAt`——不含它则重试后再次失败会被旧关闭记忆吞掉），离场态派生自「正在关闭的签名」且关闭键在动画末尾以最新快照落库；**严禁为单个提示另写一套手势或让关闭记忆永不失效**；待办展开子项图标槽规格必须与 Header 折叠箭头插槽（`h-5 w-5`）与间距（`gap-1.5`）严格同构，图标统一使用 13px `CircleCheck` / `Circle` / `BrandSpinner` 与正文 `TodoCard` 双端像素级同调，消除绿色裸勾与子项对号偏左错位。
-50. **移动端会话首屏加载期发送与排队禁用守卫（强制）**：移动端切入会话在首屏消息拉取完成前（`!tailLoaded`），输入框虽可键入文字但底栏发送与在途排队按钮必须恒定保持禁用（`disabled={!tailLoaded}` + 半透明 `opacity: 0.3` + `disabled:pointer-events-none`）；全屏放大输入框（`ExpandedInputSheet`）与分支对话（`SideChatOverlay`）同构增加 `tailLoaded` 门控；`send()` 函数与键盘 Enter 发送必须前置 `if (!tailLoaded) return` 硬拦截，杜绝首屏未就绪时抢发消息造成在途乱序与视口竞态冲突。
-51. **卡片进行态动效去边缘重叠与品牌星芒脉冲规范（强制）**：小卡片（如 `EditCard`）执行态严禁在外层已具边框时在内层边缘叠加相同色系 1px 扫描线（如 `card-sweep`），防止线条同位重影与圆角生硬切割；统一采用轻柔微金描边（`border-accent/25`）+ 柔焦底衬光晕（`shadow-[0_2px_12px_rgba(212,168,83,0.06)]`），进行态指示由 12px `BrandSpinner` 搭配中性墨流光（`.activity-text`）行内承载。
-52. **客户端与移动端构建时间与元数据本地时区自适应规范（强制）**：移动端与桌面端展示系统构建时间、编译时间等生命周期元数据时，严禁直接透传展示构建期生成的原始 UTC ISO 字符串（如带 `T`/`.xxxZ` 零时区后缀）；必须统一通过运行设备宿主原生 `Date` 提取本地年月日时分秒并按 `YYYY-MM-DD HH:mm:ss` 格式化，自适应对齐用户手机/设备当前所在时区，保证多端排版紧凑整洁与时间感知无偏差。
-53. **移动端表单与设置列表一体化分组卡片（Inset Grouped Card）规范（强制）**：移动端设置页与表单列表严禁使用「灰底外层容器（如 `p-1`/`space-y-1`）套白色独立圆角条目（`bg-bg rounded-xl`）」的双层嵌套框（Box-in-Box）模式，杜绝白条四周透出灰底边框与粗细不一的缝隙；必须采用一体化内嵌分组卡片（`rounded-2xl bg-bg-panel/75 overflow-hidden`）容器，移除外层内边距，内部行自然继承卡片背景并通过半透明微细线（`divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)]`）分割，触碰整行高亮响应，实现全应用设置表单纯净、规整、无缝贯通。
-54. **移动端重度任务顶格全屏沉浸与吸顶毛玻璃规范（强制）**：长文输入编辑（`ExpandedInputSheet`）、大表单向导（`RaceFireSheet`）与多维数据大看板（`UsageSheet`）等强输入态或多屏重度交互组件，一律禁止采用不满屏的贴底半窗抽屉（防软键盘弹起挤压剩余视口及顶部蒙层割裂），必须声明 `fullHeight: true` 顶格铺满 100% 视口（`h-[100dvh]`）；顶部统一配备吸顶高通透毛玻璃 Header（`backdrop-filter: blur(20px)` + `color-mix(var(--bg) 88%, transparent)`），内容区在其下方穿过隐去，关闭/操作入口恒定吸顶可达。
-55. **移动端全屏弹层 Portal 顶层提升与图片手势缩放规范（强制）**：全屏模态弹窗与图片查看器（如 `Lightbox`）必须通过 `createPortal(..., document.body)` 挂载至顶层，严禁就地内嵌于消息列表等带 `mask-image` / `transform` 的包含块中导致底部被输入框等兄弟节点遮挡；移动端看图必须完整支持双指捏合缩放（Pinch-to-zoom 1x~4x）、双击放大至 2.5x / 还原、放大态单指平移（Pan）与打开即时收起软键盘，并在 1x 预留安全区（safe-area）保护。
-56. **移动端 PWA 非侵入式更新与视口溢出防沉底规范（强制）**：移动端 PWA 严禁在检测到新版本构建戳时强行调用 `window.location.reload()` 粗暴重载正在运行的界面（会导致用户打字、阅读消息或对话在途时被打断，并在软键盘弹起态重载引发 WebKit/Chromium 视口错位冻结）；必须采用非侵入式悬浮更新胶囊（「发现新版本 · 立即更新」）交由用户自主掌控更新时机；主动触发更新重载前必须前置 `document.activeElement?.blur()` 失焦收起软键盘并预留布局平复期；顶层根容器（`html, body, #root`）必须声明严格的 `height: 100%; max-height: 100%; overflow: hidden`，严禁 `overflow-y` 默认 visible 或使用 `min-height: 100dvh` 导致 Standalone 模式下软重载因系统导航条/手势横条计算偏差产生纵向不可逆溢出与底部输入框沉底截断；会话页输入框容器底部必须挂载 `paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))'` 确保在全面屏手势横条上方保持舒适安全呼吸感。
-57. **移动端抽屉与弹出菜单同心圆角几何规范（强制）**：贴底抽屉（`Sheet dock`）顶部默认圆角收敛为 20px（`rounded-t-[20px]`），`cardClassName` 自定义圆角通过 `hasCustomRounded` 绝对穿透保护，严禁底层写死 28px 强制覆盖；搜索输入框必须采用标准 `rounded-[14px]` 圆角矩形，与外层顶部构成同心几何并辅以 `pt-3 pb-2` 舒适留白，严禁在方形外壳内使用两端全半圆胶囊（`rounded-[22px]`）造成弧线挤压打架；移动端 Popover 操作菜单（会话选项/标题操作/引擎切换/模型/思考深度/首页更多等）外层统一收敛为饱满克制的 `rounded-[20px]`，配合 `p-2`~`p-2.5` 内边距与内层 `rounded-xl`（12px）选项按钮达成黄金同心圆角（$R_{\text{outer}} - \text{padding} \approx R_{\text{inner}}$）；单行提示浮层（如 `planTipMenu` / `goalTipMenu`，高度 $\le 48\text{px}$）严禁套用 24px 大圆角导致两端挤压退化为畸变胶囊，必须使用 `rounded-2xl`（16px）+ `px-3.5 py-2.5` 保持自然平整卡片质感；网格按钮一律使用 `rounded-xl`，严禁在小尺寸上套用 16px 矮胖胶囊。
-58. **双端输入框底栏首位等距与控制流去文字纯图标契约（强制）**：会话输入框底栏首位引擎图标与次位加号按钮的物理间距必须严格以引擎距输入框左内边缘间距为基准保持绝对等宽（桌面端 $12\text{px}$ `px-3 + ml-1.5` / 移动端 $8\text{px}$ `px-2 + ml-1`）；模式修饰开关（如 PlanToggle）在未激活与激活态下均保持纯图标呈现（严禁开合时冒出文字标签），彻底根除开合时的尺寸突变与推挤邻居按钮抖动；权限选择器在模式切换期间保持恒定常驻（严禁按 `isPlan` 生硬隐藏造成布局跳动 Layout Shift）；右侧多功能控制组（思考深度、上下文环、语音、发送按钮）必须由同一级 flex 容器统一持有相同的 gap 间距（$6\text{px}$），消除子容器嵌套导致的间隙失衡。
-59. **多层嵌套弹层系统返回键自包含入栈与独立栈帧契约（强制）**：任何具备独立全屏或遮罩层级的二级/子级弹层（如目录浏览器 `FolderBrowser`、日期时间选择器、灯箱、确认框），必须在**组件内部自包含声明 `useBackIntercept(open, onClose)`** 挂载独立返回键栈帧，严禁依赖外层父组件拼凑拦截逻辑；父级弹层**严禁使用单 entry 复合判断**（如 `if (childOpen) setChildOpen(false); else onClose();`，这会导致关闭子级时父级唯一 history 栈帧被提前消费，二次返回直接击穿退出整个应用）；父子弹层各自持有独立生命周期 entry，返回键严格遵循先进后出（LIFO）逐级回退。
-60. **移动端列表双向手势与动作圆盘安全边距契约（强制）**：卡片滑动手势露出动作圆盘时，背景圆盘尺寸（如 34px）加文字与外扩发光总高度必须严格小于卡片内容高（上下至少预留 $>6\text{px}$ 呼吸留白），深滑贯穿放大（$\le 1.08\text{x}$）与发光光晕（`box-shadow \le 3.5px`）在 `overflow: hidden` 容器内严禁顶格或被外壳截断；卡片滑动防抖（`onClickCapture`）必须放行露出按钮（`button[aria-label]`）点击，二次确认删除弹窗点击后必须立即关闭（零卡顿），严禁卡在后台网络 RPC 等待中造成界面假死。
-61. **移动端高危不可逆操作管理专区卡片规范（强制）**：破坏性不可逆全量操作（如清空全部归档/全量清理）严禁以单行裸文本或孤儿小字随意散落在抽屉或浮层底部，必须采用结构化独立高危专区卡片（Danger Zone Card，`bg-err/5 border-err/20 rounded-2xl`）承载，左侧呈现标题、影响数量与不可逆风险提示，右侧配置规范线框胶囊按钮，点击触发二次确认弹窗，兼顾操作安全与视觉高级感。
-62. **引擎会话级状态跨端投影规范（强制）**：桌面端 Composer 级引擎状态面（如 GoalBar 的 goal 状态）在手机端的可见性必须经 `SessionRuntimeView`（或专用 RPC 推送）投影同语义数据——引擎事件喂值、complete/clear 置 null、生命周期（展示/互斥/收起）双端同语义，严禁只做桌面渲染层本地态导致手机端状态面整体缺失（2026-09-06 GoalStatusPill 补齐前即此病：goal 只能在手机端发出、发出后无任何在途感知）。
-63. **跨端目录选择器平滑过渡与多选分流契约（强制）**：目录浏览器在下钻或切换路径时，旧列表必须保留在 DOM 原位（仅挂载半透明 `opacity-40 pointer-events-none` 渐变指示），严禁按 `loading` 状态将旧列表整体卸载替换为居中 Spinner（会导致视口剧烈塌陷、白屏与闪烁）；多选操作必须采用独立 Checkbox 盲操区与下钻进入解耦，已选项跨层级持久暂存至购物车；桌面端全场景（新建对话、侧栏、工作区、定时任务）必须统一尊重 `settings.folderPickerMode` 偏好分流，多选选定自动智能提升为工作区；单选模式（`multi={false}`）严禁移除全部选择控件导致退化为仅可下钻，必须挂载独立 Radio 单选圆钮（未选空心圆、选中金色实心核），支持互斥单选与再次点击取消；选择与下钻热区物理解耦（独立盲操区仅切换状态，右侧主体与桌面双击负责下钻）；底部操作栏智能对账（单选子目录直接交付，未选回退当前目录；桌面端支持 Enter 键快捷确认）。
-64. **双端代码块折叠阈值与剩余行数对账契约（强制）**：AI 回答围栏代码块折叠（`MdCodeBlock.MdPre`）必须以用户配置的行数阈值（`codeCollapseThreshold`，默认 20）作为展示基线：折叠态必须完整展示阈值内的前 $N$ 行代码（`maxHeight` 精准补偿顶部内边距 `threshold * 1.55 * fontSize + 10px`），超出阈值的部分才折叠隐藏，严禁将阈值降格为布尔开关而将折叠态粗暴硬缩为 3~4 行预览；底部展开按钮文案必须精准对账超出阈值的真实剩余行数（`lines.length - threshold`），严禁与阈值脱节。
-65. **双端 Markdown 表格容器防溢出与单元格元素列宽契约（强制）**：所有 Markdown 表格（`.md-body table`）必须声明 `display: block; width: max-content; max-width: 100%; overflow-x: auto;`，严格死守父级包含块（桌面 `max-w-3xl` / 移动全宽）边界，小表格紧凑自适应、超宽表格内部平滑横向滚动，严禁无界撑破外层布局；表格内可交互胶囊（如 `.file-chip`）必须声明独立最大宽度约束（桌面定标 `max-width: 18rem`、移动端窄屏收敛为 `max-width: 20ch` 字符级封顶，由 `mdTableFileChipGuard.test.ts` 双端静态守卫），严禁依靠 `max-w-full` 在 auto-layout 表格计算中凭单行长路径独占列宽挤压邻列导致正文列折行上千行或移出视口；表头单元格一律声明 `white-space: nowrap` 搭配轻量背景衬托，杜绝表头汉字被挤碎为单字竖排。
-66. **移动端计划评审贴底大抽屉与主次操作收口契约（强制）**：技术实施方案评审（`card.planReview` / `planDocument`，如 `ExitPlanMode`）属于决策型重度长文阅读，一律禁止使用居中狭小浮动卡片（float Modal）与固定 `max-h-60` 盒体；必须自动升格为 85vh 贴底通栏大抽屉（`Sheet dock`，`h-[85vh] max-h-[88vh]`），正文声明 `flex-1 min-h-0 overflow-y-auto` 自适应撑满视口；坚决杜绝 Box-in-Box 多层嵌套实线边框，计划正文直接通铺在抽屉底色上；顶栏清洗底层方法名英文噪音（如 `ExitPlanMode...`），右置复制方案与关闭；操作区主次分明：首行单颗金色实色通栏大按钮「批准并执行」，次行横向双列并排「拒绝」与「总是允许」轻量线框按钮，严禁多颗全宽大按钮纵向堆叠抢占视口。
-67. **跨端编辑态 git gutter 口径统一契约（强制）**：移动端文件编辑器（`CodeEditor`）的 git 行级色条必须复用只读 `CodeViewer` / 桌面 `FilePreview` 的同一套 `diffRows.computeLineDiff` + `sourcePreview.gutterKind` + `pv-diff-gutter-add/mod/del` 口径（add 绿 / mod 琥珀 / del 红，inset box-shadow 不占布局宽），严禁在编辑态另起一套 diff 或配色；编辑态 `lineDiff` 必须对未保存草稿实时重算，行号列以内容相等比较做 `memo`，草稿逐键变化但变更行集合未变时不得重排整列。
-68. **双端 Mermaid 语法容错自愈与沙盒校验契约（强制）**：双端 Markdown 中的 Mermaid 流程图渲染（`MdMermaid`）必须接入 `mermaidRepair` 统一容错管线，坚持「原始源码优先」原则（原图合法绝不篡改）；初次 `mermaid.parse` 失败后由管线按序生成修复候选（方括号节点文本安全补引号并放行嵌套中括号与特殊形状、带空格/冒号/括号的 `subgraph` 标题分配安全显式 ID 并同步改写后续边引用、二者叠加）；所有修复候选必须在沙盒中再次经 `mermaid.parse` 校验通过方可送入渲染引擎，严禁向 `mermaid.render` 灌入未经校验的源码；全量候选校验失败后安全回退展示 `<pre><code>` 源码并保留一键复制，严禁在渲染组件内部散落硬编码正则临时补丁。
-69. **移动端派生会话（Fork/切引擎）历史栈覆盖与草稿继承契约（强制）**：移动端由当前会话派生新会话（`forkChat`/`forkToEngine`）完成跳转时，严禁使用 `location.hash = ...` 产生额外历史压栈（会导致新会话中按物理返回键倒退回溯至原主会话，打破移动端返回直达首页的心智模型）；必须通过 `history.replaceState(null, '', '#session/' + newId)` 原位覆盖当前主会话历史并派发 `HashChangeEvent`，切换引擎抽屉必须在发起 RPC 前置收起以确保虚拟历史干净出栈；切换引擎（`forkToEngine`）派生新会话前必须将原会话输入框正文草稿（`drafts`）与图片附件（`draftImages`）无损复制迁移至新会话，原会话草稿原位保留，杜绝切引擎后输入框清空造成用户打字与配图丢失。
-70. **移动端输入框内嵌图片草稿与顶栏 Rail 咬合契约（强制）**：图片附件草稿预览（`images`）在 DOM 层级上必须严格置于输入框卡片本体（`rounded-[24px]` / `rounded-2xl`）内部顶端，严禁外挂于输入卡片与上方 Rail 之间导致上方 TopRail Pill（等待发送队列、赛马、合流、Goal 状态）的 `-mb-px` 与 `border-b-0` 悬空断裂；缩略图统一定格为 `h-11 w-11`（44px，`rounded-lg`）+ 横向滚动，删除按钮统一采用极简暗色磨砂微胶囊按钮（`bg-black/65 text-white/90 backdrop-blur-md` + 9px 细线叉号），严禁高饱和度红圈；有图片时 `textarea` 顶部 padding 动态切换为 `pt-1.5`（无图片 `pt-3`），保持缩略图与文字正文 8px 呼吸间距，双端主输入框与分支对话严格同构。
-71. **移动端赛马全链路天体星轨动效与去文字噪声规范（强制）**：赛马进行中状态指示严禁使用脱节的独立黄色/彩色状态圆点；进行态赛马图标圆片（`RaceHorseOrbitIcon`）、选手引擎图标（`RacerEngineBadge`）与赛程进度节点一律挂载顺时针金色引力公转星轨动效（`PlanetOrbit`，`engine-orbit-ring` + 错峰脉冲星芒）；首页赛马卡与 Rail 行条严禁堆叠「赛马进行中」、「进入赛场」或「赛马 · 」等冗余文字噪音，优先展示赛马任务标题并在右侧展示精炼环节名；首发赛马宿主会话必须复用 `autoTitleRemote` 自动截取前 24 字或异步生成 AI 标题，杜绝宿主残留「新会话」哨兵标题。
-72. **首屏加载窗口触控意图捕获契约（强制）**：在会话数据加载中或整页 Loading 期（`!listLoaded || !session`），滚动容器尚未挂载（`listRef.current === null`）时，触摸跟踪器（`onTouchStart`）仍必须精准记录手势起点坐标与累计位移；严禁因容器未就绪直接 bail 导致加载期上滑对打断机制不可见，确保首屏消息上屏、恢复定时器与 ResizeObserver 均能感知打断信号保持视口位置并露出「回到底部」按钮，杜绝内容落地瞬间强拽回底部。
-73. **移动端赛马初审实时预览、断连状态保留与完赛冲线契约（强制）**：AI 初审评审等待卡（`RaceDecisionCard`）必须周期拉取 `preJudge` 角色会话最新流式正文/思考行并以紧凑滚动区展示，桌面投影与 RPC 校验严禁排除内部临时角色 `preJudge`；锁屏/断连期间 `refreshRaces` 失败必须保留上一次成功列表快照，回前台三通道（`visibilitychange/pageshow/online`）与全量刷新（`refreshAll`）必须即刻补拉，详情页以 `racesLoaded` 区分同步中与真不存在以杜绝误报；完赛态（`stage === 'done'`）跑过角色（`sessions[role]` 存在）必须统一冲线收尾，泳道抽屉拉取严格分流加载中、加载失败与无内容三态，严禁将网络错误或加载中误显为「等待中」。
-74. **移动端赛马决策闭环、人工放行二段确认与按需快轮询贴底契约（强制）**：移动端赛马全链路操作（采纳/批注/定稿/剔除/重试/放行）必须在 RPC 层与编排器同构状态门槛（不满足回 4009）；审计未通过人工放行（`RaceAuditCard`）与选手剔除（`EliminateLaneButton`）属于破坏性/交付级关键动作，必须采用 3s 武装自动复位的二段确认交互防误触；角色会话消息拉取（`race.messages`）在长回合场景必须支持末尾切片模式（`tail: true`，取末尾 limit 条），严禁仅从头部 offset 分页导致永远看不到最新输出；lane 直播抽屉打开期间对该角色消息执行 2s 按需快轮询并在关闭时立即停止，页面开起期间赛马投影轮询提速至 2.5s；直播抽屉必须挂载触控距离守卫：内容增加自动平滑贴底，用户主动向上翻看历史（距底 $>40\text{px}$）即刻解除跟随防强行拽回，滚动回到底部（$\le 40\text{px}$）自动恢复贴底。
-75. **跨端 RPC 结果 null 语义保真与移动端数据容错契约（强制）**：跨端远程派发层（`RemoteService.handleClientRpc`）处理客户端 RPC 响应时，必须将 `null` 视为合法返回结果原样下发（仅在 `result === undefined` 时才补空对象 `{}`，严禁使用 `result ?? {}` 将 `null` 隐式篡改为 `{}`）；移动端各类消费抽屉与组件（如 `UndoSheet`、`SlashSheet`）必须遵循防御性编程，对非标、历史版本或空快照场景严格校验嵌套字段（如 `Array.isArray(preview?.files)`），未命中合法结构统一优雅降级（如无快照分支），杜绝因上游响应形态偏差直接穿透引发未捕获 `TypeError` 导致 ErrorBoundary 整页崩溃。
-76. **赛马结果汇报跨端投影与宿主回看入口存续契约（强制）**：桌面 `UnifiedMessage.raceResult` 必须随远程消息投影（`RemoteRaceResult`）下发并在手机端以同构结果卡渲染，严禁在 `toRemoteMessages` 中剥离该字段导致手机端把最终方案降级为普通用户气泡；宿主会话的赛马入口生命周期必须覆盖正常交付态（`stage === 'done'` 且已产出最终方案时常驻「最终方案 vN」入口并可直接开抽屉回看），严禁赛马跑完即入口消失。
-77. **待合流分支徽标无界纯色块与去描边契约（强制）**：桌面与移动端会话列表待合流分支徽标（`.wt-branch-badge`）一律采用轻柔清透的 18% 无界纯色块（待合流金色 `var(--accent)` / 冲突琥珀 `var(--warn)`），严禁添加实线边框或内描边（`box-shadow: inset` / `border`）导致白底卡片呈现生硬深色圆圈，保持全界面无硬线与纯净留白。
-78. **跨平台项目路径身份与会话分组归一规范（强制）**：跨端会话列表与分组（`HomePage`/`ArchivePage`/桌面 `Sidebar`）严禁直接以未处理的原始 `cwd` 或 `worktreeSource` 字符串作为分组/折叠 Key（跨平台与不同调用栈会产生正反斜杠、大小写或尾斜杠差异，导致同一项目分裂为多个同名分组）；必须通过归一化函数 `projectPathKey`（正斜杠 + 去尾斜杠 + 小写）作为唯一比较键，标题展示保留原始真实基名；主进程新建会话落盘前必须经 `normalizeWorkspacePath` 原生分隔符归一，从源头消灭脏路径。
-79. **移动端会话列表引擎启动态去金点降噪契约（强制）**：移动端会话列表卡片（`SessionCard`）严禁在引擎握手冷启动态（`starting`）下绘制状态圆点或指示图标（用户决策：移动端无人关注底层引擎握手进度，单独金点易被误读为未读消息或进行中任务造成视觉噪音）；该状态在手机端列表静默呈现、不绘制任何状态图标，左滑归档拦截（`archiveStartingToast`）与会话内顶栏启动中胶囊保持不变；桌面端侧栏与总控台静态金点映射不受影响。
-80. **输入框上方叠层行条（TopRails）层级顺序与赛马横条原地展开契约（强制）**：桌面端（`Composer.tsx` 的 `TopRails`）与移动端（`SessionPage.tsx`）输入框上方叠层行条卡片必须保持严格一致的垂直视觉层级：隔离检出合流行条具有最高优先级置于最首位，整组行条严格按 `Worktree 合流 → 定时任务去向 → 等待发送队列 → 待办清单 → 赛马状态 → 文件改动 → 目标/画面观测` 依序向下堆叠；赛马状态（`RaceStatusPill` / `MobileRaceStatusPill`）必须作为标准行条嵌入输入框上方叠层上卡（容器内缩、底边 `-mb-px` 紧贴输入框顶边），严禁使用绝对定位悬浮药丸；点击头部必须通过 `CollapsibleGroup` / `.collapsible` 在原地平滑展开/收起成员态势网格，严禁在外部唤起遮挡正文的 Popover 浮层或全屏/半屏底部抽屉；桌面端 TopRails 外框采用 `mx-6`（左右各内缩 24px）收敛为 720px，与内容区 `max-w-3xl px-6`（720px）正文及所有卡片（含 EditCard）左右外框绝对同宽同轴对齐（消除原 mx-[18px] 732px 导致的左右各 6px 外凸突兀阶梯）；TopRails 各类别行条（PlanWidget / ChangesBar 等）严格保持 `py-1.5 pr-8` 外边距与 `absolute right-1` 关闭按钮，严禁破坏 Rail 体系内部右侧文字 32px 与关闭按钮绝对同轴贯通基线；同理，输入框上方的模型提问与权限审批浮层（`PermissionSheet.tsx` 待答横条与展开卡片容器）内层必须声明 `px-6` 收敛为 720px，严禁未收敛使用 768px 导致左右各外凸 24px 破坏同轴贯通。
-81. **双端工具与任务卡片失败态去红框与中性边框收敛契约（强制）**：文件编辑卡（`EditCard`）、子代理任务卡（`TaskCard`）与工作流卡（`WorkflowCard`）等卡片容器在终态失败时（`status === 'failed'`）外层一律使用中性纤细边框（`border-line`），严禁使用带色的红色边框（`border-err` / `border-err/30`）造成刺眼视觉重心与版面割裂；失败语义完全由右侧显式标红的 `Failed` 状态文字（`text-err`）承担，卡片外框双端恒定保持纯净克制。
-82. **移动端手势深滑与按钮归档状态解耦契约（强制）**：移动端会话卡（`SessionCard`）两段式归档生命周期中，「松手归档」是手势长距离深滑（`dist >= COMMIT_DEEP`）时未松手阶段的手势操作提示，严禁与展开态点击「归档」按钮混淆；执行归档离场动画（`executeArchive`）必须显式解耦触发来源（`fromDeepSwipe`），点击按钮归档期间按钮文案与状态必须恒定保持「归档」（`t('archive')`），严禁跳变为「松手归档」；相关提示全量接入双端 i18n 字典（`releaseToArchive`），杜绝原生 DOM 字符串硬编码。
-83. **移动端合流抽屉极简无感闭环与就地微动效契约（强制）**：移动端 Git Worktree 合流抽屉（`WorktreeMergeSheet`）严禁硬编码死板最小高度（如 `min-h-[30vh]`）导致大按钮悬浮下方留出大块空白死区，必须采用随内容自然包裹（Hug Content）并由 `px-4 pb-4` 优雅收口；合流与提交过程中严禁提前清空提交结果横幅导致卡片高度剧烈坍塌与抖动（Zero Jitter）；执行完成必须采用就地微动效（Button Morphing）与轻震反馈（按钮平滑过渡为翡翠绿 `var(--ok)` 并原地突变为 Check 成功态、条目点亮绿勾并展示提交短哈希）；保持 600ms 定格确认期后自动触发顺滑离场动效（`sheet-dock-out` 240ms）并由顶层弹出全局 Toast 提示，严禁迫使用户二次点击多余的「完成」按钮，达成无感优雅闭环。
-84. **移动端会话列表树形血统导轨与折叠高亮契约（强制）**：移动端会话列表（`sessionTree.tsx` / `HomePage.tsx`）分支导轨（`BranchRail`）必须外置于卡片行的父级容器（脱离 `.collapsible` 的 `overflow:hidden` 裁剪范围），从上一卡片底边（`top: -8px`）无缝垂直延伸至本卡底边（`bottom: 0`），杜绝间隙断裂与双重半透明叠加变色；主干线严格锚定在 `left: 1px` 与主对话卡片左边缘共线贯通，拐弯严格采用符合卡片大圆角规范的 16px 弧度（`rounded-bl-[16px]`），导轨色彩恒定收敛为 11% 极淡微墨色（`color-mix(in srgb, var(--ink) 11%, transparent)`）；多级分支（`depth >= 2`）仅连接直接父级（`left: 18px`），最左侧严禁绘制孤立悬空的贯穿断头线；父会话折叠子分支后，折叠图标必须自动激活金色品牌 Accent 高亮（`var(--accent-soft)` 柔金底、`var(--accent)` 文字与 1px 金环轮廓），展开态保持低调中性灰，提升可感知性。
-85. **移动端横向滚动容器角标零溢出与防裁剪契约（强制）**：包含悬挂角标（如缩略图右上角删除按钮、未读/操作徽章）的横向滚动容器（`overflow-x-auto`，W3C 规范下纵向隐式产生裁剪边界）中，子项内部绝对定位角标严禁使用负坐标（如 `-top-1 -right-1`）向外探出容器内容区导致顶部或右侧被削平截断；子项外包层必须通过正向内边距（如 `pt-1 pr-1` 或 `pt-1.5 pr-1.5`）开辟专属呼吸槽，角标正向锚定在 `top-0 right-0`，使角标像素全部收敛在子项边界内；滚动容器挂载 `.no-scrollbar` 隐藏原生粗边，并在垂直方向保留充裕内边距（`py-1`），彻底根除各端切头截断。
-86. **移动端套餐余量网格对齐与重置倒计时纵向贯通契约（强制）**：移动端套餐余量（`ProviderQuotaRow`，如 Kimi 5小时与7天窗口）多时间窗并列时，严禁使用单行 `justify-between` 将百分比与恢复时间作为一个整体内联 Flex 容器粗暴右对齐（会导致不同字符长度的倒计时将「恢复」二字向左反向推挤形成视觉台阶）；必须采用 CSS Grid 弹性三列排布（`grid-cols-[1fr_auto_auto]` 或无倒计时自适应 `grid-cols-[1fr_auto]`），第 1 列标签左对齐撑满剩余空间，第 2 列百分比 `justify-self-end text-right` 保证 `%` 号绝对右对齐，第 3 列恢复时间 `justify-self-start text-left` 保证多行「恢复」二字在同一垂线基准绝对对齐（残差 0px），彻底消除字符长度漂移带来的排版锯齿。
-87. **移动端时间与日期选择主题化抽屉契约（强制）**：移动端表单（定时任务 OncePicker / CronBuilder 等）严禁直接使用 HTML 原生 `<input type="date">`、`<input type="time">` 或 `<input type="datetime-local">` 控件（移动浏览器与 PWA 会唤起操作系统白底灰框原生滚轮或表盘，严重割裂暗黑/明亮主题与通透设计）；必须统一采用项目自研的贴底主题化抽屉（`DatePickerSheet` / `TimePickerSheet`），提供平滑滚动列、常用快捷时段 chips、大字符居中预览与触觉反馈（haptics）；会话顶栏定时任务角标（CalendarClock）与桌面端保持同构，只要绑定任务数 $>0$ 必须恒定展示图标与数量数字（如 1、2），严禁因仅 1 个任务隐藏数字。
-88. **隔离工作区快速提交零产出（noop）中性反馈契约（强制）**：隔离区脏改动在点击立即提交前若已被外部或 AI 提交或还原，提交结果为零产出（`noop`）时，双端界面必须以中性信息横幅显式告知隔离区已是干净状态，严禁仅置灰按钮让用户无法判定成败，严禁误弹「已提交」成功 Toast。
-89. **内置浏览器弹出窗双层顶栏对齐与书签条心智契约（强制）**：内置浏览器必须严格遵循 Google Chrome 经典顶栏层级架构（顶层 36px 页签条 + 次层 38px 导航工具栏 = 74px，总高严格与主进程 `POPUP_CHROME_TOTAL_H` 对齐），严禁将工具栏/地址栏置于页签栏上方造成层级倒错；活动页签贴底与工具栏背景同色融合，原生窗口控制三键（`titleBarOverlay`）高度严格对齐顶部页签条（36px）；次层工具栏搭载大圆角全圆胶囊 Omnibox 地址栏（`border-radius: 9999px`，高 28px）；书签条在内嵌与弹出模式下均恒定置于工具/地址栏下方，贴合桌面浏览器标准操作心智。
-90. **移动端整页/面板级等待与大场面拉霸动效契约（强制）**：全屏或容器宽高 $\ge 300\text{px} \times 60\text{px}$ 的整页未就绪态（如用量统计 `UsageStatsTab` 首次加载、会话详情 `SessionPage` 冷启动/重连握手 `!listLoaded`/`!session`）必须使用 `BrandHero size={56}` 搭配 `.hero-in` 错峰入场动效，与桌面端 `UsageView` 及移动端 `HomePage` 首屏占位保持同构；行内 `BrandSpinner`（推荐 11~18px）严禁放大至 32px 充当大场面等待导致视觉空旷单薄；切入会话时的毫秒级瞬态消息拉取（`!tailLoaded`）维持轻量指示，防 3.2s 长周期动效被腰斩闪烁。
-91. **移动端二级抽屉高抽屉压制与防底层透出契约（强制）**：在已有抽屉（如新建工作区、定时任务、导出）之上弹出的二级/子级全功能抽屉（如目录浏览器 `FolderBrowser`、选择对话 `SessionPickerSheet`、运行详情 `RunDetailSheet`），底层 `Sheet` 必须启用 `high` 模式（或声明固定高抽屉规格 `h-[88vh] max-h-[88vh]` 与 `z-50` 顶层遮罩 `bg-black/50 backdrop-blur-sm`），严禁未设固定高度仅凭 `max-h` 随内容自适应缩放（在少项或空列表时卡片高度塌缩，导致底层高达 82vh 的一级抽屉 Header 顶栏及关闭按钮在二级抽屉上方大面积透出造成视觉混乱）；高抽屉卡片顶部（12vh）在几何上必须绝对高出并压制一级抽屉（18vh），从物理上彻底遮蔽一级抽屉 Header，确保上方露出的背景纯净虚化；软键盘弹起保持 88vh 动态扣减基准，严禁降级 82vh；`dock` 模式卡片容器必须声明 `overflow-hidden rounded-t-[20px]`，二级抽屉吸顶毛玻璃 Header 必须同步补齐 `rounded-t-[20px]` 双重同心圆角保护，严禁直角 Header 背景溢出削平父容器圆角造成平顶直角假象。
-92. **移动端下拉浮层零文档流挤占与绝对定位契约（强制）**：抽屉与卡片内的下拉/弹出菜单（如排序选项、筛选菜单），必须采用绝对定位浮层（`absolute right-0 top-full mt-2 z-40`）结合全屏透明遮罩（`fixed inset-0 z-30`，点击外部自然关闭）与 `pop-in` 动效；严禁作为普通块级元素插入 DOM 文档流（会挤压推移下方的列表项，并将贴底弹性抽屉的高度撑大导致整个抽屉顶栏瞬间向上窜升数十至上百像素产生恶性视觉跳动）。
-93. **跨端图片灯箱受控画廊与多图切换契约（强制）**：全应用图片放大预览（`Lightbox`）必须统一接入受控多图画廊契约（`srcs: ReadonlyArray<LightboxSlot>` + `index: number | null` + `onIndexChange`），严禁单图孤立查看；同组多图时桌面支持悬浮翻页箭头、等宽 `n / m` 计数与键盘 ←→ 键（焦点在输入框等可编辑区必须守卫让位），移动端 1x 原始大小时支持单指水平手势滑动换图（松手 $\ge 60\text{px}$ 或 $v \ge 0.4\text{px/ms}$ 切换，边界施加 0.35 柔和阻尼跟手反馈，放大态 $scale > 1$ 严格锁定平移），单图时彻底隐去箭头与计数；损坏/丢失图片槽位统一标记为不可用特殊值（`LIGHTBOX_FAILED`）并渲染「图片不可用」占位，左右导航自动跳过损坏槽位，绝不无限转圈。
-94. **赛马环节重跑与改选手入口上下文收归契约（强制）**：赛马重跑与选手配置调整严禁在顶栏等全局位置悬挂脱节按钮；必须严格收归环节上下文（选策略页「重跑规划/调整选手」、方案评审页「重新出方案/调整选手」、错误横幅「重选策略/调整选手/重试当前阶段」）；选手改动保存后由编排器感知停摆状态自动重跑，与桌面 RaceView/JudgePanel 保持统一心智。**唯一例外 = 中断恢复（「继续」）**：`race.resume` 是四个动作里**唯一无需任何额外输入**即可直达执行的（去决策要选策略、去定稿要批注、放行要先看审计正文），故输入框上方赛马横条的「继续」短按钮**必须就地调 resume**，严禁只 `openRace()` 导航让用户进赛马页再点一次（2026-09-29 用户报障：点了「继续」只是弹开赛马页，什么都没继续）；两端判据一律走 `@shared/race.raceResumeDirectly` 单一真源，且**按钮行为必须与当次渲染的文案同档** —— 桌面那一个短按钮在错误档让位为「去处理」，此时不得触发 resume（标签与行为分叉即契约 88 那类错位）；手机端「继续」是**独立新增**的按钮、文案恒为「继续」、行为恒为 resume，不存在分叉，故错误档下仍保留（`race.resume` 正是错误横幅「重试当前阶段」的同一动作，隐藏它反而少一条恢复路径）——这处两端刻意不对称，勿按桌面心智「对齐」掉。「重跑规划 / 调整选手」等其余入口仍严格按上述收归，不受此例外影响。**中断恢复的提示词口径（强制）**：执行（building）与修复（repairing）阶段的产物是**文件改动**，恢复时**严禁重发整份【最终方案】/ 整份问题清单** —— 那会让已在盘上做了一半的改动从头再做一遍（2026-09-29 用户报障：点「继续」后执行者又收到一遍完整任务卡）。判据用**持久化标记**（`RaceGroup.buildingStartedFor` / `RaceRepairRound.builderStartedFor`，存**会话 id**）：id 与当前 builder 会话一致 → `continueBuildPrompt()`（「从中断点继续」）；不一致或为空 → 整份文案。**必须存会话 id 而非布尔**——「已发出过」只对收到过那份方案的那个会话成立，会话被删后 `ensureRole` 会重 spawn 一个**空白**会话，此时发「继续」等于让模型接着干一件它没见过的活（手里没有方案）。标记必须随阶段切换作废（`setStage` 切离 building 时清），且**派发被自动化安全门拦下（`AUTOMATED_PROMPT_BLOCKED`，指令从未到达引擎）时必须撤回标记 —— 但仅当本次是该方案的首发（`!resuming`）**：标记已指向当前会话时方案此前确已送达，本次被拦的只是那句「继续」，无条件撤回会让下次恢复重发整份方案（退回本变更要修的原始 bug）。另：`resume` 必须带**全阶段**在途守卫（`resuming` 集合，链 settle 时释放）——双端各有入口，无守卫时第二条链会撞 `prompt` 的 busy-guard 同步抛出，被 `safe()` 把 `interrupted`/`error` 写回，界面把正常运行的场次谎报成「已打断」。
-95. **移动端赛马执行过程抽屉与主对话统一流渲染管线契约（强制）**：赛马角色执行过程抽屉（`RaceLaneSheet`）与主对话（`SessionPage`）必须全量共享同一条流渲染出口（`StreamItems`：`buildRenderItems` / `StreamItemNode` / `RenderItemNode`）；严禁在泳道抽屉中将 `thinking`、`tool_call`、`text` 拍平成裸文字单行；已结束回合过程块必须统一折叠收起为 `Worked for Xs`（思考原文不裸露），进行中回合保持活动窗与思考块动态展开；赛马泳道通过 `{ hideTurnStats: true }` 过滤掉各回合 token 统计行（由抽屉头部统一展示累计 token，保持折叠边界有效）；抽屉内必须集成流式贴底跟随、上划解锁、回到底部悬浮钮（`BackToBottom`）以及角色审批直通横幅（解决角色会话不入侧栏导致审批卡死问题），离场动画期间通过 `lastRoleRef` 锁定最后一份渲染上下文杜绝闪空白屏。
-96. **移动端列表容器滚动条槽位恒定防抖规范（强制）**：包含动态展开/折叠、筛选或分页切换的长列表容器（如首页 `HomePage` 会话列表、`ArchivePage` 归档列表），必须挂载 `.scrollbar-stable`（`scrollbar-gutter: stable`）常驻预留滚动条槽位，并搭配 `pl-4 pr-3` 对称呼吸留白补偿；严禁因内容动态增减导致垂直滚动条出现/消失引发容器可用宽度突变（4px~12px 剧烈横向抽搐或宽度缩放），确保各端在折叠/展开与切 Tab 期间排版宽度绝对恒定。
-97. **移动端变更对比在途状态保持与关闭按钮视觉对齐契约（强制）**：移动端工作区代码差异视图（`ChangeDiffView`）首次定位第一个 hunk（`data-first-hunk`）必须限定在首次载入且数据归属匹配时（`loadedPathRef.current === path` 且首次触达），在途数据刷新（AI 执行推进 `workspaceRefreshKey`）严禁重复触发 `scrollIntoView`，杜绝用户横向浏览时长代码被暴力拉回最左侧，且刷新期间必须保留用户已手动展开的代码折叠上下文；头部文件统计（`DiffStat`）必须按详情栏关闭按钮内居中图标的可见墨迹右缘（约 25px）做等幅内缩补偿（`mr-2.5`），确保 `−N` 墨迹绝对不越过右上角关闭按钮。
-98. **定时任务绑定目标不设限与并行全局并发窗口信号量受控契约（强制）**：定时任务绑定多会话目标时，串行与并行均不设绑定目标数量上限（彻底撤销 `CRON_PARALLEL_MAX_TARGETS` 限制）；为防止并发执行耗尽系统资源、本机内存与供应商并发限制，底层并行派发严禁 Promise.all 全量瞬时并发，必须通过全局信号量（`settings.cronParallelConcurrency`，1–20，默认 5）控制在途并发峰值（所有并行 run 共享槽位，两任务同时触发也不超额，等槽 item 保持 pending 不伪造进度，空出即派、其余原地等槽）；并发窗口设置由双端定时任务编辑表单在「执行方式=并行」旁就地展示与输入，失焦即存入全局配置持久化记住，新建/编辑自动继承；移动端按设置准入契约严禁放入设置页通用区。
-99. **移动端设置项准入与桌面专有入口彻底下架契约（强制）**：移动端设置页（`SettingsPage`）必须严格恪守「手机端设置项准入原则」——仅展示手机端能实际触发/参与且直接影响移动端体验的设置项；严禁将 Windows 桌面窗口专有行为（如 `closeBehavior` 缩到托盘/退出）或桌面独占重度配置（如 `vision` 视觉 MCP 转写模型/超时）在手机端保留任何交互入口造成认知割裂；为兼容历史 PWA 离线/缓存包（防止旧包读不到 `settings.closeBehavior` 或 `settings.vision.enabled` 发生白屏），公共投影（`settingsProjection.ts`）与协议类型（`protocol.ts`）必须保留只读字段打标兼容，无写入入口。
-100. **会话专属定时任务视图精简与去向抽屉信息/操作层级分流契约（强制）**：会话专属定时任务视图（桌面 `ScheduledView` 与移动端 `CronSheet` 的 `scoped` 模式）严禁复读宿主会话已知上下文：任务卡片必须隐藏「绑定对话名」与「工作区 cwd」chip，仅展示任务自身核心配置；会话专属视角严禁提供逃逸到全局「全部任务」的跳转入口或切换器，恒定锁定当前会话任务范围。贴底把关/去向抽屉（如 `CronRail`）中，待处理任务清单必须采用扁平无外框信息区与极淡细线分隔，严禁使用带描边卡片、独立图标方块或伪跳转箭头导致信息条与操作按钮视觉混淆；底部操作按钮必须建立严格的视觉层级分流（实色 accent 强化主操作、轻量描边次级操作、浅底无边框中性操作），达成一目了然的信息与操作分水岭。
-101. **移动端弹出菜单测量式锚定与实体背景遮蔽契约（强制）**：移动端基于 `useEnterLeave` 状态机弹出的所有动态测量菜单与操作浮层（如切换引擎、标题操作、Plan/Goal 提示等；会话选项 ＋ 菜单已升级为纯 CSS 上下文锚定，见契约 175），内层卡片容器必须严格挂载测量式定位样式（`style={{ ...popupStyle(), background: 'var(--bg)', ... }}`）与实体主题底色（`var(--bg)`）；严禁漏传 style 导致卡片回退至 `fixed inset-0` 遮罩左上角（跑顶）或背景透明透视底层消息文字产生混淆；`popupStyle` 必须内置视口越界夹紧与 `!r` 几何缺失安全兜底。
-102. **桌面端模型选择器统一与单体算力卡归口契约（强制）**：全引擎（codex / omp / claude / kimi / dsh / opencode）必须统一复用 `ModelPicker` 复合算力仪表盘，严禁针对单个引擎另起专属选择器组件造成架构与交互割裂；多 Provider 分组、悬浮能力详情卡、快捷键循环切模型（`Ctrl+M`）与思考深度星尘能量轨必须在统一组件内就地内嵌收口；主输入框与 Sidechat 严禁添加引擎特定选择器条件分支。**触发胶囊只承载「模型名 ｜ 思考深度」，严禁再挂子代理等二级配置的数量角标**（`👥N` 已移除）：底栏是最宽度敏感位，二级明细一律留在下拉仪表盘内部（子代理数量仍由菜单内「子代理模型 (N/M)」行如实呈现，入口与门禁不变）。
-103. **双端 Sidechat 分支输入框圆角同构与幽灵语音按钮及同心圆环契约（强制）**：桌面与移动端 Sidechat 分支对话输入框外层卡片圆角必须与主输入框严格同构（`rounded-[24px]`，严禁残留 16px `rounded-2xl` 或 `rounded-xl`）；移动端语音按钮在未录音态必须保持透明幽灵按钮，严禁误设灰底色；底栏各控件统一以 32px 齐高，并在右侧统一收拢于单一 Flex 容器保持 `gap-1.5`（6px）等距排布；桌面端 Sidechat 底栏必须严格遵循同心圆环律（`px-2 pb-2`，严禁遗留 `px-3 pb-2.5` 导致按键偏心脱节），使 32px 正圆发送与相册按钮（$R_{\text{btn}}=16\text{px}$）与 24px 外框圆角达成全向恒定 $8.00\text{px}$ 同心圆环贴合，按钮全量挂载 `shrink-0` 并统一接入 `<Tip>` 组件，消除原生 HTML `title` 属性。
-104. **内置浏览器弹出窗会话微胶囊归属标识与点击定位契约（强制）**：弹出浏览器独立窗口（`popup.html`）顶部页签栏（`#tabs`）最左端首位必须挂载所属会话微胶囊（`.session-pill`，对话图标 + 标题截断 + 右侧半透明分割线），防止多会话并发时弹窗归属迷失及批注/报错路由混淆；胶囊必须支持双语 Tooltip 悬浮展示完整会话名与工作区路径，设置 `-webkit-app-region: no-drag` 并绑定点击事件，通过 `webFocusSession` 唤回主程序前台并广播 `session:activate` 自动在侧栏展开定位该会话；内嵌面板书签栏支持在更多菜单中按需折叠并持久化记忆（`cs.webShowBookmarks`），默认释放垂直空间给网页视图。
-105. **移动端赛马全链路回路与克制苹果风规范（强制）**：输入框上方赛马条（`MobileRaceStatusPill`）必须覆盖 `delivered === false` 意外终结态防蒸发，并在角色会话内自适应提供「返回宿主」与「查看赛马」双回路；加号菜单根据活跃状态智能分流（活跃直达赛场免阻断 Toast，已完赛分流发起与回看）；首页专属看板条必须严格排除所属对话已归档或已删除的赛马（`parent.archivedAt` 或不存在），与桌面总控台口径绝对对齐；赛马页面坚决贯彻极简克制苹果风（统一 `bg-bg-panel`，严禁页游式彩色渐变、大发光阴影与 Emoji 堆砌，采纳方案仅以静默浅灰淡金微胶囊提示），阶段轨道贯穿横线必须与圆圈中心几何绝对重合（$y=15.0\text{px}$ 残差 $0.0\text{px}$），角色末尾与统计卡保持 `mb-3` 呼吸留白，彻底废除「直播」术语并统一正名为「执行过程」。
-106. **移动端滚动容器顶部动态羽化渐变遮罩与上下对称契约（强制）**：移动端首页（`HomePage`）、会话页（`SessionPage`）与分支抽屉（`SideChatOverlay`）的滚动容器在向上滚动（`scrollTop > 2`）时，必须动态挂载 36px 顶部线性渐变羽化遮罩（首页与底部 36px 遮罩形成完全同宽的上下对称：`linear-gradient(to bottom, transparent 0px, #000 36px, #000 calc(100% - 36px), transparent 100%)` 双轨 WebkitMaskImage / maskImage）；严禁直接由 `overflow-y-auto` 容器边界在 Header/Tab 底边硬切削平内容字头与卡片；处于或滚回最顶端（`scrollTop <= 2`）时顶部遮罩必须自动收回恢复 `#000`（或 `undefined`），确保首屏卡片与文本 100% 实色清晰。
-107. **移动端模型与思考深度纯净微排版与色彩契约（强制）**：移动端输入框底栏模型与思考深度选择器（`ModelEffortPicker`）严禁使用斜线 `/` 符号分割，严禁包裹外层底色胶囊（去 Box-in-Box 盒套盒），严禁在 compact 底栏中展示下拉箭头（全量释放宽度防截断）；两者并排使用 `gap-1.5` 自然留白；模型名称严禁使用常驻渐变遮罩（如 `.fade-text-right` 会无条件遮罩末尾 14px 导致末尾字符虚化缺损），必须使用标准 `truncate` 实色保真并在 compact 模式放宽至 `max-w-[44vw]`；思考深度严格遵守色彩契约：所有档位（含最大档 Max）双端统一保持中性墨色并微调为小半号字阶（`text-[10.5px] font-medium text-ink-soft`），不加粗、不带金色、无流光动效，在各主题下保持纯净自然；模型选择器弹层搜索输入框占位符必须统一使用专属国际化词条 `modelSearchPlaceholder`（中文「搜索模型…」/ 英文「Search models…」），严禁复用或混用首页会话/工作区搜索词条（`searchPlaceholder`）导致语境割裂。
-108. **向用户提问自定义回答全链路持久化与状态机闭环契约（强制）**：向用户提问卡片（`ask_user`）支持自定义自由文本作答（`note` / `Other`），在主进程（`SessionManager.answerPermission`）、引擎适配层与渲染层（`chatStore`）必须形成完整闭环：用户未选预设选项直接提交自定义回答时，主进程必须持久化 `answeredNote` 并赋予 `'__note__'` 哨兵状态（`answeredOptionId = '__note__'`），引擎适配器（如 `KimiKapAdapter`）在派发 `permission.resolved` 事件时必须完整透传 `note` 字段，渲染层必须优先按 `effectiveNote` 定格展示为自定义回答内容，严禁因缺省选项 ID 将用户的自定义输入误判为取消或已跳过（`__cancelled__`）。
-109. **移动端提问回退原图恢复与草稿闭环契约（强制）**：移动端执行提问级回退（`session.undo` / `handleConfirmUndo`）时，必须将原提问文本与图片附件完整恢复至输入框；服务端必须将物理路径图片转为 Base64 Data URL（`images` 字段）下发，移动端前端必须将 `images` 解析为 `LocalImage` 注入 `draftImages` 并立即聚焦输入框，严禁仅回填正文而丢弃配图草稿导致还原断层。
-110. **双端代码编辑卡片真实数据呈现、去伪 M 与 Hunk 折叠契约（强制）**：文件编辑卡片（`EditCard`）展现的行数与状态必须忠实反映事实；主进程适配层（omp / kimi / claude）在持有 `diff.oldText/newText` 但缺失行数时统一通过 `editCounts` 计算 `additions/deletions` 补齐；状态字母仅在引擎显式上报 `changeKind` 时展示（`add → A` / `modify → M` / `delete → D`），未上报时必须以 `invisible` 占位保三槽列位对齐，严禁使用兜底 'M' 伪造修改事实；卡内展开 diff 统一采用与变更面板同构的 LCS 行级 diff + hunk 折叠（`diffRows.ts`），未改动行折叠为「N 行未改动」，严禁无折叠全文平铺。
-111. **双端现代几何层级与输入框同心贯穿对齐契约（强制）**：宏观内容容器（输入框外框、会话卡片、模态大窗）统一规范为 20px~24px 饱满大超椭圆，悬浮交互与辅助状态控件严格收敛为 rounded-full 纯药丸胶囊，彻底消除 8px/12px 小方块中间态；输入卡片内嵌正圆/胶囊按钮与外角圆心必须严格同心（R_outer - R_btn = Padding，桌面端 pr-2 pb-2 恒定 8px 环带）；输入区文本首字与底栏首位引擎图标必须垂直贯穿对齐（桌面端 X=16px、移动端 X=16.25px，残差 0px）；移动端输入底栏左侧三段墨迹间距（边框到引擎、引擎到加号、加号到扩展槽位）严格等距恒定为 16px（加号及后续扩展槽位统一设置 -ml-1，杜绝多重 gap 挤歪加号）；通栏贴底抽屉顶部圆角收敛为 rounded-t-[20px] 黄金尺度，杜绝 28px 挤压 Header 标题与关闭按钮；移动端未安装引擎全量过滤并固化 font-medium，根除点击加粗导致的 2 行暴增为 3 行跳行。
-112. **双端全局搜索视窗交互与直达高亮闭环契约（强制）**：桌面端全局搜索彻底解耦侧栏子视图，升维为 700px 居中 Spotlight 模态视窗（`GlobalSearchDialog`），侧栏导航保持常驻；结果列表必须按会话（Session）智能聚合，严禁同一会话重复平铺多个标题头；子项清晰标注提问/回复角色胶囊并前后截取 45 字宽幅上下文；移动端（`SearchSheet`）直连 `session.search` RPC（受 `isRemoteVisible` 守卫），点击正文命中项必须精准透传 `(sessionId, messageId)`；进入会话后必须即刻解除 500ms 切会话强制钉底守卫（`stickToBottomRef.current = false; userInterruptRef.current = true;`），自动调用 `scrollIntoView({ block: 'center', behavior: 'smooth' })` 平滑居中定位并执行 2 秒 `@keyframes search-flash-pulse` 柔和脉冲闪烁，历史缺口自动触发 `loadOlder()` 回填。
-113. **桌面端网页外链点击与内置浏览器修饰键分流契约（强制）**：全应用正文 Markdown 链接（`MdLink`）与内嵌终端（`TerminalLinkProvider`）外链点击交互必须严格对齐：普通单击与 Ctrl+单击保持 `target="_blank"` 交付主进程 `setWindowOpenHandler` 交操作系统外部默认浏览器打开；Alt+单击必须调用 `chatStore.webOpenInPanel(sessionId, href)` 在右侧 Dock 内置浏览器面板打开该网页；Ctrl+Shift+单击必须在内置浏览器打开并同步进入全屏放大模式（`expand: true`）；严禁在网页 URL 上调用 `e.preventDefault()` 破坏外部浏览器默认导航。
-114. **移动端工作区代码在线编辑与防丢防冲突保护契约（强制）**：移动端工作区文件（`FilePreviewView`）支持只读预览与在线编辑严格分离；大文件（$>512\text{KB}$）进编辑态必须前置 `fs.read({ full: true })` 全量拉取，超过 $2\text{MB}$（`FS_EDIT_MAX_BYTES`）强制硬拦截，严禁以预览截断文本充当草稿写回覆盖原文件；轻量编辑器（`CodeEditor`）采用透明原生 `textarea` 叠加底层 `highlight.js` 高亮与独立行号列，行号列保持实体底色遮蔽横滑代码，超过 $60\text{KB} / 3000$ 行安全降级纯文本；未保存草稿必须接入三层安全防护（内存 Map 快照防抽屉关闭或切文件丢失、返回/关闭/系统返回接入 `leaveGuard` 二次三选确认、外部磁盘修改变更弹冲突条绝不盲目覆盖）；顶栏操作按钮统一定格为 28px 纯图标按钮（`h-7 w-7` Pencil 与 MessageSquarePlus），全量释放移动端紧凑顶栏横向排版空间。
-115. **桌面端文件预览容器全选收敛与大文件降级复制契约（强制）**：桌面端文件预览/阅读面板（`FilePreview`）在预览/查看态（非编辑态）处理 Ctrl+A 时，必须严禁放任浏览器默认行为导致选中侧栏、文件树与顶栏等文档外外壳；源码与纯文本模式必须通过 `selectAllChildren` 将 DOM 选区精确限制在代码行内容容器（`[data-pv-code]`）并排除 `select-none` 行号列，Markdown 模式限制在 `.md-body`；DOM 虚拟化大文件（>400 行）因视口外未渲染无法构建真实完整选区，必须自动降级为将全文复制到系统剪贴板并浮出轻量反馈胶囊（「已复制全部 N 行」）；输入框、终端或全屏/模态覆盖层打开时必须守卫放行，不得抢占全局全选。
-116. **工作区变更清单多端并发消费与全局刷新闭环契约（强制）**：工作区文件变更清单（`useChangedFiles`）由右侧面板（RightDock / WorkspacePanel）、输入框上方改动行条（Composer / TopRails / ChangesBar）等多个独立视图并发消费；接受、回退（单文件/全部回退/撤销回退）等写改动操作触发的变更刷新信号（`changesRefreshTick`）严禁作为局部组件状态（`useState`）自闭环持有；必须提升至 `chatStore` 全局统一持有（`refreshSessionChanges(sessionId)`）并在 `useChangedFiles` 内部直接订阅，保证全应用所有变更消费端、徽标及磁盘重读信号在操作后 100% 同帧重拉，杜绝局部操作后其他视图滞留旧清单。
-117. **各类魔法贴快照查看与提问回退选区保真契约（强制）**：代码选区、终端选区与页面批注等各类魔法贴在输入框与气泡正文中必须双向支持交互式点击唤起快照大窗（`SelectionViewerModal`），查看添加时的静态快照全文、行号列对齐、折行切换与完整复制；超过 `MAX_SELECTION_CHARS`（12,000 字符）截断必须在胶囊与弹窗底栏显式给出黄色警告标与知情提示；提问级回退（`undoToMessage`）全链路（主进程→IPC→chatStore `composerDrafts`→Composer `restoreMessage`）必须完整透传 `selections: ChatSelection[]`，严禁遗漏快照数据导致输入框回填时标记失效退化为纯文本并彻底丢失选区快照。
-118. **移动端长对话首屏加载与流式上滑两级打断与回滚复挂契约（强制）**：移动端会话（`SessionPage` 与 `SideChatOverlay` 同构）触控打断跟随必须解耦为两级信号：`upwardGesture`（手势进行中）与 `userInterrupt`（粘性打断，手势结束仍生效），触摸监听挂载在 window 捕获阶段防止容器未就绪或 DOM 节点替换吞掉事件；首屏消息提交决策、500ms 二次校准与 ResizeObserver 追高均必须查验粘性打断，加载期已上滑的用户首屏绝对不得强制钉底；`onScroll` 的 `near=true` 严禁单凭读数重挂贴底跟随（防止惯性残帧或前插布局调整假贴底），打断后必须满足「用户明确的向下回滚手势（`downwardIntent`）或点击回到底部按钮」方可恢复贴底跟随。
-119. **双端会话操作菜单四大功能区块分组与通透分隔线契约（强制）**：桌面端（`ChatView` 标题 `⋯` 菜单 / `DotMenu`）与移动端（`SessionPage` 标题操作菜单）更多操作菜单必须严格遵循「基础配置与工作区 $\to$ 状态分支与生命周期 $\to$ 定时任务自动化 $\to$ 数据导出与统计」四大逻辑区块；`DotMenu` 通用组件通过 `divider?: boolean` 属性在各类别前自动渲染通透微线（`border-line/50`）；移动端遵循去硬线规范采用同构微线（`border-line/40`）分区并补齐会话内归档出口；严禁将破坏性/移出性的「归档对话」插在日常高频配置之间破坏操作心智流向。
-120. **回合错误自动重试生命周期与未读防打扰及就地取消契约（强制）**：AI 回合遇到瞬时可重试故障（网络抖动/5xx/超时/假正常改判）调度指数退避续跑时，退避期间会话 `meta.unread` 恒为 `false` 且静默不弹 OS 通知，侧栏/总控台消除未读红点（自愈中非新消息，杜绝打扰）；双端未读判定严格以真实活跃重试条目为准（`turnErrorRetryInFlight`，无重试条目的终态错误与 `exhausted` 均如实点亮未读，杜绝 `undefined?.phase !== 'exhausted'` 假阳性压灭红点）；退避等待期（`waiting`）对任何外部或后台并发回合收尾事件实施绝对事件隔离，严禁推进重试计数或误判 `recovered` 提前清空重试链；仅在重试耗尽（`exhausted`）或终态错误时方可标未读并弹通知；错误卡（`ErrorCard`）在 waiting/running 期间必须提供「取消」按钮，waiting 时清理退避定时器，running 时顺带中断在途回合以撤销整条重试链；重试期间与耗尽后强力阻断后续发送队列（`canDispatchQueuedNow = false`），严格锁定引擎/模型与思考深度，绝不自动切换模型。
-121. **计划批注重审与计划审批卡生命周期闭环契约（强制）**：用户在计划预览面板（`PlanDocPanel`）发起「根据批注重审方案」（`reviewWithAnnotations`）时，系统必须在发送批注前按 `m.body === text` 精确配对当前会话挂起的未答计划审批卡，以 reject 类选项（`reject_once`/`Refine plan`/`reject`）应答结束旧卡，严禁未作答旧卡永久占位待批弹层首位；Claude 引擎回合在途无法并发投递 prompt，批注原文必须作为 `note` 透传随 `deny message` 喂回模型（等同 Claude Code 原生「拒绝并附反馈」在回合内直接修订），其余引擎应答后按计划模式等待规则投递批注 prompt。
-122. **移动端 Sidechat 语音输入闭环与删除应用内弹窗契约（强制）**：移动端 Sidechat 迷你 composer（`SideChatOverlay`）语音输入必须与主会话同构接入 `VoiceInputOverlay` 附着微抽屉与录音状态机，发送或切分支时自动结束录音并回显完整文本，系统返回键优先拦截停止录音；删除分支严禁调用系统原生 `window.confirm`，必须采用应用内自定义居中模态弹层（`showDeleteConfirm`），并由 `useBackIntercept` 挂载独立返回键栈帧安全退出。
-123. **跨端纯图片无文字消息发送与全链路放行契约（强制）**：双端主会话、Sidechat 与长文放大输入框（`ExpandedInputSheet`）发送状态机严禁将纯文本非空作为排他性条件，持有图片附件且转写/上传就绪时（`images.length > 0`）必须放行发送按钮；服务端远程 RPC 校验（`session.send` / `session.enqueue` / `session.steerQueued`）必须同时放行 `hasAttachments`，严禁在包含图片附件时因空文本报 `-32602 invalid_params: text` 阻断纯图片 Prompt 投递。
-124. **视觉转写提示词注入守卫与角色防越界契约（强制）**：视觉 MCP 在问题感知转写（`buildConditionedPrompt`）中注入用户提问原文时，必须强约束模型单一职责：前置「你是图片转写器，不是问答助手」角色定位，并在用户问题后紧跟「禁止回答、解释或尝试解决，禁止给建议、判断或结论」负向守卫，明确问题仅用于提示重点转写哪些视觉属性，严禁视觉模型在图片描述中越界解答用户问题。
-125. **悬浮提示动态内容重定位与全等防抖契约（强制）**：悬浮提示（`Tip`）组件在内容（`content`）动态更新（如二段确认文案切换）时，必须通过 `useLayoutEffect` 在浏览器绘制前（Paint 之前）按宿主与浮层最新尺寸同步重算锚定坐标；坐标未变时必须保留既有对象引用以阻断「新 pos $\to$ 重渲染 $\to$ 再触发」死循环，严禁因内容动态变化残留旧坐标导致浮层与箭头错位悬空。
-126. **定时任务管理面板全局运行态聚合与编辑态互斥契约（强制）**：桌面端（`ScheduledView`）与移动端（`CronSheet`）定时任务管理面板在未编辑状态下，必须响应式监听全局运行中任务（`cronRuns.some(r => r.status === 'running')`）并在列表标题旁呈现 13px `BrandSpinner` 动效；进入具体任务编辑表单态时必须严格互斥隐藏，杜绝全局运行态与具体任务表单语义产生混淆。
-127. **移动端全面消除系统原生单选与确认弹层契约（强制）**：移动端严禁调用浏览器原生 `window.confirm()` / 系统 AlertDialog 与使用原生 `<select>` 控件（会唤起 Android/iOS 白底原生系统弹框，严重割裂暗黑/明亮主题与毛玻璃一体化设计）；单选选择一律统一使用应用内 `SelectSheet`（贴底抽屉，支持触觉反馈、分组展示、选项 $\ge 7$ 自动开启即时搜索，挂载 `useBackIntercept` 拦截物理返回键）或内联触发器 `MobileSelect`（支持 default 边框卡片与 ghost 幽灵按钮双样式，截断保护与 ChevronDown 指示）；二次确认一律使用应用内 `ConfirmDialog`（居中模态卡片 `rounded-[22px]`、毛玻璃深色遮罩、实体主题底色 `var(--bg)`、触感反馈、危险动作红底按钮分级、物理返回键拦截且在 busy 态防打断关闭）；全场景（引擎默认模型/思考深度、定时任务模型/思考深度/运行位置/执行后去向、会话权限模式、推送设备移除、推送关闭、解除配对等）全面收口应用内组件，杜绝系统白底弹窗。
-128. **移动端会话上下文压缩主动触发与状态机闭环契约（强制）**：移动端输入框 ContextRing 上下文卡片必须提供「开始压缩」交互入口并对齐桌面端闭环（消除「请在桌面端操作」单向死胡同）；远程 RPC（`session.compact`）必须对 running/awaiting/投递在途/回退中实施 4009 busy 互斥；对 `capabilities.compact !== false` 进行引擎能力识别并在不支持时显式提示；压缩过程由 BrandSpinner 行内指示，成功后自动收起卡片并触发三段式落盘消息重拉，超时配置 180s 宽裕余量以覆盖完整 /compact 长回合收尾。
-129. **移动端网络层性能优化与静态缓存契约（强制）**：移动端静态资源必须在构建期执行零依赖预压缩（生成 .br 质量11 与 .gz 级别9），服务端 Caddy 启用 precompressed 与细粒度 Cache-Control（/assets/* 强缓存 1 年 immutable、入口文件 no-cache 回源 304、静态图标 7 天）并注入 HSTS；中继服务与桌面端必须开启 WebSocket perMessageDeflate 帧压缩（双端 noContextTakeover + 1KB 阈值，保护大 JSON 传输）；路由级页面与重型低频依赖（xterm / jsQR）必须采用 React.lazy 按需加载并拆分 react-vendor 独立 chunk，将首屏 JS 传输体积严格控制在 200KB（br）以内并放行 UDP 443（HTTP/3）。
-130. **移动端远程终端触控原生滚动穿透与包含块遮罩 Portal 提升契约（强制）**：手机端远程终端全屏覆盖层（`TerminalOverlay`）内部的 xterm 容器（`.mobile-term-host`）必须声明 `.xterm-screen { pointer-events: none; }`，使触摸手势直接穿透至屏下原生滚动容器（`.xterm-viewport`），由浏览器 1:1 原生手势滚动与平台惯性 fling 接管，严禁依赖 xterm 自带的 touchmove 兜底逻辑（在移动端会被浏览器祖先滚动系统截断饿死，导致滑动投递率骤降至 8% 且无法回滚）；点按聚焦唤起软键盘由宿主点击事件（`onClick -> term.focus()`）补偿且仅限非只读视图；覆盖层内部的所有二级浮层与菜单（如设计说明浮层与桌面终端列表）必须通过 `createPortal(..., document.body)` 提升至顶层 body 并挂载 `z-50` 遮罩，严禁内嵌于带 `backdrop-filter: blur(...)` 的毛玻璃 Header 内部（防止浏览器形成包含块导致 fixed 遮罩塌缩为窄条，引发点击外部无法关闭及误穿透聚焦呼出键盘）。
-131. **内置浏览器弹出页与原生客窗策略决策及生命周期契约（强制）**：内置浏览器 `window.open` 与 `target="_blank"` 必须由纯函数决策模块（`windowOpenPolicy.ts`）集中判定并严格分流：空白窗（`about:blank` / 空串）、进程内协议（`blob:` / `data:`）、带 `postBody` 表单、SSO 登录及带尺寸/popup 标记的对话框窗口必须放行真实原生客窗（BrowserWindow），由同 partition session、沙箱及独立窗口句柄承载以保真 `document.write`、`postMessage` 与尺寸心智，严禁粗暴压扁成标签页或静默拦截返回 null；同源与工程外部 HTTP(S) 外链弹窗默认在应用内开新标签页（标签超限时外链回退系统浏览器打开），严禁随意弹出桌面系统浏览器中断应用内工作流；原生客窗必须经 `did-create-window` 事件纳入 WebGroup 生命周期纳管（每组设上限 `POPUP_LIMIT = 4`、监听 `closed` 摘除、组销毁统一关闭防孤儿、嵌套弹窗递归同一策略），严禁裸放行失控。
-132. **安全敏感凭据交互反馈与空态显式化契约（强制）**：桌面端与移动端涉及系统级安全敏感凭据（如远程控制 Host Secret、系统安全存储密钥、API Token）的展示与交互时，读取或轮换失败必须在界面提供明确可见的就地错误反馈，严禁仅打印控制台/日志导致用户点击静默无响应；当凭据未配置或不存在时，必须明确展示空态占位（如「未配置」），严禁使用掩码圆点（••••）伪造已有密钥假象；凭据未展开查看时必须前置提供重新生成或自愈入口，确保在读取故障时仍具备凭据重置与恢复通路；地址与敏感凭据输入框严禁使用具有实际指向性的示例占位符（placeholder），防止用户与真实配置产生认知混淆。
-133. **局域网内置中继端口自愈与父进程看门狗契约（强制）**：桌面端内置局域网中继（LanRelayService，固定端口 9190）启动子进程时必须注入 `RELAY_PARENT_PID` 环境变量，`relay.js` 启动 5 秒周期探活定时器（`process.kill(PARENT_PID, 0)`），主进程崩溃或强杀时子进程自行退出，严禁残留孤儿长期霸占端口；遭遇 EADDRINUSE 时必须经 `reclaimOrphanedRelay` 执行异步节流回收（每分钟最多 1 次），通过 PowerShell 区分孤儿进程（直接杀）、无渲染窗口僵尸实例（8 秒复探确认后连树强杀）与健康/外部进程（绝不误杀），随后退避重试自然接管。
-134. **侧栏会话成员谓词与展示集同源契约（强制）**：赛马角色会话（`raceId`）与 Sidechat 临时分支（`sidechat: true`）永远不入侧栏；分组管理（成员判定 `isSidebarMember` / 工作区移除守卫 `isLiveWorkspaceMember` / 项目移除守卫 `isLiveProjectMember` / 批量归档 / 空项目组常驻）以及快捷键导航序列（`orderedSessionIds`）必须与侧栏展示集严格同源，严禁将不入侧栏的隐藏会话计入组内活动成员导致工作区/项目永久无法从侧栏移除，严禁快捷键导航跳入侧栏不可见的会话。
-135. **总控台会话卡片操作栏悬浮置换与键盘流一键追加契约（强制）**：总控台（MissionControl）会话卡片快捷操作按钮（追加 Prompt、停止、标已读）必须作为右上角悬浮微胶囊绝对定位呈现，平时完全不占卡片垂直高度，hover 或打开弹窗时平滑淡入原位置换常规状态与时间文本，严禁在卡片底部堆叠独立操作行导致高度跳动（Zero Height Jitter）或常驻空白占位；追加指令输入完成后回车发送自动收起并恢复紧凑排版；卡片列表必须支持单键快捷流（j/k 导航、Enter 打开、a 归档、s 键直达追加提示词弹层 `mc:steer`），状态指示器必须与侧栏规范完全同构；中止按钮与定时任务终止/暂停必须统一采用八角停标（`OctagonX`，与顶部全部停止同构，严禁无语义方框与电源键），常态保持低调中性灰、鼠标悬浮即时点亮警示红（`hover:bg-err/15 hover:text-err`），取消在途统一呈现红色三星动效（`BrandSpinner color="var(--err)"`）。
-136. **轻量详情卡锁定常驻与外部点击关闭契约（强制）**：会话顶栏用量等轻量详情卡（SessionUsageChip）在 hover 或自动弹出展开态下点击触发器，必须升级为锁定常驻（`pinned = true`），处于锁定态时移出鼠标严禁调度自动关闭定时器；光标移入悬停定时器（如 180ms）抢跑与随后点击发生时序竞态时，点击必须统一收敛为升级常驻而非反向翻转关闭，根除先弹后关闪退缺陷；外部点击关闭优先采用 document 捕获阶段 pointerdown 坐标命中测试，避免使用全屏阻断遮罩影响底层正文或控件交互；Esc 键、切会话或再次点击触发器原子释放锁定并关闭。
-137. **移动端软键盘动态避让与盲区内核兜底契约（强制）**：移动端软键盘避让（`useKeyboardInset` / `KeyboardInsetSpacer`）必须以真实 `document.body.getBoundingClientRect().bottom` 与 `visualViewport` 差值测算实际遮挡，自动扣除页面滚动平移与安全区，严禁使用随视口缩小的 clientHeight 作为被减数；对不派发任何视口变化几何信号的边缘 Android 安装形态（盲区内核），在粗指针触屏设备且输入焦点位于屏幕下半区（>60%）时施加 700ms 探测保底（按 40% 屏高垫高并夹紧在 220~340px），一旦捕获真实视口缩小或平移立即让位精确值，失焦即刻归零。
-138. **输入框文件与目录胶囊多处引用与去重拦截放开契约（强制）**：输入框（`ChipInput`）在插入文件/文件夹魔法贴胶囊（`insertFileChip`）与粘贴还原（`restoreChip`）时，严禁施加「同路径已存在即阻断」或「重复粘贴降级纯文本」的人为单路径去重限制；用户正文中多处引用同一文件或文件夹属合法多段引用场景，气泡渲染（`splitChipMarkers`）与还原序列（`setSegments`）按 DOM 标记与下标一一映射；图片附件去重策略保持独立，严禁将图片缩略图防重逻辑误泛化至行内富文本胶囊。
-139. **全端动效平滑缓动曲线与 DockReveal 轨道右对齐锁死契约（强制）**：右侧面板开合过渡容器（`DockReveal`）外层 Grid 容器必须声明 `justify-end`（`justify-content: flex-end`）且内层挂载 `overflow-clip`，杜绝外层缺省导致轨道在 `0fr↔1fr` 插值期间因默认 `start` 发生二次分数缩放引发右边缘向左抽搐与双向收拢假象；全端所有结构性位移、面板进退、高度伸缩与导航交互（`DockReveal` / `.group-collapse` / `.panel-in` / `.sheet-in` / `Segmented` 胶囊）一律统一为平滑减速贝塞尔曲线（`cubic-bezier(0.32, 0.72, 0, 1)` 或移动端 Decelerate `cubic-bezier(0.22, 1, 0.36, 1)`），严禁使用末端缺乏阻尼刹车的裸 `ease-out` 或线性动画。
-140. **屏幕边缘发光指示（ControlGlow）控制源分流与安全兜底契约（强制）**：屏幕四周自动化脉冲指示光晕（`ControlGlow`）必须受 `settings.controlGlow`（`computer`（默认）/ `browser` / `both` / `off`）门控，仅在对应控制源处于 `acting` 激活态时点亮全屏覆盖层；启动首帧配置尚未回流（`settings === null`）时必须通过 `?? 'computer'` 兜底（与 settings 默认档一致），杜绝组件崩溃或异常闪烁；`off` 档位下严禁透出任何发光图层；全屏图层恒定挂载 `pointer-events-none` 确保绝不阻断用户鼠标穿透交互。**四个档位都是合法用户值**：消毒器必须显式放行 `both`（默认档迁移到 `computer` 后，`both` 不再是「非法值回退默认」的落点，漏放行会把用户显式选的 `both` 静默压成 `computer`）。
-
-141. **引擎思考档位值域的模型归属契约（强制）**：运行时推送的档位值域（`thinking.update`）必须携带所属模型 `model`；值域随模型变化的引擎（omp `thinking[]`）切模型后不保证回推 `config_option_update`，桌面（`effort.ts` / `chatStore` / `Composer`）与远端（`remoteService.buildRuntimeView`）必须按归属比对 —— 不符即整份作废并回退「该模型」的目录值域（手机端经 `SessionManager.engineEffortsFor` 重新水合），严禁旧模型档位继续污染滑轨展示、下发值与回合盖章。目标模型值域未知（目录未就绪）时不得清空用户档位或猜档；空 `available` 一律视为无更新，不得覆盖已知模型列表与档位值。
-
-142. **双端已归档会话批量多选与按项目全选交互契约（强制）**：归档管理（桌面 `ArchivedView` 与手机端 `ArchivePage`）开启批量模式后，会话卡片左侧统一挂载圆形复选框（未选细环、全选中 Check 勾选、项目组头部分选中 Minus 横线）；项目组头点击勾选框通过 `e.stopPropagation()` 阻止触发折叠动画并在该组内一键全选或取消全选；移动端多选开启期间必须硬拦截左右滑动手势（`onTouchStart`）避免滑动与点击勾选冲突，整卡可点（大触控区）；底部操作栏采用毛玻璃与 safe-area 贴底，挂载系统物理返回键拦截（`useBackIntercept`）退出多选；批量删除操作必须接入应用内二次确认弹窗防误触。
-
-143. **定时任务编辑表单选择引擎紧凑同构与滚动条消除契约（强制）**：定时任务编辑弹窗（`ScheduledView`）中引擎选择器（`SlideTabs`）必须采用 `small` 紧凑档位（`text-[11px] px-2 py-0.5`）与表单内其他选项卡同构自适应单行排齐，表单外框宽度保持 `w-[800px] max-w-[calc(100vw-32px)]` 预留呼吸留白，严禁滥用 `scrollable` 导致容器底部露出多余的横向滚动条。
-
-
-144. **系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位契约（强制）**：桌面端无边框窗口原生三键覆盖层（`titleBarOverlay`）背景色必须统一保持全透明（`WCO_OVERLAY_COLOR = 'rgba(0, 0, 0, 0)'`），严禁使用不透明画布底色导致全屏发光提示（`ControlGlow`）在右上角被实心方角截断；所有顶部通栏拖拽条（主窗 40px 标题条与内置浏览器 36px 页签条）右侧必须挂载让位样式（`.titlebar-right-inset`：`calc(100% - env(titlebar-area-width, 100%) + 8px)`），使标题栏右上角按钮（如通知中心铃铛）物理排布在三键左侧并保持安全呼吸间隙，严禁让交互控件被系统三键覆盖层遮挡导致不可见或点击失效。
-
-145. **子代理委派交由模型自主与 Capability 开关三原则契约（强制）**：Swarm 等子代理能力只保留引擎原生协议面（如 kimi KAP `agent_config.swarm_mode`，会话级显式控制），严禁再引入全局提示词前缀或"软引导"开关向发送正文注入委派指令（污染引擎消息历史且与现代模型自主性冗余）；无原生面的引擎不渲染该类控件，子代理派发交由模型按任务自主决策，需要委派偏好时走核心 prompt / 子代理角色配置表达。
-
-146. **Codex 原生协作 Plan 模式与正文启发式门禁契约（强制）**：Codex 计划模式必须通过 turn/start 原生 `collaborationMode`（mode: plan/default，effort 随 settings 下发）开启通道，并由原生 Plan item（`item/completed`）权威全文触发 `plan.document`；严禁依赖文本长度等前端启发式（`looksLikePlanDoc` 对 codex 必须保持关闭）把普通长回复误提升为 PlanDoc 卡片；协作模式属线程 sticky 状态，退出 Plan 模式必须显式下发 mode: default 复位线程；settings 必须采用 snake_case（`reasoning_effort`、`developer_instructions`）对齐 Rust 反序列化结构。
-
-147. **HTML 代码块沙箱预览与双端同策契约（强制）**：聊天 ```` ```html ```` 围栏的实时预览必须走 `src/shared/htmlPreview.ts` 单一真源（三态分类 + CSP 生成 + 片段脚手架），桌面经 `cs-preview://` 自定义协议以**响应头 CSP** 承载、手机经 `iframe srcdoc` + 文档内 meta CSP 承载，两端策略串逐字一致；iframe 恒 `sandbox="allow-scripts"`，永不加 `allow-same-origin`（亦不放 popups/forms/modals/downloads/top-navigation），不向预览帧注入任何主进程桥，量高消息必须双闸校验（`event.source === iframe.contentWindow` + `data.source === 'cs-preview'`）；流式期 `script-src` 恒 `'nonce-…'` 只放行量高 runtime、作者脚本一律不执行，收尾才切 `'unsafe-inline'` 且该分支绝不带 nonce；外部资源默认全禁、放开也只追加 `https:`，`eval` 恒 false 并由主进程强制裁决。
-
-148. **预览放大画布手势与滚动契约（强制）**：放大弹窗的缩放/平移数学必须复用 `src/shared/zoomPan.ts`（内容中心 = 舞台中心，`x/y` 是内容中心相对舞台中心的**向下**平移量）；长文档打开 / 适应宽度 / 重置 / 双击回 1× 一律**顶边对齐**（`topAlignedTransform`，`y = +溢出/2`，取负会落到文档末尾），用户未交互期间任何尺寸或真实高度变化都重算到顶部、交互后只做边界夹紧；「交互模式」必须用舞台尺寸 iframe 保帧内原生滚动（撑成整篇高度即成不可滚动死面板），仅「手势模式」用整页画布做平移/缩放，缩放类按钮在交互模式点击须自动切回手势模式再执行。
-
-149. **列表选择态指示单一真源与去彩色行底契约（强制）**：全应用所有列表式单选/多选交互（含归档管理 `ArchivedView`/`ArchivePage`、文件目录选择 `FolderBrowserModal` 列表模式、会话选择器 `SessionPickerModal` 及后续新增列表选择）必须将左侧 Checkbox/Radio 控件（金色圆片打勾/实心金圆点）作为选中状态的单一权威真源（SSOT）；行卡片本体恒定保持中性底板与 `border-transparent`（仅 hover 触发轻微浅灰 `hover:bg-bg-hover` / `hover:bg-bg-panel/70` 反馈），严禁在选中时对行容器叠加彩色边框（如 `border-accent`）或大面积高亮底色（如 `bg-accent/10`）——彻底杜绝多选时整屏金黄的视觉过载，彻底消除紧凑 0 间距相邻行上下边框重叠造成的 2px 粗边及圆角拼接凹槽缺陷；仅四周带有独立间隙（`gap >= 8px`）的网格大卡片（Grid Tiles）允许采用独立外框微弱高亮。
-
-150. **子代理执行过程转录流与双端对话视图渲染契约（强制）**：子代理卡片（`TaskCard`）展开查看过程流必须全量复用 `@shared/subagentTranscript` 与主对话流渲染管线（`buildStream`/`foldFinishedTurns`/`StreamItems`）；整段子代理执行严格归属单一逻辑回合（`turnId: 0`），进行中保持展开，终态方可封闭 `turn_end` 折叠为 `Worked for Xs`；条目身份由 `seq` 承载并按最新全文整体替换（幂等抗丢帧）；工具条目 `kind` 必须恒定保持 `tool_call`（结果就地回填 `output` 与 `ok`，严禁改写 kind 导致工具名解绑）；折叠态必须与旧版完全同构（标题行、星轨、进度行不变，转录与收卡摘要严禁泄漏至卡外，折叠区内仅终态且展开时才展示结论）；双端大窗交互统一收敛为桌面卡内限高内滚加 ⤢ 全屏模态（`SubagentTranscriptModal`）、移动端内嵌限高加 ⤢ 贴底大抽屉（`SubagentTranscriptSheet`，`h-[82vh]` 配 `useBackIntercept`）。
-
-151. **页面操作录制采集与人机区分契约（强制）**：录制与批注共用同一注入层但**行为相反**——批注靠拦截页面交互工作（crosshair + `preventDefault`），录制**必须零干扰**（不拦 contextmenu、不 preventDefault）；注入层激活守卫**必须同时比对模式**（仅判 `on === active` 会让「批注激活时切录制」静默失效且假报成功）；**原始事件流严禁外传**，`mousemove`/逐字符 `input`/`scroll` 必须在页面侧丢弃、逐字符输入按 `blur`/`Enter`/600ms 封口合并为一步 `fill` 取最终值；敏感字段（`type=password|hidden`、`autocomplete` 前缀 `cc-*|one-time-code`、`inputmode=numeric|tel`、字段名含密码/验证码/银行卡/身份证语义）的值**必须在采集时刻就地剥离**（值不进内存、产物为 `<redacted>`），严禁依赖发送闸 `gateWebSend` 事后补救（它管不了落盘与入上下文）；人机区分**只能在主进程按单条 CDP 命令打标**（页面侧 `isTrusted` 实测恒为 `true`，且不可用工具级 `ActingLedger` 窗口以免吞掉用户手动步骤），并承认事后删除误录步骤是设计的一部分、不追求精确过滤；录制**不得在切 tab 时取消**（取消 = 丢数据，只卸监听暂停捕获），跨导航必须重挂并回灌计数/计时/暂停态；录制产物消息必须整块包裹为 `<browser-recording>` 不可信数据块（元素文本/标题/URL/表单值均攻击者可控）；全分辨率裁图仅交付时生成，未交付中转区按登记回收、已交付永久保留。录制收口必须**先收口在途聚合再翻转标志**（`fill` 600ms 封口窗、单击 240ms 双击窗、`pagehide` 三条链都要收；主进程权威标志的翻转放在 evaluate 之后并留采信窗；`recordClear` 先停录再清清单，否则最后一步整步静默丢失）；步骤清单以主进程**按 tab 持有**为唯一权威——删除 / 排序 / 交付顺序都必须同调主进程、交付返回**全量**清单（`stepIds` 只决定补图范围）、渲染层按 `tabId` 过滤增量并在切 tab 时由快照整体换源，同组同时只允许一个 tab 在录。裁图登记按 tab 分账、**交付确认才脱离登记**（send 与 tochat 两条交付路径同源且同过 `gateWebSend` 脱敏闸），关 tab / 重新起录 / 丢弃 / 组销毁逐 tab 回收未交付目录。
-
-152. **本地文件「打开到浏览器」类型闸门契约（强制）**：只有浏览器能当文档/资源渲染的类型（`html/htm/xhtml`、`svg`、`xml`、`pdf`、图片）才允许进浏览器，md / txt / 代码 / json 等一律回落文件预览面板（工作区外回落资源管理器定位）；判定真源恒为 `@shared/localLinks` 的 `isBrowserDocumentPath` / `isBuiltinBrowserDocumentPath`，渲染层（`linkActions`）与主进程（`fsService.openIn('browser')`、`webbrowser/fileNavGuard`）必须双闸；PDF 不给内置浏览器（WebContentsView 未启用 Chromium PDF 阅读器，导航只会触发下载）；本地链接解析（`parseLocalFileHref`）必须保真 `file:` URL 路径身份：空 authority 只剔除 2 个协议斜杠保留 POSIX 根斜杠与 UNC `//host`，严禁正则贪婪剔除导致根斜杠丢失或 UNC 主机被削。
-
-153. **跨文档滚动条真源与手机端非网页 href 禁导航契约（强制）**：任何新增独立文档载体（HTML 预览沙箱、内置浏览器本地文件页等）的滚动条必须复用 `@shared/appScrollbar`（4px 胶囊 + 明度自适应墨色 + 轨道铺实测页面画布色、探不到才透明，严禁 `scrollbar-width` / `scrollbar-color`），严禁各写一份；移动端 PWA 的 Markdown 链接必须走 `MobileMdLink` 语义 —— 本地文件引用拦下后进预览面板，**非网页 href（相对路径 / 自定义协议 / 空 href）一律不导航**（相对路径会被解析成站点自身 URL 触发整页刷新）。
-154. **子代理转录与增量过程流下发契约（强制，2026-09-17 收口）**：子会话（子代理）事件按 `properties.sessionID` 分发到**独立 listener**，角色登记、`<think>` 分流器等**有状态解析器必须按会话独立持有**，严禁与主会话共用（会导致转录恒空或文本串台）；part 的角色过滤只丢**确知 `user`** 的（未知角色 fail-open，宁可多画不得丢空），子会话终态以引擎自身 idle 信号为准（先冲刷尾段再释放订阅）。转录/过程流文本条目**一律不计大小全文**（数据层不得有任何内容刀口，2026-09-23 用户裁定删除全部截断常量）并走**尾沿节流 + 体积自适应窗口**下发（`@shared/subagentTranscript` 的 `createTailCoalescer`，窗口随当前正文长度自适应：每 64KB 涨一档、上限 2s；结构事件与终态 `flush`、卡销毁 `cancel`、`onFlush` 现场读回当前全文），严禁逐 delta 直发全文造成 O(n²) 放大（正文条目只存本次增量、全文由单份累积在收敛点物化）；结构事件须**先 flush 旧尾条再 push 新条目**。增量事件携带的进度行必须是**卡内当前真值**，严禁以空串占位（渲染层浅合并会把卡面实时行冲空）。
-
-155. **自绘标题栏窗口落位校验与拖拽条可达契约（强制）**：所有 `titleBarStyle: 'hidden'` 无边框自绘标题/页签窗口（主窗 40px `.drag` / 弹出窗 36px 页签条）的位置还原与弹出落位，**严禁仅凭整窗与屏幕的粗粒度交集放行**（防止交集落在窗口底部而顶部拖拽手柄与窗口控制三键越界悬空，导致窗口永久失联无法拖动/关闭）；必须通过 `windowPlacement` 严格校验顶部条带可达性（宽 ≥100px 且整条高在工作区内），未通过或显示器拔掉必须收敛滑回交集最大的工作区并封顶尺寸，合法摆放（含跨屏与底部出屏）原样保留；内置浏览器弹出占位态必须配备实色主按钮「激活窗口」（`popupFocus`：show/restore/focus 三连），确保窗口被最小化或遮挡时可一键唤回前台。
-156. **移动端 PWA 双端全量部署与版本对账契约（强制）**：移动端 PWA 发布必须统一通过 `scripts/deploy-all.mjs`（`npm run deploy:all`）执行双端原子化全量部署，严禁单端手工复制或跳过版本对账；构建脚本必须前置执行依赖自愈检查（`.bin/tsc` 缺失自动补齐 `npm install`），本地局域网必须双重同步至开发态与解包运行态并执行免断连热生效，云端 VPS 必须通过临时目录解压、权限属主校准与原子 `mv` 替换，线上必须通过 curl 严格核验 `/version.json` 的 `buildAt` 时间戳强一致性，杜绝多端版本撕裂。
-157. **桌面端树形导轨线几何与双端祖先穿透防断线契约（强制）**：桌面侧栏会话树层级关系采用 `24px` 步长等比缩进（`CARD_LEFT = depth * RAIL_STEP`，`RAIL_STEP = 24`，`RAIL_BASE_X = 15`，`RAIL_LEAD_W = 9`），干线坐标（`15 + (L - 1) * 24px`）与上一层级折叠小箭头中心绝对同轴贯穿；树线采用 `1px` 纤细线宽与 `color-mix(in srgb, var(--ink) 12%, transparent)` 极淡微墨色（保证低调优雅不喧宾夺主），拐弯处以 `rounded-bl-[9px]` 饱满流线大圆角（高 9px × 宽 9px，Quarter Circle）与 9px 平直引线在行中心（$y=16\text{px}$）水平延伸并平齐对接缩进后卡片的左边缘圆角；无子级的叶子分支行（`isBranch && !hasChildren`）彻底省略内部 15px 空白占位槽，使 EngineIcon 紧贴卡片左侧（内边距 8px），彻底消除原 31px 虚空空洞，达成导轨引线末端与引擎图标的视觉紧密咬合；**轨道槽与交互卡片彻底解耦**（外层透明行架承载导轨线，内层卡片随 `depth` 真实向右缩进），hover 与 active 高亮底色严格局限在卡片自身范围内，严禁高亮色块向左覆盖轨道槽吃进导轨线；双端树形列表（桌面 `computeTreeRailLines` 与移动端 `computeMobileRailProps`）必须统一维护祖先穿透状态（`pass` / `hasAncestorSibling`）：当深层分支（`depth >= 2`）后续仍存活有更浅层级的兄弟节点时，浅层干线轴（如移动端 `left: 1px`、桌面端 `left: 15px`）必须自顶至底无缝贯穿整行，严禁因当前节点升阶导致上级主干线悬空断裂。
-
-158. **引擎原生 Goal 运行时替换（Live Edit）与编辑门禁契约（强制）**：Goal 在执行中途（`busy`/`inFlight`）的实时替换能力严格由引擎适配层 `supportsLiveGoalEdit`（单一真源，Codex 官方原生支持）结合会话能力快照 `capabilities.goalLiveEdit` 判定；支持的引擎在执行中直发 `setGoal` 立即替换目标（当前回合不打断跑完、下一续跑回合按新目标接力）、GoalBar 保留编辑入口；不支持的引擎（Kimi 替换连坐杀回合、Claude 延迟软模拟）在 `busy` 时必须严格隐藏 GoalBar 编辑按钮，发送时强制入 FIFO 队列等待，杜绝虚假交互与连坐杀回合；会话处于回退事务（`undoing`）时为防重置冲突一律强制入队。
-
-159. **导航期覆盖层清理与新建会话落地页单一真源契约（强制）**：所有切换主视图或打开落地页的导航动作（资源管理器右键「通过 CyberSlots 打开」`openExternalFolder`、系统托盘与 `Ctrl+N`「新建会话」、侧栏新建按钮、总控台打开、Alt+↑/↓ 与 Alt+数字键切会话、全局搜索直达跳转、网页调试抽屉跨窗切换等）在派发导航前，必须调用单一真源 `closeNavigationOverlays()` 统一退火并关闭设置页、用量页、归档页、定时任务（含会话作用域子状态）及侧栏搜索覆盖层与切号/赛马配置弹窗，严禁只重置 `activeSessionId` 或 `dashboardOpen` 导致底层落地页被高层级覆盖层（z-30 / z-40）遮挡；「新建会话」落地页导航全量收敛至 `openNewSession()` 统一出口（退出赛马全屏 + 清理覆盖层 + 预选项目目标）；打开设置页（`openSettings()`）前置清理 z-40 定时任务与归档弹窗防反向遮蔽；破坏性删除二次确认（如 `WorktreeDeleteDialog`）、首启向导与授权 Promise 闸口弹窗按契约安全豁免保留。
-
-160. **状态落盘原子化与远程身份分离防截断契约（强制）**：全应用关键状态与配置持久化必须通过 `writeJsonAtomicSync`（`atomicFile.ts`，tmp+rename 同步退避）执行原子写入，严禁裸用 `writeFileSync` 导致 ENOSPC 磁盘写满时原文件被截断为 0 字节；远程控制身份（`hostId` / `hostSecretEncrypted` / `devices` 设备台账）必须与偏好设置解耦独立存储于 `remote-identity.json`，`settings.json` 落盘投影恒剥离身份字段；空身份补丁一律回填当前身份防误抹台账；配置文件 JSON 解析失败必须通过 `retainCorruptCopy` 保留时间戳副本（保留最近 5 份）并向通知中心派发一等告警，严禁静默回退默认配置覆盖丢失现场。
-
-161. **内置浏览器全量权限自绘确认闸与本对话记忆契约（强制）**：内置浏览器所有网页权限请求（打开外部应用 `openExternal`、地理位置 `geolocation`、通知 `notifications`、摄像头/麦克风 `media`、指针锁定 `pointerLock`、全屏 `fullscreen` 与未知权限）在 `ask` 模式下严禁直接调用操作系统的原生 `dialog.showMessageBox`；必须统一收敛至自绘权限确认闸（主窗口 React `WebPermissionDialog` 与独立弹出窗 `popup.html` 纯 TS 实现同构覆盖），提供「允许（外部应用为打开）/ 本对话一律允许 / 拒绝 / 本对话一律拒绝」四态交互；SSO 原生客窗（`popupGuests`）权限请求必须自动路由回所属会话的窗口展示；记忆决策（`permDecisions`）严格以纯内存「本对话 × 权限类型」（外部应用为本对话 × 协议名）隔离并随 WebGroup 销毁自动释放；未知权限类型必须兜底展示通用权限图标与原始标识，严禁误报为外部应用。
-
-162. **输入框占位符（placeholder）对比度与全端 ink-faint 规范契约（强制）**：全应用所有原生 input、textarea 及受管组件占位符颜色必须严格收敛为 `var(--ink-faint)`，严禁使用 `placeholder:text-ink-soft`（暗色下 `#bcb8af` 与正文墨色 `#cecdc3` 仅差 7.4% 亮度、对比度高达 8.30:1，极易被误认为已输入真实文本且比副标题说明词更亮）；`src/renderer/src/styles/index.css` 的 `::placeholder` 规则必须加挂 `!important`，确保无论组件写何种原子类均强制生效；移动端全局同步默认规则，保证暗色下占位符对比度稳定在 5.24:1（满足 WCAG AA ≥4.5:1 要求），达成正文、副标题说明与占位符的三级视觉分层。
-
-163. **桌面侧栏归档栏目常驻与数量角标轻量化契约（强制）**：桌面侧栏左下角「已归档」栏目入口（`archivedOpen`）必须常驻显示，严禁因未有归档会话（`archivedCount === 0`）隐藏该入口导致空状态与归档箱功能不可达；数量角标严格遵循轻量化展示规范：仅在 `archivedCount > 0` 时渲染数字胶囊（`bg-bg-active` 辅以 `text-ink-faint` 与 `tabular-nums`），数量为 0 时不显示冗余数字，避免界面视觉噪音，与定时任务等常驻入口体验保持同构。
-
-164. **跨端魔法贴（文件引用/选区/批注）投影与移动端快照查看及回退还原契约（强制）**：文件引用魔法贴逻辑统一收拢于 `@shared/fileChips.ts`，选区/批注逻辑收拢于 `@shared/selectionChips.ts`，双端严格复用单一真源；移动端文件胶囊独立于 textarea 维护（`draftFiles`），图片行下方横向滚动呈现，严禁使用 contentEditable；发送时 `name(path)` 标记拼装正文末尾，RPC 校验路径严格限制在会话工作区根目录范围内；选区与批注正文不出主机，消息投影仅携带轻量 `RemoteSelectionRef` 锚点，移动端点击经 `session.selectionSnapshot` 按需拉取并在通栏贴底抽屉 `SelectionViewSheet`（82vh，`useBackIntercept` 独立栈帧）展示；气泡原位渲染胶囊（文件胶囊点击直达工作区详情预览）；发送、排队、steer、队列编辑与提问级回退全链路经 `extractFileChips` 原位逆解去标记并无损重建胶囊。
-
-165. **移动端提问气泡中性实体底与大圆角呼吸节奏及 QuestionPin 右对齐去箭头同轴契约（强制）**：移动端提问气泡（`UserMessageBubble`）严禁在浅色模式下采用极淡发黄底色（如 `var(--accent-soft)` `#fdf8ee` 对比度仅 1.04:1 导致白底融化与重心倒错），必须统一采用中性灰阶底 `var(--bg-hover)`（浅色 `#e8ebf0`、深色 `#2c2a27`，对比度 ~1.2:1）搭配细微边框 `1px solid color-mix(in srgb, var(--line) 75%, transparent)` 与微环境阴影；气泡四角严格遵循宏观大容器规范保持对称饱满大超椭圆 `rounded-[22px]`，严禁使用非对称微倒角；外层挂载 `pt-3 pb-1` 呼吸留白拉开与上一轮回答约 20px 段落间距、与本轮助手回复紧凑贴合（~12px），形成清晰的一问一答回合节奏（Chunking）；超长截断遮罩底色同步对齐；移动端吸顶提问胶囊（`QuestionPin`）必须严格与桌面端保持同构视觉心智：外层容器绝对右对齐（`justify-end px-4`），与右浮动的提问气泡在垂直基准线上绝对同轴贯通；胶囊内部仅展示纯提问文本单行截断（`truncate`），严禁渲染 `↑` 向上箭头造成窄屏宽度浪费与操作噪音；底色采用同色系高通透毛玻璃（`color-mix(in srgb, var(--bg-hover) 90%, transparent)` + `backdrop-filter: blur(16px)`）。纯图片提问（无文字）由 `@shared/questionPin` 的 `isPinnableQuestion` 统一纳为合法钉住提问，严禁越过纯图片提问误钉上一轮历史文字提问，胶囊文本自适应展示多语言 `[图片]` 占位并维持点击平滑回跳定位。
-
-166. **Windows 桌面客户端 PE 品牌版本资源注入与开机自启品牌注册表值名及自愈迁移契约（强制）**：为规避 winCodeSign 联网与权限问题而声明 `signAndEditExecutable: false` 时，打包后置钩子（afterPack）必须通过 `resedit` 离线向 exe 注入完整 PE 版本资源（FileDescription / ProductName / CompanyName / 版权 / 数值版本号），严禁以未改写的原始 Electron 资源作为最终分发产物；Windows 开机自启（`setLoginItemSettings`）必须显式声明品牌值名（`name: 'CyberSlots'`），严禁缺省使用 AUMID 导致任务管理器「启动」页暴露内部 bundle ID；自启状态读取必须基于 `launchItems` 动态按名称对账（绕过 Chromium `GetLoginItemSettings` 仅匹配 AUMID 键名的内核硬编码缺陷）；主进程启动必须调用 `migrateLoginItem()` 幂等检测并迁移历史 AUMID 注册表条目且继承既有启闭状态（已禁用的不复活），用户关闭自启时全量清理旧键杜绝开机双重启动。
-
-167. **移动端语音识别异步收尾冲刷与两段式结算契约（强制）**：STTClient.stop() 内部收尾定时器（600ms）必须在 start/cleanup 时主动注销（clearTimeout），严禁跨会话残留杀死后续新录音；语音停止录音收尾必须解耦为「两段式状态机」——finishVoiceInput 仅停止推流并开启最长 600ms 异步冲刷窗口，严禁提前封锁 epoch，允许云端回冲的最后一截稳态结果（句尾）完整吸纳；窗口结束（收到 final=1 / 连接关闭 / 超时兜底派发 onStopped）或触发关键动作（点击发送/保存/发令、切会话、切分支、关抽屉、卸载或窗口内快速重开）时必须由 completeVoiceFinish 执行无缝同步结算落框与销毁；分句切换（slice_type=0）若上一句 final 缺失必须自动将 interim 提升累计防吞句，迟到 final 经句读归一化去重（sentenceDedupeKey）平滑吸收，杜绝重复与丢字。
-
-168. **桌面萌宠伴随气泡无焦展现与静默预载及多任务生命周期契约（强制）**：伴随气泡（PetBubbleWindow）更新坐标及下发 IPC 载荷后，必须通过 `showInactive()` 无焦展现，严禁因缺省显式展现调用导致窗口滞留隐藏态或夺取前台焦点；萌宠露头就绪（`PetWindow.show()`）时必须调用 `bubble.warmup()` 静默预载窗口页面，且在气泡 WebContents 发生 `did-finish-load` 时若处于展示态必须立即补发最新载荷，彻底消除首次悬浮冷启动延迟与 IPC 消息在页面加载完成前派发丢失；多任务抽屉活跃任务采集（`getActiveTasks`）必须纳入 `isDispatching` 在途派发任务并严格排除已归档会话（`archivedAt`），杜绝活跃任务漏单或归档会话干扰。
-
-169. **移动端用户消息 sent as goal 底部对齐与跨端同构契约（强制）**：目标模式提交消息（`sentAsGoal: true`）的标注指示条双端必须保持严格同构的视觉层级与交互心智 —— 严禁将指示条作为小字内嵌在提问气泡内容顶部（杜绝污染正文阅读与破坏长按手势选区），必须与桌面端（`MessageItem.tsx`）保持一致收敛于气泡卡片外层正下方右侧（`mt-1 flex items-center justify-end gap-1 pr-1 text-[11px] text-ink-faint`）；必须前置挂载 `<Target size={10} />` 专属目标图标，文本全量接入多语言字典（`t('sentAsGoal')`：中文「已作为 Goal 发送」、英文「Sent as goal」），严禁硬编码英文死字符串。
-
-170. **桌面端输入框有序草稿快照与批量胶囊补插事务化对账契约（强制）**：桌面端输入框（Composer / ChipInput）未发送草稿在跨会话切换（A ↔ B）往返还原时，必须通过有序草稿快照（`ChipDraftSnapshot`：`{ text, segments }`，由 `chatStore.draftSegments` 独立持久化持有）严格保真文本与行内胶囊（文件/目录/选区/批注）的穿插拓扑顺序与原始空格，严禁以无序附件列表平铺回插打乱正文位置；选区批量补插到输入框时必须挂载事务标志（`restoringDraft.current = true`），屏蔽单颗插入中间 emit 事件触发的 DOM 剪枝对账，待整批节点挂载后按最终 DOM 做单次闭环对账，杜绝并发/连续插入时后续选区被中间态误删。
-
-171. **Claude Code 模型友好名与网关别名映射跨端同构契约（强制）**：全平台 Claude 模型别名（default/sonnet/opus/haiku/fable）与配置展示名统一收敛至 `@shared/claudeModelLabels` 单一真源；主进程（RemoteService）在 `models.labels` 投影中同源下发基于 `readClaudeAliasModelMap` 的重定向标签（`alias -> customLabel`）；移动端 PWA（SessionToolbar / ModelEffortPicker）必须同构接入展示函数 `claudeModelLabel`，已配置网关别名统一展示为「`自定义名（别名短名）`」（如 `deepseek-chat（Sonnet）`），未配置别名回落内置友好名且不猜测版本，`default` 槽位区分中英文「`Default（跟随登录）` / `Default (follows login)`」，搜索过滤支持别名与友好名全量匹配；双端输入框触发胶囊（Composer / SessionToolbar）空间敏感位统一开启 `short: true` 紧凑展示纯自定义名（如 `deepseek-chat`，省略别名括号后缀），选择器展开列表、主模型大字、搜索与子代理候选严格保持完整展示，兼顾输入区紧凑视口与选择区详尽信息层级。
-
-172. **双端长文输入框光标落点继承与末尾兜底契约（强制）**：桌面端（`ExpandDialog`）与移动端（`ExpandedInputSheet`）展开长文大输入框时，必须精准继承原输入框当前实时选区或最后记忆的用户主动落点，无可用落点（未聚焦且未产生过用户落点记录的草稿）统一落到文本末尾，严禁沿用原生 `<textarea autoFocus>` 导致光标恒落开头（0）破坏编辑连续性；移动端必须解耦真实用户交互与程序化聚焦，杜绝 `el.focus()` 将光标重置为 0 误记为用户意图，长文框 textarea 必须使用稳定 callback ref 在挂载同一提交阶段执行 clamp 与 `setSelectionRange`，并在长文框内改动时双向回写确保收起重开落点保真；桌面端 `ChipInput` 必须提供只读命令式方法 `caretTextOffset()`，在排除胶囊文本的纯文本坐标系（与父级 `value` 严格同构）下提取光标偏移，`ExpandDialog` 在挂载 layout 阶段精准应用。
-
-173. **引擎模型目录可用性守卫与失败自愈及刷新通道契约（强制）**：全引擎模型目录加载器（如 `loadDshCatalog`）严禁将失败或空条目的响应（如 `{ models: [], error }`）作为可用缓存持久化并短路后续拉取（必须满足 `cur != null && !cur.error && cur.models.length > 0` 方可视为已就绪缓存），杜绝启动期引擎后台进程未就绪导致永久死锁与假空态；设置页顶栏 ↻ 刷新入口必须全量覆盖所有已支持引擎的强制重拉分支（`forceCatalog`）；异步启动期（如外部 web/server 托管进程拉起窗口）若尚无可用目录且在途加载中，下拉选择器首项必须动态展示「读取中…」多语言指示并置灰禁用交互控件，严禁静默暴露单选项误导用户。
-
-174. **外部目标项目事件幂等去重与新建会话路由防回退契约（强制）**：Windows 资源管理器右键「通过 CyberSlots 打开」或命令行唤起外部项目文件夹时，Electron 单实例锁（`requestSingleInstanceLock`）在拿锁失败后会连续触发多次 `second-instance` 广播（横跨进程 relaunch，实测跨度可达 ~16s）。主进程向渲染层派发外部项目打开事件（`IPC.appOpenExternalFolder`）必须走统一出口 `sendExternalFolderToRenderer`，判据真源在 `src/main/externalFolderGate.ts`（纯函数、可单测）。判据必须**与时间解耦**地识别回声：拿锁方随 `requestSingleInstanceLock(additionalData)` 携带来源标记（`bootId` + `sweptDescendant`），`swept` 后代（argv 带 `--cs-swept`）的广播**一律抑制**、同 `bootId` 的锁重试**一律抑制**——这两条不看时间，故自愈链再长也不击穿。时间窗只用于另两种情形：可识别「另一进程」指向同目标时沿用 10s 窗（防同一次点击被启两次，**不放大**以免吞掉用户正当的再次打开），来源不可识别时用 30s 兜底窗（须盖住整条链）。**严禁把判据退回纯固定时间窗**——2026-09-28 实测链路 12.64s 击穿 10s 窗，重复派发让渲染层 `openExternalFolder` 二次清空 `activeSessionId`、把刚创建完成的会话强行拉回新建页。另：单实例锁重试失败后是否 relaunch 必须走纯函数 `decideLockFailureAction`（真源同 `externalFolderGate.ts`），其 `sweepRan` 输入必须来自 `parseSweepOutcome`（`orphanSweep.ts`，纯函数可单测）——**严禁**只看「stdout 能否解析成数字」：`spawnSync` 在 ENOENT / 超时 / 非零退出时都给出空 stdout，经 `?? '0'` 兜底会误判为「清扫成功」；空 stdout、`status !== 0`、`res.error`、以及 CIM 非终止失败（stdout 为 `0` 但 stderr 非空）一律判 `ran:false`。`PS_SCRIPT` 内 `taskkill` 必须带 `2>$null`（良性竞态「目标已自行退出」的本地化错误不得污染 stderr 判据）、击杀计数必须用 `$LASTEXITCODE` 区分成功/失败（不得把「杀不掉」谎报为「已杀」）——这两条是删掉即静默回归的写法，`orphanSweep.test.ts` 直接断言脚本文本锚住。**仅**当清扫**确实跑完**（`ran === true`）且清到 0 个孤儿时才判「锁被活实例持有」直接退出、不再 relaunch（实测 6/6 次 relaunch 都是该场景且全部无效，只会多广播一次并让用户白等 ~10s）；清扫**没能执行**时必须保留 relaunch 这条自救路径，否则会「双击无窗口、永不启动」。已知残余：若锁被 `orphanSweep` 模式外/无权限读取命令行/父 PID 被复用的进程持有，仍会 `ran:true,killed:0` 而判 exit（此时旧逻辑的 relaunch 同样自救不了，最终结果一致）。窗口前台激活（`showMainWindow`）保持独立调用不去重。
-
-175. **移动端弹出菜单 CSS 上下文锚定与静止态几何及锚定角进场契约（强制）**：移动端触发按钮伴随按压缩放（如 `active:scale-90` 150ms 动效）的弹出菜单，同包含块内优先采用纯 CSS 上下文锚定（触发钮外包 `relative` + 弹层卡片 `absolute bottom-full left-0 mb-1`），从根本上消除逐帧 JavaScript 测量开销并随输入区与软键盘避让（`useKeyboardInset`）天然同步位移；必须动态测量定位的浮层（引擎选择、标题 ⋯ 菜单、Plan/Goal 提示等），严禁直接使用受按压过渡污染的 `getBoundingClientRect()` 导致回弹期左右抖动 1~2px，必须统一通过 `anchorPoint(el)` 结合 `offsetWidth / offsetHeight` 布局盒折算回静止态几何；弹层卡片必须显式声明锚定角 `transformOrigin`（如底侧靠左 `bottom left`、顶侧靠左 `top left`），消除 `.pop-in` 默认居中缩放引发的横向扫动；宽度通过 `min(W, calc(100vw - offset))` 动态夹紧防窄屏右侧出屏。
-
-176. **移动端触觉反馈（Haptics）分级标准与可交互元素全链路闭环契约（强制）**：全应用手风琴折叠展开（TopRails 各行条/排队队列/赛马态势、正文思考块、工具摘要、代码编辑卡、待办卡、代码块折叠、首页项目与会话树分支折叠）、通用动作菜单弹出与菜单项点击（标题菜单、＋ 选项、更多操作）及悬浮交互（回到底部、图片删除）一律统一触发 `haptics.impact('light')`（15ms 轻触）；分段与 Tab 切换（`Segmented`、工作区抽屉文件/变更 Tab）及列表拖拽换位一律统一使用 `haptics.selection()`（8ms tick 高频节流）；核心提交与破坏性确认（手势滑动与按钮点击归档、撤销回退）一律统一使用 `haptics.impact('medium')`；严禁同类交互因单侧实现遗漏造成跨组件与跨页面触觉割裂。
-
-177. **赛马环节双端名称统一与三选手自适应及产物双列对齐契约（强制）**：赛马电路 HUD 节点（桌面 `RaceCircuit` 与移动端 `RacePage`）及各处状态与统计行，首个阶段必须感知真实在场选手数（`hasRacerC`）自适应呈现：二选手为「双规划（Dual planning）」、三选手必须呈现为「三规划（Triple planning）」（广播提示同步感知「三方规划中」）；后续节点名称双端必须严格同源对齐（「交叉反驳」、「裁判」、「执行」、「独立审计/审计」、「统计」），严禁移动端另起一套简写名称（如「反驳/融合/完成」）导致跨端认知割裂；移动端产物区采用双列等宽网格（`grid grid-cols-2 gap-1.5`）严格对齐，参赛选手表头禁止堆叠冗余的已采纳方案说明。
-
-178. **用量统计看板专用大数展示与口径解耦契约（强制）**：针对专业财务与账单属性的用量统计看板（桌面 `UsageView`、移动端 `UsageStatsTab` 与 `SessionUsageSheet`），总 Token 大数字必须完整展示千分位分组整数（`fmtInt`，如 `813,623,456`）并并列展示本土化约算副标题（`≈ fmtShort`，中文以 万/亿，英文以 k/M/B）；核心指标卡与按模型明细列表继续维持 `fmtShort`，严禁将普通消息流与赛马卡片中采用的紧凑 `M/k`（`fmtTokens`）无差别套用于用量统计看板而抹杀其精确数值与大数可读性。
-
-179. **桌面端内置浏览器侧栏折叠态图标高亮与感知气泡契约（强制）**：桌面端右侧工具栏（ChatView）内置浏览器 Globe 导航按钮（RailButton）的折叠态信号必须是**图标高亮，不是底点 / 角点** —— 只要组内有任一页签已真正载入网页（`hasLoadedWebPage`：空白新页 `''` / `about:blank` 不算，冻结的后台 / agent tab 也算），且右侧面板折叠（`!panelOpen`）即点亮 accent 图标（`glow` 态，`text-accent`），**绝不施加背景色** —— 背景色（`bg-accent-soft`）是「面板已展开且当前 tab 就是内置浏览器」的 `active` 专属信号；该高亮与加载中公转星轨 `orbit`、录制红色脉冲角标 `badge` 并存互不压制（不管页面进行状态一律恒亮，星轨与红点叠加其上）。悬停 Tip 必须结构化呈现「内置浏览器」+ 加载/独立窗口/标签页数微标 + 活动页标题/URL 截断预览（无已载页面时回退纯名称），严禁退化为单一无状态静态文本。
-
-180. **双端隔离区合流改动文件清单全量独立滚动契约（强制）**：桌面端（`WorktreeMergePanel`）与移动端（`WorktreeMergeSheet`）合流面板展示未提交改动（dirtyFiles）与未解冲突文件清单时，严禁施加人为硬截断（如截取前 20 条导致多余文件永久不可见）；必须全量渲染真实清单并由容器自身限高开启内部独立平滑滚动（`overflow-y-auto overscroll-contain`，桌面 `max-h-56` / 移动端 `max-h-[38vh]`），既确保长文件清单完整可查，又死守底部提交输入框与行动按钮常驻可见。
-
-181. **移动端赛马产物审阅四态状态机与本地摘要降级重试契约（强制）**：移动端赛马产物抽屉（`RaceArtifactSheet`）查看审计报告等产物全文时，必须严格维护四态状态机（正文 / 失败 / 真正空态 / 加载中），严禁把拉取失败或空正文误判为「暂无内容」空态；网络拉取失败时若持有本地快照摘要（如 `race.audit` 结论与 issues），必须首帧展示本地摘要并保留失败警告横幅与重试入口；正文请求必须挂载请求序号守卫防御时序竞态；主进程严禁下发硬编码合成的中文摘要，判空口径以 `body?.trim()` 为权威真源。
-
-182. **移动端二级创建流转就地闭环与常驻吸底在途指示契约（强制）**：移动端表单或向导类二级抽屉（如工作区新建 `WorkspaceCreateSheet`）提交后，卡片必须保持展示并就地承接多阶段状态机（工作区创建中 → 准备对话中，实色底配白色 `BrandSpinner`），直到底层关联会话创建完成并拿到目标路由方可平滑退出，严禁在异步操作完成前提前关闭退回底层导致反馈断层与假死错觉；包含变长滚动列表的创建类抽屉，全局在途加载指示与阶段提示必须升格为脱离内部滚动流的常驻吸底条（Sticky Bottom Bar，`shrink-0 border-t` + 安全区适配），严禁挂载在滚动内容末尾导致长列表中被折叠掩埋；新建工作区等动态实体在列表状态更新中必须执行头部置顶（`[item, ...prev]`），保障最高近期可见性。
-
-183. **移动端会话树全量宇宙装配与归档穿透挂靠及排序同源契约（强制）**：移动端会话树（`sessionTree.tsx` / `HomePage.tsx` / `SessionPickerSheet.tsx`）进行层级编排时，`allSessions` 必须装配全量宇宙（展示集 ∪ 归档集，经 `mergeSessionUniverse` 去重装配，非数组安全防御），严禁仅传过滤后的活跃展示集（`sessions`）；确保中间层会话被归档后，其子会话能沿 `parentId` 链上溯穿透归档父级并精准挂靠到最近存活祖先（保留缩进与分支导轨），严禁因祖先链断裂被错误提升为一级 root；会话归档操作（`archiveSession`）必须乐观同步并入 `archivedSessions`，并在撤销或失败时原子对账，杜绝归档瞬间树形层级塌陷。**树形编排与会话排序（sortSessions）全量宇宙同源（强制）**：家族排序键计算（`computeFamilyTimestamps`）必须与编排共用同一全量宇宙（`treeUniverse`），确保中间层归档后深层子孙活动时间依然能完整冒泡顶起根会话，严禁编排用全量宇宙而排序却退回展示集造成口径撕裂。
-
-184. **自动化任务体系正名与可见文案和底层标识解耦契约（强制）**：自动化任务模块因能力演进（涵盖手动即时运行、一次性绝对时刻、多目标批量并发与崩溃中断自愈等非定时场景），双端用户可见界面与通知文案统一正名为「自动任务 / Automations」（单体 automation，手机端底栏 Tab 保留精炼的 Crons）；底层代码模型、数据表、RPC 协议与文件名（`CronTask`/`CronService`/`cron*` 键名/`cron-tasks.json` 等）严格保持稳定不变，严禁无收益改写内部标识引入全量 churn；类型属性（如定时/手动触发类型）与模块总名严格解耦分流。
-
-185. **跨端工作区与项目路径展示基名（pathBaseName）单一真源与盘根防空契约（强制）**：全应用双端所有从工作区目录（`cwd`）、源码路径（`worktreeSource`）或任意文件路径派生用户可见展示名（侧栏项目组名、新建页项目块、归档分组、总控台会话卡归属、全局搜索胶囊、文件树根名、工作区弹窗目录行、终端标签等）必须统一收拢至 `@shared/remote` 的 `pathBaseName`（先剥离尾部分隔符再取末段，末段为空回退剥离后的路径本身），严禁手写 `p.split(/[\\/]/).pop() ?? p`（在 Windows 磁盘根 `C:\` 或带尾分隔符路径下末段为空串 `''`，`??` 无法兜住空串导致标题空白）；分组索引键（`pathKey`）与执行落点 `cwd` 恒定原样保留，展示名与索引存储绝对解耦。
-
-186. **移动端底部栏常驻用量与设置双入口同构契约（强制）**：移动端首页底部栏左下角常驻渲染用量与设置两颗圆形按钮（`flex items-center gap-2`，用量在设置左侧），图标统一采用 `CircleGauge` 与 `Settings`（`size={15}`），与桌面端侧栏左下角（`UsageQuickButton` 与 `GearMenu`）绝对同构；点击用量直达全屏用量抽屉（`UsageSheet`），点击设置直达更多管理抽屉（`HomeMoreMenu`），双抽屉严格维持互斥关闭状态机；更多抽屉内彻底移除重复冗余的用量入口，保持菜单紧凑纯净。
-
-187. **数据目录迁移目标前置健康检查与无损复制契约（强制）**：数据目录迁移必须在 `inspectDataDir` 前置探测目标目录写权限（探针写删校验）与 `statfs` 剩余可用空间，空间不足或不可写时 `migrateDataDir` 必须强力拦截拒绝执行且绝对严禁修改指针文件，原目录保持 100% 完好；复制全过程必须置位 `process.noAsar = true` 旁路 Electron ASAR 拦截并在 `finally` 中严格复原；复制过滤器任意层级一律跳过 `node_modules`，符号链接与 junction 仅复制链接本身（严禁穿透递归）；体积预扫严禁在 `Promise.all` 内部使用 `+= await` 导致并发覆盖，必须收集数组后同步循环求和；选定目录后立即弹出 `checking` 动效弹窗（`BrandSpinner` + 双语提示）并挂载自增序号守卫（`migSeq`）防御迟到竞态，错误呈现剥离 IPC 前缀并分级展示。
-
-188. **双端归档会话批量删除全局互斥闸与实时进度及随时中止契约（强制）**：桌面端（`ArchivedView`）与移动端（`ArchivePage`/`ArchiveCleanupSheet`）所有破坏性删除流程（清空全部/按天清理/批量删除/清空本组/单条删除）必须统一收归单一中枢执行器（`runDeleteFlow`），严格遵循 `flowRef`/`activeFlow` 全局排他互斥锁（在途期间全面禁用滑动手势、行内与组头操作、批量入口、刷新与返回键/Esc 导航）；每条删除前必须实时重查 live store 对账（跳过已还原或已移除会话防误杀）；全程就地展示实时进度（`正在删除 X/Y`）并常驻提供停止按钮（点击置灰防连点，在循环边界安全中断且在途当前项自然收尾，明确结算汇报）；清空全部必须采用独立模态确认面明确不可逆风险与可随时中止声明，严禁仅凭按钮二段武装直接开跑。
-
-189. **子代理真实派发任务书（taskPrompt）捕获与双端任务卡及转录首条保真契约（强制）**：子代理任务书（引擎线网上的真实派发入参 `input.prompt` / `task`）必须由适配层统一经 `@shared/subagentTranscript` 的 `captureTaskPrompt`（**全文不计大小**，`taskPromptTruncated` 恒 `false`；`true` 只可能来自引擎侧 preview 兜底）作为 `taskPrompt` 结构化捕获并随工具内容（`ToolCallContent`）持久化与投影下发，严禁仅将标题/description（如简略任务名）充当任务书，批量拆卡严禁将父卡整批 tasks 混杂复制到各成员卡；双端子代理转录大抽屉（`SubagentTranscript`）必须将 `taskPrompt` 作为首条 `user` 角色消息（`id: 'st-prompt'`）前置注入，确保在终态收尾折叠（`Worked for Xs`）后派发任务书依然完整保真可见，绝不被终态折叠吞噬；赛马与子代理等只读消息流视图统一收归 `StreamPane` 通用组件承载流式贴底、上划解锁与回到底部交互；引擎协议未下发任务书原文时（如 Codex 异步 spawn_agent），收卡时由适配层置位 `taskPromptMissing: true`，卡面展开区如实渲染中性占位「引擎未下发任务书（本次派发未回传任务书原文）」（双端同键同文案）并纳入 `hasDetail`，严禁猜测或伪造任务书。
-
-190. **引擎原生 Goal 模式入口显隐能力门禁与不支持整体隐藏契约（强制）**：桌面端（Composer 底栏与 ＋ 菜单）与移动端（SessionPage ＋ 菜单）在会话中呈现 Goal 目标模式开关时，必须统一依据会话能力快照 `capabilities.goal`（未启动过会话兜底 codex）与当前活跃目标状态 `goalActive` 构成单一真源（`showGoal = goalCapable || goalActive`）；引擎不支持原生 Goal 时整体隐藏所有 Goal 模式入口（底栏不渲染、＋ 菜单不渲染对应条目、彻底移除点击弹不支持 Toast/Notice），严禁采用「底栏置灰可点、菜单禁用不可点」的割裂形态与无效占位；当前存在活跃目标（`goalActive`）时作为防御性例外强制保留展示，防止已有目标状态被静默降级丢失。
-
-191. **移动端边到边沉浸式软键盘接管与动效同频契约（强制）**：在 WebAPK 边到边（edge-to-edge / cutout）等视口不发生几何收缩的特殊沉浸模式下，键盘避让必须通过 VirtualKeyboard API（`navigator.virtualKeyboard.overlaysContent = true`）主动接管避让，仅在页面绘制到系统栏之下（`env(safe-area-inset-top) > 0`）时介入接管、单例引用计数退订；热路径 `geometrychange` 优先消费 `boundingRect.height`，仅在高度为 0 时兜底探测 `env(keyboard-inset-height)` 消除强制样式重排（Layout Thrashing）；接管模式下必须标记 `<html data-kb-takeover="1">` 并由 CSS 强制消除垫高过渡缓动（`transition: none`），确保垫高与输入法内核逐帧原生动效绝对同频，严禁叠加自研缓动导致互相追赶与操作卡顿。
-
-192. **总控台卡片状态徽章配色解耦与已完成统一收敛契约（强制）**：总控台（MissionControl / SessionCard）卡片状态徽章呈现必须严格解耦用户可见业务状态与底层引擎生命周期；已完成状态（`idle` 与 `closed`）徽章文字与圆点必须一律统归为绿色（`text-ok` + `bg-ok`），严禁因适配器关闭回收或恢复历史会话等底层 `closed` 状态导致同为「已完成」文案却呈现灰白异色；未读状态恒定由独立金色圆点（`bg-accent`）正交表达，任务计划完成率由 TODO 进度条（PlanBar）独立承载，三者语义正交互不连带。
-
-193. **移动端系统消息与公告左对齐及双端同构契约（强制）**：移动端会话流系统消息（`MessageBubble.tsx` 的 `kind === 'system'`）必须与桌面端（`MessageItem.tsx`）保持严格同构呈现；后台任务完成提示（单条：`后台任务已完成：<任务名>，结果将在本轮结束后自动接续。`／无名与多条形态见第 199 条，同轮多条在 1.2s 窗口内合并为一条）及 Goal 完成公告等普通系统提示必须作为安静的左对齐小字提示行渲染（`whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint`），严禁声明 `text-center` 居中并包裹 `— ... —` 破折号；仅以 `⇄` 开头的引擎切换提示方可渲染为带两侧 `bg-line` 细线的居中横线分割线。
-
-194. **移动端权限模式命名与桌面端同构契约（强制）**：移动端会话选项（＋ 菜单 / SessionPage）与全局设置（SettingsPage）中的权限模式命名必须严格与桌面端（Composer / onboarding）保持 100% 术语同构；中文统一为「手动审批（default）/ 全自动（auto）/ YOLO（yolo）」，英文统一为「Manual approval（default）/ Auto（auto）/ YOLO（yolo）」，严禁在移动端出现「普通 / 自动」或「询问模式 / 自动模式」等异化分支；文案统一由 i18n 字典 `permAsk` 与 `permAuto` 驱动，底层权限模式值保持不变。
-
-195. **桌面萌宠任务态势与总控台展示集同源及伴随气泡内容自适应度量契约（强制）**：桌面萌宠任务收集（`getActiveTasks`）必须复用 `@shared/boardSessions` 的 `selectBoardSessions` 与 `boardSessionLane`，严格排除赛马内部角色（`raceId`）、临时分支（`sidechat`）、已归档会话及切引擎被接管祖先（`chained`），冷启动（`starting`）无在途投递严禁误判为运行中；伴随气泡多任务抽屉展开高度严禁使用硬编码公式猜测，必须由前端基于真实卡片内容高度（`card.offsetHeight + 16`）向主进程动态上报窗口尺寸并在 `[80, 320]` 内自适应夹紧，卡片内边距必须保持上下左右对称呼吸感（左右与底部留白同构为 11px），收起时原子复位 80px 基础高度，杜绝任务卡贴紧卡片外框或被挤压变形。
-
-196. **移动端归档搜索卡片右滑还原与左滑删除同构及实时对账契约（强制）**：移动端归档管理页搜索（`SearchSheet` 处于 `archivedOnly` 模式）会话聚合卡片必须支持滑动快捷操作，并与主列表手势心智 100% 同构对齐（全量统一为「右滑还原 / 左滑删除」，消除反向镜像认知撕裂）；必须全量复用 `ArchivedCard` 滑动内核与父级 `handleRestore` / `setConfirmTarget` 二段确认链路，严禁自造孤立手势组件或直接调用底层删除 RPC 绕过二次确认；`swipeKey` 必须加挂 `archive-search:` 前缀实现展开态互斥隔离；删除操作（含深滑贯穿）严格遵循二段确认安全网，严禁在确认前提前折叠合拢 DOM，取消确认后卡片必须原样保留且可继续操作，还原失败必须回滚位移与折叠；搜索结果与分类计数必须与实时 `archivedSessions` 存活成员严格对账，单项还原或删除后同帧移出并保持搜索词（`query`）稳定。
-
-197. **内置浏览器下载面板真源与路径不出主进程契约（强制）**：内置浏览器全部下载必须由主进程 `src/main/webbrowser/downloadStore.ts`（`WebDownloadStore`）作为唯一真源承载状态机（`progressing / paused / completed / cancelled / interrupted`）、环形缓冲（封顶 100，**超限只丢最旧的终态条目，在途条目一律不丢**）与重名目标路径（`uniqueTargetPath`：目标已存在时追加 base36 时间戳后缀且保留扩展名，严禁静默覆盖）；`will-download` 只做 Electron 事件接线，**严禁**再把状态堆在 `WebBrowserService` 或渲染层；**落盘绝对路径严禁出主进程**——渲染层投影 `WebDownloadItem` 必须剔除 `savePath` 与发起方 `wcId`，`open` / `reveal` 一律只传 `id` 由主进程查表执行，`downloadCmd` 必须校验 `rec.sessionId === sessionId` 拒跨会话越权，且 `remove` 只允许终态记录；「未读」口径恒为「完成 / 中断置位、用户主动取消不置」，工具条徽标只计未读终态（失败转 `err` 红、否则品牌金），打开抽屉即 `webDownloadMarkRead` 清零；进度明细必须走 `webDownloadSnapshot` + `webDownloadEvent` 增量并节流（`DOWNLOAD_PUSH_MS = 200`），**严禁把逐条明细塞进 `WebViewState`**（计数变化才 `pushState`）；下载 UI 必须为**布局行**（`WebDownloadDrawer` 插在占位 div 之下、占位收缩 + ResizeObserver 重报 bounds），严禁做成覆盖在网页之上的 HTML 浮层（原生 `WebContentsView` 恒在 HTML 之上，浮层会被遮挡或被迫隐藏网页）；弹出窗只做入口 + 状态指示（图标 / 进度条 / 徽标 / 去向轻提示），抽屉本体恒定住主窗「网页」面板并经 `webDownloadDrawerToggle` → `webShortcut('downloaddrawer')` 转发。
-198. **待办槽单一语义契约（强制）**：`plan.update` 事件只承载**引擎原生原子任务清单**（TodoWrite / Task*、ACP `plan` / `plan_update`、codex `turn/plan/updated`、opencode `GET /session/:id/todo`），计划文本或方案文档**严禁**经行正则拆解后投 `plan.update`（事故实测：ExitPlanMode 的 36 行方案被拆成 36 条全 pending 的「待办 0/36」散文卡，且全 pending 永不满足 `planVisibility` 的全完成自隐条件，长期挂在输入框上方并随新回合反复弹出）；计划文档一律走 `plan.document`（claude ExitPlanMode / codex 原生 Plan item / opencode plan_exit）或 `permission.request.planReview.body`（交互审批卡 + 同文 planDoc 正文卡）；**无真实挂起 plan_exit 提问的投递（claude / codex 形态）不得携带 `questionRequestId`** —— 否则手机端 `approvalTracker.addPlanDocument` 会合成一张永不可答的 plan_exit 审批卡；opencode plan_exit 携带的是真实可答的提问 id（「按此计划实施」据此答 Yes），是该通道的合法用法，不得按「一律不带 id」误改。无原生 todo 真源的引擎，待办条**不出现**，严禁以计划文档代替。新引擎接入待办时必须给出真源，并补「不产 plan.update」与「原生 todo 仍产」两条**成对**回归锚点。
-
-199. **引擎后台任务表达契约：标题取值、派发态识别与双端同构（强制）**：后台任务在界面上的表达必须统一遵守三条：
-   - **标题取值**：`background.status` 的 `title`（会话流公告取它）与后台任务卡标题必须取**引擎人写字段**（`description` / `title` / 回执 `description`），严禁把命令原文（重定向 / 管道 / ANSI 转义 / 多行）塞进公告；无 description 时只允许「剥 `$ ` 提示符标记 + 剥 shell 包装 + 剥 cd 前缀 + 取首行 + 截 60 字」的回退（`@shared/shellCommand` 的 `shellCommandTitle`），且回退结果不得含换行。工具卡标题仍走命令展示标签口径（`tool.upsert.title` = 显示标签，全引擎一致：claude / codex / kimi / omp / KAP / dsh 均接 `shellCommandTitle`），公告标题与卡面标题刻意分离。
-   - **派发态识别**：后台任务**派发时刻**就必须在卡面可识别，不得只依赖会话级计数徽标。判据二分且不得混用：**有真终态事件**的通道（claude `task_notification`、KAP `subagent.completed/failed`、codex 子线程）打 `content.background: true` 并保持 `in_progress`（卡头显 `in background`），终态由引擎事件收卡；**无终态事件**的通道（kimi ACP、omp bash job / 单发 task、antigravity 异步委派）只打 `content.receipt: true`（卡头显 `dispatched`），「派发即终态」即该卡的诚实终态——**严禁给无终态事件的通道打 `background`**（卡会永远转圈，omp 有台账挂整夜的实证）。**降级终态通道**（opencode task：终态只存在于注入文本，可能被 server 丢弃）同样打 `background + in_progress`，但**必须同时给出有证据的收敛点**，且收敛点不得靠「回合起跑猜测」——后台任务跨回合存活是既定用法（见下条双端同构的输入占位语义）。opencode 的三处收敛点：① 注入回合（按 `<task id>` / `<summary>` 描述锚卡）；② 子会话 idle（引擎自证「该会话无在途回合」）；③ server 进程更替（job 是 server 进程内 fiber，随进程全灭）。**一次派发只允许一张卡**：后台派发同样归并到发起它的工具卡（派发回执挂在该卡上但不写终态），严禁拆成「回执卡 + 执行卡」两张——同一次派发裂成两张会被读成两个子代理，且回执卡上永远看不到过程（2026-09-21 用户报障）。找不到 `parentToolCallId`（旧引擎）、swarm 成员、嵌套子代理、同一父卡已派生过子代理（引擎内部重试）四类例外仍各自一卡（其独立卡由 `completed/failed` 收，父工具卡才是「回执即终态」）。**引擎事件同时给结构化分类字段与文本模板时，结构化证据优先**（claude `toolUseResult` 的 `isAsync` / `status` 恒为直接分类，文本前缀只作协议退化的兜底），且**「缺字段」与「显式反例」必须区别对待**：缺字段 = 无从判断 → 沿用旧行为容错，只有引擎显式自陈（如 `is_backgrounded === false`）才排除。**收窄任何判据前必须排查该判据的全部消费点**（claude `asyncTaskIds` 同时驱动后台微标 / 回合挂起 / 异步收卡三处 —— 上一轮只收窄了账本集合，前台子代理因此继续被误标）。
-   - **契约不变量**：`background.status.change === 'terminated'` 恒等于「真终态」，渲染层只据此播报「后台任务已完成」；派发失败/被拒的回滚必须发 `reset`（计数自愈、无公告），严禁发 `terminated` 造成假报喜。`change: 'terminated'` 的 `title` 由适配器在工具调用时登记（`bgTaskTitles`），终态快照取走后**无条件清理**（含前台长命令与被打断的前台 Agent 路径），严禁只增不减。
-   - **双端同构**：手机端必须有与桌面同门槛、同优先级的对应面：会话列表行「后台运行中」徽标（`StatusBadge` 可选 `bg` 参 + `digest.bg`，门槛照抄桌面 `mission/SessionCard.tsx`：`status ∉ {running,starting,awaiting,error}` 且非 dispatching；优先级 `raceAwaiting/error > bg > interrupted`；与未读点**分槽并存不压制**）、输入占位「后台任务运行中（可继续输入）」（`runtime.bg`）、后台任务完成公告按**本机 locale** 渲染（`notice` 结构化，见 `@shared/bgNotice`）。服务端 `session.digests` 的 `bg` 必须在缓存命中/未命中**两条路径统一 overlay**（bg 不写消息、不进消息签名，漏了命中路径会让「任务启动后才连上手机的会话」永远看不到徽标）；`background.status` 到达时必须 `markUpdated` 以驱动手机端 digests 刷新。
-
-200. **引擎接入逐面门禁与公共能力不得重复实现契约（强制）**：新引擎接入（或既有引擎做覆盖面对齐）必须逐格填写 `test/engineParity.matrix.ts` 的**引擎 × 待登记面矩阵**（当前 30 面，覆盖注册层、消费侧兜底与能力缺席声明），每格四态：`registered` / `waived`（必须写**机制级**理由，占位语会被判 `WEAK_REASON`）/ `legacy`（存量借款，门禁只警告、**新引擎禁用**）/ 缺格（红）；门禁 `test/engineParity.test.ts` 的**硬违例必须为 0**（弱提示只打印不失败），逐面报告器与阶段流程见 `.agents/skills/engine-onboard/`（仅斜线触发）。**凡能改为 `Record<EngineId, …>` / `satisfies Record<EngineId, …>` 的声明点一律改**，把「记得填」变成「不填编译不过」——手写引擎数组/`Set`/`Partial` 是静默漏配的温床。共享件已覆盖的能力（`toolCard` / `editCounts` / `shellCommand` / `virtualPath` / `turnWatchdog` / `compatAudit` / `subagentTranscript` / `killTree` / `systemNode` / `npmGlobal` …）**严禁在适配器里再写第二遍**（denylist 会拦）；且**提取物必须被接入才生效**——只有提取没有接入等于没提取（事故实证：`shellCommand` 已提取，claude 仍漏接）。
-
-201. **「提交后迟滞布局」视口锚定与超长提问限高首帧定态契约（强制）**：消息列表的滚动锚定有**两个时刻**——提交期（显式前插补偿 `capturePrependAnchor` + `messages` layoutEffect）与**提交之后**（effect/异步/量测驱动的布局定稿）。二者都必须被防护，否则内容高度回缩会把 `scrollTop` 顶过新的 `maxScroll`，被浏览器**钳到内容末尾**（用户实拍：移动端点吸顶提问胶囊回跳后数秒，视口自己滑到本轮回答末尾）。
-   - **① 量测驱动的折叠/限高必须首帧即终态**：任何「先按全文排版、等 `useEffect` 量完再收口」的写法（超长提问限高是最典型的一处）都**禁止**——初值必须就是收敛态，量测改在 `useLayoutEffect`（paint 前）完成，且「未实测 → 实测」的状态切换必须**零高度变化**（超长提问的展开钮那一行必须算进限高预算：手机端 `USER_TEXT_CLAMP_PX 220 = 正文 194 + 按钮行 26`，桌面端 `255 = 229 + 26`，按钮行显式 `h-[22px]` 对齐常量；**前提 root 字号 16px**，仓库未覆写 Tailwind 默认；两端口径同构，桌面端同款写法同样必须改）。
-   - **② 离底兜底锚定**：移动端 `SessionPage` 必须持有「视口顶部附近若干渲染项 + 各自视口坐标」锚点（`VIEW_ANCHOR_MAX = 4` 个备选，滚动 rAF 节流采样，二分定位最上方可见项以把 rect 读取压到 O(log n)），并在 `ResizeObserver` 里于**离底且非触摸/非手势**时把视口钉回锚点（`holdViewAnchor`）。三条硬口径：
-     (a) **必须用视口坐标**（天然幂等：显式前插补偿已归位时 `delta≈0` 不会叠加）；**严禁**退回 `scrollHeight` 差估算 —— 那是位移量口径，会与显式补偿叠成双补偿；
-     (b) **锚点项消失退备选**（折叠/合并会把首选并进 `worked-*` 组、key 变化），全部消失才放弃；贴底跟随态不进这条分支（贴底是 RO 钉底分支的职责）；
-     (c) **运动中只修大位移**（`VIEW_ANCHOR_QUIET_MS = 160` 内有 scroll 事件视为视口在运动，`|delta| < 24px` 不修）：compositor 滚动可能先于 scroll 事件到达主线程，小 delta 里混着用户尚未上报的位移，写回去会抵消用户滚动并打断惯性；程序化写入后必须回写 `lastScrollTopRef` 基线，避免被 `onListScroll` 误判为「用户向历史方向滚动」而置粘性打断；切会话必须复位锚点与在途 rAF（`worked/tools` 组 key 由 turnId 派生，跨会话必然撞名）。
-     新增任何「提交后改列表高度」的渲染（图片回包、折叠动画、异步渲染卡片）都不得绕过这条兜底。
-
-202. **公共件提取的「收口」契约：禁止半迁移（强制）**：把重复实现下沉到唯一真源（`src/shared/`、`src/main/util/`、`src/main/infra/`）时，**必须在同一次改动内删除全部本地旧实现**并全仓 grep 确认无第二份定义 —— 只加 `import`、留旧写法等于把「一个真源」变成「两个」，正是提取要消灭的漂移。最典型的漏网形态是**同一文件内 import 与内联旧写法并存**（实测：`UsageView.tsx` 已 `import { two }`，第 460 行仍内联 `padStart(2,'0')`；`planDoc.ts` 与手机端 `SettingsPage.tsx` 各持一个本地 `pad`，逐字等于 `two`；桌面 `UsageView.fmtTipHour` 与 `SettingsView.fmtHour` 是同一实现的两份拷贝，已并成 `@shared/dates.hourLabel`）。**刻意分叉的实现必须登记**到 `scripts/check-reuse.mjs` 的 allowlist 并写明理由（范例：手机端 `CronBuilder` 的 `WD_EN` 单字母表），裸留会被后续读成漏迁移。收口后用 `node scripts/check-reuse.mjs --dupes`（端内重复）与 `--parity`（跨端投影覆盖面）看剩余清单。
-
-203. **测试必须「能红」：可失败性自检与逐出口覆盖（强制）**：新增或修改测试后，**必须实际把被测实现改坏一次**确认用例会红（做不到的在用例注释里写明为何不可行）—— 「全绿」本身不是完成证据。**严禁用「`console.error`/`warn` 未被调用」当判据**：React 18.3 已移除「卸载后 setState」告警，这类断言**恒真**（实测：两条「定时器随卸载清理」用例删掉 cleanup 照样全绿，改用挂起定时器数 `vi.getTimerCount()` 才有判别力）。**一个函数有几个出口就要有几条用例**：上轮 hook 的 `copyRich` 出口零覆盖，于是「局部 `const` 遮蔽同名 import → 体内自调用无限递归」这一阻断缺陷被 typecheck 与 32 条绿灯一起放行（桌面「复制提问」点了完全无反应）。`catch` 兜底路径同样要有能触发它的用例（本轮补的「前置步骤同步抛」此前不存在，删掉外层 catch 整份测试仍绿）。
-
-204. **共享测试替身 + 「真实类公开面」parity 守卫（强制）**：单测 mock 工厂一律用共享替身（如 `test/rpcClientMock.ts`），**严禁各文件手抄类定义**（本轮清掉 38 份，最后一份因双引号写法漏网：`RaceLaneSheet.test.tsx`）。跨文件共享的替身**必须配一条与真实类公开面的 parity 测试**（范式：`test/rpcClientMock.parity.test.ts`，从真实类源码抽公开面、排除 `private`/`#`、断言替身一个不缺），否则只是把 37 份漂移收敛成 1 份**无人看守**的漂移源（实测：该替身自称「按完整公开面」却缺 `latencyMs`/`pairWithInvite`/`pairWithTransfer`，`PairPage` 一写用例就 `is not a function`）。**迁移替身时逐个核对被删手写工厂的默认返回值**：某用例靠 `isConnected → false` 走离线分支，被统一默认值盖掉后就成了假通过。
-
-205. **护栏/门禁自身的四条纪律（强制）**：①**反例自检** —— 每条规则配 `--selftest` 合成反例证明它真会拦（`check-reuse` / `ui-guard` / `engineParity` / `skillDocCounts` 统一此纪律）；②**反垃圾** —— allowlist 条目在两端已一致后必须报「该删了」，否则只能进不能出、终成永久豁免；③**覆盖面自陈** —— 门禁必须打印「比对了多少、跳过了多少」（实测：R3 原只比对同名交集，移端 144 个导出里仅 70 个在比对面，而 OK 行只写「已登记 11 条分叉」，读者会以为它管着全部；`check-reuse --parity` 即为摊开覆盖面的模式）；④**棘轮只降不升** —— 存量基线调大必须留下带日期的记录行（`ui-guard` 已改为由历史表推导，使「只改数字不留记录」不可能）。新增门禁必须接进 `npm run typecheck` 链路，并验证它**真编译了目标文件**（`typecheck:mobile` 实测 334 个文件；根目录 `npx tsc --noEmit` 编译 0 个文件是假绿）。另：只比对「两文件都自己声明」的规则会漏掉「一方 import、另一方手抄」的链路——跨端约定检查要显式声明成对来源（本轮 R3 因此只覆盖了同名交集，补第二条链路后字段级比对 70 → 105）。
-
-206. **i18n 新增键四处齐备 + 占位符双向一致（强制）**：任何新增/改动的文案键必须同时落在**四处**——桌面 `src/renderer/src/i18n/domains/*.ts` 的 zh 与 en、手机端 `mobile/src/i18n/zh.ts`/`en.ts`（外加 `types.ts` 声明）；两端措辞可以不同（紧凑排版，见第 25 条），但**占位符集合必须一致，且同一端内 zh↔en 也要一致**（端间检查管不到「桌面 zh 有 `{base}`、桌面 en 漏了」——两侧都是 string，类型系统不报，界面只是静默少一截）。**严禁内联 `isZh ? '中文' : 'English'` 或硬编码中文**（实测：`ExportSheet` 复制按钮写 `isZh ? '已复制' : 'Copied'` 且定时器不随卸载清理；`CronCard`/`CronSheet` 整行硬编码中文，英文界面直接显示「上次 … ✓ 成功」；`CronCard` 改 i18n 时又把「时间 + 状态」写成二选一，常态下把成功/失败文案整个吃掉——双端同口径的文案改动要拿另一端逐字对照）。守卫：`test/i18nParity.test.ts`（双端 + 端内占位符）。
-
-207. **并发编辑工作区：红先归因，再认领（强制）**：本仓库常有第二个会话在同一工作区开发（含新建未跟踪文件）。门禁/全量测试见红时**先做归属判定再动手**：`git status --short` 看该路径是否 `??`（对方新建，无法用 `git show HEAD:` 比对）、`ls -l --time-style=+%H:%M:%S` 比自己动手的时间点。**校验「外部文件内容」的测试必须自带归因提示**（本轮：`skillDocCounts.test.ts` 与另一会话在改的 `.agents/skills/**` 硬耦合会误红，已在失败信息末尾附提示）；**对方在途改动引发的红不要去改**（写到一半，改了会撞车）—— 记证据，并在交付说明里标注「门禁结果取决于并发会话状态」。
-
-208. **未跟踪产物无 git 兜底：新建与改写文件的两条纪律（强制）**：本仓 `.agents/`、`.dev/` 属**未跟踪**（`git status` 不显示其内部改动），叠加「Write 会静默整份覆盖已存在文件」，误写即永久丢失。①用 Write「新建」文件前**先确认目标路径不存在**，同名近似文件逐字核对（实测：把 `raceGlyphs.test.ts` 写成已存在的 `starGlyphs.test.ts`，抹掉 4 条用例，只能从会话 transcript 重放恢复）。②**禁止对未跟踪文件做 `perl -0pi` / 脚本原地改写**（`check-reuse` 的 R1 名单、`.agents/skills/**` 均在此列）——批量改写脚本须先把备份放到仓库外。
-
-209. **内置浏览器网络采集：首次导航前必须过预热闸门；子 target 事件不得透传给 agent 桥（强制）**：① 页面 target 的 Network 域只能在渲染进程存在之后 enable，而渲染进程正是由导航创建的 —— 所以任何「新 view 上的首次导航 / 冻结重建后的首次导航」都必须先走 `warmUpCapture`（about:blank 起 renderer → `await ensureDebugger` → 摘掉白页历史项）再 `loadURL`：直接导航会让首个页面的请求进一个不可回收窗口（真机探针 `scripts/_netcap-probe.cjs`：网络域 ack 落在 +380ms，整页 6/6 全丢，含 document 本身）。注意「先 await enable 再导航」在空 view 上**会永久挂起**（探针 3s 超时），不成立。② `Target.setAutoAttach` 带 `waitForDebuggerOnStart` 后，`Target.attachedToTarget` 的处理**必须先给子 session enable Network 域、再放行**（`Runtime.runIfWaitingForDebugger` 放 finally，不可省 —— 漏放行会让 worker / iframe 永久卡死）；子 target 的 requestId 只在各自 session 内唯一，条目 id 必须用 `${sessionId}:${requestId}` 复合键。③ 桥的扇出（`onDebuggerMessage` → `agentCdpSubs`）**只透传页面会话的非 `Target.*` 事件**：桥的 `attachTarget` 会把收到的每个方法原样 send 给 playwright 会话，而桥的目标集是自建自播的 —— 把抽屉 auto-attach 产生的真 `Target.*` 与子 target 的 Network 事件透传下去，playwright 会收到它没申请过的会话、且子 target 请求会被标成页面事件（这两类事件在本改动前不存在，收窄即"桥的输入与改动前一致"）。④ **网络缓冲的两条唯一出口**：清缓冲必须走 `clearNetBuffers(tab)`（条目与 `netBodyBytes` 记账一起清 —— 漏清记账会让正文预算永久误判，之后每条响应都被误丢）；**流式正文追加**必须走 `appendStreamBody(e, line, tab)` 且 **`tab` 必填**（漏传会让记账与真实正文脱钩：记漏→预算永不触发、记多→正文被误丢），内部纯函数 `appendBodyLine` 负责「滑出旧内容时如实扣减」。⑤ **异步取体前必须确认条目仍在缓冲里**：`getResponseBody` / `getRequestPostData` 是 await 出来的，期间条目可能已被淘汰或被清空（「页面还在加载时用户点链接」是日常动作），此后任何对 `netBodyBytes` 的加减都会作用在不存在的正文上 → 永久虚高 → 该 tab 后续正文被整批误丢；所有异步回填路径都要先 `tab.netLog.includes(e)` 再落库。
-
-210. **工具卡终态归属：收敛唯一真源在主进程消息库，视图层水合禁改判（强制）**：跨回合后台卡（`content.background`）的终态只能来自三处 —— **引擎自己的事件**、**适配器死亡扫卡**（崩溃/看门狗/适配器内换进程，如 `cancelOpenSubagentCards`）、**「引擎确已死」的加载期收敛**（`reconcilePersistedMessages`，只在非驻留重载时跑）；渲染层水合与一切视图层**严禁按会话状态把进行态改判为终态**（后台子卡跨回合在跑时会话状态本就恒为 idle —— 2026-09-22 omp 实测：6 张 fan-out 子卡一点进会话即被涂成 Canceled，且改判产物按 id 覆盖持久化真值后不可逆）。引擎死亡分两类：**会话仍存活** → 适配器当场发终态（只收未结算槽位、`dispose` 刻意不调用）；**会话被销毁**（undo/close/delete/suspend）→ 不广播，但销毁路径**必须淘汰消息库**（`close()` 里 `await messageStore.evict`），否则驻留命中即返、加载期收敛永不重跑，残留卡永远转圈。
-
-211. **内置浏览器网络身份（UA）唯一真源与只剥不伪造契约（强制）**：页面出口（`WebBrowserService.sessionFor`）与 agent 桥（`BuiltinCdpBridge.versionPayload` / `BuiltinBridgeBackend.userAgent`）对外的 User-Agent 必须由 `WebBrowserService.browserUserAgent` 统一提供单一真源，消除内外身份分裂；底层通过纯函数 `stripWrapperTokens`（`@main/webbrowser/userAgent`）严格剥离 `<AppName>/<ver>` 与 `Electron/<ver>` 等封装标记，保留底层原生 Chromium/Safari 真实身份，彻底根除 DeepSeek 等外站对内嵌壳的安全拦截；严格坚持「只剥离不伪造」底线（绝不伪造不存在的 Google Chrome brands 或 Widevine DRM 支持，避免引发隐性兼容性地雷）；Session 级 UA 覆写（`setUserAgent`）必须在创建任何 `WebContentsView` 或客窗之前执行（文档明示覆写不影响既有 wc），且不可额外传参以免篡改多语言偏好（探针证实省略第二参不影响 `navigator.languages`）。
-212. **子代理任务卡执行态三态微标与去复读契约（强制）**：卡头执行态微标只有三态，判据**单一实现**在 `@shared/taskExecBadge`（桌面/手机共用同一份源码，严禁两端各写一份）：运行中金标「后台」（`background === true` 且卡仍在跑；**词面刻意不写「运行中」**——该标只在运行期出现，运行态已由卡头星轨公转 + 底缘 `card-sweep` 动效承载，文案重复一遍是冗余，2026-09-24 用户裁定收窄）、无终态通道中性标「已派发 · 不再跟踪」（`bgTracking:'detached'`，引擎协议面无逐子任务终态事件）、其余一律无标 —— **结束即清标，严禁留「曾后台」灰标、严禁同一词面只换颜色**（会被读成「还在跑」），也严禁给「派发即完成」形态（omp 单发 task / bash job、antigravity）硬打 `background`（卡会被 turn.ended 豁免而永远转圈）。卡面头部已亮明后台身份时，在途实时进度行（`progress.line`）**严禁前缀追加「[后台]」等重复标签**（杜绝卡面同词复读噪音）；移动端严格遵循双行排版，第一行纯标题独占，微标与角色模型并列第二行且元数据行恒单行（长模型名截断、微标恒完整可见）。本应用推出来的结论必须如实标注且可自愈：回合结束兜底收敛的卡带 `bgFallbackSettled` 并在展开区写明「可能仍在引擎侧继续」，任何后续引擎帧（含只有 status、没有 content 的终态帧）到达即擦除该标；引擎未回报用量的终态子代理卡在展开区写明「引擎未回报该子代理的用量（本应用不代为估算）」，严禁留空白或填伪值；三类说明都必须纳入 `hasDetail`，否则「只有说明」的卡展不开。
-213. **子代理用量必须全量入账（同步与异步一视同仁）契约（强制）**：凡引擎能派子代理，其消耗就必须进「回合行 / 会话累计 / 全局统计」，并**按子代理自己的模型名**分账（`turn_end.usage.byModel`）—— **严禁只覆盖同步 spawn 而让异步/后台 spawn 整笔漏账**（omp 实证：`task.async.enabled` 缺省开、异步才是常态，父会话 JSONL 里一个字节都没有子代理，总量与按模型表双双丢失；claude/codex/opencode/KAP 四家早已各自修过同一坑，新引擎接入必须逐家对齐——见 `engine-onboard` 矩阵）。来源可以是协议帧也可以是引擎落盘的子代理转写文件，但**口径必须与 `../turnUsage` 同源**（`bucketsToBreakdown` 归一；`Σ段 ≡ 总量` 由累积器结构性保证，绝不在调用方各加一遍）；**防双计优先于防漏计**：无法逐一分辨「引擎已折过」的子集时（如 omp 混合调用里同步/异步槽位不可分辨），一律**整批放弃**（只向少计方向容错），绝不向多计方向容错。异步子代理的采集器必须**增量幂等**（按字节 offset 推进、残行 carry、首见文件按实例起始时刻立基线以防重启重吞），并在**出账前与在途快照两处**入账（`snapshotInFlightUsage` 缺失会让中断/后台回合整块漏账）。
-
-214. **中继链路与代理软件共存：域名解析绕行与直连规则兜底契约（强制）**：凡本机运行代理软件（FlClash / Clash Verge / mihomo 内核等）的用户，远程控制中继（`relayUrl` + `relayExtraUrls` + 局域网腿）的域名解析**必须绕开代理内核**，且连接**必须有 IP 层直连兜底** —— 二者缺一不可（实证：fake-ip 模式下中继域名在客户端被换成 `198.18.x.x`，真实解析被推给内核，内核对这些非 CN 地址要等 fallback DoH 返回、实测 **5.3 秒/个**，正好越过 `relayLeg.ts` 的 `handshakeTimeout: 10_000`，表现为「中继随机掉线」而错误只有一句 TLS 措辞）。**域名静态解析一律优先走操作系统 hosts**（实测 `dns.lookup` 优先读它，正是 Node `ws` 的解析路径；不受 TUN / 订阅更新 / 覆写开关影响），**不要**依赖代理软件的 profile（订阅更新会整份覆盖）或 `fake-ip-filter`（需打开「覆写DNS」才生效，而打开覆写会用整份 `patchClashConfig.dns` 替换订阅 DNS，为修一个域名冒换坏整个 DNS 的风险）。**直连规则必须含 `IP-CIDR,<RELAY_IP>/32`**，不能只有 `DOMAIN`/`DOMAIN-SUFFIX`：实测 `sniffer.enable: false` 时连接只有 IP、域名规则不命中，且这些规则必须排在 `MATCH` 兜底**之前**。给 FlClash 这类「订阅不能改文件」的客户端加保护时，着力点是它自己的持久覆写层（`database.sqlite` 里 `profile_id=NULL` 的全局规则 —— 源码 `queryAddedRules` 的 WHERE 含 `profileId.isNull()`，对每个配置生效），写入注意两点：规则动作字段用 drift 的**枚举名**（`DOMAIN_SUFFIX` / `IP_CIDR` / `GEOIP`，不是 mihomo 的横线写法，写错会读库崩溃）、`rules.id` 是 18 位雪花号必须 `CAST(id AS TEXT)` 或 `setReadBigInts(true)`（`JSON.parse → stringify` 处理 `shared_preferences.json` 同样会毁掉 18 位的 `currentProfileId`）。**严禁在 TUN Up 时强杀代理内核**（整机网络黑洞，见记忆 `clash-hardkill-blackholes-network`）；需要它退出时走其自身退出入口。诊断方法见 `docs/features/04-features/04-262-relay-proxy-coexistence-dns-bypass.md` 与记忆 `relay-stability-diagnosis-method`（主机 ms / 连接内 RPC 次数 / 中继协议级 pong 三步分账）。
-
-215. **在途用量必须与结算口径分离且可兜底（强制）**：`TurnUsageAccumulator` 的**在途槽**（`addInFlight` / `clearInFlight`）只服务 `snapshot()`（30s 检查点 / 收尾兜底 / 退出冲账），**严禁进 `finish()` 结算行** —— 结算行的口径是「引擎汇报值」，在途帧是同一批调用的另一视角，掺入即双计。**清槽只在累计帧真带 usage 时执行**（判据 = 四元组任一分量 > 0）：usage 缺失/全零的 error/interrupt 终态 result 什么都没汇报，此时清槽会毁掉帧流这份唯一记录，随后收尾会回落到**上一回合**的 `lastUsage` 并顶掉 30s 扫描刚记下的正确检查点行。**逐帧喂入必须按 `message.id` 去重**（一次 API 调用产出 thinking/text/tool_use 多条帧且共用同一份 usage，实测 673 个 id 中 560 个重复；不去重实测 `input 1.43x / cacheRead 1.15x / output 1.37x`），无 id 帧的指纹兜底**只用帧自带字段**（不回落随 init 变化的 `resolvedModel`）。收尾终态用量优先级 = `usage(有数据) → 在途槽 → lastUsage(有数据) → approx`，且**零值 usage 视同缺席**（空账 `{inputTokens:0,outputTokens:0}` 对象非 null，会在 `??` 链里赢过在途槽）；在途槽**先读后清**。
-
-216. **模型展示名与计费键必须分离（强制）**：按模型聚合的**桶键 = 引擎上报的原样模型名剥掉窗口/档位变体后缀**（`UsageRow.display` 经 `@shared/modelName` 的 `stripModelVariantSuffix`，如 `wb:global:deepseek-v4.1-flash[1M]` → `wb:global:deepseek-v4.1-flash`），**费率查询 = 归一裸名**（`UsageRow.model`：去 provider 前缀 / 剥变体后缀 / 解析 claude 别名）—— 严禁把二者合并为一个字段（合并后要么显示忠实名查不到价、要么剥名字才查得到价）。**变体后缀（`[1M]`/`[262k]`）必须剥**（用户裁决 2026-09-27：「Claude code 里模型 id 是带 1M 的，显示到用户界面的不带 1M」——它不是身份的一部分，带与不带会被读成两个模型；身份比对/费率查表本就一律剥它），**供应商分段（`wb:global:`）必须保留**（另一条裁决：「不需要剥离供应商名字，模型选择器里的名字忠实显示」）；剥与不剥的判据只有一条 —— 该片段是否为模型身份的一部分。剥在读时做（`rowSegments`），故旧台账/旧 `usage-row-cache` 一并归一（幂等），**无需升 `USAGE_ROW_CACHE_VERSION`**。**未命中费率的模型必须照常出行**（金额显示 `—` 而非 `¥0`，后者会被读成「免费」而事实是价目未知；面板以 `costPartial` + `≥` 前缀说明「显示值为下限」），**严禁用 `costUsd > 0` 过滤明细行**（实测该过滤让 2.66 亿 token 里的 2.17 亿整段消失，用户读成「没统计到」）。展示字段**严禁参与** `usageRowKey` 与内容指纹（二者是身份/去重键，加展示字段会让同一行的历史副本认不出来 → 双计）；桶键取 `display` 的**大小写折叠**（首见者大小写即展示名），只把同一模型的大小写变体合成一行。**落账值仍是引擎上报原样**（台账冻结形态不变，剥只发生在展示读取侧）—— 改展示口径不得回写台账。
-
-217. **计划模式方案通道与赛马产物交接契约（强制）**：计划模式下的方案正文**只走 `plan.document`**（codex 原生 Plan item / claude `ExitPlanMode` / opencode `plan_exit` / kimi `plan_review`），正文流只剩过程叙述（`PLAN_STREAMS_AS_TEXT` 已关闭这些引擎的正文流提升）—— 因此一切「取本回合助手产物」的消费面（`SessionManager.transcript()` 供赛马角色间交接）**必须同时承载该通道**，且必须**独立字段存全文、整体替换、绝不与正文流拼接**（codex 协议明示 `item/plan/delta` 拼接 ≠ 完成态、以 `item/completed` 为权威；拼接会产出一份不存在的文档）。**无人值守（赛马）分支必须在 reject / auto-approve 之前先把计划全文投出去**（opencode `plan_exit` 的提问会被整体 reject、kimi `plan_review` 的计划只存在于那张被撤掉的审批卡上），且**不带 `questionRequestId`**（否则手机端合成一张永不可答的评审卡）；新引擎接入计划通道时必须同步接入上述交接面与无人值守投递，缺一即「方案交卷了、赛马报未产出内容」。
-218. **引擎上报的累计口径字段必须按帧差分（强制）**：`result.modelUsage`（claude）等**进程/会话累计**字段严禁直接当回合账—— 引擎把该字段按累计写（实测：同进程连发两条 prompt，帧2 = 帧1 + 自身增量），直接使用会让每回合都记「会话到当前为止的总量」，越往后越离谱（实测末回合记 2,758,691 输出 token / 619M 上行 = 1M 窗口的 619 倍）。适配层必须按帧差分取增量（`turnUsage` 的 `diffCumulative`），并**保留 Σ 各条目的结构**（子代理/次级模型是另外的条目，逐条目差分后相加 —— 否则子代理消耗被吞）；（重）spawn 必须清差分快照（新进程 = 计数器从零起跑，旧快照会让首帧差分误判成重置或凭空扣减）。新增引擎接入时，凡「累计型」上报字段都要走同一差分口径，并在适配器内注明该字段的实测口径依据。
-
-219. **桌面端消除系统原生控件与原生对话框契约（强制）**：桌面渲染层严禁使用原生 `<select>` 与原生日期/时间控件（弹层由 Chromium/OS 自绘、不在渲染树里，`appearance:none` 只管收起态本体、`::part()` 伸不进弹层，可定制的 `appearance: base-select` 需 Chromium 135+ 而本仓库 Electron 33 = Chromium 130），下拉一律用 `src/renderer/src/components/Select.tsx`、时分用 `cron/TimePicker.tsx` 的 `TimePanel`（触发钮在容器顶部时传 `panelClassName` 改向下展开）；严禁 `window.confirm` / `alert` / `prompt`（系统自绘 + **同步阻塞渲染进程**），一律走 `store/confirmStore.ts` 的 `confirmAction` / `chooseAction` / `notifyAction`（配 App 根部 `ConfirmActionDialog`）——**「两条正当出路」场景必须用 `chooseAction` 三态**（如链接打开方式：内置 vs 系统浏览器，用 boolean 会把其中一条误标成「取消」），所有关闭途径（Esc / 遮罩 / 被新请求顶替）一律兑现取消且**旧请求必须被兑现**（否则调用方 `await` 永不 settle），焦点默认落取消键。例外：`<input type="file">` 与主进程 `dialog.showMessageBox`（无渲染树可用）。两条规则由 `scripts/ui-guard.mjs` 的 U2 / U3 硬零容忍门禁看守（含 `--selftest` 反例自检），挂 `npm run typecheck:web` 链路。
-
-220. **滚动位置记忆与「程序化回贴 vs 用户滚动」判据契约（强制）**：凡需跨重挂载恢复滚动位置的面（设置页分类分桶、归档列表、会话列表、首页 tab 等），位置必须**在 `onScroll` 里实时记账**，严禁在 effect 里读存 —— effect 执行时 DOM 可能已卸载或已换内容，读到的是垃圾值；重挂载恢复必须走**两段式**：layout effect 与 DOM 重挂**同拍**写目标（否则先闪一帧顶部），再以 `MutationObserver`（内容插入）+ `ResizeObserver`（容器尺寸）在待定窗口内持续重贴，直到目标被完整接受（`scrollTop >= target`）或用户主动滚动。**恢复期严禁自行钳制**（手写 `Math.min(target, scrollHeight - clientHeight)` 引入「高度不可测」这一额外依赖：jsdom 恒 0、真实浏览器布局前也可能为 0 → 把位置钳成 0），钳是浏览器的事。区分「我们的回贴」与「用户真滚了」必须**值对账**而非事件对账：记 `lastWrittenRef`（上次写入后的**实际**落点），`onScroll` 见等值即跳过记账；重贴前先校验 `scrollTop !== lastWrittenRef.current` → 判定用户动过、立即放弃待定。**只靠 onScroll 事件判定是错的**：scroll 事件是异步任务，可能晚于 observer 回调（MutationObserver 是微任务、ResizeObserver 在渲染步前），那样会把用户拽回旧位置，且随后的 scroll 事件读到的正是被拽回的值、恰等于 `lastWritten` 而被误当作程序化回贴 → 该次滚动连账都不记。深链跳转（带目的进入某页）必须作废该页旧记忆位置并从头看，且深链判断要提到 `useState` **初值**（等 effect 再改会先画出旧页再切走，可见地闪一下）。
-221. **流式贴底跟随的输入层打断与位置归属契约（强制）**：列表流自动贴底（对话区 / 侧分支 / 赛马泳道 / 子代理过程流 / 手机端共享阅读区）只允许有**一份实现**（`src/renderer/src/hooks/useStickToBottom.ts`），严禁各面手写第二份（历史上有 5 份副本，同一竞争在每份里独立复发）。跟随判定严禁只依赖 `onScroll` 的「距底 < 80px」读数 —— 滚轮/触控板滚动先在**合成器线程**生效、`scroll` 事件后到主线程，而 `ResizeObserver` 内容追高回调先到，二者叠加会「钉底抹掉用户位置 → 随后到达的 scroll 事件读到贴底 → 跟随被确认」，表现为流式期上滑无效。必须落三道闸：①**输入层立即打断**（`wheel`/触摸在滚动生效前置粘性打断，方向只看输入设备位移、绝不看会被钉底篡改的 `scrollTop`）；②**位置归属校验**（写底前比对 `lastWritten`，视口已不在我们上次留下的位置就一律不写 —— 纯位置事实、与事件时序无关）；③**复挂门禁**（打断后 `near=true` 不得单凭读数恢复，须明确向下回滚 + 真实到缘或点击回到底部）。**清粘性打断必须用 `near` 口径而非 `atEdge`（12px）**：滚轮一格约 100px，下滚停在 12~80px 是常态，用严格到缘口径会卡进「静默不跟随、按钮也不显示」且**不产生 scroll 事件故无法自愈**的死区；程序化跳转（刻度条 / 吸顶提问胶囊）前必须先打断，且外部 `interrupt()` 严禁置 `upwardGesture`（那是「手势进行中」语义、无手势来复位它）。`resetKey` 必须取数据层稳定 id（取渲染项 key 会在回合 fold 改名时突变并强制钉底），`items` 必须稳定引用（每次新数组会让 items effect 每渲染都跑）。
-
-222. **跨端事件推送的收敛与消费契约（强制）**：远端（手机 PWA 等）依赖的推送通道严禁「无差别推 + 收到就整轮刷新」——**推送方必须按结构签名收敛**（只推「列表自身那一类」：增删、归档进出、重命名、置顶/锁定；逐会话字段走逐会话单播通道），签名必须**按 id 排序后拼接**（顺序不参与签名，否则并发活动会让签名每拍都变）并**只算对端看得到的集合**（隐藏成员的活动会翻转数组位置造成假变化）；**消费方必须合并/防抖**（严禁一事件一整轮全量刷新）。收敛后必须核查「被收敛掉的字段是否另有通道」——**逐会话字段（未读/被打断等）若只走被收敛的那条事件，会变成静默过期**（实测 `markRead` 只发 meta 补丁，签名里没有它 → 跨端未读角标不同步）；此类字段一律改为任何 meta 补丁都补一次会话投影。
-223. **诊断数据的判据必须用「与样本长度无关」的口径（强制）**：任何把「次数」换算成「速率」的探针/告警，严禁用 `总次数 / 存活时长`（短命样本会被除爆：活 2 秒打 20 次 → 600/min 的假风暴，实测 58 条连接全被误标红、毫无区分度），必须用**滑动窗口峰值**（如 60 秒窗口内最大计数）；判据类脚本必须为这条口径写回归。同理，**量「某个环节自身耗时」必须让测量与业务路径分离**（如量中继自身停顿要用另一条连接的协议级 ping/pong，且在业务大帧发出后**延时再打**——否则响应抢在大帧到达前返回，量到假的 0ms）。**判据本身错了比没有判据更危险**。
-224. **跨端观测面归属契约（强制）**：客户端才知道的观测（RTT 曲线、重连原因、判死触发点）严禁只留在客户端内存里 —— 必须回传宿主落进同一份日志，否则排查只能靠反推。**启动期崩溃取证必须走「本地同步面包屑 + 下次启动回传」**：崩溃可发生在认证完成之前（手机端 PWA 实测约 12% 的冷启动在建连/认证窗口内被销毁），此时任何实时上报都来不及发出，故必须在页面 JS 执行前（`index.html` 内联探针）建立面包屑、每个里程碑**同步写盘**（异步写盘在 renderer 被强杀时必丢），并在**下次启动**读回分类后经 `device.logs` 回传。**崩溃分类严禁单点判据**：Android WebAPK 是单实例 Activity，Activity 重建时 Chromium 保留同一 browsing context 的 sessionStorage，故「sessionStorage 为空 = 窗口被销毁」会静默漏报真闪退 —— 主证据必须用「最后存活偏移」（`lastMarkAt`）这类只依赖「同步写盘成功」的事实，导航类型（`navType`）做交叉验证，sessionStorage 仅作最低权重辅证；分类输出必须分档 + 带置信度、宁可标 `unknown` 不可误判，未配对（从未发起连接）必须判正常（否则配对页每次打开都被误报）。**「是否打算连接」必须用建连前的 `connect_intent` 里程碑判定，严禁用 `ws_open`**（2026-09-28 真机实测修正：最常见的闪退形态是「页面起来了、准备连、但连接根本没建起来」，此时只有 `connect_intent`、无 `ws_open`；用「无 ws_open 即正常」会把这种形态**静默吞掉、一条 verdict 都上报不出来**，实测当天 3 条 SW 导航记录之后从未出现任何 client connected 全部漏报）。**上报必须流量自保**：仅 `warn`/`error` 上网络、`error` 冲刷带最小间隔门控（连发会撞宿主限流把连接打死）、上报出口未就绪时保留缓冲不清空（否则首屏日志被静默丢弃）、去重仅在收到 `{ok:true}` 后落账（「发了但没到」不得被永久丢弃）。**新增日志流必须同步扩分片清理白名单正则** —— 漏改不会报任何错，只让该流永不清理、无限增长。**重连原因必须与关闭码分离**：「关闭码」只说怎么断的，「谁先动的手」（客户端自己判死 / 对端与网络断开）必须作为**一次性标记**随断开上报（用完即清，否则会粘到下一次断开上误标）——二者处置相反（前者说明判死阈值可能过敏，后者说明链路真有问题）。**判死路径的可见性必须逐条核查**：凡「摘掉 handlers 后 close」或不经 `onclose` 的重建路径（如回前台短超时探活判死僵尸 socket、`forceReconnect`），必须**显式记账**归因，否则整条判死链在观测里静默消失（`onclose` 永远不会到达）；反之，用户主动行为（手动强刷）不得计入归因，那是行为不是链路信号。**上报闸门必须在成功路径也触发**：闸门若只挂在断开/失败分支，「全绿心跳」是死代码（成功永不触发），且断开瞬间 socket 不可用、归因只能缓冲，链路恢复后若不再有人调闸门就无限期滞留。观测回传必须自带节流（有异常短间隔、全绿仅心跳），**观测链路绝不能变成新的流量源**，且上报失败必须静默。
-
-225. **子代理转录与工具卡正文的「数据层去截断 / 显示层收缩 / 大正文按需下发」契约（强制）**：数据层（IR 正文、任务书、子代理结果、工具入参与输出）**一律不计大小全文**，严禁任何截断常量或把 `truncateMiddle` 接回数据层（该函数现无生产消费方，只许显示层将来复用；`engineParity` 的 `deny.local-transcript-caps` 拦复活）；收缩只放在**看得见的地方**且双端同一真源 —— 尾部窗口 `SUBAGENT_TRANSCRIPT_WINDOW`（「显示更早的 N 条」，只决定此刻挂进 DOM 的是哪些）与超长正文折叠 `isLongSubagentBody`（流式跨过阈值时不从眼前收起），数字严禁在端内写第二遍（`deny.local-transcript-window` + 接线核对）。手机端首屏字节由**传输时机**而非内容收缩解决：终态且超 `REMOTE_BODY_INLINE_MAX` 的 `detail` / `command` / 过程流只带 `*Deferred` 标记（**非终态一律内联**，阈值判据只存主进程），展开时经 `session.messageBody` 取回、赛马泳道走 `race.messageBody`（角色会话带 `raceId`，会话面守卫必拒）。**「要不要先取回」只看「未随帧的字段是否仍未到手」，严禁写成「卡里已有别的内联内容就跳过取回」**：shell 卡的主导形态是「命令短（内联）+ 输出超阈值（deferred）」，按后者短路会让输出永远不可达（内容可见性回归）；四处工具卡同此口径。卡尾「结果摘要」与上方转录正文等价时不得重复渲染（`isSummaryRedundantByTranscript` 只认**末条可渲染**正文，短摘要走精确相等；派发回执卡不回退本判据）；引擎未回报用量的终态卡如实说明，不填伪值。
-226. **内置浏览器「发给 Agent」输入面统一贴图与复核契约（强制）**：批注卡片、外部窗口批注、调试抽屉提示词 / DOM 拾取确认卡、报错复核层、录制复核层等所有可发送给 Agent 的输入面必须复用同一粘贴管线（渲染层 `usePasteImages` + `PastedImageTray`；注入层批注走同口径 `onPasteImage`），图片只有托盘可见时才进附件，严禁各入口各写一套或隐式夹带。报错发送必须经主窗「网页」面板的复核层（弹出窗入口经 `webErrorReportRequests` 回主窗，不得在弹出窗直发）；录制停录后不得再在面板底部常驻步骤条，统一由停录即弹的复核层承载步骤清单、补充意图与粘贴图，两条交付路径共用同一脱敏闸；放入输入框走非破坏性追加，粘贴图只回填 Composer 附件通道，不得重复上送。
-
-227. **搜索结果分组折叠契约（强制）**：凡按会话聚合的搜索面（桌面 `GlobalSearchDialog` / 归档页 `ArchivedView` 搜索态 / 移动端 `SearchSheet` 与其 `archivedOnly` 归档模式）只有在**当前过滤模式下该会话确有正文命中行**时才允许折叠（`foldable = mode !== 'titles' && contentHits.length > 0`），折叠态必须保留「N 处匹配」角标；仅标题命中的分组一律不做折叠 —— 分组头部回归入口语义（点标题/回车 = 打开对话），归档页退化为静态角标，严禁出现「只有一条命中却要先展开再点」的空折叠。折叠态按 sessionId 组件内持有、只在**搜索词（trim 后）变化与面板关闭**时清空（过滤模式切换不清，非 foldable 组的残留 id 天然不生效），严禁落盘或跨会话共享；折叠只影响可见性，命中行直达（含标题匹配行）与归档行的打开/还原/删除/批量选择一律不得改变。桌面键盘序列必须同步剔除折叠组内子项（游标严禁落在不可见行），且「输入 → 回车」必须仍直达首条命中（默认落点取首个非分组项，用户主动移动后不得再抢游标）。
-228. **无边框自绘标题栏拖拽条与 Portal 浮层的点击归属契约（强制）**：主窗 40px `.drag` 标题条与内置浏览器弹窗 36px 页签条都是**布局矩形口径**的窗口拖拽区（Electron 命中不看叠在其上的 DOM，hover 正常而点击被当「拖窗口」吞掉），凡 `createPortal` 到 `document.body` 的浮层（菜单 / 对话框 / 选择器 / tooltip）一律由 `body > :not(#root) { -webkit-app-region: no-drag }` 统一挖掉自身矩形 —— 新增浮层不得再踩「向上展开被夹到窗口顶端 → 首项落进拖拽条 → 点不动」；`.drag button/input/select` 与 `.no-drag` 的既有豁免、以及标题条其余区域的可拖性（含双击最大化）必须同时成立，`.drag` 本身严禁为修浮层点击而整体移除（守卫：`src/renderer/src/styles/titlebarDragRegion.test.ts`）。
-229. **移动端回合统计行自适应换行与 Token 统计下沉契约（强制）**：移动端回答结尾统计行（`TurnStats`）在可用视口宽度不足时，严禁任由 flex-wrap 随意截断导致单项用时（如 `106m 57s`）孤立遗留于第二行；必须按「基础操作元信息（复制/详情按钮 + 状态 + 用时）」与「Token 统计（↑输入·缓存% · ↓输出 · t/s 速率）」二分归并：① 单行放得下时保持同行紧凑呈现，两块之间保留中点 `·` 间隔；② 放不下换行时，第一行固定承载按钮、状态与用时（行尾不得留悬挂 `·`），Token 统计整块换至第二行（行首不得带前置 `·`），且第二行左边缘通过 `pl-1`（4px）与第一行按钮内图标墨迹绝对垂直齐平贯通；③ 换行决策基于内在宽度与容器测量（`needed > available`），横竖屏切换自动响应，无闪烁震荡。
-230. **会话工作目录预检与自管 scratch 目录豁免契约（强制）**：spawn 引擎进程前必须由 `SessionManager.startRuntime` 的 `ensureWorkspaceDirReady` 统一预检会话 cwd —— libuv 对**无效 cwd** 报的 `ENOENT` 与**可执行文件缺失**同一 errno，不预检就会把「目录被删/被移动」误导成「CLI 没装」（`无法启动 omp CLI: spawn ... ENOENT` + 迟到的 `ACP connection closed`，本机实测 8 个历史会话处于该状态）；命中「目录明确不存在（ENOENT/ENOTDIR）」或「被文件顶替（非目录）」抛类型化 `WorkspaceMissingError`（人话 + 路径），且该 message **原文直出**渲染层错误卡（不得再裹「会话启动失败：」前缀）；**探测必须异步 `stat`，严禁 `statSync`**（死网络盘上同步 stat 会冻结主进程），EACCES / 超时等无法判定形态一律放行交 spawn 报真实原因 —— 绝不把「探测失败」当「目录缺失」。引擎适配器**不得再写第二遍** cwd 校验。应用自管 scratch 目录（`chatMode !== 'work'` 且 cwd 位于 `userData/scratch/` 下）**不属于用户工作区**：不进 workspaceTrust 信任门（否则 `workspaceAutoTrust=false` 会把纯聊天会话永久卡在 `starting`，实测原缺陷），缺失按原路径 `mkdir recursive` 重建自愈（cwd 不变故 cwd 绑死引擎的 resume 锚点不受影响），被文件顶替归一为同一类型化错误；用户在册的真实工作目录仍走信任确认。失败收尾统一走 `reportRuntimeStartFailure`（inner catch 与预检共用），并保留 undo/delete 竞态契约：异步探测与回退事务交错时静默收尾、不污染已回退干净的会话。
-
-231. **AI 会话标题生成 Markdown/JSON 代码块解包与残渣拦截契约（强制）**：AI 标题生成（`src/main/titleGen.ts` 的 `cleanGeneratedTitle`）严禁直接按换行切分首行作为标题（防止模型输出 ```` ```json ```` 等 Markdown 代码围栏时把首行围栏当标题）；必须按序执行：① 剔除 `<think>`/`<thought>` 思考块；② 解包 ```` ```json ... ``` ```` 代码围栏；③ 优先从 JSON 或键值结构提取 `title`/`name`/`topic`；④ 清理 `#`、`-`、`*`、`标题：`、`Title:` 等前置标记与各类引号；⑤ 截取首行并进行残渣检测（纯代码符号、单独关键字一律拒收返回 `null`）；⑥ 校验失败一律安全回退至用户提问截取式标题（前 24 字符），绝不让代码残渣暴露给用户。
-
-232. **自动任务触发去向落库与排队结果回填契约（强制）**：① `CronService.upsert()` 归一化**严禁**按任务形态条件丢弃调用方显式传入的 `onceAfter` —— 该字段由「一次性（`onceAt`）」与「纯手动（无 `crons` 无 `onceAt`）」两种任务共用，写成 `isOnce ? (…) : undefined` 会把纯手动档的「执行后删除」静默抹成死代码（表单可见可配 ↔ 主进程只认一次性形态，实测该分支自功能落地起从未生效）；显式 `'delete'` / `'disable'` 一律原样落库，仅一次性形态缺省补 `'disable'`。② 绑定会话忙碌时的排队分支**严禁只写 `lastRunAt` 不写 `lastResult`** —— 入队不是结果，会留下「有时间戳没状态」的中间态（桌面端还把 `undefined` 误判成红色失败）；单目标必须与多目标 `runItemsParallel` 同口径 `awaitQueuedTurn`，排队回合收尾才回填状态/发通知。③ **例外**：调度触发的一次性任务其**消耗仍必须在入队落点即刻落库**（排队项由渲染层 outbox 持久化，消耗推迟到回合结束会让等待期退出的进程重启后 tick 补触发与 outbox 恢复各跑一次 = 同一 prompt 执行两遍）；消耗逻辑收归单一入口 `consumeOnce`，收尾与入队落点共用，严禁散落两处。④ 双端「上次运行」行一律**整段按 `lastResult` 条件渲染**：无终态只显示时间、不留悬空分隔符、不臆断为失败，仅明确 `error` 才标红。
-
-233. **内置浏览器调试抽屉模态弹窗视口防溢出契约（强制）**：内置浏览器调试抽屉（`WebDebugDrawer`，高度由 `drawerHeight` 决定）内部的模态弹窗（提示词输入框 `composeOpen`、DOM 拾取确认卡 `pickResult`）遮罩层必须配置 `p-2` 内缩边距，卡片外层必须声明 `max-h-full` 与 `overflow-hidden`（最高不超过 `calc(100% - 16px)`），物理锁定在抽屉视口高度内；顶部标题与底栏操作区必须声明 `shrink-0` 恒定锁定可见；中间编辑与附件区必须声明 `min-h-0 flex-1 overflow-y-auto` 弹性容器，输入框采用紧凑自适应高度（`h-16 min-h-[44px~48px]`），严禁写死 `h-24` 等定高或缺乏 `max-h` 导致粘贴图片后发送与取消按钮被顶出抽屉下边缘截断。
-
-234. **全工程弹窗关闭按钮 1:1 正圆与顶栏去硬线契约（强制）**：所有模态弹窗、全屏放大视窗与贴底抽屉（桌面 `ScheduledView`/`ArchivedView`/`FolderBrowserModal`/`WorkspaceDialog`/`SessionWorkspaceDialog`/`SubagentTranscriptModal`/`LaneZoom`/`ArtifactZoom`/`WorktreeMergePanel`/`FileTree` 删除确认/`SelectionViewerModal`/`DataDirMigrateDialog`/`HtmlPreviewZoom`/`WebExternalAnnotateDialog`/`WebPermissionDialog`/`WebPasswordSaveDialog`/`WebAcceptCompareDialog` 与移动端 `CronSheet`/`ServerSelectSheet`/`DatePickerSheet`/`TimePickerSheet` 等）右上角关闭/取消按钮必须严格遵循 1:1 正圆图标圆钮规范（`flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95` 并配齐 Tip / aria-label），严禁使用 `rounded-md / rounded-lg / rounded` 搭配内边距导致鼠标悬浮或触碰时呈现生硬突兀的方块背景；弹窗顶栏若与下方卡片或表单输入框紧邻，优先去硬线（移除 `border-b`，由自然留白 `pb-2 pt-4` 与内容区 `pt-2 pb-5` 承载），杜绝多重实线边框密集堆叠产生视觉割裂。
-
-235. **工作区文件预览读盘口径与截断语义契约（强制）**：预览读盘（桌面 `fs:read` 与手机 `fs.read` 共用主进程 `readFilePreview`）上限统一为 `PREVIEW_FULL_CAP = 2MB` —— ≤2MB 整篇读、>2MB 只回前 2MB 并置 `truncated: true`（双端提示条按此语义呈现：桌面「文件过大，仅预览前 2MB」/ 手机「文件超过 2MB，预览仅显示前 2MB。」），严禁渲染层或移动端按扩展名、按调用点另设「按类型全量读」分支；`full = true`（编辑态）读全量且不受该上限约束（手机端另受 `FS_EDIT_MAX_BYTES` 拒绝）。截断点必须按 UTF-8 字符边界裁剪（末尾替换字符会让字节数反而超上限，撞上 HTML 预览管线 `HTML_PREVIEW_LIMITS.maxBytes` 的 2MB 硬闸口导致整帧不渲染）；整篇可读性优先于语法高亮，hljs 超阈值只降级为纯文本行渲染，严禁为此回退截断读。
-236. **移动端子代理任务卡双行自适应与动作去重契约（强制）**：子代理卡片（`TaskCard`）在移动端必须采用双行自适应排版：第一行独占给 Bot 图标与任务标题（横向释放近 3 倍空间，右侧仅保留唯一 `⤢` 放大按钮，彻底移除冗余展开 chevron 箭头，整卡卡头点击即展开折叠）；类别与模型徽标下沉至第二行自适应呈现（`mt-1`，无元数据时不占行保持 40px 紧凑单行，绝不留空行）；在途流动金线（`card-sweep`）必须挂载在包含放大按钮的满宽父容器 `<div className="flex items-stretch ...">` 上，严禁挂在左侧内层 `button` 导致放大按钮下方出现动效断层。
-
-237. **气泡文本折叠羽化平直矩形遮罩与禁内部圆角契约（强制）**：长文本折叠（如 `UserMessageBubble` 超过 220px 限高）底部的渐隐遮罩必须为平直直角矩形（`inset-x-0 bottom-0`，严禁挂载 `rounded-b-*` 圆角）；严禁在距离外框圆角仍有安全留白的内层文本容器遮罩上套用气泡外框圆角，杜绝因圆角在左右下边缘挖出透明空洞导致被截断文字顶端像素泄露形成刺眼黑角；主对话与子代理/赛马泳道（全量复用 `StreamItems` 管线）同构收口。
-
-238. **浮点刻度的跨运行时确定性契约（强制）**：凡以幂运算产出**数量级基准量**再做相等/边界比较的代码（如 `niceCeil` 的轴刻度取整），**负指数严禁裸写 `10 ** -k`** —— `Math.pow` 舍入随 V8 漂移（实测 Node 22 上 `10 ** -4` 比字面量 `1e-4` 低 1 ulp，恰好等于刻度的输入被误判进档、该用例 v22 恒红而 v24 恒绿），必须改走 `1 / 10 ** -k`（IEEE 除法正确舍入，两引擎逐位一致）；**加相对容差只能掩盖不能消除**（实测 `1e-12` 仍漏 `5e-6` 一档）。此类边界的「能红」自检（第 203 条）**必须在出问题的运行时上执行** —— 本地版本与缺陷版本不同时，把实现改坏照样全绿、红检静默失效。
-
-239. **提问气泡内实体卡片边距对称与纯卡片等宽环带契约（强制）**：提问气泡内嵌套实体圆角卡片（调试数据卡 `WebDebugMagicCard` 与浏览器批注卡 `AnnotationSelectionCard`）时，末位卡片严禁硬编码 `mb-2` 导致下边缘多出 8px 视觉断层（气泡下边距虚增为 18px 破坏对称）；仅在卡片后确有正文或其他卡片时方可挂载 `mb-2` 留出呼吸间隔。气泡内容为纯实体卡片时，外层容器必须统一采用 `p-2.5`（10px）四向等宽环带，彻底消除普通文本气泡 `px-4 py-2.5` 导致的左右 16px vs 上下 10px 几何失衡，使卡片四周距气泡边缘绝对等距对称；`UserAttachments` 图片附件位于首项严禁挂载 `mt-1.5`，纯图片提问下边距归零保对称。
-
-240. **右侧快捷 Rail 展开按钮四向等距与分割线底边像素级齐平契约（强制）**：右侧快捷图标栏（Rail）外层容器定宽升阶为 `w-12`（$48\text{px}$）；顶部面板展开控制按钮（32px × 32px）必须置于独立 `h-12`（$48\text{px}$）槽位（`relative flex h-12 w-full shrink-0 items-center justify-center`），使其上、下、左、右四个方向的呼吸留白严格恒定为 $8\text{px}$（消除原 `py-2.5` 导致的 10/8/6/6 偏心失衡）；展开按钮下方的居中短分割线必须绝对定位锚定在底边缘（`absolute bottom-0 inset-x-0 mx-auto h-px w-5 bg-line`），占据垂直像素区间 $[47\text{px}, 48\text{px}]$，与左侧 RightDock Tab 栏 `h-12 border-b` 在同一像素行上 100% 绝对水平贯通对齐（0px 残差）；下方快捷功能列表由 `py-2` 开辟 $8\text{px}$ 呼吸间隙，实现全链路间隙韵律一致。
-
-241. **子代理内嵌卡片视图去悬浮回底 FAB 与任务卡耗时超 60 秒分秒格式化契约（强制）**：子代理卡片（`SubagentTranscript`）内嵌于主会话流（限高 260px）时，严禁渲染 `BackToBottom`（`↓`）悬浮圆钮（`showBackToBottom={false}`）——消除局部内嵌小视口与主对话视口在同一垂直中轴线上出现两个 36px 悬浮 FAB 的双胞胎视觉混淆，并杜绝悬浮圆钮遮挡卡内代码与正文；全屏沉浸大抽屉（`SubagentTranscriptSheet`）与赛马执行过程（`RaceLaneSheet`）保持开启（`showBackToBottom={true}`）；双端子代理任务卡（`MessageItem.tsx` 与 `TurnParts.tsx`）性能指标行耗时（`stats.totalDurationMs`）统一接入 `@shared/format` 的 `fmtDurationShort`（`< 60s` 保持精确秒数、`≥ 60s` 自动转为 `Nm Ns` 分秒呈现），严禁直接输出四位数大裸秒（如 `1560.3s`），消除长任务耗时歧义。
-
-242. **会话作用域模态弹窗离场快照锁定与开关精准过渡契约（强制）**：所有支持会话作用域过滤（如 `cronListSessionId`）的居中自适应高度模态弹窗（`ScheduledView` 等），在进入 `useOverlayTransition` 离场动画阶段（`stage === 'leaving'` 200ms）时，必须通过 `useRef` 快照锁存当前会话过滤 ID，严禁在关闭动画中途过滤失效突变为全局全量长列表（导致高度从中线向上下两端瞬间暴涨产生撕裂视觉假象）；关闭入口（`close` / `useEscClose`）统一即时清理外部 store 子状态，避免下次全局入口打开污染；已有缓存数据时打开弹窗严禁无脑重置 loading 骨架，保持列表平滑立即可见并在后台静默对账；行内开关（Toggle）类名严格限制为 `transition-colors`（背景）与 `transition-transform duration-150`（滑块位移），消除全局 `transition` 包含的所有属性在挂载和样式计算时的微位移抖动闪光。
-
-243. **引擎提问表单（elicitation）全形态分流与「取消 ≠ 作答」契约（强制）**：ACP/协议层的提问表单（`onElicitation`）**存在不止一条形态**，适配层严禁只按「单值表单」（`properties.value`）一条形态判形、判不出即 `cancel` —— 引擎把 `cancel` 读作**用户取消了提问**，会据此 `abort()` **整个在途回合**（omp 实证：`ask` 工具经 `unstable_createElicitation` 下发 `q0/q1…` 多问表单，旧实现判空即 cancel，**130 分钟长回合被引擎自杀**，且 `compat-audit` 记账静默）。必须：① **先判形再分流** —— `q<N>` 多问形态走逐问出卡（收齐后一次性 `accept` 完整对象），`value` 单值形态维持原语义；② **全形态覆盖** —— 单选 / 多选（数组）/ 自由文本（`__other` 伴随键）/ 多问逐题（标题带 `(n/N)`、第 2 题起可回上一题）/ 跳过，逐项 `description` 与多选 `default` 一并保真；③ **跳过的语义归引擎** —— 单问 + 单选留空时引擎按「用户取消」中止回合是其自身契约，适配器只如实回空、**绝不替用户编造选项**换「回合不死」；④ 提问卡必须进自由文本引擎名单（桌面 `PermissionSheet`）以防「只能点选项、不能打字」。新引擎接入提问通道时必须先枚举该引擎全部表单形态并补成对回归锚点（「旧形态仍出卡」+「新形态不再 abort」）。
-
-244. **命令卡展开区的引擎命令回显段必须剥除（强制）**：命令类工具结果若引擎自带命令行回显段（omp ACP 实证：`tool_execution_start` 的 `title` = `` `$ ${command}` ``、回显段随真实结果一起进 `content`），适配层必须在**入口**剥掉 —— 唯一真源 `@shared/shellCommand` 的 `stripEchoedCommand`，判据只认「与引擎原始命令**逐字节相等 + 后随换行**」的头部一段，**零启发式**（中段/尾部重复不剥、无换行边界不剥；CLI 回打自身命令行的场景按「宁可多显」容错，绝不误删）。命令原文台账只能认**首帧**登记（omp 末帧不带 `title`/`kind`，按帧内 `title` 判形生产永不命中）；已落盘的历史行一律走加载期收敛（`SessionManager.reconcilePersistedMessages`）就地剥除并随下次快照固化（幂等），严禁视图层改判（契约 210）。
-
-245. **模型正文的围栏修复与噪声过滤必须共用 `@shared/mdFence` 真源并逐站点接线（强制）**：模型产出的 markdown 围栏结构会在两种形态上写坏，两者都**必须**在渲染前经 `repairStrayFence` 救正，且各自判据只能来自 `@shared/mdFence`，严禁在渲染层另写启发式：① **漏写开栏**（紧贴上文 + 尾部有正文结构）；② **文首围栏的 info 不是语言标识**（合法开栏 info 只能是语言名 `tsx`/`bash`/空，判据 `LANG_TAG_RE`）—— 后者曾因 `openIdx <= 0` 硬护栏被直接放行，实测 12 个反引号粘着小标题致其后 2183 字正文整篇解析成单个 code 节点（**该护栏是「文首没有上一行可比」的合理判据缺失，不是冗余检查，修的是判据不是护栏**）。同理 `isFenceOnlyText`（含 1–2 字符纯刻度残片 `TICK_RUN_LINE_RE`，**刻意不放宽成前缀匹配**）与 `isEngineBookkeepingText`（omp 自动压缩的 `<analysis>/<summary>` 摘要器信封，判据不要求 `</summary>` 闭合 —— 真事故正是截断形态）两个噪声判据必须在**每一处消费模型正文的站点**接线，漏接即「引擎内部记账/裸刻度被当助手正文渲染」或「赛马角色产物交接把记账当方案读」。新增任何渲染模型正文的入口（对话流、计划文档、子代理转录、赛马产物、文件预览、双端复制回答、`transcript()` 交接、实时摘要回退）时必须同步接入，并补一条**渲染层**回归锚点（走真实组件路径断言正文归位为标题/段落，而非仅测纯函数）。
-246. **截断类通知的信封序与视图水合权威契约（强制）**：任何「让渲染层丢弃一段历史」的通知（如回退的 `session:messages-truncated`）**必须晚于所有已产出的引擎信封** —— 主进程合批窗口（16ms）里可能仍压着携带指向被截断消息 ops 的旧信封，通知抢跑后信封再按 id 把消息拼回视图（幽灵提问，用户点它即报「未找到该提问」），故广播前必须先 `flushBatchNow()` 同步冲刷在途合批；渲染层侧两条红线：**未水合的视图并非没有消息**（引擎事件照常进 `ui.messages`），截断通知严禁挂 `hydrated` 门禁；**水合合并以主进程消息库为唯一权威**（`mergeHydratedMessages`）—— 库中存在的 id 一律采用库副本，库里没有的只保留 `turnId === -1` 的渲染层本地消息（在途乐观气泡/本地错误卡），其余陈旧段丢弃，丢弃过条目补一次读取收口（不递归）；视图随后端不一致（如另一端口已回退）时必须在失败路径就地强制重水合自愈。
-247. **适配器的「回合活性」判据必须覆盖全部零协议帧在途形态（强制）**：任何以「墙钟静默」判定「引擎已消停」的兜底（如 claude 的 `armAgentSettleFallback` 15s 满窗强收 `turn_end`）**严禁只认「最后一帧到达时刻」一个维度** —— 前台工具长执行（`tool_use` 已发、`tool_result` 未回）与 LLM 请求在途（请求已发、响应未开始，即 TTFT 窗）都**零协议帧**，与「真消停」在事件流上完全同形，单维判据会把它们误判成消停并提前收尾（输入框假空闲、后续消息挂错 `turnId`、用量少计三症同源，2026-09-27 真机实证）。必须在静默判定前并列两条**正交**在途判据：① 在途工具账（`tool_use` 入账 / 其 `tool_result` 出账，出账**必须钉在一切早退分支之前且无条件**，否则 id 永久泄漏 → 守卫永久让位 → 回合收尾悬挂）；② 在途请求标志（请求开始帧置位、响应进度帧清零，**`system` 类帧一律不清** —— 错误重试退避帧若清零，退避静默照旧误收尾）。两条判据泄漏时的退化必须是「等引擎看门狗兜底」而非「悬挂」；新增任何带静默兜底的引擎适配器时同步枚举该引擎的全部零帧在途形态并补成对回归锚点。
-
-248. **跨端命名工作区位置组与手机端不提供工作区移除入口契约（强制）**：手机端会话列表的「按位置分组」必须把**命名工作区实体**作为一级位置组（`PositionGroupKind = 'workspace' | 'project' | 'chat'`），以 `workspaceId` 为准聚合、与项目组按活跃度同级混排 —— 工作区会话的 `cwd` 会随 active 目录切换，只按 cwd 分组会让同一工作区裂成多个「同名不同组」，且桌面自定义的工作区名在手机端永久不可见；分组键用 `ws:<id>` 命名空间（与路径键天然不撞），`workspaceId` 指向已删实体（孤儿）时回落 cwd 项目组（与桌面 `groupSessions` 的 `wsIds.has()` 判据同源，两端必须同一答案）。工作区目录清单必须**三源兜底**：实体 `folders`（新桌面权威）→ 会话 `workspaceRoots` 反推（旧桌面唯一来源）→ `cwd` 反推，严禁只认单一来源导致旧桌面下清单整块空白；「包含对话」必须取该工作区下**全部**会话（含置顶 —— 置顶成员被抽出到置顶组，只数渲染出的非置顶组会漏）。**工作区移除（`workspace.remove`）只保留在桌面侧栏**：手机端严禁提供任何移除入口（UI / store 动作 / RPC 全部下架，回归锚点钉住其不存在），因为该动作的真实语义仅是摘掉 `settings.workspaces` 里的命名分组实体（不删对话、不删文件），在手机上既易误触又难以说清；桌面 `SessionManager.workspaceRemove` 的「只摘实体、会话快照逐字段保留」语义必须继续由测试覆盖。`PublicSettingsPatch` 必须 `Omit<'workspaces'>` 防手机端 `settings.update` 回写整表覆盖实体真源；桌面所有改工作区的写入路径（create / rename / remove / sessionWorkspaceUpdate）必须 `broadcastSettings`，只写不推会让桌面改名在手机端永远看不到。
-
-249. **多根工作区操作菜单轻量化与外部打开职责分离契约（强制）**：桌面端侧栏多根工作区（Workspace）上下文操作菜单（`⋯`）恒定专注于工作区实体生命周期管理（重命名/归档全部/批量任务/从侧栏移除），严禁在主菜单底部平铺展开 N 个子项目目录列表（杜绝菜单高度暴涨至 500px+ 反客为主破坏单一职责）；多根工作区的外部程序打开能力由会话右侧栏 `<OpenInRail>` 专属宽幅浮层与工作区文件树（FileTree）按需承载，普通单项目（Project）保持原样平铺 3 个外部工具项，确保侧栏管理浮层轻量克制。
-
-250. **赛马终局性质与双端判据单一真源契约（强制）**：① 赛马的**终局性质**（`RaceOutcome`：`delivered` / `overridden` / `undelivered` / `aborted`）必须由 `finish()` 的调用方明确盖章持久化，**严禁**用 `delivered` 布尔 + 其他字段事后派生 —— 「用户主动中止」与「修复预算耗尽」的产物逐字段相同（`delivered:false` + 最近一次 FAIL 的 `audit` + `repairRound === max`），且 `cancel()` 可在最后一轮修复/审计进行中被调用（分钟级真实窗口），靠既有字段无论怎么派生都会把「中止」误判成「待处理」。② 双端（桌面 `RaceGroup` / 手机 `RemoteRaceGroup`）判断「是否需要人工处理 / 是否已终结」**一律调用 `@shared/race.raceOutcome()` 与 `raceTerminalNeedsAttention()`**，严禁各自手写 `stage !== 'done'` / `delivered === false` 之类的谓词 —— 两端各写一份必然分裂（实证：桌面 pill 静默而手机提示「需要处理」，同一事实相反结论）。`raceOutcome()` 必须保留「旧数据回落派生」分支（旧 races.json 长期存在，且跨版本中继的投影里就是没有 `outcome`），新增任何终局写入点（如 `loadPersisted` 的「宿主已删 → 收敛 done」）必须同批补盖 `outcome`。③ `done` 是**不变量**而非入口约定：`setStage` 必须硬拒绝 `done → 工作阶段` 的回退（入口门卫挡不住已经在跑的链），且 `cancel()` 必须唤醒在途回合（`pendingTurns` 以 superseded 静默退场）+ bump `gen`，否则在途链收尾时会把已 done 的赛马推回工作阶段、极端路径下被审计通过分支自行为「已交付」；将来支持「未交付后重开」走显式 `reopen()`，不得放开这道闸。④ 人工放行的门卫必须按终局性质判（`undefined` 进行中回环窗口 或 `undelivered` 可放行，`aborted` 一律拒绝），**编排器 `RaceOrchestrator.overrideAudit` 与远端镜像 `rpcHandler.raceOverrideAudit` 必须同批同口径**，否则「桌面能放行、手机报 `race_invalid_state`」。⑤ 需要人工介入的失败态若要让**双端**都能看到入口，必须落 `g.error` 而非只 emit 瞬态事件 —— 手机端错误横幅与「调整选手 / 重试当前阶段」按钮全部由投影字段 `g.error` 驱动，只发事件会让移动端停在永远转圈的进行中态且无任何入口。
-251. **回合起跑开账与在途快照的「本回合」语义契约（强制）**：任何**会发 `turn.started`** 的回合入口（含引擎自发/后台接续回合）都**必须开账**（`TurnUsageAccumulator.reset()`）—— `finish()` 只清挂起池、**从不清 `acc`**，不开账则 `snapshotInFlightUsage()` 会把**上一个已结算回合**的账当成「本回合在途量」交出去；而 `turn.ended` 不带 usage 的收尾（error / background）走快照兜底入 `usage-checkpoint-ledger`，且**按 `turn:<turnId>` 键 merge**，turnId 递增故键永不复用 → 每来一次不开账的回合就多一行同一份账的副本（2026-09-28 实测：omp 后台自发回合漏 `reset` 致单会话 66 行 / 22.2 亿 token 虚增，占当日全局统计 59%，用户可见「22.43 亿上行」）。**在途快照的语义边界**：快照只许含**本回合窗口内真实新采到**的量，严禁复用跨回合残留（claude 的 `lastUsage`、omp 的 `acc` 残留同属此类；无真实账源时快照必须为 `null`，宁可少计不可多计 —— 契约 213）。**存量幻影行的读侧排除**（`usage/phantomCheckpointRows`）：判据 = `turnId` 无权威来源 + 五元组 `(input, output, cached, calls, contextUsed)` 逐字段等于**更早**的权威行；权威来源集**必须含回退 / 删除台账**（否则 undo/删除后证据沉降会让幻影死灰复燃），且**只排除、绝不改写任何行的任何字段** —— 改写会让副本与活行的内容指纹（`usageRowFpVariants`）失配、对账认不出而**新增双计**（2026-09-25 踩过）。
-252. **静态托管的 hash 产物回落契约（强制）**：任何托管移动端 PWA 构建产物的静态服务（VPS 的 Caddy 模板 `install.sh` / `deploy-standalone.sh`、局域网中继 `resources/relay-server/relay.js` 的 `serveStatic`）**严禁对缺失的带扩展名产物回落 `index.html`** —— 回落会把入口 HTML 以 `text/html` 顶替 JS/CSS 的位置：ES module 被 MIME 校验直接拦下（`Failed to load module script`）**应用根本不启动**，且该响应被打上 `immutable` 后浏览器缓存一年、**产物补齐也无法自愈**（2026-09-26 用户报障「PWA 打开就闪退、网页端可以」的根因：发版窗口期旧 hash 已删、新 hash 未落盘，手机端恰好冷启动命中）。**只有无扩展名的路径才回落入口页**（SPA 虚拟路由），缺失产物一律 `404` + `Cache-Control: no-store`（404 也绝不可缓存，否则发版窗口落下的 404 会被存住顶替后续补齐的产物）。Caddy 侧两条指令序红线：`/assets/*` 的 `try_files {path} =404` 块必须与 SPA 回落 `handle` **同级并列**（`try_files` 在 Caddy 指令序中先于 `handle`，嵌套会让外层回落先命中而 `=404` 永不生效），`handle_errors` 必须置于**站点级**（不允许嵌套在 `handle` 内）。静态托管行为（回落规则 + 缓存头）的模板改动**必须同步进 `deploy-all.mjs` 的自动对账部署**（否则模板改了线上不部署，修复永远不生效），且双端部署脚本收尾必须核验「入口 HTML 引用的 hash 产物可取且 MIME 为 JS/CSS」。
-253. **自动任务启停开关语义收敛为自动调度与纯手动任务无计划隐藏契约（强制）**：自动任务（Cron）的 `enabled` 启停开关底层仅由 `tick()` 消费，语义恒为「到点自动调度」（决定按计划触发是否生效），「立即运行」（`runNow`）走独立执行路径且始终允许手动运行（绑定会话全归档除外）；对无 cron 计划且无 onceAt 绝对时刻的纯手动任务（`cronTaskHasNoSchedule(task)` 为单一真源），主进程 tick 永不命中，启停开关无任何实际控制对象，双端 UI 必须**隐藏开关**改以静态 `CalendarOff` 图标占位并常驻说明「无触发计划：仅『立即运行』手动触发，没有可启停的自动调度」，卡片严禁因 `enabled: false` 误灰化；有计划任务开关文案必须正名为「自动调度（关闭仍可手动立即运行 / 开启到点自动触发）」；对话内去向行条（`CronRail`）与手机卡片对无计划任务严禁误标「已停用」，统一呈现「手动」。
-254. **内容型悬浮浮层可交互接管与视口自适应内部滚动契约（强制）**：全应用通用悬浮提示（`Tip.tsx`）默认保持只读 `pointer-events: none`，严禁干扰底层点击；当浮层承载长列表、目录结构等可交互或可滚动内容时（如工作区多目录悬浮面板 `WorkspaceFoldersTip`），必须显式开启 `interactive: true`：① 展开态接管指针（`pointerEvents: leaving ? 'none' : 'auto'`，离场动画期间放行防阻断操作）；② 指针离开触发元素移向浮层时挂载 180ms 穿越宽限（`PANEL_GRACE`），移入浮层（`panelHoveredRef`）撤销收起保持展开，离开浮层方执行真正收起；③ 浮层内部滚轮滚动（`tip.contains(e.target)`）严禁误判为页面滚动而收起或重锚，外部页面滚动保持重锚；④ 浮层必须经 `calcPosition` 主轴二次视口夹紧防止超高探出视口外，并经 `--tip-avail-h` CSS 变量下发可用空间，内部滚动区必须采用 `maxHeight: min(设计上限, calc(var(--tip-avail-h) - 留白))` 开启自适应静默滚动（`overflow-y-auto overscroll-contain scroll-quiet`），杜绝内容超限被视口截断且滚不到。
-255. **移动端赛马审计问题行内 Markdown 渲染与产物抽屉顶栏间距契约（强制）**：审计问题条目从审计正文列表项提取，常包含行内代码/加粗等 markdown 片段，界面呈现时严禁纯文本直出（导致用户看到裸反引号/星号，与「查看报告」抽屉渲染不一致）；必须通过行内 markdown 渲染组件（`MdBody.tsx` 的 `MdInline`）渲染，且必须通过 `.md-inline`（`font-size/line-height/color: inherit`）将整段正文排版（14.5px / 1.78 / 全量颜色）让位给调用方父级（11.5px / ink-soft），复用 `.md-body` 内部 `code` 胶囊与链接等子元素样式，列表项目符号（·）解耦为独立 `shrink-0` 槽位防折行缩进错位；产物全屏抽屉（`RaceArtifactSheet.tsx` 等模态抽屉）内部滚动容器必须提供顶部内边距（`pt-3`），严禁因 `.md-body > :first-child { margin-top: 0 !important }` 清零首元素（如 `<h2>` 标题）的外边距而导致标题紧贴顶栏分隔线。
-
-256. **输入框上方行条（TopRails）内部次级说明与正文列垂直基准对齐契约（强制）**：TopRails 各类展开行条（如 `QueuePanel` 队列提示条、`ShadowGitRail` 判拒说明、`CronRail` 任务项）内部的次级说明、状态反馈或提示文本，左缘必须与所属列表项正文列（或标题首字）保持严格同列垂直贯通，严禁仅继承外层容器内边距（如裸 `px-3`）导致文字顶到行首图标列向左探出越界；如 `QueuePanel` 引导提示条必须挂载 `pl-[19px]`（行首手柄 $13\text{px}$ + 间距 $6\text{px} = 19\text{px}$）实现与上方正文列左起 $31\text{px}$ 绝对对齐。
-
-257. **移动端赛马卡型号名自适应收缩与多余省略号根除契约（强制）**：移动端赛马卡（`RacePage.tsx` 的 racerRoles 与 executionRoles 角色卡首行）型号名严禁使用硬编码宽度上限（如 `max-w-[120px]` 导致右侧仍有大面积空闲时发生假截断与伪省略号）；必须采用 `min-w-0 truncate` 弹性收缩架构，自然展示完整型号名，仅在整行空间真正耗尽时才触发收缩截断；同排角色名（`shrink-0`）、状态文字（`ml-auto shrink-0 whitespace-nowrap`）及徽标必须一律声明 `shrink-0`，确保在极端窄屏或多按钮拥挤状态下，收缩压力 100% 由型号名独占吸收，状态与角色文字严禁被压折行。
-
-258. **桌面萌宠报错态高频抽搐消除与有界报警震颤及持续动效地板契约（强制）**：桌面萌宠（`resources/slotbot/pet.html`）处于报错（`mood-error` / `status-error`）状态时属于由会话异常挂起驱动的持续态，机身（`#body`）严禁挂载无休止的高频循环抖动动效（全页所有持续性 `infinite` 动效周期必须满足安全地板 $\ge 0.8\text{s}$）；报错震颤仅允许作为入态时的一次性有界报警（`error-alarm`，$\le 1.0\text{s}$ 阻尼衰减后播完即停，JS 摘类时限必须与 CSS 动画时长严格成对）；持续性的报错异常信号必须交由面屏 LED 红叉眼、轻烟雾（`#smoke-puff`）、头顶气泡红徽章与低幅慢摇（`pet-error-sway`，2.4s 窗内横向穿越 $\le 4$ 次）共同承担；报警规则必须声明在持续态规则之后依靠源序生效，`setMood()` 必须包含同值短路守卫防止持续信号反复重播震颤。
-
-259. **弹出菜单内边距与同心圆角匹配契约（强制）**：全应用下拉浮层与弹出菜单（如 `DotMenu` / `OpenInRail` 等）容器必须包含内边距（如 `p-1.5`），严禁横向 `px-0` 导致子项 hover 高亮底色通栏贴边削平外框圆角；内部所有菜单项、按钮与卡片必须严格遵循几何同心公式 $R_{\text{inner}} = R_{\text{outer}} - \text{padding}$（外框 `rounded-[18px]` 必配内层 `rounded-xl` 12px），保持平滑均匀的呼吸留白与完美同心圆角；内嵌外部程序打开等横向操作栏时，宽度上限适度放宽（`max-w-72` 288px+），防止项目名过早被截断；多目录外部打开以项目为主体单行呈现，右侧聚合高辨识度官方品牌彩色图标（VS Code 蓝领结、文件资源管理器黄蓝文件夹、Git Bash 四色菱形（Git for Windows 官方图标：红顶/蓝左/绿右/黄底 + 白色分支镂空；通用 Git 红色标并非 Git Bash 图标），彻底移除冻结的 Antigravity 打开入口与冗余 Active 标；外部打开的目标清单与品牌图标必须收敛到单一真源模块（`src/renderer/src/components/openTargetIcons.tsx` 的 `OPEN_TARGETS` / 图标组件 / `needsDetect`），rail 侧栏菜单与文件预览菜单共用同一份，**严禁两处各写一份**（入口集合与图标必然漂移）；第四项「终端」走主进程 `openIn('wt')`（`wt -d <dir>`，命令缺失回退经典 PowerShell），`explorer` 与 `wt` 属系统自带不做安装探测恒显。
-
-260. **目录型引擎模型展示名跨端投影与移动端同构契约（强制）**：桌面端模型选择器（`Composer` / `modelDisplayLabel`）直读本地模型目录（`OmpCatalog`/`OpencodeCatalog`/`DshCatalog`/`CodexCatalog`）的 `displayName`；移动端不持有目录，必须由主进程（`RemoteService.buildRuntimeView`）通过 `models.labels` 同源下发（值域恒为当前会话可见集合，控帧体积）；手机端 `modelDisplayLabel` 优先消费 `labels[id]`，缺条目才回落原始 slug / 去 provider 前缀，严禁无目录数据时将裸技术 ID 暴露为展示名，确保两端改 `models.yml` 等本地配置后模型名同步展示。
-
-261. **赛马发令角色卡主行核心维度同构与引擎特有模式附属行契约（强制）**：桌面端（`RaceSetup`）与移动端（`RaceFireSheet`）赛马角色配置卡片主行必须保持全引擎 100% 绝对同构的核心 4 维度排布（`[角色名] + [引擎] + [模型] + [思考深度]`），严禁因某个引擎存在特有配置项（如 DSH 独有的 `agentPreset` 模式）借用或剥夺思考深度等模型核心维度槽位；DSH 模式选择仅对执行者（`Builder`）开放，双端必须统一下沉为卡片独立附属行呈现（桌面端另起一行、移动端以轻柔微细线 `border-t border-line/40` 下挂附翼，左侧金色 `EngineIcon` 鲸鱼微标与模式标签，右侧直接内嵌 `Segmented size="sm"` 紧凑分段滑动胶囊原地直接点选，彻底消除二级弹窗与下钻），且在切换为非 DSH 引擎时附属行即刻收起、切回 DSH 重新恢复，发令提交时 `effort` 与 `agentPreset` 两项必须同时保真上送。
-
-262. **移动端工作区与项目分组折叠态天体星轨与去展开横条及名片化设置契约（强制）**：
-   - **折叠态在跑天体星轨（PlanetOrbit）**：移动端首页折叠态下只要组内存在正在执行的会话（running / 投递在途 dispatching / 赛马进行中），左侧图标必须挂载微缩 `PlanetOrbit` 天体引力星轨动效（半径 10.5px 虚线圈 + 3 颗错峰脉冲四角星芒顺时针公转）并将图标点亮金色 `var(--accent)`，状态与右侧会话总数物理隔离彻底根除数字歧义；空闲态（无论折叠还是展开）左侧图标均保持中性软墨色（`var(--ink-soft)`），绝不常驻高亮反客为主抢夺正文视线；任务完成自动退场。
-   - **多目录微标收敛（×N）**：工作区多目录数严禁在展开态下以带底色的独立卡片大横条（Box-in-Box）插入会话流；必须对齐桌面端收敛为工作区组名右侧紧随呈现的极淡中性微标（`×N`，10.5px `var(--ink-faint)`）；展开后直接呈现会话卡片流。
-   - **工作区设置沉浸名片化（去对话复读）**：工作区设置弹层严禁重复平铺外面已可见的「包含对话」列表（冗余复读）；严禁在弹窗底部孤立悬挂单行重命名文字；必须采用沉浸名片风格（标题栏一体化集成极简弱化中性微胶囊 `[ ✏️ 重命名 ]`，目录列表采用 Inset Grouped 一体化大圆角 `divide-y` 细线卡片，说明文字外移为轻巧注脚）。
-
-263. **引擎进度语义按引擎实际能力选取契约（强制）**：Goal 进度面（桌面 `GoalBar` / 手机 `GoalStatusPill`）的进度口径必须按引擎**实际提供**的能力选取，严禁以恒零计量冒充进度 —— dsh 不给 token 计量与时长（`GoalSnapshot` 无 `tokensUsed`/`timeUsedSeconds`）却给续跑轮次（`roundsStarted`/`maxGoalRounds`），故 dsh 走轮次口径，codex / kimi 等维持 tokens / 预算口径，tip 与主行同步切换；新引擎接入 Goal 时必须同时规划「有无 goal + 相位」与「进度语义」两件事，二者缺一即为只有目标名、没有进度的空条。
-   - **轮次显示必须用「第 N 轮」而非 `N/M`**：dsh 的 `roundsStarted` 是「**已起**的续跑轮数」且**首个人类回合不计入** —— 故 goal 刚建、首轮还在跑时它恒为 0，`N/M` 会被读成「M 是已知总数（还剩 M−N 轮）」，而 `maxGoalRounds` 实为**上限（cap）且可由模型经 `create_goal` 的 `max_goal_rounds` 参数自定**（非系统默认 256，也非任务总数）。主行只显「第 N 轮」，上限一律降级到 tip（桌面）/ 轻色随行（手机，无 hover）。
-   - **续跑轮次的取数铁律**：dsh 的 `roundsStarted` **只在 `goal/change` 事件里出现，而该事件只在 mutation 时提交**（create/edit/pause/resume/complete/block/clear）—— 续跑轮**不产生** `goal/change`，实时轮次**只能**从 `user/message` 的 `source.round` 取（`source.kind === 'goal'` 时）。仅读 `goal/change` 会让计数整轮停在 0 且不报错；且 `roundsStarted` 在**事件 data 顶层**而非 `goal` 里（`goal` 里只有 `maxGoalRounds`），取错层级同样静默失效。
-   - **计时一律要有绝对锚点，禁用纯相对基线**：引擎若不提供已耗时（dsh 的 `timeUsedSeconds` 恒 0）且无实时时间戳（`updatedAt` 只在 mutation 刷新），渲染层的墙钟外推基线**不得只存相对量**（`{src, at}`）——组件重挂载（手机重进会话 / 桌面切回 / 重载）时台账条目已回收，会从 0 重新计时。必须优先用引擎给的**绝对时刻**（dsh 的 `goal/change.createdAt` → `GoalInfo.createdAtMs`）算，与挂载次数无关；确实无绝对锚点的引擎才退回外推。且台账的「新 goal」判定须**同时比对 objective 与绝对时刻** —— 同名 objective 被删后重建是另一个 goal，只比 objective 会沿用旧台账并被单调保护顶成旧值。
-   - **计时还须暂停感知，禁用 `now − createdAt` 裸式**：`now − createdAt` 会把**暂停期间**也算成耗时（跑 3 分 → 暂停 1 小时 → 继续 = 1:03:00，实际 3 分）。用引擎给的「最近一次 mutation 时刻」（dsh 的 `goal/change.updatedAt` → `GoalInfo.updatedAtMs`，暂停期不产生 mutation）作边界：**进暂停**把刚结束的活跃段并入累计、端点冻结；**继续**只把区间起点前移到 resume 时刻；**暂停中**读数冻结在累计值；显示读数单调不回跳。首帧即暂停（含重进会话）以 `updatedAt − createdAt` 作冻结基线。算法**必须共用一份**（`src/shared/goalDuration.ts` 的 `advanceGoalClock`，mobile 经 `@shared/*` 复用，严禁两端各抄）。若引擎未提供累计活跃时长，跨「已发生暂停」的进程重载只能退回含暂停的偏大值 —— 该降级**可以偏大，但绝不可清零或回跳**。
-   - **同一事实不得两处各算一次**：goal 的「用时」在**显示（两端 GoalBar/Pill）**与**完成公告（主进程 announceGoalDone）**两处出现，必须走**同一份**算法、同一优先级、**同一口径（只算活跃，暂停/中断不计入）**。引擎自报字段恒 0 而别处已能算出真值时，直取该字段会让公告写「0 秒」，与显示互相矛盾 —— 这类「同一事实的第二个出口」是本库静默失真的高发点。
-   - **要排除暂停就必须全程维护计时台账**：暂停额只在「吃到 pause/resume 帧」时才可累积，故公告侧**不得等到 complete 才起表**（那会退化成 `now − createdAt`、把此前所有暂停算进去 —— 实测「跑 2s → 暂停 8s → 完成」会报 10 秒而非 2 秒）。维护方（主进程 `SessionManager.goalClocks` / 两端组件台账）须在**每帧** goal 更新时推进，并在 goal 清空与会话关闭时删除。台账读数优先于引擎自报值，引擎自报值优先于 0。
-   - **跨进程恢复必须用服务端投影，不得只靠事件回放**：`session/follow` 首帧快照的 `records` 是服务端按页裁剪的**尾部窗口**，会话早期事件（如 goal 的 `create`）会滚出窗口 —— 长跑任务重启后只回放 `records` 会**恢复不出状态**（实测数小时的 goal 重启即丢）。凡需要跨重启恢复的引擎状态，必须优先读 `projections.values.<key>`（服务端按自身状态维护、含落盘 projcache、不依赖窗口）；`records` 回放只作**缺该投影时**的退路。注意区分投影的两种「无」：显式 `null` = 服务端确认当前无该状态（应清空），**缺键** = 未提供该投影（才回退回放）。
-   - **⏳ 受上游字段缺失所限的降级必须挂账，并在引擎升级时逐条复核**：凡「实现已按现有引擎能力定稿、但上游补个字段就能更精确」的降级，**不得只在代码注释里留一句** —— 必须写进该引擎的模块文档（`docs/features/04-features/04-XX-<engine>.md`）的「⏳ 升级时必查清单」小节，逐条给出**现状 / 残留降级（含精确反例）/ 底线保证 / 升级后怎么做（含改哪几个文件、摘账时要同步删掉哪些失效描述）**，并在 `index.md` 留一条指向它的挂账条目。dsh 现有挂账第 1 条 = goal 缺「累计活跃时长」，导致「暂停 + 恢复都在重启之前」时耗时偏大（详见该清单）。
-   - **能力矩阵的 `unsupported` 理由必须**核实**，不得凭「协议没有」的印象下笔**：声明 unsupported 会让双端隐藏入口、自动机制静默跳过该引擎（如自动压缩跳过 dsh → 上下文无上限增长 → 最终请求硬失败），故理由写错不是文案问题、是**功能缺失**（本库称假豁免）。**核验口径 = 去引擎源码/preset 配置里找那个能力到底挂没挂**（例：dsh 的 `/compact` 在 `packages/bundle/web-app/presets/{standard,ptc,cordis}.patch.yml` 挂载 `command-compact`，`minimal` 不挂）；**preset 级差异不得作为引擎级 `unsupported` 的理由** —— 曲线做法是声明 native + 命令未注册时显性降级文案（见 `DshAdapter.compact` / `runSlashCommand` 的 `notFound`）。注意现有门禁（`UNSUPPORTED_WITH_IMPL`）只能抓「声明与实现矛盾」，**抓不到「理由失实」**（实现确实不存在时两者一致），故这条只能靠人核。
-   - **快照/合并的两条守卫**：① 适配器首订（`lastSeq = -1`）跳过历史回放时**必须放行 goal 事件**（幂等快照 + 轮次信号），否则重启 / 重唤醒后 GoalBar 不出现、轮次停更，且 `goalStatus` 无条目致**按「停止」不再连带暂停 armed 的 goal**；② 渲染层把 `goal.update` 与在屏快照合并时必须**同目标才合并**（objective 变了即另一个 goal），严禁让新目标继承旧 goal 的 `roundsStarted`/`tokenBudget`。
-
-264. **恢复会话免跑回合即显上下文用量契约（强制）**：进入既有会话（应用重启 / 闲置回收后重唤醒 / 选中预热）后、首个回合结束前，上下文环（ContextRing）与手机端占用卡就必须有读数 —— 各引擎适配器 resume 成功后必须主动补拉一帧真实 `usage.update`（claude 发 `get_context_usage` 控制请求；codex 收 app-server 的 resume 重放 `thread/tokenUsage/updated`（≥0.122 自带，include_turns 默认开即触发，适配器零改动但**严禁给 handler 加「无在途回合丢帧」类守卫**）；omp 读会话 JSONL 尾部 assistant 用量锚点（`omp/resumeUsage.ts`）；opencode HTTP 补拉 `session/:id/message` 按原生 TUI 公式（跳过 compaction 摘要消息防假满窗）；dsh 消费 follow 首帧快照的 `contextPressure`；kimi `refreshStatus` 既有），全新会话不补、一切失败静默降级不阻塞 resume。兜底链：`SessionManager.seedUsageOnStart`（启动完成且无在册快照时）与渲染层 `hydrateSession`、远端 `buildRuntimeView` 回落共用 `@shared/usageSeed` 的 `usageSeedFromMessages` 单一实现（消息库最后一条带 `contextUsed` 的 turn_end + 已落盘窗口，严禁各端再写第二份尾扫）；种子帧是陈旧读数必须标 `origin: 'resume-seed'`（渲染层满窗降切判定只放行无 origin 的帧），引擎补拉的新鲜帧不标 origin、后到自然覆盖种子。
-
-265. **移动端新建对话引擎衍生模式一体化附翼收纳契约（强制）**：移动端新建对话抽屉（`HomePage.tsx`）中，特定引擎特有的子模式/预设选择器（如 DeepSeek Harness 的 `agentPreset`）严禁作为独立平铺卡片（Box-in-Box）悬空散落在引擎选择器下方破坏格式塔归属与主从层级；必须全量并入 `EnginePicker` 复合卡片（`rounded-2xl bg-bg-panel/75 overflow-hidden`）的下部附翼（Sub-rail），通过半透明微细线（`border-t border-[color-mix(in_srgb,var(--line)_40%,transparent)]`）与上半区引擎网格一体化连接；左侧必须显式标注引擎微标与「模式」（`t('agentPreset')`）标签消除语义缺失，右侧模式选项降阶为 `Segmented size="sm"` 紧凑胶囊（建立清晰的主次视觉层级，严禁双 `size="md"` 平级争夺视觉重心）；折叠与展开统一由 `CollapsibleGroup` 承载，并通过 `lastPresetsRef` 锁存历史预设，保证切离引擎的 240ms 折叠离场期平滑收拢不闪白。
-
-266. **子代理任务卡展开内容区底部留白（移动端 `pb-2.5` / 桌面端 `py-2`）契约（强制）**：子代理卡（`TaskCard`）展开内容区在任何内容分支下底端必须严格保证拥有规范的底部内边距（移动端 `pb-2.5` 10px，桌面端 `py-2` 8px）；无结果摘要段时过程区容器必须自动补齐底衬留白，严禁滚动视口直切卡片底边框；单行状态提示语必须声明完整上下内边距，严禁仅设 `pt-2` 遗漏底部 padding。
-
-267. **内置浏览器窗口几何与缩放口径契约（强制）**：弹出窗落位（`resolvePopupBounds`）必须同时保证「顶部 36px 页签条可抓」与「尺寸落进工作区」——记忆矩形放得下时原样复用（尊重用户摆放），放不下时按 `POPUP_FIT_RATIO = 0.85` **等比**缩回（严禁塞满工作区，那在无原生标题栏下等同全屏），从未弹出过同样收一圈；同屏多开必须传 `avoid`（既存弹出窗矩形）级联错开，`popupBounds` 是全局单值不得让第二个窗 1:1 盖住第一个。弹出窗 OS 层标题（任务栏 / Alt+Tab）必须经 `popupTitle` 单一实现拼装且**对话标题恒在首位**（页面标题作后缀、无标题退化主机名），并拦下 `page-titled-updated` 防 `popup.html` 静态 title 覆盖，严禁多窗同名。**渲染层 `getBoundingClientRect()` 是 CSS px、Electron 几何 API 收 DIP，仅在 zoom=1 相等** —— 凡跨该边界一律走 `cssPxToDip` / `cssPxToDipLength`（`windowPlacement.ts` 纯函数单点真源），严禁原样透传或就地各写一份换算；dock 布局必须另存原始 CSS 矩形（`dockCssRect`）供缩放后重算（存 DIP 再反解会丢旧 zoom）。缩放变化**不发任何事件**（`zoom-changed` / `resize` 均不触发），故重算只能由写入方主动通知：统一挂在 `windowState.setZoomFactor` 落地回调 `zoomAppliedHook`（覆盖设置页 IPC、`settings.set` 补丁、Ctrl +/-/0 快捷键三条路径，新增写入路径不得绕过），回调抛错必须被吞掉（缩放是主功能、重算附属）。
-
-268. **dsh 模式（agent preset）入口收口与会话内可见性契约（强制）**：模式是**会话身份**（引擎跑过首回合即 `agent-preset/locked`，本程序无任何事后切换入口），故**凡能建 dsh 会话的入口都必须能选模式**（设置页默认值 / 新建落地页 / 会话内切引擎下拉 / 侧栏各分组「+」快捷创建），漏一处即把该入口建出的会话静默钉死在设置默认值上。侧栏快捷创建口径：**一级行点它 = 默认模式一步直达**（请求**不带** `agentPreset`，由主进程回退链 `settings.engineDefaults.dsh.agentPreset → dsh 侧 roster 默认` 决定，**严禁前端写死默认值**）+ **悬浮 120ms 浮出模式子菜单**（离开留 200ms 宽限防指针跨间隙误收；菜单一关浮层同帧消失，严禁浮层留在屏上仍可点着建会话），子菜单「默认」徽标必须标在**实际会生效的那一项**上（设置值失效/不在清单时标 roster `isDefault`，与主进程 `agent-preset/not-found` 降级重建的实际结果一致，**严禁跟着失效配置撒谎**）。同时**会话内必须常驻显示当前模式**：桌面 `ChatView` 头部 `DshModeChip`（只读、不挂点击，`Tip` 说明「创建时确定，之后不可更改」）与移动端 `SessionPage` 头部徽标；**移动端无 hover，模式名必须外显成文字**（严禁只进 `aria-label`）；两端一律读 `SessionMeta.agentPreset`（含适配器回写的**实跑值**，不得显示请求值），非 dsh 或 preset 未回填一律不渲染，**严禁拿设置默认值冒充**；清单缺席时先显示 preset id、后台补拉到达后升级为友好名（不阻塞渲染）。
-
-269. **左滑手势拖拽反馈与状态同源契约（强制）**：全应用左滑两段式手势（会话卡归档 / 工作区组头设置 / 归档页还原删除 / 行条隐藏）必须遵守三条同源铁律 —— ① **拖拽期必须逐帧给可见反馈**：露出层透明度由 `paint()` 按位移进度驱动（`p * 0.96`），严禁只由「松手后」的 `swipeOpen` 置 0/1（那会让手指拖动全程恒为 `opacity: 0`，用户「拖到一半什么都看不见」，没够到阈值就完全无感）；② **互斥/自愈判据必须以 track 真实位移为准**（读 `getComputedStyle` 的 `translateX`，`DOMMatrixReadOnly` 缺失时退回 `matrix(...)`/`translateX(...)` 文本解析），**严禁用 `gesture.locked` 之类不复位的瞬态标志**——它残留会让被抢走 `activeSwipeId` 或被列表滚动清位的行**永远停在展开位移上而露出层不可见不可点**（界面「歪着却什么都没有、还点不动」）；唯一不弹回的窗口是「手指正按在本行横向拖动」（独立 `draggingRef`），此时弹回等于把行从手指下抽走；③ **状态与 DOM 必须同时回写**：手势基准恒取 track 真实位移（严禁「`swipeOpen` 为真就当已展开」的推断），「停在展开态」分支必须补 `onSwipeOpenChange(true)`（「原本已展开」不等于「状态仍为真」），且长按与横滑是**互斥意图** —— 位移越过死区即取消长按计时器，长按已触发时收尾必须把位移显式归零。
-
-270. **文本截断与行高下伸部（Descender）安全契约（强制）**：任何包含文本截断（`truncate` / `overflow: hidden`）的元素或其内联子容器，行高严禁设置为 `leading-none`（`line-height: 1`）——西文字符的下伸部（descender：`g, j, p, q, y` 等）天然伸出基线下方，`leading-none` 将行盒高度极端压缩至等于 font-size，叠加 `truncate` 带来的 `overflow: hidden` 会建立贴底裁剪矩形（clip rect），将所有带下伸部的字母尾巴生硬切断（如 `glm-5.3` 的 `g`、`deepseek` 的 `p`）；中文字符无 descender，纯中文环境容易产生无害假象，到真实英文与模型名时必然暴雷；凡使用 `truncate` 处，行高必须保持安全行距（$\ge 1.2$，如 `leading-[1.2]` / `leading-tight` / 继承自然行高），垂直居中一律交由外层 flex `items-center` 负责，严禁用 `leading-none` 调整垂直居中；全工程已通过 `scripts/ui-guard.mjs` 的 U4 规则（`typecheck:web` 挂钩）在静态 AST 层面硬性守卫，违规直接阻断编译。
-271. **赛马审计阶段实时进展可见性契约（强制）**：审计（`auditing`）是本流程里**唯一完全依赖会话上下文、提示词不自包含**的长回合（常跑数分钟），故审计现场**严禁只渲染静态占位**（一行「审计中…」转圈 / BrandHero 等待图）—— 那等于让用户干等且无从判断是否卡死。数据早已齐备（`race.sessions.auditor` 有会话、`roleViews.auditor.activity` 有「正在输出的一行」，与执行者同源），只是界面没接。口径：桌面 `RaceView.AuditCard` 在 `stage === 'auditing'` 时正文区必须复用**执行者那条已验证的 `RaceLane` 实时流管线**（自带 hydrate/pinHistory/贴底/审批直通卡），严禁另写一套；`fill` 只在**外壳有确定高度**时给（`layout === 'full'`，外壳 `flex-1`），live 的 `dock` 外壳是 `max-h-[50%] shrink`（高度由内容撑），此时 `fill` 的 `min-h-0 flex-1` 会塌成 0 高。**但泳道必须只在 auditor 会话已存在时渲染**：`setStage('auditing')` 与 `ensureRole` spawn 之间有真实窗口（中间还夹 `changesDigest` 的影子快照扫描，可能数秒），此窗口 `sessionId` 为 undefined，而 `RaceLane` 的 busy 判据要求 `!!sessionId` → 会落进「已停止」分支**谎报已停止**；无会话时退回如实的静态等待态（`raceAuditingBody`）。手机端 `RaceAuditCard` 审计中必须展示**可点的实时活动行**（同 `roleViews.auditor.activity` 单一真源，点击经 `onOpenLane('auditor')` 打开 `RaceLaneSheet`）—— 手机无桌面那种并排宽视口，内嵌整条流会把页面撑得过长，故用「摘要行 + 点开全屏」这一手机惯用形态表达同一件事；**现场分支的门只能看 `stage === 'auditing'`，严禁带 `!audit`** —— 重审窗口（修复后 stage 回到 auditing，而 `race.audit` 仍是打回本轮的那份旧 FAIL，每次修复后都有、分钟级）带上 `!audit` 会落进 audit 分支，把旧 FAIL 摘要顶到现场、且与「新一轮审出 FAIL」在视觉上不可区分；旧报告仍可经头部「查看报告」按钮直达。桌面同理：`AuditCard` 的现场分支必须带 `!review`（回看恒有 `audit`，两个回看调用点都传），否则「重审进行中打开回环」会渲染新一轮实时泳道而非被回看的 trigger 报告，且 `running={!review}=false` 让头部谎报「已冲线 🏁」；配套 `zoomable` 必须带 `review ||`（回看时正文恒走 audit 分支，不加该项会让该窗口的 ⤢ 无理由消失）。两端改动必须同批（契约 24 / 250 的跨端口径纪律），且必须补**渲染层**回归锚点断言「实时输出真的可见 + 静态占位文案彻底消失 + 无会话时不谎报已停止 + 重审窗口不被旧 FAIL 顶掉」——只测纯函数会漏掉「数据齐了但界面没接」这类缺陷，而那正是本次事故的形态。
-
-272. **上下文超窗提示「状态化」契约（强制）**：`used > size`（当前占用超出当前所选模型窗口）是**派生状态**，随模型切换 / 压缩完成实时翻转，**严禁写进对话流** —— 旧实现在切模型时经 `appendSystemNote` 把警告永久落成系统消息，用户换回大模型后那行「⚠ 当前上下文占用 571k 已超过新模型窗口 200k」仍横在历史里（2026-09-30 用户报障，与影子 git 判拒同形事故）。表达面统一为**输入框上方行条**：桌面 `ContextOverflowRail`（TopRails 区，排在影子 git 判拒与变更条之间）与手机端 `ContextOverflowPill`（SessionPage rails，SwipeRail 左滑隐藏），判据与关闭签名的唯一真源在 `@shared/contextWindowNotice`（`isContextOverflow` 严格超出、贴满不警示、窗口未知不猜；`contextOverflowSignature` = 窗口精确值 + 占用 10k 桶，防流式期逐帧抖动刷屏）；行条就地提供「换大模型」（桌面 `requestModelPicker` nonce 驱动 ModelPicker 展开 / 手机端同款 nonce 驱动 `ModelEffortPicker` 抽屉，两端都必须是**独立按钮**、不得嵌套进整行点按）与「立即压缩」两条出路，整行点按压缩；**压缩入口必须按 `capabilities.compact` 前置门控**（`!== false`，不支持的引擎 agy/dsh 不挂必败入口 —— 与 `ContextRing`/`SessionToolbar` 同解），压缩在途必须就地给进行中反馈（桌面 disabled + tip / 手机 `BrandSpinner` + 压缩中文案，压缩是 180s 长动作）；**两个写动作在已归档只读会话必须显式门控**（TopRails 不在底栏的归档 `pointer-events-none` 包裹内，ModelPicker 与主进程 `setModel` 均无归档门 —— 漏门会让只读会话被点一下改掉模型）；**状态解除即清关闭记忆**（`clearOverflowDismissIfResolved` 挂在每处 usage 写入后：桌面 `usage.update` 处理与 `syncUsageContextWindow`、手机端 `setRuntime`/`session.runtime`），保证下次超窗重新提示；历史残留由加载期收敛剥离（`isLegacyContextOverflowNote` 接进 `reconcilePersistedMessages`，与 `isLegacyShadowRefusalNote` 同范式，只清历史、不新增）。新引擎/新端接入该状态面时必须复用同一判据与签名实现，严禁各写一份。
-
-273. **赛马 rail 徽标短名、走针口径与单一 loading 契约（强制）**：① **角色徽标一律走短名映射**（桌面 `raceRoleShortKey` / 手机 `MOBILE_ROLE_SHORT_KEYS`，键 `raceRoleShort*`），**严禁 `t(raceRoleKey(r)).slice(-1)` 取全名末字** —— 中文全名取末字会得到「者」（执行者）/「计」（审计）这类无意义残片（2026-09-30 用户报障「『者』是啥，显示不全啊」）；选手用字母 A/B/C，其余用两字短名（裁判/执行/审计/初审），标题可被挤占（用户明示「🏇没人真正在意标题是否展示完整」）。② **rail 走针 = 该阶段累积的 AI 运行时间**，不是「当前这一段运行窗」：口径 = `stageAccumulatedMs(stats, stage)`（已结算累计，窗口关闭时逐笔累加）**加上**在飞窗实时增量 `now - stageAt`。两者不重叠（窗口关闭时既已入账、`stageAt` 也已清空），故相加不重复计数；人工等待/中断停机无在飞窗 → 自然停表（口径不变）。旧实现只显示 `now - stageAt`，而 `resume` 会清 `stageAt` 让恢复后重新起表 → 中断前跑了 29 分钟、继续后 rail 从 0 开始，看着像时间丢了（2026-09-30 用户报障「中断后继续的赛马，rail 里的时间就是继续后的时间，合理吗」）。两端共用 `@shared/race.stageAccumulatedMs` 单一实现。**赛马页内的「进行中用时」必须同口径**：审计卡右上角的 `AuditElapsed` 也必须走「累计 + 在飞」（旧实现只吃 `stageAt`，中断恢复后从 0:00 重走，而同屏 rail 与统计卡都显示累计值 → 同一阶段三块表三个数，2026-09-30 评审发现）。③ **rail 行只允许一个 loading**：左侧整场状态图标已表达「整场在跑」，成员 chip **严禁再各转一个圈**（2026-09-30 用户报障「rail 行怎么两个 loading」；三选手竞速时旧实现是 1+3 个），成员位改用静态 accent 色点表达「该成员进行中」。
-
-274. **硬件性能监控与告警的时长口径、推送门与投影生命周期契约（强制）**：① **持续时长一律以观测节拍为准，不以墙钟差为准** —— 采样器必须记录上一拍时刻，间隔超出 3 倍采样周期（休眠/待机/校时导致的观测断层）即作废本拍的超载与恢复计时窗，否则唤醒首拍会把整个休眠时长报成「持续 N 秒」（实测泄漏 `overloadDurationSec: 7202`）；时长计算全程 `Math.max(0, …)` 钳位以吸收墙钟回拨。② **阈值与持续时长由设置页自定义，判定真源是设置值不是编译期默认**（`settings.deviceMonitor` 经 `@shared/deviceMetrics` 的 `deviceMonitorConfigFromUser` 派生：回差带恒为「阈值 − 5 个百分点」、恢复窗口 4s；`DEFAULT_DEVICE_MONITOR_CONFIG` 只提供默认值与边界常量）。**边界常量与默认值必须双端同源**（`DEVICE_THRESHOLD_MIN/MAX_PERCENT`、`DEVICE_DURATION_MIN/MAX_SEC`），**严禁端内写死 50/99/5/600 或 90/15**；**两条设置写入路径（桌面 `IPC.settingsSet` 与手机 `settings.update`）都必须回流到监控单例**（手机那条经 `initRemoteService.onSettingsChanged`）——只改一端而不回流会「显示已生效、判定未生效」静默分裂到下次重启。**非法输入一律保留用户原值**（消毒器须收 `fallback`），严禁静默重置为编译期默认。③ **跨端推送门必须补下降沿** —— 超载期间每拍推、恢复正常补推一帧收口、正常期间静默（省流量）；漏掉下降沿会让手机端停在告警态直到断连。④ **持续时长的展示必须共用 `@shared/format` 的 `fmtDurationShort`**（契约 241 口径：`< 60s` 显秒、`≥ 60s` 转 `Nm Ns`）—— 文案里的占位符只承载该函数的返回值，**严禁在词典或组件里自己拼「N 秒」**（超 1 分钟裸报秒数如「持续 461 秒」即为缺陷；实测用户报障）。⑤ **硬件告警投影表达「主机当前状态」，链路非 ready 即清空**（`connStatePatch` 纯函数 + `unpair()` 重置），**严禁把冻结读数当现状展示**（主机退出/崩溃后尤其误导）；auth 成功补推最新快照兜底后连接设备的读数。⑥ **前端早退不卸载组件时，hook 状态必须显式复位** —— 指示器/告警类组件在条件不满足时 `return null` 只跳过渲染、React 保留其 state，抽屉开合等交互状态会跨告警周期继承，造成「下一轮告警在用户零操作下自行弹窗」；必须在 early return 之前用 effect 复位。
-
-275. **contenteditable 大段文本落盘通道与保真契约（强制）**：往 contenteditable 落**多行**文本严禁用 `document.execCommand('insertText')` —— Chromium 对每个 `\n` 新建块级元素并重排，耗时随**行数**超线性（实测 1.0k 行 1.6s → 13.6k 行 317s，每翻倍约 ×4），且**不忠实**（行首空格被改写成 nbsp、末尾凭空多一个换行）。统一走 `insertHTML`：先按 `\r\n?` 归一 LF、逐行转义 `& < >`、按行拼 `<br>`（宿主须 `white-space: pre-wrap`），并满足三条硬约束 —— ① **空串必须短路**（`insertHTML('')` 会多插一个换行）；② 无 `\n` 的短文本仍走原生 `insertText`（行为与历史一致）；③ 命令返回 false 时兜底回退 `insertText`，宁可慢不丢内容。**换行哨兵不得走该通道**：逐次插入单个 `<br>` 在已有内容后不产生换行（会把两行粘连），故 `pasteHtmlFragment` 一类 walk 必须按「哨兵（留 `insertText`）vs 真实文本节点（走 `insertHTML`）」拆成两个函数 —— 真实文本节点可能携带**整段正文**（`escapeHtml` 不转义 `\n`），只改主粘贴入口会让「复制长回答→粘回」仍然卡死。jsdom 无 `execCommand`，真实行为必须用真实 Chromium 探针坐实，且**接线须单独锚点**（只测函数本体时改回 `insertText` 仍全绿）。
-
-276. **主进程消息库的计数清账与读路径重活归属契约（强制）**：`messageStore` 一类「阈值压缩 + 内存驻留」的消息库，两条铁律 —— ① **阈值计数必须在写盘成功后无条件扣除，严禁只在 epoch 匹配分支内归零**：流式期 `rev` 恒变，「匹配才清账」等于**永不清账**，阈值判据（2000 ops / 1MB）永久超限后退化成「每个引擎事件一次全量 `JSON.stringify` + 原子写」（实测主进程 198% CPU / 59.9 MB/s）；配套需在飞快照闸（越阈后每个 op 都判一次阈值 → 实测 605 次全量写）与 `awaitFresh` 契约（显式调用方的「await 返回 ⇒ .json 已含该变更」必须保证落盘，阈值路径才可合并）。② **淘汰是重活，读路径只许做零 IO 的干净淘汰**：读放大期淘汰脏大会话会与内容戳翻转（`r<rev>` ↔ `m<mtime>:<size>`）形成自激回路（读 → 淘汰全量写 → 戳翻转 → digests 缓存失效 → 再读）；脏会话的回收交给定时 sweep，且 sweep 必须**收敛式**（循环至预算内，否则 200 个 3MB 会话需约 100 分钟才回落）。**三条数据安全红线**（均经实测复现）：补写 journal 必须带**快照水位**（否则把已进快照的 ops 重写进新 journal，`appendText` 非幂等 → 重放文本双倍）；淘汰任务尾部释放内存前必须确认该 state **未被复活**（读路径可复活在飞淘汰的对象，无条件清空会让下一次快照把整段历史写成空）；干净会话淘汰时若有快照 pass 排队，**不得立即置空 messages**（pass 在执行时才取快照，会写入空数组且 journal 已重置、无恢复来源）。
-
-277. **模型正文 Markdown 渲染唯一壳收敛与内容检验归一及 prose 兜底契约（强制）**：全应用模型正文渲染必须经过统一渲染壳（桌面 `MdRender` / 手机 `MdBody.MdShell`），严禁在业务站点编写裸 `<ReactMarkdown>` 或手写 `pre:` 覆写（由 `check-reuse` R4 规则在 AST 层面硬性守卫，仅允许带理由注释的数据白名单）；壳内按严格顺序执行：① `normalizeMarkdownForRender` 归一（`analyzeFences` 全扫描解耦未闭合前置，内容结构特征 `looksLikeProseBlock` 与开栏 info 非法或紧贴上文的错位签名双重合取，仅摘除围栏行本身，$\le 3$ 轮迭代自证 $\text{post} \subseteq \text{pre}$ 生效，真代码块 0 误改，保留未闭合保守处理）；② `MdFenceScope` 必须消费归一后文本；③ `pre` 固定挂载 `MdPre`；双端 `MdCodeBlock` 内建块级自检兜底，非豁免语言（非 markdown/diff/mermaid/html 等）若被判为正文则降级为细边框文本段落（`data-md-prose-fallback`，只改外观不改内容）；归一只作用于渲染输入，严禁污染复制原话、导出及赛马 transcript 交接。
-
-278. **持久化状态的「翻案」必须落在主进程权威库，视图侧只许同步（强制）**：消息库一类「主进程权威 + 渲染层视图」的双层结构里，对**已落库条目**的合并/翻案（如赛马结果卡的交付态从「未交付」改为「已交付（人工放行）」）一律在权威侧就地改写（照 `SessionManager.patchRaceResultCard`：`messageStore.patch` + `flush` + `snapshot({awaitFresh:true})` + 回声推送，与 `markPlanImplemented` 同范式），**严禁只在渲染层 `mutateUi` 后 early return** —— 视图是缓存、消息库是权威，判据落在视图侧会让「同一用户动作的落库结果取决于渲染层是否水合」（重启即失效、导出/搜索/换引擎历史种子读到自相矛盾内容）。两条派生红线：① 视图侧**不得自行改写该条目的 `text`** —— `messagesDigest` 含 `text.length`，视图改了而磁盘没改会在下轮 `turn.ended` 对账时被判分叉、强制重水合把条目翻回旧态；② 与引擎注入相关的忙碌守卫（`AUTOMATED_PROMPT_BLOCKED` 等）只能守「真会向引擎发 prompt」的那条路径，**不得前置到整个动作入口**（元数据直写不需要会话空闲，前置会让「宿主正忙」变成条目永远陈旧、只能重启修复）。历史坏数据一律走加载期收敛（`reconcileLoadedMessages` 挂格），权威态经共享派生函数取得、缺失时**不改不标脏**（不缓存 negative）。
-
-279. **移动端提问胶囊定位事务与后台续载并发互斥及防拉扯去闪烁契约（强制）**：移动端点击吸顶提问胶囊（QuestionPin）触发定位平滑滚动（`beginJumpToMessage`，`jumpLockRef.current.active`）期间，必须坚守五道防拉扯与去闪烁防线：① **后台暖加载双闸门冻结**：`loadOlder` / `loadAllOlder` 派发链与首屏 900ms 批量 kick 必须携带 `auto: true` 标记；定位锁激活时排程入口直接拒排定时器并置位 `pendingOlderLoadRef.current = true`，定时器回调派发前复检同闸门；② **在途 auto 批提交期弃置**：`enqueueWindowUpdate` 提交前若锁已激活且为 auto 批，必须置 pending 后直接返回 `null` 弃置本批（由 `finally` 重排通路在释放后基于窗口最老消息推导重拉，不丢历史）；**用户手动滚顶与目标缺失自救 `loadOlder` 严禁传 auto**（豁免冻结与弃置）；③ **不可避免前插同帧零位移补偿**：自救页与手动页在锁内落地时，`messages` 布局效应必须同帧复用局部锚点（`prependAnchor*`）执行零位移补偿后再调 `assertJumpPosition`，严禁直接跳过补偿导致目标坐标下沉对抗；④ **落点漂移门控**：`assertJumpPosition` 必须挂载 `JUMP_DRIFT_MIN_PX = 4px` 门控，差值 $< 4\text{px}$ 或无关 RO（流式正文滴漏、尾部 refetch 等）仅刷新 aim 坐标、严禁重启平滑滚动或空烧 6 次重定向预算；⑤ **胶囊本体展示态防抖**：胶囊在飞行期接收 `jumping={true}`，必须冻结上推位移 `push` 并屏蔽 `question-pin-in` 入场动画，节点切换不重播动画，定位释放后一次性对齐最新状态，杜绝双重视口拉扯与胶囊自身频繁闪烁。
-
-280. **用量趋势图横轴刻度时间瘦身与基轴同心微圆点契约（强制）**：桌面端（`UsageView.tsx`）与移动端（`UsageStatsTab.tsx`）用量趋势图（`TrendChart`）X 轴时间刻度必须严格共享 `@shared/dates` 的 `formatTrendTickLabel`（同自然日 hourly 仅输出等宽 5 字符 `HH:00`，彻底消除冗余 `MM/DD ` 挤满横轴；跨天带日期）；基准线（$y=baseY$）在每个刻度点 $x$ 处必须渲染同心微圆点（底衬 `fill="var(--bg-panel)"` 切开基准线，内嵌 `fill="var(--ink-faint)" opacity={0.75}` 微圆点：桌面 $r=1.6$ / 移动 $r=1.5$），与下方文字垂直绝对同轴贯通，严禁无锚点悬空。
-
-281. **赛马 AI 初审意见产出物全关口可达契约（强制）**：AI 初审意见属于整场赛马的有机产出物（交付资产之一），严禁作为一次性决策提示仅挂载于「采纳决策」分支（杜绝一采纳即整块消失、各关口与产物区不可见，2026-09-30 报障）；采纳（suggest/auto/designate）后双端必须全关口持久可达：① 桌面端（`JudgePanel.tsx`）通过自持详情弹窗的 `PreJudgeBanner`，在出方案等待（`Working`）、方案评审（`ReviewStep`）及电路回看（`readOnly`，含无最终方案兜底）全窗口常驻展示推荐结论与「展开」详情入口（`actions=false`）；② 移动端（`RaceDecisionCard.tsx` 与 `RacePage.tsx`）在决策等待、出方案等待与定稿评审三分支常驻横幅，并在产物区（`deliveryChips`）以「初审详情」芯片常驻提供正文查看入口（经 `race.artifact kind='preJudgeDetail'` 拉取全文并由 `RaceArtifactSheet` 查看，与桌面详情同源）。
-
-282. **引擎「无此能力」结论必须以探针区分「协议没有」与「本端没读」契约（强制）**：能力表（`engineCapabilities`）与 parity 矩阵里凡以「引擎协议无此概念」为理由的 `unsupported`，**必须给出机制级证据指向具体协议面**（帧类型清单 / 方法不存在 / 字段不可得），严禁以「适配器返回值域没有 X」反推「引擎没有 X」—— 适配器的映射表是**本端实现**，不是引擎协议；把未读取的协议事实写成「引擎不支持」会永久掩盖缺陷（dsh 子代理即实证：`mapToolKind` 无 `task` 分支被写成「协议无子代理事件」，而会话日志里 `subagent/catalog`、`started subagent <id>` 回执与 `subagent-settled` 结算通知一直存在，用户看到的只是「派了两个子代理却没卡」，2026-09-30 报障）。新引擎接入或复盘既有格时的正确工序：① 拉一份**真实会话日志/报文**逐类型枚举可观测事实（不是读适配器）；② 对每个候选字段问「父流上拿得到吗」而非「适配器现在产吗」；③ 拿得到的格改 native 并补锚点，**拿不到的格保留 unsupported 但重写理由为真实机制**（例：dsh 的过程流与用量在**子会话**里，父流的 follow 流不转发 —— 这是「父流不可得」，不是「协议没有」）；④ 逐格在 conformance 包补**如实不产**断言（native 格与 unsupported 格都要有断言，缺一即门禁红）。**派生纪律**：子代理类卡片的**派发回执绝不可留作结论** —— 收卡时必须用结果或引擎自己的结算陈述覆盖 `content.text`，否则「结果摘要」栏会把 `started subagent <id>` 这类 ack 当成子代理产出（dsh 真机回放逮到的假绿）；父流不回报的字段（用量/模型/类别）一律**在场但空**如实告知，严禁填推断值或回显请求值。
-283. **跨端排队引导（steer）降级同构与能力短路契约（强制）**：手机端排队消息（QueuedMessage）点击引导在不支持即时引导的引擎上（`runtime.capabilities.steer === false`，如 claude / opencode / omp / kimi ACP）或会话处于不可注入状态时，必须与桌面端（QueuePanel）保持严格同构的降级逻辑与文案提示；严禁在不支持的引擎上盲目置位 `steering: true` 假态冒充在途；会话忙碌且不支持 steer 时直接短路插队到队首并如实提示（已在队首提示「当前引擎不支持即时引导；已在队首，本轮结束后自动发送」，非队首插队到队首；synced 项通过 `session.moveQueued` 同步桌面端）；本机项在引擎拒绝注入（`steered: false`）时必须恢复 else 分支清除 steering 标记并降级队首提示，严禁遗漏 else 导致行内永久卡死在「引导中…」；桌面端 `steerQueued` 在返回 `'head'`（项已在队首、队列无变动）时必须显式调用 `scheduleQueueSync` 广播快照，确保手机端此前乐观打上的 steering 瞬态在对账回包中被权威收敛清除。
-284. **用户手动中止与等待队列扣留及跨端同构契约（强制）**：当用户在桌面或移动端手动中止（`session.cancel`）运行中的任务时，等待队列（Outbox）中的排队消息必须严格扣留、绝不自动取出派发（必须保留在队列中供用户调整思路、编辑或删除）；主进程在 `cancel()` 下发时统一维护 `userStopPending`，并在该回合 `turn.ended` 到达时权威盖章 `userStopped: true` 下发（杜绝因 Claude 等引擎在挂起窗/注入回合收尾时回报 end_turn / background 导致误判为正常完成）；渲染层 `chatStore` 必须在 `dispatchNextQueued` 挂载持久闩锁（`userStopLatch`），严格阻止中止后的其余自动派发路径（如 session.dispatching 结束等）抢发排队消息，闩锁仅在用户再次主动发新消息或新回合起跑（turn.started）时方可解除；后台任务超时兜底收单（background timeout）且 alive/pending 双归零时，若会话处于空闲状态必须补踢一次出队探测（`noRetry: true`），杜绝接续回合不自起场景下排队消息永久滞留。
-285. **切模型上下文窗口即时同步与满窗自动降切宽限契约（强制）**：会话切换模型（桌面选择器或手机 RPC `session.setModel`）时，主进程必须基于目录与习得表即时派发带 `origin: 'model-switch'` 的 `usage.update` 桥接帧刷新双端上下文窗口（ContextRing 与手机端占用卡），严禁让窗口停留在旧模型值等待下个回合；Claude Code 的 `result.modelUsage` 多模型条目在提取上下文窗口时，必须严格按主模型基础 ID（剥离变体后缀后）优先匹配，严禁遍历末位覆盖导致子代理小窗口篡改主模型；手动切换模型后必须在渲染层维护 15 分钟宽限期（`manualModelPicks`），宽限期内满窗降切（`tryContextFallback`）严禁将用户手动选择的模型顶回，且 `model-switch` 桥接帧绝不触发自动降切；降切与超窗提示必须通过主进程 `appendSystemNote` 权威落盘并广播（`session.noteAppended` → `session.invalidate`），彻底消除跨端通知盲区。
-286. **OMP 引擎 resume 期望模型对齐契约（强制）**：omp 会话 resume（`session/resume`）会恢复其持久化存储的模型，spawn `--model` 命令行参数无法覆盖持久化配置；当适配器挂起期切换了会话模型（如自动任务 switchEngine / setModel 只更新了元数据），后续 `OmpAdapter.start()` 在收到 `applyConfigOptions` 时会以引擎实报旧模型覆盖 `currentModelId` 并广播 `models.update` 导致模型倒退；`OmpAdapter.start()` 必须在 `applyConfigOptions` 前暂存期望模型（构造 meta / setModel 更新值），收到配置后若期望模型有效且与实报不符，必须通过 `reconcileModelAfterStart` 主动调用 `setModel` 对齐并广播期望值；对齐失败仅留痕不阻断启动，期望为空（引擎默认）跳过。

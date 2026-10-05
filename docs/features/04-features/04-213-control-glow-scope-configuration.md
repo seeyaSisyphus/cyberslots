@@ -32,15 +32,16 @@
 ```ts
 /** 屏幕边缘发光指示范围（settings.controlGlow）：browser / computer use 工具执行
  *  期间程序窗口四周的品牌色脉冲光晕（渲染层 ControlGlow 覆盖层）。
- *  off = 完全关闭；browser = 仅浏览器控制时点亮；computer = 仅桌面控制时点亮；
- *  both = 两种控制源都点亮（默认，保持原有行为）。 */
+ *  off = 完全关闭；browser = 仅浏览器控制时点亮；computer = 仅桌面控制时点亮（默认）；
+ *  both = 两种控制源都点亮。 */
 export type ControlGlowScope = 'off' | 'browser' | 'computer' | 'both';
 ```
 
 在 `src/main/config/settings.ts` 中维护健壮的迁移与消毒状态机：
-- **默认值**：`DEFAULTS.controlGlow = 'both'`，开箱即用保持既有提示行为不变；
-- **老配置迁移回填**：老版本 `settings.json` 缺少 `controlGlow` 字段时，自动补填 `'both'`，同时确保既有 `computerUse`、`computerUseMode` 等所有周边配置完整保留不被冲刷；
-- **非法值防御回退**：若传入非枚举值（如非法字符串、布尔值等），`sanitizeControlGlow` 自动回退为安全默认值 `'both'`；
+- **默认值**：`DEFAULTS.controlGlow = 'computer'`（2026-10-01 优化：浏览器操作高频且内嵌面板已具备充足视觉反馈，全屏脉冲发光容易形成视觉噪音；受管桌面操控具有系统级键鼠注入接管属性，默认仅对桌面控制保留发光提示）；
+- **老配置迁移回填**：老版本 `settings.json` 缺少 `controlGlow` 字段时，自动补填 `'computer'`，同时确保既有 `computerUse`、`computerUseMode` 等所有周边配置完整保留不被冲刷；
+- **消毒器显式放行 `both`（防隐式压制）**：消毒器判定为 `s.controlGlow === 'off' || s.controlGlow === 'browser' || s.controlGlow === 'computer' || s.controlGlow === 'both' ? s.controlGlow : DEFAULTS.controlGlow`。此项极关键：原实现中由于默认档恰好为 `'both'`，消毒器省略了对 `'both'` 的显式判断；在默认档改为 `'computer'` 后，必须将 `'both'` 补入放行链，否则用户在设置页显式选取的 `'both'` 会在下次启动时被消毒器误当非法值压回默认档 `'computer'`；
+- **非法值防御回退**：若传入非枚举值（如非法字符串、布尔值等），自动回退为安全默认值 `'computer'`；
 - **set 通道持久化**：通过 `store.set({ controlGlow })` 写入后原子落盘，跨实例重启读取一致。
 
 ### 3.2 渲染层门控状态机与首帧未回流兜底（`src/renderer/src/components/ControlGlow.tsx`）
@@ -51,7 +52,7 @@ export type ControlGlowScope = 'off' | 'browser' | 'computer' | 'both';
 export default function ControlGlow(): JSX.Element | null {
   const browserActing = useChatStore((s) => s.browser.acting);
   const computerActing = useChatStore((s) => s.computer.acting);
-  const scope: ControlGlowScope = useChatStore((s) => s.settings?.controlGlow) ?? 'both';
+  const scope: ControlGlowScope = useChatStore((s) => s.settings?.controlGlow) ?? 'computer';
 
   let active = false;
   if (scope === 'both') active = Boolean(browserActing || computerActing);
@@ -64,7 +65,7 @@ export default function ControlGlow(): JSX.Element | null {
 }
 ```
 
-- **首帧未回流安全兜底**：在客户端启动首帧、主进程 IPC `settingsGet` 尚未返回（`settings === null`）时，采用 `?? 'both'` 优雅回退，杜绝未定义状态下发生未捕获异常或闪烁；
+- **首帧未回流安全兜底**：在客户端启动首帧、主进程 IPC `settingsGet` 尚未返回（`settings === null`）时，采用 `?? 'computer'` 优雅回退，与 `settings` 默认档强一致，杜绝未定义状态下发生未捕获异常或开机瞬态全亮误报；
 - **样式与层级保真**：激活时依然渲染全屏 `.control-glow-overlay`（`pointer-events-none` 绝不阻断用户鼠标穿透交互，`z-[90]` 位于常规弹层下方、启动蒙层下方），保持原有 1.6s 呼吸阴影与深浅主题自适应。
 
 ### 3.3 设置页交互与双语 i18n（`src/renderer/src/components/SettingsView.tsx` / `i18n`）
@@ -75,9 +76,9 @@ export default function ControlGlow(): JSX.Element | null {
 - **中英文完整词条（`src/renderer/src/i18n/domains/settings.ts`）**：
   - `controlGlowLabel`：屏幕边缘发光指示 / Screen edge glow
   - `controlGlowHint`：browser / computer use 工具执行时，程序窗口四周浮现品牌色脉冲光晕；可按控制来源单独关闭（只影响提示光晕，不影响工具本身）
-  - `controlGlowBoth`：浏览器 + 桌面控制都亮（默认） / Both browser and desktop control (default)
-  - `controlGlowBrowser`：仅浏览器控制时亮 / Browser control only
-  - `controlGlowComputer`：仅桌面控制时亮 / Desktop control only
+  - `controlGlowBoth`：浏览器 + 桌面控制都亮 / Browser + computer use
+  - `controlGlowBrowser`：仅浏览器控制时亮 / Only during browser use
+  - `controlGlowComputer`：仅桌面控制时亮（默认） / Only during computer use (default)
   - `controlGlowOff`：关闭 / Off
 
 ---
@@ -85,18 +86,30 @@ export default function ControlGlow(): JSX.Element | null {
 ## 4. 验证结果
 
 1. **配置持久化与消毒单测（`src/main/config/settings.test.ts`）**：
-   - 新装配置下默认返回 `'both'`；
-   - 老版本缺省配置加载后回填 `'both'`，且既有 `computerUse` 与 `computerUseMode` 字段无损保留；
-   - 非法值（`'screen'`、`true` 等）通过 `sanitizeControlGlow` 正确回退为 `'both'`；
+   - 新装配置下默认返回 `'computer'`；
+   - 老版本缺省配置加载后回填 `'computer'`，且既有 `computerUse` 与 `computerUseMode` 字段无损保留；
+   - `'off'`、`'browser'`、`'computer'`、`'both'` 四个合法枚举值经消毒器原样保留（`both` 显式保留测试）；
+   - 非法值（`'screen'`、`true` 等）通过消毒器正确回退为 `'computer'`；
    - 写入 `'off'`、`'browser'`、`'computer'` 等合法档位后原子落盘，重启后实例重读一致。
 2. **渲染层门控契约单测（`src/renderer/src/components/ControlGlow.test.tsx`）**：
    - `both` 模式：browser 或 computer 任一 `acting: true` 均渲染 `.control-glow-overlay`，两项均 false 时不渲染；
    - `browser` 模式：仅在 `browser.acting === true` 时渲染，`computer.acting === true` 时静默不渲染；
    - `computer` 模式：仅在 `computer.acting === true` 时渲染，`browser.acting === true` 时静默不渲染；
    - `off` 模式：任何控制源 `acting: true` 时均不渲染；
-   - `settings === null` 未回流态：安全回退为 `both` 逻辑正常工作。
-3. **全局静态与类型守卫**：
-   - 执行 `npm run typecheck`（Node + Web 双配置 + 162 个 hooks-guard 守卫）零错误通过；
-   - 执行 `npx vitest run src/main/config/settings.test.ts src/renderer/src/components/ControlGlow.test.tsx` 34 项测试全绿通过。
+   - `settings === null` 未回流态：安全回退为 `computer` 逻辑（浏览器单独 acting 时不亮、桌面 acting 时点亮）。
+3. **可失败性变异自检（契约 203）**：
+   - 故意将消毒器中的 `'both'` 放行条件剔除，单测立刻失败报警（证明单测具备真实拦截隐式压制的能力）；
+   - 故意将渲染层首帧兜底恢复为 `'both'`，组件单测立刻报错（证明兜底逻辑受单测精准看守）。
+4. **全局静态与类型守卫**：
+   - 执行 `npm run typecheck`（Node + Web + Mobile 三套配置 + 四项 AST 守卫）零错误通过；
+   - 全量测试 `613` 个测试套件、`5978` 项测试全部通过（0 失败）。
+
+---
+
+## 5. 历史演进
+
+- **2026-08-12**：首次引入屏幕边缘发光指示器（`ControlGlow`），无配置项，双控制源并联全量常驻点亮；
+- **2026-09-13**：屏幕边缘发光指示范围配置化落地，支持 4 档偏好切换与设置持久化，开箱默认维持 `both`；
+- **2026-10-01**：用户反馈高频使用浏览器时全屏边缘发光干扰过大，默认档位收敛至仅桌面控制点亮（`computer`），首帧兜底对齐为 `?? 'computer'`；同时修复消毒器遗漏显式放行 `both` 的缺陷，契约 140 规范固化。
 
 > [← 返回总览](../index.md)

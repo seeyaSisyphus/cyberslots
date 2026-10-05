@@ -1,0 +1,232 @@
+/**
+ * 赛马费用列「计费键归一」回归测试。
+ *
+ * 事故现场（手机端赛马统计卡截图）：一场赛马 6 个环节里 4 个费用显示 `¥0`，
+ * 另一场**整列 ¥0.00**（总计也是 ¥0），而这两场实际各烧掉十几元。用量页
+ * （会话用量面板）同时显示的金额却是对的 —— 两处口径分叉。
+ *
+ * 根因：`estimateTurnCostUsd` 把会话的 `meta.modelId`（**用户选择值**）直接丢给
+ * `findPricing`，而费率表是按**裸模型名**建键的。角色会话的 modelId 里带着
+ * 供应商分段与 claude 别名槽位：
+ *
+ *   `wb/g:deepseek-flash`              （裁判 / 审计 / 初审）
+ *   `workbuddy/cn:deepseek-v4.1-flash` （执行者）
+ *   `trae/glm-5.3`                     （选手 C）
+ *   `trae/kimi-k3`                     （选手 B）
+ *   `sonnet`                           （执行者，claude 别名槽位）
+ *
+ * 这些原样值查表都不命中（`findPricing` 只做全等 / `-` 段前缀 / `.`↔`-` 变体，
+ * 不剥供应商分段）→ `findPricing` 返回 undefined → 该回合 costUsd 缺省 →
+ * 统计卡那一格永远是 ¥0。用量页不受影响，因为它走
+ * `SessionManager.normalizeModelName` 归一后再查表。
+ *
+ * **注意边界**：本缺陷只吃「原样值 ≠ 计费键」的模型。存量里用裸名的场次
+ * （`deepseek-flash` / `k3-256k`）修复前就已正常计费，不是本缺陷的受害者。
+ *
+ * 本文件锁住两件事：
+ *   1. `normalizeModelName` 确实能把上述真实 id 归一成费率表里的键（前置事实）；
+ *   2. 归一是**必需**的 —— 原样值查表不命中（证伪「其实不用归一」）。
+ */
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+// claude 别名槽位 → 实际后端模型这一步读的是**开发者本机**的
+// `~/.claude/settings.json`（`resolveClaude.readClaudeEnv`）。为了让本文件在任何
+// 机器上结论一致（否则没配别名的机器上 e2e 两例会红），只把这一个环境依赖的接缝
+// 钉成真机实测值；别名解析之后的归一逻辑（去 provider 前缀 / 去冒号分段 / 去
+// `[1M]` 变体后缀）走的仍是生产实现。
+vi.mock('../engine/claude/resolveClaude', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../engine/claude/resolveClaude')>();
+  const pinned: Record<string, string> = {
+    // 真机实测值（本机 `ANTHROPIC_DEFAULT_SONNET_MODEL`）。
+    sonnet: 'wb/g:deepseek-flash[1M]',
+    // 钉一个**费率明显不同**的槽位，供「自报 resolvedModel 优先」用例做区分：
+    // `opus` → k3-256k（kimi-k3 档），自报 `wb/g:deepseek-flash[1M]` → deepseek-flash，
+    // 两者金额必然不同，取值优先级删掉即红。
+    opus: 'kimi/k3-256k',
+  };
+  return {
+    ...mod,
+    resolveClaudeActualModelId: (alias: string) => pinned[alias] ?? mod.resolveClaudeActualModelId(alias),
+  };
+});
+
+import { SessionManager } from '../engine/SessionManager';
+import { findPricing, pricingTable, setUserPricing } from '../usage/pricing';
+import { RaceManager } from './RaceManager';
+
+const dirs: string[] = [];
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'race-costkey-'));
+  dirs.push(state.dir);
+});
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+/** 真机取样：被举报赛马用到的带分段/别名 modelId（取自 races.json 的 roles 与
+ *  sessions.json 的 meta.modelId）。只收**内置费率表就能命中**的那些：靠在线
+ *  缓存（`hy4-preview`、`gemini-3.7-flash`）或用户自定义条目（`gemini-3.8-flash`）
+ *  才能命中的模型不入本数组，否则本文件在没联网/没配费率的机器上会假红。 */
+const REAL_MODEL_IDS = [
+  'wb/g:deepseek-flash',
+  'workbuddy/cn:deepseek-v4.1-flash',
+  'trae/glm-5.3',
+  'trae/kimi-k3',
+  'k3-256k',
+];
+
+describe('赛马费用计费键（费率表按裸模型名建键）', () => {
+  it('★ 真机 modelId 原样查表不命中 —— 证明「不归一则费用为 0」', () => {
+    for (const raw of REAL_MODEL_IDS) {
+      // 唯一例外是裸名 k3-256k（它本来就是费率表的键）；这也说明本缺陷只吃
+      // 「原样值 ≠ 计费键」的模型，用裸名的场次修复前就已正常计费。
+      if (raw === 'k3-256k') {
+        expect(findPricing(raw, pricingTable())).toBeDefined();
+        continue;
+      }
+      expect(findPricing(raw, pricingTable()), `${raw} 不该直接命中（否则本修复无意义）`).toBeUndefined();
+    }
+  });
+
+  it('★ 归一后全部命中费率表 —— 这正是费用列从 ¥0 变成真实金额的那一步', () => {
+    for (const raw of REAL_MODEL_IDS) {
+      const key = SessionManager.normalizeModelName(raw);
+      expect(findPricing(key, pricingTable()), `${raw} -> ${key} 应命中费率表`).toBeDefined();
+    }
+  });
+
+  it('归一结果符合预期（供应商分段剥离，模型名本体保留）', () => {
+    expect(SessionManager.normalizeModelName('wb/g:deepseek-flash')).toBe('deepseek-flash');
+    expect(SessionManager.normalizeModelName('workbuddy/cn:deepseek-v4.1-flash')).toBe('deepseek-v4.1-flash');
+    expect(SessionManager.normalizeModelName('trae/glm-5.3')).toBe('glm-5.3');
+    expect(SessionManager.normalizeModelName('trae/kimi-k3')).toBe('kimi-k3');
+  });
+
+  it('★ claude 别名槽位靠 resolvedModel 归一 —— 会话 meta 只有 `sonnet` 查不到表', () => {
+    // 会话 meta.modelId = 'sonnet'（用户选择值，claude 的别名槽位）。
+    // 真实费率键来自引擎自报的 resolvedModel（实测带 [1M] 变体后缀）。
+    expect(findPricing('sonnet', pricingTable())).toBeUndefined();
+    const resolved = SessionManager.normalizeModelName('wb/g:deepseek-flash[1M]');
+    expect(resolved).toBe('deepseek-flash');
+    expect(findPricing(resolved, pricingTable())).toBeDefined();
+  });
+
+  it('归一幂等：对已归一的活会话值再跑一次不改变结果（缓存/重算安全）', () => {
+    for (const raw of REAL_MODEL_IDS) {
+      const once = SessionManager.normalizeModelName(raw);
+      expect(SessionManager.normalizeModelName(once)).toBe(once);
+    }
+  });
+});
+
+/**
+ * 端到端：把真实 `RaceManager.onTurnEnded` 的**费用估算出口**跑通 —— 上面几例
+ * 只证明了「归一 → 命中费率表」这半段，这一例证明宿主真的把归一后的键喂进去、
+ * 并把算出的金额交给编排器（否则修了归一也白搭）。
+ */
+describe('RaceManager 角色回合费用出口（端到端）', () => {
+  const SETTLE_MS = 2000;
+
+  /** 最小 SessionManager 替身：只实现费用估算路径用到的那几个方法。 */
+  function makeSessions(modelId: string): SessionManager {
+    return {
+      engineRef: () => ({ engine: 'claude' as const }),
+      sessionModelOf: () => modelId,
+      automatedPromptBlockingStatus: () => false,
+      subscribe: (_sid: string, cb: (e: unknown) => void) => {
+        listeners.push(cb);
+        return () => undefined;
+      },
+      list: () => [{ id: 'role-x', modelId }],
+      hasSession: () => true,
+      linkRaceRoleFamilies: () => undefined,
+      setRaceLookup: () => undefined,
+    } as unknown as SessionManager;
+  }
+  let listeners: Array<(e: unknown) => void> = [];
+
+  beforeEach(() => {
+    listeners = [];
+  });
+
+  /** 驱动一次回合收尾（静默窗后交卷），返回交卷时上报的 costUsd。 */
+  async function settleCostFor(modelId: string, resolvedModel?: string): Promise<number | undefined> {
+    const settings = { get: () => ({ cnyRate: 7.2, displayCurrency: 'cny' }) };
+    const mgr = new RaceManager(makeSessions(modelId), settings as never);
+    let settled: number | undefined;
+    let done = false;
+    mgr.onTurnEnded('role-x', (_reason, _usage, _quota, costUsd) => {
+      settled = costUsd;
+      done = true;
+    });
+    for (const cb of listeners) {
+      cb({
+        type: 'turn.ended',
+        turnId: 1,
+        stopReason: 'end_turn',
+        usage: { inputTokens: 1_000_000, outputTokens: 10_000 },
+        ...(resolvedModel ? { resolvedModel } : {}),
+      });
+    }
+    // 静默窗到点交卷（codex 8s / 其余 2s；替身报 claude → 2s，省掉 8s 空等）。
+    for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 250));
+    return settled;
+  }
+
+  it('★ 带供应商分段的 modelId 也能算出费用（旧实现这里是 undefined = ¥0）', async () => {
+    const cost = await settleCostFor('wb/g:deepseek-flash');
+    expect(cost).toBeDefined();
+    expect(cost).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('★ claude 别名槽位 `sonnet` 也能算出费用（归一顺带解析别名映射）', async () => {
+    // 别名槽位本身不是费率表的键（上一个 describe 已证伪），但
+    // `normalizeModelName` 会经 `resolveClaudeActualModelId` 把它解析成实际后端
+    // 模型（真机实测 `ANTHROPIC_DEFAULT_SONNET_MODEL = wb/g:deepseek-flash[1M]`，
+    // 本文件顶部已把这一步钉成该值以免依赖本机配置）→ 归一后命中。
+    // 这正是修复前 `sonnet` 整列 ¥0、修复后能出金额的原因。
+    const viaAlias = await settleCostFor('sonnet');
+    expect(viaAlias).toBeDefined();
+    expect(viaAlias).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('★ 自报 resolvedModel 优先于会话 meta —— 两条路径计价不同时必须取自报值', async () => {
+    // 这一例是**防退化**用的，不能拿「两条路径归一到同一键」的模型来写（那样的
+    // toBeCloseTo 删掉优先级也照样绿 —— 首版就是这么写的，被对抗审核证伪）。
+    // 这里用费率明显不同的两个键：meta `opus` → k3-256k（kimi-k3 档），
+    // 回合自报 `wb/g:deepseek-flash[1M]` → deepseek-flash。金额必须不同，
+    // 且自报值赢 —— 删掉优先级（只认 meta）本用例即红。
+    const viaMeta = await settleCostFor('opus');
+    const viaResolved = await settleCostFor('opus', 'wb/g:deepseek-flash[1M]');
+    expect(viaMeta).toBeDefined();
+    expect(viaResolved).toBeDefined();
+    expect(viaResolved).not.toBeCloseTo(viaMeta as number, 10);
+  }, 120_000);
+
+  it('★ 归一查不到时回落原样值 —— 用户按分段原样名配的费率不作废', async () => {
+    // `normalizeModelName('stealth/union-alpha')` = `union-alpha`；只配了分段原样名
+    // 的用户（真机 userPricing 就有这条风格）不能被归一把这条费率作废。
+    setUserPricing([{ model: 'stealth/union-alpha', input: 8, output: 28, cacheRead: 2, currency: 'cny' }]);
+    try {
+      expect(findPricing(SessionManager.normalizeModelName('stealth/union-alpha'), pricingTable())).toBeUndefined();
+      const cost = await settleCostFor('stealth/union-alpha');
+      expect(cost).toBeDefined();
+      expect(cost).toBeGreaterThan(0);
+    } finally {
+      setUserPricing([]);
+    }
+  }, 60_000);
+
+  it('未匹配费率的模型仍返回 undefined（不计，不瞎估）', async () => {
+    expect(await settleCostFor('totally-unknown-model-xyz')).toBeUndefined();
+  }, 60_000);
+});

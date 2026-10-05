@@ -46,8 +46,11 @@ const DEFAULT_LIMITS: ShadowGitSettings = {
   allowDriveRoot: false,
 };
 
-/** 规模扫描总时限：超时按超限保守拒用（真·整盘扫描必超时）。 */
+/** 规模扫描总时限：超时按**未判明**处理（scan-timeout），不销毁仓库。 */
 const ASSESS_TIMEOUT_MS = 30_000;
+/** scan-timeout 后的重试冷却：超时是**瞬时**的（I/O 抖动/机器繁忙），不能像
+ *  真超限那样一票否决整个进程生命周期 —— 冷却过后放行重扫一次。 */
+const SCAN_TIMEOUT_RETRY_MS = 120_000;
 /** 磁盘空闲跳过快照的告警节流（每 root）。 */
 const LOW_DISK_WARN_MS = 60_000;
 /** 影子仓库体积检测节流（每 root，挂在 snapshot 成功路径上）。 */
@@ -71,6 +74,8 @@ export class ShadowGit {
   private readonly locks = new Map<string, Promise<unknown>>();
   /** root → 判拒原因（进程生命周期内缓存；判拒后 ensure 直接返 null）。 */
   private readonly refusals = new Map<string, ShadowRefusal>();
+  /** root → scan-timeout 判拒时刻（冷却判据；见 ensure 的瞬时判据分支）。 */
+  private readonly scanTimeoutAt = new Map<string, number>();
   /** root → 上次低磁盘告警 ts（节流）。 */
   private readonly lowDiskWarnAt = new Map<string, number>();
   /** root → 上次仓库体积检测 ts（节流）。 */
@@ -82,6 +87,14 @@ export class ShadowGit {
   limits: ShadowGitSettings = { ...DEFAULT_LIMITS };
   /** 判拒回调（每次 ensure 命中拒绝态都触发，公告去重由调用方负责）。 */
   onRefused?: (root: string, refusal: ShadowRefusal) => void;
+  /** **恢复**回调：瞬时判拒（scan-timeout）冷却到期、重扫成功后触发。
+   *
+   *  为什么必须有它：调用方（SessionManager）按 root 记忆「已广播的判拒」并投影给
+   *  桌面行条 / 手机 pill，而那份记忆**只写不清**。改动前三个 reason 都是永久判据，
+   *  单向记忆自洽；`scan-timeout` 是第一个**瞬时**判据，其文案明确承诺「稍后会自动
+   *  重试并恢复」—— 没有这条回调，恢复后提示永不消失，用户被一句不再为真的话
+   *  一直挂着（2026-09-29 审核 A1/B3 独立指出）。 */
+  onRecovered?: (root: string) => void;
 
   /** root → 仓库目录名（sha1）；孤儿清扫按目录名反查活引用。 */
   static repoNameFor(root: string): string {
@@ -118,8 +131,21 @@ export class ShadowGit {
     // （SessionManager 按 root 去重公告），且不再触碰磁盘。
     const refused = this.refusals.get(root);
     if (refused) {
-      this.onRefused?.(root, refused);
-      return Promise.resolve(null);
+      // scan-timeout 是**瞬时**判据（没扫完 ≠ 太大）：冷却到期即摘除拒绝态与
+      // ready 记忆化，让本次调用重新扫一遍。真超限/drive-root 仍恒拒（它们的
+      // 判据由工作树规模决定，不会自己变好；规模真变了由用户重启或改设置触发）。
+      if (refused.reason === 'scan-timeout' && Date.now() - (this.scanTimeoutAt.get(root) ?? 0) > SCAN_TIMEOUT_RETRY_MS) {
+        this.refusals.delete(root);
+        this.scanTimeoutAt.delete(root);
+        this.ready.delete(root);
+        log.info('changes', 'shadow git scan-timeout cooldown elapsed; retrying assessment', { root });
+        // 通知调用方撤下「暂时不可用」的行条/pill —— 重扫若再失败会照常重新判拒，
+        // 故这里先撤后判是安全的（失败即立刻再广播一次判拒，UI 不会漏）。
+        this.onRecovered?.(root);
+      } else {
+        this.onRefused?.(root, refused);
+        return Promise.resolve(null);
+      }
     }
     let p = this.ready.get(root);
     if (p) return p;
@@ -176,13 +202,23 @@ export class ShadowGit {
     return p;
   }
 
-  /** 判拒：记入拒绝表（此后 ensure 直接返 null），drive-root/too-large 顺手
-   *  销毁磁盘上遗留的影子仓库释放空间（整盘 cwd 塞盘事故的清场路径）；
-   *  repo-too-large 保库（活会话基线仍可用，用户可经设置-存储页 gc/清理）。 */
+  /** 判拒：记入拒绝表（此后 ensure 直接返 null）。**销毁遗留影子仓库仅限
+   *  「该 root 确实不该有影子库」的两种**：drive-root（整盘 cwd）与 too-large
+   *  （真超限，整盘塞盘事故的清场路径）；repo-too-large 保库（活会话基线仍可
+   *  用），scan-timeout 也保库（见下）。
+   *
+   *  **scan-timeout 绝不可销毁**：它是「没扫完」，不是「太大」——判据本身不可信，
+   *  销毁等于用一次 I/O 抖动抹掉所有会话的 baseline 对象。2026-09-29 事故：
+   *  cyberslots 根（10115 文件 / 210MB，远低于 20 万 / 4GiB 两道闸）扫描超 30s
+   *  → 被归成 too-large → 整仓销毁（freedBytes 311MB）→ 527 份变更台账里 504 份
+   *  的 baselineHash 变成悬空引用 → diffStat 恒 `fatal: bad object` → 赛马审计
+   *  摘要恒为「（无文件改动）」→ 审计对空摘要判 FAIL、修复回环空转。 */
   private async refuse(root: string, refusal: ShadowRefusal): Promise<void> {
     this.refusals.set(root, refusal);
+    if (refusal.reason === 'scan-timeout') this.scanTimeoutAt.set(root, Date.now());
     let freedBytes = 0;
-    if (refusal.reason !== 'repo-too-large') {
+    const destructive = refusal.reason === 'drive-root' || refusal.reason === 'too-large';
+    if (destructive) {
       const gitdir = this.gitdirFor(root);
       try {
         if (existsSync(join(gitdir, 'HEAD'))) {
@@ -199,6 +235,8 @@ export class ShadowGit {
       files: refusal.files,
       bytes: refusal.bytes,
       freedBytes,
+      // 销毁与否是最要命的语义差别（悬空 baseline 全由它引起）—— 必须留痕可查。
+      destroyed: destructive,
     });
     this.onRefused?.(root, refusal);
   }
@@ -240,7 +278,9 @@ export class ShadowGit {
       return bytes > this.limits.maxBytes;
     };
     while (queue.length > 0) {
-      if (Date.now() > deadline) return { reason: 'too-large', files, bytes }; // 超时按超限保守拒
+      // 超时 = **没扫完**，判据不可信：单独给 scan-timeout，让 refuse() 走保库分支。
+      // 混进 too-large 会让一次 I/O 抖动销毁整仓（2026-09-29 事故，见 refuse 注释）。
+      if (Date.now() > deadline) return { reason: 'scan-timeout', files, bytes };
       const dir = queue.shift()!;
       let entries;
       try {
@@ -319,6 +359,22 @@ export class ShadowGit {
       const hash = wt.code === 0 ? wt.stdout.trim() || null : null;
       if (hash) this.checkRepoSize(root, gitdir);
       return hash;
+    });
+  }
+
+  /** 某快照 tree hash 是否仍可在库中解析。
+   *
+   *  用途：台账里的 `baselineHash` 是**裸引用**，快照对象可能已被销毁（见
+   *  refuse 的 scan-timeout 事故）或被 gc 清掉。悬空基线的后果是**静默**的：
+   *  diffStat 恒 `fatal: bad object` → 变更清单恒空 → 赛马审计摘要恒为
+   *  「（无文件改动）」。故调用方（ChangeTracker.onTurnStart）需要这个探针来
+   *  识别悬空并重拍基线 —— 不探就永远自愈不了。 */
+  async hasSnapshot(root: string, hash: string): Promise<boolean> {
+    return this.lock(root, async () => {
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return false;
+      const r = await this.git(gitdir, root, ['cat-file', '-e', `${hash}^{tree}`]);
+      return r.code === 0;
     });
   }
 
@@ -470,22 +526,49 @@ export class ShadowGit {
     }
   }
 
-  /** 回退单文件到快照（不在快照 = 删除该文件）。 */
-  async revertFile(root: string, hash: string, abs: string): Promise<void> {
+  /** 回退单文件到快照（不在快照 = 删除该文件）。
+   *
+   *  **hash 不可解析时必须是 no-op**：快照对象可能已被销毁（见 refuse 的
+   *  scan-timeout 事故）/被 gc 清掉，此时 `checkout` 与 `ls-tree` 都以 128
+   *  失败且 stdout 为空 —— 旧实现据此判「文件不在快照里」→ rmSync 删掉磁盘上
+   *  的用户文件（**数据丢失**，最小仓库实测复现）。故先花一次 cat-file 确认
+   *  快照存在，不存在就原样返回。
+   *
+   *  **返回值**：`true` = 磁盘确实动了（恢复或删除）；`false` = 未动（快照缺失
+   *  或命令异常）。调用方必须按它决定是否记「已回退」—— 旧签名返回 void，
+   *  调用方无条件 `done = true`，于是 no-op 也被计进 `reverted` 并把文件从台账
+   *  摘掉：**没回退却报成功**（2026-09-29 审核 A5/B5 独立指出，与本轮事故同型）。 */
+  async revertFile(root: string, hash: string, abs: string): Promise<boolean> {
     const rel = relative(root, abs).split('\\').join('/');
-    await this.lock(root, async () => {
+    return this.lock(root, async () => {
       const gitdir = await this.ensure(root);
-      if (!gitdir) return;
+      if (!gitdir) return false;
+      // 快照本体是否还在：不在 = 无从回退，绝不当作「不在快照 = 删除」。
+      const known = await this.git(gitdir, root, ['cat-file', '-e', `${hash}^{tree}`]);
+      if (known.code !== 0) {
+        log.warn('changes', 'revert skipped: snapshot object missing (dangling hash)', { root, hash, rel });
+        return false;
+      }
       const co = await this.git(gitdir, root, ['checkout', hash, '--', rel]);
-      if (co.code === 0) return;
+      if (co.code === 0) return true;
       // checkout 失败：文件在快照里存在则保守不动，否则=新建 → 删除。
+      // 只有 ls-tree **成功**且确认为空，才敢判「不在快照」；命令自身失败
+      // （128）时保守不动 —— 宁可回退不彻底，也不许删用户文件。
       const ls = await this.git(gitdir, root, ['ls-tree', hash, '--', rel]);
-      if (ls.code === 0 && ls.stdout.trim()) return;
+      if (ls.code !== 0) {
+        log.warn('changes', 'revert skipped: ls-tree failed, keeping file as-is', { root, hash, rel, code: ls.code });
+        return false;
+      }
+      if (ls.stdout.trim()) return false; // 快照里有此文件但 checkout 失败 → 保守不动
       try {
-        if (existsSync(abs)) rmSync(abs, { force: true });
+        if (existsSync(abs)) {
+          rmSync(abs, { force: true });
+          return true;
+        }
       } catch {
         /* ignore */
       }
+      return false; // 本就不存在 → 无可回退
     });
   }
 

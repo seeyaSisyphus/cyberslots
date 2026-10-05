@@ -1,12 +1,15 @@
 /**
  * @vitest-environment jsdom
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import type { RemoteFsListing } from '../rpc/protocol';
 import { FolderBrowser } from './FolderBrowser';
 import { client } from '../store/remoteStore';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('FolderBrowser 手机端目录多选与购物车', () => {
   let host: HTMLDivElement;
@@ -18,6 +21,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
     document.body.innerHTML = '';
   });
@@ -48,6 +52,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     const onPick = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={onPick} />);
@@ -76,6 +81,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     const onPick = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={onPick} />);
@@ -128,6 +134,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     const onPick = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={onPick} />);
@@ -182,6 +189,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
     vi.spyOn(client, 'call').mockResolvedValue(cListing);
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
     });
@@ -242,6 +250,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
     });
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
     });
@@ -295,6 +304,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     const onPick = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowser open={true} multi={false} onClose={vi.fn()} onPick={onPick} />);
@@ -325,6 +335,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     const onPick = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowser open={true} multi={false} onClose={vi.fn()} onPick={onPick} />);
@@ -362,6 +373,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
     vi.spyOn(client, 'call').mockResolvedValue(cListing);
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
     });
@@ -407,6 +419,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
     vi.spyOn(client, 'call').mockResolvedValue(cListing);
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
     });

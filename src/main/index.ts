@@ -31,6 +31,7 @@ import { refreshModelPricing } from './usage/pricing';
 import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
+import { ensureContextMenuRegistration } from './platform/contextMenu';
 import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteService, registerRemoteIpc } from './remote';
 import { toPublicSettings } from './remote/settingsProjection';
@@ -39,6 +40,8 @@ import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
 
 import { getDeviceMonitor } from './system/deviceMonitor';
+import { createDiagnosisTrigger } from './system/diagnostics';
+import { deviceMonitorConfigFromUser } from '@shared/deviceMetrics';
 import { handleIpc } from './util/ipcHandle';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
@@ -66,6 +69,7 @@ import {
 } from './windowState';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
 
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
@@ -528,6 +532,9 @@ function startApp(): void {
     setLogRetentionDays(settings.get().logRetentionDays);
     sweepOldShards();
     setMainLang(settings.get().language);
+    // 右键菜单启动自愈：偏好开启但注册表键被清理软件误删/换机丢失（或路径漂移）时
+    // 静默重注册对齐；查询失败/未开启不动注册表，失败只记日志不阻塞启动。
+    void ensureContextMenuRegistration(settings.get().contextMenuEnabled === true, settings.get().language);
     initNotificationCenter(settings, () => mainWindow);
     // 落盘失败（典型 ENOSPC）一等告警出口：通知中心（2026-09-15 磁盘写满事故
     // 曾 45 分钟 304 次写入失败无人知晓，最终截断 settings.json）。
@@ -585,6 +592,10 @@ function startApp(): void {
         .filter((g) => g.parentSessionId === parentSessionId)
         .flatMap((g) => Object.values(g.sessions).filter((sid): sid is string => !!sid)),
     );
+    // 宿主归档闸口：名下有进行中赛马的会话不可归档（主进程兜底，同因注入）。
+    sessions.setRaceActiveResolver((sessionId) =>
+      raceForUsage.list().some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
+    );
     webBrowser = new WebBrowserService(settings);
     // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
     // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），
@@ -594,7 +605,14 @@ function startApp(): void {
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
     // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
     app.on('select-client-certificate', (event, wc, url, list, callback) => {
-      if (!webBrowser?.ownsWebContents(wc.id)) { callback(); return; }
+      // Electron 44 起该事件也会为 net 模块请求与 utility process 请求派发，
+      // 此时 webContents 为 null（早期版本恒非 null）。无宿主视图即非内置浏览器
+      // partition 的请求，直接 callback() 放行。
+      //
+      // 注意 callback() 的语义是「**不提供**客户端证书继续请求」，不是「走 Chromium
+      // 默认证书选择」—— 本事件没有第二级默认选择，不选就是不选。对 net 请求而言这
+      // 正是升级前（事件不派发时）的行为，故语义与升级前一致。
+      if (!wc || !webBrowser?.ownsWebContents(wc.id)) { callback(); return; }
       if (list.length === 1 && list[0]) {
         event.preventDefault();
         log.info('web.cert', 'mTLS client certificate auto-selected', { url, subject: list[0].subjectName });
@@ -657,6 +675,28 @@ function startApp(): void {
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
+    // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteService
+    // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
+    // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
+    const deviceMonitor = getDeviceMonitor();
+    const diagnosisTrigger = createDiagnosisTrigger();
+    const applyDeviceThresholds = (s: AppSettings): void => {
+      deviceMonitor.setConfig(
+        deviceMonitorConfigFromUser(s.deviceMonitor.thresholdPercent, s.deviceMonitor.minDurationSec),
+      );
+    };
+    applyDeviceThresholds(settings.get());
+    deviceMonitor.start();
+    // 高负载进程归属诊断：越过阈值时抓一拍全机进程快照，回答「是本程序造成的
+    // 还是这台机器本来就需要这么多」。自带 10 分钟节流 + 单飞（见 createDiagnosisTrigger），
+    // 报告落 userData/logs/diagnostics/（JSON 全量明细 + 同名 .txt 人可读结论）。
+    deviceMonitor.onOverload((metrics) => diagnosisTrigger.onOverload(metrics));
+    deviceMonitor.onMetrics((metrics) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.deviceMetrics, metrics);
+      }
+    });
+    handleIpc(IPC.deviceGetMetrics, () => deviceMonitor.getLatestMetrics(), 'system.device');
     // 远程控制（docs/远程控制实施规格.md §4.2）：browser/computer 构造完成、
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
@@ -678,6 +718,9 @@ function startApp(): void {
       //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
       onSettingsChanged: (next) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
+        // 硬件告警阈值：手机端改的阈值必须与桌面路径同口径回流监控单例，
+        // 否则「显示已生效、判定未生效」会静默分裂到下次重启（或桌面任意一次写设置）。
+        applyDeviceThresholds(next);
       },
     });
     race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));
@@ -734,21 +777,25 @@ function startApp(): void {
       browser, computer, vision, skillService, pet, webBrowser,
       // 桌面改设置 → 与手机 RPC 路径同口径广播（渲染层经 onSettingsChanged 重载，
       // 在线手机端经 settings.updated 覆盖权威投影）。两条写入路径共用同一真源。
-      (next) => {
+      // `before` 用于「派生投影是否需重算」的 before/after 判定（模型展示黑名单：
+      // 目录缓存与各会话 runtime 都由它派生，漏了就会出现「桌面改了、手机端不更新」）。
+      (next, before) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
+        // 派生投影的副作用与手机 RPC 同一条链（remote 未启用时自然 no-op；
+        // `before` 缺省时被调方自身容忍，见 applyHiddenModelsSideEffects 注释）。
+        remote?.rpc.applyHiddenModelsSideEffects(before, next);
         remote?.push('settings.updated', toPublicSettings(next));
+        // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
+        applyDeviceThresholds(next);
+      },
+      // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
+      // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
+      (outcome) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.engineCliUpdateDone, outcome);
       },
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
-    const deviceMonitor = getDeviceMonitor();
-    deviceMonitor.start();
-    deviceMonitor.onMetrics((metrics) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send(IPC.deviceMetrics, metrics);
-      }
-    });
-    handleIpc(IPC.deviceGetMetrics, () => deviceMonitor.getLatestMetrics(), 'system.device');
 
     createWindow(settings.get());
     ensureTray();

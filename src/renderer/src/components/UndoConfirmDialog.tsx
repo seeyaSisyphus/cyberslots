@@ -100,13 +100,14 @@ export default function UndoConfirmDialog({
   }
 
   return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={close}>
-      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={close}>
+      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>
           <button
             onClick={close}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            aria-label={t('close')}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={16} />
           </button>

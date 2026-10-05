@@ -121,6 +121,28 @@ afterEach(async () => {
 });
 
 describe('QueuePanel 引导结果提示条：左缘对齐队列行正文列', () => {
+  it('★ steer 在途期间该项即被标 steering（出队逻辑据此跳过，杜绝同文本被再发一次）', async () => {
+    // 回归锚点（审核发现）：原实现是**IPC resolve 之后**才置 `steering`，而
+    // `dispatchNextQueued` 唯一的跳过判据就是 `!q.steering` —— steer 在途（主进程侧
+    // 文档提取 + 视觉转写 + 影子快照，最长约 90s）若撞上 turn.ended，同一段文本会被
+    // 当普通排队消息**再发一次**（模型收两遍、两条气泡，回执因该项已摘队而匹配不到）。
+    // 故这里用一个**永不 resolve** 的 IPC 复刻「在途」，断言标记此刻已置位。
+    window.cyberslots = {
+      ...window.cyberslots,
+      sessionSteer: vi.fn(() => new Promise<boolean>(() => undefined)),
+    };
+    const host = await mount();
+    await act(async () => {
+      steerButton(host).click();
+      // 让 click 处理链推进到 await IPC 处（微任务flush）。
+      await Promise.resolve();
+    });
+    const item = useChatStore.getState().queues[SID]?.[0];
+    expect(item?.steering, '在途期间必须已置 steering（否则会被出队重发）').toBe(true);
+    // 行内呈现「引导中…」，用户看得见这次正在注入。
+    expect(host.textContent).toContain('引导中');
+  });
+
   it('降级「已在队首」提示条带 pl-[19px]，与行正文列同列（不再顶到图标列）', async () => {
     const host = await mount();
     expect(host.textContent).toContain('等待发送 1');

@@ -9,6 +9,7 @@
 import { useEffect, useState } from 'react';
 import { Check, Pause, Pencil, Play, Target, Trash2 } from 'lucide-react';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
+import { cleanGoalObjective } from '@shared/goal';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -59,10 +60,10 @@ export default function GoalStatusPill({
   const active = goal?.status === 'active';
   const [, tick] = useState(0);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const [detailOpen, setDetailOpen] = useState(false);
   const [alsoStop, setAlsoStop] = useState(true);
   // 在途控制动作（按钮防重 + 就地位 BrandSpinner）；桌面 controlGoal 同语义。
   const [pendingAction, setPendingAction] = useState<GoalAction | null>(null);
-
   // 本地走表：引擎只在结算点（回合边界/goal 工具调用）推 timeUsedSeconds，
   // 两次推送间按墙钟外推（桌面 GoalBar 同法）。
   useEffect(() => {
@@ -77,6 +78,7 @@ export default function GoalStatusPill({
   }, [sessionId, goal]);
 
   if (!goal) return null;
+  const cleanObjective = cleanGoalObjective(goal.objective);
 
   let entry = clockLedger.get(sessionId);
   if (!entry || entry.objective !== goal.objective) {
@@ -176,21 +178,30 @@ export default function GoalStatusPill({
         <span className="flex h-5 w-5 shrink-0 items-center justify-center">
           <Target size={12} style={{ color: active ? 'var(--accent)' : 'var(--ink-faint)' }} />
         </span>
-        <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
+        <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
           {t(STATUS_KEY[goal.status] ?? 'goalPillActive')}
         </span>
-        <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-          {goal.objective}
-        </span>
-        {/* 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义；其余引擎无此字段 → 不显示。
-            手机 pill 无 hover，故上限直接随行呈现（`第 N 轮 · 上限 M`），不藏 tip。 */}
-        {goal.maxGoalRounds !== undefined && (
-          <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-soft)' }}>
+        {/* 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义，紧随状态呈现。
+            总轮次上限为引擎内部 cap，不占主行空间，仅显示当前轮次。
+            使用 font-sans tabular-nums 避免 monospace 对中文字形的基线偏移失真。 */}
+        {(goal.roundsStarted !== undefined || goal.maxGoalRounds !== undefined) && (
+          <span className="shrink-0 font-sans text-[11px] tabular-nums leading-[20px]" style={{ color: 'var(--ink-soft)' }}>
             {t('goalPillRoundCurrent', { n: goal.roundsStarted ?? 0 })}
-            <span style={{ color: 'var(--ink-faint)' }}> · {t('goalPillRoundCap', { m: goal.maxGoalRounds })}</span>
           </span>
         )}
-        <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+        <button
+          type="button"
+          onClick={() => {
+            haptics.impact('light');
+            setDetailOpen(true);
+          }}
+          className="min-w-0 flex-1 truncate text-left leading-[20px] transition active:opacity-60"
+          style={{ color: 'var(--ink-soft)' }}
+          aria-label={cleanObjective}
+        >
+          {cleanObjective}
+        </button>
+        <span className="shrink-0 font-mono text-[10.5px] tabular-nums leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
           {fmtElapsedSec(entry.shown)}
         </span>
         {!claudeBlockedTerminal &&
@@ -200,13 +211,24 @@ export default function GoalStatusPill({
         {onEdit && (!busy || goalLiveEdit) &&
           actionBtn('edit', t('goalEdit'), <Pencil size={12} />, () => {
             haptics.impact('light');
-            onEdit(goal.objective);
+            onEdit(cleanObjective);
           })}
         {actionBtn('clear', t('goalDelete'), <Trash2 size={12} />, () => {
           haptics.impact('light');
           setDeleteOpen(true);
         }, true)}
       </div>
+      {/* 目标内容弹框：**只读展示**（无「复制正文」按钮）—— 目标正文已在 rail 与弹框
+          里完整可见，复制入口属冗余；弹框只需「关闭」一个动作；纯查看禁用背景毛玻璃模糊（保持底层对话清晰可见）。 */}
+      <ConfirmDialog
+        open={detailOpen}
+        title={t('goalDetailTitle')}
+        message={cleanObjective}
+        cancelLabel={t('close')}
+        portal
+        backdropBlur={false}
+        onClose={() => setDetailOpen(false)}
+      />
       <ConfirmDialog
         open={deleteOpen}
         title={t('goalDeleteTitle')}
@@ -214,6 +236,7 @@ export default function GoalStatusPill({
         confirmLabel={t('goalDeleteConfirm')}
         danger
         busy={pendingAction === 'clear'}
+        portal
         onConfirm={confirmDelete}
         onClose={() => setDeleteOpen(false)}
       >

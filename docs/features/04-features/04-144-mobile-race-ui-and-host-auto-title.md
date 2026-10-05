@@ -73,6 +73,21 @@
   - 优先展示赛马任务的真实描述/标题，右侧靠齐展示当前环节名与耗时标签；
   - 左侧马头图标圆片同步升级为 `RaceHorseOrbitIcon`，运行态自驱引力星芒公转，被打断时右侧明确展示「已停止」。
 
+#### 4.1 多赛马自适应聚合卡片（功能设计遗漏补齐）
+
+- **根因**：提示条最初按「单条即时通知条」定位设计，过滤后直接 `.sort((a,b) => b.updatedAt - a.updatedAt)[0]` 取最新一场 —— 末尾的 `[0]` 切片把其余赛马整体丢弃。多场并发（或在跑 + 待决策并存）时，用户无法在首页感知其余赛马的态势与待办。属**功能设计遗漏**：只规划了单场展示，漏了多场并发的信息架构。
+- **行动紧迫度排序真源**：
+  - `racePriorityScore(r)`：待决策/待定稿（3）> 异常 / 未交付 / 打断（2）> 进行中（1）；
+  - `compareHomeRace(a, b)`：先比紧迫度，同级内按 `updatedAt` 降序；
+  - `isRaceRunning(r)`：统一「正在跑」判据（未终结且无任何需人工介入的状态），供**多场头部 / 展开列表行 / 单场卡片**三处消费 —— 三处同口径是硬要求，否则同一场赛马在头部与列表行会呈现不同的状态指示（星轨 vs 静态点）。
+- **自适应形态（1 场直显 / 多场手风琴）**：
+  - 仅 1 场：保持原有单行直显（圆片动效 + 任务标题 + 右侧环节名），零新增层级；
+  - ≥2 场：升级为聚合卡片。收起态单行呈现「`{n}` 场赛马进行中」+ 紧急徽标（按 **待决策琥珀呼吸 > 失败红 > 打断琥珀** 择一显示，与 `RowIndicator` 的状态映射同源）+ 右侧 `展开 ⌵`；点击头部经 `CollapsibleGroup` 播放 240ms 平滑展开，逐场展示状态指示、任务标题与环节名，点击任一行直达 `#race/:id`。
+- **展开列表限高内滚**：`no-scrollbar max-h-[232px] overflow-y-auto overscroll-contain`。两条理由缺一不可：① 防长列表把下方会话区顶出视口；② `SwipeRail` 离场动画（`.rail-row-out`）首帧 `max-height: 320px` —— 卡片总高必须低于它，否则左滑隐藏时会被先钳到 320px 再收拢（高度跳变）。内滚用 `no-scrollbar` 而非显式滚动条：避免滚动条出现/消失造成横向宽度抖动（同 §4.98 轻量滚动条口径）。
+- **批量 Snooze 与撤销**：外层 `SwipeRail` 左滑一键隐藏当前全部可见赛马，逐个按 `raceNoticeSignature` 落库 `raceNoticeDismissed`（签名机制保障「有新进展自动重现」）；撤销**刻意依赖闭包捕获** —— `SwipeRail` 把 `onUndoDismiss` 作为函数对象存进 toast，闭包内的可见集仍是关闭前的非空快照。改用 ref 记「本次关掉了谁」反而更差：第二批关闭会覆盖 ref，点旧 toast 的撤销会跨批次串味。
+- **i18n 四处齐备**：`raceHomeMultiTitle` / `raceHomeMultiDecision` / `raceHomeMultiAttention` / `raceHomeExpand` / `raceHomeCollapse` 在手机端 `zh.ts` / `en.ts` / `types.ts` 与桌面 `src/renderer/src/i18n/domains/race.ts` 同步补齐，占位符 `{n}` 双端与端内严格一致；英文采用分词形式（`{n} awaiting decision` / `{n} needing attention`）规避单复数动词一致性。
+- **测试**：`mobile/src/pages/HomePage.raceStrip.test.tsx` 新增「多场聚合收起/展开 + 优先级排序 + 批量隐藏与撤销」用例（全套件 5/5 PASS）；`HomePage.raceNoticeDismiss.test.tsx` 10/10 PASS 保证单场契约零回归；按契约 203 做三处变异自检（撤销改 no-op / 砍掉优先级排序 / 砍掉多场分支）**逐条确认转红**后还原复验绿。
+
 ### 5. 手机端首发赛马宿主会话自动命名（Commit `0e2eb6c`，`src/main/remote/rpcHandler.ts`）
 
 - **问题根因**：
@@ -112,9 +127,11 @@
    - 验证 interrupted 打断态与 done 完成态不渲染活跃公转动画；
    - 验证选手区进行中引擎图标挂载行星 Loading，已完成选手显示「已冲线 🏁」；
    - 验证顶栏纯图标返回、纯图标中止、单行大标题且所属对话解耦移出。
-2. **`mobile/src/pages/HomePage.raceStrip.test.tsx`（3/3 PASS）**：
+2. **`mobile/src/pages/HomePage.raceStrip.test.tsx`（5/5 PASS）**：
    - 验证首页赛马条移除「赛马进行中」和「进入赛场」等文字噪声，优先展示标题与环节名；
-   - 验证进行态赛马图标挂载公转 Loading 动效，打断态显示「已停止」。
+   - 验证进行态赛马图标挂载公转 Loading 动效，打断态显示「已停止」；
+   - 验证多场（≥2）赛马聚合卡片默认收起、展示「{n} 场赛马进行中」与紧急徽标、点击展开全量列表且待决策赛马按行动紧迫度排在首位；
+   - 验证批量左滑隐藏后逐个落库关闭签名、点 Toast「撤销」完整还原（闭包快照不读已为空的可见集）。
 3. **`mobile/src/components/RaceStatusPill.render.test.tsx`（1/1 PASS）**：
    - 验证 Rail 行条赛马图标挂载行星 Loading，无独立小黄点，环节名在右侧且无「赛马 · 」前缀。
 4. **`mobile/src/components/RaceStatsCard.test.tsx`（1/1 PASS）**：

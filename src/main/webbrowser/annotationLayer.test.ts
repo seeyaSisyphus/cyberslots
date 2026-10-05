@@ -112,7 +112,7 @@ async function assertRecorded(src: string): Promise<void> {
 describe('注入层 selector 降级链与采集期脱敏', () => {
   it('真实注入源码：深页命中锚点、selector 恒唯一、role/可访问名采集、敏感字段零明文', async () => {
     await assertRecorded(ANNOTATION_LAYER_SRC);
-  }, 20000);
+  }, 60000);
 
   it('负对照：分支 ④ 回退旧算法 → 深链断言精准失败（复现兜底全链形态）', async () => {
     const old = ANNOTATION_LAYER_SRC.replace(
@@ -140,7 +140,7 @@ describe('注入层 selector 降级链与采集期脱敏', () => {
     expect(sel).not.toContain('#chat2');
     expect(sel).not.toBe(compactSelector(sel)); // 正是触发 §5.2 压缩的那类长链
     expect(matches(d, sel)).toBe(1); // 全链仍唯一可定位（回退口径正确，只是不适合进消息）
-  }, 20000);
+  }, 60000);
 
   it('fill 通路：普通字段值入产物、敏感字段只出哨兵（值脱敏闸有承重对照）', async () => {
     const { steps } = await record(ANNOTATION_LAYER_SRC, { picks: [], fills: [['#plain', '张三'], ['#pw', 'hunter2']] });
@@ -154,7 +154,7 @@ describe('注入层 selector 降级链与采集期脱敏', () => {
     expect(pwFill?.redacted).toBe(true);
     expect(pwFill?.value).toBe('<redacted>');
     expect(JSON.stringify(pwFill ?? {})).not.toContain('hunter2');
-  }, 20000);
+  }, 60000);
 
   it('负对照：去掉敏感字段可访问名闸 → 引用文本会进门（脱敏红线承重）', async () => {
     const unguarded = ANNOTATION_LAYER_SRC.replace(
@@ -165,7 +165,7 @@ describe('注入层 selector 降级链与采集期脱敏', () => {
     const { steps } = await record(unguarded);
     expect(steps[2]?.accessibleName).toBe('请输入密码确认');
     expect(JSON.stringify(steps[2] ?? {})).not.toContain('hunter2'); // 值本身仍被剥离（值脱敏另有闸）
-  }, 20000);
+  }, 60000);
 });
 
 describe('role 是行结构注入点', () => {

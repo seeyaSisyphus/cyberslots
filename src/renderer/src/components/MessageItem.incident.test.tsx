@@ -33,6 +33,12 @@ import {
   MD_FENCE_INCIDENT_TEXT,
   mdIncidentShapeOf,
 } from '../../../shared/mdFenceIncident';
+import {
+  MD_FENCE_OUTER_INCIDENT_EXPECTED,
+  MD_FENCE_OUTER_INCIDENT_SHAPE,
+  MD_FENCE_OUTER_INCIDENT_SHAPE_SEQ,
+  MD_FENCE_OUTER_INCIDENT_TEXT,
+} from '../../../shared/mdFenceOuterIncident';
 
 const textMsg = (text: string): UnifiedMessage =>
   ({ kind: 'text', id: 'fixture-202deffe', turnId: 1, text, createdAt: 1 }) as UnifiedMessage;
@@ -125,6 +131,53 @@ describe('事故固件（桌面端）：正文不得被误渲染成代码块', (
       expect(counts[tag], `结构节点 ${tag} 计数应与共享快照一致`).toBe(n);
     }
     expect(shape).toEqual([...MD_FENCE_INCIDENT_SHAPE_SEQ]);
+    expect(shape.join('\n')).not.toContain('```');
+  });
+});
+
+/**
+ * 形态 D 事故固件（桌面端）—— 2026-10-01 判据升级验收。
+ *
+ * 输入是 `@shared/mdFenceOuterIncident` 的逐字节原文（会话 af0ab84c…／消息
+ * 7de407fc-…，73 行 / 2422 字符）：第 0 行 ` ``` ` 粘着正文首句，与第 21 行合法闭栏
+ * 错误配对 → 吞掉 1–20 行正文。修复 = 只摘第 0 行 → 两个 ASCII 线框图重配为 21/27、43/49。
+ */
+describe('形态 D 事故固件（桌面端）：错位外层围栏修复', () => {
+  it('h3 标题归位、有序列表归位、两个 ASCII 线框图成为 pre', async () => {
+    await render(textMsg(MD_FENCE_OUTER_INCIDENT_TEXT));
+
+    // ① 三个 h3 标题（事故形态：整篇落进一个 code 节点，一个标题都没有）
+    const h3s = [...host.querySelectorAll('h3')];
+    expect(h3s).toHaveLength(MD_FENCE_OUTER_INCIDENT_EXPECTED.headings);
+    expect(h3s.some((h) => h.textContent?.includes('问题根因剖析'))).toBe(true);
+    expect(h3s.some((h) => h.textContent?.includes('设计重构方案对比'))).toBe(true);
+
+    // ② 正文列表项归位
+    const listItems = host.querySelectorAll('ol > li, ul > li');
+    expect(listItems.length).toBeGreaterThanOrEqual(5);
+    expect(host.textContent).toContain('为什么离 Key 太远');
+
+    // ③ 两个 ASCII 线框图成为 pre
+    const pres = [...host.querySelectorAll('pre')];
+    expect(pres).toHaveLength(MD_FENCE_OUTER_INCIDENT_EXPECTED.pres);
+    expect(pres.some((p) => p.textContent?.includes('标准模式'))).toBe(true);
+
+    // ④ 无巨型代码卡；关键正文句落在 pre 之外
+    for (const p of pres) expect((p.textContent ?? '').length).toBeLessThan(500);
+    const outsideText = [...host.querySelectorAll('p, li, h3, h4')].map((el) => el.textContent ?? '').join('\n');
+    expect(outsideText).toContain('问题根因剖析');
+    expect(outsideText).toContain('亲密性原则');
+  });
+
+  it('mdast 形状快照：与手机端断言**同一**快照（双端同源）', async () => {
+    await render(textMsg(MD_FENCE_OUTER_INCIDENT_TEXT));
+    const shape = mdIncidentShapeOf(host);
+
+    const counts = shape.reduce<Record<string, number>>((m, t) => ((m[t] = (m[t] ?? 0) + 1), m), {});
+    for (const [tag, n] of Object.entries(MD_FENCE_OUTER_INCIDENT_SHAPE)) {
+      expect(counts[tag], `结构节点 ${tag} 计数应与共享快照一致`).toBe(n);
+    }
+    expect(shape).toEqual([...MD_FENCE_OUTER_INCIDENT_SHAPE_SEQ]);
     expect(shape.join('\n')).not.toContain('```');
   });
 });

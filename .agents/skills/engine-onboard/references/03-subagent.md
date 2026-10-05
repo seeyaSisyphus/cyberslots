@@ -11,7 +11,7 @@
 toolName.toLowerCase() === 'task'  ||  toolKind === 'task'  ||  !!content.progress
 ```
 
-**三选一即可**：omp 走 `toolName='task'`，claude/kimi/opencode 走 `toolKind='task'`，
+**三选一即可**：omp 走 `toolName='task'`，claude/kimi/opencode/dsh 走 `toolKind='task'`，
 codex/KAP 走 `toolName='subagent' + toolKind='task'`。
 
 > ⚠️ **终态 upsert 必须原样保留 `progress`**：否则卡会从 TaskCard 掉回普通工具行
@@ -109,23 +109,36 @@ kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事�
 
 | 维度 | claude | codex | kimi KAP | opencode | omp | kimi ACP† | dsh | antigravity（冻结） |
 |---|---|---|---|---|---|---|---|---|
-| 任务书全文 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ⚠️ 自建 2000 字截断，不走 `captureTaskPrompt` |
-| 角色/类型名 | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ |
-| 过程流 transcript | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| 摘要进度行 | ✅ | ⚠️ 仅 line | ✅ | ⚠️ 仅 line | ⚠️ 仅 line | ❌ | ❌ | ⚠️ 固定文案 |
-| 结果 | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ❌ | ❌ 回合末统一收卡 |
-| 子会话 id | ⚠️ 内部 | ✅ 内部 | ✅ 内部 | ✅ 内部 | ⚠️ jobId | ❌ | ❌ | ✅ `conversation_id` |
-| transcript **落盘路径** | ⚠️ 异步子代理 outputFile 轮询（只进进度行） | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ `log_uri` 未读 |
+| 任务书全文 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ 自建 2000 字截断，不走 `captureTaskPrompt` |
+| 角色/类型名 | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ 协议无此入参 | ✅ |
+| 过程流 transcript | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ | ✅ 父流不转发 → **运行中实时流**（`session/follow` subagent 地址 + `assistantStream`，openChild 同款）＋ 结算兜底（流未覆盖时 `turnOutline` 预览补齐） | ❌ |
+| 摘要进度行 | ✅ | ⚠️ 仅 line | ✅ | ⚠️ 仅 line | ⚠️ 仅 line | ❌ | ✅ 同上（末回合产出的首行） | ⚠️ 固定文案 |
+| 结果 | ✅ | ✅ | ✅ | ✅ | ✅ | ⚠️ | ✅ 结算通知的收尾正文 | ❌ 回合末统一收卡 |
+| 子会话 id | ⚠️ 内部 | ✅ 内部 | ✅ 内部 | ✅ 内部 | ⚠️ jobId | ❌ | ✅ `subagent/catalog` 的 `childId` | ✅ `conversation_id` |
+| transcript **落盘路径** | ⚠️ 异步子代理 outputFile 轮询（只进进度行） | ❌ | ❌ | ❌ | ❌ | ❌ | ⚠️ 子会话自有 `session.v*.jsonl.zstd`（**父流不可达**；本端另经**子会话 follow 实时流** + 一次性 `session/projections`，不直读日志） | ❌ `log_uri` 未读 |
 | 可回放 / 导出 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| 状态机完整性 | ✅ | ✅ | ✅ | ✅ | ⚠️ 文本回执嗅探 | ❌ | ❌ | ⚠️ 派发 + 回合末收卡 |
-| 用量并入父回合 + 按模型分账 | ✅ 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 2026-09-21（此前**全丢**） | ⚠️ 引擎会话级增量隐含（协议无子代理用量字段，无法分账） | — | — | ❌ 冻结 |
+| 状态机完整性 | ✅ | ✅ | ✅ | ✅ | ⚠️ 文本回执嗅探 | ❌ | ✅ 派发（catalog）+ 终态（结算通知） | ⚠️ 派发 + 回合末收卡 |
+| 用量并入父回合 + 按模型分账 | ✅ 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 2026-09-21（此前**全丢**） | ⚠️ 引擎会话级增量隐含（协议无子代理用量字段，无法分账） | — | ❌ 父流无该通道（卡面用量另经子会话 `tokenUsage` 只读补齐，**不并入**父回合账） | ❌ 冻结 |
 | 角色模型配置 | ✅ hotApply | ✅ spawn 级 | ✅ unified | ✅ 全局 env | ✅ config overlay | ❌ | ❌ | ❌ |
-| 并发 / 嵌套 | 并发✅ 嵌套只留一行 | 并发✅ 孙代理静默丢 | 并发✅ | 并发✅ 孙代不订阅 | fanout 拆 N 卡 | — | — | 多卡 / 嵌套无表达 |
+| 并发 / 嵌套 | 并发✅ 嵌套只留一行 | 并发✅ 孙代理静默丢 | 并发✅ | 并发✅ 孙代不订阅 | fanout 拆 N 卡 | — | 并发✅（每 child 一条 catalog + 一条结算通知） | 多卡 / 嵌套无表达 |
 
 > † kimi ACP 已于 2026-09 移除（引擎只剩 KAP 通道），此列仅作历史对照。
 >
 > **没有任何引擎暴露可回放的子会话 transcript 路径** —— 子代理过程只活在该卡的内容里
 > （随消息落盘），没有独立文件。新引擎不必为此努力，但要如实登记。
+>
+> **dsh 的父流子代理面**（与「引擎无此概念」的写法区分开）：跟随父会话的那一条
+> `session/follow` 流上，关于一个子代理只有三样东西 ——
+> `subagent/catalog`（创建事实：`childId` / `mode` / `label`）、
+> `tool/result` 的 `started subagent <id>`（派发回执）、
+> `user/message{source.kind:'subagent-settled'}`（终态：`summary` + 子代理收尾正文）。
+> **父流没有 callId ↔ childId 的显式关联**，适配层靠 `label === description` 缝合
+> （`DshAdapter.attachSubagentCatalog`）。过程流 / 用量 / 模型在父流没有 —— 本端用
+> **子会话 follow 实时流**（`session/follow` 的 subagent 地址 + `assistantStream`，
+> 官方 openChild 同款；认领即开、收卡即收）补运行中明细，收卡后再以
+> **一次性** `session/projections(childId)` 兜底权威模型/用量
+> （`DshAdapter.hydrateSubagent`）；**角色**则全链无此
+> 概念（工具无角色入参、父/子投影都不带），如实不产。
 
 ## 6. 拿不到时的正确写法
 
@@ -134,5 +147,6 @@ kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事�
 | 任务书拿不到 | `content.text` 承载任务书 + `receipt:true` 正名「派发回执」，并在矩阵写 `waived` + 机制理由 |
 | 过程流拿不到 | 矩阵写 `waived`（附「上游协议不暴露子代理流」的**证据**，如源码位置或报文），卡上给一句诚实的固定文案（例：「已派发，子代理后台运行中（headless 不回传过程流）」） |
 | 结果拿不到 | 同上；回合末统一收卡，**不要**让卡永远 `in_progress` |
+| 派发回执会留作结论 | 收卡时**必须**用结果或引擎自己的结算陈述覆盖 `content.text` —— 否则「结果摘要」栏会显示 `started subagent <id>`（dsh 真机回放实测到的假结果） |
 
 **绝不允许**：为了「看起来完整」而伪造过程流 / 结果，或给无终态事件的通道打 `background`。

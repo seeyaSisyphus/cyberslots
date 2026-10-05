@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 
 import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 
 import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult, RemoteScreencastInputConfigureRequest } from '@shared/ipc';
@@ -122,10 +123,13 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
     const win = BrowserWindow.fromWebContents(e.sender);
     const res = await dialog.showSaveDialog(win ?? BrowserWindow.getAllWindows()[0]!, {
       title: 'CyberSlots LAN Relay Certificate',
-      defaultPath: 'cyberslots-lan-relay.crt',
+      // Electron 43 起未传 defaultPath 会强制从「下载」目录起且不再记忆上次目录
+      // （见 dialogDir 模块注释）：回填上次导出的目录，保留旧行为。
+      ...withRememberedDir(DialogDirKey.ExportLanCert, 'cyberslots-lan-relay.crt'),
       filters: [{ name: 'Certificate', extensions: ['crt', 'pem'] }],
     });
     if (res.canceled || !res.filePath) return null;
+    rememberDirFrom(DialogDirKey.ExportLanCert, res);
     writeFileSync(res.filePath, pem, 'utf8');
     log.info(SCOPE, 'lan relay cert exported', { filePath: res.filePath });
     return res.filePath;

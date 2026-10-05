@@ -22,6 +22,7 @@ function overloaded(overrides: Partial<DevicePerformanceMetrics> = {}): DevicePe
     isOverloaded: true,
     overloadDurationSec: 20,
     timestamp: Date.now(),
+    thresholdPercent: 90,
     ...overrides,
   };
 }
@@ -120,6 +121,37 @@ describe('DeviceOverloadIndicator', () => {
     expect(document.querySelector('[data-testid="device-overload-sheet"]')).toBeNull();
   });
 
+  it('持续时长超 1 分钟显示分秒（共用 fmtDurationShort，不裸报秒数）', () => {
+    act(() => {
+      useRemoteStore.setState({ deviceMetrics: overloaded({ overloadDurationSec: 461 }) });
+    });
+    const host = renderIndicator();
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-testid="device-overload-indicator"]')?.click();
+    });
+
+    const sheet = document.querySelector('[data-testid="device-overload-sheet"]');
+    expect(sheet).toBeTruthy();
+    // 461s → "7m 41s"（契约 241 口径）；裸 "461" 或 "461 秒" 均不得出现
+    expect(sheet?.textContent).toContain('7m 41s');
+    expect(sheet?.textContent).not.toContain('461');
+  });
+
+  it('时长原样透传：0 值不得被兜底成 15s（曾把失真读数伪装成正常计时）', () => {
+    act(() => {
+      useRemoteStore.setState({ deviceMetrics: overloaded({ overloadDurationSec: 0 }) });
+    });
+    const host = renderIndicator();
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-testid="device-overload-indicator"]')?.click();
+    });
+
+    const sheet = document.querySelector('[data-testid="device-overload-sheet"]');
+    expect(sheet).toBeTruthy();
+    expect(sheet?.textContent).toContain('0s');
+    expect(sheet?.textContent).not.toContain('15s');
+  });
+
   it('英文环境下抽屉不含硬编码中文（契约 206）', () => {
     useI18nStore.getState().setLocale('en');
     act(() => {
@@ -134,7 +166,7 @@ describe('DeviceOverloadIndicator', () => {
     expect(sheet).toBeTruthy();
     expect(sheet?.textContent).toContain('Used');
     expect(sheet?.textContent).toContain('Total');
-    expect(sheet?.textContent).toContain('cores');
+    expect(sheet?.textContent).toContain('CPU Usage');
     expect(sheet?.textContent).not.toMatch(/[\u4e00-\u9fff]/);
   });
 
@@ -150,5 +182,31 @@ describe('DeviceOverloadIndicator', () => {
       useRemoteStore.setState({ deviceMetrics: null });
     });
     expect(host.querySelector('[data-testid="device-overload-indicator"]')).toBeNull();
+  });
+
+  it('抽屉内按真实水位独立精准着色：仅超标项显示 text-warn，未超标项保持中性', () => {
+    act(() => {
+      useRemoteStore.setState({
+        deviceMetrics: overloaded({ cpuPercent: 95, memoryPercent: 40, thresholdPercent: 90 }),
+      });
+    });
+    const host = renderIndicator();
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-testid="device-overload-indicator"]')?.click();
+    });
+
+    const sheet = document.querySelector('[data-testid="device-overload-sheet"]');
+    expect(sheet).toBeTruthy();
+    // CPU 95% >= 90%：带 text-warn
+    const cpuEl = sheet?.querySelector('.tabular-nums');
+    expect(cpuEl?.textContent).toBe('95%');
+    expect(cpuEl?.className).toContain('text-warn');
+
+    // 内存 40% < 90%：不带 text-warn，为 text-ink
+    const allNums = sheet?.querySelectorAll('.tabular-nums');
+    const memEl = allNums?.[1];
+    expect(memEl?.textContent).toBe('40%');
+    expect(memEl?.className).not.toContain('text-warn');
+    expect(memEl?.className).toContain('text-ink');
   });
 });

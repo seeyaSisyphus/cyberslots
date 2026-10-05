@@ -1,5 +1,5 @@
 import { memo } from 'react';
-import { FoldVertical } from 'lucide-react';
+import { CircleAlert, FoldVertical } from 'lucide-react';
 import { BrandSpinner } from './brand';
 import { useT } from '../i18n';
 import { parseCompaction, isBareCompactionMarker } from '@shared/compaction';
@@ -24,6 +24,34 @@ export const CompactionCard = memo(function CompactionCard({
   // 判定用**清洗后的** fallbackTitle（历史合并形态「正在压缩上下文…已压缩上下文」
   // 清洗完同样是纯标记）。
   const fallback = parsed && !isBareCompactionMarker(parsed.fallbackTitle) ? parsed.fallbackTitle : undefined;
+
+  // 压缩失败 / 未发生压缩（2026-09-30 事故）：压缩回合被上游拒收（400 超窗）时
+  // 引擎不会发 compact_boundary，卡由适配器在**回合收尾**兜底下发
+  // （ClaudeAdapter.finishTurn）——「没压成」绝不能落到下面「已压缩上下文」标签上。
+  //
+  // **必须排在「进行中」判定之前**：终态卡的标题往往仍是「正在压缩上下文…」
+  // （中断/重启留下的卡由加载期收敛成 canceled，标题不改；dispose 路径也不会补
+  // 完成帧），而下面那条 in_progress 判据是 `status !== 'completed' && parsed 是
+  // 进行态` —— 它会把这些**终态**卡重新判成进行中，令本分支永不可达（审核实证）。
+  if (status === 'failed' || status === 'canceled') {
+    const failed = status === 'failed';
+    return (
+      <div
+        className={`w-full rounded-2xl border bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] select-none ${failed ? 'border-err/35' : 'border-line/35'} ${className}`}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {failed ? (
+            <CircleAlert size={13} className="shrink-0 text-err" />
+          ) : (
+            <FoldVertical size={13} className="shrink-0 text-ink-faint" />
+          )}
+          <span className={`font-medium truncate ${failed ? 'text-err' : 'text-ink-soft'}`}>
+            {failed ? t('contextCompactFailed') : t('contextNotCompacted')}
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   // 如果状态明确为进行中，或者解析出进行态且未标为已完成
   const inProgress = status === 'in_progress' || (status !== 'completed' && parsed?.status === 'in_progress');

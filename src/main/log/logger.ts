@@ -20,7 +20,7 @@
  */
 
 import { app } from 'electron';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -55,6 +55,71 @@ const REDACTED = '<redacted>';
 
 let dirReady = false;
 let writeFailureReported = false;
+
+/**
+ * stdio 熔断位 —— 「日志系统自身故障绝不外抛」这条契约的关键实现。
+ *
+ * 父进程/终端管道断开后，`console.*` 写 stdio 会撞 EPIPE。若该异常逃出日志系统，
+ * 就会触发 `uncaughtException`，而处理器（index.ts）又是记一条
+ * `log.error('app.error', …)` —— 于是每条日志都制造一次新异常，形成自激循环，
+ * 并且 `appendFileSync` 同步写盘把主进程拖成满核。两次实测：
+ *   2026-10-01  一夜 1,153,226 条 / 951MB（`logs/main-2026-10-01.jsonl`）
+ *   2026-10-03  33,799,385 行 / 27.8GB（`logs/main-2026-10-03.jsonl`）
+ *
+ * **为什么不能只靠 try/catch（2026-10-03 实测坐实）**：管道断开时 EPIPE 并非从
+ * `console.*` 同步抛出，而是由流异步 emit `'error'`。同步 try/catch 一次都命中不了
+ * （对照实验：仅 try/catch → 逃逸 154 次 uncaughtException、熔断位恒 false；
+ * 挂上 `'error'` 监听 → 逃逸 0 次、首次命中即熔断）。故熔断必须**同时**由
+ * 「stdio 的 'error' 事件」与「同步抛」两条路径置位，缺一即失效。
+ *
+ * 管道断开在进程生命周期内不可恢复，故熔断后不做任何自动重试；文件落盘通道
+ * 不受影响，该记的日志一条不少。
+ */
+let mirrorBroken = false;
+
+/** 置位熔断（幂等）。两条失效路径共用同一出口。 */
+function tripMirror(): void {
+  mirrorBroken = true;
+}
+
+/**
+ * 给 stdio 挂 `'error'` 监听 —— 熔断的**主路径**（异步 EPIPE 唯一可捕获点）。
+ *
+ * 只挂监听不做任何写操作：流 error 一旦有监听即不再抛成 uncaughtException，
+ * 我们借此把它转成熔断信号。stdio 可能缺失（GUI 子系统 / 已关闭），全程防御。
+ *
+ * 挂载是**替换式**的：模块被重新求值（单测 `vi.resetModules()`）时先摘掉上一代
+ * 监听再挂新监听，避免监听器堆积（MaxListeners 告警）与「旧代监听把熔断位置到
+ * 已废弃模块上、当前模块反而永不熔断」的失真。
+ */
+const STDIO_WATCH_KEY = Symbol.for('cyberslots.logger.stdioWatch');
+
+function watchStdioErrors(): void {
+  const registry = globalThis as unknown as Record<symbol, { stream: NodeJS.WriteStream; handler: () => void }[] | undefined>;
+  for (const prev of registry[STDIO_WATCH_KEY] ?? []) {
+    if (typeof prev.stream.off === 'function') prev.stream.off('error', prev.handler);
+  }
+  const attached: { stream: NodeJS.WriteStream; handler: () => void }[] = [];
+  for (const stream of [process.stdout, process.stderr]) {
+    if (!stream || typeof stream.on !== 'function') continue;
+    const handler = (): void => tripMirror();
+    stream.on('error', handler);
+    attached.push({ stream, handler });
+  }
+  registry[STDIO_WATCH_KEY] = attached;
+}
+watchStdioErrors();
+
+/** 永不外抛的 console 出口（熔断后直接静默丢弃）。 */
+function safeConsole(kind: 'log' | 'warn' | 'error', ...args: unknown[]): void {
+  if (mirrorBroken) return;
+  try {
+    console[kind](...args);
+  } catch {
+    // 同步抛路径（部分平台/流实现）：熔断，杜绝「记日志 → 抛异常 → 再记日志」自激。
+    tripMirror();
+  }
+}
 
 /** 日志根目录（userData/logs）。app ready 前不可调用写路径。 */
 export function logDir(): string {
@@ -112,7 +177,7 @@ function writeLine(file: string, line: string): void {
     // 日志写失败绝不外抛（避免反过来弄崩业务链路），console 只报一次。
     if (!writeFailureReported) {
       writeFailureReported = true;
-      console.error('[log] write failed (further failures muted):', err);
+      safeConsole('error', '[log] write failed (further failures muted):', err);
     }
   }
 }
@@ -122,9 +187,9 @@ function mirror(level: LogLevel, scope: string, msg: string, data?: LogData, err
   const extra: unknown[] = [];
   if (data !== undefined) extra.push(data);
   if (err !== undefined) extra.push(err);
-  if (level === 'error') console.error(text, ...extra);
-  else if (level === 'warn') console.warn(text, ...extra);
-  else console.log(text, ...extra);
+  if (level === 'error') safeConsole('error', text, ...extra);
+  else if (level === 'warn') safeConsole('warn', text, ...extra);
+  else safeConsole('log', text, ...extra);
 }
 
 function buildLine(ts: Date, level: LogLevel, scope: string, msg: string, data?: LogData, err?: unknown): string {
@@ -156,7 +221,7 @@ function record(
   } catch (err) {
     if (!writeFailureReported) {
       writeFailureReported = true;
-      console.error('[log] write failed (further failures muted):', err);
+      safeConsole('error', '[log] write failed (further failures muted):', err);
     }
   }
 }
@@ -215,7 +280,7 @@ export function sweepOldShards(): number {
   try {
     names = readdirSync(logDir());
   } catch (err) {
-    console.error('[log] sweep failed:', err);
+    safeConsole('error', '[log] sweep failed:', err);
     return 0;
   }
   const cutoff = new Date();
@@ -236,10 +301,44 @@ export function sweepOldShards(): number {
       mirror('info', 'log', `swept old shard: ${name}`);
     } catch (err) {
       // 单个分片失败（被占用 / 已被并发删除）不影响其余分片的清理。
-      console.error('[log] sweep shard failed:', name, err);
+      safeConsole('error', '[log] sweep shard failed:', name, err);
     }
   }
+  swept += sweepOldDiagnostics(cutoff.getTime());
   return swept;
+}
+
+/**
+ * 清理过期诊断报告（`logs/diagnostics/`，与主日志同保留期）。
+ *
+ * 修复痕迹：分片白名单只认 `main|renderer|mobile-*.jsonl`，诊断报告不在其中 ——
+ * 若不在同一处清理，报告会无限堆积（日志契约对此有明文警告）。
+ * 放在 `sweepOldShards` 内是为了让「新增日志流要同步清理」这件事只有一个地方要看。
+ *
+ * 只删普通文件（不跟随符号链接、不递归），与分片清理同款防守。
+ */
+function sweepOldDiagnostics(cutoffMs: number): number {
+  const dir = join(logDir(), 'diagnostics');
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0; // 目录还不存在（从未触发过诊断）—— 不是错误
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!/^diag-[\w.-]+\.(json|txt)$/.test(name)) continue;
+    const target = join(dir, name);
+    try {
+      if (!lstatSync(target).isFile()) continue;
+      if (statSync(target).mtimeMs >= cutoffMs) continue;
+      unlinkSync(target);
+      removed += 1;
+    } catch {
+      // 并发删除 / 被占用：跳过，下轮再试
+    }
+  }
+  return removed;
 }
 
 /** 启动初始化：建目录、清旧分片、写启动行。必须在 app ready 之后调用。 */

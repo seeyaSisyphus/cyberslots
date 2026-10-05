@@ -37,7 +37,7 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { cleanGoalObjective } from '@shared/goal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -66,6 +66,24 @@ const PAYLOAD_RETENTION_MS = 7 * 24 * 3600 * 1000;
  *  推送（agent-core-v2 accountTokenUsage 只记账不 emit），首回合内 tokens/
  *  wallClock 不外发，GoalBar 会一直停在创建时的 0；active 期间周期拉取补齐。 */
 const GOAL_POLL_INTERVAL_MS = 30_000;
+
+/** KAP 主 agent 的固定 id（agent-core-v2 MAIN_AGENT_ID）。适配器的 mainAgentId
+ *  是**动态习得**的（首个 turn.started 时记下），但 skill 回合恰恰可能整帧丢掉
+ *  turn.started（见 turn.ended 注释）—— 需要一条不依赖习得的判据来识别主 agent
+ *  回合内活动，故这里直接锚引擎侧常量。 */
+const KAP_MAIN_AGENT_ID = 'main';
+
+/** 主 agent 的回合内活动帧（携带引擎 turnId）—— skill 回合没有 prompt id 可对齐，
+ *  只能靠「这个 turnId 确实活动过」来证明回合开跑（见 turn.ended 的失配兜底）。 */
+const TURN_ACTIVITY_TYPES = new Set([
+  'turn.step.started',
+  'turn.step.completed',
+  'tool.call.started',
+  'tool.result',
+  'tool.progress',
+  'assistant.delta',
+  'thinking.delta',
+]);
 
 /** 子代理**生命周期**事件（必须走 `onSubagentLifecycle`，不得被子代理流路由吞掉）。
  *  见 `onEvent` 里的派发顺序注释：终态帧携 `agentId`（= 视图键），先经流分支会静默丢。 */
@@ -166,6 +184,18 @@ interface ActivePrompt {
   /** 引擎侧回合 id（首个 turn.started 时补记）— skill 激活回合无
    *  prompt id，靠它在 turn.ended 时解挂等待。 */
   engineTurnId?: number;
+  /** 引擎侧 prompt id（turn.started 帧携带）—— skill 激活的 REST 回包**不回传**
+   *  prompt_id，靠它在 prompt.completed/aborted 上多一条对齐通道。 */
+  enginePromptId?: string;
+  /** 占槽瞬间的「上一个已知引擎回合 id」地板（引擎 turnId 单调递增）。失配兜底
+   *  只认**高于**这个地板的锚点 —— 防上一回合的迟到帧把本回合边界认领走
+   *  （时序上不该发生，但不依赖时序假设更稳）。 */
+  turnFloor?: number;
+  /** 提交回执已返回（prompt POST / skill :activate 已回）。skill 的会话状态兜底
+   *  必须等它为真才能查：回执返回前回合尚未开跑（引擎 activate 等 turn.ready 才
+   *  reply），此刻 `main_turn_active === false` 是「还没开始」而非「已结束」，
+   *  据此解挂会把刚起的回合误判成收尾。 */
+  submitDone?: boolean;
   resolve: (reason: string) => void;
 }
 
@@ -198,6 +228,10 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly turnWatchdog: TurnWatchdog;
   /** 停止点落在 prompt id 未返回的空窗：记账，id 一到立即补发 prompt 级 abort。 */
   private cancelRequested = false;
+  /** 最近一次观测到的主 agent 引擎回合 id（回合内活动帧携带）。skill 回合
+   *  没有 prompt id 可对齐，turn.started 又可能整帧丢失 —— 这个「确实活动过」
+   *  的锚点是 turn.ended 失配兜底的唯一证据（见该处注释）。 */
+  private lastMainEngineTurnId: number | undefined;
   /** 最近一次 goal.updated 的状态 — bgTurn 收尾判「引擎是否还会自起下一轮」用。 */
   private lastGoalStatus: string | undefined;
   /** active goal 快照轮询定时器（见 GOAL_POLL_INTERVAL_MS 注释）。 */
@@ -207,6 +241,13 @@ export class KimiKapAdapter implements EngineAdapter {
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
   /** 手动 compact 的合成回合（compaction.* 事件无 turn 边界）。 */
   private compactTurn: number | undefined;
+  /** 压缩卡的合成 id —— **每次压缩唯一**（见 toolCard.syntheticCardId），按回合键控：
+   *  起跑/完成/取消帧共享同一 id 配对，换回合自动重新取号。
+   *  为什么不能用常量 `kap-compact-turn`：消息折叠只按 toolCallId 认卡（跨回合配对是
+   *  刻意契约）—— 同一会话第二次压缩会把新数据并进第一张旧卡，正文里看不到新卡
+   *  （2026-10-02 claude 撞号事故同型）。
+   *  **按回合键控而非依赖收尾复位**：blocked/cancelled 等分支不保证走复位。 */
+  private compactCardId: { turnId: number; id: string } | undefined;
   /** 引擎后台任务挂起账本（background.task.* 精确链路）：存活任务数 / 已完成但
    *  结果接续回合尚未开始的任务数 —— 计数算术、广播快照与兜底保鲜期定时器的
    *  唯一实现见 `../backgroundLedger`；事件契约与「消停」延迟语义见 types.ts 的
@@ -389,9 +430,19 @@ export class KimiKapAdapter implements EngineAdapter {
     this.pendingToolTitles.clear();
     if (this.active) {
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
-      void this.api('POST', `/sessions/${this.sessionId}/prompts/${this.active.promptId}:abort`, {}).catch(
-        () => undefined,
-      );
+      // ⚠ skill 槽的记账键是 'skill:<name>' 合成键，拼进 URL 只会吃 40402
+      //（prompt not found）—— 有引擎真值（turn.started 带回）时用它，没有则退
+      // 会话级 abort（幂等，40903 已结束静默）。
+      const promptId = this.active.promptId.startsWith('skill:')
+        ? this.active.enginePromptId
+        : this.active.promptId;
+      void this.api(
+        'POST',
+        promptId
+          ? `/sessions/${this.sessionId}/prompts/${promptId}:abort`
+          : `/sessions/${this.sessionId}:abort`,
+        {},
+      ).catch(() => undefined);
       this.active.resolve('cancelled');
       this.active = undefined;
     }
@@ -466,6 +517,9 @@ export class KimiKapAdapter implements EngineAdapter {
     // 新回合重置空窗记账：上一回合 submit 失败/被 abort 后若残留 true，
     // 会让下一个正常回合的 prompt id 一到就被误 abort。
     this.cancelRequested = false;
+    // ⚠ 刻意不清 lastMainEngineTurnId：失配兜底的地板在占槽时快照
+    //（ActivePrompt.turnFloor），清锚会让地板恒为 undefined、把兜底退化成
+    // 「锚点存在即成立」；地板比较才是时序无关的判据（见 turn.ended 注释）。
     this.turnUsage.reset();
     this.emit({ type: 'turn.started', turnId: localTurn });
     this.emit({ type: 'session.status', status: 'running' });
@@ -473,20 +527,24 @@ export class KimiKapAdapter implements EngineAdapter {
     // 先占 active 槽再提交 — WS 的 turn.started 可能跑赢 HTTP 响应，
     // 不先占位会被误认为引擎自发回合（bgTurn）导致双回合错乱。
     const done = new Promise<string>((resolve) => {
-      this.active = { promptId: '', localTurn, resolve };
+      this.active = { promptId: '', localTurn, resolve, turnFloor: this.lastMainEngineTurnId };
       this.turnWatchdog.arm();
     });
     // Watchdog: if WS events are lost entirely (a cold-subscription window
     // the ack recovery could not fix, durable-buffer overflow, ...), the
     // engine-side turn still finishes -- reconcile periodically so this
-    // prompt can never hang the UI forever.
-    const watchdog = setInterval(() => void this.reconcileActivePrompt().catch(() => undefined), 60_000);
+    // prompt can never hang the UI forever. 间隔对齐移动端「停止确认」15s 窗口：
+    // 丢帧时用户不必等到下一次 60s 心跳才自愈（每次只是一条轻量 GET）。
+    const watchdog = setInterval(() => void this.reconcileActivePrompt().catch(() => undefined), 15_000);
     watchdog.unref?.();
     try {
       const body: Json = { content: await this.buildContent(text, attachments) };
       if (effort) body.thinking = effort;
       const submitted = await this.api<Json>('POST', `/sessions/${this.sessionId}/prompts`, body);
-      if (this.active?.localTurn === localTurn) this.active.promptId = String(submitted.prompt_id ?? '');
+      if (this.active?.localTurn === localTurn) {
+        this.active.promptId = String(submitted.prompt_id ?? '');
+        this.active.submitDone = true;
+      }
       this.flushPendingCancel();
 
       const reason = await done;
@@ -728,20 +786,29 @@ export class KimiKapAdapter implements EngineAdapter {
    *  engineTurnId 对齐等待，保持与普通 prompt 一致的忙碌/排队语义。 */
   private async runSkill(name: string, args?: string): Promise<void> {
     const localTurn = ++this.turnId;
+    // 同 prompt()：刻意不清 lastMainEngineTurnId（占槽时快照为地板）。
     this.turnUsage.reset();
     this.emit({ type: 'turn.started', turnId: localTurn });
     this.emit({ type: 'session.status', status: 'running' });
     const started = Date.now();
     // 先占槽后提交（同 prompt）：turn.started 可能跑赢 :activate 响应。
     const done = new Promise<string>((resolve) => {
-      this.active = { promptId: `skill:${name}`, localTurn, resolve };
+      this.active = { promptId: `skill:${name}`, localTurn, resolve, turnFloor: this.lastMainEngineTurnId };
     });
+    // 同 prompt()：WS 事件整段丢失（冷订阅窗口等）时回合仍会结束，周期性对账
+    // 保证 skill 回合不会把 UI 永久钉在「执行中」（引擎侧无对应 prompt 即解挂）。
+    // 间隔同 prompt() 的 15s（对齐移动端停止确认窗口）。
+    const watchdog = setInterval(() => void this.reconcileActivePrompt().catch(() => undefined), 15_000);
+    watchdog.unref?.();
     try {
       await this.api(
         'POST',
         `/sessions/${this.sessionId}/skills/${encodeURIComponent(name)}:activate`,
         args ? { args } : {},
       );
+      // 回执已回 = 引擎侧回合已开跑（服务端 await turn.ready 后才 reply）；此后
+      // 会话状态查询才有判据意义（见 ActivePrompt.submitDone）。
+      if (this.active?.localTurn === localTurn) this.active.submitDone = true;
       const reason = await done;
       this.syncUsageContext();
       this.emit({
@@ -756,6 +823,7 @@ export class KimiKapAdapter implements EngineAdapter {
       this.emit({ type: 'error', turnId: localTurn, source: classifyError(err), message: errorMessage(err) });
       this.emit({ type: 'turn.ended', turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
     } finally {
+      clearInterval(watchdog);
       this.active = undefined;
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
@@ -1201,13 +1269,36 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private async reconcileActivePrompt(): Promise<void> {
-    // promptId empty = POST /prompts still in flight: nothing to reconcile
-    // against (the engine-side active prompt cannot be matched yet).
-    if (!this.active || !this.active.promptId) return;
+    if (!this.active) return;
+    const isSkill = this.active.promptId.startsWith('skill:');
+    const key = isSkill ? this.active.enginePromptId : this.active.promptId;
+    if (isSkill && !key) {
+      // skill 回合既没有可用 prompt id（REST 回包不携带），turn.started 又可能整帧丢失
+      //（连 enginePromptId 都拿不到）—— 上面那条 prompt 列表对账在这条路上是**死路**。
+      // 改用与事件帧完全解耦的**会话状态查询**：引擎的 skill 激活接口在回合真正开跑
+      // 之后才返回（服务端 `await turn.ready` 后才 reply），故回执已到（submitDone）
+      // 之后 `main_turn_active === false` 即证明本回合已收尾。这是「丢帧导致卡死」的
+      // 终极兜底：不依赖任何一帧，只问引擎当前状态。
+      // ⚠ 必须等 submitDone：回执未回时回合还没开跑，此刻的 false 是「尚未开始」。
+      if (this.active.submitDone !== true) return;
+      const sess = await this.api<Json>('GET', `/sessions/${this.sessionId}`);
+      if (sess.main_turn_active === false) {
+        this.active.resolve('completed');
+      }
+      return;
+    }
+    if (!key) return;
     const data = await this.api<Json>('GET', `/sessions/${this.sessionId}/prompts`);
     const activeRemote = data.active as Json | null | undefined;
-    if (!activeRemote || String(activeRemote.prompt_id ?? '') !== this.active.promptId) {
-      this.active.resolve('completed');
+    if (!activeRemote || String(activeRemote.prompt_id ?? '') !== key) {
+      // ⚠ 普通回合同样可能整帧丢失（turn.started + prompt.completed 都没到，见 turn.ended
+      // 注释的真机实证）：此时 prompt 列表也可能读不到活跃项。解挂前补一次会话状态
+      // 复核 —— 引擎若仍在跑本回合（main_turn_active === true）就不能判收尾，否则会把
+      // 活着的回合误杀（漏收可自愈，误收会丢结果）。读不到状态字段则维持原判据。
+      const sess = await this.api<Json>('GET', `/sessions/${this.sessionId}`).catch(() => undefined);
+      if (sess === undefined || sess.main_turn_active !== true) {
+        this.active.resolve('completed');
+      }
     }
   }
 
@@ -1273,13 +1364,29 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     const fromMain = !this.mainAgentId || !agentId || agentId === this.mainAgentId;
     const turnId = this.currentTurn();
+    // skill 回合的对齐证据：主 agent 的回合内活动帧带引擎 turnId，记下来供
+    // turn.ended 失配兜底比对（判据不依赖动态习得的 mainAgentId，见常量注释）。
+    if (agentId === KAP_MAIN_AGENT_ID && TURN_ACTIVITY_TYPES.has(type) && p.turnId != null) {
+      this.lastMainEngineTurnId = Number(p.turnId);
+    }
 
     switch (type) {
       case 'turn.started': {
         if (!fromMain) return;
         // 我方发起的回合（prompt / skill 激活）：补记引擎回合 id。
         if (this.active) {
-          if (this.active.engineTurnId === undefined) this.active.engineTurnId = Number(p.turnId ?? -1);
+          // ⚠ 只认主 agent 的边界：turn.started 整帧丢失时 mainAgentId 尚未习得，
+          // fromMain 对子代理也放行 —— 若把子代理的 turnId 记进 active 槽，
+          // turn.ended 的失配兜底（要求 engineTurnId === undefined）会永久失效。
+          if (agentId === KAP_MAIN_AGENT_ID || agentId === undefined) {
+            if (this.active.engineTurnId === undefined) this.active.engineTurnId = Number(p.turnId ?? -1);
+            // skill 激活回合的 REST 回包**不回传** prompt_id（只回 {activated}）——
+            // turn.started 帧是唯一能拿到引擎侧 prompt id 的机会，补记后
+            // prompt.completed/aborted 就能按 id 精确解挂，不必等到 turn.ended。
+            if (this.active.enginePromptId === undefined && p.promptId != null) {
+              this.active.enginePromptId = String(p.promptId);
+            }
+          }
           return;
         }
         if (this.bgTurn || this.compactTurn !== undefined) return;
@@ -1296,14 +1403,32 @@ export class KimiKapAdapter implements EngineAdapter {
       case 'turn.ended': {
         if (!fromMain) return;
         const engineTid = Number(p.turnId ?? -2);
-        // skill 激活回合没有 prompt.completed — 靠引擎回合 id 解挂。
-        if (
-          this.active?.promptId.startsWith('skill:') &&
-          this.active.engineTurnId !== undefined &&
-          this.active.engineTurnId === engineTid
-        ) {
-          this.active.resolve(String(p.reason ?? 'completed'));
-          return;
+        // skill 激活回合没有可用的 prompt id（REST 回包不携带），只能靠引擎回合 id
+        // 解挂。⚠ 但 turn.started 可能**整帧丢失**：kap-server 冷恢复竞态下，回合在
+        // broadcaster 挂上 agent 事件总线之前就已启动（2026-09-29 真机实证 turnId=3/4/6
+        // 的 turn.started 从未入 journal，seq 连续无空洞）。此时 engineTurnId 永远是
+        // undefined —— 若只认 id 全等，被中止的回合永远收不了尾：active 槽永不释放 →
+        // prompt() 永不返回 → turn.ended / session.status(idle) 永不外发 → 会话卡死
+        // 「执行中」，用户连点停止毫无效果（真机 15 次 cancel 全部空转）。
+        // 故补一条失配兜底：主 agent 的回合边界到达时，若本适配器正持有 skill 槽、
+        // 从未记到引擎回合 id、且最近活动过的正是这个 turnId（证明回合确实开跑过）、
+        // 同时没有其它在途回合认领该边界 —— 即判定为本回合收尾。
+        if (this.active?.promptId.startsWith('skill:')) {
+          const matched =
+            this.active.engineTurnId !== undefined && this.active.engineTurnId === engineTid;
+          const orphaned =
+            this.active.engineTurnId === undefined &&
+            this.lastMainEngineTurnId !== undefined &&
+            this.lastMainEngineTurnId === engineTid &&
+            // 锚点必须高于占槽地板（= 本回合的新活动）：上一回合的迟到帧即使
+            // 重新写入同一个旧 turnId，也不会被误当成本回合的边界。
+            this.lastMainEngineTurnId !== this.active.turnFloor &&
+            !this.bgTurn &&
+            this.compactTurn === undefined;
+          if (matched || orphaned) {
+            this.active.resolve(String(p.reason ?? 'completed'));
+            return;
+          }
         }
         if (this.bgTurn && engineTid === this.bgTurn.engineTurnId) {
           const local = this.bgTurn.localTurn;
@@ -1499,13 +1624,16 @@ export class KimiKapAdapter implements EngineAdapter {
         return;
       }
       case 'prompt.completed': {
-        if (this.active && String(p.promptId ?? '') === this.active.promptId) {
+        // 对齐两个 id：active.promptId 是我方提交时的记账键（skill 回合是
+        // 'skill:<name>' 这种合成键），enginePromptId 是 turn.started 帧带回来的
+        // 引擎真值 —— 两者任一命中都算本回合收尾。
+        if (this.active && this.matchesActivePrompt(p.promptId)) {
           this.active.resolve(String(p.reason ?? 'completed'));
         }
         return;
       }
       case 'prompt.aborted': {
-        if (this.active && String(p.promptId ?? '') === this.active.promptId) {
+        if (this.active && this.matchesActivePrompt(p.promptId)) {
           this.active.resolve('aborted');
         }
         return;
@@ -1516,6 +1644,8 @@ export class KimiKapAdapter implements EngineAdapter {
           // 同样认领一个待接续结果（护 0，见 turn.started 分支注释）。
           this.bg.claimPending();
           this.compactTurn = ++this.turnId;
+          // 本张压缩卡取新号：跨代/跨次唯一，防并进历史卡。
+          // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor）。
           this.emit({ type: 'turn.started', turnId: this.compactTurn });
           this.emit({ type: 'session.status', status: 'running' });
           // 进度反馈走完成态工具行而非 text.delta：正文会触发 trackTurnText
@@ -1524,7 +1654,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.compactTurn,
-              toolCallId: 'kap-compact-turn',
+              toolCallId: this.compactCardIdFor(),
               title: L('正在压缩上下文…', 'Compacting context…'),
               toolKind: 'compact',
               status: 'in_progress',
@@ -1546,7 +1676,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.compactTurn,
-              toolCallId: 'kap-compact-turn',
+              toolCallId: this.compactCardIdFor(),
               title: L(t.zh, t.en),
               toolKind: 'compact',
               status: 'completed',
@@ -1556,6 +1686,7 @@ export class KimiKapAdapter implements EngineAdapter {
           if (card) this.emit(card);
           this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
+          // （id 按回合键控，无需手工复位）
           // 合成回合收尾：同清在途转录节流定时器。
           this.cancelSubagentCoalescers();
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
@@ -1567,7 +1698,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.turnId,
-              toolCallId: 'kap-compact-' + String(this.turnId),
+              toolCallId: syntheticCardId('kap-compact'),
               title: L(t.zh, t.en),
               toolKind: 'compact',
               status: 'completed',
@@ -1587,7 +1718,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.compactTurn,
-              toolCallId: 'kap-compact-turn',
+              toolCallId: this.compactCardIdFor(),
               title: L('上下文压缩未执行（引擎端取消）', 'Context compaction was not performed (cancelled engine-side)'),
               toolKind: 'other',
               status: 'completed',
@@ -1597,6 +1728,7 @@ export class KimiKapAdapter implements EngineAdapter {
           if (card) this.emit(card);
           this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
+          // （id 按回合键控，无需手工复位）
           // 合成回合收尾：同清在途转录节流定时器。
           this.cancelSubagentCoalescers();
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
@@ -1911,6 +2043,17 @@ export class KimiKapAdapter implements EngineAdapter {
 
   // -------------------------------------------------------------- helpers
 
+  /** 事件携带的引擎 prompt id 是否属于当前在途回合：我方记账键（prompt 提交时的
+   *  prompt_id；skill 回合是 'skill:<name>' 合成键）与 turn.started 帧带回来的引擎
+   *  真值（enginePromptId）任一命中即算 —— skill 回合的 REST 回包不回传 prompt_id，
+   *  少了这条通道就只能干等 turn.ended（而那一帧可能整帧丢失，见 turn.ended 注释）。 */
+  private matchesActivePrompt(rawPromptId: unknown): boolean {
+    const pid = rawPromptId == null ? '' : String(rawPromptId);
+    if (!pid) return false;
+    if (pid === this.active?.promptId) return true;
+    return this.active?.enginePromptId !== undefined && pid === this.active.enginePromptId;
+  }
+
   private currentTurn(): number {
     return this.active?.localTurn ?? this.bgTurn?.localTurn ?? this.compactTurn ?? this.turnId;
   }
@@ -1938,6 +2081,15 @@ export class KimiKapAdapter implements EngineAdapter {
         })),
       ],
     });
+  }
+
+  /** 本回合压缩卡 id（起跑/完成/取消同 id 配对；换回合重新取号）。 */
+  private compactCardIdFor(): string {
+    const turnId = this.compactTurn ?? this.turnId;
+    if (this.compactCardId?.turnId !== turnId) {
+      this.compactCardId = { turnId, id: syntheticCardId('kap-compact') };
+    }
+    return this.compactCardId.id;
   }
 
   private async refreshStatus(): Promise<void> {

@@ -158,6 +158,11 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     window.location.hash = '#session/main-sess-1';
     useI18nStore.setState({ locale: 'zh' });
     callMock = vi.spyOn(client, 'call');
+    // vitest 4 起 vi.restoreAllMocks() 不再重置 automock 的状态，且对**已是 mock** 的
+    // 方法再 spyOn 会返回同一个实例（实测 spy === client.call 为 true）。两者叠加
+    // 会让 callMock.mock.calls 跨用例累积（断言「只调用 N 次」的用例收到 11 次）。
+    // 故在此显式清一次历史；实现由各用例的 seedSession 重新挂载，不受影响。
+    callMock.mockClear();
     replaceStateSpy = vi.spyOn(history, 'replaceState');
     pushStateSpy = vi.spyOn(history, 'pushState');
   });

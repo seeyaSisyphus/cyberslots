@@ -21,6 +21,7 @@ import {
   clearNavTrail,
   endBoot,
   mark,
+  reachedReady,
   readNavTrail,
   recordError,
   startBoot,
@@ -86,10 +87,20 @@ describe('bootTrace 采集层', () => {
   it('endBoot 标 clean（下次启动即判正常结束）', () => {
     startBoot();
     mark(BOOT_MARKS.authOk);
+    mark(BOOT_MARKS.ready);
     endBoot();
     const cur = readCur()!;
     expect(cur.ended).toBe('clean');
     expect(typeof cur.endedAt).toBe('number');
+  });
+
+  it('reachedReady：未到 ready 时为 false —— pagehide 不得据此标 clean（2026-09-30 锚点）', () => {
+    startBoot();
+    mark(BOOT_MARKS.connectIntent);
+    mark(BOOT_MARKS.authOk); // 已可用但未到 ready
+    expect(reachedReady()).toBe(false);
+    mark(BOOT_MARKS.ready);
+    expect(reachedReady()).toBe(true);
   });
 
   it('localStorage 写失败时不外抛，且降级写入仍保住 lastMarkAt（主证据）', () => {
@@ -205,6 +216,88 @@ describe('bootTrace 采集层', () => {
     startBoot();
     expect(takeBootVerdicts().length).toBe(0);
     expect(localStorage.getItem(HIST_KEY)).toBeNull();
+  });
+
+  it('死在模块加载前（导航链残留、startBoot 从未跑）→ 被抓到并上报（2026-09-30 真机修正）', () => {
+    // 模拟：内联探针追加了两条导航，但只有第二条跑到 startBoot（=第一条那次的页面
+    // JS 从未执行到本模块）。这是「打开就闪退」最隐蔽的形态，此前零留痕。
+    const t1 = Date.now() - 60_000;
+    const t2 = Date.now();
+    localStorage.setItem(
+      'cs_mobile_navs',
+      JSON.stringify([
+        { at: t1, navType: 'navigate', mode: 'standalone' },
+        { at: t2, navType: 'navigate', mode: 'standalone' },
+      ]),
+    );
+    startBoot();
+    const pending = takeBootVerdicts();
+    expect(pending.length).toBe(1);
+    expect(pending[0]!.payload.outcome).toBe('crash');
+    const synthId = pending[0]!.bootId;
+    // 导航链被裁剪成只留本次（避免合成记录被重复发现）
+    const chain = JSON.parse(localStorage.getItem('cs_mobile_navs')!) as unknown[];
+    expect(chain.length).toBe(1);
+    // 再次 startBoot 不会把同一条合成记录**重复**入列（bootId 去重）。
+    // 注：未 ack 前它仍会出现在待上报列表里 —— 那是刻意契约（「发了但没到」不得丢弃）。
+    const histBefore = (JSON.parse(localStorage.getItem('cs_mobile_boot_hist')!) as unknown[]).length;
+    __resetBootTraceForTest();
+    startBoot();
+    const histAfter = (JSON.parse(localStorage.getItem('cs_mobile_boot_hist')!) as unknown[]).length;
+    expect(histAfter).toBe(histBefore);
+    // ack 之后才真正消失
+    ackBootVerdicts([synthId]);
+    expect(takeBootVerdicts().some((p) => p.bootId === synthId)).toBe(false);
+  });
+
+  it('导航链只本次一条（正常启动）→ 不产生合成崩溃', () => {
+    localStorage.setItem('cs_mobile_navs', JSON.stringify([{ at: Date.now(), navType: 'navigate' }]));
+    startBoot();
+    expect(takeBootVerdicts().length).toBe(0);
+  });
+
+  it('导航链**饱和**（满 8 条）时仍逐个取证，不得只看一条（审核 B1 锚点）', () => {
+    const now = Date.now();
+    // 8 条：前 7 条代表「全部死于模块加载前」，第 8 条是本次
+    const chain = Array.from({ length: 8 }, (_, i) => ({
+      at: now - (8 - i) * 60_000,
+      navType: 'navigate',
+      mode: 'standalone',
+    }));
+    localStorage.setItem('cs_mobile_navs', JSON.stringify(chain));
+    startBoot();
+    // 7 条都应被抓到（HIST 是权威；takeBootVerdicts 有 REPORT_BATCH_MAX 分批限流）
+    const hist = JSON.parse(localStorage.getItem('cs_mobile_boot_hist')!) as { rec: { bootId: string } }[];
+    expect(hist.length).toBe(7);
+    // 分批取出：反复 ack 直到清空，累计应恰好 7 条（无重复、无遗漏）
+    const seen = new Set<string>();
+    for (let guard = 0; guard < 10; guard += 1) {
+      const batch = takeBootVerdicts();
+      if (batch.length === 0) break;
+      for (const b of batch) {
+        expect(seen.has(b.bootId)).toBe(false); // 不重复
+        seen.add(b.bootId);
+      }
+      ackBootVerdicts(batch.map((b) => b.bootId));
+    }
+    expect(seen.size).toBe(7);
+  });
+
+  it('降级链不得把真闪退清成 clean：slimBootRecord 排在清空 marks 之前（审核 M1 锚点）', () => {
+    // 构造一条「打算连但没连上」的记录，并灌入足以触发降级的错误明细
+    startBoot();
+    mark(BOOT_MARKS.connectIntent);
+    for (let i = 0; i < 5; i += 1) recordError('ui.error', new Error('z'.repeat(400)));
+    const cur = readCur()!;
+    // 无论降到哪一档，connectIntent 判据必须存活
+    const marks = (cur.marks ?? {}) as Record<string, number>;
+    expect(marks[BOOT_MARKS.connectIntent]).toBeGreaterThanOrEqual(0);
+    __resetBootTraceForTest();
+    sessionStorage.clear();
+    startBoot();
+    const pending = takeBootVerdicts();
+    expect(pending.length).toBe(1);
+    expect(pending[0]!.payload.outcome).toBe('crash');
   });
 
   it('readNavTrail 在无 IndexedDB 环境静默返回空（主链路不受影响）', async () => {

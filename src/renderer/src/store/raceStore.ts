@@ -68,6 +68,8 @@ interface RaceState {
   finalize(): Promise<void>;
   /** 重启后继续被打断的赛马（重跑当前阶段）。 */
   resumeRace(): Promise<void>;
+  /** 同上，但显式指定 raceId（对话页横条不在赛马视图内，无 activeRaceId）。 */
+  resumeRaceById(raceId: string): Promise<void>;
   /** 审计未通过时由用户人工放行：接受当前实现并交付。 */
   overrideAudit(): Promise<void>;
   openTune(): void;
@@ -134,6 +136,11 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         next.stage = event.stage;
         next.stageAt = event.stageAt;
         return { races: { ...s.races, [raceId]: next }, errors: { ...s.errors, [raceId]: undefined } };
+      case 'race.timer':
+        // 计时窗起停（AI 开始/结束跑）：只动 stageAt，不带阶段飘字与错误横幅
+        // 副作用 —— 等人工期间 stageAt 为空即停表。
+        next.stageAt = event.stageAt;
+        break;
       case 'race.role': {
         next.sessions = { ...next.sessions, [event.role]: event.sessionId };
         // 角色会话由主进程创建，renderer 会话表未收录 → 拉一次，
@@ -359,8 +366,17 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     });
   },
 
-  async resumeRace() {
-    const raceId = get().activeRaceId;
+  /** 按 raceId 继续被打断的赛马（赛马视图横幅与对话页横条一键继续共用）。
+   *  **必须显式吃 raceId**：对话页输入框上方的赛马横条不在赛马视图内，
+   *  此时 `activeRaceId` 为 null —— 无参版本在那里会静默 return（点了没反应）。
+   *
+   *  失败反馈走既有通道，不另起一套：编排器 `safe()` 会 emit `race.error`，
+   *  横条读 `errors[raceId]` 自动降级为「需要处理」档。
+   *
+   *  权威快照在 `finally` 里拉，**成功失败都拉**：上面的 `interrupted: false` 是
+   *  乐观值，若 IPC 失败就 return 会把「已不再打断」的假象留在渲染层（横条不再
+   *  显示「继续」，用户失去唯一入口）。快照永远盖回来即自愈。 */
+  async resumeRaceById(raceId) {
     if (!raceId) return;
     // 乐观清除打断标记与错误，后续阶段事件会把权威状态推回来。
     set((s) => {
@@ -370,8 +386,20 @@ export const useRaceStore = create<RaceState>((set, get) => ({
         errors: { ...s.errors, [raceId]: undefined },
       };
     });
-    await window.cyberslots.raceResume(raceId);
-    refreshRace(set, raceId);
+    try {
+      await window.cyberslots.raceResume(raceId);
+    } catch (err) {
+      rlog.error('race', 'raceResume ipc failed', { raceId }, err);
+      throw err;
+    } finally {
+      refreshRace(set, raceId);
+    }
+  },
+
+  async resumeRace() {
+    const raceId = get().activeRaceId;
+    if (!raceId) return;
+    await get().resumeRaceById(raceId);
   },
 
   async overrideAudit() {

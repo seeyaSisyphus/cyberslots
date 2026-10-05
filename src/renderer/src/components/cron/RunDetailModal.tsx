@@ -105,6 +105,7 @@ export function RunDetailModal({
   const okCount = items.filter((i) => i.status === 'done').length;
   const failCount = items.filter((i) => i.status === 'error').length;
   const pendingCount = items.filter((i) => i.status === 'pending').length;
+  const canceledCount = items.filter((i) => i.status === 'canceled').length;
   // 重试失败项：item.sessionId 是「当前目标会话」（lazy fork 后已更新为新 id，
   // 任务绑定同步跟随）——onlySessionIds 按它过滤，不能用 fork 前旧 id。
   const failedIds = [...new Set(items.filter((i) => i.status === 'error').map((i) => i.sessionId))];
@@ -175,19 +176,25 @@ export function RunDetailModal({
               {failCount > 0 && <span className="text-err">{t('cronRunFailed', { n: failCount })}</span>}
               {pendingCount > 0 && <span className="text-ink-faint">{t('cronRunPending', { n: pendingCount })}</span>}
               {run.status === 'running' && (
-                <button
-                  disabled={cancelBusy}
-                  onClick={() => {
-                    setCancelBusy(true);
-                    void cancelCronRun(run.id)
-                      .catch((err) => rlog.error('chat', 'cron cancel run failed', { runId: run.id }, err))
-                      .finally(() => setCancelBusy(false));
-                  }}
-                  className="ml-auto flex items-center gap-1.5 rounded-xl border border-line/60 px-3 py-0.5 text-[11.5px] text-ink-soft transition hover:border-err/40 hover:bg-bg-hover hover:text-err disabled:opacity-60"
-                >
-                  {cancelBusy ? <BrandSpinner size={11} className="text-accent" /> : null}
-                  {t('cronRunCancel')}
-                </button>
+                pendingCount > 0 ? (
+                  <button
+                    disabled={cancelBusy}
+                    onClick={() => {
+                      setCancelBusy(true);
+                      void cancelCronRun(run.id)
+                        .catch((err) => rlog.error('chat', 'cron cancel run failed', { runId: run.id }, err))
+                        .finally(() => setCancelBusy(false));
+                    }}
+                    className="ml-auto flex items-center gap-1.5 rounded-xl border border-line/60 px-3 py-0.5 text-[11.5px] text-ink-soft transition hover:border-err/40 hover:bg-bg-hover hover:text-err disabled:opacity-60"
+                  >
+                    {cancelBusy ? <BrandSpinner size={11} className="text-accent" /> : null}
+                    {t('cronRunCancel')}
+                  </button>
+                ) : canceledCount > 0 ? (
+                  <span className="ml-auto flex items-center gap-1 rounded-xl bg-bg-hover/60 px-3 py-0.5 text-[11.5px] text-ink-faint select-none">
+                    {t('cronRunCanceledRest')}
+                  </span>
+                ) : null
               )}
             </div>
           )}

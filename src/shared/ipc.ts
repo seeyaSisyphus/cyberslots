@@ -21,6 +21,8 @@ import type {
   ChatSelection,
   DshCatalog,
   EngineConfigsSnapshot,
+  EngineCliUpdateResult,
+  EngineCliVersionsSnapshot,
   EngineEventEnvelope,
   EngineId,
   EngineSwitchOptions,
@@ -59,7 +61,7 @@ import type {
 import type { DevicePerformanceMetrics } from './deviceMetrics';
 import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
-import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView } from './remote';
+import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
@@ -178,6 +180,14 @@ export const IPC = {
   providerQuota: 'usage:provider-quota',
   pricingTable: 'pricing:table',
   engineConfigsGet: 'engine-configs:get',
+  /** 引擎 CLI 版本检测（current + registry latest + 锚定路径 + 可升级判定）。 */
+  engineCliVersionsGet: 'engine-cli:versions-get',
+  /** 引擎 CLI 一键升级（忙闸 + 停引擎 + npm 锚定安装 + 版本校验）。 */
+  engineCliUpdate: 'engine-cli:update',
+  /** 取消排队中的引擎 CLI 升级。 */
+  engineCliUpdateCancel: 'engine-cli:update-cancel',
+  /** 排队升级的终态推送（主 → 渲染）：排队期用户可能已离开设置页。 */
+  engineCliUpdateDone: 'engine-cli:update-done',
   opencodeCatalogGet: 'opencode:catalog-get',
   ompCatalogGet: 'omp:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
@@ -219,6 +229,7 @@ export const IPC = {
   fsBrowse: 'fs:browse',
   fsTree: 'fs:tree',
   fsRead: 'fs:read',
+  fsSearch: 'fs:search',
   fsWrite: 'fs:write',
   fsGitStatus: 'fs:git-status',
   gitBaseContent: 'fs:git-base-content',
@@ -873,8 +884,9 @@ export interface AnswerPermissionRequest {
   requestId: string;
   /** undefined → cancelled/dismissed；数组 → 多选提问的选项集 */
   optionId?: string | string[];
-  /** ask_user 的自定义文本回答（Other: …）。仅支持自由文本答案的通道
-   *  （kimi KAP questions，kind:'other'）消费；其余通道忽略。 */
+  /** ask_user 的自定义文本回答（Other: …）。哪些引擎消费该参数 = 能力面
+   *  `askUserFreeText`（单一真源 `@shared/engineCapabilities`，判据
+   *  `engineSupportsAskUserFreeText`）；不消费的通道忽略。 */
   note?: string;
 }
 
@@ -904,6 +916,41 @@ export interface FileContent {
 export interface GitBaseContent {
   base: string | null;
   status: string;
+}
+
+/** 工作区文本搜索请求（fs:search）：默认大小写不敏感字面子串；封顶参数可选。 */
+export interface FsSearchRequest {
+  query: string;
+  caseSensitive?: boolean;
+  regex?: boolean;
+  /** 命中文件数上限（默认 50），达限置结果 truncated。 */
+  maxFiles?: number;
+  /** 每文件命中行上限（默认 20），达限该文件 truncated。 */
+  maxHitsPerFile?: number;
+  /** 单文件大小上限（默认 1MB），超限跳过。 */
+  maxFileSize?: number;
+}
+
+/** 单行命中：line 为 1-based 行号，text 为命中行截窗文本（超长前后 …）。 */
+export interface FsSearchHit {
+  line: number;
+  text: string;
+}
+
+/** 单文件命中组：path 绝对路径；relPath 恒用 / 分隔；truncated = 每文件命中数达限。 */
+export interface FsSearchFileHits {
+  path: string;
+  relPath: string;
+  hits: FsSearchHit[];
+  truncated?: boolean;
+}
+
+/** 工作区文本搜索结果：truncated = 文件数上限或扫描时限触发；scanned = 实际读盘文件数。 */
+export interface FsSearchResult {
+  files: FsSearchFileHits[];
+  hitCount: number;
+  truncated: boolean;
+  scanned: number;
 }
 
 /** fsGitStatus 每根结果：状态码 map + 被忽略路径清单（文件树置灰用）。
@@ -1326,7 +1373,9 @@ export interface CyberSlotsApi {
   /** 会话级工作区唯一变更入口（增删目录 / 切换 active / 绑定实体）。 */
   sessionWorkspaceUpdate(req: SessionWorkspaceUpdateRequest): Promise<SessionWorkspaceUpdateResult>;
   settingsGet(): Promise<AppSettings>;
-  settingsSet(patch: Partial<AppSettings>): Promise<AppSettings>;
+  /** 写入设置。形态见 `SettingsWritePatch`：设置字段 + 增量命令字段
+   *  （`*Delta` 由主进程对权威当前值合并后剥离，绝不落盘）。 */
+  settingsSet(patch: SettingsWritePatch): Promise<AppSettings>;
   /** 视觉 MCP「测试连接」：验证 baseUrl/apiKey/model 配置可用（不传图）。 */
   visionTest(): Promise<VisionTestResult>;
   /** 当前生效的数据目录（app.getPath('userData')）。 */
@@ -1391,6 +1440,16 @@ export interface CyberSlotsApi {
   /** CLI 配置只读快照（~/.kimi-code、~/.codex 及各引擎 CLI 探测）。
    *  force = 跳过主进程短 TTL 缓存；选择器展开等非显式场景不传。 */
   engineConfigsGet(force?: boolean): Promise<EngineConfigsSnapshot>;
+  /** 引擎 CLI 版本检测：逐引擎 current/latest/状态/锚定路径/可升级判定。
+   *  force = 跳过 registry 短 TTL 缓存（显式「检查更新」）。 */
+  engineCliVersionsGet(force?: boolean): Promise<EngineCliVersionsSnapshot>;
+  /** 一键升级某个引擎的 CLI。主进程重新解析升级目标（不信任渲染层回传）；
+   *  引擎忙时**入队等空闲**（返回 queued: true），不打断在跑的回合。 */
+  engineCliUpdate(engine: EngineId): Promise<EngineCliUpdateResult>;
+  /** 取消排队中的升级。返回是否确有排队项被取消。 */
+  engineCliUpdateCancel(engine: EngineId): Promise<boolean>;
+  /** 订阅排队升级的终态（主进程在回合收尾后自动执行完推送）。 */
+  onEngineCliUpdateDone(listener: (result: EngineCliUpdateResult) => void): () => void;
   /** opencode 模型目录（主进程代理 /config/providers，按需启动 server）。 */
   opencodeCatalogGet(force?: boolean): Promise<OpencodeCatalog>;
   /** omp 模型目录（主进程代理 `omp models --json`，带缓存）。 */
@@ -1452,6 +1511,8 @@ export interface CyberSlotsApi {
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;
   fsTree(root: string, sub?: string): Promise<FsNode[]>;
+  /** 工作区文本搜索：主进程递归扫描（跳过 IGNORED / symlink / 二进制 / 超大文件）。 */
+  fsSearch(root: string, req?: FsSearchRequest): Promise<FsSearchResult>;
   /** full = true 时忽略 2MB 预览上限读全量（进入编辑态用，防截断草稿覆盖大文件）。
    *  默认（预览）读由主进程统一定口径：≤2MB 整篇读，>2MB 只回前 2MB 并置 truncated。 */
   fsRead(path: string, full?: boolean): Promise<FileContent>;

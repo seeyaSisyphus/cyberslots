@@ -41,8 +41,9 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
   const settings = useRemoteStore((s) => s.settings);
   const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = settings?.cnyRate ?? 7.2;
-  const isLive = race.stage !== 'done' && !race.interrupted;
-  const now = useNow(isLive);
+  // 走针只在「本阶段有 AI 在跑」时启动（stageAt 为空 = 等人工/无在飞回合）。
+  const ticking = race.stage !== 'done' && !race.interrupted && race.stageAt != null;
+  const now = useNow(ticking);
   const stats = race.stats;
   if (!stats) return null;
   const rows = ORDER.flatMap((stage) => {
@@ -94,8 +95,16 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
             </span>
             {stage === liveStage ? (
               <span className="flex items-center justify-end gap-1 font-mono text-[10.5px] tabular-nums text-accent whitespace-nowrap">
-                {isLive && <BrandSpinner size={10} />}
-                <span>{liveElapsed > 0 ? fmtDurationPadded(s.durationMs + liveElapsed) : t('racePillRunningShort')}</span>
+                {ticking && <BrandSpinner size={10} />}
+                {/* 无 AI 在跑（等人工/故障待处理）时显示「已暂停」而不是
+                    「进行中」—— 停表却报运行中会让人以为 AI 还在干活。 */}
+                <span>
+                  {liveElapsed > 0
+                    ? fmtDurationPadded(s.durationMs + liveElapsed)
+                    : ticking
+                      ? t('racePillRunningShort')
+                      : t('raceStatsPaused')}
+                </span>
               </span>
             ) : (
               <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">

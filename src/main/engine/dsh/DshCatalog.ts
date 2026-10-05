@@ -29,10 +29,14 @@ import type { DshResolveInput } from './resolveDsh';
 
 /** preset 清单完全拉不到时的静态兜底：dsh 内置且 web bundle 必带的两个。
  *  仅用于「新建页/设置页的下拉不至于空」—— 若用户实际用不了其中一个，适配器的
- *  `agent-preset/not-found` 兜底会降级为不带 preset 重建（不会卡住建会话）。 */
+ *  `agent-preset/not-found` 兜底会降级为不带 preset 重建（不会卡住建会话）。
+ *
+ *  **不带 `label`**（2026-10-03）：这两档的展示名/描述由 `@shared/dshPresets` 按
+ *  id 解析（与动态清单同一条口径）。若此处硬写 `label: 'Standard'`，中文界面下
+ *  静态兜底会显示英文、动态清单却显示「标准模式」—— 同一条清单两种叫法。 */
 const STATIC_PRESET_FALLBACK: DshAgentPresetEntry[] = [
-  { id: 'standard', label: 'Standard' },
-  { id: 'minimal', label: 'Minimal' },
+  { id: 'standard' },
+  { id: 'minimal' },
 ];
 
 const CATALOG_TIMEOUT_MS = 12_000;

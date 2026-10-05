@@ -12,7 +12,7 @@ import { MdFenceUnclosedContext, MdStreamingContext, MdInPreContext } from './md
 import MdMermaid from './MdMermaid';
 import MdHtmlPreview, { type HtmlPreviewSettings } from './MdHtmlPreview';
 import { classifyHtmlFence } from '@shared/htmlPreview';
-import { shouldRenderCodeBlockAsProse } from '@shared/mdFence';
+import { codeCollapseMaxHeight, shouldRenderCodeBlockAsProse } from '@shared/mdFence';
 import { haptics } from '../services/haptics';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 
@@ -187,7 +187,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
       </div>
       <pre
         ref={preRef}
-        style={canCollapse && !expanded ? { maxHeight: `${threshold * 1.55 * 12 + 10}px`, overflowY: 'hidden' } : undefined}
+        style={canCollapse && !expanded ? { maxHeight: codeCollapseMaxHeight(threshold), overflowY: 'hidden' } : undefined}
       >
         <MdInPreContext.Provider value={true}>{codeBody}</MdInPreContext.Provider>
       </pre>

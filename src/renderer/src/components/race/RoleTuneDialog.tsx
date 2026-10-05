@@ -18,7 +18,6 @@ import { raceRoleKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
-import { Tip } from '../Tip';
 import { effortLabel } from '@shared/format';
 import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
@@ -126,24 +125,18 @@ export default function RoleTuneDialog(): JSX.Element | null {
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[72px_1fr_1.4fr_96px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-              {/* dsh 仅执行者（Builder）角色可选；本弹窗可调角色 = 选手 + 裁判，
-                  全是只读角色，dsh 一律禁选。理由：只读角色在 dsh 侧拿不到引擎级
-                  只读约束（无 planMode 通道，沙箱恒 workspace-write，只读靠提示词
-                  护栏）。放开与否待实测，见 shared/race.ts 的 readOnlyMode 注释。 */}
-              <Tip content={t('raceDshBuilderOnlyTip')}>
-                <Select
-                  value={d.engine}
-                  onChange={(v) => onEngine(role, v as EngineId)}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={eng === 'dsh' ? true : availability ? !availability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {eng === 'dsh' ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </Select>
-              </Tip>
+              <Select
+                value={d.engine}
+                onChange={(v) => onEngine(role, v as EngineId)}
+                className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+              >
+                {engineOrder.map((eng) => (
+                  <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
+                    {ENGINE_LABELS[eng]}
+                    {availability && !availability[eng] ? t('raceNotInstalled') : ''}
+                  </option>
+                ))}
+              </Select>
               <Select
                 value={d.modelId}
                 onChange={(v) => onModel(role, v)}

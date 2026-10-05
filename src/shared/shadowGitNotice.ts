@@ -21,16 +21,31 @@ export function shadowRefusalSignature(refusal: ShadowRefusal): string {
 
 export interface ShadowRefusalRender {
   /** 主文案键：一句话说清「什么被停用 + 为什么」。 */
-  key: 'shadowRefusalDriveRoot' | 'shadowRefusalTooLarge' | 'shadowRefusalRepoTooLarge';
+  key: 'shadowRefusalDriveRoot' | 'shadowRefusalTooLarge' | 'shadowRefusalRepoTooLarge' | 'shadowRefusalScanTimeout';
   /** 补充说明键：后果 + 建议 / 恢复路径（展开后展示）。 */
-  hintKey: 'shadowRefusalDriveRootHint' | 'shadowRefusalTooLargeHint' | 'shadowRefusalRepoTooLargeHint';
+  hintKey: 'shadowRefusalDriveRootHint' | 'shadowRefusalTooLargeHint' | 'shadowRefusalRepoTooLargeHint' | 'shadowRefusalScanTimeoutHint';
   params: Record<string, string | number>;
 }
 
-/** 判拒 → i18n 键与参数（各端用自己的字典渲染，措辞可不同、语义必须一致）。 */
+/** 判拒 → i18n 键与参数（各端用自己的字典渲染，措辞可不同、语义必须一致）。
+ *
+ *  **穷尽性由编译器强制**：末尾 `never` 赋值 + 显式列出 `repo-too-large` 分支。
+ *  此前写法是 if 链 + 无条件的兜底 return —— 新增一个 reason 时 TS 不报错，
+ *  它会静默落进「影子仓库超限」文案（2026-09-29 审核 B1 指出，与本轮事故同型：
+ *  `scan-timeout` 当初正是这样漏掉的）。改成穷尽式后，加成员即编译失败。 */
 export function shadowRefusalRender(refusal: ShadowRefusal): ShadowRefusalRender {
   if (refusal.reason === 'drive-root') {
     return { key: 'shadowRefusalDriveRoot', hintKey: 'shadowRefusalDriveRootHint', params: {} };
+  }
+  // 扫描超时是**瞬时**的（I/O 抖动/机器繁忙），与真超限的后果不同：仓库与已有
+  // 基线都还在，稍后自动重扫即恢复。措辞必须说清「稍后自动恢复」，别让用户以为
+  // 这个工作区永久失去了回退能力（也不要建议他换工作区）。
+  if (refusal.reason === 'scan-timeout') {
+    return {
+      key: 'shadowRefusalScanTimeout',
+      hintKey: 'shadowRefusalScanTimeoutHint',
+      params: { files: refusal.files ?? 0, size: fmtBytes(refusal.bytes ?? 0) },
+    };
   }
   if (refusal.reason === 'too-large') {
     return {
@@ -39,7 +54,12 @@ export function shadowRefusalRender(refusal: ShadowRefusal): ShadowRefusalRender
       params: { files: refusal.files ?? 0, size: fmtBytes(refusal.bytes ?? 0) },
     };
   }
-  return { key: 'shadowRefusalRepoTooLarge', hintKey: 'shadowRefusalRepoTooLargeHint', params: { size: fmtBytes(refusal.bytes ?? 0) } };
+  if (refusal.reason === 'repo-too-large') {
+    return { key: 'shadowRefusalRepoTooLarge', hintKey: 'shadowRefusalRepoTooLargeHint', params: { size: fmtBytes(refusal.bytes ?? 0) } };
+  }
+  // 新增 reason 而漏了上面任一分支 → 本行编译失败（`never` 不再可赋值）。
+  const exhaustive: never = refusal.reason;
+  return exhaustive;
 }
 
 /** 判拒文案前缀（本程序独家产出，逐字匹配即精确）。 */

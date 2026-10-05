@@ -26,6 +26,8 @@
  *   · claude → `ClaudeAdapter.subagents.test.ts`「顶层 tool_use_result 结构化报告写入卡片 model/stats」
  *     （background 帧另取自 `ClaudeAdapter.test.ts`「异步派发分支投 background 标记 upsert…」）
  *   · antigravity → `AntigravityAdapter.subagentStep.test.ts`「派发帧带 bgTracking=detached；不带 background」
+ *   · dsh → `DshAdapter.subagent.test.ts`「★ 结算后补「实际模型（engine 权威）」「逐回合过程」「自耗用量」，且只发一次 RPC」
+ *     （父流帧序另取自同文件「★ 派发即出子代理卡…」；子会话投影形状取自真机探针 `.dev/probe-dsh-subagent-session.mjs`）
  *
  * ## 改坏必红（守卫有效性）
  *
@@ -42,7 +44,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityAdapter } from '../../src/main/engine/antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
@@ -58,10 +60,31 @@ import {
   type SubagentCardFieldId,
 } from '@shared/engineCapabilities';
 import { foldMessages } from '@shared/messageFold';
-import type { EngineEvent, EngineId, UnifiedMessage } from '@shared/types';
+import { buildTranscriptMessages } from '@shared/subagentTranscript';
+import type { EngineEvent, EngineId, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 
 type Json = Record<string, unknown>;
 const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+
+/** 子会话**实时流**桩：childId → 监听器（宿主 `subscribeSubagent` 的测试替身）。 */
+const childStreamListeners = new Map<string, (evt: unknown) => void>();
+const stubSubscribeSubagent = (_parent: string, childId: string, _mode: string, listener: (evt: unknown) => void) => {
+  childStreamListeners.set(childId, listener);
+  return () => childStreamListeners.delete(childId);
+};
+/** 喂一帧子会话**原始 wire 帧**（走生产同路径 `normalizeFollowItem`）。 */
+function feedChildStream(childId: string, frame: Json): void {
+  const fn = childStreamListeners.get(childId);
+  if (!fn) throw new Error(`child ${childId} 无监听器 —— 子流未开`);
+  const evt = normalizeFollowItem(childId, frame);
+  if (evt) fn(evt);
+}
+
+// `driveHydratingDsh` 会替换全局 fetch（子会话读取桩）：每个用例后必须还原。
+afterEach(() => {
+  vi.unstubAllGlobals();
+  childStreamListeners.clear();
+});
 
 /**
  * 该字段声明为 native 的引擎（验收口径：这些必须全过）。
@@ -205,7 +228,7 @@ function makeDsh(): Probe {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' } as never,
-    { onCatalogSignal: () => () => undefined } as never,
+    { onCatalogSignal: () => () => undefined, subscribeSubagent: stubSubscribeSubagent } as never,
     (e) => events.push(e),
   );
   return {
@@ -215,6 +238,108 @@ function makeDsh(): Probe {
       if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
     },
     dispose: () => adapter.dispose(),
+  };
+}
+
+/**
+ * dsh（**带子会话读取桩**）：结算通知会触发 `hydrateSubagent` —— 适配器发一次
+ * `session/projections(childId)`，桩按 `DshAdapter.subagent.test.ts` 的同路径回一份
+ * 子会话投影（模型 / 逐回合过程 / 四桶用量）。帧序 = 真机抓取序：
+ * `turn/start` → `tool/call`（派发）→ `subagent/catalog`（创建事实）→
+ * `tool/result`（派发回执）→ `user/message`（结算通知，驱动收卡 + 补明细）。
+ *
+ * `preSettle()` = **收卡前**卡态快照（回执帧后）：收卡会显式翻回背景/回执两标，
+ * 背景格必须在派发阶段断言（收卡后 false 是设计语义，不是瑕疵）。
+ *
+ * 与 `makeDsh()` 的分工：后者只喂父流（负锚点用），本件才走得到「父流之外」的三格。
+ */
+async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle: () => Json | undefined }> {
+  const events: EngineEvent[] = [];
+  const urls: string[] = [];
+  vi.stubGlobal('fetch', async (url: unknown) => {
+    urls.push(String(url));
+    return new Response(
+      JSON.stringify({
+        type: 'server-response',
+        rpcId: 'x',
+        result: {
+          ok: true,
+          value: {
+            asOfSeq: 9,
+            values: {
+              modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+              // **两回合**（continuable 子代理被续跑）：渲染层对相邻同类条目按 delta 语义
+              // 直接拼接，逐回合产出必须保住回合边界（空行分段）——单回合夹具测不出。
+              turnOutline: [
+                { turn: 1, seq: 4, prompt: '调研方案', response: '调研结论：三条' },
+                { turn: 2, seq: 7, prompt: '再核对', response: '复核：无遗漏' },
+              ],
+              tokenUsage: { uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23 },
+            },
+          },
+        },
+      }),
+      { status: 200 },
+    );
+  });
+  const adapter = new DshAdapter(
+    { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' } as never,
+    { conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }), onCatalogSignal: () => () => undefined, subscribeSubagent: stubSubscribeSubagent } as never,
+    (e) => events.push(e),
+  );
+  const feed = (frame: Json): void => {
+    const evt = normalizeFollowItem('ses1', frame);
+    if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+  };
+  feed(dshWire('turn/start', 1, { turn: 1 }));
+  feed(
+    dshWire('tool/call', 2, {
+      turn: 1,
+      step: 31,
+      callId: 'c1',
+      name: 'subagent',
+      arguments: JSON.stringify({ description: '调研', prompt: '调研方案' }),
+    }),
+  );
+  feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研' }));
+  feed(
+    dshWire('tool/result', 4, {
+      turn: 1,
+      step: 31,
+      message: {
+        id: 'res-4',
+        role: 'tool',
+        source: { kind: 'tool', callId: 'c1' },
+        toolCallId: 'c1',
+        content: [{ type: 'text', text: 'started subagent child-1' }],
+      },
+    }),
+  );
+  // 收卡前快照（回执帧之后、结算帧之前的状态）。
+  const beforeSettle = [...events];
+  feed(
+    dshWire('user/message', 5, {
+      id: 'msg-5',
+      role: 'user',
+      content: [
+        { type: 'text', text: 'subagent finished' },
+        { type: 'text', text: 'Its closing message:' },
+        { type: 'text', text: '复核：无遗漏' },
+      ],
+      source: { kind: 'subagent-settled', form: 'notice', summary: 'subagent finished', senderSessionId: 'child-1' },
+    }),
+  );
+  // 补明细是异步的（一次 RPC 后落卡）：轮询等它到位，同 `DshAdapter.subagent.test.ts`。
+  const deadline = Date.now() + 1000;
+  while (Date.now() < deadline && (cardContent(events)?.subagent as Json | undefined)?.model === undefined) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return {
+    events,
+    feed,
+    dispose: () => adapter.dispose(),
+    urls,
+    preSettle: () => cardContent(beforeSettle),
   };
 }
 
@@ -298,33 +423,10 @@ async function drive(engine: EngineId): Promise<Probe> {
       return p;
     }
     case 'dsh': {
-      // 真实帧序：`tool/call`（派发）→ `subagent/catalog`（创建事实）→ `tool/result`（回执）。
-      const p = makeDsh();
-      p.feed(dshWire('turn/start', 1, { turn: 1 }));
-      p.feed(
-        dshWire('tool/call', 2, {
-          turn: 1,
-          step: 31,
-          callId: 'c1',
-          name: 'subagent',
-          arguments: JSON.stringify({ description: '调研', prompt: '调研方案' }),
-        }),
-      );
-      p.feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研' }));
-      p.feed(
-        dshWire('tool/result', 4, {
-          turn: 1,
-          step: 31,
-          message: {
-            id: 'res-4',
-            role: 'tool',
-            source: { kind: 'tool', callId: 'c1' },
-            toolCallId: 'c1',
-            content: [{ type: 'text', text: 'started subagent child-1' }],
-          },
-        }),
-      );
-      return p;
+      // dsh 的完整路径 = 父流帧序 + 子会话读取桩（见 `driveHydratingDsh`）：
+      // `turn/start` → `tool/call`（派发）→ `subagent/catalog`（创建事实）→
+      // `tool/result`（回执）→ `user/message`（结算通知，驱动收卡 + 补明细）。
+      return driveHydratingDsh();
     }
     case 'omp': {
       const p = makeOmp();
@@ -345,8 +447,8 @@ async function drive(engine: EngineId): Promise<Probe> {
       return p;
     }
     default: {
-      const p = makeKimi(); // dsh 无子代理卡；占位（本包对 dsh 只做负锚点）
-      return p;
+      // 不可达兜底（7 引擎都已在上方穷举；dsh 经 `driveHydratingDsh` 走完整补明细路径）。
+      return makeKimi();
     }
   }
 }
@@ -457,6 +559,70 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
     await p.dispose();
   });
 
+  it('dsh：结算后读子会话，逐回合产出（引擎预览口径）补进 progress.transcript', async () => {
+    const p = await driveHydratingDsh();
+    const entries = (cardContent(p.events)?.progress as Json | undefined)?.transcript;
+    // 每回合的 response 为正文；seq = 回合号（渲染层按 seq 幂等替换）。
+    // ⚠ 粒度 = `turnOutline` 的**预览**（引擎 preview()：至多 ~120 字符、截断带「…」），
+    // 非增量流 —— 子会话可读投影里的最高保真，原样呈现不回填。
+    // 第 2 回合起前置空行：渲染层对相邻同类条目按 delta 语义**直接拼接**
+    // （`buildTranscriptMessages`），不隔开回合边界就会消失。
+    expect(entries).toEqual([
+      { seq: 1, kind: 'text', text: '调研结论：三条', ts: 0 },
+      { seq: 2, kind: 'text', text: '\n\n复核：无遗漏', ts: 0 },
+    ]);
+    // 渲染层真实归约（不是自造浅合并）：分段必须活到卡面 —— 粘连即「逐回合」承诺失效。
+    const msgs = buildTranscriptMessages(entries as SubagentTranscriptEntry[], { closed: true });
+    const texts = msgs.filter((m) => m.kind === 'text');
+    // `toHaveLength(1)` 钉的是**delta 合流契约**（相邻同类条目合成一条气泡 —— 引擎按
+    // delta 下发时的既有语义），不是实现巧合：哪天真要拆气泡，这条会先红，提醒改判据。
+    expect(texts).toHaveLength(1);
+    expect(texts[0]?.text).toBe('调研结论：三条\n\n复核：无遗漏');
+    // 只读子会话一次（不开 follow 流 —— 那会让事件数随子代理数线性膨胀）。
+    expect(p.urls.filter((u) => u.includes('session/projections'))).toHaveLength(1);
+    expect(p.urls.filter((u) => u.includes('remote.mux'))).toHaveLength(0);
+    cover('dsh.transcript');
+    await p.dispose();
+  });
+
+  it('dsh：子会话实时流 —— **收卡前**模型/过程已可见（运行中，官方 openChild 同款通道）', async () => {
+    const p = makeDsh();
+    p.feed(dshWire('turn/start', 1, { turn: 1 }));
+    p.feed(
+      dshWire('tool/call', 2, {
+        turn: 1,
+        step: 31,
+        callId: 'c1',
+        name: 'subagent',
+        arguments: JSON.stringify({ description: '调研', prompt: '调研方案' }),
+      }),
+    );
+    p.feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研' }));
+    // 认领即开子流：打开快照（投影携生效路由）→ 正文增量 ×2 → 工具调用（结构事件冲刷尾条）。
+    feedChildStream('child-1', {
+      type: 'snapshot',
+      cursor: 3,
+      records: [],
+      projections: { values: { modelSelection: { next: { provider: 'workbuddy', model: 'global:deepseek-v4.1-flash' }, lastUsed: null } } },
+    });
+    feedChildStream('child-1', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 0, time: 1, chunk: { type: 'text-delta', text: '正在读源码' } } });
+    feedChildStream('child-1', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a1', revision: 1, index: 1, time: 1, chunk: { type: 'text-delta', text: '…并核对' } } });
+    feedChildStream('child-1', dshWire('tool/call', 31, { turn: 1, step: 1, callId: 'ct-1', name: 'read', arguments: '{"path":"a.ts"}' }));
+
+    // **未喂任何结算帧**：这正是「会话结束才有」的反面 —— 运行中即可见。
+    const c = cardContent(p.events)!;
+    expect((c.subagent as Json).model).toBe('workbuddy/global:deepseek-v4.1-flash');
+    const entries = (c.progress as Json).transcript as SubagentTranscriptEntry[];
+    expect(entries.some((e) => e.kind === 'text' && e.text === '正在读源码…并核对')).toBe(true);
+    expect(entries.some((e) => e.kind === 'tool_call' && e.toolCallId === 'ct-1')).toBe(true);
+    expect(typeof (c.progress as Json).line).toBe('string');
+    // 渲染层真实归约：正文段保真落卡（不粘连、不丢条目）。
+    const msgs = buildTranscriptMessages(entries, { closed: false });
+    expect(msgs.some((m) => m.kind === 'text' && m.text === '正在读源码…并核对')).toBe(true);
+    cover('dsh.transcript');
+    await p.dispose();
+  });
+
   it('★ omp 如实不产 progress.transcript（ACP 面无子代理过程流事件）', async () => {
     const p = await drive('omp');
     const c = cardContent(p.events);
@@ -475,7 +641,7 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['kimi', 'claude', 'codex', 'opencode'];
+    const covered: EngineId[] = ['kimi', 'claude', 'codex', 'opencode', 'dsh'];
     const missing = nativesOf('transcript').filter((e) => !covered.includes(e));
     expect(missing, `transcript 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -610,8 +776,20 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     await p.dispose();
   });
 
-  it('★ 声明 native 的引擎必须都在本面覆盖（claude 引擎自报 + opencode 客户端累计）', () => {
-    expect(nativesOf('stats')).toEqual(['opencode', 'claude']);
+  it('dsh：子会话 tokenUsage 四桶求和进 subagent.stats.totalTokens（引擎自己的折叠，非本端估算）', async () => {
+    const p = await driveHydratingDsh();
+    const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats as Json | undefined;
+    // 四桶之和（含缓存上行，与父路同口径）：500 + 100 + 0 + 23。
+    expect(stats?.totalTokens).toBe(623);
+    // 子会话投影只有四桶总量：无时长/工具数可用，绝不臆造。
+    expect(stats?.totalDurationMs).toBeUndefined();
+    expect(stats?.totalToolUseCount).toBeUndefined();
+    cover('dsh.stats');
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖（claude 引擎自报 + opencode 客户端累计 + dsh 子会话投影）', () => {
+    expect(nativesOf('stats')).toEqual(['opencode', 'claude', 'dsh']);
   });
 
   it('★ 如实断言：codex / omp / kimi 不产 subagent.stats', async () => {
@@ -800,9 +978,22 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     await p.dispose();
   });
 
+  it('dsh：model = 子会话实际路由（**权威值**，modelSource=engine）', async () => {
+    const p = await driveHydratingDsh();
+    const sub = cardContent(p.events)?.subagent as Json | undefined;
+    // 取 `modelSelection.lastUsed`（实际用了哪个）而非 next（下一个用什么）；
+    // 与 opencode 的「子会话自报」同性质：引擎实测值，卡面不带「≈ 推断」前缀。
+    expect(sub?.model).toBe('deepseek-official/deepseek-flash');
+    expect(sub?.modelSource).toBe('engine');
+    cover('dsh.model');
+    await p.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    // dsh 只有 model 一列 native：agentType 全链无此概念（子会话的 `subagent` 投影
+    // 也只承载 mode/label），故不进 agentType 的名单。
     expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude']);
-    expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude']);
+    expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
   });
 
   it('★ 变异自检：把推断模型标成 engine（冒充实测）必须判红', () => {
@@ -926,16 +1117,31 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
 // ================================================================ 负锚点 / 穷举
 
 describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
-  it('dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）', async () => {
-    const p = await drive('dsh');
+  it('dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）', async () => {
+    const p = await driveHydratingDsh();
     const c = cardContent(p.events)!;
-    // 产：任务书（tool/call 的 prompt 入参经统一捕获器）、背景、结果落点、卡型。
+    // 父流四项：任务书（tool/call 的 prompt 入参经统一捕获器）、背景、结果落点、卡型。
     expect(c.taskPrompt).toBe('调研方案');
     cover('dsh.taskPrompt');
-    expect(c.background).toBe(true);
+    // 背景/卡型：派发阶段（回执帧后）即带 background；收卡时**显式翻回** false
+    // （终态卡不再挂「后台」徽标 —— 翻回本身由 adapter 单测钉，此处断的是派发阶段事实）。
+    expect(p.preSettle()?.background).toBe(true);
     cover('dsh.background');
-    expect(typeof c.text).toBe('string');
+    // 结果落点 = 结算正文（覆盖派发回执：`started subagent …` 不得留在结果栏当结论）。
+    expect(c.text).toBe('复核：无遗漏');
     cover('dsh.resultText');
+    // 子会话补明细三项（结算后一次 `session/projections`）：过程 / 模型（engine 权威）/ 用量。
+    const sub = c.subagent as Json;
+    expect((c.progress as Json).transcript).toEqual([
+      { seq: 1, kind: 'text', text: '调研结论：三条', ts: 0 },
+      { seq: 2, kind: 'text', text: '\n\n复核：无遗漏', ts: 0 },
+    ]);
+    cover('dsh.transcript');
+    expect(sub.model).toBe('deepseek-official/deepseek-flash');
+    expect(sub.modelSource).toBe('engine');
+    cover('dsh.model');
+    expect((sub.stats as Json).totalTokens).toBe(623);
+    cover('dsh.stats');
     // 分派判据 `toolKind:'task'` 由本节末的源码级正锚点钉死（content 上没有该键）。
     // `mode:'unknown'` 的子代理无已知终态通道 → 必须如实标「已派发 · 不再跟踪」。
     const legacy = makeDsh();
@@ -956,25 +1162,26 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     ).toBe('detached');
     cover('dsh.bgTracking');
     await legacy.dispose();
-    // **如实缺席的四处**（父流上确实拿不到，写了就是编造）：用量 / 过程流 / 类别 / 模型。
-    const sub = c.subagent as Json;
-    expect(sub.stats).toBeUndefined();
+    // **如实缺席的一处**：角色类别 —— 全链无此概念（不产任何推断代填值）。
+    // 与上面三格的区别：那三格是「父流没有、子会话有」，本格是「父流子会话都没有」。
     expect(sub.agentType).toBeUndefined();
-    expect(sub.model).toBeUndefined();
-    expect((c.progress as Json | undefined)?.transcript).toBeUndefined();
     await p.dispose();
   });
 
-  it('★ dsh 正锚点：DshAdapter 确产 toolKind:"task" 卡并走统一任务书捕获器', () => {
+  it('★ dsh 正锚点：DshAdapter 确产 toolKind:"task" 卡、走统一任务书捕获器、结算后读子会话补明细', () => {
     const src = readFileSync(join(process.cwd(), 'src/main/engine/dsh/DshAdapter.ts'), 'utf8');
-    // 钉死两条实现事实（改坏任一条，`subagentCards` / `subagentCardFields` 两面的 native
+    // 钉死三条实现事实（改坏任一条，`subagentCards` / `subagentCardFields` 两面的 native
     // 声明就失去依据）：
     //   ① 开卡帧显式写 toolKind:'task' —— 渲染层三处分派的唯一锚点；
-    //   ② 任务书走 @shared/subagentTranscript 的统一捕获器（不自造截断口径）。
+    //   ② 任务书走 @shared/subagentTranscript 的统一捕获器（不自造截断口径）；
+    //   ③ 结算后一次 `session/projections(childId)` 读子会话（补模型/过程/用量）。
     expect(/toolKind:\s*'task'/.test(src)).toBe(true);
     expect(/captureTaskPrompt/.test(src)).toBe(true);
-    // 仍**不产**用量：写了就是编造（模型/过程流由结算后的子会话读补，另有用例钉）。
-    expect(/stats:/.test(src)).toBe(false);
+    expect(/session\/projections/.test(src)).toBe(true);
+    expect(/parseSubagentDetail/.test(src)).toBe(true);
+    // 用量**只允许**由子会话读回值映射（不是编造，也不是估算）：
+    // 钉死「stats.totalTokens 的实参必须是 detail.totalTokens」。
+    expect(/stats:\s*\{\s*totalTokens:\s*detail\.totalTokens\s*\}/.test(src)).toBe(true);
   });
 
   it('★ 穷举：字段表 7 引擎 × 8 字段无空格，且与面级 native 集合一致', () => {

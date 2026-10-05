@@ -78,7 +78,9 @@ describe('HomePage 工作区分组', () => {
   const headerByLabel = (label: string): HTMLButtonElement | null =>
     host.querySelector<HTMLButtonElement>(`button[title="${label}"]`);
   const buttonByText = (text: string, scope: ParentNode = host): HTMLElement | undefined =>
-    [...scope.querySelectorAll<HTMLElement>('button, [role="button"]')].find((b) => (b.textContent ?? '').trim() === text);
+    [...scope.querySelectorAll<HTMLElement>('button, [role="button"]')].find(
+      (b) => (b.textContent ?? '').trim() === text || b.getAttribute('aria-label') === text || b.getAttribute('title') === text,
+    );
   /** 组行（左滑手势载体）：`.select-none` 根节点。 */
   const headerRow = (label: string): HTMLElement | null => headerByLabel(label)?.closest('.select-none') ?? null;
 
@@ -126,9 +128,12 @@ describe('HomePage 工作区分组', () => {
     });
   };
 
-  /** 组行露出层（`.swipe-hint`）：opacity 由 paint 按拖拽进度驱动，可点性由 swipeOpen 驱动。 */
+  /** 组行「新建」露出层（右滑，屏幕左侧）：opacity 由 paint 按拖拽进度驱动。 */
   const hintLayer = (label: string): HTMLElement | null =>
-    headerRow(label)?.querySelector('.swipe-hint') ?? null;
+    headerRow(label)?.querySelector('button[aria-label="新建对话"]')?.closest('.swipe-hint') as HTMLElement | null;
+  /** 组行「工作区设置」露出层（左滑，屏幕右侧）。 */
+  const settingsHintLayer = (label: string): HTMLElement | null =>
+    headerRow(label)?.querySelector('button[aria-label="工作区设置"]')?.closest('.swipe-hint') as HTMLElement | null;
   /** 组行滑动层（`.swipe-track`）：位移真源。 */
   const trackLayer = (label: string): HTMLElement | null =>
     headerRow(label)?.querySelector('.swipe-track') ?? null;
@@ -258,7 +263,7 @@ describe('HomePage 工作区分组', () => {
     expect(text).not.toContain('包含对话');
   });
 
-  it('组行不再常驻 ⋯ 按钮（操作入口改为左滑露出）', async () => {
+  it('组行不再常驻 ⋯ 按钮（操作入口改为滑动露出）', async () => {
     useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
     await render();
     expect(host.querySelector('button[aria-label="工作区操作"]')).toBeNull();
@@ -268,19 +273,27 @@ describe('HomePage 工作区分组', () => {
     expect(layer?.className ?? '').toContain('pointer-events-none');
   });
 
-  it('反向右滑被强阻尼阻断，不展开设置按钮', async () => {
+  it('未滑开时两侧露出层都不可点；左滑才露出设置（右滑露出的是新建）', async () => {
     useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
     await render();
     const row = headerRow('agents');
     expect(row).toBeTruthy();
-    // 向右拖拽（from 100 to 180, dx = +80 > 0）
+    // 未滑开：两侧都不可点
+    expect(host.querySelector('button[aria-label="工作区设置"]')?.closest('.swipe-hint')?.className ?? '').toContain('pointer-events-none');
+    expect(row!.querySelector('button[aria-label="新建对话"]')?.closest('.swipe-hint')?.className ?? '').toContain('pointer-events-none');
+    // 右滑 = 新建（主操作，屏幕左侧露出），设置层仍不可点
     await swipe(row!, 100, 180);
-    const inertBtn = host.querySelector('button[aria-label="工作区设置"]');
-    const layer = inertBtn?.parentElement;
-    expect(layer?.className ?? '').toContain('pointer-events-none');
+    expect(trackLayer('agents')!.style.transform).toContain('translateX(104');
+    expect(row!.querySelector('button[aria-label="新建对话"]')?.closest('.swipe-hint')?.className ?? '').toContain('pointer-events-auto');
+    expect(host.querySelector('button[aria-label="工作区设置"]')?.closest('.swipe-hint')?.className ?? '').toContain('pointer-events-none');
+    // 复位后左滑 = 设置
+    await swipe(row!, 180, 100);
+    await swipe(row!, 200, 130);
+    expect(trackLayer('agents')!.style.transform).toContain('translateX(-104');
+    expect(host.querySelector('button[aria-label="工作区设置"]')?.closest('.swipe-hint')?.className ?? '').toContain('pointer-events-auto');
   });
 
-  it('左滑停留态：向左短滑露出「工作区设置」圆钮，点它打开设置框', async () => {
+  it('左滑停留态：向左短滑露出「工作区设置」圆钮（右侧），点它打开设置框', async () => {
     useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
     await render();
     const row = headerRow('agents');
@@ -297,33 +310,39 @@ describe('HomePage 工作区分组', () => {
     expect(buttonByText('从首页移除')).toBeUndefined();
   });
 
-  it('左滑深滑贯穿松手：直接打开设置框，专注展示目录清单与重命名', async () => {
+  it('右滑深滑贯穿松手：直接打开「在 xxx 中新建对话」面板，预置该工作区', async () => {
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '设计评审对话', 'D:\\repo\\alpha')],
     });
     await render();
     const row = headerRow('agents');
-    // 向左深拉（from 300 to 120, |-dx| = 180 >= WS_COMMIT_DEEP 140）
-    await swipe(row!, 300, 120);
+    // 向右深拉（from 60 to 240, dx = +180 >= WS_COMMIT_DEEP 140）
+    await swipe(row!, 60, 240);
     const text = host.textContent ?? '';
-    expect(text).toContain('工作区设置');
-    // 1. 说明包含的目录项
-    expect(text).toContain('工作区目录');
-    expect(text).toContain('alpha');
-    expect(text).toContain('beta');
-    expect(text).toContain('主目录');
-    // 2. 不再冗余平铺对话项
-    expect(text).not.toContain('包含对话');
+    // 深滑主操作 = 在该 cwd 下新建对话
+    expect(text).toContain('在「agents」中新建对话');
+    // 工作区只下发显示名（路径不外发），副标题给主目录 + 目录数
+    expect(text).toContain('主目录 alpha');
+    expect(text).toContain('2 个目录');
+    // 预置面板自带引擎选择器与金色主按钮
+    expect(buttonByText('开始对话')).toBeTruthy();
+    // 设置入口仍然可达：左滑停留后点 ⚙ 圆钮
+    await swipe(row!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
+    expect(host.textContent ?? '').toContain('工作区目录');
     expect(buttonByText('重命名')).toBeTruthy();
     // 移除入口已下架（手机端不做工作区删除）
     expect(buttonByText('从首页移除')).toBeUndefined();
   });
 
   it('设置框内重命名走 workspace.rename 并把新名字打进请求', async () => {
-    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\repo\alpha')] });
     await render();
-    await swipe(headerRow('agents')!, 300, 120);
+    // 左滑停留 → 点 ⚙ 圆钮（右滑归「新建对话」主操作，设置走左侧滑次级钮）
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
+    expect(host.textContent ?? '').toContain('工作区目录');
     await click(buttonByText('重命名'));
     const input = host.querySelector('input') as HTMLInputElement | null;
     expect(input, '重命名输入框应出现').toBeTruthy();
@@ -342,21 +361,22 @@ describe('HomePage 工作区分组', () => {
   it('设置框不提供移除入口（删除工作区只在桌面端做）', async () => {
     // 用户决策：手机端不需要删除 workspace。此前那项既容易误触、措辞也难说清
     //（实测问过「删除workspace是什么」），故整条路径下架 —— 这里钉住它不再回来。
-    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\repo\alpha')] });
     await render();
-    await swipe(headerRow('agents')!, 300, 120);
-    const sheetText = host.textContent ?? '';
-    expect(sheetText).toContain('重命名');
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
+    expect(buttonByText('重命名')).toBeTruthy();
     expect(buttonByText('删除')).toBeUndefined();
     expect(buttonByText('从首页移除')).toBeUndefined();
     expect(buttonByText('移除工作区')).toBeUndefined();
     // 也不应有任何移除 RPC 发出
     expect(calls.some((c) => c.method === 'workspace.remove')).toBe(false);
   });
-  it('长按组头：按住 500ms 触发轻震并呼出工作区设置框', async () => {
+  it('长按组头不弹任何面板（用户决策：长按不需要弹窗，设置走 ×N 微标 / 左滑）', async () => {
     vi.useFakeTimers();
     try {
       useRemoteStore.setState({
+        settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
         sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
       });
       await render();
@@ -365,18 +385,36 @@ describe('HomePage 工作区分组', () => {
 
       await act(async () => {
         row!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 100, clientY: 100 } as unknown as Touch] }));
-        vi.advanceTimersByTime(520);
+        vi.advanceTimersByTime(900);
+      });
+      await act(async () => {
+        row!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
       });
 
-      const sheetText = host.textContent ?? '';
-      expect(sheetText).toContain('工作区目录');
-      expect(sheetText).toContain('重命名');
+      // 长按不再呼出任何面板：设置框 / 预置新建面板 / 分组操作面板都不应出现
+      const text = host.textContent ?? '';
+      expect(text).not.toContain('工作区目录');
+      expect(text).not.toContain('在此新建对话');
+      expect(text).not.toContain('分组操作');
+      expect(text).not.toContain('中新建对话');
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('手指滑动超过阈值取消长按，不误触发工作区设置框', async () => {
+  it('长按组头也不影响「×N」微标入口：设置框仍可经微标打开', async () => {
+    useRemoteStore.setState({
+      settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
+      sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
+    });
+    await render();
+    // ×N 微标是设置的低频兜底入口，长按下架后它必须仍然可用
+    await click(buttonByText('×2'));
+    expect(host.textContent ?? '').toContain('工作区目录');
+    expect(buttonByText('重命名')).toBeTruthy();
+  });
+
+  it('长按后拖动松手：不弹任何面板，位移干净归零', async () => {
     vi.useFakeTimers();
     try {
       useRemoteStore.setState({
@@ -388,12 +426,21 @@ describe('HomePage 工作区分组', () => {
 
       await act(async () => {
         row!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 100, clientY: 100 } as unknown as Touch] }));
-        row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 125, clientY: 100 } as unknown as Touch] }));
-        vi.advanceTimersByTime(520);
+        vi.advanceTimersByTime(900);
+        row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 140, clientY: 100 } as unknown as Touch] }));
+      });
+      await act(async () => {
+        row!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(600);
       });
 
-      const sheetText = host.textContent ?? '';
-      expect(sheetText).not.toContain('工作区目录');
+      const text = host.textContent ?? '';
+      // 长按不再弹面板；随后的右拖属于正常右滑语义，可正常展开「新建」停留态
+      expect(text).not.toContain('工作区目录');
+      expect(text).not.toContain('中新建对话');
+      expect(trackLayer('agents')!.style.transform).toContain('translateX(104');
     } finally {
       vi.useRealTimers();
     }
@@ -409,17 +456,17 @@ describe('HomePage 工作区分组', () => {
    *     下一次起手基准又从 0 起算 ⇒ 「怎么滑都够不到阈值」。
    * 下面四条分别钉住这两条。
    */
-  describe('左滑入口可达性（反复滑动才出现的回归）', () => {
+  describe('右滑入口可达性（反复滑动才出现的回归）', () => {
     it('拖拽中途（未松手）露出层随位移渐显，不再全程不可见', async () => {
       useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
       await render();
       const row = headerRow('agents');
       expect(row).toBeTruthy();
 
-      // 一次连续拖拽 -40 → -70 → -100px，**全程不松手**。
-      // 旧实现下这三处 opacity 恒为 0（只由 swipeOpen 驱动，而它松手后才为真）。
+      // 一次连续右拖 +40 → +70 → +100px，**全程不松手**（右滑 = 新建主操作）。
+      // 若透明度只由 swipeOpen 驱动（松手后才为真），这三处会恒为 0。
       const samples: number[] = [];
-      await drag(row!, [200, 160, 130, 100], () => {
+      await drag(row!, [100, 140, 170, 200], () => {
         samples.push(Number(hintLayer('agents')!.style.opacity));
       });
       // samples[0] 是起手点（位移 0，透明度 0），从第 2 点开始才是拖拽反馈
@@ -442,16 +489,16 @@ describe('HomePage 工作区分组', () => {
       const rowB = headerRow('beta');
       expect(rowA && rowB, '应渲染两个工作区组头').toBeTruthy();
 
-      await swipe(rowA!, 200, 130);
-      expect(trackLayer('agents')!.style.transform).toContain('-104');
+      await swipe(rowA!, 100, 190);
+      expect(trackLayer('agents')!.style.transform).toContain('translateX(104');
 
       // 滑 B：A 的 activeSwipeId 被抢走
-      await swipe(rowB!, 200, 130);
-      expect(trackLayer('beta')!.style.transform).toContain('-104');
+      await swipe(rowB!, 100, 190);
+      expect(trackLayer('beta')!.style.transform).toContain('translateX(104');
 
       // 关键：A 必须已经自愈归位（旧实现因 locked 残留 'h' 而整段跳过，永久停在 -104）
       const aTransform = trackLayer('agents')!.style.transform;
-      expect(aTransform, `A 应自愈回位，实测 ${aTransform}`).not.toContain('-104');
+      expect(aTransform, `A 应自愈回位，实测 ${aTransform}`).not.toContain('translateX(104');
       const aHint = hintLayer('agents')!;
       expect(aHint.className).toContain('pointer-events-none');
       expect(Number(aHint.style.opacity)).toBeLessThan(0.01);
@@ -462,11 +509,11 @@ describe('HomePage 工作区分组', () => {
       await render();
       const row = headerRow('agents');
 
-      // 先滑开（位移 -104，状态真）
-      await swipe(row!, 200, 130);
-      expect(trackLayer('agents')!.style.transform).toContain('-104');
+      // 先滑开（右滑位移 +104，状态真）
+      await swipe(row!, 100, 190);
+      expect(trackLayer('agents')!.style.transform).toContain('translateX(104');
 
-      // 模拟「状态被清位但 DOM 仍停在 -104」的错位态：直接把 store 置空，
+      // 模拟「状态被清位但 DOM 仍停在 +104」的错位态：直接把 store 置空，
       // 等价于列表滚动 handleHomeScroll 清 activeSwipeId 的后果。
       await act(async () => {
         useRemoteStore.getState().setActiveSwipeId(null);
@@ -474,9 +521,9 @@ describe('HomePage 工作区分组', () => {
       // 自愈 effect 应把它弹回（新行为）；这里断言的是「弹回后基准正确」
       const x = trackLayer('agents')!.style.transform;
 
-      // 再起手左滑：基准无论取 0 还是真实值，位移都必须真正落到 -104
-      await swipe(row!, 200, 130);
-      expect(trackLayer('agents')!.style.transform, `错位后应仍能滑到位（前态 ${x}）`).toContain('-104');
+      // 再起手右滑：基准无论取 0 还是真实值，位移都必须真正落到 +104
+      await swipe(row!, 100, 190);
+      expect(trackLayer('agents')!.style.transform, `错位后应仍能滑到位（前态 ${x}）`).toContain('translateX(104');
       expect(hintLayer('agents')!.className).toContain('pointer-events-auto');
     });
 
@@ -486,15 +533,15 @@ describe('HomePage 工作区分组', () => {
       const row = headerRow('agents');
 
       expect(hintLayer('agents')!.className, '未滑开时不可点').toContain('pointer-events-none');
-      await swipe(row!, 200, 130);
+      await swipe(row!, 100, 190);
       expect(hintLayer('agents')!.className, '停留态应可点').toContain('pointer-events-auto');
 
-      // 反向右滑收起 → 立即不可点
-      await swipe(row!, 96, 200);
+      // 反向左滑收起 → 立即不可点
+      await swipe(row!, 200, 96);
       expect(hintLayer('agents')!.className, '收起后应不可点').toContain('pointer-events-none');
     });
 
-    it('慢滑（起手按住超过长按阈值后移动）不误触长按，也不留半途偏移', async () => {
+    it('慢滑（起手按住后移动）不留半途偏移', async () => {
       // 真机链路实测：真人慢滑起手常先按住几十毫秒，500ms 长按计时器会在拖动途中点火，
       // 弹出设置框并清掉 activeSwipeId，手指还按着的那一行停在半途偏移上
       //（表现为关掉设置框后看到一行「歪着」）。这里钉住：位移超过死区即取消长按。
@@ -505,15 +552,15 @@ describe('HomePage 工作区分组', () => {
         const row = headerRow('agents');
         expect(row).toBeTruthy();
 
-        // 起手后先按住 300ms（未到 500ms 长按阈值），再开始移动
+        // 起手后先按住 300ms，再开始移动
         await act(async () => {
           row!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 200, clientY: 100 } as unknown as Touch] }));
           vi.advanceTimersByTime(300);
         });
-        // 移动越过死区（>4px）→ 长按应被取消
+        // 移动越过死区（>4px）→ 右移命中右滑主操作方向
         await act(async () => {
-          row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 180, clientY: 100 } as unknown as Touch] }));
-          vi.advanceTimersByTime(300); // 累计 600ms > 500ms 长按阈值
+          row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 220, clientY: 100 } as unknown as Touch] }));
+          vi.advanceTimersByTime(300); // 累计 600ms（长按已下架，这里只验证拖动路径）
         });
         expect(host.textContent ?? '', '移动后不应弹出设置框').not.toContain('工作区目录');
 

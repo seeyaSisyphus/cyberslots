@@ -26,9 +26,10 @@ import RaceAuditCard from '../components/RaceAuditCard';
 import RaceDecisionCard from '../components/RaceDecisionCard';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
-import { mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
+import { auditSummaryFallback, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage } from '@shared/race';
 import { fmtTokens } from '@shared/format';
+import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
 /** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
@@ -330,17 +331,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   /** 审计正文的本地摘要兜底（网络在途/失败时首帧即有内容可用）。
    *  正文经 race.artifact 拉取；摘要在客户端按自身语言生成 —— 主进程只回正文，
    *  不合成用户可见文案（手机端 locale 由设备决定，服务端无从得知）。 */
-  const artifactFallbackText = useMemo(() => {
-    if (!artifactKind || !race) return undefined;
-    const audit = artifactKind === 'audit' ? race.audit : undefined;
-    if (!audit) return undefined;
-    if (audit.issues.length > 0) {
-      const issues = audit.issues.map((it) => '- ' + it).join('\n');
-      return `## ${t('raceAuditSummaryFailedTitle')}\n\n### ${t('raceAuditSummaryIssues')}\n\n${issues}`;
-    }
-    if (audit.passed) return `## ${t('raceAuditSummaryPassedTitle')}\n\n✓ ${t('raceAuditSummaryPassedBody')}`;
-    return `## ${t('raceAuditSummaryFailedTitle')}\n\n${t('raceAuditSummaryNoIssues')}`;
-  }, [artifactKind, race, t]);
+  const artifactFallbackText = useMemo(
+    () => (artifactKind === 'audit' ? auditSummaryFallback(race?.audit, t) : undefined),
+    [artifactKind, race, t],
+  );
   // 页面打开期间投影轮询 2.5s（低延迟链路下近实时；race.updated 推送仍是主通道）。
   useEffect(() => {
     void loadRace(raceId);
@@ -438,6 +432,16 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     } else {
       location.hash = '#home';
     }
+  };
+
+  // 引用产物到宿主对话：snippet 追加进草稿并跳回该会话（与输入框 pill 的引用同语义）。
+  const handleQuoteArtifact = (text: string, artifactTitle: string): void => {
+    if (!parentSession) return;
+    const snippet = formatRaceArtifactSnippet(artifactTitle, text);
+    const cur = useRemoteStore.getState().drafts[parentSession.id] ?? '';
+    useRemoteStore.getState().setDraft(parentSession.id, cur ? `${cur}\n\n${snippet}\n` : `${snippet}\n`);
+    showToast(t('raceQuotedToChat'));
+    location.hash = `#session/${parentSession.id}`;
   };
 
   return (
@@ -932,6 +936,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         roleConfig={artifactKind && race ? race.roles[artifactRoleOf(artifactKind)] : undefined}
         modelLabels={race?.modelLabels}
         fallbackText={artifactFallbackText}
+        onQuote={parentSession ? handleQuoteArtifact : undefined}
         onClose={() => setArtifactKind(null)}
       />
 

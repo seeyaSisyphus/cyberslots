@@ -12,15 +12,17 @@ import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
-import { agentMessageDetail, toolLabel } from '@shared/turnFold';
+import { agentMessageDetail, isUserStoppedTurn, toolLabel } from '@shared/turnFold';
 import { isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
+import { errorCardView } from '@shared/errorDetail';
 import { CompactionCard } from './CompactionCard';
-import {
-  Bot,
-  Brain,
-  Check,
+ import {
+  ArrowUpRight,
+   Bot,
+   Brain,
+   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -113,9 +115,9 @@ function MessageItem({
 }): JSX.Element | null {
   switch (msg.kind) {
     case 'user':
-      // 赛马结果汇报：渲染为可折叠卡片，而非普通用户气泡。
-      if (msg.raceResult) return <RaceResultCard msg={msg} sessionId={sessionId} />;
-      return <UserBubble msg={msg} sessionId={sessionId} />;
+       // 赛马结果汇报：渲染为轻量里程碑分割线，而非普通用户气泡或厚重大卡片。
+      if (msg.raceResult) return <RaceResultDivider msg={msg} />;
+       return <UserBubble msg={msg} sessionId={sessionId} />;
 
     case 'text': {
       if (msg.planDoc) return <PlanDocCard msg={msg} sessionId={sessionId} />;
@@ -241,12 +243,69 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
   const maxAttempts = retry?.maxAttempts ?? attempt ?? 0;
   const waiting = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt !== undefined && attempt !== undefined;
   const running = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt === undefined && attempt !== undefined;
+  // 分层诊断信息（来源徽标 / 错误码 / HTTP 状态 / 脱敏原文）。旧消息与无诊断信息的
+  // 错误没有 detail —— 此时卡面**完全维持旧观感**（只有 message + 重试行）。
+  //
+  // 展示判定走 `@shared/errorDetail.errorCardView`（契约 24 单一真源）：手机端
+  // `ErrorBubble` 消费同一函数，两端对同一份 detail 必然得出相同结论。
+  const view = errorCardView(msg.detail);
+  const [rawOpen, setRawOpen] = useState(false);
+  const { isCopied, copy } = useCopyFeedback();
   return (
     <div className="flex items-start gap-2 rounded-xl border border-err/30 bg-err/5 px-4 py-2.5 text-ui text-err">
       <CircleAlert size={15} className="mt-0.5 shrink-0" />
       <div className="min-w-0 flex-1">
         {/* 长 JSON/URL 无空格串强制任意点断行，否则撑破卡片边框 */}
         <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.message}</span>
+        {view.hasMeta && (
+          <div
+            data-testid="error-meta"
+            className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-faint"
+          >
+            {view.sourceKey && (
+              <span className="rounded border border-line px-1.5 py-px leading-4">{t(view.sourceKey)}</span>
+            )}
+            {view.code && <span className="font-mono [overflow-wrap:anywhere]">{view.code}</span>}
+            {view.status !== undefined && <span className="font-mono">HTTP {view.status}</span>}
+          </div>
+        )}
+        {/* 原文入口：**有内容才给**（无 raw 时不渲染，杜绝「点了展开一片空白」）。 */}
+        {view.rawText && (
+          <>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-faint">
+              <button
+                type="button"
+                onClick={() => setRawOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded border border-line px-1.5 py-px leading-4 transition hover:bg-bg-hover hover:text-ink"
+              >
+                <ChevronRight
+                  size={11}
+                  className={'transition-transform ' + (rawOpen ? 'rotate-90' : '')}
+                />
+                {rawOpen ? t('errRawHide') : t('errRawShow')}
+              </button>
+              {view.rawTruncated && <span>{t('errRawTruncated', { n: String(view.rawChars) })}</span>}
+            </div>
+            <Collapsible open={rawOpen}>
+              <div className="mt-1.5">
+                <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-bg px-3 py-2 font-mono text-[12px] leading-5 text-ink-soft">
+                  {view.rawText}
+                </pre>
+                <div className="mt-1 flex justify-end">
+                  <Tip content={isCopied() ? t('copied') : t('errRawCopy')}>
+                    <button
+                      type="button"
+                      onClick={() => void copy(view.rawText!)}
+                      className="inline-flex items-center gap-1 rounded border border-line px-1.5 py-px text-[11px] leading-4 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {isCopied() ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
+                    </button>
+                  </Tip>
+                </div>
+              </div>
+            </Collapsible>
+          </>
+        )}
         {retry?.exhausted ? (
           <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
             <span>
@@ -702,6 +761,40 @@ function AnnotationSelectionCard({ sel, hasBottomMargin = false, onOpen }: { sel
   );
 }
 
+/** 「回退到此处」入口的可点性判据 —— **单一真源**（AGENTS.md「可点元素的
+ *  可点性与点击目标同源」）：判定与 `openUndo` 的守卫必须消费同一次求值结果，
+ *  严禁在两处各写一遍（分叉会产生「看着能点却点不动 / 点了必然失败」）。
+ *
+ *  `turnId < 0` 拒用的依据：主进程权威消息库落库的用户消息**必然**会被
+ *  `turn.started` 回填真实回合号（`@shared/messageFold` 的 turn.started 分支）；
+ *  而渲染层本地构造的乐观气泡（`chatStore.sendPromptTo` / `setGoalTo` /
+ *  `sendRaceResult`）恒为 `turnId: -1`。故「`turnId === -1` 且该会话当前无在途
+ *  投递」= 这条消息**从未落库**（投递期中止/启动失败），库中找不到它，
+ *  回退必然报「未找到该提问」—— 入口必须直接不可点，而不是让用户点了才失败。
+ *
+ *  `dispatching` 必须计入 busy：主进程来源的投递在途（cron/赛马/远程/回退重放）
+ *  期间视图同样可能持有尚未落库的气泡（`chatStore` 的 busy 判据在 PlanCard 等
+ *  处已含它，此处补齐，消除仓内判据分叉）。 */
+export function canUndoMessage(opts: {
+  readOnly?: boolean;
+  archived: boolean;
+  busy: boolean;
+  undoing: boolean;
+  sentAsGoal?: boolean;
+  isRaceRole: boolean;
+  turnId: number;
+}): { enabled: boolean; reason?: 'readOnly' | 'archived' | 'busy' | 'undoing' | 'goal' | 'raceRole' | 'notPersisted' } {
+  if (opts.readOnly) return { enabled: false, reason: 'readOnly' };
+  if (opts.archived) return { enabled: false, reason: 'archived' };
+  if (opts.undoing) return { enabled: false, reason: 'undoing' };
+  if (opts.busy) return { enabled: false, reason: 'busy' };
+  if (opts.sentAsGoal) return { enabled: false, reason: 'goal' };
+  if (opts.isRaceRole) return { enabled: false, reason: 'raceRole' };
+  // 未落库的本地气泡：库中必无此 id，回退必失败（见上方注释）。
+  if (opts.turnId < 0) return { enabled: false, reason: 'notPersisted' };
+  return { enabled: true };
+}
+
 /** 用户提问气泡 + hover 回退入口（Claude Code 的 Undo changes up to
  *  this point 同款）：确认弹窗列出将被一并撤销的文件变更；确认后
  *  还原文件、截断消息，并把提问回填输入框。另附 hover 复制提问按钮。 */
@@ -710,6 +803,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   const archived = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.archived);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
+  const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   const undoing = useChatStore((s) => !!s.undoing[sessionId]);
   const [undoOpen, setUndoOpen] = useState(false);
   useEffect(() => {
@@ -746,14 +840,25 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   const isRaceRole = useRaceStore((s) =>
     Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
   );
-  const busy = status === 'running' || status === 'awaiting' || sending;
+  // 忙碌判据含主进程来源的投递在途（dispatching）：见 canUndoMessage 注释。
+  const busy = status === 'running' || status === 'awaiting' || sending || dispatching;
   // steer 注入前主进程已拍快照（changeTracker markPrompt），可完整回退；
   // Goal 提交没有快照与回合边界，仍不提供回退。已归档会话为只读，不提供回退。
-  const canUndo = !readOnly && !archived && !busy && !undoing && !msg.sentAsGoal && !isRaceRole;
+  // 判据单一真源 = canUndoMessage（可点性与点击目标同源，见其注释）。
+  const undoGate = canUndoMessage({
+    readOnly,
+    archived,
+    busy,
+    undoing,
+    sentAsGoal: msg.sentAsGoal,
+    isRaceRole,
+    turnId: msg.turnId,
+  });
+  const canUndo = undoGate.enabled;
 
   const openUndo = (): void => {
-    if (readOnly) return;
-    if (archived) return;
+    // 与 canUndo 同源：直接消费同一次求值结果，绝不重写判据（防分叉）。
+    if (!undoGate.enabled) return;
     setPreview(undefined);
     setUndoOpen(true);
     void window.cyberslots.sessionUndoPreview(sessionId, msg.id).then(setPreview).catch(() => setPreview(null));
@@ -959,7 +1064,7 @@ function TurnStats({
   }
   if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
   if (turnCost && turnCost.cost > 0) parts.push(fmtCostNative(turnCost.cost, turnCost.currency));
-  if (msg.stopReason === 'cancelled') parts.unshift(t('msgStopped'));
+  if (isUserStoppedTurn(msg.stopReason)) parts.unshift(t('msgStopped'));
   if (parts.length === 0) return null;
   // 统计行 tooltip：↑ 段两种口径易误读（累计上行+缓存命中率 vs 上下文占用），
   // 悬浮说明消除歧义（2026-08-13 用户实测把缓存率当成上下文占用百分比）。
@@ -1250,10 +1355,10 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
 
       {/* 赛马角色会话的弹窗预览（无右侧面板可用）：完整 md + 下载 */}
       {modalOpen && (
-        <ColumnOverlay z="z-50" className="flex items-center justify-center bg-black/40" onClick={() => setModalOpen(false)}>
+        <ColumnOverlay z="z-50" className="flex items-center justify-center bg-transparent overlay-fade-in" onClick={() => setModalOpen(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl"
+            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"
           >
             <div className="mb-3 flex items-center justify-between">
               <span className="flex min-w-0 items-center gap-2 text-sm font-semibold">
@@ -1567,6 +1672,7 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
 /** 工具调用分派：编辑 → 矩形卡片；shell → 命令条；task 子代理 → 进度卡；
  *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
+  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
   if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
     return <CompactionCard title={msg.title} status={msg.status} />;
   }
@@ -1694,11 +1800,16 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   const statsMissing = !!sub && !c?.receipt && !active && !stats;
   const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPrompt || c?.taskPromptMissing
     || c?.bgTracking === 'detached' || c?.bgFallbackSettled || statsMissing);
+  const progressLine = c?.progress?.line;
+  // 底部流光（card-sweep）：仅在卡片分行（下方有在途执行行 progressLine，或已展开详情）时
+  // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
+  const hasBottomContent = !!progressLine || (open && hasDetail);
+  const showSweep = active && hasBottomContent;
   return (
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
         onClick={() => hasDetail && setOpen(!open)}
-        className={`flex w-full items-center gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
+        className={`flex w-full items-center gap-2 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
         {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转；
             等待卡为沙漏（等待中翻转、终态静止，都不套子代理星环）。 */}
@@ -1829,13 +1940,13 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           </Tip>
         )}
       </button>
-      {active && c?.progress?.line && (
+      {active && progressLine && (
         /* 进行态此行的上缘紧贴卡头的 `card-sweep`（1px 金线）——再挂 `border-t` 就是
            「扫描线 + 分隔线」同位双线（用户 2026-09-26 截图裁决：多余、去掉）。行本身
            靠 `bg-bg-panel` 底衬与卡头区分，不靠那条线。 */
         <div className="truncate bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
           <span className="mr-2 text-accent/60"></span>
-          {c.progress.line}
+          {progressLine}
         </div>
       )}
       <Collapsible open={open && hasDetail}>
@@ -1961,6 +2072,12 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
     0,
   );
   const usage = wf?.usage;
+  // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅 **运行态且卡头下方确有
+  // 分行内容**（展开态 或 用量行有值）时才挂 card-sweep；终态（完成/失败/取消）与单行紧凑态
+  // 一律不挂 —— 否则终态卡挂着持续游走的金线，会被误读成「仍在运行」。
+  const hasBottomContent =
+    open || (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0));
+  const showSweep = active && hasBottomContent;
   const statusText = active
     ? t('workflowRunning')
     : msg.status === 'failed'
@@ -1977,7 +2094,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
     >
       <button
         onClick={() => setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} hover:bg-bg-hover`}
+        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''} hover:bg-bg-hover`}
       >
         <Braces
           size={13}
@@ -2041,6 +2158,15 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                       )}
                     </span>
                     <span className="min-w-0 flex-1 truncate text-ink">{agent.label}</span>
+                    {agent.agentType && (
+                      <span className="shrink-0 rounded-sm bg-bg-active px-1 py-px text-[10px] text-ink-faint">{agent.agentType}</span>
+                    )}
+                    {(agent.isolation === 'worktree' || agent.isolation === 'remote') && (
+                      <span className="shrink-0 text-[10px] text-ink-faint">{agent.isolation}</span>
+                    )}
+                    {agent.cached && (
+                      <span className="shrink-0 text-[10px] text-ink-faint">{t('workflowCached')}</span>
+                    )}
                     {agent.model && (
                       <span className="shrink-0 max-w-[140px] truncate text-[10px] text-ink-faint">{agent.model}</span>
                     )}
@@ -2058,6 +2184,14 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                       <span className="shrink-0 font-mono text-[10px] text-ink-faint">
                         {fmtAgentDuration(agent.durationMs)}
                       </span>
+                    )}
+                    {agent.state === 'running' && agent.startedAt != null && agent.lastProgressAt != null && (
+                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
+                        {fmtAgentDuration(Math.max(0, agent.lastProgressAt - agent.startedAt))}
+                      </span>
+                    )}
+                    {agent.error && (
+                      <span className="shrink-0 max-w-[160px] truncate text-[10px] text-err">{agent.error}</span>
                     )}
                     {(agent.promptPreview || agent.resultPreview) && (
                       <ChevronRight
@@ -2319,6 +2453,8 @@ function ShellChip({ children }: { children: ReactNode }): JSX.Element {
 }
 
 export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+  const t = useT();
+  const { isCopied, copy } = useCopyFeedback();
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const out = msg.content?.text;
@@ -2349,8 +2485,9 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
         onClick={() => expandable && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${expandable ? 'hover:bg-bg-hover' : 'cursor-default'
-          }`}
+        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${
+          expandable ? 'hover:bg-bg-hover' : 'cursor-default'
+        }`}
       >
         <TerminalSquare size={13} className="shrink-0 self-center text-ink-faint" />
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink-soft">{msg.title}</span>
@@ -2369,21 +2506,83 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
       </button>
       <Collapsible open={open && expandable}>
         {cmd && (
-          <div className="border-t border-line bg-bg-panel px-3 py-2">
+          <div className="border-t border-line bg-bg-panel px-3 py-2.5">
             {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
-            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Command</div>
-            <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft [overflow-wrap:anywhere]">
-              {cmd}
-            </pre>
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Command</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copy(cmd, 'cmd');
+                }}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                aria-label={t('copyCode')}
+              >
+                {isCopied('cmd') ? (
+                  <>
+                    <Check size={11} className="text-ok" />
+                    <span className="font-medium text-ok">{t('copied')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy size={11} />
+                    <span>{t('copyCode')}</span>
+                  </>
+                )}
+              </button>
+            </div>
+            <div className="rounded border border-line/50 bg-bg px-2.5 py-2">
+              <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink [overflow-wrap:anywhere]">
+                {cmd}
+              </pre>
+            </div>
           </div>
         )}
         {out && (
-          <pre
-            ref={outRef}
-            className={`max-h-64 overflow-auto whitespace-pre-wrap ${cmd ? '' : 'border-t'} border-line bg-bg-panel px-3 py-2 font-mono text-[11.5px] leading-5 text-ink-soft`}
-          >
-            {out}
-          </pre>
+          <div className="border-t border-line bg-bg-panel px-3 py-2.5">
+            <div className="mb-1.5 flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Output</span>
+                {exit != null && exit !== 0 ? (
+                  <span className="rounded bg-err/10 px-1 py-0.5 font-mono text-[9.5px] font-medium leading-none text-err">
+                    Exit {exit}
+                  </span>
+                ) : msg.status === 'failed' ? (
+                  <span className="rounded bg-err/10 px-1 py-0.5 text-[9.5px] font-medium leading-none text-err">
+                    Failed
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copy(out, 'out');
+                }}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                aria-label={t('copyCode')}
+              >
+                {isCopied('out') ? (
+                  <>
+                    <Check size={11} className="text-ok" />
+                    <span className="font-medium text-ok">{t('copied')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy size={11} />
+                    <span>{t('copyCode')}</span>
+                  </>
+                )}
+              </button>
+            </div>
+            <pre
+              ref={outRef}
+              className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft [overflow-wrap:anywhere]"
+            >
+              {out}
+            </pre>
+          </div>
         )}
       </Collapsible>
     </div>
@@ -2465,80 +2664,52 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
   );
 }
 
-/** 赛马结果卡片 — 赛马完成后回流到宿主对话的特殊 user 消息。
- *  渲染为可折叠卡片（默认折叠）：标题行 + 状态徽章 + 展开后的最终方案 markdown。
- *  底部"查看完整赛马"按钮打开赛马视图回看全程产物。
- *  AI 上下文里已含完整赛马结果（text 字段发给引擎），用户可直接就方案提问。 */
-function RaceResultCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'user' }>; sessionId: string }): JSX.Element {
+/** 赛马结果里程碑分割线 — 赛马完成后回流到宿主对话的时间线节点。
+ *  居中轻量提示行，替代展开数百行方案的大卡片（方案与产物审阅统一由输入框上方 Rail 承载，防消息流被顶走）。 */
+function RaceResultDivider({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user' }> }): JSX.Element {
   const t = useT();
   const r = msg.raceResult!;
-  const [open, setOpen] = useState(false);
   const openRace = useRaceStore((s) => s.openRace);
-  const auditBadge = r.auditPassed
-    ? <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[11px] font-medium text-ok">{t('raceResultAuditPassed')}</span>
-    : <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium text-warn">{t('raceResultAuditFailed')}</span>;
-  // 审计未通过 + 已交付 = 人工放行，不能用普通「已交付」的绿色徽章误导。
+  const auditBadge = r.auditPassed ? (
+    <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok">{t('raceResultAuditPassed')}</span>
+  ) : (
+    <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">{t('raceResultAuditFailed')}</span>
+  );
   const overridden = !!r.overridden || (r.delivered && !r.auditPassed);
-  const deliveryBadge = overridden
-    ? <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium text-warn">{t('raceResultDeliveredOverride')}</span>
-    : r.delivered
-      ? <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[11px] font-medium text-ok">{t('raceResultDelivered')}</span>
-      : <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[11px] font-medium text-err">{t('raceResultNotDelivered')}</span>;
+  const deliveryBadge = overridden ? (
+    <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">{t('raceResultDeliveredOverride')}</span>
+  ) : r.delivered ? (
+    <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok">{t('raceResultDelivered')}</span>
+  ) : (
+    <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">{t('raceResultNotDelivered')}</span>
+  );
+
   return (
-    <div className="overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-sm">
-      {/* 标题行：点击折叠/展开 */}
-      <button
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-baseline gap-2 px-4 py-3 text-left transition hover:bg-bg-hover"
-      >
-        <span className="text-[14px]">🏇</span>
-        <span className="text-[13px] font-semibold text-ink">{t('raceResultTitle')}</span>
-        <span className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[10.5px] text-ink-faint">v{r.version}</span>
-        <span className="flex shrink-0 items-center gap-1.5 self-center">
-          {auditBadge}
-          {deliveryBadge}
-          {r.repairRound > 0 && (
-            <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[11px] text-ink-faint">{t('raceResultRepairRound', { n: r.repairRound })}</span>
-          )}
+    <div className="my-2 flex items-center gap-3 text-[11.5px] text-ink-faint select-none">
+      <span className="h-px flex-1 bg-line" />
+      <div className="inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 shrink-0">
+        <span className="text-[13px] leading-none select-none">🏇</span>
+        <span className="font-medium text-ink">{t('raceResultTitle')}</span>
+        <span className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[10px] text-ink-faint">
+          v{r.version}
         </span>
-        <span className="ml-auto shrink-0 self-center text-ink-faint">
-          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-        </span>
-      </button>
-      {overridden && (
-        <div className="border-t border-warn/20 bg-warn/5 px-4 py-2 text-[11.5px] text-warn">
-          {t('raceResultOverrideNotice')}
-        </div>
-      )}
-      {/* 展开后的最终方案 markdown */}
-      <Collapsible open={open}>
-        <div className="max-h-96 overflow-y-auto border-t border-line px-4 py-3">
-          <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-ink-faint">{t('raceResultFinalPlan')}</div>
-          {r.finalPlan.trim().length < 100 && (
-            <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">{t('raceResultPlanShortWarning')}</div>
-          )}
-          {/* 此前本站点**完全裸渲染**（无 repairStrayFence / 无 MdFenceScope / 无 pre）：
-              模型产出的最终方案里一旦有游离围栏，整段会被吞进代码块且无法折叠救回。
-              收敛进唯一渲染壳后与其余正文同口径。 */}
-          <MdRender
-            text={r.finalPlan}
-            className="md-body text-[13px]"
-            sessionId={sessionId}
-            messageId={msg.id}
-            a={(props) => <MdLink {...props} sessionId={sessionId} />}
-          />
-        </div>
-      </Collapsible>
-      {/* 底部操作行 */}
-      <div className="flex items-center gap-3 border-t border-line px-4 py-2.5">
+        {auditBadge}
+        {deliveryBadge}
+        {r.repairRound > 0 && (
+          <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+            {t('raceResultRepairRound', { n: r.repairRound })}
+          </span>
+        )}
         <button
+          type="button"
           onClick={() => openRace(r.raceId)}
-          className="flex items-center gap-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          className="ml-1 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-accent"
         >
-          <Maximize2 size={12} /> {t('raceResultViewFull')}
+          <span>{t('raceResultViewFull')}</span>
+          <ArrowUpRight size={11} />
         </button>
-        <span className="text-[11.5px] text-ink-faint">{t('raceResultAskHint')}</span>
       </div>
+      <span className="h-px flex-1 bg-line" />
     </div>
   );
 }

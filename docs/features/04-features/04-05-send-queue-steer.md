@@ -11,8 +11,10 @@
   - steer 能力矩阵（2026-08-12 源码核对 + 实测）：
     - codex：原生 `turn/steer` 注入运行中回合 —— 协议参数为 `expectedTurnId`（2026-08-12 修复此前误发 `turnId` 被服务端拒绝、原生引导从未生效的协议字段 bug），支持附件注入（图片 localImage / 其余路径附注）+ `client_user_message_id` 回显确认（`pendingSteerIds` 锚点防回显错过）
     - kimi KAP：原生 `prompts:steer`（先 POST /prompts 排队、status=queued 再并入活跃回合；prompt_id 缺失保护不拼空串、失败 compatAudit + log 留痕）
-    - kimi ACP / opencode / omp / claude / antigravity：无原生 steer → 降级插队到队首、本轮结束后自动发送
-    - claude 实测（probe-claude-steer，CLI 2.1.220）：运行中直接发 user 消息不立即注入，进入 command queue 在下一工具边界自动出队执行（`cancel_async_message` 可撤销排队项；control_request 无 steer subtype、只有 interrupt）——近似注入需改回合状态机，暂保持降级
+    - opencode：原生 steer（v2 把「排队 / 插话」做成 prompt 的投递方式 `delivery:"steer"`，见下方专节）
+    - claude：原生 steer（2.1.275+ 起协议补齐「排队命令命运帧」，2026-10-03 接入，见下方专节）
+    - kimi ACP / omp / antigravity：无原生 steer → 降级插队到队首、本轮结束后自动发送
+    - claude 早期实测（probe-claude-steer，CLI 2.1.220）：运行中直接发 user 消息不立即注入，进入 command queue 在下一工具边界自动出队执行（`cancel_async_message` 可撤销排队项；control_request 无 steer subtype、只有 interrupt）——**该结论已被 2.1.275+ 的 `msg_lifecycle_v1` 命运帧推翻**（见下方专节）
   - 携带的代码选区（§4.4）：条目显示 `+N 选区` 徽标（悬停列文件名）；编辑回填时恢复为输入框卡片；steer 注入/自动派发时随文本序列化携带
 - **steer 空闲直发（2026-08-12）**：空闲/出错会话（非 running/awaiting 且无在途发送）点引导时与 `steerLive` 对齐——`steerQueued` 移除队列项并直接作为新提问发送，不再误报「当前引擎不支持即时引导；已在队首」
 - **steer 异常兜底（2026-08-12）**：`sessionSteer` IPC 异常（引擎/网络失败，如 KAP POST /prompts 失败）catch + rlog 留痕——`steerLive` 降级入队返回 queued、`steerQueued` 消息保留继续插队，不丢消息不静默
@@ -30,7 +32,7 @@
   - **重复投递窗口根治（功能设计遗漏收口）**：`QueuedMessage.steering` 改为**进 steer 之前乐观置位**、失败/降级时撤回。原实现是 `sessionSteer` IPC resolve **之后**才置位，而 `dispatchNextQueued` 唯一的跳过判据就是 `!q.steering`——steer 在途可能很久（主进程侧文档提取 + 视觉转写 + 影子快照，最长约 90s），期间 `turn.ended` 一旦到达，**同一段文本会被当普通排队消息再发一次**（模型收两遍、两条用户气泡，且回执因该项已摘队而匹配不到，全程静默）。回归锚点：`Composer.queueSteerNotice.test.tsx` 用**永不 resolve** 的 IPC 复刻在途，断言此刻 `steering === true` 且行内显示「引导中」。
   - **超时未确认如实播报（不再冒充已送达）**：`SessionManager.flushPendingSteerEcho` 增 `confirmed` 形参区分「引擎真确认」与「60s 超时兜底」；超时那条照常补发 `user.echo`（否则队列项会永久卡「引导中」），但如实记 `CompatAuditKind 'steer-unconfirmed'` + `log.warn`（设置页「引擎兼容性诊断」中文「引导未确认」/ 英文 `Steer unconfirmed`）——用户观感不变，但「这条引导其实没被引擎确认、模型可能没看到」查得到。
 - **移动端不支持 steer 引擎降级插队与状态同构（2026-10-01，功能设计遗漏收口）**：
-  - **能力前置短路（`mobile/src/pages/SessionPage.tsx`）**：针对不支持即时引导的引擎（`runtime.capabilities.steer === false`，如 claude / opencode / omp / kimi ACP），当会话忙碌或处于启动期时，点击队列行 steer 不再盲目进入 `steeringId` / `setQueuedSteering`「引导中」假态；直接按桌面端降级心智插队到队首并如实提示（已在队首提示「当前引擎不支持即时引导；已在队首，本轮结束后自动发送」，非队首插队到队首并提示「已插队到队首，本轮结束后自动发送」；synced 项通过既有 `session.moveQueued` 同步桌面端）。
+  - **能力前置短路（`mobile/src/pages/SessionPage.tsx`）**：针对不支持即时引导的引擎（`runtime.capabilities.steer === false`，如 omp / kimi ACP），当会话忙碌或处于启动期时，点击队列行 steer 不再盲目进入 `steeringId` / `setQueuedSteering`「引导中」假态；直接按桌面端降级心智插队到队首并如实提示（已在队首提示「当前引擎不支持即时引导；已在队首，本轮结束后自动发送」，非队首插队到队首并提示「已插队到队首，本轮结束后自动发送」；synced 项通过既有 `session.moveQueued` 同步桌面端）。
   - **本机队列项 `steered: false` 降级修复（`mobile/src/pages/SessionPage.tsx`）**：恢复历史误删的 `else` 分支，当主进程 RPC 回复 `steered === false` 时，即刻清除本地 `steering` 标记并分流插队队首提示，彻底消除本机项永久悬挂「引导中…」动画缺陷。
   - **桌面端 `head` 结局快照同步收敛（`src/renderer/src/store/chatStore.ts`）**：在 `steerQueued` 返回 `'head'`（项已在队首、队列无位移）时，显式调用 `scheduleQueueSync(get)` 广播队列快照，确保手机端此前乐观打上的 `steering` 标记在对账回包中被权威清除。
 
@@ -50,5 +52,20 @@
     - `src/main/engine/SessionManager.userStopped.test.ts`：5 项用例验证主进程在各种收尾形态（end_turn / background / error）下的权威盖章、空窗中止清理与自动重试阻断。
     - `src/renderer/src/store/chatStore.userStopQueue.test.ts`：5 项用例验证 userStopLatch 对多路径出队的持久拦截与新回合解除。
     - `src/renderer/src/store/chatStore.bgTimeoutKick.test.ts`：4 项用例验证后台超时收账自动补踢出队与 alive 状态互斥保护。
+
+- **Claude Code 原生 steer 接入（2026-10-03，能力补齐；`claude.steer` / `claude.steerAck` 由 emulated 升 native）**：
+  - **背景与判据**：本仓此前的 claude 结论（CLI 2.1.220 实测）是「运行中发 user 消息只是排队到下一工具边界，无确认面 ⇒ 暂保持降级」。上游 2.1.275+ 起把**排队命令的命运**显式发到 stdout（init 能力位 `msg_lifecycle_v1` + 顶层 `command_lifecycle` 帧），「这条引导到底进没进当前回合」第一次**可判定**，故降级结论作废、按原生能力接入。属**功能设计补齐**（引擎侧新增可判定信号，客户端未接线）。
+  - **协议地面真值（本机 2.1.287 实测，探针 `scripts/probe-claude-steer.mjs`，证据落盘 `.dev/probe-claude-steer/*.jsonl`）**：
+    - 能力位在 `system/init.capabilities`（顶层字符串数组）——**feature-detect 而非版本嗅探**（上游源码注释原文即「so SDK consumers can feature-detect instead of version-sniffing」）。
+    - 工具执行中投递：`command_lifecycle{queued}` → `{started}`（**工具边界**，紧随其 tool_result）→ `{completed}`（**本回合 result 之前**）→ **单条 result** ⇒ 确为**同回合插话**（`started` 早于 result 是判据）。
+    - 纯文本回合（无工具）投递：`result` → `{started}` → **新 `system/init`** ⇒ 引擎**另起一个回合**答它（上游文档明载的例外）。
+    - 上行 user 消息**必须带 `uuid`**：上游明写「Commands enqueued without a uuid emit no lifecycle events」——无 uuid 则一条命运帧都不发，整条确认链路静默失效。
+  - **实现（`src/main/engine/claude/ClaudeAdapter.ts`）**：新增 `steer()`（把第二条 user 消息写进 stream-json stdin，**不碰** `promptActive` / `engineStdinBusy`、不建回合 —— 否则会退化成排队）、`steerConfirmable = true`、`handleCommandLifecycle()`（命运帧 → `steer.confirmed`）、`engineCapabilities` 解析。`steer()` 在「无在途回合 / 无子进程 / 无 `msg_lifecycle_v1` / 写入失败」四种情形如实返回 false，交调用方走既有 FIFO 排队降级。
+  - **确认锚点与「不可撤回的谎言」防线（对抗审核 D1/D2 收口）**：`started` = 被回合消费（`drains into a turn`）⇒ 发 `steer.confirmed`。但 `started` **不是终态**（上游明载 `cancelled` 覆盖「consumed into a turn that was aborted / died on a hard failure」）——故台账条目**保留到终态帧才清**，`started → cancelled` 时**撤销**先前的「已送达」宣称并出系统公告，绝不静默吞掉。反向同理：**未见过 `started` 的 `completed` 一律不发确认**（上游 Known gap：`max_turns` / `hook_stopped` / `tool_deferred` / `background_requested` 收尾的折入命令会报 `completed` 而内容可能只在续跑时才被答），交 `SessionManager` 的 60s 兜底走如实的 `steer-unconfirmed` 回显。`cancelled/discarded/refused` 另出「未送达、请重新发送」公告（引擎 t≈0 就明说不会进模型，而兜底回显会让渲染层把队列项移出 ⇒ 不公告即静默丢失）。
+  - **turnId 归属（对抗审核 D3）**：仍在跑回合 ⇒ 按当前回合号归属；纯文本竞态下（result 已收尾、新 init 未到）`this.turnId` 还是**上一个**回合，此时发 **0 哨兵**让渲染层 `messageFold` 按实际承载它的回合回填（`fold` 只回填 -1/0，写死旧号会被永久错挂到上一轮）。
+  - **停止时连带撤销排队 steer（对抗审核 D3）**：`sendInterrupt()` 在**确有**排队 steer 时改带 `cancel_queued:true`（回执形状已实测 `{still_queued:[],cancelled:[uuid]}`）。不带则已注入的 steer 会在用户点停止后仍被消费（纯文本形态下引擎自起新回合答它）——用户观感是「点了停止它又跑起来了」；`userStopLatch` 只拦渲染层队列派发，拦不住已注入引擎的这条。无 steer 时保持裸 interrupt 原语义（不无谓扩大影响面）。
+  - **顺带修掉的真 bug**：`send()` 此前把 `stdin.write` 的异常吞在空 catch 里 ⇒ 管道已断时 `steer()` 照常报 true（谎报已注入）并留下永不兑现的台账。改为返回布尔并由 `steer()` 消费（写入失败 → false + 撤回台账）。
+  - **验证**：真机端到端探针 `scripts/probe-claude-steer-e2e.mjs`（esbuild 打包真实 `ClaudeAdapter` + 真 claude 子进程）**12/12 通过** —— 含「`steer.confirmed` 早于 `turn.ended`（+21.8s vs +55.3s）⇒ 真·同回合插话」「纯文本竞态下引擎另起的回合被正常吸收（`turn.started=2 / turn.ended=2`，不悬空钉死会话）」；单测 `ClaudeAdapter.steer.test.ts` 31 例（含台账键↔上线 uuid 逐字对账、写入失败不谎报、`started→cancelled` 撤销公告、未确认的 cancelled 出未送达公告、停止带 `cancel_queued`、换代清账、台账 64 上界）；能力门禁锚点同步改写（`claude.steer` / `claude.steerAck` 转 native + 事件型证据门禁**改为剥注释后匹配** —— 此前正则会被注释里的同名字符串骗过，实测把 emit 整行注释掉门禁照绿）。**13 处变异**各自精准转红（含「台账键换成另一个 uuid」「删能力位闸口」「started 即删台账」「completed 无 started 时确认」「interrupt 不带 cancel_queued」）。
+  - **未做与遗留（如实记录）**：① 未发 `interrupt{cancel_queued:true}` 去撤「纯文本回合另起的那条」—— 写入时刻无法预知它会折进在飞回合还是另起回合，事后补发会连坐用户刚发的新提问，代价远大于「多一条回复」；② `EngineEvent` 仍无「引导被拒」成员，跨引擎（opencode / codex 同形）的系统性缺口仍在，本轮以 `system.notice` 兜底告知；③ 渲染层 `dispatchNextQueued` 在「所有项都标 `steering`」时提前 return 且不武装 500ms 重试，存在极小窗口让队列项滞留到下一个无关事件（对抗审核指出，属渲染层既有路径，本轮未改）。
 
 > [← 返回总览](../index.md)

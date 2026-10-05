@@ -4,7 +4,8 @@
  * （两步确认，与侧栏同一套交互 idiom）。列表按 workspace / project / chats
  * 分组（谓词与侧栏 groupSessions 同源），组头可折叠；支持更新时间/创建
  * 时间/标题排序；搜索走主进程 sessionSearch 做标题 + 正文全文检索（与
- * GlobalSearchDialog 同一后端与命中结构，结果按会话聚合、可直达命中消息）；
+ * GlobalSearchDialog 同一后端、命中结构与提交口径：打字零请求、回车提交，
+ * 结果按会话聚合、可直达命中消息）；
  * 另有按天批量清理（默认 30 天前，手动触发，无自动删除）。
  */
 
@@ -19,6 +20,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
+  CornerDownLeft,
   Eye,
   FileText,
   Folder,
@@ -35,10 +37,11 @@ import {
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { timeAgo } from '@shared/format';
+import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
-import { ENGINE_LABELS } from './EngineIcon';
+import { ENGINE_SHORT_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
@@ -80,7 +83,6 @@ function SelectionCircle({
 }
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
-const SEARCH_DEBOUNCE_MS = 120;
 const SEARCH_LIMIT = 200;
 let searchNonce = 0;
 
@@ -148,10 +150,10 @@ export default function ArchivedView(): JSX.Element | null {
   // 全文搜索：与 GlobalSearchDialog 相同，请求主进程 sessionSearch 后按
   // archived sessionIds 过滤。标题与内容均命中同一会话时按会话聚合展示。
   const [query, setQuery] = useState('');
+  const [committedQuery, setCommittedQuery] = useState('');
   const [searchMode, setSearchMode] = useState<ArchiveSearchMode>('all');
   const [rawHits, setRawHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
-  const debounceTimer = useRef<number | null>(null);
   const reqSeqRef = useRef(0);
   // 按天清理：手动触发（无自动删除——归档的承诺是「数据全保留」）。
   // days 默认 30；cutoff 以 updatedAt（最近活跃）为准。
@@ -175,9 +177,9 @@ export default function ArchivedView(): JSX.Element | null {
 
   const archiveScopeKey = useMemo(() => archived.map((s) => s.id).join('|'), [archived]);
 
-  // 防抖搜索（scope 变化时也重查，保证新归档/刚删除的会话与结果一致）。
-  const triggerSearch = useCallback((text: string) => {
-    if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current);
+  // 回车提交检索（与 GlobalSearchDialog 同口径：打字零请求、无防抖）；
+  // scope 变化时也按已提交词重查，保证新归档/刚删除的会话与结果一致。
+  const runSearch = useCallback((text: string) => {
     const q = text.trim();
     if (!q) {
       reqSeqRef.current += 1; // 作废在途请求，防止清空后旧结果回流。
@@ -188,7 +190,7 @@ export default function ArchivedView(): JSX.Element | null {
     setSearching(true);
     const seq = ++reqSeqRef.current;
     const sessionIds = useChatStore.getState().sessions.filter((s) => s.archived).map((s) => s.id);
-    debounceTimer.current = window.setTimeout(async () => {
+    void (async () => {
       try {
         const hits = await window.cyberslots.sessionSearch({ query: q, limit: SEARCH_LIMIT, sessionIds });
         if (seq !== reqSeqRef.current) return;
@@ -199,8 +201,19 @@ export default function ArchivedView(): JSX.Element | null {
       } finally {
         if (seq === reqSeqRef.current) setSearching(false);
       }
-    }, SEARCH_DEBOUNCE_MS);
+    })();
   }, []);
+
+  const handleInputChange = (val: string): void => {
+    setQuery(val);
+    // 打字零请求：仅更新输入框视觉值；输入清空立即复位到全量归档列表，不等回车
+    if (!val.trim()) {
+      reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
+      setCommittedQuery('');
+      setRawHits([]);
+      setSearching(false);
+    }
+  };
 
   const cutoff = Date.now() - days * 86_400_000;
   const cleanupMatches = useMemo(
@@ -208,7 +221,10 @@ export default function ArchivedView(): JSX.Element | null {
     [sortedArchived, cutoff],
   );
   const matchCount = cleanupMatches.length;
-  const q = query.trim().toLowerCase();
+  // 过滤与高亮一律以已提交搜索词为准（输入框现值只是未提交的编辑态）。
+  const q = committedQuery.trim().toLowerCase();
+  // 输入框现值 ≠ 已提交词：结果已过时，列表变暗提示（与 GlobalSearchDialog 同口径）。
+  const stale = isStaleSearch(query, committedQuery);
   const baseSessions = useMemo(
     () => (preview ? cleanupMatches : sortedArchived),
     [preview, cleanupMatches, sortedArchived],
@@ -383,11 +399,11 @@ export default function ArchivedView(): JSX.Element | null {
     }
   };
 
-  // 搜索时只在 query / 归档范围变化后重查；关闭弹窗保留结果，重开时刷新。
+  // 搜索时只在已提交词 / 归档范围变化后重查；关闭弹窗保留结果，重开时刷新。
   useEffect(() => {
     if (!open) return;
-    triggerSearch(query);
-  }, [open, query, archiveScopeKey, triggerSearch]);
+    runSearch(committedQuery);
+  }, [open, committedQuery, archiveScopeKey, runSearch]);
 
   // 关闭时不重置浏览状态：搜索词、按天清理面板、天数、预览模式都保留，
   // 重开归档弹窗应回到离开前的样子。只清理「确认弹窗」这类瞬态，避免
@@ -539,7 +555,7 @@ export default function ArchivedView(): JSX.Element | null {
         searchHighlight: {
           sessionId,
           messageId,
-          query: query.trim(),
+          query: committedQuery.trim(),
           nonce: ++searchNonce,
         },
       });
@@ -630,12 +646,18 @@ export default function ArchivedView(): JSX.Element | null {
                   <input
                     autoFocus
                     value={query}
-                    onChange={(e) => setQuery(e.target.value)}
+                    onChange={(e) => handleInputChange(e.target.value)}
                     onKeyDown={(e) => {
+                      // 回车提交搜索（打字零请求）；与全局搜索同一意图判定真源。
+                      if (e.key === 'Enter' && searchEnterIntent(query, committedQuery) === 'run') {
+                        e.preventDefault();
+                        setCommittedQuery(query.trim());
+                        return;
+                      }
                       // 有关键词时 Esc 先清空过滤（阻止冒泡，以免直接关掉整个弹窗）。
                       if (e.key === 'Escape' && query) {
                         e.stopPropagation();
-                        setQuery('');
+                        handleInputChange('');
                       }
                     }}
                     placeholder={preview ? t('archivedCleanupSearch') : t('searchPlaceholder')}
@@ -648,7 +670,7 @@ export default function ArchivedView(): JSX.Element | null {
                   )}
                   {query && (
                     <button
-                      onClick={() => setQuery('')}
+                      onClick={() => handleInputChange('')}
                       className="shrink-0 self-center rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                     >
                       <X size={12} />
@@ -883,11 +905,18 @@ export default function ArchivedView(): JSX.Element | null {
 
             {outcome && <DeleteOutcomeBanner outcome={outcome} onDismiss={() => setOutcome(null)} />}
 
-            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-3">
+            <div ref={listRef} className={`min-h-0 flex-1 overflow-y-auto px-3.5 pb-3 transition-opacity ${stale ? 'opacity-55' : ''}`}>
               {q && searching && (
                 <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-ink-faint">
                   <BrandSpinner size={13} color="var(--accent)" />
                   <span>{t('archivedSearchLoading')}</span>
+                </div>
+              )}
+              {/* 脏态提示：输入未提交的新词，当前展示的结果属于旧搜索词 */}
+              {stale && (
+                <div className="flex items-center justify-center gap-1.5 py-1 text-[11.5px] text-ink-faint">
+                  <CornerDownLeft size={12} className="self-center" />
+                  <span>{t('searchPressEnter')}</span>
                 </div>
               )}
               {archived.length === 0 ? (
@@ -897,12 +926,12 @@ export default function ArchivedView(): JSX.Element | null {
                   {t('archivedCleanupPreviewEmpty', { n: days })}
                 </div>
               ) : q && searching && filtered.length === 0 ? (
-                  <div className="flex h-full flex-col items-center justify-center gap-2 text-ui text-ink-faint">
-                    <BrandSpinner size={16} color="var(--brand-star)" />
-                    <span>{t('archivedSearchLoading')}</span>
-                  </div>
+                <div className="flex h-full flex-col items-center justify-center gap-2 text-ui text-ink-faint">
+                  <BrandSpinner size={16} color="var(--brand-star)" />
+                  <span>{t('archivedSearchLoading')}</span>
+                </div>
               ) : filtered.length === 0 ? (
-                  <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('searchNoResults')}</div>
+                <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('searchNoResults')}</div>
               ) : (
                 <>
                   {groups.workspaces.map(({ workspace, sessions: list }) => (
@@ -914,7 +943,7 @@ export default function ArchivedView(): JSX.Element | null {
                       sessions={list}
                       searchResults={hitsBySession}
                       searchMode={searchMode}
-                      searchQuery={query}
+                      searchQuery={committedQuery}
                       onOpenHit={openHit}
                       collect={() =>
                         useChatStore.getState().sessions.filter((s) => s.archived && s.workspaceId === workspace.id)
@@ -944,7 +973,7 @@ export default function ArchivedView(): JSX.Element | null {
                       sessions={list}
                       searchResults={hitsBySession}
                       searchMode={searchMode}
-                      searchQuery={query}
+                      searchQuery={committedQuery}
                       onOpenHit={openHit}
                       collect={() => {
                         // 谓词与 groupArchived 的项目分组规则一致：无 workspaceId
@@ -984,7 +1013,7 @@ export default function ArchivedView(): JSX.Element | null {
                       sessions={groups.chats}
                       searchResults={hitsBySession}
                       searchMode={searchMode}
-                      searchQuery={query}
+                      searchQuery={committedQuery}
                       onOpenHit={openHit}
                       collect={() => {
                         const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
@@ -1520,7 +1549,7 @@ function ArchivedRow({
               文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
               仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
           <span className="w-[74px] shrink-0 truncate rounded-lg border border-line/40 bg-bg-panel/90 px-1.5 py-0.5 text-center font-mono text-[10px] text-ink-soft">
-            {ENGINE_LABELS[meta.engine]}
+            {ENGINE_SHORT_LABELS[meta.engine] ?? meta.engine}
           </span>
           <span className="min-w-0 flex-1 truncate text-ui text-ink">
             {searching && result ? <HighlightText text={meta.title} query={searchQuery} /> : meta.title}

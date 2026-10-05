@@ -17,6 +17,7 @@ import {
   mobileRaceRolesForStage,
   mobileRaceTitleKey,
   mobileRaceTone,
+  raceHostSignals,
 } from './RaceStatusPill';
 
 function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
@@ -155,5 +156,25 @@ describe('MobileRaceStatusPill · mobileRaceHintForSession（首页卡片状态�
     expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', interrupted: true })], 'host')).toBeNull();
     expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'other' })], 'host')).toBeNull();
     expect(mobileRaceHintForSession(undefined, 'host')).toBeNull();
+  });
+});
+
+describe('MobileRaceStatusPill · raceHostSignals（首页排序信号）', () => {
+  it('宿主信号：hint 与 mobileRaceHintForSession 同口径，activeAt 取名下赛马最大值', () => {
+    const running = makeRace({ id: 'r1', parentSessionId: 'host', updatedAt: 300, activeAt: 900 });
+    const other = makeRace({ id: 'r2', parentSessionId: 'host', updatedAt: 500 });
+    const signals = raceHostSignals([running, other]);
+    expect(signals.get('host')?.hint).toBe('running');
+    // activeAt 缺省回落 updatedAt（旧桌面不下发 activeAt 的兼容路径）
+    expect(signals.get('host')?.activeAt).toBe(900);
+
+    const deciding = makeRace({ parentSessionId: 'host', stage: 'judging', awaitingDecision: true });
+    expect(raceHostSignals([deciding]).get('host')?.hint).toBe('awaiting');
+  });
+
+  it('无宿主赛马 / 空载荷 → 空表（不产生幽灵节点）', () => {
+    expect(raceHostSignals(undefined).size).toBe(0);
+    expect(raceHostSignals([]).size).toBe(0);
+    expect(raceHostSignals([makeRace({ parentSessionId: 'host', stage: 'done' })]).get('host')?.hint).toBeNull();
   });
 });

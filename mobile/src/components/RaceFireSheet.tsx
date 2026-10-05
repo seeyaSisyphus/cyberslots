@@ -21,6 +21,7 @@ import {
 } from '@shared/raceSeed';
 import { useLocale, useT, type MobileMsgKey } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
+import { engineLabel as getEngineLabel, type EngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, triggerImagePicker } from '../services/images';
@@ -492,11 +493,10 @@ export default function RaceFireSheet({
   useBackIntercept(open && !sttActive && !!picker, () => setPicker(null), { modal: 'race-fire-picker' });
   useBackIntercept(open && !sttActive && !picker && !strategyOpen, onClose, { modal: 'race-fire-sheet' });
 
-  const engineOptionsFor = (role: RemoteRaceRole): SelectOption[] =>
+  const engineOptionsFor = (_role: RemoteRaceRole): SelectOption[] =>
     (Array.isArray(engines) ? engines : []).map((e) => ({
       value: e.id,
-      label: e.id === 'dsh' && role !== 'builder' ? `${e.label}${t('raceDshBuilderOnly')}` : e.label,
-      disabled: e.id === 'dsh' && role !== 'builder',
+      label: e.label,
     }));
 
   const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(
@@ -543,6 +543,7 @@ export default function RaceFireSheet({
   };
 
   const engineLabel = (engine: string): string => (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
+  const engineShortLabel = (engine: string): string => getEngineLabel(engine as EngineId, { short: true });
   const modelLabel = (cfg: RemoteRaceRoleConfig): string => {
     if (!cfg.modelId) return '' ;
     // claude 优先走别名映射（与桌面 modelOptions 同口径）；其余引擎回落目录 label。
@@ -940,7 +941,7 @@ export default function RaceFireSheet({
                         className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
                         style={{ color: 'var(--ink-soft)' }}
                       >
-                        {engineLabel(cfg.engine)}
+                        {engineShortLabel(cfg.engine)}
                       </button>
                       <button
                         type="button"
@@ -968,7 +969,7 @@ export default function RaceFireSheet({
                         金色小鲸鱼图标 + Segmented 紧凑滑动分段胶囊，原地直接切换，免次级抽屉。 */}
                     {showPreset && (
                       <div
-                        className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5"
+                        className="flex flex-wrap items-center gap-2.5 px-3 py-1.5"
                         style={{
                           borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
                         }}

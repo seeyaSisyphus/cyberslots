@@ -17,6 +17,7 @@ import { basename, extname, join, resolve, sep } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, NotificationKind } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
 import { estimateSeedTokens } from '../engine/historySeed';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
@@ -71,6 +72,10 @@ export class CronService {
   private readonly runsListeners = new Set<() => void>();
   /** 启动时自愈出的中断 run 摘要（start() 阶段补发通知后清空）。 */
   private interruptedRuns: { taskId: string; done: number; total: number; sessionId?: string }[] = [];
+  /** load 期「脏 id 换新」的映射（newId → oldId），供 loadRuns 迁移台账。 */
+  private readonly legacyIdMigrations = new Map<string, string>();
+  /** load 期换新 id 后遗留的旧附件目录，收尾清理（防永久泄漏）。 */
+  private readonly legacyAttachDirsToSweep = new Set<string>();
 
   constructor(
     private readonly sessions: SessionManager,
@@ -80,6 +85,9 @@ export class CronService {
   ) {
     this.load();
     this.loadRuns();
+    // load 期若有「脏 id 换新」，此刻 run 台账已按映射迁完，可安全清旧附件目录。
+    this.sweepLegacyAttachDirs();
+    // load 期若有「脏 id 换新」，此刻 run 台账已按映射迁完，可安全清旧附件目录。
     this.reconcileArchivedBindings();
   }
 
@@ -197,7 +205,16 @@ export class CronService {
     }
     const normalized: CronTask = {
       ...task,
-      id: task.id || randomUUID(),
+      // id 形态闸口（**写入侧唯一真源**）：id 来自客户端并被拼进托管目录路径
+      // （`cron-attachments/<taskId>/`、`remote-attachments/cron-upload/<taskId>/`），
+      // 而删除侧是 `rmSync(recursive)`。三类处置：
+      //   · 空 → 补 UUID（新建）；
+      //   · 已是安全形态 → 原样保留（存量 UUID 是恒等变换，无迁移成本）；
+      //   · **不安全（含 `.` / 分隔符等）→ 弃用客户端值、改用 UUID** —— 而不是
+      //     sanitize 成 `_`：`'.'` 与 `'_'` 都归一到 `_`，若恰好有任务的合法 id
+      //     就是 `_`，归一值会**撞名并覆盖那个任务**（`upsert` 按 id findIndex）。
+      //     畸形 id 本就不该被信任，换新 id 既杜绝碰撞也杜绝根坍缩。
+      id: safeCronTaskIdOrNull(task.id) ?? randomUUID(),
       crons,
       cron: crons[0] ?? '',
       onceAt: isOnce ? Math.round(task.onceAt!) : undefined,
@@ -274,15 +291,7 @@ export class CronService {
       this.persistRuns();
     }
     // 顺带清理该任务在托管目录下的附件副本，避免磁盘泄漏。
-    try {
-      const dir = this.attachDirFor(id);
-      if (existsSync(dir)) {
-        rmSync(dir, { recursive: true, force: true });
-        log.info('cron', 'removed task attachment dir', { taskId: id, dir });
-      }
-    } catch (err) {
-      log.warn('cron', 'failed to remove task attachment dir', { taskId: id }, err);
-    }
+    this.removeAttachDir(id);
     return this.list();
   }
 
@@ -646,7 +655,11 @@ export class CronService {
           // 按首条消息规则自动命名（AI 标题生成开启时异步覆盖，失败回退截取式）。
           this.autoTitleFirstPrompt(singleBound, task.prompt);
           this.sessions.announceUser(singleBound, task.prompt, task.attachments);
-          await this.sessions.prompt(singleBound, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+          const delivery = await this.sessions.prompt(singleBound, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+          // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
+          // 用 `=== false` 正向否定（同 dispatchToSession）：老调用方/测试替身
+          // 返回 undefined 时保持原行为。
+          if (delivery?.delivered === false) throw new Error(L('投递被中止，任务未送达引擎', 'Dispatch aborted before reaching the engine'));
           const landed = this.current(task);
           landed.lastSessionId = singleBound;
           landed.lastResult = 'ok';
@@ -671,7 +684,10 @@ export class CronService {
       fired = true;
       // Echo the prompt so the session transcript shows what was asked.
       this.sessions.announceUser(meta.id, task.prompt, task.attachments);
-      await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+      const delivery = await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+      // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
+      // 用 `=== false` 正向否定（同 dispatchToSession）。
+      if (delivery?.delivered === false) throw new Error(L('投递被中止，任务未送达引擎', 'Dispatch aborted before reaching the engine'));
       this.current(task).lastResult = 'ok';
       log.info('cron', 'task completed', { taskId: task.id, name: task.name, sessionId: meta.id, ms: Date.now() - startTs });
       this.notifySuccess(task, meta.id);
@@ -936,7 +952,12 @@ export class CronService {
     this.setItem(runRec, item, 'running', { startedAt: Date.now() });
     this.autoTitleFirstPrompt(item.sessionId, task.prompt);
     this.sessions.announceUser(item.sessionId, task.prompt, task.attachments);
-    await this.sessions.prompt(item.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+    const delivery = await this.sessions.prompt(item.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+    // 投递期被中止（用户点停止 / 会话被关 / 引擎重置）时引擎**必然没跑**：
+    // 如实记 error，绝不假报成功（旧实现静默 resolve 即记 done + 发成功通知）。
+    // 判据用 `=== false` 正向否定：只在我们**确知**未送达时才改判，
+    // 老调用方/测试替身返回 undefined 时保持原行为（不误伤）。
+    if (delivery?.delivered === false) throw new Error(L('投递被中止，任务未送达引擎', 'Dispatch aborted before reaching the engine'));
     this.setItem(runRec, item, 'done');
     log.info('cron', 'run item completed', { taskId: task.id, runId: runRec.id, sessionId: item.sessionId });
   }
@@ -1360,7 +1381,72 @@ export class CronService {
       this.runs = this.runs.filter((r) => !removed.includes(r.taskId));
       this.persistRuns();
     }
+    // 被真正删除的任务（removed）其托管附件副本随任务一并清理 —— 与 delete(id)
+    // 的级联同口径（见该方法里的 rmSync 段）。**rebound 不删**：仅摘绑定时任务
+    // 仍存活、剩余目标仍引用 task.attachments 里的同一批副本路径，删了会打断它们。
+    for (const taskId of removed) this.removeAttachDir(taskId);
     log.info('cron', 'removed tasks of deleted session', { sessionId, removed: removed.length, rebound, resumed });
+  }
+
+  /** 删除某任务的托管附件目录（`cron-attachments/<taskId>/`）；幂等，失败只记日志。
+   *
+   *  **越界闸口（两道，缺一不可）**：taskId 来自客户端（`cron.save` 原样采用，
+   *  见 rpcHandler），而这里是 `rmSync(recursive)`，畸形值即灾难。
+   *   ① `isUnder` 拦上逃（`../outside`）；
+   *   ② **根相等拒绝**拦「根坍缩」—— `path.join` 会把 `'.'` / `'./'` / `'x/..'`
+   *      这类 id 规范化成**托管根自身**，而 `isUnder` 的 `c === r` 分支恰好放行
+   *      （它的语义是「root 自身或其下」），于是 `rmSync` 会连根删掉**全部任务**
+   *      的附件。
+   *  （`isUnder` 内部 toLowerCase 只影响比较、不改变真实路径；root 与 dir 同源
+   *  构造自同一 `userData`，大小写天然一致，不会误拦正常删除。）
+   *
+   *  注：`attachDirFor` 已把非安全 id 归到 `_unsafe/<sanitize>` 子目录，故这里
+   *  只需两道通用闸口（「具名子目录」+「在根内」），无需再分形态判。 */
+  private removeAttachDir(taskId: string): void {
+    if (!taskId) return;
+    const dir = this.attachDirFor(taskId);
+    // ② 根坍缩：`path.join` 对安全 id 不坍缩，但**存量脏 id** 可能仍坍缩成根
+    //    （历史落库值早于写入侧闸口），故保留这道：目录必须**不是托管根本身**。
+    //    判据用 resolve 等值而**不是** basename 比较 —— 后者会误拒合法 id
+    //    `cron-attachments`（其目录名恰好与根同名，导致该任务附件永久泄漏）。
+    if (resolve(dir).toLowerCase() === resolve(this.attachmentRoot).toLowerCase()) {
+      log.warn('cron', 'refusing to remove attachment dir that collapses to managed root', { taskId, dir });
+      return;
+    }
+    if (!this.isUnder(this.attachmentRoot, dir)) {
+      log.warn('cron', 'refusing to remove attachment dir outside managed root', { taskId, dir });
+      return;
+    }
+    try {
+      if (!existsSync(dir)) return;
+      rmSync(dir, { recursive: true, force: true });
+      log.info('cron', 'removed task attachment dir', { taskId, dir });
+    } catch (err) {
+      log.warn('cron', 'failed to remove task attachment dir', { taskId }, err);
+    }
+  }
+
+  /** 把附件绝对路径里的旧 taskId 目录段改写为新 taskId（load 期换新 id 用）。
+   *  只改**托管目录内**的路径（用户自选的外部路径原样保留）。 */
+  private rebaseAttachPath(p: string, oldId: string, newId: string): string {
+    if (!oldId || !newId || oldId === newId) return p;
+    const oldDir = this.attachDirFor(oldId);
+    if (!this.isUnder(oldDir, p)) return p;
+    return join(this.attachDirFor(newId), p.slice(oldDir.length + 1));
+  }
+
+  /** load 收尾：清理「脏 id 换新」遗留的旧附件目录（换新后已无人引用）。 */
+  private sweepLegacyAttachDirs(): void {
+    for (const dir of this.legacyAttachDirsToSweep) {
+      try {
+        if (!existsSync(dir)) continue;
+        rmSync(dir, { recursive: true, force: true });
+        log.info('cron', 'removed legacy attachment dir after id migration', { dir });
+      } catch (err) {
+        log.warn('cron', 'failed to remove legacy attachment dir', { dir }, err);
+      }
+    }
+    this.legacyAttachDirsToSweep.clear();
   }
 
   private notifySuccess(task: CronTask, sessionId: string): void {
@@ -1378,6 +1464,13 @@ export class CronService {
   }
 
   private attachDirFor(taskId: string): string {
+    // **纵深防御**（非主路径）：upsert 与 load 都已保证在册 id 是安全形态，故正常
+    // 调用走下面那行。此分支只防「未来新入口绕过写入侧闸口直调本方法」——非安全
+    // 形态退到隔离的 `_unsafe/<sanitize>` 命名空间，既不会被 `path.join` 坍缩成根，
+    // 也不会撞进任何任务的正常目录（正常目录名都是安全形态，不会等于 `_unsafe`）。 */
+    if (!isSafeCronTaskId(taskId)) {
+      return join(this.attachmentRoot, '_unsafe', sanitizeCronTaskId(taskId));
+    }
     return join(this.attachmentRoot, taskId);
   }
 
@@ -1500,7 +1593,26 @@ export class CronService {
             phase: 'load',
           });
         }
-        return { ...t, handover: n.value };
+        // id 形态**读时也收敛**（与 save 同策略）：历史落库值可能早于写入侧闸口
+        // （手改 json / 旧版本），脏 id 会让 `attachDirFor` 拼出坍缩到托管根的路径。
+        // 同 save：**不安全则换新 UUID** 而非 sanitize —— 两个不同脏 id（如 `.` 与
+        // `_`）会归一到同一值而在本数组里互相覆盖。换新后下次 persist 落盘收敛。
+        const safeId = safeCronTaskIdOrNull(t.id) ?? randomUUID();
+        if (safeId !== t.id) {
+          log.warn('cron', 'legacy unsafe task id replaced on load', { from: t.id, to: safeId, name: t.name, phase: 'load' });
+          // 换新 id 会留下两类孤儿，这里一并收口（2026-10-02 审核次要②）：
+          //   ① 旧附件目录 —— `attachments[]` 仍指旧路径，delete 只删新 id 目录，
+          //      旧目录永不回收；登记下来在 load 收尾清理（含路径前缀重写）。
+          //   ② 运行台账 —— `cron-runs.json` 的 taskId 不随迁会让旧 run 从
+          //      `listRuns` 消失、`delete` 级联删不到；记映射供 loadRuns 迁移。
+          if (t.id) {
+            this.legacyIdMigrations.set(safeId, t.id);
+            this.legacyAttachDirsToSweep.add(this.attachDirFor(t.id));
+          }
+          const rewritten = (t.attachments ?? []).map((p) => (typeof p === 'string' ? this.rebaseAttachPath(p, t.id, safeId) : p));
+          return { ...t, id: safeId, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
+        }
+        return { ...t, id: safeId, handover: n.value };
       });
     } catch (err) {
       log.error('cron', 'load failed', { file: this.file }, err);
@@ -1517,6 +1629,16 @@ export class CronService {
       if (!Array.isArray(parsed)) return;
       let reconciled = 0;
       for (const runRec of parsed) {
+        // 脏 id 换新的迁移：台账的 taskId 同步迁到新 id，否则旧 run 会从
+        // `listRuns` 消失、`delete` 级联也删不到（只等 RUNS_CAP 淘汰）。
+        // 脏 id 换新的迁移：台账的 taskId 同步迁到新 id，否则旧 run 会从
+        // `listRuns` 消失、`delete` 级联也删不到（只等 RUNS_CAP 淘汰）。
+        for (const [newId, oldId] of this.legacyIdMigrations) {
+          if (oldId === runRec.taskId) {
+            runRec.taskId = newId;
+            break;
+          }
+        }
         if (runRec.status !== 'running') continue;
         for (const item of runRec.items) {
           if (item.status === 'pending' || item.status === 'dispatching' || item.status === 'running') {

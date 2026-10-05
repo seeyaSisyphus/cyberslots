@@ -75,3 +75,15 @@
 - **移动端全量测试**：`npx vitest run mobile/src` 31 个测试套件、123 项测试全部通过；
 - **类型检查**：`npm run typecheck`（Node + Web 双配置 + hooks-guard 静态守卫）零错误通过；
 - **生产构建**：`npm run build:mobile` 顺利完成生产构建打包。
+
+---
+
+## 6. 长文输入不再有产品级字数上限（2026-10-01，详见 §4.308 与契约 308）
+
+用户提请「移动端长文输入有最大字数限制？去掉」。本模块负责的输入框（主会话 / 长文放大抽屉 `ExpandedInputSheet` / 分支 `SideChatOverlay`）**本身从未挂 `maxLength`** —— 用户感知到的限制来自其下游两道产品级闸，均已按「超长的不存 localStorage 就好了」的口径处理：
+
+- **发送链路**：服务端 `session.send` / `goalSet` / `enqueue` / `steerQueued` 的 `200_000` 字符业务闸已删，只留 `MAX_SEND_TEXT_CHARS = 8 * 1024 * 1024` 传输层护栏（防整帧越过 relay ⇄ host 的 32MiB 硬闸被 1009 断连）；超长拒收时手机端会如实 toast 原因（不再笼统「发送失败」）。
+- **草稿持久化**：超长草稿由「截断到 20k」改为「整条跳过持久化」，**绝不裁剪正文**；内存草稿不受影响。
+- **发送超时**：`sendTimeoutMs` 纳入文本体积（长文在慢链路下不再确定性超时）。
+
+详见 [04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md](04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md)。

@@ -163,20 +163,43 @@ rlog.error('chat', 'sessionPrompt ipc failed', { sessionId }, err);
 **分类档位**（五档 + 置信度，宁可标 `unknown` 也不误判）：
 `first` / `clean` / `crash` / `crash-suspect` / `reload-crash` / `backgrounded` / `unknown`。
 
-**判据设计要点（改判据前必读）**：
+**判据设计要点（改判据前必读，每条都对应一次真机漏报事故）**：
 - 主证据是 `lastMarkAt`，**不是 sessionStorage**。Android WebAPK 是单实例
   Activity，Activity 重建时 Chromium 会保留同一 browsing context 的
-  sessionStorage —— 用它判「窗口被销毁」会**静默漏报**真闪退（最危险的失败模式）。
+  sessionStorage —— 用它判「窗口被销毁」会**静默漏报**真闪退。
 - **「是否打算连接」必须用 `connect_intent` 里程碑，不能用 `ws_open`**
-  （2026-09-28 真机实测修正）：最常见的闪退形态是「页面起来了、准备连、但连接
-  根本没建起来」—— 此时只有 `connect_intent`、没有 `ws_open`。若判据写成
-  「无 ws_open 即正常」，这种形态会被**静默吞掉、一条 verdict 都上报不出来**
-  （实测当天 3 条 SW 导航记录之后从未出现任何 client connected，全部漏报）。
-  `connect_intent` 由 `RpcClient.connect()` 在**建连前**打点。
-- 未配对（无 `connect_intent`）一律判 `clean`：配对页永远到不了 auth_ok，
-  否则每次打开都被误报成闪退。
+  （2026-09-28 真机修正）：最常见形态是「页面起来了、准备连、但连接根本没建起来」，
+  此时只有 `connect_intent`。用「无 ws_open 即正常」会把这种形态静默吞掉。
+- **存活性判据必须里程碑驱动，不能用毫秒阈值**（2026-09-30 真机修正）：
+  `lastMarkAt` 从**页面起点**算、含入口 bundle 解析执行（实测「导航→建连」
+  2.2–7.5s）。任何「存活 < N ms 才算崩溃」的阈值都会把真闪退判成「活得够长」
+  → `unknown` 不报。判据 = **是否停在启动关键路径上**（未到 `ready`）。
+- **「曾可用」不等于「正常结束」**（2026-09-30 真机修正）：原判据
+  「reachedAuthOk → clean」假设「曾可用 ⇒ 用户自己关的」，但实测存在成串的
+  「认证成功后只活 3–6 秒然后无痕消失」（用户视角就是闪退）。区分依据 =
+  **是否进过后台**：进过后台（`hiddenAt` 有值）说明用户主动切走后被回收 = 正常；
+  从未进后台就无痕消失 = 前台被杀 = 异常。
+- **死在页面 JS 之前必须靠导航链发现**（2026-09-30 真机修正）：`index.html`
+  内联探针**追加**到导航链 `cs_mobile_navs`（不是覆盖单条）。`startBoot()` 执行时
+  若链尾**之前**还有条目，说明那些启动从未跑到本模块（死在 bundle 解析/执行阶段），
+  合成崩溃记录上报。单条覆盖式探针会让这类崩溃**零留痕**。
+- 未配对（无 `connect_intent`）一律判 `clean`：配对页永远到不了 auth_ok。
 - 后台回收（`hiddenAt` 即最后一次写盘）判 `backgrounded` 不报；
   但 `lastMarkAt` **远早于** `hiddenAt` 说明隐藏前就死了，是真闪退。
+- **降级链（`slimBootRecord`）不得改变语义**：必须保住 `ended` / `hiddenAt` /
+  `connectIntent` 三个判据字段 —— 丢任意一个都会让降级后的记录被误分类。
+- **`pushHistory` 必须按 `bootId` 去重**：崩溃后 `CUR_KEY` 仍留着那条未到 ready
+  的记录，每次启动都会重新分类它；不去重会把同一次闪退反复入列、反复上报。
+- **导航链上限 `NAVS_MAX` 必须双端共享**（`@shared/bootTrace` 导出）：`index.html`
+  内联探针按它裁剪、消费端按它判饱和。两处各写各的数字会导致**链一满就静默漏报**
+  中间那些「根本没跑到 startBoot」的崩溃 —— 而「打开就闪退」最容易连续触发到饱和。
+  消费端必须**逐个取证链内全部非链尾条目**，不能只取一条。
+- **降级链的顺序不能反**：`slimBootRecord`（保住判据字段）必须排在「清空 marks」
+  **之前**。先清 marks 会让分类判据失效，把真闪退降级成 `clean`。
+- **ack 必须校验桌面实际接收**：桌面回包带 `accepted`（实际落盘的 bootId 列表），
+  手机端只 ack 交集 —— 只回 `{ok:true}` 会让被丢弃的坏帧/超限条目被误当已送达清除。
+- **`activationStart > 0`（bfcache/prerender 恢复）不是一次新启动**：该分支必须
+  **排在所有异常判据之前**（恢复记录常带 `reachedAuthOk`，让「曾可用」先跑会误报）。
 
 **排查时的分析纪律（踩过的坑）**：用桌面日志推断手机侧行为时，
 `gone == null` 的连接**不能当作「存活」** —— 它可能只是缺少 `client gone`

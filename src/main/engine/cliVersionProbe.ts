@@ -31,6 +31,35 @@ import { spawnProbe } from './spawnProbe';
 /** 探测失败的重试窗口（ms）：应用先启动、CLI 后安装时 5 分钟内重新探测。 */
 export const CLI_VERSION_FAIL_TTL_MS = 300_000;
 
+/**
+ * 已建实例登记表 —— **版本作废的唯一入口**。
+ *
+ * 为什么必须有：成功结果是**永久缓存**（见 `usable()`），这是正确的（一次进程内
+ * 同一 CLI 的版本不会自己变），但有一个真实反例：**用户升级了 CLI**。引擎升级
+ * （`engineCliUpdate`）会在原地替换包文件，此时旧读数既不是「未探测」也不是
+ * 「探测失败」，TTL 也管不到它 —— 不作废就会「升级成功但界面版本号永远不变」，
+ * 且以版本为闸的能力门（claude `/goal`、`--forward-subagent-text`、opencode v2
+ * 判定、dsh 协议下限）会继续按旧版本判定。
+ *
+ * 用登记表而非要求各引擎导出 `resetXxx`：5 个引擎各自导出一个重置函数既容易漏
+ * （新增引擎时没人提醒），又让调用方需要知道「本进程建过哪些探测实例」。
+ */
+const liveProbes = new Set<{ reset: () => void }>();
+
+/** 作废**全部**已建探测实例的缓存（引擎 CLI 升级成功后必须调用）。
+ *  返回作废的实例数，供调用方记账/断言。 */
+export function invalidateAllCliVersionProbes(): number {
+  const n = liveProbes.size;
+  for (const probe of liveProbes) {
+    try {
+      probe.reset();
+    } catch {
+      /* 单个实例重置失败不应影响其它引擎 */
+    }
+  }
+  return n;
+}
+
 /** 一次探测要跑的进程（各引擎的 `resolveXxxCli` 产物）。 */
 export interface CliVersionSpawnSpec {
   command: string;
@@ -128,7 +157,7 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     return spec.parse(res.stdout ?? '');
   };
 
-  return {
+  const instance: CliVersionProbe<Arg> = {
     version(arg: Arg): string | undefined {
       invalidateIfKeyChanged(keyOf(arg));
       const hit = usable();
@@ -173,8 +202,9 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
 
     /** 清缓存。**不撤在途探测**：已在途的那个落定后照走 `settleByKey` —— 声明了
      *  `cacheKey` 的引擎因 `probedKey` 已清而拒绝写回（不污染），未声明 `cacheKey`
-     *  的引擎（opencode）会把旧结果写回刚清空的缓存。本方法唯一出口是
-     *  `resetClaudeProbeCache`（测试/诊断口，全仓无生产调用方），故不额外加代数计数。 */
+     *  的引擎（opencode）会把旧结果写回刚清空的缓存。
+     *  生产出口有两个：本引擎自己的 `resetXxxProbeCache`（诊断口）与
+     *  `invalidateAllCliVersionProbes()`（引擎 CLI 升级成功后全量作废）。 */
     reset(): void {
       cached = undefined;
       failedAt = 0;
@@ -182,4 +212,7 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       inFlight.clear();
     },
   };
+  // 登记进全局表：引擎 CLI 升级成功后按此全量作废（见 invalidateAllCliVersionProbes）。
+  liveProbes.add(instance);
+  return instance;
 }

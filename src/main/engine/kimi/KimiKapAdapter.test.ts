@@ -249,6 +249,53 @@ function makeEventAdapter(): { adapter: KimiKapAdapter; as: EventInternals; even
 const upserts = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
 
+describe('KimiKapAdapter 压缩卡 id 唯一性（常量 id 撞号回归）', () => {
+  const compactIds = (events: EngineEvent[]): string[] =>
+    events
+      .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
+      .filter((e) => e.toolKind === 'compact')
+      .map((e) => e.toolCallId);
+
+  it('★ 同一会话连续两次手动压缩必须换号 —— 旧实现用常量 kap-compact-turn，第二次必并进第一张卡', () => {
+    const { as, events } = makeEventAdapter();
+    const idOf = (): string => (as as unknown as { compactCardIdFor(): string }).compactCardIdFor();
+
+    // 第一次压缩回合：起跑 + 完成（同 id 配对）
+    as.onEvent('compaction.started', {});
+    as.onEvent('compaction.completed', { result: { tokensBefore: 1_000, tokensAfter: 500 } });
+    const firstIds = compactIds(events);
+    expect(firstIds.length).toBeGreaterThan(0);
+    expect(new Set(firstIds).size).toBe(1); // 起跑/完成同 id
+    expect(firstIds[0]).toMatch(/^kap-compact-[0-9a-f-]{36}$/);
+
+    // 第二次压缩回合：必须是**新** id（旧实现常量 → 与首次相同，直接红）
+    const before = events.length;
+    as.onEvent('compaction.started', {});
+    as.onEvent('compaction.completed', { result: { tokensBefore: 2_000, tokensAfter: 800 } });
+    const secondIds = compactIds(events.slice(before));
+    expect(secondIds.length).toBeGreaterThan(0);
+    expect(new Set(secondIds).size).toBe(1);
+    expect(secondIds[0]).not.toBe(firstIds[0]);
+    void idOf;
+  });
+
+  it('取消/阻塞分支复用本回合起跑 id（成对收尾，不另起一张卡）', () => {
+    const { as, events } = makeEventAdapter();
+    const upsertsAll = (): Array<{ id: string; toolKind?: string; title?: string }> =>
+      events
+        .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
+        .map((e) => ({ id: e.toolCallId, toolKind: e.toolKind, title: e.title }));
+    as.onEvent('compaction.started', {});
+    const started = upsertsAll();
+    expect(started).toHaveLength(1);
+    as.onEvent('compaction.cancelled', {});
+    const all = upsertsAll();
+    expect(all).toHaveLength(2);
+    // 取消帧就地刷新同一张卡（toolKind 走 'other' 是既有语义：不落在压缩完成态上）。
+    expect(all[1]!.id).toBe(started[0]!.id);
+    expect(all[1]!.toolKind).toBe('other');
+  });
+});
 const agentCallDisplay = { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' };
 
 describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
@@ -1155,6 +1202,317 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
     expect(reqs).toHaveLength(1);
     expect(reqs[0]!.planReview).toBe(true);
     expect(reqs[0]!.body).toBe(PLAN);
+    await adapter.dispose();
+  });
+});
+
+// ------------------------------------------------- skill 回合失配收尾（2026-09-29 真机）
+
+/**
+ * 真机事故（2026-09-29）：会话跑 /doc-and-commit（skill 激活回合）时用户连点 15 次
+ * 停止毫无效果 —— 手机端每次 RPC 都「成功」，UI 却始终「执行中」。
+ *
+ * 根因链（kap-server 事件 journal 逐帧核实，seq 连续无空洞）：
+ *  ① skill 激活的 REST 回包**不回传** prompt_id（只回 {activated:true}），适配器只能
+ *     把 active.promptId 记为 'skill:<name>' 合成键；
+ *  ② 唯一的解挂通道是 turn.ended 里「engineTurnId === 事件 turnId」的全等比对，而
+ *     engineTurnId 只在 turn.started 帧里补记；
+ *  ③ 冷恢复竞态下 turn.started **整帧丢失**（回合在 broadcaster 挂上 agent 事件总线
+ *     之前就启动）→ engineTurnId 永远是 undefined → 全等永不成立；
+ *  ④ 于是 active 槽永不释放：prompt() 的 `await done` 永不返回 → 适配器永不 emit
+ *     turn.ended / session.status(idle) → 会话钉死「执行中」，cancel() 只是把 abort
+ *     发给一个早已结束的引擎回合（服务端 40903「已结束」被静默吞掉）。
+ *
+ * 修复后的判据（三条独立通道，任一命中即收尾）：
+ *  A. turn.started 帧在 → 补记 engineTurnId，全等比对（原路径）；
+ *  B. turn.started 帧丢失 → 失配兜底：主 agent 活动帧留下的 turnId 锚 + 无其它在途
+ *     回合认领该边界；
+ *  C. turn.started 帧在 → 顺带补记 enginePromptId，prompt.completed/aborted 也能解挂。
+ *
+ * 反例（必须**不**收尾）：无任何活动证据的 turn.ended、以及已被其它回合（bgTurn）
+ * 认领的边界 —— 误收尾会让活着的回合被判定结束（比漏收更糟）。
+ */
+describe('KimiKapAdapter skill 回合失配收尾（turn.started 整帧丢失）', () => {
+  /** 造一个「已提交、等待解挂」的 skill 回合槽（模拟 runSkill 占槽后的状态）。
+   *  地板与真实占槽同口径：快照**占槽那一刻**的 lastMainEngineTurnId（见
+   *  ActivePrompt.turnFloor）—— 不传则等价于「占槽时还没见过任何引擎回合」。 */
+  function occupySkillSlot(as: EventInternals, name = 'doc-and-commit'): Promise<string> {
+    const floor = (as as unknown as { lastMainEngineTurnId?: number }).lastMainEngineTurnId;
+    return new Promise<string>((resolve) => {
+      (as as unknown as { active: unknown }).active = {
+        promptId: `skill:${name}`,
+        localTurn: 1,
+        resolve,
+        turnFloor: floor,
+      };
+    });
+  }
+
+  const activeSlot = (as: EventInternals) =>
+    (as as unknown as { active?: { promptId: string; engineTurnId?: number; enginePromptId?: string } }).active;
+
+  it('★ 回归：turn.started 丢失 + 活动帧带 turnId → turn.ended 失配兜底解挂（不再卡死）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    const done = occupySkillSlot(as);
+
+    // turn.started 整帧丢失（真机形态）：只有回合内活动帧，带引擎 turnId=3。
+    as.onEvent('tool.call.started', { agentId: 'main', turnId: 3, toolCallId: 'tc-1', name: 'Bash' });
+    as.onEvent('tool.result', { agentId: 'main', turnId: 3, toolCallId: 'tc-1', output: 'ok' });
+    expect(activeSlot(as)?.engineTurnId).toBeUndefined();
+
+    // 用户在活动期间点停止：引擎把回合按 cancelled 收尾。
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 3, reason: 'cancelled' });
+
+    // done resolve = runSkill/prompt 的 `await done` 解挂（槽位清空与 idle 外发
+    // 在调用方 finally 里，本用例直调 onEvent 不经那条路径 —— 故这里只钉解挂本身）。
+    await expect(done).resolves.toBe('cancelled');
+    expect(events.some((e) => e.type === 'tool.upsert')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('反例：无任何活动证据的 turn.ended 不误收尾（宁可漏收不可误收）', async () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    let settled = false;
+    const done = occupySkillSlot(as).then((r) => {
+      settled = true;
+      return r;
+    });
+
+    // 从未见过任何带 turnId 的活动帧 → 兜底判据不成立。
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 9, reason: 'completed' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settled).toBe(false);
+    expect(activeSlot(as)).toBeDefined();
+
+    // 清理：dispose 会 resolve 掉在途槽。
+    await adapter.dispose();
+    await done;
+  });
+
+  it('反例：turnId 不匹配（别的回合的边界）不误收尾', async () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    let settled = false;
+    const done = occupySkillSlot(as).then((r) => {
+      settled = true;
+      return r;
+    });
+
+    // 活动锚是 turnId=3，边界却来自 turnId=4（并发/陈旧边界）。
+    as.onEvent('tool.call.started', { agentId: 'main', turnId: 3, toolCallId: 'tc-1', name: 'Bash' });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 4, reason: 'completed' });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settled).toBe(false);
+
+    await adapter.dispose();
+    await done;
+  });
+
+  it('反例：bgTurn 已认领该边界时不抢收（引擎自发回合优先）', async () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    let settled = false;
+    const done = occupySkillSlot(as).then((r) => {
+      settled = true;
+      return r;
+    });
+
+    as.onEvent('tool.call.started', { agentId: 'main', turnId: 3, toolCallId: 'tc-1', name: 'Bash' });
+    // 白盒布置「引擎自发回合已持有该边界」：直接置 bgTurn（经 onEvent 构造不出 ——
+    // turn.started 在 active 存在时走的是 active 分支，会记 engineTurnId 而跳过 bgTurn）。
+    (as as unknown as { bgTurn?: unknown }).bgTurn = { engineTurnId: 3, localTurn: 99 };
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 3, reason: 'completed' });
+    await new Promise((r) => setTimeout(r, 0));
+    // 边界归 bgTurn，skill 槽不得抢收。
+    expect(settled).toBe(false);
+
+    await adapter.dispose();
+    await done;
+  });
+
+  it('★ 回归：turn.started 帧在 → engineTurnId 全等（原路径）且补记 enginePromptId', async () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    const done = occupySkillSlot(as);
+
+    // turn.started 帧在（正常形态）：补记 engineTurnId 与 enginePromptId。
+    as.onEvent('turn.started', { agentId: 'main', turnId: 7, promptId: 'msg_engine_7', origin: { kind: 'skill_activation' } });
+    expect(activeSlot(as)?.engineTurnId).toBe(7);
+    expect(activeSlot(as)?.enginePromptId).toBe('msg_engine_7');
+
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 7, reason: 'completed' });
+    await expect(done).resolves.toBe('completed');
+    await adapter.dispose();
+  });
+
+  it('★ 回归：enginePromptId 通道 —— prompt.aborted 也能解挂（不必等 turn.ended）', async () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    const done = occupySkillSlot(as);
+
+    as.onEvent('turn.started', { agentId: 'main', turnId: 7, promptId: 'msg_engine_7', origin: { kind: 'skill_activation' } });
+    // 用户停止：引擎先发 prompt.aborted（prompt.completed/aborted 用引擎真值对齐）。
+    as.onEvent('prompt.aborted', { agentId: 'main', promptId: 'msg_engine_7' });
+
+    await expect(done).resolves.toBe('aborted');
+    await adapter.dispose();
+  });
+
+  it('地板判据：占槽时已有的陈旧锚（== 地板）不会认领本回合边界', async () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    // 占槽前已有上一回合的锚（turnId=3）—— 它会被快照成本回合的地板。
+    as.onEvent('tool.call.started', { agentId: 'main', turnId: 3, toolCallId: 'tc-old', name: 'Bash' });
+    const done = occupySkillSlot(as);
+
+    // 上一回合的迟到边界帧（同一个旧 turnId）：锚 == 地板 → 不是本回合的活动，
+    // 不得认领（防把还没开跑/已跑完的新回合误判成收尾）。
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 3, reason: 'completed' });
+    let settled = false;
+    void done.then(() => {
+      settled = true;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settled).toBe(false);
+
+    await adapter.dispose();
+    await done;
+  });
+
+  it('地板判据：占槽后出现的新锚（> 地板）正常认领边界', async () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main';
+    // 占槽前有旧锚（turnId=3）→ 地板 = 3。
+    as.onEvent('tool.call.started', { agentId: 'main', turnId: 3, toolCallId: 'tc-old', name: 'Bash' });
+    const done = occupySkillSlot(as);
+
+    // 占槽后本回合的真实活动（turnId=4 > 地板）→ 锚点即本回合证据。
+    as.onEvent('tool.call.started', { agentId: 'main', turnId: 4, toolCallId: 'tc-new', name: 'Bash' });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 4, reason: 'cancelled' });
+    await expect(done).resolves.toBe('cancelled');
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 周期性对账（reconcileActivePrompt）回归 —— 这是「连事件帧都丢光」时的最后一道自愈。
+ *
+ * 真机形态：turn.started 整帧丢失 ⇒ 连 enginePromptId 都拿不到，prompt 列表对账
+ * 无从比对。此时改用与事件帧完全解耦的**会话状态查询**（GET /sessions/{id} 的
+ * main_turn_active），并严守两条红线：
+ *  ① 回执未回（submitDone=false）时**不查**：此刻回合还没开跑，false 是「尚未开始」
+ *     而非「已结束」，据此解挂会把刚起的回合误判成收尾（假阳性，会丢结果）；
+ *  ② 引擎报 main_turn_active === true 时**不收**：宁可漏收让下一次对账再来，
+ *     也绝不误收一个活着的回合。
+ */
+describe('KimiKapAdapter 周期性对账（丢帧自愈）', () => {
+  /** 与 occupySkillSlot 同构，但可显式控制 submitDone。 */
+  function occupy(as: EventInternals, opts: { skill?: boolean; submitDone: boolean }): Promise<string> {
+    const floor = (as as unknown as { lastMainEngineTurnId?: number }).lastMainEngineTurnId;
+    return new Promise<string>((resolve) => {
+      (as as unknown as { active: unknown }).active = {
+        promptId: opts.skill === false ? 'msg-plain-1' : 'skill:doc-and-commit',
+        localTurn: 1,
+        resolve,
+        turnFloor: floor,
+        submitDone: opts.submitDone,
+      };
+    });
+  }
+
+  const reconcile = (as: EventInternals) =>
+    (as as unknown as { reconcileActivePrompt(): Promise<void> }).reconcileActivePrompt();
+
+  it('★ 回归：skill 回合丢帧（无 enginePromptId）+ 引擎已空闲 → 状态查询解挂', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    const calls: Array<{ method: string; path: string }> = [];
+    const done = occupy(as, { submitDone: true });
+    as.api = async (method: string, path: string) => {
+      calls.push({ method, path });
+      if (method === 'GET' && path === '/sessions/sess-1') return { main_turn_active: false };
+      return {};
+    };
+
+    await reconcile(as);
+    await expect(done).resolves.toBe('completed');
+    // 只打了状态查询这一条（没有去比对 prompt 列表）。
+    expect(calls.filter((c) => c.path === '/sessions/sess-1')).toHaveLength(1);
+    await adapter.dispose();
+    void events;
+  });
+
+  it('反例：引擎仍报 main_turn_active=true → 绝不误收（活着的回合）', async () => {
+    const { adapter, as } = makeEventAdapter();
+    let settled = false;
+    const done = occupy(as, { submitDone: true }).then((r) => {
+      settled = true;
+      return r;
+    });
+    as.api = async (method: string, path: string) =>
+      method === 'GET' && path === '/sessions/sess-1' ? { main_turn_active: true } : {};
+
+    await reconcile(as);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settled).toBe(false);
+    await adapter.dispose();
+    await done;
+  });
+
+  it('反例：回执未回（submitDone 未置位）→ 不查询、不解挂（防把「尚未开始」当「已结束」）', async () => {
+    const { adapter, as } = makeEventAdapter();
+    const calls: Array<{ method: string; path: string }> = [];
+    let settled = false;
+    const done = occupy(as, { submitDone: false }).then((r) => {
+      settled = true;
+      return r;
+    });
+    as.api = async (method: string, path: string) => {
+      calls.push({ method, path });
+      return { main_turn_active: false };
+    };
+
+    await reconcile(as);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settled).toBe(false);
+    // 关键：连查询都没发出去。
+    expect(calls).toHaveLength(0);
+    await adapter.dispose();
+    await done;
+  });
+
+  it('普通回合：prompt 列表已无活跃项但引擎仍忙 → 维持不解挂（防误杀）', async () => {
+    const { adapter, as } = makeEventAdapter();
+    let settled = false;
+    const done = occupy(as, { skill: false, submitDone: true }).then((r) => {
+      settled = true;
+      return r;
+    });
+    as.api = async (method: string, path: string) => {
+      if (method === 'GET' && path.endsWith('/prompts')) return { active: null, queued: [] };
+      if (method === 'GET' && path === '/sessions/sess-1') return { main_turn_active: true };
+      return {};
+    };
+
+    await reconcile(as);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settled).toBe(false);
+    await adapter.dispose();
+    await done;
+  });
+
+  it('普通回合：prompt 列表无活跃项且引擎已空闲 → 解挂（原路径保留）', async () => {
+    const { adapter, as } = makeEventAdapter();
+    const done = occupy(as, { skill: false, submitDone: true });
+    as.api = async (method: string, path: string) => {
+      if (method === 'GET' && path.endsWith('/prompts')) return { active: null, queued: [] };
+      if (method === 'GET' && path === '/sessions/sess-1') return { main_turn_active: false };
+      return {};
+    };
+
+    await reconcile(as);
+    await expect(done).resolves.toBe('completed');
     await adapter.dispose();
   });
 });

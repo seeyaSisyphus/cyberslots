@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
@@ -28,7 +28,7 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
+    { get: () => ({ cnyRate: 7.2, workspaces: [], vision: { enabled: false, targets: [] } }) } as never,
     {} as never,
     {} as never,
     {} as never,
@@ -79,8 +79,10 @@ type SMInternals = {
   seedUsageOnStart(s: { meta: SessionMeta }): void;
   saveMessages(id: string, msgs: UnifiedMessage[]): Promise<void>;
   forward(id: string, event: unknown): void;
+  onEngineEvent(id: string, event: EngineEvent): void;
   lastUsageSnapshot: Map<string, { used: number; size: number }>;
-  sessions: Map<string, { meta: SessionMeta }>;
+  sessions: Map<string, { meta: SessionMeta; adapter?: unknown }>;
+  persistMetasTimer: ReturnType<typeof setTimeout> | null;
 };
 
 describe('SessionManager 恢复会话用量种子', () => {
@@ -130,5 +132,125 @@ describe('SessionManager 恢复会话用量种子', () => {
     expect(sm.usageSnapshotFor('s2')).toEqual({ used: 30000, size: 128000 }); // 种子回落
     expect(sm.usageSnapshotFor('s3')).toBeUndefined(); // 无历史
     expect(sm.usageSnapshotFor('missing')).toBeUndefined(); // 无会话
+  });
+
+  it('usageSnapshotFor：种子按 stamp 记忆化 —— 内容未变时不得重复触发加载', async () => {
+    // 性能回归锚点（2026-09-30 事故）：`usageSnapshotFor` 被 `buildRuntimeView` 在
+    // **每个可见会话**上调用，而 buildRuntimeView 又在 sessionDigests 的 digestCache
+    // 判断**之前**执行（缓存保护不到它）。若种子每次都触发 getMessages 的懒加载
+    // （readFileSync + JSON.parse 整份历史），手机端每次 digests 都要把全部可见会话
+    // 重读一遍 —— 实测 137 会话 / 458MB → 单次 2.7 秒、主线程同步冻结（最长 15.8s）。
+    // 本用例用 spy 计数：没有记忆化时第二次调用仍会加载 → 必红。
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 'memo', 'codex', { contextWindow: 200000 });
+    await smx.saveMessages('memo', [turnEnd(45000, 1)]);
+    // 必须清掉在册快照：`usageSnapshotFor` 是「快照优先、缺失才回落种子」，
+    // 不清就永远走不到种子分支 —— 本用例会退化成恒真的假绿（实测踩过）。
+    smx.lastUsageSnapshot.delete('memo');
+
+    // 数 `SessionManager.getMessages`（usageSnapshotFor 取数组的唯一入口）。
+    // 注意别数 messageStore 的 `load`/`get`：前者只在**未驻留**时触发（saveMessages
+    // 后会话已驻留 → 恒 0，假绿），后者已驻留时只返回内存副本、根本不是加载点。
+    const spy = vi.spyOn(sm, 'getMessages');
+    try {
+      expect(sm.usageSnapshotFor('memo')).toEqual({ used: 45000, size: 200000 });
+      const first = spy.mock.calls.length;
+      expect(first).toBeGreaterThan(0); // 首次必须真取（否则本用例会假绿）
+      // 内容未变 → 不得再取（否则每次 digests 都会重付全量加载的代价）
+      expect(sm.usageSnapshotFor('memo')).toEqual({ used: 45000, size: 200000 });
+      expect(sm.usageSnapshotFor('memo')).toEqual({ used: 45000, size: 200000 });
+      expect(spy.mock.calls.length).toBe(first);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('usageSnapshotFor：会话内容变化后记忆化失效，种子随新历史更新', async () => {
+    // 反向锚点：只加缓存不加失效，会让上下文环永远停在旧值（比慢更糟）。
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 'fresh', 'codex', { contextWindow: 200000 });
+    await smx.saveMessages('fresh', [turnEnd(45000, 1)]);
+    smx.lastUsageSnapshot.delete('fresh'); // 显式走种子分支（同「记忆化」用例的坑）
+    expect(sm.usageSnapshotFor('fresh')).toEqual({ used: 45000, size: 200000 });
+    // 追加一条更新的 turn_end（stamp 随内容变化）
+    await smx.saveMessages('fresh', [turnEnd(45000, 1), turnEnd(90000, 2)]);
+    expect(sm.usageSnapshotFor('fresh')).toEqual({ used: 90000, size: 200000 });
+  });
+
+  it('usageSnapshotFor：窗口变化但消息未变 → size 必须跟着变（不得被记忆化冻结）', async () => {
+    // 正确性锚点：`size` 取自 `meta.contextWindow`，而窗口会被**不改消息**的路径
+    // 独立改写（`replaySeedBudgetFor` 直接写 meta.contextWindow、
+    // `syncContextWindowForModel`、`usage.update`）—— 消息戳因此变不了。
+    // 若把 size 连同 used 一起缓存，这些会话会把旧窗口（常见是 0）冻结住，
+    // 消费端把 size<=0 折成 undefined → 上下文环亮不起来。
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 'win', 'codex', { contextWindow: 200000 });
+    await smx.saveMessages('win', [turnEnd(45000, 1)]);
+    smx.lastUsageSnapshot.delete('win');
+    expect(sm.usageSnapshotFor('win')).toEqual({ used: 45000, size: 200000 });
+    // 只改窗口（不动消息、不动 stamp）
+    const rec = smx.sessions.get('win')!;
+    rec.meta.contextWindow = 500000;
+    expect(sm.usageSnapshotFor('win')).toEqual({ used: 45000, size: 500000 });
+    // 窗口清成 0（消费端会折成 undefined）也必须如实反映
+    rec.meta.contextWindow = 0;
+    expect(sm.usageSnapshotFor('win')).toEqual({ used: 45000, size: 0 });
+  });
+
+  it('branchSeedTokens：切引擎分支首回合前用交接量当 used（不取父历史读数）', async () => {
+    // 2026-10-02 报障配套：分支消息库 = 父历史，尾扫会取父的 contextUsed（旧引擎旧窗口
+    // 读数）。branchSeedTokens 存在时必须短路 —— 删掉它（改回纯尾扫）此用例即红。
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
+    // 父历史里是「旧引擎的大读数」（900k），绝不能当分支占用
+    await smx.saveMessages('b1', [turnEnd(900000, 1)]);
+    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
+    smx.seedUsageOnStart(smx.sessions.get('b1')!);
+    expect(forward).toHaveBeenCalledWith('b1', { type: 'usage.update', used: 80000, size: 200000, origin: 'resume-seed' });
+    // ★ M1 回归锚（2026-10-03 评审）：合成种子帧（origin:'resume-seed'，used 正是
+    // branchSeedTokens）流经 usage.update 处理器时**不得**退役它自己 —— 否则
+    // 「首开分支看一眼 → 重启」后保护失效、假超窗复活。删掉退役判据里的
+    // `&& event.origin !== 'resume-seed'` 此断言即红。
+    expect(smx.sessions.get('b1')!.meta.branchSeedTokens).toBe(80000);
+  });
+
+  it('branchSeedTokens：首个回合引擎实报真实占用后清除（此后尾扫取真实读数）', async () => {
+    // 生命周期锚点：不清会让交接量估算**永远**盖住分支自己的真实读数。
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
+    await smx.saveMessages('b1', [turnEnd(900000, 1)]);
+    // 引擎首个回合实报真实占用（size 有值）→ 退役 branchSeedTokens
+    smx.onEngineEvent('b1', { type: 'usage.update', used: 51000, size: 200000 });
+    expect(smx.sessions.get('b1')!.meta.branchSeedTokens).toBeUndefined();
+    // 退役后种子走尾扫（不再短路）
+    smx.lastUsageSnapshot.delete('b1');
+    expect(sm.usageSnapshotFor('b1')).toEqual({ used: 900000, size: 200000 });
+    // 停掉 onEngineEvent 落盘的 200ms 防抖尾巴（否则会在后续用例里写到别人的 tmp 目录）。
+    if (smx.persistMetasTimer) {
+      clearTimeout(smx.persistMetasTimer);
+      smx.persistMetasTimer = null;
+    }
+  });
+
+  it('fork()：分支继承父会话窗口（否则同引擎 fork 也无上下文环）', async () => {
+    // 报障第二半：fork 的显式字段白名单同样漏了 contextWindow → 同引擎分支也无环。
+    // fork 不换引擎不换模型，父值即最佳已知（无需目录解析）。删掉 meta 里那行即红。
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 'src', 'codex', { contextWindow: 200000 });
+    // 源会话挂假 adapter：fork 的 ensureRuntime 不真去 spawn（adapter 在即直接返回）。
+    smx.sessions.get('src')!.adapter = { dispose: async () => undefined } as unknown;
+    await smx.saveMessages('src', [turnEnd(45000, 1)]);
+
+    const branch = await sm.fork('src');
+    expect(branch.id).not.toBe('src');
+    expect(branch.contextWindow).toBe(200000);
+    // 同引擎 fork 不设 branchSeedTokens（父读数即分支准确占用，J2）
+    expect(branch.branchSeedTokens).toBeUndefined();
   });
 });

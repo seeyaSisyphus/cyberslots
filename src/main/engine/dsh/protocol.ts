@@ -176,6 +176,43 @@ export function followOpenPayload(sessionId: string): Record<string, unknown> {
   return { args: { request: { address: { kind: 'session', sessionId }, assistantStream: true } } };
 }
 
+/** 子代理子会话 follow 逻辑流的 streamId（与 `follow:` 前缀分域，同一 WS 多路复用）。 */
+export function subagentFollowStreamId(childId: string): string {
+  return `subfollow:${childId}`;
+}
+
+/** 子代理地址的 mode 值域（父流 `subagent/catalog` 的 mode 归一；未知值收敛为 unknown）。 */
+export type DshSubagentAddressMode = 'one-shot' | 'continuable' | 'unknown';
+
+/**
+ * 子代理子会话的开流载荷（官方 UI openChild 同款通道）。
+ *
+ * 服务端语义（`session-controller` 的 `sourceFor`）：subagent 地址**强制
+ * `projectionMode:'all'`** —— 打开快照即携子会话投影（`modelSelection` 权威路由 /
+ * `tokenUsage` / `turnOutline`），随后按序续传 durable 事件（`tool/call`、
+ * `assistant/message`…）与 `assistant-stream` 实时增量帧。校验：child 的 header 必须
+ * 是本 parent 的 `origin:'subagent'` 子会话，否则拒绝（调用方按流错误兜底）。
+ */
+export function subagentFollowOpenPayload(
+  parentSessionId: string,
+  childId: string,
+  mode: DshSubagentAddressMode,
+): Record<string, unknown> {
+  return {
+    args: {
+      request: {
+        address: { kind: 'subagent', parentSessionId, childSessionId: childId, mode },
+        assistantStream: true,
+      },
+    },
+  };
+}
+
+/** 父流 catalog 的 mode 字符串 → 地址值域（未知/缺省一律 `unknown`，绝不猜）。 */
+export function normalizeSubagentMode(mode: string | undefined): DshSubagentAddressMode {
+  return mode === 'one-shot' || mode === 'continuable' ? mode : 'unknown';
+}
+
 /** 下行流帧（parseStreamMessage 的宽容读取面）。 */
 export type DshStreamMessage =
   | { type: 'item'; streamId: string; value: unknown }
@@ -226,6 +263,12 @@ export interface DshQuestion {
   detail?: string;
   options: Array<{ label: string; description?: string }>;
   multiSelect?: boolean;
+  /** 调用方声明的**呈现意图**（`AskUserQuestionIntent`，dsh 侧只读 `kind`/`approve`）。
+   *  目前唯一取值 `plan-review`（`exit_plan_mode` 提交计划评审）—— 它只改**呈现**、
+   *  不改协议：答案仍是选中的 option label。适配器据此把该提问渲染成计划评审
+   *  （标题本地化、正文取 `detail` 的纯计划 markdown、选项按 approve 语义着色），
+   *  而不是一张看不出是「计划评审」的通用提问卡。 */
+  intent?: { kind: string; approve?: string };
 }
 
 /** 模型路由选择（session/selectModel 请求与 modelSelection 投影共用面）。 */
@@ -257,7 +300,7 @@ export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
    *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null }
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
@@ -309,6 +352,31 @@ export type DshNormalizedEvent =
   | { kind: 'eventsReset' }
   /** 宿主级 agent 错误（api-session/error emit：无回合位置的活体失败）。 */
   | { kind: 'agentError'; sessionId: string; message: string }
+  /** dsh `todo/write` 全量待办快照（`tool-todo` 插件的 write 动作）。
+   *  **整表替换**（last-write-wins，无 id / 无稳定身份）→ 空数组 = 清空清单。
+   *  映射到 CyberSlots 的 `plan.update`（待办行条），与其余 5 家引擎的 todo 工具同构。 */
+  | { kind: 'todoWrite'; sessionId: string; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>; seq?: number }
+  /** dsh 动态工作流（`workflow` 工具）的四条**持久**会话事件 —— 一次 run 的运行树
+   *  唯一载体（dsh 自家 ui-workflow-run 也只认这四条）。与 Claude 的 `workflow_agent`
+   *  快照不同：这里只有 label/phase/seq/childId/outcome，无 tokens/model 等富字段
+   *  （补全需另读子会话 childId）。四条**均无 callId** —— 与发起它的 `tool/call`
+   *  关联靠「`run-start` 紧邻 `tool/call` 之后落盘 + name 逐字相等」（实测 seq
+   *  740→741 之间无其它事件），台账在 DshAdapter。
+   *
+   *  事件族（`tool-workflow/*`，log-only 非 surface，只走 follow 不走 page）：
+   *  - `run-start{runId,name}` —— 开一条顶层 run 记录；
+   *  - `agent-start{runId,seq,label,phase?,childId}` —— 一个成员已发布；
+   *  - `agent-end{runId,seq,outcome}` —— 该成员结算（seq 回指 agent-start）；
+   *  - `run-end{runId,stopReason}` —— run 收尾。
+   *  仅**顶层**调用落盘（子代理内发起的 workflow 不落盘）。
+   *
+   *  ⚠ 载荷里的 `seq` 是**成员序号**（agent-start/agent-end 用它配对），与本类型
+   *  外层携带的**日志 seq**（由 `normalizeWireEvent` 注入）同名不同义 —— 故成员序号
+   *  归一为 `memberSeq`，避免被外层 seq 覆写。 */
+  | { kind: 'workflowRunStart'; sessionId: string; runId: string; name: string; seq?: number }
+  | { kind: 'workflowAgentStart'; sessionId: string; runId: string; memberSeq: number; label: string; phase?: string; childId: string; seq?: number }
+  | { kind: 'workflowAgentEnd'; sessionId: string; runId: string; memberSeq: number; outcome: string; seq?: number }
+  | { kind: 'workflowRunEnd'; sessionId: string; runId: string; stopReason: string; seq?: number }
   /** 逻辑流自身的错误/终结帧（impl 中途崩溃、session-not-found 等）。 */
   | { kind: 'streamError'; sessionId?: string; message: string }
   /** 未知帧 / 未知会话事件 / 未知 chunk — 调用方记 compatAudit。 */
@@ -320,16 +388,21 @@ export type DshNormalizedEvent =
  * 失败/重试 settlement（实时帧已呈现部分输出，再出账会双计）；system/message 是
  * 系统提示词 surface 节点（v3 起每回合落一条，本客户端不自建镜像）；command/
  * permission/sandbox/approval 审计对（/permission 断言的状态回声与审批审计，
- * 适配器以瀑布/应答为准）；llm/retry 自动重试（无对应 UI 面）；todo、end-seed、
+ * 适配器以瀑布/应答为准）；llm/retry 自动重试（无对应 UI 面）；end-seed、
  * 收件箱、自动标题、模型选择落库（投影已读）、preset 选中回声、PTC 派发对
  * （minimal preset 不挂 code-mode 插件，防御性静默）。
+ *
+ * ⚠ `todo/write` **不在**此列（2026-10-02 接线）：它曾因「协议无原生计划通道」
+ * 的旧判断被静默，但 dsh 的 `tool-todo` 插件确实发这条全量快照，且载荷与
+ * CyberSlots 的 `PlanEntry` 几乎同形 —— 静默会让 dsh 会话的待办行条永不出现
+ * （其余 5 家引擎都有）。现归一为 `todoWrite` → 适配器投 `plan.update`。
  */
 const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'step/start', 'step/end',
   'assistant/attempt',
   'system/message',
   'llm/retry', 'llm/retry-started',
-  'todo/write', 'request/header', 'session/end-seed', 'command/run', 'command/done',
+  'request/header', 'session/end-seed', 'command/run', 'command/done',
   'permission/preset', 'sandbox/mode', 'approval/policy', 'approval/asked', 'approval/decided',
   'agent/inbox/spliced',
   'session/title', 'session/title-llm-request',
@@ -432,6 +505,12 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // goal 投影（**权威**，见 parseGoalProjection）：不依赖 records 窗口，是跨
     // 「程序退出/长时间重连」恢复 goal 状态的可靠来源。
     const goalProjection = 'goal' in values ? parseGoalProjection(values.goal) : undefined;
+    // todos 投影（**权威**，同 goal 的论证）：`todo/write` 是**尾部窗口**里的 durable
+    // 事件，长会话重启后早已滚出 records 窗口 → 只回放 records 恢复不出当前待办
+    //（行条消失，要等下一次 todo_write 才重现）。服务端按自身状态维护该投影
+    //（`SessionProjectionStateMap.todos`，`turn/start` 清空、write 整表覆盖），
+    // 故与 goal 一样取它作权威恢复源。`null` = 引擎侧确无待办（与「缺键」不同）。
+    const todosProjection = 'todos' in values ? parseTodosProjection(values.todos) : undefined;
     const events: DshNormalizedEvent[] = [];
     for (const record of Array.isArray(value.records) ? value.records : []) {
       const evt = normalizeHistoryRecord(sessionId, record);
@@ -440,7 +519,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // 进程内 attempt 基线排在历史之后：adapter 只在重连补档时按它补实时文本缺口。
     const baseline = normalizeAssistantBaseline(sessionId, value.assistantStream);
     if (baseline) events.push(baseline);
-    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure, goalProjection };
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure, goalProjection, todosProjection };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
   if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
@@ -542,10 +621,83 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       };
     case 'goal/change':
       return normalizeGoalChange(sessionId, data);
+    case 'todo/write':
+      return normalizeTodoWrite(sessionId, event, data);
+    // 动态工作流四事件（运行树唯一载体）：全部浅读，缺关键字段则降级 unknown
+    // （不静默 —— 静默会让「运行树不出来」在 compatAudit 里毫无痕迹）。
+    case 'tool-workflow/run-start': {
+      const runId = strOr(data.runId) ?? '';
+      if (!runId) return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/run-start:no-runId', raw: event };
+      return { kind: 'workflowRunStart', sessionId, runId, name: strOr(data.name) ?? '' };
+    }
+    case 'tool-workflow/agent-start': {
+      const runId = strOr(data.runId) ?? '';
+      const childId = strOr(data.childId) ?? '';
+      const memberSeq = numOr(data.seq);
+      if (!runId || !childId || memberSeq === undefined) {
+        return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/agent-start:bad-payload', raw: event };
+      }
+      return {
+        kind: 'workflowAgentStart',
+        sessionId,
+        runId,
+        memberSeq,
+        label: strOr(data.label) ?? '',
+        ...(strOr(data.phase) === undefined ? {} : { phase: strOr(data.phase) }),
+        childId,
+      };
+    }
+    case 'tool-workflow/agent-end': {
+      const runId = strOr(data.runId) ?? '';
+      const memberSeq = numOr(data.seq);
+      if (!runId || memberSeq === undefined) {
+        return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/agent-end:bad-payload', raw: event };
+      }
+      return { kind: 'workflowAgentEnd', sessionId, runId, memberSeq, outcome: strOr(data.outcome) ?? '' };
+    }
+    case 'tool-workflow/run-end': {
+      const runId = strOr(data.runId) ?? '';
+      if (!runId) return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/run-end:no-runId', raw: event };
+      return { kind: 'workflowRunEnd', sessionId, runId, stopReason: strOr(data.stopReason) ?? '' };
+    }
     default:
       if (KNOWN_IGNORED_SESSION_EVENTS.has(type)) return null;
       return { kind: 'unknown', sessionId, frameType: `event:${type}`, raw: event };
   }
+}
+
+/**
+ * dsh `todo/write` → 归一化待办快照。
+ *
+ * 载荷 `{ todos: TodoItem[] }`，`TodoItem = { content, status }`（**刻意最小**：
+ * 无 id / 无 priority / 无 activeForm —— 每次 write 是整表替换，故条目无需稳定身份）。
+ * `status` 值域 `pending | in_progress | completed` 与 CyberSlots 的 `PlanEntry`
+ * **逐字相同**（故直传，不做映射）。**空数组 = 清空清单**（消费端据此清面板）。
+ *
+ * **畸形载荷与「合法空清单」必须区分**（本仓纪律：不静默丢、要留痕）：
+ * `todos` 键缺失 / 非数组 = **协议漂移**（上游改名/改形）→ 返回 `unknown` 记账，
+ * 让 compatAudit 看得见；只有**确实是数组**（含合法的 `[]`）才产出 `todoWrite`。
+ * 若把畸形一律收敛成「清空」，一次协议漂移会被下游读成「用户清空了待办」而静默
+ * 收起行条 —— 正是「静默失效」最难查的形态（对照 `normalizeSubagentCatalog` 对
+ * 缺 childId 的处理）。
+ *
+ * 条目级防御：未知 status 值按 `pending` 收敛（不把未知态谎报成「进行中/已完成」）；
+ * `content` 缺失 / 空串 / **纯空白**一律丢弃（渲染层按 content 显示，空白条目会变成
+ * 一行空行）—— 与上游 `toTodoList` 的 `trim()` 口径一致。
+ */
+function normalizeTodoWrite(sessionId: string, event: Record<string, unknown>, data: Record<string, unknown>): DshNormalizedEvent {
+  if (!Array.isArray(data.todos)) {
+    return { kind: 'unknown', sessionId, frameType: 'event:todo/write:bad-payload', raw: event };
+  }
+  const todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> = [];
+  for (const item of data.todos) {
+    if (!isObj(item)) continue;
+    const content = (strOr(item.content) ?? '').trim();
+    if (!content) continue;
+    const s = strOr(item.status) ?? '';
+    todos.push({ content, status: s === 'completed' ? 'completed' : s === 'in_progress' ? 'in_progress' : 'pending' });
+  }
+  return { kind: 'todoWrite', sessionId, todos };
 }
 
 /**
@@ -615,6 +767,32 @@ function parseGoalFields(
     ...(createdAtMs === undefined ? {} : { createdAtMs }),
     ...(updatedAtMs === undefined ? {} : { updatedAtMs }),
   };
+}
+
+/**
+ * `projections.values.todos` → 归一化待办清单（**跨重启恢复的权威来源**，同 goal）。
+ *
+ * 为什么必须用它、而不是只回放 `records` 里的 `todo/write`：`records` 是**尾部窗口**
+ * （服务端按页裁剪），而待办常在会话早期写下 —— 长会话重启后那些 `todo/write` 早已
+ * 滚出窗口，只回放 records 会**恢复不出当前待办**（行条消失，要等下一次 `todo_write`
+ * 才重现）。投影由服务端按自身状态维护（`SessionProjectionStateMap.todos`：write 整表
+ * 覆盖、`turn/start` 清空），**不依赖窗口**。
+ *
+ * 形状：`TodoItem[]`（可为空数组 = 确无待办）或**首次写入前为 `null`**（注意是 null，
+ * 不是缺键 —— 缺键才代表「服务端没给这个投影」，两者要分开，同 goal 的口径）。
+ * 条目级防御与 `normalizeTodoWrite` 同规（空白 content 丢弃、未知 status 收敛 pending）。
+ */
+function parseTodosProjection(value: unknown): Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null {
+  if (!Array.isArray(value)) return null; // null / 非法 → 引擎侧确无待办
+  const todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> = [];
+  for (const item of value) {
+    if (!isObj(item)) continue;
+    const content = (strOr(item.content) ?? '').trim();
+    if (!content) continue;
+    const s = strOr(item.status) ?? '';
+    todos.push({ content, status: s === 'completed' ? 'completed' : s === 'in_progress' ? 'in_progress' : 'pending' });
+  }
+  return todos;
 }
 
 /**
@@ -984,6 +1162,78 @@ export function parseSessionProjections(value: unknown): DshContextPressure | nu
   return 'contextPressure' in values ? parseContextPressure(values.contextPressure) : null;
 }
 
+/** 子代理**子会话**的明细（父流上拿不到的那些）。 */
+export interface DshSubagentDetail {
+  /** 引擎**实际路由**的模型（`provider/model`）。 */
+  model?: string;
+  /**
+   * 逐回合过程（子会话 `turnOutline` 的**产出**）。
+   *
+   * 只带 `response`：`prompt` 字段（wire 上有）刻意**不解析** —— 卡面没有它的消费方
+   * （任务书已在 `taskPrompt`；后续回合的续跑指令无展示位），按本仓「无消费方的字段
+   * 删除而非保留」纪律不留。
+   */
+  turns?: Array<{ turn: number; response: string }>;
+  /** 子会话自耗 tokens（`tokenUsage` 四桶求和；引擎自己的折叠，非本端估算）。 */
+  totalTokens?: number;
+}
+
+/**
+ * `session/projections(childId)` 回执 → 子代理明细。
+ *
+ * **为什么读子会话**：dsh 的哲学是「子代理 = 一个独立新对话，要看就打开它」——
+ * 父侧的 `subagentCatalog` 投影**刻意只给** `{id, createdAt, mode, label}`，模型、
+ * 过程与用量都不上父流（官方 UI 亦如此：目录只渲染 label+status，另有 openChild）。
+ * 上游不会为我们的卡片改这个哲学，故**主动读子会话**（用户 2026-09-30 裁定）。
+ * 三样各有独立投影：模型 `modelSelection` / 过程 `turnOutline` / 用量 `tokenUsage`；
+ * 子会话的 `subagent` 投影只有 `{mode, label}`（角色类别全链无此概念，如实不产）。
+ *
+ * **模型取 `lastUsed` 而非 `next`**：与 follow 快照的模型路由采纳相反 —— 那里关心
+ * 「下一个请求用哪个」（`next`），这里要的是「它**实际用**了哪个」。真机实测两者同值，
+ * 但语义必须取对，否则子代理刚被改路由时会报出未发生的值。
+ */
+export function parseSubagentDetail(value: unknown): DshSubagentDetail | null {
+  if (!isObj(value)) return null;
+  const values = isObj(value.values) ? value.values : undefined;
+  if (!values) return null;
+  const out: DshSubagentDetail = {};
+  // 实际路由（lastUsed；缺则该子代理还没发过请求）
+  const sel = isObj(values.modelSelection) ? values.modelSelection : undefined;
+  const used = sel && isObj(sel.lastUsed) ? sel.lastUsed : undefined;
+  const provider = used ? strOr(used.provider) : undefined;
+  const model = used ? strOr(used.model) : undefined;
+  if (provider && model) out.model = `${provider}/${model}`;
+  // 逐回合过程（turnOutline 是本程序已消费的投影形态：{turn, seq, prompt, response}）。
+  // ⚠ response/prompt 是**引擎侧的回合预览**（`session-turn-outline` 的 preview()：
+  // 空白折叠、response 至多 ~120 字符、截断带「…」，与官方 UI 回合导轨同源同口径），
+  // **非增量流**——粒度如实更高不上去（子会话的可读投影仅此一条），卡面照原样呈现
+  // （含「…」标记），绝不回填或补全未读到的部分。
+  const outline = Array.isArray(values.turnOutline) ? values.turnOutline : [];
+  const turns = outline.flatMap((t) => {
+    if (!isObj(t)) return [];
+    const turn = numOr(t.turn);
+    const response = strOr(t.response);
+    // `turn` 作渲染层的 seq，须为整数（防御性：上游是回合号，绝不会是小数/NaN）。
+    if (turn === undefined || !Number.isInteger(turn) || response === undefined) return [];
+    return [{ turn, response }];
+  });
+  if (turns.length) out.turns = turns;
+  // 子会话自耗用量：`tokenUsage` 投影的 wire 形态 = 四桶 `totals`（`uncachedInputTokens`
+  // / `cacheReadTokens` / `cacheWriteTokens` / `outputTokens`，源自
+  // `packages/llm/token-meter` 对**本会话自己** `assistant/message` 用量样本的折叠）。
+  // 四桶全零 = 该子代理还没发过请求（或 provider 不报用量）→ 如实不产，
+  // 绝不填 0 冒充「测到了」。
+  const usage = isObj(values.tokenUsage) ? values.tokenUsage : undefined;
+  if (usage) {
+    const total = ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'].reduce(
+      (sum, k) => sum + (numOr(usage[k]) ?? 0),
+      0,
+    );
+    if (total > 0) out.totalTokens = total;
+  }
+  return out.model !== undefined || out.turns !== undefined || out.totalTokens !== undefined ? out : null;
+}
+
 /** $events/result 的 args（瀑布应答；clientId = 本代 ready 帧回执值）。 */
 export function eventsResultArgs(clientId: string, eventId: string, outcome: Record<string, unknown>): Record<string, unknown> {
   return { clientId, eventId, outcome };
@@ -1165,6 +1415,11 @@ function parseQuestions(value: unknown): DshQuestion[] {
       .filter(isObj)
       .map((o) => ({ label: strOr(o.label) ?? '', description: strOr(o.description) }))
       .filter((o) => !!o.label);
+    // 呈现意图：宽容读取（未知 kind 也带下去，由适配器决定认不认），
+    // `approve` 缺省时适配器不猜——它决定哪个选项是「批准」。
+    const rawIntent = isObj(item.intent) ? item.intent : undefined;
+    const intentKind = rawIntent ? strOr(rawIntent.kind) : undefined;
+    const intentApprove = rawIntent ? strOr(rawIntent.approve) : undefined;
     out.push({
       id: strOr(item.id) ?? '',
       question,
@@ -1172,6 +1427,7 @@ function parseQuestions(value: unknown): DshQuestion[] {
       detail: strOr(item.detail),
       options,
       multiSelect: item.multiSelect === true ? true : undefined,
+      ...(intentKind ? { intent: { kind: intentKind, ...(intentApprove ? { approve: intentApprove } : {}) } } : {}),
     });
   }
   return out;

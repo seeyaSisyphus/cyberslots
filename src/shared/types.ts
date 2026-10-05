@@ -11,6 +11,7 @@
 import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
 import type { STTSettings } from './stt';
 import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
+import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 
 // ---------------------------------------------------------------- engines
 
@@ -115,6 +116,23 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   dsh: 'DeepSeek Harness',
 };
 
+/** 引擎短名（空间敏感位：移动端网格、赛马发令角色行、紧凑徽标等）。
+ *  仅 dsh 精简为 DSH，其余引擎本身较短（≤11字符）保持不变。 */
+export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
+  codex: 'Codex',
+  kimi: 'Kimi Code',
+  opencode: 'opencode',
+  omp: 'Oh My Pi',
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  dsh: 'DSH',
+};
+
+/** 获取引擎展示名：opts.short 为 true 时取短名（DSH），默认取全称（DeepSeek Harness）。 */
+export function engineLabel(id: EngineId, opts?: { short?: boolean }): string {
+  return opts?.short ? ENGINE_SHORT_LABELS[id] ?? id : ENGINE_LABELS[id] ?? id;
+}
+
 /** browser/computer 工具（每会话 MCP 注入）的引擎支持矩阵 —— 与主进程
  *  SessionManager.buildAdapter 的 logDegraded 分支保持同步：kimi 走唯一的 KAP
  *  通道，无注入面；opencode/antigravity/dsh 亦无注入面。
@@ -160,6 +178,27 @@ export type SessionStatus =
  *  自动来源在会话 running/awaiting 时会被主进程安全门拦截，避免并发打断或
  *  在审批弹窗上替用户回车。 */
 export type PromptOrigin = 'user' | 'auto';
+
+/** `SessionManager.prompt()` 的投递结果。
+ *
+ *  为什么需要它（2026-10-01 幽灵提问 + cron 假成功事故）：投递期被中止时
+ *  `prompt()` 曾静默 resolve —— 调用方一律以为「发出去了」。程序化调用方
+ *  （cron / 赛马 / 自动续跑）据此记 `lastResult='ok'` 并发成功通知，而引擎
+ *  根本没跑；渲染层则留下一条永不收敛的乐观气泡。
+ *
+ *  语义：`delivered === false` 表示**引擎必然没收到**这条消息（`adapter.prompt`
+ *  未被调用）。此时若 `persisted === true`，主进程已把该条用户消息回滚出库
+ *  （与 setGoal 失败回滚同语义），调用方不应再把它当作已发生的提问。 */
+export interface PromptDeliveryResult {
+  /** 是否已交到引擎（`adapter.prompt/command/promptSkill` 被调用）。 */
+  delivered: boolean;
+  /** 未送达的原因（delivered=true 时缺省）。 */
+  reason?: 'aborted' | 'superseded';
+  /** 中止时该条用户消息是否曾落库（落库即回滚，供调用方如实记账）。 */
+  persisted?: boolean;
+  /** 中止发生的阶段（判别用）。 */
+  phase?: 'runtime' | 'marking' | 'vision' | 'history' | 'appended';
+}
 
 /** 自动发送被安全门拦截的错误哨兵（嵌在 Error.message 里，主/渲染层据此识别）。 */
 export const AUTOMATED_PROMPT_BLOCKED = 'AUTOMATED_PROMPT_BLOCKED';
@@ -327,6 +366,26 @@ export interface SessionMeta {
    * 隐藏这段继承历史——分支面板只显示分支内新产生的问答，不重复渲染主对话。
    */
   forkSeedCount?: number;
+  /**
+   * **切引擎交接**产生新会话时，本次交接实际搬过去的历史量（token 估算，与切换
+   * 分割线披露的 `≈N tokens` 同源，见 SessionManager 的 `actualTokens`）。
+   *
+   * 为什么需要它（2026-10-02 用户报障「切引擎后没有上下文窗口」的配套修复）：
+   * 分支新会话的消息库 = 父历史（`saveMessages(id, history)`），故「免跑回合即显
+   * 上下文用量」的种子尾扫（`usageSeedFromMessages`）会把**父会话最后一次
+   * `turn_end.contextUsed`** 当成新会话占用 —— 而那是旧引擎旧窗口的读数。同引擎
+   * fork 时它恰好正确（同一份转录），但**切引擎**尤其 keep-prose 档（历史被裁到
+   * `handoverSeedBudget(window)`）时，父读数可能远大于新窗口 → 补上窗口后立即
+   * 假报超窗（`ContextOverflowRail` / `ContextOverflowPill` 只看 `used>size`，
+   * 不认 origin）。故切引擎分支在首回合前用**交接量**而非父读数当 used。
+   *
+   * 生命周期：fork 时写入 → **引擎首个带窗口（size>0）的实报 `usage.update` 清除**
+   *（此后尾扫拿到分支自己的真实读数）。注意合成种子帧（`origin:'resume-seed'`，其 used
+   *  正是本字段、会流经 usage.update 处理器）**不得**触发清除 —— 否则种子帧会退役掉
+   *  生成它自己的标记，「首开分支 → 重启」后假超窗复活。重启持久（内存帧会随重启
+   *  复活父读数，故必须落盘）。同引擎 fork **不写**该字段（父读数即分支准确占用）。
+   */
+  branchSeedTokens?: number;
   /**
    * Fork 锚点：分叉时种子历史中最后一条 user 消息的 id 与摘要文本。
    * 供 SideChatPanel seam 行展示分叉位置、Tab tooltip 区分多分支、
@@ -505,6 +564,20 @@ export interface WorkflowAgentView {
   tokens?: number;
   toolCalls?: number;
   durationMs?: number;
+  /** 子代理类型（CLI `workflow_agent` 快照下发）。 */
+  agentType?: string;
+  /** 隔离方式：'worktree'（独立检出）/ 'remote'（远端）。其它值归一为 undefined。 */
+  isolation?: 'worktree' | 'remote';
+  /** 该成员启动时刻（epoch ms，CLI `workflow_agent` 快照下发）。 */
+  startedAt?: number;
+  /** 最近一次进度更新时刻（epoch ms，CLI `workflow_agent` 快照下发）。 */
+  lastProgressAt?: number;
+  /** 是否命中缓存（未真正执行，CLI `workflow_agent` 快照下发）。 */
+  cached?: boolean;
+  /** 失败原因（CLI `workflow_agent` 快照下发）。 */
+  error?: string;
+  /** 是否被阻塞等待（CLI `workflow_agent` 快照下发）。 */
+  blocked?: boolean;
 }
 
 /** WorkflowCard 的一个阶段分组。 */
@@ -591,8 +664,21 @@ export interface AnnotationSelection {
   recording?: WebRecordingStep[];
 }
 
-/** 输入框/历史气泡里可挂载的选区引用：文件选区、终端选区或浏览器批注。 */
-export type ChatSelection = CodeSelection | TerminalSelection | AnnotationSelection;
+/** 赛马环节产物引用：方案/反驳/审计/初审等快照进入输入框，发送后渲染为魔法贴。
+ *  artifactKind 词汇表仅桌面本地使用；RPC 侧另有 RemoteRaceArtifactKind
+ * （'preJudgeDetail' 对应此处 'preJudge'）—— 两侧独立演化，跨侧使用必须显式映射。 */
+export interface RaceArtifactSelection {
+  id: string;
+  kind: 'race_artifact';
+  raceId: string;
+  artifactKind: 'finalPlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit';
+  title: string;
+  roleLabel?: string;
+  text: string;
+}
+
+/** 输入框/历史气泡里可挂载的选区引用：文件选区、终端选区、浏览器批注或赛马产物。 */
+export type ChatSelection = CodeSelection | TerminalSelection | AnnotationSelection | RaceArtifactSelection;
 
 /** 排队待发送的消息（渲染层 outbox）：回合结束后自动补发；
  *  经 userData/outbox.json 持久化，应用重启不丢失。 */
@@ -772,6 +858,10 @@ export type UnifiedMessage =
       turnId: number;
       message: string;
       createdAt: number;
+      /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）。旧消息与无诊断信息的
+       *  错误缺省 —— 卡面据此决定是否渲染徽标、meta 行与「查看原文」入口。
+       *  形状单一真源在 `@shared/errorDetail`。 */
+      detail?: ErrorDetail;
       /** 回合级自动重试状态（由 turn.retry.* 事件回填；旧消息缺省）。 */
       retry?: {
         attempt?: number;
@@ -1576,6 +1666,30 @@ export type EngineEvent =
    *  与 markPlanImplemented 的 sessionPlanImplemented 同模式：主进程直写磁盘必须
    *  同步渲染层内存，否则打开中的会话看不到，且下次防抖落盘会用旧内存把它盖掉。 */
   | { type: 'session.noteAppended'; message: UnifiedMessage }
+  /** 投递期中止（用户点停止 / 会话关闭 / 回退重置引擎）：该 prompt 尚未交到
+   *  adapter（`markDispatched()` 未执行），引擎**必然没收到**这条消息。
+   *
+   *  为什么必须有这条事件（2026-10-01 幽灵提问事故）：主进程落库点在
+   *  `await runtime`（引擎冷启，实测可达 8s+）**之后**，投递期被中止时
+   *  `appendUser()` 从未执行，而 `prompt()` 的取消分支又静默 resolve ——
+   *  渲染层无从得知「这条没发出去」，乐观气泡永驻成幽灵，用户点它的回退入口
+   *  即报「未找到该提问」（库里根本没有该 id）。
+   *
+   *  `persisted` 区分两种子形态（两者此前在日志里完全同形）：
+   *   - `false`：消息从未落库（中止发生在 `await runtime`/路由解析期）→
+   *     主进程已确认库中无此条，渲染层须撤下气泡并把内容回填输入框；
+   *   - `true`：消息已落库但未送达引擎（中止发生在落库之后、`markDispatched()`
+   *     之前的 marking/视觉转写/历史补注期）→ 主进程已回滚该条（与 setGoal
+   *     失败回滚同语义），渲染层同样撤气泡并回填。 */
+  | {
+      type: 'session.dispatchAborted';
+      messageId?: string;
+      origin: PromptOrigin;
+      /** 该条用户消息是否曾在权威消息库中落库（回滚前的状态）。 */
+      persisted: boolean;
+      /** 中止发生的阶段（判别用；'appended' = 已落库）。 */
+      phase: 'runtime' | 'marking' | 'vision' | 'history' | 'appended';
+    }
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
    *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
@@ -1767,6 +1881,14 @@ export type EngineEvent =
        *  （而多份代码注释明写「看门狗中止 ≠ 用户主动停止，应可自动重试」）。
        *  显式声明即真值 —— 文本嗅探只是没有声明时的兜底。 */
       transient?: boolean;
+      /** HTTP 状态码（provider 错误体常带）。归一在 `@shared/errorDetail.normalizeErrorStatus`。 */
+      status?: number;
+      /** provider 原始响应体（**适配层出口必须已归一：脱敏 + 截断**，见 `@shared/errorDetail`）。
+       *  卡面「查看原文」展开区的数据源；绝大多数引擎错误没有它。
+       *  接受两种形态：结构化 `ErrorRawDetail`（保住 `chars`/`truncated`，推荐）或裸字符串
+       *  （由 fold 兜底归一）。若只收裸字符串，fold 的二次归一会把截断标记洗掉、
+       *  卡面谎报「原文完整」；若只收结构化，则绕过适配层的调用方无法透传。 */
+      raw?: ErrorRawDetail | string;
       /** 坐实耗尽的账号邮箱与最长重置秒数（probe 坐实耗尽时随事件下发）——
        *  渲染层无需再为拿 resetTime/邮箱补一次真实 Google 查询。仅
        *  quotaExhausted=true 时可能出现；缺省即退回现状（无字段不解读）。 */
@@ -2188,8 +2310,12 @@ export interface DshModelEntry {
 export interface DshAgentPresetEntry {
   /** preset id —— 即 `session/create` 的 `agentPreset` 可接受值。 */
   id: string;
-  /** 引擎给的展示名；缺省/与 id 相同 → undefined（UI 回落 id）。 */
+  /** 引擎给的展示名。**只有用户/插件自建 preset 才有** —— dsh 内置四档
+   *  （standard/ptc/minimal/cordis）在自己的 patch.yml 里不写 name，文案在 dsh
+   *  客户端包内、不进 roster。展示名一律走 `@shared/dshPresets`（内置档按 id 查
+   *  本程序字典，自建档用此值，未知 id 回落 id），**不要就地 `label ?? id`**。 */
   label?: string;
+  /** 引擎给的描述（同 label 的可选面）。 */
   description?: string;
   /** 引擎侧标记的默认项（本程序不据此选值：默认走 settings.engineDefaults）。 */
   isDefault?: true;
@@ -2418,6 +2544,97 @@ export interface EngineConfigsSnapshot {
   antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
+}
+
+// ------------------------------------------------- 引擎 CLI 版本与升级
+
+/** 引擎 CLI 相对「可升级」的状态。
+ *  - `current` 已是最新；`ahead` 本机版本高于 registry latest（抢先/预发布通道，
+ *    **绝不提示更新** —— 否则点完升级会得到「版本未变」的永久误报）；
+ *  - `outdated` 落后且可升级；`not-installed` 未探到版本；
+ *  - `unmanaged` 装在不归 npm 管的位置（pnpm/nvm/原生安装）或经 PATH 解析；
+ *  - `unknown` 探测失败 / 离线（latest 拿不到）。
+ *
+ *  注：本功能**不纳入 dsh**（尚未发布稳定版 + 常以源码树形态运行，见
+ *  `engineCliUpdate` 的 ENGINE_CLI_SPECS 注释），故无「源码运行」态。 */
+export type EngineCliVersionState =
+  | 'current'
+  | 'ahead'
+  | 'outdated'
+  | 'not-installed'
+  | 'unmanaged'
+  | 'unknown';
+
+/** 安装渠道（决定「升级」是否可点，以及行内徽标文案）。 */
+export type EngineCliChannel =
+  | 'npm'
+  | 'npm-bun'
+  /** npm 包，但装在非 npm 全局根（pnpm global / nvm 等）。 */
+  | 'npm-external'
+  /** 经 PATH 解析到的裸命令名，锚不到具体安装。 */
+  | 'path'
+  | 'native'
+  | 'unknown';
+
+/** 单引擎 CLI 版本信息（设置页「引擎版本」Section 的一行）。 */
+export interface EngineCliVersionInfo {
+  engine: EngineId;
+  /** 本机当前版本（来自 engineConfigs 快照；undefined = 未探到/未安装）。 */
+  current?: string;
+  /** registry 上的最新版本（离线/查询失败为 undefined）。 */
+  latest?: string;
+  state: EngineCliVersionState;
+  channel: EngineCliChannel;
+  /** 锚定到的 npm 包名（@scope/name）。 */
+  package?: string;
+  /** 锚定到的 npm prefix（node_modules 的父目录）—— 升级只动这一处。 */
+  anchorRoot?: string;
+  /** 触发锚定的那个绝对路径（展示用，让用户看清「升的是哪一份」）。 */
+  anchorEntry?: string;
+  /** 不可升级时的原因（i18n 文案，主进程已按当前语言生成）。 */
+  reason?: string;
+}
+
+/** 升级计划（确认弹窗展示用）。真正执行时主进程会重新解析一遍 ——
+ *  **绝不信任渲染层回传的命令或包名**（防命令注入面扩大）。 */
+export interface EngineCliUpdatePlan {
+  engine: EngineId;
+  package: string;
+  from?: string;
+  to: string;
+  /** npm `--prefix` 目标（= 锚定到的 npm 全局根）。 */
+  prefix: string;
+  /** 包根绝对路径（…/node_modules/<package>）。 */
+  packageRoot: string;
+  /** 将执行的命令（仅展示）。 */
+  command: string;
+}
+
+/** 引擎 CLI 升级结果（IPC 返回值）。
+ *  `queued: true` = 该引擎当时有对话在跑，已**入队等空闲**（不是失败）。 */
+export interface EngineCliUpdateResult {
+  ok: boolean;
+  engine: EngineId;
+  from?: string;
+  to?: string;
+  /** 失败类别：busy 忙闸拒绝 / not-upgradable 位置不可升级 / not-outdated 已最新 /
+   *  npm-failed 安装失败 / version-unchanged 命令成功但版本未变（被别处遮蔽）。 */
+  code?: 'busy' | 'not-upgradable' | 'not-outdated' | 'npm-failed' | 'version-unchanged';
+  /** 失败详情（npm 输出末尾若干行，或主进程已本地化的原因）。 */
+  message?: string;
+  /** 已入队等空闲（引擎忙）。UI 显示「N 个对话结束后自动升级」并给取消入口。 */
+  queued?: boolean;
+  /** 入队时挡着的会话数。 */
+  blockers?: number;
+}
+
+/** 「引擎版本」Section 的整表快照。 */
+export interface EngineCliVersionsSnapshot {
+  versions: EngineCliVersionInfo[];
+  /** 正在升级中的引擎（并发保护 + 行内进度态）。 */
+  updating: EngineId[];
+  /** 排队等空闲的引擎（引擎忙，回合收尾后自动执行）。 */
+  queued: EngineId[];
 }
 
 /** A named multi-folder workspace (sidebar top-level group). */
@@ -2819,6 +3036,9 @@ export interface ContextMenuStatus {
   registeredPath?: string;
   /** 当前程序可执行文件实际路径。 */
   currentPath: string;
+  /** 注册表查询失败（reg.exe 超时/被安全软件拦截等）：enabled 是用户偏好回退值
+   *  而非实测，状态未知。消费端必须据此提示，严禁把未知态谎报成「关」。 */
+  queryFailed?: boolean;
 }
 // ------------------------------------------------------------ remote control
 

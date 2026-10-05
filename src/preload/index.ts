@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
@@ -154,6 +154,14 @@ const api: CyberSlotsApi = {
   providerQuota: (force) => ipcRenderer.invoke(IPC.providerQuota, force),
   pricingTable: () => ipcRenderer.invoke(IPC.pricingTable),
   engineConfigsGet: (force) => ipcRenderer.invoke(IPC.engineConfigsGet, force),
+  engineCliVersionsGet: (force) => ipcRenderer.invoke(IPC.engineCliVersionsGet, force),
+  engineCliUpdate: (engine) => ipcRenderer.invoke(IPC.engineCliUpdate, engine),
+  engineCliUpdateCancel: (engine) => ipcRenderer.invoke(IPC.engineCliUpdateCancel, engine),
+  onEngineCliUpdateDone: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, result: EngineCliUpdateResult): void => listener(result);
+    ipcRenderer.on(IPC.engineCliUpdateDone, wrapped);
+    return () => ipcRenderer.removeListener(IPC.engineCliUpdateDone, wrapped);
+  },
   opencodeCatalogGet: (force) => ipcRenderer.invoke(IPC.opencodeCatalogGet, force),
   ompCatalogGet: (force) => ipcRenderer.invoke(IPC.ompCatalogGet, force),
   dshCatalogGet: (force) => ipcRenderer.invoke(IPC.dshCatalogGet, force),
@@ -205,6 +213,7 @@ const api: CyberSlotsApi = {
   fsBrowse: (path) => ipcRenderer.invoke(IPC.fsBrowse, path),
   fsTree: (root, sub) => ipcRenderer.invoke(IPC.fsTree, root, sub),
   fsRead: (path, full) => ipcRenderer.invoke(IPC.fsRead, path, full),
+  fsSearch: (root, req) => ipcRenderer.invoke(IPC.fsSearch, root, req),
   fsWrite: (path, text, root) => ipcRenderer.invoke(IPC.fsWrite, path, text, root),
   fsGitStatus: (root) => ipcRenderer.invoke(IPC.fsGitStatus, root),
   gitBaseContent: (root, path) => ipcRenderer.invoke(IPC.gitBaseContent, root, path),

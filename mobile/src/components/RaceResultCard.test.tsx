@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 /**
  * RaceResultCard 赛马结果卡片测试：
- * - 赛马结束后回流到主对话的消息渲染为可折叠结果卡片；
- * - 支持解析消息文本中的【最终方案】正文并渲染；
- * - 包含审计/交付徽标、最终方案正文折叠展开、以及查看完整赛马按钮。
+ * - 赛马结束后回流到主对话的消息渲染为轻量里程碑分割线，不作为普通黄色用户气泡；
+ * - 包含标题、版本徽标、审计/交付徽标与查看完整赛马入口；
+ * - 方案全文不再在消息流中平铺展开（统一收归至 Rail 审阅与引用，释放主对话阅读空间）。
  */
 
 import { act } from 'react';
@@ -73,14 +73,8 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     // 3. 查看完整赛马按钮
     expect(text).toContain('查看完整赛马');
 
-    // 4. 点击展开查看最终方案正文
-    const toggleBtn = container.querySelector('button');
-    expect(toggleBtn).not.toBeNull();
-    await act(async () => {
-      toggleBtn?.click();
-    });
-
-    expect(container.textContent).toContain('核心架构设计说明');
+    // 4. 消息流不平铺全量方案正文（正文由输入框上方 Rail 承载）
+    expect(container.textContent).not.toContain('核心架构设计说明');
   });
 
   it('兼容历史文本消息：识别【最终方案 v1】特征并解析为卡片', async () => {
@@ -115,13 +109,8 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     expect(text).toContain('v1');
     expect(text).toContain('审计通过');
 
-    // 点击展开验证最终方案正文提取
-    const toggleBtn = container.querySelector('button');
-    await act(async () => {
-      toggleBtn?.click();
-    });
-
-    expect(container.textContent).toContain('最终方案正文内容');
+    // 验证轻量行内不平铺最终方案正文
+    expect(container.textContent).not.toContain('最终方案正文内容');
   });
 
   it('修复轮次徽标与人工放行告警同桌面端同构呈现', async () => {
@@ -149,13 +138,7 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     const text = container.textContent ?? '';
     expect(text).toContain('修复 2 轮');
     expect(text).toContain('已交付（人工放行）');
-    expect(text).toContain('审计未通过，交付为人工放行');
-
-    // 过短方案警告：展开后呈现
-    await act(async () => {
-      container.querySelector('button')?.click();
-    });
-    expect(container.textContent).toContain('最终方案内容过短');
+    expect(text).not.toContain('审计未通过，交付为人工放行：不代表');
   });
 
   it('★ 显式 overridden 标记（delivered 且 auditPassed 均为真）也判为人工放行', async () => {
@@ -183,6 +166,6 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     });
     const text = container.textContent ?? '';
     expect(text).toContain('已交付（人工放行）');
-    expect(text).toContain('审计未通过，交付为人工放行');
+    expect(text).not.toContain('审计未通过，交付为人工放行：不代表');
   });
 });

@@ -6,7 +6,7 @@
  * app-server JSON-RPC. Both translate into `EngineEvent`s.
  */
 
-import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, UsageModelSegment } from '@shared/types';
+import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, UsageInfo, UsageModelSegment } from '@shared/types';
 
 /** 在途回合用量快照的返回形状(codex 语义:inputTokens 含 cachedInputTokens 子集)。 */
 export interface InFlightUsageSnapshot {
@@ -44,8 +44,9 @@ export interface EngineAdapter {
   setBuiltinAgentTakeovers?(keys: string[] | undefined): void;
 
   /** Answer a pending permission / ask-user request. note = ask_user 的自定义
-   *  文本回答（仅支持自由文本答案的通道消费，如 kimi KAP kind:'other'）。
-   *  optionId 数组 = 多选提问的选项集（多选提问卡确认时传入）。 */
+   *  文本回答。哪些引擎消费 note = 能力面 `askUserFreeText`（单一真源
+   *  `@shared/engineCapabilities`；桌面 PermissionSheet 据此决定出不出自定义
+   *  回答输入行）。optionId 数组 = 多选提问的选项集（多选提问卡确认时传入）。 */
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void;
   /**
    * Fork the live engine session into an independent copy (sidechat).
@@ -131,6 +132,22 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    */
   snapshotInFlightUsage?(): InFlightUsageSnapshot | null;
   /**
+   * **取出并清空**「引擎已发生、但不属于任何在途回合」的用量（可选；缺席 = 该引擎
+   * 不存在这种账）。
+   *
+   * 为什么需要：某些引擎的**后台子代理**在父回合收尾之后才产出用量帧，此时回合账已
+   * 被 `finish()` 取空，直接入账会被下一回合 `reset()` 清掉 —— 旧实现只能丢弃
+   * （opencode v2 实测单次后台子代理十万级 token 蒸发）。改为「携带 + 冲账」：
+   * 适配器攒着，`SessionManager` 在后台账本归零 / 回合收尾时取走，以**无 turnId 的
+   * 台账行**冲进 `usageCheckpointLedger`（= 读侧认可的记账源，`usageStats` 与
+   * `sessionUsageCost` 同源）→ **不依赖用户再发下一轮**，也不会挪用下一回合的行。
+   *
+   * 与 `snapshotInFlightUsage` 的关键差异：本方法是**消费型**（取出即清空，幂等：
+   * 取后再取为 `undefined`），快照是纯只读 —— 混用会让同一批量被计两遍。
+   * 口径同 `UsageInfo`（`inputTokens` 含 `cachedInputTokens` 子集）。
+   */
+  takeBackgroundUsage?(): UsageInfo | undefined;
+  /**
    * 主进程解析到的**上下文窗口**（tokens）下发。
    *
    * **契约**：实现方若自己已从协议学到窗口，自报值优先 —— 但下发的语义是
@@ -163,11 +180,15 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    *
    * 形状是**不透明的**（`unknown`）：各 codec 自知它要什么，调用方只做搬运、不解释
    * 内容 —— 这样 `SessionManager` 不必认识任何引擎协议（与「引擎差异全在 codec /
-   * 适配器里」的既有分层一致）。**已实现的形状只有一个**：opencode 的
-   * `OpencodeInjectTransport`（`src/main/engine/codec/opencodeCodec.ts` 头部有完整
-   * 契约：`sessionModel / nextSeq? / replay / readMessages`），由
-   * `OpencodeAdapter.nativeInjectTransport()` 实现。通用层**刻意不 import 它的类型**
+   * 适配器里」的既有分层一致）。通用层**刻意不 import 任何引擎的形状类型**
    * （那会把某个引擎的协议泄进引擎无关的接口）。
+   *
+   * ⚠ **当前无实现方**（2026-09-30）：唯一的实现曾是 opencode —— v1 走
+   * `POST /sync/replay`（写引擎自己的 event log），v2 **删除了该端点**（实测 405），
+   * 协议级路线整条失效，故 `opencodeCodec` 与 `OpencodeAdapter.nativeInjectTransport()`
+   * 一并移除（codec 注册表已摘掉 opencode → 交接回落文本种子档）。
+   * v2 有替代机制 `POST /api/experimental/session/import`（客户端自带 session id +
+   * messages 的**结构化导入**），但它与旧 codec 的事件流模型不同构，需另行设计后才谈得上接回。
    *
    * **不参与能力快照**（`SessionManager` 的能力快照是显式键表，不是
    * `Object.keys(adapter)`）—— 加了这个成员不会凭空造出 UI 能力位。

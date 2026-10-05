@@ -45,8 +45,23 @@ import type {
   GoalInfo,
   PermissionMode,
   PermissionOptionView,
+  SubagentTranscriptEntry,
+  WorkflowRunView,
 } from '@shared/types';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
+import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
+import {
+  isWorkflowToolName,
+  mapWorkflowAgentState,
+  workflowPhaseOf,
+  workflowRunStatusFromTerminal,
+  workflowViewClone,
+  workflowViewRecount,
+  workflowViewSetAgentState,
+  workflowViewStart,
+  workflowViewUpsertAgent,
+} from '../workflowView';
+import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { L } from '../../i18n';
@@ -65,11 +80,14 @@ import {
   dshRpc,
   isObj,
   jobSettlementStatus,
+  normalizeSubagentMode,
   numOr,
+  strOr,
   parseCommandExecution,
   parseSessionCreated,
   parseSessionForked,
   parseSessionProjections,
+  parseSubagentDetail,
   questionCancelOutcome,
   questionOutcome,
   sessionCancelArgs,
@@ -142,12 +160,53 @@ interface DshSubagentView {
   settled: boolean;
 }
 
+/**
+ * 一个子代理的**子会话实时流**状态（官方 openChild 同款通道，`host.subscribeSubagent`）。
+ *
+ * 生命周期：`subagent/catalog` 认领即开（`startChildStream`），收卡时关
+ * （`settleSubagentByCallId` 的漏斗）/dispose 全关。过程条目组装全部交给共享件
+ * `SubagentStream`（节流 / 环形窗口 / 结构事件时序的唯一实现）—— 本状态只持
+ * 适配器侧的三样：断线补档去重台账、双通道防双显标记、是否流过条目的结算判据。
+ */
+interface DshChildStreamState {
+  /** 父卡 id（一切 upsert 的目标；开流时定格）。 */
+  callId: string;
+  /** 共享件过程流组装器（emit → 本卡的 `content.progress` upsert）。 */
+  stream: SubagentStream;
+  /** 退订句柄（宿主重连会自动重开本流；收卡时退订即关）。 */
+  unsub: () => void;
+  /** 断线重连补档去重（子流失效重开后快照会重放尾部记录）。 */
+  lastSeq: number;
+  /** 双通道防双显：本段（attempt）是否已收到增量 —— 决定 `assistantSettled` 要不要补。 */
+  deltaSeen: boolean;
+  thinkDeltaSeen: boolean;
+  /** 活跃 attempt 的**增量台账**（与父流 `liveAttempt` 同策）：重连基线只补本端
+   *  确未入流的缺口，绝不重发已显内容；attempt 换代/清账即归零。 */
+  attemptId: string | undefined;
+  attemptText: string;
+  attemptThinking: string;
+  /** 是否向卡面落过过程条目 —— 结算补明细据此跳过 transcript/line（seq 体系不同，
+   *  混发会互踩；流式全文比 turnOutline 预览保真更高，绝不反向覆盖）。 */
+  sawEntries: boolean;
+  /** 已关（尾条冲刷后置位；此后任何迟到帧不得再 upsert）。 */
+  closed: boolean;
+}
+
 /** 已开卡、等待 `subagent/catalog` 认领的派发。 */
 interface DshPendingSubagent {
   callId: string;
   label: string;
   turnId: number;
 }
+
+/** 已开 workflow 卡、等待 `tool-workflow/run-start` 认领的工具调用。 */
+interface DshPendingWorkflow {
+  callId: string;
+  name: string;
+}
+
+/** 无 phase 的 workflow 成员分组标题（脚本未调 `phase()` 钩子时）。 */
+const WORKFLOW_PHASELESS_TITLE = 'Members';
 
 /** `subagent` 工具的**结果文本**形态（宿主 `tool-subagent` 的 render 逐字产出）：
  *  continuable 模式 = `started subagent <childId>`；one-shot 后台 = `started background subagent job <jobId>`。
@@ -230,6 +289,37 @@ export class DshAdapter implements EngineAdapter {
   private readonly subagents = new Map<string, DshSubagentView>();
   /** 已开卡但尚未挂上 childId 的派发（按到达顺序，供 label 匹配与兜底）。 */
   private readonly pendingSubagents: DshPendingSubagent[] = [];
+  /** 子代理**子会话实时流**台账（childId → 流状态；认领即开、收卡即关，见 DshChildStreamState）。 */
+  private readonly childStreams = new Map<string, DshChildStreamState>();
+  /** 动态工作流台账（runId → 聚合视图，key 为**发起它的 tool/call 的 callId**）。
+   *
+   *  DSH 的四条 `tool-workflow/*` 持久事件**都不带 callId**，而卡片必须落回那张
+   *  同 callId 的 workflow 工具卡。关联靠实测事实：`run-start` **紧邻**发起它的
+   *  `tool/call` 之后落盘（seq 740→741，其间无其它事件），且 `run-start.name` 与
+   *  `tool/call.arguments.meta.name` 逐字相等。故开卡时把 `{name,callId}` 入
+   *  `pendingWorkflows`，`run-start` 到达时按 name 认领（首个未认领兜底）。
+   *
+   *  子代理内发起的 workflow 不落盘（引擎 `recordsRun = exec.parent === undefined`），
+   *  故这里只会出现顶层 run。 */
+  private readonly workflowViews = new Map<string, WorkflowRunView>();
+  /** 已开卡、等待 `run-start` 认领的 workflow 工具调用（按到达顺序）。 */
+  private readonly pendingWorkflows: DshPendingWorkflow[] = [];
+  /** runId → callId（认领结果；agent-* / run-end 据此回填视图）。 */
+  private readonly workflowRunToCallId = new Map<string, string>();
+  /** runId → 成员序号(memberSeq) → 成员 id（childId）。DSH 的 `agent-end` 只带
+   *  成员序号，须经此映射回落到具体成员改状态。 */
+  private readonly workflowMemberIds = new Map<string, Map<number, string>>();
+  /** 已**认领** workflow 的 callId 集合。用途有二：
+   *  ① `tool/result` 守卫 —— 前台 run 的 `run-end` 在 `finally` 里**先于**工具结算
+   *     落盘（引擎源码 tool-workflow/index.ts:450-479），非 completed 一律 throw 成
+   *     `isError` 结果；若不拦，紧随的 `tool/result` 会把 run-end 写入的终态覆写
+   *     （`messageFold.ts:400` 是 `status: event.status ?? prev.status` 覆盖语义）——
+   *     例如 `run-end(cancelled)` 被翻成 `failed`，或后台模式的 "started in the
+   *     background as job…" 结果（isError=false）把刚开始的 run 提前翻成 `completed`。
+   *  ② 失败清理 —— 脚本校验失败（META_INVALID / 解析失败）时引擎**同步 throw、无
+   *     run-start**，故该 callId 永不在 `workflowRunToCallId` 里，须靠本集合区分
+   *     「未认领（放行收卡 + 摘 pending）」与「已认领（吞 result）」。 */
+  private readonly workflowCallIds = new Set<string>();
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -343,6 +433,9 @@ export class DshAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // 子代理实时流全关（退订 + 停表；disposed 已置位，尾条冲刷会被 emit 闸拦下 ——
+    // 这正是想要的：进程要走了，卡面不再需要补帧）。
+    for (const childId of [...this.childStreams.keys()]) this.stopChildStream(childId);
     this.muxUnsub?.();
     this.muxUnsub = undefined;
     this.hostExitUnsub?.();
@@ -352,6 +445,11 @@ export class DshAdapter implements EngineAdapter {
     this.pendingApprovals.clear();
     this.questionFlows.clear();
     this.questionSteps.clear();
+    this.workflowViews.clear();
+    this.pendingWorkflows.length = 0;
+    this.workflowRunToCallId.clear();
+    this.workflowMemberIds.clear();
+    this.workflowCallIds.clear();
     // goal 快照不跨适配器实例存活：新实例的首订会回放快照里的 goal 事件重建
     //（见 followSnapshot 分支的首订例外 —— 不回放则重启后 goal 显示与「停止即暂停」
     // 双双失效）。
@@ -550,6 +648,24 @@ export class DshAdapter implements EngineAdapter {
               if (e.kind === 'goalChange' || (e.kind === 'userMessage' && e.goalRound !== undefined)) this.onEvent(e);
             }
           }
+          // **待办同款恢复**（2026-10-02）：`todo/write` 也是尾部窗口事件，长会话重启后
+          // 早滚出 records 窗口 → 只回放 records 恢复不出待办（行条消失）。投影是权威
+          // 来源，与 goal 同一论证。`undefined` = 服务端未给该键 → 退回 records 回放
+          //（窗口内有则恢复，无则退化为现状）；`null` = 引擎侧确无待办（不投）。
+          const todosProj = evt.todosProjection;
+          if (todosProj === undefined) {
+            for (const e of evt.events) {
+              if (e.kind === 'todoWrite') this.onEvent(e);
+            }
+          } else if (todosProj !== null) {
+            this.emit({ type: 'plan.update', turnId: this.turnId, entries: todosProj.map((t) => ({ content: t.content, status: t.status })) });
+          }
+          // **工作流不在此回放**：`SessionProjectionMap` 无 workflow 键（源码+实测双证），
+          // 且首订回放 `tool/call` 会违反本分支的既有不变式（「首订不回放历史，本程序
+          // 自有消息存储，回放会重复渲染」）—— 回放会以一张**空** workflow 卡覆盖
+          // 存储里已恢复的完整运行树。故重启恢复依赖 CyberSlots 自有消息存储里的
+          // `content.workflow`（已 emit 的卡内容持久化），运行中的 run 由后续**实时**
+          // 事件继续推进（见 onWorkflowRunStart 的台账在首订时为空这一边界）。
         }
         if (evt.cursor > this.lastSeq) this.lastSeq = evt.cursor;
         // 模型路由投影：未显式选模型时采纳（adoptCurrentModel 的精化来源）。
@@ -661,12 +777,24 @@ export class DshAdapter implements EngineAdapter {
       }
       case 'toolCall': {
         if (!this.turnDone || this.cancelRequested) return;
+        // 兜底 id 用 syntheticCardId（**跨适配器代唯一**）：`call-<turnId>-<name>` /
+        // `result-<turnId>` 会在适配器代重建（局部 turnId 重计）后与历史卡逐字撞号，
+        // 而消息折叠只按 toolCallId 认卡 → 新卡被并进旧卡（2026-10-02 压缩卡事故同族）。
+        // 注意兜底路径**本就无配对语义**（call 与 result 的兜底形态不同名，永远配不上），
+        // 故改成随机 id 不会丢任何配对能力。
         // 0.1.2 起无宿主 presenter view：卡片按原始事件派生（标题 = 工具名，
         // 正文 = 完整参数 JSON；与官方 UI 的客户端侧派生同策略）。
         const args = evt.argumentsText ?? '';
         // 子代理派发走**任务卡**（不是普通工具行）：见 openSubagentCard 的契约注释。
         if (isSubagentToolName(evt.name)) {
-          this.openSubagentCard(evt.callId || `call-${this.turnId}-${evt.name}`, evt.name, args);
+          this.openSubagentCard(evt.callId || syntheticCardId(`call-${evt.name}`), evt.name, args);
+          return;
+        }
+        // 动态工作流（`workflow` 工具）走**聚合卡**：先开一张空 WorkflowCard 并登记
+        // 待认领，真正的运行树由紧随其后的 `tool-workflow/*` 持久事件填充（见
+        // onWorkflowRunStart 等）。标题取 `arguments.meta.name`（与 run-start.name 同源）。
+        if (isWorkflowToolName(evt.name)) {
+          this.openWorkflowCard(evt.callId || syntheticCardId(`call-${evt.name}`), args);
           return;
         }
         // 标题：引擎把工具名当标题，两种形态都要展示清洗 ——
@@ -683,7 +811,7 @@ export class DshAdapter implements EngineAdapter {
         const opened = buildToolCard(
           {
             turnId: this.turnId,
-            toolCallId: evt.callId || `call-${this.turnId}-${evt.name}`,
+            toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
             title: inner ?? evt.name,
             toolKind: kind,
             toolName: evt.name,
@@ -701,6 +829,31 @@ export class DshAdapter implements EngineAdapter {
       }
       case 'toolResult': {
         if (!this.turnDone || this.cancelRequested) return;
+        // 动态工作流的工具结算**不得**走通用收卡：
+        //   · 已认领（run-start 到过）→ 运行树的终态由 `run-end` 权威写入，而 dsh 的
+        //     `run-end` 在 finally 里先于工具结算落盘，且非 completed 一律 throw 成
+        //     `isError`（cancelled 也 throw）—— 放行会把 `canceled` 覆写成 `failed`；
+        //     后台模式的 "started in the background…"（isError=false）更会把刚开始的
+        //     run 提前翻成 `completed`（并定格错误的 durationMs）。故**吞掉**。
+        //   · 未认领（脚本校验失败 META_INVALID / 解析失败：引擎同步 throw、无 run-start）
+        //     → 放行走通用收卡（如实失败），并顺手摘除滞留的 pending，否则同名重跑会
+        //     被旧 pending 误认领（见 onWorkflowRunStart）。
+        //  注：**不能**改成「view 仍非终态就放行」的兜底 —— 前台丢 run-end 的结果帧与
+        //  后台模式的 "started…" 回执帧在适配器视角**完全同形**（view 在台账、status 非
+        //  终态、runToCallId 已映射、isError 可为 false），而后台是一等路径
+        //  （`enableRunInBackground` 默认 true）。既不可判，就只能一律吞；run-end 真丢帧
+        //  时由回合中断把卡收敛成 canceled（可接受的降级）。
+        if (this.workflowCallIds.has(evt.callId)) {
+          // 已认领：吞掉这一帧，并**此刻**才摘除守卫（run-end 不能摘 —— 结果帧在
+          // run-end 之后才到，提前摘会让它落进通用收卡、把终态覆写回 failed）。
+          this.workflowCallIds.delete(evt.callId);
+          return;
+        }
+        const pendingIdx = this.pendingWorkflows.findIndex((p) => p.callId === evt.callId);
+        if (pendingIdx >= 0) {
+          this.pendingWorkflows.splice(pendingIdx, 1);
+          this.workflowViews.delete(evt.callId);
+        }
         const meta = isObj(evt.meta) ? evt.meta : undefined;
         // 子代理派发的结果 = `started subagent <childId>` 回执：它**不是执行结果**，
         // 必须原样留作「派发回执」（`receipt: true`），卡仍保持 in_progress 等结算通知。
@@ -708,7 +861,7 @@ export class DshAdapter implements EngineAdapter {
         if (this.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
         const settled = buildToolCard({
           turnId: this.turnId,
-          toolCallId: evt.callId || `result-${this.turnId}`,
+          toolCallId: evt.callId || syntheticCardId('result'),
           status: evt.isError ? 'failed' : 'completed',
           content: buildToolContent({
             text: evt.text ? evt.text.slice(0, 20_000) : undefined,
@@ -719,6 +872,18 @@ export class DshAdapter implements EngineAdapter {
         if (settled) this.emit(settled);
         return;
       }
+      case 'workflowRunStart':
+        this.onWorkflowRunStart(evt);
+        return;
+      case 'workflowAgentStart':
+        this.onWorkflowAgentStart(evt);
+        return;
+      case 'workflowAgentEnd':
+        this.onWorkflowAgentEnd(evt);
+        return;
+      case 'workflowRunEnd':
+        this.onWorkflowRunEnd(evt);
+        return;
       case 'usage':
         this.liveUsageSeen = true;
         this.applyUsage(evt.usage);
@@ -754,6 +919,23 @@ export class DshAdapter implements EngineAdapter {
         // goal=null（clear tombstone）同义于「无 goal」，直接透传 null。
         // 快照留存为适配器权威：续跑轮的 user/message 只带轮次，需在此快照上推进。
         this.applyGoalSnapshot(evt.goal);
+        return;
+      }
+      case 'todoWrite': {
+        // dsh `todo/write`（tool-todo 插件的全量待办快照）→ CyberSlots 的 plan.update。
+        // 与其余 5 家引擎的 todo 工具**同构**（kimi mapTodoEntries / claude TodoWrite /
+        // codex / omp / opencode 都投这一事件），故 dsh 会话的「待办」行条与它们同观感。
+        //
+        // **整表替换**语义（last-write-wins）：每次 write 就是完整清单，故直接整体投递，
+        // **不做增量合并**；空数组 = 清空（`entries: []` 让行条自行收起，与 kimi 同解）。
+        //
+        // `status` 值域与 `PlanEntry` 逐字相同（pending|in_progress|completed），
+        // 故无需映射（归一化层已收敛未知值到 pending、丢弃空 content 条目）。
+        this.emit({
+          type: 'plan.update',
+          turnId: this.turnId,
+          entries: evt.todos.map((t) => ({ content: t.content, status: t.status })),
+        });
         return;
       }
       case 'waterfallCancelled': {
@@ -855,16 +1037,17 @@ export class DshAdapter implements EngineAdapter {
    * 分派 / 手机 `TurnParts.ToolStandalone` / 远端投影 `toRemoteTaskView` 三处同口径）——
    * DSH 的工具名是 `subagent`（配置驱动），不映射就只落到普通工具行。
    *
-   * 字段诚实性（父流上**确实**拿得到的只有这些）：
+   * 字段诚实性（**派发阶段**父流上确实拿得到的只有这些）：
    *   · `taskPrompt`  ← `tool/call` 的 `prompt` 入参（经 `captureTaskPrompt` 全量捕获）；
    *   · 标题          ← `description` 入参（宿主 `subagent/catalog` 的 label 同源同值）；
    *   · `background`  ← continuable / 后台作业**都有真终态事件**（结算通知 / 作业结算），
    *                     故按「有终态通道」打标，终态由引擎事件收卡（不提前收敛）；
    *   · `receipt`     ← 结果文本 `started subagent <id>` 是**派发回执**不是执行产物；
-   *   · `subagent: {}`← 无字段可映射的**如实表达**：引擎在父流上不回报该子代理的
-   *                     模型/类别/用量（见下方 capability 表），但「这是一张子代理卡、
-   *                     用量不可得」必须让卡面说出来（契约 212 的 statsMissing 文案
-   *                     只在 `content.subagent` 在场时触发，留空即等于静默）。
+   *   · `subagent: {}`← 派发阶段的**如实表达**：「这是一张子代理卡」必须让卡面说出来
+   *                     （契约 212 的 statsMissing 文案只在 `content.subagent` 在场时
+   *                     触发，留空即等于静默）。模型/用量要等**结算后读子会话**补上
+   *                     （`hydrateSubagent`；逐格三态见 `@shared/engineCapabilities` 的
+   *                     `SUBAGENT_CARD_FIELDS.dsh`）。
    */
   private openSubagentCard(callId: string, name: string, argsText: string): void {
     if (!callId) return;
@@ -889,6 +1072,143 @@ export class DshAdapter implements EngineAdapter {
     );
     if (opened) this.emit(opened);
     this.pendingSubagents.push({ callId, label: description, turnId: this.turnId });
+  }
+
+  // --------------------------------------------------------- workflow cards
+
+  /**
+   * 开一张**动态工作流聚合卡**（`toolKind: 'workflow'`）。
+   *
+   * 渲染层 `WorkflowCard` 的判据是 `toolKind==='workflow' || toolName==='workflow'`
+   * （DSH 工具名恰为 `workflow`，故本就走聚合卡），卡面数据全取 `content.workflow`
+   * —— 这里先给一张空视图占位（与 Claude 引擎同形），真正运行树由紧随的
+   * `tool-workflow/*` 持久事件填充。标题取 `arguments.meta.name`（与 `run-start.name` 同源）。
+   */
+  private openWorkflowCard(callId: string, argsText: string): void {
+    if (!callId) return;
+    const parsed = parseJsonObject(argsText);
+    const meta = isObj(parsed?.meta) ? parsed.meta : undefined;
+    const name = strOr(meta?.name) ?? 'workflow';
+    const description = strOr(meta?.description);
+    const view = workflowViewStart(name, description);
+    this.workflowViews.set(callId, view);
+    this.pendingWorkflows.push({ callId, name });
+    this.emitWorkflow(callId);
+  }
+
+  /**
+   * `tool-workflow/run-start` → 认领待派发的 workflow 卡并把 runId 记账。
+   *
+   * 关联判据**两级**（载荷无 callId）：① `name === pendingWorkflows[].name`（实测
+   * `run-start.name` 与 `tool/call.arguments.meta.name` 逐字相等）；② 兜底取最早未认领。
+   */
+  private onWorkflowRunStart(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunStart' }>): void {
+    const at = this.pendingWorkflows.findIndex((p) => p.name === evt.name);
+    const idx = at >= 0 ? at : 0;
+    const pending = this.pendingWorkflows[idx];
+    if (!pending) {
+      // 无对应卡：首订窗口外 / 跨代重建（本程序不在首订回放 workflow，见 followSnapshot）。
+      // **不静默丢** —— 否则「卡停在 in_progress」类报障在日志里毫无痕迹。
+      compatAudit.record('dsh', 'unknown-event', 'workflow-run-start:unclaimed', evt.runId);
+      return;
+    }
+    this.pendingWorkflows.splice(idx, 1);
+    this.workflowRunToCallId.set(evt.runId, pending.callId);
+    this.workflowCallIds.add(pending.callId);
+    this.workflowMemberIds.set(evt.runId, new Map());
+    const view = this.workflowViews.get(pending.callId);
+    if (view && evt.name) view.name = evt.name;
+    this.emitWorkflow(pending.callId);
+  }
+
+  /** `tool-workflow/agent-start` → 按 phase 分组 push 成员并记账 memberSeq→childId。 */
+  private onWorkflowAgentStart(evt: Extract<DshNormalizedEvent, { kind: 'workflowAgentStart' }>): void {
+    const callId = this.workflowRunToCallId.get(evt.runId);
+    if (!callId) return;
+    const view = this.workflowViews.get(callId);
+    if (!view) return;
+    // 无 phase 的成员（脚本未用 `phase()` 钩子）归入一个稳定分组 —— 直接用空串会让
+    // 渲染层出现一行只有 chevron + 计数、没有标题的空白分组头（`MessageItem.tsx`
+    // 的 `{phase.title}` 是原样渲染、无占位兜底）。Claude 侧同款问题用 `Phase N` 兜底。
+    const phase = workflowPhaseOf(view, evt.phase || WORKFLOW_PHASELESS_TITLE);
+    workflowViewUpsertAgent(phase, {
+      id: evt.childId,
+      label: evt.label,
+      ...(evt.phase === undefined ? {} : { phaseTitle: evt.phase }),
+      state: 'running',
+    });
+    this.workflowMemberIds.get(evt.runId)?.set(evt.memberSeq, evt.childId);
+    workflowViewRecount(view);
+    this.emitWorkflow(callId);
+  }
+
+  /** `tool-workflow/agent-end` → 按 memberSeq 回找成员改状态。 */
+  private onWorkflowAgentEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowAgentEnd' }>): void {
+    const callId = this.workflowRunToCallId.get(evt.runId);
+    if (!callId) return;
+    const view = this.workflowViews.get(callId);
+    if (!view) return;
+    const memberId = this.workflowMemberIds.get(evt.runId)?.get(evt.memberSeq);
+    if (!memberId) return;
+    workflowViewSetAgentState(view, memberId, mapWorkflowAgentState(evt.outcome));
+    workflowViewRecount(view);
+    this.emitWorkflow(callId);
+  }
+
+  /** `tool-workflow/run-end` → 终态收尾并清台账（卡保留，不回收）。 */
+  private onWorkflowRunEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunEnd' }>): void {
+    const callId = this.workflowRunToCallId.get(evt.runId);
+    if (!callId) {
+      // 跨代重建（run-start 是过去事件、不会重投）时唯一能留下痕迹的观测点 ——
+      // run-start 的 unclaimed 审计覆盖不到此场景。记一条便于排查「卡停在 in_progress」。
+      compatAudit.record('dsh', 'unknown-event', 'workflow-run-end:unmapped', evt.runId);
+      return;
+    }
+    const view = this.workflowViews.get(callId);
+    if (view) {
+      const terminal = evt.stopReason === 'completed' || evt.stopReason === 'cancelled' ? evt.stopReason : 'error';
+      view.status = workflowRunStatusFromTerminal(terminal);
+      if (terminal === 'error') view.error = view.error ?? 'workflow run failed';
+      // 收尾修复：run-end 是权威终态，此后不应再有 agent-end 到达（引擎在 run-end
+      // 前先 settle 全部成员 —— 前台 finally 与后台 job done 都是 `await run.dispose()`
+      // 落盘成员结局之后才 recorder.finish）。仍停在 running/queued 的成员 = 其
+      // agent-end 帧丢失 → 按 **run 终态三态**收口：completed→done、cancelled→cancelled、
+      // error→failed。不一律猜 failed —— 帧丢失时成员几乎必然已完成，标红叉会误导。
+      // （queued 只可能来自 agent-end 带未知 outcome 词表的词表漂移场景，同形收口。）
+      const settledState = terminal === 'completed' ? 'done' : terminal === 'cancelled' ? 'cancelled' : 'failed';
+      for (const phase of view.phases) {
+        for (const agent of phase.agents) {
+          if (agent.state === 'running' || agent.state === 'queued') agent.state = settledState;
+        }
+      }
+      workflowViewRecount(view);
+      this.emitWorkflow(callId);
+    }
+    this.workflowRunToCallId.delete(evt.runId);
+    this.workflowMemberIds.delete(evt.runId);
+    // 卡内容已在 emitWorkflow 里深拷贝落库，台账无需留存 —— 长会话不积累整棵运行树。
+    // **注意不摘 `workflowCallIds`**：守卫须活到紧随的 `tool/result` 被吞掉为止
+    //（结果帧在 run-end 之后才到），摘除在 toolResult 分支完成。
+    this.workflowViews.delete(callId);
+  }
+
+  /** 把聚合视图作为一帧 tool.upsert 发出去（标题/状态/内容与 Claude 引擎同形）。 */
+  private emitWorkflow(callId: string): void {
+    const view = this.workflowViews.get(callId);
+    if (!view) return;
+    const card = buildToolCard(
+      {
+        turnId: this.turnId,
+        toolCallId: callId,
+        title: view.name,
+        toolKind: 'workflow',
+        toolName: 'workflow',
+        status: view.status,
+        content: buildToolContent({ workflow: workflowViewClone(view) }),
+      },
+      { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+    );
+    if (card) this.emit(card);
   }
 
   /**
@@ -925,6 +1245,10 @@ export class DshAdapter implements EngineAdapter {
       });
       if (frame) this.emit(frame);
     }
+    // 认领即开**子会话实时流**：子代理运行中的模型/过程/工具活动全部来自这条流
+    // （官方 openChild 同款通道）。开流失败（地址被拒等）以 `streamError` 回落 —
+    // 卡面维持现状，结算补明细仍会兜底，绝不因此让派发路径出错。
+    this.startChildStream(childId, pending.callId, mode);
   }
 
   /**
@@ -976,6 +1300,287 @@ export class DshAdapter implements EngineAdapter {
   }
 
   /**
+   * 从**子会话**补子代理明细：实际模型 + 逐回合过程 + 自耗用量。
+   *
+   * **为什么读子会话而不是等父流**：dsh 的哲学是「子代理 = 一个独立新对话，要看就
+   * 打开它」—— 父侧 `subagentCatalog` 投影**刻意只给** `{id, createdAt, mode, label}`，
+   * 模型（真值在子会话 `subagent/descriptor`、且被 `descriptorIdentity` 显式丢弃）与
+   * 过程都不上父流；官方 UI 亦只渲染 label+status + openChild。**上游不会为我们的
+   * 卡片改这个哲学**（用户 2026-09-30 裁定：那就主动读）。
+   *
+   * 代价刻意压到最低：**一次 RPC**（`session/projections(childId)`，实测可行 ——
+   * 返回 `modelSelection.lastUsed`、`turnOutline` 与 `tokenUsage`），**不开流**
+   * （按会话订阅的 follow 流若每子代理一条，事件数会随子代理数线性膨胀）。故放在
+   * **结算后**调一次而非派发时轮询（结算后子会话日志已完整，三样都是终值）。
+   * ⚠ 过程格的粒度如实：`turnOutline` 是**逐回合预览**（引擎 `preview()` 口径：空白
+   * 折叠、response 至多 ~120 字符、截断带「…」），非增量流 —— 原样呈现，绝不回填。
+   *
+   * 失败整体静默：卡片维持「引擎未回报」的如实形态，绝不为一次补明细让收卡出错。
+   */
+  private async hydrateSubagent(childId: string, callId: string, opts?: { skipProgress?: boolean }): Promise<void> {
+    const conn = this.host.conn();
+    if (!conn) return;
+    const call = await dshRpc(
+      conn,
+      SESSION_PROJECTIONS_ENDPOINT,
+      sessionProjectionsArgs(childId),
+      DSH_CONTROL_TIMEOUT_MS,
+    ).catch(() => undefined);
+    if (!call?.ok || this.disposed) return;
+    const detail = parseSubagentDetail(call.value);
+    if (!detail) return;
+    const transcript = detail.turns?.map((t, i) => ({
+      seq: t.turn,
+      kind: 'text' as const,
+      // 逐回合的**产出**即该回合的 response；prompt 是它的输入（任务书已在卡面）。
+      // 第 2 回合起前置空行：渲染层对**相邻同类条目按 delta 语义直接拼接**
+      // （`buildTranscriptMessages`：「引擎按 delta 下发，逐条建卡会碎成一地」），
+      // 逐回合的整段产出不隔开就会粘成一段、回合边界消失。空行（markdown 下即
+      // 分段）只影响呈现，不改写引擎文本。
+      text: i === 0 ? t.response : `\n\n${t.response}`,
+      ts: 0,
+    }));
+    const frame = buildToolCard({
+      turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
+      toolCallId: callId,
+      content: buildToolContent({
+        // 模型 = 引擎**实际路由**（`modelSource:'engine'` 权威，卡面不带「≈ 推断」前缀）；
+        // 用量 = 子会话自耗（引擎自己的 `tokenUsage` 折叠，非本端估算）—— 与模型同源一次读取。
+        ...(detail.model !== undefined || detail.totalTokens !== undefined
+          ? {
+              subagent: {
+                ...(detail.model ? { model: detail.model, modelSource: 'engine' as const } : {}),
+                ...(detail.totalTokens !== undefined ? { stats: { totalTokens: detail.totalTokens } } : {}),
+              },
+            }
+          : {}),
+        // 过程/进度：**实时流已落过条目的卡不再下发**（`skipProgress`）—— 流式条目与
+        // turnOutline 的 seq 体系不同，混发会互踩；且流式全文比预览保真更高，结算时
+        // 反向用预览覆盖是降级。只有从未流过（订阅失败/认领太晚）的卡才回退这份预览。
+        ...(!opts?.skipProgress && transcript?.length
+          ? {
+              progress: {
+                // 进度行 = 最后一回合产出的首行（收卡后的「最新进度」语义，如实取自子会话）。
+                // 取**原始** response（不经上面的空行分段装饰），否则末回合的行首会变成空串。
+                line: (detail.turns?.at(-1)?.response ?? '').split(/\r?\n/)[0] ?? '',
+                transcript,
+              },
+            }
+          : {}),
+      }),
+    });
+    if (frame) this.emit(frame);
+  }
+
+  // ---------------------------------------------------- subagent live stream
+
+  /**
+   * 开一个子代理的**子会话实时流**（内部方法组的总入口，认领时调用一次）。
+   *
+   * 通道 = `session/follow` 的 subagent 地址（`host.subscribeSubagent` → 官方
+   * openChild 同款）：打开快照携子会话投影，随后实时续传 durable 事件与 assistant
+   * 增量帧。过程条目组装**全部走共享件 `SubagentStream`**（节流/环形窗口/结构事件
+   * 时序的唯一实现 —— 本仓红线「能用共享件的不许手写第二遍」）。
+   *
+   * 与结算补明细（`hydrateSubagent`）的关系：本流负责**运行中**（模型早出、过程实时），
+   * 结算补明细兜底**终态**（权威 lastUsed 模型 / 用量 / 流未覆盖时的预览转录）。
+   */
+  private startChildStream(childId: string, callId: string, mode: string): void {
+    if (this.disposed || this.childStreams.has(childId)) return;
+    // 先建空壳再回填（stream 的 emit 闭包要读 state；构造期不会回调 emit）。
+    const state: DshChildStreamState = {
+      callId,
+      stream: undefined as unknown as SubagentStream,
+      unsub: () => {},
+      lastSeq: -1,
+      deltaSeen: false,
+      thinkDeltaSeen: false,
+      attemptId: undefined,
+      attemptText: '',
+      attemptThinking: '',
+      sawEntries: false,
+      closed: false,
+    };
+    state.stream = new SubagentStream({
+      emit: (frame) => this.emitChildFrame(childId, state, frame),
+    });
+    state.unsub = this.host.subscribeSubagent(
+      this.sessionID,
+      childId,
+      normalizeSubagentMode(mode),
+      (evt) => this.onChildEvent(childId, evt),
+    );
+    this.childStreams.set(childId, state);
+  }
+
+  /** 收一个子代理流：退订 → **先冲刷尾条**再停表（绝不丢最后一截）→ 置关闸。 */
+  private stopChildStream(childId: string): void {
+    const state = this.childStreams.get(childId);
+    if (!state) return;
+    this.childStreams.delete(childId);
+    state.unsub();
+    // 顺序敏感：`close()` 会 emit 尾条 —— 必须在 `closed` 置位**之前**跑，否则被自己的闸吞掉。
+    state.stream.close();
+    state.closed = true;
+  }
+
+  /** 子流一帧进度 → 父卡 `content.progress` upsert（唯一出口，含 sawEntries 记账）。 */
+  private emitChildFrame(childId: string, state: DshChildStreamState, frame: SubagentProgressFrame): void {
+    if (state.closed || this.disposed) return;
+    if (frame.transcript?.length) state.sawEntries = true;
+    const card = buildToolCard({
+      turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
+      toolCallId: state.callId,
+      content: buildToolContent({ progress: frame }),
+    });
+    if (card) this.emit(card);
+  }
+
+  /**
+   * 子会话流事件 → 卡面。**刻意不复用 `onEvent`**：那条路径服务父会话
+   * （turnId/回合态/父卡面），子流是另一套归属。
+   *
+   * 只消费四类：快照（模型早出 + 重连补档）、正文/思考增量、工具调用/结果。
+   * 其余（turn/start|end、usage、user/message…）对子代理卡无消费面，静默。
+   */
+  private onChildEvent(childId: string, evt: DshNormalizedEvent): void {
+    const state = this.childStreams.get(childId);
+    if (!state || state.closed || this.disposed) return;
+    const seq = 'seq' in evt ? evt.seq : undefined;
+    if (seq !== undefined) {
+      if (seq <= state.lastSeq) return;
+      state.lastSeq = seq;
+    }
+    switch (evt.kind) {
+      case 'followSnapshot': {
+        // 路由模型早出：投影面是 {next ?? lastUsed} 的**生效路由**（与父卡模型徽标
+        // 同一口径）；结算补明细会以权威 lastUsed 覆盖精化（两者不同的场景 = 子代理
+        // 运行中被改路由，罕见但都能自洽）。缺省/解析失败静默 —— 不阻断订阅。
+        if (evt.modelSelection) this.emitChildModel(childId, state, evt.modelSelection);
+        // 断线重连补档：durable 记录仅已有 seq 台账（重开）时回放；**首订不回放**
+        // （卡起于空白，尾部窗口逐条重放会与实时流错位，历史由结算兜底）。
+        // **基线例外**：`assistantBaseline`（活跃 attempt 的累积全文）首订也采纳 ——
+        // 认领晚于子代理开跑（适配器重启等）时，在途正文从缺口处续上，而非等结算。
+        if (state.lastSeq >= 0) {
+          for (const e of evt.events) this.onChildEvent(childId, e);
+        } else {
+          for (const e of evt.events) {
+            if (e.kind === 'assistantBaseline') this.onChildEvent(childId, e);
+          }
+        }
+        if (evt.cursor > state.lastSeq) state.lastSeq = evt.cursor;
+        return;
+      }
+      case 'textDelta': {
+        if (evt.attemptId && evt.attemptId !== state.attemptId) {
+          state.attemptId = evt.attemptId;
+          state.attemptText = '';
+          state.attemptThinking = '';
+        }
+        state.deltaSeen = true;
+        state.attemptText += evt.text;
+        state.stream.pushText(evt.text);
+        return;
+      }
+      case 'thinkingDelta': {
+        if (evt.attemptId && evt.attemptId !== state.attemptId) {
+          state.attemptId = evt.attemptId;
+          state.attemptText = '';
+          state.attemptThinking = '';
+        }
+        state.thinkDeltaSeen = true;
+        state.attemptThinking += evt.text;
+        state.stream.pushThink(evt.text);
+        return;
+      }
+      case 'assistantBaseline': {
+        // 重连基线（打开快照携活跃 attempt 的累积全文）：与父流 `liveAttempt` 同策 ——
+        // **只补本端确未入流的缺口**（前后缀一致才补尾段），绝不重发已显内容；无活跃
+        // attempt（attemptId 缺省）= 该段已收敛，清账交结算兜底。
+        if (!evt.attemptId) {
+          state.attemptId = undefined;
+          state.attemptText = '';
+          state.attemptThinking = '';
+          return;
+        }
+        if (state.attemptId !== evt.attemptId) {
+          state.attemptId = evt.attemptId;
+          state.attemptText = '';
+          state.attemptThinking = '';
+        }
+        const text = evt.text ?? '';
+        if (text.startsWith(state.attemptText) && text.length > state.attemptText.length) {
+          state.stream.pushText(text.slice(state.attemptText.length));
+          state.attemptText = text;
+        }
+        const think = evt.thinking ?? '';
+        if (think.startsWith(state.attemptThinking) && think.length > state.attemptThinking.length) {
+          state.stream.pushThink(think.slice(state.attemptThinking.length));
+          state.attemptThinking = think;
+        }
+        return;
+      }
+      case 'assistantSettled': {
+        // 双通道防双显：本段已有增量流 → 结算文本同源不再补一遍（重复会双显）；
+        // 无增量（非流式 provider / 增量帧缺失）→ 用结算文本兜底补上，绝不漏内容。
+        if (!state.deltaSeen && evt.text) state.stream.pushText(evt.text);
+        if (!state.thinkDeltaSeen && evt.thinking) state.stream.pushThink(evt.thinking);
+        state.deltaSeen = false;
+        state.thinkDeltaSeen = false;
+        // 结算 = 该 attempt 收笔：清增量台账（重连基线不再对它补缺口）。
+        state.attemptId = undefined;
+        state.attemptText = '';
+        state.attemptThinking = '';
+        return;
+      }
+      case 'toolCall':
+        // 工具活动打断正文段：先清行源（否则下段正文会从上一段尾部推出陈旧进度行）。
+        // 同时收笔本段台账（m2）：工具调用是**结构边界** —— 其后是新的 step/attempt，
+        // 若旧段的结算帧丢失而 deltaSeen 残留 true，新段「无增量走结算兜底」会被吞。
+        state.deltaSeen = false;
+        state.thinkDeltaSeen = false;
+        state.attemptId = undefined;
+        state.attemptText = '';
+        state.attemptThinking = '';
+        state.stream.clearLineSource();
+        state.stream.pushToolCall({ toolCallId: evt.callId, toolName: evt.name, input: evt.argumentsText });
+        return;
+      case 'toolResult':
+        // 幂等：同 toolCallId 的结果就地回填（重复结果帧不重复落条目）。
+        if (!state.stream.patchTool(evt.callId, { ok: !evt.isError, output: evt.text })) {
+          state.stream.pushToolResult({ toolCallId: evt.callId, output: evt.text, ok: !evt.isError });
+        }
+        return;
+      case 'streamError': {
+        // 仅收**本子流**的错误（广播型 $events 错误无 sessionId，不属于本流，忽略）。
+        if (evt.sessionId !== childId) return;
+        // 服务端拒了这条地址（非本 parent 的子会话/会话不在）：收掉流，**如实不产** ——
+        // 先落关闭闸再收，让 `close()` 的尾条冲刷被 emit 闸拦下（被拒的流不配再补帧）。
+        compatAudit.record('dsh', 'rejected-method', 'session/follow(subagent)', evt.message);
+        state.closed = true;
+        this.stopChildStream(childId);
+        return;
+      }
+      case 'eventsReset':
+        // 断线重连中：宿主重开后以快照续传（lastSeq 台账接上），此处无需动作。
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** 路由模型早出（子流快照投影 → 卡面模型徽标；engine 权威口径与结算一致）。 */
+  private emitChildModel(childId: string, state: DshChildStreamState, sel: DshModelSelection): void {
+    if (!sel.provider || !sel.model) return;
+    const card = buildToolCard({
+      turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
+      toolCallId: state.callId,
+      content: buildToolContent({ subagent: { model: `${sel.provider}/${sel.model}`, modelSource: 'engine' } }),
+    });
+    if (card) this.emit(card);
+  }
+
+  /**
    * 后台**作业**结算通知（`tool-jobs`）：one-shot 子代理以作业形态派发时，
    * 这是它唯一的终态信号。按 summary 的 `subagent <label>` 段回找卡片。
    */
@@ -1021,12 +1626,43 @@ export class DshAdapter implements EngineAdapter {
       }),
     });
     if (frame) this.emit(frame);
+    // 收卡即收尾 + 补明细（模型/过程/用量）：**唯一漏斗在此** —— 三个收卡调用点
+    // （结算通知 / 前台就地 / 作业通知）都经本方法。三个结构性保证：
+    //   · 幂等闸之上：`view?.settled` 早退在其前 → 重复结算**不会**重复收尾/发 RPC；
+    //   · **实时流先收**（退订 + 冲刷尾条）：过了这次收卡不会再有任何子流帧；
+    //   · 补明细仅在 catalog 已认领（映射键=childId）时读；流已落过程条目的卡跳过
+    //     transcript/line（seq 体系不同会互踩，且流式全文比预览保真更高）。
+    // `.catch` 是**必须的**（fire-and-forget 的纪律）：补明细全程 best-effort，
+    // 任何同步抛（如宿主桩无 conn）或异步失败都不得变成 unhandled rejection ——
+    // 那会污染主进程日志，并让测试「用例全绿但退出码非 0」冲垮构建门禁。
+    const childId = this.childIdOfCallId(callId);
+    if (childId) {
+      // 先取 state 引用（stop 会从台账摘除）；`sawEntries` 在 **stop 之后**读 ——
+      // close() 的尾条冲刷若把「还挂在节流窗口里的正文」落卡，那也算流过条目，
+      // 决定 skipProgress 时必须算进去（否则 hydrate 的 turnOutline 预览会与流式
+      // 条目按 seq 互踩）。当前共享件语义下该分支不可达（首推即刻落帧），此处为
+      // 去依赖的顺序加固。
+      const state = this.childStreams.get(childId);
+      this.stopChildStream(childId);
+      const streamed = state?.sawEntries === true;
+      void this.hydrateSubagent(childId, callId, { skipProgress: streamed }).catch(() => undefined);
+    }
+  }
+
+  /** 按派发卡 id 找已认领台账项（`childId` = 映射键；未认领的派发返回 undefined）。 */
+  private entryByCallId(callId: string): { childId: string; view: DshSubagentView } | undefined {
+    for (const [childId, view] of this.subagents) if (view.callId === callId) return { childId, view };
+    return undefined;
   }
 
   /** 按派发卡 id 找子代理台账（未认领的派发返回 undefined）。 */
   private viewByCallId(callId: string): DshSubagentView | undefined {
-    for (const view of this.subagents.values()) if (view.callId === callId) return view;
-    return undefined;
+    return this.entryByCallId(callId)?.view;
+  }
+
+  /** 按派发卡 id 找**已认领的子会话 id**（映射键；catalog 未到即 undefined）。 */
+  private childIdOfCallId(callId: string): string | undefined {
+    return this.entryByCallId(callId)?.childId;
   }
 
   // --------------------------------------------------------- question flow
@@ -1043,7 +1679,15 @@ export class DshAdapter implements EngineAdapter {
       void this.host.respondEvent(eventId, questionCancelOutcome()).catch(() => undefined);
       return;
     }
-    const flow: DshQuestionFlow = { eventId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${this.turnId}-${this.questionFlows.size}` };
+    // uiId 必须是**全局唯一**的：下游（approvalTracker → 手机端 SessionPage 的
+    // seenApprovalIdsRef 去重集、messageFold 的同 id 复位分支）都按 requestId
+    // 认卡。此前用 `dq-${turnId}-${questionFlows.size}`，而 size 在最后一步作答后
+    // 归零（见 answerQuestionStep 的 delete）—— 同回合第二次 ask_user 会算出
+    // **同一个** `dq-1-0`，requestId 撞号 `dq-1-0#0`：手机端判定「已弹过」直接
+    // return，第二次提问静默不出窗（真机 18:30/18:38 两条通知同 id 为证）。
+    // 客户端自造 id 的引擎（claude/codex/omp）一律用 randomUUID，此处对齐；
+    // kimi/opencode 的提问 id 取自服务端（question_id / form.id），不在本对照面内。
+    const flow: DshQuestionFlow = { eventId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${randomUUID()}` };
     this.questionFlows.set(flow.uiId, flow);
     this.surfaceQuestionStep(flow, 0);
   }
@@ -1053,19 +1697,50 @@ export class DshAdapter implements EngineAdapter {
     const q = flow.questions[idx]!;
     const requestId = `${flow.uiId}#${idx}`;
     this.questionSteps.set(requestId, { flow, idx });
-    const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
-    options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
-    const detail = [q.header ?? '', q.detail ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
-      .filter(Boolean)
-      .join('\n');
+    // 计划评审（`exit_plan_mode` 的 `intent: {kind:'plan-review', approve}`）：
+    // 引擎问的是「批准这份计划吗」，但默认的通用提问卡把它渲染成一张普通选项列表
+    // —— 用户看不出这是**计划评审**，而 `detail` 里的整份计划 markdown 会被拼进
+    // body（夹在 header 与选项描述之间，既不像方案也不像问题）。
+    //
+    // 呈现改为：标题用本地化的「计划评审」（与**手机端** planReview 大抽屉的
+    // `planReviewTitle` 同词；桌面 planReview 卡的标题是引擎给的问句，不同词），
+    // body 只留**纯计划 markdown**（`q.detail`，不再把 header 与选项描述拼进来 ——
+    // 那样既不像方案也不像问题），选项按引擎声明的 `approve` 语义着色：批准项
+    // allow_once（两端渲染成主按钮）、其余 reject_once（渲染成拒绝项，手机端据此
+    // 出「拒绝」按钮、桌面 `isRejectKind` 据此过滤与着色）。
+    //
+    // **只改呈现**：optionId 仍是引擎的 option label，答案原样回传 —— 引擎按
+    // `APPROVE_LABEL` 匹配（见 deepseek-harness 的 plan-mode），协议零改动。
+    //
+    // 刻意**不**置 `planReview: true`：该标志会让桌面 messageFold 额外生成一条
+    // `planDoc` 正文卡（右侧大抽屉），而抽屉的「实施」按钮走的是「手动退 plan +
+    // 发实施指令」或 opencode 的 `planExitRequestId` 通道 —— 两条对 dsh 都不成立
+    // （dsh 无 planMode 轴、无 planExitRequestId），会造出一个按下去不生效的按钮。
+    // 代价是计划正文只在提问卡内以 `max-h-44` 的 `<pre>` 呈现，长计划需滚动查看；
+    // 换掉一个假动作按钮，这个代价是划算的。
+    const isPlanReview = q.intent?.kind === 'plan-review';
+    const approveLabel = isPlanReview ? q.intent?.approve : undefined;
+    const options: PermissionOptionView[] = q.options.map((o) => ({
+      optionId: o.label,
+      name: o.label,
+      kind: isPlanReview && approveLabel && o.label !== approveLabel ? 'reject_once' : 'allow_once',
+    }));
+    // 计划评审卡不追加「跳过」：引擎只给了批准/继续规划两个答案，塞第三个会把
+    // 「继续规划」的语义（把反馈带回模型）与「整批取消」混在一起。
+    if (!isPlanReview) options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const detail = isPlanReview
+      ? q.detail ?? ''
+      : [q.header ?? '', q.detail ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+          .filter(Boolean)
+          .join('\n');
     this.emit({
       type: 'permission.request',
       turnId: this.turnId,
       requestId,
       isQuestion: true,
       multiSelect: q.multiSelect,
-      title: `${prefix}${q.question}`,
+      title: isPlanReview ? L('计划评审', 'Plan review') : `${prefix}${q.question}`,
       body: detail || undefined,
       options,
     });
@@ -1078,6 +1753,23 @@ export class DshAdapter implements EngineAdapter {
     const { flow, idx } = step;
     const requestId = `${flow.uiId}#${idx}`;
     const noteText = note?.trim();
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），**同一 uiId** 重出
+    // 前一题的卡；引擎侧不感知，flow 保持挂起等改答。首题收到回切按取消兜底。
+    //
+    // dsh 当前**不 emit canBack**（`surfaceQuestionStep` 不设该字段），故在售 UI
+    // 渲染不出「上一题」按钮、本分支不可达；但 `rpcHandler` 对 `__back__` 是显式
+    // 放行的（不走 optionId 白名单），手工构造 RPC 能把它送进来 —— 缺此分支会被
+    // 当成字面答案记进 `selected: ['__back__']` 提交给引擎。四家引擎（claude/
+    // codex/omp/kimi）同款兜底，此处对齐。
+    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.questionSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceQuestionStep(flow, idx - 1);
+        return;
+      }
+      optionId = undefined; // 首题回切 → 落下方取消支
+    }
     this.questionSteps.delete(requestId);
     if (!noteText && (!optionId || optionId === 'skip')) {
       // 取消整批（含未出卡步骤）：rejected 支应答。
@@ -1598,6 +2290,8 @@ function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Pro
 /** 工具种类按名兜底（0.1.2 起无 view.kind 词表可透传）。 */
 function mapToolKind(name: string): string {
   const t = name.toLowerCase();
+  // 注：`workflow` 不在此判定 —— 唯一调用点（toolCall case）在 `isWorkflowToolName`
+  // 早退之后，workflow 卡由 openWorkflowCard 直接以 toolKind:'workflow' 建，走不到这里。
   if (t.includes('bash') || t.includes('shell') || t.includes('pwsh')) return 'execute';
   if (t.includes('edit') || t.includes('write') || t.includes('patch')) return 'edit';
   if (t.includes('grep') || t.includes('glob')) return 'search';
@@ -1670,3 +2364,22 @@ function errMsg(err: unknown): string {
   }
   return parts.join(' ← ') || err.message;
 }
+        // 正交在途判据（契约 247）：工具派发即入账 —— 前台工具长执行（tool_use 已发、
+        // tool_result 未回）与真僵死在事件流上同形，单靠墙钟静默会把合法长任务杀掉。
+        // dsh 实证：workflow 工具父回合阻塞等 run.result，扇出子代理 30 分钟零父流事件
+        // → 看门狗误判僵死 → session/cancel → run.cancel() → 整场 run 作废。
+        if (evt.callId) this.turnWatchdog.holdTool(evt.callId);
+        // 出账必须无条件且先于一切早退分支（契约 247）：漏一次 → id 永久泄漏 →
+        // 守卫永久让位 → 回合收尾悬挂（只能等绝对上界兜底）。
+        if (evt.callId) this.turnWatchdog.releaseTool(evt.callId);
+    // 正交在途判据（契约 247）第二条：**workflow run 本体**在飞 —— 后台模式的
+    // tool_result（"started in the background as job …"）在 run 开跑时即返回，
+    // 工具账随即清空，此后 run 在后台静默跑多久都零父流事件；只靠工具账仍会
+    // 把长编排误判僵死（2026-10-03 实证）。run-start → run-end 全程入账。
+    //
+    // **入账必须无条件且先于一切早退**（与 run-end 出账对称，审核逮出的不对称）：
+    // 未认领 run-start（首订窗口外 / 跨代重建）同样是「run 在飞」，漏记即回到
+    // 墙钟误杀形态；而 run-end 对未映射 runId 也无条件出账，两边口径必须一致。
+    this.turnWatchdog.holdTool(`workflow-run:${evt.runId}`);
+    // 出账先于一切早退（契约 247：漏一次即永久让位，只能等绝对上界兜底）。
+    this.turnWatchdog.releaseTool(`workflow-run:${evt.runId}`);

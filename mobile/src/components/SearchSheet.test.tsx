@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SearchHit, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { SearchSheet } from './SearchSheet';
-import { useI18nStore } from '../i18n';
+import { t, useI18nStore } from '../i18n';
 
 const roots: Root[] = [];
 
@@ -43,6 +43,21 @@ function typeInput(input: HTMLInputElement, value: string): void {
   nativeSetter?.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
   input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+/** 按下任意键（options 可模拟 IME 组合态）：提交后检索为微任务异步，多轮冲刷至结果落定。 */
+async function pressKey(input: HTMLInputElement, key: string, options?: { isComposing?: boolean }): Promise<void> {
+  await act(async () => {
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, isComposing: options?.isComposing ?? false }),
+    );
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  });
+}
+
+/** 回车提交搜索词：无防抖定时器，一次检索请求在此结束前落定。 */
+async function pressEnter(input: HTMLInputElement): Promise<void> {
+  await pressKey(input, 'Enter');
 }
 
 const mockSessions: SessionSummary[] = [
@@ -83,7 +98,14 @@ beforeEach(() => {
     connState: 'ready',
   });
 
-  vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {
+  // vitest 4 起 `spyOn` 对已 mock 的方法恒定返回**同一实例**，且 `restoreAllMocks()`
+  // 不再重置 automock 状态 —— 只靠 beforeEach 重挂 spyOn 会让 `client.call` 的
+  // 调用记录跨用例累积（实测第 N 个用例读到 9/10/11/12 次调用，断言 0/1 次全假红）。
+  // 契约 322：起跑前显式清除上一用例的调用历史（用 spyOn 返回值本体，避免首轮
+  // 尚未 mock 时 `vi.mocked(...)` 无 mockClear 的时序坑）。
+  const callSpy = vi.spyOn(client, 'call');
+  callSpy.mockClear();
+  callSpy.mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {
     if (method === 'session.search') {
       const p = params as { query: string };
       if (p?.query === '搜索') {
@@ -136,7 +158,7 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
     expect(container.querySelector('input')).not.toBeNull();
   });
 
-  it('输入关键词触发 RPC session.search 并按会话聚合渲染', async () => {
+  it('回车提交关键词触发 RPC session.search 并按会话聚合渲染', async () => {
     const onClose = vi.fn();
     const onSelect = vi.fn();
     const { container } = await mount(
@@ -146,8 +168,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     // 验证调用了 RPC session.search
     expect(client.call).toHaveBeenCalledWith('session.search', { query: '搜索', limit: 50 });
@@ -171,8 +193,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     // 点击 s-mobile-1 会话的卡片或子项
     const itemBtn = container.querySelector('button[type="button"]') as HTMLButtonElement;
@@ -202,8 +224,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     const header = findGroupHeader(container, '移动端搜索体验升级')!;
     expect(header).toBeTruthy();
@@ -226,8 +248,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     await act(async () => {
       findGroupHeader(container, '移动端搜索体验升级')!.click();
@@ -265,8 +287,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     await act(async () => {
       findGroupHeader(container, '移动端搜索体验升级')!.click();
@@ -275,8 +297,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '通知');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     // 新搜索词不继承旧折叠态：同一会话重新展开并展示命中行
     expect(findGroupHeader(container, '移动端搜索体验升级')!.getAttribute('aria-expanded')).toBe('true');
@@ -309,8 +331,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '独占');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     const header = findAnyGroupHeader(container, '标题独占命中的会话')!;
     expect(header).toBeTruthy();
@@ -352,8 +374,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     // 找到 "仅标题" 按钮并点击
     const titleFilterBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -399,8 +421,8 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
+    await pressEnter(input);
 
     expect(client.call).toHaveBeenCalledWith('session.search', {
       query: '搜索',
@@ -442,5 +464,137 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
     const en = await mount(<SearchSheet open onClose={onClose} onSelectSession={onSelect} />);
     expect(en.container.textContent).toContain('now');
     expect(en.container.textContent).not.toContain('刚刚');
+  });
+
+  it('连续打字零请求：输入变化只更新视觉值，不发任何 session.search', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜');
+      typeInput(input, '搜索');
+      typeInput(input, '搜索体');
+      typeInput(input, '搜索体验');
+    });
+
+    // 打字期间一条 RPC 都不发（旧防抖链路已删除）
+    const searchCalls = vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search');
+    expect(searchCalls).toHaveLength(0);
+  });
+
+  it('Enter 提交：恰好一次检索请求且参数为 trim 后的输入词', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '  搜索  ');
+    });
+    await pressEnter(input);
+
+    const searchCalls = vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search');
+    expect(searchCalls).toHaveLength(1);
+    expect(searchCalls[0]![1]).toEqual({ query: '搜索', limit: 50 });
+    // 结果按已提交词聚合渲染
+    expect(container.textContent).toContain('2 处匹配');
+
+    // 词未再变化时重复回车：不重复发请求（intent 为 open，当前无选中项语义 → no-op）
+    await pressEnter(input);
+    expect(vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search')).toHaveLength(1);
+  });
+
+  it('IME 组合态回车让位输入法：不提交、不发请求', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜索');
+    });
+    await pressKey(input, 'Enter', { isComposing: true });
+
+    expect(vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search')).toHaveLength(0);
+    expect(container.textContent).not.toContain('2 处匹配');
+
+    // 组合结束后的正常回车仍可提交
+    await pressEnter(input);
+    expect(container.textContent).toContain('2 处匹配');
+  });
+
+  it('提交后再打字进入脏态：结果变暗并显示按 Enter 搜索提示，点按卡片仍合法', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜索');
+    });
+    await pressEnter(input);
+    expect(container.textContent).toContain('2 处匹配');
+    expect(container.textContent).not.toContain(t('searchPressEnter'));
+
+    // 已提交后再敲字：不触发新请求，结果区进入脏态
+    await act(async () => {
+      typeInput(input, '搜索体');
+    });
+    expect(vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search')).toHaveLength(1);
+    expect(container.textContent).toContain(t('searchPressEnter'));
+    // 旧结果仍在（按已提交词渲染），且未被 pointer-events-none 冻结
+    const dimmed = Array.from(container.querySelectorAll('div')).find(
+      (d) => d.className.includes('opacity-55') && d.textContent?.includes('2 处匹配'),
+    );
+    expect(dimmed).toBeTruthy();
+    expect(dimmed!.className).not.toContain('pointer-events-none');
+    // 列表未加 pointer-events-none，点按卡片仍直达会话
+    const contentBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('移动端需要无硬线设计'),
+    )!;
+    await act(async () => {
+      contentBtn.click();
+    });
+    expect(onSelect).toHaveBeenCalledWith('s-mobile-1', 'm-1');
+
+    // 回车提交新词：脏态消失，提示隐藏
+    await pressEnter(input);
+    expect(container.textContent).not.toContain(t('searchPressEnter'));
+  });
+
+  it('清空输入立即复位：回到最近活跃列表，无需回车、不发请求', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜索');
+    });
+    await pressEnter(input);
+    expect(container.textContent).toContain('2 处匹配');
+
+    await act(async () => {
+      typeInput(input, '');
+    });
+
+    // 立即回到最近活跃列表态：结果与计数角标清除，最近列表可见
+    expect(container.textContent).toContain('最近活跃对话');
+    expect(container.textContent).not.toContain('2 处匹配');
+    expect(container.textContent).not.toContain(t('searchPressEnter'));
+    // 复位不产生任何检索请求
+    expect(vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search')).toHaveLength(1);
   });
 });

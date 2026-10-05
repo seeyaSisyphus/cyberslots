@@ -150,4 +150,101 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
     const orbitGroup = container.querySelector('.engine-orbit-ring');
     expect(orbitGroup).toBeNull();
   });
+
+  it('多场赛马存在时：手风琴聚合卡片默认收起，展示数量与待决策提示，点击展开显示全部赛马', async () => {
+    const race1 = makeRace({ id: 'r-1', prompt: '优化内置浏览器网络采集', stage: 'planning', updatedAt: 1000 });
+    const race2 = makeRace({ id: 'r-2', prompt: '重构鉴权模块数据流方案', stage: 'judging', awaitingDecision: true, updatedAt: 2000 });
+    const race3 = makeRace({ id: 'r-3', prompt: '修复移动端滚动穿透问题', stage: 'building', updatedAt: 3000 });
+
+    useRemoteStore.setState({
+      races: [race1, race2, race3],
+      racesLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+
+    // 1. 收起态头部：展示「3 场赛马进行中」以及高亮的「1 场待决策」
+    expect(container.textContent).toContain('3 场赛马进行中');
+    expect(container.textContent).toContain('1 场待决策');
+    expect(container.textContent).toContain('展开');
+
+    // 2. 找到手风琴切换按钮并点击展开
+    const toggleBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('3 场赛马进行中'),
+    );
+    expect(toggleBtn).toBeDefined();
+
+    await act(async () => {
+      toggleBtn!.click();
+    });
+
+    // 3. 展开后指示变为「收起」，并且列表呈现全部三场赛马
+    expect(container.textContent).toContain('收起');
+    expect(container.textContent).toContain('重构鉴权模块数据流方案');
+    expect(container.textContent).toContain('优化内置浏览器网络采集');
+    expect(container.textContent).toContain('修复移动端滚动穿透问题');
+
+    // 待决策的赛马状态标签应呈现「裁判融合」
+    expect(container.textContent).toContain('裁判融合');
+    // 4. 优先级检查：待决策的 race2 排在列表最前
+    const itemButtons = Array.from(container.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('优化内置浏览器网络采集') ||
+      b.textContent?.includes('重构鉴权模块数据流方案') ||
+      b.textContent?.includes('修复移动端滚动穿透问题')
+    );
+    expect(itemButtons.length).toBe(3);
+    expect(itemButtons[0].textContent).toContain('重构鉴权模块数据流方案');
+  });
+
+  it('多赛马聚合卡片支持左滑一键隐藏全部赛马', async () => {
+    const race1 = makeRace({ id: 'r-1', prompt: '赛马一', stage: 'planning', updatedAt: 1000 });
+    const race2 = makeRace({ id: 'r-2', prompt: '赛马二', stage: 'building', updatedAt: 2000 });
+
+    useRemoteStore.setState({
+      races: [race1, race2],
+      racesLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+
+    expect(container.textContent).toContain('2 场赛马进行中');
+
+    // 模拟贯穿长滑（dx <= -110）
+    const track = container.querySelector('.swipe-track') as HTMLElement | null;
+    expect(track).not.toBeNull();
+
+    await act(async () => {
+      track!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 260, clientY: 10 }] as never }));
+      track!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 80, clientY: 10 }] as never }));
+      track!.dispatchEvent(new TouchEvent('touchend', { bubbles: true, changedTouches: [{ clientX: 80, clientY: 10 }] as never }));
+    });
+    // 等待 210ms 离场动画结束
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 250);
+      await promise;
+    });
+    // 两场赛马均被记录到 raceNoticeDismissed
+    const dismissed = useRemoteStore.getState().raceNoticeDismissed;
+    expect(dismissed['r-1']).toBeDefined();
+    expect(dismissed['r-2']).toBeDefined();
+
+    // 页面不再呈现赛马卡片
+    expect(container.textContent).not.toContain('2 场赛马进行中');
+
+    // 点 Toast「撤销」→ 两场赛马全部还原（撤销走闭包快照，不读已为空的可见集）
+    const toast = useRemoteStore.getState().toast;
+    expect(toast?.actionLabel).toBe('撤销');
+    await act(async () => {
+      toast?.onAction?.();
+    });
+    expect(container.textContent).toContain('2 场赛马进行中');
+    // store 的「未关闭」哨兵是空串（dismissRaceNotice(id, '')），不是删除键
+    expect(useRemoteStore.getState().raceNoticeDismissed['r-1']).toBe('');
+    expect(useRemoteStore.getState().raceNoticeDismissed['r-2']).toBe('');
+  });
 });

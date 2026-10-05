@@ -4,9 +4,8 @@
  * 支持下载 md；Esc / 点遮罩 / ✕ 关闭。
  */
 
-import { Download, X } from 'lucide-react';
+import { Download, MessageSquarePlus, X } from 'lucide-react';
 import { useEffect } from 'react';
-
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
 import MdLink from '../MdLink';
@@ -16,10 +15,12 @@ import { IconButton } from '../IconButton';
 export default function ArtifactZoom({
   title,
   text,
+  onQuote,
   onClose,
 }: {
   title: string;
   text: string;
+  onQuote?: () => void;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
@@ -39,8 +40,20 @@ export default function ArtifactZoom({
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-3">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
-          <IconButton
-            bare
+          {onQuote && (
+            <IconButton
+              bare
+              label={t('raceQuoteToChat')}
+              onClick={() => {
+                onQuote();
+                onClose();
+              }}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-accent active:scale-95"
+            >
+              <MessageSquarePlus size={14} />
+            </IconButton>
+          )}
+           <IconButton
             label={t('raceDownloadMd')}
             onClick={() => downloadMarkdown(title, text)}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"

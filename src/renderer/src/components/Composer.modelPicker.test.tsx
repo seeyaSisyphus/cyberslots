@@ -229,3 +229,140 @@ describe('ModelPicker 触发胶囊不挂子代理角标', () => {
     container.remove();
   });
 });
+
+describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
+  beforeEach(() => {
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as never;
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    useChatStore.setState({ sessions: [], ui: {}, efforts: {}, activeSessionId: null });
+  });
+
+  it('opencode 多 Provider 正确分组展示、选中项高亮并带 Check 勾号、彻底移除底部连接更多小字', async () => {
+    const ocCatalog = {
+      models: [
+        { slug: 'zen/glm-5', modelID: 'glm-5', provider: 'zen', providerName: 'Zen' },
+        { slug: 'zen/kimi-k3', modelID: 'kimi-k3', provider: 'zen', providerName: 'Zen' },
+        { slug: 'openai/gpt-5', modelID: 'gpt-5', provider: 'openai', providerName: 'OpenAI' },
+      ],
+    };
+
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'opencode', modelId: 'zen/glm-5' }],
+      ui: { [SID]: { ...uiWithModels(), models: { current: 'zen/glm-5', available: ['zen/glm-5', 'zen/kimi-k3', 'openai/gpt-5'] } } },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      opencodeCatalog: ocCatalog as never,
+      efforts: {},
+    });
+
+    const { container, root } = mountPicker();
+    root.render(<ModelPicker sessionId={SID} />);
+    await act(async () => {});
+
+    // 打开选择器
+    const trigger = container.querySelector('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // 点击主控模型行（包含 ✦）进入 models 列表视图
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    expect(mainRow).toBeDefined();
+    await act(async () => {
+      mainRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // ① Provider 组名正常展示
+    expect(document.body.textContent).toContain('Zen');
+    expect(document.body.textContent).toContain('OpenAI');
+
+    // ② 选中的项渲染了 Check 勾号图标（svg.lucide-check）
+    const checkIcons = document.querySelectorAll('svg.lucide-check');
+    expect(checkIcons.length).toBe(1);
+
+    // ③ 彻底移除底部小字：不包含 'opencode auth login'，不包含 '连接更多'
+    expect(document.body.textContent).not.toContain('opencode auth login');
+    expect(document.body.textContent).not.toContain('连接更多');
+
+    // ④ 吸顶导航栏返回按钮可正常工作
+    const backBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === '返回')!;
+    expect(backBtn).toBeDefined();
+    await act(async () => {
+      backBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // 回到 dashboard，看到主模型识别行
+    expect(document.body.textContent).toContain('✦');
+
+    root.unmount();
+    container.remove();
+  });
+
+  it('omp 多 Provider 分组展示、各组数量计数与模型项排版正常', async () => {
+    const ompCatalog = {
+      models: [
+        { slug: 'trae/glm-5.3', provider: 'trae', providerName: 'TRAEWORK' },
+        { slug: 'trae/glm-5.3[1M]', provider: 'trae', providerName: 'TRAEWORK' },
+        { slug: 'qoder/ultimate', provider: 'qoder', providerName: 'QODER' },
+      ],
+    };
+
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'omp', modelId: 'trae/glm-5.3' }],
+      ui: { [SID]: { ...uiWithModels(), models: { current: 'trae/glm-5.3', available: ['trae/glm-5.3', 'trae/glm-5.3[1M]', 'qoder/ultimate'] } } },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: ompCatalog as never,
+      opencodeCatalog: null,
+      efforts: {},
+    });
+
+    const { container, root } = mountPicker();
+    root.render(<ModelPicker sessionId={SID} />);
+    await act(async () => {});
+
+    // 打开选择器
+    const trigger = container.querySelector('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // 进入 models 列表视图（包含 ✦）
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('✦'))!;
+    expect(mainRow).toBeDefined();
+    await act(async () => {
+      mainRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // ① Provider 友好名正确展示（trae 映射为 Trae，qoder 回退 providerName QODER）
+    expect(document.body.textContent).toContain('Trae');
+    expect(document.body.textContent).toContain('QODER');
+
+    // ② 组内计数展示
+    expect(document.body.textContent).toContain('2');
+    expect(document.body.textContent).toContain('1');
+
+    // ③ 选中项带有 Check 勾号
+    const checkIcons = document.querySelectorAll('svg.lucide-check');
+    expect(checkIcons.length).toBe(1);
+
+    root.unmount();
+    container.remove();
+  });
+});

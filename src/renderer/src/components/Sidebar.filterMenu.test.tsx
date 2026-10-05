@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { act } from 'react';
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 
 import { FilterMenu } from './Sidebar';
 import { DEFAULT_FILTER, useChatStore } from '../store/chatStore';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
   let container: HTMLDivElement;
@@ -13,14 +16,17 @@ describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     useChatStore.setState({ filter: DEFAULT_FILTER });
-    return () => {
-      container.remove();
-      document.body.innerHTML = '';
-    };
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    container.remove();
+    document.body.innerHTML = '';
   });
 
   it('点击筛选按钮：弹层通过 createPortal 渲染到 document.body，且使用 fixed 定位与右锚定', async () => {
     const root = createRoot(container);
+    roots.push(root);
     await act(async () => {
       root.render(<FilterMenu />);
     });

@@ -19,7 +19,7 @@
   --bg: #fffcf0;
   --bg-panel: #f9f6ea;
   --bg-hover: #f4f0e1;
-  --bg-active: #ece8d7;
+  --bg-active: #dad2c0;
   --bg-input: #fffef8;
   --ink: #37352f;
   --ink-soft: #605e56;
@@ -131,7 +131,7 @@
   --bg: #ffffff;
   --bg-panel: #f7f7f7;
   --bg-hover: #f0f0f0;
-  --bg-active: #e4e4e4;
+  --bg-active: #d6d6d6;
   --bg-input: #ffffff;
   --ink: #2b2c30;
   --ink-soft: #5a5c63;
@@ -153,9 +153,23 @@ body,
   -webkit-app-region: drag;
 }
 
+/* 交互控件豁免。**必须与 .drag 的继承性同口径**：
+   Chromium 152（Electron 44）起 -webkit-app-region 是**可继承**属性，故 .drag 子树内
+   一切元素都会拿到 drag，只有在此显式声明 no-drag 的才可点。
+   历史上这里只列了 button/input/select（当时 drag 不可继承，子元素默认为 none，够用）；
+   继承化之后这份名单就是**可点性的唯一闸门**，漏一类即「看着能点、点了变拖窗口」。
+   故补齐到全部原生可交互元素（2026-10-02 实测：textarea / a[href] / [contenteditable] /
+   [role=button] / label 在 .drag 内计算值均为 drag，只有上述三类是 no-drag）。
+   —— 标题条将来放入任何非 button 控件前，先确认它在本名单内。 */
 .drag button,
 .drag input,
 .drag select,
+.drag textarea,
+.drag a[href],
+.drag label,
+.drag [contenteditable],
+.drag [role='button'],
+.drag [tabindex],
 .no-drag {
   -webkit-app-region: no-drag;
 }
@@ -332,6 +346,67 @@ input[type='number']::-webkit-inner-spin-button {
 
 .no-scrollbar::-webkit-scrollbar {
   display: none;
+}
+
+/* ============ 代码区横向滚动条：细视觉 + 宽命中区 ============
+   全局 4px 滚动条对**横向**条太窄：纵向条可以沿整条长边随手抓，横向条只有
+   贴底那 4px 一条带，指针稍偏就抓不住（用户实测反馈「太细了、难点击」）。
+   VS Code 的取舍同向：`horizontalScrollbarSize` 默认 12、纵向 14
+   （src/vs/editor/common/config/editorOptions.ts）。
+
+   做法是「透明边框 + background-clip: content-box」这个经典技巧：
+   元素盒仍是 12px（整条都可拖、可点、可翻页），但背景只画在 content box 上，
+   于是**可见滑块仍是原来的 4px 细线**，视觉密度不变、命中区翻三倍。
+   border 必须与圆角一起给：只加 border 不给 radius 会让滑块两端露出直角。 */
+:root {
+  /* 与 DiffOverview 的定位共享：概览条要让开这条横向滚动条（同 VS Code
+     overview ruler 落在横向条之上的布局），两边读同一个值才不会各改各的。 */
+  --code-scrollbar-hit: 12px;
+  --code-scrollbar-visible: 4px;
+}
+
+.pv-code-scroll::-webkit-scrollbar {
+  /* 纵向仍走全局 4px：只加宽横向命中区，不动纵向的既有观感。 */
+  height: var(--code-scrollbar-hit);
+}
+
+.pv-code-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  background-clip: content-box;
+  border: calc((var(--code-scrollbar-hit) - var(--code-scrollbar-visible)) / 2) solid transparent;
+  border-radius: 9999px;
+}
+
+.pv-code-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink) 28%, transparent);
+  background-clip: content-box;
+}
+
+.pv-code-scroll::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--ink) 42%, transparent);
+  background-clip: content-box;
+}
+
+/* 编辑态（CodeMirror）：.cm-scroller 才是真正的滚动容器，类挂在外层包装上。 */
+.pv-code-scroll .cm-scroller::-webkit-scrollbar {
+  height: var(--code-scrollbar-hit);
+}
+
+.pv-code-scroll .cm-scroller::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  background-clip: content-box;
+  border: calc((var(--code-scrollbar-hit) - var(--code-scrollbar-visible)) / 2) solid transparent;
+  border-radius: 9999px;
+}
+
+.pv-code-scroll .cm-scroller::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink) 28%, transparent);
+  background-clip: content-box;
+}
+
+.pv-code-scroll .cm-scroller::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--ink) 42%, transparent);
+  background-clip: content-box;
 }
 
 /* 边缘渐隐已统一改为「覆盖式渐变遮罩」，不再提供 mask-image 工具类：
@@ -1227,6 +1302,51 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
+/* ============ Composer 发送/中止按钮「翻面」（右键彩蛋）============
+   执行中有草稿时，右下角按钮为「加入等待队列」时钟；右键就地翻面成
+   中止钮、指针移开自动翻回。
+   ⚠ 核心抗闪烁设计（2026-10-02 实测踩坑）：
+   严禁使用 3D perspective(...) + rotateY(...)！Chromium 对带有 3D transform
+   函数的元素会建立独立的 3D GPU 合成层（采用双线性纹理过滤抗锯齿）；动画在
+   200ms 结束（或 React 移除 class）的一瞬间，元素退出 3D 合成层降级回 2D 直接光栅化，
+   32px 外圆边框与内部 SVG 的抗锯齿从纹理模糊瞬间跳变到像素网格直接光栅化
+   （实测 PNG 截图体积由 3.38KB 突变为 2.84KB，有 540 字节边缘像素剧变），
+   肉眼感知就是「动画结束那一刹那猛烈地闪烁/跳变一下」！
+   改为纯 2D 拟真翻币正射投影：cos(70°) ≈ 0.342，从 scaleX(0.2) scale(0.85)
+   平滑展开到 scaleX(1) scale(1)；不建立 3D 合成层，终态与 transform: none 逐像素
+   完全一致（2.19KB vs 2.19KB 零差异），并加 both 填充模式消除 200ms 时钟断崖。 */
+.composer-flip-in {
+  animation: composer-flip-in 200ms var(--ease-spring) both;
+}
+
+@keyframes composer-flip-in {
+  from {
+    opacity: 0;
+    transform: scaleX(0.2) scale(0.85);
+  }
+
+  to {
+    opacity: 1;
+    transform: scaleX(1) scale(1);
+  }
+}
+
+.composer-flip-back {
+  animation: composer-flip-back 200ms var(--ease-spring) both;
+}
+
+@keyframes composer-flip-back {
+  from {
+    opacity: 0;
+    transform: scaleX(0.2) scale(0.85);
+  }
+
+  to {
+    opacity: 1;
+    transform: scaleX(1) scale(1);
+  }
+}
+
 /* 浮层背后的点击关闭遮罩：淡入淡出；overlay-out 附 pointer-events-none
    保证收场期间点不到底下正在退出的层。 */
 .overlay-in {
@@ -1303,6 +1423,19 @@ input[type='number']::-webkit-inner-spin-button {
 .overlay-fade-out {
   animation: overlay-fade var(--motion-modal) ease-in reverse forwards;
   pointer-events: none;
+}
+
+/* ============ 全应用通用模态弹窗遮罩（双肤自适应 + 柔和毛玻璃）============
+   浅色/白色模式：10% 纯黑微遮罩 + 4px 柔和模糊，保留底色暖相光感，消除水泥灰污浊感；
+   暗色模式：45% 纯黑遮罩 + 4px 柔和模糊，压暗正文文字，突出前景卡片。 */
+.modal-backdrop {
+  background-color: rgba(0, 0, 0, 0.10);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+[data-mode='dark'] .modal-backdrop {
+  background-color: rgba(0, 0, 0, 0.45);
 }
 
 @keyframes modal-scale-in {

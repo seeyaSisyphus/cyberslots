@@ -28,11 +28,11 @@ export * from './types';
  *
  *  两条实现路线都已在册：
  *   · **文件级**（claude / codex / omp / dsh）：有 encode + materialize，fork 时就能合成产物；
- *   · **协议级**（opencode）：**只有 inject**（没有产物），fork 时只落
- *     `nativeHandoverPending` 标记 + 一份区间正确的预置回执，等适配器建好引擎会话后
- *     经 `POST /sync/replay` 注入（格式面由 `.dev/probe-opencode-synth.mjs` 探针实证；
- *     图片 file part 由 `.dev/probe-opencode-image.mjs` 探针实证 → `capability.images`
- *     为 **true**）。
+ *   · **协议级**（opencode）：**只有 inject**。v2 走
+ *     `POST /api/experimental/session/import`（交一份 `{info,messages}` 让服务端**建**会话，
+ *     会话 id 由客户端给）；注入时机与 v1 相同 —— 适配器建好会话后灌
+ *     （fork 时只落 `nativeHandoverPending` 标记 + 一份区间正确的预置回执）。
+ *     格式面由 `.dev/ocv2-probe/probe-import.mjs` 探针实证（模型能复述导入的暗号）。
  *
  *  dsh 的格式面由 `.dev/probe-dsh-synth.mjs` 探针实证，并用真实 `~/.dsh/sessions/**`
  *  的只读采样复核（slug 规则与工具事件形状），另有一道可用性闸门
@@ -43,7 +43,7 @@ export * from './types';
  *   · claude / codex —— 真实 store 样本（base64 块）；
  *   · omp —— `.dev/probe-omp-image.mjs` 六臂 PASS（blob 实体 + 三键块）；
  *   · dsh —— `.dev/_img-accept-dsh.mjs`（内容寻址附件实体 + user/message 引用块）；
- *   · opencode —— `.dev/probe-opencode-image.mjs`（file part）。
+ *   · opencode —— v2 的 `Prompt.FileAttachment`（`data` base64 + `mime` + `source`）。
  *  声明 true 的引擎在回执/分割线上报**真张数**，没能内联的那部分照实计 `imagesSkipped`。
  */
 const REGISTRY: Partial<Record<EngineId, NativeCodec>> = {

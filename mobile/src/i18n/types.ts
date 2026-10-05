@@ -56,6 +56,7 @@ export interface MobileTranslations {
   worktreeMergeCommitted: string;
   worktreeMergeCommitNoop: string;
   worktreeMergeTitleFromChat: string;
+  worktreeMergeClearTitle: string;
   worktreeMergeConflictHint: string;
   worktreeMergeAiResolve: string;
   worktreeMergeAbort: string;
@@ -101,6 +102,7 @@ export interface MobileTranslations {
   searchSenderAssistant: string;
   searchRecent: string;
   searchSearching: string;
+  searchPressEnter: string;
   filterAll: string;
   filterRunning: string;
   filterAwaiting: string;
@@ -214,6 +216,7 @@ export interface MobileTranslations {
   goalPillBlocked: string;
   goalPillUsageLimited: string;
   goalPillBudgetLimited: string;
+  goalDetailTitle: string;
   /** 轮次进度（仅 dsh）：`{n}` = 已续跑轮次（「第 N 轮」），`{m}` = 上限。 */
   goalPillRoundCurrent: string;
   goalPillRoundCap: string;
@@ -259,6 +262,7 @@ export interface MobileTranslations {
   selLineCount: string;
   slashCommands: string;
   stopTurn: string;
+  stopping: string;
   stopped: string;
   stopUnconfirmed: string;
   thinkingTitle: string;
@@ -291,8 +295,19 @@ export interface MobileTranslations {
   subagentLongBody: string;
   subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
+  workflowTask: string;
+  workflowRunning: string;
+  workflowDone: string;
+  workflowFailed: string;
+  workflowCanceled: string;
+  workflowAgents: string;
+  workflowPhases: string;
+  workflowTokens: string;
+  workflowToolUses: string;
+  workflowNoAgents: string;
+  workflowShowPrompt: string;
+  workflowShowResult: string;
   toolCalls: string;
-  copyMessage: string;
   copyAnswer: string;
   copyConclusion: string;
   answerInfo: string;
@@ -331,6 +346,7 @@ export interface MobileTranslations {
   undoSuccess: string;
   undoFailed: string;
   undoBusyToast: string;
+  undoBridgeBubbleToast: string;
   undoPreviewLoading: string;
   expand: string;
   expandInput: string;
@@ -460,6 +476,24 @@ export interface MobileTranslations {
   engineDefaultFollow: string;
   engineCatalogFailed: string;
   engineCatalogStale: string;
+  // 模型展示管理（与桌面设置页 ModelVisibility 同源；键名与桌面同名，
+  // 占位符由 test/i18nParity.test.ts 自动比对）
+  mvTitle: string;
+  mvShown: string;
+  mvHideAll: string;
+  mvShowAll: string;
+  mvHideModel: string;
+  mvShowModel: string;
+  mvEmpty: string;
+  mvEntryLabel: string;
+  mvReadOnly: string;
+  mvCurrentModelNote: string;
+  ocHideHint: string;
+  ompHideHint: string;
+  ocSearchModel: string;
+  ocNoMatch: string;
+  /** 清空搜索框（**不可**复用 `close`：同屏两个「关闭」会让读屏用户无法分辨）。 */
+  mvClearSearch: string;
   engineSystemPrompt: string;
   subagentModels: string;
   subagentScopeEngineHint: string;
@@ -625,6 +659,8 @@ export interface MobileTranslations {
   workspaceEmptyHint: string;
   workspaceFoldersTitle: string;
   workspacePrimaryFolder: string;
+  setAsDefault: string;
+  setAsDefaultFolder: string;
   workspaceFolderHint: string;
   workspaceNoFolders: string;
   workspaceAddFolder: string;
@@ -647,6 +683,12 @@ export interface MobileTranslations {
   workspaceMoreSessions: string;
   workspaceNoSessions: string;
   wsReleaseToSettings: string;
+  /** 在指定项目组/工作区中新建对话（组头右滑动作）。{name} 为组展示名。 */
+  newChatIn: string;
+  /** 工作区多目录提示：{first} 首个主目录显示名，{n} 目录总数。 */
+  newChatInWorkspaceHint: string;
+  startChat: string;
+  releaseToNewChat: string;
   workspaceRenameTitle: string;
   workspaceRenameSync: string;
   workspaceRenamed: string;
@@ -784,6 +826,13 @@ export interface MobileTranslations {
   cronRunStatusRunning: string;
   cronRunStatusDone: string;
   cronRunStatusError: string;
+  // 报错卡分层信息（与桌面 MessageItem.ErrorCard 同文案口径）
+  errSourceProvider: string;
+  errSourceEngine: string;
+  errSourceClient: string;
+  errRawShow: string;
+  errRawHide: string;
+  errRawTruncated: string;
   cronRunStatusSkipped: string;
   cronRunStatusCanceled: string;
   cronRunOpen: string;
@@ -918,6 +967,9 @@ export interface MobileTranslations {
     racePillWaiting: string;
     racePillFinished: string;
     racePillRunningShort: string;
+   raceQuoteToChat: string;
+    raceQuotedToChat: string;
+    raceArtifactView: string;
     /** 当前阶段无 AI 在跑（等你决策/审核、或故障待处理）—— 计时已停表。 */
     raceStatsPaused: string;
     racePillStopped: string;
@@ -961,7 +1013,6 @@ export interface MobileTranslations {
     raceFireEffortDefault: string;
     raceFireEffortUnsupported: string;
     raceFireModelEmpty: string;
-    raceDshBuilderOnly: string;
     agentPreset: string;
     agentPresetFollowNamed: string;
     agentPresetStandard: string;
@@ -1126,6 +1177,11 @@ export interface MobileTranslations {
   cancel: string;
   save: string;
   close: string;
+  /** 收起不答复引擎（引擎保持等待，可从流内 Waiting 行重开）—— 与桌面 `decideLater` 同义。 */
+  decideLater: string;
+  decideLaterHint: string;
+  /** 关闭并取消该提问（真发应答，引擎收到「用户取消」）—— 与桌面 `dismissQuestion` 同义。 */
+  dismissQuestion: string;
   engineSwitchDetail: string;
   imagePrev: string;
   imageNext: string;

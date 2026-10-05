@@ -1,9 +1,41 @@
 import { resolve } from 'node:path';
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import react from '@vitejs/plugin-react';
+import type { Plugin } from 'vite';
 
 // HMR_OFF=1 时冻结渲染进程热更新（配合 dev:frozen 使用）
 const hmrOff = process.env.HMR_OFF === '1';
+
+/**
+ * 外部 agent（如 dsh 引擎 fsio.writeFileAtomic）在源码目录里原子写时，会就地落一个暂存目录
+ * `.<文件名>.<pid>.<uuid>.tmpdir/`（内含 `<文件名>.tmp`）。
+ *
+ * Windows 上 chokidar 对这类「出现即消失」的目录/文件调 fs.watch 会抛 EBUSY: resource busy or
+ * locked；而 Vite dev server 没给 watcher 挂 'error' 监听 —— EventEmitter 的未处理 'error'
+ * 会直接打死整个 dev 进程（2026-09-29 实测：renderer 递归扫描到
+ * race/.ArtifactZoom.tsx.<pid>.<uuid>.tmpdir 时 `npm run dev` 整进程退出，exit code 1）。
+ *
+ * 双保险：
+ *  ① 让 watcher 从一开始就忽略这些暂存物（根治：chokidar 根本不会去 fs.watch 它们）；
+ *  ② 兜底监听 watcher 的 'error'，漏网错误只降级为「漏一次文件事件」，绝不连坐整个 dev 进程。
+ */
+const atomicStagingIgnore = ['**/*.tmpdir', '**/*.tmpdir/**', '**/*.tmp'];
+
+/** 见 atomicStagingIgnore 注释②：watcher 错误只告警不崩进程（30s 节流防刷屏）。 */
+const watcherErrorGuard: Plugin = {
+  name: 'cs:watcher-error-guard',
+  configureServer(server) {
+    let lastWarnAt = 0;
+    server.watcher.on('error', (err: NodeJS.ErrnoException) => {
+      const now = Date.now();
+      if (now - lastWarnAt < 30_000) return;
+      lastWarnAt = now;
+      server.config.logger.warn(
+        `[watcher] ignored file-watch error (dev keeps running): ${err?.code ?? ''} ${err?.message ?? String(err)}`,
+      );
+    });
+  },
+};
 
 export default defineConfig({
   main: {
@@ -43,6 +75,8 @@ export default defineConfig({
       port: 7777,
       strictPort: true,
       hmr: !hmrOff,
+      // 外部 agent 原子写的暂存物必须挡在 fs.watch 之前（见上方 atomicStagingIgnore）
+      watch: { ignored: atomicStagingIgnore },
     },
     resolve: {
       alias: {
@@ -50,7 +84,7 @@ export default defineConfig({
         '@shared': resolve('src/shared'),
       },
     },
-    plugins: [react()],
+    plugins: [react(), watcherErrorGuard],
     build: {
       rollupOptions: {
         // 多入口：index = 主窗口；popup = 内置浏览器弹出窗的自绘工具条页面

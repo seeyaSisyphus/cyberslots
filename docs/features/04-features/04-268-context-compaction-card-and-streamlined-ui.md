@@ -40,6 +40,13 @@
 1. **ClaudeAdapter**：
    - `compactPromptActive` 时，`ev.status === 'compacting'` 发射 `tool.upsert`（`status: 'in_progress'`, `toolKind: 'compact'`, `title: '正在压缩上下文…'`）；
    - 收到 `compact_boundary` / `compact_result` 时，原地更新该卡为 `status: 'completed'`；auto-compact 同样发射 `toolKind: 'compact'`；彻底移除 `text.delta` 污染；
+   - **手输 `/compact` 超窗失败收口与占用真值回灌（2026-10-01 追加，功能设计遗漏收口）**：
+     - **背景与根因**：手输 `/compact` 遇到上游 400 上下文超窗拒收时，CLI 2.1.274 在 NDJSON 中输出 `status{status: null, compact_result: 'failed', compact_error: 'Error during compaction: API Error: 400 ...'}`，随后照常收尾派发 `result{subtype: 'success'}`。原适配层未消费失败帧，导致压缩卡只能被 `finishTurn` 兜底收成 canceled（「未发生压缩」），语义错配；且报错文本中的最新实际 token 数未回灌，ContextRing 滞留旧读数制造未超窗假象；
+     - **收口改动**：
+       1. 消费 `ev.compact_result === 'failed'`，立即发射 `status: 'failed'` 终态卡（`toolKind: 'compact'`, 标题为「上下文压缩失败」），并将 `compactCardSettled = true` 闭锁兜底，彻底终结 canceled 语义错配；
+       2. 调用跨引擎纯函数 `parseContextOverflowError(ev.compact_error)` 提取输入真实占用 `overflow.used`，即时发射 `usage.update({ used: overflow.used, size: 0 })`（`size: 0` 由 SessionManager 依据会话当前模型补齐真实窗口，不改写模型 max）；
+       3. 覆写 `this.lastApiInputTokens = overflow.used`，防随后的 result 帧因携带全 0 用量而在 `handleResult` 处顶回旧读数；
+       4. `log.warn('engine.claude', ...)` 记录摘要，不派发 `turnError` 与重试；CLI 原生 synthetic assistant 错误说明流入正文。
 2. **OmpAdapter**：
    - `/compact` 回合起跑发射 `in_progress` 的 `compact` 工具卡；
    - 收尾时解析回执并原地更新为 `completed`；
@@ -88,6 +95,10 @@
    - 完成时原地平滑更新为完成卡片；
 4. **历史存量消息智能自愈**：
    - 桌面端 `MessageItem.tsx` 与移动端 `MessageBubble.tsx` 在 `case 'text':` 分支拦截命中压缩特征的纯文本消息，直接提升为 `CompactionCard` 渲染，彻底清除存量历史中的生硬大黑字。
+5. **失败 / 未压缩终态渲染（2026-09-30 追加，功能设计遗漏收口）**：
+   - **根因**：原 `CompactionCard` 的渲染分支设计时只规划了「进行中 / 已完成」两态，未规划压缩**失败**与**未发生压缩**两个终态 —— 二者会落进完成态文案，把「没压成」渲染成「已压缩上下文」（纯误导）；且这两个终态的标题往往仍是进行态文案（`正在压缩上下文…`，由加载期收敛或 `finishTurn` 兜底改写状态而**不改标题**），原 `inProgress` 判据（`status !== 'completed' && parsed 为进行态`）会把它们重新判回进行中 → 卡片**永远转圈**（2026-09-30 事故：上游 400 超窗时压缩卡停在 in_progress，用户手机端一直显示「正在压缩上下文…」，直到应用重启才被加载期收敛）。
+   - **收口改动（双端 `CompactionCard.tsx` 逐字同构）**：新增 `status === 'failed' | 'canceled'` 终态分支，渲染「上下文压缩失败」（红，`CircleAlert` + `--err`）/「未发生压缩」（灰，`FoldVertical` + `--ink-soft`）；该分支**必须排在 `inProgress` 判定之前**（否则终态被重新判成进行中，分支永不可达）；i18n 新增 `contextCompactFailed` / `contextNotCompacted` 两键（桌面 `i18n/domains/transcript.ts`、移动端 `i18n/{zh,en,types}.ts`）。
+   - **回归锚点**：双端各新增 3 例（失败态不得落到「已压缩上下文」/ 未发生压缩态 / **终态卡标题仍是进行态文案时仍按终态渲染且无 spinner**），锁死「分支顺序」这一唯一失效点。
 
 ---
 
@@ -99,7 +110,7 @@
   - `src/shared/turnFold.test.ts`（66/66 PASS，覆盖免折叠守卫）
   - `src/renderer/src/components/CompactionCard.test.tsx`（6/6 PASS，覆盖桌面端两层排版与百分比断言）
   - `mobile/src/components/CompactionCard.test.tsx`（7/7 PASS，覆盖移动端中英双语、两层排版与百分比断言）
-  - `src/main/engine/claude/ClaudeAdapter.test.ts`（100/100 PASS）
+  - `src/main/engine/claude/ClaudeAdapter.test.ts`（132/132 PASS，包含新增的 `★ status{compact_result:failed} 直接收 failed 卡并回灌真值` 回归用例）
   - `src/main/engine/omp/OmpAdapter.test.ts`（84/84 PASS）
   - `src/main/engine/codex/CodexAdapter.test.ts`（44/44 PASS）
   - `src/main/engine/kimi/KimiKapAdapter.test.ts`（37/37 PASS）

@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { app, BrowserWindow, dialog, shell } from 'electron';
 
-import type { FileContent, FsCreateKind, FsNode, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
+import type { FileContent, FsCreateKind, FsNode, FsSearchFileHits, FsSearchHit, FsSearchRequest, FsSearchResult, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
 import type { FsGuardRule } from '@shared/types';
 import { isBrowserDocumentPath } from '@shared/localLinks';
 import { L } from '../i18n';
@@ -130,6 +130,223 @@ export async function resolveWorkspaceFile(root: string, rawPath: string): Promi
   };
   await walk(rootAbs, 0);
   return suffixHit ?? baseHit;
+}
+
+/** 工作区文本搜索的封顶参数：扫描深度 / 时限 / 二进制嗅探窗口 / 命中行截窗。 */
+const SEARCH_MAX_DEPTH = 12;
+const SEARCH_DEADLINE_MS = 10_000;
+const SEARCH_SNIFF_BYTES = 8 * 1024;
+const SEARCH_HIT_TEXT_CAP = 400;
+/** 文件处理并发度（VSCode/ripgrep 并行 walker 思想）：Node 的 fs IO 走
+ *  libuv 线程池，有界并发即可吃满磁盘；目录遍历与文件池两段并行。 */
+const SEARCH_CONCURRENCY = 12;
+/** 明确的二进制扩展名（静态查表）：读盘前先跳过，再兜底 null 字节嗅探。 */
+const SEARCH_BINARY_EXT: Record<string, true> = {
+  '.png': true, '.jpg': true, '.jpeg': true, '.gif': true, '.webp': true, '.ico': true,
+  '.bmp': true, '.avif': true, '.zip': true, '.gz': true, '.rar': true, '.7z': true,
+  '.exe': true, '.dll': true, '.so': true, '.dylib': true, '.bin': true, '.woff': true,
+  '.woff2': true, '.ttf': true, '.otf': true, '.eot': true, '.mp3': true, '.mp4': true,
+  '.webm': true, '.mov': true, '.pdf': true, '.jar': true, '.class': true, '.wasm': true,
+  '.pyc': true, '.o': true, '.a': true, '.lib': true, '.db': true, '.sqlite': true, '.asar': true,
+};
+
+/** 超长命中行截窗：保住首命中前一点上下文，前后 … 表示截断。 */
+function clampHitText(line: string, idx: number): string {
+  if (line.length <= SEARCH_HIT_TEXT_CAP) return line;
+  const start = Math.max(0, idx - 80);
+  return `${start > 0 ? '…' : ''}${line.slice(start, start + SEARCH_HIT_TEXT_CAP)}…`;
+}
+
+/** 工作区文本搜索（按并行与预筛思想）：并发扫描 root
+ *  （并发目录遍历 + 有界并发文件池 + 文本级预筛 —— 整文本先一次 indexOf/test，
+ *  命中才做行分割，无命中文件完全跳过逐行分配），跳过语义与旧版一致：IGNORED
+ *  目录 / symlink-junction / 二进制 / 超大文件；文件数、每文件命中数与扫描时限
+ *  封顶，达任一上限置 truncated 供渲染层提示截断。新调用会取消上一次未完成的
+ *  扫描（last-wins，同 VSCode search 的 cancellation 语义）。 */
+let searchEpoch = 0;
+export async function searchWorkspaceText(root: string, req: FsSearchRequest = { query: '' }): Promise<FsSearchResult> {
+  if (!req.query) return { files: [], hitCount: 0, truncated: false, scanned: 0 };
+  // 正则恒无 g 标志：String.search 可重复调用、不吃 lastIndex。
+  // 先编译校验（非法正则抛错不应取消在途的旧搜索，故在递增 epoch 之前）。
+  const re = req.regex ? new RegExp(req.query, req.caseSensitive ? '' : 'i') : null;
+  const needleLower = re || req.caseSensitive ? null : req.query.toLowerCase();
+  // 锚点正则（^/$）的行级与整文本级语义在多行结构上分叉：行级 ^ = 行首、
+  // 整文本 ^ = 串首；CRLF 下行级 $ 匹配 \r 剥除后的行尾而整文本 $ 在 \n 前。
+  // 此类正则预筛会漏检 —— 保守跳过预筛、直接全行扫描（仅损失性能不失正确）。
+  const anchoredRegex = re ? /[$^]/.test(re.source) : false;
+  const findIn = (line: string): number => {
+    if (re) return line.search(re);
+    if (req.caseSensitive) return line.indexOf(req.query);
+    return line.toLowerCase().indexOf(needleLower!);
+  };
+  const epoch = ++searchEpoch;
+
+  const maxFiles = req.maxFiles ?? 50;
+  const maxHitsPerFile = req.maxHitsPerFile ?? 20;
+  const maxFileSize = req.maxFileSize ?? 1024 * 1024;
+  const deadline = Date.now() + SEARCH_DEADLINE_MS;
+  const rootAbs = resolve(root);
+  const files: FsSearchFileHits[] = [];
+  let hitCount = 0;
+  let scanned = 0;
+  let truncated = false;
+  // 收敛标志：任一封顶 / 超时 / 被更新搜索取代后置位，walk 与 worker 据此早退。
+  let done = false;
+
+  const outOfTime = (): boolean => {
+    if (Date.now() > deadline) {
+      truncated = true;
+      done = true;
+      return true;
+    }
+    return false;
+  };
+  const superseded = (): boolean => {
+    if (epoch !== searchEpoch) {
+      done = true;
+      return true;
+    }
+    return false;
+  };
+
+  /** 单文件：尺寸闸门 → 读盘 → 二进制嗅探 → 文本级预筛 → 行级定位（仅预筛命中后）。 */
+  const scanFile = async (full: string): Promise<void> => {
+    if (done) return;
+    if (files.length >= maxFiles) {
+      truncated = true;
+      done = true;
+      return;
+    }
+    if (outOfTime() || superseded()) return;
+    let size: number;
+    try {
+      size = (await stat(full)).size;
+    } catch {
+      return;
+    }
+    if (size > maxFileSize) return;
+    let buf: Buffer;
+    try {
+      buf = await readFile(full);
+    } catch {
+      return;
+    }
+    scanned++;
+    // null 字节嗅探：文本文件几乎不会在前 8KB 出现 \0。
+    if (buf.subarray(0, SEARCH_SNIFF_BYTES).includes(0)) return;
+    // buffer 级预筛（rg literal fast-path 同思想）：整文本一次 indexOf/test，
+    // 大多数文件无命中，直接跳过行分割与逐行 toLowerCase（旧版的主要开销）。
+    // 行级可命中 ⟹ 文本级必命中（匹配对子串封闭；锚点正则除外，上方已跳过）。
+    const text = buf.toString('utf8');
+    const miss = re
+      ? !anchoredRegex && !re.test(text)
+      : req.caseSensitive
+        ? !text.includes(req.query)
+        : !text.toLowerCase().includes(needleLower!);
+    if (miss) return;
+    const lines = text.split('\n');
+    const hits: FsSearchHit[] = [];
+    let fileTruncated = false;
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i]!.replace(/\r$/, '');
+      const idx = findIn(raw);
+      if (idx < 0) continue;
+      if (hits.length >= maxHitsPerFile) {
+        fileTruncated = true;
+        break;
+      }
+      hits.push({ line: i + 1, text: clampHitText(raw, idx) });
+    }
+    if (hits.length <= 0) return;
+    if (files.length >= maxFiles) {
+      truncated = true;
+      done = true;
+      return;
+    }
+    files.push({
+      path: full,
+      relPath: relative(rootAbs, full).replace(/[\\/]+/g, '/'),
+      hits,
+      ...(fileTruncated ? { truncated: true } : {}),
+    });
+    hitCount += hits.length;
+  };
+
+  // 文件队列 + 空闲唤醒 worker 池：walk 一边列举一边入队，固定数量 worker 并行
+  // 消费，列举与读盘两阶段自然交叠。单线程 JS + 同步入队/notify 无丢失唤醒：
+  // worker 睡前必已 shift 失败，其后的每个 push 都配套 notify。
+  const queue: string[] = [];
+  const idle: Array<() => void> = [];
+  let closed = false;
+  // 单唤醒：每 push 一项只叫醒一个 idle worker，惊群会让未抢到者白跑一轮
+  // 入睡/唤醒微任务；push N 项调 N 次，自然唤醒足量 worker。
+  const notify = (): void => {
+    idle.shift()?.();
+  };
+  // 收尾需全员退出，单独全量唤醒。
+  const notifyAll = (): void => {
+    while (idle.length > 0) idle.shift()!();
+  };
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const full = queue.shift();
+      if (full === undefined) {
+        if (closed) return;
+        await new Promise<void>((r) => idle.push(r));
+        continue;
+      }
+      await scanFile(full);
+    }
+  };
+  const workers: Array<Promise<void>> = [];
+  for (let i = 0; i < SEARCH_CONCURRENCY; i++) {
+    const w = worker();
+    // 提前挂接 rejection，防 walk 进行期间 worker reject 走 unhandled 告警；
+    // Promise.all(workers) 用原始 promise，异常照常上抛（与旧版传播语义一致）。
+    w.catch(() => undefined);
+    workers.push(w);
+  }
+
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (done || depth > SEARCH_MAX_DEPTH) return;
+    if (files.length >= maxFiles) {
+      truncated = true;
+      done = true;
+      return;
+    }
+    if (outOfTime() || superseded()) return;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return; // 权限/坏链 — 跳过该子树（同 resolveWorkspaceFile）
+    }
+    const subdirs: string[] = [];
+    for (const e of entries) {
+      if (IGNORED.has(e.name)) continue;
+      // symlink/junction 一律不穿透：防环、防扫出工作区外。
+      if (e.isSymbolicLink()) continue;
+      const full = join(dir, e.name);
+      if (e.isDirectory()) {
+        subdirs.push(full);
+        continue;
+      }
+      if (!e.isFile()) continue;
+      if (SEARCH_BINARY_EXT[extname(e.name).toLowerCase()]) continue;
+      queue.push(full);
+      notify();
+    }
+    await Promise.all(subdirs.map((d) => walk(d, depth + 1)));
+  };
+  try {
+    await walk(rootAbs, 0);
+  } finally {
+    closed = true;
+    notifyAll();
+    await Promise.all(workers);
+  }
+  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return { files, hitCount, truncated, scanned };
 }
 
 export async function readFilePreview(path: string, full = false): Promise<FileContent> {

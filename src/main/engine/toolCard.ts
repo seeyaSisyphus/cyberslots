@@ -21,6 +21,7 @@
  *   · 「同一 part 反复到达算不算新帧」的传输层语义。
  */
 
+import { randomUUID } from 'node:crypto';
 import type { EngineEvent, ToolCallContent, ToolCallStatus } from '@shared/types';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { filterLocations } from '@shared/virtualPath';
@@ -28,6 +29,25 @@ import { fillEditCounts } from './editCounts';
 
 /** `tool.upsert` 事件类型（`EngineEvent` 联合的成员）。 */
 export type ToolUpsertEvent = Extract<EngineEvent, { type: 'tool.upsert' }>;
+
+/**
+ * 合成工具卡 id —— **跨适配器代、跨进程全局唯一**，绝不用适配器局部计数器或墙钟合成。
+ *
+ * 事故（2026-10-02 用户实测，会话「DSH标准模式对接可行性评估」）：claude/omp 的压缩卡
+ * 用 `compact-<适配器局部 turnId>` 合成 id，而适配器代是**每次唤醒重建**的（空闲收口/
+ * 崩溃热重启），局部 turnId 从 1 重计；`SessionManager.withSessionTurnId` 只映射
+ * turnId 字段、不映射 toolCallId。消息折叠（`@shared/messageFold` 的 tool.upsert 分支）
+ * **只按 toolCallId 认卡**（不比对 turnId，跨回合配对是刻意契约），于是新压缩帧被并进
+ * 几天前的旧卡：手机端点压缩后正文没有新卡、旧卡被就地改写、用量环却已刷新 —— 用户
+ * 看到的「压缩没提示，再进来才发现确实压了」。
+ *
+ * 判据：凡「同一逻辑卡需多帧配对（in_progress → 终态）」或「跨回合/跨代复用同一 id 空间」
+ * 的合成 id，一律经本函数取号，调用方把返回值存进适配器字段供配对帧复用。
+ * 引擎原生 id（tool_use_id / callId / item.id）不在此列，照常原样透传。
+ */
+export function syntheticCardId(prefix: string): string {
+  return `${prefix}-${randomUUID()}`;
+}
 
 /**
  * 引擎内部**虚拟命名空间**的路径判据（`agent://` `pr://` `local://` `xd://` `conflict://` …）。

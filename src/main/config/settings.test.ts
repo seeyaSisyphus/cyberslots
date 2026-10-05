@@ -192,8 +192,40 @@ describe('kimiSubagentModel 消毒', () => {
     expect(storeWith({ kimiSubagentModel: { model: 'inherit', force: false } }).get().kimiSubagentModel).toEqual({ model: 'inherit', force: false });
   });
   it('非法模型/结构丢弃', () => {
-    expect(storeWith({ kimiSubagentModel: { model: 'bad model', force: true } }).get().kimiSubagentModel).toBeUndefined();
+    // 注意：`'bad model'`（含空格）**不再是非法值** —— kimi 的值是用户自定义别名，
+    // 空格合法（真别名 `GLM 5.3` / `Kimi K3`）。旧用例曾断言它被拒，那正是本事故的
+    // 错误契约本身，故改判为「收」，非法判据换成控制字符（见下方专测）。
+    expect(storeWith({ kimiSubagentModel: { model: 'bad\nmodel', force: true } }).get().kimiSubagentModel).toBeUndefined();
     expect(storeWith({ kimiSubagentModel: 'k3' }).get().kimiSubagentModel).toBeUndefined();
+  });
+
+  /** 2026-10-04「手机端设置 kimi 子代理模型显示设置失败」根治回归。
+   *
+   *  kimi 的值是 config.toml 的 `[models.<alias>]` **用户别名**，实测含空格与斜杠。
+   *  这里曾手写第二份正则（只收 `[A-Za-z0-9._:-]`），与 UI 候选项（引擎目录原样铺出）
+   *  口径分叉：手机端点 `wb/deepseek-flash` → RPC `settings.update` → 本函数判非法
+   *  → 返回 null → `-32602 invalid_params` → 用户看到「设置保存失败」。
+   *
+   *  下面这些别名是**用户机器上真实存在**的，必须收；控制字符仍必须拒。 */
+  it('真别名（含空格/斜杠/冒号分段）必须收 —— 与 UI 候选项同源，不得再有第二份正则', () => {
+    for (const model of ['k3', 'k3-256k', 'm3', 'wb/deepseek-flash', 'wb/g:deepseek-flash', 'GLM 5.3', 'Kimi K3']) {
+      const store = storeWith({ kimiSubagentModel: { model, force: false } });
+      expect(store.get().kimiSubagentModel, `alias ${JSON.stringify(model)} must survive sanitize`).toEqual({ model, force: false });
+    }
+  });
+
+  it('写入通道（set）同样放行真别名 —— 手机 RPC 走的就是这条', () => {
+    const store = storeWith(undefined);
+    expect(store.set({ kimiSubagentModel: { model: 'wb/deepseek-flash', force: true } }).kimiSubagentModel)
+      .toEqual({ model: 'wb/deepseek-flash', force: true });
+    expect(store.set({ kimiSubagentModel: { model: 'GLM 5.3', force: false } }).kimiSubagentModel)
+      .toEqual({ model: 'GLM 5.3', force: false });
+  });
+
+  it('控制字符（换行/制表/NUL）仍被拒 —— 真别名放行不等于不设防', () => {
+    for (const model of ['bad\nmodel', 'bad\tmodel', 'x\u0000y']) {
+      expect(storeWith({ kimiSubagentModel: { model, force: true } }).get().kimiSubagentModel).toBeUndefined();
+    }
   });
 });
 

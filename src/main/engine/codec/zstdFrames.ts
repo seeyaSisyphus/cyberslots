@@ -11,10 +11,13 @@
  *   · **`none`**：两者都没有 —— 既产不出也校验不了帧 → 闸门不放行（`dshCodec` 的
  *     `available()` 据此回落文本种子，**不静默**）。
  *
- * ⚠ **今日生产运行时的实测事实（别把它读成原生）**：Electron 33 自带 Node 20.18，
- * **没有**内置 zstd → 打包后的主进程实际走的是 **wasm 兜底**（与改造前同一条路，只是
- * 装载不再无条件发生在模块导入期）。原生档是为将来 Electron 升级（Node ≥ 22.15/24）
- * 预留的：届时自动切到原生，且**一行都不再 require 第三方**。
+ * ⚠ **今日生产运行时的实测事实（2026-10-02 Electron 44 升级后已翻面）**：
+ *   · Electron 33（Node 20.18）**没有**内置 zstd → 打包后主进程走 **wasm 兜底**；
+ *   · Electron 44（Node 24.21）**有**内置 zstd → 生产**实际走原生档**，一行都不再
+ *     require 第三方。已在真机 Electron 44 运行时实测 `zstdBackend() === 'native'`
+ *     （note = 「原生 node:zlib（Node 24.21.0 内置 …，零第三方装载）」），
+ *     `CYBERSLOTS_ZSTD_BACKEND=wasm` 强制档亦实测往返一致（两条路都验过）。
+ *     即：原生档从「预留」变成了「现役」，wasm 降为纯兜底。
  *
  * 探测**绝不加载 wasm**：原生可用时连 `createRequire` 都不建（`require.resolve` 只判
  * 可解析性、不执行模块；而它在原生档下根本不会被调到）。这条性质由
@@ -33,8 +36,9 @@ export type ZstdBackend = 'native' | 'wasm' | 'none';
 export const ZSTD_BACKEND_ENV = 'CYBERSLOTS_ZSTD_BACKEND';
 
 /**
- * `node:zlib` 的 zstd 面（本仓 @types/node 是 20.x，尚无这两个方法 → 就地声明，
- * 与第三方模块同一做法：不撑全局类型，取用时逐个查 `typeof`）。
+ * `node:zlib` 的 zstd 面。@types/node 升级到 24 后**已自带**这两个方法的类型
+ * （zlib.d.ts: zstdCompressSync/zstdDecompressSync → NonSharedBuffer），故这里不再
+ * 需要手写声明；保留一个最小结构类型只是为了在 `typeof` 收窄处有个具名类型可读。
  */
 interface NodeZstdHost {
   zstdCompressSync(data: Uint8Array): Uint8Array;
@@ -43,8 +47,10 @@ interface NodeZstdHost {
 
 /**
  * 运行时可视图。**必须**走命名空间（或 default）导入再取属性，**不能**写成
- * `import { zstdCompressSync } from 'node:zlib'`：Node 20 上没有这个导出，具名导入
- * 会在 **import 阶段**就抛 SyntaxError（模块都加载不了，谈不上回落）。
+ * `import { zstdCompressSync } from 'node:zlib'`：本模块的探测语义是「运行时有什么
+ * 用什么」，具名导入把可用性判定提前到 import 阶段——在缺该导出的运行时上会直接
+ * 抛 SyntaxError（模块都加载不了，谈不上回落 wasm）。这条约束与 @types/node 版本
+ * 无关（类型有了不代表运行时有），故保留。
  */
 const nativeZstd = zlib as unknown as Partial<NodeZstdHost>;
 

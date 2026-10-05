@@ -207,4 +207,53 @@ describe('Lightbox 画廊切换', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('渲染右上角 1:1 正圆同心关闭按钮，点击触发 onClose', () => {
+    const onClose = vi.fn();
+    const host = renderLightbox(
+      <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={onClose} />,
+    );
+    const closeBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate('close')}"]`);
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn!.className).toContain('rounded-full');
+    expect(closeBtn!.className).toContain('h-8');
+    expect(closeBtn!.className).toContain('w-8');
+    expect(closeBtn!.className).toContain('top-2');
+    expect(closeBtn!.className).toContain('right-2');
+
+    act(() => closeBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('渲染底部轻量悬浮 HUD 胶囊与操作提示按钮', () => {
+    const host = renderLightbox(
+      <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={() => {}} />,
+    );
+    const hud = host.querySelector<HTMLDivElement>('[data-testid="lightbox-hud"]');
+    expect(hud).not.toBeNull();
+    expect(hud!.className).toContain('bottom-3');
+    expect(host.textContent).toContain('100%');
+    expect(host.textContent).toContain(translate('reset'));
+    const hintBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate('lightboxHint')}"]`);
+    expect(hintBtn).not.toBeNull();
+  });
+
+  it('拖拽平移时底部 HUD 智能淡出避让画面，松手后恢复显示', () => {
+    const host = renderLightbox(
+      <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={() => {}} />,
+    );
+    const viewport = host.querySelector<HTMLDivElement>('.cursor-grab')!;
+    const hud = host.querySelector<HTMLDivElement>('[data-testid="lightbox-hud"]')!;
+    expect(hud.className).toContain('opacity-100');
+
+    act(() => {
+      viewport.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 50 }));
+    });
+    expect(hud.className).toContain('opacity-0');
+
+    act(() => {
+      viewport.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 70, clientY: 70 }));
+    });
+    expect(hud.className).toContain('opacity-100');
+  });
 });

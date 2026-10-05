@@ -23,6 +23,10 @@ import {
   selectionLineCount,
   selectionRangeLabel,
   serializeAnnotationSelection,
+  serializeSelections,
+  stripSelectionEnvelope,
+  isRaceArtifactSelection,
+  formatRaceArtifactSnippet,
   type SelectionChipLabelT,
 } from './selectionChips';
 
@@ -227,5 +231,96 @@ describe('buildRecordingSelectionText（模型口径）', () => {
     // 折叠只省中间步，编号必须仍与 `## N` 对齐（首尾都在）
     expect(refs.startsWith('Refs: 1→')).toBe(true);
     expect(refs.includes('24→')).toBe(true);
+  });
+});
+
+/* --------------------------------------------------- 信封序列化与剥离（逆运算） */
+
+describe('serializeSelections 与 stripSelectionEnvelope', () => {
+  const codeSel2: CodeSelection = {
+    id: 's9', path: 'D:/p/a.ts', fileName: 'a.ts', ext: 'ts', startLine: 3, endLine: 4, text: 'const a = 1;\nconst b = 2;',
+  };
+
+  it('信封含出处与快照；无选区返回空串', () => {
+    const out = serializeSelections([codeSel2]);
+    expect(out).toContain('<selection path="D:/p/a.ts" lines="3-4">');
+    expect(out).toContain('```ts');
+    expect(out).toContain('const a = 1;');
+    expect(out.endsWith('\n\n')).toBe(true);
+    expect(serializeSelections([])).toBe('');
+    expect(serializeSelections(undefined)).toBe('');
+  });
+
+  it('剥离：命中开头信封即剥净，只留提问', () => {
+    const envelope = serializeSelections([codeSel2]);
+    expect(stripSelectionEnvelope(envelope + '这里有必要初始化url吗', [codeSel2])).toBe('这里有必要初始化url吗');
+  });
+
+  it('剥离是幂等的', () => {
+    const envelope = serializeSelections([codeSel2]);
+    const once = stripSelectionEnvelope(envelope + '提问', [codeSel2]);
+    expect(stripSelectionEnvelope(once, [codeSel2])).toBe('提问');
+  });
+
+  it('判据零启发式：开头不像信封 / 快照不匹配 / 无选区登记 → 原样返回', () => {
+    const envelope = serializeSelections([codeSel2]);
+    // 正文里复述信封文字（不是开头）
+    expect(stripSelectionEnvelope(`我说过「${envelope}」`, [codeSel2])).toBe(`我说过「${envelope}」`);
+    // 开头像信封但快照与登记不符（用户真话恰好以该句开头）
+    expect(stripSelectionEnvelope(envelope + 'x', [{ ...codeSel2, text: '改过了' }])).toBe(envelope + 'x');
+    // 无选区登记（无从判断）
+    expect(stripSelectionEnvelope(envelope + 'x', undefined)).toBe(envelope + 'x');
+    expect(stripSelectionEnvelope(envelope + 'x', [])).toBe(envelope + 'x');
+    // 无信封的正常提问
+    expect(stripSelectionEnvelope('普通提问', [codeSel2])).toBe('普通提问');
+  });
+
+  it('三类选区各自成篇：终端/批注信封同样可剥', () => {
+    const term: TerminalSelection = { id: 's2', termId: 't1', cwd: 'D:/p', fileName: 'p', text: 'l1\nl2\n' };
+    const ann: AnnotationSelection = { id: 's3', kind: 'annotation', instruction: '改这个按钮', url: 'https://a.b/c', selector: '#btn' };
+    for (const sel of [term, ann] as ChatSelection[]) {
+      const envelope = serializeSelections([sel]);
+      expect(stripSelectionEnvelope(envelope + '正文', [sel])).toBe('正文');
+    }
+  });
+});
+describe('RaceArtifactSelection 赛马产物魔法贴', () => {
+  const raceSel = {
+    id: 'race-sel-1',
+    kind: 'race_artifact' as const,
+    raceId: 'race-100',
+    artifactKind: 'planA' as const,
+    title: '选手 A 规划方案',
+    roleLabel: 'DeepSeek V3',
+    text: '# 方案说明\n\n使用两阶段提交保证事务。',
+  };
+
+  it('判别函数 isRaceArtifactSelection', () => {
+    expect(isRaceArtifactSelection(raceSel)).toBe(true);
+    expect(isRaceArtifactSelection({ id: '1', kind: 'annotation', instruction: 'x', url: 'u' })).toBe(false);
+  });
+
+  it('构建胶囊标记与视图', () => {
+    const marker = selectionChipMarker(raceSel, zhT);
+    expect(marker.id).toBe('race-sel-1');
+    expect(marker.kind).toBe('race_artifact');
+    expect(marker.name).toBe('选手 A 规划方案');
+    expect(marker.rangeLabel).toBe(' (DeepSeek V3)');
+    expect(marker.path).toBe('race:race-100:planA');
+    expect(marker.marker).toBe('选手 A 规划方案 (DeepSeek V3)(race:race-100:planA)');
+  });
+
+  it('序列化信封为 <race-artifact>', () => {
+    const serialized = serializeSelections([raceSel]);
+    expect(serialized).toContain('用户引用了以下赛马环节产物快照（来自赛马任务）：');
+    expect(serialized).toContain('<race-artifact raceId="race-100" kind="planA" title="选手 A 规划方案">');
+    expect(serialized).toContain('```markdown');
+    expect(serialized).toContain('使用两阶段提交保证事务。');
+  });
+
+  it('格式化引用片段 formatRaceArtifactSnippet', () => {
+    const snippet = formatRaceArtifactSnippet('选手 A 方案', '# 方案正文');
+    expect(snippet).toContain('> 🏇 **选手 A 方案**');
+    expect(snippet).toContain('```markdown\n# 方案正文\n```');
   });
 });

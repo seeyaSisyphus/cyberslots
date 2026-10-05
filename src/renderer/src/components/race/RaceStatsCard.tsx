@@ -34,8 +34,10 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const hasRacerC = Boolean(race.roles?.racerC);
-  const isLive = race.stage !== 'done' && !race.interrupted;
-  const now = useNow(isLive);
+  // 走针只在「本阶段有 AI 在跑」时启动：stageAt 由主进程按角色回合运行窗
+  // 维护（等用户决策/批注/审核期间为空 → 停表，与 stats 用时同口径）。
+  const ticking = race.stage !== 'done' && !race.interrupted && race.stageAt != null;
+  const now = useNow(ticking);
   const stats = race.stats;
   if (!stats) return null;
   const rows = RACE_WORK_STAGES.flatMap((stage) => {
@@ -90,8 +92,16 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
               <td className="py-1 text-right">
                 {stage === liveStage ? (
                   <span className="flex items-center justify-end gap-1 font-mono text-[10.5px] tabular-nums text-accent whitespace-nowrap">
-                    {isLive && <BrandSpinner size={10} />}
-                    <span>{liveElapsed > 0 ? fmtDurationPadded(s.durationMs + liveElapsed) : t('raceLaneRunning')}</span>
+                    {ticking && <BrandSpinner size={10} />}
+                    {/* 无 AI 在跑（等人工/故障待处理）时显示「已暂停」而不是
+                        「进行中」—— 停表却报运行中会让人以为 AI 还在干活。 */}
+                    <span>
+                      {liveElapsed > 0
+                        ? fmtDurationPadded(s.durationMs + liveElapsed)
+                        : ticking
+                          ? t('raceLaneRunning')
+                          : t('raceStatsPaused')}
+                    </span>
                   </span>
                 ) : (
                   fmtDurationPadded(s.durationMs)

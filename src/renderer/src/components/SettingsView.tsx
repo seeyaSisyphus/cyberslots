@@ -14,11 +14,13 @@ import { Tip } from './Tip';
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
+import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
 import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
-import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, translate, useT, type MsgKey } from '../i18n';
+import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, translate, useLang, useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
@@ -47,6 +49,7 @@ import { VoiceSection } from './SettingsVoice';
 import FadeScroll from './FadeScroll';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
+import { EngineCliVersionSection } from './EngineCliVersionSection';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
@@ -137,7 +140,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'pricingInvalid', 'pricingTimezoneBeijing', 'pricingTimezoneUtc',
   ],
   about: ['settingsAbout', 'aboutText', 'onboardingReplay'],
-  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag'],
+  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliStateOutdated', 'cliSectionHint'],
   tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',
@@ -855,6 +858,13 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
             <span className="flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-[11px] text-warn">
               <CircleAlert size={12} className="shrink-0" />
               {t('settingsContextMenuMismatch')}
+            </span>
+          )}
+          {/* 查询失败 ≠ 未启用：开关展示的是偏好回退值，必须提示「状态未知」。 */}
+          {contextMenu?.queryFailed && (
+            <span className="flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-[11px] text-warn">
+              <CircleAlert size={12} className="shrink-0" />
+              {t('settingsContextMenuQueryFailed')}
             </span>
           )}
         </div>
@@ -3112,6 +3122,9 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('enginesOverviewHint')}</p>
       </Section>
+      {/* 引擎 CLI 版本与升级 — 紧接「支持的引擎」（同为「我有哪些引擎、什么状态」的语义），
+          排在拖拽排序之前：版本落后是比排序更该先被看见的事。 */}
+      <EngineCliVersionSection />
       <Section title={t('engineOrder')}>
         <div className="w-full max-w-md space-y-1" onDragOver={(e) => e.preventDefault()}>
           {order.map((id, i) => {
@@ -3263,6 +3276,7 @@ export function sysPromptHintKey(engine: EngineId): MsgKey {
 
 function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | null {
   const t = useT();
+  const lang = useLang();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const { modelOptions, effortOptions, dshCatalog } = useRoleCatalogs(true);
@@ -3341,9 +3355,16 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             <div className="min-w-0 flex-1">
               <Segmented
                 value={def.agentPreset ?? dshDefaultPreset?.id ?? ''}
-                options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: p.label ?? p.id }))}
+                options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
                 onChange={(id) => patch({ agentPreset: id })}
               />
+              {/* 选中项的一句话描述：dsh 内置四档在 roster 里没有 name/description，
+                  不显示这行用户就只看到「ptc / cordis」两个词。 */}
+              {(() => {
+                const sel = (dshCatalog?.presets ?? []).find((p) => p.id === (def.agentPreset ?? dshDefaultPreset?.id ?? ''));
+                const desc = sel ? dshPresetDisplay(sel, lang).description : undefined;
+                return desc ? <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{desc}</p> : null;
+              })()}
               <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{t('agentPresetLocked')}</p>
             </div>
           </div>
@@ -4459,7 +4480,7 @@ function OpencodeModelVisibility({ catalog }: { catalog: OpencodeCatalog }): JSX
       rows={rows}
       hiddenList={hiddenList}
       hint={t('ocHideHint')}
-      onPersist={(next) => void saveSettings({ opencodeHiddenModels: next })}
+      onPersist={(delta) => void saveSettings({ opencodeHiddenModelsDelta: delta })}
     />
   );
 }
@@ -4486,15 +4507,21 @@ function OmpModelVisibility({ catalog }: { catalog: OmpCatalog }): JSX.Element {
       rows={rows}
       hiddenList={hiddenList}
       hint={t('ompHideHint')}
-      onPersist={(next) => void saveSettings({ ompHiddenModels: next })}
+      onPersist={(delta) => void saveSettings({ ompHiddenModelsDelta: delta })}
     />
   );
 }
 
 /** 模型展示管理 — provider 可折叠分组，每行一个眼睛开关（隐藏行半透明
  *  保留在列表里可随时恢复），搭配 provider 级批量隐藏/显示与搜索过滤。
- *  黑名单经 onPersist 即时写回 settings（即时保存，不依赖底部保存按钮）。 */
-function ModelVisibility({
+ *  黑名单经 onPersist 即时写回 settings（即时保存，不依赖底部保存按钮）。
+ *
+ *  `onPersist` 收的是**增量**（`{add,remove}`）而非整表：见 `persist()` 的注释
+ *  —— 整表写入会替用户没看过的 slug 做断言，并把本地残缺目录的派生清理夹带出去。
+ *
+ *  导出以便单测直接钉住写入语义（`SettingsView.modelVisibility.test.tsx`）：
+ *  该性质（不夹带派生元素）是**静默丢数据**级的，必须在组件层可测。 */
+export function ModelVisibility({
   rows,
   hiddenList,
   hint,
@@ -4503,7 +4530,7 @@ function ModelVisibility({
   rows: VisibilityRow[];
   hiddenList: string[] | undefined;
   hint: string;
-  onPersist: (next: string[]) => void;
+  onPersist: (delta: HiddenModelsDelta) => void;
 }): JSX.Element {
   const t = useT();
   const [query, setQuery] = useState('');
@@ -4534,24 +4561,25 @@ function ModelVisibility({
     return out;
   }, [matched]);
 
-  const persist = (next: Set<string>): void => {
-    // 只保留当前目录仍存在的 slug — provider 断开后的残留项顺手清理。
-    const alive = new Set(rows.map((m) => m.slug));
-    onPersist([...next].filter((s) => alive.has(s)));
+  const persist = (delta: HiddenModelsDelta): void => {
+    // **只提交本次真正改动的那几个 slug**（增量），不再整表写回。
+    //
+    // 原先这里还带一步「只保留当前目录仍存在的 slug」的清理，然后整表下发 —— 那是一个
+    // 静默丢数据的通道：`rows` 来自本地目录，而本地目录**可以是残缺的**
+    //（`loadOpencodeCatalog` 把加载失败也缓存成 `{models: []}`），一旦目录缺项，用户
+    // 随手 toggle 另一个模型就会把对端隐藏的模型从全局数组里 GC 掉，且两端都一致地
+    // 显示错误结果（主进程权威），任何「比对两端快照」的验收都发现不了。
+    // 增量写不碰没被点过的 slug，这条通道从根上不存在。
+    onPersist(delta);
   };
   const toggleOne = (slug: string): void => {
-    const next = new Set(hidden);
-    if (next.has(slug)) next.delete(slug);
-    else next.add(slug);
-    persist(next);
+    persist(hiddenModelsDeltaForToggle(slug, hidden.has(slug)));
   };
   const setProvider = (models: VisibilityRow[], hide: boolean): void => {
-    const next = new Set(hidden);
-    for (const m of models) {
-      if (hide) next.add(m.slug);
-      else next.delete(m.slug);
-    }
-    persist(next);
+    // 批量也只报「本组这一批」：整组 hide = add 该组全部；整组 show = remove 该组全部。
+    const slugs = models.map((m) => m.slug);
+    if (!slugs.length) return;
+    persist(hide ? { add: slugs } : { remove: slugs });
   };
   const toggleExpand = (providerID: string): void => {
     const next = new Set(expanded);
@@ -4956,6 +4984,7 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+`'], key: 'shortcutToggleSidebar' },
       { keys: ['Ctrl+,'], key: 'shortcutOpenSettings' },
       { keys: ['Ctrl+F'], key: 'shortcutSearch' },
+      { keys: ['Ctrl+Shift+F'], key: 'shortcutWorkspaceSearch' },
       { keys: ['Ctrl+S'], key: 'shortcutSaveFile' },
       { keys: ['Ctrl+A'], key: 'shortcutSelectAllFile' },
       { keys: ['Alt+↑', 'Alt+↓'], key: 'shortcutCycleSession' },

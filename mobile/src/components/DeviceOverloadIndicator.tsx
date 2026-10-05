@@ -32,14 +32,14 @@ export function DeviceOverloadIndicator({ compact }: { compact?: boolean }): JSX
       <button
         data-testid="device-overload-indicator"
         onClick={handleClick}
-        className={`flex items-center gap-1 font-mono font-medium text-warn tabular-nums transition-all active:scale-95 ${
+        className={`flex items-center gap-1 font-mono font-medium tabular-nums transition-all active:scale-95 ${
           compact
             ? 'text-[9.5px] leading-none'
             : 'text-[10px] leading-none'
         }`}
       >
-        <span>⚡</span>
-        <span>{cpuVal}%/{memVal}%</span>
+        <span className="text-warn">⚡</span>
+        <span className="text-ink-soft">{cpuVal}%/{memVal}%</span>
       </button>
       <DeviceOverloadSheet
         open={sheetOpen}

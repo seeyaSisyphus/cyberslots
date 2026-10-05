@@ -25,6 +25,7 @@ import type {
 } from './types';
 import { PLAN_MODE_SUPPORT } from './types';
 import { pendingQuestionInsertIndex } from './messageOrder';
+import { buildErrorDetail } from './errorDetail';
 
 /** 折叠上下文：回合/会话级快照，由调用方（主进程 messageStore）按事件时刻构建。 */
 export interface FoldCtx {
@@ -52,11 +53,22 @@ export interface FoldCtx {
 
 /** 逐引擎**显式表态**：该引擎的计划是否只能靠正文流提升才有卡片。
  *  显式全量表而非排除式黑名单：黑名单的缺省分支是 `true`，新引擎接入时会**静默**
- *  获得「正文流提升成计划卡」的行为（把普通回复误判成计划卡）。 */
+ *  获得「正文流提升成计划卡」的行为（把普通回复误判成计划卡）。
+ *
+ *  **本表必须与 `engineCapabilities` 的 `planStream` 面同口径**（2026-10-01 收口）：
+ *  `planStream` 声明 unsupported 的引擎，其降级说明就是「计划以普通正文流产出
+ *  （planStreamsAsText 兜底口径）」—— 即那张卡**只能**由本表的正文提升产出。
+ *  故二者必须同时为「unsupported + true」，否则计划模式在界面上**两头都落空**
+ *  （无专属通道、也无正文兜底），用户拿得到方案文本却永远看不到计划卡。
+ *
+ *  opencode 曾误记为 `false`（沿 v1 印象「有专属计划通道」），而 v2 已移除待办面
+ *  （`todowrite` 进 REMOVED_TOOLS、会话级待办端点消失、无 `todo.updated` 事件族）
+ *  → 适配器既不发 `plan.update` 也不发 `plan.document`，专属通道不存在。
+ */
 const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   kimi: false,
   claude: false,
-  opencode: false,
+  opencode: true,
   omp: false,
   codex: false,
   // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
@@ -65,8 +77,10 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
 };
 
 /** 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
- *  逐引擎核查过上游：kimi / claude / opencode / omp / codex 的计划模式都有专属
- *  计划通道，正文流只是普通回复 —— 提升会把回复摘要误判成计划卡。 */
+ *  逐引擎核查过上游：kimi / claude / omp / codex 的计划模式有专属事件通道
+ *  （`plan.update` / `plan.document`），正文流只是普通回复 —— 提升会把回复摘要
+ *  误判成计划卡。**opencode 不在此列**：v2 移除了待办面，它没有专属通道，
+ *  计划只能经正文提升成卡（见 `PLAN_STREAMS_AS_TEXT` 的收口说明）。 */
 export function planStreamsAsText(engine: EngineId | undefined): boolean {
   // 未知引擎（类型外的脏值）保守取 true —— 与旧实现的缺省同口径。
   return engine ? (PLAN_STREAMS_AS_TEXT[engine] ?? true) : true;
@@ -256,20 +270,44 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       return messages;
     }
 
-    case 'user.echo':
-      return [
-        ...messages,
-        {
-          kind: 'user',
-          id: event.messageId ?? uuid(),
-          turnId: event.turnId,
-          text: event.text,
-          attachments: event.attachments,
-          // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注。
-          sentAsGoal: event.sentAsGoal || undefined,
-          createdAt: now,
-        },
-      ];
+    case 'user.echo': {
+      const echoId = event.messageId ?? uuid();
+      // **同 id 幂等**（与 messageStore.append 的按 id 幂等对称）：
+      // `announceUser`（远程直发 / cron / 赛马，携带 messageId）与 prompt 通道的
+      // `appendUserMessageFromPrompt` 会以**同一 id** 双通道到达，这是合法形态。
+      // 旧实现无条件追加 → 库里真落两条同 id（视图侧被 tolerant put 按 id 原位
+      // 替换而看不出，掩盖症状），快照写盘后下次水合即显形为「同一提问两个气泡」，
+      // 且回退按 id 只截断到第一条、第二条永远清不掉。
+      // 原位替换语义：后到者以最新文本/附件为准（回显通常先到、落库后到，
+      // 两者内容一致；若不一致，后到者即用户可见的权威版本）。
+      const existingIdx = messages.findIndex((m) => m.id === echoId);
+      const echo: UnifiedMessage = {
+        kind: 'user',
+        id: echoId,
+        turnId: event.turnId,
+        text: event.text,
+        attachments: event.attachments,
+        // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注。
+        sentAsGoal: event.sentAsGoal || undefined,
+        createdAt: now,
+      };
+      if (existingIdx >= 0) {
+        const prev = messages[existingIdx]!;
+        // 已是同一条（内容一致）→ 原样返回，避免无意义 ops（幂等零开销）。
+        if (
+          prev.kind === 'user' &&
+          prev.turnId === echo.turnId &&
+          prev.text === echo.text &&
+          prev.sentAsGoal === echo.sentAsGoal
+        ) {
+          return messages;
+        }
+        const next = messages.slice();
+        next[existingIdx] = echo;
+        return next;
+      }
+      return [...messages, echo];
+    }
 
     case 'text.delta':
     case 'thinking.delta': {
@@ -330,8 +368,9 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       }
       // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。仅对「像文档」
       // 的文本生效：模型偶尔把工具调用 JSON 当正文吐（e2e 实测），那类内容不该
-      // 包成计划卡。引擎限定（planStreamsAsText）：kimi/claude/opencode/omp/codex
-      // 的计划走专属通道，正文流只是普通回复，提升会把回复摘要误判成计划卡。
+      // 包成计划卡。引擎限定（planStreamsAsText）：kimi/claude/omp/codex 的计划走
+      // 专属事件通道，正文流只是普通回复，提升会把回复摘要误判成计划卡；opencode
+      // 无专属通道（v2 移除待办面），**正是靠这条兜底**才有计划卡。
       if (kind === 'text' && ctx?.planMode && planStreamsAsText(ctx.engine)) {
         const tail = out[out.length - 1];
         if (tail && tail.kind === 'text' && !tail.planDoc && looksLikePlanDoc(tail.text)) {
@@ -537,7 +576,29 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       });
 
     case 'turn.ended': {
-      const closed = messages.map((m) => {
+      // **计划卡兜底提升的第二个（也是真正生效的）时点 —— 段收尾**（2026-10-01 修）。
+      //
+      // 为什么必须在这里：段起点的提升判据（见下方 `text.delta` 分支）只能看到该段的
+      // **首个 delta**（几个字符），`looksLikePlanDoc` 对它永远为假 —— 除非整篇文档在
+      // 单个 delta 里到齐。真机实测（opencode 计划模式，40 条 text.delta 流式产出
+      // 2019 字方案）：段起点判据一次都没命中 → 计划卡恒不出现，而能力表写的降级
+      // 口径正是「计划以普通正文卡呈现（planStreamsAsText 兜底口径）」。
+      // 段收尾时文本已完整，判据才成立。同回合仍只保留最新一张（collapsePlanDocsPerTurn）。
+      const promoted = ((): UnifiedMessage[] => {
+        if (!(ctx?.planMode && planStreamsAsText(ctx.engine))) return messages;
+        // 取本回合最后一段已收尾的正文（未被提升过的）。
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const m = messages[i]!;
+          if (m.kind !== 'text' || m.turnId !== event.turnId) continue;
+          if (m.planDoc || !looksLikePlanDoc(m.text)) return messages;
+          return collapsePlanDocsPerTurn(
+            [...messages.slice(0, i), { ...m, planDoc: true }, ...messages.slice(i + 1)],
+            event.turnId,
+          ).messages;
+        }
+        return messages;
+      })();
+      const closed = promoted.map((m) => {
         if ((m.kind === 'text' || m.kind === 'thinking') && m.turnId === event.turnId && m.streaming) {
           if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
           return { ...m, streaming: false };
@@ -598,11 +659,29 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       ];
     }
 
-    case 'error':
+    case 'error': {
+      // 分层诊断信息（source/code/status/raw）在此透传 —— 旧实现只取 message，
+      // 把适配层已经发出的 source/code 全丢了，导致卡面无法区分「你的 key 错了」
+      // 与「引擎崩了」。原文的脱敏与截断在适配层出口完成（见 @shared/errorDetail），
+      // 此处只做形状归一；全空则不带 detail（卡面维持现状，不渲染空 meta 行）。
+      const detail = buildErrorDetail({
+        source: event.source,
+        code: event.code,
+        status: event.status,
+        raw: event.raw,
+      });
       return [
         ...messages,
-        { kind: 'error', id: uuid(), turnId: event.turnId ?? -1, message: event.message, createdAt: now },
+        {
+          kind: 'error',
+          id: uuid(),
+          turnId: event.turnId ?? -1,
+          message: event.message,
+          ...(detail ? { detail } : {}),
+          createdAt: now,
+        },
       ];
+    }
 
     // ------------------------------------------------------------ 以下为原 applyEnvelope
     // 包裹层里「会改消息」的分支，并入折叠保证单一入口。

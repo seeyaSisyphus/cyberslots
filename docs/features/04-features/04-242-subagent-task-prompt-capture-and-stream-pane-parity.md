@@ -85,6 +85,15 @@
 3. **双语国际化提示（`mobile/src/i18n/`）**：
    - 补齐 `subagentPromptMissing`（中文「未记录派发任务」/ 英文「Dispatch task was not recorded」）与 `subagentPromptTruncated`（中文「派发任务内容已截断」/ 英文「Dispatch task content was truncated」）。
 
+### 3.3b 桌面端任务书提问气泡化补齐（2026-09-28 实施 / 2026-10-02 文档收口）
+
+契约 189 原文即为**双端**要求（「双端子代理转录大抽屉（`SubagentTranscript`）必须将 `taskPrompt` 作为首条 `user` 角色消息前置注入」），但首版只有移动端落到了字面形态；桌面端用 `before` 插槽 + `SubagentSection` 标签段等价承载（未被终态折叠吞噬，但形态与移动端割裂）。本项把桌面端补齐到与移动端同构（详细实现见 [04-218 §13](04-218-subagent-execution-process-transcript-and-zoom.md)）：
+
+- **共享层**：`SUBAGENT_PROMPT_ID = 'st-prompt'` 下沉 `@shared/subagentTranscript` 作双端唯一真源；`TranscriptMessage` 增加 `'user'`，`buildTranscriptMessages` 返回类型收窄为 `TranscriptEntryMessage`（本体永不产 user，防移动端 `toRemote` else 分支静默误构工具卡）；
+- **桌面端**：`buildTranscriptItems(entries, closed, taskPrompt?)` 注入首条 user 消息（先注入再判空）→ `TranscriptItem` 新增 user 分支 → 复用主对话 `UserBubble` 的 **`readOnly` 档**（hooks 无条件调用、无回退入口、复制走纯文本）；气泡恒定置顶、不参与尾部窗口，截断提示挂气泡上方；
+- **首屏置顶**：`useStickToBottom` 新增 `initialPosition: 'top'` 档（默认 `'bottom'`，其余调用方零变化），有任务书时桌面转录取 top —— 复位到顶部且不进入贴底跟随，用户滚回真实底缘后恢复跟随（与移动端 `StreamPane` 同语义）；
+- **卡壳条件放宽**：`TaskCard` 的 `hasDetail` / 过程区 / 放大钮 / 模态从「有转录」放宽为「有转录**或**有任务书」，顺带修掉「只有任务书、summary 与任务书同文且无转录」时任务书一个字不显示的现状缺陷；
+- **有意为之的语义变化**：任务书由 markdown 段变纯文本气泡（行内代码/文件胶囊不再产生，与移动端一致）；超长任务书由「>4000 字默认不挂 DOM」变「CSS 限高 + 全文在 DOM」（与移动端主气泡同口径）。
 ### 3.4 移动端只读消息流阅读区组件抽象（`StreamPane.tsx`）
 
 将此前在赛马泳道执行过程抽屉（`RaceLaneSheet.tsx`）与子代理转录大抽屉（`SubagentTranscript.tsx`）中各自重复实现的流式贴底与滚动管理抽取为独立的纯视觉容器 `StreamPane`（`mobile/src/components/StreamPane.tsx`）：

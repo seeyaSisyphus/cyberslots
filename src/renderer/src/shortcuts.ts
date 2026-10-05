@@ -171,6 +171,12 @@ export function installGlobalShortcuts(): () => void {
       } else if (/^[1-9]$/.test(e.key)) {
         e.preventDefault();
         jumpToSession(Number(e.key));
+      } else if (e.key.toLowerCase() === 'w') {
+        e.preventDefault();
+        useChatStore.getState().toggleAllWorkspacesCollapse();
+      } else if (e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        useChatStore.getState().toggleAllProjectsCollapse();
       }
       return;
     }
@@ -209,6 +215,19 @@ export function installGlobalShortcuts(): () => void {
       if (!view?.annotateSupported) return;
       e.preventDefault();
       void window.cyberslots.webAnnotate(id, !view.annotating).catch(() => undefined);
+      return;
+    }
+
+    // Ctrl+Shift+F：打开工作区全局搜索 tab 并聚焦输入框（work 会话）。
+    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'f') {
+      const s = useChatStore.getState();
+      const id = s.activeSessionId;
+      if (!id) return;
+      const meta = s.sessions.find((m) => m.id === id);
+      if (meta?.chatMode !== 'work') return;
+      e.preventDefault();
+      s.setRightPanel(id, { activeTab: 'search', open: true });
+      s.requestSearchFocus();
       return;
     }
 

@@ -197,7 +197,10 @@ type StopInternals = TurnInternals & {
   turnHeld: boolean;
   stopKilling: boolean;
   stopKillTimer?: unknown;
+  agentSettleTimer?: ReturnType<typeof setTimeout>;
+  asyncTaskIds: Set<string>;
   watchdogKilling: boolean;
+  handleLine(line: string): void;
   handleProcessExit(clock: number | null, signal: string | null): void;
 };
 
@@ -982,6 +985,7 @@ describe('ClaudeAdapter system prompt 注入（--append-system-prompt）', () =>
  */
 type CompactInternals = AdapterInternals & {
   compactPromptActive: boolean;
+  compactStatusSeen: boolean;
   lastContextSize: number;
   lastApiInputTokens: number;
   turnId: number;
@@ -1205,6 +1209,207 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
   });
 });
 
+// ---------------------------------------------------------------- compact 卡兜底收尾
+
+/**
+ * 2026-09-30 事故锚点（会话「赛马继续按钮失效」）：压缩回合被上游拒收（400 超窗）时
+ * 引擎不会发 compact_boundary / compact_result，卡片会永远停在「正在压缩上下文…」
+ * ——手机端一直显示压缩中、落库卡在 in_progress，直到应用重启才被加载期收敛。
+ * 兜底必须挂在**回合收尾点**：那里才能确定本回合不会再有 compact_boundary；同时
+ * 正常路径要标记已收尾，否则同一 toolCallId 的 upsert 会把「已压缩上下文 N→M」
+ * 顶成「压缩失败」。
+ */
+describe('ClaudeAdapter compact 卡兜底收尾', () => {
+  type CompactCloseInternals = CompactInternals & { promptActive: boolean };
+  const compactCards = (events: EngineEvent[]) => upserts(events).filter((e) => e.toolKind === 'compact');
+
+  const openCompactCard = (as: CompactCloseInternals): void => {
+    as.promptActive = true;
+    as.compactPromptActive = true;
+    as.turnId = 9;
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+  };
+
+  it('★ 压缩回合 error 收尾（上游 400 超窗实测形态）：卡收 failed，不停在进行中', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    const open = compactCards(events);
+    expect(open).toMatchObject([{ status: 'in_progress' }]);
+    // 合成 id 必须跨适配器代唯一（随机取号）：只钉「同轮四帧同 id」契约，不钉字面量。
+    const cardId = open[0]!.toolCallId;
+    expect(cardId).toMatch(/^compact-[0-9a-f-]{36}$/);
+
+    as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      session_id: 's-x',
+      usage: {},
+      result: "API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1153198 tokens (1121198 in the messages, 32000 in the completion).",
+    }));
+
+    const cards = compactCards(events);
+    expect(cards.at(-1)).toMatchObject({ toolCallId: cardId, status: 'failed', title: '上下文压缩失败' });
+    // 进行中帧只此一帧，之后必被终态覆盖（渲染层 upsert 同 id）
+    expect(cards.filter((c) => c.status === 'in_progress')).toHaveLength(1);
+  });
+
+  it('★ status{compact_result:failed} 直接收 failed 卡并回灌真值（CLI 2.1.274 实测：失败后照发 result success，此前只能靠兜底收成 canceled）', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    const cardId = compactCards(events)[0]!.toolCallId;
+    // 环上是另一条路由的陈旧读数（2026-09-30 实测同会话两条路由差 1.86×）。
+    as.lastContextSize = 1_048_576;
+    as.lastApiInputTokens = 602_400;
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'status',
+      status: null,
+      compact_result: 'failed',
+      compact_error:
+        "Error during compaction: API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1158168 tokens (1126168 in the messages, 32000 in the completion). Please reduce the length of the messages or completion.",
+    }));
+    // CLI 失败后照发 result{subtype:'success'} → 回合正常闭合。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: {} }));
+
+    const cards = compactCards(events);
+    expect(cards.map((c) => c.status)).toEqual(['in_progress', 'failed']);
+    expect(cards.at(-1)).toMatchObject({ toolCallId: cardId, status: 'failed', title: '上下文压缩失败' });
+    // 拒收文案里的 token 数是这份路由下唯一可信的上下文真值 → 回灌占用环
+    //（size 交 0，窗口由 SessionManager 补齐，与 provider error 收口同口径）。
+    const ups = usageUpdates(events);
+    expect(ups[0]).toMatchObject({ used: 1_126_168, size: 0 });
+    // result 帧的 usage 兜底不得把压缩前的陈旧读数顶回来。
+    expect(ups.at(-1)).toMatchObject({ used: 1_126_168 });
+    expect(as.lastApiInputTokens).toBe(1_126_168);
+    // 不发 error 事件：回合本身没报错，turnError 悬挂会误派失败通知 + 污染下一回合。
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(turnEnded(events).at(-1)?.stopReason).toBe('background');
+  });
+
+  it('压缩回合正常结束却没压缩结果（消息不足类）：收 canceled「未发生压缩」', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    const open = compactCards(events);
+    const cardId = open[0]!.toolCallId;
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+
+    expect(compactCards(events).at(-1)).toMatchObject({ toolCallId: cardId, status: 'canceled', title: '未发生压缩' });
+  });
+
+  it('★ 两次压缩（模拟适配器代重建后局部 turnId 重计）绝不共用同一卡 id —— 2026-10-02 事故回归', () => {
+    // 事故形态：适配器代重建后局部 turnId 从 1 重计，`compact-<turnId>` 撞上几天前
+    // 的旧卡；messageFold 只按 toolCallId 认卡 → 新压缩被并进旧卡、正文看不到新卡。
+    // 这里用两个独立适配器实例（各自局部 turnId 都从 1 起）模拟两代。
+    const first = makeCompactAdapter();
+    const fi = first.as as unknown as CompactCloseInternals;
+    fi.promptActive = true;
+    fi.compactPromptActive = true;
+    fi.turnId = 1;
+    fi.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    fi.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    const idA = compactCards(first.events)[0]!.toolCallId;
+
+    const second = makeCompactAdapter();
+    const si = second.as as unknown as CompactCloseInternals;
+    si.promptActive = true;
+    si.compactPromptActive = true;
+    si.turnId = 1; // 同局部号 —— 旧实现必然撞号
+    si.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    si.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
+    const idB = compactCards(second.events)[0]!.toolCallId;
+
+    expect(idA).not.toBe(idB);
+    // 两代的同轮四帧仍各自同 id 配对（in_progress → completed 就地刷新）。
+    expect(compactCards(first.events).map((c) => c.toolCallId)).toEqual([idA, idA]);
+    expect(compactCards(second.events).map((c) => c.toolCallId)).toEqual([idB, idB]);
+    void first.adapter; void second.adapter;
+  });
+  it('★ auto-compact：换回合（turnId 递增）必须换号（防跨回合并卡）', () => {
+    const { as, events } = makeCompactAdapter();
+    as.lastContextSize = 1_000_000;
+    as.compactPromptActive = false;
+    as.turnId = 7;
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    as.turnId = 8;
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 500_000, post_tokens: 5_000 } }));
+    const ids = compactCards(events).map((c) => c.toolCallId);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(ids.every((id) => /^auto-compact-[0-9a-f-]{36}$/.test(id))).toBe(true);
+  });
+  it('★ auto-compact：同回合 boundary + result 双至必须并成一张卡（同 id），且与手动卡不共用 id', () => {
+    // 契约（见 ClaudeAdapter.autoCompactCardIdFor 注释）：自动压缩走普通回合，无配对
+    // 回合边界，但 CLI 变体可能同回合双发 compact_boundary 与 compact_result ——
+    // 若每帧新取号就会刷出两张卡（旧实现的 `auto-compact-<turnId>` 同回合天然同号）。
+    const { as, events } = makeCompactAdapter();
+    as.lastContextSize = 1_000_000;
+    as.compactPromptActive = false; // 普通回合内引擎自发压缩
+    as.turnId = 4;
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    as.handleLine(line({ type: 'system', subtype: 'compact_result', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    const autoIds = compactCards(events).map((c) => c.toolCallId);
+    expect(autoIds).toHaveLength(2);
+    expect(autoIds[0]).toBe(autoIds[1]); // 同回合双帧并一张卡
+    expect(autoIds[0]).toMatch(/^auto-compact-[0-9a-f-]{36}$/);
+
+    // 手动卡命名空间必须独立：把同一实例切到手动压缩回合，取号不得与 auto 相同。
+    as.compactPromptActive = true;
+    as.compactStatusSeen = false;
+    as.turnId = 5;
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    const manualIds = compactCards(events).map((c) => c.toolCallId);
+    const lastManual = manualIds[manualIds.length - 1]!;
+    expect(lastManual).toMatch(/^compact-[0-9a-f-]{36}$/);
+    expect(lastManual).not.toBe(autoIds[0]);
+  });
+  it('★ 同一适配器实例内连续两次压缩（turnId 递增）也必须换新卡 id —— 键控回归锚点', () => {
+    // 为什么单列：上一条用例用两个**独立实例**，即使实现退化成「字段只取号一次、
+    // 从不换号」（memo 不按 turnId 键控），两实例各持自己的字段仍会取到不同 id ——
+    // 假绿。只有**同一实例 + turnId 递增**这条路径能钉死「换回合必须换号」。
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    internals.promptActive = true;
+    internals.compactPromptActive = true;
+
+    internals.turnId = 1;
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    const firstIds = compactCards(events).map((c) => c.toolCallId);
+
+    internals.turnId = 2; // 下一回合（真实路径由 prompt() 的 ++turnId 推进）
+    internals.compactStatusSeen = false; // prompt() 每回合复位该闩（直驱 handleLine 需手工镜像）
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
+    const all = compactCards(events);
+    const secondIds = all.slice(firstIds.length).map((c) => c.toolCallId);
+
+    expect(firstIds).toEqual([firstIds[0], firstIds[0]]); // 同回合两帧同 id
+    expect(secondIds).toEqual([secondIds[0], secondIds[0]]);
+    expect(secondIds[0]).not.toBe(firstIds[0]); // 换回合必须换号（撞号即本缺陷）
+    void internals;
+  });
+  it('正常压缩路径不被兜底覆盖：compact_boundary 的完成帧是最后一帧', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    as.lastContextSize = 1_000_000;
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'compact_boundary',
+      compact_metadata: { trigger: 'manual', pre_tokens: 249896, post_tokens: 14554 },
+    }));
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+
+    const cards = compactCards(events);
+    expect(cards.map((c) => c.status)).toEqual(['in_progress', 'completed']);
+    expect(cards.at(-1)!.title).toContain('已压缩上下文');
+  });
+});
+
 // ---------------------------------------------------------------- stream_event usage（ContextRing 单次占用）
 
 /**
@@ -1401,6 +1606,82 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     }));
     const close = upserts(events).find((e) => e.toolCallId === 'wf-3' && e.status === 'failed');
     expect(close?.content?.workflow?.error).toContain('Review dynamic workflow');
+    await adapter.dispose();
+  });
+
+  /**
+   * 回归锚点（2026-10-03 CLI 2.1.287 真机实测）：workflow 的 phase/agent 快照
+   * **不再作为顶层 `workflow_agent` 帧**发出，而是内嵌在 `task_progress.workflow_progress[]`
+   * 数组里（元素 `{type:'workflow_phase'|'workflow_agent'}`）。本用例用**真实抓取帧**做
+   * fixture —— 若适配层只认顶层帧，phases 会恒空、本用例转红。
+   */
+  it('2.1.287 内嵌形状：task_progress.workflow_progress[] 的 phase/agent 被聚合（顶层帧不出现）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-4',
+          name: 'Workflow',
+          input: { name: 'probe', description: 'minimal' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wgvzwbzha',
+      tool_use_id: 'wf-4',
+      task_type: 'local_workflow',
+      workflow_name: 'probe',
+      description: 'minimal',
+    }));
+    // 真实 2.1.287 帧：phase 声明 + 两个 agent 内嵌在 workflow_progress[]（无顶层 workflow_agent）。
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_progress',
+      task_id: 'wgvzwbzha',
+      tool_use_id: 'tool_5bzMk6Kb3ZxiNtpUK4H1WQ3w',
+      description: 'A: beta',
+      usage: { total_tokens: 0, tool_uses: 0, duration_ms: 5197 },
+      workflow_progress: [
+        { type: 'workflow_phase', index: 1, title: 'A' },
+        { type: 'workflow_phase', index: 2, title: 'B' },
+        {
+          type: 'workflow_agent', index: 1, label: 'alpha', phaseIndex: 1, phaseTitle: 'A',
+          agentId: 'a63a07cc4f649a422', model: 'k3-256k[1m]', state: 'start',
+          startedAt: 1791001436312, queuedAt: 1791001436310, attempt: 1,
+          promptPreview: 'Return the single word ALPHA.', lastProgressAt: 1791001436325,
+        },
+        {
+          type: 'workflow_agent', index: 2, label: 'beta', phaseIndex: 1, phaseTitle: 'A',
+          agentId: 'ac35869aaaf54afc5', model: 'k3-256k[1m]', state: 'start',
+          startedAt: 1791001436325, queuedAt: 1791001436310, attempt: 1,
+          promptPreview: 'Return the single word BETA.', lastProgressAt: 1791001441350,
+        },
+      ],
+    }));
+
+    const latest = upserts(events).filter((e) => e.toolCallId === 'wf-4').at(-1);
+    const wf = latest?.content?.workflow;
+    // phase 分组来自内嵌 workflow_phase 条目（顶层帧从未出现）
+    expect(wf?.phases.map((p) => p.title)).toEqual(['A', 'B']);
+    // 两个 agent 归入 phase A
+    expect(wf?.phases[0]?.agents.map((a) => a.label)).toEqual(['alpha', 'beta']);
+    expect(wf?.agentsTotal).toBe(2);
+    // 字段保真：model / promptPreview / startedAt / attempt 逐字段到位
+    const a0 = wf?.phases[0]?.agents[0];
+    expect(a0?.model).toBe('k3-256k[1m]');
+    expect(a0?.promptPreview).toBe('Return the single word ALPHA.');
+    expect(a0?.startedAt).toBe(1791001436312);
+    expect(a0?.attempt).toBe(1);
+    // state 保真（2.1.287 在途词汇 = 'start'）：必须归一为 'running' 而非 'queued'
+    // —— 否则双端 BrandSpinner 与实时计时恒不显示（`mapWorkflowAgentState` 补 'start' 前此处为假绿）。
+    expect(a0?.state).toBe('running');
+    expect(wf?.phases[0]?.agents[1]?.state).toBe('running');
     await adapter.dispose();
   });
 });
@@ -1657,6 +1938,55 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     await adapter.dispose();
   });
 
+  it('stopKillTimer 撤掉后台 drain fallback，防旧 exit 错收下一回合', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg', name: 'Agent', input: { description: 'background', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'agent-bg', task_type: 'local_agent' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-bg', content: 'Async agent launched successfully.' }] } }));
+      // 主 result 到达，后台 Agent 尚存 → held；通知到达后会安排 15s drain fallback。
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'agent-bg', status: 'completed', summary: 'done' }));
+      expect(int.agentSettleTimer).toBeDefined();
+      const oldChild = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+      int.child = oldChild;
+      await adapter.cancel();
+      vi.advanceTimersByTime(5_100);
+      expect(int.stopKilling).toBe(true);
+      // 5 秒升级时撤掉了 15 秒 fallback；接下来应维持原回合直到旧 child exit。
+      vi.advanceTimersByTime(20_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(t.promptActive).toBe(true);
+      expect(int.stopKilling).toBe(true);
+      int.handleProcessExit(1, null);
+      expect(turnEnded(events)).toHaveLength(1);
+      expect(turnEnded(events)[0]!.stopReason).toBe('interrupted');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('watchdog 已派杀后忽略迟到 result，直到 child exit 才收尾', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    const int = adapter as unknown as StopInternals;
+    armTurn(t);
+    int.child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+    int.watchdogKilling = true; // onTurnWatchdogFire 的 kill grace 已到点
+    int.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(turnEnded(events)).toHaveLength(0);
+    expect(t.promptActive).toBe(true);
+    // 看门狗 kill 的 exit 分支才以 error 兑现回合收尾。
+    int.handleProcessExit(1, null);
+    expect(turnEnded(events)).toHaveLength(1);
+    expect(turnEnded(events)[0]!.stopReason).toBe('error');
+    expect(t.promptActive).toBe(false);
+    await adapter.dispose();
+  });
   it('stopKilling 与 watchdogKilling 交叠：用户停止优先收尾，双标记不跨代残留', async () => {
     // 审核补锚点：停止宽限与看门狗火灾可能抢跑（两者都杀同一进程树）。exit 到达时
     // 两个标记同时在场 —— 语义必须按「用户停止优先」，且两标记都要消费，否则残留
@@ -1747,6 +2077,38 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     }
   });
 
+  it('杀树派单到 exit 间忽略旧代协议帧，避免 drain 提前放行新 prompt', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      expect(int.turnHeld).toBe(true);
+      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+      int.child = child;
+      await adapter.cancel();
+      vi.advanceTimersByTime(5_100);
+      expect(int.stopKilling).toBe(true);
+      // taskkill 是异步派单：exit 前模拟旧进程排队输出的后台终态 / 注入帧。
+      int.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'completed' }));
+      int.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-old' }));
+      int.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(int.turnHeld).toBe(true);
+      expect(int.asyncTaskIds.size).toBe(1);
+      // child exit 才是唯一权威收尾点。
+      int.handleProcessExit(1, null);
+      expect(turnEnded(events)).toHaveLength(1);
+      expect(turnEnded(events)[0]!.stopReason).toBe('interrupted');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('挂起态用户停止：宽限内引擎正常收尾 → 撤杀，不杀进程树', async () => {
     vi.useFakeTimers();
     try {

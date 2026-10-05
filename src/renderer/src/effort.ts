@@ -102,8 +102,8 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       if (entry?.defaultEffort && options.includes(entry.defaultEffort)) {
         return finalize(undefined, options, entry.defaultEffort);
       }
-      // 目录没有默认档字段（/config/providers 未提供）：未显选时展示首个
-      // variant 仅作预览；explicit=false → 发送不下发，跟随服务端默认。
+      // 目录没有默认档字段（v2 的 /api/model 只给 variants 值域，无默认档声明）：
+      // 未显选时展示首个 variant 仅作预览；explicit=false → 发送不下发，跟随服务端默认。
       return finalize(undefined, options, options[0]!, false);
     }
     case 'dsh': {

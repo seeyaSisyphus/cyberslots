@@ -133,6 +133,8 @@ export default function WorktreeMergeSheet(props: {
   const [confirmAbort, setConfirmAbort] = useState(false);
   /** dirty 态提交标题：「立即提交」必填；「让 AI 提交」仅单脏仓注入、留空 AI 自拟。 */
   const [commitTitle, setCommitTitle] = useState('');
+  const [titleFocused, setTitleFocused] = useState(false);
+  const titleInputRef = useRef<HTMLInputElement>(null);
   /** 程序化提交结果横幅：done = 有真实提交（标题+hash，merge/conflict/nothing/blocked
    *  视图展示）；noop = ok 但零提交（点击前脏态已消失）——全数据视图展示，视图不
    *  流转时它是唯一反馈。后续动作开始或再次变脏时撤下。 */
@@ -503,51 +505,6 @@ export default function WorktreeMergeSheet(props: {
                 </div>
               ))}
             </div>
-            {/* 提交标题常显 + 「带入对话标题」一键填入（未命名会话隐藏） */}
-            <div className="mt-3 flex items-center gap-1.5">
-              <input
-                value={commitTitle}
-                onChange={(e) => setCommitTitle(e.target.value)}
-                placeholder={t('worktreeMergeCommitTitlePh')}
-                className="min-w-0 flex-1 rounded-xl px-3 py-2 text-[13px] outline-none placeholder:text-ink-faint"
-                style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
-              />
-              {canUseChatTitle && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    haptics.impact('light');
-                    setCommitTitle(chatTitle!);
-                  }}
-                  className="shrink-0 self-stretch rounded-full px-2.5 text-[11.5px] font-medium transition active:scale-95 active:bg-bg-hover"
-                  style={{ color: 'var(--ink-soft)' }}
-                >
-                  {t('worktreeMergeTitleFromChat')}
-                </button>
-              )}
-            </div>
-            <div className="mt-4 space-y-2">
-              <button
-                type="button"
-                disabled={disabled || !commitTitle.trim()}
-                onClick={() => void doQuickCommit()}
-                className={primaryBtn}
-                style={{ background: 'var(--accent)' }}
-              >
-                {acting === 'commit' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
-                {t('worktreeMergeQuickCommit')}
-              </button>
-              <button
-                type="button"
-                disabled={disabled}
-                onClick={() => void doDispatch('commit', dirtyEntries.length === 1 ? commitTitle.trim() : '')}
-                className={ghostBtn}
-                style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
-              >
-                {acting === 'ai' && <BrandSpinner size={13} color="var(--accent)" />}
-                {t('worktreeMergeAiCommit')}
-              </button>
-            </div>
           </div>
         )}
 
@@ -752,6 +709,84 @@ export default function WorktreeMergeSheet(props: {
           </div>
         )}
       </div>
+      {/* dirty 态钉底操作区（键盘避让，契约 180）：标题输入与动作钮必须在滚动区之外
+          常驻 —— 键盘抬起时 Sheet 把卡片扣成 82vh-inset，若把它们留在滚动区内，
+          max-h-[38vh] 的文件清单会把输入框与按钮顶出卡片下沿（正好压在键盘后面）。
+          钉底后卡片高度压缩只作用于滚动区，输入框与两枚按钮始终留在键盘上方。 */}
+      {view === 'dirty' && data && (
+        <div className="shrink-0 px-4 pb-4">
+          {/* 提交标题常显 + 「带入对话标题」一键填入（未命名会话隐藏） */}
+          <div className="flex items-center gap-1.5">
+            <div className="relative min-w-0 flex-1">
+              <input
+                ref={titleInputRef}
+                value={commitTitle}
+                onFocus={() => setTitleFocused(true)}
+                onBlur={() => setTitleFocused(false)}
+                onChange={(e) => setCommitTitle(e.target.value)}
+                placeholder={t('worktreeMergeCommitTitlePh')}
+                className="w-full rounded-xl py-2 pl-3 pr-8 text-[13px] outline-none placeholder:text-ink-faint transition focus:ring-1 focus:ring-accent/40"
+                style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+              />
+              {commitTitle.length > 0 && titleFocused && (
+                <button
+                  type="button"
+                  aria-label={t('worktreeMergeClearTitle')}
+                  onPointerDown={(e) => {
+                    // 阻止失焦，防止键盘收起或 click 事件丢失
+                    e.preventDefault();
+                  }}
+                  onClick={() => {
+                    haptics.impact('light');
+                    setCommitTitle('');
+                    titleInputRef.current?.focus();
+                  }}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 flex h-7 w-7 items-center justify-center text-ink-faint active:scale-90 active:text-ink"
+                >
+                  <span className="flex h-4 w-4 items-center justify-center rounded-full bg-ink/10">
+                    <X size={10} />
+                  </span>
+                </button>
+              )}
+            </div>
+            {canUseChatTitle && (
+              <button
+                type="button"
+                onClick={() => {
+                  haptics.impact('light');
+                  setCommitTitle(chatTitle!);
+                }}
+                className="shrink-0 self-stretch rounded-full px-2.5 text-[11.5px] font-medium transition active:scale-95 active:bg-bg-hover"
+                style={{ color: 'var(--ink-soft)' }}
+              >
+                {t('worktreeMergeTitleFromChat')}
+              </button>
+            )}
+          </div>
+          <div className="mt-4 space-y-2">
+            <button
+              type="button"
+              disabled={disabled || !commitTitle.trim()}
+              onClick={() => void doQuickCommit()}
+              className={primaryBtn}
+              style={{ background: 'var(--accent)' }}
+            >
+              {acting === 'commit' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+              {t('worktreeMergeQuickCommit')}
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => void doDispatch('commit', dirtyEntries.length === 1 ? commitTitle.trim() : '')}
+              className={ghostBtn}
+              style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+            >
+              {acting === 'ai' && <BrandSpinner size={13} color="var(--accent)" />}
+              {t('worktreeMergeAiCommit')}
+            </button>
+          </div>
+        </div>
+      )}
     </Sheet>
   );
 }

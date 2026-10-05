@@ -232,3 +232,24 @@ describe('raceProjection · claude 别名映射投影', () => {
     expect(r.modelLabels).toBeUndefined();
   });
 });
+
+describe('raceProjection · activeAt（手机端家族冒泡信号）', () => {
+  it('取各角色会话 updatedAt 最大值：builder 在跑把宿主家族时间顶起', () => {
+    // 场景回归：角色会话不进手机端 session.list，宿主自身 updatedAt 不随角色
+    // 回合刷新（实测宿主 09:48、builder 11:25，宿主因此沉底）。activeAt 是
+    // 手机端补全「角色 -> 宿主」家族边的唯一数据源。
+    const g = makeRace({ sessions: { racerA: 'sA', racerB: 'sB', builder: 'sBuild' } });
+    const sessions = sessionsMock({}, [
+      { ...meta('sA', 'idle'), updatedAt: 500 },
+      { ...meta('sB', 'idle'), updatedAt: 900 },
+      { ...meta('sBuild', 'running'), updatedAt: 1200 },
+    ]);
+    expect(toRemoteRaceGroup(g, sessions).activeAt).toBe(1200);
+  });
+
+  it('角色会话不在册 / 无角色会话时不伪造活动时间（缺省不下发）', () => {
+    const g = makeRace({ sessions: { racerA: 'ghost' } });
+    expect(toRemoteRaceGroup(g, sessionsMock({}, [])).activeAt).toBeUndefined();
+    expect(toRemoteRaceGroup(makeRace({ sessions: {} }), sessionsMock({}, [])).activeAt).toBeUndefined();
+  });
+});

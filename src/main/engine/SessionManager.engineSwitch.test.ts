@@ -1089,3 +1089,75 @@ describe('keep-prose 档：正文全留、工具输出按预算从新往旧回�
     expect(receipt.seedChars).toBeLessThanOrEqual(handoverSeedBudget(1_000));
   });
 });
+
+describe('forkToEngine 分支会话的上下文窗口与占用种子（2026-10-02 报障修复）', () => {
+  it('★ 新会话携带目标窗口（否则分支无上下文环）+ 交接量当首回合前占用', async () => {
+    // 报障：「切引擎后切过去就没有上下文窗口了」。根因 = forkToEngineInner 的显式字段
+    // 白名单没带 contextWindow → 新会话 size=0 → ContextRing 整条不渲染（Composer 的
+    // `usage.size <= 0` 早退）。删掉 meta 里那行 contextWindow 此用例即红。
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', history(3));
+    state.window = 200_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+    expect(created.contextWindow).toBe(200_000);
+    // 占用种子 = 交接量（本次搬过去的 token 估算），不是父会话读数 ——
+    // 分支消息库是父历史，尾扫会取到父的 contextUsed（旧引擎旧窗口读数）。
+    expect(typeof created.branchSeedTokens).toBe('number');
+    expect(created.branchSeedTokens).toBeGreaterThan(0);
+  });
+
+  it('★ 假超窗防护：父读数 > 新窗口时，分支种子不得报超窗（keep-prose 档）', async () => {
+    // 核心回归锚点（Opus 评审 M1）：keep-prose 档把历史裁到 handoverSeedBudget(window)，
+    // 而父会话最后一次 contextUsed 可能远大于新窗口。若种子取父读数（= 尾扫），补上
+    // 窗口后 ContextOverflowRail 立即假报超窗。branchSeedTokens 必须让它取交接量。
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    // 父历史：末尾 turn_end 报 900k（旧引擎 1M 窗口下的读数）
+    seedMessages(sm, 's1', [...history(3), { kind: 'turn_end', id: 'te-big', turnId: 4, stopReason: 'end_turn', usage: { contextUsed: 900_000 }, createdAt: 4 }]);
+    state.window = 200_000; // 新引擎窗口只有 200k
+
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
+    expect(created.contextWindow).toBe(200_000);
+    // 种子（主进程侧）：用交接量而非父的 900k
+    const seed = sm.usageSnapshotFor(created.id);
+    expect(seed).toBeDefined();
+    expect(seed!.size).toBe(200_000);
+    expect(seed!.used).toBeLessThanOrEqual(handoverSeedBudget(200_000)); // 交接量 ≤ 预算
+    expect(seed!.used).toBe(created.branchSeedTokens);
+    // 不得触发超窗（isContextOverflow = used > size）
+    expect(seed!.used).toBeLessThanOrEqual(seed!.size);
+  });
+
+  it('窗口解析不到 → 分支不带 contextWindow（诚实未知，首回合引擎实报回填）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', history(2));
+    state.window = 0; // 目录未就绪
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+    expect(created.contextWindow).toBeUndefined();
+    // 窗口未知时种子 size=0（消费端折成 undefined → 环不显示，不猜值）
+    expect(sm.usageSnapshotFor(created.id)?.size ?? 0).toBe(0);
+  });
+
+  it('★ 空会话原地换引擎：窗口随引擎更新（解析到写入 / 解析不到清除旧值）', async () => {
+    // M2（Opus 评审）：原地换引擎分支既不更新 contextWindow 也不清 —— 旧引擎窗口
+    // 残留会污染新引擎的种子预算（replaySeedBudgetFor / knownWindow）并显示错分母。
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    // 父会话（空历史）带着旧引擎窗口 500k
+    const live = injectSession(sm, metaOf('s1', 'codex', { contextWindow: 500_000 }));
+    expect(live.meta.contextWindow).toBe(500_000);
+    state.window = 200_000; // 目标引擎窗口 200k
+
+    const same = await sm.forkToEngine('s1', 'kimi');
+    expect(same.id).toBe('s1'); // 原地换引擎，不产生分支
+    expect(same.contextWindow).toBe(200_000); // 更新为目标窗口
+
+    // 再切一次，窗口解析不到 → 必须清除（不能留 200k 的陈旧值）
+    state.window = 0;
+    const cleared = await sm.forkToEngine('s1', 'dsh');
+    expect(cleared.contextWindow).toBeUndefined();
+  });
+});

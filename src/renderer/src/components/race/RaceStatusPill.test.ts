@@ -21,6 +21,7 @@ import {
   pillTitleKeyForRace,
   pillToneForRace,
   racesForComposer,
+  getRaceArtifactEntries,
 } from './RaceStatusPill';
 
 function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
@@ -102,7 +103,7 @@ describe('RaceStatusPill · 归属过滤', () => {
     expect(activeComposerRace([undelivered, running], 'host')?.id).toBe('running');
   });
 
-  it('用户中止（aborted）/正常交付的终态不浮现 —— 不需要任何动作', () => {
+  it('用户中止（aborted）无方案终态不浮现；完赛且持有方案时保留供审阅与引用', () => {
     const aborted = makeRace({
       id: 'aborted',
       parentSessionId: 'host',
@@ -111,15 +112,19 @@ describe('RaceStatusPill · 归属过滤', () => {
       outcome: 'aborted',
       updatedAt: 99,
     });
-    const delivered = makeRace({
+    expect(activeComposerRace([aborted], 'host')).toBeUndefined();
+
+    const deliveredWithPlan = makeRace({
       id: 'delivered',
       parentSessionId: 'host',
       stage: 'done',
       delivered: true,
+      finalPlan: '# 最终方案',
+      finalPlanVersion: 1,
       outcome: 'delivered',
       updatedAt: 98,
     });
-    expect(activeComposerRace([aborted, delivered], 'host')).toBeUndefined();
+    expect(activeComposerRace([aborted, deliveredWithPlan], 'host')?.id).toBe('delivered');
   });
 
   it('终态未交付的色调/标题/动作走「待处理 + 放行」档', () => {
@@ -128,6 +133,34 @@ describe('RaceStatusPill · 归属过滤', () => {
     expect(pillTitleKeyForRace(r, undefined)).toBe('raceStatusUndelivered');
     expect(pillActionKeyForRace(r, 'attention')).toBe('raceStatusActionRelease');
     expect(pillShortActionKeyForRace(r, 'attention')).toBe('raceStatusGoRelease');
+  });
+
+  it('完赛且正常交付走 done 档色调与轻量打开动作（无金色短按钮）', () => {
+    const r = makeRace({ stage: 'done', delivered: true, finalPlan: '# 最终方案', finalPlanVersion: 1 });
+    expect(pillToneForRace(r, undefined)).toBe('done');
+    expect(pillTitleKeyForRace(r, undefined)).toBe('raceStatusDone');
+    expect(pillActionKeyForRace(r, 'done')).toBe('raceStatusActionOpen');
+    expect(pillShortActionKeyForRace(r, 'done')).toBeUndefined();
+  });
+
+  it('getRaceArtifactEntries 正确提取所有阶段产物', () => {
+    const r = makeRace({
+      finalPlan: '# 方案',
+      finalPlanVersion: 2,
+      artifacts: { planA: '# A', planC: '# C', rebuttalA: '# Reb A', rebuttalB: '# Reb B', rebuttalC: '# Reb C' },
+      audit: { passed: true, issues: ['No issues'], body: '# Audit body' },
+      roles: { ...makeRace().roles, racerA: { engine: 'codex', modelId: 'gpt-4o' }, racerC: { engine: 'kimi', modelId: 'k3' } },
+    });
+    const entries = getRaceArtifactEntries(r, (k) => k);
+    expect(entries.map((e) => e.kind)).toEqual(['finalPlan', 'planA', 'planC', 'rebuttalA', 'rebuttalB', 'rebuttalC', 'audit']);
+    expect(entries[0]?.title).toContain('v2');
+  });
+
+  it('audit 正文为空串时回落 issues 列表', () => {
+    const r = makeRace({ audit: { passed: false, issues: ['问题一', '问题二'], body: '' } });
+    const entries = getRaceArtifactEntries(r, (k) => k);
+    const audit = entries.find((e) => e.kind === 'audit');
+    expect(audit?.text).toBe('- 问题一\n\n- 问题二');
   });
 });
 

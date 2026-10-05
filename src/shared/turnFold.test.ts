@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasVisibleActivity, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasVisibleActivity, isUserStoppedTurn, toolLabel } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -2790,6 +2790,78 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
     const compItem = folded.find((it) => it.type === 'msg' && it.msg.id === 'c1');
     expect(compItem).toBeDefined();
   });
+
+/**
+ * 用户主动停止的回合不折叠（保留现场）—— 2026-10-03 用户报障：手动停止后
+ * 正盯着的工具卡被收进钉在回合开头的「Worked for」折叠行，原地蒸发找不到。
+ * 口径：停止 = 用户要介入检查，过程块原位保留（组/思考块自带二级摘要）；
+ * 正常结束、出错结束的回合行为不变。判据唯一真源 isUserStoppedTurn。
+ */
+describe('用户主动停止的回合不折叠（保留现场）', () => {
+  const stoppedTurn = (stopReason: string): Array<Record<string, unknown>> => [
+    { kind: 'user', id: 'u1', turnId: 1, text: '干活', createdAt: 1 },
+    { kind: 'thinking', id: 'h1', turnId: 1, text: '想想', streaming: false, createdAt: 2 },
+    { kind: 'tool_call', id: 'k1', turnId: 1, title: 'ls', toolKind: 'execute', toolName: 'bash', status: 'completed', createdAt: 3 },
+    { kind: 'tool_call', id: 'k2', turnId: 1, title: 'pwd', toolKind: 'execute', toolName: 'bash', status: 'completed', createdAt: 4 },
+    { kind: 'text', id: 'w1', turnId: 1, text: '中间陈述', streaming: false, createdAt: 5 },
+    { kind: 'tool_call', id: 'k3', turnId: 1, title: 'stop svc', toolKind: 'execute', toolName: 'bash', status: 'completed', createdAt: 6 },
+    { kind: 'turn_end', id: 'e1', turnId: 1, stopReason, durationMs: 5000, createdAt: 7 },
+  ];
+
+  it('isUserStoppedTurn 只认 cancelled / interrupted', () => {
+    expect(isUserStoppedTurn('cancelled')).toBe(true);
+    expect(isUserStoppedTurn('interrupted')).toBe(true);
+    expect(isUserStoppedTurn('end_turn')).toBe(false);
+    expect(isUserStoppedTurn('error')).toBe(false);
+    expect(isUserStoppedTurn('background')).toBe(false);
+    expect(isUserStoppedTurn(undefined)).toBe(false);
+  });
+
+  it.each(['interrupted', 'cancelled'])('stopReason=%s 的回合整体不折叠，条目原位保留', (stopReason) => {
+    const msgs = stoppedTurn(stopReason);
+    const stream = buildStream(msgs as never);
+    const folded = foldFinishedTurns(stream, msgs as never);
+    // 不产 Worked 行，渲染序列与未折叠的流序列逐项相等。
+    expect(folded.some((it) => it.type === 'worked')).toBe(false);
+    expect(folded).toEqual(stream);
+    // 工具卡确实留在流里（壳组 + 独立组），不是被吞掉。
+    const toolCount = (stream as Array<{ type: string; entries?: Array<{ kind: string }> }>)
+      .flatMap((it) => (it.type === 'tools' ? (it.entries ?? []) : []))
+      .filter((e) => e.kind === 'tool_call').length;
+    expect(toolCount).toBe(3);
+  });
+
+  it('中断回合带收尾正文时中间陈述同样保留（不被吞进折叠行）', () => {
+    const msgs = [
+      ...stoppedTurn('interrupted').slice(0, -1),
+      { kind: 'text', id: 'f1', turnId: 1, text: '最终结论', streaming: false, createdAt: 6.5 },
+      { kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'interrupted', durationMs: 5000, createdAt: 7 },
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(folded.some((it) => it.type === 'worked')).toBe(false);
+    const texts = folded
+      .filter((it) => it.type === 'msg' && it.msg.kind === 'text')
+      .map((it) => (it as { msg: { id: string } }).msg.id);
+    expect(texts).toEqual(['w1', 'f1']);
+  });
+
+  it('同会话混合：中断回合不折、正常回合照折', () => {
+    const msgs = [
+      ...stoppedTurn('interrupted'),
+      { kind: 'user', id: 'u2', turnId: 2, text: '再来', createdAt: 8 },
+      { kind: 'tool_call', id: 'k4', turnId: 2, title: 'ls', toolKind: 'execute', toolName: 'bash', status: 'completed', createdAt: 9 },
+      { kind: 'text', id: 'f2', turnId: 2, text: 'done', streaming: false, createdAt: 10 },
+      { kind: 'turn_end', id: 'e2', turnId: 2, stopReason: 'end_turn', durationMs: 1000, createdAt: 11 },
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    const workedKeys = folded.filter((it) => it.type === 'worked').map((it) => (it as { key: string }).key);
+    expect(workedKeys).toEqual(['2#0']);
+    // 中断回合的过程块原位：壳组在中间陈述之前，独立组在其后。
+    const ids = folded.map((it) => (it.type === 'msg' ? it.msg.id : it.type === 'tools' ? it.id : it.key));
+    expect(ids.indexOf('tools-k1')).toBeLessThan(ids.indexOf('w1'));
+    expect(ids.indexOf('w1')).toBeLessThan(ids.indexOf('tools-k3'));
+  });
+});
 
 
 

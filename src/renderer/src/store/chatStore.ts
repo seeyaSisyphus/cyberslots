@@ -7,6 +7,9 @@
 import { create } from 'zustand';
 
 import { useRaceStore } from './raceStore';
+// 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
+// 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
+import { showToast } from './toastStore';
 // 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
 // useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
@@ -56,6 +59,7 @@ import type {
   WorkspaceInfo,
 } from '@shared/types';
 import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
+import type { SettingsWritePatch } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -80,7 +84,7 @@ import {
   recordRateWindowHit,
   type RateWindow,
 } from '@shared/agyPolicy';
-import { isAnnotationSelection, isCodeSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
+import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { buildRaceResultReport } from '@shared/raceResultReport';
@@ -317,6 +321,8 @@ interface ChatState {
   sidebarReveal: { sessionId: string; nonce: number } | null;
   /** 会话 → 右侧 dock 的打开状态与当前 tab（纯内存；切会话保留，重启不保留）。 */
   rightPanels: Record<string, RightPanelState | undefined>;
+  /** 搜索 tab 聚焦信号（Ctrl+Shift+F 打开 tab 后驱动 SearchPanel 聚焦输入框）。 */
+  searchFocusTick: number;
   /** 会话 → WorkspacePanel 的文件预览 / 变更 diff 明细视图（纯内存；切会话保留）。 */
   workspaceViews: Record<string, WorkspacePanelView | undefined>;
   /** 会话 → 路径 → 文件预览视图快照（模式 / 未保存草稿；纯内存；切会话保留）。 */
@@ -506,7 +512,7 @@ interface ChatState {
   /** 批注提交事件入口（send = 立即发送；collect = 入清单）。 */
   onWebAnnotationEvent(evt: WebAnnotationEvent): void;
   init(): Promise<void>;
-  saveSettings(patch: Partial<AppSettings>): Promise<void>;
+  saveSettings(patch: SettingsWritePatch): Promise<void>;
   /** 主进程直写 settings 后的重拉（skill 管理操作等不经过 saveSettings 的写路径）。 */
   refreshSettings(): Promise<void>;
   addWorkspace(name: string, folders: string[]): Promise<WorkspaceInfo>;
@@ -548,6 +554,8 @@ interface ChatState {
   requestSidebarReveal(sessionId: string): void;
   /** 更新某会话右侧 dock 状态（只写补丁，保留未提及字段）。 */
   setRightPanel(sessionId: string, patch: Partial<RightPanelState>): void;
+  /** 打开搜索 tab 的同时聚焦其输入框（Ctrl+Shift+F 信号，nonce 自增）。 */
+  requestSearchFocus(): void;
   /** 更新某会话 WorkspacePanel 的视图状态（只写补丁，保留未提及字段）。 */
   setWorkspaceView(sessionId: string, patch: Partial<WorkspacePanelView>): void;
   /** 保存/清除某会话下某路径的文件预览视图快照。 */
@@ -761,10 +769,12 @@ export interface RightPanelState {
   activeTab: string;
 }
 
-/** 文件预览面板打开的文件（切会话恢复用；line 为 AI 链接带入的行号）。 */
+/** 文件预览面板打开的文件（切会话恢复用；line 为 AI 链接带入的行号）。
+ *  lineNonce = 行定位信号序号：同 path:line 重复点击也借此驱动 FilePreview 再跳。 */
 export interface WorkspaceFileView {
   path: string;
   line?: number;
+  lineNonce?: number;
 }
 
 /** 变更明细面板打开的 diff（external = 编辑工具卡点击打开，不受清单消失自动关闭）。 */
@@ -1143,6 +1153,52 @@ export function applySessionMessagesTruncated(
 }
 
 /**
+ * 投递期中止（`session.dispatchAborted`）的视图收敛：撤下那条**从未送达引擎**
+ * 的乐观气泡，并把内容回填输入框（用户不丢字）。
+ *
+ * 为什么必须由主进程驱动：落库点在 `await runtime`（引擎冷启，实测可达 8s+）
+ * **之后**，投递期被中止时 `appendUser()` 从未执行，而 `prompt()` 的取消分支
+ * 此前静默 resolve —— 渲染层收不到任何失败信号，`sending` 又在 finally 里被清掉，
+ * 气泡就此永驻成幽灵（用户点它的回退入口即报「未找到该提问」，库里根本没这条）。
+ *
+ * 与 `applySessionMessagesTruncated` 的区别：那条是「截断锚点及其之后全移除」，
+ * 本条只移除**指定 id 这一条**（用户可能已经在它之后发了别的消息）。
+ *
+ * 回填走 `composerDrafts`（nonce 驱动、Composer 消费即清）——与回退成功后的
+ * 回填同一条链路，图片附件/选区魔法贴的原位还原能力一并复用。
+ * 找不到该 id（未水合视图 / 已被别的路径移除）时仍回填文本：用户输入不能丢。
+ * 导出供测试直喂（与 applySessionMessagesTruncated 同口径）。
+ */
+export function applySessionDispatchAborted(
+  set: SetFn,
+  get: GetFn,
+  payload: { sessionId: string; messageId?: string; origin: PromptOrigin },
+): void {
+  const { sessionId, messageId } = payload;
+  // 用户来源才回填：cron/赛马等自动来源没有渲染层输入框草稿语义，回填会污染
+  // 用户正在编辑的内容（它们的气泡由 announceUser 先落库，本就不产生幽灵）。
+  if (payload.origin !== 'user') return;
+  const ui = get().ui[sessionId];
+  if (!ui) return;
+  const target = messageId ? ui.messages.find((m) => m.kind === 'user' && m.id === messageId) : undefined;
+  if (messageId) {
+    mutateUi(set, sessionId, (u) => ({ ...u, messages: u.messages.filter((m) => m.id !== messageId) }));
+  }
+  if (!target || target.kind !== 'user') return;
+  set((s) => ({
+    composerDrafts: {
+      ...s.composerDrafts,
+      [sessionId]: {
+        text: target.text,
+        attachments: target.attachments,
+        selections: target.selections,
+        nonce: Date.now(),
+      },
+    },
+  }));
+}
+
+/**
  * 主进程已就地改写赛马结果卡（人工放行的交付态翻案）→ 同步内存视图：
  * 按 id 原位替换该卡、按 `removedIds` 删除被去重的旧卡。
  *
@@ -1466,6 +1522,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dockFocusSidebar: null,
   sidebarReveal: null,
   rightPanels: {},
+  searchFocusTick: 0,
   workspaceViews: {},
   filePreviewViews: {},
   fsEvents: {},
@@ -1580,8 +1637,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         dshCatalog: {
           models: [],
           presets: [
-            { id: 'standard', label: 'Standard' },
-            { id: 'minimal', label: 'Minimal' },
+            // 不带 label：展示名走 @shared/dshPresets 按 id 解析，与动态清单同口径
+            //（硬写 'Standard' 会让中文界面在兜底路径显示英文，见 DshCatalog 同处注释）。
+            { id: 'standard' },
+            { id: 'minimal' },
           ],
           error: message,
         },
@@ -2284,7 +2343,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 快照在册），这里从持久化消息尾部推导同一口径初值（共享实现
       //  usageSeedFromMessages）；已有实时值（引擎事件先到）不覆盖。
       if (!get().ui[id]?.usage) {
-        const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow);
+        const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow, liveMeta?.branchSeedTokens);
         if (seed && seed.size > 0) {
           mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
           clearOverflowDismissIfResolved(set, get, id, seed);
@@ -2573,6 +2632,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         [sessionId]: { open: false, activeTab: 'files', ...s.rightPanels[sessionId], ...patch },
       },
     }));
+  },
+
+  requestSearchFocus() {
+    set((s) => ({ searchFocusTick: s.searchFocusTick + 1 }));
   },
 
   setWorkspaceView(sessionId, patch) {
@@ -3199,7 +3262,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
       const raw = err instanceof Error ? err.message : String(err);
       const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-      announceSystem(id, `⚠ 切换引擎失败：${(m?.[1] || raw).trim()}`);
+      showToast({ message: `⚠ 切换引擎失败：${(m?.[1] || raw).trim()}`, kind: 'warn' });
     } finally {
       set({ creating: false, creatingEngine: null, engineSwitch: null });
     }
@@ -3236,7 +3299,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const raw = err instanceof Error ? err.message : String(err);
         const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
         // 走 i18n（契约 206）：与移动端同键同占位符（无占位符），细节换行附在第二行。
-        announceSystem(id, `${translate('engineSwitchPrecheckFailed')}\n${(m?.[1] || raw).trim()}`);
+        showToast({ message: `${translate('engineSwitchPrecheckFailed')}\n${(m?.[1] || raw).trim()}`, kind: 'warn' });
       }
       if (plan?.tier === 'over') {
         // 不创建任何会话：把「有损裁剪」这个决定交还用户。**预检锁由 finally 释放** ——
@@ -3265,7 +3328,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   /** 决策框选「正文全留」：显式有损交接（用户自己选的档位，不是我们替他选的）→
-   *  真正 fork 并清决策态。清态放在 fork 之前：fork 失败时公告走 announceSystem，
+   *  真正 fork 并清决策态。清态放在 fork 之前：fork 失败时 Toast 已弹出，
    *  弹窗不该继续挂着（否则用户会以为还没执行）。
    *  2026-09-27：原先并列的「仅带最近 N 轮」已按用户口径删除（整轮丢弃正文）。 */
   /** 决策框选「正文全留」（唯一有损档）：取舍由主进程按预检同一个
@@ -3285,7 +3348,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // **不发必败 IPC**，直接给明确文案（`!== false` 与移动端同解；undefined =
     // 会话未启动过，按支持处理，启动后快照纠正）。
     if (get().sessions.find((m) => m.id === activeSessionId)?.capabilities?.compact === false) {
-      announceSystem(activeSessionId, `⚠️ ${translate('compactUnsupported')}`);
+      showToast({ message: `⚠️ ${translate('compactUnsupported')}`, kind: 'warn' });
       return;
     }
     // 支持引擎的失败仍显性提示（剥掉 ipcRenderer.invoke 的包装前缀取主进程原消息）。
@@ -3294,7 +3357,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-      announceSystem(activeSessionId, `⚠️ ${(m?.[1] || raw).trim()}`);
+      showToast({ message: `⚠️ ${(m?.[1] || raw).trim()}`, kind: 'warn' });
     }
   },
 
@@ -3371,7 +3434,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ? sel0.fileName
           : isAnnotationSelection(sel0)
             ? sel0.instruction
-            : `${sel0.fileName} ${selectionRangeLabel(sel0)}`
+            : isRaceArtifactSelection(sel0)
+              ? sel0.title
+              : `${sel0.fileName} ${selectionRangeLabel(sel0)}`
         : '';
       const title = typedText.slice(0, 24) || selTitle || session.title;
       autoTitleSession(get, set, sessionId, typedText, title);
@@ -3557,7 +3622,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   addSelection(sessionId, sel) {
     set((s) => {
       const list = s.selections[sessionId] ?? [];
-      // 同出处同内容不重复添加（文件按路径+行号，终端按 tab+快照；避免卡片刷屏）。
+      // 同出处同内容不重复添加（文件按路径+行号，终端按 tab+快照，赛马产物按
+      // raceId+类别+正文快照 —— finalPlan 重定稿出新版本后正文变化、允许再引用；
+      // 避免卡片刷屏 —— 同一产物两处入口连点会插两颗相同胶囊）。
       const dup = list.some((x) => {
         if (isAnnotationSelection(sel) || isAnnotationSelection(x)) {
           return isAnnotationSelection(sel) && isAnnotationSelection(x)
@@ -3569,6 +3636,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         if (isCodeSelection(sel) && isCodeSelection(x)) {
           return x.path === sel.path && x.startLine === sel.startLine && x.endLine === sel.endLine;
+        }
+        if (isRaceArtifactSelection(sel) && isRaceArtifactSelection(x)) {
+          return x.raceId === sel.raceId && x.artifactKind === sel.artifactKind && x.text === sel.text;
         }
         return false;
       });
@@ -3613,21 +3683,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const res = await window.cyberslots.sessionCancel(sessionId);
       if (res?.goalPauseFailed) {
         const lang = get().settings?.language ?? 'zh';
-        announceSystem(
-          sessionId,
-          lang === 'zh'
-            ? '⚠ 已发停止，但 goal 暂停失败：引擎可能自动续跑；若再次运行请再点一次停止。'
-            : '⚠ Stop sent, but goal pause failed — the engine may auto-continue; press stop again if it resumes.',
-        );
+        showToast({
+          message:
+            lang === 'zh'
+              ? '⚠ 已发停止，但 goal 暂停失败：引擎可能自动续跑；若再次运行请再点一次停止。'
+              : '⚠ Stop sent, but goal pause failed — the engine may auto-continue; press stop again if it resumes.',
+          kind: 'warn',
+        });
       }
     } catch (err) {
       // 中止被引擎拒绝/请求失败必须显性化 — 静默吞掉的话「点停止没反应」无从排查。
       failed = true;
       const emsg = err instanceof Error ? err.message : String(err);
-      announceSystem(
-        sessionId,
-        (get().settings?.language ?? 'zh') === 'zh' ? `⚠ 中止失败：${emsg}` : `⚠ Cancel failed: ${emsg}`,
-      );
+      showToast({
+        message: (get().settings?.language ?? 'zh') === 'zh' ? `⚠ 中止失败：${emsg}` : `⚠ Cancel failed: ${emsg}`,
+        kind: 'warn',
+      });
     } finally {
       // 请求本身失败 → 立刻复位，允许用户重试；只有请求成功才进入「等待引擎收尾」。
       if (failed) {
@@ -3648,12 +3719,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
         setTimeout(() => {
           if (!get().cancelling[sessionId]) return;
           const lang = get().settings?.language ?? 'zh';
-          announceSystem(
-            sessionId,
-            lang === 'zh'
-              ? '⚠ 引擎长时间未确认停止（回合可能仍在运行）；按钮已恢复，可再次停止或检查引擎。'
-              : '⚠ Engine did not confirm the stop for a long time (the turn may still be running); the button is back — stop again or check the engine.',
-          );
+          showToast({
+            message:
+              lang === 'zh'
+                ? '⚠ 引擎长时间未确认停止（回合可能仍在运行）；按钮已恢复，可再次停止或检查引擎。'
+                : '⚠ Engine did not confirm the stop for a long time (the turn may still be running); the button is back — stop again or check the engine.',
+            kind: 'warn',
+          });
           clearCancelling(set, sessionId);
         }, 15_000),
       );
@@ -3666,12 +3738,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch (err) {
       // 跳过请求失败要显性化；历史批若还在跑，按钮仍可再次点击。
       const emsg = err instanceof Error ? err.message : String(err);
-      announceSystem(
-        sessionId,
-        (get().settings?.language ?? 'zh') === 'zh'
-          ? `⚠ 跳过历史图片转写失败：${emsg}`
-          : `⚠ Failed to skip history image transcription: ${emsg}`,
-      );
+      showToast({
+        message:
+          (get().settings?.language ?? 'zh') === 'zh'
+            ? `⚠ 跳过历史图片转写失败：${emsg}`
+            : `⚠ Failed to skip history image transcription: ${emsg}`,
+        kind: 'warn',
+      });
     }
   },
 
@@ -3698,16 +3771,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 弹窗确认后可能已切走：这里显性化错误，不依赖确认弹窗仍挂载。
       const emsg = err instanceof Error ? err.message : String(err);
       // 主进程库里该提问已不存在 = 本端视图持陈旧历史（另一端回退过、本端截断
-      // 通知漏收/被吞）。这是一次**视图与库分叉**的证据，不只是「回退失败」：
-      // 不收敛的话幽灵气泡会一直留着、用户反复点它反复失败。这里强制重水合对齐
-      //（水合是纯读合并，mergeHydratedMessages 会丢掉库中已无的陈旧段）。
-      if (/未找到该提问|Question message not found/i.test(emsg)) get().hydrateSession(sessionId, { force: true });
-      announceSystem(
-        sessionId,
-        (get().settings?.language ?? 'zh') === 'zh'
-          ? `⚠ 回退失败：${emsg}`
-          : `⚠ Undo failed: ${emsg}`,
-      );
+      // 通知漏收/被吞），**或**该气泡是渲染层本地构造、从未落库的幽灵
+      //（投递期中止/引擎启动失败 → 主进程 appendUser 从未执行）。
+      // 这是一次**视图与库分叉**的证据，不只是「回退失败」：不收敛的话幽灵会
+      // 一直留着、用户反复点它反复失败。两步收口：
+      //  ① 就地按 id 移除该气泡 —— 主进程已**权威否定**这条消息的存在，
+      //     不是启发式判断（同 applySessionMessagesTruncated 的按 id 截断口径）；
+      //  ② 强制重水合对齐 —— 收敛同 id 之外的其它陈旧段（turnId>=0 的跨端幽灵）。
+      // 顺序有讲究：先移除再水合，水合合并时该 id 已不在 live 里，不会被
+      // mergeHydratedMessages 的「保留 turnId===-1 本地消息」规则再放行一次。
+      if (/未找到该提问|Question message not found/i.test(emsg)) {
+        mutateUi(set, sessionId, (ui) => ({
+          ...ui,
+          messages: ui.messages.filter((m) => m.id !== messageId),
+        }));
+        get().hydrateSession(sessionId, { force: true });
+      }
+      showToast({
+        message:
+          (get().settings?.language ?? 'zh') === 'zh'
+            ? `⚠ 回退失败：${emsg}`
+            : `⚠ Undo failed: ${emsg}`,
+        kind: 'warn',
+      });
       throw err;
     } finally {
       set((s) => ({ undoing: { ...s.undoing, [sessionId]: false } }));
@@ -3761,7 +3847,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }));
       }
       // 引擎拒绝/请求失败必须显性化 — 静默吞掉的话「切模型没反应」无从排查。
-      announceSystem(sessionId, `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`);
+      // 但它是**一次性操作反馈**（非会话事实），走瞬态 Toast 而非消息流落盘（契约 306）。
+      showToast({ message: `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
     }
   },
 
@@ -3774,7 +3861,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 设置页，主进程同口径也会抛错。这里**不再**替用户写 settings.subagentRoles
         // ——那把「会话内选一个模型」放大成整引擎角色表写入（跨端并发还会回滚另一端），
         // 且内置角色未存过时 map 不到任何行、整表原样写回等于静默无操作。
-        announceSystem(sessionId, '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改');
+        showToast({ message: '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改', kind: 'warn' });
         return;
       }
       const prev = meta.subagentOverrides?.[engine]?.[slug];
@@ -3826,7 +3913,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             },
           }));
         }
-        announceSystem(sessionId, `⚠ 设置子代理模型失败（${slug}）：${err instanceof Error ? err.message : String(err)}`);
+        showToast({ message: `⚠ 设置子代理模型失败（${slug}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
       }
     },
 
@@ -3845,7 +3932,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
     } catch (err) {
       // Same as setModel: surface failures without optimistic UI updates.
-      announceSystem(activeSessionId, `⚠ 切换权限模式失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({ message: `⚠ 切换权限模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
       return;
     }
   },
@@ -3868,7 +3955,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
     } catch (err) {
       // Same as setMode: surface failures without optimistic UI updates.
-      announceSystem(activeSessionId, `⚠ 切换计划模式失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({ message: `⚠ 切换计划模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
       return;
     }
   },
@@ -4194,12 +4281,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await window.cyberslots.sessionGoalControl(activeSessionId, action);
     } catch (err) {
-      // 失败显性化到消息流 — 静默吞掉「点了没反应」无从排查。
+      // 失败显性化 — 静默吞掉「点了没反应」无从排查；瞬态反馈走 Toast（契约 306）。
       const emsg = err instanceof Error ? err.message : String(err);
-      announceSystem(
-        activeSessionId,
-        (get().settings?.language ?? 'zh') === 'zh' ? `⚠ Goal 操作失败：${emsg}` : `⚠ Goal control failed: ${emsg}`,
-      );
+      showToast({
+        message: (get().settings?.language ?? 'zh') === 'zh' ? `⚠ Goal 操作失败：${emsg}` : `⚠ Goal control failed: ${emsg}`,
+        kind: 'warn',
+      });
     }
   },
 
@@ -4489,7 +4576,10 @@ type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
 type GetFn = () => ChatState;
 
 /** 向指定会话发一条系统公告：主进程 appendSystemText 落库 + noteAppended 回声
- *  进视图（渲染层不再本地插入、不再落盘）。切换失败/中止异常等提示共用。 */
+ *  进视图（渲染层不再本地插入、不再落盘）。
+ *  **适用面**：只承载「会话事实/持久成果」类公告（赛马交付、额度自动切号、
+ *  上下文降级披露等）。一次性的操作失败/回执属瞬态 UI 反馈，一律走
+ *  `showToast`（契约 306），严禁经此落盘。 */
 export function announceSystem(sessionId: string, text: string): void {
   // 主进程落库 + noteAppended 回声进视图；会话已删等拒绝静默（公告级，不打断调用方）。
   void window.cyberslots.sessionAppendNote(sessionId, text).catch(() => undefined);
@@ -5120,6 +5210,15 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       mutateUi(set, sessionId, (ui) =>
         ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
       );
+      return;
+    case 'session.dispatchAborted':
+      // 投递期中止：主进程确认这条从未送达引擎（persisted=false 时库中也无），
+      // 撤气泡 + 回填输入框 —— 乐观气泡的唯一收敛信号（详见 applySessionDispatchAborted）。
+      applySessionDispatchAborted(set, get, {
+        sessionId,
+        ...(event.messageId ? { messageId: event.messageId } : {}),
+        origin: event.origin,
+      });
       return;
     case 'background.status': {
       // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数

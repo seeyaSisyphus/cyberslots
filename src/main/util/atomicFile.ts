@@ -29,6 +29,21 @@ function isRetriableRenameError(err: unknown): boolean {
   return process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
 }
 
+/** 本次进程内 tmp 序号：让每次写的 tmp 路径**互不相同**。
+ *
+ *  为什么必须唯一（2026-10-01 实测数据丢失）：旧实现固定用 `${file}.tmp`，两个
+ *  并发写同一目标时共用同一个 tmp —— 先完成的那次 rename **吃掉**了 tmp，后到者
+ *  再 rename 即 `ENOENT: rename <file>.tmp`（本机 `messageStore persist failed`
+ *  55 条实证：`ENOENT rename *.json.tmp` 与 `EPERM open *.journal.jsonl`），
+ *  该次写入的数据**静默丢失**（本机 `b26049dc` 会话的 user turnId 序列因此缺整个
+ *  turn 5）。另外任一方失败时的 `rm(tmp)` 清理还会删掉对方正在写的 tmp。
+ *  唯一化后「谁写谁的」：失败的清理只删自己那份，不可能误伤并发写。 */
+let tmpSeq = 0;
+function uniqueTmp(file: string): string {
+  tmpSeq = (tmpSeq + 1) % Number.MAX_SAFE_INTEGER;
+  return `${file}.tmp-${process.pid}-${tmpSeq}`;
+}
+
 /** Node 主线程允许 Atomics.wait（浏览器主线程禁止）——同步退避的唯一安全手段。 */
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -36,7 +51,7 @@ function sleepSync(ms: number): void {
 
 /** 原子写文本：tmp 写入失败（如 ENOSPC）时旧文件不被触碰；rename 失败同样清理 tmp。 */
 export function writeFileAtomicSync(file: string, data: string): void {
-  const tmp = `${file}.tmp`;
+  const tmp = uniqueTmp(file);
   try {
     writeFileSync(tmp, data, 'utf8');
     for (let attempt = 0; ; attempt++) {
@@ -75,9 +90,10 @@ export async function renameWithRetry(from: string, to: string): Promise<void> {
   }
 }
 
-/** 异步原子写：与 sync 同口径（tmp → rename + Windows 占用退避），退避用 await 不阻塞事件循环。 */
+/** 异步原子写：与 sync 同口径（tmp → rename + Windows 占用退避），退避用 await 不阻塞事件循环。
+ *  tmp 路径同样按次唯一（见 uniqueTmp 注释：共用 `${file}.tmp` 会让并发写互相吃掉）。 */
 export async function writeFileAtomic(file: string, data: string): Promise<void> {
-  const tmp = `${file}.tmp`;
+  const tmp = uniqueTmp(file);
   try {
     await fsp.writeFile(tmp, data, 'utf8');
     await renameWithRetry(tmp, file);

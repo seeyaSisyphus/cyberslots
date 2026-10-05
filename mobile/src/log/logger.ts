@@ -21,7 +21,7 @@
 
 import { BOOT_MARKS } from '@shared/bootTrace';
 
-import { endBoot, mark, recordError } from './bootTrace';
+import { endBoot, mark, reachedReady, recordError } from './bootTrace';
 
 export type MobileLogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -160,9 +160,21 @@ export function installMobileLogHandlers(): void {
       flush();
     }
   });
-  window.addEventListener('pagehide', () => {
-    // 先标 clean 再冲刷：endBoot 是「本次启动正常结束」的唯一证据。
-    endBoot();
+  window.addEventListener('pagehide', (e) => {
+    // **只在真正卸载时**标 clean（2026-09-30 真机修正）。
+    //
+    // pagehide 会在三种截然不同的场景触发，其中两种**不是**「正常结束」：
+    //  ① 用户主动划掉/关闭 → 正常；
+    //  ② 进 bfcache（`e.persisted === true`）→ 页面会被原样恢复，不是结束；
+    //  ③ **被系统回收 / 进程被杀前的通告** → 异常，正是我们要抓的闪退。
+    // 原来无条件 `endBoot()` 会把 ②③ 一并标成 clean，让它们下次启动被判
+    // 「正常结束」而**完全不上报** —— 真机实测「认证成功后只活 3–6 秒、用户几秒后
+    // 又重开」的成串连击（09-03/09-04/09-22 等，间隔 0–29s）恰好落在这一类。
+    //
+    // 判据：`persisted` 为假才视为真卸载。②由 persisted 挡掉；③与①在事件层面
+    // 无法区分，故仅在**已到达 ready**（页面确实可用过）时才敢标 clean —— 未到
+    // ready 就 pagehide 说明页面还没能用就被收走，保持「未正常结束」交由分类判异常。
+    if (e.persisted !== true && reachedReady()) endBoot();
     flush();
   });
 }

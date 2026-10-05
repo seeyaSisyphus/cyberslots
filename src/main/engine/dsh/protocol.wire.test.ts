@@ -13,7 +13,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { commandsExecuteArgs, followOpenPayload, normalizeEventsItem, normalizeFollowItem, parseSessionProjections, sessionProjectionsArgs } from './protocol';
+import { commandsExecuteArgs, followOpenPayload, followStreamId, normalizeEventsItem, normalizeFollowItem, normalizeSubagentMode, parseSessionProjections, parseSubagentDetail, sessionProjectionsArgs, subagentFollowOpenPayload, subagentFollowStreamId } from './protocol';
 
 /** 构造一帧 assistant-stream（默认 chunk 形）。 */
 function chunkFrame(chunk: unknown): Record<string, unknown> {
@@ -49,6 +49,30 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     expect(followOpenPayload('ses1')).toEqual({
       args: { request: { address: { kind: 'session', sessionId: 'ses1' }, assistantStream: true } },
     });
+  });
+
+  it('子代理 follow：address.kind=subagent（parent/child/mode 三件套，官方 openChild 同款）', () => {
+    expect(subagentFollowOpenPayload('parent-1', 'child-1', 'continuable')).toEqual({
+      args: {
+        request: {
+          address: { kind: 'subagent', parentSessionId: 'parent-1', childSessionId: 'child-1', mode: 'continuable' },
+          assistantStream: true,
+        },
+      },
+    });
+  });
+
+  it('子代理 follow 的 streamId 与会话流分域（同一 WS 多路复用不碰撞）', () => {
+    expect(subagentFollowStreamId('child-1')).toBe('subfollow:child-1');
+    expect(followStreamId('child-1')).toBe('follow:child-1');
+    expect(subagentFollowStreamId('child-1')).not.toBe(followStreamId('child-1'));
+  });
+
+  it('catalog 的 mode → 地址值域：未知/缺省/垃圾值一律收敛 unknown（绝不猜）', () => {
+    expect(normalizeSubagentMode('continuable')).toBe('continuable');
+    expect(normalizeSubagentMode('one-shot')).toBe('one-shot');
+    expect(normalizeSubagentMode(undefined)).toBe('unknown');
+    expect(normalizeSubagentMode('future-mode')).toBe('unknown');
   });
 
   it('commands/execute 第三参 = submittedAttachments（旧名 images 会被 exact-keys 拒绝）', () => {
@@ -239,6 +263,41 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
   it('未知事件仍走 unknown 记账', () => {
     expect(normalizeFollowItem('ses1', { type: 'event', event: { type: 'future/thing', seq: 11, time: 3, data: {} } }))
       .toMatchObject({ kind: 'unknown', frameType: 'event:future/thing' });
+  });
+
+  // 动态工作流四事件（运行树唯一载体）：实测载荷逐字（会话 session-a9e6949b）。
+  it('★ tool-workflow/* 四事件归一化（含成员序号与外层日志 seq 不撞键）', () => {
+    const at = (event: unknown) => normalizeFollowItem('ses1', { type: 'event', event });
+    expect(at({ type: 'tool-workflow/run-start', seq: 1074, time: 1, data: { runId: 'r1', name: 'audit' } }))
+      .toMatchObject({ kind: 'workflowRunStart', sessionId: 'ses1', runId: 'r1', name: 'audit', seq: 1074 });
+    // 载荷 seq=2 是**成员序号**，必须落到 memberSeq；外层日志 seq=1082 落到 seq（不互相覆写）。
+    expect(at({ type: 'tool-workflow/agent-start', seq: 1082, time: 2, data: { runId: 'r1', seq: 2, label: 'audit 35', phase: 'Per-version audit', childId: 'c1' } }))
+      .toMatchObject({ kind: 'workflowAgentStart', sessionId: 'ses1', runId: 'r1', memberSeq: 2, label: 'audit 35', phase: 'Per-version audit', childId: 'c1', seq: 1082 });
+    expect(at({ type: 'tool-workflow/agent-end', seq: 1093, time: 3, data: { runId: 'r1', seq: 2, outcome: 'failed' } }))
+      .toMatchObject({ kind: 'workflowAgentEnd', sessionId: 'ses1', runId: 'r1', memberSeq: 2, outcome: 'failed', seq: 1093 });
+    expect(at({ type: 'tool-workflow/run-end', seq: 1144, time: 4, data: { runId: 'r1', stopReason: 'error' } }))
+      .toMatchObject({ kind: 'workflowRunEnd', sessionId: 'ses1', runId: 'r1', stopReason: 'error', seq: 1144 });
+  });
+
+  it('★ tool-workflow/* 缺关键字段降级 unknown（不静默）', () => {
+    const at = (event: unknown) => normalizeFollowItem('ses1', { type: 'event', event });
+    expect(at({ type: 'tool-workflow/run-start', seq: 1, time: 1, data: { name: 'no-run-id' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/run-start:no-runId' });
+    expect(at({ type: 'tool-workflow/agent-start', seq: 2, time: 2, data: { runId: 'r1', label: 'x' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/agent-start:bad-payload' });
+    expect(at({ type: 'tool-workflow/agent-end', seq: 3, time: 3, data: { runId: 'r1' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/agent-end:bad-payload' });
+    expect(at({ type: 'tool-workflow/run-end', seq: 4, time: 4, data: { stopReason: 'completed' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/run-end:no-runId' });
+  });
+
+  it('agent-start 无 phase：不塞 phaseTitle 键（缺失与空串可判）', () => {
+    const evt = normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'tool-workflow/agent-start', seq: 9, time: 1, data: { runId: 'r1', seq: 1, label: 'solo', childId: 'c9' } },
+    });
+    expect(evt).toMatchObject({ kind: 'workflowAgentStart', memberSeq: 1, childId: 'c9' });
+    expect((evt as { phase?: string }).phase).toBeUndefined();
   });
 
   // dsh goal（长任务模式）：`goal/change` 全量快照 → goal.update。
@@ -479,5 +538,164 @@ describe('dsh protocol · session/projections 投影读取', () => {
 
   it('args 形 = {request:{sessionId}}（session/* 恒单 request 参数）', () => {
     expect(sessionProjectionsArgs('ses1')).toEqual({ request: { sessionId: 'ses1' } });
+  });
+});
+
+// ★ 子代理**子会话**明细（`session/projections(childId)`）—— 父流拿不到的模型与过程。
+// 帧形取自真机探针（真派发一个子代理后读其子会话）：
+//   modelSelection = {lastUsed:{provider:'deepseek-official',model:'deepseek-flash',
+//                     reasoningEffort:'high'}, next:{...同值}}
+//   turnOutline    = [{turn:1, seq:4, prompt:'只回复 OK', response:'OK'}]
+describe('dsh protocol · 子代理子会话明细', () => {
+  const childProj = (over: Record<string, unknown> = {}) => ({
+    asOfSeq: 9,
+    values: {
+      modelSelection: {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+        next: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+      },
+      turnOutline: [{ turn: 1, seq: 4, prompt: '只回复 OK', response: 'OK' }],
+      ...over,
+    },
+  });
+
+  it('★ 真机帧形 → 模型取 lastUsed（`provider/model`）+ 逐回合过程', () => {
+    // `lastUsed.reasoningEffort` 与回合的 `prompt` 刻意**不入详情**：卡面没有它们的
+    // 消费方（无思考档徽标位；任务书已在 taskPrompt、续跑指令无展示位），按本仓
+    // 「无消费方的字段删除而非保留」纪律不解析（wire 帧里带着，证明「被忽略」）。
+    expect(parseSubagentDetail(childProj())).toEqual({
+      model: 'deepseek-official/deepseek-flash',
+      turns: [{ turn: 1, response: 'OK' }],
+    });
+  });
+
+  it('★ 模型取 lastUsed 而非 next（语义：它**实际用了**哪个，不是下一个用哪个）', () => {
+    const v = parseSubagentDetail({
+      values: {
+        modelSelection: {
+          lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          next: { provider: 'deepseek-official', model: 'deepseek-reasoner' },
+        },
+      },
+    });
+    expect(v).toEqual({ model: 'deepseek-official/deepseek-flash' });
+  });
+
+  it('子代理还没发过请求（无 lastUsed）→ 不报模型（不拿 next 冒充实测）', () => {
+    const v = parseSubagentDetail({ values: { modelSelection: { next: { provider: 'p', model: 'm' } } } });
+    expect(v).toBeNull();
+  });
+
+  it('无 turnOutline / 回合缺 response → 不产过程（不造空回合）', () => {
+    expect(parseSubagentDetail({ values: { modelSelection: { lastUsed: { provider: 'p', model: 'm' } }, turnOutline: [] } }))
+      .toEqual({ model: 'p/m' });
+    expect(parseSubagentDetail({ values: { turnOutline: [{ turn: 1, prompt: 'x' }] } })).toBeNull();
+  });
+
+  it('★ tokenUsage 四桶求和 → totalTokens（wire 形态 = 引擎对**本会话**用量样本的折叠）', () => {
+    const v = parseSubagentDetail(childProj({
+      tokenUsage: { uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23 },
+    }));
+    expect(v?.totalTokens).toBe(623);
+  });
+
+  it('tokenUsage 四桶全零 → 不产 totalTokens（无样本 ≠ 消耗 0，绝不填 0 冒充测到）', () => {
+    const v = parseSubagentDetail(childProj({
+      tokenUsage: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+    }));
+    expect(v).not.toBeNull(); // 模型/过程仍在（三样各自独立）
+    expect(v?.totalTokens).toBeUndefined();
+  });
+
+  it('tokenUsage 畸形（非对象 / 桶非数字 / 部分桶缺失）→ 按 0 计且不抛', () => {
+    expect(parseSubagentDetail(childProj({ tokenUsage: 'nope' }))?.totalTokens).toBeUndefined();
+    const v = parseSubagentDetail(childProj({ tokenUsage: { uncachedInputTokens: 'x', outputTokens: 7 } }));
+    expect(v?.totalTokens).toBe(7);
+  });
+
+  it('形状异常一律 null（不臆造）', () => {
+    expect(parseSubagentDetail(null)).toBeNull();
+    expect(parseSubagentDetail('nope')).toBeNull();
+    expect(parseSubagentDetail({ values: {} })).toBeNull();
+  });
+});
+
+/**
+ * `todo/write` → `todoWrite` 归一化（2026-10-02 接线）。
+ *
+ * 该事件此前在 `KNOWN_IGNORED_SESSION_EVENTS` 里被**静默**（旧判断「dsh 无原生
+ * 计划通道」），但 `tool-todo` 插件（standard/ptc/cordis 挂载）确实发这条全量快照，
+ * 载荷 `{ todos: TodoItem[] }` 与 CyberSlots 的 `PlanEntry` 几乎同形 —— 静默会让
+ * dsh 会话的「待办」行条永不出现（其余 5 家引擎都有）。
+ */
+describe('dsh todo/write 归一化', () => {
+  const frame = (data: unknown): Record<string, unknown> => ({
+    type: 'event',
+    event: { type: 'todo/write', seq: 7, time: 3, data },
+  });
+
+  // ⚠ 本组守的是「`case 'todo/write'` 显式分支存在」——**不是**「不在 KNOWN_IGNORED」。
+  // 显式 case 早于 `default` 里的静默表检查，故把该事件加回 KNOWN_IGNORED 是 **no-op**
+  //（对抗评审实测：6 条仍全绿）。真正会让本组转红的变异是**删除 `case 'todo/write'`**
+  //（删后落 default → unknown）。从 KNOWN_IGNORED 移除它仍是**必要**的（该表语义是
+  //「刻意忽略」，留着自相矛盾），但它不是本组测试的守护对象。
+  it('★ 帧归一为 todoWrite 事件（显式 case 分支，不再落 default 被吞）', () => {
+    const evt = normalizeFollowItem('ses1', frame({ todos: [{ content: '接线', status: 'in_progress' }] }));
+    // seq 由 normalizeWireEvent 从帧上附加（event.seq = 7）。
+    expect(evt).toEqual({
+      kind: 'todoWrite',
+      sessionId: 'ses1',
+      todos: [{ content: '接线', status: 'in_progress' }],
+      seq: 7,
+    });
+  });
+
+  it('status 三态直传（与 PlanEntry 值域逐字相同，不做映射）', () => {
+    const evt = normalizeFollowItem('ses1', frame({
+      todos: [
+        { content: 'a', status: 'pending' },
+        { content: 'b', status: 'in_progress' },
+        { content: 'c', status: 'completed' },
+      ],
+    }));
+    expect(evt).toMatchObject({ kind: 'todoWrite' });
+    expect((evt as { todos: Array<{ status: string }> }).todos.map((t) => t.status)).toEqual([
+      'pending', 'in_progress', 'completed',
+    ]);
+  });
+
+  it('★ 未知 status 收敛为 pending（保守侧：不把未知态谎报成「进行中/已完成」）', () => {
+    const evt = normalizeFollowItem('ses1', frame({ todos: [{ content: 'x', status: 'blocked' }] }));
+    expect((evt as { todos: Array<{ status: string }> }).todos).toEqual([{ content: 'x', status: 'pending' }]);
+  });
+
+  it('★ 缺 content 的条目丢弃（渲染层按 content 显示，空条目会变成一行空白）', () => {
+    const evt = normalizeFollowItem('ses1', frame({
+      todos: [{ content: '', status: 'pending' }, { status: 'pending' }, { content: '留下我', status: 'pending' }, null, 'nope'],
+    }));
+    expect((evt as { todos: Array<{ content: string }> }).todos).toEqual([{ content: '留下我', status: 'pending' }]);
+  });
+
+  it('★ 空数组 = 清空清单（不是 null、不是 unknown —— 消费端据此收起行条）', () => {
+    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7 });
+  });
+
+  it('★ 畸形载荷（todos 缺键/非数组）= 协议漂移 → 落 unknown 记账，**不**谎报成「清空」', () => {
+    // 若把畸形一律收敛成 `todos: []`，一次上游改名会被下游读成「用户清空了待办」
+    // 而静默收起行条 —— 正是「静默失效」最难查的形态（对照 normalizeSubagentCatalog
+    // 对缺 childId 的处理：return null → compatAudit）。
+    for (const bad of [{}, { todos: 'nope' }, { todos: null }, { todos: 42 }]) {
+      const evt = normalizeFollowItem('ses1', frame(bad));
+      expect(evt).toMatchObject({ kind: 'unknown', frameType: 'event:todo/write:bad-payload' });
+    }
+  });
+
+  it('★ 合法空数组仍产出 todoWrite（清空清单，与畸形载荷区分）', () => {
+    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7 });
+  });
+
+  it('★ 纯空白 content 一并丢弃（与上游 toTodoList 的 trim() 口径一致）', () => {
+    const evt = normalizeFollowItem('ses1', frame({ todos: [{ content: '   ', status: 'pending' }, { content: ' 留下 ', status: 'pending' }] }));
+    expect((evt as { todos: Array<{ content: string }> }).todos).toEqual([{ content: '留下', status: 'pending' }]);
   });
 });

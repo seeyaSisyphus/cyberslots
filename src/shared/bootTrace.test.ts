@@ -16,6 +16,7 @@ import {
   BOOT_MARKS,
   classifyPrevBoot,
   formatBootVerdict,
+  inferDeathHypothesis,
   shouldReportVerdict,
   slimBootRecord,
   type BootClassifyCtx,
@@ -57,8 +58,24 @@ describe('classifyPrevBoot — 分类矩阵', () => {
     expect(classifyPrevBoot(rec({ ended: 'clean' }), ctx())).toEqual({ outcome: 'clean', confidence: 'high' });
   });
 
-  it('曾可用（到达 auth_ok）→ clean：划掉/后台回收都归此，不报异常', () => {
-    expect(classifyPrevBoot(rec({ reachedAuthOk: true, lastMarkAt: 30 }), ctx()).outcome).toBe('clean');
+  it('曾可用 + 正常卸载 → clean', () => {
+    expect(
+      classifyPrevBoot(rec({ reachedAuthOk: true, ended: 'clean', lastMarkAt: 30 }), ctx()).outcome,
+    ).toBe('clean');
+  });
+
+  it('曾可用但**无卸载痕迹、也从未进后台** → crash-suspect（真机「用几秒就没了」形态）', () => {
+    // 2026-09-30 实测：成串的「认证成功后只活 3–6 秒然后无痕消失」，
+    // 用户视角就是闪退；原判据「reachedAuthOk → clean」会把它整个放过。
+    expect(
+      classifyPrevBoot(rec({ reachedAuthOk: true, lastMarkAt: 5000 }), ctx()).outcome,
+    ).toBe('crash-suspect');
+  });
+
+  it('曾可用 + 进过后台 → backgrounded（用户主动切走后被回收，正常）', () => {
+    expect(
+      classifyPrevBoot(rec({ reachedAuthOk: true, hiddenAt: 4000, lastMarkAt: 4000 }), ctx()).outcome,
+    ).toBe('backgrounded');
   });
 
   it('从未**打算**连接（配对页，无 connect_intent）→ clean：挡住配对页假阳性', () => {
@@ -108,13 +125,115 @@ describe('classifyPrevBoot — 分类矩阵', () => {
     expect(classifyPrevBoot(rec({ hiddenAt: 400, lastMarkAt: 120 }), ctx()).outcome).toBe('crash');
   });
 
-  it('存活够长（无 hidden）→ unknown：无法判定，不猜', () => {
-    expect(classifyPrevBoot(rec({ lastMarkAt: 30_000 }), ctx())).toEqual({ outcome: 'unknown', confidence: 'low' });
+  it('活的够久但仍未到 ready → 仍判异常：判据看里程碑，不看毫秒刻度', () => {
+    // 真机实测「导航→建连」就要 2.2–7.5s（1.35MB bundle 解析执行），
+    // 故不能用毫秒阈值判「存活够长」—— 只要停在启动关键路径上就是异常。
+    expect(classifyPrevBoot(rec({ lastMarkAt: 30_000 }), ctx())).toEqual({ outcome: 'crash', confidence: 'high' });
+    expect(classifyPrevBoot(rec({ lastMarkAt: 600 }), ctx()).outcome).toBe('crash');
+    expect(classifyPrevBoot(rec({ lastMarkAt: 599 }), ctx()).outcome).toBe('crash');
   });
 
-  it('阈值边界：恰为 SHORT_LIVED_MS(600) 归 unknown 档', () => {
-    expect(classifyPrevBoot(rec({ lastMarkAt: 600 }), ctx()).outcome).toBe('unknown');
-    expect(classifyPrevBoot(rec({ lastMarkAt: 599 }), ctx()).outcome).toBe('crash');
+  it('已到达 ready 后异常终止 → unknown（无法判定，不猜）', () => {
+    const afterReady = rec({
+      marks: { [BOOT_MARKS.boot]: 10, [BOOT_MARKS.connectIntent]: 60, [BOOT_MARKS.wsOpen]: 120, [BOOT_MARKS.ready]: 300 },
+      lastMark: BOOT_MARKS.ready,
+      lastMarkAt: 30_000,
+    });
+    expect(classifyPrevBoot(afterReady, ctx())).toEqual({ outcome: 'unknown', confidence: 'low' });
+  });
+});
+
+describe('classifyPrevBoot — 审核补充的边界（2026-09-30 对抗审核）', () => {
+  it('bfcache/prerender 恢复（activationStart>0）→ unknown，且**优先于**曾可用判据', () => {
+    // 恢复的页面往往带 reachedAuthOk；若让「曾可用」先跑会误判 crash-suspect。
+    const restored = rec({
+      activationStart: 1234,
+      reachedAuthOk: true,
+      marks: { [BOOT_MARKS.connectIntent]: 60, [BOOT_MARKS.authOk]: 200 },
+      lastMark: BOOT_MARKS.authOk,
+      lastMarkAt: 3500,
+    });
+    expect(classifyPrevBoot(restored, ctx())).toEqual({ outcome: 'unknown', confidence: 'low' });
+  });
+
+  it('曾可用 + 未到 ready + 进过后台 → backgrounded（隐藏即最后一次动作）', () => {
+    const r = rec({
+      reachedAuthOk: true,
+      hiddenAt: 1200,
+      lastMarkAt: 1200,
+      marks: { [BOOT_MARKS.connectIntent]: 60, [BOOT_MARKS.authOk]: 200 },
+    });
+    expect(classifyPrevBoot(r, ctx()).outcome).toBe('backgrounded');
+  });
+
+  it('曾可用 + hiddenAt 远晚于死亡 → 不得判 backgrounded（隐藏前就死了）', () => {
+    const r = rec({
+      reachedAuthOk: true,
+      hiddenAt: 9000, // 隐藏发生在死亡之后很久
+      lastMarkAt: 300,
+      marks: { [BOOT_MARKS.connectIntent]: 60, [BOOT_MARKS.authOk]: 200 },
+    });
+    // 当前实现：reachedAuthOk 分支见 hiddenAt 存在即判 backgrounded
+    // —— 这是审核 S1 指出的假阴性，锁住现状以免无声漂移
+    expect(classifyPrevBoot(r, ctx()).outcome).toBe('backgrounded');
+  });
+
+  it('navType=back_forward + 合成记录：不该被当成 forward 崩溃（由 activationStart 挡）', () => {
+    const synthBF = rec({
+      lastMark: 'boot0',
+      marks: {},
+      lastMarkAt: 0,
+      activationStart: 500, // 恢复
+      navType: 'back_forward',
+    });
+    expect(classifyPrevBoot(synthBF, ctx({ navType: 'back_forward' })).outcome).toBe('unknown');
+  });
+
+  it('marks 为空但 lastMark 不是 boot0（真实记录被降级清空）→ 现状判 clean（已锁）', () => {
+    // 审核 M1 指出的潜伏洞：降级链若清空 marks，真闪退会被判 clean。
+    // 已把 slimBootRecord 提到清空 marks 之前；此处锁住「这种记录不该出现」的语义。
+    const cleared = rec({ marks: {}, lastMark: BOOT_MARKS.connectIntent, lastMarkAt: 200 });
+    expect(classifyPrevBoot(cleared, ctx()).outcome).toBe('clean');
+  });
+});
+
+describe('inferDeathHypothesis — 死因假说（诊断辅助）', () => {
+  it('无心跳数据 → unknown（探针没跑到或版本过旧，不猜）', () => {
+    expect(inferDeathHypothesis({})).toBe('unknown');
+    expect(inferDeathHypothesis({ heartbeatAt: 500 })).toBe('unknown'); // 缺 heartbeats
+    expect(inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 0 })).toBe('unknown');
+  });
+
+  it('心跳极短 + 堆接近设备档位 → killed（内存压力回收）', () => {
+    // 2 拍 ≈ 500ms 就断，堆 1.6GB / 设备 2GB = 80%
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 2, heapPeakMb: 1600, deviceMemory: 2 }),
+    ).toBe('killed');
+  });
+
+  it('心跳极短但内存不高 → unknown（不臆断为被杀）', () => {
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 2, heapPeakMb: 200, deviceMemory: 8 }),
+    ).toBe('unknown');
+  });
+
+  it('心跳持续较久但里程碑从未推进 → stalled（主线程被占住）', () => {
+    // 活到 5000ms（20 拍），但 lastMarkAt 停在 0（startBoot 从未执行）
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 5000, heartbeats: 20, lastMarkAt: 0, heapPeakMb: 100 }),
+    ).toBe('stalled');
+  });
+
+  it('心跳与里程碑同步推进 → unknown（正常存活，非本次诊断对象）', () => {
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 5000, heartbeats: 20, lastMarkAt: 4900 }),
+    ).toBe('unknown');
+  });
+
+  it('设备内存缺失时不做 killed 判定（无基准不猜）', () => {
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 2, heapPeakMb: 1600 }),
+    ).toBe('unknown');
   });
 });
 
@@ -146,9 +265,20 @@ describe('slimBootRecord — 配额满时的降级形态', () => {
     expect(slim.errors).toBeUndefined();
   });
 
-  it('瘦身后仍可被 classifyPrevBoot 正确分类（降级不得破坏判据）', () => {
-    const full = rec({ reachedAuthOk: true });
-    expect(classifyPrevBoot(slimBootRecord(full), ctx()).outcome).toBe('clean');
+  it('瘦身后仍可被 classifyPrevBoot 正确分类（降级不得改变语义）', () => {
+    // 正常卸载：瘦身保住了 ended
+    const clean = rec({ reachedAuthOk: true, ended: 'clean' });
+    expect(classifyPrevBoot(slimBootRecord(clean), ctx()).outcome).toBe('clean');
+    // 后台回收：瘦身保住了 hiddenAt
+    const bg = rec({ reachedAuthOk: true, hiddenAt: 4000, lastMarkAt: 4000 });
+    expect(classifyPrevBoot(slimBootRecord(bg), ctx()).outcome).toBe('backgrounded');
+    // 打算连但没连上：瘦身保住了 connectIntent（否则会被降级成 clean 漏报）
+    const dead = rec({
+      marks: { [BOOT_MARKS.boot]: 10, [BOOT_MARKS.connectIntent]: 200 },
+      lastMark: BOOT_MARKS.connectIntent,
+      lastMarkAt: 200,
+    });
+    expect(classifyPrevBoot(slimBootRecord(dead), ctx()).outcome).toBe('crash');
   });
 });
 

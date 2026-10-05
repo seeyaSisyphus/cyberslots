@@ -1,16 +1,15 @@
 /**
  * MissionControl — One-Man Army 看板（无活动会话时的首页）。
- * 三列看板（执行中 / 等待指令 / 最近完成）+ 搜索
- * + 赛马泳道 + cron 任务条 + 键盘流（j/k/Enter/a/s，/ 聚焦搜索）。
+ * 双区工作台（活跃工作台自适应双列平铺 + 成果流水线）
+ * + 赛马泳道 + cron 任务条 + 键盘流（j/k/Enter/a/s）。
  * 所有卡面操作都不必切入会话；纯增量渲染，不触碰消息持久化路径。
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlarmClock,
   CircleAlert,
   CircleCheck,
-  Inbox,
   Info,
   LayoutDashboard,
   OctagonX,
@@ -22,7 +21,7 @@ import {
 
 import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
-import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived, raceTerminalNeedsAttention } from '@shared/race';
+import { RACE_STAGE_ORDER, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -121,15 +120,11 @@ export default function MissionControl(): JSX.Element {
   // 主进程侧投递在途（cron/赛马等来源无 sending）——同样归入「进行中」泳道。
   const dispatching = useChatStore((s) => s.dispatching);
   const cancelling = useChatStore((s) => s.cancelling);
-  const lastActivity = useChatStore((s) => s.lastActivity);
   const races = useRaceStore((s) => s.races);
-  const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [confirmStopAll, setConfirmStopAll] = useState(false);
   useEscClose(confirmStopAll, () => setConfirmStopAll(false));
   const [resumeAllBusy, setResumeAllBusy] = useState(false);
-  const searchRef = useRef<HTMLInputElement>(null);
-
   // ------------------------------------------------------------ grouping
 
   // 切引擎 chained 分支「接管」父会话：沿 parentId 链折叠，只显示链上最新叶子，
@@ -143,22 +138,12 @@ export default function MissionControl(): JSX.Element {
   // 宿主对话已归档或已删除的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
   const liveSessionIds = useMemo(() => new Set(sessions.filter((s) => !s.archived).map((s) => s.id)), [sessions]);
   const isHostHidden = (g: RaceGroup): boolean => !!g.parentSessionId && !liveSessionIds.has(g.parentSessionId);
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return visible;
-    return visible.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        s.cwd.toLowerCase().includes(q) ||
-        (lastActivity[s.id] ?? '').toLowerCase().includes(q),
-    );
-  }, [visible, query, lastActivity]);
 
   // 进行中泳道稳定排序的上一次快照 — 跨渲染记住列内相对顺序，
   // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）。
   const runningOrderRef = useRef<SessionMeta[]>([]);
   const columns = useMemo(() => {
-    const { running, inbox, interrupted, done } = partitionBoardSessions(filtered, sending, dispatching);
+    const { running, inbox, interrupted, done } = partitionBoardSessions(visible, sending, dispatching);
     // 家族时间戳：子分支活动把整棵树浮上来，但父卡自身时间保持真实。
     // 必须基于全量 sessions 计算 —— 看板已折叠 chained 祖先、滤掉赛马角色/
     // sidechat/归档成员，这些不可见子孙的活动仍应把父卡顶到最新（与侧栏/
@@ -174,7 +159,7 @@ export default function MissionControl(): JSX.Element {
     interrupted.sort(byUpdated);
     done.sort(byCompletionDesc);
     return { running, inbox, interrupted, done: done.slice(0, 30) };
-  }, [filtered, sending, dispatching, sessions]);
+  }, [visible, sending, dispatching, sessions]);
   // 任一 running 会话的中止请求在途 → 全部停止按钮进入进行中态。
   const stopAllBusy = useMemo(
     () => columns.running.some((s) => cancelling[s.id]),
@@ -194,14 +179,6 @@ export default function MissionControl(): JSX.Element {
     }
   };
 
-  /** 等你决策的赛马（judging 且未选采纳策略）→ 进待办列头部。 */
-  const decisionRaces = useMemo(
-    () =>
-      Object.values(races)
-        .filter((g) => raceAwaitingDecision(g) && !isHostHidden(g))
-        .sort((a, b) => b.updatedAt - a.updatedAt),
-    [races, liveSessionIds],
-  );
   /** 进行中的赛马（非终态）→ 泳道条。
    *  另收「终态但需人工处理」的场次（修复预算耗尽未交付）：它此前从赛马栏
    *  消失得无影无踪，用户只能去对话页碰运气。**不进待办泳道**（那是会话的
@@ -222,24 +199,18 @@ export default function MissionControl(): JSX.Element {
 
   const flat = useMemo<FlatItem[]>(() => {
     const list: FlatItem[] = [];
-    for (const s of columns.running) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
-    for (const g of decisionRaces) list.push({ key: `r:${g.id}`, kind: 'race', id: g.id });
-    for (const s of columns.interrupted) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     for (const s of columns.inbox) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
+    for (const s of columns.interrupted) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
+    for (const s of columns.running) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     for (const s of columns.done) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     return list;
-  }, [columns, decisionRaces]);
+  }, [columns]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const el = e.target as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === '/') {
-        e.preventDefault();
-        searchRef.current?.focus();
-        return;
-      }
       if (flat.length === 0) return;
       const idx = flat.findIndex((f) => f.key === selectedKey);
       if (e.key === 'j' || e.key === 'ArrowDown') {
@@ -286,113 +257,128 @@ export default function MissionControl(): JSX.Element {
 
   return (
     <div className="view-enter flex h-full flex-col overflow-hidden">
-      {/* 头部：标题 + 搜索 — h-12 与会话头部同高，内容中线 y=64（40 标题条 + 24），
+      {/* 头部：标题 — h-12 与会话头部同高，内容中线 y=64（40 标题条 + 24），
           与侧栏新会话行按钮中线（pt-[5px] + 38/2）对齐；图标 18px 与侧栏入口图标同尺寸。 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
         <LayoutDashboard size={18} className="self-center text-accent" />
         <h1 className="self-center text-[16px] font-semibold leading-[19px] text-ink">{t('mcTitle')}</h1>
-        <span className="flex-1" />
-        <div className="flex w-64 items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 transition focus-within:border-accent/60">
-          <Search size={13} className="shrink-0 text-ink-faint" />
-          <input
-            ref={searchRef}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                setQuery('');
-                (e.target as HTMLInputElement).blur();
-              }
-            }}
-            placeholder={t('mcSearch')}
-            className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-faint"
-          />
-        </div>
       </div>
 
       {/* 全局条带：赛马泳道 + cron（仅当存在真实条带时才渲染外层容器，杜绝空态幽灵 pb-3 占位） */}
       <GlobalStrips liveRaces={liveRaces} />
 
-      {/* 三列看板：无全局条带时，顶缘自然承接 Header 底边（y=88），卡内泳道标题与左侧 SESSIONS 标题行（y≈108）横向贯通对齐 */}
-      <div className="grid min-h-0 flex-1 grid-cols-3 gap-4 px-6 pb-5">
-        <BoardColumn
-          icon={<Zap size={13} className="text-accent" />}
-          title={t('mcColRunning')}
-          count={columns.running.length}
-          headerExtra={
-            columns.running.length > 1 ? (
-              <Tip content={stopAllBusy ? t('stopping') : t('mcStopAll')} side="bottom">
-                <button
-                  disabled={stopAllBusy}
-                  onClick={() => setConfirmStopAll(true)}
-                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
-                >
-                  {stopAllBusy ? <BrandSpinner size={11} color="var(--err)" /> : <OctagonX size={11} />}
-                  {t('mcStopAll')}
-                </button>
-              </Tip>
-            ) : undefined
-          }
-          empty={t('mcEmptyRunning')}
-        >
-          {columns.running.map((s) => (
-            <SessionCard key={s.id} meta={s} column="running" selected={selectedKey === `s:${s.id}`} hydrate />
-          ))}
-        </BoardColumn>
-
-        <BoardColumn
-          icon={<Inbox size={13} className="text-warn" />}
-          title={t('mcColInbox')}
-          count={columns.inbox.length + columns.interrupted.length + decisionRaces.length}
-          highlight={columns.inbox.length + columns.interrupted.length + decisionRaces.length > 0}
-          headerExtra={
-            columns.interrupted.length > 1 ? (
-              <Tip content={t('mcResumeAll')} side="bottom">
+      {/* 双区工作台：左区活跃工作台（自适应双列流式平铺） + 右区成果流水线（单列成果沉淀） */}
+      <div data-mc-board className="flex min-h-0 flex-1 gap-4 px-6 pb-5">
+        {/* 左区：活跃工作台（In-Action Zone） */}
+        <div className="flex min-h-0 flex-[68] flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-2 pl-[22px] pr-3.5 py-1">
+            <Zap size={13} className="text-accent" />
+            <span className="text-[12px] font-semibold text-ink-soft">{t('mcColActive')}</span>
+            <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
+              {columns.inbox.length + columns.interrupted.length + columns.running.length}
+            </span>
+            {columns.inbox.length > 0 && (
+              <span className="flex items-center gap-1 rounded-full bg-warn/15 px-2 py-0.5 text-[10.5px] font-medium text-warn">
+                <span className="h-1.5 w-1.5 rounded-full bg-warn animate-pulse" />
+                {t('mcAwaitingCount', { n: columns.inbox.length })}
+              </span>
+            )}
+            {columns.interrupted.length > 0 && (
+              <span className="flex items-center gap-1 rounded-full bg-bg-hover px-2 py-0.5 text-[10.5px] text-ink-faint">
+                <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+                {t('mcInterruptedCount', { n: columns.interrupted.length })}
+              </span>
+            )}
+            <span className="flex-1" />
+            {columns.interrupted.length > 0 && (
+              <Tip content={t('mcInterruptedResumePrompt')} side="bottom">
                 <button
                   disabled={resumeAllBusy}
                   onClick={resumeAll}
-                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-ok/15 hover:text-ok disabled:opacity-40"
+                  className="flex items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-40"
                 >
-                  {resumeAllBusy ? <BrandSpinner size={11} color="var(--ok)" /> : <Play size={11} />}
-                  {t('mcResumeAll')}
+                  {resumeAllBusy ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={11} />}
+                  {t('mcResumeInterrupted', { n: columns.interrupted.length })}
                 </button>
               </Tip>
-            ) : undefined
-          }
-          empty={t('mcEmptyInbox')}
-        >
-          {decisionRaces.map((g) => (
-            <RaceDecisionCard key={g.id} race={g} selected={selectedKey === `r:${g.id}`} />
-          ))}
-          {columns.interrupted.length > 0 && (
-            <div className="flex flex-col gap-2">
-              {columns.interrupted.map((s) => (
-                <SessionCard key={s.id} meta={s} column="interrupted" selected={selectedKey === `s:${s.id}`} hydrate />
-              ))}
-              {columns.inbox.length > 0 && <div className="border-t border-line/70" />}
-            </div>
-          )}
-          {columns.inbox.map((s) => (
-            <SessionCard key={s.id} meta={s} column="inbox" selected={selectedKey === `s:${s.id}`} hydrate />
-          ))}
-        </BoardColumn>
+            )}
+            {columns.running.length > 0 && (
+              <Tip content={stopAllBusy ? t('stopping') : t('mcStopAllConfirmTitle')} side="bottom">
+                <button
+                  disabled={stopAllBusy}
+                  onClick={() => setConfirmStopAll(true)}
+                  className="flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
+                >
+                  {stopAllBusy ? <BrandSpinner size={11} color="var(--err)" /> : <OctagonX size={11} />}
+                  {columns.running.length > 1
+                    ? t('mcStopRunning', { n: columns.running.length })
+                    : t('mcStop')}
+                </button>
+              </Tip>
+            )}
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
+            {columns.inbox.length + columns.interrupted.length + columns.running.length === 0 ? (
+              <div className="px-2 py-12 text-center text-[12px] text-ink-faint">
+                {t('mcColActiveEmpty')}
+              </div>
+            ) : (
+              <>
+                {/* 待审批与待回答：独立网格，单卡标准宽度，绝不与打断或运行中混在同一行 */}
+                {columns.inbox.length > 0 && (
+                  <div data-mc-inbox-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
+                    {columns.inbox.map((s) => (
+                      <SessionCard key={s.id} meta={s} column="inbox" selected={selectedKey === `s:${s.id}`} hydrate />
+                    ))}
+                  </div>
+                )}
+                {/* 被打断：独立网格另起一行，绝不与待审批或运行中混在同一行 */}
+                {columns.interrupted.length > 0 && (
+                  <div data-mc-interrupted-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
+                    {columns.interrupted.map((s) => (
+                      <SessionCard key={s.id} meta={s} column="interrupted" selected={selectedKey === `s:${s.id}`} hydrate />
+                    ))}
+                  </div>
+                )}
+                {/* 正常进行中任务：在独立网格中平铺，绝不上浮挤入待审批/打断行的空位 */}
+                {columns.running.length > 0 && (
+                  <div data-mc-running-grid className="grid grid-cols-1 gap-2.5 xl:grid-cols-2">
+                    {columns.running.map((s) => (
+                      <SessionCard key={s.id} meta={s} column="running" selected={selectedKey === `s:${s.id}`} hydrate />
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
 
-        <BoardColumn
-          icon={<CircleCheck size={13} className="text-ok" />}
-          title={t('mcColDone')}
-          count={columns.done.length}
-          empty={t('mcEmptyDone')}
-        >
-          {columns.done.map((s, i) => (
-            <SessionCard
-              key={s.id}
-              meta={s}
-              column="done"
-              selected={selectedKey === `s:${s.id}`}
-              hydrate={i < DONE_HYDRATE_CAP}
-            />
-          ))}
-        </BoardColumn>
+        {/* 右区：成果流水线（Completed Zone） */}
+        <div className="flex min-h-0 flex-[32] flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-2 pl-[22px] pr-3.5 py-1">
+            <CircleCheck size={13} className="text-ok" />
+            <span className="text-[12px] font-semibold text-ink-soft">{t('mcColDone')}</span>
+            <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
+              {columns.done.length}
+            </span>
+            <span className="flex-1" />
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
+            {columns.done.length === 0 ? (
+              <div className="px-2 py-12 text-center text-[12px] text-ink-faint">{t('mcEmptyDone')}</div>
+            ) : (
+              columns.done.map((s, i) => (
+                <SessionCard
+                  key={s.id}
+                  meta={s}
+                  column="done"
+                  selected={selectedKey === `s:${s.id}`}
+                  hydrate={i < DONE_HYDRATE_CAP}
+                />
+              ))
+            )}
+          </div>
+        </div>
       </div>
       {confirmStopAll && (
         <div
@@ -433,46 +419,6 @@ export default function MissionControl(): JSX.Element {
   );
 }
 
-// ---------------------------------------------------------------- column
-
-function BoardColumn({
-  icon,
-  title,
-  count,
-  headerExtra,
-  highlight,
-  empty,
-  children,
-}: {
-  icon: JSX.Element;
-  title: string;
-  count: number;
-  headerExtra?: JSX.Element;
-  highlight?: boolean;
-  empty: string;
-  children: ReactNode;
-}): JSX.Element {
-  return (
-    <div className="flex min-h-0 flex-col rounded-2xl bg-bg-canvas/60 p-2">
-      <div className="flex shrink-0 items-center gap-2 pl-[14px] pr-2 py-1.5">
-        {icon}
-        <span className="text-[12px] font-semibold text-ink-soft">{title}</span>
-        <span
-          className={`rounded-full px-1.5 text-[11px] tabular-nums ${highlight ? 'bg-warn/15 font-semibold text-warn' : 'bg-bg-hover text-ink-faint'
-            }`}
-        >
-          {count}
-        </span>
-        <span className="flex-1" />
-        {headerExtra}
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-0.5 pb-1 pt-0.5">
-        {count === 0 ? <div className="px-2 py-6 text-center text-[12px] text-ink-faint">{empty}</div> : children}
-      </div>
-    </div>
-  );
-}
-
 // ------------------------------------------------------------ race strip
 
 /** 阶段进度定位：repairing 视觉上等同 auditing 段（回环不另占一格）。 */
@@ -483,21 +429,98 @@ function stageIndex(stage: RaceStage): number {
 
 function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
   const t = useT();
+  const [resumingAll, setResumingAll] = useState(false);
+  const [resumingIds, setResumingIds] = useState<Set<string>>(new Set());
+  // 恢复失败可见性：errors[raceId] 由编排器 safe() 经 race.error 事件写入，
+  // RaceStrip 不在对话页内没有横幅可依托 —— 就地挂微提示防「点了没动静」。
+  const errors = useRaceStore((s) => s.errors);
+
+  // 计数与批量口径必须排除「等你决策」场次（raceAwaitingDecision）：侧栏/
+  // 待办卡/角标共 5 处均按该谓词排除（契约 94 档位同源）；行内徽标靠分支
+  // 顺序天然规避（waiting 分支在 canResume 之前），计数徽标无分支顺序可依。
+  const interruptedRaces = useMemo(
+    () => races.filter((g) => raceResumeDirectly(g) && !raceAwaitingDecision(g)),
+    [races],
+  );
+
+  const handleResumeSingle = async (raceId: string): Promise<void> => {
+    if (resumingIds.has(raceId)) return;
+    setResumingIds((prev) => new Set(prev).add(raceId));
+    try {
+      await useRaceStore.getState().resumeRaceById(raceId);
+    } catch {
+      // 失败静默吸收：refreshRace 已将权威状态盖回，errors 徽标就地提示。
+    } finally {
+      setResumingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(raceId);
+        return next;
+      });
+    }
+  };
+
+  const handleResumeAll = async (): Promise<void> => {
+    if (resumingAll || interruptedRaces.length === 0) return;
+    setResumingAll(true);
+    try {
+      const store = useRaceStore.getState();
+      await Promise.all(interruptedRaces.map((g) => store.resumeRaceById(g.id).catch(() => undefined)));
+    } finally {
+      setResumingAll(false);
+    }
+  };
+
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-3 py-2">
       <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-ink-soft">
         <RaceHorse size={18} className="shrink-0" />
-        {t('mcRaceLane')}
+        <span>{t('mcRaceLane')}</span>
+        <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
+          {races.length}
+        </span>
+        {interruptedRaces.length > 0 && (
+          <span className="flex items-center gap-1 rounded-full bg-bg-hover px-2 py-0.5 text-[10.5px] text-ink-faint">
+            <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+            {t('mcRaceInterruptedCount', { n: interruptedRaces.length })}
+          </span>
+        )}
+        {interruptedRaces.some((g) => errors[g.id]) && (
+          <Tip content={t('mcRaceResumeFailedHint')} side="bottom">
+            <span className="flex items-center gap-1 rounded-full bg-err/10 px-2 py-0.5 text-[10.5px] text-err">
+              <CircleAlert size={10} />
+              {t('mcRaceResumeFailed')}
+            </span>
+          </Tip>
+        )}
+        <span className="flex-1" />
+        {interruptedRaces.length > 0 && (
+          <Tip content={t('mcRaceResumeAllHint')} side="bottom">
+            <button
+              disabled={resumingAll}
+              onClick={() => void handleResumeAll()}
+              className="flex items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-40"
+            >
+              {resumingAll ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={11} />}
+              {t('mcResumeInterruptedRaces', { n: interruptedRaces.length })}
+            </button>
+          </Tip>
+        )}
       </div>
       <div className="flex flex-col gap-1.5">
         {races.map((g) => {
           const idx = stageIndex(g.stage);
           const waiting = raceAwaitingDecision(g);
+          const canResume = raceResumeDirectly(g);
           return (
-            <button
+            <div
               key={g.id}
+              role="button"
+              tabIndex={0}
               onClick={() => useRaceStore.getState().openRace(g.id)}
-              className="group flex w-full items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') useRaceStore.getState().openRace(g.id);
+              }}
+              className="group flex w-full cursor-pointer items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
             >
               <span className="min-w-0 flex-1 truncate text-[12px] text-ink">{g.prompt}</span>
               {/* 阶段分段进度条 */}
@@ -524,6 +547,18 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   <span className="shrink-0 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn whitespace-nowrap">
                     {t('mcRaceUndelivered')}
                   </span>
+                ) : canResume ? (
+                  <button
+                    disabled={resumingIds.has(g.id)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleResumeSingle(g.id);
+                    }}
+                    className="flex shrink-0 items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {resumingIds.has(g.id) ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={10} />}
+                    {t('mcRaceResume')}
+                  </button>
                 ) : g.interrupted ? (
                   <span className="shrink-0 rounded-md bg-err/10 px-1.5 py-0.5 text-[11px] text-err whitespace-nowrap">
                     {t('mcRaceInterrupted')}
@@ -534,38 +569,10 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   </span>
                 )}
               </span>
-            </button>
+            </div>
           );
         })}
       </div>
-    </div>
-  );
-}
-
-/** 待办列里的赛马决策卡：裁判等你选采纳策略。 */
-function RaceDecisionCard({ race, selected }: { race: RaceGroup; selected: boolean }): JSX.Element {
-  const t = useT();
-  return (
-    <div
-      data-mc-card={`race:${race.id}`}
-      onClick={() => useRaceStore.getState().openRace(race.id)}
-      className={`cursor-pointer rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-warn/40'
-        }`}
-    >
-      <div className="flex items-center gap-2">
-        <RaceHorse size={18} className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{race.prompt}</span>
-      </div>
-      <div className="mt-1.5 text-[12px] text-ink-soft">{t('mcRaceDecisionDesc')}</div>
-      <button
-        onClick={(e) => {
-          e.stopPropagation();
-          useRaceStore.getState().openRace(race.id);
-        }}
-        className="mt-2 rounded-md bg-warn/15 px-2.5 py-1 text-[11.5px] font-medium text-warn transition hover:bg-warn/25"
-      >
-        {t('mcRaceOpen')} →
-      </button>
     </div>
   );
 }

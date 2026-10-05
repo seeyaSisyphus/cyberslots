@@ -82,3 +82,27 @@
    - 验证极小百分比 `<0.1%` 保护。
 2. **回归测试（`src/main/engine/omp/OmpAdapter.test.ts`）**：
    - 增加压缩后 `text.delta` 精确携带 `已压缩上下文：201k (19.2%) → 90.5k (8.6%) · 释放 111k` 的测试断言。
+
+---
+
+## 5. 2026-10-02 追加：冷启动/唤醒后窗口立即补发与双端卡片全宽零抖动排版优化
+
+### ① 背景与报障现象
+用户报障附截图：「已压缩上下文之前不是有从%压缩到%，节省了%吗，现在怎么百分比没有了」，并进一步提请：「桌面端压缩卡没有占整行感觉有点奇怪。包括桌面端压缩过程中的执行提示也没有整行。这个样式该怎么优化一下呢？包括手机端样式。」
+
+### ② 根因分析（时序断层与样式缺陷）
+1. **冷启动/唤醒后窗口断层**：会话因长时间闲置被 `idle-sweep` 挂起回收后，用户重新唤醒会话会创建全新适配器实例（`lastContextSize` 初始为 `0`）。用户唤醒后首个操作若直接是压缩（`/compact`），压缩卡片标题在 `compact_boundary` 事件处理器里当场根据适配器的窗口字段计算。此时适配器尚未收到常规对话回合的 `modelUsage`，且主进程原有的窗口补发逻辑（`usage.update` 中 `size <= 0` 处）比卡片文案计算晚一个事件，导致适配器拿到 `0 / undefined` 窗口并触发无窗口降级（生成纯 token 格式 `1020k → 10.0k tokens · 释放 1010k`，百分比整块丢失）。
+2. **桌面端排版断层**：桌面端完成态被锁死在 `max-w-lg`（512px，而消息流内容列为 720px），右侧空缺 208px 产生孤儿感，与同级兄弟卡片（`TaskCard`/`EditCard`/`ShellCard`）两端错位；进行态写了 `max-w-xl`（576px）且缺少 `w-full`，在 flex 容器中退化为仅 140px 的窄短小气泡。
+3. **状态机切换抖动（Layout Jitter）**：旧实现进行态为 `rounded-xl px-3 py-2`，完成态为 `rounded-2xl px-3.5 py-2.5`，压缩刚完成时外框圆角与内边距突变产生抽搐感。
+
+### ③ 落地方案
+1. **冷启动/唤醒窗口补发（`SessionManager.ts`）**：在 `startRuntimeInner` 里，适配器创建后、`adapter.start()` 之前，主动调用 `adapter.setContextWindow?.(knownWindow)`，取值与 `replaySeedBudgetForSync` 同源（内存快照优先，回落持久化 `meta.contextWindow`），引擎自报仍优先覆盖。
+2. **桌面端满宽整行对齐（`CompactionCard.tsx`）**：移除 `max-w-lg` 与 `max-w-xl`，统一声明 `w-full` 撑满整行。
+3. **双端零尺寸抖动与进行态微金光晕**：双端进行态与完成态外框统一采用 `rounded-2xl px-3.5 py-2.5 my-2`；进行态严格恪守契约 51（微金描边与底衬光晕 `border border-accent/25 bg-bg-panel/60 shadow-[0_2px_12px_rgba(212,168,83,0.06)]`，不挂载 `card-sweep`），配备 `BrandSpinner` 13px + `.activity-text` 流光；移动端次行添加 `flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5` 窄屏防溢出。
+
+### ④ 自动化测试与验证
+1. `src/main/engine/SessionManager.contextWindow.test.ts` 新增 5 例冷启动时序回归锚点；
+2. `src/renderer/src/components/CompactionCard.test.tsx` 新增桌面端全宽与防抖断言；
+3. `mobile/src/components/CompactionCard.test.tsx` 新增移动端全宽与防抖断言；
+4. 契约 203 能红可失败性自检全量验证通过；
+5. `npm run typecheck`（Node + Web + Mobile + hooks-guard + check-reuse + ui-guard）全量通过。

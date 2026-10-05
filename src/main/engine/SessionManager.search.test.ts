@@ -37,7 +37,9 @@ function makeSM(): SessionManager {
 }
 
 function injectSession(sm: SessionManager, id: string, title: string, updatedAt: number): void {
-  (sm as unknown as { sessions: Map<string, { meta: unknown }> }).sessions.set(id, {
+  // 测试直触私有 sessions 表（无公开注入通道）：具名断言，经编译器不可见的内部结构
+  const internals = sm as unknown as { sessions: Map<string, { meta: unknown }> };
+  internals.sessions.set(id, {
     meta: {
       id,
       engine: 'kimi',
@@ -63,26 +65,54 @@ function writeMessages(sessionId: string, text: string): void {
 }
 
 describe('SessionManager.search sessionIds scope', () => {
-  it('only scans requested sessions when sessionIds is provided', () => {
+  it('only scans requested sessions when sessionIds is provided', async () => {
     const sm = makeSM();
     injectSession(sm, 's-1', 'Alpha needle title', 300);
     injectSession(sm, 's-2', 'Beta needle title', 200);
     writeMessages('s-1', 's-1 needle content');
     writeMessages('s-2', 's-2 needle content');
 
-    const all = sm.search({ query: 'needle' });
+    const all = await sm.search({ query: 'needle' });
     expect(all.some((h) => h.sessionId === 's-1')).toBe(true);
     expect(all.some((h) => h.sessionId === 's-2')).toBe(true);
 
-    const scoped = sm.search({ query: 'needle', sessionIds: ['s-1'] });
+    const scoped = await sm.search({ query: 'needle', sessionIds: ['s-1'] });
     expect(scoped.length).toBeGreaterThan(0);
     expect(scoped.every((h) => h.sessionId === 's-1')).toBe(true);
   });
 
-  it('returns no hits when the requested scope does not match', () => {
+  it('returns no hits when the requested scope does not match', async () => {
     const sm = makeSM();
     injectSession(sm, 's-1', 'needle title', 100);
-    expect(sm.search({ query: 'needle', sessionIds: ['missing'] })).toEqual([]);
-    expect(sm.search({ query: 'needle', sessionIds: [] })).toEqual([]);
+    expect(await sm.search({ query: 'needle', sessionIds: ['missing'] })).toEqual([]);
+    expect(await sm.search({ query: 'needle', sessionIds: [] })).toEqual([]);
+  });
+
+  it('★ 未驻留会话的磁盘快照里，加载期已剥的瞬态公告不再被搜到（搜得到→点进去没有 的跨面不一致）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's-1', '标题', 100);
+    const dir = join(state.dir, 'messages');
+    mkdirSync(dir, { recursive: true });
+    const messages = [
+      { id: 'm-user', kind: 'user', turnId: 1, text: '请把结果导出到文件', createdAt: 1 },
+      // 磁盘上残留的历史瞬态行（剥离只标脏不等写盘，文件里仍在）。
+      { id: 'm-legacy-export', kind: 'system', turnId: -1, text: '已导出到：D:/tmp/chat.md', createdAt: 2 },
+      { id: 'm-legacy-link', kind: 'system', turnId: -1, text: '在工作区内找不到文件: a.ts', createdAt: 3 },
+      // 会话事实类公告必须照常可搜（保留面）。
+      { id: 'm-fact', kind: 'system', turnId: -1, text: '赛马成果已人工放行交付（最终方案 v1）。', createdAt: 4 },
+    ] as unknown as UnifiedMessage[];
+    writeFileSync(join(dir, 's-1.json'), JSON.stringify(messages), 'utf8');
+
+    // 未驻留（没走过 load）→ 搜索直读磁盘快照。
+    const exportHits = await sm.search({ query: '已导出到' });
+    expect(exportHits).toEqual([]);
+    const linkHits = await sm.search({ query: '在工作区内找不到文件' });
+    expect(linkHits).toEqual([]);
+    // 保留面不受影响。
+    const factHits = await sm.search({ query: '人工放行交付' });
+    expect(factHits.map((h) => h.messageId)).toEqual(['m-fact']);
+    // 用户正文照常可搜。
+    const userHits = await sm.search({ query: '导出到文件' });
+    expect(userHits.map((h) => h.messageId)).toEqual(['m-user']);
   });
 });

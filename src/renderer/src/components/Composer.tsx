@@ -12,6 +12,7 @@ import ColumnOverlay from './ColumnOverlay';
 import { HeightMorph } from './HeightMorph';
 import {
   ArrowUp,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -42,17 +43,18 @@ import {
 } from 'lucide-react';
 
 import type { FsNode, SlashItem } from '@shared/ipc';
-import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole } from '@shared/types';
+import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole } from '@shared/types';
 import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { cleanGoalObjective } from '@shared/goal';
 import { fmtCtxWindow, fmtElapsedClock, fmtTokens } from '@shared/format';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
-import { useT, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
+import { useT, useLang, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -71,7 +73,7 @@ import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/Rac
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
-import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
+import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { CLAUDE_EFFORTS, EFFORTS, OMP_BASE_EFFORTS, resolveEffectiveEffort } from '../effort';
 import { activeFirstRoots } from '../workspaceContext';
 import { OMP_PROVIDER_LABELS, modelDisplayLabel } from './race/modelCatalogs';
@@ -285,6 +287,29 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 回合收尾但引擎后台任务仍存活/待接续：不拦输入，占位提示后台在跑。
   const bg = ui?.bgPending;
   const bgRunning = !inFlight && !starting && !!bg && bg.alive + bg.pending > 0;
+  // 右键翻面中止（彩蛋）：执行中且有草稿时，右下角显示的是「加入等待队列」时钟，
+  // 老交互死角是「想中止须先把草稿剪切走、停完再贴回」。改为**右键就地翻面**成
+  // 中止钮 —— 鼠标原地左键即停、草稿原样保留；指针移开 / 回合收尾 / 草稿清空 /
+  // 切会话自动翻回。空输入时本就显示停止钮，无需翻面（canFlipStop 依赖 busy）。
+  const hasDraft = !!text.trim() || attachments.length > 0 || selections.length > 0;
+  const canFlipStop = busy && hasDraft;
+  const [stopFlip, setStopFlip] = useState(false);
+  // 翻回（unflip）时给时钟钮一次入场动画：只在「曾翻面」的路径点亮，正常挂载不播。
+  const [flipBack, setFlipBack] = useState(false);
+  useEffect(() => {
+    if (!canFlipStop) {
+      setStopFlip(false);
+      // 回合收尾/草稿清空时翻面钮会被卸载：它的 pointerleave（翻回动画触发源）
+      // 可能没机会跑，留着 flipBack=true 会让下一轮时钟钮凭空播一次入场动画。
+      setFlipBack(false);
+    }
+  }, [canFlipStop]);
+  useEffect(() => {
+    setStopFlip(false);
+    // 切会话时时钟钮可能重挂：留着 flipBack=true 会让新会话的时钟钮
+    // 凭空播一次翻回入场动画（与 canFlipStop 复位同因）。
+    setFlipBack(false);
+  }, [sessionId]);
   // dsh 恒无 Plan 轴（本程序未接其 plan 通道）：Plan 开关禁用，且
   // 旧会话可能残留的 planMode 快照也按 Agent 呈现（主进程已兜底落 false）。
   const planSupported = meta ? PLAN_MODE_SUPPORT[meta.engine] !== false : false;
@@ -750,9 +775,18 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       for (const s of added) {
         if (isAnnotationSelection(s)) {
           chipRef.current?.insertAnnotationChip(s, t('annChipLabel', { text: s.instruction }));
+           continue;
+         }
+        if (isRaceArtifactSelection(s)) {
+          chipRef.current?.insertSelectionChip({
+            id: s.id,
+            fileName: s.title,
+            rangeLabel: s.roleLabel ? ` (${s.roleLabel})` : '',
+            path: `race:${s.raceId}:${s.artifactKind}`,
+          });
           continue;
         }
-        chipRef.current?.insertSelectionChip({
+         chipRef.current?.insertSelectionChip({
           id: s.id,
           fileName: s.fileName,
           rangeLabel: isTerminalSelection(s) ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s),
@@ -1312,16 +1346,55 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               <ContextRing sessionId={sessionId} />
             </AnimatedBarItem>
             {inFlight ? (
-              text.trim() || attachments.length > 0 || selections.length > 0 ? (
-                // 有输入 → 与发送按钮合并为「加入等待队列」（时钟），本轮结束后自动发送
-                <Tip content={t('enqueue')}>
-                  <button
-                    onClick={() => send()}
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90"
-                  >
-                    <Clock size={15} />
-                  </button>
-                </Tip>
+              hasDraft ? (
+                // 有输入 → 常态为「加入等待队列」（时钟），本轮结束后自动发送。
+                // 彩蛋：右键就地翻面成中止钮（不打断草稿），移开指针自动翻回。
+                stopFlip ? (
+                  <Tip content={cancelling ? t('stopping') : t('stop')}>
+                    <button
+                      onClick={() => {
+                        // 不用 disabled：禁用态不派发指针事件，会吞掉下面的
+                        // pointerleave（翻面钮的「移开即翻回」全靠它）。
+                        if (!cancelling) void cancel();
+                      }}
+                      onContextMenu={(e) => {
+                        // 再右键翻回时钟（与翻面互为逆操作），不打断草稿。
+                        e.preventDefault();
+                        setStopFlip(false);
+                        setFlipBack(true);
+                      }}
+                      aria-disabled={cancelling}
+                      aria-label={cancelling ? t('stopping') : t('stop')}
+                      onPointerLeave={() => {
+                        // 已点停止（cancelling）就不再翻回：此刻按钮是「正在停止」
+                        // 的唯一反馈，指针移开仍须停在原地直到回合真正收尾。
+                        if (cancelling) return;
+                        setStopFlip(false);
+                        setFlipBack(true);
+                      }}
+                      className="composer-flip-in flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80"
+                    >
+                      {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
+                    </button>
+                  </Tip>
+                ) : (
+                  <Tip content={t('enqueue')}>
+                    <button
+                      onClick={() => send()}
+                      onContextMenu={(e) => {
+                        if (!canFlipStop) return; // busy 竞态（回合恰已收尾）：无回合可停，放行系统菜单
+                        e.preventDefault();
+                        setFlipBack(false);
+                        setStopFlip(true);
+                      }}
+                      onAnimationEnd={() => setFlipBack(false)}
+                      aria-label={t('enqueue')}
+                      className={`${flipBack ? 'composer-flip-back' : ''} flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90`}
+                    >
+                      <Clock size={15} />
+                    </button>
+                  </Tip>
+                )
               ) : busy ? (
                 // 回合在跑且输入为空 → 同位显示中止按钮
                 <Tip content={cancelling ? t('stopping') : t('stop')}>
@@ -1348,10 +1421,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 </Tip>
               )
             ) : (
-              <Tip content={goalMode ? t('goalSet') : t('send')}>
+              <Tip content={goalMode ? t('goalSet') : undefined} disabled={!goalMode}>
                 <button
                   onClick={() => send()}
                   disabled={archived || (!text.trim() && attachments.length === 0 && selections.length === 0)}
+                  aria-label={goalMode ? t('goalSet') : t('send')}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
                 >
                   {goalMode ? <Target size={14} /> : <ArrowUp size={15} />}
@@ -1378,8 +1452,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       {ctxFullOpen && (
         <CtxFullDialog
           onCompact={() => {
-            setCtxFullOpen(false);
-            void useChatStore.getState().compactSession();
+            // **不关弹窗**：压缩是长动作（180s 量级），弹窗要留着承载「压缩中…」
+            // 与禁用态 —— 关掉等于又回到「没有任何反馈」的原始症状。
+            // 在途闩在 CtxFullDialog 内部（与 ContextRing 同款，见其注释）；
+            // 返回 Promise 让弹窗在结算时复位闩（chatStore.compactSession 内部吞错）。
+            return useChatStore.getState().compactSession();
           }}
           onSendAnyway={() => {
             setCtxFullOpen(false);
@@ -1579,7 +1656,7 @@ function QueuePanel({
                 </Tip>
               )}
               {item.selections && item.selections.length > 0 && (
-                <Tip content={item.selections.map((s) => (isAnnotationSelection(s) ? s.instruction : s.fileName)).join(', ')} side="bottom">
+                <Tip content={item.selections.map((s) => (isAnnotationSelection(s) ? s.instruction : isRaceArtifactSelection(s) ? s.title : s.fileName)).join(', ')} side="bottom">
                   <button
                     type="button"
                     onClick={(e) => {
@@ -1714,6 +1791,7 @@ export function EngineBadge({
   onSwitchEngine: () => void;
 }): JSX.Element | null {
   const t = useT();
+  const lang = useLang();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const beginEngineSwitch = useChatStore((s) => s.beginEngineSwitch);
   const openAgySwitch = useChatStore((s) => s.openAgySwitch);
@@ -1797,7 +1875,7 @@ export function EngineBadge({
                           className={`flex items-center gap-2 pl-4 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
                         >
                           <EngineIcon engine="dsh" size={13} />
-                          {p.label ?? p.id}
+                          {dshPresetLabel(p, lang)}
                         </span>
                       </Tip>
                     </DropdownItem>
@@ -2400,7 +2478,7 @@ export function ModelPicker({
 
       {menuOpen && (
         <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
-          <div className="relative w-[276px] overflow-visible text-ui">
+          <div className="relative w-[320px] overflow-visible text-ui">
             {/* opencode 浮动能力详情卡（鼠标悬停模型行时从侧边浮出，openchamber 同款硬指标呈现） */}
             {hoveredSlug && ocEntryOf(hoveredSlug) && (() => {
               const detail = ocEntryOf(hoveredSlug)!;
@@ -2515,21 +2593,22 @@ export function ModelPicker({
 
             {/* 状态 B: 主模型选择列表 (Model Catalog View) */}
             {cardView === 'models' && (
-              <div className="max-h-80 overflow-y-auto py-1">
-                <div className="flex items-center gap-1.5 border-b border-line/60 px-2 pb-1.5 pt-1">
+              <div className="flex flex-col">
+                {/* 1. 固顶吸顶导航栏（返回 + 搜索，不随列表滚动而滚出视口） */}
+                <div className="flex shrink-0 items-center gap-1.5 border-b border-line/60 px-2.5 pb-2 pt-1.5">
                   <button
                     onClick={() => {
                       setCardView('dashboard');
                       setModelQuery('');
                     }}
-                    className="group flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-left text-ui transition hover:bg-bg-hover"
+                    className="group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-left text-ui transition hover:bg-bg-hover active:scale-[0.98]"
                   >
                     <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
-                    <span className="font-medium text-ink">返回</span>
+                    <span className="font-medium text-[12.5px] text-ink">返回</span>
                   </button>
                   {/* 仅当设置后最终可见模型数 > 8 时才透出搜索框 */}
-                  {available.length > 8 && (
-                    <div className="relative flex-1">
+                  {available.length > 8 ? (
+                    <div className="relative min-w-0 flex-1">
                       <input
                         type="text"
                         autoFocus
@@ -2541,6 +2620,7 @@ export function ModelPicker({
                       <Search size={12} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-ink-faint" />
                       {modelQuery && (
                         <button
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => setModelQuery('')}
                           className="absolute right-1.5 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
                         >
@@ -2548,131 +2628,145 @@ export function ModelPicker({
                         </button>
                       )}
                     </div>
+                  ) : (
+                    <span className="ml-auto pr-1 text-[11px] font-medium text-ink-faint">{t('model')}</span>
                   )}
                 </div>
-                {(() => {
-                  const mq = modelQuery.trim().toLowerCase();
-                  const matches = (slug: string): boolean =>
-                    !mq || slug.toLowerCase().includes(mq) || labelFor(slug).toLowerCase().includes(mq);
 
-                  const modelRow = (m: string): JSX.Element => {
-                    const entry = entryOf(m);
-                    const oEntry = ompEntryOf(m);
-                    const ocEntry = ocEntryOf(m);
-                    return (
-                      <DropdownItem
-                        key={m}
-                        active={m === activeId}
-                        onMouseEnter={() => setHoveredSlug(m)}
-                        onMouseLeave={() => setHoveredSlug((cur) => (cur === m ? null : cur))}
-                        onClick={() => {
-                          pick(m);
-                          setCardView('dashboard');
-                          setModelQuery('');
-                          setHoveredSlug(null);
-                        }}
-                      >
-                        <span className="flex min-w-44 items-center gap-2">
-                          <span className="min-w-0 flex-1 truncate">{labelFor(m)}</span>
-                          {entry && (
-                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
-                              {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
-                              {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
-                            </span>
-                          )}
-                          {!entry && oEntry?.contextWindow ? (
-                            <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
-                          ) : null}
-                          {!entry && !oEntry && ocEntry ? (
-                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
-                              {ocEntry.contextWindow ? fmtCtxWindow(ocEntry.contextWindow) : ''}
-                              {ocEntry.inputModalities?.includes('image') && <ImageIcon size={10} />}
-                            </span>
-                          ) : null}
-                        </span>
-                      </DropdownItem>
-                    );
-                  };
+                {/* 2. 独立滚动的模型列表区 */}
+                <div className="min-h-0 max-h-80 overflow-y-auto overscroll-contain px-1.5 py-1">
+                  {(() => {
+                    const mq = modelQuery.trim().toLowerCase();
+                    const matches = (slug: string): boolean =>
+                      !mq || slug.toLowerCase().includes(mq) || labelFor(slug).toLowerCase().includes(mq);
 
-                  if (ompGroups) {
-                    const rendered = [...ompGroups.entries()]
-                      .map(([pid, slugs]) => {
-                        const matchedSlugs = slugs.filter(matches);
-                        if (matchedSlugs.length === 0) return null;
-                        return (
-                          <div key={pid}>
-                            <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                              {ompGroupLabel(pid)}
-                            </div>
-                            {matchedSlugs.map(modelRow)}
+                    const modelRow = (m: string): JSX.Element => {
+                      const entry = entryOf(m);
+                      const oEntry = ompEntryOf(m);
+                      const ocEntry = ocEntryOf(m);
+                      const isCur = m === activeId;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => {
+                            pick(m);
+                            setCardView('dashboard');
+                            setModelQuery('');
+                            setHoveredSlug(null);
+                          }}
+                          onMouseEnter={() => setHoveredSlug(m)}
+                          onMouseLeave={() => setHoveredSlug((cur) => (cur === m ? null : cur))}
+                          className={`group flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition active:scale-[0.99] ${
+                            isCur
+                              ? 'bg-accent-soft text-accent font-medium'
+                              : 'text-ink hover:bg-bg-hover active:bg-bg-hover'
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate font-normal leading-5">{labelFor(m)}</span>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {entry && (
+                              <span className="flex items-center gap-1 font-mono text-[10px] text-ink-faint">
+                                {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
+                                {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
+                              </span>
+                            )}
+                            {!entry && oEntry?.contextWindow ? (
+                              <span className="font-mono text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
+                            ) : null}
+                            {!entry && !oEntry && ocEntry ? (
+                              <span className="flex items-center gap-1 font-mono text-[10px] text-ink-faint">
+                                {ocEntry.contextWindow ? fmtCtxWindow(ocEntry.contextWindow) : ''}
+                                {ocEntry.inputModalities?.includes('image') && <ImageIcon size={10} />}
+                              </span>
+                            ) : null}
+                            {isCur && <Check size={13} className="shrink-0 text-accent" strokeWidth={2.5} />}
                           </div>
-                        );
-                      })
-                      .filter(Boolean);
-                    if (rendered.length === 0) {
-                      return <div className="px-3 py-4 text-center text-ui text-ink-faint">无匹配模型</div>;
-                    }
-                    return rendered;
-                  }
-                  if (ocGroups) {
-                    const rendered = [...ocGroups.entries()]
-                      .map(([pname, slugs]) => {
-                        const matchedSlugs = slugs.filter(matches);
-                        if (matchedSlugs.length === 0) return null;
-                        return (
-                          <div key={pname}>
-                            <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                              {pname}
-                            </div>
-                            {matchedSlugs.map(modelRow)}
-                          </div>
-                        );
-                      })
-                      .filter(Boolean);
-                    if (rendered.length === 0) {
-                      return <div className="px-3 py-4 text-center text-ui text-ink-faint">无匹配模型</div>;
-                    }
-                    return (
-                      <>
-                        {rendered}
-                        <div className="flex items-center gap-2 border-t border-line/40 px-3 py-1.5 text-[10px] text-ink-faint">
-                          <span className="min-w-0 flex-1 truncate">
-                            {t('ocConnectMore')}{' '}
-                            <code className="rounded bg-bg-panel px-1 py-0.5 text-ink-soft">
-                              opencode auth login
-                            </code>
-                          </span>
-                        </div>
-                      </>
-                    );
-                  }
+                        </button>
+                      );
+                    };
 
-                  const filteredAvailable = available.filter(matches);
-                  if (filteredAvailable.length === 0) {
-                    return <div className="px-3 py-4 text-center text-ui text-ink-faint">无匹配模型</div>;
-                  }
-                  return filteredAvailable.map(modelRow);
-                })()}
+                    if (ompGroups) {
+                      const rendered = [...ompGroups.entries()]
+                        .map(([pid, slugs], groupIdx) => {
+                          const matchedSlugs = slugs.filter(matches);
+                          if (matchedSlugs.length === 0) return null;
+                          return (
+                            <div key={pid} className={groupIdx > 0 ? 'mt-1.5 pt-2 border-t border-line/30' : 'pt-0.5'}>
+                              <div className="flex items-center justify-between px-2.5 pb-1 pt-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                                <span>{ompGroupLabel(pid)}</span>
+                                <span className="text-[9.5px] font-normal text-ink-faint/70 tabular-nums">
+                                  {matchedSlugs.length}
+                                </span>
+                              </div>
+                              <div className="space-y-0.5">
+                                {matchedSlugs.map(modelRow)}
+                              </div>
+                            </div>
+                          );
+                        })
+                        .filter(Boolean);
+                      if (rendered.length === 0) {
+                        return <div className="px-3 py-6 text-center text-ui text-ink-faint">{t('ocNoMatch') || '无匹配模型'}</div>;
+                      }
+                      return <div className="space-y-0.5">{rendered}</div>;
+                    }
+                    if (ocGroups) {
+                      const rendered = [...ocGroups.entries()]
+                        .map(([pname, slugs], groupIdx) => {
+                          const matchedSlugs = slugs.filter(matches);
+                          if (matchedSlugs.length === 0) return null;
+                          return (
+                            <div key={pname} className={groupIdx > 0 ? 'mt-1.5 pt-2 border-t border-line/30' : 'pt-0.5'}>
+                              <div className="flex items-center justify-between px-2.5 pb-1 pt-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                                <span>{pname}</span>
+                                <span className="text-[9.5px] font-normal text-ink-faint/70 tabular-nums">
+                                  {matchedSlugs.length}
+                                </span>
+                              </div>
+                              <div className="space-y-0.5">
+                                {matchedSlugs.map(modelRow)}
+                              </div>
+                            </div>
+                          );
+                        })
+                        .filter(Boolean);
+                      if (rendered.length === 0) {
+                        return <div className="px-3 py-6 text-center text-ui text-ink-faint">{t('ocNoMatch') || '无匹配模型'}</div>;
+                      }
+                      return <div className="space-y-0.5">{rendered}</div>;
+                    }
+
+                    const filteredAvailable = available.filter(matches);
+                    if (filteredAvailable.length === 0) {
+                      return <div className="px-3 py-6 text-center text-ui text-ink-faint">{t('ocNoMatch') || '无匹配模型'}</div>;
+                    }
+                    return <div className="space-y-0.5 pt-0.5">{filteredAvailable.map(modelRow)}</div>;
+                  })()}
+                </div>
               </div>
             )}
 
             {/* 状态 C: 子代理分配列表 (Subagents View) */}
             {cardView === 'subagents' && (
-              <div className="max-h-80 overflow-y-auto py-1">
-                <button
-                  onClick={() => {
-                    setCardView('dashboard');
-                    setExpandedSlug(null);
-                  }}
-                  className="group mb-1 flex w-full items-center gap-1.5 border-b border-line/60 px-3 pb-2 pt-1 text-left text-ui transition hover:bg-bg-hover"
-                >
-                  <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
-                  <span className="font-medium text-ink">{t('subagentModels')}</span>
+              <div className="flex flex-col">
+                <div className="flex shrink-0 items-center gap-1.5 border-b border-line/60 px-2.5 pb-2 pt-1.5">
+                  <button
+                    onClick={() => {
+                      setCardView('dashboard');
+                      setExpandedSlug(null);
+                    }}
+                    className="group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-left text-ui transition hover:bg-bg-hover active:scale-[0.98]"
+                  >
+                    <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
+                    <span className="font-medium text-[12.5px] text-ink">{t('subagentModels')}</span>
+                  </button>
                   {/* 作用域 chip：一眼区分「改本对话」与「改整个引擎」（后者只读，去设置页改）。 */}
                   <span className="ml-auto shrink-0 rounded-md bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
                     {subagentCap?.scope === 'global' ? t('subagentScopeEngine') : t('subagentScopeSession')}
                   </span>
-                </button>
+                </div>
+                <div className="min-h-0 max-h-80 overflow-y-auto overscroll-contain px-1.5 py-1">
                 {subagentConflict && (
                   <div className="mx-3 my-1 rounded-md bg-warn/10 px-2 py-1.5 text-[10.5px] leading-4 text-warn">
                     {t('subagentEnvConflict', { env: String(subagentUi?.conflictEnv ?? '') })}
@@ -2778,6 +2872,7 @@ export function ModelPicker({
                     {t('subagentApplyBusyHint')}
                   </p>
                 )}
+                </div>
               </div>
             )}
 
@@ -3138,7 +3233,8 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
 
 // ---------------------------------------------------------- context ring
 
-function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
+/** 上下文占用环 + 用量浮层（含「开始压缩」入口）。导出供测试直接驱动（同 AddMenu）。 */
+export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const usage = useChatStore((s) => s.ui[sessionId]?.usage);
   const compactSession = useChatStore((s) => s.compactSession);
@@ -3150,6 +3246,20 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     return st === 'running' || st === 'awaiting';
   });
+  // 压缩在途本地闩：`busy` 要等引擎回合事件才翻转，但**并非所有引擎的压缩都是回合** ——
+  // dsh 走 `commands/execute` 的阻塞式 `/compact`，全程不置 session.status，
+  // 故 `busy` 在整段压缩期间恒为 false、按钮恒可点（**本次事故就是 dsh**）。
+  // 其余引擎的压缩确实会开回合：claude / omp 的 `compact()` → `prompt('/compact')`
+  // 置 `promptActive` + 发 `session.status running`（ClaudeAdapter.ts:897,907 /
+  // OmpAdapter.ts:795,817），codex / kimi 亦有 running 帧 —— 对它们 `busy` 分支本就
+  // 挡得住，本闩是给 dsh 这类不起回合通道的兜底（顺带统一四处的即时反馈）。
+  // 无闩时用户以为「没反应」而连点 → 第二次命中引擎的「已有压缩在途 / 非空闲」
+  // 拒绝（dsh 原文 "Compaction is unavailable because this process has an active
+  // compaction, or the agent is not idle."），正是本闩要消除的噪声。
+  // 与 `ContextOverflowRail` / `CtxFullDialog` / 移动端 `ContextOverflowPill` 同口径；
+  // 主进程 `SessionManager.compact` 另有权威守卫（跨渲染层重挂载存活）。
+  // 2026-10-01 用户实测「点了没反应还能继续点」。
+  const [compacting, setCompacting] = useState(false);
   const [open, setOpen] = useState(false);
   useEscClose(open, () => setOpen(false));
   // 触发钮锚点：本组件同样在底栏 AnimatedBarItem 内，面板就地 absolute/fixed 都会被
@@ -3241,12 +3351,18 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
               ) : (
                 <button
                   onClick={() => {
-                    setOpen(false);
-                    void compactSession();
+                    // 在途闩双保险（disabled 已挡，此处再拦一次防键盘/程序化触发）。
+                    if (compacting) return;
+                    setCompacting(true);
+                    // **不关面板**：压缩期间面板必须留着承载「压缩中…」态 ——
+                    // 关掉会让用户又看不到任何反馈（2026-10-01 实测的原始症状）。
+                    void compactSession().finally(() => setCompacting(false));
                   }}
-                  className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                  disabled={compacting}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {t('compactStart')}
+                  {compacting && <BrandSpinner size={12} color="#fff" />}
+                  {compacting ? t('ctxOverflowCompacting') : t('compactStart')}
                 </button>
               )}
             </div>
@@ -3265,7 +3381,8 @@ function CtxFullDialog({
   busy,
   compactCapable = true,
 }: {
-  onCompact: () => void;
+  /** 触发压缩；返回的 Promise 结算即复位在途闩（内部已吞错，不会 reject）。 */
+  onCompact: () => Promise<void>;
   onSendAnyway: () => void;
   onClose: () => void;
   busy?: boolean;
@@ -3274,9 +3391,15 @@ function CtxFullDialog({
 }): JSX.Element {
   const t = useT();
   useEscClose(true, onClose);
+  // 压缩在途闩（与 `ContextRing` / `ContextOverflowRail` / 手机 `ContextOverflowPill`
+  // 同口径）：`busy` 只挡「回合在跑」，挡不住 dsh 这类**不起回合**的压缩
+  //（`commands/execute` 阻塞式 `/compact`）—— 无闩时用户以为没反应而连点，
+  // 第二次命中引擎 "this process has an active compaction" 拒绝。
+  // 主进程 `SessionManager.compact` 另有权威守卫（跨重挂载存活），此处是即时反馈。
+  const [compacting, setCompacting] = useState(false);
   return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <CircleAlert size={16} className="text-err" />
           {t('ctxFullTitle')}
@@ -3295,8 +3418,19 @@ function CtxFullDialog({
             {t('ctxSendAnyway')}
           </button>
           {!busy && compactCapable && (
-            <button onClick={onCompact} className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
-              {t('ctxCompactNow')}
+            <button
+              onClick={() => {
+                if (compacting) return; // 在途闩双保险（disabled 已挡）
+                setCompacting(true);
+                // onCompact 返回压缩 Promise（内部已吞错，不会 reject）——
+                // 用 finally 复位闩，避免永久卡「压缩中…」。
+                void onCompact().finally(() => setCompacting(false));
+              }}
+              disabled={compacting}
+              className="flex items-center justify-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {compacting && <BrandSpinner size={12} color="#fff" />}
+              {compacting ? t('ctxOverflowCompacting') : t('ctxCompactNow')}
             </button>
           )}
         </div>
@@ -3322,6 +3456,18 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   const isPlan = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
   const controlGoal = useChatStore((s) => s.controlGoal);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  // 暂停/继续的在途闩（与移动端 `GoalStatusPill.control` 的 `pendingAction` 同口径）：
+  // `controlGoal` 不做乐观更新（goal 只由引擎 `goal.update` 事件喂），故首次点击到
+  // 事件回推之间按钮仍显示旧态 —— 双击会发两次 `session.goalControl`。dsh 走斜杠命令
+  // 面（`runSlashCommand('/goal pause')`，引擎可拒绝）→ 第二次失败经 store 的
+  // announceSystem 落一条「⚠ Goal 操作失败」噪声（与压缩连点同型）。
+  const [pendingAction, setPendingAction] = useState<GoalControlAction | null>(null);
+  const runControl = (action: GoalControlAction): void => {
+    if (pendingAction) return;
+    setPendingAction(action);
+    // controlGoal 内部已吞错（失败走 announceSystem），不会 reject → finally 必达。
+    void controlGoal(action).finally(() => setPendingAction(null));
+  };
   // 执行中（含投递在途）时删除确认弹窗给「同时停止当前回合」选项。
   const busy = useChatStore((s) => {
     const m = s.sessions.find((x) => x.id === sessionId);
@@ -3429,7 +3575,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
         {/* 轮次进度（dsh）：续跑轮次是它的唯一进度语义，直接进主行。 */}
         {goalRounds && (
-          <span className="shrink-0 font-mono text-[11px] leading-[19px] tabular-nums text-ink-soft">
+          <span className="shrink-0 font-sans text-[11px] leading-[19px] tabular-nums text-ink-soft">
             {goalRounds.label}
           </span>
         )}
@@ -3444,12 +3590,12 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
           {fmtElapsedClock(displaySeconds * 1000)}
         </span>
         {!terminalGoal && (paused ? (
-          <IconBtn title={t('goalResume')} onClick={() => void controlGoal('resume')}>
-            <Play size={11} />
+          <IconBtn title={t('goalResume')} disabled={pendingAction !== null} onClick={() => runControl('resume')}>
+            {pendingAction === 'resume' ? <BrandSpinner size={11} /> : <Play size={11} />}
           </IconBtn>
         ) : (
-          <IconBtn title={t('goalPause')} onClick={() => void controlGoal('pause')}>
-            <Pause size={11} />
+          <IconBtn title={t('goalPause')} disabled={pendingAction !== null} onClick={() => runControl('pause')}>
+            {pendingAction === 'pause' ? <BrandSpinner size={11} /> : <Pause size={11} />}
           </IconBtn>
         ))}
         {(!busy || goalLiveEdit) && (
@@ -3514,7 +3660,7 @@ function GoalDeleteDialog({
   };
 
   return (
-    <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
       <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <Target size={15} className="text-accent" />
@@ -3894,8 +4040,8 @@ function ExpandDialog({
   }, []);
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
-      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent">
+      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>
           <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">
@@ -3928,10 +4074,26 @@ function ExpandDialog({
 
 // ------------------------------------------------------------- primitives
 
-function IconBtn({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }): JSX.Element {
+function IconBtn({
+  title,
+  onClick,
+  children,
+  disabled = false,
+}: {
+  title: string;
+  onClick: () => void;
+  children: React.ReactNode;
+  /** 在途禁用（GoalBar 的暂停/继续在途闩用）。 */
+  disabled?: boolean;
+}): JSX.Element {
   return (
     <Tip content={title}>
-      <button onClick={onClick} className="flex items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+      <button
+        onClick={onClick}
+        disabled={disabled}
+        aria-label={title}
+        className="flex items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-ink-faint"
+      >
         {children}
       </button>
     </Tip>

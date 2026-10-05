@@ -295,7 +295,9 @@ interface RemoteStore extends PersistedState {
   upsertSession: (summary: SessionSummary) => void;
   /** 拉首页卡片摘要（session.digests）；在途去重，失败静默。 */
   refreshDigests: () => Promise<void>;
-  /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast；锁定会话不可归档。 */
+  /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast；锁定会话不可归档。
+   *  乐观移除起立 5s 墓碑拦截归档前生成的推送/旧快照回声（见模块头 ARCHIVE_TOMBSTONE_MS），
+   *  撤销/还原成功解除。 */
   archiveSession: (sessionId: string) => Promise<void>;
   /** 主动压缩会话上下文（ContextRing 卡片按钮）：成功刷新 runtime 与消息，失败 toast。 */
   compactSession: (sessionId: string) => Promise<void>;
@@ -461,6 +463,43 @@ export const client = new RpcClient();
 let subagentApplySnapshotSeq = 0;
 let subagentApplySnapshotPinned: Set<string> | null = null;
 
+/** 归档墓碑（模块级，与 store 同生命周期、不持久化）：左滑归档是乐观移除，但
+ *  归档前生成的 session.updated 推送、归档前发出的 session.list 旧快照回包仍会
+ *  在途落地（归档自身的 listChanged 对账刷新要双端防抖 ~1.1s 后才发出），把刚
+ *  划走的卡片写回首页（复活还不摘 archivedSessions，首页/归档页双列表同现）。
+ *  墓碑在乐观移除时立起、各消费点统一拦截；撤销/还原成功即解除；过期自动放行。 */
+const ARCHIVE_TOMBSTONE_MS = 5_000;
+const archiveTombstones = new Map<string, number>();
+
+function burySession(sessionId: string): void {
+  const now = Date.now();
+  for (const [id, until] of archiveTombstones) {
+    if (until <= now) archiveTombstones.delete(id); // 惰性清扫，防长会话累积
+  }
+  archiveTombstones.set(sessionId, now + ARCHIVE_TOMBSTONE_MS);
+}
+
+/** 撤销/还原成功后解除抑制：随后 listChanged → refreshAll 的对账回包要能把会话带回首页。 */
+function reviveSession(sessionId: string): void {
+  archiveTombstones.delete(sessionId);
+}
+
+function isSessionBuried(sessionId: string): boolean {
+  const until = archiveTombstones.get(sessionId);
+  if (until === undefined) return false;
+  if (Date.now() >= until) {
+    archiveTombstones.delete(sessionId);
+    return false;
+  }
+  return true;
+}
+
+/** session.list 请求代次（乱序防护，与 subagentApplySnapshotSeq 同构）：refreshSessions
+ *  与 refreshAll 共用一条递增序列——回包落地时若已有更新的 session.list 请求发出，
+ *  这份旧回包的 sessions 整表覆盖即让位（refreshAll 的其余投影照常落地，无人再补）。
+ *  它管不到「归档成功但新请求尚未发出」的窗口，那段由墓碑拦截，两道闸互补。 */
+let sessionListEpoch = 0;
+
 /**
  * 超窗状态解除即清关闭记忆（与桌面 chatStore.clearOverflowDismissIfResolved 同口径）：
  * 换回大窗口模型 / 压缩完成之后，用户此前对这条提示的「已读」不再有意义 ——
@@ -622,6 +661,7 @@ export const useRemoteStore = create<RemoteStore>()(
 
       refreshAll: async () => {
         let ok = false;
+        const epoch = ++sessionListEpoch;
         try {
           const [sessions, archivedSessions, approvals, notifications, crons, settings] = await Promise.all([
             client.call<SessionSummary[]>('session.list'),
@@ -631,10 +671,36 @@ export const useRemoteStore = create<RemoteStore>()(
             client.call<RemoteCronTask[]>('cron.list'),
             client.call<PublicSettings>('settings.getPublic'),
           ]);
-          set({ sessions, archivedSessions, archivedLoaded: true, approvals, notifications, crons, settings, sessionsLoaded: true, ...stripStaleActivity(sessions, get().dispatching, get().streamBySession) });
+          // 乱序让位：回包在途期间已有更新的 session.list 请求发出（归档/删除的对账
+          // 刷新），旧 sessions 整表覆盖直接丢弃——其余投影无互踩问题照常落地（旧一档
+          // 的 approvals/notifications 无人再补，丢了反而缺更新）。墓碑过滤与
+          // refreshSessions 同口径：归档前发出的旧快照不把刚划走的卡片写回首页。
+          // 运行时守卫（与 cron.updated 推送路径同口径）：`call<T[]>` 的泛型只是
+          // TS 断言，回包形状异常（服务端故障 / 测试替身对未覆盖方法默认返回 `{}`）
+          // 时直接 set 会把数组字段写成对象、把 settings 冲成 `{}`，下游
+          // `crons.find` / `settings.stt.enabled` 当场崩或静默失效。
+          // 语义：形状不可信 → **保持现值**（不制造新状态，也不吞掉真实 RPC 错误——
+          // 那些走 reject → catch 原路径）。
+          const safeCrons = Array.isArray(crons) ? crons : get().crons;
+          const safeApprovals = Array.isArray(approvals) ? approvals : get().approvals;
+          const safeNotifications = Array.isArray(notifications) ? notifications : get().notifications;
+          const safeArchived = Array.isArray(archivedSessions) ? archivedSessions : get().archivedSessions;
+          // settings 以 engineOrder 为形状锚（与 settings.updated 推送路径 :1345 同口径）。
+          const safeSettings =
+            settings && Array.isArray(settings.engineOrder) ? settings : get().settings;
+          if (epoch !== sessionListEpoch) {
+            set({ archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings });
+          } else if (Array.isArray(sessions)) {
+            // 注：此处**不**给 sessions 兜底成 get().sessions —— 形状异常时应整体跳过本次
+            // 对账（保留 dispatching/stream 等本地进行态），而非拿旧列表重跑 stripStaleActivity。
+            // stripStaleActivity 会清「status=idle 且有 dispatching」的条目，而投递在途
+            // （消息在途、回合未开始）时 status 恰为 idle —— 误清会让折叠组星轨不亮。
+            const visible = sessions.filter((s) => !isSessionBuried(s.id));
+            set({ sessions: visible, archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
+          }
             void reconcilePushNotifications([
-              ...notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-              ...approvals.map((a) => approvalPushTag(a.requestId)),
+              ...safeNotifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
+              ...safeApprovals.map((a) => approvalPushTag(a.requestId)),
             ]);
           ok = true;
         } catch (err) {
@@ -705,9 +771,15 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       refreshSessions: async () => {
+        const epoch = ++sessionListEpoch;
         try {
           const sessions = await client.call<SessionSummary[]>('session.list');
-          set({ sessions, sessionsLoaded: true, ...stripStaleActivity(sessions, get().dispatching, get().streamBySession) });
+          // 旧回包作废（已有更新请求发出）；墓碑滤掉旧快照里刚划走的会话。
+          // 形状守卫：非数组回包保持现值，勿把 `{}` 写进 sessions（下游 filter 会崩）。
+          if (epoch === sessionListEpoch && Array.isArray(sessions)) {
+            const visible = sessions.filter((s) => !isSessionBuried(s.id));
+            set({ sessions: visible, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
+          }
         } catch {
           /* 静默 */
         }
@@ -996,6 +1068,8 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       upsertSession: (summary) => {
+        // 归档墓碑：与 session.updated 推送同口径，刚划走的会话不被在途回声写回首页。
+        if (isSessionBuried(summary.id)) return;
         set({
           sessions: [summary, ...get().sessions.filter((s) => s.id !== summary.id)],
           sessionsLoaded: true,
@@ -1019,6 +1093,9 @@ export const useRemoteStore = create<RemoteStore>()(
         // 展示项会让归档瞬间子会话被提升为一级 root（层级塌陷）。
         const prevArchived = Array.isArray(get().archivedSessions) ? get().archivedSessions : [];
         set({ archivedSessions: [target, ...prevArchived.filter((s) => s.id !== sessionId)] });
+        // 立墓碑不等 RPC 成功：RPC 在途期间，归档前生成的旧推送/旧快照回包就可能
+        // 落地，晚立会先复活闪一次。失败回滚与撤销/还原时解除（见下）。
+        burySession(sessionId);
         try {
           await client.call('session.setArchived', { sessionId, archived: true });
         } catch (err) {
@@ -1026,6 +1103,8 @@ export const useRemoteStore = create<RemoteStore>()(
           if (code === 4011) get().showToast(translate('archiveLockedToast'));
           else if (code === 4009) get().showToast('会话进行中，无法归档');
           else get().showToast('归档失败');
+          // 回滚前先解除墓碑：否则回滚用的 refreshSessions 回包同样被滤掉，卡片回不来。
+          reviveSession(sessionId);
           void get().refreshSessions(); // 回滚乐观移除并与桌面对齐
           void get().refreshArchivedSessions(); // 同步撤回归档投影，避免幽灵归档条目
           return;
@@ -1036,6 +1115,9 @@ export const useRemoteStore = create<RemoteStore>()(
           message: '已归档对话',
           actionLabel: '撤销',
           onAction: async () => {
+            // 撤销 = 收回归档意图，先解除墓碑：随后 listChanged → refreshAll 的对账
+            // 回包才能把会话带回首页（否则被墓碑滤掉，撤销后卡片要等下轮刷新才回来）。
+            reviveSession(sessionId);
             // 乐观还原到原位
             const curSessions = get().sessions;
             if (!curSessions.some((s) => s.id === sessionId)) {
@@ -1071,6 +1153,9 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ archivedSessions: prev.filter((s) => s.id !== sessionId) });
         try {
           await client.call('session.setArchived', { sessionId, archived: false });
+          // 归档页 5s 内极速还原：解除墓碑，否则下方 refreshSessions 会把刚还原的
+          // 会话当回声滤掉、卡片回不到首页。
+          reviveSession(sessionId);
           set({ sessions: [target, ...get().sessions.filter((s) => s.id !== sessionId)] });
           get().showToast(translate('archivedRestoreToast'));
           void get().refreshSessions();
@@ -1178,7 +1263,10 @@ export const useRemoteStore = create<RemoteStore>()(
       saveCron: async (task) => {
         try {
           const crons = await client.call<RemoteCronTask[]>('cron.save', { task }, 60_000);
-          set({ crons });
+          // 运行时守卫：`call<T[]>` 的泛型只是 TS 断言，服务端/替身返回非数组时
+          // 直接 set 会让 crons 变成对象，下游 CronRail 的 `crons.find` 当场崩。
+          // 与 cron.updated 推送路径（Array.isArray 守卫）同口径。
+          set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
           get().showToast(err instanceof RpcError ? err.message : '定时任务保存失败');
           throw err;
@@ -1188,7 +1276,7 @@ export const useRemoteStore = create<RemoteStore>()(
       deleteCron: async (id) => {
         try {
           const crons = await client.call<RemoteCronTask[]>('cron.delete', { id }, 60_000);
-          set({ crons });
+          set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
           get().showToast(err instanceof RpcError ? err.message : '定时任务删除失败');
           throw err;
@@ -1220,7 +1308,7 @@ export const useRemoteStore = create<RemoteStore>()(
         // （桌面 cron.updated 推送仍会二次自愈，失败不阻断表态）。
         try {
           const crons = await client.call<RemoteCronTask[]>('cron.list');
-          set({ crons });
+          set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch {
           /* 忽略：推送自愈 */
         }
@@ -1230,7 +1318,9 @@ export const useRemoteStore = create<RemoteStore>()(
       updateSettings: async (patch) => {
         try {
           const next = await client.call<PublicSettings>('settings.update', patch);
-          set({ settings: next });
+          // 形状守卫（与 settings.updated 推送路径 :1345 同口径）：回包非 settings
+          // 形状时保持现值，勿把 `{}` 写进 settings（下游 settings.stt.* 会静默失效）。
+          if (next && Array.isArray(next.engineOrder)) set({ settings: next });
         } catch {
           get().showToast(t('settingsSaveFailed'));
           void get().refreshAll(); // 与桌面重新对齐
@@ -1286,6 +1376,10 @@ export const useRemoteStore = create<RemoteStore>()(
             break;
           case 'session.updated': {
             const summary = p as unknown as SessionSummary;
+            // 归档墓碑：本端刚划走的会话，归档前生成的旧推送在途落地时整条丢弃——
+            // 无条件前插会把卡片复活，且复活不会从 archivedSessions 摘除，造成
+            // 首页/归档页双列表同现。
+            if (isSessionBuried(summary.id)) break;
             const sessions = get().sessions.filter((s) => s.id !== summary.id);
             set({ sessions: [summary, ...sessions] });
             scheduleDigestRefresh(); // 卡片摘要随状态翻转跟进（防抖合并）
@@ -1663,13 +1757,17 @@ async function flushBootVerdicts(): Promise<void> {
     const pending = takeBootVerdicts();
     const navTrail = await readNavTrail();
     if (pending.length === 0 && navTrail.length === 0) return;
-    const res = await client.call<{ ok?: boolean }>(
+    const res = await client.call<{ ok?: boolean; accepted?: string[] }>(
       'device.logs',
       { entries: [], boots: pending.map((p) => p.payload), navTrail },
       8_000,
     );
     if (res && res.ok) {
-      ackBootVerdicts(pending.map((p) => p.bootId));
+      // 只 ack 桌面**实际接收**的那批（审核 M5）。旧桌面不返回 accepted 时
+      // 保守清空整批（避免无限重发），新桌面则精确 ack —— 坏帧/超限被丢弃的
+      // 那几条会留到下次启动重试，不会被「已送达」误清。
+      const accepted = Array.isArray(res.accepted) ? res.accepted : pending.map((p) => p.bootId);
+      ackBootVerdicts(accepted);
       if (navTrail.length > 0) void clearNavTrail();
     }
   } catch {

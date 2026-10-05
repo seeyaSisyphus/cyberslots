@@ -375,31 +375,24 @@ export default function RaceSetup(): JSX.Element | null {
             const d = roles[role];
             const mOpts = modelOptions(d.engine);
             const effOpts = effortOptions(d.engine, d.modelId);
-            // dsh 仅 Builder 角色可选。理由已更新（不再是「minimal 持久 shell」）：
-            // 只读角色在 dsh 侧拿不到引擎级只读约束（无 planMode 通道，沙箱恒
-            // workspace-write，只读靠提示词护栏）。放开与否待实测，见 race.ts
-            // 的 readOnlyMode 注释与 .dsh-analysis 方案步骤 10.6。
-            const dshBlocked = role !== 'builder';
             // dsh 模式选择只对 Builder 行呈现（选手/裁判/审计由主进程硬编码 standard）。
             const showPreset = role === 'builder' && d.engine === 'dsh';
             return (
               <div key={role}>
               <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-                <Tip content={t('raceDshBuilderOnlyTip')} disabled={!dshBlocked}>
-                  <Select
-                    value={d.engine}
-                    onChange={(v) => onEngine(role, v as EngineId)}
-                    className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                  >
-                    {engineOrder.map((eng) => (
-                      <option key={eng} value={eng} disabled={eng === 'dsh' && dshBlocked ? true : availability ? !availability[eng] : false}>
-                        {ENGINE_LABELS[eng]}
-                        {eng === 'dsh' && dshBlocked ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                      </option>
-                    ))}
-                  </Select>
-                </Tip>
+                <Select
+                  value={d.engine}
+                  onChange={(v) => onEngine(role, v as EngineId)}
+                  className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                >
+                  {engineOrder.map((eng) => (
+                    <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
+                      {ENGINE_LABELS[eng]}
+                      {availability && !availability[eng] ? t('raceNotInstalled') : ''}
+                    </option>
+                  ))}
+                </Select>
                 <Select
                   value={d.modelId}
                   onChange={(v) => onModel(role, v)}
@@ -525,21 +518,18 @@ export default function RaceSetup(): JSX.Element | null {
           {(preJudgeMode === 'suggest' || preJudgeMode === 'auto') && (
             <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t('raceRolePreJudge')}</span>
-              {/* dsh 仅 Builder 角色可选 — preJudge 是只读角色，一律禁选。 */}
-              <Tip content={t('raceDshBuilderOnlyTip')}>
-                <Select
-                  value={roles.preJudge.engine}
-                  onChange={(v) => onEngine('preJudge', v as EngineId)}
-                  className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={eng === 'dsh' ? true : availability ? !availability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {eng === 'dsh' ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </Select>
-              </Tip>
+              <Select
+                value={roles.preJudge.engine}
+                onChange={(v) => onEngine('preJudge', v as EngineId)}
+                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+              >
+                {engineOrder.map((eng) => (
+                  <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
+                    {ENGINE_LABELS[eng]}
+                    {availability && !availability[eng] ? t('raceNotInstalled') : ''}
+                  </option>
+                ))}
+              </Select>
               <Select
                 value={roles.preJudge.modelId}
                 onChange={(v) => onModel('preJudge', v)}

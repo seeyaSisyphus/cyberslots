@@ -6,7 +6,7 @@
 
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
 import RaceStatusPill from './RaceStatusPill';
@@ -127,8 +127,9 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     expect(container.querySelector('.race-pit-dot--finished')).toBeNull();
 
     // 3. 运行中包含 BrandSpinner（SVG 包含 AI 星芒 .brand-sparkle）
+    //    折叠态**只有一个** loading（整场那个）—— 成员 chip 不再各转一个圈。
     const sparkles = container.querySelectorAll('.brand-sparkle');
-    expect(sparkles.length).toBeGreaterThanOrEqual(1);
+    expect(sparkles.length).toBe(3); // BrandSpinner 恒为 3 星芒 = 1 个 spinner
 
     // 4. 冲线选手 B 渲染冲线旗 FinishFlag（包含旗杆与方块路径）
     const flags = container.querySelectorAll('svg line[stroke="currentColor"]');
@@ -167,9 +168,10 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     expect(container.textContent).toContain('选手 B');
     expect(container.textContent).toContain('选手 C');
 
-    // 包含多个 BrandSpinner 星芒（主条 + A/C 选手行）
+    // 展开后仍**只有一个** loading（整场那个）；成员行的进行中态改静态色点
+    // （2026-09-30 用户报障「rail 行怎么两个 loading」）。
     const sparkles = container.querySelectorAll('.brand-sparkle');
-    expect(sparkles.length).toBeGreaterThanOrEqual(3);
+    expect(sparkles.length).toBe(3); // BrandSpinner 恒为 3 星芒 = 1 个 spinner
   });
 
   it('只有两个选手时，标题呈现「双规划」', async () => {
@@ -200,5 +202,326 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
 
     expect(container.textContent).toContain('双规划');
     expect(container.textContent).not.toContain('三规划');
+  });
+});
+
+/**
+ * 2026-09-30 用户三问的回归锚点：
+ *  ① 「『者』是啥」—— 角色徽标严禁取全名末字；
+ *  ② 「rail 行怎么两个 loading」—— 折叠态只留一个 loading；
+ *  ③ 「继续后 rail 时间就是继续后的时间，合理吗」—— 走针必须是**阶段累积 AI 时间**。
+ */
+describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时', () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('① 徽标用角色短名，不得出现「者」「计」这类末字残片', async () => {
+    const race = makeRace({
+      stage: 'auditing',
+      sessions: { builder: 'sess-bd', auditor: 'sess-au' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+        { id: 'sess-au', engine: 'kimi', title: 'A', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    const text = container.textContent ?? '';
+    // 短名在位（执行/审计）
+    expect(text).toContain('执行');
+    expect(text).toContain('审计');
+    // **徽标位**不得是末字残片：旧实现 `'执行者'.slice(-1)` = '者'、`'审计'.slice(-1)` = '计'。
+    // 注意全名「执行者」本身含「者」是合法的，故只查**独立成徽标的那个 span**。
+    const badgeTexts = Array.from(container.querySelectorAll('span')).map((s) => s.textContent?.trim());
+    expect(badgeTexts).not.toContain('者');
+    expect(badgeTexts).not.toContain('计');
+  });
+
+  it('② 折叠态只有一个 loading（成员不再各转一个圈）', async () => {
+    const race = makeRace({
+      roles: {
+        racerA: { engine: 'codex', modelId: 'm' },
+        racerB: { engine: 'kimi', modelId: 'm' },
+        racerC: { engine: 'opencode', modelId: 'm' },
+        judge: { engine: 'codex', modelId: 'm' },
+        builder: { engine: 'codex', modelId: 'm' },
+        auditor: { engine: 'omp', modelId: 'm' },
+      },
+      sessions: { racerA: 'sA', racerB: 'sB', racerC: 'sC' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: ['sA', 'sB', 'sC'].map((id) => ({
+        id, engine: 'codex', title: id, cwd: 'C:/work', chatMode: 'work', modelId: 'm',
+        permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false,
+      })),
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    // 三选手全在跑：旧实现 = 1（整场）+ 3（成员 chip）= 4 个 spinner。
+    // 现在只应有 1 个（3 星芒/spinner）。
+    const sparkles = container.querySelectorAll('.brand-sparkle');
+    expect(sparkles.length).toBe(3);
+  });
+
+  it('③ 走针 = 阶段累积 AI 时间：继续后从累计值起算，不从 0 重来', async () => {
+    // 中断前该阶段已累计 90s（stats.building.durationMs），resume 后 stageAt 被清
+    // 又重新起表 —— 旧实现只显示 `now - stageAt`（≈0），用户以为时间丢了。
+    const race = makeRace({
+      stage: 'building',
+      sessions: { builder: 'sess-bd' },
+      stats: { building: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } },
+      stageAt: Date.now() - 2_000,
+    } as Partial<RaceGroup>);
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    // 累计 90s + 在飞 ~2s ≈ 1m 32s，必须 ≫ 2s（旧实现只会显示 2s）
+    const text = container.textContent ?? '';
+    expect(text).toMatch(/1m 3\ds/);
+  });
+});
+
+/**
+ * 「继续」短按钮必须**就地继续**，不能只开赛马页 —— 2026-09-29 用户报障回归。
+ *
+ * 事故：被打断的赛马在横条右侧显示实心「继续」，点击却只是 `openRace()` 弹出
+ * 赛马页，用户还得在赛马页再点一次「▶ 继续赛马」。根因是四个短按钮（去决策/
+ * 去定稿/继续/放行）共用一个「开页面」处理器，而其中只有「继续」无需额外输入。
+ *
+ * 本组锁的是**组件接线**（判据本身由 `src/shared/race.test.ts` 的
+ * `raceResumeDirectly` 锁）—— 只测纯函数会漏掉「谓词对了但没接上」这类回归，
+ * 而那正是本次事故的形态。
+ */
+describe('RaceStatusPill · 「继续」一键直达', () => {
+  let container: HTMLDivElement;
+  // 显式标注签名：vitest 4 起裸 vi.fn() 推导为 Mock<Procedure | Constructable>，
+  // 不再能赋给 window.cyberslots.raceResume 的 (raceId) => Promise<void>。
+  let resumeMock: Mock<(raceId: string) => Promise<void>>;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    resumeMock = vi.fn<(raceId: string) => Promise<void>>().mockResolvedValue(undefined);
+    window.cyberslots = {
+      ...window.cyberslots,
+      raceResume: resumeMock,
+      raceGet: vi.fn().mockResolvedValue(null),
+    };
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  /** 打断态赛马：停在 building（可重跑阶段）。 */
+  function interruptedRace(): RaceGroup {
+    return makeRace({ stage: 'building', interrupted: true, error: '重启前的旧错' });
+  }
+
+  async function mountPill(): Promise<void> {
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+  }
+
+  it('点击「继续」直接调 raceResume，且**不**打开赛马页（不产生第二次点击）', async () => {
+    const race = interruptedRace();
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useChatStore.setState({ sessions: [], ui: {} });
+
+    await mountPill();
+
+    const btn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '继续',
+    );
+    expect(btn).toBeTruthy();
+
+    await act(async () => {
+      btn!.click();
+    });
+
+    // 1. 真的调了 resume（本次事故的核心：此前这里什么都没发生）
+    expect(resumeMock).toHaveBeenCalledWith(race.id);
+    // 2. **没有**打开赛马页 —— 否则用户又要面对第二次点击
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
+  });
+
+  it('错误档在场时按钮是「去处理」，点击仍只导航不 resume（标签与行为不许分叉）', async () => {
+    // 错误档优先于中断档（pillShortActionKeyForRace 的优先级）—— 此时按钮
+    // 写着「去处理」，若却触发 resume，就是标签与行为分叉。
+    const race = makeRace({ stage: 'building', interrupted: true });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: { [race.id]: '阶段失败' }, activeRaceId: null });
+    useChatStore.setState({ sessions: [], ui: {} });
+
+    await mountPill();
+
+    const btn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '去处理',
+    );
+    expect(btn).toBeTruthy();
+
+    await act(async () => {
+      btn!.click();
+    });
+
+    expect(resumeMock).not.toHaveBeenCalled();
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
+  });
+
+  it('「放行」（预算耗尽未交付）不抢档：仍走导航进赛马页看审计正文', async () => {
+    const race = makeRace({
+      stage: 'done',
+      delivered: false,
+      audit: { passed: false, issues: ['x'], body: '# 报告' },
+      repairRound: 3,
+      maxRepairRounds: 3,
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useChatStore.setState({ sessions: [], ui: {} });
+
+    await mountPill();
+
+    const btn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '放行',
+    );
+    expect(btn).toBeTruthy();
+
+    await act(async () => {
+      btn!.click();
+    });
+
+    expect(resumeMock).not.toHaveBeenCalled();
+    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
+  });
+
+  it('resume 失败时拉权威快照自愈：不把「已不再打断」的假象留在渲染层', async () => {
+    // 乐观置 interrupted:false 后若 IPC 失败就撒手，横条会不再显示「继续」——
+    // 用户失去唯一入口，且界面谎报「已恢复」。故失败也必须在 finally 拉快照。
+    const race = interruptedRace();
+    resumeMock.mockRejectedValue(new Error('boom'));
+    const getMock = vi.fn().mockResolvedValue({ ...race, interrupted: true });
+    window.cyberslots = { ...window.cyberslots, raceGet: getMock };
+
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useChatStore.setState({ sessions: [], ui: {} });
+
+    await mountPill();
+    const btn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '继续',
+    );
+    await act(async () => {
+      btn!.click();
+    });
+
+    expect(resumeMock).toHaveBeenCalledWith(race.id);
+    // 权威快照被拉回（失败路径同样走 finally）
+    expect(getMock).toHaveBeenCalledWith(race.id);
+    // 且 interrupted 被权威值盖回 true —— 「继续」入口不丢
+    expect(useRaceStore.getState().races[race.id]?.interrupted).toBe(true);
+  });
+});
+describe('RaceStatusPill · 完赛态极简交互（方案 B：去除假按钮 chip 与金色按钮）', () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+  });
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('完赛正常交付时，头部不渲染产物假按钮 chip 与金色按钮，仅渲染打开赛马视图 ↗ 按钮', async () => {
+    const race = makeRace({
+      stage: 'done',
+      delivered: true,
+      finalPlan: '# 最终方案正文',
+      finalPlanVersion: 1,
+      artifacts: { planA: '# A 方案' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {}, activeRaceId: null });
+    useChatStore.setState({ sessions: [], ui: {} });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('最终方案 v1');
+    // 彻底无「全部环节产物」假按钮 chip
+    expect(text).not.toContain('全部环节产物');
+
+    // 右侧无金按钮「产物」
+    const buttons = Array.from(container.querySelectorAll('button'));
+    const goldBtn = buttons.find((b) => b.textContent?.trim() === '产物');
+    expect(goldBtn).toBeUndefined();
+
+    // 右侧渲染轻量图标按钮「打开赛马视图」
+    const openBtn = buttons.find((b) => b.getAttribute('aria-label') === '打开赛马视图');
+    expect(openBtn).toBeTruthy();
+
+    // 点击整行展开后，清单内能看到产物行
+    const toggleBtn = buttons[0];
+    await act(async () => {
+      toggleBtn?.click();
+    });
+    expect(container.textContent).toContain('最终方案 v1');
+    expect(container.textContent).toContain('选手 A · 方案');
   });
 });

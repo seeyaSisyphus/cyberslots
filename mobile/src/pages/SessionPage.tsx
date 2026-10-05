@@ -75,6 +75,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useLinger } from '../hooks/useLinger';
 import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { copyText } from '../services/clipboard';
 import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
@@ -235,6 +236,16 @@ function groupDigits(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
+/** 桥接气泡（派发中乐观占位）的 id 前缀：`steer-<队列项id>`（引导消费桥接）与
+ *  `disp-<队列项id>`（派发消费桥接）。它们是**本地派生 id**，与主进程权威 id
+ *  （队列项 id 本身 / 派发时新建的 uuid）结构上不可能相等 —— 回退这类气泡必然
+ *  报「未找到该提问」（2026-10-01 幽灵提问事故的移动端同族形态）。
+ *  判据与生成点（`bridgeId`）同源，新增前缀必须同步这里。 */
+const BRIDGE_BUBBLE_PREFIXES = ['steer-', 'disp-'] as const;
+function isBridgeBubbleId(id: string): boolean {
+  return BRIDGE_BUBBLE_PREFIXES.some((p) => id.startsWith(p));
+}
+
 /** 「正文全留」档的取舍文案（预检 keepProseFit 的**唯一**消费点，与桌面同键同口径）。
  *  返回 '' = 该档不可用（窗口未知没有预算分母，主进程不给 keepProseFit）或预检缺席。
  *  句子按**真实取舍**拼：一条不裁 / 裁了几条 / 正文自身超窗 / 尾部截断 / 子代理保底
@@ -313,7 +324,8 @@ function anchorPoint(el: HTMLElement | null): { top: number; left: number; botto
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
   const t = useT();
-  const isZh = useI18nStore((s) => s.locale) === 'zh';
+  const locale = useI18nStore((s) => s.locale);
+  const isZh = locale === 'zh';
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const races = useRemoteStore((s) => (Array.isArray(s.races) ? s.races : (EMPTY_ARR as never)));
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
@@ -502,7 +514,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [enqueuing, setEnqueuing] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   // dsh 模式清单（切引擎菜单把 dsh 展开为模式子项时用；懒拉，见下方 effect）。
-  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; isDefault?: true }>>([]);
+  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; description?: string; isDefault?: true }>>([]);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
   const [showWs, setShowWs] = useState(false);
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
@@ -1003,6 +1015,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     },
     [sessionApprovals],
   );
+  /** 取消该提问（卡片右上角 ✕）：**必须显式传 `optionId: null`**（不是省略字段）——
+   *  服务端靠 `'optionId' in params` 区分「显式取消」与「字段缺失」，省略会被判
+   *  `invalid_params: optionId required`。语义与桌面 IPC 传 `undefined` 等价：
+   *  适配器走 `!optionId` 分支整批取消（claude 记「用户取消」而非「用户跳过」）。 */
+  const respondApproval = useCallback(
+    (optionId: string | string[] | null, note?: string): Promise<unknown> => {
+      const req = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
+      if (!req) return Promise.resolve();
+      return client.call('approval.respond', {
+        sessionId: req.sessionId,
+        requestId: req.requestId,
+        optionId,
+        note,
+      });
+    },
+    [sessionApprovals, approvalId],
+  );
   /** 计划卡片「按此计划实施」：先落标（按钮置灰防重），有挂起审批则打开审批，否则退出 plan 模式并发送实施指令。 */
   const handleImplementPlan = useCallback((msgId?: string) => {
     if (msgId) {
@@ -1398,11 +1427,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
   // dsh 会话头部的模式徽标文案：模式是会话身份（引擎跑过首回合即锁死、无事后切换入口），
-  // 手机端没有 hover 可用 → 模式名必须外显。清单在场取友好名，缺席先显示 preset id
-  // （清单后台到达后自动升级），非 dsh / preset 未回填一律不渲染（不拿设置默认值冒充）。
+  // 手机端没有 hover 可用 → 模式名必须外显。名字走 `@shared/dshPresets`：内置四档在
+  // roster 里没有 name，由本程序按 id 查字典（清单缺席也能显示「极简模式」）；用户自建
+  // preset 用它自己的名字（需 roster 到达）；只有未知 id 才回落裸 id。
+  // 非 dsh / preset 未回填一律不渲染（不拿设置默认值冒充）。
   const dshModeLabel =
     session?.engine === 'dsh' && session.agentPreset
-      ? (dshPresets.find((p) => p.id === session.agentPreset)?.label ?? session.agentPreset)
+      ? dshPresetLabel(dshPresets.find((p) => p.id === session.agentPreset) ?? { id: session.agentPreset }, locale)
       : '';
   const runtime = runtimeBySession[sessionId];
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
@@ -1584,7 +1615,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const isAtBottomEdge = (el: HTMLElement): boolean => isNearBottom(el, BOTTOM_EDGE_PX);
 
   /** 记录前插锚点：
-   *  - 普通前插：取「旧窗口第一条渲染项」的内容坐标（插入点在它上方，它必然下移）；
+   *  - 普通前插：取**视口内最上方可见渲染项**的内容坐标（用户正在看的那条；
+   *    窗口首条的 worked/tools 组在前插补全其边界回合时会改座/换 key —— 它的位移
+   *    小于视口内容的真实位移，锚它实测欠补数千 px、视口被甩向历史方向）；
    *  - gap 回填：取「缺口右侧第一条可见渲染项」的视口坐标（插入点在它上方）。 */
   const capturePrependAnchor = (preferredKey?: string | null, viewport = false): void => {
     prependAnchorKeyRef.current = null;
@@ -1605,7 +1638,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }
       }
     } else {
-      node = content.querySelector<HTMLElement>('[data-item-key]');
+      const nodes = Array.from(content.querySelectorAll<HTMLElement>('[data-item-key]'));
+      // 视口内首个可见项（底缘越过视口顶边；与 sampleViewAnchor 同一条判据线）。
+      const line = el.getBoundingClientRect().top + 1;
+      for (const n of nodes) {
+        if (n.getBoundingClientRect().bottom > line) {
+          node = n;
+          break;
+        }
+      }
+      // 窗口首条的折叠组/工具组会在边界回合被补全时改座（worked-* 同 key 上移）
+      // 或换 key（tools-* 吸收新条目）——唯独它不能代表视口内容的位移，顺延一项。
+      if (node && node === nodes[0] && /^(worked-|tools-)/.test(node.dataset.itemKey ?? '')) {
+        node = nodes[1] ?? null;
+      }
     }
     if (!node?.dataset.itemKey) return;
     const top = viewport ? node.getBoundingClientRect().top : itemTopInContent(node);
@@ -3904,6 +3950,138 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [awaitingStop, busy, clearStopWatchdog, showToast]);
   // 卸载 / 切会话：清掉兜底定时器，防「已离开页面还弹 toast」与定时器泄漏。
   useEffect(() => () => clearStopWatchdog(), [sessionId, clearStopWatchdog]);
+  // ── 移动端发送位按钮长按翻面中止（彩蛋，与桌面同构）──
+  // 执行中且输入框有草稿时，按钮常态为「加入等待队列」时钟；
+  // 长按 500ms（或桌面模拟器右键）就地 3D 翻面为「停止」；
+  // 点击空白处、滑屏、再次长按或回合收尾自动翻回；点击翻面后的停止即中止当前回合，草稿原样保留。
+  const hasDraft = !!(input.trim() || sttActive || images.length > 0 || fileChips.length > 0);
+  const canFlipStop = inFlight && hasDraft && !!(turnBusy && session && (session.status === 'running' || session.status === 'awaiting'));
+  const [stopFlipped, setStopFlipped] = useState(false);
+  const [flipBack, setFlipBack] = useState(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressPosRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressedRef = useRef(false);
+  const suppressClickRef = useRef(false);
+  const btnTouchRef = useRef(false);
+  const actionBtnRef = useRef<HTMLButtonElement | null>(null);
+  // 翻面 = 同一 DOM 节点只换内容与样式（绝不卸载重挂）：
+  // 触屏事件目标在 touchstart 时锁定，卸载换节点会让 touchend 丢失 →
+  // suppressClickRef 残留 true 把用户下一次真实点按静默吞掉。
+  const canFlipStopRef = useRef(canFlipStop);
+  canFlipStopRef.current = canFlipStop;
+
+  const clearLongPress = useCallback((): void => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressPosRef.current = null;
+  }, []);
+
+  useEffect(() => () => clearLongPress(), [clearLongPress]);
+
+  useEffect(() => {
+    if (!canFlipStop) {
+      setStopFlipped(false);
+      setFlipBack(false);
+      // 回合恰在长按期间收尾：计时器必须作废 —— 否则它随后把
+      // stopFlipped 置回 true，等下一轮 busy 时凭空冒出停止钮。
+      clearLongPress();
+    }
+  }, [canFlipStop, clearLongPress]);
+
+  useEffect(() => {
+    setStopFlipped(false);
+    setFlipBack(false);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!stopFlipped) return;
+    const onDocPointerDown = (e: PointerEvent): void => {
+      const btn = actionBtnRef.current;
+      if (btn && btn.contains(e.target as Node)) return;
+      if (!stopping) {
+        setStopFlipped(false);
+        setFlipBack(true);
+      }
+    };
+    window.addEventListener('pointerdown', onDocPointerDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDocPointerDown, true);
+    };
+  }, [stopFlipped, stopping]);
+
+  const onActionTouchStart = (e: React.TouchEvent<HTMLButtonElement>): void => {
+    clearLongPress();
+    longPressedRef.current = false;
+    btnTouchRef.current = true;
+    if (!canFlipStop || stopping) return;
+    const t0 = e.touches[0];
+    if (!t0) return;
+    longPressPosRef.current = { x: t0.clientX, y: t0.clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      // 触发时刻复核：500ms 内回合收尾/草稿清空则本翻面作废
+      // （canFlipStop 的复位 effect 已 clear 计时器，此处兜底自证）。
+      if (!canFlipStopRef.current) return;
+      longPressedRef.current = true;
+      suppressClickRef.current = true;
+      haptics.impact('medium');
+      // 长按两个面都能触发：停止面长按 = 翻回时钟（与桌面同语义）。
+      setStopFlipped((v) => !v);
+      setFlipBack(false);
+    }, 500);
+  };
+
+  const onActionTouchMove = (e: React.TouchEvent<HTMLButtonElement>): void => {
+    const t0 = e.touches[0];
+    if (t0 && longPressPosRef.current && longPressTimerRef.current !== null) {
+      if (Math.hypot(t0.clientX - longPressPosRef.current.x, t0.clientY - longPressPosRef.current.y) > 8) {
+        clearLongPress();
+      }
+    }
+  };
+
+  const onActionTouchEnd = (): void => {
+    btnTouchRef.current = false;
+    clearLongPress();
+    if (longPressedRef.current) {
+      suppressClickRef.current = true;
+      longPressedRef.current = false;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 80);
+    }
+  };
+
+  const onActionContextMenu = (e: React.MouseEvent<HTMLButtonElement>): void => {
+    if (!canFlipStop) return;
+    e.preventDefault();
+    // 部分 Android 内核长按会先派发 contextmenu：此刻翻面权归长按计时器，
+    // 两条路径都 toggle 会「翻面后立即翻回」；只压制系统菜单，不翻面。
+    if (btnTouchRef.current) return;
+    haptics.impact('medium');
+    // 鼠标右键（桌面模拟器）按面单向：时钟面 → 翻向停止；停止面 → 翻回时钟。
+    // 长按路径用 toggle 覆盖两个方向，此处不再 toggle 以消除触摸双路径竞争。
+    if (stopFlipped) {
+      setStopFlipped(false);
+    } else {
+      setStopFlipped(true);
+    }
+    setFlipBack(false);
+  };
+
+  const onActionClick = (): void => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    if (stopFlipped) {
+      if (!stopping) void stopTurn();
+      return;
+    }
+    void send();
+  };
   // ── 「复制提问」与「回退到此处」 ──
   const [undoTarget, setUndoTarget] = useState<{ msgId: string; text: string } | null>(null);
   const [undoPreview, setUndoPreview] = useState<RemoteUndoPreview | null | undefined>(undefined);
@@ -3925,6 +4103,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     (msgId: string, text: string) => {
       if (busy || undoing) {
         showToast(translate('undoBusyToast'));
+        return;
+      }
+      // 桥接气泡（`steer-<队列项id>` / `disp-<队列项id>`）是**本地派生 id**，
+      // 与主进程权威 id（队列项 id 本身 / 派发时新建的 uuid）结构上不可能相等
+      // ⇒ 回退必报「未找到该提问」（2026-10-01 幽灵提问事故的移动端同族形态）。
+      // 这类气泡只是「派发中」的乐观占位，本就不该提供回退入口 —— 直接拒绝，
+      // 不给用户一个点了必然失败的按钮（同桌面 canUndoMessage 的 notPersisted 判据）。
+      if (isBridgeBubbleId(msgId)) {
+        showToast(translate('undoBridgeBubbleToast'));
         return;
       }
       setUndoTarget({ msgId, text });
@@ -5855,15 +6042,40 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <BrandSpinner size={15} color="#fff" />
               </button>
             ) : inFlight ? (
-              (input.trim() || sttActive || images.length > 0 || fileChips.length > 0) ? (
+              hasDraft ? (
+                // 翻面彩蛋：同一 DOM 节点只换内容/样式/aria（卸载重挂会丢触屏
+                // 手势目标，见 onActionTouchStart 上方注释）。停止面停止钮禁用；
+                // 时钟面仅受 tailLoaded 门禁（禁用态不派发触屏事件，翻面手势
+                // 首屏加载期自然不可用，属预期）。
                 <button
-                  onClick={() => void send()}
-                  disabled={!tailLoaded}
-                  aria-label={queueBusy ? '排队' : '发送'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
-                  style={{ background: 'var(--accent)', opacity: !tailLoaded ? 0.3 : 1 }}
+                  ref={actionBtnRef}
+                  onClick={onActionClick}
+                  onTouchStart={onActionTouchStart}
+                  onTouchMove={onActionTouchMove}
+                  onTouchEnd={onActionTouchEnd}
+                  onTouchCancel={onActionTouchEnd}
+                  onContextMenu={onActionContextMenu}
+                  onAnimationEnd={() => setFlipBack(false)}
+                  disabled={stopFlipped ? stopping : !tailLoaded}
+                  aria-label={stopFlipped ? (stopping ? t('stopping') : t('stopTurn')) : queueBusy ? t('queue') : t('send')}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none ${
+                    stopFlipped ? 'composer-flip-in' : flipBack ? 'composer-flip-back' : ''
+                  }`}
+                  style={
+                    stopFlipped
+                      ? { background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }
+                      : { background: 'var(--accent)', color: '#fff', opacity: !tailLoaded ? 0.3 : 1 }
+                  }
                 >
-                  <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
+                  {stopFlipped ? (
+                    stopping ? (
+                      <BrandSpinner size={14} color="currentColor" />
+                    ) : (
+                      <Ic name="stop" size={13} />
+                    )
+                  ) : (
+                    <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
+                  )}
                 </button>
               ) : (turnBusy && session && (session.status === 'running' || session.status === 'awaiting')) ? (
                 <button
@@ -6433,7 +6645,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                               background: isCurrent && p.isDefault ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : undefined,
                             }}
                           >
-                            <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
+                            <span className="min-w-0 flex-1 truncate">{dshPresetLabel(p, locale)}</span>
                             {(forkingEngine === 'dsh' || engineSwitchPlanning === 'dsh') && <BrandSpinner size={12} color="var(--accent)" />}
                           </button>
                         ))}
@@ -6489,7 +6701,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             card={currentApproval}
             dock={Boolean(currentApproval.planReview || currentApproval.planDocument)}
             onOpenFile={canOpenFileRef}
-            onClose={() => setShowApproval(false)}
+            // ▼ 收起：只关弹层、**不答复引擎**（引擎保持等待，可从流内 Waiting 行重开）。
+            onSnooze={() => setShowApproval(false)}
+            // ✕ 取消：**真发应答**（提问卡专属，组件内按 `card.isQuestion` 自守）——
+            // 与桌面提问卡 ✕「关闭（取消该提问）」同义，引擎收到「用户取消」。
+            onClose={() => void respondApproval(null)}
             onDone={() => {
               /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */
             }}

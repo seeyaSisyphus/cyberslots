@@ -60,7 +60,6 @@ import type {
   SubagentProgressEvent,
   ToolCallContent,
   UsageInfo,
-  WorkflowAgentState,
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
@@ -70,7 +69,16 @@ import { builtinAgentEnvOverrides, builtinAgentSwitchKey, engineBuiltinAgent, en
 import { shellCommandTitle } from '@shared/shellCommand';
 import { stripGatewaySegments } from '@shared/modelName';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
+import {
+  isWorkflowToolName,
+  mapWorkflowAgentState,
+  workflowViewClone,
+  workflowViewRecount,
+  workflowViewStart,
+  workflowViewUpsertAgent,
+} from '../workflowView';
+import { parseContextOverflowError } from '../contextOverflowError';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 import { addBreakdown, approxUsage, breakdownOf, bucketsToBreakdown, diffCumulative, feedUsage, isZeroBreakdown, modelSegments, TurnUsageAccumulator, usageFromBreakdown, ZERO_BREAKDOWN, type UsageBreakdown } from '../turnUsage';
@@ -83,16 +91,18 @@ import { formatCompactionTitle } from '../compactionFormat';
 import { claudeModelBaseId, claudeSpawnEnv, claudeSpawnEnvWithBuiltinSwitches, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeActualModelId, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 import { claudeModelWindows } from './modelWindows';
 
+/** stdout 行缓冲硬上限（字符）：畸形/洪水输出长期不含换行时的堆保护闸。 */
+const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
 const INIT_TIMEOUT_MS = 30_000;
 
 /** 回合活性看门狗默认无活动分钟数（settings.engineTurnTimeoutMin 覆盖；0 = 关）。 */
 const TURN_WATCHDOG_DEFAULT_MIN = 30;
 /** 看门狗火灾后的 interrupt 宽限：唤得回 result 正常收尾，唤不回杀进程树。 */
 const WATCHDOG_KILL_GRACE_MS = 15_000;
-/** 挂起态用户停止后的 interrupt 宽限：CLI 对「主 result 已到、后台任务仍在」
- *  的挂起回合实测零响应（2.1.274：后台 bash 挂起后连续停止 → 引擎零帧零收尾，
- *  只能干等 30 分钟活性看门狗），到点仍无收尾即杀进程树兑现停止。取 5s：
- *  远小于 UI 的 15s「未确认停止」提示窗，正常收尾不让用户看到告警。 */
+/** 挂起态用户停止后的 interrupt 宽限：2.1.274 真机现场中，主 result 已到且
+ *  后台任务仍在时，点停止后适配器未观察到任何后续协议帧或回合收尾；日志无法
+ *  区分 CLI 未消费 interrupt 与收到后无法中止已完成主回合的后台任务。超过 5s
+ *  仍未收尾就杀进程树兑现明确的用户停止。正常收尾应早于 UI 的 15s 未确认提示。 */
 const USER_STOP_KILL_GRACE_MS = 5_000;
 
 /** 最后一个后台 Agent 收卡后，注入回合未跟随的兜底收回合窗口（静默判定）。 */
@@ -103,6 +113,10 @@ const AGENT_SETTLE_FALLBACK_MS = 15_000;
  *  则清零并广播 timeout —— 防 pending 泄漏让会话永远等不到 drain
  * （对齐 KimiKapAdapter 的 BG_PENDING_TIMEOUT_MS）。 */
 const BG_PENDING_TIMEOUT_MS = 30_000;
+
+/** 待确认 steer 台账的上界（防引擎既不消费也不发终态时无界增长；
+ *  超限丢最旧，被丢者由 SessionManager 的 60s 兜底回显收口 —— 消息不丢）。 */
+const MAX_PENDING_STEER_UUIDS = 64;
 
 /** resume 后补拉上下文用量（get_context_usage 控制请求）的响应超时：
  *  到点无回执静默放弃（用量环靠 SessionManager 种子兜底），绝不阻塞 resume。 */
@@ -297,6 +311,24 @@ export class ClaudeAdapter implements EngineAdapter {
   private compactPromptActive = false;
   /** compact 回合内 compacting 提示只发一次。 */
   private compactStatusSeen = false;
+  /** compact 卡是否已被正常结果（compact_boundary/result）收尾。
+   *  false + compactStatusSeen = 「卡开着但没等到结果」——回合收尾时要兜底关掉，
+   *  否则压缩失败（如上游 400 超窗）会让卡片永远停在「正在压缩上下文…」
+   *  （2026-09-30 事故：手机端一直显示压缩中，落库卡在 in_progress，
+   *  直到应用重启才被加载期收敛成 canceled）。 */
+  private compactCardSettled = true;
+  /** 手动压缩卡的合成 id —— **跨适配器代唯一**（见 toolCard.syntheticCardId），
+   *  且按回合键控：四帧（in_progress / failed / completed / finishTurn 兜底）共享
+   *  同一 id 配对，换回合即自动重新取号。
+   *  为什么不能用 `compact-<turnId>`：适配器代每次唤醒重建、局部 turnId 从 1 重计，
+   *  而消息折叠只按 toolCallId 认卡（跨回合配对是刻意契约）—— 撞号会把新压缩
+   *  并进几天前的旧卡（2026-10-02 实测事故）。
+   *  **按回合键控而非依赖收尾复位**：finishTurn 有无回合早退分支，靠「轮末清空」
+   *  在早退路径上会漏清、把 id 泄漏给下一回合（键控让这条路径不存在）。 */
+  private compactCardId: { turnId: number; id: string } | undefined;
+  /** 引擎**自动**压缩卡（普通回合内触发，无配对回合边界）的合成 id —— 同回合内
+   *  复用（compact_boundary 与 compact_result 双至仍并一张卡），按回合键控。 */
+  private autoCompactCardId: { turnId: number; id: string } | undefined;
   /** result.modelUsage 里的 contextWindow（usage.update 的 size 来源，2.1.x 实测携带）。 */
   private lastContextSize = 0;
   /** 最近一次主线程 API 调用的上下文占用（assistant 消息 usage 的
@@ -446,6 +478,28 @@ export class ClaudeAdapter implements EngineAdapter {
   private started = false;
   /** interrupt 落在 turn 未开跑的空窗：记账，回合一开立即补发。 */
   private cancelRequested = false;
+  /** 引擎自报的协议能力位（`system/init.capabilities` 字符串数组）。
+   *  **feature-detect 而非版本嗅探**（上游源码注释原文：`Protocol capabilities this CLI
+   *  supports, so SDK consumers can feature-detect instead of version-sniffing`）。
+   *  本适配器只消费与本端行为相关的一条：`msg_lifecycle_v1`（排队命令命运帧）。
+   *  每帧 init 覆盖（「newest frame wins」），旧 CLI 不带该字段 = 空集 = 走旧路径。 */
+  private engineCapabilities = new Set<string>();
+  /** 待确认的原生 steer（uuid → { 渲染层队列项 id, 是否已发过确认 }）。
+   *
+   *  claude 的 steer 是「把第二条 user 消息写进 stdin」：CLI 立刻回一条
+   *  `command_lifecycle{state:'queued'}`，真正**被当前回合消费**时才发 `started`
+   *  （探针实测：工具执行中写入 → queued → started（工具结束的边界）→ completed
+   *  （本回合 result 之前）⇒ 单 result、确为同回合插话）。
+   *
+   *  故 `started` 就是「模型真的会看到这条输入」的确认锚点（对齐 codex 的
+   *  `steer.confirmed` 语义）：命中即发 `steer.confirmed`。
+   *
+   *  **`confirmed` 位与台账寿命**（对抗评审 D1）：`started` 不是终态 —— 上游明载
+   *  `cancelled` 覆盖「consumed into a turn that was aborted (interrupt) or died on a
+   *  hard failure」⇒ `started → cancelled` 是合法序列。若在 `started` 就删台账，后续
+   *  那条 `cancelled` 会撞上「非本端 uuid」早退被无声丢弃，已发出的「已送达」宣称
+   *  就成了**不可撤回**的谎言。故条目保留 `confirmed` 位直到终态帧才清。 */
+  private readonly pendingSteerUuids = new Map<string, { messageId: string; confirmed: boolean }>();
   /** 是否已发出模型/模式列表（避免重复）。 */
   private announcedMeta = false;
   /** 新会话由我方生成确定性 session-id（传 --session-id）；续接/分叉不置。 */
@@ -684,9 +738,16 @@ export class ClaudeAdapter implements EngineAdapter {
     // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
     // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
     this.resetBackgroundLedger();
+    // （重）spawn = 新事件代际：上一代的排队命令全部随进程消失，待确认 steer
+    // 永不兑现（新代的 command_lifecycle 不会带旧 uuid）—— 清账，防 uuid 台账
+    // 跨代堆积；`SessionManager` 的 60s 兜底负责如实回显 + 记 steer-unconfirmed。
+    this.pendingSteerUuids.clear();
+    // 能力位同代际作废：新进程的 init 会重新自报（旧代的值不可外推到新 CLI）。
+    this.engineCapabilities.clear();
     // 同理复位「用户停止杀树」标记：上一代 exit 已消费（或 dispose 竞态被守卫
     // 吞掉）—— 绝不带进新进程的退出判定，防真实意外退出被静默改判。
     this.stopKilling = false;
+    this.watchdogKilling = false;
     log.info('engine.claude', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -793,6 +854,9 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     this.questionFlows.clear();
     this.questionSteps.clear();
+    // 待确认 steer 清账（会话销毁）：不发确认 —— 引擎已随会话消失，那条 steer
+    // 永远不会被消费。`SessionManager` 的 60s 兜底会照常回显并记 steer-unconfirmed。
+    this.pendingSteerUuids.clear();
     if (this.turnDone) {
       this.turnDone();
       this.turnDone = undefined;
@@ -883,6 +947,8 @@ export class ClaudeAdapter implements EngineAdapter {
       // 回合内部发生，不走这里。
       this.compactPromptActive = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
       this.compactStatusSeen = false;
+      // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor）—— 此处不预取，
+      // 避免与 ++turnId 的先后顺序耦合。
       const turnId = ++this.turnId;
       this.promptActive = true;
       // 新回合开跑：goal 完成推断窗口作废（引擎在活动，不是静默完成）。
@@ -964,9 +1030,10 @@ export class ClaudeAdapter implements EngineAdapter {
       return;
     }
     this.sendInterrupt();
-    // 挂起态（主 result 已到、后台任务未消停）实测 CLI 对 interrupt 零响应
-    // （2.1.274 真机：后台 bash 任务挂起后两次停止 → 引擎零帧零收尾，UI 只能
-    // 干等 30 分钟活性看门狗）。用户停止语义优先：短宽限内没有收尾就杀进程树。
+    // 挂起态（主 result 已到、后台任务未消停）实测停止后适配器观察到零协议帧、
+    // 零回合收尾（2.1.274 真机）；现有证据不能区分 interrupt 未被 CLI 消费，还是
+    // CLI 无法用它中止已完成主回合后继续运行的后台任务。用户停止语义优先：
+    // 短宽限内没有收尾就杀进程树。
     // 证据边界：本次真机只覆盖 held 态（主 result 已到）；主 result 未到但
     // asyncTaskIds 非空等形态不在本升级通道内（interrupt 对活跃回合本就有效）。
     if (this.turnHeld) this.armStopKillFallback();
@@ -1030,8 +1097,35 @@ export class ClaudeAdapter implements EngineAdapter {
     if (fallback && fallback !== requested && this.child && !this.disposed) void this.applyEffort(fallback);
   }
 
+  /** 发 interrupt，并**连带撤销本端排队中的 steer**（对抗评审 D3）。
+   *
+   *  为什么必须带 `cancel_queued:true`：已写进 stdin 的 steer 会留在 CLI 的命令队列里，
+   *  用户点停止后它仍会在下一个边界被消费 —— 纯文本回合形态下引擎会**自起一个新回合**
+   *  去答它（探针实测帧序 `result → started → init`），用户看到的就是「点了停止它又跑起来
+   *  了」。`userStopLatch` 只拦渲染层的队列派发，拦不住已注入引擎的这条。
+   *
+   *  回执形状已实测（scripts/probe-claude-steer.mjs Q4）：
+   *  `{"subtype":"success","response":{"still_queued":[],"cancelled":["<uuid>"]}}`。
+   *  被撤的命令会收到 `command_lifecycle{state:'cancelled'}`。
+   *
+   *  仅在**确有**排队 steer 时带该字段：无 steer 时保持裸 interrupt 的原语义
+   *  （`cancel_queued` 会把队列里引擎自排的命令一并扫掉，不该在无必要时扩大影响面）。
+   *
+   *  ⚠ 这里**刻意不清台账**：引擎随后会为被扫掉的命令回 `command_lifecycle{cancelled}`，
+   *  而 `handleCommandLifecycle` 正是靠台账里那条（`confirmed` 位）判断要不要发
+   *  「先前已确认、现被撤销」的公告。先清台账会让撤销通知失去依据（用户明明被
+   *  告知过「已送达」，停止后却查不到这条被撤回）。台账由终态帧 / dispose /
+   *  换代 spawn / MAX_PENDING_STEER_UUIDS 上界四重收口，不会泄漏。 */
   private sendInterrupt(): void {
-    this.send({ type: 'control_request', request_id: `int-${randomUUID().slice(0, 8)}`, request: { subtype: 'interrupt' } });
+    const cancelQueued = this.pendingSteerUuids.size > 0;
+    this.send({
+      type: 'control_request',
+      request_id: `int-${randomUUID().slice(0, 8)}`,
+      request: cancelQueued ? { subtype: 'interrupt', cancel_queued: true } : { subtype: 'interrupt' },
+    });
+    if (cancelQueued) {
+      log.info('engine.claude', 'interrupt cancels queued steers', { count: this.pendingSteerUuids.size });
+    }
   }
 
   /** 挂起态用户停止的杀树宽限（见 cancel()）：宽限到点仍在挂起就杀进程树
@@ -1044,6 +1138,12 @@ export class ClaudeAdapter implements EngineAdapter {
       this.stopKillTimer = undefined;
       // 宽限内已收尾 / 已销毁 → 无事可做。
       if (this.disposed || !this.turnHeld || !this.promptActive || !this.child) return;
+      // killEngineTree 是异步派单：在 exit 到达前，禁止后台 drain 兜底先收回合，
+      // 否则用户可在旧 child 仍存在时起新 prompt，旧 child 的 exit 会误收新回合。
+      if (this.agentSettleTimer) {
+        clearTimeout(this.agentSettleTimer);
+        this.agentSettleTimer = undefined;
+      }
       log.warn('engine.claude', 'user stop unanswered on held turn — killing engine tree', {
         turnId: this.turnId,
         pid: this.child.pid,
@@ -1374,10 +1474,10 @@ export class ClaudeAdapter implements EngineAdapter {
       this.handleModeResponse(requestId, response);
       return;
     }
-    // interrupt 回执（int-*）：CLI 对挂起态 interrupt 可能完全不回执 —— 有回执
-    // 与无回执必须可区分（「停止无效」类事故的诊断面），有则记账。
+    // interrupt 回执（int-*）：有响应与无响应必须可区分（「停止无效」类事故的
+    // 诊断面）。记录 subtype 而不预设 success，避免把拒绝回执也记成已接受。
     if (requestId.startsWith('int-')) {
-      log.info('engine.claude', 'interrupt acknowledged', { requestId, subtype: String(response?.subtype ?? '') });
+      log.info('engine.claude', 'interrupt response', { requestId, subtype: String(response?.subtype ?? '') });
       return;
     }
     // resume 补拉的 get_context_usage 回执（ctx-usage-*）。
@@ -1752,6 +1852,11 @@ export class ClaudeAdapter implements EngineAdapter {
   // ------------------------------------------------------- stream parsing
 
   private onStdout(chunk: string): void {
+    // 行缓冲硬上限（同 codex/rpc.ts）：畸形/洪水输出不含换行时防无界增长。
+    if (this.stdoutBuf.length > MAX_STDOUT_BUFFER_CHARS) {
+      this.stdoutBuf = this.stdoutBuf.slice(-MAX_STDOUT_BUFFER_CHARS / 2);
+      compatAudit.record('claude', 'parse-error', 'stdout-buffer-overflow');
+    }
     this.stdoutBuf += chunk;
     let idx: number;
     while ((idx = this.stdoutBuf.indexOf('\n')) >= 0) {
@@ -1770,6 +1875,10 @@ export class ClaudeAdapter implements EngineAdapter {
       if (line.startsWith('{')) compatAudit.record('claude', 'parse-error', 'stdout-malformed-json', line);
       return;
     }
+    // 用户停止或看门狗已升级为杀树：killEngineTree 是异步派单，exit 到达前仍可能有已排队
+    // 的 task_notification / result。不可再让旧代事件收尾回合或开启注入回合；否则
+    // 可能在 child 真正退出前放行新 prompt，随后旧 exit 会错收新回合。
+    if (this.stopKilling || this.watchdogKilling) return;
     // 协议活性：任何成功解析的事件都重置回合看门狗（含 control_response 回执）。
     this.lastActivityAt = Date.now();
     this.armTurnWatchdog();
@@ -1784,6 +1893,14 @@ export class ClaudeAdapter implements EngineAdapter {
     switch (type) {
       case 'system':
         this.handleSystem(ev);
+        return;
+      // 排队命令命运帧（`msg_lifecycle_v1`）：本端用它判定 steer 是否真被当前回合消费。
+      // 上游把它列为**顶层 type**（探针实测 2.1.287：`{"type":"command_lifecycle",
+      // "command_uuid":…,"state":"queued|started|completed|cancelled|discarded|refused"}`）。
+      // 兼容 `system/command_lifecycle` 信封：上游同一语义在别处曾用 system 子类型承载，
+      // 两种都收，避免信封形态差异把确认锚点整条吞掉（吞掉的后果是 steer 永远等 60s 超时）。
+      case 'command_lifecycle':
+        this.handleCommandLifecycle(ev);
         return;
       case 'workflow_agent':
         this.handleWorkflowAgent(ev);
@@ -1811,9 +1928,196 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
+  /** 排队命令命运帧（`msg_lifecycle_v1`）→ steer 确认。
+   *
+   *  只认本端**投过**的 uuid（`pendingSteerUuids`）：同一通道也会承载引擎自排的命令
+   *  （cron 触发、自动续跑、task 通知），把它们当成本端 steer 的确认会张冠李戴。
+   *
+   *  状态语义（上游 schema 原文 + 本机探针实测）：
+   *   · `queued`    —— 进入命令队列（仅记账，不确认）。
+   *   · `started`   —— **被回合消费**（`when it drains into a turn`）＝ 确认锚点。
+   *     工具执行中投的 steer 在**下一工具边界** started（实测：工具 sleep 25 结束处，
+   *     紧随其 tool_result），此刻模型下一条请求就会带上它 ⇒ 发 `steer.confirmed`。
+   *   · `completed` —— 消费它的**那个回合**收尾了。**不是确认锚点**，且上游明载
+   *     「Known gap: folds consumed by turns ending via max_turns / hook_stopped /
+   *     tool_deferred / background_requested report 'completed' even though their
+   *     content may only be answered on continuation/resume」—— 即 `completed`
+   *     并不保证内容已被模型看到。故**未见过 started 的 completed 绝不发确认**
+   *     （那会是假确认），只清账并让 `SessionManager` 的 60s 兜底走如实的
+   *     `steer-unconfirmed` 回显。
+   *   · `cancelled` —— 被撤。上游明载它覆盖「consumed into a turn that was aborted
+   *     (interrupt) or died on a hard failure」⇒ **`started → cancelled` 是合法序列**
+   *     （对抗评审 D1）：已确认过的 steer 若随后被撤，说明那条输入其实没进模型，
+   *     必须**撤销**先前「已送达」的宣称，而不是静默吞掉。
+   *   · `discarded` / `refused` —— 会话结束丢弃 / 被接收侧策略拒收（未进队列）。同 cancelled。
+   *
+   *  ⚠ **started 之后不得立即删台账**（D1）：`started` 非终态，删了后续 `cancelled`
+   *  会撞上「非本端 uuid」早退而无声丢弃，确认变成**不可撤回**的谎言。故台账条目
+   *  保留 `confirmed` 位直到**终态**（completed/cancelled/discarded/refused）才清。 */
+  private handleCommandLifecycle(ev: Record<string, unknown>): void {
+    // 会话号捕获（顶层信封不走 handleSystem，见 handleLine 的 case 注释）：
+    // 与其它帧同口径，缺了它会让「首个帧恰是命运帧」时漏掉会话号回填。
+    this.captureSession(ev.session_id);
+    const uuid = str(ev.command_uuid);
+    const state = String(ev.state ?? '');
+    if (!uuid || !state) return;
+    const entry = this.pendingSteerUuids.get(uuid);
+    // 非本端投递的命令（引擎自排）：只记日志，绝不冒充确认。
+    if (!entry) return;
+    const { messageId } = entry;
+    switch (state) {
+      case 'started': {
+        // 确认锚点：此刻起模型的下一次请求必然带上这条输入。
+        // **台账保留**（只翻 confirmed 位）—— 等终态帧来清（见方法头 D1 注释）。
+        entry.confirmed = true;
+        // turnId 归属（对抗评审 D3）：本端仍在跑回合（promptActive）⇒ 确认属于当前
+        // 回合，按当前号归属；否则 = 纯文本竞态（result 已收尾、引擎正要另起回合答它），
+        // 此刻 this.turnId 还是**上一个**回合 —— 发 0 哨兵让渲染层的 fold 回填按
+        // 实际承载它的那个回合归属（messageFold 只回填 -1/0，写死旧号不会被纠正）。
+        const turnId = this.promptActive ? this.turnId : 0;
+        this.emit({ type: 'steer.confirmed', turnId, messageId });
+        log.info('engine.claude', 'steer consumed by the running turn', { messageId, uuid, turnId });
+        return;
+      }
+      case 'cancelled':
+      case 'discarded':
+      case 'refused':
+        this.pendingSteerUuids.delete(uuid);
+        compatAudit.record('claude', 'rejected-method', 'steer:command_lifecycle', `state=${state}`);
+        if (entry.confirmed) {
+          // **撤销已发出的确认**（D1）：先前已告诉用户「已送达」（渲染层据此把队列项
+          // 移出并画了气泡），此刻引擎明说这条被撤/随中止回合死掉 = 模型没看到。
+          // 无法收回已画的气泡（消息仍在对话流里），故如实公告 + 留审计，绝不静默。
+          log.warn('engine.claude', 'steer confirmed earlier was revoked by engine', { messageId, uuid, state });
+          this.emit({
+            type: 'system.notice',
+            turnId: -1,
+            text: L(
+              '已注入的引导随后被引擎撤销（回合被中止或命令被取消），模型可能没有看到这条输入',
+              'A steer that was already injected was later revoked by the engine (turn aborted or command cancelled) — the model may not have seen it',
+            ),
+          });
+        } else {
+          log.warn('engine.claude', 'steer never reached the model', { messageId, uuid, state });
+          // **未确认即被撤**：引擎在 t≈0 就明说这条不会进模型，但本端对
+          // `SessionManager` 只有「确认 / 60s 超时兜底」两条路 —— 那条兜底会照常
+          // 回显 user.echo，渲染层据此把队列项移出（chatStore 的 user.echo 分支），
+          // 于是这段文字**既没送达、也不在队列里**（对抗评审 D2 点名的静默丢失）。
+          // 本适配器无法把已返回的 true 翻案，也没有跨引擎的「引导被拒」事件可发
+          // （EngineEvent 无该成员），故**至少在对话流里如实告知**：这条引导没送达。
+          this.emit({
+            type: 'system.notice',
+            turnId: -1,
+            text: L(
+              '这条引导未送达引擎（命令被取消或被拒），模型没有看到它，请重新发送',
+              'This steer was not delivered (the command was cancelled or refused) — the model never saw it; please send it again',
+            ),
+          });
+        }
+        return;
+      case 'completed':
+        // 终态清账。**仅在已见过 started 时才算确认**（D2）：未见过 started 的
+        // completed 按上游「Known gap」可能根本没被模型看到 —— 不冒充已送达，
+        // 交给 SessionManager 的 60s 兜底如实回显 + 记 steer-unconfirmed。
+        this.pendingSteerUuids.delete(uuid);
+        if (entry.confirmed) {
+          log.info('engine.claude', 'steer turn completed', { messageId, uuid });
+        } else {
+          log.warn('engine.claude', 'steer completed without a started frame — not confirming (content may be unanswered)', {
+            messageId,
+            uuid,
+          });
+        }
+        return;
+      default:
+        // queued 及其它未知态：不确认（等待 started / 终态）。
+        return;
+    }
+  }
+
+  /** 原生回合内插话（steer）—— 把第二条 user 消息写进 stream-json stdin。
+   *
+   *  **与 prompt() 的关键差异**：不碰 `promptActive` / `engineStdinBusy`，不建回合、
+   *  不 await 回合收尾。steer 属于**当前**回合：它消费在当前回合的工具边界，
+   *  若按 prompt 的互斥走会直接抛「回合进行中」或被排到回合之后（那就退化成排队了）。
+   *
+   *  协议面（本机 2.1.287 探针 scripts/probe-claude-steer.mjs 实测）：
+   *   · 上行 user 消息带 `uuid` ⇒ CLI 发 `command_lifecycle` 命运帧（不带 uuid 则
+   *     一条都不发 —— 上游明写 `Commands enqueued without a uuid emit no lifecycle
+   *     events`），故 uuid 是确认锚点的**必要条件**，必须随消息下发。
+   *   · 工具执行中投递 → 同回合内 `started` → 单条 result（真插话，本路径的正例）。
+   *   · 纯文本回合（无工具）投递 → 首回合 result 先到，随后 `started` + **新 init**
+   *     = 引擎**另起一个回合**答它（上游文档明载的例外；探针实测帧序：
+   *     `result` → `command_lifecycle:started` → `system/init`）。本端把这条 init
+   *     按既有的「注入回合」语义吸收（`beginInjectedTurn`：独立时间线段、正文可见），
+   *     故内容不丢、观感正常，只是**不在**用户点引导的那个回合里答。
+   *     **刻意不在这里发 `interrupt{cancel_queued:true}` 去撤它**：写入时刻无法预知
+   *     它会折进在飞回合还是另起回合，而 `cancel_queued` 是「扫掉当前队列里的一切」，
+   *     事后补发会连坐用户刚发的新提问。代价仅是「多一条回复」，远小于误杀。
+   *     （用户主动**停止**时的连带撤销另走 `sendInterrupt` 的 cancel_queued，那里
+   *     用户意图明确且无新提问风险 —— 见 D3。）
+   *
+   *  返回 true = 已写进 CLI 命令队列（**不代表模型已看到** —— 后者由
+   *  `steer.confirmed` 事件承载，`steerConfirmable = true`）。 */
+  async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+    if (this.disposed) return false;
+    if (!this.child) return false;
+    // 无在途回合：没有可注入的对象。返回 false 让 SessionManager 走排队降级
+    // （渲染层把队列项留在原地，等回合结束后正常派发）——比在这里凭空起一个
+    // 无主回合干净（对齐 codex「无 activeTurnId 即 false」的口径）。
+    if (!this.promptActive && !this.injectedTurnActive) return false;
+    // 旧 CLI 无命运帧能力：投出去也拿不到 `started` 确认，只能靠 60s 超时兜底
+    // 冒充已送达。既然「确认」正是本次对接的价值，无此能力时如实返回 false，
+    // 让调用方走既有 FIFO 排队降级（如实提示「本轮结束后自动发送」）。
+    if (!this.engineCapabilities.has('msg_lifecycle_v1')) return false;
+    const uuid = randomUUID();
+    if (messageId) {
+      this.pendingSteerUuids.set(uuid, { messageId, confirmed: false });
+      // 上界（对齐 opencode 的 MAX_PENDING_STEER_ACKS）：引擎既不消费也不发终态的
+      // 病态/老版本情形下，台账不得无界增长。超限丢**最旧**（Map 保持插入序）——
+      // 只影响「迟迟不确认」的老 steer，被丢的那条仍由 SessionManager 的 60s 兜底
+      // 回显 + steer-unconfirmed 审计收口，消息不丢。
+      while (this.pendingSteerUuids.size > MAX_PENDING_STEER_UUIDS) {
+        const oldest = this.pendingSteerUuids.keys().next().value;
+        if (oldest === undefined) break;
+        this.pendingSteerUuids.delete(oldest);
+      }
+    }
+    // `send()` 的返回值**必须消费**：写入失败（管道已断/进程刚死）时如实返回 false，
+    // 并撤回台账 —— 否则会谎报「已注入」（渲染层把队列项留在「引导中」，实际什么都没发）
+    // 且留下一条永不兑现的待确认项（对抗评审实证：旧实现对抛错的 stdin.write 报 true）。
+    const written = this.send({
+      type: 'user',
+      message: { role: 'user', content: this.buildUserContent(text, attachments) },
+      uuid,
+    });
+    if (!written) {
+      if (messageId) this.pendingSteerUuids.delete(uuid);
+      log.warn('engine.claude', 'steer write failed — engine stdin unavailable', { messageId, uuid });
+      return false;
+    }
+    log.info('engine.claude', 'steer injected into the in-flight turn', {
+      messageId,
+      uuid,
+      turnId: this.turnId,
+      injectedTurn: this.injectedTurnActive,
+    });
+    return true;
+  }
+
+  /** steer 返回 true 后引擎会异步 emit `steer.confirmed`（见 handleCommandLifecycle）。 */
+  readonly steerConfirmable = true;
+
   private handleSystem(ev: Record<string, unknown>): void {
     const subtype = String(ev.subtype ?? '');
+    // `system/command_lifecycle` 信封兼容（见 handleLine 的 case 注释）：同一处理点。
+    // 会话号捕获**先于**分流（与下面的通用路径同口径）：命运帧同样带 session_id，
+    // 在早退前吞掉它会让「本代首个帧恰是命运帧」的极窄时序漏掉会话号回填。
     this.captureSession(ev.session_id);
+    if (subtype === 'command_lifecycle') {
+      this.handleCommandLifecycle(ev);
+      return;
+    }
     // 在途 LLM 请求置位：CLI 发出新请求时的单发帧（探针实测：`requesting` 只在
     // 请求开始出现，无配对结束帧 —— 结束靠 handleLine 的响应进度帧清零）。
     // 语义是「请求周期已开始、响应尚未开始」= TTFT 窗口，这段静默 lastActivityAt
@@ -1821,6 +2125,13 @@ export class ClaudeAdapter implements EngineAdapter {
     // 刻意挂在 compact 分支之外：压缩回合的请求同样在途。
     if (subtype === 'status' && ev.status === 'requesting') this.requestInFlight = true;
     if (subtype === 'init') {
+      // 协议能力位（见 engineCapabilities 字段注释）：每帧覆盖，缺字段 = 空集。
+      // 旧 CLI 不认这两条路径，故一律以「本帧自报」为准，绝不按版本号猜。
+      this.engineCapabilities = new Set(
+        (Array.isArray(ev.capabilities) ? (ev.capabilities as unknown[]) : [])
+          .map((c) => String(c))
+          .filter((c) => c.length > 0),
+      );
       // 后台子代理完成通知会驱动 CLI 自起一个迷你回合汇报（2.1.220 实测：
       // task_notification 后紧跟新 init → 主线程 commentary → result）。init 只在
       // 回合首到达（启动/重连后无 prompt 不会自发 init —— _probe-init-timing.mjs
@@ -1877,16 +2188,16 @@ export class ClaudeAdapter implements EngineAdapter {
       // 模型选择以 start() 静态下发 + setModel() 用户显选为准。
     }
     if (subtype === 'status' && this.compactPromptActive) {
-      // /compact 回合的进度反馈：compacting → 提示一次；失败有 claude 自己的
-      // assistant 文本兜底（"Not enough messages to compact."），不重复发。
-      // 引擎 auto-compact 在普通回合内部发生（compactPromptActive=false），
-      // 其 status 一律静默，不污染正文与赛马 transcript。
+      // /compact 回合的进度反馈：compacting → 提示一次；compact_result:failed →
+      // 失败收尾（见下分支）。引擎 auto-compact 在普通回合内部发生
+      // （compactPromptActive=false），其 status 一律静默，不污染正文与赛马 transcript。
       if (ev.status === 'compacting' && !this.compactStatusSeen) {
         this.compactStatusSeen = true;
+        this.compactCardSettled = false;
         const card = buildToolCard(
           {
             turnId: this.turnId,
-            toolCallId: 'compact-' + String(this.turnId),
+            toolCallId: this.compactCardIdFor(),
             title: L('正在压缩上下文…', 'Compacting context…'),
             toolKind: 'compact',
             status: 'in_progress',
@@ -1894,6 +2205,45 @@ export class ClaudeAdapter implements EngineAdapter {
           { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
         );
         if (card) this.emit(card);
+      } else if (ev.compact_result === 'failed') {
+        // 手输 /compact 失败在 stdout 上的唯一结构化信号（CLI 2.1.274 实测帧序：
+        // status{compacting} → status{status:null, compact_result:'failed',
+        // compact_error:'…'} → init → synthetic assistant → result{subtype:'success'}）。
+        // 此前这帧被整帧吞掉，而引擎失败后照发 success result、回合正常闭合 ——
+        // 卡片只能靠 finishTurn 兜底收成 canceled「未发生压缩」（语义错配），
+        // 占用环也拿不到拒收文案里的真值（2026-10-01 事故：上游 400 超窗，
+        // 用户连点三次压缩全部无反馈）。在此直收 failed 并回灌，finishTurn 兜底
+        // 经 compactCardSettled 让位。刻意不发 error 事件：回合本身没报错，
+        // turnError 会悬挂到下一回合并误派失败通知（turnRetry 契约）。
+        this.compactCardSettled = true;
+        const card = buildToolCard(
+          {
+            turnId: this.turnId,
+            toolCallId: this.compactCardIdFor(),
+            title: L('上下文压缩失败', 'Context compaction failed'),
+            toolKind: 'compact',
+            status: 'failed',
+          },
+          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+        );
+        if (card) this.emit(card);
+        // 拒收文案里的 token 数是这份路由下唯一可信的上下文真值（同会话两条
+        // 路由实测差 1.86×）→ 回灌占用环，驱动双端超窗行条与「上下文已满」闸门。
+        // size 交 0、窗口由 SessionManager 补齐 —— 与 provider error 收口同口径，
+        // 绝不拿上游文案里的 max 改本会话窗口。lastApiInputTokens 同步真值，
+        // 防 result 帧的 usage 兜底把压缩前的陈旧读数再顶回来。
+        const errText = String(ev.compact_error ?? '');
+        const overflow = parseContextOverflowError(errText);
+        if (overflow?.used !== undefined) {
+          this.lastApiInputTokens = overflow.used;
+          this.emit({ type: 'usage.update', used: overflow.used, size: 0 });
+        }
+        log.warn('engine.claude', 'manual /compact failed — card settled as failed, true usage fed back', {
+          turnId: this.turnId,
+          used: overflow?.used,
+          max: overflow?.max,
+          error: errText.slice(0, 160),
+        });
       }
       return;
     }
@@ -1908,7 +2258,7 @@ export class ClaudeAdapter implements EngineAdapter {
       const card = buildToolCard(
         {
           turnId: this.turnId,
-          toolCallId: 'compact-' + String(this.turnId),
+          toolCallId: this.compactCardIdFor(),
           title,
           toolKind: 'compact',
           status: 'completed',
@@ -1916,6 +2266,9 @@ export class ClaudeAdapter implements EngineAdapter {
         { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
       );
       if (card) this.emit(card);
+      // 卡已由真实结果收尾 → finishTurn 的兜底不得再覆盖它（同一 toolCallId
+      // 的 upsert 会把「已压缩上下文 N→M」顶成「压缩失败」）。
+      this.compactCardSettled = true;
       // 同源把压缩后占用刷回应用层（见 applyCompactTokens）。
       this.applyCompactTokens(post);
       return;
@@ -1934,7 +2287,7 @@ export class ClaudeAdapter implements EngineAdapter {
       const card = buildToolCard(
         {
           turnId: this.turnId,
-          toolCallId: 'auto-compact-' + String(this.turnId),
+          toolCallId: this.autoCompactCardIdFor(),
           title,
           toolKind: 'compact',
           status: 'completed',
@@ -2056,6 +2409,24 @@ export class ClaudeAdapter implements EngineAdapter {
    *  `reportedCw > 0` 赋值会照常覆盖本值（引擎优先级更高）。 */
   setContextWindow(size: number): void {
     if (size > 0) this.lastContextSize = size;
+  }
+
+  /** 本回合自动压缩卡 id（同回合复用；换回合重新取号）。 */
+  private autoCompactCardIdFor(): string {
+    const turnId = this.turnId;
+    if (this.autoCompactCardId?.turnId !== turnId) {
+      this.autoCompactCardId = { turnId, id: syntheticCardId('auto-compact') };
+    }
+    return this.autoCompactCardId.id;
+  }
+
+  /** 本回合压缩卡 id（四帧同 id 配对；换回合重新取号）。 */
+  private compactCardIdFor(): string {
+    const turnId = this.turnId;
+    if (this.compactCardId?.turnId !== turnId) {
+      this.compactCardId = { turnId, id: syntheticCardId('compact') };
+    }
+    return this.compactCardId.id;
   }
 
   private applyCompactTokens(post: number | undefined): void {
@@ -2248,7 +2619,14 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emitWorkflow(toolUseId);
   }
 
-  /** system/task_progress → 聚合后台工作流 token/工具/耗时。 */
+  /** system/task_progress → 聚合后台工作流 token/工具/耗时 + **内嵌** workflow_progress[]。
+   *
+   *  ⚠ 事件形状演进（2026-10-03 CLI 2.1.287 真机实测）：workflow 的 phase/agent 快照
+   *  **不再作为顶层 `workflow_agent` 帧**发出，而是内嵌在 `task_progress.workflow_progress[]`
+   *  数组里（元素 `{type:'workflow_phase'|'workflow_agent', ...}`，字段与旧顶层帧一致）。
+   *  旧实现只认顶层 `workflow_agent`（见 handleWorkflowAgent）→ 在 2.1.287 上 `view.phases`
+   *  永远为空，WorkflowCard 只剩卡头+用量行。此处按 `type` 分派消费内嵌数组；顶层帧路径
+   *  保留（2.1.220 及更早仍走顶层，两路幂等 upsert 同一 view，重复到达不会双计）。 */
   private handleWorkflowTaskProgress(ev: Record<string, unknown>): void {
     const taskId = str(ev.task_id);
     const toolUseId = taskId ? this.workflowTaskIdToToolUse.get(taskId) : undefined;
@@ -2262,6 +2640,16 @@ export class ClaudeAdapter implements EngineAdapter {
     if (totalTokens > 0 || toolUses > 0 || durationMs > 0) {
       view.usage = { totalTokens, toolUses, durationMs };
     }
+    // 内嵌 workflow_progress[]（2.1.287+）：逐条按 type 分派（phase 先建组、agent 后归位）。
+    const progress = ev.workflow_progress;
+    if (Array.isArray(progress)) {
+      for (const raw of progress) {
+        const entry = raw as Record<string, unknown>;
+        const t = str(entry.type);
+        if (t === 'workflow_phase') this.ensureWorkflowPhase(view, entry);
+        else if (t === 'workflow_agent') this.applyWorkflowAgentEntry(view, entry);
+      }
+    }
     this.emitWorkflow(toolUseId);
   }
 
@@ -2273,24 +2661,43 @@ export class ClaudeAdapter implements EngineAdapter {
     if (!toolUseId) return;
     const view = this.workflowViews.get(toolUseId);
     if (!view) return;
+    this.applyWorkflowAgentEntry(view, ev);
+    this.emitWorkflow(toolUseId);
+  }
+
+  /** 确保某个 phase 分组存在（供内嵌 `workflow_phase` 条目建空组）。
+   *  以**稳定身份键**（phaseTitle；无 title 时用确定性 `Phase N`）查重，**绝不按数组下标
+   *  直接索引** —— CLI 的 `index` 是 1-based 而 `view.phases` 是 0-based，`phases[index]`
+   *  会错位/越界；且键必须与创建路径同口径，否则每帧 upsert 会重复新建分组。 */
+  private ensureWorkflowPhase(view: WorkflowRunView, entry: Record<string, unknown>): void {
+    const rawTitle = str(entry.title) || str(entry.phaseTitle);
+    const phaseIndex = num(entry.index) ?? num(entry.phaseIndex);
+    if (!rawTitle && phaseIndex == null) return;
+    const title = rawTitle || `Phase ${phaseIndex}`;
+    if (view.phases.some((p) => p.title === title)) return;
+    view.phases.push({ title, agents: [] });
+  }
+
+  /** 把一个 workflow_agent 条目 upsert 进 view（顶层帧与内嵌数组共用，字段口径一致）。 */
+  private applyWorkflowAgentEntry(view: WorkflowRunView, ev: Record<string, unknown>): void {
     const agentId = str(ev.agentId) ?? str(ev.agent_id);
     if (!agentId) return;
     const phaseIndex = num(ev.phaseIndex);
     const phaseTitle = str(ev.phaseTitle);
     const label = str(ev.label) || agentId;
-    let phase = phaseTitle
-      ? view.phases.find((p) => p.title === phaseTitle)
-      : phaseIndex != null
-        ? view.phases[phaseIndex]
-        : undefined;
+    // 按稳定身份键查找分组（phaseTitle；无 title 时退确定性 `Phase N`），**不按数组下标
+    // 索引** —— 与 `ensureWorkflowPhase` 同口径，既避 1-based/0-based 错位，又保证每帧
+    // upsert 不重复建组。
+    const title = phaseTitle || (phaseIndex != null ? `Phase ${phaseIndex}` : undefined);
+    let phase = title ? view.phases.find((p) => p.title === title) : undefined;
     if (!phase) {
-      phase = {
-        title: phaseTitle || `Phase ${phaseIndex != null ? phaseIndex : view.phases.length + 1}`,
-        agents: [],
-      };
+      phase = { title: title || `Phase ${view.phases.length + 1}`, agents: [] };
       view.phases.push(phase);
     }
-    let agent = phase.agents.find((a) => a.id === agentId);
+    // isolation 只认白名单两值，其它（含 undefined / 未知值）一律归一为 undefined。
+    const rawIsolation = str(ev.isolation);
+    const isolation =
+      rawIsolation === 'worktree' || rawIsolation === 'remote' ? rawIsolation : undefined;
     const patch: WorkflowRunView['phases'][number]['agents'][number] = {
       id: agentId,
       label,
@@ -2306,11 +2713,16 @@ export class ClaudeAdapter implements EngineAdapter {
       tokens: num(ev.tokens),
       toolCalls: num(ev.toolCalls),
       durationMs: num(ev.durationMs),
+      agentType: str(ev.agentType) || undefined,
+      isolation,
+      startedAt: num(ev.startedAt),
+      lastProgressAt: num(ev.lastProgressAt),
+      cached: ev.cached === true ? true : undefined,
+      error: str(ev.error) || undefined,
+      blocked: ev.blocked === true ? true : undefined,
     };
-    if (agent) Object.assign(agent, patch);
-    else phase.agents.push(patch);
-    this.recountWorkflow(view);
-    this.emitWorkflow(toolUseId);
+    workflowViewUpsertAgent(phase, patch);
+    workflowViewRecount(view);
   }
 
   /** system/task_notification（workflow）→ WorkflowCard 终态收尾。 */
@@ -2334,15 +2746,7 @@ export class ClaudeAdapter implements EngineAdapter {
   private ensureWorkflowView(toolUseId: string, name: string, description?: string): WorkflowRunView {
     let view = this.workflowViews.get(toolUseId);
     if (!view) {
-      view = {
-        taskId: undefined,
-        name: name || 'workflow',
-        description,
-        status: 'in_progress',
-        phases: [],
-        agentsTotal: 0,
-        agentsDone: 0,
-      };
+      view = workflowViewStart(name, description);
       this.workflowViews.set(toolUseId, view);
     }
     if (name && !view.name) view.name = name;
@@ -2361,19 +2765,11 @@ export class ClaudeAdapter implements EngineAdapter {
         toolKind: 'workflow',
         toolName: 'Workflow',
         status: view.status,
-        content: buildToolContent({ workflow: cloneWorkflowView(view) }),
+        content: buildToolContent({ workflow: workflowViewClone(view) }),
       },
       { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
     );
     if (card) this.emit(card);
-  }
-
-  private recountWorkflow(view: WorkflowRunView): void {
-    view.agentsTotal = view.phases.reduce((n, p) => n + p.agents.length, 0);
-    view.agentsDone = view.phases.reduce(
-      (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
-      0,
-    );
   }
 
   private cleanupWorkflow(toolUseId: string): void {
@@ -2817,7 +3213,7 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     // 动态工作流（Workflow 工具）：开一张聚合卡；真实运行生命周期由
     // task_started / task_progress / workflow_agent / task_notification 驱动。
-    if (!subagentId && isWorkflowTool(name)) {
+    if (!subagentId && isWorkflowToolName(name)) {
       this.ensureWorkflowView(id, str(input.name) || 'Workflow', str(input.description));
       this.emitWorkflow(id);
       return;
@@ -3878,6 +4274,28 @@ export class ClaudeAdapter implements EngineAdapter {
     const injected = this.injectedTurnActive;
     const compacting = this.compactPromptActive;
     this.injectedTurnActive = false;
+    // compact 卡的兜底收尾：卡开着却没等到 compact_boundary/result —— 引擎不会
+    // 再发任何东西，卡片会永远停在「正在压缩上下文…」（2026-09-30 事故：上游
+    // 400 超窗 → 压缩回合 error 收尾，手机端一直显示压缩中，落库 in_progress
+    // 直到应用重启才被加载期收敛）。两种收尾：回合报错 → failed（红）；回合正常
+    // 结束却没有压缩结果（引擎侧「消息不足」类）→ canceled（灰，语义是没压成）。
+    // 唯一 toolCallId 的 upsert 会覆盖 in_progress 那一帧，故必须在 finishTurn
+    // 而不是更早 —— 此刻才能确定本回合不会再有 compact_boundary。
+    if (compacting && this.compactStatusSeen && !this.compactCardSettled) {
+      this.compactCardSettled = true;
+      const failed = stopReason === 'error';
+      const card = buildToolCard(
+        {
+          turnId: this.turnId,
+          toolCallId: this.compactCardIdFor(),
+          title: failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened'),
+          toolKind: 'compact',
+          status: failed ? 'failed' : 'canceled',
+        },
+        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+      );
+      if (card) this.emit(card);
+    }
     // 终态用量：**在途槽优先于 `lastUsage` 兜底**。
     //
     // `lastUsage` 是上一个已汇报回合的值（`result` 帧里赋值），在「回合中途被杀」
@@ -4001,12 +4419,22 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
-  private send(obj: Record<string, unknown>): void {
-    if (!this.child || this.disposed) return;
+  /** 写一帧到 stdin。返回 **false = 这一帧没有被交给引擎**（进程已不在 / 已销毁 /
+   *  写入同步抛错，如管道已断）。
+   *
+   *  为什么要有返回值（对抗评审实证）：旧实现把 `stdin.write` 的异常吞在空 catch 里，
+   *  调用方无从区分「写出去了」与「写失败了」—— `steer()` 因此会在**管道已断**时
+   *  照常返回 true（谎报已注入）并留下一条永不兑现的待确认台账。多数调用方确实
+   *  不关心（回合收尾由 exit 事件兜底），但**需要如实回报成功与否的调用方**
+   *  （steer）必须能看见失败。 */
+  private send(obj: Record<string, unknown>): boolean {
+    if (!this.child || this.disposed) return false;
     try {
       this.child.stdin.write(JSON.stringify(obj) + '\n');
+      return true;
     } catch {
       /* child gone — exit 事件会收尾回合 */
+      return false;
     }
   }
 }
@@ -4031,32 +4459,7 @@ function isSubagentTool(name: string): boolean {
   return /^(task|agent)$/i.test(name);
 }
 
-/** 动态工作流工具判定（Claude Code 2.1.220 内置 Workflow 工具）。 */
-function isWorkflowTool(name: string): boolean {
-  return name === 'Workflow' || name === 'workflow';
-}
 
-/** workflow_agent.state（done/progress/…）→ 统一成员状态。 */
-function mapWorkflowAgentState(state: string | undefined): WorkflowAgentState {
-  if (!state) return 'queued';
-  const s = state.toLowerCase();
-  if (s === 'done' || s === 'completed') return 'done';
-  if (s === 'failed' || s === 'error') return 'failed';
-  if (s === 'cancelled' || s === 'canceled' || s === 'stopped') return 'cancelled';
-  if (s === 'progress' || s === 'running' || s === 'active') return 'running';
-  return 'queued';
-}
-
-/** 深度复制 WorkflowRunView，避免渲染层与适配器共享可变对象。 */
-function cloneWorkflowView(view: WorkflowRunView): WorkflowRunView {
-  return {
-    ...view,
-    phases: view.phases.map((p) => ({
-      ...p,
-      agents: p.agents.map((a) => ({ ...a })),
-    })),
-  };
-}
 
 /** 从工具参数提取展示主体（命令行 / 文件路径 / 查询词）。 */
 function toolSubject(name: string, input: Record<string, unknown>): string | undefined {

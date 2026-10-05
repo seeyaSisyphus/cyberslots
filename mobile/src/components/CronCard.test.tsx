@@ -10,7 +10,7 @@
  *  ④ 英文界面整行走 i18n（此前内联 `isZh ? '上次' : 'Last'` + ✓/✗ 字形）。
  * 与 CronSheet.lastRun.test.tsx / 桌面 ScheduledView 同口径。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -36,11 +36,15 @@ const TASK: RemoteCronTask = {
   lastRunAt: 1789713382122,
 };
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 async function render(over: Partial<RemoteCronTask>): Promise<HTMLDivElement> {
   useRemoteStore.setState({ sessions: [], settings: {}, crons: [], cronRuns: [] } as never);
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<CronCard task={{ ...TASK, ...over }} />);
   });
@@ -63,6 +67,7 @@ describe('CronCard「上次」行', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     for (const h of hosts) h.remove();
     hosts = [];
   });

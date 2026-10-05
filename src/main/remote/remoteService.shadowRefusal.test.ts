@@ -71,7 +71,7 @@ function capture(svc: RemoteService): { runtime: Array<SessionRuntimeView>; upda
   return out;
 }
 
-const env = (refusal: ShadowRefusal): EngineEventEnvelope => ({
+const env = (refusal: ShadowRefusal | null): EngineEventEnvelope => ({
   sessionId: 's1',
   ts: Date.now(),
   event: { type: 'session.shadowRefusal', refusal },
@@ -105,6 +105,26 @@ describe('RemoteService 影子 git 判拒投影', () => {
     const svc = makeService();
     memory = TOO_LARGE;
     expect(svc.buildRuntimeView(META).shadowRefusal).toEqual(TOO_LARGE);
+  });
+
+  // ★ 2026-09-29 审核 A1/B3：scan-timeout 是**瞬时**判据，冷却重扫成功后
+  // SessionManager 会发 `refusal: null`。手机端必须把投影**清成 undefined** ——
+  // 若沿用 `{ ...ev.refusal }`（展开 null 得 `{}`），pill 会拿空对象渲染出
+  // 一条内容全错的提示，且永不消失。
+  it('★ 恢复事件（refusal=null）→ 投影清空，pill 得以撤下', () => {
+    const svc = makeService();
+    const c = capture(svc);
+    svc.ingestEngineEvents([env({ reason: 'scan-timeout', files: 10, bytes: 20 })]);
+    expect(c.runtime.at(-1)!.shadowRefusal).toEqual({ reason: 'scan-timeout', files: 10, bytes: 20 });
+    svc.ingestEngineEvents([env(null)]);
+    expect(c.runtime.at(-1)!.shadowRefusal).toBeUndefined();
+  });
+
+  it('★ 恢复事件也要 markUpdated（否则手机端要等下一次无关刷新才撤下 pill）', () => {
+    const svc = makeService();
+    capture(svc);
+    svc.ingestEngineEvents([env(null)]);
+    expect((svc as unknown as { updatedPending: Set<string> }).updatedPending.has('s1')).toBe(true);
   });
 
   it('未拒用（记忆为 null）→ 缺省 undefined，客户端据此隐藏 pill', () => {

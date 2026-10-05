@@ -219,7 +219,29 @@ function serveStatic(req, res) {
       res.end();
       return;
     }
-    fs.createReadStream(sendFile).pipe(res);
+    // 流错误必须显式收尾（2026-10-01 补）：`pipe(res)` 默认**不传递 error** ——
+    // 文件读取中途出错（磁盘 I/O、文件被并发删除/替换，正是发版窗口的场景）时，
+    // 连接会**静默挂起不结束**：已写了 200 头 + Content-Length，却永远发不满。
+    // 浏览器侧表现为模块加载永久 pending（不报错、不超时），页面 JS 永不执行 ——
+    // 与真机观测到的「死在页面 JS 之前」完全吻合。此处改为显式销毁连接，
+    // 让浏览器立刻拿到网络错误并自行重试，而不是无限等待。
+    const stream = fs.createReadStream(sendFile);
+    stream.on('error', () => {
+      // 头已发出，无法再改状态码；只能销毁连接让对端立刻感知失败。
+      try {
+        res.destroy();
+      } catch {
+        /* ignore */
+      }
+    });
+    res.on('close', () => {
+      try {
+        stream.destroy();
+      } catch {
+        /* ignore */
+      }
+    });
+    stream.pipe(res);
   } catch {
     res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Internal Server Error');

@@ -13,7 +13,7 @@
  * 弹窗本体作为 children，宽度类需自带 max-w-full 兜底窄会话列。
  */
 
-import type { MouseEventHandler, ReactNode } from 'react';
+import { useEffect, type MouseEventHandler, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 import { useOverlayHostStore } from '../store/overlayHostStore';
@@ -32,6 +32,12 @@ export default function ColumnOverlay({
   children: ReactNode;
 }): JSX.Element {
   const host = useOverlayHostStore((s) => s.el);
+
+  useEffect(() => {
+    useOverlayHostStore.getState().incrementOverlay();
+    return () => useOverlayHostStore.getState().decrementOverlay();
+  }, []);
+
   const node = (
     <div
       className={`${host ? 'absolute' : 'fixed'} inset-0 ${z} ${className}`}

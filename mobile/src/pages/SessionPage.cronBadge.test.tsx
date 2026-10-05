@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -17,6 +17,9 @@ import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 import type { RemoteCronTask, SessionRuntimeView, SessionSummary } from '../rpc/protocol';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('SessionPage 定时任务角标数量显示', () => {
   let host: HTMLDivElement;
@@ -61,6 +64,7 @@ describe('SessionPage 定时任务角标数量显示', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
   });
 
@@ -79,6 +83,7 @@ describe('SessionPage 定时任务角标数量显示', () => {
     useRemoteStore.setState({ crons: [task1] });
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-cron-badge-1" />);
     });
@@ -113,6 +118,7 @@ describe('SessionPage 定时任务角标数量显示', () => {
     useRemoteStore.setState({ crons: [task1, task2] });
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-cron-badge-1" />);
     });

@@ -41,22 +41,29 @@ const PKG_ROOT = join(import.meta.dirname, '..');
  */
 let mdFence;
 let incidentFixture;
+let echoFixture;
+let outerFixture;
 try {
   mdFence = await import('../src/shared/mdFence.ts');
   incidentFixture = await import('../src/shared/mdFenceIncident.ts');
+  echoFixture = await import('../src/shared/mdFenceEchoIncident.ts');
+  outerFixture = await import('../src/shared/mdFenceOuterIncident.ts');
 } catch (err) {
   // 生产路径：node --experimental-strip-types 或已编译产物
   try {
     mdFence = await import('../node_modules/.tsout/node/src/shared/mdFence.js');
     incidentFixture = await import('../node_modules/.tsout/node/src/shared/mdFenceIncident.js');
+    echoFixture = await import('../node_modules/.tsout/node/src/shared/mdFenceEchoIncident.js');
+    outerFixture = await import('../node_modules/.tsout/node/src/shared/mdFenceOuterIncident.js');
   } catch {
     console.error('[md-corpus-audit] 无法加载 src/shared/mdFence.ts —— 请用 `node --experimental-strip-types` 运行。');
     console.error(String(err));
     process.exit(2);
   }
 }
-const { analyzeFences, detectProseSignals, normalizeMarkdownForRender, repairStrayFence, hasUnclosedFence, mdTextHash } = mdFence;
+const { analyzeFences, detectProseSignals, normalizeMarkdownForRender, repairStrayFence, hasUnclosedFence, mdTextHash, stripToolCallEchoFences, shouldRenderCodeBlockAsProse, hasInScopeProseBlock, isProseScopeInfo, looksLikeProseBlock, isAlignmentDependent } = mdFence;
 const { MD_FENCE_INCIDENT_TEXT, MD_FENCE_INCIDENT_LEGACY, MD_FENCE_INCIDENT_META } = incidentFixture;
+const { MD_FENCE_OUTER_INCIDENT_TEXT, MD_FENCE_OUTER_INCIDENT_META } = outerFixture;
 
 /* ────────────────────────── 参数 ────────────────────────── */
 
@@ -107,15 +114,9 @@ const INVARIANT_ALLOWLIST = [
       '判据把它计入「连续列表项 + 长段落」两类命中，属阈值边缘的已知取舍' +
       '（方向：宁可漏修，不可误修 —— 不与示意图抢围栏）。',
   },
-  {
-    hash: 'b0f99108cdb71802',
-    note:
-      '**真·正文被吞**（开栏粘着整句中文 `您观察得非常敏锐…`），但归一被单向不变量 ' +
-      'post ⊆ pre 结构性阻断：摘掉第 1 行围栏会让中段两处 ASCII 示意图（原渲染为正文段落）' +
-      '因相邻围栏重新配平而**变成代码块内容**，触发断言③回退。完全修好它需要「摘围栏 + ' +
-      '承认示意图本就该是代码块」两步，而 post ⊆ pre 明文禁止第二步。' +
-      '按方案「阈值宁可漏修不可误修」保留，待判据升级（如按示意图像素特征识别）再处理。',
-  },
+  // 原条目 `b0f99108cdb71802`（「真·正文被吞」，post ⊆ pre 结构性阻断）已由
+  // mdFence 形态 D 支（`stripMisplacedOuterFence`）根治，白名单条目删除 ——
+  // 该消息现由 normalize 正确修复（只摘错位外层开栏、正文归位、viol → 0）。
 ];
 
 /** 白名单自校验：hash 必须是 16 位十六进制、note 必须有实质解释（≥20 字）。 */
@@ -157,7 +158,10 @@ function collectSessionFiles(dir) {
   return out;
 }
 
-/** 一行 AST 级复刻：code 节点的内容是否落在「lang 空或非语言标识」的适用面内。 */
+/** 一行 AST 级复刻：code 节点的内容是否落在「lang 空或非语言标识」的适用面内。
+ *
+ *  ⚠️ 唯一真源已下沉 `@shared/mdFence` 的 `isProseScopeInfo` —— 本脚本**不再自留第二份
+ *  正则**（消除口径漂移）。`LANG_TAG_RE` 保留仅供 `allLangsLegal` 反向红线判据使用。 */
 const LANG_TAG_RE = /^[a-zA-Z0-9#+._-]{0,24}$/;
 
 /**
@@ -170,9 +174,7 @@ const LANG_TAG_RE = /^[a-zA-Z0-9#+._-]{0,24}$/;
  * 到失去意义。带合法语言标签的块不在适用面内。
  */
 function codeNodeInScope(langRaw) {
-  const t = (langRaw ?? '').trim();
-  if (t === '') return true; // 裸围栏：在适用面内
-  return !LANG_TAG_RE.test(t); // 非语言标识（粘上来的中文/回执）：在适用面内
+  return isProseScopeInfo(langRaw); // 复用共享真源（裸围栏 / 非语言标识 → 在适用面内）
 }
 
 /**
@@ -232,6 +234,10 @@ function main() {
     balancedImplausible: 0,
     /** 归一实际改动的条数。 */
     normalized: 0,
+    /** 形态 C（工具调用回执围栏）被摘除的条数。 */
+    callEchoStripped: 0,
+    /** 兜底自检（prose 降级）会命中的块数 —— 外观改动面，供越界/回归对账。 */
+    proseFallbackBlocks: 0,
     violations: 0,
     /** 真代码块逐字节相等红线（改动计数必须 = 0）。 */
     realCodeBlocksChecked: 0,
@@ -292,19 +298,52 @@ function main() {
         failures.push(`${relative(PKG_ROOT, file)}:${m.id ?? '(no-id)'}:${hash} 幂等失败`);
       }
 
-      // 单向不变量 post ⊆ pre
+      // 单向不变量 post ⊆ pre（**2026-10-01 细化**）
+      //
+      // 原口径「归一后新增的代码行必须 ⊆ 归一前」在形态 D 上是结构性不成立的：
+      // 形态 D 的正确修复本就是「把被误当正文的 ASCII 示意图还原为代码块」——
+      // 示意图行（原渲染为正文，不在 pre）修好后**必须**进入代码块（在 post）。
+      // 若不做区分，本不变量会把正确修复判成违规（前任会话正因此把本消息列入白名单）。
+      //
+      // 细化：`post \ pre` 的行**必须落在归一后「内容非正文」的已配平块内**
+      // （即伪正文还原为真代码，合法）；落在**内容仍像正文**的块内的，仍判违规。
+      // 这保留了本不变量的原意「绝不把正文关进代码块」——正文若被关进块，块体
+      // 必被判为正文 → 不在豁免集 → 仍红。
       const preLines = analyzeFences(text).codeLines;
-      const postLines = analyzeFences(normalized).codeLines;
+      const afterAnalysis = analyzeFences(normalized);
+      const postLines = afterAnalysis.codeLines;
+      const afterLines = normalized.split('\n');
+      const legitRestoredCodeLine = new Set();
+      for (const p of afterAnalysis.pairs) {
+        const body = afterLines.slice(p.open.index + 1, p.close.index).join('\n');
+        if (looksLikeProseBlock(body, p.open.info)) continue; // 块体仍像正文 → 不豁免
+        // 仅豁免**等宽对齐依赖**的块（ASCII 示意图 / 线框稿 / 列对齐日志 —— 形态 D 把
+        // 被误当正文的示意图还原为代码块，是意图内）；非对齐块内出现新行仍判违规 ——
+        // 防止「把薄正文（单行/短行）顺带吞进重配后的裸块」这一对抗评审构造的实证窗口。
+        if (!isAlignmentDependent(body)) continue;
+        for (let i = p.open.index + 1; i < p.close.index; i++) legitRestoredCodeLine.add(i);
+      }
       let subOk = true;
-      for (const i of postLines) if (!preLines.has(i)) subOk = false;
+      for (const i of postLines) {
+        if (preLines.has(i)) continue;
+        if (legitRestoredCodeLine.has(i)) continue; // 伪正文还原为真代码块：合法
+        subOk = false;
+      }
       if (!subOk) {
         stats.subSetViolations++;
         failures.push(`${relative(PKG_ROOT, file)}:${m.id ?? '(no-id)'}:${hash} 违反 post ⊆ pre`);
       }
 
       // 反向红线：旧口径认定的「已闭合且合法」真代码块，归一前后必须逐字节相等。
-      // 判据：该文本 repairStrayFence 不动 + 全部配对都带合法语言标签 → 归一也必须不动。
-      const allLangsLegal = analyzeFences(text).pairs.every((p) => {
+      // 判据：该文本 repairStrayFence 不动 + **至少有一对围栏**且全部配对都带合法语言
+      // 标签 → 归一也必须不动。
+      //
+      // ⚠️ 必须显式要求 pairs.length > 0（2026-09-30 修正）：`[].every()` 恒真，缺了这条
+      // 会让「零配对的文本」（未配对开栏 / 仅粘尾收尾的形态 C 回执行）被误判成
+      // 「已闭合合法真代码块」，此后一切归一改动（形态 C 分支正是要摘这类围栏）都会被
+      // 报成红线违规 —— 判据保护的对象必须是「真有块」的文本。
+      const pairs = analyzeFences(text).pairs;
+      const allLangsLegal = pairs.length > 0 && pairs.every((p) => {
         const t = p.open.info.trim();
         return t !== '' && LANG_TAG_RE.test(t);
       });
@@ -313,6 +352,20 @@ function main() {
         if (normalized !== text) {
           stats.realCodeBlocksChanged++;
           failures.push(`${relative(PKG_ROOT, file)}:${m.id ?? '(no-id)'}:${hash} 真代码块被误改（红线）`);
+        }
+      }
+      // 形态 C 证据：归一摘掉了工具调用回执围栏（独立计数，便于复发时对账）。
+      if (normalized !== text && stripToolCallEchoFences(text) !== text) stats.callEchoStripped++;
+      // 兜底自检（外观层）：逐块统计「会被降级为文本段落」的块数。
+      // 这是**外观改动面**（不改内容、不改落库），供判据升级时对账；
+      // 裸围栏只认报告行集合（等宽对齐守卫保护示意图/日志）。
+      {
+        const lines = text.split('\n');
+        for (const p of analyzeFences(text, lines).pairs) {
+          const info = p.open.info.trim();
+          if (info !== '' && !LANG_TAG_RE.test(info)) continue; // 只统计「合法围栏形态」
+          const body = lines.slice(p.open.index + 1, p.close.index).join('\n');
+          if (shouldRenderCodeBlockAsProse(body, info)) stats.proseFallbackBlocks++;
         }
       }
     }
@@ -338,12 +391,25 @@ function main() {
   console.log(`    unclosed（存在未配对开栏）      ${stats.unclosed}`);
   console.log(`    balanced-implausible（配平但像正文）${stats.balancedImplausible}`);
   console.log(`  归一实际改动 ${stats.normalized} 条`);
+  console.log(`  其中形态 C（工具调用回执围栏）摘除 ${stats.callEchoStripped} 条`);
+  console.log(`  兜底自检（外观降级为文本段落）命中块数 ${stats.proseFallbackBlocks}（不改内容、不改落库）`);
   console.log('  不变量：');
   console.log(`    违规（白名单外，应为 0）      ${stats.violations}`);
   console.log(`    幂等失败（应为 0）            ${stats.idempotenceViolations}`);
   console.log(`    post ⊆ pre 违反（应为 0）     ${stats.subSetViolations}`);
   console.log(`  反向红线（真代码块逐字节相等）：检查 ${stats.realCodeBlocksChecked} 条，被误改 ${stats.realCodeBlocksChanged}（应为 0）`);
   console.log(`  白名单在册 ${INVARIANT_ALLOWLIST.length} 条（每条 hash + 解释，逐条见脚本溯源）`);
+
+  /* ---- 口径对拍：共享 `hasInScopeProseBlock` 与脚本自身 `scanTextForViolations` 必须同判
+   *      （防止两处实现漂移 → 本支自证与 --assert 计数一红一绿，假绿/假红）。 ---- */
+  {
+    const probes = [MD_FENCE_INCIDENT_TEXT, MD_FENCE_OUTER_INCIDENT_TEXT, '普通正文，无围栏。', '```ts\nconst a = 1;\n```', '```\n## 标题\n1. 甲\n2. 乙\n```'];
+    let mismatch = 0;
+    for (const s of probes) {
+      if (hasInScopeProseBlock(s) !== (scanTextForViolations(s).hits.length > 0)) mismatch++;
+    }
+    if (mismatch > 0) failures.push(`口径对拍失败：hasInScopeProseBlock 与 scanTextForViolations 在 ${mismatch} 个探针上不一致`);
+  }
 
   /* ---- 事故固件基线自证（默认纳入 --assert，是「修复前基线」的机器证据） ---- */
   {
@@ -368,6 +434,45 @@ function main() {
     if (rawHits.length === 0) failures.push('事故固件基线不成立：修复前原文未被计为违规（不变量写错了？）');
     if (fixedHits.length > 0) failures.push(`事故固件未被修复：修复后仍有 ${fixedHits.length} 个违规块`);
     void clamp;
+  }
+
+  /* ---- 形态 C（工具调用回执围栏）固件自证：原文→期望 逐字节对齐（--assert 生效） ---- */
+  {
+    const { MD_FENCE_ECHO_BALANCED_TEXT, MD_FENCE_ECHO_BALANCED_EXPECTED, MD_FENCE_ECHO_UNPAIRED_TEXT, MD_FENCE_ECHO_UNPAIRED_EXPECTED } = echoFixture;
+    const balancedOk = normalizeMarkdownForRender(MD_FENCE_ECHO_BALANCED_TEXT) === MD_FENCE_ECHO_BALANCED_EXPECTED;
+    const unpairedOk = normalizeMarkdownForRender(MD_FENCE_ECHO_UNPAIRED_TEXT) === MD_FENCE_ECHO_UNPAIRED_EXPECTED;
+    console.log('  形态 C 固件自证（src/shared/mdFenceEchoIncident.ts 逐字节原文）：');
+    console.log(`    配平形态（${MD_FENCE_ECHO_BALANCED_TEXT.length} 字符）→ ${balancedOk ? '✅ 归一等于机械推导期望' : '❌ 与期望不符'}`);
+    console.log(`    未配平形态（${MD_FENCE_ECHO_UNPAIRED_TEXT.length} 字符）→ ${unpairedOk ? '✅ 归一等于机械推导期望' : '❌ 与期望不符'}`);
+    if (!balancedOk) failures.push('形态 C 固件（配平）归一结果与期望不符');
+    if (!unpairedOk) failures.push('形态 C 固件（未配平）归一结果与期望不符');
+  }
+
+  /* ---- 形态 D（错位外层围栏）固件自证：原文 → 归一后正文归位、违规归零 ---- */
+  {
+    const rawHits = scanTextForViolations(MD_FENCE_OUTER_INCIDENT_TEXT).hits;
+    const fixed = normalizeMarkdownForRender(MD_FENCE_OUTER_INCIDENT_TEXT);
+    const fixedHits = scanTextForViolations(fixed).hits;
+    const fixedPairs = analyzeFences(fixed).pairs.map((p) => [p.open.index, p.close.index]);
+    const expectedPairs = outerFixture.MD_FENCE_OUTER_INCIDENT_EXPECTED.pairs;
+    const pairsOk =
+      fixedPairs.length === expectedPairs.length &&
+      fixedPairs.every((p, i) => p[0] === expectedPairs[i][0] && p[1] === expectedPairs[i][1]);
+    console.log('  形态 D 固件自证（src/shared/mdFenceOuterIncident.ts 逐字节原文）：');
+    console.log(`    固件：${MD_FENCE_OUTER_INCIDENT_META.lines} 行 / ${MD_FENCE_OUTER_INCIDENT_META.chars} 字符 / hash ${mdTextHash(MD_FENCE_OUTER_INCIDENT_TEXT)}`);
+    console.log(`    修复前（原文）违规块 ${rawHits.length} 个 → ${rawHits.length > 0 ? '✅ 被计为违规（基线成立）' : '❌ 基线不成立'}`);
+    console.log(`    修复后（归一）违规块 ${fixedHits.length} 个 → ${fixedHits.length === 0 ? '✅ 已修复' : '❌ 仍违规'}`);
+    console.log(`    修复后围栏配对 ${JSON.stringify(fixedPairs)} → ${pairsOk ? '✅ 等于期望' : '❌ 与期望不符'}`);
+    if (mdTextHash(MD_FENCE_OUTER_INCIDENT_TEXT) !== MD_FENCE_OUTER_INCIDENT_META.hash) {
+      failures.push('形态 D 固件 hash 与 META 记录不符（固件漂移）');
+    }
+    if (rawHits.length === 0) failures.push('形态 D 固件基线不成立：修复前原文未被计为违规');
+    if (fixedHits.length > 0) failures.push(`形态 D 固件未被修复：修复后仍有 ${fixedHits.length} 个违规块`);
+    if (!pairsOk) failures.push('形态 D 固件修复后围栏配对与期望不符');
+    // 既有固件 202deffe（形态 B，unpaired=0）必须仍被修复且不受形态 D 支影响
+    if (scanTextForViolations(normalizeMarkdownForRender(MD_FENCE_INCIDENT_TEXT)).hits.length > 0) {
+      failures.push('形态 B 固件（202deffe）在本次改动后未被修复（回归）');
+    }
   }
 
   if (wantBaseline) {

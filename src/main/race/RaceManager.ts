@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
 import type { EngineEvent, UsageInfo } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
-import type { SessionManager } from '../engine/SessionManager';
+import { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
 import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
@@ -240,7 +240,7 @@ export class RaceManager implements RaceSessionHost {
     return meta.id;
   }
 
-  prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void> {
+  async prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void> {
     // 安全门预检：角色会话停在审批/提问或仍在跑时，禁止再注入下一阶段
     // prompt —— 先回显后拒绝会把未送达指令留成气泡。
     const blocked = this.sessions.automatedPromptBlockingStatus(sessionId);
@@ -262,7 +262,20 @@ export class RaceManager implements RaceSessionHost {
       // 上面那行标记，复用同一 id 会落成两条同 id 消息。
       isRetry ? undefined : echoMessageId,
     );
-    return this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto');
+    const delivery = await this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto');
+    // 投递期被中止（用户点停止 / 回退重置引擎 / 会话被关）时引擎**必然没跑**：
+    // 必须 reject —— `runTurn` 只靠 `onTurnEnded` 或 `prompt().catch` 收尾，
+    // 旧实现静默 resolve 会让两条路都不触发，阶段链永久悬挂、计时窗不关
+    //（「AI 在跑」假态 + 用时虚增），而 runTurn 内没有绝对超时兜底。
+    // 判据用 `=== false` 正向否定：只在我们**确知**未送达时才改判。
+    if (delivery?.delivered === false) {
+      throw new Error(
+        L(
+          '回合投递被中止（未送达引擎），可重试当前阶段',
+          'Turn dispatch was aborted before reaching the engine — retry the current stage',
+        ),
+      );
+    }
   }
 
   /** 赛马开局账号预检（步骤4）：首个 prompt 发出前对全部 agy 席位统一检查
@@ -322,6 +335,10 @@ export class RaceManager implements RaceSessionHost {
     // 最后一回合的上下文占用：费用估算的 contextTiers 分档入参（累计无意义，
     // 取最具代表性的末回合值）。
     let lastContextUsed: number | undefined;
+    // 最后一回合引擎自报的实际模型：费用估算的**计费键首选**（与
+    // `lastContextUsed` 同一「取末回合值」取舍）。会话 `meta.modelId` 只是
+    // 用户选择值（claude 是别名槽位 `sonnet`），拿它查费率表命中不了。
+    let lastResolvedModel: string | undefined;
     const fold = (usage?: UsageInfo): void => {
       if (!usage) return;
       acc.inputTokens = (acc.inputTokens ?? 0) + (usage.inputTokens ?? 0);
@@ -330,7 +347,8 @@ export class RaceManager implements RaceSessionHost {
       if (usage.contextUsed != null) lastContextUsed = usage.contextUsed;
       if (usage.approx) acc.approx = true;
     };
-    const settleCost = (): number | undefined => this.estimateTurnCostUsd(sessionId, acc, lastContextUsed);
+    const settleCost = (): number | undefined =>
+      this.estimateTurnCostUsd(sessionId, acc, lastContextUsed, lastResolvedModel);
     /** 交卷：到点前再确认一次会话没有在跑 —— 空转终态等的是「重放帧后真回合会否
      *  起来」，而 `turn.started` 与定时器同刻到达时两者顺序不定。
      *
@@ -386,6 +404,7 @@ export class RaceManager implements RaceSessionHost {
       }
       if (event.type !== 'turn.ended') return;
       fold(event.usage);
+      if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;
       const reason = event.stopReason;
       if (reason === 'error' || reason === 'cancelled' || reason === 'interrupted') {
         if (settle) clearTimeout(settle);
@@ -442,13 +461,64 @@ export class RaceManager implements RaceSessionHost {
 
   /** 角色回合费用估算：按会话当前模型匹配费率表（内置 + models.dev + 用户
    *  自定义），与主进程用量统计同口径（含错峰窗口/上下文分档/CNY 折算）。
-   *  未匹配费率（如 relay 别名）→ undefined = 不计。 */
-  private estimateTurnCostUsd(sessionId: string, usage: UsageInfo, contextUsed?: number): number | undefined {
+   *  未匹配费率（如 relay 别名）→ undefined = 不计。
+   *
+   *  **模型名必须先过 `SessionManager.normalizeModelName`**（计费键唯一真源）：
+   *  费率表按裸模型名建键，而角色会话的 `meta.modelId` 是**用户选择值** ——
+   *  供应商分段（`wb/g:deepseek-flash`、`workbuddy/cn:deepseek-v4.1-flash`、
+   *  `trae/glm-5.3`、`kimi/k3-256k`）与 claude 别名槽位（`sonnet`）都在其中。
+   *  拿原样值查表不命中（`findPricing` 只做全等 / `-` 段前缀 / `.`↔`-` 变体，
+   *  不剥供应商分段）→ 该回合 `costUsd` 缺省 → 统计卡费用列落 ¥0。存量 10 场
+   *  赛马实测 9 场出现「有 token 而 ¥0」的行，其中 7 场**整类**都由本缺陷解释：
+   *  `a59e0f62` 六个环节里 4 个（judging / building / auditing / repairing），
+   *  `83151d31` 全表 ¥0，`3781f3cf` 的 `repairing` 记着 6057 万 token 而费用仍为 0。
+   *  真机 16 个角色 modelId 实测：原样键只有 4 个命中，归一后 16/16 命中
+   *  （`wb/g:deepseek-flash` → `deepseek-flash`、`workbuddy/cn:deepseek-v4.1-flash`
+   *  → `deepseek-v4.1-flash`、`trae/glm-5.3` → `glm-5.3`、别名槽位 `sonnet` →
+   *  `deepseek-flash`、`google-antigravity/gemini-3.x-flash` → `gemini-3.x-flash`、
+   *  `workbuddy/hy4-preview` → `hy4-preview`）。
+   *
+   *  **本修复的边界（两条，都别扩大解读）**：
+   *  ① 归一后能否命中取决于**运行期合成表**（内置 ∪ models.dev 在线缓存 ∪
+   *  `settings.userPricing`，见 `pricing.ts` 的 `pricingTable`）。`hy4-preview`
+   *  与 `gemini-3.7-flash` 只在在线缓存可用时才命中，`gemini-3.8-flash` 靠用户
+   *  自定义条目 —— 表里没有的模型归一后照样 miss，那是缺条目不是本缺陷。
+   *  ② 存量里另有 `3ba67e26`（planning / rebuttal）与 `5eb39aad`（judging）
+   *  出现「有 token 而 ¥0」，但它们的角色模型本来就是可命中的裸名
+   *  （`deepseek-flash` / `k3-256k`）—— **成因未查明，不在本修复的承诺范围内**
+   *  （`5eb39aad` 的 judging 行甚至完全没有 token，用时却有 57 分钟，属于
+   *  「用量根本没上报」的另一类）。用量面板走的是同一条归一，两处口径必须一致
+   *  —— `sessionModelOf` 的注释也早已写明「调用方须经 normalizeModelName 归一」。
+   *
+   *  取值优先级**对齐**主进程用量统计的 `turn_end` 抽取行，但少一档：
+   *  那边是 `turn.resolvedModel || turn.modelId || meta.modelId`（SessionManager
+   *  的抽取处），本方法只有前者的运行时等价物（`event.resolvedModel`）与会话
+   *  当前 `meta.modelId`，**没有 `turn.modelId` 这一中间档**（`RaceSessionHost`
+   *  的回调形状不提供它）。回合自报是权威（引擎实际下发的模型），会话 meta 只是
+   *  用户选择值 —— 二者在切模型/别名槽位下会分叉，用 meta 会把历史回合归到新模型
+   *  （与「多引擎切换与用量归属契约」同一要求）。claude 别名槽位正是靠
+   *  `resolvedModel`（实测 `wb/g:deepseek-flash[1M]`）才能剥出 `deepseek-flash`
+   *  命中费率表。
+   *
+   *  取 `sessionModelOf`（单会话直查）而非 `list().find(...)`：后者每次都要跑
+   *  全量家族时间戳排序（`computeFamilyTimestamps`），而本方法在每个角色回合
+   *  交卷时都会调用。 */
+  private estimateTurnCostUsd(
+    sessionId: string,
+    usage: UsageInfo,
+    contextUsed?: number,
+    resolvedModel?: string,
+  ): number | undefined {
     const input = usage.inputTokens ?? 0;
     const output = usage.outputTokens ?? 0;
     if (!input && !output) return undefined;
-    const modelId = this.sessions.list().find((s) => s.id === sessionId)?.modelId ?? '';
-    const entry = findPricing(modelId, pricingTable());
+    const raw = resolvedModel?.trim() || this.sessions.sessionModelOf(sessionId) || '';
+    // 首选**归一后的计费键**；万未命中再回落到**原样值**查一次。回落不是冗余：
+    // 用户可以在设置里按分段原样名自定义费率（本机 `userPricing` 就有
+    // `stealth/union-alpha`），归一会把它剥成 `union-alpha` —— 只认归一结果就等于
+    // 把用户亲手配的那条费率作废。回落只在首选 miss 时发生，不会改动已命中行的取值。
+    const table = pricingTable();
+    const entry = findPricing(SessionManager.normalizeModelName(raw), table) ?? findPricing(raw, table);
     if (!entry) return undefined;
     const cached = Math.min(usage.cachedInputTokens ?? 0, input);
     return estimateRowCostUsd(entry, Date.now(), input, output, cached, this.settings.get().cnyRate, contextUsed);

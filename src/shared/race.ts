@@ -185,6 +185,28 @@ export function raceIsOver(g: RaceOutcomeLike): boolean {
 }
 
 /**
+ * 「一键继续」可直达判定（**跨端唯一真源**）：赛马被应用重启/回合异常打断，
+ * 且停在可重跑的工作阶段 → `race.resume` 重跑当前阶段**不需要任何额外输入**，
+ * 故可脱离赛马页就地触发（不像「去决策 / 去定稿」必须先有选策略、批注的 UI，
+ * 也不像「放行」要看过审计正文 —— 契约 250）。
+ *
+ * **刻意不看 `error`**：重启恢复（`RaceManager.loadPersisted`）只置 `interrupted`
+ * 而不清上一轮残留的 `error`，此时桌面端 errors 映射为空、手机端 `race.error`
+ * 仍在 —— 若在此读 error，同一场赛马两端会得出相反结论（正是契约 250 记的那种
+ * 分裂）。error 只影响**文案档位**（桌面「去处理」优先），不影响「能否一键继续」。
+ * 但调用方手里往往是**带 error 的完整投影**，故入参显式收下该字段（收了不用，
+ * 语义上写明「不参与判定」）—— 否则 `{ ...race }` 这类展开传参会因多余属性报错。
+ *
+ * 桌面 `RaceStatusPill` 与手机 `MobileRaceStatusPill` **都**消费本函数 —— 各自
+ * 手写 `interrupted === true` 之类的判据必然分裂（契约 250 的教训）。
+ */
+export function raceResumeDirectly(g: RaceOutcomeLike & { interrupted?: boolean; error?: string }): boolean {
+  if (g.stage === 'done' || g.stage === 'config') return false;
+  if (raceTerminalNeedsAttention(g)) return false;
+  return g.interrupted === true;
+}
+
+/**
  * 宿主对话已归档 → 赛马视为一并收纳：不进总控台泳道/待办列，
  * 也不计入角标。赛马寄生于宿主对话（侧栏无独立入口），归档宿主
  * 即用户对整条任务线「收起」的表达；还原宿主后赛马自动回来。
@@ -214,6 +236,16 @@ export function raceAwaitingDecision(g: RaceGroup): boolean {
   return !preJudging;
 }
 
+/**
+ * AI 初审是否以**失败**收场（超时/中断/解析失败 → 降级纯人工）：已收场却无推荐。
+ * 收场标记 `preJudgeSettled` 成功与降级共用，单看它会把失败的初审显示成「已冲线」
+ * （2026-10-04 用户报障：初审 30 分钟无响应被看门狗中断，泳道却挂冲线旗）。
+ * 桌面 RacePitWall 与远程投影 raceProjection 共用本判据，勿内联散写。
+ */
+export function preJudgeFailed(g: Pick<RaceGroup, 'preJudgeSettled' | 'preJudgeRecommendation'>): boolean {
+  return g.preJudgeSettled === true && !g.preJudgeRecommendation;
+}
+
 /** 角色档位的三轴表达：审批轴（PermissionMode）× 计划开关（planMode）×
  *  dsh agent preset（agentPreset；非 dsh 恒 undefined）。 */
 export interface RaceRoleMode {
@@ -238,14 +270,13 @@ export interface RaceRoleMode {
  * **注意 dsh 的只读约束性质与 claude 不同**：dsh 无 planMode 通道（本程序未接，
  * 见 PLAN_MODE_SUPPORT 表注释），且 dsh 会话的沙箱是 workspace-write（default/auto
  * 映射同一 preset，见 DshAdapter.assertPermissionPreset）—— 即**只读仅靠
- * READONLY_GUARD 提示词护栏，无引擎强制**（与 kimi 同口径）。故 UI 层仍只放行
- * Builder 角色选 dsh（只读角色置灰），此处是误配兜底。
+ * READONLY_GUARD 提示词护栏，无引擎强制**（与 kimi 同口径）。UI 层已放开只读角色
+ * 选 dsh（2026-09-30，桌面 + 手机同步；模式附翼仍仅 Builder 渲染），此处按同口径
+ * 兜底即可。
  *
  * 2026-09-25 修订：原注释的理由「minimal preset 的持久 shell 在只读沙箱下到不了
  * 就绪态（挂 300s）」已**不再适用**—— 选手/裁判/审计现固定走 standard preset
- *（非持久 tool-bash，见 resolveRoleMode）。是否可放开只读角色需实测 standard 下
- * 的实际行为（见 .dsh-analysis/plan-agent-preset-interaction.md 步骤 10.6），
- * 实测通过前保持禁选。
+ *（非持久 tool-bash，见 resolveRoleMode）。
  */
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
   return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh'
@@ -381,12 +412,32 @@ export interface RaceRepairRound {
   /** 本轮修复回合的起止时刻（ms epoch；endedAt 缺省 = 仍在跑或被打断）。 */
   startedAt: number;
   endedAt?: number;
+  /** 本轮的修复指令**已发给哪个 builder 会话**（同 `RaceGroup.buildingStartedFor`
+   *  的回合级版本）：中断恢复据此发「从中断点继续」而不是重发整份问题清单；
+   *  会话被换掉（重 spawn 空白会话）时 id 比对不上，自然退回整份清单。 */
+  builderStartedFor?: string;
 }
 
 // -------------------------------------------------------------- run stats
 
 /** 有实际工作量的阶段（config/done 不计时不计量）。 */
 export type RaceWorkStage = Exclude<RaceStage, 'config' | 'done'>;
+
+/** 阶段是否计入统计（`RaceStats` 的键集合）—— 收窄类型用，让 `stats[stage]`
+ *  在 TS 下可索引。跨端共用同一判据，严禁各端手写 `stage !== 'config'` 之类的
+ *  谓词（两端各写一份必然分裂）。 */
+export function isWorkStage(stage: RaceStage): stage is RaceWorkStage {
+  return stage !== 'config' && stage !== 'done';
+}
+
+/** 取某阶段的**累计 AI 运行时间**（ms）。`config`/`done` 不计时 → 0。
+ *  口径 = 该阶段内各 AI 运行窗的并集（窗口关闭时逐笔累加），**不含**人工等待/
+ *  中断停机时段。这是「进行中用时」展示的单一真源：加上在飞窗的实时增量即为
+ *  当前应显示值（见两端 RaceStatusPill 的走针）。 */
+export function stageAccumulatedMs(stats: RaceStats | undefined, stage: RaceStage): number {
+  if (!isWorkStage(stage)) return 0;
+  return stats?.[stage]?.durationMs ?? 0;
+}
 
 /** 统计卡的阶段展示顺序（repairing 排在 auditing 之后）。 */
 export const RACE_WORK_STAGES: readonly RaceWorkStage[] = [
@@ -399,8 +450,11 @@ export const RACE_WORK_STAGES: readonly RaceWorkStage[] = [
 ] as const;
 
 /**
- * 单阶段累计统计：用时为墙钟累计（重试/回炉/修复回环都累加，judging
- * 含用户决策与批注等待）；token 为该阶段各角色回合 usage 之和。
+ * 单阶段累计统计：用时为**该阶段内 AI 角色回合在飞区间的并集**（重试/回炉/
+ * 修复回环都累加，并发选手按并集不重复计）；**等人工的时间一律不计** ——
+ * 用户选采纳策略、写批注、审核、处理故障态（执行者拒绝全部意见 / 审计未交卷
+ * / 重试耗尽）期间没有在飞回合，计时停表。口径由编排器的回合运行窗实现
+ * （见 RaceOrchestrator.openTurnWindow）。token 为该阶段各角色回合 usage 之和。
  * 注意：kimi code 会话无真实 token 上报（仅字符数估算），一律不参与
  * token 统计（与主进程用量统计口径一致），用时照常计入。
  */
@@ -450,8 +504,10 @@ export interface RaceGroup {
   cwd: string;
   roles: RaceRoleConfigs;
   stage: RaceStage;
-  /** 当前工作阶段进入时刻（ms epoch）；非工作阶段 undefined。随组持久化
-   *  （重启续跑可续算），审计卡等「阶段进行中用时」显示的数据源。 */
+  /** **当前阶段 AI 运行窗起点**（ms epoch）：有角色回合在飞时才有值，
+   *  undefined = 没有 AI 在跑（等用户决策/批注/审核、阶段间隙、故障待处理、
+   *  非工作阶段）。计时只认这个窗 —— 人工处理期间停表（见 RaceStageStats）。
+   *  审计卡/态势条等「进行中用时」显示的数据源；重启后无在飞回合，恢复时清空。 */
   stageAt?: number;
   /** App-level session id per role (filled as the role's session is created). */
   sessions: Partial<Record<RaceRole, string>>;
@@ -490,6 +546,22 @@ export interface RaceGroup {
   /** 引擎回合被应用重启打断；由用户点「继续赛马」重跑当前阶段。
    *  judging 的纯等待态（等选策略/等批注定稿）不算打断，原样恢复。 */
   interrupted?: boolean;
+  /** **已收到过整份最终方案的那个 builder 会话 id**（building 阶段的恢复判据）。
+   *
+   *  中断恢复据此选提示词：id 与当前 builder 会话一致 → 发「从中断点继续」
+   *  （模型带着原会话上下文接着干）；不一致或为空 → 发整份【最终方案】。
+   *
+   *  存会话 id 而非布尔：**「已发出过」只对收到过方案的那个会话成立** ——
+   *  会话被删后 `ensureRole` 会重 spawn 一个**空白**会话，此时发「继续」等于
+   *  让模型接着干一件它没见过的活（手里没有方案）。用 id 比对即天然覆盖该
+   *  情形，且不必再维护一个可能与之失配的布尔位。
+   *
+   *  作用域**仅限 building 阶段**：`setStage` 在切离 building 时清掉它，
+   *  使「回炉重跑后再进 building」不会误判成「已开跑过」。
+   *
+   *  没有这个标记时只能无条件重发整份方案 —— 已在盘上做了一半的改动会被
+   *  从头再做一遍（用户 2026-09-29 报障的实态）。 */
+  buildingStartedFor?: string;
   /** 阶段执行失败/异常终止时记录的错误摘要；重试/恢复时清除。 */
   error?: string;
   /** Set when the race was started mid-conversation (forked context source). */
@@ -567,8 +639,13 @@ export interface RaceCreateRequest {
 // engine events (chatStore) and renders them in the lanes.
 
 export type RaceEvent =
-  /** Stage machine advanced. `stageAt` = 当前工作阶段进入时刻（用时显示用）。 */
+  /** Stage machine advanced. `stageAt` = 当前阶段 AI 运行窗起点（无 AI 在跑 = undefined）。 */
   | { type: 'race.stage'; stage: RaceStage; stageAt?: number }
+  /** 阶段计时窗起停（AI 开始/结束跑）：`stageAt` = 运行窗起点，undefined = 停表
+   *  （等用户决策/批注/审核、阶段间隙、故障待处理）。
+   *  **必须与 race.stage 分开**：阶段事件会触发阶段飘字与错误横幅清除，
+   *  计时起停是高频的次要状态，不该有那些副作用。 */
+  | { type: 'race.timer'; stageAt?: number }
   /** A role's engine session was created/assigned (lane can now subscribe). */
   | { type: 'race.role'; role: RaceRole; sessionId: string }
   | { type: 'race.eliminated'; role: RacerRole }

@@ -74,8 +74,10 @@ describe('桌面端 MdCodeBlock 超长代码折叠契约', () => {
     expect(block?.classList.contains('can-collapse')).toBe(true);
 
     const pre = container.querySelector('pre');
-    // 5 行高度: 5 * 1.55 * 12.5 + 10 = 106.875px
-    expect(pre?.style.maxHeight).toBe('106.875px');
+    // 折叠高度 = calc(阈值 × 1lh + 13px)（1lh 由浏览器按 pre 真实行盒解析）
+    expect(pre?.style.maxHeight).toBe('calc(5lh + 13px)');
+    // 折叠态 DOM 保留全部行（仅被 maxHeight 裁剪）—— 块内 Ctrl+A / 框选不得丢行（契约 64）
+    expect(pre?.textContent).toContain('line 15');
     // 剩余行数: 15 - 5 = 10 行
     expect(container.textContent).toContain('展开剩余 10 行');
 
@@ -94,7 +96,7 @@ describe('桌面端 MdCodeBlock 超长代码折叠契约', () => {
     await act(async () => {
       bottomBtn.click();
     });
-    expect(pre?.style.maxHeight).toBe('106.875px');
+    expect(pre?.style.maxHeight).toBe('calc(5lh + 13px)');
     expect(container.textContent).toContain('展开剩余 10 行');
   });
 
@@ -396,7 +398,7 @@ describe('MdCodeBlock 兜底自检（桌面端 · 与手机端同构）', () => 
     },
   );
 
-  it('裸围栏（lang 为空）→ 保持代码卡，不降级（ASCII 示意图的合法展示形态）', async () => {
+  it('裸围栏（lang 为空）+ ASCII 示意图 → 保持代码卡，不降级（等宽对齐守卫）', async () => {
     const body = ['┌────────────┐', '│ 🐋 选手 A  │', '└────────────┘'].join('\n');
     const { container } = await mount(
       <MdPre>
@@ -406,6 +408,22 @@ describe('MdCodeBlock 兜底自检（桌面端 · 与手机端同构）', () => 
     expect(container.querySelector('[data-md-prose-fallback]')).toBeNull();
     expect(container.querySelector('.md-code-block')).toBeTruthy();
     expect(container.querySelector('pre')?.textContent).toContain('选手 A');
+  });
+
+  it('裸围栏（lang 为空）+ 报告行集合 → 降级为文本段落（验证摘要不再渲染成「代码」卡）', async () => {
+    // 用户报障原文（会话 60dfb146 回合 15）：三行验证摘要被渲染成标题为「代码」的代码卡。
+    const body = ['测试：55 passed (8 files)', 'typecheck：node / web / mobile 三组全部零错误', 'scope:check：0 越界'].join('\n');
+    const { container } = await mount(
+      <MdPre>
+        <code>{body}</code>
+      </MdPre>,
+    );
+    expect(container.querySelector('[data-md-prose-fallback]')).toBeTruthy();
+    expect(container.querySelector('.md-code-block')).toBeNull();
+    expect(container.querySelector('pre')).toBeNull();
+    // 只改外观、不改内容：逐字保留
+    expect(container.textContent).toContain('测试：55 passed (8 files)');
+    expect(container.textContent).toContain('scope:check：0 越界');
   });
 
   it('真代码块（含代码味内容，无正文结构）→ 保持代码卡，不降级', async () => {
