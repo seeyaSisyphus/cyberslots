@@ -1,6 +1,11 @@
 /**
- * DshModeChip — dsh 会话头部的「模式」chip：dsh 字形 + 模式名（预设清单里的 label，
- * 清单拿不到时回落 preset id）。挂在 cwd / 分支 chip 之后，与它们同款样式。
+ * DshModeChip — dsh 会话头部的「模式」chip：dsh 字形 + 模式名。
+ *
+ * 模式名的来源（2026-10-03 起）：走 `@shared/dshPresets` —— dsh 内置四档
+ * （standard/ptc/minimal/cordis）在 `agentPresets/list` 的 roster 里**不带
+ * name/description**（文案在 dsh 客户端包里，本程序读不到），故这四档由本程序
+ * 按 id 查字典显示「标准模式 / PTC 模式 / …」；用户自建 preset 用它自己的名字。
+ * 只有**未知 id** 才回落裸 id。
  *
  * 为什么必须常驻可见：agent preset 是**会话身份** —— 引擎在会话跑过首个回合后即锁死
  * （`agent-preset/locked`），本程序也没有任何事后切换入口。若不上屏，用户建完会话就
@@ -14,23 +19,30 @@
 import { useEffect } from 'react';
 
 import type { SessionMeta } from '@shared/types';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
-import { useT } from '../i18n';
+import { useLang, useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { Tip } from './Tip';
 
 export default function DshModeChip({ meta }: { meta?: SessionMeta | null }): JSX.Element | null {
   const t = useT();
+  const lang = useLang();
   const catalog = useChatStore((s) => s.dshCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const preset = meta?.engine === 'dsh' && meta.agentPreset ? meta.agentPreset : '';
-  // 冷启动直接进会话时清单可能没被拉过 → 补拉一次换友好名（拉不到就一直显示 id，
-  // 不影响「这跑的是哪个模式」这个判断本身）。
+  // 冷启动直接进会话时清单可能没被拉过 → 补拉一次。内置四档的名字不依赖它
+  //（见文件头），但**用户自建** preset 的名字在 roster 里，补拉后才会显示成它自己
+  // 的名字而不是裸 id。
   useEffect(() => {
     if (preset && !catalog) void loadDshCatalog();
   }, [preset, catalog, loadDshCatalog]);
   if (!preset) return null;
-  const label = catalog?.presets.find((p) => p.id === preset)?.label ?? preset;
+  // 展示名走 @shared/dshPresets：dsh 内置四档在 roster 里**没有 name**，只靠
+  // `p.label ?? p.id` 会显示裸 id（用户看不出 ptc / cordis 是什么）。清单里查不到
+  // 该项（自建 preset 被删、清单未到）时该函数自身回落 id，不空白不瞎猜。
+  const entry = catalog?.presets.find((p) => p.id === preset);
+  const label = dshPresetLabel(entry ?? { id: preset }, lang);
 
   return (
     <Tip

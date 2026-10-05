@@ -120,12 +120,21 @@
 5. **大图标与详细信息双视图同构覆盖**：
    - **详细信息视图（details）**：左侧独立 Radio / Checkbox 盲操区；
    - **大图标视图（grid）**：卡片右上角独立 Radio / Checkbox 盲操圆钮，双端 100% 体验一致。
+
+### 3.8 桌面端网格模式文件夹名称 descender 下伸部安全行高与防裁切收口（`FolderBrowserModal.tsx`，功能设计遗漏收口）
+1. **问题与根因分析（契约 270 违规）**：
+   - 用户附图反馈桌面端文件选择器大图标（网格）模式下，文件夹名称如 `agy-demo` 底部 `g` 与 `y` 下半身被切平，以及 `_musepi-backup-20260925` 等名称字母降部（descender：`g, y, p, q, j`）均遭齐平水平截断；
+   - 根因：`FolderBrowserModal.tsx` 网格模式在文件夹名称容器上使用了 `line-clamp-2 break-all text-[12px] font-medium leading-tight text-ink`。在 12px 字体下，`leading-tight`（1.25x）行盒高度仅为 15px，而字体的实际墨迹垂直跨度（ascent + descent）达 17px。`line-clamp-2` 内部的 `-webkit-box` 与 `overflow: hidden` 贴紧 15px 盒底建立了硬性剪切矩形，导致字母尾部被物理裁切 1px~1.5px；
+2. **安全行高与底部安全缓冲落地**：
+   - 将 `leading-tight` 替换为安全行距 `leading-normal`（1.5x = 18px），并补齐 `pb-0.5`（2px 底部内边距缓冲）；
+   - 容器可用高度提升至 20px（单行）/ 38px（双行），距离文字底边留出 3px 安全呼吸余量；
+   - `g`、`y` 等下伸部笔画完整圆润舒展，同时与下方的修改时间日期行（`mt-1`）保持清晰自然的垂直留白与层次感。
 ---
 
 ## 4. 验证结果
 
-1. **桌面端单测**：`src/renderer/src/components/FolderBrowserModal.test.tsx`（7 项测试覆盖单选模式、Radio 直接选定子文件夹交付、多选购物车、大图标与排序切换及 localStorage 持久化，**7/7 PASS**）；
-2. **移动端单测**：`mobile/src/components/FolderBrowser.test.tsx`（9 项测试覆盖单选严格限制、Radio 直接选定子文件夹交付、2 列大卡片网格渲染、排序切换、状态持久化、高抽屉高度 `h-[88vh]` 断言、绝对定位 Popover 及遮罩收起，**9/9 PASS**）；
-3. **跨端联合测试**：双端目录选择器 16 项单测 **100% PASS**；
-4. **全局类型检查**：移动端 `tsc --noEmit`、`npm --prefix mobile run build` 与主工程 `npm run typecheck`（Node + Web 双配置 + hooks-guard 493 个文件）全量零错误通过；
-5. **研发契约沉淀**：在 `AGENTS.md` 沉淀第 91 条「移动端二级抽屉高抽屉压制与防底层透出契约」、第 92 条「移动端下拉浮层零文档流挤占与绝对定位契约」、第 149 条「列表选择态指示单一真源与去彩色行底契约（强制）」及第 63 条强化「跨端目录选择器平滑过渡与多选分流契约（单选 Radio 与选定/下钻热区解耦）」。
+1. **桌面端单测**：`src/renderer/src/components/FolderBrowserModal.test.tsx` 与 `test/folderBrowserDescender.test.ts`（测试覆盖单选模式、Radio 直接选定子文件夹交付、多选购物车、大图标网格模式 descender 安全行距与 `pb-0.5` 守卫及契约 203 可失败性自检，全部 PASS）；
+2. **真实 Electron 引擎渲染探针**：`scripts/_descender-probe.cjs`（针对 `agy-demo`、`_musepi-backup-20260925`、`.codebuddy`、`.qoder`、`ws-a` 等真实词汇量测，`leading-tight` 确定性复现截断 `overflow: 1px`，修复后 `overflow: -3px` 100% 安全舒展，4x 放大截图肉眼像素级验证无裁切）；
+3. **移动端单测**：`mobile/src/components/FolderBrowser.test.tsx`（9 项测试覆盖单选严格限制、Radio 直接选定子文件夹交付、2 列大卡片网格渲染、排序切换、状态持久化、高抽屉高度 `h-[88vh]` 断言、绝对定位 Popover 及遮罩收起，**9/9 PASS**）；
+4. **全局类型检查**：移动端 `tsc --noEmit`、`npm --prefix mobile run build` 与主工程 `npm run typecheck`（Node + Web 双配置 + hooks-guard + check-reuse + ui-guard）全量零错误通过；
+5. **研发契约沉淀**：在 `AGENTS.md` 沉淀第 91 条、第 92 条、第 149 条、第 63 条，并强化第 270 条契约「文本截断与行高下伸部（Descender）安全契约（强制）」，将多行 `line-clamp` 小字号场景明确纳管。

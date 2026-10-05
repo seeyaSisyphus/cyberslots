@@ -8,12 +8,15 @@
  *  ③ 不随界面语言变化：中文环境下同样是英文（回归锚点 —— 此前走
  *     subagentExplored/subagentRan i18n 会显示「探索了 N 项」，与正文不一致）。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { SubagentTranscriptBody } from './SubagentTranscript';
 import type { SubagentTranscriptEntry } from '@shared/types';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 /** 成对的「调用 + 结果」条目（结果落地 = 工具卡终态，组收拢为摘要行）。 */
 function pair(seq: number, title: string, toolKind: string, toolCallId: string): SubagentTranscriptEntry[] {
@@ -27,6 +30,7 @@ async function render(entries: SubagentTranscriptEntry[]): Promise<HTMLElement> 
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<SubagentTranscriptBody entries={entries} closed={false} />);
   });
@@ -34,6 +38,11 @@ async function render(entries: SubagentTranscriptEntry[]): Promise<HTMLElement> 
 }
 
 describe('桌面端子代理过程流工具组摘要', () => {
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    document.body.innerHTML = '';
+  });
+
   it('explore 组：拆 files/searches 且复数正确；组内思考行不计入', async () => {
     const entries: SubagentTranscriptEntry[] = [
       { seq: 1, kind: 'think', text: '先摸底', ts: 1 },

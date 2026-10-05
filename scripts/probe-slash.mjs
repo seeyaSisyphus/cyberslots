@@ -66,6 +66,37 @@ w('proj/sub/.kimi-code/skills/midkimi/SKILL.md', skill('midkimi', 'mid-level kim
 w('proj/sub/.agents/skills/midgen/SKILL.md', skill('midgen', 'mid-level generic skill'));
 fs.mkdirSync(CWD, { recursive: true });
 
+// 额外工作区根（多根会话除 cwd 外的其余根）fixture —— 覆盖两种关键形态：
+//  - extra1：普通 git 仓库根，`.claude/skills` 是真目录 → 应被扫描（claude 实测
+//    `--add-dir` 确实加载该目录）；`.agents/skills` 同时存在 → **必须不扫**
+//    （claude 不认该根，扫了就是点击即报错的幽灵入口）。
+//  - extra2：`.claude/skills` 是**普通文本文件**（非目录、非 symlink）—— 真实
+//    场景里 deepseek-harness 就是这形态，claude readdir 失败即跳过，故其技能
+//    不可见；`.agents/skills` 同样不得被扫。
+//  - extra1 与 cwd 同名条目 xdup：钉死 first-seen（cwd 链先于额外根）优先。
+const EXTRA1 = path.join(FX, 'extra1');
+const EXTRA2 = path.join(FX, 'extra2');
+fs.mkdirSync(path.join(EXTRA1, '.git'), { recursive: true });
+w('extra1/.claude/skills/extraSkill/SKILL.md', skill('extraSkill', 'skill in extra workspace root'));
+w('extra1/.claude/commands/extracmd.md', '---\ndescription: cmd in extra root\n---\nbody\n');
+w('extra1/.agents/skills/extraGhost/SKILL.md', skill('extraGhost', 'generic in extra root — must stay invisible to claude'));
+w('extra1/.kimi-code/skills/extraKimi/SKILL.md', skill('extraKimi', 'kimi skill in extra root — claude must not see'));
+fs.mkdirSync(EXTRA2, { recursive: true });
+w('extra2/.claude/skills', '../.agents/skills'); // 文本文件，非目录（真实形态）
+w('extra2/.agents/skills/extra2Ghost/SKILL.md', skill('extra2Ghost', 'generic behind text-file .claude/skills'));
+// extra3：与 extra1 同名 xdup —— 钉死「多根之间 first-seen（按传入顺序）优先」，
+// 且刻意不放进 cwd 链（避免污染既有 claude 基线锚点）。
+const EXTRA3 = path.join(FX, 'extra3');
+fs.mkdirSync(path.join(EXTRA3, '.claude', 'skills', 'xdup'), { recursive: true });
+w('extra3/.claude/skills/xdup/SKILL.md', skill('xdup', 'extra3 skill (should lose first-seen to extra1)'));
+w('extra1/.claude/skills/xdup/SKILL.md', skill('xdup', 'extra1 skill (should win first-seen)'));
+// proj2：独立 git 根 + 同名 xdup2 —— 钉死「cwd 链 first-seen 优先于额外根」
+// （scanRoots 先 push cwd 链、后追加额外根；scanAll 稳定排序保序）。
+const PROJ2 = path.join(FX, 'proj2');
+fs.mkdirSync(path.join(PROJ2, '.git'), { recursive: true });
+w('proj2/.claude/skills/xdup2/SKILL.md', skill('xdup2', 'cwd-chain skill (should win first-seen)'));
+w('extra1/.claude/skills/xdup2/SKILL.md', skill('xdup2', 'extra-root skill (should lose first-seen)'));
+
 // ---------- env（须在 import 被打包模块前设置）----------
 process.env.HOME = HOME_DIR;
 process.env.USERPROFILE = HOME_DIR;
@@ -132,6 +163,76 @@ const kimi2 = await svc.listSlashItems(CWD, 'kimi', [{ name: 'skill:kskill', des
 ok(names(kimi2, 'skill').filter(n => n === 'kskill').length === 1, 'kimi kskill single entry (got ' + names(kimi2,'skill') + ')');
 ok(!names(kimi2).includes('skill:kskill'), 'kimi pushed skill:kskill deduped');
 ok(names(kimi2).includes('skill:other'), 'kimi pushed skill:other kept as builtin entry');
+
+// ---------- 额外工作区根（多根会话）----------
+// 修「额外根里被引擎加载的技能被误标为『引擎』」：回贴索引必须覆盖额外根。
+// 实测依据（CLI 2.1.274）：claude `--add-dir <root>` 确实加载 `<root>/.claude/*`，
+// 且**严格单级不上溯**、**不认 `.agents/skills`**。
+const EX = [EXTRA1, EXTRA2, EXTRA3];
+const claudeX = await svc.listSlashItems(CWD, 'claude', [{ name: 'extraSkill' }, { name: 'extracmd' }], undefined, EX);
+const xSkill = claudeX.find(i => i.name === 'extraSkill');
+ok(xSkill && xSkill.kind === 'skill' && xSkill.scope === 'project',
+  'claude extra-root skill enriched to skill/project (got ' + JSON.stringify(xSkill) + ')');
+const xCmd = claudeX.find(i => i.name === 'extracmd');
+ok(xCmd && xCmd.kind === 'command' && xCmd.scope === 'project',
+  'claude extra-root command enriched to command/project (got ' + JSON.stringify(xCmd) + ')');
+// 不扫 .agents/skills：额外根里的 generic 技能必须对 claude 不可见（幽灵防护）。
+// 注意：仅靠「可见列表不含 extraGhost」**判别力不足** —— 即便实现真的 push 了
+// `.agents/skills`，`visible()` 对 claude 隐藏 generic 也会让它不出现（变异实验
+// 已证）。下面这条可见性断言 + 紧随其后的「未过滤索引」断言**合起来**才有约束力。
+ok(!names(claudeX).includes('extraGhost'),
+  'claude must NOT scan extra-root .agents/skills (ghost guard)');
+// 文本文件型 .claude/skills（真实形态）→ 其 .agents/skills 同样不可见。
+ok(!names(claudeX).includes('extra2Ghost'),
+  'text-file .claude/skills must not leak extra2 .agents/skills');
+// 额外根里的 kimi 目录对 claude 不可见（engine 不匹配）。
+ok(!names(claudeX).includes('extraKimi'), 'claude must not see extra-root .kimi-code skills');
+// **判别力断言**（不可用上面三条替代）：appendEnrichedPushed 的来源回贴索引取自
+// **未经 visible() 过滤**的 all。若额外根 push 了 `.agents/skills`，extraGhost 会
+// 被回贴成 kind='skill'；不 push 则保持 builtin。这条能抓住「扫了 .agents 但被
+// visible 遮蔽」的假绿。
+const ghostIdx = await svc.listSlashItems(CWD, 'claude', [{ name: 'extraGhost' }], undefined, EX);
+const ghostHit = ghostIdx.find(i => i.name === 'extraGhost');
+ok(ghostHit && ghostHit.kind === 'builtin',
+  'extra-root .agents must NOT enter enrichment index (got ' + JSON.stringify(ghostHit) + ')');
+// 正向对照：同一额外根的 .claude/skills 技能**确实**被回贴 —— 排除「整个额外根都没扫」。
+const skillIdx = await svc.listSlashItems(CWD, 'claude', [{ name: 'extraSkill' }], undefined, EX);
+ok(skillIdx.find(i => i.name === 'extraSkill')?.kind === 'skill',
+  'extra-root .claude/skills DOES enter enrichment index (control)');
+// first-seen：多根之间按传入顺序，先到者胜（extra1 先于 extra3）。
+const xdup = claudeX.filter(i => i.name === 'xdup');
+ok(xdup.length === 1 && xdup[0].description === 'extra1 skill (should win first-seen)',
+  'first-seen across extra roots: earlier root wins (got ' + JSON.stringify(xdup) + ')');
+
+// first-seen：cwd 链优先于额外根（scanRoots 先 cwd 后额外根，scanAll 稳定排序保序）。
+const claudeP2 = await svc.listSlashItems(PROJ2, 'claude', [{ name: 'xdup2' }], undefined, [EXTRA1]);
+const xdup2 = claudeP2.filter(i => i.name === 'xdup2');
+ok(xdup2.length === 1 && xdup2[0].description === 'cwd-chain skill (should win first-seen)',
+  'first-seen: cwd chain wins over extra root (got ' + JSON.stringify(xdup2) + ')');
+
+// 白名单：非 claude 引擎**不扫**额外根（引擎不加载，扫了即幽灵）。故额外根的
+// 推送名对它们**不回贴**、保持 builtin（不会被误标成「技能/项目」而指向一个
+// 引擎其实加载不了的条目）。
+const kimiX = await svc.listSlashItems(CWD, 'kimi', [{ name: 'extraSkill' }], undefined, EX);
+const kimiXs = kimiX.find(i => i.name === 'extraSkill');
+ok(kimiXs && kimiXs.kind === 'builtin', 'kimi extra-root pushed stays builtin, not enriched (got ' + JSON.stringify(kimiXs) + ')');
+const codexX = await svc.listSlashItems(CWD, 'codex', [{ name: 'extraSkill' }], undefined, EX);
+const codexXs = codexX.find(i => i.name === 'extraSkill');
+ok(codexXs && codexXs.kind === 'builtin', 'codex extra-root pushed stays builtin, not enriched (got ' + JSON.stringify(codexXs) + ')');
+const ocX = await svc.listSlashItems(CWD, 'opencode', [{ name: 'extraSkill' }], undefined, EX);
+const ocXs = ocX.find(i => i.name === 'extraSkill');
+ok(ocXs && ocXs.kind === 'builtin', 'opencode extra-root pushed stays builtin, not enriched (got ' + JSON.stringify(ocXs) + ')');
+const ompX = await svc.listSlashItems(CWD, 'omp', [{ name: 'extraSkill' }], undefined, EX);
+const ompXs = ompX.find(i => i.name === 'extraSkill');
+ok(ompXs && ompXs.kind === 'builtin', 'omp extra-root pushed stays builtin, not enriched (got ' + JSON.stringify(ompXs) + ')');
+
+// 无额外根时行为不变（回归）。
+const claudeNoEx = await svc.listSlashItems(CWD, 'claude');
+ok(!names(claudeNoEx).includes('extraSkill'), 'no extra roots → extra skill absent');
+
+// 不变量：多根白名单必须是原生斜杠引擎的子集（否则菜单能选、发送即失败）。
+ok(svc.multiRootWhitelistViolations().length === 0,
+  'multi-root whitelist ⊆ native-slash engines (violations: ' + JSON.stringify(svc.multiRootWhitelistViolations()) + ')');
 
 // ---------- routeSlashPrompt ----------
 const r1 = await svc.routeSlashPrompt(CWD, 'claude', '/ns:cmd x');

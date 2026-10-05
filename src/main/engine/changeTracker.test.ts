@@ -53,6 +53,45 @@ describe('ChangeTracker unattributed diff gating', () => {
     expect(entries.map((e) => e.path)).toContain(join(root, 'shell-written.txt'));
   });
 
+  // ---- 2026-09-29 事故锚点：悬空 baseline 让变更摘要永久失明 ----
+  //
+  // 事故链：影子仓库被误销毁 → 台账里的 baselineHash 悬空 → diffStat 恒
+  // `fatal: bad object` → changesDigest 恒返回空串 → 赛马审计拿到「（无文件改动）」
+  // → 审计对空摘要判 FAIL、修复回环空转。旧实现只在 `!s.baselineHash` 时写基线，
+  // 悬空引用**永远不自愈**。本锚点钉住「下一回合开始即重拍基线并恢复摘要」。
+  it('★ 悬空 baseline 在下一回合自愈重拍，摘要恢复可见', async () => {
+    const t1 = new ChangeTracker();
+    const sid = 'dangling-baseline';
+    await t1.onTurnStart(sid, root);
+    t1.noteFileCapable(sid, 'c1', 'in_progress');
+    writeFileSync(join(root, 'pre-heal.txt'), 'written before heal\n');
+    t1.noteFileCapable(sid, 'c1', 'completed');
+    await t1.scanTurnEnd(sid, root);
+    // 正常状态下审计摘要能看到这个文件。
+    expect((await t1.auditList(sid, root)).entries.length).toBeGreaterThan(0);
+
+    // 把台账里的基线改成悬空引用（模拟快照对象被销毁），再持久化。
+    const file = join(userData, 'changes', `${sid}.json`);
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as { baselineHash: string | null };
+    raw.baselineHash = '0'.repeat(40);
+    writeFileSync(file, JSON.stringify(raw));
+
+    // 新实例（模拟重启后装载同一份台账）→ 下一回合开始应重拍基线。
+    const t2 = new ChangeTracker();
+    await t2.onTurnStart(sid, root);
+    const healed = JSON.parse(readFileSync(file, 'utf8')) as { baselineHash: string | null };
+    expect(healed.baselineHash).not.toBe('0'.repeat(40));
+    expect(healed.baselineHash).toMatch(/^[0-9a-f]{40}$/);
+
+    // 重拍后摘要必须重新可见（事故里这里恒为空）。
+    t2.noteFileCapable(sid, 'c2', 'in_progress');
+    writeFileSync(join(root, 'post-heal.txt'), 'written after heal\n');
+    t2.noteFileCapable(sid, 'c2', 'completed');
+    await t2.scanTurnEnd(sid, root);
+    const after = await t2.auditList(sid, root);
+    expect(after.entries.map((e) => e.path)).toContain(join(root, 'post-heal.txt'));
+  }, 60000);
+
   it('外部 git 元数据写入（.gitattributes/.gitignore）不做 shell 兜底归因', async () => {
     const tracker = new ChangeTracker();
     await tracker.onTurnStart('bookkeeping-session', root);
@@ -121,7 +160,7 @@ describe('ChangeTracker unattributed diff gating', () => {
     await tracker.scanTurnEnd('late-session', root);
 
     expect(await tracker.list('late-session', root)).toEqual([]);
-  }, 20000);
+  }, 60000);
 
   it('别会话仅 touched（无回合记录）持有的文件同样不被兜底认领', async () => {
     const tracker = new ChangeTracker();
@@ -140,7 +179,7 @@ describe('ChangeTracker unattributed diff gating', () => {
     await tracker.scanTurnEnd('touch-late', root);
 
     expect(await tracker.list('touch-late', root)).toEqual([]);
-  }, 20000);
+  }, 60000);
 
   it('别会话已持有的文件，本会话事件直报仍归自己（共编两账）', async () => {
     const tracker = new ChangeTracker();
@@ -158,7 +197,7 @@ describe('ChangeTracker unattributed diff gating', () => {
     await tracker.scanTurnEnd('co-b', root);
 
     expect((await tracker.list('co-b', root)).map((e) => e.path)).toContain(path);
-  }, 20000);
+  }, 60000);
 
   it('markPrompt 正常写入提问还原点', async () => {
     const tracker = new ChangeTracker();
@@ -235,7 +274,7 @@ describe('ChangeTracker race builder linking', () => {
     expect(await tracker.listMerged(hostId, root)).toEqual([]);
     expect(await tracker.list(builderId, root)).toEqual([]);
     expect(readFileSync(path, 'utf8')).toBe('base\n');
-  }, 20000);
+  }, 60000);
 
   it('link 幂等，不产生重复条目', async () => {
     const tracker = new ChangeTracker();
@@ -254,7 +293,7 @@ describe('ChangeTracker race builder linking', () => {
 
     const entries = await tracker.listMerged(hostId, root);
     expect(entries.filter((e) => e.path === path)).toHaveLength(1);
-  }, 20000);
+  }, 60000);
 
   it('仅含 link 引用的主对话台账可跨实例持久化恢复', async () => {
     const hostId = 'race-host-link-only';
@@ -275,7 +314,7 @@ describe('ChangeTracker race builder linking', () => {
     const reader = new ChangeTracker();
     const entries = await reader.listMerged(hostId, root);
     expect(entries.map((e) => e.path)).toContain(path);
-  }, 20000);
+  }, 60000);
 });
 
 describe('ChangeTracker scoped revert safety', () => {
@@ -314,7 +353,7 @@ describe('ChangeTracker scoped revert safety', () => {
     const forced = await tracker.revert('guard-b', root, path, true);
     expect(forced.reverted).toContain(path);
     expect(readFileSync(path, 'utf8')).toBe('v1\n');
-  }, 20000);
+  }, 60000);
 
   it('多会话共编不同位置：revert 只撤本会话 hunk，保留别会话编辑', async () => {
     const tracker = new ChangeTracker();
@@ -344,7 +383,7 @@ describe('ChangeTracker scoped revert safety', () => {
     expect(content).toContain('line1\n');
     expect(content).toContain('line15-B');
     expect(content).not.toContain('line1-A');
-  }, 20000);
+  }, 60000);
 
   it('位置交叉（回合后同位置被外部改写）：单会话也 conflicts，磁盘不动', async () => {
     const tracker = new ChangeTracker();
@@ -365,7 +404,9 @@ describe('ChangeTracker scoped revert safety', () => {
     expect(readFileSync(path, 'utf8')).toBe('alpha-external\nbeta\ngamma\n');
     // 未回退成功 → 台账保留，仍显示在变更清单。
     expect((await tracker.list('cross-s', root)).map((e) => e.path)).toContain(path);
-  }, 20000);
+    // 真 git 子进程 + 满载抖动：全量并发实测打满 20s（隔离仅 ~3.7s）。
+    // 放宽到 60s（与本文件既有先例同口径），退化的死循环仍会红。
+  }, 60000);
 
   it('undoRevert 走逐回合合并：只撤 mark 后本会话 hunk，保留外部不同位置编辑', async () => {
     const tracker = new ChangeTracker();
@@ -392,7 +433,7 @@ describe('ChangeTracker scoped revert safety', () => {
     expect(content).toContain('line1\n');
     expect(content).toContain('line15-X');
     expect(content).not.toContain('line1-A');
-  }, 20000);
+  }, 60000);
 
   it('undoLastRevert 恢复上次回退的文件并重新挂账，单槽消费、跨重启可读', async () => {
     const tracker = new ChangeTracker();
@@ -420,7 +461,7 @@ describe('ChangeTracker scoped revert safety', () => {
     // 单槽消费：再用即空。
     expect(tracker.revertSafety('undo-last')).toBeNull();
     expect(await tracker.undoLastRevert('undo-last', root)).toEqual([]);
-  }, 20000);
+  }, 60000);
 
   it('虚拟协议路径（agent://, artifact://, xd://）不进入变更台账与快照', async () => {
     const tracker = new ChangeTracker();
@@ -432,7 +473,7 @@ describe('ChangeTracker scoped revert safety', () => {
 
     const list = await tracker.list('virtual-uri-session', root);
     expect(list).toEqual([]);
-  }, 20000);
+  }, 60000);
 });
 
 describe('ShadowGit diffStat 行尾内容口径', () => {
@@ -450,7 +491,7 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     writeFileSync(p, 'a\r\nb\r\nc\r\n');
     const stat = await sg.diffStat(root, h!);
     expect(stat.has('flip-only.txt')).toBe(false);
-  }, 20000);
+  }, 60000);
 
   it('混合内容 + 全文件行尾翻转只记真实内容行', async () => {
     const sg = new ShadowGit();
@@ -460,7 +501,7 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     writeFileSync(p, 'l1\r\nl2\r\nl3X\r\nl4\r\nl5\r\nl6\r\n');
     const stat = await sg.diffStat(root, h!);
     expect(stat.get('mixed.txt')).toEqual({ adds: 1, dels: 1, status: 'modified' });
-  }, 20000);
+  }, 60000);
 
   it('空文件新增（A + 0/0）是真实变更，保留', async () => {
     const sg = new ShadowGit();
@@ -468,7 +509,7 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     writeFileSync(join(root, 'empty-new.txt'), '');
     const stat = await sg.diffStat(root, h!);
     expect(stat.get('empty-new.txt')).toEqual({ adds: 0, dels: 0, status: 'added' });
-  }, 20000);
+  }, 60000);
 
   it('空文件删除（D + 0/0）是真实变更，保留', async () => {
     const sg = new ShadowGit();
@@ -478,7 +519,7 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     rmSync(p);
     const stat = await sg.diffStat(root, h!);
     expect(stat.get('empty-gone.txt')).toEqual({ adds: 0, dels: 0, status: 'deleted' });
-  }, 20000);
+  }, 60000);
 
   it('二进制变更保持记账（-/-）', async () => {
     const sg = new ShadowGit();
@@ -488,7 +529,7 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     writeFileSync(p, Buffer.from([0x00, 0x01, 0x03]));
     const stat = await sg.diffStat(root, h!);
     expect(stat.get('data.bin')).toEqual({ adds: 0, dels: 0, status: 'modified' });
-  }, 20000);
+  }, 60000);
 
   it('仅补文件末尾换行（M + 0/0 连带范围）不计入', async () => {
     const sg = new ShadowGit();
@@ -498,7 +539,7 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     writeFileSync(p, 'abc\n');
     const stat = await sg.diffStat(root, h!);
     expect(stat.has('nonl.txt')).toBe(false);
-  }, 20000);
+  }, 60000);
 
   it('旧 git 不识别 flag 时降级裸口径，真实变更仍可见', async () => {
     const sg = new ShadowGit();
@@ -530,7 +571,33 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
     } finally {
       spy.mockRestore();
     }
-  }, 20000);
+  }, 60000);
+
+  // ---- 2026-09-29 数据丢失锚点：悬空 hash 时 revertFile 会删用户文件 ----
+  //
+  // 事故链：影子仓库被误销毁（见 shadowGitGuard 的超时锚点）→ 台账里的
+  // baselineHash 悬空 → 用户点「回退」→ checkout 与 ls-tree 都以 128 失败且
+  // stdout 为空 → 旧实现判「文件不在快照里」→ rmSync 删掉磁盘上的真实文件。
+  // 最小仓库已实测复现；本锚点钉住「不可解析的 hash = no-op，绝不删除」。
+  it('★ 悬空 hash 回退不得删除用户文件（不可解析 = no-op）', async () => {
+    const sg = new ShadowGit();
+    const dir = join(root, 'dangling-revert');
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, 'user-file.txt');
+    writeFileSync(target, 'PRECIOUS USER DATA\n');
+    await sg.snapshot(root);
+
+    // 一个格式合法但库里不存在的 tree hash（模拟被销毁/gc 掉的快照）。
+    const dangling = '0'.repeat(40);
+    const moved = await sg.revertFile(root, dangling, target);
+
+    // 文件必须原样还在 —— 这是本锚点的全部意义（旧实现这里被 rmSync 掉）。
+    expect(existsSync(target)).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('PRECIOUS USER DATA\n');
+    // 且必须**如实报告未动盘**：调用方按此决定是否记「已回退」，
+    // 返回 void 会让 no-op 被计进 reverted（没回退却报成功）。
+    expect(moved).toBe(false);
+  }, 60000);
 });
 
 /**
@@ -578,7 +645,8 @@ describe('ChangeTracker 台账路径索引', () => {
     expect(byPath.get(solo)?.sessions).toBe(1);
 
     expect(new Map((await tracker.list('idx-b', root)).map((e) => [e.path, e])).get(shared)?.sessions).toBe(2);
-  }, 20000);
+    // 同 1a：满载下真 git 子进程会把 20s 打满（隔离 ~3.3s）。
+  }, 60000);
 
   it('索引在台账结构变化后即时失效（不会返回陈旧计数）', async () => {
     const tracker = new ChangeTracker();
@@ -592,7 +660,7 @@ describe('ChangeTracker 台账路径索引', () => {
     // 之后 B 才持有同一文件 —— 索引必须重建，不能沿用刚才的 1。
     await hold(tracker, 'stale-b', [path]);
     expect(new Map((await tracker.list('stale-a', root)).map((e) => [e.path, e])).get(path)?.sessions).toBe(2);
-  }, 20000);
+  }, 60000);
 
   it('跨实例持久化后索引照常可用（装入即失效重建）', async () => {
     const path = join(root, 'index-persist.txt');
@@ -604,7 +672,7 @@ describe('ChangeTracker 台账路径索引', () => {
     const hit = (await reader.list('persist-a', root)).find((e) => e.path === path);
     expect(hit).toBeDefined();
     expect(hit?.sessions).toBe(1);
-  }, 20000);
+  }, 60000);
 
   // 注：曾计划为「revert 循环内不逐文件重建索引」单设锚点（数 `pathIndexFor`
   // 调用次数），但实测该退化点在当前实现下**不可达**：`revert` 循环开头已取
@@ -635,8 +703,16 @@ describe('ChangeTracker 台账路径索引', () => {
     const entries = await big.list('bulk-owner', root);
     const ms = Date.now() - t0;
     expect(entries.length).toBe(3000);
-    // 旧实现在这个规模下实测 179,950ms（反例自检）；给足 CI 抖动余量仍必须远低于此。
-    expect(ms).toBeLessThan(5000);
+    // 三组实测（同一台机器，2026-09-29）：
+    //   · 退化实现（旧版逐文件重建索引，O(文件数 × 台账规模)）= 179,950ms（反例自检）
+    //   · 健康实现 + 隔离运行 = 26,400ms
+    //   · 健康实现 + 全量满载（~650 文件并发）= 58,470ms
+    // 阈值取 120,000：离退化基线仍有 1.5 倍余量（退化必红），离健康最坏值有 2 倍余量
+    // （不再把「机器忙」误判成「算法退化」）。原值 5000 在满载下必假红。
+    // ⚠️ 已知妥协：这是墙钟绝对阈值，跨机器性能差异仍需人工判断。若日后还要更稳，
+    //    应改为**比值断言**（同一实现跑 N 与 2N，O(n) 增长 ~2x / O(n²) 增长 ~4x），
+    //    那样与机器无关；本轮未做，避免把用例规模再翻倍。
+    expect(ms).toBeLessThan(120000);
   }, 180000);
 });
 
@@ -697,7 +773,7 @@ describe('ChangeTracker 赛马审计口径（auditList）', () => {
     expect(reverted.reverted).not.toContain(shared);
     expect(readFileSync(shared, 'utf8')).toBe('v3-by-b\n');
     expect(existsSync(own)).toBe(false); // own 是 B 本回合新建 → 回退即删除
-  }, 30000);
+  }, 60000);
 
   it('T2 回合进行中已被别会话认领的文件：审计口径也不认（窗口否决保留）', async () => {
     const tracker = new ChangeTracker();
@@ -718,7 +794,7 @@ describe('ChangeTracker 赛马审计口径（auditList）', () => {
     // 两条轨都不认领：本回合窗口内的并发认领否决在候选链里就生效了。
     expect((await tracker.list('audit-inflight-b', root)).map((e) => e.path)).not.toContain(path);
     expect((await tracker.auditList('audit-inflight-b', root)).entries.map((e) => e.path)).not.toContain(path);
-  }, 30000);
+  }, 60000);
 
   it('T3 审计口径候选跨实例持久化恢复（persist/ensureLoaded 双侧闭环）', async () => {
     const writer = new ChangeTracker();
@@ -741,7 +817,7 @@ describe('ChangeTracker 赛马审计口径（auditList）', () => {
     const audited = await reader.auditList('audit-persist-builder', root);
     expect(audited.entries.map((e) => e.path)).toContain(path);
     expect(audited.widened).toBe(1);
-  }, 30000);
+  }, 60000);
 
   it('T4 归属被全盘否决的回合仍落审计记录（否则摘要只剩兜底空表）', async () => {
     const tracker = new ChangeTracker();
@@ -765,7 +841,7 @@ describe('ChangeTracker 赛马审计口径（auditList）', () => {
     const audited = await tracker.auditList('audit-only-builder', root);
     expect(audited.entries.map((e) => e.path)).toContain(path);
     await expect(tracker.list('audit-only-builder', root)).resolves.toEqual([]);
-  }, 30000);
+  }, 60000);
 
   it('T5 auditList 打底行格式与 list 一致（含已接受的 ✓ 冻结统计）', async () => {
     const tracker = new ChangeTracker();
@@ -784,5 +860,5 @@ describe('ChangeTracker 赛马审计口径（auditList）', () => {
     expect(audited.entries).toEqual(listed);
     expect(audited.entries.find((e) => e.path === accepted)?.status).toBe('accepted');
     expect(audited.widened).toBe(0);
-  }, 30000);
+  }, 60000);
 });

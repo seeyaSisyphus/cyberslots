@@ -33,6 +33,7 @@ import NotificationCenterButton from './components/NotificationCenterButton';
 import { DeviceOverloadBadge } from './components/DeviceOverloadBadge';
 import NotificationBanner from './components/NotificationBanner';
 import SettingEffectToast from './components/SettingEffectToast';
+import Toast from './components/Toast';
 import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
@@ -350,16 +351,28 @@ export default function App(): JSX.Element {
       <ControlGlow />
       <NotificationBanner />
       <SettingEffectToast />
+      <Toast />
       <WelcomeOverlay />
 
       {/* 启动蒙层：全屏品牌拉霸仪式，盖住首帧未就绪的主界面；主题由 preload
           在首帧前注入，深浅两色下都从第一帧就是正确外观，无二次切换。
-          drag 让蒙层期窗口仍可拖动；淡出时 pointer-events-none 不挡交互。 */}
+          蒙层期整屏可拖（drag）；淡出阶段必须摘掉 drag 并挂 no-drag。
+
+          注意这里其实是**两个独立成因**，别混为一谈：
+          ① 蒙层自身：它是 `.drag` 子树**外**的兄弟节点（见上方 <header className="drag">），
+             且 drag 是**显式**写在它自己 className 上的（不是继承来的）。显式 drag 的
+             全屏层在 Electron 33/44 上**都**会产出整窗拖拽命中区（实测 0,0 900x600），
+             `pointer-events-none` 也救不了 —— 这是升级前就存在的老问题，与 Chromium 152 无关。
+          ② 标题条内联浮层：Chromium 152（Electron 44）起 -webkit-app-region 变为
+             **可继承**属性，`.drag` 子树内内联渲染的 fixed/absolute 层会继承 drag，
+             命中区同样膨胀为整窗（详见 NotificationCenterButton.tsx 与
+             titlebarDragRegion.test.ts）。
+          本行修的是 ①；② 由各浮层自己的 no-drag 显式声明修掉。两者都要留。 */}
       {bootPhase !== 'done' && (
         <div
           aria-hidden={bootPhase === 'leaving'}
-          className={`drag fixed inset-0 z-[100] flex flex-col items-center justify-center gap-4 bg-bg-canvas transition-opacity duration-[var(--motion-overlay)] ${
-            bootPhase === 'leaving' ? 'pointer-events-none opacity-0' : 'opacity-100'
+          className={`fixed inset-0 z-[100] flex flex-col items-center justify-center gap-4 bg-bg-canvas transition-opacity duration-[var(--motion-overlay)] ${
+            bootPhase === 'leaving' ? 'no-drag pointer-events-none opacity-0' : 'drag opacity-100'
           }`}
         >
           <BrandHero size={96} />

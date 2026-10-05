@@ -17,4 +17,53 @@
 - **探针**：`scripts/probe-opencode.mjs` 全链路契约实测（端点/SSE 事件枚举/permission 应答/fork/resume，1.17.18 验证通过）；依赖 `@opencode-ai/sdk@^1.18.5`（与 openchamber 同版，仅作类型见，实现走裸 fetch 按探针实测的 legacy 端点）
 - **会话级待办回填 sessionLevel 隔离（2026-08-29，功能设计遗漏与渲染收口）**：opencode 引擎侧待办属于会话级持久状态（存储于引擎端 SQLite），仅在模型调用 `todowrite` 工具时推送 `todo.updated`。为避免恢复会话后输入框上方的 `PlanWidget` 空白，`OpencodeAdapter.backfillTodos` 在 resume 时通过 `GET /session/:id/todo` 主动拉账。此前该回填发普通 `plan.update`（`turnId=0`），渲染层 `foldMessage` 找不到既有卡片便追加到消息数组末尾并持久化，导致对话流在最后一回合统计行（`turn_end`）后尾随一张陈旧 To-dos 卡。属「引擎待办拉账只按数据同步规划、未按『会话级全局同步 vs 回合内内联卡片』分流规划」的功能设计遗漏。收口方案：① `types.ts` 的 `plan.update` 与 `UnifiedMessage` 的 `plan` 新增 `sessionLevel?: boolean`；② `OpencodeAdapter.backfillTodos` 声明 `sessionLevel: true`，回合内实时 `todo.updated` 保持无标记；③ `chatStore.ts` 的 `foldMessage` 针对 `sessionLevel` 将卡片重挂至消息数组末尾（保证 `PlanWidget` 尾扫取最新），不干扰回合内卡片刷新；④ `MessageList.tsx` 的 `buildStream` 跳过 `m.sessionLevel === true || m.turnId === 0`，会话级卡片仅供 `PlanWidget` 使用而不渲染进对话流，兼顾兼容清洗存量持久化历史中的无标记 0 号卡。
 
+## 4bis. 追加：提问卡（v2 Form / AskUserQuestion）全链路根治（2026-10-04，功能设计遗漏收口）
+
+**用户诉求**：opencode 会话里模型弹出「模型提问」卡，四条症状同时出现：① 点选项没反应；② 自己输入内容发送后内容没了、卡也没反应；③ 点 X 无法关闭；④ 中断输出后继续提问，旧提问卡仍在等待回答。
+
+**根因（功能设计遗漏）**：① opencode v1→v2 把 ask 面从 `/question/*` 换成 **Form**，`Form.Answer` 是 `Record<fields[].key, Value>`、**键由服务端定**（question 工具给 `q0/q1/…`），而适配器固定用保留键 `value` 提交 → 服务端 400 `Unknown form field: value`，且该失败被 `.catch(() => undefined)` 静默吞掉，于是「点了没反应」在现场无任何信号；② `form.cancelled` 被列进 `KNOWN_IGNORED_SSE` **显式忽略**，点 X 后永远拿不到卡片定格信号；③ `cancel()` 只清权限卡台账、从未覆盖提问表单，而引擎侧 pending 表单 Cache TTL 是 `infinity`，中断后永不回收。属「ask 面换机制后只接了出卡、没接应答与结算两头」的功能设计遗漏。
+
+**落地细节**（`src/main/engine/opencode/OpencodeAdapter.ts`）：
+
+1. **逐问出卡 + 收齐一次性提交** —— 服务端把一次 question 的全部子问题放进**同一个** Form 的 `fields[]`（不是每问一个 Form）。`adoptForm` 建立问题流台账（`formFlows`，按 `form.id` 记账），`surfaceFormStep` 逐问出 `ask_user` 卡（requestId = `${formId}#${idx}`）、题干取 `fields[].description`（question 工具的 `question.question`，`title` 只是 header 进正文），`buildFormAnswer` 按服务端字段 key 组装、**未答键整键缺席**，收齐后一次性 reply。
+2. **三种「非答案」严格分流** —— `__back__` = 回上一题（**绝不当字面答案上送**，同 requestId 重出前题依靠 `messageFold` 同 id 复位不追加重复卡）；skip = 该字段**整键缺席**（并**显式删除**回切遗留的旧答案，否则模型收到用户已明确跳过的旧值）；无值无 note = 点 X 取消整单（**带 message** 的 DELETE，引擎据此返回 `ToolFailure` 而非 `Effect.die(CancelledError)` 终结整步）。
+3. **值类型随服务端字段声明归一** —— `multiselect` 字段必须提交字符串**数组**；多选卡上的**自由文本**也要包成数组元素（`custom:true` 只跳选项白名单、**不跳数组类型**），否则该路会重复出现「输入内容发送后没了」。
+4. **失败显性化 + 在途互斥** —— 全部失败经 `reportFormFailure` 留痕（日志 + 兼容审计）并向用户出错误卡，卡片保留待重试；`submitForm` / `cancelFormFlow` 均设 `submitting` 闸，防双击双 reply、reply 与 DELETE 并发造成「界面显示与引擎实际答案相反」；409（`FormAlreadySettledError`）视为幂等成功收卡。
+5. **`form.cancelled` 改为权威结算** —— 从 `KNOWN_IGNORED_SSE` 移出，与 `form.replied` 同口径：置 `engineSettled`、逐卡发 `permission.resolved` 定格（他端作答时还按回帧 `answer` 回填卡面选项），涵盖「点 X 的回声」与「引擎自发取消」两条必达路径。
+6. **中断清账与看门狗配对** —— `cancel()` 逐卡发 resolved + 清台账 + 带 message 的 DELETE（`quiet` 归零，用户主动停止不再弹新错误卡），并**显式 resume 看门狗**（该路径绕开 `answerPermission`，不补 resume 会让「停止无效」时 onFire/onKill 永不触发）；提交/取消失败保留卡片时则重新 pause（防用户思考期被误判僵死）。
+7. **子会话（子代理）提问路由** —— 子代理调 question 时事件会话键是**子会话 id**，而服务端 `requireOwnedRequest` 按 `{sessionID}/{formId}` 校验归属（用父 id 回必 404）：`PendingFormFlow.sessionId` 记归属、`handlePermissionAsked` / `onChildSse` 同因接线，reply/DELETE/GET 均打到归属会话路由；台账缺失的恢复场景先向**全局表单清单**反查归属再作答（`resolveFormSession`）。
+8. **能力表与锚点** —— `src/shared/engineCapabilities.ts` 的 opencode `askUserForm` / `askUserFreeText` 两格描述同步为新口径（旧的 `unverified` 待核验备注清除）；`test/conformance/capability.anchors.test.ts` 两条锚点改用**真机字段形状**（`{key,title,description,type,options[{value,label}],custom}`，旧夹具用编造的 `label`、无 `type` —— 正是缺陷能在 CI 全绿的根源）并断言到**载荷键**与值类型。
+
+**验证**：`npx vitest run src/main/engine/opencode/ test/conformance/` 全绿（单测 101 例 + conformance 若干，含本次新增的六条回归锚点：多选自由文本包数组 / 回切后 skip 清旧答案 / 提交在途双击与 X 并发被忽略 / `cancel()` 恢复看门狗 / 提交失败重挂起）；`npm run typecheck:node` / `typecheck:web` 零错误。**防假绿**：把上述修复逐项回退，对应新增用例精准转红（实测：回退 5 项 → 5 条红；单独回退看门狗重挂起 → 1 条红）。**真机**：本地真 `opencode serve`（v2.0.22）下，真适配器端到端探针逐项对账通过（旧载荷 `{answer:{value:…}}` → 400 `Unknown form field`、按 `fields[].key` → 204、多选标量 → 400 `Expected string array`、取消带 message → 204 + `form.cancelled` 真帧）；**反证**：把修复回退到旧实现接真 server 重跑，三条症状均必红，证明探针具真判别力。
+
+## 4ter. 追加：子代理（子会话）权限请求被父适配器吞掉致看门狗误杀（2026-10-03 真机事故，功能设计遗漏收口）
+
+**事故**：opencode 会话（yolo 档）派 4 个**前台** `general` 子代理，4 张卡全 Canceled。时间线（主日志 + opencode 库 + 会话消息文件三方对齐）：父回合起跑 → 派 4 个前台 subagent → 子会话创建、子代理首批 `read`/`grep` 工具调用发出 → 这 4 个工具**整整挂 30 分钟**（`executed:false`）→ 看门狗开火「opencode 回合无响应（30 分钟无活动），已发送中断信号」→ 父回合 `cancelled`、4 个子会话 `interrupted`。**从父回合视角**是误判（它在等一个被静默卡住的子代理工具），**从系统视角**是真死锁被看门狗兜底终结。
+
+**根因（功能设计遗漏）**：① `createSession` 没带 `location` —— 服务端 handler 用 `payload.location ?? process.cwd()`，而 serve 进程 cwd 是 userData（`<userData>`）⇒ 会话被注册到 userData 项目、用户仓库整个成「外部目录」⇒ 子代理一读仓库文件就命中 `external_directory` 权限闸口（`x-opencode-directory` 头对该端点无效，handler 不读 Location.Service）；② 该 `permission.asked` 的会话键是**子会话 id**，父适配器只订阅父会话、且 `onChildSse` **没有** `permission.asked` 分支 ⇒ 事件被 default 静默丢弃（不弹卡也不自动应答）⇒ 引擎侧 `Deferred.await` 永不解 ⇒ 工具挂死、父回合零事件；③ 看门狗对「在途前台子代理」无让位账 ⇒ 父回合「静默 30 分钟」与「真僵死」同形 ⇒ 按设计开火。判据：**功能设计遗漏** —— 子会话事件面只规划了过程流/用量/终态，漏了**权限与提问**两个「需要应答」的面；且「会话注册到哪个目录」从未与「external_directory 闸口」打通。
+
+**落地细节**（`src/main/engine/opencode/OpencodeAdapter.ts`）：
+
+1. **治本：`createSession` 显式带 `location.directory = opts.cwd`** —— 会话不再注册到 userData，仓库读不再算「外部目录」，从源头消掉这一类 ask（回落分支同样带 location）。子会话由引擎侧建（`parentID` 分支不带 location）⇒ 自动继承父 location，无需另处理。**只惠及新建会话**，resume 的存量会话不受益（需 `session.move`，本轮未接）。
+2. **兜底：子会话权限路由** —— `onChildSse` 补 `permission.asked` 分支，抽公共出口 `handlePermissionAsked(sessionId, d)`（父/子共用防口径分叉）；子请求记 `childSessionByPermission`（`per_…` → 子会话 id），`answerPermission` 据此把 reply 打到**子会话**路由（服务端 `requireOwnedRequest` 按 `{sessionID}/{requestID}` 校验归属，用父 id 回必 404）；auto/yolo/unattended 直接按子路由放行。
+3. **兜底：子会话表单路由（与上条同因）** —— `onChildSse` 补 `form.created` / `form.replied` / `form.cancelled` 子分支（与父分支逐行同构，含 `engineSettled` 与 `submitting` 早退）；`PendingFormFlow.sessionId` 记归属，`submitForm` / `deleteForm` / `cancelFormFlow` / `answerFormWithoutLedger` 均打归属路由；台账缺失（进程重启/会话恢复后引擎侧表单仍 pending，TTL=infinity）时经 `GET /api/form` 全局清单的 `Form.Info.sessionID` 反查归属（`resolveFormSession`）。
+4. **安全网：看门狗在途工具账（契约 247）** —— `onToolEvent` 顶部接 `turnWatchdog.holdTool`（`session.tool.called`）/ `releaseTool`（`session.tool.success|failed`），**钉在一切早退分支之前**（`bgMeta.settled` / 子代理终态 / default 等多条 return 均在其后）；前台子代理阻塞期间静默不再直接判死，改由看门狗按 `TURN_WATCHDOG_YIELD_MS`（5 分钟）让位续等、`TURN_WATCHDOG_MAX_HOLD_MS`（6 小时）绝对上界兜底。**红线：本条必须与第 2/3 条同批** —— 只上让位账会把「30 分钟失败」放大成「6 小时挂死」。
+5. **跨引擎结论（为何只有 opencode 需此修）** —— 仅 opencode 同时满足「权限 reply 走**会话路由**（`/api/session/{sessionID}/permission/{requestID}/reply`）」+「子代理跑**真子会话**（独立 sessionID，经 hub 路由到子监听器）」；claude / codex / omp / kimi / dsh 的审批应答通道天然是 **requestId / eventId 全局键**，子代理帧的会话/线程信息只影响标题标注，不存在路由错配。判据 = 「应答是否按会话路由」+「子代理是否有独立 session id」。opencode 也**不需要**契约 247 的「② 在途请求标志」：它没有 claude 那种短窗静默收尾兜底（`armAgentSettleFallback`），只有 30 分钟看门狗，TTFT 远小于它，且 `onSse` 对每个事件（含 `execution.started` / `step.started`）都 `feed()`。
+
+**验证**：`npx vitest run src/main/engine/opencode/` 115 例全绿；`src/main/engine/` 全量 2144 例通过（唯一 "error" 是既有 worker teardown 噪声，非本次）；`typecheck:node` 零错误；`engineParity` 18/18。**能红自检**：子会话权限路由回退父会话 → 2 条红；删 `holdTool` → 1 条红；`location` 改常量 → 1 条红；`resolveFormSession` 改 `undefined` → 1 条红；`release` 被 settled 卡挡住 → 1 条红（均确认后回滚）。新增回归用例：子会话权限 yolo 自动放行路由 / default 出卡路由 / 子会话 `form.created` 出卡与 reply 路由 / `form.replied`·`form.cancelled` 定格 / `cancel()` 子会话 DELETE 路由 / 台账缺失经全局清单反查 / `dispose` 清路由表 / 在途工具账（含绕过早退分支）/ `createSession` location。
+
+**待用户实测**：本项目无法在此环境真机验收。最小复现：新建 opencode 会话（cwd 为某 git 仓库）→ yolo 模式 → 让它派 `general` 子代理读仓库文件。期望：不再挂 30 分钟、不再被看门狗中断；子代理权限/提问在需要时出卡、应答打到正确会话。
+
+## 4quater. 追加：上下文环错读「会话累计计费量」为水位根治（2026-10-04，契约 264 回归修复）
+
+- **用户报障**：opencode 会话输入框上方红条「⚠ 上下文占用 **45.15M** 已超出当前模型窗口 **1M**，继续使用可能报错」。三方对齐（opencode 引擎库 + 应用用量台账 + 会话消息文件）坐实：45,154,230 = **会话生命周期累计计费量**（引擎 `session.tokens_*` 每次 LLM 调用 `+=` 完整 prompt：input 4,562,605 + output 35,069 + reasoning 652,684 + cache.read 39,903,872），真实上下文仅 **≈386,727**（最后一条 assistant 五桶和，≈37% 窗口）。
+- **根因（回归提交 60f389c37）**：`backfillContextUsage()` 被从「读 `/message` 按官方 TUI 公式取最后一条 assistant」改成「读 `GET /api/session/{id}` 的会话累计 tokens」。原实现按 **v1 形状**解析（`res.json` 顶层数组 + `item.info.role`），v2 返回 `{data:[...]}` → `!Array.isArray` 静默早退、**从未发帧**；改读累计是为「让它有数」，错在拿错字段。判据：**回归修复**（与契约 264 原文「按原生 TUI 公式」不符），暴露 v2 迁移未重新验证该补拉。污染链：backfill 写 `turnTokens` → `session.usage.updated` 无条件写 → `syncUsageContext` 优先用 → `turn_end.contextUsed` 落盘 + 用量台账行 → 种子尾扫复活 + `pricing.selectContextTier` 费率分档按 45M 选档。
+- **① 水位真源与累计值解耦（`OpencodeAdapter.ts`）**：新增 `lastStepTokens`（本回合最后一次 LLM 调用的全量五桶，进程内「最后已知水位」，**不随回合清理**——否则空闲态手动压缩 / 引擎自发压缩的 `before` 恒 `?`）；`session.step.ended` 写它并 emit；`session.usage.updated` **删除** emit（`turnTokens` 仅留存作异常回合兜底差分源）；`contextUsed()` / `syncUsageContext()` 改用 `lastStepTokens` 五桶（原为三桶输入侧，与环读数不同源）。
+- **② resume 补拉回归契约 264（`backfillContextUsage`）**：端点改回 `/message?limit=50&order=desc`；desc 最新在前、**从索引 0 正序**扫（v1 服务端 reverse 回升序故当时从尾部倒序找，v2 不 reverse）；**遇 completed 压缩即停**（对齐 TUI `lastAssistantWithUsage` 的 `index > compactionIndex` 边界）；五桶求和。新增**代次守卫**（`stepSeq`）：补拉 fire-and-forget，慢 HTTP 在途期间若已有更新鲜的 `step.ended` 则弃帧，绝不回盖。两处与 TUI 的细微分叉如实标注（跳过零输出 assistant、非 completed 压缩不停车）。
+- **③ 压缩卡 before/after 诚实**：引擎压缩期间**不发 `step.ended`**（Compaction 是独立命名空间），收卡前清 `lastStepTokens` → `after` 诚实显示 `?`，根除「400k → 400k · 释放 0」谎话。
+- **④ 异常回合兜底改真差分（`feedFallbackUsage` / `snapshotInFlightUsage`）**：旧差分基 `turnBaseCumulative` **全仓无赋值点** → 把会话全量累计原样记成单回合（token 桶与费用同源虚高）。现起跑「捕获后即清」基准，无基准**跳过**（少计方向，契约 213）。
+- **⑤ 历史坏值三层收敛**：`@shared/usageSeed` 新增 `isImplausibleContextUsed`（**引擎定点 + 双条件**：绝对值 >3M **且** 有窗口时 >窗口×3；实测合法上限 893k、合法「模型切换瞬态」1.42×，零误伤）；`reconcilePersistedMessages` 按 `engine==='opencode'` 幂等清历史坏 `contextUsed`/`contextMax`（契约 210/306）；`rowSegments` 读侧过滤坏值（费率档回落基准档，**不回写台账**，契约 216）；种子尾扫跳过坏值。
+
+**验证**：`npm run typecheck`（node + web + mobile + 三道守卫）全绿；`OpencodeAdapter.test.ts` 101 例 + `usageSeed.test.ts` 13 例 + `SessionManager.contextUsedHeal.test.ts` 8 例全绿；**11 条变异自检**（逐条改坏实现精准转红、还原复绿）；更广 116 文件 / 1662 例全绿。**待用户实测**：打开该会话看环读数（≈370k 而非 45.15M）、重启后不复活、压缩卡数字正确（before 有值、after 诚实为 `?`）。
+
 > [← 返回总览](../index.md)

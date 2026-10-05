@@ -888,6 +888,46 @@ body {
     transform: translateY(0) scale(1);
   }
 }
+/* ============ 发送钮长按翻面（中止彩蛋，与桌面同构）============
+   执行中带草稿时长按 500ms：时钟 ⇄ 中止 原地翻面。
+   ⚠ 核心抗闪烁设计（2026-10-02 实测踩坑，同桌面 index.css）：
+   严禁使用 3D perspective(...) + rotateY(...)！Chromium 对 3D transform 元素建立
+   独立 GPU 3D 合成层，动画在 200ms 结束瞬间元素退出合成层降级回 2D 直接光栅化，
+   36px 外圆与内部 SVG 抗锯齿从纹理模糊瞬间跳变到像素网格，导致肉眼感知「最后闪一下」！
+   改为纯 2D 拟真翻币正射投影：scaleX(0.2) scale(0.85) 到 scaleX(1) scale(1)；
+   终态与 transform: none 逐像素完全一致（2.19KB 零差异），并加 both 填充模式消除 200ms 时序断崖。 */
+.composer-flip-in {
+  animation: composer-flip-in 200ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+@keyframes composer-flip-in {
+  from {
+    opacity: 0;
+    transform: scaleX(0.2) scale(0.85);
+  }
+
+  to {
+    opacity: 1;
+    transform: scaleX(1) scale(1);
+  }
+}
+
+.composer-flip-back {
+  animation: composer-flip-back 200ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+@keyframes composer-flip-back {
+  from {
+    opacity: 0;
+    transform: scaleX(0.2) scale(0.85);
+  }
+
+  to {
+    opacity: 1;
+    transform: scaleX(1) scale(1);
+  }
+}
+
 
 .overlay-in {
   animation: overlay-fade 160ms ease-out;

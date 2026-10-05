@@ -79,24 +79,39 @@
 - 等待操作（`awaiting`）使用 `CircleHelp size={13} className="shrink-0 animate-pulse"` 黄问号呼吸动效；
 - 被打断状态（`interrupted`）优先呈现琥珀色静态圆点。
 
+### 3.4 未读指示点纳入悬浮置换流与半截遮挡根治（2026-10-02 追加）
+- **用户报障与视觉缺陷**：用户附总控台截屏明确指出「总控台未读小圆点和hover后的操作悬浮岛刚好重叠了一半露出来一半，看起来别扭，怎么设计」——卡片右上角金色未读小圆点被右上角淡入的操作胶囊左边框切掉一半，呈现尴尬的半遮半露视觉残破感；
+- **根因归因（功能设计遗漏）**：未读小圆点此前直接挂在标题 `span` 之后、右侧淡出容器之外，处于常规流中；鼠标 Hover 时右侧状态淡出，但右上角绝对定位的操作胶囊（`absolute right-2.5 top-2.5`）淡入覆盖原位，胶囊左边缘与常驻的小圆点发生几何重叠，切断小圆点导致半遮挡；
+- **置换收敛与交互闭环**：
+  1. 将未读小圆点（`meta.unread && !meta.interrupted`）移入右侧常规态信息容器（`transition-opacity duration-150`）首位；
+  2. 常态下小圆点位于状态标签左侧（`gap-1.5`，即 6px），信息逻辑同属右侧状态区域；
+  3. Hover 或打开追加指令弹层（`steerOpen`）时，未读点连同状态文字与时间整组 150ms 平滑淡出（`opacity-0` 并追加 `pointer-events-none` 消除隐藏态悬浮触发幽灵 Tip 弹窗），原位由悬浮操作胶囊平滑淡入接管；
+  4. 胶囊内部「标为已读（`ListChecks`）」按钮接续处理未读状态，操作后小圆点自然消除，根除半截遮挡缺陷；
+- **规范与单测固化**：根目录 `AGENTS.md` 契约 135 同步完善；并在 `SessionCard.status.test.tsx` 中建立回归断言，锁定未读小圆点必须位于 `transition-opacity` 及 `group-hover:opacity-0` 容器内部。
+
 ---
 
 ## 4. 关键改动文件清单
 
 - `src/renderer/src/components/mission/MissionControl.tsx`：键盘流监听中增加 `s` 快捷键，支持派发 `mc:steer` 事件；
-- `src/renderer/src/components/mission/SessionCard.tsx`：接入 `mc:steer` 监听，重构操作栏为右上角悬浮置换胶囊，中止按钮由 Square 方块重塑为 OctagonX 停标与悬浮警示红，对齐状态图标规范；
-- `src/renderer/src/components/mission/SessionCard.steer.test.tsx`：针对 `s` 键触发、输入框展开、发送/取消状态机以及中止按钮样式与调用编写完整单测（5/5 PASS）。
+- `src/renderer/src/components/mission/SessionCard.tsx`：接入 `mc:steer` 监听，重构操作栏为右上角悬浮置换胶囊，中止按钮由 Square 方块重塑为 OctagonX 停标与悬浮警示红，未读小圆点纳入右侧置换容器并追加 `pointer-events-none`；
+- `src/renderer/src/components/mission/SessionCard.steer.test.tsx`：针对 `s` 键触发、输入框展开、发送/取消状态机以及中止按钮样式与调用编写完整单测（5/5 PASS）；
+- `src/renderer/src/components/mission/SessionCard.status.test.tsx`：针对状态徽章颜色契约及未读小圆点位于右侧淡出容器内增加断言（15/15 PASS）。
 
 ---
 
 ## 5. 验证结果
 
 1. **自动化单测验证**：
-   - 运行 `npx vitest run src/renderer/src/components/mission/SessionCard.steer.test.tsx`，5 项单元测试全量通过：
+   - 运行 `npx vitest run src/renderer/src/components/mission/SessionCard.status.test.tsx src/renderer/src/components/mission/SessionCard.steer.test.tsx`，2 个测试文件共 20 项单元测试全量通过：
      - `mc:steer` 事件准确定向唤起指定 `sessionId` 卡片的 Steer 输入框；
      - 派发其他 `sessionId` 的事件不影响当前卡片；
      - 取消或提交操作后 `steerOpen` 准确回置为 false；
-     - 中止按钮渲染八角停标、常态中性与悬浮高亮类名正常、点击触发 `cancelSession`。
-2. **交互体验实测**：
+     - 中止按钮渲染八角停标、常态中性与悬浮高亮类名正常、点击触发 `cancelSession`；
+     - 未读小圆点在 idle/closed 状态下独立于完成徽章，且严格处于右侧 `transition-opacity` 及 `group-hover:opacity-0` 淡出容器内。
+2. **工程质量与类型检查**：
+   - `npm run typecheck:web`（含 hooks-guard、check-reuse、ui-guard）全量通过，0 错误；
+   - `npm run typecheck:node` 全量通过，0 错误。
+3. **交互体验实测**：
    - 在总控台使用 `j`/`k` 移动光标，按 `s` 瞬间唤起输入框，键入内容后回车直接向在途会话投递指令；
-   - 鼠标滑过总控台卡片时，右上角胶囊丝滑淡入置换，整张卡片与看板列没有任何高度跳动或内容抖动。
+   - 鼠标滑过总控台卡片时，未读金点连同状态与时间整组平滑淡出，右上角胶囊丝滑淡入置换，整张卡片与看板列没有任何高度跳动或内容抖动，彻底消除半截遮挡缺陷。

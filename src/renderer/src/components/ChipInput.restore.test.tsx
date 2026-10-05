@@ -6,7 +6,7 @@
 import { act, createRef, type RefObject } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 
@@ -17,8 +17,10 @@ interface Harness {
   root: Root;
   ref: RefObject<ChipInputHandle>;
   value: string;
-  onChange: ReturnType<typeof vi.fn>;
-  onFileChipsChange: ReturnType<typeof vi.fn>;
+  // 显式标注签名：vitest 4 起裸 vi.fn() 推导为 Mock<Procedure | Constructable>，
+  // 不再能赋给 ChipInput 的具名回调 props。
+  onChange: Mock<(v: string) => void>;
+  onFileChipsChange: Mock<(refs: { name: string; path: string; dir: boolean }[]) => void>;
 }
 
 function mount(): Harness {
@@ -27,8 +29,8 @@ function mount(): Harness {
   const root = createRoot(container);
   const ref = createRef<ChipInputHandle>();
   const value = '';
-  const onChange = vi.fn();
-  const onFileChipsChange = vi.fn();
+  const onChange: Mock<(v: string) => void> = vi.fn();
+  const onFileChipsChange: Mock<(refs: { name: string; path: string; dir: boolean }[]) => void> = vi.fn();
   act(() => {
     root.render(
       <ChipInput

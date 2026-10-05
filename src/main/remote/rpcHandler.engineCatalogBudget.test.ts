@@ -215,3 +215,161 @@ describe('engine.settingsCatalog — 分段预算 / 载荷契约 / 自愈作废'
     expect(getCatalog).toHaveBeenLastCalledWith(false);
   });
 });
+
+/**
+ * 隐藏黑名单变更 → 聚合目录**作废**（含在途加载）。
+ *
+ * 目录的 `models`（选择面）与 `visibility.rows`（管理面）都由黑名单派生，而缓存 TTL 是
+ * 60s。不作废的话，用户刚隐藏一个模型、立刻重开设置页仍看到改动前的目录 ——
+ * 用户侧就是「开关点了没反应」。
+ */
+describe('engine.settingsCatalog — 黑名单变更的缓存作废', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 每用例重建模块（`engineCatalogCache` / 世代号都是模块级状态）。 */
+  async function makeRpcWithSettings(hidden: string[]) {
+    vi.resetModules();
+    const mod = await import('./rpcHandler');
+    let current = {
+      language: 'zh',
+      themeMode: 'dark',
+      remote: { enabled: false },
+      opencodeHiddenModels: hidden,
+      // `toPublicSettings` 会解引用这些（settings.update 落库后要广播投影）：
+      notifications: { taskComplete: true, question: true, error: true },
+      vision: { enabled: false },
+      browserUse: { enabled: false, mode: 'managed' },
+      computerUse: false,
+      computerUseMode: 'foreground',
+      engineOrder: [],
+      errorRetry: { enabled: false, maxAttempts: 3 },
+      contextFallbackRules: [],
+    } as unknown as AppSettings;
+    const rpc = new mod.RpcHandler({
+      settings: {
+        get: () => current,
+        // 真落库语义：`{...this.get(), ...clean}` —— **返回新对象并更新权威值**。
+        // 就地改写同一引用会让 `before`/`next` 成为同一个对象，
+        // `hiddenModelsChanged(before, next)` 于是恒 false、副作用整条链静默不触发
+        //（本用例正是靠这一点才发现夹具失真）。
+        set: (p: Record<string, unknown>) => {
+          current = { ...(current as unknown as Record<string, unknown>), ...p } as unknown as AppSettings;
+          return current;
+        },
+      } as never,
+      sessions: { list: () => [] } as never,
+      opencodeHost: {
+        getCatalog: async () => ({
+          models: [
+            { slug: 'p/a', providerID: 'p', providerName: 'P', modelID: 'a', displayName: 'A' },
+            { slug: 'p/b', providerID: 'p', providerName: 'P', modelID: 'b', displayName: 'B' },
+          ],
+          defaults: {},
+        }),
+      } as never,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push: vi.fn(), pushRuntimeFor: vi.fn() } as never,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    } as never);
+    return { rpc, mod, current: () => current };
+  }
+
+  it('★ 端到端：settings.update 写黑名单 → 目录缓存当场作废（手机端不白等 60s）', async () => {
+    // 这条钉的是「副作用真的接在写入链上」—— 只测 invalidate 函数本身（上面那条）
+    // 会在「applyHiddenModelsSideEffects 忘了调用作废」时仍然全绿。
+    const { rpc } = await makeRpcWithSettings([]);
+    const rpcCtx = { connId: 'c1', deviceId: 'd1' };
+
+    // 1) 预热缓存。
+    const warm = (await rpc.handle('engine.settingsCatalog', {}, rpcCtx)) as Record<
+      string,
+      { models: Array<{ value: string }> }
+    >;
+    expect(warm.opencode?.models.map((m) => m.value)).toEqual(['p/a', 'p/b']);
+
+    // 2) 新鲜窗口内 → 命中缓存（基线，证明缓存确实在工作）。
+    const hitCtx: Ctx = { connId: 'c2', deviceId: 'd2' };
+    await rpc.handle('engine.settingsCatalog', {}, hitCtx);
+    expect(hitCtx.diag?.cache).toBe('hit');
+
+    // 3) 经真实 RPC 改黑名单（增量）。
+    await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { add: ['p/a'] } }, rpcCtx);
+
+    // 4) 下一次拉目录必须**重建**，且选择面已滤掉 p/a。
+    const afterCtx: Ctx = { connId: 'c3', deviceId: 'd3' };
+    const after = (await rpc.handle('engine.settingsCatalog', {}, afterCtx)) as typeof warm;
+    expect(afterCtx.diag?.cache, '写入后必须作废缓存（否则 60s 内一直看到旧目录）').toBe('miss');
+    expect(after.opencode?.models.map((m) => m.value)).toEqual(['p/b']);
+  });
+
+  it('★ 作废后下一次调用重建：管理面/选择面都跟上新黑名单（不白拿 60s TTL）', async () => {
+    const { rpc, mod, current } = await makeRpcWithSettings([]);
+    const first = (await rpc.handle('engine.settingsCatalog', {}, ctx)) as Record<
+      string,
+      { models: Array<{ value: string }>; visibility?: { rows: Array<{ slug: string }> } }
+    >;
+    expect(first.opencode?.models.map((m) => m.value)).toEqual(['p/a', 'p/b']);
+
+    // 模拟「隐藏了 p/a」：改设置 + 作废（真实链路由 applyHiddenModelsSideEffects 触发）。
+    (current() as unknown as { opencodeHiddenModels: string[] }).opencodeHiddenModels = ['p/a'];
+    mod.invalidateEngineSettingsCatalog();
+
+    const diag: Ctx = { connId: 'c1', deviceId: 'd1' };
+    const second = (await rpc.handle('engine.settingsCatalog', {}, diag)) as typeof first;
+    expect(diag.diag?.cache, '作废后必须是重建而不是命中旧缓存').toBe('miss');
+    expect(second.opencode?.models.map((m) => m.value), '选择面滤掉隐藏项').toEqual(['p/b']);
+    expect(second.opencode?.visibility?.rows.map((r) => r.slug), '管理面仍含隐藏项').toEqual(['p/a', 'p/b']);
+  });
+
+  it('★ 在途加载期间的作废：新调用**不得合流**到旧世代（否则拿到过期目录）', async () => {
+    // getCatalog 恒挂住：两次调用都停在 build 里，谁也没落地。
+    const resolvers: Array<(v: unknown) => void> = [];
+    vi.resetModules();
+    const mod = await import('./rpcHandler');
+    let hidden: string[] = [];
+    const rpc = new mod.RpcHandler({
+      settings: { get: () => ({ language: 'zh', remote: { enabled: false }, opencodeHiddenModels: hidden }) as unknown as AppSettings } as never,
+      sessions: { list: () => [] } as never,
+      opencodeHost: {
+        getCatalog: () => new Promise((resolve) => resolvers.push(resolve)),
+      } as never,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push: vi.fn() } as never,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    } as never);
+
+    // 第一次调用：在途。
+    const inflight = rpc.handle('engine.settingsCatalog', {}, ctx);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 期间黑名单变了并作废。
+    hidden = ['p/a'];
+    mod.invalidateEngineSettingsCatalog();
+
+    // 第二次调用：**不能**合流到旧世代那份（它读的是作废前的 settings）。
+    // 合流分支会**同步**写下 diag.cache='coalesced'；不合流则此刻还没有 diag
+    //（'miss' 要等 build 落地才写）。故判据是「不是 coalesced」。
+    const diag: Ctx = { connId: 'c2', deviceId: 'd2' };
+    const second = rpc.handle('engine.settingsCatalog', {}, diag);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(diag.diag?.cache, '作废后必须新开一次 build，不得合流过期在途').not.toBe('coalesced');
+
+    // 收尾：放行所有在途 getCatalog，避免悬挂 promise。
+    for (const r of resolvers) r({ models: [], defaults: {} });
+    await inflight.catch(() => undefined);
+    await second.catch(() => undefined);
+  });
+});

@@ -127,4 +127,18 @@ describe('UndoConfirmDialog 非阻塞执行', () => {
     });
     container.remove();
   });
+
+  it('挂载确认弹窗时遮罩层为纯透明（bg-transparent），无 modal-backdrop 混浊色块', async () => {
+    const { container, root } = await mountDialog(
+      <UndoConfirmDialog preview={PREVIEW} onConfirm={async () => undefined} onClose={() => undefined} />,
+    );
+    const overlay = container.querySelector('.bg-transparent') as HTMLElement;
+    expect(overlay).not.toBeNull();
+    expect(overlay.className).toContain('bg-transparent');
+    expect(overlay.className).not.toContain('modal-backdrop');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
 });

@@ -327,4 +327,50 @@ describe('WorktreeMergePanel', () => {
     expect(document.body.textContent).toContain('已提交「隔离会话」');
     expect(document.body.textContent).toContain('abc1234');
   });
+
+  it('dirty 提交标题输入框一键清空：hover 或 focus 且有内容时浮现，点击清空并保留 focus', async () => {
+    mockPrecheck.mockResolvedValue(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]));
+    await mount();
+
+    const input = document.body.querySelector('input')!;
+    const inputWrapper = input.parentElement!;
+    // 初始标题为空：无清空按钮
+    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
+
+    // 填入标题
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
+    });
+    expect(input.value).toBe('隔离会话');
+
+    // 初始状态下（无 hover 且无 focus）：清空按钮不展示
+    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
+
+    // 鼠标悬停进入输入框容器：清空按钮浮现
+    await act(async () => {
+      inputWrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+      inputWrapper.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+    });
+    expect(document.body.querySelector('button[aria-label="清空标题"]')).not.toBeNull();
+
+    // 鼠标移出：清空按钮隐退
+    await act(async () => {
+      inputWrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+    });
+    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
+    // 输入框获得 focus：清空按钮浮现
+    await act(async () => {
+      input.focus();
+    });
+    const clearBtn = document.body.querySelector('button[aria-label="清空标题"]') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+
+    // 点击清空按钮：标题清空且按钮隐退
+    await act(async () => {
+      clearBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      clearBtn.click();
+    });
+    expect(input.value).toBe('');
+    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
+  });
 });

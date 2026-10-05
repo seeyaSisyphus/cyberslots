@@ -3,6 +3,8 @@
  * 修改桌面端协议时同步此文件（字段只增不改语义）。
  */
 
+import type { ErrorDetail } from '@shared/errorDetail';
+
 export const REMOTE_PROTOCOL_VERSION = 1;
 
 export interface RpcRequest {
@@ -543,6 +545,52 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** 动态工作流卡的子代理成员（桌面 WorkflowAgentView 同构，源 @shared/types）。 */
+export interface RemoteWorkflowAgentView {
+  id: string;
+  label: string;
+  phaseIndex?: number;
+  phaseTitle?: string;
+  state: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+  model?: string;
+  attempt?: number;
+  lastToolName?: string;
+  lastToolSummary?: string;
+  promptPreview?: string;
+  resultPreview?: string;
+  tokens?: number;
+  toolCalls?: number;
+  durationMs?: number;
+  agentType?: string;
+  isolation?: 'worktree' | 'remote';
+  startedAt?: number;
+  lastProgressAt?: number;
+  cached?: boolean;
+  error?: string;
+  blocked?: boolean;
+}
+
+/** 动态工作流卡的阶段分组（桌面 WorkflowPhaseView 同构）。 */
+export interface RemoteWorkflowPhaseView {
+  title: string;
+  agents: RemoteWorkflowAgentView[];
+}
+
+/** 动态工作流聚合视图（桌面 WorkflowRunView 同构投影，契约 76 范式）：
+ *  仅 Claude Code 的 Workflow 工具调用携带；投影层不得剥离（否则手机端降级成普通工具行）。 */
+export interface RemoteWorkflowRunView {
+  taskId?: string;
+  name: string;
+  description?: string;
+  status: ToolCallStatus;
+  phases: RemoteWorkflowPhaseView[];
+  agentsTotal: number;
+  agentsDone: number;
+  usage?: { totalTokens: number; toolUses: number; durationMs: number };
+  summary?: string;
+  error?: string;
+}
+
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带。
  *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
 export interface RemoteTaskCardView {
@@ -619,7 +667,7 @@ export interface RemoteRaceResult {
  *  session.selectionSnapshot 按需拉取。 */
 export interface RemoteSelectionRef {
   id: string;
-  kind: 'code' | 'terminal' | 'annotation';
+  kind: 'code' | 'terminal' | 'annotation' | 'race_artifact';
   marker: string;
   name: string;
   rangeLabel?: string;
@@ -691,6 +739,8 @@ export type RemoteMessage =
       locations?: string[];
       /** 子代理任务卡视图（桌面 TaskCard 同构）：仅 task 类调用投影，普通工具缺省。 */
       task?: RemoteTaskCardView;
+      /** 动态工作流聚合视图（桌面 WorkflowCard 同构）：仅 Claude Workflow 工具调用投影。 */
+      workflow?: RemoteWorkflowRunView;
       /** 编辑类工具文件变更性质（A/M/D 徽章）。 */
       changeKind?: 'add' | 'modify' | 'delete';
       /** 行数变更统计（+N / -N 徽章）。 */
@@ -733,7 +783,16 @@ export type RemoteMessage =
       answeredNote?: string;
       createdAt: number;
     }
-  | { kind: 'error'; id: string; turnId: number; message: string; createdAt: number }
+  | {
+      kind: 'error';
+      id: string;
+      turnId: number;
+      message: string;
+      createdAt: number;
+      /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）；旧消息与无诊断信息缺省。
+       *  形状单一真源在 `@shared/errorDetail`（与桌面同口径，双端同构渲染）。 */
+      detail?: ErrorDetail;
+    }
   | {
       kind: 'system';
       id: string;
@@ -865,6 +924,8 @@ export interface RemoteRaceRoleView {
   activity?: string;
   finished: boolean;
   active: boolean;
+  /** 以失败收场（AI 初审降级）→ 停止态而非冲线。 */
+  failed?: boolean;
   inputTokens?: number;
   outputTokens?: number;
 }
@@ -1277,12 +1338,28 @@ export type RemoteEngineSettingsCatalog = Partial<
       modelLabels?: Record<string, string>;
       /** agent preset 清单（仅 dsh 有；与模型目录各自降级）。与桌面
        *  shared/remote.ts 的 RemoteEngineSettingsCatalog 同构。 */
-      presets?: Array<{ id: string; label?: string; isDefault?: true }>;
+      presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
+      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
+       *
+       *  `models` 是给选择器用的、已滤掉黑名单 —— 管理列表**不能**用它渲染：
+       *  刚隐藏的模型会当场从列表消失，用户再也点不回来（无法取消隐藏）。
+       *  缺省（不下发该键）= 该引擎无展示管理面，或桌面版本较旧。 */
+      visibility?: { rows: RemoteVisibilityRow[] };
     }
   >
 >;
+
+/** 模型展示管理行（`visibility.rows`）：与桌面设置页的 `VisibilityRow` 同形同源。
+ *  `label` 是**裸展示名**，provider 分组靠 `providerID`/`providerName`，严禁切分 label。 */
+export interface RemoteVisibilityRow {
+  slug: string;
+  providerID: string;
+  providerName: string;
+  label: string;
+  contextWindow?: number;
+}
 
 export type STTProviderType = 'tencent-asr' | 'gemini-vertex';
 
@@ -1403,6 +1480,13 @@ export interface PublicSettings {
   contextFallbackRules?: ContextFallbackRule[];
   /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
   cronParallelConcurrency?: number;
+  /** 模型展示管理黑名单（opencode / omp）：设置页据此渲染每行的隐藏态。
+   *
+   *  **恒下发数组**（未设置 = `[]`）：手机端靠 `undefined` 与 `[]` 区分
+   *  「桌面版本较旧、没这个功能」（只读态）与「有功能、当前一个都没隐藏」（可写）。
+   *  写入 = **整体替换**（黑名单是集合，取消隐藏必须真的从集合里移除）。 */
+  opencodeHiddenModels?: string[];
+  ompHiddenModels?: string[];
 }
 
 /** 满窗降切规则（settings.contextFallbackRules）。 */
@@ -1415,9 +1499,11 @@ export interface ContextFallbackRule {
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。
  *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
- *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。 */
+ *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。
+ *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）同样排除：写入走
+ *  `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1427,7 +1513,17 @@ export type PublicSettingsPatch = Partial<
   engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
   stt?: PublicSTTSettingsPatch;
   deviceMonitor?: Partial<DeviceMonitorSettings>;
+  /** 模型展示黑名单：**增量**写（`{add,remove}`），主进程对权威当前值合并。
+   *  不是整表 —— 整表会替用户没看过的 slug 做断言并静默抹掉另一端的改动。 */
+  opencodeHiddenModelsDelta?: HiddenModelsDelta;
+  ompHiddenModelsDelta?: HiddenModelsDelta;
 };
+
+/** 模型展示黑名单增量（与 `@shared/remote` 的 `HiddenModelsDelta` 同构）。 */
+export interface HiddenModelsDelta {
+  add?: string[];
+  remove?: string[];
+}
 
 export interface RemoteCronTask {
   id: string;

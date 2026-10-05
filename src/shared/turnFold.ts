@@ -16,6 +16,9 @@
  * foldFinishedTurns：回合级二次折叠 —— 只对已有 turn_end 的回合生效：
  * 过程块归入一个「Worked for Xm Xs」可展开行；trailing text（最终结论）、
  * plan 文档卡、error/system/user 气泡保持可见。进行中回合永不折叠。
+ * 用户主动停止的回合（isUserStoppedTurn）不折叠 —— 停止即「保留现场」：
+ * 喊停多半是要检查干到哪一步，过程块原地保留（工具组/思考块自带二级摘要，
+ * 不会全文摊开），统计行同口径显示「已停止」。
  *
  * 边界：本文件只依赖 shared 内部纯逻辑（mdFence），不触 react / DOM / node /
  * 三方包（守门脚本 R2 强制）。mergeStreamEcho（手机端流式回显对齐 + 思考
@@ -40,8 +43,18 @@ export interface StreamMsg {
   toolName?: string;
   toolKind?: string;
   status?: string;
+  /** turn_end 的收尾方式：'cancelled'/'interrupted' = 用户主动停止（折叠门控与
+   *  统计行「已停止」前缀的共用判据，见 isUserStoppedTurn）。 */
+  stopReason?: string;
   durationMs?: number;
   createdAt?: number;
+}
+
+/** 用户主动停止的回合收尾词汇（omp/codex 'cancelled'、claude 'interrupted'）。
+ *  消费点：foldFinishedTurns 的「中断回合不折叠」门控 + 双端统计行「已停止」
+ *  前缀（桌面 MessageItem TurnStats / 手机 TurnParts）——判据只许这一份。 */
+export function isUserStoppedTurn(stopReason: string | undefined): boolean {
+  return stopReason === 'cancelled' || stopReason === 'interrupted';
 }
 
 /** 工具调用所需的最小结构：locations / title / toolKind，diff 路径两形态皆容。
@@ -168,13 +181,13 @@ export function foldFinishedTurns<T extends StreamMsg>(
   // （新数据已由主进程重映射保证全局唯一，这里兜底存量）；折叠以「代」
   // 为单位，进行中的代（其后无 turn_end）永不折叠。
   const genOf = new Map<string, number>(); // message.id → 代
-  const turnEnds = new Map<string, { durationMs?: number; createdAt: number }>(); // 代键 → turn_end
+  const turnEnds = new Map<string, { durationMs?: number; createdAt: number; stopReason?: string }>(); // 代键 → turn_end
   const nextGen = new Map<number, number>();
   for (const m of messages) {
     const gen = nextGen.get(m.turnId) ?? 0;
     genOf.set(m.id, gen);
     if (m.kind === 'turn_end') {
-      turnEnds.set(`${m.turnId}#${gen}`, { durationMs: m.durationMs, createdAt: m.createdAt ?? 0 });
+      turnEnds.set(`${m.turnId}#${gen}`, { durationMs: m.durationMs, createdAt: m.createdAt ?? 0, stopReason: m.stopReason });
       nextGen.set(m.turnId, gen + 1);
     }
   }
@@ -202,7 +215,10 @@ export function foldFinishedTurns<T extends StreamMsg>(
 
   const collapsed = (it: StreamItemOf<AnyMsg>, i: number): boolean => {
     const key = itemGenKey(it);
-    if (!turnEnds.has(key)) return false; // 进行中回合一律走现状。
+    const end = turnEnds.get(key);
+    if (!end) return false; // 进行中回合一律走现状。
+    // 用户主动停止的回合不折叠（保留现场）——整回合所有条目原样保留原位。
+    if (isUserStoppedTurn(end.stopReason)) return false;
     if (it.type === 'tools') {
       // 组内有仍在跑的卡（异步后台工具跨回合执行）→ 整组不折叠，保住实时进度。
       // 泛型体内 EntryOf<AnyMsg> 无法静态收窄，收敛为运行时同口径的局部判定。

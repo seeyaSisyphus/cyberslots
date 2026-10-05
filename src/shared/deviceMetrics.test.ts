@@ -4,6 +4,12 @@ import {
   calculateMemoryUsage,
   createInitialDeviceMonitorState,
   DEFAULT_DEVICE_MONITOR_CONFIG,
+  DEVICE_DURATION_MAX_SEC,
+  DEVICE_DURATION_MIN_SEC,
+  DEVICE_THRESHOLD_MAX_PERCENT,
+  DEVICE_THRESHOLD_MIN_PERCENT,
+  deviceMonitorConfigFromUser,
+  sanitizeDeviceThresholds,
   stepDeviceMonitorState,
   type CpuTimes,
 } from './deviceMetrics';
@@ -213,5 +219,68 @@ describe('stepDeviceMonitorState 状态机生命周期', () => {
     const rolledBack = stepDeviceMonitorState(alerted, { ...baseSample, cpuPercent: 50, memoryPercent: 30, nowMs: 15_500 });
     expect(rolledBack.becameNormal).toBe(false);
     expect(rolledBack.nextState.isOverloaded).toBe(true);
+  });
+
+  it('告警态下若 overloadStartedAt 异常缺失，自愈补齐起算点且时长不为 0', () => {
+    // 模拟处于 isOverloaded 态但 overloadStartedAt 为 null 的异常输入
+    const stateWithNullStart = {
+      isOverloaded: true,
+      overloadStartedAt: null,
+      recoveryStartedAt: null,
+      lastMetrics: null,
+    };
+
+    const res = stepDeviceMonitorState(stateWithNullStart, { ...baseSample, cpuPercent: 95, memoryPercent: 30, nowMs: 30_000 });
+    expect(res.nextState.isOverloaded).toBe(true);
+    // 自愈补齐为 nowMs - 15000 = 15000
+    expect(res.nextState.overloadStartedAt).toBe(15_000);
+    // 时长必须 >= 15 秒，绝不能塌缩为 0
+    expect(res.nextState.lastMetrics?.overloadDurationSec).toBe(15);
+  });
+});
+
+describe('sanitizeDeviceThresholds & deviceMonitorConfigFromUser', () => {
+  it('合法数值正常保留并取整', () => {
+    const res = sanitizeDeviceThresholds({ thresholdPercent: 75.4, minDurationSec: 20.8 });
+    expect(res).toEqual({ thresholdPercent: 75, minDurationSec: 21 });
+  });
+
+  it('越界数值安全钳位到合法边界', () => {
+    const low = sanitizeDeviceThresholds({ thresholdPercent: 0, minDurationSec: 0 });
+    expect(low).toEqual({ thresholdPercent: DEVICE_THRESHOLD_MIN_PERCENT, minDurationSec: DEVICE_DURATION_MIN_SEC });
+
+    const high = sanitizeDeviceThresholds({ thresholdPercent: 120, minDurationSec: 1000 });
+    expect(high).toEqual({ thresholdPercent: DEVICE_THRESHOLD_MAX_PERCENT, minDurationSec: DEVICE_DURATION_MAX_SEC });
+  });
+
+  it('用户填低阈值必须原样保留（曾误设下限 50，填 10 被静默抬到 50）', () => {
+    expect(sanitizeDeviceThresholds({ thresholdPercent: 10, minDurationSec: 5 }).thresholdPercent).toBe(10);
+    expect(sanitizeDeviceThresholds({ thresholdPercent: 1, minDurationSec: 5 }).thresholdPercent).toBe(1);
+    expect(DEVICE_THRESHOLD_MIN_PERCENT).toBeLessThanOrEqual(1);
+  });
+
+  it('低阈值下回差带不塌为负、不永久挂起', () => {
+    // 阈值 1%：max(1, 1−5) = 1 → 回差带宽度 0（失去阻尼但不为负）
+    const cfg = deviceMonitorConfigFromUser(1, 5);
+    expect(cfg.overloadThresholdPercent).toBe(1);
+    expect(cfg.recoveryThresholdPercent).toBeGreaterThanOrEqual(1);
+    // 阈值 10%：回差带 5~10，正常迟滞
+    expect(deviceMonitorConfigFromUser(10, 5).recoveryThresholdPercent).toBe(5);
+  });
+
+  it('非法/非数值安全回退默认配置', () => {
+    const res = sanitizeDeviceThresholds({ thresholdPercent: 'abc', minDurationSec: NaN });
+    expect(res).toEqual({
+      thresholdPercent: DEFAULT_DEVICE_MONITOR_CONFIG.overloadThresholdPercent,
+      minDurationSec: DEFAULT_DEVICE_MONITOR_CONFIG.overloadMinDurationSec,
+    });
+  });
+
+  it('deviceMonitorConfigFromUser 正确派生回差带（-5%）', () => {
+    const cfg = deviceMonitorConfigFromUser(80, 10);
+    expect(cfg.overloadThresholdPercent).toBe(80);
+    expect(cfg.overloadMinDurationSec).toBe(10);
+    expect(cfg.recoveryThresholdPercent).toBe(75);
+    expect(cfg.recoveryMinDurationSec).toBe(DEFAULT_DEVICE_MONITOR_CONFIG.recoveryMinDurationSec);
   });
 });

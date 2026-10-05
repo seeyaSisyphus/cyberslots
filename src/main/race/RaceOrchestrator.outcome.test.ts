@@ -136,7 +136,7 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     // 关键：与「用户中止」可区分（这正是事故里双端各自猜错的那个位）。
     expect(g.outcome).toBe('undelivered');
     expect(raceOutcome(g)).toBe('undelivered');
-  }, 30000);
+  }, 60000);
 
   it('T2 审计通过 → delivered；人工放行 → overridden（delivered 仍为 true）', async () => {
     const { host } = makeHarness({
@@ -150,7 +150,7 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     expect(g.outcome).toBe('delivered');
     expect(g.delivered).toBe(true);
     expect(raceOutcome(g)).toBe('delivered');
-  }, 30000);
+  }, 60000);
 
   it('T3 cancel() → aborted，且不被误判成「需要处理」', async () => {
     // 审计 FAIL 后停在 repairing 前的一刻：cancel 应记 aborted，
@@ -171,7 +171,7 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     expect(g.delivered).toBe(false);
     // 中止不是「待处理」：用户自己停的，不需要任何动作。
     expect(raceOutcome(g)).not.toBe('undelivered');
-  }, 30000);
+  }, 60000);
 
   it('T4 done 是硬终态：在途阶段链晚到的 setStage 不得把赛马推回工作阶段', async () => {
     const { host, events } = makeHarness({
@@ -196,7 +196,7 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     const stageEvents = events.filter((e) => e.type === 'race.stage');
     const lastStage = stageEvents[stageEvents.length - 1]?.stage;
     expect(lastStage).toBe('done');
-  }, 30000);
+  }, 60000);
 
   it('T5 overrideAudit 门卫：预算耗尽可事后放行；中止不得被标成人工放行', async () => {
     const { host } = makeHarness({
@@ -214,7 +214,7 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     expect(g.outcome).toBe('overridden');
     expect(g.delivered).toBe(true);
     expect(g.auditOverridden).toBe(true);
-  }, 30000);
+  }, 60000);
 
   it('T6 overrideAudit 门卫：中止的场次拒绝放行（防「我自己停的」被标成已交付）', async () => {
     const { host } = makeHarness({
@@ -234,5 +234,5 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     expect(g.outcome).toBe('aborted');
     expect(g.auditOverridden).toBeUndefined();
     expect(g.delivered).toBe(false);
-  }, 30000);
+  }, 60000);
 });

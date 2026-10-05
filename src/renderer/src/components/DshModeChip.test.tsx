@@ -103,7 +103,10 @@ describe('DshModeChip 会话模式显示', () => {
 
     const text = await mount(baseMeta({ agentPreset: 'minimal' }));
     expect(loadDshCatalog).toHaveBeenCalledTimes(1);
-    // 清单未到时先显示 id，不空白
-    expect(text).toContain('minimal');
+    // **契约更新（2026-10-03）**：此前这里断言「清单未到时显示裸 id」—— 但内置四档的
+    // 名字是我们自己的字典（`@shared/dshPresets`），不依赖 roster，故清单缺席也能直接
+    // 显示「极简模式」。回落裸 id 现在只发生在**未知 id**（见上一条用例）。
+    expect(text).toContain('极简模式');
+    expect(text).not.toContain('minimal');
   });
 });

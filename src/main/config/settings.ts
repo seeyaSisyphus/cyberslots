@@ -14,6 +14,7 @@ import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
+import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
@@ -255,7 +256,11 @@ export function sanitizeKimiSubagentModel(raw: unknown): AppSettings['kimiSubage
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   const model = typeof r.model === 'string' ? r.model.trim() : '';
-  if (!model || !(model === 'inherit' || /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model))) return undefined;
+  // 准入语法**单一真源**在 @shared/subagentCapabilities：kimi 的值是用户自定义**别名**
+  // （config.toml 的 `[models.<alias>]` 键，实测含空格/斜杠：`GLM 5.3`、`wb/deepseek-flash`），
+  // 与逐角色引擎的模型 id 语法是两套。这里曾手写第二份正则（只收 `[A-Za-z0-9._:-]`）——
+  // 手机端下拉原样铺出目录别名、这里判非法 → RPC 回 -32602 →「设置保存失败」（2026-10-04）。
+  if (!model || !isValidSubagentModel('kimi', model)) return undefined;
   return { model, force: r.force === true };
 }
 
@@ -676,6 +681,10 @@ const DEFAULTS: AppSettings = {
     maxRepoBytes: 2 * 1024 ** 3,
     allowDriveRoot: false,
   },
+  deviceMonitor: {
+    thresholdPercent: DEFAULT_DEVICE_MONITOR_CONFIG.overloadThresholdPercent,
+    minDurationSec: DEFAULT_DEVICE_MONITOR_CONFIG.overloadMinDurationSec,
+  },
   mcpServers: [],
   skills: [],
   userPricing: [],
@@ -950,6 +959,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     browser: sanitizeBrowserSettings(s.browser),
     fsGuard: sanitizeFsGuardRules(s.fsGuard),
     shadowGit: sanitizeShadowGitSettings(s.shadowGit),
+    deviceMonitor: sanitizeDeviceThresholds(
+      (s.deviceMonitor && typeof s.deviceMonitor === 'object' ? s.deviceMonitor : {}) as Record<string, unknown>,
+    ),
     mcpServers: sanitizeMcpServers(s.mcpServers),
     skills: sanitizeSkills(s.skills),
     userPricing: sanitizeUserPricing(s.userPricing),
@@ -1171,6 +1183,12 @@ export class SettingsStore {
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
     if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit });
+    // 硬件告警阈值：与 migrate 共用同一消毒（set 通道同样可能收到越界/非法值）；
+    // 非法输入保留用户原值（传 current 作 fallback），不静默重置为默认。
+    if (patch.deviceMonitor !== undefined) {
+      const cur = this.get().deviceMonitor;
+      clean.deviceMonitor = sanitizeDeviceThresholds({ ...cur, ...patch.deviceMonitor }, cur);
+    }
     // 写入路径必须传 current：用户清空某字段（如全选删除 projectId 准备重输）时
     // patch 带空字段，无兜底会把整套 Vertex 凭据连同私钥静默删掉。
     if (patch.stt !== undefined) clean.stt = sanitizeSTTSettings(

@@ -10,16 +10,20 @@
  *  ③ 短文本与超长文本展开后均保持同口径 22px 边距。
  */
 import { act } from 'react';
-import { createRoot } from 'react-dom/client';
-import { describe, expect, it } from 'vitest';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { SubagentTranscriptBody } from './SubagentTranscript';
 import type { SubagentTranscriptEntry } from '@shared/types';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 async function renderBody(entries: SubagentTranscriptEntry[], closed = false): Promise<HTMLElement> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<SubagentTranscriptBody entries={entries} closed={closed} />);
   });
@@ -27,6 +31,11 @@ async function renderBody(entries: SubagentTranscriptEntry[], closed = false): P
 }
 
 describe('桌面端子代理过程流正文左侧对齐', () => {
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    document.body.innerHTML = '';
+  });
+
   it('过程流正文（MarkdownBody）挂载 pl-[22px]，与工具调用文本起始列对齐', async () => {
     const entries: SubagentTranscriptEntry[] = [
       { seq: 1, kind: 'text', text: 'extraction rule ( qoder. removal) to reconstruct each damaged site.', ts: 1 },

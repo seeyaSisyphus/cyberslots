@@ -403,7 +403,7 @@ export function FolderBrowserModal({
                               }`}
                             />
                             <div className="w-full">
-                              <div className="line-clamp-2 break-all text-[12px] font-medium leading-tight text-ink">
+                              <div className="line-clamp-2 break-all text-[12px] font-medium leading-normal pb-0.5 text-ink">
                                 {d.name}
                               </div>
                               {d.mtime && (

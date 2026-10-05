@@ -11,8 +11,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 
-import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelection } from '@shared/types';
-import { isAnnotationSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionLineCount, selectionRangeLabel } from '../selections';
+import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from '@shared/types';
+import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionLineCount, selectionRangeLabel } from '../selections';
 import { useT } from '../i18n';
 import { Tip } from './Tip';
 
@@ -25,6 +25,9 @@ interface Props {
 export default function SelectionChip({ sel, onRemove }: Props): JSX.Element {
   if (isAnnotationSelection(sel)) {
     return <AnnotationChip sel={sel} onRemove={onRemove} />;
+  }
+  if (isRaceArtifactSelection(sel)) {
+    return <RaceArtifactChip sel={sel} onRemove={onRemove} />;
   }
   return <CodeOrTerminalChip sel={sel} onRemove={onRemove} />;
 }
@@ -58,6 +61,40 @@ function AnnotationChip({
           </button>
         )}
       </span>
+      </Tip>
+    </span>
+  );
+}
+function RaceArtifactChip({
+  sel,
+  onRemove,
+}: {
+  sel: RaceArtifactSelection;
+  onRemove?: () => void;
+}): JSX.Element {
+  return (
+    <span className="relative">
+      <Tip content={`${sel.title}${sel.roleLabel ? ` (${sel.roleLabel})` : ''}`}>
+        <span
+          className="inline-flex max-w-64 cursor-default items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1.5 text-[11.5px] leading-none"
+        >
+          <span className="shrink-0 text-[11px] leading-none select-none">🏇</span>
+          <span className="min-w-0 truncate font-medium leading-[1.2] text-ink">{sel.title}</span>
+          {sel.roleLabel && (
+            <span className="shrink-0 text-[10px] text-ink-faint">({sel.roleLabel})</span>
+          )}
+          {onRemove && (
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemove();
+              }}
+              className="shrink-0 rounded-md text-ink-faint transition hover:text-ink"
+            >
+              <X size={11} />
+            </button>
+          )}
+        </span>
       </Tip>
     </span>
   );

@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RaceRoleConfig } from './race';
-import { raceAwaitingDecision, raceOutcome, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode } from './race';
+import { isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode, stageAccumulatedMs } from './race';
 
 function cfg(engine: RaceRoleConfig['engine'], extra?: Partial<RaceRoleConfig>): RaceRoleConfig {
   return { engine, modelId: 'm', ...extra };
@@ -140,5 +140,88 @@ describe('raceOutcome（终局性质唯一真源）', () => {
     expect(raceTerminalNeedsAttention({ ...base, outcome: 'overridden' })).toBe(false);
     // 进行中永不「待处理」（它有自己的运行中表达）。
     expect(raceTerminalNeedsAttention({ stage: 'auditing' })).toBe(false);
+  });
+});
+
+/**
+ * 「一键继续」可直达判定 —— 2026-09-29 用户报障回归。
+ *
+ * 事故：对话页输入框上方的赛马横条（桌面 `RaceStatusPill` / 手机
+ * `MobileRaceStatusPill`）在被打断时右侧显示实心「继续」按钮，但点击只
+ * `openRace()` 进赛马页 —— 用户以为点了继续，实际什么都没继续，还得在赛马页
+ * 再点一次。根因是四个短按钮（去决策/去定稿/继续/放行）共用同一个「开页面」
+ * 处理器，其中只有「继续」是无需额外输入即可直达执行的动作。
+ *
+ * 本组锁住判据本身；两端各自的按钮接线由各自的渲染测试锁（契约 250 的教训：
+ * 谓词必须单一真源，两端各写一份必然分裂）。
+ */
+describe('raceResumeDirectly（一键继续可直达）', () => {
+  it('被打断且停在可重跑的工作阶段 → true', () => {
+    for (const stage of ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const) {
+      expect(raceResumeDirectly({ stage, interrupted: true })).toBe(true);
+    }
+  });
+
+  it('未被打断 → false（正常跑的场次不该出现「继续」）', () => {
+    expect(raceResumeDirectly({ stage: 'planning' })).toBe(false);
+    expect(raceResumeDirectly({ stage: 'building', interrupted: false })).toBe(false);
+  });
+
+  it('终态/配置态 → false', () => {
+    expect(raceResumeDirectly({ stage: 'done', interrupted: true })).toBe(false);
+    expect(raceResumeDirectly({ stage: 'config', interrupted: true })).toBe(false);
+  });
+
+  it('「预算耗尽未交付」→ false（它有自己的「放行」动作，不抢档）', () => {
+    expect(
+      raceResumeDirectly({
+        stage: 'done',
+        interrupted: true,
+        delivered: false,
+        audit: { passed: false },
+        repairRound: 3,
+        maxRepairRounds: 3,
+      }),
+    ).toBe(false);
+  });
+
+  it('**刻意不看 error**：重启恢复只置 interrupted、不清残留 error', () => {
+    // RaceManager.loadPersisted 的恢复分支就是 `{ ...g, interrupted: !waitingUser }`
+    // —— 不带 error 清理。若此处读 error，同一场赛马桌面端（errors 映射为空）
+    // 与手机端（race.error 仍在）会得出相反结论，正是契约 250 记的那种分裂。
+    expect(raceResumeDirectly({ stage: 'planning', interrupted: true, error: '重启前的旧错' })).toBe(true);
+  });
+});
+
+/**
+ * 阶段累积 AI 时间的取数真源 —— 2026-09-30 用户第③问（「中断后继续的赛马，
+ * rail 里的时间就是继续后的时间，合理吗」）的底层纯函数。
+ *
+ * 口径 = 该阶段内各 AI 运行窗的并集（窗口关闭时逐笔累加），**不含**人工等待/
+ * 中断停机。两端 rail 与审计卡都吃它，故必须直测（此前只被两端渲染测试间接
+ * 覆盖，且都只测有值路径）。
+ */
+describe('stageAccumulatedMs（阶段累积 AI 时间）', () => {
+  it('取该阶段已结算的 durationMs', () => {
+    expect(stageAccumulatedMs({ building: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } }, 'building')).toBe(90_000);
+  });
+
+  it('config / done 不计时 → 0（它们不是工作阶段）', () => {
+    const stats = { config: { durationMs: 5_000, inputTokens: 0, outputTokens: 0 } } as never;
+    expect(stageAccumulatedMs(stats, 'config')).toBe(0);
+    expect(stageAccumulatedMs({ done: { durationMs: 5_000, inputTokens: 0, outputTokens: 0 } } as never, 'done')).toBe(0);
+  });
+
+  it('stats 缺省 / 该阶段无记录 → 0（不产生 NaN）', () => {
+    expect(stageAccumulatedMs(undefined, 'building')).toBe(0);
+    expect(stageAccumulatedMs({}, 'auditing')).toBe(0);
+  });
+
+  it('isWorkStage 与 stats 键集合同源', () => {
+    for (const st of ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const) {
+      expect(isWorkStage(st)).toBe(true);
+    }
+    expect(isWorkStage('config')).toBe(false);
+    expect(isWorkStage('done')).toBe(false);
   });
 });

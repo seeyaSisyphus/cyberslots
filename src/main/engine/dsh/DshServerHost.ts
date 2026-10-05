@@ -50,8 +50,11 @@ import {
   normalizeEventsItem,
   normalizeFollowItem,
   parseStreamMessage,
+  subagentFollowOpenPayload,
+  subagentFollowStreamId,
   type DshConnection,
   type DshNormalizedEvent,
+  type DshSubagentAddressMode,
 } from './protocol';
 import {
   assertDshProtocolVersion,
@@ -79,6 +82,20 @@ export interface DshServerInfo {
 /** 会话事件监听器（入参已按 sessionId 归属过滤；eventsReset/streamError 可广播）。 */
 export type DshMuxListener = (event: DshNormalizedEvent) => void;
 
+/**
+ * 一路 follow 的目标：普通会话，或**子代理子会话**（官方 openChild 同款通道 ——
+ * 子会话的投影基线 + durable 事件 + assistant 实时帧全在其上，见
+ * `subagentFollowOpenPayload`）。同一代 WS 上多路复用（streamId 分域）。
+ */
+type DshFollowTarget =
+  | { kind: 'session'; sessionId: string }
+  | { kind: 'subagent'; parentSessionId: string; childId: string; mode: DshSubagentAddressMode };
+
+/** 台账键：会话 = sessionId 原文（保持既有语义），子代理分域前缀防碰撞。 */
+const followKey = (t: DshFollowTarget): string => (t.kind === 'session' ? t.sessionId : `sub:${t.childId}`);
+/** 事件标签（`normalizeFollowItem` 的 sessionId 位）：子流用 childId，如实归属。 */
+const followLabel = (t: DshFollowTarget): string => (t.kind === 'session' ? t.sessionId : t.childId);
+
 export class DshServerHost {
   private child: ChildProcess | undefined;
   private info: DshServerInfo | undefined;
@@ -98,10 +115,10 @@ export class DshServerHost {
   private wsGen = -1;
   private wsBackoff = WS_RECONNECT_MIN_MS;
   private wsRetry: NodeJS.Timeout | undefined;
-  /** sessionId → 监听器集合（follow 订阅的权威台账）。 */
-  private readonly sessionListeners = new Map<string, Set<DshMuxListener>>();
-  /** 本代 WS 上已开 follow 流的 streamId → sessionId。 */
-  private readonly followStreams = new Map<string, string>();
+  /** follow 订阅的权威台账：followKey → 目标 + 监听器集合（会话与子代理两条域共用）。 */
+  private readonly followListeners = new Map<string, { target: DshFollowTarget; listeners: Set<DshMuxListener> }>();
+  /** 本代 WS 上已开 follow 流的 streamId → 目标。 */
+  private readonly followStreams = new Map<string, DshFollowTarget>();
   /** 未决瀑布 eventId → sessionId（cancel 帧无归属字段，靠它回填）。 */
   private readonly waterfallSessions = new Map<string, string>();
   /** 本代 $events 的 clientId（ready 帧到达后才有；应答瀑布必带）。 */
@@ -279,24 +296,47 @@ export class DshServerHost {
    * 瀑布、follow 以快照续传）。返回退订函数。
    */
   subscribeSession(sessionId: string, listener: DshMuxListener): () => void {
-    let set = this.sessionListeners.get(sessionId);
-    if (!set) this.sessionListeners.set(sessionId, (set = new Set()));
-    set.add(listener);
+    return this.subscribeTarget({ kind: 'session', sessionId }, listener);
+  }
+
+  /**
+   * 订阅一个**子代理子会话**（官方 openChild 同款通道）：打开快照即携子会话投影
+   * （modelSelection 权威路由 / tokenUsage / turnOutline），随后实时续传 durable
+   * 事件与 assistant 增量帧 —— 子代理**运行中**的模型/过程/用量全来自这里。
+   *
+   * 与 `subscribeSession` 同一条 WS、同一套生命周期（惰性开、断线重连重开、
+   * 无订阅者时关 WS 收尾）。服务端会校验 child 是本 parent 的 `origin:'subagent'`
+   * 子会话；拒绝以流错误（`streamError`）下发，调用方据此收掉该子流。
+   */
+  subscribeSubagent(
+    parentSessionId: string,
+    childId: string,
+    mode: DshSubagentAddressMode,
+    listener: DshMuxListener,
+  ): () => void {
+    return this.subscribeTarget({ kind: 'subagent', parentSessionId, childId, mode }, listener);
+  }
+
+  private subscribeTarget(target: DshFollowTarget, listener: DshMuxListener): () => void {
+    const key = followKey(target);
+    let reg = this.followListeners.get(key);
+    if (!reg) this.followListeners.set(key, (reg = { target, listeners: new Set() }));
+    reg.listeners.add(listener);
     this.openWs();
-    // WS 已在开：直接补开本会话的 follow 流（onOpen 重开路径只覆盖既有台账）。
+    // WS 已在开：直接补开本目标的 follow 流（onOpen 重开路径只覆盖既有台账）。
     if (this.ws && this.wsGen === this.generation && this.ws.readyState === WebSocket.OPEN) {
-      this.openFollow(sessionId);
+      this.openFollow(target);
     }
     return () => {
-      const s = this.sessionListeners.get(sessionId);
-      if (!s) return;
-      s.delete(listener);
-      if (s.size === 0) {
-        this.sessionListeners.delete(sessionId);
-        this.closeFollow(sessionId);
+      const r = this.followListeners.get(key);
+      if (!r) return;
+      r.listeners.delete(listener);
+      if (r.listeners.size === 0) {
+        this.followListeners.delete(key);
+        this.closeFollow(target);
       }
-      // 无任何订阅者（会话 + 目录信号）= 无活面：关 WS，下个会话来了重开。
-      if (this.sessionListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
+      // 无任何订阅者（会话/子代理流 + 目录信号）= 无活面：关 WS，下个会话来了重开。
+      if (this.followListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
     };
   }
 
@@ -310,7 +350,7 @@ export class DshServerHost {
     this.openWs();
     return () => {
       this.catalogSignalListeners.delete(fn);
-      if (this.sessionListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
+      if (this.followListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
     };
   }
 
@@ -333,7 +373,7 @@ export class DshServerHost {
 
   private openWs(): void {
     if (!this.info) return;
-    if (this.sessionListeners.size === 0 && this.catalogSignalListeners.size === 0) return;
+    if (this.followListeners.size === 0 && this.catalogSignalListeners.size === 0) return;
     if (this.ws && this.wsGen === this.generation) return;
     if (this.wsRetry) {
       clearTimeout(this.wsRetry);
@@ -350,9 +390,10 @@ export class DshServerHost {
       this.followStreams.clear();
       log.info('dsh.host', 'remote mux connected', { gen, url });
       // 先开 $events（宿主广播 + 瀑布；服务端先重投未决瀑布再发 ready），
-      // 再按台账重开全部 follow。
+      // 再按台账重开全部 follow（会话流与子代理流同一循环 —— 这是「断线后子代理
+      // 过程流不断档」的关键：重开后快照续传 + 调用方的 seq 去重台账接上）。
       ws.send(buildStreamOpen(DSH_EVENTS_STREAM_ID, DSH_EVENTS_ENDPOINT, DSH_EVENTS_OPEN_PAYLOAD));
-      for (const sessionId of this.sessionListeners.keys()) this.openFollow(sessionId);
+      for (const reg of this.followListeners.values()) this.openFollow(reg.target);
     });
     ws.on('message', (data: WebSocket.RawData) => {
       if (typeof data !== 'string' && !Buffer.isBuffer(data)) return; // 协议只发文本帧
@@ -368,24 +409,25 @@ export class DshServerHost {
         const message = msg.type === 'error' ? `${msg.code}: ${msg.message}` : 'stream ended unexpectedly';
         if (msg.streamId === DSH_EVENTS_STREAM_ID) {
           log.warn('dsh.host', '$events stream terminated', { message });
-          for (const set of this.sessionListeners.values()) for (const fn of [...set]) fn({ kind: 'streamError', message });
+          for (const reg of this.followListeners.values()) for (const fn of [...reg.listeners]) fn({ kind: 'streamError', message });
           return;
         }
-        const sessionId = this.followStreams.get(msg.streamId);
+        const target = this.followStreams.get(msg.streamId);
         this.followStreams.delete(msg.streamId);
-        log.warn('dsh.host', 'follow stream terminated', { sessionId, message });
-        this.deliver(sessionId, { kind: 'streamError', sessionId, message });
+        const sessionId = target ? followLabel(target) : undefined;
+        log.warn('dsh.host', 'follow stream terminated', { sessionId, kind: target?.kind, message });
+        this.deliver(target, { kind: 'streamError', sessionId, message });
         return;
       }
       if (msg.streamId === DSH_EVENTS_STREAM_ID) {
         this.handleEventsItem(msg.value);
         return;
       }
-      const sessionId = this.followStreams.get(msg.streamId);
-      if (!sessionId) return; // 迟到帧（已退订）
+      const target = this.followStreams.get(msg.streamId);
+      if (!target) return; // 迟到帧（已退订）
       let event: DshNormalizedEvent | null;
       try {
-        event = normalizeFollowItem(sessionId, msg.value);
+        event = normalizeFollowItem(followLabel(target), msg.value);
       } catch {
         compatAudit.record('dsh', 'parse-error', 'follow:item', text.slice(0, 500));
         return;
@@ -395,7 +437,7 @@ export class DshServerHost {
         compatAudit.record('dsh', 'unknown-event', event.frameType, event.raw);
         return;
       }
-      this.deliver(sessionId, event);
+      this.deliver(target, event);
     });
     ws.on('close', () => {
       if (this.ws !== ws) return;
@@ -405,9 +447,9 @@ export class DshServerHost {
       this.followStreams.clear();
       this.waterfallSessions.clear();
       // 旧 eventId 全废：清未决瀑布卡，重连后服务端以新 eventId 重投。
-      for (const set of this.sessionListeners.values()) for (const fn of [...set]) fn({ kind: 'eventsReset' });
+      for (const reg of this.followListeners.values()) for (const fn of [...reg.listeners]) fn({ kind: 'eventsReset' });
       // 同代内断线：有订阅者才退避重连（server 换代由 ensure/subscribe 路径重开）。
-      if (this.sessionListeners.size + this.catalogSignalListeners.size > 0 && this.info && this.generation === gen) {
+      if (this.followListeners.size + this.catalogSignalListeners.size > 0 && this.info && this.generation === gen) {
         const wait = this.wsBackoff;
         this.wsBackoff = Math.min(this.wsBackoff * 2, WS_RECONNECT_MAX_MS);
         log.warn('dsh.host', 'remote mux closed; reconnecting', { gen, waitMs: wait });
@@ -445,17 +487,20 @@ export class DshServerHost {
     }
   }
 
-  /** 开一条会话 follow 逻辑流（幂等：同 sessionId 已在开则跳过）。 */
-  private openFollow(sessionId: string): void {
+  /** 开一条 follow 逻辑流（会话或子代理子会话；幂等：同目标已在开则跳过）。 */
+  private openFollow(target: DshFollowTarget): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const streamId = followStreamId(sessionId);
+    const streamId = target.kind === 'session' ? followStreamId(target.sessionId) : subagentFollowStreamId(target.childId);
     if (this.followStreams.get(streamId)) return;
-    this.followStreams.set(streamId, sessionId);
-    this.ws.send(buildStreamOpen(streamId, DSH_FOLLOW_ENDPOINT, followOpenPayload(sessionId)));
+    this.followStreams.set(streamId, target);
+    const payload = target.kind === 'session'
+      ? followOpenPayload(target.sessionId)
+      : subagentFollowOpenPayload(target.parentSessionId, target.childId, target.mode);
+    this.ws.send(buildStreamOpen(streamId, DSH_FOLLOW_ENDPOINT, payload));
   }
 
-  private closeFollow(sessionId: string): void {
-    const streamId = followStreamId(sessionId);
+  private closeFollow(target: DshFollowTarget): void {
+    const streamId = target.kind === 'session' ? followStreamId(target.sessionId) : subagentFollowStreamId(target.childId);
     if (!this.followStreams.delete(streamId)) return;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
@@ -488,17 +533,17 @@ export class DshServerHost {
       case 'approvalRequested':
       case 'questionRequested':
         this.waterfallSessions.set(item.eventId, item.sessionId);
-        this.deliver(item.sessionId, item);
+        this.deliver({ kind: 'session', sessionId: item.sessionId }, item);
         return;
       case 'waterfallCancelled': {
         const sessionId = this.waterfallSessions.get(item.eventId);
         this.waterfallSessions.delete(item.eventId);
-        if (sessionId) this.deliver(sessionId, { ...item, sessionId });
+        if (sessionId) this.deliver({ kind: 'session', sessionId }, { ...item, sessionId });
         return;
       }
       case 'agentError':
         log.warn('dsh.host', 'agent error frame', { sessionId: item.sessionId, message: item.message });
-        this.deliver(item.sessionId, item);
+        this.deliver({ kind: 'session', sessionId: item.sessionId }, item);
         return;
       case 'unknown':
         compatAudit.record('dsh', 'unknown-event', item.frameType, item.raw);
@@ -509,11 +554,11 @@ export class DshServerHost {
   }
 
   /** 按 sessionId 投递（无订阅者 = 非本客户端会话/已退订，丢弃）。 */
-  private deliver(sessionId: string | undefined, event: DshNormalizedEvent): void {
-    if (!sessionId) return;
-    const set = this.sessionListeners.get(sessionId);
-    if (!set) return;
-    for (const fn of [...set]) fn(event);
+  private deliver(target: DshFollowTarget | undefined, event: DshNormalizedEvent): void {
+    if (!target) return;
+    const reg = this.followListeners.get(followKey(target));
+    if (!reg) return;
+    for (const fn of [...reg.listeners]) fn(event);
   }
 
   // ------------------------------------------------------------ lifecycle

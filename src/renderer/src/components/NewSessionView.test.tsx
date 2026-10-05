@@ -266,8 +266,11 @@ describe('NewSessionView dsh 宿主不可用的可见性', () => {
     // ① 提示条必须出现，且带上原因
     expect(container.textContent).toContain('dsh 宿主不可用');
     expect(container.textContent).toContain('dsh web 提前退出');
-    // ② 静态兜底胶囊仍在（catch 路径补的 —— 不能因 error 就整段不渲染）
-    expect(container.textContent).toContain('Standard');
+    // ② 静态兜底胶囊仍在（catch 路径补的 —— 不能因 error 就整段不渲染）。
+    //    **契约更新（2026-10-03）**：兜底项不再硬写 `label: 'Standard'`（那会让中文
+    //    界面在兜底路径显示英文，与动态清单的「标准模式」两种叫法），改由
+    //    `@shared/dshPresets` 按 id 解析 —— 故这里断言中文名。
+    expect(container.textContent).toContain('标准模式');
   });
 
   it('宿主正常时不显示提示条（不虚报）', async () => {
@@ -282,5 +285,124 @@ describe('NewSessionView dsh 宿主不可用的可见性', () => {
     });
 
     expect(container.textContent).not.toContain('dsh 宿主不可用');
+  });
+});
+
+describe('NewSessionView dsh 模式选择器居中对齐与非顶起行为', () => {
+  beforeEach(() => {
+    useChatStore.setState({
+      settings: {
+        workspaces: [],
+        engineOrder: ['codex', 'dsh'],
+        language: 'zh',
+      } as unknown as AppSettings,
+      engineAvailability: { codex: true, dsh: true } as Record<EngineId, boolean>,
+      dshCatalog: {
+        models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
+        presets: [
+          // 真实 roster 形态：内置四档**不带** label（dsh 侧 patch.yml 不写 name）。
+          { id: 'standard', isDefault: true },
+          { id: 'ptc' },
+          { id: 'minimal' },
+          { id: 'cordis' },
+        ],
+      },
+    });
+    (window as unknown as { cyberslots: { dshCatalogGet?: unknown } }).cyberslots.dshCatalogGet = vi.fn().mockResolvedValue({
+      models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
+      presets: [
+        // 同上：内置档不带 label（走 @shared/dshPresets 字典）。
+        { id: 'standard', isDefault: true },
+        { id: 'ptc' },
+        { id: 'minimal' },
+        { id: 'cordis' },
+      ],
+    });
+  });
+
+  it('选中 dsh 后模式选择器水平居中对齐 dsh 按钮正下方', async () => {
+    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+    const origOffsetLeft = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetLeft');
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get() {
+        if (this.tagName === 'BUTTON' && this.textContent?.includes('DeepSeek Harness')) return 160;
+        if (this.tagName === 'DIV' && this.className?.includes('transition-[left]')) return 240;
+        if (this.tagName === 'DIV' && this.className?.includes('rounded-full border border-line/70')) return 740;
+        return 100;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetLeft', {
+      configurable: true,
+      get() {
+        if (this.tagName === 'BUTTON' && this.textContent?.includes('DeepSeek Harness')) return 400;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get() {
+        return 34;
+      },
+    });
+
+    try {
+      const { container } = await mount();
+      const dshTab = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes('DeepSeek Harness'),
+      );
+      expect(dshTab).toBeTruthy();
+      await act(async () => {
+        dshTab?.click();
+      });
+
+      // dshCenter = 400 + 160 / 2 = 480
+      // presetLeft = 480 - 240 / 2 = 360
+      const presetBox = container.querySelector('.transition-\\[left\\]') as HTMLDivElement | null;
+      expect(presetBox).toBeTruthy();
+      expect(presetBox?.style.left).toBe('360px');
+    } finally {
+      if (origOffsetWidth) Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
+      if (origOffsetLeft) Object.defineProperty(HTMLElement.prototype, 'offsetLeft', origOffsetLeft);
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+    }
+  });
+
+  it('展开 dsh 模式时以手风琴网格优雅单向向下展开且顶部绝对无位移', async () => {
+    const { container } = await mount();
+    const accordion = container.querySelector('[data-testid="dsh-mode-accordion"]') as HTMLDivElement | null;
+    expect(accordion).toBeTruthy();
+    expect(accordion?.classList.contains('group-collapse')).toBe(true);
+    expect(accordion?.classList.contains('expanded')).toBe(false);
+    expect(accordion?.classList.contains('pointer-events-none')).toBe(true);
+
+    // 外层容器确立稳定的顶部基准（justify-start pt-12），不采用 justify-center 与 top 偏移抖动
+    const viewRoot = container.firstElementChild as HTMLDivElement | null;
+    expect(viewRoot?.className).toContain('justify-start');
+    expect(viewRoot?.className).toContain('pt-12');
+
+    const dshTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('DeepSeek Harness'),
+    );
+    await act(async () => {
+      dshTab?.click();
+    });
+
+    // 展开态挂载 expanded 触发 CSS Grid 0fr ↔ 1fr 平滑手风琴展开，且放开 pointer-events
+    expect(accordion?.classList.contains('expanded')).toBe(true);
+    expect(accordion?.classList.contains('pointer-events-none')).toBe(false);
+
+    const codexTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Codex'),
+    );
+    await act(async () => {
+      codexTab?.click();
+    });
+
+    // 切回其他引擎时平滑收起
+    expect(accordion?.classList.contains('expanded')).toBe(false);
+    expect(accordion?.classList.contains('pointer-events-none')).toBe(true);
   });
 });

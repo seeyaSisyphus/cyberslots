@@ -16,7 +16,7 @@ function makeAdapter(): { adapter: DshAdapter; events: EngineEvent[] } {
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
     // 默认 DshCatalogService 构造会订阅 host.onCatalogSignal —— 给最小实现。
-    { onCatalogSignal: () => () => {} } as never,
+    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
     (e) => events.push(e),
   );
   return { adapter, events };

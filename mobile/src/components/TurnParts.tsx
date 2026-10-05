@@ -11,7 +11,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { agentMessageDetail, toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import { agentMessageDetail, isUserStoppedTurn, toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import { orbitStarPath } from '@shared/starGlyphs';
 import type { RemoteMessage, RemoteMessageBody } from '../rpc/protocol';
 
@@ -20,7 +20,8 @@ type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
-import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
+import { fmtDurationShort, fmtElapsed, fmtInt, fmtTokens } from '@shared/format';
+import { Braces, Circle, CircleAlert, CircleCheck } from 'lucide-react';
 import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
@@ -496,9 +497,160 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
 
 // ------------------------------------------------- 独立工具明细（展开瀑布流）
 
+/** 动态工作流（Claude Code Workflow）工具判定（桌面 isWorkflowTool 同口径）。 */
+function isWorkflowTool(msg: ToolCallMsg): boolean {
+  return msg.toolKind === 'workflow' || (msg.toolName ?? '').toLowerCase() === 'workflow';
+}
+
+/** 动态工作流聚合卡（桌面 WorkflowCard 手机口径）：一次 Workflow 工具调用下的大量子代理
+ *  按 phase 分组展示，不拆成几十张 TaskCard。数据经主进程 toRemoteWorkflowView 投影
+ *  （契约 76：投影不得剥离，否则手机端把工作流降级成一行普通工具明细）。 */
+function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(true);
+  const [agentOpen, setAgentOpen] = useState<Record<string, boolean>>({});
+  const wf = msg.workflow;
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const phases = wf?.phases ?? [];
+  const agentsTotal = wf?.agentsTotal ?? phases.reduce((n, p) => n + p.agents.length, 0);
+  const agentsDone =
+    wf?.agentsDone ??
+    phases.reduce(
+      (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
+      0,
+    );
+  const usage = wf?.usage;
+  const statusText = active
+    ? t('workflowRunning')
+    : msg.status === 'failed'
+      ? t('workflowFailed')
+      : msg.status === 'canceled'
+        ? t('workflowCanceled')
+        : t('workflowDone');
+  // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅**运行态且卡头下方确有
+  // 分行内容**（展开态 或 用量行有值）时才挂；终态与单行紧凑态一律不挂，防误导「仍在运行」。
+  const hasBottomContent =
+    open || (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0));
+  const showSweep = active && hasBottomContent;
+
+  return (
+    <div
+      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
+        active
+          ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
+          : 'border-line bg-bg-panel/60'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className={`flex w-full items-center gap-2.5 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''}`}
+      >
+        <Braces
+          size={13}
+          className={`shrink-0 self-center ${active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}`}
+        />
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{msg.title || t('workflowTask')}</span>
+        <span className="shrink-0 font-mono text-[9.5px] text-ink-faint">
+          {agentsDone}/{agentsTotal} · {t('workflowAgents', { n: agentsTotal })}
+        </span>
+        {active ? (
+          <span className="activity-text shrink-0 text-[11.5px] font-medium" data-text={statusText}>{statusText}</span>
+        ) : (
+          <span className="shrink-0 text-[11.5px] text-ink-faint">{statusText}</span>
+        )}
+        <Ic name={open ? 'chevD' : 'chevR'} size={12} className="shrink-0 self-center text-ink-faint" />
+      </button>
+
+      {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
+        <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[10.5px] text-ink-faint">
+          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtTokens(usage.totalTokens) })}</span>}
+          {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
+          {usage.durationMs > 0 && <span>{fmtDurationShort(usage.durationMs)}</span>}
+        </div>
+      )}
+
+      <Collapsible open={open}>
+        <div className="max-h-80 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+          {phases.length === 0 && <div className="py-1 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>}
+          {phases.map((phase) => (
+            <div key={phase.title} className="mb-2 last:mb-0">
+              <div className="flex items-center gap-2 py-1 text-[11.5px] font-medium text-ink-soft">
+                <Ic name="chevR" size={11} className="shrink-0 text-ink-faint" />
+                <span className="min-w-0 flex-1 truncate">{phase.title}</span>
+                <span className="shrink-0 text-[10.5px] text-ink-faint">
+                  {phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length}/
+                  {phase.agents.length}
+                </span>
+              </div>
+              {phase.agents.map((agent) => (
+                <div key={agent.id} className="ml-3 border-l border-line pl-3">
+                  <button
+                    type="button"
+                    onClick={() => setAgentOpen((s) => ({ ...s, [agent.id]: !s[agent.id] }))}
+                    className="flex w-full items-center gap-2 py-1 text-left text-[11.5px]"
+                  >
+                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
+                      {agent.state === 'running' ? (
+                        <BrandSpinner size={11} />
+                      ) : agent.state === 'done' ? (
+                        <CircleCheck size={11} className="text-ink-faint" />
+                      ) : agent.state === 'failed' ? (
+                        <CircleAlert size={11} className="text-err" />
+                      ) : (
+                        <Circle size={9} className="text-ink-faint" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-ink">{agent.label}</span>
+                    {agent.model && (
+                      <span className="shrink-0 max-w-[100px] truncate font-mono text-[9.5px] text-ink-faint">{agent.model}</span>
+                    )}
+                    {agent.tokens != null && (
+                      <span className="shrink-0 font-mono text-[9.5px] text-ink-faint">{fmtTokens(agent.tokens)}</span>
+                    )}
+                    {agent.durationMs != null && (
+                      <span className="shrink-0 font-mono text-[9.5px] text-ink-faint">{fmtDurationShort(agent.durationMs)}</span>
+                    )}
+                    {agent.error && (
+                      <span className="shrink-0 max-w-[120px] truncate text-[9.5px] text-err">{agent.error}</span>
+                    )}
+                    {(agent.promptPreview || agent.resultPreview) && (
+                      <Ic name={agentOpen[agent.id] ? 'chevD' : 'chevR'} size={10} className="shrink-0 self-center text-ink-faint" />
+                    )}
+                  </button>
+                  {agentOpen[agent.id] && (agent.promptPreview || agent.resultPreview) && (
+                    <div className="mb-1 ml-2 space-y-1">
+                      {agent.promptPreview && (
+                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10px] leading-4 text-ink-faint">
+                          {t('workflowShowPrompt')}: {agent.promptPreview}
+                        </pre>
+                      )}
+                      {agent.resultPreview && (
+                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10px] leading-4 text-ink-faint">
+                          {t('workflowShowResult')}: {agent.resultPreview}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+          {wf?.summary && (
+            <pre className="mt-1 whitespace-pre-wrap border-t border-line pt-2 font-mono text-[11px] leading-5 text-ink-soft">
+              {wf.summary}
+            </pre>
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
 /** 独立工具分派（桌面 ToolCallItem 手机口径）：task → TaskCard（子代理高科技卡片）；
  *  execute → ShellCard（命令卡带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
 export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
   if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
     return <CompactionCard title={msg.title} status={msg.status} />;
   }
@@ -629,6 +781,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     }
     setSheet(true);
   };
+  // 底部流光（card-sweep）：仅在卡片分行（下方有在途执行行 progressLine，或已展开详情）时
+  // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
+  const hasBottomContent = !!progressLine || (open && hasDetail);
+  const showSweep = active && hasBottomContent;
 
   return (
     <div
@@ -639,8 +795,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       }`}
     >
       {/* 头部行：整行按钮（点击展开/收起卡片）+ 右侧放大按钮并列（点击直接进入全屏大抽屉）。
-          card-sweep 底缘流动金线必须挂在满宽父容器上，保证光效完整流动至最右侧（含放大按钮下方）。 */}
-      <div className={`flex items-stretch ${active ? 'card-sweep' : ''}`}>
+          card-sweep 底缘流动金线仅在分行时挂在满宽父容器上，保证光效完整流动至最右侧（含放大按钮下方）。 */}
+      <div className={`flex items-stretch ${showSweep ? 'card-sweep' : ''}`}>
       <button
         type="button"
         onClick={() => hasDetail && openWithBody()}
@@ -751,7 +907,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 <span
                   data-badge="subagent-bg"
                   data-badge-kind={execBadge}
-                  className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 transition-colors ${
+                  className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 pt-px pb-[3px] font-sans transition-colors ${
                     execBadge === 'bg-running'
                       ? 'bg-accent/10 text-accent ring-1 ring-inset ring-accent/25'
                       : 'bg-bg-hover text-ink-soft'
@@ -1033,6 +1189,8 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
  *  有输出点击展开 `<pre>`（进行中自动贴底）。进行中卡缘 accent 35% +
  *  card-sweep 底缘扫描线。 */
 function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const t = useT();
+  const { isCopied, copy } = useCopyFeedback();
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   // 大正文未随帧时（detailDeferred / commandDeferred）先按「有内容」渲染 chevron，
@@ -1121,27 +1279,88 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       </button>
       <Collapsible open={open && expandable}>
         {cmd && (
-          <div className="border-t px-3 py-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+          <div className="border-t px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
-            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-              Command
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+                Command
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copy(cmd, 'cmd');
+                }}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                style={{ color: isCopied('cmd') ? 'var(--ok)' : 'var(--ink-faint)' }}
+                aria-label={t('copyCode')}
+              >
+                <Ic name={isCopied('cmd') ? 'check' : 'copy'} size={11} />
+                <span style={{ color: isCopied('cmd') ? 'var(--ok)' : undefined }}>
+                  {isCopied('cmd') ? t('copiedShort') : t('copyCode')}
+                </span>
+              </button>
             </div>
-            <pre
-              className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
-              style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+            <div
+              className="rounded border px-2.5 py-2"
+              style={{ borderColor: 'color-mix(in srgb, var(--line) 50%, transparent)', background: 'var(--bg)' }}
             >
-              {cmd}
-            </pre>
+              <pre
+                className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
+                style={{ color: 'var(--ink)', overflowWrap: 'anywhere' }}
+              >
+                {cmd}
+              </pre>
+            </div>
           </div>
         )}
         {out && (
-          <pre
-            ref={outRef}
-            className={`max-h-64 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-[11.5px] leading-5 ${cmd ? '' : 'border-t'}`}
-            style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
-          >
-            {out}
-          </pre>
+          <div className="border-t px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            <div className="mb-1.5 flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+                  Output
+                </span>
+                {exit != null && exit !== 0 ? (
+                  <span
+                    className="rounded px-1 py-0.5 font-mono text-[9.5px] font-medium leading-none"
+                    style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}
+                  >
+                    Exit {exit}
+                  </span>
+                ) : msg.status === 'failed' ? (
+                  <span
+                    className="rounded px-1 py-0.5 text-[9.5px] font-medium leading-none"
+                    style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}
+                  >
+                    Failed
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copy(out, 'out');
+                }}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                style={{ color: isCopied('out') ? 'var(--ok)' : 'var(--ink-faint)' }}
+                aria-label={t('copyCode')}
+              >
+                <Ic name={isCopied('out') ? 'check' : 'copy'} size={11} />
+                <span style={{ color: isCopied('out') ? 'var(--ok)' : undefined }}>
+                  {isCopied('out') ? t('copiedShort') : t('copyCode')}
+                </span>
+              </button>
+            </div>
+            <pre
+              ref={outRef}
+              className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
+              style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+            >
+              {out}
+            </pre>
+          </div>
         )}
       </Collapsible>
     </div>
@@ -1825,7 +2044,7 @@ export function TurnStats({
   const input = normalizeInputTokens(u?.inputTokens, cached);
 
   const metaParts: string[] = [];
-  if (msg.stopReason === 'cancelled') metaParts.push('已停止');
+  if (isUserStoppedTurn(msg.stopReason)) metaParts.push('已停止');
   if (msg.durationMs) metaParts.push(fmtDurationShort(msg.durationMs));
 
   const tokenParts: string[] = [];

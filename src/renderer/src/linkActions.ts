@@ -5,7 +5,7 @@
  * - 普通点击：本地文件 → 右侧文件预览；网页 → 按 browser.urlOpenPreference。
  * - Alt+点击：本地工作区文件 → 右侧内置浏览器；网页 → 内置浏览器。
  * - Ctrl/Meta+点击：显式系统默认浏览器目标 openIn('browser')，不再依赖 shell.openPath。
- * 所有失败都经 announceSystem 回传一句话原因，不再静默 return。
+ * 所有失败都经 showToast 弹出轻量瞬态提示，严禁调用 announceSystem 写入会话历史落盘，也不再静默 return。
  *
  * 浏览器入口闸门（本地文件链接）：只有浏览器真能渲染成文档/资源的类型（网页 / SVG /
  * XML / PDF / 图片，见 @shared/localLinks）才保留上面两条浏览器语义 —— md / txt /
@@ -22,9 +22,9 @@ import {
   type LocalLinkTarget,
 } from '@shared/localLinks';
 import { translate, type MsgKey, type TParams } from './i18n';
-import { chooseAction, notifyAction } from './store/confirmStore';
-import { announceSystem, resolveSessionFile, useChatStore, type SessionFileResolution } from './store/chatStore';
-
+import { chooseAction } from './store/confirmStore';
+import { showToast } from './store/toastStore';
+import { resolveSessionFile, useChatStore, type SessionFileResolution } from './store/chatStore';
 export interface LinkModifiers {
   altKey: boolean;
   ctrlKey: boolean;
@@ -35,15 +35,11 @@ export interface LinkModifiers {
 function errorDetail(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
-function report(sessionId: string | undefined, key: MsgKey, params?: TParams): void {
+function report(_sessionId: string | undefined, key: MsgKey, params?: TParams): void {
   const text = translate(key, params);
-  if (sessionId) {
-    announceSystem(sessionId, text);
-    return;
-  }
   if (typeof console !== 'undefined') console.warn('[file-link]', text);
-  // 无会话可挂系统公告时，用应用内通知框替代 window.alert（系统白底方框，主题割裂）。
-  notifyAction({ message: text });
+  // 瞬态 UI 交互反馈：通过全局轻量 Toast / Message 呈现，严禁写入会话历史消息流持久化落盘。
+  showToast({ message: text, kind: 'warn' });
 }
 export function reportFileResolutionFailure(sessionId: string | undefined, result: SessionFileResolution): void {
   if (result.ok) return;

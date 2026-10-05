@@ -65,10 +65,12 @@ import type {
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandTitle, stripEchoedCommand } from '@shared/shellCommand';
+import { endsWithToolCallEcho } from '@shared/mdFence';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import {
   SettledTools,
   buildToolCard,
+  syntheticCardId,
   buildToolContent,
   filterLocations,
   isVirtualPath,
@@ -134,6 +136,11 @@ const GENERATION_FAILED_RE = /Generation failed with finish reason:\s*(MALFORMED
 const COMPACT_RESULT_RE = /Compaction complete\.\s*Tokens:\s*([\d,]+)\s*(?:->|→)\s*([\d,]+)/;
 /** 错误签名检测的文本缓冲封顶（正常错误回执远小于此；防超大回复白占内存）。 */
 const TURN_TEXT_BUFFER_CAP = 8 * 1024;
+/** 尾沿检测缓冲封顶：工具调用回执 dump 可达 3KB+（2026-09-30 实测 2941 字符/19 行）
+ *  且可跨多个 text 帧投递 —— 8KB 头截断缓冲收不到尾部 dump，故错误签名检测之外
+ *  再留一条**保留尾部**的 64KB 窗口专供 `endsWithToolCallEcho` 判尾
+ *  （误伤代价仅一次「继续」自动重试，见该函数注释的方向性取舍）。 */
+const TURN_TEXT_TAIL_CAP = 64 * 1024;
 
 /** GUI 语境下不适用/危险的斜杠命令（probe-omp-findings §6）。 */
 const COMMAND_BLACKLIST = new Set([
@@ -302,6 +309,12 @@ export class OmpAdapter implements EngineAdapter {
   private compactTurnActive = false;
   /** 当前回合是否为 /compact 回合（收拢压缩结果统一格式化发射，防生硬原文流出）。 */
   private compactPromptActive = false;
+  /** 压缩卡的合成 id —— **跨适配器代唯一**（见 toolCard.syntheticCardId），按回合键控：
+   *  起跑/完成帧共享同一 id 配对，换回合自动重新取号。
+   *  为什么不能用 `compact-<turnId>`：适配器代每次唤醒重建、局部 turnId 从 1 重计，
+   *  而消息折叠只按 toolCallId 认卡 —— 撞号会把新压缩并进旧卡（2026-10-02 claude 事故同型）。
+   *  **按回合键控而非依赖 prompt() 复位**：直驱路径与异常早退都不会漏换号。 */
+  private compactCardId: { turnId: number; id: string } | undefined;
   private mode: PermissionMode;
   /** plan 独立开关（与 mode 的审批轴正交）：运行时 ACP set_mode 承载，
    *  不进审批桶；respawn 后由 start 尾部按此重新施加。 */
@@ -339,6 +352,9 @@ export class OmpAdapter implements EngineAdapter {
   /** 回合内主文本流缓冲（== text.delta 原文拼接，截顶防超大回复占内存）——
    *  回合结束时做上游错误签名检测用（见 UPSTREAM_SESSION_CONFLICT_RE）。 */
   private turnTextBuffer = '';
+  /** 回合文本尾沿缓冲（保留尾部 TURN_TEXT_TAIL_CAP 字符）——`endsWithToolCallEcho`
+   *  的判尾数据源；dump 可达 3KB+ 且可跨帧投递，头截断缓冲接不住（见该常量注释）。 */
+  private turnTextTail = '';
   /** 本回合去重工具调用 id 集：omp ACP 面无逐 API 调用信号，请求次数按
    *  1 + 去重工具调用数估算（子代理内部循环漏计与同响应多工具调用超计
    *  大体抵消，幅度级准确）；仅 prompt 主回合收账（background/error 回合
@@ -777,6 +793,7 @@ export class OmpAdapter implements EngineAdapter {
     // → 死循环。标 background 复用「自发回合不再触压缩」的现有防护。
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
     this.compactPromptActive = compactTurn;
+    // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor），此处不预取。
     const turnId = ++this.turnId;
     this.turnUsage.reset();
     this.turnToolCallIds.clear();
@@ -787,12 +804,13 @@ export class OmpAdapter implements EngineAdapter {
     this.turnWatchdog.arm();
     this.turnOutputChars = 0;
     this.turnTextBuffer = '';
+    this.turnTextTail = '';
     this.emit({ type: 'turn.started', turnId });
     if (compactTurn) {
       const compactOpen = buildToolCard(
         {
           turnId,
-          toolCallId: 'compact-' + String(turnId),
+          toolCallId: this.compactCardIdFor(),
           title: L('正在压缩上下文…', 'Compacting context…'),
           toolKind: 'compact',
           status: 'in_progress',
@@ -858,7 +876,7 @@ export class OmpAdapter implements EngineAdapter {
           const done = buildToolCard(
             {
               turnId,
-              toolCallId: 'compact-' + String(turnId),
+              toolCallId: this.compactCardIdFor(),
               title: L(t.zh, t.en),
               toolKind: 'compact',
               status: 'completed',
@@ -870,7 +888,7 @@ export class OmpAdapter implements EngineAdapter {
           const done = buildToolCard(
             {
               turnId,
-              toolCallId: 'compact-' + String(turnId),
+              toolCallId: this.compactCardIdFor(),
               title: this.turnTextBuffer.trim(),
               toolKind: 'compact',
               status: 'completed',
@@ -956,25 +974,37 @@ export class OmpAdapter implements EngineAdapter {
         });
         return;
       }
-      // 上游生成失败假正常检测（GENERATION_FAILED_RE）：omp 把模型畸形工具调用
-      // 当普通文本流回、按 end_turn 收尾，客户端眼里回合「成功」→ 无错误态、
-      // 不重试、无人值守循环静默停摆。改判 error 回合，自动重试链（继续）接管；
-      // 引擎侧上下文完好，不发 contextLost。
-      const failedReason = this.detectGenerationFailure();
+      // 上游生成失败假正常检测（GENERATION_FAILED_RE + endsWithToolCallEcho 双判据）：
+      // omp 把模型畸形工具调用当普通文本流回、按 end_turn 收尾，客户端眼里回合
+      //「成功」→ 无错误态、不重试、无人值守循环静默停摆。改判 error 回合，自动重试链
+      // （继续）接管；引擎侧上下文完好，不发 contextLost。
+      const failedReason = this.detectGenerationFailure(String(res.stopReason));
       if (failedReason) {
         log.warn('engine.omp', 'generation-failure signature detected in turn text', {
           turnId,
           reason: failedReason,
           elapsedMs: Date.now() - started,
         });
+        const echoShape = failedReason === 'TOOL_CALL_ECHO';
         this.emit({
           type: 'error',
           turnId,
           source: 'provider',
-          message: L(
-            `模型生成了畸形的工具调用（${failedReason}），本回合未完成；将自动重试续跑。`,
-            `The model produced a malformed tool call (${failedReason}); the turn did not complete and will be retried automatically.`,
-          ),
+          // 语言无关的分类输入 + 显式瞬时声明（日志与用例锚点）：本形态文案不含
+          // malformed function call 那类可被重试正则命中的特征词，仅靠 provider
+          // 兜底分类会随文案/正则漂移 —— 按看门狗同款手法显式声明瞬时，保证
+          // 自动继续重试链判定与文案解耦（turnRetry 分类器优先信 transient，
+          // 见该模块「显式声明必须压过文本表」）。
+          ...(echoShape ? { code: 'tool-call-echo-stall', transient: true } : {}),
+          message: echoShape
+            ? L(
+                '模型把想发起的工具调用序列化成了文本（回合未完成）；将自动重试续跑。',
+                'The model emitted a tool-call echo as plain text (turn did not complete); it will be retried automatically.',
+              )
+            : L(
+                `模型生成了畸形的工具调用（${failedReason}），本回合未完成；将自动重试续跑。`,
+                `The model produced a malformed tool call (${failedReason}); the turn did not complete and will be retried automatically.`,
+              ),
         });
         this.emit({
           type: 'turn.ended',
@@ -1025,6 +1055,7 @@ export class OmpAdapter implements EngineAdapter {
       this.turnWatchdog.disarm();
       this.promptActive = false;
       this.compactPromptActive = false;
+
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
   }
@@ -1042,6 +1073,15 @@ export class OmpAdapter implements EngineAdapter {
    * 空闲或重投窗口耗尽。用户中途停止（cancel）→ 立即放弃重投、由调用方按
    * cancelled 收尾；返回 undefined = 用户已停止。
    */
+  /** 本回合压缩卡 id（起跑/完成同 id 配对；换回合重新取号）。 */
+  private compactCardIdFor(): string {
+    const turnId = this.turnId;
+    if (this.compactCardId?.turnId !== turnId) {
+      this.compactCardId = { turnId, id: syntheticCardId('compact') };
+    }
+    return this.compactCardId.id;
+  }
+
   private async promptWithBusyRetry(
     client: ClientSideConnection,
     blocks: Array<Record<string, unknown>>,
@@ -1077,13 +1117,21 @@ export class OmpAdapter implements EngineAdapter {
     return UPSTREAM_SESSION_CONFLICT_RE.test(text) ? text : undefined;
   }
 
-  /** 上游生成失败假正常识别：回合文本尾部命中 GENERATION_FAILED_RE 即认定。
-   *  omp 的失败原话必定独占收尾（其 agent loop 在该次生成失败后直接放弃本回合），
-   *  尾部锚定让「模型先答了几句再失败」也能命中；正常回答极少以此结尾，误伤
-   *  代价仅为一次「继续」自动重试。命中返回 finish reason，否则 undefined。 */
-  private detectGenerationFailure(): string | undefined {
+  /** 上游生成失败假正常识别：回合文本尾部命中 GENERATION_FAILED_RE，或引擎
+   *  以 `end_turn` 正常收尾且整段文本以「工具调用回执 dump」收尾
+   *  （`endsWithToolCallEcho`，无失败后缀的第二形态 —— 2026-09-30 事故
+   *  5f90ee34…：dump 后直接 end_turn 静默停摆）即认定。omp 的失败原话必定
+   *  独占收尾（其 agent loop 在该次生成失败后直接放弃本回合），尾部锚定让
+   *  「模型先答了几句再失败」也能命中；正常回答极少以此结尾，误伤代价仅为
+   *  一次「继续」自动重试。命中返回 finish reason，否则 undefined。 */
+  private detectGenerationFailure(stopReason: string): string | undefined {
     const m = GENERATION_FAILED_RE.exec(this.turnTextBuffer.trim());
-    return m ? m[1] : undefined;
+    if (m) return m[1];
+    // 尾沿缓冲（非头截断缓冲）：dump 可达 3KB+ 且可跨帧投递，见 TURN_TEXT_TAIL_CAP。
+    // 只认引擎自称正常收尾（end_turn）：用户中止（cancelled）等已是非正常信号，
+    // 在取消路径重复改判会在用户主动停止时误报错误卡（假阳性）。
+    if (stopReason === 'end_turn' && endsWithToolCallEcho(this.turnTextTail)) return 'TOOL_CALL_ECHO';
+    return undefined;
   }
 
   /** 看门狗火灾 = 引擎连续 min 分钟零协议输出。session/cancel 是通知
@@ -1390,6 +1438,7 @@ export class OmpAdapter implements EngineAdapter {
         if (this.turnTextBuffer.length < TURN_TEXT_BUFFER_CAP) {
           this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, TURN_TEXT_BUFFER_CAP);
         }
+        this.turnTextTail = (this.turnTextTail + text).slice(-TURN_TEXT_TAIL_CAP);
         if (this.compactPromptActive) {
           // /compact 回合延迟到收尾统一格式化发射，防生硬原文流出
           return;

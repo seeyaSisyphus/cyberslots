@@ -196,4 +196,47 @@ return (
 - 弹窗迁移：上述 11 处（见落地清单）
 - 测试：`src/renderer/src/components/ColumnOverlay.test.tsx`
 
+## 后续补充：搜索面板「关掉又自己弹出来」三处缺陷收口与开启周期宿主摘除契约（2026-09-25）
+
+用户报障「刚才关闭了搜索框，新建了对话，结果搜索框又自己弹出来了」，并追问能否查日志。排查结论分两层：
+
+- **日志层**：主进程与渲染进程日志中 `sidebarSearchOpen` **零埋点** —— 既无写入来源记录、也无开关事件，「谁把它打开的」在日志里不可归因（当时只能靠读代码推断）。
+- **代码层**：定位出三处独立缺陷，任一处都能单独造成「刚关掉的搜索框自己又弹出来」。
+
+### 三处缺陷与修复
+
+| # | 缺陷 | 根因 | 修复 |
+|---|---|---|---|
+| ① | 全局 `Ctrl+F` 缺 `e.repeat` 守卫（`App.tsx`） | 该快捷键是**取反**语义，长按期间 OS 以 ~30 次/秒重复派发 keydown 并逐次翻转，松手落点取决于重复次数的奇偶 —— 用户观感即「我按了一下关掉，它自己又开了」 | 处理器入口丢弃 `e.repeat` 事件 |
+| ② | 焦点归还落到「开关本弹窗」的按钮（`DialogFrame.tsx`） | 关闭时把焦点归还给打开前的元素；若该元素是侧栏 SESSIONS 行的搜索按钮（语义同为取反），随后任意 Enter/Space 会原生激活它 → 弹窗重开 | 归还前校验 `isConnected`：目标已随导航卸载时**跳过归还**（对脱离文档的节点 `focus()` 是静默 no-op，会把焦点丢给 body） |
+| ③ | 离场动画期间 portal 宿主被摘除导致动画重播（`DialogFrame.tsx` + `ColumnOverlay`） | 浮层 portal 进会话列宿主（`absolute`）；导航切视图时 `ChatView` 卸载 → 宿主置 `null`，浮层改挂 `fixed` 全屏。jsdom 探针实测该切换会**销毁重建整棵子树**（节点非同一实例），CSS 离场动画从 0% 重播 —— 观感正是「又弹了一下」 | 新增 `hostSeenRef` 记录「本次开启周期内宿主是否出现过」；离场期间宿主消失且曾出现过 → 直接收摊，不重挂 |
+
+**开启周期语义（关键）**：`hostSeenRef` 在 `open` 由 false→true 的边沿重新起算（开启瞬间宿主可能尚未挂载），周期内宿主一旦出现即置位；关闭后**刻意不重置** —— 离场那一帧正是靠它区分「宿主被摘除」与「本就无宿主」。该重置逻辑有独立回归锚点：去掉重置会让「宿主摘除式关闭 → 再次开启」的第二轮离场动画被误杀。
+
+**② 的边界（刻意不做）**：侧栏搜索按钮的键盘可达性予以保留 —— 它是「开关本弹窗」的正当语义（键盘用户需要它），未加 `blur` 之类会破坏无障碍的「防重开」硬拦。
+
+### 归因埋点与单一写入者收口
+
+`sidebarSearchOpen` 收敛为**唯一写入者** `chatStore.setSearchPanelOpen(open, cause)`：
+
+- `cause` 取 `'hotkey' | 'sidebar-button' | 'navigate' | 'reveal' | 'dialog'`，**只用于日志归因，不参与任何业务判断**；
+- 同值写入直接 return（幂等）—— 键盘 auto-repeat 高频打进来时既不触发渲染、也不重复记日志；
+- 每次真实翻转记一条 `scope=ui.search` / `search panel toggled`（`{ open, cause }`），下次再出现「自己弹出来」可直接归因到具体入口；
+- 原三处直写（`App.tsx` 快捷键、`Sidebar.tsx` 搜索按钮与侧栏定位、`App.tsx` 弹窗 `onClose`）以及 `closeNavigationOverlays` 内联置位全部改走该出口；侧栏定位路径的 `cause` 为 `'reveal'`。
+
+### 改动文件
+
+- `src/renderer/src/App.tsx`（`e.repeat` 守卫 + 快捷键与弹窗关闭改走单一写入者）
+- `src/renderer/src/components/DialogFrame.tsx`（`isConnected` 守卫 + 开启周期宿主摘除收摊）
+- `src/renderer/src/store/chatStore.ts`（`SearchPanelCause` 类型 + `setSearchPanelOpen` 唯一写入者 + 归因日志）
+- `src/renderer/src/components/Sidebar.tsx`（搜索按钮与侧栏定位改走单一写入者）
+- `src/renderer/src/components/SearchPanelReopen.test.tsx`（新增回归锚点）
+
+### 验证
+
+- 新增 `SearchPanelReopen.test.tsx` 7 例全绿：单一写入者幂等（同值 no-op 不产生日志）、导航出口恒关闭、焦点归还在目标仍挂载时恢复、目标已卸载时**不调用 focus**、宿主摘除式离场不重挂、无宿主场景仍正常播离场动画、宿主摘除关闭后再次开启 `hostSeen` 正确重新起算。
+- 契约 203 可失败性自检（逐条还原实现即红，均已实测）：① 去掉宿主摘除收摊 → 「不重挂」用例报红；② 去掉 `isConnected` 守卫 → 「不调用 focus」用例报红；③ 去掉 `hostSeenRef` 的开启周期重置 → 「再次开启」用例报红。
+- 相关套件 `DialogFrame` / `GlobalSearchDialog` / `ColumnOverlay` / `NewSessionView` / `shortcuts` / `chatStore.newSessionNavigation` 共 45 例全绿；`src/renderer/src/store` 全量 112 例全绿。
+- `npx tsc --noEmit -p tsconfig.web.json` 与 `tsconfig.node.json` 零错误；`hooks-guard` / `check-reuse` / `ui-guard` 三道守卫 OK。
+
 > [← 返回总览](../index.md)

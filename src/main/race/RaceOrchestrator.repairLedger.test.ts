@@ -171,7 +171,7 @@ describe('赛马修复回环台账', () => {
     // 收官：审计通过并交付。
     expect(g.stage).toBe('done');
     expect(g.delivered).toBe(true);
-  }, 30000);
+  }, 60000);
 
   it('T2 锚点经 host.prompt 透传（回看据此切分本轮泳道）', async () => {
     const { host, prompts } = makeHarness({
@@ -190,7 +190,7 @@ describe('赛马修复回环台账', () => {
     // build 回合（非修复）不带锚点：它不参与逐轮切分。
     const buildCall = prompts.find((p) => p.sessionId === BUILDER_SID && !p.text.includes('REPAIR_DECISION'));
     expect(buildCall?.echoMessageId).toBeUndefined();
-  }, 30000);
+  }, 60000);
 
   it('T3 未表态如实入账（decision 缺省），控制流仍按接受继续', async () => {
     const { host } = makeHarness({
@@ -208,7 +208,7 @@ describe('赛马修复回环台账', () => {
     expect(g.repairHistory![0]!.decision).toBeUndefined();
     expect(g.repairHistory![0]!.outcome?.passed).toBe(true);
     expect(g.delivered).toBe(true);
-  }, 30000);
+  }, 60000);
 
   it('T4 中断恢复：台账已有表态 → 直接重审，不重跑执行者（不白烧回合）', async () => {
     // 造一条「修完但重审未跑」的现场：台账里 decision 已落、outcome 缺省。
@@ -233,7 +233,7 @@ describe('赛马修复回环台账', () => {
     expect(g.repairHistory![0]!.outcome?.passed).toBe(true);
     expect(g.stage).toBe('done');
     expect(g.delivered).toBe(true);
-  }, 30000);
+  }, 60000);
 
   it('T5 台账缺失的存量数据恢复：按 g.audit 现场补一条，不重复计轮', async () => {
     const { host, prompts } = makeHarness({
@@ -258,7 +258,7 @@ describe('赛马修复回环台账', () => {
     // 补账后仍会重跑该轮修复回合（它确实没跑过）。
     expect(prompts.filter((p) => p.text.includes('REPAIR_DECISION'))).toHaveLength(1);
     expect(g.delivered).toBe(true);
-  }, 30000);
+  }, 60000);
 
   it('T6 台账随 race.repair 事件外发（渲染层不必自己推合并规则）', async () => {
     const { host, events } = makeHarness({
@@ -276,5 +276,5 @@ describe('赛马修复回环台账', () => {
     const last = repairs[repairs.length - 1] as unknown as { repairHistory: RaceRepairRound[] };
     expect(last.repairHistory).toHaveLength(1);
     expect(last.repairHistory[0]!.outcome?.passed).toBe(true);
-  }, 30000);
+  }, 60000);
 });

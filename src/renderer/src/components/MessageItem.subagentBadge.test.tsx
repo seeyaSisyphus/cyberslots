@@ -6,12 +6,15 @@
  *  ② 未命中 → ◇ + 原文（不伪造角色映射）；
  *  ③ 缺省 / 空白 → 不渲染任何徽标（旧卡零变化，且不出现占位符）。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import MessageItem from './MessageItem';
 import type { UnifiedMessage } from '../../../shared/types';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 function taskMsg(agentType?: string, title = '审计代码', sub?: Record<string, unknown>, extra?: Record<string, unknown>, overrides?: Partial<UnifiedMessage>): UnifiedMessage {
   return {
@@ -33,6 +36,7 @@ async function render(msg: UnifiedMessage): Promise<HTMLElement> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<MessageItem msg={msg} sessionId="test-session" />);
   });
@@ -40,6 +44,11 @@ async function render(msg: UnifiedMessage): Promise<HTMLElement> {
 }
 
 describe('桌面端任务卡类别徽标', () => {
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    document.body.innerHTML = '';
+  });
+
   it('命中内置角色 → 🔍 + 显示名，与模型徽标并存', async () => {
     const host = await render(taskMsg('explore'));
     expect(host.textContent).toContain('🔍');

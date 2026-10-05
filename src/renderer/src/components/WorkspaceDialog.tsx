@@ -4,13 +4,14 @@
  * workspace slots 完成（会话级语义，不广播到其他会话）。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Folder, FolderPlus, X } from 'lucide-react';
 import { Tip } from './Tip';
 import { FolderBrowserModal } from './FolderBrowserModal';
 
 import type { WorkspaceInfo } from '@shared/types';
+import { workspaceDisplayName } from '@shared/workspaceName';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { useT } from '../i18n';
@@ -33,11 +34,25 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
   const updateWorkspace = useChatStore((s) => s.updateWorkspace);
   const [name, setName] = useState('');
   const [folders, setFolders] = useState<string[]>([]);
+  const [primaryFolder, setPrimaryFolder] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const settings = useChatStore((s) => s.settings);
+
+  // 当前有效主目录：优先取用户指定的 primaryFolder；未指定或被删除时回退首项
+  const activePrimary = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : (folders[0] ?? '');
+
+  // 提交与命名时的有序目录：主目录保证在 folders[0]，但列表视觉排布保持用户添加顺序不动
+  const orderedFolders = useMemo(() => {
+    if (!folders.length) return [];
+    const prime = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : folders[0]!;
+    return [prime, ...folders.filter((f) => f !== prime)];
+  }, [folders, primaryFolder]);
+
+  // 空名预览（与手机端同口径、同真源）：名称框留空时下方实时显示将落库的自动名。
+  const autoName = useMemo(() => (orderedFolders.length ? workspaceDisplayName(orderedFolders) : ''), [orderedFolders]);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
   useEscClose(open, onClose);
 
@@ -45,6 +60,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
     if (open) {
       setName(editing?.name ?? '');
       setFolders(editing?.folders ?? []);
+      setPrimaryFolder(editing?.folders?.[0] ?? '');
       setError(null);
     }
   }, [open, editing]);
@@ -59,9 +75,14 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       }
       return updated;
     });
-    if (!name.trim() && newDirs[0]) {
-      setName(pathBaseName(newDirs[0]));
-    }
+    setPrimaryFolder((prev) => {
+      if (prev && folders.includes(prev)) return prev;
+      return newDirs[0] ?? '';
+    });
+    // 刻意**不**把首个目录名预填进名称框：名称留空 = 由目录集合自动命名
+    // （workspaceDisplayName → `alpha + beta`，与主进程落库、手机端预览同一真源）。
+    // 预填会让「留空自动命名」这条路径永远不可达，UI 承诺与落库结果分叉
+    // （手机端历史症状：工作区名被钉成第一个目录的项目名）。桌面与手机端同款。
   };
 
   const pickFolder = async (): Promise<void> => {
@@ -94,9 +115,25 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
     }
   };
 
+  const setPrimary = (dir: string): void => {
+    if (busy) return;
+    setPrimaryFolder(dir);
+  };
+
+  const removeFolder = (dir: string): void => {
+    if (busy) return;
+    setFolders((prev) => {
+      const next = prev.filter((x) => x !== dir);
+      if (primaryFolder === dir) {
+        setPrimaryFolder(next[0] ?? '');
+      }
+      return next;
+    });
+  };
+
   const submit = async (): Promise<void> => {
     if (busy) return;
-    if (!editing && folders.length < 2) {
+    if (!editing && orderedFolders.length < 2) {
       setError(t('workspaceNeedTwoFolders'));
       return;
     }
@@ -106,7 +143,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       if (editing) {
         await updateWorkspace(editing.id, name);
       } else {
-        const ws = await addWorkspace(name.trim() || pathBaseName(folders[0]!) || 'workspace', folders);
+        const ws = await addWorkspace(name.trim(), orderedFolders);
         onCreated?.(ws);
       }
       onClose();
@@ -138,23 +175,34 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
         </div>
 
         <div className="space-y-4 px-5 py-4">
-          {/* 名称：codex 风格 — 文件夹图标 + 扁平输入条 */}
-          <div className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-input px-3.5 py-2.5 transition focus-within:border-accent">
-            <Folder size={16} className="shrink-0 text-ink-soft" />
-            <input
-              autoFocus
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder={t('workspaceName')}
-              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
-            />
+          {/* 名称：codex 风格 — 文件夹图标 + 扁平输入条（留空即按目录名自动命名，
+              预览与手机端同款同真源；placeholder 用真实自动名而非静态文案） */}
+          <div>
+            <div className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-input px-3.5 py-2.5 transition focus-within:border-accent">
+              <Folder size={16} className="shrink-0 text-ink-soft" />
+              <input
+                autoFocus
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={(!editing && autoName) || t('workspaceName')}
+                className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
+              />
+            </div>
+            {!editing && (
+              <div className="mt-1.5 text-[10.5px] text-ink-faint">
+                {name.trim()
+                  ? t('workspaceNameUse')
+                  : autoName
+                    ? t('workspaceAutoName', { name: autoName })
+                    : t('workspaceNamePlaceholder')}
+              </div>
+            )}
           </div>
 
           {!editing && (
             <div>
               <div className="mb-1.5 flex items-baseline justify-between text-[12px] text-ink-soft">
                 <span>{t('sourceFolders')}</span>
-                <span className="text-[10.5px] text-ink-faint">{t('workspaceFolderHint')}</span>
               </div>
               <div
                 onDragOver={(e) => {
@@ -172,31 +220,61 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                     {t('noFoldersYet')} · 支持拖入文件夹
                   </div>
                 )}
-                {folders.map((f, i) => (
-                  <div key={f} className="group flex items-center gap-2.5 border-b border-line bg-bg-input px-3.5 py-2.5">
-                    <Folder size={14} className="shrink-0 text-ink-soft" />
-                    <div className="min-w-0 flex-1">
-                      <Tip content={f}>
-                        <span className="block truncate text-ui">
-                          {pathBaseName(f)}
+                {folders.map((f) => {
+                  const isPrimary = f === activePrimary;
+                  return (
+                    <div
+                      key={f}
+                      onClick={() => {
+                        if (!isPrimary) setPrimary(f);
+                      }}
+                      role={isPrimary ? undefined : 'button'}
+                      tabIndex={isPrimary ? undefined : 0}
+                      className={`group flex items-center gap-2.5 border-b border-line bg-bg-input px-3.5 py-2.5 transition select-none ${
+                        isPrimary ? '' : 'cursor-pointer hover:bg-bg-hover/80'
+                      }`}
+                    >
+                      <Folder size={14} className={`shrink-0 ${isPrimary ? 'text-accent' : 'text-ink-soft'}`} />
+                      <div className="min-w-0 flex-1">
+                        <Tip content={f}>
+                          <span className={`block truncate text-ui ${isPrimary ? 'font-medium text-ink' : ''}`}>
+                            {pathBaseName(f)}
+                          </span>
+                        </Tip>
+                      </div>
+                      {isPrimary ? (
+                        <span className="shrink-0 rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
+                          {t('defaultFolder')}
                         </span>
+                      ) : (
+                        <Tip content={t('setAsDefaultFolder')}>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPrimary(f);
+                            }}
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-ink-faint opacity-0 transition group-hover:opacity-100 hover:bg-bg-hover hover:text-accent"
+                          >
+                            {t('setAsDefault')}
+                          </button>
+                        </Tip>
+                      )}
+                      <Tip content={t('remove')}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeFolder(f);
+                          }}
+                          className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                        >
+                          <X size={13} />
+                        </button>
                       </Tip>
                     </div>
-                    {i === 0 && (
-                      <span className="shrink-0 rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
-                        {t('defaultFolder')}
-                      </span>
-                    )}
-                    <Tip content={t('remove')}>
-                      <button
-                        onClick={() => setFolders((prev) => prev.filter((x) => x !== f))}
-                        className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                      >
-                        <X size={13} />
-                      </button>
-                    </Tip>
-                  </div>
-                ))}
+                  );
+                })}
                 <button
                   onClick={() => void pickFolder()}
                   className="flex w-full items-center gap-2.5 bg-bg-panel px-3.5 py-2.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"

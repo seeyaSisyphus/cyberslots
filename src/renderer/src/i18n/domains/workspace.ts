@@ -5,24 +5,35 @@
 
 export const zh = {
   workspaceName: "工作区名称",
+  /** 名称留空时的输入框占位与实时预览：与手机端同口径（空名 = 目录集合自动名）。 */
+  workspaceNamePlaceholder: "留空自动按目录名生成",
+  workspaceAutoName: "留空将自动命名为 {name}",
+  workspaceNameUse: "将使用此名称创建工作区",
   addFolder: "添加文件夹",
   noFoldersYet: "暂无已添加文件夹",
   needFolders: "至少添加 1 个文件夹后才能创建",
   create: "创建",
   defaultFolder: "默认目录",
+  setAsDefault: "设为默认",
+  setAsDefaultFolder: "设为默认工作目录",
   workspaceNeedTwoFolders: "工作区至少需要 2 个目录",
-  workspaceFolderHint: "首个 = 新会话默认目录",
+  workspaceFolderHint: "首个 = 新会话默认目录（点击或悬停可设为默认）",
   workspaceRenameHint: "目录集合由会话 Header 的 slot 管理",
 };
 
 export const en: Record<keyof typeof zh, string> = {
   workspaceName: "Workspace name",
+  workspaceNamePlaceholder: "Leave empty to name it after folders",
+  workspaceAutoName: "Leave empty to auto-name it {name}",
+  workspaceNameUse: "This name will be used for the workspace",
   addFolder: "Add folder",
   noFoldersYet: "No folders added yet",
   needFolders: "Add at least 1 folder to create",
   create: "Create",
   defaultFolder: "Default folder",
+  setAsDefault: "Set as default",
+  setAsDefaultFolder: "Set as default folder",
   workspaceNeedTwoFolders: "A workspace needs at least 2 folders",
-  workspaceFolderHint: "First = default folder for new sessions",
+  workspaceFolderHint: "First = default folder for new sessions (click or hover to set as default)",
   workspaceRenameHint: "Folder set is managed by the session header slots",
 };

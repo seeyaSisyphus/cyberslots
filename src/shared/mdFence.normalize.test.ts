@@ -13,25 +13,54 @@ import {
   PROSE_EXEMPT_LANGS,
   analyzeFences,
   detectProseSignals,
+  endsWithToolCallEcho,
   hasUnclosedFence,
   isFenceOnlyText,
   isEngineBookkeepingText,
+  isProseScopeInfo,
+  hasInScopeProseBlock,
   looksLikeProseBlock,
+  looksLikeReportBlock,
   mdTextHash,
   normalizeMarkdownForRender,
   repairStrayFence,
   setMdFenceObserver,
   shouldRenderCodeBlockAsProse,
+  stripToolCallEchoFences,
   type MdFenceEvent,
 } from './mdFence';
+import {
+  MD_FENCE_ECHO_BALANCED_EXPECTED,
+  MD_FENCE_ECHO_BALANCED_TEXT,
+  MD_FENCE_ECHO_META,
+  MD_FENCE_ECHO_UNPAIRED_EXPECTED,
+  MD_FENCE_ECHO_UNPAIRED_TEXT,
+} from './mdFenceEchoIncident';
 import {
   MD_FENCE_INCIDENT_EXPECTED,
   MD_FENCE_INCIDENT_LEGACY,
   MD_FENCE_INCIDENT_META,
   MD_FENCE_INCIDENT_TEXT,
 } from './mdFenceIncident';
+import {
+  MD_FENCE_OUTER_INCIDENT_EXPECTED,
+  MD_FENCE_OUTER_INCIDENT_LEGACY,
+  MD_FENCE_OUTER_INCIDENT_META,
+  MD_FENCE_OUTER_INCIDENT_TEXT,
+} from './mdFenceOuterIncident';
 
 const L = (...lines: string[]): string => lines.join('\n');
+
+/** 固件指纹（FNV-1a 64）—— 本地纯函数而非 node:crypto：src/shared/** 受 check-reuse
+ *  R2「零平台依赖」门禁约束（同 engineGlyphs.test.ts 手法）。 */
+function fnv1a64(input: string): string {
+  let h = 0xcbf29ce484222325n;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= BigInt(input.charCodeAt(i));
+    h = BigInt.asUintN(64, h * 0x100000001b3n);
+  }
+  return h.toString(16).padStart(16, '0');
+}
 
 describe('事故固件自证（逐字节原文 + 旧逻辑重放证据）', () => {
   it('固件是事故消息 text 的逐字节原文（97 行 / 3359 字符）', () => {
@@ -162,6 +191,66 @@ describe('内容判据 looksLikeProseBlock / detectProseSignals', () => {
   });
 });
 
+describe('报告行判据 looksLikeReportBlock（裸围栏验证摘要 → 兜底降级）', () => {
+  it('验证摘要（用户报障原文）→ 报告块，裸围栏降级为文本段落', () => {
+    const body = L(
+      '测试：55 passed (8 files)',
+      'typecheck：node / web / mobile 三组全部零错误',
+      'scope:check：0 越界',
+    );
+    expect(looksLikeReportBlock(body)).toBe(true);
+    expect(shouldRenderCodeBlockAsProse(body, '')).toBe(true);
+    // 两类齐中的「真正文」块在裸围栏下也仍然只走报告判据：ATX 标题 + 列表不是报告行
+    expect(looksLikeReportBlock(L('## 标题', '1. 第一', '2. 第二'))).toBe(false);
+  });
+
+  it('半角冒号 / 英文标签 + 中文值同样算报告行（typecheck:node 零错误）', () => {
+    expect(looksLikeReportBlock(L('测试 30 passed（processDiagnosis 19 + diagnostics 5）', 'typecheck:node 零错误', 'scope:check：0 越界'))).toBe(true);
+    expect(looksLikeReportBlock(L('账号: account-a@example.com', '区域: us-central1（已经是美国）· 可用区 us-central1-a'))).toBe(true);
+  });
+
+  it('单行报告不够（真代码块里的注释 / 字符串常量同样长这样）', () => {
+    expect(looksLikeReportBlock(L('测试：55 passed (8 files)'))).toBe(false);
+    expect(looksLikeReportBlock(L('// 测试：55 passed', 'let b = 2;'))).toBe(false);
+  });
+
+  it('等宽对齐守卫：框线 / 块元素字符 → 绝不判报告块（ASCII 示意图）', () => {
+    const ascii = L(
+      '  ┌───────────────────────────┐',
+      '  │ 🐋 选手 A   deepseek-r1 ▾ │  ← 保持优雅单行',
+      '  └───────────────────────────┘',
+    );
+    expect(looksLikeReportBlock(ascii)).toBe(false);
+    expect(shouldRenderCodeBlockAsProse(ascii, '')).toBe(false);
+    // 框线字符单独钉住（多空格分支被别的用例覆盖，这里必须让框线分支自己可失败）：
+    // 三行报告行 + 一条框线 → 仍不判报告块。
+    const boxed = L('测试：55 passed (8 files)', 'typecheck：node / web / mobile 三组零错误', 'scope:check：0 越界', '└──────────────┘');
+    expect(looksLikeReportBlock(boxed)).toBe(false);
+    expect(shouldRenderCodeBlockAsProse(boxed, '')).toBe(false);
+  });
+
+  it('等宽对齐守卫：≥2 行多空格列对齐 → 绝不判报告块（日志时间线）', () => {
+    const timeline = L(
+      '14:36:14  cron task fired          任务1 ▶',
+      '14:36:22  task queued (session busy)   ← 你点 ▶ 时任务1正占着会话',
+    );
+    expect(looksLikeReportBlock(timeline)).toBe(false);
+  });
+
+  it('代码味字符（引号 / 括号 / 井号 / 双斜杠 / 反引号）→ 不判报告块', () => {
+    expect(looksLikeReportBlock(L('"deepseek-flash":     200000      ← 走 haiku 槽位时报的', '"deepseek-flash[1M]": 1000000     ← 走 fable 槽位时报的'))).toBe(false);
+    expect(looksLikeReportBlock(L('# 注释：别把注释当报告', '# 再一条：同样不算'))).toBe(false);
+    expect(looksLikeReportBlock(L('// 注释：不算报告行', '// 再一条：不算'))).toBe(false);
+    expect(looksLikeReportBlock(L('路径：`src/shared/mdFence.ts`', '状态：`ok`'))).toBe(false);
+  });
+
+  it('带合法语言标签的块不适用报告判据（显式语言 = 模型意图，仍走既有正文口径）', () => {
+    const report = L('测试：55 passed (8 files)', 'scope:check：0 越界');
+    expect(shouldRenderCodeBlockAsProse(report, 'ts')).toBe(false);
+    expect(shouldRenderCodeBlockAsProse(report, '')).toBe(true);
+  });
+});
+
 describe('normalizeMarkdownForRender — 事故修复', () => {
   it('事故原文被修复：摘掉外层开栏，标题/列表归位，嵌套 ts 块原样保留', () => {
     const out = normalizeMarkdownForRender(MD_FENCE_INCIDENT_TEXT);
@@ -197,6 +286,372 @@ describe('normalizeMarkdownForRender — 事故修复', () => {
     const before = analyzeFences(MD_FENCE_INCIDENT_TEXT);
     const after = analyzeFences(normalizeMarkdownForRender(MD_FENCE_INCIDENT_TEXT));
     for (const i of after.codeLines) expect(before.codeLines.has(i), `行 ${i}`).toBe(true);
+  });
+});
+
+describe('形态 C：工具调用回执围栏（call-echo）', () => {
+  it('固件自证：逐字节原文与机械推导的期望输出（fingerprint/行数/字符数三重指纹）', () => {
+    const { balanced, unpaired } = MD_FENCE_ECHO_META;
+    expect(MD_FENCE_ECHO_BALANCED_TEXT.length).toBe(balanced.chars);
+    expect(MD_FENCE_ECHO_BALANCED_TEXT.split('\n')).toHaveLength(balanced.lines);
+    expect(fnv1a64(MD_FENCE_ECHO_BALANCED_TEXT)).toBe(balanced.fnv1a64);
+    expect(MD_FENCE_ECHO_BALANCED_EXPECTED.length).toBe(balanced.expectedChars);
+    expect(fnv1a64(MD_FENCE_ECHO_BALANCED_EXPECTED)).toBe(balanced.expectedFnv1a64);
+    expect(MD_FENCE_ECHO_UNPAIRED_TEXT.length).toBe(unpaired.chars);
+    expect(MD_FENCE_ECHO_UNPAIRED_TEXT.split('\n')).toHaveLength(unpaired.lines);
+    expect(fnv1a64(MD_FENCE_ECHO_UNPAIRED_TEXT)).toBe(unpaired.fnv1a64);
+    expect(MD_FENCE_ECHO_UNPAIRED_EXPECTED.length).toBe(unpaired.expectedChars);
+    expect(fnv1a64(MD_FENCE_ECHO_UNPAIRED_EXPECTED)).toBe(unpaired.expectedFnv1a64);
+    // 原文首行 = 开栏粘回执行头；期望首行 = 回执行头（摘掉行首 3 个反引号）
+    expect(MD_FENCE_ECHO_BALANCED_TEXT.split('\n')[0]).toMatch(/^```call:default_api:edit\{/);
+    expect(MD_FENCE_ECHO_BALANCED_EXPECTED.split('\n')[0]).toMatch(/^call:default_api:edit\{/);
+    // 两形态的期望都不再含围栏行（缺陷 = 这些围栏把回执变成代码卡）
+    expect(MD_FENCE_ECHO_BALANCED_EXPECTED).not.toMatch(/^ {0,3}`{3,}/m);
+    expect(MD_FENCE_ECHO_UNPAIRED_EXPECTED).not.toMatch(/^ {0,3}`{3,}/m);
+  });
+
+  it('配平形态（双写收尾）：normalize 输出逐字节等于期望；旧口径对它一行不改', () => {
+    // 红线前置：旧口径对本形态是漏修的（这就是本分支存在的理由）
+    expect(repairStrayFence(MD_FENCE_ECHO_BALANCED_TEXT)).toBe(MD_FENCE_ECHO_BALANCED_TEXT);
+    expect(normalizeMarkdownForRender(MD_FENCE_ECHO_BALANCED_TEXT)).toBe(MD_FENCE_ECHO_BALANCED_EXPECTED);
+
+    // 结构：摘除后全文零围栏 —— 回执头/块体归位为正文文本
+    const a = analyzeFences(MD_FENCE_ECHO_BALANCED_EXPECTED);
+    expect(a.pairs).toHaveLength(0);
+    expect(a.unpaired).toHaveLength(0);
+  });
+
+  it('未配平形态（仅粘尾收尾）：normalize 输出逐字节等于期望；旧口径同样漏修', () => {
+    expect(repairStrayFence(MD_FENCE_ECHO_UNPAIRED_TEXT)).toBe(MD_FENCE_ECHO_UNPAIRED_TEXT);
+    expect(normalizeMarkdownForRender(MD_FENCE_ECHO_UNPAIRED_TEXT)).toBe(MD_FENCE_ECHO_UNPAIRED_EXPECTED);
+
+    const a = analyzeFences(MD_FENCE_ECHO_UNPAIRED_EXPECTED);
+    expect(a.pairs).toHaveLength(0);
+    expect(a.unpaired).toHaveLength(0);
+  });
+
+  it('未配平形态的缺陷面（修复前）：整段块体被吞进代码块', () => {
+    const before = analyzeFences(MD_FENCE_ECHO_UNPAIRED_TEXT);
+    expect(before.pairs).toHaveLength(0);
+    expect(before.unpaired).toHaveLength(1); // 开栏 + 粘尾闭栏（CommonMark 不认后者）
+    // 19 行块体全部落在 codeLines（修复后必须归零）
+    expect(before.codeLines.size).toBe(MD_FENCE_ECHO_UNPAIRED_TEXT.split('\n').length - 1);
+    expect(analyzeFences(MD_FENCE_ECHO_UNPAIRED_EXPECTED).codeLines.size).toBe(0);
+  });
+
+  it('幂等：normalize(normalize(x)) === normalize(x)（两形态；strip 单独调用同样幂等）', () => {
+    for (const t of [MD_FENCE_ECHO_BALANCED_TEXT, MD_FENCE_ECHO_UNPAIRED_TEXT]) {
+      const once = normalizeMarkdownForRender(t);
+      expect(normalizeMarkdownForRender(once)).toBe(once);
+      expect(stripToolCallEchoFences(stripToolCallEchoFences(t))).toBe(stripToolCallEchoFences(t));
+    }
+  });
+
+  it('post ⊆ pre：归一绝不把原本正文的行变成代码块内容', () => {
+    for (const t of [MD_FENCE_ECHO_BALANCED_TEXT, MD_FENCE_ECHO_UNPAIRED_TEXT]) {
+      const pre = analyzeFences(t).codeLines;
+      const post = analyzeFences(normalizeMarkdownForRender(t)).codeLines;
+      for (const i of post) expect(pre.has(i), `行 ${i}`).toBe(true);
+      expect(post.size).toBe(0);
+    }
+  });
+
+  it('零误伤：单行裸 dump / 合法语言块 / 正文提及 call: / 引号内嵌套 —— 一律逐字节不动', () => {
+    const samples = [
+      // 语料 17 条单行裸 dump 形态：仅开栏、无收尾令牌 → 渲染为空块，刻意不动
+      '```call:default_api:read{path:src/x.ts}',
+      '```call:default_api:grep{i:Check,pattern:x}Generation failed with finish reason: MALFORMED_FUNCTION_CALL',
+      // 合法语言标识真代码块：正文里出现 call: 字样不是回执
+      L('前文', '', '```ts', 'const s = "call:foo{bar}";', '```', '', '后文'),
+      L('```bash', 'echo "call:x{y}"', '```'),
+      // 围栏**内容**里引用回执行（模型解释缺陷时）——不是行首围栏 info，绝不触碰
+      L('正文。', '', '```', '  ```call:default_api:edit{a}', '  PUT 1.=1:', '  ```', '```', ''),
+    ];
+    for (const s of samples) {
+      expect(stripToolCallEchoFences(s), JSON.stringify(s.slice(0, 60))).toBe(s);
+      expect(normalizeMarkdownForRender(s), JSON.stringify(s.slice(0, 60))).toBe(s);
+    }
+  });
+
+  it('无收尾令牌不制造半摘：开栏 + 块体 + 独立闭栏（无粘尾）仍可配平摘除', () => {
+    // 变体：闭栏是普通独立行（无双写）——同样应被摘（配对路径）
+    const t = L('```call:default_api:edit{i:x}', 'PUT 1.=1:', '+>- 内容', '```', '');
+    const out = normalizeMarkdownForRender(t);
+    expect(out).toBe(L('call:default_api:edit{i:x}', 'PUT 1.=1:', '+>- 内容', '', ''));
+    expect(analyzeFences(out).pairs).toHaveLength(0);
+  });
+
+  it('自证护栏：摘除会让内层围栏重新配平吞掉尾行时，整体回退（post ⊆ pre）', () => {
+    // 回执行开栏与它「看似」的收尾之间有一条非裸 info 的围栏（` ```ts `）——
+    // 它在 CommonMark 口径下不是回执行的闭栏（info 非空），因此回执配对到更后的
+    // 裸围栏行；若摘掉回执开闭栏，` ```ts ` 会变成新开栏、把尾行吞进代码块
+    // （post ⊄ pre）。护栏必须整体回退，宁可漏修不可误修。
+    const t = L('```call:foo:bar{i:x}', '```ts', 'const a = 1;', '```', 'tail');
+    expect(stripToolCallEchoFences(t)).toBe(t);
+    expect(normalizeMarkdownForRender(t)).toBe(t);
+  });
+
+  it('观测：路径 call-echo、removed 为摘除数且事件不含正文', () => {
+    const events: MdFenceEvent[] = [];
+    setMdFenceObserver((e) => events.push(e));
+    try {
+      normalizeMarkdownForRender(MD_FENCE_ECHO_BALANCED_TEXT, { sessionId: 's-echo', messageId: 'm-echo' });
+    } finally {
+      setMdFenceObserver(null);
+    }
+    const e = events.find((x) => x.path === 'call-echo');
+    expect(e, '应发出 call-echo 归一事件').toBeTruthy();
+    expect(e!.action).toBe('normalize');
+    expect(e!.removed).toBe(MD_FENCE_ECHO_BALANCED_TEXT.length - MD_FENCE_ECHO_BALANCED_EXPECTED.length);
+    expect(e!.hash).toBe(mdTextHash(MD_FENCE_ECHO_BALANCED_TEXT));
+    expect(e!.chars).toBe(MD_FENCE_ECHO_BALANCED_TEXT.length);
+    expect(e!.sessionId).toBe('s-echo');
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain('最后更新');
+    expect(serialized).not.toContain('default_api');
+  });
+
+  it('零噪音：无回执行的消息绝不打 call-echo 点', () => {
+    const events: MdFenceEvent[] = [];
+    setMdFenceObserver((e) => events.push(e));
+    try {
+      normalizeMarkdownForRender('普通正文，含 `行内代码`。');
+      normalizeMarkdownForRender('```ts\nconst a = 1;\n```');
+      normalizeMarkdownForRender(MD_FENCE_INCIDENT_TEXT);
+    } finally {
+      setMdFenceObserver(null);
+    }
+    expect(events.filter((e) => e.path === 'call-echo')).toHaveLength(0);
+  });
+});
+
+/**
+ * 形态 D（错位外层围栏）：文首/紧贴处 bogus info 开栏抢占内层合法闭栏 → 正文被吞。
+ *
+ * 事故原文（会话 af0ab84c…／消息 7de407fc…，73 行 / 2422 字符）：第 0 行 ` ``` `
+ * 粘着正文首句，与第 21 行合法闭栏错误配对，吞掉 1–20 行正文；模型本意的两个
+ * ASCII 线框图（21–27、43–49）整体错位。**正确修法 = 只摘第 0 行**。
+ *
+ * 本组用例是该形态的**唯一回归锚点**：既有三支（call-echo / legacy-ab / content）
+ * 对它全部漏修（见 `MD_FENCE_OUTER_INCIDENT_LEGACY`）。
+ */
+describe('形态 D：错位外层围栏（outer-misplaced）', () => {
+  it('固件自证：逐字节原文三重指纹（hash / 行数 / 字符数）', () => {
+    expect(MD_FENCE_OUTER_INCIDENT_TEXT.split('\n')).toHaveLength(MD_FENCE_OUTER_INCIDENT_META.lines);
+    expect(MD_FENCE_OUTER_INCIDENT_TEXT.length).toBe(MD_FENCE_OUTER_INCIDENT_META.chars);
+    expect(MD_FENCE_OUTER_INCIDENT_META.lines).toBe(73);
+    expect(MD_FENCE_OUTER_INCIDENT_META.chars).toBe(2422);
+    expect(mdTextHash(MD_FENCE_OUTER_INCIDENT_TEXT)).toBe(MD_FENCE_OUTER_INCIDENT_META.hash);
+    // 首行：``` 直接粘着整句中文（这就是被当成 info string 的那句）
+    expect(MD_FENCE_OUTER_INCIDENT_TEXT.split('\n')[0]!.startsWith('```您观察得非常敏锐')).toBe(true);
+  });
+
+  it('旧逻辑重放：三支漏修 —— repairStrayFence 摘错对象（第 49 行），巨型块仍在', () => {
+    // 原文围栏行与配对：0/21 与 27/43 配对，49 未配对。
+    const a = analyzeFences(MD_FENCE_OUTER_INCIDENT_TEXT);
+    expect(a.pairs.map((p) => [p.open.index, p.close.index])).toEqual([
+      [0, 21],
+      [27, 43],
+    ]);
+    expect(a.unpaired.map((u) => u.index)).toEqual([49]);
+    // 旧口径摘的是第 49 行（错位对象），非第 0 行 —— 钉死「摘错了」。
+    const legacy = repairStrayFence(MD_FENCE_OUTER_INCIDENT_TEXT);
+    expect(legacy).not.toBe(MD_FENCE_OUTER_INCIDENT_TEXT);
+    expect(MD_FENCE_OUTER_INCIDENT_TEXT.length - legacy.length).toBe(MD_FENCE_OUTER_INCIDENT_LEGACY.legacyRemovedChars);
+    expect(legacy.split('\n')[49]).toBe(''); // 第 49 行围栏被摘
+    expect(legacy.split('\n')[0]!.startsWith('```')).toBe(true); // 第 0 行**未**被摘
+  });
+
+  it('修复：只摘第 0 行那 3 个反引号 → 内层重配为 21/27、43/49，正文归位', () => {
+    const out = normalizeMarkdownForRender(MD_FENCE_OUTER_INCIDENT_TEXT);
+    expect(out).not.toBe(MD_FENCE_OUTER_INCIDENT_TEXT);
+    // 只摘首行 3 个反引号，其余行逐字节不动
+    const lines = out.split('\n');
+    expect(lines[0]!.startsWith('您观察得非常敏锐')).toBe(true);
+    expect(MD_FENCE_OUTER_INCIDENT_TEXT.length - out.length).toBe(MD_FENCE_OUTER_INCIDENT_EXPECTED.removedFenceChars);
+    for (let i = 1; i < lines.length; i++) {
+      expect(lines[i], `第 ${i + 1} 行不得改动`).toBe(MD_FENCE_OUTER_INCIDENT_TEXT.split('\n')[i]);
+    }
+    // 结构：重配为两个 5 行示意图；正文（标题/列表）脱离代码块
+    const a = analyzeFences(out);
+    expect(a.unpaired).toHaveLength(0);
+    expect(a.pairs.map((p) => [p.open.index, p.close.index])).toEqual(
+      MD_FENCE_OUTER_INCIDENT_EXPECTED.pairs.map((p) => [p[0], p[1]]),
+    );
+    let maxSpan = 0;
+    for (const p of a.pairs) maxSpan = Math.max(maxSpan, p.close.index - p.open.index - 1);
+    expect(maxSpan).toBe(MD_FENCE_OUTER_INCIDENT_EXPECTED.maxCodeBodyLines);
+    expect(a.codeLines.has(4)).toBe(false); // ### 一、问题根因剖析
+    expect(a.codeLines.has(7)).toBe(false); // 1. **为什么离 Key 太远？**
+    expect(a.codeLines.has(22)).toBe(true); // 示意图 1 仍在代码块内
+    expect(hasInScopeProseBlock(out)).toBe(false);
+  });
+
+  it('修复后幂等：normalize(normalize(x)) === normalize(x)', () => {
+    const once = normalizeMarkdownForRender(MD_FENCE_OUTER_INCIDENT_TEXT);
+    expect(normalizeMarkdownForRender(once)).toBe(once);
+  });
+
+  it('post ⊄ pre 是形态 D 的结构性必然：本支**不**取该断言（否则自我否决）', () => {
+    // 修好后示意图行（22–26、44–48）进入代码块，而它们在原文里不是代码行 ——
+    // 若自证含 post ⊆ pre，正确修复会被否决（前任会话正是因此列入白名单）。
+    const pre = analyzeFences(MD_FENCE_OUTER_INCIDENT_TEXT).codeLines;
+    const post = analyzeFences(normalizeMarkdownForRender(MD_FENCE_OUTER_INCIDENT_TEXT)).codeLines;
+    const violators = [...post].filter((i) => !pre.has(i));
+    expect(violators.length).toBeGreaterThan(0); // 确有「正文→代码」转变
+    // 且这些新增行**全部**落在「内容非正文」的块内（= 伪正文还原为真代码，合法）。
+    const out = normalizeMarkdownForRender(MD_FENCE_OUTER_INCIDENT_TEXT);
+    const lines = out.split('\n');
+    for (const p of analyzeFences(out).pairs) {
+      const body = lines.slice(p.open.index + 1, p.close.index).join('\n');
+      expect(looksLikeProseBlock(body, p.open.info), `块 ${p.open.index} 不应被判为正文`).toBe(false);
+    }
+  });
+
+  it('观测：路径 outer-misplaced，removed 为摘除数且事件不含正文', () => {
+    const events: MdFenceEvent[] = [];
+    setMdFenceObserver((e) => events.push(e));
+    try {
+      normalizeMarkdownForRender(MD_FENCE_OUTER_INCIDENT_TEXT, { sessionId: 's-outer', messageId: 'm-outer' });
+    } finally {
+      setMdFenceObserver(null);
+    }
+    const e = events.find((x) => x.path === 'outer-misplaced');
+    expect(e, '应发出 outer-misplaced 归一事件').toBeTruthy();
+    expect(e!.action).toBe('normalize');
+    expect(e!.removed).toBe(MD_FENCE_OUTER_INCIDENT_EXPECTED.removedFenceChars);
+    expect(e!.hash).toBe(mdTextHash(MD_FENCE_OUTER_INCIDENT_TEXT));
+    expect(e!.sessionId).toBe('s-outer');
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain('您观察得非常敏锐');
+    expect(serialized).not.toContain('justify-between');
+  });
+
+  it('零误伤：真代码块 / 双 bogus 候选 / 空 info 紧贴 / 带 bogus info 的真代码 → 逐字节不动', () => {
+    const samples = [
+      // 真代码块开栏紧贴正文（info 是合法语言标识 → 非候选）
+      L('some prose line', '```ts', 'const a = 1;', '```'),
+      // 双 bogus 候选（候选数 ≠ 1 → 保守不动手）
+      L('prose', '```粘A', '## H1', '', 'text text text text here', '1. a', '2. b', '```', '', 'mid', '```粘B', '## H2', '', 'more text text text', '1. c', '2. d', '```'),
+      // 带 bogus info 但自身对不是正文（真代码被误加中文 info）→ 非候选
+      L('```实现如下', 'const x = 1;', '```'),
+    ];
+    for (const s of samples) {
+      expect(normalizeMarkdownForRender(s), JSON.stringify(s.slice(0, 50))).toBe(s);
+    }
+    // 空 info 紧贴（形态 A）由**既有支①**处理，本支不得额外多摘一个字符：
+    const aForm = L('正文一句', '```', '### 小标题', '后续段落');
+    expect(normalizeMarkdownForRender(aForm)).toBe(repairStrayFence(aForm));
+  });
+
+  it('自证护栏（可失败性钉死）：候选自身非正文 / 重配后吞薄正文 → 均逐字节回退', () => {
+    // 候选自身的对不是正文（bogus info + 真代码 body）+ 尾部未配对围栏：
+    // 本支判据④（body 须像正文）拦下 → 逐字节不动（缺此判据会把被误加中文 info 的真代码摘掉）。
+    const bogusRealCode = L(
+      '```实现如下',
+      'const a = 1;',
+      'function f() { return a; }',
+      '```',
+      '',
+      '尾部一句正文。',
+      '```',
+    );
+    expect(normalizeMarkdownForRender(bogusRealCode)).toBe(bogusRealCode);
+
+    // ⑤d：重配后的裸块**不含框线/列对齐**却吞进了薄正文行 → 回退（对抗评审构造的实证窗口）。
+    //    删掉 ⑤d 断言此用例即转红（会摘开栏并把 `好的如下图所示：` 吞进重配块）。
+    const thinProseSwallow = L(
+      '```您看这个方案对比',
+      '',
+      '## 标题一',
+      '',
+      '## 标题二',
+      '',
+      '1. 甲',
+      '2. 乙',
+      '```',
+      '',
+      '好的如下图所示：',
+      '```',
+    );
+    expect(normalizeMarkdownForRender(thinProseSwallow)).toBe(thinProseSwallow);
+
+    // 反面对照：示意图（含框线）重配进代码块是**意图内**，本支照常修复。
+    const diagramRestore = L(
+      '```您看这个界面',
+      '',
+      '## 标题',
+      '1. 甲',
+      '2. 乙',
+      '```',
+      '┌────┐',
+      '│ 界面 │',
+      '└────┘',
+      '```',
+    );
+    const fixed = normalizeMarkdownForRender(diagramRestore);
+    expect(fixed).not.toBe(diagramRestore);
+    expect(analyzeFences(fixed).unpaired).toHaveLength(0);
+  });
+
+  it('形态 B 固件（202deffe，unpaired=0）不受本支影响：仍由支② 修复且逐字节不变', () => {
+    // unpaired>0 前置使本支跳过 202deffe —— 它仍走既有支②，输出与「无本支时」一致。
+    const out = normalizeMarkdownForRender(MD_FENCE_INCIDENT_TEXT);
+    expect(out).not.toBe(MD_FENCE_INCIDENT_TEXT);
+    const a = analyzeFences(out);
+    expect(a.unpaired).toHaveLength(0);
+    expect(hasInScopeProseBlock(out)).toBe(false);
+  });
+
+  it('hasInScopeProseBlock 与 isProseScopeInfo 口径自洽（与审计脚本同源）', () => {
+    expect(isProseScopeInfo('')).toBe(true); // 裸围栏
+    expect(isProseScopeInfo('中文说明')).toBe(true); // 非语言标识
+    expect(isProseScopeInfo('ts')).toBe(false); // 合法语言标识
+    expect(isProseScopeInfo('markdown')).toBe(false);
+    // 适用面内正文块 → true；带合法语言的正文示例块 → false
+    expect(hasInScopeProseBlock(L('```', '## 标题', '1. 甲', '2. 乙', '```'))).toBe(true);
+    expect(hasInScopeProseBlock(L('```markdown', '## 教程标题示例', '1. 甲', '2. 乙', '```'))).toBe(false);
+    expect(hasInScopeProseBlock('普通正文，无围栏。')).toBe(false);
+  });
+});
+
+/**
+ * 末位回执 dump 判据（`endsWithToolCallEcho`）—— OmpAdapter 假正常收尾改判的
+ * 第二判据（2026-09-30 事故：模型把「想发起工具调用」序列化成正文吐出后，omp 按
+ * end_turn 正常收尾，文档任务静默停摆）。本组用例是该判据的**唯一回归锚点**：
+ * 引擎侧单测只驱动 `detectGenerationFailure`，判据本身的行为全部钉在这里。
+ */
+describe('endsWithToolCallEcho — 末位回执 dump 判据', () => {
+  it('固件两形态（配平 / 未配平）都判 true —— 事故回合的真实 text 原文', () => {
+    expect(endsWithToolCallEcho(MD_FENCE_ECHO_BALANCED_TEXT)).toBe(true);
+    expect(endsWithToolCallEcho(MD_FENCE_ECHO_UNPAIRED_TEXT)).toBe(true);
+  });
+
+  it('dump 之后仍有正文 → false（只认末位；中途 dump 是自愈续跑，不是停摆）', () => {
+    const t = L(
+      '```call:default_api:write{i:x,j:y}',
+      'PUT 1.=1:',
+      '```',
+      '',
+      'dump 之后我继续把剩下的工作做完，下面是结论。',
+    );
+    expect(endsWithToolCallEcho(t)).toBe(false);
+  });
+
+  it('真代码块内展示回执（```txt / 未配对 info）→ false（示例引用不是 dump）', () => {
+    // 已配平的非回执围栏
+    expect(endsWithToolCallEcho(L('```txt', 'call:default_api:edit{i:x}', '```'))).toBe(false);
+    // 未配对非回执开栏（回执行落其后）
+    expect(endsWithToolCallEcho(L('```txt', 'call:x{y}'))).toBe(false);
+  });
+
+  it('无签名 / 签名只在行内提及 → false（行首锚定排除正文提及）', () => {
+    expect(endsWithToolCallEcho('普通正文，不含任何签名。')).toBe(false);
+    expect(endsWithToolCallEcho('前文提到 call:default_api:edit{i:x} 这个形态，不做展开。')).toBe(false);
+  });
+
+  it('长前文 + 固件尾（dump 跨帧拼接）→ true（尾沿判据不被前文长度吃掉）', () => {
+    expect(endsWithToolCallEcho(`${'B'.repeat(70 * 1024)}\n${MD_FENCE_ECHO_UNPAIRED_TEXT}`)).toBe(true);
   });
 });
 
@@ -286,7 +741,7 @@ describe('normalizeMarkdownForRender — 零误伤红线', () => {
     expect(shouldRenderCodeBlockAsProse(L('## 标题', '1. 第一', '2. 第二'), 'html')).toBe(false);
     // 非豁免语言 + 正文结构 → 兜底降级
     expect(shouldRenderCodeBlockAsProse(L('## 标题', '1. 第一', '2. 第二'), 'ts')).toBe(true);
-    // 裸围栏一律不降级（ASCII 示意图 / 线框稿的合法展示形态）
+    // 裸围栏 + 非报告正文（标题/列表）→ 不降级（ASCII 示意图 / 线框稿的合法展示形态）
     expect(shouldRenderCodeBlockAsProse(L('## 标题', '1. 第一', '2. 第二'), '')).toBe(false);
   });
 

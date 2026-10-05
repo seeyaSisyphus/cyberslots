@@ -1,14 +1,20 @@
 /**
- * 协议级原生交接的**真 codec** 接线回归（SessionManager 侧）。
+ * 协议级原生交接的**真 codec** 接线回归（SessionManager 侧，**v2**）。
  *
  * 与 `SessionManager.nativeInject.test.ts` 的分工：那个文件用 `vi.mock('./codec')` 注入
  * **假**协议级 codec，锁住流程骨架（不依赖任何真实现）；本文件**不动注册表**，跑的是
  * 真注册表 + 真 `opencodeNativeCodec`，只在**传输层**换成假协议服务端 ——
- * 覆盖「真 codec 与骨架拼起来能不能跑」这一层（事件编码 → replay → 回读校验 →
+ * 覆盖「真 codec 与骨架拼起来能不能跑」这一层（编码 → 删占位 → 导入 → 回读校验 →
  * 回执/公告/回落）。
  *
+ * v1→v2 的差异（本册随之重写）：v1 走 `/sync/replay` 事件流 + seq 紧邻；v2 走
+ * `POST /api/experimental/session/import` 交一份 `{info,messages}`。故 v1 的
+ * 「seq 从 1 紧邻递增」「非空会话取下一号」两条断言在 v2 **没有对应物**（v2 是
+ * 整体建会话，不存在 seq 概念），换成 v2 的两条真语义：**先删占位再导入** 与
+ * **回读 id 校验**。
+ *
  * 安全：不 spawn opencode、不碰 `~/.local/share/opencode`（传输层全是内存假实现），
- * 真机端到端另见 `.dev/probe-opencode-codec.mjs`。
+ * 真机端到端另见 `.dev/ocv2-probe/probe-import.mjs`。
  */
 
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -23,7 +29,7 @@ vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 
 
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { worktreeService } from '../worktree/WorktreeService';
-import type { OpencodeInjectTransport, OpencodeModelRef, OpencodeReplayEvent } from './codec/opencodeCodec';
+import type { OpencodeImportPayload, OpencodeV2InjectTransport } from './codec/opencodeCodec';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -119,9 +125,17 @@ const systemDetails = (sm: SessionManager, id: string): string[] =>
     .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).detail ?? '');
 
 const userMsg = (n: number): UnifiedMessage => ({ kind: 'user', id: `u${n}`, turnId: n, text: `提问 ${n}`, createdAt: n });
-const textMsg = (n: number, text = `回答 ${n} 的内容`): UnifiedMessage => ({ kind: 'text', id: `a${n}`, turnId: n, text, streaming: false, createdAt: n });
+const textMsg = (n: number, text = `回答 ${n} 的内容`): UnifiedMessage => ({
+  kind: 'text',
+  id: `a${n}`,
+  turnId: n,
+  text,
+  streaming: false,
+  createdAt: n,
+});
 
-/** n 轮历史；第 1 轮带一次工具调用（验证工具回合也进了事件流）。 */
+/** n 轮历史；第 1 轮带一次工具调用（验证工具回合也进了 payload）。
+ *  每轮以 `turn_end` 收尾 —— 真实历史都是这个形状，且它映射为 v2 的 `idle` 边界。 */
 function history(n: number): UnifiedMessage[] {
   const out: UnifiedMessage[] = [];
   for (let i = 1; i <= n; i++) {
@@ -141,59 +155,55 @@ function history(n: number): UnifiedMessage[] {
       });
     }
     out.push(textMsg(i));
+    out.push({ kind: 'turn_end', id: `e${i}`, turnId: i, stopReason: 'end_turn', createdAt: i });
   }
   return out;
 }
 
-const MODEL: OpencodeModelRef = { providerID: 'opencode', modelID: 'nemotron-3.5-lightning-free' };
-
 /**
- * 假协议服务端（与真 server 同契约，逐条见 opencodeCodec.test.ts 的 fakeServer）：
- * seq 必须紧邻、replay 写读模型、回读按 id 物化。`failReplay` = 直接 500（真失败）。
+ * 假协议服务端（与真 server 同契约）：
+ *   · `import` 到**已存在**的 id → 409（真机实证）；
+ *   · 导入成功 → 把消息 id 记进读模型（回读据此核对）；
+ *   · `delete` → 清掉该 id；
+ *   · `failImport` → 直接 500（真失败）。
  */
-function fakeServer(opts: { failReplay?: boolean; knownSeq?: number } = {}) {
-  // knownSeq = 服务端已知的**末号**（下一条期望 knownSeq+1）：用来模拟「引擎会话里
-  // 已经有事件」（适配器建的会话并非白纸）。
-  let stored = opts.knownSeq ?? 0;
-  const batches: OpencodeReplayEvent[][] = [];
-  const rows = new Map<string, { info: Record<string, any>; parts: Record<string, any>[] }>();
-  const transport: OpencodeInjectTransport = {
-    async sessionModel() {
-      return MODEL;
-    },
-    async nextSeq() {
-      return stored + 1;
-    },
-    async replay(_sid, _dir, events) {
-      batches.push(events);
-      if (opts.failReplay) return { ok: false, status: 500, error: 'Internal Server Error' };
-      const first = events[0]!.seq;
-      if (first !== stored + 1) {
-        return { ok: false, status: 500, error: `Sequence mismatch for aggregate: expected ${stored + 1}, got ${first}` };
-      }
-      stored = events[events.length - 1]!.seq;
-      for (const e of events) {
-        if (e.type === 'message.updated.1') {
-          const info = e.data.info as Record<string, any>;
-          rows.set(info.id, { info, parts: [] });
-        } else {
-          const part = e.data.part as Record<string, any>;
-          rows.get(part.messageID)?.parts.push(part);
-        }
-      }
+function fakeServer(opts: { failImport?: boolean; failDelete?: boolean } = {}) {
+  const imported: OpencodeImportPayload[] = [];
+  const calls: string[] = [];
+  /** 已存在的会话 id（适配器 start() 建的占位）。 */
+  const live = new Set<string>();
+  /** 各会话已物化的消息 id。 */
+  const stored = new Map<string, string[]>();
+  const transport: OpencodeV2InjectTransport = {
+    async importSession(payload) {
+      calls.push('import');
+      const sid = String(payload.info.id);
+      if (opts.failImport) return { ok: false, status: 500, error: 'Internal Server Error' };
+      if (live.has(sid)) return { ok: false, status: 409, error: `Session already exists: ${sid}` };
+      live.add(sid);
+      stored.set(sid, payload.messages.map((m) => String(m.id)));
+      imported.push(payload);
       return { ok: true, status: 200 };
     },
-    async readMessages() {
-      return [...rows.values()].map((r) => ({ info: r.info, parts: r.parts }));
+    async deleteSession(sid) {
+      calls.push('delete');
+      if (opts.failDelete) return { ok: false, status: 500, error: 'nope' };
+      live.delete(sid);
+      stored.delete(sid);
+      return { ok: true, status: 204 };
+    },
+    async readMessageIds(sid) {
+      calls.push('read');
+      return stored.get(sid) ?? [];
     },
   };
   return {
     transport,
-    get batches() {
-      return batches;
-    },
-    get messages() {
-      return [...rows.values()];
+    calls,
+    /** 让假服务端先「已存在」某个 id（模拟适配器 start() 建的占位会话）。 */
+    markLive: (sid: string) => live.add(sid),
+    get imported() {
+      return imported;
     },
   };
 }
@@ -226,15 +236,14 @@ async function startRuntime(sm: SessionManager, live: Live): Promise<void> {
   await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
 }
 
-describe('协议级交接（真 opencode codec + 假传输层）', () => {
+describe('协议级交接（真 opencode v2 codec + 假传输层）', () => {
   it('★ fork：不预置 engineSessionId、不写种子，写**区间正确**的预置回执 + 持久化待注入标记', async () => {
     const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });
     const created = await forkToOpencode(sm);
     expect(created.engineSessionId).toBeUndefined();
     expect(created.contextSeed).toBeUndefined();
     expect(created.nativeHandoverPending).toBe('opencode');
-    // 预置回执（cron 台账在 fork 返回后立刻取它）：native:true ⇒ 不写 estTokens，
-    // 台账不会再出现「全量交接 2 轮 ≈0 tokens」（0 是 estimateSeedTokens(0) 的产物）。
+    // 预置回执（cron 台账在 fork 返回后立刻取它）：native:true ⇒ 不写 estTokens。
     expect(sm.handoverReceipt(created.id)).toEqual({
       mode: 'full',
       turns: 2,
@@ -249,49 +258,53 @@ describe('协议级交接（真 opencode codec + 假传输层）', () => {
     );
   });
 
-  it('★ 会话建好后注入：真 codec 把本分支历史经 replay 写进引擎会话，清标记 + 写回执 + 真账公告', async () => {
+  it('★ 会话建好后注入：真 codec 经 v2 import 写进引擎会话（**先删占位**），清标记 + 写回执 + 真账公告', async () => {
     const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });
     const created = await forkToOpencode(sm, 2);
     const live = liveSessions(sm).get(created.id)!;
     const srv = fakeServer();
+    // 适配器 start() 已用**同一个 id** 建了占位会话 —— 注入必须先删掉它（否则 409）。
+    srv.markLive('ses_real_engine_id');
     stubBuildAdapter(sm, 'ses_real_engine_id', srv.transport);
 
     await startRuntime(sm, live);
 
     expect(live.meta.engineSessionId).toBe('ses_real_engine_id');
     expect(live.meta.nativeHandoverPending).toBeUndefined();
-    // 注入的是**本分支自己的历史**：2 轮 user + 2 轮 assistant + 1 次工具
-    expect(srv.batches).toHaveLength(1);
-    const events = srv.batches[0]!;
-    const infos = events.filter((e) => e.type === 'message.updated.1').map((e) => e.data.info as Record<string, any>);
-    expect(infos.filter((i) => i.role === 'user')).toHaveLength(2);
-    expect(infos.filter((i) => i.role === 'assistant')).toHaveLength(3); // 1 工具 + 2 正文
-    // seq 从 1 紧邻递增、aggregateID = 引擎会话 id
-    events.forEach((e, i) => {
-      expect(e.seq).toBe(1 + i);
-      expect(e.aggregateID).toBe('ses_real_engine_id');
-    });
-    expect(events.some((e) => (e.data.part as Record<string, any>)?.type === 'tool')).toBe(true);
-    // 事件真的物化进了「引擎读模型」（假服务端的读模型里能看到注入的正文）
-    expect(JSON.stringify(srv.messages)).toContain('提问 2');
+    // ★ v2 顺序：先 delete 占位，再 import。
+    expect(srv.calls[0]).toBe('delete');
+    expect(srv.calls[1]).toBe('import');
+    // 注入的是**本分支自己的历史**：2 轮 user + 2 轮 assistant + 1 次工具 + 2 个回合边界
+    expect(srv.imported).toHaveLength(1);
+    const payload = srv.imported[0]!;
+    expect(String(payload.info.id)).toBe('ses_real_engine_id');
+    const users = payload.messages.filter((m) => m.type === 'user');
+    const assistants = payload.messages.filter((m) => m.type === 'assistant');
+    expect(users).toHaveLength(2);
+    // 助手消息：1 条工具回合 + 2 条正文回合 = 3
+    expect(assistants).toHaveLength(3);
+    // ★ 每轮的 turn_end 映射为 v2 的 `idle` 回合边界（引擎据此划分 turn）。
+    expect(payload.messages.filter((m) => m.type === 'idle')).toHaveLength(2);
+    // 工具内容块在场（v2 的 tool 块带 state.content）
+    expect(JSON.stringify(assistants)).toContain('"type":"tool"');
+    expect(JSON.stringify(assistants)).toContain('文件内容');
 
     // 回执（cron 台账据此如实披露；native:true ⇒ seedChars 不可当 token 用）
     expect(sm.handoverReceipt(created.id)).toMatchObject({ mode: 'full', turns: 2, native: true, seedChars: 0 });
     expect(sm.handoverReceipt(created.id)!.nativeStats).toMatchObject({ toolCalls: 1, images: 0 });
-    // 真账公告（opencode 的 `capability.images` 2026-09-23 起为 **true**（file part 已探针
-    // 实证）→ 公告与 claude/codex 同款，多报「K 张图片」子句；这里本批 0 张）
+    // 真账公告（opencode 的 `capability.images` 为 true → 公告多报「K 张图片」子句）
     expect(systemTexts(sm, created.id).some((t) => t.includes('✓ 原生注入完成：2 轮（1 次工具调用、0 张图片）'))).toBe(true);
     expect(live.meta.contextSeed).toBeUndefined(); // 成功 = 不回落
   });
 
-  it('★ 注入失败（replay 500）→ 清标记 + 回落文本种子 + compatAudit + 公告（不静默）', async () => {
+  it('★ 注入失败（import 500）→ 清标记 + 回落文本种子 + compatAudit + 公告（不静默）', async () => {
     const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });
     const { compatAudit } = await import('./compatAudit');
     const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
     try {
       const created = await forkToOpencode(sm, 3);
       const live = liveSessions(sm).get(created.id)!;
-      stubBuildAdapter(sm, 'ses_fail', fakeServer({ failReplay: true }).transport);
+      stubBuildAdapter(sm, 'ses_fail', fakeServer({ failImport: true }).transport);
 
       await startRuntime(sm, live);
 
@@ -301,9 +314,28 @@ describe('协议级交接（真 opencode codec + 假传输层）', () => {
       // 文案同 SessionManager.nativeInject.test.ts：只能报「未能核实」（客户端无法区分
       // 「真失败」与「已写入但读模型滞后」），并如实提示可能的重复上下文。
       expect(systemTexts(sm, created.id).some((t) => t.includes('⚠ 原生注入未能核实'))).toBe(true);
-      // 没走成原生档：预置回执一并撤掉（留着 native:true 会说「走了原生档」，
-      // 与事实「回落文本种子」相反）
+      // 没走成原生档：预置回执一并撤掉。
       expect(sm.handoverReceipt(created.id)).toBeUndefined();
+    } finally {
+      auditSpy.mockRestore();
+    }
+  });
+
+  it('★ 清占位失败 → 不硬导，按失败回落（不带着脏 id 撞 409）', async () => {
+    const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });
+    const { compatAudit } = await import('./compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const created = await forkToOpencode(sm, 2);
+      const live = liveSessions(sm).get(created.id)!;
+      const srv = fakeServer({ failDelete: true });
+      stubBuildAdapter(sm, 'ses_del_fail', srv.transport);
+
+      await startRuntime(sm, live);
+
+      expect(srv.calls).not.toContain('import'); // 没硬导
+      expect(live.meta.contextSeed).toContain('提问 1'); // 回落种子
+      expect(live.meta.nativeHandoverPending).toBeUndefined();
     } finally {
       auditSpy.mockRestore();
     }
@@ -328,18 +360,34 @@ describe('协议级交接（真 opencode codec + 假传输层）', () => {
     }
   });
 
-  it('★ 注入进**非空**引擎会话：起点取引擎给的下一号，不撞已有事件', async () => {
+  it('★ 回读缺条（200 但未物化）→ 按失败处理并回落种子', async () => {
     const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });
-    const created = await forkToOpencode(sm, 1);
-    const live = liveSessions(sm).get(created.id)!;
-    // 该会话已有事件（seq 1..5 已占用）→ 注入必须从 6 起，否则会撞 "Sequence mismatch"
-    const occupied = 5;
-    const srv = fakeServer({ knownSeq: occupied });
-    stubBuildAdapter(sm, 'ses_nonempty', srv.transport);
+    const { compatAudit } = await import('./compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const created = await forkToOpencode(sm, 2);
+      const live = liveSessions(sm).get(created.id)!;
+      // 导入「成功」但读模型恒空 —— 正是「200 ≠ 生效」的形态。
+      const transport: OpencodeV2InjectTransport = {
+        async importSession() {
+          return { ok: true, status: 200 };
+        },
+        async deleteSession() {
+          return { ok: true, status: 204 };
+        },
+        async readMessageIds() {
+          return [];
+        },
+      };
+      stubBuildAdapter(sm, 'ses_ghost', transport);
 
-    await startRuntime(sm, live);
+      await startRuntime(sm, live);
 
-    expect(srv.batches.at(-1)![0]!.seq).toBe(occupied + 1);
-    expect(live.meta.nativeHandoverPending).toBeUndefined();
+      expect(live.meta.contextSeed).toContain('提问 1'); // 回落种子
+      expect(live.meta.nativeHandoverPending).toBeUndefined();
+      expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', expect.stringContaining('native injection failed'));
+    } finally {
+      auditSpy.mockRestore();
+    }
   });
 });

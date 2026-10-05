@@ -13,6 +13,7 @@ import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
 
 import { useLocale, useT } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
+import { engineLabel as getEngineLabel, type EngineId as SharedEngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
@@ -169,6 +170,8 @@ export default function RaceTuneSheet({
 
   const engineLabel = (engine: string): string =>
     (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
+  const engineShortLabel = (engine: string): string =>
+    getEngineLabel(engine as SharedEngineId, { short: true });
   const modelLabel = (d: RoleDraft): string => {
     if (!d.modelId) return '';
     // claude 优先走别名映射（与桌面 modelOptions 同口径）；其余引擎回落目录 label。
@@ -290,7 +293,7 @@ export default function RaceTuneSheet({
                           className="ml-auto flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition active:scale-[0.97]"
                           style={{ background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
                         >
-                          <span className="truncate">{engineLabel(d.engine)}</span>
+                          <span className="truncate">{engineShortLabel(d.engine)}</span>
                           <ChevronDown size={11} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
                         </button>
                       </div>

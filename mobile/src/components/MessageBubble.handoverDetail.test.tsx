@@ -58,9 +58,11 @@ describe('MessageBubble 移动端切换引擎分割线与交接详情', () => {
       infoBtn!.click();
     });
 
-    // 弹出 ConfirmDialog
+    // 弹出 ConfirmDialog：通过 portal 挂载到 document.body 顶层（契约 55），不被父级 mask-image/overflow 限制
     const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement | null;
     expect(dialog).not.toBeNull();
+    expect(dialog!.parentElement).toBe(document.body);
+    expect(host.contains(dialog)).toBe(false);
     expect(dialog!.textContent).toContain('交接详情');
     expect(dialog!.textContent).toContain('全部 39 轮都在场，较早 13 条工具输出精简。');
   });

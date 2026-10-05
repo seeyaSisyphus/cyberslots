@@ -8,12 +8,15 @@
  *  ③ UserAttachments 首项不带 mt-1.5；纯图片提问时不带 mb-2（上下严格对称）；有后续内容时挂 mb-2 留出间隔；
  *  ④ 附件 + 数据卡混排时，附件挂 mb-2 与卡片隔开，卡片作为末位不带 mb-2。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import MessageItem from './MessageItem';
 import type { AnnotationSelection, UnifiedMessage } from '../../../shared/types';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 function userMsg(overrides: Partial<UnifiedMessage>): UnifiedMessage {
   return {
@@ -30,6 +33,7 @@ async function render(msg: UnifiedMessage): Promise<HTMLElement> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<MessageItem msg={msg} sessionId="test-session" />);
   });
@@ -37,6 +41,11 @@ async function render(msg: UnifiedMessage): Promise<HTMLElement> {
 }
 
 describe('提问气泡内卡片/附件边距对称契约', () => {
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    document.body.innerHTML = '';
+  });
+
   beforeEach(() => {
     Object.defineProperty(window, 'cyberslots', {
       value: {

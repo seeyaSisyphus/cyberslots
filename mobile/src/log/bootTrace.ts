@@ -37,8 +37,14 @@ const PREV_KEY = 'cs_mobile_boot_prev';
 const HIST_KEY = 'cs_mobile_boot_hist';
 /** 本次启动 id（写 sessionStorage：同窗口重建时仍在，跨窗口则空）。 */
 const SESSION_ID_KEY = 'cs_mobile_boot_id';
-/** index.html 内联探针写下的「页面 JS 执行前」快照。 */
+/** index.html 内联探针写下的「本次导航」快照（每次导航覆盖）。 */
 const BOOT0_KEY = 'cs_mobile_boot0';
+/** 导航链（内联探针**追加**，startBoot 消费后只留最后一条）。
+ *  为什么必须追加而非覆盖：只有链里保留了「上次导航」，才能发现**中间某次启动
+ *  根本没跑到 startBoot**（死在 bundle 解析/执行阶段）—— 那是最隐蔽的闪退形态。 */
+const NAVS_KEY = 'cs_mobile_navs';
+/** 导航链上限（防无限增长；正常一次导航一条，这里给足余量）。 */
+const NAVS_MAX = 8;
 
 const HIST_MAX = 8;
 const MARKS_MAX = 24;
@@ -69,6 +75,15 @@ function readJson<T>(key: string): T | null {
   }
 }
 
+/** 写任意 JSON（导航链用；失败静默 —— 取证系统绝不外抛）。 */
+function writeJson(key: string, value: unknown): void {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* ignore */
+  }
+}
+
 /** 写记录；超长或配额满时**渐进降级**，始终保住 lastMarkAt（分类主证据）。
  *
  *  为什么渐进而不是一步降到底：错误明细（errors）与里程碑序列（marks）恰恰是
@@ -87,9 +102,13 @@ function writeRecord(key: string, rec: BootRecord): void {
   };
   if (attempt(rec)) return;
   if (rec.errors && rec.errors.length > 0 && attempt({ ...rec, errors: [] })) return;
-  const noMarks: BootRecord = { ...rec, marks: {} };
-  if (attempt(noMarks)) return;
-  attempt(slimBootRecord(rec));
+  // **先试瘦身版再试清空 marks**（审核 M1）：顺序反了会出真 bug ——
+  // `{...rec, marks:{}}` 把 marks 清空后，分类判据 (靠 marks[connect_intent])
+  // 会把「打算连但没连上」的真闪退判成 clean 而**静默漏报**。
+  // `slimBootRecord` 恰好保住了 connectIntent/hiddenAt/ended 三个判据字段，
+  // 故它必须排在清空 marks 之前。
+  if (attempt(slimBootRecord(rec))) return;
+  attempt({ ...rec, marks: {} });
 }
 
 function round(n: number): number {
@@ -122,12 +141,67 @@ function safeSessionId(): string | null {
  */
 export function startBoot(): void {
   try {
-    const prev = readJson<BootRecord>(CUR_KEY);
-    // 轮转：上一条成为「上次记录」，供下次启动分类（本次分类完即用掉）。
-    if (prev) writeRecord(PREV_KEY, prev);
-
     const boot0 = readJson<Record<string, unknown>>(BOOT0_KEY);
     const sessionBootId = safeSessionId();
+    const prev = readJson<BootRecord>(CUR_KEY);
+
+    // 关键校验（2026-09-30 真机修正）：**中间那次启动可能根本没跑到这里**。
+    //
+    // 内联脚本在**每次导航**都往 NAVS_KEY 追加一条（而非覆盖），startBoot 跑到时
+    // 列表的最后一条就是本次导航（说明本次页面 JS 执行到了）；它**之前**的每一条
+    // 都代表一次「页面 JS 从未执行到本模块」的启动 —— 死在 bundle 解析/执行阶段，
+    // 连 startBoot 都没跑，是「打开就闪退」最极端也最隐蔽的形态。
+    // 这类启动不会留下 CUR_KEY，若不单独取证就是**零留痕**。
+    //
+    // 饱和处理（审核 B1）：链长上限 NAVS_MAX 与内联探针共享。链**已满**时，
+    // 早于链尾的条目都可能已被 `slice(-NAVS_MAX)` 裁掉过 —— 但仍要把当前链里
+    // 除链尾外的**全部**条目逐个取证（不能只看一条），否则连击时中间那些崩溃
+    // 会被静默跳过。链满意味着「最近 NAVS_MAX 次导航里至少 NAVS_MAX-1 次没跑到
+    // startBoot」，本身就是强异常信号，额外记一条饱和证据供排查。
+    const navs = readJson<Record<string, unknown>[]>(NAVS_KEY);
+    if (Array.isArray(navs) && navs.length > 1) {
+      const saturated = navs.length >= NAVS_MAX;
+      for (const n of navs.slice(0, -1)) {
+        const at = typeof n.at === 'number' && Number.isFinite(n.at) ? n.at : 0;
+        if (at <= 0) continue;
+        const synthetic: BootRecord = {
+          bootId: `boot0-${at.toString(36)}`,
+          startedAt: at,
+          t0: 0,
+          // buildAt 由内联探针异步从站点根 version.json 回填（见 index.html）——
+          // 它是判断「闪退是否只发生在某个版本」的唯一依据，必须随记录带上。
+          buildAt: typeof n.buildAt === 'string' ? n.buildAt : '',
+          navType: typeof n.navType === 'string' ? n.navType : 'unknown',
+          activationStart: typeof n.activationStart === 'number' ? n.activationStart : -1,
+          mode: n.mode === 'standalone' ? 'standalone' : 'browser',
+          // 心跳与内存证据（见 index.html 的存活心跳）：回答「进程死前还活多久、
+          // 当时 JS 堆多大、是否走过正常卸载」—— 这是区分「被系统杀」与
+          // 「正常卸载后没建连」的关键。
+          ...(typeof n.deviceMemory === 'number' && n.deviceMemory > 0 ? { deviceMemory: n.deviceMemory } : {}),
+          ...(typeof n.heartbeatAt === 'number' ? { heartbeatAt: n.heartbeatAt } : {}),
+          ...(typeof n.heartbeats === 'number' ? { heartbeats: n.heartbeats } : {}),
+          ...(typeof n.heapPeakMb === 'number' ? { heapPeakMb: n.heapPeakMb } : {}),
+          marks: {},
+          lastMark: 'boot0',
+          lastMarkAt: 0,
+          ...(saturated ? { chainSaturated: true as const } : {}),
+        };
+        // bfcache/prerender 恢复不是一次「新启动」：`activationStart > 0` 的条目
+        // 不该合成为崩溃（否则恢复失败会被误记成冷启动闪退，污染统计）。
+        if (synthetic.activationStart !== null && (synthetic.activationStart ?? 0) > 0) continue;
+        const v = classifyPrevBoot(synthetic, {
+          sessionBootId: typeof n.sessionBootId === 'string' ? n.sessionBootId : null,
+          navType: synthetic.navType ?? 'unknown',
+          gapMs: null,
+        });
+        if (shouldReportVerdict(v.outcome)) pushHistory(synthetic, v);
+      }
+    }
+    // 处理完清空：只保留本次导航，供下次启动比对。
+    writeJson(NAVS_KEY, Array.isArray(navs) && navs.length > 0 ? [navs[navs.length - 1]] : []);
+
+    // 轮转：上一条成为「上次记录」，供下次启动分类（本次分类完即用掉）。
+    if (prev) writeRecord(PREV_KEY, prev);
 
     // 分类上一条（需要上一条的 navType 与本次的导航事实分开看：这里分类的是
     // 「上一次运行为何结束」，导航事实来自 boot0 探针记录的**本次**导航类型）。
@@ -218,6 +292,13 @@ export function recordError(scope: string, err: unknown): void {
   }
 }
 
+/** 本次启动是否已到达 ready（页面确实可用过）。
+ *  供 pagehide 判定「能不能算正常结束」：未到 ready 就 pagehide 说明页面还没能
+ *  用就被收走，不能标 clean（否则真闪退被误判成正常结束）。 */
+export function reachedReady(): boolean {
+  return cur?.marks?.[BOOT_MARKS.ready] !== undefined;
+}
+
 /** 正常卸载（pagehide）时调用：标 clean，下次启动即判为正常结束。 */
 export function endBoot(): void {
   if (!cur) return;
@@ -235,9 +316,25 @@ export function endBoot(): void {
 function pushHistory(prev: BootRecord, verdict: BootVerdict): void {
   try {
     const hist = readJson<{ rec: BootRecord; verdict: BootVerdict }[]>(HIST_KEY) ?? [];
+    // bootId 去重：同一条崩溃记录在「首次发现」与「后续启动重读」时会走到这里
+    // 多次（CUR_KEY 在崩溃后仍留着那条未到 ready 的记录，每次启动都会重新分类它）。
+    // 不去重的话同一次闪退会被反复推入缓冲、反复上报。
+    if (hist.some((h) => h.rec.bootId === prev.bootId)) return;
     hist.push({ rec: prev, verdict });
     if (hist.length > HIST_MAX) hist.splice(0, hist.length - HIST_MAX);
-    window.localStorage.setItem(HIST_KEY, JSON.stringify(hist));
+    // 写失败降级（审核 M6）：不能只 catch 掉就完事 —— 配额满时后面每条标记都写不进，
+    // 取证链会**静默停摆**且无任何信号。逐级裁剪到写得进为止（保最新的优先）。
+    const write = (arr: typeof hist): boolean => {
+      try {
+        window.localStorage.setItem(HIST_KEY, JSON.stringify(arr));
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (let keep = hist.length; keep > 0; keep -= 1) {
+      if (write(hist.slice(-keep))) return;
+    }
   } catch {
     /* ignore */
   }
@@ -298,8 +395,9 @@ export function lastVerdict(): { outcome: BootOutcome; confidence: string } | nu
 /** 与 `mobile/public/sw.js` 保持一致的独立库（只存导航记录，与页面缓存分离）。 */
 const NAV_DB = 'cyberslots-diag';
 const NAV_STORE = 'nav';
-/** 单次回传最多带几条导航记录。 */
-const NAV_TRAIL_MAX = 8;
+/** 单次回传最多带几条导航记录。SW 现在每类各写一条（导航记录 + 成败记录），
+ *  故上限取 SW 侧 DIAG_MAX 的两倍，避免某一类被另一类挤掉。 */
+const NAV_TRAIL_MAX = 48;
 
 /**
  * 读取 Service Worker 记下的导航取证。

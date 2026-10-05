@@ -126,7 +126,60 @@ swipe-root ─┤
 ## 7. 已知边界
 
 - **归档会话无法重命名**：手机端 ⋯ 菜单不显示「重命名对话」给已归档会话（无入口），服务端 `requireRemoteSession` 在已归档会话上仍放行 rename（一致性约束由 UI 层负责）；
-- **乐观移除与 `listChanged` 推送可能短暂不一致**：动画期（≈360ms）内 `sessions` 列表已不含该条、但 `metaBySession`/消息缓存可能仍有 —— 不暴露给用户（无进入入口），`listChanged` 到达后整页 refetch 自动消除；
+- **乐观移除与 `listChanged` 推送可能短暂不一致（2026-10-01 已收口）**：动画期（≈360ms）内 `sessions` 列表已不含该条、但 `metaBySession`/消息缓存可能仍有 —— 此前因缺乏回声防护曾引发在途旧快照将已划走卡片重新写回首页的缺陷，现已由 §8 归档墓碑与请求代次机制彻底收口解决；
 - **赛马 busy 拦截依赖 `RaceManager` 注入**：未注入时（单测场景）退化为「仅会话级 busy 拦截」，与桌面 chatStore 行为不完全对齐（桌面赛马检查由 store 独立完成）—— 已知局限、生产环境 main/index.ts 已接线。
+
+## 8. 归档在途回声（旧快照复活）根治与墓碑 + 请求代次防护（2026-10-01 收口）
+
+用户反馈：「手机端有时候滑动归档对话，已经弹已归档 message 了，然后对话消失后又立刻回来了……是乐观更新，实际失败？怎么设计这种情况下的交互呢」。
+
+### 8.1 根因分析（功能设计遗漏收口）
+
+**不是「乐观更新实际失败」** —— 桌面端 RPC `session.setArchived` 本身执行完全成功。卡片「消失后又立刻回来（复活）」的根因是**在途回声与乱序回包竞态**：
+1. **归档操作自身的对账刷新存在延时**：桌面端处理归档后，`session.listChanged` 广播在主进程经过 ~1.1s 防抖合并才发出；
+2. **在途旧快照与推送逆向写回**：在用户左滑归档前或归档 RPC 往返期间，由后台任务、消息流或拉取触发的 `session.updated` 单条推送或 `session.list` 旧快照回包仍在网络中传输；
+3. **缺少回声抑制闸门**：移动端原 `archiveSession` 仅在本地做了一次 `sessions.filter` 乐观移除，但既有的 `upsertSession`（单条更新）、`refreshSessions` 及 `refreshAll`（整表拉取）均无归档过滤防护；在途的旧快照落地时直接整表替换或就地补回，且未同步更新 `archivedSessions`，造成卡片重新出现在首页列表、甚至两端列表同现；
+4. **请求代次乱序覆盖**：快速连续操作或网络抖动下，更早发出的 `session.list` 回包晚于更新的请求落地，导致陈旧列表直接整表覆盖最新状态。
+
+此问题本质上属于「只规划了乐观移除 + 失败回滚，未规划在途数据流回声防护与请求乱序让位机制」的**功能设计遗漏**。
+
+### 8.2 双重防御架构（mobile/src/store/remoteStore.ts）
+
+1. **归档墓碑（`archiveTombstones`，5s 窗口，模块级内存持久）**：
+   - **立碑时机**：在 `archiveSession(sessionId)` 乐观移除时立即调用 `burySession(sessionId)` 立起 5 秒墓碑（不等 RPC 返回，防止 RPC 往返期间在途旧回包插队复活）；
+   - **拦截入口**：
+     - `session.updated` / `upsertSession(summary)`：若 `isSessionBuried(summary.id)` 为真直接 return 丢弃；
+     - `refreshSessions()` / `refreshAll()`：在整表落地前执行 `sessions.filter(s => !isSessionBuried(s.id))` 剔除被埋会话；
+   - **解除时机（精准放行合法操作）**：
+     - 用户点击 Toast「撤销」（`onAction`）时先调用 `reviveSession(sessionId)`，保证随后的对账回包正常将卡片带回首页；
+     - 归档页还原（`restoreArchivedSession`）成功时调用 `reviveSession(sessionId)` 解除墓碑，防止后续刷新误当回声滤除；
+     - RPC 失败回滚（4009 会话忙碌、4011 锁定或网络故障）时先调用 `reviveSession(sessionId)`，再调用 `refreshSessions()` 确保回滚卡片顺利恢复并伴随错误 Toast 提示；
+   - **生命周期维护**：每次立碑与查询时执行惰性清扫（`Date.now() >= until` 自动从 Map 移除），防长会话内存泄露。
+
+2. **请求代次（`sessionListEpoch`）乱序让位机制**：
+   - 维护模块级自增请求代次 `sessionListEpoch`，`refreshSessions` 与 `refreshAll` 共用同一序列；
+   - 发起请求时递增并快照当前 `epoch`；
+   - 回包到达时校验 `epoch === sessionListEpoch`：
+     - 若代次落后（表明已有更新的列表请求在途发出），`refreshAll` 直接丢弃陈旧 `sessions` 的整表覆盖（其余无互踩的投影如 approvals/notifications 仍照常落地）；
+     - `refreshSessions` 代次落后直接放弃 set；
+   - 与 5s 墓碑形成互补闭环（代次管住「已有新请求」窗口，墓碑管住「新请求发出前在途旧回包」窗口）。
+
+### 8.3 研发规范沉淀
+
+根目录 `AGENTS.md` 沉淀第 287 条契约「移动端归档在途回声与乱序让位契约（强制）」。
+
+### 8.4 验证
+
+1. **针对性单元测试**：新增 `mobile/src/store/remoteStore.archiveEcho.test.ts`（9/9 PASS）：
+   - `burySession / reviveSession / isSessionBuried` 基础生命周期与 5s 过期自动放行；
+   - `refreshSessions` / `refreshAll` 落地时墓碑过滤刚归档会话；
+   - `upsertSession` 忽略墓碑内会话；
+   - `sessionListEpoch` 乱序回包放弃 sessions 整表覆盖；
+   - 归档 RPC 失败（4009 忙碌 / 4011 锁定）解除墓碑并回滚恢复卡片；
+   - Toast 撤销解除墓碑并将卡片恢复原位；
+   - 归档页还原解除墓碑并不受过滤。
+2. **端内回归测试**：`npx vitest run mobile/src/store/remoteStore.archiveEcho.test.ts mobile/src/store/remoteStore.subagentApplyStatus.test.ts`（23/23 PASS）；
+3. **类型检查**：`npm run typecheck:mobile`（`tsc -p mobile/tsconfig.json`）0 错误；
+4. **改动面检查**：`npm run scope:check` 通过，无越界。
 
 > [← 返回总览](../index.md)

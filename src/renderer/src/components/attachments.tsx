@@ -6,8 +6,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import ColumnOverlay from './ColumnOverlay';
-import { ChevronLeft, ChevronRight, Image as ImageIcon, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, CircleHelp, Image as ImageIcon, X } from 'lucide-react';
 import { BrandHero } from './brand';
+import { Tip } from './Tip';
 
 import { useT } from '../i18n';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
@@ -153,6 +154,7 @@ export function Lightbox({
   }
 
   const [view, setView] = useState<ZoomView>(FIT_VIEW);
+  const [dragging, setDragging] = useState(false);
   const viewportRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ px: number; py: number } | null>(null);
 
@@ -216,7 +218,8 @@ export function Lightbox({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     dragRef.current = { px: e.clientX, py: e.clientY };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    setDragging(true);
   };
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
     const d = dragRef.current;
@@ -229,6 +232,7 @@ export function Lightbox({
   };
   const endDrag = (): void => {
     dragRef.current = null;
+    setDragging(false);
   };
 
   if (!mounted) return null;
@@ -250,32 +254,11 @@ export function Lightbox({
       onClick={onClose}
     >
       <div
-        className={`flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-modal border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`relative flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-modal border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 工具条：缩放百分比 / 重置 / 同组计数 / 关闭 */}
-        <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-ui text-ink-faint">
-          <span className="w-12 tabular-nums">{Math.round(view.scale * 100)}%</span>
-          <button
-            onClick={() => setView(FIT_VIEW)}
-            className="rounded px-1.5 py-0.5 transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('reset')}
-          </button>
-          <span className="flex-1 truncate text-center text-[11px] text-ink-faint">{t('lightboxHint')}</span>
-          {dispCount > 1 && (
-            <span className="shrink-0 tabular-nums text-ink-soft">{`${dispIdx + 1} / ${dispCount}`}</span>
-          )}
-          <IconButton
-            bare
-            label={t('close')}
-            onClick={onClose}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-          >
-            <X size={15} />
-          </IconButton>
-        </div>
-        <div className="relative flex min-h-0 flex-1">
+        {/* 画布视口：铺满整窗，图片直通顶层并与外框大圆角自然贴合 */}
+        <div className="relative flex min-h-0 flex-1 w-full">
           <div
             ref={viewportRef}
             className="flex flex-1 cursor-grab items-center justify-center overflow-hidden active:cursor-grabbing"
@@ -328,6 +311,53 @@ export function Lightbox({
             </>
           )}
         </div>
+
+        {/* 底部中央悬浮控制岛（HUD）：去通栏硬线，极简轻量化胶囊，避让顶部正文，拖拽平移时智能淡出 */}
+        <div
+          data-testid="lightbox-hud"
+          className={`pointer-events-none absolute inset-x-12 bottom-3 z-10 flex justify-center transition-opacity duration-200 ${
+            dragging ? 'opacity-0' : 'opacity-100'
+          }`}
+        >
+          <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-line/60 bg-bg/85 px-3 py-1 shadow-lg backdrop-blur-md text-ui text-ink-faint">
+            <span className="w-11 tabular-nums font-mono text-xs text-ink">{Math.round(view.scale * 100)}%</span>
+            <span className="h-3 w-px bg-line/60" />
+            <button
+              type="button"
+              onClick={() => setView(FIT_VIEW)}
+              className="rounded-full px-1.5 py-0.5 text-xs text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+            >
+              {t('reset')}
+            </button>
+            {dispCount > 1 && (
+              <>
+                <span className="h-3 w-px bg-line/60" />
+                <span className="shrink-0 tabular-nums font-mono text-xs text-ink-soft">{`${dispIdx + 1} / ${dispCount}`}</span>
+              </>
+            )}
+            <span className="h-3 w-px bg-line/60" />
+            <Tip content={t('lightboxHint')} side="top">
+              <button
+                type="button"
+                aria-label={t('lightboxHint')}
+                className="flex items-center text-ink-faint transition hover:text-ink"
+              >
+                <CircleHelp size={13} />
+              </button>
+            </Tip>
+          </div>
+        </div>
+
+        {/* 右上角同心圆角关闭按钮：与外框 24px 圆角严格同心（R_outer - R_btn = 24 - 16 = 8px） */}
+        <IconButton
+          bare
+          label={t('close')}
+          tipSide="bottom"
+          onClick={onClose}
+          className="absolute right-2 top-2 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-line/60 bg-bg/85 text-ink-faint shadow-md backdrop-blur-md transition hover:bg-bg hover:text-ink active:scale-95"
+        >
+          <X size={15} />
+        </IconButton>
       </div>
     </ColumnOverlay>
   );

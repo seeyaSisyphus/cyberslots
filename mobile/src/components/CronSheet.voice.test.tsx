@@ -7,7 +7,7 @@
  * 3. 实时转写文字并在停止录音后精准写回 Prompt 输入框；
  * 4. 录音中直接点击「保存」按钮，自动收录转写文本并提交。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -75,6 +75,9 @@ import CronSheet from './CronSheet';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 describe('CronSheet 定时任务创建输入框语音输入', () => {
   let host: HTMLDivElement;
 
@@ -105,11 +108,13 @@ describe('CronSheet 定时任务创建输入框语音输入', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
   });
 
   it('新建定时任务时 Prompt 输入框显示语音输入按钮，点击后开始录音并展示 VoiceInputOverlay', async () => {
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<CronSheet open={true} onClose={() => undefined} initialCreate={true} />);
@@ -157,6 +162,7 @@ describe('CronSheet 定时任务创建输入框语音输入', () => {
 
   it('录音中直接点击保存按钮，自动收录转写文本并提交', async () => {
     const root = createRoot(host);
+    roots.push(root);
     const callSpy = vi.spyOn(client, 'call').mockResolvedValue({ id: 'new-task-id' } as never);
 
     await act(async () => {

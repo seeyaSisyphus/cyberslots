@@ -1,14 +1,23 @@
 /**
- * OpencodeServerHost — 懒启动的单例 `opencode serve` 宿主。
+ * OpencodeServerHost — 懒启动的单例 `opencode serve` 宿主（**v2 协议**）。
  *
  * 全部 opencode 会话共享一个 server 进程（opencode 官方设计即单实例、
  * 按请求 x-opencode-directory 头路由多目录）。生命周期模式沿用
  * 共用模式：starting promise 去重、exit 自清理、退出树杀；不做
  * 周期健康守护 —— 进程挂了走「error 态 + 下次操作懒重启」。
  *
- * 安全：serve 未设 OPENCODE_SERVER_PASSWORD 时 127.0.0.1 上无鉴权，
- * 本机任意进程可驱动它 —— 这里每次启动生成随机密码注入 env，所有
- * 请求带 Basic auth 头（用户名固定 opencode，见 opencode ServerAuth）。
+ * **v2 迁移要点（探针 2026-09-30 / v2.0.20 实测）**：
+ *   · ready 行未变：`server listening on http://…`（现有正则直接复用）；
+ *   · 鉴权未变：Basic / `OPENCODE_SERVER_PASSWORD` env 仍被采纳
+ *     （但 v2 **不再打印** `server password …` 明文行，故只能自备密码）；
+ *   · `x-opencode-directory` 头仍有效；
+ *   · 健康检查 `/global/health` → **`/api/info`**；
+ *   · 模型目录 `/config/providers` → **`/api/model`**，且**形状全变**；
+ *   · 未注册路径回 **200 + SPA HTML** —— 所有响应必须验 content-type，
+ *     否则协议错配会伪装成「引擎没数据」（红线 #1）。
+ *
+ * 安全：serve 未设密码时 127.0.0.1 上无鉴权，本机任意进程可驱动它 ——
+ * 这里每次启动生成随机密码注入 env，所有请求带 Basic auth 头。
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -20,8 +29,9 @@ import type { OpencodeCatalog, OpencodeModelEntry } from '@shared/types';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
-import { resolveOpencodeCli } from './resolveOpencode';
+import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
 import { opencodeFetch, opencodeFetchWithTimeout } from './opencodeHttp';
+import { OC_V2_ROUTES, looksLikeHtml } from './opencodeProtocol';
 
 const READY_TIMEOUT_MS = 30_000;
 
@@ -39,6 +49,7 @@ export class OpencodeServerHost {
   private readonly stderrTail: string[] = [];
   /** 当前/期望的 OPENCODE_CONFIG_CONTENT（全局作用域；key=JSON 指纹）。 */
   private subagentConfig: { content: string; key: string } | undefined;
+  /** v2 需要 `agents` 键（v1 是 `agent`）—— 由 config 构建方决定，这里只记录来源。 */
 
   /** 全局子代理配置的实时来源（SessionManager 注入）：每次 spawn 现取，
    *  避免 host 长期持有「打开设置页那一刻」的旧快照。 */
@@ -60,7 +71,7 @@ export class OpencodeServerHost {
     return this.baseUrl;
   }
 
-  /** 请求头：Basic auth + directory 路由。 */
+  /** 请求头：Basic auth + directory 路由（v2 同名头，实测有效）。 */
   headers(directory?: string): Record<string, string> {
     const h: Record<string, string> = {
       Authorization: `Basic ${Buffer.from(`opencode:${this.password}`).toString('base64')}`,
@@ -96,6 +107,10 @@ export class OpencodeServerHost {
   }
 
   private async start(): Promise<string> {
+    // v1 CLI 会被 v2 路径静默喂成「零事件」——启动前显式拒绝，给出可行动文案。
+    const bad = rejectNonV2(probeCliVersion());
+    if (bad) throw new Error(bad);
+
     const port = await findFreePort();
     this.password = randomBytes(16).toString('hex');
     // 显式传自选空闲端口 —— 不用 `--port 0`（其语义是「优先抢 4096」，
@@ -106,12 +121,12 @@ export class OpencodeServerHost {
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          OPENCODE_SERVER_PASSWORD: this.password,
-          OPENCODE_EXPERIMENTAL_PLAN_MODE: '1',
-          ...(this.subagentConfig?.content ? { OPENCODE_CONFIG_CONTENT: this.subagentConfig.content } : {}),
-        },
+      env: {
+        ...process.env,
+        // v2 仍认 OPENCODE_SERVER_PASSWORD（实测 200），且**不再回打明文密码行**。
+        OPENCODE_SERVER_PASSWORD: this.password,
+        ...(this.subagentConfig?.content ? { OPENCODE_CONFIG_CONTENT: this.subagentConfig.content } : {}),
+      },
     });
     this.child = child;
     this.stderrTail.length = 0;
@@ -135,7 +150,7 @@ export class OpencodeServerHost {
       }
     });
 
-    // 就绪 = stdout 打印 "opencode server listening on http://…"（openchamber 同款解析）。
+    // 就绪 = stdout 打印 "server listening on http://…"（v2 同格式，实测未变）。
     const url = await new Promise<string>((resolve, reject) => {
       let buf = '';
       const timer = setTimeout(
@@ -157,7 +172,7 @@ export class OpencodeServerHost {
       });
       child.once('error', (err) => {
         clearTimeout(timer);
-        reject(new Error(L(`无法启动 opencode CLI: ${err.message}（未安装？运行 npm i -g opencode-ai）`, `Failed to launch the opencode CLI: ${err.message} (not installed? run npm i -g opencode-ai)`)));
+        reject(new Error(L(`无法启动 opencode CLI: ${err.message}（未安装？运行 npm i -g @opencode/cli）`, `Failed to launch the opencode CLI: ${err.message} (not installed? run npm i -g @opencode/cli)`)));
       });
     }).catch((err) => {
       if (this.child === child) {
@@ -168,7 +183,7 @@ export class OpencodeServerHost {
       throw err;
     });
 
-    // /global/health 双确认（就绪行之后通常立即通过）。
+    // `/api/info` 双确认（就绪行之后通常立即通过）。
     await this.waitHealthy(url);
     this.baseUrl = url;
     log.info('host.opencode', 'serve ready', { url });
@@ -179,7 +194,7 @@ export class OpencodeServerHost {
     const deadline = Date.now() + 10_000;
     for (;;) {
       try {
-        const res = await opencodeFetchWithTimeout(`${url}/global/health`, { headers: this.headers() }, 8_000);
+        const res = await opencodeFetchWithTimeout(`${url}${OC_V2_ROUTES.info}`, { headers: this.headers() }, 8_000);
         if (res.ok) return;
       } catch {
         /* retry */
@@ -190,29 +205,57 @@ export class OpencodeServerHost {
   }
 
   /**
-   * 模型目录：GET /config/providers（= 已连接 + 启用的可用集，含 zen
-   * 免费模型；绝不是 /provider 的 models.dev 全目录），按 server 代次缓存。
+   * 模型目录：`GET /api/model`（v2）。v2 把「已连接 + 启用的可用集」直接给在
+   * 这个端点（v1 是 `/config/providers`），返回 `{location, data:[…]}`
+   * 信封（v1 是 `{providers:{…}, default:{…}}` 裸对象）。
    *
-   * force（用户显式点 ↻）= 重启 serve 进程再拉：opencode 无配置文件
-   * watcher，运行中实例握着旧快照（实测改 opencode.json 后仅重新 fetch
-   * 拿不到新模型）；会话服务端持久化 + adapter 懒重连，重启无损。
+   * ⚠ **冷启动竞态（真机实测，2026-09-30）**：server ready 后**首次**调用该端点
+   * 会回 `200 + {data:[]}`，隔 ~300ms 再调就是 79 条 —— location 是**惰性加载**的。
+   * 若把这次空结果按「按 server 代次缓存」写进 `catalogCache`，整个 server 生命周期
+   * 都会显示「没有模型」（用户侧表现为选择器空、模型校验失败回退），且**不再自愈**。
+   * 故：**空目录不缓存**，并在短窗口内重试几次等 location 就绪。
+   *
+   * ⚠ **`force` 会重启进程**（语义是「用户显式点 ↻」）—— **目录刷新事件绝不能传它**：
+   * 那些事件会在回合进行中到达，重启会把在跑的回合连同子进程一起杀掉
+   * （真机 e2e 实测，2026-09-30）。目录刷新走 `refresh`。
+   *
+   * @param force   用户显式点 ↻：**重启 serve** 再拉（应对引擎握着旧快照且无 watcher）。
+   * @param refresh 目录变更事件触发的**就地重拉**：跳过缓存但**不重启**进程。
    */
-  async getCatalog(force = false): Promise<OpencodeCatalog> {
+  async getCatalog(force = false, refresh = false): Promise<OpencodeCatalog> {
     if (force && this.child) this.stop();
     await this.ensure();
-    if (!force && this.catalogCache && this.catalogCache.gen === this.generation) {
+    if (!force && !refresh && this.catalogCache && this.catalogCache.gen === this.generation) {
       return this.catalogCache.catalog;
     }
-    try {
-      const res = await opencodeFetchWithTimeout(`${this.baseUrl}/config/providers`, { headers: this.headers() }, 12_000);
-      if (!res.ok) throw new Error(`GET /config/providers → ${res.status}`);
-      const body = (await res.json()) as Json;
-      const catalog = normalizeCatalog(body);
-      this.catalogCache = { gen: this.generation, catalog };
-      return catalog;
-    } catch (err) {
-      return { models: [], defaults: {}, error: err instanceof Error ? err.message : String(err) };
+    let lastEmpty: OpencodeCatalog | undefined;
+    // 首次空 = location 未就绪；重试窗口 ~1.5s（实测第二次即可拿到）。
+    for (let attempt = 0; attempt < 6; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 300));
+      let catalog: OpencodeCatalog;
+      try {
+        const res = await opencodeFetchWithTimeout(`${this.baseUrl}${OC_V2_ROUTES.models}`, { headers: this.headers() }, 12_000);
+        if (!res.ok) throw new Error(`GET ${OC_V2_ROUTES.models} → ${res.status}`);
+        const raw = await res.text();
+        // v2 对未知路径回 SPA HTML + 200 —— 必须显式挡，不能当空目录吞掉。
+        if (looksLikeHtml(raw)) {
+          throw new Error(`GET ${OC_V2_ROUTES.models} 返回 HTML（协议不符：需要 opencode v2 的 /api 面）`);
+        }
+        catalog = normalizeCatalog(JSON.parse(raw) as Json);
+      } catch (err) {
+        return { models: [], defaults: {}, error: err instanceof Error ? err.message : String(err) };
+      }
+      if (catalog.models.length > 0) {
+        this.catalogCache = { gen: this.generation, catalog };
+        return catalog;
+      }
+      // 空目录：先留着，重试；窗口走完仍空才认账（且**不缓存** —— 下次调用再试）。
+      lastEmpty = catalog;
     }
+    log.warn('host.opencode', 'model catalog is empty after retries — location may not be ready', {
+      url: this.baseUrl,
+    });
+    return lastEmpty ?? { models: [], defaults: {} };
   }
 
   stop(): void {
@@ -232,56 +275,71 @@ export class OpencodeServerHost {
 
 // ------------------------------------------------------------- normalize
 
-/** /config/providers → OpencodeModelEntry[]（探针 1.17.18 实测结构）。 */
+/** v2 `GET /api/model` → OpencodeCatalog。
+ *
+ * v1→v2 形状差异（探针 v2.0.20 实测 79 模型）：
+ *   · 信封：`{location, data:[…]}`（v1 `{providers:{…}, default:{…}}`）
+ *   · 模型标识：`id` = modelID，`providerID` 平铺在条目上（v1 按 provider 分组的
+ *     `models` 映射，slug 要自己拼 `providerID/modelID`）
+ *   · 能力：`capabilities:{tools:boolean, input:[…], output:[…]}`（v1 的
+ *     `capabilities.{toolcall,reasoning,attachment}` 三个布尔）
+ *   · 窗口：`limit:{context,input,output}`（v1 `limit.context`）
+ *   · 档位：`variants:[{id,settings}]`（v1 `variants` 的**键**）
+ *   · 定价：`cost:[{input,output,cache:{read,write},tier?}]`（v1 扁平 `cost.{input,output}`）
+ */
 function normalizeCatalog(body: Json): OpencodeCatalog {
-  const providers = Array.isArray(body.providers) ? (body.providers as Json[]) : [];
-  const defaults = (body.default ?? {}) as Record<string, string>;
+  const rows = Array.isArray(body.data) ? (body.data as Json[]) : [];
   const models: OpencodeModelEntry[] = [];
-  for (const p of providers) {
-    const providerID = String(p.id ?? '');
-    const providerName = String(p.name ?? providerID);
-    // 自定义 provider（opencode.json 里手写的）不在 models.dev 定价库里，
-    // opencode 会把 cost 默认填 0（provider.ts 的 ?? 0 兑底）—— 那不是
-    // 真免费而是「未定价」，抹成 undefined 免得渲染层误打免费标。
-    const custom = p.source === 'custom';
-    const modelMap = (p.models ?? {}) as Record<string, Json>;
-    for (const [modelID, m] of Object.entries(modelMap)) {
-      const caps = (m.capabilities ?? {}) as Json;
-      const limit = (m.limit ?? {}) as Json;
-      const cost = (m.cost ?? {}) as Json;
-      const variants = (m.variants ?? {}) as Json;
-      const efforts = Object.keys(variants);
-      const input = (caps.input ?? {}) as Record<string, unknown>;
-      const output = (caps.output ?? {}) as Record<string, unknown>;
-      const costInput = numOr(cost.input);
-      const costOutput = numOr(cost.output);
-      const unpriced = custom && costInput === 0 && costOutput === 0;
-      models.push({
-        slug: `${providerID}/${modelID}`,
-        providerID,
-        providerName,
-        modelID,
-        displayName: m.name ? String(m.name) : undefined,
-        contextWindow: numOr(limit.context),
-        inputModalities: modalities(input),
-        outputModalities: modalities(output),
-        efforts: efforts.length ? efforts : undefined,
-        toolCall: boolOr(caps.toolcall),
-        reasoning: boolOr(caps.reasoning),
-        attachment: boolOr(caps.attachment),
-        costInput: unpriced ? undefined : costInput,
-        costOutput: unpriced ? undefined : costOutput,
-      });
-    }
+  const defaults: Record<string, string> = {};
+
+  for (const m of rows) {
+    const providerID = String(m.providerID ?? '');
+    const modelID = String(m.modelID ?? m.id ?? '');
+    if (!providerID || !modelID) continue;
+
+    const caps = (m.capabilities ?? {}) as Json;
+    const limit = (m.limit ?? {}) as Json;
+    const variants = Array.isArray(m.variants) ? (m.variants as Json[]) : [];
+    const efforts = variants.map((v) => String(v.id ?? '')).filter(Boolean);
+
+    // 定价：v2 是分档数组，取**首档**（无 tier 的基础档）作展示价；
+    // 全 0 且 provider 为本地自定义时按「未定价」抹成 undefined（同 v1 口径）。
+    const cost = Array.isArray(m.cost) ? (m.cost as Json[]) : [];
+    const base = (cost.find((c) => !c.tier) ?? cost[0] ?? {}) as Json;
+    const costInput = numOr(base.input);
+    const costOutput = numOr(base.output);
+    const unpriced = costInput === 0 && costOutput === 0;
+
+    models.push({
+      slug: `${providerID}/${modelID}`,
+      providerID,
+      providerName: String(m.providerName ?? m.providerID ?? providerID),
+      modelID,
+      displayName: m.name ? String(m.name) : undefined,
+      contextWindow: numOr(limit.context),
+      inputModalities: strArray(caps.input),
+      outputModalities: strArray(caps.output),
+      efforts: efforts.length ? efforts : undefined,
+      toolCall: boolOr(caps.tools),
+      // v2 无独立 reasoning 布尔：有档位（variants）即视为可推理 —— 与
+      // renderer effort 选择器的判据一致（`efforts` 非空才出档位控件）。
+      reasoning: efforts.length ? true : undefined,
+      // v2 capabilities.input 用模态数组表达附件能力（含 pdf/image）。
+      attachment: strArray(caps.input)?.some((x) => x !== 'text') ?? undefined,
+      costInput: unpriced ? undefined : costInput,
+      costOutput: unpriced ? undefined : costOutput,
+    });
+    // `defaults` 的 v1 语义是「providerID → 默认 modelID」；v2 的默认值走
+    // 独立端点 `/api/model/default`（单条），此处留空由消费方按需拉取。
   }
+
   return { models, defaults };
 }
 
-function modalities(flags: Record<string, unknown>): string[] | undefined {
-  const on = Object.entries(flags)
-    .filter(([, v]) => v === true)
-    .map(([k]) => k);
-  return on.length ? on : undefined;
+function strArray(v: unknown): string[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out = v.filter((x): x is string => typeof x === 'string');
+  return out.length ? out : undefined;
 }
 
 function numOr(v: unknown): number | undefined {
@@ -290,6 +348,15 @@ function numOr(v: unknown): number | undefined {
 
 function boolOr(v: unknown): boolean | undefined {
   return typeof v === 'boolean' ? v : undefined;
+}
+
+/** CLI 版本（惰性；失败不抛，返回 undefined 让版本门放行）。 */
+function probeCliVersion(): string | undefined {
+  try {
+    return probeOpencodeVersion();
+  } catch {
+    return undefined;
+  }
 }
 
 function findFreePort(): Promise<number> {

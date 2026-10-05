@@ -101,6 +101,27 @@
 
 ---
 
+## 4bis. 追加：桌面端「自定义回答」引擎门控收敛为能力面单一真源（2026-10-01，功能设计遗漏收口）
+
+**用户诉求**：在桌面端 **dsh 引擎**会话里，模型弹出「模型提问」卡，用户在卡片底部输入**自定义回答**（自由文本）并回车 —— 卡片却显示**「已跳过」**、引擎侧报 `ask_user_question failed`，而用户敲的那段文字跑到了输入框上方的**「等待发送」队列**里。
+
+**根因（功能设计遗漏）**：桌面 `src/renderer/src/components/PermissionSheet.tsx` 的 `QuestionCard.onNote` 里有一段**就地硬编码的引擎白名单**（`engine === 'kimi' | 'claude' | 'codex' | 'opencode' | 'omp'`），命中才走原生通道（`sessionAnswerPermission` 带 `note`），否则走**有损降级**：取消当前提问 + 原文 `enqueueTo` 排进发送队列。dsh 接入时**漏项** → 用户的自定义回答被降级成「取消 + 下一回合另起一问」。而 `DshAdapter.answerQuestionStep` 其实**完整消费** `note`（作为 `custom` 回喂引擎，`DshAdapter.ts:1453-1454`）。漏项无人拦得住，正是因为**「引擎是否支持自由文本回答」这条语义此前没有建档**。
+
+**落地细节**：
+
+1. **新增能力面 `askUserFreeText`**（`src/shared/engineCapabilities.ts`）—— 与既有 `askUserForm` 面（问「引擎会不会向用户提问」）**正交**的第二问：「提问卡上用户不敲预设、直接输自由文本时，这条回答能不能原样喂回引擎」。同时新增第 4 种接缝 **`adapter-param`**（「必填方法的可选参数是否被真正消费」）—— 因为 `answerPermission(requestId, optionId?, note?)` 是 `EngineAdapter` 的**必填**方法（headless 的 agy 也有、是空实现），「方法存在性」对 `note` 这一参数毫无区分力。
+2. **7 引擎逐格三态**：kimi / codex / opencode / omp / claude / dsh = `native`（各带可执行锚点）；antigravity = `unsupported`（`answerPermission(): void {}` 空体，不消费 `note`）。**note 独占答案**是六家统一语义（note 与 optionId 同时非空时一律以 note 为准、丢弃 optionId —— kimi `noteText ? other : …` / claude `noteText ?? …` / opencode `noteText ?? …` / omp `if (noteText) … else if` / codex `noteText ? [noteText] : …` / dsh `selected: noteText ? [] : …`），本面如实登记、不引入分叉。
+3. **渲染层改查真源**：新增导出谓词 `engineSupportsAskUserFreeText(engine)`（判据 `state === 'native'`），`PermissionSheet.onNote` 删除硬编码白名单改调它 —— **再加引擎不会再漏**（漏填能力表是 typecheck 红，`Record<EngineId, …>` 编译期穷举）。
+4. **门禁**：`test/engineCapabilityEmitParity.test.ts` 新增「参数型面 · 声明 ↔ 源码消费点对账」段（声明 native 的引擎源码里必须**真的读**了 `note`，unsupported 的必须没有；`stripComments` 先剥注释防「注释里抄一遍证据」的假绿通道），并加硬断言「`adapter-param` 面全集 == 已登记对账的那一个」（防将来新增面被静默漏核）；`test/conformance/capability.anchors.test.ts` 新增 6 条锚点（逐引擎断言**协议载荷**）+ 1 条「note 独占答案」锚点。
+5. **顺带修同缺陷类第二例**：`OpencodeAdapter.answerForm` 的取消判据由 `optionId === undefined` 改为 `!noteText && optionId === undefined` —— 此前「用户只敲自由文本、不选任何选项」会被当成取消整单（DELETE），自由文本被静默丢弃。
+6. **过时注释收口**：`src/shared/ipc.ts` 的 `AnswerPermissionRequest.note` 与 `src/main/engine/EngineAdapter.ts` 的 `answerPermission` 注释此前写「仅 kimi KAP 消费」—— 改为指向能力面 `askUserFreeText`。
+
+**验证**：`test/conformance/capability.anchors.test.ts`（含 7 条新锚点）、`test/engineCapabilityEmitParity.test.ts`、`test/engineCapabilities.test.ts`、`test/engineCapability.rules.test.ts`、`src/renderer/src/components/PermissionSheet.askFreeText.test.tsx`（3 例，含「dsh 走原生通道且不进队列」与「agy 维持降级」）、`src/main/engine/opencode/OpencodeAdapter.test.ts` 全绿；`npm run typecheck:node` / `typecheck:web` 零错误。**防假绿**：把 `PermissionSheet` 改回硬编码白名单 → dsh 条精准转红；把 opencode 判据改回 → 新用例转红。
+
+**待真机核验已收口（2026-10-04，真机实证后替换）**：上述 `value` 保留键猜测经 opencode v2.0.22 真机探针坐实**错误** —— `Form.Answer` 是 `Record<fields[].key, Value>`，保留键 `value` 会被服务端回 400 `Unknown form field: value`，选项与自由文本两条路**同时失效**。已按服务端字段 key 重组装并改为逐问出卡 + 收齐一次性提交，能力表 `evidence` 的 `unverified` 标注同步清除；详见本文档「追加」章节与 [04-14-opencode.md](04-14-opencode.md)。
+
+---
+
 ## 5. 验证结果
 
 1. **单元测试回归**：

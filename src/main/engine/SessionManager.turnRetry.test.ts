@@ -80,7 +80,13 @@ type RetryEntry = {
   timer?: ReturnType<typeof setTimeout>;
 };
 
-type TurnErrorEntry = { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean };
+type TurnErrorEntry = {
+  turnId: number;
+  source: 'client' | 'engine' | 'provider';
+  message: string;
+  quotaExhausted?: boolean;
+  code?: string;
+};
 
 const turnErrorOf = (sm: SessionManager): Map<string, TurnErrorEntry> =>
   (sm as unknown as { turnError: Map<string, TurnErrorEntry> }).turnError;
@@ -175,5 +181,80 @@ describe('SessionManager 回合自动重试状态机', () => {
     endTurn(sm, 's1', 1, 'error');
 
     expect(retriesOf(sm).has('s1')).toBe(false);
+  });
+});
+
+// ------------------------------------------------- 上游超窗拒收：真值回灌占用环
+
+/**
+ * 2026-09-30 事故锚点（会话「赛马继续按钮失效」）：同引擎换模型别名 = 换上游路由，
+ * 两条路由对同一段对话的计数可差 1.86×（chat 桥丢历史思考 → 环上 602.4k/60%；
+ * 协议直连原样转发 → 上游判 1,121,198 → 400）。此时请求发不出去，而占用卡仍显示
+ * 「没超」，压缩也救不了（压缩请求本身同样被拒）。修法：**拒收文案里的数字是这份
+ * 路由下唯一可信的真值**，回灌占用环 —— `used > size` 即双端超窗行条/输入框闸门的
+ * 唯一判据，故两端零新增 UI；同时盖语言无关的不可重试码（重试只是把同一份超大
+ * 请求原样再发一遍）。
+ */
+describe('SessionManager 上游超窗拒收的真值回灌', () => {
+  const OVERFLOW_400 =
+    "API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1153198 tokens (1121198 in the messages, 32000 in the completion). Please reduce the length of the messages or completion. (request_id: e0def8b7-d9c9-4ce5-96de-ff6dca8867be)";
+
+  type Sink = { forward: (id: string, e: EngineEvent) => void };
+  type Emitter = { onEngineEvent: (id: string, e: EngineEvent) => void; lastUsageSnapshot: Map<string, { used: number; size: number }> };
+
+  function captureFrames(sm: SessionManager): EngineEvent[] {
+    const frames: EngineEvent[] = [];
+    (sm as unknown as Sink).forward = (_id, e) => frames.push(e);
+    return frames;
+  }
+
+  it('★ 400 超窗：回灌 used=in the messages、size 用本层已知窗口、盖码且不起链', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    // 现场还原：旧路由的读数（1M 窗口、环上 60%）
+    (sm as unknown as Emitter).lastUsageSnapshot.set('s1', { used: 602_372, size: 1_000_000 });
+    const frames = captureFrames(sm);
+
+    (sm as unknown as Emitter).onEngineEvent('s1', {
+      type: 'error',
+      turnId: 17,
+      source: 'engine',
+      message: OVERFLOW_400,
+    });
+
+    // ① used 取「in the messages」（不含 32k completion 预留），size 由本层补齐 ——
+    //    不是文案里的 1048576：那是「这家上游怎么算」，与引擎/目录给的窗口不是一回事。
+    //    toContainEqual 是深比较 → 同时锁住「刻意不打 origin」（打了 origin 的帧会被
+    //    渲染层跳过满窗处置：降切/自动压缩，见 chatStore 的 usage.update 分支）。
+    expect(frames).toContainEqual({ type: 'usage.update', used: 1_121_198, size: 1_000_000 });
+    // ② 语言无关的不可重试码（中英文界面判定一致，不靠本地化文案正则）
+    expect(turnErrorOf(sm).get('s1')).toMatchObject({
+      turnId: 17,
+      source: 'engine',
+      code: 'context length exceeded',
+      message: OVERFLOW_400,
+    });
+    // ③ 该错误回合收尾不起重试链
+    endTurn(sm, 's1', 17, 'error');
+    expect(retriesOf(sm).has('s1')).toBe(false);
+  });
+
+  it('非超窗错误不动占用读数（429/503 照旧可重试）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    (sm as unknown as Emitter).lastUsageSnapshot.set('s1', { used: 602_372, size: 1_000_000 });
+    const frames = captureFrames(sm);
+
+    (sm as unknown as Emitter).onEngineEvent('s1', {
+      type: 'error',
+      turnId: 3,
+      source: 'provider',
+      message: 'API Error: Request rejected (429) · status code (no body)',
+    });
+
+    expect(frames.some((e) => e.type === 'usage.update')).toBe(false);
+    expect(turnErrorOf(sm).get('s1')?.code).toBeUndefined();
+    endTurn(sm, 's1', 3, 'error');
+    expect(retriesOf(sm).get('s1')).toMatchObject({ failedTurnId: 3, phase: 'waiting' });
   });
 });

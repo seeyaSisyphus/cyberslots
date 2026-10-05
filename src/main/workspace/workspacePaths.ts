@@ -8,9 +8,10 @@
  */
 
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, isAbsolute, normalize, resolve, sep } from 'node:path';
+import { isAbsolute, normalize, resolve, sep } from 'node:path';
 
 import type { WorkspaceInfo } from '@shared/types';
+import { workspaceDisplayName } from '@shared/workspaceName';
 
 import { L } from '../i18n';
 
@@ -80,10 +81,10 @@ export function workspaceFingerprint(roots: string[]): string {
   return roots.map((r) => workspacePathKey(r)).sort().join('\n');
 }
 
-/** 自动显示名：目录 basename 以 + 连接（重名时保留完整路径语义交由 UI tooltip）。 */
-export function workspaceDisplayName(roots: string[]): string {
-  return roots.map((r) => basename(r) || r).join(' + ');
-}
+/** 自动显示名（重名时保留完整路径语义交由 UI tooltip）。
+ *  实现已下沉 `@shared/workspaceName` —— 手机端新建弹窗的预览与主进程落库必须同一答案；
+ *  此处仅作主进程侧的具名转出，勿再抄一份 basename 版本。 */
+export { workspaceDisplayName };
 
 /** 在 settings.workspaces 中查找同集合工作区（精确匹配）。 */
 export function findWorkspacesByFingerprint(workspaces: WorkspaceInfo[], roots: string[]): WorkspaceInfo[] {

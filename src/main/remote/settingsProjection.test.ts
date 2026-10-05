@@ -101,6 +101,31 @@ describe('toPublicSettings — HTML 预览开关投影', () => {
     expect(pub.htmlPreviewExternalResources).toBe(true);
   });
 });
+
+describe('toPublicSettings — 模型展示黑名单投影', () => {
+  it('★ 缺省也**恒下发数组**（不是省略键）：手机端靠 undefined 判「桌面版本较旧」', () => {
+    // `undefined` = 电脑端没有这个功能 → 手机端整块只读；
+    // `[]` = 有功能、当前一个都没隐藏 → 手机端可写、列表全显示。
+    // 写成条件展开（空则省略）会让新手机端配旧桌面时**永久只读**。
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.opencodeHiddenModels).toEqual([]);
+    expect(pub.ompHiddenModels).toEqual([]);
+    expect(pub.opencodeHiddenModels).not.toBeUndefined();
+    expect(pub.ompHiddenModels).not.toBeUndefined();
+  });
+
+  it('显式值原样下发；显式空数组也是 []', () => {
+    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'] })))
+      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'] });
+    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: [] })).opencodeHiddenModels).toEqual([]);
+  });
+
+  it('antigravity 黑名单不下发（冻结期：不新增任何 agy 跨端面）', () => {
+    const pub = toPublicSettings(legacySettings({ antigravityHiddenModels: ['agy/x'] }));
+    expect(JSON.stringify(pub)).not.toContain('agy/x');
+    expect('antigravityHiddenModels' in pub).toBe(false);
+  });
+});
 /**
  * settingsProjection 子代理任务卡投影单测：UnifiedMessage(tool_call) →
  * RemoteMessage.task（桌面 TaskCard 同构视图）。回归锚点 ——
@@ -132,8 +157,38 @@ function toolMsg(partial: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>
   } as Extract<UnifiedMessage, { kind: 'tool_call' }>;
 }
 
-describe('toRemoteMessages 子代理任务卡投影', () => {
-  it('task 类调用携带 task 视图：进度/模型/统计/免审批标，摘要在 detail', () => {
+describe('toRemoteMessages 动态工作流卡投影（契约 76）', () => {
+  it('workflow 类调用随投影下发 workflow 视图，不剥离（否则手机端降级成普通工具行）', () => {
+    const msg = toolMsg({
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'deep-research',
+      content: {
+        workflow: {
+          name: 'deep-research',
+          status: 'in_progress',
+          phases: [{ title: 'Scope', agents: [{ id: 'a1', label: 'scope', state: 'running', tokens: 12 }] }],
+          agentsTotal: 1,
+          agentsDone: 0,
+          usage: { totalTokens: 12, toolUses: 2, durationMs: 300 },
+        },
+      },
+    });
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.workflow?.name).toBe('deep-research');
+    expect(out.workflow?.phases[0]?.title).toBe('Scope');
+    expect(out.workflow?.phases[0]?.agents[0]?.label).toBe('scope');
+    expect(out.workflow?.usage?.totalTokens).toBe(12);
+    // 非 workflow 调用不得携带该字段（防误投影）。
+    const plain = toolMsg({ toolKind: 'read', toolName: 'Read' });
+    const outPlain = toRemoteMessages([plain])[0];
+    if (!outPlain || outPlain.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(outPlain.workflow).toBeUndefined();
+  });
+});
+
+describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调用携带 task 视图：进度/模型/统计/免审批标，摘要在 detail', () => {
     const msg = toolMsg({
       content: {
         text: '审计结论：无重大问题',
@@ -625,5 +680,74 @@ describe('toRemoteMessages system 消息 detail 投影', () => {
     if (!out || out.kind !== 'system') throw new Error('kind mismatch');
     expect(out.text).toBe('⇄ 已切换引擎 Codex → Claude Code · 正文全留');
     expect(out.detail).toBe('全部 39 轮都在场，较早 13 条工具输出精简。');
+  });
+});
+
+describe('toRemoteMessages 报错卡分层信息投影', () => {
+  /**
+   * 手机端报错卡与桌面**同构**的信息基础：detail 不透传，手机就永远只能看到
+   * 一句话（本次改动的动机之一）。
+   */
+  it('★ detail 原样透传（source/code/status/raw），手机端与桌面同信息量', () => {
+    const out = toRemoteMessages([
+      {
+        kind: 'error',
+        id: 'err-1',
+        turnId: 3,
+        message: 'invalid_request_error: temperature must be <= 2',
+        createdAt: 1,
+        detail: {
+          source: 'provider',
+          code: 'invalid_request_error',
+          status: 400,
+          raw: { text: '{"error":{"message":"bad temperature"}}', chars: 34, truncated: false },
+        },
+      },
+    ])[0];
+    if (!out || out.kind !== 'error') throw new Error('kind mismatch');
+    expect(out.detail).toEqual({
+      source: 'provider',
+      code: 'invalid_request_error',
+      status: 400,
+      raw: { text: '{"error":{"message":"bad temperature"}}', chars: 34, truncated: false },
+    });
+  });
+
+  it('无 detail 的旧消息不带该字段（手机端维持旧观感）', () => {
+    const out = toRemoteMessages([
+      { kind: 'error', id: 'err-2', turnId: 1, message: 'boom', createdAt: 1 },
+    ])[0];
+    if (!out || out.kind !== 'error') throw new Error('kind mismatch');
+    expect(out.detail).toBeUndefined();
+    expect('detail' in out).toBe(false);
+  });
+});
+
+describe('toRemoteMessages 赛马结果卡投影（人工放行后手机端必须同构）', () => {
+  it('★ 交付态翻案后的卡字段原样带出（手机端不得降级为普通气泡）', () => {
+    const out = toRemoteMessages([
+      {
+        kind: 'user',
+        id: 'card-1',
+        turnId: 1,
+        text: '以下是刚完成的方案赛马结果，请阅读了解，后续我会就方案提问：\n\n【执行结果】审计未通过 · 修复 3 轮 · 已交付（人工放行）',
+        createdAt: 1,
+        raceResult: {
+          raceId: 'race-1',
+          prompt: '把闪烁修掉',
+          finalPlan: '# 方案\n步骤一',
+          version: 1,
+          delivered: true,
+          overridden: true,
+          auditPassed: false,
+          repairRound: 3,
+        },
+      } as UnifiedMessage,
+    ])[0];
+    if (!out || out.kind !== 'user') throw new Error('kind mismatch');
+    // 人工放行的两个字段都要在：手机端 overridden 派生判据依赖它们。
+    expect(out.raceResult).toMatchObject({ delivered: true, overridden: true, auditPassed: false, repairRound: 3 });
+    // 正文尾行同步翻案（导出/搜索/种子不再与卡片矛盾）。
+    expect(out.text).toContain('已交付（人工放行）');
   });
 });

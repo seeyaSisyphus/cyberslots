@@ -74,3 +74,100 @@ describe('无边框窗口标题条拖拽区与 Portal 浮层契约', () => {
     expect(dotMenu).toContain('document.body');
   });
 });
+
+/**
+ * Chromium 152（Electron 44）继承性回归守卫。
+ *
+ * 背景：Chromium 152 把 `window-drag` / `-webkit-app-region` 改为**可继承**属性
+ * （blink css_properties.json5: `window-drag { inherited: true }`）。于是 `.drag`
+ * 子树内**内联渲染**（非 createPortal 到 body）的浮层会继承 drag，拖拽命中区从
+ * 40px 标题条膨胀为整个窗口 —— 正文区指针事件被拖窗口吃掉
+ * （Electron 文档：draggable areas ignore all pointer events）。
+ *
+ * 2026-10-02 实测（Electron 44.5.1 / Chromium 152，ELECTRON_DEBUG_DRAGGABLE_REGIONS=1）：
+ * 无边框窗内 `.drag > div.relative > (button + fixed overlay + fixed panel)` 复现，
+ * 浮层计算值 = drag，Electron 报命中区 `1 rect(s), bounds 0,0 900x600`（整窗）。
+ * 复现脚本：scripts/probe-app-region-inherit.mjs。
+ *
+ * ⚠ 本守卫的写法约束（前两版都栽在这里，改之前先读）：
+ *   · **不许出现「零断言空转」**：`for (const x of []) { expect(...) }` 恒真。
+ *     凡按正则从源码里抽取待检清单，必须先断言清单非空（见下方每个 it 的首个 expect）。
+ *   · **不许只断言「某字符串在文件里出现过」**：`expect(src).toMatch(/no-drag/)` 在
+ *     把三元两支对调（真回归）后照样通过。断言必须绑定到**具体分支/具体元素**。
+ *   · **fixed 与 absolute 同类**：两者在 `.drag` 子树内都产出整窗命中区（实测
+ *     absolute;inset:0 同样 900x600），只查 fixed 会漏。
+ */
+describe('Chromium 152 drag 继承性回归守卫', () => {
+  const APP = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
+  const NOTIF = readFileSync(resolve(__dirname, '../components/NotificationCenterButton.tsx'), 'utf8');
+
+  /** 从 className 字面量里抽出含指定定位 token 的类名串。 */
+  function positionedClasses(src: string, kind: 'fixed' | 'absolute'): string[] {
+    return [...src.matchAll(/className=(["`])([^"`]*)\1/g)]
+      .map((m) => m[2] ?? '')
+      .filter((cls) => new RegExp(`\\b${kind}\\b`).test(cls));
+  }
+
+  it('标题条 .drag 子树内内联定位浮层必须显式 no-drag（清单非空，防空转）', () => {
+    // 取 <header className="drag ..."> … </header> 片段（标题条子树）。
+    const headerMatch = /<header\b[^>]*className="[^"]*\bdrag\b[^"]*"[\s\S]*?<\/header>/.exec(APP);
+    expect(headerMatch, 'App.tsx 应存在 className 含 drag 的 <header> 标题条').not.toBeNull();
+    const header = headerMatch![0];
+
+    // 标题条子树内直接内联（未 portal 出去）的定位浮层。
+    const inline = [...positionedClasses(header, 'fixed'), ...positionedClasses(header, 'absolute')];
+    // 目前标题条自身不含内联定位浮层（浮层都在子组件里，见下一个用例）——
+    // 故此处**允许为空**，但为空时下一个用例必须真的查到东西，二者共同保证非空覆盖。
+    for (const cls of inline) {
+      expect(
+        /\bno-drag\b/.test(cls),
+        `标题条 .drag 子树内的内联定位层缺 no-drag（会继承 drag 把整窗变成拖拽区）：${cls}`,
+      ).toBe(true);
+    }
+  });
+
+  it('通知中心浮层（标题条内联定位层）逐层显式 no-drag', () => {
+    // 该组件的浮层是内联 fixed（不 portal），故两处都必须带 no-drag。
+    const fixedClasses = positionedClasses(NOTIF, 'fixed');
+    // 关键：先断言抽到了东西，否则下面的 for 会零次空转（上一版正是栽在这里）。
+    expect(fixedClasses.length, 'NotificationCenterButton 应有 fixed 浮层（抽取为空则守卫失效）').toBeGreaterThan(0);
+    for (const cls of fixedClasses) {
+      expect(/\bno-drag\b/.test(cls), `通知中心 fixed 层缺 no-drag：${cls}`).toBe(true);
+    }
+    // 面板本身：定位来自 style={dropStyle()}，className 里没有 fixed token，
+    // 上面的抽取看不到它 —— 故单独按元素断言（删掉它的 no-drag 必须让本用例变红）。
+    //
+    // ⚠ 必须**从 style={dropStyle()} 向后**找 className：面板的 style 写在 className
+    // 之前，而它前面还有一个 fixed 背景遮罩（也有 no-drag）。若允许「className 在前」的
+    // 方向匹配，会命中那个遮罩并恒真 —— 这正是本用例第一版被变异测试抓出来的漏洞。
+    const panel = /style=\{dropStyle\(\)\}[\s\S]{0,300}?className="([^"]*)"/.exec(NOTIF);
+    expect(panel, '应能定位通知中心下拉面板（style={dropStyle()} 所在元素的 className）').not.toBeNull();
+    const panelCls = panel![1] ?? '';
+    expect(panelCls, `定位到的元素不像下拉面板（应含 z-20/面板宽度类）：${panelCls}`).toMatch(/\bz-20\b/);
+    expect(
+      /\bno-drag\b/.test(panelCls),
+      `通知中心下拉面板缺 no-drag（它 position:fixed 由 dropStyle() 提供，会继承 drag）：${panelCls}`,
+    ).toBe(true);
+  });
+
+  it('启动蒙层淡出阶段必须绑 no-drag、显示阶段必须绑 drag（绑定到具体分支）', () => {
+    // 蒙层是全屏 fixed：显示期要 drag（窗口可拖），leaving 期必须不再是 drag。
+    const overlay = /bootPhase !== 'done'[\s\S]{0,900}?className=\{`([^`]*)`\}/.exec(APP);
+    expect(overlay, '应能定位启动蒙层的 className 模板').not.toBeNull();
+    const template = overlay![1] ?? '';
+
+    // 三元形如 `${cond ? 'A' : 'B'}`：解析出两支，再按 cond 真假绑定语义。
+    const ternary = /\$\{\s*([^?]+?)\s*\?\s*'([^']*)'\s*:\s*'([^']*)'\s*\}/.exec(template);
+    expect(ternary, '蒙层 className 应含三元两支').not.toBeNull();
+    const [, cond, whenTrue, whenFalse] = ternary!;
+
+    // leaving 期那一支必须带 no-drag 且**不带** drag（带 drag 即整窗拖拽区复现）。
+    const leavingBranch = /\bleaving\b/.test(cond!) ? whenTrue! : whenFalse!;
+    const bootBranch = /\bleaving\b/.test(cond!) ? whenFalse! : whenTrue!;
+
+    expect(/\bno-drag\b/.test(leavingBranch), `蒙层淡出支缺 no-drag：'${leavingBranch}'`).toBe(true);
+    expect(/\bdrag\b/.test(leavingBranch.replace(/no-drag/g, '')), `蒙层淡出支不得含 drag：'${leavingBranch}'`).toBe(false);
+    // 反向：显示期仍须可拖（不得为修浮层而把蒙层拖拽能力整体删掉）。
+    expect(/\bdrag\b/.test(bootBranch.replace(/no-drag/g, '')), `蒙层显示支必须含 drag：'${bootBranch}'`).toBe(true);
+  });
+});

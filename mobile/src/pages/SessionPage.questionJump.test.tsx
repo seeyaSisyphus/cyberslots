@@ -162,11 +162,19 @@ function installGeometry(): Geom {
   const writes: number[] = [];
   const roCbs = new Set<ResizeObserverCallback>();
 
-  const scrollHeight = (): number => order.reduce((s, id) => s + (heights.get(id) ?? 0), 0);
+  const scrollHeight = (): number => liveOrder().reduce((s, id) => s + (heights.get(id) ?? 0), 0);
   const maxScroll = (): number => Math.max(0, scrollHeight() - CLIENT_H);
+  /** DOM 实况顺序（每次现查）：前插提交与 layoutEffect 同帧发生时，缓存的 order 还是
+   *  提交前的 —— 折叠组改座/换 headId 的测量会落空或读到旧位置。真浏览器
+   *  getBoundingClientRect 读的永远是活 DOM，这里对齐它。 */
+  const liveOrder = (): string[] => {
+    const hostNow = document.querySelector('.session-scroll');
+    if (!hostNow) return order;
+    return Array.from(hostNow.querySelectorAll('[data-msg-id]')).map((n) => n.getAttribute('data-msg-id')!);
+  };
   const contentTop = (id: string): number => {
     let y = 0;
-    for (const k of order) {
+    for (const k of liveOrder()) {
       if (k === id) return y;
       y += heights.get(k) ?? 0;
     }
@@ -1260,5 +1268,79 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       host.remove();
     }
   }, 45_000);
+
+  it('L 前插补全边界回合致折叠组改座：补偿锚点取视口可见项，落点提问全程不漂移', async () => {
+    // 结构：每回合 [user, th1, textMID, th2, te]（textMID 是唯一 text 且位于过程块之间
+    // —— 无 trailing text 故恒不折叠）。尾部 80 条的切口落在某回合的 th2 上：
+    // 窗口首条 = 该回合折叠组 worked-N（只含 th2）；下一页把 user/th1/textMID 补全时，
+    // 组按「首个折叠项」重新改座到 th1（前插区内部），textMID 落到组下方 ——
+    // 组项的位移比窗口其余内容小一个 textMID 的高度。旧实现锚它 = 欠补 4000px，
+    // 落点提问被甩到数千 px 开外（用户报障「点胶囊后滚到中间」的真实现场）。
+    const turns: RemoteMessage[] = [];
+    let stamp = 0;
+    const N = 25;
+    for (let t = 0; t < N; t += 1) {
+      turns.push({ id: `u-${t}`, turnId: t + 1, kind: 'user', text: `提问 ${t}`, createdAt: stamp++ } as RemoteMessage);
+      turns.push({ id: `th1-${t}`, turnId: t + 1, kind: 'thinking', text: `思考上 ${t}`, streaming: false, createdAt: stamp++ } as RemoteMessage);
+      turns.push({ id: `tm-${t}`, turnId: t + 1, kind: 'text', text: `中段陈述 ${t}`, streaming: false, createdAt: stamp++ } as RemoteMessage);
+      turns.push({ id: `th2-${t}`, turnId: t + 1, kind: 'thinking', text: `思考下 ${t}`, streaming: false, createdAt: stamp++ } as RemoteMessage);
+      turns.push({ id: `te-${t}`, turnId: t + 1, kind: 'turn_end', createdAt: stamp++ } as RemoteMessage);
+    }
+    // 末回合加 3 条拖尾 thinking（破 5 条/回合相位：80 条尾窗恒切回合边界，需破相位
+    // 才能让切口落在 th2 上 —— 窗口首条因此正是边界回合只含 th2 的折叠组）。
+    turns.push({ id: 'thA-x', turnId: N, kind: 'thinking', text: '拖尾1', streaming: false, createdAt: stamp++ } as RemoteMessage);
+    turns.push({ id: 'thB-x', turnId: N, kind: 'thinking', text: '拖尾2', streaming: false, createdAt: stamp++ } as RemoteMessage);
+    turns.push({ id: 'thC-x', turnId: N, kind: 'thinking', text: '拖尾3', streaming: false, createdAt: stamp++ } as RemoteMessage);
+    allMessages = turns;
+    const cutId = turns[turns.length - TAIL]!.id;
+    expect(cutId.startsWith('th2-')).toBe(true); // 前提：窗口首条就是边界回合的折叠组
+    const boundaryTurn = Number(cutId.slice(4));
+
+    const { root, host } = await mountPage(60); // 只到首屏，续载链还没跑
+    try {
+      // 边界回合的 textMID 拉高（真实长陈述的量级），其余走默认高度。
+      seedHeights((m) => (m.id === `tm-${boundaryTurn}` ? 4000 : heightOf(m)));
+      expect(renderedIds.length).toBeGreaterThan(0);
+      expect(geom.order.length).toBeLessThan(allMessages.length); // 前提：历史未拉齐
+
+      await scrollToBottomForReal(host);
+      await settle(40);
+      expect(await waitFor(host, 'button[aria-label="回到这条提问"]')).not.toBeNull();
+      expect(clickPin(host)).toBe(true);
+      const id = flashId(host);
+      expect(id).not.toBeNull();
+      const heightAtClick = geom.scrollHeight(); // 续载链被锁闸拦着，此刻历史尚未拉齐
+      await settle(4000); // 飞行 + hold + 释放（释放后 pending 的续载自动恢复）
+
+      const offAfterLand = offsetOf(host, id!);
+      expect(offAfterLand).not.toBeNull();
+      expect(Math.abs((offAfterLand as number) - 12)).toBeLessThanOrEqual(8); // 落点本身正确
+
+      // 后台续载链跑完（含补全边界回合的那一页：折叠组改座都在这次提交里发生）。
+      // **不走 pump（不带 RO/fireResize）**：真机上补偿写入的 scroll 事件先触发锚点重采样、
+      // 把漂移烘焙进锚点，RO 兜底量到 delta=0 不救（探针实测）；夹具里 fireResize 的次序
+      // 相反（RO 先于重采样）会把欠补「救回」造成假绿。本用例判的就是补偿本身精确。
+      let leftMs = 9000;
+      while (leftMs > 0) {
+        const slice = Math.min(200, leftMs);
+        leftMs -= slice;
+        await act(async () => {
+          geom.advance(slice);
+          await vi.advanceTimersByTimeAsync(slice);
+          syncOrderFromDom();
+        });
+      }
+      expect(geom.scrollHeight()).toBeGreaterThan(heightAtClick); // 前提：续载真的前插了
+      expect(host.querySelector('[data-msg-id="u-0"]')).not.toBeNull(); // 全部历史已拉齐
+
+      // 全程判据：落点提问始终钉在原位（12±8px），不被前插甩走。
+      const off = offsetOf(host, id!);
+      expect(off).not.toBeNull();
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 60_000);
 
 });

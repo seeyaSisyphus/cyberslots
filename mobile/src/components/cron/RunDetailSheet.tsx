@@ -89,6 +89,7 @@ export function RunDetailSheet({
   const okCount = items.filter((i) => i.status === 'done').length;
   const failCount = items.filter((i) => i.status === 'error').length;
   const pendingCount = items.filter((i) => i.status === 'pending').length;
+  const canceledCount = items.filter((i) => i.status === 'canceled').length;
   // 重试失败项：item.sessionId 是「当前目标会话」（lazy fork 后已更新为新 id，
   // 任务绑定同步跟随）——onlySessionIds 按它过滤，不能用 fork 前旧 id。
   const failedIds = [...new Set(items.filter((i) => i.status === 'error').map((i) => i.sessionId))];
@@ -186,23 +187,32 @@ export function RunDetailSheet({
             {task.switchEngine && <> · {t('cronRunSwitch', { engine: engines.find((e) => e.id === task.switchEngine)?.label ?? task.switchEngine })}</>}
           </div>
 
-          {/* 汇总行：共 N · 成功 x · 失败 y · 未跑 z（+ 进行中「取消剩余」线框胶囊） */}
+          {/* 汇总行：共 N · 成功 x · 失败 y · 未跑 z（+ 进行中「取消剩余」/「已取消剩余」演进式状态机） */}
           <div className="flex shrink-0 items-center gap-2.5 px-4 pb-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
             <span>{t('cronRunTotal', { n: total })}</span>
             <span className="text-ok">{t('cronRunOk', { n: okCount })}</span>
             {failCount > 0 && <span className="text-err">{t('cronRunFailed', { n: failCount })}</span>}
             {pendingCount > 0 && <span className="text-ink-faint">{t('cronRunPending', { n: pendingCount })}</span>}
             {run.status === 'running' && (
-              <button
-                type="button"
-                disabled={cancelBusy}
-                onClick={cancelRun}
-                className="ml-auto flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11.5px] transition active:scale-[0.98] disabled:opacity-60"
-                style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
-              >
-                {cancelBusy ? <BrandSpinner size={11} color="var(--accent)" /> : null}
-                {t('cronRunCancel')}
-              </button>
+              pendingCount > 0 ? (
+                <button
+                  type="button"
+                  disabled={cancelBusy}
+                  onClick={cancelRun}
+                  className="ml-auto flex items-center gap-1.5 rounded-xl border px-2.5 py-1 text-[11.5px] transition active:scale-[0.98] disabled:opacity-60"
+                  style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
+                >
+                  {cancelBusy ? <BrandSpinner size={11} color="var(--accent)" /> : null}
+                  {t('cronRunCancel')}
+                </button>
+              ) : canceledCount > 0 ? (
+                <span
+                  className="ml-auto flex items-center gap-1 rounded-xl px-2.5 py-1 text-[11.5px] select-none text-ink-faint"
+                  style={{ background: 'color-mix(in srgb, var(--bg-hover) 65%, transparent)' }}
+                >
+                  {t('cronRunCanceledRest')}
+                </span>
+              ) : null
             )}
           </div>
 

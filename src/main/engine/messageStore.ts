@@ -38,6 +38,27 @@ const JOURNAL_FLUSH_MS = 250;
 const SNAPSHOT_OPS_THRESHOLD = 2000;
 const SNAPSHOT_BYTES_THRESHOLD = 1 * 1024 * 1024;
 
+/** Windows 下 journal 追加的瞬时占用错误（杀软/索引器持句柄）：退避重试。
+ *  实证（2026-10-01 本机 `messageStore persist failed` 55 条）：`EPERM: operation
+ *  not permitted, open '...journal.jsonl'` 会让**整批 ops 静默丢失** ——
+ *  `flushJournalNow` 已在调用前清空 `pendingOps`，重试是这些 ops 唯一的生路。 */
+const APPEND_RETRY_DELAYS_MS = [60, 180, 450, 1000];
+
+async function appendFileWithRetry(file: string, lines: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await appendFile(file, lines, 'utf8');
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const retriable =
+        process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
+      if (!retriable || attempt >= APPEND_RETRY_DELAYS_MS.length) throw err;
+      await new Promise<void>((resolve) => setTimeout(resolve, APPEND_RETRY_DELAYS_MS[attempt]!));
+    }
+  }
+}
+
 interface SessionState {
   messages: UnifiedMessage[];
   /** 修订号：每次变更 +1（缓存失效与对账的单调键）。 */
@@ -841,11 +862,23 @@ export class MessageStore {
     }
     if (st.pendingOps.length === 0) return;
     if (st.snapInFlight) return;
-    const lines = st.pendingOps.map((op) => JSON.stringify(op)).join('\n') + '\n';
+    const ops = st.pendingOps;
+    const lines = ops.map((op) => JSON.stringify(op)).join('\n') + '\n';
     st.pendingOps = [];
     this.enqueue(sessionId, st, async () => {
       mkdirSync(this.dir(), { recursive: true });
-      await appendFile(this.journalFile(sessionId), lines, 'utf8');
+      try {
+        await appendFileWithRetry(this.journalFile(sessionId), lines);
+      } catch (err) {
+        // **落盘彻底失败时把 ops 放回缓冲**（数据安全底线）：这些 op 尚未进入任何
+        // 快照，丢弃即永久丢失（本机 b26049dc 会话的 user turnId 序列缺整个 turn 5
+        // 就是这类丢失的实证）。放回后由下一次冲刷点重试；重复放回不会双写 ——
+        // 失败的 append 没有写进文件，而 `put` 本身幂等、`appendText` 只在成功
+        // 写入后才可能被重放（快照水位与 journal 重置的顺序红线不受影响）。
+        st.pendingOps = [...ops, ...st.pendingOps];
+        st.dirty = true;
+        throw err;
+      }
     });
   }
 

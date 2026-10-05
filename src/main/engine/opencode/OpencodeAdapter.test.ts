@@ -13,16 +13,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { foldMessages } from '@shared/messageFold';
 import { OpencodeAdapter } from './OpencodeAdapter';
 import type { OpencodeSseEvent } from './OpencodeEventHub';
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：SSE 入口 + 回合通道。 */
+/** 私有面访问（仅测试）：SSE 入口 + 回合通道 + 子会话模型台账 + 目录通道。 */
 type AdapterInternals = {
   onSse(evt: OpencodeSseEvent): void;
+  onDirEvent(evt: OpencodeSseEvent): void;
   runTurn(path: string, body: Json): Promise<void>;
+  childModels: Map<string, string>;
+  /** 权限路由表（子会话请求 → 子会话 id）。 */
+  childSessionByPermission: Map<string, string>;
+  /** 在途工具账（契约 247）。 */
+  turnWatchdog: { inFlightCount: () => number; holdTool: (id: string) => void; releaseTool: (id: string) => void };
+  /** 新建会话（断言 body 形状）。 */
+  createSession: () => Promise<string>;
 };
 
 const hostStub = {
@@ -154,6 +163,65 @@ describe('OpencodeAdapter v2 信封与事件路由', () => {
     await a.adapter.dispose();
   });
 
+  /**
+   * 报错卡分层信息：`response.body` 透传 —— 回归锚点。
+   *
+   * opencode v2.0.22 起 `SessionError` 新增可选 `response: { body }`（上游原始响应体，
+   * 见 opencode `c14a1f5acf`）。适配层透出它，让「400 参数错」从一句话变成可见原文。
+   *
+   * **安全断言是本用例的重点**：错误体可能回显 prompt / URL 令牌，而消息随后会落盘
+   * 并进 RPC —— 适配层出口必须已完成脱敏（契约 36「凭据永不进 RPC」）。
+   */
+  it('★ execution.failed：透传 response.body 与 status，且在适配层出口完成脱敏', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(
+      sse(
+        'session.execution.failed',
+        withSid({
+          error: {
+            type: 'invalid_request_error',
+            message: 'bad temperature',
+            status: 400,
+            response: {
+              body: 'POST https://api.example.com/v1/chat?api_key=sk-live-secret failed: temperature must be <= 2',
+            },
+          },
+        }),
+      ),
+    );
+    await p;
+    const errs = of(a.events, 'error');
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({
+      source: 'provider',
+      code: 'invalid_request_error',
+      status: 400,
+    });
+    const raw = (errs[0] as unknown as { raw?: { text: string; chars: number; truncated: boolean } }).raw;
+    expect(raw?.text).toContain('temperature must be <= 2');
+    // 脱敏：URL query 里的 key 不得原样出现（红线）
+    expect(raw?.text).not.toContain('sk-live-secret');
+    await a.adapter.dispose();
+  });
+
+  it('execution.failed：无 response.body 时不带 raw（绝大多数错误没有响应体）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.execution.failed', withSid({ error: { type: 'provider.error', message: 'boom' } })));
+    await p;
+    const errs = of(a.events, 'error');
+    expect(errs).toHaveLength(1);
+    expect((errs[0] as unknown as { raw?: unknown }).raw).toBeUndefined();
+    // status 缺失时也不带该字段（卡面不出现「HTTP undefined」）
+    expect((errs[0] as unknown as { status?: unknown }).status).toBeUndefined();
+    await a.adapter.dispose();
+  });
+
   it('★ 主动中止后 execution.failed 不落供应商错误卡（stop 提示由 turn.ended 统一呈现）', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
@@ -250,51 +318,498 @@ describe('OpencodeAdapter v2 权限面', () => {
   });
 });
 
-describe('OpencodeAdapter v2 表单面（替代 v1 /question）', () => {
+/**
+ * v2 表单面（替代 v1 `/question`）—— **帧形状全部取自真机**。
+ *
+ * 为什么整块重写：旧夹具用的是**编造的假形状**（字段带 `label`、无 `type`、
+ * `form.created` 不带 `sessionID`），而真机 `Form.Info` 里根本没有 `label` ——
+ * 题干在 `description`、`title` 是 header、选项 id 是 `value`。假夹具正是
+ * 「`answerForm` 硬编码保留键 `value` 提交」这个 P0 缺陷能在单测里全绿的根源：
+ * 服务端 `validateAnswer` 对未知键回 400 `Unknown form field: value`，
+ * 而单测只看「有没有发出 POST」。
+ *
+ * 真机依据（opencode v2.0.22，探针 `scripts/probe-opencode-form.mjs`）：
+ *   · `POST …/form/{id}/reply` body `{answer:{q0:"方案 A"}}` → 204
+ *   · 同一表单 body `{answer:{value:"方案 A"}}` → 400 `Unknown form field: value`
+ *   · `DELETE …/form/{id}` → 204 且发 `form.cancelled`
+ *   · question 工具建的表单：`key:"q"+i`、`title:header`、`description:question`、
+ *     `type: multiple?"multiselect":"string"`、`custom:true`
+ */
+describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('form.created → 提问卡（isQuestion），字段选项进 options', async () => {
+  /** question 工具建的字段（`tool/plugin/question.ts` 的 `toField`）。 */
+  const qField = (
+    i: number,
+    question: string,
+    opts: Array<{ value: string; label: string; description?: string }>,
+    extra?: { header?: string; multiple?: boolean },
+  ): Json => ({
+    key: `q${i}`,
+    title: extra?.header ?? `Q${i + 1}`,
+    description: question,
+    type: extra?.multiple ? 'multiselect' : 'string',
+    options: opts,
+    custom: true,
+  });
+
+  const created = (formId: string, fields: Json[], title = 'Questions'): OpencodeSseEvent =>
+    sse('form.created', { form: { id: formId, sessionID: S, title, fields } });
+
+  /** 提交是异步的（`await api()` 含 fetch + text 两跳），排空微任务队列后再断言。
+   *  轮数取足：台账缺失兜底那条路要**串行**走完 GET 与 POST 两次 `api()`。 */
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+  };
+
+  it('★ form.created → 题干取 description、title 是 header 进正文、选项 optionId 用 value', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
     a.as.onSse(
-      sse('form.created', {
-        form: {
-          id: 'frm_1',
-          title: '选择方案',
-          fields: [
-            { key: 'plan', label: '方案', options: [{ value: 'a', label: '方案 A' }, { value: 'b', label: '方案 B' }] },
-          ],
-        },
-      }),
+      created('frm_1', [
+        qField(0, '是否需要命令面板？', [{ value: 'no', label: '暂不做', description: '保持现状' }], { header: '范围' }),
+      ]),
     );
     const cards = perms(a.events);
     expect(cards).toHaveLength(1);
-    expect(cards[0]).toMatchObject({ requestId: 'frm_1', isQuestion: true, title: '选择方案' });
-    expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['a', 'b']);
+    expect(cards[0]).toMatchObject({
+      requestId: 'frm_1#0',
+      isQuestion: true,
+      // 真机题干在 description（question.question），title 只是 header 短标签。
+      // 旧实现读 `f.label ?? f.title`（label 真机不存在）→ 卡面显示 "Questions"。
+      title: '是否需要命令面板？',
+      canBack: false,
+    });
+    expect(cards[0]!.body).toContain('范围');
+    expect(cards[0]!.body).toContain('暂不做 — 保持现状');
+    // optionId 必须是 value（服务端 validateField 的白名单）；name 才是 label。
+    expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['no', 'skip']);
+    expect(cards[0]!.options.map((o) => o.name)).toEqual(['暂不做', '跳过']);
+    // 跳过项必须是 reject 类（渲染层据此移出列表、渲染成右下角 Skip 按钮）。
+    expect(cards[0]!.options.at(-1)!.kind).toBe('reject_once');
+    expect(of(a.events, 'session.status').some((e) => e.status === 'awaiting')).toBe(true);
     await a.adapter.dispose();
   });
 
-  it('表单应答走 …/form/{id}/reply + {answer}；无选项 = DELETE 取消整单', async () => {
+  it('★ 单选作答按服务端字段 key 提交（q0），**绝不用保留键 value**', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
-    a.as.onSse(sse('form.created', { form: { id: 'frm_1', title: 'T', fields: [] } }));
-    a.adapter.answerPermission('frm_1', 'a');
-    const reply = a.calls.find((c) => c.path.includes('/form/'));
+    a.as.onSse(created('frm_1', [qField(0, '选哪个？', [{ value: '方案 A', label: '方案 A' }])]));
+    a.adapter.answerPermission('frm_1#0', '方案 A');
+    await settle();
+    const reply = a.calls.find((c) => c.path.includes('/form/frm_1/reply'));
     expect(reply?.path).toBe('/api/session/ses_1/form/frm_1/reply');
-    expect(reply?.body).toEqual({ answer: { value: 'a' } });
-
-    a.adapter.answerPermission('frm_1'); // 无 optionId = 拒绝
-    const del = a.calls.find((c) => c.method === 'DELETE' && c.path.includes('/form/'));
-    expect(del?.path).toBe('/api/session/ses_1/form/frm_1');
+    // 真机 400 的原始形态是 `{"answer":{"value":"方案 A"}}` → `Unknown form field: value`。
+    expect(reply?.body).toEqual({ answer: { q0: '方案 A' } });
+    expect(of(a.events, 'permission.resolved')).toHaveLength(1);
     await a.adapter.dispose();
   });
 
-  it('★ 无人值守：表单直接取消（不造假答案、防赛马死锁），不出卡', async () => {
+  it('★ 多问逐问推进：q0 作答后出 q1 卡（canBack），收齐后**一次性**提交两份答案', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(
+      created('frm_m', [
+        qField(0, '第一问', [{ value: 'a', label: 'A' }]),
+        qField(1, '第二问', [{ value: 'x', label: 'X' }, { value: 'y', label: 'Y' }]),
+      ]),
+    );
+    // 逐问出卡：多问表单只出第 1 张（旧实现把两问选项拍平进同一张卡 = 语义丢失）。
+    let cards = perms(a.events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.requestId).toBe('frm_m#0');
+    expect(cards[0]!.title).toBe('(1/2) 第一问');
+    expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['a', 'skip']);
+
+    a.adapter.answerPermission('frm_m#0', 'a');
+    await settle();
+    // 第 2 问出卡：**新 requestId**、可回上一题、选项只含本问自己的。
+    cards = perms(a.events);
+    expect(cards).toHaveLength(2);
+    expect(cards[1]!.requestId).toBe('frm_m#1');
+    expect(cards[1]!.title).toBe('(2/2) 第二问');
+    expect(cards[1]!.canBack).toBe(true);
+    expect(cards[1]!.options.map((o) => o.optionId)).toEqual(['x', 'y', 'skip']);
+    // 中途不发提交（收齐才提交）。
+    expect(a.calls.some((c) => c.path.includes('/reply'))).toBe(false);
+
+    a.adapter.answerPermission('frm_m#1', 'y');
+    await settle();
+    const reply = a.calls.find((c) => c.path.includes('/form/frm_m/reply'));
+    // 一次性提交完整 answer 记录（键 = 各问的服务端字段 key）。
+    expect(reply?.body).toEqual({ answer: { q0: 'a', q1: 'y' } });
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_m#0', 'frm_m#1']);
+    await a.adapter.dispose();
+  });
+
+  it('★ `__back__` 回切上一题：收当前卡 + 重出前题，**绝不把 __back__ 当答案提交**', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(
+      created('frm_b', [
+        qField(0, '第一问', [{ value: 'a', label: 'A' }]),
+        qField(1, '第二问', [{ value: 'x', label: 'X' }]),
+      ]),
+    );
+    a.adapter.answerPermission('frm_b#0', 'a');
+    await settle();
+    a.adapter.answerPermission('frm_b#1', ASK_BACK_OPTION_ID);
+    await settle();
+    // 回切：当前卡被收掉（不带 optionId → 前端按取消收卡），前题**同 requestId** 重出。
+    const cards = perms(a.events);
+    expect(cards.at(-1)!.requestId).toBe('frm_b#0');
+    expect(cards.at(-1)!.title).toBe('(1/2) 第一问');
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_b#0', 'frm_b#1']);
+    // 关键：`__back__` 绝不能进 answer（它会命中 `Unknown form field: __back__` 或
+    // 被当字面答案写进字段）。
+    expect(JSON.stringify(a.calls.map((c) => c.body))).not.toContain('__back__');
+    // 改答后重新收齐 → 用**改后**的值提交。
+    a.adapter.answerPermission('frm_b#0', 'a2');
+    await settle();
+    a.adapter.answerPermission('frm_b#1', 'x');
+    await settle();
+    expect(a.calls.find((c) => c.path.includes('/form/frm_b/reply'))?.body).toEqual({ answer: { q0: 'a2', q1: 'x' } });
+    await a.adapter.dispose();
+  });
+
+  it('★ 多选（type=multiselect）提交字符串数组，且卡带 multiSelect', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(
+      created('frm_ms', [
+        qField(0, '选哪些？', [{ value: 'X', label: 'X' }, { value: 'Y', label: 'Y' }], { multiple: true }),
+      ]),
+    );
+    const card = perms(a.events)[0]!;
+    expect(card.multiSelect).toBe(true);
+    a.adapter.answerPermission('frm_ms#0', ['X', 'Y']);
+    await settle();
+    // 服务端 `validateField` 对 multiselect 要求字符串数组（标量报 `Expected string array`）。
+    expect(a.calls.find((c) => c.path.includes('/form/frm_ms/reply'))?.body).toEqual({ answer: { q0: ['X', 'Y'] } });
+    await a.adapter.dispose();
+  });
+
+  it('★ 纯自由文本作答（只给 note）走 reply 而非 DELETE —— 取消判据只认「两者皆无」', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_note', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
+    a.adapter.answerPermission('frm_note#0', undefined, '我的自定义回答');
+    await settle();
+    // 事故形态（2026-10-01）：旧实现按 `optionId === undefined` 判取消 → 这里会发出
+    // DELETE，用户敲的自由文本被静默丢弃、引擎收到「用户取消」。
+    expect(a.calls.some((c) => c.method === 'DELETE')).toBe(false);
+    // question 工具的字段是 `custom:true` → 任意字符串合法，直接作 string 提交。
+    expect(a.calls.find((c) => c.path.includes('/form/frm_note/reply'))?.body).toEqual({
+      answer: { q0: '我的自定义回答' },
+    });
+    // resolved 必须带 note（前端据此定格为 `Other: 原文`）。
+    expect(of(a.events, 'permission.resolved')[0]).toMatchObject({ requestId: 'frm_note#0', note: '我的自定义回答' });
+    await a.adapter.dispose();
+  });
+
+  it('★ note 独占答案：note 与 optionId 同时非空时以 note 为准（跨引擎统一契约）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_both', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
+    a.adapter.answerPermission('frm_both#0', 'a', '我自己写的');
+    await settle();
+    expect(a.calls.find((c) => c.path.includes('/form/frm_both/reply'))?.body).toEqual({ answer: { q0: '我自己写的' } });
+    await a.adapter.dispose();
+  });
+
+  it('★ 跳过 = 提交空 answer {}（模型侧 Unanswered，步骤不终止），**不编造选项值**', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_skip', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
+    a.adapter.answerPermission('frm_skip#0', 'skip');
+    await settle();
+    // 服务端 `validateAnswer` 对 undefined 放行 → `{answer:{}}` 合法（question 工具
+    // 从不设 required）。绝不把 'skip' 当字面答案提交。
+    expect(a.calls.find((c) => c.path.includes('/form/frm_skip/reply'))?.body).toEqual({ answer: {} });
+    expect(a.calls.some((c) => c.method === 'DELETE')).toBe(false);
+    await a.adapter.dispose();
+  });
+
+  it('★ 含 required 字段时跳过降级为带 message 的 DELETE（省一次注定 400 的往返）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    // required 由 MCP elicitation / websearch 表单设置（question 工具从不设）。
+    a.as.onSse(created('frm_req', [{ ...qField(0, '必答', [{ value: 'a', label: 'A' }]), required: true }]));
+    a.adapter.answerPermission('frm_req#0', 'skip');
+    await settle();
+    expect(a.calls.some((c) => c.path.includes('/form/frm_req/reply'))).toBe(false);
+    const del = a.calls.find((c) => c.method === 'DELETE');
+    // **必须带 message**：无 message 的 dismissal 会让 question 工具
+    // `Effect.die(CancelledError)` 终结整个步骤；带 message 才退化成 ToolFailure。
+    expect(del?.path).toContain('/form/frm_req?message=');
+    expect(del?.path).not.toContain('undefined');
+    expect(of(a.events, 'permission.resolved')).toHaveLength(1);
+    await a.adapter.dispose();
+  });
+
+  it('★ X（无 optionId 无 note）= 取消整单，走**带 message** 的 DELETE', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(
+      created('frm_x', [qField(0, '第一问', [{ value: 'a', label: 'A' }]), qField(1, '第二问', [{ value: 'x', label: 'X' }])]),
+    );
+    a.adapter.answerPermission('frm_x#0');
+    await settle();
+    const del = a.calls.find((c) => c.method === 'DELETE');
+    expect(del?.path).toContain('/api/session/ses_1/form/frm_x?message=');
+    // 卡片必须被定格（旧实现只发 DELETE 不发 resolved → 前端卡片永久停在等待态）。
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_x#0']);
+    expect(of(a.events, 'session.status').some((e) => e.status === 'idle')).toBe(true);
+    await a.adapter.dispose();
+  });
+
+  it('★ form.cancelled（引擎侧权威结算）→ 清账 + 定格卡片（此前被 KNOWN_IGNORED_SSE 吞掉）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_c', [qField(0, '第一问', [{ value: 'a', label: 'A' }]), qField(1, '第二问', [{ value: 'x', label: 'X' }])]));
+    a.as.onSse(sse('form.cancelled', { id: 'frm_c', sessionID: S }));
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_c#0']);
+    // 台账已清：再点不会误发（旧实现在这里静默无动作）。
+    a.adapter.answerPermission('frm_c#0', 'a');
+    await settle();
+    expect(a.calls.some((c) => c.path.includes('/form/frm_c/reply'))).toBe(false);
+    await a.adapter.dispose();
+  });
+
+  it('★ form.replied（他端作答）→ 按帧里的 answer 回填 optionId 后定格', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_r', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
+    // 真帧形状：顶层 `{id, sessionID, answer}`（不是 `data.form.id`）。
+    a.as.onSse(sse('form.replied', { id: 'frm_r', sessionID: S, answer: { q0: 'a' } }));
+    expect(of(a.events, 'permission.resolved')[0]).toMatchObject({ requestId: 'frm_r#0', optionId: 'a' });
+    await a.adapter.dispose();
+  });
+
+  it('★ cancel() 清掉挂起表单：逐卡定格 + 向引擎发带 message 的取消', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_cancel', [qField(0, '第一问', [{ value: 'a', label: 'A' }])]));
+    await a.adapter.cancel();
+    await settle();
+    // 中断后提问卡必须收掉（症状 4：旧实现只遍历 pendingPermissions，表单 id
+    // 从未登记 → 卡永远挂着等回答）。
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_cancel#0']);
+    const del = a.calls.find((c) => c.method === 'DELETE');
+    expect(del?.path).toContain('/form/frm_cancel?message=');
+    // 中断信号照常发出。
+    expect(a.calls.some((c) => c.path.includes('/interrupt'))).toBe(true);
+    await a.adapter.dispose();
+  });
+
+  it('★ dispose() 清空表单台账（不向引擎发取消 —— 拆会话不等于取消提问）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_d', [qField(0, '第一问', [{ value: 'a', label: 'A' }])]));
+    await a.adapter.dispose();
+    expect((a.adapter as unknown as { formFlows: Map<string, unknown> }).formFlows.size).toBe(0);
+    expect((a.adapter as unknown as { formSteps: Map<string, unknown> }).formSteps.size).toBe(0);
+  });
+
+  it('★ 提交被拒（400 Unknown form field）→ 显性报错 + **不发 resolved**（卡片留待重试）', async () => {
+    // 这正是本 bug 的原始形态：服务端响应体里明写判据，却被 `.catch(() => undefined)`
+    // 吞掉 → 「点选项没反应」在现场没有任何可查信号。
+    const a = makeAdapter({
+      respond: () => ({
+        ok: false,
+        status: 400,
+        body: JSON.stringify({ _tag: 'FormInvalidAnswerError', message: 'Unknown form field: value' }),
+      }),
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_bad', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
+    a.adapter.answerPermission('frm_bad#0', 'a');
+    await settle();
+    const errs = of(a.events, 'error');
+    expect(errs).toHaveLength(1);
+    expect(errs[0]!.message).toContain('Unknown form field: value');
+    expect(errs[0]).toMatchObject({ source: 'engine', code: 'form-channel-failed', status: 400 });
+    // **绝不发 resolved**：发了就是「假装答了」，用户以为成功、引擎侧永远 pending。
+    expect(of(a.events, 'permission.resolved')).toHaveLength(0);
+    await a.adapter.dispose();
+  });
+
+  it('★ 409 FormAlreadySettledError 视为幂等成功（他端已答），照常定格卡片', async () => {
+    const a = makeAdapter({
+      respond: () => ({ ok: false, status: 409, body: JSON.stringify({ _tag: 'FormAlreadySettledError' }) }),
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_409', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
+    a.adapter.answerPermission('frm_409#0', 'a');
+    await settle();
+    expect(of(a.events, 'error')).toHaveLength(0);
+    expect(of(a.events, 'permission.resolved')).toHaveLength(1);
+    await a.adapter.dispose();
+  });
+
+  it('★ 无人值守：表单直接取消（带 message、不造假答案、防赛马死锁），不出卡', async () => {
     const a = makeAdapter({ unattended: true });
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
-    a.as.onSse(sse('form.created', { form: { id: 'frm_9', title: 'T', fields: [] } }));
+    a.as.onSse(created('frm_9', [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])]));
     expect(perms(a.events)).toHaveLength(0);
-    expect(a.calls.find((c) => c.method === 'DELETE')?.path).toBe('/api/session/ses_1/form/frm_9');
+    await settle();
+    // 带 message：让 question 工具返回 ToolFailure（模型可见反馈、继续），
+    // 而不是无 message 的 `Effect.die(CancelledError)`（整个步骤失败）。
+    expect(a.calls.find((c) => c.method === 'DELETE')?.path).toContain('/form/frm_9?message=');
+    await a.adapter.dispose();
+  });
+
+  it('★ 台账缺失（进程重启后引擎侧表单仍 pending）→ 读回字段清单再按 key 提交', async () => {
+    // 服务端 pending 态 Cache 的 `timeToLive = infinity`（`core/form.ts`），故
+    // 「本端没有台账」是真实可达的状态。旧实现按前缀直接 DELETE，会把用户刚点的
+    // 那个答案丢掉（「点了没反应」的另一种形态）。
+    const a = makeAdapter({
+      respond: (path) =>
+        path.includes('/form/frm_lost') && !path.includes('/reply')
+          ? {
+              ok: true,
+              body: JSON.stringify({
+                data: {
+                  id: 'frm_lost',
+                  sessionID: S,
+                  title: 'Questions',
+                  fields: [qField(0, '选哪个？', [{ value: 'a', label: 'A' }])],
+                  state: { status: 'pending' },
+                },
+              }),
+            }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.adapter.answerPermission('frm_lost#0', 'a');
+    await settle();
+    expect(a.calls.some((c) => c.method === 'GET' && c.path.endsWith('/form/frm_lost'))).toBe(true);
+    expect(a.calls.find((c) => c.path.includes('/form/frm_lost/reply'))?.body).toEqual({ answer: { q0: 'a' } });
+    expect(of(a.events, 'permission.resolved')).toHaveLength(1);
+    await a.adapter.dispose();
+  });
+
+  it('★ 台账缺失且引擎侧早已结算 → 直接定格，不误报错', async () => {
+    const a = makeAdapter({
+      respond: (path) =>
+        path.includes('/form/frm_done')
+          ? {
+              ok: true,
+              body: JSON.stringify({
+                data: { id: 'frm_done', sessionID: S, title: 'Questions', fields: [], state: { status: 'cancelled' } },
+              }),
+            }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.adapter.answerPermission('frm_done#0', 'a');
+    await settle();
+    expect(of(a.events, 'error')).toHaveLength(0);
+    expect(of(a.events, 'permission.resolved')).toHaveLength(1);
+    await a.adapter.dispose();
+  });
+
+  // ------------------------------------------------ 2026-10-04 审核补丁的回归锚点
+  // 以下 5 条钉的是**独立审核**（真机 + 引擎源码对照）抓出的、原修复未覆盖的缺陷。
+  // 每条都对应一条「缺陷存在时必红」的判据 —— 不是装饰性断言。
+
+  it('★ 多选字段上的自定义回答必须提交**字符串数组**（裸字符串会被服务端 400 Expected string array）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_ms_note', [qField(0, '要多选吗？', [{ value: 'X', label: 'X' }], { multiple: true })]));
+    // 用户在 multiSelect 卡上只敲自由文本（不选任何预设项）。
+    a.adapter.answerPermission('frm_ms_note#0', undefined, '我自己写的回答');
+    await settle();
+    const reply = a.calls.find((c) => c.path.includes('/form/frm_ms_note/reply'));
+    // 引擎 `validateField` 对 multiselect 走 `isStringArray`：标量直接 400。
+    // `custom:true` 只跳过选项白名单、**不跳过数组类型**（官方客户端同形包数组）。
+    expect(reply?.body).toEqual({ answer: { q0: ['我自己写的回答'] } });
+    await a.adapter.dispose();
+  });
+
+  it('★ 回切后 Skip 必须清掉旧答案（否则模型收到用户已明确跳过的旧值）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(
+      created('frm_bs', [
+        qField(0, '第一问', [{ value: 'a', label: 'A' }]),
+        qField(1, '第二问', [{ value: 'x', label: 'X' }]),
+      ]),
+    );
+    a.adapter.answerPermission('frm_bs#0', 'a'); // q0 = a
+    await settle();
+    a.adapter.answerPermission('frm_bs#1', ASK_BACK_OPTION_ID); // 回切到 q0（q0 的旧值仍在）
+    await settle();
+    a.adapter.answerPermission('frm_bs#0', 'skip'); // 改主意：跳过 q0
+    await settle();
+    a.adapter.answerPermission('frm_bs#1', 'x');
+    await settle();
+    const reply = a.calls.find((c) => c.path.includes('/form/frm_bs/reply'));
+    // 旧实现 skip 是空操作 → 这里会带 `q0:'a'`（模型看到旧答案而非 Unanswered）。
+    expect(reply?.body).toEqual({ answer: { q1: 'x' } });
+    await a.adapter.dispose();
+  });
+
+  it('★ 提交在途时再点（不同选项）必须被忽略：不得并发第二条 reply', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_gate', [qField(0, '选哪个', [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }])]));
+    // 第一次点击：submitForm 同步置 `submitting=true` 后才 await；卡片此时仍在待答态
+    //（resolved 要等响应回来才发）—— 与真机「RTT 窗口内卡片仍可点」同形。
+    a.adapter.answerPermission('frm_gate#0', 'a');
+    a.adapter.answerPermission('frm_gate#0', 'b'); // 双击第二个选项
+    await settle();
+    const replies = a.calls.filter((c) => c.path.includes('/form/frm_gate/reply'));
+    // 无互斥闸时这里会是 2 条：服务端只认第一条，第二条拿 409 却按**本地**选项
+    // 收卡 → 界面/历史显示 b、引擎实际记 a（本 bug 的最终形态）。
+    expect(replies).toHaveLength(1);
+    expect(replies[0]!.body).toEqual({ answer: { q0: 'a' } });
+    await a.adapter.dispose();
+  });
+
+  it('★ 提交在途时点 X 必须被忽略：不得 reply 与 DELETE 并发', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(created('frm_gate2', [qField(0, '选哪个', [{ value: 'a', label: 'A' }])]));
+    a.adapter.answerPermission('frm_gate2#0', 'a'); // 提交在途
+    a.adapter.answerPermission('frm_gate2#0'); // 紧接着点 X
+    await settle();
+    expect(a.calls.filter((c) => c.path.includes('/form/frm_gate2/reply'))).toHaveLength(1);
+    // 并发 DELETE 会让「引擎记了答案 / 界面显示已取消」两头对不上。
+    expect(a.calls.some((c) => c.method === 'DELETE' && c.path.includes('frm_gate2'))).toBe(false);
+    await a.adapter.dispose();
+  });
+
+  it('★ cancel() 清提问卡后必须 resume 看门狗（否则 interrupt 无效时 onFire/onKill 永不触发）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const wd = (a.adapter as unknown as { turnWatchdog: { paused: boolean; arm(): void } }).turnWatchdog;
+    wd.arm();
+    a.as.onSse(created('frm_wd', [qField(0, '问', [{ value: 'a', label: 'A' }])]));
+    expect(wd.paused).toBe(true); // 出卡即挂起
+    await a.adapter.cancel();
+    await settle();
+    // cancel() 刻意绕开 answerPermission（避免 surface 下一问）→ 也跳过了它的 resume；
+    // 不显式补 resume 时这里会是 true，看门狗永久暂停。
+    expect(wd.paused).toBe(false);
+    await a.adapter.dispose();
+  });
+
+  it('★ 提交失败保留卡片时看门狗必须回到挂起态（防用户思考期被误判僵死 interrupt）', async () => {
+    const a = makeAdapter({
+      respond: (path) =>
+        path.includes('/form/frm_fail/reply')
+          ? { ok: false, status: 500, body: JSON.stringify({ _tag: 'X', message: 'boom' }) }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const wd = (a.adapter as unknown as { turnWatchdog: { paused: boolean; arm(): void } }).turnWatchdog;
+    wd.arm();
+    a.as.onSse(created('frm_fail', [qField(0, '问', [{ value: 'a', label: 'A' }])]));
+    a.adapter.answerPermission('frm_fail#0', 'a'); // resume → 提交 → 500
+    await settle();
+    expect(of(a.events, 'permission.resolved')).toHaveLength(0); // 不定格（卡片保留可重试）
+    expect(wd.paused).toBe(true); // 引擎仍在等这次作答 → 看门狗回挂起
     await a.adapter.dispose();
   });
 });
@@ -389,7 +904,107 @@ describe('OpencodeAdapter 用量口径（v2 逐步 vs 累计）', () => {
     await p;
     await a.adapter.dispose();
   });
+
+  it('★ 回归（2026-10-03「45.15M 已超出 1M 窗口」）：无逐步数据时，会话累计帧也**绝不**当水位发出', async () => {
+    // 生产场景：resume 后首回合尚未走完一步，引擎推来一条会话累计帧
+    // （本会话实测 45,154,230 = 全程所有调用的 prompt 之和）。旧实现在
+    // `!hasStepUsage` 时把它当上下文水位发出 → 环显示 45.15M、假超窗。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(
+      sse(
+        'session.usage.updated',
+        withSid({
+          tokens: { input: 4_562_605, output: 35_069, reasoning: 652_684, cache: { read: 39_903_872, write: 0 } },
+        }),
+      ),
+    );
+    // **一帧水位都不许发**（累计值 45,154,230 绝不能进环）。
+    expect(of(a.events, 'usage.update')).toHaveLength(0);
+    // 水位真源不被累计值污染。
+    expect((a.adapter as unknown as { lastStepTokens?: unknown }).lastStepTokens).toBeUndefined();
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+
+  it('★ 异常回合兜底走**累计差分**（不再把全量累计当本回合），无基准时跳过', async () => {
+    // M4：feedFallbackUsage 的差分基此前恒 undefined（turnBaseCumulative 从无赋值）
+    // → 把会话全量累计原样记成单回合。现改为起跑时捕获基准 + 无基准跳过。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    // 第一回合：建立会话累计基线（末值 100）。
+    const p1 = a.as.runTurn('/api/session/ses_1/prompt', { text: 'a' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.usage.updated', withSid({ tokens: { input: 100, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p1;
+    // 第二回合：无 step.ended（异常），只有累计帧 100 → 300 → 本回合应记 **200**（差分）。
+    const p2 = a.as.runTurn('/api/session/ses_1/prompt', { text: 'b' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.usage.updated', withSid({ tokens: { input: 300, output: 8, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p2;
+    const last = turnEnded(a.events).at(-1)!.usage!;
+    // 差分 = 300 − 100 = 200（**不是**全量 300，更不是 100+300）。
+    expect(last.inputTokens).toBe(200);
+    await a.adapter.dispose();
+  });
+
+  it('★ 在途快照同样走累计差分（无基准不并入），绝不把会话全量累计记进检查点行', async () => {
+    // snapshotInFlightUsage 与 feedFallbackUsage 同源同病：旧实现把 turnTokens
+    // （会话累计）原样折进检查点行 → 中断回合的台账行虚高（45.15M 同源）。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    // 第一回合建立基线（末值 100）。
+    const p1 = a.as.runTurn('/api/session/ses_1/prompt', { text: 'a' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.usage.updated', withSid({ tokens: { input: 100, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p1;
+    // 第二回合（异常，无 step）累计帧 100 → 300 → 在途快照应记差分 200。
+    const p2 = a.as.runTurn('/api/session/ses_1/prompt', { text: 'b' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.usage.updated', withSid({ tokens: { input: 300, output: 8, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    const snap = a.adapter.snapshotInFlightUsage();
+    expect(snap?.inputTokens).toBe(200); // 差分，非全量 300
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p2;
+    await a.adapter.dispose();
+  });
+
+  it('★ 无基准不跨回合累加：中间回合缺 usage.updated 时，后续异常回合记 0（少计）而非多计', async () => {
+    // 差分基准 `lastCumulative` 在每回合起跑「捕获后即清」——故某回合没收到
+    // usage.updated 时，下一回合的 base 为 undefined → 兜底跳过（少计方向，契约 213）。
+    // 这条锁定「绝不把跨回合残留累加成本回合量」（契约 251 精神）。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    // 回合 A：step + usage.updated(100) → lastCumulative=100。
+    const pA = a.as.runTurn('/api/session/ses_1/prompt', { text: 'a' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.step.ended', withSid({ tokens: { input: 100, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.usage.updated', withSid({ tokens: { input: 100, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await pA;
+    // 回合 B：只有 step（**无** usage.updated）→ lastCumulative 被清空且不重填。
+    const pB = a.as.runTurn('/api/session/ses_1/prompt', { text: 'b' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.step.ended', withSid({ tokens: { input: 500, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await pB;
+    // 回合 C：无 step、只有 usage.updated(300)。base 缺失 → 记 0（**不得**记 300−100=200 或 300）。
+    const pC = a.as.runTurn('/api/session/ses_1/prompt', { text: 'c' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.usage.updated', withSid({ tokens: { input: 300, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await pC;
+    expect(turnEnded(a.events).at(-1)!.usage?.inputTokens ?? 0).toBe(0);
+    await a.adapter.dispose();
+  });
 });
+
 
 describe('OpencodeAdapter 压缩卡（v2 事件族）', () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -411,6 +1026,27 @@ describe('OpencodeAdapter 压缩卡（v2 事件族）', () => {
     await a.adapter.dispose();
   });
 
+  it('★ 两次压缩（含同毫秒）绝不共用同一卡 id —— 墙钟 id 撞号回归', async () => {
+    // 旧实现 `'compact-' + Date.now()`：同一毫秒内的两次压缩（收尾清态后紧接引擎自发
+    // 压缩）会取到同一 id，被 messageFold 并成一张卡（正文看不到第二张）。
+    // 用假时钟把两次压缩压进**同一毫秒**，随机 id 下仍必须互异。
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-10-02T10:41:00.000Z'));
+      const a = makeAdapter();
+      (a.adapter as unknown as { sessionID: string }).sessionID = S;
+      a.as.onSse(sse('session.compaction.started', withSid({ reason: 'manual' })));
+      a.as.onSse(sse('session.compaction.ended', withSid({ reason: 'manual', tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } })));
+      a.as.onSse(sse('session.compaction.started', withSid({ reason: 'auto' })));
+      const cards = upserts(a.events).filter((e) => e.toolKind === 'compact');
+      const ids = [...new Set(cards.map((e) => e.toolCallId))];
+      expect(ids).toHaveLength(2); // 两次压缩两张卡（不并卡）
+      for (const id of ids) expect(id).toMatch(/^compact-[0-9a-f-]{36}$/);
+      await a.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('compaction.failed → failed 收尾帧', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
@@ -419,6 +1055,42 @@ describe('OpencodeAdapter 压缩卡（v2 事件族）', () => {
     const all = upserts(a.events).filter((e) => e.toolKind === 'compact');
     expect(all.at(-1)!.status).toBe('failed');
     await a.adapter.dispose();
+  });
+
+  it('★ 压缩卡 before 有真值（空闲态手动压缩：step 后 finishTurn 已过，水位仍会话级存活）', async () => {
+    // M2 回归：旧设计把水位按回合清空 → 空闲态手动压缩时 before 恒 `?`。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    // 跑一个回合产生真实水位（lastStepTokens = 1000+100）。
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.step.ended', withSid({ tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    // 回合已收尾（finishTurn 跑过），水位不得被清。
+    a.as.onSse(sse('session.compaction.started', withSid({ reason: 'manual' })));
+    a.as.onSse(sse('session.compaction.ended', withSid({ reason: 'manual', tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    const card = upserts(a.events).filter((e) => e.toolKind === 'compact').at(-1)!;
+    const text = String((card.content as { text?: string } | undefined)?.text ?? '');
+    expect(text).toContain('1100'); // before = 1000+100，绝非 `?`
+  });
+
+  it('★ 压缩卡 after 诚实为 `?`（压缩后无新 step，绝不显示「释放 0」谎话）', async () => {
+    // M3 回归：引擎压缩期间不发 step.ended，若不清水位则 after === before
+    // → 卡面「400k → 400k · 释放 0」是干净谎话。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.step.ended', withSid({ tokens: { input: 400, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    a.as.onSse(sse('session.compaction.started', withSid({ reason: 'manual' })));
+    a.as.onSse(sse('session.compaction.ended', withSid({ reason: 'manual', tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    const card = upserts(a.events).filter((e) => e.toolKind === 'compact').at(-1)!;
+    const text = String((card.content as { text?: string } | undefined)?.text ?? '');
+    expect(text).toContain('→ ?'); // after 诚实未知
+    expect(text).not.toContain('释放 0'); // 绝不谎报「释放 0」
   });
 
   it('compact() 走 v2 端点 …/compact（无参，v1 是 /summarize 且必填模型）', async () => {
@@ -827,17 +1499,26 @@ describe('OpencodeAdapter v2 子代理（subagent 工具 + 真子会话）', () 
   });
 });
 
-describe('OpencodeAdapter resume 上下文水位补推（v2 端点）', () => {
+describe('OpencodeAdapter resume 上下文水位补推（v2 /message 端点 · TUI 同口径）', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('★ resume 后从 GET /api/session/{id} 的会话累计 tokens 补推一帧真实水位', async () => {
+  /** 读适配器私有水位字段（测试专用探针）。 */
+  const lastStep = (a: { adapter: OpencodeAdapter }): unknown =>
+    (a.adapter as unknown as { lastStepTokens?: unknown }).lastStepTokens;
+  const turnTokens = (a: { adapter: OpencodeAdapter }): unknown =>
+    (a.adapter as unknown as { turnTokens?: unknown }).turnTokens;
+
+  it('★ resume 后从 GET /api/session/{id}/message 取最后一条 assistant 五桶和（不再读会话累计）', async () => {
     const a = makeAdapter({
-      // 路径必须与适配器实际持有的 sessionID 一致（此处 = S = 'ses_1'）。
+      // desc 序：最新在前。首条即最新 assistant。
       respond: (path) =>
-        path === `/api/session/${S}`
+        path.startsWith(`/api/session/${S}/message`)
           ? {
               body: JSON.stringify({
-                data: { id: S, tokens: { input: 500, output: 10, reasoning: 5, cache: { read: 100, write: 0 } } },
+                data: [
+                  { type: 'assistant', tokens: { input: 500, output: 10, reasoning: 5, cache: { read: 100, write: 0 } } },
+                  { type: 'assistant', tokens: { input: 999, output: 999, reasoning: 0, cache: { read: 0, write: 0 } } },
+                ],
               }),
             }
           : {},
@@ -846,8 +1527,98 @@ describe('OpencodeAdapter resume 上下文水位补推（v2 端点）', () => {
     await (a.adapter as unknown as { backfillContextUsage: () => Promise<void> }).backfillContextUsage();
     const frames = of(a.events, 'usage.update');
     expect(frames).toHaveLength(1);
-    expect(frames[0]!.used).toBe(615); // 500+10+5+100+0
-    expect(a.calls.some((c) => c.path === `/api/session/${S}`)).toBe(true);
+    expect(frames[0]!.used).toBe(615); // 500+10+5+100+0（**取最新那条**，非 1998）
+    expect(a.calls.some((c) => c.path.startsWith(`/api/session/${S}/message`))).toBe(true);
+    // 水位真源被播种（重启后压缩卡 before 有数），回合账不被污染。
+    expect(lastStep(a)).toBeTruthy();
+    expect(turnTokens(a)).toBeUndefined();
+    await a.adapter.dispose();
+  });
+
+  it('★ 方向断言：desc 序下必须取**最新**一条（从索引 0 正序扫）', async () => {
+    const a = makeAdapter({
+      respond: (path) =>
+        path.startsWith(`/api/session/${S}/message`)
+          ? {
+              body: JSON.stringify({
+                data: [
+                  { type: 'assistant', tokens: { input: 100, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } },
+                  { type: 'assistant', tokens: { input: 900000, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } },
+                ],
+              }),
+            }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    await (a.adapter as unknown as { backfillContextUsage: () => Promise<void> }).backfillContextUsage();
+    const frames = of(a.events, 'usage.update');
+    expect(frames).toHaveLength(1);
+    expect(frames[0]!.used).toBe(105); // 首条（最新）= 105，不是尾条（最旧）= 900001
+    await a.adapter.dispose();
+  });
+
+  it('★ 压缩边界：压缩刚完成、其后无新 assistant → 不发帧（绝不贴回压缩前旧水位）', async () => {
+    const a = makeAdapter({
+      respond: (path) =>
+        path.startsWith(`/api/session/${S}/message`)
+          ? {
+              body: JSON.stringify({
+                data: [
+                  { type: 'compaction', status: 'completed' },
+                  { type: 'assistant', tokens: { input: 900000, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } },
+                ],
+              }),
+            }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    await (a.adapter as unknown as { backfillContextUsage: () => Promise<void> }).backfillContextUsage();
+    expect(of(a.events, 'usage.update')).toHaveLength(0);
+    await a.adapter.dispose();
+  });
+
+  it('★ 压缩边界：压缩后已有新 assistant → 取压缩后那条（不取压缩前）', async () => {
+    const a = makeAdapter({
+      respond: (path) =>
+        path.startsWith(`/api/session/${S}/message`)
+          ? {
+              body: JSON.stringify({
+                data: [
+                  { type: 'assistant', tokens: { input: 200, output: 7, reasoning: 0, cache: { read: 0, write: 0 } } },
+                  { type: 'compaction', status: 'completed' },
+                  { type: 'assistant', tokens: { input: 900000, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } },
+                ],
+              }),
+            }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    await (a.adapter as unknown as { backfillContextUsage: () => Promise<void> }).backfillContextUsage();
+    const frames = of(a.events, 'usage.update');
+    expect(frames).toHaveLength(1);
+    expect(frames[0]!.used).toBe(207); // 压缩后那条，非压缩前的 900001
+    await a.adapter.dispose();
+  });
+
+  it('★ 跳过 output===0 的夭折 assistant', async () => {
+    const a = makeAdapter({
+      respond: (path) =>
+        path.startsWith(`/api/session/${S}/message`)
+          ? {
+              body: JSON.stringify({
+                data: [
+                  { type: 'assistant', tokens: { input: 50, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } },
+                  { type: 'assistant', tokens: { input: 300, output: 4, reasoning: 0, cache: { read: 0, write: 0 } } },
+                ],
+              }),
+            }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    await (a.adapter as unknown as { backfillContextUsage: () => Promise<void> }).backfillContextUsage();
+    const frames = of(a.events, 'usage.update');
+    expect(frames).toHaveLength(1);
+    expect(frames[0]!.used).toBe(304); // 跳过零输出那条
     await a.adapter.dispose();
   });
 
@@ -858,6 +1629,37 @@ describe('OpencodeAdapter resume 上下文水位补推（v2 端点）', () => {
       (a.adapter as unknown as { backfillContextUsage: () => Promise<void> }).backfillContextUsage(),
     ).resolves.toBeUndefined();
     expect(of(a.events, 'usage.update')).toHaveLength(0);
+    await a.adapter.dispose();
+  });
+
+  it('★ 代次守卫：补拉在途期间已有新 step.ended → 旧快照不回盖、不发降级帧', async () => {
+    // resume 补拉是 fire-and-forget，慢 HTTP 可能在新回合推进后才返回。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    (a.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    // 用可控 fetch 替换：补拉的响应体由测试在插入 step 之后再放行。
+    let release!: (body: string) => void;
+    const gate = new Promise<string>((r) => (release = r));
+    vi.stubGlobal('fetch', (url: string) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      const bodyP = path.includes('/message') ? gate : Promise.resolve('');
+      return bodyP.then((body) => ({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve(body),
+        json: () => Promise.resolve(body ? JSON.parse(body) : undefined),
+      }));
+    });
+    const p = (a.adapter as unknown as { backfillContextUsage: () => Promise<void> }).backfillContextUsage();
+    await Promise.resolve();
+    // 补拉在途：插入一帧更新鲜的 step 水位（1000+100 = 1100）。
+    a.as.onSse(sse('session.step.ended', withSid({ tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } } })));
+    // 放行补拉：其旧快照值（6）**不得**回盖 1100。
+    release(JSON.stringify({ data: [{ type: 'assistant', tokens: { input: 5, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }] }));
+    await p;
+    const frames = of(a.events, 'usage.update');
+    expect(frames).toHaveLength(1); // 只有 step 那帧，补拉被代次守卫丢弃
+    expect(frames[0]!.used).toBe(1100);
     await a.adapter.dispose();
   });
 });
@@ -881,6 +1683,47 @@ describe('OpencodeAdapter v2 原生 steer（delivery:"steer" + inbox.delivered �
     });
     return { resolve: (body: string) => release(body), paths };
   }
+
+  it('★ 409 = 该 id 此前已投递过 → 按已投递处理（返 true，绝不当拒绝去重发）', async () => {
+    // 真机实证（v2.0.20）：同 id 重投必 409 `ConflictError: Prompt message ID conflicts
+    // with an existing durable record`；id 命名空间**按项目(cwd)持久**（换会话复用同 id
+    // 也 409），且与 id 格式无关、只与「是否用过」有关。
+    // 最典型来路 = 上一次 steer 超时（`api()` 超时只断客户端 socket、服务端其实已入队）
+    // 后的重试。若把 409 当「被拒绝」→ 调用方降级排队 → 同一段文本被再发一次。
+    const { compatAudit } = await import('../compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    const a = makeAdapter({ respond: (path) => (path.includes('/prompt') ? { ok: false, status: 409 } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    await expect(a.adapter.steer('补一句', undefined, 'q-dup')).resolves.toBe(true);
+    // 已投递 ⇒ 不得记成「被拒绝」（否则诊断面板会把它当协议异常，掩盖真实拒绝）。
+    expect(auditSpy).not.toHaveBeenCalledWith('opencode', 'rejected-method', expect.anything(), expect.stringContaining('409'));
+    // 登记仍在：真正的确认照旧由 delivered 给出。
+    a.as.onSse(sse('session.inbox.delivered', withSid({ inboxID: 'msg_q-dup' })));
+    const confirms = of(a.events, 'steer.confirmed');
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0]!.messageId).toBe('q-dup');
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    auditSpy.mockRestore();
+    await a.adapter.dispose();
+  });
+
+  it('★ 无 id 的 409（异常冲突）仍如实记审计并返 false', async () => {
+    const { compatAudit } = await import('../compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    const a = makeAdapter({ respond: (path) => (path.includes('/prompt') ? { ok: false, status: 409 } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    await expect(a.adapter.steer('补一句')).resolves.toBe(false);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'rejected-method', expect.stringContaining('delivery=steer'), expect.stringContaining('409'));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    auditSpy.mockRestore();
+    await a.adapter.dispose();
+  });
 
   it('★ 锚点前置：`delivered` **早于** POST 响应到达也能当场确认（无需早到兜底容器）', async () => {
     const f = deferredFetch();
@@ -1131,6 +1974,406 @@ describe('OpencodeAdapter 工具卡（v2 事件族）', () => {
     const last = upserts(a.events).filter((e) => e.toolCallId === 'call_f1').at(-1)!;
     expect(last.status).toBe('failed');
     expect(last.content?.text).toBe('命令失败');
+    await a.adapter.dispose();
+  });
+});
+
+/**
+ * 2026-10-01 真机实测审核揪出的三条「静默失效」回归锚点。
+ *
+ * 三者的共同形态：**代码看起来完全正确，但永不执行 / 留脏态 / 填不上值** ——
+ * 单看实现读不出问题，只有把「事件真的长这样」钉进测试才防得住复发。
+ */
+describe('OpencodeAdapter v2 路由与压缩卡回归（真机实测形态）', () => {
+  it('★ `form.created`（会话键嵌在 `data.form`）→ 弹模型提问卡 + awaiting（曾是死代码）', async () => {
+    // 真机抓帧：`data` 顶层**只有 form**（`Object.keys(data) === ['form']`），
+    // sessionID 在 `data.form.sessionID`。hub 的 sessionIdOf 只读顶层时该帧被判为
+    // 「全局事件」→ 只投目录订阅者 → 本 case 永不执行 → **模型提问永不弹窗**、
+    // 回合挂到 30 分钟看门狗（审核实测确认，本会话已修 sessionIdOf）。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    a.as.onSse(
+      sse('form.created', {
+        form: {
+          id: 'frm-1',
+          sessionID: S,
+          title: '选一个',
+          // 真机字段形状（question 工具的 `toField`）：题干在 description、
+          // title 是 header、选项 id 是 value —— 没有 `label` 这个字段。
+          fields: [
+            {
+              key: 'q0',
+              title: '偏好',
+              description: '你更喜欢？',
+              type: 'string',
+              options: [{ value: 'cat', label: '猫' }],
+              custom: true,
+            },
+          ],
+        },
+      }),
+    );
+
+    const q = of(a.events, 'permission.request');
+    expect(q).toHaveLength(1);
+    expect(q[0]!.isQuestion).toBe(true);
+    expect(q[0]!.requestId).toBe('frm-1#0');
+    expect(q[0]!.title).toBe('你更喜欢？');
+    expect(q[0]!.body).toContain('偏好');
+    expect(q[0]!.options?.map((o) => o.optionId)).toEqual(['cat', 'skip']);
+    expect(of(a.events, 'session.status').some((e) => e.status === 'awaiting')).toBe(true);
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+
+  it('★ 子会话 `session.created` 经目录通道到达 → 卡面 model 徽标有源（不再恒空）', async () => {
+    // 真机实测：子会话模型**只出现在 `session.created`**（`session.model.selected` 只对父
+    // 会话发过），而该帧 `data.sessionID` 是**子会话 id** → hub 按会话键派发，父 adapter
+    // 只订阅父 id ⇒ 父侧收不到 → `childModels` 填不上 → 卡面 `model` 恒空。
+    // 修法：目录通道上补收 `parentID === 本会话` 的 announce。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+
+    a.as.onDirEvent(
+      sse('session.created', {
+        sessionID: 'child-1',
+        parentID: S,
+        agent: 'explore',
+        model: { providerID: 'p1', modelID: 'm1' },
+      }),
+    );
+    expect(a.as.childModels.get('child-1')).toBe('p1/m1');
+
+    // 别会话的子会话 announce 不得串进本适配器（目录级通道是广播的）。
+    a.as.onDirEvent(
+      sse('session.created', { sessionID: 'child-x', parentID: 'other', model: { providerID: 'p1', modelID: 'm1' } }),
+    );
+    expect(a.as.childModels.has('child-x')).toBe(false);
+
+    await a.adapter.dispose();
+  });
+
+  it('★ `compact()` + 引擎 `compaction.started` → 只建一张卡，收尾闭合同一张（无孤儿）', async () => {
+    // 真机实测：`compact()` 先发 `compact-<t1>`，引擎 `started` 又建 `compact-<t2>` 并覆盖
+    // `compactionCardId`，收尾只认 t2 → **t1 永久 in_progress**（连做两次压缩孤儿 2 张）。
+    const a = makeAdapter({ respond: (path) => (path.includes('/compact') ? { ok: true, body: '{}' } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    await a.adapter.compact();
+    const started = upserts(a.events).filter((e) => e.toolKind === 'compact');
+    expect(started).toHaveLength(1);
+    const cardId = started[0]!.toolCallId;
+
+    // 引擎的 started 到达：复用本端卡，不另建。
+    a.as.onSse(sse('session.compaction.started', withSid()));
+    expect(upserts(a.events).filter((e) => e.toolKind === 'compact')).toHaveLength(1);
+
+    a.as.onSse(sse('session.compaction.ended', withSid()));
+    const cards = upserts(a.events).filter((e) => e.toolKind === 'compact');
+    const done = cards.at(-1)!;
+    expect(done.toolCallId).toBe(cardId); // 收尾闭合的就是起跑那张 → 无孤儿
+    expect(done.status).toBe('completed');
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+
+  it('★ 压缩收尾即清态：引擎**自发**压缩（未经 `compact()`）仍会建卡', async () => {
+    // 修孤儿卡不能把自发压缩的卡一起修没：若 `compactionCardId` 收尾后不清，下一次
+    // 引擎自发压缩会命中「已有在跑卡」守卫而永不建卡（自动压缩全程无提示）。
+    const a = makeAdapter({ respond: (path) => (path.includes('/compact') ? { ok: true, body: '{}' } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    await a.adapter.compact();
+    a.as.onSse(sse('session.compaction.ended', withSid()));
+    const afterFirst = upserts(a.events).filter((e) => e.toolKind === 'compact').length;
+
+    // 引擎自发压缩（没有本端 compact() 起跑帧）。
+    a.as.onSse(sse('session.compaction.started', withSid()));
+    const cards = upserts(a.events).filter((e) => e.toolKind === 'compact');
+    expect(cards.length).toBe(afterFirst + 1);
+    expect(cards.at(-1)!.status).toBe('in_progress');
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+});
+
+/**
+ * 2026-10-03 真机事故回归：opencode 会话在 yolo 下派**前台** general 子代理，
+ * 子代理读仓库文件触发 `external_directory` 权限；该 `permission.asked` 的会话键是
+ * **子会话 id**，父适配器只订阅父会话、`onChildSse` 又没有 `permission.asked` 分支
+ * → 事件被 default 静默丢弃 → 引擎侧 `Deferred.await` 永不解 → 工具挂死 30 分钟 →
+ * 父回合零 SSE 事件 → 看门狗开火中断，4 张卡全 Canceled。
+ *
+ * 修法三条（缺一不可）：
+ *   1. `createSession` 显式带 `location.directory`（会话不再被注册到 userData → 仓库
+ *      读不再算「外部目录」，从源头消掉这一类 ask）；
+ *   2. `onChildSse` 补 `permission.asked` / `form.created` 分支 + 子会话路由；
+ *   3. `onToolEvent` 接 `turnWatchdog.holdTool/releaseTool`（契约 247）。
+ * 注意：③ 必须与 ② 同批 —— 只有 ③ 会把「30 分钟失败」放大成「6 小时挂死」。
+ */
+describe('OpencodeAdapter 子代理权限/表单路由与看门狗让位（2026-10-03 事故回归）', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** 建一个把子会话 listener 暴露出来的适配器（驱动 onChildSse）。 */
+  function makeChildAdapter(opts?: {
+    permissionMode?: 'default' | 'auto' | 'yolo';
+    unattended?: boolean;
+    respond?: (path: string) => { ok?: boolean; status?: number; body?: string };
+  }): {
+    adapter: OpencodeAdapter;
+    as: AdapterInternals;
+    events: EngineEvent[];
+    calls: Array<{ path: string; method: string; body: unknown }>;
+    child: (evt: OpencodeSseEvent) => void;
+  } {
+    const listeners = new Map<string, (e: OpencodeSseEvent) => void>();
+    const hub = {
+      subscribe: (_dir: string, sid: string, fn: (e: OpencodeSseEvent) => void) => {
+        listeners.set(sid, fn);
+        return () => listeners.delete(sid);
+      },
+      subscribeDirectory: () => () => undefined,
+    } as never;
+    const events: EngineEvent[] = [];
+    const calls: Array<{ path: string; method: string; body: unknown }> = [];
+    vi.stubGlobal('fetch', (url: string, init?: { method?: string; body?: string }) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      calls.push({ path, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(init.body) : undefined });
+      const r = opts?.respond?.(path) ?? {};
+      const body = r.body ?? '';
+      return Promise.resolve({
+        ok: r.ok ?? true,
+        status: r.status ?? 200,
+        text: () => Promise.resolve(body),
+        json: () => Promise.resolve(body ? JSON.parse(body) : undefined),
+      });
+    });
+    const adapter = new OpencodeAdapter(
+      { cwd: '.', permissionMode: opts?.permissionMode, unattended: opts?.unattended },
+      hostStub,
+      hub,
+      (e) => events.push(e),
+    );
+    const as = adapter as unknown as AdapterInternals;
+    (adapter as unknown as { sessionID: string }).sessionID = S;
+    return {
+      adapter,
+      as,
+      events,
+      calls,
+      // 显式判空：夹具失效（openChild 未建立订阅）要与真实缺陷区分开，别让裸 `!` 抛
+      // 成 `undefined is not a function` 那种无意义假红。
+      child: (evt) => {
+        const fn = listeners.get(CHILD);
+        if (!fn) throw new Error('child listener not established — openChild did not subscribe');
+        fn(evt);
+      },
+    };
+  }
+
+  const CAll = 'call_sub1';
+  const CHILD = 'ses_child1';
+
+  /** 驱动父卡 → 建立子会话订阅（progress 带子会话 id）。 */
+  function openChild(as: AdapterInternals): void {
+    as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CAll, name: 'subagent' })));
+    as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CAll, input: { description: 'find name' } })));
+    as.onSse(
+      sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CAll, metadata: { sessionID: CHILD, status: 'running' } })),
+    );
+  }
+
+  it('★ 子会话 permission.asked 在 yolo 下自动放行，且 reply 打到**子会话**路由（不是父会话）', async () => {
+    const t = makeChildAdapter({ permissionMode: 'yolo' });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    t.child(sse('permission.asked', { sessionID: CHILD, id: 'per_kid1', action: 'external_directory', resources: ['D:\\other\\*'] }));
+    await Promise.resolve();
+    const reply = t.calls.find((c) => c.path.includes('/permission/'));
+    // 用父会话 id 回子请求 → 服务端 requireOwnedRequest 404 → 子代理永久挂起。
+    expect(reply?.path).toBe(`/api/session/${CHILD}/permission/per_kid1/reply`);
+    expect(reply?.body).toEqual({ decision: 'always' }); // yolo → always
+    expect(perms(t.events)).toHaveLength(0); // 自动档不出卡
+    await t.adapter.dispose();
+  });
+
+  it('★ 子会话 permission.asked 在 default 档出卡，应答经记账路由回子会话', async () => {
+    const t = makeChildAdapter({ permissionMode: 'default' });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    t.child(sse('permission.asked', { sessionID: CHILD, id: 'per_kid2', action: 'external_directory', resources: ['D:\\other\\*'] }));
+    const cards = perms(t.events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.requestId).toBe('per_kid2');
+    expect(t.as.childSessionByPermission.get('per_kid2')).toBe(CHILD);
+    t.adapter.answerPermission('per_kid2', 'once');
+    await Promise.resolve();
+    const reply = t.calls.find((c) => c.path.includes('/permission/'));
+    expect(reply?.path).toBe(`/api/session/${CHILD}/permission/per_kid2/reply`);
+    expect(t.as.childSessionByPermission.has('per_kid2')).toBe(false); // 出账
+    await t.adapter.dispose();
+  });
+
+  it('★ 子会话 form.created（子代理调 question 工具）出卡，reply 打到子会话路由', async () => {
+    const t = makeChildAdapter({ permissionMode: 'default' });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    t.child(
+      sse('form.created', {
+        form: {
+          id: 'frm_kid',
+          sessionID: CHILD,
+          title: 'Q',
+          fields: [{ key: 'q0', title: 'Q1', description: '要不要继续？', type: 'string', options: [{ value: 'yes', label: '是' }], custom: true }],
+        },
+      }),
+    );
+    const cards = perms(t.events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.requestId).toBe('frm_kid#0');
+    t.adapter.answerPermission('frm_kid#0', 'yes');
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+    const reply = t.calls.find((c) => c.path.includes('/form/frm_kid/reply'));
+    expect(reply?.path).toBe(`/api/session/${CHILD}/form/frm_kid/reply`);
+    expect(reply?.body).toEqual({ answer: { q0: 'yes' } });
+    await t.adapter.dispose();
+  });
+
+  it('★ 子会话 form.replied（他端作答）→ 定格子代理卡（与父分支同构，不得漏）', async () => {
+    const t = makeChildAdapter({ permissionMode: 'default' });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    t.child(
+      sse('form.created', {
+        form: { id: 'frm_kid', sessionID: CHILD, title: 'Q', fields: [{ key: 'q0', title: 'Q1', description: '继续？', type: 'string', options: [{ value: 'yes', label: '是' }], custom: true }] },
+      }),
+    );
+    expect(perms(t.events)).toHaveLength(1);
+    // 他端（TUI/官方 Web）答了子代理表单 → 本端卡必须定格（否则永久挂在等待态）。
+    t.child(sse('form.replied', { id: 'frm_kid', sessionID: CHILD, answer: { q0: 'yes' } }));
+    const resolved = of(t.events, 'permission.resolved');
+    expect(resolved.some((e) => e.requestId === 'frm_kid#0')).toBe(true);
+    await t.adapter.dispose();
+  });
+
+  it('★ 子会话 form.cancelled（引擎权威结算）→ 定格子代理卡', async () => {
+    const t = makeChildAdapter({ permissionMode: 'default' });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    t.child(
+      sse('form.created', {
+        form: { id: 'frm_kid', sessionID: CHILD, title: 'Q', fields: [{ key: 'q0', title: 'Q1', description: '继续？', type: 'string', options: [{ value: 'yes', label: '是' }], custom: true }] },
+      }),
+    );
+    t.child(sse('form.cancelled', { id: 'frm_kid', sessionID: CHILD }));
+    const resolved = of(t.events, 'permission.resolved');
+    expect(resolved.some((e) => e.requestId === 'frm_kid#0')).toBe(true);
+    await t.adapter.dispose();
+  });
+
+  it('★ cancel() 对子会话表单发 DELETE 打**子会话**路由（打父路由 → 服务端 TTL=infinity 永不回收）', async () => {
+    const t = makeChildAdapter({ permissionMode: 'default' });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    t.child(
+      sse('form.created', {
+        form: { id: 'frm_kid', sessionID: CHILD, title: 'Q', fields: [{ key: 'q0', title: 'Q1', description: '继续？', type: 'string', options: [{ value: 'yes', label: '是' }], custom: true }] },
+      }),
+    );
+    await t.adapter.cancel();
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+    const del = t.calls.find((c) => c.method === 'DELETE' && c.path.includes('/form/frm_kid'));
+    expect(del?.path.startsWith(`/api/session/${CHILD}/form/frm_kid`)).toBe(true);
+    await t.adapter.dispose();
+  });
+
+  it('★ 台账缺失的子会话表单：经全局表单清单反查 sessionID，reply 打子会话路由（非父会话）', async () => {
+    // 会话恢复/进程重启后引擎侧表单仍 pending（TTL=infinity），本端无台账 —— 必须靠
+    // GET /api/form 的 Form.Info.sessionID 反查归属，否则打到父会话 → 404「点了没反应」。
+    const t = makeChildAdapter({
+      permissionMode: 'default',
+      respond: (path) => {
+        if (path === '/api/form') return { body: JSON.stringify({ data: [{ id: 'frm_kid', sessionID: CHILD, title: 'Q' }] }) };
+        if (path.includes(`/api/session/${CHILD}/form/frm_kid`)) {
+          return { body: JSON.stringify({ data: { id: 'frm_kid', sessionID: CHILD, title: 'Q', state: { status: 'pending' }, fields: [{ key: 'q0', title: 'Q1', description: '继续？', type: 'string', options: [{ value: 'yes', label: '是' }], custom: true }] } }) };
+        }
+        return {};
+      },
+    });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    // 直接走「台账缺失」作答路径（卡 requestId 形如 frm_…）——不先建台账。
+    t.adapter.answerPermission('frm_kid#0', 'yes');
+    for (let i = 0; i < 120; i++) await Promise.resolve();
+    const reply = t.calls.find((c) => c.path.includes('/form/frm_kid/reply'));
+    expect(reply?.path).toBe(`/api/session/${CHILD}/form/frm_kid/reply`);
+    await t.adapter.dispose();
+  });
+
+  it('★ dispose() 清空子会话权限路由表', async () => {
+    const t = makeChildAdapter({ permissionMode: 'default' });
+    (t.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    openChild(t.as);
+    t.child(sse('permission.asked', { sessionID: CHILD, id: 'per_kid9', action: 'external_directory', resources: ['D:\\x\\*'] }));
+    expect(t.as.childSessionByPermission.size).toBe(1);
+    await t.adapter.dispose();
+    expect(t.as.childSessionByPermission.size).toBe(0);
+  });
+
+  it('★ 在途工具账：called 入账、success/failed 出账（绕过早退分支）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    (a.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(0);
+    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_t1', name: 'bash', input: { command: 'sleep 999' } })));
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(1);
+    a.as.onSse(sse('session.tool.success', withSid({ assistantMessageID: 'm1', id: 'call_t1', content: [{ type: 'text', text: 'done' }] })));
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(0);
+    // failed 同样出账
+    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_t2', name: 'bash' })));
+    a.as.onSse(sse('session.tool.failed', withSid({ assistantMessageID: 'm1', id: 'call_t2', error: { message: 'boom' } })));
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(0);
+    // **绕过早退分支**：后台子代理卡先收终态（settled）→ 重复终态帧会命中
+    // `if (bgMeta?.settled) return;` 早退。release 若误挪进该分支之后就会漏账，
+    // 故这里必须驱动这条早退路径并断言出账。
+    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_bg', name: 'subagent', input: { description: 'D', background: true } })));
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(1);
+    a.as.onSse(
+      sse('session.tool.success', withSid({ assistantMessageID: 'm1', id: 'call_bg', metadata: { sessionID: 'ses_x', status: 'completed' }, content: [{ type: 'text', text: 'ok' }] })),
+    );
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(0); // 首次终态出账（早退分支之前）
+    // 已 settled 的卡再收一次终态：整帧不发（早退），但 release 仍须执行（幂等出账）。
+    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_bg', name: 'subagent' })));
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(1);
+    a.as.onSse(sse('session.tool.success', withSid({ assistantMessageID: 'm1', id: 'call_bg', metadata: { sessionID: 'ses_x', status: 'completed' } })));
+    expect(a.as.turnWatchdog.inFlightCount()).toBe(0);
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+
+  it('★ createSession 显式带 location.directory（不带 → 会话注册到 userData，仓库成外部目录）', async () => {
+    const a = makeAdapter({ cwd: 'D:\\ai-agent\\cyberslots', respond: () => ({ body: JSON.stringify({ data: { id: 'ses_new' } }) }) });
+    const sid = await a.as.createSession();
+    const call = a.calls.find((c) => c.path === '/api/session');
+    expect(call?.method).toBe('POST');
+    expect((call?.body as Json | undefined)?.location).toEqual({ directory: 'D:\\ai-agent\\cyberslots' });
+    expect(sid).toBe('ses_new');
     await a.adapter.dispose();
   });
 });

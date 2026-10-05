@@ -15,12 +15,12 @@ import { useId, useMemo } from 'react';
 
 import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS } from '@shared/engineGlyphs';
 import type { EngineId } from '@shared/types';
-import { ENGINE_LABELS } from '@shared/types';
+import { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel } from '@shared/types';
 import { enginePseudoWsKey, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 
 // 引擎展示名真源已上收到 @shared/types（主进程系统公告共用），此处仅转发。
-export { ENGINE_LABELS };
+export { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel };
 
 // 引擎一句话简介 / 非原生工作区提示文案已上收到 i18n 词典
 // （engineHintKey / enginePseudoWsKey），供新建会话选引擎、设置引擎总览

@@ -156,7 +156,18 @@ if (!existsSync(SSH_KEY)) {
 
   const tmpTar = path.join(process.env.TEMP || 'C:\\Windows\\Temp', 'mobile-dist-hk.tgz');
   console.log('正在打包移动端产物并上传...');
-  execSync(`tar -C mobile/dist -czf "${tmpTar}" .`, { cwd: ROOT });
+  // 打包移动端产物：Git Bash 的 GNU tar 会把 Windows 绝对路径里的盘符当远程主机名，
+  // 需要 `--force-local` 旗标；而 Windows 自带的 bsdtar 不支持该旗标（报 Option --force-local is not supported）。
+  // 因此按版本自适应探测，兼顾两种环境。
+  const isGnuTar = (() => {
+    try {
+      return /gnu tar/i.test(execSync('tar --version', { encoding: 'utf8' }));
+    } catch {
+      return false;
+    }
+  })();
+  const forceLocal = isGnuTar ? '--force-local ' : '';
+  execSync(`tar ${forceLocal}-C mobile/dist -czf "${tmpTar}" .`, { cwd: ROOT });
   execSync(
     `scp -o ConnectTimeout=15 -i "${SSH_KEY}" "${tmpTar}" ${VPS_USER}@${VPS_IP}:/tmp/mobile-dist.tgz`,
     { stdio: 'inherit' }

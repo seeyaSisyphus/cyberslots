@@ -63,14 +63,22 @@ describe('collapsePlanDocsPerTurn', () => {
 });
 
 describe('planStreamsAsText', () => {
-  it('kimi / claude / opencode / omp / codex 有专属计划通道（计划文件+评审或原生 Plan item），正文流不做 planDoc 提升', () => {
+  it('kimi / claude / omp / codex 有专属计划通道（计划文件+评审或原生 Plan item），正文流不做 planDoc 提升', () => {
     expect(planStreamsAsText('kimi')).toBe(false);
     expect(planStreamsAsText('claude')).toBe(false);
-    expect(planStreamsAsText('opencode')).toBe(false);
     expect(planStreamsAsText('omp')).toBe(false);
     // codex 已接原生协作 Plan 模式（collaborationMode → <proposed_plan> → Plan item → plan.document），
     // 普通长正文（无 <proposed_plan>）不得再被启发式提升为计划卡。
     expect(planStreamsAsText('codex')).toBe(false);
+  });
+
+  it('★ opencode 无专属通道（v2 移除待办面）→ 必须靠正文兜底才有计划卡', () => {
+    // 2026-10-01 修正：本表曾把 opencode 记为 false（沿 v1 印象「有专属计划通道」），
+    // 而 v2 移除了待办面（todowrite 进 REMOVED_TOOLS、无 todo.updated 事件族），
+    // 适配器既不发 plan.update 也不发 plan.document。若此处为 false，计划模式就同时
+    // 失去「专属通道」与「正文兜底」——真机实测（2088 字方案流式产出）确认过：
+    // 提升为 true 后折叠出 1 张计划卡，为 false 时 0 张。
+    expect(planStreamsAsText('opencode')).toBe(true);
   });
 
   it('antigravity（冻结未核查）与未知引擎保持原行为，仍需提升', () => {

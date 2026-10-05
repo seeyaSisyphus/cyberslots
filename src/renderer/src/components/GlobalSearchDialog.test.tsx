@@ -10,7 +10,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
@@ -133,10 +133,16 @@ describe('GlobalSearchDialog', () => {
     const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
     const input = container.querySelector('input')!;
 
-    // 输入搜索词
+    // 输入搜索词：打字零请求（提交前不发起任何检索）
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(window.cyberslots.sessionSearch).not.toHaveBeenCalled();
+
+    // 回车提交后才检索
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
     });
 
     // 两个会话聚合为两张卡片
@@ -158,7 +164,13 @@ describe('GlobalSearchDialog', () => {
 
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // 回车提交后检索，结果到达
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
     });
 
     // 分组头部（0）与标题命中（1）之后，s-1 的第一条正文匹配 m-1 落在索引 2
@@ -181,9 +193,11 @@ describe('GlobalSearchDialog', () => {
     const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
     const input = container.querySelector('input')!;
 
+    // 回车提交检索：结果到达后才能验证过滤
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
     });
 
     // 按 Tab 切换到 "仅标题"
@@ -227,10 +241,10 @@ describe('GlobalSearchDialog', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // 3. 键入内容后输入框内不得再浮现任何一键清空控件（清空只走键盘全选删除）
+    // 3. 键入内容后输入框内不得再浮现任何一键清空控件（清空只走键盘全选删除）；
+    //    打字零请求，无需提交检索
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
     expect(input.value).toBe('搜索');
     expect(container.querySelector('button[aria-label="清空"]')).toBeNull();
@@ -246,9 +260,9 @@ describe('GlobalSearchDialog', () => {
     const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
     const input = container.querySelector('input')!;
 
+    // 打字零请求：只更新输入框现值，无需提交检索
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
     });
     expect(input.value).toBe('搜索');
 
@@ -272,7 +286,7 @@ describe('GlobalSearchDialog group collapse', () => {
   async function setupSearch(query = '搜索'): Promise<{
     container: HTMLDivElement;
     input: HTMLInputElement;
-    onClose: ReturnType<typeof vi.fn>;
+    onClose: Mock;
     pressKey: (key: string) => Promise<void>;
   }> {
     const onClose = vi.fn();
@@ -280,7 +294,8 @@ describe('GlobalSearchDialog group collapse', () => {
     const input = container.querySelector('input')!;
     await act(async () => {
       typeInput(input, query);
-      await vi.advanceTimersByTimeAsync(300);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
     });
     const pressKey = async (key: string): Promise<void> => {
       await act(async () => {
@@ -394,14 +409,16 @@ describe('GlobalSearchDialog group collapse', () => {
     });
     expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('false');
 
-    // 换成无结果搜索词再换回来：折叠态随搜索词变化清空，重新默认展开
+    // 换成无结果搜索词再换回来（两次都回车提交）：折叠态随提交词变化清空，重新默认展开
     await act(async () => {
       typeInput(input, '搜索框');
-      await vi.advanceTimersByTimeAsync(300);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
     });
     await act(async () => {
       typeInput(input, '搜索');
-      await vi.advanceTimersByTimeAsync(300);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
     });
     expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('true');
     expect(container.textContent).toContain('搜索结果需要按会话聚合呈现');
@@ -434,14 +451,14 @@ describe('GlobalSearchDialog group collapse', () => {
     await pressKey('ArrowDown');
     expect(selectedIndex(container)).toBe(2);
 
-    // 同词重搜（尾部空格 trim 后词不变）：结果刷新不得把游标纠回默认落点
+    // 同词变体（尾部空格 trim 后词不变）：打字零请求、不触发重搜，
+    // 游标保持用户落点
     await act(async () => {
       typeInput(input, '搜索 ');
-      await vi.advanceTimersByTimeAsync(300);
     });
     expect(selectedIndex(container)).toBe(2);
 
-    // 回车仍直达用户选中的命中（m-1 正文）
+    // 回车：词未变化不重新检索，直接直达用户选中的命中（m-1 正文）
     await pressKey('Enter');
     expect(selectSession).toHaveBeenCalledWith('s-1');
     expect(useChatStore.getState().searchHighlight?.messageId).toBe('m-1');
@@ -453,9 +470,15 @@ describe('GlobalSearchDialog group collapse', () => {
     const { container, input, pressKey } = await setupSearch();
     expect(selectedIndex(container)).toBe(1);
 
-    // 输入新关键词后停在检索窗口内：结果区显示 spinner，DOM 仍是旧列表
+    // 新词提交后卡在检索窗口内（挂起请求）：结果区显示 spinner，DOM 仍是旧列表
+    let resolveSearch!: (hits: SearchHit[]) => void;
+    (window.cyberslots.sessionSearch as unknown as Mock).mockImplementationOnce(
+      () => new Promise<SearchHit[]>((resolve) => { resolveSearch = resolve; }),
+    );
     await act(async () => {
       typeInput(input, '快捷键');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
     });
     expect(container.textContent).toContain('正在全量检索');
     await pressKey('ArrowDown');
@@ -464,7 +487,12 @@ describe('GlobalSearchDialog group collapse', () => {
     // 新结果到达（s-2 一个分组头 + 三条命中）：仍应落到首条命中索引 1，
     // 而不是停在检索窗内移动到的 2；消费掉落点标记会让此处断言失败
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(300);
+      resolveSearch([
+        { sessionId: 's-2', kind: 'content', messageId: 'm-3', snippet: '在侧栏中支持搜索快捷键', msgKind: 'text' },
+        { sessionId: 's-2', kind: 'content', messageId: 'm-4', snippet: '快捷键可在输入框内触发', msgKind: 'text' },
+        { sessionId: 's-2', kind: 'content', messageId: 'm-5', snippet: '快捷键提示面板悬停可见', msgKind: 'text' },
+      ]);
+      await vi.advanceTimersByTimeAsync(0);
     });
     expect(selectedIndex(container)).toBe(1);
     expect(container.textContent).toContain('快捷键可在输入框内触发');

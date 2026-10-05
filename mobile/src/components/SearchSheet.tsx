@@ -6,7 +6,9 @@
  * 2. 跨会话全文检索：直连桌面端 RPC session.search，未连接或离线时自动降级到本地会话标题过滤；
  * 3. 智能会话聚合：按 Session 归集多条匹配，消除同一个会话重复刷屏；
  * 4. 身份角色与关键词微光高亮：区分提问（User）与回复（AI），宽幅两行舒展预览；
- * 5. 全流程无缝键盘与手势支持：软键盘自动避让，返回键（useBackIntercept）安全收起，轻量触觉反馈。
+ * 5. 回车提交制：打字零请求，仅 Enter 提交一次检索（searchIntent 单一真源判定）；
+ *    输入框视觉值与已提交搜索词分离，结果一律由已提交词驱动，输入未提交的新词时结果区微暗并提示；
+ * 6. 全流程无缝键盘与手势支持：软键盘自动避让，返回键（useBackIntercept）安全收起，轻量触觉反馈。
  */
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -14,6 +16,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  CornerDownLeft,
   FileText,
   FolderGit2,
   MessageSquare,
@@ -36,8 +39,7 @@ import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeSessionUniverse, raceFamilyUniverse } from './sessionTree';
 import { raceHostSignals } from './RaceStatusPill';
 import { baseName as pathBaseName } from '@shared/format';
-
-const DEBOUNCE_MS = 160;
+import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
 
 /** 水合竞态兜底：数组字段缺失时返回稳定引用，避免 useSyncExternalStore 无限重渲染。 */
 const EMPTY_ARR: never[] = [];
@@ -74,6 +76,9 @@ export function SearchSheet({
   const races = useRemoteStore((s) => s.races);
 
   const [query, setQuery] = useState('');
+  // 已提交搜索词（trim 后）：回车才更新。所有结果驱动（RPC 聚合、本地降级过滤、
+  // filterMode 过滤、最近列表空态门、打开会话）一律以它为准，实时输入不驱动结果。
+  const [committedQuery, setCommittedQuery] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [rawHits, setRawHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
@@ -81,7 +86,6 @@ export function SearchSheet({
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
 
   const inputRef = useRef<HTMLInputElement>(null);
-  const debounceTimer = useRef<number | null>(null);
   const reqSeqRef = useRef(0);
   // 系统返回键拦截：搜索抽屉打开时返回只关搜索
   useBackIntercept(open, onClose, { modal: 'mobile-search' });
@@ -92,7 +96,9 @@ export function SearchSheet({
       const timer = window.setTimeout(() => inputRef.current?.focus(), 150);
       return () => window.clearTimeout(timer);
     } else {
+      reqSeqRef.current += 1; // 收起时作废在途请求，防止迟到响应写回结果
       setQuery('');
+      setCommittedQuery('');
       setRawHits([]);
       setSearching(false);
       setFilterMode('all');
@@ -100,12 +106,9 @@ export function SearchSheet({
     }
   }, [open]);
 
-  // 执行防抖搜索
-  const doSearch = useCallback(
+  // 回车提交后执行一次搜索（不再防抖）：seq/nonce 作废在途请求，慢响应不覆盖新结果
+  const runSearch = useCallback(
     (text: string) => {
-      if (debounceTimer.current !== null) {
-        window.clearTimeout(debounceTimer.current);
-      }
       const q = text.trim();
       if (!q) {
         setRawHits([]);
@@ -115,7 +118,7 @@ export function SearchSheet({
 
       setSearching(true);
       const seq = ++reqSeqRef.current;
-      debounceTimer.current = window.setTimeout(async () => {
+      void (async () => {
         try {
           if (connState === 'ready') {
             // 在线状态：RPC 请求桌面端全量跨会话全文检索
@@ -140,16 +143,32 @@ export function SearchSheet({
         } finally {
           if (seq === reqSeqRef.current) setSearching(false);
         }
-      }, DEBOUNCE_MS);
+      })();
     },
     [connState, sessions, archivedOnly],
   );
 
   const handleInputChange = (val: string): void => {
-    // 搜索词（trim 后）变化即清空折叠态：新结果集不继承旧分组折叠，避免命中行被凭空隐藏
-    if (val.trim() !== query.trim()) setCollapsedGroups(new Set());
     setQuery(val);
-    doSearch(val);
+    // 打字零请求：仅更新输入框视觉值；输入清空立即复位到最近活跃列表态，不等回车
+    if (!val.trim()) {
+      reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
+      setCommittedQuery('');
+      setRawHits([]);
+      setSearching(false);
+      setCollapsedGroups(new Set());
+    }
+  };
+
+  // 回车提交：输入 trim 后与已提交词不同才发起搜索；相同则按现状处理（当前无选中项语义 → no-op）
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+    if (searchEnterIntent(query, committedQuery) === 'run') {
+      setCommittedQuery(query.trim());
+      // 新搜索词不继承旧分组折叠，避免命中行被凭空隐藏
+      setCollapsedGroups(new Set());
+      runSearch(query);
+    }
   };
 
   // 会话字典
@@ -242,6 +261,8 @@ export function SearchSheet({
     });
   };
 
+  const stale = isStaleSearch(query, committedQuery);
+
   return (
     <Sheet
       open={open}
@@ -258,6 +279,7 @@ export function SearchSheet({
             ref={inputRef}
             value={query}
             onChange={(e) => handleInputChange(e.target.value)}
+            onKeyDown={handleInputKeyDown}
             placeholder={t('searchPlaceholder')}
             className="min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-ink-faint"
           />
@@ -272,8 +294,11 @@ export function SearchSheet({
             <button
               type="button"
               onClick={() => {
+                reqSeqRef.current += 1; // 作废在途请求，清空后慢响应不写回
                 setQuery('');
+                setCommittedQuery('');
                 setRawHits([]);
+                setSearching(false);
                 setCollapsedGroups(new Set());
                 inputRef.current?.focus();
               }}
@@ -312,7 +337,7 @@ export function SearchSheet({
           }`}
         >
           <span>{t('searchAll')}</span>
-          {query.trim() && counts.all > 0 && (
+          {committedQuery && counts.all > 0 && (
             <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
               {counts.all}
             </span>
@@ -333,7 +358,7 @@ export function SearchSheet({
         >
           <FileText size={12} className="self-center" />
           <span>{t('searchTitlesOnly')}</span>
-          {query.trim() && counts.titles > 0 && (
+          {committedQuery && counts.titles > 0 && (
             <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
               {counts.titles}
             </span>
@@ -354,7 +379,7 @@ export function SearchSheet({
         >
           <MessageSquare size={12} className="self-center" />
           <span>{t('searchMessagesOnly')}</span>
-          {query.trim() && counts.messages > 0 && (
+          {committedQuery && counts.messages > 0 && (
             <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
               {counts.messages}
             </span>
@@ -369,9 +394,17 @@ export function SearchSheet({
           if (archivedOnly) useRemoteStore.getState().setActiveSwipeId(null);
         }}
       >
-        {/* 1. 空输入状态：最近活跃会话 */}
-        {!query.trim() && (
-          <div className="space-y-2 pt-1">
+        {/* 脏态提示：输入未提交的新词，当前展示的内容属于旧搜索词/未提交态 */}
+        {stale && (
+          <div className="flex items-center justify-center gap-1.5 py-1 text-[11.5px] text-ink-faint">
+            <CornerDownLeft size={12} className="self-center" />
+            <span>{t('searchPressEnter')}</span>
+          </div>
+        )}
+
+        {/* 1. 空输入状态：最近活跃会话（以已提交词为准，输入未提交的新词不打断；脏态微暗） */}
+        {!committedQuery && (
+          <div className={stale ? 'space-y-2 pt-1 opacity-55 transition-opacity' : 'space-y-2 pt-1'}>
             <div className="flex items-center px-3 text-xs font-medium text-ink-soft">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-[15px] w-[15px] shrink-0 items-center justify-center">
@@ -418,16 +451,16 @@ export function SearchSheet({
         )}
 
         {/* 2. 搜索中占位 */}
-        {searching && query.trim() && (
+        {searching && committedQuery && (
           <div className="flex flex-col items-center justify-center gap-2.5 py-20">
             <BrandSpinner size={22} color="var(--brand-star)" />
             <span className="text-xs text-ink-soft">{t('searchSearching')}</span>
           </div>
         )}
 
-        {/* 3. 搜索无结果 */}
-        {!searching && query.trim() && groups.length === 0 && (
-          <div className="flex flex-col items-center justify-center gap-2 py-20 text-center">
+        {/* 3. 搜索无结果（脏态同步微暗） */}
+        {!searching && committedQuery && groups.length === 0 && (
+          <div className={`flex flex-col items-center justify-center gap-2 py-20 text-center${stale ? ' opacity-55 transition-opacity' : ''}`}>
             <div className="flex h-12 w-12 items-center justify-center rounded-full bg-bg-panel text-ink-faint">
               <Search size={20} />
             </div>
@@ -436,9 +469,9 @@ export function SearchSheet({
           </div>
         )}
 
-        {/* 4. 搜索结果呈现：按会话智能聚合的大圆角卡片 */}
-        {!searching && query.trim() && groups.length > 0 && (
-          <div className="space-y-2.5">
+        {/* 4. 搜索结果呈现：按会话智能聚合的大圆角卡片（脏态微暗，滚动与点按保持可用） */}
+        {!searching && committedQuery && groups.length > 0 && (
+          <div className={stale ? 'space-y-2.5 opacity-55 transition-opacity' : 'space-y-2.5 transition-opacity'}>
             {groups.map((group) => {
               const sess = group.session;
               const title = sess?.title || group.titleHit?.snippet || 'Untitled';
@@ -477,7 +510,7 @@ export function SearchSheet({
                         ))}
                       <EngineIcon engine={engine} size={14} className="shrink-0 self-center text-ink-faint" />
                       <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">
-                        <HighlightText text={title} query={query} />
+                        <HighlightText text={title} query={committedQuery} />
                       </span>
                     </div>
 
@@ -508,7 +541,7 @@ export function SearchSheet({
                               {t('searchTitleMatch')}
                             </span>
                             <span className="min-w-0 flex-1 truncate text-xs text-ink-soft">
-                              <HighlightText text={title} query={query} />
+                              <HighlightText text={title} query={committedQuery} />
                             </span>
                           </div>
                         </button>
@@ -544,7 +577,7 @@ export function SearchSheet({
                               </div>
 
                               <div className="line-clamp-2 text-xs leading-relaxed text-ink-soft">
-                                <HighlightText text={hit.snippet} query={query} />
+                                <HighlightText text={hit.snippet} query={committedQuery} />
                               </div>
                             </button>
                           );

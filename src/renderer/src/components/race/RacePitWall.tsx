@@ -15,10 +15,10 @@
 import { useEffect, useState } from 'react';
 
 import type { RaceGroup, RaceRole, RaceRoleConfig, RaceStage, RacerRole } from '@shared/race';
-import { RACER_ROLES } from '@shared/race';
+import { RACER_ROLES, preJudgeFailed } from '@shared/race';
 import type { UnifiedMessage } from '@shared/types';
 
-import { raceRoleKey, useT } from '../../i18n';
+import { raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
@@ -121,7 +121,8 @@ export function raceRoleFinished(
     case 'judge':
       return !!race.finalPlan;
     case 'preJudge':
-      return race.preJudgeSettled === true || !!race.preJudgeRecommendation || !!race.adopt;
+      // 降级收场（失败）不算冲线，芯片走停止态（见 RacePitChip.status）。
+      return !preJudgeFailed(race) && (race.preJudgeSettled === true || !!race.preJudgeRecommendation || !!race.adopt);
     case 'builder': {
       // 修复回环里 Builder 重新上场，live repairing 时不能算已冲线；
       // 但回看「执行」环节而实际已到 repairing/done 时，执行段确已完成。
@@ -252,15 +253,17 @@ function RacePitChip({
       ? 'done'
       : finished
         ? 'finished'
-        : busy || graceBusy
-          ? 'running'
-          : !live
-            ? sessionId
-              ? 'stopped'
-              : 'waiting'
-            : active
-              ? 'stopped'
-              : 'waiting';
+        : role === 'preJudge' && preJudgeFailed(race)
+          ? 'stopped'
+          : busy || graceBusy
+            ? 'running'
+            : !live
+              ? sessionId
+                ? 'stopped'
+                : 'waiting'
+              : active
+                ? 'stopped'
+                : 'waiting';
 
   const activity = latestChipActivity(messages);
   const statusText = t(STATUS_TEXT_KEY[status]);
@@ -289,7 +292,7 @@ function RacePitChip({
           )}
         </span>
         <span className={`race-pit-badge ${status === 'done' || status === 'finished' ? 'text-accent' : 'text-ink-soft'}`}>
-          {roleLabel.slice(-1)}
+          {t(raceRoleShortKey(role))}
         </span>
         {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
         <span className="shrink-0 text-[11.5px] font-semibold text-ink">{roleLabel}</span>
@@ -303,7 +306,7 @@ function RacePitChip({
 }
 
 
-/** 阶段计时：live 时每秒走针；回看只读不续跑计时。 */
+/** 阶段计时：有 AI 在跑（since 非空）时每秒走针；等人工/回看不续跑计时。 */
 function StageElapsed({ since, live }: { since?: number; live: boolean }): JSX.Element | null {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {

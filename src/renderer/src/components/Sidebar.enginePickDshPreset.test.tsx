@@ -11,12 +11,13 @@
  * 悬浮 120ms 才浮出模式子菜单，子菜单里点哪个模式就以哪个模式建会话。
  * 本文件锁死这两条路径，以及两步式（先选模式再浏览目录）的中间态保真。
  */
-import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 import Sidebar from './Sidebar';
 import { useChatStore } from '../store/chatStore';
+import type { SessionCreateRequest } from '@shared/ipc';
 import type { AppSettings, EngineId, SessionMeta } from '@shared/types';
 
 class FakeResizeObserver {
@@ -74,12 +75,14 @@ function rowPickButton(host: HTMLElement, projectName: string): HTMLButtonElemen
 describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
-  let createSession: ReturnType<typeof vi.fn>;
+  // 显式标注签名：vitest 4 起裸 vi.fn() 推导为 Mock<Procedure | Constructable>，
+  // 不再能赋给 chatStore.createSession 的 (req) => Promise<void>。
+  let createSession: Mock<(req: SessionCreateRequest) => Promise<void>>;
 
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
-    createSession = vi.fn().mockResolvedValue({ id: 'new-s' });
+    createSession = vi.fn<(req: SessionCreateRequest) => Promise<void>>().mockResolvedValue(undefined);
     (window as unknown as { cyberslots: unknown }).cyberslots = {
       // 项目行菜单带 worktreeTarget → 打开即预查 git 可用性（返回不可用 = 普通创建）。
       worktreeInspect: vi.fn().mockResolvedValue({ available: false, nonGitFolders: [] }),

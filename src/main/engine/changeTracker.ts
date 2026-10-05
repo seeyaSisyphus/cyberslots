@@ -242,9 +242,12 @@ export class ChangeTracker {
 
   /** 影子 git 容量闸门判拒回调（SessionManager 注入做会话公告）。 */
   onShadowRefused?: (root: string, refusal: ShadowRefusal) => void;
+  /** 瞬时判拒（scan-timeout）恢复回调：调用方据此撤下陈旧的行条/pill。 */
+  onShadowRecovered?: (root: string) => void;
 
   constructor() {
     this.shadow.onRefused = (root, refusal) => this.onShadowRefused?.(root, refusal);
+    this.shadow.onRecovered = (root) => this.onShadowRecovered?.(root);
   }
 
   /** 同步影子 git 容量闸门阈值（settings.shadowGit）。 */
@@ -269,7 +272,21 @@ export class ChangeTracker {
       return;
     }
     this.pendingTurns.set(sessionId, { hash, ts: Date.now(), files: new Set(), allowUnattributed: false });
-    if (!s.baselineHash) {
+    // 基线自愈：**悬空的 baselineHash 必须重拍**，否则本会话的变更清单永久失明。
+    // 旧实现只在 `!s.baselineHash`（从未拍过）时写入 —— 基线对象被销毁/被 gc 后
+    // 引用一直挂着，diffStat 恒 `fatal: bad object` → changesDigest 恒返回空串 →
+    // 赛马审计拿到「（无文件改动）」并对空摘要判 FAIL（2026-09-29 事故：影子仓库
+    // 因扫描超时被误销毁，527 份台账里 504 份基线悬空）。
+    // 代价：一次 cat-file 探针（本回合已跑过整树 add -A，可忽略）。
+    const baselineAlive = s.baselineHash ? await this.shadow.hasSnapshot(root, s.baselineHash) : false;
+    if (!baselineAlive) {
+      if (s.baselineHash) {
+        log.warn('changes', 'baseline snapshot missing — re-baselining this session', {
+          sessionId,
+          staleBaseline: s.baselineHash,
+          newBaseline: hash,
+        });
+      }
       s.baselineHash = hash;
       dirty = true;
     }
@@ -746,8 +763,9 @@ export class ChangeTracker {
         // 进 conflicts 等用户 force；不再对单会话文件兜底整文件恢复：「单会话」
         // 不排除外部编辑器/手改，整恢复会把回合窗口外的内容一起抹掉。
       } else if (force || !shared) {
-        await this.shadow.revertFile(root, s.baselineHash, abs);
-        done = true;
+        // 只在磁盘真动了才算回退成功：快照缺失/命令异常时 revertFile 返回 false，
+        // 此时不得记进 reverted（否则「没回退却报成功」并把文件从台账摘掉）。
+        if (await this.shadow.revertFile(root, s.baselineHash, abs)) done = true;
       }
       if (!done) {
         result.conflicts.push(abs);
@@ -842,8 +860,8 @@ export class ChangeTracker {
       const abs = join(root, rel);
       const turns = merges.get(rel);
       if (!turns) {
-        await this.shadow.revertFile(root, mark.hash, abs);
-        reverted.add(rel);
+        // 同上：只有真动了才计入 reverted（该集合会写进「撤销回退」的安全槽）。
+        if (await this.shadow.revertFile(root, mark.hash, abs)) reverted.add(rel);
         continue;
       }
       const merged = await this.mergeTurnsOut(root, abs, mark.hash, turns);
@@ -906,10 +924,13 @@ export class ChangeTracker {
     for (const abs of safety.files) {
       // 影子 git 不可见路径硬跳过（同 revert 的保护）。
       if (this.isGitInvisible(root, abs)) continue;
-      await this.shadow.revertFile(root, safety.hash, abs);
+      // 只有真还原了才计入 restored（返回值会驱动 UI 刷新与台账）。
+      if (!(await this.shadow.revertFile(root, safety.hash, abs))) continue;
       restored.push(abs);
       s.touched.set(abs, Date.now());
     }
+    // 反悔槽位消费语义不变（一次性）：即便一个都没还原成功也清掉 —— 否则同一份
+    // 失效快照会被反复重试。上面已如实过滤 restored，UI 不会谎报。
     s.lastUndoSafety = undefined;
     log.info('changes', 'undo-last-revert applied', { sessionId, restored: restored.length });
     this.persist(sessionId);

@@ -38,6 +38,27 @@ export default defineConfig({
     // setup.ts：React act 标志（全局，node 环境无害）；
     // setup-dom.ts：jsdom 缺失 API 补丁（仅在 DOM 环境生效，node 环境自动跳过）。
     setupFiles: ['test/setup.ts', 'test/setup-dom.ts'],
-    testTimeout: 20_000,
+    // 20s → 60s（2026-09-29）：本套件有一批**真 git / 真文件系统子进程**的用例，
+    // 在 8 核满载（~650 文件并发）下 I/O 争用会把健康用例顶到 20s 以上 —— 实测同一
+    // 次全量里 changeTracker / WorktreeService / shadowGit / messageStore 的十来条
+    // 用例**精确**卡在超时线上（20.0s / 30.0s），而它们隔离运行都是秒级到数十秒。
+    // 超时不削弱断言强度（退化实现照样会红），只是不再把「机器忙」误判成「代码坏」。
+    testTimeout: 60_000,
+    // fakeTimers.toFake 显式钉死 = 升级前（vitest 2）的接管面。
+    //
+    // vitest 3 起默认 toFake 扩到了「所有可用定时器 API」，比 vitest 2 多接管两项：
+    //   · performance.now —— 基线返回**真实**时钟（实测 delta≈0.29ms），升级后跟随
+    //     虚拟时钟（推进 1000ms 即 delta=1000）。SessionPage 的滚动定位事务全靠
+    //     performance.now 算飞行窗口 / 静默期（JUMP_FLIGHT_MS、VIEW_ANCHOR_QUIET_MS），
+    //     被冻结后「推进时间」不再产生真实时间差，定位几何断言整片假红。
+    //   · requestAnimationFrame / cancelAnimationFrame —— 基线在 jsdom 下**不**接管
+    //     （实测 replaced 列表不含它们），升级后接管，rAF 驱动的贴底跟随/续载节奏随之改变。
+    // 两者叠加即 questionJump / forkBack 两个文件在升级后假红、回退 vitest 2 即转绿的根因。
+    //
+    // 故显式列出基线清单还原语义（vitest 官方 migration 推荐的「保持旧行为」写法），
+    // 而不是逐个改测试去迁就新的虚拟时钟 —— 那会把「真实时间流逝」这一被测前提改掉。
+    fakeTimers: {
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'Date'],
+    },
   },
 });

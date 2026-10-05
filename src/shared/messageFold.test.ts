@@ -7,6 +7,8 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent, PlanEntry, UnifiedMessage } from './types';
+import { PLAN_MODE_SUPPORT } from './types';
+import { ENGINE_CAPABILITIES } from './engineCapabilities';
 import { collapsePlanDocsPerTurn, foldMessages, looksLikePlanDoc, planStreamsAsText, type FoldCtx } from './messageFold';
 
 let seq = 0;
@@ -53,6 +55,28 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(out[0]).toMatchObject({ kind: 'user', id: 'mid-1', turnId: 1, text: 'hi' });
     const out2 = fold([], { type: 'user.echo', turnId: 1, text: 'hi', sentAsGoal: true }, ctx);
     expect(out2[0]).toMatchObject({ kind: 'user', id: 'id-1', sentAsGoal: true });
+  });
+
+  it('user.echo：同 id 幂等 —— 与 append 通道双到不落两条（幽灵双气泡根因）', () => {
+    // 形态：announceUser（远程直发/cron/赛马，携带 messageId）先落，随后 prompt
+    // 通道的 appendUserMessageFromPrompt 以**同一 id** 再落一次 —— 合法双通道。
+    // 旧实现无条件追加 → 内存/磁盘真落两条同 id（视图侧被 tolerant put 按 id
+    // 原位替换而看不出，快照写盘后下次水合即显形为「同一提问两个气泡」，
+    // 且 undo 按 id 只截断到第一条、第二条永远清不掉）。
+    const first = fold([], { type: 'user.echo', turnId: 1, text: '提问', messageId: 'dup-1' }, ctx);
+    const again = fold(first, { type: 'user.echo', turnId: 1, text: '提问', messageId: 'dup-1' }, ctx);
+    // 内容一致 → 引用原样返回（幂等零开销，不产出无意义 ops）。
+    expect(again).toBe(first);
+    expect(again.filter((m) => m.id === 'dup-1')).toHaveLength(1);
+  });
+
+  it('user.echo：同 id 但内容不同 → 原位替换（后到者为权威）', () => {
+    const first = fold([], { type: 'user.echo', turnId: 1, text: '旧文本', messageId: 'dup-2' }, ctx);
+    const second = fold(first, { type: 'user.echo', turnId: 1, text: '新文本', messageId: 'dup-2' }, ctx);
+    expect(second).toHaveLength(1);
+    expect(second[0]).toMatchObject({ id: 'dup-2', text: '新文本' });
+    // 原位（不是追加）——前序引用不变，位置稳定。
+    expect(second[0] === first[0]).toBe(false);
   });
 
   it('text.delta：同段续写（尾替换，前序引用不变）', () => {
@@ -233,6 +257,109 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     const out = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
     expect(out[0]).toMatchObject({ kind: 'error', turnId: -1, message: 'boom' });
   });
+
+  /**
+   * 报错卡分层信息透传 —— 回归锚点。
+   *
+   * 旧实现在 fold 处**只取 message**，把适配层已经发出的 source/code 全丢了，
+   * 导致卡面无法区分「你的 API key 错了」与「引擎崩了」。本组用例钉住四个字段
+   * 的透传，以及「无诊断信息时不产出空 detail」这一防退化约束。
+   */
+  it('error：detail 透传 source/code/status/raw（旧实现只取 message 的回归锚点）', () => {
+    const out = fold(
+      [],
+      {
+        type: 'error',
+        turnId: 3,
+        message: 'invalid_request_error: temperature must be <= 2',
+        source: 'provider',
+        code: 'invalid_request_error',
+        status: 400,
+        raw: '{"error":{"message":"bad temperature"}}',
+      },
+      ctx,
+    );
+    const card = out[0] as Extract<UnifiedMessage, { kind: 'error' }>;
+    expect(card.detail).toMatchObject({
+      source: 'provider',
+      code: 'invalid_request_error',
+      status: 400,
+    });
+    expect(card.detail?.raw?.text).toContain('bad temperature');
+  });
+
+  it('error：完全无诊断信息时不产出 detail（卡面维持旧观感）', () => {
+    // 只有 message（引擎未给任何分层字段）—— 例如旧适配器/无诊断信息的错误
+    const bare = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
+    expect((bare[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail).toEqual({ source: 'engine' });
+    // 全是无效值时同样不产出（防「空 meta 行 + 空展开区」）
+    const junk = fold(
+      [],
+      { type: 'error', message: 'boom', source: 'nope' as never, code: '   ', status: 0, raw: '  ' },
+      ctx,
+    );
+    expect((junk[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail).toBeUndefined();
+  });
+
+  it('error：仅 source 也产出 detail（来源徽标是有效诊断信息）', () => {
+    const out = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
+    expect((out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail).toEqual({ source: 'engine' });
+  });
+
+  it('error：raw 在 fold 处再次脱敏（纵深防御：绕过适配层直接喂原样 body 也不漏凭据）', () => {
+    const out = fold(
+      [],
+      {
+        type: 'error',
+        message: 'boom',
+        source: 'provider',
+        raw: 'request failed: https://api.example.com/v1?api_key=sk-live-secret',
+      },
+      ctx,
+    );
+    const raw = (out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail?.raw?.text ?? '';
+    expect(raw).not.toContain('sk-live-secret');
+    expect(raw).toContain('api.example.com');
+  });
+
+  it('error：结构化 raw 的截断标记穿过 fold 不被洗掉（幂等红线）', () => {
+    const raw = { text: 'x'.repeat(20_000), chars: 25_000, truncated: true };
+    const out = fold([], { type: 'error', message: 'boom', source: 'provider', raw }, ctx);
+    const detail = (out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail;
+    // 若 fold 误用非幂等归一，这里会变成 { chars: 20000, truncated: false } —— 卡面谎报完整。
+    expect(detail?.raw).toEqual(raw);
+  });
+
+  /**
+   * ★ 端到端脱敏链（最坏情形）：模拟「适配层未脱敏、直接喂结构化 raw」。
+   *
+   * fold 是落盘与 RPC 之前的**最后一道**可拦截点 —— 此断言确保即使上游自律失效，
+   * 凭据也不会进入消息文件与手机端（契约 36 红线）。审核实测确认：修复前该路径
+   * 密钥原样穿透。
+   */
+  it('★ 端到端：结构化 raw 里的密钥与 URL 令牌在 fold 处被拦下', () => {
+    const out = fold(
+      [],
+      {
+        type: 'error',
+        message: 'upstream 400',
+        source: 'provider',
+        status: 400,
+        raw: {
+          text: 'api_key=sk-live-E2ESECRET https://api.x.com/v1?token=tok_E2E',
+          chars: 60,
+          truncated: false,
+        },
+      },
+      ctx,
+    );
+    const rawText = (out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail?.raw?.text ?? '';
+    expect(rawText).not.toContain('sk-live-E2ESECRET');
+    expect(rawText).not.toContain('tok_E2E');
+    // 诊断信息本身保留（只打码凭据，不毁掉报错原文）
+    expect(rawText).toContain('api_key=');
+    expect(rawText).toContain('api.x.com');
+  });
 });
 
 describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {
@@ -321,12 +448,62 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
   it('planStreamsAsText 逐引擎显式表态', () => {
     expect(planStreamsAsText('kimi')).toBe(false);
     expect(planStreamsAsText('claude')).toBe(false);
-    expect(planStreamsAsText('opencode')).toBe(false);
     expect(planStreamsAsText('omp')).toBe(false);
     expect(planStreamsAsText('codex')).toBe(false);
     expect(planStreamsAsText('dsh')).toBe(true);
     expect(planStreamsAsText('antigravity')).toBe(true); // 冻结，保持原行为
     expect(planStreamsAsText(undefined)).toBe(true);
+  });
+
+  it('★ 与能力表同口径：planStream 声明 unsupported 的引擎必须开正文兜底（否则计划卡两头落空）', () => {
+    // 2026-10-01 收口。能力表对 unsupported 的降级说明写的是「计划以普通正文卡呈现
+    //（planStreamsAsText 兜底口径）」—— 即那张卡**只能**由本表的正文提升产出。
+    // 若这里为 false，该引擎就同时失去「专属通道」与「正文兜底」，用户拿得到方案文本
+    // 却永远看不到计划卡（opencode 曾正是此形态：v1 印象「有专属通道」沿用到 v2，
+    // 而 v2 已移除待办面）。
+    for (const e of Object.keys(PLAN_MODE_SUPPORT) as (keyof typeof PLAN_MODE_SUPPORT)[]) {
+      const face = ENGINE_CAPABILITIES[e]?.planStream;
+      if (face?.state !== 'unsupported') continue;
+      // 冻结的 antigravity 不纳入本次收口（其计划通道未核查，保持原行为）。
+      if (e === 'antigravity') continue;
+      expect(planStreamsAsText(e), `${e}: planStream=unsupported 却未开正文兜底`).toBe(true);
+    }
+  });
+
+  it('★ opencode 计划模式：无专属通道 + 开正文兜底 → 正文提升成计划卡', () => {
+    // 三处必须一致，缺一条就出不了卡。
+    expect(PLAN_MODE_SUPPORT.opencode).toBe(true); // 计划开关对用户可见
+    expect(ENGINE_CAPABILITIES.opencode.planStream.state).toBe('unsupported'); // 无专属通道
+    expect(planStreamsAsText('opencode')).toBe(true); // 故必须靠正文兜底
+    // 行为验证：planMode + 像文档的正文 → 提升为 planDoc（与既有 antigravity 用例同形状）。
+    const long = '# 方案\n\n- 先做 A\n- 再做 B';
+    const out = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'opencode' });
+    expect((out[0] as { planDoc?: boolean }).planDoc).toBe(true);
+  });
+
+  it('★ 流式文档在**段收尾**提升（段起点只见首个 delta，判据永不成立）', () => {
+    // 真机实测形态：方案经 107 条 text.delta 流式产出 2088 字。段起点判据只能看到
+    // 首个 delta（几个字符），`looksLikePlanDoc` 对它永远为假 —— 若只在段起点判，
+    // opencode 计划卡恒不出现（能力表却写着「计划以普通正文卡呈现」）。
+    const c = { ...ctx, planMode: true, engine: 'opencode' as const };
+    // 逐字流式：首帧只有 "#"，后续逐段追加。
+    let msgs = fold([], { type: 'text.delta', turnId: 1, text: '#' }, c);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: ' 实施方案\n\n' }, c);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '- 步骤一\n- 步骤二\n' }, c);
+    // 收尾前：还没提升（判据只在段收尾跑）。
+    expect(msgs.some((m) => m.kind === 'text' && m.planDoc)).toBe(false);
+    // 回合收尾 → 文本已完整 → 提升。
+    msgs = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, c);
+    const cards = msgs.filter((m) => m.kind === 'text' && m.planDoc);
+    expect(cards).toHaveLength(1);
+    // 反向对照：非计划模式不得提升（普通回复不该被误判成计划卡）。
+    let plain = fold([], { type: 'text.delta', turnId: 1, text: '# 实施方案\n\n- 步骤一\n' }, { ...ctx, planMode: false, engine: 'opencode' });
+    plain = fold(plain, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, planMode: false, engine: 'opencode' });
+    expect(plain.some((m) => m.kind === 'text' && m.planDoc)).toBe(false);
+    // 反向对照：走专属通道的引擎（codex）不得靠正文提升。
+    let native = fold([], { type: 'text.delta', turnId: 1, text: '# 实施方案\n\n- 步骤一\n' }, { ...ctx, planMode: true, engine: 'codex' });
+    native = fold(native, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, planMode: true, engine: 'codex' });
+    expect(native.some((m) => m.kind === 'text' && m.planDoc)).toBe(false);
   });
 
   it('collapsePlanDocsPerTurn：只留同回合最新一张', () => {

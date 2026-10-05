@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronLeft, ChevronRight, Copy, FileCode2, Folder, Terminal, WrapText, X } from 'lucide-react';
 
-import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelection } from '@shared/types';
-import { isAnnotationSelection, isCodeSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '../selections';
-import { useT } from '../i18n';
+import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from '@shared/types';
+import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '../selections';
+ import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { MODAL_DURATION, useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -55,22 +55,27 @@ export default function SelectionViewerModal({
   const isTerm = sel ? isTerminalSelection(sel) : false;
   const isCode = sel ? isCodeSelection(sel) : false;
   const isAnn = sel ? isAnnotationSelection(sel) : false;
+  const isRace = sel ? isRaceArtifactSelection(sel) : false;
   const ann = isAnn ? (sel as AnnotationSelection) : null;
+  const raceSel = isRace ? (sel as RaceArtifactSelection) : null;
 
   const selText = sel && 'text' in sel && typeof sel.text === 'string' ? sel.text : '';
   const titleName = isAnn
     ? (ann?.instruction || t('dbgAnnotation'))
-    : sel && 'fileName' in sel && typeof sel.fileName === 'string'
-      ? sel.fileName
-      : '';
+    : isRace
+      ? (raceSel?.title || '')
+      : sel && 'fileName' in sel && typeof sel.fileName === 'string'
+        ? sel.fileName
+        : '';
   const sourcePath = isTerm
     ? (sel as TerminalSelection).cwd
     : isCode
       ? (sel as CodeSelection).path
-      : ann
-        ? ann.url
-        : '';
-
+      : isRace
+        ? `race:${raceSel?.raceId}:${raceSel?.artifactKind}`
+        : ann
+          ? ann.url
+          : '';
   // 批注元素裁剪图（附件路径 → data URL；附件已被清理时静默不渲染该区块）。
   const [shotUrl, setShotUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -148,7 +153,7 @@ export default function SelectionViewerModal({
         <div className="flex items-center justify-between border-b border-line bg-bg px-5 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent">
-              {isAnn ? <span className="text-[14px] leading-none">🔖</span> : isTerm ? <Terminal size={16} /> : <FileCode2 size={16} />}
+              {isAnn ? <span className="text-[14px] leading-none">🔖</span> : isRace ? <span className="text-[14px] leading-none">🏇</span> : isTerm ? <Terminal size={16} /> : <FileCode2 size={16} />}
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -161,17 +166,16 @@ export default function SelectionViewerModal({
                   </span>
                 )}
                 <span className="shrink-0 rounded-md border border-line/60 bg-bg-panel px-1.5 py-0.5 text-[10.5px] font-medium text-ink-faint">
-                  {isAnn ? t('dbgAnnotation') : isTerm ? t('termSel') : isCode ? (sel as CodeSelection).ext?.toUpperCase() : t('selRefs')}
+                  {isAnn ? t('dbgAnnotation') : isRace ? 'RACE' : isTerm ? t('termSel') : isCode ? (sel as CodeSelection).ext?.toUpperCase() : t('selRefs')}
                 </span>
               </div>
               {sourcePath && (
                 <div className="flex items-center gap-1.5 pt-0.5">
                   <Tip content={sourcePath} onlyOverflow>
                     <span className="block max-w-[360px] truncate font-mono text-[11px] text-ink-faint/80">
-                      {sourcePath}
                     </span>
                   </Tip>
-                  {!isAnn && typeof window.cyberslots?.openIn === 'function' && (
+                  {!isAnn && !isRace && typeof window.cyberslots?.openIn === 'function' && (
                     <Tip content={t('openInExplorer')}>
                       <button
                         type="button"

@@ -13,8 +13,8 @@ import { RaceHorse } from '../RaceHorse';
 
 import type { EngineId } from '@shared/types';
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
-import { RACER_ROLES, raceOutcome } from '@shared/race';
-import { raceRoleKey, raceStageKey, useT, type MsgKey } from '../../i18n';
+import { RACER_ROLES, raceOutcome, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
+import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey } from '../../i18n';
 import { repairReviewRound } from '@shared/raceTranscript';
 import { useChatStore } from '../../store/chatStore';
 import { useRoleModelLabel } from './modelCatalogs';
@@ -420,6 +420,7 @@ function DualLanes({
             {i > 0 && <div className="mr-4 w-px shrink-0 bg-line" />}
             <RaceLane
               title={t(raceRoleKey(r))}
+              badge={t(raceRoleShortKey(r))}
               subtitle={roleSubtitle(t, race, r, modelLabel)}
               sessionId={id}
               tone={toneOf(r)}
@@ -434,6 +435,7 @@ function DualLanes({
             {zoomRole === r && (
               <LaneZoom
                 title={t(raceRoleKey(r))}
+                badge={t(raceRoleShortKey(r))}
                 subtitle={roleSubtitle(t, race, r, modelLabel)}
                 sessionId={id}
                 tone={toneOf(r)}
@@ -563,6 +565,7 @@ export function RepairRoundView({
       {zoomed && (
         <LaneZoom
           title={t('raceRoleBuilder')}
+          badge="🔨"
           subtitle={subtitle}
           sessionId={race.sessions.builder}
           running={false}
@@ -576,13 +579,26 @@ export function RepairRoundView({
 /** 审计进行中用时：每秒跳动的 mm:ss（超 1h 进位 h:mm:ss）。
  *  数据源 race.stageAt = **AI 运行窗起点**（编排器按角色回合起停维护）：
  *  审计员在跑才有值，停下等你处理时为空 → 本组件随之卸载（停表，不计人工时间）。 */
-function AuditElapsed({ since }: { since: number }): JSX.Element {
+/** 审计进行中用时：每秒跳动的 mm:ss（超 1h 进位 h:mm:ss）。
+ *  口径与两端 rail **严格同源** = **该阶段累积的 AI 运行时间**（已结算累计 +
+ *  在飞窗实时增量）。旧实现只吃 `stageAt`（当前这段运行窗），中断恢复后
+ *  `resume` 清 `stageAt` 会让这块表从 0:00 重走，而同屏的 rail 与统计卡都显示
+ *  累计值 —— 同一阶段三块表三个数（2026-09-30 评审发现；用户同日问的
+ *  「继续后 rail 时间就是继续后的时间，合理吗」正是同一口径问题）。
+ *  无在飞窗（等人工/中断）时仍显示已累计值（不闪 0），与 rail 一致。 */
+function AuditElapsed({ race }: { race: RaceGroup }): JSX.Element | null {
   const [now, setNow] = useState(() => Date.now());
+  const ticking = race.stageAt != null;
   useEffect(() => {
+    if (!ticking) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, []);
-  const s = Math.max(0, Math.floor((now - since) / 1000));
+  }, [ticking]);
+  const accumulated = stageElapsedMs(race.stats, 'auditing');
+  const live = race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
+  const totalMs = accumulated + live;
+  if (totalMs <= 0) return null;
+  const s = Math.floor(totalMs / 1000);
   const m = Math.floor(s / 60);
   const h = Math.floor(m / 60);
   const mm = String(m % 60).padStart(2, '0');
@@ -594,9 +610,12 @@ function AuditElapsed({ since }: { since: number }): JSX.Element {
 /** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
  *  「直播」复用 RaceLane 实时流，「轨迹」复用 RaceTrajectory 事件时间线。
  *  只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。 */
-export function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClose }: {
+export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, onClose }: {
   title: string;
   subtitle: string;
+  /** 角色徽标短名（缺省时 RaceLane 会退回取标题末字 —— 中文名会得到「者」这类残片，
+   *  故所有调用点都应显式传）。 */
+  badge?: string;
   sessionId?: string;
   tone?: 'a' | 'b' | 'c' | 'neutral';
   running: boolean;
@@ -650,7 +669,7 @@ export function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running
         </div>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
           {tab === 'live' ? (
-            <RaceLane title={title} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} fill />
+            <RaceLane title={title} badge={badge} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} fill />
           ) : (
             <RaceTrajectory sessionId={sessionId} />
           )}
@@ -686,7 +705,7 @@ function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.E
 }
 
 /** 独立审计卡。layout 三态：
- *  dock = 现场（执行/审计进行中）底部停靠卡，60vh 上限内滚（现状行为）；
+ *  dock = 现场（执行/审计进行中）底部停靠卡，上限内滚；
  *  done = 完成页 —— 通过退化为单行标识；未通过弹性占据剩余高度、正文卡内滚动；
  *  full = 回看「独立审计」主区全高，正文直接内滚。
  *  出结果后头部带 ⤢ 放大按钮 → ArtifactZoom 看全文（issues 兜底为 md 列表）。
@@ -698,19 +717,28 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   const [zoomed, setZoomed] = useState(false);
   const audit = race.audit;
   // 放大按钮：有结果且（未通过 或 回看全高）时可用；通过的一行卡没东西可放大。
-  const zoomable = !!audit && race.stage !== 'auditing' && (!audit.passed || layout === 'full');
+  // `review ||` 是必需的：回看时正文恒走 audit 分支（见下方 `!review &&` 现场门），
+  // 故「重审进行中打开回环看旧报告」这一组合下 `race.stage === 'auditing'` 并不代表
+  // 「正文是现场等待态」—— 不加这一项会让该窗口内的 ⤢ 无理由消失（正文其实可放大）。
+  const zoomable = !!audit && (review || race.stage !== 'auditing') && (!audit.passed || layout === 'full');
   const shell =
     layout === 'full' || (layout === 'done' && !!audit && !audit.passed)
       ? 'flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-4'
       : layout === 'dock'
-        ? 'flex max-h-[60vh] shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4'
+        // 停靠卡的高度上限必须按**父容器**比例算，不能用 vh —— 现场布局里本卡上方
+        // 还有赛程电路、继续赛马横幅、拦截横幅，父容器比视口矮得多。用 `max-h-[60vh]`
+        // 时（60% 视口 ≈ 420px）在 1024×728 窗口下会吃掉整个容器，把执行者泳道压成
+        // 一条标题（2026-09-29 实测：泳道只剩 ~110px，用户报「执行者都被压没了」）。
+        // `shrink` 而非 `shrink-0`：容器再矮时让本卡先让位（正文区 overflow-y-auto
+        // 自己滚），保证泳道那条 min-h 地板始终成立。
+        ? 'flex min-h-0 max-h-[50%] shrink flex-col rounded-2xl border border-line bg-bg-panel p-4'
         : 'flex shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4';
   return (
     <div className={shell}>
       <div className="mb-2 flex shrink-0 items-baseline gap-2 text-[13px] font-semibold text-ink">
         🛡 {t('raceStageAuditing')}
         <span className="font-mono text-[10.5px] font-normal text-ink-faint">{roleSubtitle(t, race, 'auditor', modelLabel)}</span>
-        {!review && race.stage === 'auditing' && race.stageAt != null && <AuditElapsed since={race.stageAt} />}
+        {!review && race.stage === 'auditing' && <AuditElapsed race={race} />}
         {zoomable && (
           <Tip content={t('raceZoom')}>
             <button
@@ -722,12 +750,58 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
           </Tip>
         )}
       </div>
-      {race.stage === 'auditing' ? (
-        <div className="flex flex-col items-center gap-2 py-3 text-[12px] text-ink-soft">
-          {/* 面板横幅按规范用 BrandHero — 13px 三星在此场景退化成"横着动的三个点"，无品牌辨识度 */}
-          <BrandHero size={48} />
-          {t('raceAuditingBody')}
-        </div>
+      {/* 审计**现场**分支必须带 `!review`：回看恒有 audit（两个回看调用点都传了
+          `audit`），若让 stage 分支压过 audit 分支，回看期间「重审进行中」的组合
+          （stage='auditing' 且会话已在跑）会渲染成**新一轮审计的实时泳道**而不是
+          被回看的那份 trigger 报告 —— 且 `running={!review}=false` 还会让头部
+          谎报「已冲线 🏁」。整个重审窗口（分钟级）trigger 报告无处可看。
+          回看一律落到下面的 audit 分支。 */}
+      {!review && race.stage === 'auditing' ? (
+        // 审计现场必须能看到**实时进展**（2026-09-29 用户报障：「审计中怎么看不到
+        // 实时进展」）—— 此前这里只有一个静态占位（BrandHero + 一行「审计中…」），
+        // 而编排器与投影早就备好了数据：`race.sessions.auditor` 有会话、
+        // `roleViews.auditor.activity` 有「正在输出的一行」。审计是本流程里**唯一
+        // 完全依赖会话上下文、提示词不自包含**的长回合（常跑数分钟），只给一行
+        // 静态文案等于让用户干等。
+        // 复用执行者那条已验证的 RaceLane 实时流管线（自带 hydrate/pinHistory/
+        // 贴底/审批直通卡），不另写一套。
+        //
+        // **会话尚未建立时退回静态等待态**：`setStage('auditing')` 与 auditor
+        // 会话 spawn 之间有真实窗口（中间还夹着 changesDigest 的影子快照扫描，
+        // 可能数秒），此时 sessionId 为 undefined，而 RaceLane 的 busy 判据要求
+        // 有会话（`!!sessionId`）→ 会落进「已停止」分支**谎报已停止**。
+        // 有会话才给泳道，没会话就用原来那句如实的「审计中…」。
+        race.sessions.auditor ? (
+          // `min-h-0` 必须给（两档都给）：dock 外壳是 `max-h-[50%] shrink`，矮窗
+          // + 横幅时外壳会被压到很矮，而本 wrapper 若不可压（默认 `min-height:auto`），
+          // 内部链条就压不动 → 泳道内容溢出卡片圆角边框、被祖先 `overflow-hidden`
+          // 裁掉底部（2026-09-29 评审实测：600px 窗高 + 错误横幅，内容下限约 262px）。
+          // 给了之后可一直压到泳道自身的 `min-h-40` 地板。
+          <div className={layout === 'full' ? 'flex min-h-0 flex-1 flex-col' : 'flex min-h-0 flex-col'}>
+            <RaceLane
+              title={t('raceRoleAuditor')}
+              badge={t(raceRoleShortKey('auditor'))}
+              subtitle={roleSubtitle(t, race, 'auditor', modelLabel)}
+              sessionId={race.sessions.auditor}
+              tone="neutral"
+              running={!review}
+              // fill 只在**外壳有确定高度**时给（`full` = 回看全高，外壳 flex-1）；
+              // live 走 `dock`（外壳 max-h-[50%] shrink，高度由内容撑），此时
+              // fill 的 `min-h-0 flex-1` 会塌成 0 高 —— 交给 RaceLane 自己的
+              // 非 fill 档（max-h-[60vh] min-h-40 内滚）即可。
+              fill={layout === 'full'}
+              onStop={
+                !review ? () => void useChatStore.getState().cancelSession(race.sessions.auditor!) : undefined
+              }
+            />
+          </div>
+        ) : (
+          <div className="flex flex-col items-center gap-2 py-3 text-[12px] text-ink-soft">
+            {/* 面板横幅按规范用 BrandHero — 13px 三星在此场景退化成"横着动的三个点"，无品牌辨识度 */}
+            <BrandHero size={48} />
+            {t('raceAuditingBody')}
+          </div>
+        )
       ) : audit ? (
         <>
           <div className={`shrink-0 text-[13px] font-semibold ${audit.passed ? 'text-accent' : 'text-err'}`}>
@@ -806,6 +880,7 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
   const laneZoom = zoomed && (
     <LaneZoom
       title={t('raceRoleBuilder')}
+      badge="🔨"
       subtitle={roleSubtitle(t, race, 'builder', modelLabel)}
       sessionId={race.sessions.builder}
       running={building}
@@ -840,7 +915,11 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
-      {lane}
+      {/* 执行者泳道**保底高度**：`min-h-[45%]` 保证它永远拿得到可观的可视区。
+          审计卡那条 dock 外壳是 `max-h-[50%] shrink`，两者合起来恒 ≤100% ——
+          此前审计卡用 `max-h-[60vh] shrink-0` 时，1024×728 窗口下它会独占整个
+          容器，泳道被压成一条标题（用户报「执行者都被压没了」）。 */}
+      <div className="flex min-h-[45%] min-w-0 flex-1 flex-col">{lane}</div>
       {openLink}
       {!hideAudit && (race.audit || race.stage === 'auditing') && <AuditCard race={race} review={review} layout="dock" />}
       {laneZoom}

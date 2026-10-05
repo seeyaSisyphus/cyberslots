@@ -82,4 +82,20 @@ describe('ColumnOverlay airspace 避让', () => {
     });
     expect(onClick).toHaveBeenCalledOnce();
   });
+
+  it('挂载与卸载时维护 overlayHostStore.activeCount 计数', async () => {
+    expect(useOverlayHostStore.getState().activeCount).toBe(0);
+    const { container, root } = await mount(
+      <ColumnOverlay>
+        <div>modal</div>
+      </ColumnOverlay>,
+    );
+    expect(useOverlayHostStore.getState().activeCount).toBe(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    expect(useOverlayHostStore.getState().activeCount).toBe(0);
+    container.remove();
+  });
 });

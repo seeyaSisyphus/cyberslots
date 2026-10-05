@@ -59,18 +59,41 @@ afterEach(() => {
 });
 
 describe('桌面端命令卡展开区', () => {
-  it('有输出：展开后 Command 段给出原始命令行，输出照旧', async () => {
+  it('有输出：展开后 Command 与 Output 分立，各自带有标头、复制按钮与独立内容', async () => {
     const el = await render(shellMsg({ command: RAW, text: 'typecheck ok' }));
     expect(el.textContent).not.toContain('pwsh.exe'); // 折叠态只显示清洗后的标签
     await expand(el);
     expect(el.textContent).toContain('Command');
+    expect(el.textContent).toContain('Output');
     expect(el.textContent).toContain(RAW); // 原文可查（含 shell 包装）
     expect(el.textContent).toContain('typecheck ok');
+
+    // 检查是否有分别针对 Command 与 Output 的复制按钮
+    const copyBtns = el.querySelectorAll('button[aria-label]');
+    expect(copyBtns.length).toBeGreaterThanOrEqual(2);
   });
 
-  it('只有命令、暂无输出：卡仍可展开看原文', async () => {
+  it('只有命令、暂无输出：只渲染 Command 区块，不出现 Output 标头', async () => {
     const el = await render(shellMsg({ command: RAW }));
     await expand(el);
+    expect(el.textContent).toContain('Command');
+    expect(el.textContent).not.toContain('Output');
     expect(el.textContent).toContain(RAW);
+  });
+
+  it('只有输出、无命令：只渲染 Output 区块，不出现 Command 标头', async () => {
+    const el = await render(shellMsg({ text: 'just output' }));
+    await expand(el);
+    expect(el.textContent).toContain('Output');
+    expect(el.textContent).not.toContain('Command');
+    expect(el.textContent).toContain('just output');
+  });
+
+  it('非零退出码：Output 标头旁醒目渲染 Exit 状态', async () => {
+    const el = await render(shellMsg({ command: RAW, text: 'compile error', exitCode: 1 }));
+    await expand(el);
+    expect(el.textContent).toContain('Output');
+    expect(el.textContent).toContain('Exit 1');
+    expect(el.textContent).toContain('compile error');
   });
 });

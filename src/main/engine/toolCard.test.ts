@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildToolCard,
   buildToolContent,
@@ -7,8 +7,33 @@ import {
   isVirtualPath,
   SettledTools,
   VIRTUAL_URI_RE,
+  syntheticCardId,
 } from './toolCard';
 
+describe('toolCard · syntheticCardId（跨适配器代唯一）', () => {
+  it('★ 同前缀多次取号互不相同（跨适配器代/跨回合撞号 = 2026-10-02 压缩卡并进旧卡事故）', () => {
+    const ids = Array.from({ length: 50 }, () => syntheticCardId('compact'));
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const id of ids) expect(id).toMatch(/^compact-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+  });
+
+  it('★ 取号不可预测（防「进程内自增计数器」伪 uuid —— 那种实现重启即与上次撞号）', () => {
+    // 为什么单列：其余用例只钉「同一批取号互异」，而**自增计数器**也满足互异 ——
+    // 但它在模块重载/应用重启后会从头开始，首个 id 必然与上次撞号，正是 2026-10-02
+    // 事故的「适配器代重建」形态。自增计数器必然**严格单调递增**，randomUUID 不会。
+    // 判据：连续取 20 个号，尾段不得严格递增（真随机下该概率 ~1/20!）。
+    const tail = (id: string): number => Number.parseInt(id.slice(-12), 16);
+    const seq = Array.from({ length: 20 }, () => tail(syntheticCardId('compact')));
+    const strictlyIncreasing = seq.every((v, idx) => idx === 0 || v > seq[idx - 1]!);
+    expect(strictlyIncreasing, '取号呈单调递增 = 计数器伪随机实现（重启必撞号）').toBe(false);
+  });
+  it('前缀原样保留（引擎命名空间可辨）且不与局部 turnId 形态同形', () => {
+    expect(syntheticCardId('kap-compact')).toMatch(/^kap-compact-/);
+    expect(syntheticCardId('auto-compact')).toMatch(/^auto-compact-/);
+    // 旧形态 compact-3 / compact-1 是纯数字后缀 —— 与 uuid 后缀天然不撞。
+    expect(syntheticCardId('compact')).not.toMatch(/^compact-\d+$/);
+  });
+});
 describe('toolCard · 路径过滤', () => {
   it('识别引擎虚拟命名空间（agent:// pr:// local:// xd:// conflict://）', () => {
     for (const p of ['agent://x', 'pr://y', 'local://z', 'xd://plan', 'conflict://a', 'artifact://b']) {

@@ -60,6 +60,7 @@ function makeAdapter(opts?: { agentPreset?: string }): { adapter: DshAdapter; ev
     {
       conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
       onCatalogSignal: () => () => {},
+      subscribeSubagent: () => () => undefined,
     } as never,
     (e) => events.push(e),
   );

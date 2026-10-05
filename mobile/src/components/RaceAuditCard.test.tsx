@@ -139,3 +139,116 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
     expect(container.textContent).not.toContain('·');
   });
 });
+
+/**
+ * 审计中的**实时进展**回归锚点 —— 2026-09-29 用户报障「审计中怎么看不到实时进展」
+ * （桌面同批修，此处锁手机端口径）。
+ *
+ * 事故：审计卡在审计中只渲染一行静态「审计中…」转圈，用户看不到审计员在干什么。
+ * 审计是本流程里唯一完全依赖会话上下文、提示词不自包含的长回合（常跑数分钟）。
+ */
+describe('RaceAuditCard · 审计中实时进展', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({
+      overrideRaceAudit: vi.fn().mockResolvedValue(true),
+      showToast: vi.fn(),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('审计中展示审计员的实时活动行（同 roleViews.auditor.activity 单一真源）', async () => {
+    await act(async () => {
+      root.render(
+        <RaceAuditCard
+          race={makeRace({
+            stage: 'auditing',
+            audit: undefined,
+            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
+          })}
+          onViewArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    // 实时活动必须可见 —— 此前只有静态「审计中…」一行
+    expect(container.textContent).toContain('⚙ Read…');
+  });
+
+  it('点活动行打开该角色执行过程抽屉（手机端「点开看完整实时流」形态）', async () => {
+    const onOpenLane = vi.fn();
+    await act(async () => {
+      root.render(
+        <RaceAuditCard
+          race={makeRace({
+            stage: 'auditing',
+            audit: undefined,
+            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
+          })}
+          onViewArtifact={vi.fn()}
+          onOpenLane={onOpenLane}
+        />,
+      );
+    });
+
+    const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('审计中'),
+    );
+    expect(btn).toBeTruthy();
+    await act(async () => {
+      btn!.click();
+    });
+    expect(onOpenLane).toHaveBeenCalledWith('auditor');
+  });
+
+  it('无活动行时仍展示审计中（不因缺 activity 而空白）', async () => {
+    await act(async () => {
+      root.render(
+        <RaceAuditCard
+          race={makeRace({ stage: 'auditing', audit: undefined, roleViews: {} })}
+          onViewArtifact={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('审计中');
+  });
+
+  it('重审窗口（stage=auditing 且 audit 仍是旧 FAIL）也必须显示实时进展', async () => {
+    // 修复后 stage 回到 'auditing'，而 `race.audit` 仍是打回本轮的那份旧 FAIL。
+    // 若现场门写成 `stage === 'auditing' && !audit`，该窗口会落进 audit 分支：
+    // 展示旧 FAIL 摘要 + 放行按钮，无实时活动行 —— 旧 FAIL 在视觉上与「新一轮
+    // 审出 FAIL」不可区分，而重审每次修复后都有、且是分钟级。
+    await act(async () => {
+      root.render(
+        <RaceAuditCard
+          race={makeRace({
+            stage: 'auditing',
+            audit: { passed: false, issues: ['上一轮的旧问题'], hasBody: true },
+            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
+          })}
+          onViewArtifact={vi.fn()}
+          onOpenLane={vi.fn()}
+        />,
+      );
+    });
+
+    // 现场实时进展可见
+    expect(container.textContent).toContain('⚙ Read…');
+    // 旧 FAIL 摘要不占位（它仍可经头部「查看报告」直达）
+    expect(container.textContent).not.toContain('上一轮的旧问题');
+  });
+});

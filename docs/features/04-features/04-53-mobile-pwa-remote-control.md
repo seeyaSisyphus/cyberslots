@@ -542,8 +542,10 @@
 - **交互入口**：在 `SessionPage` 的输入框左侧「＋」加号菜单中新增「目标模式（Goal）」切换项（不支持的引擎整行置灰可点、弹「不支持」提示）；开启后加号右侧浮出金色 Target 状态图标（点击弹 Tip 浮层可退出），输入框发送按钮就地变形为 Target 目标图标；提交即退出模式（桌面 Composer 同语义）；
 - **状态横条（`GoalStatusPill.tsx`）**：输入框上方（等待发送队列/赛马行条同槽位）挂载 Goal 状态横条：
   - 状态文案标签五档：目标进行中 / 已暂停 / 已阻塞 / 额度受限 / 预算受限（i18n 双语 `goalPillActive/Paused/Blocked/UsageLimited/BudgetLimited`）；Target 图标 active 态金色、其余淡墨；
-  - 展示当前目标文本内容（单行截断）；
-  - 耗时计时器（`m:ss`，≥1 小时 `h:mm:ss`）：数据源为引擎结算点（回合边界/goal 工具调用）推送的 `timeUsedSeconds`，两次推送间本地墙钟外推；模块级 `clockLedger` 按 sessionId 锚定、`shown` 单调不回跳（切会话重挂载不丢基线，桌面 GoalBar 同法）；goal 清除后回收台账条目；
+  - 轮次进度（仅 DSH）：紧随状态后展示「第 N 轮」（font-sans tabular-nums，主行彻底移除 cap 上限数字以最大化释放弹性空间，契约 263）；
+  - 展示当前目标文本内容（单行截断；点击目标标题通过自适应 `ConfirmDialog` 弹出查看清洗后的完整目标正文 —— **只读仅「关闭」**，2026-10-05 校正：复制按钮从未落地；该弹窗传 `backdropBlur={false}` 不模糊底层对话）；
+  - 行内排版与垂直对齐：遵循 `AGENTS.md` 行内混排规范并回归移动端 rail 范式 —— 容器采用 `items-center gap-1.5 px-3 py-1.5 text-[11.5px]`，文本项统一 `leading-[20px]`，与 20px Target 图标、28px 触控按钮垂直中心一线贯通（2026-10-05 校正：原 `items-baseline` 配方下 20px 文本盒顶格打包与 28px 按钮错位约 7px）；
+  - 耗时计时器（`m:ss`，≥1 小时 `h:mm:ss`）：数据源为引擎结算点推送的 `timeUsedSeconds` 或 DSH 绝对创建时刻 `createdAtMs`，两次推送间本地墙钟外推；模块级 `clockLedger` 按 sessionId 锚定、`shown` 单调不回跳；goal 清除后回收条目；
   - 目标完成（complete）或清除（clear）→ 投影置 `null`，横条即时收起，无完成驻留态；
   - 与计划模式（Plan）严格互斥：激活 Plan 模式时自动让位隐藏，与桌面端 `GoalBar` 交互契约保持一致；
 - **协议与投影**：`src/shared/remote.ts` 的 `SessionRuntimeView` 恒携带 `goal?: GoalInfo | null`（`null` = 无活跃 goal）；服务端 `remoteService.ts` 的 `goal.update` 事件分支把快照喂进 runtime 缓存（complete/null → 清 `null`），经 `session.runtime` 推送与 `session.getRuntime` 拉取双通道同构下发；`mobile/src/rpc/protocol.ts` 维护 `RemoteGoalView` 同构精简拷贝。
@@ -1118,3 +1120,153 @@ GET /assets/index-<hash>.js   →  200 OK
 - 默认测试夹具补 `connect_intent`（否则所有 crash 用例会静默变成 clean）
 
 **同时观察到的第二个缺口**：SW 导航取证的 `aliveClients` 至今全为 0。这**不能**作为「没有新旧页面并存」的结论 —— 该字段是 SW 内 `clients.matchAll()` 在**导航请求到达时**的计数，而按定义此时新 client 尚未注册、旧 client 若已销毁也为 0，故 0 是预期值而非证据。要证实「新页面顶旧页面」需要改在**导航之后**（如 SW 的 `activate` 或页面侧启动时）再取一次计数，本次未做。
+
+### 8. 真机实测第二轮：三个判据漏洞与「无痕闪退」（2026-09-30）
+
+用户再次反馈「刚才闪退好几次」。查日志：当日 `mobile nav trace` 10 条、**`mobile boot verdict` 仍为 0**。逐层排查后修掉**三个**判据漏洞，其中一个揭示了此前完全没看到的闪退形态。
+
+**漏洞 A：存活性判据用错了刻度基准**
+原判据「`lastMarkAt < 600ms` 才算崩溃」的 600ms 是按 **socket 存活**标定的（正常 connect→auth p50 仅 61ms），但 `lastMarkAt` 是**从页面起点算**的 —— 含 1.35MB 入口 bundle 的解析与执行。实测「导航→建连」要 **2.2–7.5s**，即**正常启动本身就超过 600ms**；闪退记录的 `lastMarkAt` 因而落进「活得够长」档判 `unknown`，一条都报不出来。
+→ 改为**里程碑驱动**：只要停在启动关键路径上（未到 `ready`）即为异常。刻度基准错了，放大阈值只是挪边界，仍会随 bundle 体积漂移。
+
+**漏洞 B：死在页面 JS 之前的启动零留痕**
+`index.html` 内联探针原来**覆盖式**写单条 `cs_mobile_boot0`；而 `startBoot()` 要等模块图执行到才跑。若某次启动死在 **bundle 解析/执行阶段**，`startBoot` 从未执行 → `CUR_KEY` 里躺的还是更早那次成功启动的记录（已到 ready → `unknown` 不报），那次崩溃**完全没有痕迹**。
+→ 探针改为**追加**到导航链 `cs_mobile_navs`；`startBoot()` 发现链尾之前还有条目即知「中间那次没跑到这里」，合成崩溃记录上报。这是「打开就闪退」最极端也最隐蔽的形态，此前一直在观测盲区里。
+
+**漏洞 C：「曾可用」被等同于「正常结束」**
+原判据「`reachedAuthOk → clean`」假设「曾可用 ⇒ 用户自己关的」。但真机连接时长分布显示**成串的「认证成功后只活 3–6 秒然后无痕消失」**：
+
+```
+09:03:26 存活4.0s   09:03:59 存活3.8s
+09:04:22 存活3.5s   09:05:47 存活3.6s   ← 2.5 分钟内四次
+09:50:17 存活5.0s   10:16:51 存活5.7s
+```
+
+用户视角就是「打开了、能用一下、然后自己没了」—— **正是用户报的闪退，却被原判据整个放过**。
+→ 区分依据改为**是否进过后台**：进过后台（`hiddenAt` 有值）= 用户主动切走后被系统回收（正常）；从未进后台就无痕消失 = 前台被杀（`crash-suspect`）。
+
+**同时修正的两处工程缺陷**：
+- `pushHistory` 缺 `bootId` 去重 —— 崩溃后 `CUR_KEY` 仍留着未到 ready 的记录，每次启动都会重新分类它，导致同一次闪退被反复入列、反复上报。
+- `slimBootRecord`（配额降级）必须保住 `ended` / `hiddenAt` / `connectIntent` 三个判据字段，否则降级后记录被误分类（已补断言锁住）。
+
+**新增回归锚点**（共 6 例）：死在模块加载前的合成记录被抓到、导航链只留本次、曾可用但无痕消失判 `crash-suspect`、曾可用+进后台判 `backgrounded`、降级链三字段保真、bootId 去重。
+
+**仍未解释**：当日 10 条 nav 全部在 0.9–5.5s 内建连（无孤儿导航），故「闪退」不是「连不上」，而是上面漏洞 C 那种「连上后很快无痕消失」。其**上游成因**（谁杀了页面）仍需下一轮真机的 `crash-suspect` verdict + 里程碑序列来定位。
+
+### 9. 独立对抗审核与修复（2026-09-30）
+
+按仓库约定派**独立子代理**做对口审核（`impl-reviewer` 因模型配额 403 起不来，按既有处置换 `reviewer` 角色）。审核覆盖判据完备性、数据流完整性、契约 224 一致性、测试盲区、边界自保五方面，共提出 **1 阻断 + 6 主要 + 5 次要 + 3 提示**。逐条**复跑验证**后确认并修复主要项。
+
+**B1（阻断）导航链饱和后静默漏报**
+`NAVS_MAX = 8` 是**死常量**（只在声明处出现），`index.html` 硬编码 `8`，消费端只 `slice(0,-1)` 取一条。真机连续 8 次「打开即白屏」时链被 `slice(-8)` 钉死，中间 6 次崩溃**永远不在评估范围内** —— 而「打开就闪退」恰恰最容易连续触发到饱和。
+→ 常量上移 `src/shared/bootTrace.ts` 两端共享；消费端改为**逐个取证链内全部非链尾条目**，并加 `chainSaturated` 标记；补「链满 8 条仍抓到 7 条」锚点。
+
+**M1（主要）降级链中段清空 marks，把真闪退降级成 clean**
+`writeRecord` 的降级顺序是「完整 → 去 errors → **清空 marks** → 瘦身版」。中段 `{...rec, marks:{}}` 清掉 marks 后，分类判据（靠 `marks[connect_intent]`）会把「打算连但没连上」判成 `clean` **静默漏报**。文档声称「降级不得改变语义」，而实际链的中段违反。
+→ `slimBootRecord`（保住 connectIntent/hiddenAt/ended）提到清空 marks **之前**；补降级链锚点。
+
+**M2/M3/M4（主要）导航类型取错对象、bfcache 未参与判据**
+- 分类用的是**本次** `boot0.navType`，而判的是**上一条**记录——F5 重载后崩溃会被误判 `crash` 而非 `reload-crash`。
+- `activationStart > 0`（bfcache/prerender 恢复）全程未参与判据：恢复时秒崩会被并入「冷启动闪退」污染统计；且恢复记录常带 `reachedAuthOk`，若让「曾可用」分支先跑会误报 `crash-suspect`。
+→ 新增 `activationStart > 0 → unknown` 分支，**排在所有异常判据之前**；合成记录跳过恢复条目。
+
+**M5（主要）ack 不校验桌面实际接收**
+桌面 `deviceLogs` 对坏帧 `continue` 丢弃后仍返回 `{ok:true}`，手机端据此无条件清库 → 被丢弃的那几条**永久丢失**。
+→ 桌面回包带 `accepted`（实际落盘的 bootId 列表）；手机端只 ack 交集，旧桌面无该字段时保守清空整批。
+
+**M6（主要）pushHistory 无降级，配额满后取证静默停摆**
+`pushHistory` 直接 `setItem`，配额满时抛错被 `catch{}` 吞掉，此后每条标记都写不进且无任何信号。
+→ 逐级裁剪（保最新优先）直到写得进为止。
+
+**审核的「已核对未发现缺陷」项**：判定顺序互不遮蔽、`slimBootRecord` 的 connectIntent 守卫、`pushHistory` 的 bootId 去重、take/ack 的「未 ack 不清」契约、流量自保口径、`pagehide` 的 `persisted + reachedReady` 双条件、`formatBootVerdict` 有界性、SW 导航链 schema 对齐。
+
+**S1–S5（次要）与提示项**：`hiddenAt` 容差窗口的双向误判（已在测试中锁住现状语义，标注为已知取舍）、`slimBootRecord` 丢 `navType`/`activationStart`、合成记录用数值哨兵、`gapMs` 定义未消费 —— 均为可接受取舍或已记录，未在本次处理。
+
+**验证**：`src/shared/bootTrace.test.ts` 增至 **26 例**（新增 bfcache、`hiddenAt` 边界、back_forward、降级清空 marks 四组），采集层 **20 例**（新增饱和逐个取证、降级链保真），总计 **68 例**相关测试全绿；typecheck 我的文件零错误（修掉 2 个本轮引入的类型错）。
+
+### 10. 真机数据揭示真因：闪退 100% 死在页面 JS 之前（2026-10-01）
+
+修复判据后**取证链路打通**：9-30 上报 10 条、10-01 上报 11 条 verdict（此前两轮均为 0）。数据给出决定性结论。
+
+**核心发现：21/21 条 verdict 的 `lastMark` 全是 `boot0`、`lastMarkAt=0`、`authOk=false`。**
+`boot0` 是 `index.html` 内联探针写的（早于任何模块），`lastMarkAt=0` 说明 `startBoot()` **从未执行** —— 浏览器拿到了 HTML、探针跑了，但**页面 JS（1.35MB bundle）根本没执行起来**。这是「打开就闪退」最极端的形态，也是前两轮一条都报不出来的原因（当时所有判据都建立在「startBoot 至少跑过」的假设上）。
+
+**用户「点好几次」被直接测量到**（14:20 那次）：
+```
+14:20:31  导航 → 闪退（118 秒后才连上）
+14:20:58  导航 → 闪退（91 秒后）
+14:21:38  导航 → 闪退（51 秒后）
+14:22:29  终于连接成功 ✓
+```
+今日 11 次导航：8 次成功、3 次闪退。verdict 与 nav 严格一一对应，14:22:29 那次成功启动**未被误报**（判据零假阳性）。
+
+**形态分布**：`navigate` 11 / `reload` 5 / `back_forward` 5；全部目标为 `#home` 或会话页（**无路由偏向**，说明是启动过程本身的问题）。
+
+#### 沿链路排查（本轮）
+
+**① 补 `buildAt`（观测缺口）** —— 合成记录原来不带构建版本，无法判断「闪退是否只发生在某个版本」。内联探针同步执行期拿不到 `__BUILD_AT__`（它在 bundle 里），故改为**异步拉站点根 `version.json`（服务端 no-cache）回填**进 `boot0` 与导航链。回填失败静默，不影响任何判据。
+
+**② 补 SW 导航请求成败记录（关键观测盲区）** —— 这条链路上**只有 SW 能看到现场**（页面侧连 `startBoot` 都没跑到）。SW 现在记录每次导航请求的状态码/耗时/失败原因（两次 fetch 各自），页面侧下次启动回传，桌面落成 `mobile nav result`（warn 级）。用于区分两种致命形态：
+- HTML 就没拿到（网络/缓存/部署窗口）→ 页面白屏
+- HTML 拿到了但后续 bundle 失败 → 模块加载失败
+
+**③ 修中继静态服务的流错误静默挂起（真 bug）** —— `fs.createReadStream(sendFile).pipe(res)` **没有 error 监听**。文件读取中途出错（磁盘 I/O、**文件被并发删除/替换，正是发版窗口的场景**）时，流错误不传播到 `res`，连接**静默挂起不结束**：已写了 200 头 + `Content-Length` 却永远发不满。浏览器侧表现为**模块加载永久 pending**（不报错、不超时），页面 JS 永不执行 —— 与观测到的「死在 JS 之前」完全吻合。已改为显式 `res.destroy()`，让浏览器立刻感知失败并自行重试。
+
+**已排除**：入口体积（br 后仅 287KB，预压缩副本齐备）、部署完整性（index.html 引用的 chunk 全部存在且与 dist 一致）、SW 拦截静态资源（SW 只处理 navigate/html/manifest/version.json，JS/CSS 直连浏览器缓存）。
+
+**部署窗口相关性（部分）**：16:49 与 16:59 两次闪退紧贴 16:58 的部署时刻，但 06:30/11:27/14:20/19:02 都远离部署，故发版窗口只是**部分成因**。
+
+**验证**：相关测试 **70 例全绿**（新增 `buildAt` 回填、SW 成败记录分类、navResult 与 nav trace 共存三组锚点）；typecheck 零错误。`relay.js` 的流错误修复需 `deploy:lan` 同步到局域网与 VPS。
+
+## 43. 手机端长文字数限制移除与草稿持久化「整条跳过」（2026-10-01，详见 §4.308 与契约 308）
+
+用户提请「移动端长文输入有最大字数限制？去掉」，并明确口径「超长的不存 localStorage 就好了」。移动端长文输入路径上原有两道**产品级**字数上限，失败形态均不可见：
+
+**① 发送链路 200k 业务闸（`src/main/remote/rpcHandler.ts`）** —— `str()` 助手把 `session.send` / `goalSet` / `enqueue` / `steerQueued` 四方法入参文本统一卡在 `200_000`，超限抛 `-32602 text too long`；手机端 `doSend` 的 catch 只识别 `attachment` 关键字，用户看到的是笼统的「发送失败，请重试」。现改为 `MAX_SEND_TEXT_CHARS = 8 * 1024 * 1024`，**只保留传输层护栏**：真正的硬约束是 host ⇄ relay 单帧解压后 32MiB（`relay.js` 的 `MAX_PAYLOAD` ⇄ `relayLeg.ts` 的 `maxPayload`，同口径由 `relayPayloadLimit.test.ts` 守），越过会被 ws 以 1009 断开，故必须留一道远高于人工输入的护栏并给明确报错。**口径要点**：护栏计的是 UTF-16 码元而帧上限计字节，全中文 3 字节/码元 → 8M 字符 ≈ 24MiB，加附件 ≤5MB 仍在 32MiB 内。`race.create` 的 50k 提取为 `RACE_PROMPT_MAX_CHARS` 具名常量（值不变，扇出 6 角色会话故有意保留）；`remoteService.handleQueueConsumed` 的队列回传投影同用该常量兜底，不再把已收下的长消息截成半截回显。
+
+**② 草稿持久化 20k 静默截断（`mobile/src/store/remoteStore.ts`）** —— persist `partialize` 原对每条草稿执行 `slice(0, 20_000)`，只在写 localStorage 时截断（内存仍全量），重载后草稿只剩半截且无提示。现改为「**只决定存不存，绝不裁剪内容**」：超限草稿整条跳过持久化（`DRAFT_PERSIST_MAX_CHARS = 200_000`），内存草稿不受影响。
+
+**③ 超时纳入文本体积（`mobile/src/services/images.ts`）** —— 放开限制暴露的回归：`sendTimeoutMs` 原只按附件缩放，纯文本固定 15s，100 万字符中文 ≈3MB 在 1Mbps 下需 ≈24s → 慢链路确定性超时 → 本机队列兜底 → 补发又整帧重传的循环。修为文本（按 1Mbps 线性，短消息取整为 0 不改既有语义）与附件一并计入，6 个调用点全部传入文本。
+
+**验证**：新建 `rpcHandler.sendTextLimit.test.ts`（4/4）+ 扩展 `remoteStore.drafts.test.ts`（+1）与 `images.test.ts`（+4）共 15/15 全绿，均做可失败性反例自检；回归 58 文件 / 413 例通过；`npm run typecheck` 三配置零错误。经 `impl-reviewer` 两轮审核（首轮揪出超时回归，第二轮可交付）。
+
+### 11. 收窄到「HTML 到了、bundle 没执行」+ 补资源加载取证（2026-10-02）
+
+**新证据（10-02 三次闪退，跨两个版本稳定复现）**：
+
+| 时间 | buildAt | outcome | lastMark |
+|---|---|---|---|
+| 06:45 | `10-01T13:15`（本次部署） | crash | boot0 |
+| 07:02 | `10-01T22:42`（并发会话部署） | crash | boot0 |
+| 08:37 | `10-01T22:42` | crash | boot0 |
+
+**跨版本稳定复现 ⇒ 与版本无关。**
+
+**关键推断：导航请求本身是成功的。** SW 在同一次导航（`at` 完全相同）写了**两条**记录：
+```
+① { alive: 0,  url: 'https://.../#home' }          ← 导航记录
+② { alive: null, url: '' }                          ← navResult（成败记录）
+```
+第二条的**存在本身**即是证据：SW 代码里只有 `fetch` **成功返回**（拿到 response）才走这个分支；两次都失败会写 `failed:true`。故 **HTML 拿到了**。
+
+于是失败点被夹在中间：**HTML 已到 → bundle 未执行**（`boot0` 探针跑了、`startBoot` 从未执行）。这排除了网络层、SW 拦截、部署问题。
+
+**补上最后的观测盲区：静态资源加载取证。**
+SW 此前只拦导航、**不拦静态资源**，而 bundle 的成败恰恰在这条链路上没有任何观测。现在 SW 对 `assets/*` 做**纯透传 + 记录**（不改写响应、不加缓存，失败也不兜底）：
+- 记录每个 `.js`/`.css` 的状态码、耗时、成功/失败
+- 失败时记错误原因（如 `net::ERR_TIMED_OUT`）
+- 页面侧下次启动回传，桌面落成 `mobile asset result`（warn 级）
+
+这直接区分两种可能：**A. bundle 下载失败**（网络/缓存/中继）vs **B. 下载成功但解析/执行失败**（内存不足、OOM 被杀）。
+
+**容量上限同步提高**（`assetResult` 使记录量翻数倍，原上限会把关键记录挤掉）：
+SW `DIAG_MAX` 32→96、手机端 `NAV_TRAIL_MAX` 16→48、桌面端 `MAX_DEVICE_NAV_ENTRIES` 8→48。
+
+**同时发现并修正的部署认知错误（重要）**：运行中的桌面是 **`dist/win-unpacked` 打包版**（`app.asar` 时间戳 10-01 13:43），**不是 dev 版**。我此前所有 `rpcHandler.ts` 改动（`navResult`/`assetResult` 分支）**都不在运行进程中** —— 这正是 `mobile nav result: 0` 的真正原因。用二进制 grep 交叉核对（含已知在版符号作对照）确证：
+```
+mobile boot verdict: 1（已在版）   mobile nav trace: 1（已在版）
+mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
+```
+⇒ **`deploy:all` 只部署 PWA 产物与 relay.js，不会重新打包 Electron 应用**；改主进程代码后必须重新打包（`pack:dir`）或改跑 dev 版，否则改动不生效。
+
+**验证**：相关测试 **65 例全绿**（新增 `assetResult` 分类与容量上限两组锚点）；typecheck 零错误。

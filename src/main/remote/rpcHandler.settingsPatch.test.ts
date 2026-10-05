@@ -8,6 +8,7 @@ vi.mock('electron', () => ({
 }));
 
 import type { SettingsStore } from '../config/settings';
+import { sanitizeKimiSubagentModel } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import type { AppSettings } from '@shared/types';
 import { RpcHandler, sanitizeRemotePublicPatch, type RpcCtx } from './rpcHandler';
@@ -53,6 +54,35 @@ describe('sanitizeRemotePublicPatch — 手机端可写字段白名单', () => {
       expect(sanitizeRemotePublicPatch({ kimiSubagentModel: cfg }, settings())).toBeNull();
     }
     expect(sanitizeRemotePublicPatch({}, settings({ kimiSubagentModel: { model: 'k', force: true } }))?.kimiSubagentModel).toBeUndefined();
+  });
+
+  it('硬件告警阈值：部分更新保住另一字段，越界钳位，非法回退当前值', () => {
+    const base = settings({
+      deviceMonitor: { thresholdPercent: 80, minDurationSec: 20 },
+    });
+
+    // 只传阈值：时长必须保住旧值（部分更新语义）
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 70 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 70, minDurationSec: 20 });
+
+    // 只传时长：阈值保住旧值
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { minDurationSec: 30 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 80, minDurationSec: 30 });
+
+    // 越界钳位到共享边界
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 0 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 1, minDurationSec: 20 });
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { minDurationSec: 99999 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 80, minDurationSec: 600 });
+
+    // 低阈值原样透传（不受人为下限影响）
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 10 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 10, minDurationSec: 20 });
+
+    // 非法值回退当前值；非对象形状整条不写
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 'abc' } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 80, minDurationSec: 20 });
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: [] }, base)?.deviceMonitor).toBeUndefined();
   });
 
   it('非法枚举不写；数值越界按区间钳位', () => {
@@ -161,5 +191,194 @@ describe('settings.update — 内置代理开关（手机端写入链）', () =>
     const { rpc, refresh } = harness(settings());
     await expect(rpc.handle('settings.update', { builtinAgentSwitches: 'claude:Explore' }, ctx)).rejects.toThrow();
     expect(refresh).not.toHaveBeenCalled();
+  });
+});
+
+describe('settings.update — kimi 统一子代理模型（2026-10-04「设置保存失败」回归）', () => {
+  const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
+
+  /** 夹具：settings.set 走**真** sanitizeKimiSubagentModel，才能复现「入口判非法 →
+   *  patch 为 null → -32602」这条真实链路（假 set 会把事故掩盖成假绿）。 */
+  function harness(before: AppSettings): { rpc: RpcHandler; current: () => AppSettings } {
+    let current = before;
+    const rpc = new RpcHandler({
+      settings: {
+        get: () => current,
+        set: (p: Partial<AppSettings>) => {
+          const clean = { ...p };
+          if (p.kimiSubagentModel !== undefined) clean.kimiSubagentModel = sanitizeKimiSubagentModel(p.kimiSubagentModel);
+          current = { ...current, ...clean } as AppSettings;
+          return current;
+        },
+      } as unknown as SettingsStore,
+      sessions: { requestSubagentApply: vi.fn() } as unknown as SessionManager,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push: vi.fn() } as unknown as RemoteService,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    });
+    return { rpc, current: () => current };
+  }
+
+  /** 用户机器上 config.toml 的**真实**别名 —— 手机端下拉铺的就是这些值。 */
+  const REAL_ALIASES = ['k3', 'k3-256k', 'm3', 'wb/deepseek-flash', 'wb/g:deepseek-flash', 'GLM 5.3', 'Kimi K3'];
+
+  it('真别名经 RPC 写入不报 -32602，且如实落库（手机端点一下就该成功）', async () => {
+    for (const model of REAL_ALIASES) {
+      const { rpc, current } = harness(settings());
+      const res = await rpc.handle('settings.update', { kimiSubagentModel: { model, force: false } }, ctx);
+      expect((res as { kimiSubagentModel: unknown }).kimiSubagentModel, `alias ${JSON.stringify(model)}`).toEqual({ model, force: false });
+      expect(current().kimiSubagentModel, `alias ${JSON.stringify(model)} must persist`).toEqual({ model, force: false });
+    }
+  });
+
+  it('控制字符仍走整包拒绝（-32602）—— 放行真别名不等于放开注入面', async () => {
+    const { rpc } = harness(settings());
+    await expect(rpc.handle('settings.update', { kimiSubagentModel: { model: 'bad\nmodel', force: false } }, ctx))
+      .rejects.toMatchObject({ code: -32602 });
+  });
+});
+
+/**
+ * 模型展示黑名单（opencode / omp）的**增量**写入链。
+ *
+ * 这组用例守「不丢更新」：用户的动作是「点某一行的眼睛」，他从未检视数组里另外那几百项，
+ * 故写入只报**被改动的 slug**，由主进程对权威当前值合并。整表写入会替用户没看过的每一项
+ * 做断言，把另一端在此期间改的 slug 静默抹掉 —— 且两端会**一致地**显示错误结果，
+ * 任何「比对两端快照」的验收都抓不到。故这里的断言全部打在**载荷与合并结果**上。
+ */
+describe('settings.update — 模型展示黑名单增量写', () => {
+  const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
+
+  /** 夹具：settings.set 走真展开语义（`{...get(), ...patch}`），才能复现
+   *  「未提供的字段保留旧值」这条真实链路。
+   *  `sessions` 默认给**两个可见会话**：重推链路的判据必须能在「有会话」时变红，
+   *  给空列表会让 `pushRuntimeFor` 恒为 0、用例无论对错都绿（假绿）。 */
+  function harness(
+    before: AppSettings,
+    sessions: Array<{ id: string; archived?: boolean; raceId?: string }> = [{ id: 's1' }, { id: 's2' }],
+  ): {
+    rpc: RpcHandler;
+    current: () => AppSettings;
+    push: ReturnType<typeof vi.fn>;
+    pushRuntimeFor: ReturnType<typeof vi.fn>;
+  } {
+    let current = before;
+    const push = vi.fn();
+    const pushRuntimeFor = vi.fn();
+    const rpc = new RpcHandler({
+      settings: {
+        get: () => current,
+        set: (p: Partial<AppSettings>) => {
+          current = { ...current, ...p } as AppSettings;
+          return current;
+        },
+      } as unknown as SettingsStore,
+      sessions: { list: () => sessions, refreshBuiltinAgentOverrides: vi.fn(), requestSubagentApply: vi.fn(), refreshSubagentRoles: vi.fn() } as unknown as SessionManager,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push, pushRuntimeFor } as unknown as RemoteService,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    });
+    return { rpc, current: () => current, push, pushRuntimeFor };
+  }
+
+  it('★ 增量合并：另一端的隐藏项不被抹掉（整表写入会丢，这是本设计的核心）', async () => {
+    // a/x 是「另一台设备此前隐藏的」；本次只点 b/y。
+    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['a/x'] }));
+    const res = await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { add: ['b/y'] } }, ctx);
+    expect(current().opencodeHiddenModels).toEqual(['a/x', 'b/y']);
+    // 回包与落库同口径（手机端拿回包覆盖本地乐观值）。
+    expect((res as { opencodeHiddenModels: unknown }).opencodeHiddenModels).toEqual(['a/x', 'b/y']);
+  });
+
+  it('★ 取消隐藏可表达：remove 真的删掉，且删空如实为 []（不是 undefined）', async () => {
+    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['a/x', 'b/y'] }));
+    await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { remove: ['a/x'] } }, ctx);
+    expect(current().opencodeHiddenModels).toEqual(['b/y']);
+
+    await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { remove: ['b/y'] } }, ctx);
+    // 空数组必须如实落库：收敛成 undefined 会被 set 的展开当成「未提供」而保留旧值，
+    // 用户侧就是「全部显示点了没反应、界面回弹」。
+    expect(current().opencodeHiddenModels).toEqual([]);
+    expect(current().opencodeHiddenModels).not.toBeUndefined();
+  });
+
+  it('omp 与 opencode 各自独立，互不串写', async () => {
+    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['oc/x'] }));
+    await rpc.handle('settings.update', { ompHiddenModelsDelta: { add: ['omp/y'] } }, ctx);
+    expect(current().ompHiddenModels).toEqual(['omp/y']);
+    expect(current().opencodeHiddenModels).toEqual(['oc/x']);
+  });
+
+  it('形状非法 → 整包拒绝（-32602）且不落库，不产生半截写入', async () => {
+    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, { add: [42] }, { remove: [null] }]) {
+      const { rpc, current } = harness(settings({ opencodeHiddenModels: ['keep/me'] }));
+      await expect(
+        rpc.handle('settings.update', { opencodeHiddenModelsDelta: bad }, ctx),
+        `bad payload ${JSON.stringify(bad)}`,
+      ).rejects.toMatchObject({ code: -32602 });
+      expect(current().opencodeHiddenModels).toEqual(['keep/me']);
+    }
+  });
+
+  it('整表字段不再是可写入口（防「顺手加回整表」把增量语义架空）', async () => {
+    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['a/x'] }));
+    await rpc.handle('settings.update', { opencodeHiddenModels: ['only/this'] }, ctx);
+    // 整表键不在白名单里 → 静默忽略（既不写也不报错），黑名单保持原值。
+    expect(current().opencodeHiddenModels).toEqual(['a/x']);
+  });
+
+  it('antigravity 黑名单**不可写**（引擎冻结期：不新增任何 agy 写入面）', async () => {
+    const patch = sanitizeRemotePublicPatch({ antigravityHiddenModels: ['x'] }, settings());
+    expect(patch?.antigravityHiddenModels).toBeUndefined();
+    const { rpc, current } = harness(settings({ antigravityHiddenModels: ['agy/keep'] }));
+    await rpc.handle('settings.update', { antigravityHiddenModels: ['agy/hack'] }, ctx);
+    expect(current().antigravityHiddenModels).toEqual(['agy/keep']);
+  });
+
+  it('★ 真变化才逐会话重推 runtime；同集合重放不推（幂等重放不该惊动全部会话）', async () => {
+    const { rpc, pushRuntimeFor } = harness(settings({ opencodeHiddenModels: ['a/x'] }));
+    // 重复提交同一集合 = 无变化 → 一次都不推。
+    await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { add: ['a/x'] } }, ctx);
+    expect(pushRuntimeFor).not.toHaveBeenCalled();
+    // 真变化 → 每个**远程可见**会话各推一次（手机端选择器的 available 由服务端过滤，
+    // 不重推的话刚隐藏的模型会一直留在会话内的选择器里）。
+    await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { add: ['b/y'] } }, ctx);
+    expect(pushRuntimeFor.mock.calls.map((c) => c[0])).toEqual(['s1', 's2']);
+  });
+
+  it('归档 / 赛马角色会话不参与重推（与事件可见性同口径）', async () => {
+    const { rpc, pushRuntimeFor } = harness(settings({}), [
+      { id: 'visible' },
+      { id: 'archived', archived: true },
+      { id: 'race', raceId: 'r1' },
+    ]);
+    await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { add: ['a/x'] } }, ctx);
+    expect(pushRuntimeFor.mock.calls.map((c) => c[0])).toEqual(['visible']);
+  });
+
+  it('落库后广播 settings.updated（手机端与桌面渲染层同一出口）', async () => {
+    const { rpc, push } = harness(settings({}));
+    await rpc.handle('settings.update', { opencodeHiddenModelsDelta: { add: ['a/x'] } }, ctx);
+    const call = push.mock.calls.find((c) => c[0] === 'settings.updated');
+    expect(call, '必须广播权威投影').toBeTruthy();
+    expect((call![1] as { opencodeHiddenModels: string[] }).opencodeHiddenModels).toEqual(['a/x']);
+  });
+
+  it('★ before 缺省时不抛错（桌面 workspace.* 四条路径不带前值，靠被调方容忍）', () => {
+    // 安全性做进被调方而不是调用点的 `if (before)`：index.ts 的启动闭包单测覆盖不到，
+    // 守卫一旦被删就会在「改设置」路径上抛 TypeError 打断整条链。
+    const { rpc } = harness(settings({}));
+    const next = settings({ opencodeHiddenModels: ['a/x'] });
+    expect(() => rpc.applyHiddenModelsSideEffects(undefined, next)).not.toThrow();
+    // 有 before 且真变了 → 正常触发（不因容忍 undefined 而整体失效）。
+    expect(() => rpc.applyHiddenModelsSideEffects(settings({}), next)).not.toThrow();
   });
 });

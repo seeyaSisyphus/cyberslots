@@ -136,6 +136,9 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const [confirmAbort, setConfirmAbort] = useState(false);
   /** dirty 态自定义提交标题（留空 = AI 自拟）；仅单仓脏时展示输入框。 */
   const [commitTitle, setCommitTitle] = useState('');
+  const [titleFocused, setTitleFocused] = useState(false);
+  const [titleHovered, setTitleHovered] = useState(false);
+  const titleInputRef = useRef<HTMLInputElement>(null);
   /** 程序化提交结果横幅：done = 有真实提交（标题+hash）；noop = ok 但零提交（点击前
    *  脏态已消失，如改动已被提交/还原）——视图不流转时它是用户唯一能看到的反馈。
    *  后续动作开始或再次变脏（新改动）时撤下。 */
@@ -639,12 +642,37 @@ export default function WorktreeMergePanel(): JSX.Element | null {
                 「立即提交」走程序直接提交（必填标题），「让 AI 提交」填了就用用户的。 */}
             {view === 'dirty' && (
               <div className="mb-3 flex items-center gap-1.5">
-                <input
-                  value={commitTitle}
-                  onChange={(e) => setCommitTitle(e.target.value)}
-                  placeholder={t('worktreeMergeCommitTitlePh')}
-                  className="min-w-0 flex-1 rounded-lg border border-line bg-bg-panel px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
-                />
+                <div
+                  className="group relative min-w-0 flex-1"
+                  onMouseEnter={() => setTitleHovered(true)}
+                  onMouseLeave={() => setTitleHovered(false)}
+                >
+                  <input
+                    ref={titleInputRef}
+                    value={commitTitle}
+                    onFocus={() => setTitleFocused(true)}
+                    onBlur={() => setTitleFocused(false)}
+                    onChange={(e) => setCommitTitle(e.target.value)}
+                    placeholder={t('worktreeMergeCommitTitlePh')}
+                    className="w-full rounded-lg border border-line bg-bg-panel pl-3 pr-7 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+                  />
+                  {commitTitle.length > 0 && (titleHovered || titleFocused) && (
+                    <Tip content={t('worktreeMergeClearTitle')}>
+                      <button
+                        type="button"
+                        aria-label={t('worktreeMergeClearTitle')}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setCommitTitle('');
+                          titleInputRef.current?.focus();
+                        }}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-5 w-5 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        <X size={12} />
+                      </button>
+                    </Tip>
+                  )}
+                </div>
                 {!!meta?.title && meta.title !== '新会话' && meta.title !== 'New chat' && (
                   <Tip content={t('worktreeMergeTitleFromChatTip')}>
                     <button

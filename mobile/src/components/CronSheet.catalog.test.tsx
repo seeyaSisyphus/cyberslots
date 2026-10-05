@@ -15,7 +15,7 @@
  *  4. 失败 → 可见失败 + 重试（重试带 refresh 绕开桌面聚合缓存）；
  *  5. 段缺失（RPC 成功但该引擎段未下发）→ 可见提示，**不**显示「不支持」。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -99,6 +99,7 @@ async function renderEditor(task: RemoteCronTask): Promise<{ host: HTMLDivElemen
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<CronSheet open={true} onClose={() => undefined} />);
   });
@@ -122,6 +123,9 @@ async function openSelect(btn: HTMLButtonElement): Promise<void> {
   await act(async () => {});
 }
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 describe('CronSheet 引擎目录四态', () => {
   let hosts: HTMLDivElement[] = [];
 
@@ -133,13 +137,15 @@ describe('CronSheet 引擎目录四态', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     for (const h of hosts) h.remove();
     document.body.innerHTML = '';
   });
 
   async function mount(task: RemoteCronTask): Promise<HTMLDivElement> {
-    const { host } = await renderEditor(task);
+    const { host, root } = await renderEditor(task);
     hosts.push(host);
+    roots.push(root);
     return host;
   }
 

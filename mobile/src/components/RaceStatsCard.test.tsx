@@ -144,4 +144,46 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
     const sparkles = container.querySelectorAll('.brand-sparkle');
     expect(sparkles.length).toBeGreaterThanOrEqual(1);
   });
+
+  it('等人工/无在飞回合（stageAt 缺省）→ 显示「已暂停」且无 loading 动效', async () => {
+    // 计时口径：用时只算 AI 跑的时间。等用户决策/审核、故障待处理期间
+    // 主进程不置 stageAt（停表），卡片不得显示「进行中」误导为 AI 还在跑。
+    const race: RemoteRaceGroup = {
+      id: 'race-stats-paused',
+      prompt: '测试赛马停表',
+      stage: 'judging',
+      // 关键：stageAt 缺省 = 没有 AI 在跑。
+      repairRound: 0,
+      roles: {
+        racerA: { engine: 'codex' },
+        racerB: { engine: 'kimi' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      roleViews: {},
+      artifacts: {},
+      finalPlanVersion: 0,
+      hasFinalPlan: false,
+      awaitingDecision: true,
+      awaitingFinalize: false,
+      preJudgeReviewing: false,
+      maxRepairRounds: 3,
+      interrupted: false,
+      stats: {
+        judging: { durationMs: 42_000, inputTokens: 1_000, outputTokens: 500, costUsd: 0.01 },
+      },
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    await act(async () => {
+      root.render(<RaceStatsCard race={race} />);
+    });
+
+    // 已暂停：不谎报「进行中」，也不转 loading。
+    expect(container.textContent).toContain('已暂停');
+    expect(container.textContent).not.toContain('进行中');
+    expect(container.querySelectorAll('.brand-sparkle').length).toBe(0);
+    // 已入账的用时照常展示（停表不等于清零）。
+    expect(container.textContent).toContain('42s');
+  });
 });

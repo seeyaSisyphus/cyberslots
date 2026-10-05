@@ -19,7 +19,14 @@ const FILE_LEVEL: EngineId[] = ['claude', 'codex', 'omp', 'dsh'];
 const PROTOCOL_LEVEL: EngineId[] = ['opencode'];
 /** 已有探针实证的引擎（登记在册）。 */
 const SUPPORTED: EngineId[] = [...FILE_LEVEL, ...PROTOCOL_LEVEL];
-/** 尚未实证的引擎（必须缺席 → 走文本种子，行为完全不变）。 */
+/**
+ * 尚未实证的引擎（必须缺席 → 走文本种子）。
+ *
+ * 注：opencode 曾在 v1→v2 替换期间**短暂移出**注册表（v2 删了它当时依赖的
+ * `/sync/replay`）；v2 的结构化导入（`/api/experimental/session/import`）实测
+ * 可用后已**重新登记**（探针 `.dev/ocv2-probe/probe-import.mjs`：模型能复述
+ * 导入的历史暗号）。
+ */
 const UNSUPPORTED: EngineId[] = ['kimi', 'antigravity'];
 
 describe('codecFor：原生交接能力矩阵', () => {
@@ -73,12 +80,12 @@ describe('codecFor：原生交接能力矩阵', () => {
     expect(codecFor('codex')!.capability.images).toBe(true);
   });
 
-  it('★ opencode 是协议级：图片能力 true（file part 已探针实证），note 写明注入通道', () => {
+  it('★ opencode 是协议级（v2 结构化导入）：图片能力 true，note 写明 v2 端点', () => {
     const oc = codecFor('opencode')!;
-    // 2026-09-23 起为 true：`.dev/probe-opencode-image.mjs` 实证 `type:'file'` part 可注入
-    // （data URL + 回读形状一致 + 真模型读出像素里的暗号）。改这里必须附新探针证据。
+    // v2 的 `Prompt.FileAttachment` 带 `data`(base64) + `mime` + `source`，可内联真图片。
+    // 真机实证：`.dev/ocv2-probe/probe-import.mjs`（模型复述导入的历史）。
     expect(oc.capability.images).toBe(true);
-    expect(oc.capability.note).toContain('/sync/replay');
+    expect(oc.capability.note).toContain('/api/experimental/session/import');
   });
 
   it('★ dsh 是文件级：图片能力 true（内容寻址附件已探针实证），note 写明产物形态', () => {

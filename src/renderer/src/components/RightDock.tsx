@@ -13,7 +13,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, SquareTerminal, X } from 'lucide-react';
+import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
 import { useChatStore, type TerminalTab } from '../store/chatStore';
@@ -24,6 +24,7 @@ import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 import { useEdgeFade } from '../hooks/useEdgeFade';
 import WorkspacePanel, { useChangedFiles, type ChangedFilesResult, type PanelTab } from './workspace/WorkspacePanel';
+import SearchPanel from './workspace/SearchPanel';
 import SideChatPanel from './SideChatPanel';
 import TerminalPanel from './TerminalPanel';
 import PlanDocPanel from './PlanDocPanel';
@@ -225,6 +226,9 @@ export default function RightDock({
     tabs.push(
       { id: 'files', icon: <FolderTree size={13} />, label: t('tabFiles') },
       { id: 'changes', icon: <FileDiff size={13} />, label: `${t('tabChanges')}${pendingChanges > 0 ? ` ${pendingChanges}` : ''}${acceptPending > 0 ? ` · ${t('webAcceptBadge', { n: acceptPending })}` : ''}` },
+      // 顺序与 ChatView allTabs 一致（files / changes / search → 终端…）：关 tab
+      // 邻居回退与「全部标签页」下拉共用这份顺序。
+      { id: 'search', icon: <Search size={13} />, label: t('tabSearch') },
     );
   }
   for (const tm of terms) {
@@ -455,6 +459,14 @@ export default function RightDock({
             changesNonce={changesNonce}
             onRefreshChanges={() => useChatStore.getState().refreshSessionChanges(sessionId)}
             onAddTerminal={onAddTerminal}
+          />
+        )}
+        {isWork && (
+          <SearchPanel
+            sessionId={sessionId}
+            roots={sessionRoots.length ? sessionRoots : [meta.cwd]}
+            width={panelWidth}
+            hidden={activeTab !== 'search'}
           />
         )}
         {terms.map((tm) => (

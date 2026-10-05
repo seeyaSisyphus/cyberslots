@@ -4,8 +4,8 @@
  * 关闭离场动画期间保留最后一份正文/标题（ref 兜底），避免内容闪成加载态。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MessageSquarePlus, X } from 'lucide-react';
 
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { useI18nStore, useT } from '../i18n';
@@ -15,8 +15,7 @@ import { MdShell } from './MdBody';
 import type { OpenLocalFile } from './MobileMdLink';
 import { EngineIcon } from './EngineIcon';
 import { Sheet } from './Sheet';
-import type { RemoteRaceArtifactKind, RemoteRaceRoleConfig } from '../rpc/protocol';
-
+import type { RemoteRaceArtifactKind, RemoteRaceGroup, RemoteRaceRoleConfig } from '../rpc/protocol';
 export default function RaceArtifactSheet({
   raceId,
   kind,
@@ -26,6 +25,8 @@ export default function RaceArtifactSheet({
   fallbackText,
   onClose,
   onOpenFile,
+  race,
+  onQuote,
 }: {
   raceId: string;
   kind: RemoteRaceArtifactKind | null;
@@ -39,19 +40,75 @@ export default function RaceArtifactSheet({
   onClose: () => void;
   /** 产物正文里的本地文件链接出口（宿主会话文件预览）；未传则链接不外跳、不动作。 */
   onOpenFile?: OpenLocalFile;
+  race?: RemoteRaceGroup | null;
+  onQuote?: (text: string, title: string) => void;
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
+  const [activeKind, setActiveKind] = useState<RemoteRaceArtifactKind | null>(kind);
+
+  useEffect(() => {
+    setActiveKind(kind);
+  }, [kind]);
+
+  const availableTabs = useMemo(() => {
+    if (!race) return [];
+    interface ArtifactTabItem {
+      kind: RemoteRaceArtifactKind;
+      label: string;
+      roleConfig?: RemoteRaceRoleConfig | null;
+    }
+    const list: ArtifactTabItem[] = [];
+    if (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0) {
+      list.push({
+        kind: 'finalPlan',
+        label: `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`,
+        roleConfig: race.roles?.judge,
+      });
+    }
+    if (race.artifacts?.planA) {
+      list.push({ kind: 'planA', label: t('raceArtifactPlan', { letter: 'A' }), roleConfig: race.roles?.racerA });
+    }
+    if (race.artifacts?.planB) {
+      list.push({ kind: 'planB', label: t('raceArtifactPlan', { letter: 'B' }), roleConfig: race.roles?.racerB });
+    }
+    if (race.artifacts?.planC && race.roles?.racerC) {
+      list.push({ kind: 'planC', label: t('raceArtifactPlan', { letter: 'C' }), roleConfig: race.roles?.racerC });
+    }
+    if (race.artifacts?.rebuttalA) {
+      list.push({ kind: 'rebuttalA', label: t('raceArtifactRebuttal', { letter: 'A' }), roleConfig: race.roles?.racerA });
+    }
+    if (race.artifacts?.rebuttalB) {
+      list.push({ kind: 'rebuttalB', label: t('raceArtifactRebuttal', { letter: 'B' }), roleConfig: race.roles?.racerB });
+    }
+    // 三选手的 C 位反驳（与 planC 同构：C 在场才有意义；词条与 RacePage 产物 chips 一致）。
+    if (race.artifacts?.rebuttalC && race.roles?.racerC) {
+      list.push({ kind: 'rebuttalC', label: t('raceArtifactRebuttal', { letter: 'C' }), roleConfig: race.roles?.racerC });
+    }
+    if (race.audit?.hasBody || race.audit?.issues?.length) {
+      list.push({ kind: 'audit', label: t('raceStageAuditing'), roleConfig: race.roles?.auditor });
+    }
+    if (race.preJudgeRecommendation) {
+      list.push({ kind: 'preJudgeDetail', label: t('racePreJudgeDetail'), roleConfig: race.roles?.preJudge });
+    }
+    return list;
+  }, [race, t]);
+
+  const effectiveKind = activeKind ?? kind;
+  const activeTab = availableTabs.find((x) => x.kind === effectiveKind);
+  const effectiveTitle = activeTab ? activeTab.label : title;
+  const effectiveRoleConfig = activeTab?.roleConfig !== undefined ? activeTab.roleConfig : roleConfig;
+
   const lastKeyRef = useRef('');
   const lastTitleRef = useRef('');
   const lastRoleConfigRef = useRef<RemoteRaceRoleConfig | null>(null);
-  if (kind) {
-    lastKeyRef.current = `${raceId}:${kind}`;
-    lastTitleRef.current = title;
-    if (roleConfig !== undefined) lastRoleConfigRef.current = roleConfig;
+  if (effectiveKind) {
+    lastKeyRef.current = `${raceId}:${effectiveKind}`;
+    lastTitleRef.current = effectiveTitle;
+    if (effectiveRoleConfig !== undefined) lastRoleConfigRef.current = effectiveRoleConfig;
   }
   const currentCfg = lastRoleConfigRef.current;
-  const currentKey = kind ? `${raceId}:${kind}` : lastKeyRef.current;
+  const currentKey = effectiveKind ? `${raceId}:${effectiveKind}` : lastKeyRef.current;
   const cachedText = useRemoteStore((s) => (currentKey ? s.raceArtifacts[currentKey] : undefined));
   /** 服务端正文为空串时回落到本地摘要；undefined 表示结果尚未回来（≠ 空正文）。 */
   const text = cachedText || fallbackText;
@@ -64,13 +121,13 @@ export default function RaceArtifactSheet({
   // 每次打开都重拉：冻结产物（plan/rebuttal）不变，finalPlan 随版本更替；
   // 新鲜度由「打开动作」保证；失败置 failed 走重试态（有本地摘要时保留摘要并提示）。
   const fetchArtifact = useCallback(() => {
-    if (!kind) return;
+    if (!effectiveKind) return;
     const seq = ++seqRef.current;
     setFailed(false);
-    void loadRaceArtifact(raceId, kind).then((ok) => {
+    void loadRaceArtifact(raceId, effectiveKind).then((ok) => {
       if (seqRef.current === seq && !ok) setFailed(true);
     });
-  }, [raceId, kind, loadRaceArtifact]);
+  }, [raceId, effectiveKind, loadRaceArtifact]);
 
   useEffect(() => {
     fetchArtifact();
@@ -82,7 +139,8 @@ export default function RaceArtifactSheet({
 
   return (
     <Sheet open={!!kind} onClose={onClose} dock>
-      <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+      {/* 顶栏：去硬线规范，依赖自然留白与字阶过渡 */}
+      <div className="flex items-center justify-between px-5 pt-3.5 pb-1">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span className="shrink-0 text-[14px] font-semibold text-ink">{lastTitleRef.current}</span>
           {currentCfg && (
@@ -101,9 +159,27 @@ export default function RaceArtifactSheet({
           <X size={15} />
         </button>
       </div>
-      {/* pt-3：正文首元素若是标题，.md-body > :first-child 会把它的 margin-top 清零，
-      没有容器上边距就会贴住顶栏分隔线（实测事故）。 */}
-      <div data-testid="race-artifact-scroll" className="max-h-[70vh] overflow-y-auto px-4 pt-3 pb-4">
+      {/* 多产物切换 Tab：去满宽硬线，无下划实线，自然留白 */}
+      {availableTabs.length > 1 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto px-5 py-2 no-scrollbar">
+          {availableTabs.map((tab) => (
+            <button
+              key={tab.kind}
+              type="button"
+              onClick={() => setActiveKind(tab.kind)}
+              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 ${
+                effectiveKind === tab.kind
+                  ? 'bg-accent text-white shadow-xs'
+                  : 'bg-bg-panel text-ink-soft hover:bg-bg-hover active:bg-bg-hover'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+      )}
+      {/* pt-4 + px-5：大抽屉充裕留白（契约 1 去硬线 + 留白通透），首标题即使被清 margin-top 也有呼吸间距 */}
+      <div data-testid="race-artifact-scroll" className="max-h-[72vh] overflow-y-auto px-5 pt-4 pb-8">
         {text ? (
           <>
             {failed && (
@@ -144,6 +220,27 @@ export default function RaceArtifactSheet({
           </div>
         )}
       </div>
+      {text && onQuote && (
+        <div
+          className="flex items-center justify-between px-5 py-2.5 bg-bg-panel/90 backdrop-blur-lg border-t border-[color-mix(in_srgb,var(--line)_35%,transparent)]"
+          style={{ paddingBottom: 'max(10px, env(safe-area-inset-bottom, 0px))' }}
+        >
+          <span className="text-[11px] text-ink-faint truncate max-w-[180px]">
+            {lastTitleRef.current}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              onQuote(text, lastTitleRef.current);
+              onClose();
+            }}
+            className="flex items-center gap-1.5 rounded-xl bg-accent px-3 py-1.5 text-[12px] font-semibold text-white transition active:scale-95 shadow-sm"
+          >
+            <MessageSquarePlus size={13} />
+            <span>{t('raceQuoteToChat')}</span>
+          </button>
+        </div>
+      )}
     </Sheet>
   );
 }

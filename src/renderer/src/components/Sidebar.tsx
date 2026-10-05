@@ -20,6 +20,7 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
+  Layers,
   Languages,
   LayoutDashboard,
   Lock,
@@ -36,14 +37,16 @@ import {
 import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { RaceHorse } from './RaceHorse';
+import PlanetOrbit from './PlanetOrbit';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
 import { isRaceActive, raceAwaitingDecision, raceHostArchived, type RaceGroup } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { timeAgo } from '@shared/format';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
-import { useT, type MsgKey } from '../i18n';
+import { useLang, useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
 import { OpenInList } from './OpenInRail';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
@@ -68,7 +71,7 @@ const GROUP_VISIBLE_LIMIT = 10;
  *  禁用态在 SessionRow 里另行订阅。 */
 function archiveBlocked(meta: SessionMeta): boolean {
   if (meta.locked) return true;
-  if (meta.status === 'running' || meta.status === 'starting') return true;
+  if (meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting') return true;
   // 用户刚发送、引擎尚未回 starting/running 时 meta.status 可能仍是 idle/closed；
   // sending/dispatching 瞬态同样拦截，避免动作层把「正在启动」的会话归档。
   const store = useChatStore.getState();
@@ -215,8 +218,10 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const createSession = useChatStore((s) => s.createSession);
   const listFade = useEdgeFade();
   // 三大分组（Workspaces / Projects / Chats）的顶层折叠状态。
-  const [wsCollapsed, setWsCollapsed] = useState(false);
-  const [projCollapsed, setProjCollapsed] = useState(false);
+  const wsCollapsed = useChatStore((s) => s.wsCollapsed);
+  const setWsCollapsed = useChatStore((s) => s.setWsCollapsed);
+  const projCollapsed = useChatStore((s) => s.projCollapsed);
+  const setProjCollapsed = useChatStore((s) => s.setProjCollapsed);
   const [chatCollapsed, setChatCollapsed] = useState(false);
   // 置顶对话组 — 无置顶会话时整组不渲染（codex 同款：没 pin 就不占位）。
   const [pinCollapsed, setPinCollapsed] = useState(false);
@@ -611,6 +616,42 @@ export const RAIL_STEP = 24;
 export const RAIL_LEAD_W = 9;
 export const RAIL_LINE_COLOR = 'color-mix(in srgb, var(--ink) 12%, transparent)';
 
+/** 侧栏首列图标定宽插槽基类 —— 侧栏所有行首图标几何契约的单一真源：
+ *  · w-[15px] 定宽：图标中心相对卡片恒为 px-2(8) + 7.5 = 15.5px，与导轨干线线体中心
+ *    （RAIL_BASE_X=15 + 0.5px 线宽之半）严格同轴（残差 0.0px，几何契约见 arrange.test）；
+ *    组头/底栏（外层 px-2 + 内层 px-2）与卡片（nav px-2 + 卡片 px-2）同为 16px 左基线
+ *    → 全列图标中心 23.5px / 文字首字 39px 双轴绝对贯通。
+ *  · h-[18px] 定高 + self-center：items-baseline 卡内垂直居中不漂移，且永不撑高行
+ *    （text-ui 13/20 行高恒主导）。
+ *  · relative：为 orbit 星芒公转（PlanetOrbit absolute inset-0）提供定位锚。
+ *  折叠箭头是交互按钮（hover 双态 / stopPropagation / Tip），不合入组件 ——
+ *  用本常量合并类名保持同一几何。 */
+export const LEAD_SLOT_CLS = 'relative flex h-[18px] w-[15px] shrink-0 self-center items-center justify-center';
+
+/** 侧栏首列图标插槽：children 放图标（自带 text-* 色调与尺寸）；
+ *  orbit=true 挂载星芒公转（组头折叠在跑语义）；
+ *  hoverFade=true 悬浮原位淡入（依赖会话卡片 group 类，仅卡内可用）。 */
+export function SidebarLeadSlot({
+  children,
+  orbit = false,
+  hoverFade = false,
+  className = '',
+}: {
+  children?: React.ReactNode;
+  orbit?: boolean;
+  hoverFade?: boolean;
+  className?: string;
+}): JSX.Element {
+  return (
+    <span
+      className={`${LEAD_SLOT_CLS} ${hoverFade ? 'opacity-0 transition-opacity duration-150 group-hover:opacity-100' : ''} ${className}`}
+    >
+      {children}
+      {orbit && <PlanetOrbit targetSize={15} orbitRadius={11} starSizes={[2.2, 1.7, 1.4]} />}
+    </span>
+  );
+}
+
 /**
  * 为可见会话树计算每一行需要绘制的导轨线（祖先贯穿轴线 + 当前级接入拐弯线）。
  * 深度 D = 0 的根会话无导轨线；深度 D > 0 的分支会话按层级生成连接线与贯穿线。
@@ -917,6 +958,7 @@ function EnginePick({
   worktreeTarget?: { cwd?: string; workspaceId?: string };
 }): JSX.Element {
   const t = useT();
+  const lang = useLang();
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const availability = useChatStore((s) => s.engineAvailability);
@@ -1117,7 +1159,7 @@ function EnginePick({
                     }}
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
                   >
-                    <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
+                    <span className="min-w-0 flex-1 truncate">{dshPresetLabel(p, lang)}</span>
                     {/* 徽标 = 一级行那一步会走的模式（与主进程回退链同源）。 */}
                     {p.id === dshDefaultPresetId && (
                       <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] text-accent">
@@ -1232,8 +1274,23 @@ function WorkspaceGroup({
   // 口径与展示集同源（isLiveWorkspaceMember）：不入侧栏的 sidechat 分支/赛马角色
   // 会话不算成员 —— 用户看不见它们，也就无从归档，计入会永久卡住移除。
   const hasSessions = useChatStore((s) => s.sessions.some((x) => isLiveWorkspaceMember(x, workspace.id)));
-  const [expanded, setExpanded] = useState(true);
+  const sending = useChatStore((s) => s.sending);
+  const dispatching = useChatStore((s) => s.dispatching);
+  const races = useRaceStore((s) => s.races);
+  const collapsed = useChatStore((s) => Boolean(s.collapsedWorkspaces[workspace.id]));
+  const toggleWorkspaceCollapse = useChatStore((s) => s.toggleWorkspaceCollapse);
+  const expanded = !collapsed;
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
+
+  // 折叠态且组内存在在跑会话（running / sending / 投递在途 dispatching / 赛马在跑）时激活星轨
+  const hasRunningSession = useMemo(() => {
+    return sessions.some((m) => {
+      if (m.status === 'running' || Boolean(sending[m.id]) || Boolean(dispatching[m.id])) return true;
+      if (Object.values(races).some((g) => g.parentSessionId === m.id && isRaceActive(g))) return true;
+      return false;
+    });
+  }, [sessions, sending, dispatching, races]);
+  const orbitActive = !expanded && hasRunningSession;
   const [menuOpen, setMenuOpen] = useState(false);
   const revealHandled = useRef(0);
   const archiveAll = useArchiveAll(() =>
@@ -1245,7 +1302,7 @@ function WorkspaceGroup({
     const idx = arrange(sessions, allSessions).findIndex((r) => r.meta.id === reveal.sessionId);
     if (idx < 0) return;
     revealHandled.current = reveal.nonce;
-    setExpanded(true);
+    if (collapsed) toggleWorkspaceCollapse(workspace.id);
     setVisibleCount((c) => Math.max(c, idx + 1));
   }, [reveal, sessions, allSessions]);
 
@@ -1260,13 +1317,11 @@ function WorkspaceGroup({
           delay={400}
           interactive
         >
-          <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
-            {/* 文件夹开合即展开态（取代旋转箭头）；workspace 叠加 git 徽标区分 */}
-            {expanded ? (
-              <FolderOpen size={15} className="shrink-0 text-ink-soft" />
-            ) : (
-              <FolderGit2 size={15} className="shrink-0 text-ink-soft" />
-            )}
+          <button onClick={() => toggleWorkspaceCollapse(workspace.id)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
+            {/* 工作区专属 Layers 图标（跨端同构）；折叠在跑时挂载星芒公转并点亮金色 */}
+            <SidebarLeadSlot orbit={orbitActive}>
+              <Layers size={15} className={`shrink-0 ${orbitActive ? 'text-accent' : 'text-ink-soft'}`} />
+            </SidebarLeadSlot>
             <span className="min-w-0 truncate font-medium">{workspace.name}</span>
             <span className="shrink-0 text-[10px] text-ink-faint">×{workspace.folders.length}</span>
           </button>
@@ -1393,8 +1448,24 @@ function ProjectGroup({
     const wsIds = new Set((s.settings?.workspaces ?? []).map((w) => w.id));
     return s.sessions.some((x) => isLiveProjectMember(x, cwd, wsIds));
   });
-  const [expanded, setExpanded] = useState(true);
+  const sending = useChatStore((s) => s.sending);
+  const dispatching = useChatStore((s) => s.dispatching);
+  const races = useRaceStore((s) => s.races);
+  const projectKey = pathKey(cwd);
+  const collapsed = useChatStore((s) => Boolean(s.collapsedProjects[projectKey]));
+  const toggleProjectCollapse = useChatStore((s) => s.toggleProjectCollapse);
+  const expanded = !collapsed;
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
+
+  // 折叠态且组内存在在跑会话（running / sending / 投递在途 dispatching / 赛马在跑）时激活星轨
+  const hasRunningSession = useMemo(() => {
+    return sessions.some((m) => {
+      if (m.status === 'running' || Boolean(sending[m.id]) || Boolean(dispatching[m.id])) return true;
+      if (Object.values(races).some((g) => g.parentSessionId === m.id && isRaceActive(g))) return true;
+      return false;
+    });
+  }, [sessions, sending, dispatching, races]);
+  const orbitActive = !expanded && hasRunningSession;
   const [menuOpen, setMenuOpen] = useState(false);
   const revealHandled = useRef(0);
   const archiveAll = useArchiveAll(() => {
@@ -1408,7 +1479,7 @@ function ProjectGroup({
     const idx = arrange(sessions, allSessions).findIndex((r) => r.meta.id === reveal.sessionId);
     if (idx < 0) return;
     revealHandled.current = reveal.nonce;
-    setExpanded(true);
+    if (collapsed) toggleProjectCollapse(projectKey);
     setVisibleCount((c) => Math.max(c, idx + 1));
   }, [reveal, sessions, allSessions]);
 
@@ -1435,12 +1506,14 @@ function ProjectGroup({
     <div>
       <div className={`group flex items-center gap-1 rounded-md px-2 py-1 ${menuOpen ? 'bg-bg-hover' : 'hover:bg-bg-hover'}`}>
       <Tip content={cwd} side="bottom">
-        <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
-          {expanded ? (
-            <FolderOpen size={15} className="shrink-0 text-ink-soft" />
-          ) : (
-            <Folder size={15} className="shrink-0 text-ink-soft" />
-          )}
+        <button onClick={() => toggleProjectCollapse(projectKey)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
+          <SidebarLeadSlot orbit={orbitActive}>
+            {expanded ? (
+              <FolderOpen size={15} className="shrink-0 text-ink-soft" />
+            ) : (
+              <Folder size={15} className={`shrink-0 ${orbitActive ? 'text-accent' : 'text-ink-soft'}`} />
+            )}
+          </SidebarLeadSlot>
           <span className="min-w-0 truncate font-medium">{name}</span>
         </button>
       </Tip>
@@ -1583,16 +1656,19 @@ export function SessionRow({
       !!(s.sending[meta.id] || s.dispatching[meta.id]) &&
       (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting'),
   );
-  const blocked = meta.locked || meta.status === 'running' || meta.status === 'starting' || dispatching || raceBusy;
+  const blocked =
+    meta.locked || meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting' || dispatching || raceBusy;
   const archiveTitle = meta.locked
     ? t('archiveBlockedLocked')
     : raceBusy
       ? t('archiveBlockedRace')
-      : meta.status === 'starting' || dispatching
-        ? t('archiveBlockedStarting')
-        : meta.status === 'running'
-          ? t('archiveBlockedRunning')
-          : undefined;
+      : meta.status === 'awaiting'
+        ? t('archiveBlockedAwaiting')
+        : meta.status === 'starting' || dispatching
+          ? t('archiveBlockedStarting')
+          : meta.status === 'running'
+            ? t('archiveBlockedRunning')
+            : undefined;
   // 名下赛马状态提示（会话自身空闲时兜底显示）：等用户处理
   // （裁判阶段等决策/定稿、被打断待恢复）优先于在跑；config/done 不提示。
   const raceHint = useRaceStore((s) => {
@@ -1665,7 +1741,7 @@ export function SessionRow({
         onClick={onClick}
         style={{ marginLeft: depth > 0 ? `${depth * RAIL_STEP}px` : undefined }}
         className={`group relative flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 rounded-md py-1.5 px-2 text-ui text-ink transition-colors ${
-          active ? 'bg-bg-active' : 'hover:bg-bg-hover'
+          active ? 'bg-bg-active font-medium shadow-sm' : 'hover:bg-bg-hover'
         }`}
       >
 
@@ -1699,7 +1775,7 @@ export function SessionRow({
                 e.stopPropagation();
                 onToggleChildren?.();
               }}
-              className={`flex w-[15px] shrink-0 self-center items-center justify-center rounded transition ${
+              className={`${LEAD_SLOT_CLS} rounded transition ${
                 childrenCollapsed
                   ? 'text-accent hover:bg-accent-soft/40'
                   : 'text-ink-faint hover:bg-bg-active hover:text-ink'
@@ -1709,16 +1785,14 @@ export function SessionRow({
             </button>
           </Tip>
         ) : isBranch ? null : (
-          <span className="w-[15px] shrink-0 self-center" />
+          <SidebarLeadSlot hoverFade>
+            <EngineIcon engine={meta.engine} size={12} className="shrink-0 text-ink-soft" />
+          </SidebarLeadSlot>
         )}
-        {/* 分支会话（fork/chained）前缀：会话显其 engine 图标，让用户在侧栏
-            任意位置一眼分辨该分支用的是哪台引擎（即便跨引擎切换，codex→kimi
-            的 chained fork 也各自带角标）。普通 root 会话不加，保持标题区干净；
-            group 头部 "..." 的 EnginePick 已能新建时定引擎，无需每行都标。
-            isBranch 由 ArrangedRows 按实时嵌套深度传入：父归档后被投影到最近
-            可见祖先下（仍显图标）；整链不可见才兜底 root（隐藏角标），与层级一致。
-            active 态下随父文本一同切到高亮色。 */}
-        {isBranch && (
+        {/* 发生过分叉的会话家族（子分支或有分支的父会话）：默认常态常驻展示引擎图标，
+            一眼看清整棵分支树（父与子）多引擎接力脉络；普通无分支会话平时纯净无图标，
+            鼠标悬浮时在左侧 15px 占位槽原位平滑淡入（文字 0 抖动）。 */}
+        {(isBranch || hasChildren) && (
           <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
         )}
         <Tip
@@ -1879,7 +1953,7 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
             {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
           </Tip>
         );
-      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}</span>;
+      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap font-normal">{timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}</span>;
   }
 }
 

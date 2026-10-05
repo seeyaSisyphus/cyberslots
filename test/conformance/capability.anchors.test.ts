@@ -111,6 +111,35 @@ describe('锚点 · kimi', () => {
     await adapter.dispose();
   });
 
+  it('kimi.tower：setTower 写 agent_config.tower_mode/tower_base 并回声 tower.update', async () => {
+    const { adapter, events, calls } = kimi();
+    await adapter.setTower(true, 'main');
+    const body = calls.find((c) => (c.body?.agent_config as Json)?.tower_mode !== undefined)?.body
+      ?.agent_config as Json | undefined;
+    expect(body?.tower_mode).toBe(true);
+    // base 只在开启时下发（关塔携带基准分支无意义）。
+    expect(body?.tower_base).toBe('main');
+    expect(of(events, 'tower.update').map((e) => e.active)).toEqual([true]);
+    await adapter.dispose();
+  });
+
+  it('kimi.towerOff：关塔不带 tower_base（只发 tower_mode:false）', async () => {
+    const { adapter, calls } = kimi();
+    await adapter.setTower(false, 'main');
+    const body = calls.find((c) => (c.body?.agent_config as Json)?.tower_mode === false)?.body
+      ?.agent_config as Json | undefined;
+    expect(body?.tower_mode).toBe(false);
+    expect(body && 'tower_base' in body).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('kimi.towerState：引擎自发退出塔经回声同步为 tower.update', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('agent.status.updated', { towerMode: true });
+    expect(of(events, 'tower.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
   it('kimi.nativeDocumentAttach：nativeDocumentExtensions 声明原生可直发的扩展名集合', () => {
     const { adapter } = kimi();
     expect(adapter.nativeDocumentExtensions?.has('.pdf')).toBe(true);
@@ -503,14 +532,41 @@ describe('锚点 · opencode', () => {
     await adapter.dispose();
   });
 
-  it('opencode.askUserForm：form.created 出 permission.request 卡（v2 Form 机制）', async () => {
+  it('opencode.askUserForm：form.created 逐问出 permission.request 卡（题干取 description、载荷按 fields[].key）', async () => {
     const { adapter, as, events } = opencode();
+    // 真机字段形状（question 工具的 `toField`）：题干在 `description`、`title` 是
+    // header、选项 id 是 `value`、`type` 决定是否多选 —— **没有 `label` 字段**
+    //（旧夹具用 `label` 是编造的假形状，正是 `answerForm` 硬编码 `value` 键
+    // 能在锚点里全绿的根源）。
     as.onSse(
       ocSse('form.created', {
-        form: { id: 'frm_1', title: '范围', fields: [{ key: 'k', label: '是否需要命令面板？', options: [{ value: 'no', label: '暂不做' }] }] },
+        form: {
+          id: 'frm_1',
+          title: 'Questions',
+          fields: [
+            {
+              key: 'q0',
+              title: '范围',
+              description: '是否需要命令面板？',
+              type: 'string',
+              options: [{ value: 'no', label: '暂不做' }],
+              custom: true,
+            },
+          ],
+        },
       }),
     );
-    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
+    const cards = of(events, 'permission.request');
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.isQuestion).toBe(true);
+    // 逐问出卡：requestId = `${formId}#${idx}`（多问表单共用一个服务端表单 id）。
+    expect(cards[0]!.requestId).toBe('frm_1#0');
+    // 题干取 description；`title` 是 header，进正文而非标题。
+    expect(cards[0]!.title).toBe('是否需要命令面板？');
+    expect(cards[0]!.body).toContain('范围');
+    // optionId 用 value（服务端白名单），末尾补 reject 类跳过项。
+    expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['no', 'skip']);
+    expect(cards[0]!.options.at(-1)!.kind).toBe('reject_once');
     await adapter.dispose();
   });
 
@@ -922,14 +978,25 @@ function dsh(): {
   adapter: DshAdapter;
   as: { onEvent: (e: unknown) => void; sessionID: string; turnId: number };
   events: EngineEvent[];
+  /** `host.respondEvent` 的出参留痕（提问/审批应答的**协议载荷**只在这里可见）。 */
+  responded: Array<{ eventId: string; outcome: Json }>;
 } {
   const events: EngineEvent[] = [];
+  const responded: Array<{ eventId: string; outcome: Json }> = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-    { onCatalogSignal: () => () => {}, conn: () => undefined } as never,
+    {
+      onCatalogSignal: () => () => {},
+      conn: () => undefined,
+      subscribeSubagent: () => () => undefined,
+      respondEvent: async (eventId: string, outcome: Json) => {
+        responded.push({ eventId, outcome });
+        return { ok: true };
+      },
+    } as never,
     (e) => events.push(e),
   );
-  return { adapter, as: adapter as unknown as { onEvent: (e: unknown) => void; sessionID: string; turnId: number }, events };
+  return { adapter, as: adapter as unknown as { onEvent: (e: unknown) => void; sessionID: string; turnId: number }, events, responded };
 }
 
 describe('锚点 · dsh', () => {
@@ -1012,6 +1079,191 @@ describe('锚点 · dsh', () => {
     (adapter as unknown as { pendingSteer: unknown }).pendingSteer = { requestId: 'r1', messageId: 'msg-1', turnId: 1 };
     as.onEvent({ kind: 'userMessage', sessionId: 'ses1', messageId: 'm1', rpcId: 'r1' });
     expect(of(events, 'steer.confirmed').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('dsh.planStream：todo/write 归一为 plan.update（待办行条）', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    as.onEvent({
+      kind: 'todoWrite',
+      sessionId: 'ses1',
+      todos: [
+        { content: '第一步', status: 'completed' },
+        { content: '第二步', status: 'in_progress' },
+      ],
+    });
+    const ups = of(events, 'plan.update');
+    expect(ups.length).toBeGreaterThan(0);
+    expect(ups.at(-1)!.entries.map((e) => e.content)).toEqual(['第一步', '第二步']);
+    await adapter.dispose();
+  });
+});
+
+/**
+ * `askUserFreeText` 面锚点：**提问卡上的自由文本回答（note）必须原样回喂引擎**。
+ *
+ * 这一面的存在理由（2026-10-01 实测事故）：桌面 `PermissionSheet` 的提问卡底部有
+ * 一个「自定义回答」输入行，判定走原生通道还是「取消 + 排进发送队列」降级的那段
+ * 逻辑，此前是渲染层一处**硬编码引擎白名单**（kimi/claude/codex/opencode/omp），
+ * dsh 接入时漏项 → 用户在 dsh 会话敲自定义回答被降级成「已跳过」（引擎侧收到
+ * `cancelled by user`，`ask_user_question failed`），而 `DshAdapter` 其实**完整
+ * 消费** `custom` 字段。漏项无人拦得住，正因为这条语义没有建档。
+ *
+ * 与 `askUserForm` 的分工：那一面证「会出提问卡」，本面证「卡上的自由文本进得了引擎」。
+ * 逐引擎断言的是**协议载荷**（POST body / control_response / resolve 值），不是
+ * 「调用了某个方法」—— 后者对必填的 `answerPermission` 毫无区分力。
+ */
+describe('锚点 · askUserFreeText（自由文本回答回喂引擎）', () => {
+  it('kimi.askUserFreeText：note 原文以 kind:other 回喂引擎', async () => {
+    const { adapter, as, events, calls } = kimi();
+    as.api = async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (path.includes('/questions?status=pending')) {
+        return { items: [{ question_id: 'qid-1', questions: [{ id: 'q1', header: '范围', question: '选哪个？', options: [{ id: 'a', label: 'A' }] }] }] };
+      }
+      return {};
+    };
+    await (adapter as unknown as { pullQuestions: () => Promise<void> }).pullQuestions();
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await Promise.resolve();
+    const submit = calls.find((c) => c.path.includes('/questions/qid-1'));
+    expect(submit?.body).toMatchObject({ answers: { q1: { kind: 'other', text: '我的自定义回答' } } });
+    await adapter.dispose();
+  });
+
+  it('codex.askUserFreeText：note 原文注入 answers 数组', async () => {
+    const { adapter, as, events } = codex();
+    const pending = as.onServerRequest('item/tool/requestUserInput', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      itemId: 'q1',
+      questions: [{ id: 'q1', header: '范围', question: '选哪个？', options: [{ label: 'A' }] }],
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await expect(pending).resolves.toEqual({ answers: { q1: { answers: ['我的自定义回答'] } } });
+    await adapter.dispose();
+  });
+
+  it('opencode.askUserFreeText：note 原文按服务端字段 key（q0）提交 form reply', async () => {
+    const { adapter, as, calls } = opencode();
+    // 真机实证（v2.0.22）：`Form.Answer` = `Record<fields[].key, Value>`，键由服务端
+    // 定（question 工具给 `q0/q1/…`）。**必须断言提交键就是 `q0`** —— 旧锚点只断言
+    // 「发出了 POST」，于是硬编码保留键 `value`（服务端回 400 `Unknown form field`）
+    // 在锚点里全绿，这正是本次事故的漏检形态。
+    as.onSse(
+      ocSse('form.created', {
+        form: {
+          id: 'frm_1',
+          title: 'Questions',
+          fields: [
+            {
+              key: 'q0',
+              title: '范围',
+              description: '选哪个？',
+              type: 'string',
+              options: [{ value: 'a', label: 'A' }],
+              custom: true,
+            },
+          ],
+        },
+      }),
+    );
+    adapter.answerPermission('frm_1#0', undefined, '我的自定义回答');
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    const reply = calls.find((c) => c.path.includes('/form/frm_1/reply'));
+    expect(JSON.parse(reply?.body ?? '{}')).toEqual({ answer: { q0: '我的自定义回答' } });
+    // 自由文本走 reply 而非 DELETE（取消判据只认「既无 note 也无选项」）。
+    expect(calls.some((c) => c.body === undefined && c.path.includes('/form/frm_1?'))).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('omp.askUserFreeText：note 原文进 otherKey 字段', async () => {
+    const { adapter, as, events } = omp();
+    const client = (adapter as unknown as { buildClient: () => { unstable_createElicitation?: (p: Json) => Promise<unknown> } }).buildClient();
+    const pending = client.unstable_createElicitation?.({
+      mode: 'form',
+      sessionId: 'sess-1',
+      message: '请选择',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q0: { type: 'string', title: '选哪个？', oneOf: [{ const: 'A', title: 'A' }] },
+          q0__other: { type: 'string', title: 'Other (type your own)' },
+        },
+      },
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await expect(pending).resolves.toEqual({ action: 'accept', content: { q0__other: '我的自定义回答' } });
+    await adapter.dispose();
+  });
+
+  it('claude.askUserFreeText：note 原文进 answers 映射', async () => {
+    const { adapter, as, events, stdin } = claude();
+    // ⚠ 选项须 ≥2 个：`surfaceQuestionFlow` 对 options<2 的子问题**跳过**
+    //（退回普通权限卡兜底），只给一个选项会走不到提问流、锚点假红。
+    as.handleLine(
+      JSON.stringify({
+        type: 'control_request',
+        request_id: 'r1',
+        request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: '选哪个？', header: '范围', options: [{ label: 'A' }, { label: 'B' }] }] } },
+      }),
+    );
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    const res = JSON.parse(stdin.writes.at(-1)!);
+    expect(res.response.response.updatedInput.answers).toMatchObject({ '选哪个？': '我的自定义回答' });
+    await adapter.dispose();
+  });
+
+  it('dsh.askUserFreeText：note 原文以 custom 回喂引擎', async () => {
+    const { adapter, as, events, responded } = dsh();
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    as.onEvent({
+      kind: 'questionRequested',
+      sessionId: 'ses1',
+      eventId: 'e1',
+      questions: [{ id: 'q1', question: '选哪个？', options: [{ label: 'A' }] }],
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await Promise.resolve();
+    expect(responded.at(-1)).toMatchObject({
+      eventId: 'e1',
+      outcome: { kind: 'result', value: { answers: [{ id: 'q1', selected: [], custom: '我的自定义回答' }] } },
+    });
+    await adapter.dispose();
+  });
+
+  /**
+   * **note 独占答案**（跨引擎统一语义）：note 与 optionId 同时非空时，六家一律以
+   * note 为准、丢弃 optionId ——「Other: 原文」的语义就是覆盖所选。此处以 dsh 为代表
+   * 钉死（其余五家同形：kimi `noteText ? other : …` / claude `noteText ?? …` /
+   * opencode `noteText ?? …` / omp `if (noteText) … else if` / codex `noteText ? […] : …`）。
+   *
+   * 为什么值得单独一条：该语义此前**无建档无测试**（对抗评审把 opencode 的同一形态
+   * 报成「选项被静默丢弃」的疑似缺陷）。钉死它既锁定契约，也让「改判据」这件事
+   * 必须显式改测试 —— 而非悄悄漂移。
+   */
+  it('dsh.askUserFreeText：note 与 optionId 同时非空时，note 独占答案（选项被覆盖）', async () => {
+    const { adapter, as, events, responded } = dsh();
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    as.onEvent({
+      kind: 'questionRequested',
+      sessionId: 'ses1',
+      eventId: 'e2',
+      questions: [{ id: 'q1', question: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }],
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, 'A', '我的自定义回答');
+    await Promise.resolve();
+    expect(responded.at(-1)).toMatchObject({
+      eventId: 'e2',
+      outcome: { kind: 'result', value: { answers: [{ id: 'q1', selected: [], custom: '我的自定义回答' }] } },
+    });
     await adapter.dispose();
   });
 });
@@ -1120,10 +1372,26 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     void adapter.dispose();
   });
 
-  it('claude 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
-    const { adapter } = claude();
-    expect(adapter.steer).toBeUndefined();
-    void adapter.dispose();
+  it('claude.steer：带 uuid 的 user 消息写进 stream-json stdin 注入在途回合（返回 true）', async () => {
+    const { adapter, as, stdin } = claude();
+    // 前置：无在途回合 → false（调用方走 FIFO 排队降级）。
+    await expect(adapter.steer('补一句', undefined, 'q-0')).resolves.toBe(false);
+    // 前置：无 msg_lifecycle_v1 能力位（旧 CLI）→ false，不投出去白等 60s 超时。
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: [] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(false);
+    // 正例：引擎自报 msg_lifecycle_v1 + 在途回合 → 投递成功且上行带 uuid。
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    await expect(adapter.steer('补一句', undefined, 'q-2')).resolves.toBe(true);
+    const frame = stdin.writes
+      .map((w) => JSON.parse(w) as { type?: string; uuid?: string; message?: { content?: Array<{ text?: string }> } })
+      .filter((f) => f.type === 'user' && f.message?.content?.[0]?.text === '补一句');
+    expect(frame).toHaveLength(1);
+    // uuid 是确认锚点的**必要条件**（上游：无 uuid 的命令不发命运帧）——缺了它整条
+    // 确认链路静默失效（steer 永远等 60s 超时兜底），故必须钉死。
+    expect(typeof frame[0]!.uuid).toBe('string');
+    expect((frame[0]!.uuid ?? '').length).toBeGreaterThan(0);
+    await adapter.dispose();
   });
 
   it('claude 负锚点：不实现 adapter.fork（走转录复制通道）', () => {
@@ -1132,9 +1400,51 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     void adapter.dispose();
   });
 
-  it('claude 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
-    const { adapter } = claude();
-    expect(adapter.steerConfirmable).toBeUndefined();
-    void adapter.dispose();
+  it('claude.steerAck：command_lifecycle{state:started} 命中本端 uuid → steer.confirmed', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(true);
+    // 取回本端投出的 uuid（适配器自造，测试无法预知）。
+    const uuid = (adapter as unknown as { pendingSteerUuids: Map<string, string> }).pendingSteerUuids;
+    expect(uuid.size).toBe(1);
+    const issued = [...uuid.keys()][0]!;
+    // queued 不确认（只是入队）。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'queued' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    // started = 被回合消费 → 确认（messageId 必须是渲染层那条队列项 id）。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'started' }));
+    const confirms = of(events, 'steer.confirmed');
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0]!.messageId).toBe('q-1');
+    // 幂等：重复帧不再发第二次确认。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'completed' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('claude 负锚点：非本端投递的 command_lifecycle 不得冒充 steer.confirmed', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(true);
+    // 引擎自排命令（cron / 自动续跑 / task 通知）走同一通道：uuid 不在本端台账，
+    // 认了就会张冠李戴（把别人的命令当成自己这条 steer 的确认）。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: 'someone-else', state: 'started' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('claude 负锚点：steer 被 cancelled → 不确认（模型没看到，绝不冒充已送达）', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(true);
+    const issued = [...(adapter as unknown as { pendingSteerUuids: Map<string, string> }).pendingSteerUuids.keys()][0]!;
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'cancelled' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    // 台账已清（否则会永久堆积）。
+    expect((adapter as unknown as { pendingSteerUuids: Map<string, string> }).pendingSteerUuids.size).toBe(0);
+    await adapter.dispose();
   });
 });

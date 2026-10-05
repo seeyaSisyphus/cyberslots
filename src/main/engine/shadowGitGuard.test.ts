@@ -144,4 +144,69 @@ describe('ShadowGit 容量闸门', () => {
     await expect(shadow.snapshot(root)).resolves.toMatch(/^[0-9a-f]{40}$/);
     expect(shadow.refusalReason(root)).toBeNull();
   });
+
+  // ---- 2026-09-29 事故锚点：扫描超时曾被当成「真超限」而销毁整仓 ----
+  //
+  // 事故链：assessRoot 30s 超时 → 返回 reason='too-large' → refuse() 的
+  // `reason !== 'repo-too-large'` 分支 destroy() 整仓 → 527 份变更台账里
+  // 504 份 baselineHash 悬空 → diffStat 恒 `fatal: bad object` → 赛马审计
+  // 摘要恒为「（无文件改动）」→ 审计对空摘要判 FAIL、修复回环空转。
+
+  it('★ 扫描超时不得销毁影子仓库（超时 ≠ 超限）', async () => {
+    const root = mkRoot('scan-timeout-keeps-repo', { 'a.txt': '1', 'b.txt': '2' });
+    const gitdir = join(userData, 'shadow-git', ShadowGit.repoNameFor(root));
+    const warm = new ShadowGit();
+    warm.limits = { ...loose };
+    await expect(warm.snapshot(root)).resolves.toMatch(/^[0-9a-f]{40}$/);
+    expect(existsSync(gitdir)).toBe(true);
+
+    // 直接调 refuse 模拟「扫描超时」判拒（不经真实 30s 扫描）。
+    const shadow = new ShadowGit() as unknown as {
+      refuse(root: string, refusal: { reason: string; files?: number; bytes?: number }): Promise<void>;
+      refusals: Map<string, { reason: string }>;
+    };
+    await shadow.refuse(root, { reason: 'scan-timeout', files: 5, bytes: 10 });
+    // 仓库必须还在 —— 这是本锚点的全部意义（旧实现这里被 rmSync 掉）。
+    expect(existsSync(gitdir)).toBe(true);
+    // 且拒绝原因如实是 scan-timeout（不是 too-large）。
+    expect(shadow.refusals.get(root)?.reason).toBe('scan-timeout');
+  });
+
+  it('★ 真超限仍然销毁仓库（清场语义不能被上面的锚点改掉）', async () => {
+    const root = mkRoot('real-over-limit-destroys', { 'a.txt': '1', 'b.txt': '2' });
+    const gitdir = join(userData, 'shadow-git', ShadowGit.repoNameFor(root));
+    const warm = new ShadowGit();
+    warm.limits = { ...loose };
+    await expect(warm.snapshot(root)).resolves.toMatch(/^[0-9a-f]{40}$/);
+    expect(existsSync(gitdir)).toBe(true);
+
+    const strict = new ShadowGit();
+    strict.limits = { ...loose, maxFiles: 1 };
+    await expect(strict.snapshot(root)).resolves.toBeNull();
+    expect(strict.refusalReason(root)?.reason).toBe('too-large');
+    expect(existsSync(gitdir)).toBe(false);
+  });
+
+  it('★ scan-timeout 不落盘破坏且冷却后自动重试（瞬时判据不得永久停用）', async () => {
+    const root = mkRoot('scan-timeout-retries', { 'a.txt': '1' });
+    const shadow = new ShadowGit();
+    shadow.limits = { ...loose };
+    // 先建库，确保重扫时仓库可用。
+    await expect(shadow.snapshot(root)).resolves.toMatch(/^[0-9a-f]{40}$/);
+
+    const internals = shadow as unknown as {
+      refuse(root: string, refusal: { reason: string; files?: number; bytes?: number }): Promise<void>;
+      refusals: Map<string, { reason: string }>;
+      scanTimeoutAt: Map<string, number>;
+    };
+    await internals.refuse(root, { reason: 'scan-timeout', files: 1, bytes: 1 });
+    expect(shadow.refusalReason(root)?.reason).toBe('scan-timeout');
+    // 冷却期内仍然拒（不反复重扫打转）。
+    await expect(shadow.snapshot(root)).resolves.toBeNull();
+
+    // 把判拒时刻拨到冷却之前 → 下一次 ensure 应摘掉拒绝态并重扫成功。
+    internals.scanTimeoutAt.set(root, Date.now() - 10 * 60_000);
+    await expect(shadow.snapshot(root)).resolves.toMatch(/^[0-9a-f]{40}$/);
+    expect(shadow.refusalReason(root)).toBeNull();
+  });
 });

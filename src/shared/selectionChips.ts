@@ -10,7 +10,7 @@
  * 严禁在任一端再抄一份判定/标签/标记逻辑（跨端共享纯逻辑单实现契约）。
  */
 
-import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelection } from './types';
+import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from './types';
 import type { WebRecordingStep } from './webBrowser';
 
 /** 单个选区注入内容的字符上限（Claude Code maxSelectionLength 同款）。 */
@@ -29,6 +29,11 @@ export function isAnnotationSelection(sel: ChatSelection): sel is AnnotationSele
   return 'kind' in sel && sel.kind === 'annotation';
 }
 
+/** 赛马环节产物引用判别：kind === 'race_artifact'。 */
+export function isRaceArtifactSelection(sel: ChatSelection): sel is RaceArtifactSelection {
+  return 'kind' in sel && sel.kind === 'race_artifact';
+}
+
 /** 卡片上的行号标签：单行 `#L460`，跨行 `#L460-467`。 */
 export function selectionRangeLabel(sel: Pick<CodeSelection, 'startLine' | 'endLine'>): string {
   return sel.endLine > sel.startLine ? `#L${sel.startLine}-${sel.endLine}` : `#L${sel.startLine}`;
@@ -38,9 +43,13 @@ export function selectionRangeLabel(sel: Pick<CodeSelection, 'startLine' | 'endL
 export function selectionLineCount(sel: ChatSelection): number {
   if (isTerminalSelection(sel)) {
     const lines = sel.text.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
-    return lines.length || 1;
+    return lines.length;
   }
   if (isAnnotationSelection(sel)) return 1;
+  if (isRaceArtifactSelection(sel)) {
+    const lines = sel.text.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
+    return lines.length;
+  }
   return sel.endLine - sel.startLine + 1;
 }
 
@@ -50,7 +59,7 @@ export type SelectionChipLabelT = (key: 'selLineCount' | 'annChipLabel', params:
 /** 选区胶囊的结构化视图（气泡渲染与服务端投影共用形状）。 */
 export interface SelectionChipRef {
   id: string;
-  kind: 'code' | 'terminal' | 'annotation';
+  kind: 'code' | 'terminal' | 'annotation' | 'race_artifact';
   /** 序列化进正文的完整标记字面量（切分锚点；与桌面 ChipInput 逐字节一致）。 */
   marker: string;
   /** 胶囊主标签（文件名 / 终端名 / 批注文案）。 */
@@ -76,6 +85,11 @@ export function selectionChipMarker(sel: ChatSelection, t: SelectionChipLabelT):
   if (isTerminalSelection(sel)) {
     const rangeLabel = ` ${t('selLineCount', { n: selectionLineCount(sel) })}`;
     return { id: sel.id, kind: 'terminal', marker: `${sel.fileName}${rangeLabel}(${sel.cwd})`, name: sel.fileName, rangeLabel, path: sel.cwd };
+  }
+  if (isRaceArtifactSelection(sel)) {
+    const rangeLabel = sel.roleLabel ? ` (${sel.roleLabel})` : '';
+    const refPath = `race:${sel.raceId}:${sel.artifactKind}`;
+    return { id: sel.id, kind: 'race_artifact', marker: `${sel.title}${rangeLabel}(${refPath})`, name: sel.title, rangeLabel, path: refPath };
   }
   const rangeLabel = selectionRangeLabel(sel);
   return { id: sel.id, kind: 'code', marker: `${sel.fileName}${rangeLabel}(${sel.path})`, name: sel.fileName, rangeLabel, path: sel.path };
@@ -222,4 +236,111 @@ export function serializeAnnotationSelection(sel: AnnotationSelection): string {
   }
   lines.push('</browser-annotation>');
   return lines.join('\n');
+}
+
+/** 超长快照截到最后一个不超上限的完整行（文件/终端选区共用）。 */
+function truncateSelection(text: string, totalLines: number, readHint: string): { code: string; note: string } {
+  if (text.length <= MAX_SELECTION_CHARS) return { code: text, note: '' };
+  const cut = text.slice(0, MAX_SELECTION_CHARS);
+  const lastNl = cut.lastIndexOf('\n');
+  const code = cut.slice(0, lastNl > 0 ? lastNl : MAX_SELECTION_CHARS);
+  const shown = code.split('\n').length;
+  return { code, note: `\n… (已截断：仅显示前 ${shown} / ${totalLines} 行；${readHint})` };
+}
+
+/** 终端选区序列化：cwd 给出处，快照按纯文本 code block 注入。 */
+function serializeTerminalSelection(sel: TerminalSelection): string {
+  const totalLines = selectionLineCount(sel);
+  const { code, note } = truncateSelection(
+    sel.text.replace(/\r\n/g, '\n').replace(/\s+$/, ''),
+    totalLines,
+    '如需完整输出，请在终端重新执行命令',
+  );
+  return `<terminal cwd="${sel.cwd}">\n\`\`\`text\n${code}\n\`\`\`${note}\n</terminal>`;
+}
+
+/** 赛马环节产物序列化：快照按 markdown code block 注入。 */
+function serializeRaceArtifactSelection(sel: RaceArtifactSelection): string {
+  const totalLines = selectionLineCount(sel);
+  const { code, note } = truncateSelection(
+    sel.text.replace(/\r\n/g, '\n').replace(/\s+$/, ''),
+    totalLines,
+    '如需完整内容可查阅赛马回放',
+  );
+  return `<race-artifact raceId="${sel.raceId}" kind="${sel.artifactKind}" title="${sel.title}">\n\`\`\`markdown\n${code}\n\`\`\`${note}\n</race-artifact>`;
+}
+
+/** 格式化赛马产物引用片段（供移动端等直接拼接至草稿）。 */
+export function formatRaceArtifactSnippet(title: string, text: string): string {
+  return `> 🏇 **${title}**\n\n\`\`\`markdown\n${text.trim()}\n\`\`\`\n`;
+}
+
+/** 选区引用块的字面量形态（剥离判据的**单一真源**：与下方序列化逐字节同构）。 */
+const ENVELOPE_INTRO_CODE =
+  '用户引用了以下代码选区（来自文件预览，内容为添加时的快照；如需选区外的更多上下文，可用 read 工具按 path 与行号读取该文件）：\n\n';
+const ENVELOPE_INTRO_TERMINAL =
+  '用户引用了以下内容（来自文件预览或内嵌终端，为添加时的快照；如需选区外的更多上下文，可用 read 工具读取文件，或直接在终端重新执行命令获取完整输出）：\n\n';
+const ENVELOPE_INTRO_ANNOTATION = '用户附加了浏览器页面批注（含截图附件与定位信息）：\n\n';
+const ENVELOPE_INTRO_RACE_ARTIFACT = '用户引用了以下赛马环节产物快照（来自赛马任务）：\n\n';
+/** 混合来源（代码/终端/批注/赛马产物同发）时的通用导语。 */
+const ENVELOPE_INTRO_MIXED =
+  '用户引用了以下来自多个来源的内容（代码选区/终端快照/页面批注/赛马环节产物，均为添加时的快照；如需更多上下文，可用 read 工具按 path 与行号读取文件）：\n\n';
+/**
+ * 把选区引用序列化为 prompt 前置块（上下文在前、提问在后）。
+ *
+ * **单一真源**：桌面渲染层（发送前拼装）、手机端与主进程（跨引擎交接/历史重播的
+ * 种子重建、气泡正文的引擎信封剥离）共用同一实现 —— 信封字面量一旦分叉，
+ * 剥离判据就会静默失配（用户气泡里冒出一整段 `用户引用了…` 的机器文本）。
+ */
+export function serializeSelections(sels?: ChatSelection[]): string {
+  if (!sels?.length) return '';
+  const blocks = sels.map((s) => {
+    if (isTerminalSelection(s)) return serializeTerminalSelection(s);
+    if (isAnnotationSelection(s)) return serializeAnnotationSelection(s);
+    if (isRaceArtifactSelection(s)) return serializeRaceArtifactSelection(s);
+    const lang = s.ext || 'text';
+    const totalLines = s.endLine - s.startLine + 1;
+    const { code, note } = truncateSelection(
+      s.text.replace(/\r\n/g, '\n').replace(/\s+$/, ''),
+      totalLines,
+      '剩余内容请用 read 工具按路径+行号读取',
+    );
+    return `<selection path="${s.path}" lines="${s.startLine}-${s.endLine}">\n\`\`\`${lang}\n${code}\n\`\`\`${note}\n</selection>`;
+  });
+  // 单一类别用对应导语；混合来源用通用混合导语（剥离靠本函数逐字节重算，
+  // 导语选择只依赖 selections 本身，保持确定性）。
+  const hasCode = sels.some(isCodeSelection);
+  const hasRace = sels.some(isRaceArtifactSelection);
+  const hasTerminal = sels.some(isTerminalSelection);
+  const hasAnnotation = sels.some(isAnnotationSelection);
+  const intro = [hasCode, hasRace, hasTerminal, hasAnnotation].filter(Boolean).length > 1
+    ? ENVELOPE_INTRO_MIXED
+    : hasRace
+      ? ENVELOPE_INTRO_RACE_ARTIFACT
+      : hasTerminal
+        ? ENVELOPE_INTRO_TERMINAL
+        : hasAnnotation
+          ? ENVELOPE_INTRO_ANNOTATION
+          : ENVELOPE_INTRO_CODE;
+  return `${intro}${blocks.join('\n\n')}\n\n`;
+}
+
+/**
+ * 剥离 prompt 前置的选区信封（`serializeSelections` 的逆运算）。
+ *
+ * 用途：**历史数据的加载期收敛** —— 迁移前落盘的用户消息正文里混着引擎信封
+ * （发送时信封与正文同字段持久化），气泡因此把整段 `用户引用了以下代码选区…`
+ * 渲染成用户自己说的话。消息库是权威真源、渲染层不做视图层改判（契约 210），
+ * 故只能在加载期就地收敛。
+ *
+ * 判据**无启发式**：只在正文**开头**命中信封开头，且剥到与已登记选区快照
+ * 重新序列化后**逐字节相等**的长度为止（信封由发送方一字不差地拼在最前）。
+ * 命中不了就原样返回 —— 宁可多留一段历史文本，绝不误删用户真话。
+ * 幂等：剥完再跑一次开头已不是信封。
+ */
+export function stripSelectionEnvelope(text: string, selections?: ChatSelection[]): string {
+  if (!selections?.length) return text;
+  const envelope = serializeSelections(selections);
+  if (!envelope || !text.startsWith(envelope)) return text;
+  return text.slice(envelope.length);
 }

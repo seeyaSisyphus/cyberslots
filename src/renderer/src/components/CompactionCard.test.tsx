@@ -96,6 +96,36 @@ describe('CompactionCard (桌面端)', () => {
     expect(container.querySelector('.whitespace-pre-wrap')).toBeNull();
   });
 
+  // ── 失败 / 未压缩（2026-09-30 事故：上游 400 超窗时压缩回合报错）────────────
+  it('★ 压缩失败态：出「上下文压缩失败」而**不得**落到「已压缩上下文」（失败是红，不是完成）', () => {
+    act(() => {
+      root.render(<CompactionCard title="上下文压缩失败" status="failed" />);
+    });
+    expect(container.textContent).toContain('上下文压缩失败');
+    expect(container.textContent).not.toContain('已压缩上下文');
+    expect(container.querySelector('.text-err')).not.toBeNull();
+  });
+
+  it('回合正常结束却无压缩结果：出「未发生压缩」（灰，非完成态）', () => {
+    act(() => {
+      root.render(<CompactionCard title="未发生压缩" status="canceled" />);
+    });
+    expect(container.textContent).toContain('未发生压缩');
+    expect(container.textContent).not.toContain('已压缩上下文');
+  });
+
+  it('★ 终态卡标题仍是进行态文案（重启/中断留下的那张）：仍按终态渲染，不得再转圈', () => {
+    // 加载期收敛把 in_progress 改成 canceled 但**不改标题**，而 parseCompaction
+    // 对「正在压缩上下文…」判进行态 —— 终态分支必须排在 in_progress 判定之前，
+    // 否则事故那张卡在用户手机上永远转圈（审核实证的死角）。
+    act(() => {
+      root.render(<CompactionCard title="正在压缩上下文…" status="canceled" />);
+    });
+    expect(container.textContent).toContain('未发生压缩');
+    expect(container.querySelector('.activity-text')).toBeNull();
+    expect(container.textContent).not.toContain('正在压缩上下文');
+  });
+
   it('★ 桌面端进行态与完成态统一声明 w-full 与 rounded-2xl（满宽整行对齐，彻底消除孤儿窄卡与尺寸跳变）', () => {
     // 1. 进行态：声明 w-full、rounded-2xl、px-3.5，严禁被 max-w-xl 约束或未声明满宽退化为小气泡
     act(() => {

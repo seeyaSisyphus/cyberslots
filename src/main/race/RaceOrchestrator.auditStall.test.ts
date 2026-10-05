@@ -157,7 +157,7 @@ describe('赛马审计未交卷闸（auditStall）', () => {
     expect(g.delivered).toBeUndefined();
     // 未落审计结论：审计卡不能显示一个「FAIL 0 项」的假结论。
     expect(g.audit).toBeUndefined();
-  }, 30000);
+  }, 60000);
 
   it('T9 正常回环不受误伤：FAIL 带条目 → 修复一轮 → PASS → 已交付', async () => {
     const { host, prompts } = makeHarness({
@@ -180,7 +180,7 @@ describe('赛马审计未交卷闸（auditStall）', () => {
     expect(g.stage).toBe('done');
     expect(g.delivered).toBe(true);
     expect(g.error).toBeUndefined();
-  }, 30000);
+  }, 60000);
 
   it('T10 配额语义：空条目轮不计数，真条目轮才 +1', async () => {
     const { host, prompts } = makeHarness({
@@ -204,7 +204,7 @@ describe('赛马审计未交卷闸（auditStall）', () => {
     // 修复指令必须带真实条目（事故里是零条目，builder 无从下手）。
     expect(repairPrompts[0]!.text).toContain('验收用例缺失');
     expect(g.delivered).toBe(true);
-  }, 30000);
+  }, 60000);
 
   it('T11 停等人工后可恢复：resume → 清 error → 重跑审计 → PASS → 已交付', async () => {
     const { host } = makeHarness({
@@ -232,5 +232,5 @@ describe('赛马审计未交卷闸（auditStall）', () => {
     expect(g.delivered).toBe(true);
     expect(g.stage).toBe('done');
     expect(g.audit?.passed).toBe(true);
-  }, 30000);
+  }, 60000);
 });

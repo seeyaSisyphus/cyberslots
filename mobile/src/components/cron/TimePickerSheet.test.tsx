@@ -1,14 +1,22 @@
 /**
  * @vitest-environment jsdom
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { TimePickerSheet } from './TimePickerSheet';
 import { useI18nStore } from '../../i18n';
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 describe('TimePickerSheet 移动端时间选择抽屉', () => {
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    document.body.innerHTML = '';
+  });
+
   it('正确渲染初始时间，支持选择时分并点击确认返回格式化时间', async () => {
     useI18nStore.setState({ locale: 'zh' });
     const onConfirm = vi.fn();
@@ -17,6 +25,7 @@ describe('TimePickerSheet 移动端时间选择抽屉', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(

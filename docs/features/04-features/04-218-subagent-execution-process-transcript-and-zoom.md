@@ -229,6 +229,8 @@
    - `SubagentTranscript.tsx` 的 `buildMobileTranscriptItems` 将 `taskPrompt` 作为首条 `user` 消息（`id: 'st-prompt'`）前置注入，任务终态折叠为 `Worked for Xs` 时，顶层任务书依然完整保真置顶展示；
 3. **移动端只读消息流通用视口 `StreamPane` 抽取**：
    - 抽取 `mobile/src/components/StreamPane.tsx`，与赛马泳道（`RaceLaneSheet.tsx`）全面共享流式贴底跟随、上划解锁（距底 > 48px）与 `BackToBottom` 悬浮回底能力，净减 200+ 行重复代码。
+4. **桌面端同构补齐（2026-09-28 实施，详见 §13）**：
+   - 桌面端转录首版只做到「任务书不被终态折叠吞噬」（`before` 插槽 + `SubagentSection` 标签段），形态未跟上契约 189 的字面要求；2026-09-28 已补齐为与移动端同构的**首条 `user` 提问气泡**（`SUBAGENT_PROMPT_ID` 下沉 shared 作双端唯一真源、`UserBubble` 导出 + `readOnly` 档、恒定置顶不占尾部窗口、`useStickToBottom` 初始置顶档），本节下述「移动端」描述同时适用于桌面端。
 
 ## 8. 任务卡分隔线去重与卡内三轴对齐收口（2026-09-26）
 
@@ -276,7 +278,7 @@
 
 ### 9.5 摘要等价去重与卡内收口
 
-- `isSummaryRedundantByTranscript(summary, entries)`（双端唯一真源）：**末条可渲染**正文包含摘要即抑制卡尾摘要段（消除「同一份文本在卡内渲染两遍」—— kimi 卡上下各一个「展开长正文」）。三条口径：① 只认**末条**（它恒默认可见；中间陈述那条会被折进 `Worked for`，拿它判会把屏幕上看不到的文本当依据）；② 末条若属 `buildStream` 会丢弃的类型（空 / 纯围栏 / 引擎记账文本）则不抑制（否则该文本从屏幕上消失）；③ 短摘要（< `SUMMARY_SHORT_CHARS = 40`）走**精确相等**而非包含（否则「完成」会被「任务完成。其余见上文。」误吞 —— 真机实测 26 条短摘要 0 条冗余）。
+- `isSummaryRedundantByTranscript(summary, entries)`（双端唯一真源）：**末条可渲染**正文包含摘要即抑制卡尾摘要段（消除「同一份文本在卡内渲染两遍」—— kimi 卡上下各一个「展开长正文」）。三条口径：① 只认**末条**（它恒默认可见；中间陈述那条会被折进 `Worked for`，拿它判会把屏幕上看不到的文本当依据）；② 末条若属 `buildStream` 会丢弃的类型（空 / 纯围栏 / 引擎记账文本）则不抑制（否则该文本从屏幕上消失）；③ 短摘要（< `SUMMARY_SHORT_CHARS = 40`）走**精确相等，或逐段（`\n\n`）相等**而非包含（否则「完成」会被「任务完成。其余见上文。」误吞 —— 真机实测 26 条短摘要 0 条冗余）。逐段相等服务「一卡多回合」形态：dsh 的逐回合转录条目在适配器侧以空行分段拼进同一气泡（见 `04-291`），末回合产出与结算摘要同文时不得在「结果」区再渲染一遍。
 - **派发回执卡不回退本判据**（桌面 `MessageItem` 的 `!c?.receipt`、卡内 `receipt !== true`）：回执文案是派发 ack、不是结论，被抑制会让用户看不到「已派发」。
 - 卡内用量行双端一致：新增 `SubagentStats`（桌面 `SubagentTranscript.tsx` 导出、手机 `TurnParts.tsx` 镜像件）+ `subagentUsage` 标签。桌面此前**有转录时根本不渲染本块** —— 那是引入转录流时把整个旧面板（stats/events/tail/summary）原样降级成 `transcript === 0` 回退分支的连带结果，并非有意设计（契约 29 明确「展开首位呈现性能指标」）。
 - 过程区**只保留一条入口分隔线**：stats 与转录同属「过程区」，区内不画线（旧实现 stats 与转录各画一条，与结果摘要顶边叠成三根连排横线）。
@@ -372,3 +374,101 @@
 
 - `src/shared/subagentPresets.test.ts`（`subagentRoleBadge` 命中 / 未命中 / 空值 / 标题已带类别去重）；各适配器任务书测试文件各加类别捕获断言；`settingsProjection.test.ts` 加 `agentType` 投影透传与缺省；`TurnParts.taskCard.test.tsx` 加卡头徽标渲染与无 `agentType` 不渲染；`src/shared/subagentTranscript.test.ts` 加任务书容量绝对断言。
 - 双端 i18n 四处字典对称由 `test/i18nParity.test.ts` 守卫；`npm run typecheck`（node + web + hooks-guard + check-reuse）与移动端 `tsc` 零错误。
+
+---
+
+## 12. 子代理卡过程流正文左侧对齐与呼吸留白优化（2026-10-01，契约 305）
+
+用户附子代理执行卡实拍截图提出排版问题：「正文里文字左侧边缘都是和工具调用左侧对齐的。 subagent卡里， 正文左侧比工具调用更左些呢？就以现在工具调用左侧为基准， 调整正文左侧边缘， 现在也离边缘太近正好留点呼吸空间」。
+
+### 12.1 根因剖析（功能设计遗漏与排版几何对齐收口）
+
+1. **网格基准线分裂**：
+   - 在 `SubagentTranscriptBody` 中，工具组摘要行（`it.type === 'tools'`，如 `Ran 3 commands`）、独立工具行（`ToolLine`）、思考行（`ThinkingBlock`）均带有 14px 定宽居中插槽 `<RowIconSlot>` 与 8px 间距（`gap-2`），其文本起始列恒定位于 **$22\text{px}$** 纵轴；
+   - 任务书与结果摘要分段块（`SubagentSection bare`）通过 `ml-[6px] border-l-2 border-accent/40 pl-3.5`（$6 + 2 + 14 = 22\text{px}$）排版，文本同样起始于 **$22\text{px}$**；
+   - 手风琴展开内部（`ToolGroup` / `ThinkingBlock`）同样挂载 `ml-[6px] border-l-2 pl-3.5`，内容亦从 **$22\text{px}$** 起始；
+   - 唯独过程流直接回复正文（`MarkdownBody` / `LongBodyText`）此前直接以 `<div className="md-body max-w-none text-[13px]">` 渲染，无左内边距（起始于 $0\text{px}$），导致正文比卡内所有其他文本列向左突出了整整 $22\text{px}$。
+2. **边缘逼仄感**：
+   - `SubagentTranscript` 容器自带 `px-3`（$12\text{px}$）内边距，起始于 $0\text{px}$ 的正文距卡片左外边框仅有 $12\text{px}$，在深色卡片衬底上显得极其拥挤逼仄，阅读时产生明显的左、右视觉锯齿来回跳动。
+
+### 12.2 解决方案（`src/renderer/src/components/SubagentTranscript.tsx`）
+
+在 `MarkdownBody` 容器上添加 `pl-[22px]`：
+```tsx
+function MarkdownBody({ text }: { text: string }): JSX.Element {
+  return (
+    <div className="md-body max-w-none text-[13px] pl-[22px]">
+      <MdFenceScope text={repairStrayFence(text)}>
+        <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ pre: MdPre }}>
+          {repairStrayFence(text)}
+        </ReactMarkdown>
+      </MdFenceScope>
+    </div>
+  );
+}
+```
+- **纵向贯通对齐**：普通回复正文首字与工具调用文本（`Ran N commands` / `ToolName`）、思考行文本（`Thought`）及分段块文本左边缘在 $22\text{px}$ 绝对对齐；
+- **舒适呼吸空间**：左侧与工具图标槽形成 $22\text{px}$ 视觉留白，叠加外层容器内边距后距卡片左边框达到 $34\text{px}$，彻底根除贴边压迫感；
+- **全屏模态同构**：全屏模态窗口（`SubagentTranscriptModal`）同样复用 `SubagentTranscriptBody`，过程流长正文与折叠展开均继承同一纵向对齐基准。
+
+### 12.3 研发与设计规范沉淀
+
+在根目录 `AGENTS.md` 沉淀第 305 条强制契约：
+- **桌面端子代理卡过程流正文左侧对齐与留白呼吸契约（强制）**：子代理卡过程流（`SubagentTranscriptBody`）中，工具行（`RowIconSlot` 14px + `gap-2` 8px = 22px）、思考行（`ThinkingBlock`）、分段块（`SubagentSection bare` 22px）与长正文折叠按钮的文本起始列均恒定在 22px 纵轴；过程流直接回复正文（`MarkdownBody` / `LongBodyText`）必须显式挂载 `pl-[22px]`，使正文首字与工具调用文本起始列绝对贯通对齐，左侧留出与工具图标槽同宽的视觉留白（加上外层 `px-3` 共形成 34px 呼吸缓冲带），严禁正文在 0px 裸露排版导致向左突出及紧贴卡片左边框产生逼仄感。
+
+### 12.4 验证
+
+1. **单测覆盖与能红自检（契约 203）**：
+   - 新增 `src/renderer/src/components/SubagentTranscript.layout.test.tsx`，覆盖短文本与长文本折叠展开后 `pl-[22px]` 挂载与文本列对齐断言（2/2 PASS）；
+   - 变异自检：故意移除 `pl-[22px]` 跑测，2 项断言全部准确变红报错，还原后全绿；
+   - 关联套件 `SubagentTranscript.*` 3 文件 22 项测试全绿。
+2. **工程门禁与类型检查**：
+   - `npm run scope:check` 通过；
+   - `npm run typecheck`（Node + Web + Mobile + 四道静态 AST 规则）零错误全通过。
+## 13. 桌面端任务书提问气泡化 —— 与移动端同构 · 只读用户气泡壳 · 首屏置顶（2026-09-28 实施 / 2026-10-02 收口文档，契约 189 收口）
+
+用户附桌面端子代理卡展开截图连问：**「为何手机端 subagent 是对话形式渲染，桌面端任务的样式不是用户提问气泡呢，是否应该把桌面 subagent 提问也做成用户提问气泡，两端统一？」「各个位置公用组件吗？」** **判据：功能设计遗漏（契约 189 欠账）** —— 契约从写下那天起就要求「双端子代理转录必须将 `taskPrompt` 作为首条 `user` 角色消息（`id: 'st-prompt'`）前置注入」，但只有移动端落到了字面（`buildMobileTranscriptItems` 注入 `kind: 'user'` → `StreamPane` → `MessageBubble` 天然出气泡）；桌面端转录的渲染分派器 `TranscriptItem` **没有 user 分支**（只认 thinking / tool_call / text），`UserBubble` 又是模块私有且强绑父会话状态（undo 快照 / busy 态 / 赛马角色判定），实现时改用 `before` 插槽 + `SubagentSection` 标签段等价承载 —— 任务书确实没被终态折叠吞噬，**但形态没跟上契约**：同一份数据两端观感割裂，桌面端任务书与结果摘要共用同一分段样式，「结论 ≠ 过程」的视觉分层弱。
+
+### 13.1 共享层底座（`src/shared/subagentTranscript.ts`）
+
+- `SUBAGENT_PROMPT_ID = 'st-prompt'` 下沉为**双端唯一真源**（移动端删除本地字面量改 import；值不变，既有 DOM 断言零影响）；
+- `TranscriptMessage.kind` 增加 `'user'`（任务书气泡注入形态）；同时**收窄 `buildTranscriptMessages` 返回类型为 `TranscriptEntryMessage`**（`kind: 'text' | 'thinking' | 'tool_call' | 'turn_end'`）—— 该函数本体永不产出 user，若放任宽类型，移动端 `toRemote` 的 else 分支会把 user 静默构造成工具卡（类型层埋雷）；
+- 任务书注入点放在端内渲染层（`buildTranscriptItems(entries, closed, taskPrompt?)`），**不改** `buildTranscriptMessages` 本体 —— 注入的 user 消息必须参与 `buildStream` / `foldFinishedTurns` 才能获得 `@shared/turnFold` 的「user 恒 pinned」语义。
+
+### 13.2 只读提问气泡壳（`src/renderer/src/components/MessageItem.tsx`）
+
+- `UserBubble` 由模块私有改为 **export + `readOnly?: boolean` 档**（不抽第二份壳，符合「能共享就不手写第二遍」）；
+- **hooks 全部无条件调用**（`useChatStore` / `useRaceStore` / `useCopyFeedback` 等一个不跳），readOnly 只改行为分支 —— 条件 hook 会触发 React #310，`hooks-guard.mjs` 强制拦截；
+- readOnly 语义：回退入口整体隐藏且**绝不调用 `sessionUndoPreview`**（合成 id `st-prompt` 不在会话消息库中，误调会踩空）；复制走纯文本单表示（合成消息无附件/选区，不必构建富文本）；
+- 可点性判据收口在导出纯函数 `canUndoMessage(opts)`（**单一真源**，`readOnly` 为第一顺位拒绝理由；`openUndo` 直接消费同一次求值结果，杜绝「判定与守卫各写一遍」的分叉）。
+
+### 13.3 桌面端转录接线（`src/renderer/src/components/SubagentTranscript.tsx`）
+
+- `buildTranscriptItems` 先注入 `st-prompt` user 消息**再判空**（`entries` 为空但有任务书时也要出气泡）；
+- `TranscriptItem` 新增 user 分支 → `<UserBubble readOnly sessionId={sessionId} />`（显式构造 `UnifiedMessage` 形状，**禁止 `as any`**）；
+- **恒定置顶、不占尾部窗口**：Body 把 `st-prompt` 从渲染项首项摘出（`promptHead` / `rest`），`TailWindowed` 只吃 `rest` —— 流式追加时「显示更早的 N 条」锚点不被任务书顶偏，任务书绝不被窗口推出视野；截断提示（`subagentPromptTruncated`）挂在气泡上方；
+- **首屏置顶**：有任务书时 `useStickToBottom(..., { initialPosition: 'top' })`（与移动端 `StreamPane` 同语义：复位到顶部且不进入贴底跟随，直到用户自己滚回底缘复挂）—— 打开卡先读派发内容，而非先看到执行尾部。
+
+### 13.4 置顶档底座（`src/renderer/src/hooks/useStickToBottom.ts`）
+
+新增 `StickToBottomOptions.initialPosition?: 'top' | 'bottom'`（默认 `'bottom'`，其余 6 个调用方零变化）：`'top'` 档在 resetKey 复位分支置 `stickToBottom=false` 并跳过 `writeBottom(force)`，**500ms switchGuard 到期同样不写底**，且 items 变化不自动跟随；刻意**不置 `interrupted`** —— 用户滚回真实底缘即按既有复挂门禁恢复跟随（与移动端同款语义）。
+
+### 13.5 卡壳接线与顺带修复（`MessageItem.tsx` 的 `TaskCard`）
+
+- `hasDetail` 纳入 `c?.taskPrompt`；过程区 / ⤢ 放大钮 / 全屏模态的条件放宽为「**有转录 或 有任务书**」；`taskPromptTruncated` 补齐内联 prop 链；
+- **顺带修掉现状缺陷**：此前「有 taskPrompt、summary 与 taskPrompt 同文、transcript 为空」的卡会被 `briefInBubble` 与 `summary && !briefOnly` 双重抑制、且不进转录分支 —— 任务书一个字都不显示；条件放宽后该形态可展开并正常出气泡。stats 双渲染已核（新旧分支互斥，无重复用量）。
+
+### 13.6 两处有意为之的语义变化（审核裁决，代码已留痕）
+
+1. **任务书从 markdown 段变纯文本提问气泡** —— 与移动端一致；行内代码 / 文件胶囊（`.file-chip`）不再产生（移动端任务书气泡本就没有）；
+2. **超长任务书从「>4000 字默认不挂 DOM」变「CSS 限高 + 全文在 DOM」** —— 与移动端主气泡同口径（数据层本就不截断，收缩只落在看得见的地方）；若将来要收紧需双端同步决策。
+
+### 13.7 验证
+
+1. **新增锚点 8 条**：`SubagentTranscript.window.test.tsx` 5 条（终态 closed 后气泡仍在且先于 `Worked` 折叠行 · 2000 条 + 任务书时气泡恒定置顶且窗口仍 120 · readOnly 无回退钮只留复制 · 截断小字提示在气泡上方 · entries 为空 + 任务书仍成件）；`useStickToBottom.test.tsx` 3 条（bottom 档对照可失败 · top 档复位到顶部且 500ms guard 不写底 · items 变化不跟随、滚回底缘后恢复跟随）；
+2. **既有断言改挂结果摘要段**：分隔线计数 / 左缘强调条（`ml-[6px]` + `pl-3.5`）改为针对结果摘要段断言，并新增「任务书气泡与包裹层无 `border-t`」防叠线检查；Modal 用例改「`st-prompt` 气泡 + 摘要 `.file-chip`」口径；
+3. **全量回归**：`typecheck:node` / `typecheck:web`（含 hooks-guard / check-reuse / ui-guard）/ `typecheck:mobile` 全绿；`npx vitest run` **617 文件 / 6031 用例通过**（另 1 文件 / 2 用例为既有 skip）。
+
+> **后续演进（以最新代码为准）**：本项落地于 2026-09-28；此后渲染层渲染壳收敛（`cae0f437` 唯一渲染壳）与 `canUndoMessage` 判据抽取（`22bd3d0d`）先后更新了同一批文件 —— 本节 readOnly 语义与「判据单一真源」描述均按**最新代码**书写；窗口 / 置顶 / 气泡形态未变。
+
+> [← 返回功能索引](../index.md)

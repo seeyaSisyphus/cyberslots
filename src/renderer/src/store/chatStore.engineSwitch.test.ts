@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {type EngineSwitchPlan, type SessionMeta } from '@shared/types';
 
 import { useChatStore } from './chatStore';
+import { useToastStore } from './toastStore';
 
 const SID = 's-switch';
 const TARGET = 'codex';
@@ -134,7 +135,7 @@ describe('beginEngineSwitch — 预检编排', () => {
     expect(useChatStore.getState().engineSwitch).toBeNull();
   });
 
-  it('预检 IPC 抛错：不挡路，公告后仍按全量切', async () => {
+  it('预检 IPC 抛错：不挡路，Toast 提示后仍按全量切（不落消息流）', async () => {
     bridge.sessionEngineSwitchPlan = vi.fn(async () => {
       throw new Error("Error invoking remote method 'session:engine-switch-plan': Error: 引擎未就绪");
     });
@@ -143,9 +144,11 @@ describe('beginEngineSwitch — 预检编排', () => {
 
     expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
     expect(useChatStore.getState().engineSwitchOver).toBeNull();
-    const announced = String(bridge.sessionAppendNote.mock.calls[0]?.[1] ?? '');
-    expect(announced).toContain('预检失败');
-    expect(announced).toContain('引擎未就绪');
+    // 瞬态操作反馈（契约 306）：走 Toast，绝不 sessionAppendNote 持久化。
+    expect(bridge.sessionAppendNote).not.toHaveBeenCalled();
+    const toast = useToastStore.getState().active;
+    expect(toast?.message).toContain('预检失败');
+    expect(toast?.message).toContain('引擎未就绪');
   });
 
   it('在途单飞：engineSwitch 已置位时预检也不发起', async () => {

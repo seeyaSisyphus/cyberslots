@@ -25,6 +25,7 @@ import type { EngineEvent, GoalControlAction, GoalInfo, PermissionMode, ToolCall
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
+import { syntheticCardId } from '../toolCard';
 import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
 import { queryActiveAgyQuota } from './agyAccounts';
@@ -497,7 +498,9 @@ export class AntigravityAdapter implements EngineAdapter {
         this.emit({
           type: 'tool.upsert',
           turnId,
-          toolCallId: `${turnId}:${String(step.step_index ?? this.turnId)}`,
+          // 合成 id 必须跨适配器代唯一：`<turnId>:<stepIndex>` 在代重建（局部 turnId 重计）
+          // 后会与历史卡逐字撞号，而 messageFold 只按 toolCallId 认卡（2026-10-02 压缩卡事故同族）。
+          toolCallId: syntheticCardId(`agy-${String(step.step_index ?? this.turnId)}`),
           title: subject ?? name,
           toolKind: kind,
           toolName: name,

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal, X } from 'lucide-react';
+import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, ChevronDown, SendHorizonal, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -16,13 +16,24 @@ export function ApprovalCard({
   card,
   onDone,
   onClose,
+  onSnooze,
   showSession = true,
   dock = false,
   onOpenFile,
 }: {
   card: PendingApproval;
   onDone: () => void;
+  /**
+   * **取消该提问**（与桌面提问卡右上角 ✕「关闭（取消该提问）」同义）：真发应答，
+   * 引擎收到「用户取消」。仅提问卡有取消入口 —— 审批卡不设（桌面同规：审批必须
+   * 明确「允许/拒绝」，不替用户做沉默的拒绝决定），故传了也不渲染。
+   */
   onClose?: () => void;
+  /**
+   * **收起**（与桌面 ▼「稍后决定」同义）：不答复引擎、引擎保持等待，
+   * 从流内 Waiting 行重开。**两种卡都有**。
+   */
+  onSnooze?: () => void;
   showSession?: boolean;
   dock?: boolean;
   /** 计划正文里的本地文件链接出口（打开会话文件预览）；未传则链接不外跳、不动作。 */
@@ -129,11 +140,25 @@ export function ApprovalCard({
                 <span>{isCopied() ? t('copied') : t('planCopy')}</span>
               </button>
             )}
-            {onClose && (
+            {onSnooze && (
               <button
                 type="button"
+                disabled={busy}
+                onClick={onSnooze}
+                aria-label={t('decideLaterHint')}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-90"
+              >
+                <ChevronDown size={15} />
+              </button>
+            )}
+            {/* ✕ 取消：与桌面同规 —— `planDocument`（opencode plan_exit）**不设**取消
+                （桌面该卡只有「按此计划实施」一个动作），`planReview` 才有。 */}
+            {!card.planDocument && onClose && (
+              <button
+                type="button"
+                disabled={busy}
                 onClick={onClose}
-                aria-label={t('close')}
+                aria-label={t('dismissQuestion')}
                 className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-90"
               >
                 <X size={15} />
@@ -269,11 +294,26 @@ export function ApprovalCard({
           <span className="shrink-0 text-[10px] uppercase text-ink-faint">
             {card.origin ?? 'engine'}
           </span>
-          {onClose && (
+          {/* ▼ 收起：两种卡都有（与桌面 ▼「稍后决定」同义）—— 不答复引擎、保持等待。 */}
+          {onSnooze && (
             <button
               type="button"
+              disabled={busy}
+              onClick={onSnooze}
+              aria-label={t('decideLaterHint')}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            >
+              <ChevronDown size={14} />
+            </button>
+          )}
+          {/* ✕ 取消：**仅提问卡**（与桌面提问卡 ✕「关闭（取消该提问）」同义）。
+              审批卡不设 —— 审批必须明确「允许/拒绝」，不替用户做沉默的拒绝决定。 */}
+          {card.isQuestion && onClose && (
+            <button
+              type="button"
+              disabled={busy}
               onClick={onClose}
-              aria-label={t('close')}
+              aria-label={t('dismissQuestion')}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
             >
               <X size={14} />

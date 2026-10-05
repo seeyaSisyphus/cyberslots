@@ -5,7 +5,7 @@
  * 有时间戳没结果）时不得留悬空「 · 」；有终态时照常渲染 ✓ 成功 / ✗ 失败。
  * 与桌面端 ScheduledView.lastRun.test.tsx 同口径（双端一致）。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -45,6 +45,9 @@ const session = {
   createdAt: 1,
 } as SessionSummary;
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 /** 纯手动任务（无 crons 无 onceAt）+ 一次「入库即排队」留下的 lastRunAt。 */
 function manualTask(over: Partial<RemoteCronTask>): RemoteCronTask {
   return {
@@ -68,6 +71,7 @@ async function render(task: RemoteCronTask): Promise<HTMLDivElement> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<CronSheet open={true} onClose={() => undefined} />);
   });
@@ -84,6 +88,7 @@ describe('CronSheet 自动任务行「上次」状态', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     for (const h of hosts) h.remove();
     hosts = [];
   });
@@ -131,6 +136,7 @@ describe('CronSheet 任务行启停开关的适用面', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     for (const h of hosts) h.remove();
     hosts = [];
   });

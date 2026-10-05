@@ -56,20 +56,23 @@
 
 ### 二、 核心重构与对齐方案落地
 
-#### 1. 移动端 DiffStat 1px 物理补偿与徽标行高同构
+#### 1. 移动端 DiffStat 自然基线对齐与徽标行高同构（契约 12 收口）
 在严格保持 `AGENTS.md` 契约第 12 条与第 37 条（使用数学真减号 `−` U+2212 与双列网格）的前提下：
 - **`mobile/src/components/changeStats.tsx`**：
-  在 `DiffStat` 的 adds 加号列 span 上挂载 `relative top-px`（`position: relative; top: 1px;`）：
+  此前 `fd8c494` 曾基于字体 fallback 假说为加号列添加了 `relative top-px`，但在真机墨迹反解中证实：两列数字（`1`, `2`, `0`, `5`）均为同一字体且字高严格同为 27px，`top-px`（1 CSS px）在高分屏上被放大为 4 物理设备像素，导致正文编辑卡 `EditCard`、差异查看 `ChangeDiffView` 与回退列表 `UndoSheet` 中的加号列严重下沉耷拉；现已彻底移除 `relative top-px`，恢复为纯净双列网格自然文本基线对齐：
   ```tsx
-  {/* 移动端 Roboto 等宽字体缺 U+2212 导致右列 fallback 产生 1px 下沉；加号列补齐 1px 保持绝对水平平齐 */}
-  <span className={`relative top-px text-right leading-none text-ok ${showAdds ? '' : 'invisible'}`} aria-hidden={showAdds ? undefined : 'true'}>
+  <span className={`text-right leading-none text-ok ${showAdds ? '' : 'invisible'}`} aria-hidden={showAdds ? undefined : 'true'}>
     +{adds}
   </span>
+  <span
+    className={`text-right leading-none text-err ${showDels ? '' : 'invisible'}`}
+    aria-hidden={showDels ? undefined : 'true'}
+  >
+    −{dels}
+  </span>
   ```
-  `relative` 属性不改变 Grid 盒模型结构与列宽，纯视觉向下平移 1px，精准补偿 Android 字体 Fallback 的下沉差额；Row 1 的 `+4` 底边平齐于 445，Row 2 的 `+1` 范围精确对齐为 542..554，与 `−1` 及 `M` 的 542..554 从顶到底 100% 绝对重合。
 - **`mobile/src/components/workspace/WorkspaceFilesSheet.tsx`**：
-  为变更列表中的 `st.label`（`M`）增加 `leading-none`，消除 line-height 从 ~16px 与 `DiffStat`（11px）之间的居中高度差，盒模型高度完全同构为 11px。
-
+  变更列表中的 `st.label`（`M`）保持 `leading-none`，盒模型高度严格与 `DiffStat`（11px）同构，三者（`+{adds}`、`−{dels}`、`M`）在垂直方向与基线上 100% 绝对平齐。
 #### 2. 桌面端 TopRails 外框同宽同轴对齐（`mx-6`）
 - **`src/renderer/src/components/Composer.tsx`**：
   将 `TopRails` 外层 margin 由 `mx-[18px]` 改为标准 **`mx-6`**（左右各 24px）：

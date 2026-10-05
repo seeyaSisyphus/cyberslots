@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 
 import { DEFAULT_FILTER, useChatStore } from './store/chatStore';
-import { orderedSessionIds } from './shortcuts';
+import { installGlobalShortcuts, orderedSessionIds } from './shortcuts';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   id,
@@ -59,6 +59,74 @@ describe('快捷键会话导航 · 序列只含侧栏成员', () => {
       expect(orderedSessionIds()).toEqual(['p', 'c']);
     } finally {
       useChatStore.setState({ sessions: prev.sessions, filter: prev.filter, worktreePending: prev.worktreePending });
+    }
+  });
+});
+
+describe('快捷键 Alt+W / Alt+P · 二级工作区与项目全量展开折叠', () => {
+  it('Alt+W 智能翻转所有二级工作区折叠状态，且展开时联动展开一级大分类', () => {
+    const ws1 = { id: 'ws-1', name: 'W1', folders: [], createdAt: 100 };
+    const ws2 = { id: 'ws-2', name: 'W2', folders: [], createdAt: 200 };
+    const prev = useChatStore.getState();
+
+    useChatStore.setState({
+      settings: { ...prev.settings!, workspaces: [ws1, ws2] },
+      collapsedWorkspaces: {},
+      wsCollapsed: true, // 假设一级之前被折叠
+    });
+
+    const uninstall = installGlobalShortcuts();
+    try {
+      // 初始：全部未折叠（all expanded）
+      // 按 Alt+W -> 应当全部折叠
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', altKey: true, bubbles: true }));
+      const s1 = useChatStore.getState();
+      expect(s1.collapsedWorkspaces['ws-1']).toBe(true);
+      expect(s1.collapsedWorkspaces['ws-2']).toBe(true);
+
+      // 再次按 Alt+W -> 应当全部展开，且自动确保一级大分类 wsCollapsed 也变为 false（展开）
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'W', altKey: true, bubbles: true }));
+      const s2 = useChatStore.getState();
+      expect(s2.collapsedWorkspaces['ws-1']).toBe(false);
+      expect(s2.collapsedWorkspaces['ws-2']).toBe(false);
+      expect(s2.wsCollapsed).toBe(false);
+    } finally {
+      uninstall();
+      useChatStore.setState(prev);
+    }
+  });
+
+  it('Alt+P 智能翻转所有二级项目折叠状态，且展开时联动展开一级大分类', () => {
+    const prev = useChatStore.getState();
+    useChatStore.setState({
+      settings: { ...prev.settings!, workspaces: [] },
+      sessions: [
+        meta('s1', { cwd: 'D:\\proj\\alpha', chatMode: 'work' }),
+        meta('s2', { cwd: 'D:\\proj\\beta', chatMode: 'work' }),
+      ],
+      collapsedProjects: {},
+      projCollapsed: true,
+    });
+
+    const uninstall = installGlobalShortcuts();
+    try {
+      // 初始：全部展开 -> 按 Alt+P 全部折叠
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', altKey: true, bubbles: true }));
+      const s1 = useChatStore.getState();
+      const pAlpha = 'd:/proj/alpha';
+      const pBeta = 'd:/proj/beta';
+      expect(s1.collapsedProjects[pAlpha]).toBe(true);
+      expect(s1.collapsedProjects[pBeta]).toBe(true);
+
+      // 再次按 Alt+P -> 全部展开，且 projCollapsed 变为 false
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'p', altKey: true, bubbles: true }));
+      const s2 = useChatStore.getState();
+      expect(s2.collapsedProjects[pAlpha]).toBe(false);
+      expect(s2.collapsedProjects[pBeta]).toBe(false);
+      expect(s2.projCollapsed).toBe(false);
+    } finally {
+      uninstall();
+      useChatStore.setState(prev);
     }
   });
 });

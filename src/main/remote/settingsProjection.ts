@@ -14,6 +14,7 @@ import type {
   SessionMeta,
   UnifiedMessage,
   WorkspaceInfo,
+  WorkflowRunView,
 } from '@shared/types';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
@@ -402,6 +403,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           commandDeferred: commandDeferred || undefined,
           locations: raw.locations,
           task: taskView,
+          workflow: toRemoteWorkflowView(raw),
           changeKind: raw.content?.changeKind,
           additions: raw.content?.additions,
           deletions: raw.content?.deletions,
@@ -438,7 +440,17 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         });
         break;
       case 'error':
-        out.push({ kind: 'error', id: raw.id, turnId: raw.turnId, message: raw.message, createdAt: raw.createdAt });
+        // detail（source/code/status/raw）必须透传：手机端报错卡与桌面同构渲染分层
+        // 信息与「查看原文」。raw 在适配层出口**已脱敏 + 截断**（@shared/errorDetail），
+        // 故此处原样下发不触碰「凭据不进 RPC」红线；缺省不带（旧消息维持现状）。
+        out.push({
+          kind: 'error',
+          id: raw.id,
+          turnId: raw.turnId,
+          message: raw.message,
+          createdAt: raw.createdAt,
+          ...(raw.detail ? { detail: raw.detail } : {}),
+        });
         break;
       case 'system':
         // notice 必须透传：白名单重建会剥掉未知字段，而手机端就是靠它按**本机
@@ -484,6 +496,19 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
     }
   }
   return out;
+}
+
+/** UnifiedMessage(tool_call) → 手机动态工作流聚合视图（桌面 MessageItem.isWorkflowTool
+ *  同口径判定）：仅 Claude Code 的 Workflow 工具调用携带（契约 76 范式 —— 投影不得剥离，
+ *  否则手机端把工作流降级成一行普通工具明细）。视图结构（phases/agents/usage）直接复用
+ *  `@shared/types` 的 WorkflowRunView，不另立精简类型。 */
+function toRemoteWorkflowView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): WorkflowRunView | undefined {
+  const isWorkflow =
+    raw.toolKind === 'workflow' || (raw.toolName ?? '').toLowerCase() === 'workflow';
+  if (!isWorkflow) return undefined;
+  const wf = raw.content?.workflow;
+  if (!wf) return undefined;
+  return wf;
 }
 
 /** UnifiedMessage(tool_call) → `session.messageBody` 应答（**恒回全文，永不截断**）。
@@ -661,6 +686,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     dshEnabled: s.dshEnabled,
     autoCompactRatio: s.autoCompactRatio,
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
+    deviceMonitor: s.deviceMonitor,
     engineDefaults: s.engineDefaults ?? {},
     // 子代理角色表原样投影：手机端设置页只在引擎级作用域下提供「模型覆盖」编辑，
     // 其余字段（prompt/tools/description）随 patch 原样回传，不会丢。
@@ -684,6 +710,11 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     contextFallbackRules: s.contextFallbackRules ?? [],
     cronParallelConcurrency: s.cronParallelConcurrency ?? 5,
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
+    // 模型展示黑名单：**恒下发数组**（缺省 `?? []`）—— 手机端用 `undefined` 判定
+    // 「桌面版本较旧、无此功能」（只读态），用 `[]` 判定「有功能、当前全显示」。
+    // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
+    opencodeHiddenModels: s.opencodeHiddenModels ?? [],
+    ompHiddenModels: s.ompHiddenModels ?? [],
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     screencast: {

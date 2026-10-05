@@ -23,7 +23,14 @@ import { CAPABILITY_FACE_META, ENGINE_CAPABILITIES, type CapabilityFaceId } from
 import type { EngineId } from '@shared/types';
 
 const ROOT = process.cwd();
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+/**
+ * 引擎清单**从声明表派生**（防本清单与声明表漂移 —— 手写清单加漏一个引擎时，
+ * 本文件的逐格循环会静默跳过它）。注意：派生**并不能**防「引擎存在于 EngineId
+ * 但整个声明表漏填」那种情形（`Object.keys` 同样只是跟随），那一半由
+ * `satisfies Record<EngineId, …>` 的编译期穷举 + 各测试里的显式 `toEqual([...])`
+ * 清单（如本文件末尾的六家 native 清单）承担。
+ */
+const ENGINES = Object.keys(ENGINE_CAPABILITIES) as EngineId[];
 
 const ADAPTER_SRC: Record<EngineId, string> = {
   kimi: 'src/main/engine/kimi/KimiKapAdapter.ts',
@@ -83,7 +90,12 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
   it('★ 逐格：native 必须有发射证据；unsupported / emulated 必须没有', () => {
     const problems: string[] = [];
     for (const engine of ENGINES) {
-      const src = readSrc(engine);
+      // **必须剥注释再匹配**（对抗评审实证的假绿通道）：本文件顶部的事件型证据全是
+      // 「源码里出现 `type: 'xxx'`」这类正则，而注释里抄一遍同样命中 —— 实测把
+      // `this.emit({type:'steer.confirmed'…})` 整行注释掉、或把 command_lifecycle
+      // 的分发整段删掉（注释仍在），本门禁都照绿。与 `FREE_TEXT_EVIDENCE` 同款
+      // 处理（那里早已剥注释，事件型这一路当时漏了）。
+      const src = stripComments(readSrc(engine));
       for (const face of eventFaces) {
         const re = EMIT_EVIDENCE[face]!;
         const emitted = re.test(src);
@@ -100,6 +112,13 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
       }
     }
     expect(problems, problems.join('\n')).toEqual([]);
+  });
+
+  it('★ 剥注释有效（防「注释里抄一遍」冒充发射证据）', () => {
+    // 回归锚点：这两条正是对抗评审用来骗过本门禁的形态。
+    expect(EMIT_EVIDENCE.steerAck!.test(stripComments("// this.emit({ type: 'steer.confirmed' })"))).toBe(false);
+    expect(EMIT_EVIDENCE.steerAck!.test(stripComments("/* type: 'steer.confirmed' */"))).toBe(false);
+    expect(EMIT_EVIDENCE.steerAck!.test(stripComments("this.emit({ type: 'steer.confirmed' });"))).toBe(true);
   });
 
   it('★ 关键格复核（易错处，逐格钉死）', () => {
@@ -120,8 +139,9 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(ENGINE_CAPABILITIES.dsh.subagentCards.state).toBe('native');
     expect(readSrc('dsh')).toMatch(/toolKind:\s*'task'/);
     // subagentCardFields（字段级细化）：dsh 产卡且**如实标注缺席字段** —— 走统一捕获器
-    // 拿任务书、对 mode='unknown' 的子代理标 detached。四格 native / 四格 unsupported
-    // 的逐格理由在 `SUBAGENT_CARD_FIELDS.dsh`，此处只钉「证据正则的两端确实成立」。
+    // 拿任务书、对 mode='unknown' 的子代理标 detached、结算后读子会话补模型/过程/用量
+    // （七格 native / 一格 unsupported，余下的 agentType 全链无此概念）。逐格理由在
+    // `SUBAGENT_CARD_FIELDS.dsh`，此处只钉「证据正则的两端确实成立」。
     expect(ENGINE_CAPABILITIES.dsh.subagentCardFields.state).toBe('native');
     expect(ENGINE_CAPABILITIES.antigravity.subagentCardFields.state).toBe('native');
     for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
@@ -130,18 +150,159 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     }
     // dsh 的 detached 标：mode='unknown' 的子代理（无终态通道）如实标注。
     expect(readSrc('dsh')).toMatch(/bgTracking:\s*'detached'/);
-    // dsh **产**子代理过程流（结算后读子会话补 progress.transcript，2026-09-30 起）；
-    // 但**仍不产**用量（stats 面 unsupported）—— 不得凭空写出来。
+    // dsh **产**子代理过程流与用量：都来自结算后一次 `session/projections(childId)` 的
+    // 子会话读回值（2026-09-30 起；映射形状的强锚点在 capability.subagentCard ——
+    // `stats.totalTokens` 的实参必须是 `detail.totalTokens`，不得编造/估算）。
     expect(readSrc('dsh')).toMatch(/progress:/);
-    expect(readSrc('dsh')).not.toMatch(/stats:/);
-    // steerAck：codex / dsh / **opencode** 声明 native（真发 steer.confirmed）。
+    expect(readSrc('dsh')).toMatch(/stats:\s*\{/);
+    // steerAck：codex / dsh / **opencode** / **claude** 声明 native（真发 steer.confirmed）。
     // opencode 2026-09-30 接入 v2 原生 steer：`session.inbox.delivered`（带 inboxID）
     // 即确认锚点 —— 该事件在 `KNOWN_IGNORED_SSE` 里已被移出并改为真处理。
+    // claude 2026-10-03 接入原生 steer：`command_lifecycle{state:'started'}`（命中本端
+    // 投出的 uuid）即确认锚点 —— 证据正则在下方逐条钉死（发射点 + 帧名都要在场）。
     expect(ENGINE_CAPABILITIES.codex.steerAck.state).toBe('native');
     expect(ENGINE_CAPABILITIES.dsh.steerAck.state).toBe('native');
     expect(ENGINE_CAPABILITIES.opencode.steerAck.state).toBe('native');
-    for (const e of ['kimi', 'omp', 'claude', 'antigravity'] as const) {
+    expect(ENGINE_CAPABILITIES.claude.steerAck.state).toBe('native');
+    expect(readSrc('claude')).toMatch(/type: 'steer\.confirmed'/);
+    expect(readSrc('claude')).toMatch(/command_lifecycle/);
+    for (const e of ['kimi', 'omp', 'antigravity'] as const) {
       expect(ENGINE_CAPABILITIES[e].steerAck.state, `${e}.steerAck`).toBe('emulated');
     }
+  });
+});
+
+/**
+ * `adapter-param` 接缝的独立对账：**必填方法的可选参数**是否被真正消费。
+ *
+ * 为什么单列一段：`askUserFreeText` 问的是「`answerPermission(…, note)` 里的 note
+ * 有没有被读」，而 `answerPermission` 是 `EngineAdapter` 的**必填**方法（headless 的
+ * agy 也有，是空实现）—— 存在性判据对这一面毫无区分力，`checkCapabilityConsistency`
+ * 与上面的事件型对账都覆盖不到它。缺了这段，这一面就只是一句无人核对的注释，
+ * 而这正是 2026-10-01 事故（渲染层漏 dsh）能发生的原因。
+ *
+ * 判据：声明 native 的引擎，源码里必须出现「读 note」的证据正则；unsupported 的必须没有。
+ * 正则**只匹配真实消费点**（`noteText = note?.trim()` 的台账形态，或 opencode 直取
+ * `value: noteText ??`），不匹配签名里的 `note?: string` 形参 —— 后者每个引擎都有。
+ *
+ * ⚠ 必须先**剥注释**再匹配：`// noteText = note?.trim()` 这类注释会把判据骗成「消费了
+ * note」（实测 `re.test('// noteText = note?.trim()')` 为真）—— 与 `engineCapability.rules.ts`
+ * 已记录的 F2/F3「锚点按子串判」同源的假绿通道。故这里复用该模块自持的剥注释实现
+ *（不复用 parity guard 的 stripComments：那条会剥掉字符串里的 ` // `）。
+ */
+const FREE_TEXT_EVIDENCE = /noteText\s*=\s*note\?\.trim\(\)|value:\s*noteText\s*\?\?\s*\(Array\.isArray/;
+
+/** 去注释后的源码（`//` 行注释 + `/* … *​/` 块注释）；字符串字面量内的 `//` 不误剥。
+ *
+ *  **已知局限（诚实声明）**：不识别**正则字面量** —— `/noteText = note?.trim()/`
+ *  这类正则会因其中的 `//` 被当作行注释起点而截断其后内容。当前 7 个适配器里
+ *  没有「含 `//` 的正则字面量」（已逐文件扫过），故无现行假绿；若将来出现，
+ *  该行的证据匹配可能失真。改法：加正则字面量状态（前一个非空白字符是
+ *  `(`/`,`/`=`/`:`/`!`/`&`/`|`/`?`/`{`/`;`/`return` 时进入正则态）。
+ *  不复用 `engineCapability.rules.ts` 的 `stripCommentsForStub`：那条**保留**字符串
+ *  内容（它判 stub 时要看体内有没有真实语句），与本处「剥掉注释再匹配证据」目的相反。
+ */
+function stripComments(src: string): string {
+  let out = '';
+  let i = 0;
+  let quote: string | null = null;
+  while (i < src.length) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\') {
+        out += next ?? '';
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < src.length && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）', () => {
+  it('★ 逐格：native 必须真读 note；unsupported 必须不读', () => {
+    const problems: string[] = [];
+    for (const engine of ENGINES) {
+      const src = stripComments(readSrc(engine));
+      const consumed = FREE_TEXT_EVIDENCE.test(src);
+      const state = ENGINE_CAPABILITIES[engine].askUserFreeText.state;
+      if (state === 'native' && !consumed) {
+        problems.push(`${engine}.askUserFreeText: 声明 native 但源码无 note 消费证据`);
+      }
+      if (state === 'unsupported' && consumed) {
+        problems.push(`${engine}.askUserFreeText: 声明 unsupported 但源码有 note 消费证据 —— 应改 native`);
+      }
+    }
+    expect(problems, problems.join('\n')).toEqual([]);
+  });
+
+  it('★ 覆盖面：每个 adapter-param 面都必须有专用对账（防将来新增面被静默漏核）', () => {
+    // 本 describe 是**为 askUserFreeText 手写的**（bespoke）——`collectCapabilityRules`
+    // 的通用规则只覆盖 adapter-method（源码漂移/静默 stub）与 event-family（发射点），
+    // 对 adapter-param 一概不查。若将来新增第二个 adapter-param 面而没人写对账，
+    // 它就会变成「只有一句无人核对的注释」—— 正是本面要根治的病。
+    // 故此处硬断言：adapter-param 面的全集必须 == 已在本文件登记对账的那一个。
+    const paramFaces = (Object.keys(CAPABILITY_FACE_META) as CapabilityFaceId[]).filter(
+      (f) => CAPABILITY_FACE_META[f].seam === 'adapter-param',
+    );
+    expect(
+      paramFaces,
+      `新增了 adapter-param 面 ${paramFaces.join(',')} 但本文件没有对应的人工对账 —— 请仿 askUserFreeText 补一段 describe 并更新本清单`,
+    ).toEqual(['askUserFreeText']);
+  });
+
+  it('★ 证据正则不是空转：确有引擎命中、也确有引擎不命中', () => {
+    const hits = ENGINES.filter((e) => FREE_TEXT_EVIDENCE.test(stripComments(readSrc(e))));
+    expect(hits.length).toBeGreaterThan(0);
+    expect(hits.length).toBeLessThan(ENGINES.length);
+  });
+
+  it('★ 假绿通道封堵：只把证据形态抄进注释**不得**被判为消费（实测过的绕过路径）', () => {
+    // 剥注释前的裸正则会被骗（对抗评审实测 `re.test('// noteText = note?.trim()')` 为真）。
+    expect(FREE_TEXT_EVIDENCE.test('// noteText = note?.trim()')).toBe(true);
+    // 剥注释后必须判否 —— 这正是各引擎逐格判据所依赖的前提。
+    expect(FREE_TEXT_EVIDENCE.test(stripComments('// noteText = note?.trim()'))).toBe(false);
+    expect(FREE_TEXT_EVIDENCE.test(stripComments('/* noteText = note?.trim() */'))).toBe(false);
+    // 反例不能过火：真消费点剥注释后仍须命中（否则封堵会误杀真实现）。
+    expect(FREE_TEXT_EVIDENCE.test(stripComments('const noteText = note?.trim();'))).toBe(true);
+    // 字符串字面量里的 `//` 不误剥（URL 等常见形态）。
+    expect(stripComments("const u = 'http://x';")).toContain('http://x');
+  });
+
+  it('★ 关键格复核：dsh 是 native（本次事故的正主），agy 是 unsupported', () => {
+    // dsh：DshAdapter.answerQuestionStep 把 note 作为 `custom` 回喂引擎。
+    expect(ENGINE_CAPABILITIES.dsh.askUserFreeText.state).toBe('native');
+    expect(readSrc('dsh')).toMatch(/custom:\s*noteText/);
+    // agy：answerPermission 是空实现（headless 无交互面）。
+    expect(ENGINE_CAPABILITIES.antigravity.askUserFreeText.state).toBe('unsupported');
+    expect(readSrc('antigravity')).not.toMatch(FREE_TEXT_EVIDENCE);
+  });
+
+  it('★ native 引擎清单与声明逐格一致（漏一家即红）', () => {
+    const native = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native');
+    expect(native).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
   });
 });

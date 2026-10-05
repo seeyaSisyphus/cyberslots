@@ -4,10 +4,12 @@
  * 替代移动端浏览器原生确认弹层 / 系统 AlertDialog，
  * 统一使用 CyberSlots 的毛玻璃遮罩 + 圆角卡片 + 主题变量样式。
  */
+import { createPortal } from 'react-dom';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+
 export interface ConfirmDialogProps {
   open: boolean;
   title?: string;
@@ -28,6 +30,10 @@ export interface ConfirmDialogProps {
    *  整颗不渲染。摆一个点了没反应、或语义与取消重复的键比没有键更糟。 */
   onConfirm?: () => void;
   onClose: () => void;
+  /** 是否通过 createPortal 挂载到 document.body 顶层（契约 55 规范：防父级 transform / mask-image / overflow 裁剪导致遮罩断层或不铺满全屏）。默认 false（保持存量内联组件单测向后兼容）；内嵌于滚动列表/卡片内必须显式设为 true。 */
+  portal?: boolean;
+  /** 是否启用背景毛玻璃模糊。默认 true（带 backdrop-blur-sm）；设为 false 仅保留半透明遮罩，不模糊底层内容（如纯只读目标明细查看）。 */
+  backdropBlur?: boolean;
 }
 
 export function ConfirmDialog({
@@ -43,6 +49,8 @@ export function ConfirmDialog({
   onSecondary,
   onConfirm,
   onClose,
+  portal = false,
+  backdropBlur = true,
 }: ConfirmDialogProps): JSX.Element | null {
   const t = useT();
   const { mounted, leaving } = useEnterLeave(open, 160);
@@ -69,28 +77,28 @@ export function ConfirmDialog({
     onSecondary();
   };
 
-  return (
+  const node = (
     <div
-      className={`fixed inset-0 z-[60] flex items-center justify-center bg-black/45 px-8 backdrop-blur-sm ${
-        leaving ? 'overlay-out' : 'overlay-in'
-      }`}
+      className={`fixed inset-0 z-[60] flex items-center justify-center bg-black/45 px-8 ${
+        backdropBlur ? 'backdrop-blur-sm' : ''
+      } ${leaving ? 'overlay-out' : 'overlay-in'}`}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       role="dialog"
       aria-modal="true"
     >
       <div
-        className={`w-full max-w-xs rounded-[22px] p-5 shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
+        className={`flex w-full max-w-xs max-h-[80vh] flex-col rounded-[22px] p-5 shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
         style={{ background: 'var(--bg)', border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)' }}
         onClick={(e) => e.stopPropagation()}
       >
         {title && (
-          <div className="text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+          <div className="shrink-0 text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
             {title}
           </div>
         )}
         {/* whitespace-pre-line：多段说明（如切引擎超窗决策框的「该档真实取舍」）按 \n 分段，
-            单段文案的渲染不受影响。 */}
-        <div className="mt-2 whitespace-pre-line text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+            单段文案的渲染不受影响；min-h-0 flex-1 overflow-y-auto 保证长文本（如目标全文）自适应内部滚动不顶破视口。 */}
+        <div className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain whitespace-pre-line text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
           {message}
         </div>
         {children}
@@ -140,4 +148,6 @@ export function ConfirmDialog({
       </div>
     </div>
   );
+
+  return portal && typeof document !== 'undefined' ? createPortal(node, document.body) : node;
 }

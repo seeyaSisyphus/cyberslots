@@ -14,6 +14,13 @@
   - 跨平台调用 electron-vite + electron-builder，不依赖 cmd 的 `set` 语法
   - 自动设置 `NO_PROXY=*` 与 electron-builder 二进制镜像环境变量
   - 检测到本地 `node_modules/electron/dist/electron.exe` 时直接用本地 Electron 目录打包，省去约 115MB 的 Electron zip 下载；Linux/macOS 交叉打 Windows 包时仍走镜像下载
+  - **打包前检查闸口分两档**（2026-09-29）：
+    - **通用档**（每个 dist 入口都跑）：`npm run typecheck`（类型 + AST 守卫）+ `test/packGate.smoke.test.ts`（测试基建自检，秒级）
+    - **全量档**（`npm test`，~640 文件 / 12 分钟）：默认**只**在发布态入口（`dist` / `dist:win` / `dist:installer` / `dist:portable`）跑；`pack:dir` 是开发自测产物，默认免全量，要跑加 `--full-test`
+    - 分档理由：全量里有一批**负载敏感**用例（真 git 子进程 / 墙钟性能断言）在 8 核满载下会假红，把「打包失败」与「代码有问题」搅成同一信号；`pack:dir` 反馈因此回到秒级
+    - **单测超时口径**（2026-09-29 同步）：全局 `testTimeout` 提到 60s，显式超时一律 ≥60s。真 git/文件系统子进程在 ~650 文件并发下会被 I/O 争用顶到 20s 以上（实测 `changeTracker` 10 条用例精确卡在 20.0s/30.0s 超时线），超时提升只消除假红、不削弱断言
+    - 紧急跳过：`--skip-checks`（或 `DIST_SKIP_CHECKS=1`），跳过即视为未验证产物
+  - **测试基建自检不可省**（`test/packGate.smoke.test.ts`）：`createRoot` 挂载后清空 `document.body` 却不 `unmount()` 会让 vitest 记 unhandled error —— **用例全绿也把退出码打成 1**，`pack:dir` 每次必挂（2026-09-29 `Composer.goalRounds` 事故）。该自检用全仓文件扫描把它固化为可证伪的不变量
 
 ## electron-builder 配置要点
 
@@ -44,5 +51,11 @@
 - 默认数据目录：`%APPDATA%\CyberSlots`
 - 支持通过 exe 同级 `data-path.json` 指针文件自定义数据目录；免安装版如需“随身数据”，可在解压目录放置 `data-path.json`（`{ "dataDir": "绝对路径" }`），或使用设置页的“数据目录”切换/迁移
 - 安装版同样可用该指针文件，但默认落 `%APPDATA%`，避免 Program Files 写权限问题
+- **打包后恢复 exe 旁权威指针（`restoreDataPathPointer`，2026-09-29）**：electron-builder 每次打包都会 `emptyDir(appOutDir)` 清空 `win-unpacked`，连用户/程序写在 exe 旁的 `data-path.json` 一并抹掉；此后启动只能穿透读默认目录里的兜底指引，而兜底一旦被隔离运行指向临时目录，「重建后数据目录跑到别处」就会复现。故 `scripts/dist.mjs` 在 electron-builder 之后、产物校验之前从 `%APPDATA%\CyberSlots\data-path.json` 把权威指针补回 `dist/win-unpacked/`（产物 zip/安装包已在上一阶段生成，不会带上本机专属指针）；来源指向临时目录判为污染跳过，失败仅告警不阻断打包。
+- **隔离运行让位开关（`CS_USER_DATA_DIR` / `--user-data-dir`）**：主进程 `resolveUserDataDir` 认这两个开关为「本次运行别碰真实数据目录」，优先级最高且**跳过全局兜底锚点同步**；细节见 [4.10 设置](04-10-settings.md) 数据目录节。
+
+## Vite 构建工具链演进路线与升级补丁
+
+有关 Vite 5 EOL 评估、Vite 7 升级全链路验证、Vitest 4 仿真时钟守卫与 A/B 性能基准，详见专篇 [4.318 Vite 工具链演进评估与升级路线](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md)。
 
 > [← 返回总览](../index.md)

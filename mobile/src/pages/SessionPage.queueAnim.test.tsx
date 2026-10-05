@@ -7,7 +7,7 @@
  *  - 消息被出列派发消费时（session.queueConsumed）挂载 queue-row-dispatch 专属出列动画；
  *  - 队列清空时，队列外层行条挂载 rail-row-out 平滑收缩。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -54,6 +54,9 @@ function seedSession(id: string, extra?: Partial<SessionSummary>): void {
   });
 }
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 describe('SessionPage 排队队列动画集成测试', () => {
   let host: HTMLDivElement;
 
@@ -66,6 +69,7 @@ describe('SessionPage 排队队列动画集成测试', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
     localStorage.clear();
     vi.useRealTimers();
@@ -86,6 +90,7 @@ describe('SessionPage 排队队列动画集成测试', () => {
     });
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<SessionPage sessionId="s-q-1" />);
       await vi.advanceTimersByTimeAsync(50);
@@ -163,6 +168,7 @@ describe('SessionPage 排队队列动画集成测试', () => {
     });
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<SessionPage sessionId="s-q-2" />);
       await vi.advanceTimersByTimeAsync(50);

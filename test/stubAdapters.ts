@@ -32,7 +32,7 @@ export function buildStubAdapters(): Record<EngineId, () => EngineAdapter> {
     dsh: () =>
       new DshAdapter(
         { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-        { onCatalogSignal: () => () => {} } as never,
+        { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
         () => undefined,
       ),
   };
