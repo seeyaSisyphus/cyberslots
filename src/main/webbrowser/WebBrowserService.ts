@@ -46,6 +46,9 @@ import { POPUP_TABSTRIP_H, resolvePopupBounds, type PopupDisplay } from './popup
 import { cssPxToDip } from '../windowPlacement';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
+import { WEB_NOTIFY_LAYER_SRC } from './webNotifyLayer';
+import { parseWebNotifyPayload } from './webNotifyPayload';
+import { pickLruVictim, shouldEvictGroup } from './webLru';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
 import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
 import { removeChromeHistory } from './chromeHistoryStore';
@@ -66,6 +69,11 @@ interface WebTab {
   sessionId: string;
   view: WebContentsView | null;
   frozen: boolean;
+  /** 页面保活（**默认 true**）：置真则该 tab 不被组内 LRU 自动冻结、后台不节流
+   *  —— 用户开着网页（IM/邮箱/看板）切走后仍能收消息、发通知。用户主动点雪花
+   *  休眠（setTabFrozen）会把它置回 false。**与网页通知无因果关系**：通知是被动
+   *  输出，绝不触发/改变本字段。 */
+  keepAlive: boolean;
   /** 保活降级：后台 agent tab 被挂到零 bounds 视口区（区别于用户可视挂载）。 */
   zeroMounted: boolean;
   status: WebViewState['status'];
@@ -533,7 +541,7 @@ export class WebBrowserService {
       popped: g.popped,
       ownership: tab.ownership,
       annotateSupported: /^https?:/.test(tab.url) && !tab.dead && !tab.frozen,
-      tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen, owner: t.owner, sessionId: t.sessionId })),
+      tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen, keepAlive: t.keepAlive, owner: t.owner, sessionId: t.sessionId })),
       activeTabId: g.activeTabId,
       tabLimit: this.cfg().tabLimit || 8,
       devtoolsOpen: tab.devtoolsOpen,
@@ -790,7 +798,7 @@ export class WebBrowserService {
       return null;
     }
     const tab: WebTab = {
-        id: `tab-${++g.tabSeq}`, owner: 'user', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
+        id: `tab-${++g.tabSeq}`, owner: 'user', sessionId: g.sessionId, view: null, frozen: false, keepAlive: true, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
       recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0,
@@ -848,6 +856,8 @@ export class WebBrowserService {
     if (tab.frozen) {
       // 冻结重建：view 已销毁，惰性重建并加载记录的 url（§4 后台 tab 冻结恢复）
       tab.frozen = false;
+      // 手动休眠过的 tab 被重新激活 = 用户又要它活着：恢复默认保活态。
+      tab.keepAlive = true;
       tab.status = 'ready';
       tab.view = this.buildView(g, tab, !!tab.url);
       this.mountTab(g, tab);
@@ -894,7 +904,11 @@ export class WebBrowserService {
   }
 
   /** 冻结/解冻 tab（webTabFreeze）：冻结 = 销毁 view 保留 tab（记 url/title），激活时惰性重建；
-   *  解冻 = 激活（走惰性重建路径）。冻结活动 tab 先切相邻 tab；单 tab 拒绝（≈ 关闭视图）。 */
+   *  解冻 = 激活（走惰性重建路径）。冻结活动 tab 先切相邻 tab；单 tab 拒绝（≈ 关闭视图）。
+   *
+   *  **默认保活**后的语义：这是**手动休眠**入口 —— 用户主动点雪花表示「这个页面我不要了、
+   *  可以释放」，故冻结时把 `keepAlive` 置回 false（此后可被 LRU 回收）；解冻（激活）时
+   *  恢复 `keepAlive = true`（回到默认保活态）。 */
   setTabFrozen(sessionId: string, tabId: string, frozen: boolean): void {
     const g = this.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
@@ -907,13 +921,15 @@ export class WebBrowserService {
       if (g.tabs.length < 2) return;
       this.activateNeighbor(g, tab);
     }
+    tab.keepAlive = false; // 手动休眠 = 放弃保活，允许后续 LRU 回收
     this.freezeTab(g, tab);
     this.pushState(g);
   }
 
-  /** 销毁 view 保留 tab 条目（url/title 留作 rail 展示与重建加载）。永不冻活动 tab。 */
+  /** 销毁 view 保留 tab 条目（url/title 留作 rail 展示与重建加载）。永不冻活动 tab、
+   *  agent tab 与 keepAlive（保活）tab。 */
   private freezeTab(g: WebGroup, tab: WebTab): void {
-    if (tab.id === g.activeTabId || tab.frozen || tab.owner === 'agent') return;
+    if (tab.id === g.activeTabId || tab.frozen || tab.owner === 'agent' || tab.keepAlive) return;
     tab.annotating = false;
     tab.devtoolsOpen = false;
     tab.dead = false;
@@ -923,15 +939,17 @@ export class WebBrowserService {
   }
 
   /** 组内 LRU（§4 资源纪律）：存活（非冻结）view 数 ≤ viewLruLimit，
-   *  超出自动冻结最久未活动的后台 tab（永不冻活动 tab）。 */
+   *  超出自动冻结最久未活动的后台 tab。
+   *
+   *  **默认保活后本 LRU 实际不再触发**：user tab 出生即 keepAlive=true，而
+   *  `pickLruVictim` 排除 keepAlive（webLru.ts）—— 这是用户明确选择的取舍
+   *  （「默认一律保活」，切走仍收消息）。释放内存靠**手动**：页签雪花按钮休眠
+   *  （setTabFrozen 会置 keepAlive=false，此后本 LRU 才可能回收它）。
+   *  每组的硬上界仍是 tabLimit（默认 8），故内存按「打开的会话数 × 8」有界增长。 */
   private enforceTabLru(g: WebGroup): void {
     const limit = this.cfg().viewLruLimit || 3;
     for (;;) {
-        const alive = g.tabs.filter((t) => !t.frozen && t.owner === 'user');
-      if (alive.length <= limit) return;
-      const victim = alive
-        .filter((t) => t.id !== g.activeTabId)
-        .sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
+      const victim = pickLruVictim(g.tabs, limit, g.activeTabId);
       if (!victim) return;
       this.freezeTab(g, victim);
     }
@@ -957,17 +975,40 @@ export class WebBrowserService {
     } else {
       g.visible = false;
     }
-    view.webContents.setBackgroundThrottling(false);
+    view.webContents.setBackgroundThrottling(!tab.keepAlive);
     this.applyViewport(g);
   }
 
-  /** 卸载 tab 的 view（WCV 实例保留不挂载，backgroundThrottling 限流）。 */
+  /** 卸载 tab 的 view。**保活 tab 不真卸载**：改挂零 bounds（保留 attached +
+   *  不节流），让后台页继续跑（收消息/发通知）。非保活才真正摘挂载 + 限流。
+   *  零 bounds 挂载形态复用 agentMountZeroBounds（后台 agent tab 同款）。
+   *
+   *  **宿主必须与 mountTab 同源**（弹窗态挂 popup、否则主窗）：只认主窗会把弹出窗里
+   *  的页面搬回主窗零 bounds —— 表现为「弹窗切 tab 时旧页消失」。 */
   private unmountTab(g: WebGroup, tab: WebTab): void {
     const view = tab.view;
     if (!view) return;
+    const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
+    const mainHost = this.win && !this.win.isDestroyed() ? this.win : null;
+    const host = popupHost ?? mainHost;
+    if (tab.keepAlive && host && !view.webContents.isDestroyed()) {
+      // 保活：换宿主到零 bounds（先摘两个宿主再挂回，避免重复 addChildView）。
+      try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
+      try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
+      try {
+        host.contentView.addChildView(view);
+        view.setBounds(OFF);
+        view.webContents.setBackgroundThrottling(false);
+        tab.zeroMounted = true;
+      } catch (err) {
+        log.warn('web.view', 'keep-alive zero-mount failed', { sessionId: g.sessionId, tabId: tab.id }, err);
+        tab.zeroMounted = false;
+      }
+      return;
+    }
     try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
-    view.webContents.setBackgroundThrottling(true);
+    view.webContents.setBackgroundThrottling(!tab.keepAlive);
     tab.zeroMounted = false;
   }
 
@@ -1104,7 +1145,13 @@ export class WebBrowserService {
     wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: wc.getURL() }));
     // 本地文件页滚动条视觉：dom-ready = 新文档 DOM 就绪，逐文档重新注入（每 view 只挂一次，
     // 与 HTML 预览沙箱共用 @shared/appScrollbar 真源；详见 applyLocalFileScrollbar）。
-    wc.on('dom-ready', () => { void this.applyLocalFileScrollbar(g, tab, wc); });
+    wc.on('dom-ready', () => {
+      void this.applyLocalFileScrollbar(g, tab, wc);
+      // 网页通知层补注入：`Page.addScriptToEvaluateOnNewDocument` 只对**新文档**生效，
+      // 而 debugger 可能是页面加载后才挂的（那时当前文档没有注入层）。ensureDebugger
+      // 已覆盖后续文档，这里补当前文档。注入层自带幂等守卫，重复无害。
+      void this.ensureNotifyInjected(g, tab).catch(() => undefined);
+    });
 
     wc.on('render-process-gone', (_e, details) => {
       tab.dead = true;
@@ -1448,14 +1495,25 @@ export class WebBrowserService {
     this.groups.delete(g.sessionId);
   }
 
-  /** LRU：常驻组数超限销毁最久未用的（Map 插入序 ≈ 使用序，touch 时 bump 到尾部） */
+  /** LRU：常驻组数超限销毁最久未用的（Map 插入序 ≈ 使用序，touch 时 bump 到尾部）。
+   *  **含保活 tab 的组受保护**（否则切去别的会话就把挂着的页面连组销毁了）；
+   *  安全阀：若全受保护导致无法收敛，按序销毁「无保活 tab 的组」，实在没有就接受超限
+   *  并留痕（宁可多占内存，也不静默杀掉用户明确要保活的页面）。 */
   private evictLru(keepSessionId: string): void {
     const limit = this.cfg().viewLruLimit || 3;
+    let overLimitLogged = false;
     for (const [id, g] of [...this.groups]) {
       if (this.groups.size <= limit) break;
       if (id === keepSessionId) continue;
+      if (!shouldEvictGroup(g.tabs)) continue; // 含保活 tab → 整组受保护
       this.destroyGroup(g);
       this.pushOff(id);
+    }
+    if (this.groups.size > limit && !overLimitLogged) {
+      overLimitLogged = true;
+      log.warn('web.lru', 'groups over limit (all remaining protected by keep-alive)', {
+        size: this.groups.size, limit,
+      });
     }
   }
 
@@ -2066,6 +2124,14 @@ export class WebBrowserService {
       source: ANNOTATION_LAYER_SRC,
       worldName: 'cyber-annotate',
     });
+    // 网页通知层：**主世界**注入（不带 worldName）—— 要 hook 页面的 window.Notification
+    // 与 navigator.setAppBadge，isolated world 改不动页面全局。binding 也不带
+    // executionContextName（覆盖主世界），与批注的 __cyberAnnotateSend 并存互不影响。
+    // 失败静默：通知层缺席只等于「网页通知看不到」，不影响批注/采集/导航主链路。
+    try {
+      await dbg.sendCommand('Runtime.addBinding', { name: '__cyberNotifySend' });
+      await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', { source: WEB_NOTIFY_LAYER_SRC });
+    } catch { /* 通知层降级：无网页通知 */ }
     return dbg;
   }
 
@@ -2117,6 +2183,8 @@ export class WebBrowserService {
       const p = params as { name?: string; payload?: string; executionContextId?: number };
       if (p.name === '__cyberAnnotateSend' && typeof p.payload === 'string') {
         void this.onLayerMessage(g, tab, p.payload, p.executionContextId);
+      } else if (p.name === '__cyberNotifySend' && typeof p.payload === 'string') {
+        this.onNotifyMessage(g, tab, p.payload);
       }
       return;
     }
@@ -2352,7 +2420,7 @@ export class WebBrowserService {
       return null;
     }
     const tab: WebTab = {
-      id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
+      id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, keepAlive: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
       recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0,
@@ -3120,6 +3188,14 @@ export class WebBrowserService {
     this.send(IPC.webShortcut, { sessionId, key: 'downloaddrawer' });
   }
 
+  /** 打开浏览器默认下载目录（Downloads/CyberSlots；路径不出主进程）。 */
+  downloadOpenFolder(): boolean {
+    const dir = join(app.getPath('downloads'), 'CyberSlots');
+    try { mkdirSync(dir, { recursive: true }); } catch { /* noop */ }
+    void shell.openPath(dir);
+    return true;
+  }
+
   /** 弹出窗工具条「复核录制」：复核层住在主窗面板（弹出态页面不回嵌），经 webShortcut 转发。
    *  主窗渲染层据此展开「网页」面板并弹出复核层（与 debugdrawer 同一布局口径）。 */
   recordReviewOpen(sessionId: string): void {
@@ -3263,6 +3339,27 @@ export class WebBrowserService {
       await dbg.sendCommand('Runtime.addBinding', { name: '__cyberAnnotateSend', executionContextId });
     } catch { /* binding 已存在 */ }
     await dbg.sendCommand('Runtime.evaluate', { expression: ANNOTATION_LAYER_SRC, contextId: executionContextId });
+  }
+
+  /**
+   * 为**当前文档**补注入网页通知层（主世界）。
+   *
+   * 与批注层（`ensureLayerWorld` 建 isolated world）的关键差异：通知层必须在
+   * **主世界**才能 hook 页面的 `window.Notification`，故 `Runtime.evaluate` 不带
+   * contextId（主世界执行，见 evalInLayer 的兜底口径）。注入层自带幂等守卫
+   * （`window.__cyberNotifyInstalled`），重复注入无害。
+   *
+   * 失败静默：只等于「本页网页通知看不到」，不影响其它功能。
+   */
+  private async ensureNotifyInjected(g: WebGroup, tab: WebTab): Promise<void> {
+    if (tab.dead || !tab.view || tab.view.webContents.isDestroyed()) return;
+    // 只在 debugger 已就绪时补当前文档：未就绪说明预热闸门还没跑（首次导航前）或
+    // debugger 被 DevTools 抢占。此时**不**在此触发整段 ensureDebugger（Page/Runtime/
+    // DOM/Network enable + setAutoAttach 全串）—— 那会让每次 dom-ready 都付一次重挂
+    // 成本。后续文档由 ensureDebugger 里的 addScriptToEvaluateOnNewDocument 覆盖。
+    if (!tab.captureReady) return;
+    const dbg = await this.ensureDebugger(g, tab);
+    await dbg.sendCommand('Runtime.evaluate', { expression: WEB_NOTIFY_LAYER_SRC });
   }
 
   /** 批注模式开关（活动 tab）。失败（注入层缺席/页面不支持）= 状态不变。 */
@@ -3753,6 +3850,39 @@ export class WebBrowserService {
     return { path, offset };
   }
 
+  /**
+   * 网页通知 binding 回包（主世界注入层 → 主进程）。payload 是**不可信页面数据**：
+   * 形状校验/截断走纯函数 `parseWebNotifyPayload`；日志只记长度摘要，**绝不落
+   * title/body 原文**（同批注层的隐私红线）。
+   *
+   * 只转发「保活 tab 或当前活动 tab」的通知：休眠（frozen）tab 不会产生通知，
+   * 但注入层可能在被冻结前的窗口里回包，过滤掉避免陈旧通知混入。
+   */
+  private onNotifyMessage(g: WebGroup, tab: WebTab, payload: string): void {
+    const parsed = parseWebNotifyPayload(payload);
+    if (!parsed) return;
+    if (parsed.type === 'badge') {
+      // 角标：仅留痕（应用级角标展示不在本次范围；注入层已 hook 住，避免它走
+      // native 路径）。**只记数量，不记任何页面内容**。
+      log.info('web.notify', 'badge', { sessionId: g.sessionId, tabId: tab.id, count: parsed.count });
+      return;
+    }
+    if (!tab.keepAlive && tab.id !== g.activeTabId) return;
+    // 设置闸：用户关掉「抓取网页通知」后不再推送（注入层仍 hook 住以免走 OS toast）。
+    if (!this.cfg().pageNotifications) return;
+    log.info('web.notify', 'notification', {
+      sessionId: g.sessionId, tabId: tab.id, titleLen: parsed.title.length, bodyLen: parsed.body.length,
+    });
+    this.send(IPC.webNotify, {
+      sessionId: g.sessionId,
+      tabId: tab.id,
+      title: parsed.title,
+      body: parsed.body,
+      tag: parsed.tag,
+      ts: parsed.ts,
+    });
+  }
+
   private async onLayerMessage(g: WebGroup, tab: WebTab, payload: string, executionContextId?: number): Promise<void> {
     let data: Record<string, unknown>;
     try { data = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
@@ -4180,6 +4310,7 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   handle(IPC.webDownloadClear, (_e, a: { sessionId: string }) => service.downloadClear(a.sessionId));
   handle(IPC.webDownloadMarkRead, (_e, a: { sessionId: string }) => service.downloadMarkRead(a.sessionId));
   handle(IPC.webDownloadDrawerToggle, (_e, a: { sessionId: string }) => service.downloadDrawerToggle(a.sessionId));
+  handle(IPC.webDownloadOpenFolder, () => service.downloadOpenFolder());
   // 主题同步：弹出窗原生 titleBarOverlay + popup chrome 页 data-theme 一起跟随。
   handle(IPC.webThemeSync, (_e, a: { mode: ResolvedMode }) => service.syncTheme(a.mode));
   handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));

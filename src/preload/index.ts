@@ -8,7 +8,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
-import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 
@@ -61,6 +61,8 @@ const api: CyberSlotsApi = {
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
   sessionAppendNote: (sessionId, text) => ipcRenderer.invoke(IPC.sessionAppendNote, sessionId, text),
   sessionMarkPlanImplemented: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMarkPlanImplemented, sessionId, messageId),
+  sessionWorkflowTranscript: (sessionId, messageId, agentId) =>
+    ipcRenderer.invoke(IPC.sessionWorkflowTranscript, sessionId, messageId, agentId),
   sessionRaceResultPatch: (req) => ipcRenderer.invoke(IPC.sessionRaceResultPatch, req),
     sessionSetSubagentModel: (sessionId, engine, slug, model) =>
       ipcRenderer.invoke(IPC.sessionSetSubagentModel, sessionId, engine, slug, model),
@@ -104,6 +106,9 @@ const api: CyberSlotsApi = {
   sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
   sessionGoalControl: (sessionId, action) => ipcRenderer.invoke(IPC.sessionGoalControl, sessionId, action),
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
+  sessionSetTower: (sessionId, active, base) => ipcRenderer.invoke(IPC.sessionSetTower, sessionId, active, base),
+  sessionTowerSnapshot: (sessionId) => ipcRenderer.invoke(IPC.sessionTowerSnapshot, sessionId),
+  sessionTowerBranches: (sessionId) => ipcRenderer.invoke(IPC.sessionTowerBranches, sessionId),
   sessionMarkRead: (sessionId) => ipcRenderer.invoke(IPC.sessionMarkRead, sessionId),
   sessionSetArchived: (sessionId, archived) => ipcRenderer.invoke(IPC.sessionSetArchived, sessionId, archived),
   sessionSetPinned: (sessionId, pinned) => ipcRenderer.invoke(IPC.sessionSetPinned, sessionId, pinned),
@@ -368,6 +373,7 @@ const api: CyberSlotsApi = {
   webDownloadClear: (sessionId) => ipcRenderer.invoke(IPC.webDownloadClear, { sessionId }),
   webDownloadMarkRead: (sessionId) => ipcRenderer.invoke(IPC.webDownloadMarkRead, { sessionId }),
   webDownloadDrawerToggle: (sessionId) => ipcRenderer.invoke(IPC.webDownloadDrawerToggle, { sessionId }),
+  webDownloadOpenFolder: () => ipcRenderer.invoke(IPC.webDownloadOpenFolder),
   webThemeSync: (mode) => ipcRenderer.invoke(IPC.webThemeSync, { mode }),
   webDebugSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webDebugSnapshot, { sessionId }),
   webDebugWatch: (sessionId, on, preserve) => ipcRenderer.invoke(IPC.webDebugWatch, { sessionId, on, preserve }),
@@ -433,6 +439,11 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebShortcutEvent): void => listener(evt);
     ipcRenderer.on(IPC.webShortcut, wrapped);
     return () => ipcRenderer.removeListener(IPC.webShortcut, wrapped);
+  },
+  onWebNotify: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, evt: WebNotifyEvent): void => listener(evt);
+    ipcRenderer.on(IPC.webNotify, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webNotify, wrapped);
   },
   compatAuditGet: () => ipcRenderer.invoke(IPC.compatAuditGet),
   onCompatAudit: (listener) => {

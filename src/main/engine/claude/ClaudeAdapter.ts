@@ -122,6 +122,16 @@ const MAX_PENDING_STEER_UUIDS = 64;
  *  到点无回执静默放弃（用量环靠 SessionManager 种子兜底），绝不阻塞 resume。 */
 const RESUME_USAGE_TIMEOUT_MS = 8_000;
 
+/** 内部静默命令（`/effort`、`/goal clear`）的兜底超时：到点视为已投递并放行正文
+ *  回合（旧版 CLI 无此命令时不能永远挂起）。 */
+const INTERNAL_COMMAND_TIMEOUT_MS = 8_000;
+/** 上述兜底超时后，迟到回执的**吞帧宽限窗口**：窗口内、且帧签名确证为本地命令
+ *  结果的 result 一律吞掉，绝不当作回合收尾（否则产出无 usage 的幽灵统计行）。
+ *  超窗即作废，绝不无限期吞帧。 */
+const INTERNAL_COMMAND_STALE_GRACE_MS = 60_000;
+/** 迟到本地命令回执的挂账上界（防引擎既不回执也不结束时无界增长）。 */
+const MAX_STALE_INTERNAL_RESULTS = 4;
+
 /** 权限档（纯审批轴）→ Claude Code CLI --permission-mode：
  *   default→default（逐次审批）、auto→acceptEdits（自动接受编辑，仍走
  *   can_use_tool 便于台账）、yolo→bypassPermissions（完全放行）。 */
@@ -260,6 +270,10 @@ export class ClaudeAdapter implements EngineAdapter {
   /** 待确认的 agents initialize 请求 id；超时按 fire-and-forget 收敛。 */
   private readonly agentInitRequests = new Set<string>();
   private agentInitAckTimer: NodeJS.Timeout | undefined;
+  /** 上面那条兜底定时器所服务的请求 id（每代至多一条，`syncAgentsInit` 换代时重挂）。
+   *  回执到达时据此判定「该撤的是不是自己那条」—— 只按「有定时器就撤」会误撤
+   *  后续请求的兜底（见 `handleControlResponse`）。 */
+  private agentInitAckFor: string | undefined;
   /** resume 后补拉上下文用量（get_context_usage）的在途请求：每代 spawn 至多一条，
    *  control_response 到达或超时结清；进程代际更替（重 spawn）时旧请求即时作废。 */
   private resumeUsageRequest: { requestId: string; timer: NodeJS.Timeout } | undefined;
@@ -289,6 +303,12 @@ export class ClaudeAdapter implements EngineAdapter {
   /** 内部静默命令（如 /effort）进行中：此时抑制一切 UI 事件，
    *  下一条 result 典现它而不当作真回合收尾。 */
   private internalCommandDone: ((resultText?: string) => void) | undefined;
+  /** 兜底超时后**仍在等回执**的内部命令条数（带失效时刻）：超时放行正文回合时
+   *  登记，之后到达的本地命令 result 据此吞掉 —— 不登记的话，那条 result 会落进
+   *  `handleResult` 的正常收尾路径，产出一条无 usage 的幽灵 turn_end
+   *  （2026-10-03 实测：`/effort` 回执迟到 2.2s ⇒ 120ms 的假统计行 + 紧接真回合）。
+   *  只装「已超时放行」的账，未超时的仍走 `internalCommandDone` 单槽快路径。 */
+  private staleInternalResults: number[] = [];
   private stdoutBuf = '';
   private readonly stderrTail: string[] = [];
   /** 本回合结束的 resolve（result 事件到达时兑现）。 */
@@ -744,6 +764,9 @@ export class ClaudeAdapter implements EngineAdapter {
     this.pendingSteerUuids.clear();
     // 能力位同代际作废：新进程的 init 会重新自报（旧代的值不可外推到新 CLI）。
     this.engineCapabilities.clear();
+    // 内部命令挂账同代际作废：旧进程的迟到回执随进程消失，挂账留着只会吞掉
+    // 新代第一条合法的零用量终态帧（跨代不认账）。
+    this.staleInternalResults.length = 0;
     // 同理复位「用户停止杀树」标记：上一代 exit 已消费（或 dispose 竞态被守卫
     // 吞掉）—— 绝不带进新进程的退出判定，防真实意外退出被静默改判。
     this.stopKilling = false;
@@ -880,6 +903,8 @@ export class ClaudeAdapter implements EngineAdapter {
     // 但残留会让「本进程代级已死」的旧账被下一代的兜底守卫读到。
     this.toolCallSeen.clear();
     this.requestInFlight = false;
+    // 内部命令挂账同组清（会话销毁后不存在「迟到回执」这回事）。
+    this.staleInternalResults.length = 0;
     this.cancelOpenWorkflowCards();
     for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
     this.pendingClose.clear();
@@ -1043,7 +1068,14 @@ export class ClaudeAdapter implements EngineAdapter {
    *  不发 turn.started/turn.ended，不泄露其 text/thinking（internalCommandDone
    *  置位期间流事件均被 handleStreamEvent/handleMessage 抑制），
    *  等到其 result 到达即兼现。失败（超时/进程死）不阻断正文，
-   *  只是档位未切换。 */
+   *  只是档位未切换。
+   *
+   *  **超时放行 ≠ 回执作废**：CLI 忙（大 fork 交接/首帧慢）时 `/effort` 的 result
+   *  会晚于兜底超时到达，此时单槽已被清空，那条 result 会落进 `handleResult` 的
+   *  正常收尾路径 —— 产出一条无 usage 的幽灵 turn_end（实测 120ms 假统计行，
+   *  紧接真回合继续跑，用户看到「刚提问就冒出复制按钮+时长」）。故超时改走
+   *  `expireInternalCommand`：登记一条**带失效时刻的挂账**，由 `handleResult`
+   *  按帧签名吞掉那条迟到回执。 */
   private async applyEffort(effort: string): Promise<void> {
     if (!this.child || this.disposed) return;
     this.appliedEffort = effort;
@@ -1062,10 +1094,78 @@ export class ClaudeAdapter implements EngineAdapter {
       };
       this.internalCommandDone = done;
       this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] } });
-      // 斜杠命令很快回 result，8s 兑底防旧版无此命令时永远挂起。
-      const timer = setTimeout(done, 8_000);
+      // 斜杠命令很快回 result，兜底防旧版无此命令时永远挂起。
+      const timer = setTimeout(() => {
+        this.expireInternalCommand();
+        done();
+      }, INTERNAL_COMMAND_TIMEOUT_MS);
       timer.unref?.();
     });
+  }
+
+  /** 内部命令兜底超时：放行正文回合的同时，为**可能迟到的回执**登记挂账
+   *  （见 `staleInternalResults`）。只增不减地记时刻，由 `consumeStaleInternalResult`
+   *  按序消费、`pruneStaleInternalResults` 按窗口淘汰。 */
+  private expireInternalCommand(): void {
+    const now = Date.now();
+    this.pruneStaleInternalResults(now);
+    this.staleInternalResults.push(now);
+    // 上界保护：引擎既不回执也不结束时的无界增长闸（丢最旧 —— 最旧的早已超窗）。
+    while (this.staleInternalResults.length > MAX_STALE_INTERNAL_RESULTS) this.staleInternalResults.shift();
+    log.debug('engine.claude', 'internal command ack timed out; late result will be swallowed', {
+      pending: this.staleInternalResults.length,
+    });
+  }
+
+  /** 淘汰超出吞帧宽限的挂账（到点即作废，绝不无限期吞帧）。 */
+  private pruneStaleInternalResults(now: number): void {
+    if (this.staleInternalResults.length === 0) return;
+    this.staleInternalResults = this.staleInternalResults.filter(
+      (at) => now - at <= INTERNAL_COMMAND_STALE_GRACE_MS,
+    );
+  }
+
+  /** 该 result 是否为**本地命令回执**（`/effort`、`/goal clear` 等斜杠命令在 CLI
+   *  侧就地执行，不产生模型调用）。签名（全部成立才算）：
+   *    · 未报错；· `num_turns` 为 0 或缺席；· usage 四桶全零；· modelUsage 为空；
+   *    · **本回合零活动**（无工具调用、无逐调用帧、无输出字符、无在途请求）。
+   *
+   *  为什么必须要求「零 token 零轮次」：真回合**必然**至少一次模型调用，哪怕
+   *  上游只回空正文，`result.usage` / `modelUsage` 也会带 token。反过来说，
+   *  零轮次零 token 的 result 结构上不可能是真回合收尾 —— 吞掉它只会让一个
+   *  「什么都没干」的回合不产出统计行，**只向「少计」方向容错**。
+   *
+   *  为什么还要「本回合零活动」这道保险：吞掉**真**回合的 result 会让 `turnDone`
+   *  永不兑现，回合一直挂到看门狗（默认 30 分钟）—— 那比多一条假统计行严重得多。
+   *  本地斜杠命令不产生任何模型活动，而真回合只要跑起来就必然留下痕迹（工具调用 /
+   *  逐调用帧 / 输出字符 / requesting）。CLI 按 FIFO 消费队列，迟到回执必然先于
+   *  真回合的模型产出到达，故这道保险不会挡住本修复要吞的那一帧。
+   *  宁可漏吞（退回多一条假统计行的旧观感），绝不误吞（挂死回合）。
+   *
+   *  另要求**确有挂账**（刚发生过内部命令超时），避免误吞引擎将来可能出现的
+   *  其它零用量终态帧。 */
+  private isStaleInternalCommandResult(ev: Record<string, unknown>): boolean {
+    // 先按宽限窗口淘汰：超窗的挂账**即刻作废**，绝不无限期吞帧。
+    this.pruneStaleInternalResults(Date.now());
+    if (this.staleInternalResults.length === 0) return false;
+    if (ev.is_error === true) return false;
+    // 本回合已有真实活动 ⇒ 这是真回合的收尾帧，绝不吞（吞了回合挂死）。
+    if (this.turnOutputChars > 0 || this.toolCallSeen.size > 0 || this.apiCallIdsByModel.size > 0) return false;
+    if (this.requestInFlight) return false;
+    const u = (ev.usage ?? {}) as Record<string, unknown>;
+    const tokens =
+      (num(u.input_tokens) ?? 0) + (num(u.cache_read_input_tokens) ?? 0)
+      + (num(u.cache_creation_input_tokens) ?? 0) + (num(u.output_tokens) ?? 0);
+    if (tokens > 0) return false;
+    const modelUsage = ev.modelUsage as Record<string, unknown> | undefined;
+    if (modelUsage && Object.keys(modelUsage).length > 0) return false;
+    return (num(ev.num_turns) ?? 0) === 0;
+  }
+
+  /** 消费一条挂账（按序，FIFO —— 超时是按发生顺序登记的）。 */
+  private consumeStaleInternalResult(now: number): void {
+    this.pruneStaleInternalResults(now);
+    this.staleInternalResults.shift();
   }
 
   /** `/effort <level>` 回执核对（杜绝"切了档其实没生效"的静默失败）：
@@ -1382,11 +1482,14 @@ export class ClaudeAdapter implements EngineAdapter {
     });
     log.info('engine.claude', 'subagent initialize sent', { requestId, roles: this.subagentDefs.length });
     // fire-and-forget 兜底：5s 无 control_response 视为已投递（最坏等于没配，
-    // 绝不能挂起 UI 的待生效标记）。
+    // 绝不能挂起 UI 的待生效标记）。回执到达时由 `handleControlResponse` 按
+    // `agentInitAckFor` 撤掉本定时器 —— 不撤会让成功 ack 被随后的超时假降级覆盖。
     this.agentInitAckTimer?.unref?.();
     clearTimeout(this.agentInitAckTimer);
+    this.agentInitAckFor = requestId;
     this.agentInitAckTimer = setTimeout(() => {
       this.agentInitAckTimer = undefined;
+      this.agentInitAckFor = undefined;
       this.agentInitRequests.delete(requestId);
       this.emit({ type: 'subagents.update', applied: true, key, degraded: true });
       log.warn('engine.claude', 'subagent initialize ack timeout (treated as delivered)', { requestId });
@@ -1487,6 +1590,17 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     if (!requestId.startsWith('agents-init-')) return;
     if (!this.agentInitRequests.delete(requestId)) return;
+    // 回执已到 → **必须撤掉 5s 兜底定时器**。不撤的话，成功回执 3s 后那个定时器
+    // 照常火灾，再发一条 `degraded: true` 的 subagents.update，把刚刚拿到的
+    // ack 证据档覆盖成 assumed（契约里这两档语义不同：ack = 引擎回执、
+    // assumed = 只算已投递）。实测日志：19:08:27.817 acknowledged → 19:08:31.448
+    // ack timeout。只撤**本请求**那条（换代时新请求会重挂定时器，误撤会让它失去兜底）。
+    if (this.agentInitAckFor === requestId) {
+      this.agentInitAckTimer?.unref?.();
+      clearTimeout(this.agentInitAckTimer);
+      this.agentInitAckTimer = undefined;
+      this.agentInitAckFor = undefined;
+    }
     const ok = response?.subtype === 'success';
     const key = this.appliedAgentsKey ?? this.agentsKey(this.subagentDefs);
     log[ok ? 'info' : 'warn']('engine.claude', ok ? 'subagent initialize acknowledged' : 'subagent initialize rejected', { requestId, subtype: String(response?.subtype ?? '') });
@@ -1756,7 +1870,12 @@ export class ClaudeAdapter implements EngineAdapter {
       };
       this.internalCommandDone = done;
       this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: cmd }] } });
-      const timer = setTimeout(done, 8_000);
+      // 与 applyEffort 同款：超时放行的同时登记挂账，吞掉随后迟到的本地命令
+      // result（不登记就会产出幽灵 turn_end，见 staleInternalResults）。
+      const timer = setTimeout(() => {
+        this.expireInternalCommand();
+        done();
+      }, INTERNAL_COMMAND_TIMEOUT_MS);
       timer.unref?.();
     });
   }
@@ -3950,6 +4069,20 @@ export class ClaudeAdapter implements EngineAdapter {
     // 内部静默命令（/effort 等）的 result：兼现其等待，不当真回合收尾（不发 turn.ended）。
     if (this.internalCommandDone) {
       this.internalCommandDone(String(ev.result ?? ''));
+      return;
+    }
+    // **迟到回执吞帧**（幽灵 turn_end 根治）：内部命令的兜底超时已放行正文回合，
+    // 那条 result 此刻才到 —— 它属于本地斜杠命令而非模型回合，落进下面任何收尾
+    // 路径都会产出一条无 usage 的假统计行（实测 120ms「0.1s」行 + 紧接真回合）。
+    // 判据见 isStaleInternalCommandResult：零轮次零 token 零 modelUsage。
+    // 注意位置：必须在 `internalCommandDone` 快路径**之后**（未超时的正常兼现优先），
+    // 且在 `goalCommandPending` 认领与任何 emit 之前（彻底不产生任何 UI 痕迹）。
+    if (this.isStaleInternalCommandResult(ev)) {
+      this.consumeStaleInternalResult(Date.now());
+      log.info('engine.claude', 'swallowed late internal-command result (not a real turn end)', {
+        turnId: this.turnId,
+        result: String(ev.result ?? '').slice(0, 120),
+      });
       return;
     }
     // /goal 首回合 result 先于 init 认领到达的极端时序：认领防 8s 超时误报失败。
