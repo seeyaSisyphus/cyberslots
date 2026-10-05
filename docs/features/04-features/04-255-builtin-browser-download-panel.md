@@ -67,6 +67,12 @@
 
 **布局行，不是浮层**：页面是原生 `WebContentsView`，恒压 HTML 之上（airspace）—— 浮层气泡要先把网页藏起来（`webSetBounds(null)`）才看得见，而下载恰恰要求「边下边看」。抽屉插在占位 div 之下（同 `WebDebugDrawer`），靠占位收缩 + ResizeObserver 重报 bounds 让位；与调试抽屉叠放时**下载在上**（更轻更常用）。
 
+> **2026-10-05 样式升级与浮窗方案回退（本对话范围）** —— 用户先按 Chrome 截图要求把下载 UI 做成右上角悬浮小卡片，**真机实测确认该方案会隐藏底层网页**（HTML 浮层可见的前提就是把原生网页 `webSetBounds(null)` 藏起来 → 页面看似空白），用户随即裁定「上面浮出还是会遮挡网页」并要求改回底部弹出 + 升级样式。最终形态 = **底部布局行（保网页全程显示）+ 优雅现代样式**：
+> - **头部工具条** —— 品牌金 `Download` 图标 + 「近期的下载记录」（`webDownloadRecent`）+ 在途任务计数微胶囊 + 「完整的下载记录」（`webDownloadFullHistory`，点击经 `webDownloadOpenFolder` 打开下载目录）+ 清空已结束记录（垃圾桶 `IconButton`）+ 1:1 圆形关闭钮；`hidden` 门控**不再含下载态**（不再隐藏网页）。
+> - **行内信息升级** —— 左侧 `FileIcon`（`workspace/fileIcons`，IDE 文件品牌图标库，按扩展名呈现 `.zip`/`.exe`/`.pdf` 等专属图标）+ 右下角状态微徽章（进行中/暂停/中断/完成）；中间两行 = 文件名 / `3.0 MB · 2 分钟前`（`@shared/format` 的 `timeAgoHuman`）或下载进度条 + 百分比；**已完成行整行可点**直接打开文件，hover 平滑浮现操作药丸（打开/文件夹/暂停/继续/取消/重试/移除，中断态重试常显）。
+> - **新增 IPC `webDownloadOpenFolder`** —— `src/shared/ipc.ts`（常量 + 类型）+ `src/preload/index.ts` + `WebBrowserService.downloadOpenFolder`：主进程 `shell.openPath(join(app.getPath('downloads'), 'CyberSlots'))`（目录不存在先 `mkdirSync`），**落盘绝对路径不出主进程**（§7 红线不破）。
+> - **i18n** —— `panels.ts` 新增 `webDownloadRecent`（近期的下载记录 / Recent downloads）与 `webDownloadFullHistory`（完整的下载记录 / Show all downloads），中英对齐。
+
 高度：偏好值默认 240 / 最小 180 / 最大 600（可拖顶边调整，`localStorage: cs.webDownloadDrawerHeight`），**渲染高再经 `useDrawerMaxHeight` 夹紧**为「面板高 − 固定兄弟行 − 网页区保底 `DRAWER_MIN_PAGE_H = 120`」的上界，且拖动基准取渲染高（被夹紧时 = 实际高度，手柄不偏）。头部两个图标按钮（清空 / 收起）走 `IconButton`（`bare` 档，与全应用控件收口一致）。
 
 > **2026-09-23 后续演进（本对话范围）**：抽屉高度上界夹紧与 `IconButton` 迁移由后续对话补入。根因是抽屉高是 localStorage 偏好而面板外层有 `overflow-clip`：flex 先压 flex-1 的网页区（可压到 0），仍放不下的部分被**裁掉** —— 抽屉根被切、内部 `overflow-y-auto` 却仍按自身高度滚动，落在可视区外的列表永远滚不出来（真实 Chromium 探针：面板 420 高时被裁 312px、688 高时被裁 44px）。收敛为 `src/renderer/src/hooks/useDrawerMaxHeight.ts`，**与调试抽屉共用同一份数学**（禁止各写一份）。
@@ -108,10 +114,12 @@
 ## 测试与验证
 
 - `src/main/webbrowser/downloadStore.test.ts` **13 例全绿**：重名去重（含无扩展名 / 点开头文件）、状态机与未读口径（取消不置未读）、`list` 新的在前、计数三态、`markRead` 幂等、未读按会话隔离、在途不可移除、`clearTerminal` 只清本会话终态、环形回收只吃终态（在途保留）、投影剔除 `savePath` / `wcId`；
-- `src/renderer/src/components/WebDownloadDrawer.test.tsx` **8 例全绿**：打开即拉快照 + 标已读、空态文案、进行中给取消不给打开、完成给打开 + 文件夹、中断重试常显（断言 `opacity-100`）、操作只传 id、动作未生效行内提示、`canResume` 为假不给暂停按钮；
+- `src/renderer/src/components/WebDownloadDrawer.test.tsx` **9 例全绿**：打开即拉快照 + 标已读、空态文案、进行中给取消不给打开、完成给打开 + 文件夹、中断重试常显（断言 `opacity-100`）、操作只传 id、动作未生效行内提示、`canResume` 为假不给暂停按钮、**头部渲染「近期的下载记录」标题 + 底部「完整的下载记录」入口可打开目录（2026-10-05 新增）**；
 - **全量 `npx vitest run`**：`422` 个测试文件 / `3564` 项中 `3563` 通过，唯一失败 `src/main/engine/claude/resolveClaude.test.ts` 为本机 `settings.json` 模型映射漂移（既有环境依赖失败，与本轮改动无关）；
 - `npm run typecheck`（Node + Web 双配置 + `hooks-guard` 540 文件 + `check-reuse` 951 文件 / R1 47 符号 / R2 shared 纯净性）零错误零警告通过。
 
-**改动** = `src/main/webbrowser/downloadStore.ts`（新）+ `WebBrowserService.ts`（will-download 接线 + 下载段 + buildState + IPC 注册 + destroyGroup 清缓存）+ `src/shared/webBrowser.ts` + `src/shared/ipc.ts` + `src/preload/index.ts` + `src/renderer/src/store/chatStore.ts` + `src/renderer/src/components/WebDownloadDrawer.tsx`（新）+ `WebBrowserPanel.tsx` + `src/renderer/popup.html` + `src/renderer/src/popup/main.ts` + `src/renderer/src/i18n/domains/panels.ts` + 两个新测试文件 + `AGENTS.md` 契约 197。
+**改动** = `src/main/webbrowser/downloadStore.ts`（新）+ `WebBrowserService.ts`（will-download 接线 + 下载段 + buildState + IPC 注册 + destroyGroup 清缓存 + `downloadOpenFolder`）+ `src/shared/webBrowser.ts` + `src/shared/ipc.ts` + `src/preload/index.ts` + `src/renderer/src/store/chatStore.ts` + `src/renderer/src/components/WebDownloadDrawer.tsx`（新）+ `WebBrowserPanel.tsx` + `src/renderer/popup.html` + `src/renderer/src/popup/main.ts` + `src/renderer/src/i18n/domains/panels.ts` + 两个新测试文件 + `docs/agents/browser-computer.md` 契约 197。
+
+**2026-10-05 增量改动（本对话范围）** = `WebDownloadDrawer.tsx`（样式升级）+ `WebDownloadDrawer.test.tsx`（+1 例）+ `WebBrowserPanel.tsx`（浮窗回退为底部布局行）+ `src/shared/ipc.ts` / `src/preload/index.ts` / `WebBrowserService.ts`（`webDownloadOpenFolder`）+ `src/renderer/src/i18n/domains/panels.ts`（`webDownloadRecent` / `webDownloadFullHistory`）+ `docs/agents/browser-computer.md` 契约 197 正文更新（底部布局行口径）。
 
 > [← 返回总览](../index.md)

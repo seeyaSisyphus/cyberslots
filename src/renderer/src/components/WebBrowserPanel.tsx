@@ -164,7 +164,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   }, []);
   const [editingAnn, setEditingAnn] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  /** 下载抽屉（与调试抽屉同款布局行：插在占位 div 之下，页面可见性不中断）。 */
+  /** 底部下载抽屉（插在占位 div 之下，页面可见性不中断）。 */
   const [downloadOpen, setDownloadOpen] = useState(false);
   // 录制复核弹层（停录即弹）：步骤清单只在弹层里出现 —— 录制期间页面零占位
   // （底部步骤条会压缩 WebContentsView 视口高度），实时反馈交给页内控制条。
@@ -504,7 +504,6 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       zIndex: 50,
     };
   };
-
   return (
     // 不加 shrink-0：dockFocus/侧栏展开会让 DockReveal 轨道变窄，这里必须实际收缩；
     // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
@@ -929,7 +928,6 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           </>,
           document.body,
         )}
-
         {/* 书签条（受 showBookmarks 控制；无 view 且无书签时隐藏） */}
         {showBookmarks && (hasView || bookmarks.length > 0) && (
           <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 py-0.5 text-[11px]">
@@ -1113,9 +1111,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           <WebPasswordSaveDialog />
         </div>
       )}
-
-      {/* 下载抽屉（在调试抽屉之上：更轻更常用；同为布局行，占位 div 自动收缩） */}
+      {/* 下载抽屉（在调试抽屉之上：更轻更常用；同为布局行，占位 div 自动收缩，网页保持显示不黑屏） */}
       {downloadOpen && <WebDownloadDrawer sessionId={sessionId} onClose={() => setDownloadOpen(false)} />}
+
       {/* 调试抽屉（Console/网络/Storage + DOM 拾取；插入后占位 div 自动收缩，ResizeObserver 重报 bounds） */}
       {drawerOpen && hasView && <WebDebugDrawer sessionId={sessionId} />}
 

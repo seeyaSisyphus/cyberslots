@@ -57,14 +57,16 @@ import type {
   WindowAppearance,
   ScriptExplanation,
   WorkspaceInfo,
+  WorkflowAgentTranscript,
+  TowerSnapshot,
+TowerBranchList,
 } from './types';
 import type { DevicePerformanceMetrics } from './deviceMetrics';
 import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
-
+import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
 export const IPC = {
   // renderer → main (invoke/handle)
   sessionCreate: 'session:create',
@@ -81,6 +83,7 @@ export const IPC = {
   /** 主进程就地改写落库的赛马结果卡（人工放行后的交付态翻案）。 */
   sessionRaceResultPatch: 'session:race-result-patch',
   sessionMarkPlanImplemented: 'session:mark-plan-implemented',
+  sessionWorkflowTranscript: 'session:workflow-transcript',
     sessionSetSubagentModel: 'session:set-subagent-model',
 
   sessionSetEffort: 'session:set-effort',
@@ -111,6 +114,9 @@ export const IPC = {
   sessionGoalSet: 'session:goal-set',
   sessionGoalControl: 'session:goal-control',
   sessionSetSwarm: 'session:set-swarm',
+  sessionSetTower: 'session:set-tower',
+  sessionTowerSnapshot: 'session:tower-snapshot',
+  sessionTowerBranches: 'session:tower-branches',
   sessionMarkRead: 'session:mark-read',
   sessionSetArchived: 'session:set-archived',
   sessionSetPinned: 'session:set-pinned',
@@ -350,6 +356,8 @@ export const IPC = {
   webDownloadMarkRead: 'web:download-mark-read',
   /** 弹出窗 chrome 工具条：请求主窗渲染层开下载抽屉（经 webShortcut 转发）。 */
   webDownloadDrawerToggle: 'web:download-drawer-toggle',
+  /** 打开浏览器下载目录（Downloads/CyberSlots；路径不出主进程）。 */
+  webDownloadOpenFolder: 'web:download-open-folder',
   // 调试抽屉（console/network 捕获、localStorage、DOM 拾取）
   webDebugSnapshot: 'web:debug-snapshot',
   webDebugWatch: 'web:debug-watch',
@@ -386,6 +394,9 @@ export const IPC = {
   webDownloadEvent: 'web:download-event',
   webShortcut: 'web:shortcut',
   webDebugEvent: 'web:debug-event',
+  /** 网页通知（页面 Notification/setAppBadge 经主世界注入层回传；独立通道，
+   *  **不进通知中心**）。 */
+  webNotify: 'web:notify',
   // 受管桌面（computer use 工具服务层；settings.computerUse 开关控制）
   computerGetState: 'computer:get-state',
   computerEnsure: 'computer:ensure',
@@ -618,9 +629,14 @@ export interface WorktreeMergePrecheckEntry {
   /** 基分支当前检出处（finalize 走 ff-only merge）；null = 未检出
    * （finalize 走 update-ref CAS，不碰任何工作树）。 */
   baseCheckedOutAt: string | null;
-  /** 源目录（基分支检出处）与本次合流触及文件重叠的未提交改动清单：
-   *  非空 = ff 会被 git 原生拒绝 —— 面板据此提前阻断并点名，而非点完才报错。 */
+  /** 源目录（基分支检出处）与本次合流触及文件**类型对撞**的未提交改动清单
+   *（合流新增 ∩ 未跟踪、合流删除 ∩ 用户改动、rename/子模块等无法自动处置的
+   *  形态）：非空 = 面板阻断并点名，须回源目录提交或 stash。 */
   baseDirtyFiles?: string[];
+  /** 源目录与本次合流触及文件**纯修改型重叠**的未提交改动清单（合流 M ∩ 用户
+   *  已跟踪修改）：不阻断 —— finalize 走「临时 stash → ff → apply 恢复」自动
+   *  通道（行级冲突全回滚），面板如实披露将临时收起。 */
+  baseAutoStashFiles?: string[];
 }
 
 /** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
@@ -669,6 +685,9 @@ export interface WorktreeMergeFinalizeEntry {
   status: 'done' | 'error';
   /** 基分支 ff 后的新 tip（done 时）。 */
   baseTip?: string;
+  /** 本次 ff 临时收起并在合流后自动恢复的源目录未提交改动文件数（0/缺省 = 未动用
+   *  自动 stash 通道）—— 公告据此如实披露。 */
+  autoStashCount?: number;
   error?: string;
 }
 
@@ -1310,6 +1329,12 @@ export interface CyberSlotsApi {
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
   /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */
   sessionMarkPlanImplemented(sessionId: string, messageId: string): Promise<boolean>;
+  /** Workflow 子代理执行过程：按需读取该 agent 的逐字转录（读盘、尾部窗口）。 */
+  sessionWorkflowTranscript(
+    sessionId: string,
+    messageId: string,
+    agentId: string,
+  ): Promise<WorkflowAgentTranscript>;
   /** 就地改写落库的赛马结果卡（交付态翻案：人工放行后把卡从「未交付」改为
    *  「已交付（人工放行）」）。返回 true = 主进程确有该 raceId 的卡且已改写；
    *  false = 无卡（属首次交付，调用方走正常落库路径）。 */
@@ -1357,6 +1382,17 @@ export interface CyberSlotsApi {
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
   /** 原生 swarm 模式开关（kimi KAP agent_config.swarm_mode）。 */
   sessionSetSwarm(sessionId: string, active: boolean): Promise<void>;
+  /** 原生塔模式开关（kimi KAP agent_config.tower_mode / tower_base）。
+   *  **错误原样透出**：塔是工作区级单例，四种失败（实验开关未开 / 特性未装配 /
+   *  非主 agent / 别的忙会话持有）由渲染层按类型化特征归因展示。 */
+  sessionSetTower(sessionId: string, active: boolean, base?: string): Promise<void>;
+  /** 塔快照补拉（会话水合 / 切会话 / 展开看板时）：状态类数据的补拉通道，
+   *  缺它即「切会话/冷启动/重连后行条与看板丢失」。 */
+  sessionTowerSnapshot(sessionId: string): Promise<TowerSnapshot | null>;
+  /** 塔基准分支候选（开塔弹层的下拉数据源）。只读列举该会话工作目录所在仓库的
+   *  **本地分支** + 当前分支；失败态经 `TowerBranchList.reason` 如实区分，
+   *  **绝不谎报空列表**（那会让用户以为仓库干净，转而去别处找原因）。 */
+  sessionTowerBranches(sessionId: string): Promise<TowerBranchList>;
   sessionMarkRead(sessionId: string): Promise<void>;
   /** 归档/还原：归档仅从侧栏隐藏，数据与引擎会话全保留（区别于删除）。 */
   sessionSetArchived(sessionId: string, archived: boolean): Promise<void>;
@@ -1710,6 +1746,8 @@ export interface CyberSlotsApi {
   webDownloadMarkRead(sessionId: string): Promise<void>;
   /** 弹出窗工具条：请求主窗渲染层开下载抽屉（抽屉只住主窗）。 */
   webDownloadDrawerToggle(sessionId: string): Promise<void>;
+  /** 打开浏览器下载目录（Downloads/CyberSlots）。 */
+  webDownloadOpenFolder(): Promise<boolean>;
   /** 订阅下载增量推送（新增 / 进度节流 / 终态 / 移除）。 */
   onWebDownloadEvent(listener: (e: WebDownloadEvent) => void): () => void;
   /** 主题背景色同步（view 加载前/导航中空白区跟随主题）。 */
@@ -1765,6 +1803,8 @@ export interface CyberSlotsApi {
   onWebRecordingEvent(listener: (e: WebRecordingEvent) => void): () => void;
   /** 订阅 view 内白名单快捷键（地址栏聚焦/查找条/Esc 让位）。 */
   onWebShortcut(listener: (e: WebShortcutEvent) => void): () => void;
+  /** 订阅网页通知（页面 Notification 经主世界注入层回传；独立通道，不进通知中心）。 */
+  onWebNotify(listener: (e: WebNotifyEvent) => void): () => void;
   /** 引擎事件订阅：主进程 16ms 合批后一次可能送来单条或数组。 */
   onEngineEvent(listener: (e: EngineEventEnvelope | EngineEventEnvelope[]) => void): () => void;
   /** 系统通知点击 → 主进程要求定位到某会话（sessionId）。 */
