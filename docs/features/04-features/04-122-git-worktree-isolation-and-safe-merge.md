@@ -202,6 +202,11 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
      - **移动端（`WorktreeMergeSheet.tsx`）**：严格依循移动端 While-Editing 规范，仅在有内容且聚焦（`commitTitle.length > 0 && titleFocused`）时浮现清空按钮；未聚焦浏览态绝对隐藏以保持界面纯净不遮挡长文本；按钮采用外层 $28\text{px} \times 28\text{px}$ 舒适触控区与内层 $16\text{px}$ 柔和圆盘设计，关键挂载 `onPointerDown={(e) => e.preventDefault()}` 阻止输入框默认失焦导致键盘收起或点击事件被吞噬，触发 `haptics.impact('light')` 轻震反馈并保持聚焦；
      - **避让与多语言**：双端输入框右侧显式预留内边距（桌面 `pr-7` / 移动端 `pr-8`）防止长标题与叉号叠碰；补齐桌面端与移动端四处 i18n 词条（`worktreeMergeClearTitle`）；
    - **自动化单测守护**：`WorktreeMergePanel.test.tsx` 扩充 hover、unhover、focus 显隐与点击清空并保留 focus 单测（9/9 PASS）；`WorktreeMergeSheet.test.tsx` 扩充 focus 唤出、blur 隐藏、pointerdown 防失焦与点击清空保留 focus 单测（16/16 PASS）。
+10. **移动端合流抽屉 dirty 态提交输入与动作钮钉底，根治软键盘抬起遮挡（`mobile/src/components/WorktreeMergeSheet.tsx`，2026-10-05 收口，契约 180）**：
+    - **痛点根因（功能设计遗漏）**：dirty 态把提交标题输入框与「立即提交 / 让 AI 提交」两枚动作钮留在滚动区内。软键盘抬起时 `Sheet` 已正确地把卡片抬到键盘上方并扣成 `82vh - inset`，但滚动区里 `max-h-[38vh]` 的文件清单不随卡片缩小，把输入框与按钮顶出卡片下沿 —— 正好压在键盘后面；契约 180 此前只钉了「清单不截断」，漏了「输入与动作钮不参与卡片扣高」这一半。
+    - **改法（钉底操作区）**：把 dirty 态的标题输入框与两枚动作钮整体移出滚动区，改为卡片直接子节点的 `shrink-0 px-4 pb-4` 钉底操作区；卡片高度压缩只作用于文件清单滚动区，输入框与按钮始终留在键盘上方。与既有 `ExportSheet` / `RaceTuneSheet` / `SessionPickerSheet` 的「滚动区 `min-h-0 flex-1` + 底栏 `shrink-0`」范式同源，未给 `Sheet` 公共壳新增 API。
+    - **回归锚点（`WorktreeMergeSheet.test.tsx`）**：为该用例铺设 `visualViewport` 键盘几何环境（jsdom 原生无该 API，不铺设时 `useKeyboardInset` 恒 0、键盘路径不可测），断言卡片被抬到键盘上方并扣掉键盘高度后：标题输入与两枚动作钮**不在**滚动容器内、其容器为卡片直接子节点且含 `shrink-0`（不参与 flex 压缩）。对旧结构实测转红（`scroll.contains(input) === true`），对修复后转绿。
+    - **验证**：`WorktreeMergeSheet.test.tsx` 17/17 PASS；键盘避让 + 兄弟抽屉 6 文件 44/44 PASS；移动端全量 190/191 文件、1240/1241 用例 PASS（唯一失败 `ArchivePage.searchSwipe.test.tsx` 已在干净树复现为存量失败，与本次无关）；`typecheck:mobile` 0 错误；`scope:check` 通过。Chromium 真机视口（412×915 + 320px 键盘）像素级对账：修复前输入框底 657 / 键盘顶 595（被盖 62px）、「立即提交」底 710（被盖 115px）、「让 AI 提交」底 755（被盖 160px）；修复后三者分别为 481 / 534 / 579，全部落在键盘上方，文件清单仍可独立滚动。
 ---
 ## 4. 关键改动文件
 
@@ -221,6 +226,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `mobile/src/rpc/protocol.ts` / `mobile/src/rpc/client.ts` | 移动端 Worktree 合流协议类型与 30s 动态超时覆盖 |
 | `mobile/src/components/WorktreeMergeSheet.tsx` | 移动端贴底合流抽屉组件：全量镜像桌面状态机、无硬线视觉规范、提交标题输入框 focus 唤出 clear 清空按钮（pointerdown 防失焦 + haptics 反馈 + 光标保留）、Button Morphing 就地微动效与 600ms 自动关闭；移除 20 项截断，清单全量渲染 + 38vh 独立滚动 |
 | `mobile/src/components/WorktreeMergeSheet.test.tsx` | 移动端合流抽屉单元测试（覆盖 loading / dirty 自定义标题与 clear 按钮 focus 唤出防失焦 / conflict 两段放弃 / mergeable / cleanup 置灰 / quickCommit noop / 成功态按钮就地变形 / 600ms 延迟自动收起 / 大量清单全量渲染与独立滚动，16/16 PASS） |
+| `mobile/src/components/WorktreeMergeSheet.tsx`（2026-10-05 收口） | dirty 态提交标题输入与「立即提交 / 让 AI 提交」两枚动作钮移出滚动区，改为卡片直接子节点 `shrink-0` 钉底操作区；卡片扣高（键盘抬起 82vh-inset）只压缩文件清单滚动区，根治输入框与按钮被顶出卡片下沿压在键盘后面（契约 180 收口） |
+| `mobile/src/components/WorktreeMergeSheet.test.tsx`（2026-10-05 收口） | 新增「dirty 态键盘抬起」回归锚点：铺设 `visualViewport` 键盘几何环境，断言输入与两枚动作钮不在滚动容器内、其容器为卡片直接子节点且 `shrink-0`（对旧结构可红；现 17/17 PASS） |
 | `src/renderer/src/components/WorktreeToggle.tsx` | 桌面端 Worktree 隔离开发开关组件 |
 | `src/renderer/src/components/WorktreeBranchPicker.tsx` | 桌面端已有任务分支附着选择器 |
 | `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 提交标题 hover/focus 浮现 clear 清空按钮及 Tip 悬浮提示、dirty 快速提交（done/noop 反馈）与一键合流控制；清单全量展示 + 56 行独立滚动 |
@@ -298,5 +305,10 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 运行 `npx vitest run test/i18nParity.test.ts`，多语言词条对账通过（6/6 PASS，覆盖双端中英文与占位符对齐）；
    - 实施契约 203 可失败性自检：临时反转移动端 `pointerdown.defaultPrevented` 断言与桌面端悬浮状态，确认测试精准变红；
    - 在 `AGENTS.md` 沉淀第 296 条契约「双端输入框一键清空显隐与防失焦及触觉反馈契约（强制）」。
+12. **移动端合流抽屉 dirty 态钉底与软键盘避让收口验证（2026-10-05 收口，契约 180）**：
+    - 运行 `npx vitest run mobile/src/components/WorktreeMergeSheet.test.tsx`，17 项用例全量通过（17/17 PASS，含新增「dirty 态键盘抬起：标题输入与动作钮钉底常驻滚动区之外，卡片扣高只压缩文件清单」）；
+    - 实施契约 203 可失败性自检：对修复前的旧结构跑同一条用例，精准转红（`expected true to be false`，即输入框仍被困在滚动容器内），修复后转绿；
+    - 键盘避让 + 兄弟抽屉（`Sheet.keyboard` / `KeyboardInsetSpacer` / `KeyboardInsetSpacer.vk` / `FolderBrowser` / `WorkspaceSheet`）6 文件 44/44 PASS；`npm run typecheck:mobile` 0 错误；`npm run scope:check` 通过；
+    - Chromium 真机视口（412×915 + 320px 键盘）像素级对账：修复前输入框底 657 / 键盘顶 595（被盖 62px）、「立即提交」底 710（被盖 115px）、「让 AI 提交」底 755（被盖 160px）；修复后三者分别为 481 / 534 / 579，全部落在键盘上方，文件清单仍可独立滚动。
 ---
 > [← 返回功能索引](../index.md)
