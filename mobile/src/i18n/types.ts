@@ -476,6 +476,24 @@ export interface MobileTranslations {
   engineDefaultFollow: string;
   engineCatalogFailed: string;
   engineCatalogStale: string;
+  // 模型展示管理（与桌面设置页 ModelVisibility 同源；键名与桌面同名，
+  // 占位符由 test/i18nParity.test.ts 自动比对）
+  mvTitle: string;
+  mvShown: string;
+  mvHideAll: string;
+  mvShowAll: string;
+  mvHideModel: string;
+  mvShowModel: string;
+  mvEmpty: string;
+  mvEntryLabel: string;
+  mvReadOnly: string;
+  mvCurrentModelNote: string;
+  ocHideHint: string;
+  ompHideHint: string;
+  ocSearchModel: string;
+  ocNoMatch: string;
+  /** 清空搜索框（**不可**复用 `close`：同屏两个「关闭」会让读屏用户无法分辨）。 */
+  mvClearSearch: string;
   engineSystemPrompt: string;
   subagentModels: string;
   subagentScopeEngineHint: string;

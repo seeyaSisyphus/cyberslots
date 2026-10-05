@@ -1339,9 +1339,25 @@ export type RemoteEngineSettingsCatalog = Partial<
       presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
+      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
+       *
+       *  `models` 是给选择器用的、已滤掉黑名单 —— 管理列表**不能**用它渲染：
+       *  刚隐藏的模型会当场从列表消失，用户再也点不回来（无法取消隐藏）。
+       *  缺省（不下发该键）= 该引擎无展示管理面，或桌面版本较旧。 */
+      visibility?: { rows: RemoteVisibilityRow[] };
     }
   >
 >;
+
+/** 模型展示管理行（`visibility.rows`）：与桌面设置页的 `VisibilityRow` 同形同源。
+ *  `label` 是**裸展示名**，provider 分组靠 `providerID`/`providerName`，严禁切分 label。 */
+export interface RemoteVisibilityRow {
+  slug: string;
+  providerID: string;
+  providerName: string;
+  label: string;
+  contextWindow?: number;
+}
 
 export type STTProviderType = 'tencent-asr' | 'gemini-vertex';
 
@@ -1462,6 +1478,13 @@ export interface PublicSettings {
   contextFallbackRules?: ContextFallbackRule[];
   /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
   cronParallelConcurrency?: number;
+  /** 模型展示管理黑名单（opencode / omp）：设置页据此渲染每行的隐藏态。
+   *
+   *  **恒下发数组**（未设置 = `[]`）：手机端靠 `undefined` 与 `[]` 区分
+   *  「桌面版本较旧、没这个功能」（只读态）与「有功能、当前一个都没隐藏」（可写）。
+   *  写入 = **整体替换**（黑名单是集合，取消隐藏必须真的从集合里移除）。 */
+  opencodeHiddenModels?: string[];
+  ompHiddenModels?: string[];
 }
 
 /** 满窗降切规则（settings.contextFallbackRules）。 */
@@ -1474,9 +1497,11 @@ export interface ContextFallbackRule {
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。
  *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
- *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。 */
+ *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。
+ *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）同样排除：写入走
+ *  `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1486,7 +1511,17 @@ export type PublicSettingsPatch = Partial<
   engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
   stt?: PublicSTTSettingsPatch;
   deviceMonitor?: Partial<DeviceMonitorSettings>;
+  /** 模型展示黑名单：**增量**写（`{add,remove}`），主进程对权威当前值合并。
+   *  不是整表 —— 整表会替用户没看过的 slug 做断言并静默抹掉另一端的改动。 */
+  opencodeHiddenModelsDelta?: HiddenModelsDelta;
+  ompHiddenModelsDelta?: HiddenModelsDelta;
 };
+
+/** 模型展示黑名单增量（与 `@shared/remote` 的 `HiddenModelsDelta` 同构）。 */
+export interface HiddenModelsDelta {
+  add?: string[];
+  remove?: string[];
+}
 
 export interface RemoteCronTask {
   id: string;

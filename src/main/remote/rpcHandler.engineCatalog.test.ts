@@ -5,7 +5,7 @@
  * readClaudeAliasModelMap）：少了这份投影，桌面显示 `k3-256k`、手机回落别名 `opus`，
  * 两端对同一个槽位说出不同的模型名 —— 正是本轮要消灭的跨端口径分叉。
  */
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: { getPath: () => 'C:/tmp/cyberslots-test', on: () => undefined, whenReady: () => Promise.resolve() },
@@ -31,14 +31,27 @@ vi.mock('../engine/omp/resolveOmp', () => ({ fetchOmpCatalogCached: async () => 
 
 import type { RemoteEngineSettingsCatalog } from '@shared/remote';
 import type { AppSettings } from '@shared/types';
-import { RpcHandler, type RpcCtx } from './rpcHandler';
+import { RpcHandler, invalidateEngineSettingsCatalog, type RpcCtx } from './rpcHandler';
 
 const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
 
-function makeRpc(): RpcHandler {
+/** opencode 目录桩（默认空）：管理面用例按需改写。 */
+let ocModels: Array<{ slug: string; providerID: string; providerName: string; modelID: string; displayName?: string; contextWindow?: number }> = [];
+
+/** 聚合目录是**模块级**缓存（60s TTL）：不清就会让后一个用例读到前一个的目录 ——
+ *  这正是「目录桩改了却看不到变化」的假红来源。 */
+beforeEach(() => {
+  ocModels = [];
+  invalidateEngineSettingsCatalog();
+});
+
+/** 最小 RpcHandler 夹具。`extra` 覆盖 settings（黑名单等）；
+ *  opencode 段由 `ocModels` 喂（`segUsable` 要求无 error → 段可用）。 */
+function makeRpc(extra: Partial<AppSettings> = {}): RpcHandler {
   return new RpcHandler({
-    settings: { get: () => ({ language: 'zh', remote: { enabled: false } }) as unknown as AppSettings } as never,
+    settings: { get: () => ({ language: 'zh', remote: { enabled: false }, ...extra }) as unknown as AppSettings } as never,
     sessions: { list: () => [] } as never,
+    opencodeHost: { getCatalog: async () => ({ models: ocModels, defaults: {} }) } as never,
     notifications: {} as never,
     cron: {} as never,
     registry: {} as never,
@@ -57,5 +70,53 @@ describe('engine.settingsCatalog — claude 别名映射投影', () => {
     expect(catalog.claude?.models.find((m) => m.value === 'default')?.label).toBe('Default（跟随登录）');
     // 别名槽位行仍用内置展示名（真实模型名只走 modelLabels，不污染主模型下拉）。
     expect(catalog.claude?.models.find((m) => m.value === 'opus')?.label).toBe('Claude Opus');
+  });
+});
+
+/**
+ * 模型展示管理面（`visibility.rows`）—— 手机端「隐藏显示的模型」的唯一数据源。
+ *
+ * 最要紧的一条：**被隐藏的模型必须仍出现在管理面里**。`models`（选择面）是过滤过的，
+ * 若管理列表也读它，用户隐藏一个模型后该行当场消失、再也点不回来 —— 一次点击就是单向门。
+ * 故管理面另给一份**未过滤**的行。这条用例就是该性质的回归锚点。
+ */
+describe('engine.settingsCatalog — 模型展示管理面', () => {
+  it('★ 被隐藏的模型：选择面滤掉、管理面仍在（否则永远无法取消隐藏）', async () => {
+    ocModels = [
+      { slug: 'prov/x', providerID: 'prov', providerName: 'Prov', modelID: 'x', displayName: 'Model X' },
+      { slug: 'prov/y', providerID: 'prov', providerName: 'Prov', modelID: 'y', displayName: 'Model Y' },
+    ];
+    const catalog = (await makeRpc({ opencodeHiddenModels: ['prov/x'] } as never)
+      .handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
+
+    // 选择面：隐藏项不出现（手机端模型下拉不该提供它）。
+    expect(catalog.opencode?.models.map((m) => m.value)).toEqual(['prov/y']);
+    // 管理面：隐藏项**必须在**，且另一项也在（全量）。
+    expect(catalog.opencode?.visibility?.rows.map((r) => r.slug)).toEqual(['prov/x', 'prov/y']);
+  });
+
+  it('管理面行是**裸展示名**与 provider 分组字段（不是选择面的「provider / 模型」预拼串）', async () => {
+    ocModels = [
+      { slug: 'prov/x', providerID: 'prov', providerName: 'Prov Friendly', modelID: 'x', displayName: 'Model X' },
+    ];
+    const catalog = (await makeRpc().handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
+    const row = catalog.opencode?.visibility?.rows[0];
+    expect(row).toMatchObject({ slug: 'prov/x', providerID: 'prov', providerName: 'Prov Friendly', label: 'Model X' });
+    // 选择面的 label 是预拼串；管理面绝不能复用它（展示名本身可能含 " / "，切了就劈成两半）。
+    expect(catalog.opencode?.models[0]?.label).toBe('Prov Friendly / Model X');
+    expect(row?.label).not.toContain(' / ');
+  });
+
+  it('展示名缺失时回落 modelID', async () => {
+    ocModels = [{ slug: 'prov/z', providerID: 'prov', providerName: 'Prov', modelID: 'z' }];
+    const catalog = (await makeRpc().handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
+    expect(catalog.opencode?.visibility?.rows[0]?.label).toBe('z');
+  });
+
+  it('无展示管理面的引擎不下发 visibility（codex/kimi/claude/dsh/antigravity）', async () => {
+    const catalog = (await makeRpc().handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
+    for (const engine of ['codex', 'kimi', 'claude', 'dsh', 'antigravity'] as const) {
+      expect(catalog[engine]?.visibility, `${engine} 不该有 visibility`).toBeUndefined();
+    }
   });
 });

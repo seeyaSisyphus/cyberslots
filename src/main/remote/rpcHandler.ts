@@ -22,13 +22,17 @@ import { inferDeathHypothesis } from '@shared/bootTrace';
 import { extractFileChips } from '@shared/fileChips';
 import { sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import {
+  hiddenModelsChanged,
+  isRemoteEventVisible,
   isRemoteVisible,
   pathBaseName,
   pathKey,
+  resolveHiddenModelsDeltaPatch,
   sessionProjectKey,
   type EngineInfo,
   type PublicSettings,
   type RemoteCronTask,
+  type SettingsWritePatch,
   type RemoteFsListing,
     type RemoteFsNode,
     type RemoteFsTreeResult,
@@ -298,14 +302,18 @@ function termDim(v: unknown): number | undefined {
 
 const NONCE_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
-/** 手机端可修改的公开设置白名单消毒。只允许改 PublicSettings 投影出来的字段，
- *  且嵌套对象必须与当前值合并，避免把 vision.apiKey / browserUse 内部字段冲掉。 */
 const REMOTE_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
 
-export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<AppSettings> | null {
+/** 手机端可修改的公开设置白名单消毒。只允许改 PublicSettings 投影出来的字段，
+ *  且嵌套对象必须与当前值合并，避免把 vision.apiKey / browserUse 内部字段冲掉。
+ *
+ *  返回值是 `SettingsWritePatch`：除最终设置值外，还可能携带 `*Delta` **命令字段**
+ *  （此处只校验形状、原样透传，由调用方 `resolveHiddenModelsDeltaPatch` 对权威当前值
+ *  合并成最终数组并剥离）。 */
+export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): SettingsWritePatch | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const p = raw as Record<string, unknown>;
-  const patch: Partial<AppSettings> = {};
+  const patch: SettingsWritePatch = {};
 
   if (p.language !== undefined) {
     if (p.language === 'zh' || p.language === 'en') patch.language = p.language;
@@ -501,6 +509,52 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
     if (!Array.isArray(p.builtinAgentSwitches) || p.builtinAgentSwitches.some((v) => typeof v !== 'string')) return null;
     patch.builtinAgentSwitches = p.builtinAgentSwitches as string[];
   }
+  // 模型展示黑名单（opencode / omp）：**整体替换**语义（集合即全集），与桌面
+  // `saveSettings({ opencodeHiddenModels: next })` 逐字同口径 —— 桌面端持久化整表，
+  // 手机端也必须整表，两端才是同一个语义（契约 46 的增量合并针对的是 engineDefaults/
+  // subagentRoles 那类「按引擎分片」的映射，扁平数组不是那个形状）。
+  //
+  // 形状非法 → 整 patch 拒绝（同 builtinAgentSwitches 的「不产生半截写入」口径）。
+  // **空数组必须原样放行成 `[]`，绝不能收敛成 undefined**：`undefined` 是「未提供」
+  // （SettingsStore.set 的 `{...get(), ...clean}` 会保留旧值），把它当「清空」会让
+  // 手机端「全部显示」变成静默 no-op —— 用户点了、界面回弹、黑名单一个没少。
+  // 这与相邻 sanitizeBuiltinAgentSwitches 的 `out.length ? out : undefined` 惯例
+  // **刻意相反**：那边 undefined = 不注入任何变量（等价语义），这边 `[]` 与
+  // undefined 语义不同（「全显示」≠「未提供」），不可照抄。
+  // 模型展示黑名单（opencode / omp）：**逐 slug 增量**写，主进程对权威当前值合并。
+  //
+  // 为什么不是整表（这是跨端同步正确性的关键，勿改回整表）：用户的动作是「点某一行
+  // 的眼睛」，他从未检视数组里另外那几百项；整表写入等于替他没看过的每一项都做断言，
+  // 一旦另一端在此期间改了别的 slug，这次整表就把对方静默抹掉 —— 且**两端会一致地
+  // 显示错误结果**（主进程权威、两端都忠实投影），任何「比对两端快照」的验收都抓不到。
+  // 整表还必然夹带**派生元素**：桌面 `ModelVisibility.persist()` 会拿本地目录对整个
+  // 全局数组做「清理不在目录里的残留」，而本地目录可以是残缺的
+  //（`loadOpencodeCatalog` 把失败也缓存成 `{models: []}`，chatStore.ts:1581）——
+  // 目录一缺，别人隐藏的模型就被顺手 GC 掉。增量写不碰没点过的 slug，这条通道从根上不存在。
+  //
+  // 形状非法 → 整 patch 拒绝（同 builtinAgentSwitches 的「不产生半截写入」口径）。
+  // 合并后的空数组如实落 `[]`（不收敛成 undefined）：黑名单是**两态**
+  //（「一个都不隐藏」≠「未配置」），收敛成 undefined 会让「全部显示」变成静默 no-op
+  //（`SettingsStore.set` 的 `{...get(), ...clean}` 会保留旧值）。这与相邻
+  // `sanitizeBuiltinAgentSwitches` 的 `out.length ? out : undefined` 惯例**刻意相反** ——
+  // 那边 undefined 与 `[]` 等价（都不注入 env），不可照抄。
+  // 形状校验：delta 必须是 `{add?: string[], remove?: string[]}`。
+  // **不在这里合并** —— 合并真源是 @shared/remote 的 `resolveHiddenModelsDeltaPatch`
+  //（与桌面 IPC.settingsSet 同一份实现），由调用方对**权威当前值**应用；
+  // sanitize 里看不到「合并基准」，预合并一次会让两处实现分叉。
+  for (const key of ['opencodeHiddenModelsDelta', 'ompHiddenModelsDelta'] as const) {
+    const raw = p[key];
+    if (raw === undefined) continue;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const d = raw as Record<string, unknown>;
+    for (const side of ['add', 'remove'] as const) {
+      const v = d[side];
+      if (v === undefined) continue;
+      if (!Array.isArray(v) || v.some((s) => typeof s !== 'string')) return null;
+    }
+    // 形状合法 → 原样透传命令字段（值域裁剪与合并由 resolveHiddenModelsDeltaPatch 做）。
+    patch[key] = d as never;
+  }
   if (p.subagentRoles !== undefined) {
     // 只做类型粗筛：逐引擎合并的唯一真源在 SettingsStore.set（mergeSubagentRolesPatch）。
     // 这里**绝不能**再预合并一次——「清空某引擎」是用删键表达的，预合并的结果再进
@@ -617,6 +671,26 @@ let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
 const ENGINE_CATALOG_FRESH_MS = 60_000;
 let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog } | null = null;
 let engineCatalogLoading: Promise<RemoteEngineSettingsCatalog> | null = null;
+
+/** 作废聚合目录缓存（模块级，故导出为函数供**两条写入路径**调用：手机 RPC
+ *  `settings.update` 与桌面 `IPC.settingsSet`）。
+ *
+ *  为什么必须：`visibility.rows` 与 `models` 都随隐藏黑名单变化，而缓存 TTL 是 60s。
+ *  一端刚隐藏一个模型、另一端立刻拉目录会命中旧缓存 → 看到改动前的目录，用户侧表现为
+ *  「开关点了没反应 / 列表不更新」。目录探测本身是秒级重操作，故这里只作废、不预热。
+ *
+ *  **世代号**（不只是置空）：置空只管「已有缓存」，管不住**在途加载** —— 在途那份 build
+ *  读的是作废前的 settings，落地时若只看「缓存为空」就会把旧目录重新装回去、还白拿
+ *  60s TTL（用户隐藏后整整一分钟看不到变化）。世代号让在途结果自知过期、拒绝装缓存。 */
+let engineCatalogGeneration = 0;
+/** 在途那次 build 所属的世代（与 `engineCatalogLoading` 同生命周期）。
+ *  合流前必须比对：作废后仍合流会把过期目录当成本次结果交出去。 */
+let engineCatalogLoadingGen = -1;
+
+export function invalidateEngineSettingsCatalog(): void {
+  engineCatalogGeneration += 1;
+  engineCatalogCache = null;
+}
 
 /** 单引擎目录段的**硬预算** —— 聚合目录是「快照式」的：当下拿得到什么就给什么，
  *  绝不为了等一个慢段/挂段把整包扣住。
@@ -757,13 +831,22 @@ export class RpcHandler {
       if (ctx) ctx.diag = { cache: 'hit', ageMs: Date.now() - engineCatalogCache.at };
       return engineCatalogCache.data;
     }
-    if (!force && engineCatalogLoading) {
+    if (!force && engineCatalogLoading && engineCatalogLoadingGen === engineCatalogGeneration) {
       // 与另一次加载合流：耗时含「等前一次」的时间，必须标明，否则会误判成本次加载慢。
+      // **世代号必须比对**：作废后（隐藏黑名单变更）在途那份读的是旧 settings，
+      // 合流等于把过期目录当作本次结果交给调用方 —— 手机端会看到「刚隐藏的模型还在」。
+      // 世代不符就不合流，往下走新开一次 build。
       if (ctx) ctx.diag = { cache: 'coalesced' };
       return engineCatalogLoading;
     }
     const t0 = Date.now();
+    // 世代号：作废（隐藏黑名单变更）可能发生在本次 build 的 await 期间。在途这份读的是
+    // 作废前的 settings，落地时若只看「缓存为空」就会把旧目录重新装回去、白拿 60s TTL。
+    const gen = engineCatalogGeneration;
     const load = this.buildEngineSettingsCatalog(force).then(({ data, pending }) => {
+      // 作废竞态守卫：加载期间黑名单变过 → 这份目录已过期，不装缓存（下次调用重探）。
+      // 仍把 data 返回给本次调用方（它已经等到了，给旧值好过给错误）。
+      if (gen !== engineCatalogGeneration) return data;
       engineCatalogCache = { at: Date.now(), data };
       // ── 自愈：被预算放弃的段在后台跑完后，若它**确实拿到了可用目录**，就作废
       //    本聚合缓存，让下一次调用即刻补上该段（不必等 60s 新鲜窗口过期）。
@@ -786,12 +869,16 @@ export class RpcHandler {
     });
     let tracked: Promise<RemoteEngineSettingsCatalog>;
     tracked = load.finally(() => {
-      if (engineCatalogLoading === tracked) engineCatalogLoading = null;
+      if (engineCatalogLoading === tracked) {
+        engineCatalogLoading = null;
+        engineCatalogLoadingGen = -1;
+      }
       // 成因：冷加载还是 force 重探、实际构建耗时（含各引擎目录 spawn）。
       // 线上 15.1s 那次就是这条 —— 只有数字没有成因，无法判断该不该加缓存。
       if (ctx) ctx.diag = { cache: 'miss', force, refresh, buildMs: Date.now() - t0 };
     });
     engineCatalogLoading = tracked;
+    engineCatalogLoadingGen = gen;
     return tracked;
   }
 
@@ -898,6 +985,37 @@ export class RpcHandler {
       out[engine] = {
         models,
         defaultEfforts: defaultEffortsFor(engine),
+        // 模型展示管理行（**未过滤**黑名单）：`models` 已滤掉隐藏项，手机端若拿它
+        // 渲染管理列表，刚隐藏的模型当场消失、再也点不回来。故管理面另给全量行
+        // （只给 opencode/omp —— 其余引擎没有隐藏黑名单，无此面）。
+        // label 取**裸展示名**，与桌面 SettingsView 的 VisibilityRow 同源；
+        // provider 分组靠 providerID/providerName，绝不切分 label。
+        ...(engine === 'opencode'
+          ? {
+              visibility: {
+                rows: (ocCatalog?.models ?? []).map((m) => ({
+                  slug: m.slug,
+                  providerID: m.providerID,
+                  providerName: m.providerName ?? m.providerID,
+                  label: m.displayName ?? m.modelID,
+                  ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+                })),
+              },
+            }
+          : {}),
+        ...(engine === 'omp'
+          ? {
+              visibility: {
+                rows: (ompCatalog?.models ?? []).map((m) => ({
+                  slug: m.slug,
+                  providerID: m.provider,
+                  providerName: m.providerName ?? m.provider,
+                  label: m.displayName ?? m.modelID,
+                  ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
+                })),
+              },
+            }
+          : {}),
         // claude 别名槽位 → 展示名：手机端内置代理文案「固定 opus 槽位 → {actual}」
         // 必须与桌面同源（同一个 readClaudeAliasModelMap），否则两端显示不同模型名。
         ...(engine === 'claude' && snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
@@ -1927,8 +2045,12 @@ export class RpcHandler {
    *  内部与当前值合并后写回，避免冲掉 vision/browserUse 等未投影的内部字段。 */
   private updateSettings(params: Record<string, unknown>): PublicSettings {
     const before = this.deps.settings.get();
-    const patch = sanitizeRemotePublicPatch(params, before);
-    if (!patch) throw new RemoteError(-32602, 'invalid_params');
+    const sanitized = sanitizeRemotePublicPatch(params, before);
+    if (!sanitized) throw new RemoteError(-32602, 'invalid_params');
+    // 增量命令字段 → 最终数组（对**权威当前值** before 合并），并剥离命令键。
+    // 与桌面 IPC.settingsSet 共用 @shared 的同一份实现：少接一条就会出现「一端改了、
+    // 另一端静默不生效」，或 delta 键漏进 settings.json。
+    const patch = resolveHiddenModelsDeltaPatch(before, sanitized);
     const next = this.deps.settings.set(patch);
     if (patch.language !== undefined) setMainLang(next.language);
     // 与桌面 IPC.settingsSet 同一条副作用链：手机改引擎级子代理配置，必须立刻推给
@@ -1949,8 +2071,36 @@ export class RpcHandler {
     if (patch.kimiSubagentModel !== undefined && JSON.stringify(before.kimiSubagentModel) !== JSON.stringify(next.kimiSubagentModel)) {
       this.deps.sessions.requestSubagentApply('kimi');
     }
+    this.applyHiddenModelsSideEffects(before, next);
     this.broadcastSettings(next);
     return toPublicSettings(next);
+  }
+
+  /** 模型展示黑名单变更后的副作用（**两条写入路径共用**：手机 RPC `settings.update`
+   *  与桌面 `IPC.settingsSet`）。少接一条就会出现「一端改了、另一端静默不生效」——
+   *  与 `builtinAgentSwitches` 当年踩的是同一个坑（见 ipc.ts:379 的注释）。
+   *
+   *  两件必须做的事（少任一件用户都会看到「点了没反应」）：
+   *   ① 作废聚合目录缓存：`models`（选择面）与 `visibility.rows`（管理面）都由黑名单
+   *      派生，60s TTL 内命中旧缓存会让两端都看到改动前的目录；
+   *   ② 重推各会话 runtime：手机端选择器读的是 `session.runtime.models.available`，
+   *      而它是**服务端**按黑名单过滤好的（remoteService.filterHiddenModels）——
+   *      不重推的话，刚隐藏的模型会一直留在手机端会话内的模型选择器里，直到下一次
+   *      引擎自己发 models.update（可能永远不来）。
+   *
+   *  判据用 `hiddenModelsChanged`（排序后比对）而非「键存在」：手机端每次提交都是
+   *  增量，但同一集合的重复提交不该触发几十个会话的整份 runtime 重推。 */
+  applyHiddenModelsSideEffects(before: AppSettings | undefined, next: AppSettings): void {
+    // `before` 缺省 = 该写入路径没带前值（workspace.* 等四条，本就不改黑名单）。
+    // 这里**主动容忍 undefined** 而不是靠调用点的 `if (before)`：那条守卫一旦被删掉，
+    // 就会在设置写入路径上抛 TypeError（把「改设置」整条链打断），而单测覆盖不到
+    // index.ts 的启动闭包 —— 把安全性做进被调方，删守卫也只会退化成「跳过副作用」。
+    if (!before) return;
+    if (!hiddenModelsChanged(before, next)) return;
+    invalidateEngineSettingsCatalog();
+    for (const meta of this.deps.sessions.list()) {
+      if (isRemoteEventVisible(meta)) this.deps.service.pushRuntimeFor(meta.id);
+    }
   }
 
   /** 主进程侧 settings 落库后的统一广播出口（桌面渲染层 + 在线手机端）。
