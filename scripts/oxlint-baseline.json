@@ -1,0 +1,986 @@
+{
+  "$comment": "oxlint 最小规则集（no-unused-vars / no-floating-promises）棘轮基线。只减不增 —— 新增违规一律被门禁拦下；存量修复后运行 `node scripts/lint-guard.mjs --update-baseline` 收紧。键为 `<相对路径>|<规则名>`；行号不入键（会随无关编辑漂移）。",
+  "generatedBy": "scripts/lint-guard.mjs --update-baseline",
+  "violations": [
+    {
+      "path": "mobile/src/components/ChangesStatusPill.test.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/ConnIndicator.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/cron/CronBuilder.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/ExportSheet.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/ExportSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/FolderBrowser.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/KeyboardInsetSpacer.vk.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/LiveScreenPill.test.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 2
+    },
+    {
+      "path": "mobile/src/components/LiveTicker.test.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/MdMermaid.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/QuestionPin.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/RaceArtifactSheet.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/RaceDecisionCard.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/RaceFireSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/RaceLaneSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/RaceResultCard.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/RaceStatusPill.render.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/RaceTuneSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/ServerSelectSheet.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/SessionCard.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "mobile/src/components/SessionUsageSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 3
+    },
+    {
+      "path": "mobile/src/components/SlashSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/SubagentTranscript.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/TurnParts.turnStats.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/UsageStatsTab.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/workspace/WorkspaceFilesSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/WorkspaceCreateSheet.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/WorkspaceSheet.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/components/WorktreeMergeSheet.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/hooks/useAutoUpdate.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/hooks/useForeground.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/hooks/useLinger.test.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 6
+    },
+    {
+      "path": "mobile/src/pages/HeaderRefresh.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.archiveHierarchy.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.dshMode.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.groupNewChat.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.pendingMerge.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.pinnedCollapse.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.raceSort.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.raceStrip.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/HomePage.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 7
+    },
+    {
+      "path": "mobile/src/pages/HomePage.workspaceGroup.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "mobile/src/pages/HomePage.worktree.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "mobile/src/pages/PairPage.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 2
+    },
+    {
+      "path": "mobile/src/pages/RacePage.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.archived.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.cronBadge.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.dshModeBadge.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.expand.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.fileChips.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.loadingSend.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.planWidget.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.questionJump.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.queueAnim.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.startingSend.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/pages/SessionPage.worktreeBadge.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/store/adaptivePage.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/store/remoteStore.raceFire.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "mobile/src/store/remoteStore.rpcShapeGuard.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_align-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_badge-align.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_confirm-integration-probe.bundle.js",
+      "rule": "eslint(no-unused-vars)",
+      "count": 43
+    },
+    {
+      "path": "scripts/_confirm-integration-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_confirm-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_cron-align.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_cron-once-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_dbgdrawer-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_descender-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_img-ph-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_mc-align.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_netcap-probe.cjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "scripts/_netcap-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_relay-binary-smoke.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_select-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_stat-align.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_timepanel-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_toast-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_touch-scroll-debug.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_touch-scroll-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_ua-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/_ws-tip-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/agents-md.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/check-reuse.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/check-template-status.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/chip15-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/conformance-provenance.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/deploy-all.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/deploy-lan.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/dump-omp-transcript.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "scripts/e2e-browser-computer.mjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 3
+    },
+    {
+      "path": "scripts/md-corpus-audit.mjs",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "scripts/oc-chip-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/pet-error-anim-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/phase0-verify.mjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "scripts/subagent-badge-probe.cjs",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "src/main/browser/BrowserService.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/browser/BrowserServiceBuiltin.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/computer/ComputerService.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/config/settings.sttVertex.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/__probe_verify.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/antigravity/AntigravityAdapter.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/claude/ClaudeAdapter.modelDrift.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/claude/ClaudeAdapter.resumeMissing.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/claude/ClaudeAdapter.subagents.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/claude/ClaudeAdapter.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 3
+    },
+    {
+      "path": "src/main/engine/claude/cumulativeUsageRepair.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/claude/resolveClaude.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/engine/codec/codexCodec.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/codec/subagentCard.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/codex/CodexAdapter.subagentMetaFetch.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 3
+    },
+    {
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/engine/dsh/DshCatalog.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/engineCliUpdate.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/kimi/resolveKimi.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/messageStore.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/messageStore.ts",
+      "rule": "typescript(no-floating-promises)",
+      "count": 6
+    },
+    {
+      "path": "src/main/engine/omp/OmpAdapter.askElicitation.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/omp/OmpAdapter.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/opencode/OpencodeAdapter.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/opencode/opencodeHttp.test.ts",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/opencode/OpencodeServerHost.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/sessionExport.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/SessionManager.displayText.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/SessionManager.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 9
+    },
+    {
+      "path": "src/main/engine/toolCard.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/engine/visionBridge.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 3
+    },
+    {
+      "path": "src/main/fs/fsService.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/index.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/ipc.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/pet/PetLiveAndBubble.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/race/RaceManager.costKey.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/race/RaceOrchestrator.timing.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/race/RaceOrchestrator.usageAttribution.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/remote/deviceTransfer.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/remote/remoteService.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 3
+    },
+    {
+      "path": "src/main/remote/rpcHandler.approvalNoteLimit.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/remote/rpcHandler.slashList.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/remote/rpcHandler.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/tower/towerSnapshot.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/usage/ompQuota.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/usage/usageLedger.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/main/vision/VisionService.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/main/worktree/WorktreeMerge.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/preload/index.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 4
+    },
+    {
+      "path": "src/renderer/src/chipMarkers.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/ArchivedView.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/attachments.test.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 4
+    },
+    {
+      "path": "src/renderer/src/components/Composer.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 4
+    },
+    {
+      "path": "src/renderer/src/components/Composer.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/cron/SessionPickerModal.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/HtmlPreviewZoom.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 7
+    },
+    {
+      "path": "src/renderer/src/components/MdLink.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/MdLink.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/MessageItem.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 3
+    },
+    {
+      "path": "src/renderer/src/components/MessageList.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/NewSessionView.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 3
+    },
+    {
+      "path": "src/renderer/src/components/PermissionSheet.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/race/ArtifactsPreview.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/race/RaceLane.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/race/RacePitWall.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/race/RaceView.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/renderer/src/components/RightDock.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/ScheduledView.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/renderer/src/components/SettingEffectToast.engineCopy.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/SettingsDocuments.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/SettingsRemote.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 4
+    },
+    {
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "rule": "typescript(no-floating-promises)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/Sidebar.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/renderer/src/components/SubagentTranscript.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/Tip.test.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/UsageView.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/renderer/src/components/WebBrowserPanel.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/workspace/cmFindPanel.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/workspace/SessionWorkspaceDialog.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/workspace/WorkspacePanel.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/components/WorktreeMigrateDialog.tsx",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/store/chatStore.goalRounds.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/store/chatStore.opsView.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/renderer/src/store/chatStore.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 5
+    },
+    {
+      "path": "src/shared/extensionRegistry.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/shared/goalDuration.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/shared/planAnnotation.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "src/shared/remote.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 2
+    },
+    {
+      "path": "src/shared/usageSeed.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "test/conformance/capability.anchors.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 5
+    },
+    {
+      "path": "test/conformance/capability.subagentCard.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "test/engineCapability.rules.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    },
+    {
+      "path": "test/phase5Regression.test.ts",
+      "rule": "eslint(no-unused-vars)",
+      "count": 1
+    }
+  ]
+}

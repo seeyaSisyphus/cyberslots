@@ -1,0 +1,5 @@
+{
+  "description": "dsh tool/call → tool/result 两代形态（v4 一等工具消息 / v3 ToolResultBlock 包装）与中断补偿 —— 防 callId 搬家导致调用卡与结果卡对不上号（调用卡永远停在 in_progress，且不报错）。",
+  "engineVersion": "0.1.7-rc.2",
+  "normalizer": "dsh.normalizeFollowItem"
+}

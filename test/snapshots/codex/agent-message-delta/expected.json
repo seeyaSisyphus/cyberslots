@@ -1,0 +1,74 @@
+[
+  {
+    "turnId": 2,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "text": "我来",
+    "turnId": 2,
+    "type": "text.delta"
+  },
+  {
+    "text": "检查一下",
+    "turnId": 2,
+    "type": "text.delta"
+  },
+  {
+    "text": "先看目录结构",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "再动手",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "size": 128000,
+    "type": "usage.update",
+    "used": 150
+  },
+  {
+    "entries": [
+      {
+        "content": "读代码",
+        "status": "completed"
+      },
+      {
+        "content": "改门禁",
+        "status": "in_progress"
+      },
+      {
+        "content": "跑测试",
+        "status": "pending"
+      }
+    ],
+    "turnId": 2,
+    "type": "plan.update"
+  },
+  {
+    "backgroundKind": "goal-idle",
+    "backgroundPending": false,
+    "showStats": true,
+    "stopReason": "background",
+    "turnId": 2,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "cachedInputTokens": 30,
+      "contextMax": 128000,
+      "contextUsed": 150,
+      "inputTokens": 100,
+      "outputTokens": 20,
+      "totalTokens": 120
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  }
+]

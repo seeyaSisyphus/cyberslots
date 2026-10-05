@@ -1,0 +1,36 @@
+{
+  "$comment": "覆盖率棘轮基线（scripts/coverage-guard.mjs）。percent = 语句覆盖率，按顶层目录分区。门禁只拦「低于基线」的改动；提升后运行 `node scripts/coverage-guard.mjs --update-baseline` 收紧。确因删除死代码而合理下降时，手工下调本文件并在 PR 说明原因。",
+  "generatedBy": "scripts/coverage-guard.mjs --update-baseline",
+  "partitions": {
+    "src/main": {
+      "percent": 57.21,
+      "covered": 25344,
+      "total": 44297,
+      "files": 221
+    },
+    "src/renderer": {
+      "percent": 47.32,
+      "covered": 12427,
+      "total": 26259,
+      "files": 199
+    },
+    "src/shared": {
+      "percent": 94.16,
+      "covered": 4286,
+      "total": 4552,
+      "files": 90
+    },
+    "src/preload": {
+      "percent": 0,
+      "covered": 0,
+      "total": 565,
+      "files": 2
+    },
+    "mobile/src": {
+      "percent": 64.75,
+      "covered": 13051,
+      "total": 20155,
+      "files": 152
+    }
+  }
+}

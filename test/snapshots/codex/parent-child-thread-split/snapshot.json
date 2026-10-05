@@ -1,0 +1,5 @@
+{
+  "description": "codex v2 多代理的父子线程分流：子线程通知必须走子代理卡、绝不进父回合状态机 —— 防 threadId 改名或缺失导致子代理正文混入父气泡、父回合被子线程提前结算（均不报错）。",
+  "engineVersion": "app-server v2",
+  "normalizer": "codex.onNotification"
+}

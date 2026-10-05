@@ -5,11 +5,12 @@
 
 import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
-import { existsSync, statSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
+import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
 
 import { SettingsStore } from './config/settings';
 import { L, setMainLang } from './i18n';
@@ -89,6 +90,31 @@ registerPreviewScheme();
 // 目标目录不存在会自动创建。必须在 app ready 之前设置（否则 userData
 // 已被锁定到默认 userData）。
 resolveUserDataDir();
+// 持久化版本迁移：必须**先于**任何存储读取 —— 否则存储读到的是未迁移的旧结构，
+// 正是「旧数据被按新语义静默解读」这类无异常错误的成因（见 config/schemaVersion.ts）。
+// 失败不阻断启动：单文件坏了记日志跳过，交各存储既有的「留证 + 回退默认」流程。
+try {
+  const dir = app.getPath('userData');
+  const report = migrateDataDirSchemas(dir, {
+    read: (f) => readFileSync(f, 'utf8'),
+    write: (f, data) => writeFileSync(f, data, 'utf8'),
+    copy: (from, to) => copyFileSync(from, to),
+    exists: (f) => existsSync(f),
+    join: (d, name) => join(d, name),
+  });
+  if (report.migrated.length) {
+    log.info('app.startup', 'persisted schemas migrated', {
+      files: report.migrated.map((m) => `${m.file} v${m.from}→v${m.to}`),
+      backups: report.migrated.map((m) => m.backup).filter(Boolean),
+    });
+  }
+  for (const f of report.failed) {
+    // 迁移失败不是致命错误：文件原样保留，由该存储自己的损坏流程处置。
+    log.warn('app.startup', 'persisted schema migration skipped', { file: f.file, reason: f.reason });
+  }
+} catch (err) {
+  log.warn('app.startup', 'persisted schema migration failed', { files: VERSIONED_FILES.join(', ') }, err);
+}
 // 数据目录待删标记执行（迁移后选「删除原目录」的延迟清理：从新目录启动
 // 后旧目录已无 Chromium/LevelDB 句柄，此时进回收站才可靠）。失败留痕不阻断。
 void processPendingOldDataDir().catch((err) => log.warn('app.startup', 'pending old data dir removal failed', undefined, err));

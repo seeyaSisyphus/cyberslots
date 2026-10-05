@@ -1,0 +1,29 @@
+// dsh follow 流：实时正文增量（assistant-stream chunk）
+// 帧形取自真实会话抓取（session-format v4 / dsh 0.1.7-rc.2）。
+//
+// ⚠ 两个易错点（写错任一个都会让整段逐字流退化成 unknown 噪音，且不报任何错）：
+//   1. assistant-stream 是**顶层**帧类型（`{type:'assistant-stream', frame}`），
+//      不是包在 `{type:'event', event:...}` 里的会话事件 —— 它与按 seq 落盘的会话
+//      事件无缝续传，但本身**不落盘、无 seq**（见 protocol.ts 头部说明）；
+//   2. chunk 类型是 `text-delta` / `reasoning-delta`（不是 `text` / `reasoning`），
+//      usage 字段是 `inputTokens` / `outputTokens` / `cacheReadTokens` /
+//      `cacheWriteTokens` / `reasoningTokens`（不是 `input` / `output` / ...）。
+//
+// 防的漂移：chunk 层级或字段改名会让正文增量整段丢失
+//（UI 上表现为「只有最终整段、没有逐字流」）。
+{"type":"event","event":{"type":"turn/start","seq":740,"time":1,"data":{"turn":3}}}
+{"type":"assistant-stream","frame":{"type":"start","attemptId":"a1"}}
+{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","revision":2,"index":0,"time":2,"chunk":{"type":"text-delta","text":"我来"}}}
+{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","revision":2,"index":1,"time":3,"chunk":{"type":"text-delta","text":"检查一下"}}}
+{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","revision":2,"index":2,"time":4,"chunk":{"type":"reasoning-delta","text":"先看目录结构"}}}
+// usage chunk：三桶（inputTokens/cacheReadTokens/cacheWriteTokens）与 reasoningTokens 的计量面
+{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","revision":2,"index":3,"time":5,"chunk":{"type":"usage","usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":30,"cacheWriteTokens":10,"reasoningTokens":15}}}}
+// block 边界与工具参数增量：已知静默（不产生事件，但也不得记 unknown 噪音）
+{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","revision":2,"index":4,"time":6,"chunk":{"type":"block-start"}}}
+{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","revision":2,"index":5,"time":6,"chunk":{"type":"tool-call-delta","delta":"{\"pa"}}}
+{"type":"assistant-stream","frame":{"type":"chunk","attemptId":"a1","revision":2,"index":6,"time":6,"chunk":{"type":"block-end"}}}
+// step 级 settlement：正文全文 + usage（实时帧丢档时由适配器按前缀补缺口）
+{"type":"event","event":{"type":"assistant/message","seq":746,"time":7,"data":{"turn":3,"step":16,"message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"我来检查一下"}],"usage":{"inputTokens":100,"outputTokens":20,"cacheReadTokens":30,"cacheWriteTokens":10,"reasoningTokens":15}}}}}
+// start/end 是台账边界，本层静默（由首帧增量与 settlement 自愈）
+{"type":"assistant-stream","frame":{"type":"end","attemptId":"a1"}}
+{"type":"event","event":{"type":"turn/end","seq":747,"time":8,"data":{"turn":3,"reason":{"kind":"completed"}}}}

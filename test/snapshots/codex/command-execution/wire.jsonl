@@ -1,0 +1,19 @@
+// codex app-server 通知流：命令执行 item 的生命周期（父线程）
+//
+// 帧形取自 codex app-server v2。`item/started` 开卡、`item/completed` 收卡并回填输出 ——
+// 输出只在 completed 里给（started 时命令还没跑完），漏掉任一帧都会让工具卡停在
+// in_progress（「Generating…」不落、工具组永不折叠）。
+//
+// ⚠ 卡片状态由 `item.status`（camelCase：inProgress / completed / failed）决定，
+// 不是由 method（item/started vs item/completed）决定 —— 写错会让**成功的命令**
+// 也永远停在转圈，且不报错。
+//
+// 防的漂移：item 的 `type` 判别值改名（commandExecution → exec）、`status` 取值改名、
+// 或 output 字段搬层，会让工具卡永久卡住且不报错。
+{"method":"turn/started","params":{"threadId":"thread-parent","turn":{"id":"turn-1"}}}
+{"method":"item/started","params":{"threadId":"thread-parent","turnId":"turn-1","item":{"id":"exec-1","type":"commandExecution","command":"npm run typecheck","cwd":"<cwd>","status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"thread-parent","turnId":"turn-1","item":{"id":"exec-1","type":"commandExecution","command":"npm run typecheck","cwd":"<cwd>","status":"completed","exitCode":0,"aggregatedOutput":"tsc: no errors\n"}}}
+// 失败命令：status=failed 必须落成失败态（否则用户以为跑过了）
+{"method":"item/started","params":{"threadId":"thread-parent","turnId":"turn-1","item":{"id":"exec-2","type":"commandExecution","command":"npm test","cwd":"<cwd>","status":"inProgress"}}}
+{"method":"item/completed","params":{"threadId":"thread-parent","turnId":"turn-1","item":{"id":"exec-2","type":"commandExecution","command":"npm test","cwd":"<cwd>","status":"failed","exitCode":1,"aggregatedOutput":"3 failed\n"}}}
+{"method":"turn/completed","params":{"threadId":"thread-parent","turn":{"id":"turn-1"}}}

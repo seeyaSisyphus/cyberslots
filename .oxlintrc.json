@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/oxc-project/oxc/main/npm/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off",
+    "pedantic": "off",
+    "perf": "off",
+    "style": "off",
+    "nursery": "off",
+    "restriction": "off"
+  },
+  "rules": {
+    "no-unused-vars": "warn",
+    "no-floating-promises": "warn"
+  },
+  "ignorePatterns": [
+    "out/**",
+    "dist/**",
+    "coverage/**",
+    "mobile/dist/**",
+    "mobile/dist-prof/**",
+    "resources/relay-server/mobile/**",
+    "node_modules/**"
+  ]
+}
