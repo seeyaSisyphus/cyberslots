@@ -1,0 +1,155 @@
+# CyberSlots PR 门禁 —— 把「本地自觉」变成「远端强制」。
+#
+# 触发：pull_request（主路径）+ push main。发布走单独的 release.yml（打 tag 出制品），
+# 本工作流只回答一个问题：**这个改动能不能合**。
+#
+# 为什么必须 windows-latest：
+#   · 依赖树里 @lydell/node-pty-win32-x64 / @nut-tree-fork/libnut-win32 是 Windows 专用
+#     预编译包，别的平台装不到、装出来也是错的平台二进制；
+#   · 单测里有一批真 git / 真文件系统子进程用例，本仓开发与发布口径都在 Windows。
+#   与 release.yml 同 runner，避免「CI 绿、发版红」两套口径。
+#
+# ⚠️ 灰度策略（observational，2 周）：**不在 job 上写 `continue-on-error: true`**。
+#   原因是 job 级 continue-on-error 会让该 job 在 `needs.<job>.result` 里报成 `success`，
+#   聚合 job 因此看不见失败 —— 门禁变成永远绿的摆设（这正是本方案要防的「只有文本没有门禁」）。
+#   （dsh 自己用 step 级 continue-on-error 正是同一个理由：它保留 `steps.<id>.outcome`。）
+#   正确的灰度做法是**分支保护**：前 2 周先不要把 `all-checks-passed` 勾成 required check，
+#   于是 CI 照常跑、失败照常红、但拦不住合并；连续 2 周绿后把它勾成 required 即可，
+#   一行 YAML 都不用改，聚合判定逻辑在灰度期就已经被真实失败验证过了。
+#
+# ⚠️ lockfile 私服残留：package-lock.json 里有 114 条 tarball 指向某个内网私服
+#   （形如 http://<PRIVATE_REGISTRY_HOST>:<PORT>，历史遗留）。GitHub runner 到不了该地址，原样 `npm ci`
+#   会 ECONNRESET/502 挂在第一步。npm 的 replace-registry-host=always 会把 lock 里的
+#   host 段整体改写成 --registry 指定的源，两条必须成对出现。这一组只作用于本次 runner
+#   的安装过程，不改仓库里的 lockfile。（与 release.yml 的 NPM_CI_FLAGS 同源）
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# 同一 PR 的新推送取消上一次运行，避免旧 run 占着 runner 排队。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # 与 release.yml / 开发机一致（仓库用到 Promise.withResolvers / import.meta.dirname，
+  # 最低 Node 22；package.json 的 engines 字段已声明 ^22.19 || >=24）。
+  NODE_VERSION: '24'
+  NPM_CI_FLAGS: --registry=https://registry.npmjs.org/ --replace-registry-host=always
+
+jobs:
+
+  # 三条 lane 各自调用 `scripts/run-gates.mjs` 的**同名聚合**。
+  # 本地 `npm run check:ci:static` 跑的就是同一条聚合 —— 门禁声明只有一份
+  # （scripts/run-gates.mjs 的 AGGREGATES），CI 与本地不可能口径分叉。
+  # 单条门禁要单独调试时仍可直接运行（如 `node scripts/lint-guard.mjs`）。
+
+  # ---------------------------------------------------------------- Lane 1
+  # 静态面：类型检查链（含 hooks-guard / check-reuse / ui-guard / agents-md / notes
+  # 五道 AST 与文档守卫）+ 仓库卫生门禁 + 最小规则集 lint。这些是「不需要跑起来
+  # 就能判」的问题，失败最快、最便宜。
+  static:
+    name: static (typecheck + hygiene + lint)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install deps
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      # 聚合 ci-static：typecheck(3) + lint + 各门禁自检 + 仓库卫生 + 决策记录。
+      # 调度器按 DAG 分层并发，并在门禁失败时跳过其下游（不再跑无意义的检查）。
+      - name: Static gates (ci-static)
+        run: npm run check:ci:static
+
+  # ---------------------------------------------------------------- Lane 2
+  # 行为面：全量单测。与其它 lane 相互独立（无 needs），并发跑，
+  # 总时长取决于较慢的一条而不是各 lane 之和。
+  test:
+    name: test (vitest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install deps
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Behavior gates (ci-behavior)
+        run: npm run check:ci:behavior
+
+  # ---------------------------------------------------------------- Lane 3
+  # 覆盖率棘轮：与 Lane 2 分开跑而不是合并 —— v8 插桩会加重本仓那批
+  # **负载敏感**用例（真 git 子进程 / 墙钟断言，见 vitest.config.ts 的注释），
+  # 合并后一旦假红就分不清「覆盖率退步」还是「机器忙」。分开则两条信号各自干净，
+  # 代价是多跑一次套件（换取的诊断确定性值得）。
+  coverage:
+    name: coverage (ratchet)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install deps
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      # 聚合 ci-coverage：test:coverage 与 coverage:selftest 同层并发，
+      # coverage:guard 依赖前者（needs），前驱失败则自动跳过而不误报。
+      - name: Coverage gates (ci-coverage)
+        run: npm run check:ci:coverage
+
+  # ------------------------------------------------------------- 聚合判定
+  # 分支保护只挂这一个 required check：lane 增删时不用改保护规则，
+  # 也不会因为漏勾某条 lane 而让红着的 PR 合进去。
+  #
+  # 判定口径：任一 needed job 不是 success（failure / cancelled / skipped）即红。
+  # `!cancelled()` 让它在别的 job 失败后仍然运行并给出结论，而不是留下一个「跳过的绿」。
+  all-checks-passed:
+    name: all checks passed
+    runs-on: windows-latest
+    needs: [static, test, coverage]
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Fail if any needed job did not succeed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        shell: pwsh
+        run: |
+          Write-Host "::error::Needed job results: ${{ join(needs.*.result, ', ') }}"
+          exit 1
+      - name: All checks passed
+        shell: pwsh
+        run: Write-Host "All needed jobs succeeded (${{ join(needs.*.result, ', ') }})"

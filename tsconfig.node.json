@@ -3,11 +3,22 @@
   "compilerOptions": {
     "composite": true,
     "outDir": "node_modules/.tsout/node",
-    "types": ["node"],
-    "lib": ["ES2024"],
+    "types": [
+      "node"
+    ],
+    "lib": [
+      "ES2024"
+    ],
     "paths": {
-      "@shared/*": ["./src/shared/*"]
+      "@shared/*": [
+        "./src/shared/*"
+      ]
     }
   },
-  "include": ["src/main/**/*.ts", "src/preload/**/*.ts", "src/shared/**/*.ts", "electron.vite.config.ts"]
+  "include": [
+    "src/main/**/*.ts",
+    "src/preload/**/*.ts",
+    "src/shared/**/*.ts",
+    "electron.vite.config.ts"
+  ]
 }

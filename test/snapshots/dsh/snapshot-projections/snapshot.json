@@ -1,0 +1,5 @@
+{
+  "description": "dsh follow 首帧 snapshot：历史 records 窗口 + 五条权威投影（modelSelection / contextPressure / goal / todos / plan）+ 进程内 assistantStream 基线 —— 防投影键改名或搬层导致重连后上下文环不亮、goal 状态条消失、待办空白（静默错误状态，不报错）。",
+  "engineVersion": "0.1.7-rc.2",
+  "normalizer": "dsh.normalizeFollowItem"
+}

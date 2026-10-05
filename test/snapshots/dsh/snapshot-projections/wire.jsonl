@@ -1,0 +1,10 @@
+// dsh follow 首帧：snapshot（历史窗口 + 权威投影 + 进程内 attempt 基线）
+//
+// 防的漂移：`snapshot` 是**重连/重启后恢复状态**的唯一通道。投影键改名或搬层
+// （例如 contextPressure 从 projections.values 挪走、goal 从权威投影退回 records）
+// 会让重连后「上下文占用环不亮」「goal 状态条消失」「待办行条空白」—— 而这些
+// 症状都要等下一次真实操作才自愈，期间用户看到的是**错误状态**而非报错。
+//
+// 本场景把四条投影（modelSelection / contextPressure / goal / todos / plan）与
+// records 窗口、assistantStream 基线一次录齐，任一条解析失效都会让 expected.json 变红。
+{"type":"snapshot","cursor":12,"projections":{"values":{"modelSelection":{"lastUsed":{"provider":"deepseek","model":"deepseek-chat","reasoningEffort":"high"}},"contextPressure":{"projectedTokens":45000,"pressureTokens":41000,"contextWindow":128000},"goal":{"goal":{"objective":"把门禁接进 CI","phase":"active","tokensUsed":12000,"timeUsedSeconds":340},"roundsStarted":2,"maxGoalRounds":10},"todos":[{"content":"P0 CI 骨架","status":"completed"},{"content":"P1 覆盖率棘轮","status":"in_progress"},{"content":"P2 回放快照","status":"pending"}],"plan":{"active":true}}},"records":[{"type":"event","event":{"type":"turn/start","seq":730,"time":1,"data":{"turn":2}}},{"type":"event","event":{"type":"assistant/message","seq":731,"time":2,"data":{"turn":2,"step":9,"message":{"id":"h1","role":"assistant","content":[{"type":"text","text":"上一回合的结论"}],"usage":{"inputTokens":50,"outputTokens":10,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":0}}}}},{"type":"event","event":{"type":"turn/end","seq":732,"time":3,"data":{"turn":2,"reason":{"kind":"completed"}}}}],"assistantStream":{"activeAttempt":{"attemptId":"a-live","stream":[{"type":"text-chunks","texts":["正在","输出"]},{"type":"reasoning-chunks","texts":["想一下"]}]}}}

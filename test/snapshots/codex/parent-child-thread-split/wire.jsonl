@@ -1,0 +1,20 @@
+// codex app-server 通知流：父子线程分流（v2 多代理）
+//
+// ⚠ 这是本适配器**最不可逆**的一条判据：非父线程的通知必须走子代理任务卡通道，
+// 绝不能进父回合状态机 —— 否则子代理的正文会混进父气泡（气泡碎裂）、子代理的
+// turn/completed 会提前结算父回合（父回合被腰斩）、子代理 usage 会污染父用量。
+//
+// 防的漂移：`params.threadId` 改名或缺失时，分流判据失效 → 上面三种串台同时发生，
+// 且**不报任何错**（表现为「回答莫名多了一段」「回合莫名结束」）。
+{"method":"turn/started","params":{"threadId":"thread-parent","turn":{"id":"turn-1"}}}
+// 父线程正文（应进父回合）
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-parent","turnId":"turn-1","itemId":"i1","delta":"父线程正文"}}
+// 子线程正文（必须进子代理卡，不得进父气泡）
+{"method":"item/agentMessage/delta","params":{"threadId":"sub-1","turnId":"t-sub","itemId":"si1","delta":"子代理正文"}}
+// 子线程思考（同样不得混入父思考流）
+{"method":"item/reasoning/textDelta","params":{"threadId":"sub-1","turnId":"t-sub","itemId":"sr1","delta":"子代理思考"}}
+// 子线程回合结束：**绝不能**结算父回合
+{"method":"turn/completed","params":{"threadId":"sub-1","turn":{"id":"t-sub"}}}
+// 父线程仍有正文，证明父回合未被上面的子线程结束腰斩
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-parent","turnId":"turn-1","itemId":"i1","delta":"父线程继续"}}
+{"method":"turn/completed","params":{"threadId":"thread-parent","turn":{"id":"turn-1"}}}

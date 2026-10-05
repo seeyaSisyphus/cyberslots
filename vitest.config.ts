@@ -13,6 +13,32 @@ import { configDefaults, defineConfig } from 'vitest/config';
 export default defineConfig({
   resolve: { alias: { '@shared': resolve('src/shared'), '@test': resolve('test') } },
   test: {
+    // ---------------------------------------------------------------- coverage
+    // 棘轮门的取数口：`npm run test:coverage` 产出 coverage/coverage-final.json，
+    // 再由 scripts/coverage-guard.mjs 按顶层目录比对 scripts/coverage-baseline.json。
+    //
+    // 为什么不在这里写 thresholds：vitest 的 thresholds 是**全局/单文件**两档，
+    // 43 万行存量下 per-file 100% 不现实，全局阈值又会随文件增删漂移（新增大量未覆盖
+    // 文件反而让全局百分比下降，却看不出是哪个目录退的）。按目录基线 + 只升不降的
+    // 棘轮由 guard 自己算，口径写在 scripts/coverage-baseline.json 里可评审。
+    coverage: {
+      provider: 'v8',
+      reporter: ['json', 'text-summary'],
+      reportsDirectory: 'coverage',
+      // 有用例失败时**仍然**写报告：本仓那批负载敏感用例（真 git 子进程 / 墙钟断言）
+      // 在满载下会假红，若报告只在全绿时才产出，覆盖率棘轮就永远拿不到数据 ——
+      // 门禁会静默失效。两条信号彼此独立才便于分别诊断。
+      reportOnFailure: true,
+      // 只统计产品代码；测试自身、构建产物、脚手架不计入分母。
+      include: ['src/**/*.{ts,tsx}', 'mobile/src/**/*.{ts,tsx}'],
+      exclude: [
+        '**/*.test.*',
+        '**/*.d.ts',
+        'src/**/fixtures/**',
+        'mobile/src/**/fixtures/**',
+      ],
+    },
+
     // .dev/ 是脚手架目录（探针脚本、克隆的引擎 home、全量日志）。默认 include 会把
     // 克隆进来的**外来** *.test.mjs 一并扫到：`.dev/codex-synth/` 是探针克隆的 codex
     // home，里面带了一整包第三方插件测试，一次全量就多出几十个假失败，既污染统计也
