@@ -45,6 +45,34 @@ describe('workflowView（引擎无关聚合原语）', () => {
     expect(phase.agents[0]!.state).toBe('done');
   });
 
+  it('upsert 合并跳过显式 undefined（Claude 补丁缺省写法），不抹掉已积累字段', () => {
+    const v = workflowViewStart('r');
+    const phase = workflowPhaseOf(v, 'P');
+    workflowViewUpsertAgent(phase, {
+      id: 'c1',
+      label: 'a',
+      state: 'running',
+      model: 'm-1',
+      tokens: 1200,
+      resultPreview: 'R',
+    });
+    // Claude 侧补丁每个键都在场、缺省显式 undefined：裸 Object.assign 会把
+    // tokens/model/resultPreview 抹成 undefined（本用例在该实现下必红）。
+    workflowViewUpsertAgent(phase, {
+      id: 'c1',
+      label: 'a',
+      state: 'done',
+      model: undefined,
+      tokens: undefined,
+      resultPreview: undefined,
+    });
+    const a = phase.agents[0]!;
+    expect(a.state).toBe('done');
+    expect(a.model).toBe('m-1');
+    expect(a.tokens).toBe(1200);
+    expect(a.resultPreview).toBe('R');
+  });
+
   it('recount：终态口径 done|failed|cancelled（running 不计）', () => {
     const v = workflowViewStart('r');
     const p = workflowPhaseOf(v, 'P');

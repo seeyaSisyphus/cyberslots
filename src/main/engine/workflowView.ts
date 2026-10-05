@@ -58,14 +58,26 @@ export function workflowPhaseOf(
  * `workflow_agent` 快照同时带 `phaseTitle` 与 `phaseIndex`（index 可指向既有
  * 标题的组，不能只按标题新建），DSH 只有 `phase` 标题。解析留在各自适配器，
  * 本函数只保证「同 id 合并、否则追加」这一条共享语义。
+ *
+ * 合并跳过 `undefined` 值：Claude 侧补丁的缺省写法是**显式 undefined**
+ * （`str(...) || undefined`，补丁每个键都在场），裸 `Object.assign` 会把 undefined
+ * 一并拷过去 —— 任何一帧缺字段的快照都会把已积累的 tokens / model /
+ * resultPreview 抹空。DSH 侧补丁只含存在的键，本规则对它是无操作等价。
+ * 注意 `state` 不在保护之列：两个调用方的补丁恒带 state（真实帧每次都携带，
+ * 缺省归一为 queued 是文档化语义）。
  */
 export function workflowViewUpsertAgent(
   phase: WorkflowRunView['phases'][number],
   patch: WorkflowAgentView,
 ): void {
   const existing = phase.agents.find((a) => a.id === patch.id);
-  if (existing) Object.assign(existing, patch);
-  else phase.agents.push(patch);
+  if (!existing) {
+    phase.agents.push(patch);
+    return;
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) (existing as unknown as Record<string, unknown>)[key] = value;
+  }
 }
 
 /**

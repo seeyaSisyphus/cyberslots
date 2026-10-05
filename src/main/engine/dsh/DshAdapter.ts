@@ -2364,3 +2364,22 @@ function errMsg(err: unknown): string {
   }
   return parts.join(' ← ') || err.message;
 }
+        // 正交在途判据（契约 247）：工具派发即入账 —— 前台工具长执行（tool_use 已发、
+        // tool_result 未回）与真僵死在事件流上同形，单靠墙钟静默会把合法长任务杀掉。
+        // dsh 实证：workflow 工具父回合阻塞等 run.result，扇出子代理 30 分钟零父流事件
+        // → 看门狗误判僵死 → session/cancel → run.cancel() → 整场 run 作废。
+        if (evt.callId) this.turnWatchdog.holdTool(evt.callId);
+        // 出账必须无条件且先于一切早退分支（契约 247）：漏一次 → id 永久泄漏 →
+        // 守卫永久让位 → 回合收尾悬挂（只能等绝对上界兜底）。
+        if (evt.callId) this.turnWatchdog.releaseTool(evt.callId);
+    // 正交在途判据（契约 247）第二条：**workflow run 本体**在飞 —— 后台模式的
+    // tool_result（"started in the background as job …"）在 run 开跑时即返回，
+    // 工具账随即清空，此后 run 在后台静默跑多久都零父流事件；只靠工具账仍会
+    // 把长编排误判僵死（2026-10-03 实证）。run-start → run-end 全程入账。
+    //
+    // **入账必须无条件且先于一切早退**（与 run-end 出账对称，审核逮出的不对称）：
+    // 未认领 run-start（首订窗口外 / 跨代重建）同样是「run 在飞」，漏记即回到
+    // 墙钟误杀形态；而 run-end 对未映射 runId 也无条件出账，两边口径必须一致。
+    this.turnWatchdog.holdTool(`workflow-run:${evt.runId}`);
+    // 出账先于一切早退（契约 247：漏一次即永久让位，只能等绝对上界兜底）。
+    this.turnWatchdog.releaseTool(`workflow-run:${evt.runId}`);
