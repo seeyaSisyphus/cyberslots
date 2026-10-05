@@ -7,6 +7,7 @@
  */
 
 import type {
+  AppSettings,
   BrowserActionPreview,
   ChatSelection,
   CronRailState,
@@ -45,6 +46,19 @@ export interface RemoteEngineModelOption {
   efforts: string[];
 }
 
+/** 模型展示管理行（`visibility.rows`）：与桌面设置页的 `VisibilityRow` 同形同源。
+ *
+ *  `label` 是**裸展示名**（`displayName ?? modelID`），不是 `models[].label` 那种
+ *  「provider / 模型」预拼串 —— provider 分组靠 `providerID`/`providerName`，
+ *  **严禁切分 label**（展示名本身可能含 " / "，切了就把模型名劈成两半）。 */
+export interface RemoteVisibilityRow {
+  slug: string;
+  providerID: string;
+  providerName: string;
+  label: string;
+  contextWindow?: number;
+}
+
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
 export type RemoteEngineSettingsCatalog = Partial<
   Record<
@@ -66,6 +80,16 @@ export type RemoteEngineSettingsCatalog = Partial<
       presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
+      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
+       *
+       *  为什么必须另开一份而**不能**直接读 `models`：`models` 是给选择器用的，
+       *  已经滤掉黑名单 —— 手机端若拿它渲染「隐藏模型管理」，刚隐藏的模型当场从
+       *  列表里消失，用户再也点不回来（无法取消隐藏）。故管理面走这份全量行，
+       *  选择面继续走 `models`（六处既有消费点零改动）。
+       *
+       *  缺省（不下发该键）= 该引擎无展示管理面，或桌面版本较旧 —— 手机端据此
+       *  隐藏入口而不是显示一个空列表。 */
+      visibility?: { rows: RemoteVisibilityRow[] };
     }
   >
 >;
@@ -134,6 +158,134 @@ export function isRemoteVisible(m: Pick<SessionMeta, 'archived' | 'sidechat' | '
  *  仍用 isRemoteVisible。 */
 export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId'>): boolean {
   return !m.archived && !m.raceId;
+}
+
+/** 模型展示黑名单是否真的变了（opencode / omp）。
+ *
+ *  为什么不能只看 `patch.opencodeHiddenModels !== undefined`：手机端每次提交都是
+ *  **整表**（集合即全集），点一次「全部显示」与点一次「隐藏 A」都会带该键；按
+ *  「键存在」判定就会每次写设置都把全部会话的 runtime 重推一遍（几十个会话 ×
+ *  整份 runtime JSON），而绝大多数提交根本没改黑名单。
+ *
+ *  比对必须**排序后**做：黑名单是集合，顺序无意义，`['a','b']` 与 `['b','a']`
+ *  是同一个状态；不排序会让纯顺序抖动触发一轮无谓重推。 */
+export function hiddenModelsChanged(
+  before: HiddenModelsCarrier,
+  after: HiddenModelsCarrier,
+): boolean {
+  return !sameStringSet(before.opencodeHiddenModels, after.opencodeHiddenModels)
+    || !sameStringSet(before.ompHiddenModels, after.ompHiddenModels);
+}
+
+/** 结构类型而非 `AppSettings`：本文件刻意不引 ./types 的运行时符号（避免循环依赖，
+ *  见文件头注），故这里只声明用得到的两个字段。 */
+export interface HiddenModelsCarrier {
+  opencodeHiddenModels?: string[];
+  ompHiddenModels?: string[];
+}
+
+/** 模型展示黑名单的**增量写形态**：`add` / `remove` 两组 slug。
+ *
+ *  为什么需要增量而不是整表（这是跨端同步正确性的关键，勿改回整表）：
+ *  用户的动作是「点某一行的眼睛」，他**从未检视**数组里另外那几百项。整表写入等于
+ *  替他没看过的每一项都做了断言 —— 一旦另一台设备（或桌面）在此期间改了别的 slug，
+ *  这次整表就把对方的改动静默抹掉，且**两端会一致地显示错误结果**（主进程是权威、
+ *  两端都忠实投影它），任何「比对两端快照是否相等」的验收都抓不到。
+ *
+ *  整表写入还必然夹带**派生元素**：桌面 `ModelVisibility.persist()` 会拿本地目录对
+ *  整个全局数组做「清理不在目录里的残留」，而本地目录**可以是残缺的**
+ *  （`loadOpencodeCatalog` 把失败也缓存成 `{models: []}`）—— 目录一缺，别人的隐藏项
+ *  就被顺手 GC 掉。增量写不碰没被点过的 slug，这个放大通道从根上不存在。
+ *
+ *  `remove` 必须能表达，且清空结果要如实为 `[]` 而非 `undefined`：黑名单是**两态**
+ *  （「一个都不隐藏」≠「未配置」），与 `builtinAgentSwitches` 那个「空 = 不注入」的
+ *  三态字段语义不同，**不可照抄它的 `length ? out : undefined` 收敛**。 */
+export interface HiddenModelsDelta {
+  add?: string[];
+  remove?: string[];
+}
+
+/** `(当前值 \ remove) ∪ add`：主进程侧对**权威当前值**做合并，写者未触碰的 slug 原样保留。
+ *
+ *  顺序稳定（先保留原序、再追加新增），便于比对与测试。
+ *
+ *  同一 slug 同时出现在 `add` 与 `remove` 时 **remove 胜出**（矛盾的载荷只可能来自有 bug
+ *  的客户端）：两个方向里「显示」是**可恢复**的那个 —— 模型可见而本不该可见，用户随时能
+ *  再点一次隐藏；模型被错误隐藏则从列表里消失，用户可能根本不会注意到。失败模式取更安全的
+ *  一侧。 */
+export function mergeHiddenModelsDelta(
+  current: readonly string[] | undefined,
+  delta: HiddenModelsDelta,
+  max = 2000,
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const s of current ?? []) {
+    if (typeof s !== 'string' || s.length === 0 || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  for (const s of delta.add ?? []) {
+    if (typeof s !== 'string' || s.length === 0 || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  const remove = new Set((delta.remove ?? []).filter((s): s is string => typeof s === 'string' && s.length > 0));
+  return out.filter((s) => !remove.has(s)).slice(0, max);
+}
+
+/** 单个 slug 的开关 → 增量（双端 UI 共用，避免各自手写一份 delta 拼装）。 */
+export function hiddenModelsDeltaForToggle(slug: string, hidden: boolean): HiddenModelsDelta {
+  return hidden ? { remove: [slug] } : { add: [slug] };
+}
+
+/** 模型展示黑名单的**增量命令字段**（写形态，绝不落盘）。
+ *
+ *  与 `PublicSettings` 上的 `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）
+ *  刻意分开：读是「当前全量」，写是「我这次改了什么」。混用会让写者被迫对他没看过的
+ *  slug 做断言 —— 那正是丢更新的根因。 */
+export interface HiddenModelsDeltaPatch {
+  opencodeHiddenModelsDelta?: HiddenModelsDelta;
+  ompHiddenModelsDelta?: HiddenModelsDelta;
+}
+
+/** 桌面 `IPC.settingsSet` / `saveSettings` 的写入形态：设置字段 + 增量命令字段。
+ *
+ *  **命令字段必须先落成最终数组、再从 patch 里剥离**才可交给 `SettingsStore.set` ——
+ *  后者是 `{...this.get(), ...clean}` 展开，残留的 delta 键会当成设置项写进 settings.json。
+ *  收口在 `resolveHiddenModelsDeltaPatch`（唯一实现，两条写入路径共用）。 */
+export type SettingsWritePatch = Partial<AppSettings> & HiddenModelsDeltaPatch;
+
+/** 把 `*Delta` 命令字段落成最终数组，并**从 patch 中剥离**（命令字段绝不落盘）。
+ *
+ *  两条写入路径共用这一份实现：桌面 `IPC.settingsSet`（渲染层直写）与手机
+ *  `settings.update`（RPC，先经 sanitize 校验形状再调本函数）。少接一条就会出现
+ *  「一端改了、另一端静默不生效」，或 delta 键漏进 settings.json 污染持久化。
+ *
+ *  合并基准是 `before`（主进程权威当前值），**不是**任何端传来的快照：端侧快照可能
+ *  陈旧（离线漏推 / 写窗口），拿它合并就把另一端刚改的又盖回去。
+ *
+ *  未携带 delta 键时该字段不出现在返回值里 —— 保持 `SettingsStore.set` 的
+ *  「未提供 = 保留旧值」既有语义。 */
+export function resolveHiddenModelsDeltaPatch<P extends object>(
+  before: HiddenModelsCarrier,
+  rawPatch: P & HiddenModelsDeltaPatch,
+): Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier {
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ...rest } = rawPatch;
+  const out = rest as unknown as Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier;
+  if (opencodeHiddenModelsDelta !== undefined) {
+    out.opencodeHiddenModels = mergeHiddenModelsDelta(before.opencodeHiddenModels, opencodeHiddenModelsDelta);
+  }
+  if (ompHiddenModelsDelta !== undefined) {
+    out.ompHiddenModels = mergeHiddenModelsDelta(before.ompHiddenModels, ompHiddenModelsDelta);
+  }
+  return out;
+}
+
+function sameStringSet(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  const x = [...(a ?? [])].sort();
+  const y = [...(b ?? [])].sort();
+  return x.length === y.length && x.every((v, i) => v === y[i]);
 }
 
 // ─── 远程画面观测（screencast：手机观测/接管浏览器与桌面）───
@@ -1138,6 +1290,18 @@ export interface PublicSettings {
   contextFallbackRules?: ContextFallbackRule[];
   /** 并行定时任务派发并发窗口（1–20，缺省 5；手机端在定时任务编辑表单就地调）。 */
   cronParallelConcurrency?: number;
+  /** 模型展示管理黑名单（opencode / omp）：手机端设置页据此渲染每行的隐藏态。
+   *
+   *  **恒下发数组**（未设置 = `[]`），不用「空则省略」写法 —— 手机端要靠
+   *  `undefined` 与 `[]` 区分「桌面版本较旧、没有这个功能」（只读）与「桌面有该
+   *  功能、当前一个都没隐藏」（可写）。混用会让旧包把「全显示」误判成「不支持」。
+   *
+   *  写入语义 = **整体替换**（同 `builtinAgentSwitches` 的「勾选集即全集」）：
+   *  黑名单是集合，取消隐藏必须真的从集合里移除。**不要**按契约 46 的复合对象
+   *  增量合并处理 —— 那条针对的是 `engineDefaults`/`subagentRoles` 这类「按引擎
+   *  分片、只提交自己改的那片」的映射，扁平字符串数组不是那个形状。 */
+  opencodeHiddenModels?: string[];
+  ompHiddenModels?: string[];
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */

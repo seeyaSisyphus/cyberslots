@@ -61,7 +61,7 @@ import type {
 import type { DevicePerformanceMetrics } from './deviceMetrics';
 import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
-import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView } from './remote';
+import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
@@ -1373,7 +1373,9 @@ export interface CyberSlotsApi {
   /** 会话级工作区唯一变更入口（增删目录 / 切换 active / 绑定实体）。 */
   sessionWorkspaceUpdate(req: SessionWorkspaceUpdateRequest): Promise<SessionWorkspaceUpdateResult>;
   settingsGet(): Promise<AppSettings>;
-  settingsSet(patch: Partial<AppSettings>): Promise<AppSettings>;
+  /** 写入设置。形态见 `SettingsWritePatch`：设置字段 + 增量命令字段
+   *  （`*Delta` 由主进程对权威当前值合并后剥离，绝不落盘）。 */
+  settingsSet(patch: SettingsWritePatch): Promise<AppSettings>;
   /** 视觉 MCP「测试连接」：验证 baseUrl/apiKey/model 配置可用（不传图）。 */
   visionTest(): Promise<VisionTestResult>;
   /** 当前生效的数据目录（app.getPath('userData')）。 */

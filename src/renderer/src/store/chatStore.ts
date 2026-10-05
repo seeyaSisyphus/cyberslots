@@ -59,6 +59,7 @@ import type {
   WorkspaceInfo,
 } from '@shared/types';
 import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
+import type { SettingsWritePatch } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -511,7 +512,7 @@ interface ChatState {
   /** 批注提交事件入口（send = 立即发送；collect = 入清单）。 */
   onWebAnnotationEvent(evt: WebAnnotationEvent): void;
   init(): Promise<void>;
-  saveSettings(patch: Partial<AppSettings>): Promise<void>;
+  saveSettings(patch: SettingsWritePatch): Promise<void>;
   /** 主进程直写 settings 后的重拉（skill 管理操作等不经过 saveSettings 的写路径）。 */
   refreshSettings(): Promise<void>;
   addWorkspace(name: string, folders: string[]): Promise<WorkspaceInfo>;

@@ -710,6 +710,11 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     contextFallbackRules: s.contextFallbackRules ?? [],
     cronParallelConcurrency: s.cronParallelConcurrency ?? 5,
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
+    // 模型展示黑名单：**恒下发数组**（缺省 `?? []`）—— 手机端用 `undefined` 判定
+    // 「桌面版本较旧、无此功能」（只读态），用 `[]` 判定「有功能、当前全显示」。
+    // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
+    opencodeHiddenModels: s.opencodeHiddenModels ?? [],
+    ompHiddenModels: s.ompHiddenModels ?? [],
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     screencast: {

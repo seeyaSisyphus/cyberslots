@@ -777,8 +777,13 @@ function startApp(): void {
       browser, computer, vision, skillService, pet, webBrowser,
       // 桌面改设置 → 与手机 RPC 路径同口径广播（渲染层经 onSettingsChanged 重载，
       // 在线手机端经 settings.updated 覆盖权威投影）。两条写入路径共用同一真源。
-      (next) => {
+      // `before` 用于「派生投影是否需重算」的 before/after 判定（模型展示黑名单：
+      // 目录缓存与各会话 runtime 都由它派生，漏了就会出现「桌面改了、手机端不更新」）。
+      (next, before) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
+        // 派生投影的副作用与手机 RPC 同一条链（remote 未启用时自然 no-op；
+        // `before` 缺省时被调方自身容忍，见 applyHiddenModelsSideEffects 注释）。
+        remote?.rpc.applyHiddenModelsSideEffects(before, next);
         remote?.push('settings.updated', toPublicSettings(next));
         // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
         applyDeviceThresholds(next);

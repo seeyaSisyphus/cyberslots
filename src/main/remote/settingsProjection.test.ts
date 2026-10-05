@@ -101,6 +101,31 @@ describe('toPublicSettings — HTML 预览开关投影', () => {
     expect(pub.htmlPreviewExternalResources).toBe(true);
   });
 });
+
+describe('toPublicSettings — 模型展示黑名单投影', () => {
+  it('★ 缺省也**恒下发数组**（不是省略键）：手机端靠 undefined 判「桌面版本较旧」', () => {
+    // `undefined` = 电脑端没有这个功能 → 手机端整块只读；
+    // `[]` = 有功能、当前一个都没隐藏 → 手机端可写、列表全显示。
+    // 写成条件展开（空则省略）会让新手机端配旧桌面时**永久只读**。
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.opencodeHiddenModels).toEqual([]);
+    expect(pub.ompHiddenModels).toEqual([]);
+    expect(pub.opencodeHiddenModels).not.toBeUndefined();
+    expect(pub.ompHiddenModels).not.toBeUndefined();
+  });
+
+  it('显式值原样下发；显式空数组也是 []', () => {
+    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'] })))
+      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'] });
+    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: [] })).opencodeHiddenModels).toEqual([]);
+  });
+
+  it('antigravity 黑名单不下发（冻结期：不新增任何 agy 跨端面）', () => {
+    const pub = toPublicSettings(legacySettings({ antigravityHiddenModels: ['agy/x'] }));
+    expect(JSON.stringify(pub)).not.toContain('agy/x');
+    expect('antigravityHiddenModels' in pub).toBe(false);
+  });
+});
 /**
  * settingsProjection 子代理任务卡投影单测：UnifiedMessage(tool_call) →
  * RemoteMessage.task（桌面 TaskCard 同构视图）。回归锚点 ——

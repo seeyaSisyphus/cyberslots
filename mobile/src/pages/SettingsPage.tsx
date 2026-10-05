@@ -1,7 +1,7 @@
 /** SettingsPage — 查看 + 修改桌面公开设置（像素级对齐桌面设置页的分段控件/开关/卡片行）。 */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp, RotateCw, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, RotateCw, X } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 
 import { two } from '@shared/dates';
@@ -31,6 +31,7 @@ import { PushDeviceManager } from '../components/PushDeviceManager';
 import { InstallCard } from '../components/InstallCard';
 import { PushSettings } from '../components/PushSettings';
 import { MobileSelect } from '../components/SelectSheet';
+import { ModelVisibilitySheet } from '../components/ModelVisibilitySheet';
 import { Segmented } from '../components/Segmented';
 import { SubagentApplyStatusLine } from '../components/SubagentApplyStatusLine';
 import { client } from '../store/remoteStore';
@@ -38,6 +39,9 @@ import { useRemoteStore } from '../store/remoteStore';
 import { useThemeStore, type MobileThemeMode } from '../theme';
 import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+// 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
+// 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
+import { hiddenModelsDeltaForToggle, mergeHiddenModelsDelta } from '@shared/remote';
 import type { ContextFallbackRule, EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
@@ -105,6 +109,13 @@ const CATEGORIES: CategoryItem[] = [
 ];
 
 function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPatch): PublicSettings {
+  // 命令字段（`*Delta`）先剥离：它们是**写形态**，不是设置项。顶层 `...patch` spread 会把
+  // 它们原样挂进本地 settings（`{opencodeHiddenModelsDelta: {...}}`），既污染本地快照，
+  // 又让下游 `settings.opencodeHiddenModels` 的语义变得可疑 —— 服务端同样要剥离
+  //（`resolveHiddenModelsDeltaPatch`），两端同口径。
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ...plain } = patch;
+  void opencodeHiddenModelsDelta;
+  void ompHiddenModelsDelta;
   // engineDefaults 本地乐观投影：**刻意与服务端 sanitize 口径相反** —— 这里必须保留显式空串
   // （'' = 清空信号，JSON 会丢 undefined，用 undefined 表达清空会被服务端当作「未提供」保留旧值）；
   // 而 @shared/engineDefaults 的 mergeEngineDefaultsPatch 是服务端 sanitize（空串 = 删除字段回落引擎默认）。
@@ -129,6 +140,19 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
   // builtinAgentSwitches（引擎内置代理的进程级 env 开关）与上面两者相反：**整体覆盖是
   // 刻意语义** —— 勾选集即全集，取消勾选必须从集合里移除；桌面 sanitize 只收台账登记键、
   // 空集收敛回 undefined，故这里不合并，交给顶层 spread 原样投影。
+  //
+  // 模型展示黑名单（第四条先例，2026-10-05）：走**增量** `{add,remove}`，本地乐观投影
+  // 必须与服务端同一套合并口径（`mergeHiddenModelsDelta`），否则本地与服务端各算一套、
+  // 界面当场与权威值分叉。为什么不整表：用户的动作是「点某一行的眼睛」，他从未检视数组里
+  // 另外那几百项，整表写入等于替他没看过的每一项做断言 —— 另一端在此期间改的 slug 会被
+  // 静默抹掉，且两端会**一致地**显示错误结果（主进程权威），任何「比对两端快照」的验收
+  // 都抓不到。增量写不碰没点过的 slug，这条丢更新的通道从根上不存在。
+  const opencodeHiddenModels = patch.opencodeHiddenModelsDelta
+    ? mergeHiddenModelsDelta(prev.opencodeHiddenModels, patch.opencodeHiddenModelsDelta)
+    : prev.opencodeHiddenModels;
+  const ompHiddenModels = patch.ompHiddenModelsDelta
+    ? mergeHiddenModelsDelta(prev.ompHiddenModels, patch.ompHiddenModelsDelta)
+    : prev.ompHiddenModels;
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
@@ -161,7 +185,7 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
     : prev.stt;
   return {
     ...prev,
-    ...patch,
+    ...plain,
     notifications: patch.notifications ? { ...prev.notifications, ...patch.notifications } : prev.notifications,
     // errorRetry 是嵌套对象且 patch 允许部分字段 → 显式深合并（否则回落到部分形态）。
     errorRetry: patch.errorRetry
@@ -187,6 +211,8 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
     stt,
     engineDefaults,
     subagentRoles,
+    opencodeHiddenModels,
+    ompHiddenModels,
   };
 }
 
@@ -778,6 +804,8 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const catalogRefreshRef = useRef(false);
   const [catalogRetry, setCatalogRetry] = useState(0);
   const [addingFallback, setAddingFallback] = useState(false);
+  /** 模型展示管理抽屉（opencode / omp 专属）。 */
+  const [visibilityOpen, setVisibilityOpen] = useState(false);
   const commit = (patch: PublicSettingsPatch): void => {
     if (settings) useRemoteStore.setState({ settings: applyPublicSettingsPatch(settings, patch) });
     void updateSettings(patch);
@@ -870,6 +898,19 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 故「跟随引擎默认」这一档要如实带上它的名字（用户要求看到实际值）。
   const enginePresets = catalog?.[selectedEngine]?.presets ?? [];
   const defaultPreset = enginePresets.find((p) => p.isDefault) ?? enginePresets[0];
+
+  // ── 模型展示管理（opencode / omp 专属）──
+  // `rows` 取**未过滤**的 `visibility.rows`（管理面），不是 `models`（选择面，已滤掉
+  // 黑名单）—— 用 `models` 渲染管理列表会让刚隐藏的模型当场消失、用户再也点不回来。
+  // 黑名单本体恒下发数组；`undefined` = 电脑端版本较旧没有该功能 → 只读态。
+  const visibilityEngine = selectedEngine === 'opencode' || selectedEngine === 'omp' ? selectedEngine : null;
+  const visibilityRows = catalog?.[selectedEngine]?.visibility?.rows ?? [];
+  const visibilityHidden =
+    visibilityEngine === 'opencode'
+      ? settings.opencodeHiddenModels
+      : visibilityEngine === 'omp'
+        ? settings.ompHiddenModels
+        : undefined;
 
   return (
     <div className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
@@ -1371,6 +1412,42 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               )}
             </Section>
 
+            {/* 模型展示管理（opencode / omp）：**独立 Section**，不塞进上面 engineDefaults 的
+                SettingGroup —— 目录 RPC 失败时那一整块 SettingGroup 不渲染，入口会连着重试
+                按钮一起消失（恰恰是最需要它的时候）。 */}
+            {visibilityEngine && (
+              <Section title={t('mvTitle')}>
+                <SettingGroup>
+                  {/* 整行可点（不是只有那个 chevron）：行文字才是用户眼里的目标，
+                      只让小箭头响应会让「点标签没反应」。禁用态整行也不响应。 */}
+                  <button
+                    type="button"
+                    disabled={visibilityHidden === undefined}
+                    onClick={() => {
+                      haptics.impact('light');
+                      setVisibilityOpen(true);
+                    }}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition active:bg-bg-hover/60 disabled:opacity-50"
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[13px] font-medium leading-snug text-ink">
+                        {t('mvEntryLabel')}
+                      </span>
+                      <span className="mt-0.5 block text-[11.5px] leading-normal text-ink-faint">
+                        {visibilityHidden === undefined
+                          ? t('mvReadOnly')
+                          : t('mvShown', {
+                              a: visibilityRows.filter((r) => !visibilityHidden.includes(r.slug)).length,
+                              b: visibilityRows.length,
+                            })}
+                      </span>
+                    </span>
+                    <ChevronRight size={16} className="shrink-0 text-ink-faint" />
+                  </button>
+                </SettingGroup>
+              </Section>
+            )}
+
             {/* 子代理角色（引擎级作用域）：与桌面设置页同源同形 —— 只提供模型覆盖，
                 其余字段（prompt/tools/description）原样回传不丢。 */}
             {selectedEngine === 'kimi' && <KimiSubagentSection models={engineModels} />}
@@ -1713,6 +1790,37 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           </>
         )}
       </div>
+
+      {/* 模型展示管理抽屉（portal 顶层，仅 opencode / omp 可达） */}
+      {visibilityEngine && (
+        <ModelVisibilitySheet
+          open={visibilityOpen}
+          onClose={() => setVisibilityOpen(false)}
+          engineLabel={ENGINE_LABEL_MAP[visibilityEngine] ?? visibilityEngine}
+          rows={visibilityRows}
+          hiddenList={visibilityHidden}
+          loading={catalogLoading && !catalog}
+          // 「段不可得」也算失败：桌面按载荷契约「段不可得 → 不下发该键」投影，此时
+          // `catalog[engine]` 缺席**不等于**该引擎没有模型。若不并进来，抽屉会显示
+          // 「该引擎目录里没有可管理的模型」且**不给重试** —— 一句假话，还和身后页面上
+          // 的「目录加载失败 + 重试」互相矛盾（用户被困在抽屉里，只能关掉再去找页面按钮）。
+          failed={(!catalogLoading && !catalog) || (!!catalog && !catalog[selectedEngine])}
+          stale={catalogError}
+          hint={visibilityEngine === 'omp' ? t('ompHideHint') : t('ocHideHint')}
+          onPersist={(delta) =>
+            // 只提交被改动的 slug（增量）；服务端对权威当前值合并。
+            commit(
+              visibilityEngine === 'omp'
+                ? { ompHiddenModelsDelta: delta }
+                : { opencodeHiddenModelsDelta: delta },
+            )
+          }
+          onRetry={() => {
+            catalogRefreshRef.current = true;
+            setCatalogRetry((n) => n + 1);
+          }}
+        />
+      )}
 
       <ConfirmDialog
         open={confirmUnpair}
