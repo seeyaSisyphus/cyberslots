@@ -236,6 +236,16 @@ export function raceAwaitingDecision(g: RaceGroup): boolean {
   return !preJudging;
 }
 
+/**
+ * AI 初审是否以**失败**收场（超时/中断/解析失败 → 降级纯人工）：已收场却无推荐。
+ * 收场标记 `preJudgeSettled` 成功与降级共用，单看它会把失败的初审显示成「已冲线」
+ * （2026-10-04 用户报障：初审 30 分钟无响应被看门狗中断，泳道却挂冲线旗）。
+ * 桌面 RacePitWall 与远程投影 raceProjection 共用本判据，勿内联散写。
+ */
+export function preJudgeFailed(g: Pick<RaceGroup, 'preJudgeSettled' | 'preJudgeRecommendation'>): boolean {
+  return g.preJudgeSettled === true && !g.preJudgeRecommendation;
+}
+
 /** 角色档位的三轴表达：审批轴（PermissionMode）× 计划开关（planMode）×
  *  dsh agent preset（agentPreset；非 dsh 恒 undefined）。 */
 export interface RaceRoleMode {

@@ -233,6 +233,7 @@ export function mobileMemberStatus(
   hasSession: boolean,
 ): 'running' | 'finished' | 'stopped' | 'waiting' {
   if (view?.finished) return 'finished';
+  if (view?.failed) return 'stopped';
   if (!view?.active) return 'waiting';
   if (!hasSession) return 'waiting';
   if (view.status === undefined || view.status === 'starting' || view.status === 'running' || view.status === 'awaiting') {

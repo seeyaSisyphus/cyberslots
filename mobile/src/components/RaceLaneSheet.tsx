@@ -96,14 +96,18 @@ export default function RaceLaneSheet({
   const cfg = shownRole ? race?.roles[shownRole] : undefined;
   const sessionId = shownRole ? race?.sessions[shownRole] : undefined;
   const state: LaneState = shownRole
-    ? race?.stage === 'done' && sessionId
+    ? race?.stage === 'done' && sessionId && !view?.failed
       ? 'finished'
       : mobileMemberStatus(view, !!sessionId)
     : 'waiting';
 
+  // 非运行态泳道（已冲线/已停止/等待）在本次打开的首次拉取成功前**不渲染旧缓存**：
+  // 缓存可能是上次打开（选手还在跑）时的快照，会把已收笔的回合渲染成「子代理仍在执行」，
+  // 与抽屉头「已冲线」自相矛盾。运行态泳道保留旧缓存即刻上屏（近实时直播不闪空）。
+  const staleCache = fetchState !== 'ready' && state !== 'running';
   const items = useMemo(
-    () => (messages.length > 0 ? buildRenderItems(messages, { hideTurnStats: true }) : EMPTY_ITEMS),
-    [messages],
+    () => (messages.length > 0 && !staleCache ? buildRenderItems(messages, { hideTurnStats: true }) : EMPTY_ITEMS),
+    [messages, staleCache],
   );
 
   // 角色会话等待审批：手机侧唯一应答入口（角色会话不入侧栏）。

@@ -996,6 +996,8 @@ export interface RemoteRaceRoleView {
   finished: boolean;
   /** 该角色在当前实际阶段是否处于工作态（用于区分等待 vs 停止）。 */
   active: boolean;
+  /** 该角色以失败收场（目前仅 AI 初审降级：已收场无推荐）→ 手机端显示停止态而非冲线。 */
+  failed?: boolean;
   /** 历史回合累计 token（kimi 无真实 token 时缺省）。 */
   inputTokens?: number;
   outputTokens?: number;

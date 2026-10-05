@@ -6,7 +6,7 @@
  */
 
 import type { RaceGroup, RaceRole, RaceStage } from '@shared/race';
-import { RACE_ROLES, raceAwaitingDecision } from '@shared/race';
+import { RACE_ROLES, preJudgeFailed, raceAwaitingDecision } from '@shared/race';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from '@shared/remote';
 import { truncateOneLine } from '@shared/text';
@@ -49,7 +49,7 @@ function roleActive(g: RaceGroup, role: RaceRole): boolean {
 function roleFinished(g: RaceGroup, role: RaceRole): boolean {
   // 赛后回看：只要该角色真实跑过（有会话）就按冲线显示，避免选手等
   // 阶段产物判定在 done 阶段落到 false，手机端 lane 卡误显示「等待中」。
-  if (g.stage === 'done') return !!g.sessions[role];
+  if (g.stage === 'done') return !!g.sessions[role] && !(role === 'preJudge' && preJudgeFailed(g));
   const art = g.artifacts ?? {};
   switch (role) {
     case 'racerA':
@@ -61,7 +61,8 @@ function roleFinished(g: RaceGroup, role: RaceRole): boolean {
     case 'judge':
       return !!g.finalPlan;
     case 'preJudge':
-      return g.preJudgeSettled === true || !!g.preJudgeRecommendation || !!g.adopt;
+      // 降级收场（失败）不算冲线 —— 由 roleView.failed 承载停止态。
+      return !preJudgeFailed(g) && (g.preJudgeSettled === true || !!g.preJudgeRecommendation || !!g.adopt);
     case 'builder': {
       if (g.stage === 'repairing') return false;
       return STAGE_ORDER.indexOf(g.stage) > STAGE_ORDER.indexOf('building');
@@ -107,6 +108,7 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
     activity: latestRaceActivity(messages),
     finished: roleFinished(g, role),
     active: roleActive(g, role),
+    failed: role === 'preJudge' && preJudgeFailed(g) ? true : undefined,
     ...tokens,
   };
 }

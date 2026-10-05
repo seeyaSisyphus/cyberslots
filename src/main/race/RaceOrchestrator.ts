@@ -493,7 +493,7 @@ export class RaceOrchestrator {
       // 白纸重跑 = 全新会话：规划阶段的任务附件（图片）需随指令重发。
       await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer), g.stage === 'planning' ? g.attachments : undefined);
       this.advanceIfChainDead(g);
-    }).finally(() => this.retrying.delete(tag));
+    }, racer).finally(() => this.retrying.delete(tag));
   }
 
   /** 额度耗尽切号后的断点续跑：【保留会话 + conversation_id】发「继续」
@@ -531,7 +531,7 @@ export class RaceOrchestrator {
       const sessionId = await this.ensureRole(g, racer);
       await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer), g.stage === 'planning' ? g.attachments : undefined);
       this.advanceIfChainDead(g);
-    }).finally(() => this.retrying.delete(tag));
+    }, racer).finally(() => this.retrying.delete(tag));
   }
 
   /** 摘掉打断标记（重试/续跑 = 恢复运行），免得链被此路径拉活后
@@ -687,12 +687,16 @@ export class RaceOrchestrator {
     if (!g || g.stage === 'done') return;
     // 先摘打断标记并持久化 —— 即使下面因链还活着而不重跑，也必须消掉
     // 「继续赛马」横幅，否则快照刷新会让横幅复活、可无限点击。
-    const wasInterrupted = !!g.interrupted;
+    const hadBanner = !!g.interrupted || !!g.error;
     g.interrupted = false;
     // 选手阶段链还活着（回合在跑）时重入会对同一会话双发 prompt ——
     // 此时无需恢复，只消横幅（防误点/重启横幅残留的重复触发）。
+    // 错误横幅一并消：链活着说明阶段并未失败，残留 error 只会诱导再点一次。
     if ((g.stage === 'planning' || g.stage === 'rebuttal') && this.chainActive.has(g.id)) {
-      if (wasInterrupted) this.touch(g);
+      if (hadBanner) {
+        g.error = undefined;
+        this.touch(g);
+      }
       return;
     }
     // 恢复链在途守卫（**所有阶段**，不只 planning/rebuttal）：双端各有入口
@@ -872,7 +876,13 @@ export class RaceOrchestrator {
     }
     // 阶段链活着 → 由它自己收尾（stageComplete 已按新参赛集判定）；
     // 链已死（错误横幅态）且剩余产物齐 → 代为推进，与泳道级重试同款。
-    if (this.chainActive.has(g.id)) return;
+    if (this.chainActive.has(g.id)) {
+      // 链还活着：此前挂着的错误/打断横幅必然是被剔者（或其泳道重试）留下的旧账 ——
+      // 剔除就是对它的处置，横幅继续挂着会表现为「剔除后仍提示赛马失败」。
+      // 若剩余选手真有失败，链收尾时会重新抛出并落新横幅，不会丢失真实错误。
+      this.clearInterrupted(g);
+      return;
+    }
     if (g.stage === 'planning' && this.stageComplete(g, 'plan')) {
       void this.safe(g.id, () => this.runRebuttal(g));
     } else if (g.stage === 'rebuttal' && this.stageComplete(g, 'rebuttal')) {
@@ -1653,11 +1663,23 @@ export class RaceOrchestrator {
     this.host.persist(this.list());
   }
 
-  /** Wrap an async stage chain; surface failures as a race error event. */
-  private async safe(raceId: string, fn: () => Promise<void>): Promise<void> {
+  /** Wrap an async stage chain; surface failures as a race error event.
+   *
+   *  `lane` = 本链是**单选手补跑链**（retryRacer / retryRacerIfMissing），不是阶段链。
+   *  主阶段链仍活着时（其余选手回合在跑），补跑失败只属于该选手：
+   *  不得摘 `chainActive`（主链还会自己收尾 —— 摘掉会让 resume 守卫失效，对在跑
+   *  选手双发 prompt 撞自动发送门），也不得落 `interrupted`/`error`（整场并未失败，
+   *  「赛马失败」横幅是误报；该选手泳道自身已呈停止态）。主链收尾时若该选手
+   *  仍缺产物会按原口径抛错；被剔除则照常推进。2026-10-04 用户报障：选手 C
+   *  补跑失败 → 剔除后仍挂「赛马失败」，点继续又对 A/B 双发被拦。 */
+  private async safe(raceId: string, fn: () => Promise<void>, lane?: RacerRole): Promise<void> {
     try {
       await fn();
     } catch (err) {
+      if (lane && this.chainActive.has(raceId)) {
+        log.warn('race', 'lane retry failed while stage chain alive', { raceId, role: lane }, err);
+        return;
+      }
       this.chainActive.delete(raceId); // 链已死 —— 单选手重试成功后可代为推进
       const message = err instanceof Error ? err.message : String(err);
       // 被主动打断（撤回决策/重跑规划/剔除唤醒）不是错误，不弹横幅。

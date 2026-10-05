@@ -15,7 +15,7 @@
 import { useEffect, useState } from 'react';
 
 import type { RaceGroup, RaceRole, RaceRoleConfig, RaceStage, RacerRole } from '@shared/race';
-import { RACER_ROLES } from '@shared/race';
+import { RACER_ROLES, preJudgeFailed } from '@shared/race';
 import type { UnifiedMessage } from '@shared/types';
 
 import { raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
@@ -121,7 +121,8 @@ export function raceRoleFinished(
     case 'judge':
       return !!race.finalPlan;
     case 'preJudge':
-      return race.preJudgeSettled === true || !!race.preJudgeRecommendation || !!race.adopt;
+      // 降级收场（失败）不算冲线，芯片走停止态（见 RacePitChip.status）。
+      return !preJudgeFailed(race) && (race.preJudgeSettled === true || !!race.preJudgeRecommendation || !!race.adopt);
     case 'builder': {
       // 修复回环里 Builder 重新上场，live repairing 时不能算已冲线；
       // 但回看「执行」环节而实际已到 repairing/done 时，执行段确已完成。
@@ -252,15 +253,17 @@ function RacePitChip({
       ? 'done'
       : finished
         ? 'finished'
-        : busy || graceBusy
-          ? 'running'
-          : !live
-            ? sessionId
-              ? 'stopped'
-              : 'waiting'
-            : active
-              ? 'stopped'
-              : 'waiting';
+        : role === 'preJudge' && preJudgeFailed(race)
+          ? 'stopped'
+          : busy || graceBusy
+            ? 'running'
+            : !live
+              ? sessionId
+                ? 'stopped'
+                : 'waiting'
+              : active
+                ? 'stopped'
+                : 'waiting';
 
   const activity = latestChipActivity(messages);
   const statusText = t(STATUS_TEXT_KEY[status]);

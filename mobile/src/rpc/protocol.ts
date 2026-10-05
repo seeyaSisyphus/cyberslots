@@ -924,6 +924,8 @@ export interface RemoteRaceRoleView {
   activity?: string;
   finished: boolean;
   active: boolean;
+  /** 以失败收场（AI 初审降级）→ 停止态而非冲线。 */
+  failed?: boolean;
   inputTokens?: number;
   outputTokens?: number;
 }
