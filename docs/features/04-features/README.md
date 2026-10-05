@@ -1,4 +1,4 @@
-本章 293 个功能模块（编号至 4.321）已按模块拆分为独立文件：
+本章 294 个功能模块（编号至 4.323）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -306,3 +306,4 @@
 | 4.319 Claude Code 动态工作流卡双端接线与字段补齐（桌面分派误删复活 · WorkflowAgentView 补 7 字段 · card-sweep 门禁对齐 · 移动端 WorkflowCard 与跨端投影 · 契约 76/300） | [04-319-claude-code-dynamic-workflow-card.md](04-319-claude-code-dynamic-workflow-card.md) |
 | 4.320 用户主动停止回合过程块保留现场与已停止状态对齐（取消回合整轮不折叠 · 根除停止后工具卡蒸发 · 双端统计行 interrupted 收口 · 契约 328） | [04-320-user-stopped-turn-no-folding-and-stopped-status-parity.md](04-320-user-stopped-turn-no-folding-and-stopped-status-parity.md) |
 | 4.321 双端发送/中止按钮「翻面彩蛋」动效终态闪烁根治与移动端长按触屏自愈（消除 3D perspective GPU 图层退阶抗锯齿突变 · 纯 2D 拟真翻币 scaleX 正射投影 0 像素突变 · 补齐 both 填充模式消除 200ms 断崖 · 移动端单节点复用防手势丢失 · 触摸态 contextmenu 抑制 · 契约 330） | [04-321-send-button-flip-animation-anti-flash-and-mobile-touch-parity.md](04-321-send-button-flip-animation-anti-flash-and-mobile-touch-parity.md) |
+| 4.323 AGENTS.md 分域拆分与标题索引（根治巨型 repo-memory 占满上下文窗口 · 332 条契约按领域落 `docs/agents/*.md` · AGENTS.md 只留核心 + 标题索引 · 契约编号跨分域稳定 · `scripts/agents-md.mjs` sync/check/verify-migration/--selftest · check 接进 `typecheck:web`） | [04-323-agents-md-domain-split-and-title-index.md](04-323-agents-md-domain-split-and-title-index.md) |
