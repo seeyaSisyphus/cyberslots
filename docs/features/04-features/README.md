@@ -14,7 +14,7 @@
 | 4.10 设置（全页，按类别分栏） | [04-10-settings.md](04-10-settings.md) |
 | 4.11 主题与窗口 | [04-11-theme-window.md](04-11-theme-window.md) |
 | 4.12 引擎层 | [04-12-engine-layer.md](04-12-engine-layer.md) |
-| 4.13 打包与分发（NSIS 安装包 + 免安装 zip，PE 品牌版本资源注入） | [04-13-packaging.md](04-13-packaging.md) |
+| 4.13 打包与分发（NSIS 安装包 + 免安装 zip，PE 品牌版本资源注入 · 产物完整性双闸口：破坏性步骤前置占用探测 + asarUnpack 判据 · 契约 340） | [04-13-packaging.md](04-13-packaging.md) |
 | 4.14 opencode 引擎（第三引擎，HTTP + SSE） | [04-14-opencode.md](04-14-opencode.md) |
 | 4.15 回合导航刻度条（TurnRail） | [04-15-turn-rail.md](04-15-turn-rail.md) |
 | 4.16 用量统计与供应商套餐余量 | [04-16-usage-stats.md](04-16-usage-stats.md) |
@@ -207,7 +207,7 @@
 | 4.212 右侧面板 DockReveal 轨道右对齐锁死与全端动效平滑缓动曲线统一（根除收合向左倒吸抽搐与双向收拢假象 · 侧栏分组折叠 240ms cubic-bezier 升级 · 移动端 Tab 药丸与页面切换缓动对齐 · 契约 139） | [04-212-dock-reveal-grid-alignment-and-cross-platform-motion-easing.md](04-212-dock-reveal-grid-alignment-and-cross-platform-motion-easing.md) |
 | 4.213 屏幕边缘发光指示（ControlGlow）范围配置化（分控制源控制 · browser/computer use 执行可见性提示分级 · 4 档偏好切换 · 设置持久化与首帧未回流安全兜底） | [04-213-control-glow-scope-configuration.md](04-213-control-glow-scope-configuration.md) |
 | 4.214 移动端与桌面端已归档会话批量多选与按项目一键全选管理体系（Radio-Checkbox 视觉心智 · 项目三态联动全选 · 移动端多选吸底操作栏与返回键拦截 · 左右滑动手势互斥 · 批量还原与删除二次确认） | [04-214-archived-sessions-batch-selection-and-project-select-all.md](04-214-archived-sessions-batch-selection-and-project-select-all.md) |
-| 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 144） | [04-215-wco-transparent-overlay-and-titlebar-safe-inset.md](04-215-wco-transparent-overlay-and-titlebar-safe-inset.md) |
+| 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · Chromium 152 拖拽区继承性回归与守卫重写 · 契约 144 / 228 / 341） | [04-215-wco-transparent-overlay-and-titlebar-safe-inset.md](04-215-wco-transparent-overlay-and-titlebar-safe-inset.md) |
 | 4.216 Codex 原生协作 Plan 模式接入与正文启发式门禁收口（collaborationMode 协议下发 · 原生 Plan item 权威全文提取 · 彻底根除普通长回复误判 PlanDoc · 契约 146） | [04-216-codex-native-collaboration-plan-mode.md](04-216-codex-native-collaboration-plan-mode.md) |
 | 4.217 聊天 HTML 代码块沙箱实时预览与全屏放大查看（cs-preview 响应头 CSP / srcdoc + 注入 meta CSP 双载体 · 文档/片段/非 HTML 三态分类 · 流式期作者脚本禁执行 · 手势画布与交互双模 · 长文档顶边对齐与原生滚动收口 · 契约 147/148） | [04-217-html-sandbox-preview-and-zoom.md](04-217-html-sandbox-preview-and-zoom.md) |
 | 4.218 子代理执行过程转录流采集与双端对话视图渲染（TaskCard 全保真转录 · buildStream/foldFinishedTurns 统一管线复用 · 桌面就地展开加全屏模态 · 移动端贴底大抽屉 · 契约 150） | [04-218-subagent-execution-process-transcript-and-zoom.md](04-218-subagent-execution-process-transcript-and-zoom.md) |

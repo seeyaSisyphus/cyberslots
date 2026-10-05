@@ -188,4 +188,44 @@ body > :not(#root) {
 - **回归守卫**：`src/renderer/src/styles/titlebarDragRegion.test.ts` 四条静态契约（`.drag` 仍须声明 `drag`、`body > :not(#root)` 必须 `no-drag`、根节点仍为 `#root`、DotMenu 仍 portal 到 `document.body`），`npx vitest run src/renderer/src/styles/titlebarDragRegion.test.ts` **4 例全绿**；
 - **构建与类型**：`npm run build` 通过，产物 CSS 内含该规则；`npx tsc --noEmit -p tsconfig.web.json --composite false --incremental false` 零错误。
 
+---
+
+## 6. 追加收口：Chromium 152 拖拽区**继承性**回归与守卫重写（契约 341）
+
+### 6.1 现象与根因
+
+Electron 44.5.1 搭载 Chromium 152，把 `window-drag` / `-webkit-app-region` 改为**可继承**属性（blink `css_properties.json5`：`window-drag { inherited: true }`；Chromium 130 时该属性名为 `app-region` 且**无** `inherited` 键）。后果：`.drag` 子树内**一切**元素默认继承 `drag`，**内联渲染**（非 `createPortal` 到 body）的浮层随之把拖拽命中区从 40px 标题条膨胀为**整个窗口**，正文区指针事件被拖窗口吃掉。
+
+§5 的 `body > :not(#root)` 豁免对此**完全无效** —— 内联浮层既不在 body 直属，又会被继承，两道防线都漏。实测（`ELECTRON_DEBUG_DRAGGABLE_REGIONS=1`）：`.drag > div.relative > (button + fixed overlay + fixed panel)` 形态下浮层计算值为 `drag`，Electron 报命中区 `1 rect(s), bounds 0,0 900x600`（整窗）；补 `no-drag` 后归零。
+
+### 6.2 两处**成因不同**的修复（勿混为一谈）
+
+- **① 通知中心浮层（真·继承性回归）** —— `NotificationCenterButton.tsx` 的遮罩与下拉面板是标题条 `.drag` 子树内**内联**渲染的 `fixed` 层（面板的 `position:fixed` 由 `style={dropStyle()}` 提供，故 className 里没有 `fixed` token），两者均补 `no-drag`。
+- **② 启动蒙层（老问题，非继承性）** —— 蒙层是 `.drag` 子树**外**的兄弟节点，且 `drag` 是**显式**写在它自己 className 上的，继承在定义上够不着它。显式 `drag` 的全屏层在 Electron 33/44 上**都**会产出整窗命中区（实测同 900x600），`pointer-events:none` 也救不了 —— 属升级前既有缺陷。修法：显示期 `drag`、淡出期 `no-drag`。
+  - 附带代价：淡出期 `no-drag` 全屏层会把标题条**自身**的拖拽区也一并挖掉，窗口在 200–360ms（`--motion-overlay`）内不可拖。已裁定可接受（用户此时不会交互一个正在淡出的蒙层）。
+
+### 6.3 交互控件豁免名单补齐（`src/renderer/src/styles/index.css`）
+
+继承化之后，`.drag button/input/select` 这份名单就是**可点性的唯一闸门**，漏一类即「看着能点、点了变拖窗口」。补齐到全部原生可交互元素：新增 `.drag textarea` / `a[href]` / `label` / `[contenteditable]` / `[role='button']` / `[tabindex]`。
+
+实测（Electron 44.5.1 读 computed style）：补齐后上述元素在 `.drag` 内均为 `no-drag`，非交互的 `<span>` 仍为 `drag`（标题条其余区域照旧可拖）。另注：`position: absolute` 与 `fixed` **同类** —— 实测 `.drag` 内 `absolute; inset:0`（祖先全 static）同样产出 900x600 整窗命中区，守卫须两者同查。
+
+### 6.4 回归守卫重写（`titlebarDragRegion.test.ts`）
+
+原新增用例**不具判别力**（三条变异全部漏检）：用例 1 的断言循环在真实代码上执行 **0 次**（正则抽取结果为 `[]`，`for` 空转恒真）；用例 2 **没检查下拉面板**（面板 `fixed` 来自 style，className 无该 token）；用例 3 只断言「文件里出现过 `no-drag`」，**把三元两支对调后照样通过**。
+
+重写要点（已写入用例注释作为后续改动的约束）：
+
+- **禁止零断言空转** —— 凡按正则抽取待检清单，必须先断言清单非空（`expect(list.length).toBeGreaterThan(0)`）。
+- **禁止只断言「字符串出现过」** —— 断言必须绑定到**具体分支/具体元素**。三元须解析出两支，再按条件真假绑定语义（`leaving` 支必须含 `no-drag` 且**不含** `drag`；显示支必须含 `drag`）。
+- **`fixed` 与 `absolute` 同查**。
+- 面板因定位来自 `style`，须**从 `style={dropStyle()}` 向后**匹配其 `className` —— 允许「className 在前」的方向会命中它前面的背景遮罩并恒真（该漏洞由变异测试当场抓出）。
+
+**验证**：三条变异（删面板 `no-drag` / 对调蒙层三元两支 / 标题条内插 `absolute` 全屏层）在旧用例下**全部漏检**，重写后**全部精准转红**；未变异时 7/7 全绿。
+
+### 6.5 同批修正的错误归因注释
+
+- `src/main/index.ts` `select-client-certificate`：`callback()` 语义是「**不提供**客户端证书继续请求」，**不是**「走 Chromium 默认证书选择」—— 本事件没有第二级默认选择，不选就是不选。该注释是承重的（按错描述理解会误删 `!wc` 守卫）。
+- `WebBrowserService.ts` `clearStorageData`：`storages` 联合类型去掉 `'websql'` 是 **Electron 43** 的变更（WebSQL 功能本身早在 Electron 31 被 Chromium 上游移除），原注释写作 44。集差恰为 `{websql}`，无其他 storage 被顺手丢掉。
+
 > [← 返回总览](../index.md)
