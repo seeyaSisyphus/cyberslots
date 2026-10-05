@@ -3074,3 +3074,231 @@ describe('ClaudeAdapter resume 补拉上下文用量（get_context_usage）', ()
     await adapter.dispose();
   });
 });
+
+// ------------------------------------------------- 内部命令迟到回执（幽灵 turn_end 根治）
+
+/**
+ * 2026-10-03 实测事故锚点：`/effort` 的兜底超时（8s）先到、真回合已放行起跑，
+ * 那条本地命令的 result 才姗姗来迟。旧实现里 `internalCommandDone` 单槽已被清空，
+ * 迟到的 result 落进 `handleResult` 的正常收尾路径 —— 产出一条**无 usage** 的
+ * turn_end（durationMs 120 ⇒ 界面「0.1s」假统计行 + 复制按钮），紧接着真回合
+ * 继续跑，用户看到「刚提问就冒出完成态却没中断」。
+ *
+ * 证据链（会话 92e77393，19:08 从 kimi 原生交接切 claude）：
+ *   · 19:08:29.526 prompt dispatched → applyEffort 发 /effort max
+ *   · ~19:08:37.5  8s 兜底超时 → 清 internalCommandDone、放行正文
+ *   · 19:08:39.659 turn 3 起跑（++turnId、promptActive=true）
+ *   · 19:08:39.759 CLI 才执行 /effort（transcript: system/local_command）
+ *   · 19:08:39.779 本地命令 result 到达 ⇒ 幽灵 turn_end{durationMs:120, usage 缺}
+ * 全库同签名（无 usage + 时长 <3s）共 71 条，其中 claude 69 条、紧邻 user 消息 60 条。
+ *
+ * 修复口径：兜底超时**登记挂账**（expireInternalCommand），迟到帧按签名吞掉
+ * （isStaleInternalCommandResult：非 error + num_turns=0 + usage 四桶全零 +
+ * modelUsage 为空）。只向「少计」方向容错 —— 真回合必然至少一次模型调用。
+ */
+type InternalCmdInternals = AdapterInternals & {
+  child: unknown;
+  promptActive: boolean;
+  turnDone: (() => void) | undefined;
+  turnId: number;
+  internalCommandDone: ((resultText?: string) => void) | undefined;
+  staleInternalResults: number[];
+  turnOutputChars: number;
+  toolCallSeen: Set<string>;
+  apiCallIdsByModel: Map<string, Set<string>>;
+  expireInternalCommand(): void;
+  isStaleInternalCommandResult(ev: Json): boolean;
+  sendInternalCommand(cmd: string): Promise<void>;
+};
+
+/** mock stdin 的适配器：内部命令写出可断言，且**不**自动兑现（要模拟超时/迟到）。 */
+function makeInternalCmdAdapter(): {
+  adapter: ClaudeAdapter; c: InternalCmdInternals; events: EngineEvent[]; written: string[];
+} {
+  const events: EngineEvent[] = [];
+  const written: string[] = [];
+  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+  const c = adapter as unknown as InternalCmdInternals;
+  c.child = { stdin: { write: (s: string) => { written.push(s); return true; } } };
+  return { adapter, c, events, written };
+}
+
+describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点）', () => {
+  it('★ 兜底超时后迟到的本地命令 result 被吞掉：不产生无 usage 的假 turn_end', async () => {
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    // 真回合已起跑（超时放行后的现场）。
+    c.promptActive = true;
+    c.turnId = 3;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    // 兜底超时：登记挂账（旧实现在这里只清单槽，于是迟到帧变成幽灵回合）。
+    c.expireInternalCommand();
+    expect(c.staleInternalResults).toHaveLength(1);
+
+    // 迟到的 /effort result —— 真机形状：无 usage 字段、num_turns 缺席/0。
+    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, duration_ms: 120, result: 'Set effort level to max' }));
+
+    // 判别点：删掉 handleResult 里的吞帧分支，这里会变成 1 条 turn.ended（幽灵统计行）。
+    expect(turnEnded(events)).toHaveLength(0);
+    expect(c.promptActive).toBe(true);       // 真回合**不受影响**，继续跑
+    expect(c.turnDone).toBeDefined();
+    expect(c.staleInternalResults).toHaveLength(0); // 挂账按序消费
+    await adapter.dispose();
+  });
+
+  it('★ 真回合 result 照常收尾（零用量但带 num_turns 的帧不被误吞）', async () => {
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    c.promptActive = true;
+    c.turnId = 4;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    c.expireInternalCommand(); // 挂账在场，也不得吞真回合
+    // 真回合：num_turns>0（引擎自报至少一轮 agentic 调用）。
+    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, usage: {}, modelUsage: {} }));
+    expect(turnEnded(events)).toHaveLength(1);
+    expect(c.promptActive).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('★ 无挂账时零用量 result 不被吞（绝不无条件吞帧）', async () => {
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    c.promptActive = true;
+    c.turnId = 2;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    // 刻意不登记挂账：零用量终态帧照常收尾（保守，只吞确证的迟到回执）。
+    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(turnEnded(events)).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('★ 本回合已有真实活动时不吞（宁可漏吞，绝不误吞挂死回合）', async () => {
+    // 吞掉真回合的 result 会让 turnDone 永不兑现、回合挂到看门狗（默认 30 分钟），
+    // 比多一条假统计行严重得多。故凡本回合留下过活动痕迹（输出字符 / 工具调用 /
+    // 逐调用帧 / requesting）一律放行 —— 即便挂账在场、帧又是零用量。
+    for (const seed of ['output', 'tool', 'apiFrame'] as const) {
+      const { adapter, c, events } = makeInternalCmdAdapter();
+      c.promptActive = true;
+      c.turnId = 9;
+      c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+      c.expireInternalCommand(); // 挂账在场
+      if (seed === 'output') c.turnOutputChars = 42;
+      if (seed === 'tool') c.toolCallSeen.add('toolu_1');
+      if (seed === 'apiFrame') c.apiCallIdsByModel.set('deepseek-flash', new Set(['msg_1']));
+      c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      expect(turnEnded(events), `seed=${seed} 不得被吞`).toHaveLength(1);
+      expect(c.staleInternalResults, `seed=${seed} 挂账不应被消费`).toHaveLength(1);
+      await adapter.dispose();
+    }
+  });
+
+  it('★ 挂账超宽限窗口即作废：绝不无限期吞帧', async () => {
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    c.promptActive = true;
+    c.turnId = 5;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    // 伪造一条早已超窗的挂账（宽限 60s）。
+    c.staleInternalResults.push(Date.now() - 61_000);
+    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(turnEnded(events)).toHaveLength(1); // 超窗 ⇒ 不吞
+    expect(c.staleInternalResults).toHaveLength(0); // 且已淘汰
+    await adapter.dispose();
+  });
+
+  it('★ 未超时的内部命令仍走单槽快路径（正常兼现，不登记挂账）', async () => {
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    let got = '';
+    c.internalCommandDone = (t) => { got = t ?? ''; c.internalCommandDone = undefined; };
+    c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {}, result: 'ok' }));
+    expect(got).toBe('ok');
+    expect(turnEnded(events)).toHaveLength(0);
+    expect(c.staleInternalResults).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('★ sendInternalCommand 兜底超时同样登记挂账（/goal clear 同族隐患）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, c, written } = makeInternalCmdAdapter();
+      const p = c.sendInternalCommand('/goal clear');
+      expect(written.some((w) => w.includes('/goal clear'))).toBe(true);
+      // 8s 兜底到点：放行 + 登记挂账（旧实现只 resolve，迟到 result 变幽灵回合）。
+      vi.advanceTimersByTime(8_100);
+      await p;
+      expect(c.staleInternalResults).toHaveLength(1);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 换代 spawn / dispose 清空挂账（跨代不认账）', async () => {
+    const { adapter, c } = makeInternalCmdAdapter();
+    c.expireInternalCommand();
+    expect(c.staleInternalResults).toHaveLength(1);
+    await adapter.dispose();
+    expect(c.staleInternalResults).toHaveLength(0);
+  });
+});
+
+// ------------------------------------------------- agents-init 回执证据档不假降级
+
+/**
+ * 同族缺陷锚点（同日实测日志）：`syncAgentsInit` 的 5s 兜底定时器在**成功回执
+ * 到达时没有 clear** —— 回执 3s 后定时器照常火灾，再发一条 `degraded: true` 的
+ * `subagents.update`，把刚拿到的 ack 证据档覆盖成 assumed。
+ * 实测：19:08:27.817 acknowledged → 19:08:31.448 ack timeout (treated as delivered)。
+ */
+type AgentsInitInternals = AdapterInternals & {
+  child: unknown;
+  agentInitRequests: Set<string>;
+  agentInitAckTimer: ReturnType<typeof setTimeout> | undefined;
+  agentInitAckFor: string | undefined;
+  syncAgentsInit(): void;
+};
+
+describe('ClaudeAdapter agents initialize 证据档（ack 不被超时假降级）', () => {
+  it('★ 成功回执后撤掉 5s 兜底定时器：不再补发 degraded 帧', async () => {
+    vi.useFakeTimers();
+    try {
+      const events: EngineEvent[] = [];
+      const written: string[] = [];
+      const adapter = new ClaudeAdapter({ cwd: '.', subagentRoles: [{ slug: 'coder', description: '写代码' }] }, (e) => events.push(e));
+      const a = adapter as unknown as AgentsInitInternals;
+      a.child = { stdin: { write: (s: string) => { written.push(s); return true; } } };
+      a.syncAgentsInit();
+      expect(a.agentInitAckTimer).toBeDefined();
+      expect(a.agentInitAckFor).toBeDefined();
+      const requestId = a.agentInitAckFor!;
+
+      // 引擎回执 success（真机 3.3s 后到达）。
+      a.handleLine(line({ type: 'control_response', response: { subtype: 'success', request_id: requestId } }));
+      expect(a.agentInitAckTimer).toBeUndefined(); // 判别点：旧实现此处仍挂着定时器
+
+      // 越过原 5s 兜底点：不得再冒出 degraded 帧。
+      vi.advanceTimersByTime(6_000);
+      const subs = events.filter((e) => e.type === 'subagents.update') as Array<{ degraded?: boolean }>;
+      expect(subs).toHaveLength(1);
+      expect(subs[0]!.degraded).toBe(false);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 无回执时兜底照常兑现（degraded=true，功能不回退）', async () => {
+    vi.useFakeTimers();
+    try {
+      const events: EngineEvent[] = [];
+      const adapter = new ClaudeAdapter({ cwd: '.', subagentRoles: [{ slug: 'coder', description: '写代码' }] }, (e) => events.push(e));
+      const a = adapter as unknown as AgentsInitInternals;
+      a.child = { stdin: { write: () => true } };
+      a.syncAgentsInit();
+      vi.advanceTimersByTime(6_000);
+      const subs = events.filter((e) => e.type === 'subagents.update') as Array<{ degraded?: boolean }>;
+      expect(subs).toHaveLength(1);
+      expect(subs[0]!.degraded).toBe(true);
+      expect(a.agentInitAckTimer).toBeUndefined();
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
