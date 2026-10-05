@@ -1,0 +1,90 @@
+/**
+ * codex 适配器会话回放 —— 把录制的 app-server 通知经**真实** `CodexAdapter.onNotification`
+ * 跑一遍，把产生的引擎事件与 `expected.json` 逐字段比对。
+ *
+ * 为什么经适配器实例而不是抽纯函数：codex 的归一化**内联在状态机里**（父子线程分流、
+ * 回合结算、usage 口径都依赖实例字段）。抽函数会改变被测对象，回放就失去意义。
+ * 这里用与 `CodexAdapter.test.ts` 相同的手法：直调私有 `onNotification`，不 spawn 子进程。
+ *
+ * 无密钥、无网络、无子进程：CI 可跑（CS_SNAPSHOT=replay）。
+ */
+import { describe, expect, it } from 'vitest';
+
+import type { EngineEvent } from '@shared/types';
+import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
+import {
+  assertRecordAllowed,
+  listScenarios,
+  normalizeTokens,
+  readExpected,
+  readMeta,
+  readWireFrames,
+  snapshotMode,
+  stableStringify,
+  type ScenarioRef,
+} from './replay';
+
+const ENGINE = 'codex';
+/** 与录制夹具里的父线程 id 一致（分流判据依赖它）。 */
+const PARENT_THREAD = 'thread-parent';
+
+type Json = Record<string, unknown>;
+
+/** 录制帧 = 一条 app-server 通知。 */
+interface WireNotification {
+  method: string;
+  params: Json;
+}
+
+/**
+ * 归一化：逐帧驱动真实适配器，收集产生的引擎事件。
+ *
+ * 时间/会话 id/绝对路径由夹具层统一令牌化 —— 令牌化在 `replayScenario` 内完成，
+ * 这里只负责产出原始事件（见 test/snapshot/replay.ts）。
+ */
+function normalizeFrames(frames: unknown[]): unknown {
+  const events: EngineEvent[] = [];
+  const adapter = new CodexAdapter({ cwd: '.' }, (e) => events.push(e));
+  // 与 CodexAdapter.test.ts 同款：直调私有入口，绕开进程与握手。
+  const internals = adapter as unknown as {
+    threadId: string;
+    turnId: number;
+    onNotification(method: string, params: Json): void;
+  };
+  internals.threadId = PARENT_THREAD;
+  internals.turnId = 1;
+
+  for (const raw of frames) {
+    const notif = raw as WireNotification;
+    if (!notif?.method) throw new Error(`录制帧缺少 method：${JSON.stringify(raw).slice(0, 120)}`);
+    internals.onNotification(notif.method, notif.params ?? {});
+  }
+  return events;
+}
+
+const scenarios = listScenarios(ENGINE);
+
+describe(`codex 适配器会话回放（${scenarios.length} 个场景）`, () => {
+  it('场景目录非空（防夹具被误删后测试静默通过）', () => {
+    expect(scenarios.length).toBeGreaterThan(0);
+  });
+
+  for (const scenario of scenarios) {
+    const ref: ScenarioRef = { engine: ENGINE, scenario };
+
+    it(`${scenario}：适配器产出的引擎事件与录制期望一致`, () => {
+      const mode = snapshotMode();
+      assertRecordAllowed(mode);
+      const meta = readMeta(ref);
+      expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
+        'codex.onNotification',
+      );
+
+      const frames = readWireFrames(ref);
+      const actual = normalizeTokens(normalizeFrames(frames));
+      const expected = readExpected(ref);
+
+      expect(stableStringify(actual), `${scenario} 产出与期望不符`).toBe(stableStringify(expected));
+    });
+  }
+});

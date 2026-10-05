@@ -1,0 +1,186 @@
+# 4.324 工程门禁体系化：CI 骨架 · DAG 调度器 · 四道棘轮门 · 会话回放快照 · 持久化版本纪律（契约 344）
+
+本模块记录 2026-10-04/05 一轮「**把工程约定变成机器化门禁**」的建设工作。用户诉求是：**看 dsh（DeepSeek Harness）源码，其快速迭代了大量功能，肯定有较好的 AI 工程实践，看看它是怎么做的、有哪些工程约束与 AI 编程方法值得 CyberSlots 学习见**。
+
+调研 dsh 后的核心结论只有一句：**dsh 的工程优势不在「写得快」，而在「每条写进 AGENTS.md 的约定都有一个可执行门禁，且门禁统一编排进 CI」**。本仓此前的约定大多停留在**文档与自觉**层面 —— 本次要补的正是这条从「文本」到「机器」的落差。
+
+---
+
+## 一、背景与判据
+
+**判据：功能设计遗漏（工程护栏自身的遗漏）**。对照 dsh 后逐项核对，本仓缺的不是规则，而是**规则的执行面**：
+
+| 缺口 | 实证 |
+| --- | --- |
+| **无 PR CI** | `.github/workflows/` 只有 `release.yml`（打 tag 出制品）。「本地自觉」是唯一防线，任何机器上的绿都不构成合并前的证据 |
+| **门禁声明分散** | 约定写在 `AGENTS.md`，检查散在 `typecheck:web` 的 `&&` 链与各 guard 脚本里，**CI 与本地两处口径必然漂移** |
+| **存量违规无出口** | 直接上硬门禁会把红灯钉死（本仓 43 万行存量、oxlint 300+ 条违规），那样的门禁很快会被 `--no-verify` 绕过 |
+| **上游 wire 漂移无防护** | 引擎适配器（`src/main/engine/*`）的核心风险是**上游字段改名/搬层后静默丢消息**（不报错），逐字段单测挡不住 |
+| **持久化无版本号** | 数据目录四个 JSON 没有版本号，「这文件是哪个版本写的」无人能答，旧数据被按新语义**静默**解读 |
+| **仓库散落物反复长回** | 根目录与 `scripts/` 累积了一次性探针、临时补丁、数字名文件（shell 重定向写错落下的） |
+
+> **核心口径**：门禁的价值 = **判据强度 × 被真实执行的频率**。判据再严，只要它不在 CI 上跑、或因为它常年红而被绕过，防护就等于零。故本轮一律采用**棘轮（ratchet）**：**存量记基线，只减不增** —— 门禁从落地第一天起就是绿的且有意义，而不是先红半年。
+
+---
+
+## 二、CI 骨架：把「本地自觉」变成「远端强制」
+
+新增 `.github/workflows/ci.yml`，三条 lane 并发 + 一个聚合判定：
+
+| lane | 内容 | 说明 |
+| --- | --- | --- |
+| `static` | `npm run check:ci:static` | 类型检查链（含 5 道 AST/文档守卫）+ 仓库卫生 + 最小规则集 lint |
+| `test` | `npm run check:ci:behavior` | 全量单测 |
+| `coverage` | `npm run check:ci:coverage` | 覆盖率棘轮（**与 test 分开跑**，见下） |
+| `all-checks-passed` | 聚合判定 | 分支保护**只挂这一个** required check |
+
+三处关键决策：
+
+- **`windows-latest` runner（不可换 ubuntu）** —— 依赖树里 `@lydell/node-pty-win32-x64` / `@nut-tree-fork/libnut-win32` 是 Windows 专用预编译包，别的平台装不到、装出来也是错的平台二进制；单测里还有一批真 git / 真文件系统子进程用例。与 `release.yml` 同 runner，避免「CI 绿、发版红」两套口径。
+- **聚合 job 作唯一 required check** —— lane 增删时不用改分支保护规则，也不会因为漏勾某条 lane 而让红着的 PR 合进去。判定口径：任一 needed job **不是 success**（failure / cancelled / skipped）即红；`if: ${{ !cancelled() }}` 让它在别的 job 失败后仍然运行并给出结论，而不是留下一个「跳过的绿」。
+- **覆盖率 lane 与 test lane 分开** —— v8 插桩会加重本仓那批**负载敏感**用例（真 git 子进程 / 墙钟断言）。合并后一旦假红就分不清「覆盖率退步」还是「机器忙」；分开则两条信号各自干净，代价是多跑一次套件（换取的诊断确定性值得）。
+
+**灰度策略（observational 2 周）刻意不写 `continue-on-error: true`**：job 级 `continue-on-error` 会让该 job 在 `needs.<job>.result` 里报成 `success`，聚合 job 因此看不见失败 —— 门禁变成永远绿的摆设，正是本模块要防的那类失效。正确的灰度做法是**分支保护**：前 2 周先不要把 `all-checks-passed` 勾成 required check，CI 照常跑、失败照常红、但拦不住合并；连续 2 周绿后勾上即可，**一行 YAML 都不用改**，聚合判定逻辑在灰度期就已经被真实失败验证过。
+
+另有一处 CI 环境坑记在 workflow 注释里：`package-lock.json` 里有历史遗留的私服 tarball 地址，GitHub runner 到不了，原样 `npm ci` 会挂在第一步；npm 的 `replace-registry-host=always` 会把 lock 里的 host 段整体改写成 `--registry` 指定的源，两条必须成对出现（`NPM_CI_FLAGS`，与 `release.yml` 同源），且只作用于本次 runner 的安装过程、不改仓库里的 lockfile。
+
+---
+
+## 三、门禁调度器：`scripts/run-gates.mjs`
+
+门禁一旦超过五六个，`npm run a && npm run b && ...` 这种串行链就有三个具体问题：**慢**（互不依赖的门禁本可并发，串行让总时长等于各自之和）· **信号糊**（`&&` 在第一个失败处停住，后面的门禁根本没跑，「这次 PR 有几个问题」永远答不出来）· **口径分叉**（CI 里写一遍 job 依赖、`package.json` 里再写一遍串行链，两处必然漂移）。
+
+调度器把「依赖关系」变成**一份**声明，本地与 CI 都读它：
+
+```
+node scripts/run-gates.mjs <聚合> [...]   # 跑一个或多个聚合
+node scripts/run-gates.mjs --list         # 列出聚合与门禁依赖图
+node scripts/run-gates.mjs --selftest     # 合成反例自检
+```
+
+DAG 模型（移植 dsh 的 run-gates）：
+
+- `needs` —— 硬依赖：前驱失败则本门禁**跳过**（不跑没有意义的检查）
+- `after` —— 软顺序：只要求「排在其后」，前驱失败也照跑
+- `allowFailure` —— 允许失败：结果照报但不让整批变红（灰度期用）
+- `failFast` —— 首个失败即取消未启动的门禁（默认开）
+- `concurrency` —— 并发度上限（默认取 CPU 数，避免把 8 核机跑成假红）
+
+**聚合名与 CI lane 一一对应**：`ci-static` / `ci-behavior` / `ci-coverage` / `ci-all`。`planGates` 对「依赖不在集合内」**报错而不是忽略** —— 静默忽略等于「依赖写了但没生效」，那正是调度器要消灭的那类漂移。`topoLayers` 对成环报错而不是死循环。
+
+**纪律**：本脚本只负责**编排与汇总**，不实现任何判据 —— 每条门禁都是既有脚本，这样门禁本身仍可单独运行与单独自检。
+
+---
+
+## 四、四道棘轮门
+
+### 4.1 仓库卫生 `scripts/verify-tracked-artifacts.mjs`
+
+拦住一次性散落物**入库**，8 条判据规则：数字名（shell 重定向写错文件描述符落下的）· 字面量 `$null` · `.tmp-*` / `.tmp_*` · `patch*.txt` · `__patch_*.py` · 一次性改写脚本 · `scripts/probe-*.mjs`（一次性探针）· `scripts/tmp-*`。
+
+- **基线 77 条**（`scripts/tracked-artifacts-baseline.json`），清理清单见 [一次性散落物清理清单](../../tracked-artifacts-cleanup.md)，逐个人工确认后 `git rm --cached`（**保留磁盘文件**，探针仍可在本地继续跑）再 `--update-baseline` 收紧。
+- **显式放行 `*.test.*`** —— 探针判据的回归测试是长期资产，不是散落物（`scripts/probe-relay-health.test.ts` 锁住滑动窗口算法口径）。
+- `.gitignore` 同步补了这批模式，防「未跟踪时误 add」；但 gitignore 不管已跟踪文件，**存量由基线接管**。
+- `--selftest`：8 条规则 + 端到端合成反例 7 个 → 门禁判定 exit 1（预期 1）；记入基线后 exit 0（预期 0）。
+
+### 4.2 最小规则集 lint `scripts/lint-guard.mjs` + `.oxlintrc.json`
+
+规则面**刻意只有 2 条**：`no-unused-vars` + `no-floating-promises`（`categories` 全 `off`，避免演变成风格战争）。基线 196 条存量违规（`scripts/oxlint-baseline.json`），**只减不增**。
+
+- 去重键为 `<相对路径>|<规则名>`，**行号不入键** —— 行号会随无关编辑漂移，把行号入键会让基线变成噪音。
+- `no-floating-promises` 需要类型信息，故走 `--type-aware`（`oxlint-tsgolint`）。
+- oxlint 在有违规时退出码为 1，故**不能以退出码判断「执行失败」** —— 只有拿不到 JSON 才算真失败（配置错误 / 二进制缺失）。
+- `--staged` 只查暂存文件，供 pre-commit 钩子用。
+
+### 4.3 覆盖率棘轮 `scripts/coverage-guard.mjs`
+
+按**顶层目录**分区记基线（`src/main` 57.21% / `src/renderer` 47.32% / `src/shared` 94.16% / `src/preload` 0% / `mobile/src` 64.75%），只许涨不许跌。
+
+- **为什么按目录而不是全局百分比**：全局数字会被「新增一批未覆盖文件」稀释，却看不出是哪个目录退的；分目录后告警直接指到该修的目录。
+- **为什么不在 `vitest.config.ts` 写 thresholds**：vitest 的 thresholds 是全局/单文件两档，43 万行存量下 per-file 100% 不现实。
+- **`reportOnFailure: true`**（`vitest.config.ts`）—— 本仓那批负载敏感用例在满载下会假红，若报告只在全绿时才产出，覆盖率棘轮就永远拿不到数据、门禁会静默失效。两条信号彼此独立才便于分别诊断。
+- 取数用**语句覆盖率**而不是行/分支：语句计数是 v8 与 istanbul 两种 provider 都稳定给出的口径，跨 provider 切换不会让基线无故漂移。
+- `--update-baseline` **拒绝下调**（棘轮只升不降）；确属删死代码导致的合理下降须手工编辑基线文件并在 PR 说明。
+
+### 4.4 决策记录树 `.agents/notes/` + `scripts/notes-guard.mjs`
+
+「为什么这样做」此前散落在三处，而三处都不适合承载**决策**：commit message（squash 后只剩一行标题）· `docs/`（是现状描述，下次改代码就覆盖成新现状，读不到「当初否掉了什么」）· 代码注释（只在改动本地成立）。后果可观察：同一个问题被反复重新讨论，每次讨论完又再次丢失。
+
+采用**路径即索引**：`{lifecycle}/{class}/yyyy-mm-dd-topic.md`
+
+- **生命周期闭集** `proposed` / `implemented` / `archived`；**没有 `rejected/`** —— 被否掉的方案作为 `implemented/` 记录的 `Alternatives considered` 章节留痕，单独成篇会让「否掉的原因」脱离「最终选了什么」而难以理解。
+- **类别闭集** `architecture` / `feature` / `process` / `simplification` / `testing` / `bug-fix`（闭集是刻意的，防止类别增殖成标签垃圾场）。
+- **强制 `## Alternatives considered`** —— 只写结论不写取舍，正是决策记录退化成变更日志的原因。这条由门禁强制，不靠自觉。
+- **`archived/` 冻结**（`archived.sha256.json` sha256 封印）：改一个字节、删一条都会被门禁拦下。归档的意义是「当时确实这么想过」，允许回改等于允许事后美化。确需纠错时在正文加 `notes-guard: unfreeze` 标记并在 PR 说明，把「纠错」与「美化」在流程上分开。
+- 检索用 glob（`archived/**` 看历史、`proposed/**` 看待议），**不需要索引文件**（索引会漂移、会在多人并行时争用）。
+
+门禁挂在 `npm run typecheck` 链上（与 `agents-md.mjs check` 同位），本地与 CI 同一入口。
+
+---
+
+## 五、会话回放快照：`test/snapshots/` + `test/snapshot/replay.ts`
+
+引擎适配器的核心风险**不是「代码写错了」，而是上游 wire 格式漂移** —— 引擎 CLI 升级后字段改名 / 嵌套变深 / 多出一层包装，适配器静默丢弃或错误映射，UI 上表现为「消息少了半截」「用量对不上」，**而且不会报错**。逐字段单测挡不住：它只验证「我写的映射对已知输入正确」，不验证「真实录制的会话仍被正确映射」。
+
+做法：把**真实会话的 wire 帧**录成 JSONL 存进 `test/snapshots/<engine>/<scenario>/`，回放时经**真实**归一化函数跑一遍，与 `expected.json` 逐字段比对。**全程无密钥、无网络、无子进程，CI 可跑**。
+
+首批 **6 个场景**：dsh 3（`assistant-stream-text` / `snapshot-projections` / `tool-result-v4`）+ codex 3（`agent-message-delta` / `command-execution` / `parent-child-thread-split`），回放测试 8 例全绿。
+
+三处设计要点：
+
+- **三态控制** `CS_SNAPSHOT=replay`（默认，CI 用）/ `record` / `refresh`；后两者**必须显式授权** `CS_SNAPSHOT_ALLOW_WRITE=1` 才写盘 —— 写盘会覆盖已提交的期望输出，一旦被误触发，快照就从「回归防护」变成「把当前行为记成正确」。非法值直接报错而不是静默退回 replay（静默会让 CI 悄悄不校验）。
+- **类型化令牌归一化**：对时间戳 / 会话 id / 绝对路径做 `<ts>` / `<sessionId>` / `<absPath>` / `<uuid>` 令牌替换。不归一化的话，快照在别人机器上、或第二天，都会因为「时间戳变了」而假红，假红的快照很快会被无脑 `--refresh`，防护随之失效。令牌是**类型化**的而不是简单抹平，这样「时间戳字段被误当成字符串透传」这类漂移仍然可见 —— 故时间键走**字段名白名单**（`ts` / `at` / `createdAt`…）而不是「所有大整数」一刀切（会话 id、token 计数、seq 也可能是大整数）。
+- **目录扫描而不是清单常量**：新增场景只要建目录就自动纳入，不会因为忘记登记而漏跑（漏跑是无声的，正是最危险的失败模式）。同理，归一化里**刻意保留 `unknown` 帧**而不是过滤掉 —— 上游新增帧类型时正是我们想看见的漂移信号。
+
+`dsh.replay.test.ts` 与 `protocol.wire.test.ts` 的分工：后者用**手写单帧**验证「某个已知形态映射正确」，前者用**整段录制**验证「一次真实会话的整体归一化结果没变」—— 前者挡不住「多帧交互后状态错位」与「上游整体改版」。
+
+---
+
+## 六、持久化版本纪律：`src/main/config/schemaVersion.ts`
+
+数据目录四个 JSON（`settings.json` / `sessions.json` / `cron-tasks.json` / `races.json`）此前**没有版本号**，字段增删只能靠「读的时候顺手兼容一下」散落在各处。后果是「这文件是哪个版本写的」无人能答，旧数据被静默按新语义解读 —— 而这类错误不会抛异常，只会在用户机器上表现为「会话莫名消失」「设置莫名回默认」。
+
+三条纪律（缺一不可）：
+
+1. **单一版本号** —— 所有持久化文件共用一个 `SCHEMA_VERSION`。分文件各记版本会让「整体升级到第几代」失去唯一答案。
+2. **append-only 迁移** —— 每代一个 `migrate-vN-vN+1` 函数，**只新增、永不改写**。改历史迁移会让「旧数据 → 当前」的路径依赖代码的当前形态，那正是版本纪律要消灭的东西。
+3. **旧文件永不静默改写** —— 迁移前先把原文件另存为 `*.v<N>.bak`，迁移写新文件。用户回退旧版本时仍能读回自己的数据；没有这一步，升级就是单向门。
+
+版本号缺失（历史数据）视为 **v0**，因此每个已发布的旧数据都能被逐级迁移上来，不需要为「无版本号」单开一条特判路径。迁移是**纯函数**（`(data, fromVersion) => data'`，不碰磁盘），落盘与备份由 `runMigrations` 统一处理，于是迁移逻辑本身可以在单测里逐代回放验证。
+
+接入点在 `src/main/index.ts` 的 **`app ready` 之前**（`resolveUserDataDir()` 之后）：必须**先于**任何存储读取，否则存储读到的是未迁移的旧结构。失败不阻断启动 —— 单文件坏了记日志跳过，交各存储既有的「留证 + 回退默认」流程。安全边界：数据版本**高于**程序支持版本时必须拒绝加载，而不是尽力解读。
+
+---
+
+## 七、本地 pre-commit 钩子：`scripts/install-hooks.mjs`
+
+`.git/hooks/` **不进版本库**，克隆下来是空的。若只把钩子脚本提交进 `scripts/`，新克隆的机器上它永远不会执行 —— 门禁就成了摆设。故钩子内容写成**可提交的脚本**（`install-hooks.mjs`），由它负责落到 `.git/hooks/pre-commit`。
+
+钩子职责只做**秒级**检查：对**暂存文件**跑 oxlint 最小规则集（`lint-guard.mjs --staged`）。**为什么不跑全量门禁**：pre-commit 是「写代码当下」的反馈通道，一旦超过几秒，开发者就会用 `--no-verify` 永久绕过它 —— 那时连秒级检查也一起失效。全量检查（typecheck / test / coverage / 卫生门禁）留给 CI。
+
+命令：`node scripts/install-hooks.mjs`（安装，已存在则先备份）/ `--remove`（卸载，仅当是本工具安装的）/ `--status`（查看状态）。
+
+---
+
+## 八、工程约束清单（本轮沉淀）
+
+- **一条约定 = 一个可执行门禁**：写进 `AGENTS.md` 的每条规则都必须有机器判据，且统一编排进 CI。
+- **每条门禁必须带 `--selftest` 反例**：证明它真会红，而不是永远返回「通过」（承接契约 205 ①）。
+- **棘轮优先于硬阈值**：存量记基线、只减不增，门禁从第一天起就是绿的且有意义。
+- **门禁声明只有一份**：本地与 CI 读同一个 `run-gates.mjs` 的 `AGGREGATES`，口径不可能分叉。
+- **调度器只编排不判据**：每条门禁仍可单独运行与单独自检。
+- **不一次性清理存量**：逐个人工确认、只做 `git rm --cached`、保留磁盘文件，单 commit 可 revert。
+
+**明确不做的事**（对照 dsh 的有意取舍）：不引入 ESLint 全量配置（只用 oxlint 2 条规则 + 基线）· 不设 per-file 100% 覆盖（43 万行存量下不现实）· 不做 dsh 的发布面门禁（publint / NodeNext 等适用于发布库，本仓是单包应用无发布面）· 不做中英双语三元组文档门（既定策略为中文文档、按需撰写）· 快照回放不追求初期全覆盖（先在 dsh / codex 试点，归一化器稳定后再推广）。
+
+---
+
+## 九、验证
+
+- **门禁自检**：`run-gates` / `lint-guard` / `verify-tracked-artifacts` / `coverage-guard` / `notes-guard` 的 `--selftest` **全部通过**（分别覆盖分层·成环·闭包·CI 口径一致性、去重键·计数·棘轮判定、8 条判据规则 + 端到端合成反例、分区归类 + 合成报告 + 棘轮判定、骨架 6 类反例 + 归档冻结）。
+- **回放快照**：`npx vitest run test/snapshot` **8 例通过**（2 文件）。
+- **持久化迁移**：`npx vitest run src/main/config/schemaVersion.test.ts` **18 例通过**（代次连续、逐级迁移、备份完整、当前代不写盘、高版本拒绝加载）。
+- **调度器依赖图**：`npm run gates:list` 打印 4 个聚合 / 12 条门禁，拓扑分层正确（`ci-static` L1 八条 → L2 `typecheck:web`；`ci-coverage` L1 两条 → L2 `coverage:guard`）。
+- **实跑 `ci-static`**：8 条门禁中 7 条绿，`lint` 红（2 处基线外新增违规，属**其他对话**的改动，本模块不修）。
+
+**待用户实测 / 待办**：CI 文件尚未入库，`pull_request` 触发器需入库后才生效；分支保护勾选 `all-checks-passed` 为 required check 需在 GitHub 侧操作（灰度 2 周后再勾）；77 条存量散落物按清理清单逐条确认后 `git rm --cached`。

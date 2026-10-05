@@ -89,7 +89,7 @@ export type DshMuxListener = (event: DshNormalizedEvent) => void;
  */
 type DshFollowTarget =
   | { kind: 'session'; sessionId: string }
-  | { kind: 'subagent'; parentSessionId: string; childId: string; mode: DshSubagentAddressMode };
+  | { kind: 'subagent'; parentSessionId: string; childId: string; mode: DshSubagentAddressMode; maxMessages?: number };
 
 /** 台账键：会话 = sessionId 原文（保持既有语义），子代理分域前缀防碰撞。 */
 const followKey = (t: DshFollowTarget): string => (t.kind === 'session' ? t.sessionId : `sub:${t.childId}`);
@@ -313,8 +313,94 @@ export class DshServerHost {
     childId: string,
     mode: DshSubagentAddressMode,
     listener: DshMuxListener,
+    maxMessages?: number,
   ): () => void {
-    return this.subscribeTarget({ kind: 'subagent', parentSessionId, childId, mode }, listener);
+    return this.subscribeTarget(
+      { kind: 'subagent', parentSessionId, childId, mode, ...(maxMessages === undefined ? {} : { maxMessages }) },
+      listener,
+    );
+  }
+
+  /**
+   * 读一次子代理子会话的**开流快照**（`subscribeSubagent` 的只读用法：打开快照即携
+   * 最近窗口的历史事件），拿到首个 `followSnapshot` 帧后**立即退订**并返回
+   * `{cursor, events}`。
+   *
+   * 为什么读完就退订：`subscribeTarget` 的收尾（关逻辑流 + 无订阅者时关 WS）只在
+   * 监听器清零时触发。本方法的调用方（事后回看子代理过程）只要那批历史事件、不需要
+   * 续传，留着订阅就是白养一条常驻 follow 流并让共享 WS 永不收尾。
+   *
+   * 失败一律以 `null` 表达、**绝不外抛**：这是**读**路径，调用方本就有降级面
+   * （读不到 = 卡面显示「未获得执行过程」），把可预期的读失败变成异常只会把降级
+   * 变成事故。超时、`streamError`（服务端拒了这条地址 / 通道级错误）、以及任何
+   * **先于快照**到达的帧（断线广播 `eventsReset` 等）都按「读不到」处理。
+   *
+   * 复用共享通道的固有语义：同一 childId 若已有在开的 follow 流（适配器的实时流），
+   * 复用不会重发快照（`openFollow` 幂等跳过），此时本方法只能等下一条帧 —— 等不到
+   * 就是 `null`。
+   */
+  async readSubagentSnapshot(
+    parentSessionId: string,
+    childId: string,
+    mode: DshSubagentAddressMode,
+    timeoutMs = 15_000,
+    maxMessages?: number,
+  ): Promise<{ cursor: number; events: DshNormalizedEvent[]; hasMore: boolean } | null> {
+    // **读路径也必须自己拉起 server**：本方法的调用方是「用户点开某个子代理看过程」，
+    // 与 buildAdapter 不同 —— 冷启动窗口内（源码树形态 ensure 实测可超 30s）卡面已经
+    // 可从磁盘恢复并渲染，此时 info 为空。旧实现直接返回 null，而终态成员的模态**不再
+    // 轮询**（ExecTranscriptModalHost 只对 live 续排）→ 用户看到一次「读取失败」就永久
+    // 停在那里，只能关窗重开。这里 await ensure 把那一窗口变成一次真实的等待。
+    // ensure 失败（无 CLI / 启动超时）仍走下面的降级，绝不外抛。
+    await this.ensure().catch(() => undefined);
+    // 宿主未就绪 / 已 stop 的等价判据（本类没有 disposed 标志位：`stop()` 与子进程
+    // 退出的 `reset()` 都只清 info）。此时订阅只会挂进台账而开不出 WS（`openWs` 无
+    // info 即返回），白等一个超时窗口，直接按读不到返回。
+    if (!this.info) return null;
+    return new Promise((resolve) => {
+      // **单次结算闸**：超时之后迟到的快照、结算之后紧随的 streamError，都必须被它
+      // 挡掉 —— 否则会出现「已退订却又去 resolve 第二次」的账（Promise 只认首次，
+      // 但重复退订 / 重复留痕会破坏「退订恰好一次」这条不变量）。
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      // 退订句柄先占位再回填：settle 的**每条**路径都要能退订，包括订阅返回之前就到
+      // 达的极早帧（当前实现不会同步回调，但不把正确性押在这个前提上）。
+      let unsubscribe: () => void = () => {};
+      const settle = (value: { cursor: number; events: DshNormalizedEvent[]; hasMore: boolean } | null): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        // 退订必须发生在每条出口上（resolve / 超时 / 错误）：漏一次就把这条 follow 流
+        // 连同共享 WS 永久挂在台账里 —— 宿主进程内再无第二处能收回它。
+        unsubscribe();
+        resolve(value);
+      };
+      const off = this.subscribeSubagent(parentSessionId, childId, mode, (event) => {
+        if (settled) return;
+        if (event.kind === 'followSnapshot') {
+          // `hasMore` 原样带出（缺省 = 服务端没声明截断）：调用方据此如实标 tooLarge，
+          // 丢掉它会把「只看到尾部」伪装成「这就是全部」。
+          settle({ cursor: event.cursor, events: event.events, hasMore: event.hasMore === true });
+          return;
+        }
+        // 首帧不是快照 = 本次读没有数据面：地址被拒（非本 parent 的子会话 / 子会话
+        // 不在）属协议级降级，与适配器实时流同款留痕，便于诊断面板看见漂移。
+        if (event.kind === 'streamError') {
+          log.warn('dsh.host', 'subagent snapshot read rejected', { childId, message: event.message });
+          compatAudit.record('dsh', 'rejected-method', 'session/follow(subagent)', event.message);
+        }
+        settle(null);
+      }, maxMessages);
+      unsubscribe = off;
+      // 订阅返回前就已结算（当前实现不会同步回调）：迟到的句柄就地退订 —— 上面那次
+      // settle 退的是占位空函数，不退这一下，这条流会永远留在台账里。
+      if (settled) off();
+      timer = setTimeout(() => {
+        log.warn('dsh.host', 'subagent snapshot read timed out', { childId, timeoutMs });
+        settle(null);
+      }, timeoutMs);
+      timer.unref?.();
+    });
   }
 
   private subscribeTarget(target: DshFollowTarget, listener: DshMuxListener): () => void {
@@ -495,7 +581,7 @@ export class DshServerHost {
     this.followStreams.set(streamId, target);
     const payload = target.kind === 'session'
       ? followOpenPayload(target.sessionId)
-      : subagentFollowOpenPayload(target.parentSessionId, target.childId, target.mode);
+      : subagentFollowOpenPayload(target.parentSessionId, target.childId, target.mode, target.maxMessages);
     this.ws.send(buildStreamOpen(streamId, DSH_FOLLOW_ENDPOINT, payload));
   }
 

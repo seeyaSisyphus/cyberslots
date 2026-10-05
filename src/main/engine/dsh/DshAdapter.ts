@@ -1214,23 +1214,31 @@ export class DshAdapter implements EngineAdapter {
   /**
    * `subagent/catalog` 认领先前开出的卡：把 childId 记进台账（结算通知按它回找卡）。
    *
-   * 关联判据**两级**（载荷没有 callId，这是父流上仅有的两条线索）：
-   *   ① `label === description`（宿主把同一个值写进两处，实测逐字节相等）；
-   *   ② 兜底取**最早未认领**的一张（同回合并发派发时 ① 必中，兜底只防 label 缺失）。
+   * 关联判据**只有一条**：`label === description`（宿主把同一个值写进两处，实测逐字节
+   * 相等）—— 载荷没有 callId，label 是父流上仅有的线索。
+   * **不设「取最早未认领」兜底**：实测 workflow 成员的 catalog 恒无 label（90/90），
+   * 且恒早于 `tool-workflow/agent-start`（92/92）；若此时另有普通派发在途，兜底会把
+   * 该成员的 childId 绑到那张无关卡上 —— 错流（子会话实时流接上别人的卡）且错结算。
+   * 未命中即记账返回、**不摘队列**：带 label 的 catalog 之后仍可精确认领该卡；前台与
+   * one-shot 作业的结果帧本就经 `settleSubagentByCallId` 就地收卡，不依赖认领。
+   * 代价是：若那张卡**自己的** catalog 也无 label，continuable 派发卡会停在
+   * in_progress（实测 continuable 恒带 label，此路不可达）。
    * 认领后补发一帧：`mode: 'unknown'` 的子代理无已知终态通道 → `bgTracking: 'detached'`
    * 如实告知「已派发 · 不再跟踪」（契约 212），其余保持缺省 live。
    */
   private attachSubagentCatalog(childId: string, label: string | undefined, mode: string): void {
     const at = label === undefined ? -1 : this.pendingSubagents.findIndex((p) => p.label === label);
-    // ② 兜底取**最早未认领**的一张（索引 0）；队列为空时 undefined → 走未认领分支。
-    const idx = at >= 0 ? at : 0;
-    const pending = this.pendingSubagents[idx];
+    const pending = at >= 0 ? this.pendingSubagents[at] : undefined;
     if (!pending) {
-      // 没有在途派发（历史回放 / 别端创建）：无卡可认领，如实记账不造卡。
-      compatAudit.record('dsh', 'unknown-event', 'subagent/catalog:no-pending-call', { childId, label, mode });
+      // 未认领有两种成因，分开记账：队列为空 = 没有在途派发（历史回放 / 别端创建），
+      // 队列非空 = 有在途但线索缺失（label 为 undefined 或对不上任何在途派发）。
+      const auditKey = this.pendingSubagents.length === 0
+        ? 'subagent/catalog:no-pending-call'
+        : 'subagent/catalog:unclaimed';
+      compatAudit.record('dsh', 'unknown-event', auditKey, { childId, label, mode });
       return;
     }
-    this.pendingSubagents.splice(idx, 1);
+    this.pendingSubagents.splice(at, 1);
     this.subagents.set(childId, {
       callId: pending.callId,
       label: pending.label,

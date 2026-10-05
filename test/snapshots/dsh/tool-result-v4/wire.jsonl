@@ -1,0 +1,19 @@
+// dsh follow 流：工具调用与结果（tool/call → tool/result）
+//
+// 防的漂移：`tool/result` 的 callId 位置在 session-format v3→v4 之间搬过家 ——
+// v3 放在 content[0] 的 ToolResultBlock 里，v4 提到 message 上（`toolCallId` 与
+// `source.callId`）。取不到就等于结果卡与调用卡**对不上号**：调用卡永远停在
+// in_progress（卡面「Generating…」不落、工具组永不折叠），且不报任何错。
+// 本场景同时录制两代形态，任一代解析失效都会让 expected.json 变红。
+{"type":"event","event":{"type":"turn/start","seq":880,"time":1,"data":{"turn":3}}}
+// 模型请求一次工具调用（参数已拼装为完整 JSON 串）
+{"type":"event","event":{"type":"tool/call","seq":881,"time":2,"data":{"turn":3,"step":16,"callId":"call_00_uexZ","name":"shell","arguments":"{\"command\":\"ls\"}"}}}
+// v4 一等工具消息：callId/正文/isError 全取自 message
+{"type":"event","event":{"type":"tool/result","seq":882,"time":3,"data":{"turn":3,"step":16,"message":{"id":"4527fc18","role":"tool","source":{"kind":"tool","callId":"call_00_uexZ"},"toolCallId":"call_00_uexZ","content":[{"type":"text","text":"started background job pwsh-68"}],"isError":false}}}}
+// 多 text 块按行拼（reasoning 块不参与正文）
+{"type":"event","event":{"type":"tool/result","seq":883,"time":4,"data":{"turn":3,"step":17,"message":{"role":"tool","source":{"kind":"tool","callId":"call_00_multi"},"content":[{"type":"text","text":"line1"},{"type":"reasoning","text":"ignored"},{"type":"text","text":"line2"}],"isError":false}}}}
+// v3 包装形态：ToolResultBlock 承载 callId 与正文（旧服务端仍可能回放这种历史记录）
+{"type":"event","event":{"type":"tool/result","seq":884,"time":5,"data":{"turn":3,"step":18,"message":{"role":"user","content":[{"type":"tool-result","toolCallId":"call-v3","isError":false,"content":[{"type":"text","text":"legacy ok"}]}]}}}}
+// 中断补偿：data.error + isError → 判 failed（工具没跑起来也要收卡）
+{"type":"event","event":{"type":"tool/result","seq":885,"time":6,"data":{"turn":3,"step":19,"error":{"name":"ToolNotStartedError","code":"TOOL_NOT_STARTED"},"message":{"role":"tool","source":{"kind":"tool","callId":"call_00_abort"},"toolCallId":"call_00_abort","content":[{"type":"text","text":"interrupted"}],"isError":true}}}}
+{"type":"event","event":{"type":"turn/end","seq":886,"time":7,"data":{"turn":3,"reason":{"kind":"completed"}}}}

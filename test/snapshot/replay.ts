@@ -1,0 +1,251 @@
+/**
+ * 会话回放夹具（snapshot replay harness）。
+ *
+ * 为什么需要它：引擎适配器（`src/main/engine/*`）的核心风险不是「代码写错了」，而是
+ * **上游 wire 格式漂移** —— 引擎 CLI 升级后字段改名/嵌套变深/多出一层包装，适配器
+ * 静默丢弃或错误映射，UI 上表现为「消息少了半截」「用量对不上」，而且**不会报错**。
+ * 逐字段单测挡不住这种漂移：它只验证「我写的映射对已知输入正确」，不验证「真实录制
+ * 的会话仍被正确映射」。
+ *
+ * 做法：把**真实会话的 wire 帧**录成 JSONL 存进 `test/snapshots/<engine>/<scenario>/`，
+ * 回放时经**真实**归一化函数跑一遍，把输出与 `expected.json` 逐字段比对。
+ * 全程无密钥、无网络、无子进程 —— CI 可跑。
+ *
+ * 为什么先只做归一化层而不是整条 SessionManager：归一化层是**格式漂移的唯一入口**
+ * （wire 帧进来先经过它），也是唯一能在无密钥下完整回放的一层。整条链路需要真引擎
+ * 子进程，那属于 e2e，不该进 PR 门禁。
+ *
+ * 三态控制（`CS_SNAPSHOT`）：
+ *   replay（默认）—— 回放并断言；CI 与本地都用这个
+ *   record         —— 需要显式密钥/环境才写盘（见 assertRecordAllowed）
+ *   refresh        —— 用当前实现重算 expected.json（**只在确认新行为正确后**使用）
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+/** `test/` 根（本文件位于 test/snapshot/）。 */
+export const TEST_ROOT = path.resolve(HERE, '..');
+/** `test/snapshots/` —— 录制夹具的宿主目录。 */
+export const SNAPSHOTS_ROOT = path.join(TEST_ROOT, 'snapshots');
+
+/** 当前回放模式。 */
+export type SnapshotMode = 'replay' | 'record' | 'refresh';
+
+/** 读取 `CS_SNAPSHOT`；非法值直接报错而不是静默退回 replay（静默会让 CI 悄悄不校验）。 */
+export function snapshotMode(): SnapshotMode {
+  const raw = (process.env.CS_SNAPSHOT ?? 'replay').trim().toLowerCase();
+  if (raw === 'replay' || raw === 'record' || raw === 'refresh') return raw;
+  throw new Error(`CS_SNAPSHOT 只能是 replay / record / refresh，收到：${process.env.CS_SNAPSHOT}`);
+}
+
+/**
+ * 录制/刷新必须显式授权。
+ *
+ * 理由：写盘会**覆盖**已提交的期望输出 —— 一旦被误触发，快照就从「回归防护」变成
+ * 「把当前行为记成正确」。故要求显式开关，且报错信息直接给出正确做法。
+ */
+export function assertRecordAllowed(mode: SnapshotMode): void {
+  if (mode === 'replay') return;
+  if (process.env.CS_SNAPSHOT_ALLOW_WRITE === '1') return;
+  throw new Error(
+    `CS_SNAPSHOT=${mode} 会写盘覆盖期望输出，需显式授权：` +
+      '设置 CS_SNAPSHOT_ALLOW_WRITE=1。' +
+      '（录制需要真实引擎与密钥；CI 只跑 replay。）',
+  );
+}
+
+/** 一个场景的目录。 */
+export interface ScenarioRef {
+  engine: string;
+  scenario: string;
+}
+
+export function scenarioDir(ref: ScenarioRef): string {
+  return path.join(SNAPSHOTS_ROOT, ref.engine, ref.scenario);
+}
+
+/**
+ * 归一化器声明：把「引擎原始帧」映射成「可比对的结构化输出」。
+ *
+ * 每个场景自己声明用哪个归一化器 + 哪些帧，夹具本身不含逻辑（只存数据），
+ * 于是「格式漂移」表现为数据不变而输出变化 —— 正是我们要的告警。
+ */
+export interface ScenarioMeta {
+  /** 人类可读的说明：这个场景在防什么漂移。 */
+  description: string;
+  /** 引擎 CLI 版本（录制时的）；升级后据此判断是否需要重录。 */
+  engineVersion?: string;
+  /** 归一化器标识（由各 engine 的 replay 测试解析）。 */
+  normalizer: string;
+}
+
+/**
+ * 读场景的 `snapshot.json` 元数据。
+ *
+ * 用 JSON 而不是 YAML：本仓 devDeps 里没有 yaml 解析器，为元数据引一个依赖不划算，
+ * 而 JSON 足以表达这几个字段。
+ */
+export function readMeta(ref: ScenarioRef): ScenarioMeta {
+  const p = path.join(scenarioDir(ref), 'snapshot.json');
+  if (!fs.existsSync(p)) throw new Error(`缺少场景元数据：${path.relative(TEST_ROOT, p)}`);
+  const meta = JSON.parse(fs.readFileSync(p, 'utf8')) as ScenarioMeta;
+  if (!meta.normalizer) throw new Error(`${path.relative(TEST_ROOT, p)} 缺少 normalizer 字段`);
+  return meta;
+}
+
+/**
+ * 读录制的 wire 帧（JSONL，一行一帧）。
+ *
+ * 跳过空行与 `//` 注释行，便于在夹具里就地标注「这帧为什么重要」。
+ */
+export function readWireFrames(ref: ScenarioRef): unknown[] {
+  const p = path.join(scenarioDir(ref), 'wire.jsonl');
+  if (!fs.existsSync(p)) throw new Error(`缺少 wire 录制：${path.relative(TEST_ROOT, p)}`);
+  const frames: unknown[] = [];
+  for (const line of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('//')) continue;
+    try {
+      frames.push(JSON.parse(t));
+    } catch {
+      throw new Error(`${path.relative(TEST_ROOT, p)} 有非法 JSON 行：${t.slice(0, 120)}`);
+    }
+  }
+  return frames;
+}
+
+/** 读期望输出。 */
+export function readExpected(ref: ScenarioRef): unknown {
+  const p = path.join(scenarioDir(ref), 'expected.json');
+  if (!fs.existsSync(p)) throw new Error(`缺少期望输出：${path.relative(TEST_ROOT, p)}`);
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+/**
+ * 已知的时间语义字段名：这些键的**数值**值按时间戳令牌化。
+ *
+ * 只认字段名而不是「所有大整数」：会话 id、token 计数、seq 也可能是大整数，
+ * 一刀切会把真正的数值漂移一并抹平 —— 那等于把防护关掉。字段名白名单让
+ * 「时间戳被换成普通数字透传」这类漂移仍然可见。
+ */
+const TIME_FIELD_KEYS = new Set(['ts', 'at', 'time', 'timestamp', 'createdAt', 'updatedAt', 'startedAt', 'endedAt']);
+
+/** 纪元毫秒的合理区间（2001-09-09 ~ 2286）：用于区分时间戳与普通计数。 */
+const EPOCH_MS_MIN = 1_000_000_000_000;
+const EPOCH_MS_MAX = 9_999_999_999_999;
+
+/**
+ * 归一化：对时间戳、会话 id、绝对路径做**类型化令牌替换**。
+ *
+ * 为什么必须归一化：录制里必然带真实时间戳、会话 id 与绝对路径。不归一化的话，
+ * 快照在别人机器上、或在第二天，都会因为「时间戳变了」而假红 —— 假红的快照很快
+ * 会被无脑 `--refresh`，防护随之失效。令牌是**类型化**的（`<ts>`、`<sessionId>`、
+ * `<absPath>`）而不是简单抹平，这样「时间戳字段被误当成字符串透传」这类漂移仍然可见。
+ */
+export function normalizeTokens(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return value
+      // 绝对路径（Windows 盘符 / UNC / POSIX 常见根）
+      .replace(/[A-Za-z]:\\[^\s"']*/g, '<absPath>')
+      .replace(/\/(?:home|Users|root|tmp|var|mnt)\/[^\s"']*/g, '<absPath>')
+      // ISO 时间戳
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?/g, '<ts>')
+      // 会话 id（录制里的稳定前缀 + 随机后缀）
+      .replace(/\b(?:ses|sess|app-ses|thread|conv)[-_][A-Za-z0-9-]{6,}\b/g, '<sessionId>')
+      .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>');
+  }
+  if (Array.isArray(value)) return value.map(normalizeTokens);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      // 已知时间字段的数值 → 令牌（引擎事件普遍带 Date.now() 的 ts）。
+      if (TIME_FIELD_KEYS.has(k) && typeof v === 'number' && v >= EPOCH_MS_MIN && v <= EPOCH_MS_MAX) {
+        out[k] = '<ts>';
+        continue;
+      }
+      out[k] = normalizeTokens(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 稳定序列化：键排序，保证比对不受对象键顺序影响。
+ *
+ * 键顺序不是契约 —— 若把键顺序纳入比对，一次无害的重构就会假红。
+ */
+export function stableStringify(value: unknown): string {
+  return JSON.stringify(sortKeys(value), null, 2);
+}
+
+function sortKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortKeys);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      out[k] = sortKeys((value as Record<string, unknown>)[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 回放一个场景：读帧 → 归一化 → 与期望比对。
+ *
+ * `normalize` 由调用方注入（各引擎的 replay 测试把自己的归一化函数传进来），
+ * 于是夹具层不需要知道任何引擎细节 —— 引擎细节变了只改对应测试。
+ *
+ * 返回差异描述（空字符串 = 通过），由调用方决定断言方式，便于测试打印可读的 diff。
+ */
+export function replayScenario(
+  ref: ScenarioRef,
+  normalize: (frames: unknown[]) => unknown,
+): { ok: boolean; actual: unknown; expected: unknown; diff: string } {
+  const frames = readWireFrames(ref);
+  const actual = normalizeTokens(normalize(frames));
+  const expected = readExpected(ref);
+  const a = stableStringify(actual);
+  const e = stableStringify(expected);
+  return { ok: a === e, actual, expected, diff: a === e ? '' : firstDifference(e, a) };
+}
+
+/** 给出第一处差异的上下文，避免整份 JSON 刷屏。 */
+function firstDifference(expected: string, actual: string): string {
+  const el = expected.split('\n');
+  const al = actual.split('\n');
+  const max = Math.max(el.length, al.length);
+  for (let i = 0; i < max; i += 1) {
+    if (el[i] !== al[i]) {
+      const from = Math.max(0, i - 6);
+      const ctx = (arr: string[]) => arr.slice(from, i + 7).map((l, k) => `    ${from + k + 1}| ${l}`).join('\n');
+      return [
+        `第一处差异在第 ${i + 1} 行：`,
+        '  —— 期望 ——',
+        ctx(el),
+        '  —— 实际 ——',
+        ctx(al),
+      ].join('\n');
+    }
+  }
+  return '内容相同但序列化结果不同（不应发生）。';
+}
+
+/**
+ * 列出某引擎下的全部场景。
+ *
+ * 用目录扫描而不是清单常量：新增场景只要建目录就自动纳入，不会因为忘记登记而漏跑
+ * （漏跑是无声的，正是最危险的失败模式）。
+ */
+export function listScenarios(engine: string): string[] {
+  const dir = path.join(SNAPSHOTS_ROOT, engine);
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isDirectory() && fs.existsSync(path.join(dir, e.name, 'wire.jsonl')))
+    .map((e) => e.name)
+    .sort();
+}

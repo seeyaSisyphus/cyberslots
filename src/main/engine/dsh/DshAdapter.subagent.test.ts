@@ -298,6 +298,41 @@ describe('dsh 子代理任务卡', () => {
     expect(settled?.toolCallId).toBe('call-a');
     expect(settled?.content?.text).toBe('A 的产出');
   });
+
+  /**
+   * 误认领护栏（契约 212 的独立真实缺陷）。
+   *
+   * 「能红」自检：把 `attachSubagentCatalog` 的
+   * `const pending = at >= 0 ? this.pendingSubagents[at] : undefined;`
+   * 改回旧兜底 `const pending = this.pendingSubagents[at >= 0 ? at : 0];`，本用例必红 ——
+   * 无 label 的 catalog 会取走索引 0 那张卡：`childListeners.has(CHILD_A)` 转 true
+   * （子流错接），且 CHILD_A 的结算通知会把这张卡收成 completed。
+   */
+  it('★ 无 label 的 catalog（workflow 成员）不认领在途派发卡：宁可记账，绝不串绑 childId', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-a', 'Map v2 event system', 'recon'));
+    // workflow 成员的 catalog 载荷**恒无 label**（实测 90/90），且恒早于
+    // `tool-workflow/agent-start`（92/92）—— 它到达时队列里那张卡是**别人的**。
+    // 旧代码在这里兜底取「最早未认领」（索引 0），把该成员的 childId 绑到了无关卡上。
+    h.feed(wire('subagent/catalog', 3, { version: 0, childId: CHILD_A, childCreatedAt: 1790752580562, mode: 'one-shot' }));
+
+    // 可观测量一：子会话实时流**不得**为这个 childId 打开（错流 = 别人的过程流进这张卡）。
+    expect(childListeners.has(CHILD_A)).toBe(false);
+    // 可观测量二：它**不得**进认领台账 —— 于是它自己的结算通知回找不到卡，
+    // 收不了这张卡的终态（错结算 = 卡被别人的结局收走）。
+    h.feed(settledFrame(4, CHILD_A, `Background subagent ${CHILD_A} finished and will do no further work unless you send it more.`, 'workflow 成员的产出'));
+    expect(upserts(h.events).some((c) => c.status === 'completed')).toBe(false);
+
+    // 降级安全：该卡仍走**自己的**正路 —— 未命中**不摘队列**，带 label 的 catalog 照旧精确认领。
+    h.feed(catalogFrame(5, CHILD_B, 'Map v2 event system'));
+    expect(childListeners.has(CHILD_B)).toBe(true);
+    h.feed(settledFrame(6, CHILD_B, `Background subagent ${CHILD_B} finished and will do no further work unless you send it more.`, '这张卡自己的产出'));
+
+    const settled = upserts(h.events).find((c) => c.status === 'completed');
+    expect(settled?.toolCallId).toBe('call-a');
+    expect(settled?.content?.text).toBe('这张卡自己的产出');
+  });
 });
 
 /**

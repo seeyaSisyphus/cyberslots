@@ -1,0 +1,438 @@
+#!/usr/bin/env node
+/**
+ * run-gates.mjs — 门禁调度器（DAG）。
+ *
+ * 为什么需要调度器：门禁一旦超过五六个，`npm run a && npm run b && ...` 这种串行链
+ * 就有三个具体问题 ——
+ *   1. **慢**：互不依赖的门禁（类型检查 / 单测 / lint）本可并发，串行链让总时长等于
+ *      各自之和；CI 上这是每次 PR 都付的钱。
+ *   2. **信号糊**：`&&` 链在第一个失败处停住，后面的门禁根本没跑 —— 于是「这次 PR
+ *      有几个问题」永远答不出来，只能修一个推一次。
+ *   3. **口径分叉**：CI 里写一遍 job 依赖，本地 package.json 里再写一遍串行链，
+ *      两处必然漂移（本地绿、CI 红，或反过来）。
+ * 调度器把「依赖关系」变成**一份**声明：本地与 CI 都读它，口径不可能分叉。
+ *
+ * DAG 模型（移植 dsh 的 run-gates）：
+ *   - `needs`        —— 硬依赖：前驱失败则本门禁**跳过**（不跑没有意义的检查）
+ *   - `after`        —— 软顺序：只要求「排在其后」，前驱失败也照跑（用于抢资源/日志顺序）
+ *   - `allowFailure` —— 允许失败：结果照报但不让整批变红（灰度期用）
+ *   - `failFast`     —— 首个失败即取消未启动的门禁（默认开；CI 里能省大量时间）
+ *   - `concurrency`  —— 并发度上限（默认取 CPU 数，避免把 8 核机跑成假红）
+ *
+ * 命令：
+ *   node scripts/run-gates.mjs <aggregate> [...]   # 跑一个或多个聚合
+ *   node scripts/run-gates.mjs --list              # 列出聚合与门禁依赖图
+ *   node scripts/run-gates.mjs --selftest          # 合成反例自检（证明 DAG 语义真生效）
+ *
+ * 聚合名与 CI lane 一一对应（见 .github/workflows/ci.yml）：
+ *   ci-static    → 类型/AST/文档/卫生/lint（不需要跑起来就能判的问题）
+ *   ci-behavior  → 全量单测
+ *   ci-coverage  → 覆盖率棘轮
+ *   ci-all       → 以上全部
+ *
+ * 纪律：本脚本只负责**编排与汇总**，不实现任何判据 —— 每条门禁都是既有脚本，
+ * 这样门禁本身仍可单独运行与单独自检。
+ */
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path, { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+/** 一条门禁。`cmd`/`args` 直接给出，不解析 shell 字符串（跨平台无歧义）。 */
+const GATES = {
+  typecheck: {
+    label: '类型检查（tsc + AST/文档守卫链）',
+    cmd: process.execPath,
+    args: ['node_modules/typescript/bin/tsc', '--noEmit', '-p', 'tsconfig.node.json', '--composite', 'false'],
+  },
+  'typecheck:web': {
+    label: '类型检查 web + hooks/reuse/ui/agents-md/notes 守卫',
+    cmd: 'npm',
+    args: ['run', 'typecheck:web'],
+    needs: ['typecheck'],
+  },
+  'typecheck:mobile': {
+    label: '类型检查 mobile',
+    cmd: 'npm',
+    args: ['run', 'typecheck:mobile'],
+  },
+  lint: {
+    label: 'oxlint 最小规则集（棘轮）',
+    cmd: process.execPath,
+    args: ['scripts/lint-guard.mjs'],
+  },
+  'lint:selftest': {
+    label: 'lint 门禁自检',
+    cmd: process.execPath,
+    args: ['scripts/lint-guard.mjs', '--selftest'],
+  },
+  artifacts: {
+    label: '仓库卫生（一次性散落物棘轮）',
+    cmd: process.execPath,
+    args: ['scripts/verify-tracked-artifacts.mjs'],
+  },
+  'artifacts:selftest': {
+    label: '仓库卫生门禁自检',
+    cmd: process.execPath,
+    args: ['scripts/verify-tracked-artifacts.mjs', '--selftest'],
+  },
+  'notes:selftest': {
+    label: '决策记录门禁自检',
+    cmd: process.execPath,
+    args: ['scripts/notes-guard.mjs', '--selftest'],
+  },
+  test: {
+    label: '全量单测',
+    cmd: 'npm',
+    args: ['test'],
+  },
+  'test:coverage': {
+    label: '全量单测（含覆盖率采集）',
+    cmd: 'npm',
+    args: ['run', 'test:coverage'],
+  },
+  'coverage:guard': {
+    label: '覆盖率棘轮',
+    cmd: process.execPath,
+    args: ['scripts/coverage-guard.mjs'],
+    needs: ['test:coverage'],
+  },
+  'coverage:selftest': {
+    label: '覆盖率门禁自检',
+    cmd: process.execPath,
+    args: ['scripts/coverage-guard.mjs', '--selftest'],
+  },
+};
+
+/** 命名聚合：本地与 CI 共用同一份声明。 */
+const AGGREGATES = {
+  'ci-static': [
+    'typecheck',
+    'typecheck:web',
+    'typecheck:mobile',
+    'lint',
+    'lint:selftest',
+    'artifacts',
+    'artifacts:selftest',
+    'notes:selftest',
+  ],
+  'ci-behavior': ['test'],
+  'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
+};
+AGGREGATES['ci-all'] = [...AGGREGATES['ci-static'], ...AGGREGATES['ci-behavior'], ...AGGREGATES['ci-coverage']];
+
+// ------------------------------------------------------------------ DAG
+
+/**
+ * 纯函数：把聚合展开成待跑门禁集合，并校验依赖闭包完整。
+ *
+ * 依赖若不在集合内则**报错而不是忽略** —— 静默忽略等于「依赖写了但没生效」，
+ * 那正是调度器要消灭的那类漂移。
+ */
+function planGates(aggregateNames, gateTable = GATES) {
+  const selected = new Set();
+  for (const name of aggregateNames) {
+    const list = AGGREGATES[name];
+    if (!list) throw new Error(`未知聚合：${name}（可用：${Object.keys(AGGREGATES).join(', ')}）`);
+    for (const g of list) selected.add(g);
+  }
+  for (const g of selected) {
+    if (!gateTable[g]) throw new Error(`聚合引用了未定义的门禁：${g}`);
+  }
+  for (const g of selected) {
+    for (const dep of [...(gateTable[g].needs ?? []), ...(gateTable[g].after ?? [])]) {
+      if (!selected.has(dep)) {
+        throw new Error(`门禁 ${g} 依赖 ${dep}，但 ${dep} 不在本次聚合内（依赖写了却没生效）`);
+      }
+    }
+  }
+  return [...selected];
+}
+
+/**
+ * 纯函数：拓扑分层 —— 返回按「可并发批次」分组的门禁。
+ *
+ * 分层而不是线性排序：同一层内没有依赖关系，可以并发跑（这正是调度器相对 `&&` 的价值）。
+ *
+ * `needs` 与 `after` 都影响**排序**，区别在失败传播（见 runAggregates）：
+ *   needs —— 硬依赖，前驱失败则本门禁跳过
+ *   after —— 软顺序，只要求排在其后，前驱失败也照跑
+ * 有环时报错而不是死循环。
+ */
+function topoLayers(names, gateTable = GATES) {
+  const remaining = new Set(names);
+  const done = new Set();
+  const layers = [];
+  const preds = (g) => [...(gateTable[g].needs ?? []), ...(gateTable[g].after ?? [])];
+  while (remaining.size) {
+    const ready = [...remaining].filter((g) => preds(g).every((d) => done.has(d) || !remaining.has(d)));
+    if (!ready.length) {
+      throw new Error(`门禁依赖成环，无法排序：${[...remaining].join(', ')}`);
+    }
+    // 同层内保持声明顺序，让日志与 CI 面板稳定可比。
+    ready.sort((a, b) => names.indexOf(a) - names.indexOf(b));
+    layers.push(ready);
+    for (const g of ready) {
+      remaining.delete(g);
+      done.add(g);
+    }
+  }
+  return layers;
+}
+
+// ------------------------------------------------------------------ 执行
+
+/** 跑一条门禁；返回 {ok, code, ms}。 */
+function runGate(name, gate) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    const child = spawn(gate.cmd, gate.args, {
+      cwd: ROOT,
+      stdio: 'inherit',
+      shell: false,
+      // Windows 上 npm 是 .cmd，spawn 不带 shell 找不到 —— 显式走 npm.cmd。
+      ...(process.platform === 'win32' && gate.cmd === 'npm' ? { shell: true } : {}),
+    });
+    child.on('error', (err) => {
+      console.error(`[gates] ${name} 无法启动：${err.message}`);
+      resolve({ ok: false, code: -1, ms: Date.now() - started });
+    });
+    child.on('close', (code) => resolve({ ok: code === 0, code, ms: Date.now() - started }));
+  });
+}
+
+async function runAggregates(aggregateNames, { failFast = true, concurrency } = {}) {
+  const names = planGates(aggregateNames);
+  const layers = topoLayers(names);
+  const limit = Math.max(1, concurrency ?? Math.min(4, os.cpus().length || 1));
+
+  console.log(`[gates] 聚合：${aggregateNames.join(', ')}（${names.length} 条门禁，${layers.length} 层，并发 ${limit}）`);
+  for (const [i, layer] of layers.entries()) {
+    console.log(`[gates] 第 ${i + 1} 层：${layer.join(', ')}`);
+  }
+
+  const results = new Map();
+  const skipped = new Set();
+  let aborted = false;
+
+  for (const layer of layers) {
+    if (aborted && failFast) {
+      for (const g of layer) skipped.add(g);
+      continue;
+    }
+    // 层内按并发度切批（层内无依赖，可任意顺序）。
+    for (let i = 0; i < layer.length; i += limit) {
+      const batch = layer.slice(i, i + limit);
+      const runnable = [];
+      for (const g of batch) {
+        // 只有 needs（硬依赖）失败才跳过；after（软顺序）失败不影响本门禁。
+        const missing = (GATES[g].needs ?? []).filter((d) => {
+          const r = results.get(d);
+          return r && !r.ok && !GATES[d].allowFailure;
+        });
+        if (missing.length) {
+          skipped.add(g);
+          console.log(`[gates] 跳过 ${g}（依赖未成功：${missing.join(', ')}）`);
+        } else {
+          runnable.push(g);
+        }
+      }
+      const settled = await Promise.all(
+        runnable.map(async (g) => {
+          console.log(`\n[gates] ▶ ${g} — ${GATES[g].label}`);
+          const r = await runGate(g, GATES[g]);
+          results.set(g, r);
+          const soft = !r.ok && GATES[g].allowFailure;
+          console.log(
+            `[gates] ${r.ok ? '✓' : soft ? '⚠' : '✗'} ${g}` +
+              `（${(r.ms / 1000).toFixed(1)}s，exit ${r.code}${soft ? '，允许失败' : ''}）`,
+          );
+          return r;
+        }),
+      );
+      // allowFailure 的门禁不算「失败」，不触发 fail-fast。
+      if (failFast && settled.some((r, i) => !r.ok && !GATES[runnable[i]].allowFailure)) aborted = true;
+    }
+    if (aborted && failFast) {
+      for (const later of layers.slice(layers.indexOf(layer) + 1).flat()) skipped.add(later);
+      break;
+    }
+  }
+
+  // 汇总
+  console.log('\n[gates] ===== 汇总 =====');
+  let failed = 0;
+  let softFailed = 0;
+  for (const g of names) {
+    const r = results.get(g);
+    if (!r) {
+      if (skipped.has(g)) console.log(`  ⊘ ${g}  跳过`);
+      continue;
+    }
+    const soft = !r.ok && GATES[g].allowFailure;
+    if (!r.ok) {
+      if (soft) softFailed += 1;
+      else failed += 1;
+    }
+    console.log(`  ${r.ok ? '✓' : soft ? '⚠' : '✗'} ${g}  ${(r.ms / 1000).toFixed(1)}s`);
+  }
+  const ran = results.size;
+  console.log(
+    `[gates] 跑了 ${ran}/${names.length} 条，失败 ${failed} 条` +
+      `${softFailed ? `，允许失败 ${softFailed} 条` : ''}，跳过 ${skipped.size} 条。`,
+  );
+  return failed === 0 && skipped.size === 0;
+}
+
+// ------------------------------------------------------------------ 模式
+
+function cmdList() {
+  console.log('[gates] 聚合：');
+  for (const [name, gates] of Object.entries(AGGREGATES)) {
+    console.log(`\n  ${name}（${gates.length}）`);
+    for (const g of gates) {
+      const needs = GATES[g].needs ?? [];
+      console.log(`    ${g}${needs.length ? `  ← needs: ${needs.join(', ')}` : ''}`);
+    }
+  }
+  console.log('\n[gates] 门禁依赖图（拓扑分层）：');
+  for (const name of Object.keys(AGGREGATES)) {
+    const layers = topoLayers(planGates([name]));
+    console.log(`  ${name}: ${layers.map((l, i) => `L${i + 1}[${l.join(' ')}]`).join(' → ')}`);
+  }
+}
+
+/** 合成反例自检：证明 DAG 语义（分层、硬依赖、成环、闭包校验）真的生效。 */
+function cmdSelftest() {
+  const problems = [];
+  const T = {
+    a: { cmd: 'x', args: [] },
+    b: { cmd: 'x', args: [], needs: ['a'] },
+    c: { cmd: 'x', args: [], needs: ['a'] },
+    d: { cmd: 'x', args: [], needs: ['b', 'c'] },
+  };
+
+  // 1) 拓扑分层：a 单独一层；b、c 同层（可并发）；d 最后。
+  const layers = topoLayers(['a', 'b', 'c', 'd'], T);
+  if (layers.length !== 3) problems.push(`[selftest] 分层数应为 3，得到 ${layers.length}`);
+  if (layers[0]?.join() !== 'a') problems.push(`[selftest] 第一层应为 a，得到 ${layers[0]}`);
+  if (layers[1]?.join() !== 'b,c') problems.push(`[selftest] 第二层应为 b,c（可并发），得到 ${layers[1]}`);
+  if (layers[2]?.join() !== 'd') problems.push(`[selftest] 第三层应为 d，得到 ${layers[2]}`);
+
+  // 2) 成环必须报错（而不是静默死循环或漏跑）。
+  const cyclic = {
+    x: { cmd: 'x', args: [], needs: ['y'] },
+    y: { cmd: 'x', args: [], needs: ['x'] },
+  };
+  let threw = false;
+  try {
+    topoLayers(['x', 'y'], cyclic);
+  } catch {
+    threw = true;
+  }
+  if (!threw) problems.push('[selftest] 依赖成环未被检出');
+
+  // 3) 闭包校验：依赖不在集合内必须报错（防「依赖写了却没生效」）。
+  let closureThrew = false;
+  try {
+    planGates(['__nonexistent__'], T);
+  } catch {
+    closureThrew = true;
+  }
+  if (!closureThrew) problems.push('[selftest] 未知聚合未被检出');
+
+  // 4) 真实聚合必须能展开且依赖闭包完整（防止本仓声明写错）。
+  for (const name of Object.keys(AGGREGATES)) {
+    try {
+      const planned = planGates([name]);
+      topoLayers(planned);
+      if (!planned.length) problems.push(`[selftest] 聚合 ${name} 展开为空`);
+    } catch (err) {
+      problems.push(`[selftest] 聚合 ${name} 无法展开：${err.message}`);
+    }
+  }
+
+  // 5) after（软顺序）参与排序但不参与失败传播；needs 参与失败传播。
+  const softTable = {
+    a: { cmd: 'x', args: [] },
+    b: { cmd: 'x', args: [], after: ['a'] },
+  };
+  const softLayers = topoLayers(['a', 'b'], softTable);
+  if (softLayers.length !== 2 || softLayers[0].join() !== 'a') {
+    problems.push(`[selftest] after 未参与排序：${JSON.stringify(softLayers)}`);
+  }
+
+  // 6) 每个被引用的门禁都必须有可执行的 cmd/args（防声明了却跑不起来）。
+  for (const [name, gate] of Object.entries(GATES)) {
+    if (!gate.cmd || !Array.isArray(gate.args)) problems.push(`[selftest] 门禁 ${name} 缺少 cmd/args`);
+    if (!gate.label) problems.push(`[selftest] 门禁 ${name} 缺少 label`);
+  }
+
+  // 7) allowFailure 必须真的是布尔（写成字符串 'true' 会被当假值 → 灰度门禁静默变硬门禁）。
+  for (const [name, gate] of Object.entries(GATES)) {
+    if (gate.allowFailure !== undefined && typeof gate.allowFailure !== 'boolean') {
+      problems.push(`[selftest] 门禁 ${name} 的 allowFailure 不是布尔值`);
+    }
+  }
+
+  // 8) ★ 口径一致性：CI 各 lane 调用的聚合，其并集必须恰好等于 ci-all。
+  //    这是「本地 npm run check:ci 与 CI 完全一致」的机器化判据 —— 只靠人工核对
+  //    必然漂移（新增一条 lane 却忘了加进 ci-all，本地就漏跑一道门禁）。
+  try {
+    const ciYml = readFileSync(join(ROOT, '.github', 'workflows', 'ci.yml'), 'utf8');
+    const invoked = [...ciYml.matchAll(/check:ci:([a-z-]+)/g)].map((m) => m[1]);
+    const uniq = [...new Set(invoked)].sort();
+    const expected = ['behavior', 'coverage', 'static'];
+    if (JSON.stringify(uniq) !== JSON.stringify(expected)) {
+      problems.push(
+        `[selftest] CI lane 聚合与预期不符：CI 调用 [${uniq.join(', ')}]，预期 [${expected.join(', ')}]`,
+      );
+    }
+    // 三个 lane 的并集必须覆盖 ci-all 的每一条门禁。
+    const union = new Set(uniq.flatMap((a) => planGates([`ci-${a}`])));
+    const all = planGates(['ci-all']);
+    const missing = all.filter((g) => !union.has(g));
+    if (missing.length) {
+      problems.push(`[selftest] ci-all 含 CI 未覆盖的门禁：${missing.join(', ')}`);
+    }
+  } catch (err) {
+    problems.push(`[selftest] 无法核对 CI 口径：${err.message}`);
+  }
+
+  if (problems.length) {
+    console.error('[gates] selftest 失败：');
+    for (const p of problems) console.error('  ✗ ' + p);
+    process.exit(1);
+  }
+  console.log(
+    `[gates] selftest 通过：分层/成环/闭包判定正确；${Object.keys(AGGREGATES).length} 个聚合、` +
+      `${Object.keys(GATES).length} 条门禁声明完整。`,
+  );
+}
+
+// -------------------------------------------------------------------- main
+
+const argv = process.argv.slice(2);
+try {
+  if (argv.includes('--selftest')) cmdSelftest();
+  else if (argv.includes('--list')) cmdList();
+  else {
+    const names = argv.filter((a) => !a.startsWith('-'));
+    if (!names.length) {
+      console.error('[gates] 用法：node scripts/run-gates.mjs <聚合> [...]');
+      console.error(`[gates] 可用聚合：${Object.keys(AGGREGATES).join(', ')}`);
+      process.exit(2);
+    }
+    const ok = await runAggregates(names, {
+      failFast: !argv.includes('--no-fail-fast'),
+      concurrency: Number(process.env.CS_GATES_CONCURRENCY) || undefined,
+    });
+    process.exit(ok ? 0 : 1);
+  }
+} catch (err) {
+  console.error(`[gates] ${err.message}`);
+  process.exit(1);
+}

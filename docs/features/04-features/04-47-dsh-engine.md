@@ -119,6 +119,22 @@
 - **复用边界（本次核心结论）**：渲染层 `WorkflowCard`/`WorkflowRunView` 与 Claude 引擎**完全共用、零改动**（判据 `toolKind==='workflow' || toolName==='workflow'`，dsh 工具名恰为 `workflow`）；适配器折叠原语抽成 `src/main/engine/workflowView.ts`（start / phaseOf / upsert / setAgentState / recount / clone / 状态映射 / 工具名判据 / 终态映射），Claude 与 dsh 共调，消除两处实现漂移。事件解析仍各写（输入模型不同）。
 - **验证**：`DshAdapter.workflow.test.ts`（6 例，真 wire 帧直灌，非打桩）+ `workflowView.test.ts`（8 例）+ `protocol.wire.test.ts`（+3）；对运行中 dsh-web **端到端抓帧**实证四事件逐帧到达；`typecheck:node` 0 错、`check-reuse` 绿、`src/main/engine` 2010 例全绿。变异自检：删 `workflowCallIds` 守卫 → 2 例转红。
 
+## workflow 成员的「执行过程」读取通路（2026-10-05，功能设计遗漏补齐）
+
+- **背景（用户提问）**：用户问「dsh 引擎下发了 workflow 里 subagent 的执行任务和过程吗？现在查看执行过程是空的，提示『本次未获得执行过程记录（引擎未下发转录目录）』」。
+- **根因（读取通路只按 Claude 一个引擎规划）**：`transcriptDir` 是 **Claude Code 专有字段** —— dsh 的工作流工具输出 schema 只有 `{kind:'background', jobId, runId}` 与 `{kind:'foreground', runId, agentsStarted, result}` 两支，**无任何路径字段**。而「查看执行过程」的读路径（`SessionManager.workflowAgentTranscript` → `claude/workflowTranscript.ts`）**只认这个字段**，取不到目录即 `unavailable` ⇒ **任何 dsh 会话的 workflow 成员都必然读空**。故那句提示是**如实**的，缺的是「引擎不下发路径时怎么读」这条设计。
+- **数据在哪（真机实测）**：dsh 把每个 workflow 成员落成**独立的 `origin:'subagent'` 子会话**，`tool-workflow/agent-start` 的 `childId` **就是**子会话 id（也正是渲染层 `content.workflow.phases[].agents[].id`，即大窗拿到的 `agentId`）。落盘探针（300 份会话 / 93953 帧 / 195577 事件 / 零解析错误）：8 个含 `agent-start` 的会话共 88 个 distinct childId → **88/88 命中磁盘**（目录名 == childId == 子会话 `header.id`、`origin:'subagent'`、`parentSession` == 父会话 id、与父会话同 projectKey 目录）。子会话日志是**完整转录**（单成员实测 252 事件 / 28 条 assistant 正文 / 70 次 `tool/call` 与 `tool/result`）。成员同时**也进父侧 catalog**：90/90 个 `subagent/catalog` 存在、`mode` 恒 `one-shot`。
+- **改法（走官方 RPC，不读引擎私有落盘）**：
+  - `src/main/engine/dsh/dshTranscript.ts`（新）—— 纯函数：归一化事件 → 转录 IR，与 `claude/workflowTranscript.ts` **同构同 IR**；含孤儿结果剔除（无对应 `toolCall` 的结果会渲染成标题为 `tool` 的幽灵卡，实测某成员一次轮询里出现 27 张）与工具名**精确表优先**（`todo_write` 落子串兜底会被 `write` 误判成 `edit`）。
+  - `DshServerHost.readSubagentSnapshot`（新）—— 复用官方 `session/follow` 的 **subagent 地址**取开流快照，拿到首帧**立即退订**；失败一律 `null`、**绝不外抛**；**读路径自己也 `await ensure()`**（冷启动窗口内 info 为空，而终态成员的模态不再轮询 ⇒ 旧形态会让用户看到一次「读取失败」就永久停住）。
+  - `SessionManager` 按引擎分流：有 `transcriptDir` 走 Claude 读盘，否则走 dsh 子会话。dsh 分支三取舍：`parentSessionId` 传**引擎侧** `meta.engineSessionId`（服务端按 `header.parentSession` 校验归属，传 cyberslots id 必被拒）；`mode` 传 `'unknown'` 让服务端**跳过** mode 比对（不假定 `one-shot`，引擎改版换 mode 时传死值会整片读不到）；尾部条数封顶 400 且**截断如实标 `tooLarge`**。
+  - **刻意不读盘**：`~/.dsh/sessions/**` 是引擎私有格式（v3/v4 双代共存、物理层是一串独立 zstd 帧），读它要自担格式漂移与版本耦合。本仓 `dshCodec.ts` 的 `scanDshFrames`/`decodeDshFrame` 只服务**写**侧回读校验，不构成读生产数据的理由。
+- **任务书被尾部窗口截掉（对抗审核逮出，本项最严重）**：服务端 `session/follow` 缺省只给**尾部 50 条消息**（`DEFAULT_MAX_MESSAGES`），而派发任务书在子会话**首条**。按服务端 `paginate()` 语义重放真实日志实测：`maxMessages=50` → **55/104** 个成员能取回任务书；`100` → 91；`200` → 103；`500` → **104/104**。且服务端只回一个 `hasMore` 布尔、**读侧无从补齐**。故读路径显式抬窗（`DSH_TRANSCRIPT_MAX_MESSAGES = 500`），并把 `hasMore` 从协议层（`normalizeFollowItem` 原本**丢弃**它）一路透传到 `WorkflowAgentTranscript.tooLarge`。**截断如实标注、绝不静默**。
+- **认领护栏（对抗审核逮出的既有真缺陷）**：`attachSubagentCatalog` 原兜底「label 匹配不上就取**最早未认领**的一张」。真机实测两条事实叠加即出事 —— workflow 成员的 catalog **恒无 label**（90/90）且**恒早于** `tool-workflow/agent-start`（92/92），此时队列里那张卡是**别人的**，兜底会把该成员的 `childId` 绑到无关卡上（**错流** + **错结算**）。现改为**只按 label 精确匹配**，未命中即记账返回且**不摘队列**。代价如实登记：若那张卡自己的 catalog 也无 label，continuable 派发卡会停在 `in_progress`（实测 continuable 恒带 label，此路不可达）。
+- **转录 key 稳定化（共享件，全引擎受益）**：条目 React key 原为 `st-${seq}-${i}`，而 dsh 的 `seq` 曾是**窗口内自增** —— 快照是滑动尾部窗口，窗口一平移 key 整体错位 ⇒ 运行中的卡每 3s 轮询就把展开的正文/工具组**整片重挂载**（实测单次窗口推进 49/104 个成员重键、2231/12969 条换 key）。修法：`seq` 改由**事件持久 seq** 派生（`seq*2` / `seq*2+1` 分槽，因同一事件可产思考 + 正文两条），并去掉共享件里窗口相对的 `-${i}`。
+- **验证**：新增 `dshTranscript.test.ts` **24 例**（含 v3/v4 两代 wire 形态归一后同形）+ `DshAdapter.subagent.test.ts` 补 1 例认领护栏锚点（**能红自检**：改回旧兜底 `pendingSubagents[at >= 0 ? at : 0]` 即转红）；聚焦套件 **17 文件 / 243 例全绿**；真机探针端到端重放 **104 个成员 → 104/104 出转录、104/104 有任务书、0 重复 seq**（28280 条条目，均 272 条/成员）。**待用户实测**：打开 dsh 会话里已跑完的 workflow 卡 → 点成员 ⤢「查看执行过程」→ 期望看到完整过程与任务书。
+- **遗留（如实登记）**：① `ts` 恒为 0（归一化事件不带时间，`normalizeWireEvent` 已丢弃会话事件的 `time`）⇒ 折叠行耗时与思考行「for Ns」显示不出来 —— **不伪造**（编出来的耗时是假事实），要修需在协议层保留事件时间；② 模态每 3s 重拉全量快照（实测中位约 1.9MB），更优设计是常驻订阅或游标增量，属架构改进，本次未做。
+
 ## ⏳ dsh 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，但受上游字段缺失所限留有降级；**每次 dsh 升级时必须逐条复核**，上游补齐即可摘除并改走真值。

@@ -1,0 +1,20 @@
+// codex app-server 通知流：正文/思考增量与回合收尾（父线程）
+//
+// 帧形取自 codex app-server（v2 通知均带 threadId）。父线程的通知进父回合状态机，
+// 子线程（threadId ≠ 当前 thread）走子代理任务卡通道 —— 这条分流判据是**不可逆**的：
+// 一旦父/子判据写反，子代理的事件会把父回合搅乱（提前结算 / 中止打偏 / 正文气泡碎裂）。
+//
+// 防的漂移：codex 通知的字段改名（`delta` → `text`）、或 `threadId` 语义变化，
+// 会让正文流整段静默或串台，且不报错。
+{"method":"turn/started","params":{"threadId":"thread-parent","turn":{"id":"turn-1"}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-parent","turnId":"turn-1","itemId":"i1","delta":"我来"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-parent","turnId":"turn-1","itemId":"i1","delta":"检查一下"}}
+{"method":"item/reasoning/summaryTextDelta","params":{"threadId":"thread-parent","turnId":"turn-1","itemId":"r1","delta":"先看目录结构"}}
+{"method":"item/reasoning/textDelta","params":{"threadId":"thread-parent","turnId":"turn-1","itemId":"r1","delta":"再动手"}}
+// item/plan/delta：刻意吞掉（原生 Plan item 以 item/completed 为权威，delta 拼接不一定等于完成态）
+{"method":"item/plan/delta","params":{"threadId":"thread-parent","turnId":"turn-1","itemId":"p1","delta":"计划草稿"}}
+// tokenUsage：`last` 是窗口内占用（口径权威），`total` 是跨回合累计
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-parent","turnId":"turn-1","tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":30,"outputTokens":20,"totalTokens":150},"total":{"inputTokens":900,"cachedInputTokens":300,"outputTokens":200,"totalTokens":1400},"modelContextWindow":128000}}}
+// plan 清单：inProgress → in_progress 的状态映射
+{"method":"turn/plan/updated","params":{"threadId":"thread-parent","turnId":"turn-1","plan":[{"step":"读代码","status":"completed"},{"step":"改门禁","status":"inProgress"},{"step":"跑测试","status":"pending"}]}}
+{"method":"turn/completed","params":{"threadId":"thread-parent","turn":{"id":"turn-1"}}}

@@ -79,3 +79,20 @@ Thumbs.db
 # ==== Test / coverage ====
 coverage/
 .nyc_output/
+
+# ==== 一次性散落物（门禁 scripts/verify-tracked-artifacts.mjs 同步拦截） ====
+# 这些模式是开发期反复长出来的噪音：shell 重定向写错留下的数字文件与字面量 $null、
+# 临时抓图、临时补丁转储、一次性改写脚本。gitignore 只防「未跟踪时误 add」，
+# 已入库的存量由门禁的棘轮基线接管（见 docs/tracked-artifacts-cleanup.md）。
+.tmp-*
+.tmp_*
+# shell 重定向写错文件描述符（`cmd 2> 1` 少个 &）落下的纯数字文件名
+/[0-9]*
+$null
+patch*.txt
+__patch_*.py
+scripts/tmp-*
+# 一次性探针脚本（保留 *.test.* —— 探针判据的回归测试是长期资产）
+scripts/probe-*.mjs
+scripts/probe-*.cjs
+!scripts/probe-*.test.*

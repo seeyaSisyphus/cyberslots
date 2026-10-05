@@ -1,0 +1,5 @@
+{
+  "description": "codex 命令执行 item 的 started/completed 生命周期与退出码成败判定 —— 防 item.type 判别值改名或 output 搬层导致工具卡永久停在 in_progress（不报错）。",
+  "engineVersion": "app-server v2",
+  "normalizer": "codex.onNotification"
+}

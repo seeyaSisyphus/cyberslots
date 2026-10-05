@@ -1,0 +1,55 @@
+[
+  {
+    "kind": "turnStart",
+    "seq": 880,
+    "sessionId": "<sessionId>",
+    "turn": 3
+  },
+  {
+    "argumentsText": "{\"command\":\"ls\"}",
+    "callId": "call_00_uexZ",
+    "kind": "toolCall",
+    "name": "shell",
+    "seq": 881,
+    "sessionId": "<sessionId>"
+  },
+  {
+    "callId": "call_00_uexZ",
+    "isError": false,
+    "kind": "toolResult",
+    "seq": 882,
+    "sessionId": "<sessionId>",
+    "text": "started background job pwsh-68"
+  },
+  {
+    "callId": "call_00_multi",
+    "isError": false,
+    "kind": "toolResult",
+    "seq": 883,
+    "sessionId": "<sessionId>",
+    "text": "line1\nline2"
+  },
+  {
+    "callId": "call-v3",
+    "isError": false,
+    "kind": "toolResult",
+    "seq": 884,
+    "sessionId": "<sessionId>",
+    "text": "legacy ok"
+  },
+  {
+    "callId": "call_00_abort",
+    "isError": true,
+    "kind": "toolResult",
+    "seq": 885,
+    "sessionId": "<sessionId>",
+    "text": "interrupted"
+  },
+  {
+    "kind": "turnEnd",
+    "reason": "completed",
+    "seq": 886,
+    "sessionId": "<sessionId>",
+    "turn": 3
+  }
+]

@@ -1,0 +1,68 @@
+[
+  {
+    "turnId": 2,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "content": {
+      "command": "npm run typecheck"
+    },
+    "status": "in_progress",
+    "title": "npm run typecheck",
+    "toolCallId": "exec-1",
+    "toolKind": "execute",
+    "turnId": 2,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "command": "npm run typecheck",
+      "text": "tsc: no errors\n"
+    },
+    "status": "completed",
+    "title": "npm run typecheck",
+    "toolCallId": "exec-1",
+    "toolKind": "execute",
+    "turnId": 2,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "command": "npm test"
+    },
+    "status": "in_progress",
+    "title": "npm test",
+    "toolCallId": "exec-2",
+    "toolKind": "execute",
+    "turnId": 2,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "command": "npm test",
+      "text": "3 failed\n"
+    },
+    "status": "failed",
+    "title": "npm test",
+    "toolCallId": "exec-2",
+    "toolKind": "execute",
+    "turnId": 2,
+    "type": "tool.upsert"
+  },
+  {
+    "backgroundKind": "goal-idle",
+    "backgroundPending": false,
+    "showStats": true,
+    "stopReason": "background",
+    "turnId": 2,
+    "type": "turn.ended"
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  }
+]

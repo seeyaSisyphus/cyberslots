@@ -1,0 +1,71 @@
+[
+  {
+    "contextPressure": {
+      "size": 128000,
+      "used": 45000
+    },
+    "cursor": 12,
+    "events": [
+      {
+        "kind": "turnStart",
+        "seq": 730,
+        "sessionId": "<sessionId>",
+        "turn": 2
+      },
+      {
+        "kind": "assistantSettled",
+        "seq": 731,
+        "sessionId": "<sessionId>",
+        "step": 9,
+        "text": "上一回合的结论",
+        "thinking": "",
+        "turn": 2
+      },
+      {
+        "kind": "turnEnd",
+        "reason": "completed",
+        "seq": 732,
+        "sessionId": "<sessionId>",
+        "turn": 2
+      },
+      {
+        "attemptId": "a-live",
+        "kind": "assistantBaseline",
+        "sessionId": "<sessionId>",
+        "text": "正在输出",
+        "thinking": "想一下"
+      }
+    ],
+    "goalProjection": {
+      "objective": "把门禁接进 CI",
+      "roundsStarted": 2,
+      "status": "active",
+      "timeUsedSeconds": 0,
+      "tokensUsed": 0
+    },
+    "kind": "followSnapshot",
+    "modelSelection": {
+      "model": "deepseek-chat",
+      "provider": "deepseek",
+      "reasoningEffort": "high"
+    },
+    "planProjection": {
+      "active": true
+    },
+    "sessionId": "<sessionId>",
+    "todosProjection": [
+      {
+        "content": "P0 CI 骨架",
+        "status": "completed"
+      },
+      {
+        "content": "P1 覆盖率棘轮",
+        "status": "in_progress"
+      },
+      {
+        "content": "P2 回放快照",
+        "status": "pending"
+      }
+    ]
+  }
+]

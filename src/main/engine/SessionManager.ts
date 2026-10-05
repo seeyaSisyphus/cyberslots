@@ -113,9 +113,18 @@ import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
+import { buildDshTranscript } from './dsh/dshTranscript';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** dsh 子代理转录的快照消息窗口。服务端缺省 50 条，实测会让 55/104 个 workflow 成员
+ *  丢掉派发任务书（任务书在子会话首条，窗口只截尾部）；500 条实测 104/104 取全。
+ *  该值是**消息**条数而非字节数，单条消息体量仍可能很大，故下面另有尾部条数封顶。 */
+const DSH_TRANSCRIPT_MAX_MESSAGES = 500;
+/** dsh 转录下发的条目上限（与 claude 侧 `TAIL_ENTRIES` 同口径）。超出只回尾部并标
+ *  `tooLarge` —— 模态每 3s 重拉一次，无上限的载荷会把几 MB 结构反复过 IPC。 */
+const DSH_TRANSCRIPT_TAIL_ENTRIES = 400;
 
 interface LiveSession {
   meta: SessionMeta;
@@ -6541,7 +6550,14 @@ export class SessionManager {
 
   /** Workflow 子代理执行过程：按 (messageId, agentId) 读该 agent 的逐字转录。
    *  读盘 + 尾部窗口 + 路径校验全在 `workflowTranscript`（纯函数可单测）；此处只做
-   *  「从消息库取卡 → 拿 transcriptDir → 委托读取」三件事，任何失败都降级为带标记的空结果。 */
+   *  「从消息库取卡 → 拿 transcriptDir → 委托读取」三件事，任何失败都降级为带标记的空结果。
+   *
+   *  **两条引擎通路**（`transcriptDir` 是 Claude Code 专有字段，dsh 从不下发）：
+   *   · Claude：卡面携引擎下发的绝对转录目录 → 读 `agent-<id>.jsonl`；
+   *   · dsh：`agentId` 就是**子会话 id**（`tool-workflow/agent-start` 的 `childId`），
+   *     过程数据在子会话自己的日志里 → 经官方 `session/follow` 的 subagent 地址读开流快照，
+   *     由 `buildDshTranscript` 翻成同一套转录 IR。
+   *  两条路都失败时同样降级为 `unavailable`（渲染层文案已改为引擎中性表述）。 */
   async workflowAgentTranscript(
     sessionId: string,
     messageId: string,
@@ -6551,8 +6567,56 @@ export class SessionManager {
       .get(sessionId)
       .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
     const dir = card?.content?.workflow?.transcriptDir;
-    if (!dir) return { entries: [], unavailable: true };
-    return readWorkflowAgentTranscript(dir, agentId);
+    if (dir) return readWorkflowAgentTranscript(dir, agentId);
+    return this.dshWorkflowAgentTranscript(sessionId, agentId);
+  }
+
+  /**
+   * dsh 引擎的 Workflow 子代理转录：读子会话的开流快照。
+   *
+   * `parentSessionId` 必须传**引擎侧**会话 id（`meta.engineSessionId`）—— 服务端按
+   * `header.parentSession` 校验地址归属，传 cyberslots 的会话 id 必被拒（实测拒绝会以
+   * `streamError` 下发，本方法降级为 `unavailable`）。
+   *
+   * `mode` 传 `'unknown'`：该值让服务端**跳过** mode 比对。workflow 成员实测恒为
+   * `one-shot`，但本程序不据此假定（引擎改版换 mode 时，传死值会整片读不到）。
+   *
+   * 窗口取 `DSH_TRANSCRIPT_MAX_MESSAGES`：服务端缺省只给尾部 50 条消息，而子代理跑满
+   * 50 条后**派发任务书就被切在窗口外**（实测 104 个成员里 55 个因此丢任务书，且服务端
+   * 只回一个 `hasMore` 布尔，读侧无从补齐）。抬高到该值后实测 104/104 都能取到任务书。
+   *
+   * 全程不抛：非 dsh 会话 / 引擎未起 / 读超时 / 地址被拒，一律 `unavailable`。
+   */
+  private async dshWorkflowAgentTranscript(
+    sessionId: string,
+    agentId: string,
+  ): Promise<WorkflowAgentTranscript> {
+    const s = this.sessions.get(sessionId);
+    if (s?.meta.engine !== 'dsh') return { entries: [], unavailable: true };
+    const parentEngineId = s.meta.engineSessionId;
+    if (!parentEngineId) return { entries: [], unavailable: true };
+    const snap = await this.dshHost
+      .readSubagentSnapshot(parentEngineId, agentId, 'unknown', 15_000, DSH_TRANSCRIPT_MAX_MESSAGES)
+      .catch(() => null);
+    if (!snap) return { entries: [], unavailable: true };
+    const built = buildDshTranscript(snap.events);
+    // 尾部窗口封顶（与 claude 侧 `TAIL_ENTRIES` 同口径、同理由：单帧经 IPC 下发，
+    // 无上限的窗口会把几 MB 的结构每 3s 重发一次）。截断**如实标注**，绝不静默。
+    const clipped = built.entries.length > DSH_TRANSCRIPT_TAIL_ENTRIES
+      ? built.entries.slice(-DSH_TRANSCRIPT_TAIL_ENTRIES)
+      : built.entries;
+    const truncated = snap.hasMore || clipped.length < built.entries.length;
+    // 读到空 = 该子代理没有可展示的过程（典型：首个模型调用前就被取消）。如实报
+    // `unavailable` 而非回一个**无任何标记**的空结果 —— 后者在渲染层与「渲染挂了」
+    // 无法区分（模态会是一张没有任何说明的空白）。
+    if (clipped.length === 0 && built.taskPrompt === undefined) {
+      return { entries: [], unavailable: true };
+    }
+    return {
+      entries: clipped,
+      ...(built.taskPrompt === undefined ? {} : { taskPrompt: built.taskPrompt }),
+      ...(truncated ? { tooLarge: true } : {}),
+    };
   }
 
   /** 远程（手机端）标记计划消息「已实施」：主进程直写后立即同步渲染层内存
