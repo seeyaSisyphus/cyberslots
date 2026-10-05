@@ -1,0 +1,401 @@
+# 双端 UI 规范 — CyberSlots 规则
+
+> 本文件是根 `AGENTS.md` 的分域正文（由 `scripts/agents-md.mjs` 拆分而来）。
+> 契约编号为全局稳定 ID，代码中以「契约 N」引用；**编号不随分域改变**。
+> 修改后运行 `node scripts/agents-md.mjs sync` 同步 `AGENTS.md` 索引区。
+
+## 具名规范
+
+## 快捷键体系约定
+
+新增全局快捷键一律走 `src/renderer/src/shortcuts.ts` 的 `installGlobalShortcuts` 统一注册，守卫 predicate（`isEditableTarget` / `inTerminal` / `inCodeMirror`）复用该模块；弹层 Esc 关闭用 `src/renderer/src/hooks/useEscClose.ts` 共享 hook。不要再散落写 window keydown。完整键位表见设置页「快捷键」。
+
+## 弹窗点击外部关闭策略（强制）
+
+编辑/输入类弹窗（含表单、文本框、日期选择等有用户输入的弹窗）禁止 click-outside 关闭——防止误触丢失编辑中的数据，只允许通过取消/关闭按钮或 Esc 关闭。通知、只读详情、下拉菜单、图片预览等无输入数据损失风险的浮层允许 click-outside 关闭。确认对话框（纯按钮选择，无输入框）可保留 click-outside 关闭。轻量只读详情卡（如顶栏用量）的外部点击关闭优先采用 document 捕获阶段 pointerdown 坐标命中测试，避免使用全屏阻断遮罩影响底层正文或控件交互。
+
+## Tooltip 规范（强制）
+
+所有悬浮提示一律使用本程序自己的 `src/renderer/src/components/Tip.tsx` 的 `<Tip content={…}>` 组件；禁止原生 `title` 属性，禁止再引入其他 tooltip 库或自造浮层。`content` 支持 `string | ReactNode`——多行/表格类内容直接传 ReactNode（自带布局），不要传 `\n` 字符串（Tip 不做 pre-line 处理，换行会被折叠成空格）。数据列表与文本行（如 Headers、URL、日志、键值等）上的文本 Tip 必须携带 `onlyOverflow` 属性，仅在文本实际发生截断省略时才弹出，未截断的简短内容严禁弹窗遮挡。超长截断文本（如侧栏会话标题）悬浮展示完整内容必须搭配 `delay={500}` 防抖延时与 `onlyOverflow` 门禁，避免鼠标划过列表频繁误触发遮挡；结构化浮层（如目录窥探器）严禁复读触发宿主行已有标题/数量等显性信息造成信息冗余，严禁套用带边框小方盒（Box-in-Box）导致浮层笨重；列表项采用极淡微细线（divide-y）一体化排版并依主次属性做视觉阶梯与超长省略保护，应按需声明 `maxWidth`（如 380px）与 `w-max` 动态自适应，保障路径等长内容舒展排版；动态变化内容（如二段确认文案切换）下 Tip 必须在绘制前（`useLayoutEffect`）按最新测量宽高自动重算锚定坐标，坐标未变时复用旧引用阻断重渲染死循环，严禁浮层沿用旧坐标产生错位悬空。可换行内联触发元素（正文链接、行内路径 chip）的锚定必须按 `@shared/tooltipAnchor` 取**指针所在的行片段**，严禁用 `getBoundingClientRect()` 的并集矩形居中（tip 会飘到段落中部、悬在无关文字上）。承载长列表/目录结构等内容型浮层必须显式开启 `interactive: true` 走 hover 宽限接管与 `--tip-avail-h` 视口自适应内部滚动，严禁沿用被动只读模式导致指针无法移入与滚动被拒（见契约 254）。紧贴标题行下方的短信息行（如卡片归属行）必须显式声明 `side="bottom" align="start"` 向下弹出（默认 `top` 会盖住紧邻上方的标题），且触发热区必须收紧为内容真实宽度（`w-fit`，块级全宽容器会让 Tip 取整行中心而飘离触发内容）。
+
+## 品牌 loading 动效规范（强制）
+
+所有「进行中 / 等待 / 加载」指示一律使用品牌组件 `src/renderer/src/components/brand.tsx`，禁止通用 spinner。
+实现任何 loading / 等待 / 进行中效果时，**必须先查本节**，按决策树选型，不得引入 lucide / 系统 spinner。
+
+### 三级品牌动效层级
+
+品牌动效共三级，级别越高视觉分量越重，按容器大小和场景语义选择：
+
+#### Lv1 — BrandSpinner（行内脉冲）
+
+```tsx
+<BrandSpinner size={14} />           // 默认 14px，running 态
+<BrandSpinner size={16} spinning />  // 显式 running
+<BrandSpinner size={14} spinning={false} />  // 暂停/停止态：三星定格，不闪
+```
+
+- **动效**：三颗 AI 星芒 ✦✦✦ 错峰脉冲（1.2s 周期，各错开 0.4s），视觉语义 = 「三个 agent 轮流思考」
+- **尺寸范围**：11–18px（`size < 11` 三星退化为灰点，失去品牌辨识度）
+- **适用场景**：按钮进行中态、列表行 loading、输入框附属指示、Toast 角标、任何行内小图标位
+- **典型写法**：`{busy ? <BrandSpinner size={14} /> : <OriginalIcon />}`
+
+#### Lv2 — BrandHero（大场面全叙事）
+
+```tsx
+<BrandHero size={48} />   // 面板级，最小推荐
+<BrandHero size={96} />   // 启动屏 / 空状态页，默认
+```
+
+- **动效**：完整拉霸仪式（3.2s 循环）— 拉杆下压 100° → 弹性回弹 → 机身微震 → 三颗星芒逐颗点亮 → 齐亮 → 同步熄灭；金色三档渐变（`--brand-hi/mid/lo`，暗色为 Onyx 香槟金）
+- **尺寸范围**：≥ 48px（小于 48 细节退化，请降级到 BrandSpinner）
+- **适用场景**：整页/面板级等待（面板宽 ≥300px 且高 ≥60px）、空状态占位、启动屏、仪式感操作（赛马开跑、会话 fork 等）
+- **布局**：居中 flex 列，图标下方配说明文字（如 `正在加载…`）
+
+#### Lv0 — BrandMark（静态 logo，非动效）
+
+```tsx
+<BrandMark size={16} />   // 程序名前缀，size < 20 自动省略窗内细节
+<BrandMark size={24} />   // 含窗内细节的完整线稿
+```
+
+- **动效**：无，纯静态 SVG 线稿
+- **用途**：标题栏 / 侧栏程序名前缀、关于页、版权行等**非 loading 场景**
+- **注意**：不表达任何「进行中」语义，不要用于 loading
+
+### AI 选型决策树
+
+实现 loading / 等待效果时，按以下顺序判断：
+
+```
+需要表达「进行中 / 等待 / 加载」？
+│
+├─ 是会话/任务状态徽章（执行中 / 等待操作 / 被打断 / 已完成…）
+│   └─→ 查「会话状态图标统一映射」表（执行中=BrandSpinner，纯状态=静态圆点）
+│
+├─ 容器宽 ≥300px 且高 ≥60px（面板级 / 整页占位）
+│   └─→ BrandHero size={48~96}（Lv2）
+│
+├─ 行内 / 按钮 / 列表行 / 小区域（容器 < 60px）
+│   ├─ running 态  → BrandSpinner size={11~18} spinning（Lv1）
+│   └─ 暂停/停止态 → BrandSpinner size={11~18} spinning={false}（Lv1 定格）
+│
+└─ 非 loading（程序名 / 关于 / 版权等静态展示）
+    └─→ BrandMark（Lv0，无动效）
+```
+
+### 会话状态图标统一映射（SSOT）
+
+「会话/任务当前处于什么状态」的**状态徽章 / 状态指示**，与「操作进行中」的 loading 是两件事：
+loading 按上方决策树选型；状态指示必须按下表，**全应用同一表达**（同一状态不得一处 spinner 一处圆点）。
+
+| 状态 | 图标 | 写法 |
+|---|---|---|
+| running（执行中，含发送/投递在途 dispatching） | BrandSpinner（Lv1） | `<BrandSpinner size={12~13} />` |
+|starting（引擎启动中；**不是对话进行中**）|桌面侧栏无图标（显时间） / 总控台金点 / 手机端无图标|桌面侧栏直接显示相对时间、不绘制任何图标与圆点（防与未读金点混淆）；总控台等面板单独出现用静态金点；手机端列表不绘制|
+| awaiting（等待操作） | 黄问号呼吸 | `<CircleHelp size={13~14} className="animate-pulse text-warn" />` |
+| interrupted（被打断） | 琥珀静态圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-warn" />` |
+| error（出错） | 红点或红叹号 | `bg-err` 圆点 / `<CircleAlert className="text-err" />` |
+| idle / closed（已完成） | 绿点（看板卡片已完成统一绿点与文字，消除生命周期同文案异色；纯关闭态指示灰点） | `bg-ok` / `bg-ink-faint` |
+| unread（未读） | 金色小圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-accent" />` |
+
+规则：
+
+- 新增或修改任何会话状态展示（侧栏、总控台、计划面板、通知等），必须同步 `src/renderer/src/components/Sidebar.tsx` 的 `RowIndicator` 与 `src/renderer/src/components/mission/SessionCard.tsx` 两处既有实现，禁止同一状态在不同位置长得不一样。
+- 「执行中」是对话进行中语义，一律用 BrandSpinner（Lv1）。**引擎启动中（starting）是引擎生命周期状态，与对话是否进行中无关**：桌面侧栏会话行单独出现时直接显示相对时间、不绘制任何图标与圆点（防误判为未读小黄点），总控台等面板单独出现时用静态金点（可配「正在启动」文字），不得用 BrandSpinner / 流光 / 呼吸动效；手机端列表一律不绘制指示图标（用户决策：移动端无人关注引擎握手进度，勿把金点移植回手机端）；仅当 `starting` 叠加发送或主进程投递在途（dispatching）时，才按对话进行中展示。
+- 状态徽章行内 BrandSpinner 推荐 12–13px（侧栏 13 / 总控台 12），保持 11–18px 红线内；行内需配状态文字时保持 `gap-1` 混排。
+
+### 硬性规则
+
+- 禁止 `lucide Loader2` / `animate-spin` / `animate-pulse` 表达 loading；禁止无动效的纯文字「加载中…」——文字可保留，但必须搭配 BrandSpinner 或 BrandHero。
+- 图标按钮的进行中态写法：`{busy ? <BrandSpinner size={n} /> : <原图标 />}`。
+- 面板横幅类等待（宽 ≥300px、高 ≥60px）必须用 `BrandHero`，不要塞 15px 以下的 BrandSpinner（三星过小会退化成「三个灰点」，无品牌辨识度）。
+- 暂停/停止态用 `<BrandSpinner spinning={false} />` 定格，不要让动画误导「仍在运行」。
+- 品牌动画不加 `prefers-reduced-motion` 降级——loading 是运行状态语义而非装饰（历史决策，勿「规范化」回来）。
+- 同一状态语义全应用必须同一表达（见「会话状态图标统一映射」），禁止一处 BrandSpinner、另一处呼吸灯圆点表达同一个「执行中」。
+- 进行态文字禁止把 `background-clip:text` / `-webkit-background-clip: text` 渐变遮罩直接挂到正文：遮罩绘制路径丢 LCD 亚像素抗锯齿，文字发虚。如需流光动效，一律用 `.activity-text` + `data-text` 双层流光（底层 `ink-faint` 实色文字保 LCD 清晰，`::after` 以 `content: attr(data-text)` 复制一层、只让这层高光 ramp 到 `--shimmer-hi` 走遮罩流光——全主题 `--shimmer-hi` 统一为 `var(--ink)` 主墨色拉开对比度，波形统一为 `38%~62%` 紧凑短光束搭配 `44%/56%` 处 `color-mix 60%` 双翼羽化，光斑聚拢在 2~3 字符宽轻盈掠过，杜绝过宽大面积发黑或窄尖峰闪黑带）并搭配 BrandSpinner。进行态文字一律中性墨配色、不用金色。思考深度等静态配置文字严禁挂载流光动效（动效专属于在途进行态）；思考深度各档位（含最大档）双端同构统一采用中性墨色（`text-ink-soft`，与普通档完全一致），不加粗（保持 `font-medium`）、不带金色、无流光动效，界面克制纯净。
+- BrandSpinner 内部默认绑定品牌主体色（`var(--accent)`），无需调用方手动传参；仅在定制语义（实色按钮 `color="#fff"`、警告 `text-warn`、错误 `text-err`、定格 `text-ink-faint` 或大占位 `var(--brand-star)`）时显式覆盖；文字与图标混排时，文字保持中性墨色流光，图标保持金色主体色，严禁把 BrandSpinner 与文字打包置于同色深灰容器中。
+- **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、引擎启动中（starting）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中」是进行中语义，必须用 BrandSpinner，不适用本例外。
+
+### SVG 动效技术红线（改 brand.tsx 时）
+
+- 渐变必须 `gradientUnits="userSpaceOnUse"`——纯横/竖线段的 objectBoundingBox 为零面积，渐变会失效导致线段不渲染。
+- 定位平移必须放外层 `<g transform="translate(…)">`，动画类只挂内层元素——CSS 动画的 transform 会整体覆盖元素自身的 SVG transform 属性，同层会让图形飞回原点。
+
+## 页面过渡动画规范（强制）
+
+所有页面级视图切换（全屏覆盖层弹出/收起、模态弹窗开合）必须有优雅的进/出场动画过渡，禁止硬切（瞬间出现/消失）。
+
+### 基础设施
+
+- **`useOverlayTransition(open, duration?)`** — `src/renderer/src/hooks/useOverlayTransition.ts`：页面过渡状态机 hook。接管「关闭时保持渲染播离场动画」的生命周期，返回 `{ mounted, stage }`（`stage: 'entering' | 'visible' | 'leaving'`）。所有覆盖层/弹窗组件必须使用此 hook 而非直接 `if (!open) return null`。**内部状态翻转必须用 `useLayoutEffect`（勿改回 `useEffect`）**——见下方硬性规则「useLayoutEffect 红线」。
+- **`useMenuAnimation(open)`** — `src/renderer/src/hooks/useMenuAnimation.ts`：下拉浮层/悬浮小窗开合状态机，返回 `{ menuOpen, leaving }`（`leaving` 期间挂 `pointer-events-none`）。默认时长 `MENU_SWAP_MS=160ms`（与 pop-in/out CSS 同步）。**同样必须用 `useLayoutEffect`**。
+- **CSS 动画类** — `src/renderer/src/styles/index.css`：
+  - 全屏覆盖层：`overlay-slide-in` / `overlay-slide-out`（右侧滑入 + 淡入，280ms）
+  - 模态弹窗本体：`modal-scale-in` / `modal-scale-out`（中心缩放 + 轻浮，200ms）
+  - 模态弹窗遮罩：`overlay-fade-in` / `overlay-fade-out`（纯淡入淡出，200ms）
+  - 侧栏分组折叠/展开：`group-collapse` + `.expanded`（CSS grid-template-rows 0fr↔1fr，240ms，`cubic-bezier(0.32,0.72,0,1)`）
+  - 主视图淡入：`view-enter`（淡入 + 轻微上浮，220ms）
+  - 下拉弹出菜单：`pop-in` / `pop-out`（缩放弹入弹出，160ms，配合 `useMenuAnimation`）
+  - RightDock tab 条开合：`tab-in` / `tab-out`（右滑入/滑出，160ms）
+  - RightDock 内容面板切换：`panel-in`（右侧滑入 + 淡入，240ms，`cubic-bezier(0.32,0.72,0,1)`）
+  - RightDock 展开/收合：`DockReveal`（CSS grid-template-columns 0fr↔1fr，280ms，`cubic-bezier(0.32,0.72,0,1)` + 外层 `justify-end` 轨道右对齐）
+
+### 用法模式
+
+#### 全屏覆盖层（设置页、用量统计等 `absolute inset-0 z-30` 的页面）
+
+```tsx
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+
+const { mounted, stage } = useOverlayTransition(open);
+if (!mounted) return null;
+
+return (
+  <div className={`absolute inset-0 z-30 … ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
+    …
+  </div>
+);
+```
+
+#### 模态弹窗（定时任务、归档会话、赛马配置等 `fixed inset-0 z-40` + 居中卡片）
+
+```tsx
+import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+
+const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+if (!mounted) return null;
+
+return (
+  <div className={`fixed inset-0 z-40 … bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <div className={`… rounded-2xl bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+      …
+    </div>
+  </div>
+);
+```
+
+#### 侧栏分组折叠/展开（Workspaces / Projects / Chats 等分组）
+
+```tsx
+import { CollapsibleGroup } from './CollapsibleGroup';
+
+<GroupHeader collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} />
+<CollapsibleGroup expanded={!collapsed}>
+  {/* 分组内容 */}
+</CollapsibleGroup>
+```
+
+`CollapsibleGroup` 利用 CSS `grid-template-rows: 0fr↔1fr` 实现高度平滑动画，内容高度任意变化均可自适应。首次渲染 expanded=true 时跳过动画（避免页面加载时全部分组一起滑出）。
+
+#### 主视图切换（NewSessionView / MissionControl / ChatView / RaceView）
+
+主内容区域视图切换（条件渲染 unmount/remount）时，外层 div 加 `view-enter` 类即可获得淡入 + 轻微上浮动画：
+
+```tsx
+return <div className="view-enter flex h-full ...">…</div>;
+```
+
+#### 下拉弹出菜单（输入框 + 号 / 模型选择 / 思考深度 / 权限选择）
+
+使用 `useMenuAnimation(open)` 管理离场动画生命周期，`pop-in` / `pop-out` CSS 类控制弹入弹出，`overlay-in` / `overlay-out` 控制遮罩淡入淡出：
+
+```tsx
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
+
+const [open, setOpen] = useState(false);
+const { menuOpen, leaving } = useMenuAnimation(open);
+
+{menuOpen && (
+  <>
+    <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} />
+    <div className={`… ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>…</div>
+  </>
+)}
+```
+
+#### RightDock tab 条与内容面板（右侧辅助面板开合 / 切换）
+
+- **tab 条开合**：`DockTab` 始终挂 `tab-in`（新增 tab 滑入）；关闭走延迟卸载——先把 tab id 记入 `closingTabs` 集合播 `tab-out`（160ms），动画结束后才真正调 `onCloseTab`，两处卸载时机与 CSS 时长同步（RightDock 内 `requestCloseTab` 已封装，新增 tab 关闭必须走它）。
+- **内容面板切换**：条件渲染的面板（SideChat / PlanDoc / Browser / Computer / pending）根元素挂 `panel-in`，随挂载播放滑入动画；终端面板用 `hidden` 保活缓冲，可见时挂 `panel-in`（display:none→flex 会重新触发 animation，每次唤起都重播）；WorkspacePanel 内部文件↔变更切换用 `key={tab}` + `panel-in` wrapper 重播。
+- **RightDock 下拉**（「全部标签页」列表 / "+" 菜单）：同 `useMenuAnimation` + `pop-in`/`pop-out` 模式。
+
+### 硬性规则
+
+- **禁止硬切**：新增任何全屏覆盖层或模态弹窗时，必须使用 `useOverlayTransition` + 对应 CSS 动画类。直接 `if (!open) return null` 无过渡的写法会被 review 打回。
+- **时长同步**：CSS keyframes 时长必须与 hook 的 `OVERLAY_DURATION`（280ms）/ `MODAL_DURATION`（200ms）保持一致。修改任一处时必须同步另一处。
+- **离场期 pointer-events**：离场动画期间 CSS 类已自带 `pointer-events: none`（`overlay-slide-out` / `modal-scale-out` / `overlay-fade-out`），不要重复添加。
+- **缓动曲线**：全屏滑入用 `cubic-bezier(0.32, 0.72, 0, 1)`（与侧栏滑动同曲线），模态弹入用同一曲线，弹出用 `ease-in`。结构性位移与大面板开合（DockReveal / group-collapse / panel-in / sheet-dock / Segmented 胶囊）一律采用平滑减速贝塞尔曲线（`cubic-bezier(0.32, 0.72, 0, 1)` 或移动端 Decelerate `cubic-bezier(0.22, 1, 0.36, 1)`），严禁使用末端缺乏阻尼刹车的裸 `ease-out` 或线性动画。
+- **useLayoutEffect 红线**：`useOverlayTransition` / `useMenuAnimation` 的状态翻转**必须保持 `useLayoutEffect`（勿改回 `useEffect`）**——`useEffect` 在浏览器绘制后才跑，open→false 时派生值（`menuOpen=open||leaving` / `mounted=open||stage==='leaving'`）会先变 false 把浮层**硬切卸载一帧**、effect 再置 leaving 重挂载播离场动画——表现为「闪一下 + 离场动画根本没播」（pop-out/slide-out 每次都是先硬切消失再重挂载）。`useLayoutEffect` 绘制前同步跑、二次渲染合并进同一帧。改回 `useEffect` 会重新引入此 bug（实测踩坑）。
+- **动画只用 transform/opacity；will-change 只给离场类**：进场/常驻类（`view-enter` / `panel-in` / `tab-in` / `pop-in` 等）不再挂 `will-change`——它们常在动画结束后继续留在 DOM，常驻 `will-change: transform, opacity` 会让整棵子树停在 GPU 合成层，小号文字纹理化后丢失亚像素抗锯齿、表现为发虚（Windows 低 DPI 尤甚，2026-08-18 清晰度收口）。只有 `*-out` 离场类（动画结束即随 DOM 卸载）保留 will-change 防首帧掉帧。新增动画**只用 transform/opacity 两个 compositor 可处理属性**（不触发 layout/paint），禁止动画 layout 属性（margin/top/width/height 等；侧栏折叠的 `grid-template-rows` 是唯一例外，见下条）。
+- **group-collapse 禁 opacity（侧栏分组折叠）**：`.group-collapse` 容器**禁止加 opacity 过渡**——侧栏频繁重渲染（会话状态变更等 store 更新）时 `opacity 0→1` 过渡会被样式重算意外重播、分组内容闪烁；`grid-template-rows: 0fr` + 内层 `overflow:hidden` 已足够隐藏折叠内容。内层 `.group-collapse-inner` 已挂 `contain: layout style` 隔离 grid 过渡的重排范围，勿移除。
+- **大小窗串行衔接**：`fixed z-50` 浮层与 `z-30` 覆盖层同屏时，浮层层级更高会叠在覆盖层之上——浮层收起与覆盖层开启动画必须**串行**（先播完浮层收起再开覆盖层，延迟 = 浮层收起动画时长）；悬浮触发的浮层在「覆盖层已打开、或正等串行开覆盖层的窗口期」内不得弹出（守卫在 show 的延迟回调里查覆盖层 open 状态 + 等待定时器，按同类实现`show()`/`openBig()` 的 `bigTimer` 模式）。
+- **fixed 定位必须 portal 到 body**：主视图根挂 `view-enter` 动画类；虽然该 class 已不再常驻 will-change（见上条），但动画运行中的 transform 仍会暂时让 fixed 后代相对该元素定位，按视口坐标（getBoundingClientRect）定位的浮层会偏移。主视图内任何 `position: fixed` 浮层（下拉、tooltip 等）一律 `createPortal(…, document.body)`（RightDock 下拉、DotMenu、Sidebar 菜单已接入）。
+- **已应用的组件**：SettingsView / UsageView（全屏覆盖层）、ScheduledView / ArchivedView / RaceSetup / RoleTuneDialog（模态弹窗）、Sidebar 四大分组 + WorkspaceGroup / ProjectGroup（折叠展开）、NewSessionView / MissionControl / ChatView / RaceView（主视图淡入）、Composer 全部弹出菜单（pop-in/pop-out）、RightDock tab 条 + 内容面板 + 下拉（tab-in/tab-out/panel-in/pop-in）、用量悬浮小窗（pop-in/pop-out + 大小窗串行）已全部接入。新增同类组件必须遵循。
+- **主视图动态列表独立限高与内部滚动防顶出**：主视图（如 `NewSessionView`）整体居中且主视口 `overflow-clip` 时，内部动态衍生列表（Projects/Workspaces 等）严禁无界平铺；必须抽取常量显式封顶（`maxHeight`）并开启内部静默滚动（`overflow-y-auto overscroll-contain scroll-quiet`），确保顶部引擎选择器等核心入口在任何条目数量下均锁定在可见视窗。
+- **滑动高亮胶囊几何与宽度同构（导航/分段选择器）**：选项切换的平移高亮胶囊（如 `SettingsView` 侧栏导航、`NewSessionView` 引擎选择、`Segmented` 组件）必须严格基于选中按钮真实 DOM 测量（`left: el.offsetLeft, width: el.offsetWidth`）并保持 `rounded-lg/rounded-md` 圆角；严禁改写为 `left: 0; width: 100%` 直角通栏或添加单边偏移（如 `PILL_PAD_L`），确保未选中 hover 态与选中态的背景尺寸、位置与圆角 100% 同构对齐，切项与悬停期间宽度恒定无跳变。
+- **浮层防悬空 scroll 监听与内部滚动穿透隔离**：为防止页面滚动时 fixed 浮层与锚点脱节悬空而在 `window` 上捕获监听 `scroll` 关闭浮层时，回调必须首先判断事件源是否位于浮层内部（`popRef.current?.contains(e.target as Node)`），若在内部必须直接忽略，严禁将浮层自身内容滚动误判为页面滚动而意外收起；同时浮层内可滚动列表必须挂载 `overscroll-contain`，杜绝边缘滑动穿透联动外部页面。
+- **下拉浮层二级导航头规范（Header Bar）**：从主菜单深入二级子视图（如子代理模型选择）时，顶部严禁使用普通菜单项或名词（如「主模型」）充当返回按钮（易被误判为页面标题或选项引发层级倒错）；必须采用带返回箭头的二级导航头（`‹` + 当前视图标题，如 `‹ 子代理模型`）并配合整行点击大热区与底部分割线，与主菜单入口文案 100% 同构，消除操作歧义。
+- **输入框底栏响应式收纳与平滑动效规范**：控件条挤压收缩时，核心认知资产（模型名与发送按钮）死守到底，严禁无视可用宽度对模型名施加 `max-w-[100px]` 等死板截断限制；左侧低频与模式开关必须按留存优先级（Plan > Permission > Swarm > Race > Goal）单项精确识别逐个收纳进 `+` 菜单，禁止一锅端打包粗暴收起；收纳与展开必须通过 `AnimatedBarItem` 包装实现 200ms 平滑进出场动效（宽/透明度/微缩放协同），并以负 margin 消除 Flex 容器 gap；`AnimatedBarItem` 容器挂载 `overflow-hidden` 与 `scale(transform)` 会裁剪后代浮层并将 `position:fixed` 降级为相对本容器定位，其内部子控件的弹出层（如 `PermissionPicker` 权限菜单、`RaceToggle` 赛马菜单、`ContextRing` 上下文卡片）必须严格通过 `createPortal(..., document.body)` 逃逸至顶层并按触发按钮 rect 执行 fixed 定位，严禁就地 absolute/fixed 渲染导致浮层被裁成 0 高度。
+- **文件树与上下文浮层菜单防遮挡与锚定规范（强制）**：无论向上翻转还是向下展开，右键菜单等上下文浮层任何时候都严禁遮挡触发目标所在行（`rect.top` ~ `rect.bottom`）：向下展开时顶部锚定在目标行底边下方（`top = rect.bottom + GAP`），向上翻转时底部锚定在目标行顶边上方（`bottom = vh - rect.top + GAP`），两向均留 $4\text{px}$ 呼吸间隙，目标行完整高亮暴露；下方可用高度不足（$< 430\text{px}$）且上方空间更充裕时必须自动向上翻转（Flip-Up），并结合 `maxHeight` 约束与 `overflow-y-auto overscroll-contain scroll-quiet` 确保不溢出视口。
+- **桌面萌宠与伴随气泡进离场与视口边界守卫**：萌宠（PetWindow）与伴随气泡（PetBubbleWindow）全链路严禁瞬间显隐硬切；萌宠出现必配果冻冒泡弹入（`pet-spawn`），离场（恢复主窗、失焦复原、点击萌宠）必须经主进程状态机下发 `pet:leaving` 播完 200ms 潜水钻回动画后再调用 `win.hide()`（支持重入打断自愈）；气泡全量隐藏（超时、鼠标离开、任务切换）必须走 160ms `bubble-out` 柔和渐隐收拢后再隐藏窗口；伴随气泡指示箭头必须按目标中心与气泡视口的绝对几何差动态 clamp 锚定在安全圆角内（`[33, BUBBLE_W-33]`），严禁硬编码固定百分比导致边缘脱节；紧凑独立小窗（如 100×96 萌宠）内部件旋转必须结合透视形变（scaleY+translateY）严格收在物理包围盒内（如拉杆旋转约束在 $\le 10^\circ$ 并伴随透视缩短），严禁大幅甩出窗口透明边界导致光栅化硬切；伴随气泡展示（`showBubble`）必须通过 `showInactive()` 无焦展现，严禁因缺省显式展现调用导致窗口滞留隐藏态或抢占前台焦点；萌宠就绪时必须调用 `bubble.warmup()` 静默预载并结合 `did-finish-load` 补发数据，杜绝首次冷启动延迟与 IPC 丢帧；多任务活跃采集必须覆盖 `isDispatching` 并排除已归档会话。
+
+## 行内混排对齐规范（强制）
+
+单行内混排「图标/刻度/spinner + 不同字号、不同字体（sans/mono）的文字」时（工具行、状态行、卡片头、队列行等），一律按此配方，已全量实测（基线 delta = 0，图标/文本中心差 ≤1px）：
+
+1. 行容器用 `items-baseline`；**非文本项**（图标、刻度条、BrandSpinner、徽章 chip、按钮）一律加 `self-center`。
+2. 当行内最高项不是文字（图标按钮 19/20px、或定高行）时，**主文本 span 的行高必须设为行内容高**（如 20px 行用 `leading-[20px]`，GoalBar 用 `leading-[19px]`）让文本盒填满行——否则 baseline 文本组顶格打包、图标却居中，二者错位（竖线与 Ran 错位、loading 与 Exploring 错位都是这个病）。
+3. 文本天然是最高项的行（`text-ui` 13/20、卡片标题行）直接 `items-baseline` 即可，无需改行高。
+4. **禁止用 `leading-none` 修混字号对齐**——em 盒居中 ≠ 基线对齐，sans/mono ascent 比例不同，实测反而更糟（-1.5px → -1.75px）。
+5. svg 直子的图标按钮一律 `flex items-center justify-center`（inline 按钮里 svg 按基线排版会偏高 ~2px）。
+6. 输入框胶囊（`.oc-file-chip`）：外对齐 `vertical-align: text-top`（不能用 baseline——首 flex 项有无基线三种胶囊各不相同）；内部小字（`</>`、行号）`line-height: 1`。
+7. 聊天正文行内代码胶囊（`.md-body :not(pre) > code`）：居中校准 = `inline-block + line-height:1` 收行盒 + 上下对称 padding（0.3em；旧版上薄下厚 0.2em/0.4em 实测过度补偿，墨迹心偏高 ~1–1.2px）+ `vertical-align: 0.10em` 上抬至 CJK/拉丁视心中点（0.2em 时 CJK 偏高 1.9px、拉丁偏高 0.6~0.9px；0.10em 后 CJK 收敛 ≈0、拉丁偏低 ≤1.3px——CJK 为用户主感知路径，优先收敛）+ 回退栈插 DengXian（等线墨迹心天然低 ~0.5px，拉丁/CJK 同收敛 ±0.5px 内；非 Windows 无等线落回 monospace 原行为）。**禁止加 `overflow:hidden`/`text-overflow`**——overflow 非 visible 的 inline-block 基线退化为盒底边，胶囊整体飞天 ~11px；超长胶囊用 `max-width:100%` 盒内换行兜底。完整实测推理见 index.css 该规则上方注释。
+8. BrandSpinner 全实例相位已由 `animationstart` 监听把 `startTime` 钉零全局同步——不要在实例上用 `Date.now()` 之类重算 `animation-delay`（重渲染会重定时导致漂移）。
+9. **行内胶囊与正文语种混排的纵向对齐（强制）**：胶囊（`.md-body code` / `.file-chip` / `.oc-file-chip` / 任何新增行内胶囊）插入正文中与 CJK/拉丁文字混排时，胶囊墨迹质心相对邻居文字的纵向偏差收敛到 ±1px 内是**设计契约**——任何「魔法贴里文字偏高/偏低」的反馈都属本契约被打破，需以「按语种微调 vertical-align / transform」收口而非修邻居文字：① 行内代码胶囊 `.md-body code` 走 `rehypeCodeContext` 注入 `code-latin-ctx` 区分上下文 = CJK 邻居保持 `vertical-align: 0.10em`，**纯拉丁上下文降至 0.06em**（实测 0.10em 英文偏差 −1.2px、0.06em 收敛 −0.2px——详见 index.css ⑤ 号注释与 2026-08-13 复测）；② FileChip（AI 正文可点文件 chip，`align-baseline` 锚定 = 图标 border box 底边）：15px/1.7 真实正文实测锚定几何居中（混合字形 ≈+0.1px、纯小写路径串 −0.03px），但人眼对「纯小写拉丁串 x-height 带 vs CJK 中间带」仍有亚像素级偏高感知（用户实拍裁决「还要再低一点」）——最终定案 **`.file-chip` 基础下移 1px + `.md-body button.code-latin-ctx` 同值 1px 覆盖**（latin 场景**勿叠加成 2px**：latin 只需补拉丁视心天然低 ~1px 的差额，实测 −0.21px 收敛）；实现用 `position: relative; top: 1px` 而非 translateY——2026-08-20 文字模糊排查定案：1px 整数档二者视觉位移相同，但常驻 transform 会让胶囊进合成层、文字丢 LCD 亚像素抗锯齿变灰阶 AA 发虚，relative 不产合成层保 ClearType；**dpr=1 下无稳定 0.5px 中间档**（transform 0.5px 被光栅化吸附成整 1px、relative top 0.5px 按各行 y 坐标小数部分随机吸附 0/1px 行级混沌）——0/1px 二选一，0px 已被实拍判偏高，取 1px（纯小写路径质心 +0.93~0.99 贴契约上限、混合字形 +0.49~+1.10）；此前曾因 13px 孤立测试页失真误判「偏高 −0.8/−1.9px」加过「基础 1px + latin 2px + 组件内文字 span translate-y-px」共三层下移，真实环境叠加偏低 +2.1px（用户实拍「明显偏低」），已撤除——组件内文字 span **禁止 translate-y-px**（同属 13px 失真校正）；③ `.oc-file-chip`（输入框 + 用户气泡共用，`text-top` 盒几何对齐）实测无明显语种偏差，**不要画蛇添足加 transform 上移补偿**——曾误判偏下加 `translateY(-2px)` 导致真实输入框里偏高，已回滚；其**内部**小字（`</>` 图标 / 行数徽标）则是另一回事——10px Consolas 字形墨迹心天然高于 12.5px 纯小写文件名（app-ui/main.ts）~1.2~1.9px（2026-08-14 用户实拍「app-ui 偏低」复测确认，em 盒同心 ≠ 墨迹同心），已统一下移 1px（relative top，同上不产合成层）向文件名收敛（两两差 ≤0.9px，整簇相对盒心仅低 ~0.6px）——该 1px 是内部重平衡、不碰外部 text-top 对齐，勿回退；实测基建 `scripts/oc-chip-probe.cjs` + `oc-chip-test.html`（双墨迹检测：浅色文字 + accent 金徽标分通道识别）；④ 新增行内胶囊**必须在真实环境实测**（墨迹质心差 ≤1px）才能认为对齐合格：真实编译产物 CSS（`npm run build` 后 `out/renderer/assets/*.css`）+ 完整复刻组件真实 DOM/类名 + 真实字号上下文（`.md-body` = 15px/1.7，`text-ui` = 13px/20px）——**孤立手写测试页两次失真**（13px 页面测 oc-file-chip 误判偏下、测 FileChip 误判偏高，方向均与真实环境相反），实测基建 `scripts/chip15-probe.cjs` + `chip15-test.html`（Electron 离屏截屏按 probe rect 分离墨迹算质心，ToolLine 另有 `scripts/_align-probe.cjs`）；⑤ 改动任何胶囊对齐值前先看 `index.css` 注释链（已含实测推导），不要凭直觉调 padding/margin；⑥ 工具明细行与活动窗行（`ToolLine` / `ToolRow` / `CompactRow` / `ThinkRow`，统一定高 20px）：行容器统一用 **`items-center gap-2`**，文本 span 挂 **`leading-none`**（em 盒与 20px 容器同心）；左侧刻度条高度统一为 **`h-[9px] w-[3px]`**（精准匹配 12px 字体大写 Cap-height ~8.5px，严禁 11px/12px 过高导致顶端耸出悬空），在 14px `<RowIconSlot>` 中依靠自然居中，**严禁添加 `translate-y` 手动补丁**；整行刻度条中心、动词中心与命令行 mono 文本中心在 $y=10.0\text{px}$ 一线贯穿（垂直中心残差 $0.00\text{px}$，彻底根除竖条浮空错位感）。总控台定时任务行（CronRow，MissionControl.tsx）同法实测收口：行 `items-baseline` + 全部文本 `leading-[19px]`（行内容高 = 19px 图标按钮）+ cron chip / 按钮组 `self-center`；chip 挂 `relative top-px` 补齐 self-center 盒中心与 baseline 文本墨迹低 ~1px 差额；一次性任务（`task.onceAt != null`）自然语言标签用 `font-sans` 避免 monospace 中文字形回退上浮失真（修复后一次性/普通/多 cron 残差均在 ±0.59px 内）；mono 的 `*` 字形天然上浮 2.7px（相对 eta 文字质心），拆成 `inline-block translate-y-[1.5px]` 后与同行数字质心残差 0.1px；定时任务行终止/暂停与会话卡片统一收归 OctagonX 八角停标，上下左右严格对称天然居中（旧版 Power 图标已弃用；Search/Play/OctagonX 图标在 baseline 配方下本就 ≤0.31px，不要套 ToolLine 的图标统一下移）；实测脚本 `scripts/_cron-align.cjs` + `_cron-once-probe.cjs`。
+10. 上文 6/7/9 条背后的共性原则——**box 几何 / baseline / vertical-align 数值三种对齐方式会因中英文墨迹视心高度不同产生不同方向的偏差**：盒几何对齐（text-top）对齐到 em 盒顶，与语种无关；baseline 锚定胶囊位置固定、视觉偏差全由邻居文字视心差异承担（胶囊内 mono 文字自身视心低 + 基线衰退会偏移）；vertical-align 数值（N em）相对基线抬高 N em 同样受基线位置影响。**选哪种对齐 + 需不需要数学校准 = 取决于胶囊是否与外语种混排**——纯中文环境三类等价；中英混排必须按第 9 条实测校准。
+11. **单行左侧图标/刻度与展开时间线中心对齐（强制）**：工具行（`ToolLine` / `ToolRow`）、思考行（`ThinkingBlock` / `ThinkRow`）、摘要行（`ToolSummary`）左侧一律使用 14px 定宽定高居中插槽 `<RowIconSlot>`，使 13px 图标、12px/14px spinner 与 3px 竖刻度在同一垂线上绝对中心对齐（残差 0.0px）；其下级展开手风琴容器的左边框统一为 `border-l-2` + `ml-[6px] pl-3.5`，使 2px 边框中心（x=7px）与上方 14px 插槽中心线（x=7px）精确贯通。**卡内分段块（任务书 / 结果摘要等）的 markdown 左缘强调条同用该口径**，且段在**已自带 padding 的容器**内必须走 `bare` 档（段不再自带 `px-3`），否则比同卡过程流多缩进一格、三轴（卡头图标 / 强调条 / 过程流行图标）对不齐。**严禁「分隔线 + 底缘扫描线」同位叠线**：卡头挂 `card-sweep` 时，其正下方紧邻的行（在途进度行等）不得再挂 `border-t`，分段改由底衬色承担；同理「容器已有 `border-t`」时其内嵌段不得再叠一条。
+12. **编辑卡片行数统计与 DiffStat 双列网格规范**：文件编辑卡片（`EditCard`）与输入框上方变更卡（`ChangesBar`）共享 `DiffStat` 双列网格（`gridTemplateColumns: ${colCh.addsCh}ch ${colCh.delsCh}ch`，保底 `4ch 4ch` + `gap-x-2` 8px 恒定间距）；严禁倒退为平铺的 `min-w-[3ch]` 伪对齐（会产生单数字 13.2px 幽灵空格及三位数挤推错位）；`EditCard` 不渲染任何独立展开折叠箭头/按钮 —— 这类卡默认即支持展开折叠，整卡（卡头行）就是开关（有明细时点击卡面任意位置展开/折叠卡内 diff，无明细但可定位时回退跳变更面板；右侧在变更面板中打开的独立冗余按钮与 32px 动作槽位已按用户裁决移除）；卡面采用纯净整卡交互与 `px-3` 对称内边距；单边增删时缺失列采用 `invisible` 占位保列位不塌缩；减号一律使用数学真减号 `−`（U+2212）；双端增删两列均依靠 items-baseline 与 leading-none 锁定同一自然文本基线，严禁在加减列挂载 relative top-px 等多余偏移打破物理字形基线。
+13. **句子内按键胶囊与文字混排规范（`<kbd>`）**：在自然语言句子中混排 `<kbd>` 按键小胶囊时，胶囊必须使用定高 `inline-flex h-4 items-center justify-center leading-none px-1.5`（严格定高 16px，严禁依赖字体默认 line-height 导致 21px 盒体外凸下垂）+ `relative -top-px`（补偿汉字字形墨迹天然偏上的视心差额，使字母基线与汉字基线、质心绝对横向贯通），提示文本严格按分段 i18n key（如 `pressKey`/`toStartOr`）拼接，杜绝硬编码。
+14. **桌面侧栏状态指示与操作槽位 17px 定宽贯通及二段确认规范（强制）**：侧栏会话行（`SessionRow`）右侧状态指示器（`RowIndicator`）为所有状态图标与圆点（未读金点 `bg-accent`、被打断琥珀点 `bg-warn`、BrandSpinner loading、CircleHelp 问号、CircleAlert 叹号等）统一采用 `w-[17px] h-[17px] flex items-center justify-center` 定宽居中插槽，与悬浮归档按钮（13px 图标 + `p-0.5` 2px 内边距 = 17px）中线绝对重合（距行右内边缘恒定 8.5px，残差 0.0px），彻底消除未读金点裸放贴右（4.0px）导致的 4.5px 横向锯齿参差；悬浮归档与取消置顶按钮显式声明 `h-[17px] w-[17px]`，归档二段确认按钮显示类名严格采用条件分支 `${confirming ? 'flex' : 'hidden group-hover:flex'}` 消除 Tailwind 静态 `hidden` 与 `flex` 同级权重覆盖冲突，并在确认态互斥隐藏 `RowIndicator`；空闲已读相对时间保持自然文本排版。
+15. **检索弹窗同轴对齐、同心圆角与右上角 X 关闭规范（强制）**：全局检索弹窗（`GlobalSearchDialog`）宽度必须与下方会话输入框（Composer）及正文列严格保持同宽同轴（`w-[768px] max-w-[calc(100vw-32px)]`），杜绝因定宽过窄导致居中视线错位与长文本截断；输入框右侧**严禁再提供一键清空控件**（无论裸 X 还是圆圈叉 `CircleX`）——检索词清空一律由用户自行全选删除，关闭控件必须且只能是右上角清晰直观的 `X` 图标按钮（`Tip`「退出 (Esc)」），严禁改回 `<kbd>Esc</kbd>` 键帽文字形态，也严禁在输入框内挂第二个 X 造成清空/关闭视觉隐喻冲突与误触；弹窗打开期间 Escape 由 `DialogFrame` 在 document 捕获阶段统一接管为**直接关闭**（严禁保留「先清空再关闭」的渐进退出链路，该分支在捕获阶段永不可达、属死代码）；搜索高亮项严禁使用边缘描边（`ring-*`）与左侧竖向黄条（消除多余视觉干扰），一律采用温润的 `bg-bg-hover` 纯背景色指示；外层遮罩必须支持点击外部（`closeOnBackdrop: true`）自然关闭退出；主进程全文搜索必须基于文件修改时间戳（`mtimeMs`）建立 `searchIndexCache` 纯内存纯文本索引，严禁每次打字同步读盘与 JSON.parse 阻塞主线程事件循环；空状态标题行必须与下方卡片保持相同内边距（桌面 `px-3.5` / 移动 `px-3`）及相同图标定宽插槽与间距（`gap-2.5`），使图标垂线与标题首字绝对贯通，严禁右侧堆叠冗余说明小字；列表项右侧元信息（项目名胶囊、相对时间、操作指示）必须解耦独立于左侧弹性容器，相对时间严格定宽右对齐（桌面 `w-[62px]` / 移动 `w-[58px]` + `text-right tabular-nums`），回车图标定宽居中，杜绝因字符长短导致项目名锯齿漂移与列错位；列表项一律使用现代饱满大圆角 `rounded-2xl`，内部命中条目升阶为 `rounded-xl`，保持 `外框 24px → 卡片 16px → 条目 12px` 递进同心圆角韵律。
+16. **完成态工具摘要（`ToolSummary`）全文字号统一与状态词契约（强制）**：完成态工具折叠摘要行（`Explored N files · M searches` / `Ran N commands`）中，紧随其后的失败统计文本（`N failed`）与前置摘要文本构成连续单行阅读短语，必须统一继承整行标准字号（桌面端 `text-ui` 13px / 移动端 `text-[13px]`），严禁在此类无底衬裸文字混排中降级为 11.5px/10.5px 等小号角标字号导致整行字号断层与基线塌陷；失败警示级别完全由红色（`text-err` / `var(--err)`）承担，杜绝过度弱化。
+17. **待办清单图标定宽插槽与文字左侧绝对贯通对齐（强制）**：双端待办清单卡片（`TodoCard`，移动端与桌面端同构）条目行状态图标一律使用 14px 定宽定高居中插槽 `<RowIconSlot>`（`h-3.5 w-3.5` + `items-center justify-center self-center`），严禁将图标裸放于 flex 容器中；待处理空心圆（`CircleIcon` / `Circle`）尺寸收敛为 13px，与已完成状态 `CircleCheck` 外圆同构（相同的圆心与 10px 半径）；确保已完成、进行中与待处理三类条目的图标中心线（$x=7.00\text{px}$）与右侧文字起始位置（$x=22.00\text{px}$，`gap-2` 8px 恒定间距）绝对贯通对齐，根除待办圆圈缺少 2px 物理宽度导致的文字左侧内缩参差。
+18. **嵌套矢量图（SVG）flex 容器与普通文本混排防基线塌陷规范（强制）**：当行内容器首项为包含 `<svg>` 图标的嵌套 flex 容器（如总控台 `SessionCard` 的 `FileDiff` 11px 图标 + 文件数），而后续项为普通 inline 纯文本（如 `+N / −N`）时，**外层容器必须使用 `items-center` 垂直居中对齐，严禁滥用 `items-baseline`**（Flexbox 规范下嵌套无基线 SVG 的 flex 容器基线定格于底边，与后方文字基线强行对齐会导致文字下沉整整 2.00px 出现严重视觉台阶，整行行高亦被虚高撑大）；仅当行内所有文本项均具备有效字体基线且非文本项严格挂载 `self-center` 时方可使用 `items-baseline`。
+19. **桌面账号配额卡片数据列定宽成列与全行基线贯通规范（强制）**：桌面用量统计/配额卡片（如 `OmpAccountsGrid`）展示时间窗、剩余百分比与重置倒计时多行并列时，严禁使用未定宽内联容器加 `justify-between` 粗暴推向右侧（会导致因百分比与倒计时字符数动态浮动产生明显的水平锯齿错位，且行内字号字重不同破坏垂直基线）；剩余百分比必须定宽右对齐并开启等宽数字（`w-[34px] shrink-0 text-right font-mono font-semibold tabular-nums`），倒计时定宽右对齐（`w-[48px] shrink-0 text-right text-[10px] tabular-nums`），并以账号级 `hasCd` 保位防止无倒计时行百分比右跳；容器与文本统一采用 `items-baseline`，时间窗图标挂载 `self-center`，实现全行文本基线水平绝对贯通（残差 $\le 0.5\text{px}$）。
+
+## 契约
+
+3. **操作按钮**：取消/辅助类使用无边框浅色底钮（`bg-bg-panel text-ink`），强调类使用实色危险/品牌大钮，按压统一 `active:scale-[0.98]`。
+
+6. **操作菜单图标对称与纯净单行**：移动端 Popover 菜单项（如会话操作弹窗）严禁裸放 emoji 与文本混排，必须使用定宽居中图标插槽（`w-5 flex items-center justify-center`）配合对称内边距与间距（`px-2.5` + `gap-2.5`），确保图标距边框与距文本左右对称等距且文本起始列严格左对齐；禁止在右侧堆叠次级小字或冗余箭头，保持单行纯左对齐，防止窄屏下主文本被挤压折行。
+
+7. **消息流与输入框呼吸间距**：移动端会话流底部（`session-scroll`）与输入框外层容器保持 12px 标准呼吸留白（`pb-3` + `pt-1`），消除输出过程与回合统计栏贴紧输入卡片的局促感，兼顾视觉舒展与小屏空间利用。
+
+9. **极简轻量通透滚动条（强制）**：桌面端与移动端统一采用 4px 极细纯视觉位置指示尺寸与低不透明度半透明滑块（`color-mix(in srgb, var(--ink) 12%~14%, transparent)`）+ 胶囊全圆角（`border-radius: 9999px`）；严禁在需自绘样式的容器上挂载 `scrollbar-width: thin` 或 `scrollbar-color`（Chromium/Blink 在 Windows 等平台会因此抑制 `::-webkit-scrollbar` 并退化为 12~17px 原生粗边、直角矩形与带箭头小三角控件，导致自绘圆角全盘失效），必须坚决采用 WebKit 伪元素自绘闭环并显式隐藏上下箭头按钮（`::-webkit-scrollbar-button { display: none; width: 0; height: 0; }`），彻底消除系统原生粗实线对界面的视觉分割与压迫感。
+
+10. **折叠列表展开箭头与项手柄同轴对齐**：移动端折叠/展开行条卡（如等待发送队列）头部展开箭头（ChevronRight）与列表项首位手柄/图标（GripVertical）必须使用统一尺寸的定宽居中插槽（`h-5 w-5 flex items-center justify-center`）并保持同款间距（`gap-1.5`），严禁头部裸放小图标而列表项带 button 内边距导致纵向中心轴横向错位。
+
+12. **多语言均衡排版与状态栏/启动屏消线**：移动端分段 Tab 栏等分宽度时，英文标签须采用字符长度均衡的精炼词汇（如 Sessions / Approvals / Crons / Usage，4 Tab 黄金等分）；PWA manifest 与 index.html 预载脚本须在首帧前将 theme-color 与 html 背景同步染为当前主题色，彻底消除 Android Chromium 状态栏 1dp 对比 Hairline；部分 Android 系统（如小米澎湃 OS/MIUI）在浅色状态栏下由 SystemUI 强制绘制 2~3px 灰色对比度分割线（`statusBarContrastEnforced` 机制，采样均匀 `#e6e6e6`），虽两侧均为纯白但该线由系统在 WebView 外层绘制、Web 端无权关闭，严禁盲目篡改 theme-color 或在页面顶端追加负边距试图修线导致更大色带割裂。
+
+43. **圆角同心与药丸（rounded-full）准入契约（强制）**：嵌套容器内外圆角必须满足几何同心 $R_{\text{inner}} = R_{\text{outer}} - \text{padding}$（外层 `rounded-2xl` 必配内层 `rounded-xl`，外层 `rounded-xl` 必配内层 `rounded-lg`）；三级尺度阶梯：大容器/底槽 `rounded-2xl`、交互项/分段选项/过滤标签 `rounded-xl`、微角标 `rounded-md`；`rounded-full` 仅限 1:1 正圆（图标圆钮/状态点）与独立悬浮岛（如 FAB 坞），严禁在 `flex-wrap` 折行容器、`grid` 网格或矩形底槽选项卡内使用，多选/分段一律使用 `rounded-xl` 软圆角矩形并优先复用 `Segmented` 组件；`Segmented` 嵌套圆角严格几何平行：sm 档外层 `rounded-xl p-0.5`（12px 外角、2px 边距）内层滑块与按钮严格锁定 `rounded-[10px]`（$12 - 2 = 10\text{px}$，严禁误配 8px `rounded-lg` 导致滑块偏方与拐角留白断层），md 档外层 `rounded-2xl p-1` 内层锁定 `rounded-xl`（$16 - 4 = 12\text{px}$）。
+
+48. **双端 Markdown 技术排版与版面灰度平衡规范（强制）**：移动端正文行高恒定 1.78 + 93% 中性墨色，次级嵌套列表缩进紧凑收紧至 1.15em 防窄屏技术长句碎折行；桌面端段间距 0.7em（~10.5px）+ li 项间距 0.45em，表格去除封闭竖网格，仅保留极淡行横线 + 桌面端专属 tr:hover td 鼠标悬停行追踪防宽屏多列串行；坚决严守 Windows ClearType LCD 亚像素抗锯齿红线，禁止在正文使用产合成层的常驻 transform。
+
+51. **卡片进行态动效去边缘重叠与品牌星芒脉冲规范（强制）**：小卡片（如 `EditCard`）执行态严禁在外层已具边框时在内层边缘叠加相同色系 1px 扫描线（如 `card-sweep`），防止线条同位重影与圆角生硬切割；统一采用轻柔微金描边（`border-accent/25`）+ 柔焦底衬光晕（`shadow-[0_2px_12px_rgba(212,168,83,0.06)]`），进行态指示由 12px `BrandSpinner` 搭配中性墨流光（`.activity-text`）行内承载。
+
+58. **双端输入框底栏首位等距与控制流去文字纯图标契约（强制）**：会话输入框底栏首位引擎图标与次位加号按钮的物理间距必须严格以引擎距输入框左内边缘间距为基准保持绝对等宽（桌面端 $12\text{px}$ `px-3 + ml-1.5` / 移动端 $8\text{px}$ `px-2 + ml-1`）；模式修饰开关（如 PlanToggle）在未激活与激活态下均保持纯图标呈现（严禁开合时冒出文字标签），彻底根除开合时的尺寸突变与推挤邻居按钮抖动；权限选择器在模式切换期间保持恒定常驻（严禁按 `isPlan` 生硬隐藏造成布局跳动 Layout Shift）；右侧多功能控制组（思考深度、上下文环、语音、发送按钮）必须由同一级 flex 容器统一持有相同的 gap 间距（$6\text{px}$），消除子容器嵌套导致的间隙失衡。
+
+59. **多层嵌套弹层系统返回键自包含入栈与独立栈帧契约（强制）**：任何具备独立全屏或遮罩层级的二级/子级弹层（如目录浏览器 `FolderBrowser`、日期时间选择器、灯箱、确认框），必须在**组件内部自包含声明 `useBackIntercept(open, onClose)`** 挂载独立返回键栈帧，严禁依赖外层父组件拼凑拦截逻辑；父级弹层**严禁使用单 entry 复合判断**（如 `if (childOpen) setChildOpen(false); else onClose();`，这会导致关闭子级时父级唯一 history 栈帧被提前消费，二次返回直接击穿退出整个应用）；父子弹层各自持有独立生命周期 entry，返回键严格遵循先进后出（LIFO）逐级回退。
+
+64. **双端代码块折叠阈值与剩余行数对账契约（强制）**：AI 回答围栏代码块折叠（`MdCodeBlock.MdPre`）必须以用户配置的行数阈值（`codeCollapseThreshold`，默认 20）作为展示基线：折叠态必须完整展示阈值内的前 $N$ 行代码、第 $N+1$ 行零露头，**高度公式唯一真源 = `@shared/mdFence` 的 `codeCollapseMaxHeight(threshold)` → `calc(N × 1lh + 13px)`**（双端共用同一实现，严禁任一端内联第二份公式）。`1lh` 由浏览器按 **pre 自身行盒**解析（桌面 pre 不带 font-size、继承 `.md-body` → 15 × 1.7 = 25.5px；手机 `.md-body pre` 自带 `font-size: 12px` → 12 × 1.78 ≈ 21.36px，**不是**外层 `.md-body` 的 14.5px）；常量 `CODE_COLLAPSE_EXTRA_PX = 13` 为双端探针实测窗口的交集中心（桌面 C∈[9,17] / 手机 C∈[11,15]，`scripts/_code-fold-probe.cjs` / `scripts/_code-fold-probe-mobile.cjs` 可复跑，改 C 前必须重跑双端）。**严禁**写死 px 行高公式（旧 `threshold × 1.55 × 12.5 + 10` 把行盒当成 code 自身行高，实测阈值 20 时桌面只露 15~16 整行、手机 17 整行，按钮却按 20 行报「剩余 2 行」而实际藏了 5~7 行，2026-10-01 用户报障）；**严禁结构切片**（折叠态 DOM 必须保留全部行、仅靠 `maxHeight + overflowY:hidden` 裁剪 —— 切片会让 Ctrl+A / 框选只能拿到前 N 行，实测旧实现 23 行可选 → 切片后仅 20 行，2026-10-01 对抗评审 M2）。底部展开按钮文案必须精准对账超出阈值的真实剩余行数（`lines.length - threshold`）；复制按钮取 `pre.textContent`（DOM 全量保留 ⇒ 即全文，diff 路径同样成立），严禁从可见文本取值。
+
+65. **双端 Markdown 表格容器防溢出与单元格元素列宽契约（强制）**：所有 Markdown 表格（`.md-body table`）必须声明 `display: block; width: max-content; max-width: 100%; overflow-x: auto;`，严格死守父级包含块（桌面 `max-w-3xl` / 移动全宽）边界，小表格紧凑自适应、超宽表格内部平滑横向滚动，严禁无界撑破外层布局；表格内可交互胶囊（如 `.file-chip`）必须声明独立最大宽度约束（桌面定标 `max-width: 18rem`、移动端窄屏收敛为 `max-width: 20ch` 字符级封顶，由 `mdTableFileChipGuard.test.ts` 双端静态守卫），严禁依靠 `max-w-full` 在 auto-layout 表格计算中凭单行长路径独占列宽挤压邻列导致正文列折行上千行或移出视口；表头单元格一律声明 `white-space: nowrap` 搭配轻量背景衬托，杜绝表头汉字被挤碎为单字竖排。
+
+68. **双端 Mermaid 语法容错自愈与沙盒校验契约（强制）**：双端 Markdown 中的 Mermaid 流程图渲染（`MdMermaid`）必须接入 `mermaidRepair` 统一容错管线，坚持「原始源码优先」原则（原图合法绝不篡改）；初次 `mermaid.parse` 失败后由管线按序生成修复候选（方括号节点文本安全补引号并放行嵌套中括号与特殊形状、带空格/冒号/括号的 `subgraph` 标题分配安全显式 ID 并同步改写后续边引用、二者叠加）；所有修复候选必须在沙盒中再次经 `mermaid.parse` 校验通过方可送入渲染引擎，严禁向 `mermaid.render` 灌入未经校验的源码；全量候选校验失败后安全回退展示 `<pre><code>` 源码并保留一键复制，严禁在渲染组件内部散落硬编码正则临时补丁。
+
+81. **双端工具与任务卡片失败态去红框与中性边框收敛契约（强制）**：文件编辑卡（`EditCard`）、子代理任务卡（`TaskCard`）与工作流卡（`WorkflowCard`）等卡片容器在终态失败时（`status === 'failed'`）外层一律使用中性纤细边框（`border-line`），严禁使用带色的红色边框（`border-err` / `border-err/30`）造成刺眼视觉重心与版面割裂；失败语义完全由右侧显式标红的 `Failed` 状态文字（`text-err`）承担，卡片外框双端恒定保持纯净克制。
+
+102. **桌面端模型选择器统一与单体算力卡归口契约（强制）**：全引擎（codex / omp / claude / kimi / dsh / opencode）必须统一复用 `ModelPicker` 复合算力仪表盘，严禁针对单个引擎另起专属选择器组件造成架构与交互割裂；多 Provider 分组、悬浮能力详情卡、快捷键循环切模型（`Ctrl+M`）与思考深度星尘能量轨必须在统一组件内就地内嵌收口；主输入框与 Sidechat 严禁添加引擎特定选择器条件分支。**触发胶囊只承载「模型名 ｜ 思考深度」，严禁再挂子代理等二级配置的数量角标**（`👥N` 已移除）：底栏是最宽度敏感位，二级明细一律留在下拉仪表盘内部（子代理数量仍由菜单内「子代理模型 (N/M)」行如实呈现，入口与门禁不变）。**二级模型列表（models）与多 Provider 视觉规范（强制）**：进入二级模型列表视图时必须采用固顶吸顶导航栏（返回按钮与搜索框 `shrink-0` 锁定顶部，严禁塞入滚动容器内随内容滚出视口导致失联）；浮层宽度扩展为 `w-[320px]` 舒展排版；列表容器与各模型项严格满足契约 259 同心圆角几何（`rounded-xl px-2.5 py-1.5`，严禁通栏贴边直角削平外框圆角）；当前选中模型必须采用淡金底衬（`bg-accent-soft text-accent font-medium`）并在右侧显式展示 Accent 勾号标记（`<Check size={13} strokeWidth={2.5} />`）对齐手机端体验；多 Provider（opencode / omp）分组之间必须具备轻柔分割微细线（非首组 `pt-2 mt-1.5 border-t border-line/30`），组头左右呈现 Provider 友好名与模型计数；**彻底移除 opencode 列表底部「连接更多 provider」终端引导小字**，保持列表纯净整洁。
+
+110. **双端代码编辑卡片真实数据呈现、去伪 M 与 Hunk 折叠契约（强制）**：文件编辑卡片（`EditCard`）展现的行数与状态必须忠实反映事实；主进程适配层（omp / kimi / claude）在持有 `diff.oldText/newText` 但缺失行数时统一通过 `editCounts` 计算 `additions/deletions` 补齐；状态字母仅在引擎显式上报 `changeKind` 时展示（`add → A` / `modify → M` / `delete → D`），未上报时必须以 `invisible` 占位保三槽列位对齐，严禁使用兜底 'M' 伪造修改事实；卡内展开 diff 统一采用与变更面板同构的 LCS 行级 diff + hunk 折叠（`diffRows.ts`），未改动行折叠为「N 行未改动」，严禁无折叠全文平铺。
+
+111. **双端现代几何层级与输入框同心贯穿对齐契约（强制）**：宏观内容容器（输入框外框、会话卡片、模态大窗）统一规范为 20px~24px 饱满大超椭圆，悬浮交互与辅助状态控件严格收敛为 rounded-full 纯药丸胶囊，彻底消除 8px/12px 小方块中间态；输入卡片内嵌正圆/胶囊按钮与外角圆心必须严格同心（R_outer - R_btn = Padding，桌面端 pr-2 pb-2 恒定 8px 环带）；输入区文本首字与底栏首位引擎图标必须垂直贯穿对齐（桌面端 X=16px、移动端 X=16.25px，残差 0px）；移动端输入底栏左侧三段墨迹间距（边框到引擎、引擎到加号、加号到扩展槽位）严格等距恒定为 16px（加号及后续扩展槽位统一设置 -ml-1，杜绝多重 gap 挤歪加号）；通栏贴底抽屉顶部圆角收敛为 rounded-t-[20px] 黄金尺度，杜绝 28px 挤压 Header 标题与关闭按钮；移动端未安装引擎全量过滤并固化 font-medium，根除点击加粗导致的 2 行暴增为 3 行跳行。
+
+112. **双端全局搜索视窗交互与直达高亮闭环契约（强制）**：桌面端全局搜索彻底解耦侧栏子视图，升维为 700px 居中 Spotlight 模态视窗（`GlobalSearchDialog`），侧栏导航保持常驻；结果列表必须按会话（Session）智能聚合，严禁同一会话重复平铺多个标题头；子项清晰标注提问/回复角色胶囊并前后截取 45 字宽幅上下文；移动端（`SearchSheet`）直连 `session.search` RPC（受 `isRemoteVisible` 守卫），点击正文命中项必须精准透传 `(sessionId, messageId)`；进入会话后必须即刻解除 500ms 切会话强制钉底守卫（`stickToBottomRef.current = false; userInterruptRef.current = true;`），自动调用 `scrollIntoView({ block: 'center', behavior: 'smooth' })` 平滑居中定位并执行 2 秒 `@keyframes search-flash-pulse` 柔和脉冲闪烁，历史缺口自动触发 `loadOlder()` 回填。
+
+125. **悬浮提示动态内容重定位与全等防抖契约（强制）**：悬浮提示（`Tip`）组件在内容（`content`）动态更新（如二段确认文案切换）时，必须通过 `useLayoutEffect` 在浏览器绘制前（Paint 之前）按宿主与浮层最新尺寸同步重算锚定坐标；坐标未变时必须保留既有对象引用以阻断「新 pos $\to$ 重渲染 $\to$ 再触发」死循环，严禁因内容动态变化残留旧坐标导致浮层与箭头错位悬空。
+
+132. **安全敏感凭据交互反馈与空态显式化契约（强制）**：桌面端与移动端涉及系统级安全敏感凭据（如远程控制 Host Secret、系统安全存储密钥、API Token）的展示与交互时，读取或轮换失败必须在界面提供明确可见的就地错误反馈，严禁仅打印控制台/日志导致用户点击静默无响应；当凭据未配置或不存在时，必须明确展示空态占位（如「未配置」），严禁使用掩码圆点（••••）伪造已有密钥假象；凭据未展开查看时必须前置提供重新生成或自愈入口，确保在读取故障时仍具备凭据重置与恢复通路；地址与敏感凭据输入框严禁使用具有实际指向性的示例占位符（placeholder），防止用户与真实配置产生认知混淆。
+
+136. **轻量详情卡锁定常驻与外部点击关闭契约（强制）**：会话顶栏用量等轻量详情卡（SessionUsageChip）在 hover 或自动弹出展开态下点击触发器，必须升级为锁定常驻（`pinned = true`），处于锁定态时移出鼠标严禁调度自动关闭定时器；光标移入悬停定时器（如 180ms）抢跑与随后点击发生时序竞态时，点击必须统一收敛为升级常驻而非反向翻转关闭，根除先弹后关闪退缺陷；外部点击关闭优先采用 document 捕获阶段 pointerdown 坐标命中测试，避免使用全屏阻断遮罩影响底层正文或控件交互；Esc 键、切会话或再次点击触发器原子释放锁定并关闭。
+
+138. **输入框文件与目录胶囊多处引用与去重拦截放开契约（强制）**：输入框（`ChipInput`）在插入文件/文件夹魔法贴胶囊（`insertFileChip`）与粘贴还原（`restoreChip`）时，严禁施加「同路径已存在即阻断」或「重复粘贴降级纯文本」的人为单路径去重限制；用户正文中多处引用同一文件或文件夹属合法多段引用场景，气泡渲染（`splitChipMarkers`）与还原序列（`setSegments`）按 DOM 标记与下标一一映射；图片附件去重策略保持独立，严禁将图片缩略图防重逻辑误泛化至行内富文本胶囊。
+
+139. **全端动效平滑缓动曲线与 DockReveal 轨道右对齐锁死契约（强制）**：右侧面板开合过渡容器（`DockReveal`）外层 Grid 容器必须声明 `justify-end`（`justify-content: flex-end`）且内层挂载 `overflow-clip`，杜绝外层缺省导致轨道在 `0fr↔1fr` 插值期间因默认 `start` 发生二次分数缩放引发右边缘向左抽搐与双向收拢假象；全端所有结构性位移、面板进退、高度伸缩与导航交互（`DockReveal` / `.group-collapse` / `.panel-in` / `.sheet-in` / `Segmented` 胶囊）一律统一为平滑减速贝塞尔曲线（`cubic-bezier(0.32, 0.72, 0, 1)` 或移动端 Decelerate `cubic-bezier(0.22, 1, 0.36, 1)`），严禁使用末端缺乏阻尼刹车的裸 `ease-out` 或线性动画。
+
+140. **屏幕边缘发光指示（ControlGlow）控制源分流与安全兜底契约（强制）**：屏幕四周自动化脉冲指示光晕（`ControlGlow`）必须受 `settings.controlGlow`（`computer`（默认）/ `browser` / `both` / `off`）门控，仅在对应控制源处于 `acting` 激活态时点亮全屏覆盖层；启动首帧配置尚未回流（`settings === null`）时必须通过 `?? 'computer'` 兜底（与 settings 默认档一致），杜绝组件崩溃或异常闪烁；`off` 档位下严禁透出任何发光图层；全屏图层恒定挂载 `pointer-events-none` 确保绝不阻断用户鼠标穿透交互。**四个档位都是合法用户值**：消毒器必须显式放行 `both`（默认档迁移到 `computer` 后，`both` 不再是「非法值回退默认」的落点，漏放行会把用户显式选的 `both` 静默压成 `computer`）。
+
+147. **HTML 代码块沙箱预览与双端同策契约（强制）**：聊天 ```` ```html ```` 围栏的实时预览必须走 `src/shared/htmlPreview.ts` 单一真源（三态分类 + CSP 生成 + 片段脚手架），桌面经 `cs-preview://` 自定义协议以**响应头 CSP** 承载、手机经 `iframe srcdoc` + 文档内 meta CSP 承载，两端策略串逐字一致；iframe 恒 `sandbox="allow-scripts"`，永不加 `allow-same-origin`（亦不放 popups/forms/modals/downloads/top-navigation），不向预览帧注入任何主进程桥，量高消息必须双闸校验（`event.source === iframe.contentWindow` + `data.source === 'cs-preview'`）；流式期 `script-src` 恒 `'nonce-…'` 只放行量高 runtime、作者脚本一律不执行，收尾才切 `'unsafe-inline'` 且该分支绝不带 nonce；外部资源默认全禁、放开也只追加 `https:`，`eval` 恒 false 并由主进程强制裁决。
+
+149. **列表选择态指示单一真源与去彩色行底契约（强制）**：全应用所有列表式单选/多选交互（含归档管理 `ArchivedView`/`ArchivePage`、文件目录选择 `FolderBrowserModal` 列表模式、会话选择器 `SessionPickerModal` 及后续新增列表选择）必须将左侧 Checkbox/Radio 控件（金色圆片打勾/实心金圆点）作为选中状态的单一权威真源（SSOT）；行卡片本体恒定保持中性底板与 `border-transparent`（仅 hover 触发轻微浅灰 `hover:bg-bg-hover` / `hover:bg-bg-panel/70` 反馈），严禁在选中时对行容器叠加彩色边框（如 `border-accent`）或大面积高亮底色（如 `bg-accent/10`）——彻底杜绝多选时整屏金黄的视觉过载，彻底消除紧凑 0 间距相邻行上下边框重叠造成的 2px 粗边及圆角拼接凹槽缺陷；仅四周带有独立间隙（`gap >= 8px`）的网格大卡片（Grid Tiles）允许采用独立外框微弱高亮。
+
+157. **桌面端树形导轨线几何与双端祖先穿透防断线契约（强制）**：桌面侧栏会话树层级关系采用 `24px` 步长等比缩进（`CARD_LEFT = depth * RAIL_STEP`，`RAIL_STEP = 24`，`RAIL_BASE_X = 15`，`RAIL_LEAD_W = 9`），干线坐标（`15 + (L - 1) * 24px`）与上一层级折叠小箭头中心绝对同轴贯穿；树线采用 `1px` 纤细线宽与 `color-mix(in srgb, var(--ink) 12%, transparent)` 极淡微墨色（保证低调优雅不喧宾夺主），拐弯处以 `rounded-bl-[9px]` 饱满流线大圆角（高 9px × 宽 9px，Quarter Circle）与 9px 平直引线在行中心（$y=16\text{px}$）水平延伸并平齐对接缩进后卡片的左边缘圆角；无子级的叶子分支行（`isBranch && !hasChildren`）彻底省略内部 15px 空白占位槽，使 EngineIcon 紧贴卡片左侧（内边距 8px），彻底消除原 31px 虚空空洞，达成导轨引线末端与引擎图标的视觉紧密咬合；**轨道槽与交互卡片彻底解耦**（外层透明行架承载导轨线，内层卡片随 `depth` 真实向右缩进），hover 与 active 高亮底色严格局限在卡片自身范围内，严禁高亮色块向左覆盖轨道槽吃进导轨线；双端树形列表（桌面 `computeTreeRailLines` 与移动端 `computeMobileRailProps`）必须统一维护祖先穿透状态（`pass` / `hasAncestorSibling`）：当深层分支（`depth >= 2`）后续仍存活有更浅层级的兄弟节点时，浅层干线轴（如移动端 `left: 1px`、桌面端 `left: 15px`）必须自顶至底无缝贯穿整行，严禁因当前节点升阶导致上级主干线悬空断裂。
+
+162. **输入框占位符（placeholder）对比度与全端 ink-faint 规范契约（强制）**：全应用所有原生 input、textarea 及受管组件占位符颜色必须严格收敛为 `var(--ink-faint)`，严禁使用 `placeholder:text-ink-soft`（暗色下 `#bcb8af` 与正文墨色 `#cecdc3` 仅差 7.4% 亮度、对比度高达 8.30:1，极易被误认为已输入真实文本且比副标题说明词更亮）；`src/renderer/src/styles/index.css` 的 `::placeholder` 规则必须加挂 `!important`，确保无论组件写何种原子类均强制生效；移动端全局同步默认规则，保证暗色下占位符对比度稳定在 5.24:1（满足 WCAG AA ≥4.5:1 要求），达成正文、副标题说明与占位符的三级视觉分层。
+
+168. **桌面萌宠伴随气泡无焦展现与静默预载及多任务生命周期契约（强制）**：伴随气泡（PetBubbleWindow）更新坐标及下发 IPC 载荷后，必须通过 `showInactive()` 无焦展现，严禁因缺省显式展现调用导致窗口滞留隐藏态或夺取前台焦点；萌宠露头就绪（`PetWindow.show()`）时必须调用 `bubble.warmup()` 静默预载窗口页面，且在气泡 WebContents 发生 `did-finish-load` 时若处于展示态必须立即补发最新载荷，彻底消除首次悬浮冷启动延迟与 IPC 消息在页面加载完成前派发丢失；多任务抽屉活跃任务采集（`getActiveTasks`）必须纳入 `isDispatching` 在途派发任务并严格排除已归档会话（`archivedAt`），杜绝活跃任务漏单或归档会话干扰。
+
+170. **桌面端输入框有序草稿快照与批量胶囊补插事务化对账契约（强制）**：桌面端输入框（Composer / ChipInput）未发送草稿在跨会话切换（A ↔ B）往返还原时，必须通过有序草稿快照（`ChipDraftSnapshot`：`{ text, segments }`，由 `chatStore.draftSegments` 独立持久化持有）严格保真文本与行内胶囊（文件/目录/选区/批注）的穿插拓扑顺序与原始空格，严禁以无序附件列表平铺回插打乱正文位置；选区批量补插到输入框时必须挂载事务标志（`restoringDraft.current = true`），屏蔽单颗插入中间 emit 事件触发的 DOM 剪枝对账，待整批节点挂载后按最终 DOM 做单次闭环对账，杜绝并发/连续插入时后续选区被中间态误删。
+
+172. **双端长文输入框光标落点继承与末尾兜底契约（强制）**：桌面端（`ExpandDialog`）与移动端（`ExpandedInputSheet`）展开长文大输入框时，必须精准继承原输入框当前实时选区或最后记忆的用户主动落点，无可用落点（未聚焦且未产生过用户落点记录的草稿）统一落到文本末尾，严禁沿用原生 `<textarea autoFocus>` 导致光标恒落开头（0）破坏编辑连续性；移动端必须解耦真实用户交互与程序化聚焦，杜绝 `el.focus()` 将光标重置为 0 误记为用户意图，长文框 textarea 必须使用稳定 callback ref 在挂载同一提交阶段执行 clamp 与 `setSelectionRange`，并在长文框内改动时双向回写确保收起重开落点保真；桌面端 `ChipInput` 必须提供只读命令式方法 `caretTextOffset()`，在排除胶囊文本的纯文本坐标系（与父级 `value` 严格同构）下提取光标偏移，`ExpandDialog` 在挂载 layout 阶段精准应用。
+
+192. **总控台卡片状态徽章配色解耦与已完成统一收敛契约（强制）**：总控台（MissionControl / SessionCard）卡片状态徽章呈现必须严格解耦用户可见业务状态与底层引擎生命周期；已完成状态（`idle` 与 `closed`）徽章文字与圆点必须一律统归为绿色（`text-ok` + `bg-ok`），严禁因适配器关闭回收或恢复历史会话等底层 `closed` 状态导致同为「已完成」文案却呈现灰白异色；未读状态恒定由独立金色圆点（`bg-accent`）正交表达，任务计划完成率由 TODO 进度条（PlanBar）独立承载，三者语义正交互不连带。
+
+195. **桌面萌宠任务态势与总控台展示集同源及伴随气泡内容自适应度量契约（强制）**：桌面萌宠任务收集（`getActiveTasks`）必须复用 `@shared/boardSessions` 的 `selectBoardSessions` 与 `boardSessionLane`，严格排除赛马内部角色（`raceId`）、临时分支（`sidechat`）、已归档会话及切引擎被接管祖先（`chained`），冷启动（`starting`）无在途投递严禁误判为运行中；伴随气泡多任务抽屉展开高度严禁使用硬编码公式猜测，必须由前端基于真实卡片内容高度（`card.offsetHeight + 16`）向主进程动态上报窗口尺寸并在 `[80, 320]` 内自适应夹紧，卡片内边距必须保持上下左右对称呼吸感（左右与底部留白同构为 11px），收起时原子复位 80px 基础高度，杜绝任务卡贴紧卡片外框或被挤压变形。
+
+201. **「提交后迟滞布局」视口锚定与超长提问限高首帧定态契约（强制）**：消息列表的滚动锚定有**两个时刻**——提交期（显式前插补偿 `capturePrependAnchor` + `messages` layoutEffect）与**提交之后**（effect/异步/量测驱动的布局定稿）。二者都必须被防护，否则内容高度回缩会把 `scrollTop` 顶过新的 `maxScroll`，被浏览器**钳到内容末尾**（用户实拍：移动端点吸顶提问胶囊回跳后数秒，视口自己滑到本轮回答末尾）。
+   - **① 量测驱动的折叠/限高必须首帧即终态**：任何「先按全文排版、等 `useEffect` 量完再收口」的写法（超长提问限高是最典型的一处）都**禁止**——初值必须就是收敛态，量测改在 `useLayoutEffect`（paint 前）完成，且「未实测 → 实测」的状态切换必须**零高度变化**（超长提问的展开钮那一行必须算进限高预算：手机端 `USER_TEXT_CLAMP_PX 220 = 正文 194 + 按钮行 26`，桌面端 `255 = 229 + 26`，按钮行显式 `h-[22px]` 对齐常量；**前提 root 字号 16px**，仓库未覆写 Tailwind 默认；两端口径同构，桌面端同款写法同样必须改）。
+   - **② 离底兜底锚定**：移动端 `SessionPage` 必须持有「视口顶部附近若干渲染项 + 各自视口坐标」锚点（`VIEW_ANCHOR_MAX = 4` 个备选，滚动 rAF 节流采样，二分定位最上方可见项以把 rect 读取压到 O(log n)），并在 `ResizeObserver` 里于**离底且非触摸/非手势**时把视口钉回锚点（`holdViewAnchor`）。三条硬口径：
+     (a) **必须用视口坐标**（天然幂等：显式前插补偿已归位时 `delta≈0` 不会叠加）；**严禁**退回 `scrollHeight` 差估算 —— 那是位移量口径，会与显式补偿叠成双补偿；
+     (b) **锚点项消失退备选**（折叠/合并会把首选并进 `worked-*` 组、key 变化），全部消失才放弃；贴底跟随态不进这条分支（贴底是 RO 钉底分支的职责）；
+     (c) **运动中只修大位移**（`VIEW_ANCHOR_QUIET_MS = 160` 内有 scroll 事件视为视口在运动，`|delta| < 24px` 不修）：compositor 滚动可能先于 scroll 事件到达主线程，小 delta 里混着用户尚未上报的位移，写回去会抵消用户滚动并打断惯性；程序化写入后必须回写 `lastScrollTopRef` 基线，避免被 `onListScroll` 误判为「用户向历史方向滚动」而置粘性打断；切会话必须复位锚点与在途 rAF（`worked/tools` 组 key 由 turnId 派生，跨会话必然撞名）。
+     新增任何「提交后改列表高度」的渲染（图片回包、折叠动画、异步渲染卡片）都不得绕过这条兜底。
+
+219. **桌面端消除系统原生控件与原生对话框契约（强制）**：桌面渲染层严禁使用原生 `<select>` 与原生日期/时间控件（弹层由 Chromium/OS 自绘、不在渲染树里，`appearance:none` 只管收起态本体、`::part()` 伸不进弹层，可定制的 `appearance: base-select` 需 Chromium 135+ 而本仓库 Electron 33 = Chromium 130），下拉一律用 `src/renderer/src/components/Select.tsx`、时分用 `cron/TimePicker.tsx` 的 `TimePanel`（触发钮在容器顶部时传 `panelClassName` 改向下展开）；严禁 `window.confirm` / `alert` / `prompt`（系统自绘 + **同步阻塞渲染进程**），一律走 `store/confirmStore.ts` 的 `confirmAction` / `chooseAction` / `notifyAction`（配 App 根部 `ConfirmActionDialog`）——**「两条正当出路」场景必须用 `chooseAction` 三态**（如链接打开方式：内置 vs 系统浏览器，用 boolean 会把其中一条误标成「取消」），所有关闭途径（Esc / 遮罩 / 被新请求顶替）一律兑现取消且**旧请求必须被兑现**（否则调用方 `await` 永不 settle），焦点默认落取消键。例外：`<input type="file">` 与主进程 `dialog.showMessageBox`（无渲染树可用）。两条规则由 `scripts/ui-guard.mjs` 的 U2 / U3 硬零容忍门禁看守（含 `--selftest` 反例自检），挂 `npm run typecheck:web` 链路。
+
+220. **滚动位置记忆与「程序化回贴 vs 用户滚动」判据契约（强制）**：凡需跨重挂载恢复滚动位置的面（设置页分类分桶、归档列表、会话列表、首页 tab 等），位置必须**在 `onScroll` 里实时记账**，严禁在 effect 里读存 —— effect 执行时 DOM 可能已卸载或已换内容，读到的是垃圾值；重挂载恢复必须走**两段式**：layout effect 与 DOM 重挂**同拍**写目标（否则先闪一帧顶部），再以 `MutationObserver`（内容插入）+ `ResizeObserver`（容器尺寸）在待定窗口内持续重贴，直到目标被完整接受（`scrollTop >= target`）或用户主动滚动。**恢复期严禁自行钳制**（手写 `Math.min(target, scrollHeight - clientHeight)` 引入「高度不可测」这一额外依赖：jsdom 恒 0、真实浏览器布局前也可能为 0 → 把位置钳成 0），钳是浏览器的事。区分「我们的回贴」与「用户真滚了」必须**值对账**而非事件对账：记 `lastWrittenRef`（上次写入后的**实际**落点），`onScroll` 见等值即跳过记账；重贴前先校验 `scrollTop !== lastWrittenRef.current` → 判定用户动过、立即放弃待定。**只靠 onScroll 事件判定是错的**：scroll 事件是异步任务，可能晚于 observer 回调（MutationObserver 是微任务、ResizeObserver 在渲染步前），那样会把用户拽回旧位置，且随后的 scroll 事件读到的正是被拽回的值、恰等于 `lastWritten` 而被误当作程序化回贴 → 该次滚动连账都不记。深链跳转（带目的进入某页）必须作废该页旧记忆位置并从头看，且深链判断要提到 `useState` **初值**（等 effect 再改会先画出旧页再切走，可见地闪一下）。
+
+221. **流式贴底跟随的输入层打断与位置归属契约（强制）**：列表流自动贴底（对话区 / 侧分支 / 赛马泳道 / 子代理过程流 / 手机端共享阅读区）只允许有**一份实现**（`src/renderer/src/hooks/useStickToBottom.ts`），严禁各面手写第二份（历史上有 5 份副本，同一竞争在每份里独立复发）。跟随判定严禁只依赖 `onScroll` 的「距底 < 80px」读数 —— 滚轮/触控板滚动先在**合成器线程**生效、`scroll` 事件后到主线程，而 `ResizeObserver` 内容追高回调先到，二者叠加会「钉底抹掉用户位置 → 随后到达的 scroll 事件读到贴底 → 跟随被确认」，表现为流式期上滑无效。必须落三道闸：①**输入层立即打断**（`wheel`/触摸在滚动生效前置粘性打断，方向只看输入设备位移、绝不看会被钉底篡改的 `scrollTop`）；②**位置归属校验**（写底前比对 `lastWritten`，视口已不在我们上次留下的位置就一律不写 —— 纯位置事实、与事件时序无关）；③**复挂门禁**（打断后 `near=true` 不得单凭读数恢复，须明确向下回滚 + 真实到缘或点击回到底部）。**清粘性打断必须用 `near` 口径而非 `atEdge`（12px）**：滚轮一格约 100px，下滚停在 12~80px 是常态，用严格到缘口径会卡进「静默不跟随、按钮也不显示」且**不产生 scroll 事件故无法自愈**的死区；程序化跳转（刻度条 / 吸顶提问胶囊）前必须先打断，且外部 `interrupt()` 严禁置 `upwardGesture`（那是「手势进行中」语义、无手势来复位它）。`resetKey` 必须取数据层稳定 id（取渲染项 key 会在回合 fold 改名时突变并强制钉底），`items` 必须稳定引用（每次新数组会让 items effect 每渲染都跑）。
+
+227. **搜索结果分组折叠契约（强制）**：凡按会话聚合的搜索面（桌面 `GlobalSearchDialog` / 归档页 `ArchivedView` 搜索态 / 移动端 `SearchSheet` 与其 `archivedOnly` 归档模式）只有在**当前过滤模式下该会话确有正文命中行**时才允许折叠（`foldable = mode !== 'titles' && contentHits.length > 0`），折叠态必须保留「N 处匹配」角标；仅标题命中的分组一律不做折叠 —— 分组头部回归入口语义（点标题/回车 = 打开对话），归档页退化为静态角标，严禁出现「只有一条命中却要先展开再点」的空折叠。折叠态按 sessionId 组件内持有、只在**搜索词（trim 后）变化与面板关闭**时清空（过滤模式切换不清，非 foldable 组的残留 id 天然不生效），严禁落盘或跨会话共享；折叠只影响可见性，命中行直达（含标题匹配行）与归档行的打开/还原/删除/批量选择一律不得改变。桌面键盘序列必须同步剔除折叠组内子项（游标严禁落在不可见行），且「输入 → 回车」必须仍直达首条命中（默认落点取首个非分组项，用户主动移动后不得再抢游标）。
+
+234. **全工程弹窗关闭按钮 1:1 正圆与顶栏去硬线契约（强制）**：所有模态弹窗、全屏放大视窗与贴底抽屉（桌面 `ScheduledView`/`ArchivedView`/`FolderBrowserModal`/`WorkspaceDialog`/`SessionWorkspaceDialog`/`SubagentTranscriptModal`/`LaneZoom`/`ArtifactZoom`/`WorktreeMergePanel`/`FileTree` 删除确认/`SelectionViewerModal`/`DataDirMigrateDialog`/`HtmlPreviewZoom`/`WebExternalAnnotateDialog`/`WebPermissionDialog`/`WebPasswordSaveDialog`/`WebAcceptCompareDialog` 与移动端 `CronSheet`/`ServerSelectSheet`/`DatePickerSheet`/`TimePickerSheet` 等）右上角关闭/取消按钮必须严格遵循 1:1 正圆图标圆钮规范（`flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95` 并配齐 Tip / aria-label），严禁使用 `rounded-md / rounded-lg / rounded` 搭配内边距导致鼠标悬浮或触碰时呈现生硬突兀的方块背景；弹窗顶栏若与下方卡片或表单输入框紧邻，优先去硬线（移除 `border-b`，由自然留白 `pb-2 pt-4` 与内容区 `pt-2 pb-5` 承载），杜绝多重实线边框密集堆叠产生视觉割裂。
+
+237. **气泡文本折叠羽化平直矩形遮罩与禁内部圆角契约（强制）**：长文本折叠（如 `UserMessageBubble` 超过 220px 限高）底部的渐隐遮罩必须为平直直角矩形（`inset-x-0 bottom-0`，严禁挂载 `rounded-b-*` 圆角）；严禁在距离外框圆角仍有安全留白的内层文本容器遮罩上套用气泡外框圆角，杜绝因圆角在左右下边缘挖出透明空洞导致被截断文字顶端像素泄露形成刺眼黑角；主对话与子代理/赛马泳道（全量复用 `StreamItems` 管线）同构收口。
+
+239. **提问气泡内实体卡片边距对称与纯卡片等宽环带契约（强制）**：提问气泡内嵌套实体圆角卡片（调试数据卡 `WebDebugMagicCard` 与浏览器批注卡 `AnnotationSelectionCard`）时，末位卡片严禁硬编码 `mb-2` 导致下边缘多出 8px 视觉断层（气泡下边距虚增为 18px 破坏对称）；仅在卡片后确有正文或其他卡片时方可挂载 `mb-2` 留出呼吸间隔。气泡内容为纯实体卡片时，外层容器必须统一采用 `p-2.5`（10px）四向等宽环带，彻底消除普通文本气泡 `px-4 py-2.5` 导致的左右 16px vs 上下 10px 几何失衡，使卡片四周距气泡边缘绝对等距对称；`UserAttachments` 图片附件位于首项严禁挂载 `mt-1.5`，纯图片提问下边距归零保对称。
+
+240. **右侧快捷 Rail 展开按钮四向等距与分割线底边像素级齐平契约（强制）**：右侧快捷图标栏（Rail）外层容器定宽升阶为 `w-12`（$48\text{px}$）；顶部面板展开控制按钮（32px × 32px）必须置于独立 `h-12`（$48\text{px}$）槽位（`relative flex h-12 w-full shrink-0 items-center justify-center`），使其上、下、左、右四个方向的呼吸留白严格恒定为 $8\text{px}$（消除原 `py-2.5` 导致的 10/8/6/6 偏心失衡）；展开按钮下方的居中短分割线必须绝对定位锚定在底边缘（`absolute bottom-0 inset-x-0 mx-auto h-px w-5 bg-line`），占据垂直像素区间 $[47\text{px}, 48\text{px}]$，与左侧 RightDock Tab 栏 `h-12 border-b` 在同一像素行上 100% 绝对水平贯通对齐（0px 残差）；下方快捷功能列表由 `py-2` 开辟 $8\text{px}$ 呼吸间隙，实现全链路间隙韵律一致。
+
+245. **模型正文的围栏修复与噪声过滤必须共用 `@shared/mdFence` 真源并逐站点接线（强制）**：模型产出的 markdown 围栏结构会在两种形态上写坏，两者都**必须**在渲染前经 `repairStrayFence` 救正，且各自判据只能来自 `@shared/mdFence`，严禁在渲染层另写启发式：① **漏写开栏**（紧贴上文 + 尾部有正文结构）；② **文首围栏的 info 不是语言标识**（合法开栏 info 只能是语言名 `tsx`/`bash`/空，判据 `LANG_TAG_RE`）—— 后者曾因 `openIdx <= 0` 硬护栏被直接放行，实测 12 个反引号粘着小标题致其后 2183 字正文整篇解析成单个 code 节点（**该护栏是「文首没有上一行可比」的合理判据缺失，不是冗余检查，修的是判据不是护栏**）。同理 `isFenceOnlyText`（含 1–2 字符纯刻度残片 `TICK_RUN_LINE_RE`，**刻意不放宽成前缀匹配**）与 `isEngineBookkeepingText`（omp 自动压缩的 `<analysis>/<summary>` 摘要器信封，判据不要求 `</summary>` 闭合 —— 真事故正是截断形态）两个噪声判据必须在**每一处消费模型正文的站点**接线，漏接即「引擎内部记账/裸刻度被当助手正文渲染」或「赛马角色产物交接把记账当方案读」。新增任何渲染模型正文的入口（对话流、计划文档、子代理转录、赛马产物、文件预览、双端复制回答、`transcript()` 交接、实时摘要回退）时必须同步接入，并补一条**渲染层**回归锚点（走真实组件路径断言正文归位为标题/段落，而非仅测纯函数）。
+
+254. **内容型悬浮浮层可交互接管与视口自适应内部滚动契约（强制）**：全应用通用悬浮提示（`Tip.tsx`）默认保持只读 `pointer-events: none`，严禁干扰底层点击；当浮层承载长列表、目录结构等可交互或可滚动内容时（如工作区多目录悬浮面板 `WorkspaceFoldersTip`），必须显式开启 `interactive: true`：① 展开态接管指针（`pointerEvents: leaving ? 'none' : 'auto'`，离场动画期间放行防阻断操作）；② 指针离开触发元素移向浮层时挂载 180ms 穿越宽限（`PANEL_GRACE`），移入浮层（`panelHoveredRef`）撤销收起保持展开，离开浮层方执行真正收起；③ 浮层内部滚轮滚动（`tip.contains(e.target)`）严禁误判为页面滚动而收起或重锚，外部页面滚动保持重锚；④ 浮层必须经 `calcPosition` 主轴二次视口夹紧防止超高探出视口外，并经 `--tip-avail-h` CSS 变量下发可用空间，内部滚动区必须采用 `maxHeight: min(设计上限, calc(var(--tip-avail-h) - 留白))` 开启自适应静默滚动（`overflow-y-auto overscroll-contain scroll-quiet`），杜绝内容超限被视口截断且滚不到。
+
+256. **输入框上方行条（TopRails）内部次级说明与正文列垂直基准对齐契约（强制）**：TopRails 各类展开行条（如 `QueuePanel` 队列提示条、`ShadowGitRail` 判拒说明、`CronRail` 任务项）内部的次级说明、状态反馈或提示文本，左缘必须与所属列表项正文列（或标题首字）保持严格同列垂直贯通，严禁仅继承外层容器内边距（如裸 `px-3`）导致文字顶到行首图标列向左探出越界；如 `QueuePanel` 引导提示条必须挂载 `pl-[19px]`（行首手柄 $13\text{px}$ + 间距 $6\text{px} = 19\text{px}$）实现与上方正文列左起 $31\text{px}$ 绝对对齐。
+
+258. **桌面萌宠报错态高频抽搐消除与有界报警震颤及持续动效地板契约（强制）**：桌面萌宠（`resources/slotbot/pet.html`）处于报错（`mood-error` / `status-error`）状态时属于由会话异常挂起驱动的持续态，机身（`#body`）严禁挂载无休止的高频循环抖动动效（全页所有持续性 `infinite` 动效周期必须满足安全地板 $\ge 0.8\text{s}$）；报错震颤仅允许作为入态时的一次性有界报警（`error-alarm`，$\le 1.0\text{s}$ 阻尼衰减后播完即停，JS 摘类时限必须与 CSS 动画时长严格成对）；持续性的报错异常信号必须交由面屏 LED 红叉眼、轻烟雾（`#smoke-puff`）、头顶气泡红徽章与低幅慢摇（`pet-error-sway`，2.4s 窗内横向穿越 $\le 4$ 次）共同承担；报警规则必须声明在持续态规则之后依靠源序生效，`setMood()` 必须包含同值短路守卫防止持续信号反复重播震颤。
+
+259. **弹出菜单内边距与同心圆角匹配契约（强制）**：全应用下拉浮层与弹出菜单（如 `DotMenu` / `OpenInRail` 等）容器必须包含内边距（如 `p-1.5`），严禁横向 `px-0` 导致子项 hover 高亮底色通栏贴边削平外框圆角；内部所有菜单项、按钮与卡片必须严格遵循几何同心公式 $R_{\text{inner}} = R_{\text{outer}} - \text{padding}$（外框 `rounded-[18px]` 必配内层 `rounded-xl` 12px），保持平滑均匀的呼吸留白与完美同心圆角；内嵌外部程序打开等横向操作栏时，宽度上限适度放宽（`max-w-72` 288px+），防止项目名过早被截断；多目录外部打开以项目为主体单行呈现，右侧聚合高辨识度官方品牌彩色图标（VS Code 蓝领结、文件资源管理器黄蓝文件夹、Git Bash 四色菱形（Git for Windows 官方图标：红顶/蓝左/绿右/黄底 + 白色分支镂空；通用 Git 红色标并非 Git Bash 图标），彻底移除冻结的 Antigravity 打开入口与冗余 Active 标；外部打开的目标清单与品牌图标必须收敛到单一真源模块（`src/renderer/src/components/openTargetIcons.tsx` 的 `OPEN_TARGETS` / 图标组件 / `needsDetect`），rail 侧栏菜单与文件预览菜单共用同一份，**严禁两处各写一份**（入口集合与图标必然漂移）；第四项「终端」走主进程 `openIn('wt')`（`wt -d <dir>`，命令缺失回退经典 PowerShell），`explorer` 与 `wt` 属系统自带不做安装探测恒显。
+
+270. **文本截断与行高下伸部（Descender）安全契约（强制）**：任何包含文本截断（`truncate` / `overflow: hidden`）的元素或其内联子容器，行高严禁设置为 `leading-none`（`line-height: 1`）——西文字符的下伸部（descender：`g, j, p, q, y` 等）天然伸出基线下方，`leading-none` 将行盒高度极端压缩至等于 font-size，叠加 `truncate` 带来的 `overflow: hidden` 会建立贴底裁剪矩形（clip rect），将所有带下伸部的字母尾巴生硬切断（如 `glm-5.3` 的 `g`、`deepseek` 的 `p`）；中文字符无 descender，纯中文环境容易产生无害假象，到真实英文与模型名时必然暴雷；凡使用 `truncate` 处，行高必须保持安全行距（$\ge 1.2$，如 `leading-[1.2]` / `leading-tight` / 继承自然行高），垂直居中一律交由外层 flex `items-center` 负责，严禁用 `leading-none` 调整垂直居中；多行截断容器（如 `line-clamp-2`）在 12px 等紧凑小字号下，行距亦严禁使用 `leading-tight`（15px 盒高无法包容 17px 墨迹跨度），必须保证 `leading-normal`（18px）并辅以 `pb-0.5` 等底部安全缓冲，杜绝网格卡片等场景下下伸部被切平；全工程已通过 `scripts/ui-guard.mjs` 的 U4 规则（`typecheck:web` 挂钩）在静态 AST 层面硬性守卫，违规直接阻断编译。
+
+275. **contenteditable 大段文本落盘通道与保真契约（强制）**：往 contenteditable 落**多行**文本严禁用 `document.execCommand('insertText')` —— Chromium 对每个 `\n` 新建块级元素并重排，耗时随**行数**超线性（实测 1.0k 行 1.6s → 13.6k 行 317s，每翻倍约 ×4），且**不忠实**（行首空格被改写成 nbsp、末尾凭空多一个换行）。统一走 `insertHTML`：先按 `\r\n?` 归一 LF、逐行转义 `& < >`、按行拼 `<br>`（宿主须 `white-space: pre-wrap`），并满足三条硬约束 —— ① **空串必须短路**（`insertHTML('')` 会多插一个换行）；② 无 `\n` 的短文本仍走原生 `insertText`（行为与历史一致）；③ 命令返回 false 时兜底回退 `insertText`，宁可慢不丢内容。**换行哨兵不得走该通道**：逐次插入单个 `<br>` 在已有内容后不产生换行（会把两行粘连），故 `pasteHtmlFragment` 一类 walk 必须按「哨兵（留 `insertText`）vs 真实文本节点（走 `insertHTML`）」拆成两个函数 —— 真实文本节点可能携带**整段正文**（`escapeHtml` 不转义 `\n`），只改主粘贴入口会让「复制长回答→粘回」仍然卡死。jsdom 无 `execCommand`，真实行为必须用真实 Chromium 探针坐实，且**接线须单独锚点**（只测函数本体时改回 `insertText` 仍全绿）。
+
+277. **模型正文 Markdown 渲染唯一壳收敛与内容检验归一及 prose 兜底契约（强制）**：全应用模型正文渲染必须经过统一渲染壳（桌面 `MdRender` / 手机 `MdBody.MdShell`），严禁在业务站点编写裸 `<ReactMarkdown>` 或手写 `pre:` 覆写（由 `check-reuse` R4 规则在 AST 层面硬性守卫，仅允许带理由注释的数据白名单）；壳内按严格顺序执行：① `normalizeMarkdownForRender` 归一（`analyzeFences` 全扫描解耦未闭合前置，内容结构特征 `looksLikeProseBlock` 与开栏 info 非法或紧贴上文的错位签名双重合取，仅摘除围栏行本身，$\le 3$ 轮迭代自证 $\text{post} \subseteq \text{pre}$ 生效，真代码块 0 误改，保留未闭合保守处理）；② `MdFenceScope` 必须消费归一后文本；③ `pre` 固定挂载 `MdPre`；双端 `MdCodeBlock` 内建块级自检兜底，非豁免语言（非 markdown/diff/mermaid/html 等）若被判为正文则降级为细边框文本段落（`data-md-prose-fallback`，只改外观不改内容）；归一只作用于渲染输入，严禁污染复制原话、导出及赛马 transcript 交接。
+
+290. **工具调用命令卡三段式视觉隔离与独立标头及复制收口契约（强制）**：工具执行卡（`ShellCard`，桌面端与移动端同构）展开区必须建立明确的三段式（Header / Command / Output）信息架构与视觉层次：① 卡头、输入命令与输出结果之间必须通过 `border-t` 微细线物理隔离，严禁因同时存在命令而条件移除分割线导致命令代码与输出日志黏连；② Command 与 Output 必须分别配备独立的微标头（大写小字 `text-[10px]`）及专属快捷复制按钮（带 1.5s 成功态反馈）；非零退出码或执行失败必须在 Output 标头旁显式挂载 `Exit {code}` / `Failed` 红标标签；③ Command 源码必须包裹在轻量内嵌边框底衬（`bg-bg` + `border-line/50`）中，与控制台开放式纯文本流输出形成明确材质区分，杜绝代码与日志浑然一体。
+
+291. **桌面侧栏首列图标 15px 定宽居中插槽与垂直贯通对齐契约（强制）**：桌面侧栏所有行首图标（工作区组头、项目组头、会话行占位槽与折叠小箭头按钮）必须统一采用 `w-[15px] h-[18px]` 定宽居中插槽（`SidebarLeadSlot` 单一真源组件或 `LEAD_SLOT_CLS` 常量），严禁为了包裹天体星轨（PlanetOrbit）动效擅自将实体容器放大至 18px 造成 1.5px 几何向右外凸断层；图标轴心绝对锁定在 $X = 23.5\text{px}$ 垂线上（nav 8px + 卡片 8px + 7.5px 半宽），与会话树形导轨干线（`RAIL_BASE_X = 15`，中心线 15.5px）保持 0.0px 残差同轴贯通；文字首字锁定在 39.0px 纵轴；`SessionRow` 内部严禁声明局部影子常量导致样式分叉；无子分支的叶子分支行（`isBranch && !hasChildren`）按契约 157 严格省略占位槽保持紧贴导轨。
+
+292. **总控台双区工作台与三类在途任务行级物理分流契约（强制）**：桌面总控台（`MissionControl`）彻底废除均分三列静态看板，升级为双区工作台（左区 `flex-[68]` 活跃工作台 + 右区 `flex-[32]` 成果流水线）；左区活跃工作台必须对在途任务实施三层独立物理排布（待审批/待回答 `data-mc-inbox-grid`、被打断待恢复 `data-mc-interrupted-grid`、正在运行 `data-mc-running-grid`），每层均为独立的响应式子网格（`grid-cols-1 xl:grid-cols-2`），单卡恒定保持标准半宽（~500px，严禁横向拉皮），三层各自另起新行、绝不跨状态混排在同一行；赛马裁决完全收归顶部专属泳道（`RaceStrip`），废除下方看板重复卡片；赛马条带对被打断赛马提供单行就地恢复按钮（`[ ▶ 继续 ]`）与头部批量恢复按钮（`[ ▶ 继续未完成赛马 ({n}) ]`，Promise.all 并发唤醒且不弹窗打断视线）；会话批量续跑文案精准收敛为「继续执行未完成 ({n})」消除歧义；顶栏移除零频使用的局部搜索框，统一检索心智至全局 Spotlight。
+
+296. **双端输入框一键清空显隐与防失焦及触觉反馈契约（强制）**：全应用单行文本输入框（如 Worktree 合流提交标题）内嵌一键清空按钮（X）时，必须严格区分平台交互特征：① 桌面端仅在有内容且处于 Hover 悬停或 Focus 聚焦时浮现（无内容或无交互时保持纯净），点击必须挂载 `onMouseDown={(e) => e.preventDefault()}` 阻止输入框失焦，清空内容后主动聚焦输入框（`focus()`）且配备 `<Tip>` 提示；② 移动端触屏无真实 hover 且避免 Sticky Hover 粘滞，严格遵循 While-Editing 规范 —— 仅在有内容且处于 Focus 聚焦态时浮现，未聚焦浏览态绝对隐藏（不遮挡长文本），清空按钮必须挂载 `onPointerDown={(e) => e.preventDefault()}` 阻止输入框默认失焦导致软键盘收起或点击事件被吞噬，外层包裹 $\ge 28\text{px}$ 舒适触控热区并触发 `haptics.impact('light')` 轻触感，清空后保持焦点；③ 输入框右侧必须按按钮尺寸预留足够内边距（如 `pr-7` 或 `pr-8`）防止长文本挤压重叠。
+
+297. **投递期「未送达」如实回报与乐观气泡收敛契约（强制）**：引擎投递在 `await runtime`（冷启）之后才落库，投递期被中止时消息**可能从未入库** —— 任何「收下请求但静默成功」的投递路径（`prompt` / `setGoal` / `steer`）一律禁止：中止分支必须回滚已落库条目、广播收敛事件（`session.dispatchAborted`）并让调用方拿到 `delivered: false`，程序化来源（cron / 赛马）据此**绝不假报成功**（假成功会让阶段链悬挂、计时窗不关）；渲染层乐观气泡（`turnId === -1`）的唯一收敛信号是主进程事件，**严禁**只靠 `mergeHydratedMessages` 重水合（它刻意保留 `-1` 本地消息，对本类幽灵恒为 no-op）。配套：可点元素判据必须抽成纯函数同源（`canUndoMessage`，`turnId < 0` 即「库中必无」→ 不可点），乐观写入必须打可判定标记而非依赖 id 形态猜测。
+
+312. **自动任务运行详情「取消剩余」三阶段演进式状态机契约（强制）**：自动任务运行详情（桌面端 `RunDetailModal` 与移动端 `RunDetailSheet`）针对温和取消（Gentle Cancel，不杀在途回合只停后续派发）场景，右侧操作控件必须实现三阶段状态机与无跳跃排版：① **可操作态（`run.status === 'running' && pendingCount > 0`）**：展示可点击线框胶囊 `[ 取消剩余 ]`（点击在途呈现 11px `BrandSpinner` 并禁用防重）；② **已生效只读态（`run.status === 'running' && pendingCount === 0 && canceledCount > 0`）**：原地无缝切换为不可点击中性弱墨徽标 `已取消剩余`（保持同宽同高无边框底衬，严禁仍显示可点按钮误导用户，亦严禁突兀消失造成视口坍塌；向用户如实提供取消成功的正反馈并解释下方条目的已取消状态）；③ **终态与边界隐退**：运行终态（`run.status !== 'running'`）取消相关控件全部隐退不占位（如有失败项由底部通栏按钮 `[ 重试失败项 (N) ]` 接管）；初始全并发且无排队项（`pending === 0 && canceled === 0`）直接不渲染任何取消控件，杜绝误导用户可强杀在途会话。
+
+313. **错误卡恢复入口双态分流契约（强制）**：会话错误恢复入口严禁把「回合失败（提问未得到应答）」与「引擎运行时失败（启动/握手超时等，提问早已结案）」混为一个出口 —— 旧实现无条件 `retryLast` 重发最后一条 `user` 消息，会在引擎握手超时后把用户上一条已获回答的提问原样再发一遍（重复提问事故）。判据必须走尾扫纯函数（`SessionCard.tsx` 的 `hasUnansweredUserTurn`：最后一条 `user` 之前存在 `turn_end`（含 error 收尾）即已应答）：未应答 → 渲染「重试」（重发该提问）；已应答/纯启动失败 → 渲染「重连引擎」（`sessionWarmUp` → 主进程 `warmUp` → `ensureRuntime` 重新 spawn+握手，**绝不往对话流发任何消息**）；错误消息尚未入库的竞态天然倾向「重连」侧（安全）。
+
+314. **总控台无条带幽灵占位消除与看板泳道水平贯通契约（强制）**：桌面总控台（`MissionControl.tsx`）顶部全局条带（包含赛马泳道 `RaceStrip`、中断任务恢复卡 `InterruptedCronCard` 与临近定时任务 `CronStrip`）外层容器必须收敛至 `GlobalStrips` 单一容器：仅当至少存在一项真实条带内容时方可渲染外层容器（`flex shrink-0 flex-col gap-2 px-6 pb-2.5`）；无活跃赛马且无中断/临近定时任务时彻底返回 `null`，严禁在 DOM 中生成带有 `pb-3`（12px）的空节点产生幽灵占位导致看板区域意外下沉与空旷；无全局条带时三列看板卡片外框顶边缘自然承接 Header 底边（$Y = 88\text{px}$），与左侧侧栏「+ 新会话」按钮底边（$Y = 87\text{px}$）自然平齐（仅 1px 误差），卡片内部泳道标题“⚡ 执行中”文字中线（$Y \approx 110\text{px}$）与左侧 SESSIONS 行标题文字及搜索/筛选图标中线（$Y \approx 108\text{px}$）达成全屏水平基准线绝对贯通对齐。
+
+316. **搜索面板开关单一写入者与「取反入口」防重开契约（强制）**：`chatStore.sidebarSearchOpen` 只能经唯一写入者 `setSearchPanelOpen(open, cause)` 变更（同值幂等 return，`cause` 仅作日志归因、不参与业务判断），严禁任何 UI 入口直接 `setState`；`cause` 每次真实翻转记一条 `scope=ui.search` 归因日志。取反语义的快捷键与按钮（如全局 `Ctrl+F`、侧栏搜索按钮）必须在处理器入口丢弃 `e.repeat` 自动重复事件，否则长按会以 OS 重复率逐次翻转、松手落点取决于重复次数奇偶（用户观感即「刚关掉又自己弹出来」）。`DialogFrame` 归还焦点前必须校验目标 `isConnected`（导航类关闭会卸掉整棵子树，对死节点 `focus()` 是静默 no-op）；离场期间 `ColumnOverlay` portal 宿主被摘除时严禁改挂 `fixed` 重挂 —— 子树重建会让离场动画从 0% 重播，须按「本次开启周期内宿主是否出现过」直接收摊（该记录在 `open` false→true 边沿重新起算，关闭后刻意不重置）。
+
+329. **三端检索回车提交制与主进程异步检索让位双闸缓存契约（强制）**：全应用所有跨会话搜索视窗（桌面 `GlobalSearchDialog`、归档对话 `ArchivedView` 与移动端 `SearchSheet`）必须严格遵守「打字零请求，回车提交制」规范，彻底消灭输入防抖（debounce）在长历史库中引发的高频并发全库扫描风暴；输入框视觉值 `query` 与唯一驱动下游检索的 `committedQuery` 严格解耦，判定真源统一收拢至 `@shared/searchIntent`（`searchEnterIntent` / `isStaleSearch`）；未提交新词时结果区必须渲染微暗脏态（`opacity-55`）并挂载 `searchPressEnter` 提示，输入清空必须原子复位已提交词并清空结果（不需回车）；高亮与命中截取（`searchHighlight.query`）恒定以已提交词为准，严禁受未提交打字干扰；主进程检索（`SessionManager.search`）必须为 `async`，每扫描 `SEARCH_YIELD_EVERY = 8` 个会话必须 `await setImmediate` 让出事件循环，杜绝冻结主进程导致窗口拖拽脱节与动画卡死；索引缓存必须采用双闸（会话数上限 512 + 字节硬闸 64MB），淘汰采用 JavaScript Map 插入序 O(1) LRU 淘汰，严禁使用全量数组 `.sort()` 产生 O(n² log n) 抖动开销，运行期字节总数 `_searchIndexBytesTotal` 必须增量实时对账。
+
+330. **极小控件翻转动效纯 2D 正射投影与图层退阶闪烁根除契约（强制）**：全应用 $\le 48\text{px}$ 的极小交互控件（如发送/中止按钮、图标切换等）翻转动效，严禁在 `@keyframes` 中直接声明 `perspective(...)` 与 `rotateY(...)` 等 3D 变换函数，防止 Blink/Chromium 建立 3D GPU 合成层并在动画结束或 class 移除瞬间发生图层退阶（Layer De-promotion）导致抗锯齿与清晰度猛烈跳变闪烁（实测边缘产生 540 字节光栅化剧变）；一律采用纯 2D 正射投影变换（`scaleX(0.2) scale(0.85)` 到 `scaleX(1) scale(1)`）进行拟真翻转，终态与 `transform: none` 逐像素 100% 相同（零差异），并必须显式声明 `both` 填充模式锁定首尾时序消除 1 帧时钟断崖；手势翻面必须复用同一 DOM 节点，严禁在手势进行中卸载节点破坏触摸目标链。
+
+331. **报错卡分层诊断与原文出口脱敏契约（强制）**：`error` 事件的 `source`（`client`/`engine`/`provider`）/ `code` / `status` / `raw` 四字段必须在 `messageFold` 的 `error` 分支**原样透传**（全空则不产出 `detail`），严禁在折叠处只取 `message` 丢弃诊断信息；形状归一、脱敏与展示判据的**单一真源**是 `@shared/errorDetail`（`errorCardView(detail)` 供双端共用），严禁任一端再写一遍判据。`raw` 会落盘并经 RPC 下发手机端，故脱敏**必须在适配层出口完成**（不得依赖投影层）：Bearer / 键值 / JSON 字段 / 裸 JWT / 已知凭据前缀打码，任何 `scheme://` URL 剥 userinfo/query/fragment 且 **path 内凭据**另行打码，`ERROR_RAW_HARD_MAX` 硬上限；**结构化 `raw` 分支同样过脱敏与上限**（纵深防御不得只靠上游自律）；日志与 `compatAudit` 通道永不携带 `raw`。**红线：脱敏与截断的顺序不可颠倒**（先截断会把敏感值切成两半逃过正则），且 URL 匹配正则的 scheme 段必须有长度上界（`{0,31}`）—— 无上界触发 O(n²) 回溯，而脱敏跑在截断之前、调用点在主进程同步 SSE 路径，一个长错误体即可冻结整个 Electron 主进程。
+
+341. **`-webkit-app-region` 继承化后的拖拽区可点性契约（强制）**：Chromium 152（Electron 44）起 `window-drag` / `-webkit-app-region` 是**可继承**属性，`.drag` 子树内**一切**元素默认继承 `drag`，故 `.drag` 内的交互控件豁免名单就是**可点性的唯一闸门**（漏一类即「看着能点、点了变拖窗口」）：名单必须覆盖全部原生可交互元素（`button` / `input` / `select` / `textarea` / `a[href]` / `label` / `[contenteditable]` / `[role='button']` / `[tabindex]`），新增非 `button` 控件进标题条前先确认其在名单内。`.drag` 子树内**内联渲染**（非 `createPortal` 到 body）的定位浮层必须逐个显式声明 `no-drag` —— 契约 228 的 `body > :not(#root)` 对它们**完全无效**（既不在 body 直属、又会被继承）；`position: absolute` 与 `fixed` **同类**（实测 `.drag` 内 `absolute; inset:0` 同样产出整窗命中区），只查 `fixed` 会漏。**显式**写在 `.drag` 子树**外**的全屏层（如启动蒙层）不属继承范畴但同样产出整窗命中区，须按生命周期分支配 `drag`/`no-drag`。此类守卫**严禁写成文本扫描式假守卫**：按正则抽取待检清单必须先断言清单非空（`for (const x of []) { expect(...) }` 恒真、零断言空转），断言必须绑定**具体分支/具体元素**（`expect(src).toMatch(/no-drag/)` 在把三元两支对调的真回归下照样通过）；判据可失败性按契约 203 用变异测试自证。

@@ -76,7 +76,8 @@ export function parseEngineSwitchDivider(msg: { text: string; detail?: string })
    - 鼠标悬停通过 `<Tip>` 浮出多行格式化的完整交接说明（`whitespace-pre-line text-xs max-w-sm`），无需点击即可快速知情。
 2. **移动端（`mobile/src/components/MessageBubble.tsx`）**：
    - **修复右侧溢出**：容器采用 `gap-2.5`、两端线条声明 `flex-1 min-w-[8px] bg-line`、文字容器声明 `min-w-0 max-w-[calc(100%-24px)]` 搭配 `truncate`，彻底根除横向撑破视口；
-   - **ⓘ 弹层闭环**：点击 ⓘ 图标通过轻量 `ConfirmDialog` 居中弹出（标题展示“交接详情”，正文展示完整交接取舍，单颗“关闭”胶囊按钮），完整支持遮罩点击与系统物理返回键（`useBackIntercept`）拦截。
+   - **ⓘ 弹层闭环**：点击 ⓘ 图标通过轻量 `ConfirmDialog` 居中弹出（标题展示“交接详情”，正文展示完整交接取舍，单颗“关闭”胶囊按钮），完整支持遮罩点击与系统物理返回键（`useBackIntercept`）拦截；
+   - **弹层 Portal 顶层提升（契约 55，2026-10-05 追加）**：分割线内嵌于会话消息滚动容器 `.session-scroll`，该容器向上滚动时挂 `mask-image` 顶部 36px 羽化（契约 106），按 CSS 规范会成为 `position: fixed` 子元素的**包含块**——就地渲染的 `fixed inset-0` 遮罩被锁死在消息列表范围内，并被同一段羽化渐变渐隐成透明（露出白底 → 顶部白晕），`Header` / 吸顶 `QuestionPin` / 底部 `Composer` 因是滚动容器兄弟节点而完全未压暗。修法：`ConfirmDialog` 新增 `portal?: boolean`（默认 `false`，存量调用零回归；为 `true` 走 `createPortal(node, document.body)`），本弹层显式传 `portal`，遮罩铺满整机视口、弹窗在视口正中央居中。
 3. **双端多语言对齐**：
    新增 `engineSwitchDetail` 词条，严格对齐桌面 `onboarding.ts` 与移动端 `zh.ts` / `en.ts` / `types.ts` 四处（契约 206）。
 

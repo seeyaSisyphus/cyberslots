@@ -54,6 +54,7 @@
    - 彻底废除 `window.confirm`，使用 `useEnterLeave(open, 160)` 驱动进退场动效（`pop-in` / `pop-out` + `overlay-in` / `overlay-out`）；
    - 卡片外壳严格对齐几何同心契约：饱满大超椭圆 `rounded-[22px]`、实体主题底色 `var(--bg)`、半透明微细线边框 `color-mix(in srgb, var(--line) 65%, transparent)` 与 `shadow-2xl`；
    - 外部遮罩挂载 `bg-black/45 backdrop-blur-sm` 高质感毛玻璃（可选 `backdropBlur={false}` 关闭模糊、仅保留半透明遮罩，用于纯只读查看场景如 Goal 明细弹窗，2026-10-05 追加），内层卡片挂载 `e.stopPropagation()` 阻止事件穿透；
+   - **`portal` 顶层挂载通道（契约 55，2026-10-05 追加）**：新增可选 prop `portal?: boolean`（默认 `false`，存量内联调用点与单测零回归）；为 `true` 时走 `createPortal(node, document.body)`，供**内嵌于滚动列表/卡片**的调用点逃逸父级 `mask-image` / `transform` / `overflow` 包含块——就地渲染的 `fixed inset-0` 遮罩会被带 `mask-image` 的滚动容器（如 `.session-scroll` 顶部羽化）锁死并渐隐成透明，且兄弟节点（Header / 输入框）不受遮罩覆盖。`EngineSwitchDivider` 交接明细弹窗与 `GoalStatusPill` 明细/删除弹窗均显式传 `portal`；`Sheet` / `Lightbox` 同口径；
 2. **操作分级与防误触触感**：
    - 取消按钮：采用浅底中性胶囊 `rounded-full bg-bg-panel text-ink`，轻触伴随轻量触感；
    - 确认按钮：常规操作采用品牌金底 `var(--accent)`，危险破坏性操作（`danger={true}`）采用实色红底 `var(--err)`，确认触发 `haptics.impact('heavy')` 强触感；

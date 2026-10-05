@@ -334,3 +334,18 @@ SGVsbG8gd29ybGQ…
   - 单元测试 `src/renderer/src/components/WebDebugDrawer.test.tsx` 新增提示词弹窗 `p-2`、`max-h-full`、`shrink-0` 及内容弹性内滚保护用例，12 项测试全部通过；
   - `npm run typecheck`（Node + Web 双配置）与 hooks-guard / check-reuse 守卫零错误通过。
 [→ 返回总览](../index.md)
+
+## 本地文件导航闸门迁移 `will-navigate` 新事件形态（2026-10-02 · Electron 44 升级）
+
+**背景与判据（纯代码 bug 的**预防性**收口，非功能设计遗漏）**：Electron 35 起 `will-navigate` 改推 `Event<WebContentsWillNavigateEventParams>`（`details.url`），旧的位置参数 `(event, url, isInPlace, isMainFrame)` 已标 `@deprecated`。这与同批的 `console-message` 是**同一类**变更 —— 而本轮 Electron 33 → 44 升级只迁移了 `console-message`，漏掉了 `will-navigate`。
+
+**为什么必须提前收敛（而非等它坏）**：旧参数当下仍被填充，故不会抛错、也不会告警刷屏；但一旦上游移除位置参数，`url` 会变 `undefined`，`blockFileNavigation` 将**静默失效** —— 不再拦 `file:` 导航，且**不报任何错**。本地文件闸门是四路拦截中的一路（`loadTabUrl` / `will-navigate` / `setWindowOpenHandler` / SSO 客窗），静默失效意味着页面内 `<a href="file://…">` 与 `window.location` 可绕过闸门。
+
+**落地实现（`src/main/webbrowser/WebBrowserService.ts`，两处）**：
+
+- 内置 tab：`wc.on('will-navigate', (details) => { if (this.blockFileNavigation(g, details.url, tab)) details.preventDefault(); })`
+- SSO 客窗：`gwc.on('will-navigate', (details) => { if (this.blockFileNavigation(g, details.url)) details.preventDefault(); })`
+
+两处均加了注释说明「与 `console-message` 同批迁移」及静默失效的机理，防止后续被误改回旧形态。
+
+**验证**：隔离 Electron 44.5.1 探针实测新形态可用 —— `details.url` 有值（`file:///…/b.html`）、`typeof details.preventDefault === 'function'`，且 `preventDefault()` 确实拦住了导航（`finalUrl` 仍停在 `a.html`，`blocked: true`）。

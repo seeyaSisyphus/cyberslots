@@ -471,4 +471,45 @@ function MarkdownBody({ text }: { text: string }): JSX.Element {
 
 > **后续演进（以最新代码为准）**：本项落地于 2026-09-28；此后渲染层渲染壳收敛（`cae0f437` 唯一渲染壳）与 `canUndoMessage` 判据抽取（`22bd3d0d`）先后更新了同一批文件 —— 本节 readOnly 语义与「判据单一真源」描述均按**最新代码**书写；窗口 / 置顶 / 气泡形态未变。
 
+## 14. 大窗跨折叠存活 · header 执行态徽标 · 折叠行分隔线与同列对齐收口（2026-10-03，契约 343）
+
+用户就「子代理执行过程」大窗（⤢ 放大查看执行过程）连提三问，逐条定位后发现是**同一类问题的三个切面**：大窗的**生命周期**与**视觉语言**都只按「卡片还在」这一前提规划过。
+
+### 14.1 根因剖析
+
+1. **大窗宿主长在折叠子树里（功能设计遗漏）** —— 用户报障「我查看时还在执行，subagent 完成后自动把我弹窗关了」。关窗的**不是关闭按钮**：大窗原先挂在卡片内部（`WorkflowCard` / `TaskCard` 各自 `useState`），而卡片是**回合折叠的子树** —— 子代理一进终态，`foldFinishedTurns` 就把整条 `tool_call` 折成 `Worked for` 一行，卡片连同大窗一起被卸载。设计时只规划了「卡片活着时怎么开窗」，漏了「卡片被折掉之后窗该归谁」。
+2. **大窗 header 无执行态（功能设计遗漏）** —— 卡头 / agent 行有三态微标（契约 212），但大窗只有标题与关闭钮；用户在全屏阅读时无法判断这个子代理还在跑、已完、还是被取消（转录为空或很短的早期阶段，正文本身给不出信号）。
+3. **折叠行缺分隔线且与正文不同列（设计不一致收口）** —— 主对话的 `WorkedFor` 行下方有分隔线，子代理转录的 `Worked for` 行没有；且主对话正文与折叠行同为 0 基，而转录里正文挂了 `pl-[22px]`（契约 305 的呼吸带）、折叠行没有，两者相差恰好 22px。
+
+### 14.2 解决方案
+
+**① 大窗宿主上提到消息流层（`src/renderer/src/store/execTranscriptStore.ts` 新建 · `src/renderer/src/components/ExecTranscriptModalHost.tsx` 新建 · `MessageList.tsx` 接线）**
+
+- 单槽 zustand store（同 `confirmStore` / `webSendGateStore` 范式）：`ExecTranscriptTarget { sessionId, msgId, kind: 'workflow' | 'task', agentId?, label }`，命令式入口 `openExecTranscript(target)`；同时只看一个子代理，新目标顶替旧目标，不排队；
+- 宿主由 `MessageList` 渲染 —— **`MessageList` 正是折叠的决策者**，宿主天然位于折叠之上，卡片被折掉不影响它；卡片只负责「点一下 → 置目标」；
+- 宿主按 `(sessionId, msgId)` 从 `messages` 里**回查原始消息**拿实时快照：折叠只发生在**渲染投影**（`foldFinishedTurns` 的输出）里，底层 `messages` 数组里那条卡始终在，故既不依赖卡片存活、也不丢进度；
+- **两个入口共用同一槽位**：`kind='workflow'`（Workflow 卡某行子代理的 ⤢，按 `agentId` 经 IPC 读盘、**运行中**每 3s 轮询）与 `kind='task'`（TaskCard 卡头 ⤢，转录随消息帧到达，直接取 `content.progress.transcript`）。TaskCard 入口此前有**完全相同的自动关窗缺陷**，一并根治；
+- **关窗只走两条路**：①用户点 ✕ / Esc / 遮罩；②宿主真卸载（切会话）。**终态绝不关窗** —— 终态只把转录折成 `Worked for` 一行（`closed`），内容仍在，一点就开；另加 `gone` 守卫（`messages.length > 0 && !msg`，即承载卡被回退 / 删除）关窗；`lastShown` ref 保住离场动画期间的内容；
+- 轮询停表判据要读「最新」状态但**不把 agent 放进 effect deps**（每个 workflow 帧都是新对象，会把在飞的请求整片打断重起），渲染期同步进 `stateRef` / `liveRef`；**拉取异常不续排**（永久性失败会让轮询每 3s 必败空转），正常返回（含 `missing` / `unavailable` 标记）照旧按 live 续排。
+
+**② header 执行态徽标（`SubagentTranscript.tsx` 新增 `AgentStateBadge` · `SubagentTranscriptModal` 新增 `status?: WorkflowAgentState`）**
+
+- 复用卡面既有五态词汇与既有 i18n 键（`workflowAgentRunning` / `workflowAgentQueued` / `workflowAgentDone` / `workflowAgentFailed` / `workflowAgentCancelled`），**不新造第二套状态名**；运行 / 排队为脉冲徽标，终态为着色图标；
+- TaskCard 没有逐成员快照，新增 `cardState(status)` 把卡级 `ToolCallStatus` 映射进同一套词汇（`in_progress`→`running`、`pending` / `proposed`→`queued`、`completed`→`done`、`failed`→`failed`、`canceled`→`cancelled`），使两个入口的徽标读起来是同一件事；
+- workflow 卡以**该子代理自己的**状态为准（卡还开着但这条已跑完 → 该折就折），快照里找不到才退回卡级状态。
+
+**③ 折叠行分隔线与同列对齐（`SubagentTranscript.tsx` 的 `WorkedRow`）**
+
+- 折叠行按钮挂 `pl-[22px]`，与正文首字同列；**缩进只挂按钮、不挂外层容器**（展开区里是各自 0 起的折叠过程块，跟着缩进会与顶层过程行错开一整格）；
+- 行下方补**通宽**分隔线（`mt-2 border-t border-line`，作为按钮的**兄弟节点**、不带缩进），与主对话 `WorkedFor` 同款；
+- 对齐方向**恒为「行右移就正文」**：那 22px 是与工具行文本列贯通的呼吸带，动它会把整片已对齐的过程流带偏（用户 2026-09-28 截图裁决，见契约 305）。用户本次就此明确选定「整行右移 22px」而非「去掉正文 22px」。
+
+### 14.3 验证
+
+1. **新增锚点 17 条**：`WorkflowCard.execModal.test.tsx` 12 条（挂载**整个 `MessageList`** 跑生命周期：终态折叠**不**关窗（WorkflowCard 与 TaskCard 两个入口各一条）· 五态徽标各一条 · ✕ 关窗 · 徽标在 header）；`SubagentTranscript.workedRow.test.tsx` 5 条（分隔线是折叠按钮的**兄弟**且通宽（`mt-2` / `border-line` / 无 `pl-[22px]`）· 按钮有 `pl-[22px]` · 外层容器没有 · 正文与折叠行共用 22px 列 · 进行中不出 `Worked`）；
+2. **可失败性自检**：把宿主从 `MessageList` 摘掉 → 恰好 3 条生命周期用例转红，其余保持绿；
+3. **全量回归**：`npm run typecheck`（Node + Web + Mobile，含 hooks-guard / check-reuse / ui-guard）零错误；`npx vitest run src/renderer src/shared` **261 文件 / 2563 用例通过**；
+4. **待用户实测**（本项无真机验证）：①子代理**运行中**点 ⤢ 打开大窗并保持打开直到该子代理跑完 → 期望大窗**不关**、header 徽标由「运行中」翻为「完成」；②TaskCard 卡头 ⤢ 同款；③展开转录的 `Worked for` 行 → 期望行下方有**通宽**分隔线、时钟图标与正文首字**左缘对齐**；④点 ✕ / Esc / 遮罩仍能正常关窗；
+5. **移动端不动**：移动端 `WorkedForRow` 与转录正文同为 0 基且本就有分隔线、内部自洽 —— 本次未改移动端；桌面 22px 与移动 0 的跨端像素一致性属**待决问题**（不在本次范围）。
+
 > [← 返回功能索引](../index.md)

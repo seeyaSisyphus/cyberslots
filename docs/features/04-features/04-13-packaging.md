@@ -54,6 +54,26 @@
 - **打包后恢复 exe 旁权威指针（`restoreDataPathPointer`，2026-09-29）**：electron-builder 每次打包都会 `emptyDir(appOutDir)` 清空 `win-unpacked`，连用户/程序写在 exe 旁的 `data-path.json` 一并抹掉；此后启动只能穿透读默认目录里的兜底指引，而兜底一旦被隔离运行指向临时目录，「重建后数据目录跑到别处」就会复现。故 `scripts/dist.mjs` 在 electron-builder 之后、产物校验之前从 `%APPDATA%\CyberSlots\data-path.json` 把权威指针补回 `dist/win-unpacked/`（产物 zip/安装包已在上一阶段生成，不会带上本机专属指针）；来源指向临时目录判为污染跳过，失败仅告警不阻断打包。
 - **隔离运行让位开关（`CS_USER_DATA_DIR` / `--user-data-dir`）**：主进程 `resolveUserDataDir` 认这两个开关为「本次运行别碰真实数据目录」，优先级最高且**跳过全局兜底锚点同步**；细节见 [4.10 设置](04-10-settings.md) 数据目录节。
 
+## 打包产物完整性的两道闸口（2026-10-02 · 契约 340）
+
+**背景与根因（功能设计遗漏）**：`electron-builder` 打包 `--dir` 时先 `emptyDir(appOutDir)` **删空** `dist/win-unpacked`，再 `copyDir` 拷 Electron 运行时。若此刻目录里还有被占用的文件（最典型：**应用自身正从该目录运行**，或它拉起的引擎 / MCP 子进程仍持有 `CyberSlots.exe`），`copyDir` 会在第一个 `unlink` 上抛 `EBUSY: resource busy or locked` 而中止 —— 结果是**被掏空但没重建**的目录：exe 与 DLL 因被占用而幸存，`resources.pak` / `locales/*.pak` / `resources/app.asar.unpacked/` 等全没了。更隐蔽的是进程**照常运行**（已打开句柄在 Windows 上依然有效），掩盖了产物已废的事实。
+
+**当时的两处防线缺口**：
+
+1. **闸口位置错了**：唯一的事后闸口 `verifyArtifact()` 排在 `electron-builder` **之后**，中途抛出就整段跳过，残骸因此无人拦截。
+2. **判据漏了致命项**：`REQUIRED_RUNTIME_FILES` 只列运行时文件，**没有 `resources/app.asar.unpacked/`**。而 `out/main/index.js` 顶层 `import * as pty from "@lydell/node-pty"` 是**急切**导入，asar 头里该条目被标为 unpacked，解析走实体路径 —— 目录缺失时 Electron 抛 `ENOENT ... app.asar.unpacked/node_modules/@lydell/node-pty/package.json`，主进程在 `app ready` **之前**就死，只弹一个「A JavaScript error occurred in the main process」模态框（无窗口、无托盘、无中继）。缺 pak 只是降级噪声，**缺 unpacked 才是致命**。
+
+**落地实现（`scripts/dist.mjs`）**：
+
+- **前置闸口 `assertOutputDirFree()`**：在破坏性步骤（`electron-builder`）**之前**探测目标目录占用，占用即阻断并列出被占文件与修复指引（提示先完全退出本程序，或改用 `--config.directories.output=<其他目录>` 打包）。探测手段用 `renameSync`（同目录改名再改回）而**不是** `open` —— Windows 上被内存映射的文件 `open('r')` / `open('r+')` 都会**成功**，只有改名/删除才报 `EBUSY`，与 electron-builder 的 `unlink` 失败口径一致（实测：`icudtl.dat` 被占用时 `open` 均 OK、`rename` EBUSY）。
+- **事后闸口判据补全**：新增 `REQUIRED_UNPACKED_ENTRIES`（`@lydell/node-pty` 的 `package.json` 与 `node-pty-win32-x64/conpty.node`），并入 `verifyArtifact()` 的 `missing` 列表，缺则阻断并提示「多半是上一次打包被中断留下的半拷贝目录」。
+- **`scripts/ensure-electron.mjs` 加严 `isReady()`**：原判据只验「`dist/version` 匹配 + `path.txt` 匹配 + 可执行文件存在」，半截解压（exe 在、paks 缺）会被判「已就绪」并喂给 electron-builder 打进产物。现加验 `REQUIRED_RUNTIME_RESOURCES`（`resources.pak` / `chrome_100_percent.pak` / `snapshot_blob.bin` / `icudtl.dat`），并对 `dist/version` 与 `path.txt` 读值 `.trim()`（防镜像/编辑器引入尾随换行导致幂等性失效、每次白下约 115MB）。
+- **刻意不纳入判据**：`version` 与 `LICENSES.chromium.html` —— builder 的 `cleanupAfterUnpack` 会**有意**删除或改名它们，任何 `--dir` 产物都没有，不是缺失。
+
+**验证**：抽仓库内**真实现**（非另抄副本）在隔离目录跑 A/B —— 占用态阻断并列出 `icudtl.dat (EBUSY)` / `v8_context_snapshot.bin (EBUSY)` / `resources/app.asar (EBUSY)`，空闲态放行；`verifyArtifact` 对「缺 `app.asar.unpacked`」的复刻目录阻断、对完整目录放行；`node scripts/ensure-electron.mjs` 在完好运行时下秒退且零网络（exit 0）。另用隔离副本实测坐实致命性：精确复刻被掏空目录启动 → 必弹 `Error: ENOENT ... node-pty/package.json`；补回 `app.asar.unpacked` → 正常启动。
+
+> ⚠ 该修复只保证「下次不会再这样坏」，**不能修复已经损坏的产物** —— 残骸需重新打包。
+
 ## Vite 构建工具链演进路线与升级补丁
 
 有关 Vite 5 EOL 评估、Vite 7 升级全链路验证、Vitest 4 仿真时钟守卫与 A/B 性能基准，详见专篇 [4.318 Vite 工具链演进评估与升级路线](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md)。

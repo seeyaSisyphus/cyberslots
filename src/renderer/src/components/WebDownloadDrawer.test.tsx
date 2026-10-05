@@ -36,8 +36,8 @@ const roots: Root[] = [];
 const mockSnapshot = vi.fn(async (): Promise<WebDownloadItem[]> => []);
 const mockMarkRead = vi.fn(async () => undefined);
 const mockCmd = vi.fn(async () => true);
-const mockClear = vi.fn(async (): Promise<WebDownloadItem[]> => []);
-
+  const mockClear = vi.fn(async (): Promise<WebDownloadItem[]> => []);
+ const mockOpenFolder = vi.fn(async () => true);
 function buttonByText(text: string): HTMLButtonElement | undefined {
   return [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
 }
@@ -71,6 +71,7 @@ beforeEach(() => {
     webDownloadMarkRead: mockMarkRead,
     webDownloadCmd: mockCmd,
     webDownloadClear: mockClear,
+   webDownloadOpenFolder: mockOpenFolder,
   } as unknown as typeof window.cyberslots;
 });
 
@@ -138,5 +139,18 @@ describe('WebDownloadDrawer', () => {
     await mount([item({ resumable: false })]);
     expect(buttonByText(translate('webDownloadPause'))).toBeUndefined();
     expect(buttonByText(translate('webDownloadCancel'))).toBeTruthy();
+  });
+
+  it('头部渲染近期下载记录标题，底部提供完整的下载记录入口并可打开目录', async () => {
+    await mount([item({ state: 'completed', filename: 'Autoruns.zip', receivedBytes: 3 * 1024 * 1024, totalBytes: 3 * 1024 * 1024, endedAt: Date.now() - 120_000 })]);
+    expect(document.body.textContent).toContain(translate('webDownloadRecent'));
+    expect(document.body.textContent).toContain('Autoruns.zip');
+    expect(document.body.textContent).toContain('3.0 MB');
+    const fullBtn = buttonByText(translate('webDownloadFullHistory'));
+    expect(fullBtn).toBeTruthy();
+    await act(async () => {
+      fullBtn?.click();
+    });
+    expect(mockOpenFolder).toHaveBeenCalled();
   });
 });
