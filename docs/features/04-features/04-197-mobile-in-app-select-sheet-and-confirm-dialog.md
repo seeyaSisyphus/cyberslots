@@ -53,7 +53,7 @@
 1. **结构与现代几何排版**：
    - 彻底废除 `window.confirm`，使用 `useEnterLeave(open, 160)` 驱动进退场动效（`pop-in` / `pop-out` + `overlay-in` / `overlay-out`）；
    - 卡片外壳严格对齐几何同心契约：饱满大超椭圆 `rounded-[22px]`、实体主题底色 `var(--bg)`、半透明微细线边框 `color-mix(in srgb, var(--line) 65%, transparent)` 与 `shadow-2xl`；
-   - 外部遮罩挂载 `bg-black/45 backdrop-blur-sm` 高质感毛玻璃，内层卡片挂载 `e.stopPropagation()` 阻止事件穿透；
+   - 外部遮罩挂载 `bg-black/45 backdrop-blur-sm` 高质感毛玻璃（可选 `backdropBlur={false}` 关闭模糊、仅保留半透明遮罩，用于纯只读查看场景如 Goal 明细弹窗，2026-10-05 追加），内层卡片挂载 `e.stopPropagation()` 阻止事件穿透；
 2. **操作分级与防误触触感**：
    - 取消按钮：采用浅底中性胶囊 `rounded-full bg-bg-panel text-ink`，轻触伴随轻量触感；
    - 确认按钮：常规操作采用品牌金底 `var(--accent)`，危险破坏性操作（`danger={true}`）采用实色红底 `var(--err)`，确认触发 `haptics.impact('heavy')` 强触感；
@@ -95,7 +95,7 @@
 ## 5. 关键改动文件清单
 
 - `mobile/src/components/SelectSheet.tsx`：新增通用的单选抽屉 `SelectSheet` 与内联组件 `MobileSelect`，集成搜索、分组、触感与返回键拦截
-- `mobile/src/components/ConfirmDialog.tsx`：新增统一应用内确认弹层 `ConfirmDialog`，毛玻璃居中卡片，支持常规与危险分级及 busy 守卫
+- `mobile/src/components/ConfirmDialog.tsx`：新增统一应用内确认弹层 `ConfirmDialog`，毛玻璃居中卡片，支持常规与危险分级及 busy 守卫（2026-10-05 追加可选 `backdropBlur` 通道：纯只读查看可关模糊、仅保留半透明遮罩）
 - `mobile/src/components/SelectSheet.test.tsx`：新增针对 `SelectSheet` 搜索过滤、选项变动与 `useBackIntercept` 系统返回键拦截的专项单测
 - `mobile/src/pages/SettingsPage.tsx`：引擎默认模型与思考深度改用 `MobileSelect`，解除配对改用 `ConfirmDialog`
 - `mobile/src/components/CronSheet.tsx`：表单模型/思考/引擎/位置/去向改用 `MobileSelect`，立即运行与删除任务改用 `ConfirmDialog`

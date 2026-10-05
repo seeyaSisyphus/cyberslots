@@ -182,5 +182,34 @@ describe('GoalStatusPill', () => {
     expect(document.body.textContent).not.toContain('复制正文');
     const closeBtn = document.body.querySelector('button');
     expect(closeBtn).toBeTruthy();
+
+    // 弹窗遮罩不包含 backdrop-blur 背景模糊（保持底层内容清晰可见）
+    const dialogOverlay = document.body.querySelector('[role="dialog"]');
+    expect(dialogOverlay).toBeTruthy();
+    expect(dialogOverlay?.className).not.toContain('backdrop-blur');
+   });
+
+  it('★ 行内水平对齐规范：外层容器 items-center 且子文本统一 leading-[20px] 垂直居中对齐', () => {
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({
+          objective: '对齐测试', status: 'active', tokensUsed: 0, timeUsedSeconds: 10,
+          roundsStarted: 1, maxGoalRounds: 256,
+        }),
+      },
+    });
+    const host = renderPill('s1');
+    // 外层容器采用 items-center 垂直居中，与 ChangesStatusPill / LiveScreenPill 等 mobile rails 保持同构
+    const row = host.querySelector('.flex.gap-1\\.5');
+    expect(row).toBeTruthy();
+    expect(row?.className).toContain('items-center');
+    expect(row?.className).not.toContain('items-baseline');
+
+    // 文本项均具有统一的 leading-[20px] 保证行高一致
+    const textSpans = row?.querySelectorAll('span.leading-\\[20px\\]');
+    expect(textSpans?.length).toBeGreaterThanOrEqual(3); // status, round, time
+
+    const titleBtn = row?.querySelector('button.leading-\\[20px\\]');
+    expect(titleBtn).toBeTruthy();
   });
 });

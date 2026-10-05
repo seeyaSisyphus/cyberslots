@@ -32,6 +32,8 @@ export interface ConfirmDialogProps {
   onClose: () => void;
   /** 是否通过 createPortal 挂载到 document.body 顶层（契约 55 规范：防父级 transform / mask-image / overflow 裁剪导致遮罩断层或不铺满全屏）。默认 false（保持存量内联组件单测向后兼容）；内嵌于滚动列表/卡片内必须显式设为 true。 */
   portal?: boolean;
+  /** 是否启用背景毛玻璃模糊。默认 true（带 backdrop-blur-sm）；设为 false 仅保留半透明遮罩，不模糊底层内容（如纯只读目标明细查看）。 */
+  backdropBlur?: boolean;
 }
 
 export function ConfirmDialog({
@@ -48,6 +50,7 @@ export function ConfirmDialog({
   onConfirm,
   onClose,
   portal = false,
+  backdropBlur = true,
 }: ConfirmDialogProps): JSX.Element | null {
   const t = useT();
   const { mounted, leaving } = useEnterLeave(open, 160);
@@ -76,9 +79,9 @@ export function ConfirmDialog({
 
   const node = (
     <div
-      className={`fixed inset-0 z-[60] flex items-center justify-center bg-black/45 px-8 backdrop-blur-sm ${
-        leaving ? 'overlay-out' : 'overlay-in'
-      }`}
+      className={`fixed inset-0 z-[60] flex items-center justify-center bg-black/45 px-8 ${
+        backdropBlur ? 'backdrop-blur-sm' : ''
+      } ${leaving ? 'overlay-out' : 'overlay-in'}`}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       role="dialog"
       aria-modal="true"

@@ -162,7 +162,7 @@ export default function GoalStatusPill({
       aria-label={label}
       disabled={pendingAction !== null}
       onClick={onPress}
-      className="flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-full transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
       style={{ color: danger ? 'var(--err)' : 'var(--ink-faint)' }}
     >
       {pendingAction === action ? <BrandSpinner size={12} /> : icon}
@@ -174,8 +174,8 @@ export default function GoalStatusPill({
       className="bg-bg-panel"
       style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
     >
-      <div className="flex items-baseline gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center self-center">
+      <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
           <Target size={12} style={{ color: active ? 'var(--accent)' : 'var(--ink-faint)' }} />
         </span>
         <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
@@ -219,13 +219,14 @@ export default function GoalStatusPill({
         }, true)}
       </div>
       {/* 目标内容弹框：**只读展示**（无「复制正文」按钮）—— 目标正文已在 rail 与弹框
-          里完整可见，复制入口属冗余；弹框只需「关闭」一个动作。 */}
+          里完整可见，复制入口属冗余；弹框只需「关闭」一个动作；纯查看禁用背景毛玻璃模糊（保持底层对话清晰可见）。 */}
       <ConfirmDialog
         open={detailOpen}
         title={t('goalDetailTitle')}
         message={cleanObjective}
         cancelLabel={t('close')}
         portal
+        backdropBlur={false}
         onClose={() => setDetailOpen(false)}
       />
       <ConfirmDialog

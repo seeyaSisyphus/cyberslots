@@ -543,8 +543,8 @@
 - **状态横条（`GoalStatusPill.tsx`）**：输入框上方（等待发送队列/赛马行条同槽位）挂载 Goal 状态横条：
   - 状态文案标签五档：目标进行中 / 已暂停 / 已阻塞 / 额度受限 / 预算受限（i18n 双语 `goalPillActive/Paused/Blocked/UsageLimited/BudgetLimited`）；Target 图标 active 态金色、其余淡墨；
   - 轮次进度（仅 DSH）：紧随状态后展示「第 N 轮」（font-sans tabular-nums，主行彻底移除 cap 上限数字以最大化释放弹性空间，契约 263）；
-  - 展示当前目标文本内容（单行截断；点击目标标题通过自适应 `ConfirmDialog` 弹出查看清洗后的完整目标正文，支持一键复制到剪贴板）；
-  - 行内排版与基线对齐：遵循 `AGENTS.md` 行内混排规范（第 1–2 条），容器采用 `items-baseline gap-1.5 px-3 py-1.5 text-[11.5px]`，非文本项（Target 与按钮）`self-center`，文本项统一 `leading-[20px]`，彻底根除字体混合导致的上下参差锯齿；
+  - 展示当前目标文本内容（单行截断；点击目标标题通过自适应 `ConfirmDialog` 弹出查看清洗后的完整目标正文 —— **只读仅「关闭」**，2026-10-05 校正：复制按钮从未落地；该弹窗传 `backdropBlur={false}` 不模糊底层对话）；
+  - 行内排版与垂直对齐：遵循 `AGENTS.md` 行内混排规范并回归移动端 rail 范式 —— 容器采用 `items-center gap-1.5 px-3 py-1.5 text-[11.5px]`，文本项统一 `leading-[20px]`，与 20px Target 图标、28px 触控按钮垂直中心一线贯通（2026-10-05 校正：原 `items-baseline` 配方下 20px 文本盒顶格打包与 28px 按钮错位约 7px）；
   - 耗时计时器（`m:ss`，≥1 小时 `h:mm:ss`）：数据源为引擎结算点推送的 `timeUsedSeconds` 或 DSH 绝对创建时刻 `createdAtMs`，两次推送间本地墙钟外推；模块级 `clockLedger` 按 sessionId 锚定、`shown` 单调不回跳；goal 清除后回收条目；
   - 目标完成（complete）或清除（clear）→ 投影置 `null`，横条即时收起，无完成驻留态；
   - 与计划模式（Plan）严格互斥：激活 Plan 模式时自动让位隐藏，与桌面端 `GoalBar` 交互契约保持一致；
