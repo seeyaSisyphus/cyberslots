@@ -686,8 +686,6 @@ export const zh: MobileTranslations = {
   newChatInWorkspaceHint: '主目录 {first} · 共 {n} 个目录',
   startChat: '开始对话',
   releaseToNewChat: '松手新建',
-  groupActions: '分组操作',
-  newChatHere: '在此新建对话',
   workspaceRenameTitle: '重命名工作区',
   workspaceRenameSync: '新名称同步到桌面端侧栏。',
   workspaceRenamed: '工作区已重命名',

@@ -335,8 +335,7 @@ function StarGlyph({ size = 13 }: { size?: number }): JSX.Element {
  *  - **右滑**（屏幕左侧露出）「✦ 新建对话」= 主操作：短滑停留点钮、深滑贯穿（≥140px）
  *    松手直接弹出预置新建面板；项目组与工作区组都有；
  *  - **左滑**（屏幕右侧露出）「⚙ 工作区设置」= 低频次级操作，仅工作区组；
- *    与会话卡左滑归档同侧同源，不与主操作抢方向；
- *  - 长按 500ms：呼出分组操作面板（鼠标 / 键盘 / 读屏的可达路径）。
+ *    与会话卡左滑归档同侧同源，不与主操作抢方向（设置另有「×N」微标常驻可点）。
  * 纯聊天组无 cwd，不可滑 —— 手势只在项目组与工作区组挂载。
  */
 function PositionGroupHeader({
@@ -345,7 +344,6 @@ function PositionGroupHeader({
   onToggle,
   onOpenSettings,
   onNewChat,
-  onOpenActions,
   swipeOpen,
   onSwipeOpenChange,
 }: {
@@ -356,8 +354,6 @@ function PositionGroupHeader({
   onOpenSettings?: () => void;
   /** 在该组 cwd 下新建对话：**右滑**露出的 ✦ 圆钮与深滑贯穿共用同一出口。 */
   onNewChat?: () => void;
-  /** 长按呼出的分组操作面板；缺省时长按回落 onNewChat（项目组只有这一个动作）。 */
-  onOpenActions?: () => void;
   /** 展开停留态（全局单行互斥，由父级 activeSwipeId 持有）。 */
   swipeOpen?: boolean;
   onSwipeOpenChange?: (open: boolean) => void;
@@ -425,19 +421,9 @@ function PositionGroupHeader({
    *  可点性与 aria-hidden 必须按侧精确门控 —— 单靠 swipeOpen 会让另一侧不可见的
    *  按钮同时变成可点 + 可被读屏念到。 */
   const [revealedDir, setRevealedDir] = useState<0 | 1 | -1>(0);
-  const longPressTimer = useRef<number | null>(null);
-  const longPressed = useRef(false);
-  const lastLongPressAt = useRef(0);
-  const clearLongPress = (): void => {
-    if (longPressTimer.current !== null) {
-      window.clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
-    }
-  };
   useEffect(() => {
     const pending = timers.current;
     return () => {
-      clearLongPress();
       for (const id of pending) clearTimeout(id);
       pending.length = 0;
     };
@@ -530,21 +516,8 @@ function PositionGroupHeader({
   }, [swipeOpen]);
 
   const onTouchStart = (e: React.TouchEvent): void => {
-    clearLongPress();
-    longPressed.current = false;
     draggingRef.current = false;
     const t0 = e.touches[0];
-    if (t0 && swipable) {
-      longPressTimer.current = window.setTimeout(() => {
-        longPressTimer.current = null;
-        longPressed.current = true;
-        lastLongPressAt.current = Date.now();
-        haptics.impact('medium');
-        // 有操作面板就开面板（含 ✦ 与 ⚙ 两个动作）；没有（项目组）就直接开主操作。
-        if (onOpenActions) onOpenActions();
-        else onNewChat?.();
-      }, 500);
-    }
     if (!swipable) return;
     if (!t0) return;
     // 左边缘豁免：起手落在系统返回手势热区时直接让位（本行只做右滑新建 + 左滑设置，
@@ -570,10 +543,6 @@ function PositionGroupHeader({
     if (t0 && gesture.current.x0) {
       const dxRaw = t0.clientX - gesture.current.x0;
       const dyRaw = t0.clientY - gesture.current.y0;
-      // 任何方向越过死区都取消长按：长按语义是「按住不动」。
-      if (Math.abs(dxRaw) > 4 || Math.abs(dyRaw) > 4) {
-        clearLongPress();
-      }
     }
     if (!swipable) return;
     const g = gesture.current;
@@ -593,7 +562,6 @@ function PositionGroupHeader({
         }
         g.dir = wantNew ? 1 : -1;
         g.locked = 'h';
-        clearLongPress();
         // **基准在此刻重读 DOM**，不沿用 touchstart 快照：起手到锁定之间若发生滚动清位
         // （列表惯性滑动），互斥 effect 会把本行弹回 0，沿用旧快照就会从错误基准起算。
         g.baseX = readTrackX();
@@ -641,14 +609,7 @@ function PositionGroupHeader({
     paint(g.x, 1, deep);
   };
   const onTouchEnd = (): void => {
-    clearLongPress();
     draggingRef.current = false;
-    if (longPressed.current) {
-      // 长按已直接打开面板 —— 若此时手指已经拖出了一段位移，行会停在半途偏移上：
-      // swipeOpen 没有变化 ⇒ 互斥 effect 不重跑 ⇒ 关掉面板后能看到一行「歪着」。
-      settle(0, false);
-      return;
-    }
     if (!swipable) return;
     const g = gesture.current;
     if (g.locked !== 'h') return;
@@ -697,7 +658,6 @@ function PositionGroupHeader({
   };
 
   const onTouchCancel = (): void => {
-    clearLongPress();
     draggingRef.current = false;
     if (swipable) closeReveal();
   };
@@ -807,8 +767,8 @@ function PositionGroupHeader({
         className="swipe-track relative"
         style={{ transform: 'translateX(0px)', opacity: 1 }}
         onClickCapture={(e) => {
-          // 长按刚触发，或者刚完成横向拖动的松手会被浏览器合成 click —— 吞掉，防误触折叠/开面板
-          if (Date.now() - lastLongPressAt.current < 450 || Date.now() - lastSwipeAt.current < 320) {
+          // 刚完成横向拖动的松手会被浏览器合成 click —— 吞掉，防误触折叠
+          if (Date.now() - lastSwipeAt.current < 320) {
             e.preventDefault();
             e.stopPropagation();
             return;
@@ -1104,8 +1064,6 @@ export default function HomePage(): JSX.Element {
   /** 组头左滑「在此新建对话」的目标：项目组 = cwd；工作区组 = workspaceId。
    *  null 表示未开启（面板关闭）；预置面板复用自己的引擎选择器与 worktree 开关。 */
   const [groupNewChat, setGroupNewChat] = useState<GroupNewChatTarget | null>(null);
-  /** 组头长按呼出的分组操作面板（鼠标 / 键盘 / 读屏的可达路径）。 */
-  const [groupActions, setGroupActions] = useState<GroupNewChatTarget | null>(null);
   // 组行左滑展开停留态：与会话卡共用 activeSwipeId 全局单行互斥
   const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
@@ -1165,7 +1123,6 @@ export default function HomePage(): JSX.Element {
     setTrustAsk(null);
     setNonGitConfirm(null);
     setGroupNewChat(null);
-    setGroupActions(null);
     setShowCreate(false);
   };
   // 搜索抽屉与目录浏览器的返回键拦截分别由 SearchSheet 与 FolderBrowser 内部自行注册，避免同一弹层重复压入
@@ -1177,9 +1134,10 @@ export default function HomePage(): JSX.Element {
   // 工作区两级浮层各自独立栈帧：返回键先进后出（关子级不消费父级 entry）。
   useBackIntercept(!!wsMenu, () => setWsMenu(null), { modal: 'home-ws-menu' });
   useBackIntercept(!!wsRenaming, () => setWsRenaming(null), { modal: 'home-ws-rename' });
-  // 组头预置新建面板 / 分组操作面板：各自独立栈帧，返回键先进后出。
+
+
+  // 组头预置新建面板：独立返回栈帧，返回键先关它。
   useBackIntercept(!!groupNewChat, () => setGroupNewChat(null), { modal: 'home-group-newchat' });
-  useBackIntercept(!!groupActions, () => setGroupActions(null), { modal: 'home-group-actions' });
 
   /** 组头「在此新建对话」：把目标预置进新建面板（引擎选择器 / worktree 开关全量复用）。 */
   const openGroupNewChat = (target: GroupNewChatTarget): void => {
@@ -1191,12 +1149,6 @@ export default function HomePage(): JSX.Element {
     setShowWsCreate(false);
     setShowBrowser(false);
     setGroupNewChat(target);
-  };
-  /** 组头长按呼出的分组操作面板：项目组只有「在此新建对话」，工作区组多一条「工作区设置」。 */
-  const openGroupActions = (target: GroupNewChatTarget): void => {
-    haptics.impact('light');
-    setActiveSwipeId(null);
-    setGroupActions(target);
   };
 
   /** 打开重命名浮层：预填当前名并选中全文（与会话重命名同款交互）。 */
@@ -1410,7 +1362,6 @@ export default function HomePage(): JSX.Element {
       setNonGitConfirm(null);
       // 组头入口（左滑 / 长按）的预置面板同样要在成功后收起，否则返回首页残留浮层
       setGroupNewChat(null);
-      setGroupActions(null);
       haptics.notification('success');
       location.hash = `#session/${r.sessionId}`;
       return true;
@@ -1980,7 +1931,6 @@ export default function HomePage(): JSX.Element {
                             : undefined
                         }
                         onNewChat={actionTarget ? () => openGroupNewChat(actionTarget) : undefined}
-                        onOpenActions={actionTarget ? () => openGroupActions(actionTarget) : undefined}
                         swipeOpen={activeSwipeId === swipeKey}
                         onSwipeOpenChange={(open) => setActiveSwipeId(open ? swipeKey : null)}
                       />
@@ -2187,63 +2137,6 @@ export default function HomePage(): JSX.Element {
               ? (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')
               : t('startChat')}
           </button>
-        </div>
-      </Sheet>
-
-      {/* 分组操作面板（组头长按呼出）：鼠标 / 键盘 / 读屏的滑动等价入口。
-          工作区组多一条「工作区设置」，与左滑露出的 ⚙ 圆钮同一出口。 */}
-      <Sheet open={!!groupActions} onClose={() => setGroupActions(null)}>
-        <div className="mb-2 flex items-center justify-between text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
-          <span className="min-w-0 truncate">{groupActions ? t('newChatIn', { name: groupActions.name }) : t('groupActions')}</span>
-          <button
-            type="button"
-            onClick={() => setGroupActions(null)}
-            aria-label={t('close')}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-          >
-            <X size={15} />
-          </button>
-        </div>
-        <div className="space-y-0.5">
-          <button
-            type="button"
-            onClick={() => {
-              const target = groupActions;
-              setGroupActions(null);
-              if (target) openGroupNewChat(target);
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition active:scale-[0.98] active:bg-bg-hover"
-            style={{ color: 'var(--ink)' }}
-          >
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: 'var(--accent)' }}>
-              <StarGlyph size={13} />
-            </span>
-            {t('newChatHere')}
-          </button>
-          {groupActions?.kind === 'workspace' && (
-            <button
-              type="button"
-              onClick={() => {
-                const target = groupActions;
-                setGroupActions(null);
-                const entity = workspaces.find((w) => w.id === target?.workspaceId) ?? {
-                  id: target!.workspaceId,
-                  name: target!.name,
-                  folderCount: target!.folderCount,
-                  ...(target!.firstFolder ? { folders: [target!.firstFolder] } : {}),
-                };
-                setActiveSwipeId(null);
-                setWsMenu(entity);
-              }}
-              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] font-medium transition active:scale-[0.98] active:bg-bg-hover"
-              style={{ color: 'var(--ink)' }}
-            >
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-                <Settings2 size={14} />
-              </span>
-              {t('workspaceSettings')}
-            </button>
-          )}
         </div>
       </Sheet>
 

@@ -372,11 +372,12 @@ describe('HomePage 工作区分组', () => {
     // 也不应有任何移除 RPC 发出
     expect(calls.some((c) => c.method === 'workspace.remove')).toBe(false);
   });
-  it('长按组头：按住 500ms 呼出分组操作面板（在此新建对话 + 工作区设置）', async () => {
+  it('长按组头不弹任何面板（用户决策：长按不需要弹窗，设置走 ×N 微标 / 左滑）', async () => {
     vi.useFakeTimers();
     try {
       useRemoteStore.setState({
-        sessions: [wsSession('s1', '甲', 'D:\repo\alpha')],
+        settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
+        sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
       });
       await render();
       const row = headerRow('agents');
@@ -384,22 +385,36 @@ describe('HomePage 工作区分组', () => {
 
       await act(async () => {
         row!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 100, clientY: 100 } as unknown as Touch] }));
-        vi.advanceTimersByTime(520);
+        vi.advanceTimersByTime(900);
+      });
+      await act(async () => {
+        row!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
       });
 
-      // 长按 = 滑动/鼠标/读屏的等价入口：面板同时给出两个动作
-      expect(buttonByText('在此新建对话')).toBeTruthy();
-      expect(buttonByText('工作区设置')).toBeTruthy();
-      // 点「工作区设置」进入既有设置框
-      await click(buttonByText('工作区设置'));
-      expect(host.textContent ?? '').toContain('工作区目录');
-      expect(buttonByText('重命名')).toBeTruthy();
+      // 长按不再呼出任何面板：设置框 / 预置新建面板 / 分组操作面板都不应出现
+      const text = host.textContent ?? '';
+      expect(text).not.toContain('工作区目录');
+      expect(text).not.toContain('在此新建对话');
+      expect(text).not.toContain('分组操作');
+      expect(text).not.toContain('中新建对话');
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('手指滑动超过阈值取消长按，不误触发工作区设置框', async () => {
+  it('长按组头也不影响「×N」微标入口：设置框仍可经微标打开', async () => {
+    useRemoteStore.setState({
+      settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
+      sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
+    });
+    await render();
+    // ×N 微标是设置的低频兜底入口，长按下架后它必须仍然可用
+    await click(buttonByText('×2'));
+    expect(host.textContent ?? '').toContain('工作区目录');
+    expect(buttonByText('重命名')).toBeTruthy();
+  });
+
+  it('长按后拖动松手：不弹任何面板，位移干净归零', async () => {
     vi.useFakeTimers();
     try {
       useRemoteStore.setState({
@@ -411,12 +426,21 @@ describe('HomePage 工作区分组', () => {
 
       await act(async () => {
         row!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 100, clientY: 100 } as unknown as Touch] }));
-        row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 125, clientY: 100 } as unknown as Touch] }));
-        vi.advanceTimersByTime(520);
+        vi.advanceTimersByTime(900);
+        row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 140, clientY: 100 } as unknown as Touch] }));
+      });
+      await act(async () => {
+        row!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(600);
       });
 
-      const sheetText = host.textContent ?? '';
-      expect(sheetText).not.toContain('工作区目录');
+      const text = host.textContent ?? '';
+      // 长按不再弹面板；随后的右拖属于正常右滑语义，可正常展开「新建」停留态
+      expect(text).not.toContain('工作区目录');
+      expect(text).not.toContain('中新建对话');
+      expect(trackLayer('agents')!.style.transform).toContain('translateX(104');
     } finally {
       vi.useRealTimers();
     }
@@ -517,7 +541,7 @@ describe('HomePage 工作区分组', () => {
       expect(hintLayer('agents')!.className, '收起后应不可点').toContain('pointer-events-none');
     });
 
-    it('慢滑（起手按住超过长按阈值后移动）不误触长按，也不留半途偏移', async () => {
+    it('慢滑（起手按住后移动）不留半途偏移', async () => {
       // 真机链路实测：真人慢滑起手常先按住几十毫秒，500ms 长按计时器会在拖动途中点火，
       // 弹出设置框并清掉 activeSwipeId，手指还按着的那一行停在半途偏移上
       //（表现为关掉设置框后看到一行「歪着」）。这里钉住：位移超过死区即取消长按。
@@ -528,15 +552,15 @@ describe('HomePage 工作区分组', () => {
         const row = headerRow('agents');
         expect(row).toBeTruthy();
 
-        // 起手后先按住 300ms（未到 500ms 长按阈值），再开始移动
+        // 起手后先按住 300ms，再开始移动
         await act(async () => {
           row!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 200, clientY: 100 } as unknown as Touch] }));
           vi.advanceTimersByTime(300);
         });
-        // 移动越过死区（>4px）→ 长按应被取消（右移，命中新的右滑主操作方向）
+        // 移动越过死区（>4px）→ 右移命中右滑主操作方向
         await act(async () => {
           row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 220, clientY: 100 } as unknown as Touch] }));
-          vi.advanceTimersByTime(300); // 累计 600ms > 500ms 长按阈值
+          vi.advanceTimersByTime(300); // 累计 600ms（长按已下架，这里只验证拖动路径）
         });
         expect(host.textContent ?? '', '移动后不应弹出设置框').not.toContain('工作区目录');
 

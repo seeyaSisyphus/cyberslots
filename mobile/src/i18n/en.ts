@@ -684,8 +684,6 @@ export const en: MobileTranslations = {
   newChatInWorkspaceHint: 'Primary {first} · {n} folders',
   startChat: 'Start chat',
   releaseToNewChat: 'Release to create',
-  groupActions: 'Group actions',
-  newChatHere: 'New chat here',
   workspaceRenameTitle: 'Rename workspace',
   workspaceRenameSync: 'The new name syncs to the desktop sidebar.',
   workspaceRenamed: 'Workspace renamed',

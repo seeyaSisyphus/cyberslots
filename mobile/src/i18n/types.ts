@@ -689,8 +689,6 @@ export interface MobileTranslations {
   newChatInWorkspaceHint: string;
   startChat: string;
   releaseToNewChat: string;
-  groupActions: string;
-  newChatHere: string;
   workspaceRenameTitle: string;
   workspaceRenameSync: string;
   workspaceRenamed: string;

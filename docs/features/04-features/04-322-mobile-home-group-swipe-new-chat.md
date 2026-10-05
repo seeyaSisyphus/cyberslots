@@ -1,4 +1,4 @@
-# 4.322 手机端首页位置组组头双向滑动「在该 cwd 下新建对话」（右滑露新建 · 左滑留设置 · 项目组 cwd 直取 `ProjectGroup.cwd` · 工作区组只下发 workspaceId · 深滑贯穿主操作 · 长按分组操作面板 · 契约 269 三条同源铁律）
+# 4.322 手机端首页位置组组头双向滑动「在该 cwd 下新建对话」（右滑露新建 · 左滑留设置 · 项目组 cwd 直取 `ProjectGroup.cwd` · 工作区组只下发 workspaceId · 深滑贯穿主操作 · 长按面板已下架 · 契约 269 三条同源铁律）
 
 ## 1. 用户诉求与设计根因
 
@@ -28,12 +28,12 @@
   │     └─ dx < 0（**左滑**）→ 逐帧渐显屏幕**右侧**的「⚙ 工作区设置」（仅工作区组）
   │           ├─ 松手位移 ≥ 32px 或左甩 → 停留展开，露出 ⚙ 钮
   │           └─ 否则 → 回位；项目组无设置动作，左滑不接管（让位系统返回）
-  └─ 按住不动 500ms → 分组操作面板（鼠标 / 键盘 / 读屏的滑动等价入口）
+  └─ 按住不动 → **不触发任何动作**（长按面板已按用户决策下架）
 ```
 
 - 反向强阻尼：与本次意图相反的方向压缩为 `12 × (1 - 1/(1 + x/20))`，最多 12px 粘手感，绝不展开；
 - **阻尼基准红线**：右滑侧 104px（露出宽度）→ 140px（深滑阈值）之间**严禁阻尼**（否则位移被钳在 ~128px，深滑贯穿永远触发不了），必须从 `WS_COMMIT_DEEP = 140` 起才按 `24 × (1 - 1/(1 + over/48))` 压缩；贯穿态 ✦ 圆钮切换为实心金底 + 触觉中档震动（`haptics.impact('medium')`）；
-- 长按与横滑互斥：位移越过 4px 即 `clearLongPress()`（横向锁定时再补一次双保险）；长按已触发时松手显式 `settle(0, false)` 归零，杜绝半途偏移残留。
+- **长按不绑任何动作**（用户决策：长按不需要弹窗）：工作区设置走左滑露出的 ⚙ 圆钮与名称旁常驻「×N」微标，新建走右滑 —— 两条路都已独立可达，长按弹层属多余兜底，整链路（计时器 / 面板 / i18n key）已移除。
 
 ### ② 露出层布局（主操作恒在最右）
 
@@ -71,13 +71,16 @@
 └────────────────────────────────────────────┘
 ```
 
-### ④ 分组操作面板（长按呼出）
+### ④ 长按不绑动作（用户决策）
 
-- 项目组：仅「✦ 在此新建对话」一条；
-- 工作区组：「✦ 在此新建对话」+「⚙ 工作区设置」两条 —— 与「右滑出新建 / 左滑出设置」同一出口，成为鼠标 / 键盘 / 读屏的滑动等价入口。
+首轮实现曾把长按 500ms 作为「鼠标 / 键盘 / 读屏的滑动等价入口」呼出分组操作面板。用户实测后明确「长按不需要弹出窗口」—— 理由是**两条动作都已各有独立可达路径**：
 
-两个面板各自持有独立返回栈帧（`home-group-newchat` / `home-group-actions`），Android 返回键逐层关闭，不会把用户直接顶出首页。
+| 动作 | 入口 |
+|---|---|
+| 新建对话 | 右滑露出 ✦ / 右滑深滑贯穿（≥140px） |
+| 工作区设置 | 左滑露出 ⚙ / 名称旁「×N」微标常驻可点 |
 
+长按弹层因此属多余兜底，整链路已移除：`PositionGroupHeader` 的长按计时器与互斥分支、`HomePage` 的 `groupActions` 状态与面板 Sheet、独立返回栈帧 `home-group-actions`、以及只服务该面板的 2 个 i18n key（`groupActions` / `newChatHere`）。
 ---
 
 ## 3. 关键实现
@@ -85,9 +88,9 @@
 | 位置 | 内容 |
 |---|---|
 | `mobile/src/pages/projectGroups.ts` | `ProjectGroup<T>` 新增 `cwd?: string` —— 仅项目组装配时填 `g.raw`（组内首个会话的 `worktreeSource ?? cwd` 原始值） |
-| `mobile/src/pages/HomePage.tsx` | `GroupNewChatTarget` 类型、`groupNewChat` / `groupActions` 两个状态、`openGroupNewChat` / `openGroupActions` 两个出口、`PositionGroupHeader` 双向滑动动作族（`revealedDir` 按侧门控） |
+| `mobile/src/pages/HomePage.tsx` | `GroupNewChatTarget` 类型、`groupNewChat` 状态、`openGroupNewChat` 出口、`PositionGroupHeader` 双向滑动动作族（`revealedDir` 按侧门控） |
 | 常量 | `WS_REVEAL_W_NEW = 104`（右滑新建）/ `WS_REVEAL_W = 104`（左滑设置）/ `WS_REVEAL_THRESHOLD = 32` / `WS_COMMIT_DEEP = 140` / `WS_LOCK_AT = 8` / `WS_EDGE_GUARD = 20` |
-| `mobile/src/i18n/{types,zh,en}.ts` | 新增 6 个 key：`newChatIn` / `newChatInWorkspaceHint` / `startChat` / `releaseToNewChat` / `groupActions` / `newChatHere` |
+| `mobile/src/i18n/{types,zh,en}.ts` | 新增 4 个 key：`newChatIn` / `newChatInWorkspaceHint` / `startChat` / `releaseToNewChat`（原 `groupActions` / `newChatHere` 随长按面板下架一并移除） |
 
 ### ① 目标下发：项目组给 cwd、工作区组给 workspaceId
 
@@ -104,7 +107,7 @@
 
 1. **拖拽逐帧可见反馈** —— 露出层透明度由 `paint()` 按位移进度写入（`p * 0.96`），初始 `opacity: 0` 只作初值；横向锁定瞬间显式清 `transition`（上一次 `settle` 的 280ms 缓动在途时，手指位移会被缓动吃掉，表现为「一滑不动」）；
 2. **自愈判据取 track 真实位移** —— 手势基准恒取 `readTrackX()`（`getComputedStyle` 的 `translateX`，`DOMMatrixReadOnly` 缺失时退回 `matrix(...)` / `translateX(...)` 文本解析），**严禁用 `gesture.locked` 之类不复位的瞬态标志**；横向锁定那一刻**重读一次 DOM** 作基准（起手到锁定之间列表滚动清位会让旧快照从错误基准起算，表现为「怎么滑都够不到阈值」）；互斥 effect 对「非展开且非手指按住」的行按真实位移自愈归零，唯一不弹回的窗口是手指正按在本行横向拖动（`draggingRef`）；
-3. **状态与 DOM 同时回写** —— 「停在展开态」分支必须补 `onSwipeOpenChange(true)`（「原本已展开」不等于「状态仍为真」，拖动期间列表滚动会清掉 `activeSwipeId`），长按与横滑互斥（越死区即取消长按计时器，长按已触发时收尾显式归零）。
+3. **状态与 DOM 同时回写** —— 「停在展开态」分支必须补 `onSwipeOpenChange(true)`（「原本已展开」不等于「状态仍为真」，拖动期间列表滚动会清掉 `activeSwipeId`），长按已不再绑定任何动作，无需互斥处理。
 
 全局单行互斥沿用 `activeSwipeId`（组头键 `ws-head:${group.key}`，与会话卡左滑归档共用同一互斥源），**严禁另写一套手势**。
 
@@ -118,5 +121,5 @@
   3. 工作区组右滑露新建（左侧）、左滑露设置（右侧），新建下发 `workspaceId` 且不外泄绝对路径；
   4. 纯聊天组不可滑：无 cwd 时不挂手势、不渲染新建圆钮；
   5. 左边缘 20px 豁免区内起手不触发横滑（让位系统返回手势）；项目组左滑不接管（无设置动作）。
-- `mobile/src/pages/HomePage.workspaceGroup.test.tsx`（18 项，全绿）：覆盖工作区聚组、孤儿回落、×N 微标、目录清单三源兜底、右滑露新建 / 左滑露设置 / 右滑深滑贯穿 / 长按分组操作面板 / 双侧可点性按侧门控，以及「右滑入口可达性」describe 的 5 项契约 269 回归（拖拽中途渐显、换行自愈回位、错位态基准取真实位移、停留态可点性与回位后不可点、慢滑不误触长按）。
+- `mobile/src/pages/HomePage.workspaceGroup.test.tsx`（19 项，全绿）：覆盖工作区聚组、孤儿回落、×N 微标、目录清单三源兜底、右滑露新建 / 左滑露设置 / 右滑深滑贯穿 / **长按不弹任何面板** / 双侧可点性按侧门控，以及「右滑入口可达性」describe 的 5 项契约 269 回归（拖拽中途渐显、换行自愈回位、错位态基准取真实位移、停留态可点性与回位后不可点、慢滑不误触长按）。
 - `npm run typecheck:mobile` 通过。
