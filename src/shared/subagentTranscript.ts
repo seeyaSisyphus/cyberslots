@@ -353,8 +353,7 @@ export function buildTranscriptMessages(
   let openKind: 'text' | 'think' | undefined;
   let openAt = -1;
 
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i]!;
+  for (const e of entries) {
     switch (e.kind) {
       case 'text':
       case 'think': {
@@ -365,7 +364,7 @@ export function buildTranscriptMessages(
           continue;
         }
         out.push({
-          id: `st-${e.seq}-${i}`,
+          id: `st-${e.seq}`,
           turnId: 0,
           kind,
           text: e.text ?? '',
@@ -376,7 +375,7 @@ export function buildTranscriptMessages(
         continue;
       }
       case 'tool_call': {
-        const id = `st-${e.seq}-${i}`;
+        const id = `st-${e.seq}`;
         if (e.toolCallId) toolAt.set(e.toolCallId, out.length);
         out.push({
           id,
@@ -411,10 +410,10 @@ export function buildTranscriptMessages(
         } else {
           // 配对失败（引擎未回 id / 乱序）→ 单独成卡，不丢内容。
           out.push({
-            id: `st-${e.seq}-${i}`,
+            id: `st-${e.seq}`,
             turnId: 0,
             kind: 'tool_call',
-            toolCallId: e.toolCallId ?? `st-${e.seq}-${i}`,
+            toolCallId: e.toolCallId ?? `st-${e.seq}`,
             title: 'tool',
             toolKind: 'other',
             status: e.ok === false ? 'failed' : 'completed',

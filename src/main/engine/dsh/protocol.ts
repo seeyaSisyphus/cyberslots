@@ -197,12 +197,18 @@ export function subagentFollowOpenPayload(
   parentSessionId: string,
   childId: string,
   mode: DshSubagentAddressMode,
+  maxMessages?: number,
 ): Record<string, unknown> {
   return {
     args: {
       request: {
         address: { kind: 'subagent', parentSessionId, childSessionId: childId, mode },
         assistantStream: true,
+        // 缺省 = 服务端的 50 条消息窗口。读**完整过程**必须显式抬高：窗口按消息数
+        // 切（`paginate`），子代理跑满 50 条消息后任务书就被切在窗口外 —— 实测
+        // 104 个 workflow 成员里 55 个因此丢掉任务书，且服务端只在 `hasMore` 里
+        // 留一个布尔，读侧无从补齐。
+        ...(maxMessages === undefined ? {} : { maxMessages }),
       },
     },
   };
@@ -300,7 +306,7 @@ export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
    *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null }
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; hasMore?: boolean; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
@@ -519,7 +525,10 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // 进程内 attempt 基线排在历史之后：adapter 只在重连补档时按它补实时文本缺口。
     const baseline = normalizeAssistantBaseline(sessionId, value.assistantStream);
     if (baseline) events.push(baseline);
-    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure, goalProjection, todosProjection };
+    // `hasMore` 是**服务端的截断声明**（快照是尾部窗口，true = 前面还有没取到的历史）。
+    // 必须原样带出：子代理转录据此如实标 `tooLarge` —— 丢掉它会把「只看到尾部」
+    // 伪装成「这就是全部」，而任务书恰好在被截掉的那一头。
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, ...(value.hasMore === true ? { hasMore: true } : {}), modelSelection, contextPressure, goalProjection, todosProjection };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
   if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
@@ -587,11 +596,21 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       // 走这条（实测 4 轮 goal：round 1..4 全在此，goal/change 只在 create/complete）。
       // 非 goal 来源**不塞键**（而非塞 undefined）—— 让「有无轮次」在结构上可判。
       const goalRound = kind === 'goal' ? numOr(source.round) : undefined;
+      // 正文 = content[] 里 text 块的拼接（引擎按段下发，一条消息可有多块）。
+      // 非 text 块（附件 / 图片等）不参与：转录要的是可读文本，二进制块在这里没有落点。
+      // 无文本**不塞键**（而非塞空串）—— 「这条消息有没有正文」在结构上可判，
+      // 子代理转录据此取派发任务书（见 dshTranscript.ts）。
+      const text = (Array.isArray(data.content) ? data.content : [])
+        .filter(isObj)
+        .filter((b) => b.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text as string)
+        .join('\n');
       return {
         kind: 'userMessage',
         sessionId,
         messageId: strOr(data.id) ?? '',
         rpcId: strOr(source.rpcId),
+        ...(text ? { text } : {}),
         ...(goalRound === undefined ? {} : { goalRound }),
         // 归因（宿主注入的后台任务结算通知等）：消息照常渲染，适配器另据它收卡。
         ...(kind ? { sourceKind: kind } : {}),
