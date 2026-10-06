@@ -43,9 +43,9 @@ import {
 } from 'lucide-react';
 
 import type { FsNode, SlashItem } from '@shared/ipc';
-import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole } from '@shared/types';
-import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
-import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
+import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole, TowerBranchList } from '@shared/types';
+import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, planModeSupported } from '@shared/types';
+import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { cleanGoalObjective } from '@shared/goal';
@@ -62,6 +62,9 @@ import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
+import { showToast } from '../store/toastStore';
+import TowerGlyph from './TowerGlyph';
+import { Select } from './Select';
 import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import SelectionViewerModal from './SelectionViewerModal';
@@ -85,6 +88,7 @@ import ShadowGitRail from './ShadowGitRail';
 import ContextOverflowRail, { useContextOverflowRailState } from './ContextOverflowRail';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
+import TowerRail, { useTowerRailState } from './TowerRail';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -250,6 +254,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const hideGoal = cardWidth < 530;
   const hideRace = cardWidth < 490;
   const hideSwarm = cardWidth < 450;
+  // 塔开关排在 Swarm 之后、赛马之前（同为「多 Agent 编排」类），窄屏先让塔退场。
+  const hideTower = cardWidth < 470;
   const hidePermission = cardWidth < 410;
   const hidePlan = cardWidth < 370;
   const hideContextRing = cardWidth < 330;
@@ -310,9 +316,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     // 凭空播一次翻回入场动画（与 canFlipStop 复位同因）。
     setFlipBack(false);
   }, [sessionId]);
-  // dsh 恒无 Plan 轴（本程序未接其 plan 通道）：Plan 开关禁用，且
-  // 旧会话可能残留的 planMode 快照也按 Agent 呈现（主进程已兜底落 false）。
-  const planSupported = meta ? PLAN_MODE_SUPPORT[meta.engine] !== false : false;
+  // dsh 的 Plan 轴按 preset 收看：minimal 未挂载 plan-mode，无按钮；
+  // 其余档位可用（旧会话残留的 planMode 快照在 minimal 下按 Agent 呈现）。
+  const planSupported = meta ? planModeSupported(meta.engine, meta.agentPreset) : false;
   const isPlan = planSupported && ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
@@ -495,7 +501,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   useEffect(() => {
     const togglePlanMode = (): void => {
       const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
-      if (meta?.archived || (meta && !PLAN_MODE_SUPPORT[meta.engine])) return;
+      if (meta?.archived || (meta && !planModeSupported(meta.engine, meta.agentPreset))) return;
       const next = !(useChatStore.getState().ui[sessionId]?.modes.planMode === true);
       if (next) setGoalMode(false); // 进入 Plan → 退出目标模式
       void useChatStore.getState().setPlanMode(next);
@@ -1319,6 +1325,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               <SwarmToggle sessionId={sessionId} />
             </AnimatedBarItem>
 
+            {/* TowerToggle: 独立平滑动画展开/收起（塔 = 多 Agent 编排，与 Swarm 同类相邻） */}
+            <AnimatedBarItem visible={!hideTower}>
+              <TowerToggle sessionId={sessionId} />
+            </AnimatedBarItem>
+
             {/* RaceToggle: 独立平滑动画展开/收起 */}
             <AnimatedBarItem visible={!hideRace}>
               <RaceToggle sessionId={sessionId} />
@@ -1527,6 +1538,10 @@ export function TopRails({
   // 上下文超窗（派生状态：占用 > 当前模型窗口）——切回大窗口/压缩完成即自动消失，
   // 绝不落对话流（旧实现写系统公告，换回大模型后历史仍残留误导）。
   const ctxOverflow = useContextOverflowRailState(sessionId);
+  // 塔（Tower）行条：会话级后台编排态势。落位在赛马之后、影子 git 判拒之前 ——
+  // 它既不是「需要你动手」（不压过合流/定时任务），也不是「你改了文件」
+  //（不沉到变更条后），与赛马态势同级（见 AGENTS.md 契约 80 的顺序串）。
+  const tower = useTowerRailState(sessionId);
   if (
     !hasQueue &&
     !hasGoal &&
@@ -1536,7 +1551,8 @@ export function TopRails({
     !mergeBar &&
     !cronRail &&
     !shadowRefusal &&
-    !ctxOverflow
+    !ctxOverflow &&
+    !tower
   )
     return null;
   return (
@@ -1546,6 +1562,7 @@ export function TopRails({
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
+      {tower && <TowerRail sessionId={sessionId} />}
       {shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />}
       {ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />}
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
@@ -2022,8 +2039,238 @@ function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element | null {
   );
 }
 
-/** 🏇 赛马入口 —— 赛马寄生于宿主对话，严格按当前会话过滤：
- *  · 本对话有未完成赛马 → 高亮（进行中=accent，待继续=警示色），点击直入赛马视图；
+/**
+ * 塔（Tower）开关 —— 仅 kimi KAP 有原生面（capabilities.tower）。
+ *
+ * 塔是**工作区级单例**（一个 repo 一个塔，归属记在 `.tower/comms/state.json`），
+ * 且引擎侧另有实验开关（`KIMI_CODE_EXPERIMENTAL_TOWER`，默认关）。故开启路径
+ * 不是一个布尔翻转，而是**四种可预期的拒绝**，每一种都要求用户去做另一件事：
+ *
+ *   ① 实验开关未开     → 改 config.toml / 环境变量，然后**重启引擎**
+ *   ② 特性未装配       → 刚打开实验开关，**重启引擎**
+ *   ③ 另一会话持有此塔 → 去那个会话关塔（工作区级单例的固有约束）
+ *   ④ 非主 agent       → 不该发生（我们只在主会话渲染），如实透出即可
+ *
+ * 引擎把原因拼进错误消息（`towerEnterFailureMessage`），但 **`session.tower_mode_invalid`
+ * 未登记进 KIMI_TO_PROTOCOL，恒退化成 50001** —— 故只能按 **msg 文本**归因，
+ * 不能按错误码分流（上游 `sessions.test.ts:820` 坐实）。本组件即按此实现。
+ *
+ * ## 基准分支是**下拉**，不是自由文本（2026-10-05 改）
+ *
+ * 原先这里是个自由文本框，占位符 `main 或 feat/xxx`。实测两种坏结局：
+ *   · **串味**：草稿经 IME/焦点切换被带进那个框，整段中文正文成了「分支名」；
+ *   · **拼错**：base 是 git 引用，打错一个字符 → 引擎不是报错，而是 `git checkout -b`
+ *     **切走用户主检出**并把未提交改动提交进去（`towerService.ts:393-410`）。
+ *     主进程 `assertTowerBaseSafe` 虽拦下了，但用户只拿到「分支不存在」，仍不知该填什么。
+ *
+ * 改成下拉后，合法取值集合由主进程**只读**列举（`sessionTowerBranches`）：只能选
+ * 已有的分支（构造上消灭拼错），也没有可打字的输入面（构造上消灭串味）。
+ * **默认选中当前分支** —— 这是最常见的选择，也是引擎两个官方客户端的既定行为
+ * （TUI 的 `/tower on` 与 Web 的 🗼 按钮都恒用当前分支）。
+ *
+ * 三态必须区分，**绝不谎报空列表**（谎报会让用户以为仓库干净、转而去别处找原因）：
+ *   · 不是 git 仓库 → 提前如实告知（开塔本就会失败，不让用户白点一次）；
+ *   · git 不可用    → 与「没有分支」严格分开；
+ *   · 游离 HEAD     → 引擎无法自行推断 base（会抛 `cannot determine the base branch
+ *     from a detached HEAD`），故**不给默认值**，强制显式选择。
+ */
+export function TowerToggle({ sessionId }: { sessionId: string }): JSX.Element | null {
+  const t = useT();
+  const nativeCapable = useChatStore(
+    (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.tower,
+  );
+  const on = useChatStore((s) => s.ui[sessionId]?.tower === true);
+  const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
+  const [busy, setBusy] = useState(false);
+  const [baseOpen, setBaseOpen] = useState(false);
+  const [base, setBase] = useState('');
+  /** 分支候选：`null` = 读取中（与「读到了但是空」是两回事，见组件头注释的三态）。 */
+  const [branches, setBranches] = useState<TowerBranchList | null>(null);
+  /** 重试 nonce（读取失败后重拉）。刻意不用「清空 branches 再拉」表达：那会与
+   *  「首次读取中」撞成同一状态，重试按钮会闪成 loading 文案。 */
+  const [reload, setReload] = useState(0);
+  // 弹层的 fixed 定位锚点（TopRails 容器 overflow-hidden，absolute 会被裁）。
+  const anchorRef = useRef<HTMLSpanElement>(null);
+
+  // 弹层打开即拉候选（用户点了开关就是要选分支，不该再点一次）。
+  // **只读、无副作用**，故不依赖引擎是否已起（主进程刻意不 ensureRuntime）。
+  useEffect(() => {
+    if (!baseOpen) return;
+    let live = true;
+    setBranches(null);
+    void window.cyberslots
+      .sessionTowerBranches(sessionId)
+      .then((list) => {
+        if (!live) return;
+        setBranches(list);
+        // **默认填入当前分支**（游离 HEAD 时 current 为 null → 留空，强制显式选）。
+        // 只在成功且当前分支确实在候选里时才预选：否则受控 Select 的 value 匹配不到
+        // 任何 option，会显示成裸值而实际选不中（用户读成「点了没反应」）。
+        const cur = list.ok ? list.current : null;
+        setBase(cur && list.branches.includes(cur) ? cur : '');
+      })
+      .catch(() => {
+        // 通道本身失败（IPC 异常）：归 `error` 文案，绝不当成「没有分支」。
+        if (live) setBranches({ ok: false, reason: 'error', current: null, branches: [] });
+      });
+    return () => {
+      live = false;
+    };
+  }, [baseOpen, sessionId, reload]);
+
+  if (!nativeCapable) return null;
+
+  /** 按引擎错误**文本**归因（错误码不可用，见组件头注释）。 */
+  const describeFailure = (err: unknown): string => {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/experiment-off|KIMI_CODE_EXPERIMENTAL_TOWER/i.test(msg)) return t('towerErrExperimentOff');
+    if (/feature-not-assembled/i.test(msg)) return t('towerErrNotAssembled');
+    if (/owned-by-live-session|already.*tower|another session/i.test(msg)) return t('towerErrOwned');
+    if (/not-main-agent/i.test(msg)) return t('towerErrNotMain');
+    // 主进程的前置闸门（非 git 仓库 / base 不存在）文案已经足够可读，原样透出。
+    if (/基准分支|不是 git 仓库|Base branch|not a git repository/i.test(msg)) return msg;
+    return t('towerErrGeneric', { detail: msg });
+  };
+
+  const turnOff = (): void => {
+    if (busy) return;
+    setBusy(true);
+    void useChatStore
+      .getState()
+      .setTower(sessionId, false)
+      .catch((err: unknown) => showToast({ message: describeFailure(err), kind: 'warn' }))
+      .finally(() => setBusy(false));
+  };
+
+  /** 候选可用且有选中值才允许开塔（游离 HEAD / 空仓库 / 读取失败一律挡住）。 */
+  const canTurnOn = !!branches?.ok && base !== '';
+
+  const turnOn = (): void => {
+    if (busy || !canTurnOn) return;
+    setBusy(true);
+    // 显式下发选中的分支名（不再有「留空 = 当前分支」的隐式语义）：所见即所发。
+    // 主进程 `assertTowerBaseSafe` 会再校验一次存在性，失败文案直接指向这个分支名。
+    void useChatStore
+      .getState()
+      .setTower(sessionId, true, base)
+      .then(() => {
+        setBaseOpen(false);
+        setBase('');
+      })
+      .catch((err: unknown) => showToast({ message: describeFailure(err), kind: 'warn' }))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <>
+      <Tip content={`${on ? t('towerToggleOff') : t('towerToggleOn')}${t('towerToggleNativeTag')}`}>
+        {/* 锚点包一层：Dropdown 的 fixed 坐标由锚点 rect 算出，而 Tip 会克隆子元素，
+            直接把 ref 挂在 Tip 的 child 上不可靠 —— 故显式包一个 span 作锚。 */}
+        <span ref={anchorRef} className="inline-flex">
+          <button
+            onClick={() => {
+              if (busy) return;
+              if (on) turnOff();
+              else setBaseOpen(true);
+            }}
+            disabled={busy || archived}
+            className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${on
+              ? 'bg-accent-soft font-medium text-accent'
+              : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+              } disabled:opacity-50`}
+          >
+            {busy ? <BrandSpinner size={13} color="var(--accent)" /> : <TowerGlyph size={13} />}
+          </button>
+        </span>
+      </Tip>
+      {baseOpen && (
+        // 输入类弹层：**禁止 click-outside 关闭**（防误触丢掉已选的分支），
+        // 只允许「取消」按钮或 Esc 关闭。
+        // ⚠ `overlay={false}` 是**必须**的：Dropdown 缺省会铺一层 `fixed inset-0 z-30`
+        // 遮罩吞掉整页点击与滚轮（左侧栏/消息流全点不动滚不动），且因为本弹层禁止
+        // click-outside 关闭，那层遮罩会**永久留在页面上**直到用户找到 取消 —— 实测
+        // 踩中（用户报「出现错误后左侧菜单都点不了滚动不了」）。不渲染遮罩即可，
+        // 关闭仍由 Dropdown 内建的 Esc keydown 与「取消」按钮承担。
+        // ⚠ `anchor` 走 fixed 定位：TopRails 容器带 `overflow-hidden`，absolute 会被裁。
+        <Dropdown
+          anchor={anchorRef.current}
+          onClose={() => setBaseOpen(false)}
+          align="left"
+          overlay={false}
+        >
+          <div className="w-[340px] space-y-3 p-3">
+            <div className="text-[12px] font-semibold text-ink">{t('towerBaseTitle')}</div>
+            <p className="text-[11.5px] leading-5 text-ink-faint">{t('towerBaseHint')}</p>
+            {branches === null ? (
+              <div className="flex items-center gap-2 text-[11.5px] leading-5 text-ink-faint">
+                <BrandSpinner size={12} color="var(--ink-faint)" />
+                {t('towerBaseLoading')}
+              </div>
+            ) : !branches.ok ? (
+              <div className="space-y-2">
+                {/* 失败态**分类**告知（见组件头注释的三态）：不是仓库 / git 不可用 /
+                    其它。笼统写一句「加载失败」会让用户查错方向 —— 例如 git 没装
+                    却跑去检查仓库。 */}
+                <p className="text-[11.5px] leading-5 text-err">
+                  {branches.reason === 'not-a-repo'
+                    ? t('towerBaseNotRepo')
+                    : branches.reason === 'unavailable'
+                      ? t('towerBaseUnavailable')
+                      : t('towerBaseLoadFailed')}
+                </p>
+                <button
+                  onClick={() => setReload((n) => n + 1)}
+                  className="rounded-full border border-line px-3 py-1 text-[12px] font-medium text-ink-soft transition hover:border-accent hover:bg-bg-hover"
+                >
+                  {t('towerBaseRetry')}
+                </button>
+              </div>
+            ) : branches.branches.length === 0 ? (
+              <p className="text-[11.5px] leading-5 text-ink-faint">{t('towerBaseEmpty')}</p>
+            ) : (
+              <Select
+                value={base}
+                onChange={setBase}
+                aria-label={t('towerBaseTitle')}
+                className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none"
+              >
+                {branches.branches.map((b) => (
+                  <option key={b} value={b}>
+                    {/* 当前分支在标签上标出来 —— 「默认选中它」的理由必须可见，
+                        否则用户会以为程序随便挑了一个。 */}
+                    {b === branches.current ? t('towerBaseCurrent', { branch: b }) : b}
+                  </option>
+                ))}
+              </Select>
+            )}
+            {/* 游离 HEAD：没有可默认的当前分支，且引擎无法自行推断 base —— 必须显式选。 */}
+            {branches?.ok && branches.current === null && (
+              <p className="text-[11px] leading-4 text-warn">{t('towerBaseDetached')}</p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setBaseOpen(false)}
+                className="rounded-full px-3 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover"
+              >
+                {t('towerBaseCancel')}
+              </button>
+              <button
+                onClick={turnOn}
+                disabled={busy || !canTurnOn}
+                className="flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {busy && <BrandSpinner size={12} color="#fff" />}
+                {t('towerBaseConfirm')}
+              </button>
+            </div>
+          </div>
+        </Dropdown>
+      )}
+    </>
+  );
+}
+
+/** 🏇 赛马入口 —— 赛马寄生于宿主对话，严格按当前会话过滤： *  · 本对话有未完成赛马 → 高亮（进行中=accent，待继续=警示色），点击直入赛马视图；
  *  · 只有已完成的 → 下拉（回顾 + 发起新赛马）；
  *  · 什么都没有 → 直接打开发起配置。其它对话的赛马一律不可见。 */
 function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
@@ -2821,7 +3068,7 @@ export function ModelPicker({
                     <DropdownItem active={(kimiUnified?.model ?? 'inherit') === 'inherit'} onClick={() => void saveSettings({ kimiSubagentModel: { model: 'inherit', force: false } })}>
                       <span className="pl-6">{t('subagentFollowMain')}</span>
                     </DropdownItem>
-                    {kimiModels.map((m) => (
+                    {kimiModels.filter((m) => isValidSubagentModel('kimi', m.alias)).map((m) => (
                       <DropdownItem key={m.alias} active={kimiUnified?.model === m.alias} onClick={() => void saveSettings({ kimiSubagentModel: { model: m.alias, force: false } })}>
                         <span className="pl-6">{m.alias}</span>
                       </DropdownItem>
@@ -4107,6 +4354,7 @@ function Dropdown({
   leaving = false,
   anchor,
   overlayOnClose,
+  overlay = true,
 }: {
   children: React.ReactNode;
   onClose: () => void;
@@ -4114,6 +4362,14 @@ function Dropdown({
   leaving?: boolean;
   anchor?: HTMLElement | null;
   overlayOnClose?: () => void;
+  /** 是否渲染全屏遮罩（缺省 true = 点外部关闭）。
+   *
+   * **输入类弹层必须传 `false`**：本组件缺省会铺一层 `fixed inset-0 z-30`，
+   * 它**拦截整页的点击与滚轮**（左侧栏、消息流全都点不动滚不动），只有点它才会
+   * 关闭。输入类弹层按契约禁止 click-outside 关闭，若只把 `overlayOnClose` 传成
+   * 空操作（初衷是「别关」），遮罩会**永久留在页面上**吞掉所有交互 —— 必须直接
+   * 不渲染遮罩，改用 取消 按钮 / Esc 关闭。 */
+  overlay?: boolean;
 }): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -4133,7 +4389,9 @@ function Dropdown({
   };
   const body = (
     <>
-      <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={overlayOnClose ?? onClose} />
+      {overlay && (
+        <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={overlayOnClose ?? onClose} />
+      )}
       <div
         style={anchor ? anchorStyle() : undefined}
         className={`z-40 min-w-40 rounded-[18px] border border-line/70 bg-bg-input py-1 shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}

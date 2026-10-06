@@ -1,0 +1,248 @@
+/**
+ * towerRail —— 塔（Tower）行条的**双端唯一真源**：可见性判定 / 关闭签名 / 文案映射。
+ *
+ * 平台无关纯逻辑（契约 24）：桌面 `TowerRail` 与手机 `TowerPill` 共用本文件，
+ * 严禁在 `src/renderer` 或 `mobile/src` 再抄一份判据（`scripts/check-reuse.mjs` R1）。
+ * 本文件**不碰 DOM / localStorage**（R2）—— 关闭记忆的读写留在各端 store。
+ *
+ * ## 为什么塔是「行条」而不是对话流消息
+ *
+ * 塔的工作循环是**回合碎片化**的：`TowerInit`/`TowerPlan`/`TowerSpawn` 在回合 1，
+ * `TowerInbox`/`TowerStatus` 在回合 2（worker 完成通知唤醒），`TowerMerge` 在回合 N。
+ * 若把看板落成消息流里的一张聚合卡（WorkflowCard 式），回合 1 一结束它就被
+ * `foldFinishedTurns` 折进 `Worked for`，而后续回合的 Tower* 卡落在消息流两端 ——
+ * 用户滚到哪儿都看不全。故它必须住输入框上方的**会话级常驻位**（与 GoalBar /
+ * ShadowGitRail 同区同范式），随塔的开关状态存续。
+ *
+ * ## 数据是「双速」的
+ *
+ * · **实时层**（永远准）：塔开关、在跑成员数 —— 来自协议事件（`tower.update` /
+ *   子代理生命周期），随事件即时更新。
+ * · **快照层**（只在塔动作时变）：base / mission 表 / roster / 评审闸门 / inbox 计数
+ *   —— 来自只读 `.tower/comms/state.json`。塔每次调用 `Tower*` 工具都会重写它，
+ *   而**那些调用我们已经在消息流里看得见**，故失效信号是免费的：任意 Tower* 工具
+ *   结果到达 → 主进程标脏重读。**不做文件监听**。
+ *
+ * 签名（`towerRailSignature`）必须能区分「同一条状态」与「有新进展」：
+ * 含 base + 每个 mission 的 id/status + 评审轮次 + 在跑数，故塔一动签名就变、
+ * 被用户关掉的行条会自动复活。
+ */
+
+import type { TowerSnapshot } from './types';
+
+/** 行条可见性输入（桌面与手机各自的 store 形状不同，此处只取公共部分）。 */
+export interface TowerRailInput {
+  /** 塔是否开启（实时层；`tower.update` / 会话 status 水合）。 */
+  active: boolean;
+  /** 快照层（可缺席：尚未拉取 / 引擎无该面）。 */
+  snapshot?: TowerSnapshot;
+  /** 实时在跑成员数（子代理生命周期台账；可缺席 = 未观测）。 */
+  runningMembers?: number;
+}
+
+/** 行条视图（渲染所需的全部已归约数据）。 */
+export interface TowerRailView {
+  active: boolean;
+  snapshot?: TowerSnapshot;
+  runningMembers: number;
+  /** mission 状态计数（只含快照有的 status；未知 status 计入 `other`）。 */
+  counts: TowerMissionCounts;
+  /** 是否有任何快照数据可展示（决定展开区显看板还是降级提示）。 */
+  hasBoard: boolean;
+  /** 关闭签名 —— **与视图同源算出**（`buildTowerRailView` 内），双端一律用
+   *  `view.signature` 落关闭记忆。严禁在组件里再调一次 `towerRailSignature`：
+   *  两处各算一遍 = 判据分叉（项目契约「可点性与点击目标同源」同型风险）。 */
+  signature: string;
+}
+
+/** mission 状态计数。7 值枚举 + other（未知值兜底，不丢数）。 */
+export interface TowerMissionCounts {
+  total: number;
+  planned: number;
+  active: number;
+  completed: number;
+  blocked: number;
+  paused: number;
+  merged: number;
+  abandoned: number;
+  /** 引擎将来新增的 status 落这里（按未知处理，不报错、不丢计数）。 */
+  other: number;
+}
+
+/** 引擎侧 status → 计数槽。未知值一律进 `other`（红线：不假设枚举闭合）。 */
+function countSlot(status: string): keyof Omit<TowerMissionCounts, 'total'> {
+  switch (status) {
+    case 'planned':
+    case 'active':
+    case 'completed':
+    case 'blocked':
+    case 'paused':
+    case 'merged':
+    case 'abandoned':
+      return status;
+    default:
+      return 'other';
+  }
+}
+
+/** 归约计数（纯函数，双端共用）。 */
+export function countMissions(snapshot: TowerSnapshot | undefined): TowerMissionCounts {
+  const c: TowerMissionCounts = {
+    total: 0,
+    planned: 0,
+    active: 0,
+    completed: 0,
+    blocked: 0,
+    paused: 0,
+    merged: 0,
+    abandoned: 0,
+    other: 0,
+  };
+  for (const m of snapshot?.missions ?? []) {
+    c.total += 1;
+    c[countSlot(m.status)] += 1;
+  }
+  return c;
+}
+
+/**
+ * 行条可见性。**关闭态由调用方折进**（各端 store 的 `dismissedTower[sessionId]`）——
+ * 本函数只看「该不该出现」，不看「用户关没关」。
+ *
+ * 规则：塔开着就出现（哪怕快照还没读到 —— 实时层的「N 在跑」本身就是有效信息，
+ * 且「塔已开启但尚未初始化」是需要告诉用户的状态，不是空白）。
+ */
+export function towerRailVisible(input: TowerRailInput): boolean {
+  return input.active === true;
+}
+
+/** 归约成渲染视图。 */
+export function buildTowerRailView(input: TowerRailInput): TowerRailView | null {
+  if (!towerRailVisible(input)) return null;
+  const snapshot = input.snapshot;
+  const counts = countMissions(snapshot);
+  const runningMembers = Math.max(0, input.runningMembers ?? 0);
+  return {
+    active: true,
+    snapshot,
+    runningMembers,
+    counts,
+    hasBoard: snapshot?.status === 'ok' && counts.total > 0,
+    // 与视图同源：调用方直接用这个，不要再自己调 towerRailSignature。
+    signature: towerRailSignature({ ...input, runningMembers }),
+  };
+}
+
+/**
+ * 关闭签名 —— 用户关掉行条后，**同一条状态**保持隐藏、**真变化**即复活。
+ *
+ * 组成（顺序固定，任一项变化即视为新状态）：
+ *   ① 读取状态（降级原因变化要重新提示：如「尚未初始化」→ 有看板）
+ *   ② base（换基准分支是重要变化）
+ *   ③ 每个 mission 的 `id:status`（规划/推进/合并都会变）
+ *   ④ 每个 mission 的任务完成比（塔勾任务是进展，即使 status 未变）
+ *   ⑤ 评审闸门的 `target:round:status`
+ *   ⑥ 在跑成员数（实时层变化）
+ *
+ * **刻意不含** `readAt` / `inboxCount` / `findingsCount`：
+ * · `readAt` 每次重读都变 → 含它会让「用户刚关掉、主进程恰好重读一次」就复活，噪声。
+ * · inbox/findings 计数变化不改变「塔在做什么」的语义，且它们随时可能因别人的
+ *   一次 `TowerSend` 而变 —— 把行条弹回来打扰用户不划算。
+ */
+export function towerRailSignature(input: TowerRailInput): string {
+  const s = input.snapshot;
+  const parts: string[] = [s?.status ?? 'no-snapshot', s?.base ?? ''];
+  for (const m of s?.missions ?? []) {
+    parts.push(`${m.id}:${m.status}:${String(m.tasksDone)}/${String(m.tasksTotal)}`);
+  }
+  for (const r of s?.reviewGate ?? []) {
+    parts.push(`r:${r.target}:${String(r.round)}:${r.status}`);
+  }
+  parts.push(`live:${String(Math.max(0, input.runningMembers ?? 0))}`);
+  return parts.join('|');
+}
+
+/** mission 状态 → emoji（与引擎 `TowerStatus` 自己的映射同口径，便于用户对照官方输出）。 */
+export const TOWER_STATUS_EMOJI: Record<string, string> = {
+  planned: '🟡',
+  active: '🔵',
+  completed: '🟢',
+  blocked: '🔴',
+  paused: '⏸️',
+  merged: '✅',
+  abandoned: '🚫',
+};
+
+/** 取状态 emoji；未知 status 给中性点（不假装认识）。
+ *
+ *  `other` 是**计数槽名**（引擎将来新增 status 的兜底桶），不是真实 status ——
+ *  显式给 `?` 与文档一致（此前落到未知分支的 ⚪，看起来像个真状态）。
+ */
+export function towerStatusEmoji(status: string): string {
+  if (status === 'other') return '?';
+  return TOWER_STATUS_EMOJI[status] ?? '⚪';
+}
+
+/**
+ * 折叠态摘要的**状态计数分段**（供两端拼同一串，避免双端口径漂移）。
+ *
+ * 只列**非零**槽位，且按「终态在前」排（用户最关心做完了多少）；
+ * `other` 排最后并以 `?` 标注（未知状态如实暴露，不混进已知桶）。
+ */
+export function towerStatusSegments(counts: TowerMissionCounts): Array<{ status: string; n: number }> {
+  const order = ['merged', 'active', 'blocked', 'planned', 'completed', 'paused', 'abandoned', 'other'];
+  const out: Array<{ status: string; n: number }> = [];
+  for (const key of order) {
+    const n = counts[key as keyof TowerMissionCounts];
+    if (typeof n === 'number' && n > 0) out.push({ status: key, n });
+  }
+  return out;
+}
+
+/**
+ * 快照降级原因的**文案 key**（双端共用同一套 key，各自 i18n 域里提供词条）。
+ *
+ * 返回 `null` = 无需提示（`ok` 或尚未拉取）。
+ * **绝不**为降级编造看板数据 —— 每个原因都对应一句「为什么看不到 + 下一步」。
+ */
+export type TowerDegradeReason =
+  | 'not-initialized'
+  | 'owned-by-other-session'
+  | 'version-mismatch'
+  | 'malformed'
+  | 'unreadable';
+
+export function towerDegradeReason(snapshot: TowerSnapshot | undefined): TowerDegradeReason | null {
+  if (!snapshot || snapshot.status === 'ok') return null;
+  return snapshot.status;
+}
+
+/** 降级原因的 i18n key。**单一真源**（双端共用）—— UI 里严禁写
+ *  `` t(`towerDegrade_${reason}`) `` 这种模板串：它会退化成 `as never` 强转，
+ *  把「词条漏配」从编译错误降级成**运行期静默渲染空串**（对抗评审 F7）。
+ *  返回类型是字面量联合，漏配词条时类型检查直接报错。 */
+export function towerDegradeKey(reason: TowerDegradeReason): `towerDegrade_${TowerDegradeReason}` {
+  return `towerDegrade_${reason}`;
+}
+
+/** 快照层新鲜度（供 UI 标注「数据截至 X 前」）。 */
+export function towerSnapshotAgeMs(snapshot: TowerSnapshot | undefined, now: number): number | null {
+  if (!snapshot || snapshot.status !== 'ok') return null;
+  const age = now - snapshot.readAt;
+  return age < 0 ? 0 : age;
+}
+
+/** 评审闸门是否「干净可合并」（供 UI 给绿灯；未知 status 一律不给绿灯）。 */
+export function reviewGateClean(status: string): boolean {
+  return status === 'clean';
+}
+
+/** mission 是否为终态（merged / abandoned）。**completed 不是终态** —— 非 clean 评审会翻回 active。 */
+export function missionTerminal(status: string): boolean {
+  return status === 'merged' || status === 'abandoned';
+}
+
+/** 名册条目是否「意外死亡」（需要先诊断，而非一键复活）。 */
+export function rosterUnexpectedDeath(entry: { died: boolean; stoppedByUser: boolean }): boolean {
+  return entry.died && !entry.stoppedByUser;
+}

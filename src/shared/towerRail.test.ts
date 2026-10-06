@@ -1,0 +1,212 @@
+/**
+ * towerRail 行条纯逻辑回归锚点（双端共用同一份实现，故此处覆盖即双端覆盖）。
+ *
+ * 钉住三件**用户能看见**的事：
+ *   ① 可见性与**签名**语义 —— 关闭记忆必须「同状态保持隐藏、真进展自动复活」，
+ *      且 `readAt` / inbox / findings 之类**每次读盘都变**的字段绝不能进签名
+ *      （否则行条永远复活、关闭记忆形同虚设）。
+ *   ② 签名与视图**同源**（`view.signature`）—— 组件层若另算一遍就是判据分叉。
+ *   ③ 降级文案 key 与 `TowerSnapshot.status` 的 5 个非 ok 值**一一对应**（漏配 = 空串）。
+ *
+ * 「能红」自检：
+ *   · 把 `towerRailSignature` 里的 `readAt` 加回签名 → 用例③ 必红；
+ *   · 把 `buildTowerRailView` 的 `signature` 改成独立计算 → 用例⑥ 必红；
+ *   · 从 `TowerDegradeReason` 删一个值而不删词条 → 类型检查红（这是刻意的）。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  buildTowerRailView,
+  countMissions,
+  missionTerminal,
+  reviewGateClean,
+  rosterUnexpectedDeath,
+  towerDegradeKey,
+  towerDegradeReason,
+  towerRailSignature,
+  towerRailVisible,
+  towerSnapshotAgeMs,
+  towerStatusEmoji,
+  towerStatusSegments,
+  type TowerDegradeReason,
+} from './towerRail';
+import type { TowerSnapshot } from './types';
+
+function snap(over: Partial<TowerSnapshot> = {}): TowerSnapshot {
+  return {
+    status: 'ok',
+    base: 'main',
+    mode: 'branch',
+    createdAt: '2026-10-04T00:00:00.000Z',
+    missions: [],
+    roster: [],
+    reviewGate: [],
+    inboxCount: 0,
+    findingsCount: 0,
+    readAt: 1_000_000,
+    ...over,
+  };
+}
+
+function mission(id: string, status: string): TowerSnapshot['missions'][number] {
+  return {
+    id,
+    title: `任务 ${id}`,
+    kind: 'build',
+    status,
+    branch: `feat/${id}`,
+    worktree: `wt-${id}`,
+    deps: [],
+    tasksDone: 0,
+    tasksTotal: 0,
+    tasksDropped: 0,
+    blockerCount: 0,
+  };
+}
+
+describe('towerRail · 可见性', () => {
+  it('① 未开塔恒不可见（与快照有无无关）', () => {
+    expect(towerRailVisible({ active: false, runningMembers: 0 })).toBe(false);
+    expect(towerRailVisible({ active: false, snapshot: snap(), runningMembers: 5 })).toBe(false);
+  });
+
+  it('② 开塔即可见 —— 哪怕快照还没读回来（行条不能等到读盘完成才出现）', () => {
+    expect(towerRailVisible({ active: true, runningMembers: 0 })).toBe(true);
+    expect(buildTowerRailView({ active: true, runningMembers: 0 })?.hasBoard).toBe(false);
+  });
+});
+
+describe('towerRail · 签名（关闭记忆的判据）', () => {
+  const m1 = mission('M1', 'active');
+
+  it('③ readAt / inbox / findings 变化**不得**改签名（否则每次读盘都复活行条）', () => {
+    const a = towerRailSignature({ active: true, snapshot: snap({ missions: [m1], readAt: 1 }), runningMembers: 0 });
+    const b = towerRailSignature({
+      active: true,
+      snapshot: snap({ missions: [m1], readAt: 999_999, inboxCount: 7, findingsCount: 3 }),
+      runningMembers: 0,
+    });
+    expect(b).toBe(a);
+  });
+
+  it('④ mission 状态跃迁 / 任务进度 / 评审轮次 / 在跑数 **必须**改签名（进展要能复活行条）', () => {
+    const base = { active: true, snapshot: snap({ missions: [m1] }), runningMembers: 0 };
+    const sig = towerRailSignature(base);
+    // 状态跃迁
+    expect(towerRailSignature({ ...base, snapshot: snap({ missions: [mission('M1', 'merged')] }) })).not.toBe(sig);
+    // 任务进度
+    expect(
+      towerRailSignature({
+        ...base,
+        snapshot: snap({ missions: [{ ...m1, tasksDone: 1, tasksTotal: 2 }] }),
+      }),
+    ).not.toBe(sig);
+    // 评审轮次
+    expect(
+      towerRailSignature({
+        ...base,
+        snapshot: snap({ missions: [m1], reviewGate: [{ target: 'feat/x', round: 2, status: 'clean', merge: 'merge' }] }),
+      }),
+    ).not.toBe(sig);
+    // 在跑成员数
+    expect(towerRailSignature({ ...base, runningMembers: 1 })).not.toBe(sig);
+  });
+
+  it('④b 签名**刻意不含** `active` —— 故「关塔→再开塔」必须靠 store 清关闭记忆（否则行条永久消失）', () => {
+    const input = { active: true as const, snapshot: snap({ missions: [m1] }), runningMembers: 0 };
+    // 同快照下开关状态不进签名（这是**有意的**：塔关着时行条本就不可见，签名里
+    // 再编码 active 没有信息量）。代价是「关塔→再开塔」签名不变 —— 若不清关闭记忆，
+    // 用户明明刚点了「开塔」，行条却永远不再出现。故 `chatStore` 的 `tower.update`
+    // 收到 active:false 时必须清掉该会话的关闭记忆（见 chatStore 同分支注释）。
+    expect(towerRailSignature({ ...input, active: false })).toBe(towerRailSignature(input));
+  });
+
+  it('⑤ 视图签名与纯签名函数**同源**（组件层禁止另算一遍）', () => {
+    const input = { active: true as const, snapshot: snap({ missions: [m1] }), runningMembers: 2 };
+    expect(buildTowerRailView(input)?.signature).toBe(towerRailSignature(input));
+  });
+});
+
+describe('towerRail · 计数与分段', () => {
+  it('⑥ 未知 status 计入 other 而非丢弃（红线：不假设枚举闭合）', () => {
+    const counts = countMissions(
+      snap({ missions: [mission('M1', 'active'), mission('M2', 'brand-new'), mission('M3', 'brand-new')] }),
+    );
+    expect(counts.total).toBe(3);
+    expect(counts.active).toBe(1);
+    expect(counts.other).toBe(2);
+  });
+
+  it('⑦ 分段只列非零槽，且 other 以 `?` 标注（不是中性点 ⚪ —— 那看着像真状态）', () => {
+    const segs = towerStatusSegments(countMissions(snap({ missions: [mission('M1', 'merged'), mission('M2', 'zzz')] })));
+    expect(segs.map((s) => s.status)).toEqual(['merged', 'other']);
+    expect(towerStatusEmoji('other')).toBe('?');
+    // 已知 status 仍走官方映射；真·未知 status 才给中性点。
+    expect(towerStatusEmoji('merged')).toBe('✅');
+    expect(towerStatusEmoji('never-seen')).toBe('⚪');
+  });
+
+  it('⑧ 无快照时计数全 0（绝不因缺数据而抛错）', () => {
+    const counts = countMissions(undefined);
+    expect(counts.total).toBe(0);
+    expect(counts.other).toBe(0);
+  });
+});
+
+describe('towerRail · 降级文案', () => {
+  it('⑨ key 与 5 个非 ok status 一一对应（漏配即类型错误，运行期不得空串）', () => {
+    const reasons: TowerDegradeReason[] = [
+      'not-initialized',
+      'owned-by-other-session',
+      'version-mismatch',
+      'malformed',
+      'unreadable',
+    ];
+    for (const r of reasons) {
+      expect(towerDegradeKey(r)).toBe(`towerDegrade_${r}`);
+      expect(towerDegradeReason(snap({ status: r }))).toBe(r);
+    }
+    // ok 与「无快照」都不降级（无快照 ≠ 出错）。
+    expect(towerDegradeReason(snap())).toBeNull();
+    expect(towerDegradeReason(undefined)).toBeNull();
+  });
+
+  it('⑩ 降级态不显示快照年龄（没有可信快照就没有「截至」）', () => {
+    expect(towerSnapshotAgeMs(snap(), 1_500_000)).toBe(500_000);
+    expect(towerSnapshotAgeMs(snap({ status: 'malformed' }), 1_500_000)).toBeNull();
+    expect(towerSnapshotAgeMs(undefined, 1_500_000)).toBeNull();
+    // 时钟回拨不产出负数（显示「-3 秒前」是明显的 bug）。
+    expect(towerSnapshotAgeMs(snap({ readAt: 2_000_000 }), 1_500_000)).toBe(0);
+  });
+});
+
+describe('towerRail · 状态判据（单一真源，UI 不得内联）', () => {
+  it('⑪ 终态只有 merged / abandoned —— completed **不是**终态', () => {
+    expect(missionTerminal('merged')).toBe(true);
+    expect(missionTerminal('abandoned')).toBe(true);
+    // 关键：非 clean 评审会把 completed 翻回 active（引擎语义），故它不是终态。
+    expect(missionTerminal('completed')).toBe(false);
+    expect(missionTerminal('active')).toBe(false);
+  });
+
+  it('⑫ 评审绿灯只认 clean；意外死亡只认「死了但不是用户停的」', () => {
+    expect(reviewGateClean('clean')).toBe(true);
+    expect(reviewGateClean('p1-1items')).toBe(false);
+    expect(rosterUnexpectedDeath({ died: true, stoppedByUser: false })).toBe(true);
+    expect(rosterUnexpectedDeath({ died: true, stoppedByUser: true })).toBe(false);
+    expect(rosterUnexpectedDeath({ died: false, stoppedByUser: false })).toBe(false);
+  });
+
+  it('⑬ hasBoard 只在「ok 且有任务」时为真（降级态不得假装有看板）', () => {
+    expect(buildTowerRailView({ active: true, snapshot: snap(), runningMembers: 0 })?.hasBoard).toBe(false);
+    expect(
+      buildTowerRailView({ active: true, snapshot: snap({ missions: [mission('M1', 'active')] }), runningMembers: 0 })
+        ?.hasBoard,
+    ).toBe(true);
+    expect(
+      buildTowerRailView({ active: true, snapshot: snap({ status: 'malformed', missions: [mission('M1', 'active')] }), runningMembers: 0 })
+        ?.hasBoard,
+    ).toBe(false);
+  });
+});

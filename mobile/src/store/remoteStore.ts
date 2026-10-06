@@ -166,6 +166,10 @@ interface RemoteStore extends PersistedState {
   pendingMergeOnly: boolean;
   /** 桌面 worktree.pendingSummary 快照；null = 尚未拉取/旧桌面不可用。 */
   pendingMerge: WorktreePendingSummary | null;
+  /** 合流抽屉**动作执行**失败（提交/合流/派发/中止）的常驻失败卡数据源（sessionId → 消息+时间戳）。
+   *  与 precheck 拉取错误分级双轨：precheck 成功绝不清它（闪失根治）；仅「知道了」/
+   *  「重试」/ 合流成功可清。内存级——面板重开保留，应用重启消失。 */
+  worktreeMergeActionError: Record<string, { msg: string; ts: number }>;
   sessions: SessionSummary[];
   /** 已归档会话投影（session.listArchived；归档页专用，普通首页列表不含）。 */
   archivedLoaded: boolean;
@@ -229,6 +233,9 @@ interface RemoteStore extends PersistedState {
   activeSwipeId: string | null;
   searchHighlight: { sessionId: string; messageId?: string; nonce: number } | null;
   setSearchHighlight: (h: { sessionId: string; messageId?: string; nonce: number } | null) => void;
+  /** 合流动作失败上卡（常驻）：见 worktreeMergeActionError。 */
+  setWorktreeMergeActionError: (sessionId: string, msg: string) => void;
+  clearWorktreeMergeActionError: (sessionId: string) => void;
   // actions
   setActiveSwipeId: (id: string | null) => void;
   init: () => void;
@@ -362,12 +369,17 @@ interface RemoteStore extends PersistedState {
    *  @shared/contextWindowNotice）；状态解除（换大窗口模型 / 压缩完成）即清记忆 ——
    *  下一次超窗是新事件、必须重新提示。 */
   ctxOverflowDismissed: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的塔（Tower）行条签名（塔状态快照，见 @shared/towerRail）；
+   *  塔真推进（mission 状态跃迁 / 新评审轮次）即自动恢复显示。localStorage 持久。 */
+  towerDismissed: Record<string, string | undefined>;
   /** 会话 → 「打开模型选择抽屉」请求 nonce（超窗行条「换大模型」快捷入口驱动
    *  ModelEffortPicker 展开；消费即停在当前值，重复点击 +1 重开）。 */
   modelPickerRequests: Record<string, number | undefined>;
   dismissShadowRefusal: (sessionId: string, signature: string) => void;
   /** 手动关闭「上下文超出模型窗口」行条（记录 窗口+占用桶 签名；状态解除后记忆即清）。 */
   dismissContextOverflow: (sessionId: string, signature: string) => void;
+  /** 手动关闭塔（Tower）行条（记录塔状态签名；塔真推进后自动恢复显示）。 */
+  dismissTower: (sessionId: string, signature: string) => void;
   /** 请求展开该会话的模型选择抽屉（超窗行条「换大模型」快捷入口）。 */
   requestModelPicker: (sessionId: string) => void;
   /** 首页赛马提示条 → 被手动左滑隐藏的提示签名（关闭那一刻的赛马快照）；
@@ -419,6 +431,8 @@ const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 /** 手动关闭「上下文超出模型窗口」行条的 localStorage 键（同构于桌面端 cs.contextOverflowDismissed）。 */
 const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
+/** 手动关闭塔（Tower）行条的 localStorage 键（同构于桌面端 cs.towerDismissed）。 */
+const TOWER_DISMISS_KEY = 'cs.towerDismissed';
 /** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
 const RACE_NOTICE_DISMISS_KEY = 'cs.raceNoticeDismissed';
 
@@ -540,6 +554,7 @@ export const useRemoteStore = create<RemoteStore>()(
       sessionsLoaded: false,
       pendingMergeOnly: false,
       pendingMerge: null,
+      worktreeMergeActionError: {},
       sessions: [],
       archivedLoaded: false,
       archivedSessions: [],
@@ -569,6 +584,12 @@ export const useRemoteStore = create<RemoteStore>()(
         const next = { ...get().ctxOverflowDismissed, [sessionId]: signature };
         persistDismissedMap(CTX_OVERFLOW_DISMISS_KEY, next);
         set({ ctxOverflowDismissed: next });
+      },
+      towerDismissed: readDismissedMap(TOWER_DISMISS_KEY),
+      dismissTower: (sessionId, signature) => {
+        const next = { ...get().towerDismissed, [sessionId]: signature };
+        persistDismissedMap(TOWER_DISMISS_KEY, next);
+        set({ towerDismissed: next });
       },
 
       requestModelPicker: (sessionId) => {
@@ -615,6 +636,17 @@ export const useRemoteStore = create<RemoteStore>()(
       activeSwipeId: null,
       searchHighlight: null,
       setSearchHighlight: (h) => set({ searchHighlight: h }),
+      setWorktreeMergeActionError: (sessionId, msg) =>
+        set((s) => ({
+          worktreeMergeActionError: { ...s.worktreeMergeActionError, [sessionId]: { msg, ts: Date.now() } },
+        })),
+      clearWorktreeMergeActionError: (sessionId) =>
+        set((s) => {
+          if (!(sessionId in s.worktreeMergeActionError)) return s;
+          const next = { ...s.worktreeMergeActionError };
+          delete next[sessionId];
+          return { worktreeMergeActionError: next };
+        }),
       setActiveSwipeId: (id) => set({ activeSwipeId: id }),
 
       init: () => {

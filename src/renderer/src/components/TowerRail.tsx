@@ -1,0 +1,380 @@
+/**
+ * TowerRail — 「塔（Tower）」行条（输入框上方 rails 区，与「N 个文件变更」
+ * 「影子 git 判拒」同区同范式）。
+ *
+ * ## 为什么它是行条而不是对话流消息
+ *
+ * 塔的工作循环是**回合碎片化**的：`TowerInit`/`TowerPlan`/`TowerSpawn` 在回合 1，
+ * `TowerInbox`/`TowerStatus` 在回合 2（worker 完成通知唤醒），`TowerMerge` 在回合 N。
+ * 若做成消息流里的一张聚合卡（WorkflowCard 式），回合 1 一结束就被 `foldFinishedTurns`
+ * 折进 `Worked for`，而后续回合的 Tower* 卡落在消息流两端 —— 用户滚到哪儿都看不全。
+ * 故它住在**会话级常驻位**，随塔的开关状态存续。
+ *
+ * ## 数据是双速的，UI 必须如实标注
+ *
+ * · **实时层**（永远准）：塔开关、在跑成员数 —— 协议事件驱动。
+ * · **快照层**（只在塔动作时变）：base / mission 表 / roster / 评审闸门 —— 只读
+ *   `.tower/comms/state.json`。展开区底部标注「数据截至 X 前」，**绝不把快照
+ *   当实时**（那正是本仓库反复踩过的「假实时」坑）。
+ *
+ * ## 可见性与关闭记忆
+ *
+ * 判定与签名唯一真源在 `@shared/towerRail`（双端共用，契约 24）。
+ * **关闭态折进 `useTowerRailState`** —— 只看原始状态会让 TopRails 在「本行条为
+ * 唯一可见行条 + 已关闭」时留下一道零子节点的带边框空壳（2026-09-30 审核实测）。
+ */
+
+import { useEffect, useState } from 'react';
+import { ChevronRight, X } from 'lucide-react';
+
+import {
+  buildTowerRailView,
+  reviewGateClean,
+  rosterUnexpectedDeath,
+  towerDegradeKey,
+  towerDegradeReason,
+  towerSnapshotAgeMs,
+  towerStatusEmoji,
+  towerStatusSegments,
+  type TowerRailView,
+} from '@shared/towerRail';
+import { fmtDurationShort } from '@shared/format';
+import { useChatStore } from '../store/chatStore';
+import { useT } from '../i18n';
+import { BrandSpinner } from './brand';
+/** 塔图标：与 Composer 的 TowerToggle 共用同一字形（`TowerGlyph`），
+ *  避免两处画两个版本导致视觉漂移。 */
+import TowerGlyph from './TowerGlyph';
+import { CollapsibleGroup } from './CollapsibleGroup';
+import { Tip } from './Tip';
+
+/** 行条可见性（由 TopRails 调用，参与容器空壳守卫）。
+ *  **必须把关闭态折进这里**：行条自身在关闭态返回 null，若守卫只看 `tower`，
+ *  TopRails 会在塔为唯一可见行条时留下一道零子节点的带边框空壳。
+ *  与手机端 `useTowerPillView` 同口径。 */
+export function useTowerRailState(sessionId: string): TowerRailView | null {
+  const active = useChatStore((s) => s.ui[sessionId]?.tower === true);
+  const snapshot = useChatStore((s) => s.ui[sessionId]?.towerSnapshot);
+  const running = useChatStore((s) => s.ui[sessionId]?.towerRunning ?? 0);
+  const dismissed = useChatStore((s) => s.dismissedTower[sessionId]);
+  const view = buildTowerRailView({ active, snapshot, runningMembers: running });
+  if (!view) return null;
+  if (dismissed === view.signature) return null;
+  return view;
+}
+
+export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Element | null {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const view = useTowerRailState(sessionId);
+  const snapshot = useChatStore((s) => s.ui[sessionId]?.towerSnapshot);
+  const dismiss = useChatStore((s) => s.dismissTower);
+  const refreshTower = useChatStore((s) => s.refreshTower);
+  const sendPromptTo = useChatStore((s) => s.sendPromptTo);
+  const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
+  // 塔忙（有成员在跑 / 会话回合在跑）→ 写操作禁用。
+  // 新语义下投递 = steer 进当前回合（会与塔正在做的事打架），故忙时不投写指令。
+  const towerBusy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting';
+  }) || (useChatStore((s) => s.ui[sessionId]?.towerRunning ?? 0) > 0);
+  // 1s 走针（与 GoalBar / RaceStatusPill 等全仓 11 处相对时间读数同口径）：
+  // 「数据截至 X 前」**必须自己走针**，否则渲染期取一次 Date.now() 就永久冻结
+  //（下次无关重渲染才诈尸跳变）—— 那是「把快照当实时」的假读数，正是本组件头
+  // 注释声明的禁忌。**仅在有快照时挂定时器**（无快照不显示年龄，不必空跑），
+  // 卸载清理。Hook 无条件顶层执行（hooks-guard 硬性守卫），绝不放进条件分支。
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const hasAge = snapshot?.status === 'ok';
+  useEffect(() => {
+    if (!hasAge) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [hasAge]);
+  // 展开时强制重拉一次快照（用户主动看 = 要最新）。
+  useEffect(() => {
+    if (open) void refreshTower(sessionId);
+  }, [open, sessionId, refreshTower]);
+
+  if (!view) return null;
+  // 签名与视图**同源**（view.signature 由 buildTowerRailView 内算出）——
+  // 不再自己调一次 towerRailSignature，避免两处判据分叉。
+  const signature = view.signature;
+  const degrade = towerDegradeReason(snapshot);
+  // 年龄用走针读数（不是渲染期一次性 Date.now()）。
+  const ageMs = towerSnapshotAgeMs(snapshot, nowTick);
+  const counts = view.counts;
+  const segments = towerStatusSegments(counts);
+
+  /** 投递塔的官方提示词（与 kimi TUI/Web 的 `/tower status` 同款自然语言投递）：
+   *  塔的 mission 数据没有 REST 面，官方两个客户端都是「让 agent 自己去调 TowerStatus」，
+   *  故本程序沿用同一路径 —— 不自己发明塔的 API。 */
+  const report = (): void => {
+    if (archived) return;
+    void sendPromptTo(sessionId, 'Report the current tower status: call TowerStatus and give a compact summary.');
+  };
+
+  /** 收尾（TowerTeardown）：同样走自然语言投递 —— 官方 `/tower teardown` 就是这么做的。
+   *  引擎的 TowerTeardown 会保护在跑 agent 的 worktree（force 也不可覆盖）、
+   *  保留分支与 `.tower/comms/`，故不是破坏性操作。 */
+  const teardown = (): void => {
+    if (archived || towerBusy) return;
+    void sendPromptTo(
+      sessionId,
+      'Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.',
+    );
+  };
+
+  return (
+    <div className="group border-b border-line bg-bg-panel">
+      {/* pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
+          各类行条右侧对齐贯通，勿改）。 */}
+      <div className="relative flex items-center gap-2 py-1.5 pl-3 pr-8 text-[12px]">
+        <button
+          onClick={() => setOpen(!open)}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
+        >
+          <ChevronRight
+            size={12}
+            className={`shrink-0 self-center text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
+          />
+          <span className="shrink-0 self-center text-accent">
+            <TowerGlyph size={12} />
+          </span>
+          <span className="shrink-0 font-medium leading-[19px] text-ink">{t('towerRailTitle')}</span>
+          {snapshot?.base && (
+            <span className="shrink-0 self-center rounded-md border border-line bg-bg-input px-1.5 font-mono text-[10.5px] leading-[16px] text-ink-soft">
+              {snapshot.base}
+            </span>
+          )}
+          {/* 摘要：任务计数分段 + 在跑数。**只显示真实的**：没有快照就只显示在跑数，
+              绝不为「看起来完整」而编造 mission 计数。 */}
+          <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-faint">
+            {counts.total > 0 && (
+              <>
+                {t('towerRailMissions', { n: counts.total })}
+                {segments.length > 0 && ' · '}
+                {segments.map((s) => `${towerStatusEmoji(s.status)}${String(s.n)}`).join(' ')}
+                {view.runningMembers > 0 && ' · '}
+              </>
+            )}
+            {view.runningMembers > 0 && (
+              <span className="text-accent">{t('towerRailRunning', { n: view.runningMembers })}</span>
+            )}
+            {counts.total === 0 && view.runningMembers === 0 && t('towerRailIdle')}
+          </span>
+        </button>
+        <Tip content={t('towerRailDismissHint')}>
+          <button
+            onClick={() => dismiss(sessionId, signature)}
+            aria-label={t('towerRailDismissHint')}
+            className="absolute right-1 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
+          >
+            <X size={12} />
+          </button>
+        </Tip>
+      </div>
+
+      <CollapsibleGroup expanded={open}>
+        <div className="border-t border-line/60 px-3 pb-2.5 pt-2">
+          {degrade ? (
+            <div className="py-1 text-[11.5px] leading-5 text-ink-faint">{t(towerDegradeKey(degrade))}</div>
+          ) : !view.hasBoard ? (
+            <div className="py-1 text-[11.5px] leading-5 text-ink-faint">{t('towerRailNoBoard')}</div>
+          ) : (
+            <div className="max-h-[440px] space-y-3 overflow-auto">
+              {/* ---- 任务 ---- */}
+              <TowerSection title={t('towerSectionMissions')} n={counts.total}>
+                {snapshot?.missions.map((m) => (
+                  <div key={m.id}>
+                    <div className="flex items-center gap-2 py-0.5">
+                      <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
+                        {towerStatusEmoji(m.status)}
+                      </span>
+                      <span className="w-7 shrink-0 font-mono text-[10.5px] leading-[18px] text-ink-faint">{m.id}</span>
+                      {/* 长标题截断必须有 Tip 兜住（Tooltip 契约：截断文本不得无可达全文）。 */}
+                      <Tip content={m.title} onlyOverflow>
+                        <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px] text-ink">
+                          {m.title}
+                        </span>
+                      </Tip>
+                      {m.tasksTotal > 0 && (
+                        <span className="shrink-0 font-mono text-[10.5px] leading-[18px] tabular-nums text-ink-faint">
+                          {m.tasksDone}/{m.tasksTotal}
+                        </span>
+                      )}
+                      <span className="w-[74px] shrink-0 truncate text-right text-[11px] leading-[18px] text-ink-faint">
+                        {m.status}
+                      </span>
+                    </div>
+                    {/* blocker 是**唯一需要人介入**的信号（塔自己解不开才会记它），
+                        必须显示 —— 只显「🔴 blocked」而不说卡在哪，看板就答不了
+                        「我该做什么」。多条时按 blockerCount 标 +N。 */}
+                    {m.blocker && (
+                      <div className="flex items-start gap-2 pb-0.5 pl-[22px]">
+                        <span className="shrink-0 text-[10.5px] leading-[16px] text-warn">
+                          {m.blockerCount > 1 ? t('towerBlockerMore', { n: m.blockerCount }) : t('towerBlocker')}
+                        </span>
+                        <Tip content={m.blocker} onlyOverflow>
+                          <span className="min-w-0 flex-1 truncate text-[10.5px] leading-[16px] text-ink-soft">
+                            {m.blocker}
+                          </span>
+                        </Tip>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </TowerSection>
+
+              {/* ---- 成员 ---- */}
+              {view.snapshot && view.snapshot.roster.length > 0 && (
+                <TowerSection title={t('towerSectionRoster')} n={view.snapshot.roster.length}>
+                  {view.snapshot.roster.map((r) => {
+                    const unexpected = rosterUnexpectedDeath(r);
+                    return (
+                      <div key={r.name} className="flex items-center gap-2 py-0.5">
+                        <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
+                          {r.died ? (r.stoppedByUser ? '🛑' : '💀') : '●'}
+                        </span>
+                        <Tip content={r.name} onlyOverflow>
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-[18px] text-ink">
+                            {r.name}
+                          </span>
+                        </Tip>
+                        <span className="w-[54px] shrink-0 text-[10.5px] leading-[18px] text-ink-faint">{r.kind}</span>
+                        <Tip content={r.missionId ?? r.reviewTarget ?? '—'} onlyOverflow>
+                          <span className="min-w-0 flex-1 truncate text-right text-[11px] leading-[18px] text-ink-faint">
+                            {r.missionId ?? r.reviewTarget ?? '—'}
+                          </span>
+                        </Tip>
+                        {unexpected && (
+                          <Tip content={t('towerRosterDiedHint')}>
+                            <span className="shrink-0 cursor-help text-[10.5px] leading-[18px] text-warn">
+                              {t('towerRosterDied')}
+                            </span>
+                          </Tip>
+                        )}
+                        {r.stoppedByUser && (
+                          <Tip content={t('towerRosterStoppedHint')}>
+                            <span className="shrink-0 cursor-help text-[10.5px] leading-[18px] text-ink-faint">
+                              {t('towerRosterStopped')}
+                            </span>
+                          </Tip>
+                        )}
+                      </div>
+                    );
+                  })}
+                </TowerSection>
+              )}
+
+              {/* ---- 评审闸门 ---- */}
+              {view.snapshot && view.snapshot.reviewGate.length > 0 && (
+                <TowerSection title={t('towerSectionReview')} n={view.snapshot.reviewGate.length}>
+                  {view.snapshot.reviewGate.map((g) => (
+                    <div key={g.target} className="flex items-center gap-2 py-0.5">
+                      <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
+                        {reviewGateClean(g.status) ? '✓' : '!'}
+                      </span>
+                      <Tip content={g.target} onlyOverflow>
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-[18px] text-ink">
+                          {g.target}
+                        </span>
+                      </Tip>
+                      <span className="shrink-0 font-mono text-[10.5px] leading-[18px] tabular-nums text-ink-faint">
+                        r{g.round}
+                      </span>
+                      <Tip content={`${g.status} · ${g.merge}`} onlyOverflow>
+                        <span className="w-[92px] shrink-0 truncate text-right text-[11px] leading-[18px] text-ink-faint">
+                          {g.status} · {g.merge}
+                        </span>
+                      </Tip>
+                    </div>
+                  ))}
+                </TowerSection>
+              )}
+
+              {/* ---- 收件箱 / 发现 ---- */}
+              {view.snapshot && (view.snapshot.inboxCount > 0 || view.snapshot.findingsCount > 0) && (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line/60 pt-1.5 text-[11px] leading-[18px] text-ink-faint">
+                  {view.snapshot.inboxCount > 0 && (
+                    // **「条消息」不是「条未读」**：塔自身的已读水位线在引擎侧不可得
+                    //（caller 名 tower 不在 roster，markInboxRead 静默返回），
+                    // 写「未读」就是造假。
+                    <span>{t('towerInboxCount', { n: view.snapshot.inboxCount })}</span>
+                  )}
+                  {view.snapshot.findingsCount > 0 && (
+                    <span>{t('towerFindingsCount', { n: view.snapshot.findingsCount })}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 新鲜度标注：快照层只在塔动作时更新，必须如实告诉用户「这是多久前的」。 */}
+          <div className="mt-1.5 flex items-center gap-2 border-t border-line/60 pt-1.5 text-[10.5px] leading-[16px] text-ink-faint">
+            {ageMs !== null && <span>{t('towerSnapshotAge', { age: fmtDurationShort(ageMs) })}</span>}
+            <span className="flex-1" />
+            <span>{t('towerSnapshotHint')}</span>
+          </div>
+          {/* 操作行：汇报（只读语义，恒可用）/ 收尾（写语义，塔忙时禁用）。
+              收尾缺失会让用户以为「关塔 = 收尾」—— 实际 setTower(false) 只退出塔模式，
+              不拆 worktree、不删分支（引擎的 TowerTeardown 才做，且它在塔**自己的回合**
+              里执行）。故这里给出口，且**塔忙时禁用**：新语义下投递 = steer 进当前回合，
+              会与塔正在做的事打架。 */}
+          <div className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 border-t border-line/60 pt-1.5">
+            {towerBusy && (
+              <span className="mr-auto flex items-center gap-1 text-[10.5px] leading-[16px] text-ink-faint">
+                <BrandSpinner size={11} color="var(--ink-faint)" />
+                {t('towerBusyHint')}
+              </span>
+            )}
+            {!towerBusy && <span className="mr-auto" />}
+            <button
+              onClick={report}
+              disabled={archived}
+              className="rounded-full px-2.5 py-1 text-[11.5px] font-medium leading-[18px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
+            >
+              {t('towerRailReport')}
+            </button>
+            <Tip content={towerBusy ? t('towerTeardownBusy') : t('towerTeardownHint')}>
+              <button
+                onClick={teardown}
+                disabled={archived || towerBusy}
+                className="rounded-full border border-line px-2.5 py-1 text-[11.5px] font-medium leading-[18px] text-ink-soft transition hover:border-accent hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {t('towerTeardown')}
+              </button>
+            </Tip>
+          </div>
+        </div>
+      </CollapsibleGroup>
+    </div>
+  );
+}
+
+/** 分组标题行 + 计数胶囊 + 刚性列内容（照 TeamRosterCard 的排版手法）。
+ *  ⚠ 标题行用 `items-center`（不是 `items-baseline`）—— 行首是含 svg 的定宽槽，
+ *  用 baseline 会让文字下沉 2px（契约 18）。 */
+function TowerSection({
+  title,
+  n,
+  children,
+}: {
+  title: string;
+  n: number;
+  children: React.ReactNode;
+}): JSX.Element {
+  return (
+    <div className="space-y-0.5">
+      <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-soft">
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">
+          {n}
+        </span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** 塔图标字形已抽到 `./TowerGlyph`（Composer 的 TowerToggle 共用同一份）。 */

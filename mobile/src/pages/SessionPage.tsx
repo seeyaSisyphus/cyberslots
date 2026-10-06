@@ -14,8 +14,8 @@ import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHan
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
-import { ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
+import { ENGINE_LABELS, planModeSupported, type EngineId } from '@shared/types';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -65,6 +65,7 @@ import { resolveVisiblePlan } from '@shared/planVisibility';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useContextOverflowView, ContextOverflowPill } from '../components/ContextOverflowPill';
+import { TowerPill, useTowerPillView } from '../components/TowerPill';
 import { RaceHorse } from '../components/RaceHorse';
 import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
@@ -1538,11 +1539,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 中途替换能力（codex）：busy 时 goal 提交跳过 FIFO 直发 session.goalSet 替换
   // 原 goal 继续任务（桌面 Composer 同语义）；不支持的引擎 busy 提交仍排队。
   const goalLiveEdit = runtime?.capabilities?.goalLiveEdit ?? session?.engine === 'codex';
-  // Plan 轴门控（与桌面 Composer 的 planSupported 同源同表）：dsh 恒 false ——
-  // 本程序未接其 plan 通道（standard 的 plan-mode 走 exit_plan_mode 工具 +
-  // user-questions 审批，与 planMode 这一独立开关不是同一机制）。缺这道门时
-  // 手机端会渲染一个永远无效的开关（点了走完 60s 往返只弹「不支持」toast）。
-  const planCapable = session ? PLAN_MODE_SUPPORT[session.engine as keyof typeof PLAN_MODE_SUPPORT] !== false : false;
+  // Plan 轴门控（与桌面 Composer 的 planSupported 同源同表）：dsh 按 preset
+  // 分档 —— minimal 未挂载 plan-mode（恒不支持），standard/ptc/cordis 可支持。
+  // 缺这道门时手机端会渲染一个永远无效的开关（点了走完 60s 往返只弹「不支持」toast）。
+  const planCapable = session ? planModeSupported(session.engine as EngineId, session.agentPreset) : false;
   useEffect(() => setGoalMode(false), [sessionId]);
   useEffect(() => {
     if (!goalMode) setShowGoalTip(false);
@@ -1626,6 +1626,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       ? runtime.shadowRefusal
       : null;
   const showShadowRefusalPill = !!shadowRefusal && !effectiveArchivedView;
+  // ── 塔（Tower，kimi 多 Agent 编排）──
+  // 可见性/签名唯一真源在 @shared/towerRail（双端共用，契约 24）；手机端只读展示。
+  const towerActive = runtime?.tower === true;
+  const towerSnapshot = runtime?.towerSnapshot;
+  const towerView = useTowerPillView(sessionId, towerActive, towerSnapshot, runtime?.towerRunning ?? 0);
+  const showTowerPill = !!towerView && !effectiveArchivedView;
   // ── 上下文超窗（派生状态：占用 > 当前模型窗口）──
   // 与桌面 ContextOverflowRail 同源同语义（runtime.usage ← 桌面 usage.update +
   // 冷启动种子）；切回大窗口/压缩完成即消失，绝不落对话流（旧实现写系统公告，
@@ -3961,6 +3967,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     showGoalPill ||
     showLivePill ||
     showChangesPill ||
+    showTowerPill ||
     showShadowRefusalPill ||
     showCtxOverflowPill;
   const railsVis = useEnterLeave(railsActive, 200);
@@ -4358,6 +4365,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (!silentError) {
         // 队列自动补发走 silentError：失败反馈由 sendHead 按退避节流，防刷屏。
         if (code === 4003) showToast('会话已关闭');
+        // file_attachment（文件引用魔法贴）必须先于图片附件判定：它的 message 是
+        // `invalid_params: file_attachment`，同样含 'attachment' 子串，若被图片分支
+        // 先接住，用户会看到「图片过大或格式不支持」这种与事实无关的误导文案
+        //（真实原因通常是引用路径已不在工作区内/文件被删）。提示带上出错的那条引用
+        //（主进程 data.path 优先；旧桌面回落本次发送的第一个引用），否则用户不知道
+        // 该删哪个胶囊。
+        else if (code === -32602 && err instanceof RpcError && err.message.includes('file_attachment')) {
+          const bad = (err as { data?: { path?: unknown } }).data?.path;
+          const shown = typeof bad === 'string' && bad ? bad : (files?.[0] ?? '');
+          showToast(shown ? translate('fileOpenUnavailable', { path: shown }) : translate('fileOpenUnavailable', { path: '-' }));
+        }
         else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) showToast('图片过大或格式不支持');
         // 发送类文本已无产品级字数上限（2026-09-28）；撞到传输层护栏（8M 字符）
         // 属异常，必须如实报出原因而不是笼统的「发送失败」。
@@ -5691,13 +5709,38 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 onOpen={() => setShowLive(true)}
               />
             )}
+            {/* 塔（Tower）行条（桌面 TowerRail 同构）：会话级后台编排态势，
+                排在赛马之后、影子 git 判拒之前（与桌面同一相对位置）。 */}
+            {showTowerPill && (
+              <TowerPill
+                sessionId={sessionId}
+                tower={towerActive}
+                snapshot={towerSnapshot}
+                runningMembers={runtime?.towerRunning ?? 0}
+                onReport={() => {
+                  // 与桌面同一自然语言投递（塔没有 REST 面，官方 TUI/Web 也是
+                  // 让 agent 自己去调 TowerStatus —— 不自己发明塔的 API）。
+                  void client
+                    .call(
+                      'session.send',
+                      {
+                        sessionId,
+                        text: 'Report the current tower status: call TowerStatus and give a compact summary.',
+                      },
+                      60_000,
+                    )
+                    .catch(() => showToast(translate('failed')));
+                }}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill}
+              />
+            )}
             {/* 影子 git 判拒行条（桌面 ShadowGitRail 同构）：工作区级能力状态，排变更条之前
                 （「能力缺失」先于「有改动」）；整行点按展开说明，左滑隐藏。 */}
             {showShadowRefusalPill && shadowRefusal && (
               <ShadowGitPill
                 sessionId={sessionId}
                 refusal={shadowRefusal}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showTowerPill}
               />
             )}
             {/* 上下文超窗行条（桌面 ContextOverflowRail 同构）：派生状态，整行点按
@@ -5707,7 +5750,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 used={ctxOverflow.used}
                 size={ctxOverflow.size}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill}
               />
             )}
             {/* 变更行条：存在代码变更时浮现，整行点按直达变更抽屉；X 关闭后有新变更自动重现。 */}
@@ -5715,7 +5758,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <ChangesStatusPill
                 sessionId={sessionId}
                 entries={changes}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showCtxOverflowPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill}
                 onOpen={() => void openChangesSheet()}
               />
             )}
@@ -6025,7 +6068,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                             })()}
 
                             {/* 计划模式：引擎无 Plan 轴时整行隐藏（与桌面 Composer
-                                的 planSupported 同表门控；dsh 恒 false）。 */}
+                                的 planSupported 同表门控；dsh 按 preset 分档，
+                                minimal 不支持）。 */}
                             {planCapable && (
                             <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
                               <span className="flex h-5 w-5 shrink-0 items-center justify-center">
