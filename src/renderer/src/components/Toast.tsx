@@ -10,6 +10,7 @@ import { CircleAlert, CircleCheck, Info, TriangleAlert } from 'lucide-react';
 
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useToastStore, type ToastItem, type ToastKind } from '../store/toastStore';
+import { useTopOverlaySlot } from '../store/topOverlayStore';
 
 const DEFAULT_TOAST_DURATION = 3000;
 
@@ -31,6 +32,9 @@ export default function Toast(): JSX.Element | null {
   const active = useToastStore((s) => s.active);
   const dismiss = useToastStore((s) => s.dismiss);
   const { menuOpen, leaving } = useMenuAnimation(active !== null);
+  // 顶部通知位单槽仲裁：Toast 优先级最高，占位时其它顶部通知（网页通知等）排队。
+  // 本组件无需读返回值（恒最高优先级、自己永远持有槽位），只做占位声明。
+  useTopOverlaySlot('toast', menuOpen);
   const lastActiveRef = useRef<ToastItem | null>(active);
   const [isHovered, setIsHovered] = useState(false);
 

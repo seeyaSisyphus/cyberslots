@@ -33,6 +33,7 @@ import NotificationCenterButton from './components/NotificationCenterButton';
 import { DeviceOverloadBadge } from './components/DeviceOverloadBadge';
 import NotificationBanner from './components/NotificationBanner';
 import SettingEffectToast from './components/SettingEffectToast';
+import WebNotifyStack from './components/WebNotifyStack';
 import Toast from './components/Toast';
 import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
@@ -351,6 +352,7 @@ export default function App(): JSX.Element {
       <ControlGlow />
       <NotificationBanner />
       <SettingEffectToast />
+      <WebNotifyStack />
       <Toast />
       <WelcomeOverlay />
 

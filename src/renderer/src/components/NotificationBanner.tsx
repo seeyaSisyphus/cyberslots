@@ -1,47 +1,55 @@
 /**
- * NotificationBanner — 窗口聚焦期新通知的轻量浮出气泡（右下角）。
+ * NotificationBanner — 窗口聚焦期新通知的轻量浮出气泡（**顶部居中**）。
  * 聚焦时主进程不弹 OS toast，改由这里浮出 4.5s 自动消失；点击定位会话
  * 并消失。仅在 store.banner 非空时渲染，同一时间最多一条。
+ *
+ * 位置与 Toast 同区（`fixed inset-x-0 top-12`）：程序内的瞬态提示一律顶部居中，
+ * 经 `topOverlayStore` 单槽仲裁，同刻只显示一条。失焦时那个**屏幕右下角**的
+ * 品牌化小窗是主进程独立窗口，与本组件无关。
+ *
+ * 形态是**紧凑卡片**（语义图标 + 标题 + 正文两行），无品牌头 —— 用户在程序里，
+ * 不需要「谁发的」那层信息（那是给程序外小窗用的）。
  */
 
 import { useEffect, useRef } from 'react';
-import { X } from 'lucide-react';
-import { BrandMark } from './brand';
+import { CircleAlert, CircleCheck, CircleHelp, Clock, Target, X } from 'lucide-react';
 
 import type { NotificationCenterItem, NotificationKind } from '@shared/types';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
-import { useDockWebInset } from '../hooks/useDockWebInset';
+import { useTopOverlaySlot } from '../store/topOverlayStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { IconButton } from './IconButton';
 
 const BANNER_MS = 4_500;
 
-
-/** 左侧色条 — 按 kind 区分语义色。 */
-const KIND_COLOR: Record<NotificationKind, string> = {
-  taskComplete: 'bg-ok',
-  question: 'bg-accent',
-  error: 'bg-err',
-  goal: 'bg-accent',
-  cron: 'bg-ink-faint',
+/** 左侧语义图标 — 按 kind 区分（对齐程序内 Toast 的图标语言）。 */
+const KIND_ICON: Record<NotificationKind, { Icon: typeof CircleCheck; cls: string }> = {
+  taskComplete: { Icon: CircleCheck, cls: 'text-ok' },
+  question: { Icon: CircleHelp, cls: 'text-accent' },
+  error: { Icon: CircleAlert, cls: 'text-err' },
+  goal: { Icon: Target, cls: 'text-accent' },
+  cron: { Icon: Clock, cls: 'text-ink-faint' },
 };
 
 export default function NotificationBanner(): JSX.Element | null {
   const t = useT();
   const banner = useNotificationStore((s) => s.banner);
   const dismiss = useNotificationStore((s) => s.dismissBanner);
-  const dockInset = useDockWebInset();
+  // 顶部通知位单槽仲裁（与 Toast / 进度卡 / 设置提示 / 网页通知共享一条通道）。
+  const granted = useTopOverlaySlot('banner', banner != null);
   const timer = useRef<ReturnType<typeof setTimeout>>();
 
   useEffect(() => {
-    if (banner) {
+    // 只在真正拿到顶部槽位时才起倒计时：被更高优先级通知压住期间若照常计时，
+    // 会在用户看到之前就被 dismiss（瞬态气泡静默丢失）。
+    if (banner && granted) {
       timer.current = setTimeout(dismiss, BANNER_MS);
       return () => clearTimeout(timer.current);
     }
-  }, [banner, dismiss]);
+  }, [banner, granted, dismiss]);
 
-  if (!banner) return null;
+  if (!banner || !granted) return null;
 
   const onPick = (item: NotificationCenterItem): void => {
     if (!item.read) void useNotificationStore.getState().markRead(item.id);
@@ -49,36 +57,37 @@ export default function NotificationBanner(): JSX.Element | null {
     dismiss();
   };
 
+  const { Icon: KindIcon, cls: kindCls } = KIND_ICON[banner.kind];
+
   return (
-    <div style={{ right: 20 + dockInset }} className="pointer-events-auto fixed bottom-5 z-50 flex w-[360px] animate-[banner-in_.3s_ease-out] flex-col overflow-hidden rounded-none border border-line bg-bg-panel shadow-xl">
-      <div className="flex items-baseline gap-1.5 border-b border-line/50 px-3 py-2">
-        <BrandMark size={16} className="shrink-0 self-center text-accent" />
-        <span className="text-[11.5px] font-semibold leading-[27px] tracking-wide text-ink-soft">CyberSlots</span>
+    <div
+      role="status"
+      aria-live="polite"
+      className="pointer-events-none fixed inset-x-0 top-12 z-[70] flex justify-center px-4 select-none"
+    >
+      <div className="pointer-events-auto flex w-full max-w-[560px] animate-[banner-in_.3s_ease-out] flex-col overflow-hidden rounded-xl border border-line bg-bg-panel shadow-2xl">
+        {/* 内容行：语义图标 + 标题/正文 + 关闭（无品牌头，紧凑卡片） */}
+        <div className="flex min-w-0 items-start gap-2 px-3 py-2">
+          <KindIcon size={14} className={`mt-0.5 shrink-0 ${kindCls}`} />
+
+          {/* 主体：可点击跳转 */}
+          <button onClick={() => onPick(banner)} className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
+            <span className="w-full truncate text-[12.5px] font-semibold leading-[18px] text-ink">{banner.title}</span>
+            {banner.body && (
+              <span className="line-clamp-2 w-full text-[11.5px] leading-[16px] text-ink-soft">{banner.body}</span>
+            )}
+          </button>
+
+          <IconButton
+            onClick={dismiss}
+            bare
+            label={t('close')}
+            className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <X size={12} />
+          </IconButton>
+        </div>
       </div>
-
-      {/* 内容行：色条 + 文字 */}
-      <div className="flex min-w-0 flex-1">
-        {/* 左侧语义色条 */}
-        <div className={`w-1 shrink-0 ${KIND_COLOR[banner.kind]}`} />
-
-        {/* 主体：可点击跳转 */}
-        <button onClick={() => onPick(banner)} className="flex min-w-0 flex-1 flex-col gap-1 px-4 py-3.5 text-left">
-          <span className="w-full text-[15px] font-semibold leading-[21px] text-ink">{banner.title}</span>
-          {banner.body && (
-            <span className="w-full text-ui text-ink">{banner.body}</span>
-          )}
-        </button>
-      </div>
-
-      {/* 关闭按钮 */}
-      <IconButton
-        onClick={dismiss}
-        bare
-        label={t('close')}
-        className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-      >
-        <X size={14} />
-      </IconButton>
     </div>
   );
 }

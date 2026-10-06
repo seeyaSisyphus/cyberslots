@@ -464,6 +464,7 @@ function sanitizeBrowserSettings(raw: unknown): WebBrowserSettings {
     annotateDefaultAction: s.annotateDefaultAction === 'collect' ? 'collect' : d.annotateDefaultAction,
     envAnnotateConfirm: typeof s.envAnnotateConfirm === 'boolean' ? s.envAnnotateConfirm : d.envAnnotateConfirm,
     passwordManager: typeof s.passwordManager === 'boolean' ? s.passwordManager : d.passwordManager,
+    pageNotifications: typeof s.pageNotifications === 'boolean' ? s.pageNotifications : d.pageNotifications,
     permissions: sanitizeWebPermissions(s.permissions, d.permissions),
     ntlmWhitelist: typeof s.ntlmWhitelist === 'string' ? s.ntlmWhitelist : d.ntlmWhitelist,
     popupBounds:
@@ -663,6 +664,7 @@ const DEFAULTS: AppSettings = {
     envAnnotateConfirm: true,
     ntlmWhitelist: '',
     passwordManager: true,
+    pageNotifications: true,
     permissions: {
       geolocation: 'ask',
       notifications: 'ask',
