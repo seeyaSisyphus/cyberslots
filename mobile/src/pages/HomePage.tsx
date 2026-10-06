@@ -345,7 +345,6 @@ function PositionGroupHeader({
   collapsed,
   onToggle,
   onOpenSettings,
-  onOpenFolders,
   onNewChat,
   swipeOpen,
   onSwipeOpenChange,
@@ -355,8 +354,6 @@ function PositionGroupHeader({
   onToggle: () => void;
   /** 工作区设置框（仅工作区组）：**左滑**露出的 ⚙ 圆钮与深滑贯穿共用同一出口。 */
   onOpenSettings?: () => void;
-  /** 目录清单浮层（仅工作区组）：组头「×N」微标出口 —— 只读目录，不含重命名等设置项。 */
-  onOpenFolders?: () => void;
   /** 在该组 cwd 下新建对话：**右滑**露出的 ✦ 圆钮与深滑贯穿共用同一出口。 */
   onNewChat?: () => void;
   /** 展开停留态（全局单行互斥，由父级 activeSwipeId 持有）。 */
@@ -847,28 +844,13 @@ function PositionGroupHeader({
               {group.label}
             </span>
             {isWorkspace && folderCount > 1 && (
+              /* 「×N」是**纯展示**信息微标（N 个目录）——不绑任何点击/键盘动作，
+                 点击落点归整行折叠热区。此前它可点弹目录浮层，但紧邻组名、
+                 与折叠热区重叠，实测极易误触（用户反馈「太容易误触了」）。
+                 目录清单改由左滑露出的 ⚙ / 深滑贯穿进入的设置窗承载。 */
               <span
-                role="button"
-                tabIndex={0}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  haptics.impact('light');
-                  // 「×N」的语义就是「N 个目录」——点它只看目录清单，
-                  // 不再弹含重命名的完整设置窗（设置走左滑露出的 ⚙ / 深滑贯穿）。
-                  if (onOpenFolders) onOpenFolders();
-                  else onOpenSettings?.();
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (onOpenFolders) onOpenFolders();
-                    else onOpenSettings?.();
-                  }
-                }}
-                className="shrink-0 cursor-pointer text-[10.5px] font-normal tabular-nums transition active:opacity-60"
+                className="shrink-0 text-[10.5px] font-normal tabular-nums"
                 style={{ color: 'var(--ink-faint)' }}
-                aria-label={t('workspaceFoldersTitle')}
                 title={t('workspaceFolderCount', { n: folderCount })}
               >
                 ×{folderCount}
@@ -1091,8 +1073,6 @@ export default function HomePage(): JSX.Element {
   // 工作区组左滑菜单：renaming/removing 是两级浮层（重命名输入、移除确认），
   // 各自压独立返回栈帧（契约 59：父子弹层不得共用单 entry）。
   const [wsMenu, setWsMenu] = useState<WorkspaceRef | null>(null);
-  /** 组头「×N」微标弹出的**只读目录清单**浮层（与设置窗分开：不含重命名等设置项）。 */
-  const [wsFolders, setWsFolders] = useState<WorkspaceRef | null>(null);
   const [wsRenaming, setWsRenaming] = useState<{ id: string; name: string } | null>(null);
   const [wsRenameDraft, setWsRenameDraft] = useState('');
   const [wsBusy, setWsBusy] = useState(false);
@@ -1168,8 +1148,6 @@ export default function HomePage(): JSX.Element {
   useBackIntercept(!!trustAsk, () => setTrustAsk(null), { modal: 'home-trust' });
   // 工作区两级浮层各自独立栈帧：返回键先进后出（关子级不消费父级 entry）。
   useBackIntercept(!!wsMenu, () => setWsMenu(null), { modal: 'home-ws-menu' });
-  // 「×N」目录清单浮层：独立栈帧（与设置窗同为一级浮层，互不消费对方的 entry）。
-  useBackIntercept(!!wsFolders, () => setWsFolders(null), { modal: 'home-ws-folders' });
   useBackIntercept(!!wsRenaming, () => setWsRenaming(null), { modal: 'home-ws-rename' });
 
 
@@ -1510,23 +1488,20 @@ export default function HomePage(): JSX.Element {
   const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
   const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
   const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, workspaces, sortKey, isZh ? '聊天' : 'Chats') : []), [regularSessions, workspaces, groupByProject, sortKey, isZh]);
-  // 工作区浮层的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
+  // 工作区设置窗的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
   // 组（`groups` 由非置顶会话构成，置顶成员会被漏掉）。
-  // 设置窗（wsMenu）与「×N」目录清单（wsFolders）互斥打开，共用同一份目录数据源
-  // —— 目录清单三源兜底的逻辑只允许有一份（契约 202：禁止半迁移/抄两份）。
-  const activeWsPanel = wsMenu ?? wsFolders;
   const wsSessions = useMemo(() => {
-    if (!activeWsPanel) return [];
-    return visible.filter((s) => s.workspaceId === activeWsPanel.id);
-  }, [activeWsPanel, visible]);
+    if (!wsMenu) return [];
+    return visible.filter((s) => s.workspaceId === wsMenu.id);
+  }, [wsMenu, visible]);
   // 目录清单三源兜底（用户实测踩坑：旧桌面只发 workspaceId + workspaceRoots，
   // 实体不带 folders，只认 folders 会让清单整块空白）：
   //   ① 新桌面下发的实体 folders（权威，含未开会话的空目录）；
   //   ② 会话 workspaceRoots 反推（旧桌面唯一可用来源）；
   //   ③ 会话 cwd 反推（连 workspaceRoots 都没有的极旧形态）。
   const wsDisplayFolders = useMemo(() => {
-    if (!activeWsPanel) return [];
-    if (activeWsPanel.folders && activeWsPanel.folders.length > 0) return activeWsPanel.folders;
+    if (!wsMenu) return [];
+    if (wsMenu.folders && wsMenu.folders.length > 0) return wsMenu.folders;
     const seen = new Set<string>();
     for (const s of wsSessions) {
       if (s.workspaceRoots && s.workspaceRoots.length > 0) {
@@ -1536,8 +1511,8 @@ export default function HomePage(): JSX.Element {
       }
     }
     return Array.from(seen);
-  }, [activeWsPanel, wsSessions]);
-  /** 目录清单渲染（设置窗与「×N」只读浮层共用同一份 —— 三源兜底逻辑不得抄两份）。 */
+  }, [wsMenu, wsSessions]);
+  /** 设置窗的目录清单渲染（目录三源兜底逻辑的唯一一份）。 */
   const renderWsFolders = (): JSX.Element => (
     <div>
       <div className="mb-1.5 flex items-center justify-between px-0.5 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
@@ -2019,14 +1994,6 @@ export default function HomePage(): JSX.Element {
                               }
                             : undefined
                         }
-                        onOpenFolders={
-                          ws
-                            ? () => {
-                                setActiveSwipeId(null);
-                                setWsFolders(ws);
-                              }
-                            : undefined
-                        }
                         onNewChat={actionTarget ? () => openGroupNewChat(actionTarget) : undefined}
                         swipeOpen={activeSwipeId === swipeKey}
                         onSwipeOpenChange={(open) => setActiveSwipeId(open ? swipeKey : null)}
@@ -2269,31 +2236,7 @@ export default function HomePage(): JSX.Element {
           </button>
         </div>
 
-        {/* 包含的项目目录列表（iOS Inset Grouped 一体化无框风格）——与「×N」浮层共用同一渲染 */}
-        {renderWsFolders()}
-      </Sheet>
-
-      {/* 组头「×N」微标：只读目录清单浮层（不含重命名等设置项）。
-          语义与微标一致（「N 个目录」）—— 设置窗收敛到左滑露出的 ⚙ / 深滑贯穿两个手势出口。 */}
-      <Sheet open={!!wsFolders} onClose={() => setWsFolders(null)} cardClassName="rounded-[22px]">
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
-            <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
-              <Ic name="layers" size={15} />
-            </span>
-            <span className="min-w-0 truncate text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
-              {wsFolders?.name ?? t('workspaceFoldersTitle')}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setWsFolders(null)}
-            aria-label={t('close')}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-          >
-            <X size={15} />
-          </button>
-        </div>
+        {/* 包含的项目目录列表（iOS Inset Grouped 一体化无框风格） */}
         {renderWsFolders()}
       </Sheet>
 

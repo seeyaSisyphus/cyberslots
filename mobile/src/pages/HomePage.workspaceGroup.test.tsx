@@ -83,6 +83,9 @@ describe('HomePage 工作区分组', () => {
     );
   /** 组行（左滑手势载体）：`.select-none` 根节点。 */
   const headerRow = (label: string): HTMLElement | null => headerByLabel(label)?.closest('.select-none') ?? null;
+  /** 组头「×N」目录数微标：**纯展示 span**（非按钮，故 buttonByText 匹配不到）。 */
+  const folderChip = (): HTMLElement | undefined =>
+    [...host.querySelectorAll<HTMLElement>('span')].find((s) => /^×\d+$/u.test((s.textContent ?? '').trim()));
 
   /** 模拟一次横向拖拽（touchstart → touchmove → touchend），与 SessionCard 用例同款。
    *  `release: false` 表示**不松手**（用于采样拖拽中途状态）。 */
@@ -213,22 +216,26 @@ describe('HomePage 工作区分组', () => {
     expect(headerByLabel('alpha')).toBeTruthy();
   });
 
-  it('「×N」微标可点：弹出成员清单（首个标注主目录），项目组无此微标', async () => {
+  it('「×N」微标是纯展示信息、不绑任何点击（防误触），项目组无此微标', async () => {
+    // 用户实测反馈「点击那个 ×4 太容易误触了」——微标紧邻组名、与整行折叠热区重叠，
+    // 故收敛为纯展示：不得带 role=button / tabIndex / onClick，点击落点归整行折叠热区。
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    const chip = buttonByText('×2');
-    expect(chip, '目录数微标应是可点按钮').toBeTruthy();
+    const chip = folderChip();
+    expect(chip, '目录数微标仍应渲染').toBeTruthy();
+    expect(chip!.getAttribute('role'), '不得再是按钮').toBeNull();
+    expect(chip!.getAttribute('tabindex'), '不得可聚焦').toBeNull();
+    // 点它不应弹出任何浮层（目录清单 / 设置窗都不弹）
     await click(chip);
-    const sheetText = host.textContent ?? '';
-    expect(sheetText).toContain('alpha');
-    expect(sheetText).toContain('beta');
-    expect(sheetText).toContain('主目录');
+    const text = host.textContent ?? '';
+    expect(text, '×N 不应弹目录清单').not.toContain('工作区目录');
+    expect(buttonByText('重命名'), '×N 不应弹设置窗').toBeUndefined();
   });
 
-  it('旧桌面形态（实体无 folders，只有会话 workspaceRoots）→ 目录清单仍完整', async () => {
+  it('旧桌面形态（实体无 folders，只有会话 workspaceRoots）→ 设置窗目录清单仍完整', async () => {
     // 实测回归：旧桌面 PublicSettings.workspaces 只有 id/name/folderCount，实体不带
     // folders；只认 folders 会让清单整块空白（用户报障「点开没显示具体包含哪个项目」）。
     useRemoteStore.setState({
@@ -236,7 +243,9 @@ describe('HomePage 工作区分组', () => {
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    await click(buttonByText('×2'));
+    // 设置窗只能经左滑手势进入（×N 已收敛为纯展示微标）
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
     const sheetText = host.textContent ?? '';
     expect(sheetText).toContain('alpha');
     expect(sheetText).toContain('beta');
@@ -253,7 +262,7 @@ describe('HomePage 工作区分组', () => {
       ],
     });
     await render();
-    // 设置窗现在只能经左滑手势进入（×N 已收敛为只读目录清单）
+    // 设置窗现在只能经左滑手势进入（×N 已收敛为纯展示微标）
     await swipe(headerRow('agents')!, 200, 130);
     await click(host.querySelector('button[aria-label="工作区设置"]'));
     const text = host.textContent ?? '';
@@ -443,7 +452,7 @@ describe('HomePage 工作区分组', () => {
     // 也不应有任何移除 RPC 发出
     expect(calls.some((c) => c.method === 'workspace.remove')).toBe(false);
   });
-  it('长按组头不弹任何面板（用户决策：长按不需要弹窗，设置走 ×N 微标 / 左滑）', async () => {
+  it('长按组头不弹任何面板（用户决策：长按不需要弹窗，设置走左滑）', async () => {
     vi.useFakeTimers();
     try {
       useRemoteStore.setState({
@@ -473,20 +482,22 @@ describe('HomePage 工作区分组', () => {
     }
   });
 
-  it('「×N」微标只弹只读目录清单，不弹含重命名的设置窗', async () => {
+  it('「×N」纯展示不可点：目录清单只经左滑手势进入设置窗查看', async () => {
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    await click(buttonByText('×2'));
+    // 微标本身不弹任何东西
+    await click(folderChip());
+    expect(host.textContent ?? '', '×N 不应弹目录清单').not.toContain('工作区目录');
+    // 目录清单改由左滑手势进入的设置窗承载
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
     const text = host.textContent ?? '';
-    // 目录清单照常呈现
     expect(text).toContain('工作区目录');
     expect(text).toContain('alpha');
     expect(text).toContain('主目录');
-    // 但设置项（重命名）不得出现在这条路径上 —— 设置收敛到左滑手势出口
-    expect(buttonByText('重命名'), '×N 不应再弹设置窗').toBeUndefined();
   });
 
   it('长按后拖动松手：不弹任何面板，位移干净归零', async () => {
