@@ -306,6 +306,7 @@ export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
    *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; hasMore?: boolean; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null; planProjection?: { active: boolean } | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number; time?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number; time?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
@@ -356,12 +357,15 @@ export type DshNormalizedEvent =
   /** WS 断连（换代前）广播：未决瀑布卡全清，重连后服务端重投重建。 */
   | { kind: 'eventsReset' }
   /** 宿主级 agent 错误（api-session/error emit：无回合位置的活体失败）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; hasMore?: boolean; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null }
   | { kind: 'agentError'; sessionId: string; message: string }
   /** dsh `todo/write` 全量待办快照（`tool-todo` 插件的 write 动作）。
    *  **整表替换**（last-write-wins，无 id / 无稳定身份）→ 空数组 = 清空清单。
    *  映射到 CyberSlots 的 `plan.update`（待办行条），与其余 5 家引擎的 todo 工具同构。 */
   | { kind: 'todoWrite'; sessionId: string; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>; seq?: number; time?: number }
+  /** dsh 的 `plan/mode` 会话事件（plan-mode 插件 append 的 {active} 全量替换）：
+   *  /plan 进、/plan off 出、exit_plan_mode 审批通过后都落一条。适配器据此
+   *  校正 Plan 开关 UI 态。 */
+  | { kind: 'planMode'; sessionId: string; active: boolean; seq?: number; time?: number }
   /** dsh 动态工作流（`workflow` 工具）的四条**持久**会话事件 —— 一次 run 的运行树
    *  唯一载体（dsh 自家 ui-workflow-run 也只认这四条）。与 Claude 的 `workflow_agent`
    *  快照不同：这里只有 label/phase/seq/childId/outcome，无 tokens/model 等富字段
@@ -517,7 +521,11 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     //（`SessionProjectionStateMap.todos`，`turn/start` 清空、write 整表覆盖），
     // 故与 goal 一样取它作权威恢复源。`null` = 引擎侧确无待办（与「缺键」不同）。
     const todosProjection = 'todos' in values ? parseTodosProjection(values.todos) : undefined;
+    // plan 投影（**权威**，同 goal/todos 的论证）：`plan/mode` 是尾部窗口里的
     // durable 事件，长会话重启后早已滚出 records 窗口 —— 只回放 records 恢复不出
+    // 「仍在计划态」（开关熄灭，模型实际仍受 plan 策略约束）。键缺席（preset 未
+    // 挂载 plan-mode，如 minimal；或旧版服务端）= undefined，调用方退回 records。
+    const planProjection = 'plan' in values ? parsePlanProjection(values.plan) : undefined;
     const events: DshNormalizedEvent[] = [];
     for (const record of Array.isArray(value.records) ? value.records : []) {
       const evt = normalizeHistoryRecord(sessionId, record);
@@ -529,7 +537,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // `hasMore` 是**服务端的截断声明**（快照是尾部窗口，true = 前面还有没取到的历史）。
     // 必须原样带出：子代理转录据此如实标 `tooLarge` —— 丢掉它会把「只看到尾部」
     // 伪装成「这就是全部」，而任务书恰好在被截掉的那一头。
-    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, ...(value.hasMore === true ? { hasMore: true } : {}), modelSelection, contextPressure, goalProjection, todosProjection };
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, ...(value.hasMore === true ? { hasMore: true } : {}), modelSelection, contextPressure, goalProjection, todosProjection, planProjection };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
   if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
@@ -651,6 +659,11 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       return normalizeGoalChange(sessionId, data);
     case 'todo/write':
       return normalizeTodoWrite(sessionId, event, data);
+    // plan 态回流（{active} 全量替换；/plan 进、/plan off 出、exit_plan_mode
+    // 审批通过都会落一条）—— 适配器据此校正 UI 的 Plan 开关，不信任命令回执
+    // 措辞。minimal 下无此事件（plan-mode 未挂载）。
+    case 'plan/mode':
+      return { kind: 'planMode', sessionId, active: data.active === true };
     // 动态工作流四事件（运行树唯一载体）：全部浅读，缺关键字段则降级 unknown
     // （不静默 —— 静默会让「运行树不出来」在 compatAudit 里毫无痕迹）。
     case 'tool-workflow/run-start': {
@@ -821,6 +834,18 @@ function parseTodosProjection(value: unknown): Array<{ content: string; status: 
     todos.push({ content, status: s === 'completed' ? 'completed' : s === 'in_progress' ? 'in_progress' : 'pending' });
   }
   return todos;
+}
+
+/**
+ * `projections.values.plan` → 是否处于计划态（`{active, pending}` 视图只取 `active`；
+ *  pending 由命令回执叙事，UI 无对应面）。**跨重启恢复的权威来源**，与 goal/todos
+ * 同一论证：`plan/mode` 是尾部窗口事件，长会话重启后早已滚出 records 窗口，
+ * 只回放 records 恢复不出「仍在计划态」。键缺席（preset 未挂载 plan-mode）由调用方
+ * 按 `undefined` 区分；载荷非对象时返回 null（不猜态）。
+ */
+function parsePlanProjection(value: unknown): { active: boolean } | null {
+  if (!isObj(value)) return null;
+  return { active: value.active === true };
 }
 
 /**

@@ -307,9 +307,11 @@ export interface RaceRoleMode {
  * claude 的 plan 是引擎级真只读沙箱（且适配器在 plan 下自动放行 can_use_tool
  * 的只读项，不会死锁），故与 codex 同走 planMode:true。
  * dsh 与 kimi 同组强制 `auto`：赛马无人值守跑长链路、泳道又没有审批操作区。
- * **注意 dsh 的只读约束性质与 claude 不同**：dsh 无 planMode 通道（本程序未接，
- * 见 PLAN_MODE_SUPPORT 表注释），且 dsh 会话的沙箱是 workspace-write（default/auto
- * 映射同一 preset，见 DshAdapter.assertPermissionPreset）—— 即**只读仅靠
+ * **注意 dsh 的只读约束性质与 claude 不同**：dsh 的 plan 态退出依赖
+ * user-questions 审批（无人点即挂），赛马泳道无此 UI —— 故只读角色主动不进
+ * plan（planMode:false，闸口 planModeSupported 不拦 standard）；且 dsh 会话的
+ * 沙箱是 workspace-write（default/auto 映射同一 preset，见
+ * DshAdapter.assertPermissionPreset）—— 即**只读仅靠
  * READONLY_GUARD 提示词护栏，无引擎强制**（与 kimi 同口径）。UI 层已放开只读角色
  * 选 dsh（2026-09-30，桌面 + 手机同步；模式附翼仍仅 Builder 渲染），此处按同口径
  * 兜底即可。

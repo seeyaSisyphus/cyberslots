@@ -18,9 +18,11 @@
  *   allowed-once —— preset 表没有 workspace-write+never 组合），yolo →
  *   danger-full-access（approval=never，无审批瀑布帧）。
  * - cyberslots 创建 dsh 会话时按 `opts.agentPreset` 指定 preset（standard/minimal/…；
- *   缺省由 dsh 侧 roster 默认兜底），创建后以响应实值回写 meta。适配器**不提供
- *   Plan 轴**（始终 planMode:false）—— 本程序未接 dsh 的 plan 通道（见
- *   PLAN_MODE_SUPPORT 表注释），与 preset 无关；/permission 仅由权限档映射。
+ *   缺省由 dsh 侧 roster 默认兜底），创建后以响应实值回写 meta。Plan 轴：
+ *   standard/ptc/cordis 挂载 plan-mode（`/plan` 进出 + `exit_plan_mode` 的
+ *   user-questions 审批，审批卡复用 CyberSlots 的 question 流），minimal 未挂载
+ *   —— 故闸口按 preset 分档（planModeSupported），适配器转发 `/plan` 命令，
+ *   态经 `plan/mode` 会话事件回流；/permission 仅由权限档映射。
  * - steer 确认：prompt 必带的 requestId 落库为 user/message 事件的
  *   source.rpcId，据此发 steer.confirmed（steerConfirmable = true）。
  * - 审批/提问 = $events 瀑布（approval/request、user-questions/request），
@@ -116,8 +118,9 @@ export interface DshAdapterOptions {
   /** 思考档（reasoningEffort 独立轴，随 selectModel 下发）。 */
   effort?: string;
   permissionMode?: PermissionMode;
-  /** 兼容旧调用：dsh 无 planMode 通道（standard 的 plan-mode 插件走 exit_plan_mode
-   *  工具 + user-questions 审批，不由本字段驱动），该值被忽略。 */
+  /** 会话初始 Plan 态（SessionMeta.planMode 的适配器侧落点）：为 true 时
+   *  start() 发 `/plan` 进入（minimal 会话由主进程闸口已兜为 false，不会到手
+   *  这一路）。热切换走 setPlanMode。 */
   planMode?: boolean;
   /** agent preset（standard/minimal/…）。缺省 = 不带该字段请求，由 dsh 侧 roster
    *  默认兜底。创建成功后会以**响应里的实际解析值**回写（见 createSessionOnce）——
@@ -228,6 +231,10 @@ export class DshAdapter implements EngineAdapter {
   private explicitModel: boolean;
   private effort: string | undefined;
   private mode: PermissionMode;
+  /** Plan 态（适配器权威；与引擎 `plan/mode` 事件互校准）。 */
+  private planMode = false;
+  /** Plan 切换串行链（防在途切换把后一次意图误判为无操作而丢弃）。 */
+  private planChain: Promise<void> = Promise.resolve();
   /** server 代次绑定 — 进程更替后 prompt 前重建会话/重订阅。 */
   private boundGen = -1;
   private muxUnsub: (() => void) | undefined;
@@ -333,6 +340,7 @@ export class DshAdapter implements EngineAdapter {
     this.explicitModel = this.modelId.includes('/');
     this.effort = opts.effort;
     this.mode = opts.permissionMode ?? 'default';
+    this.planMode = opts.planMode === true;
     this.catalog = catalog ?? new DshCatalogService(host);
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
@@ -426,7 +434,15 @@ export class DshAdapter implements EngineAdapter {
     // 权限档断言：失败留痕不阻断（兜底 = 权限卡照弹）。
     await this.assertPermissionPreset();
 
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: false });
+    // 初始 Plan 态：SessionMeta.planMode 经 opts 带到这里 —— 引擎侧尚未进 Plan，
+    // 缺一条 /plan 就会「UI 显示 plan、模型实际未在计划态」。失败只剥离态不阻断
+    //（runSlashCommand 已记 compatAudit；minimal 不会到手这一路，见闸口）。
+    if (this.planMode) {
+      const ok = await this.applyPlanMode(true).catch(() => false);
+      if (!ok) this.planMode = false;
+    }
+
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.sessionID };
   }
@@ -518,7 +534,7 @@ export class DshAdapter implements EngineAdapter {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: false });
+    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
     await this.assertPermissionPreset();
     // auto/yolo 自动应答全部挂起审批（yolo 的 never 策略下本不会有新审批帧）。
     if (mode === 'auto' || mode === 'yolo') {
@@ -526,12 +542,38 @@ export class DshAdapter implements EngineAdapter {
     }
   }
 
-  /** Plan 轴在本适配器不存在（本程序未接 dsh 的 plan 通道，见 PLAN_MODE_SUPPORT
-   *  表注释）：忽略入参，永远保持 false，并复位权限断言（旧会话/外部 IPC 绕过 UI 的兜底）。 */
+  /** Plan 开关热切换：发 `/plan` / `/plan off` 并落适配器权威态。
+   *  失败时抛错（渲染层 toast）且**不**翻本地态 —— UI 保持旧的一致态。
+   *  minimal 会话此路不会被调用（主进程闸口已把请求压为 false）。
+   *
+   *  **串行化**：命令 RPC 在途时若再来一次切换，按「旧态」比较会误判为无操作而
+   *  把这次意图整个丢掉（开在途时点关 → `want=false` 等于旧 `planMode=false` →
+   *  静默 return，用户看到的关没发生）。故每次切换链在 `planChain` 上排队，
+   *  比较基准是**队首执行时**的本地态。 */
   async setPlanMode(active: boolean): Promise<void> {
-    void active;
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: false });
-    await this.assertPermissionPreset();
+    const run = async (): Promise<void> => {
+      const want = active === true;
+      if (want !== this.planMode) {
+        await this.applyPlanMode(want);
+        this.planMode = want;
+      }
+      this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+      await this.assertPermissionPreset();
+    };
+    const next = this.planChain.then(run, run);
+    // 链尾吞掉拒绝（否则一次失败会把后续所有切换连带 reject）：调用方仍从
+    // `next` 拿到真实拒绝去 toast。
+    this.planChain = next.catch(() => undefined);
+    await next;
+  }
+
+  /** `/plan`（进）或 `/plan off`（出）；未挂载时抛「未注册」文案（极简模式
+   *  不含 plan 模式 —— 与 /compact 同口径）。 */
+  private async applyPlanMode(want: boolean): Promise<true> {
+    await this.runSlashCommand(want ? '/plan' : '/plan off', '/plan', {
+      notFound: L('当前 dsh 模式未挂载 /plan（极简模式不含 plan 模式）', 'This dsh mode has no /plan (minimal does not include plan mode)'),
+    });
+    return true;
   }
 
   /** Native fork（服务端复制历史前缀）— sidechat 直接续接。 */
@@ -598,6 +640,14 @@ export class DshAdapter implements EngineAdapter {
     await this.assertPermissionPreset();
   }
 
+  /** 落定 Plan 态并广播（`plan/mode` 事件、follow 快照的 plan 投影、`/plan` 乐观写
+   *  共用一条路径）：三条来源语义一致，只有真变化才广播（避免重复帧刷 UI）。 */
+  private applyPlanState(active: boolean): void {
+    if (active === this.planMode) return;
+    this.planMode = active;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+  }
+
   /** 落定 goal 快照并广播（`goal/change` 事件与 follow 快照的 goal 投影共用一条路径，
    *  两条来源的语义完全一致：全量快照、null = 无活跃 goal）。 */
   private applyGoalSnapshot(goal: GoalInfo | null): void {
@@ -647,6 +697,23 @@ export class DshAdapter implements EngineAdapter {
             for (const e of evt.events) {
               if (e.kind === 'goalChange' || (e.kind === 'userMessage' && e.goalRound !== undefined)) this.onEvent(e);
             }
+          }
+          // **Plan 态恢复同 goal/todos**：`plan/mode` 是尾部窗口事件，长会话重启后
+          // 早已滚出 records 窗口 —— 只回放 records 会让「仍在计划态」的会话开关熄灭，
+          // 而模型实际仍受 plan 策略约束。投影是权威来源（`SessionProjectionMap.plan`
+          // 的 `{active, pending}` 视图，只取 `active`）。
+          //   · `undefined` = 服务端没给该键（preset 未挂载 plan-mode）→ 退回 records
+          //     回放（窗口内有则恢复，无则退化为现状）；
+          //   · 对象 = 权威值，按态应用；
+          //   · `null` = 载荷非法（解析兜底）→ 与 goal 同口径按「无态」处理，**不**退回
+          //     records（键在就说明服务端支持该投影，回放旧 records 反而可能复活旧态）。
+          const planProj = evt.planProjection;
+          if (planProj === undefined) {
+            for (const e of evt.events) {
+              if (e.kind === 'planMode') this.onEvent(e);
+            }
+          } else if (planProj !== null) {
+            this.applyPlanState(planProj.active);
           }
           // **待办同款恢复**（2026-10-02）：`todo/write` 也是尾部窗口事件，长会话重启后
           // 早滚出 records 窗口 → 只回放 records 恢复不出待办（行条消失）。投影是权威
@@ -776,6 +843,11 @@ export class DshAdapter implements EngineAdapter {
         return;
       }
       case 'toolCall': {
+        // 正交在途判据（契约 247）：工具派发即入账 —— 前台工具长执行（tool_use 已发、
+        // tool_result 未回）与真僵死在事件流上同形，单靠墙钟静默会把合法长任务杀掉。
+        // dsh 实证：workflow 工具父回合阻塞等 run.result，扇出子代理 30 分钟零父流事件
+        // → 看门狗误判僵死 → session/cancel → run.cancel() → 整场 run 作废。
+        if (evt.callId) this.turnWatchdog.holdTool(evt.callId);
         if (!this.turnDone || this.cancelRequested) return;
         // 兜底 id 用 syntheticCardId（**跨适配器代唯一**）：`call-<turnId>-<name>` /
         // `result-<turnId>` 会在适配器代重建（局部 turnId 重计）后与历史卡逐字撞号，
@@ -828,6 +900,9 @@ export class DshAdapter implements EngineAdapter {
         return;
       }
       case 'toolResult': {
+        // 出账必须无条件且先于一切早退分支（契约 247）：漏一次 → id 永久泄漏 →
+        // 守卫永久让位 → 回合收尾悬挂（只能等绝对上界兜底）。
+        if (evt.callId) this.turnWatchdog.releaseTool(evt.callId);
         if (!this.turnDone || this.cancelRequested) return;
         // 动态工作流的工具结算**不得**走通用收卡：
         //   · 已认领（run-start 到过）→ 运行树的终态由 `run-end` 权威写入，而 dsh 的
@@ -938,6 +1013,11 @@ export class DshAdapter implements EngineAdapter {
         });
         return;
       }
+      case 'planMode':
+        // `plan/mode` 事件 = 引擎权威 Plan 态（/plan、/plan off、exit_plan_mode
+        // 审批通过都会落一条）。与 setPlanMode 的乐观写本地是同一份模式（先本地后校准）。
+        this.applyPlanState(evt.active);
+        return;
       case 'waterfallCancelled': {
         // 瀑布撤回（他端已答 / 回合取消）— 本端挂起的同单清账收卡。
         if (this.pendingApprovals.delete(evt.eventId)) {
@@ -1103,6 +1183,15 @@ export class DshAdapter implements EngineAdapter {
    * `run-start.name` 与 `tool/call.arguments.meta.name` 逐字相等）；② 兜底取最早未认领。
    */
   private onWorkflowRunStart(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunStart' }>): void {
+    // 正交在途判据（契约 247）第二条：**workflow run 本体**在飞 —— 后台模式的
+    // tool_result（"started in the background as job …"）在 run 开跑时即返回，
+    // 工具账随即清空，此后 run 在后台静默跑多久都零父流事件；只靠工具账仍会
+    // 把长编排误判僵死（2026-10-03 实证）。run-start → run-end 全程入账。
+    //
+    // **入账必须无条件且先于一切早退**（与 run-end 出账对称，审核逮出的不对称）：
+    // 未认领 run-start（首订窗口外 / 跨代重建）同样是「run 在飞」，漏记即回到
+    // 墙钟误杀形态；而 run-end 对未映射 runId 也无条件出账，两边口径必须一致。
+    this.turnWatchdog.holdTool(`workflow-run:${evt.runId}`);
     const at = this.pendingWorkflows.findIndex((p) => p.name === evt.name);
     const idx = at >= 0 ? at : 0;
     const pending = this.pendingWorkflows[idx];
@@ -1157,6 +1246,8 @@ export class DshAdapter implements EngineAdapter {
 
   /** `tool-workflow/run-end` → 终态收尾并清台账（卡保留，不回收）。 */
   private onWorkflowRunEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunEnd' }>): void {
+    // 出账先于一切早退（契约 247：漏一次即永久让位，只能等绝对上界兜底）。
+    this.turnWatchdog.releaseTool(`workflow-run:${evt.runId}`);
     const callId = this.workflowRunToCallId.get(evt.runId);
     if (!callId) {
       // 跨代重建（run-start 是过去事件、不会重投）时唯一能留下痕迹的观测点 ——
@@ -1724,7 +1815,8 @@ export class DshAdapter implements EngineAdapter {
     // 刻意**不**置 `planReview: true`：该标志会让桌面 messageFold 额外生成一条
     // `planDoc` 正文卡（右侧大抽屉），而抽屉的「实施」按钮走的是「手动退 plan +
     // 发实施指令」或 opencode 的 `planExitRequestId` 通道 —— 两条对 dsh 都不成立
-    // （dsh 无 planMode 轴、无 planExitRequestId），会造出一个按下去不生效的按钮。
+    //（审批通过后引擎自行退 plan并续跑，无需另发实施指令；dsh 也无 planExitRequestId），
+    // 会造出一个按下去不生效的按钮。
     // 代价是计划正文只在提问卡内以 `max-h-44` 的 `<pre>` 呈现，长计划需滚动查看；
     // 换掉一个假动作按钮，这个代价是划算的。
     const isPlanReview = q.intent?.kind === 'plan-review';
@@ -2130,8 +2222,8 @@ export class DshAdapter implements EngineAdapter {
   }
 
   /**
-   * 发一条斜杠命令并解析回执（`/goal`、`/compact` 共用；失败按 compatAudit 记账，
-   * 与 `assertPermissionPreset` 同口径）。
+   * 发一条斜杠命令并解析回执（`/goal`、`/compact`、`/plan` 共用；失败按 compatAudit
+   * 记账，与 `assertPermissionPreset` 同口径）。
    * @param line 完整命令行（含前导 `/`）。
    * @param label 记账与报错用的命令名（如 `/goal`）。
    * @param opts.timeoutMs 该命令的合理时限（缺省 = 控制面超时）。
@@ -2375,22 +2467,3 @@ function errMsg(err: unknown): string {
   }
   return parts.join(' ← ') || err.message;
 }
-        // 正交在途判据（契约 247）：工具派发即入账 —— 前台工具长执行（tool_use 已发、
-        // tool_result 未回）与真僵死在事件流上同形，单靠墙钟静默会把合法长任务杀掉。
-        // dsh 实证：workflow 工具父回合阻塞等 run.result，扇出子代理 30 分钟零父流事件
-        // → 看门狗误判僵死 → session/cancel → run.cancel() → 整场 run 作废。
-        if (evt.callId) this.turnWatchdog.holdTool(evt.callId);
-        // 出账必须无条件且先于一切早退分支（契约 247）：漏一次 → id 永久泄漏 →
-        // 守卫永久让位 → 回合收尾悬挂（只能等绝对上界兜底）。
-        if (evt.callId) this.turnWatchdog.releaseTool(evt.callId);
-    // 正交在途判据（契约 247）第二条：**workflow run 本体**在飞 —— 后台模式的
-    // tool_result（"started in the background as job …"）在 run 开跑时即返回，
-    // 工具账随即清空，此后 run 在后台静默跑多久都零父流事件；只靠工具账仍会
-    // 把长编排误判僵死（2026-10-03 实证）。run-start → run-end 全程入账。
-    //
-    // **入账必须无条件且先于一切早退**（与 run-end 出账对称，审核逮出的不对称）：
-    // 未认领 run-start（首订窗口外 / 跨代重建）同样是「run 在飞」，漏记即回到
-    // 墙钟误杀形态；而 run-end 对未映射 runId 也无条件出账，两边口径必须一致。
-    this.turnWatchdog.holdTool(`workflow-run:${evt.runId}`);
-    // 出账先于一切早退（契约 247：漏一次即永久让位，只能等绝对上界兜底）。
-    this.turnWatchdog.releaseTool(`workflow-run:${evt.runId}`);

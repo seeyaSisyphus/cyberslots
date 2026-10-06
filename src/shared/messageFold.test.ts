@@ -408,9 +408,12 @@ describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {
     // 反向不动
     const back = fold([docCard], { type: 'modes.update', current: 'default', available: [], planMode: true }, { ...ctx, planMode: false, engine: 'claude' });
     expect((back[0] as { planImplemented?: boolean }).planImplemented).toBeFalsy();
-    // 引擎不支持 plan 轴（dsh）→ 新值夹 false：plan→build 成立
-    const dsh = fold([docCard], { type: 'modes.update', current: 'default', available: [], planMode: true }, { ...ctx, planMode: true, engine: 'dsh' });
+    // dsh + minimal（未挂载 plan-mode）→ 新值夹 false：plan→build 成立
+    const dsh = fold([docCard], { type: 'modes.update', current: 'default', available: [], planMode: true }, { ...ctx, planMode: true, engine: 'dsh', agentPreset: 'minimal' });
     expect((dsh[0] as { planImplemented?: boolean }).planImplemented).toBe(true);
+    // dsh + standard（挂载 plan-mode）→ 尊重事件：plan→plan 不标记
+    const dshStd = fold([docCard], { type: 'modes.update', current: 'default', available: [], planMode: true }, { ...ctx, planMode: true, engine: 'dsh', agentPreset: 'standard' });
+    expect((dshStd[0] as { planImplemented?: boolean }).planImplemented).toBeFalsy();
   });
 
   it('turn.retry.*：脚注定位本回合错误卡并回填；recovered 幂等且按语言', () => {
