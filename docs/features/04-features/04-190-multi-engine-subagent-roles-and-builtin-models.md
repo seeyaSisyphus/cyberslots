@@ -283,7 +283,8 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 - **真源唯一**：`OpencodeServerHost.setSubagentConfigProvider()` / `KapServerHost.setSecondaryModelProvider()` 注册后即**唯一真源**，适配器构建期传入的快照（`OpencodeAdapter` 的 `opts.subagentConfig`）一律不参战 —— 否则「打开设置那一刻」的旧值会盖掉后续更新；
 - **空值 = 真清除**（关键回归点）：`ensure()` 对 provider 返回值**无条件赋值**（`this.subagentConfig = next` / `this.secondaryModel = next`）。旧写法 `if (next) …` 会让清空变成「不覆盖」，下次 spawn 仍注入已删除的角色配置（表现为重启了却没生效）；
 - **opencode**：空配置时 spawn env 不带 `OPENCODE_CONFIG_CONTENT`（回归由真机探针锁定：注入 → 换代 → 清空后 `GET /config` 里该 agent 条目必须消失）；
-- **kimi**：spawn env 显式写 `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = 有配置 ? '1' : '0'`。KAP 的 `POST /api/v1/config` 是 merge 语义，早期版本写进用户 `config.toml` 的 `[secondary_model]` 无法用空对象清除 —— **只有这个 env 开关能压过残留配置**，让子代理真正回到「继承主模型」。
+- **kimi**：spawn env 显式写 `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = 有配置 ? '1' : '0'`。
+  > **2026-10-04 更正（原表述已证伪，见 §11）**：本行原写「**只有这个 env 开关能压过残留配置**，让子代理真正回到「继承主模型」」—— 实测该 env 在已装 CLI 全包里**出现 0 次**，是**空操作**；真实 env 名为 `KIMI_SECONDARY_MODEL` / `KIMI_SECONDARY_EFFORT`，且它们只是**注入**模型、并无清除池子的能力。KAP 的 `POST /api/v1/config` 是 merge 语义、**没有任何删除通道**（穷举 `{}` / `null` / 空表等 8 种 payload 均无法清除 `[secondary_model]`），故「跟随引擎默认」在本 CLI 版本上**无法经引擎 API 达成**。现改为**如实上报**（`degradedReason: 'residual'`）并指引用户手改 `config.toml`，不再宣称 env 压得过。env 本身保留（有配置时为 1，语义无害）。
 
 ### 8.2 挂起时序安全（谁算忙、什么时候算干净）
 
@@ -384,5 +385,50 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
    - `npm test -- src/renderer/src/components/SettingsSubagents`（17/17 PASS）；
    - `npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫）零错误全通过；
    - `npm run scope:check` 通过。
+
+## 11. 2026-10-04 收口：kimi 统一子代理模型全链路根治（别名准入单一真源 · wire 形态对齐引擎 merge 语义 · 删不掉的残留如实上报）
+
+### 11.1 现象与根因（判据：功能设计遗漏）
+
+用户附手机端截图报障：**设置 › 引擎 › Kimi Code › 统一子代理模型** 选完值后弹「**设置保存失败**」。主进程日志坐实症状：`{"msg":"rpc error","data":{"method":"settings.update","code":-32602}}`。
+
+根因是**同一份数据存在两套语法**：
+
+1. **候选项侧**（`mobile/src/pages/SettingsPage.tsx` 的 `KimiSubagentSection`）把引擎目录 `engine.settingsCatalog` 的别名**原样铺出**。用户机器上 `~/.kimi-code/config.toml` 的真实别名含 `wb/deepseek-flash`、`wb/g:deepseek-flash`、`GLM 5.3`、`Kimi K3`（**含斜杠与空格**）；
+2. **写入准入侧**（`src/main/config/settings.ts` 的 `sanitizeKimiSubagentModel`）另**手写了一份正则** `/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/`，不收空格与斜杠 → 判非法 → 返回 `undefined` → `sanitizeRemotePublicPatch` 返回 `null` → `throw new RemoteError(-32602, 'invalid_params')` → 手机端「设置保存失败」。
+
+**这是功能设计遗漏**：准入面只规划了「引擎给什么就显示什么」，漏了「**候选项必须与写入准入同源**」。kimi 的值是 `config.toml` 里 `[models.<alias>]` 的**用户自定义别名**，不是引擎模型 id —— 空格与斜杠本就合法；它只作为 JSON 键与 TOML 键下行（TOML 侧由引擎自己给非 bare key 加引号），**不进 shell、不进 env**，故只需排除**真会出事**的形态：控制字符（换行/制表/NUL）与空串/纯空白。
+
+### 11.2 落地改动
+
+1. **别名准入单一真源（`src/shared/subagentCapabilities.ts`）**：新增 `KIMI_SUBAGENT_ALIAS_RE = /^[^\u0000-\u001F\u007F][^\u0000-\u001F\u007F]{0,127}$/`，`isValidSubagentModel('kimi', model)` 委派它（kimi 判**别名语法**，与逐角色引擎的模型 id 语法是两套，**严禁合并成一条正则**）；`sanitizeKimiSubagentModel` 改为委派同一谓词。
+2. **桌面端同源收口**：`Composer.tsx` 的 kimi 子代理下拉原先同样直接铺出目录别名，改为过 `isValidSubagentModel('kimi', …)`。桌面 `SettingsSubagents.tsx` 的 `KimiSubagentCard` 下拉**无需过滤** —— 其候选项就是目录别名本身，准入谓词修好后已全部放行（该处本轮只改了降级文案分流，见第 5 条）。
+3. **`force` 恒显式下发（`SessionManager.kimiSecondaryModelConfig`）**：payload 由「按 force 分支拼两种形状」改为恒 `{ default_model, force }`。理由见 11.3。
+4. **wire 形态自适应 + 写后自愈（`KapServerHost.patchSecondaryModel`）**：PATCH 前先 `readSecondaryModel` 读现状，按是否有池决定唯一合法形态；PATCH 后回读，若落成非法的 `force+models` 则**纠正一次**。
+5. **残留如实上报**：新增 `hasResidualSecondary` / `liveSecondaryModel`（**自有 server 与 adopt 外部实例两条路径都回读**），`SessionManager.subagentApplyDegradedFor` 返回成因 `'external' | 'residual'`，经 `SubagentApplyStatus.degradedReason` 下发；`@shared/subagentApply` 消毒该字段、`mobile/src/rpc/protocol.ts` 镜像同字段；双端状态行按成因给**不同处置指引**。
+6. **文案四处齐备（契约 206）**：新增 `subagentKimiResidualNotCleared`，补齐 `mobile/src/i18n/{types,zh,en}.ts` 与 `src/renderer/src/i18n/domains/misc.ts`。
+
+### 11.3 引擎硬约束（实测，三条都被旧实现踩中）
+
+以沙箱 `KIMI_CODE_HOME` + 真 `kimi web`（CLI 2.1.1）实测，`POST /api/v1/config` 是 **deepMerge**（只覆盖、不删除），由此派生出三条约束：
+
+| # | 约束 | 旧实现的表现 |
+|---|---|---|
+| 1 | **缺键 = 不动旧值** | 非 force 分支不写 `force` 键 ⇒ 关掉「强制覆盖」后引擎侧仍残留 `force: true`，开关显示已关、子代理继续被钉住（**显示≠实际**） |
+| 2 | **`force` 与 `models` 互斥**（`SECONDARY_MODEL_FORCE_EXCLUDES_MODELS_MESSAGE`） | 非 force 时硬写 `models` 池 ⇒ 一旦池子存在，`force:true` 与池并存即非法（子代理派发时抛 `CONFIG_INVALID`），且「强制覆盖」**永久不可达** |
+| 3 | **池子删不掉** | 穷举 `{}` / `null` / `{models:{}}` / `{default_model:'primary'}` / `models:{"":""}` 等 8 种 payload，**无一能清除** `[secondary_model]`；而 `default_model` 单独存在即构成隐式单条目池 ⇒ 子代理仍绑定它 |
+
+由约束 3 得出：**「跟随引擎默认」在本 CLI 版本上无法经引擎 API 达成**。此前用 `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL=0` 宣称「压过残留」是**假事实** —— 该 env 在已装 CLI 全包里出现 **0 次**（真实 env 为 `KIMI_SECONDARY_MODEL` / `KIMI_SECONDARY_EFFORT`，且它们只**注入**模型、无清除能力）。故本轮改为**如实上报**，绝不谎报「已回到继承主模型」。
+
+最终 wire 形态（读现状后自适应）：无池 → `{default_model, force}`；有池 → `{default_model, force:false, models:{…原有池键, [目标别名]:''}}`。
+
+### 11.4 验证结果
+
+1. **真 CLI 端到端**（沙箱 `KIMI_CODE_HOME`，不碰用户真实配置）：① 非 force 后能开 `force`（旧实现会写出池 → 永久锁死）；② 关 `force` 后确清（旧实现残留 `true`）；③ 池子在场时不产生非法组合（含读-改-写竞争，自愈纠正一次）—— 三场景全绿。
+2. **能红自检（契约 203）**：payload 契约 / `force` 清除 / 写后自愈 / 残留上报 / adopt 回读 / `degradedReason` 消毒**六组新测试逐一回退修复均精准转红**后还原。
+3. **回归**：受影响面 **1514 例全绿**；全量 **8087 例通过**（3 个既有失败与本改动无关 —— 已用 `git stash` 逐个证明不带本改动也照样红）；`npm run typecheck`（Node + Web + Mobile 三配置 + `hooks-guard` / `check-reuse` / `ui-guard` / `agents-md` / `notes-guard` 五道守卫）零错误。
+4. **未做（如实记录）**：未改为直接写用户 `~/.kimi-code/config.toml` 来清除残留 —— 本应用对用户 CLI 配置文件是**只读**纪律，且「跟随引擎默认」的清除应由引擎提供删除通道；本轮以如实上报 + 手改指引收口，待引擎支持删除语义后再改为自动清除。
+
+---
 
 > [← 返回功能索引](../index.md)
