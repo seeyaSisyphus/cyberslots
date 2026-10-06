@@ -84,21 +84,36 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.setPlanMode': 60_000,
   'fs.tree': 30_000,
   'fs.read': 30_000,
+  // 相对引用解析：直拼不中会走工作区全树模糊定位（限深 10），与 fs.read 同档。
+  'fs.resolve': 30_000,
   // 失效探针：单次 stat，给足网络抖动余量即可（同 read 档的一半）。
   'fs.exists': 15_000,
   // 选区快照按需拉取：快照本体可能达数万字符，放宽到 30s。
   'session.selectionSnapshot': 30_000,
   // 工具卡大正文按需拉取（展开时）：单条 shell 输出可达 MB 级，与快照同档。
   'session.messageBody': 30_000,
+  // Workflow 子代理转录（展开执行过程时）：读盘 + 尾部窗口，同档放宽。
+  'session.workflowTranscript': 30_000,
   // 赛马泳道同款（角色会话带 raceId，会话面守卫会拒 → 单独一条）。
   'race.messageBody': 30_000,
+  // 泳道内 Workflow 子代理转录（同 race.messageBody 的信任边界与耗时档）。
+  'race.workflowTranscript': 30_000,
   'fs.gitStatus': 30_000,
   'fs.gitBase': 30_000,
   'session.changesList': 30_000,
   'session.changesDiff': 30_000,
-  // worktree 合流：逐仓 merge / ff + 清理检出，git 操作给足磁盘时间。
-  'worktree.mergeApply': 30_000,
-  'worktree.mergeFinalize': 30_000,
+  // worktree 合流全链路：precheck/classify 要在源仓跑 diff+status（慢机 + WAN 链路
+  // 下 30s 是 git 子进程自身的超时上限，客户端必须更宽）；finalize/apply/quickCommit
+  // 是 stash+merge+apply 多步串行 git 写操作，还会与影子 git 快照争 .git/index.lock
+  // （实测 pendingSummary 被锁争用拖到 10–107s）——默认 20s 会把正常合流误判超时，
+  // 手机端弹红条（服务端其实已成功，重试反而幂等重入）。
+  'worktree.mergePrecheck': 60_000,
+  'worktree.mergeApply': 120_000,
+  'worktree.mergeAbort': 60_000,
+  'worktree.mergeFinalize': 180_000,
+  'worktree.mergeDispatch': 60_000,
+  'worktree.pendingSummary': 120_000,
+  'worktree.quickCommit': 120_000,
   // 引擎目录：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
   // 冷启动实测可达 4–46s（20s 默认值会把设置页的模型/档位选择器砍成空表）。
   'engine.settingsCatalog': 60_000,

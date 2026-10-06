@@ -513,7 +513,10 @@ function toRemoteWorkflowView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }
   if (!isWorkflow) return undefined;
   const wf = raw.content?.workflow;
   if (!wf) return undefined;
-  return wf;
+  // `transcriptDir` 是引擎下发的**主机绝对路径**，仅供主进程读取子代理转录用 ——
+  // 按「内部路径永不进 RPC」口径**剥除**（同 engineSessionId / contextSeed）。
+  const { transcriptDir: _drop, ...safe } = wf;
+  return safe;
 }
 
 /** UnifiedMessage(tool_call) → `session.messageBody` 应答（**恒回全文，永不截断**）。
