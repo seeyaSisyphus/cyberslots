@@ -1648,17 +1648,17 @@ export class RpcHandler {
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
 
-  /** race.updateRole — 改选手/裁判的引擎/模型/思考档（桌面 RoleTuneDialog 同语义）：
+  /** race.updateRole — 改选手/裁判/执行者/审计的引擎/模型/思考档（桌面 RoleTuneDialog 同语义）：
    *  引擎/模型变更弃用旧会话并作废该选手当前阶段产物，阶段链停摆时编排器自动重跑；
-   *  裁判在出方案/修订中或已报错时保存即自动按新配置重跑该步。 */
+   *  裁判/执行者/审计在对应环节进行中或已报错时保存即自动按新配置重跑该步。 */
   private raceUpdateRole(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
     const role = params.role;
-    if (typeof role !== 'string' || (role !== 'judge' && !(RACER_ROLES as readonly string[]).includes(role))) {
+    if (typeof role !== 'string' || !(RACE_ROLES as readonly string[]).includes(role)) {
       throw new RemoteError(-32602, 'invalid_params: role');
     }
     if (group.stage === 'done') throw new RemoteError(4009, 'race_invalid_state');
-    if (role !== 'judge' && (!group.roles[role as RacerRole] || group.eliminated?.includes(role as RacerRole))) {
+    if (role !== 'judge' && (!group.roles[role as RaceRole] || group.eliminated?.includes(role as RacerRole))) {
       throw new RemoteError(4009, 'race_invalid_state');
     }
     const raw = params.cfg && typeof params.cfg === 'object' ? (params.cfg as Record<string, unknown>) : {};

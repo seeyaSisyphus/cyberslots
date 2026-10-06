@@ -41,7 +41,10 @@ function roleActive(g: RaceGroup, role: RaceRole): boolean {
   }
   if (g.stage === 'building') return role === 'builder';
   if (g.stage === 'auditing') return role === 'auditor';
-  if (g.stage === 'repairing') return role === 'builder';
+  // 修复回环：执行者修 + 审计员随后重审，二者都算环节相关角色（与桌面
+  // RaceView 修复阶段同时呈现执行者/审计两栏同口径）。此前只认 builder，
+  // 会让「修复中调整审计员」在手机端角色行被标成非活跃。
+  if (g.stage === 'repairing') return role === 'builder' || role === 'auditor';
   return false;
 }
 

@@ -94,7 +94,9 @@ export function raceRoleActive(race: RaceGroup, role: RaceRole, stage: RaceStage
   }
   if (stage === 'building') return role === 'builder';
   if (stage === 'auditing') return role === 'auditor';
-  if (stage === 'repairing') return role === 'builder';
+  // 修复回环：执行者修 + 审计员随后重审，二者都算环节相关（与手机端
+  // raceProjection.roleActive 同口径）。
+  if (stage === 'repairing') return role === 'builder' || role === 'auditor';
   return false;
 }
 
