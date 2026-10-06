@@ -894,6 +894,10 @@ export interface SessionRuntimeView {
    *  收帧时刻为锚点本地外推（锚点缺失回落「执行中」文字）。与桌面
    *  shared/remote.ts 的 SessionRuntimeView 同构。 */
   turnElapsedMs?: number;
+  /** 回合身份（与 `turnElapsedMs` 同一次采样配对下发；无活跃回合缺省）。
+   *  链路乱序可达：断线窗口排队的旧帧重连后补投，本端据此判定「同一回合只前进
+   *  不后退、id 变化 = 换回合可回表」—— 没有它，补投的旧锚点会让计时倒流。 */
+  turnClockId?: string;
   /** 影子 git 判拒（工作区级能力状态：该工作区改动无法回退）。手机端
    *  ShadowGitPill 数据源；缺省 = 未拒用。 */
   shadowRefusal?: RemoteShadowRefusal;

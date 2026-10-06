@@ -1210,6 +1210,9 @@ export class RemoteService {
     if (cachedEngine !== undefined && cachedEngine !== meta.engine) c = {};
     const snap = this.deps.sessions.remoteRuntimeSnapshot(meta.id);
     const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
+    // 本轮计时快照（**每次现算**，见下方 return 处注释）：一次 build 只取一次，
+    // 保证 ms 与 id 来自同一次采样（分两次取可能跨回合，配对错位）。
+    const turnClock = this.deps.sessions.turnElapsedFor?.(meta.id);
     const models: SessionRuntimeView['models'] = {
       current: rawModels.current,
       available: this.filterHiddenModels(meta, rawModels.available),
@@ -1259,7 +1262,10 @@ export class RemoteService {
       // 本轮执行时长（手机端顶栏「执行中」胶囊）：**每次现算**，不喂缓存 ——
       // 它是时钟差值，缓存下来就是发帧那一刻的化石。可选调用与 tower* 同因
       // （单测 stub deps 只实现用到的子集）。无活跃回合 = undefined。
-      turnElapsedMs: this.deps.sessions.turnElapsedFor?.(meta.id),
+      // id 是**回合身份**：跨端链路乱序可达，消费侧靠它判定「同一回合只前进不
+      // 后退、换回合才允许回表」（2026-10-06 真机报障「连上后时间跳变」的根治）。
+      turnElapsedMs: turnClock?.ms,
+      turnClockId: turnClock?.id,
     };
   }
 

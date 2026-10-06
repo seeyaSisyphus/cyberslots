@@ -345,7 +345,10 @@ export class SessionManager {
    *  「无回合」哨兵与 dispatching 窗口都不在册，而胶囊在那些窗口同样在显示。
    *  为什么不落盘：回合是进程内概念，重启后没有在跑的回合，落盘只会留下
    *  陈旧起点（旧值 + 新时钟 = 越界时长）。 */
-  private readonly turnClockStartedAt = new Map<string, number>();
+  private readonly turnClockStartedAt = new Map<string, { startedAt: number; id: string }>();
+  /** 同回合「已上屏时长」单调台账（**每会话一条**，随回合开表重置）：
+   *  跨端链路乱序可达，旧帧补投时不得让已跑很久的计时倒退（见 turnElapsedFor）。 */
+  private readonly turnClockShownMs = new Map<string, { id: string; ms: number }>();
   private readonly goalDispatchInFlight = new Set<string>();
   /** Goal 完成公告暂存（回合在跑时挂起，turn.ended 后补插 —— 公告排在最终输出
    *  之后；与旧渲染层 pendingGoalDone 同语义，权威迁移后由主进程承载）。 */
@@ -4817,14 +4820,25 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- 本轮计时
 
-  /** 本轮执行已流逝毫秒（手机端顶栏「执行中」胶囊的时长基准；无活跃回合
-   *  返回 undefined = 消费侧回落「执行中」文字，绝不显示可能失真的数字）。
+  /** 本轮执行已流逝毫秒 + **回合身份**（手机端顶栏「执行中」胶囊的时长基准）。
+   *  无活跃回合返回 undefined = 消费侧回落「执行中」文字，绝不显示可能失真的数字。
    *
-   *  与 bg / shadowRefusal / tower 同教训：**状态类数据必须有一条补拉通道** ——
-   *  回合中途连上的手机拿不到盖章那一刻的推送，冷启动必须能直接读到当前值。 */
-  turnElapsedFor(sessionId: string): number | undefined {
-    const startedAt = this.turnClockStartedAt.get(sessionId);
-    return startedAt === undefined ? undefined : Math.max(0, Date.now() - startedAt);
+   *  为什么必须带身份 id（2026-10-06 真机报障「连上后时间跳变」）：跨端链路是
+   *  **乱序可达**的 —— 断线窗口里排队的旧帧会在重连后补投，而手机端的显示值是
+   *  「锚点 + 本地外推」，一个**更早**的锚点落到已跑很久的画面上就是**时间倒流**。
+   *  消费侧靠 id 判定「同一回合只前进不后退」，跨回合则按新起点重新起表。
+   *
+   *  单调性由此表自身兜底（`turnClockShownMs`）：同一回合内后取的值永不小于先取的
+   *  —— 即使某条路径漏了 clear 导致起点被重盖，已上屏的时长也不会倒退。 */
+  turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined {
+    const cur = this.turnClockStartedAt.get(sessionId);
+    if (!cur) return undefined;
+    const ms = Math.max(0, Date.now() - cur.startedAt);
+    const shown = this.turnClockShownMs.get(sessionId);
+    if (shown !== undefined && shown.id === cur.id && ms < shown.ms) return shown;
+    const next = { id: cur.id, ms };
+    this.turnClockShownMs.set(sessionId, next);
+    return next;
   }
 
   /** 空闲→忙碌跳变盖章（同桌面渲染层 chatStore.stampTurnStart：已忙碌不重盖，
@@ -4836,13 +4850,14 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     if (s.meta.status !== 'running' && s.meta.status !== 'awaiting' && !this.isDispatching(sessionId)) return;
-    this.turnClockStartedAt.set(sessionId, Date.now());
+    this.turnClockStartedAt.set(sessionId, { startedAt: Date.now(), id: randomUUID() });
   }
 
   /** 回表（非运行态 / 回合收尾）：删表而非保留 —— 下一次空闲→忙碌跳变会重新
    *  盖章，陈旧起点只会造出越界时长。 */
   private clearTurnClock(sessionId: string): void {
     this.turnClockStartedAt.delete(sessionId);
+    this.turnClockShownMs.delete(sessionId);
   }
 
   // ---------------------------------------------------------------- 塔（Tower）

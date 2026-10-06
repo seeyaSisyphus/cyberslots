@@ -36,6 +36,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
 import { hasVisibleActivity } from '@shared/turnFold';
+import { fmtTurnElapsed } from '@shared/format';
 import { mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
@@ -348,6 +349,64 @@ function popupAboveAnchor(
     width,
     zIndex: 40,
   };
+}
+
+/** 顶栏「执行中」胶囊的时长位（替代该阶段的「执行中」文字）。
+ *
+ *  锚点 = 主进程投影的**已流逝毫秒**（收帧那一刻对表），显示值按本地时钟外推 ——
+ *  双端时钟不保证对齐（契约 44：严禁裸减对方时钟），本地只负责「从对表点起每秒
+ *  加一秒」。锚点缺失（旧桌面 / 引擎未回状态 / 无活跃回合）回落原「执行中」文字：
+ *  宁可显示语义、绝不显示可能失真的数字。
+ *
+ *  **同回合只前进不后退**（2026-10-06 真机报障「连上后时间跳变」）：跨端链路乱序
+ *  可达，断线窗口排队的旧帧会在重连后补投 —— 旧锚点落到已跑很久的画面上就是
+ *  时间倒流。故以 `turnClockId` 为回合身份：id 相同则**只接受更大的锚点**（迟到
+ *  旧帧整帧丢弃，连重锚都不做，防外推基准被拽回过去）；id 变化 = 换回合，允许
+ *  回表到小值。
+ *
+ *  `stale`（未连接 = 推送已断、数字只靠本地外推）降为 ink-faint：时长仍可信但
+ *  **未与主进程对账**，视觉上明示「这是本端估算」。
+ *
+ *  组件只在「执行」分支挂载（派发中/排队中/启动中各有自己的文字），故锚点天然
+ *  随每次进入执行态重置，不需要跨回合失效逻辑。 */
+function TurnElapsedLabel({
+  elapsedMs,
+  turnId,
+  stale,
+  fallback,
+}: {
+  elapsedMs: number | undefined;
+  turnId: string | undefined;
+  stale: boolean;
+  fallback: string;
+}): JSX.Element {
+  const [, tick] = useState(0);
+  // 渲染期重锚（React 官方「派生 state」模式）：新帧到达即重新对表。
+  const anchorRef = useRef<{ id: string | undefined; src: number | undefined; at: number }>({
+    id: turnId,
+    src: elapsedMs,
+    at: Date.now(),
+  });
+  const a = anchorRef.current;
+  if (turnId !== a.id) {
+    // 换回合（或从「无锚点」进入有锚点）：重新起表，允许回表。
+    anchorRef.current = { id: turnId, src: elapsedMs, at: Date.now() };
+  } else if (elapsedMs !== undefined && (a.src === undefined || elapsedMs > a.src)) {
+    // 同回合：只在锚点前进时对表；迟到的更小锚点整帧忽略（不倒流、不重锚）。
+    anchorRef.current = { id: turnId, src: elapsedMs, at: Date.now() };
+  }
+  const anchor = anchorRef.current;
+  useEffect(() => {
+    if (anchor.src === undefined) return;
+    const id = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [anchor.src, anchor.id]);
+  if (anchor.src === undefined) return <>{fallback}</>;
+  return (
+    <span className={`font-mono tabular-nums${stale ? ' opacity-60' : ''}`}>
+      {fmtTurnElapsed(anchor.src + (Date.now() - anchor.at))}
+    </span>
+  );
 }
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
@@ -3817,6 +3876,24 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       (session.status === 'starting' ||
         (!!dispatching[sessionId] && session.status !== 'running' && session.status !== 'awaiting')));
 
+  // 顶栏胶囊的语义标签（屏幕阅读器/长按提示）：视觉位可能被时长数字占用，
+  // 无障碍名恒为当前阶段词。
+  const busyLabel = sending
+    ? isZh
+      ? '派发中'
+      : 'Sending'
+    : enqueuing
+      ? isZh
+        ? '排队中'
+        : 'Queued'
+      : engineStarting
+        ? isZh
+          ? '启动中'
+          : 'Starting'
+        : isZh
+          ? '执行中'
+          : 'Running';
+
   // ── worktree 合流（桌面 WorktreeMergeBar/Panel 的移动端同构）──
   // 输入框上方 rails 行条（有待合流提交/冲突解决中时浮现，点按开合流抽屉）+
   // 顶栏 worktree 徽标入口。precheck 只读探测：挂载 + 回合收尾（invalidate 计数
@@ -5185,8 +5262,28 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           )}
         </div>
         {busy && (
-          <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={12} color="var(--accent)" /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
+          <span
+            className="flex shrink-0 items-center gap-1.5 text-[11px]"
+            style={{ color: 'var(--ink-soft)' }}
+            aria-label={busyLabel}
+            title={busyLabel}
+          >
+            <BrandSpinner size={12} color="var(--accent)" />{' '}
+            {sending ? (
+              isZh ? '派发中' : 'Sending'
+            ) : enqueuing ? (
+              isZh ? '排队中' : 'Queued'
+            ) : engineStarting ? (
+              isZh ? '启动中' : 'Starting'
+            ) : (
+              // 执行态：显示本轮时长（替代「执行中」文字；锚点缺失才回落文字）。
+              <TurnElapsedLabel
+                elapsedMs={runtime?.turnElapsedMs}
+                turnId={runtime?.turnClockId}
+                stale={connState !== 'ready'}
+                fallback={isZh ? '执行中' : 'Running'}
+              />
+            )}
           </span>
         )}
 
