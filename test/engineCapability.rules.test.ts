@@ -156,7 +156,7 @@ expect(v.some((x) => x.code === 'CAPABILITY_CONSUMED_MISSING' && x.face.endsWith
 });
 
 it('★ 正例零误报：引用齐全时不判红', () => {
-const text = ['goal', 'steer', 'fork', 'compact', 'swarm', 'goalLiveEdit']
+const text = ['goal', 'steer', 'fork', 'compact', 'swarm', 'goalLiveEdit', 'tower']
 .map((b) => `const ${b} = caps.capabilities?.${b};`)
 .join('\n');
 expect(collectCapabilityConsumed(() => text, CAPABILITY_CONSUMER_FILES)).toEqual([]);

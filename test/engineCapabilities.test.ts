@@ -47,7 +47,13 @@ const readSource = (rel: string): string | undefined => {
 
 const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
 
-/** 换源前的旧推导（**逐字**保留在此，作为对账基准，不再被生产代码引用）。 */
+/** 换源前的旧推导（**逐字**保留在此，作为对账基准，不再被生产代码引用）。
+ *
+ * ⚠ **新增能力位必须同步加到这里**：下方的对账循环按 `Object.keys(oldSnap)` 迭代，
+ * 漏加 = 该位**一次都不被比对**（能力门最核心的对账静默空转）。而且这漏加是
+ * TS2741 类型错误，但 **`test/` 不在任何 tsconfig 的 include 里**（vitest 不做
+ * 类型检查）→ 编译器永远不报。2026-10-04 塔接入时实测踩中（`tower` 位漏加，
+ * 对账对该位空转）。 */
 function legacySnapshot(adapter: EngineAdapter): CapabilitySnapshotBits {
   return {
     goal: !!adapter.setGoal,
@@ -56,6 +62,7 @@ function legacySnapshot(adapter: EngineAdapter): CapabilitySnapshotBits {
     compact: !!adapter.compact,
     swarm: !!adapter.setSwarm,
     goalLiveEdit: !!adapter.supportsLiveGoalEdit,
+    tower: !!adapter.setTower,
   };
 }
 
@@ -64,11 +71,13 @@ function legacySnapshot(adapter: EngineAdapter): CapabilitySnapshotBits {
 describe('engineCapabilities · 快照对账（换源前后逐字段相等）', () => {
   const stubs = buildStubAdapters();
 
-  it('★ 7 引擎 × 6 位：新推导（descriptor ⊕ 实况）≡ 旧推导（!!adapter.x）', () => {
+  it('★ 7 引擎 × 7 位：新推导（descriptor ⊕ 实况）≡ 旧推导（!!adapter.x）', () => {
     const mismatches: string[] = [];
     for (const engine of ENGINES) {
       const adapter = stubs[engine]();
       const oldSnap = legacySnapshot(adapter);
+      // 防「漏加位导致空转」：对账键集必须等于快照位的**全集**（漏一个即红）。
+      expect(Object.keys(oldSnap).sort()).toEqual(Object.keys(SNAPSHOT_BIT_FACE).sort());
       const newSnap = projectSessionCapabilities(engine, (m) =>
         !!(adapter as unknown as Record<string, unknown>)[m],
       );
@@ -116,9 +125,9 @@ describe('engineCapabilities · 快照对账（换源前后逐字段相等）', 
     expect(snap.swarm).toBe(false);
   });
 
-  it('★ 未知引擎：六个位全 false（不臆测能力）', () => {
+  it('★ 未知引擎：七个位全 false（不臆测能力）', () => {
     const snap = projectSessionCapabilities('newbie', () => true);
-    expect(snap).toEqual({ goal: false, steer: false, fork: false, compact: false, swarm: false, goalLiveEdit: false });
+    expect(snap).toEqual({ goal: false, steer: false, fork: false, compact: false, swarm: false, goalLiveEdit: false, tower: false });
   });
 
   it('★ 快照位与面一一对应（防新增位漏挂面）', () => {
