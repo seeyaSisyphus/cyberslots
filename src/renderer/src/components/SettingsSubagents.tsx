@@ -195,7 +195,7 @@ export function KimiSubagentCard(): JSX.Element {
   const saveSettings = useChatStore((s) => s.saveSettings);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const applyPending = useChatStore((s) => s.subagentApply.kimi ?? 0);
-  const applyDegraded = useChatStore((s) => s.subagentApplyDegraded.kimi === true);
+  const applyDegraded = useChatStore((s) => s.subagentApplyDegraded.kimi);
   const cfg = settings?.kimiSubagentModel ?? { model: 'inherit', force: false };
   const patch = (p: Partial<{ model: string; force: boolean }>): void => {
     void saveSettings({ kimiSubagentModel: { ...cfg, ...p } });
@@ -237,7 +237,11 @@ export function KimiSubagentCard(): JSX.Element {
             {t('subagentApplyPending', { n: applyPending })}
           </p>
         )}
-        {applyDegraded && <p className="text-[10.5px] leading-4 text-warn">{t('subagentKimiExternalNotApplied')}</p>}
+        {applyDegraded && (
+          <p className="text-[10.5px] leading-4 text-warn">
+            {t(applyDegraded === 'residual' ? 'subagentKimiResidualNotCleared' : 'subagentKimiExternalNotApplied')}
+          </p>
+        )}
       </div>
     </div>
   );

@@ -275,6 +275,57 @@ describe('子代理配置生效分流', () => {
       .toEqual({ engine: 'opencode', pending: 0, degraded: false });
   });
 
+  /** kimi wire payload 契约（2026-10-04 实测缺陷回归）。
+   *
+   *  引擎 POST /config 是 deepMerge（只覆盖不删除），且校验要求 force 与 models 互斥：
+   *   · 缺 force 键 → 关掉开关后引擎侧残留 force:true（显示≠实际）；
+   *   · 非 force 时硬写 models 池 → 池子一旦存在就删不掉，force 从此永久不可达。
+   *  故 payload 恒为 { default_model, force }，由 host 按 server 现状补池。 */
+  it('kimi payload：force 恒显式下发，且绝不硬写 models 池', () => {
+    const sm = makeSM();
+    const settings = (sm as unknown as { settings: { get: () => { kimiSubagentModel?: { model: string; force: boolean } } } }).settings;
+    const build = (cfg: { model: string; force: boolean }): Record<string, unknown> => {
+      settings.get().kimiSubagentModel = cfg;
+      return (sm as unknown as {
+        kimiSecondaryModelConfig: (s: unknown) => { payload: Record<string, unknown> } | undefined;
+      }).kimiSecondaryModelConfig(settings.get())!.payload;
+    };
+
+    expect(build({ model: 'm3', force: false })).toEqual({ default_model: 'm3', force: false });
+    expect(build({ model: 'm3', force: true })).toEqual({ default_model: 'm3', force: true });
+    // 任何形态都不得带 models：带上就等于把「强制覆盖」永久锁死（force 与池互斥）。
+    for (const force of [true, false]) {
+      expect(build({ model: 'm3', force })).not.toHaveProperty('models');
+    }
+    // inherit = 未启用 → 不下发任何配置（由 host 负责如实上报残留）。
+    settings.get().kimiSubagentModel = { model: 'inherit', force: false };
+    expect((sm as unknown as { kimiSecondaryModelConfig: (s: unknown) => unknown }).kimiSecondaryModelConfig(settings.get())).toBeUndefined();
+  });
+
+  it('kimi 残留如实上报：本应用未配统一模型但引擎侧仍有 → degraded + residual', () => {
+    // 「跟随引擎默认」写不回继承（引擎 merge 语义删不掉 [secondary_model]）：
+    // 此时绝不能显示「已生效」，必须带成因上报，两端据此给「手改 config.toml」的指引。
+    const sm = makeSM();
+    (sm as unknown as { kapHost: { hasResidualSecondary: boolean } }).kapHost.hasResidualSecondary = true;
+    const status = sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'kimi');
+    expect(status).toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'residual' });
+  });
+
+  it('kimi 外部实例接管：degraded 成因是 external（处置动作与 residual 不同）', () => {
+    const sm = makeSM();
+    const settings = (sm as unknown as { settings: { get: () => { kimiSubagentModel?: { model: string; force: boolean } } } }).settings;
+    settings.get().kimiSubagentModel = { model: 'm3', force: false };
+    (sm as unknown as { kapHost: { adoptedExternal: boolean } }).kapHost.adoptedExternal = true;
+    const status = sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'kimi');
+    expect(status).toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' });
+  });
+
+  it('kimi 无残留且非外部实例：degraded 恒为 false（不误报未应用）', () => {
+    const sm = makeSM();
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'kimi'))
+      .toEqual({ engine: 'kimi', pending: 0, degraded: false });
+  });
+
   it('会话关闭：待生效集合摘除，pending 不残留虚高', async () => {
     const sm = makeSM();
     const disposed: string[] = [];
