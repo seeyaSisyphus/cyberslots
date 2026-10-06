@@ -13,114 +13,22 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { Tip } from './Tip';
-
-// ── Types ──────────────────────────────────────────────────────
-
-interface PlanAnnotation {
-  id: string;
-  selectedText: string;
-  comment: string;
-}
-
-interface PopupState {
-  top: number;
-  left: number;
-  selectedText: string;
-  /** 非空 = 编辑已有批注；空 = 新建。 */
-  editingId?: string;
-}
-
-interface HighlightInfo {
-  id: string;
-  rects: { top: number; left: number; width: number; height: number }[];
-  iconTop: number;
-  iconRight: number;
-}
-
-// ── Helpers ────────────────────────────────────────────────────
-
-/** 在容器的 DOM 文本节点中查找 searchText，返回对应的 Range；
- *  先尝试精确匹配单节点，再尝试跨节点拼接匹配（选区跨段落时 toString 含 \n，
- *  但 DOM 文本节点间无换行符，因此需要 whitespace-normalized 的 fallback）。 */
-function findTextRange(container: HTMLElement, searchText: string): Range | null {
-  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-  const nodes: Text[] = [];
-  let n: Text | null;
-  while ((n = walker.nextNode() as Text | null)) nodes.push(n);
-
-  // 精确匹配（单节点 —— 覆盖 90% 场景）
-  for (const tn of nodes) {
-    const c = tn.textContent ?? '';
-    const idx = c.indexOf(searchText);
-    if (idx >= 0) {
-      const r = document.createRange();
-      r.setStart(tn, idx);
-      r.setEnd(tn, idx + searchText.length);
-      return r;
-    }
-  }
-
-  // 跨节点匹配：拼接所有文本字符 → 逐字符映射回 node+offset → 搜索。
-  const charMap: { node: Text; offset: number }[] = [];
-  let full = '';
-  for (const tn of nodes) {
-    const c = tn.textContent ?? '';
-    for (let i = 0; i < c.length; i++) {
-      charMap.push({ node: tn, offset: i });
-      full += c[i];
-    }
-  }
-
-  // 先精确搜索拼接后全文
-  let idx = full.indexOf(searchText);
-  if (idx >= 0 && idx + searchText.length <= charMap.length) {
-    const r = document.createRange();
-    r.setStart(charMap[idx]!.node, charMap[idx]!.offset);
-    const e = charMap[idx + searchText.length - 1]!;
-    r.setEnd(e.node, e.offset + 1);
-    return r;
-  }
-
-  // whitespace-normalized 降级（选区含 \n 但 DOM 无 \n 的情况）
-  const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
-  const ns = norm(searchText);
-  if (!ns) return null;
-  const nf = norm(full);
-  idx = nf.indexOf(ns);
-  if (idx < 0) return null;
-
-  // 建立 normalized→original 下标映射
-  const nToO: number[] = [];
-  let prevSpace = false;
-  for (let i = 0; i < full.length; i++) {
-    const isSpace = /\s/.test(full[i]!);
-    if (isSpace) { if (!prevSpace) nToO.push(i); prevSpace = true; }
-    else { nToO.push(i); prevSpace = false; }
-  }
-  // 掐掉 trim 产生的偏移
-  const trimStart = full.length - full.trimStart().length;
-  const trimmedNToO = nToO.filter((o) => o >= trimStart);
-  if (idx + ns.length > trimmedNToO.length) return null;
-  const oStart = trimmedNToO[idx]!;
-  const oEnd = trimmedNToO[idx + ns.length - 1]!;
-  if (oStart >= charMap.length || oEnd >= charMap.length) return null;
-  const r = document.createRange();
-  r.setStart(charMap[oStart]!.node, charMap[oStart]!.offset);
-  r.setEnd(charMap[oEnd]!.node, charMap[oEnd]!.offset + 1);
-  return r;
-}
-
-function clampedQuote(s: string, max = 80): string {
-  return s.length > max ? s.slice(0, max) + '…' : s;
-}
-// 模块级缓存：批注按 sessionId+text 存储，组件卸载/重挂不丢失。
-const annotationCache = new Map<string, PlanAnnotation[]>();
+import {
+  annotationCache,
+  buildAnnotationList,
+  clampedQuote,
+  findTextRange,
+  type PlanAnnotation,
+  type PlanAnnotationHighlight as HighlightInfo,
+  type PlanAnnotationPopup as PopupState,
+} from '@shared/planAnnotation';
 
 // ── Component ──────────────────────────────────────────────────
 
@@ -143,6 +51,9 @@ export default function PlanDocPanel({
   // 死锁（按钮永远悬浮「执行中」）。判据：awaiting 且没有任何未答 permission/ask_user
   // 卡时放行；running / 在途投递 / 仍有别的待答卡时保持禁用。（与 MessageItem
   // PlanDocCard 同款判定，两处必须同步。）
+  // 归档只读会话：主进程 promptInner 的归档闸会拒（SessionManager 归档拦截），
+  // 批注重审/实施都不该出现入口（与手机端 canReviewPlan: !effectiveArchivedView 同口径）。
+  const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   const busy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     if (st === 'awaiting') {
@@ -182,6 +93,8 @@ export default function PlanDocPanel({
   const [popup, setPopup] = useState<PopupState | null>(null);
   const [inputValue, setInputValue] = useState('');
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  /** 底部默认展开的自由批注输入框。 */
+  const [footInput, setFootInput] = useState('');
   const [highlights, setHighlights] = useState<HighlightInfo[]>([]);
   /** 阻止 mouseup 触发新选区弹窗（点击图标时）。 */
   const suppressNextMouseUp = useRef(false);
@@ -354,34 +267,69 @@ export default function PlanDocPanel({
   };
 
   const reviewWithAnnotations = async (): Promise<void> => {
-    const list = annotations
-      .map((a, i) => `${i + 1}. 「${a.selectedText}」— ${a.comment}`)
-      .join('\n');
+    const pending = footInput.trim();
+    const all = pending ? [...annotations, { id: '__draft__', selectedText: '', comment: pending }] : annotations;
+    if (all.length === 0) return;
+    const list = buildAnnotationList(all);
     const prompt = t('planReviewPrompt', { annotations: list });
-    setAnnotations([]);
     const store = useChatStore.getState();
+    const engine = store.sessions.find((m) => m.id === sessionId)?.engine;
+    // 一次投递即完成的引擎：批注原文随「拒绝」进模型（与手机端 ApprovalCard 同口径）。
+    //   claude → deny message；kimi → KAP approvals 的 feedback（引擎侧实测：feedback
+    //   非空则不 stopTurn，把「User rejected the plan. Feedback: …」喂回同一回合继续修订）；
+    //   dsh/opencode → 提问卡 custom / reject message。
+    const noteCarrier = engine === 'claude' || engine === 'kimi' || engine === 'dsh' || engine === 'opencode';
     // 批注重审 = 否决当前计划稿（留在 plan 模式）+ 发批注。挂着的计划审批卡
     // 必须随作答结束 —— 不作答会一直占着待批弹层首位，新一轮审批卡到了也
     // 先展旧计划。卡与本面板同源（permission.request 的 body 即面板全文），
-    // 按 body 精确配对；reject 类选项即「拒绝/修改计划」语义（claude
-    // reject_once / omp Refine plan / kimi reject）。claude 回合在途无法另投
-    // prompt（prompt() 拒绝并发），批注原文随 deny message 喂回模型（等同
-    // Claude Code 原生「拒绝并附反馈」，回合内直接修订）；其余引擎应答后
-    // 照常发批注 prompt。
+    // 按 body 精确配对；reject 类选项即「拒绝/修改计划」语义。
     const pendingCard = (store.ui[sessionId]?.messages ?? []).find(
       (m) => m.kind === 'permission' && m.answeredOptionId === undefined && m.body === text,
     );
-    if (pendingCard?.kind === 'permission') {
-      const rejectId = pendingCard.options.find((o) => o.kind.startsWith('reject'))?.optionId;
-      if (store.sessions.find((m) => m.id === sessionId)?.engine === 'claude') {
-        await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId, prompt);
-        return;
+    const fail = (busyish: boolean): void => {
+      // 不静默：批注清单与自由附言原样还给面板（**不含**合成草稿条目，
+      // 免得 __draft__ 假 id 混进缓存），并如实告知失败原因。
+      setAnnotations(annotations);
+      setFootInput(pending);
+      showToast({ message: busyish ? t('planReviewBusy') : t('planReviewFailed'), kind: 'warn' });
+    };
+    try {
+      if (pendingCard?.kind === 'permission') {
+        const rejectId = pendingCard.options.find((o) => o.kind.startsWith('reject'))?.optionId;
+        if (noteCarrier) {
+          await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId, prompt);
+          setAnnotations([]);
+          setFootInput('');
+          return;
+        }
+        await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId);
+        // omp 的 reject（Refine plan）= 同一回合继续修订，不会收尾 —— 必须显式中断，
+        // 否则补发 prompt 会与在途回合的适配器记账交叉（引擎侧会取消旧回合再起新的）。
+        if (engine === 'omp') {
+          try {
+            await window.cyberslots.sessionCancel(sessionId);
+          } catch {
+            /* 中断失败仍继续：引擎若已自行收尾，下面的等待会立即通过 */
+          }
+          // 等回合真正收尾（状态回落）再投递：cancel 是异步派单，立即 send 会与
+          // 旧回合的 finally 交叉（promptActive 记账被覆盖）。
+          const deadline = Date.now() + 20_000;
+          for (;;) {
+            const st = useChatStore.getState().sessions.find((m) => m.id === sessionId)?.status;
+            if (st !== 'running' && st !== 'awaiting' && st !== 'starting') break;
+            if (Date.now() > deadline) break;
+            await new Promise((r) => setTimeout(r, 300));
+          }
+        }
       }
-      await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId);
+      await store.sendPromptTo(sessionId, prompt);
+      setAnnotations([]);
+      setFootInput('');
+    } catch (err) {
+      const msg = String(err instanceof Error ? err.message : err);
+      fail(msg.includes('AUTOMATED_PROMPT_BLOCKED') || msg.includes('busy'));
     }
-    void store.sendPromptTo(sessionId, prompt);
   };
-
   // ── Render ───────────────────────────────────────────────────
 
   return (
@@ -514,29 +462,42 @@ export default function PlanDocPanel({
       )}
 
       {/* ── Footer ──（实施按钮为一次性：planImplemented 后不再渲染） */}
-      {(annotations.length > 0 || !implemented) && (
-        <div className="flex shrink-0 flex-col gap-2 p-2.5">
-          {annotations.length > 0 && (
-            <button
-              onClick={() => void reviewWithAnnotations()}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20"
-            >
-              <RefreshCw size={13} /> {t('planReviewAnnotations')}
-            </button>
-          )}
-          {!implemented && (
-            <Tip content={busy ? t('running') : undefined}>
-            <button
-              onClick={implement}
-              disabled={busy}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border border-line py-2 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <Play size={13} /> {t('planImplement')}
-            </button>
-            </Tip>
-          )}
-        </div>
-      )}
+      <div className="flex shrink-0 flex-col gap-2 p-2.5">
+        {/* 默认展开的自由批注输入框：选中文字批注走上方弹窗，这里直接写总体意见也行 */}
+        <textarea
+          value={footInput}
+          onChange={(e) => setFootInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && (annotations.length > 0 || footInput.trim())) {
+              e.preventDefault();
+              void reviewWithAnnotations();
+            }
+          }}
+          placeholder={t('planAnnotatePlaceholder')}
+          rows={2}
+          className="w-full resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+        />
+        {!archived && (annotations.length > 0 || footInput.trim()) && (
+          <button
+            onClick={() => void reviewWithAnnotations()}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20"
+          >
+            <RefreshCw size={13} /> {t('planReviewAnnotations')}
+            {annotations.length > 0 ? ` (${annotations.length + (footInput.trim() ? 1 : 0)})` : ''}
+          </button>
+        )}
+        {!archived && !implemented && (
+          <Tip content={busy ? t('running') : undefined}>
+          <button
+            onClick={implement}
+            disabled={busy}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-line py-2 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Play size={13} /> {t('planImplement')}
+          </button>
+          </Tip>
+        )}
+      </div>
     </aside>
   );
 }

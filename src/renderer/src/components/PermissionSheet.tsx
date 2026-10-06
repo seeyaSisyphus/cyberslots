@@ -13,7 +13,7 @@
  * Skip）不进列表，映射为右下角 Skip 按钮。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Check,
@@ -33,8 +33,19 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { Tip } from './Tip';
 import { BrandSpinner } from './brand';
 import { isRejectKind } from '@shared/approvalOptions';
+import {
+  annotationCache,
+  buildAnnotationList,
+  clampedQuote,
+  findTextRange,
+  isPlanReviewSurface,
+  type PlanAnnotation,
+  type PlanAnnotationHighlight,
+  type PlanAnnotationPopup,
+} from '@shared/planAnnotation';
 import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 import { useT } from '../i18n';
 import { IconButton } from './IconButton';
 
@@ -142,6 +153,7 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
         {current.kind === 'ask_user' ? (
           <QuestionCard
             key={current.requestId}
+            sessionId={sessionId}
             msg={current}
             pager={pager}
             onAnswer={(optionId) => answer(current.requestId, optionId)}
@@ -187,6 +199,7 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
 
 /** ChatGPT "Asking questions" 风格的提问卡片。 */
 function QuestionCard({
+  sessionId,
   msg,
   pager,
   onAnswer,
@@ -194,6 +207,8 @@ function QuestionCard({
   onSnooze,
   onNote,
 }: {
+  /** 批注缓存键与会话定位用（批注 UI 仅在计划评审面挂载）。 */
+  sessionId: string;
   msg: Extract<UnifiedMessage, { kind: 'ask_user' }>;
   pager: ReactNode;
   onAnswer: (optionId: string | string[]) => void;
@@ -203,6 +218,109 @@ function QuestionCard({
 }): JSX.Element {
   const t = useT();
   const [note, setNote] = useState('');
+  // ── 计划批注（仅计划评审面：dsh 的 exit_plan_mode 提问卡）──
+  // 与手机端 ApprovalCard / 桌面 PlanDocPanel 同源（@shared/planAnnotation）。
+  // 判据走结构位（isPlanReviewSurface），**不做标题匹配**（标题是本地化产物且 kimi 撞名）。
+  const isPlanReview = isPlanReviewSurface(msg);
+  const annCacheKey = `${sessionId}\0${msg.requestId}`;
+  const [annotations, setAnnotations] = useState<PlanAnnotation[]>(() => annotationCache.get(annCacheKey) ?? []);
+  const [annPopup, setAnnPopup] = useState<PlanAnnotationPopup | null>(null);
+  const [annInput, setAnnInput] = useState('');
+  const [annHighlights, setAnnHighlights] = useState<PlanAnnotationHighlight[]>([]);
+  const [annResizeTick, setAnnResizeTick] = useState(0);
+  const annBodyRef = useRef<HTMLDivElement>(null);
+  const annPopupInputRef = useRef<HTMLTextAreaElement>(null);
+  const annSuppressSelect = useRef(false);
+  const lastAnnKeyRef = useRef(annCacheKey);
+  // key 变化：先读新键（顺序反了会把旧批注写进新键 —— PlanDocPanel 同款事故）。
+  useEffect(() => {
+    if (lastAnnKeyRef.current !== annCacheKey) {
+      lastAnnKeyRef.current = annCacheKey;
+      setAnnotations(annotationCache.get(annCacheKey) ?? []);
+      setAnnPopup(null);
+      return;
+    }
+    annotationCache.set(annCacheKey, annotations);
+  }, [annCacheKey, annotations]);
+  useEffect(() => {
+    const el = annBodyRef.current;
+    if (!el || typeof ResizeObserver !== 'function') return;
+    const ro = new ResizeObserver(() => setAnnResizeTick((c) => c + 1));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [annotations.length > 0]);
+  useLayoutEffect(() => {
+    const container = annBodyRef.current;
+    if (!container || annotations.length === 0) {
+      setAnnHighlights((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const cRect = container.getBoundingClientRect();
+    const results: PlanAnnotationHighlight[] = [];
+    for (const a of annotations) {
+      if (!a.selectedText) continue;
+      const range = findTextRange(container, a.selectedText);
+      if (!range) continue;
+      const rects: PlanAnnotationHighlight['rects'] = [];
+      const clientRects = range.getClientRects();
+      for (let i = 0; i < clientRects.length; i++) {
+        const r = clientRects[i]!;
+        rects.push({ top: r.top - cRect.top + container.scrollTop, left: r.left - cRect.left, width: r.width, height: r.height });
+      }
+      if (rects.length === 0) continue;
+      const first = rects[0]!;
+      results.push({ id: a.id, rects, iconTop: first.top + (first.height - 20) / 2, iconRight: 6 });
+    }
+    setAnnHighlights(results);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [annotations, msg.body, annResizeTick]);
+  // 点击弹窗外部关闭 + Escape（与 PlanDocPanel / 手机 hook 同款能力面，防漂移）。
+  useEffect(() => {
+    if (!annPopup) return;
+    const handler = (e: MouseEvent) => {
+      if ((e.target as HTMLElement).closest?.('[data-annotation-popup]')) return;
+      setAnnPopup(null);
+    };
+    const id = setTimeout(() => document.addEventListener('mousedown', handler), 80);
+    return () => { clearTimeout(id); document.removeEventListener('mousedown', handler); };
+  }, [annPopup]);
+  useEffect(() => {
+    if (!annPopup) return;
+    const handler = (e: KeyboardEvent) => { if (e.key === 'Escape') setAnnPopup(null); };
+    document.addEventListener('keydown', handler);
+    return () => document.removeEventListener('keydown', handler);
+  }, [annPopup]);
+  const handleAnnSelect = useCallback((): void => {
+    if (annSuppressSelect.current) { annSuppressSelect.current = false; return; }
+    window.setTimeout(() => {
+      if (annPopup) return;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+      const selectedText = sel.toString().trim();
+      const container = annBodyRef.current;
+      if (!selectedText || !container) return;
+      const range = sel.getRangeAt(0);
+      if (!container.contains(range.commonAncestorContainer)) return;
+      const rect = range.getBoundingClientRect();
+      const cRect = container.getBoundingClientRect();
+      setAnnPopup({
+        top: rect.bottom - cRect.top + container.scrollTop + 6,
+        left: Math.max(8, Math.min(rect.left - cRect.left, Math.max(8, cRect.width - 300))),
+        selectedText,
+      });
+      setAnnInput('');
+    }, 0);
+  }, [annPopup]);
+  const saveAnn = useCallback((): void => {
+    if (!annPopup || !annInput.trim()) return;
+    const comment = annInput.trim();
+    setAnnotations((prev) => annPopup.editingId
+      ? prev.map((a) => (a.id === annPopup.editingId ? { ...a, comment } : a))
+      : [...prev, { id: crypto.randomUUID(), selectedText: annPopup.selectedText, comment }]);
+    setAnnPopup(null);
+    setAnnInput('');
+    window.getSelection()?.removeAllRanges();
+  }, [annPopup, annInput]);
   const choices = msg.options.filter((o) => !isRejectKind(o.kind));
   const skipOption = msg.options.find((o) => isRejectKind(o.kind));
   const skip = (): void => (skipOption ? onAnswer(skipOption.optionId) : onDismiss());
@@ -269,8 +387,85 @@ function QuestionCard({
           </IconButton>
         </div>
 
-        {/* 问题补充正文（KAP question 的 header/body）— 卡内滚动，不撑爆卡片 */}
-        {msg.body && (
+        {/* 问题补充正文（KAP question 的 header/body）— 卡内滚动，不撑爆卡片。
+            计划评审面（dsh）升格为可批注容器：选中文字 → 高亮 + 序号徽章 + 弹窗。 */}
+        {msg.body && isPlanReview && (
+          <div
+            ref={annBodyRef}
+            className="relative mx-4 mb-1.5 max-h-72 overflow-auto rounded-lg bg-bg px-3 py-2"
+            onMouseUp={handleAnnSelect}
+          >
+            {annHighlights.flatMap((h) =>
+              h.rects.map((r, i) => (
+                <div
+                  key={`${h.id}-${i}`}
+                  className="pointer-events-none absolute rounded-sm"
+                  style={{
+                    top: r.top,
+                    left: r.left,
+                    width: r.width,
+                    height: r.height,
+                    background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                    boxShadow: 'inset 0 -2px 0 color-mix(in srgb, var(--accent) 25%, transparent)',
+                  }}
+                />
+              )),
+            )}
+            {annHighlights.map((h, idx) => (
+              <button
+                key={`ann-${h.id}`}
+                type="button"
+                className="absolute z-10 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-[10px] font-bold leading-none text-white shadow transition hover:scale-110"
+                style={{ top: h.iconTop, right: h.iconRight }}
+                onMouseUp={(e) => e.stopPropagation()}
+                onClick={() => {
+                  const a = annotations.find((x) => x.id === h.id);
+                  if (!a) return;
+                  setAnnPopup({ top: h.iconTop + 24, left: Math.max(8, h.rects[0]?.left ?? 8), selectedText: a.selectedText, editingId: h.id });
+                  setAnnInput(a.comment);
+                  annSuppressSelect.current = true;
+                }}
+              >
+                {idx + 1}
+              </button>
+            ))}
+            <pre className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[12px] leading-5 text-ink-soft">
+              {msg.body}
+            </pre>
+            {annPopup && (
+              <div
+                data-annotation-popup
+                className="absolute z-30 w-[280px] rounded-lg border border-line bg-bg-input shadow-lg"
+                style={{ top: annPopup.top, left: annPopup.left }}
+              >
+                <div className="flex flex-col gap-2 p-2.5">
+                  {annPopup.selectedText && (
+                    <div className="line-clamp-2 text-[11px] text-ink-soft">「{clampedQuote(annPopup.selectedText)}」</div>
+                  )}
+                  <textarea
+                    ref={annPopupInputRef}
+                    value={annInput}
+                    onChange={(e) => setAnnInput(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveAnn(); } }}
+                    placeholder={t('planAnnotatePlaceholder')}
+                    rows={2}
+                    className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    <span className="flex-1" />
+                    <button type="button" onClick={() => setAnnPopup(null)} className="rounded-md px-2.5 py-1 text-[11px] text-ink-faint hover:bg-bg-hover hover:text-ink">
+                      {t('cancel')}
+                    </button>
+                    <button type="button" onClick={saveAnn} disabled={!annInput.trim()} className="rounded-md bg-accent px-2.5 py-1 text-[11px] text-white disabled:opacity-40">
+                      {t('planConfirm')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {msg.body && !isPlanReview && (
           <pre className="mx-4 mb-1.5 max-h-44 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-bg px-3 py-2 text-[12px] leading-5 text-ink-soft">
             {msg.body}
           </pre>
@@ -300,6 +495,35 @@ function QuestionCard({
           })}
         </div>
 
+        {/* 计划评审：批注清单 + 「根据批注重审方案」（锚定批注优先于自由附言） */}
+        {isPlanReview && annotations.length > 0 && (
+          <div className="mx-4 mb-1.5 flex flex-wrap gap-1">
+            {annotations.map((a, i) => (
+              <span key={a.id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-line bg-bg-panel py-0.5 pl-1 pr-1 text-[10.5px] text-ink-soft">
+                <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-accent text-[9px] font-bold text-white">{i + 1}</span>
+                <span className="min-w-0 truncate">{a.selectedText ? `「${clampedQuote(a.selectedText, 12)}」— ` : ''}{a.comment}</span>
+                <button type="button" onClick={() => setAnnotations((prev) => prev.filter((x) => x.id !== a.id))} className="shrink-0 text-ink-faint hover:text-err">
+                  <X size={10} />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        {isPlanReview && annotations.length > 0 && (
+          <div className="mx-4 mb-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(annotations) });
+                setAnnotations([]);
+                onNote(prompt);
+              }}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-1.5 text-[12px] font-medium text-accent transition hover:bg-accent/20"
+            >
+              {t('planReviewAnnotations')} ({annotations.length})
+            </button>
+          </div>
+        )}
         {/* 底部：回形针 + 补充说明输入（回车提交） + Skip */}
         <div className="mt-1.5 flex items-center gap-2.5 border-t border-line/60 px-4 py-2.5">
           <Paperclip size={14} className="shrink-0 text-ink-faint" />
