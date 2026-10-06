@@ -285,9 +285,6 @@ export interface MobileTranslations {
   subagentDetached: string;
   subagentDetachedTip: string;
   subagentDetachedNote: string;
-  subagentPhaseStarting: string;
-  subagentPhaseModel: string;
-  subagentPhaseTool: string;
   subagentQuiet: string;
   subagentFallbackSettled: string;
   subagentStatsUnavailable: string;

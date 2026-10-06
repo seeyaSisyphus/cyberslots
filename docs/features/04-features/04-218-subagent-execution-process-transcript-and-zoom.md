@@ -618,7 +618,7 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 
 - **增量读**：按字节 offset 推进，只读新增区间（复用 `./subagentUsage` 的 `readRange`/`statSafe`），
   半行留待下次（offset 只推进到最后一个换行），坏行丢那一行不连累整份采集，文件被截断即回退到 0；
-- **phase 判据**：有未收结果的工具调用 = `tool`（带最近一个工具名）；否则 = `model`（等模型）；尚无任何写入 = `starting`；
+- **活动快照**：只给「最后一次真实写入时刻」（`activity.at`）；**不推断阶段**（2026-10-06 删，见 §19.1 —— omp 工具毫秒级即回、末行恒为 `toolResult`，阶段是常量而非信号）；
 - **产出**：进度行（最近工具调用的 `名: 意图`，取入参 `i`/`command`/`path`… 兜底为工具名）、过程流增量条目
   （复用共享件 `../subagentStream` 的 `SubagentStream` —— 契约 150/154 的「按 seq 整体替换 / 不计大小全文 /
   结构事件先冲刷尾条」全部继承，工具入参输出**不截断**）、`activity` 存活快照、`stats`（工具数 / 累计 token / 已用时）；
@@ -630,10 +630,10 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 
 - `subagentLiveness(idleMs)`：`>= SUBAGENT_QUIET_AFTER_MS`（**5 分钟**）= `quiet`，否则 `active`。阈值取 5 分钟的依据是实测单轮 max 思考上限 104s —— 取小了会把「正在长思考」误报成静默；
 - **绝不下「已死」结论**：本应用只知道「多久没写入」，真死由引擎进程退出扫卡（`cancelOpenSubagentCards`）处理；静默态只如实陈述「已静默 N」，中性色、不加警示、**不扩契约 212 的三态微标**；
-- 文案键 `subagentLivenessKey(phase, liveness)`：静默压过阶段；阶段键为 `subagentPhaseStarting` / `subagentPhaseModel` / `subagentPhaseTool`（i18n 四处齐备：桌面 `domains/misc.ts` 与手机 `zh.ts`/`en.ts`/`types.ts`）。
+- 文案：**只有静默一种**（`subagentQuiet`「已静默」，i18n 四处齐备：桌面 `domains/misc.ts` 与手机 `zh.ts`/`en.ts`/`types.ts`）；活跃期**不渲染任何字**（2026-10-06 收口，见 §19.1）。
 
 双端微标 `SubagentLivenessChip.tsx`（桌面 `src/renderer/src/components/`、手机 `mobile/src/components/`）
-挂在任务卡在途进度行右侧，显示如 `等待模型 · 12s` / `执行工具 · 3s` / `已静默 6m 2s`；进度行本身改为采集器给出的
+挂在任务卡在途进度行右侧，**只在静默超阈值时**显示 `已静默 6m 2s`（活跃期不渲染任何字，见 §19.1）；进度行本身改为采集器给出的
 工具意图，卡片分行条件由「有进度行」放宽为「有进度行**或**有存活信号」（否则只有存活信号的首帧会把行整条吞掉）。
 
 **钟差口径（契约 44）**：手机端与桌面非 NTP 对齐，投影层（`src/main/remote/settingsProjection.ts`）把 `at`
@@ -654,11 +654,11 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 ### 16.5 验证
 
 1. **新增 4 个测试文件**：`src/shared/subagentLiveness.test.ts`（阈值边界 / 回拨时钟 / 手机端钟差折算 / 文案键优先级）、
-   `src/main/engine/omp/subagentTail.test.ts`（phase 判据 / 无写入不出帧 / 半行不消费 / 追赶合并一帧 / 坏行隔离 /
+   `src/main/engine/omp/subagentTail.test.ts`（活动快照只给 `at` / 无写入不出帧 / 半行不消费 / 追赶合并一帧 / 坏行隔离 /
    工具配对与全文不截断 / `finish` 补采）、`src/main/engine/omp/OmpAdapter.subagentTail.test.ts`（端到端接线：
    fanout 子卡带 `activity` 与 `stats` / 徽标帧复挂 stats / 回执不顶进度行 / 终态摘采集器 / **账目顺延且声明超时者不续命** /
    agentId 含分隔符不采 / dispose 停表不广播）、`mobile/src/components/SubagentLivenessChip.test.tsx`（读数 = `idleMs` + 本地流逝 / 新帧重置 / 过阈值改写）。
-2. **可失败性自检（契约 203）**：逐项把实现改坏 —— `syncPhase` 恒返回 `model`、`poll` 恒出帧、
+2. **可失败性自检（契约 203）**：逐项把实现改坏 —— `poll` 恒出帧、
    `extendBgLifetime` 调用点短路、徽标帧退回只带 `model`、`remoteIdleMs` 去掉本地流逝 —— 对应用例**逐条转红**，还原即绿。
 3. **真实数据探针**：对事故样本 `AuditCardReview.jsonl`（本机 `~/.omp/agent/sessions/**`）实采，
    识别出 84 次工具调用 / 222 条过程流条目 / 累计 4,352,947 token / 已用时 40 分钟 / 空闲 0 秒，`phase = model`，
@@ -666,7 +666,7 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 4. **回归面**：`npx vitest run src/main/engine src/main/remote src/shared mobile/src/components src/renderer/src/components/MessageItem`
    → **394 文件 / 4699 例通过**（2 例既有 skip）；`npm run typecheck`（node + web + mobile 三端含守卫链）全绿。
 5. **待用户实测**：派发一个 omp 后台 `task`（如 `:max` 思考的 reviewer）→ 卡片进度行应显示工具意图、
-   右侧微标每秒走字并在工具切换 / 模型返回后归零；静默超过 5 分钟应改写「已静默 N」；展开卡应能看到过程流与用量统计；
+   右侧微标**活跃期不显示任何字**、静默超过 5 分钟才出现「已静默 N」；展开卡应能看到过程流与用量统计；
    手机端同一张卡应显示同样读数。
 
 ### 16.6 遗留（如实登记）
@@ -708,5 +708,77 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 
 - **增量传输（交接文档「问题 2」）未做**：其设想在主进程对已取回的全量快照做 `seq` 过滤，但引擎仍每 3s 分页与序列化、主进程仍要解析 MB 级 JSON，只省了出主进程那一段；且把「增量事件」直接喂给无状态 `buildDshTranscript` 会让 `seenCalls` 为空、跨批次的 `tool_result` 被当孤儿丢掉。真要做得先把转录构建器改成有状态、并在主进程常驻一条 follow 流，属另一批。
 - **快照刷新器**：`test/snapshot/dsh.refresh-tmp.test.ts` 是一次性刷新器，用毕即删，不入库（refresh 模式无写盘实现）。
+
+## 18. omp 单发 task 的派发回执认领补齐 —— 根除「刚派发即成已完成态」与幻影父卡（2026-10-06，功能设计遗漏补齐，契约 363）
+
+接续 §16（存活信号）。§16 让子代理卡在无帧期也能证明「还活着」，但那份实现只在**槽位成功关联到 agent** 时生效 —— 本批修的就是「关联这一步漏了一种回执形态」导致整条链路失效。
+
+### 18.1 用户诉求与根因（功能设计遗漏：单发回执形态没进认领清单）
+
+用户附手机端截图报障「omp 子代理刚派发就变成结束态的样式，里面也没有过程只有个结果摘要，都没执行完怎么有结果摘要」。截图里那张卡的状态是「已完成」、正文是
+`Spawned agent \`ZCode DWF 引擎调研\` (job \`ZCode DWF 引擎调研\`). Results auto-deliver; NEVER poll. …` —— 这是**派发回执**，不是产物。
+
+根因在 `fanoutUpdate` 的 ① 步：认领 agent 的正则只写了一种形态 `- \`X\` (job \`Y\`)`（多 agent 的逐行列表），而**只含一个任务的 `tasks` 数组**走的是另一种排版 —— `Spawned agent \`X\` (job \`Y\`).`，**没有 `- ` 前缀**。漏认之后连锁三步：
+
+1. 槽位始终没有 `agent` 关联；
+2. ⑥ 步的规则是「整卡 `completed` 且槽位无 agent ⇒ 按同步 fan-out 收敛」，于是把这条派发回执**当成子代理的结果**结算（卡刚派发即 `completed`，回执文本成为卡面正文 —— 因不匹配 `isJobReceipt` 的整段回执行判据，连 `receipt` 正名都没打上，直接冒充「结果摘要」）；
+3. 所有槽位已结算 ⇒ 父台账被删 ⇒ 之后父 id 的 `Running agent …` 帧失去归属，被当成新工具卡发出**幻影父卡**（用户截图里那两张标题为 `call_…` 的卡）。
+
+日志侧的证据链一致：`10:37:30` 两条 `task fanout split into subagent cards … count:1`，紧接着两条 `background job dispatch sniffed`，卡面再无后续。
+
+### 18.2 改法（`src/main/engine/omp/OmpAdapter.ts`）
+
+① 步的匹配改为同时认两种排版：
+
+```
+/(?:- |Spawned agent )`([^`]+)` \(job `[^`]+`\)/g
+```
+
+关联成功之后，槽位进入正常的后台子卡生命周期：⑥ 步的「无 agent 才收敛」不再命中（保持 `in_progress`）、父台账不删（后续帧继续路由进 `fanoutUpdate`）、§16 的转写采集器按 `armSubTails()` 正常接管（`hasOpenAgentSlot()` 为真 ⇒ 2s 轮询出存活信号与过程流）。
+
+### 18.3 验证
+
+- 新增用例（`src/main/engine/omp/OmpAdapter.test.ts`，「单任务 tasks 数组的 Spawned 回执只关联 agent，不结算子卡也不删父台账」）钉住三件事：回执后子卡仍为 `in_progress`、**从不出现** `completed`、**从不出现**父 id 的卡；随后真正的 `Background task X complete.` 仍能收敛该子卡。
+- **契约 203 能红自检**：把正则收回单形态（`- \``）该用例即红（断言 `in_progress` 收到非 `in_progress`），还原即绿。
+- 回归面：`src/main/engine/omp/OmpAdapter.test.ts` + `OmpAdapter.subagentTail.test.ts` **2 文件 / 133 例全绿**（含 §16 的存活信号端到端接线）。
+- **待用户实测**：重启后并行派两个子代理 → 卡保持运行态、卡尾静默时出现「已静默 N」、点开有过程流、不再出现 `call_…` 多余卡。本次未在真机验证（用户截图来自修复前的旧代码运行的会话，已结算的卡不会自愈）。
+
+## 19. omp 子代理卡去「阶段文案 + 活跃期计时」· bash 命令卡补命令回显（2026-10-06，功能设计遗漏补齐）
+
+接续 §16（存活信号）与 §18（派发回执认领）。§16 把「还活着」的证据做进卡面，但**呈现口径本身有两处设计失误**，本批按用户实测反馈收口。
+
+### 19.1 「等待模型」是常量，不是信号（P1）
+
+用户原话：「等待模型文字可以去掉了因为一直显示，明显取数逻辑不对」。
+
+根因在 §16 定的 `phase` 判据本身。它按「有没有未收结果的工具调用」在 `tool` / `model` 之间切换，而 omp 的工具调用**毫秒级就返回**：转写文件落盘时，`toolCall` 与 `toolResult` 往往同批写入，采集器读到的那一刻 `pending` 已空 ⇒ `phase` 恒为 `model`。也就是说这个字段在真实数据上**几乎永远是同一个值**，用户读到的「等待模型」不是状态，是常量。
+
+同批删掉的还有活跃期计时（`12s` → `17s` 每秒走字）。它 = 「距最后一次写入多久」= **当前步骤耗时**，每次写入归零；用户读到的只是「这一步跑了多久」，既不是存活信号（那个只在**静默超阈值**时才成立），也不是进度。两者叠加的结果是卡面常驻一段无信息量的文字 + 一个每秒跳动的秒表，反而稀释了真正的静默告警。
+
+**改法（阶段字段全链路删除，不做半留）**：
+
+- `@shared/subagentLiveness`：删 `SubagentPhase` 类型、`SubagentActivity.phase` / `.tool` 字段、`SUBAGENT_LIVENESS_KEYS` 与 `subagentLivenessKey()` —— `SubagentActivity` 只剩 `at`（最后写入时刻），`RemoteSubagentActivity` 只剩 `idleMs`；
+- `omp/subagentTail`：删 `pending` 台账与 `syncPhase()`；`custom/tool_execution_start` 行仍算「有新写入」（`grew` 语义不变），只是不再解析内容；
+- 手机投影（`src/main/remote/settingsProjection.ts`）：`toRemoteSubagentActivity` 只折算 `idleMs`；
+- 双端 `SubagentLivenessChip.tsx`：**活跃期 `return null`**，只在 `subagentLiveness(idle) === 'quiet'` 时渲染 `已静默 N`（中性色 `text-ink-soft`）；
+- i18n 四处（桌面 `src/renderer/src/i18n/domains/misc.ts` + 手机 `zh.ts` / `en.ts` / `types.ts`）：删 `subagentPhaseStarting` / `subagentPhaseModel` / `subagentPhaseTool` 三个死键，`subagentQuiet` 保留。
+
+**留存的不变量**：静默阈值 5 分钟、钟差折算（契约 44）、「绝不下『已死』结论」三条全部不变 —— 本批只删「活跃期说什么」，不动「静默时说什么」。
+
+### 19.2 bash 命令卡只有 OUTPUT 没有命令（P2）
+
+用户原话：「bash 命令卡怎么只有 output 没有指令内容，如果时间只是该步骤的时间，那么也可以不要了」。
+
+工具卡的标头与展开区 Command 段的数据源都是转录条目的 `text`（`buildTranscriptMessages` → `titleOf(entry)`）。omp 采集器原先 `pushToolCall` 只传 `toolName: 'bash'`，`text` 因此退化成工具名；而配对时 `tool_result` 分支用 `output` 覆盖 `content.text`（`content: { text: text || card.content?.text }`），展开区于是只剩 OUTPUT。
+
+**改法**：execute 类工具（`TOOL_KIND[name] === 'execute'`）且入参带非空 `command` 时，条目的 `text` = **命令原文** —— 与 codex 适配器 `pushToolCall({ text: cmd, input: ... })` 同口径。`read` / `grep` 等非命令类工具仍以工具名作 `text`（它们的入参不宜作标题）。
+
+### 19.3 验证
+
+- 4 文件 **25 例全绿**：`src/shared/subagentLiveness.test.ts`、`src/main/engine/omp/subagentTail.test.ts`、`src/main/engine/omp/OmpAdapter.subagentTail.test.ts`、`mobile/src/components/SubagentLivenessChip.test.tsx`。
+- 新增断言：`activity` 对象**只含 `at` 一个键**（`Object.keys(f1.activity)).toEqual(['at'])` —— 阶段字段复活即红）；bash 条目 `text` = 命令原文（`expect(calls[0]).toMatchObject({ text: 'git diff --stat', toolKind: 'execute' })`）；`read` 条目仍为工具名；手机微标活跃期 `textContent === ''`、过阈值才出现 `已静默 5m 1s`。
+- `npm run typecheck:node` + `npm run typecheck:mobile` 通过；`typecheck:web` 一处失败位于 `src/renderer/src/components/SettingsView.pricingWorkdays.test.tsx`（其他会话在途文件，非本对话改动）。
+- **待用户实测**：重启后重新派发 → 进度行右侧不再有任何文字；静默超 5 分钟才出现「已静默 N」；展开 bash 条目能看到命令。
+
 
 > [← 返回功能索引](../index.md)

@@ -65,31 +65,33 @@ describe('OmpSubagentTail', () => {
     const file = await makeFile();
     const tail = new OmpSubagentTail(file, 1_000);
     const first = tail.poll();
-    expect(first).toMatchObject({ grew: false, activity: { at: 1_000, phase: 'starting' }, line: '' });
+    expect(first).toMatchObject({ grew: false, activity: { at: 1_000 }, line: '' });
     expect(tail.poll()).toBeUndefined();
   });
 
-  it('★ phase：工具在跑 = tool(带工具名)，结果收齐 = model；同批并行工具全收齐才回 model', async () => {
+  it('★ 进度行跟随最近工具调用；工具结果作为过程流增量到达；activity 只给 at（无阶段推断）', async () => {
     const file = await makeFile();
     await writeFile(file, session + userTask + assistantCall('c1', 'bash', { command: 'git diff', i: 'Reading patch' }) + toolStart('c1', 'bash'));
     const tail = new OmpSubagentTail(file);
     const f1 = tail.poll()!;
-    expect(f1.activity).toMatchObject({ phase: 'tool', tool: 'bash' });
+    expect(Object.keys(f1.activity)).toEqual(['at']);
     expect(f1.line).toBe('bash: Reading patch');
     expect(f1.grew).toBe(true);
 
     await appendFile(file, toolResult('c1', 'bash', 'diff output'));
     const f2 = tail.poll()!;
-    expect(f2.activity.phase).toBe('model');
-    expect(f2.activity.tool).toBeUndefined();
+    expect(f2.transcript.map((e) => e.kind)).toEqual(['tool_result']);
+    expect(Object.keys(f2.activity)).toEqual(['at']);
+  });
 
-    // 并行两个工具：只回一个仍是 tool，且「最近未收」是还没回的那个。
-    await appendFile(file, assistantCall('c2', 'read', { path: 'a.ts' }) + assistantCall('c3', 'grep', { pattern: 'x' }));
-    await appendFile(file, toolResult('c2', 'read', 'ok'));
-    const f3 = tail.poll()!;
-    expect(f3.activity).toMatchObject({ phase: 'tool', tool: 'grep' });
-    await appendFile(file, toolResult('c3', 'grep', 'ok'));
-    expect(tail.poll()!.activity.phase).toBe('model');
+  it('★ bash 工具条目的 text = 命令原文（命令卡才有标头；不能只剩工具名 + OUTPUT）', async () => {
+    const file = await makeFile();
+    await writeFile(file, session + userTask + assistantCall('c1', 'bash', { command: 'git diff --stat', i: 'Reading patch' }) + assistantCall('c2', 'read', { path: 'a.ts' }));
+    const frame = new OmpSubagentTail(file).poll()!;
+    const calls = frame.transcript.filter((e) => e.kind === 'tool_call');
+    expect(calls[0]).toMatchObject({ toolCallId: 'c1', text: 'git diff --stat', toolKind: 'execute' });
+    expect(calls[0]!.input).toContain('git diff --stat');
+    expect(calls[1]).toMatchObject({ toolCallId: 'c2', text: 'read' });
   });
 
   it('★ 无新写入不出帧（静默期不刷屏）；有写入 at 前移', async () => {
@@ -145,7 +147,7 @@ describe('OmpSubagentTail', () => {
     expect(results[1]).toMatchObject({ toolCallId: 'c2', ok: false, output: 'boom' });
     expect(frame.transcript.find((e) => e.kind === 'tool_call')).toMatchObject({ toolCallId: 'c1', toolKind: 'read' });
     expect(frame.stats).toMatchObject({ totalTokens: 300, totalToolUseCount: 2 });
-    expect(frame.activity.phase).toBe('model');
+    expect(Object.keys(frame.activity)).toEqual(['at']);
     // 再采一次：已全部消费，不重复发。
     expect(tail.poll()).toBeUndefined();
   });
@@ -155,7 +157,7 @@ describe('OmpSubagentTail', () => {
     await writeFile(file, `${session}not json at all\n${j({ type: 'title', title: '' })}${assistantCall('c1', 'bash', { command: 'ls' })}`);
     const frame = new OmpSubagentTail(file).poll()!;
     expect(frame.stats.totalToolUseCount).toBe(1);
-    expect(frame.activity.phase).toBe('tool');
+    expect(frame.transcript.map((e) => e.kind)).toContain('tool_call');
   });
 
   it('已用时取 session 起点到最后写入', async () => {
@@ -175,6 +177,6 @@ describe('OmpSubagentTail', () => {
     await appendFile(file, toolResult('c1', 'bash', 'done'));
     const last = tail.finish()!;
     expect(last.transcript.map((e) => e.kind)).toEqual(['tool_result']);
-    expect(last.activity.phase).toBe('model');
+    expect(Object.keys(last.activity)).toEqual(['at']);
   });
 });

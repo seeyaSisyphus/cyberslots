@@ -100,7 +100,7 @@ describe('OmpAdapter 子代理存活信号接线', () => {
     as.onSessionUpdate(fanoutStart('tc-1'));
     as.onSessionUpdate(spawned('tc-1', 'Aaa'));
     const card = upserts(events, 'tc-1::0').at(-1)!;
-    expect(card.content?.progress?.activity).toMatchObject({ phase: 'tool', tool: 'bash' });
+    expect(card.content?.progress?.activity).toStrictEqual({ at: expect.any(Number) });
     expect(card.content?.progress?.line).toBe('bash: Reading patch');
     expect(card.content?.progress?.transcript?.map((e) => e.kind)).toEqual(['think', 'tool_call']);
     expect(card.content?.subagent?.stats).toMatchObject({ totalToolUseCount: 1, totalTokens: 100 });
@@ -108,7 +108,7 @@ describe('OmpAdapter 子代理存活信号接线', () => {
     await adapter.dispose();
   });
 
-  it('★ 轮询：新写入 → 新帧（phase 翻 model）；之后无写入不出帧', async () => {
+  it('★ 轮询：新写入 → 新帧（带 tool_result 增量）；之后无写入不出帧', async () => {
     const { adapter, as, events, root } = await setup();
     const file = path.join(root, 'Aaa.jsonl');
     await writeFile(file, session + userTask + assistantCall('c1', 'bash', { command: 'ls' }));
@@ -116,7 +116,7 @@ describe('OmpAdapter 子代理存活信号接线', () => {
     as.onSessionUpdate(spawned('tc-2', 'Aaa'));
     await appendFile(file, toolResult('c1', 'bash', 'out'));
     as.pollSubTails();
-    expect(upserts(events, 'tc-2::0').at(-1)?.content?.progress?.activity?.phase).toBe('model');
+    expect(upserts(events, 'tc-2::0').at(-1)?.content?.progress?.transcript?.map((e) => e.kind)).toContain('tool_result');
     const before = upserts(events, 'tc-2::0').length;
     as.pollSubTails();
     as.pollSubTails();

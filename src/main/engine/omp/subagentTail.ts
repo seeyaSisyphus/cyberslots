@@ -11,7 +11,8 @@
  *   · assistant 消息在**模型响应完整结束后**整条落盘（思考/正文/工具调用同一条）——
  *     所以「等模型」期间文件不动，这是**正常**的，不是卡死；
  *   · 每个工具开跑时写一行 `custom/tool_execution_start`，结果回来写 `toolResult`。
- * 据此得出 `phase`：有未收结果的工具调用 = `tool`；否则 = `model`（等模型）。
+ * 采集器只给事实（最后写入时刻），不再推断「等模型 / 执行中」阶段：工具毫秒级即回，
+ * 文件里几乎永远停在 toolResult 行，阶段恒为「等模型」，不是信号。
  *
  * 产出（经 `poll`，一次一帧，帧内已合并本轮所有新条目）：
  *   · `line`      进度行（最近工具调用的意图 / 最近一句正文）；
@@ -26,7 +27,7 @@
  * 半行（写入未完成）留待下次，offset 只推进到最后一个换行。
  */
 
-import type { SubagentActivity, SubagentPhase } from '@shared/subagentLiveness';
+import type { SubagentActivity } from '@shared/subagentLiveness';
 import type { SubagentTranscriptEntry } from '@shared/types';
 import { lastLine, SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { readRange, statSafe } from './subagentUsage';
@@ -83,9 +84,6 @@ function textOfContent(content: unknown): string {
 export class OmpSubagentTail {
   private offset = 0;
   private readonly stream: SubagentStream;
-  /** 未收结果的工具调用（toolCallId → 工具名；插入序 = 调用序，末项即「最近」）。 */
-  private readonly pending = new Map<string, string>();
-  private phase: SubagentPhase = 'starting';
   private toolCount = 0;
   private totalTokens = 0;
   private startedAt: number | undefined;
@@ -167,15 +165,9 @@ export class OmpSubagentTail {
         if (Number.isFinite(t)) this.startedAt = t;
         return true;
       }
-      case 'custom': {
-        if (entry.customType !== 'tool_execution_start') return true;
-        const data = entry.data as { toolName?: unknown; toolCallId?: unknown } | undefined;
-        if (typeof data?.toolName === 'string' && typeof data.toolCallId === 'string') {
-          this.pending.set(data.toolCallId, data.toolName);
-          this.syncPhase();
-        }
+      case 'custom':
+        // tool_execution_start 等自定义行：同样是真实写入（算「有新写入」），无需解析内容。
         return true;
-      }
       case 'message': {
         this.ingestMessage(entry.message as Record<string, unknown> | undefined);
         return true;
@@ -198,13 +190,17 @@ export class OmpSubagentTail {
           this.stream.pushText(b.text, { line: false });
           line = lastLine(b.text) ?? line;
         } else if (b.type === 'toolCall' && typeof b.id === 'string' && typeof b.name === 'string') {
+          // 命令卡的标头/回显取条目 `text`（codex 同口径：text = 命令原文）；缺省退到工具名。
+          // 不放进 text，配对后 output 顶掉 input，卡面只剩 OUTPUT、看不到跑了什么命令。
+          const args = b.arguments && typeof b.arguments === 'object' ? (b.arguments as Record<string, unknown>) : {};
+          const command = TOOL_KIND[b.name] === 'execute' && typeof args.command === 'string' && args.command.trim() ? args.command : undefined;
           this.stream.pushToolCall({
             toolCallId: b.id,
             toolName: b.name,
+            ...(command ? { text: command } : {}),
             input: JSON.stringify(b.arguments ?? {}),
             toolKind: TOOL_KIND[b.name],
           });
-          this.pending.set(b.id, b.name);
           this.toolCount += 1;
           line = describeToolCall(b.name, b.arguments);
         }
@@ -212,7 +208,6 @@ export class OmpSubagentTail {
       const usage = msg.usage as { totalTokens?: unknown } | undefined;
       if (typeof usage?.totalTokens === 'number' && Number.isFinite(usage.totalTokens)) this.totalTokens += usage.totalTokens;
       if (line) this.stream.setLine(line, { force: true });
-      this.syncPhase();
       return;
     }
     if (msg.role === 'toolResult' && typeof msg.toolCallId === 'string') {
@@ -222,27 +217,17 @@ export class OmpSubagentTail {
         output: textOfContent(msg.content),
         ok: msg.isError !== true,
       });
-      this.pending.delete(msg.toolCallId);
-      this.syncPhase();
       return;
     }
-    // user 行（任务书 / 注入）：开始等第一轮模型响应。
-    if (msg.role === 'user') this.syncPhase();
-  }
-
-  /** 有未收结果的工具调用 = tool，否则 = model（任何有效写入后都已脱离 starting）。 */
-  private syncPhase(): void {
-    this.phase = this.pending.size > 0 ? 'tool' : 'model';
   }
 
   private build(grew: boolean): SubagentTailFrame {
     const transcript = [...this.frameTx.values()].sort((a, b) => a.seq - b.seq);
     this.frameTx = new Map();
-    const tool = this.phase === 'tool' ? [...this.pending.values()].at(-1) : undefined;
     return {
       line: this.stream.line || this.frameLine,
       transcript,
-      activity: { at: this.lastAt, phase: this.phase, ...(tool ? { tool } : {}) },
+      activity: { at: this.lastAt },
       stats: {
         totalTokens: this.totalTokens,
         totalToolUseCount: this.toolCount,

@@ -3,7 +3,7 @@
  *
  * SubagentLivenessChip（手机端）：存活微标的计时口径。
  *  · 读数 = 投影下发的 `idleMs` + 本端自收帧起的本地流逝（不裸减桌面时钟，契约 44）；
- *  · 新帧（`idleMs`/`phase` 变化）重置起算点；
+ *  · 新帧（`idleMs` 变化）重置起算点；
  *  · 超过静默阈值改写「已静默」，且仍只陈述事实。
  */
 import { createRoot, type Root } from 'react-dom/client';
@@ -38,33 +38,30 @@ describe('SubagentLivenessChip（手机端）', () => {
     vi.useRealTimers();
   });
 
-  it('★ 读数 = 投影 idleMs + 本地流逝；与本机绝对时钟无关', () => {
-    const { host } = mount({ idleMs: 12_000, phase: 'model' });
-    expect(host.textContent).toBe('等待模型 · 12s');
+  it('★ 活跃期不显示任何字（距最后写入 N 秒只是当前步骤耗时，不是信号）', () => {
+    const { host } = mount({ idleMs: 12_000 });
+    expect(host.textContent).toBe('');
     act(() => void vi.advanceTimersByTime(5_000));
-    expect(host.textContent).toBe('等待模型 · 17s');
+    expect(host.textContent).toBe('');
   });
 
-  it('★ 新帧重置起算点（idleMs 变小 = 子代理又写入了）', () => {
-    const { host, rerender } = mount({ idleMs: 60_000, phase: 'model' });
-    act(() => void vi.advanceTimersByTime(30_000));
-    expect(host.textContent).toBe('等待模型 · 1m 30s');
-    rerender({ idleMs: 2_000, phase: 'tool', tool: 'bash' });
-    expect(host.textContent).toBe('执行工具 · 2s');
-  });
-
-  it('★ 过阈值改写为「已静默」；只陈述事实（无新增徽标 / 无死亡措辞）', () => {
-    const { host } = mount({ idleMs: SUBAGENT_QUIET_AFTER_MS - 2_000, phase: 'model' });
-    expect(host.textContent).toContain('等待模型');
+  it('★ 读数 = 投影 idleMs + 本地流逝：过阈值才出现「已静默 N」，与本机绝对时钟无关', () => {
+    const { host } = mount({ idleMs: SUBAGENT_QUIET_AFTER_MS - 2_000 });
+    expect(host.textContent).toBe('');
     act(() => void vi.advanceTimersByTime(3_000));
-    expect(host.textContent).toContain('已静默');
-    expect(host.textContent).not.toContain('等待模型');
+    expect(host.textContent).toBe('已静默 5m 1s');
     expect(host.textContent).not.toMatch(/死|失败|卡死/);
   });
 
+  it('★ 新帧重置起算点（idleMs 变小 = 子代理又写入了）→ 静默文字消失', () => {
+    const { host, rerender } = mount({ idleMs: SUBAGENT_QUIET_AFTER_MS + 1_000 });
+    expect(host.textContent).toContain('已静默');
+    rerender({ idleMs: 2_000 });
+    expect(host.textContent).toBe('');
+  });
+
   it('卸载后定时器被清理', () => {
-    const { host } = mount({ idleMs: 0, phase: 'starting' });
-    expect(host.textContent).toBe('启动中 · 0s');
+    mount({ idleMs: 0 });
     expect(vi.getTimerCount()).toBe(1);
     for (const root of roots.splice(0)) act(() => root.unmount());
     expect(vi.getTimerCount()).toBe(0);

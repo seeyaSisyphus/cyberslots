@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { fmtDurationShort } from '@shared/format';
-import { subagentIdleMs, subagentLiveness, subagentLivenessKey, type SubagentActivity } from '@shared/subagentLiveness';
+import { subagentIdleMs, subagentLiveness, type SubagentActivity } from '@shared/subagentLiveness';
 import { useT } from '../i18n';
 
 /**
- * 子代理存活微标：`等待模型 · 12s` / `执行工具 · 3s` / `已静默 6m 2s`。
+ * 子代理存活微标：**只在静默超阈值时出现**（`已静默 6m 2s`）；活跃期不显示任何字。
+ * 活跃期的「距最后写入 N 秒」只是当前步骤耗时（每次写入归零），不是信号，已删。
  *
  * 判据全在 `@shared/subagentLiveness`（桌面/手机共用）；本件只负责「按 1s 刷新已静默时长」。
  * 计时是**本地流逝**：主进程只在子代理转写文件有新写入时才发帧，静默期不发心跳，所以
@@ -21,10 +22,10 @@ export function SubagentLivenessChip({ activity }: { activity: SubagentActivity 
     return () => clearInterval(id);
   }, []);
   const idle = subagentIdleMs(activity, now);
-  const quiet = subagentLiveness(idle) === 'quiet';
+  if (subagentLiveness(idle) !== 'quiet') return null;
   return (
-    <span className={`shrink-0 tabular-nums ${quiet ? 'text-ink-soft' : 'text-ink-faint'}`}>
-      {t(subagentLivenessKey(activity.phase, quiet ? 'quiet' : 'active'))} · {fmtDurationShort(idle)}
+    <span className="shrink-0 tabular-nums text-ink-soft">
+      {t('subagentQuiet')} {fmtDurationShort(idle)}
     </span>
   );
 }
