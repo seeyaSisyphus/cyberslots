@@ -216,6 +216,10 @@ describe('dsh 计划评审（plan-review intent）呈现', () => {
     ]);
     // 不追加「跳过」：引擎只给了两个答案，塞第三个会把「继续规划」与「整批取消」混淆。
     expect(card.options.some((o) => o.optionId === 'skip')).toBe(false);
+    // 显式呈现位（勿与 planReview 合并）：两端据此挂批注 UI / 升格大抽屉。
+    // dsh 刻意不置 planReview（那会触发 planDoc 合成造出假实施按钮）。
+    expect(card.planReviewIntent).toBe(true);
+    expect(card.planReview).toBeUndefined();
   });
 
   it('★ 作答仍以引擎的 option label 提交（呈现改造不得动答案编码）', () => {
@@ -240,6 +244,7 @@ describe('dsh 计划评审（plan-review intent）呈现', () => {
     feed(waterfall('evt-plain', QUESTION));
     const card = asks(events)[0]!;
     expect(card.title).toBe('选哪个？');
+    expect(card.planReviewIntent, '普通提问不得带计划评审呈现位').toBeUndefined();
     // 通用提问追加的「跳过」选项仍在。
     expect(card.options.some((o) => o.optionId === 'skip' && o.kind === 'reject_once')).toBe(true);
   });

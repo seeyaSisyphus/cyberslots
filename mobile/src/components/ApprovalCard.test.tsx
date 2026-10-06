@@ -366,6 +366,144 @@ describe('ApprovalCard 计划评审专属大抽屉与主次操作布局', () => 
 });
 
 /**
+ * 计划评审批注区（2026-10-03 新增）：底部默认展开批注输入框 + 「根据批注重审方案」按钮，
+ * 与桌面 PlanDocPanel 同构语义 —— claude 走 reject + note（deny message），
+ * 其余引擎 reject 后以 session.send 补发批注 prompt。
+ */
+describe('ApprovalCard 计划评审批注重审', () => {
+  async function renderPlan(engine: string): Promise<{ host: HTMLElement; root: ReturnType<typeof createRoot> }> {
+    const { useRemoteStore } = await import('../store/remoteStore');
+    useRemoteStore.setState({ sessions: [{ id: 'ses-p1', engine, title: '计划中' } as never] });
+    const card: PendingApproval = {
+      sessionId: 'ses-p1', requestId: 'req-p1', isQuestion: false, planReview: true,
+      dangerous: false, title: '计划评审', body: '# 方案\n\n1. 先做 A', createdAt: 1000,
+      options: [
+        { optionId: 'approve', name: '批准并执行', kind: 'allow_once' },
+        { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<ApprovalCard card={card} onDone={() => undefined} showSession={false} />);
+    });
+    return { host, root };
+  }
+
+  async function typeAndSubmit(host: HTMLElement): Promise<void> {
+    const ta = host.querySelector('textarea') as HTMLTextAreaElement | null;
+    expect(ta, '计划评审卡底部必须默认展开批注输入框').toBeTruthy();
+    await act(async () => {
+      const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      nativeSetter?.call(ta!, '默认一律保活');
+      ta!.dispatchEvent(new Event('input', { bubbles: true }));
+      await delay(10);
+    });
+    const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('根据批注重审方案') || b.textContent?.includes('Re-review with annotations'));
+    expect(btn, '有批注内容后必须出现「根据批注重审方案」按钮').toBeTruthy();
+    await act(async () => {
+      btn!.click();
+      await delay(10);
+    });
+  }
+
+  it('claude：批注随 reject optionId + note（deny message）一次提交', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await renderPlan('claude');
+    await typeAndSubmit(host);
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-p1',
+      requestId: 'req-p1',
+      optionId: 'reject',
+      note: expect.stringContaining('默认一律保活'),
+    });
+    expect(callSpy, 'claude 路径 note 即反馈，不得再补发 prompt').not.toHaveBeenCalledWith('session.send', expect.anything(), expect.anything());
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('kimi：批注随 reject 的 note 一次提交（引擎原生 feedback，同回合修订）', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await renderPlan('kimi');
+    await typeAndSubmit(host);
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', expect.objectContaining({
+      sessionId: 'ses-p1',
+      requestId: 'req-p1',
+      optionId: 'reject',
+      note: expect.stringContaining('默认一律保活'),
+    }));
+    expect(callSpy, 'kimi note 即反馈，不得再补发 prompt').not.toHaveBeenCalledWith('session.send', expect.anything(), expect.anything());
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('dsh：计划评审提问卡 → 纯 custom（optionId=null + note），不补发 prompt', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { useRemoteStore } = await import('../store/remoteStore');
+    useRemoteStore.setState({ sessions: [{ id: 'ses-dsh', engine: 'dsh', title: '计划中' } as never] });
+    const card: PendingApproval = {
+      sessionId: 'ses-dsh', requestId: 'req-dsh', isQuestion: true, planReviewIntent: true,
+      dangerous: false, title: '计划评审', body: '# 方案\n\n1. 先做 A', createdAt: 1000,
+      options: [
+        { optionId: 'Approve', name: 'Approve', kind: 'allow_once' },
+        { optionId: 'Keep planning', name: 'Keep planning', kind: 'reject_once' },
+      ],
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => { root.render(<ApprovalCard card={card} onDone={() => undefined} showSession={false} />); });
+    // 批注 UI 必须渲染（判据走结构位，不做标题匹配）
+    const ta = host.querySelector('textarea');
+    expect(ta, '计划评审提问卡必须渲染批注输入框').toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      setter?.call(ta!, '把第二步拆细');
+      ta!.dispatchEvent(new Event('input', { bubbles: true }));
+      await delay(10);
+    });
+    const btn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('根据批注重审方案') || b.textContent?.includes('Re-review with annotations'),
+    );
+    expect(btn).toBeTruthy();
+    await act(async () => { btn!.click(); await delay(10); });
+    // 纯 custom：optionId 为 null、note 带批注；不得出现 selected 的 label
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', expect.objectContaining({
+      sessionId: 'ses-dsh', requestId: 'req-dsh', optionId: null, note: expect.stringContaining('把第二步拆细'),
+    }));
+    expect(callSpy, 'dsh 走 note 一次送达，不得补发 prompt').not.toHaveBeenCalledWith('session.send', expect.anything(), expect.anything());
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('omp：先 reject + 显式中断旧回合，再带 nonce 补发批注 prompt（忙拒退避）', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await renderPlan('omp');
+    await typeAndSubmit(host);
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', expect.objectContaining({
+      sessionId: 'ses-p1',
+      requestId: 'req-p1',
+      optionId: 'reject',
+    }));
+    // omp 的 Refine plan 是同回合续跑：必须显式中断，否则补发必撞 4009。
+    expect(callSpy).toHaveBeenCalledWith('session.cancel', { sessionId: 'ses-p1' }, expect.anything());
+    // 补发必须带 nonce（服务端强制校验）且文本含批注。
+    expect(callSpy).toHaveBeenCalledWith('session.send', expect.objectContaining({
+      sessionId: 'ses-p1',
+      text: expect.stringContaining('默认一律保活'),
+      nonce: expect.any(String),
+    }), expect.anything());
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+});
+
+/**
  * 与桌面同构的头部按钮集（2026-10-02 收口）：
  *   ▼ 收起 = 不答复引擎（引擎保持等待，从流内 Waiting 行重开）；
  *   ✕ 取消 = **真发应答**（提问卡专属；审批卡不设，防替用户做沉默的拒绝决定）。
