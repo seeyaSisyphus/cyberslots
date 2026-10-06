@@ -36,6 +36,7 @@ import type {
 } from './types';
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { ErrorDetail } from './errorDetail';
+import type { RemoteSubagentActivity } from './subagentLiveness';
 import type { PublicSTTSettings } from './stt';
 import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
 export * from './stt';
@@ -749,7 +750,14 @@ export interface RemoteTaskCardView {
    *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
   wait?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
-  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
+  /** `activity` = 子代理存活信号（`@shared/subagentLiveness`；`at` 已折算成 `idleMs`，手机端不见桌面时钟）。 */
+  progress?: {
+    line?: string;
+    tail?: string[];
+    events?: RemoteSubagentEvent[];
+    transcript?: RemoteTranscriptEntry[];
+    activity?: RemoteSubagentActivity;
+  };
   /** 大正文「未随帧下发」标记（truthy-only，只发 true；缺省即已内联）：
    *  终态且估算长超 `REMOTE_BODY_INLINE_MAX` 的字段不随投影下发，手机端展开时经
    *  `session.messageBody` 取回全文。**标记 ≠ 内容被截断**：数据层仍是全文（2026-09-23
@@ -946,6 +954,15 @@ export interface SessionRuntimeView {
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
+  /** 本轮执行已流逝毫秒（主进程 `SessionManager` 盖章的回合起点算起；无活跃
+   *  回合/旧桌面缺省）。手机端顶栏「执行中」胶囊据此显示时长 —— **不裸减
+   *  对方时钟**（契约 44）：消费侧以收帧时刻为锚点本地外推，本字段只作对表基准。 */
+  turnElapsedMs?: number;
+  /** 回合身份（与 `turnElapsedMs` 同一次采样配对下发；无活跃回合缺省）。
+   *  跨端链路**乱序可达**：断线窗口排队的旧帧会在重连后补投，消费侧据此判定
+   *  「同一回合只前进不后退（丢弃迟到旧帧）、id 变化 = 换回合可回表」——
+   *  没有它，补投的旧锚点会让已跑很久的计时**倒流**（2026-10-06 真机报障）。 */
+  turnClockId?: string;
   /** 影子 git 判拒（工作区级能力状态：该工作区改动无法回退）。手机端
    *  ShadowGitPill 的数据源；缺省 = 未拒用。与 bg 同源：事件喂值 + 冷启动
    *  回落 SessionManager 的进程内记忆（事件在连接之前发生过也能补上）。 */

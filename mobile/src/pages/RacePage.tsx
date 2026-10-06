@@ -27,7 +27,7 @@ import RaceDecisionCard from '../components/RaceDecisionCard';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { auditSummaryFallback, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
-import { RACE_STAGE_ORDER, isTerminalStage } from '@shared/race';
+import { RACE_STAGE_ORDER, isTerminalStage, tuneableRolesForStage } from '@shared/race';
 import { fmtTokens } from '@shared/format';
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
@@ -686,6 +686,39 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 </button>
               </div>
             )}
+          </div>
+        )}
+
+        {/* 干净重启打断态（interrupted 且无 error）的「调整角色」入口：错误横幅的
+            入口门在 `race.error` 上，重启后 error 为空 → 够不着，只能沿用原角色
+            重跑（2026-10-05 用户报障：审计阶段被打断后换不了审计员）。门 =
+            `有可调角色 && interrupted && (!error || errorDismissed)`，单一真源
+            tuneableRolesForStage（与 RaceTuneSheet 可调集合、编排器 updateRole 同
+            口径）覆盖全部环节；与桌面 RaceView 打断横幅同门。错误横幅可见时本横幅
+            让位（`!error`），被用户 ✕ 关掉后由本横幅接管（`errorDismissed`）—— 否则
+            dismiss 后错误横幅与本横幅同时隐藏，换角色入口全灭（与桌面 dismiss 后
+            打断横幅接管的行为对齐）。健康运行中（未打断）不显示，避免误杀在飞回合。 */}
+        {tuneableRolesForStage(race.stage, race.eliminated).length > 0 &&
+          race.interrupted &&
+          (!race.error || errorDismissed) && (
+          <div
+            className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
+            style={{
+              border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
+              background: 'color-mix(in srgb, var(--warn) 6%, var(--bg-panel))',
+            }}
+          >
+            <span className="min-w-0 flex-1 text-[11.5px]" style={{ color: 'var(--warn)' }}>
+              {t('raceTuneInterruptedHint')}
+            </span>
+            <button
+              type="button"
+              onClick={() => setTuneOpen(true)}
+              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-medium transition active:scale-[0.98]"
+              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+            >
+              <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+            </button>
           </div>
         )}
 

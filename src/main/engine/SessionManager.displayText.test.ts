@@ -274,4 +274,50 @@ describe('用户气泡不得泄露引擎信封（选区魔法贴）', () => {
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'messages', 's3.json'), 'utf8')) as UnifiedMessage[];
     expect(onDisk).toEqual(clean);
   });
+
+  /**
+   * 误标为成功的**压缩失败卡**改判（加载期收敛，契约 278）。
+   *
+   * 现场（2026-10-03）：切引擎到 omp 后立刻点压缩，引擎如实回
+   * `Compaction failed: Nothing to compact (session too small)`，适配器修复前把它
+   * 硬编码成 `status:'completed'` 落库 —— 消息库里长期躺着一张「装着成功状态的失败卡」。
+   * 渲染层不得改判（契约 210），故在加载期就地收敛：只翻 status、**保留标题**
+   * （标题就是引擎原文，正是失败卡「原因行」要铺的那份留证）。
+   */
+  describe('加载期收敛：压缩失败卡改判（契约 278）', () => {
+    it('★ completed 的压缩失败卡改判 failed（幂等、保留原文标题、不误伤真成功卡）', async () => {
+      const failureTitle = 'Compaction failed: Nothing to compact (session too small)';
+      const polluted: UnifiedMessage[] = [
+        // 事故原样：compact 卡 + completed + 带失败签名的原文标题
+        { kind: 'tool_call', id: 'bad-1', turnId: 22, toolCallId: 'compact-a', title: failureTitle, toolKind: 'compact', status: 'completed', createdAt: 1 },
+        // 真成功卡：标题是压缩标记 → 必须原样保留 completed（绝不误伤）
+        { kind: 'tool_call', id: 'ok-1', turnId: 23, toolCallId: 'compact-b', title: '已压缩上下文：194k → 94k tokens · 释放 101k', toolKind: 'compact', status: 'completed', createdAt: 2 },
+        // **合法成功但无指标**的历史卡（修复前 catch-all 的另一出口）：标题无失败签名，
+        // 收敛**不得**把它翻成失败 —— 否则是用一次假失败替换原来的假成功。
+        { kind: 'tool_call', id: 'nometric-1', turnId: 26, toolCallId: 'compact-d', title: 'Compaction complete.', toolKind: 'compact', status: 'completed', createdAt: 5 },
+        // 非 compact 类的 completed 卡：不受本格影响
+        { kind: 'tool_call', id: 'other-1', turnId: 24, toolCallId: 'tc-x', title: 'Some unrelated card title', toolKind: 'execute', status: 'completed', createdAt: 3 },
+        // 空标题 compact 卡：无从判断 → 不判定（交通用收敛）
+        { kind: 'tool_call', id: 'empty-1', turnId: 25, toolCallId: 'compact-c', title: '', toolKind: 'compact', status: 'completed', createdAt: 4 },
+      ];
+      mkdirSync(join(state.dir, 'messages'), { recursive: true });
+      writeFileSync(join(state.dir, 'messages', 's4.json'), JSON.stringify(polluted), 'utf8');
+      const sm = makeSM();
+      injectSession(sm, 's4', 'claude');
+      const msgs = sm.getMessages('s4');
+      expect(msgs.find((m) => m.id === 'bad-1')).toMatchObject({ status: 'failed', title: failureTitle });
+      expect(msgs.find((m) => m.id === 'ok-1')).toMatchObject({ status: 'completed' });
+      expect(msgs.find((m) => m.id === 'nometric-1')).toMatchObject({ status: 'completed' });
+      expect(msgs.find((m) => m.id === 'other-1')).toMatchObject({ status: 'completed' });
+      expect(msgs.find((m) => m.id === 'empty-1')).toMatchObject({ status: 'completed' });
+
+      // 幂等：收敛结果落盘后重载不再变动
+      await sm.flushMessageWrites('s4');
+      const sm2 = makeSM();
+      injectSession(sm2, 's4', 'claude');
+      expect(sm2.getMessages('s4').map((m) => (m.kind === 'tool_call' ? m.status : ''))).toEqual(
+        msgs.map((m) => (m.kind === 'tool_call' ? m.status : '')),
+      );
+    });
+  });
 });

@@ -158,6 +158,7 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
       thinking: 'r',
       usage: { input: 5, output: 1, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
       seq: 9,
+      time: 1,
     });
     expect(normalizeFollowItem('ses1', {
       type: 'event',
@@ -195,6 +196,7 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
       isError: false,
       text: 'started background job pwsh-68',
       seq: 881,
+      time: 7,
     });
   });
 
@@ -641,12 +643,13 @@ describe('dsh todo/write 归一化', () => {
   //「刻意忽略」，留着自相矛盾），但它不是本组测试的守护对象。
   it('★ 帧归一为 todoWrite 事件（显式 case 分支，不再落 default 被吞）', () => {
     const evt = normalizeFollowItem('ses1', frame({ todos: [{ content: '接线', status: 'in_progress' }] }));
-    // seq 由 normalizeWireEvent 从帧上附加（event.seq = 7）。
+    // seq/time 由 normalizeWireEvent 从帧上附加（event.seq = 7、event.time = 3）。
     expect(evt).toEqual({
       kind: 'todoWrite',
       sessionId: 'ses1',
       todos: [{ content: '接线', status: 'in_progress' }],
       seq: 7,
+      time: 3,
     });
   });
 
@@ -677,7 +680,7 @@ describe('dsh todo/write 归一化', () => {
   });
 
   it('★ 空数组 = 清空清单（不是 null、不是 unknown —— 消费端据此收起行条）', () => {
-    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7 });
+    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7, time: 3 });
   });
 
   it('★ 畸形载荷（todos 缺键/非数组）= 协议漂移 → 落 unknown 记账，**不**谎报成「清空」', () => {
@@ -691,7 +694,7 @@ describe('dsh todo/write 归一化', () => {
   });
 
   it('★ 合法空数组仍产出 todoWrite（清空清单，与畸形载荷区分）', () => {
-    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7 });
+    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7, time: 3 });
   });
 
   it('★ 纯空白 content 一并丢弃（与上游 toTodoList 的 trim() 口径一致）', () => {

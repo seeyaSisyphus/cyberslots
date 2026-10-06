@@ -115,6 +115,46 @@ export function isTerminalStage(stage: RaceStage): boolean {
 }
 
 /**
+ * 「调整角色」弹窗的可调集合 —— **按当前环节过滤的单一真源**（契约 94）。
+ *
+ * 与编排器 `updateRole` 的可处理角色、`raceProjection.roleActive` 的环节归属
+ * **同源同口径**：每个阶段只列**本环节相关**的角色，既避免弹窗出现与本环节
+ * 无关的行，也让「审计停摆 → 可调整/更换审计角色后重试」这类文案承诺真正可
+ * 兑现。此前双端弹窗各自硬编码只列 A/B/C + 裁判，审计/执行环节没有对应行，
+ * 文案成了空头支票（2026-10-04 用户报障）。
+ *
+ * - 双规划 / 交叉反驳 → 参赛选手（已剔除的不列）
+ * - 裁判融合 → 参赛选手 + 裁判（选手用于「↩ 重跑规划」前置调整）
+ * - 执行 → 执行者
+ * - 独立审计 → 审计
+ * - 修复回环 → 执行者 + 审计（修复中可预置审计员，停摆时换审计员解卡）
+ * - 其余（config / done）→ 空（无环节在跑）
+ *
+ * `preJudge`（AI 初审，编排器内部临时角色）永不出现在可调集合里。
+ */
+export function tuneableRolesForStage(
+  stage: RaceStage,
+  eliminated?: readonly RaceRole[],
+): RaceRole[] {
+  const racers = RACER_ROLES.filter((r) => !eliminated?.includes(r));
+  switch (stage) {
+    case 'planning':
+    case 'rebuttal':
+      return [...racers];
+    case 'judging':
+      return [...racers, 'judge'];
+    case 'building':
+      return ['builder'];
+    case 'auditing':
+      return ['auditor'];
+    case 'repairing':
+      return ['builder', 'auditor'];
+    default:
+      return [];
+  }
+}
+
+/**
  * 终局性质 —— 一场赛马**为什么**结束。与 `stage`（跑到哪一步）正交：
  * `stage === 'done'` 只说明「不再有引擎工作」，说不出「是交付了、被人放行了、
  * 还是修复预算烧完了」。

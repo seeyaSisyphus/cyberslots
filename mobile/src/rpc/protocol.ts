@@ -4,6 +4,7 @@
  */
 
 import type { ErrorDetail } from '@shared/errorDetail';
+import type { RemoteSubagentActivity } from '@shared/subagentLiveness';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
@@ -545,6 +546,17 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** session.workflowTranscript 返回 —— Workflow 子代理逐字转录（按需拉取）。
+ *  形状与 @shared/types 的 WorkflowAgentTranscript 同构；条目 IR 复用 RemoteTranscriptEntry。
+ *  **手写拷贝**（本文件无 parity 守卫，改桌面类型须同步此文件）。 */
+export interface RemoteWorkflowAgentTranscript {
+  entries: RemoteTranscriptEntry[];
+  taskPrompt?: string;
+  missing?: boolean;
+  unavailable?: boolean;
+  tooLarge?: boolean;
+}
+
 /** 动态工作流卡的子代理成员（桌面 WorkflowAgentView 同构，源 @shared/types）。 */
 export interface RemoteWorkflowAgentView {
   id: string;
@@ -616,7 +628,14 @@ export interface RemoteTaskCardView {
    *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
   wait?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
-  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
+  /** `activity` = 子代理存活信号（`@shared/subagentLiveness`；已折算成 `idleMs`）。 */
+  progress?: {
+    line?: string;
+    tail?: string[];
+    events?: RemoteSubagentEvent[];
+    transcript?: RemoteTranscriptEntry[];
+    activity?: RemoteSubagentActivity;
+  };
   /** 大正文「未随帧下发」标记（truthy-only，只发 true；缺省即已内联）：
    *  终态且超阈值的字段不随投影下发，手机端展开时经 `session.messageBody` 取回全文。
    *  标记 ≠ 截断：数据层仍是全文，只是把传输时机从「进会话」挪到「展开」。 */
@@ -870,6 +889,15 @@ export interface SessionRuntimeView {
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
+  /** 本轮执行已流逝毫秒（桌面主进程盖章的回合起点算起；无活跃回合/旧桌面缺省）。
+   *  顶栏「执行中」胶囊据此显示时长 —— **不裸减对方时钟**（契约 44）：本端以
+   *  收帧时刻为锚点本地外推（锚点缺失回落「执行中」文字）。与桌面
+   *  shared/remote.ts 的 SessionRuntimeView 同构。 */
+  turnElapsedMs?: number;
+  /** 回合身份（与 `turnElapsedMs` 同一次采样配对下发；无活跃回合缺省）。
+   *  链路乱序可达：断线窗口排队的旧帧重连后补投，本端据此判定「同一回合只前进
+   *  不后退、id 变化 = 换回合可回表」—— 没有它，补投的旧锚点会让计时倒流。 */
+  turnClockId?: string;
   /** 影子 git 判拒（工作区级能力状态：该工作区改动无法回退）。手机端
    *  ShadowGitPill 数据源；缺省 = 未拒用。 */
   shadowRefusal?: RemoteShadowRefusal;

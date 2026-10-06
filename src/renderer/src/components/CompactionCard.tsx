@@ -2,7 +2,7 @@ import { memo } from 'react';
 import { CircleAlert, FoldVertical } from 'lucide-react';
 import { BrandSpinner } from './brand';
 import { useT } from '../i18n';
-import { parseCompaction, isBareCompactionMarker } from '@shared/compaction';
+import { parseCompaction, isBareCompactionMarker, isGenericCompactionLabel } from '@shared/compaction';
 
 interface CompactionCardProps {
   title?: string;
@@ -24,6 +24,8 @@ export const CompactionCard = memo(function CompactionCard({
   // 判定用**清洗后的** fallbackTitle（历史合并形态「正在压缩上下文…已压缩上下文」
   // 清洗完同样是纯标记）。
   const fallback = parsed && !isBareCompactionMarker(parsed.fallbackTitle) ? parsed.fallbackTitle : undefined;
+  /** 标题原文（裁剪空白）。既是失败卡的「原因行」来源，也是不可解析标题的唯一展示体。 */
+  const trimmedRaw = raw.trim();
 
   // 压缩失败 / 未发生压缩（2026-09-30 事故）：压缩回合被上游拒收（400 超窗）时
   // 引擎不会发 compact_boundary，卡由适配器在**回合收尾**兜底下发
@@ -35,6 +37,17 @@ export const CompactionCard = memo(function CompactionCard({
   // 进行态` —— 它会把这些**终态**卡重新判成进行中，令本分支永不可达（审核实证）。
   if (status === 'failed' || status === 'canceled') {
     const failed = status === 'failed';
+    const label = failed ? t('contextCompactFailed') : t('contextNotCompacted');
+    // 原因行：适配器把引擎原文写进了 title（失败帧唯一的落库通道）。旧实现整个丢弃它，
+    // 于是「Nothing to compact (session too small)」这类唯一可诊断的文案用户永远看不到。
+    // 两类不铺：① 命中**通用标签集合**（zh+en 两份 + 各引擎短标题，单一真源
+    //   `isGenericCompactionLabel`）—— 只比当前语言会在跨语言查看时双写；
+    // ② 本身是**纯标记**（如中断留下的「正在压缩上下文…」）—— 不含诊断信息，只是噪声
+    //   （且会让「终态卡不得复读进行态文案」的既有断言失效）。
+    const detail =
+      trimmedRaw && !isGenericCompactionLabel(trimmedRaw) && !isBareCompactionMarker(trimmedRaw)
+        ? trimmedRaw
+        : undefined;
     return (
       <div
         className={`w-full rounded-2xl border bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] select-none ${failed ? 'border-err/35' : 'border-line/35'} ${className}`}
@@ -46,9 +59,14 @@ export const CompactionCard = memo(function CompactionCard({
             <FoldVertical size={13} className="shrink-0 text-ink-faint" />
           )}
           <span className={`font-medium truncate ${failed ? 'text-err' : 'text-ink-soft'}`}>
-            {failed ? t('contextCompactFailed') : t('contextNotCompacted')}
+            {label}
           </span>
         </div>
+        {detail && (
+          <div className="mt-1.5 w-full min-w-0 max-h-40 overflow-y-auto overscroll-contain scroll-quiet whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-faint pl-[21px]">
+            {detail}
+          </div>
+        )}
       </div>
     );
   }
@@ -74,6 +92,27 @@ export const CompactionCard = memo(function CompactionCard({
   const isAuto = parsed?.isAuto ?? /自动/.test(raw);
   const titleLabel = isAuto ? t('contextAutoCompacted') : t('contextCompacted');
   const hasMetrics = !!(parsed?.beforeTokens && parsed?.afterTokens);
+
+  // 标题**不是任何已知压缩形态**（parseCompaction 返回 null）⇒ 绝不冒认成功。
+  // 旧实现无条件贴「已压缩上下文」标签、并把标题整个丢弃 —— 于是一张 `status:'completed'`
+  // 的失败/异常回执（omp 实测：`Compaction failed: Nothing to compact (session too small)`）
+  // 被伪装成一次成功压缩，且看不出压了多少（2026-10-03 事故）。
+  // 这里如实铺出标题原文；空白标题退化为不渲染，杜绝只有边框的空壳。
+  if (!parsed) {
+    if (!trimmedRaw) return null;
+    return (
+      <div
+        className={`w-full rounded-2xl border border-line/35 bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] select-none ${className}`}
+      >
+        <div className="flex items-start gap-2 min-w-0">
+          <FoldVertical size={13} className="mt-0.5 shrink-0 text-ink-faint" />
+          <div className="w-full min-w-0 max-h-40 overflow-y-auto overscroll-contain scroll-quiet whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-soft">
+            {trimmedRaw}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -104,7 +143,7 @@ export const CompactionCard = memo(function CompactionCard({
           {parsed.afterPct && <span className="text-[10px] text-ink-faint/80 font-sans">({parsed.afterPct})</span>}
         </div>
       ) : fallback ? (
-        <div className="w-full min-w-0 max-h-40 overflow-y-auto scroll-quiet whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-faint pl-[21px]">
+        <div className="w-full min-w-0 max-h-40 overflow-y-auto overscroll-contain scroll-quiet whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-faint pl-[21px]">
           {fallback}
         </div>
       ) : null}

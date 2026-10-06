@@ -105,6 +105,27 @@ export function truncateMiddle(text: string, max: number): string {
 export const SUBAGENT_TRANSCRIPT_WINDOW = 120;
 
 /**
+ * 执行过程轮询的零推进退避阶梯（ms）：**双端唯一真源**（桌面 ExecTranscriptModalHost
+ * 与移动端 TurnParts 的转录轮询共用）。常态 3s；拉取结果尾 seq 不再前进时逐级放慢。
+ */
+export const TRANSCRIPT_STALL_BACKOFF_MS = [3_000, 10_000, 30_000] as const;
+
+/**
+ * 连续零推进的停表阈值。防的兜底路径：引擎侧子会话已死（后台 run 期间 server 崩溃，
+ * 无 turn.ended / run-end 收口）→ 卡恒 in_progress、成员恒 running、拉取恒
+ * unavailable —— 终态判据永不满足，轮询若无退避则无上界。连续 10 次零推进
+ * （约 4 分钟：10s + 30s×8）后停表，重开执行过程即重试（与拉取异常不续排同款出口）。
+ */
+export const TRANSCRIPT_STALL_LIMIT = 10;
+
+/** 零推进计数 → 下次拉取延迟（计数 0 = 常态 3s；超出阶梯后稳定在末档）。 */
+export function transcriptPollDelayMs(stall: number): number {
+  // 钳到 [0, 末档] → 下标必命中；`!` 据此消除 noUncheckedIndexedAccess 的 undefined 分支。
+  const i = Math.min(Math.max(0, stall), TRANSCRIPT_STALL_BACKOFF_MS.length - 1);
+  return TRANSCRIPT_STALL_BACKOFF_MS[i]!;
+}
+
+/**
  * 单条正文的「超大」阈值（字符数）—— 超过即默认收起，点开才把 markdown 挂进 DOM。
  * 4000 字符 ≈ 13px 正文 100 行以上（一屏装不下两屏）；低于它的正文逐字不变。
  * 去截断后**一条正文可以到 MB 级**（任务书 / 结果 / 单条正文都不再有尺寸上限），

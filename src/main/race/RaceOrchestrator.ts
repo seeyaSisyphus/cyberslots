@@ -401,12 +401,14 @@ export class RaceOrchestrator {
     void this.safe(raceId, () => this.runBuilding(g));
   }
 
-  /** 重试前调整角色配置（选手 A/B/C 与裁判）；引擎/模型变更时弃用
-   *  旧会话（保留为普通会话），重跑阶段时以新配置重建。 */
+  /** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）；引擎/模型变更时
+   *  弃用旧会话（保留为普通会话），重跑阶段时以新配置重建。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
     const g = this.groups.get(raceId);
     if (!g || g.stage === 'done') return;
     if (role === 'judge') return this.updateJudge(g, cfg);
+    if (role === 'builder') return this.updateBuilder(g, cfg);
+    if (role === 'auditor') return this.updateAuditor(g, cfg);
     if (!(RACER_ROLES as readonly string[]).includes(role)) return;
     const racer = role as RacerRole;
     const prev = g.roles[racer];
@@ -462,6 +464,78 @@ export class RaceOrchestrator {
     } else if (g.finalPlan && g.annotations.length >= g.finalPlanVersion) {
       void this.safe(g.id, () => this.runRevise(g, g.annotations[g.annotations.length - 1]!));
     }
+  }
+
+  /** 执行者改引擎/模型/思考档：与裁判同语义 —— 执行（building）或修复回环
+   *  （repairing）进行中或已停摆时，保存即叫停旧回合、弃用旧会话并按新配置
+   *  自动重跑该步；纯等待态只落配置，下一步自然生效。
+   *  重跑统一走 `resume()`（building/repairing 分支已自包含「续跑 vs 重跑」
+   *  与在途守卫），避免在此另写一份阶段调度。
+   *
+   *  **顺序铁律：先落配置 → 过守卫 → 才叫停旧会话 → resume**。先杀后查会让旧链
+   *  以 superseded 静默死亡、新链不起、`g.error` 又已被清 → 双端两条横幅都不出，
+   *  赛马永久静默卡死（无恢复入口、重启不自愈）。 */
+  private updateBuilder(g: RaceGroup, cfg: RaceRoleConfig): void {
+    const prev = g.roles.builder;
+    if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+    const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+    // 先落配置：即便因守卫不动回合，配置也已生效（ensureRole 现读 g.roles）。
+    g.roles = { ...g.roles, builder: cfg };
+    this.touch(g);
+    if (g.stage !== 'building' && g.stage !== 'repairing') return; // 执行/修复环节之外只落配置
+    const builderId = g.sessions.builder;
+    const running = builderId ? this.pendingTurns.has(builderId) : false;
+    // 仅思考档变更且旧回合还在跑 → 不打断，新档位下一回合生效。
+    if (!respawn && running) return;
+    // 仅在「本链能立刻接管舞台」时才动旧回合：并发 resume 在跑，或**别的**角色
+    // 回合在飞（修复回环里 builder 正在修、此刻改 auditor）→ 只落配置，等它收尾。
+    // 排除 builder 自己的在飞回合 —— 那正是本次要叫停并替换的目标。
+    if (this.resuming.has(g.id)) return;
+    if (Object.entries(g.sessions).some(([r, sid]) => r !== 'builder' && !!sid && this.pendingTurns.has(sid))) return;
+    if (respawn && builderId) {
+      // 换引擎/模型：叫停旧回合（superseded 静默退场，不弹错误横幅），
+      // 弃用旧会话（仅断引用，会话及历史照常保留可查）。
+      this.host.cancelTurn(builderId);
+      this.pendingTurns.get(builderId)?.();
+      this.pendingTurns.delete(builderId);
+      delete g.sessions.builder;
+    }
+    this.resume(g.id);
+  }
+
+  /** 审计员改引擎/模型/思考档：审计（auditing）或修复回环（repairing）进行中
+   *  或已停摆时，保存即叫停旧回合、弃用旧会话并按新配置自动重跑审计 —— 本闸的
+   *  核心用途：审计员连续未交卷停摆后，换审计角色即可解卡（文案承诺的兑现）。
+   *  顺序铁律同 {@link updateBuilder}。 */
+  private updateAuditor(g: RaceGroup, cfg: RaceRoleConfig): void {
+    const prev = g.roles.auditor;
+    if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+    const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+    g.roles = { ...g.roles, auditor: cfg };
+    this.touch(g);
+    if (g.stage !== 'auditing' && g.stage !== 'repairing') return; // 审计/修复环节之外只落配置
+    const auditorId = g.sessions.auditor;
+    const running = auditorId ? this.pendingTurns.has(auditorId) : false;
+    if (!respawn && running) return;
+    // 并发 resume 在跑，或**别的**角色回合在飞 → 不重跑本回合（避免对在飞会话
+    // 双发）。但换引擎/模型且目标会话**空闲**时仍弃用它 —— 否则下一轮
+    // ensureRole 复用旧引擎会话，更换本场静默不生效，与 `raceTuneHintRespawn`
+    // 文案「改引擎或模型会重建会话」矛盾。**绝不动在飞的目标会话**。
+    if (this.resuming.has(g.id)) return;
+    if (Object.entries(g.sessions).some(([r, sid]) => r !== 'auditor' && !!sid && this.pendingTurns.has(sid))) {
+      if (respawn && !running && auditorId) {
+        delete g.sessions.auditor;
+        this.touch(g);
+      }
+      return;
+    }
+    if (respawn && auditorId) {
+      this.host.cancelTurn(auditorId);
+      this.pendingTurns.get(auditorId)?.();
+      this.pendingTurns.delete(auditorId);
+      delete g.sessions.auditor;
+    }
+    this.resume(g.id);
   }
 
   /** 单选手重试：只补跑该选手当前阶段回合（另一侧产物/进行中回合不受
@@ -1698,12 +1772,19 @@ export class RaceOrchestrator {
       // g.error 驱动（raceProjection → RacePage），只发瞬态事件会让移动端停在
       // 永远转圈的「审计中」且无任何入口。stage 保持 auditing（重试当前阶段
       // 才会重跑审计），resume → setStage 自动清 error（契约：重试时清除）。
+      // **同时必须落 interrupted**：链已死、没有任何回合在飞，这与重启恢复后的状态
+      // 完全同形（loadPersisted 对非等人工场次一律置 interrupted）。只落 error 会让
+      // 所有读 `raceResumeDirectly / isRaceActive` 的面（总控台赛马条、侧栏、手机状态
+      // 药丸、宿主归档拦截）把这场已停摆的赛马当成「仍在审计」，既无「继续」入口，
+      // 进度条还在脉动
+      // （2026-10-04 用户报障：赛马实际中断，总控台仍显示审计中）。
       if (message.includes(AUDIT_STALL_FLAG)) {
         const text = message.replace(AUDIT_STALL_FLAG, '').trim();
         log.warn('race', 'audit stalled for manual review', { raceId }, err);
         const g = this.groups.get(raceId);
         if (g) {
           g.error = text;
+          g.interrupted = true;
           this.touch(g);
         }
         this.host.emit(raceId, { type: 'race.error', message: text });

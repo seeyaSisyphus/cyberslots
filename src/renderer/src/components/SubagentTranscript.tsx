@@ -16,9 +16,9 @@
  */
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 
-import { ChevronDown, ChevronRight, Clock, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleSlash, Clock, X } from 'lucide-react';
 
-import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
+import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState } from '@shared/types';
 import {
   buildTranscriptMessages,
   isLongSubagentBody,
@@ -31,6 +31,7 @@ import {
 import { buildStream, foldFinishedTurns, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { fmtDurationShort, fmtTokens, fmtElapsed } from '@shared/format';
 import { Collapsible, MdCode, RowIconSlot, ShellCard, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
+import { BrandSpinner } from './brand';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { useT } from '../i18n';
@@ -210,12 +211,23 @@ function LongBodyText({ text }: { text: string }): JSX.Element {
   );
 }
 
-/** 折叠行 `Worked for`：与主对话工作折叠同款，点开还原明细。 */
+/** 折叠行 `Worked for`：与主对话工作折叠同款，点开还原明细。
+ *
+ *  与主对话 `WorkedFor`（MessageList.tsx）逐项同口径：①折叠行下方的通宽分隔线
+ *  （`mt-2 border-t border-line`，把「过程折叠区」与回合结论正文分开）；②折叠行
+ *  **整行右移 22px**，使时钟图标与过程流正文列贯通 —— 转录正文挂 `pl-[22px]`
+ *  （契约 305），而本行原是裸行从 0 起排，两者左缘相差整 22px（用户 2026-09-28
+ *  截图实测：时钟图标墨迹 x=274、正文首字 x=296）。此处移行而非去掉正文缩进 ——
+ *  正文的 22px 是与工具行文本列对齐的呼吸带，动它会把已对齐的过程流全部带偏。
+ *
+ *  缩进只挂**按钮**、不挂外层容器：展开区里是折叠下来的过程块（工具行/思考行，
+ *  各自带 0 起的 `RowIconSlot`），跟着缩进就会与顶层过程行错开一整格。分隔线同理
+ *  取通宽 —— 它的语义是「过程区到此为止」，跟着缩进会读成局部装饰而非分区边界。 */
 function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'worked' }>; render: (it: TxStreamItem) => JSX.Element }): JSX.Element {
   const [open, setOpen] = useState(false);
   return (
     <div className="text-ui">
-      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
+      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2 pl-[22px]">
         <RowIconSlot>
           <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
         </RowIconSlot>
@@ -228,6 +240,8 @@ function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'work
           <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
         )}
       </button>
+      {/* codex 同款：折叠行下方的通宽分隔线，把「过程折叠区」与回合结论正文分开 */}
+      <div className="mt-2 border-t border-line" />
       <Collapsible open={open}>
         {/* 一段跑了几百上千个过程块的子代理，展开这一行同样是「一次性全挂」——
             内层与顶层同粒度窗口化（语义不变：仍是一条可展开的 Worked for）。 */}
@@ -345,6 +359,7 @@ export function SubagentTranscriptBody({
   taskPrompt,
   taskPromptTruncated,
   sessionId,
+  notice,
 }: {
   entries: readonly SubagentTranscriptEntry[];
   /** 子代理已终态：整段折成 `Worked for` 一行；进行中保持全程展开。 */
@@ -365,6 +380,9 @@ export function SubagentTranscriptBody({
   taskPromptTruncated?: boolean;
   /** 用户气泡内行内文件 chip / 复制的会话通道。 */
   sessionId?: string;
+  /** 降级/不可得说明（如 workflow 转录缺失/被清理/超限只给尾部）：流首如实告知，
+   *  绝不静默空白（契约 225）。由调用方按数据源标记传入，本件只负责呈现。 */
+  notice?: string;
 }): JSX.Element | null {
   const t = useT();
   // turn_end 已在 foldFinishedTurns 里当过折叠边界，落到渲染项就是一条**渲染为空**的
@@ -393,7 +411,12 @@ export function SubagentTranscriptBody({
     // 有任务书：复位到顶部且不进入贴底跟随（首屏先读派发内容），直到用户自己滚回底缘。
     initialPosition: taskPrompt ? 'top' : 'bottom',
   });
-  if (!items.length && !taskPrompt?.trim() && !before && !after) return null;
+  if (!items.length && !taskPrompt?.trim() && !before && !after) {
+    // 无正文但有降级说明：仍渲染，让说明可见（否则模态落进通用「无输出」空态，
+    // 与「记录已被清理」语义不符）。有 before/after 时由它们承载，不进此分支。
+    if (!notice) return null;
+    return <div className={className} style={style}><div className="px-1 py-2 text-[11.5px] text-ink-faint">{notice}</div></div>;
+  }
   return (
     <div
       ref={stick.scrollRef}
@@ -402,6 +425,7 @@ export function SubagentTranscriptBody({
       style={style}
     >
       <div ref={stick.contentRef} className="flex min-w-0 flex-col gap-2">
+        {notice && <div className="text-[11px] text-ink-faint">{notice}</div>}
         {before}
         {promptHead && (
           <div data-msg-id={SUBAGENT_PROMPT_ID}>
@@ -559,10 +583,43 @@ export function SubagentTranscript({
   );
 }
 
+/** 子代理状态徽标（大窗 header）——「执行中 / 已完成 / 失败 / 已取消」一眼可辨。
+ *
+ *  词汇与卡头 `statusText`、agent 行状态图标**同一套** `WorkflowAgentState`
+ *  （`queued | running | done | failed | cancelled`），文案复用 `workflowAgent*`
+ *  既有键 —— 不另造第二套状态口径（否则卡上写「运行中」、大窗写别的，同一事实两说）。
+ *
+ *  进行态给品牌星芒脉冲（与卡头 `activity-text` 流光同语义的紧凑替代：header 只有
+ *  单行高度，流光需要 `data-text` 复制层，在胶囊里反而糊成一团）。 */
+function AgentStateBadge({ state }: { state: WorkflowAgentState }): JSX.Element {
+  const t = useT();
+  if (state === 'running' || state === 'queued') {
+    return (
+      <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent ring-1 ring-accent/25">
+        <BrandSpinner size={10} spinning={state === 'running'} />
+        {state === 'running' ? t('workflowAgentRunning') : t('workflowAgentQueued')}
+      </span>
+    );
+  }
+  const done = state === 'done';
+  const failed = state === 'failed';
+  return (
+    <span
+      className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+        done ? 'bg-ok/10 text-ok' : failed ? 'bg-err/10 text-err' : 'bg-bg-hover text-ink-faint'
+      }`}
+    >
+      {done ? <CircleCheck size={11} /> : failed ? <CircleAlert size={11} /> : <CircleSlash size={11} />}
+      {done ? t('workflowAgentDone') : failed ? t('workflowAgentFailed') : t('workflowAgentCancelled')}
+    </span>
+  );
+}
+
 /** ⤢ 全屏只读模态（Esc / 点遮罩 / ✕ 关闭）。 */
 export function SubagentTranscriptModal({
   open,
   title,
+  status,
   entries,
   closed,
   taskPrompt,
@@ -570,10 +627,13 @@ export function SubagentTranscriptModal({
   summary,
   receipt,
   sessionId,
+  notice,
   onClose,
 }: {
   open: boolean;
   title: string;
+  /** 被查看子代理的实时状态：header 徽标的数据源（缺省不挂徽标，不猜状态）。 */
+  status?: WorkflowAgentState;
   entries: readonly SubagentTranscriptEntry[];
   closed: boolean;
   /** 派发任务书 / 收卡摘要：放大视图里与卡片同款分段（任务在最前、结果摘要在最后）。 */
@@ -583,6 +643,8 @@ export function SubagentTranscriptModal({
   /** 派发回执卡标记：回执文案不是结论，不得被等价去重抑制（与卡内 `!receipt` 同款）。 */
   receipt?: boolean;
   sessionId: string;
+  /** 降级/不可得说明（契约 225）：模态内如实呈现，勿被模态遮罩吞掉。 */
+  notice?: string;
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
@@ -602,6 +664,9 @@ export function SubagentTranscriptModal({
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2.5">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
+          {/* 状态徽标贴 ✕ 左侧：用户报障「弹窗里看不出还在跑还是已经完了」——
+              原先只能靠正文有没有 `Worked for` 反推（且终态折叠后连这点线索都收进了一行）。 */}
+          {status && <AgentStateBadge state={status} />}
           <button
             aria-label={t('close')}
             onClick={onClose}
@@ -620,6 +685,7 @@ export function SubagentTranscriptModal({
             taskPrompt={taskPrompt}
             taskPromptTruncated={taskPromptTruncated}
             sessionId={sessionId}
+            notice={notice}
             after={
               summary && summary !== taskPrompt && !(receipt !== true && isSummaryRedundantByTranscript(summary, entries)) ? (
                 <div className="border-t border-line pt-2">

@@ -1,9 +1,11 @@
 /**
- * RoleTuneDialog — 重试前调整选手 A/B/C 与裁判的引擎/模型/思考档。
- * 保存后由编排器落盘：引擎/模型变更 → 该角色旧会话弃用（保留为普通
- * 会话），下次重跑阶段时以新配置重建；思考档变更下次 prompt 即生效。
- * 选手需配合「↻ 重试当前阶段」或「↩ 重跑双规划」；裁判在出方案/修订
- * 进行中或已报错时，保存即自动按新配置重跑该步。
+ * RoleTuneDialog — 重试前按**当前环节**调整相关角色的引擎/模型/思考档。
+ * 可调集合走共享真源 `tuneableRolesForStage`（双规划/交叉反驳→选手；裁判融合
+ * →选手+裁判；执行→执行者；独立审计→审计；修复回环→执行者+审计）。
+ * 保存后由编排器落盘：引擎/模型变更 → 该角色旧会话弃用（保留为普通会话），
+ * 下次重跑阶段时以新配置重建；思考档变更下次 prompt 即生效。
+ * 选手需配合「↻ 重试当前阶段」或「↩ 重跑规划」；裁判/执行者/审计在对应环节
+ * 进行中或已停摆时报错时，保存即自动按新配置重跑该步。
  */
 
 import { X } from 'lucide-react';
@@ -12,8 +14,8 @@ import { BrandSpinner } from '../brand';
 import { useEffect, useState } from 'react';
 
 import type { EngineId } from '@shared/types';
-import type { RacerRole } from '@shared/race';
-import { RACER_ROLES } from '@shared/race';
+import type { RaceRole } from '@shared/race';
+import { tuneableRolesForStage } from '@shared/race';
 import { raceRoleKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
@@ -23,10 +25,7 @@ import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { Select } from '../Select';
 
-type TuneRole = RacerRole | 'judge';
-
-/** 可调角色全集（按展示顺序）：参赛选手 + 裁判。 */
-const TUNE_ROLES: readonly TuneRole[] = [...RACER_ROLES, 'judge'];
+type TuneRole = RaceRole;
 
 interface RoleDraft {
   engine: EngineId;
@@ -45,20 +44,25 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const { modelOptions, defaultModel, effortOptions } = useRoleCatalogs(open);
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>> | null>(null);
   const [saving, setSaving] = useState(false);
-  // 参赛选手（未启用的 C 不展示）+ 裁判。
-  const tuneRoles = TUNE_ROLES.filter((r) => !!race?.roles[r]);
+  // 按当前环节取可调角色（单一真源），再滤掉未配置的角色（如未启用的选手 C）。
+  const stageRoles = race ? tuneableRolesForStage(race.stage, race.eliminated) : [];
+  const tuneRoles = stageRoles.filter((r) => !!race?.roles[r]);
 
   // 打开时从当前赛马配置初始化草稿。
   useEffect(() => {
     if (!open || !race) return;
+    const roles = tuneableRolesForStage(race.stage, race.eliminated);
     const next: Partial<Record<TuneRole, RoleDraft>> = {};
-    for (const r of TUNE_ROLES) {
+    for (const r of roles) {
       const cfg = race.roles[r];
       if (cfg) next[r] = { engine: cfg.engine, modelId: cfg.modelId, effort: cfg.effort ?? '' };
     }
     setDrafts(next);
+    // deps 含 race.stage：编辑中阶段推进（如 building→auditing）会按新环节
+    // 重初始化草稿 —— 有意取舍（新环节该列的角色已变，旧草稿多半不再适用），
+    // 窗口窄且可接受。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, race?.id]);
+  }, [open, race?.id, race?.stage]);
 
   const { mounted, stage } = useOverlayTransition(open && !!race && !!drafts, MODAL_DURATION);
 

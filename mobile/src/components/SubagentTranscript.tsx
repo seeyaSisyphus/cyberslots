@@ -66,6 +66,8 @@ type TranscriptProps = {
   /** 派发回执卡标记：回执文案不是结论，不得被等价去重抑制（与卡内 `!receipt` 同款）。 */
   receipt?: boolean;
   taskId?: string;
+  /** 降级/不可得说明（如 workflow 转录缺失/被清理/超限只给尾部）：流首如实告知（契约 225）。 */
+  notice?: string;
 };
 
 /** 结果摘要段（卡片 / 放大弹窗共用）：标签 + markdown 正文 + 左缘强调条 ——
@@ -94,8 +96,8 @@ export function SubagentResultSummary({ text, label }: { text: string; label: st
   );
 }
 
-export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true }:
-  TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean; showBackToBottom?: boolean }): JSX.Element {
+export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true, notice }:
+  TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean; showBackToBottom?: boolean; notice?: string }): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
   const items = useMemo(() => buildMobileTranscriptItems(entries, closed, taskPrompt), [entries, closed, taskPrompt]);
@@ -127,6 +129,7 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
     before={
       <>
         <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier" />
+        {notice ? <div className="mb-2 text-[11px] text-ink-faint">{notice}</div> : null}
         {beforeNotice}
       </>
     }

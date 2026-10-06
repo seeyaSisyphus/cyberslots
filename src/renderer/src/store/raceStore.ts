@@ -250,6 +250,11 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
     return { races: { ...s.races, [raceId]: next } };
   });
   if (entered) flashStage(set, raceId, entered);
+  // race.error 事件只带文案，不带「是否已打断」：主进程 safe() 在发事件的同时把
+  // `interrupted`/`error` 落进权威库，渲染层若只记 errors 映射，races[id].interrupted
+  // 会一直停在旧值 —— 总控台赛马条（读 races[].interrupted）就会把一场已停摆的赛马
+  // 继续画成「审计中」且没有「继续」入口。视图侧只许同步（契约 278）：拉一次快照盖回。
+  if (event.type === 'race.error') refreshRace(set, raceId);
 }
 
 export const useRaceStore = create<RaceState>((set, get) => ({

@@ -2894,11 +2894,16 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(detail).not.toContain('resumedAgentId');
   });
 
-  it('非唤醒类（没有 resumedAgentId / message 不以 Resuming 开头）→ 动词 Messaged', () => {
+  it('排队投递类（message 以 Message queued 开头）→ 动词 Queued（与唤醒 Resumed 区分）', () => {
     const queued = '{"success":true,"message":"Message queued for delivery","pin":{"name":"worker-1","ref":"ab12cd"}}';
-    expect(toolLabel(sendMsg(queued) as never)).toEqual({ verb: 'Messaged', object: 'ab12cd' });
+    expect(toolLabel(sendMsg(queued) as never)).toEqual({ verb: 'Queued', object: 'ab12cd' });
     // 明细带全名 + 短引用（行对象位只有短引用，明细补全名，两者不重复）
     expect(agentMessageDetail(sendMsg(queued))).toBe('Message queued for delivery\n→ worker-1 (ab12cd)');
+  });
+
+  it('其余非唤醒非排队类 → 动词 Messaged', () => {
+    const other = '{"success":true,"message":"ok","pin":{"name":"worker-1","ref":"ab12cd"}}';
+    expect(toolLabel(sendMsg(other) as never)).toEqual({ verb: 'Messaged', object: 'ab12cd' });
   });
 
   it('失败结果：明细带引擎自报的 error，动词仍按语义（不因失败改成别的）', () => {
@@ -2912,12 +2917,24 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(agentMessageDetail(sendMsg(extra))).toBe('ok\n→ zz9999\nqueuedAt: 1789881378522');
   });
 
-  it('ListAgents：动词 Listed + 代理数（数组长度）；明细保持原文不动（结果形状无实测样本）', () => {
+  it('ListAgents：动词 Listed + 代理数；非花名册输入（JSON 数组）明细保持 undefined（不猜格式）', () => {
     const list = '[{"name":"a","ref":"aa0001"},{"name":"b","ref":"bb0002"}]';
     const label = toolLabel({ title: 'ListAgents', toolKind: 'other', toolName: 'ListAgents', content: { text: list } } as never);
     expect(label).toEqual({ verb: 'Listed', object: 'agents (2)' });
-    // 明细不猜格式：返回 undefined，调用方回退原始文本
+    // 非花名册文本不猜格式：明细返回 undefined，调用方回退原始文本
     expect(agentMessageDetail({ toolName: 'ListAgents', content: { text: list } })).toBeUndefined();
+  });
+
+  it('ListAgents：真实纯文本花名册 → 明细返回原文（供 TeamRosterCard 解析），计数含 peers', () => {
+    const roster =
+      'This session is cyberslots-f9 [42ba04] — the name other sessions use to message it.\n\n' +
+      'Subagents (1):\n  a6315e02e249b1966  ·  racer-opus  ·  running  ·  started 6m ago\n\n' +
+      'Peer sessions (3):\n  cyberslots-ab [c863fd]  ·  interactive  ·  busy  ·  started 7m ago\n' +
+      '  cyberslots-c2 [4606e7]  ·  interactive  ·  idle  ·  started 3m ago\n' +
+      '  cyberslots-0b [de783b]  ·  interactive  ·  busy  ·  started 6m ago';
+    const label = toolLabel({ title: 'ListAgents', toolKind: 'other', toolName: 'ListAgents', content: { text: roster } } as never);
+    expect(label).toEqual({ verb: 'Listed', object: 'agents (1) · peers (3)' });
+    expect(agentMessageDetail({ toolName: 'ListAgents', content: { text: roster } })).toBe(roster);
   });
 
   it('解析不出 JSON（空 / 非 JSON / 半截）：只给动词、不带对象与明细（不编数据也不吞原文）', () => {

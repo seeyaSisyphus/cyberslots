@@ -12,6 +12,7 @@ import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
 import type { STTSettings } from './stt';
 import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
 import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
+import type { SubagentActivity } from './subagentLiveness';
 
 // ---------------------------------------------------------------- engines
 
@@ -52,9 +53,14 @@ export interface SubagentApplyStatus {
   engine: EngineId;
   /** 仍在执行中、挂起后尚未让配置生效的会话数。0 = 已生效。 */
   pending: number;
-  /** 共享 server 引擎「写不进对方进程」时（kimi 复用了用户自跑的 web 实例）：
+  /** 共享 server 引擎「写不进对方进程」/「清不掉残留」时：
    *  pending 已清零但**并未应用**，渲染层据此改提示、且绝不弹「已生效」。 */
   degraded?: boolean;
+  /** 降级成因（两端据此给不同文案，绝不笼统说「未应用」）：
+   *  - external：kimi 复用了用户自跑的 web 实例，配置根本写不进去；
+   *  - residual：用户改回「跟随引擎默认」，但引擎侧残留的 [secondary_model] 删不掉
+   *    （POST /config 是 merge 语义），子代理仍绑定残留模型 —— 显示≠实际的现场。 */
+  degradedReason?: 'external' | 'residual';
   /** 最近一次下发的证据档（ack = 引擎回执 / assumed = 未回执或被拒，只算已投递）：
    *  两端据此区分「确认生效」与「按投递处理」，绝不把投递当生效。 */
   evidence?: 'ack' | 'assumed';
@@ -149,10 +155,9 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   dsh: 'unsupported',
 };
 
-/** 引擎是否支持 Plan 模式独立开关。dsh 恒 false —— 本程序**未接** dsh 的 plan 通道
- *  （standard 的 plan-mode 插件走 `exit_plan_mode` 工具 + user-questions 审批，
- *  与 `planMode` 这一独立开关不是同一机制）。故此表对 dsh 的 false 是**本程序侧
- *  的未接入**，不是引擎能力缺失；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
+/** 引擎是否支持 Plan 模式独立开关。dsh 行恒 false —— 它只表示「不看 preset 的
+ *  最小保证」，实际可用性由 {@link planModeSupported} 按 preset 细化（见该函数）。
+ *  主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
 export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   codex: true,
   kimi: true,
@@ -162,6 +167,25 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   claude: true,
   dsh: false,
 };
+
+/**
+ * 按会话实际形态判定 Plan 开关是否可用 —— dsh 下收看 preset，其余引擎恒用矩阵。
+ *
+ * 为什么 dsh 要按 preset 分档：dsh 的 plan 模式是 `plan-mode` 插件提供的
+ *（standard / ptc / cordis 挂载，`minimal` 未挂载 ——
+ * `packages/bundle/web-app/presets/*.patch.yml`）。`minimal` 会话切 plan 是
+ * 命令未注册的死路径，故 UI 不给按钮；其余档位 plan 走 `/plan` + `exit_plan_mode`
+ * 的 user-questions 审批，链路可用。
+ *
+ * @param engine 会话引擎。
+ * @param agentPreset dsh 会话的 agent preset。两种缺省形态统一按「dsh web 默认
+ *  standard」判支持：① 历史会话未存此字段；② 未显式指定且引擎默认也未设
+ *  （SessionManager 不钉死 standard，留由 dsh roster 兜底，而 web 默认即 standard）。
+ *  只有显式落到 `minimal` 才判不支持。 */
+export function planModeSupported(engine: EngineId, agentPreset?: string): boolean {
+  if (engine !== 'dsh') return PLAN_MODE_SUPPORT[engine];
+  return agentPreset !== 'minimal';
+}
 
 /** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
 export type PermissionMode = 'default' | 'auto' | 'yolo';
@@ -230,6 +254,11 @@ export interface SessionCapabilities {
    *  supportsLiveGoalEdit（codex）。不支持的引擎 busy 时隐藏 goal 编辑入口，
    *  goal 提交退回 FIFO 队列。旧快照缺此字段 = 不支持。 */
   goalLiveEdit?: boolean;
+  /** 引擎原生塔模式开关（kimi KAP tower_mode）；无原生面的引擎不渲染该控件。
+   *  **注意**：引擎侧另有 `KIMI_CODE_EXPERIMENTAL_TOWER` 实验开关（默认关），
+   *  能力快照只表达「协议面存在」，不代表用户已打开实验开关 —— 后者由
+   *  setTower 的失败文案如实透出（见 TowerErrorKind）。旧快照缺此字段 = 不支持。 */
+  tower?: boolean;
 }
 
 /** 单仓库 worktree 身份条目（会话级隔离检出的最小事实集）。
@@ -474,6 +503,9 @@ export interface ToolCallContent {
      *  变化的条目**（其内容是这一刻的完整正文，非增量 delta），渲染层 foldMessage
      *  按 seq 定位并整体替换 —— 只发变化项 + 幂等替换，天然抗丢帧。 */
     transcript?: SubagentTranscriptEntry[];
+    /** 子代理**存活信号**（omp：主进程采集器 tail 子代理转写文件的真实写入得出）。
+     *  整对象随帧覆盖（每帧给最新快照）；判据与文案见 `@shared/subagentLiveness`。 */
+    activity?: SubagentActivity;
   };
   /** 子代理实际模型与执行统计（claude Task/Agent、kimi KAP、codex）。 */
   subagent?: {
@@ -603,6 +635,149 @@ export interface WorkflowRunView {
   };
   summary?: string;
   error?: string;
+  /** 子代理逐字转录目录（引擎在 Workflow 工具 `async_launched` 回执里下发，绝对路径）。
+   *  **仅供主进程读取用**（`agent-<agentId>.jsonl` 寻址）；投影层（`toRemoteWorkflowView`）
+   *  必须**剥除**该字段（同 `engineSessionId` / `contextSeed` 的「内部路径永不进 RPC」口径）。 */
+  transcriptDir?: string;
+}
+
+/** 子代理转录读取结果（主进程 `workflowTranscript` 产出，经 IPC/RPC 下发）。
+ *  数据层不截断（契约 225）；`entries` 已按尾部窗口收缩（显示层口径，非内容刀口）。 */
+export interface WorkflowAgentTranscript {
+  entries: SubagentTranscriptEntry[];
+  /** 派发任务书原文（首条 user 文本）。 */
+  taskPrompt?: string;
+  /** 转录文件不存在（引擎已清理 / 老 run 无此目录）。 */
+  missing?: boolean;
+  /** 无可读转录目录（回执未带 transcriptDir / agentId 非法）。 */
+  unavailable?: boolean;
+  /** 超字节上限，只回了尾部窗口。 */
+  tooLarge?: boolean;
+}
+
+// ---------------------------------------------------------------- kimi 塔（Tower）
+
+/**
+ * 塔的快照层 —— 只读投影 `.tower/comms/state.json`（kimi 塔模式的磁盘协议）。
+ *
+ * **为什么存在**：塔的 mission / roster / 评审数据**不经 KAP 协议外发**（KAP 只有
+ * `tower_mode` 一个布尔），要展示看板只能读盘。磁盘格式是引擎私有实现，故本投影
+ * 只暴露**稳定契约字段**，并把「读不到 / 版本不符 / 归属他会话」如实表达为 status，
+ * 绝不显示半张表、绝不猜。
+ *
+ * **红线**（源自主进程只读读取器的契约）：不含任何绝对路径；`worktree` 只给相对名；
+ * 不解析 `MISSIONS.md` / `missions/*.md` / `activity.log`（非权威源且写入非原子）。
+ */
+export interface TowerSnapshot {
+  /** 读取状态。ok = 有数据；其余为降级原因（UI 据此给不同文案）。 */
+  status: 'ok' | 'not-initialized' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
+  /** 基准分支（所有 mission 从这里 fork 并 merge 回去）。status !== 'ok' 时缺席。 */
+  base?: string;
+  /** `'branch'` | `'pr'` | 未知字符串 —— 按未知枚举处理（源码里 'pr' 无写入方）。 */
+  mode?: string;
+  /** 塔创建时刻（ISO 8601）。 */
+  createdAt?: string;
+  /** 任务清单（顺序即塔的规划顺序）。 */
+  missions: TowerMissionView[];
+  /** 成员名册（快照态；实时状态另经子代理事件补）。 */
+  roster: TowerRosterView[];
+  /** 未合并分支的评审闸门（每个 target 取轮次最新的一条）。 */
+  reviewGate: TowerReviewGateView[];
+  /** inbox 消息**总数** —— 不是「未读数」。塔自身的已读水位线在引擎侧不可得
+   *  （caller 名 `tower` 不在 roster，markInboxRead 静默返回），故「未读」在语义上
+   *  无法计算；文案必须写「N 条消息」，写「未读」即为造假。 */
+  inboxCount: number;
+  /** findings 文件数（findings 只写不读，引擎侧无消费路径）。 */
+  findingsCount: number;
+  /** 快照读取时刻（epoch ms）—— 供 UI 标注新鲜度（快照层只在塔动作时变化）。 */
+  readAt: number;
+}
+
+/**
+ * 塔基准分支的**候选集**（只读列举该工作目录所在仓库的本地分支）。
+ *
+ * **为什么存在**：开塔弹层原先要用户手打 base。base 是 git 引用，手打有两种坏结局
+ * —— 拼错（引擎对不存在的 base 会 `git checkout -b` 切走用户主检出并提交其未提交
+ * 改动）与串味（草稿经 IME 被带进那个自由文本框）。下拉把合法取值集合直接摆出来，
+ * 从构造上消灭这两种输入。
+ *
+ * **红线**：
+ *   · 只含**本地分支**（`refs/heads/`）—— 远程跟踪引用与标签不是合法 base，引擎
+ *     `assertLocalBaseBranch` 明确拒收，摆出来只会让用户选中后被拒。
+ *   · 分支名**原样透出**，不排序、不裁剪、不做大小写归一（重排会让「我明明建了
+ *     这个分支」变成「列表里找不到」）。
+ *   · 失败态**必须区分**（见 `reason`）：谎报空列表会让用户以为仓库干净而去别处找原因。
+ */
+export interface TowerBranchList {
+  /** 列举是否成功。false 时 `branches` 恒空，UI 按 `reason` 给不同指引。 */
+  ok: boolean;
+  /** 失败原因（`ok: true` 时缺席）。
+   *  · `not-a-repo`  —— 不是 git 工作树（塔需要 git；引擎会 git init + 全量提交，
+   *    本程序拒绝触发，故开塔本就会失败，这里提前如实告知）。
+   *  · `unavailable` —— git 本身跑不起来（未安装 / 超时）。**绝不与「没有分支」
+   *    混为一谈**。
+   *  · `error`       —— 查询本身失败（权限等），文案兜底用。 */
+  reason?: 'not-a-repo' | 'unavailable' | 'error';
+  /** 当前检出的分支；`null` = **游离 HEAD**（不在任何分支上）。
+   *  游离 HEAD 时引擎无法自行推断 base（会抛「cannot determine the base branch
+   *  from a detached HEAD」），故 UI 必须要求**显式选择**、不能留空默认。 */
+  current: string | null;
+  /** 本地分支名（原样，未排序）。 */
+  branches: string[];
+}
+
+/** 塔的一个 mission（`.tower/comms/state.json` 的 `missions[]` 投影）。 */
+export interface TowerMissionView {
+  id: string;
+  title: string;
+  /** `'build'` | `'survey'` | 未知。survey = 只读调研（零 diff 收尾、无需评审）。 */
+  kind: string;
+  /** 7 值枚举之一或未知：planned / active / completed / blocked / paused / merged / abandoned。
+   *  **注意 completed 不是终态** —— 非 clean 的评审会把它翻回 active；只有 merged / abandoned 是终态。 */
+  status: string;
+  branch: string;
+  /** worktree **相对名**（如 `wt-1`），不是路径。绝对路径 = repoRoot/.tower/worktrees/<此值>，
+   *  但本程序**不解析、不 stat**（teardown 会删目录却不清字段，字段可能悬空）。 */
+  worktree: string;
+  /** 归属成员名（roster name）。 */
+  owner?: string;
+  deps: string[];
+  /** 已完成任务数（只算 done）。 */
+  tasksDone: number;
+  tasksTotal: number;
+  /** 被显式丢弃的任务数（dropped，需带 reason）。 */
+  tasksDropped: number;
+  /** 首个 blocker 原文（多条时 UI 显示 +N）。 */
+  blocker?: string;
+  blockerCount: number;
+}
+
+/** 塔名册条目（`roster.agents[]` 投影）。 */
+export interface TowerRosterView {
+  name: string;
+  /** `'worker'` | `'reviewer'` | 未知。 */
+  kind: string;
+  missionId?: string;
+  /** reviewer 的被审分支。 */
+  reviewTarget?: string;
+  /** 是否已记录死亡。 */
+  died: boolean;
+  /** 「被用户手动停止」—— **唯一判据**是 `deathReason === 'Aborted by the user'`，
+   *  **不是** `deathStatus === 'killed'`（会话关闭同样是 killed，但 reason 不同）。
+   *  该区别决定 UI 文案：用户停止 = 「死得其所，别复活」；意外死亡 = 「先诊断」。 */
+  stoppedByUser: boolean;
+  deathStatus?: string;
+}
+
+/** 评审闸门条目（reviews/ 目录按 target 聚合的最新一轮）。 */
+export interface TowerReviewGateView {
+  target: string;
+  /** 轮次（同一 reviewer 对同一 target 的序号，引擎侧上限 5）。 */
+  round: number;
+  /** `'clean'` | `'p1-Nitems'` | `'p2-Nitems'` | 未知。 */
+  status: string;
+  /** `'merge'` | `'fix-then-merge'` | `'hold'` | 未知。 */
+  merge: string;
 }
 
 /**
@@ -1773,6 +1948,11 @@ export type EngineEvent =
    *  渲染层据此撤下陈旧的行条/pill —— 少了这一路，提示会永久停在
    *  「稍后自动恢复」这句不再为真的话上（2026-09-29 审核 A1/B3）。 */
   | { type: 'session.shadowRefusal'; refusal: ShadowRefusal | null }
+  /** 塔（Tower）只读快照（kimi 塔模式的 `.tower/comms/state.json` 投影）。
+   *  **会话级状态类推送**：只在快照实质变化时下发（readAt 不参与比较），
+   *  渲染层行条/看板据此渲染；切会话/冷启动/重连走 `tower:snapshot` 补拉
+   *  （与 session.shadowRefusal 同教训：缺补拉通道即丢行条）。 */
+  | { type: 'tower.snapshot'; snapshot: TowerSnapshot }
   /** 定时任务在绑定会话忙碌时插入排队队列（主进程 → 渲染层指令）——
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
@@ -1858,6 +2038,15 @@ export type EngineEvent =
   | { type: 'usage.update'; used: number; size: number; costUsd?: number; origin?: 'model-switch' | 'resume-seed' }
   /** 引擎原生 swarm 模式状态（kimi KAP；开关回声与引擎自发退出同源）。 */
   | { type: 'swarm.update'; active: boolean }
+  /** 引擎原生塔模式状态（kimi KAP；开关回声与引擎自发退出同源）。
+   *  塔是**工作区级单例**（一个 repo 一个塔，归属记在 .tower/comms/state.json 的
+   *  sessionId），故「另一会话已持有」是高频失败态 —— 见 setTower 的错误分流。 */
+  | { type: 'tower.update'; active: boolean }
+  /** 塔的实时成员台账（kimi 适配器按 `subagent.spawned/…` 生命周期维护）。
+   *  **这是「N 在跑」的唯一真源** —— 不用卡标题字面量判（标题经主进程 `L()`
+   *  本地化，渲染层按中文/英文字面量匹配会在另一种语言下恒为 0，等于撒谎）。
+   *  语言无关、且比消息流更准（不受回合折叠影响）。 */
+  | { type: 'tower.members'; running: number; total: number }
   /** Engine-side goal state changed (null = cleared/none). */
   | { type: 'goal.update'; goal: GoalInfo | null }
   /** 引擎后台任务计数快照（kimi KAP 精确事件 / kimi ACP 嗅探降级）：计数每次

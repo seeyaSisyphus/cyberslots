@@ -10,6 +10,7 @@
         "kind": "turnStart",
         "seq": 730,
         "sessionId": "<sessionId>",
+        "time": 1,
         "turn": 2
       },
       {
@@ -19,6 +20,7 @@
         "step": 9,
         "text": "上一回合的结论",
         "thinking": "",
+        "time": 2,
         "turn": 2
       },
       {
@@ -26,6 +28,7 @@
         "reason": "completed",
         "seq": 732,
         "sessionId": "<sessionId>",
+        "time": 3,
         "turn": 2
       },
       {

@@ -294,6 +294,18 @@ export function hasVisibleActivity<T extends StreamMsg>(messages: T[]): boolean 
 
 /** 原始工具名 → 英文过去式动词（qoder/claude code 风格明细行）。 */
 const TOOL_VERBS: Array<[RegExp, string]> = [
+  // kimi 塔模式（Tower* 工具族）必须**排在表头**：下面 `/todo|plan/` 会匹配
+  // `TowerPlan`（含 "plan" 子串）→ 若不抢先，塔的规划动作会被读成普通「Planned」，
+  // 丢掉「这是塔在编排」的语义。全部用 `^` 锚定工具名开头，杜绝误伤。
+  [/^towerinit/, 'Initialized'],
+  [/^towerplan|^towermission/, 'Planned'],
+  [/^towerspawn/, 'Delegated'],
+  [/^towermerge/, 'Merged'],
+  [/^towerreview/, 'Reviewed'],
+  [/^towerteardown/, 'Tore down'],
+  [/^towersend|^towerinbox/, 'Coordinated'],
+  [/^towerfinding/, 'Filed'],
+  [/^towerstatus/, 'Checked'],
   [/grep/, 'Grepped'],
   [/glob/, 'Globbed'],
   [/read/, 'Read'],
@@ -373,8 +385,12 @@ export function toolLabel(msg: ToolCallView): { verb: string; object?: string } 
  *     字段按 `k: v` 尾巴兜住（引擎将来加字段也不会被静默吞掉）。
  *
  * **结果缺席或解析不出时只给动词**（行读作「Messaged」，明细交调用方回退原始文本）——
- * 没数据就不编对象与明细，与「有值才建键」同一纪律。`ListAgents` 的结果形状
- * **尚无实测样本**，故只给行标签（能从数组长度读出代理数时才带数量），明细保持原文不动。
+ * 没数据就不编对象与明细，与「有值才建键」同一纪律。`ListAgents` 的结果是**纯文本
+ * 花名册**（2026-10-03 本机 112 会话实测，旧注释「无实测样本」已证伪），故其计数走
+ * `parseAgentRoster`；解析不出时才回落 `agents`。
+ *
+ * 动词分流：`resumedAgentId` / `Resuming…` → `Resumed`；`Message queued…` → `Queued`；
+ * 其余 → `Messaged`。
  *
  * 引擎归属：这两个工具名只出现在 claude（CLI 内建 agent-team 工具），其它引擎没有
  * 对应物；匹配按**工具名**，不认识的名字自然落到既有兜底路径，无需逐引擎登记。
@@ -425,6 +441,128 @@ function compactValue(v: unknown): string {
   return one.length > 200 ? `${one.slice(0, 200)}…` : one;
 }
 
+// ---------------------------------------------------- 花名册（ListAgents 纯文本）
+
+/**
+ * 花名册成员（子代理或对等会话）。
+ *
+ * 字段全部取自引擎原文，**不译不猜**：`state` 是引擎自己的状态词（running /
+ * idle / busy / interactive…），`age` 是原文年龄串（`"6m"`）—— 刻意不转成数字，
+ * 避免误算与「精确到秒」的假象。缺字段即 `undefined`（「有值才建键」纪律）。
+ */
+export interface RosterMember {
+  kind: 'subagent' | 'peer';
+  /** 主名：subagent → 角色名（无角色则回落引擎 id）；peer → 会话名。 */
+  name: string;
+  /** 引用：subagent → 引擎 id；peer → 6 位短引用（无则 undefined）。 */
+  ref?: string;
+  /** peer 专属：会话模式词（interactive…），展示时与 state 并置。 */
+  mode?: string;
+  /** 状态词原文（running / idle / busy / interactive…）。 */
+  state?: string;
+  /** 原文年龄（`"6m"`，取自 `started <age> ago`）—— 不转数字。 */
+  age?: string;
+}
+
+/**
+ * ListAgents 花名册的结构化视图。
+ *
+ * 真实样本（本机 112 个会话落盘实测）：
+ * ```
+ * This session is cyberslots-f9 [42ba04] — the name other sessions use to message it (...)
+ *
+ * Subagents (1):
+ *   a6315e02e249b1966  ·  racer-opus  ·  running  ·  started 6m ago
+ *
+ * Peer sessions (3):
+ *   cyberslots-ab [c863fd]  ·  interactive  ·  busy  ·  started 7m ago
+ * ```
+ * 注意这是**纯文本**、不是 JSON —— 旧口径（`parseResultJson`）必然解析失败，
+ * 花名册信息整块被丢弃（用户只看到「Listed agents」一行）。
+ */
+export interface AgentRoster {
+  /** 本会话名（`cyberslots-f9`）。 */
+  sessionName?: string;
+  /** 本会话短引用（`42ba04`）。 */
+  sessionRef?: string;
+  subagents: RosterMember[];
+  peers: RosterMember[];
+  /** 未识别的小节（引擎将来加 section 不被静默吞）。 */
+  extras: { title: string; lines: string[] }[];
+  /** 小节内无法解析的行（段数不足等）—— 不丢内容。 */
+  rawLines: string[];
+}
+
+/** 解析一行成员：`\s+·\s+`（U+00B7）切 4 段；段 4 = `started <age> ago`。 */
+function parseRosterMemberLine(line: string, kind: 'subagent' | 'peer'): RosterMember | undefined {
+  const parts = line.split(/\s+·\s+/).map((p) => p.trim());
+  if (parts.length !== 4) return undefined;
+  const [a, b, c, d] = parts as [string, string, string, string];
+  const ageM = d.match(/^started\s+(.+?)\s+ago$/);
+  const age = ageM ? ageM[1] : undefined;
+  if (kind === 'subagent') {
+    // [id, role, state, started …]
+    if (!a) return undefined;
+    return { kind, name: b || a, ref: a, state: c || undefined, age };
+  }
+  // peer：[name [ref], mode, state, started …]
+  const nm = a.match(/^(\S+)\s*\[(\w+)\]$/);
+  return { kind, name: nm ? nm[1]! : a, ref: nm ? nm[2] : undefined, mode: b || undefined, state: c || undefined, age };
+}
+
+/**
+ * 解析 ListAgents 的纯文本花名册 → 结构化视图。**双端唯一实现**（契约 24）。
+ *
+ * 零启发式逐行解析：header 行 → 小节头（`Subagents (N):` / `Peer sessions (N):`）
+ * → 成员行。任何解析不出的行都进 `rawLines` / `extras`，**绝不丢内容**。
+ * 文本为空、或无任何可识别小节 → 返回 `undefined`（调用方回退既有 ToolLine 路径）。
+ */
+export function parseAgentRoster(text: string | undefined): AgentRoster | undefined {
+  const src = (text ?? '').trim();
+  if (!src) return undefined;
+  const lines = src.split(/\r?\n/);
+  const roster: AgentRoster = { subagents: [], peers: [], extras: [], rawLines: [] };
+  const header = lines[0]?.match(/^This session is (\S+)\s*\[(\w+)\]/);
+  if (header) {
+    roster.sessionName = header[1];
+    roster.sessionRef = header[2];
+  }
+  let section: 'subagents' | 'peers' | { extra: { title: string; lines: string[] } } | null = null;
+  let sawSection = false;
+  for (let i = header ? 1 : 0; i < lines.length; i++) {
+    const t = (lines[i] ?? '').trim();
+    if (!t) continue;
+    const sec = t.match(/^(Subagents|Peer sessions)\s*\((\d+)\):\s*$/);
+    if (sec) {
+      sawSection = true;
+      section = sec[1] === 'Subagents' ? 'subagents' : 'peers';
+      continue;
+    }
+    const ext = t.match(/^([A-Z][\w ]*?)\s*\((\d+)\):\s*$/);
+    if (ext) {
+      sawSection = true;
+      const extra = { title: ext[1]!.trim(), lines: [] as string[] };
+      roster.extras.push(extra);
+      section = { extra };
+      continue;
+    }
+    if (section === 'subagents') {
+      const m = parseRosterMemberLine(t, 'subagent');
+      if (m) roster.subagents.push(m);
+      else roster.rawLines.push(t);
+    } else if (section === 'peers') {
+      const m = parseRosterMemberLine(t, 'peer');
+      if (m) roster.peers.push(m);
+      else roster.rawLines.push(t);
+    } else if (section && typeof section === 'object') {
+      section.extra.lines.push(t);
+    } else {
+      roster.rawLines.push(t);
+    }
+  }
+  return sawSection ? roster : undefined;
+}
+
 /**
  * 代理间消息工具 → 行标签 + 人话明细；非该类工具返回 `undefined`。
  *
@@ -435,14 +573,23 @@ function compactValue(v: unknown): string {
 export function agentMessageView(call: { toolName?: string; content?: { text?: string }; detail?: string }): AgentMessageView | undefined {
   const name = (call.toolName ?? '').toLowerCase();
   if (!AGENT_MESSAGE_TOOLS.has(name)) return undefined;
-  const parsed = parseResultJson(call.content?.text ?? call.detail);
+  const raw = call.content?.text ?? call.detail;
   if (name === 'listagents') {
-    const rec = asRecord(parsed);
-    const list = Array.isArray(parsed) ? parsed : rec?.agents;
-    const count = Array.isArray(list) ? list.length : undefined;
-    // 明细保持原文：该结果形状没有实测样本，不猜格式（见上方注释）。
-    return { verb: 'Listed', object: count != null ? `agents (${count})` : 'agents' };
+    // ListAgents 的结果是**纯文本花名册**（不是 JSON）—— 走 parseAgentRoster 取计数，
+    // 解析成功才带数量；解析不出（在途 / 旧格式）只给动词（调用方回退原文）。
+    const roster = parseAgentRoster(raw);
+    if (roster) {
+      return {
+        verb: 'Listed',
+        object: `agents (${roster.subagents.length}) · peers (${roster.peers.length})`,
+      };
+    }
+    const parsed0 = parseResultJson(raw);
+    const rec0 = asRecord(parsed0);
+    const list0 = Array.isArray(parsed0) ? parsed0 : Array.isArray(rec0?.agents) ? (rec0!.agents as unknown[]) : undefined;
+    return { verb: 'Listed', object: list0 ? `agents (${list0.length})` : 'agents' };
   }
+  const parsed = parseResultJson(raw);
   const rec = asRecord(parsed);
   // 结果还没到（在途）或解析不出：**动词仍按工具名给**（行读作「Messaged」总比
   // 「SendMessage」好读，且这不是编数据 —— 动词来自工具语义），但不带对象与明细
@@ -450,6 +597,9 @@ export function agentMessageView(call: { toolName?: string; content?: { text?: s
   if (!rec) return { verb: 'Messaged' };
   const line = trimmedString(rec.message) ?? trimmedString(rec.error);
   const resumed = !!trimmedString(rec.resumedAgentId) || /^resuming\b/i.test(line ?? '');
+  // 「排队投递」形态（真实样本 90 次）：`Message queued for delivery to <id> at its
+  // next tool round.` —— 与「唤醒已在跑的代理」（Resumed）区分开，读作 Queued。
+  const queued = /^message queued\b/i.test(line ?? '');
   const ref = agentMessageRef(rec);
   const lines: string[] = [];
   if (line) lines.push(line);
@@ -462,10 +612,18 @@ export function agentMessageView(call: { toolName?: string; content?: { text?: s
     if (AGENT_MESSAGE_CONSUMED.has(k) || v == null) continue;
     lines.push(`${k}: ${compactValue(v)}`);
   }
-  return { verb: resumed ? 'Resumed' : 'Messaged', object: ref, detail: lines.length ? lines.join('\n') : undefined };
+  return { verb: resumed ? 'Resumed' : queued ? 'Queued' : 'Messaged', object: ref, detail: lines.length ? lines.join('\n') : undefined };
 }
 
-/** 明细正文（双端 `ToolLine` 的展开区用）：人话化结果，`undefined` = 回退原始文本。 */
+/** 明细正文（双端 `ToolLine` 的展开区用）：人话化结果，`undefined` = 回退原始文本。
+ *
+ * ListAgents 例外：其花名册原文**比「Listed」有用**，但仅在 `parseAgentRoster`
+ * **解析成功**时返回原文（真实花名册形态）；非花名册输入（如 JSON 数组）仍返回
+ * `undefined`，保住既有「不猜格式」语义。 */
 export function agentMessageDetail(call: { toolName?: string; content?: { text?: string }; detail?: string }): string | undefined {
+  if ((call.toolName ?? '').toLowerCase() === 'listagents') {
+    const raw = call.content?.text ?? call.detail;
+    return parseAgentRoster(raw) ? raw : undefined;
+  }
   return agentMessageView(call)?.detail;
 }

@@ -2063,6 +2063,191 @@ describe('OmpAdapter /compact 压缩后水位回填', () => {
 });
 
 /**
+ * omp 压缩回合的**失败识别与三出口归一**（契约 22）。
+ *
+ * 事故（2026-10-03）：切引擎到 omp 后立刻点压缩，此时引擎侧会话是空的，引擎如实回
+ * `Compaction failed: Nothing to compact (session too small)`。适配器的 catch-all 把这句
+ * 引擎原文当标题、**硬编码 `status:'completed'`** 发出；渲染层 `parseCompaction` 对该标题
+ * 返回 null（标记正则要求以「已压缩上下文…」开头）⇒ `CompactionCard` 冒认「已压缩上下文」，
+ * 失败静默伪装成功，且看不到压了多少（用户报障原文）。
+ *
+ * 三出口归一的规格：
+ *   ① 失败回执        → `status:'failed'` + 标题 = 引擎原文（落库留证/双端「原因行」）
+ *   ② 有指标          → 诚实渲染真实前后值（**含 after>=before 未降反升**，不得转原文）
+ *   ③ 无指标成功回执  → 归一为本地化成功标记（不得退化成裸英文原文）
+ *   ④ 零输出          → 收「未发生压缩」（杜绝卡停在 in_progress）
+ */
+describe('OmpAdapter /compact 失败帧与三出口归一', () => {
+  const mockCompactTurn = (as: AdapterInternals, text: string): void => {
+    as.client = {
+      prompt: async () => {
+        if (text) as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+  };
+  /** 压缩卡（toolKind=compact）的 upsert 序列。 */
+  const compactCards = (events: EngineEvent[]) => upserts(events).filter((e) => e.toolKind === 'compact');
+  const lastCompact = (events: EngineEvent[]) => compactCards(events).at(-1);
+
+  it('★ 失败回执 → status:failed，标题为引擎原文（不再硬编码 completed 假成功）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 460812, size: 1048576 };
+    mockCompactTurn(as, 'Compaction failed: Nothing to compact (session too small)');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const done = lastCompact(events);
+    expect(done).toMatchObject({ status: 'failed' });
+    expect(done?.title).toContain('Nothing to compact (session too small)');
+    // 失败不得再冒认成功：不得出现任何 completed 的压缩卡。
+    expect(compactCards(events).some((c) => c.status === 'completed')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('★ 无 token 计数的成功回执 → 标题归一为本地化成功标记（不得退化成裸英文原文）', async () => {
+    // 引擎拿不到水位时的**合法成功**出口（dist: `else await t.output("Compaction complete.")`）。
+    // 该串 parseCompaction 返回 null；若原样当标题，渲染层会退化成裸英文原文。
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete.');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const done = lastCompact(events);
+    expect(done).toMatchObject({ status: 'completed' });
+    expect(done?.title).toBe('已压缩上下文');
+    await adapter.dispose();
+  });
+
+  it('★ 有指标但未降反升（after>=before）→ 诚实渲染真实指标，不得静默转原文', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 90500, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete. Tokens: 90500 -> 201210 (saved -110710).');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const done = lastCompact(events);
+    expect(done).toMatchObject({ status: 'completed' });
+    // 指标照出（用户自己看得见没省下多少）；不得退回 `Compaction complete. Tokens: …` 原文。
+    expect(done?.title).toContain('已压缩上下文：');
+    expect(done?.title).toContain('90.5k');
+    expect(done?.title).toContain('201k');
+    // 未真降 ⇒ 不回填水位。
+    expect(events.find((e) => e.type === 'usage.update')).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('★ 引擎零输出（中止分支一个字都不发）→ 收「未发生压缩」，卡不得停在 in_progress', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, '');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const done = lastCompact(events);
+    expect(done).toMatchObject({ status: 'canceled', title: '未发生压缩' });
+    // 同一张卡：起跑帧与收尾帧同号，且末帧为终态（不得停在 in_progress）。
+    const cards = compactCards(events);
+    expect(new Set(cards.map((c) => c.toolCallId)).size).toBe(1);
+    expect(done?.status).not.toBe('in_progress');
+    await adapter.dispose();
+  });
+
+  it('★ 兜底：prompt 抛错 → 收 failed（卡不得停在 in_progress，契约 22 后半句）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    as.client = { prompt: async () => { throw new Error('ACP connection closed'); } };
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const done = lastCompact(events);
+    expect(done).toMatchObject({ status: 'failed' });
+    expect(done?.title).toContain('ACP connection closed');
+    // 起跑帧之后必须有终态帧（不能只有 in_progress）。
+    expect(compactCards(events).length).toBeGreaterThanOrEqual(2);
+    await adapter.dispose();
+  });
+
+  it('★ 兜底（catch 路径）：prompt 抛错且用户主动停止 → 收 canceled（不得残留 in_progress）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        // 模拟「用户在本回合进行中点停止」，再让 prompt 以错误收尾。
+        (as as unknown as { promptCancelRequested: boolean }).promptCancelRequested = true;
+        throw new Error('cancelled by user');
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const done = lastCompact(events);
+    expect(done).toMatchObject({ status: 'canceled' });
+    expect(done?.title).toBe('未发生压缩');
+    await adapter.dispose();
+  });
+
+  it('★ 失败帧里的超窗真值回填占用环 —— lastUsage 未定义时同样回填（事故会话形态）', async () => {
+    // fork 后空引擎会话：lastUsage 从未被写过（引擎没推过 usage、resume 也无锚点），
+    // 而「压缩因超窗失败」恰恰是最需要把真值灌进环的场合。判据不得以 lastUsage 为前提。
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = undefined;
+    mockCompactTurn(
+      as,
+      "Compaction failed: This model's maximum context length is 1048576 tokens. However, you requested 1153198 tokens (1121198 in the messages, 32000 in the completion).",
+    );
+    events.length = 0;
+    await adapter.prompt('/compact');
+    expect(lastCompact(events)).toMatchObject({ status: 'failed' });
+    const upd = events.find((e) => e.type === 'usage.update');
+    expect(upd).toMatchObject({ used: 1121198 });
+    await adapter.dispose();
+  });
+
+  it('★ 兜底让位：真实成功帧已收尾后，随后异常不得把「已压缩上下文 N→M」顶成失败', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete. Tokens: 201210 -> 90500 (saved 110710).');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const cards = compactCards(events);
+    expect(cards.at(-1)).toMatchObject({ status: 'completed' });
+    expect(cards.at(-1)?.title).toContain('已压缩上下文：');
+    // 让位台账：收尾块跑完后必须已置位 —— 否则后续兜底会覆盖这张成功卡。
+    expect((as as unknown as { compactCardSettled: boolean }).compactCardSettled).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('★ 让位真执行：真实成功帧收尾后再走兜底 → 「已压缩上下文 N→M」不被顶成失败', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete. Tokens: 201210 -> 90500 (saved 110710).');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const settledTitle = compactCards(events).at(-1)?.title;
+    expect(settledTitle).toContain('已压缩上下文：');
+    const before = compactCards(events).length;
+    // 收尾之后再触发兜底（catch / 早退两条路径共用的那个出口）。
+    (as as unknown as { settleCompactCardFallback: (t: number, f: boolean, d?: string) => void })
+      .settleCompactCardFallback(1, true, 'boom');
+    // 让位生效：没有新增帧，成功卡未被改写。
+    expect(compactCards(events)).toHaveLength(before);
+    expect(compactCards(events).at(-1)?.title).toBe(settledTitle);
+    expect(compactCards(events).at(-1)?.status).toBe('completed');
+    await adapter.dispose();
+  });
+
+  it('★ 未识别的引擎文本 → 收 failed 并保留原文（绝不归一成「已压缩上下文」假成功）', async () => {
+    // dist 实证：`/compact snapcompact …` 的拒收回执走 t.output() 同一 command_output
+    // 通道。宽判据（「非空就归一」）会把它变成成功的标记标题，且标记标题还能让加载期
+    // 收敛翻不了案 —— 与本次要修的「失败静默伪装成功」同一形态。
+    const { adapter, as, events } = makeAdapter();
+    mockCompactTurn(as, '/compact snapcompact does not take focus instructions (it archives history without an LLM summary).');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const done = lastCompact(events);
+    expect(done).toMatchObject({ status: 'failed' });
+    expect(done?.title).toContain('does not take focus instructions');
+    expect(compactCards(events).some((c) => c.title === '已压缩上下文')).toBe(false);
+    await adapter.dispose();
+  });
+});
+
+/**
  * omp thinking 值域的模型归属回归锚点 —— 渲染层与远端都按 \`model\` 归属丢弃旧模型
  * 值域（桌面 src/renderer/src/effort.ts omp 分支 / 远端 remoteService 视图）。
  * omp 的 thinking configOption 是模型相关的（带模型 spawn 后才扩展出精细档），
@@ -2292,6 +2477,55 @@ describe('OmpAdapter 引擎忙拒重投（session_busy）', () => {
       expect(calls).toBe(1);
       expect(events.some((e) => e.type === 'error')).toBe(false);
       expect(events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'cancelled' });
+      // 非压缩回合：绝不能凭空发出压缩卡（2026-10-05 实施审核 blocker 回归锚点）——
+      // 早退兜底若无 `if (compactTurn)` 与「本回合开过卡」自证，这里会多出一张
+      // 双端常驻的「未发生压缩」幻影卡并落库。
+      expect(events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact')).toHaveLength(0);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 压缩回合 busy 退避期用户停止 → 同号收 canceled，无孤儿 in_progress', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      as.sessionId = 'sess-compact-busy';
+      as.client = { prompt: async () => { throw busyError(); }, cancel: async () => ({}) };
+      const turn = adapter.prompt('/compact');
+      await vi.advanceTimersByTimeAsync(0); // 进入第一次退避等待
+      await adapter.cancel();
+      await vi.advanceTimersByTimeAsync(3_000);
+      await turn;
+      const cards = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolKind === 'compact',
+      );
+      // 起跑 in_progress 必须被同一张卡收尾（同号），且末帧为终态。
+      expect(new Set(cards.map((c) => c.toolCallId)).size).toBe(1);
+      expect(cards.at(-1)).toMatchObject({ status: 'canceled' });
+      expect(cards.at(-1)?.status).not.toBe('in_progress');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 从未压缩过的会话：非压缩回合 busy 退避期停止 → 不得凭空发出压缩卡', async () => {
+    // 实施审核 blocker 回归锚点：早退兜底若既无 `if (compactTurn)`、也无「本回合确实
+    // 开过卡」的自证，就会在从未压缩过的会话上造出一张双端常驻的「未发生压缩」幻影卡
+    // （toolKind='compact' 直接进 CompactionCard，且随 tool.upsert 落库）。
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      as.sessionId = 'sess-plain-busy';
+      as.client = { prompt: async () => { throw busyError(); }, cancel: async () => ({}) };
+      const turn = adapter.prompt('普通消息');
+      await vi.advanceTimersByTimeAsync(0);
+      await adapter.cancel();
+      await vi.advanceTimersByTimeAsync(3_000);
+      await turn;
+      expect(events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact')).toHaveLength(0);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();

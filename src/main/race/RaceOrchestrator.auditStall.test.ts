@@ -154,6 +154,9 @@ describe('赛马审计未交卷闸（auditStall）', () => {
     expect(g.stage).toBe('auditing');
     expect(g.error).toBeTruthy();
     expect(g.error).toContain('审计员');
+    // 链已死、无回合在飞 = 与重启恢复同形的「已打断」：总控台赛马条/侧栏/手机药丸
+    // 全读 interrupted（raceResumeDirectly），只落 error 会让它们继续画「审计中」。
+    expect(g.interrupted).toBe(true);
     expect(g.delivered).toBeUndefined();
     // 未落审计结论：审计卡不能显示一个「FAIL 0 项」的假结论。
     expect(g.audit).toBeUndefined();
@@ -229,6 +232,7 @@ describe('赛马审计未交卷闸（auditStall）', () => {
     orch.resume(g.id);
     await flush();
     expect(g.error).toBeUndefined();
+    expect(g.interrupted).toBe(false);
     expect(g.delivered).toBe(true);
     expect(g.stage).toBe('done');
     expect(g.audit?.passed).toBe(true);

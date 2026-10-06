@@ -185,4 +185,36 @@ function anchorPoint(el: HTMLElement | null): { top: number; left: number; botto
 
 ---
 
+## 6. 测量式浮层逐帧跟手与触发钮点按不夺焦（2026-10-06，契约 353）
+
+### 6.1 用户反馈
+
+「键盘弹出后点击 plan 按钮，键盘就收起来了，关闭 plan 的弹框留在屏幕中央。」
+
+### 6.2 根因（两个独立缺陷，各自都会造成上述现象）
+
+- **① 点按夺焦**：Plan 触发钮是 `<button>`，真机按下会先把输入框失焦 ⇒ 软键盘当场收起，正在写的计划被拦腰打断。本仓已有两处同样场景的既有约定（`ModelVisibilitySheet` 搜索清空钮、`WorktreeMergeSheet` 提交标题清空钮），Plan/Goal 钮漏了。
+- **② 浮层不跟手（本次主因）**：Plan/Goal 提示与引擎选择浮层的定位是在**渲染期**实测一次触发钮几何（§3.2 引入的 `anchorPoint()` 静止态折算）。但软键盘收起时，键盘避让垫高由 `KeyboardInsetSpacer` **自身的 state** 驱动 —— 会话页**一次都不会重渲染** —— 于是 `bottom` 冻在「键盘弹起时」算出的值，而输入区已随垫高缓动下沉：弹框就停在半空不动，观感即「留在屏幕中央」。契约 175 只规定了「用 `anchorPoint` 折掉按压回弹中间态」，未规定**采样时机**，是这次遗漏的设计面。
+
+### 6.3 改法
+
+- **新增 `mobile/src/hooks/useAnchoredPopup.ts`**：打开期间**逐帧重测并直接写 DOM**，不触发 React 重渲染 —— 会话页在流式期本就 ~25Hz 重渲染，键盘动画期间再叠一层整页重渲染会把「跟手」变成「卡顿」。值未变则不写，静止态每帧只有一次布局盒读取、零样式抖动；首帧在 `useLayoutEffect` 写入（先于绘制），杜绝「先跑顶再归位」的闪烁。
+- **`mobile/src/pages/SessionPage.tsx`**：Plan / Goal / 引擎选择三个测量式浮层接入该 hook；抽出 `popupAboveAnchor()` 统一几何（内部仍是 `anchorPoint`，不引入受 `active:scale` 污染的矩形）；两个触发钮补 `onPointerDown` `preventDefault`。
+- **契约 101「防跑顶」缺口顺带补齐**：`anchorPoint` 对未布局元素会返回 **NaN 几何**（其 `fix()` 只把偏差折成 0、不会让 NaN 变有限），算下去会写出 `bottom: NaNpx`。实测 CSSOM 会**静默丢弃**无效声明：`bottom` 保持上一次的值（浮层原地不动），而 `left` 被清空回落默认值 ⇒ 卡片掉回遮罩左上角，正是契约 101 点名的「跑顶」。故几何函数加有限性守卫，不可测量时**保持上一次位置**，绝不写空值。
+
+### 6.4 涉及文件
+
+- `mobile/src/hooks/useAnchoredPopup.ts`（新增）
+- `mobile/src/pages/SessionPage.tsx`
+- `mobile/src/pages/SessionPage.planTip.test.tsx`（新增）
+
+### 6.5 自动化测试与验证
+
+- **`SessionPage.planTip.test.tsx` 3 例**：①按下触发钮 `defaultPrevented` 为真；②浮层打开期间**零 React 重渲染**下移动锚点，浮层必须逐帧跟到新位置（并断言方向性：随输入区一起下沉，而非停在键盘弹起位置）；③锚点不可测量时保持原位、且**绝不写出含 `NaN` 的声明**（断言口径是「写出的值」而非「写后的样式」—— CSSOM 静默丢弃无效声明，只看样式读数是抓不住的）。
+- **契约 203 可失败性自检（三处变异各自只打红对应用例）**：去掉 `onPointerDown` → 用例①红；退回渲染期一次性采样（事故原状）→ 用例②红（`expected '350px' to be '50px'`）；去掉 NaN 守卫 → 用例③红（写出 `[['bottom','NaNpx'], …]`）。
+- **`npm run typecheck`**（Node / Web / Mobile 三配置）零错误；SessionPage 相关 55 个测试文件 **330 例通过**；`npm run scope:check` 通过。
+- **待用户实测**：手机打开会话唤起键盘并输入 → 点加号右侧金色 Plan 图标，期望**键盘不收起**且浮层贴按钮上方；随后收起键盘，期望浮层**跟着输入区一起下沉**贴住按钮（而非停在屏幕中央）。
+
+---
+
 > [← 返回功能列表总指引](../index.md)

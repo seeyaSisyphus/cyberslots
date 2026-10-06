@@ -104,6 +104,7 @@ import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverf
 import { resolveModelContextWindow } from './modelContextWindow';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { isLegacyStrippedNote } from '@shared/legacyNotes';
+import { isCompactionFailureText } from '@shared/compaction';
 import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
@@ -334,6 +335,20 @@ export class SessionManager {
   private readonly goalClocks = new Map<string, GoalClock>();
   /** goal 投递在途（setGoal 全程）：期间引擎侧 goal.update null 快照（冷启动
    *  start() 冲残留）不转发渲染层 —— 否则会把渲染层乐观置入的 GoalBar 清出空窗。 */
+  /** 各会话**本轮执行起点**（wall clock 毫秒）——手机端顶栏「执行中」胶囊的
+   *  时长基准（经 `turnElapsedFor` 投影为 `SessionRuntimeView.turnElapsedMs` 已流逝
+   *  毫秒；跨端绝不裸减对方时钟，契约 44）。
+   *
+   *  语义 = 桌面渲染层 `chatStore.ui[sessionId].turnStartedAt` 的主进程孪生：
+   *  空闲→忙碌跳变盖章、回合收尾（turn.ended / 状态回落非运行态）收表。
+   *  为什么不复用 `inFlightTurn`（兜底记账在途回合）：它按 turnId>0 过滤，
+   *  「无回合」哨兵与 dispatching 窗口都不在册，而胶囊在那些窗口同样在显示。
+   *  为什么不落盘：回合是进程内概念，重启后没有在跑的回合，落盘只会留下
+   *  陈旧起点（旧值 + 新时钟 = 越界时长）。 */
+  private readonly turnClockStartedAt = new Map<string, { startedAt: number; id: string }>();
+  /** 同回合「已上屏时长」单调台账（**每会话一条**，随回合开表重置）：
+   *  跨端链路乱序可达，旧帧补投时不得让已跑很久的计时倒退（见 turnElapsedFor）。 */
+  private readonly turnClockShownMs = new Map<string, { id: string; ms: number }>();
   private readonly goalDispatchInFlight = new Set<string>();
   /** Goal 完成公告暂存（回合在跑时挂起，turn.ended 后补插 —— 公告排在最终输出
    *  之后；与旧渲染层 pendingGoalDone 同语义，权威迁移后由主进程承载）。 */
@@ -1371,6 +1386,9 @@ export class SessionManager {
   private dispatchingBegin(sessionId: string): void {
     const n = (this.dispatchingCount.get(sessionId) ?? 0) + 1;
     this.dispatchingCount.set(sessionId, n);
+    // 本轮计时：投递在途即开表（与渲染层 stampTurnStart 的 sending/dispatching
+    // 分支同口径）——用户发出后手机端立刻能看到时长在走，而不是等引擎回 running。
+    this.stampTurnClock(sessionId);
     if (n === 1) this.forward(sessionId, { type: 'session.dispatching', active: true });
   }
 
@@ -1379,6 +1397,10 @@ export class SessionManager {
     if (n <= 0) {
       this.dispatchingCount.delete(sessionId);
       this.forward(sessionId, { type: 'session.dispatching', active: false });
+      // 投递收口而引擎仍未回运行态（启动失败/被中止的投递窗口）→ 计时一并收表；
+      // 真在跑的回合由 status 分支兜住（running/awaiting 时起点已盖过，此处不清）。
+      const s = this.sessions.get(sessionId);
+      if (!s || (s.meta.status !== 'running' && s.meta.status !== 'awaiting')) this.clearTurnClock(sessionId);
     } else {
       this.dispatchingCount.set(sessionId, n);
     }
@@ -4796,6 +4818,48 @@ export class SessionManager {
     void this.refreshTowerSnapshot(sessionId).catch(() => undefined);
   }
 
+  // ---------------------------------------------------------------- 本轮计时
+
+  /** 本轮执行已流逝毫秒 + **回合身份**（手机端顶栏「执行中」胶囊的时长基准）。
+   *  无活跃回合返回 undefined = 消费侧回落「执行中」文字，绝不显示可能失真的数字。
+   *
+   *  为什么必须带身份 id（2026-10-06 真机报障「连上后时间跳变」）：跨端链路是
+   *  **乱序可达**的 —— 断线窗口里排队的旧帧会在重连后补投，而手机端的显示值是
+   *  「锚点 + 本地外推」，一个**更早**的锚点落到已跑很久的画面上就是**时间倒流**。
+   *  消费侧靠 id 判定「同一回合只前进不后退」，跨回合则按新起点重新起表。
+   *
+   *  单调性由此表自身兜底（`turnClockShownMs`）：同一回合内后取的值永不小于先取的
+   *  —— 即使某条路径漏了 clear 导致起点被重盖，已上屏的时长也不会倒退。 */
+  turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined {
+    const cur = this.turnClockStartedAt.get(sessionId);
+    if (!cur) return undefined;
+    const ms = Math.max(0, Date.now() - cur.startedAt);
+    const shown = this.turnClockShownMs.get(sessionId);
+    if (shown !== undefined && shown.id === cur.id && ms < shown.ms) return shown;
+    const next = { id: cur.id, ms };
+    this.turnClockShownMs.set(sessionId, next);
+    return next;
+  }
+
+  /** 空闲→忙碌跳变盖章（同桌面渲染层 chatStore.stampTurnStart：已忙碌不重盖，
+   *  否则 steer / 排队续发 / 后台续跑会把本轮起点越推越晚，时长永远从 0 起）。
+   *  刻意用**本地判定**（status/dispatching）而不看引擎的 turn.started：
+   *  后者对同一会话会重发（工具续跑等），一重盖时长就倒退。 */
+  private stampTurnClock(sessionId: string): void {
+    if (this.turnClockStartedAt.has(sessionId)) return;
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    if (s.meta.status !== 'running' && s.meta.status !== 'awaiting' && !this.isDispatching(sessionId)) return;
+    this.turnClockStartedAt.set(sessionId, { startedAt: Date.now(), id: randomUUID() });
+  }
+
+  /** 回表（非运行态 / 回合收尾）：删表而非保留 —— 下一次空闲→忙碌跳变会重新
+   *  盖章，陈旧起点只会造出越界时长。 */
+  private clearTurnClock(sessionId: string): void {
+    this.turnClockStartedAt.delete(sessionId);
+    this.turnClockShownMs.delete(sessionId);
+  }
+
   // ---------------------------------------------------------------- 塔（Tower）
 
   /** 会话级塔快照缓存（进程内瞬态，不落盘）。
@@ -5810,6 +5874,7 @@ export class SessionManager {
     const modelId = deletedMeta.modelId;
     await this.close(sessionId);
     this.sessions.delete(sessionId);
+    this.turnClockStartedAt.delete(sessionId);
     this.goalStatus.delete(sessionId);
     this.goalClocks.delete(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
@@ -8008,6 +8073,7 @@ export class SessionManager {
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
     }
     this.inFlightTurn.clear();
+    this.turnClockStartedAt.clear();
     // 合批队列尾部事件直接冲刷；防抖元数据改为强制落盘。
     this.flushBatch();
     if (this.persistMetasTimer) {
@@ -8706,6 +8772,11 @@ export class SessionManager {
       }
       if (event.type === 'session.status') {
         s.meta.status = event.status;
+        // 本轮计时（手机端顶栏胶囊时长基准）：running/awaiting = 开跑盖章（已盖
+        // 不重盖）；回到非运行态 = 收表。镜像桌面渲染层 chatStore 的同一对分支，
+        // 覆盖引擎自发回合（goal 续跑/background）——那类起跑没有 dispatching 标记。
+        if (event.status === 'running' || event.status === 'awaiting') this.stampTurnClock(sessionId);
+        else if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') this.clearTurnClock(sessionId);
         // Engine process died unexpectedly (kimi/codex/omp ACP adapters emit
         // detail 'engine-exited'): drop the dead adapter so the next prompt /
         // warmUp goes through ensureRuntime -> fresh startRuntime -> resume
@@ -8916,6 +8987,10 @@ export class SessionManager {
         }
         s.meta.updatedAt = Date.now(); // 真实活动 — 回合完成刷新排序时间（家族冒泡在排序期推导）
         this.persistMetas();
+        // 本轮计时收表：回合收尾即回表 —— status 兜底只覆盖会回非运行态的收尾，
+        // 而 `stopReason='background'`（回合挂起、引擎侧仍在跑后台任务）刻意**不**
+        // 落 idle（见下方 deferredCompletion），不在这里收表胶囊会一直显示时长。
+        this.clearTurnClock(sessionId);
         // shell 命令产生的文件改动没有 fileChange 事件 → 回合结束快照 diff 扫尾登记。
         // 串行化进 scanSettle 链：changesDigest（赛马审计）会等它落地再取摘要。
         this.scanSettle.set(
@@ -9983,6 +10058,19 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
         changed = true;
         return healed;
       }
+    }
+    // 误标为成功的**压缩失败卡**改判（加载期收敛，契约 278「历史坏数据一律走加载期
+    // 收敛」）。omp 适配器修复前把引擎的 `Compaction failed: …` 回执硬编码成
+    // `status:'completed'`，落库即「失败的卡装着成功的状态」。
+    // 判据用**失败签名**（`isCompactionFailureText`）而非「标题不可解析」：后者集合更大，
+    // 会把「修复前 catch-all 在合法成功回执 `Compaction complete.` 上写下的卡」一起翻红，
+    // 等于用一次假失败替换掉原来的假成功。旧实现的 catch-all 把**整段缓冲**当标题，
+    // 故历史失败卡带 `Compaction failed:` 前缀，签名可命中。
+    // 只翻 status、**不改标题** —— 标题就是引擎原文，正是卡片失败分支要铺的「原因行」。
+    // 幂等：翻过之后状态已是 failed，不再命中。空标题卡不判定（无从判断，交通用收敛）。
+    if (m.kind === 'tool_call' && m.toolKind === 'compact' && m.status === 'completed' && isCompactionFailureText(m.title)) {
+      changed = true;
+      return { ...m, status: 'failed' as const };
     }
     return m;
   });

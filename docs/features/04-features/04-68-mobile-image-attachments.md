@@ -7,7 +7,7 @@
 ```
 ＋ 按钮（控件行）
   → showMore 弹层（fixed bottom-0 z-40）
-    → 「🖼 相册图片」按钮（最多 6 张提示）
+    → 「🖼 相册图片」按钮（提示「最多 N 张」，N 随当前引擎取 5/10，见下文引擎感知配额）
       → fileInputRef.current?.click()
         → <input type="file" accept="image/*" multiple hidden>
           → 系统相册/照片选择器
@@ -125,6 +125,47 @@ interface RemoteUserAttachment {
 - **执行函数守卫**：`send()` 执行函数仅在 `!text && images.length === 0` 时拦截，持有有效图片附件即可正常投递；
 - **服务端 RPC 联合放行**：`src/main/remote/rpcHandler.ts` 的 `session.send`、`session.enqueue` 与 `session.steerQueued` 参数校验中支持 `hasAttachments`，有附件时允许 `text` 为空字符串，解决纯图片消息被 `-32602 invalid_params: text` 拦截的缺陷；
 - 详见 [04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md](04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md)。
+
+## 引擎感知图片配额与「超限不丢图」自适应压缩（2026-10-05 收口，功能设计遗漏）
+
+用户追问「手机端的相册图片为何是最多六张 / 这个数字现在应该放宽多少、各个引擎一样吗」，实测后确认原 6 张 / 5MB 是**手机端与服务端各自手写**的一对常量，既没有按引擎分档，也没有把「整帧撞 32MiB 硬闸会 1009 断连」计入。属「附件配额只按单端单档规划，漏了引擎差异与整帧体积」的功能设计遗漏，本轮收口为**单一真源 + 双端同源 + 超限不丢图**。
+
+### ① 配额单一真源（`src/shared/mobileImagePolicy.ts` 新建，双端共用）
+
+- `imageLimitForEngine(engine)`：**omp → 5 张，其余引擎 → 10 张**。omp 的 5 张不是产品口味 —— 已装 18.4.x 对**未知 provider** 的图片预算是**整个请求上下文** 5 张，超出会**静默裁掉最旧图片且无回执**（本机 provider 名 trae / wb / qoder / workbuddy 均不在其内置表内，全部落兜底 5）；其余引擎按产品额度收口 10 张（本端适配器实时路径不截断，上游逐模型视觉上限未实测，**不宣称模型一定能识别 10 张**）。
+- `MOBILE_IMAGE_BASE64_MAX = 7MiB`（普通会话）、`RACE_IMAGE_BASE64_MAX = 5MiB`（赛马，图片会扇出给多名选手）、`MOBILE_FRAME_MAX_BYTES = 30MiB`（整帧安全线，低于 relay ⇄ host 的 32MiB 解压后硬闸）。
+- `imageDraftIssue(images, engine, opts)`：`count / processing / bytes` 三态互斥判据，发送前统一调用。
+- `raceImageLimitForEngines(engines)`：任一**实际收图选手**为 omp 时整场收口到 5 张（已核源码：赛马图片只随选手 A/B + 可选 C 的规划回合下发，`runPreJudge` 不传附件）。
+
+### ② 超体积改为「保留草稿 + 自适应压缩」，不再撤图（`mobile/src/services/images.ts`）
+
+- 旧实现产出的 base64 一旦超限就**把该图从草稿里撤下**，用户选完的图凭空消失；现改为**保留**，由发送前判据阻止发送并提示「移除部分图片或分两条」。
+- 静默降档阶梯 **2048/q90 → 2048/q75 → 1568/q80**（1568 为用户确认的静默下限，再低会吃掉代码截图的字形），且**按整批预算顺序编码**（一次只编码一张，每张能看到前序真实占用；并发编码会各选高档位、整批被拦）；不为静默档挂角标（静默档视觉无损，挂标即噪音）。
+- GIF/WebP 仍原样保留（不转 JPEG、不丢动画帧）。
+
+### ③ 发送前统一护栏 + 整帧安全闸
+
+- 主会话 `doSend` / `send()` / `sendGoal`、Sidechat `doSend` / `send()`、本机队列补发 `resendGoal` 全部前置 `imageDraftIssue`：**不可发送时不清空草稿、不创建乐观气泡**；队列补发按**当前**引擎复判（排队期间切到 omp 也不会偷跑）。
+- 选图入口（相册 / 粘贴 / 分支对话 / 长文放大输入框）统一传入当前引擎额度，UI 文案「最多 N 张」随引擎变化。
+- `mobile/src/rpc/client.ts` 的 `call()` 在 `ws.send` 之前按**真实 `JSON.stringify` 的 UTF-8 字节数**校验整帧（30MiB 安全线）：文本护栏最坏约 24MiB + 图片 7MiB 已能拼出越闸整帧，而撞闸不是干净报错而是 **ws 1009 断连**；越闸时本地拒绝并回 `frame_too_large`，双端给出「内容过大，请分两条发送」。
+
+### ④ 服务端信任边界同源（`src/main/remote/rpcHandler.ts`）
+
+- `ingestAttachments` 增加 `limits: { count?, base64? }` 参数：`session.send` / `session.goalSet` / `session.enqueue` / `session.steerQueued` 按 `meta.engine` 取额度，`race.create` 按实际收图选手取额度；省略时保持旧 6 张 / 5MiB（cron 路径行为不变）。
+- 张数溢出 `invalid_params: too many attachments`、体积溢出 `attachment_too_large`，**均先于落盘与消息落账**；顺手修正过期注释（原写「host ws maxPayload 8MB」，实际为 **32MiB** 解压后硬闸）。
+
+### 验证
+
+- 定点：`src/shared/mobileImagePolicy.test.ts`、`mobile/src/services/images.test.ts`、`mobile/src/rpc/client.imageFrame.test.ts`、`src/main/remote/rpcHandler.mobileImages.test.ts` 共 **26 例通过**；回归面 `src/main/remote`（53 文件 367 例）、`mobile/src/rpc` + `mobile/src/services`（12 文件 96 例）、`mobile/src/components` + `SessionPage.*`（28 文件 111 例）全绿。
+- 契约 203 能红自检：故意把 omp 额度改回 6 并忽略传入 limit → 4 例红；关闭整帧闸 → 1 例红；恢复后全绿。
+- 类型检查 `typecheck:node` / `typecheck:web`（含 hooks-guard / check-reuse / ui-guard / agents-md / notes）/ `typecheck:mobile` 全绿；改动面 `scope:check` 通过。
+- **待用户实测（真机 PWA）**：① 非 omp 会话选 10 张、再选第 11 张 → 保留 10 张并提示；② omp 会话选第 6 张 → 不加入并提示「最多 5 张」；③ 10 张草稿切到 omp → 草稿全在、发送被阻止，删到 ≤5 张可发；④ 多张大图 → 静默降到 1568 内直接发出，仍超则提示分条；⑤ 长文 + 满图 → 本地拒绝而非掉线。
+
+### 边界（如实声明）
+
+- **omp 仍按 5 张实施**：本地补丁版 omp 只在临时目录做过 ACP 握手验证，**未部署**，不当作已生效能力；源码构建受原生 addon 版本所限未打通。
+- **「其余引擎 10 张」是产品额度**，不是上游视觉能力保证；DSH 另有已证实的每消息 20 张硬闸（高于本额度，不构成约束）。
+- **omp 的历史累积裁图无法在客户端预判**（预算统计整个请求上下文的图片总数），本轮只保证「当次发送不超过 5 张」，历史累积需另立方案（会话内说明 / Vision 转写）。
 
 ## 验证
 

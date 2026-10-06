@@ -36,13 +36,15 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
 import { hasVisibleActivity } from '@shared/turnFold';
+import { fmtTurnElapsed } from '@shared/format';
 import { mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
 import { haptics } from '../services/haptics';
 import { isJumpLockActive, setJumpLockActive } from '../services/jumpLockSignal';
-import { addImageFiles, cacheUserImages, getCachedUserImages, MAX_IMAGES, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SelectionViewSheet, type SelectionViewTarget } from '../components/SelectionViewSheet';
@@ -71,6 +73,7 @@ import SideChatOverlay from '../components/SideChatOverlay';
 import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useLinger } from '../hooks/useLinger';
@@ -320,6 +323,90 @@ function anchorPoint(el: HTMLElement | null): { top: number; left: number; botto
     bottom: r.bottom + fix(dy),
     right: r.right + fix(dx),
   };
+}
+
+/** 测量式锚定浮层几何（契约 101 / 175 单一真源）：贴锚点**上方**弹出、左缘与锚点对齐
+ *  向右展开，`bottom` 用 `window.innerHeight - a.top` 折算 —— 布局视口随软键盘收缩时
+ *  （Android `interactive-widget=resizes-content`）innerHeight 与锚点一起变小，浮层天然
+ *  仍贴在按钮上方。
+ *
+ *  锚点不可用时返回 `null`（调用方自行决定兜底位或保持原位），**绝不返回空对象冒充成功**。
+ *  这里比 `anchorPoint` 的 `!el` 判据更严一档：元素存在但尚未布局（`display:none` /
+ *  切会话瞬间）时 `getBoundingClientRect()` 给的是 NaN 矩形，`anchorPoint` 的 `fix()`
+ *  只把偏差折成 0、不会让 NaN 变有限 —— 直接算下去会写出 `bottom: NaNpx` 这种无效声明
+ *  （内核静默丢弃 → 卡片掉回遮罩左上角，正是契约 101 点名的「跑顶」）。 */
+function popupAboveAnchor(
+  el: HTMLElement | null,
+  opts: { gap: number; leftOffset: number; maxWidth: number },
+): CSSProperties | null {
+  const a = anchorPoint(el);
+  if (!a || !Number.isFinite(a.top) || !Number.isFinite(a.left)) return null;
+  const width = Math.min(opts.maxWidth, window.innerWidth - 16);
+  return {
+    position: 'fixed',
+    bottom: window.innerHeight - a.top + opts.gap,
+    left: Math.max(8, Math.min(a.left - opts.leftOffset, window.innerWidth - width - 8)),
+    width,
+    zIndex: 40,
+  };
+}
+
+/** 顶栏「执行中」胶囊的时长位（替代该阶段的「执行中」文字）。
+ *
+ *  锚点 = 主进程投影的**已流逝毫秒**（收帧那一刻对表），显示值按本地时钟外推 ——
+ *  双端时钟不保证对齐（契约 44：严禁裸减对方时钟），本地只负责「从对表点起每秒
+ *  加一秒」。锚点缺失（旧桌面 / 引擎未回状态 / 无活跃回合）回落原「执行中」文字：
+ *  宁可显示语义、绝不显示可能失真的数字。
+ *
+ *  **同回合只前进不后退**（2026-10-06 真机报障「连上后时间跳变」）：跨端链路乱序
+ *  可达，断线窗口排队的旧帧会在重连后补投 —— 旧锚点落到已跑很久的画面上就是
+ *  时间倒流。故以 `turnClockId` 为回合身份：id 相同则**只接受更大的锚点**（迟到
+ *  旧帧整帧丢弃，连重锚都不做，防外推基准被拽回过去）；id 变化 = 换回合，允许
+ *  回表到小值。
+ *
+ *  `stale`（未连接 = 推送已断、数字只靠本地外推）降为 ink-faint：时长仍可信但
+ *  **未与主进程对账**，视觉上明示「这是本端估算」。
+ *
+ *  组件只在「执行」分支挂载（派发中/排队中/启动中各有自己的文字），故锚点天然
+ *  随每次进入执行态重置，不需要跨回合失效逻辑。 */
+function TurnElapsedLabel({
+  elapsedMs,
+  turnId,
+  stale,
+  fallback,
+}: {
+  elapsedMs: number | undefined;
+  turnId: string | undefined;
+  stale: boolean;
+  fallback: string;
+}): JSX.Element {
+  const [, tick] = useState(0);
+  // 渲染期重锚（React 官方「派生 state」模式）：新帧到达即重新对表。
+  const anchorRef = useRef<{ id: string | undefined; src: number | undefined; at: number }>({
+    id: turnId,
+    src: elapsedMs,
+    at: Date.now(),
+  });
+  const a = anchorRef.current;
+  if (turnId !== a.id) {
+    // 换回合（或从「无锚点」进入有锚点）：重新起表，允许回表。
+    anchorRef.current = { id: turnId, src: elapsedMs, at: Date.now() };
+  } else if (elapsedMs !== undefined && (a.src === undefined || elapsedMs > a.src)) {
+    // 同回合：只在锚点前进时对表；迟到的更小锚点整帧忽略（不倒流、不重锚）。
+    anchorRef.current = { id: turnId, src: elapsedMs, at: Date.now() };
+  }
+  const anchor = anchorRef.current;
+  useEffect(() => {
+    if (anchor.src === undefined) return;
+    const id = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [anchor.src, anchor.id]);
+  if (anchor.src === undefined) return <>{fallback}</>;
+  return (
+    <span className={`font-mono tabular-nums${stale ? ' opacity-60' : ''}`}>
+      {fmtTurnElapsed(anchor.src + (Date.now() - anchor.at))}
+    </span>
+  );
 }
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
@@ -1309,53 +1396,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const touchStartTopRef = useRef<number | null>(null);
   const touchEpochRef = useRef(0);
   const touchStartNearBottomRef = useRef(false);
-  // Plan 模式提示浮层定位：锚定 Plan 图标上方、左缘与图标对齐（向右展开）
-  const planPopupStyle = (): CSSProperties => {
-    const a = anchorPoint(planBtnRef.current);
-    if (!a) return {};
-    const width = Math.min(270, window.innerWidth - 16);
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - a.top + 6,
-      left: Math.max(8, Math.min(a.left - 4, window.innerWidth - width - 8)),
-      width,
-      zIndex: 40,
-    };
-  };
+  // Plan 模式提示浮层定位：锚定 Plan 图标上方、左缘与图标对齐（向右展开）。
+  // 锚点缺失（未挂载/未布局）返回空对象 → useAnchoredPopup 保持上一次位置（契约 101 防跑顶）。
+  const planPopupStyle = (): CSSProperties =>
+    popupAboveAnchor(planBtnRef.current, { gap: 6, leftOffset: 4, maxWidth: 270 }) ?? {};
   // Goal 模式提示浮层定位：同 Plan，锚定 Goal 图标上方
-  const goalPopupStyle = (): CSSProperties => {
-    const a = anchorPoint(goalBtnRef.current);
-    if (!a) return {};
-    const width = Math.min(270, window.innerWidth - 16);
-    return {
+  const goalPopupStyle = (): CSSProperties =>
+    popupAboveAnchor(goalBtnRef.current, { gap: 6, leftOffset: 4, maxWidth: 270 }) ?? {};
+  // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）；
+  // 锚点缺失时给静态兜底位（引擎钮常驻，正常路径不会走到）。
+  const enginePopupStyle = (): CSSProperties =>
+    popupAboveAnchor(engineBtnRef.current, { gap: 4, leftOffset: 6, maxWidth: 300 }) ?? {
       position: 'fixed',
-      bottom: window.innerHeight - a.top + 6,
-      left: Math.max(8, Math.min(a.left - 4, window.innerWidth - width - 8)),
-      width,
+      bottom: 60,
+      left: 8,
+      width: Math.min(300, window.innerWidth - 16),
       zIndex: 40,
     };
-  };
-  // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）
-  const enginePopupStyle = (): CSSProperties => {
-    const a = anchorPoint(engineBtnRef.current);
-    const width = Math.min(300, window.innerWidth - 16);
-    if (!a) {
-      return {
-        position: 'fixed',
-        bottom: 60,
-        left: 8,
-        width,
-        zIndex: 40,
-      };
-    }
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - a.top + 4,
-      left: Math.max(8, Math.min(a.left - 6, window.innerWidth - width - 8)),
-      width,
-      zIndex: 40,
-    };
-  };
   // 标题操作菜单定位：点击标题后在标题正下方弹出，左缘与标题左缘对齐。
   const titleMenuStyle = (): CSSProperties => {
     const a = anchorPoint(titleBtnRef.current);
@@ -1364,6 +1421,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const left = Math.max(8, Math.min(a.left - 6, window.innerWidth - width - 8));
     return { position: 'fixed', top: a.bottom + 6, left, width, zIndex: 40 };
   };
+  // ── 测量式浮层逐帧跟手（真机事故：软键盘收起时浮层留在屏幕中央）──
+  // 键盘避让垫高由 KeyboardInsetSpacer 自己的 state 驱动，会话页**一次都不重渲染**：
+  // 渲染期一次性采样的 bottom 会冻在「键盘弹起时」的位置，输入区却已随垫高下沉。
+  // 这三个浮层改为打开期间逐帧重测（直接写 DOM，不触发整页重渲染）。
+  // ＋ 菜单是纯 CSS 锚定（契约 175），随包含块天然同步，不受此影响。
+  const planPopupRef = useAnchoredPopup(planTipMenu.mounted, planPopupStyle);
+  const goalPopupRef = useAnchoredPopup(goalTipMenu.mounted, goalPopupStyle);
+  const enginePopupRef = useAnchoredPopup(engineMenu.mounted, enginePopupStyle);
   // ── 贴底跟随 + 切会话恢复（同桌面 ChatView 三件套）──
   // stickToBottom：贴底才自动跟随；atBottom state 镜像仅驱动「回到底部」按钮显隐。
   const stickToBottomRef = useRef(true);
@@ -1426,6 +1491,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [jumping, setJumping] = useState(false);
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
+  /** 当前会话引擎的图片张数额度（omp=5，其余=10；单一真源 @shared/mobileImagePolicy）。 */
+  const imageLimit = imageLimitForEngine(session?.engine);
   // dsh 会话头部的模式徽标文案：模式是会话身份（引擎跑过首回合即锁死、无事后切换入口），
   // 手机端没有 hover 可用 → 模式名必须外显。名字走 `@shared/dshPresets`：内置四档在
   // roster 里没有 name，由本程序按 id 查字典（清单缺席也能显示「极简模式」）；用户自建
@@ -3809,6 +3876,24 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       (session.status === 'starting' ||
         (!!dispatching[sessionId] && session.status !== 'running' && session.status !== 'awaiting')));
 
+  // 顶栏胶囊的语义标签（屏幕阅读器/长按提示）：视觉位可能被时长数字占用，
+  // 无障碍名恒为当前阶段词。
+  const busyLabel = sending
+    ? isZh
+      ? '派发中'
+      : 'Sending'
+    : enqueuing
+      ? isZh
+        ? '排队中'
+        : 'Queued'
+      : engineStarting
+        ? isZh
+          ? '启动中'
+          : 'Starting'
+        : isZh
+          ? '执行中'
+          : 'Running';
+
   // ── worktree 合流（桌面 WorktreeMergeBar/Panel 的移动端同构）──
   // 输入框上方 rails 行条（有待合流提交/冲突解决中时浮现，点按开合流抽屉）+
   // 顶栏 worktree 徽标入口。precheck 只读探测：挂载 + 回合收尾（invalidate 计数
@@ -4207,6 +4292,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     fileAtts?: string[],
   ): Promise<{ ok: boolean; code?: number; nonce?: string }> => {
     if (!session) return { ok: false };
+    // 发送前统一判据（张数/编码完成/体积）：不可发送时绝不清空草稿、不创建乐观气泡。
+    const draftIssue = imageDraftIssue(imgs ?? [], session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (draftIssue) {
+      if (!silentError) {
+        if (draftIssue === 'processing') showToast('图片处理中，请稍候');
+        else if (draftIssue === 'count') showToast(isZh ? `最多 ${imageLimitForEngine(session.engine)} 张` : `Max ${imageLimitForEngine(session.engine)}`);
+        else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+      }
+      return { ok: false, code: -32602 };
+    }
     // 每次新的发送都生成新 nonce；nonceOverride 仅用于「不确定是否送达」的
     // 超时重试复用原 nonce。旧实现按 text|图数 复用 nonce，会让连续发送的
     // 同文本消息命中服务端 120s 去重，第二条被静默吞掉。
@@ -4266,6 +4361,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 发送类文本已无产品级字数上限（2026-09-28）；撞到传输层护栏（8M 字符）
         // 属异常，必须如实报出原因而不是笼统的「发送失败」。
         else if (code === -32602 && err instanceof RpcError && err.message.includes('text too long')) showToast(isZh ? '内容过长，超出单条消息上限' : 'Message too long');
+        else if (code === -32602 && err instanceof RpcError && err.message.includes('frame_too_large')) showToast(isZh ? '内容过大，请分两条发送' : 'Message too large — split it up');
         else if (code !== 4009) showToast('发送失败，请重试'); // 4009 由调用方转排队
       }
       return { ok: false, code, nonce };
@@ -4308,6 +4404,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const sendGoal = async (text: string): Promise<void> => {
     const imgs = images;
     const files = fileChips;
+    // 与 send() 同判据：目标提交同样不得在超配额/未编码完成时清空草稿。
+    const goalIssue = imageDraftIssue(imgs, session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (goalIssue) {
+      if (goalIssue === 'processing') showToast('图片处理中，请稍候');
+      else if (goalIssue === 'count') showToast(isZh ? `最多 ${imageLimitForEngine(session?.engine)} 张` : `Max ${imageLimitForEngine(session?.engine)}`);
+      else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+      return;
+    }
     setImages([]);
     setDraftFiles(sessionId, []);
     setInput('');
@@ -4415,8 +4519,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       text = completeVoiceFinish(explicitText !== undefined ? explicitText : input).trim();
     }
     if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0 && fileChips.length === 0) || !session || sending || enqueuing) return;
-    if (images.some((im) => !im.dataBase64)) {
-      showToast('图片处理中，请稍候');
+    // 发送前统一判据（张数/编码完成/体积）：超限时保留草稿并阻止发送，绝不静默丢图。
+    const draftIssue = imageDraftIssue(images, session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (draftIssue) {
+      if (draftIssue === 'processing') showToast('图片处理中，请稍候');
+      else if (draftIssue === 'count') showToast(isZh ? `最多 ${imageLimitForEngine(session.engine)} 张` : `Max ${imageLimitForEngine(session.engine)}`);
+      else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
       return;
     }
     const asGoal = goalMode;
@@ -4527,6 +4635,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     localDispatchInFlightRef.current = head.id;
     /** goal 队列项补发：走 session.goalSet（引擎原生 Goal），nonce 去重语义同 send。 */
     const resendGoal = async (): Promise<{ ok: boolean; code?: number }> => {
+      // 排队期间可能切换引擎：补发前按**当前**引擎重新判定，超配额则确定性失败
+      // （由调用方按 -32602 回填输入框，绝不静默送给 omp 后被裁旧图）。
+      if (imageDraftIssue(head.imageDatas ?? [], session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX })) {
+        return { ok: false, code: -32602 };
+      }
       try {
         await client.call('session.goalSet', {
           sessionId,
@@ -5149,8 +5262,28 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           )}
         </div>
         {busy && (
-          <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={12} color="var(--accent)" /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
+          <span
+            className="flex shrink-0 items-center gap-1.5 text-[11px]"
+            style={{ color: 'var(--ink-soft)' }}
+            aria-label={busyLabel}
+            title={busyLabel}
+          >
+            <BrandSpinner size={12} color="var(--accent)" />{' '}
+            {sending ? (
+              isZh ? '派发中' : 'Sending'
+            ) : enqueuing ? (
+              isZh ? '排队中' : 'Queued'
+            ) : engineStarting ? (
+              isZh ? '启动中' : 'Starting'
+            ) : (
+              // 执行态：显示本轮时长（替代「执行中」文字；锚点缺失才回落文字）。
+              <TurnElapsedLabel
+                elapsedMs={runtime?.turnElapsedMs}
+                turnId={runtime?.turnClockId}
+                stale={connState !== 'ready'}
+                fallback={isZh ? '执行中' : 'Running'}
+              />
+            )}
           </span>
         )}
 
@@ -5690,7 +5823,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               if (imageItems.length > 0) {
                 e.preventDefault();
                 const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
-                addImageFiles(files, images, setImages, showToast);
+                addImageFiles(files, images, setImages, showToast, { limit: imageLimit });
               }
             }}
             onKeyDown={(e) => {
@@ -5780,7 +5913,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           </span>
                           <span className="min-w-0 flex-1 text-ink">{isZh ? '相册图片' : 'Photos'}</span>
                           <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                            {isZh ? `最多 ${MAX_IMAGES} 张` : `Max ${MAX_IMAGES}`}
+                            {isZh ? `最多 ${imageLimit} 张` : `Max ${imageLimit}`}
                           </span>
                         </button>
 
@@ -5961,11 +6094,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   <Maximize2 size={13.5} />
                 </button>
               )}
-              {/* 核心知情交互：Plan 激活时动态浮出金色图标按钮，提供即时状态感知与点击弹出 Tip 退出能力 */}
+              {/* 核心知情交互：Plan 激活时动态浮出金色图标按钮，提供即时状态感知与点击弹出 Tip 退出能力。
+                  pointerdown 必须 preventDefault：真机按下这一钮会先把输入框失焦 → 软键盘当场收起，
+                  正在写的计划被拦腰打断（同 ModelVisibilitySheet 清空钮的触屏口径）。 */}
               {isPlan && (
                 <button
                   ref={planBtnRef}
                   type="button"
+                  onPointerDown={(e) => e.preventDefault()}
                   onClick={() => {
                     haptics.impact('light');
                     setShowPlanTip((v) => !v);
@@ -5979,11 +6115,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   <ClipboardList size={14.5} />
                 </button>
               )}
-              {/* Goal 模式同款：激活时浮出金色 Target 图标，点击弹 Tip 浮层可退出（与 Plan 互斥不会同现） */}
+              {/* Goal 模式同款：激活时浮出金色 Target 图标，点击弹 Tip 浮层可退出（与 Plan 互斥不会同现）；
+                  pointerdown 防失焦同 Plan（保键盘不收起）。 */}
               {goalMode && (
                 <button
                   ref={goalBtnRef}
                   type="button"
+                  onPointerDown={(e) => e.preventDefault()}
                   onClick={() => {
                     haptics.impact('light');
                     setShowGoalTip((v) => !v);
@@ -6186,7 +6324,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           pointerEvents: 'none',
         }}
         onChange={(e) => {
-          addImageFiles(e.target.files, images, setImages, showToast);
+          addImageFiles(e.target.files, images, setImages, showToast, { limit: imageLimit });
           e.target.value = ''; // 允许连续选择同一张
         }}
       />
@@ -6199,7 +6337,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowPlanTip(false)}
         >
           <div
-            style={{ ...planPopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
+            ref={planPopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
             className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -6248,7 +6387,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowGoalTip(false)}
         >
           <div
-            style={{ ...goalPopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
+            ref={goalPopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
             className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -6590,7 +6730,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }}
         hasImages={images.length > 0}
         hasFiles={fileChips.length > 0}
-        onPasteImages={(files) => addImageFiles(files, images, setImages, showToast)}
+        onPasteImages={(files) => addImageFiles(files, images, setImages, showToast, { limit: imageLimit })}
         sttAvailable={Boolean(settings?.stt?.enabled)}
         sttActive={sttActive}
         sttReady={sttReady}
@@ -6609,7 +6749,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowEnginePicker(false)}
         >
           <div
-            style={{ ...enginePopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
+            ref={enginePopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
             className={`rounded-sheet p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >

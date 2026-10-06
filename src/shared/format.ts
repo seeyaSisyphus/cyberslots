@@ -174,6 +174,16 @@ export function fmtElapsed(ms: number): string {
   return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
 }
 
+/** 「执行中」旁的**本轮**计时（桌面 Heartbeat / 手机端顶栏胶囊同源）：
+ *  整数秒，满分钟走 `1m05s` 表款（补零稳宽，避免秒数跳动时宽度抖动）。
+ *  与 fmtElapsed（活动窗一位小数、防「Thought for 0s」）口径不同，
+ *  独立成函数不改共享行为。 */
+export function fmtTurnElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
+}
+
 /** 已耗时「冒号表款」（赛马状态药丸）：`1:05` / `1:02:03`。 */
 export function fmtElapsedClock(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));

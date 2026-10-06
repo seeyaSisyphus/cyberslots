@@ -1072,6 +1072,9 @@ export class RemoteService {
         if (at) clearTimeout(at);
         this.activityTimers.delete(env.sessionId);
         this.markUpdated(env.sessionId);
+        // 本轮计时收表（SessionManager 在 turn.ended 已 clear）→ 重推 runtime，
+        // 手机端胶囊即刻消失，不留「已收表但界面还在走表」的窗口。
+        if (meta) this.pushRuntime(meta);
         this.scheduleTurnEnded(env.sessionId, ev.turnId);
         break;
       }
@@ -1079,6 +1082,9 @@ export class RemoteService {
         this.markUpdated(env.sessionId);
         break;
       case 'session.status':
+        // 计时开表/收表点（SessionManager 的同一对分支）→ 重推 runtime 让手机端
+        // 立即拿到新的 turnElapsedMs（undefined 也推：undefined 本身就是「收表」）。
+        if (meta) this.pushRuntime(meta);
         this.markUpdated(env.sessionId);
         break;
       case 'error':
@@ -1115,6 +1121,9 @@ export class RemoteService {
       }
       case 'session.dispatching':
         this.push('session.dispatching', { sessionId: env.sessionId, active: ev.active });
+        // 本轮计时（手机端顶栏胶囊）随投递在途开表/收表 —— 与 session.status 同样
+        // 必须重推 runtime，否则手机端要等下一次无关推送才看到时长开始走。
+        if (meta) this.pushRuntime(meta);
         break;
       case 'text.delta':
         // 实时回显：仅可见会话、攒批节流推增量（规格 MVP 曾排除，应用户要求补充）。
@@ -1201,6 +1210,9 @@ export class RemoteService {
     if (cachedEngine !== undefined && cachedEngine !== meta.engine) c = {};
     const snap = this.deps.sessions.remoteRuntimeSnapshot(meta.id);
     const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
+    // 本轮计时快照（**每次现算**，见下方 return 处注释）：一次 build 只取一次，
+    // 保证 ms 与 id 来自同一次采样（分两次取可能跨回合，配对错位）。
+    const turnClock = this.deps.sessions.turnElapsedFor?.(meta.id);
     const models: SessionRuntimeView['models'] = {
       current: rawModels.current,
       available: this.filterHiddenModels(meta, rawModels.available),
@@ -1247,6 +1259,13 @@ export class RemoteService {
       // SessionManager 的进程内记忆 —— 与 bg 同一取舍（判拒可能在手机连上之前
       // 就发生过）。缺省 = 未拒用，手机端据此隐藏 pill。
       shadowRefusal: c.shadowRefusal ?? this.deps.sessions.shadowRefusalFor(meta.id) ?? undefined,
+      // 本轮执行时长（手机端顶栏「执行中」胶囊）：**每次现算**，不喂缓存 ——
+      // 它是时钟差值，缓存下来就是发帧那一刻的化石。可选调用与 tower* 同因
+      // （单测 stub deps 只实现用到的子集）。无活跃回合 = undefined。
+      // id 是**回合身份**：跨端链路乱序可达，消费侧靠它判定「同一回合只前进不
+      // 后退、换回合才允许回表」（2026-10-06 真机报障「连上后时间跳变」的根治）。
+      turnElapsedMs: turnClock?.ms,
+      turnClockId: turnClock?.id,
     };
   }
 

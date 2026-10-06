@@ -9,14 +9,40 @@
  *
  * 「能红」自检：删掉 `ToolStandalone` 首行 `if (isWorkflowTool(msg)) return <WorkflowCard …/>;`
  * 后本用例必须失败（phase/agent 标记都不再出现）。
+ *
+ * 另钉「执行过程轮询停表」（与桌面 ExecTranscriptModalHost 同口径）：run 终态必须独立于
+ * 成员状态停表 —— 成员状态依赖 agent-end 帧，丢帧时成员永久停在 running，只认成员状态
+ * 会让轮询无上界。为此本文件引入 RPC 替身（契约 204 共享件）可控地应答
+ * `session.workflowTranscript` 并计数。
  */
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ToolStandalone } from './TurnParts';
 import { useI18nStore } from '../i18n';
 import type { RemoteMessage } from '../rpc/protocol';
+
+/** 执行过程轮询计数（停表断言的号源）：仅「查看执行过程」打开后的 effect 会递增。
+ *  `unavailable` 置真时应答恒为「拉不到内容」（子路径 B 的引擎侧形态）。 */
+const wfPull = vi.hoisted(() => ({ calls: 0, unavailable: false }));
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
+    call: (method: string): Promise<unknown> => {
+      if (method !== 'session.workflowTranscript') return Promise.resolve({});
+      wfPull.calls += 1;
+      if (wfPull.unavailable) return Promise.resolve({ entries: [], unavailable: true });
+      return Promise.resolve({
+        entries: [
+          { seq: 1, kind: 'text', text: 'WF_BODY_0', ts: 1 },
+          { seq: 2, kind: 'text', text: 'WF_BODY_1', ts: 2 },
+        ],
+        taskPrompt: 'WF_TASK_PROMPT',
+      });
+    },
+  }),
+);
 
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 
@@ -35,7 +61,7 @@ const WF: ToolCallMsg = {
     phases: [
       {
         title: 'Scope-阶段标记',
-        agents: [{ id: 'a1', label: 'agent-标签标记', state: 'running', model: 'MiniMax-M3', tokens: 1200 }],
+        agents: [{ id: 'a1', label: 'agent-标签标记', state: 'running', model: 'MiniMax-M3', tokens: 1200, promptPreview: 'PROMPT_PREVIEW_TEXT', resultPreview: 'RESULT_PREVIEW_TEXT' }],
       },
     ],
     agentsTotal: 1,
@@ -44,25 +70,284 @@ const WF: ToolCallMsg = {
   },
 };
 
-describe('手机端动态工作流卡接线', () => {
-  let host: HTMLDivElement;
-  beforeEach(() => {
-    useI18nStore.setState({ locale: 'zh' });
-    host = document.createElement('div');
-    document.body.appendChild(host);
+// 共享挂载脚手架：host/root 与装卸钩子必须与 describe 同级 —— describe 内声明的
+// 变量只在该块闭包内可见，其他 describe 引用会直接 ReferenceError，用例跑不到断言。
+let host: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+beforeEach(() => {
+  useI18nStore.setState({ locale: 'zh' });
+  host = document.createElement('div');
+  document.body.appendChild(host);
+});
+afterEach(() => {
+  // 显式卸载：走针/轮询定时器与 React 树不得泄漏进后续用例（契约 203）。
+  act(() => {
+    root?.unmount();
   });
-  afterEach(() => {
-    host.remove();
-  });
+  host.remove();
+});
 
+describe('手机端动态工作流卡接线', () => {
   it('toolKind=workflow 渲染 WorkflowCard（phase + agent 可见），不落到通用工具行', async () => {
-    const root = createRoot(host);
+    root = createRoot(host);
     await act(async () => {
       root.render(<ToolStandalone msg={WF} />);
     });
     const text = host.textContent ?? '';
     expect(text).toContain('Scope-阶段标记');
     expect(text).toContain('agent-标签标记');
-    root.unmount();
+
+    // 1. 卡头复合圆片 + 运行态金色引力星轨与公转星芒（契约 29）
+    const orbit = host.querySelector('.engine-orbit-ring');
+    expect(orbit, '移动端运行态卡头必须挂载公转星芒群（契约 29）').toBeTruthy();
+    const sparkles = orbit?.querySelectorAll('.brand-sparkle');
+    expect(sparkles?.length, '星轨内必须包含 3 颗错峰脉冲星芒').toBe(3);
+
+    // 1b. 运行态**不挂**状态文字（用户 2026-10-05 裁定）：星轨 + 卡框金描边 + 底缘扫描线
+    //     已是三重运行态信号，再叠文字是同义表达且挤占窄屏标题。
+    //     判据取「状态词一律不得出现」而非只查「运行中」—— 后者在词条删除后恒真（假绿）。
+    for (const word of ['运行中', '已完成', '失败', '已取消']) {
+      expect(host.textContent, `运行态不得出现任何状态文字「${word}」（星轨即信号）`).not.toContain(word);
+    }
+
+    // 2. 双行自适应排版：次行对齐于文字首列（pl-[22px]，契约 11 / 236）
+    const metaRow = host.querySelector('.pl-\\[22px\\]');
+    expect(metaRow, '次行必须带有 pl-[22px] 缩进对齐首字').toBeTruthy();
+
+    // 2b. 内容区滚动条必须走 .scroll-quiet（契约 9）：触屏无 hover，落全局规则会
+    //     变成 12% 墨色滑块常驻显形（用户实拍「滚动条太粗/太显眼」的根因）。
+    const wfScroller = [...host.querySelectorAll('div')].find((d) =>
+      (d.className ?? '').toString().includes('max-h-[380px]'),
+    );
+    expect(wfScroller, 'Workflow 内容区滚动容器必须存在').toBeTruthy();
+    expect(
+      wfScroller?.className.toString(),
+      'Workflow 内容区滚动容器必须挂载 .scroll-quiet（契约 9）',
+    ).toContain('scroll-quiet');
+
+    // 3. 未展开时：行头有快捷 aria-label="查看执行过程" 幽灵按钮，且外部绝不裸露平铺「查看执行过程」文字横条
+    expect(host.textContent, '折叠态严禁向列表流平铺裸露「查看执行过程」文字横条').not.toContain('查看执行过程');
+    const ghostViewBtn = host.querySelector('div.group button[aria-label="查看执行过程"]');
+    expect(ghostViewBtn, '行尾必须存在 aria-label="查看执行过程" 的幽灵快捷入口').toBeTruthy();
+
+    // 4. 点击展开子代理预览
+    const agentBtn = host.querySelector('div.group button[aria-expanded]');
+    await act(async () => {
+      agentBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // 5. 结构化展开卡片与查看过程按钮（契约 43 / 150）
+    expect(host.textContent).toContain('任务预览');
+    expect(host.textContent).toContain('结果预览');
+
+    // 6. 「查看执行过程」按钮存在且与行按钮**平级**（非嵌套交互元素）
+    const viewBtns = [...host.querySelectorAll('button')].filter((b) =>
+      (b.textContent ?? '').includes('查看执行过程') || b.getAttribute('aria-label') === '查看执行过程',
+    );
+    expect(viewBtns.length, '必须存在「查看执行过程」入口按钮').toBeGreaterThan(0);
+    expect(
+      viewBtns.every((b) => b.closest('button') === b),
+      '查看过程按钮不得嵌套在行 button 内',
+    ).toBe(true);
+    // 6. 卡头与 agent 行**各自**暴露 aria-expanded（屏幕阅读器可感知开合态）。
+    const headerBtn = [...host.querySelectorAll('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('deep-research'),
+    );
+    expect(headerBtn, '卡头按钮必须暴露 aria-expanded').toBeTruthy();
+    const agentRowBtn = [...host.querySelectorAll('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('agent-标签标记'),
+    );
+    expect(agentRowBtn, 'agent 行按钮必须暴露 aria-expanded').toBeTruthy();
+  });
+
+  it('agent 耗时走 fmtDurationShort（>=60s 转 Nm Ns，契约 241），且运行中显示当前工具', async () => {
+    root = createRoot(host);
+    const done: ToolCallMsg = {
+      ...WF,
+      status: 'completed',
+      workflow: {
+        ...WF.workflow!,
+        status: 'completed',
+        phases: [
+          {
+            title: 'P',
+            agents: [
+              {
+                id: 'a1',
+                label: 'A',
+                state: 'done',
+                durationMs: 95_000,
+                lastToolSummary: 'WebSearch 3 次调用',
+              },
+            ],
+          },
+        ],
+        agentsDone: 1,
+      },
+    };
+    await act(async () => {
+      root.render(<ToolStandalone msg={done} />);
+    });
+    const text = host.textContent ?? '';
+    expect(text, '95s 必须呈现为 1m 35s（契约 241）').toContain('1m 35s');
+    expect(text, '不得输出四位裸秒 95.0s').not.toContain('95.0s');
+    expect(text, '已完成成员不得再把旧工具摘要当「此刻在跑」渲染').not.toContain('WebSearch 3 次调用');
+    // 终态无星轨，状态文字是唯一出口 —— 必须保留（防止「运行态去文字」被顺手删光）。
+    expect(host.querySelector('.engine-orbit-ring'), '终态不得挂星轨').toBeNull();
+    expect(text, '终态必须出「已完成」文字（星轨已消失）').toContain('已完成');
+  });
+
+  it('Phase 阶段分类点击可展开与折叠（aria-expanded 对账 + 内容收折）', async () => {
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={WF} />);
+    });
+    // 初始状态：阶段默认展开
+    const phaseBtn = [...host.querySelectorAll('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('Scope-阶段标记'),
+    );
+    expect(phaseBtn, '必须存在阶段分类按钮').toBeTruthy();
+    expect(phaseBtn?.getAttribute('aria-expanded'), '阶段初始应为展开态').toBe('true');
+    expect(host.textContent).toContain('agent-标签标记');
+
+    // 第一次点击：折叠阶段
+    await act(async () => {
+      phaseBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(phaseBtn?.getAttribute('aria-expanded'), '点击后应切换为折叠态').toBe('false');
+
+    // 第二次点击：重新展开阶段
+    await act(async () => {
+      phaseBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(phaseBtn?.getAttribute('aria-expanded'), '再次点击应恢复展开态').toBe('true');
+    expect(host.textContent).toContain('agent-标签标记');
+  });
+});
+
+describe('手机端工作流卡：执行过程轮询停表（run 终态兜底）', () => {
+  // 「能红」自检：把续排判据里的 `runActiveRef.current &&` 摘掉（退回只认成员状态），
+  // 用例一必红（calls 会随推进继续上涨）。
+  afterEach(() => {
+    // 外层 afterEach 不复位定时器：本组用 fake timers，必须就地还原防泄漏进后续用例。
+    vi.useRealTimers();
+    wfPull.unavailable = false;
+  });
+
+  /** 冲掉首轮拉取的微任务链（`await act` 只保证本轮队列，续体可能落在其后）。 */
+  async function flush(): Promise<void> {
+    await act(async () => {
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+    });
+  }
+
+  /** agent 行尾的 ⤢ 幽灵入口（aria-label 与卡头按钮同词条）。 */
+  function ghostViewButton(): HTMLButtonElement {
+    const btn = host.querySelector('div.group button[aria-label="查看执行过程"]');
+    if (!btn) throw new Error('找不到 agent 行尾「查看执行过程」幽灵按钮');
+    return btn as HTMLButtonElement;
+  }
+
+  it('成员卡在 running 但卡（run）已终态 → 首拉后不续排', async () => {
+    vi.useFakeTimers();
+    wfPull.calls = 0;
+    const stuck: ToolCallMsg = {
+      ...WF,
+      status: 'completed',
+      workflow: { ...WF.workflow!, status: 'completed', agentsDone: 0 },
+    };
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={stuck} />);
+    });
+    await act(async () => {
+      ghostViewButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    // 首拉照常发生且数据落地（Sheet portal 到 body）：停表 ≠ 不拉，终态冷开也要能读到
+    // 已落盘的转录。
+    expect(wfPull.calls).toBe(1);
+    expect(document.body.textContent).toContain('WF_BODY_0');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000 * 3);
+    });
+    await flush();
+    expect(wfPull.calls, 'run 已终态必须停表（成员状态卡 running 也不续排）').toBe(1);
+  });
+
+  it('子路径 A：前台 turn 崩溃收口 → 卡 canceled + 成员卡 running → 首拉后不续排', async () => {
+    // 生产可达组合：server 在 turn 在飞时死亡 → turn.ended(aborted) 把卡收敛 canceled，
+    // 但成员状态无 run-end sweep、保持 running（completed+running 在 DSH 生产不可达，
+    // run-end 一到成员必被收口）—— 卡终态判据必须能独立停表。
+    vi.useFakeTimers();
+    wfPull.calls = 0;
+    const stuck: ToolCallMsg = {
+      ...WF,
+      status: 'canceled',
+      workflow: { ...WF.workflow!, status: 'canceled', agentsDone: 0 },
+    };
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={stuck} />);
+    });
+    await act(async () => {
+      ghostViewButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(wfPull.calls).toBe(1);
+    expect(document.body.textContent).toContain('WF_BODY_0');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000 * 3);
+    });
+    await flush();
+    expect(wfPull.calls, '卡 canceled（终态）必须停表').toBe(1);
+  });
+
+  it('子路径 B：卡与成员都卡运行态 + 恒 unavailable（零推进）→ 阶梯退避后停表', async () => {
+    // 生产可达组合：后台 run 期间 server 死亡 → 无 turn.ended（卡恒 in_progress）也无
+    // run-end（成员恒 running），拉取恒 unavailable —— 终态判据永不满足，唯一的有界性
+    // 兜底是零推进停表（阶梯 10s + 30s×8 = 250s，共 10 次零推进后停）。
+    // 「能红」自检：把 pull 里的 stall 退避摘掉（退回恒 3s 续排），本例必红。
+    vi.useFakeTimers();
+    wfPull.calls = 0;
+    wfPull.unavailable = true;
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={WF} />);
+    });
+    await act(async () => {
+      ghostViewButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(wfPull.calls).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250_000);
+    });
+    await flush();
+    expect(wfPull.calls).toBe(10);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600_000);
+    });
+    await flush();
+    expect(wfPull.calls, '连续零推进必须停表，不得无上界续排').toBe(10);
+  });
+
+  it('对照：run 与成员都在跑 → 3s 照常续排（停表判据不得误伤正常轮询）', async () => {
+    vi.useFakeTimers();
+    wfPull.calls = 0;
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={WF} />);
+    });
+    await act(async () => {
+      ghostViewButton().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(wfPull.calls).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    await flush();
+    expect(wfPull.calls, '运行中必须照常续排').toBe(2);
   });
 });

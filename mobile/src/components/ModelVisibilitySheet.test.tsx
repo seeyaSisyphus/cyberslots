@@ -119,11 +119,37 @@ describe('ModelVisibilitySheet', () => {
     expect(onPersist).toHaveBeenCalledWith({ add: ['p/b'] });
   });
 
-  it('组级批量只报本组（不整表），标签随状态切换', async () => {
+  it('★ 组头**同时**呈现「全部隐藏」与「全部显示」两个按钮（不是按状态切换的单按钮）', async () => {
+    // 用户明确否掉过切换式单按钮：「全部显示和全部隐藏是两个按钮吧？怎么少一个？」
+    // 切换式只呈现一个动作，另一个的存在与位置无从得知 —— 用户得先反推当前态才知道
+    // 点下去会发生什么。双按钮是**可发现性**优先，与桌面组头一一对应。
+    await render({ hiddenList: [] });
+    await expandAll();
+    expect(
+      Array.from(document.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === '全部隐藏'),
+      '全可见时「全部隐藏」在',
+    ).toHaveLength(2); // 两个 provider 各一个
+    expect(
+      Array.from(document.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === '全部显示'),
+      '★ 全可见时「全部显示」**也必须在场**（切换式写法下它此刻是缺席的）',
+    ).toHaveLength(2);
+  });
+
+  it('★ 全部已隐藏时两个按钮仍在场（不因状态而隐藏其一）', async () => {
+    await render({ hiddenList: ['p/a', 'p/b', 'q/c'] });
+    await expandAll();
+    expect(
+      Array.from(document.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === '全部隐藏'),
+    ).toHaveLength(2);
+    expect(
+      Array.from(document.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === '全部显示'),
+    ).toHaveLength(2);
+  });
+
+  it('组级批量只报本组（不整表）：点「全部隐藏」发 add', async () => {
     const onPersist = vi.fn();
     await render({ hiddenList: [], onPersist });
     await expandAll();
-    // ProvA 全可见 → 按钮应为「全部隐藏」。
     const hideAll = Array.from(document.querySelectorAll('button')).filter(
       (b) => (b.textContent ?? '').trim() === '全部隐藏',
     );
@@ -136,7 +162,7 @@ describe('ModelVisibilitySheet', () => {
     expect(JSON.stringify(onPersist.mock.calls[0]![0])).not.toContain('q/c');
   });
 
-  it('组全隐藏时按钮切换为「全部显示」并发 remove', async () => {
+  it('组级批量：「全部显示」发 remove（含本就已隐藏的项）', async () => {
     const onPersist = vi.fn();
     await render({ hiddenList: ['p/a', 'p/b'], onPersist });
     await expandAll();
@@ -148,6 +174,23 @@ describe('ModelVisibilitySheet', () => {
       showAll[0]!.click();
     });
     expect(onPersist).toHaveBeenCalledWith({ remove: ['p/a', 'p/b'] });
+  });
+
+  it('组级按钮尺寸收敛为紧凑胶囊（用户反馈「按钮太大」）', async () => {
+    // 双按钮比单按钮宽，故必须收紧尺寸；h-7 = 28px 是本仓触控热区下限（ui.md 296）。
+    // 断言写在类名上：改回 h-9 / text-[12px] / px-3 会让本用例转红。
+    await render({ hiddenList: [] });
+    await expandAll();
+    const bulk = Array.from(document.querySelectorAll('button')).filter((b) =>
+      /^(全部隐藏|全部显示)$/.test((b.textContent ?? '').trim()),
+    );
+    expect(bulk.length).toBeGreaterThan(0);
+    for (const b of bulk) {
+      expect(b.className, '紧凑高度').toContain('h-7');
+      expect(b.className, '紧凑字号').toContain('text-[11.5px]');
+      expect(b.className, '紧凑内边距').toContain('px-2.5');
+      expect(b.className, '不得回退到旧的大尺寸').not.toContain('h-9');
+    }
   });
 
   it('搜索：命中 slug / 展示名 / provider 名；无命中给空态', async () => {

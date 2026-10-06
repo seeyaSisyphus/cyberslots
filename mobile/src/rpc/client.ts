@@ -11,6 +11,7 @@ import type { AuthResult, Envelope, RemoteScreencastFrame } from './protocol';
 import { REMOTE_PROTOCOL_VERSION } from './protocol';
 import { parseScreencastBinary } from './screencastBinary';
 import { BOOT_MARKS } from '@shared/bootTrace';
+import { MOBILE_FRAME_MAX_BYTES, utf8ByteLength } from '@shared/mobileImagePolicy';
 import { mark } from '../log/bootTrace';
 
 export type ClientState = 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
@@ -525,7 +526,18 @@ export class RpcClient {
       }, timeoutMs ?? TIMEOUT_OVERRIDES[method] ?? DEFAULT_TIMEOUT_MS);
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
       try {
-        ws.send(JSON.stringify(payload));
+        const wire = JSON.stringify(payload);
+        // 完整帧安全闸（解压后字节数口径与 relay ⇄ host 的 32MiB 硬闸同源）：
+        // 只分别校验文本与图片额度仍可能拼出越闸整帧（文本最坏 ~24MiB + 图片 7MiB），
+        // 越闸不是干净报错而是 ws 1009 断连，故必须在 send 之前按真实 JSON 字节拒绝。
+        const wireBytes = utf8ByteLength(wire);
+        if (wireBytes > MOBILE_FRAME_MAX_BYTES) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(new RpcError(-32602, 'frame_too_large', { bytes: wireBytes, limit: MOBILE_FRAME_MAX_BYTES }));
+          return;
+        }
+        ws.send(wire);
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);

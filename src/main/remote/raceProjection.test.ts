@@ -184,6 +184,18 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(r.roleViews.preJudge?.activity).toContain('正在对比方案');
   });
 
+  it('repairing：执行者与审计员同为环节相关角色（active 同口径，与桌面 RacePitWall 一致）', () => {
+    // 2026-10-04：修复回环里审计员随后要重审，也属本环节角色。此前只认
+    // builder，会让「修复中调整审计员」在手机端角色行被标成非活跃。
+    const g = makeRace({
+      stage: 'repairing',
+      sessions: { builder: 'sBld', auditor: 'sAud' },
+    });
+    const r = toRemoteRaceGroup(g, sessionsMock({}, []));
+    expect(r.roleViews.builder?.active).toBe(true);
+    expect(r.roleViews.auditor?.active).toBe(true);
+  });
+
   it('buildRaceContextSeed：仅用户原话按条目序列化（助手正文不进，超限按条目截断）', () => {
     const seed = buildRaceContextSeed([
       msg({ kind: 'user', id: 'u1', turnId: 1, text: '任务是什么', createdAt: 1 }),

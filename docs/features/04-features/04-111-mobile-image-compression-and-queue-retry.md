@@ -24,7 +24,7 @@
   - GIF / WebP 等可能包含多帧动画的格式通过 `PASSTHROUGH_MIME` 保持原样读取，避免破坏动图；
 - **两道体积精确闸口**：
   - 第一道（选图）：仅对保留原样的 GIF/WebP 按原始体积估算拦截；压缩类图片不按压缩前体积误拒；
-  - 第二道（产出）：Base64 真实生成后由 `applyB64` 进行最终合计复核（`MAX_IMAGES_BASE64_TOTAL = 5MB`），超限则撤下并友好 Toast 提示。
+  - 第二道（产出）：Base64 真实生成后按整批预算复核，超限时**先静默降档**（2048/q90 → 2048/q75 → 1568/q80），仍超则**保留草稿**并由发送前判据阻止发送（2026-10-05 收口：原实现「撤下该图」会让用户选完的图凭空消失，额度真源改到 `@shared/mobileImagePolicy`，详见 [04-68](04-68-mobile-image-attachments.md)）。
 
 ### ② 发送 RPC 动态超时扩容阶梯（`services/images.ts` / `rpc/client.ts`）
 

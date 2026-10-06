@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, CircleAlert, ListChecks, Maximize2, OctagonX, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, ListChecks, Maximize2, OctagonX, RotateCcw, Square, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -13,8 +13,8 @@ import { RaceHorse } from '../RaceHorse';
 
 import type { EngineId } from '@shared/types';
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
-import { RACER_ROLES, raceOutcome, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
-import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey } from '../../i18n';
+import { RACER_ROLES, raceOutcome, stageAccumulatedMs as stageElapsedMs, tuneableRolesForStage } from '@shared/race';
+import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { repairReviewRound } from '@shared/raceTranscript';
 import { useChatStore } from '../../store/chatStore';
 import { useRoleModelLabel } from './modelCatalogs';
@@ -43,7 +43,7 @@ function seedLineCount(seed: string): number {
 /** 角色副标题 = 「引擎 · 模型 · 思考档」。模型位走 useRoleModelLabel —— claude
  *  别名槽位被第三方网关转接时显示实际模型名，不把 sonnet 这类槽位名当模型名。 */
 function roleSubtitle(
-  t: ReturnType<typeof useT>,
+  t: (key: MsgKey, params?: TParams) => string,
   race: RaceGroup,
   role: RacerRole | 'builder' | 'auditor',
   modelLabel: (engine: EngineId | undefined, modelId: string | undefined) => string,
@@ -279,9 +279,29 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
 
       {race.interrupted && stage !== 'done' && (
         <div className="mx-6 mb-2 flex items-center gap-3 rounded-lg border border-warn bg-bg-input px-3 py-2 text-[12px]">
-          <span className="flex-1 text-warn">
+          <span className="min-w-0 flex-1 text-warn">
             {t('raceInterruptedBanner', { stage: t(raceStageKey(stage, hasRacerC)) })}
           </span>
+          {/* 干净重启打断态（interrupted 且无 error）此前只有「继续赛马」，够不着
+              「调整角色」——错误横幅的 ⚙ 门在 `error` 上，而 RaceManager.loadPersisted
+              对非等人工阶段只置 interrupted、不写 error，于是用户只能沿用原角色重跑
+              （2026-10-05 用户报障：审计阶段被打断后换不了审计员）。审计是本流程唯一
+              「不交卷即整场停摆」的环节，换角色是解卡刚需（契约 74/94/271）。
+              有效门 = `有可调角色 && interrupted && !error`（本块外层已保证 interrupted）
+              —— 单一真源 tuneableRolesForStage（与 RoleTuneDialog 可调集合、编排器
+              updateRole 可处理角色同口径）覆盖全部环节（选手/裁判/执行者/审计），
+              健康运行中（未打断）不显示（此时改引擎/模型会误杀在飞回合）；`!error`
+              同时是去重键（审计停摆 interrupted+error 由错误横幅的 ⚙ 覆盖）。 */}
+          {tuneableRolesForStage(stage, race.eliminated).length > 0 && !error && (
+            <Tip content={t('raceTuneRacersTitle')}>
+              <button
+                onClick={openTune}
+                className="shrink-0 rounded-lg border border-line px-3 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('raceTuneRacers')}
+              </button>
+            </Tip>
+          )}
           <button
             onClick={() => void resumeRace()}
             className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
@@ -577,9 +597,6 @@ export function RepairRoundView({
 }
 
 /** 审计进行中用时：每秒跳动的 mm:ss（超 1h 进位 h:mm:ss）。
- *  数据源 race.stageAt = **AI 运行窗起点**（编排器按角色回合起停维护）：
- *  审计员在跑才有值，停下等你处理时为空 → 本组件随之卸载（停表，不计人工时间）。 */
-/** 审计进行中用时：每秒跳动的 mm:ss（超 1h 进位 h:mm:ss）。
  *  口径与两端 rail **严格同源** = **该阶段累积的 AI 运行时间**（已结算累计 +
  *  在飞窗实时增量）。旧实现只吃 `stageAt`（当前这段运行窗），中断恢复后
  *  `resume` 清 `stageAt` 会让这块表从 0:00 重走，而同屏的 rail 与统计卡都显示
@@ -604,7 +621,7 @@ function AuditElapsed({ race }: { race: RaceGroup }): JSX.Element | null {
   const mm = String(m % 60).padStart(2, '0');
   const ss = String(s % 60).padStart(2, '0');
   const text = h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-  return <span className="ml-auto font-mono text-[10.5px] font-normal tabular-nums text-ink-faint">{text}</span>;
+  return <span className="font-mono text-[10.5px] font-normal tabular-nums text-ink-faint">{text}</span>;
 }
 
 /** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
@@ -715,15 +732,69 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   const modelLabel = useRoleModelLabel();
   const overrideAudit = useRaceStore((s) => s.overrideAudit);
   const [zoomed, setZoomed] = useState(false);
+  // 现场实时泳道的放大弹层（LaneZoom 直播/轨迹双页签）。与报告 ArtifactZoom 分开
+  // 两份状态：两者渲染分支互斥（现场泳道 vs 已出报告），但同一卡片内并存。
+  const [zoomedLane, setZoomedLane] = useState(false);
   const audit = race.audit;
+
+  const auditorSessionId = race.sessions.auditor;
+  const auditorCancelling = useChatStore((s) => (auditorSessionId ? !!s.cancelling[auditorSessionId] : false));
+  const auditorStatus = useChatStore((s) => (auditorSessionId ? s.sessions.find((m) => m.id === auditorSessionId)?.status : undefined));
+  // 最近一次收笔原因（选择器只返回字符串：流式期间每拍同值，不触发重渲染）。
+  const auditorLastStop = useChatStore((s) => {
+    const msgs = auditorSessionId ? s.ui[auditorSessionId]?.messages : undefined;
+    if (!msgs) return undefined;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m?.kind === 'turn_end') return m.stopReason;
+    }
+    return undefined;
+  });
+  const auditorRunning =
+    !review &&
+    // 已打断 = 阶段链已死、无回合在飞（权威态在主进程）；不看它会在会话状态未知/残留
+    // running 时把停摆的审计继续画成「运行中」。resume 会立即清该标记。
+    !race.interrupted &&
+    race.stage === 'auditing' &&
+    !!auditorSessionId &&
+    (auditorStatus === undefined || auditorStatus === 'running' || auditorStatus === 'awaiting' || auditorStatus === 'starting');
+  // 收笔宽限（与 RaceLane / RacePitWall 同策略）：回合正常收笔（status→idle）与阶段事件
+  // （race.audit / 自动重审 / stage 翻转）是两条 IPC 链路，前者先到会闪一帧「已停止」。
+  // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即如实显示已停止。
+  const auditorSettling =
+    !review &&
+    !race.interrupted &&
+    race.stage === 'auditing' &&
+    !!auditorSessionId &&
+    !auditorRunning &&
+    auditorStatus === 'idle' &&
+    auditorLastStop !== 'cancelled';
+  const [auditorGraceBusy, setAuditorGraceBusy] = useState(false);
+  useEffect(() => {
+    if (!auditorSettling) {
+      setAuditorGraceBusy(false);
+      return;
+    }
+    setAuditorGraceBusy(true);
+    const timer = window.setTimeout(() => setAuditorGraceBusy(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [auditorSettling]);
+  const auditorBusy = auditorRunning || auditorGraceBusy;
+  // 非忙碌即「已停止」（含 idle 宽限后 / error / closed）：与 RaceLane 的落点一致，
+  // 状态未知（undefined）由 auditorRunning 兜住，不会误报。
+  const auditorStopped = !review && race.stage === 'auditing' && !!auditorSessionId && !auditorBusy;
+
   // 放大按钮：有结果且（未通过 或 回看全高）时可用；通过的一行卡没东西可放大。
   // `review ||` 是必需的：回看时正文恒走 audit 分支（见下方 `!review &&` 现场门），
   // 故「重审进行中打开回环看旧报告」这一组合下 `race.stage === 'auditing'` 并不代表
   // 「正文是现场等待态」—— 不加这一项会让该窗口内的 ⤢ 无理由消失（正文其实可放大）。
   const zoomable = !!audit && (review || race.stage !== 'auditing') && (!audit.passed || layout === 'full');
+  // 现场实时泳道的 ⤢：审计进行中（含等待会话建立前无会话窗口外的全窗口）可放大
+  // 观看直播/轨迹。与报告 ⤢ 互斥（现场审计中 `zoomable` 恒 false）。
+  const laneZoomable = !review && race.stage === 'auditing' && !!auditorSessionId;
   const shell =
     layout === 'full' || (layout === 'done' && !!audit && !audit.passed)
-      ? 'flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-4'
+      ? 'flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden'
       : layout === 'dock'
         // 停靠卡的高度上限必须按**父容器**比例算，不能用 vh —— 现场布局里本卡上方
         // 还有赛程电路、继续赛马横幅、拦截横幅，父容器比视口矮得多。用 `max-h-[60vh]`
@@ -731,24 +802,85 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
         // 一条标题（2026-09-29 实测：泳道只剩 ~110px，用户报「执行者都被压没了」）。
         // `shrink` 而非 `shrink-0`：容器再矮时让本卡先让位（正文区 overflow-y-auto
         // 自己滚），保证泳道那条 min-h 地板始终成立。
-        ? 'flex min-h-0 max-h-[50%] shrink flex-col rounded-2xl border border-line bg-bg-panel p-4'
-        : 'flex shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4';
+        // 挂载 `overflow-hidden` 杜绝子元素与滚动区撑破卡片圆角和底边。
+        ? 'flex min-h-0 max-h-[50%] shrink flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden'
+        : 'flex shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden';
+  const subtitle = roleSubtitle(t, race, 'auditor', modelLabel);
   return (
     <div className={shell}>
-      <div className="mb-2 flex shrink-0 items-baseline gap-2 text-[13px] font-semibold text-ink">
-        🛡 {t('raceStageAuditing')}
-        <span className="font-mono text-[10.5px] font-normal text-ink-faint">{roleSubtitle(t, race, 'auditor', modelLabel)}</span>
-        {!review && race.stage === 'auditing' && <AuditElapsed race={race} />}
-        {zoomable && (
-          <Tip content={t('raceZoom')}>
-            <button
-              onClick={() => setZoomed(true)}
-              className="ml-auto self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <Maximize2 size={13} />
-            </button>
-          </Tip>
-        )}
+      <div className="mb-2 flex shrink-0 items-center gap-2 text-[13px] font-semibold text-ink">
+        <span className="shrink-0">🛡 {t('raceStageAuditing')}</span>
+        <Tip content={subtitle}>
+          {/* min-w-0 必需：flex 行内不设则 min-width:auto 阻止收缩，长型号名会把
+              右侧状态簇（shrink-0）顶出卡片被 overflow-hidden 裁掉。 */}
+          <span className="min-w-0 truncate font-mono text-[10.5px] font-normal text-ink-faint">{subtitle}</span>
+        </Tip>
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] text-ink-faint">
+          {!review && race.stage === 'auditing' && (
+            <>
+              {auditorBusy ? (
+                <>
+                  <BrandSpinner size={11} color="var(--accent)" />
+                  <span>{t('raceLaneRunning')}</span>
+                  <AuditElapsed race={race} />
+                  {auditorSessionId && (
+                    <Tip content={auditorCancelling ? t('stopping') : t('raceLaneStopTitle')}>
+                      <button
+                        disabled={auditorCancelling}
+                        onClick={() => void useChatStore.getState().cancelSession(auditorSessionId)}
+                        className="ml-0.5 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+                      >
+                        {auditorCancelling ? (
+                          <BrandSpinner size={11} color="var(--accent)" />
+                        ) : (
+                          <Square size={10} fill="currentColor" />
+                        )}
+                      </button>
+                    </Tip>
+                  )}
+                </>
+              ) : auditorStopped ? (
+                <>
+                  <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
+                  <AuditElapsed race={race} />
+                  {/* 重试必须走编排器的「重试当前阶段」：审计员停摆 = 整个阶段链已死
+                      （safe() 已落 interrupted/error，顶部横幅带同一入口）。直接给会话
+                      发「继续」是**假修复** —— 阶段链不会因此复活，审计产物也没人收。 */}
+                  <Tip content={t('raceRetryStage')}>
+                    <button
+                      onClick={() => void useRaceStore.getState().resumeRaceById(race.id)}
+                      className="ml-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      <RotateCcw size={10} /> {t('raceRetry')}
+                    </button>
+                  </Tip>
+                </>
+              ) : (
+                <AuditElapsed race={race} />
+              )}
+            </>
+          )}
+          {zoomable && (
+            <Tip content={t('raceZoom')}>
+              <button
+                onClick={() => setZoomed(true)}
+                className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <Maximize2 size={13} />
+              </button>
+            </Tip>
+          )}
+          {laneZoomable && (
+            <Tip content={t('raceZoom')}>
+              <button
+                onClick={() => setZoomedLane(true)}
+                className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <Maximize2 size={13} />
+              </button>
+            </Tip>
+          )}
+        </div>
       </div>
       {/* 审计**现场**分支必须带 `!review`：回看恒有 audit（两个回看调用点都传了
           `audit`），若让 stage 分支压过 audit 分支，回看期间「重审进行中」的组合
@@ -757,42 +889,20 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
           谎报「已冲线 🏁」。整个重审窗口（分钟级）trigger 报告无处可看。
           回看一律落到下面的 audit 分支。 */}
       {!review && race.stage === 'auditing' ? (
-        // 审计现场必须能看到**实时进展**（2026-09-29 用户报障：「审计中怎么看不到
-        // 实时进展」）—— 此前这里只有一个静态占位（BrandHero + 一行「审计中…」），
-        // 而编排器与投影早就备好了数据：`race.sessions.auditor` 有会话、
-        // `roleViews.auditor.activity` 有「正在输出的一行」。审计是本流程里**唯一
-        // 完全依赖会话上下文、提示词不自包含**的长回合（常跑数分钟），只给一行
-        // 静态文案等于让用户干等。
-        // 复用执行者那条已验证的 RaceLane 实时流管线（自带 hydrate/pinHistory/
-        // 贴底/审批直通卡），不另写一套。
-        //
-        // **会话尚未建立时退回静态等待态**：`setStage('auditing')` 与 auditor
-        // 会话 spawn 之间有真实窗口（中间还夹着 changesDigest 的影子快照扫描，
-        // 可能数秒），此时 sessionId 为 undefined，而 RaceLane 的 busy 判据要求
-        // 有会话（`!!sessionId`）→ 会落进「已停止」分支**谎报已停止**。
-        // 有会话才给泳道，没会话就用原来那句如实的「审计中…」。
         race.sessions.auditor ? (
-          // `min-h-0` 必须给（两档都给）：dock 外壳是 `max-h-[50%] shrink`，矮窗
-          // + 横幅时外壳会被压到很矮，而本 wrapper 若不可压（默认 `min-height:auto`），
-          // 内部链条就压不动 → 泳道内容溢出卡片圆角边框、被祖先 `overflow-hidden`
-          // 裁掉底部（2026-09-29 评审实测：600px 窗高 + 错误横幅，内容下限约 262px）。
-          // 给了之后可一直压到泳道自身的 `min-h-40` 地板。
-          <div className={layout === 'full' ? 'flex min-h-0 flex-1 flex-col' : 'flex min-h-0 flex-col'}>
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <RaceLane
               title={t('raceRoleAuditor')}
               badge={t(raceRoleShortKey('auditor'))}
-              subtitle={roleSubtitle(t, race, 'auditor', modelLabel)}
+              subtitle={subtitle}
               sessionId={race.sessions.auditor}
               tone="neutral"
-              running={!review}
-              // fill 只在**外壳有确定高度**时给（`full` = 回看全高，外壳 flex-1）；
-              // live 走 `dock`（外壳 max-h-[50%] shrink，高度由内容撑），此时
-              // fill 的 `min-h-0 flex-1` 会塌成 0 高 —— 交给 RaceLane 自己的
-              // 非 fill 档（max-h-[60vh] min-h-40 内滚）即可。
-              fill={layout === 'full'}
-              onStop={
-                !review ? () => void useChatStore.getState().cancelSession(race.sessions.auditor!) : undefined
-              }
+              // 与上方 auditorRunning 同闸：已打断（interrupted）时泳道不得再画
+              // 「进行中」走针 —— 否则卡头已如实「已停止」而正文仍在空转。
+              running={!review && !race.interrupted}
+              fill
+              hideHeader
+              borderless
             />
           </div>
         ) : (
@@ -832,6 +942,20 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
           title={t('raceStageAuditing')}
           text={audit.body ?? audit.issues.map((i) => `- ${i}`).join('\n\n')}
           onClose={() => setZoomed(false)}
+        />
+      )}
+      {zoomedLane && auditorSessionId && (
+        <LaneZoom
+          title={t('raceRoleAuditor')}
+          badge={t(raceRoleShortKey('auditor'))}
+          subtitle={subtitle}
+          sessionId={auditorSessionId}
+          tone="neutral"
+          // 恒传 true：RaceLane 的 `done = finished ?? !running`，传 false 会让
+          // 「审计员已停止（idle）」被谎报成「已冲线 🏁」；真实运行/停止由会话
+          // status 判定（与卡内泳道同口径）。
+          running
+          onClose={() => setZoomedLane(false)}
         />
       )}
     </div>

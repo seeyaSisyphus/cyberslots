@@ -6,14 +6,19 @@
 
 import type { LocalImage } from '../store/remoteStore';
 import { haptics } from './haptics';
+import { MOBILE_IMAGE_BASE64_MAX, MOBILE_IMAGE_COUNT_DEFAULT } from '@shared/mobileImagePolicy';
 
-/** 附件上限（与服务端 rpcHandler 同口径）：6 张 / base64 合计 ≤ 5MB。 */
-export const MAX_IMAGES = 6;
-export const MAX_IMAGES_BASE64_TOTAL = 5 * 1024 * 1024;
 /** 选图压缩：jpeg/png/heic 等静态图统一 canvas 重采样为最长边 2048 的 JPEG
- *  （手机原图 2–6MB → 通常 ≤1MB base64）；gif/webp 可能含动画帧，原样保留。 */
+ *  （手机原图 2–6MB → 通常 ≤1MB base64）；gif/webp 可能含动画帧，原样保留。
+ *  总体积超额时先静默降档（2048/q75 → 1568/q80）；仍超额则保留草稿并阻止发送，
+ *  绝不为了塞进预算而撤下用户已选的图。 */
 export const IMAGE_MAX_SIDE = 2048;
 export const IMAGE_JPEG_QUALITY = 0.9;
+/** 静默降档下限：低于此分辨率需要用户确认，本期不自动降（超限改为保留并阻止发送）。 */
+export const IMAGE_SILENT_MAX_SIDE = 1568;
+export const IMAGE_SILENT_QUALITY = 0.8;
+/** 第一档降质（同分辨率，肉眼几乎不可辨）。 */
+export const IMAGE_JPEG_QUALITY_LOW = 0.75;
 /** gif/webp 可能含动画帧（canvas 只留首帧），原样保留；其余一律 canvas 压缩。 */
 export const PASSTHROUGH_MIME = /^image\/(gif|webp)$/;
 
@@ -105,21 +110,47 @@ export function triggerImagePicker(
   }
 }
 
-/** 所有静态图（含白名单 jpeg/png、iPhone 相册 heic、安卓空 MIME）统一经 canvas
- *  重采样为最长边 2048 的 JPEG q0.9 再入列——手机原图 2–6MB 直接内联 base64
- *  会在慢上行下撑爆发送超时；canvas 也解不动的（真非图片/损坏文件）才拒绝。
- *  体积复核在产出后按实际 base64 做（选图时的估算是压缩前的，靠不住）。 */
-const fillSlotBase64 = (slot: LocalImage, f: File, setImages: SetImages, toast: (msg: string) => void): void => {
-  const applyB64 = (b64: string, mime: string, fullDataUrl?: string): void => {
+/**
+ * 体积预算台账：**按批顺序**处理（一次只编码一张），故每张图都能拿到
+ * 「之前所有图实际占用多少字节」，从而真正按整批预算决定降档深度。
+ * 若改成并发编码，各图只知道自己，会集体选高档位 → 整批超预算被拦。
+ */
+interface BatchBudget {
+  used: number;
+  limit: number;
+}
+
+/**
+ * 单张图编码入列（静态图走 canvas 重采样；gif/webp 原样）。
+ *
+ * 体积纪律（2026-10 引擎感知改造）：
+ * - 静默降档阶梯 2048/q90 → 2048/q75 → 1568/q80，**只在整批预算装不下时才降**
+ *   （1568 是用户确认的静默下限，再低会吃掉代码截图的字形）；
+ * - 仍装不下则保留最省体积的候选（草稿不丢），由发送前统一判据阻止发送并提示
+ *   用户移除或分条 —— 旧实现「撤下该图」会让用户选完的图凭空消失；
+ * - 不自动降到 1568 以下，也不为静默档挂角标（静默档视觉无损，挂标=噪音）。
+ */
+const fillSlotBase64 = (
+  slot: LocalImage,
+  f: File,
+  setImages: SetImages,
+  toast: (msg: string) => void,
+  budget: BatchBudget,
+  done: () => void,
+): void => {
+  interface Candidate {
+    b64: string;
+    mime: string;
+    dataUrl?: string;
+  }
+  const commit = (candidates: Candidate[]): void => {
+    // 选第一个「连同已占用字节能装进整批预算」的候选；都装不下就取最省体积的
+    // 最后一个（保留草稿，交给发送前判据拦）。
+    const picked =
+      candidates.find((c) => budget.used + c.b64.length <= budget.limit) ?? candidates[candidates.length - 1]!;
+    budget.used += picked.b64.length;
     setImages((list) => {
-      const others = list.filter((im) => im.previewUrl !== slot.previewUrl);
-      const total = others.reduce((n, im) => n + im.dataBase64.length, 0) + b64.length;
-      if (total > MAX_IMAGES_BASE64_TOTAL) {
-        // 实际产出超服务端硬上限：撤下该图（toast 延迟出 updater，防 StrictMode 双弹）。
-        setTimeout(() => toast('图片总体积过大'), 0);
-        return others;
-      }
-      const finalPreviewUrl = fullDataUrl || (b64 ? `data:${mime};base64,${b64}` : slot.previewUrl);
+      const finalPreviewUrl = picked.dataUrl || (picked.b64 ? `data:${picked.mime};base64,${picked.b64}` : slot.previewUrl);
       // 成功生成自包含 dataUrl 后，安全释放临时 blob: URL，确保存入 store 的草稿在切会话/重挂载后永不失效
       if (finalPreviewUrl !== slot.previewUrl && slot.previewUrl.startsWith('blob:')) {
         try {
@@ -130,42 +161,51 @@ const fillSlotBase64 = (slot: LocalImage, f: File, setImages: SetImages, toast: 
       }
       return list.map((im) =>
         im.previewUrl === slot.previewUrl
-          ? { ...im, mime, dataBase64: b64, previewUrl: finalPreviewUrl }
+          ? { ...im, mime: picked.mime, dataBase64: picked.b64, previewUrl: finalPreviewUrl }
           : im,
       );
     });
+    done();
+  };
+  const fail = (): void => {
+    setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
+    toast('该图片格式不支持');
+    done();
   };
   if (PASSTHROUGH_MIME.test(f.type)) {
     const reader = new FileReader();
     reader.onload = (): void => {
       const dataUrl = String(reader.result ?? '');
-      applyB64(dataUrl.slice(dataUrl.indexOf(',') + 1), f.type, dataUrl);
+      commit([{ b64: dataUrl.slice(dataUrl.indexOf(',') + 1), mime: f.type, dataUrl }]);
     };
-    reader.onerror = (): void => {
-      setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
-      toast('该图片格式不支持');
-    };
+    reader.onerror = fail;
     reader.readAsDataURL(f);
     return;
   }
   const img = new Image();
   img.onload = (): void => {
     try {
-      const scale = Math.min(1, IMAGE_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('no 2d ctx');
-      // PNG 透明区域先压白底，转 JPEG 后不会变黑。
-      ctx.fillStyle = '#fff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', IMAGE_JPEG_QUALITY);
-      applyB64(dataUrl.slice(dataUrl.indexOf(',') + 1), 'image/jpeg', dataUrl);
+      const encode = (maxSide: number, quality: number): Candidate => {
+        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('no 2d ctx');
+        // PNG 透明区域先压白底，转 JPEG 后不会变黑。
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL('image/jpeg', quality);
+        return { b64: dataUrl.slice(dataUrl.indexOf(',') + 1), mime: 'image/jpeg', dataUrl };
+      };
+      const fits = (c: Candidate): boolean => budget.used + c.b64.length <= budget.limit;
+      const ladder: Candidate[] = [encode(IMAGE_MAX_SIDE, IMAGE_JPEG_QUALITY)];
+      if (!fits(ladder[ladder.length - 1]!)) ladder.push(encode(IMAGE_MAX_SIDE, IMAGE_JPEG_QUALITY_LOW));
+      if (!fits(ladder[ladder.length - 1]!)) ladder.push(encode(IMAGE_SILENT_MAX_SIDE, IMAGE_SILENT_QUALITY));
+      commit(ladder);
     } catch {
-      setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
-      toast('该图片格式不支持');
+      fail();
     }
   };
   img.onerror = (): void => {
@@ -176,36 +216,34 @@ const fillSlotBase64 = (slot: LocalImage, f: File, setImages: SetImages, toast: 
       const mime = f.type || 'image/jpeg';
       const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
       if (b64) {
-        applyB64(b64, mime, dataUrl);
+        commit([{ b64, mime, dataUrl }]);
         return;
       }
-      setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
-      toast('该图片格式不支持');
+      fail();
     };
-    reader.onerror = (): void => {
-      setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
-      toast('该图片格式不支持');
-    };
+    reader.onerror = fail;
     reader.readAsDataURL(f);
   };
   img.src = slot.previewUrl;
 };
 
 /** 相册/文件选择器选图入口：张数闸口 → 占位（预览 URL 同步生成保证顺序）→
- *  异步填充 base64（fillSlotBase64）。 */
+ *  按批顺序编码（fillSlotBase64，见其体积纪律）。 */
 export const addImageFiles = (
   files: FileList | File[] | null,
   images: LocalImage[],
   setImages: SetImages,
   toast: (msg: string) => void,
+  options: { limit?: number; byteLimit?: number } = {},
 ): void => {
   if (!files?.length) return;
+  const limit = options.limit ?? MOBILE_IMAGE_COUNT_DEFAULT;
+  const byteLimit = options.byteLimit ?? MOBILE_IMAGE_BASE64_MAX;
   const picked = [...files];
-  const room = MAX_IMAGES - images.length;
-  if (picked.length > room) toast(`最多 ${MAX_IMAGES} 张`);
+  const room = limit - images.length;
+  if (picked.length > room) toast(`最多 ${limit} 张`);
   const accepted = [...images];
-  // 只有原样保留的 gif/webp 按原始字节估算体积闸口；走 canvas 压缩的图
-  // 实际产物通常缩到 1/5 以下，是否超限由压缩产出后的 applyB64 复核兜底。
+  const pending: { slot: LocalImage; file: File }[] = [];
   let passthroughB64 = images.reduce((n, im) => n + (PASSTHROUGH_MIME.test(im.mime) ? im.dataBase64.length : 0), 0);
   let oversized = false;
   for (const f of picked.slice(0, Math.max(0, room))) {
@@ -216,20 +254,32 @@ export const addImageFiles = (
       continue;
     }
     if (PASSTHROUGH_MIME.test(f.type)) {
-      // base64 ≈ 4/3 × 字节；预留余量按 1.4 估算，超限拒绝（服务端硬上限 5MB）。
-      if (passthroughB64 + f.size * 1.4 > MAX_IMAGES_BASE64_TOTAL) {
-        oversized = true;
-        continue;
-      }
-      passthroughB64 += Math.round(f.size * 1.4);
+      // base64 ≈ 4/3 × 字节；预留余量按 1.4 估算。
+      // 超限**不撤图**（旧实现 continue 会让用户选的图凭空消失）：仍入草稿，
+      // 由发送前统一判据阻止发送并提示移除/分条。
+      if (passthroughB64 + f.size * 1.4 > byteLimit) oversized = true;
+      else passthroughB64 += Math.round(f.size * 1.4);
     }
-    // 先占位（预览 URL 同步生成保证顺序），异步填充 base64。
+    // 先占位（预览 URL 同步生成保证顺序），编码按批顺序随后进行。
     const slot: LocalImage = { mime: f.type, dataBase64: '', previewUrl: URL.createObjectURL(f) };
     accepted.push(slot);
-    fillSlotBase64(slot, f, setImages, toast);
+    pending.push({ slot, file: f });
   }
   if (oversized) toast('图片总体积过大');
   setImages(accepted);
+  // 已编码草稿的真实占用 = 整批预算的起点；逐张顺序编码使每张都能看到前序实际占用。
+  const budget: BatchBudget = {
+    used: images.reduce((n, im) => n + im.dataBase64.length, 0),
+    limit: byteLimit,
+  };
+  let index = 0;
+  const next = (): void => {
+    if (index >= pending.length) return;
+    const item = pending[index]!;
+    index += 1;
+    fillSlotBase64(item.slot, item.file, setImages, toast, budget, next);
+  };
+  next();
 };
 
 // ── 历史用户消息图片缓存（内存级）─────────────────────────

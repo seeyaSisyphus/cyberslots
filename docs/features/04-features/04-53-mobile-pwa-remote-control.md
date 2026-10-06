@@ -1270,3 +1270,53 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 ⇒ **`deploy:all` 只部署 PWA 产物与 relay.js，不会重新打包 Electron 应用**；改主进程代码后必须重新打包（`pack:dir`）或改跑 dev 版，否则改动不生效。
 
 **验证**：相关测试 **65 例全绿**（新增 `assetResult` 分类与容量上限两组锚点）；typecheck 零错误。
+
+## 44. 手机端顶栏「执行中」胶囊改显执行时长（2026-10-06，功能设计遗漏补齐，契约 44）
+
+**用户诉求**：「手机端也想把执行中的时长显示出来，但右上角已经很拥挤了。可以不显示『执行中』替换成执行时长？」
+
+**判据（功能设计遗漏）**：桌面 `ChatView` 的 Heartbeat 早就有「执行中 · 12s」的本轮计时（渲染层 `chatStore.ui[sessionId].turnStartedAt`），而手机端顶栏 busy 胶囊从落地起只有 `派发中 / 排队中 / 启动中 / 执行中` 四个**词**、没有任何时长位 —— 端口的「状态词表」补齐了，计时的**数据通路**从未规划。
+
+### 44.1 时钟真源必须在主进程（契约 44 的直接推论）
+
+跨端**严禁裸减对方时钟**（双端不保证 NTP 对齐，`Date.now() - 桌面起点` 会产生负数或越界时长）。故主进程 `SessionManager` 新增回合起点台账 `turnClockStartedAt`（wall clock 毫秒，**进程内瞬态不落盘**：回合是进程内概念，落盘只会留下陈旧起点；也**不复用** `inFlightTurn` 兜底记账台账 —— 后者按 `turnId > 0` 过滤，而「无回合」哨兵与 dispatching 窗口在胶囊上同样要计时），只经 `turnElapsedFor()` 下发**已流逝毫秒**这一个对表基准。
+
+### 44.2 盖章与收表四点（与桌面渲染层 `chatStore.stampTurnStart` 同语义）
+
+- **开表**：`dispatchingBegin`（投递在途即计时，用户发出后立刻能看到秒在走）+ `session.status → running/awaiting`（覆盖 goal 续跑 / background 等**没有 dispatching 标记**的引擎自发回合）。
+- **收表**：`session.status → idle/error/closed` + `turn.ended`（**不可省** —— `stopReason=background` 的挂起收尾刻意不落 idle，只有它能把胶囊停住）+ `dispatchingEnd` 而引擎未回运行态（启动失败窗口不留永久时长）+ 会话删除 / `disposeAll` 清表。
+- **已忙碌不重盖**（硬约束）：steer / 排队续发 / 工具续跑都会重发 `turn.started`，一重盖时长就永远从 0 起。
+
+### 44.3 投影走 `SessionRuntimeView.turnElapsedMs`（每次现算，不喂缓存）
+
+与 `bg` / `shadowRefusal` / `tower` 同族：事件喂值 + 冷启动补拉。但**它是时钟差值，缓存下来就是发帧那一刻的化石**，故 `buildRuntimeView` 现算；`session.status` / `session.dispatching` / `turn.ended` 三个开表收表点都重推 `session.runtime`（`undefined` 也推 —— `undefined` 本身就是「收表」信号），否则手机端要等下一次无关推送才看到时长开始走或停下。取用走可选调用 `deps.sessions.turnElapsedFor?.()`（与 `towerSnapshotFor` 同因：单测 stub deps 只实现用到的子集）。手机端另有两条既有补拉通道天然覆盖：`SessionPage` 挂载 / 重连时 `session.getRuntime`（→ `buildRuntimeView`）与 ready 后无 runtime 的 2.5s 韧性补拉。
+
+### 44.4 手机端渲染（`mobile/src/pages/SessionPage.tsx` 新增 `TurnElapsedLabel`）
+
+- **锚点 = 收帧那一刻**的 `elapsedMs`；显示值 = `elapsedMs + (本地 now − 收帧时刻)`，每秒重渲染。
+- **渲染期重锚**（React 官方「派生 state」模式）：`elapsedMs` 变化 = 新帧 = 重新对表，外推误差不累积。
+- 表款复用桌面同款 `fmtTurnElapsed`（**上移 `@shared/format`** 作双端单一真源，桌面 `ChatView` 改为 import，行为零变化）。
+- **锚点缺失（旧桌面 / 引擎未回状态 / 无活跃回合）回落原「执行中」文字** —— 宁可显示语义、绝不显示可能失真的数字。
+- **阶段文字优先**：派发中/排队中/启动中各有自己的文字，不被时长顶掉；胶囊 `aria-label` / `title` 恒为阶段词（视觉位可能被数字占用，无障碍名不受影响）。
+
+### 44.5 验证
+
+主进程计时台账 `SessionManager.turnClock.test.ts` **9 例**（含「已忙碌不重盖」「background 收尾收表」「投递窗口不留永久时长」「删除清表」）+ 远程投影 `remoteService.turnElapsed.test.ts` **6 例**（含「现算非化石」「三个开表收表点重推」「无该能力不抛错」）+ 手机端渲染 `SessionPage.turnElapsed.test.tsx` **5 例**（含 fake timers 验证每秒外推与新帧重新对表、阶段文字优先）+ `format.test.ts` 表款 12 组，**47 例全绿**；`npm run typecheck`（Node / Web / Mobile 三配置）在本改动面零错误，`hooks-guard` / `check-reuse` / `ui-guard` / `agents-md` / `notes-guard` 全过。
+
+**待用户实测**：手机端连桌面起一个长回合 → 顶栏右侧应显示 `12s`、满分钟 `1m05s` 递增且**不再**出现「执行中」文字；回合结束胶囊消失；旧版桌面（无 `turnElapsedMs`）回落「执行中」。
+
+### 44.6 乱序补投与重连窗口收口（2026-10-06 真机报障「连上后时间跳变」）
+
+用户报障：「手机端连接中和重连失败，右上角都在走时间。连上后时间就跳变。是不是因为网络问题，手机端不适合显示时间？做不到精准同步？」
+
+**先答「能不能准」**：显示值 = 最近一次收到的**已流逝毫秒** + 本地外推（契约 44 禁止裸减对方时钟）。误差只有两项：①锚点**传输延迟**（局域网亚秒级、公网百毫秒级）②本地晶振**频率漂移**（ppm 级，跑一小时也差不到一秒）。**精度是够的**，跳变不是「同步做不到」，是**旧锚点被当成新锚点用**。
+
+**根因（功能设计遗漏：跨端链路按「有序送达」规划，未按「乱序可达」规划）**：断线窗口里排队的 `session.runtime` 帧会在重连后**补投**，而消费侧原先「任何新帧都重新对表」—— 一个**更早**的锚点落到已跑很久的画面上就是**时间倒流**；且重连补拉与在途推送**并发**到达，两者先后无序。
+
+**改法**：
+- **回合身份 `turnClockId`（`src/main/engine/SessionManager.ts`）** —— 盖章时取号（`randomUUID`），与 `turnElapsedMs` **同一次采样**配对下发（`remoteService.buildRuntimeView` 内一次取值，防跨回合错配）。
+- **消费侧单调守卫（`SessionPage.tsx` 的 `TurnElapsedLabel`）** —— 同一 id：只接受**更大**的锚点（迟到旧帧整帧忽略、不重锚，防外推基准被拽回过去）；id 变化 = 换回合，允许回表到小值。
+- **主进程兜底单调台账（`turnClockShownMs`）** —— 同一回合内后取的值永不小于先取（即使某条路径漏了 clear 导致起点被重盖，已上屏的时长也不倒退）；随回合开表重置。
+- **未连接降级观感** —— `connState !== 'ready'` 时时长转 `opacity-60`：数字仍在走，但视觉明示「未与主进程对账，这是本端外推」。
+
+**仍会「跳」的一种情形（正确行为，不修）**：断线期间**回合才开始**（或本地锚点属上一回合、主进程已收表），重连后首次拿到真实锚点 → 从「执行中」或小值跳到真实值。这是**第一次对表**，不是倒流；`turnClockId` 变化正是允许这次回表的通道。

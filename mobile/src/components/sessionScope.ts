@@ -1,5 +1,7 @@
 import { createContext, useContext } from 'react';
 
+import type { RemoteWorkflowAgentTranscript } from '../rpc/protocol';
+
 /** 当前会话 id 的极简通道（工具卡按需拉正文用）。
  *
  *  为什么需要：`TurnParts` 的四个卡组件（ToolLine / ShellCard / EditCard / TaskCard）
@@ -31,4 +33,24 @@ export const MessageBodyFetcherContext = createContext<MessageBodyFetcher | null
 
 export function useMessageBodyFetcher(): MessageBodyFetcher | null {
   return useContext(MessageBodyFetcherContext);
+}
+
+/** Workflow 子代理逐字转录的**取回通道**（默认走 `session.workflowTranscript`）。
+ *
+ *  与 `MessageBodyFetcher` 同一条理由：赛马角色会话带 `raceId`，
+ *  `session.workflowTranscript` 的会话面守卫按 4004 一律拒；泳道内 Workflow 卡的
+ *  「查看执行过程」必须改走 `race.workflowTranscript {raceId, role, messageId, agentId}`
+ *  （信任边界与 `race.messageBody` 一致），否则泳道里永远拉不到且会跟着 3s 轮询
+ *  无限失败空转。
+ *
+ *  缺省 = null（会话面直调）；泳道用 Provider 覆盖成 race 通道。 */
+export type WorkflowTranscriptFetcher = (
+  messageId: string,
+  agentId: string,
+) => Promise<RemoteWorkflowAgentTranscript>;
+
+export const WorkflowTranscriptFetcherContext = createContext<WorkflowTranscriptFetcher | null>(null);
+
+export function useWorkflowTranscriptFetcher(): WorkflowTranscriptFetcher | null {
+  return useContext(WorkflowTranscriptFetcherContext);
 }

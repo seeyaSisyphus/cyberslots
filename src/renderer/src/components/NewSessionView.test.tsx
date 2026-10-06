@@ -70,7 +70,7 @@ describe('NewSessionView Worktree 常驻开关与一步直达', () => {
     localStorage.setItem('cyberslots:new-session-worktree', 'true');
     const { container } = await mount();
 
-    const toggleWrap = container.querySelector('div[class*="rounded-full"][class*="cursor-pointer"]');
+    const toggleWrap = container.querySelector('[data-testid="worktree-toggle-row"]');
     expect(toggleWrap).not.toBeNull();
     expect(toggleWrap!.textContent).toContain('隔离 worktree');
     // 开启态带有 accent 视觉样式

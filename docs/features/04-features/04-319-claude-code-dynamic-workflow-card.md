@@ -67,3 +67,100 @@
 ## 6. 待用户实测
 
 桌面与移动端真机渲染未跑（本项目单测不算验收）。最小复现：对 claude 会话发带 "ultracode" 的 prompt 触发 workflow → 桌面与手机均应显示聚合卡（卡头 + phase 分组 + 子代理行 + 新字段微标），且**终态卡不显示金色扫描线**。
+
+---
+
+# 4.319.1 Agent Team 花名册卡（`ListAgents` 纯文本花名册 → `TeamRosterCard` · 双端同构 · 契约 24 / 225 / 351）
+
+## 1. 背景与诉求
+
+用户问「agent team workflow 在样式上有什么区别？」，随后要求「出一个完整的方案并派 sonnet 子代理审核后实施，再派 sonnet 审核」。侦察结论：**Workflow 有专属聚合卡（`WorkflowCard`，见上文 4.319），Agent Team 没有** —— 它的三件套（`Task` / `SendMessage` / `ListAgents`）在界面上散成若干张 `TaskCard` + 若干条单行 `ToolLine`，无聚合、无态势、无身份。属**功能设计遗漏**（Agent Team 从未规划专属呈现）。
+
+**关键实测（本机 666 个会话落盘扫描）**：`Task` 811 次 / `SendMessage` 286 次 / `ListAgents` 131 次，而 **`TeamCreate` 0 次**（agent teams 是 `CLAUDE_CODE_AGENT_TEAMS` 门控实验特性，真实跑的是 ListAgents + SendMessage + Task）。且 `Task` 卡的 `content.subagent` **不含引擎侧 agent id**（实测字段集 `model/agentType/stats/configured/modelSource/drift`）⇒ **无法做合并式 Team 聚合卡**（会错误归属），故 Agent Team 的界面应是「只读花名册/控制台视图」。
+
+**最刺眼的缺陷**：`ListAgents` 的结果是**纯文本花名册**（非 JSON），而 `@shared/turnFold` 的 `agentMessageView` 走 `parseResultJson`（要求以 `{`/`[` 开头）⇒ 必然解析失败 ⇒ 成员名、角色、状态、年龄**整块丢失**，用户只看到一行「Listed agents」。
+
+## 2. 落地细节
+
+### 2.1 解析器（`src/shared/turnFold.ts`，双端唯一实现 · 契约 24）
+
+新增 `parseAgentRoster(text)` → `AgentRoster`（`sessionName` / `sessionRef` / `subagents` / `peers` / `extras` / `rawLines`）+ `RosterMember`（`kind` / `name` / `ref?` / `mode?` / `state?` / `age?`）。零启发式逐行解析：header 行 → 小节头（`Subagents (N):` / `Peer sessions (N):`，其它 `^[A-Z][\w ]*\(N\):` 归 `extras`）→ 成员行按 `/\s+·\s+/`（U+00B7）切 4 段；任何解析不出的行进 `rawLines`/`extras`（**绝不丢内容**）；文本空或无小节头 → `undefined`（调用方回退 `ToolLine`）。**字段不译不猜**：`state` 是引擎原文状态词，`age` 是原文年龄串（刻意不转数字）。
+
+同时修正 `agentMessageView` 的 ListAgents 分支：计数改走 `parseAgentRoster`（`object` = `agents (N) · peers (M)`）；`agentMessageDetail` 的 ListAgents 分支改为**解析成功才返回原文**（非花名册如 JSON 数组仍 `undefined`，保住既有「不猜格式」语义）。并给 `SendMessage` 补 `Queued` 动词（实测 90 次 `Message queued for delivery…`，与唤醒 `Resumed` 区分）。
+
+### 2.2 双端卡片（`src/renderer/src/components/MessageItem.tsx` / `mobile/src/components/TurnParts.tsx`）
+
+新增 `TeamRosterCard`（+ 桌面 `RosterRow` / `rosterStateColor` / `isTeamRosterTool`；移动端同款 + `Ic 'users'`），分派置于 `isWorkflowTool` 之后、compact/task 之前。复用 `WorkflowCard` 的设计语言：24px 圆片 + 胶囊（`{N} 子代理 · {M} 对等会话`）+ 刚性列（主名 `flex-1 truncate` / ref 列 `w-[150px]` / 状态列 / 年龄列 `w-[58px]` 右对齐 `tabular-nums`，空列 `—` 占位不塌缩）。**刻意差异：不挂星轨**（星轨 `engine-orbit-ring` 是「有代理正在跑」的运行态语义，契约 29/300；花名册是快照）。窄屏 `<360px` 隐藏 ref 列（契约 111）。
+
+**移动端 defer 取回（契约 225）**：手机端正文压进 `detail`，终态 + 超 `REMOTE_BODY_INLINE_MAX` 时整条不下发（只带 `detailDeferred`），`ListAgents` **不在 task 卡的恒内联例外内**。`TeamRosterCard` 接 `useMessageBody` + `hasBody`：正文未到 → 占位「花名册未随帧，点按加载」+ 点按卡头 `ensure()` 取回后渲染，**绝不渲染成空花名册**。
+
+### 2.3 i18n（契约 206）
+
+`teamRoster` / `teamSubagents` / `teamPeers` / `teamSectionSubagents` / `teamSectionPeers` / `teamEmpty` / `teamLoading` / `teamRosterDeferred` / `teamAgeAgo` 九键，五处齐备（桌面 `misc.ts` zh/en + 移动 `types/zh/en`），占位符 `{n}` 双向一致。
+
+## 3. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/turnFold.ts` | `parseAgentRoster` + `RosterMember`/`AgentRoster`；ListAgents 计数/detail 语义修正；`Queued` 动词 |
+| `src/shared/turnFold.test.ts` | 更新既有断言（`Messaged`→`Queued`；ListAgents detail 用例 + 真实花名册正向锚点） |
+| `src/shared/turnFold.agentRoster.test.ts` | 新增（解析器 7 用例） |
+| `src/renderer/src/components/MessageItem.tsx` | `TeamRosterCard` + `isTeamRosterTool` + 分派 |
+| `mobile/src/components/TurnParts.tsx` | 同款 + `useMessageBody` defer 取回 + `Ic 'users'` |
+| `src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{types,zh,en}.ts` | 9 个 team 键 |
+
+## 4. 验证
+
+- 解析器对真实语料离线坐实：**335 条真实 `ListAgents` 帧**跑过，`rawLines 0` / `extras 0` / 误判 0（`/ · /` 切分与真实 `  ·  ` 精确吻合）；`SendMessage` 90 queued / 194 resumed / 2 other 分流正确。
+- 相关测试 **8 文件 / 117 例全绿**（`turnFold*` / 双端 `teamRoster` / 双端 `workflowCard` / `deferredBody` / `i18nParity`）。
+- **契约 203 可失败性自检（均已实测转红后还原）**：① 删桌面/移动分派行 → 花名册字段消失转红；② 删移动 `onHead` 的 `ensure()` 分支 → defer 用例转红（其余 3 例仍绿，判别力精准）。
+- `npm run typecheck`（Node + Web + Mobile + `hooks-guard` / `check-reuse` / `ui-guard`）EXIT=0；`scope:check` 本任务改动面零越界。
+- 两轮 sonnet 对抗审核：方案评审（1 阻断 + 3 主要，全吸收）；实施评审（0 阻断 / 2 主要 —— 移动 defer 锚点曾**假绿**（直接注入 store 而非真实点击，已重写为真点击 + `loadMessageBody` spy）、年龄列曾**硬编码中文「前」**致 `teamAgeAgo` 成死键（已改 i18n），均修复）。
+
+## 5. 待用户实测
+
+双端真机渲染未跑（单测不算验收）。最小复现：跑一个产生 `ListAgents` 的 claude 会话（或 mock `toolName:'ListAgents'` + 真实花名册文本）→ 桌面与手机均应显示 `TeamRosterCard`（卡头「协作网络 · <会话名>」+ 胶囊「N 子代理 · M 对等会话」+ 两段成员列表，列右对齐、状态与年龄可见），不再是单行「Listed agents」；`SendMessage` 排队形态显示 `Queued`。
+
+---
+
+# 4.319.2 Workflow 卡视觉收口五件套（入口收口 · 卡头 ∞ · 阶段可折叠 · 静默滚动 · 运行态去文字）
+
+## 1. 背景与诉求
+
+用户就 Workflow 卡连提三问：「workflow 的『查看执行过程』能不要到处出现吗？像 subagent 一样放到卡片里呢？」「卡头图标换个更贴合『编排』语义的」（从 8 个候选里选 `Infinity`）「阶段分类点了没反应」。逐条定位后发现是**同一类问题的五个切面**：卡片的视觉语言只按「桌面鼠标 + 单一入口」这一前提规划过。
+
+## 2. 判据结论（均为功能设计遗漏，非纯 bug）
+
+1. **入口收口遗漏** —— 同一交互规划了**两条入口**：agent 行下平铺的橙色文字按钮「查看执行过程」+ 展开卡片内的同名按钮。移动端窄屏下前者与标题、模型徽标挤在一行，视觉刺眼。而 `TaskCard` 早已收口为「行尾幽灵 `⤢` 图标 + 展开卡内一个按钮」—— 同族卡片两套口径。
+2. **图标语义** —— 卡头原用 `Braces {}`（表达「代码」而非「编排」）。
+3. **折叠外观无交互** —— 阶段分类行画了 `<ChevronRight>`（**恒指向右**），但它是纯 `<div>`，无 onClick、无 `aria-expanded`。用户点它没反应，且箭头指向与「默认展开」的实际状态自相矛盾。
+4. **滚动条策略只按桌面规划** —— 契约 9 的全局规则给所有滚动容器一个 12%~14% 墨色滑块 + `:hover` 淡显；**触屏没有 hover**，移动端这枚滑块**常驻显形**。Workflow 卡四处内嵌滚动容器（内容区 + 任务预览 + 结果预览 + 转录）全都漏挂 `.scroll-quiet`。
+5. **同义三重表达** —— 运行态卡头已有三重信号（金色引力星轨 + 卡框金描边 + 底缘 `card-sweep` 扫描线，契约 29/300），右侧仍挂「运行中」文字，在窄屏挤占标题。
+
+## 3. 落地细节
+
+- **入口收口（`mobile/src/components/TurnParts.tsx`）** —— 移除 agent 行下平铺的橙色文字按钮；agent 行尾改**幽灵 `⤢` 图标**（`Ic name="maximize"`，默认 `text-ink-faint`、`active:text-accent`），与行按钮**平级非嵌套**（杜绝嵌套交互元素），热区 `alignSelf: stretch` 纵向撑满（≥36px，满足触屏最小热区），点击 `e.stopPropagation()` 后开全屏贴底大抽屉。展开卡片内的按钮保留 —— 那里是「看完全文再决定细看」的自然出口。
+- **卡头图标（双端）** —— `Braces` → `Infinity`（桌面 `MessageItem.tsx` 用 `Infinity as InfinityIcon` 别名，避开全局 `Infinity` 常量遮蔽；移动端 `TurnParts.tsx` 直接 `Infinity`）。星轨/星芒/描边/扫描线全部保持原样。
+- **阶段分类可折叠（双端同构）** —— `<div>` → `<button aria-expanded={isPhaseOpen}>`，`onClick` 翻转 `phaseCollapsed[phase.title]`，箭头 `rotate-90` 随开合旋转；移动端补 `haptics.impact('light')`（契约 176）。**默认展开**（`!phaseCollapsed[title]`，缺席即展开），与「有内容先给看」一致。阶段行同时补「已完成数/总数」计数胶囊。
+- **静默滚动（双端）** —— 四处容器挂 `.scroll-quiet`：卡内容区、任务预览块、结果预览块、转录容器。桌面 6 处、移动端 4 处（移动端无 Tip 包裹层）。**根因口诀**：`.scroll-quiet` 不是「更细的滚动条」，而是**触屏可用的滚动条**——它默认全透明，只在 `:hover` 淡显；触屏无 hover ⇒ 漏挂 = 滑块常驻。
+- **运行态去文字（双端同构）** —— `statusText` 仅在 `!active` 时求值渲染（`{!active && <span>{statusText}</span>}`）；终态无星轨，文字是**唯一**状态出口，必须保留。顺带删除 `workflowRunning` i18n 死键（双端四处）与 `statusText` 的 `active` 死分支。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/renderer/src/components/MessageItem.tsx` | `WorkflowCard`：`InfinityIcon` + `phaseCollapsed` + 4× `.scroll-quiet` + `!active` 门控状态文字 |
+| `mobile/src/components/TurnParts.tsx` | 同款 + 幽灵 `⤢` 入口替换平铺文字按钮 + `haptics` |
+| `src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{types,zh,en}.ts` | 删 `workflowRunning` 死键（四处） |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 新增运行态去文字 / 阶段折叠 / 刚性列对齐 / `.scroll-quiet` 断言 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 同款断言（窄屏口径） |
+
+## 5. 验证
+
+- 双端 workflow 卡测试 **2 文件 / 12 例全绿**。
+- 断言口径刻意用「状态词**一律**不得出现」而非只查「运行中」—— 后者在词条删除后**恒真**（假绿）。同时钉住 `.engine-orbit-ring` 必须存在：文字去掉后信号不可再少。
+- `.scroll-quiet` 用「元素存在 + className 含该 token」钉配方（jsdom 无布局，不做像素测量）。
+
+## 6. 待用户实测
+
+双端真机渲染未跑（单测不算验收）。最小复现：打开一个 claude workflow 会话 → ① 移动端 agent 行右侧应为**淡灰 `⤢` 图标**（非橙色文字），点开为全屏大抽屉；② 卡头为 `∞` 而非 `{}`；③ 点阶段分类行应**展开/折叠**且箭头旋转；④ 移动端内容区滚动条**平时不可见**，仅滚动时淡显；⑤ 运行态右侧**无**「运行中」文字（星轨即信号），终态仍显示「已完成 / 失败 / 已取消」。

@@ -16,7 +16,7 @@
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import MessageItem from './MessageItem';
 import type { UnifiedMessage } from '../../../../src/shared/types';
@@ -70,6 +70,316 @@ describe('桌面端动态工作流卡接线', () => {
     // phase 标题与 agent label 只有 WorkflowCard 会渲染
     expect(text).toContain('Scope-阶段标记');
     expect(text).toContain('agent-标签标记');
+
+    // 运行态**不挂**状态文字（用户 2026-10-05 裁定，双端同构）：星轨 + 卡框金描边 + 底缘
+    // 扫描线已是三重运行态信号，再叠文字是同义表达且挤占标题。
+    // 判据取「状态词一律不得出现」而非只查「运行中」—— 后者在词条删除后恒真（假绿）。
+    for (const word of ['运行中', '已完成', '失败', '已取消']) {
+      expect(text, `运行态不得出现任何状态文字「${word}」（星轨即信号）`).not.toContain(word);
+    }
+    expect(host.querySelector('.engine-orbit-ring'), '运行态必须挂星轨（文字已去，信号不可再少）').toBeTruthy();
+
+    // 对齐契约（契约 11 / 305）：agent 行左侧竖导轨必须走 `ml-[6px] border-l-2 pl-3.5` 配方，
+    // 使 2px 边框中心落在 x=7px —— 与上方 phase 箭头所在的 14px RowIconSlot 中心同轴贯通；
+    // phase 头与 agent 行的首项图标一律走 14px 定宽定高居中插槽（RowIconSlot）。
+    // 判据用「元素存在」而非像素测量（jsdom 无布局），钉住配方不被改回 ad-hoc 写法。
+    const rail = host.querySelector('div.ml-\\[6px\\].border-l-2');
+    expect(rail, 'agent 行竖导轨必须走 ml-[6px] border-l-2 配方（契约 11）').toBeTruthy();
+    const slots = host.querySelectorAll('span.h-3\\.5.w-3\\.5');
+    // phase 箭头 1 个 + agent 状态图标 1 个 = 2 个 RowIconSlot
+    expect(slots.length, 'phase 箭头与 agent 图标均须走 14px RowIconSlot').toBe(2);
+
+    // 内容区滚动条必须走 .scroll-quiet（契约 9）：默认全透明、交互才淡显，
+    // 与同卡预览块/摘要块口径一致；落全局规则会变成常驻 12%~14% 墨色滑块。
+    const wfScroller = [...host.querySelectorAll('div')].find((d) =>
+      (d.className ?? '').toString().includes('max-h-[440px]'),
+    );
+    expect(wfScroller, 'Workflow 内容区滚动容器必须存在').toBeTruthy();
+    expect(
+      wfScroller?.className.toString(),
+      'Workflow 内容区滚动容器必须挂载 .scroll-quiet（契约 9）',
+    ).toContain('scroll-quiet');
+
+    root.unmount();
+    host.remove();
+  });
+
+  it('agent 耗时走 fmtDurationShort（>=60s 转 Nm Ns，契约 241），不出现四位裸秒', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const msg: UnifiedMessage = {
+      id: 'm-wf-dur',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-dur',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'wf',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'wf',
+          status: 'completed',
+          phases: [
+            {
+              title: 'P',
+              agents: [{ id: 'a1', label: 'A', state: 'done', durationMs: 95_000 }],
+            },
+          ],
+          agentsTotal: 1,
+          agentsDone: 1,
+        },
+      },
+    };
+    await act(async () => {
+      root.render(<MessageItem msg={msg} sessionId="s" />);
+    });
+    const text = host.textContent ?? '';
+    expect(text, '95s 必须呈现为 1m 35s（契约 241）').toContain('1m 35s');
+    expect(text, '不得输出四位裸秒 95.0s').not.toContain('95.0s');
+    // 终态无星轨，状态文字是唯一出口 —— 必须保留（防止「运行态去文字」被顺手删光）。
+    expect(host.querySelector('.engine-orbit-ring'), '终态不得挂星轨').toBeNull();
+    expect(text, '终态必须出「已完成」文字（星轨已消失）').toContain('已完成');
+    root.unmount();
+    host.remove();
+  });
+
+  it('运行中时间每秒走针（非帧驱动），终态冻结（契约 273 / 203）', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000_000);
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+
+      const mk = (status: 'in_progress' | 'completed'): UnifiedMessage => ({
+        id: 'm-wf-timer',
+        turnId: 1,
+        kind: 'tool_call',
+        toolCallId: 'tu-wf-timer',
+        toolKind: 'workflow',
+        toolName: 'Workflow',
+        title: 'wf',
+        status,
+        createdAt: 1_000_000, // run 起点（走针基准）
+        content: {
+          workflow: {
+            name: 'wf',
+            status,
+            phases: [
+              {
+                title: 'P',
+                agents: [{ id: 'a1', label: 'A', state: 'running', startedAt: 1_000_000, lastProgressAt: 1_000_000 }],
+              },
+            ],
+            agentsTotal: 1,
+            agentsDone: 0,
+            // 引擎累计值刻意停在 5s —— 若走针失效，读数会永远停在 5s。
+            usage: { totalTokens: 1, toolUses: 1, durationMs: 5000 },
+          },
+        },
+      });
+
+      await act(async () => {
+        root.render(<MessageItem msg={mk('in_progress')} sessionId="s" />);
+      });
+      const readDur = (): string => {
+        const m = (host.textContent ?? '').match(/\d+m \d+s|\d+(?:\.\d+)?s/);
+        return m?.[0] ?? '';
+      };
+      const before = readDur();
+      // 推进 30s 墙钟（触发 30 次 1s tick）
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      const after = readDur();
+      // 走针生效：读数必须随墙钟前进（帧驱动实现下 before === after，用例转红）
+      expect(after, `运行态时间必须走针（before=${before} after=${after}）`).not.toBe(before);
+
+      // 终态必须停表 —— 主判据用**挂起定时器数**（契约 203：靠 DOM 文案断言会退化成恒真
+      // 空断言；React 18 已移除「卸载后 setState」告警，但 interval 泄漏本身可数）。
+      // 运行态挂着 1s 走针，终态 effect 早退 + 上一轮 cleanup 必须把它清掉。
+      const activeTimers = vi.getTimerCount();
+      expect(activeTimers, '运行态必须挂着 1s 走针定时器').toBeGreaterThan(0);
+      await act(async () => {
+        root.render(<MessageItem msg={mk('completed')} sessionId="s" />);
+      });
+      expect(
+        vi.getTimerCount(),
+        '终态必须清理走针定时器（否则会持续空转、假「仍在运行」）',
+      ).toBeLessThan(activeTimers);
+      // 终态用量行**仍渲染**（不受 active 门禁），冻结读数必须非空 —— 这条可证伪：
+      // 若行被隐藏（或读数清空），断言立即转红；随后推进 30s 墙钟确认读数不再变化。
+      const frozen = readDur();
+      expect(frozen, '终态用量行仍须渲染冻结的最终耗时').toMatch(/^\d+m \d+s$|^\d+(?:\.\d+)?s$/);
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(readDur(), '终态不得再出现走针时长').toBe(frozen);
+
+      root.unmount();
+      host.remove();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('卡头升维（24px 星轨星芒圆片）+ 刚性列对齐 + 结构化展开卡片（契约 29 / 43）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const wfMsg: UnifiedMessage = {
+      id: 'm-wf-redesign',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-redesign',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'deep-research',
+      status: 'in_progress',
+      content: {
+        workflow: {
+          name: 'deep-research',
+          status: 'in_progress',
+          phases: [
+            {
+              title: 'Phase-1',
+              agents: [
+                {
+                  id: 'a1',
+                  label: 'agent-1',
+                  state: 'running',
+                  model: 'MiniMax-M3',
+                  tokens: 1500,
+                  durationMs: 4000,
+                  promptPreview: 'PROMPT_PREVIEW_TEXT',
+                  resultPreview: 'RESULT_PREVIEW_TEXT',
+                },
+              ],
+            },
+          ],
+          agentsTotal: 1,
+          agentsDone: 0,
+          usage: { totalTokens: 1500, toolUses: 2, durationMs: 4000 },
+        },
+      },
+      createdAt: Date.now(),
+    };
+
+    await act(async () => {
+      root.render(<MessageItem msg={wfMsg} sessionId="test-session" />);
+    });
+
+    // 1. 卡头复合圆片 + 运行态金色引力星轨与公转星芒（契约 29）
+    const orbit = host.querySelector('.engine-orbit-ring');
+    const sparkles = orbit?.querySelectorAll('.brand-sparkle');
+    expect(sparkles?.length, '星轨内必须包含 3 颗错峰脉冲星芒').toBe(3);
+
+    // 2. 刚性列宽槽位（模型 130px、tokens 64px、耗时 58px）
+    expect(host.querySelector('.w-\\[130px\\]'), '模型位必须定宽 130px 锁定对齐').toBeTruthy();
+    expect(host.querySelector('.w-\\[64px\\]'), 'Tokens 列必须定宽 64px 锁定右对齐').toBeTruthy();
+    expect(host.querySelector('.w-\\[58px\\]'), '耗时列必须定宽 58px 锁定右对齐').toBeTruthy();
+
+    // 3. 点击展开子代理预览（行容器是 button —— a11y：键盘可达，非 div onClick）
+    const agentRow = [...host.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('agent-1'),
+    );
+    expect(agentRow, 'agent 行必须是 button（键盘可达）').toBeTruthy();
+    await act(async () => {
+      agentRow?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // 4. 结构化展开卡片与查看过程按钮（契约 43 / 150）
+    expect(host.textContent).toContain('PROMPT_PREVIEW_TEXT');
+    expect(host.textContent).toContain('RESULT_PREVIEW_TEXT');
+
+    // 5. 交互元素不嵌套：快捷按钮不得位于行 button 内部（HTML 规范 / a11y）
+    const viewBtn = host.querySelector('button[aria-label]');
+    expect(viewBtn, '快捷「查看执行过程」按钮必须带 aria-label').toBeTruthy();
+    expect(
+      viewBtn?.closest('button') === viewBtn,
+      '快捷按钮不得嵌套在另一个 button 内',
+    ).toBe(true);
+    // 不可见时必须同时关掉命中（opacity-0 ≠ 不可点），否则行右缘透明热区会误开大窗
+    expect(viewBtn?.className, '隐藏态快捷按钮必须 pointer-events-none').toContain('pointer-events-none');
+
+    // 6. 卡头与 agent 行按钮**各自**带 aria-expanded（屏幕阅读器可感知开合态）。
+    //    判据按行定位：只断言「存在某个 aria-expanded」会在摘掉其中一处时仍然全绿（假绿）。
+    const headerBtn = [...host.querySelectorAll('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('deep-research'),
+    );
+    expect(headerBtn, '卡头按钮必须暴露 aria-expanded').toBeTruthy();
+    const agentRowBtn = [...host.querySelectorAll('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('agent-1'),
+    );
+    expect(agentRowBtn, 'agent 行按钮必须暴露 aria-expanded').toBeTruthy();
+
+    root.unmount();
+    host.remove();
+  });
+
+  it('Phase 阶段分类点击可展开与折叠（双端同构，aria-expanded 对账）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const wfMsg: UnifiedMessage = {
+      id: 'm-wf-phase-test',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-p',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'deep-research',
+      status: 'in_progress',
+      content: {
+        workflow: {
+          name: 'deep-research',
+          status: 'in_progress',
+          phases: [
+            {
+              title: 'Scope-阶段标记',
+              agents: [
+                {
+                  id: 'a1',
+                  label: 'agent-1',
+                  state: 'running',
+                  model: 'MiniMax-M3',
+                  tokens: 1200,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    } as UnifiedMessage;
+
+    await act(async () => {
+      root.render(<MessageItem msg={wfMsg} sessionId="s1" />);
+    });
+
+    // 阶段分类按钮存在且默认展开
+    const phaseBtn = [...host.querySelectorAll('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('Scope-阶段标记'),
+    );
+    expect(phaseBtn, '必须存在阶段分类按钮').toBeTruthy();
+    expect(phaseBtn?.getAttribute('aria-expanded'), '阶段初始应为展开态').toBe('true');
+    expect(host.textContent).toContain('agent-1');
+
+    // 第一次点击：折叠阶段
+    await act(async () => {
+      phaseBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(phaseBtn?.getAttribute('aria-expanded'), '点击后应切换为折叠态').toBe('false');
+
+    // 第二次点击：重新展开阶段
+    await act(async () => {
+      phaseBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(phaseBtn?.getAttribute('aria-expanded'), '再次点击应恢复展开态').toBe('true');
+    expect(host.textContent).toContain('agent-1');
 
     root.unmount();
     host.remove();

@@ -154,4 +154,55 @@ describe('CompactionCard (桌面端)', () => {
     expect(completedEl.className).not.toContain('max-w-lg');
     expect(completedEl.className).not.toContain('max-w-xl');
   });
+
+  // ── 不可解析标题：绝不冒认成功（2026-10-03 omp 事故）──────────────────────
+  it('★ 事故锚点：失败原文 + status=completed → 如实铺原文，**不得**出现「已压缩上下文」', () => {
+    // 事故落库实证：omp 把 `Compaction failed: Nothing to compact (session too small)`
+    // 当成 completed 卡发出（适配器 catch-all 硬编码）。旧实现在此处渲染出
+    // 折角图标 +「已压缩上下文」并把原文整个丢弃 —— 失败静默伪装成功。
+    act(() => {
+      root.render(
+        <CompactionCard
+          title="Compaction failed: Nothing to compact (session too small)"
+          status="completed"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('Nothing to compact (session too small)');
+    expect(container.textContent).not.toContain('已压缩上下文');
+  });
+
+  it('failed 卡带引擎原文 → 通用标签与「原因行」同时可见（原因不再被丢弃）', () => {
+    act(() => {
+      root.render(
+        <CompactionCard
+          title="Compaction failed: Nothing to compact (session too small)"
+          status="failed"
+        />,
+      );
+    });
+    expect(container.textContent).toContain('上下文压缩失败');
+    expect(container.textContent).toContain('Nothing to compact (session too small)');
+  });
+
+  it('failed 卡标题就是通用标签 → 不重复铺原因行（零双写）', () => {
+    act(() => {
+      root.render(<CompactionCard title="上下文压缩失败" status="failed" />);
+    });
+    expect(container.textContent).toBe('上下文压缩失败');
+  });
+
+  it('空白标题且不可解析 → 不渲染（严禁只有边框没有内容的空壳）', () => {
+    act(() => {
+      root.render(<CompactionCard title="   " status="completed" />);
+    });
+    expect(container.firstElementChild).toBeNull();
+  });
+
+  it('原因为纯标记（中断留下的进行态文案）→ 不铺原因行，也不得复读进行态文案', () => {
+    act(() => {
+      root.render(<CompactionCard title="正在压缩上下文…" status="canceled" />);
+    });
+    expect(container.textContent).toBe('未发生压缩');
+  });
 });

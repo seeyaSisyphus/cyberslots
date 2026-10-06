@@ -1,9 +1,11 @@
 /**
- * RaceTuneSheet — 手机端调整选手/裁判（与桌面 RoleTuneDialog 同语义）：
- *  - 参赛中的选手 A/B/C（已剔除不显示）+ 裁判，逐角色编辑引擎/模型/思考深度草稿；
+ * RaceTuneSheet — 手机端按**当前环节**调整相关角色（与桌面 RoleTuneDialog 同语义）：
+ *  - 可调集合走共享真源 `tuneableRolesForStage`（双规划/交叉反驳→选手；裁判融合
+ *    →选手+裁判；执行→执行者；独立审计→审计；修复回环→执行者+审计），逐角色编辑
+ *    引擎/模型/思考深度草稿；
  *  - 保存时仅对发生变更的角色走 race.updateRole：引擎/模型变更由编排器弃用旧会话
- *    并作废该选手当前阶段产物，阶段链停摆（错误态）时保存即自动重跑；裁判在
- *    出方案/修订中保存即按新配置自动重跑该步；思考档变更下次 prompt 自然生效。
+ *    并作废该选手当前阶段产物，阶段链停摆（错误态）时保存即自动重跑；裁判/执行者/
+ *    审计在对应环节进行中保存即按新配置自动重跑该步；思考档变更下次 prompt 自然生效。
  *  - 编辑类抽屉：遮罩点击不关闭（防误触丢失草稿），仅 ✕ / 系统返回关闭。
  * 无草稿：每次打开都从当前赛马配置重新初始化，关闭即丢弃。
  */
@@ -14,6 +16,7 @@ import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
 import { useLocale, useT } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { engineLabel as getEngineLabel, type EngineId as SharedEngineId } from '@shared/types';
+import { tuneableRolesForStage } from '@shared/race';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
@@ -39,8 +42,6 @@ interface RoleDraft {
   effort: string;
 }
 
-const TUNE_ROLE_ORDER: RemoteRaceRole[] = ['racerA', 'racerB', 'racerC', 'judge'];
-
 export default function RaceTuneSheet({
   race,
   open,
@@ -55,13 +56,11 @@ export default function RaceTuneSheet({
   const updateRaceRole = useRemoteStore((s) => s.updateRaceRole);
   const showToast = useRemoteStore((s) => s.showToast);
 
-  // 可调角色：参赛中的选手（剔除的不接受调整，与编排器一致）+ 裁判。
+  // 可调角色：共享真源按当前环节过滤，再滤掉未配置的角色（未启用的选手 C /
+  // 已剔除选手不显示，与编排器一致）。
   const tuneRoles = useMemo<TuneRole[]>(
-    () =>
-      TUNE_ROLE_ORDER.filter(
-        (r) => !!race.roles[r] && (r === 'judge' || !race.eliminated?.includes(r)),
-      ),
-    [race.roles, race.eliminated],
+    () => tuneableRolesForStage(race.stage, race.eliminated).filter((r) => !!race.roles[r]) as TuneRole[],
+    [race.stage, race.eliminated, race.roles],
   );
 
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
@@ -75,8 +74,9 @@ export default function RaceTuneSheet({
   // 每次打开：从当前赛马配置重新初始化（无草稿），并拉取引擎列表/模型目录。
   useEffect(() => {
     if (!open) return;
+    const roles = tuneableRolesForStage(race.stage, race.eliminated);
     const init: Partial<Record<TuneRole, RoleDraft>> = {};
-    for (const r of TUNE_ROLE_ORDER) {
+    for (const r of roles) {
       const cfg = race.roles[r];
       if (cfg) init[r] = { engine: cfg.engine, modelId: cfg.modelId ?? '', effort: cfg.effort ?? '' };
     }
@@ -97,7 +97,7 @@ export default function RaceTuneSheet({
         .catch(() => undefined),
     ]).finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, race.id]);
+  }, [open, race.id, race.stage]);
 
   // 目录到达后把空模型/思考深度物化为实际值；orig 同步回填，避免「引擎默认」
   // 被误判成用户改动（幻影 dirty）。
@@ -106,7 +106,7 @@ export default function RaceTuneSheet({
     const fill = (prev: Partial<Record<TuneRole, RoleDraft>>): Partial<Record<TuneRole, RoleDraft>> => {
       let changed = false;
       const next = { ...prev };
-      for (const role of TUNE_ROLE_ORDER) {
+      for (const role of Object.keys(next) as TuneRole[]) {
         const cfg = next[role];
         if (!cfg) continue;
         const models = catalog[cfg.engine]?.models ?? [];

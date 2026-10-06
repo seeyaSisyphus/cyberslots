@@ -289,6 +289,30 @@ describe('SettingsPage 模型展示管理', () => {
     expect(updateSettings).toHaveBeenLastCalledWith({ opencodeHiddenModelsDelta: { add: ['prov/x', 'prov/y'] } });
   });
 
+  it('★ 页面级：组头**同时**有「全部隐藏」与「全部显示」两个按钮，且点「全部显示」走 remove', async () => {
+    // 用户反馈「全部显示和全部隐藏是两个按钮吧？怎么少一个？」—— 原先按状态切换的单按钮
+    // 在这一层也必须被钉住：只存在一个按钮时，另一个动作既不可见也不可达。
+    useRemoteStore.setState({ settings: baseSettings({ opencodeHiddenModels: [] }) });
+    await openEngines();
+    await openSheet();
+    expect(sheetButtonsIn('全部隐藏').length, '全可见时两个按钮都要在').toBe(1);
+    expect(sheetButtonsIn('全部显示').length, '★ 「全部显示」此刻也必须在场').toBe(1);
+    await click(sheetButtonsIn('全部显示')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ opencodeHiddenModelsDelta: { remove: ['prov/x', 'prov/y'] } });
+  });
+
+  it('★ 页面级：两个批量按钮尺寸收敛为紧凑胶囊（用户反馈「按钮太大」）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ opencodeHiddenModels: [] }) });
+    await openEngines();
+    await openSheet();
+    const bulk = [...sheetButtonsIn('全部隐藏'), ...sheetButtonsIn('全部显示')];
+    expect(bulk).toHaveLength(2);
+    for (const b of bulk) {
+      expect(b.className, '紧凑高度 h-7').toContain('h-7');
+      expect(b.className, '紧凑字号').toContain('text-[11.5px]');
+    }
+  });
+
   it('搜索命中 slug / 展示名 / provider 名；无命中给空态', async () => {
     await openEngines();
     await openSheet();

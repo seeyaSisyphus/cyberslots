@@ -20,6 +20,7 @@ import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
+import ExecTranscriptModalHost from './ExecTranscriptModalHost';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
 import { IconButton } from './IconButton';
@@ -148,6 +149,9 @@ function MessageList({
         />
       )}
       {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && !visibleActivity && <ActivityIndicator />}
+      {/* 子代理执行过程大窗宿主：挂在**折叠之上**（本层正是折叠的决策者），故卡片被折进
+          `Worked for` 后大窗照旧存活 —— 修「subagent 完成后弹窗被自动关掉」。 */}
+      <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />
     </>
   );
 }

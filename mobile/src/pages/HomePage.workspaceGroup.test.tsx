@@ -83,6 +83,9 @@ describe('HomePage 工作区分组', () => {
     );
   /** 组行（左滑手势载体）：`.select-none` 根节点。 */
   const headerRow = (label: string): HTMLElement | null => headerByLabel(label)?.closest('.select-none') ?? null;
+  /** 组头「×N」目录数微标：**纯展示 span**（非按钮，故 buttonByText 匹配不到）。 */
+  const folderChip = (): HTMLElement | undefined =>
+    [...host.querySelectorAll<HTMLElement>('span')].find((s) => /^×\d+$/u.test((s.textContent ?? '').trim()));
 
   /** 模拟一次横向拖拽（touchstart → touchmove → touchend），与 SessionCard 用例同款。
    *  `release: false` 表示**不松手**（用于采样拖拽中途状态）。 */
@@ -213,22 +216,26 @@ describe('HomePage 工作区分组', () => {
     expect(headerByLabel('alpha')).toBeTruthy();
   });
 
-  it('「×N」微标可点：弹出成员清单（首个标注主目录），项目组无此微标', async () => {
+  it('「×N」微标是纯展示信息、不绑任何点击（防误触），项目组无此微标', async () => {
+    // 用户实测反馈「点击那个 ×4 太容易误触了」——微标紧邻组名、与整行折叠热区重叠，
+    // 故收敛为纯展示：不得带 role=button / tabIndex / onClick，点击落点归整行折叠热区。
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    const chip = buttonByText('×2');
-    expect(chip, '目录数微标应是可点按钮').toBeTruthy();
+    const chip = folderChip();
+    expect(chip, '目录数微标仍应渲染').toBeTruthy();
+    expect(chip!.getAttribute('role'), '不得再是按钮').toBeNull();
+    expect(chip!.getAttribute('tabindex'), '不得可聚焦').toBeNull();
+    // 点它不应弹出任何浮层（目录清单 / 设置窗都不弹）
     await click(chip);
-    const sheetText = host.textContent ?? '';
-    expect(sheetText).toContain('alpha');
-    expect(sheetText).toContain('beta');
-    expect(sheetText).toContain('主目录');
+    const text = host.textContent ?? '';
+    expect(text, '×N 不应弹目录清单').not.toContain('工作区目录');
+    expect(buttonByText('重命名'), '×N 不应弹设置窗').toBeUndefined();
   });
 
-  it('旧桌面形态（实体无 folders，只有会话 workspaceRoots）→ 目录清单仍完整', async () => {
+  it('旧桌面形态（实体无 folders，只有会话 workspaceRoots）→ 设置窗目录清单仍完整', async () => {
     // 实测回归：旧桌面 PublicSettings.workspaces 只有 id/name/folderCount，实体不带
     // folders；只认 folders 会让清单整块空白（用户报障「点开没显示具体包含哪个项目」）。
     useRemoteStore.setState({
@@ -236,7 +243,9 @@ describe('HomePage 工作区分组', () => {
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    await click(buttonByText('×2'));
+    // 设置窗只能经左滑手势进入（×N 已收敛为纯展示微标）
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
     const sheetText = host.textContent ?? '';
     expect(sheetText).toContain('alpha');
     expect(sheetText).toContain('beta');
@@ -253,7 +262,9 @@ describe('HomePage 工作区分组', () => {
       ],
     });
     await render();
-    await click(buttonByText('×2'));
+    // 设置窗现在只能经左滑手势进入（×N 已收敛为纯展示微标）
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
     const text = host.textContent ?? '';
     // 目录清单完整呈现
     expect(text).toContain('alpha');
@@ -336,6 +347,75 @@ describe('HomePage 工作区分组', () => {
     expect(buttonByText('从首页移除')).toBeUndefined();
   });
 
+  it('左滑深滑贯穿松手：直接打开设置框（与会话卡左滑归档同侧同源）', async () => {
+    // 回归：7669bd3a 把贯穿语义整条挪给右滑时，左滑侧既丢了贯穿出口、阻尼基准
+    // 又从露出宽度（104）起算把位移钳在 ~128px —— 左滑永远够不到 140 阈值，
+    // 「深滑直接弹设置窗」这条既有心智整条消失（真机表现为「往左滑不弹设置窗了」）。
+    useRemoteStore.setState({
+      settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
+      sessions: [wsSession('s1', '设计评审对话', 'D:\\repo\\alpha')],
+    });
+    await render();
+    const row = headerRow('agents');
+    // 向左深拉（from 300 to 120, |-dx| = 180 >= WS_COMMIT_DEEP 140）→ 松手直达设置框
+    await swipe(row!, 300, 120);
+    const text = host.textContent ?? '';
+    // 贯穿 = 直接开设置框，不需要再点 ⚙ 圆钮
+    expect(text, '左滑贯穿应直接弹设置框').toContain('工作区目录');
+    expect(text).toContain('alpha');
+    expect(text).toContain('主目录');
+    expect(buttonByText('重命名')).toBeTruthy();
+    // 不得误弹右滑的主操作面板（两侧各管一件事）
+    expect(text).not.toContain('中新建对话');
+  });
+
+  it('左滑深滑蓄势区不被提前阻尼钳住：104 → 140 之间位移必须真的走得动', async () => {
+    // 阻尼基准红线（契约 332）：若从露出宽度 104 就阻尼，位移被钳在 ~128px，
+    // 深滑贯穿（≥140）永远触发不了。这里逐点采样拖拽中途的真实位移钉住这条。
+    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+    await render();
+    const row = headerRow('agents');
+    const samples: number[] = [];
+    // 一次连续左拖 -60 → -120 → -150 → -170（全程不松手），越过 140 阈值
+    await drag(
+      row!,
+      [220, 160, 100, 70, 50],
+      () => {
+        const m = /translateX\((-?[\d.]+)px\)/.exec(trackLayer('agents')!.style.transform);
+        samples.push(m ? Number(m[1]) : 0);
+      },
+      { release: false },
+    );
+    // 起手点位移 0，之后必须单调向左推进且真的越过深滑阈值
+    const reach = Math.min(...samples);
+    expect(reach, `左滑应能越过深滑阈值 140（实测最远 ${reach}，采样 ${samples.join(' → ')}）`).toBeLessThanOrEqual(-140);
+  });
+
+  it('贯穿蓄势态按侧门控：左滑深拉只点亮 ⚙，不误点亮另一侧的 ✦', async () => {
+    // 与 revealedDir 同一套按侧门控原则：单布尔 deepArmed 会让左滑深拉时
+    // 把另一侧不可见的 ✦ 圆钮也点成实心金底。
+    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+    await render();
+    const row = headerRow('agents');
+    const newDisc = (): HTMLElement | null =>
+      row!.querySelector('button[aria-label="新建对话"] .swipe-disc');
+    const setDisc = (): HTMLElement | null =>
+      host.querySelector('button[aria-label="工作区设置"] .swipe-disc');
+
+    // 左滑深拉（越过 140）——⚙ 进入贯穿蓄势态，✦ 必须保持非蓄势
+    await drag(row!, [300, 240, 180, 140, 110], undefined, { release: false });
+    expect(setDisc()!.className, '左滑深拉：⚙ 应进入贯穿蓄势态').toContain('disc-deep-armed');
+    expect(newDisc()!.className, '左滑深拉：✦ 不得被误点亮').not.toContain('disc-deep-armed');
+    await act(async () => {
+      row!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+
+    // 反向对照：右滑深拉只点亮 ✦
+    await drag(row!, [40, 100, 160, 200, 230], undefined, { release: false });
+    expect(newDisc()!.className, '右滑深拉：✦ 应进入贯穿蓄势态').toContain('disc-deep-armed');
+    expect(setDisc()!.className, '右滑深拉：⚙ 不得被误点亮').not.toContain('disc-deep-armed');
+  });
+
   it('设置框内重命名走 workspace.rename 并把新名字打进请求', async () => {
     useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\repo\alpha')] });
     await render();
@@ -372,7 +452,7 @@ describe('HomePage 工作区分组', () => {
     // 也不应有任何移除 RPC 发出
     expect(calls.some((c) => c.method === 'workspace.remove')).toBe(false);
   });
-  it('长按组头不弹任何面板（用户决策：长按不需要弹窗，设置走 ×N 微标 / 左滑）', async () => {
+  it('长按组头不弹任何面板（用户决策：长按不需要弹窗，设置走左滑）', async () => {
     vi.useFakeTimers();
     try {
       useRemoteStore.setState({
@@ -402,16 +482,22 @@ describe('HomePage 工作区分组', () => {
     }
   });
 
-  it('长按组头也不影响「×N」微标入口：设置框仍可经微标打开', async () => {
+  it('「×N」纯展示不可点：目录清单只经左滑手势进入设置窗查看', async () => {
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    // ×N 微标是设置的低频兜底入口，长按下架后它必须仍然可用
-    await click(buttonByText('×2'));
-    expect(host.textContent ?? '').toContain('工作区目录');
-    expect(buttonByText('重命名')).toBeTruthy();
+    // 微标本身不弹任何东西
+    await click(folderChip());
+    expect(host.textContent ?? '', '×N 不应弹目录清单').not.toContain('工作区目录');
+    // 目录清单改由左滑手势进入的设置窗承载
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
+    const text = host.textContent ?? '';
+    expect(text).toContain('工作区目录');
+    expect(text).toContain('alpha');
+    expect(text).toContain('主目录');
   });
 
   it('长按后拖动松手：不弹任何面板，位移干净归零', async () => {

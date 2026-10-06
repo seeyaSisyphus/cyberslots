@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RaceRoleConfig } from './race';
-import { isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode, stageAccumulatedMs } from './race';
+import { isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode, stageAccumulatedMs, tuneableRolesForStage } from './race';
 
 function cfg(engine: RaceRoleConfig['engine'], extra?: Partial<RaceRoleConfig>): RaceRoleConfig {
   return { engine, modelId: 'm', ...extra };
@@ -223,5 +223,48 @@ describe('stageAccumulatedMs（阶段累积 AI 时间）', () => {
     }
     expect(isWorkStage('config')).toBe(false);
     expect(isWorkStage('done')).toBe(false);
+  });
+});
+
+/**
+ * 「调整角色」弹窗可调集合的单一真源（契约 94）—— 2026-10-04 用户报障：
+ * 「独立审计」环节的审计停摆横幅文案承诺「可调整/更换审计角色后重试」，
+ * 但弹窗（双端各自硬编码只列 A/B/C + 裁判）根本没有审计行，承诺无法兑现。
+ * 本真源按当前环节过滤可调角色，双端弹窗与主进程 updateRole 同口径。
+ */
+describe('tuneableRolesForStage（按环节可调角色真源）', () => {
+  it('双规划 / 交叉反驳 → 参赛选手', () => {
+    expect(tuneableRolesForStage('planning')).toEqual(['racerA', 'racerB', 'racerC']);
+    expect(tuneableRolesForStage('rebuttal')).toEqual(['racerA', 'racerB', 'racerC']);
+  });
+
+  it('裁判融合 → 参赛选手 + 裁判（选手用于「重跑规划」前置调整）', () => {
+    expect(tuneableRolesForStage('judging')).toEqual(['racerA', 'racerB', 'racerC', 'judge']);
+  });
+
+  it('执行 → 执行者；独立审计 → 审计', () => {
+    expect(tuneableRolesForStage('building')).toEqual(['builder']);
+    // 报障现场：审计环节必须能调审计员，否则横幅文案是空头支票。
+    expect(tuneableRolesForStage('auditing')).toEqual(['auditor']);
+  });
+
+  it('修复回环 → 执行者 + 审计（修复中可预置审计员，停摆时换审计员解卡）', () => {
+    expect(tuneableRolesForStage('repairing')).toEqual(['builder', 'auditor']);
+  });
+
+  it('已剔除选手不出现在选手环节（与编排器一致）', () => {
+    expect(tuneableRolesForStage('planning', ['racerB'])).toEqual(['racerA', 'racerC']);
+    expect(tuneableRolesForStage('judging', ['racerA', 'racerB'])).toEqual(['racerC', 'judge']);
+  });
+
+  it('config / done 无环节在跑 → 空集（不误导可调）', () => {
+    expect(tuneableRolesForStage('config')).toEqual([]);
+    expect(tuneableRolesForStage('done')).toEqual([]);
+  });
+
+  it('preJudge 永不出现在可调集合（编排器内部临时角色）', () => {
+    for (const st of ['config', 'planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing', 'done'] as const) {
+      expect(tuneableRolesForStage(st)).not.toContain('preJudge');
+    }
   });
 });

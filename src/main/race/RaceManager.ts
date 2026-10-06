@@ -161,7 +161,7 @@ export class RaceManager implements RaceSessionHost {
     this.orchestrator.overrideAudit(raceId);
   }
 
-  /** 重试前调整选手配置（仅 racerA/racerB）。 */
+  /** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
     this.orchestrator.updateRole(raceId, role, cfg);
   }

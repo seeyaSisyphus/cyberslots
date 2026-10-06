@@ -6,11 +6,10 @@
  * `agent-<id>.jsonl` 的行翻成转录 IR，这边把归一化事件翻成同一套 IR；「怎么拿到数据」
  * 留在各自调用方，本模块只负责翻译。
  *
- * ts 恒为 0 —— 归一化事件**不带时间**：会话事件的 `time` 在归一化时（`normalizeWireEvent`）
- * 就已丢弃，事件里没有第二处时间源。ts 在转录 IR 里不只是排序键：它经
+ * ts 取事件的 `time`（`normalizeWireEvent` 已与 seq 同处盖章）：它经
  * `buildTranscriptMessages` 变成 `createdAt`，进而决定折叠行的耗时与思考行的
- * 「for Ns」。这里**不伪造**（编出来的耗时是假事实），代价是这些时长显示不出来 ——
- * 属如实降级，不是静默错误。
+ * 「for Ns」。事件缺 time（旧服务端 / 构造方未带）时回退 0 —— 不伪造，
+ * 编出来的耗时是假事实。
  *
  * `seq` 取**事件的持久 seq**（而非窗口内自增计数）：渲染层的 React key 由它派生
  * （`buildTranscriptMessages` 的 `st-${seq}`），而快照是**滑动尾部窗口** ——
@@ -56,8 +55,9 @@ export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTr
       case 'assistantSettled': {
         // 先思考后正文：实测 reasoning 恒排在 text 之前（10089/10089），顺序写死即可与
         // 渲染层的折叠分组一致（思考归思考段、正文归气泡）。空块不产条目。
-        if (evt.thinking) entries.push({ seq: base, kind: 'think', text: evt.thinking, ts: 0 });
-        if (evt.text) entries.push({ seq: base + 1, kind: 'text', text: evt.text, ts: 0 });
+        // ts 与条目内容同源同事件：两槽共用该事件的 time（缺 time 回退 0，见模块头注释）。
+        if (evt.thinking) entries.push({ seq: base, kind: 'think', text: evt.thinking, ts: evt.time ?? 0 });
+        if (evt.text) entries.push({ seq: base + 1, kind: 'text', text: evt.text, ts: evt.time ?? 0 });
         break;
       }
       case 'toolCall':
@@ -70,7 +70,7 @@ export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTr
           input: evt.argumentsText,
           toolCallId: evt.callId,
           toolKind: mapDshToolKind(evt.name),
-          ts: 0,
+          ts: evt.time ?? 0,
         });
         break;
       case 'toolResult':
@@ -89,7 +89,7 @@ export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTr
           output: evt.text,
           toolCallId: evt.callId,
           ok: !evt.isError,
-          ts: 0,
+          ts: evt.time ?? 0,
         });
         break;
       default:

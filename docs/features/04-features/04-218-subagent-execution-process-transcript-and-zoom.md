@@ -593,4 +593,120 @@ function MarkdownBody({ text }: { text: string }): JSX.Element {
 - **`ts` 恒为 0**：归一化事件不带时间（会话事件的 `time` 在 `normalizeWireEvent` 就已丢弃），而 `ts` 在转录 IR 里不只是排序键 —— 它经 `buildTranscriptMessages` 变成 `createdAt`，进而决定折叠行耗时与思考行「for Ns」。**不伪造**（编出来的耗时是假事实），代价是这些时长显示不出来，属如实降级；要修需在协议层保留事件时间。
 - **轮询成本**：模态每 3s 重拉一次全量快照（实测中位约 1.9MB）。更优设计是常驻订阅或游标增量，属架构改进，本次未做。
 
+## 16. omp 子代理存活信号 · 转写文件采集 · 后台账目按真实写入顺延（2026-10-06，功能设计遗漏补齐，契约 354）
+
+### 16.1 用户诉求与根因（功能设计遗漏：omp 派发后整段静默，卡面无从证明它还在跑）
+
+用户报障「omp 对话里 subagent 都卡死没响应？」。实测结论是**子代理没卡死**：事故样本
+`AuditCardReview` 从 22:01 起跑，到核查时已跑 38 轮、单轮 max 思考最长 104s，转写文件仍在追加
+（22:20:21 与 22:20:25 各有新的工具调用行）。用户之所以读成「卡死」，是产品侧的形态问题：
+
+- omp 经 ACP **只发一次** `Running background task X...` 回执，之后**整段静默**；卡面进度行因此是一行永不变的文字；
+- 卡头星轨公转与底缘 `card-sweep` 只表达「卡处于运行态」，与子代理实际有没有推进无关 —— 引擎侧真死了它照转不误；
+- 后台账目**从派发时刻**起算 15 分钟硬到点（`BG_LIFETIME_FALLBACK_MS`），事故当天 22:16:28 就被判「已结算」而子代理此后仍在推进 —— 界面的「后台任务运行中」随之错误消失，进一步坐实「它没了」的错觉。
+
+判据：**功能设计遗漏** —— 子代理卡的「在途」语义只规划了「有帧在流」，没规划「无帧时如何证明还活着」；
+omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/KAP 都有子会话事件流）。
+
+### 16.2 信号源：子代理自己的转写文件（唯一实时来源）
+
+`<父会话 artifacts>/<agentId>.jsonl` 是 omp 子代理唯一的实时落盘（与 `./subagentUsage` 采 token 的是同一份文件）。实证写入形态：
+
+- assistant 消息在**模型响应完整结束后**整条落盘（思考 / 正文 / 工具调用同一条）——「等模型」期间文件不动是**正常**的，不是卡死；
+- 每个工具开跑写一行 `custom/tool_execution_start`，结果回来写 `tool_result` 行。
+
+新增 `src/main/engine/omp/subagentTail.ts`（每个子代理一个 `OmpSubagentTail` 实例）：
+
+- **增量读**：按字节 offset 推进，只读新增区间（复用 `./subagentUsage` 的 `readRange`/`statSafe`），
+  半行留待下次（offset 只推进到最后一个换行），坏行丢那一行不连累整份采集，文件被截断即回退到 0；
+- **phase 判据**：有未收结果的工具调用 = `tool`（带最近一个工具名）；否则 = `model`（等模型）；尚无任何写入 = `starting`；
+- **产出**：进度行（最近工具调用的 `名: 意图`，取入参 `i`/`command`/`path`… 兜底为工具名）、过程流增量条目
+  （复用共享件 `../subagentStream` 的 `SubagentStream` —— 契约 150/154 的「按 seq 整体替换 / 不计大小全文 /
+  结构事件先冲刷尾条」全部继承，工具入参输出**不截断**）、`activity` 存活快照、`stats`（工具数 / 累计 token / 已用时）；
+- **只在有新写入时出帧**：静默期不发帧，「已静默多久」由消费端按 `activity.at` 自行计时，不靠主进程心跳刷屏。
+
+### 16.3 存活判据与双端呈现（契约 354）
+
+判据单一真源 `src/shared/subagentLiveness.ts`（双端共用）：
+
+- `subagentLiveness(idleMs)`：`>= SUBAGENT_QUIET_AFTER_MS`（**5 分钟**）= `quiet`，否则 `active`。阈值取 5 分钟的依据是实测单轮 max 思考上限 104s —— 取小了会把「正在长思考」误报成静默；
+- **绝不下「已死」结论**：本应用只知道「多久没写入」，真死由引擎进程退出扫卡（`cancelOpenSubagentCards`）处理；静默态只如实陈述「已静默 N」，中性色、不加警示、**不扩契约 212 的三态微标**；
+- 文案键 `subagentLivenessKey(phase, liveness)`：静默压过阶段；阶段键为 `subagentPhaseStarting` / `subagentPhaseModel` / `subagentPhaseTool`（i18n 四处齐备：桌面 `domains/misc.ts` 与手机 `zh.ts`/`en.ts`/`types.ts`）。
+
+双端微标 `SubagentLivenessChip.tsx`（桌面 `src/renderer/src/components/`、手机 `mobile/src/components/`）
+挂在任务卡在途进度行右侧，显示如 `等待模型 · 12s` / `执行工具 · 3s` / `已静默 6m 2s`；进度行本身改为采集器给出的
+工具意图，卡片分行条件由「有进度行」放宽为「有进度行**或**有存活信号」（否则只有存活信号的首帧会把行整条吞掉）。
+
+**钟差口径（契约 44）**：手机端与桌面非 NTP 对齐，投影层（`src/main/remote/settingsProjection.ts`）把 `at`
+折算成 `idleMs`（主进程时钟下的「已静默毫秒」）后才下发，手机端按**收帧时刻**起算本地流逝（`remoteIdleMs`），
+两端都不裸减对方时钟；`activity` 只在卡**在途**时下发（终态卡的存活判据没有意义）。
+
+### 16.4 后台账目按真实写入顺延（同批修掉「账目先于事实收口」）
+
+`bgJobs` 记录增 `extendable`（= 引擎**未**声明 `timeoutSeconds`）：采集帧带 `grew`（真实新写入）时调
+`extendBgLifetime(activity.at)`，把未声明超时的 `task` 作业顺延到「最后一次写入 + 绝对上限 + 宽限」。
+**引擎声明了工具超时的作业是硬上界，不得被续命**（到点会被引擎杀）。只顺延不缩短；超过上限仍无写入照旧结算。
+
+配套的**复挂纪律**：`ToolCallContent.subagent` 在折叠层是**整对象覆盖**，任何只带 `{ model }` 的徽标帧都会顶掉
+`stats`，故适配器所有发 `subagent` 的出口统一走 `slotSubagent(slot)`；采集器接管后，ACP 回执那句
+`Running background task…` 也不得再把进度行顶回去（`!this.subTails.has(...)` 门控）。槽位收终态 / 引擎死亡扫卡 /
+适配器销毁三条路径分别走 `finishSubTail`（补采尾巴 + 冲刷过程流尾条 + 摘采集器）与 `stopSubTails`（只停表清账、**不广播**）。
+
+### 16.5 验证
+
+1. **新增 4 个测试文件**：`src/shared/subagentLiveness.test.ts`（阈值边界 / 回拨时钟 / 手机端钟差折算 / 文案键优先级）、
+   `src/main/engine/omp/subagentTail.test.ts`（phase 判据 / 无写入不出帧 / 半行不消费 / 追赶合并一帧 / 坏行隔离 /
+   工具配对与全文不截断 / `finish` 补采）、`src/main/engine/omp/OmpAdapter.subagentTail.test.ts`（端到端接线：
+   fanout 子卡带 `activity` 与 `stats` / 徽标帧复挂 stats / 回执不顶进度行 / 终态摘采集器 / **账目顺延且声明超时者不续命** /
+   agentId 含分隔符不采 / dispose 停表不广播）、`mobile/src/components/SubagentLivenessChip.test.tsx`（读数 = `idleMs` + 本地流逝 / 新帧重置 / 过阈值改写）。
+2. **可失败性自检（契约 203）**：逐项把实现改坏 —— `syncPhase` 恒返回 `model`、`poll` 恒出帧、
+   `extendBgLifetime` 调用点短路、徽标帧退回只带 `model`、`remoteIdleMs` 去掉本地流逝 —— 对应用例**逐条转红**，还原即绿。
+3. **真实数据探针**：对事故样本 `AuditCardReview.jsonl`（本机 `~/.omp/agent/sessions/**`）实采，
+   识别出 84 次工具调用 / 222 条过程流条目 / 累计 4,352,947 token / 已用时 40 分钟 / 空闲 0 秒，`phase = model`，
+   与「它仍在推进」的独立观察一致。
+4. **回归面**：`npx vitest run src/main/engine src/main/remote src/shared mobile/src/components src/renderer/src/components/MessageItem`
+   → **394 文件 / 4699 例通过**（2 例既有 skip）；`npm run typecheck`（node + web + mobile 三端含守卫链）全绿。
+5. **待用户实测**：派发一个 omp 后台 `task`（如 `:max` 思考的 reviewer）→ 卡片进度行应显示工具意图、
+   右侧微标每秒走字并在工具切换 / 模型返回后归零；静默超过 5 分钟应改写「已静默 N」；展开卡应能看到过程流与用量统计；
+   手机端同一张卡应显示同样读数。
+
+### 16.6 遗留（如实登记）
+
+- 阈值 5 分钟是**产品取舍**（实测单轮最长 104s 的安全余量），不是引擎事实；引擎侧真死仍以进程退出扫卡为准。
+- 采集按 2s 轮询 + 增量读字节，成本与在跑子代理数线性；未做 inotify 类事件订阅（跨平台收益有限）。
+
+## 17. 执行过程「耗时显示 + 轮询停表」收口（2026-10-06，功能设计遗漏补齐，契约 355）
+
+接续 §15（dsh 读取通路补齐）。本批修两处「只按单引擎规划、漏了 dsh 形态」的功能设计遗漏：**转录耗时恒为 0**、**两端轮询无上界**。
+
+### 17.1 转录耗时恒为 0 —— 时间在归一化就被丢弃（P1）
+
+- **现象与真源**：dsh 成员的执行过程能读出正文，但「Worked for」与思考的「for Ns」**恒为 0**。转录 IR 的 `ts` 不是排序键而是**时长真源**（经 `createdAt` 驱动这两处显示）。`dshTranscript.ts` 原先硬编码 `ts: 0`，模块注释如实写着「事件不带时间」—— 但那不是引擎没给，是本程序**归一化时丢了**。
+- **根因**：`normalizeWireEvent` 只从帧上盖 `seq`，同一帧的 `time` 被丢弃（协议注释已写「携 seq/time」，代码只取了 `seq`）。
+- **改法**：① `normalizeWireEvent` 里 `time` 与 `seq` **同处盖章**，且**只在 `time !== undefined` 时塞键**（缺 `time` 不写键，与「事件不带 time」等价，不伪造）；② `DshNormalizedEvent` 各成员统一加可选 `time?: number`；③ `dshTranscript` 四处 `ts: 0` 全改 `evt.time ?? 0` —— 同一事件产出的 think / text 两条**共用该事件的 `time`**（同源同事件），缺 `time`（旧服务端 / 构造方未带）回退 0，行为与改动前等价。
+
+### 17.2 无上界轮询：终态判据原先只认成员状态（P2 问题 1）
+
+- **现象**：两端「查看执行过程」都按 3s 续排，判据只看**成员**是否还在跑；而成员状态依赖 `agent-end` 帧，**丢帧时成员永久停在 `running`**，轮询就再无上界。
+- **改法（两端同口径）**：桌面 `ExecTranscriptModalHost` 的 `isLive` 改为「**成员自己的状态 ∧ 卡（run）未终态**」；手机 `TurnParts` 同口径。workflow 卡有成员快照时按此判据，快照里找不到（老 run / 引擎未下发该成员）退回卡级状态；task 卡无逐成员快照，仍以卡级状态为准。
+- **停表 ≠ 不拉**：终态冷开仍照常**首拉一次**，把已落盘的转录读出来（用例显式钉住「首拉照常发生且数据落地」）。
+
+### 17.3 零推进阶梯退避（P2 补强：兜底终态判据收不住的那条路）
+
+- **为什么还要一条与状态无关的上界**：终态判据覆盖「run 已终态但成员卡 running」，但收不住**「后台 run 期间 server 崩溃」**—— 没有 `turn.ended` / `run-end` 收口，卡恒 `in_progress` + 成员恒 `running` + 拉取恒 `unavailable`，终态判据**永不满足**，轮询依旧无上界。
+- **指纹与阶梯**：以「**尾条 `seq` 是否前进**」为推进指纹（`unavailable` / `missing` 的空 `entries`（tail=undefined）与「内容从有到无」都**不算**推进），零推进逐级放慢 **3s → 10s → 30s**，连续 **10 次**零推进（约 250s）后**停表**；重开执行过程即重试（与「拉取异常不续排」同款出口）。
+- **双端唯一真源**：阶梯与阈值下沉 `@shared/subagentTranscript`（`TRANSCRIPT_STALL_BACKOFF_MS` / `TRANSCRIPT_STALL_LIMIT` / `transcriptPollDelayMs`），桌面与手机引用同一份，杜绝两端各写一份阶梯漂移。
+
+### 17.4 验证
+
+- 定点 4 文件 **107 例全绿**：`src/main/engine/dsh/dshTranscript.test.ts` + `src/main/engine/dsh/protocol.wire.test.ts` + 桌面 `WorkflowCard.execModal.test.tsx`（含「轮询停表（run 终态兜底收口）」describe 5 例）+ 手机 `TurnParts.workflowCard.test.tsx`（含「执行过程轮询停表（run 终态兜底）」describe 4 例）。
+- **能红自检（契约 203）**：把 pull 里的 stall 退避摘掉（退回恒 3s 续排），「子路径 B」用例必红 —— 停表断言数不上号。
+- dsh 回放快照 3 场景（`assistant-stream-text` / `snapshot-projections` / `tool-result-v4`）期望随 P1 刷新，diff **仅 `time` 字段**（无其它语义变化）。
+- **待用户实测**：打开 dsh workflow 卡成员的 ⤢ 执行过程 → 耗时/思考「for Ns」显示真实值；run 进终态后不再每 3s 拉取。
+
+### 17.5 如实声明（未做）
+
+- **增量传输（交接文档「问题 2」）未做**：其设想在主进程对已取回的全量快照做 `seq` 过滤，但引擎仍每 3s 分页与序列化、主进程仍要解析 MB 级 JSON，只省了出主进程那一段；且把「增量事件」直接喂给无状态 `buildDshTranscript` 会让 `seenCalls` 为空、跨批次的 `tool_result` 被当孤儿丢掉。真要做得先把转录构建器改成有状态、并在主进程常驻一条 follow 流，属另一批。
+- **快照刷新器**：`test/snapshot/dsh.refresh-tmp.test.ts` 是一次性刷新器，用毕即删，不入库（refresh 模式无写盘实现）。
+
 > [← 返回功能索引](../index.md)
