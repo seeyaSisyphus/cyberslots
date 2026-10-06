@@ -72,6 +72,7 @@ import SideChatOverlay from '../components/SideChatOverlay';
 import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useLinger } from '../hooks/useLinger';
@@ -320,6 +321,32 @@ function anchorPoint(el: HTMLElement | null): { top: number; left: number; botto
     left: r.left - fix(dx),
     bottom: r.bottom + fix(dy),
     right: r.right + fix(dx),
+  };
+}
+
+/** 测量式锚定浮层几何（契约 101 / 175 单一真源）：贴锚点**上方**弹出、左缘与锚点对齐
+ *  向右展开，`bottom` 用 `window.innerHeight - a.top` 折算 —— 布局视口随软键盘收缩时
+ *  （Android `interactive-widget=resizes-content`）innerHeight 与锚点一起变小，浮层天然
+ *  仍贴在按钮上方。
+ *
+ *  锚点不可用时返回 `null`（调用方自行决定兜底位或保持原位），**绝不返回空对象冒充成功**。
+ *  这里比 `anchorPoint` 的 `!el` 判据更严一档：元素存在但尚未布局（`display:none` /
+ *  切会话瞬间）时 `getBoundingClientRect()` 给的是 NaN 矩形，`anchorPoint` 的 `fix()`
+ *  只把偏差折成 0、不会让 NaN 变有限 —— 直接算下去会写出 `bottom: NaNpx` 这种无效声明
+ *  （内核静默丢弃 → 卡片掉回遮罩左上角，正是契约 101 点名的「跑顶」）。 */
+function popupAboveAnchor(
+  el: HTMLElement | null,
+  opts: { gap: number; leftOffset: number; maxWidth: number },
+): CSSProperties | null {
+  const a = anchorPoint(el);
+  if (!a || !Number.isFinite(a.top) || !Number.isFinite(a.left)) return null;
+  const width = Math.min(opts.maxWidth, window.innerWidth - 16);
+  return {
+    position: 'fixed',
+    bottom: window.innerHeight - a.top + opts.gap,
+    left: Math.max(8, Math.min(a.left - opts.leftOffset, window.innerWidth - width - 8)),
+    width,
+    zIndex: 40,
   };
 }
 
@@ -1310,53 +1337,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const touchStartTopRef = useRef<number | null>(null);
   const touchEpochRef = useRef(0);
   const touchStartNearBottomRef = useRef(false);
-  // Plan 模式提示浮层定位：锚定 Plan 图标上方、左缘与图标对齐（向右展开）
-  const planPopupStyle = (): CSSProperties => {
-    const a = anchorPoint(planBtnRef.current);
-    if (!a) return {};
-    const width = Math.min(270, window.innerWidth - 16);
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - a.top + 6,
-      left: Math.max(8, Math.min(a.left - 4, window.innerWidth - width - 8)),
-      width,
-      zIndex: 40,
-    };
-  };
+  // Plan 模式提示浮层定位：锚定 Plan 图标上方、左缘与图标对齐（向右展开）。
+  // 锚点缺失（未挂载/未布局）返回空对象 → useAnchoredPopup 保持上一次位置（契约 101 防跑顶）。
+  const planPopupStyle = (): CSSProperties =>
+    popupAboveAnchor(planBtnRef.current, { gap: 6, leftOffset: 4, maxWidth: 270 }) ?? {};
   // Goal 模式提示浮层定位：同 Plan，锚定 Goal 图标上方
-  const goalPopupStyle = (): CSSProperties => {
-    const a = anchorPoint(goalBtnRef.current);
-    if (!a) return {};
-    const width = Math.min(270, window.innerWidth - 16);
-    return {
+  const goalPopupStyle = (): CSSProperties =>
+    popupAboveAnchor(goalBtnRef.current, { gap: 6, leftOffset: 4, maxWidth: 270 }) ?? {};
+  // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）；
+  // 锚点缺失时给静态兜底位（引擎钮常驻，正常路径不会走到）。
+  const enginePopupStyle = (): CSSProperties =>
+    popupAboveAnchor(engineBtnRef.current, { gap: 4, leftOffset: 6, maxWidth: 300 }) ?? {
       position: 'fixed',
-      bottom: window.innerHeight - a.top + 6,
-      left: Math.max(8, Math.min(a.left - 4, window.innerWidth - width - 8)),
-      width,
+      bottom: 60,
+      left: 8,
+      width: Math.min(300, window.innerWidth - 16),
       zIndex: 40,
     };
-  };
-  // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）
-  const enginePopupStyle = (): CSSProperties => {
-    const a = anchorPoint(engineBtnRef.current);
-    const width = Math.min(300, window.innerWidth - 16);
-    if (!a) {
-      return {
-        position: 'fixed',
-        bottom: 60,
-        left: 8,
-        width,
-        zIndex: 40,
-      };
-    }
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - a.top + 4,
-      left: Math.max(8, Math.min(a.left - 6, window.innerWidth - width - 8)),
-      width,
-      zIndex: 40,
-    };
-  };
   // 标题操作菜单定位：点击标题后在标题正下方弹出，左缘与标题左缘对齐。
   const titleMenuStyle = (): CSSProperties => {
     const a = anchorPoint(titleBtnRef.current);
@@ -1365,6 +1362,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const left = Math.max(8, Math.min(a.left - 6, window.innerWidth - width - 8));
     return { position: 'fixed', top: a.bottom + 6, left, width, zIndex: 40 };
   };
+  // ── 测量式浮层逐帧跟手（真机事故：软键盘收起时浮层留在屏幕中央）──
+  // 键盘避让垫高由 KeyboardInsetSpacer 自己的 state 驱动，会话页**一次都不重渲染**：
+  // 渲染期一次性采样的 bottom 会冻在「键盘弹起时」的位置，输入区却已随垫高下沉。
+  // 这三个浮层改为打开期间逐帧重测（直接写 DOM，不触发整页重渲染）。
+  // ＋ 菜单是纯 CSS 锚定（契约 175），随包含块天然同步，不受此影响。
+  const planPopupRef = useAnchoredPopup(planTipMenu.mounted, planPopupStyle);
+  const goalPopupRef = useAnchoredPopup(goalTipMenu.mounted, goalPopupStyle);
+  const enginePopupRef = useAnchoredPopup(engineMenu.mounted, enginePopupStyle);
   // ── 贴底跟随 + 切会话恢复（同桌面 ChatView 三件套）──
   // stickToBottom：贴底才自动跟随；atBottom state 镜像仅驱动「回到底部」按钮显隐。
   const stickToBottomRef = useRef(true);
@@ -5992,11 +5997,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   <Maximize2 size={13.5} />
                 </button>
               )}
-              {/* 核心知情交互：Plan 激活时动态浮出金色图标按钮，提供即时状态感知与点击弹出 Tip 退出能力 */}
+              {/* 核心知情交互：Plan 激活时动态浮出金色图标按钮，提供即时状态感知与点击弹出 Tip 退出能力。
+                  pointerdown 必须 preventDefault：真机按下这一钮会先把输入框失焦 → 软键盘当场收起，
+                  正在写的计划被拦腰打断（同 ModelVisibilitySheet 清空钮的触屏口径）。 */}
               {isPlan && (
                 <button
                   ref={planBtnRef}
                   type="button"
+                  onPointerDown={(e) => e.preventDefault()}
                   onClick={() => {
                     haptics.impact('light');
                     setShowPlanTip((v) => !v);
@@ -6010,11 +6018,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   <ClipboardList size={14.5} />
                 </button>
               )}
-              {/* Goal 模式同款：激活时浮出金色 Target 图标，点击弹 Tip 浮层可退出（与 Plan 互斥不会同现） */}
+              {/* Goal 模式同款：激活时浮出金色 Target 图标，点击弹 Tip 浮层可退出（与 Plan 互斥不会同现）；
+                  pointerdown 防失焦同 Plan（保键盘不收起）。 */}
               {goalMode && (
                 <button
                   ref={goalBtnRef}
                   type="button"
+                  onPointerDown={(e) => e.preventDefault()}
                   onClick={() => {
                     haptics.impact('light');
                     setShowGoalTip((v) => !v);
@@ -6230,7 +6240,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowPlanTip(false)}
         >
           <div
-            style={{ ...planPopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
+            ref={planPopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
             className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -6279,7 +6290,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowGoalTip(false)}
         >
           <div
-            style={{ ...goalPopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
+            ref={goalPopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
             className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -6640,7 +6652,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowEnginePicker(false)}
         >
           <div
-            style={{ ...enginePopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
+            ref={enginePopupRef}
+            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
             className={`rounded-sheet p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
