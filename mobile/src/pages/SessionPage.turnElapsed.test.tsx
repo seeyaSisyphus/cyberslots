@@ -30,7 +30,7 @@ import type { SessionRuntimeView, SessionSummary } from '../rpc/protocol';
 
 const SID = 'sess-turn-elapsed';
 
-function seedSession(opts: { status: SessionSummary['status']; turnElapsedMs?: number }): void {
+function seedSession(opts: { status: SessionSummary['status']; turnElapsedMs?: number; turnClockId?: string }): void {
   useRemoteStore.setState({
     sessions: [
       {
@@ -53,6 +53,7 @@ function seedSession(opts: { status: SessionSummary['status']; turnElapsedMs?: n
         models: { current: 'k3-256k', available: ['k3-256k'] },
         modes: { current: 'default', available: ['default'], planMode: false },
         turnElapsedMs: opts.turnElapsedMs,
+        turnClockId: opts.turnClockId,
       } as unknown as SessionRuntimeView,
     },
   });
@@ -168,6 +169,85 @@ describe('SessionPage 顶栏执行时长胶囊', () => {
         });
       });
       expect(pill()!.textContent).toContain('1m10s');
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('★ 乱序补投的旧帧不倒流：同一回合只前进不后退（2026-10-06 真机「连上后时间跳变」回归）', async () => {
+    seedSession({ status: 'running', turnElapsedMs: 300_000, turnClockId: 'turn-A' });
+    const root = createRoot(host);
+    try {
+      await render(root);
+      expect(pill()!.textContent).toContain('5m00s');
+      // 断线窗口排队的**旧帧**在重连后补投：锚点更小、回合身份相同 → 整帧忽略。
+      await act(async () => {
+        useRemoteStore.setState({
+          runtimeBySession: {
+            [SID]: {
+              models: { current: 'k3-256k', available: ['k3-256k'] },
+              modes: { current: 'default', available: ['default'], planMode: false },
+              turnElapsedMs: 12_000,
+              turnClockId: 'turn-A',
+            } as unknown as SessionRuntimeView,
+          },
+        });
+      });
+      expect(pill()!.textContent).toContain('5m00s');
+      expect(pill()!.textContent).not.toContain('12s');
+      // 前向帧照常对表（不是「永久冻结」）。
+      await act(async () => {
+        useRemoteStore.setState({
+          runtimeBySession: {
+            [SID]: {
+              models: { current: 'k3-256k', available: ['k3-256k'] },
+              modes: { current: 'default', available: ['default'], planMode: false },
+              turnElapsedMs: 305_000,
+              turnClockId: 'turn-A',
+            } as unknown as SessionRuntimeView,
+          },
+        });
+      });
+      expect(pill()!.textContent).toContain('5m05s');
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('★ 换回合允许回表：回合身份变化 → 按新起点重新起表', async () => {
+    seedSession({ status: 'running', turnElapsedMs: 300_000, turnClockId: 'turn-A' });
+    const root = createRoot(host);
+    try {
+      await render(root);
+      expect(pill()!.textContent).toContain('5m00s');
+      await act(async () => {
+        useRemoteStore.setState({
+          runtimeBySession: {
+            [SID]: {
+              models: { current: 'k3-256k', available: ['k3-256k'] },
+              modes: { current: 'default', available: ['default'], planMode: false },
+              turnElapsedMs: 2_000,
+              turnClockId: 'turn-B',
+            } as unknown as SessionRuntimeView,
+          },
+        });
+      });
+      expect(pill()!.textContent).toContain('2s');
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('未连接（推送已断）时长降级为 ink-faint 观感：数字仍走但明示未对账', async () => {
+    seedSession({ status: 'running', turnElapsedMs: 65_000, turnClockId: 'turn-A' });
+    useRemoteStore.setState({ connState: 'reconnecting' });
+    const root = createRoot(host);
+    try {
+      await render(root);
+      const el = pill();
+      expect(el).toBeTruthy();
+      expect(el!.textContent).toContain('1m05s');
+      expect(el!.querySelector('.opacity-60')).toBeTruthy();
     } finally {
       await act(async () => root.unmount());
     }

@@ -105,12 +105,47 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       internals(sm).onEngineEvent('s1', statusEvent('running'));
-      expect(sm.turnElapsedFor('s1')).toBe(0);
+      expect(sm.turnElapsedFor('s1')?.ms).toBe(0);
       vi.advanceTimersByTime(3_500);
-      expect(sm.turnElapsedFor('s1')).toBe(3_500);
+      expect(sm.turnElapsedFor('s1')?.ms).toBe(3_500);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('★ 同一回合只前进不后退：晚取的值永不小于先取的（乱序补投旧帧的兜底）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      vi.advanceTimersByTime(9_000);
+      const first = sm.turnElapsedFor('s1');
+      expect(first?.ms).toBe(9_000);
+      // 同回合重复采样（心跳/多通道推送都会触发）：只前进。
+      const second = sm.turnElapsedFor('s1');
+      expect(second?.ms).toBeGreaterThanOrEqual(first!.ms);
+      expect(second?.id).toBe(first?.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 回合身份：开表即取号，换回合换号（消费侧据此允许回表）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    const a = sm.turnElapsedFor('s1')!;
+    expect(typeof a.id).toBe('string');
+    expect(a.id.length).toBeGreaterThan(0);
+    internals(sm).onEngineEvent('s1', statusEvent('idle'));
+    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    const b = sm.turnElapsedFor('s1')!;
+    expect(b.id).not.toBe(a.id);
+    // 新回合从 ~0 起（不是继承上一回合的累计）。留 50ms 容差：真实墙钟在两次
+    // 采样之间会走几毫秒，断言的是「回表到起跑附近」而非精确 0。
+    expect(b.ms).toBeLessThan(50);
+    expect(a.ms).toBeLessThan(50); // 首个回合同样从起跑附近开始
   });
 
   it('★ 已忙碌不重盖：running 期间的重复 status / turn.started 不推后起点', () => {
@@ -123,7 +158,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
       // 工具续跑等场景引擎会重发 running / turn.started —— 起点必须原地不动。
       internals(sm).onEngineEvent('s1', statusEvent('running'));
       internals(sm).onEngineEvent('s1', { type: 'turn.started', turnId: 2 });
-      expect(sm.turnElapsedFor('s1')).toBe(5_000);
+      expect(sm.turnElapsedFor('s1')?.ms).toBe(5_000);
     } finally {
       vi.useRealTimers();
     }
@@ -137,9 +172,9 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
       internals(sm).onEngineEvent('s1', statusEvent('running'));
       vi.advanceTimersByTime(2_000);
       internals(sm).onEngineEvent('s1', statusEvent('awaiting'));
-      expect(sm.turnElapsedFor('s1')).toBe(2_000);
+      expect(sm.turnElapsedFor('s1')?.ms).toBe(2_000);
       vi.advanceTimersByTime(1_000);
-      expect(sm.turnElapsedFor('s1')).toBe(3_000);
+      expect(sm.turnElapsedFor('s1')?.ms).toBe(3_000);
     } finally {
       vi.useRealTimers();
     }
@@ -170,7 +205,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
     internals(sm).dispatchingBegin('s1');
-    expect(sm.turnElapsedFor('s1')).toBe(0);
+    expect(sm.turnElapsedFor('s1')?.ms).toBe(0);
     internals(sm).dispatchingEnd('s1');
     expect(sm.turnElapsedFor('s1')).toBeUndefined();
   });

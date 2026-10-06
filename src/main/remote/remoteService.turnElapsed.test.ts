@@ -36,9 +36,11 @@ const META = {
 
 /** 主进程计时台账的替身（SessionManager.turnElapsedFor）。 */
 let elapsed: number | undefined;
+let clockId: string | undefined;
 
 function makeService(): RemoteService {
   elapsed = undefined;
+  clockId = undefined;
   const deps: RemoteServiceDeps = {
     settings: {
       get: () => ({ remote: { enabled: true, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 168 } }),
@@ -50,7 +52,7 @@ function makeService(): RemoteService {
       remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
       shadowRefusalFor: () => null,
       usageSnapshotFor: () => undefined,
-      turnElapsedFor: () => elapsed,
+      turnElapsedFor: () => (elapsed === undefined ? undefined : { id: clockId ?? 'turn-1', ms: elapsed }),
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
     cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
@@ -82,6 +84,16 @@ describe('RemoteService 本轮执行时长投影', () => {
   it('无活跃回合 = undefined（消费侧回落「执行中」文字，不编造 0）', () => {
     const svc = makeService();
     expect(svc.buildRuntimeView(META).turnElapsedMs).toBeUndefined();
+    expect(svc.buildRuntimeView(META).turnClockId).toBeUndefined();
+  });
+
+  it('★ 时长与回合身份成对下发（一次采样内配对，消费侧靠 id 判「同回合只前进」）', () => {
+    const svc = makeService();
+    elapsed = 1_000;
+    clockId = 'turn-abc';
+    const view = svc.buildRuntimeView(META);
+    expect(view.turnElapsedMs).toBe(1_000);
+    expect(view.turnClockId).toBe('turn-abc');
   });
 
   it('★ session.status running 重推 runtime（手机端立即看到时长开始走）', () => {
