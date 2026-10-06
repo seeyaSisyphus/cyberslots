@@ -302,7 +302,8 @@ const WS_REVEAL_W_NEW = 104;
 const WS_REVEAL_W = 104;
 /** 判定进入停留展开态的最小滑动距离（px，两个方向同阈值）。 */
 const WS_REVEAL_THRESHOLD = 32;
-/** 贯穿深滑阈值（px）：右滑蓄意长距离深拉松手才直接弹出**主操作**（在该 cwd 下新建对话）。 */
+/** 贯穿深滑阈值（px）：**两侧共用**的蓄意长距离深拉阈值 —— 右滑贯穿弹出**主操作**
+ *  （在该 cwd 下新建对话），左滑贯穿弹出**工作区设置框**（与会话卡左滑归档同侧同源）。 */
 const WS_COMMIT_DEEP = 140;
 /** 方向锁死前的死区（px）。 */
 const WS_LOCK_AT = 8;
@@ -335,7 +336,8 @@ function StarGlyph({ size = 13 }: { size?: number }): JSX.Element {
  *  - **右滑**（屏幕左侧露出）「✦ 新建对话」= 主操作：短滑停留点钮、深滑贯穿（≥140px）
  *    松手直接弹出预置新建面板；项目组与工作区组都有；
  *  - **左滑**（屏幕右侧露出）「⚙ 工作区设置」= 低频次级操作，仅工作区组；
- *    与会话卡左滑归档同侧同源，不与主操作抢方向（设置另有「×N」微标常驻可点）。
+ *    与会话卡左滑归档同侧同源，不与主操作抢方向（设置另有「×N」微标常驻可点）——
+ *    **同样支持深滑贯穿**（≥140px 松手直接开设置框），与会话卡左滑归档心智一致。
  * 纯聊天组无 cwd，不可滑 —— 手势只在项目组与工作区组挂载。
  */
 function PositionGroupHeader({
@@ -343,6 +345,7 @@ function PositionGroupHeader({
   collapsed,
   onToggle,
   onOpenSettings,
+  onOpenFolders,
   onNewChat,
   swipeOpen,
   onSwipeOpenChange,
@@ -350,8 +353,10 @@ function PositionGroupHeader({
   group: ProjectGroup<SessionSummary>;
   collapsed: boolean;
   onToggle: () => void;
-  /** 工作区设置框（仅工作区组）：组头「×N」微标与**左滑**露出的 ⚙ 圆钮共用同一出口。 */
+  /** 工作区设置框（仅工作区组）：**左滑**露出的 ⚙ 圆钮与深滑贯穿共用同一出口。 */
   onOpenSettings?: () => void;
+  /** 目录清单浮层（仅工作区组）：组头「×N」微标出口 —— 只读目录，不含重命名等设置项。 */
+  onOpenFolders?: () => void;
   /** 在该组 cwd 下新建对话：**右滑**露出的 ✦ 圆钮与深滑贯穿共用同一出口。 */
   onNewChat?: () => void;
   /** 展开停留态（全局单行互斥，由父级 activeSwipeId 持有）。 */
@@ -416,7 +421,12 @@ function PositionGroupHeader({
   /** 手指正按在本行横向拖动中（lock 到 touchend 之间）。互斥 effect 据此区分
    *  「用户放弃」与「被列表滚动清位」，后者绝不弹回（会把行从手指下抽走）。 */
   const draggingRef = useRef(false);
-  const [deepArmed, setDeepArmed] = useState(false);
+  /** 贯穿蓄势态归侧：1 = 右滑深拉（✦ 新建）/ -1 = 左滑深拉（⚙ 设置）/ 0 = 未贯穿。
+   *  必须带方向 —— 单布尔会让左滑深拉时把另一侧不可见的 ✦ 圆钮也点亮
+   *  （与 `revealedDir` 同一套按侧门控原则）。 */
+  const [deepDir, setDeepDir] = useState<0 | 1 | -1>(0);
+  const deepArmed = deepDir === 1;
+  const settingsDeepArmed = deepDir === -1;
   /** 当前停留展开的是哪一侧：1 = 右滑露出的「新建」、-1 = 左滑露出的「设置」、0 = 闭合。
    *  可点性与 aria-hidden 必须按侧精确门控 —— 单靠 swipeOpen 会让另一侧不可见的
    *  按钮同时变成可点 + 可被读屏念到。 */
@@ -441,25 +451,31 @@ function PositionGroupHeader({
       track.style.transform = `translateX(${x}px)`;
       track.style.opacity = String(fade);
     }
+    // 贯穿态按**当前位移方向**归侧：右滑深拉只点亮 ✦ 新建，左滑深拉只点亮 ⚙ 设置。
+    const deepR = deep && x > 0;
+    const deepL = deep && x < 0;
     // 右滑侧（x > 0）：✦ 新建对话（主操作）
     const pR = Math.min(1, Math.max(0, x) / revealRightW);
     if (hintNewRef.current) hintNewRef.current.style.opacity = (pR * 0.96).toFixed(3);
     if (discRef.current) {
       discRef.current.style.opacity = (0.35 + 0.65 * pR).toFixed(3);
-      discRef.current.style.transform = deep ? 'scale(1.08)' : `scale(${(0.7 + 0.3 * pR).toFixed(3)})`;
+      discRef.current.style.transform = deepR ? 'scale(1.08)' : `scale(${(0.7 + 0.3 * pR).toFixed(3)})`;
     }
     if (labelRef.current) {
       labelRef.current.style.opacity = (pR * pR).toFixed(3);
-      labelRef.current.textContent = deep ? t('releaseToNewChat') : t('newChat');
+      labelRef.current.textContent = deepR ? t('releaseToNewChat') : t('newChat');
     }
     // 左滑侧（x < 0）：⚙ 工作区设置（仅工作区组有该层）
     const pL = Math.min(1, Math.max(0, -x) / revealLeftW);
     if (hintSettingsRef.current) hintSettingsRef.current.style.opacity = (pL * 0.96).toFixed(3);
     if (settingsDiscRef.current) {
       settingsDiscRef.current.style.opacity = (0.35 + 0.65 * pL).toFixed(3);
-      settingsDiscRef.current.style.transform = `scale(${(0.7 + 0.3 * pL).toFixed(3)})`;
+      settingsDiscRef.current.style.transform = deepL ? 'scale(1.08)' : `scale(${(0.7 + 0.3 * pL).toFixed(3)})`;
     }
-    if (settingsLabelRef.current) settingsLabelRef.current.style.opacity = (pL * pL).toFixed(3);
+    if (settingsLabelRef.current) {
+      settingsLabelRef.current.style.opacity = (pL * pL).toFixed(3);
+      settingsLabelRef.current.textContent = deepL ? t('wsReleaseToSettings') : t('workspaceSettings');
+    }
   };
   /** 读出 track 当前**真实**位移：手势基准与自愈弹回都以此为准，绝不信 React 状态。
    *  DOMMatrixReadOnly 缺失的环境（老 WebView / jsdom）退回文本解析 —— 少了这条兜底，
@@ -496,7 +512,7 @@ function PositionGroupHeader({
     paint(x, 1, deep);
   };
   const closeReveal = (): void => {
-    setDeepArmed(false);
+    setDeepDir(0);
     settle(0, false);
     onSwipeOpenChange?.(false);
   };
@@ -580,6 +596,7 @@ function PositionGroupHeader({
     let x = g.baseX + dxRaw;
     // 阻尼基准必须是**深滑阈值**而不是露出宽度：露出宽度（104）小于深滑阈值（140），
     // 若从 104 就阻尼，位移会被钳在 ~128px 永远够不到 140 ⇒ 深滑贯穿永远触发不了。
+    // **两侧同规矩**：左右滑都在 104 → 140 之间自由拉伸（深滑蓄势区），越过 140 后才强阻尼。
     if (g.dir > 0) {
       // 右滑（新建）：104 → 140 之间自由拉伸（深滑蓄势区），越过 140 后强阻尼
       if (x > WS_COMMIT_DEEP) {
@@ -589,10 +606,11 @@ function PositionGroupHeader({
       // 反向（左）强阻尼：本次是右滑意图，反向只给微弱粘手感
       if (x < 0) x = -12 * (1 - 1 / (1 + -x / 20));
     } else {
-      // 左滑（设置）：越过露出宽度后强阻尼（该侧无深滑贯穿语义）
-      if (x < -revealLeftW) {
-        const over = -x - revealLeftW;
-        x = -(revealLeftW + 24 * (1 - 1 / (1 + over / 48)));
+      // 左滑（设置）：同样从深滑阈值起才阻尼 —— 从露出宽度起阻尼会把位移钳在
+      // ~128px，深滑贯穿（≥140px）永远够不到，设置框就只剩「点钮」一条路。
+      if (x < -WS_COMMIT_DEEP) {
+        const over = -x - WS_COMMIT_DEEP;
+        x = -(WS_COMMIT_DEEP + 24 * (1 - 1 / (1 + over / 48)));
       }
       // 反向（右）强阻尼
       if (x > 0) x = 12 * (1 - 1 / (1 + x / 20));
@@ -601,9 +619,11 @@ function PositionGroupHeader({
     const now = performance.now();
     g.samples.push({ x: g.x, t: now });
     while (g.samples.length > 2 && now - g.samples[0]!.t > 140) g.samples.shift();
-    const deep = g.dir > 0 && x >= WS_COMMIT_DEEP;
-    if (deep !== deepArmed) {
-      setDeepArmed(deep);
+    // 贯穿态按侧判定：右滑看 +x、左滑看 -x，同一阈值两个方向各管一件事。
+    const deep = g.dir > 0 ? x >= WS_COMMIT_DEEP : -x >= WS_COMMIT_DEEP;
+    const nextDeepDir: 0 | 1 | -1 = deep ? (g.dir > 0 ? 1 : -1) : 0;
+    if (nextDeepDir !== deepDir) {
+      setDeepDir(nextDeepDir);
       if (deep) haptics.impact('medium');
     }
     paint(g.x, 1, deep);
@@ -621,12 +641,21 @@ function PositionGroupHeader({
     const flickRight = v > 0.35;
     const flickLeft = v < -0.35;
 
-    // 1. 深滑贯穿：右滑拉过深滑阈值，松手直接弹出主操作（在该组 cwd 下新建对话）。
+    // 1. 深滑贯穿：**两侧各有出口**，同一阈值（WS_COMMIT_DEEP）各管一件事 ——
+    //    右滑贯穿 = 主操作（在该组 cwd 下新建对话）；左滑贯穿 = 工作区设置框
+    //    （与会话卡左滑归档同侧同源，恢复 7669bd3a 之前的既有心智）。
     if (g.dir > 0 && g.x >= WS_COMMIT_DEEP) {
-      setDeepArmed(false);
+      setDeepDir(0);
       haptics.impact('medium');
       closeReveal();
       onNewChat?.();
+      return;
+    }
+    if (g.dir < 0 && -g.x >= WS_COMMIT_DEEP) {
+      setDeepDir(0);
+      haptics.impact('medium');
+      closeReveal();
+      onOpenSettings?.();
       return;
     }
     // 2. 原本处于展开态（baseX 非 0）时：按同侧收放判定
@@ -748,11 +777,11 @@ function PositionGroupHeader({
             </span>
             <div
               ref={settingsDiscRef}
-              className={`swipe-disc flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${swipeOpen ? 'disc-open' : ''}`}
+              className={`swipe-disc flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${settingsDeepArmed ? 'disc-deep-armed' : swipeOpen ? 'disc-open' : ''}`}
               style={{
-                background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
-                border: '1.5px solid color-mix(in srgb, var(--accent) 40%, transparent)',
-                color: 'var(--accent)',
+                background: settingsDeepArmed ? 'var(--accent)' : 'color-mix(in srgb, var(--accent) 14%, transparent)',
+                border: `1.5px solid ${settingsDeepArmed ? 'var(--accent)' : 'color-mix(in srgb, var(--accent) 40%, transparent)'}`,
+                color: settingsDeepArmed ? '#fff' : 'var(--accent)',
               }}
             >
               <Settings2 size={14} />
@@ -824,13 +853,17 @@ function PositionGroupHeader({
                 onClick={(e) => {
                   e.stopPropagation();
                   haptics.impact('light');
-                  onOpenSettings?.();
+                  // 「×N」的语义就是「N 个目录」——点它只看目录清单，
+                  // 不再弹含重命名的完整设置窗（设置走左滑露出的 ⚙ / 深滑贯穿）。
+                  if (onOpenFolders) onOpenFolders();
+                  else onOpenSettings?.();
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     e.stopPropagation();
-                    onOpenSettings?.();
+                    if (onOpenFolders) onOpenFolders();
+                    else onOpenSettings?.();
                   }
                 }}
                 className="shrink-0 cursor-pointer text-[10.5px] font-normal tabular-nums transition active:opacity-60"
@@ -1058,6 +1091,8 @@ export default function HomePage(): JSX.Element {
   // 工作区组左滑菜单：renaming/removing 是两级浮层（重命名输入、移除确认），
   // 各自压独立返回栈帧（契约 59：父子弹层不得共用单 entry）。
   const [wsMenu, setWsMenu] = useState<WorkspaceRef | null>(null);
+  /** 组头「×N」微标弹出的**只读目录清单**浮层（与设置窗分开：不含重命名等设置项）。 */
+  const [wsFolders, setWsFolders] = useState<WorkspaceRef | null>(null);
   const [wsRenaming, setWsRenaming] = useState<{ id: string; name: string } | null>(null);
   const [wsRenameDraft, setWsRenameDraft] = useState('');
   const [wsBusy, setWsBusy] = useState(false);
@@ -1133,6 +1168,8 @@ export default function HomePage(): JSX.Element {
   useBackIntercept(!!trustAsk, () => setTrustAsk(null), { modal: 'home-trust' });
   // 工作区两级浮层各自独立栈帧：返回键先进后出（关子级不消费父级 entry）。
   useBackIntercept(!!wsMenu, () => setWsMenu(null), { modal: 'home-ws-menu' });
+  // 「×N」目录清单浮层：独立栈帧（与设置窗同为一级浮层，互不消费对方的 entry）。
+  useBackIntercept(!!wsFolders, () => setWsFolders(null), { modal: 'home-ws-folders' });
   useBackIntercept(!!wsRenaming, () => setWsRenaming(null), { modal: 'home-ws-rename' });
 
 
@@ -1473,20 +1510,23 @@ export default function HomePage(): JSX.Element {
   const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
   const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
   const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, workspaces, sortKey, isZh ? '聊天' : 'Chats') : []), [regularSessions, workspaces, groupByProject, sortKey, isZh]);
-  // 工作区设置框的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
+  // 工作区浮层的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
   // 组（`groups` 由非置顶会话构成，置顶成员会被漏掉）。
+  // 设置窗（wsMenu）与「×N」目录清单（wsFolders）互斥打开，共用同一份目录数据源
+  // —— 目录清单三源兜底的逻辑只允许有一份（契约 202：禁止半迁移/抄两份）。
+  const activeWsPanel = wsMenu ?? wsFolders;
   const wsSessions = useMemo(() => {
-    if (!wsMenu) return [];
-    return visible.filter((s) => s.workspaceId === wsMenu.id);
-  }, [wsMenu, visible]);
+    if (!activeWsPanel) return [];
+    return visible.filter((s) => s.workspaceId === activeWsPanel.id);
+  }, [activeWsPanel, visible]);
   // 目录清单三源兜底（用户实测踩坑：旧桌面只发 workspaceId + workspaceRoots，
   // 实体不带 folders，只认 folders 会让清单整块空白）：
   //   ① 新桌面下发的实体 folders（权威，含未开会话的空目录）；
   //   ② 会话 workspaceRoots 反推（旧桌面唯一可用来源）；
   //   ③ 会话 cwd 反推（连 workspaceRoots 都没有的极旧形态）。
   const wsDisplayFolders = useMemo(() => {
-    if (!wsMenu) return [];
-    if (wsMenu.folders && wsMenu.folders.length > 0) return wsMenu.folders;
+    if (!activeWsPanel) return [];
+    if (activeWsPanel.folders && activeWsPanel.folders.length > 0) return activeWsPanel.folders;
     const seen = new Set<string>();
     for (const s of wsSessions) {
       if (s.workspaceRoots && s.workspaceRoots.length > 0) {
@@ -1496,7 +1536,56 @@ export default function HomePage(): JSX.Element {
       }
     }
     return Array.from(seen);
-  }, [wsMenu, wsSessions]);
+  }, [activeWsPanel, wsSessions]);
+  /** 目录清单渲染（设置窗与「×N」只读浮层共用同一份 —— 三源兜底逻辑不得抄两份）。 */
+  const renderWsFolders = (): JSX.Element => (
+    <div>
+      <div className="mb-1.5 flex items-center justify-between px-0.5 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
+        <span>{t('workspaceFoldersTitle')}</span>
+        {wsDisplayFolders.length > 0 && (
+          <span className="rounded-full px-1.5 py-0.2 font-mono text-[9.5px] tabular-nums" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
+            {wsDisplayFolders.length}
+          </span>
+        )}
+      </div>
+      <div
+        className="overflow-hidden rounded-2xl divide-y"
+        style={{
+          background: 'var(--bg-panel)',
+          borderColor: 'color-mix(in srgb, var(--line) 35%, transparent)',
+        }}
+      >
+        {wsDisplayFolders.length > 0 ? (
+          wsDisplayFolders.map((f, i) => (
+            <div key={`${f}-${i}`} className="flex items-center gap-2.5 px-3 py-2 text-[12.5px]" style={{ color: 'var(--ink)' }}>
+              <span className="flex shrink-0 self-center text-ink-faint">
+                <Ic name="folder" size={13} />
+              </span>
+              <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{f}</span>
+              {i === 0 && (
+                <span
+                  className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
+                  style={{
+                    background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  {t('workspacePrimaryFolder')}
+                </span>
+              )}
+            </div>
+          ))
+        ) : (
+          <div className="px-3 py-2 text-[11.5px] text-ink-faint">
+            {t('workspaceNoFolders')}
+          </div>
+        )}
+      </div>
+      <p className="mt-2 px-1 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+        {t('workspaceFoldersHint')}
+      </p>
+    </div>
+  );
   // 非默认排序、切到平铺或开启「仅看待合流」视为“筛选已生效”，筛选图标高亮。
   const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly;
   const [manualRefreshing, setManualRefreshing] = useState(false);
@@ -1930,6 +2019,14 @@ export default function HomePage(): JSX.Element {
                               }
                             : undefined
                         }
+                        onOpenFolders={
+                          ws
+                            ? () => {
+                                setActiveSwipeId(null);
+                                setWsFolders(ws);
+                              }
+                            : undefined
+                        }
                         onNewChat={actionTarget ? () => openGroupNewChat(actionTarget) : undefined}
                         swipeOpen={activeSwipeId === swipeKey}
                         onSwipeOpenChange={(open) => setActiveSwipeId(open ? swipeKey : null)}
@@ -2140,7 +2237,8 @@ export default function HomePage(): JSX.Element {
         </div>
       </Sheet>
 
-      {/* 工作区设置框（组行左滑露出 / 深滑贯穿打开）：说明包含项 + 重命名 + 移除 */}
+      {/* 工作区设置框（仅由组行**左滑**露出的 ⚙ 圆钮 / 左滑深滑贯穿打开）：
+          目录清单 + 重命名。「×N」微标不再走这里（它只弹只读目录清单，见下一个 Sheet）。 */}
       <Sheet open={!!wsMenu} onClose={() => setWsMenu(null)} cardClassName="rounded-[22px]">
         {/* 标题栏：左侧图标 + 工作区名 + 弱化微胶囊「重命名」+ 右侧关闭 ✕ */}
         <div className="mb-3 flex items-center justify-between">
@@ -2171,53 +2269,32 @@ export default function HomePage(): JSX.Element {
           </button>
         </div>
 
-        {/* 包含的项目目录列表（iOS Inset Grouped 一体化无框风格） */}
-        <div>
-          <div className="mb-1.5 flex items-center justify-between px-0.5 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
-            <span>{t('workspaceFoldersTitle')}</span>
-            {wsDisplayFolders.length > 0 && (
-              <span className="rounded-full px-1.5 py-0.2 font-mono text-[9.5px] tabular-nums" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
-                {wsDisplayFolders.length}
-              </span>
-            )}
+        {/* 包含的项目目录列表（iOS Inset Grouped 一体化无框风格）——与「×N」浮层共用同一渲染 */}
+        {renderWsFolders()}
+      </Sheet>
+
+      {/* 组头「×N」微标：只读目录清单浮层（不含重命名等设置项）。
+          语义与微标一致（「N 个目录」）—— 设置窗收敛到左滑露出的 ⚙ / 深滑贯穿两个手势出口。 */}
+      <Sheet open={!!wsFolders} onClose={() => setWsFolders(null)} cardClassName="rounded-[22px]">
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
+            <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+              <Ic name="layers" size={15} />
+            </span>
+            <span className="min-w-0 truncate text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
+              {wsFolders?.name ?? t('workspaceFoldersTitle')}
+            </span>
           </div>
-          <div
-            className="overflow-hidden rounded-2xl divide-y"
-            style={{
-              background: 'var(--bg-panel)',
-              borderColor: 'color-mix(in srgb, var(--line) 35%, transparent)',
-            }}
+          <button
+            type="button"
+            onClick={() => setWsFolders(null)}
+            aria-label={t('close')}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
-            {wsDisplayFolders.length > 0 ? (
-              wsDisplayFolders.map((f, i) => (
-                <div key={`${f}-${i}`} className="flex items-center gap-2.5 px-3 py-2 text-[12.5px]" style={{ color: 'var(--ink)' }}>
-                  <span className="flex shrink-0 self-center text-ink-faint">
-                    <Ic name="folder" size={13} />
-                  </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{f}</span>
-                  {i === 0 && (
-                    <span
-                      className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
-                      style={{
-                        background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
-                        color: 'var(--accent)',
-                      }}
-                    >
-                      {t('workspacePrimaryFolder')}
-                    </span>
-                  )}
-                </div>
-              ))
-            ) : (
-              <div className="px-3 py-2 text-[11.5px] text-ink-faint">
-                {t('workspaceNoFolders')}
-              </div>
-            )}
-          </div>
-          <p className="mt-2 px-1 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-            {t('workspaceFoldersHint')}
-          </p>
+            <X size={15} />
+          </button>
         </div>
+        {renderWsFolders()}
       </Sheet>
 
       {/* 重命名工作区：编辑类弹层不做点击外部关闭（防误触丢输入） */}

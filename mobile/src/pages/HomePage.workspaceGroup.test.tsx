@@ -253,7 +253,9 @@ describe('HomePage 工作区分组', () => {
       ],
     });
     await render();
-    await click(buttonByText('×2'));
+    // 设置窗现在只能经左滑手势进入（×N 已收敛为只读目录清单）
+    await swipe(headerRow('agents')!, 200, 130);
+    await click(host.querySelector('button[aria-label="工作区设置"]'));
     const text = host.textContent ?? '';
     // 目录清单完整呈现
     expect(text).toContain('alpha');
@@ -336,6 +338,75 @@ describe('HomePage 工作区分组', () => {
     expect(buttonByText('从首页移除')).toBeUndefined();
   });
 
+  it('左滑深滑贯穿松手：直接打开设置框（与会话卡左滑归档同侧同源）', async () => {
+    // 回归：7669bd3a 把贯穿语义整条挪给右滑时，左滑侧既丢了贯穿出口、阻尼基准
+    // 又从露出宽度（104）起算把位移钳在 ~128px —— 左滑永远够不到 140 阈值，
+    // 「深滑直接弹设置窗」这条既有心智整条消失（真机表现为「往左滑不弹设置窗了」）。
+    useRemoteStore.setState({
+      settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
+      sessions: [wsSession('s1', '设计评审对话', 'D:\\repo\\alpha')],
+    });
+    await render();
+    const row = headerRow('agents');
+    // 向左深拉（from 300 to 120, |-dx| = 180 >= WS_COMMIT_DEEP 140）→ 松手直达设置框
+    await swipe(row!, 300, 120);
+    const text = host.textContent ?? '';
+    // 贯穿 = 直接开设置框，不需要再点 ⚙ 圆钮
+    expect(text, '左滑贯穿应直接弹设置框').toContain('工作区目录');
+    expect(text).toContain('alpha');
+    expect(text).toContain('主目录');
+    expect(buttonByText('重命名')).toBeTruthy();
+    // 不得误弹右滑的主操作面板（两侧各管一件事）
+    expect(text).not.toContain('中新建对话');
+  });
+
+  it('左滑深滑蓄势区不被提前阻尼钳住：104 → 140 之间位移必须真的走得动', async () => {
+    // 阻尼基准红线（契约 332）：若从露出宽度 104 就阻尼，位移被钳在 ~128px，
+    // 深滑贯穿（≥140）永远触发不了。这里逐点采样拖拽中途的真实位移钉住这条。
+    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+    await render();
+    const row = headerRow('agents');
+    const samples: number[] = [];
+    // 一次连续左拖 -60 → -120 → -150 → -170（全程不松手），越过 140 阈值
+    await drag(
+      row!,
+      [220, 160, 100, 70, 50],
+      () => {
+        const m = /translateX\((-?[\d.]+)px\)/.exec(trackLayer('agents')!.style.transform);
+        samples.push(m ? Number(m[1]) : 0);
+      },
+      { release: false },
+    );
+    // 起手点位移 0，之后必须单调向左推进且真的越过深滑阈值
+    const reach = Math.min(...samples);
+    expect(reach, `左滑应能越过深滑阈值 140（实测最远 ${reach}，采样 ${samples.join(' → ')}）`).toBeLessThanOrEqual(-140);
+  });
+
+  it('贯穿蓄势态按侧门控：左滑深拉只点亮 ⚙，不误点亮另一侧的 ✦', async () => {
+    // 与 revealedDir 同一套按侧门控原则：单布尔 deepArmed 会让左滑深拉时
+    // 把另一侧不可见的 ✦ 圆钮也点成实心金底。
+    useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+    await render();
+    const row = headerRow('agents');
+    const newDisc = (): HTMLElement | null =>
+      row!.querySelector('button[aria-label="新建对话"] .swipe-disc');
+    const setDisc = (): HTMLElement | null =>
+      host.querySelector('button[aria-label="工作区设置"] .swipe-disc');
+
+    // 左滑深拉（越过 140）——⚙ 进入贯穿蓄势态，✦ 必须保持非蓄势
+    await drag(row!, [300, 240, 180, 140, 110], undefined, { release: false });
+    expect(setDisc()!.className, '左滑深拉：⚙ 应进入贯穿蓄势态').toContain('disc-deep-armed');
+    expect(newDisc()!.className, '左滑深拉：✦ 不得被误点亮').not.toContain('disc-deep-armed');
+    await act(async () => {
+      row!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+
+    // 反向对照：右滑深拉只点亮 ✦
+    await drag(row!, [40, 100, 160, 200, 230], undefined, { release: false });
+    expect(newDisc()!.className, '右滑深拉：✦ 应进入贯穿蓄势态').toContain('disc-deep-armed');
+    expect(setDisc()!.className, '右滑深拉：⚙ 不得被误点亮').not.toContain('disc-deep-armed');
+  });
+
   it('设置框内重命名走 workspace.rename 并把新名字打进请求', async () => {
     useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\repo\alpha')] });
     await render();
@@ -402,16 +473,20 @@ describe('HomePage 工作区分组', () => {
     }
   });
 
-  it('长按组头也不影响「×N」微标入口：设置框仍可经微标打开', async () => {
+  it('「×N」微标只弹只读目录清单，不弹含重命名的设置窗', async () => {
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    // ×N 微标是设置的低频兜底入口，长按下架后它必须仍然可用
     await click(buttonByText('×2'));
-    expect(host.textContent ?? '').toContain('工作区目录');
-    expect(buttonByText('重命名')).toBeTruthy();
+    const text = host.textContent ?? '';
+    // 目录清单照常呈现
+    expect(text).toContain('工作区目录');
+    expect(text).toContain('alpha');
+    expect(text).toContain('主目录');
+    // 但设置项（重命名）不得出现在这条路径上 —— 设置收敛到左滑手势出口
+    expect(buttonByText('重命名'), '×N 不应再弹设置窗').toBeUndefined();
   });
 
   it('长按后拖动松手：不弹任何面板，位移干净归零', async () => {
