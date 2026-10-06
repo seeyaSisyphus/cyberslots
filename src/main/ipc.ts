@@ -205,6 +205,11 @@ export function registerIpc(
   handle(IPC.sessionMarkPlanImplemented, (_e, sessionId: string, messageId: string) =>
     sessions.markPlanImplemented(sessionId, messageId),
   );
+  // Workflow 子代理执行过程：按需读取该 agent 的逐字转录（读盘、尾部窗口、路径校验在
+  // SessionManager 内），不随消息投影下发（体量可达 MB 级）。
+  handle(IPC.sessionWorkflowTranscript, (_e, sessionId: string, messageId: string, agentId: string) =>
+    sessions.workflowAgentTranscript(sessionId, messageId, agentId),
+  );
   // 赛马结果卡的交付态翻案（人工放行）：主进程就地改写落库卡 + 广播回声。
   handle(IPC.sessionRaceResultPatch, (_e, req: SessionRaceResultPatchRequest) =>
     sessions.patchRaceResultCard(req),
@@ -317,6 +322,21 @@ export function registerIpc(
   );
   handle(IPC.sessionSetSwarm, (_e, sessionId: string, active: boolean) =>
     sessions.setSwarm(sessionId, active),
+  );
+  handle(IPC.sessionSetTower, (_e, sessionId: string, active: boolean, base?: string) =>
+    sessions.setTower(sessionId, active, base),
+  );
+  handle(IPC.sessionTowerSnapshot, (_e, sessionId: string) => {
+    // 补拉快照的同时补发一次在跑成员数（F4）：`tower.members` 只在计数变化时推送，
+    // 渲染层重载后内存已清空 —— 不补发则「N 在跑」显示 0，而手机端（runtime 回落）
+    // 显示正确，双端口径分裂。补发走同一事件通道，渲染层归约零分叉。
+    sessions.pushTowerMemberCount(sessionId);
+    return sessions.refreshTowerSnapshot(sessionId);
+  });
+  // 塔基准分支候选（开塔弹层下拉）。只读、无副作用 —— 刻意**不** ensureRuntime：
+  // 弹层要在用户点开关之前就摆出候选，此时引擎可能还没起。
+  handle(IPC.sessionTowerBranches, (_e, sessionId: string) =>
+    sessions.towerBranchesFor(sessionId),
   );
   handle(IPC.sessionMarkRead, (_e, sessionId: string) => {
     sessions.markRead(sessionId);

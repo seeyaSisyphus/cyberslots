@@ -531,6 +531,39 @@ describe('OmpAdapter 批量 task 拆卡回执分派', () => {
     expect(last?.content?.text).toBe('Background task Lynx complete.'); // 内容照常更新
     await adapter.dispose();
   });
+
+  /** 用户实测（2026-10-06）：并行派两个单任务 tasks 数组，子卡刚派发就成已完成态、
+   *  「结果摘要」是 "Spawned agent … Results auto-deliver; NEVER poll…" 派发回执。
+   *  根因：单 agent 回执形态无 "- " 前缀，① 没关联 agent，⑥ 把 completed+无 agent 当
+   *  同步 fan-out 直接结算，且父台账随之删除（后续帧漏成幻影父卡）。 */
+  it('单任务 tasks 数组的 Spawned 回执只关联 agent，不结算子卡也不删父台账', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-f6', title: 'task', kind: 'other', status: 'in_progress', rawInput: { tasks: [{ task: '调研 DWF' }] } },
+    });
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-f6',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Spawned agent `DwfScout` (job `DwfScout`).\n\nResults auto-deliver; NEVER poll.' } }],
+      },
+    });
+    // 回执之后父 id 的后续帧必须继续路由进子卡，而不是漏成新的父卡。
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f6', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Running background task DwfScout...' } }] },
+    });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'tc-f6::0');
+    expect(cards.at(-1)).toMatchObject({ status: 'in_progress' });
+    expect(cards.some((e) => e.status === 'completed')).toBe(false);
+    expect(upserts(events).some((e) => e.toolCallId === 'tc-f6')).toBe(false);
+    // 真正的完成回执仍能收敛该子卡
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f6', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Background task DwfScout complete.' } }] },
+    });
+    expect(upserts(events).filter((e) => e.toolCallId === 'tc-f6::0').at(-1)).toMatchObject({ status: 'completed' });
+    await adapter.dispose();
+  });
 });
 
 /**
@@ -2578,7 +2611,7 @@ describe('OmpAdapter 启动模型对齐（resume 漂移 reconcile）', () => {
   });
 
   it('下发失败仅留痕不抛出（对齐失败不阻断启动）', async () => {
-    const { adapter, as } = makeAdapter();
+    const { adapter, as, events } = makeAdapter();
     as.sessionId = 'sess-r3';
     as.currentModelId = 'engine/glm';
     as.client = {
@@ -2590,6 +2623,26 @@ describe('OmpAdapter 启动模型对齐（resume 漂移 reconcile）', () => {
       },
     };
     await expect(as.reconcileModelAfterStart('cfg/gemini')).resolves.toBeUndefined();
+    // 2026-10-04 事故回归锚点：模型不在引擎目录里时 `--model`/setModel 双双被拒，
+    // 引擎静默按实报模型继续跑（用户选 5.5 实际跑 4.5）—— 必须弹可见 notice，
+    // 否则「选了没生效」在界面上与成功不可区分（额度照烧）。
+    const notices = events.filter((e): e is Extract<EngineEvent, { type: 'system.notice' }> => e.type === 'system.notice');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.turnId).toBe(-1);
+    expect(notices[0]!.text).toContain('cfg/gemini');
+    expect(notices[0]!.text).toContain('engine/glm');
+    await adapter.dispose();
+  });
+
+  it('对齐成功不弹 notice（失败提示不得污染正常路径）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.sessionId = 'sess-r4';
+    as.currentModelId = 'engine/glm';
+    as.client = {
+      unstable_setSessionModel: async () => ({}),
+    };
+    await as.reconcileModelAfterStart('cfg/gemini');
+    expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(0);
     await adapter.dispose();
   });
 });

@@ -110,6 +110,25 @@ export class KapServerHost {
   /** kimi 统一子代理模型配置（全局作用域）。 */
   private secondaryModel: { key: string; payload: Record<string, unknown> } | undefined;
 
+  /** server 侧**实际生效**的 [secondary_model]（每次 ensure/PATCH 后回读）。
+   *  与 secondaryModel（本应用想要的）分开：两者不一致时正是「显示≠实际」的现场。 */
+  private liveSecondary: { model?: string; hasPool: boolean; force: boolean } | undefined;
+
+  /** 本应用想要「跟随引擎默认」（未配统一模型），但引擎侧**仍残留**统一模型配置。
+   *
+   *  成因是引擎硬限制：POST /config 是 deepMerge（只覆盖不删除），实测任何 payload
+   *  （{}/null/空表）都删不掉已存在的 `[secondary_model]`，而 `default_model` 单独存在
+   *  即构成隐式单条目池 → 子代理仍绑定它。即「跟随引擎默认」一旦写过就回不去。
+   *  这种情况必须**如实上报**（UI 不能显示「跟随引擎默认」而实际仍绑着模型）。 */
+  get hasResidualSecondary(): boolean {
+    return !this.secondaryModel && !!this.liveSecondary?.model;
+  }
+
+  /** server 侧实际生效的统一子代理模型（未配置/未知时 undefined）。 */
+  get liveSecondaryModel(): string | undefined {
+    return this.liveSecondary?.model;
+  }
+
   /** 配置实时来源（SessionManager 注入）：每次 spawn/PATCH 现取，避免 host
    *  长期持有旧快照；也让「改设置 → 空闲重启」这条链路无需显式传参。 */
   private secondaryModelProvider: (() => { key: string; payload: Record<string, unknown> } | undefined) | undefined;
@@ -300,8 +319,10 @@ export class KapServerHost {
     this.generation++;
     this.info = { origin, token, gen: this.generation };
     this.homeKey = home;
+    // 先回读现状（也是 hasResidualSecondary 的判据来源），再按形态自适应下发。
+    await this.refreshLiveSecondary(this.info);
     if (this.secondaryModel) await this.patchSecondaryModel(this.info);
-    this.notifyOwnershipChange(); // 自有进程（配置可写）
+    this.notifyOwnershipChange(); // 自有进程（配置可写）+ 残留态变化
 
     log.info('host.kap', 'kimi web ready', { origin, external: this.external });
     return this.info;
@@ -331,30 +352,134 @@ export class KapServerHost {
     }
 
     this.child = undefined;
+    // 外部实例也要回读：它可能带着残留的 [secondary_model]（用户此前自跑时设的），
+    // 而本应用已改回「跟随引擎默认」—— 那种情况同样要如实上报（写不进 ≠ 无事发生）。
+    await this.refreshLiveSecondary(this.info);
     this.notifyOwnershipChange(); // 外部实例（配置写不进去）
     log.info('host.kap', 'adopted external kimi web', { origin });
     return this.info;
   }
 
-  /** POST /api/v1/config 写 [secondary_model]；外部实例不写。 */
+  /** POST /api/v1/config 写 [secondary_model]；外部实例不写。
+   *
+   *  **引擎的 POST /config 是 deepMerge 语义（只覆盖、不删除）**，且校验规则要求
+   *  `force` 与 `models` **互斥**（force=true 时带 models → CONFIG_INVALID
+   *  FORCE_EXCLUDES_MODELS；见 CLI 的 assertValidSubagentModelConfig）。
+   *  实测（2026-10-04，沙箱 KIMI_CODE_HOME + 真 CLI）确认两条硬约束：
+   *    1. 任何 payload 都**删不掉**已存在的 `[secondary_model.models]` 池
+   *       （{} / null / 空表全试过，均被 merge 忽略）；
+   *    2. 池子存在时 `default_model` 必须是池键，否则 default_model not a pool key。
+   *  于是 wire 形态必须**按 server 现状自适应**：
+   *    · 无池子 → {default_model, force}：保住 force 可达（这是「强制覆盖」唯一合法形态）；
+   *    · 有池子 → {default_model, force:false, models:{…, [model]:''}}：把池键补齐，
+   *      且 force 强制降级为 false（真发 force:true 会与残留池组成非法配置，
+   *      子代理派发时直接抛 CONFIG_INVALID）。
+   *  force 一律**显式**下发 true/false —— 缺键等于「不动旧值」，会让关掉的开关
+   *  在引擎侧残留为 true（实测确认的显示≠实际）。 */
   private async patchSecondaryModel(info: KapServerInfo): Promise<void> {
     if (this.external || !this.secondaryModel) return;
+    const cfg = this.secondaryModel;
+    const model = typeof cfg.payload.default_model === 'string' ? cfg.payload.default_model : '';
+    if (!model) return;
+    const wantForce = cfg.payload.force === true;
     try {
-      const res = await fetch(`${info.origin}/api/v1/config`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ secondary_model: this.secondaryModel.payload }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const body = (await res.json()) as { code?: number; msg?: string };
-      if (!res.ok || body.code !== 0) {
-        log.warn('host.kap', 'secondary model PATCH rejected', { status: res.status, code: body.code, msg: body.msg });
+      // 先读现状：池子是否存在决定了唯一合法的 wire 形态（且池子删不掉，只能顺从）。
+      const current = await this.readSecondaryModel(info);
+      const pool = current?.models;
+      const hasPool = !!pool && Object.keys(pool).length > 0;
+      const body: Record<string, unknown> = hasPool
+        // 有池子：force 必须为 false（与池互斥），并把目标别名补进池键。
+        ? { default_model: model, force: false, models: { ...pool, [model]: pool[model] ?? '' } }
+        : { default_model: model, force: wantForce };
+      if (hasPool && wantForce) {
+        log.warn('host.kap', 'secondary model force requested but pool exists — force downgraded to false', {
+          model,
+          poolKeys: Object.keys(pool!).length,
+        });
+      }
+      const rejected = await this.postSecondaryModel(info, body);
+      if (rejected) {
+        log.warn('host.kap', 'secondary model PATCH rejected', { status: rejected.status, code: rejected.code, msg: rejected.msg });
       } else {
-        log.info('host.kap', 'secondary model PATCH applied', { key: this.secondaryModel.key });
+        log.info('host.kap', 'secondary model PATCH applied', { key: cfg.key, pool: hasPool, force: body.force === true });
+      }
+      // 无论成败都回读：被拒时 liveSecondary 保留真实（旧的）状态，UI 才不会谎报已生效。
+      let live = await this.refreshLiveSecondary(info);
+      // **写后自愈**：读-改-写之间存在窗口 —— 引擎可能在此期间重载 config.toml
+      //（用户手改文件 / 别处写入），于是刚 POST 的 force 落进了「此刻才出现」的池子，
+      // 组成引擎明令禁止的 force+models（子代理派发时抛 CONFIG_INVALID）。
+      // 实测可复现（2026-10-04）。这里**只纠正一次**：把 force 降级并把池键补齐，
+      // 不做循环重试（真正的持续竞争应由用户停手，不是无限打服务端）。
+      if (live?.force === true && live.hasPool) {
+        log.warn('host.kap', 'secondary model became force+pool after write — correcting once', { model });
+        const fixPool = await this.readSecondaryModel(info);
+        const fixModels = fixPool?.models ?? {};
+        const corrected = await this.postSecondaryModel(info, {
+          default_model: model,
+          force: false,
+          models: { ...fixModels, [model]: fixModels[model] ?? '' },
+        });
+        if (corrected) {
+          log.warn('host.kap', 'secondary model correction rejected', { code: corrected.code, msg: corrected.msg });
+        }
+        live = await this.refreshLiveSecondary(info);
       }
     } catch (err) {
       log.warn('host.kap', 'secondary model PATCH failed', { detail: err instanceof Error ? err.message : String(err) });
     }
+  }
+
+  /** 单次 POST [secondary_model]。成功返回 undefined；被拒返回状态码与消息。 */
+  private async postSecondaryModel(
+    info: KapServerInfo,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; code?: number; msg?: string } | undefined> {
+    const res = await fetch(`${info.origin}/api/v1/config`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ secondary_model: body }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const resBody = (await res.json()) as { code?: number; msg?: string };
+    if (!res.ok || resBody.code !== 0) return { status: res.status, code: resBody.code, msg: resBody.msg };
+    return undefined;
+  }
+
+  /** 读 server 当前的 [secondary_model]（PATCH 前判形态用）。失败返回 undefined。 */
+  private async readSecondaryModel(info: KapServerInfo): Promise<{ defaultModel?: string; models?: Record<string, string>; force?: boolean } | undefined> {
+    try {
+      const res = await fetch(`${info.origin}/api/v1/config`, {
+        headers: { Authorization: `Bearer ${info.token}` },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) return undefined;
+      const body = (await res.json()) as { data?: { secondary_model?: unknown }; secondary_model?: unknown };
+      const sec = (body.data?.secondary_model ?? body.secondary_model) as
+        | { defaultModel?: string; models?: Record<string, string>; force?: boolean }
+        | undefined;
+      return sec && typeof sec === 'object' ? sec : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 回读并记录 server 侧实际生效的统一子代理模型（残留在场时 UI 据此如实展示）。
+   *  返回本次读到的实况；读不到时返回上一次已知值（undefined = 从未读到）。 */
+  private async refreshLiveSecondary(info: KapServerInfo): Promise<{ model?: string; hasPool: boolean; force: boolean } | undefined> {
+    const sec = await this.readSecondaryModel(info);
+    if (!sec) {
+      // 读不到 ≠ 没有：保持上一次已知值（避免网络抖动把残留误报成「已清空」）。
+      return this.liveSecondary;
+    }
+    const pool = sec.models;
+    // 引擎的语义：defaultModel 单独存在即隐式单条目池（见 resolveSubagentModelPool）。
+    const effective = sec.defaultModel ?? (sec as { model?: string }).model;
+    this.liveSecondary = {
+      ...(effective ? { model: effective } : {}),
+      hasPool: !!pool && Object.keys(pool).length > 0,
+      force: sec.force === true,
+    };
+    return this.liveSecondary;
   }
 
   private async waitHealthy(origin: string): Promise<void> {
@@ -376,6 +501,9 @@ export class KapServerHost {
     this.info = undefined;
     this.homeKey = '';
     this.external = false;
+    // server 已不在：liveSecondary 是「当前 server 的实际配置」，随之作废。
+    // 保留会让「停掉外部实例」后仍谎报残留（该残留只属于那个已消失的进程）。
+    this.liveSecondary = undefined;
 
     this.generation++;
   }

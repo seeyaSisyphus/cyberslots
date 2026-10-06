@@ -1193,6 +1193,33 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
     await adapter.dispose();
   });
 
+  /**
+   * 计划批注重审（2026-10-04）：KAP approvals 的原生 \`feedback\` 通道。
+   *
+   * 引擎侧实测（@moonshot-ai/kimi-code dist/main.mjs，rejectedApprovalResult）：
+   * feedback 非空时**不 stopTurn**，把「User rejected the plan. Feedback: …」
+   * 作为 tool result 喂回**同一回合**继续修订 —— 与 claude 的 deny message 同构。
+   * 无 feedback 才 stopTurn 收尾并留在 plan 模式。故 reject 必须原样透传 note。
+   */
+  it('★ 计划批注：reject 附 note → approvals 请求体带 feedback 字段（同回合修订）', async () => {
+    const { adapter, as, events, calls } = makeAdapter();
+    as.surfaceApproval(planItem);
+    const req = events.find((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
+    if (!req) throw new Error('missing permission request');
+    adapter.answerPermission(req.requestId, 'reject', '请把第二步拆细一点');
+    await new Promise((r) => setTimeout(r, 0));
+    const call = calls.find((c) => c.path.includes('/approvals/'));
+    expect(call?.body).toEqual({ decision: 'rejected', feedback: '请把第二步拆细一点' });
+    // 无批注的普通拒绝仍是不带 feedback 的原形（引擎据此 stopTurn）。
+    as.surfaceApproval({ ...planItem, approval_id: 'ap-note-empty' });
+    const req2 = events.filter((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request')[1];
+    adapter.answerPermission(req2!.requestId, 'reject');
+    await new Promise((r) => setTimeout(r, 0));
+    const call2 = calls.filter((c) => c.path.includes('/approvals/')).at(-1);
+    expect(call2?.body).toEqual({ decision: 'rejected' });
+    await adapter.dispose();
+  });
+
   it('交互会话：plan_review 照旧出卡且 plan 全文进 body（既有行为不回退）', async () => {
     const { adapter, as, events } = makeAdapter();
     as.surfaceApproval(planItem);

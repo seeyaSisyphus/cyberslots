@@ -15,7 +15,9 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
+  WorkflowAgentTranscript,
+} from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
 import { inferDeathHypothesis } from '@shared/bootTrace';
@@ -36,6 +38,7 @@ import {
   type RemoteFsListing,
     type RemoteFsNode,
     type RemoteFsTreeResult,
+    type RemoteFsResolveResult,
     type RemoteFileContent,
     type RemoteGitStatusResult,
     type RemoteGitBaseContent,
@@ -108,7 +111,7 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
 import type { WebPushService } from './webPushService';
 import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
-import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, writeFileChecked } from '../fs/fsService';
+import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
@@ -256,6 +259,13 @@ function str(v: unknown, name: string, max = 4096): string {
  *  明确的 RPC 错误才是正确处置。（病态情形如大量控制字符被 JSON 转义成 `\uXXXX`
  *  可达 6 字节/码元并越过硬闸，但那同样只来自异常客户端，1009 断连可接受。） */
 export const MAX_SEND_TEXT_CHARS = 8 * 1024 * 1024;
+
+/** `approval.respond` 的 note（自定义回答/批注原文）上限。
+ *
+ *  超限**显式拒收**而不是静默 `slice`：批注清单被截断而 UI 报「已发送」，
+ *  是「批注丢了但用户不知道」的最隐蔽形态（长计划的多条批注很容易越过此线）。
+ *  8000 字符足够容纳数十条锚定批注 + 自由附言。 */
+export const MAX_APPROVAL_NOTE_CHARS = 8_000;
 
 /** `race.create` 的 prompt 上限（**有意保留，非遗漏**）：赛马 prompt 会扇出到最多
  *  6 个角色会话（racerA/B/C + judge/builder/auditor），8M × 6 的引擎上下文与落盘
@@ -1053,6 +1063,8 @@ export class RpcHandler {
         return this.raceMessages(params);
       case 'race.messageBody':
         return this.raceMessageBody(params);
+      case 'race.workflowTranscript':
+        return await this.raceWorkflowTranscript(params);
       case 'race.stop':
         return this.raceStop(params);
       case 'race.resume':
@@ -1095,6 +1107,8 @@ export class RpcHandler {
         return this.sessionGetMeta(params);
       case 'session.getMessages':
         return this.sessionGetMessages(params);
+      case 'session.workflowTranscript':
+        return await this.sessionWorkflowTranscript(params);
       case 'session.messageBody':
         return this.sessionMessageBody(params);
         case 'session.getMessagesTail':
@@ -1150,6 +1164,8 @@ export class RpcHandler {
         return this.fsBrowse(params);
       case 'fs.tree':
         return this.fsTree(params);
+      case 'fs.resolve':
+        return await this.fsResolve(params);
       case 'fs.read':
         return this.fsRead(params);
       case 'fs.exists':
@@ -1857,6 +1873,21 @@ export class RpcHandler {
    *  `*Deferred` 标记，泳道里不提供取回通道就等于把大正文变成不可达。
    *  信任边界与 `race.messages` 完全一致：`requireRace` + 该角色会话 id。 */
   private raceMessageBody(params: Record<string, unknown>): RemoteMessageBody {
+    return this.messageBodyOf(this.raceRoleSessionId(params), params.messageId);
+  }
+
+  /** race.workflowTranscript：赛马泳道内 Workflow 子代理转录的同款按需拉取
+   *  （守卫口径同 `race.messageBody` —— 角色会话被 session 面 4004 拒，泳道必须走 race 面）。 */
+  private async raceWorkflowTranscript(params: Record<string, unknown>): Promise<WorkflowAgentTranscript> {
+    return this.deps.sessions.workflowAgentTranscript(
+      this.raceRoleSessionId(params),
+      str(params.messageId, 'messageId', 64),
+      str(params.agentId, 'agentId', 64),
+    );
+  }
+
+  /** race 面「角色 → 会话 id」解析（race.messageBody / race.workflowTranscript 共用同一信任边界）。 */
+  private raceRoleSessionId(params: Record<string, unknown>): string {
     const { group } = this.requireRace(params.raceId);
     const role = params.role;
     if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
@@ -1864,7 +1895,7 @@ export class RpcHandler {
     }
     const sessionId = group.sessions[role as RaceRole];
     if (!sessionId) throw new RemoteError(4004, 'session not found');
-    return this.messageBodyOf(sessionId, params.messageId);
+    return sessionId;
   }
 
   /** 按 id 取单条 tool_call 的全文正文（两个 RPC 共用；守卫由调用方各自把关）。 */
@@ -1875,6 +1906,15 @@ export class RpcHandler {
       .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
     if (!msg) throw new RemoteError(4000, 'message_not_found');
     return toRemoteMessageBody(msg);
+  }
+
+  /** session.workflowTranscript：手机端展开 Workflow 子代理执行过程时按需拉取逐字转录。
+   *  读盘与路径校验复用 SessionManager（单一真源），此处只做会话守卫 + 委托。 */
+  private async sessionWorkflowTranscript(params: Record<string, unknown>): Promise<WorkflowAgentTranscript> {
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
+    const messageId = str(params.messageId, 'messageId', 64);
+    const agentId = str(params.agentId, 'agentId', 64);
+    return this.deps.sessions.workflowAgentTranscript(meta.id, messageId, agentId);
   }
 
   /** session.selectionSnapshot：手机端点击选区/批注魔法贴时按需拉取快照正文。
@@ -2586,7 +2626,9 @@ export class RpcHandler {
 
   /** session.send 系 fileAttachments（手机端文件魔法贴路径）校验：必须为绝对路径且
    *  落在会话 workspace 根之一（resolveSessionFs 词法边界，与 fs.* 同闸口），
-   *  防手机端越权把任意磁盘文件引为 prompt 附件；返回归一化路径。 */
+   *  防手机端越权把任意磁盘文件引为 prompt 附件；返回归一化路径。
+   *  失败时在 data.path 回带**是哪一条引用**出错：手机端发送失败提示要点名该胶囊，
+   *  否则用户面对多条引用无从判断该删哪个。 */
   private ingestFileAttachments(meta: SessionMeta, raw: unknown): string[] {
     if (raw === undefined || raw === null) return [];
     if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: fileAttachments');
@@ -2596,7 +2638,7 @@ export class RpcHandler {
       try {
         return resolveSessionFs(meta, s).target;
       } catch {
-        throw new RemoteError(-32602, 'invalid_params: file_attachment');
+        throw new RemoteError(-32602, 'invalid_params: file_attachment', { path: s });
       }
     });
   }
@@ -3142,13 +3184,53 @@ export class RpcHandler {
     return listDirs(str(raw, 'path', 1024));
   }
 
+  /**
+   * 会话作用域的**相对路径解析**（只读入口专用）：AI 正文按工作区相对口径书写引用
+   * （`tmp/a.html`），桌面端由 chatStore.resolveSessionFile → fs:resolve →
+   * resolveWorkspaceFile 解析成绝对路径后才进预览；手机端此前整段缺失，相对串直接
+   * 落到 fs.* 的绝对路径闸口（resolveSessionFs）→ 一律 path_not_absolute。
+   *
+   * 解析语义**复用桌面唯一真源** `resolveWorkspaceFile`（相对先按 root 直拼、不中再
+   * 全树模糊定位），严禁在此另写第二套匹配逻辑；结果再过一次 resolveSessionFs 做
+   * 词法边界判定，保证「模糊命中」也绝不越出会话工作区。
+   *
+   * 只给**只读**入口用：写路径（fs.write）不做模糊解析 —— 启发式匹配出的目标不可
+   * 作为写入对象（可能覆盖同名文件），保持「写必须由调用方给出确定绝对路径」。
+   */
+  private async resolveSessionPath(meta: SessionMeta, raw: string): Promise<{ root: string; target: string }> {
+    if (isAbsolute(raw)) return resolveSessionFs(meta, raw);
+    // 相对串也要过 NUL 闸（resolveSessionFs 的那道只在绝对分支生效）。
+    if (raw.includes('\0')) throw new RemoteError(-32602, 'invalid_params: path');
+    const roots = sessionRootsOf(meta);
+    if (roots.length === 0) throw new RemoteError(-32602, 'no_workspace');
+    for (const root of roots) {
+      const found = await resolveWorkspaceFile(root, raw);
+      // 命中即再走一次边界闸口（resolveWorkspaceFile 已限根内，这里是纵深防御）。
+      if (found) return resolveSessionFs(meta, found);
+    }
+    // 失败必须带上**原始引用**：手机端此前只看到一句「在工作区内找不到该文件」，
+    // 无从判断是「引用写错了 / 文件被删了」还是「解析功能又坏了」（实测困惑点）。
+    // data 只放路径摘要（引用本身就是要展示给用户的那串，非正文/非 payload）。
+    throw new RemoteError(-32602, 'file_not_found', { path: raw });
+  }
+
+  /** fs.resolve：把 AI 正文里的相对文件引用解析成工作区内绝对路径。
+   *  手机端在打开预览前调用一次，后续 fs.read / fs.gitBase / fs.exists 全部用解析结果
+   *  （与桌面「先 fsResolve 再预览」同一条链路、同一套解析语义）。 */
+  private async fsResolve(params: Record<string, unknown>): Promise<RemoteFsResolveResult> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const raw = str(params.path, 'path', 1024);
+    const { target } = await this.resolveSessionPath(meta, raw);
+    return { path: target };
+  }
+
 
     /** fs.tree：手机端只读文件树。path 必须在会话 workspace 根内；主进程
      *  listTree 再做 realpath 边界校验。返回目录+文件节点（目录在前、名称排序）。 */
     private async fsTree(params: Record<string, unknown>): Promise<RemoteFsTreeResult> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
-      const { root, target } = resolveSessionFs(meta, raw);
+      const { root, target } = await this.resolveSessionPath(meta, raw);
       try {
         const sub = target === resolve(root) ? '' : relative(root, target);
         const all = await listTree(root, sub);
@@ -3168,7 +3250,7 @@ export class RpcHandler {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
       const full = params.full === true;
-      const { root, target } = resolveSessionFs(meta, raw);
+      const { root, target } = await this.resolveSessionPath(meta, raw);
       try {
         assertInside(root, target);
         const st = await stat(target);
@@ -3195,7 +3277,7 @@ export class RpcHandler {
     private async fsExists(params: Record<string, unknown>): Promise<{ exists: boolean }> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
-      const { root, target } = resolveSessionFs(meta, raw);
+      const { root, target } = await this.resolveSessionPath(meta, raw);
       try {
         assertInside(root, target);
         return { exists: await pathExists(target) };
@@ -3263,7 +3345,7 @@ export class RpcHandler {
     private async fsGitBase(params: Record<string, unknown>): Promise<RemoteGitBaseContent> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
-      const { root, target } = resolveSessionFs(meta, raw);
+      const { root, target } = await this.resolveSessionPath(meta, raw);
       try {
         const g = await gitBaseContent(root, target);
         return { base: g.base != null && g.base.length > DIFF_REMOTE_MAX_CHARS ? g.base.slice(0, DIFF_REMOTE_MAX_CHARS) : g.base, status: g.status };
@@ -3703,7 +3785,13 @@ export class RpcHandler {
     const tracker = this.deps.tracker;
     const sessionId = str(params.sessionId, 'sessionId', 128);
     const requestId = str(params.requestId, 'requestId', 256);
-    const note = typeof params.note === 'string' && params.note.length > 0 ? params.note.slice(0, 8_000) : undefined;
+    // 超限显式拒收（**不得静默截断**）：批注清单/长自定义回答被截断而 UI 报成功，
+    // 是「批注丢了但用户不知道」的最隐蔽形态。上限与 note 语义匹配（8000 字符）。
+    const rawNote = typeof params.note === 'string' && params.note.length > 0 ? params.note : undefined;
+    if (rawNote && rawNote.length > MAX_APPROVAL_NOTE_CHARS) {
+      throw new RemoteError(-32602, `invalid_params: note too long (max ${MAX_APPROVAL_NOTE_CHARS})`);
+    }
+    const note = rawNote;
     const optionId = params.optionId as string | string[] | null | undefined;
 
     const card = tracker.get(sessionId, requestId);
@@ -3972,6 +4060,8 @@ export class RpcHandler {
         heartbeats: typeof o.heartbeats === 'number' && Number.isFinite(o.heartbeats) ? o.heartbeats : null,
         heapPeakMb: typeof o.heapPeakMb === 'number' && Number.isFinite(o.heapPeakMb) ? o.heapPeakMb : null,
         deviceMemory: typeof o.deviceMemory === 'number' && Number.isFinite(o.deviceMemory) ? o.deviceMemory : null,
+        // hbStopped：心跳为何停止。null/缺失 = 从未走过 pagehide ⇒ 进程被直接终止。
+        hbStopped: o.hbStopped === 'unload' || o.hbStopped === 'bfcache' ? o.hbStopped : null,
         // 死因假说（诊断辅助，不参与崩溃分类）：把上面几个数字直接收敛成结论，
         // 免去每次人工比对。判据见 @shared/bootTrace 的 inferDeathHypothesis。
         hypothesis: inferDeathHypothesis({
@@ -3981,6 +4071,7 @@ export class RpcHandler {
           deviceMemory: typeof o.deviceMemory === 'number' ? o.deviceMemory : undefined,
           lastMarkAt: lastMarkAt ?? undefined,
           lastMark: typeof o.lastMark === 'string' ? o.lastMark : undefined,
+          hbStopped: o.hbStopped === 'unload' || o.hbStopped === 'bfcache' ? o.hbStopped : undefined,
         }),
         navType: typeof o.navType === 'string' ? o.navType.slice(0, 16) : '',
         mode: typeof o.mode === 'string' ? o.mode.slice(0, 16) : '',

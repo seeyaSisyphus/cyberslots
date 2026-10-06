@@ -23,7 +23,7 @@ import type {
   ToolCallStatus,
   UnifiedMessage,
 } from './types';
-import { PLAN_MODE_SUPPORT } from './types';
+import { planModeSupported } from './types';
 import { pendingQuestionInsertIndex } from './messageOrder';
 import { buildErrorDetail } from './errorDetail';
 
@@ -33,6 +33,8 @@ export interface FoldCtx {
   engine?: EngineId;
   /** turn_end 盖章：回合发生时的模型 id。 */
   modelId?: string;
+  /** 会话 agentPreset（仅 dsh 有值）：Plan 闸口按 preset 分档（planModeSupported）。 */
+  agentPreset?: string;
   /** 历史死参（旧 foldMessage 的 stamp.effort）：turn_end 从不写它，保留只是
    *  让旧调用形状（渲染层别名 foldMessage）编译兼容。 */
   effort?: string;
@@ -494,6 +496,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             multiSelect: event.multiSelect,
             canBack: event.canBack,
             body: event.body,
+            planReviewIntent: event.planReviewIntent,
             options: event.options,
             answeredOptionId: undefined,
             answeredOptionIds: undefined,
@@ -526,6 +529,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
               multiSelect: event.multiSelect,
               canBack: event.canBack,
               body: event.body,
+              planReviewIntent: event.planReviewIntent,
               options: event.options,
               createdAt: now,
             }
@@ -726,8 +730,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // plan→build 切换（plan_exit approved / 用户发消息触发）：自动标记有
       // planExitRequestId 的 planDoc 卡为已实施（按钮消失）。
       // ctx.planMode 是事件生效前的旧值；引擎不支持 plan 轴时按 false 收敛
-      //（PLAN_MODE_SUPPORT 卡口；dsh 恒 false —— 本程序未接其 plan 通道）。
-      const effective = ctx?.engine && !PLAN_MODE_SUPPORT[ctx.engine] ? false : event.planMode;
+      //（planModeSupported 卡口：dsh 按 preset 分档，minimal 收敛 false）。
+      const effective = ctx?.engine && !planModeSupported(ctx.engine, ctx.agentPreset) ? false : event.planMode;
       if (effective || !ctx?.planMode) return messages;
       if (!messages.some((m) => m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented)) {
         return messages;

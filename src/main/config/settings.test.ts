@@ -138,6 +138,19 @@ describe('browserUse.devtoolsWhitelist 消毒', () => {
   });
 });
 
+describe('browser.pageNotifications 消毒', () => {
+  it('新装与老配置缺字段 → 默认 true（默认抓取网页通知）', () => {
+    expect(storeWith(undefined).get().browser.pageNotifications).toBe(true);
+    expect(storeWith({ browser: { tabLimit: 5 } }).get().browser.pageNotifications).toBe(true);
+  });
+
+  it('显式 false 保留；非法值回落默认 true', () => {
+    expect(storeWith({ browser: { pageNotifications: false } }).get().browser.pageNotifications).toBe(false);
+    expect(storeWith({ browser: { pageNotifications: 'no' } }).get().browser.pageNotifications).toBe(true);
+    expect(storeWith({ browser: { pageNotifications: 1 } }).get().browser.pageNotifications).toBe(true);
+  });
+});
+
 describe('subagentRoles 消毒与默认', () => {
   it('新装默认空表（零配置零入口）', () => {
     expect(storeWith(undefined).get().subagentRoles).toEqual({});

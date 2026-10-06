@@ -12,7 +12,7 @@ import type { EngineId } from '@shared/types';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
 import { useChatStore, type SettingEffectItem } from '../store/chatStore';
-import { useDockWebInset } from '../hooks/useDockWebInset';
+import { useTopOverlaySlot } from '../store/topOverlayStore';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandMark } from './brand';
 import { IconButton } from './IconButton';
@@ -77,19 +77,20 @@ export default function SettingEffectToast(): JSX.Element | null {
     if (notice) lastNotice.current = notice;
   }, [notice]);
 
-  // airspace 避让：dock「网页」tab 在屏时右缘左移一个面板宽，避免整个角标
-  // 落进原生 WebContentsView 区域被盖住（view 不在屏时 inset=0 原位不动）。
-  // 注意必须在下方所有 early return 之前调用：条件 hook 会破坏 React Hooks
-  // 顺序（气泡出现/消失时 hook 数量变化 → #310 整树卸载黑屏，2026-08-27 事故）。
-  const dockInset = useDockWebInset();
+  // 顶部通知位单槽仲裁（替代旧 airspace 右移避让）：顶部居中同时避开右侧
+  // WebContentsView 与底部 Composer，无需再看 dock 脸色。**必须在下方所有
+  // early return 之前调用**：条件 hook 会破坏 React Hooks 顺序（#310 整树卸载，
+  // 2026-08-27 事故）。
+  const granted = useTopOverlaySlot('settingEffect', menuOpen && notice != null);
 
   useEffect(() => {
-    if (!notice) return;
+    // 只在真正拿到顶部槽位时才起倒计时（被压住期间计时会让提示在可见前就消失）。
+    if (!notice || !granted) return;
     const timer = setTimeout(() => dismiss(), SETTING_EFFECT_MS);
     return () => clearTimeout(timer);
-  }, [notice, dismiss]);
+  }, [notice, granted, dismiss]);
 
-  if (!menuOpen) return null;
+  if (!menuOpen || !granted) return null;
   const shown = notice ?? lastNotice.current;
   if (!shown) return null;
 
@@ -97,27 +98,28 @@ export default function SettingEffectToast(): JSX.Element | null {
     <div
       role="status"
       aria-live="polite"
-      style={{ right: 20 + dockInset }}
-      className={`pointer-events-auto group fixed bottom-20 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl ${
+      className={`pointer-events-none fixed inset-x-0 top-12 z-[70] flex justify-center px-4 select-none ${
         leaving ? 'pop-out pointer-events-none' : 'pop-in'
       }`}
     >
-      <div className="flex items-center gap-1.5 border-b border-line/50 px-3 py-2">
-        <BrandMark size={16} className="shrink-0 self-center text-accent" />
-        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
-          {t('settingEffectTitle', { item: t(ITEM_NAME_KEYS[shown.item]) })}
-        </span>
-        {/* 关闭按钮：图标按钮需 aria-label（无可见文字） */}
-        <IconButton
-          onClick={dismiss}
-          bare
-          label={t('close')}
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-hover hover:text-ink focus-visible:opacity-100 group-hover:opacity-100"
-        >
-          <X size={14} />
-        </IconButton>
+      <div className="pointer-events-auto group w-full max-w-[560px] rounded-2xl border border-line bg-bg-panel shadow-2xl">
+        <div className="flex items-center gap-1.5 border-b border-line/50 px-3 py-2">
+          <BrandMark size={16} className="shrink-0 self-center text-accent" />
+          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
+            {t('settingEffectTitle', { item: t(ITEM_NAME_KEYS[shown.item]) })}
+          </span>
+          {/* 关闭按钮：图标按钮需 aria-label（无可见文字） */}
+          <IconButton
+            onClick={dismiss}
+            bare
+            label={t('close')}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-hover hover:text-ink focus-visible:opacity-100 group-hover:opacity-100"
+          >
+            <X size={14} />
+          </IconButton>
+        </div>
+        <p className="line-clamp-2 px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">{t(effectBodyKey(shown.engine, shown.item))}</p>
       </div>
-      <p className="px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">{t(effectBodyKey(shown.engine, shown.item))}</p>
     </div>
   );
 }

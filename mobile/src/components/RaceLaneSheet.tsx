@@ -17,7 +17,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleAlert, X } from 'lucide-react';
 
-import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from '../rpc/protocol';
+import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -32,7 +32,9 @@ import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { StreamPane } from './StreamPane';
-import { SessionIdContext, MessageBodyFetcherContext } from './sessionScope';
+import { SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
+import { isPlanReviewSurface } from '@shared/planAnnotation';
+import { client } from '../store/remoteStore';
 import { copyText } from '../services/clipboard';
 
 const EMPTY_MESSAGES: RemoteMessage[] = [];
@@ -162,7 +164,7 @@ export default function RaceLaneSheet({
   const meta = [cfg?.engine, modelText, cfg?.effort].filter(Boolean).join(' · ');
   const roleLabel = shownRole ? t(MOBILE_ROLE_KEYS[shownRole]) : '';
   const firstLoad = fetchState === 'loading';
-  const planDock = Boolean(approvalCard?.planReview || approvalCard?.planDocument);
+  const planDock = Boolean(approvalCard && isPlanReviewSurface(approvalCard));
 
   return (
     <>
@@ -233,6 +235,20 @@ export default function RaceLaneSheet({
               : null
           }
         >
+        {/* Workflow 子代理转录同款：泳道内「查看执行过程」走 race.workflowTranscript
+            （角色会话被 session 面守卫 4004 拒；无覆盖时 TurnParts 回退会话面通道）。 */}
+        <WorkflowTranscriptFetcherContext.Provider
+          value={
+            shownRole
+              ? (messageId, agentId) =>
+                  client.call<RemoteWorkflowAgentTranscript>(
+                    'race.workflowTranscript',
+                    { raceId, role: shownRole, messageId, agentId },
+                    30_000,
+                  )
+              : null
+          }
+        >
         <StreamPane items={items} ctx={ctx} scrollKey={laneKey} before={
             laneApprovals.length > 0 && (
               <button
@@ -286,6 +302,7 @@ export default function RaceLaneSheet({
               </div>
             )}
         />
+        </WorkflowTranscriptFetcherContext.Provider>
         </MessageBodyFetcherContext.Provider>
         </SessionIdContext.Provider>
       </Sheet>

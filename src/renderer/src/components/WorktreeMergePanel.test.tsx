@@ -124,6 +124,7 @@ beforeEach(() => {
     sessions: [wtSession()],
     activeSessionId: 's-wt',
     worktreeMergeSessionId: 's-wt',
+    worktreeMergeActionError: {},
     sendPromptTo: mockSend,
   });
   window.cyberslots = {
@@ -306,6 +307,56 @@ describe('WorktreeMergePanel', () => {
     expect((document.body.querySelector('input') as HTMLInputElement | null)?.value ?? '').toBe('');
   });
 
+  it('apply 行级冲突失败上常驻卡：precheck 成功不清卡（闪失根治），机器前缀剥成徽标，「知道了」可清', async () => {
+    mockPrecheck.mockResolvedValue(precheckOf([entry()]));
+    mockApply.mockResolvedValue({
+      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'error', error: 'WORKTREE_MERGE_FAILED: 源目录的未提交改动与本次合流在同一文件行级冲突，合流未执行、一切已恢复原状。请在源目录提交或 stash 这些改动后重试：\nsrc/main/config/settings.ts\nsrc/shared/types.ts' }],
+      conflicted: false,
+      readyToFinalize: false,
+    } satisfies WorktreeMergeApplyResult);
+
+    await mount();
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '合并回 main').click();
+    });
+
+    // 失败后 precheck 已重跑成功（旧实现「闪失」的触发条件），常驻卡仍在
+    expect(mockPrecheck.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(document.body.textContent).toContain('上次合流动作未执行');
+    expect(document.body.textContent).toContain('源目录的未提交改动与本次合流在同一文件行级冲突');
+    expect(document.body.textContent).not.toContain('WORKTREE_MERGE_FAILED:');
+    expect(useChatStore.getState().worktreeMergeActionError['s-wt']?.msg).toContain('行级冲突');
+
+    // 文件清单**逐行渲染**（不再被 HTML 折叠成一行 + break-all 从中间截断）
+    const list = document.querySelector('[data-testid="worktree-file-list"]');
+    expect(list).not.toBeNull();
+    expect(list!.querySelectorAll('div').length).toBe(2);
+    expect(list!.textContent).toContain('src/main/config/settings.ts');
+    expect(list!.textContent).toContain('src/shared/types.ts');
+
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '知道了').click();
+    });
+    expect(document.body.textContent).not.toContain('上次合流动作未执行');
+    expect(useChatStore.getState().worktreeMergeActionError['s-wt']).toBeUndefined();
+  });
+
+  it('面板重开常驻卡仍在（store 键控恢复），「重试」清卡并重新预检', async () => {
+    useChatStore.getState().setWorktreeMergeActionError('s-wt', 'WORKTREE_MERGE_FAILED: 上次失败的现场记录');
+    mockPrecheck.mockResolvedValue(precheckOf([entry()]));
+
+    await mount();
+    expect(document.body.textContent).toContain('上次合流动作未执行');
+    expect(document.body.textContent).toContain('上次失败的现场记录');
+
+    const before = mockPrecheck.mock.calls.length;
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '重试').click();
+    });
+    expect(document.body.textContent).not.toContain('上次合流动作未执行');
+    expect(mockPrecheck.mock.calls.length).toBeGreaterThan(before);
+  });
+
   it('提交成功但合流被源目录脏重叠阻断（blocked 视图）：成功横幅仍展示', async () => {
     const mockQuickCommit = vi.fn(async () => ({
       entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'done' as const, hash: 'abc1234' }],
@@ -326,6 +377,18 @@ describe('WorktreeMergePanel', () => {
 
     expect(document.body.textContent).toContain('已提交「隔离会话」');
     expect(document.body.textContent).toContain('abc1234');
+  });
+
+  it('纯修改型源目录脏重叠（baseAutoStashFiles）：如实披露且视图不阻断（merge 态可发起）', async () => {
+    mockPrecheck.mockResolvedValue(precheckOf([entry({ commitsAhead: 2, baseAutoStashFiles: ['a.ts', 'b.ts'] })]));
+    await mount();
+
+    // 披露文案 + 文件清单呈现；不进 blocked 视图，主按钮可发起合流。
+    expect(document.body.textContent).toContain('自动临时收起');
+    expect(document.body.textContent).toContain('a.ts');
+    expect(document.body.textContent).toContain('b.ts');
+    expect(document.body.textContent).not.toContain('请先在源目录提交或 stash');
+    expect(findButton(document.body as unknown as HTMLDivElement, '合并回 main').disabled).toBe(false);
   });
 
   it('dirty 提交标题输入框一键清空：hover 或 focus 且有内容时浮现，点击清空并保留 focus', async () => {

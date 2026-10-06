@@ -597,6 +597,12 @@ export interface RemoteFsNode {
   dir: boolean;
 }
 
+/** fs.resolve 返回 — 相对文件引用解析出的工作区内绝对路径。手机端在打开预览前
+ *  调用一次，后续 fs.read / fs.gitBase / fs.exists 全部用解析结果。 */
+export interface RemoteFsResolveResult {
+  path: string;
+}
+
 /** fs.tree 返回 — 单层条目超过 5000 时截断（防巨型目录撑破手机 RPC/渲染）。 */
 export interface RemoteFsTreeResult {
   nodes: RemoteFsNode[];
@@ -890,6 +896,8 @@ export type RemoteMessage =
       requestId: string;
       question: string;
       body?: string;
+      /** 引擎声明的计划评审意图（dsh）：纯呈现位（批注 UI / 大抽屉），不参与 planDoc 合成。 */
+      planReviewIntent?: boolean;
       options: PermissionOptionViewLite[];
       multiSelect?: boolean;
       canBack?: boolean;
@@ -945,6 +953,44 @@ export type RemoteMessage =
 /** 手机侧选项视图与桌面 PermissionOptionView 同构（独立命名避免 mobile 拷贝牵连）。 */
 export type PermissionOptionViewLite = PermissionOptionViewFull;
 
+/** 塔（Tower）只读快照 —— 桌面 `TowerSnapshot` 的同构拷贝（契约：RPC 投影
+ *  **不含任何绝对路径**；`worktree` 只给相对名）。字段与桌面逐项对齐，
+ *  `check-reuse.mjs` 的 R3 parity 会校验两侧声明一致。 */
+export interface RemoteTowerSnapshot {
+  status: 'ok' | 'not-initialized' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
+  base?: string;
+  mode?: string;
+  createdAt?: string;
+  missions: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+    branch: string;
+    worktree: string;
+    owner?: string;
+    deps: string[];
+    tasksDone: number;
+    tasksTotal: number;
+    tasksDropped: number;
+    blocker?: string;
+    blockerCount: number;
+  }>;
+  roster: Array<{
+    name: string;
+    kind: string;
+    missionId?: string;
+    reviewTarget?: string;
+    died: boolean;
+    stoppedByUser: boolean;
+    deathStatus?: string;
+  }>;
+  reviewGate: Array<{ target: string; round: number; status: string; merge: string }>;
+  inboxCount: number;
+  findingsCount: number;
+  readAt: number;
+}
+
 export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
    *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
@@ -967,6 +1013,14 @@ export interface SessionRuntimeView {
    *  ShadowGitPill 的数据源；缺省 = 未拒用。与 bg 同源：事件喂值 + 冷启动
    *  回落 SessionManager 的进程内记忆（事件在连接之前发生过也能补上）。 */
   shadowRefusal?: ShadowRefusal;
+  /** 塔（Tower）开关（kimi 原生；tower.update 事件喂值）。缺省 = 未开塔。 */
+  tower?: boolean;
+  /** 塔只读快照（手机端 TowerPill 数据源）。与 bg / shadowRefusal 同源：
+   *  事件喂值 + 冷启动回落主进程快照缓存。
+   *  **已剥除绝对路径**（快照本身只含 worktree 相对名）。 */
+  towerSnapshot?: RemoteTowerSnapshot;
+  /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
+  towerRunning?: number;
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，见 effort 解析口径）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
@@ -1153,6 +1207,8 @@ export interface PendingApproval {
   multiSelect?: boolean;
   canBack?: boolean;
   planReview?: boolean;
+  /** 引擎声明的计划评审意图（dsh）：纯呈现位，不参与 planDoc 合成。 */
+  planReviewIntent?: boolean;
   /** opencode plan_exit 拦截产物：body=计划全文，只提供一个「按此计划实施」动作（无拒绝按钮，同桌面） */
   planDocument?: boolean;
   title: string;

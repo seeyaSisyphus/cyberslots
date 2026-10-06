@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -114,7 +114,7 @@ describe('合流：基线未动（纯 ff 路径）', () => {
     expect(applied.entries[0]!.status).toBe('ready');
     expect(applied.readyToFinalize).toBe(true);
 
-    const newTip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip: newTip } = await worktreeService.mergeFinalizeEntry(e);
     expect(newTip).toBe(taskTip);
     expect(branchTip(repo, 'main')).toBe(taskTip); // 源仓 main 已前进
     expect(readFileSync(join(repo, 'b.txt'), 'utf8')).toBe('from task'); // 工作树同步
@@ -131,7 +131,7 @@ describe('合流：基线未动（纯 ff 路径）', () => {
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
     const taskTip = commitIn(e.path, 'b.txt', 'from task', 'task work');
-    const newTip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip: newTip } = await worktreeService.mergeFinalizeEntry(e);
     expect(newTip).toBe(taskTip);
     // 防线场景：finalize 通过后、cleanup 前检出被塞了未提交改动（外部终端/另一实例）。
     writeFileSync(join(e.path, 'dirty.txt'), 'uncommitted');
@@ -152,7 +152,7 @@ describe('合流：基线未动（纯 ff 路径）', () => {
     const pre = await worktreeService.mergePrecheck(wt);
     expect(pre.entries[0]!.baseCheckedOutAt).toBeNull();
 
-    const newTip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip: newTip } = await worktreeService.mergeFinalizeEntry(e);
     expect(branchTip(repo, 'main')).toBe(taskTip);
     expect(newTip).toBe(taskTip);
     expect(git(repo, ['branch', '--show-current'])).toBe('dev'); // 源仓工作树未被碰
@@ -196,7 +196,7 @@ describe('合流：基线已动', () => {
     expect(applied.entries[0]!.status).toBe('merged');
     expect(applied.readyToFinalize).toBe(true);
 
-    const newTip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip: newTip } = await worktreeService.mergeFinalizeEntry(e);
     expect(branchTip(repo, 'main')).toBe(newTip);
     expect(newTip).not.toBe(taskTip); // 合并提交取代了任务 tip
     expect(readFileSync(join(repo, 'task.txt'), 'utf8')).toBe('task');
@@ -235,7 +235,7 @@ describe('合流：基线已动', () => {
     git(e.path, ['add', 'a.txt']);
     git(e.path, ['commit', '--no-edit']);
 
-    const newTip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip: newTip } = await worktreeService.mergeFinalizeEntry(e);
     expect(branchTip(repo, 'main')).toBe(newTip);
     expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('resolved');
     await worktreeService.mergeCleanupEntry(e, newTip);
@@ -276,7 +276,7 @@ describe('合流：闸口与直通', () => {
     // 清掉脏文件后可正常走完
     git(e.path, ['add', '.']);
     git(e.path, ['commit', '-m', 'dirty committed']);
-    const tip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip } = await worktreeService.mergeFinalizeEntry(e);
     await worktreeService.mergeCleanupEntry(e, tip);
   });
 
@@ -291,7 +291,7 @@ describe('合流：闸口与直通', () => {
     expect(applied.entries[0]!.status).toBe('noop');
     expect(applied.readyToFinalize).toBe(true);
     // head == baseTip → finalize 无动作幂等
-    const tip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip } = await worktreeService.mergeFinalizeEntry(e);
     expect(tip).toBe(branchTip(repo, 'main'));
     await worktreeService.cleanup(wt); // 无提交 → 分支随检出删
     expect(branchExists(repo, e.branch)).toBe(false);
@@ -424,25 +424,36 @@ describe('fork 隔离会话 = 开新方向（forkFrom）', () => {
   });
 });
 
-describe('源目录脏重叠预检（baseDirtyFiles）', () => {
-  it('基分支检出处有与合流重叠的未提交改动 → 预检点名且 mergeable=false；清掉后放行', async () => {
+describe('源目录脏重叠预检与自动 stash（baseDirtyFiles / baseAutoStashFiles）', () => {
+  it('纯修改型重叠：预检进 baseAutoStashFiles 且 mergeable=true；行级冲突 finalize 全回滚；提交后放行', async () => {
     const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']); // 行尾稳定（本机全局 autocrlf=true 会在 ff 检出时转 CRLF）
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
+    const before = branchTip(repo, 'main');
     commitIn(e.path, 'a.txt', 'task version', 'task edits a'); // 合流会触及 a.txt
     writeFileSync(join(repo, 'a.txt'), 'user local dirty'); // 源目录同文件未提交
 
     const pre = await worktreeService.mergePrecheck(wt);
-    expect(pre.entries[0]!.baseDirtyFiles).toEqual(['a.txt']);
-    expect(pre.mergeable).toBe(false);
-    // finalize 的兜底文案也是友好的（git 原生拒绝被包装）
-    await expect(worktreeService.mergeFinalizeEntry(e)).rejects.toThrow(/源目录/);
+    // 纯修改型重叠不再阻断：进自动 stash 通道披露位，硬阻断位为空。
+    expect(pre.entries[0]!.baseAutoStashFiles).toEqual(['a.txt']);
+    expect(pre.entries[0]!.baseDirtyFiles).toBeUndefined();
+    expect(pre.mergeable).toBe(true);
+
+    // 单行文件双方都改 = 行级真冲突 → finalize 自动 stash → ff → apply 冲突 →
+    // 全回滚：ref 不动、用户改动字节级复原、stash 栈干净。
+    await expect(worktreeService.mergeFinalizeEntry(e)).rejects.toThrow(/行级冲突/);
+    expect(branchTip(repo, 'main')).toBe(before);
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('user local dirty');
+    expect(git(repo, ['status', '--porcelain'])).toMatch(/^\s*M a\.txt$/); // 测试 helper 整段 trim 吃掉前导空格
+    expect(git(repo, ['stash', 'list'])).toBe('');
 
     // 源目录提交掉脏改动后放行
     git(repo, ['add', '.']);
     git(repo, ['commit', '-m', 'user local work']);
     const pre2 = await worktreeService.mergePrecheck(wt);
     expect(pre2.entries[0]!.baseDirtyFiles).toBeUndefined();
+    expect(pre2.entries[0]!.baseAutoStashFiles).toBeUndefined();
     expect(pre2.mergeable).toBe(true);
     // 基线已前进 → 走 worktree 内 merge 正常链路
     const applied = await worktreeService.mergeApply(wt);
@@ -452,8 +463,68 @@ describe('源目录脏重叠预检（baseDirtyFiles）', () => {
       git(e.path, ['add', 'a.txt']);
       git(e.path, ['commit', '--no-edit']);
     }
-    const tip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip } = await worktreeService.mergeFinalizeEntry(e);
     await worktreeService.mergeCleanupEntry(e, tip);
+  });
+
+  it('行级不相交的修改型重叠：自动收起 → ff → 恢复，双方改动都保住且 stash 栈干净', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']); // 行尾稳定
+    // a.txt 扩成多行：任务改首行，用户改末行（行级不相交，3-way 可干净合并）。
+    writeFileSync(join(repo, 'a.txt'), 'l1\nl2\nl3\nl4\nl5\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'multi-line']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(e.path, 'a.txt', 'TASK\nl2\nl3\nl4\nl5\n', 'task edits l1');
+    writeFileSync(join(repo, 'a.txt'), 'l1\nl2\nl3\nl4\nUSER\n'); // 源目录未提交改动
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseAutoStashFiles).toEqual(['a.txt']);
+    expect(pre.mergeable).toBe(true);
+
+    const fin = await worktreeService.mergeFinalizeEntry(e);
+    expect(fin.autoStashed).toEqual(['a.txt']);
+    expect(branchTip(repo, 'main')).toBe(fin.tip); // 基线已前进
+    // 双方改动都在：合流内容 + 用户未提交改动（文件仍保持脏态，内容归用户处置）
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('TASK\nl2\nl3\nl4\nUSER\n');
+    expect(git(repo, ['status', '--porcelain'])).toMatch(/^\s*M a\.txt$/); // helper trim 吃掉前导空格
+    expect(git(repo, ['stash', 'list'])).toBe(''); // 验证干净后已 drop，不残留
+    await worktreeService.mergeCleanupEntry(e, fin.tip);
+  });
+
+  it('类型对撞（合流新增 ∩ 源目录未跟踪同名文件）维持手动阻断，现场零改动', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const before = branchTip(repo, 'main');
+    commitIn(e.path, 'new.txt', 'task adds', 'task');
+    writeFileSync(join(repo, 'new.txt'), 'user untracked'); // 同名未跟踪文件
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseDirtyFiles).toEqual(['new.txt']);
+    expect(pre.entries[0]!.baseAutoStashFiles).toBeUndefined();
+    expect(pre.mergeable).toBe(false);
+    await expect(worktreeService.mergeFinalizeEntry(e)).rejects.toThrow(/类型对撞/);
+    // 零改动：ref 不动、未跟踪文件原样、stash 栈未被动过
+    expect(branchTip(repo, 'main')).toBe(before);
+    expect(readFileSync(join(repo, 'new.txt'), 'utf8')).toBe('user untracked');
+    expect(git(repo, ['stash', 'list'])).toBe('');
+    await worktreeService.cleanup(wt);
+  });
+
+  it('用户侧删除 ∩ 合流修改 = 类型对撞（modify/delete），维持手动阻断', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(e.path, 'a.txt', 'task version', 'task edits a');
+    git(repo, ['rm', '-q', 'a.txt']); // 源目录已暂存删除（xy = 'D '）
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseDirtyFiles).toEqual(['a.txt']);
+    expect(pre.entries[0]!.baseAutoStashFiles).toBeUndefined();
+    expect(pre.mergeable).toBe(false);
+    await worktreeService.cleanup(wt);
   });
 
   it('不重叠的源目录脏改动不阻断', async () => {
@@ -465,10 +536,228 @@ describe('源目录脏重叠预检（baseDirtyFiles）', () => {
 
     const pre = await worktreeService.mergePrecheck(wt);
     expect(pre.entries[0]!.baseDirtyFiles).toBeUndefined();
+    expect(pre.entries[0]!.baseAutoStashFiles).toBeUndefined();
     expect(pre.mergeable).toBe(true);
-    const tip = await worktreeService.mergeFinalizeEntry(e); // 不重叠 → ff 直接成功
+    const { tip } = await worktreeService.mergeFinalizeEntry(e); // 不重叠 → ff 直接成功
     expect(branchTip(repo, 'main')).toBe(tip);
     await worktreeService.mergeCleanupEntry(e, tip);
+  });
+
+  it('基线超前分叉：base 独走的新增/修改文件脏在源目录不算重叠（两点 diff 反向 D/M 假阻断回归）', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']); // 行尾稳定（本机全局 autocrlf=true 会在 ff 检出时转 CRLF）
+    // 分叉前底子：a.txt 多行（任务改首行、用户改末行，行级不相交）+ base 稍后会改的文件
+    writeFileSync(join(repo, 'a.txt'), 'l1\nl2\nl3\nl4\nl5\n');
+    writeFileSync(join(repo, 'base-changed.txt'), 'v1\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'fork base']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex'); // 分叉点
+    const e = wt.entries[0]!;
+    commitIn(e.path, 'a.txt', 'TASK\nl2\nl3\nl4\nl5\n', 'task edits l1'); // 分支自身改动
+    // 分叉后基线独走：新增 base-new.txt（两点 diff 反向呈 D）+ 改 base-changed.txt（反向 M）
+    commitIn(repo, 'base-new.txt', 'base adds\n', 'base adds file');
+    commitIn(repo, 'base-changed.txt', 'v2\n', 'base edits file');
+    // 源目录脏：a.txt 未暂存（真重叠，自动通道）；base 独走文件也脏——未暂存 + 已暂存
+    // 各一（旧两点口径会把它们虚拟成「合流删除 ∩ 脏」「合流修改 ∩ 已暂存」双重误阻断）。
+    writeFileSync(join(repo, 'a.txt'), 'l1\nl2\nl3\nl4\nUSER\n');
+    writeFileSync(join(repo, 'base-new.txt'), 'user dirty on base-added\n');
+    writeFileSync(join(repo, 'base-changed.txt'), 'user staged content\n');
+    git(repo, ['add', 'base-changed.txt']);
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseMoved).toBe(true); // 基线确已超前（分叉态成立）
+    expect(pre.entries[0]!.baseAutoStashFiles).toEqual(['a.txt']); // 只剩分支自身改动 ∩ 脏
+    expect(pre.entries[0]!.baseDirtyFiles).toBeUndefined(); // base 独走文件一概不算重叠
+    expect(pre.mergeable).toBe(true);
+
+    // 全链路走通：apply 追平基线 → finalize 自动通道只收 a.txt → ff → 恢复。
+    const applied = await worktreeService.mergeApply(wt);
+    expect(['merged', 'ready']).toContain(applied.entries[0]!.status);
+    const fin = await worktreeService.mergeFinalizeEntry(e);
+    expect(fin.autoStashed).toEqual(['a.txt']);
+    expect(branchTip(repo, 'main')).toBe(fin.tip);
+    // 三方现场全保住：合流内容 + 用户未暂存改动 + base 独走文件的脏态/暂存态原样。
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('TASK\nl2\nl3\nl4\nUSER\n');
+    expect(readFileSync(join(repo, 'base-new.txt'), 'utf8')).toBe('user dirty on base-added\n');
+    expect(readFileSync(join(repo, 'base-changed.txt'), 'utf8')).toBe('user staged content\n');
+    const st = git(repo, ['status', '--porcelain']);
+    expect(st).toMatch(/M a\.txt/);
+    expect(st).toMatch(/^M {2}base-changed\.txt$/m); // 暂存态未被碰（不在合流触及集内）
+    expect(st).toMatch(/M base-new\.txt/);
+    expect(git(repo, ['stash', 'list'])).toBe('');
+    await worktreeService.mergeCleanupEntry(e, fin.tip);
+  });
+});
+
+describe('自动 stash 通道的数据安全加固（暂存态 / 字面量路径 / ignored / 未跟踪目录）', () => {
+  it('已暂存改动（M ）不进自动通道：手动阻断，暂存态绝不被静默降级为未暂存', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const before = branchTip(repo, 'main');
+    commitIn(e.path, 'a.txt', 'task version', 'task edits a');
+    writeFileSync(join(repo, 'a.txt'), 'user staged');
+    git(repo, ['add', 'a.txt']); // 已暂存（xy = 'M '）
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseDirtyFiles).toEqual(['a.txt']); // 归 hard，不进 autoStash
+    expect(pre.entries[0]!.baseAutoStashFiles).toBeUndefined();
+    expect(pre.mergeable).toBe(false);
+
+    await expect(worktreeService.mergeFinalizeEntry(e)).rejects.toThrow(/类型对撞/);
+    expect(branchTip(repo, 'main')).toBe(before);
+    // 暂存态原样：内容不变 + 仍在 index（`M  ` 双空格 = 已暂存，未被降级成 ` M`）
+    expect(git(repo, ['status', '--porcelain'])).toBe('M  a.txt');
+    expect(git(repo, ['stash', 'list'])).toBe('');
+    await worktreeService.cleanup(wt);
+  });
+
+  it('含 glob 元字符的路径（[ ]）按字面量处置：回滚绝不误删同名兄弟文件', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    // 兄弟文件 a1.txt（已跟踪、干净）与合流新增的 a[1].txt 互为 glob 陷阱。
+    writeFileSync(join(repo, 'a1.txt'), 'sibling-committed\n');
+    writeFileSync(join(repo, 'c.txt'), 'BASE-C\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'add sibling + c']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const before = branchTip(repo, 'main');
+    // 任务分支：新增 a[1].txt + 改 c.txt（制造一个行级冲突以触发回滚）
+    writeFileSync(join(e.path, 'a[1].txt'), 'MERGED-BRACKET\n');
+    commitIn(e.path, 'c.txt', 'TASK-C\n', 'task: add bracket + edit c');
+    // 源目录：c.txt 同行冲突（触发 rollback），a1.txt 保持干净
+    writeFileSync(join(repo, 'c.txt'), 'USER-C\n');
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseAutoStashFiles).toEqual(['c.txt']);
+    await expect(worktreeService.mergeFinalizeEntry(e)).rejects.toThrow(/行级冲突/);
+    expect(branchTip(repo, 'main')).toBe(before);
+    // 关键：回滚的 `rm a[1].txt` 若不按字面量会把兄弟 a1.txt 一并删除（数据丢失）。
+    expect(existsSync(join(repo, 'a1.txt'))).toBe(true);
+    expect(readFileSync(join(repo, 'a1.txt'), 'utf8')).toBe('sibling-committed\n');
+    expect(readFileSync(join(repo, 'c.txt'), 'utf8')).toBe('USER-C\n'); // 用户改动复原
+    expect(git(repo, ['stash', 'list'])).toBe('');
+    await worktreeService.cleanup(wt);
+  });
+
+  it('合流新增 ∩ 源目录被 .gitignore 忽略的同名文件：阻断（ff 会静默覆盖且无 stash 兜底）', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    writeFileSync(join(repo, '.gitignore'), 'build/\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'ignore build']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const before = branchTip(repo, 'main');
+    // 任务分支强制加入一个被忽略目录下的文件（tracked）
+    mkdirSync(join(e.path, 'build'), { recursive: true });
+    writeFileSync(join(e.path, 'build', 'out.js'), 'TRACKED-OUT\n');
+    git(e.path, ['add', '-f', 'build/out.js']);
+    git(e.path, ['commit', '-m', 'task adds ignored-path file']);
+    // 源目录：同名被忽略文件（git status 看不到）
+    mkdirSync(join(repo, 'build'), { recursive: true });
+    writeFileSync(join(repo, 'build', 'out.js'), 'USER-IGNORED\n');
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseDirtyFiles).toEqual(['build/out.js']);
+    expect(pre.entries[0]!.baseAutoStashFiles).toBeUndefined();
+    expect(pre.mergeable).toBe(false);
+    await expect(worktreeService.mergeFinalizeEntry(e)).rejects.toThrow(/类型对撞/);
+    expect(branchTip(repo, 'main')).toBe(before);
+    expect(readFileSync(join(repo, 'build', 'out.js'), 'utf8')).toBe('USER-IGNORED\n'); // 未被覆盖
+    await worktreeService.cleanup(wt);
+  });
+
+  it('合流新增 ∩ 源目录同名空目录：阻断（git 全程不报空目录，旧全树 ignored 扫描只列文件恒漏检）', async () => {
+    // 区分度锚点（契约 203）：旧实现用 `ls-files --others --ignored` 判定「新增 ∩ 磁盘存在」，
+    // 而 git 从不上报空目录，旧实现必然放行 → 本用例在旧实现下红；新实现逐候选 lstat 探测，
+    // 空目录也按「存在」fail-closed 阻断（git checkout 新增文件遇同名空目录的行为不可依赖，
+    // 绝不把用户数据安全押在它上面）。
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const before = branchTip(repo, 'main');
+    commitIn(e.path, 'x', 'MERGED-X\n', 'task adds file x');
+    // 源目录：同路径上空目录（status 看不到、ls-files 不列，只有 lstat 能发现）
+    mkdirSync(join(repo, 'x'));
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseDirtyFiles).toEqual(['x']);
+    expect(pre.entries[0]!.baseAutoStashFiles).toBeUndefined();
+    expect(pre.mergeable).toBe(false);
+    await expect(worktreeService.mergeFinalizeEntry(e)).rejects.toThrow(/类型对撞/);
+    expect(branchTip(repo, 'main')).toBe(before);
+    await worktreeService.cleanup(wt);
+  });
+
+  it('未跟踪目录内的同名文件（status 目录形 ?? dir/）：-uall 展开为文件形，阻断', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const before = branchTip(repo, 'main');
+    mkdirSync(join(e.path, 'dir'), { recursive: true });
+    writeFileSync(join(e.path, 'dir', 'inside.txt'), 'MERGED\n');
+    commitIn(e.path, 'dir/inside.txt', 'MERGED\n', 'task adds dir/inside');
+    // 源目录：未跟踪目录 dir/ 内有同名文件（porcelain 默认只报 `?? dir/`）
+    mkdirSync(join(repo, 'dir'), { recursive: true });
+    writeFileSync(join(repo, 'dir', 'inside.txt'), 'USER-UNTRACKED\n');
+
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.entries[0]!.baseDirtyFiles).toEqual(['dir/inside.txt']);
+    expect(pre.mergeable).toBe(false);
+    await worktreeService.cleanup(wt);
+  });
+
+  it('用户已有自己的 stash 条目：自动通道只动自己的条目，绝不误删/误应用用户条目', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    // a.txt 扩成多行（在 create 之前提交，保证基线不被推进）
+    writeFileSync(join(repo, 'a.txt'), 'l1\nl2\nl3\nl4\nl5\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'multi-line']);
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    // 用户先压一条自己的 stash（无关文件；stash 不动分支 tip）
+    writeFileSync(join(repo, 'wip.txt'), 'user wip\n');
+    git(repo, ['add', 'wip.txt']);
+    git(repo, ['stash', 'push', '-m', 'user-wip', '--', 'wip.txt']);
+    expect(git(repo, ['stash', 'list'])).toContain('user-wip');
+    // 任务改首行、用户改末行（行级不相交 → 自动通道干净放行）
+    commitIn(e.path, 'a.txt', 'TASK\nl2\nl3\nl4\nl5\n', 'task edits l1');
+    writeFileSync(join(repo, 'a.txt'), 'l1\nl2\nl3\nl4\nUSER\n');
+
+    const fin = await worktreeService.mergeFinalizeEntry(e);
+    expect(fin.autoStashed).toEqual(['a.txt']);
+    expect(readFileSync(join(repo, 'a.txt'), 'utf8')).toBe('TASK\nl2\nl3\nl4\nUSER\n');
+    // 用户条目仍在（hash 寻址 + marker 定位，未被 drop 误删）
+    expect(git(repo, ['stash', 'list'])).toContain('user-wip');
+    await worktreeService.mergeCleanupEntry(e, fin.tip);
+  });
+
+  it('崩溃残留扫描：只点名带 marker 的条目，用户自己的 stash 不误报', async () => {
+    const repo = await makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'false']);
+    // 用户自己的 stash（无 marker）
+    writeFileSync(join(repo, 'mine.txt'), 'user own\n');
+    git(repo, ['add', 'mine.txt']);
+    git(repo, ['stash', 'push', '-m', 'user-own', '--', 'mine.txt']);
+    // 模拟崩溃残留：带 marker 的条目（push 成功但 apply 前被杀）
+    writeFileSync(join(repo, 'a.txt'), 'residue content\n');
+    git(repo, ['stash', 'push', '-m', 'cyberslots-merge aabbccdd→11223344', '--', 'a.txt']);
+
+    const residues = await worktreeService.stashResidues([repo]);
+    expect(residues).toHaveLength(1);
+    expect(residues[0]!.entries).toHaveLength(1); // 只有带 marker 的那条
+    expect(residues[0]!.entries[0]!.subject).toContain('cyberslots-merge');
+    // 无残留的仓库返回空（不误报）
+    const clean = await makeRepo();
+    expect(await worktreeService.stashResidues([clean])).toEqual([]);
+    // 重复仓库去重（同 repoRoot 只扫一次）
+    expect((await worktreeService.stashResidues([repo, repo]))).toHaveLength(1);
   });
 });
 
@@ -491,7 +780,7 @@ describe('外部合并检测（用户在自己的 git 工具里合过了）', ()
     expect(applied.entries[0]!.status).toBe('noop');
 
     // finalize 幂等：不做 ff（基线已含任务分支），返回基线 tip
-    const tip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip } = await worktreeService.mergeFinalizeEntry(e);
     expect(tip).toBe(taskTip);
     await worktreeService.mergeCleanupEntry(e, tip);
     expect(branchExists(repo, e.branch)).toBe(false);
@@ -510,7 +799,7 @@ describe('合流后不清理、回头删会话', () => {
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
     commitIn(e.path, 'm.txt', 'merged work', 'task');
-    const tip = await worktreeService.mergeFinalizeEntry(e); // 合流但保留 worktree 继续工作
+    const { tip } = await worktreeService.mergeFinalizeEntry(e); // 合流但保留 worktree 继续工作
 
     const pre = await worktreeService.precheckDelete(wt);
     expect(pre.entries[0]!.commitsAhead).toBe(1);
@@ -630,9 +919,35 @@ describe('程序化快速提交（quickCommit，「立即提交」按钮）', ()
     expect(git(e.path, ['status', '--porcelain'])).toBe('');
     expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('init'); // 基线不动
 
-    const tip = await worktreeService.mergeFinalizeEntry(e);
+    const { tip } = await worktreeService.mergeFinalizeEntry(e);
     await worktreeService.mergeCleanupEntry(e, tip);
     expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('feat: 我的提交标题');
+  });
+
+  it('worktree 旧快照缺钩子脚本（pre-commit 必挂）时 --no-verify 照常提交', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+
+    // 模拟真实事故：pre-commit 钩子引用 worktree 快照里不存在的脚本
+    //（scripts/lint-guard.mjs 后来在主仓新增，旧 worktree 没有 → MODULE_NOT_FOUND）
+    const hooksDir = git(e.path, ['rev-parse', '--git-common-dir']).trim() + '/hooks';
+    writeFileSync(
+      join(hooksDir, 'pre-commit'),
+      '#!/bin/sh\nnode scripts/definitely-missing-in-old-snapshot.mjs\n',
+      { mode: 0o755 },
+    );
+    try {
+      writeFileSync(join(e.path, 'a.txt'), 'modified');
+      const rows = await worktreeService.quickCommit(wt, 'fix: 钩子挡不住的提交');
+      expect(rows[0]!.status).toBe('done'); // 去掉 --no-verify → 钩子非零退出 → error 变红
+      expect(git(e.path, ['log', '-1', '--pretty=%s'])).toBe('fix: 钩子挡不住的提交');
+      expect(git(e.path, ['status', '--porcelain'])).toBe('');
+    } finally {
+      await rm(join(hooksDir, 'pre-commit'), { force: true });
+    }
+
+    await worktreeService.cleanup(wt);
   });
 });
 

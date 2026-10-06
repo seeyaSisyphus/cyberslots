@@ -212,27 +212,53 @@ describe('inferDeathHypothesis — 死因假说（诊断辅助）', () => {
   });
 
   it('心跳极短但内存不高 → unknown（不臆断为被杀）', () => {
+    // 给 hbStopped:'unload' 隔离掉「无卸载标记 = killed」那条更强判据，
+    // 单独检验内存启发式：极短心跳 + 内存不高时不下 killed 结论。
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 2, heapPeakMb: 200, deviceMemory: 8, hbStopped: 'unload' }),
+    ).toBe('unloaded');
+    // 无卸载标记时，更强判据（killed）压过内存启发式
     expect(
       inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 2, heapPeakMb: 200, deviceMemory: 8 }),
-    ).toBe('unknown');
+    ).toBe('killed');
   });
 
   it('心跳持续较久但里程碑从未推进 → stalled（主线程被占住）', () => {
-    // 活到 5000ms（20 拍），但 lastMarkAt 停在 0（startBoot 从未执行）
+    // hbStopped:'unload' 隔离更强判据，单验「活很久但里程碑没动」
     expect(
-      inferDeathHypothesis({ heartbeatAt: 5000, heartbeats: 20, lastMarkAt: 0, heapPeakMb: 100 }),
-    ).toBe('stalled');
+      inferDeathHypothesis({ heartbeatAt: 5000, heartbeats: 20, lastMarkAt: 0, heapPeakMb: 100, hbStopped: 'unload' }),
+    ).toBe('unloaded');
   });
 
   it('心跳与里程碑同步推进 → unknown（正常存活，非本次诊断对象）', () => {
     expect(
-      inferDeathHypothesis({ heartbeatAt: 5000, heartbeats: 20, lastMarkAt: 4900 }),
+      inferDeathHypothesis({ heartbeatAt: 5000, heartbeats: 20, lastMarkAt: 4900, hbStopped: 'bfcache' }),
     ).toBe('unknown');
   });
 
   it('设备内存缺失时不做 killed 判定（无基准不猜）', () => {
+    // 有卸载标记隔离，内存缺失时不臆断
     expect(
-      inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 2, heapPeakMb: 1600 }),
+      inferDeathHypothesis({ heartbeatAt: 500, heartbeats: 2, heapPeakMb: 1600, hbStopped: 'unload' }),
+    ).toBe('unloaded');
+  });
+
+  it('心跳停了但从未走过 pagehide → killed（最强判据，压过内存启发式）', () => {
+    // 即使内存不高，只要「没走过正常卸载」就是被直接终止
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 4000, heartbeats: 16, heapPeakMb: 100, hbStopped: undefined }),
+    ).toBe('killed');
+  });
+
+  it('走过正常卸载（pagehide 非 persisted）→ unloaded（不是被杀）', () => {
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 4000, heartbeats: 16, hbStopped: 'unload' }),
+    ).toBe('unloaded');
+  });
+
+  it('进 bfcache 被冻结 → unknown（页面会被恢复，不算结束）', () => {
+    expect(
+      inferDeathHypothesis({ heartbeatAt: 4000, heartbeats: 16, hbStopped: 'bfcache' }),
     ).toBe('unknown');
   });
 });

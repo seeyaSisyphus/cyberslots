@@ -6,6 +6,7 @@
 
 import type { LocalImage } from '../store/remoteStore';
 import { haptics } from './haptics';
+import { mlog } from '../log/logger';
 import { MOBILE_IMAGE_BASE64_MAX, MOBILE_IMAGE_COUNT_DEFAULT } from '@shared/mobileImagePolicy';
 
 /** 选图压缩：jpeg/png/heic 等静态图统一 canvas 重采样为最长边 2048 的 JPEG
@@ -63,38 +64,55 @@ export function sendTimeoutMs(
  *
  * 核心机制与手势保护：
  * 1. 【用户手势凭据保护（Transient User Activation）】：
- *    在 W3C / Blink / WebKit 规范中，唤起文件选择器（input.showPicker() / input.click()）
- *    必须持有处于激活态的用户手势。而 navigator.vibrate 属于 Consuming API，一旦在唤起前执行
- *    会直接消耗手势凭据，导致紧随其后的 input.click() 被浏览器安全策略静默拦截（表现为点了震动但不弹相册）。
- *    因此必须将选择器唤起置于首行，在最纯净的手势上下文中立即执行！
- * 2. 【触觉反馈后置】：选择器指令已成功下达浏览器后，再派发 haptics.impact('light')，绝不抢占/消耗手势凭据。
- * 3. 【优先现代 showPicker】：优先调用标准 HTMLInputElement.prototype.showPicker()（现代 Chrome/Safari
- *    专为程序化唤起设计的权威通道），不支持或抛错时无缝降级至 input.click()。
+ *    在 W3C / Blink / WebKit 规范中，唤起文件选择器（input.click()）必须持有
+ *    处于激活态的用户手势。而 navigator.vibrate 属于 Consuming API，一旦在唤起前执行
+ *    会直接消耗手势凭据，导致紧随其后的 input.click() 被浏览器安全策略静默拦截
+ *    （表现为点了震动但不弹相册）。因此必须将选择器唤起置于首行，在最纯净的
+ *    手势上下文中立即执行！
+ * 2. 【触觉反馈后置】：选择器指令已成功下达浏览器后，再派发 haptics.impact('light')，
+ *    绝不抢占/消耗手势凭据。
+ * 3. 【单一派发通道：click()，不再走 showPicker()】（2026-10-06 收口，原为隐患）：
+ *    `HTMLInputElement.showPicker()` 在 WebKit 上要求并**消耗**瞬时激活
+ *    （`HTMLInputElement.cpp` 的 `window->consumeTransientActivation()`，失败即抛
+ *    NotAllowedError）；而 `click()` 走 `FileInputType::handleDOMActivateEvent`，
+ *    只**检查**手势（`UserGestureIndicator::processingUserGesture()`）而不消耗。
+ *    两条通道对同一枚手势凭据的语义不同，混用会让「谁消耗了凭据」变得不可推理 ——
+ *    这正是此前那版「先 showPicker、抛错才降级 click」的隐患所在：showPicker 一旦
+ *    成功即不再走 click，而它的成功返回**并不构成**「选择器已弹出」的证据
+ *    （WebKit 对无 picker 的控件按规范静默 no-op；跨源 iframe 等场景同样可能在
+ *    校验手势之后什么也不做），于是失败被静默吞掉、调用方无从回退。
+ *    收敛为单一通道后，手势不足这类失败至少是**可观测**的（Blink 会打
+ *    console 警告并 return，不会静默假成功）。
+ *    **不要**改回双通道：那会把可观测的失败重新变回静默失败。
  * 4. 【状态变更与浮层微延迟】：关闭菜单等后续状态变更通过 setTimeout(..., 30) 延迟执行，
- *    防止同帧触发组件重渲染为浮层挂上 pointer-events: none 或卸载容器，避免与内核 Intent 产生竞争。
+ *    防止同帧触发组件重渲染为浮层挂上 pointer-events: none 或卸载容器，避免与内核
+ *    Intent 产生竞争。
+ * 5. 【失手留痕】：`input` 为 null（ref 从未挂上）时无法派发，如实记一条 warn。
+ *    注意**不要**因 `!input.isConnected` 就跳过派发：脱离文档的 input 仍可能正常
+ *    唤起选择器（WebKit 在元素不可见时回退用 `lastInteractionLocation` 作锚点），
+ *    提前 return 会凭空造出一个新的静默失败面；此处只记录现场供诊断，照常派发。
  */
 export function triggerImagePicker(
   input: HTMLInputElement | null,
   onAfterTrigger?: () => void,
 ): void {
-  if (!input) return;
-
-  // 1. 首要执行：在最纯净的用户手势上下文中直接唤起选择器
-  let triggered = false;
-  if (typeof input.showPicker === 'function') {
-    try {
-      input.showPicker();
-      triggered = true;
-    } catch {
-      // 部分限制环境或旧 WebView 下 showPicker 可能抛出 NotAllowedError，优雅降级
-    }
+  if (!input) {
+    mlog.warn('ui.picker', 'image picker skipped: no input ref');
+    return;
   }
-  if (!triggered) {
-    try {
-      input.click();
-    } catch {
-      /* ignore */
-    }
+
+  // 脱离文档不阻断派发（见 doc 5），但必须留痕：真机复现「点了没反应」时，
+  // 这条日志能直接区分「本端 ref 悬空」与「内核层静默忽略」。
+  if (!input.isConnected) {
+    mlog.warn('ui.picker', 'image picker dispatched while input detached from document');
+  }
+
+  // 1. 首要执行：在最纯净的用户手势上下文中直接唤起选择器（唯一通道，见 doc 3）
+  try {
+    input.click();
+  } catch (err) {
+    // 现代内核不会因手势不足抛错（静默忽略），故此处只兜真正的异常。
+    mlog.error('ui.picker', 'image picker click threw', undefined, err);
   }
 
   // 2. 选择器指令已成功派发给浏览器内核后，再提供触觉反馈（绝不抢占首发手势）

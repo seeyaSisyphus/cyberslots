@@ -1271,8 +1271,8 @@ export const en: MobileTranslations = {
   fpDeletedSave: 'Save & recreate',
   fpDeletedDiscard: 'Discard & close',
 
-  fileOpenNotFound: 'File not found in workspace',
-  fileOpenUnavailable: 'Could not open the file',
+  fileOpenNotFound: 'File not found in workspace: {path}',
+  fileOpenUnavailable: 'Could not open the file: {path}',
 
   deviceOverloadTitle: 'Host device under heavy load ({d} sustained)',
   deviceOverloadCpu: 'CPU Usage',

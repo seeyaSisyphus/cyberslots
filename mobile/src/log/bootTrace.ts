@@ -181,6 +181,7 @@ export function startBoot(): void {
           ...(typeof n.heartbeatAt === 'number' ? { heartbeatAt: n.heartbeatAt } : {}),
           ...(typeof n.heartbeats === 'number' ? { heartbeats: n.heartbeats } : {}),
           ...(typeof n.heapPeakMb === 'number' ? { heapPeakMb: n.heapPeakMb } : {}),
+          ...(n.hbStopped === 'unload' || n.hbStopped === 'bfcache' ? { hbStopped: n.hbStopped } : {}),
           marks: {},
           lastMark: 'boot0',
           lastMarkAt: 0,

@@ -72,6 +72,12 @@ export interface WebBrowserSettings {
   envAnnotateConfirm: boolean;
   /** 密码管理器（V2）：记住页面输入的密码，再次访问自动带出；safeStorage 加密落盘。 */
   passwordManager: boolean;
+  /**
+   * 抓取网页通知：页面 `new Notification()` 由应用自绘顶部卡片呈现（替代
+   * Electron 内置 presenter 的 OS toast）。与 `permissions.notifications` 并存 ——
+   * 后者管「网页能不能发通知」，本项管「应用要不要把它显示出来」。默认开。
+   */
+  pageNotifications: boolean;
   /** 网页权限策略（allow = 直接放行；deny = 直接拒绝；ask = 弹系统确认）。 */
   permissions: Partial<Record<WebPermission, WebPermissionPolicy>>;
   /** NTLM/Kerberos 静默 SSO 域名白名单（逗号分隔；app ready 前生效 = 改后需重启）。 */
@@ -89,6 +95,9 @@ export interface WebTabInfo {
   url: string;
   /** 已冻结（view 已销毁释放内存，激活时惰性重建并加载 url）。 */
   frozen: boolean;
+  /** 保活（**默认 true**）：该 tab 不被组内 LRU 自动冻结、后台不节流，切走后仍
+   *  能收消息/发通知。用户手动点雪花休眠后置 false（此后可被 LRU 回收）。 */
+  keepAlive: boolean;
   /** tab 归属：agent tab 由 browser use 会话创建并随会话回收。 */
   owner: WebTabOwner;
   /** 创建/归属会话 id。 */
@@ -349,6 +358,25 @@ export interface WebRecordingState {
   active: boolean;
   paused: boolean;
   stepCount: number;
+}
+
+/**
+ * 网页通知（页面 `new Notification()` 经主世界注入层回传，main → renderer）。
+ *
+ * **隐私/安全红线**：`title` / `body` 是**不可信页面数据**（站点及其上游可控）——
+ * 渲染层必须当纯文本处理（绝不 `dangerouslySetInnerHTML`），绝不进 agent 上下文，
+ * 绝不落日志（日志只记长度摘要）。本类型不进通知中心（`NotificationCenterItem`），
+ * 走独立通道，不落 `notifications.json`。
+ */
+export interface WebNotifyEvent {
+  sessionId: string;
+  /** 产生通知的 tab（点击定位时激活它）。 */
+  tabId: string;
+  title: string;
+  body: string;
+  tag: string;
+  /** 页面侧创建时刻（不可信，仅用于展示排序）。 */
+  ts: number;
 }
 
 /** 验收闭环「复验」重裁请求（§5.6：同 selector/区域重截当前元素图，与批注原图并排对比）。 */

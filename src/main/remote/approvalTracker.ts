@@ -47,6 +47,7 @@ export class ApprovalTracker {
       multiSelect: ev.multiSelect,
       canBack: ev.canBack,
       planReview: ev.planReview,
+      planReviewIntent: ev.planReviewIntent,
       title: ev.title,
       body: ev.body,
       toolCallId: ev.toolCallId,

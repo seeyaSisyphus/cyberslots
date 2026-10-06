@@ -4,7 +4,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRemoteStore } from '../store/remoteStore';
 import type { LocalImage } from '../store/remoteStore';
-import { addImageFiles, sendTimeoutMs, IMAGE_SILENT_MAX_SIDE } from './images';
+import { addImageFiles, sendTimeoutMs, triggerImagePicker, IMAGE_SILENT_MAX_SIDE } from './images';
+import { haptics } from './haptics';
 
 describe('addImageFiles - 草稿图片与自包含 DataURL 保留', () => {
   const origCreate = URL.createObjectURL;
@@ -219,5 +220,93 @@ describe('addImageFiles - 引擎感知张数与超体积保留', () => {
 
   it('静默降档下限就是 1568（不再自动降到更小分辨率）', () => {
     expect(IMAGE_SILENT_MAX_SIDE).toBe(1568);
+  });
+});
+
+/**
+ * `triggerImagePicker` 派发纪律（2026-10-06 收口）：
+ *
+ * 单一通道 click()，且 showPicker() **绝不**被调用。理由见 images.ts 的 doc 3：
+ * showPicker 在 WebKit 上要求并消耗瞬时激活，且存在不抛异常的静默失败路径
+ * （iOS UI 进程 `_cancel` / 规范允许对无 picker 控件静默 no-op），调用方无从回退，
+ * 于是「点了没反应」且没有任何信号。click() 的手势不足是**可观测**的
+ * （Blink 打 console 警告并 return），且不额外消耗凭据。
+ */
+describe('triggerImagePicker - 单一派发通道与失手留痕', () => {
+  function makeInput(): HTMLInputElement {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    document.body.appendChild(input);
+    return input;
+  }
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('★ 只走 click()，且 showPicker() 一次都不调（防双通道回退）', () => {
+    const input = makeInput();
+    const clickSpy = vi.spyOn(input, 'click');
+    const showPickerSpy = vi.fn();
+    Object.defineProperty(input, 'showPicker', { value: showPickerSpy, configurable: true, writable: true });
+
+    triggerImagePicker(input);
+
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(showPickerSpy).not.toHaveBeenCalled();
+  });
+
+  it('★ 派发严格先于触觉反馈（vibrate 不得抢在派发前消耗手势凭据）', () => {
+    const input = makeInput();
+    const order: string[] = [];
+    vi.spyOn(input, 'click').mockImplementation(() => {
+      order.push('click');
+    });
+    vi.spyOn(haptics, 'impact').mockImplementation(() => {
+      order.push('haptics');
+      return true;
+    });
+
+    triggerImagePicker(input);
+
+    expect(order).toEqual(['click', 'haptics']);
+  });
+
+  it('input 脱离文档时仍派发（WebKit 会回退用 lastInteractionLocation 锚点，提前 return 会自造静默失败）', () => {
+    const input = makeInput();
+    const clickSpy = vi.spyOn(input, 'click');
+    input.remove();
+
+    triggerImagePicker(input);
+
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('ref 为空（null）时不抛错、不派发', () => {
+    const impactSpy = vi.spyOn(haptics, 'impact');
+    expect(() => triggerImagePicker(null)).not.toThrow();
+    expect(impactSpy).not.toHaveBeenCalled();
+  });
+
+  it('派发后按 30ms 微延迟执行收起浮层（避免同帧重渲染抢内核 Intent）', () => {
+    vi.useFakeTimers();
+    try {
+      const input = makeInput();
+      vi.spyOn(input, 'click').mockImplementation(() => {});
+      const after = vi.fn();
+
+      triggerImagePicker(input, after);
+
+      // 派发当拍不得执行收起：那会给浮层挂上 pointer-events: none
+      expect(after).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(29);
+      expect(after).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(after).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

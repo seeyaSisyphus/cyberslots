@@ -62,7 +62,7 @@ const POPPED_VIEW: WebViewState = {
   popped: true,
   ownership: 'local',
   annotateSupported: true,
-  tabs: [{ id: 'tab-1', title: 'dev', url: 'http://127.0.0.1:5173/', frozen: false, owner: 'user', sessionId: SID }],
+  tabs: [{ id: 'tab-1', title: 'dev', url: 'http://127.0.0.1:5173/', frozen: false, keepAlive: true, owner: 'user', sessionId: SID }],
   activeTabId: 'tab-1',
   tabLimit: 8,
   devtoolsOpen: false,

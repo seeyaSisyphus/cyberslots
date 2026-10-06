@@ -10,7 +10,7 @@ import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw, X } from 'luc
 
 import { useForeground } from '../../hooks/useForeground';
 
-import type { RemoteFsNode, RemoteFsTreeResult, RemoteGitStatusResult, RemoteSessionChangeEntry, SafeSessionMeta } from '../../rpc/protocol';
+import type { RemoteFsNode, RemoteFsResolveResult, RemoteFsTreeResult, RemoteGitStatusResult, RemoteSessionChangeEntry, SafeSessionMeta } from '../../rpc/protocol';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import { Sheet } from '../Sheet';
@@ -21,6 +21,8 @@ import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
 import { baseName } from '@shared/format';
+import { ABS_PATH_RE } from '@shared/localLinks';
+import { translate } from '../../i18n';
 import { changeStatCh, DiffStat } from '../changeStats';
 
 // ---------------------------------------------------------------- 路径工具
@@ -132,6 +134,47 @@ export function WorkspaceFilesSheet({
       onClose();
     });
   };
+
+  /**
+   * 打开文件详情（**相对路径的唯一收口点**）。
+   *
+   * AI 正文按工作区相对口径书写引用（`tmp/a.html`），而手机端 fs.* 的绝对路径闸口
+   * （主进程 resolveSessionFs）只收绝对路径 —— 相对串原样下发必报 path_not_absolute。
+   * 桌面端在预览前先走 fs:resolve（resolveWorkspaceFile）解析，手机端此前整段缺失，
+   * 这里补上同一跳：相对路径经 fs.resolve 换成工作区内绝对路径再进预览。
+   *
+   * 解析语义在主进程复用桌面同一真源，本端**不做任何路径拼接**（否则双端分叉）。
+   * 绝对路径直接进（零 RPC，文件树/变更清单走这条）。解析失败给可读反馈而非
+   * 把英文原因码丢进预览错误条。
+   */
+  const openDetailFile = useCallback(
+    (raw: string): void => {
+      const go = (p: string): void => requestLeave(() => setDetail({ kind: 'file', path: p }));
+      if (ABS_PATH_RE.test(raw)) {
+        go(raw);
+        return;
+      }
+      void (async () => {
+        try {
+          const res = await client.call<RemoteFsResolveResult>('fs.resolve', { sessionId, path: raw }, 30_000);
+          if (!res?.path) {
+            showToast(translate('fileOpenNotFound', { path: raw }));
+            return;
+          }
+          go(res.path);
+        } catch (err) {
+          // 失败提示必须带上**原始引用**：只给一句「找不到该文件」时，用户无从区分
+          // 「引用写错了 / 文件被删了」与「解析功能又坏了」——这正是本次实测的困惑点。
+          // 主进程在 error.data.path 回带原始串；旧桌面没有该字段时回落调用点已知的 raw。
+          const fromData = (err as { data?: { path?: unknown } } | null)?.data?.path;
+          const shown = typeof fromData === 'string' && fromData ? fromData : raw;
+          showToast(rpcErrorMessage(err, translate('fileOpenUnavailable'), { path: shown }));
+        }
+      })();
+    },
+    // translate 是模块级函数（useT 的 t 每次渲染新闭包，进 deps 会打穿 memo 身份）。
+    [sessionId, requestLeave, showToast],
+  );
 
   // -------------------------------------------------------------- 文件树
   const [children, setChildren] = useState<Record<string, RemoteFsNode[]>>({});
@@ -256,7 +299,7 @@ export function WorkspaceFilesSheet({
   useEffect(() => {
     if (!open || !openFile || openFile.nonce === openFileNonceRef.current) return;
     openFileNonceRef.current = openFile.nonce;
-    requestLeave(() => setDetail({ kind: 'file', path: openFile.path }));
+    openDetailFile(openFile.path);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, openFile]);
 
@@ -491,7 +534,7 @@ export function WorkspaceFilesSheet({
                 onAddFileRef={onAddFileRef}
                 registerLeaveGuard={registerLeaveGuard}
                 // Markdown 正文里的本地文件链接：同抽屉内切换预览目标（沿用离开拦截）。
-                onOpenFile={(p) => requestLeave(() => setDetail({ kind: 'file', path: p }))}
+                onOpenFile={(p) => openDetailFile(p)}
                 // 磁盘文件已确认被删除（无未保存改动）→ 退回文件列表（桌面 onClose 同款）。
                 onRequestClose={() => setDetail(null)}
               />

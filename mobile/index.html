@@ -67,13 +67,27 @@
               hb.n += 1;
               hb.lastAt = now;
               if (heap > hb.heapPeakMb) hb.heapPeakMb = Math.round(heap * 10) / 10;
-              // 只在 boot0 仍是**本次**导航时写（防跨导航污染）
+              // 必须**同时**写两处（2026-10-05 修）：
+              //  · cs_mobile_boot0 —— 内联探针自己的快照
+              //  · cs_mobile_navs 的**链尾条目** —— 采集层（bootTrace.startBoot）
+              //    实际是从导航链读心跳的（`n.heartbeatAt`）；只写 boot0 会让
+              //    数据写了却读不到，上报里 heartbeats 恒为空（实测 11/11 全空）。
               var b0 = JSON.parse(localStorage.getItem('cs_mobile_boot0') || 'null');
               if (b0 && b0.at === entry.at) {
                 b0.heartbeatAt = hb.lastAt;
                 b0.heartbeats = hb.n;
                 b0.heapPeakMb = hb.heapPeakMb;
                 localStorage.setItem('cs_mobile_boot0', JSON.stringify(b0));
+                var ch = JSON.parse(localStorage.getItem('cs_mobile_navs') || '[]');
+                if (ch instanceof Array && ch.length > 0) {
+                  var tail = ch[ch.length - 1];
+                  if (tail && tail.at === entry.at) {
+                    tail.heartbeatAt = hb.lastAt;
+                    tail.heartbeats = hb.n;
+                    tail.heapPeakMb = hb.heapPeakMb;
+                    localStorage.setItem('cs_mobile_navs', JSON.stringify(ch));
+                  }
+                }
               } else {
                 clearInterval(hbTimer);   // 已被新导航取代：停表
               }
@@ -81,15 +95,25 @@
           };
           var hbTimer = setInterval(writeHb, HEARTBEAT_MS);
           writeHb();
-          // 正常卸载时停表并标记（与「被杀」形成对照）
+          // 正常卸载时停表并标记（与「被杀」形成对照）。
+          // 同心跳：必须写两处（采集层从导航链读）。
           try {
             window.addEventListener('pagehide', function(ev) {
               clearInterval(hbTimer);
               try {
+                var stop = ev && ev.persisted ? 'bfcache' : 'unload';
                 var b0 = JSON.parse(localStorage.getItem('cs_mobile_boot0') || 'null');
                 if (b0 && b0.at === entry.at) {
-                  b0.hbStopped = ev && ev.persisted ? 'bfcache' : 'unload';
+                  b0.hbStopped = stop;
                   localStorage.setItem('cs_mobile_boot0', JSON.stringify(b0));
+                }
+                var ch = JSON.parse(localStorage.getItem('cs_mobile_navs') || '[]');
+                if (ch instanceof Array && ch.length > 0) {
+                  var tail = ch[ch.length - 1];
+                  if (tail && tail.at === entry.at) {
+                    tail.hbStopped = stop;
+                    localStorage.setItem('cs_mobile_navs', JSON.stringify(ch));
+                  }
                 }
               } catch (e) {}
             });

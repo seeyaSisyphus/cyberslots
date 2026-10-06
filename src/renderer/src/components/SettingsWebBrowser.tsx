@@ -210,6 +210,14 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
             ))}
           </div>
         </div>
+
+        <div className="mt-3 flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-ui font-medium">{t('webSetPageNotify')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetPageNotifyHint')}</div>
+          </div>
+          <Toggle checked={browser.pageNotifications} onChange={(v) => patch({ pageNotifications: v })} />
+        </div>
       </Section>
 
       {/* Chrome 数据导入（历史 → 地址栏建议；书签 → 内置浏览器书签条） */}

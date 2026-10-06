@@ -120,6 +120,25 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    */
   setSwarm?(active: boolean): Promise<void>;
   /**
+   * Engine-native tower mode (kimi KAP `agent_config.tower_mode` / `tower_base`)。
+   *
+   * 塔是**工作区级单例**：一个 repo 只能有一个塔，归属记在 `.tower/comms/state.json`
+   * 的 `sessionId`。故本方法**必须让引擎错误原样上抛**（不得吞错）—— 「此工作区的塔
+   * 正被另一个忙着的会话持有」（`owned-by-live-session`）与「实验开关未开」
+   *（`experiment-off`）都需要如实到达 UI，由 store 回滚开关并展示原因。
+   *
+   * @param active 开关
+   * @param base   基准分支（merges 落点）。**只在开启时有意义**；缺席 = 用引擎记录
+   *               的 base（已开塔时）或当前分支（首次开塔）。
+   *
+   * 无原生面的引擎缺省 —— UI 不渲染该控件与塔行条。
+   */
+  setTower?(active: boolean, base?: string): Promise<void>;
+  /** 塔的实时在跑成员数（补拉通道；见 SessionManager.towerRunningFor）。
+   *  状态类数据必须有补拉：手机冷启动/重连后若只靠事件，塔成员整段运行期不变时
+   *  「N 在跑」会持续显示 0（错误读数）。无塔面的引擎缺省。 */
+  towerRunningCount?(): number;
+  /**
    * 在途回合用量快照（error/background 收尾终账兜底、优雅退出冲账、周期检查点；
    * 见 SessionManager.trackUsageCheckpoint）。必须与该适配器 finishTurn 构造
    * UsageInfo 的口径逐字段一致（codex 语义：inputTokens 含 cachedInputTokens

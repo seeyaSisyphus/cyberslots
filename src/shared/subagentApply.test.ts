@@ -36,6 +36,25 @@ describe('normalizeSubagentApplyStatus — 跨进程载荷消毒', () => {
     expect(normalizeSubagentApplyStatus({ engine: 'claude', pending: 0, evidence: true }))
       .toEqual({ engine: 'claude', pending: 0 });
   });
+  it('degradedReason 透传：只认 external/residual，其余一律丢弃（展示层再按 external 兜底）', () => {
+    // 两种成因的处置动作完全不同（external = 停自启实例；residual = 手改 config.toml），
+    // 混淆会把用户引到无效操作上，所以这一层必须严进。
+    expect(normalizeSubagentApplyStatus({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' }))
+      .toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' });
+    expect(normalizeSubagentApplyStatus({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'residual' }))
+      .toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'residual' });
+    // 旧桌面只发 degraded（无成因）→ 保留 degraded、不带成因（展示层兜底成 external）。
+    expect(normalizeSubagentApplyStatus({ engine: 'kimi', pending: 0, degraded: true }))
+      .toEqual({ engine: 'kimi', pending: 0, degraded: true });
+    for (const bad of ['EXTERNAL', 'unknown', 1, true, null]) {
+      expect(normalizeSubagentApplyStatus({ engine: 'kimi', pending: 0, degraded: true, degradedReason: bad }))
+        .toEqual({ engine: 'kimi', pending: 0, degraded: true });
+    }
+    // 非降级时成因无意义，不得带出（避免「没降级却有成因」的怪状态）。
+    expect(normalizeSubagentApplyStatus({ engine: 'kimi', pending: 0, degradedReason: 'residual' }))
+      .toEqual({ engine: 'kimi', pending: 0 });
+  });
+
   it('非整数 pending 向下取整（报数给 UI，不显示 1.5 个对话）', () => {
     expect(normalizeSubagentApplyStatus({ engine: 'omp', pending: 2.7 })?.pending).toBe(2);
   });

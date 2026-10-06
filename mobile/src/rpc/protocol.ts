@@ -48,6 +48,9 @@ export interface SessionCapabilities {
   /** 中途替换 goal（busy 时编辑立即生效、不打断在跑回合）：codex 支持；
    *  不支持的引擎 busy 时隐藏 goal 编辑入口、goal 提交退回队列。 */
   goalLiveEdit?: boolean;
+  /** 引擎原生塔模式开关（kimi KAP tower_mode）；无原生面的引擎不渲染。
+   *  手机端只读展示（塔的开关与看板在桌面操作）。 */
+  tower?: boolean;
 }
 
 /** 桌面排队队列投影（session.queued 推送 / session.getQueued 拉取；桌面
@@ -242,7 +245,8 @@ export interface SessionSummary {
   permissionMode: PermissionMode;
   planMode: boolean;
   /** dsh 会话的 agent preset（仅 dsh 有值）—— 与桌面 shared/remote.ts 的
-   *  SessionSummary 同构。当前无 UI 消费者，先补类型防日后取用时报缺字段。 */
+   *  SessionSummary 同构。手机端 Plan 开关门控消费它（planModeSupported 按 preset
+   *  分档：minimal 不支持）。 */
   agentPreset?: string;
   unread?: boolean;
   pinned: boolean;
@@ -309,8 +313,11 @@ export interface WorktreeMergePrecheckEntry {
   conflictFiles: string[] | null;
   /** 基分支当前检出处（finalize 走 ff-only merge）；null = 未检出（update-ref CAS）。 */
   baseCheckedOutAt: string | null;
-  /** 源目录与本次合流触及文件重叠的未提交改动清单：非空 = ff 会被 git 原生拒绝。 */
+  /** 源目录与合流触及文件**类型对撞**的未提交改动清单：非空 = 阻断，须回源目录提交或 stash。 */
   baseDirtyFiles?: string[];
+  /** 源目录与合流触及文件**纯修改型重叠**的未提交改动清单：不阻断 —— finalize 走
+   *  临时 stash 自动通道（行级冲突全回滚），面板如实披露将临时收起。 */
+  baseAutoStashFiles?: string[];
 }
 
 /** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
@@ -350,6 +357,8 @@ export interface WorktreeMergeFinalizeEntry {
   status: 'done' | 'error';
   /** 基分支 ff 后的新 tip（done 时）。 */
   baseTip?: string;
+  /** 本次 ff 临时收起并在合流后自动恢复的源目录未提交改动文件数（缺省 = 未动用）。 */
+  autoStashCount?: number;
   error?: string;
 }
 
@@ -525,9 +534,13 @@ export interface SubagentApplyStatus {
   engine: EngineId;
   /** 仍在执行中、挂起后尚未让配置生效的会话数。0 = 已生效。 */
   pending: number;
-  /** 共享 server 引擎「写不进对方进程」（kimi 复用了用户自跑的 web 实例）：pending
+  /** 共享 server 引擎「写不进对方进程」/「清不掉残留」（kimi）：pending
    *  已清零但并未应用 —— 据此改提示，且绝不提示「已生效」。 */
   degraded?: boolean;
+  /** 降级成因（与桌面同构）：external = 复用用户自启的 web 实例；
+   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 删不掉（仍绑旧模型）。
+   *  两端据此给不同文案（处置动作完全不同）。 */
+  degradedReason?: 'external' | 'residual';
   /** 最近一次下发的证据档（主进程 SSOT）：ack = 引擎回执 / assumed = 未回执或被拒。
    *  与 pending/degraded 正交 —— pending=0 也可能带 evidence（只记「最近一次」）。 */
   evidence?: 'ack' | 'assumed';
@@ -794,6 +807,8 @@ export type RemoteMessage =
       /** 对应 PendingApproval.requestId：流内提问卡点击精确打开应答卡。 */
       requestId: string;
       body?: string;
+      /** 引擎声明的计划评审意图（dsh）：纯呈现位（批注 UI / 大抽屉），不参与 planDoc 合成。 */
+      planReviewIntent?: boolean;
       options: PermissionOptionViewLite[];
       multiSelect?: boolean;
       canBack?: boolean;
@@ -880,6 +895,44 @@ export interface RemoteShadowRefusal {
   bytes?: number;
 }
 
+/** 塔（Tower）只读快照 —— 桌面 `TowerSnapshot` 的同构拷贝（契约：RPC 投影
+ *  **不含任何绝对路径**；`worktree` 只给相对名）。字段与桌面逐项对齐，
+ *  `check-reuse.mjs` 的 R3 parity 会校验两侧声明一致。 */
+export interface RemoteTowerSnapshot {
+  status: 'ok' | 'not-initialized' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
+  base?: string;
+  mode?: string;
+  createdAt?: string;
+  missions: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+    branch: string;
+    worktree: string;
+    owner?: string;
+    deps: string[];
+    tasksDone: number;
+    tasksTotal: number;
+    tasksDropped: number;
+    blocker?: string;
+    blockerCount: number;
+  }>;
+  roster: Array<{
+    name: string;
+    kind: string;
+    missionId?: string;
+    reviewTarget?: string;
+    died: boolean;
+    stoppedByUser: boolean;
+    deathStatus?: string;
+  }>;
+  reviewGate: Array<{ target: string; round: number; status: string; merge: string }>;
+  inboxCount: number;
+  findingsCount: number;
+  readAt: number;
+}
+
 export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
    *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
@@ -901,6 +954,14 @@ export interface SessionRuntimeView {
   /** 影子 git 判拒（工作区级能力状态：该工作区改动无法回退）。手机端
    *  ShadowGitPill 数据源；缺省 = 未拒用。 */
   shadowRefusal?: RemoteShadowRefusal;
+  /** 塔（Tower）开关（kimi 原生；tower.update 事件喂值）。缺省 = 未开塔。 */
+  tower?: boolean;
+  /** 塔只读快照（手机端 TowerPill 数据源）。与 bg / shadowRefusal 同源：
+   *  事件喂值 + 冷启动回落主进程快照缓存。
+   *  **已剥除绝对路径**（快照本身只含 worktree 相对名）。 */
+  towerSnapshot?: RemoteTowerSnapshot;
+  /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
+  towerRunning?: number;
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
@@ -1124,6 +1185,11 @@ export interface RemoteFsListing {
   truncated?: boolean;
 }
 
+/** fs.resolve 返回 — 相对文件引用解析出的工作区内绝对路径。 */
+export interface RemoteFsResolveResult {
+  path: string;
+}
+
 /** fs.tree 条目 — 手机端只读文件树节点（目录 + 文件）。 */
 export interface RemoteFsNode {
   name: string;
@@ -1244,6 +1310,8 @@ export interface PendingApproval {
   multiSelect?: boolean;
   canBack?: boolean;
   planReview?: boolean;
+  /** 引擎声明的计划评审意图（dsh）：纯呈现位，不参与 planDoc 合成。 */
+  planReviewIntent?: boolean;
   planDocument?: boolean;
   title: string;
   body?: string;

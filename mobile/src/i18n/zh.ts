@@ -1277,8 +1277,8 @@ export const zh: MobileTranslations = {
   fpDeletedSave: '保存并重建',
   fpDeletedDiscard: '放弃并关闭',
 
-  fileOpenNotFound: '在工作区内找不到该文件',
-  fileOpenUnavailable: '无法打开该文件',
+  fileOpenNotFound: '在工作区内找不到该文件：{path}',
+  fileOpenUnavailable: '无法打开该文件：{path}',
 
   deviceOverloadTitle: '电脑高负载运转中（持续 {d}）',
   deviceOverloadCpu: 'CPU 使用率',

@@ -52,6 +52,8 @@ export interface StreamRenderContext {
   canUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
+  /** 计划正文卡是否允许批注重审（仅主会话置 true；泳道/转录缺省 false → 批注 UI 不渲染）。 */
+  canReviewPlan?: boolean;
   busy?: boolean;
   /** user 消息本机预览图/缓存图（同 MessageBubble.previews 口径）。 */
   userPreviews?: (msgId: string) => string[] | undefined;
@@ -107,6 +109,7 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
       canUndo={ctx.canUndo ?? true}
       onBusyUndoClick={ctx.onBusyUndoClick}
       onImplementPlan={ctx.onImplementPlan}
+      canReviewPlan={ctx.canReviewPlan}
       onOpenFileRef={ctx.onOpenFileRef}
       onOpenSelection={ctx.onOpenSelection}
       busy={ctx.busy}

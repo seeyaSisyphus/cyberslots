@@ -5,7 +5,8 @@
  * 1. 验证 file input 脱离 display: none（防止 iOS WebKit 静默拦截脚本 .click()）；
  * 2. 验证点击会话选项里的「相册图片」按钮时，在弹层关闭前同步触发 input.click()；
  * 3. 验证放大输入框（ExpandedInputSheet）中提供相册图片按钮并能正常唤起选图；
- * 4. 验证选图后图片草稿正常上屏并展示缩略图。
+ * 4. 验证选图后图片草稿正常上屏并展示缩略图；
+ * 5. 验证派发走 click() 单一通道（showPicker 的静默失败路径已收口，见 images.ts doc 3）。
  */
 import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
@@ -225,6 +226,13 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     expect(fileInput).not.toBeNull();
 
     const callOrder: string[] = [];
+    // 必须走 click() 单一通道：showPicker() 在 WebKit 上要求并消耗瞬时激活，且存在
+    // 「不抛异常的静默失败」路径（iOS UI 进程 _cancel / 规范允许静默 no-op），
+    // 会让调用方无从回退 —— 这正是「点了相册图片没反应」的形态。若本用例转红，
+    // 说明有人把双通道改回来了，先读 images.ts 的 doc 3 再动手。
+    const clickSpy = vi.spyOn(fileInput, 'click').mockImplementation(() => {
+      callOrder.push('input.click');
+    });
     const showPickerSpy = vi.fn(() => {
       callOrder.push('showPicker');
     });
@@ -258,7 +266,40 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
       photoBtn!.click();
     });
     expect(hapticSpy).toHaveBeenCalledTimes(1);
-    expect(callOrder[0]).toBe('showPicker');
+    expect(callOrder[0]).toBe('input.click');
     expect(callOrder[1]).toBe('haptics.impact');
+    // showPicker 必须一次都不被调用（唯一通道）
+    expect(showPickerSpy).not.toHaveBeenCalled();
+    clickSpy.mockRestore();
+  });
+
+  it('input 脱离文档时仍照常派发（WebKit 回退锚点可正常唤起，提前 return 是自造静默失败）', async () => {
+    await act(async () => {
+      root.render(<SessionPage sessionId="s1" />);
+    });
+    await act(async () => {
+      await waitDelay(50);
+    });
+
+    const fileInput = container.querySelector('input[type="file"][accept="image/*"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+    const clickSpy = vi.spyOn(fileInput, 'click');
+    // 模拟 React 重挂导致的 ref 悬空：脱离文档不等于唤起失败，仍须派发
+    fileInput.remove();
+
+    const moreBtn = container.querySelector('button[aria-label="会话选项"]') as HTMLButtonElement;
+    await act(async () => {
+      moreBtn.click();
+    });
+    await act(async () => {
+      await waitDelay(50);
+    });
+    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片') || b.textContent?.includes('Photos'));
+    await act(async () => {
+      photoBtn!.click();
+    });
+
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    clickSpy.mockRestore();
   });
 });

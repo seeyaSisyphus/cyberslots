@@ -15,7 +15,7 @@ import { showToast } from './toastStore';
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
 import { translate } from '../i18n';
 
-import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import type {
   AnnotationSelection,
@@ -51,6 +51,7 @@ import type {
   SubagentApplyStatus,
   SubagentRole,
   SubagentTranscriptEntry,
+  TowerSnapshot,
   ToolCallContent,
   ToolCallStatus,
   TurnRetryViewState,
@@ -94,6 +95,7 @@ import { gateWebSend, scanTextSensitive } from './webSendGateStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { useWebPasswordStore } from './webPasswordStore';
 import { useWebPermissionStore } from './webPermissionStore';
+import { useWebNotifyStore } from './webNotifyStore';
 
 export interface SidebarFilter {
   sort: 'updated' | 'created';
@@ -120,6 +122,15 @@ export interface SessionUiState {
   commands: SlashCommandInfo[];
   /** 引擎原生 swarm 模式状态（kimi KAP；swarm.update 推送，含自发退出）。 */
   swarm?: boolean;
+  /** 引擎原生塔模式状态（kimi KAP；tower.update 推送，含引擎自发退出 /
+   *  被别的会话接管让位）。 */
+  tower?: boolean;
+  /** 塔只读快照（tower.snapshot 推送 + 补拉）。会话级状态类数据，不落盘。 */
+  towerSnapshot?: TowerSnapshot;
+  /** 塔的实时在跑成员数（tower.members 推送）。**语言无关的计数真源** ——
+   *  不用卡标题字面量判（标题经主进程 L() 本地化，按中文字面量匹配在英文界面
+   *  下恒为 0，等于向用户撒谎）。 */
+  towerRunning?: number;
   /** omp ACP 推送的 thinking 配置选项值域（off/auto + 精细档）；model = 该值域
    *  所属模型（omp 的 thinking[] 随模型变化，切模型后旧值域作废）。 */
   thinking?: { current: string; available: string[]; model?: string };
@@ -207,6 +218,10 @@ interface ChatState {
   /** worktree 合流面板（非空即显示）：按 sessionId 打开，打开即 mergePrecheck
    *  拉取实时状态 —— git 是唯一状态机，面板不持有自己的持久状态。 */
   worktreeMergeSessionId: string | null;
+  /** 合流**动作执行**失败的常驻失败卡（sessionId → 消息+时间戳）：与 precheck 错误
+   *  分级双轨——precheck 成功绝不清它（闪失根治）；仅「知道了」/「重试」/ 合流成功
+   *  可清。内存级：面板重开保留，应用重启消失。 */
+  worktreeMergeActionError: Record<string, { msg: string; ts: number }>;
   /** 「已归档会话」查看入口（模态）。 */
   archivedOpen: boolean;
   /** 用量统计视图（全屏覆盖层）。 */
@@ -349,6 +364,11 @@ interface ChatState {
    *  @shared/contextWindowNotice）；状态解除（换大窗口模型 / 压缩完成）即清记忆 ——
    *  下一次超窗是新事件、必须重新提示。localStorage 持久。 */
   dismissedContextOverflow: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的塔（Tower）行条签名（塔状态快照，见 @shared/towerRail）；
+   *  塔真推进（mission 状态跃迁 / 新评审轮次 / 在跑数变化）即自动恢复显示。
+   *  按 **sessionId** 键控 —— 塔虽是工作区级单例，但行条是「持有塔的那个会话」
+   *  的视图，与归属语义一致（不同于影子 git 判拒那种工作区级状态按会话键控的错配）。 */
+  dismissedTower: Record<string, string | undefined>;
   /** 会话 → 「打开模型选择器」请求 nonce（超窗行条的「换大模型」快捷入口驱动
    *  ModelPicker 展开；消费即停在当前值，重复点击 +1 重开）。 */
   modelPickerRequests: Record<string, number | undefined>;
@@ -575,6 +595,8 @@ interface ChatState {
   /** 手动关闭输入框上方的「上下文超出模型窗口」行条（记录 窗口+占用桶 签名；
    *  状态解除后记忆即清，之后再次超窗会重新提示）。 */
   dismissContextOverflow(sessionId: string, signature: string): void;
+  /** 手动关闭输入框上方的塔（Tower）行条（记录塔状态签名；塔真推进后自动恢复显示）。 */
+  dismissTower(sessionId: string, signature: string): void;
   /** 请求展开该会话的模型选择器（超窗行条「换大模型」快捷入口）。 */
   requestModelPicker(sessionId: string): void;
   /** 触发该会话变更清单重取（接受/回退后调用；所有 useChangedFiles 实例同步刷新）。 */
@@ -659,9 +681,10 @@ interface ChatState {
    *  initialize 成功回执）；assumed = 引擎未回执/被拒，只算「已投递」。
    *  面板据此区分「确认生效」与「按投递处理」，不再把投递当生效。 */
   subagentApplyEvidence: Partial<Record<EngineId, 'ack' | 'assumed'>>;
-  /** 共享 server 引擎「写不进对方进程」的降级标记（kimi 复用用户自跑的 web 实例）：
-   *  有值时设置页改提示未应用，且不弹「已生效」。 */
-  subagentApplyDegraded: Partial<Record<EngineId, true>>;
+  /** 共享 server 引擎的降级标记：external = kimi 复用用户自跑的 web 实例（写不进去）；
+   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 删不掉（仍绑旧模型）。
+   *  有值时设置页改提示未应用，且不弹「已生效」；两端按成因给不同文案。 */
+  subagentApplyDegraded: Partial<Record<EngineId, 'external' | 'residual'>>;
   setSubagentApply(status: SubagentApplyStatus): void;
 
   /** targetSessionId 缺省 = activeSessionId；sidechat 等非激活会话的面板必须显式传入，
@@ -712,6 +735,11 @@ interface ChatState {
   controlGoal(action: GoalControlAction): Promise<void>;
   /** 原生 swarm 开关（仅 capabilities.swarm 会话，kimi KAP）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
+  /** 原生塔开关（仅 capabilities.tower 会话，kimi KAP）。失败**不回滚静默**：
+   *  塔是工作区级单例，四种失败原因要如实告知（见 TowerToggle 的错误分流）。 */
+  setTower(sessionId: string, active: boolean, base?: string): Promise<void>;
+  /** 塔快照补拉（会话水合 / 切会话 / 展开看板）。返回最新快照并落 store。 */
+  refreshTower(sessionId: string): Promise<void>;
   renameSession(id: string, title: string): Promise<void>;
   /** 置顶/取消置顶：置顶到侧栏「置顶对话」分组（纯展示态）。 */
   pinSession(id: string, pinned: boolean): Promise<void>;
@@ -730,6 +758,9 @@ interface ChatState {
   /** worktree 合流面板开关（chip / 侧栏行 / 删除确认框链接共用入口）。 */
   openWorktreeMerge(sessionId: string): void;
   closeWorktreeMerge(): void;
+  /** 合流动作失败上/下常驻卡（见 worktreeMergeActionError）。 */
+  setWorktreeMergeActionError(sessionId: string, msg: string): void;
+  clearWorktreeMergeActionError(sessionId: string): void;
   /** 拉取待合流汇总表：无条件执行（侧栏分支图标默认高亮需要数据）——内部
    *  在途去重 + 尾随补拉，各触发点（启动/回合收尾/合流面板动作/筛选开关）
    *  可放心连发。 */
@@ -862,6 +893,8 @@ const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 /** 上下文超窗行条的关闭记忆键（同构于 cs.shadowRefusalDismissed）。 */
 const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
+/** 塔（Tower）行条的关闭记忆键（同构；签名含 mission 状态，塔推进即复活）。 */
+const TOWER_DISMISS_KEY = 'cs.towerDismissed';
 
 /** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
  *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。 */
@@ -996,6 +1029,7 @@ let webAnnotationUnsubscribe: (() => void) | undefined;
 let webRecordingUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
 let webDownloadUnsubscribe: (() => void) | undefined;
+let webNotifyUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let webPermissionAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
@@ -1484,6 +1518,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cronPrefill: null,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
+  worktreeMergeActionError: {},
   archivedOpen: false,
   usageOpen: false,
   dockMenuCount: 0,
@@ -1534,6 +1569,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dismissedChanges: readDismissMap(CHANGES_DISMISS_KEY),
   dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
   dismissedContextOverflow: readDismissMap(CTX_OVERFLOW_DISMISS_KEY),
+  dismissedTower: readDismissMap(TOWER_DISMISS_KEY),
   modelPickerRequests: {},
   changesRefreshTick: {},
   diffComments: readDiffComments(),
@@ -1918,6 +1954,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     webDownloadUnsubscribe = window.cyberslots.onWebDownloadEvent((evt) => {
       get().upsertWebDownload(evt);
     });
+    // 网页通知（页面 Notification 经主世界注入层回传）：独立通道，**不进通知中心**。
+    webNotifyUnsubscribe?.();
+    webNotifyUnsubscribe = window.cyberslots.onWebNotify((evt) => {
+      useWebNotifyStore.getState().push(evt);
+    });
     webShortcutUnsubscribe?.();
     webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
       // 「发送报错给 Agent」：与调试/下载同款分工——复核层只住主窗「网页」面板，
@@ -2259,9 +2300,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const next = { ...s.subagentApply };
       if (status.pending > 0) next[status.engine] = status.pending;
       else delete next[status.engine];
-      // 降级（外部实例接管、配置根本写不进去）只记标记：绝不弹「已生效」。
+      // 降级（外部实例接管 / 残留清不掉）只记成因：绝不弹「已生效」。
+      // 成因缺席（旧主进程只发 degraded）→ 按 external 兜底，至少不会谎报已生效。
       const degraded = { ...s.subagentApplyDegraded };
-      if (status.degraded) degraded[status.engine] = true;
+      if (status.degraded) degraded[status.engine] = status.degradedReason ?? 'external';
       else delete degraded[status.engine];
       // 证据档（ack/assumed）：主进程 SSOT，随状态帧带来；缺席 = 保持上次（「最近一次下发」语义）。
       const evidence = { ...s.subagentApplyEvidence };
@@ -2290,6 +2332,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
       mutateUi(set, id, (ui) => ({ ...ui, shadowRefusal: refusal ?? undefined }));
     });
+    // 塔快照补拉（同影子 git 判拒的教训）：tower.update / tower.snapshot 只在状态
+    // 变化时下发，切会话/冷启动/重连后必须主动取一次，否则行条与看板丢失。
+    // 只在能力面支持时拉（其余引擎不会开塔，白拉一次 IPC 无意义）。
+    if (meta?.capabilities?.tower) void get().refreshTower(id);
     void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
       // 水合是**纯读视图合并**：一律原样采用主进程消息库送来的状态，绝不在此改判
       // 终态。曾经这里把「非 running 会话」的进行态工具卡归一为 canceled —— 判据
@@ -3124,6 +3170,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ dismissedContextOverflow: next });
   },
 
+  dismissTower(sessionId, signature) {
+    const next = { ...get().dismissedTower, [sessionId]: signature };
+    persistDismissMap(TOWER_DISMISS_KEY, next);
+    set({ dismissedTower: next });
+  },
+
   requestModelPicker(sessionId) {
     set((s) => ({ modelPickerRequests: { ...s.modelPickerRequests, [sessionId]: (s.modelPickerRequests[sessionId] ?? 0) + 1 } }));
   },
@@ -3940,10 +3992,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async setPlanMode(active) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
-    // dsh 恒无 Plan 轴（本程序未接其 plan 通道）：渲染层在任何调用点都不把
-    // 请求 true 发往主进程（UI 按钮已禁用，这里是未来调用点的兜底）。
+    // dsh + minimal 会话无 Plan 轴（引擎未挂载 plan-mode）：渲染层在任何调用点
+    // 都不把请求 true 发往主进程（UI 按钮已禁用，这里是未来调用点的兜底）。
     const meta = get().sessions.find((m) => m.id === activeSessionId);
-    const requested = meta && !PLAN_MODE_SUPPORT[meta.engine] ? false : active;
+    const requested = meta && !planModeSupported(meta.engine, meta.agentPreset) ? false : active;
     try {
       // Main returns the effective plan toggle; sync meta and UI directly.
       const effective = await window.cyberslots.sessionSetPlanMode(activeSessionId, requested);
@@ -4300,6 +4352,35 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  async setTower(sessionId, active, base) {
+    // 乐观翻转；失败回滚（引擎真实状态随后经 tower.update 回声纠正）。
+    mutateUi(set, sessionId, (ui) => ({ ...ui, tower: active }));
+    try {
+      await window.cyberslots.sessionSetTower(sessionId, active, base);
+      // 开启成功后立即拉一次快照：塔可能**已存在**（同工作区之前开过），
+      // mission 数据不该等下一个 Tower* 工具调用才出现。
+      if (active) await get().refreshTower(sessionId);
+    } catch (err) {
+      mutateUi(set, sessionId, (ui) => ({ ...ui, tower: !active }));
+      // 塔的失败原因必须如实到用户：工作区级单例的四种拒绝都不是「操作失败」这种
+      // 含糊状态，而是「你需要先做另一件事」（重启引擎 / 去另一个会话关塔）。
+      throw err;
+    }
+  },
+
+  async refreshTower(sessionId) {
+    try {
+      const snap = await window.cyberslots.sessionTowerSnapshot(sessionId);
+      if (!snap) return;
+      mutateUi(set, sessionId, (ui) => ({ ...ui, towerSnapshot: snap }));
+    } catch (err) {
+      rlog.warn('chat', 'tower snapshot refresh failed', {
+        sessionId,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
   async renameSession(id, title) {
     await window.cyberslots.sessionRename(id, title);
     set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, title } : m)) }));
@@ -4398,6 +4479,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
       dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
       dismissedContextOverflow: { ...s.dismissedContextOverflow, [id]: undefined },
+      dismissedTower: { ...s.dismissedTower, [id]: undefined },
       modelPickerRequests: Object.fromEntries(Object.entries(s.modelPickerRequests).filter(([k]) => k !== id)),
       changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
       diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
@@ -4411,6 +4493,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     persistDismissMap(CHANGES_DISMISS_KEY, get().dismissedChanges);
     persistDismissMap(SHADOW_DISMISS_KEY, get().dismissedShadowRefusal);
     persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, get().dismissedContextOverflow);
+    persistDismissMap(TOWER_DISMISS_KEY, get().dismissedTower);
     persistDiffComments(get().diffComments);
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
@@ -4468,6 +4551,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   closeWorktreeMerge() {
     set({ worktreeMergeSessionId: null });
+  },
+
+  setWorktreeMergeActionError(sessionId, msg) {
+    set((s) => ({
+      worktreeMergeActionError: { ...s.worktreeMergeActionError, [sessionId]: { msg, ts: Date.now() } },
+    }));
+  },
+
+  clearWorktreeMergeActionError(sessionId) {
+    set((s) => {
+      if (!(sessionId in s.worktreeMergeActionError)) return s;
+      const next = { ...s.worktreeMergeActionError };
+      delete next[sessionId];
+      return { worktreeMergeActionError: next };
+    });
   },
 
   async refreshWorktreePending() {
@@ -5370,10 +5468,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'modes.update':
-      // dsh 恒无 Plan 轴（本程序未接其 plan 通道）：即使未来适配器误报 true，
-      // 渲染层也按 false 收敛，避免 Plan 状态/开关复活。
-      const engine = get().sessions.find((m) => m.id === sessionId)?.engine;
-      const planMode = engine && !PLAN_MODE_SUPPORT[engine] ? false : event.planMode;
+      // dsh + minimal 会话收敛 false：即使适配器误报 true，渲染层也按 false
+      // 收敛，避免 Plan 状态/开关复活。
+      const sessionMeta = get().sessions.find((m) => m.id === sessionId);
+      const planMode = sessionMeta && !planModeSupported(sessionMeta.engine, sessionMeta.agentPreset) ? false : event.planMode;
       // plan→build 切换的 planDoc 卡「已实施」标记由主进程折叠承载（ops 已在
       // 函数入口应用）；本分支只更新 modes/permissionMode 状态。
       mutateUi(set, sessionId, (ui) => ({
@@ -5403,6 +5501,29 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     case 'swarm.update':
       mutateUi(set, sessionId, (ui) => ({ ...ui, swarm: event.active }));
+      return;
+    case 'tower.update':
+      // 塔关闭时清快照：留着旧看板会让下次开塔瞬间闪一帧陈旧数据。
+      // 同时**清关闭记忆**：签名刻意不含 `active`（见 @shared/towerRail），若不清，
+      // 「关塔 → 再开塔」且快照状态相同时签名与关闭那刻一致 → 行条**永久不再出现**，
+      // 而用户刚做的正是「打开塔」这个明确动作。开塔 = 新上下文，理应重新展示。
+      mutateUi(set, sessionId, (ui) => ({
+        ...ui,
+        tower: event.active,
+        ...(event.active ? {} : { towerSnapshot: undefined, towerRunning: 0 }),
+      }));
+      if (!event.active) {
+        const next = { ...get().dismissedTower, [sessionId]: undefined };
+        persistDismissMap(TOWER_DISMISS_KEY, next);
+        // 归约器内的 SetFn 只接受函数式更新（见 SetFn 类型定义）。
+        set(() => ({ dismissedTower: next }));
+      }
+      return;
+    case 'tower.snapshot':
+      mutateUi(set, sessionId, (ui) => ({ ...ui, towerSnapshot: event.snapshot }));
+      return;
+    case 'tower.members':
+      mutateUi(set, sessionId, (ui) => ({ ...ui, towerRunning: event.running }));
       return;
     case 'usage.update':
       // turn_end 统计行回填由主进程折叠承载（kimi 的 usage_update 可能晚于

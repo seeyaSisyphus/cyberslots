@@ -52,6 +52,10 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   usageMetering: /type: 'usage\.update'/,
   goalState: /type: 'goal\.update'/,
   swarmState: /type: 'swarm\.update'/,
+  // 塔模式开关回声（kimi 原生）：`tower.update` 由 setTower 与
+  // agent.status.updated.towerMode 两处发射 —— 后者是「引擎自发退出 / 被别的
+  // 会话接管让位」的唯一信号，故用宽松的 `tower\.update` 覆盖两条路径。
+  towerState: /type: 'tower\.update'/,
   // 子代理卡两条产出路径：① 直接 emit `tool.upsert`（agy/kimi 等）；
   // ② 经共享构造器 `buildToolCard` 产卡（kimi 部分路径 / claude / codex / dsh）。
   // 子代理卡的**精确**判据（不是任意 tool.upsert —— 那是通用工具卡）：

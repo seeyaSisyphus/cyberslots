@@ -1027,6 +1027,39 @@ export class RemoteService {
           this.pushRuntime(meta);
         }
         break;
+      case 'tower.update': {
+        // 塔开关回声 → runtime 投影（手机端 TowerPill 可见性）。关塔时**必须清快照**
+        // （与桌面 chatStore 同口径）：留着旧看板会让下次开塔瞬间闪一帧陈旧数据。
+        if (meta) {
+          const c = this.runtimeFor(meta);
+          c.tower = ev.active;
+          if (!ev.active) {
+            c.towerSnapshot = undefined;
+            c.towerRunning = 0;
+          }
+          this.pushRuntime(meta);
+        }
+        break;
+      }
+      case 'tower.snapshot':
+        // 塔只读快照 → runtime 投影（与 bg / shadowRefusal 同形：事件喂缓存 + 推
+        // runtime）。快照不写消息、不动消息签名，故同样需要 markUpdated 驱动首页
+        // 摘要刷新，否则手机端要等下一次无关刷新才见到看板变化。
+        if (meta) {
+          this.runtimeFor(meta).towerSnapshot = ev.snapshot;
+          this.markUpdated(meta.id);
+          this.pushRuntime(meta);
+        }
+        break;
+      case 'tower.members':
+        // 在跑成员数（语言无关的计数真源）→ runtime 投影。与 tower.snapshot 同理
+        // 走 markUpdated：计数变化不写消息。
+        if (meta) {
+          this.runtimeFor(meta).towerRunning = ev.running;
+          this.markUpdated(meta.id);
+          this.pushRuntime(meta);
+        }
+        break;
       case 'session.meta': {
         if (!meta) break;
         // **任何** meta 补丁都补一次会话投影：手机端列表/会话头展示的字段（unread、
@@ -1259,6 +1292,14 @@ export class RemoteService {
       // SessionManager 的进程内记忆 —— 与 bg 同一取舍（判拒可能在手机连上之前
       // 就发生过）。缺省 = 未拒用，手机端据此隐藏 pill。
       shadowRefusal: c.shadowRefusal ?? this.deps.sessions.shadowRefusalFor(meta.id) ?? undefined,
+      // 塔（Tower）：开关只来自事件（`tower.update` —— 引擎 status 水合必发一发，
+      // 属「实时层，永远准」，无独立补拉口）。快照与在跑数则**必须有补拉**：
+      // 塔可能在手机连上之前就开着，成员也可能整段运行期不再变化 —— 只靠事件
+      // 就是持续的错误读数（与 bg / shadowRefusal 同一取舍）。两者都回落
+      // SessionManager 的进程内镜像。可选调用：单测 stub deps 只实现用到的子集。
+      tower: c.tower,
+      towerSnapshot: c.towerSnapshot ?? this.deps.sessions.towerSnapshotFor?.(meta.id) ?? undefined,
+      towerRunning: c.towerRunning ?? this.deps.sessions.towerRunningFor?.(meta.id) ?? 0,
       // 本轮执行时长（手机端顶栏「执行中」胶囊）：**每次现算**，不喂缓存 ——
       // 它是时钟差值，缓存下来就是发帧那一刻的化石。可选调用与 tower* 同因
       // （单测 stub deps 只实现用到的子集）。无活跃回合 = undefined。

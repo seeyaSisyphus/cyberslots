@@ -274,7 +274,7 @@ describe('子代理配置生效的事件接线', () => {
     sm.requestSubagentApply('kimi');
 
     expect(kapHost.stop).not.toHaveBeenCalled();
-    expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true });
+    expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' });
   });
 
   it('挂起后 dispose 未落地：下一次 spawn 前的串行等待真的等它', async () => {
@@ -326,7 +326,8 @@ describe('子代理配置生效的事件接线', () => {
     // 必须立刻改口（原先只在 flush 那一刻判一次 → 这条时序静默丢提示）。
     kapHost.adoptedExternal = true;
     fireOwnership();
-    expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true });
+    // 成因也一并下发：两端据此给「停自启实例」而不是「手改 config.toml」的指引。
+    expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' });
   });
 
   it('kimi 外部实例退出、自有 server 接管 → degraded 自愈归 false', () => {
@@ -336,7 +337,7 @@ describe('子代理配置生效的事件接线', () => {
     settings.kimiSubagentModel = { model: 'probe-model', force: false };
 
     sm.requestSubagentApply('kimi');
-    expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true });
+    expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: true, degradedReason: 'external' });
 
     // 用户停掉自跑实例 → 自有 server 起来并按新配置 PATCH → 标记必须消失，
     // 否则设置页会一直挂着「写不进去」的假警告。

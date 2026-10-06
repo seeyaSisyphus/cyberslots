@@ -139,6 +139,10 @@ const BG_PENDING_TIMEOUT_MS = 30_000;
  *  等待卡标题改名（task id → 可读名）与 bgWait 标记共用，避免两处口径漂移。 */
 const BG_WAIT_TITLE_RE = /[Ww]aiting up to [\d.]+\s*s for task (\S+)/;
 
+/** 塔 worker/reviewer 的引擎内部 profile slug（`subagent.spawned.subagentName` 恒为此值）。
+ *  见 `onSubagentLifecycle` 的标题改写：换成可读词，其余原样保留。 */
+const TOWER_WORKER_PROFILE = 'tower-worker';
+
 interface SubagentView {
   toolCallId: string;
   title: string;
@@ -269,7 +273,20 @@ export class KimiKapAdapter implements EngineAdapter {
   /** 会话可用 skill 名（斜杠命令拦截用；/name 命中则走 :activate）。 */
   private skillNames = new Set<string>();
   private mainAgentId: string | undefined;
+  /** 塔成员台账（agentId → 是否仍在跑）。**「N 在跑」的唯一真源**：
+   *  按 `subagent.spawned` 的 `subagentName === 'tower-worker'` 登记，按终态事件
+   *  减记。刻意不数卡标题 —— 标题经 `L()` 本地化，渲染层按字面量匹配会在另一种
+   *  语言下恒为 0（向用户撒谎），且卡会被回合折叠影响。 */
+  private readonly towerMembers = new Map<string, boolean>();
+  /** 在途塔工具的原始工具名（toolCallId → name）。见 `tool.result` 分支的用法：
+   *  结果帧不带 name，但塔看板的失效信号**必须**挂在结果帧上（否则恒滞后一步）。 */
+  private readonly towerToolNames = new Map<string, string>();
   private curSwarm = false;
+  /** 塔模式回声（agent.status.updated.towerMode / status 水合）。
+   *  塔是**工作区级单例**（`.tower/comms/state.json` 的 sessionId 持有归属），
+   *  引擎会在别的会话开塔时把本会话的塔顶掉（foreign-reconcile）—— 故回声必须
+   *  无条件跟随，UI 才不会卡在假开启态。 */
+  private curTower = false;
   /** 活子代理（agentId → 卡视图）— swarm/task 并行进度可视化。 */
   private readonly subagents = new Map<string, SubagentView>();
 
@@ -740,6 +757,51 @@ export class KimiKapAdapter implements EngineAdapter {
     this.emit({ type: 'swarm.update', active });
   }
 
+  /** Native tower：profile agent_config.tower_mode（v2 IAgentTowerService
+   *  enter(base)/exit）。塔是**工作区级单例** —— 一个 repo 一个塔，归属记在
+   *  `.tower/comms/state.json` 的 sessionId。
+   *
+   *  ⚠ **错误必须原样上抛**（不 catch）：enter() 有四种静默失败，KAP 会翻成
+   *  `SESSION_TOWER_MODE_INVALID` 并把 `towerEnterFailureMessage` 拼进消息 ——
+   *  「实验开关未开」「特性未装配需重启」「另一忙着的会话持有此塔」都要如实到 UI，
+   *  由 store 回滚开关并展示原因（吞错 = 界面显示已开、引擎其实没开）。
+   *
+   *  base 只在开启时下发：关塔携带基准分支没有语义（引擎会忽略，但别发无意义的字段）。 */
+  async setTower(active: boolean, base?: string): Promise<void> {
+    const agentConfig: Json = { tower_mode: active };
+    if (active && base && base.trim()) agentConfig.tower_base = base.trim();
+    await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: agentConfig });
+    this.curTower = active;
+    // 关塔时台账归零（塔关了就没有成员在跑的概念）；开塔不动台账（由生命周期重建）。
+    if (!active) this.towerMembers.clear();
+    this.emit({ type: 'tower.update', active });
+    if (!active) this.emitTowerMembers();
+  }
+
+  /** 广播塔成员台账快照（只在**计数变化**时发，避免噪声）。 */
+  private emitTowerMembers(): void {
+    const { running, total } = this.towerMemberCounts();
+    if (this.lastTowerMembers?.running === running && this.lastTowerMembers.total === total) return;
+    this.lastTowerMembers = { running, total };
+    this.emit({ type: 'tower.members', running, total });
+  }
+
+  /** 在跑 / 总数（台账读数的单一出口：事件与补拉共用，杜绝两处各算一遍）。 */
+  private towerMemberCounts(): { running: number; total: number } {
+    let running = 0;
+    for (const alive of this.towerMembers.values()) if (alive) running += 1;
+    return { running, total: this.towerMembers.size };
+  }
+
+  /** 补拉通道（SessionManager.towerRunningFor → 手机 runtime 投影）：
+   *  手机冷启动/重连后事件已过去，必须能主动问一次当前在跑数。 */
+  towerRunningCount(): number {
+    return this.towerMemberCounts().running;
+  }
+
+  /** 最近一次广播的塔成员计数（去重用）。 */
+  private lastTowerMembers: { running: number; total: number } | undefined;
+
   /** Native mid-turn steer：排队 prompt + prompts:steer 并入活跃回合。 */
   async steer(text: string, attachments?: string[]): Promise<boolean> {
     if (!this.active && !this.bgTurn) return false;
@@ -948,11 +1010,17 @@ export class KimiKapAdapter implements EngineAdapter {
     this.turnWatchdog.resume();
     if (this.pendingApprovals.has(requestId)) {
       this.pendingApprovals.delete(requestId);
+      // note 是引擎原生的 reject feedback 通道（KAP approvals schema 的
+      // `feedback`）：附了 feedback 的 rejected 会让引擎**不 stopTurn**，
+      // 把「User rejected the plan. Feedback: …」作为 tool result 喂回同一回合
+      // 继续修订 —— 与 claude 的 deny message 完全同构（无 feedback 才 stopTurn
+      // 收尾并留在 plan 模式）。此前 note 被丢弃，计划批注重审只能靠补发 prompt。
+      const feedback = note?.trim();
       const body: Json =
         optionId === undefined
           ? { decision: 'cancelled' }
           : optionId === 'reject'
-            ? { decision: 'rejected' }
+            ? { decision: 'rejected', ...(feedback ? { feedback } : {}) }
             : optionId === 'approve_session'
               ? { decision: 'approved', scope: 'session' }
               : { decision: 'approved' };
@@ -1507,12 +1575,21 @@ export class KimiKapAdapter implements EngineAdapter {
         // 过展示标签清洗；等待卡标题是 rewriteBgWaitTitle 改写后的「等待后台任务：X」
         // 文案，不含 shell 包装 —— 缺省 'always' 策略下 shellCommandTitle 原样返回。
         const content = bgWait ? { ...view.content, bgWait: true } : view.content;
+        // 塔工具名记账（toolCallId → 原始工具名）：`tool.result` 帧**不带 name**，
+        // 而塔看板的失效信号必须挂在**结果**帧上 —— 引擎在执行**之前**就派发 started
+        //（toolExecutorService.ts:434 vs 439），只有结果帧才保证 state.json 已重写；
+        // 挂在 started 上会让看板**恒滞后一次塔动作**（TowerInit 之后仍显「尚未初始化」）。
+        // 故 started 记名、result 复挂，让 SessionManager 的 isTowerToolEvent 两帧都命中。
+        const toolName = p.name == null ? undefined : String(p.name);
+        if (toolName !== undefined && /^Tower[A-Z]/.test(toolName)) {
+          this.towerToolNames.set(toolCallId, toolName);
+        }
         const card = buildToolCard(
           {
             turnId,
             toolCallId,
             title: bgWait ? this.rewriteBgWaitTitle(rawTitle) : rawTitle,
-            toolName: p.name == null ? undefined : String(p.name),
+            toolName,
             toolKind: view.toolKind,
             status: 'in_progress',
             // 等待卡不产 command（它的 title 是等待文案，不是命令行）。
@@ -1593,10 +1670,17 @@ export class KimiKapAdapter implements EngineAdapter {
           return;
         }
         this.agentToolCalls.delete(toolCallId);
+        // 塔工具结果帧**复挂工具名**：结果帧本身不带 name（见 towerToolNames 注释），
+        // 而 SessionManager 的 isTowerToolEvent 按 toolName 认塔动作 —— 不复挂则
+        // 看板永不刷新（只有 started 帧命中，而那是写盘之前的信号）。
+        const towerToolName = this.towerToolNames.get(toolCallId);
+        if (towerToolName !== undefined) this.towerToolNames.delete(toolCallId);
         const card = buildToolCard({
           turnId,
           toolCallId,
           status: p.isError === true ? 'failed' : 'completed',
+          // 塔工具名只在**结果**帧复挂（其它工具保持原状，避免无谓的卡面变化）。
+          toolName: towerToolName,
           // text 可能为 undefined（stringifyOutput 对 null 输出）—— 经 buildToolContent
           // 「有值才建键」，绝不写显式 undefined：渲染层 `{...prev, ...next}` 浅合并下
           // 显式 undefined 会**擦掉**开卡帧 / 回执帧已写入的 text（本处修复的现存缺陷）。
@@ -1782,6 +1866,11 @@ export class KimiKapAdapter implements EngineAdapter {
       this.curSwarm = p.swarmMode === true;
       this.emit({ type: 'swarm.update', active: this.curSwarm });
     }
+    // 塔回声：含引擎自发退出（foreign-reconcile 让位给别的会话 / takeover 接管）。
+    if (p.towerMode != null && (p.towerMode === true) !== this.curTower) {
+      this.curTower = p.towerMode === true;
+      this.emit({ type: 'tower.update', active: this.curTower });
+    }
     const phase = p.phase as Json | undefined;
     if (phase?.kind === 'awaiting_approval') {
       const inline = phase.approval as Json | undefined;
@@ -1807,8 +1896,24 @@ export class KimiKapAdapter implements EngineAdapter {
     const turnId = this.currentTurn();
     if (type === 'subagent.spawned') {
       const idx = p.swarmIndex == null ? undefined : Number(p.swarmIndex);
-      const name = String(p.subagentName ?? L('子代理', 'subagent'));
+      // 塔 worker/reviewer 的 subagentName 恒为引擎内部 profile slug `tower-worker`
+      //（mirrorAgentRun.emitAgentRunSpawned 把 profileName 直接当 subagentName 下发），
+      // 而 description 恰好是塔自己拼的可读标识 —— worker 为 `${missionId} ${name}: ${title}`、
+      // reviewer 为 `${missionId} review: ${target}`（两版引擎一致，已 git show 对账）。
+      // 故此处只把内部 slug 换成可读词，mission id / 成员名 / 标题三样原样保留，
+      // 让塔的成员卡在对话流里可读、且与行条看板的 mission id 对得上。
+      const rawName = String(p.subagentName ?? L('子代理', 'subagent'));
+      // 塔的 worker/reviewer 在对话流里显示为「塔任务 · <mission id> <名字>: <标题>」。
+      // ⚠ 「在跑几个」**不从这里数**：卡标题经 `L()` 按主进程语言生成，渲染层按
+      // 字面量匹配会在切英文后恒为 0（等于向用户撒谎）。实时计数走 adapter 自己的
+      // 台账（`towerMembers` → `tower.members` 事件），语言无关且更准。
+      const name = rawName === TOWER_WORKER_PROFILE ? L('塔任务', 'Tower task') : rawName;
       const desc = p.description == null ? '' : String(p.description);
+      // 塔成员台账登记（**语言无关**的实时计数真源，见 tower.members 事件注释）。
+      if (rawName === TOWER_WORKER_PROFILE) {
+        this.towerMembers.set(id, true);
+        this.emitTowerMembers();
+      }
       const title = `${idx == null ? '' : `#${String(idx + 1).padStart(2, '0')} `}${name}${desc ? ` · ${desc}` : ''}`;
       // 归并：前台、非 swarm 成员的子代理与发起它的 Agent 工具卡是同一件事
       // （spawned 携 parentToolCallId 直指父调用，时序上必在 tool.result 之前）。
@@ -1889,6 +1994,11 @@ export class KimiKapAdapter implements EngineAdapter {
     // 再清进度行 / 转录节流定时器、收卡。共享件的 `close()` 就是这个次序。
     view.stream.close();
     this.subagents.delete(id);
+    // 塔成员台账减记（终态 = 不再在跑；条目保留以便「共 N 个」仍有总数）。
+    if (this.towerMembers.has(id)) {
+      this.towerMembers.set(id, false);
+      this.emitTowerMembers();
+    }
     const ok = type === 'subagent.completed';
     // 子代理的 token 消耗也是真实成本 — 并入当前回合统计。
     // 逐步 usage 已入账的（usageSteps>0）跳过终态 cumulative，防双计；
@@ -2031,9 +2141,18 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   /** 引擎（重）连握手完成 = 新事件代际：账本归零并广播 reset 自愈渲染层
-   *（rollback 只发 reset，无发 terminated 的能力 —— 回滚不得播完成公告）。 */
+   *（rollback 只发 reset，无发 terminated 的能力 —— 回滚不得播完成公告）。
+   *
+   * 塔成员台账同属「事件代际」：断线窗口可能已丢 spawned/终态帧，旧计数不再可信
+   *（引擎重连后若塔仍在跑，后续 subagent 事件会重建；已终结的不会重复上报），
+   * 故一并归零并广播 —— 宁可暂时少计（下次事件即修正），绝不多计（卡死假态）。 */
   private resetBackgroundLedger(): void {
     this.bg.rollback();
+    if (this.towerMembers.size > 0) {
+      this.towerMembers.clear();
+      this.lastTowerMembers = undefined;
+      this.emitTowerMembers();
+    }
   }
 
   /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。 */
@@ -2106,6 +2225,17 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     this.curSwarm = s.swarm_mode === true;
     this.emit({ type: 'swarm.update', active: this.curSwarm });
+    // 塔水合：重连/懒唤醒/冷启动后行条复位（状态类推送必须有一条补拉通道，
+    // 否则切会话/重连即丢行条 —— 与影子 git 判拒同教训）。
+    this.curTower = s.tower_mode === true;
+    this.emit({ type: 'tower.update', active: this.curTower });
+    // 塔成员计数同属「状态类推送」——**必须有补拉**（F4）：`tower.members` 只在计数
+    // **变化**时发，而塔成员的存活期可能横跨整个重连窗口；不在这里补一发，桌面端
+    // 重连/重载后「N 在跑」归 0 而手机端（有 runtime 回落）显示正确 ⇒ 双端口径分裂。
+    // 强制广播（跳过 lastTowerMembers 去重）：水合语义是「把权威值重新告诉 UI」，
+    // 渲染层可能刚重启、内存里并没有这个值。
+    this.lastTowerMembers = undefined;
+    this.emitTowerMembers();
     const used = Number(s.context_tokens ?? 0);
     const size = Number(s.max_context_tokens ?? 0);
     if (size > 0) {

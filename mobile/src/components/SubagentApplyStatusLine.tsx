@@ -38,7 +38,11 @@ export function SubagentApplyStatusLine({ engine, className }: SubagentApplyStat
           {t('subagentApplyPending', { n: pending })}
         </p>
       )}
-      {degraded && <p className="text-[11.5px] leading-relaxed text-warn">{t('subagentKimiExternalNotApplied')}</p>}
+      {degraded && (
+        <p className="text-[11.5px] leading-relaxed text-warn">
+          {t(status!.degradedReason === 'residual' ? 'subagentKimiResidualNotCleared' : 'subagentKimiExternalNotApplied')}
+        </p>
+      )}
     </div>
   );
 }

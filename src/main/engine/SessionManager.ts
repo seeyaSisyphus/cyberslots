@@ -18,6 +18,7 @@ import type { WebContents } from 'electron';
 import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo,
   WorkflowAgentTranscript,
   TowerSnapshot,
+  TowerBranchList,
 } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, planModeSupported } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
@@ -51,6 +52,7 @@ import { compatAudit } from './compatAudit';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
 import { readTowerSnapshot } from '../tower/towerSnapshot';
+import { readTowerBranches } from '../tower/towerBranches';
 import { MessageStore } from './messageStore';
 import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
@@ -333,10 +335,8 @@ export class SessionManager {
    *  complete 那一刻算一次，若那时才起表就拿不到「此前暂停了多久」，故全程维护。
    *  goal 清空/会话关闭时删除（见 clearGoalTracking）。 */
   private readonly goalClocks = new Map<string, GoalClock>();
-  /** goal 投递在途（setGoal 全程）：期间引擎侧 goal.update null 快照（冷启动
-   *  start() 冲残留）不转发渲染层 —— 否则会把渲染层乐观置入的 GoalBar 清出空窗。 */
   /** 各会话**本轮执行起点**（wall clock 毫秒）——手机端顶栏「执行中」胶囊的
-   *  时长基准（经 `turnElapsedFor` 投影为 `SessionRuntimeView.turnElapsedMs` 已流逝
+   *  时长基准（经 `turnElapsedFor` 投影为 `SessionSummary.turnElapsedMs` 已流逝
    *  毫秒；跨端绝不裸减对方时钟，契约 44）。
    *
    *  语义 = 桌面渲染层 `chatStore.ui[sessionId].turnStartedAt` 的主进程孪生：
@@ -4825,11 +4825,12 @@ export class SessionManager {
    *
    *  为什么必须带身份 id（2026-10-06 真机报障「连上后时间跳变」）：跨端链路是
    *  **乱序可达**的 —— 断线窗口里排队的旧帧会在重连后补投，而手机端的显示值是
-   *  「锚点 + 本地外推」，一个**更早**的锚点落到已跑很久的画面上就是**时间倒流**。
-   *  消费侧靠 id 判定「同一回合只前进不后退」，跨回合则按新起点重新起表。
+   *  「锚点 + 本地外推」，一个**更早**的锚点（起点更晚盖、或上一回合的残帧）落到
+   *  已跑很久的画面上就是**时间倒流**。消费侧靠 id 判定「同一回合只前进不后退」，
+   *  跨回合则按新起点重新起表（id 变化 = 换回合，允许回表到小值）。
    *
    *  单调性由此表自身兜底（`turnClockShownMs`）：同一回合内后取的值永不小于先取的
-   *  —— 即使某条路径漏了 clear 导致起点被重盖，已上屏的时长也不会倒退。 */
+   *  ——即使某条路径漏了 clear 导致起点被重盖，已上屏的时长也不会倒退。 */
   turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined {
     const cur = this.turnClockStartedAt.get(sessionId);
     if (!cur) return undefined;
@@ -4854,7 +4855,8 @@ export class SessionManager {
   }
 
   /** 回表（非运行态 / 回合收尾）：删表而非保留 —— 下一次空闲→忙碌跳变会重新
-   *  盖章，陈旧起点只会造出越界时长。 */
+   *  盖章，陈旧起点只会造出越界时长。单调台账一并清（下一次盖章是**新**回合，
+   *  允许显示值回落到小值）。 */
   private clearTurnClock(sessionId: string): void {
     this.turnClockStartedAt.delete(sessionId);
     this.turnClockShownMs.delete(sessionId);
@@ -4882,6 +4884,21 @@ export class SessionManager {
   towerRunningFor(sessionId: string): number | undefined {
     const rec = this.sessions.get(sessionId);
     return rec?.adapter?.towerRunningCount?.();
+  }
+
+  /** 塔基准分支候选（开塔弹层下拉的数据源）。
+   *
+   *  **只读**：不碰适配器、不碰引擎会话，只对该会话的 `cwd` 跑纯查询 git 子命令
+   *  （见 `towerBranches` 模块头注释）。故**无需 ensureRuntime** —— 开塔弹层要在
+   *  用户点开关之前就把候选摆出来，此时引擎进程可能还没起（拉起来只为读分支名
+   *  是纯粹的浪费，且会让弹层多等几秒）。
+   *
+   *  会话不存在时给 `error` 而不是空列表：谎报「这个仓库没有分支」会让用户去
+   *  查仓库，而真实原因是会话已经不在了。 */
+  async towerBranchesFor(sessionId: string): Promise<TowerBranchList> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, reason: 'error', current: null, branches: [] };
+    return readTowerBranches(s.meta.cwd);
   }
 
   /** 主动把在跑成员数推给渲染层（IPC 补拉通道调用；见 towerRunningFor 的注释）。 */
@@ -10308,15 +10325,14 @@ async function assertTowerBaseSafe(cwd: string, base: string | undefined): Promi
 
   const exists = await run(['show-ref', '--verify', '--quiet', `refs/heads/${want}`]);
   if (!exists.ok) {
-    // 分支名**先截断再进文案**：base 是自由文本输入，用户可能把整段正文误粘进来
-    //（实测：草稿经 IME/焦点切换进了那个输入框）。原样拼进错误里会甩出一大段
-    // 用户自己写的字，既吓人又看不出该做什么。渲染层另有就地校验兜底，这里只防
-    // 「漏网的长串」把提示撑爆。
+    // 分支名**先截断再进文案**：这条闸门是最后一道，base 的值理论上已由下拉限定在
+    // 本地分支集合内，但**不能假定**它 —— 主进程是权威边界，仍要防「漏网的长串」
+    // 把提示撑爆（历史上草稿经 IME 串进自由文本框，整段正文成了分支名）。
     const shown = want.length > 60 ? `${want.slice(0, 60)}…` : want;
     throw new Error(
       L(
-        `基准分支「${shown}」在本地不存在。塔不会自动建它 —— 引擎会切换你的主检出到新分支、并把当前所有未提交改动提交进去（本程序拒绝触发这种改写）。请先创建该分支（git branch <名字>）或改用一个已存在的分支；若这不是你想输入的分支名，请清空该输入框（留空 = 用当前分支）。`,
-        `Base branch "${shown}" does not exist locally. The tower will not create it — the engine would switch your main checkout to a new branch and commit all your uncommitted changes into it (this app refuses to trigger that rewrite). Create the branch first (git branch <name>) or pick an existing one; if this is not what you meant to type, clear the field (empty = use the current branch).`,
+        `基准分支「${shown}」在本地不存在。塔不会自动建它 —— 引擎会切换你的主检出到新分支、并把当前所有未提交改动提交进去（本程序拒绝触发这种改写）。请先创建该分支（git branch <名字>），或在开塔弹层里改选一个已存在的分支。`,
+        `Base branch "${shown}" does not exist locally. The tower will not create it — the engine would switch your main checkout to a new branch and commit all your uncommitted changes into it (this app refuses to trigger that rewrite). Create the branch first (git branch <name>), or pick an existing one in the tower dialog.`,
       ),
     );
   }

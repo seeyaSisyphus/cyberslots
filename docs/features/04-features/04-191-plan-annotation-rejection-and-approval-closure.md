@@ -116,3 +116,52 @@ answerPermissionTo(sessionId: string, requestId: string, optionId?: string | str
    - 执行 `npx vitest run src/main/engine/claude/ClaudeAdapter.test.ts src/main/engine/omp/OmpAdapter.test.ts src/main/engine/kimi/KimiKapAdapter.test.ts`，139 项用例全部 PASS；
 3. **全项目编译与静态守卫检查**：
    - 执行 `npm run typecheck`（Node + Web 双配置 + 162 个 hooks-guard 守卫），100% 零错误通过。
+
+---
+
+## 7. 2026-10-06 全引擎扩展：双端批注入口 + 计划评审面三形态判据 + 投递分档（承接本对话，以最新代码为准）
+
+**背景**：本对话进一步追问「codex 没有批注接口吗？桌面端 codex 的计划能批注吗？dsh 呢？」——核查后确认三处功能设计遗漏，并落地为全引擎对齐。
+
+### 7.1 计划评审面判据三形态（单一真源 `@shared/planAnnotation`）
+
+新增 `isPlanReviewSurface(card)`：`planReview`（claude/kimi/omp 审批卡）/ `planDocument`（opencode plan_exit 合成卡，当前为死路径保留兜底）/ **`planReviewIntent`**（dsh 的计划评审提问卡）。
+
+- **为什么新增第三形态**：dsh 的 `exit_plan_mode` 经 `userQuestions.ask()` 发的是**提问卡**且**刻意不置 `planReview`**（置了会让 `messageFold` 额外合成 planDoc 正文卡，而 dsh 无 `planExitRequestId` 通道 ⇒ 造出按下去不生效的假实施按钮）。适配器按引擎 `intent.kind === 'plan-review'` 置 `planReviewIntent: true`，经 `messageFold` → `settingsProjection` → 手机 `protocol.ts` 全链路透传。
+- **严禁标题字符串匹配**：标题是 `L()` 本地化产物（中/英二选一），且 kimi 的 `displayView` 复用「计划评审」文案 —— 文案漂移或撞名会静默误判。
+- **dock 判据三处收敛**：手机 `SessionPage`（两处）与 `RaceLaneSheet` 的 `planReview || planDocument` 全部替换为 `isPlanReviewSurface`（否则 dsh 计划评审卡命中大抽屉渲染分支却拿到非 dock 容器 ⇒ 布局错乱，且违反契约 66）。
+
+### 7.2 批注投递按引擎能力分档（全引擎穷举）
+
+| 档位 | 引擎 | 通道 |
+|---|---|---|
+| note 一次送达 | claude / kimi / opencode | `claude`：note 随 `deny message`；**`kimi`：KAP approvals 的 `feedback` 字段**（引擎侧实测 feedback 非空则**不 `stopTurn`**，把「User rejected the plan. Feedback: …」作 tool result 喂回**同一回合**继续修订，无 feedback 才收尾）；opencode：reject 附 message |
+| 纯 custom | dsh | 必须发 `optionId: null` + note（引擎 `plan-mode` 按 `custom !== undefined` 判定 keep-planning + feedback；**不得**同时带 selected label） |
+| 应答后补发 | omp 等 | 先答掉挂起卡，omp 须**显式 `session.cancel` 并等状态回落**，再带 nonce 经忙拒（4009）退避重投 |
+| 正文卡直发 | codex / opencode / antigravity | 计划是 `planDoc` 正文卡（无挂起卡可否决）⇒ 退化为发一条批注消息 |
+
+**kimi 新增 `feedback` 透传**（`src/main/engine/kimi/KimiKapAdapter.ts`）：`reject` 时把 `note` 装进 `{ decision: 'rejected', feedback }`；此前 note 被直接丢弃。
+
+### 7.3 双端批注 UI 与共享件
+
+- **新增 `mobile/src/components/usePlanAnnotation.ts`**：手机端批注交互唯一实现（选区弹窗 / 高亮矩形 / 序号徽章 / 编辑删除 / 底部自由附言 / 缓存键语义），`ApprovalCard` 与 `MessageBubble.PlanDocCard` 共用（禁止第三份拷贝）。
+- **缓存键必须含稳定 id**（`sessionId + requestId/msgId`），**严禁用 body 文本作键**：同会话两张同文卡会共用条目、流式换代会把旧批注写进新键。空/禁用键短路不读不写（防跨会话串味 + 防模块级 Map 无界增长）。
+- **手机 `MessageBubble.PlanDocCard` 新增批注层**，经**显式门控 `canReviewPlan`**（`StreamRenderContext` → `MessageBubble` → `PlanDocCard`），仅主会话注入：赛马泳道 / 子代理转录里 `session.send` 会被 4004 拒，批注只会进不可达草稿。归档只读视图同样不注入。
+- **桌面 `PermissionSheet`（dsh 计划评审提问卡）新增批注层**：正文升格可批注容器（`max-h-72` + 高亮层 + 弹窗，含外点关闭与 Escape），底部批注清单 + 「根据批注重审方案」。
+- **桌面 `PlanDocPanel`**：判据换共享真源、dsh 走纯 custom、加 `archived` 门控（归档会话主进程必拒，入口不该出现）。
+
+### 7.4 失败绝不静默 + note 上限显式化
+
+- 手机 `ApprovalCard` / `MessageBubble.PlanDocCard` / 桌面 `PlanDocPanel`：任一批注投递失败都**把批注原文还回草稿/输入框**并如实 Toast（`planReviewBusy` / `planReviewFailed` / `planReviewTooLong`）。
+- **`note` 超限改为显式拒收**（`src/main/remote/rpcHandler.ts` 新增 `MAX_APPROVAL_NOTE_CHARS = 8000`）：此前是静默 `slice(0, 8000)` —— 批注清单被截断而 UI 报「已发送」，是「批注丢了但用户不知道」的最隐蔽形态。
+- **`retryWhileBusy` 加总时长预算**（缺省 45s）：忙拒退避不再可能把按钮挂死数分钟。
+
+### 7.5 验证（2026-10-06 在最新代码上复跑）
+
+- `npx vitest run` 本对话相关 8 个测试文件（`src/shared/planAnnotation.test.ts`、`mobile/src/components/usePlanAnnotation.test.tsx`、`MessageBubble.planAnnotate.test.tsx`、`ApprovalCard.test.tsx`、`DshAdapter.question.test.ts`、`KimiKapAdapter.test.ts`、`PermissionSheet.planAnnotate.test.tsx`、`rpcHandler.approvalNoteLimit.test.ts`）：**111 项全部 PASS**。
+- `npm run typecheck`（node + web + mobile + hooks-guard + check-reuse + ui-guard + agents-md + notes-guard）：**全绿**。
+- 两轮子代理对抗审核（方案 3 路 + 实施后 3 路）：变异测试 7 次，6 次精准转红（1 次为等价变异）。
+
+### 7.6 与既有实现的差异说明（以最新代码为准）
+
+- 桌面 `PermissionSheet` 的批注提交当前仍是 `onNote(prompt)`（`void` 无 catch）；本对话曾补「await + 失败回填 + Toast」，该改动**未落库**。手机端与 `PlanDocPanel` 两条路径的失败回填与 Toast 均在。

@@ -117,9 +117,18 @@ describe('设置页子代理卡片：作用域与生效状态', () => {
     expect(plain).toContain('引擎级');
     expect(plain).not.toContain('写不进去');
 
-    useChatStore.setState({ subagentApplyDegraded: { kimi: true } });
+    useChatStore.setState({ subagentApplyDegraded: { kimi: 'external' } });
     const degraded = renderCard(<KimiSubagentCard />);
     expect(degraded).toContain('写不进去');
+  });
+
+  it('kimi 卡：残留清不掉（residual）时给的是「删不掉 [secondary_model]」而非「外部实例」', () => {
+    // 两种降级成因的处置动作完全不同：external 要停自启实例，residual 要手改 config.toml。
+    // 混用文案会把用户引到无效操作上。
+    useChatStore.setState({ subagentApplyDegraded: { kimi: 'residual' } });
+    const text = renderCard(<KimiSubagentCard />);
+    expect(text).toContain('secondary_model');
+    expect(text).not.toContain('由你自启的实例接管');
   });
 
   // 模型下拉已从原生 <select> 换成主题化 <Select>（弹层是自绘 DOM，value 不再挂在

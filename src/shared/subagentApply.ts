@@ -26,9 +26,11 @@ export interface SubagentApplyStatusLike<E extends string = string> {
   engine: E;
   /** 仍在执行中、挂起后尚未让配置生效的会话数。0 = 已生效。 */
   pending: number;
-  /** 共享 server 引擎「写不进对方进程」（kimi 复用了用户自跑的 web 实例）：
+  /** 共享 server 引擎「写不进对方进程」/「清不掉残留」：
    *  pending 已清零但并未应用 —— 据此改提示，且绝不提示「已生效」。 */
   degraded?: boolean;
+  /** 降级成因（两端据此给不同文案）。旧桌面不带此字段 → 按 external 兜底展示。 */
+  degradedReason?: 'external' | 'residual';
   /** **最近一次下发的证据档**（主进程 SSOT）：ack = 引擎回执（确认生效）；
    *  assumed = 回执超时/被拒，只算已投递 —— 面板据此区分「确认生效」与「按投递处理」。
    *  与 pending/degraded 正交：pending=0 也可能带 evidence（下发已完成，仅记证据）。 */
@@ -46,7 +48,12 @@ export function normalizeSubagentApplyStatus<E extends string = EngineId>(
   const pending = r.pending;
   if (typeof pending !== 'number' || !Number.isFinite(pending) || pending < 0) return null;
   const status: SubagentApplyStatusLike<E> = { engine: r.engine as E, pending: Math.floor(pending) };
-  if (r.degraded === true) status.degraded = true;
+  if (r.degraded === true) {
+    status.degraded = true;
+    // 成因非法/缺席（旧桌面只发 degraded）→ 不猜：留给展示层按 external 兜底，
+    // 至少不会把「写不进去」谎报成「已生效」。
+    if (r.degradedReason === 'external' || r.degradedReason === 'residual') status.degradedReason = r.degradedReason;
+  }
   if (r.evidence === 'ack' || r.evidence === 'assumed') status.evidence = r.evidence;
   return status;
 }

@@ -17,6 +17,7 @@ const tab = (url: string, over: Partial<WebTabInfo> = {}): WebTabInfo => ({
   title: '',
   url,
   frozen: false,
+  keepAlive: true,
   owner: 'user',
   sessionId: 's1',
   ...over,

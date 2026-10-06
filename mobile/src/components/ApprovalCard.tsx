@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, ChevronDown, SendHorizonal, X } from 'lucide-react';
+import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, ChevronDown, SendHorizonal, RefreshCw, Trash2, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
+import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
 import { Lightbox } from './Lightbox';
@@ -9,7 +10,15 @@ import { useT, useI18nStore } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { haptics } from '../services/haptics';
 import { KIND_MAIN, isRejectOption } from '@shared/approvalOptions';
+import {
+  buildAnnotationList,
+  clampedQuote,
+  isPlanReviewSurface,
+  retryWhileBusy,
+  type PlanAnnotation,
+} from '@shared/planAnnotation';
 import { MdShell } from './MdBody';
+import { usePlanAnnotation } from './usePlanAnnotation';
 import type { OpenLocalFile } from './MobileMdLink';
 /** ApprovalCard — 审批/提问卡（规格 §5.4） */
 export function ApprovalCard({
@@ -47,13 +56,27 @@ export function ApprovalCard({
   const { isCopied, copy } = useCopyFeedback();
   const [answered, setAnswered] = useState<string | null>(null);
   const host = useRemoteStore((s) => s.sessions.find((x) => x.id === card.sessionId));
+  const showToast = useRemoteStore((s) => s.showToast);
   const isZh = useI18nStore.getState().locale === 'zh';
   const foundSkip = card.isQuestion ? card.options.find(isRejectOption) : undefined;
   const skipOption = foundSkip && card.options.length > 1 ? foundSkip : undefined;
   const choices = card.isQuestion ? (skipOption ? card.options.filter((o) => o !== skipOption) : card.options) : card.options;
-  const isPlan = Boolean(card.planDocument || card.planReview);
-  const respond = async (optionId: string | string[] | null, withNote?: string): Promise<void> => {
-    if (busy) return;
+  const isPlan = isPlanReviewSurface(card);
+
+  // ── 计划批注（唯一实现 = usePlanAnnotation；桌面 PlanDocPanel 同源）──
+  // cacheKey 含 requestId：同会话同文的不同卡天然隔离（body 文本作键会串）。
+  const ann = usePlanAnnotation(`${card.sessionId}\0${card.requestId}`, card.body ?? '');
+  const {
+    annotations, setAnnotations, popup, setPopup, inputValue, setInputValue,
+    footInput, setFootInput, highlights, scrollBodyRef, popupInputRef,
+    handleBodySelect, saveAnnotation, removeAnnotation, openEditPopup,
+  } = ann;
+
+  // ── Actions ──────────────────────────────────────────────────
+  /** 提交应答；返回 false = 失败（卡片保持可重试）。
+   *  批注重审链路依赖该返回值：失败时必须把批注原文还回草稿，绝不静默丢弃。 */
+  const respond = async (optionId: string | string[] | null, withNote?: string): Promise<boolean> => {
+    if (busy) return false;
     setBusy(true);
     try {
       await client.call('approval.respond', {
@@ -69,8 +92,10 @@ export function ApprovalCard({
         haptics.notification('success');
       }
       onDone();
+      return true;
     } catch {
       /* 失败保持卡片可重试 */
+      return false;
     } finally {
       setBusy(false);
     }
@@ -85,6 +110,105 @@ export function ApprovalCard({
       </div>
     );
   }
+
+  /** 根据批注重审方案（与桌面 PlanDocPanel 同构）：
+   *  - claude / kimi / dsh / opencode 等：批注原文随「拒绝」一次喂回模型（deny message /
+   *    KAP 原生 feedback / 提问卡 custom），回合内直接修订，无需二次投递；
+   *  - 其余（omp 等无 feedback 通道的引擎）：先答掉挂起卡结束旧回合，再补发批注 prompt。
+   *    补发走 **session.send 的忙拒退避重投**（旧回合收尾是异步的，直接发必撞 4009），
+   *    失败不静默：恢复输入内容 + Toast 如实告知，绝不把用户批注丢掉。
+   *  kimi 引擎侧实测（@moonshot-ai/kimi-code）：approvals 的 `feedback` 字段会作为
+   *  「User rejected the plan. Feedback: …」喂回同一回合继续修订（无 feedback 才 stopTurn）。
+   *  dsh 的 plan-review 是提问卡（optionId 即引擎 label），note 走 custom 字段。 */
+  const reviewWithAnnotations = async (): Promise<void> => {
+    if (busy) return;
+    const pendingText = footInput.trim();
+    const all: PlanAnnotation[] = pendingText ? [...annotations, { id: '__draft__', selectedText: '', comment: pendingText }] : annotations;
+    if (all.length === 0) return;
+    const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(all) });
+    const rejectOpt = card.options.find(isRejectOption);
+    const engine = host?.engine;
+    // 一次投递即完成的引擎：批注随「拒绝」原文进模型（note 通道），不做二次发送。
+    //   claude   → deny message（control_response.behavior=deny, message=note）
+    //   kimi     → approvals 的 feedback 字段（同回合修订）
+    //   dsh      → 提问卡 custom（plan-review 提问）
+    //   opencode → 提问/审批卡的 reject 附 message
+    // 一次投递即完成的引擎（note 原文随「拒绝/继续规划」进模型）。
+    // dsh 的形态不同：它的计划评审是**提问卡**，引擎侧按 `custom` 判定反馈
+    // （plan-mode 的 plan-review 分支：`custom !== undefined` 即 keep-planning + feedback），
+    // 故必须发 note-only（optionId=null）——带 label 会同时提交 selected，语义不纯。
+    const isDshPlanReview = engine === 'dsh';
+    const noteCarrier = engine === 'claude' || engine === 'kimi' || engine === 'opencode';
+    if (isDshPlanReview || noteCarrier) {
+      // dsh：纯 custom（null optionId）；claude/kimi/opencode：reject + note。
+      const ok = await respond(isDshPlanReview ? null : (rejectOpt?.optionId ?? (card.isQuestion ? null : 'reject')), prompt);
+      if (!ok) {
+        // 应答失败（卡片仍在）：批注原样留在输入框/清单里，用户可直接重试。
+        // 服务端对超限 note 是显式 -32602（不再静默截断），此处按长度给出可操作文案。
+        showToast(t(prompt.length > 8000 ? 'planReviewTooLong' : 'planReviewFailed'));
+        return;
+      }
+      setAnnotations([]);
+      setFootInput('');
+      return;
+    }
+    // 其余引擎：先结束挂起卡（不带 note），再补发批注 prompt。
+    // 补发用忙拒退避（4009）：omp 的 Refine plan 是「同回合继续」，answerPermission
+    // 同步把 status 置回 running，紧随其后的 send 必被 busy 拒 —— 但引擎随后会因
+    // 用户拒绝而收尾（或 cancel 已转发中断），退避重投即可送达。
+    if (card.isQuestion) {
+      // 提问卡：note-only 即「自定义回答」，天然一次送达（dsh 等已在上方 noteCarrier）。
+      const ok = await respond(null, prompt);
+      if (!ok) {
+        showToast(t('planReviewFailed'));
+        return;
+      }
+      setAnnotations([]);
+      setFootInput('');
+      return;
+    }
+    // planDocument 卡（仅「按此计划实施」一个动作）没有拒绝语义：批注重审不适用，
+    // 不得回落字面量 'reject'（不在该卡 options 里，RPC 会 -32602 拒收且批注白丢）。
+    const rejectId = rejectOpt?.optionId ?? null;
+    if (rejectId === null) {
+      showToast(t('planReviewFailed'));
+      return;
+    }
+    const rejectOk = await respond(rejectId);
+    if (!rejectOk) {
+      showToast(t('planReviewFailed'));
+      return;
+    }
+    setAnnotations([]);
+    setFootInput('');
+    try {
+      // omp 的 reject（Refine plan）= 同一回合继续修订，不会收尾 —— 必须显式中断，
+      // 否则补发永远撞忙（4009）。plan 模式保留，批注作为新回合注入后模型照旧重提计划。
+      if (engine === 'omp') {
+        try {
+          await client.call('session.cancel', { sessionId: card.sessionId }, 30_000);
+        } catch {
+          /* 中断失败也继续走忙拒退避：引擎若已自行收尾，退避首轮即可送达 */
+        }
+      }
+      await retryWhileBusy(
+        () => client.call('session.send', { sessionId: card.sessionId, text: prompt, nonce: crypto.randomUUID() }, 60_000),
+        (err) => err instanceof RpcError && err.code === 4009,
+      );
+    } catch (err) {
+      // 不静默：批注原文落回会话草稿（卡片可能已随应答卸载，故写全局草稿而非组件
+      // 局部 state），用户回输入框可直接重发；并如实告知失败原因。
+      const restored = pendingText || buildAnnotationList(all);
+      useRemoteStore.getState().setDraft(card.sessionId, restored);
+      setFootInput(restored);
+      showToast(
+        err instanceof RpcError && err.code === 4009
+          ? t('planReviewBusy')
+          : t('planReviewFailed'),
+      );
+    }
+  };
+
   if (isPlan) {
     const allowAlwaysOpt = card.options.find((o) => o.kind === 'allow_always' || o.optionId.includes('always'));
     const rejectOpt = card.options.find(isRejectOption);
@@ -168,14 +292,101 @@ export function ApprovalCard({
         </div>
 
         {/* 方案正文区：撑满剩余高度、去嵌套框、无硬线，流畅自然滚动。
-            走唯一渲染壳 MdShell（归一在壳内，喂给 MdFenceScope 的必须是归一后文本）。 */}
+            走唯一渲染壳 MdShell（归一在壳内，喂给 MdFenceScope 的必须是归一后文本）。
+            与桌面同构：选中文字 → 选区旁弹出批注输入框；批注画高亮 + 序号徽章。 */}
         {card.body ? (
-          <div className="relative flex-1 min-h-0 overflow-y-auto px-4 py-2 overscroll-contain">
+          <div
+            ref={scrollBodyRef}
+            className="relative flex-1 min-h-0 overflow-y-auto px-4 py-2 overscroll-contain"
+            onTouchEnd={handleBodySelect}
+            onMouseUp={handleBodySelect}
+          >
+            {/* 高亮层（pointer-events-none 保持文字可选中） */}
+            {highlights.flatMap((h) =>
+              h.rects.map((r, i) => (
+                <div
+                  key={`${h.id}-${i}`}
+                  className="pointer-events-none absolute z-[2] rounded-sm"
+                  style={{
+                    top: r.top,
+                    left: r.left,
+                    width: r.width,
+                    height: r.height,
+                    background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                    boxShadow: 'inset 0 -2px 0 color-mix(in srgb, var(--accent) 25%, transparent)',
+                  }}
+                />
+              )),
+            )}
+            {/* 序号徽章（z-10，可点编辑） */}
+            {highlights.map((h, idx) => (
+              <button
+                key={`icon-${h.id}`}
+                type="button"
+                className="absolute z-10 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-[10px] font-bold leading-none text-white shadow transition active:scale-110"
+                style={{ top: h.iconTop, right: h.iconRight }}
+                onTouchEnd={(e) => e.stopPropagation()}
+                onClick={() => openEditPopup(h.id)}
+              >
+                {idx + 1}
+              </button>
+            ))}
             <MdShell
               text={card.body}
-              className="md-body text-[12.5px] leading-relaxed select-text"
+              className={`md-body text-[12.5px] leading-relaxed select-text ${highlights.length > 0 ? 'pr-6' : ''}`}
               onOpenFile={onOpenFile}
             />
+            {/* 选区/编辑批注弹窗（绝对定位在滚动容器内） */}
+            {popup && (
+              <div
+                data-annotation-popup
+                className="absolute z-30 rounded-lg border border-line bg-bg-input shadow-lg"
+                style={{ top: popup.top, left: popup.left, maxWidth: 'calc(100% - 16px)', minWidth: 220 }}
+              >
+                <div className="flex flex-col gap-2 p-2.5">
+                  {popup.selectedText && (
+                    <div className="line-clamp-2 text-[11px] text-ink-soft">
+                      「{clampedQuote(popup.selectedText)}」
+                    </div>
+                  )}
+                  <textarea
+                    ref={popupInputRef}
+                    value={inputValue}
+                    onChange={(e) => setInputValue(e.target.value)}
+                    placeholder={t('planAnnotatePlaceholder')}
+                    rows={2}
+                    className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    {popup.editingId && (
+                      <button
+                        type="button"
+                        onClick={() => removeAnnotation(popup.editingId!)}
+                        className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                    <span className="flex-1" />
+                    <button
+                      type="button"
+                      onClick={() => setPopup(null)}
+                      className="rounded-md px-2.5 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('cancel')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={saveAnnotation}
+                      disabled={!inputValue.trim()}
+                      className="rounded-md bg-accent px-2.5 py-1 text-[11px] text-white transition hover:opacity-90 disabled:opacity-40"
+                    >
+                      {t('planConfirm')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="flex flex-1 min-h-0 items-center justify-center px-4 py-6 text-center text-[12px] text-ink-faint">
@@ -183,8 +394,40 @@ export function ApprovalCard({
           </div>
         )}
 
-        {/* 底部操作区：主次分层，主操作突出全宽，次操作横向双列收纳 */}
+        {/* 底部操作区：主次分层，主操作突出全宽，次操作横向双列收纳。
+            批注输入框默认展开（与桌面同构）；具体选区批注另走上方弹窗。 */}
         <div className="shrink-0 p-4 pt-2 space-y-2">
+          <textarea
+            value={footInput}
+            onChange={(e) => setFootInput(e.target.value)}
+            placeholder={t('planAnnotatePlaceholder')}
+            rows={2}
+            className="w-full resize-none rounded-md border border-line bg-bg px-3 py-2 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+          />
+          {(annotations.length > 0 || footInput.trim()) && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void reviewWithAnnotations()}
+              className="flex w-full items-center justify-center gap-2 rounded-full border border-accent bg-accent/10 py-2 text-[12px] font-medium text-accent transition hover:bg-accent/20 active:scale-[0.99] disabled:opacity-40"
+            >
+              <RefreshCw size={12} />
+              <span>{t('planReviewAnnotations')}{annotations.length > 0 ? ` (${annotations.length + (footInput.trim() ? 1 : 0)})` : ''}</span>
+            </button>
+          )}
+          {annotations.length > 0 && (
+            <div className="flex flex-wrap gap-1">
+              {annotations.map((a, i) => (
+                <span key={a.id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-line bg-bg-panel py-0.5 pl-1 pr-1 text-[10.5px] text-ink-soft">
+                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-accent text-[9px] font-bold text-white">{i + 1}</span>
+                  <span className="min-w-0 truncate">{a.selectedText ? `「${clampedQuote(a.selectedText, 12)}」— ` : ''}{a.comment}</span>
+                  <button type="button" onClick={() => removeAnnotation(a.id)} className="shrink-0 text-ink-faint transition hover:text-err">
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           {card.planDocument ? (
             <button
               disabled={busy}

@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, Clock, Coins, Database, Wrench, X, Zap } from 'lucide-react';
+import { Activity, Clock, Coins, Database, Sparkles, Wrench, X, Zap } from 'lucide-react';
 
 import type { RemoteMessage, SessionUsageCost } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -147,18 +147,26 @@ export function SessionUsageSheet({
                     </span>
                   </div>
                 </div>
-                <div className="mt-2 space-y-0.5">
-                  <div className="flex items-center justify-between text-[10px] font-mono text-ink-faint tabular-nums">
-                    <span>缓存 {cachePct.toFixed(1)}%</span>
-                    {totalCached > 0 && <span>省 {fmtShort(totalCached, lang)}</span>}
+                <div className="mt-2.5 space-y-1">
+                  <div className="flex items-center gap-1 truncate text-[10px] font-mono text-ink-faint tabular-nums whitespace-nowrap">
+                    <span className="font-medium text-info">↑</span>
+                    <span>
+                      {totalCached > 0
+                        ? `${fmtShort(totalFreshInput, lang)} / ${fmtShort(totalInput, lang)}`
+                        : fmtShort(totalInput, lang)}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1 text-[10px] font-mono text-ink-faint tabular-nums">
-                    <span>↑{fmtShort(totalInput, lang)}</span>
-                    {totalFreshInput > 0 && totalCached > 0 && (
-                      <span className="text-ink-soft">(实 {fmtShort(totalFreshInput, lang)})</span>
+                  <div className="flex items-center justify-between text-[10px] font-mono text-ink-faint tabular-nums whitespace-nowrap">
+                    <div className="flex items-center gap-1">
+                      <span className="font-medium text-ok">↓</span>
+                      <span>{fmtShort(totalOutput, lang)}</span>
+                    </div>
+                    {totalInput > 0 && (
+                      <div className="flex items-center gap-1">
+                        <Sparkles size={11} className="shrink-0 text-accent" />
+                        <span className="text-ink-soft">{cachePct.toFixed(1)}%</span>
+                      </div>
                     )}
-                    <span>·</span>
-                    <span>↓{fmtShort(totalOutput, lang)}</span>
                   </div>
                 </div>
               </div>

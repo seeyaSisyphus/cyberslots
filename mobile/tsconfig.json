@@ -18,7 +18,10 @@
     // 桌面 src/shared 平台无关纯逻辑共享（与 vite.config.ts 的 resolve.alias 同源）。
     // 仓库根 test/ 下的测试共享替身（如 @test/rpcClientMock）：仅供单测使用，
     // 别名同时登记在根 vitest.config.ts 的 resolve.alias（两处必须一致）。
-    "baseUrl": ".",
+    //
+    // 不写 baseUrl：TS 4.4 起 paths 相对本文件解析，无需 baseUrl；而 oxlint 的
+    // 类型感知模式（no-floating-promises）会因 baseUrl 判整个 tsconfig 非法并**静默跳过
+    // 该目录**——实测 mobile 下 0 条命中，门禁留洞。改别名请同时改 vite.config.ts。
     "paths": {
       "@shared/*": ["../src/shared/*"],
       "@test/*": ["../test/*"]

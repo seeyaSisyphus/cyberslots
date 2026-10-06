@@ -16,7 +16,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
-import { useDockWebInset } from '../hooks/useDockWebInset';
+import { useTopOverlaySlot } from '../store/topOverlayStore';
 import { IconButton } from './IconButton';
 
 const STATUS_BADGE: Record<SessionChangeEntry['status'], { label: string; cls: string }> = {
@@ -35,7 +35,7 @@ export default function UndoConfirmDialog({
   preview: UndoPreview | null | undefined;
   onConfirm: () => Promise<void>;
   onClose: () => void;
-}): JSX.Element {
+}): JSX.Element | null {
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -49,9 +49,12 @@ export default function UndoConfirmDialog({
     onClose();
   };
   useEscClose(true, close);
-  // airspace 避让：右下角进度/失败角标在 dock「网页」tab 在屏时左移一个面板宽，
-  // 否则整个角标落进原生 WebContentsView 区域被盖住。
-  const dockInset = useDockWebInset();
+  // 顶部通知位单槽仲裁（替代旧 airspace 右移避让）。进度卡支用；确认对话框支
+  // 走 ColumnOverlay 全屏遮罩，不占顶部槽位。
+  // 失败态（error）**不参与仲裁**：错误展示是持久面，不能被「Toast 正占槽」压住
+  // （否则同一失败会先 toast、3s 后再补一张卡，重复且抖动）。故只在 busy（纯进行中）
+  // 时请求槽位。
+  const granted = useTopOverlaySlot('undo', busy && !error);
 
   const confirm = (): void => {
     if (busyRef.current) return;
@@ -69,35 +72,39 @@ export default function UndoConfirmDialog({
       });
   };
 
-  // 执行中/失败：不再盖全屏遮罩，右下角小卡即可；sidebar/其他会话照常可点。
-  if (busy || error) {
+  // 执行中：顶部居中一条（未拿到槽位则等，避免与更高优先级通知重叠）。
+  // 失败：**无条件展示**（错误面不被仲裁门控，见上）。
+  if ((busy || error) && (granted || error)) {
     return (
       <div
         role="status"
         aria-live="polite"
-        style={{ right: 20 + dockInset }}
-        className="pointer-events-auto fixed bottom-20 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl pop-in"
+        className="pointer-events-none fixed inset-x-0 top-12 z-[70] flex justify-center px-4 select-none pop-in"
       >
-        <div className="flex items-center gap-1.5 border-b border-line/50 px-3 py-2">
-          <BrandSpinner size={14} className="shrink-0 self-center text-accent" />
-          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
-            {error ? t('undoFailed') : t('undoRunning')}
-          </span>
-          <IconButton
-            onClick={close}
-            bare
-            label={t('close')}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-          >
-            <X size={14} />
-          </IconButton>
+        <div className="pointer-events-auto w-full max-w-[560px] rounded-2xl border border-line bg-bg-panel shadow-2xl">
+          <div className="flex items-center gap-1.5 border-b border-line/50 px-3 py-2">
+            <BrandSpinner size={14} className="shrink-0 self-center text-accent" />
+            <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
+              {error ? t('undoFailed') : t('undoRunning')}
+            </span>
+            <IconButton
+              onClick={close}
+              bare
+              label={t('close')}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <X size={14} />
+            </IconButton>
+          </div>
+          <p className="line-clamp-2 px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">
+            {error ?? t('undoRunningHint')}
+          </p>
         </div>
-        <p className="px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">
-          {error ?? t('undoRunningHint')}
-        </p>
       </div>
     );
   }
+  // 进度态但未拿到槽位：先不渲染（等更高优先级通知退场后自然补位）。
+  if (busy || error) return null;
 
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={close}>
