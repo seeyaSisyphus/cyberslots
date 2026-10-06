@@ -12,6 +12,7 @@ import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
 import type { STTSettings } from './stt';
 import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
 import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
+import type { SubagentActivity } from './subagentLiveness';
 
 // ---------------------------------------------------------------- engines
 
@@ -474,6 +475,9 @@ export interface ToolCallContent {
      *  变化的条目**（其内容是这一刻的完整正文，非增量 delta），渲染层 foldMessage
      *  按 seq 定位并整体替换 —— 只发变化项 + 幂等替换，天然抗丢帧。 */
     transcript?: SubagentTranscriptEntry[];
+    /** 子代理**存活信号**（omp：主进程采集器 tail 子代理转写文件的真实写入得出）。
+     *  整对象随帧覆盖（每帧给最新快照）；判据与文案见 `@shared/subagentLiveness`。 */
+    activity?: SubagentActivity;
   };
   /** 子代理实际模型与执行统计（claude Task/Agent、kimi KAP、codex）。 */
   subagent?: {

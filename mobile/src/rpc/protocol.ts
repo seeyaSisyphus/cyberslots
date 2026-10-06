@@ -4,6 +4,7 @@
  */
 
 import type { ErrorDetail } from '@shared/errorDetail';
+import type { RemoteSubagentActivity } from '@shared/subagentLiveness';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
@@ -616,7 +617,14 @@ export interface RemoteTaskCardView {
    *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
   wait?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
-  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
+  /** `activity` = 子代理存活信号（`@shared/subagentLiveness`；已折算成 `idleMs`）。 */
+  progress?: {
+    line?: string;
+    tail?: string[];
+    events?: RemoteSubagentEvent[];
+    transcript?: RemoteTranscriptEntry[];
+    activity?: RemoteSubagentActivity;
+  };
   /** 大正文「未随帧下发」标记（truthy-only，只发 true；缺省即已内联）：
    *  终态且超阈值的字段不随投影下发，手机端展开时经 `session.messageBody` 取回全文。
    *  标记 ≠ 截断：数据层仍是全文，只是把传输时机从「进会话」挪到「展开」。 */

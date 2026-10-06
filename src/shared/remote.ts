@@ -36,6 +36,7 @@ import type {
 } from './types';
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { ErrorDetail } from './errorDetail';
+import type { RemoteSubagentActivity } from './subagentLiveness';
 import type { PublicSTTSettings } from './stt';
 import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
 export * from './stt';
@@ -749,7 +750,14 @@ export interface RemoteTaskCardView {
    *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
   wait?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
-  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
+  /** `activity` = 子代理存活信号（`@shared/subagentLiveness`；`at` 已折算成 `idleMs`，手机端不见桌面时钟）。 */
+  progress?: {
+    line?: string;
+    tail?: string[];
+    events?: RemoteSubagentEvent[];
+    transcript?: RemoteTranscriptEntry[];
+    activity?: RemoteSubagentActivity;
+  };
   /** 大正文「未随帧下发」标记（truthy-only，只发 true；缺省即已内联）：
    *  终态且估算长超 `REMOTE_BODY_INLINE_MAX` 的字段不随投影下发，手机端展开时经
    *  `session.messageBody` 取回全文。**标记 ≠ 内容被截断**：数据层仍是全文（2026-09-23

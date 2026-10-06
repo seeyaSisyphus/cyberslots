@@ -17,6 +17,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
+import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
 import type { RemoteSelectionRef } from '@shared/remote';
@@ -252,6 +253,9 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
           ts: e.ts,
         }))
       : undefined;
+  // 存活信号（`@shared/subagentLiveness`）：只在卡**在途**时下发 —— 终态卡的存活判据没有
+  // 意义；`at` 在此折算成 `idleMs`（主进程时钟），手机端不裸减桌面时钟（契约 44）。
+  const activity = !deferred && c?.progress?.activity ? toRemoteSubagentActivity(c.progress.activity, Date.now()) : undefined;
   const sub = c?.subagent;
   return {
     // 任务书**全文下行**（2026-09-23 用户要求数据层去截断）：手机投影原有的 64KB
@@ -283,8 +287,8 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
     // line 恒内联（在途卡的 progressLine 依赖它，且量极小）；三个数组全 defer 时
     // progress 仍须存在 —— 否则标记无处安放，消费端会以为这张卡没有过程流。
     progress:
-      c?.progress?.line != null || tail || events || transcript || eventsDeferred || tailDeferred || transcriptDeferred
-        ? { line: c?.progress?.line, tail, events, transcript }
+      c?.progress?.line != null || tail || events || transcript || eventsDeferred || tailDeferred || transcriptDeferred || activity
+        ? { line: c?.progress?.line, tail, events, transcript, activity }
         : undefined,
     subagent: sub
       ? {

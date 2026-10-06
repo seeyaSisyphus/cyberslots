@@ -36,7 +36,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 
@@ -90,6 +90,7 @@ import { parseContextOverflowError } from '../contextOverflowError';
 import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 import { ompSessionFileFor, readResumeUsageSeed } from './resumeUsage';
 import { SubagentUsageTracker, ompSubagentRoot } from './subagentUsage';
+import { OmpSubagentTail, type SubagentTailFrame } from './subagentTail';
 
 const INIT_TIMEOUT_MS = 30_000;
 /** resume/load 的**独立**超时（2026-09-26）：实测成功 resume 的 p99=59.3s、max=78.7s
@@ -120,6 +121,9 @@ const BG_LIFETIME_GRACE_MS = 15_000;
 const BG_LIFETIME_FALLBACK_MS = 15 * 60_000;
 /** 声明了超时的作业也把上界封顶（只向「少计」方向容错，绝不让假账挂成永久）。 */
 const BG_LIFETIME_MAX_MS = 15 * 60_000;
+/** 子代理转写文件采集间隔：2s 够用（assistant 消息整条落盘，几秒一行是常态），且单次只 stat +
+ *  读增量字节，成本与子代理数线性。 */
+const SUBAGENT_TAIL_POLL_MS = 2_000;
 /** 上游「会话已在用」冲突签名（实测 omp/codebuddy 在上游会话被残留占用时，
  *  把这句错误当正常文本流回、prompt 正常 resolve —— 协议层无 error 信号，
  *  只能做文本后置识别；配合 detectUpstreamSessionConflict 的护栏防误伤）。 */
@@ -309,6 +313,13 @@ interface TaskFanoutSlot {
   /** 已上卡的引擎实测模型（回执 details progress/results[].resolvedModel，omp ≥15.5）——
    *  去重防重复 upsert，并供后续进度/终态 upsert 复挂徽标。 */
   model?: string;
+  /** 创建本槽位的回合号：存活/过程流帧是**跨回合**到达的迟到帧，必须沿用卡自己的回合号
+   *  （不得折进别的回合，同 codex 的 `card.localTurnId`）。 */
+  turnId: number;
+  /** 最近一次非空进度行（采集器暂无行源时保留旧行，绝不用空串冲掉）。 */
+  line?: string;
+  /** 采集器给出的最新执行统计（后续 `subagent` 整对象覆盖帧必须复挂，否则被顶掉）。 */
+  stats?: SubagentTailFrame['stats'];
 }
 
 export class OmpAdapter implements EngineAdapter {
@@ -427,7 +438,13 @@ export class OmpAdapter implements EngineAdapter {
    *  工具超时（details.timeoutSeconds，bash 到点即杀，实证 'Command timed out
    *  after N seconds'）为作业生命周期硬上界，未声明者取绝对上限；到点自动收账
    *  （armBgLifetime/sweepBgLifetime），只向「少计」方向容错。 */
-  private readonly bgJobs = new Map<string, { type: string; toolCallId: string; expiresAt: number }>();
+  private readonly bgJobs = new Map<string, { type: string; toolCallId: string; expiresAt: number; extendable: boolean }>();
+  /** 子代理存活/过程流采集器（toolCallId → 槽位 + 采集器，见 `./subagentTail`）：omp 经 ACP
+   *  派发后整段静默，卡片的存活信号只能从子代理转写文件的真实写入得出。 */
+  private readonly subTails = new Map<string, { slot: TaskFanoutSlot; tail: OmpSubagentTail }>();
+  private subTailTimer: NodeJS.Timeout | undefined;
+  /** 父会话 artifacts 目录（惰性落盘，找到后缓存；找不到绝不缓存否定结果）。 */
+  private subTailRoot: string | undefined;
   /** 无 jobId 派发回执的匿名兜底计数（omp 回执恒带 jobId，此路径仅防协议漂移）。 */
   private bgAliveAnon = 0;
   /** 匿名兜底的已计数 toolCallId：进度回执重复携带 details.async，去重防一次
@@ -788,6 +805,7 @@ export class OmpAdapter implements EngineAdapter {
     this.turnWatchdog.disarm();
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
     if (this.bgLifetimeTimer) clearTimeout(this.bgLifetimeTimer);
+    this.stopSubTails();
     this.bgLifetimeTimer = undefined;
     for (const [id, pending] of this.pendingPermissions) {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
@@ -1871,7 +1889,9 @@ export class OmpAdapter implements EngineAdapter {
     }
     if (typeof jobId === 'string' && jobId) {
       if (this.bgJobs.has(jobId)) return;
-      this.bgJobs.set(jobId, { type, toolCallId, expiresAt });
+      // 引擎声明了工具超时的作业是硬上界（到点被引擎杀），不得被活动续命；
+      // 只有「未声明超时、取绝对上限兜底」的作业才能按真实写入顺延（见 extendBgLifetime）。
+      this.bgJobs.set(jobId, { type, toolCallId, expiresAt, extendable: !(Number.isFinite(timeoutSec) && timeoutSec > 0) });
     } else {
       if (this.bgSniffedToolCalls.has(toolCallId)) return;
       this.bgSniffedToolCalls.add(toolCallId);
@@ -1995,6 +2015,109 @@ export class OmpAdapter implements EngineAdapter {
     this.armBgLifetime();
   }
 
+  /** 子代理仍在写转写文件 = 它还活着：把**未声明超时**的 task 作业的生命周期上界顺延到
+   *  「最后一次真实写入 + 绝对上限」。旧口径从**派发时刻**起算 15 分钟硬到点，实测子代理
+   *  22:01 起跑、22:16:28 被判「已结算」而它此后仍在推进（2026-10-04）—— 账目先于事实
+   *  收口，界面的「后台任务运行中」随之错误消失。只顺延不缩短；超过上限仍无写入照旧结算。 */
+  private extendBgLifetime(activityAt: number): void {
+    const until = activityAt + BG_LIFETIME_FALLBACK_MS + BG_LIFETIME_GRACE_MS;
+    let moved = false;
+    for (const rec of this.bgJobs.values()) {
+      if (rec.type !== 'task' || !rec.extendable || until <= rec.expiresAt) continue;
+      rec.expiresAt = until;
+      moved = true;
+    }
+    if (moved) this.armBgLifetime();
+  }
+
+  /** 登记并驱动子代理采集器（幂等；fanoutUpdate 每次关联到 agentId 后调用）：为每个
+   *  「已关联 agentId 且未收终态」的槽位挂一个采集器，并保证轮询定时器在跑。 */
+  private armSubTails(): void {
+    if (this.disposed) return;
+    this.pollSubTails();
+    if (this.subTailTimer || !this.hasOpenAgentSlot()) return;
+    this.subTailTimer = setInterval(() => this.pollSubTails(), SUBAGENT_TAIL_POLL_MS);
+    this.subTailTimer.unref?.();
+  }
+
+  private hasOpenAgentSlot(): boolean {
+    for (const slots of this.taskFanouts.values()) {
+      if (slots.some((s) => !s.settled && s.agent !== undefined)) return true;
+    }
+    return false;
+  }
+
+  private pollSubTails(): void {
+    this.subTailRoot ??= ompSubagentRoot(this.opts.cwd, this.sessionId);
+    for (const slots of this.taskFanouts.values()) {
+      for (const slot of slots) {
+        // agentId 来自回执文本：只收安全文件名（防 `..` / 分隔符把读取带出 artifacts 目录）。
+        if (slot.settled || slot.agent === undefined || !/^[\w.-]+$/.test(slot.agent)) continue;
+        let entry = this.subTails.get(slot.toolCallId);
+        if (!entry) {
+          if (!this.subTailRoot) continue; // 目录惰性落盘：下次再试，不缓存否定结果
+          entry = { slot, tail: new OmpSubagentTail(join(this.subTailRoot, `${slot.agent}.jsonl`)) };
+          this.subTails.set(slot.toolCallId, entry);
+        }
+        const frame = entry.tail.poll();
+        if (frame) this.emitSubTailFrame(slot, frame);
+      }
+    }
+    if (this.subTails.size === 0 && !this.hasOpenAgentSlot()) this.stopSubTails();
+  }
+
+  /** 采集帧 → 子卡 upsert（不带 status：不干扰终态防回退登记；进度行恒带——采集器暂无行源时
+   *  沿用槽位上的旧行，绝不用空串冲掉）。 */
+  private emitSubTailFrame(slot: TaskFanoutSlot, frame: SubagentTailFrame): void {
+    if (frame.line) slot.line = frame.line;
+    slot.stats = frame.stats;
+    const card = buildToolCard(
+      {
+        turnId: slot.turnId,
+        toolCallId: slot.toolCallId,
+        title: slot.title,
+        toolKind: 'task',
+        toolName: 'task',
+        content: buildToolContent({
+          autoApproved: true,
+          background: true,
+          progress: {
+            line: slot.line ?? '',
+            ...(frame.transcript.length > 0 ? { transcript: frame.transcript } : {}),
+            activity: frame.activity,
+          },
+          subagent: this.slotSubagent(slot),
+        }),
+      },
+      { cwd: this.opts.cwd, settled: this.settledTools },
+    );
+    if (card) this.emit(card);
+    if (frame.grew) this.extendBgLifetime(frame.activity.at);
+  }
+
+  /** 槽位收终态 / 引擎死亡：补采最后一截并冲刷过程流尾条，再摘采集器。 */
+  private finishSubTail(toolCallId: string): void {
+    const entry = this.subTails.get(toolCallId);
+    if (!entry) return;
+    this.subTails.delete(toolCallId);
+    const frame = entry.tail.finish();
+    if (frame) this.emitSubTailFrame(entry.slot, frame);
+  }
+
+  /** 销毁：只停表清账，**不广播**（与 dispose 的「销毁不广播」口径一致）。 */
+  private stopSubTails(): void {
+    if (this.subTailTimer) clearInterval(this.subTailTimer);
+    this.subTailTimer = undefined;
+    this.subTails.clear();
+  }
+
+  /** 槽位的 `subagent` 整对象（模型徽标 + 采集统计）：该字段在折叠层是**整对象覆盖**，
+   *  任何只带 `{ model }` 的帧都会顶掉 stats，故所有发 subagent 的出口走本函数。 */
+  private slotSubagent(slot: TaskFanoutSlot): ToolCallContent['subagent'] | undefined {
+    if (!slot.model && !slot.stats) return undefined;
+    return { ...(slot.model ? { model: slot.model } : {}), ...(slot.stats ? { stats: slot.stats } : {}) };
+  }
+
   /** 带内收账（收账路径④）：结清 toolCallId 名下登记的非 task 后台作业 ——
    *  宿主卡以「无后台化回执标记的完整结果」翻终态时调用（omp 自动后台化后
    *  结果仍随原工具调用前台返回的场景，其余收账路径全部失效，假账挂起曾
@@ -2023,7 +2146,7 @@ export class OmpAdapter implements EngineAdapter {
     const slots: TaskFanoutSlot[] = tasks.map((t, i) => {
       const task = typeof (t as Record<string, unknown>)?.task === 'string' ? String((t as Record<string, unknown>).task) : '';
       const title = task.trim().slice(0, 60) || `子代理 ${i + 1}`;
-      return { toolCallId: `${origToolCallId}::${i}`, title, settled: false };
+      return { toolCallId: `${origToolCallId}::${i}`, title, settled: false, turnId };
     });
     this.taskFanouts.set(origToolCallId, slots);
     log.info('engine.omp', 'task fanout split into subagent cards', { toolCallId: origToolCallId, count: slots.length });
@@ -2071,6 +2194,7 @@ export class OmpAdapter implements EngineAdapter {
       for (const slot of slots) {
         if (slot.settled) continue;
         slot.settled = true;
+        this.finishSubTail(slot.toolCallId);
         const card = buildToolCard(
           {
             turnId: this.turnId,
@@ -2147,7 +2271,9 @@ export class OmpAdapter implements EngineAdapter {
     const run = /Running background task (\S+)\.\.\./.exec(text);
     if (run) {
       const slot = this.fanoutSlotForAgent(slots, run[1]!);
-      if (slot && !slot.settled) {
+      // 采集器接管后进度行以转写文件为准：ACP 回执那句 `Running background task…` 不得再顶回来。
+      if (slot && !slot.settled && !this.subTails.has(slot.toolCallId)) {
+        slot.line = text.slice(0, 160);
         const running = buildToolCard(
           {
             turnId,
@@ -2160,7 +2286,7 @@ export class OmpAdapter implements EngineAdapter {
               autoApproved: true,
               background: true,
               progress: { line: text.slice(0, 160) },
-              subagent: slot.model ? { model: slot.model } : undefined,
+              subagent: this.slotSubagent(slot),
             }),
           },
           { cwd: this.opts.cwd },
@@ -2184,7 +2310,7 @@ export class OmpAdapter implements EngineAdapter {
           title: slot.title,
           toolKind: 'task',
           toolName: 'task',
-          content: buildToolContent({ autoApproved: true, background: true, subagent: { model: m.model } }),
+          content: buildToolContent({ autoApproved: true, background: true, subagent: this.slotSubagent(slot) }),
         },
         { cwd: this.opts.cwd },
       );
@@ -2202,6 +2328,7 @@ export class OmpAdapter implements EngineAdapter {
         if (!s.settled && s.agent === undefined) this.settleFanoutSlot(turnId, s, 'completed', text);
       }
     }
+    this.armSubTails();
     if (slots.every((s) => s.settled)) this.taskFanouts.delete(slots[0]!.toolCallId.split('::')[0]!);
   }
 
@@ -2230,6 +2357,7 @@ export class OmpAdapter implements EngineAdapter {
     text: string,
   ): void {
     slot.settled = true;
+    this.finishSubTail(slot.toolCallId);
     const settled = buildToolCard(
       {
         turnId,
@@ -2245,7 +2373,7 @@ export class OmpAdapter implements EngineAdapter {
           // 依据，截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列。
           text,
           receipt: isJobReceipt(text) ? true : undefined,
-          subagent: slot.model ? { model: slot.model } : undefined,
+          subagent: this.slotSubagent(slot),
         }),
       },
       { cwd: this.opts.cwd, settled: this.settledTools },
@@ -2260,6 +2388,7 @@ export class OmpAdapter implements EngineAdapter {
       const slot = slots.find((s) => s.toolCallId === cardId);
       if (slot) {
         slot.settled = true;
+        this.finishSubTail(cardId);
         return;
       }
     }

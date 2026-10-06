@@ -593,4 +593,86 @@ function MarkdownBody({ text }: { text: string }): JSX.Element {
 - **`ts` 恒为 0**：归一化事件不带时间（会话事件的 `time` 在 `normalizeWireEvent` 就已丢弃），而 `ts` 在转录 IR 里不只是排序键 —— 它经 `buildTranscriptMessages` 变成 `createdAt`，进而决定折叠行耗时与思考行「for Ns」。**不伪造**（编出来的耗时是假事实），代价是这些时长显示不出来，属如实降级；要修需在协议层保留事件时间。
 - **轮询成本**：模态每 3s 重拉一次全量快照（实测中位约 1.9MB）。更优设计是常驻订阅或游标增量，属架构改进，本次未做。
 
+## 16. omp 子代理存活信号 · 转写文件采集 · 后台账目按真实写入顺延（2026-10-06，功能设计遗漏补齐，契约 354）
+
+### 16.1 用户诉求与根因（功能设计遗漏：omp 派发后整段静默，卡面无从证明它还在跑）
+
+用户报障「omp 对话里 subagent 都卡死没响应？」。实测结论是**子代理没卡死**：事故样本
+`AuditCardReview` 从 22:01 起跑，到核查时已跑 38 轮、单轮 max 思考最长 104s，转写文件仍在追加
+（22:20:21 与 22:20:25 各有新的工具调用行）。用户之所以读成「卡死」，是产品侧的形态问题：
+
+- omp 经 ACP **只发一次** `Running background task X...` 回执，之后**整段静默**；卡面进度行因此是一行永不变的文字；
+- 卡头星轨公转与底缘 `card-sweep` 只表达「卡处于运行态」，与子代理实际有没有推进无关 —— 引擎侧真死了它照转不误；
+- 后台账目**从派发时刻**起算 15 分钟硬到点（`BG_LIFETIME_FALLBACK_MS`），事故当天 22:16:28 就被判「已结算」而子代理此后仍在推进 —— 界面的「后台任务运行中」随之错误消失，进一步坐实「它没了」的错觉。
+
+判据：**功能设计遗漏** —— 子代理卡的「在途」语义只规划了「有帧在流」，没规划「无帧时如何证明还活着」；
+omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/KAP 都有子会话事件流）。
+
+### 16.2 信号源：子代理自己的转写文件（唯一实时来源）
+
+`<父会话 artifacts>/<agentId>.jsonl` 是 omp 子代理唯一的实时落盘（与 `./subagentUsage` 采 token 的是同一份文件）。实证写入形态：
+
+- assistant 消息在**模型响应完整结束后**整条落盘（思考 / 正文 / 工具调用同一条）——「等模型」期间文件不动是**正常**的，不是卡死；
+- 每个工具开跑写一行 `custom/tool_execution_start`，结果回来写 `tool_result` 行。
+
+新增 `src/main/engine/omp/subagentTail.ts`（每个子代理一个 `OmpSubagentTail` 实例）：
+
+- **增量读**：按字节 offset 推进，只读新增区间（复用 `./subagentUsage` 的 `readRange`/`statSafe`），
+  半行留待下次（offset 只推进到最后一个换行），坏行丢那一行不连累整份采集，文件被截断即回退到 0；
+- **phase 判据**：有未收结果的工具调用 = `tool`（带最近一个工具名）；否则 = `model`（等模型）；尚无任何写入 = `starting`；
+- **产出**：进度行（最近工具调用的 `名: 意图`，取入参 `i`/`command`/`path`… 兜底为工具名）、过程流增量条目
+  （复用共享件 `../subagentStream` 的 `SubagentStream` —— 契约 150/154 的「按 seq 整体替换 / 不计大小全文 /
+  结构事件先冲刷尾条」全部继承，工具入参输出**不截断**）、`activity` 存活快照、`stats`（工具数 / 累计 token / 已用时）；
+- **只在有新写入时出帧**：静默期不发帧，「已静默多久」由消费端按 `activity.at` 自行计时，不靠主进程心跳刷屏。
+
+### 16.3 存活判据与双端呈现（契约 354）
+
+判据单一真源 `src/shared/subagentLiveness.ts`（双端共用）：
+
+- `subagentLiveness(idleMs)`：`>= SUBAGENT_QUIET_AFTER_MS`（**5 分钟**）= `quiet`，否则 `active`。阈值取 5 分钟的依据是实测单轮 max 思考上限 104s —— 取小了会把「正在长思考」误报成静默；
+- **绝不下「已死」结论**：本应用只知道「多久没写入」，真死由引擎进程退出扫卡（`cancelOpenSubagentCards`）处理；静默态只如实陈述「已静默 N」，中性色、不加警示、**不扩契约 212 的三态微标**；
+- 文案键 `subagentLivenessKey(phase, liveness)`：静默压过阶段；阶段键为 `subagentPhaseStarting` / `subagentPhaseModel` / `subagentPhaseTool`（i18n 四处齐备：桌面 `domains/misc.ts` 与手机 `zh.ts`/`en.ts`/`types.ts`）。
+
+双端微标 `SubagentLivenessChip.tsx`（桌面 `src/renderer/src/components/`、手机 `mobile/src/components/`）
+挂在任务卡在途进度行右侧，显示如 `等待模型 · 12s` / `执行工具 · 3s` / `已静默 6m 2s`；进度行本身改为采集器给出的
+工具意图，卡片分行条件由「有进度行」放宽为「有进度行**或**有存活信号」（否则只有存活信号的首帧会把行整条吞掉）。
+
+**钟差口径（契约 44）**：手机端与桌面非 NTP 对齐，投影层（`src/main/remote/settingsProjection.ts`）把 `at`
+折算成 `idleMs`（主进程时钟下的「已静默毫秒」）后才下发，手机端按**收帧时刻**起算本地流逝（`remoteIdleMs`），
+两端都不裸减对方时钟；`activity` 只在卡**在途**时下发（终态卡的存活判据没有意义）。
+
+### 16.4 后台账目按真实写入顺延（同批修掉「账目先于事实收口」）
+
+`bgJobs` 记录增 `extendable`（= 引擎**未**声明 `timeoutSeconds`）：采集帧带 `grew`（真实新写入）时调
+`extendBgLifetime(activity.at)`，把未声明超时的 `task` 作业顺延到「最后一次写入 + 绝对上限 + 宽限」。
+**引擎声明了工具超时的作业是硬上界，不得被续命**（到点会被引擎杀）。只顺延不缩短；超过上限仍无写入照旧结算。
+
+配套的**复挂纪律**：`ToolCallContent.subagent` 在折叠层是**整对象覆盖**，任何只带 `{ model }` 的徽标帧都会顶掉
+`stats`，故适配器所有发 `subagent` 的出口统一走 `slotSubagent(slot)`；采集器接管后，ACP 回执那句
+`Running background task…` 也不得再把进度行顶回去（`!this.subTails.has(...)` 门控）。槽位收终态 / 引擎死亡扫卡 /
+适配器销毁三条路径分别走 `finishSubTail`（补采尾巴 + 冲刷过程流尾条 + 摘采集器）与 `stopSubTails`（只停表清账、**不广播**）。
+
+### 16.5 验证
+
+1. **新增 4 个测试文件**：`src/shared/subagentLiveness.test.ts`（阈值边界 / 回拨时钟 / 手机端钟差折算 / 文案键优先级）、
+   `src/main/engine/omp/subagentTail.test.ts`（phase 判据 / 无写入不出帧 / 半行不消费 / 追赶合并一帧 / 坏行隔离 /
+   工具配对与全文不截断 / `finish` 补采）、`src/main/engine/omp/OmpAdapter.subagentTail.test.ts`（端到端接线：
+   fanout 子卡带 `activity` 与 `stats` / 徽标帧复挂 stats / 回执不顶进度行 / 终态摘采集器 / **账目顺延且声明超时者不续命** /
+   agentId 含分隔符不采 / dispose 停表不广播）、`mobile/src/components/SubagentLivenessChip.test.tsx`（读数 = `idleMs` + 本地流逝 / 新帧重置 / 过阈值改写）。
+2. **可失败性自检（契约 203）**：逐项把实现改坏 —— `syncPhase` 恒返回 `model`、`poll` 恒出帧、
+   `extendBgLifetime` 调用点短路、徽标帧退回只带 `model`、`remoteIdleMs` 去掉本地流逝 —— 对应用例**逐条转红**，还原即绿。
+3. **真实数据探针**：对事故样本 `AuditCardReview.jsonl`（本机 `~/.omp/agent/sessions/**`）实采，
+   识别出 84 次工具调用 / 222 条过程流条目 / 累计 4,352,947 token / 已用时 40 分钟 / 空闲 0 秒，`phase = model`，
+   与「它仍在推进」的独立观察一致。
+4. **回归面**：`npx vitest run src/main/engine src/main/remote src/shared mobile/src/components src/renderer/src/components/MessageItem`
+   → **394 文件 / 4699 例通过**（2 例既有 skip）；`npm run typecheck`（node + web + mobile 三端含守卫链）全绿。
+5. **待用户实测**：派发一个 omp 后台 `task`（如 `:max` 思考的 reviewer）→ 卡片进度行应显示工具意图、
+   右侧微标每秒走字并在工具切换 / 模型返回后归零；静默超过 5 分钟应改写「已静默 N」；展开卡应能看到过程流与用量统计；
+   手机端同一张卡应显示同样读数。
+
+### 16.6 遗留（如实登记）
+
+- 阈值 5 分钟是**产品取舍**（实测单轮最长 104s 的安全余量），不是引擎事实；引擎侧真死仍以进程退出扫卡为准。
+- 采集按 2s 轮询 + 增量读字节，成本与在跑子代理数线性；未做 inotify 类事件订阅（跨平台收益有限）。
+
 > [← 返回功能索引](../index.md)
