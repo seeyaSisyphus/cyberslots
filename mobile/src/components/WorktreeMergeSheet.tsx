@@ -13,7 +13,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, GitMerge, Info, Minus, X } from 'lucide-react';
+import { AlertTriangle, Check, GitMerge, Info, Minus, X } from 'lucide-react';
 
 import type {
   WorktreeMergeApplyResult,
@@ -31,6 +31,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
 import { baseName } from '@shared/format';
+import { parseWorktreeErrorBody, stripCodePrefix } from '@shared/worktreeMergeError';
 import { BrandHero } from './BrandHero';
 
 const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
@@ -41,11 +42,11 @@ type View = 'loading' | 'dirty' | 'conflict' | 'blocked' | 'nothing' | 'merge' |
 
 /** 文件清单：容器内独立滚动 + 全量渲染（dirty/conflict/unresolved 动辄几十上百条，
  *  截断成样本会让「+N」之后的文件永远看不到；限高保证提交标题与动作钮常驻可见）。 */
-function FileList({ files, tone }: { files: string[]; tone?: string }): JSX.Element {
+function FileList({ files, tone, maxClass }: { files: string[]; tone?: string; maxClass?: string }): JSX.Element {
   return (
     <div
       data-testid="worktree-file-list"
-      className="mt-1 max-h-[38vh] overflow-y-auto overscroll-contain"
+      className={`mt-1 overflow-y-auto overscroll-contain ${maxClass ?? 'max-h-[38vh]'}`}
     >
       {files.map((f) => (
         <div
@@ -102,6 +103,12 @@ function MergeEntryRow({
           {t('worktreeMergeConflictPreview', { n: e.conflictFiles!.length })}
         </div>
       )}
+      {(e.baseAutoStashFiles?.length ?? 0) > 0 && !isDone && (
+        <div className="mt-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+          {t('worktreeMergeAutoStash', { n: e.baseAutoStashFiles!.length })}
+          <FileList files={e.baseAutoStashFiles!} />
+        </div>
+      )}
     </div>
   );
 }
@@ -126,6 +133,17 @@ export default function WorktreeMergeSheet(props: {
   const [checking, setChecking] = useState(false);
   const [acting, setActing] = useState<Acting | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** 动作执行失败常驻卡（store 按 sessionId 键控）：面板重开保留，precheck 成功不清。
+   *  本地 error 只剩 precheck 拉取失败一类（轻量、可被重试成功自动清除）。 */
+  const actionError = useRemoteStore((s) => s.worktreeMergeActionError[sessionId] ?? null);
+  const setActionError = useCallback(
+    (msg: string) => useRemoteStore.getState().setWorktreeMergeActionError(sessionId, msg),
+    [sessionId],
+  );
+  const clearActionError = useCallback(
+    () => useRemoteStore.getState().clearWorktreeMergeActionError(sessionId),
+    [sessionId],
+  );
   /** 「立即提交」部分失败（ok=false）时的逐仓错误（entryKey → message），dirty 视图行内展示。 */
   const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
   const [result, setResult] = useState<WorktreeMergeFinalizeResult | null>(null);
@@ -202,13 +220,14 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('ai');
     setError(null);
+    clearActionError();
     setCommitOutcome(null);
     try {
       await client.call('worktree.mergeDispatch', { sessionId, kind, title: title || undefined });
       onChanged();
       onClose();
     } catch (err) {
-      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
       setActing(null);
     }
@@ -225,6 +244,7 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('commit');
     setError(null);
+    clearActionError();
     setEntryErrors({});
     setCommitOutcome(null);
     try {
@@ -253,7 +273,7 @@ export default function WorktreeMergeSheet(props: {
       onChanged();
       await refresh(sessionId);
     } catch (err) {
-      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
       setActing(null);
     }
@@ -263,6 +283,7 @@ export default function WorktreeMergeSheet(props: {
     if (acting || busy) return;
     setActing('abort');
     setError(null);
+    clearActionError();
     setCommitOutcome(null);
     try {
       await client.call('worktree.mergeAbort', { sessionId });
@@ -270,7 +291,7 @@ export default function WorktreeMergeSheet(props: {
       onChanged();
       await refresh(sessionId);
     } catch (err) {
-      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
       setConfirmAbort(false);
     } finally {
       setActing(null);
@@ -287,6 +308,7 @@ export default function WorktreeMergeSheet(props: {
         ok = true;
         setResult(r);
         setActing('done');
+        clearActionError();
         haptics.notification('success');
         onFinalized();
         onChanged();
@@ -297,13 +319,14 @@ export default function WorktreeMergeSheet(props: {
           onClose();
         }, 600);
       } else {
+        // 失败上常驻卡（store）——随后 refresh 成功只清 precheck 错误，闪失根治。
         const msg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
-        setError(msg ?? t('worktreeMergeFailed'));
+        setActionError(msg ?? t('worktreeMergeFailed'));
         onChanged();
         await refresh(sessionId);
       }
     } catch (err) {
-      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
       if (!ok) setActing(null);
     }
@@ -315,6 +338,7 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('apply');
     setError(null);
+    clearActionError();
     let finalized = false;
     try {
       const r = await client.call('worktree.mergeApply', { sessionId }) as WorktreeMergeApplyResult;
@@ -326,11 +350,11 @@ export default function WorktreeMergeSheet(props: {
       }
       if (!r.conflicted) {
         const msg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
-        if (msg) setError(msg);
+        if (msg) setActionError(msg);
       }
       await refresh(sessionId);
     } catch (err) {
-      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+      setActionError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
       if (!finalized) setActing(null);
     }
@@ -398,6 +422,59 @@ export default function WorktreeMergeSheet(props: {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 pt-1">
+        {/* 动作执行失败常驻卡：store 按 sessionId 键控——面板重开保留，precheck 成功
+            绝不清（闪失根治）。仅「知道了」/「重试」（清卡+重新预检）/ 合流成功可清。
+            机器码前缀剥成小字徽标，人类正文上卡。 */}
+        {actionError && (() => {
+          const { code, text } = stripCodePrefix(actionError.msg);
+          const { text: desc, files } = parseWorktreeErrorBody(text);
+          return (
+            <div
+              className="mb-3 rounded-2xl px-3 py-2.5"
+              style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)' }}
+            >
+              <div className="flex items-center gap-1.5">
+                <AlertTriangle size={13} className="shrink-0" style={{ color: 'var(--err)' }} />
+                <span className="min-w-0 flex-1 truncate text-[12px] font-semibold" style={{ color: 'var(--err)' }}>
+                  {t('worktreeMergeActionFailedTitle')}
+                </span>
+                <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                  {new Date(actionError.ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
+                </span>
+              </div>
+              <p className="mt-1 whitespace-pre-line break-words text-[12px] leading-snug" style={{ color: 'var(--ink)' }}>
+                {desc}
+              </p>
+              {files.length > 0 && <FileList files={files} maxClass="max-h-[22vh]" />}
+              {code && (
+                <div className="mt-1 font-mono text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                  {code}
+                </div>
+              )}
+              <div className="mt-2 flex items-center justify-end gap-1">
+                <button
+                  type="button"
+                  onClick={clearActionError}
+                  className="shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium active:scale-95"
+                  style={{ color: 'var(--ink-faint)' }}
+                >
+                  {t('worktreeMergeActionDismiss')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearActionError();
+                    void refresh(sessionId);
+                  }}
+                  className="shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium active:scale-95"
+                  style={{ color: 'var(--err)' }}
+                >
+                  {checking ? <BrandSpinner size={11} color="var(--err)" /> : t('retry')}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
         {/* 程序化提交结果横幅：done = 完成反馈（横幅 + Toast），blocked 视图也保留；
             noop = 中性提示（视图不流转时的唯一反馈）。再次变脏自动撤下 done 横幅 */}
         {commitOutcome?.kind === 'done' && (view === 'merge' || view === 'conflict' || view === 'nothing' || view === 'blocked') && (

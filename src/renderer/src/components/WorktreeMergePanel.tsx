@@ -22,6 +22,7 @@ import type {
 } from '@shared/ipc';
 import { baseName } from '@shared/format';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
+import { parseWorktreeErrorBody, stripCodePrefix } from '@shared/worktreeMergeError';
 import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
 import { useT } from '../i18n';
@@ -37,11 +38,11 @@ type TFn = ReturnType<typeof useT>;
 type BusyKind = 'apply' | 'ai' | 'finalize' | 'abort' | 'commit';
 
 /** 文件清单：容器内独立滚动 + 全量渲染（截断成样本会让「+N」之后的文件永远看不到）。 */
-function FileList({ files, tone = 'text-ink-soft' }: { files: string[]; tone?: string }): JSX.Element {
+function FileList({ files, tone = 'text-ink-soft', maxClass }: { files: string[]; tone?: string; maxClass?: string }): JSX.Element {
   return (
     <div
       data-testid="worktree-file-list"
-      className="scroll-quiet mt-1 max-h-56 overflow-y-auto overscroll-contain"
+      className={`scroll-quiet mt-1 overflow-y-auto overscroll-contain ${maxClass ?? 'max-h-56'}`}
     >
       {files.map((f) => (
         <div key={f} className={`break-all font-mono text-[11.5px] leading-5 ${tone}`}>
@@ -105,6 +106,12 @@ function EntryCard({
           <FileList files={e.baseDirtyFiles!} />
         </div>
       )}
+      {(e.baseAutoStashFiles?.length ?? 0) > 0 && (
+        <div className="mt-1 text-[11.5px] leading-4 text-ink-soft">
+          {t('worktreeMergeAutoStash', { n: e.baseAutoStashFiles!.length })}
+          <FileList files={e.baseAutoStashFiles!} />
+        </div>
+      )}
       {errorText && <div className="mt-1 break-all text-[11.5px] leading-4 text-err">{errorText}</div>}
       {e.baseMoved && e.behind > 0 && !e.mergeInProgress && (
         <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('worktreeMergeBaseMoved', { n: e.behind })}</div>
@@ -130,6 +137,17 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState<BusyKind | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** 动作执行失败常驻卡（store 按 sessionId 键控）：面板重开保留，precheck 成功不清。
+   *  本地 error 只剩 precheck 拉取失败一类（轻量、可被重试成功自动清除）。 */
+  const actionError = useChatStore((s) => (sessionId ? (s.worktreeMergeActionError[sessionId] ?? null) : null));
+  const setActionError = useCallback(
+    (msg: string) => sessionId && useChatStore.getState().setWorktreeMergeActionError(sessionId, msg),
+    [sessionId],
+  );
+  const clearActionError = useCallback(
+    () => sessionId && useChatStore.getState().clearWorktreeMergeActionError(sessionId),
+    [sessionId],
+  );
   const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
   const [result, setResult] = useState<WorktreeMergeFinalizeResult | null>(null);
   const [cleanup, setCleanup] = useState(true);
@@ -255,6 +273,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     const cl = forceCleanup ?? effectiveCleanup;
     setBusy('finalize');
     setEntryErrors({});
+    clearActionError();
     setCommitOutcome(null);
     try {
       const r = await window.cyberslots.worktreeMergeFinalize({ sessionId, cleanup: cl, returnToSource: cl });
@@ -262,16 +281,21 @@ export default function WorktreeMergePanel(): JSX.Element | null {
       void useChatStore.getState().refreshWorktreePending();
       if (useChatStore.getState().worktreeMergeSessionId !== sessionId) return;
       if (r.ok) {
+        clearActionError();
         setResult(r);
       } else {
         const errs: Record<string, string> = {};
         for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
         setEntryErrors(errs);
+        // 失败上常驻卡（store）：merge/blocked 视图下逐仓行内错误无处展示，且随后
+        // refresh 成功只清 precheck 错误——闪失根治。
+        const firstMsg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
+        setActionError(firstMsg ?? t('worktreeMergeFailed'));
         await refresh(sessionId);
       }
     } catch (err) {
       rlog.error('chat', 'worktreeMergeFinalize ipc failed', { sessionId }, err);
-      setError(errMsg(err));
+      setActionError(errMsg(err));
     } finally {
       setBusy(null);
     }
@@ -284,13 +308,22 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     setBusy(mode === 'ai' ? 'ai' : 'apply');
     setEntryErrors({});
     setError(null);
+    clearActionError();
     setCommitOutcome(null);
     try {
       const r = await window.cyberslots.worktreeMergeApply(sessionId);
       if (useChatStore.getState().worktreeMergeSessionId !== sessionId) return;
-      const errs: Record<string, string> = {};
-      for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
-      setEntryErrors(errs);
+      // 非冲突执行失败（如行级冲突整体回滚）：消息是全局的——上常驻卡，行内不重复
+      // 展示（去复读）；冲突态/逐仓各异错误才走 entryErrors 行内。
+      const firstApplyMsg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
+      if (!r.conflicted && firstApplyMsg) {
+        setEntryErrors({});
+        setActionError(firstApplyMsg);
+      } else {
+        const errs: Record<string, string> = {};
+        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
+        setEntryErrors(errs);
+      }
       if (r.readyToFinalize) {
         await doFinalize();
         return;
@@ -308,19 +341,20 @@ export default function WorktreeMergePanel(): JSX.Element | null {
             );
           });
         // dispatch 成功即关面板（回对话流看 AI 工作，MergeBar busy 态接管）；
-        // 失败留在面板：先刷新到最新 git 态再置错（refresh 成功会清 error）。
+        // 失败上常驻卡（store）——随后 refresh 只清 precheck 错误，闪失根治。
         if (prompts.length > 0) {
           const dispatchErr = await dispatchPrompt(sessionId, prompts.join('\n\n'), true);
           if (dispatchErr === null) return;
+          setActionError(dispatchErr);
           await refresh(sessionId);
-          setError(dispatchErr);
           return;
         }
       }
+      // 执行失败（非冲突态、未就绪）：已在上方上卡，这里不再重复。
       await refresh(sessionId);
     } catch (err) {
       rlog.error('chat', 'worktreeMergeApply ipc failed', { sessionId }, err);
-      setError(errMsg(err));
+      setActionError(errMsg(err));
     } finally {
       setBusy(null);
     }
@@ -329,6 +363,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const doAbort = async (): Promise<void> => {
     if (!sessionId || busy) return;
     setBusy('abort');
+    clearActionError();
     setCommitOutcome(null);
     try {
       await window.cyberslots.worktreeMergeAbort(sessionId);
@@ -336,7 +371,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
       await refresh(sessionId);
     } catch (err) {
       rlog.error('chat', 'worktreeMergeAbort ipc failed', { sessionId }, err);
-      setError(errMsg(err));
+      setActionError(errMsg(err));
       setConfirmAbort(false);
     } finally {
       setBusy(null);
@@ -354,8 +389,8 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     const title = dirtyEntries.length === 1 ? commitTitle : '';
     void dispatchPrompt(sessionId, dirtyEntries.map((e) => buildCommitPrompt({ path: e.path }, lang, template, title)).join('\n\n'), true)
       .then((dispatchErr) => {
-        // 面板已关时不置错（dispatch 成功）；失败时面板仍在，显示错误。
-        if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setError(dispatchErr);
+        // 面板已关时不置错（dispatch 成功）；失败上常驻卡（store），面板重开仍在。
+        if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setActionError(dispatchErr);
       });
   };
 
@@ -367,6 +402,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     if (!title) return;
     setBusy('commit');
     setError(null);
+    clearActionError();
     setEntryErrors({});
     setCommitOutcome(null);
     try {
@@ -389,7 +425,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
       await refresh(sessionId);
     } catch (err) {
       rlog.error('chat', 'worktreeQuickCommit ipc failed', { sessionId }, err);
-      setError(errMsg(err));
+      setActionError(errMsg(err));
     } finally {
       setBusy(null);
     }
@@ -569,7 +605,48 @@ export default function WorktreeMergePanel(): JSX.Element | null {
           </button>
         </div>
 
-        {/* 动作失败（条目 error / finalize 抛错）：行内 error 文本 + 重试 */}
+        {/* 动作执行失败常驻卡：store 按 sessionId 键控——面板重开保留，precheck 成功
+            绝不清（闪失根治）。仅「知道了」/「重试」（清卡+重新预检）/ 合流成功可清。
+            机器码前缀剥成小字徽标，人类正文上卡。 */}
+        {actionError && (() => {
+          const { code, text } = stripCodePrefix(actionError.msg);
+          const { text: desc, files } = parseWorktreeErrorBody(text);
+          return (
+            <div className="mb-3 rounded-lg bg-err/10 px-3 py-2.5">
+              <div className="flex items-center gap-1.5">
+                <TriangleAlert size={13} className="shrink-0 text-err" />
+                <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-err">
+                  {t('worktreeMergeActionFailedTitle')}
+                </span>
+                <span className="shrink-0 text-[10.5px] text-ink-faint">
+                  {new Date(actionError.ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
+                </span>
+              </div>
+              <p className="mt-1 whitespace-pre-line break-words text-ui leading-[20px] text-ink">{desc}</p>
+              {files.length > 0 && <FileList files={files} maxClass="max-h-40" />}
+              {code && <div className="mt-1 font-mono text-[10px] text-ink-faint">{code}</div>}
+              <div className="mt-1.5 flex items-center justify-end gap-1">
+                <button
+                  onClick={clearActionError}
+                  className="shrink-0 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-ink-faint transition hover:bg-bg-hover"
+                >
+                  {t('worktreeMergeActionDismiss')}
+                </button>
+                <button
+                  onClick={() => {
+                    clearActionError();
+                    if (sessionId) void refresh(sessionId);
+                  }}
+                  className="shrink-0 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-err transition hover:bg-err/10"
+                >
+                  {checking ? <BrandSpinner size={11} /> : t('worktreeMergeRetry')}
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* 预检拉取失败（轻量）：行内 error 文本 + 重试；动作失败走上方常驻卡 */}
         {error && (
           <div className="mb-3 flex items-baseline gap-2 rounded-lg bg-err/10 px-3 py-2">
             <span className="min-w-0 flex-1 break-all text-ui leading-[20px] text-err">{error}</span>

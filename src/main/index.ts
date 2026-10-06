@@ -852,6 +852,9 @@ function startApp(): void {
       // 开放费率源补充/覆盖内置 USD 条目（国内 CNY 原价条目不受覆盖）；
       // 7 天节流 + 网络不可达静默降级内置表，失败不阻塞。
       void refreshModelPricing(join(app.getPath('userData'), 'model-pricing.json'));
+      // 残留自动 stash 扫描（只读，同批）：上次合流若崩在 push 与 apply 之间，
+      // 用户未提交改动只在 stash 里、无任何提示 —— 启动期如实点名并给恢复指引。
+      void sessions?.sweepStashResidues().catch((err) => log.warn('app.startup', 'stash residue sweep failed', undefined, err));
     }, 20_000).unref();
     log.info('app.startup', 'app ready', { isDev, singleInstance: !isDev });
 

@@ -173,7 +173,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     vv = new VisualViewportMock(FULL_HEIGHT);
     Object.defineProperty(window, 'visualViewport', { configurable: true, value: vv });
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ sessions: [] });
+    useRemoteStore.setState({ sessions: [], worktreeMergeActionError: {} });
     host = document.createElement('div');
     document.body.appendChild(host);
     root = null;
@@ -500,6 +500,20 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(btnByText('清理并回主目录')).toBeNull();
   });
 
+  it('纯修改型源目录脏重叠（baseAutoStashFiles）：如实披露 + merge 态可发起', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ commitsAhead: 2, baseAutoStashFiles: ['src/shared.ts'] })]),
+      lastRef: true,
+    };
+    await mount();
+
+    // 披露文案 + 文件名呈现；不进 blocked 视图，主按钮可发起合流。
+    expect(host.textContent).toContain('自动临时收起');
+    expect(host.textContent).toContain('src/shared.ts');
+    expect(host.textContent).not.toContain('请回电脑端在源目录提交或 stash');
+    expect(btnByText('合并回 main')).not.toBeNull();
+  });
+
   it('nothing 态：已并入基线徽标 + 清理主按钮 → finalize cleanup=true → success', async () => {
     precheckResult = {
       precheck: precheck([entry({ alreadyMerged: true })], { mergeable: false, nothingToMerge: true }),
@@ -608,5 +622,59 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(actionBar!.className).not.toContain('flex-1');
     expect(actionBar!.contains(quickCommit)).toBe(true);
     expect(actionBar!.contains(aiCommit)).toBe(true);
+  });
+
+  it('mergeApply 行级冲突失败上常驻卡：precheck 成功不清卡（闪失根治），机器前缀剥成徽标，「知道了」可清', async () => {
+    precheckResult = { precheck: precheck([entry({ commitsAhead: 3 })]), lastRef: true };
+    applyResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'error', error: 'WORKTREE_MERGE_FAILED: 源目录的未提交改动与本次合流在同一文件行级冲突，合流未执行、一切已恢复原状。请在源目录提交或 stash 这些改动后重试：\nsrc/main/config/settings.ts\nsrc/shared/types.ts' }],
+      conflicted: false,
+      readyToFinalize: false,
+    };
+    await mount();
+
+    const precheckCallsBefore = (client.call as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === 'worktree.mergePrecheck').length;
+    await click(btnByText('合并回'));
+
+    // 失败后确实重跑了 precheck 且成功（这是旧实现「闪失」的触发条件）
+    const precheckCalls = (client.call as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === 'worktree.mergePrecheck').length;
+    expect(precheckCalls).toBeGreaterThan(precheckCallsBefore);
+
+    // 常驻卡仍在：标题 + 剥前缀后的正文；机器码只在小字徽标里
+    expect(host.textContent).toContain('上次合流动作未执行');
+    expect(host.textContent).toContain('源目录的未提交改动与本次合流在同一文件行级冲突');
+    expect(host.textContent).not.toContain('WORKTREE_MERGE_FAILED:');
+    expect(useRemoteStore.getState().worktreeMergeActionError[SID]?.msg).toContain('行级冲突');
+
+    // 文件清单**逐行渲染**（不再被 HTML 折叠成一行 + break-all 从中间截断）
+    const list = host.querySelector('[data-testid="worktree-file-list"]');
+    expect(list).not.toBeNull();
+    expect(list!.querySelectorAll('div').length).toBe(2);
+    expect(list!.textContent).toContain('src/main/config/settings.ts');
+    expect(list!.textContent).toContain('src/shared/types.ts');
+
+    // 下方 precheck 数据照常展示（卡是历史事件，数据是最新的）
+    expect(host.textContent).toContain('合并回 main');
+
+    // 「知道了」清除
+    await click(btnByText('知道了'));
+    expect(host.textContent).not.toContain('上次合流动作未执行');
+    expect(useRemoteStore.getState().worktreeMergeActionError[SID]).toBeUndefined();
+  });
+
+  it('抽屉重开常驻卡仍在（store 键控恢复），「重试」清卡并重新预检', async () => {
+    useRemoteStore.getState().setWorktreeMergeActionError(SID, 'WORKTREE_MERGE_FAILED: 上次失败的现场记录');
+    precheckResult = { precheck: precheck([entry({ commitsAhead: 3 })]), lastRef: true };
+    await mount();
+
+    // 重开即见（等价于失败后关抽屉再打开）
+    expect(host.textContent).toContain('上次合流动作未执行');
+    expect(host.textContent).toContain('上次失败的现场记录');
+
+    const before = (client.call as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === 'worktree.mergePrecheck').length;
+    await click(btnByText('重试'));
+    expect(host.textContent).not.toContain('上次合流动作未执行');
+    const after = (client.call as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === 'worktree.mergePrecheck').length;
+    expect(after).toBeGreaterThan(before);
   });
 });

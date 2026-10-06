@@ -12,7 +12,11 @@
  *     对任务分支纯 fast-forward → 源侧原子 ff（基分支有检出 = ff-only merge，
  *     无检出 = update-ref CAS）；冲突检测 = merge-tree --write-tree 零副作用
  *     预演（git ≥2.38，无能力降级为不预演）+ MERGE_HEAD/unmerged 探针
- *     （git 原生状态是唯一状态机，重启自愈）；
+ *     （git 原生状态是唯一状态机，重启自愈）。源目录脏重叠两分：纯修改型
+ *     （合流 M ∩ 用户 M）走 ffWithAutoStash「路径级临时 stash → ff → apply
+ *     验证干净才 drop」，行级冲突全回滚（ref CAS 回旧 tip + 触及文件复原 +
+ *     stash 重应用），任何失败路径 stash 保留并给出恢复指针；类型对撞
+ *     （新增/删除/重命名/未跟踪/子模块）维持手动阻断；
  *   - managed=false（历史附着会话遗留，附着入口已移除）：检出在托管路径下
  *     删除时随会话清理，分支永不删（防御性兜底，内容处置权在用户）；
  *   - fork = 开新方向：forkFrom 从父任务分支实时 tip 建独立检出（含未提交
@@ -30,7 +34,7 @@
 import { app } from 'electron';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -59,6 +63,14 @@ const execFileAsync = promisify(execFile);
 
 /** 删除预检脏文件清单截断（ porcelain 可能上千行，确认框只需样本）。 */
 const DIRTY_LIST_CAP = 50;
+
+/** 自动 stash 通道的重叠文件数上限：病态规模走人工阻断更安全（路径级
+ *  stash push 单命令承载有限，且超大重叠本身就是该人工看一眼的信号）。 */
+const AUTO_STASH_MAX_FILES = 100;
+
+/** 自动 stash 条目标记前缀：正常路径 apply 干净后即 drop，故启动期扫到仍带此
+ *  标记的条目 = 崩溃残留（见 stashResidues）。 */
+const AUTO_STASH_MARKER = 'cyberslots-merge ';
 
 /** 类型化错误：IPC 序列化只留 message，渲染层/日志靠前缀识别类别。 */
 export class WorktreeError extends Error {
@@ -93,10 +105,33 @@ async function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise<
   return stdout.trim();
 }
 
-/** 非零退码也返回（merge --write-tree 预演 / merge 冲突 = 正常分支而非异常）。 */
-async function gitRaw(cwd: string, args: string[], timeoutMs = 15000): Promise<{ code: number; stdout: string; stderr: string }> {
+/** 只读 git 且保留原样输出：-z 记录可能以前导空格开头（porcelain 的 ` M`）或以
+ *  空白结尾（带尾部空格的路径），trim 会破坏解析 —— 不能走 gitRead。 */
+async function gitReadExact(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
+    timeout: timeoutMs,
+    windowsHide: true,
+    maxBuffer: 256 * 1024 * 1024,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', ...extraEnv },
+  });
+  return stdout;
+}
+
+/** 路径一律按字面量处理（GIT_LITERAL_PATHSPECS=1）：隔离区服务于任意用户仓库，
+ *  Next.js `[id]`/`[...slug]` 等含 glob 元字符（`[`/`*`/`?`）的路径极常见 —— 不加
+ *  这层，`git stash push/checkout/rm -- <path>` 会过度匹配（实测 `a[1].txt` 连
+ *  `a1.txt` 一起收走/删除），是真实数据丢失口子。 */
+const LIT: Record<string, string> = { GIT_LITERAL_PATHSPECS: '1' };
+
+/** 非零退码也返回（merge --write-tree 预演 / merge 冲突 = 正常分支而非异常）。
+ *  extraEnv 用于按字面量传 pathspec（见 LIT）。 */
+async function gitRaw(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true });
+    const { stdout, stderr } = await execFileAsync('git', ['-C', cwd, ...args], {
+      timeout: timeoutMs,
+      windowsHide: true,
+      ...(Object.keys(extraEnv).length ? { env: { ...process.env, ...extraEnv } } : {}),
+    });
     return { code: 0, stdout, stderr };
   } catch (err) {
     const e = err as { code?: number; stdout?: string; stderr?: string };
@@ -121,6 +156,67 @@ function porcelainFiles(out: string): string[] {
     .map((l) => l.replace(/^[A-Z?! ]{1,2} /, '').trim())
     .filter(Boolean)
     .map((p) => p.replace(/^"|"$/g, '').split(' -> ').pop() ?? p);
+}
+
+/** `status --porcelain -z --no-renames` 解析：path → XY 状态码（-z 无引号转义，
+ *  --no-renames 下每条记录恰好 `XY path`，rename 展开为独立 A/D 条）。 */
+function porcelainStatus(out: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const rec of out.split('\0')) {
+    if (rec.length < 4) continue;
+    map.set(rec.slice(3), rec.slice(0, 2));
+  }
+  return map;
+}
+
+/** XY 状态码是否含已暂存改动（X ≠ ' ' 且非 `??`）。已暂存项不能进自动 stash 通道：
+ *  `stash push` 默认不保存 index，`stash apply`（无 `--index`）只恢复工作树 ——
+ *  用户「已 git add」的暂存态会被静默降级；而 `--index` 在 ff 已推进基线的场景
+ *  下会因 index 基线不符而失败（实测 `conflicts in index. Try without --index`）。
+ *  故一律归 hard 手动阻断，绝不冒篡改暂存态的风险。 */
+function hasStaged(xy: string): boolean {
+  if (xy === '??' || xy.length < 1) return false;
+  return xy[0] !== ' ' && xy[0] !== '?';
+}
+
+/** `diff --name-status -z --no-renames` 解析：path → 操作码（M/A/D/T…；
+ *  --no-renames 保证无 `R100\0old\0new` 三段记录，rename 呈现为 D+A 对）。 */
+function diffOpsParse(out: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const parts = out.split('\0');
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const op = parts[i]!;
+    const path = parts[i + 1]!;
+    if (op && path) map.set(path, op);
+  }
+  return map;
+}
+
+/** 磁盘存在性探测（含被 ignore 的文件、空目录、断链 symlink、junction）：lstat 视角。
+ *  替代旧的全树 `ls-files --others --ignored` 扫描 —— 该扫描在含病态自嵌套 ignored
+ *  目录（如 .dev 下的 node_modules 无限嵌套）的仓库里 >120s，把预检拖到移动端 RPC
+ *  超时；逐候选 lstat 是 O(合流触及文件数) 次 syscall，微秒级。
+ *  语义：ENOENT = 不存在（放行）；ENOTDIR = 上级路径组件是文件（dir/file 冲突，ff
+ *  同样会失败）→ 按「存在」阻断；其余错误（EACCES 等）一律 fail-closed 按「存在」处理，
+ *  绝不漏检重新打开静默覆盖洞。 */
+function existsOnDisk(root: string, rel: string): boolean {
+  try {
+    lstatSync(join(root, rel));
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+/** git 失败输出的摘要尾巴（尾部两行、300 字截断）——错误公告统一口径。 */
+function gitErrTail(r: { stdout: string; stderr: string }): string {
+  return (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ').slice(0, 300);
+}
+
+function chunkList<T>(arr: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
 }
 
 /** 会话任务分支名：cs/MMDD-xxxx（4 位随机小写字母数字，撞名再后缀 -2/-3）。 */
@@ -367,7 +463,10 @@ class WorktreeService {
    */
   async ensureAlive(wt: SessionWorktree): Promise<void> {
     for (const e of uniqueByPath(wt.entries)) {
-      if (existsSync(e.path)) continue;
+      // 🔧 Fix: Always run linkSharedDeps even if path exists, to prevent fragile state
+      // where node_modules is empty/fragile after git checkout (causes 'tsc not found' error)
+      const needsLinking = !existsSync(e.path) || await this.isEmptyNodeModules(e.path);
+      if (!needsLinking) continue;
       if (!existsSync(e.repoRoot) || !(await gitOk(e.repoRoot, ['rev-parse', '--git-dir']))) {
         throw new WorktreeError('SOURCE_MISSING', `${e.repoRoot} (${e.branch})`);
       }
@@ -376,12 +475,32 @@ class WorktreeService {
       }
       await mkdir(dirname(e.path), { recursive: true });
       await this.repoMutex(e.repoRoot, async () => {
-        await git(e.repoRoot, ['worktree', 'add', e.path, e.branch], 60000);
+        if (!existsSync(e.path)) {
+          await git(e.repoRoot, ['worktree', 'add', e.path, e.branch], 60000);
+        }
       });
       await linkSharedDeps(e.path, sourceTopOf(e));
       log.info('worktree', 'worktree restored from branch', { branch: e.branch, path: e.path });
     }
   }
+
+  /** 检测 node_modules 是否残缺（空目录或软链目标不存在）。 */
+  private async isEmptyNodeModules(path: string): Promise<boolean> {
+    const nmPath = join(path, 'node_modules');
+    if (!existsSync(nmPath)) return true;
+    try {
+      const entries = await readdir(nmPath);
+      if (entries.length === 0) return true; // 空目录
+      // 检查是否为软链接且目标存在
+      const stat = await lstat(nmPath).catch(() => null);
+      if (stat?.isSymbolicLink() && !existsSync((stat as any).target)) return true; // 断链
+      return false; // 有内容且完整
+    } catch {
+      return true; // 无法读取视为残缺
+    }
+  }
+
+
 
   /**
    * 删除预检（G2）：逐检出读脏文件（porcelain，截断 DIRTY_LIST_CAP）与分支
@@ -561,6 +680,67 @@ class WorktreeService {
     }
   }
 
+  /** 源目录（基分支检出处）脏重叠分类：合流将触及的文件（三点 diff = 分支自身
+   *  改动集，分叉期基线独走的提交不算）∩ 该处未提交改动。
+   *  autoStash = 纯修改型且**未暂存**（合流侧 op=M ∩ 用户侧 ` M`），可安全走临时
+   *  stash 自动通道；hard = 一切类型对撞（合流新增 ∩ 未跟踪或被忽略的同名文件、
+   *  合流删除 ∩ 用户改动、用户侧删除/未合并态、**任何已暂存改动（X≠空格）**、
+   *  子模块 gitlink、超 AUTO_STASH_MAX_FILES 的病态规模）—— 维持手动阻断。
+   *  已暂存项必须阻断：stash apply 不保 index，自动通道会静默降级暂存态。
+   *  附带返回 ops（合流触及文件全量操作表），finalize 回滚复原时复用。 */
+  private async classifyBaseOverlap(
+    repoRoot: string,
+    at: string,
+    baseBranch: string,
+    taskBranch: string,
+  ): Promise<{ autoStash: string[]; hard: string[]; ops: Map<string, string> }> {
+    // 必须三点 diff（merge-base..task = 分支自身改动集），绝不能用两点：基线超前于
+    // 分叉点（用户在源目录又提交过）时，两点会把「基线独走的提交」反向呈现为 D/M，
+    // 虚拟出「合流删除/修改 ∩ 源目录脏」的假对撞而误阻断——那些文件 finalize 的 ff
+    // 根本不写（ff 只写分支带入的改动）。finalize 执行时任务分支已含基线
+    // （merge-base = 基线 tip），三点 ≡ 两点，执行路径口径不变。
+    const ops = diffOpsParse(await gitReadExact(repoRoot, ['diff', '--name-status', '--no-renames', '-z', `${baseBranch}...${taskBranch}`], 30000));
+    if (ops.size === 0) return { autoStash: [], hard: [], ops };
+    const dirty = porcelainStatus(await gitReadExact(at, ['status', '--porcelain', '-z', '--no-renames', '-uall'], 30000));
+    const candidates: string[] = [];
+    const hard: string[] = [];
+    for (const [path, op] of ops) {
+      const xy = dirty.get(path);
+      if (op === 'A' && xy === undefined && existsOnDisk(at, path)) {
+        // 合流新增 ∩ 源目录磁盘上已存在同名实体但 status 不可见 = 被忽略的文件/空目录/
+        // 断链/junction：ff 会静默覆盖（或失败）且无 stash 可恢复 → 阻断。
+        // 逐候选 lstat 探测，替代旧的全树 ignored 扫描（病态 ignored 目录下 >120s）。
+        hard.push(path);
+        continue;
+      }
+      if (xy === undefined) continue; // 不脏 = 无重叠
+      if (op === 'M' && (xy === 'M ' || xy === ' M' || xy === 'MM')) candidates.push(path);
+      else hard.push(path);
+    }
+    if (candidates.length === 0) return { autoStash: [], hard, ops };
+    // 已暂存改动剔除（X ≠ ' '）：stash apply 不保 index，自动通道会静默降级暂存态。
+    const staged: string[] = [];
+    const plain: string[] = [];
+    for (const p of candidates) (hasStaged(dirty.get(p) ?? '') ? staged : plain).push(p);
+    hard.push(...staged);
+    if (plain.length === 0) return { autoStash: [], hard, ops };
+    // 子模块 gitlink：stash/pop 只动指针、不管内部内容 —— 剔除按 hard 处理。
+    const modes = await gitRead(at, ['ls-files', '-s', '-z', '--', ...plain], 30000).catch(() => '');
+    const gitlinks = new Set<string>();
+    for (const rec of modes.split('\0')) {
+      const m = rec.match(/^(\d+) [0-9a-f]+ \d+\t(.*)$/);
+      if (m && m[1] === '160000') gitlinks.add(m[2]!);
+    }
+    let autoStash = plain.filter((p) => !gitlinks.has(p));
+    for (const p of plain) if (gitlinks.has(p)) hard.push(p);
+    if (autoStash.length > AUTO_STASH_MAX_FILES) {
+      log.warn('worktree', 'auto-stash overlap too large, manual block instead', { files: autoStash.length });
+      hard.push(...autoStash);
+      autoStash = [];
+    }
+    return { autoStash, hard, ops };
+  }
+
   /** 合流预检（纯只读）：脏/提交计数/基分支状态/冲突预演/进行中合并恢复态。 */
   async mergePrecheck(wt: SessionWorktree): Promise<WorktreeMergePrecheck> {
     const entries: WorktreeMergePrecheckEntry[] = [];
@@ -639,19 +819,17 @@ class WorktreeService {
           row.conflictFiles = []; // 基线未动 = 纯 ff，无冲突可能
         }
         row.baseCheckedOutAt = await this.baseCheckoutPath(e.repoRoot, row.baseBranch);
-        // 源目录脏重叠预检：合流触及文件（基线→任务分支的 delta）∩ 基分支检出处的
-        // 未提交改动 —— 交集非空则 ff 必被 git 拒绝，提前点名而不是点完才报错。
+        // 源目录脏重叠预检两分（classifyBaseOverlap）：纯修改型（合流 M ∩ 用户 M）
+        // 进 baseAutoStashFiles —— finalize 走临时 stash 自动通道，不阻断；类型对撞
+        // （新增/删除/重命名/未跟踪/子模块）进 baseDirtyFiles —— ff 必失败且无法
+        // 自动处置，提前点名而不是点完才报错。
         if (row.baseCheckedOutAt && !row.alreadyMerged) {
           try {
-            const touched = (await gitRead(e.repoRoot, ['diff', '--name-only', `${row.baseBranch}..${e.branch}`], 30000)).split('\n').filter(Boolean);
-            if (touched.length > 0) {
-              const dirtyOut = await gitRead(row.baseCheckedOutAt, ['status', '--porcelain'], 30000);
-              const dirtySet = new Set(porcelainFiles(dirtyOut));
-              const overlap = touched.filter((f) => dirtySet.has(f)).slice(0, DIRTY_LIST_CAP);
-              if (overlap.length > 0) row.baseDirtyFiles = overlap;
-            }
+            const { autoStash, hard } = await this.classifyBaseOverlap(e.repoRoot, row.baseCheckedOutAt, row.baseBranch, e.branch);
+            if (hard.length > 0) row.baseDirtyFiles = hard.slice(0, DIRTY_LIST_CAP);
+            if (autoStash.length > 0) row.baseAutoStashFiles = autoStash.slice(0, DIRTY_LIST_CAP);
           } catch {
-            /* 只读探测失败不阻断（finalize 的 git 原生拒绝 + 友好文案兜底） */
+            /* 只读探测失败不阻断（finalize 执行时重新分类 + git 原生拒绝兜底） */
           }
         }
       }
@@ -809,8 +987,10 @@ class WorktreeService {
             Object.assign(row, { status: 'error', error: (add.stderr || 'git add failed').slice(0, 300) });
             return;
           }
-          // commit 可能触发 pre-commit 钩子（husky/lint-staged），超时给宽。
-          const commit = await gitRaw(e.path, ['commit', '-m', title], 60000);
+          // --no-verify：worktree 是历史快照，pre-commit 钩子引用的脚本
+          //（如 scripts/lint-guard.mjs）在旧快照里可能不存在，钩子必挂会把
+          //「立即提交」100% 挡死；程序化收编提交不跑 lint 语义上也成立。
+          const commit = await gitRaw(e.path, ['commit', '--no-verify', '-m', title], 60000);
           if (commit.code !== 0) {
             Object.assign(row, { status: 'error', error: (commit.stderr || commit.stdout || 'git commit failed').slice(0, 300) });
             return;
@@ -828,11 +1008,12 @@ class WorktreeService {
 
   /**
    * 合流收尾单条目（原子 ff 基分支）：校验（无进行中合并/未解冲突/脏/分支被切）
-   * → 基线 tip 已含入任务分支 → 基分支有检出走 ff-only merge（工作树同步，
-   * 脏文件被 git 原生拒绝），无检出走 update-ref CAS（old=旧 tip 防竞态，
-   * 不碰任何工作树）。返回 ff 后的基线新 tip（= 任务分支 tip）。
+   * → 基线 tip 已含入任务分支 → 基分支有检出走 ff-only merge（纯修改型脏重叠走
+   * ffWithAutoStash 自动通道；类型对撞维持手动阻断），无检出走 update-ref CAS
+   *（old=旧 tip 防竞态，不碰任何工作树）。返回 ff 后的基线新 tip（= 任务分支 tip）
+   * + autoStashed（本次临时收起并已恢复的重叠文件清单，供公告如实披露）。
    */
-  async mergeFinalizeEntry(e: WorktreeEntry): Promise<string> {
+  async mergeFinalizeEntry(e: WorktreeEntry): Promise<{ tip: string; autoStashed?: string[] }> {
     return this.repoMutex(e.repoRoot, async () => {
       if (!existsSync(e.path)) throw new WorktreeError('MERGE_NOT_READY', 'checkout missing');
       const cur = await gitRead(e.path, ['branch', '--show-current']);
@@ -846,38 +1027,277 @@ class WorktreeService {
       if (dirty) throw new WorktreeError('MERGE_NOT_READY', 'uncommitted changes');
       const head = await git(e.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]);
       // 无新增提交 = 无产出需要 ff（旧数据缺 baseBranch 记录也能走通清理路径）。
-      if ((await this.countCommitsAhead(e)) === 0) return head;
+      if ((await this.countCommitsAhead(e)) === 0) return { tip: head };
       const { baseBranch } = await this.resolveBaseBranch(e);
       if (!baseBranch) throw new WorktreeError('BRANCH_MISSING', 'no base branch recorded');
       const baseTip = await git(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '');
       if (!baseTip) throw new WorktreeError('BRANCH_MISSING', baseBranch);
       // 已被外部合入基线（用户自己的 git 工具合的）：无需 ff，直接以基线 tip 收账。
-      if (await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, baseBranch])) return baseTip;
+      if (await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, baseBranch])) return { tip: baseTip };
       if (!(await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', baseTip, e.branch]))) {
         throw new WorktreeError('MERGE_NOT_READY', 'base tip not contained in task branch');
       }
+      let autoStashed: string[] | undefined;
       if (head !== baseTip) {
         const at = await this.baseCheckoutPath(e.repoRoot, baseBranch);
         if (at) {
-          const r = await gitRaw(at, ['merge', '--ff-only', head], 60000);
-          if (r.code !== 0) {
-            const tail = (r.stderr || r.stdout).trim().split('\n').slice(-2).join(' ').slice(0, 300);
+          // 执行时重新分类（绝不信任预检快照——预检与执行之间源目录可能又变了）。
+          // 分类失败必须 fail-closed：放行裸 ff 会重新打开「合流新增 ∩ 被忽略同名
+          // 文件被静默覆盖」的洞（git 对被忽略文件零保护），宁可阻断让用户重试。
+          let cls: { autoStash: string[]; hard: string[]; ops: Map<string, string> };
+          try {
+            cls = await this.classifyBaseOverlap(e.repoRoot, at, baseBranch, e.branch);
+          } catch (err) {
+            log.warn('worktree', 'base overlap classification failed; blocking merge (fail-closed)', { base: baseBranch }, err instanceof Error ? err : undefined);
             throw new WorktreeError(
               'MERGE_FAILED',
               L(
-                `源目录（${at}）有未提交改动与本次合流重叠，请先在源目录提交或 stash 后重试。git: ${tail}`,
-                `The source checkout (${at}) has uncommitted changes overlapping this merge — commit or stash them there first. git: ${tail}`,
+                `源目录（${at}）未提交改动检测失败，为安全起见未执行合流，请重试。`,
+                `Could not check the source checkout (${at}) for uncommitted changes — merge not performed for safety, please retry.`,
               ),
             );
+          }
+          const { autoStash, hard, ops } = cls;
+          if (hard.length > 0) {
+            throw new WorktreeError(
+              'MERGE_FAILED',
+              L(
+                `源目录（${at}）有未提交改动与本次合流类型对撞（新增/删除/重命名等无法自动处置），请先在源目录提交或 stash 后重试：\n${hard.join('\n')}`,
+                `The source checkout (${at}) has uncommitted changes colliding with this merge (add/delete/rename — cannot be handled automatically). Commit or stash them there first:\n${hard.join('\n')}`,
+              ),
+            );
+          }
+          if (autoStash.length > 0) {
+            autoStashed = await this.ffWithAutoStash(at, e.repoRoot, baseBranch, baseTip, head, autoStash, ops);
+          } else {
+            const r = await gitRaw(at, ['merge', '--ff-only', head], 60000);
+            if (r.code !== 0) {
+              throw new WorktreeError(
+                'MERGE_FAILED',
+                L(
+                  `源目录（${at}）有未提交改动与本次合流重叠，请先在源目录提交或 stash 后重试。git: ${gitErrTail(r)}`,
+                  `The source checkout (${at}) has uncommitted changes overlapping this merge — commit or stash them there first. git: ${gitErrTail(r)}`,
+                ),
+              );
+            }
           }
         } else {
           const r = await gitRaw(e.repoRoot, ['update-ref', `refs/heads/${baseBranch}`, head, baseTip]);
           if (r.code !== 0) throw new WorktreeError('MERGE_FAILED', (r.stderr || 'update-ref failed').trim().slice(0, 300));
         }
       }
-      log.info('worktree', 'base fast-forwarded', { branch: e.branch, base: baseBranch, tip: head.slice(0, 8) });
-      return head;
+      log.info('worktree', 'base fast-forwarded', { branch: e.branch, base: baseBranch, tip: head.slice(0, 8), autoStashed: autoStashed?.length ?? 0 });
+      return { tip: head, ...(autoStashed?.length ? { autoStashed } : {}) };
     });
+  }
+
+  /**
+   * 纯修改型脏重叠下的安全 ff（数据安全红线：stash 条目在确认恢复干净之前绝不 drop）：
+   *  ① 路径级 `stash push` 只收起重叠文件（其余未提交改动原地不动）；
+   *  ② `merge --ff-only`（失败原子 —— unpack-trees 不写半成品）；
+   *  ③ `stash apply` 恢复（故意不用 pop：失败/冲突时条目天然保留），干净才 drop；
+   *  ③冲突（行级真冲突）→ rollbackBaseFf 全回滚。
+   * 返回实际收起并恢复的文件清单（供公告如实披露）。 */
+  private async ffWithAutoStash(
+    at: string,
+    repoRoot: string,
+    baseBranch: string,
+    baseTip: string,
+    head: string,
+    files: string[],
+    ops: Map<string, string>,
+  ): Promise<string[]> {
+    const marker = `${AUTO_STASH_MARKER}${baseTip.slice(0, 8)}→${head.slice(0, 8)}`;
+    // push 前后对比 refs/stash：变了 = 我们确实创建了新条目；没变 = git 判定
+    // 「No local changes to save」（重叠文件此刻已干净）→ 无需恢复。刻意不用
+    // `stashIndexOf` 判定归属（它在瞬时失败时会误判「无条目」，进而在 ff 失败时
+    // 谎报「已恢复原状」—— 用 refs/stash 比对不受该失败影响）。
+    const stashBefore = await git(at, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => '');
+    const push = await gitRaw(at, ['stash', 'push', '-m', marker, '--', ...files], 60000, LIT);
+    if (push.code !== 0) {
+      throw new WorktreeError(
+        'MERGE_FAILED',
+        L(
+          `源目录未提交改动临时收起失败，合流未执行（你的改动未被动过）。git: ${gitErrTail(push)}`,
+          `Failed to temporarily stash the overlapping changes — merge not performed (your changes were not touched). git: ${gitErrTail(push)}`,
+        ),
+      );
+    }
+    const stashHash = await git(at, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => '');
+    const own = stashHash !== '' && stashHash !== stashBefore;
+    if (!own) log.warn('worktree', 'auto-stash push reported no entry created (files already clean?)', { files: files.length });
+    const ff = await gitRaw(at, ['merge', '--ff-only', head], 60000);
+    if (ff.code !== 0) {
+      // 有我们创建的条目 → 尝试恢复；恢复成功才算「已恢复原状」。own=false 时
+      // 确证无条目（改动本就在工作树里，未被我们动过），文案如实。
+      const restored = own ? await this.restoreStash(at, stashHash, marker) : true;
+      throw new WorktreeError(
+        'MERGE_FAILED',
+        restored
+          ? L(
+              `合流被 git 拒绝，源目录未提交改动已恢复原状。git: ${gitErrTail(ff)}`,
+              `Merge was refused by git; your uncommitted changes were restored untouched. git: ${gitErrTail(ff)}`,
+            )
+          : L(
+              `合流被 git 拒绝，且自动恢复未提交改动失败 —— 改动完整保存在 git stash（提交 ${stashHash.slice(0, 12)}），请回电脑端在源目录执行 git stash pop 恢复。git: ${gitErrTail(ff)}`,
+              `Merge was refused by git and restoring your uncommitted changes failed — they are fully preserved in git stash (commit ${stashHash.slice(0, 12)}); run git stash pop in the source folder to restore. git: ${gitErrTail(ff)}`,
+            ),
+      );
+    }
+    if (!own) return [];
+    if (await this.applyStash(at, stashHash, marker)) {
+      // apply 干净 → 验证通过，允许 drop。
+      await this.dropStash(at, stashHash, marker);
+      log.info('worktree', 'base ff with auto-stash done', { base: baseBranch, files: files.length });
+      return files;
+    }
+    // 行级真冲突 → 全回滚（rollbackBaseFf 内部失败路径自带降级公告文案并抛错）。
+    await this.rollbackBaseFf(at, repoRoot, baseBranch, baseTip, head, files, ops, stashHash, marker);
+    throw new WorktreeError(
+      'MERGE_FAILED',
+      L(
+        `源目录（${at}）的未提交改动与本次合流在同一文件行级冲突，合流未执行、一切已恢复原状。请在源目录提交或 stash 这些改动后重试：\n${files.join('\n')}`,
+        `Your uncommitted changes in the source checkout (${at}) conflict line-by-line with this merge. Nothing was merged and everything was restored. Commit or stash those changes there, then retry:\n${files.join('\n')}`,
+      ),
+    );
+  }
+
+  /** 行级冲突后的全回滚：ref CAS 回旧 tip → 触及文件复原 → stash 重应用。
+   *  ref 回滚 CAS 失败（基分支刚被外力推进）绝不强滚（会丢别人的提交）：降级为
+   *  清冲突态 + 保住 stash + 精确指引（合流保留）。成功路径返回 void（调用方
+   *  补抛「已回滚」公告）。 */
+  private async rollbackBaseFf(
+    at: string,
+    repoRoot: string,
+    baseBranch: string,
+    baseTip: string,
+    head: string,
+    files: string[],
+    ops: Map<string, string>,
+    stashHash: string,
+    marker: string,
+  ): Promise<void> {
+    const back = await gitRaw(repoRoot, ['update-ref', `refs/heads/${baseBranch}`, baseTip, head]);
+    if (back.code !== 0) {
+      // 外力已推进基分支：只清掉 overlap 文件的冲突态（回合流后版本），stash 保留。
+      for (const chunk of chunkList(files, 50)) {
+        await gitRaw(at, ['checkout', 'HEAD', '--', ...chunk], 60000, LIT).catch(() => undefined);
+      }
+      log.error('worktree', 'rollback refused: base moved externally; merge kept, stash preserved', { base: baseBranch, stash: stashHash.slice(0, 12) });
+      throw new WorktreeError(
+        'MERGE_FAILED',
+        L(
+          `未提交改动与合流内容行级冲突，且基分支刚被外部推进无法自动回滚 —— 合流已保留。你的未提交改动完整保存在 git stash（提交 ${stashHash.slice(0, 12)}），请回电脑端在源目录执行 git stash pop 恢复后自行处理。`,
+          `Uncommitted changes conflict line-by-line with the merge, and the base branch was just moved externally, so the merge was kept. Your changes are fully preserved in git stash (commit ${stashHash.slice(0, 12)}); run git stash pop in the source folder to restore.`,
+        ),
+      );
+    }
+    const restoreErr = await this.restoreTouchedToTip(at, baseTip, ops);
+    const restored = await this.restoreStash(at, stashHash, marker);
+    if (restoreErr || !restored) {
+      log.error('worktree', 'rollback partial failure', { restoreErr, restored, stash: stashHash.slice(0, 12) });
+      throw new WorktreeError(
+        'MERGE_FAILED',
+        L(
+          `行级冲突回滚中恢复未提交改动失败 —— 改动完整保存在 git stash（提交 ${stashHash.slice(0, 12)}），请回电脑端在源目录执行 git stash pop 恢复。`,
+          `Restoring your uncommitted changes failed during rollback — they are fully preserved in git stash (commit ${stashHash.slice(0, 12)}); run git stash pop in the source folder to restore.`,
+        ),
+      );
+    }
+    log.info('worktree', 'merge rolled back after line-level conflict; changes restored', { base: baseBranch, files: files.length });
+  }
+
+  /** 把合流触及的全部文件复原到指定 tip：M/D 从 tip 恢复（`checkout <tip> --` 同时
+   *  清掉冲突态索引项），A（合流新增）从工作树+索引删除。分块执行防命令行超长。 */
+  private async restoreTouchedToTip(at: string, tip: string, ops: Map<string, string>): Promise<string | null> {
+    const restore = [...ops].filter(([, op]) => op !== 'A').map(([p]) => p);
+    const remove = [...ops].filter(([, op]) => op === 'A').map(([p]) => p);
+    for (const chunk of chunkList(restore, 50)) {
+      const r = await gitRaw(at, ['checkout', tip, '--', ...chunk], 60000, LIT);
+      if (r.code !== 0) return gitErrTail(r);
+    }
+    for (const chunk of chunkList(remove, 50)) {
+      const r = await gitRaw(at, ['rm', '-f', '-q', '--ignore-unmatch', '--', ...chunk], 60000, LIT);
+      if (r.code !== 0) return gitErrTail(r);
+    }
+    return null;
+  }
+
+  /** 在 stash 栈里按 commit hash + 标记信息定位条目下标（-1 = 不在；防用户并发
+   *  压栈导致误操作别人的条目）。 */
+  private async stashIndexOf(at: string, hash: string, marker: string): Promise<number> {
+    const list = await git(at, ['stash', 'list', '--format=%H%x00%s'], 30000).catch(() => '');
+    const lines = list.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const [h, subject] = lines[i]!.split('\0');
+      if (h === hash && (subject ?? '').includes(marker)) return i;
+    }
+    return -1;
+  }
+
+  /** apply 我们的 stash 条目（保留条目）；返回 false = 条目失踪或冲突/失败。
+   *  条目身份用 hash + marker 双判据核对；应用时**按 hash 直接寻址**（不用
+   *  `stash@{idx}` —— 下标在核对与 apply 之间可能因用户并发压栈而漂移，会把
+   *  别人的条目 apply 进工作树）。该窗口是亚秒级、需外部进程并发压栈，单测无法
+   *  确定性注入，故 hash 寻址为契约性修复（无对应能红用例，见契约 203 豁免）。 */
+  private async applyStash(at: string, hash: string, marker: string): Promise<boolean> {
+    if ((await this.stashIndexOf(at, hash, marker)) < 0) {
+      log.error('worktree', 'auto-stash entry missing before apply', { hash: hash.slice(0, 12) });
+      return false;
+    }
+    const apply = await gitRaw(at, ['stash', 'apply', hash], 60000);
+    if (apply.code !== 0) {
+      log.warn('worktree', 'auto-stash apply did not go clean (line conflict?)', { hash: hash.slice(0, 12), tail: gitErrTail(apply) });
+      return false;
+    }
+    return true;
+  }
+
+  /** apply 干净后 drop；任何一步失败都保留条目（返回 false）。 */
+  private async restoreStash(at: string, hash: string, marker: string): Promise<boolean> {
+    if (!(await this.applyStash(at, hash, marker))) return false;
+    await this.dropStash(at, hash, marker);
+    return true;
+  }
+
+  /** 只在 apply 验证干净之后调用；drop 失败只记日志（内容已恢复，残留条目无害）。
+   *  **残余 TOCTOU（已知、无法消除）**：`git stash drop <hash>` 在 git 2.53 实测被
+   *  拒（`'…' is not a stash reference`，pop 同拒），drop 只能按 `stash@{idx}` 寻址；
+   *  定位与 drop 之间若有外部进程压栈，下标漂移会误删别人的条目。缓解：drop 只在
+   *  apply 干净后发生，且启动期 `stashResidues` 会扫出被误删后仍残留的带 marker 条目
+   *  并公告（误删用户条目则无法追回 —— 属外部并发压栈的窄窗口，概率极低）。 */
+  private async dropStash(at: string, hash: string, marker: string): Promise<void> {
+    const idx = await this.stashIndexOf(at, hash, marker);
+    if (idx < 0) return; // 条目已不在（内容已恢复，视为已清）
+    const drop = await gitRaw(at, ['stash', 'drop', `stash@{${idx}}`], 30000);
+    if (drop.code !== 0) log.warn('worktree', 'auto-stash drop failed (entry kept; content already restored)', { hash: hash.slice(0, 12) });
+  }
+
+  /**
+   * 启动期扫描残留的自动 stash 条目（只读）：正常路径 apply 干净后会 drop，故任何
+   * 仍带 `cyberslots-merge ` 标记的条目 = 崩溃/强杀/断电落在 push 与 apply 之间的
+   * 残留 —— 用户改动此刻只在 stash 里、工作树已干净，用户不会收到任何提示，一个
+   * `git stash clear` 即永久丢失。这里只**如实点名**（commit hash + 恢复指引），
+   * 绝不自动 pop（可能误并进已变的源目录）。扫多个仓库去重（同 repoRoot 只扫一次）。 */
+  async stashResidues(repoRoots: string[]): Promise<Array<{ repoRoot: string; entries: Array<{ hash: string; subject: string }> }>> {
+    const out: Array<{ repoRoot: string; entries: Array<{ hash: string; subject: string }> }> = [];
+    for (const repoRoot of [...new Set(repoRoots)]) {
+      try {
+        const list = await gitRead(repoRoot, ['stash', 'list', '--format=%H%x00%s'], 30000);
+        const entries: Array<{ hash: string; subject: string }> = [];
+        for (const line of list.split('\n')) {
+          if (!line) continue;
+          const [hash, subject] = line.split('\0');
+          if (hash && (subject ?? '').includes(AUTO_STASH_MARKER)) entries.push({ hash, subject: subject ?? '' });
+        }
+        if (entries.length > 0) out.push({ repoRoot, entries });
+      } catch (err) {
+        // 单仓库探测失败（非 git / 已删 / 权限 / git 不可用）跳过，但必须留痕 ——
+        // 全仓失败时若静默，会把「扫描坏了」伪装成「没有残留」。
+        log.warn('worktree', 'stash residue scan failed for repo', { repoRoot }, err instanceof Error ? err : undefined);
+      }
+    }
+    return out;
   }
 
   /** 合流后清理单条目（先删检出再删分支——分支挂在检出上时 git 拒删）：
