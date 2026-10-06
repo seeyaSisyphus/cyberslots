@@ -1021,6 +1021,10 @@ export type UnifiedMessage =
       answeredOptionIds?: string[];
       /** 多问流程中可回上一题（卡片头部出「上一题」按钮，点击回 __back__）。 */
       canBack?: boolean;
+      /** 引擎声明的计划评审意图（dsh `intent.kind === 'plan-review'`）——纯呈现位：
+       *  两端据此挂批注 UI / 升格大抽屉；**不**参与 planDoc 正文卡合成（见 permission.request
+       *  同名字段的说明）。旧消息缺省 = 非计划评审。 */
+      planReviewIntent?: boolean;
       /** 用户在提问卡输入框里的自定义回答原文（Other: …），仅增不改。 */
       answeredNote?: string;
       /** 提问作答时刻（会话用量里的独立提问等待计时用）。 */
@@ -1958,6 +1962,14 @@ export type EngineEvent =
       /** plan_review（退出计划模式评审）标记 — 渲染层据此把 body 落成
        *  planDoc 正文卡（审批卡作答后会被过滤，计划需另有留痕）。 */
       planReview?: boolean;
+      /** 引擎声明的「计划评审意图」（dsh 的 `intent.kind === 'plan-review'`）。
+       *
+       *  **与 planReview 的区别（勿合并）**：planReview 会让 messageFold 额外合成一条
+       *  planDoc 正文卡（配合右侧预览面板的实施按钮）；dsh 没有 planExitRequestId 通道，
+       *  合成正文卡会造出「按下去不生效」的假实施按钮，故 dsh **刻意不置 planReview**。
+       *  但 dsh 的计划评审提问卡需要被两端识别为「计划评审面」（挂批注 UI / 升格大抽屉），
+       *  于是单列本信号 —— 纯呈现位，不参与任何正文卡合成。 */
+      planReviewIntent?: boolean;
       toolCallId?: string;
       options: PermissionOptionView[];
       /** 请求来源：缺省 = 引擎原生审批；'browser' = 工具服务层（browser use）

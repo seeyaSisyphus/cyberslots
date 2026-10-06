@@ -494,6 +494,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             multiSelect: event.multiSelect,
             canBack: event.canBack,
             body: event.body,
+            planReviewIntent: event.planReviewIntent,
             options: event.options,
             answeredOptionId: undefined,
             answeredOptionIds: undefined,
@@ -526,6 +527,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
               multiSelect: event.multiSelect,
               canBack: event.canBack,
               body: event.body,
+              planReviewIntent: event.planReviewIntent,
               options: event.options,
               createdAt: now,
             }

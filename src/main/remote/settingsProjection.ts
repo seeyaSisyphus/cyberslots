@@ -434,6 +434,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           requestId: raw.requestId,
           question: raw.question,
           body: raw.body,
+          planReviewIntent: raw.planReviewIntent,
           options: raw.options,
           multiSelect: raw.multiSelect,
           canBack: raw.canBack,
