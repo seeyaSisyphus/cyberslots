@@ -104,6 +104,7 @@ import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverf
 import { resolveModelContextWindow } from './modelContextWindow';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { isLegacyStrippedNote } from '@shared/legacyNotes';
+import { isCompactionFailureText } from '@shared/compaction';
 import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
@@ -10042,6 +10043,19 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
         changed = true;
         return healed;
       }
+    }
+    // 误标为成功的**压缩失败卡**改判（加载期收敛，契约 278「历史坏数据一律走加载期
+    // 收敛」）。omp 适配器修复前把引擎的 `Compaction failed: …` 回执硬编码成
+    // `status:'completed'`，落库即「失败的卡装着成功的状态」。
+    // 判据用**失败签名**（`isCompactionFailureText`）而非「标题不可解析」：后者集合更大，
+    // 会把「修复前 catch-all 在合法成功回执 `Compaction complete.` 上写下的卡」一起翻红，
+    // 等于用一次假失败替换掉原来的假成功。旧实现的 catch-all 把**整段缓冲**当标题，
+    // 故历史失败卡带 `Compaction failed:` 前缀，签名可命中。
+    // 只翻 status、**不改标题** —— 标题就是引擎原文，正是卡片失败分支要铺的「原因行」。
+    // 幂等：翻过之后状态已是 failed，不再命中。空标题卡不判定（无从判断，交通用收敛）。
+    if (m.kind === 'tool_call' && m.toolKind === 'compact' && m.status === 'completed' && isCompactionFailureText(m.title)) {
+      changed = true;
+      return { ...m, status: 'failed' as const };
     }
     return m;
   });

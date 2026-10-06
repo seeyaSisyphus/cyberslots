@@ -180,4 +180,31 @@ describe('compaction parser and formatter', () => {
     expect(isCompactionMsg({ kind: 'text', text: '已压缩上下文：194k → 94k tokens · 释放 101k' })).toBe(true);
     expect(isCompactionMsg({ kind: 'text', text: '普通文本' })).toBe(false);
   });
+
+  /**
+   * 红线反向锚点（2026-10-03 omp 事故）：**引擎的失败前缀绝不能并进 COMPACTION_MARKER_RE**。
+   *
+   * 为什么必须钉死：若把 `Compaction failed:` 纳入标记，`parseCompaction` 会落到第 4 条兜底
+   * 分支并返回 `{ status: 'completed' }` —— 于是「标题不可解析」这个判据
+   * （`parseCompaction(...) === null`）**立刻不可达**，双端 `CompactionCard` 拒绝冒认成功的
+   * 守卫与主进程 `reconcilePersistedMessages` 的历史坏卡收敛**同时失效**，
+   * 压缩失败会被原样伪装成「已压缩上下文」。失败识别归各引擎适配器，不归共享标记。
+   */
+  describe('红线：失败文案不得被识别为压缩提示', () => {
+    const OMP_FAILURE = 'Compaction failed: Nothing to compact (session too small)';
+
+    it('★ parseCompaction(失败原文) 必须为 null（守卫可达性的前提）', () => {
+      expect(parseCompaction(OMP_FAILURE)).toBeNull();
+      expect(isCompactionTitle(OMP_FAILURE)).toBe(false);
+    });
+
+    it('★ 失败原文不得被判成压缩提示（text 通道不得吞正文）', () => {
+      expect(isCompactionNotice(OMP_FAILURE)).toBe(false);
+      expect(isCompactionMsg({ kind: 'text', text: OMP_FAILURE })).toBe(false);
+    });
+
+    it('★ 但带失败原文的 **compact 工具卡**仍必须进卡片（toolKind 是唯一路由键）', () => {
+      expect(isCompactionMsg({ kind: 'tool_call', toolKind: 'compact', title: OMP_FAILURE })).toBe(true);
+    });
+  });
 });

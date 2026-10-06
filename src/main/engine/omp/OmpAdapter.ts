@@ -86,6 +86,7 @@ import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
+import { parseContextOverflowError } from '../contextOverflowError';
 import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 import { ompSessionFileFor, readResumeUsageSeed } from './resumeUsage';
 import { SubagentUsageTracker, ompSubagentRoot } from './subagentUsage';
@@ -134,6 +135,22 @@ const GENERATION_FAILED_RE = /Generation failed with finish reason:\s*(MALFORMED
  * （usage_update 仅 agent_end 发，slash 命令回合没有 agent_end），压缩后水位
  *  只能从这句文本解析回填 —— 否则 ContextRing 要等下个回合才刷新。 */
 const COMPACT_RESULT_RE = /Compaction complete\.\s*Tokens:\s*([\d,]+)\s*(?:->|→)\s*([\d,]+)/;
+/** /compact **无指标的合法成功**回执（omp dist：`else await t.output("Compaction complete.")`，
+ *  即引擎拿不到压缩前后水位时的成功出口）。**必须按字面匹配**：任何「非空就行」的宽判据
+ *  都会把未识别的引擎文本（如 `/compact snapcompact …` 的拒收回执）归一成成功标记，
+ *  而那正是本事故「失败静默伪装成功」的同一形态 —— 且标记标题还会让加载期收敛翻不了案。 */
+const COMPACT_COMPLETE_RE = /^\s*Compaction complete\.?\s*$/;
+/** /compact **失败**文本签名（omp dist 实证：`handleCompactCommand` 的 catch 分支
+ *  `await t.output(\`Compaction failed: ${Vn(l)}\`)`，`Vn(e)=e instanceof Error?e.message:String(e)`）。
+ *
+ *  **必须锚到回执行**（`(?:^|\n)`）：`turnTextBuffer` 是**整回合**文本缓冲而非只装命令回执，
+ *  裸子串匹配会把「模型先答几句再引出失败原文」或摘要复述形态误判成失败。
+ *  捕获组取**余下全文**（`[\s\S]`，上限 500 字）而非单行 `.+`：多行 provider/网关错误体的
+ *  后续行（超窗文案里 `used` 所在那一行）同样要进 title —— 压缩回合正文刻意不流式
+ *  （见 prompt 里 `compactPromptActive` 早退），title 是原文的唯一落点。 */
+const COMPACT_FAILED_RE = /(?:^|\n)\s*Compaction failed:\s*([\s\S]{0,500})/;
+/** 失败原文进 title 前的裁剪上限（title 会落库并原样跨端下发，见契约 237 的折叠口径）。 */
+const COMPACT_FAILED_TITLE_MAX = 500;
 /** 错误签名检测的文本缓冲封顶（正常错误回执远小于此；防超大回复白占内存）。 */
 const TURN_TEXT_BUFFER_CAP = 8 * 1024;
 /** 尾沿检测缓冲封顶：工具调用回执 dump 可达 3KB+（2026-09-30 实测 2941 字符/19 行）
@@ -315,6 +332,18 @@ export class OmpAdapter implements EngineAdapter {
    *  而消息折叠只按 toolCallId 认卡 —— 撞号会把新压缩并进旧卡（2026-10-02 claude 事故同型）。
    *  **按回合键控而非依赖 prompt() 复位**：直驱路径与异常早退都不会漏换号。 */
   private compactCardId: { turnId: number; id: string } | undefined;
+  /** 本压缩回合的卡是否**已由真实结果收尾**（成功帧 / 失败帧 / 无指标归一帧）——
+   *  「闭锁兜底」台账：catch 与用户停止两条兜底路径据此让位，绝不把
+   *  「已压缩上下文 N→M」顶成失败文案（Claude 同款，见 ClaudeAdapter.compactCardSettled）。
+   *  起跑置 false，三种真实收尾各置 true。
+   *  **初值 true**（与 ClaudeAdapter 同款）：非压缩回合不会走起跑复位，
+   *  初值 false 会让兜底路径在「从未压缩过」的会话上凭空发卡。 */
+  private compactCardSettled = true;
+  /** 看门狗 fire 所中止的回合号。`cancel()` 会把 `promptCancelRequested` 置真
+   *  （用户停止与看门狗共用该旗标），单看旗标会把「看门狗杀树」误判成用户主动停止。
+   *  按回合记录火警，才能把看门狗路径正确收成 failed（与 ClaudeAdapter 的
+   *  `failed = stopReason === 'error'` 同语义）。 */
+  private watchdogFiredTurnId: number | undefined;
   private mode: PermissionMode;
   /** plan 独立开关（与 mode 的审批轴正交）：运行时 ACP set_mode 承载，
    *  不进审批桶；respawn 后由 start 尾部按此重新施加。 */
@@ -807,15 +836,17 @@ export class OmpAdapter implements EngineAdapter {
     this.turnTextTail = '';
     this.emit({ type: 'turn.started', turnId });
     if (compactTurn) {
+      // 闭锁台账复位：本回合的卡尚未被任何真实结果收尾。
+      this.compactCardSettled = false;
       const compactOpen = buildToolCard(
         {
           turnId,
-          toolCallId: this.compactCardIdFor(),
+          toolCallId: this.compactCardIdFor(turnId),
           title: L('正在压缩上下文…', 'Compacting context…'),
           toolKind: 'compact',
           status: 'in_progress',
         },
-        { cwd: this.opts.cwd },
+        { cwd: this.opts.cwd, settled: this.settledTools },
       );
       if (compactOpen) this.emit(compactOpen);
     }
@@ -847,6 +878,12 @@ export class OmpAdapter implements EngineAdapter {
       const res = await this.promptWithBusyRetry(client, blocks, turnId, started);
       if (res === undefined) {
         // 重投等待期间用户停止：本回合按取消收尾（消息未送达，可重发）。
+      // 压缩卡兜底收尾（契约 22「不得遗漏失败帧导致卡片停在 in_progress」）：
+      // 这条早退不经过下方收尾块，不补帧则卡永久转圈，直到加载期收敛成
+      // 「未发生压缩」——而用户明明是自己停的。
+      // **必须限压缩回合**：非压缩回合根本没有压缩卡，无条件调用会凭空造出一张
+      // 双端常驻的「未发生压缩」假卡（`compactCardSettled` 的让位拦不住它）。
+      if (compactTurn) this.settleCompactCardFallback(turnId, false);
         this.emit({
           type: 'turn.ended',
           turnId,
@@ -864,39 +901,77 @@ export class OmpAdapter implements EngineAdapter {
       // 立即刷新；下方 usage 构造读到的 lastUsage 也是压缩后新值。解析失败（旧版
       // 无 token 计数、格式变更）静默降级，维持旧行为等下个回合回推。
       if (compactTurn) {
+        // ── 三出口归一（契约 22：失败必须收 failed；成功必须给得出「压了多少」）─────
+        // 修复前此处只有「带指标成功」与 catch-all（**硬编码 completed**）两支，
+        // 引擎的 `Compaction failed: …` 落进 catch-all 被当成成功卡，而 CompactionCard
+        // 对不可解析标题会冒认「已压缩上下文」——失败静默伪装成功（2026-10-03 事故）。
+        const failMatch = COMPACT_FAILED_RE.exec(this.turnTextBuffer);
         const m = COMPACT_RESULT_RE.exec(this.turnTextBuffer);
         const after = m ? Number(m[2]!.replace(/,/g, '')) : NaN;
         const before = m ? Number(m[1]!.replace(/,/g, '')) : NaN;
-        if (this.lastUsage && Number.isFinite(after) && after >= 0 && after < before) {
+        const hasMetrics = Number.isFinite(before) && Number.isFinite(after);
+        // 水位回填仍只认「真降」（未降反升时 after 不是可信的后水位）。
+        if (hasMetrics && after < before && this.lastUsage && after >= 0) {
           this.lastUsage = { used: after, size: this.lastUsage.size };
           this.emit({ type: 'usage.update', used: after, size: this.lastUsage.size });
         }
-        if (Number.isFinite(before) && Number.isFinite(after) && after < before) {
+
+        let status: ToolCallStatus = 'completed';
+        let title: string | undefined;
+        if (failMatch) {
+          // ① 失败：收 failed（红卡）。原文进 title —— 它是唯一会落库并被双端投影的
+          //    通道（卡片 failed 分支据此铺「原因行」），裁剪上限防超长 provider 错误体。
+          status = 'failed';
+          const reason = (failMatch[1] ?? '').trim().slice(0, COMPACT_FAILED_TITLE_MAX);
+          if (reason) title = reason;
+          // 超窗拒收的真值回灌占用环（契约 22）。**判据不得以 lastUsage 为前提** ——
+          // 本引擎的 lastUsage 只在引擎推过 usage 或 resume 命中锚点后才存在，而
+          // 「fork 后空会话立刻压缩」这类最需要纠偏的场合恰恰两者皆无（本次事故形态）。
+          const overflow = parseContextOverflowError(this.turnTextBuffer);
+          if (overflow?.used !== undefined) {
+            this.lastUsage = { used: overflow.used, size: this.lastUsage?.size ?? 0 };
+            this.emit({ type: 'usage.update', used: overflow.used, size: this.lastUsage.size });
+          }
+        } else if (hasMetrics) {
+          // ② 有指标（含 after>=before 未降反升）：**诚实渲染真实前后值** ——
+          //    旧实现在「未降反升」时静默退回原文标题，等于把一张没压下去的卡
+          //    伪装成成功；现在指标照出，用户自己看得见没省下多少。
           const t = formatCompactionTitle(before, after, this.lastUsage?.size, false);
-          const done = buildToolCard(
-            {
-              turnId,
-              toolCallId: this.compactCardIdFor(),
-              title: L(t.zh, t.en),
-              toolKind: 'compact',
-              status: 'completed',
-            },
-            { cwd: this.opts.cwd },
-          );
-          if (done) this.emit(done);
-        } else if (this.turnTextBuffer) {
-          const done = buildToolCard(
-            {
-              turnId,
-              toolCallId: this.compactCardIdFor(),
-              title: this.turnTextBuffer.trim(),
-              toolKind: 'compact',
-              status: 'completed',
-            },
-            { cwd: this.opts.cwd },
-          );
-          if (done) this.emit(done);
+          title = L(t.zh, t.en);
+        } else if (COMPACT_COMPLETE_RE.test(this.turnTextBuffer)) {
+          // ③ 无指标的**成功**回执：归一为本地化成功标记，绝不再把引擎原文
+          //    （不可解析）当标题 —— 否则渲染层会退化成裸英文原文。
+          //    **按字面匹配**，不是「非空就行」（见 COMPACT_COMPLETE_RE 注释）。
+          title = L('已压缩上下文', 'Context compacted');
+        } else if (this.turnTextBuffer.trim()) {
+          // ④ 未识别的引擎文本：**绝不冒认成功** —— 收 failed 并把原文留在 title。
+          //    可达形态（dist 实证）：`/compact snapcompact …` 的拒收回执
+          //    （`/compact snapcompact does not take focus instructions…`）走
+          //    `t.output()` 同一 command_output 通道。在线路径判据与加载期收敛
+          //    （completed + 非标记标题 → failed）同口径，两条路径形态一致。
+          status = 'failed';
+          title = this.turnTextBuffer.trim().slice(0, COMPACT_FAILED_TITLE_MAX);
+        } else {
+          // ⑤ 引擎零输出：dist 的中止分支 `catch(l){if(l instanceof em&&l.cause===Fi)return;…}`
+          //    一个字都不发。此刻压缩确实没发生，收「未发生压缩」——
+          //    杜绝卡片停在 in_progress（契约 22 后半句）。
+          status = 'canceled';
+          title = L('未发生压缩', 'No compaction happened');
         }
+
+        const done = buildToolCard(
+          {
+            turnId,
+            toolCallId: this.compactCardIdFor(turnId),
+            ...(title ? { title } : {}),
+            toolKind: 'compact',
+            status,
+          },
+          { cwd: this.opts.cwd, settled: this.settledTools },
+        );
+        if (done) this.emit(done);
+        // 闭锁：本卡已由真实结果收尾，catch / 用户停止两条兜底路径必须让位。
+        this.compactCardSettled = true;
       }
       // 优先级：prompt 响应的真实 usage（实测 17.1.8 带 inputTokens/
       // outputTokens/totalTokens/cachedReadTokens）> usage_update 快照 > 估算。
@@ -1050,6 +1125,16 @@ export class OmpAdapter implements EngineAdapter {
           transcript: errorMessage(err).slice(0, 4000),
         });
       }
+      // 压缩卡兜底收尾（契约 22「闭锁兜底」）：prompt 抛错时收尾块整段被跳过，
+      // 不补帧则卡永久停在 in_progress，直到加载期收敛成「未发生压缩」。
+      // 判据用**按回合记录的火警**而非 `promptCancelRequested`：看门狗 fire 会调
+      // `cancel()` 把该旗标一并置真，单看旗标会把「看门狗杀树」误判成用户主动停止，
+      // 把一个 error 回合收成契约明令禁止的「未发生压缩」。
+      if (compactTurn) {
+        const killedByWatchdogTurn = this.watchdogFiredTurnId === turnId;
+        this.settleCompactCardFallback(turnId, killedByWatchdogTurn || !this.promptCancelRequested, errorMessage(err));
+        this.watchdogFiredTurnId = undefined;
+      }
       this.emit({ type: 'turn.ended', turnId, stopReason: 'error', backgroundPending: this.bgAlive > 0 });
     } finally {
       this.turnWatchdog.disarm();
@@ -1073,13 +1158,52 @@ export class OmpAdapter implements EngineAdapter {
    * 空闲或重投窗口耗尽。用户中途停止（cancel）→ 立即放弃重投、由调用方按
    * cancelled 收尾；返回 undefined = 用户已停止。
    */
-  /** 本回合压缩卡 id（起跑/完成同 id 配对；换回合重新取号）。 */
-  private compactCardIdFor(): string {
-    const turnId = this.turnId;
+  /** 本回合压缩卡 id（起跑/完成同 id 配对；换回合重新取号）。
+   *  **回合号必须由调用方传入**（缺省回落 `this.turnId` 仅为兼容既有直调私有面的用例）：
+   *  键控源若取字段 `this.turnId`，压缩回合在途期间被第二个 prompt() 抢先自增时，
+   *  收尾/兜底帧会取到**新号** —— 起跑那张 in_progress 卡永不收尾（孤儿转圈），
+   *  同回合还会多出一张重复终态卡（折叠只按 toolCallId 认卡，见 @shared/messageFold）。 */
+  private compactCardIdFor(turnId: number = this.turnId): string {
     if (this.compactCardId?.turnId !== turnId) {
       this.compactCardId = { turnId, id: syntheticCardId('compact') };
     }
     return this.compactCardId.id;
+  }
+
+  /**
+   * 压缩卡的**兜底收尾**（契约 22「闭锁兜底」）。
+   *
+   * 为什么需要：`prompt()` 的收尾块只在 prompt **正常返回**后才跑，而压缩回合有两条
+   * 不经过它的退出路径 —— ① prompt 抛错（catch）；② 重投等待期用户停止（早退）。
+   * 两条都会把起跑时发出的 `in_progress` 卡留在原地，直到加载期收敛成「未发生压缩」，
+   * 而那正是契约明文禁止的语义（回合是**报错**了，不是「没发生压缩」）。
+   *
+   * **三重让位**（任一命中即不发帧）：
+   *   ① `compactCardSettled` 已置位（真实结果已收尾）—— 否则一次成功压缩会在随后的
+   *      收尾噪声里被顶成失败文案（同 id upsert 会覆盖）；
+   *   ② 本回合根本**没开过压缩卡**（`compactCardId?.turnId !== turnId`）—— 这是非压缩
+   *      回合误发幻影压缩卡的兜底防线（仅靠调用点的 `if (compactTurn)` 不够：初值与
+   *      复位时序都可能被将来的改动破坏）；
+   *   ③ 调用方未确认本回合是压缩回合时不调用（见两处调用点的 `if (compactTurn)`）。
+   * 终态→终态的**纠正**不受影响：那条路由由 `SettledTools` 守卫（本卡已传 settled），
+   * 与这里的让位是两件事。
+   */
+  private settleCompactCardFallback(turnId: number, failed: boolean, detail?: string): void {
+    if (this.compactCardSettled) return;
+    if (this.compactCardId?.turnId !== turnId) return;
+    this.compactCardSettled = true;
+    const reason = failed ? (detail ?? '').trim().slice(0, COMPACT_FAILED_TITLE_MAX) : '';
+    const done = buildToolCard(
+      {
+        turnId,
+        toolCallId: this.compactCardIdFor(turnId),
+        title: reason || (failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened')),
+        toolKind: 'compact',
+        status: failed ? 'failed' : 'canceled',
+      },
+      { cwd: this.opts.cwd, settled: this.settledTools },
+    );
+    if (done) this.emit(done);
   }
 
   private async promptWithBusyRetry(
@@ -1149,6 +1273,9 @@ export class OmpAdapter implements EngineAdapter {
       code: 'watchdog-idle-timeout',
       transient: true,
     });
+    // 按回合记录火警：`cancel()` 会把 promptCancelRequested 一并置真，
+    // 无此标记则压缩卡的兜底收尾无法把它与「用户主动停止」区分开。
+    this.watchdogFiredTurnId = this.turnId;
     void this.cancel().catch(() => undefined);
   }
 

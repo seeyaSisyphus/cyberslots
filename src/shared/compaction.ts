@@ -69,6 +69,14 @@ export function formatCompactionTitle(
  * 总结正文被 `CompactionCard` 吞成一行无排版纯文本（`###`/`**`/围栏全裸露、
  * 换行被 HTML 空白折叠吃掉）。锚定后 458 个真实会话文件全量复查：误判 0 条，
  * 真提示无一漏判。
+ *
+ * **红线：严禁把引擎的失败前缀（`Compaction failed:` / `上下文压缩失败`）并进本标记。**
+ * 标记一旦命中失败文案，`parseCompaction` 会落到下方第 4 条兜底分支并返回
+ * `{ status: 'completed' }` —— 于是「标题不可解析」这个判据（`parseCompaction(...) === null`；
+ * 双端 `CompactionCard` 据此拒绝冒认成功、主进程 `reconcilePersistedMessages` 据此收敛
+ * 历史坏卡）**立刻不可达**，压缩失败被原样伪装成「已压缩上下文」（2026-10-03 omp 事故
+ * 的同一张卡）。失败识别归**各引擎适配器**（失败帧形态各不相同），不归本共享标记。
+ * 反向锚点见 `compaction.test.ts` 的「红线」用例。
  */
 const COMPACTION_MARKER_RE =
   /^\s*(?:正在(?:自动)?压缩上下文|已(?:自动)?压缩上下文|Context (?:auto-)?compacted|Compacting context)(?=$|[\s：:·….,，、()（）]|->|→)/i;
@@ -201,4 +209,42 @@ export function isCompactionMsg(msg: {
   if (msg.kind === 'tool_call' && isCompactionTitle(msg.title)) return true;
   if (msg.kind === 'text' && isCompactionNotice(msg.text)) return true;
   return false;
+}
+
+/**
+ * 引擎**压缩失败**回执签名（`Compaction failed: …` 形态，见 omp `handleCompactCommand`
+ * 的 catch 分支）。行锚定：`turnTextBuffer` 是整回合缓冲，裸子串会把「正文里提到」
+ * 误判成失败帧。
+ *
+ * 消费点：主进程加载期收敛（`reconcilePersistedMessages`）据此把**历史**上被误标成
+ * `completed` 的失败卡翻成 `failed`。**收敛判据必须用它而不是「标题不可解析」** ——
+ * 后者会连「修复前 catch-all 在合法成功回执上写下的卡片」一起翻红，用假失败替换假成功。
+ */
+const COMPACTION_FAILURE_RE = /(?:^|\n)\s*Compaction failed:/i;
+
+export function isCompactionFailureText(text: string | undefined): boolean {
+  return !!text && COMPACTION_FAILURE_RE.test(text);
+}
+
+/**
+ * 压缩卡的**通用结果标签**（不含任何诊断增量：无引擎原因、无路径、无错误码）。
+ * 单一真源，供双端 `CompactionCard` 的「原因行」去重判据共用（契约 27 跨端共享纯逻辑）。
+ *
+ * 为什么需要 zh+en 两份与各引擎短标题：卡片标题由**主进程**在写入时刻按当时语言
+ * `L(zh,en)` 定型并落库，而标签由**视图端** locale 渲染（桌面 settings.language /
+ * 手机 localStorage 各自独立）。只比当前语言会跨语言双写（如手机 en 视图下
+ * 「No compaction happened」+「未发生压缩」两行）。
+ */
+const GENERIC_COMPACTION_LABELS: readonly string[] = [
+  '上下文压缩失败',
+  'Context compaction failed',
+  '压缩失败',
+  'Compaction failed',
+  '未发生压缩',
+  'No compaction happened',
+];
+
+export function isGenericCompactionLabel(text: string | undefined): boolean {
+  const s = (text ?? '').trim();
+  return s !== '' && GENERIC_COMPACTION_LABELS.includes(s);
 }

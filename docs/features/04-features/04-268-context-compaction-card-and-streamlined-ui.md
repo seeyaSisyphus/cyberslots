@@ -49,7 +49,16 @@
        4. `log.warn('engine.claude', ...)` 记录摘要，不派发 `turnError` 与重试；CLI 原生 synthetic assistant 错误说明流入正文。
 2. **OmpAdapter**：
    - `/compact` 回合起跑发射 `in_progress` 的 `compact` 工具卡；
-   - 收尾时解析回执并原地更新为 `completed`；
+   - **收尾按回执三出口归一（2026-10-06 追加，功能设计遗漏补齐，契约 349）**：
+     - **背景与根因**：契约 22 早已要求「压缩失败帧必须直接收尾为 failed 并闭锁兜底」，**Claude 侧已实现而 omp 侧从未实现** —— 同一交互跨引擎只规划了其中一端。原实现只有「成功形态正则（`Compaction complete. Tokens: r -> a`）+ catch-all」两支，catch-all **硬编码 `status: 'completed'`** 并把引擎原文当标题。实测事故：切引擎 fork 后 28s 内点压缩，此时 omp 引擎侧会话**是空的**（历史仍挂在 `contextSeed`，首条 prompt 两分钟后才投递），引擎如实回 `Compaction failed: Nothing to compact (session too small)` ⇒ 落成一张 `completed` 卡、标题为引擎原文，而 `parseCompaction` 对不可解析标题返回 `null` ⇒ 卡片冒认「已压缩上下文」且丢弃原文（全链路零 `usage.update`，环没动是**正确**的）。
+     - **收口改动**：
+       1. 失败签名 `COMPACT_FAILED_RE` **行锚定**（`(?:^|\n)\s*Compaction failed:`，防正文/摘要复述同形文本被误判）且捕获**余下全文**（`[\s\S]{0,500}`，多行 provider 错误体不再被削掉一半）→ 收 `status: 'failed'`、捕获文本裁剪 500 字作 title（空捕获则不建 title 键）；
+       2. 有指标者一律走 `formatCompactionTitle` **诚实渲染真实前后值**（含 `after >= before` 未降反升 —— 旧实现此时静默退回原文标题，等于把没压下去的卡伪装成成功）；
+       3. 无指标**成功**回执须**字面匹配** `COMPACT_COMPLETE_RE`（`/^\s*Compaction complete\.?\s*$/`）才归一为本地化成功标记；**未识别文本收 `failed` 并保留原文**（堵住「缓冲非空即成功」这条与事故同形的静默通道，如 `/compact snapcompact …` 的拒收回执）；零输出收 `canceled`（杜绝卡片停在 in_progress）；
+       4. 超窗真值经 `parseContextOverflowError` 回填，**判据用 `overflow?.used !== undefined`、不以 `lastUsage` 为前提**（fork 后的空引擎会话正是最需纠偏的形态）；刻意不发 `error` 事件（Claude 同款：回合本身没报错，`turnError` 会悬挂到下一回合并误派失败通知）。
+     - **闭锁兜底三件套**：四帧一律传 `settled: this.settledTools`；新增 `compactCardSettled` 台账让位真实结果（初值 `true`，起跑复位）；`catch` 与「重投等待期用户停止」两条不经收尾块的退出路径补发终态帧 —— **必须限压缩回合、并按「`compactCardId?.turnId === turnId` 本回合确实开过卡」自证**（对抗审核逮出的真实回归：初值写反 + 早退漏守卫会在**非压缩回合**凭空落一张双端常驻的「未发生压缩」幻影卡）。
+     - **看门狗归属**：`onTurnWatchdogFire` 记录 `watchdogFiredTurnId`，兜底按**按回合的火警**判 `failed` —— `promptCancelRequested` 会被看门狗自身的 `cancel()` 一并置真，单看旗标会把 error 回合误收成契约明令禁止的「未发生压缩」。
+     - **卡号同源**：`compactCardIdFor(turnId)` 由调用方显式传入本回合号（原读字段 `this.turnId`，压缩回合在途被第二个 prompt 抢先自增时会取到新号 ⇒ 起跑卡永不收尾的孤儿转圈卡 + 同回合重复终态卡）。
 3. **CodexAdapter**：
    - `contextCompaction` 项起跑发 `in_progress`，完成发 `completed`，水位更新事件到达时二次刷新同卡；`toolKind` 统一为 `'compact'`；
 4. **KimiKapAdapter**：
@@ -99,19 +108,29 @@
    - **根因**：原 `CompactionCard` 的渲染分支设计时只规划了「进行中 / 已完成」两态，未规划压缩**失败**与**未发生压缩**两个终态 —— 二者会落进完成态文案，把「没压成」渲染成「已压缩上下文」（纯误导）；且这两个终态的标题往往仍是进行态文案（`正在压缩上下文…`，由加载期收敛或 `finishTurn` 兜底改写状态而**不改标题**），原 `inProgress` 判据（`status !== 'completed' && parsed 为进行态`）会把它们重新判回进行中 → 卡片**永远转圈**（2026-09-30 事故：上游 400 超窗时压缩卡停在 in_progress，用户手机端一直显示「正在压缩上下文…」，直到应用重启才被加载期收敛）。
    - **收口改动（双端 `CompactionCard.tsx` 逐字同构）**：新增 `status === 'failed' | 'canceled'` 终态分支，渲染「上下文压缩失败」（红，`CircleAlert` + `--err`）/「未发生压缩」（灰，`FoldVertical` + `--ink-soft`）；该分支**必须排在 `inProgress` 判定之前**（否则终态被重新判成进行中，分支永不可达）；i18n 新增 `contextCompactFailed` / `contextNotCompacted` 两键（桌面 `i18n/domains/transcript.ts`、移动端 `i18n/{zh,en,types}.ts`）。
    - **回归锚点**：双端各新增 3 例（失败态不得落到「已压缩上下文」/ 未发生压缩态 / **终态卡标题仍是进行态文案时仍按终态渲染且无 spinner**），锁死「分支顺序」这一唯一失效点。
+6. **不可解析标题不得冒认成功 + 失败卡「原因行」（2026-10-06 追加，功能设计遗漏收口，契约 349）**：
+   - **根因**：`parseCompaction` 对任何**不以压缩标记开头**的标题返回 `null`（如 omp 失败原文、`Compaction complete.`），而原实现在 `parsed === null` 时**无条件**贴 `t('contextCompacted')`「已压缩上下文」标签，同时 `fallback` 因 `parsed && …` 短路恒为 `undefined` ⇒ **引擎原文被整个丢弃**、失败静默伪装成功（2026-10-03 事故的用户可见形态：卡片说「已压缩」但没有「压了多少」，环也没动）。
+   - **收口改动（双端 `CompactionCard.tsx` 逐字同构）**：
+     1. 在 `inProgress` 判定之后、成功标签之前插入 `!parsed` 守卫：**如实铺标题原文**（`trimmedRaw`）；`raw` 空白时直接 `return null`，严禁产出只有边框没有内容的空壳；
+     2. `failed` / `canceled` 分支在通用标签之外铺出引擎原文「原因行」：与**通用标签集合**逐字相同（`isGenericCompactionLabel`，zh + en 双份 + 各引擎短标题，单一真源在 `@shared/compaction`）或本身是纯标记（`isBareCompactionMarker`，如中断留下的「正在压缩上下文…」）时不铺 —— 只比当前语言标签会在**跨语言查看**时双写（标题由主进程按写入时刻语言定型，标签由视图端 locale 渲染）；
+     3. 桌面端补 `overscroll-contain` 与移动端对齐（原为已分叉点）。
+   - **历史坏卡加载期收敛（`src/main/engine/SessionManager.ts`）**：已落库的「`completed` + 失败原文标题」卡在 `reconcilePersistedMessages` 就地翻为 `failed`，**只翻 status、保留标题**（标题就是引擎原文，正是原因行的数据源），幂等。判据用 `isCompactionFailureText`（**失败签名**）而**不是**「标题不可解析」—— 后者集合更大，会把修复前 catch-all 在**合法成功**回执（`Compaction complete.`）上写下的卡一起翻红，等于用一次假失败替换原来的假成功。全机 961 份会话文件 / 74 张压缩卡复核：符合判据的恰 3 张且全为本事故卡，零误伤。渲染层不得改判（契约 210），故只在这一处收敛。
+   - **回归锚点（双端各 5 例）**：事故原文 + `status='completed'` ⇒ 铺原文且 `textContent` **不含**「已压缩上下文」（该例在修复前必红）/ failed 卡带原文 ⇒ 标签与原因行同时可见 / 标题即通用标签 ⇒ 不重复铺 / 空白标题 ⇒ 不渲染 / 原因为纯标记 ⇒ 不复读进行态文案。`src/shared/compaction.test.ts` 另加**红线反向锚点** 3 例：`parseCompaction('Compaction failed: …')` 必须为 `null`（若把失败前缀并进 `COMPACTION_MARKER_RE`，`parseCompaction` 会落到兜底分支返回 `status:'completed'`，`!parsed` 守卫与加载期收敛**同时失效**，假标签原样复活）。
 
 ---
 
 ## 3. 验证结果
 
 - **单元测试**：
-  - `src/shared/compaction.test.ts`（10/10 PASS，覆盖释放百分比生成与双向解析）
+  - `src/shared/compaction.test.ts`（17/17 PASS，覆盖释放百分比生成与双向解析 + **红线反向锚点 3 例**：`parseCompaction('Compaction failed: …')` 必须为 `null`）
   - `src/main/engine/compactionFormat.test.ts`（5/5 PASS）
   - `src/shared/turnFold.test.ts`（66/66 PASS，覆盖免折叠守卫）
-  - `src/renderer/src/components/CompactionCard.test.tsx`（6/6 PASS，覆盖桌面端两层排版与百分比断言）
-  - `mobile/src/components/CompactionCard.test.tsx`（7/7 PASS，覆盖移动端中英双语、两层排版与百分比断言）
+  - `src/renderer/src/components/CompactionCard.test.tsx`（15/15 PASS，覆盖桌面端两层排版与百分比断言 + **不可解析标题 5 例**）
+  - `mobile/src/components/CompactionCard.test.tsx`（16/16 PASS，覆盖移动端中英双语、两层排版与百分比断言 + **不可解析标题 5 例**）
   - `src/main/engine/claude/ClaudeAdapter.test.ts`（132/132 PASS，包含新增的 `★ status{compact_result:failed} 直接收 failed 卡并回灌真值` 回归用例）
-  - `src/main/engine/omp/OmpAdapter.test.ts`（84/84 PASS）
+  - `src/main/engine/omp/OmpAdapter.test.ts`（125/125 PASS，含压缩面 13 例：失败回执 `failed` + 原文 / 无指标回执归一 / 未降反升诚实出指标 / 零输出 canceled / 未识别文本 failed / 超窗回填（`lastUsage` 未定义）/ 兜底让位 / catch 与早退两条兜底 / **非压缩回合不得凭空发卡**）
+  - `src/main/engine/SessionManager.displayText.test.ts`（7/7 PASS，含加载期收敛 1 例：completed + 失败签名 → failed，且合法成功回执与空标题卡不误伤、幂等）
+  - `src/main/engine/SessionManager.messageStore.test.ts`（16/16 PASS）
   - `src/main/engine/codex/CodexAdapter.test.ts`（44/44 PASS）
   - `src/main/engine/kimi/KimiKapAdapter.test.ts`（37/37 PASS）
   - `src/main/engine/kimi/KimiAdapter.test.ts`（13/13 PASS）
@@ -119,3 +138,10 @@
 - **类型检查**：
   - `npm run typecheck`（Node + Web 双配置 + hooks-guard + check-reuse）：全量 0 错误通过；
   - `tsc -p mobile/tsconfig.json`：移动端全量 0 错误通过。
+- **2026-10-06 追加改动的验证（契约 349，绑定终态）**：
+  - `npm run typecheck` EXIT=0（含 `hooks-guard` / `check-reuse`（R6 合成 id 通过）/ `ui-guard` / `agents-md` / `notes-guard` 全绿）；
+  - 定向 6 文件 **196 例全绿**（`OmpAdapter` 125 / 移动 `CompactionCard` 16 / 桌面 `CompactionCard` 15 / `compaction` 17 / `displayText` 7 / `messageStore` 16）；
+  - **可失败性自检（契约 203）五处**：① 适配器失败分支改回硬编码 `completed` ⇒ 2 例红；② 桌面卡片守卫失效（`!parsed && false`）⇒ 2 例红；③ 移动端同款守卫失效 ⇒ 2 例红；④ 加载期收敛判据失效 ⇒ 1 例红；⑤ 幻影卡双重防线（`if (compactTurn)` 与「本回合开过卡」自证）**同时**移除 ⇒ 1 例红（单移任一守卫仍绿，证明两层互为冗余）。全部逐项还原并复跑全绿；
+  - `node scripts/scope-guard.mjs --scope .dev/scope-compact-fail.json`：本改动 10 个文件**零越界**。
+  - **待用户实测**：切引擎到 omp 后**立刻**点压缩（引擎侧空会话）→ 期望出**红色「上下文压缩失败」**卡并铺出 `Nothing to compact (session too small)`，不得再出「已压缩上下文」；打开事故会话历史卡应显示引擎原文；正常压缩（引擎回 `Tokens: r -> a`）仍出带指标卡。
+
