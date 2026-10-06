@@ -55,6 +55,8 @@ export interface MobileTranslations {
   worktreeMergeQuickCommit: string;
   worktreeMergeCommitted: string;
   worktreeMergeCommitNoop: string;
+  worktreeMergeActionFailedTitle: string;
+  worktreeMergeActionDismiss: string;
   worktreeMergeTitleFromChat: string;
   worktreeMergeClearTitle: string;
   worktreeMergeConflictHint: string;
@@ -65,6 +67,7 @@ export interface MobileTranslations {
   worktreeMergeBlockedSwitched: string;
   worktreeMergeBlockedMissing: string;
   worktreeMergeBaseDirty: string;
+  worktreeMergeAutoStash: string;
   worktreeMergeAlreadyMerged: string;
   worktreeMergeNothing: string;
   worktreeMergeNoCommits: string;
@@ -282,6 +285,10 @@ export interface MobileTranslations {
   subagentDetached: string;
   subagentDetachedTip: string;
   subagentDetachedNote: string;
+  subagentPhaseStarting: string;
+  subagentPhaseModel: string;
+  subagentPhaseTool: string;
+  subagentQuiet: string;
   subagentFallbackSettled: string;
   subagentStatsUnavailable: string;
   subagentTask: string;
@@ -296,17 +303,31 @@ export interface MobileTranslations {
   subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
   workflowTask: string;
-  workflowRunning: string;
   workflowDone: string;
   workflowFailed: string;
   workflowCanceled: string;
   workflowAgents: string;
   workflowPhases: string;
-  workflowTokens: string;
-  workflowToolUses: string;
   workflowNoAgents: string;
   workflowShowPrompt: string;
   workflowShowResult: string;
+  workflowViewProcess: string;
+  workflowProcessMissing: string;
+  workflowProcessUnavailable: string;
+  workflowProcessTooLarge: string;
+  workflowCached: string;
+  teamRoster: string;
+  teamSubagents: string;
+  teamPeers: string;
+  teamSectionSubagents: string;
+  teamSectionPeers: string;
+  teamEmpty: string;
+  teamLoading: string;
+  teamRosterDeferred: string;
+  teamAgeAgo: string;
+  workflowStatTokens: string;
+  workflowStatCalls: string;
+  workflowStatTime: string;
   toolCalls: string;
   copyAnswer: string;
   copyConclusion: string;
@@ -515,6 +536,9 @@ export interface MobileTranslations {
   subagentAppliedNow: string;
   /** kimi 统一子代理模型写不进用户自启的 web 实例（写不进、也不会谎报已生效）。 */
   subagentKimiExternalNotApplied: string;
+  /** 已改回「跟随引擎默认」，但引擎侧残留的 [secondary_model] 删不掉（引擎配置接口
+   *  是 merge 语义），子代理仍绑定旧模型 —— 显示≠实际的现场，必须如实说明。 */
+  subagentKimiResidualNotCleared: string;
   /** 排队 → 归零的轻反馈（引擎已按新配置重启）。 */
   settingEffectSubagents: string;
   subagentInheritUsesRole: string;
@@ -683,7 +707,7 @@ export interface MobileTranslations {
   workspaceMoreSessions: string;
   workspaceNoSessions: string;
   wsReleaseToSettings: string;
-  /** 在指定项目组/工作区中新建对话（组头右滑动作）。{name} 为组展示名。 */
+  /** 在指定项目组/工作区中新建对话（组头左滑动作）。{name} 为组展示名。 */
   newChatIn: string;
   /** 工作区多目录提示：{first} 首个主目录显示名，{n} 目录总数。 */
   newChatInWorkspaceHint: string;
@@ -878,6 +902,14 @@ export interface MobileTranslations {
   planImplement: string;
   planApprovedAndExecute: string;
   planImplementedState: string;
+  planAnnotatePlaceholder: string;
+  planReviewAnnotations: string;
+  planReviewBusy: string;
+  planReviewSent: string;
+  planReviewFailed: string;
+  planReviewTooLong: string;
+  planReviewPrompt: string;
+  planConfirm: string;
   // Usage
   usageTitle: string;
   totalTokens: string;
@@ -1138,6 +1170,7 @@ export interface MobileTranslations {
     raceResultPlanShortWarning: string;
     raceTuneTitle: string;
     raceTuneAdjust: string;
+    raceTuneInterruptedHint: string;
     raceTuneSave: string;
     raceTuneSaving: string;
     raceTuneSaved: string;
@@ -1243,12 +1276,33 @@ export interface MobileTranslations {
   ctxOverflowCompacting: string;
   ctxOverflowSwitch: string;
 
+  // 塔（Tower，kimi 多 Agent 编排）—— 手机端只读展示。
+  // 与桌面同名 key 的**占位符集合必须一致**（test/i18nParity.test.ts 强制）。
+  towerRailTitle: string;
+  towerRailMissions: string;
+  towerRailRunning: string;
+  towerRailIdle: string;
+  towerRailNoBoard: string;
+  towerInboxCount: string;
+  towerMoreMissions: string;
+  towerRailReport: string;
+  towerDismissToast: string;
+  "towerDegrade_not-initialized": string;
+  "towerDegrade_owned-by-other-session": string;
+  "towerDegrade_version-mismatch": string;
+  "towerDegrade_malformed": string;
+  "towerDegrade_unreadable": string;
+
   // 文件预览 —— 磁盘文件已被删除（orphan 态；键名与桌面 fpDeleted* 同名，
   // 占位符由 test/i18nParity.test.ts 自动比对）
   fpDeletedDirty: string;
   fpDeletedClean: string;
   fpDeletedSave: string;
   fpDeletedDiscard: string;
+  // 文件引用打开（相对路径经 fs.resolve 解析失败时的可读反馈；手机端专有，
+  // 桌面端同一场景由 fileLinkNotFound / fileLinkResolveFailed 承担）
+  fileOpenNotFound: string;
+  fileOpenUnavailable: string;
   // 电脑硬件性能高负载告警（占位符与桌面端一致）
   deviceOverloadTitle: string;
   deviceOverloadCpu: string;

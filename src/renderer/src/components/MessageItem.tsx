@@ -12,7 +12,7 @@ import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
-import { agentMessageDetail, isUserStoppedTurn, toolLabel } from '@shared/turnFold';
+import { agentMessageDetail, isUserStoppedTurn, parseAgentRoster, toolLabel, type RosterMember } from '@shared/turnFold';
 import { isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
@@ -29,10 +29,12 @@ import { CompactionCard } from './CompactionCard';
   Circle,
   CircleAlert,
   CircleCheck,
-  Atom,
-  Braces,
-  Code,
+   Atom,
+   Braces,
+   Infinity as InfinityIcon,
+   Code,
   FileCode2,
+  FileSearch,
   FileText,
   Palette,
   Play,
@@ -52,6 +54,7 @@ import { CompactionCard } from './CompactionCard';
   RotateCcw,
   Target,
   TerminalSquare,
+  Users,
   X,
 } from 'lucide-react';
 
@@ -60,6 +63,7 @@ import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebu
 import type { UndoPreview } from '@shared/ipc';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
+import { openExecTranscript } from '../store/execTranscriptStore';
 import { translate } from '../i18n';
 import { bgNoticeRender, bgNoticeSeparator } from '@shared/bgNotice';
 import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
@@ -84,7 +88,8 @@ import { MdRender } from './MdRender';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
-import { SubagentSection, SubagentStats, SubagentTranscript, SubagentTranscriptModal } from './SubagentTranscript';
+import { SubagentSection, SubagentStats, SubagentTranscript } from './SubagentTranscript';
+import { SubagentLivenessChip } from './SubagentLivenessChip';
 import { effortLabel, fmtCostNative, fmtDurationShort, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
@@ -1672,7 +1677,8 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
 /** 工具调用分派：编辑 → 矩形卡片；shell → 命令条；task 子代理 → 进度卡；
  *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
-  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
+  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} sessionId={sessionId} />;
+  if (isTeamRosterTool(msg)) return <TeamRosterCard msg={msg} />;
   if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
     return <CompactionCard title={msg.title} status={msg.status} />;
   }
@@ -1685,6 +1691,11 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
 /** 动态工作流（Claude Code Workflow）工具判定。 */
 function isWorkflowTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
   return msg.toolKind === 'workflow' || (msg.toolName ?? '').toLowerCase() === 'workflow';
+}
+
+/** Agent Team 花名册（claude 的 `ListAgents`）判定：结果为纯文本花名册，单独成卡。 */
+function isTeamRosterTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
+  return (msg.toolName ?? '').toLowerCase() === 'listagents';
 }
 
 /** 子代理（task）工具判定：原始工具名为 task，或 toolKind='task'（claude 的
@@ -1759,7 +1770,6 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
 function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const [zoom, setZoom] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const c = msg.content;
   const tail = c?.progress?.tail;
@@ -1801,9 +1811,10 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPrompt || c?.taskPromptMissing
     || c?.bgTracking === 'detached' || c?.bgFallbackSettled || statsMissing);
   const progressLine = c?.progress?.line;
+  const activity = c?.progress?.activity;
   // 底部流光（card-sweep）：仅在卡片分行（下方有在途执行行 progressLine，或已展开详情）时
   // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
-  const hasBottomContent = !!progressLine || (open && hasDetail);
+  const hasBottomContent = !!progressLine || !!activity || (open && hasDetail);
   const showSweep = active && hasBottomContent;
   return (
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
@@ -1925,12 +1936,14 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
               aria-label={t('subagentExpand')}
               onClick={(e) => {
                 e.stopPropagation();
-                setZoom(true);
+                // 大窗本体由消息流层的 ExecTranscriptModalHost 渲染（跨卡片折叠存活）——
+                // 本卡被折进 `Worked for` 后大窗照旧开着，修「完成后弹窗被自动关掉」。
+                openExecTranscript({ sessionId, msgId: msg.id, kind: 'task', label: msg.title || t('subagentTask') });
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.stopPropagation();
-                  setZoom(true);
+                  openExecTranscript({ sessionId, msgId: msg.id, kind: 'task', label: msg.title || t('subagentTask') });
                 }
               }}
               className="shrink-0 self-center rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
@@ -1940,13 +1953,14 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           </Tip>
         )}
       </button>
-      {active && progressLine && (
+      {active && (progressLine || activity) && (
         /* 进行态此行的上缘紧贴卡头的 `card-sweep`（1px 金线）——再挂 `border-t` 就是
            「扫描线 + 分隔线」同位双线（用户 2026-09-26 截图裁决：多余、去掉）。行本身
            靠 `bg-bg-panel` 底衬与卡头区分，不靠那条线。 */
-        <div className="truncate bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
+        <div className="flex items-center bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
           <span className="mr-2 text-accent/60"></span>
-          {progressLine}
+          <span className="min-w-0 flex-1 truncate">{progressLine}</span>
+          {activity && <span className="ml-3"><SubagentLivenessChip activity={activity} /></span>}
         </div>
       )}
       <Collapsible open={open && hasDetail}>
@@ -2039,30 +2053,17 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         )}
       </Collapsible>
       <ToolImages images={c?.images} />
-      {(transcript.length > 0 || !!c?.taskPrompt) && (
-        <SubagentTranscriptModal
-          open={zoom}
-          title={msg.title || t('subagentTask')}
-          entries={transcript}
-          closed={!active}
-          taskPrompt={c?.taskPrompt}
-          taskPromptTruncated={c?.taskPromptTruncated}
-          summary={summary}
-          receipt={c?.receipt}
-          sessionId={sessionId}
-          onClose={() => setZoom(false)}
-        />
-      )}
     </div>
   );
 }
 
 /** Claude Code Workflow / 动态工作流聚合卡：
  *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */
-function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(true);
-  const [agentOpen, setAgentOpen] = useState<Record<string, boolean>>({});
+   const [agentOpen, setAgentOpen] = useState<Record<string, boolean>>({});
+  const [phaseCollapsed, setPhaseCollapsed] = useState<Record<string, boolean>>({});
   const wf = msg.content?.workflow;
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const phases = wf?.phases ?? [];
@@ -2072,15 +2073,42 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
     0,
   );
   const usage = wf?.usage;
+  // 1s 走针（契约 273 同口径，与赛马 rail 的每秒走针一致）：**仅运行态挂定时器**、终态不跑，
+  // 卸载清理。Hook 无条件顶层执行（hooks-guard 硬性守卫），绝不放进条件分支。
+  // 走针把「帧驱动跳变」改为「每秒递增」——引擎只在 workflow_agent 帧到达时刷新时间戳，
+  // 帧间本会冻结（用户报障「时间怎么是跳变的」）。
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [active]);
+  // run 墙钟起点取 **msg.createdAt**（卡片创建时落库、messageFold 跨 tool.upsert 保留、
+  // 重挂载后仍在）—— 不用组件内 ref：ref 每次挂载重起表，切会话/冷启动打开在跑的历史
+  // 会话时会重新计时（评审逮出的缺陷）。createdAt 单调且与 run 起点同源。
+  const runBaseMs = msg.createdAt;
+  // 运行态本地走针读数缓存（引擎累计值与本机墙钟取大）。终态**沿用最后一次运行读数**而非
+  // 回落裸引擎值 —— 引擎累计值只在帧到达时刷新、可能落后墙钟，回落会让终态瞬间向后小跳
+  // （如 5.2s → 4.8s，评审逮出）。冷启动直接打开已完成的卡时该 ref 恒 0，自然回落引擎值。
+  const liveMsRef = useRef(0);
+  if (active) liveMsRef.current = Math.max(usage?.durationMs ?? 0, nowTick - runBaseMs);
+  // 子代理执行过程（读盘转录）：点 ⤢ **只置一个单槽目标**，大窗本体由消息流层的
+  // `ExecTranscriptModalHost` 渲染 —— 原先大窗挂在本卡内部，而本卡是回合折叠的子树：
+  // 子代理一终态，`foldFinishedTurns` 把整张卡折进 `Worked for`，卡片连同大窗一起被
+  // 卸载（用户报障「查看时还在执行，完成后自动把弹窗关了」）。目标提成 store 后，
+  // 折叠只影响卡片自己，大窗照旧开着、照旧轮询（契约 150 复用同一模态，不另造）。
+  const openExec = (agentId: string, label: string): void =>
+    openExecTranscript({ sessionId, msgId: msg.id, kind: 'workflow', agentId, label });
   // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅 **运行态且卡头下方确有
   // 分行内容**（展开态 或 用量行有值）时才挂 card-sweep；终态（完成/失败/取消）与单行紧凑态
   // 一律不挂 —— 否则终态卡挂着持续游走的金线，会被误读成「仍在运行」。
   const hasBottomContent =
-    open || (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0));
+    open ||
+    (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0));
   const showSweep = active && hasBottomContent;
-  const statusText = active
-    ? t('workflowRunning')
-    : msg.status === 'failed'
+  // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
+  const statusText =
+    msg.status === 'failed'
       ? t('workflowFailed')
       : msg.status === 'canceled'
         ? t('workflowCanceled')
@@ -2088,140 +2116,336 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
 
   return (
     <div
-      className={`overflow-hidden rounded-lg border transition ${
-        active ? 'border-accent/35' : 'border-line'
+      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
+        active
+          ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
+          : 'border-line bg-bg-panel/40'
       }`}
     >
       <button
+        type="button"
         onClick={() => setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''} hover:bg-bg-hover`}
+        aria-expanded={open}
+        className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left ${showSweep ? 'card-sweep' : ''} hover:bg-bg-hover/60 transition-colors`}
       >
-        <Braces
-          size={13}
-          className={`shrink-0 self-center ${active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}`}
-        />
-        <span className="min-w-0 flex-1 truncate text-ui text-ink">{msg.title || t('workflowTask')}</span>
-        <span className="shrink-0 text-[11px] text-ink-faint">
-          {agentsDone}/{agentsTotal} · {t('workflowAgents', { n: agentsTotal })} ·{' '}
-          {t('workflowPhases', { n: phases.length })}
+        {/* 左侧 24px 复合圆片 + 金色引力星轨与公转星芒（与 TaskCard 100% 同构，契约 29） */}
+        <span
+          className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
+            active
+              ? 'ring-1 ring-accent/35 bg-accent/10'
+              : msg.status === 'failed'
+                ? 'bg-err/10 text-err'
+                : 'bg-bg-hover text-ink-faint'
+          }`}
+          aria-hidden
+        >
+          <InfinityIcon
+            size={13}
+            strokeWidth={2.2}
+            className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}
+          />
+          {active && (
+            <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
+                {/* 金色引力星轨 */}
+                <circle
+                  cx="16"
+                  cy="16"
+                  r="14"
+                  stroke="var(--accent)"
+                  strokeWidth="0.75"
+                  strokeDasharray="1.5 2.5"
+                  opacity="0.35"
+                />
+                {/* 顺时针公转星芒群 */}
+                <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
+                  {/* 主星芒 (12点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '0s' }}
+                    d={orbitStarPath(16, 2, 2.6)}
+                    fill="var(--brand-star)"
+                  />
+                  {/* 次星芒 (4点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '-0.8s' }}
+                    d={orbitStarPath(28.12, 23, 2.0)}
+                    fill="var(--brand-star)"
+                  />
+                  {/* 伴星芒 (8点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '-0.4s' }}
+                    d={orbitStarPath(3.88, 23, 1.6)}
+                    fill="var(--brand-star)"
+                  />
+                </g>
+              </svg>
+            </div>
+          )}
         </span>
-        {active ? (
-          <span className="shrink-0 text-[11.5px] font-medium activity-text" data-text={statusText}>{statusText}</span>
-        ) : (
-          <span className="shrink-0 text-[11.5px] text-ink-faint">{statusText}</span>
-        )}
-        {open ? (
-          <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
-        ) : (
-          <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
-        )}
+
+        {/* 标题与统计胶囊 */}
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="truncate text-[13px] font-semibold text-ink leading-tight">
+            {msg.title || t('workflowTask')}
+          </span>
+          <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 text-[10.5px] font-mono text-ink-faint tabular-nums">
+            {agentsDone}/{agentsTotal} · {t('workflowAgents', { n: agentsTotal })} · {t('workflowPhases', { n: phases.length })}
+          </span>
+        </div>
+
+        {/* 状态与展开图标。运行态**不挂文字**：卡头 24px 圆片已有金色引力星轨 + 三颗公转
+            星芒（契约 29），卡框金描边与底缘扫描线（契约 300）同为其「在跑」信号 ——
+            再叠「运行中」是同义三重表达（用户 2026-10-05 裁定，双端同构）。
+            终态无星轨，文字是唯一状态出口，必须保留。 */}
+        <div className="flex shrink-0 items-center gap-2">
+          {!active && (
+            <span className={`shrink-0 text-[11.5px] ${msg.status === 'failed' ? 'text-err font-medium' : 'text-ink-faint'}`}>{statusText}</span>
+          )}
+          {open ? (
+            <ChevronDown size={13} className="shrink-0 text-ink-faint" />
+          ) : (
+            <ChevronRight size={13} className="shrink-0 text-ink-faint" />
+          )}
+        </div>
       </button>
 
-      {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
-        <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11px] text-ink-faint">
-          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtTokens(usage.totalTokens) })}</span>}
-          {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
-          {usage.durationMs > 0 && <span>{fmtDuration(usage.durationMs)}</span>}
+      {/* 聚合用量行：结构化指标分段呈现 */}
+      {usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0) && (
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line/60 bg-bg-canvas/30 px-3.5 py-1.5 font-mono text-[11px] text-ink-faint">
+          {usage.totalTokens > 0 && (
+            <span className="flex items-center gap-1.5">
+              <span className="text-[10px] font-sans uppercase tracking-wider text-ink-faint/70">{t('workflowStatTokens')}</span>
+              <span className="text-ink-soft tabular-nums font-medium">{fmtTokens(usage.totalTokens)}</span>
+            </span>
+          )}
+          {usage.toolUses > 0 && (
+            <span className="flex items-center gap-1.5">
+              <span className="text-[10px] font-sans uppercase tracking-wider text-ink-faint/70">{t('workflowStatCalls')}</span>
+              <span className="text-ink-soft tabular-nums font-medium">{fmtInt(usage.toolUses)}</span>
+            </span>
+          )}
+          {(usage.durationMs > 0 || liveMsRef.current > 0) && (
+            <span className="flex items-center gap-1.5">
+              <span className="text-[10px] font-sans uppercase tracking-wider text-ink-faint/70">{t('workflowStatTime')}</span>
+              <span className="text-ink-soft tabular-nums font-medium">
+                {fmtDuration(
+                  active ? liveMsRef.current : Math.max(usage.durationMs, liveMsRef.current),
+                )}
+              </span>
+            </span>
+          )}
         </div>
       )}
 
       <Collapsible open={open}>
-        <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+        {/* 内容区滚动条走 `.scroll-quiet`（默认全透明、交互才淡显），与同卡预览块/摘要块口径一致。 */}
+        <div className="max-h-[440px] overflow-auto border-t border-line/60 bg-bg-panel/40 px-3.5 py-2.5 space-y-3 scroll-quiet">
           {phases.length === 0 && (
-            <div className="py-1 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
+            <div className="py-2 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
           )}
-          {phases.map((phase) => (
-            <div key={phase.title} className="mb-2 last:mb-0">
-              <div className="flex items-center gap-2 py-1 text-[11.5px] font-medium text-ink-soft">
-                <ChevronRight size={11} className="text-ink-faint" />
-                <span className="min-w-0 flex-1 truncate">{phase.title}</span>
-                <span className="shrink-0 text-[10.5px] text-ink-faint">
-                  {phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length}/
-                  {phase.agents.length}
-                </span>
-              </div>
-              {phase.agents.map((agent) => (
-                <div key={agent.id} className="ml-3 border-l border-line pl-3">
-                  <button
-                    onClick={() => setAgentOpen((s) => ({ ...s, [agent.id]: !s[agent.id] }))}
-                    className="flex w-full items-center gap-2 py-1 text-left text-[11.5px] hover:bg-bg-hover"
-                  >
-                    <span className="shrink-0 self-center">
-                      {agent.state === 'running' ? (
-                        <BrandSpinner size={11} className="text-accent" />
-                      ) : agent.state === 'done' ? (
-                        <CircleCheck size={11} className="text-ink-faint" />
-                      ) : agent.state === 'failed' ? (
-                        <CircleAlert size={11} className="text-err" />
-                      ) : (
-                        <Circle size={9} className="text-ink-faint" />
-                      )}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-ink">{agent.label}</span>
-                    {agent.agentType && (
-                      <span className="shrink-0 rounded-sm bg-bg-active px-1 py-px text-[10px] text-ink-faint">{agent.agentType}</span>
-                    )}
-                    {(agent.isolation === 'worktree' || agent.isolation === 'remote') && (
-                      <span className="shrink-0 text-[10px] text-ink-faint">{agent.isolation}</span>
-                    )}
-                    {agent.cached && (
-                      <span className="shrink-0 text-[10px] text-ink-faint">{t('workflowCached')}</span>
-                    )}
-                    {agent.model && (
-                      <span className="shrink-0 max-w-[140px] truncate text-[10px] text-ink-faint">{agent.model}</span>
-                    )}
-                    {agent.lastToolSummary && (
-                      <span className="hidden min-w-0 max-w-[220px] truncate font-mono text-[10.5px] text-ink-faint md:inline">
-                        {agent.lastToolSummary}
-                      </span>
-                    )}
-                    {agent.tokens != null && (
-                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
-                        {t('workflowTokens', { n: fmtTokens(agent.tokens) })}
-                      </span>
-                    )}
-                    {agent.durationMs != null && (
-                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
-                        {fmtAgentDuration(agent.durationMs)}
-                      </span>
-                    )}
-                    {agent.state === 'running' && agent.startedAt != null && agent.lastProgressAt != null && (
-                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
-                        {fmtAgentDuration(Math.max(0, agent.lastProgressAt - agent.startedAt))}
-                      </span>
-                    )}
-                    {agent.error && (
-                      <span className="shrink-0 max-w-[160px] truncate text-[10px] text-err">{agent.error}</span>
-                    )}
-                    {(agent.promptPreview || agent.resultPreview) && (
-                      <ChevronRight
-                        size={10}
-                        className={`shrink-0 self-center text-ink-faint transition-transform ${agentOpen[agent.id] ? 'rotate-90' : ''}`}
-                      />
-                    )}
-                  </button>
-                  {agentOpen[agent.id] && (agent.promptPreview || agent.resultPreview) && (
-                    <div className="ml-4 mb-1 space-y-1">
-                      {agent.promptPreview && (
-                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10.5px] leading-4 text-ink-faint">
-                          {t('workflowShowPrompt')}: {agent.promptPreview}
-                        </pre>
-                      )}
-                      {agent.resultPreview && (
-                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10.5px] leading-4 text-ink-faint">
-                          {t('workflowShowResult')}: {agent.resultPreview}
-                        </pre>
+          {phases.map((phase) => {
+            const isPhaseOpen = !phaseCollapsed[phase.title];
+            return (
+              <div key={phase.title} className="space-y-1.5">
+                {/* 阶段标题行（点击展开/折叠名下全部子代理） */}
+                <button
+                  type="button"
+                  onClick={() => setPhaseCollapsed((s) => ({ ...s, [phase.title]: !s[phase.title] }))}
+                  aria-expanded={isPhaseOpen}
+                  className="flex w-full items-center gap-2 py-1 text-left text-[12px] font-semibold text-ink-soft hover:text-ink transition-colors group/phase"
+                >
+                  <RowIconSlot className="text-ink-faint group-hover/phase:text-ink">
+                    <ChevronRight
+                      size={11}
+                      className={`transition-transform duration-150 ${isPhaseOpen ? 'rotate-90' : ''}`}
+                    />
+                  </RowIconSlot>
+                  <span className="min-w-0 flex-1 truncate">{phase.title}</span>
+                  <span className="shrink-0 text-[10.5px] font-mono text-ink-faint tabular-nums rounded-md bg-bg-active/60 px-1.5 py-0.5">
+                    {phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length}/
+                    {phase.agents.length}
+                  </span>
+                </button>
+
+                {/* 子代理列表：嵌套导轨与刚性列对齐 */}
+                <Collapsible open={isPhaseOpen}>
+                  <div className="ml-[6px] border-l-2 border-line/60 pl-3.5 space-y-1">
+                {phase.agents.map((agent) => {
+                  const durText =
+                    agent.state === 'running' && agent.startedAt != null && agent.lastProgressAt != null
+                      ? fmtDurationShort(
+                          Math.max(
+                            0,
+                            (active ? nowTick : agent.lastProgressAt) - agent.startedAt,
+                          ),
+                        )
+                      : agent.durationMs != null
+                        ? fmtDurationShort(agent.durationMs)
+                        : '';
+
+                  const expandable = !!(agent.promptPreview || agent.resultPreview);
+
+                  return (
+                    <div key={agent.id} className="group">
+                      <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!expandable) return;
+                          setAgentOpen((s) => ({ ...s, [agent.id]: !s[agent.id] }));
+                        }}
+                        aria-expanded={expandable ? !!agentOpen[agent.id] : undefined}
+                        className={`flex min-w-0 flex-1 items-center gap-2.5 py-1.5 px-2 rounded-lg text-left text-[11.5px] transition-colors ${expandable ? 'hover:bg-bg-hover/70' : 'cursor-default'}`}
+                      >
+                        {/* 状态图标（14px 定宽插槽） */}
+                        <RowIconSlot className="text-ink-faint">
+                          {agent.state === 'running' ? (
+                            <BrandSpinner size={11} className="text-accent" />
+                          ) : agent.state === 'done' ? (
+                            <CircleCheck size={11} className="text-ink-faint" />
+                          ) : agent.state === 'failed' ? (
+                            <CircleAlert size={11} className="text-err" />
+                          ) : (
+                            <Circle size={9} className="text-ink-faint" />
+                          )}
+                        </RowIconSlot>
+
+                        {/* 任务名称与类型徽章（弹性独占空间） */}
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <span className="min-w-0 truncate text-ink font-medium">{agent.label}</span>
+                          {/* 运行中「当前工具」实时信号（旧行同款 md:inline 口径）：
+                              这是判断某个子代理此刻在干什么的唯一行内线索，不得省略。 */}
+                          {agent.state === 'running' && agent.lastToolSummary && (
+                            <span className="hidden min-w-0 max-w-[180px] truncate font-mono text-[9.5px] text-ink-faint/80 md:inline">
+                              {agent.lastToolSummary}
+                            </span>
+                          )}
+                          {agent.agentType && (
+                            <span className="shrink-0 rounded bg-bg-active/80 px-1 py-px text-[9.5px] text-ink-faint font-mono">{agent.agentType}</span>
+                          )}
+                          {(agent.isolation === 'worktree' || agent.isolation === 'remote') && (
+                            <span className="shrink-0 text-[9.5px] text-ink-faint font-mono">{agent.isolation}</span>
+                          )}
+                          {agent.cached && (
+                            <span className="shrink-0 text-[9.5px] text-accent font-sans">{t('workflowCached')}</span>
+                          )}
+                          {agent.error && (
+                            <span className="shrink-0 max-w-[140px] truncate text-[10px] text-err font-medium">{agent.error}</span>
+                          )}
+                        </div>
+
+                        {/* 模型列（定宽 130px，左对齐，空位保底破折号防列坍塌） */}
+                        <div className="w-[130px] shrink-0 font-mono text-[10px] text-ink-faint truncate text-left">
+                          {agent.model || <span className="opacity-20">—</span>}
+                        </div>
+
+                        {/* Tokens 列（定宽 64px，等宽数字右对齐） */}
+                        <div className="w-[64px] shrink-0 font-mono text-[10.5px] text-right text-ink-faint tabular-nums">
+                          {agent.tokens != null && agent.tokens > 0 ? (
+                            fmtTokens(agent.tokens)
+                          ) : (
+                            <span className="opacity-20">—</span>
+                          )}
+                        </div>
+
+                        {/* 耗时列（定宽 58px，等宽数字右对齐） */}
+                        <div className="w-[58px] shrink-0 font-mono text-[10.5px] text-right text-ink-faint tabular-nums">
+                          {durText || <span className="opacity-20">—</span>}
+                        </div>
+
+                        {/* 展开箭头放在行按钮**内部**：整行（含箭头）都是展开热区，
+                            消除「箭头是死区」的跨端分裂（评审）。无可展开内容时留等宽占位。 */}
+                        {expandable ? (
+                          <ChevronRight
+                            size={11}
+                            className={`shrink-0 text-ink-faint transition-transform duration-150 ${agentOpen[agent.id] ? 'rotate-90' : ''}`}
+                          />
+                        ) : (
+                          <span className="w-[11px] shrink-0" />
+                        )}
+                      </button>
+
+                      {/* 快捷「查看执行过程」：与行按钮平级（杜绝嵌套交互元素）；不可见时必须
+                          同时关掉命中（pointer-events-none）—— `opacity-0` 不等于不可点，
+                          否则行右缘的透明热区会被误点开大窗（评审）。 */}
+                      <Tip content={t('workflowViewProcess')} side="top">
+                        <button
+                          type="button"
+                          aria-label={t('workflowViewProcess')}
+                          onClick={() => openExec(agent.id, agent.label)}
+                          className="pointer-events-none flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-accent focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+                        >
+                          <FileSearch size={11} />
+                        </button>
+                      </Tip>
+                      </div>
+
+                      {/* 结构化展开卡片（契约 43 同心圆角 rounded-xl 搭配内层 rounded-lg，告别生硬大黑字 pre） */}
+                      {agentOpen[agent.id] && (agent.promptPreview || agent.resultPreview) && (
+                        <div className="ml-5 my-2 space-y-2 rounded-2xl border border-line/50 bg-bg-canvas/50 p-2">
+                          {agent.promptPreview && (
+                            <div>
+                              <div className="mb-1 flex items-center gap-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                                <span className="h-1.5 w-1.5 rounded-full bg-accent/70" />
+                                {t('workflowShowPrompt')}
+                              </div>
+                              <div className="rounded-lg border border-line/30 bg-bg-panel/80 p-2.5 text-[11.5px] font-sans leading-relaxed text-ink-soft whitespace-pre-wrap max-h-40 overflow-y-auto scroll-quiet">
+                                {agent.promptPreview}
+                              </div>
+                            </div>
+                          )}
+                          {agent.resultPreview && (
+                            <div>
+                              <div className="mb-1 flex items-center gap-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                                <span className="h-1.5 w-1.5 rounded-full bg-ok/70" />
+                                {t('workflowShowResult')}
+                              </div>
+                              <div className="rounded-lg border border-line/30 bg-bg-panel/80 p-2.5 text-[11.5px] font-sans leading-relaxed text-ink-soft whitespace-pre-wrap max-h-40 overflow-y-auto scroll-quiet">
+                                {agent.resultPreview}
+                              </div>
+                            </div>
+                          )}
+                          <div className="flex items-center justify-between pt-1">
+                            <span className="font-mono text-[9.5px] text-ink-faint/60 truncate max-w-[140px]">
+                              {agent.id}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openExec(agent.id, agent.label);
+                              }}
+                              className="flex items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98]"
+                            >
+                              <FileSearch size={12} className="text-accent" />
+                              {t('workflowViewProcess')}
+                              <span className="text-[10px] opacity-60">⤢</span>
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          ))}
+                  );
+                })}
+                  </div>
+                </Collapsible>
+              </div>
+            );
+          })}
+
+          {/* 底部工作流全局结论/摘要卡片 */}
           {wf?.summary && (
-            <pre className="mt-1 whitespace-pre-wrap border-t border-line pt-2 font-mono text-[11.5px] leading-5 text-ink-soft">
-              {wf.summary}
-            </pre>
+            <div className="mt-2 rounded-2xl border border-line/50 bg-bg-canvas/40 p-2">
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                {t('subagentResult')}
+              </div>
+              <div className="max-h-60 overflow-y-auto scroll-quiet whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-ink-soft">
+                {wf.summary}
+              </div>
+            </div>
           )}
         </div>
       </Collapsible>
@@ -2229,10 +2453,135 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
   );
 }
 
-function fmtAgentDuration(ms: number | undefined): string {
-  if (ms == null) return '';
-  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
+
+/** 花名册成员状态词 → 状态圆点配色（未知词一律中性；不译词面，词面原文展示）。 */
+function rosterStateColor(state: string | undefined): string {
+  const s = (state ?? '').toLowerCase();
+  if (s === 'running' || s === 'active') return 'text-accent';
+  if (s === 'busy' || s === 'waiting') return 'text-warn';
+  return 'text-ink-faint';
 }
+
+/** 花名册成员行（子代理 / 对等会话共用）：刚性列对齐，空列以 `—` 占位不塌缩。 */
+function RosterRow({ m }: { m: RosterMember }): JSX.Element {
+  const t = useT();
+  return (
+    <div className="flex items-center gap-2.5 py-1">
+      <RowIconSlot className={rosterStateColor(m.state)}>
+        <Circle size={9} />
+      </RowIconSlot>
+      {/* 主名：subagent → 角色名；peer → 会话名。truncate 但**绝不配 leading-none**（U4 守卫）。 */}
+      <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px] text-ink">{m.name}</span>
+      {/* ref 列：subagent → 引擎 id；peer → 6 位短引用。窄屏（<360px）隐藏。 */}
+      <span className="hidden w-[150px] shrink-0 truncate font-mono text-[10px] text-ink-faint min-[360px]:block">
+        {m.ref || <span className="opacity-20">—</span>}
+      </span>
+      {/* 状态列：peer 的模式词与状态并置（`busy · interactive`）。 */}
+      <span className="w-[96px] shrink-0 truncate text-[10.5px] text-ink-faint">
+        {m.mode && m.state ? `${m.state} · ${m.mode}` : m.state || <span className="opacity-20">—</span>}
+      </span>
+      {/* 年龄列：原文年龄串 + 「前」；缺失以 `—` 占位。 */}
+      <span className="w-[58px] shrink-0 text-right font-mono text-[10.5px] tabular-nums text-ink-faint">
+        {m.age ? t('teamAgeAgo', { n: m.age }) : <span className="opacity-20">—</span>}
+      </span>
+    </div>
+  );
+}
+
+/** Agent Team 花名册卡（claude 的 `ListAgents`）：把引擎的**纯文本花名册**解析成
+ *  结构化只读视图（子代理 / 对等会话两段），复用 WorkflowCard 的设计语言。
+ *
+ *  与 WorkflowCard 的刻意差异：**不挂星轨** —— 星轨（`engine-orbit-ring`）是
+ *  「有代理正在跑」的运行态语义（契约 29/300），花名册是快照、非在途。 */
+function TeamRosterCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(true);
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const roster = parseAgentRoster(msg.content?.text);
+  const subN = roster?.subagents.length ?? 0;
+  const peerN = roster?.peers.length ?? 0;
+  return (
+    <div
+      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
+        active ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]' : 'border-line bg-bg-panel/40'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left hover:bg-bg-hover/60 transition-colors"
+      >
+        {/* 静态圆片（非运行态：花名册是快照，不挂星轨） */}
+        <span className="relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full bg-bg-hover text-ink-faint">
+          <Users size={12} />
+        </span>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="truncate text-[13px] font-semibold leading-tight text-ink">
+            {roster?.sessionName ? `${t('teamRoster')} · ${roster.sessionName}` : t('teamRoster')}
+          </span>
+          <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">
+            {t('teamSubagents', { n: subN })} · {t('teamPeers', { n: peerN })}
+          </span>
+        </div>
+        {open ? (
+          <ChevronDown size={13} className="shrink-0 text-ink-faint" />
+        ) : (
+          <ChevronRight size={13} className="shrink-0 text-ink-faint" />
+        )}
+      </button>
+      <Collapsible open={open}>
+        <div className="max-h-[440px] space-y-3 overflow-auto border-t border-line/60 bg-bg-panel/40 px-3.5 py-2.5 scroll-quiet">
+          {!roster && <div className="py-2 text-[11.5px] text-ink-faint">{active ? t('teamLoading') : t('teamEmpty')}</div>}
+          {roster && (
+            <>
+              {subN > 0 && (
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-soft">
+                    <span className="min-w-0 flex-1 truncate">{t('teamSectionSubagents')}</span>
+                    <span className="shrink-0 rounded-md bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">{subN}</span>
+                  </div>
+                  {roster.subagents.map((m, i) => (
+                    <RosterRow key={`s${i}`} m={m} />
+                  ))}
+                </div>
+              )}
+              {peerN > 0 && (
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-soft">
+                    <span className="min-w-0 flex-1 truncate">{t('teamSectionPeers')}</span>
+                    <span className="shrink-0 rounded-md bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">{peerN}</span>
+                  </div>
+                  {roster.peers.map((m, i) => (
+                    <RosterRow key={`p${i}`} m={m} />
+                  ))}
+                </div>
+              )}
+              {roster.extras.map((ex, i) => (
+                <div key={`e${i}`} className="space-y-0.5">
+                  <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-soft">
+                    <span className="min-w-0 flex-1 truncate">{ex.title}</span>
+                    <span className="shrink-0 rounded-md bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">{ex.lines.length}</span>
+                  </div>
+                  {ex.lines.map((l, j) => (
+                    <div key={`e${i}-${j}`} className="pl-[22px] font-mono text-[10.5px] text-ink-faint">{l}</div>
+                  ))}
+                </div>
+              ))}
+              {roster.rawLines.length > 0 && (
+                <div className="space-y-0.5 pl-[22px] font-mono text-[10.5px] text-ink-faint/80">
+                  {roster.rawLines.map((l, i) => (
+                    <div key={`r${i}`} className="whitespace-pre-wrap break-words">{l}</div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
 
 /** 工具输出图片（generate_image / inspect_image）：卡内缩略图，
  *  点击灯箱预览（与输入框图片附件同一 Lightbox）。 */
