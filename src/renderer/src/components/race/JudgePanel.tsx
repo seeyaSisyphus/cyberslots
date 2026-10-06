@@ -178,6 +178,10 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
       />
       <div className="flex items-center justify-between">
         <div className="flex gap-2">
+          {/* 打断态让位给 RaceView 顶部的打断横幅 ⚙（否则同一弹窗双入口；
+              手机端 RaceDecisionCard 打断即 null，双端须同构）。judging 等人工态
+              interrupted=false，不影响健康态本入口。 */}
+          {!race.interrupted && (
           <Tip content={t('raceTuneAllTitle')}>
           <button
             onClick={openTune}
@@ -186,6 +190,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
             {t('raceTuneRacers')}
           </button>
           </Tip>
+          )}
           <Tip content={t('raceRestartPlanningTitle')}>
           <button
             onClick={() => void restartPlanning()}
@@ -370,6 +375,8 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
             className="min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
           />
           <div className="mt-2 flex items-center gap-2">
+            {/* 打断态让位给 RaceView 顶部打断横幅 ⚙（同 AdoptStep，避免双入口）。 */}
+            {!race.interrupted && (
             <Tip content={t('raceTuneJudgeTitle')}>
             <button
               onClick={openTune}
@@ -378,6 +385,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
               {t('raceTuneRoles')}
             </button>
             </Tip>
+            )}
             <Tip content={t('raceRerunJudgeTitle')}>
             <button
               onClick={() => {

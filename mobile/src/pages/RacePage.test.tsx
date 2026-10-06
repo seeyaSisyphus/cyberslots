@@ -613,3 +613,153 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(chip).toBeFalsy();
   });
 });
+
+/**
+ * 打断态「调整角色」入口回归 —— 2026-10-05 用户报障。
+ *
+ * 报障现场：赛马被应用重启打断（`interrupted=true` 且 `error` 为空，见
+ * `RaceManager.loadPersisted`），停在审计阶段。手机端「调整角色」此前只挂在
+ * **错误横幅**上（门 = `race.error`），重启后 error 为空 → 够不着入口，只能沿用
+ * 同一审计员重跑。新增页面级打断横幅入口，门 = `有可调角色 && interrupted && !error`
+ * （单一真源 tuneableRolesForStage），与桌面 RaceView 打断横幅严格同门。
+ */
+describe('RacePage · 打断态调整角色入口', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ raceArtifacts: {} });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  function setRace(race: RemoteRaceGroup): void {
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+  }
+
+  const tuneButtons = (): HTMLButtonElement[] =>
+    Array.from(container.querySelectorAll('button')).filter((b) =>
+      (b.textContent ?? '').includes('调整角色'),
+    ) as HTMLButtonElement[];
+
+  it('审计阶段被打断（无 error）→ 出现调整角色入口，点击打开调校抽屉', async () => {
+    setRace(
+      makeRace({
+        stage: 'auditing',
+        interrupted: true,
+        roles: {
+          racerA: { engine: 'codex', modelId: 'm' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          auditor: { engine: 'kimi', modelId: 'k3-256k' },
+        },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const btn = tuneButtons()[0];
+    expect(btn).toBeTruthy();
+
+    await act(async () => {
+      btn!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // 抽屉 portal 到 body，头部「⚙ 调整角色」是唯一标记（页面按钮无 ⚙ 前缀）
+    expect(document.body.textContent).toContain('⚙ 调整角色');
+  });
+
+  it('健康运行中（未 interrupted）→ 不出现调整角色入口（不误杀在飞回合）', async () => {    setRace(
+      makeRace({
+        stage: 'auditing',
+        interrupted: false,
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    expect(tuneButtons()).toHaveLength(0);
+  });
+
+  it('审计停摆（interrupted + error）→ 全页恰一个（由错误横幅同一入口覆盖）', async () => {
+    setRace(
+      makeRace({
+        stage: 'auditing',
+        interrupted: true,
+        error: '审计员未输出裁决行，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 错误横幅带「调整角色」；打断横幅必须让位，否则同一 CTA 出现两次
+    expect(tuneButtons()).toHaveLength(1);
+  });
+
+  it('审计停摆 ✕ 关掉错误横幅后 → 打断横幅接管，入口不灭（恰一个）', async () => {
+    // 手机端 errorDismissed 是组件态：关掉错误横幅后，若打断横幅仍吃持久化
+    // race.error 而隐藏，则全页换角色入口归零 —— 正是本 bug 的同一困境换条路径。
+    setRace(
+      makeRace({
+        stage: 'auditing',
+        interrupted: true,
+        error: '审计员未输出裁决行，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    expect(tuneButtons()).toHaveLength(1);
+
+    // ✕ 关掉错误横幅
+    const dismiss = container.querySelector('button[aria-label="关闭"]') as HTMLButtonElement | null;
+    expect(dismiss).toBeTruthy();
+    await act(async () => {
+      dismiss!.click();
+    });
+
+    // 打断横幅接管 → 仍恰一个入口（错误横幅已隐藏，不再重复）
+    expect(tuneButtons()).toHaveLength(1);
+  });
+
+  it('执行阶段被打断 → 也出现调整角色入口（单一真源覆盖全部环节，不再只修审计）', async () => {
+    setRace(
+      makeRace({
+        stage: 'building',
+        interrupted: true,
+        roles: { builder: { engine: 'codex', modelId: 'm' } },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    expect(tuneButtons().length).toBeGreaterThan(0);
+  });
+});
