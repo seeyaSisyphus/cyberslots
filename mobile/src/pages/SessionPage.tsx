@@ -15,6 +15,7 @@ import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
+import { isPlanReviewSurface } from '@shared/planAnnotation';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -5112,6 +5113,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       canUndo,
       onBusyUndoClick,
       onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
+      // 批注重审同款门控：归档只读视图不放行（无 composer、发送必败）。
+      canReviewPlan: !effectiveArchivedView,
       onOpenFileRef: canOpenFileRef,
       onOpenSelection: openSelectionView,
       busy,
@@ -6833,14 +6836,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       <Sheet
         open={showApproval && !!currentApproval}
         onClose={() => setShowApproval(false)}
-        dock={Boolean(currentApproval?.planReview || currentApproval?.planDocument)}
-        cardClassName={currentApproval?.planReview || currentApproval?.planDocument ? 'h-[85vh] max-h-[88vh] flex flex-col p-0' : ''}
+        dock={Boolean(currentApproval && isPlanReviewSurface(currentApproval))}
+        cardClassName={currentApproval && isPlanReviewSurface(currentApproval) ? 'h-[85vh] max-h-[88vh] flex flex-col p-0' : ''}
       >
         {currentApproval && (
           <ApprovalCard
             key={currentApproval.requestId}
             card={currentApproval}
-            dock={Boolean(currentApproval.planReview || currentApproval.planDocument)}
+            dock={isPlanReviewSurface(currentApproval)}
             onOpenFile={canOpenFileRef}
             // ▼ 收起：只关弹层、**不答复引擎**（引擎保持等待，可从流内 Waiting 行重开）。
             onSnooze={() => setShowApproval(false)}

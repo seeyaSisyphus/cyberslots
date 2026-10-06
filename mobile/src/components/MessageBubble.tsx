@@ -1,5 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Info, Lightbulb, Play, Copy, Check, Target, Terminal } from 'lucide-react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Info, Lightbulb, Play, Copy, Check, Target, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
@@ -21,6 +21,11 @@ import { CompactionCard } from './CompactionCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
+import { buildAnnotationList, clampedQuote, retryWhileBusy } from '@shared/planAnnotation';
+import { usePlanAnnotation } from './usePlanAnnotation';
+import { RpcError } from '../rpc/client';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { useSessionId } from './sessionScope';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -46,6 +51,9 @@ export function MessageBubble({
   onImplementPlan,
   onOpenFileRef,
   onOpenSelection,
+  /** 是否允许批注重审（仅主会话 true；赛马泳道/子代理转录 false
+   *  —— 那些面 session.send 会被 4004 拒，批注只会进不可达草稿）。 */
+  canReviewPlan = false,
   busy = false,
   foldLongBody = false,
 }: {
@@ -56,6 +64,7 @@ export function MessageBubble({
   canUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
+  canReviewPlan?: boolean;
   /** 文件引用点击打开预览（用户气泡魔法贴 + AI 正文行内 FileChip 共用通道）。 */
   onOpenFileRef?: (path: string) => void;
   /** 选区/批注魔法贴点击打开快照查看。 */
@@ -91,7 +100,7 @@ export function MessageBubble({
       if (msg.planDoc) {
         return (
           <>
-            <PlanDocCard msg={msg} onImage={setZoom} onImplement={onImplementPlan} busy={busy} />
+            <PlanDocCard msg={msg} onImage={setZoom} onImplement={onImplementPlan} canReview={canReviewPlan} busy={busy} />
             <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
           </>
         );
@@ -281,20 +290,66 @@ function PlanDocCard({
   msg,
   onImage,
   onImplement,
+  canReview = false,
   busy = false,
 }: {
   msg: Extract<RemoteMessage, { kind: 'text' }>;
   onImage: (src: string) => void;
   onImplement?: (msgId: string) => void;
+  /** 是否允许批注重审；false（泳道/子代理转录）则整块批注 UI 不渲染。 */
+  canReview?: boolean;
   busy?: boolean;
 }): JSX.Element {
   const t = useT();
   // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
   const { isCopied, copy: copyText } = useCopyFeedback();
+  const sessionId = useSessionId();
+  const showToast = useRemoteStore((s) => s.showToast);
+  // 批注能力门控：仅当宿主显式注入 onReview（主会话）才启用 —— 泳道/子代理转录里
+  // session.send 会被 4004 拒，批注只能进不可达草稿，故整块不渲染。
+  const canAnnotate = canReview && !msg.streaming;
+  // 批注缓存键含消息 id：同会话两张同文卡天然隔离（文本作键会串）。
+  const ann = usePlanAnnotation(canAnnotate ? `${sessionId}\0${msg.id}` : '\0disabled', msg.text);
+  const {
+    annotations, setAnnotations, popup, setPopup, inputValue, setInputValue,
+    footInput, setFootInput, highlights, scrollBodyRef, popupInputRef,
+    handleBodySelect, saveAnnotation, removeAnnotation, openEditPopup,
+  } = ann;
+  const [sending, setSending] = useState(false);
 
   const copy = (): void => {
     void copyText(msg.text);
   };
+
+  /** 「根据批注重审方案」：计划正文卡无挂起审批卡可否决 —— 退化为发一条批注消息
+   *  （与桌面 PlanDocPanel 对 codex 的既有语义一致：没有可结束的卡，就直发）。
+   *  忙拒（4009）退避重投；失败把批注还回输入框并如实告知，绝不静默丢弃。 */
+  const reviewWithAnnotations = useCallback(async (): Promise<void> => {
+    if (sending) return;
+    const pendingText = footInput.trim();
+    const all = pendingText
+      ? [...annotations, { id: '__draft__', selectedText: '', comment: pendingText }]
+      : annotations;
+    if (all.length === 0) return;
+    const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(all) });
+    setSending(true);
+    try {
+      await retryWhileBusy(
+        () => client.call('session.send', { sessionId, text: prompt, nonce: crypto.randomUUID() }, 60_000),
+        (err) => err instanceof RpcError && err.code === 4009,
+      );
+      setAnnotations([]);
+      setFootInput('');
+      showToast(t('planReviewSent'));
+    } catch (err) {
+      const restored = pendingText || buildAnnotationList(all);
+      useRemoteStore.getState().setDraft(sessionId, restored);
+      setFootInput(restored);
+      showToast(err instanceof RpcError && err.code === 4009 ? t('planReviewBusy') : t('planReviewFailed'));
+    } finally {
+      setSending(false);
+    }
+  }, [sending, footInput, annotations, t, sessionId, setAnnotations, setFootInput, showToast]);
 
   return (
     <div className="overflow-hidden rounded-[22px] border border-line/70 bg-bg-panel shadow-sm">
@@ -322,15 +377,117 @@ function PlanDocCard({
         )}
       </div>
 
-      {/* 正文 Markdown */}
-      <div className="p-3.5">
-          <Md text={msg.text} onImage={onImage} streaming={msg.streaming} />
+      {/* 正文 Markdown（可批注：选中文字 → 高亮 + 序号徽章 + 弹窗） */}
+      <div
+        ref={canAnnotate ? scrollBodyRef : undefined}
+        className="relative p-3.5"
+        onMouseUp={canAnnotate ? handleBodySelect : undefined}
+        onTouchEnd={canAnnotate ? handleBodySelect : undefined}
+      >
+        {canAnnotate && highlights.flatMap((h) =>
+          h.rects.map((r, i) => (
+            <div
+              key={`${h.id}-${i}`}
+              className="pointer-events-none absolute z-[2] rounded-sm"
+              style={{
+                top: r.top,
+                left: r.left,
+                width: r.width,
+                height: r.height,
+                background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                boxShadow: 'inset 0 -2px 0 color-mix(in srgb, var(--accent) 25%, transparent)',
+              }}
+            />
+          )),
+        )}
+        {canAnnotate && highlights.map((h, idx) => (
+          <button
+            key={`ann-${h.id}`}
+            type="button"
+            className="absolute z-10 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-[10px] font-bold leading-none text-white shadow transition active:scale-110"
+            style={{ top: h.iconTop, right: h.iconRight }}
+            onTouchEnd={(e) => e.stopPropagation()}
+            onClick={() => openEditPopup(h.id)}
+          >
+            {idx + 1}
+          </button>
+        ))}
+        <Md text={msg.text} onImage={onImage} streaming={msg.streaming} />
+        {canAnnotate && popup && (
+          <div
+            data-annotation-popup
+            className="absolute z-30 w-[280px] rounded-lg border border-line bg-bg-input shadow-lg"
+            style={{ top: popup.top, left: popup.left }}
+          >
+            <div className="flex flex-col gap-2 p-2.5">
+              {popup.selectedText && (
+                <div className="line-clamp-2 text-[11px] text-ink-soft">「{clampedQuote(popup.selectedText)}」</div>
+              )}
+              <textarea
+                ref={popupInputRef}
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                placeholder={t('planAnnotatePlaceholder')}
+                rows={2}
+                className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+              />
+              <div className="flex items-center gap-1.5">
+                {popup.editingId && (
+                  <button type="button" onClick={() => removeAnnotation(popup.editingId!)} className="rounded-md p-1 text-ink-faint hover:text-err">
+                    <Trash2 size={12} />
+                  </button>
+                )}
+                <span className="flex-1" />
+                <button type="button" onClick={() => setPopup(null)} className="rounded-md px-2.5 py-1 text-[11px] text-ink-faint hover:bg-bg-hover hover:text-ink">
+                  {t('cancel')}
+                </button>
+                <button type="button" onClick={saveAnnotation} disabled={!inputValue.trim()} className="rounded-md bg-accent px-2.5 py-1 text-[11px] text-white disabled:opacity-40">
+                  {t('planConfirm')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* 卡片底部操作：按此计划实施 */}
-      {!msg.streaming && onImplement && (
+      {/* 卡片底部操作：批注重审（仅主会话）+ 按此计划实施 */}
+      {!msg.streaming && (canAnnotate || onImplement) && (
         <div className="border-t border-line bg-bg/50 px-3.5 py-2.5">
-          <div className="flex justify-end">
+          {canAnnotate && annotations.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-1">
+              {annotations.map((a, i) => (
+                <span key={a.id} className="inline-flex max-w-full items-center gap-1 rounded-full border border-line bg-bg-panel py-0.5 pl-1 pr-1 text-[10.5px] text-ink-soft">
+                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full bg-accent text-[9px] font-bold text-white">{i + 1}</span>
+                  <span className="min-w-0 truncate">{a.selectedText ? `「${clampedQuote(a.selectedText, 12)}」— ` : ''}{a.comment}</span>
+                  <button type="button" onClick={() => removeAnnotation(a.id)} className="shrink-0 text-ink-faint hover:text-err">
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {canAnnotate && (
+          <textarea
+            value={footInput}
+            onChange={(e) => setFootInput(e.target.value)}
+            placeholder={t('planAnnotatePlaceholder')}
+            rows={2}
+            className="w-full resize-none rounded-md border border-line bg-bg px-3 py-2 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+          />
+          )}
+          {canAnnotate && (annotations.length > 0 || footInput.trim()) && (
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => void reviewWithAnnotations()}
+              className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-full border border-accent bg-accent/10 py-1.5 text-[12px] font-medium text-accent transition active:scale-[0.99] disabled:opacity-40"
+            >
+              <RefreshCw size={12} />
+              <span>{t('planReviewAnnotations')}{annotations.length > 0 ? ` (${annotations.length + (footInput.trim() ? 1 : 0)})` : ''}</span>
+            </button>
+          )}
+          {onImplement && (
+          <div className="mt-2 flex justify-end">
             <button
               disabled={busy || msg.planImplemented}
               onClick={() => onImplement(msg.id)}
@@ -350,6 +507,7 @@ function PlanDocCard({
               <span>{msg.planImplemented ? t('planImplementedState') : t('planImplement')}</span>
             </button>
           </div>
+          )}
         </div>
       )}
     </div>

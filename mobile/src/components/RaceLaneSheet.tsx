@@ -33,6 +33,7 @@ import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { StreamPane } from './StreamPane';
 import { SessionIdContext, MessageBodyFetcherContext } from './sessionScope';
+import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { copyText } from '../services/clipboard';
 
 const EMPTY_MESSAGES: RemoteMessage[] = [];
@@ -162,7 +163,7 @@ export default function RaceLaneSheet({
   const meta = [cfg?.engine, modelText, cfg?.effort].filter(Boolean).join(' · ');
   const roleLabel = shownRole ? t(MOBILE_ROLE_KEYS[shownRole]) : '';
   const firstLoad = fetchState === 'loading';
-  const planDock = Boolean(approvalCard?.planReview || approvalCard?.planDocument);
+  const planDock = Boolean(approvalCard && isPlanReviewSurface(approvalCard));
 
   return (
     <>
