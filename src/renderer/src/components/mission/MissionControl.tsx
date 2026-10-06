@@ -529,7 +529,14 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   <Tip key={st} content={t(raceStageKey(st, Boolean(g.roles?.racerC)))} side="bottom">
                     <span
                       className={`h-1 w-5 rounded-full transition-colors ${
-                        i + 1 < idx ? 'bg-accent' : i + 1 === idx ? 'bg-accent animate-pulse' : 'bg-line'
+                        i + 1 < idx
+                          ? 'bg-accent'
+                          : i + 1 === idx
+                            ? // 已打断 = 没有任何回合在跑：当前段静止，不再脉动谎报「进行中」。
+                              g.interrupted
+                              ? 'bg-accent'
+                              : 'bg-accent animate-pulse'
+                            : 'bg-line'
                       }`}
                     />
                   </Tip>

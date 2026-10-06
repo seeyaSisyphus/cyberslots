@@ -1772,12 +1772,19 @@ export class RaceOrchestrator {
       // g.error 驱动（raceProjection → RacePage），只发瞬态事件会让移动端停在
       // 永远转圈的「审计中」且无任何入口。stage 保持 auditing（重试当前阶段
       // 才会重跑审计），resume → setStage 自动清 error（契约：重试时清除）。
+      // **同时必须落 interrupted**：链已死、没有任何回合在飞，这与重启恢复后的状态
+      // 完全同形（loadPersisted 对非等人工场次一律置 interrupted）。只落 error 会让
+      // 所有读 `raceResumeDirectly / isRaceActive` 的面（总控台赛马条、侧栏、手机状态
+      // 药丸、宿主归档拦截）把这场已停摆的赛马当成「仍在审计」，既无「继续」入口，
+      // 进度条还在脉动
+      // （2026-10-04 用户报障：赛马实际中断，总控台仍显示审计中）。
       if (message.includes(AUDIT_STALL_FLAG)) {
         const text = message.replace(AUDIT_STALL_FLAG, '').trim();
         log.warn('race', 'audit stalled for manual review', { raceId }, err);
         const g = this.groups.get(raceId);
         if (g) {
           g.error = text;
+          g.interrupted = true;
           this.touch(g);
         }
         this.host.emit(raceId, { type: 'race.error', message: text });
