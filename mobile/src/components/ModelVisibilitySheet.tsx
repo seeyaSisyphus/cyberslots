@@ -4,8 +4,13 @@
  * 与桌面的关系：同一套数据模型（provider 分组 + 逐行眼睛开关 + 组级批量 + 搜索），
  * 但**触屏语境**不同，三处刻意偏离桌面：
  *   ① 桌面组头的批量按钮是 `opacity-0 group-hover:opacity-100`（hover 揭示）——
- *      触屏没有 hover，那等于按钮不存在。这里改成**常驻胶囊**，标签随状态在
- *      「全部隐藏 / 全部显示」之间切换（一个触点而非两个，组头不至于变成双按钮条）。
+ *      触屏没有 hover，那等于按钮不存在。这里改成**常驻**双按钮：`全部隐藏` 与
+ *      `全部显示` **同时在场**，与桌面一一对应。
+ *      曾经做成「单个按钮按状态切换文案」，被用户否掉（「全部显示和全部隐藏是两个
+ *      按钮吧？怎么少一个？」）—— 切换式只呈现一个动作，另一个动作的存在与位置无从
+ *      得知，用户得先反推当前态才知道点下去会发生什么。双按钮是**可发现性**优先。
+ *      代价是组头更宽，故两个按钮收敛为紧凑胶囊（`h-7` / `text-[11.5px]` / `px-2.5`），
+ *      且 provider 名保持 `min-w-0 truncate`、按钮 `shrink-0`，窄屏优先挤名字不折行。
  *   ② 桌面隐藏行用 `opacity-45` —— 那是把**整行**（含点击热区）一起压暗，浅色主题下
  *      文字对比度反而更低（实测 2.93:1 → 本方案 2.56:1，深色 3.23:1 → 5.64:1）。
  *      这里改成**文字与眼睛图标降级**（`text-ink-faint` / `EyeOff`），行底保持中性
@@ -296,15 +301,29 @@ export function ModelVisibilitySheet({
                     </span>
                   </button>
                   {!readOnly && (
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => toggleGroup(g, !allHidden)}
-                      className="h-9 shrink-0 rounded-full px-3 text-[12px] font-medium text-ink-soft transition active:scale-95 disabled:opacity-40"
-                      style={{ background: 'var(--bg-panel)' }}
-                    >
-                      {allHidden ? t('mvShowAll') : t('mvHideAll')}
-                    </button>
+                    // 双按钮常驻（对齐桌面）：两个动作各自可见可点，用户不必先反推当前态
+                    // 才知道这一下会发生什么。紧凑胶囊（h-7 = 28px，即本仓触控热区下限，
+                    // 见 ui.md 296）压住宽度，窄屏由 provider 名 `truncate` 让位，不折行。
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => toggleGroup(g, true)}
+                        className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95 disabled:opacity-40"
+                        style={{ background: 'var(--bg-panel)' }}
+                      >
+                        {t('mvHideAll')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => toggleGroup(g, false)}
+                        className="h-7 shrink-0 rounded-full px-2.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95 disabled:opacity-40"
+                        style={{ background: 'var(--bg-panel)' }}
+                      >
+                        {t('mvShowAll')}
+                      </button>
+                    </div>
                   )}
                 </div>
                 {openGroup && (
