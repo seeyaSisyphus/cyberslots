@@ -675,4 +675,38 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - 阈值 5 分钟是**产品取舍**（实测单轮最长 104s 的安全余量），不是引擎事实；引擎侧真死仍以进程退出扫卡为准。
 - 采集按 2s 轮询 + 增量读字节，成本与在跑子代理数线性；未做 inotify 类事件订阅（跨平台收益有限）。
 
+## 17. 执行过程「耗时显示 + 轮询停表」收口（2026-10-06，功能设计遗漏补齐，契约 355）
+
+接续 §15（dsh 读取通路补齐）。本批修两处「只按单引擎规划、漏了 dsh 形态」的功能设计遗漏：**转录耗时恒为 0**、**两端轮询无上界**。
+
+### 17.1 转录耗时恒为 0 —— 时间在归一化就被丢弃（P1）
+
+- **现象与真源**：dsh 成员的执行过程能读出正文，但「Worked for」与思考的「for Ns」**恒为 0**。转录 IR 的 `ts` 不是排序键而是**时长真源**（经 `createdAt` 驱动这两处显示）。`dshTranscript.ts` 原先硬编码 `ts: 0`，模块注释如实写着「事件不带时间」—— 但那不是引擎没给，是本程序**归一化时丢了**。
+- **根因**：`normalizeWireEvent` 只从帧上盖 `seq`，同一帧的 `time` 被丢弃（协议注释已写「携 seq/time」，代码只取了 `seq`）。
+- **改法**：① `normalizeWireEvent` 里 `time` 与 `seq` **同处盖章**，且**只在 `time !== undefined` 时塞键**（缺 `time` 不写键，与「事件不带 time」等价，不伪造）；② `DshNormalizedEvent` 各成员统一加可选 `time?: number`；③ `dshTranscript` 四处 `ts: 0` 全改 `evt.time ?? 0` —— 同一事件产出的 think / text 两条**共用该事件的 `time`**（同源同事件），缺 `time`（旧服务端 / 构造方未带）回退 0，行为与改动前等价。
+
+### 17.2 无上界轮询：终态判据原先只认成员状态（P2 问题 1）
+
+- **现象**：两端「查看执行过程」都按 3s 续排，判据只看**成员**是否还在跑；而成员状态依赖 `agent-end` 帧，**丢帧时成员永久停在 `running`**，轮询就再无上界。
+- **改法（两端同口径）**：桌面 `ExecTranscriptModalHost` 的 `isLive` 改为「**成员自己的状态 ∧ 卡（run）未终态**」；手机 `TurnParts` 同口径。workflow 卡有成员快照时按此判据，快照里找不到（老 run / 引擎未下发该成员）退回卡级状态；task 卡无逐成员快照，仍以卡级状态为准。
+- **停表 ≠ 不拉**：终态冷开仍照常**首拉一次**，把已落盘的转录读出来（用例显式钉住「首拉照常发生且数据落地」）。
+
+### 17.3 零推进阶梯退避（P2 补强：兜底终态判据收不住的那条路）
+
+- **为什么还要一条与状态无关的上界**：终态判据覆盖「run 已终态但成员卡 running」，但收不住**「后台 run 期间 server 崩溃」**—— 没有 `turn.ended` / `run-end` 收口，卡恒 `in_progress` + 成员恒 `running` + 拉取恒 `unavailable`，终态判据**永不满足**，轮询依旧无上界。
+- **指纹与阶梯**：以「**尾条 `seq` 是否前进**」为推进指纹（`unavailable` / `missing` 的空 `entries`（tail=undefined）与「内容从有到无」都**不算**推进），零推进逐级放慢 **3s → 10s → 30s**，连续 **10 次**零推进（约 250s）后**停表**；重开执行过程即重试（与「拉取异常不续排」同款出口）。
+- **双端唯一真源**：阶梯与阈值下沉 `@shared/subagentTranscript`（`TRANSCRIPT_STALL_BACKOFF_MS` / `TRANSCRIPT_STALL_LIMIT` / `transcriptPollDelayMs`），桌面与手机引用同一份，杜绝两端各写一份阶梯漂移。
+
+### 17.4 验证
+
+- 定点 4 文件 **107 例全绿**：`src/main/engine/dsh/dshTranscript.test.ts` + `src/main/engine/dsh/protocol.wire.test.ts` + 桌面 `WorkflowCard.execModal.test.tsx`（含「轮询停表（run 终态兜底收口）」describe 5 例）+ 手机 `TurnParts.workflowCard.test.tsx`（含「执行过程轮询停表（run 终态兜底）」describe 4 例）。
+- **能红自检（契约 203）**：把 pull 里的 stall 退避摘掉（退回恒 3s 续排），「子路径 B」用例必红 —— 停表断言数不上号。
+- dsh 回放快照 3 场景（`assistant-stream-text` / `snapshot-projections` / `tool-result-v4`）期望随 P1 刷新，diff **仅 `time` 字段**（无其它语义变化）。
+- **待用户实测**：打开 dsh workflow 卡成员的 ⤢ 执行过程 → 耗时/思考「for Ns」显示真实值；run 进终态后不再每 3s 拉取。
+
+### 17.5 如实声明（未做）
+
+- **增量传输（交接文档「问题 2」）未做**：其设想在主进程对已取回的全量快照做 `seq` 过滤，但引擎仍每 3s 分页与序列化、主进程仍要解析 MB 级 JSON，只省了出主进程那一段；且把「增量事件」直接喂给无状态 `buildDshTranscript` 会让 `seenCalls` 为空、跨批次的 `tool_result` 被当孤儿丢掉。真要做得先把转录构建器改成有状态、并在主进程常驻一条 follow 流，属另一批。
+- **快照刷新器**：`test/snapshot/dsh.refresh-tmp.test.ts` 是一次性刷新器，用毕即删，不入库（refresh 模式无写盘实现）。
+
 > [← 返回功能索引](../index.md)

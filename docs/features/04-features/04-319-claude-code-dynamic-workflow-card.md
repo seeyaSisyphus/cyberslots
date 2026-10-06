@@ -120,3 +120,47 @@
 ## 5. 待用户实测
 
 双端真机渲染未跑（单测不算验收）。最小复现：跑一个产生 `ListAgents` 的 claude 会话（或 mock `toolName:'ListAgents'` + 真实花名册文本）→ 桌面与手机均应显示 `TeamRosterCard`（卡头「协作网络 · <会话名>」+ 胶囊「N 子代理 · M 对等会话」+ 两段成员列表，列右对齐、状态与年龄可见），不再是单行「Listed agents」；`SendMessage` 排队形态显示 `Queued`。
+
+---
+
+# 4.319.2 Workflow 卡视觉收口五件套（入口收口 · 卡头 ∞ · 阶段可折叠 · 静默滚动 · 运行态去文字）
+
+## 1. 背景与诉求
+
+用户就 Workflow 卡连提三问：「workflow 的『查看执行过程』能不要到处出现吗？像 subagent 一样放到卡片里呢？」「卡头图标换个更贴合『编排』语义的」（从 8 个候选里选 `Infinity`）「阶段分类点了没反应」。逐条定位后发现是**同一类问题的五个切面**：卡片的视觉语言只按「桌面鼠标 + 单一入口」这一前提规划过。
+
+## 2. 判据结论（均为功能设计遗漏，非纯 bug）
+
+1. **入口收口遗漏** —— 同一交互规划了**两条入口**：agent 行下平铺的橙色文字按钮「查看执行过程」+ 展开卡片内的同名按钮。移动端窄屏下前者与标题、模型徽标挤在一行，视觉刺眼。而 `TaskCard` 早已收口为「行尾幽灵 `⤢` 图标 + 展开卡内一个按钮」—— 同族卡片两套口径。
+2. **图标语义** —— 卡头原用 `Braces {}`（表达「代码」而非「编排」）。
+3. **折叠外观无交互** —— 阶段分类行画了 `<ChevronRight>`（**恒指向右**），但它是纯 `<div>`，无 onClick、无 `aria-expanded`。用户点它没反应，且箭头指向与「默认展开」的实际状态自相矛盾。
+4. **滚动条策略只按桌面规划** —— 契约 9 的全局规则给所有滚动容器一个 12%~14% 墨色滑块 + `:hover` 淡显；**触屏没有 hover**，移动端这枚滑块**常驻显形**。Workflow 卡四处内嵌滚动容器（内容区 + 任务预览 + 结果预览 + 转录）全都漏挂 `.scroll-quiet`。
+5. **同义三重表达** —— 运行态卡头已有三重信号（金色引力星轨 + 卡框金描边 + 底缘 `card-sweep` 扫描线，契约 29/300），右侧仍挂「运行中」文字，在窄屏挤占标题。
+
+## 3. 落地细节
+
+- **入口收口（`mobile/src/components/TurnParts.tsx`）** —— 移除 agent 行下平铺的橙色文字按钮；agent 行尾改**幽灵 `⤢` 图标**（`Ic name="maximize"`，默认 `text-ink-faint`、`active:text-accent`），与行按钮**平级非嵌套**（杜绝嵌套交互元素），热区 `alignSelf: stretch` 纵向撑满（≥36px，满足触屏最小热区），点击 `e.stopPropagation()` 后开全屏贴底大抽屉。展开卡片内的按钮保留 —— 那里是「看完全文再决定细看」的自然出口。
+- **卡头图标（双端）** —— `Braces` → `Infinity`（桌面 `MessageItem.tsx` 用 `Infinity as InfinityIcon` 别名，避开全局 `Infinity` 常量遮蔽；移动端 `TurnParts.tsx` 直接 `Infinity`）。星轨/星芒/描边/扫描线全部保持原样。
+- **阶段分类可折叠（双端同构）** —— `<div>` → `<button aria-expanded={isPhaseOpen}>`，`onClick` 翻转 `phaseCollapsed[phase.title]`，箭头 `rotate-90` 随开合旋转；移动端补 `haptics.impact('light')`（契约 176）。**默认展开**（`!phaseCollapsed[title]`，缺席即展开），与「有内容先给看」一致。阶段行同时补「已完成数/总数」计数胶囊。
+- **静默滚动（双端）** —— 四处容器挂 `.scroll-quiet`：卡内容区、任务预览块、结果预览块、转录容器。桌面 6 处、移动端 4 处（移动端无 Tip 包裹层）。**根因口诀**：`.scroll-quiet` 不是「更细的滚动条」，而是**触屏可用的滚动条**——它默认全透明，只在 `:hover` 淡显；触屏无 hover ⇒ 漏挂 = 滑块常驻。
+- **运行态去文字（双端同构）** —— `statusText` 仅在 `!active` 时求值渲染（`{!active && <span>{statusText}</span>}`）；终态无星轨，文字是**唯一**状态出口，必须保留。顺带删除 `workflowRunning` i18n 死键（双端四处）与 `statusText` 的 `active` 死分支。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/renderer/src/components/MessageItem.tsx` | `WorkflowCard`：`InfinityIcon` + `phaseCollapsed` + 4× `.scroll-quiet` + `!active` 门控状态文字 |
+| `mobile/src/components/TurnParts.tsx` | 同款 + 幽灵 `⤢` 入口替换平铺文字按钮 + `haptics` |
+| `src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{types,zh,en}.ts` | 删 `workflowRunning` 死键（四处） |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 新增运行态去文字 / 阶段折叠 / 刚性列对齐 / `.scroll-quiet` 断言 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 同款断言（窄屏口径） |
+
+## 5. 验证
+
+- 双端 workflow 卡测试 **2 文件 / 12 例全绿**。
+- 断言口径刻意用「状态词**一律**不得出现」而非只查「运行中」—— 后者在词条删除后**恒真**（假绿）。同时钉住 `.engine-orbit-ring` 必须存在：文字去掉后信号不可再少。
+- `.scroll-quiet` 用「元素存在 + className 含该 token」钉配方（jsdom 无布局，不做像素测量）。
+
+## 6. 待用户实测
+
+双端真机渲染未跑（单测不算验收）。最小复现：打开一个 claude workflow 会话 → ① 移动端 agent 行右侧应为**淡灰 `⤢` 图标**（非橙色文字），点开为全屏大抽屉；② 卡头为 `∞` 而非 `{}`；③ 点阶段分类行应**展开/折叠**且箭头旋转；④ 移动端内容区滚动条**平时不可见**，仅滚动时淡显；⑤ 运行态右侧**无**「运行中」文字（星轨即信号），终态仍显示「已完成 / 失败 / 已取消」。

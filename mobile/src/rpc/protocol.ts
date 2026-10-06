@@ -546,6 +546,17 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** session.workflowTranscript 返回 —— Workflow 子代理逐字转录（按需拉取）。
+ *  形状与 @shared/types 的 WorkflowAgentTranscript 同构；条目 IR 复用 RemoteTranscriptEntry。
+ *  **手写拷贝**（本文件无 parity 守卫，改桌面类型须同步此文件）。 */
+export interface RemoteWorkflowAgentTranscript {
+  entries: RemoteTranscriptEntry[];
+  taskPrompt?: string;
+  missing?: boolean;
+  unavailable?: boolean;
+  tooLarge?: boolean;
+}
+
 /** 动态工作流卡的子代理成员（桌面 WorkflowAgentView 同构，源 @shared/types）。 */
 export interface RemoteWorkflowAgentView {
   id: string;

@@ -306,34 +306,33 @@ export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
    *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; hasMore?: boolean; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null }
-  | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
-  | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
+  | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number; time?: number }
+  | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number; time?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
-  | { kind: 'textDelta'; sessionId: string; text: string; attemptId?: string; seq?: number }
+  | { kind: 'textDelta'; sessionId: string; text: string; attemptId?: string; seq?: number; time?: number }
   /** 实时思考增量（同上）。 */
-  | { kind: 'thinkingDelta'; sessionId: string; text: string; attemptId?: string; seq?: number }
+  | { kind: 'thinkingDelta'; sessionId: string; text: string; attemptId?: string; seq?: number; time?: number }
   /** follow 快照的进程内 attempt 基线（紧凑 stream 展开后的正文/思考全文；
    *  无活跃 attempt = 无 attemptId）。 */
   | { kind: 'assistantBaseline'; sessionId: string; attemptId?: string; text: string; thinking: string }
   /** step 级 settlement（assistant/message）：正文/思考全文 + usage ——
    *  实时帧曾丢档时由 adapter 按前缀比对补缺口、补 usage。 */
-  | { kind: 'assistantSettled'; sessionId: string; turn: number; step: number; text: string; thinking: string; usage?: DshTokenUsage; seq?: number }
+  | { kind: 'assistantSettled'; sessionId: string; turn: number; step: number; text: string; thinking: string; usage?: DshTokenUsage; seq?: number; time?: number }
   /** 用户消息落库回声（source.rpcId = prompt/steer 的 requestId — steer 确认用）。 */
   /** 用户消息落库（source.rpcId 用于 steer 确认）。`goalRound` 仅在
    *  source.kind='goal'（引擎自动续跑轮次）时出现 —— 见 goalChange 注释。
    *  `sourceKind`/`sourceSummary`/`senderSessionId` 是**归因**（宿主后台任务结算
    *  通知 `tool-jobs` 等）：消息本身照常按用户消息渲染，适配器另据它收子代理卡。 */
-  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; goalRound?: number; sourceKind?: string; sourceSummary?: string; senderSessionId?: string; text?: string; seq?: number }
+  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; goalRound?: number; sourceKind?: string; sourceSummary?: string; senderSessionId?: string; text?: string; seq?: number; time?: number }
   /** 模型请求一次工具调用（参数已拼装为完整 JSON 串；0.1.2 起无 view 槽）。 */
-  | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number }
+  | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number; time?: number }
   /** meta = 工具自报 presentationMeta（minimal preset 的持久 shell 未声明，防御性透传）。 */
-  | { kind: 'toolResult'; sessionId: string; callId: string; isError: boolean; text: string; meta?: unknown; seq?: number }
+  | { kind: 'toolResult'; sessionId: string; callId: string; isError: boolean; text: string; meta?: unknown; seq?: number; time?: number }
   /** 一次真实 API 调用的 token 计量（assistant-stream 的 usage chunk；
    *  settlement 兜底走 assistantSettled.usage，二者互斥由 adapter 判重）。 */
-  | { kind: 'usage'; sessionId: string; usage: DshTokenUsage; seq?: number }
+  | { kind: 'usage'; sessionId: string; usage: DshTokenUsage; seq?: number; time?: number }
   /** 路由元数据（request/context：provider/model/contextWindow，变化时才记）。 */
-  | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number; seq?: number }
+  | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number; seq?: number; time?: number }
   /** goal 全量快照（`goal/change` 会话事件）；goal=null 表示已清除。
    *  `roundsStarted`/`maxGoalRounds` 仅在此事件里出现（见 normalizeGoalChange）。 */
   | { kind: 'goalChange'; sessionId: string; operation: string; goal: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null }
@@ -341,13 +340,13 @@ export type DshNormalizedEvent =
    *  载荷**不带 callId** —— 与发起它的 `tool/call` 的关联由适配器按
    *  「label === 派发 description」或结果文本 `started subagent <id>` 回填
    *  （见 DshAdapter 的子代理台账；这是父流上唯一的子代理身份来源）。 */
-  | { kind: 'subagentCatalog'; sessionId: string; childId: string; childCreatedAt?: number; mode: string; label?: string; seq?: number }
+  | { kind: 'subagentCatalog'; sessionId: string; childId: string; childCreatedAt?: number; mode: string; label?: string; seq?: number; time?: number }
   /** 子代理**结算通知**（`user/message` 的 source.kind='subagent-settled'）——
    *  父流上**唯一**可靠的子代理终态信号（无逐子代理进度/用量通道）。
    *  `summary` 是宿主写的一行结算文案（「… finished and will do no further work…」/
    *  「… failed before it finished.」等，见 statusOfSubagentSettlement）；
    *  `text` 是其后的子代理收尾正文（summary 块与「Its closing message:」引导行已剥）。 */
-  | { kind: 'subagentSettled'; sessionId: string; childId: string; summary: string; text: string; seq?: number }
+  | { kind: 'subagentSettled'; sessionId: string; childId: string; summary: string; text: string; seq?: number; time?: number }
   /** $events 瀑布：approval/request（应答 = respondEvent result:'allowed-once'|'rejected'）。 */
   | { kind: 'approvalRequested'; sessionId: string; eventId: string; toolName: string; callId?: string; reason?: string }
   /** $events 瀑布：user-questions/request（minimal preset 无 ask_user，防御性处理）。 */
@@ -357,11 +356,12 @@ export type DshNormalizedEvent =
   /** WS 断连（换代前）广播：未决瀑布卡全清，重连后服务端重投重建。 */
   | { kind: 'eventsReset' }
   /** 宿主级 agent 错误（api-session/error emit：无回合位置的活体失败）。 */
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; hasMore?: boolean; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null }
   | { kind: 'agentError'; sessionId: string; message: string }
   /** dsh `todo/write` 全量待办快照（`tool-todo` 插件的 write 动作）。
    *  **整表替换**（last-write-wins，无 id / 无稳定身份）→ 空数组 = 清空清单。
    *  映射到 CyberSlots 的 `plan.update`（待办行条），与其余 5 家引擎的 todo 工具同构。 */
-  | { kind: 'todoWrite'; sessionId: string; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>; seq?: number }
+  | { kind: 'todoWrite'; sessionId: string; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>; seq?: number; time?: number }
   /** dsh 动态工作流（`workflow` 工具）的四条**持久**会话事件 —— 一次 run 的运行树
    *  唯一载体（dsh 自家 ui-workflow-run 也只认这四条）。与 Claude 的 `workflow_agent`
    *  快照不同：这里只有 label/phase/seq/childId/outcome，无 tokens/model 等富字段
@@ -379,10 +379,10 @@ export type DshNormalizedEvent =
    *  ⚠ 载荷里的 `seq` 是**成员序号**（agent-start/agent-end 用它配对），与本类型
    *  外层携带的**日志 seq**（由 `normalizeWireEvent` 注入）同名不同义 —— 故成员序号
    *  归一为 `memberSeq`，避免被外层 seq 覆写。 */
-  | { kind: 'workflowRunStart'; sessionId: string; runId: string; name: string; seq?: number }
-  | { kind: 'workflowAgentStart'; sessionId: string; runId: string; memberSeq: number; label: string; phase?: string; childId: string; seq?: number }
-  | { kind: 'workflowAgentEnd'; sessionId: string; runId: string; memberSeq: number; outcome: string; seq?: number }
-  | { kind: 'workflowRunEnd'; sessionId: string; runId: string; stopReason: string; seq?: number }
+  | { kind: 'workflowRunStart'; sessionId: string; runId: string; name: string; seq?: number; time?: number }
+  | { kind: 'workflowAgentStart'; sessionId: string; runId: string; memberSeq: number; label: string; phase?: string; childId: string; seq?: number; time?: number }
+  | { kind: 'workflowAgentEnd'; sessionId: string; runId: string; memberSeq: number; outcome: string; seq?: number; time?: number }
+  | { kind: 'workflowRunEnd'; sessionId: string; runId: string; stopReason: string; seq?: number; time?: number }
   /** 逻辑流自身的错误/终结帧（impl 中途崩溃、session-not-found 等）。 */
   | { kind: 'streamError'; sessionId?: string; message: string }
   /** 未知帧 / 未知会话事件 / 未知 chunk — 调用方记 compatAudit。 */
@@ -517,6 +517,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     //（`SessionProjectionStateMap.todos`，`turn/start` 清空、write 整表覆盖），
     // 故与 goal 一样取它作权威恢复源。`null` = 引擎侧确无待办（与「缺键」不同）。
     const todosProjection = 'todos' in values ? parseTodosProjection(values.todos) : undefined;
+    // durable 事件，长会话重启后早已滚出 records 窗口 —— 只回放 records 恢复不出
     const events: DshNormalizedEvent[] = [];
     for (const record of Array.isArray(value.records) ? value.records : []) {
       const evt = normalizeHistoryRecord(sessionId, record);
@@ -545,12 +546,20 @@ function normalizeHistoryRecord(sessionId: string, record: unknown): DshNormaliz
   return [{ kind: 'unknown', sessionId, frameType: `record:${String(record.type)}`, raw: record }];
 }
 
-/** SessionWireEvent {type, seq, time, data} → 归一化事件（携 seq）。 */
+/** SessionWireEvent {type, seq, time, data} → 归一化事件（携 seq/time）。 */
 function normalizeWireEvent(sessionId: string, event: unknown): DshNormalizedEvent | null {
   if (!isObj(event)) return { kind: 'unknown', sessionId, frameType: 'event(non-object)', raw: event };
   const seq = numOr(event.seq);
+  const time = numOr(event.time);
   const evt = normalizeSessionEvent(sessionId, event);
-  if (evt && seq !== undefined && evt.kind !== 'unknown') (evt as { seq?: number }).seq = seq;
+  // seq 与 time 同处盖章：time 是转录条目 ts（→ createdAt）的唯一时间源，决定
+  // 子代理过程的折叠耗时与思考「for Ns」。缺 time 不塞键 —— 下游 `evt.time ?? 0`
+  // 回退，与「事件不带 time」等价，不伪造 0 之外的值。
+  if (evt && seq !== undefined && evt.kind !== 'unknown') {
+    const stamped = evt as { seq?: number; time?: number };
+    stamped.seq = seq;
+    if (time !== undefined) stamped.time = time;
+  }
   return evt;
 }
 

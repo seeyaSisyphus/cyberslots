@@ -3,6 +3,7 @@
     "kind": "turnStart",
     "seq": 740,
     "sessionId": "<sessionId>",
+    "time": 1,
     "turn": 3
   },
   {
@@ -41,6 +42,7 @@
     "step": 16,
     "text": "我来检查一下",
     "thinking": "",
+    "time": 7,
     "turn": 3
   },
   {
@@ -48,6 +50,7 @@
     "reason": "completed",
     "seq": 747,
     "sessionId": "<sessionId>",
+    "time": 8,
     "turn": 3
   }
 ]

@@ -118,6 +118,12 @@ describe('buildDshTranscript · assistantSettled', () => {
     expect(entries.map((e) => e.seq)).toEqual([14, 15]);
   });
 
+  it('★ 事件带 time 时两条条目共用该 time（折叠耗时与思考「for Ns」的时间源）', () => {
+    // time 在归一化层被丢弃的旧缺陷下这条恒 0 —— 转录折叠耗时与思考耗时全部消失。
+    const { entries } = buildDshTranscript([{ ...settled('正文B', '思考A'), time: 1_700_000_000_000 }]);
+    expect(entries.map((e) => e.ts)).toEqual([1_700_000_000_000, 1_700_000_000_000]);
+  });
+
   it('★ seq 由**事件的持久 seq** 派生，不随窗口平移而整体错位', () => {
     // 同一事件在两次快照里的窗口位置不同（前面少了一批事件），seq 必须不变。
     const first = buildDshTranscript([

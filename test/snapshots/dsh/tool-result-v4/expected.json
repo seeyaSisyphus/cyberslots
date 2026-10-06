@@ -3,6 +3,7 @@
     "kind": "turnStart",
     "seq": 880,
     "sessionId": "<sessionId>",
+    "time": 1,
     "turn": 3
   },
   {
@@ -11,7 +12,8 @@
     "kind": "toolCall",
     "name": "shell",
     "seq": 881,
-    "sessionId": "<sessionId>"
+    "sessionId": "<sessionId>",
+    "time": 2
   },
   {
     "callId": "call_00_uexZ",
@@ -19,7 +21,8 @@
     "kind": "toolResult",
     "seq": 882,
     "sessionId": "<sessionId>",
-    "text": "started background job pwsh-68"
+    "text": "started background job pwsh-68",
+    "time": 3
   },
   {
     "callId": "call_00_multi",
@@ -27,7 +30,8 @@
     "kind": "toolResult",
     "seq": 883,
     "sessionId": "<sessionId>",
-    "text": "line1\nline2"
+    "text": "line1\nline2",
+    "time": 4
   },
   {
     "callId": "call-v3",
@@ -35,7 +39,8 @@
     "kind": "toolResult",
     "seq": 884,
     "sessionId": "<sessionId>",
-    "text": "legacy ok"
+    "text": "legacy ok",
+    "time": 5
   },
   {
     "callId": "call_00_abort",
@@ -43,13 +48,15 @@
     "kind": "toolResult",
     "seq": 885,
     "sessionId": "<sessionId>",
-    "text": "interrupted"
+    "text": "interrupted",
+    "time": 6
   },
   {
     "kind": "turnEnd",
     "reason": "completed",
     "seq": 886,
     "sessionId": "<sessionId>",
+    "time": 7,
     "turn": 3
   }
 ]
