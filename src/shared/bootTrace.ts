@@ -73,6 +73,10 @@ export interface BootRecord {
   heapPeakMb?: number;
   /** 心跳次数（采样点数）：与 `heartbeatAt` 一起判断「是平稳死亡还是突然断」。 */
   heartbeats?: number;
+  /** 心跳**为何停止**：`unload` = 走过正常卸载（pagehide 非 persisted）；
+   *  `bfcache` = 进 bfcache 被冻结（页面会被原样恢复，不算结束）；
+   *  **缺失** = 从未走过 pagehide ⇒ 进程被直接终止（判定「被杀」的关键反证）。 */
+  hbStopped?: 'unload' | 'bfcache';
   /** 里程碑名 → performance.now() 偏移。 */
   marks: Record<string, number>;
   /** 最后到达的里程碑名（信息量比布尔大，且能回答「死在哪个阶段」）。 */
@@ -268,13 +272,22 @@ export function inferDeathHypothesis(rec: {
   deviceMemory?: number;
   lastMarkAt?: number;
   lastMark?: string;
+  hbStopped?: 'unload' | 'bfcache';
 }): BootDeathHypothesis {
   const hbAt = typeof rec.heartbeatAt === 'number' ? rec.heartbeatAt : null;
   const n = typeof rec.heartbeats === 'number' ? rec.heartbeats : null;
   // 无心跳数据：探针没跑到或版本过旧 —— 不猜。
   if (hbAt === null || n === null || n <= 0) return 'unknown';
-  // 心跳只跳了极少几拍（< 3 拍 ≈ 750ms）就断：页面起来后极快被终止。
-  // 若堆已接近设备档位（>= 60%），强烈指向内存回收。
+
+  // **最强判据**：心跳停了但**从未走过 pagehide** ⇒ 进程被直接终止。
+  // 这是「被杀」的直接证据（比内存推断硬），优先于下面的启发式。
+  if (rec.hbStopped === undefined) return 'killed';
+  // 走过正常卸载（用户划掉 / 导航离开）却仍未建连：不是被杀，是卸载后没回来。
+  if (rec.hbStopped === 'unload') return 'unloaded';
+  // 进 bfcache 被冻结：页面会被恢复，不算结束 —— 无结论。
+  if (rec.hbStopped === 'bfcache') return 'unknown';
+
+  // 以下为无卸载标记时的内存/时长启发式（保留作为辅助）。
   const heap = typeof rec.heapPeakMb === 'number' ? rec.heapPeakMb : 0;
   const dev = typeof rec.deviceMemory === 'number' && rec.deviceMemory > 0 ? rec.deviceMemory * 1024 : 0;
   if (n < 3) {
@@ -337,6 +350,8 @@ export function formatBootVerdict(prev: BootRecord, verdict: BootVerdict): Recor
     heartbeatAt: prev.heartbeatAt ?? null,
     heartbeats: prev.heartbeats ?? null,
     heapPeakMb: prev.heapPeakMb ?? null,
+    // hbStopped：心跳为何停止。缺失 = 从未走过 pagehide ⇒ 进程被直接终止。
+    hbStopped: prev.hbStopped ?? null,
     // 错误摘要（已是有界环形缓冲）：只带 name/message 前若干字符。
     errors: (prev.errors ?? []).slice(0, 3).map((e) => ({
       scope: e.scope,
