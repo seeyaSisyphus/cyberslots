@@ -30,6 +30,7 @@ import {
   fmtSeconds,
   fmtShort,
   fmtTokens,
+  fmtTurnElapsed,
   formatMtime,
   timeAgo,
   timeAgoHuman,
@@ -604,6 +605,24 @@ describe('format 共享真源', () => {
     ];
     for (const [ms, expected] of padded) expect(fmtDurationPadded(ms)).toBe(expected);
     expect(padded.length).toBeGreaterThanOrEqual(20);
+  });
+
+  it('fmtTurnElapsed（本轮计时款，桌面 Heartbeat 与手机端顶栏胶囊同源）：整数秒 + 满分钟补零', () => {
+    const cases: Array<[number, string]> = [
+      [0, '0s'],
+      [-5, '0s'],
+      [999, '0s'],
+      [1000, '1s'],
+      [12500, '12s'],
+      [59999, '59s'],
+      [60000, '1m00s'],
+      [65000, '1m05s'],
+      [61000, '1m01s'],
+      [3599000, '59m59s'],
+      [3600000, '60m00s'],
+      [7265000, '121m05s'],
+    ];
+    for (const [ms, expected] of cases) expect(fmtTurnElapsed(ms)).toBe(expected);
   });
 
   it('fmtDurationShort（紧凑款）/ fmtDurationUsage（抽屉款）/ fmtDurationCron（运行详情款）', () => {

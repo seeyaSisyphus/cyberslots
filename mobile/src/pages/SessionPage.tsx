@@ -36,6 +36,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
 import { hasVisibleActivity } from '@shared/turnFold';
+import { fmtTurnElapsed } from '@shared/format';
 import { mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
@@ -320,6 +321,30 @@ function anchorPoint(el: HTMLElement | null): { top: number; left: number; botto
     bottom: r.bottom + fix(dy),
     right: r.right + fix(dx),
   };
+}
+
+/** 顶栏「执行中」胶囊的时长位（替代该阶段的「执行中」文字）。
+ *
+ *  锚点 = 主进程投影的**已流逝毫秒**（收帧那一刻对表），显示值按本地时钟外推 ——
+ *  双端时钟不保证对齐（契约 44：严禁裸减对方时钟），本地只负责「从对表点起每秒
+ *  加一秒」。锚点缺失（旧桌面 / 引擎未回状态 / 无活跃回合）回落原「执行中」文字：
+ *  宁可显示语义、绝不显示可能失真的数字。
+ *
+ *  组件只在「执行」分支挂载（派发中/排队中/启动中各有自己的文字），故锚点天然
+ *  随每次进入执行态重置，不需要跨回合失效逻辑。 */
+function TurnElapsedLabel({ elapsedMs, fallback }: { elapsedMs: number | undefined; fallback: string }): JSX.Element {
+  const [, tick] = useState(0);
+  // 渲染期重锚（React 官方「派生 state」模式）：elapsedMs 变化 = 新帧 = 重新对表。
+  const anchorRef = useRef<{ src: number | undefined; at: number }>({ src: elapsedMs, at: Date.now() });
+  if (anchorRef.current.src !== elapsedMs) anchorRef.current = { src: elapsedMs, at: Date.now() };
+  useEffect(() => {
+    if (elapsedMs === undefined) return;
+    const id = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [elapsedMs]);
+  if (elapsedMs === undefined) return <>{fallback}</>;
+  const a = anchorRef.current;
+  return <span className="font-mono tabular-nums">{fmtTurnElapsed(elapsedMs + (Date.now() - a.at))}</span>;
 }
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
@@ -3809,6 +3834,24 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       (session.status === 'starting' ||
         (!!dispatching[sessionId] && session.status !== 'running' && session.status !== 'awaiting')));
 
+  // 顶栏胶囊的语义标签（屏幕阅读器/长按提示）：视觉位可能被时长数字占用，
+  // 无障碍名恒为当前阶段词。
+  const busyLabel = sending
+    ? isZh
+      ? '派发中'
+      : 'Sending'
+    : enqueuing
+      ? isZh
+        ? '排队中'
+        : 'Queued'
+      : engineStarting
+        ? isZh
+          ? '启动中'
+          : 'Starting'
+        : isZh
+          ? '执行中'
+          : 'Running';
+
   // ── worktree 合流（桌面 WorktreeMergeBar/Panel 的移动端同构）──
   // 输入框上方 rails 行条（有待合流提交/冲突解决中时浮现，点按开合流抽屉）+
   // 顶栏 worktree 徽标入口。precheck 只读探测：挂载 + 回合收尾（invalidate 计数
@@ -5149,8 +5192,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           )}
         </div>
         {busy && (
-          <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={12} color="var(--accent)" /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
+          <span
+            className="flex shrink-0 items-center gap-1.5 text-[11px]"
+            style={{ color: 'var(--ink-soft)' }}
+            aria-label={busyLabel}
+            title={busyLabel}
+          >
+            <BrandSpinner size={12} color="var(--accent)" />{' '}
+            {sending ? (
+              isZh ? '派发中' : 'Sending'
+            ) : enqueuing ? (
+              isZh ? '排队中' : 'Queued'
+            ) : engineStarting ? (
+              isZh ? '启动中' : 'Starting'
+            ) : (
+              // 执行态：显示本轮时长（替代「执行中」文字；锚点缺失才回落文字）。
+              <TurnElapsedLabel elapsedMs={runtime?.turnElapsedMs} fallback={isZh ? '执行中' : 'Running'} />
+            )}
           </span>
         )}
 

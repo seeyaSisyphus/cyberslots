@@ -1,0 +1,195 @@
+/**
+ * 主进程「本轮执行起点」台账回归（手机端顶栏「执行中」胶囊的时长基准）。
+ *
+ * 现场：手机端顶栏右上角胶囊在回合期间只显示「执行中」文字，用户要求改显时长。
+ * 时长真源必须在**主进程**（双端时钟不保证对齐，契约 44 严禁裸减对方时钟），
+ * 手机端只按「收帧时刻 + 本地外推」渲染，故这里钉住主进程侧的语义：
+ *
+ *  ① 空闲→忙碌跳变盖章（running/awaiting/投递在途），**已忙碌不重盖**
+ *     （steer / 排队续发 / 后台续跑重盖会让时长永远从 0 起）；
+ *  ② 收表点覆盖三类收尾：非运行态状态回落、turn.ended（含 `background`
+ *     这类**不落 idle** 的挂起收尾）、投递在途收口而引擎未回运行态；
+ *  ③ 无活跃回合返回 undefined（消费侧回落文字，绝不显示可能失真的数字）。
+ */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
+
+import { SessionManager } from './SessionManager';
+
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+
+const dirs: string[] = [];
+const managers: SessionManager[] = [];
+afterEach(async () => {
+  for (const sm of managers.splice(0)) await sm.flushMessageWrites().catch(() => undefined);
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'sm-turnclock-'));
+  dirs.push(state.dir);
+});
+
+function makeSM(): SessionManager {
+  const sm = new SessionManager(
+    { get: () => ({ cnyRate: 7.2, workspaces: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    { entries: () => [], record: () => undefined } as never,
+  );
+  managers.push(sm);
+  return sm;
+}
+
+function metaOf(id: string, engine: EngineId = 'dsh'): SessionMeta {
+  return {
+    id,
+    engine,
+    title: id,
+    cwd: '',
+    chatMode: 'chat',
+    modelId: 'deepseek-chat',
+    permissionMode: 'default',
+    planMode: false,
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 1,
+    pinned: false,
+  } as SessionMeta;
+}
+
+/** 私有面单点取用（测试接缝：成员名与实现同步由本文件的断言覆盖）。 */
+interface SmInternals {
+  sessions: Map<string, { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }>;
+  onEngineEvent: (sessionId: string, event: EngineEvent) => void;
+  /** 真路径在 prompt 派发链；测试直驱以覆盖「投递在途」窗口。 */
+  dispatchingBegin: (sessionId: string) => void;
+  dispatchingEnd: (sessionId: string) => void;
+}
+
+function internals(sm: SessionManager): SmInternals {
+  return sm as unknown as SmInternals;
+}
+
+function injectSession(sm: SessionManager, id: string, metaPatch?: Partial<SessionMeta>): void {
+  internals(sm).sessions.set(id, {
+    meta: { ...metaOf(id), ...metaPatch },
+    adapter: null,
+    adapterLastUsedAt: Date.now(),
+    bgAlive: 0,
+    bgPending: 0,
+  });
+}
+
+const statusEvent = (status: SessionMeta['status']): EngineEvent => ({ type: 'session.status', status });
+
+describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
+  it('无活跃回合：turnElapsedFor 返回 undefined（消费侧回落文字，不编造数字）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    expect(sm.turnElapsedFor('s1')).toBeUndefined();
+    expect(sm.turnElapsedFor('nope')).toBeUndefined();
+  });
+
+  it('running 开表且已流逝毫秒随时间推进（收帧对表基准）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      expect(sm.turnElapsedFor('s1')).toBe(0);
+      vi.advanceTimersByTime(3_500);
+      expect(sm.turnElapsedFor('s1')).toBe(3_500);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 已忙碌不重盖：running 期间的重复 status / turn.started 不推后起点', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      vi.advanceTimersByTime(5_000);
+      // 工具续跑等场景引擎会重发 running / turn.started —— 起点必须原地不动。
+      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      internals(sm).onEngineEvent('s1', { type: 'turn.started', turnId: 2 });
+      expect(sm.turnElapsedFor('s1')).toBe(5_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('awaiting（等待授权）保持开表：用户在审批卡上停留的时间算本轮', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      vi.advanceTimersByTime(2_000);
+      internals(sm).onEngineEvent('s1', statusEvent('awaiting'));
+      expect(sm.turnElapsedFor('s1')).toBe(2_000);
+      vi.advanceTimersByTime(1_000);
+      expect(sm.turnElapsedFor('s1')).toBe(3_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('非运行态状态回落收表（idle/error/closed 三态）', () => {
+    for (const status of ['idle', 'error', 'closed'] as const) {
+      const sm = makeSM();
+      injectSession(sm, 's1');
+      internals(sm).onEngineEvent('s1', statusEvent('running'));
+      expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
+      internals(sm).onEngineEvent('s1', statusEvent(status));
+      expect(sm.turnElapsedFor('s1'), `status=${status} 应收表`).toBeUndefined();
+    }
+  });
+
+  it('★ turn.ended 收表：background 挂起收尾不落 idle，只有它能把胶囊停住', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    internals(sm).onEngineEvent('s1', { type: 'turn.ended', turnId: 1, stopReason: 'background', backgroundPending: true });
+    expect(sm.turnElapsedFor('s1')).toBeUndefined();
+    // 挂起期间会话状态仍是 running（引擎侧后台任务在跑）—— 起点已清，不得复活。
+    expect(sm.turnElapsedFor('s1')).toBeUndefined();
+  });
+
+  it('★ 投递在途开表 / 收口而引擎未回运行态时收表（启动失败窗口不留下永久时长）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    internals(sm).dispatchingBegin('s1');
+    expect(sm.turnElapsedFor('s1')).toBe(0);
+    internals(sm).dispatchingEnd('s1');
+    expect(sm.turnElapsedFor('s1')).toBeUndefined();
+  });
+
+  it('投递收口但回合仍在跑（running）：起点保留，不被 dispatchingEnd 误清', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    internals(sm).dispatchingBegin('s1');
+    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    internals(sm).dispatchingEnd('s1');
+    expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
+  });
+
+  it('会话删除清表（防 id 复用时把陈旧起点算给新会话）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+    internals(sm).onEngineEvent('s1', statusEvent('running'));
+    expect(sm.turnElapsedFor('s1')).not.toBeUndefined();
+    await sm.delete('s1');
+    expect(sm.turnElapsedFor('s1')).toBeUndefined();
+  });
+});

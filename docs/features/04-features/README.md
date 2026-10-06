@@ -65,7 +65,7 @@
 | 4.67 手机端图片附件 MIME 兼容（HEIC + Android 空 MIME 走 canvas 解码探测） | [04-67-mobile-image-mime-compat.md](04-67-mobile-image-mime-compat.md) |
 | 4.68 手机端 ＋ 菜单图片附件入口（系统相册唤起 + 多图发送） | [04-68-mobile-image-attachments.md](04-68-mobile-image-attachments.md) |
 | 4.69 手机端初始加载量提升（100 → 400）+ 渲染管线 memo 失效修复 | [04-69-mobile-perf-initial-load.md](04-69-mobile-perf-initial-load.md) |
-| 4.53 手机 PWA 远程控制主模块（架构 + 桌面九件套 + GCP 中继 + 协议 SSOT + 设备迁移票 + 附件上传 + 远程目录浏览 + 连接稳定性；与 04-54 / 04-60-04-69 各手机端 UX 模块配套） | [04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) |
+| 4.53 手机 PWA 远程控制主模块（架构 + 桌面九件套 + GCP 中继 + 协议 SSOT + 设备迁移票 + 附件上传 + 远程目录浏览 + 连接稳定性 + 顶栏「执行中」胶囊改显执行时长（主进程回合计时台账 + `runtime.turnElapsedMs` 投影 + 收帧锚点本地外推，§44）；与 04-54 / 04-60-04-69 各手机端 UX 模块配套） | [04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) |
 | 4.70 手机端 Composer 同构（控件行瘦身 ＋菜单收纳权限/Plan + 一体化卡片结构 + 模型显示去 provider 前缀 + closed 非终态语义对齐桌面） | [04-70-mobile-composer-parity.md](04-70-mobile-composer-parity.md) |
 | 4.71 手机端会话列表左滑归档手势（方向锁 / 橡皮筋 / 过半归档 / busy 弹性墙 / flick 补判 + 桌面 `session.setArchived` RPC 含赛马 busy 拦截；store 乐观移除 + 失败两路 toast 回滚 · 归档在途回声 5s 墓碑与请求代次乱序让位根治 · 契约 287） | [04-71-mobile-swipe-to-archive.md](04-71-mobile-swipe-to-archive.md) |
 | 4.72 手机 PWA 冷启动落配对页路由收口（「有 token + #pair」反向守卫 + manifest `start_url` `./#home` + 迁移码设备名优先用填写名） | [04-72-mobile-pwa-coldstart-route.md](04-72-mobile-pwa-coldstart-route.md) |

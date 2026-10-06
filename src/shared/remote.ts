@@ -946,6 +946,10 @@ export interface SessionRuntimeView {
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
+  /** 本轮执行已流逝毫秒（主进程 `SessionManager` 盖章的回合起点算起；无活跃
+   *  回合/旧桌面缺省）。手机端顶栏「执行中」胶囊据此显示时长 —— **不裸减
+   *  对方时钟**（契约 44）：消费侧以收帧时刻为锚点本地外推，本字段只作对表基准。 */
+  turnElapsedMs?: number;
   /** 影子 git 判拒（工作区级能力状态：该工作区改动无法回退）。手机端
    *  ShadowGitPill 的数据源；缺省 = 未拒用。与 bg 同源：事件喂值 + 冷启动
    *  回落 SessionManager 的进程内记忆（事件在连接之前发生过也能补上）。 */

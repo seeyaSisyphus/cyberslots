@@ -41,6 +41,7 @@ import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
+import { fmtTurnElapsed } from '@shared/format';
 import type { UnifiedMessage } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
 import type { WebViewState } from '@shared/webBrowser';
@@ -1031,15 +1032,6 @@ function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boo
       </span>
     </div>
   );
-}
-
-/** 「执行中」旁的本轮计时：整数秒，满分钟走 1m05s 表款（补零稳宽）。
- *  与 MessageList 的 fmtElapsed（活动窗一位小数、防「Thought for 0s」）
- *  口径不同，独立成函数不改共享行为。 */
-function fmtTurnElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  if (s < 60) return `${s}s`;
-  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
 }
 
 /**
