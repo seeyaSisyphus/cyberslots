@@ -46,6 +46,7 @@ import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { copyText } from '../services/clipboard';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemKey, type MessageWindow } from '../pages/messageWindow';
 
 /** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
@@ -191,6 +192,8 @@ export default function SideChatOverlay({
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
   const setDraftImages = useRemoteStore((s) => s.setDraftImages);
   const images = draftImages ?? [];
+  /** 分支会话引擎的图片张数额度（omp=5，其余=10；与主会话同一真源）。 */
+  const imageLimit = imageLimitForEngine(branch?.engine);
   const setImages = useCallback(
     (update: Parameters<typeof setDraftImages>[1]): void => {
       setDraftImages(sessionId, update);
@@ -721,6 +724,14 @@ export default function SideChatOverlay({
   );
 
   const doSend = async (text: string, imgs?: LocalImage[]): Promise<void> => {
+    // 发送前统一判据：不可发送时不撤草稿、不创建乐观气泡。
+    const draftIssue = imageDraftIssue(imgs ?? [], branch?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (draftIssue) {
+      if (draftIssue === 'processing') toast(isZh ? '图片处理中，请稍候' : 'Processing images…');
+      else if (draftIssue === 'count') toast(isZh ? `最多 ${imageLimitForEngine(branch?.engine)} 张` : `Max ${imageLimitForEngine(branch?.engine)}`);
+      else toast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+      return;
+    }
     // nonce 一次一换：连续发送同文本不命中服务端 120s 去重（同 SessionPage）。
     const nonce = crypto.randomUUID();
     setSending(true);
@@ -764,6 +775,8 @@ export default function SideChatOverlay({
       else if (code === 4003) toast(isZh ? '会话已关闭' : 'Session closed');
       else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) {
         toast(isZh ? '图片过大或格式不支持' : 'Image too large or unsupported');
+      } else if (code === -32602 && err instanceof RpcError && err.message.includes('frame_too_large')) {
+        toast(isZh ? '内容过大，请分两条发送' : 'Message too large — split it up');
       } else toast(isZh ? '发送失败，请重试' : 'Send failed, please retry');
     } finally {
       setSending(false);
@@ -777,8 +790,12 @@ export default function SideChatOverlay({
       text = completeVoiceFinish().trim();
     }
     if (!tailLoaded || (!text && images.length === 0) || busy) return;
-    if (images.some((im) => !im.dataBase64)) {
-      toast(isZh ? '图片处理中，请稍候' : 'Processing images…');
+    // 发送前统一判据（张数/编码完成/体积）：超限保留草稿并阻止发送。
+    const draftIssue = imageDraftIssue(images, branch?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (draftIssue) {
+      if (draftIssue === 'processing') toast(isZh ? '图片处理中，请稍候' : 'Processing images…');
+      else if (draftIssue === 'count') toast(isZh ? `最多 ${imageLimitForEngine(branch?.engine)} 张` : `Max ${imageLimitForEngine(branch?.engine)}`);
+      else toast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
       return;
     }
     haptics.impact('light');
@@ -1190,7 +1207,7 @@ export default function SideChatOverlay({
             pointerEvents: 'none',
           }}
           onChange={(e) => {
-            addImageFiles(e.target.files, images, setImages, toast);
+            addImageFiles(e.target.files, images, setImages, toast, { limit: imageLimit });
             e.target.value = ''; // 允许连续选择同一张
           }}
         />
@@ -1244,7 +1261,7 @@ export default function SideChatOverlay({
               if (imageItems.length > 0) {
                 e.preventDefault();
                 const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
-                addImageFiles(files, images, setImages, toast);
+                addImageFiles(files, images, setImages, toast, { limit: imageLimit });
               }
             }}
             onKeyDown={(e) => {

@@ -13,7 +13,7 @@ const WHITELIST_MIME = /^image\/(png|jpeg|webp|gif)$/;
 // 任何阶段 onerror：撤回该 slot + toast「该图片格式不支持」
 ```
 
-**canvas 尺寸收敛**：长边 > 2048 时按比例缩（`scale = min(1, 2048/max(w,h))`），避免 iPhone Live Photo 长边 4032px 进列后服务端再被压；服务端 5MB 上限（`MAX_IMAGES_BASE64_TOTAL`）按 base64 ≈ 4/3 × 字节估算（`f.size * 1.4`）。
+**canvas 尺寸收敛**：长边 > 2048 时按比例缩（`scale = min(1, 2048/max(w,h))`），避免 iPhone Live Photo 长边 4032px 进列后服务端再被压；体积按 base64 ≈ 4/3 × 字节估算（`f.size * 1.4`），额度真源见 [04-68](04-68-mobile-image-attachments.md)（2026-10-05 起普通会话 7MiB / omp 5 张、其余 10 张）。
 
 ## 空 MIME 放行
 
@@ -32,9 +32,9 @@ if (f.type && !f.type.startsWith('image/')) {
 
 ## 上限与反馈
 
-- 单次最多 `MAX_IMAGES = 6` 张（与服务端 `rpcHandler` 校验同口径）
-- base64 总和上限 5MB（`MAX_IMAGES_BASE64_TOTAL`）
-- 超上限 toast：「最多 6 张」/「图片总体积过大」（白名单先入列、超过的跳过、不打断已有队列）
+- 张数额度已改**按引擎取**（`@shared/mobileImagePolicy`：omp 5 张、其余 10 张），与服务端 `rpcHandler` 同源（2026-10-05 收口，详见 [04-68](04-68-mobile-image-attachments.md)）
+- base64 总和上限 7MiB（普通会话）/ 5MiB（赛马）
+- 超上限时**保留草稿**并阻止发送（张数超限提示「最多 N 张」；体积超限先静默降档，仍超提示移除或分条），不再静默跳过已选图片
 
 ## 验证
 

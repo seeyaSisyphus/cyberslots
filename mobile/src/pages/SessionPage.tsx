@@ -36,14 +36,14 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
 import { hasVisibleActivity } from '@shared/turnFold';
-import { fmtTurnElapsed } from '@shared/format';
 import { mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
 import { haptics } from '../services/haptics';
 import { isJumpLockActive, setJumpLockActive } from '../services/jumpLockSignal';
-import { addImageFiles, cacheUserImages, getCachedUserImages, MAX_IMAGES, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SelectionViewSheet, type SelectionViewTarget } from '../components/SelectionViewSheet';
@@ -321,30 +321,6 @@ function anchorPoint(el: HTMLElement | null): { top: number; left: number; botto
     bottom: r.bottom + fix(dy),
     right: r.right + fix(dx),
   };
-}
-
-/** 顶栏「执行中」胶囊的时长位（替代该阶段的「执行中」文字）。
- *
- *  锚点 = 主进程投影的**已流逝毫秒**（收帧那一刻对表），显示值按本地时钟外推 ——
- *  双端时钟不保证对齐（契约 44：严禁裸减对方时钟），本地只负责「从对表点起每秒
- *  加一秒」。锚点缺失（旧桌面 / 引擎未回状态 / 无活跃回合）回落原「执行中」文字：
- *  宁可显示语义、绝不显示可能失真的数字。
- *
- *  组件只在「执行」分支挂载（派发中/排队中/启动中各有自己的文字），故锚点天然
- *  随每次进入执行态重置，不需要跨回合失效逻辑。 */
-function TurnElapsedLabel({ elapsedMs, fallback }: { elapsedMs: number | undefined; fallback: string }): JSX.Element {
-  const [, tick] = useState(0);
-  // 渲染期重锚（React 官方「派生 state」模式）：elapsedMs 变化 = 新帧 = 重新对表。
-  const anchorRef = useRef<{ src: number | undefined; at: number }>({ src: elapsedMs, at: Date.now() });
-  if (anchorRef.current.src !== elapsedMs) anchorRef.current = { src: elapsedMs, at: Date.now() };
-  useEffect(() => {
-    if (elapsedMs === undefined) return;
-    const id = setInterval(() => tick((n) => n + 1), 1000);
-    return () => clearInterval(id);
-  }, [elapsedMs]);
-  if (elapsedMs === undefined) return <>{fallback}</>;
-  const a = anchorRef.current;
-  return <span className="font-mono tabular-nums">{fmtTurnElapsed(elapsedMs + (Date.now() - a.at))}</span>;
 }
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
@@ -1451,6 +1427,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [jumping, setJumping] = useState(false);
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
+  /** 当前会话引擎的图片张数额度（omp=5，其余=10；单一真源 @shared/mobileImagePolicy）。 */
+  const imageLimit = imageLimitForEngine(session?.engine);
   // dsh 会话头部的模式徽标文案：模式是会话身份（引擎跑过首回合即锁死、无事后切换入口），
   // 手机端没有 hover 可用 → 模式名必须外显。名字走 `@shared/dshPresets`：内置四档在
   // roster 里没有 name，由本程序按 id 查字典（清单缺席也能显示「极简模式」）；用户自建
@@ -3834,24 +3812,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       (session.status === 'starting' ||
         (!!dispatching[sessionId] && session.status !== 'running' && session.status !== 'awaiting')));
 
-  // 顶栏胶囊的语义标签（屏幕阅读器/长按提示）：视觉位可能被时长数字占用，
-  // 无障碍名恒为当前阶段词。
-  const busyLabel = sending
-    ? isZh
-      ? '派发中'
-      : 'Sending'
-    : enqueuing
-      ? isZh
-        ? '排队中'
-        : 'Queued'
-      : engineStarting
-        ? isZh
-          ? '启动中'
-          : 'Starting'
-        : isZh
-          ? '执行中'
-          : 'Running';
-
   // ── worktree 合流（桌面 WorktreeMergeBar/Panel 的移动端同构）──
   // 输入框上方 rails 行条（有待合流提交/冲突解决中时浮现，点按开合流抽屉）+
   // 顶栏 worktree 徽标入口。precheck 只读探测：挂载 + 回合收尾（invalidate 计数
@@ -4250,6 +4210,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     fileAtts?: string[],
   ): Promise<{ ok: boolean; code?: number; nonce?: string }> => {
     if (!session) return { ok: false };
+    // 发送前统一判据（张数/编码完成/体积）：不可发送时绝不清空草稿、不创建乐观气泡。
+    const draftIssue = imageDraftIssue(imgs ?? [], session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (draftIssue) {
+      if (!silentError) {
+        if (draftIssue === 'processing') showToast('图片处理中，请稍候');
+        else if (draftIssue === 'count') showToast(isZh ? `最多 ${imageLimitForEngine(session.engine)} 张` : `Max ${imageLimitForEngine(session.engine)}`);
+        else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+      }
+      return { ok: false, code: -32602 };
+    }
     // 每次新的发送都生成新 nonce；nonceOverride 仅用于「不确定是否送达」的
     // 超时重试复用原 nonce。旧实现按 text|图数 复用 nonce，会让连续发送的
     // 同文本消息命中服务端 120s 去重，第二条被静默吞掉。
@@ -4309,6 +4279,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 发送类文本已无产品级字数上限（2026-09-28）；撞到传输层护栏（8M 字符）
         // 属异常，必须如实报出原因而不是笼统的「发送失败」。
         else if (code === -32602 && err instanceof RpcError && err.message.includes('text too long')) showToast(isZh ? '内容过长，超出单条消息上限' : 'Message too long');
+        else if (code === -32602 && err instanceof RpcError && err.message.includes('frame_too_large')) showToast(isZh ? '内容过大，请分两条发送' : 'Message too large — split it up');
         else if (code !== 4009) showToast('发送失败，请重试'); // 4009 由调用方转排队
       }
       return { ok: false, code, nonce };
@@ -4351,6 +4322,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const sendGoal = async (text: string): Promise<void> => {
     const imgs = images;
     const files = fileChips;
+    // 与 send() 同判据：目标提交同样不得在超配额/未编码完成时清空草稿。
+    const goalIssue = imageDraftIssue(imgs, session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (goalIssue) {
+      if (goalIssue === 'processing') showToast('图片处理中，请稍候');
+      else if (goalIssue === 'count') showToast(isZh ? `最多 ${imageLimitForEngine(session?.engine)} 张` : `Max ${imageLimitForEngine(session?.engine)}`);
+      else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
+      return;
+    }
     setImages([]);
     setDraftFiles(sessionId, []);
     setInput('');
@@ -4458,8 +4437,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       text = completeVoiceFinish(explicitText !== undefined ? explicitText : input).trim();
     }
     if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0 && fileChips.length === 0) || !session || sending || enqueuing) return;
-    if (images.some((im) => !im.dataBase64)) {
-      showToast('图片处理中，请稍候');
+    // 发送前统一判据（张数/编码完成/体积）：超限时保留草稿并阻止发送，绝不静默丢图。
+    const draftIssue = imageDraftIssue(images, session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (draftIssue) {
+      if (draftIssue === 'processing') showToast('图片处理中，请稍候');
+      else if (draftIssue === 'count') showToast(isZh ? `最多 ${imageLimitForEngine(session.engine)} 张` : `Max ${imageLimitForEngine(session.engine)}`);
+      else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
       return;
     }
     const asGoal = goalMode;
@@ -4570,6 +4553,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     localDispatchInFlightRef.current = head.id;
     /** goal 队列项补发：走 session.goalSet（引擎原生 Goal），nonce 去重语义同 send。 */
     const resendGoal = async (): Promise<{ ok: boolean; code?: number }> => {
+      // 排队期间可能切换引擎：补发前按**当前**引擎重新判定，超配额则确定性失败
+      // （由调用方按 -32602 回填输入框，绝不静默送给 omp 后被裁旧图）。
+      if (imageDraftIssue(head.imageDatas ?? [], session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX })) {
+        return { ok: false, code: -32602 };
+      }
       try {
         await client.call('session.goalSet', {
           sessionId,
@@ -5192,23 +5180,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           )}
         </div>
         {busy && (
-          <span
-            className="flex shrink-0 items-center gap-1.5 text-[11px]"
-            style={{ color: 'var(--ink-soft)' }}
-            aria-label={busyLabel}
-            title={busyLabel}
-          >
-            <BrandSpinner size={12} color="var(--accent)" />{' '}
-            {sending ? (
-              isZh ? '派发中' : 'Sending'
-            ) : enqueuing ? (
-              isZh ? '排队中' : 'Queued'
-            ) : engineStarting ? (
-              isZh ? '启动中' : 'Starting'
-            ) : (
-              // 执行态：显示本轮时长（替代「执行中」文字；锚点缺失才回落文字）。
-              <TurnElapsedLabel elapsedMs={runtime?.turnElapsedMs} fallback={isZh ? '执行中' : 'Running'} />
-            )}
+          <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+            <BrandSpinner size={12} color="var(--accent)" /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
           </span>
         )}
 
@@ -5748,7 +5721,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               if (imageItems.length > 0) {
                 e.preventDefault();
                 const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
-                addImageFiles(files, images, setImages, showToast);
+                addImageFiles(files, images, setImages, showToast, { limit: imageLimit });
               }
             }}
             onKeyDown={(e) => {
@@ -5838,7 +5811,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           </span>
                           <span className="min-w-0 flex-1 text-ink">{isZh ? '相册图片' : 'Photos'}</span>
                           <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                            {isZh ? `最多 ${MAX_IMAGES} 张` : `Max ${MAX_IMAGES}`}
+                            {isZh ? `最多 ${imageLimit} 张` : `Max ${imageLimit}`}
                           </span>
                         </button>
 
@@ -6244,7 +6217,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           pointerEvents: 'none',
         }}
         onChange={(e) => {
-          addImageFiles(e.target.files, images, setImages, showToast);
+          addImageFiles(e.target.files, images, setImages, showToast, { limit: imageLimit });
           e.target.value = ''; // 允许连续选择同一张
         }}
       />
@@ -6648,7 +6621,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }}
         hasImages={images.length > 0}
         hasFiles={fileChips.length > 0}
-        onPasteImages={(files) => addImageFiles(files, images, setImages, showToast)}
+        onPasteImages={(files) => addImageFiles(files, images, setImages, showToast, { limit: imageLimit })}
         sttAvailable={Boolean(settings?.stt?.enabled)}
         sttActive={sttActive}
         sttReady={sttReady}

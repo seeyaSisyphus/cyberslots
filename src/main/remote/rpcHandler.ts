@@ -76,6 +76,7 @@ import {
   type RemoteScreencastSnapshotResult,
   type RemoteScreencastUnlockResult,
 } from '@shared/remote';
+import { imageLimitForEngine, raceImageLimitForEngines, MOBILE_IMAGE_BASE64_MAX, RACE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { sanitizeContextFallbackRules } from '@shared/contextFallback';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
@@ -140,7 +141,11 @@ export function remoteTerminalKey(sessionId: string): string {
   return REMOTE_TERMINAL_PREFIX + sessionId;
 }
 
-/** session.send 附件上限：6 张 / base64 合计 ≤ 5MB（host ws maxPayload 8MB 内）。 */
+/** 定时任务附件上限：6 张 / base64 合计 ≤ 5MB（cron 路径专用，保持原口径）。
+ *  注意：这不是「8MB 单帧」的产物 —— host ws 的**解压后**硬闸是 32MiB
+ *  （`src/main/remote/relayLeg.ts` 的 maxPayload ⇄ `resources/relay-server/relay.js`
+ *  的 MAX_PAYLOAD）。session.send 系会话图片额度已改走 @shared/mobileImagePolicy
+ *  （引擎感知：omp 5 张 / 其余 10 张，7MiB）。 */
 const MAX_ATTACHMENTS = 6;
 const MAX_ATTACHMENTS_BASE64_TOTAL = 5 * 1024 * 1024;
 /** session.send 系 fileAttachments（文件魔法贴路径）上限：单条消息最多引用 20 个文件。 */
@@ -1432,7 +1437,14 @@ export class RpcHandler {
     }
 
     // 图片附件：复用 session.send 同一条落盘/校验链路（仅图片）。
-    const attachmentPaths = await this.ingestAttachments(meta.id, params.images);
+    // 额度按**实际收图的角色**取：赛马图片只随选手（A/B + 可选 C）的规划回合下发
+    // （RaceOrchestrator 的 g.attachments 只进 runRacerTurn；runPreJudge 不传附件），
+    // 任一收图选手为 omp 时整场按 5 张收口（omp 对超预算图片静默裁旧图，必须客户端先拦）。
+    const raceRacerEngines = [cfg.racerA?.engine, cfg.racerB?.engine, cfg.racerC?.engine];
+    const attachmentPaths = await this.ingestAttachments(meta.id, params.images, {
+      count: raceImageLimitForEngines(raceRacerEngines),
+      base64: RACE_IMAGE_BASE64_MAX,
+    });
 
     // 上下文摘录：新版客户端自己生成并随请求传入（用户在发令面板逐条勾选/编辑过）。
     // 参数**存在即为权威**——传空串 = 用户关掉了携带，绝不回落自动生成；
@@ -2355,7 +2367,7 @@ export class RpcHandler {
     // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
     const fileRefPaths = this.ingestFileAttachments(meta, params.fileAttachments);
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
       ...fileRefPaths,
     ];
 
@@ -2433,7 +2445,7 @@ export class RpcHandler {
     if (existing) return existing.promise;
     const goalFileRefPaths = this.ingestFileAttachments(meta, params.fileAttachments);
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
       ...goalFileRefPaths,
     ];
     const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
@@ -2530,11 +2542,25 @@ export class RpcHandler {
       });
   }
 
-  /** session.send attachments 校验 + 落盘。缺省/空数组 → []；非法即抛 RemoteError。 */
-  private async ingestAttachments(sessionId: string, raw: unknown): Promise<string[]> {
+  /** 手机端图片附件校验 + 落盘。缺省/空数组 → []；非法即抛 RemoteError。
+   *
+   *  额度**不再写死**：会话路径传 `{ count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX }`，
+   *  赛马路径传 `{ count: raceImageLimitForEngines(...), base64: RACE_IMAGE_BASE64_MAX }` ——
+   *  张数/体积判据的唯一真源是 `@shared/mobileImagePolicy`。省略 limits 时保持旧的
+   *  6 张 / 5MiB 口径（cron 等既有调用方行为不变）。
+   *
+   *  两类拒绝的语义必须保持可区分且**先于任何落盘/消息落账**：张数溢出
+   *  `invalid_params: too many attachments`；字节溢出 `attachment_too_large`。 */
+  private async ingestAttachments(
+    sessionId: string,
+    raw: unknown,
+    limits: { count?: number; base64?: number } = {},
+  ): Promise<string[]> {
     if (raw === undefined || raw === null) return [];
     if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: attachments');
-    if (raw.length > MAX_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many attachments');
+    const countLimit = limits.count ?? MAX_ATTACHMENTS;
+    const base64Limit = limits.base64 ?? MAX_ATTACHMENTS_BASE64_TOTAL;
+    if (raw.length > countLimit) throw new RemoteError(-32602, 'invalid_params: too many attachments');
     let total = 0;
     const items: RemoteAttachmentInput[] = [];
     for (const it of raw) {
@@ -2542,7 +2568,7 @@ export class RpcHandler {
       const data = typeof (it as { dataBase64?: unknown })?.dataBase64 === 'string' ? (it as { dataBase64: string }).dataBase64 : '';
       if (!isAllowedImageMime(mime) || !data) throw new RemoteError(-32602, 'invalid_params: attachment');
       total += data.length;
-      if (total > MAX_ATTACHMENTS_BASE64_TOTAL) throw new RemoteError(-32602, 'attachment_too_large');
+      if (total > base64Limit) throw new RemoteError(-32602, 'attachment_too_large');
       items.push({ mime, dataBase64: data });
     }
     try {
@@ -2595,7 +2621,7 @@ export class RpcHandler {
     // 走 setGoalTo 而非普通 prompt —— 与桌面 Composer 目标模式 busy 入队同语义。
     const goal = params.goal === true;
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
       ...this.ingestFileAttachments(meta, params.fileAttachments),
     ];
     // ack 红线：必须等渲染层实际应用队列变更（桌面队列是唯一权威：可见/outbox
@@ -2643,7 +2669,7 @@ export class RpcHandler {
     const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
     if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
       ...this.ingestFileAttachments(meta, params.fileAttachments),
     ];
     const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined);

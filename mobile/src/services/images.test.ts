@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRemoteStore } from '../store/remoteStore';
 import type { LocalImage } from '../store/remoteStore';
-import { addImageFiles, sendTimeoutMs } from './images';
+import { addImageFiles, sendTimeoutMs, IMAGE_SILENT_MAX_SIDE } from './images';
 
 describe('addImageFiles - 草稿图片与自包含 DataURL 保留', () => {
   const origCreate = URL.createObjectURL;
@@ -150,5 +150,74 @@ describe('sendTimeoutMs - 文本体积计入超时缩放', () => {
   it('不传文本时行为与旧口径逐字一致（向后兼容）', () => {
     expect(sendTimeoutMs(undefined)).toBe(15_000);
     expect(sendTimeoutMs([{ dataBase64: 'a'.repeat(1_000_000) }])).toBe(23_000);
+  });
+});
+
+/**
+ * 引擎感知配额与「超体积不丢图」回归（2026-10 改造）。
+ *
+ * 判据真源在 @shared/mobileImagePolicy（已由 src/shared/mobileImagePolicy.test.ts 覆盖
+ * 纯函数边界）；本组用例锁住选图入口真的接上了限额与降档纪律：
+ *  - 超过传入 limit 时不把 slice 结果伪装成全部选中；
+ *  - 超体积时**保留**该图（旧实现会撤下），并允许降到静默下限 1568。
+ */
+describe('addImageFiles - 引擎感知张数与超体积保留', () => {
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+
+  beforeEach(() => {
+    URL.createObjectURL = vi.fn((file: Blob) => `blob:quota-${file instanceof File ? file.name : 'blob'}`);
+    URL.revokeObjectURL = vi.fn();
+  });
+  afterEach(() => {
+    URL.createObjectURL = origCreate;
+    URL.revokeObjectURL = origRevoke;
+  });
+
+  it('limit=5（omp）时第 6 张不进入草稿，并明确提示', () => {
+    let state: LocalImage[] = [];
+    const setImages = vi.fn((update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])) => {
+      state = typeof update === 'function' ? update(state) : update;
+    });
+    const toast = vi.fn();
+    const files = Array.from({ length: 6 }, (_, i) => new File(['x'], `p${i}.png`, { type: 'image/png' }));
+
+    addImageFiles(files, state, setImages, toast, { limit: 5 });
+
+    expect(state.length).toBe(5);
+    expect(toast).toHaveBeenCalledWith('最多 5 张');
+  });
+
+  it('limit=10 时 10 张全部进入草稿，无越界提示', () => {
+    let state: LocalImage[] = [];
+    const setImages = vi.fn((update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])) => {
+      state = typeof update === 'function' ? update(state) : update;
+    });
+    const toast = vi.fn();
+    const files = Array.from({ length: 10 }, (_, i) => new File(['x'], `p${i}.png`, { type: 'image/png' }));
+
+    addImageFiles(files, state, setImages, toast, { limit: 10 });
+
+    expect(state.length).toBe(10);
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('超体积的 passthrough 图不再被撤下：草稿保留、给出体积提示', () => {
+    let state: LocalImage[] = [];
+    const setImages = vi.fn((update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])) => {
+      state = typeof update === 'function' ? update(state) : update;
+    });
+    const toast = vi.fn();
+    // 10MB gif：按 1.4 估算 base64 ≈ 14MB > byteLimit(1MiB) → 旧实现直接跳过。
+    const big = new File([new Uint8Array(10 * 1024 * 1024)], 'big.gif', { type: 'image/gif' });
+
+    addImageFiles([big], state, setImages, toast, { limit: 10, byteLimit: 1024 * 1024 });
+
+    expect(state.length).toBe(1);
+    expect(toast).toHaveBeenCalledWith('图片总体积过大');
+  });
+
+  it('静默降档下限就是 1568（不再自动降到更小分辨率）', () => {
+    expect(IMAGE_SILENT_MAX_SIDE).toBe(1568);
   });
 });

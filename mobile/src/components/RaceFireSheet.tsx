@@ -1,7 +1,7 @@
 /**
  * RaceFireSheet — 手机端发起赛马（简化版 P2）：
  * - 六个角色可选引擎/模型/思考深度（默认来自桌面 settings.race）
- * - 仅图片附件，复用 addImageFiles（6 张 / ≤5MB）
+ * - 仅图片附件，复用 addImageFiles（默认 6 张 / ≤5MB；任一收图选手为 omp 时收口到 5 张）
  * - 信任/上下文由桌面 race.create 自动处理，手机无开关
  * - 无草稿：每次打开都从默认配置重新初始化，关闭即丢弃
  */
@@ -25,6 +25,7 @@ import { engineLabel as getEngineLabel, type EngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, triggerImagePicker } from '../services/images';
+import { imageDraftIssue, RACE_IMAGE_BASE64_MAX, raceImageLimitForEngines } from '@shared/mobileImagePolicy';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { Segmented } from './Segmented';
@@ -585,6 +586,15 @@ export default function RaceFireSheet({
   };
 
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
+  // 赛马图片只随规划回合下发给**选手**（RaceOrchestrator 的 runPreJudge/runTurn 均不带
+  // attachments —— 已核源码；racerC 未启用时不算）。任一收图选手为 omp 时按 5 张收口，
+  // 其余保持 6 张（与服务端 race.create 的 raceImageLimitForEngines 同源，不引入更严的假闸）。
+  const raceReceivers = [
+    roles.racerA.engine,
+    roles.racerB.engine,
+    ...(racerC ? [roles.racerC.engine] : []),
+  ];
+  const raceImageLimit = raceImageLimitForEngines(raceReceivers);
   const submit = async (): Promise<void> => {
     if (sending) return;
     let promptText = prompt.trim();
@@ -598,6 +608,16 @@ export default function RaceFireSheet({
     }
     if (!imagesReady) {
       showToast(t('raceFireImageProcessing'));
+      return;
+    }
+    // 赛马图片配额（张数/体积）：超限时保留草稿、不发令。
+    const raceDraftIssue = imageDraftIssue(images, undefined, { limit: raceImageLimit, byteLimit: RACE_IMAGE_BASE64_MAX });
+    if (raceDraftIssue === 'count') {
+      showToast(locale === 'zh' ? `赛马图片最多 ${raceImageLimit} 张` : `Max ${raceImageLimit} race images`);
+      return;
+    }
+    if (raceDraftIssue === 'bytes') {
+      showToast(locale === 'zh' ? '图片总体积过大，请移除部分图片' : 'Images are too large — remove some');
       return;
     }
     setSending(true);
@@ -760,7 +780,7 @@ export default function RaceFireSheet({
                 pointerEvents: 'none',
               }}
               onChange={(e) => {
-                addImageFiles(e.target.files, images, setImages, showToast);
+                addImageFiles(e.target.files, images, setImages, showToast, { limit: raceImageLimit, byteLimit: RACE_IMAGE_BASE64_MAX });
                 e.target.value = '';
               }}
             />
