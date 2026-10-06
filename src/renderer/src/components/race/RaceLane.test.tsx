@@ -94,4 +94,37 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     expect(contentBox?.className).toContain('pt-3');
     expect(contentBox?.className).toContain('px-3');
   });
+
+  it('hideHeader 与 borderless 模式：隐藏内置标题栏且消除小方盒边框（契约 2）', async () => {
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="DeepSeek · flash"
+          sessionId="sess-builder"
+          running={true}
+          fill
+          hideHeader
+          borderless
+        />,
+      );
+    });
+
+    // 内置标题栏不渲染（无标题与副标题）
+    expect(container.textContent).not.toContain('DeepSeek · flash');
+
+    // 滚动容器不带嵌套边框和背景面板
+    const scrollContainer = container.querySelector('.overflow-y-auto');
+    expect(scrollContainer).not.toBeNull();
+    expect(scrollContainer?.className).not.toContain('border-line');
+    expect(scrollContainer?.className).not.toContain('bg-bg-panel');
+
+    // 内部消息容器仍保持 pb-6 底部留白
+    const contentBox = scrollContainer?.querySelector('.flex.min-w-0.flex-col');
+    expect(contentBox?.className).toContain('pb-6');
+    expect(contentBox?.className).toContain('px-0');
+  });
 });

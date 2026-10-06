@@ -36,6 +36,8 @@ export default function RaceLane({
   finished,
   onZoom,
   anchorMessageId,
+  hideHeader = false,
+  borderless = false,
 }: {
   title: string;
   subtitle: string;
@@ -61,6 +63,10 @@ export default function RaceLane({
   onZoom?: () => void;
   /** 只显示该用户消息起、下一条用户消息前的区间（回看单轮修复）。 */
   anchorMessageId?: string;
+  /** 隐藏泳道内置标题栏（嵌入已有独立标题栏的卡片如 AuditCard 时使用）。 */
+  hideHeader?: boolean;
+  /** 无边框与无独立底衬（直接融入宿主卡片面板背景，避免嵌套框与内边距叠加）。 */
+  borderless?: boolean;
 }): JSX.Element {
   const t = useT();
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
@@ -157,71 +163,73 @@ export default function RaceLane({
 
   return (
     <div className={`flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''}`}>
-      <div className="flex shrink-0 items-center gap-2 px-1 py-2">
-        <span
-          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
-        >
-          {badge ?? title.slice(-1)}
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-semibold text-ink">{title}</div>
-          {/* 引擎/模型/effort 副标题在三人泳道窄道下截断深（右侧状态簇挤压），
-              悬浮给全文兜底 */}
-          <Tip content={subtitle}>
-            <div className="truncate font-mono text-[10.5px] text-ink-faint">{subtitle}</div>
-          </Tip>
-        </div>
-        {/* 右侧状态区 shrink-0 + nowrap：长型号名时由左侧副标题截断让步，
-            状态/中止/剔除按钮永不被挤压换行（CJK 可按字断行，不设防会被压成竖排） */}
-        <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
-          {done ? (
-            t('raceLaneFinished')
-          ) : showBusy ? (
-            <>
-              <BrandSpinner size={11} color="var(--accent)" /> {t('raceLaneRunning')}
-              {turnStart !== undefined && (
-                <span className="tabular-nums">· {fmtElapsed(now - turnStart)}</span>
-              )}
-              {onStop && sessionId && (
-                <Tip content={cancelling ? t('stopping') : t('raceLaneStopTitle')}>
-                  <button
-                    disabled={cancelling}
-                    onClick={onStop}
-                    className="ml-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-                  >
-                    {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />}
-                  </button>
-                </Tip>
-              )}
-            </>
-          ) : (
-            <>
-              <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
-              {onRetry && sessionId && (
-                <Tip content={t('raceLaneRetryTitle')}>
-                  <button
-                    onClick={onRetry}
-                    className="ml-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                  >
-                    <RotateCcw size={10} /> {t('raceRetry')}
-                  </button>
-                </Tip>
-              )}
-            </>
-          )}
-          {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
-          {onZoom && (
-            <Tip content={t('raceZoom')}>
-              <button
-                onClick={onZoom}
-                className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              >
-                <Maximize2 size={13} />
-              </button>
+      {!hideHeader && (
+        <div className="flex shrink-0 items-center gap-2 px-1 py-2">
+          <span
+            className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
+          >
+            {badge ?? title.slice(-1)}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] font-semibold text-ink">{title}</div>
+            {/* 引擎/模型/effort 副标题在三人泳道窄道下截断深（右侧状态簇挤压），
+                悬浮给全文兜底 */}
+            <Tip content={subtitle}>
+              <div className="truncate font-mono text-[10.5px] text-ink-faint">{subtitle}</div>
             </Tip>
-          )}
+          </div>
+          {/* 右侧状态区 shrink-0 + nowrap：长型号名时由左侧副标题截断让步，
+              状态/中止/剔除按钮永不被挤压换行（CJK 可按字断行，不设防会被压成竖排） */}
+          <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
+            {done ? (
+              t('raceLaneFinished')
+            ) : showBusy ? (
+              <>
+                <BrandSpinner size={11} color="var(--accent)" /> {t('raceLaneRunning')}
+                {turnStart !== undefined && (
+                  <span className="tabular-nums">· {fmtElapsed(now - turnStart)}</span>
+                )}
+                {onStop && sessionId && (
+                  <Tip content={cancelling ? t('stopping') : t('raceLaneStopTitle')}>
+                    <button
+                      disabled={cancelling}
+                      onClick={onStop}
+                      className="ml-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+                    >
+                      {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />}
+                    </button>
+                  </Tip>
+                )}
+              </>
+            ) : (
+              <>
+                <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
+                {onRetry && sessionId && (
+                  <Tip content={t('raceLaneRetryTitle')}>
+                    <button
+                      onClick={onRetry}
+                      className="ml-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      <RotateCcw size={10} /> {t('raceRetry')}
+                    </button>
+                  </Tip>
+                )}
+              </>
+            )}
+            {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
+            {onZoom && (
+              <Tip content={t('raceZoom')}>
+                <button
+                  onClick={onZoom}
+                  className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <Maximize2 size={13} />
+                </button>
+              </Tip>
+            )}
+          </div>
         </div>
-      </div>
+      )}
       {pending && sessionId && (
         <div className="mx-1 mb-1.5 shrink-0 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-2">
           <div
@@ -252,7 +260,7 @@ export default function RaceLane({
       <div
         ref={scrollRef}
         onScroll={stick.onScroll}
-        className={`overflow-y-auto overflow-x-hidden rounded-xl border border-line bg-bg-panel ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
+        className={`overflow-y-auto overflow-x-hidden ${borderless ? '' : 'rounded-xl border border-line bg-bg-panel'} ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
           }`}
       >
         {!sessionId || !visible?.length ? (
@@ -268,7 +276,7 @@ export default function RaceLane({
             )}
           </div>
         ) : (
-          <div ref={contentRef} className="flex min-w-0 flex-col gap-3 px-3 pt-3 pb-6 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
+          <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
             <MessageList sessionId={sessionId} messages={visible} />
           </div>
         )}

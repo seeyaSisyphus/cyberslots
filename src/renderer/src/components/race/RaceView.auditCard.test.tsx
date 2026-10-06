@@ -17,6 +17,7 @@ import type { SessionMeta } from '@shared/types';
 
 import { AuditCard } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
 
 const roots: Root[] = [];
 
@@ -121,8 +122,61 @@ describe('AuditCard · 审计中实时进展', () => {
     expect(c.textContent).toContain('正在对照最终方案复查第 3 处越权写入');
     // 静态占位必须彻底消失（否则等于没接上实时流）
     expect(c.textContent).not.toContain('对照最终方案复查执行改动');
+
+    // 单一标题行：外层「🛡 独立审计」，内层不重复展示「审计」小方框标题与副标题（契约 2）
+    const card = c.firstElementChild as HTMLElement;
+    expect(card.className).toContain('overflow-hidden');
+    // 泳道内部滚动容器消除嵌套小方盒边框（borderless）
+    const scrollArea = c.querySelector('.overflow-y-auto');
+    expect(scrollArea).not.toBeNull();
+    expect(scrollArea?.className).not.toContain('border-line');
+    expect(scrollArea?.className).not.toContain('bg-bg-panel');
+
+    // 顶部标题行挂载运行态指示与中止按钮
+    expect(c.textContent).toContain('进行中');
+    const stopBtn = c.querySelector('svg.lucide-square')?.closest('button');
+    expect(stopBtn).not.toBeNull();
+    const cancelSpy = vi.spyOn(useChatStore.getState(), 'cancelSession').mockImplementation(vi.fn());
+    await act(async () => {
+      stopBtn?.click();
+    });
+    expect(cancelSpy).toHaveBeenCalledWith(AUDITOR_SID);
   });
 
+  it('审计进行中：顶部标题行提供 ⤢ 放大入口，打开 LaneZoom 直播/轨迹双页签', async () => {
+    useChatStore.setState({
+      sessions: [auditorMeta('running')],
+      ui: {
+        [AUDITOR_SID]: {
+          hydrated: true,
+          messages: [
+            { id: 'm2', kind: 'text', turnId: 1, text: '正在对照最终方案复查第 3 处越权写入…', streaming: true, createdAt: 11 },
+          ],
+        },
+      },
+    } as never);
+
+    const c = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+    const zoomBtn = c.querySelector('svg.lucide-maximize2')?.closest('button');
+    expect(zoomBtn, '审计进行中必须提供放大入口').not.toBeNull();
+
+    await act(async () => {
+      zoomBtn!.click();
+    });
+
+    // 弹层出现且带「直播 / 轨迹」双页签（LaneZoom），正文可放大观看
+    const overlay = document.querySelector('div.fixed.z-50');
+    expect(overlay).not.toBeNull();
+    expect(overlay!.textContent).toContain('直播');
+    expect(overlay!.textContent).toContain('轨迹');
+    expect(overlay!.textContent).toContain('正在对照最终方案复查第 3 处越权写入');
+
+    // Esc 关闭
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(document.querySelector('div.fixed.z-50')).toBeNull();
+  });
   it('有会话才给泳道：无会话时退回如实的等待态，绝不谎报「已停止」', async () => {
     // `setStage('auditing')` 与 auditor 会话 spawn 之间有真实窗口（中间还夹着
     // changesDigest 的影子快照扫描，可能数秒）。此窗口若无条件渲染 RaceLane，
@@ -149,6 +203,72 @@ describe('AuditCard · 审计中实时进展', () => {
     } as never);
     const withSession = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
     expect(withSession.textContent).not.toContain('对照最终方案复查执行改动');
+  });
+
+  it('审计员已停止时：顶部标题行如实显示「已停止」与「重试当前阶段」入口', async () => {
+    // 用户 ■ 中止（stopReason=cancelled）不进收笔宽限 —— 立即如实显示已停止。
+    useChatStore.setState({
+      sessions: [auditorMeta('idle')],
+      ui: {
+        [AUDITOR_SID]: {
+          hydrated: true,
+          messages: [{ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'cancelled', createdAt: 5 }],
+        },
+      },
+    } as never);
+    const stoppedCard = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+    expect(stoppedCard.textContent).toContain('已停止');
+    expect(stoppedCard.textContent).toContain('重试');
+    const retryBtn = stoppedCard.querySelector('svg.lucide-rotate-ccw')?.closest('button');
+    expect(retryBtn).not.toBeNull();
+    // 重试必须走编排器的「重试当前阶段」（resume），而不是给会话直发「继续」——
+    // 后者是假修复：阶段链不会复活，审计产物也没人收。
+    const resumeSpy = vi.spyOn(useRaceStore.getState(), 'resumeRaceById').mockResolvedValue(undefined);
+    await act(async () => {
+      retryBtn?.click();
+    });
+    expect(resumeSpy).toHaveBeenCalledWith('r-live');
+  });
+
+  it('赛马已被打断（interrupted）时：即使会话状态未知/残留 running 也如实显示「已停止」', async () => {
+    // 审计停摆 / 重启恢复后阶段链已死，主进程落 interrupted；会话 status 可能缺失
+    // （未水合）或残留 running。只看会话状态会把停摆的审计画成「进行中」且无重试入口。
+    const interrupted = { ...liveAuditRace(), interrupted: true, error: '审计员未输出裁决行' } as unknown as RaceGroup;
+    for (const sessions of [[], [auditorMeta('running')]]) {
+      useChatStore.setState({ sessions, ui: { [AUDITOR_SID]: { hydrated: true, messages: [] } } } as never);
+      const c = await mount(<AuditCard race={interrupted} layout="dock" />);
+      expect(c.textContent).toContain('已停止');
+      expect(c.textContent).not.toContain('进行中');
+      expect(c.querySelector('svg.lucide-rotate-ccw')).not.toBeNull();
+    }
+  });
+
+  it('回合正常收笔后的宽限窗内不闪「已停止」（与 RaceLane 同策略）', async () => {
+    // 回合正常收笔（status→idle）与阶段事件（race.audit / 自动重审 / stage 翻转）
+    // 是两条 IPC 链路，前者先到会闪一帧「已停止」再翻下一阶段。宽限 2s 内继续
+    // 按运行态展示；宽限外仍未推进才落「已停止」。
+    vi.useFakeTimers();
+    try {
+      useChatStore.setState({
+        sessions: [auditorMeta('idle')],
+        ui: {
+          [AUDITOR_SID]: {
+            hydrated: true,
+            messages: [{ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'end_turn', createdAt: 5 }],
+          },
+        },
+      } as never);
+      const c = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+      expect(c.textContent).toContain('进行中');
+      expect(c.textContent).not.toContain('已停止');
+      await act(async () => {
+        vi.advanceTimersByTime(2100);
+      });
+      expect(c.textContent).toContain('已停止');
+      expect(c.textContent).not.toContain('进行中');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
