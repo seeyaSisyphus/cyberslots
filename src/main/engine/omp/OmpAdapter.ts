@@ -2233,9 +2233,13 @@ export class OmpAdapter implements EngineAdapter {
     models: OmpTaskModelEntry[],
   ): void {
     const text = content?.text ?? '';
-    // ① Spawned 列表（"- `X` (job `Y`)" 逐行）→ 依序关联未关联槽位的 agent。
+    // ① Spawned 回执 → 依序关联未关联槽位的 agent。两种形态都必须认：
+    //    多 agent 列表 "- `X` (job `Y`)" 逐行；**单 agent** "Spawned agent `X` (job `Y`)."
+    //    （无 "- " 前缀 —— 只含一个任务的 tasks 数组走这条）。漏认单发形态 = 槽位无 agent
+    //    关联 → ⑥ 把「completed + 无 agent」当同步 fan-out 收敛，派发回执被当结果直接
+    //    结算（卡刚派发就成已完成「结果摘要」、父台账随之删除、后续帧漏成幻影父卡）。
     if (text.includes('(job `')) {
-      const spawned = [...text.matchAll(/- `([^`]+)` \(job `[^`]+`\)/g)].map((m) => m[1]!);
+      const spawned = [...text.matchAll(/(?:- |Spawned agent )`([^`]+)` \(job `[^`]+`\)/g)].map((m) => m[1]!);
       let cursor = 0;
       for (const s of slots) {
         if (s.agent !== undefined) continue;
@@ -2854,12 +2858,32 @@ export class OmpAdapter implements EngineAdapter {
 
   /** 启动/重启后的模型对齐：resume 回来的引擎会话保留其持久化模型，期望模型
    *  （构造 meta / 生存期 setModel 更新过的 currentModelId）与引擎实报不符时
-   *  下发 setModel 对齐（失败仅留痕，不阻断启动）。 */
+   *  下发 setModel 对齐（失败不阻断启动，但**必须让用户看见**）。
+   *
+   *  为什么失败要弹 system.notice（2026-10-04 事故）：期望模型不在引擎目录里时
+   *  （目录缓存过期，如 antigravity 的 `claude-opus-5-5-high` 尚未出现在
+   *  `~/.omp/agent/models.db`），`--model` flag 被静默忽略、ACP setModel 报
+   *  「Unknown ACP config option」—— 用户选了 5.5，实际跑在 4.5 上且界面无任何
+   *  异常，白白烧掉另一个模型的额度（与 workbuddy→wb 前缀事故同族，见
+   *  FIX-stale-model-prefix.md）。与 ClaudeAdapter 思考档被拒时弹 notice 同口径：
+   *  引擎侧降级必须可见，不能只留在日志里。 */
   private async reconcileModelAfterStart(desiredModel: string | undefined): Promise<void> {
     if (!desiredModel || desiredModel === this.currentModelId) return;
     const reported = this.currentModelId;
     await this.setModel(desiredModel).catch((err) => {
+      const detail = errorMessage(err);
       log.warn('engine.omp', 'startup model reconcile failed', { sessionId: this.sessionId, desired: desiredModel, reported, err });
+      compatAudit.record('omp', 'rejected-method', 'startup-setModel', { desired: desiredModel, reported, detail });
+      this.emit({
+        type: 'system.notice',
+        turnId: -1,
+        text: L(
+          `⚠ 引擎不接受模型 ${desiredModel}（模型目录里没有该条目），本回合按 ${reported} 运行。` +
+            `请运行 \`omp models refresh\` 刷新目录，或在设置里改用目录中已有的模型。`,
+          `⚠ The engine rejected model ${desiredModel} (not present in its catalog); this session runs as ${reported}. ` +
+            `Run \`omp models refresh\` to refresh the catalog, or pick a model that exists in it.`,
+        ),
+      });
     });
   }
 

@@ -9,6 +9,17 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { open } from 'node:fs/promises';
+import { StringDecoder } from 'node:string_decoder';
+
+import { codexHomeDir } from './codexHome';
+import {
+  extractSubagentTaskPrompt,
+  isForkedRolloutHead,
+  isInsideCodexHome,
+  parseThreadListMeta,
+  type CodexThreadMeta,
+} from './subagentMeta';
 
 import type {
   EngineEvent,
@@ -99,6 +110,30 @@ const V1_ONLY_COLLAB_TOOLS = new Set(['send_input', 'resume_agent', 'close_agent
 /** v2 专有协作工具：出现任意一个即可判定当前 thread 跑在 v2 工具面。 */
 const V2_ONLY_COLLAB_TOOLS = new Set(['send_message', 'followup_task', 'list_agents', 'interrupt_agent']);
 
+/** codex 的**默认角色哨兵**：调用方未指定 `agent_type` 时引擎填这个名字
+ *  （`core/src/agent/role.rs` 的 `DEFAULT_ROLE_NAME`，注释原文「the role name used
+ *  when a caller omits agent_type」）。**它不是类别**，卡面渲染成 `◇ Default` 是纯噪声：
+ *  实测 404 条子线程里 90 条是这个哨兵（另有 263 条 `null` 天然不渲染），而真正携带
+ *  判别信息的是 `explorer` / `worker` 这类。按契约 29（严禁堆叠冗余标签）与契约 236
+ *  （移动端元数据行恒单行、徽标 `shrink-0` 会挤占模型名宽度）在适配层过滤，
+ *  **不动** `subagentPresets` 的角色表（那是设置页角色清单的数据源）。 */
+const DEFAULT_AGENT_ROLE = 'default';
+
+/** 子代理 rollout 取证的单次读取字节上限。 *  **不是数据截断**（契约 225 管的是「内容刀口」，本值管的是「读多少字节就放弃」）：
+ *  实测 fork 型（`fork_turns: all`）rollout 头部有父历史重放，首条 NEW_TASK 最深在
+ *  **1.59 MB**；非 fork 型几乎都在第 9 行（几 KB）。取 4 MiB 覆盖实测最坏值，
+ *  同时防「引擎回报一个超大文件 → 本程序整份读进内存」。 */
+const SUBAGENT_ROLLOUT_READ_MAX_BYTES = 4 * 1024 * 1024;
+/** 单次 read 的分片大小（流式按行扫描，命中即提前返回）。 */
+const SUBAGENT_ROLLOUT_CHUNK_BYTES = 256 * 1024;
+
+/** `thread/list` 元数据拉取的超时（子代理卡是**非关键路径**：超时即静默降级为今天的形态）。 */
+const SUBAGENT_META_TIMEOUT_MS = 8000;
+/** `thread/list` 单页条数（协议默认值附近；分页由 `nextCursor` 驱动）。 */
+const SUBAGENT_META_PAGE_SIZE = 50;
+/** 分页页数上限（病态分页兜底：子代理数量级远低于此，到顶即停不拖死取证路径）。 */
+const SUBAGENT_META_MAX_PAGES = 4;
+
 /** codex multi-agent v2 子代理线程 → 任务卡视图状态。
  *  app-server 把子代理线程的通知复用到同一连接（v2 通知均带 threadId/turnId/
  *  itemId，rust-v0.146.0 协议核实）—— 一律分流到本卡片通道，绝不进父回合
@@ -107,7 +142,11 @@ const V2_ONLY_COLLAB_TOOLS = new Set(['send_message', 'followup_task', 'list_age
 interface SubagentCard {
   /** tool.upsert 锚点 id：`subagent:<agentThreadId>`。 */
   toolCallId: string;
-  /** 代理路径（SubAgentActivity.agentPath，如 /root/audit_xxx）— 卡片标题来源。 */
+  /** 开卡时的本地回合号 —— 迟到元数据帧必须沿用**卡自己的**回合号（`thread/list`
+   *  响应可能跨回合回来，用回填时刻的 `this.turnId` 会把卡折进别的回合）。 */
+  localTurnId: number;
+  /** 代理路径（SubAgentActivity.agentPath，如 /root/audit_xxx）— 卡片标题来源。
+   *  同时是任务书信封 `Task name` 的认领键（实测 173/173 全等）。 */
   path: string;
   /** 正文 delta 缓冲 — 进度行与收卡摘要的数据源（thinking 只过进度行不进缓冲）。
    *  **不计大小全文累积**（2026-09-23 用户要求：结果是下游 AI 的行动依据，截断即
@@ -135,14 +174,18 @@ interface SubagentCard {
    *  来源见 modelSource：engine = spawn item 自报（权威）；inherited = 引擎未报，
    *  按 codex「未指定模型 = 继承父模型」语义推断（卡面以 ≈ + 提示区分，不冒充实测）。 */
   model?: string;
-  /** 模型来源（见 model 注释）；缺席按 engine 处理。 */
+  /** 模型来源（见 model 注释）；缺席按 engine 处理。
+   *  v2 下 `spawn_agent` 不发公开 item → 卡面模型改由 `thread/list` 的**生效模型**
+   *  取证并标 `engine`（引擎权威值）；拉取失败/旧版引擎才回落 `inherited` 推断。 */
   modelSource?: 'engine' | 'inherited' | 'configured';
-  /** 引擎侧角色（thread/started 的 agentRole）—— 卡面类别徽标数据源。
-   *  codex 的角色不在 collabAgentToolCall 里，只在子线程 thread/started 携带；
-   *  缺席 = 该子代理没有角色分类（不得凭空编造类别）。 */
+  /** 引擎侧角色 —— 卡面类别徽标数据源。v1 来自子线程 `thread/started.agentRole`
+   *  （v2 该通知不发父连接）；v2 由 `thread/list` 的 `agentRole` 补。 */
   role?: string;
-  /** 派发任务书已下发（spawn item 的 prompt 只挂一次，防重复 upsert）。 */
+  /** 派发任务书已下发（防重复 upsert）。 */
   taskPromptSent?: boolean;
+  /** 任务书已由**引擎权威来源**（rollout 取证）写入 —— 此后不再接受其它来源覆盖
+   *  （preview 兜底 / 子线程 user 消息都不如它准）。 */
+  taskPromptAuthoritative?: boolean;
   /** 子代理自己的过程流（展开后按主对话同款管线渲染）：条目与 seq 身份、环形
    *  窗口（400）、正文上限（8KB）、尾沿节流（300ms）、进度行节流、结构事件先冲刷
    *  —— 全套收敛在共享件 `../subagentStream`（同一套组装此前在 claude / codex /
@@ -404,6 +447,18 @@ export class CodexAdapter implements EngineAdapter {
    *  回填；spawn_agent/wait_agent 两版共用，不参与判定）。 */
   private curMultiAgentVersion: CodexMultiAgentVersion | undefined;
 
+  /** 子代理元数据取证（v2 专用）：`thread/list` 的**单次在途** Promise。
+   *  一个回合 spawn N 个子代理只发一条 `thread/list`（不是每线程一条）；
+   *  在途期间的后续触发复用同一 Promise（去重不丢：响应回来时按当时在册的卡统一回填）。 */
+  private subagentMetaFetch: Promise<void> | undefined;
+  /** 已取证过的子线程 id —— 每个子线程只拉一次、rollout 只读一次。 */
+  private readonly subagentMetaDone = new Set<string>();
+  /** 分页游标（每轮 `fetchSubagentMeta` 从首页起，逐页推进到空/到顶）。 */  private subagentMetaCursor = '';
+  /** 在途期间又有新子线程需要取证（**按线程 id 记欠账**，收尾逐个补跑）——
+   *  防「第二批被静默丢弃」。用集合而非布尔：补跑必须重放**欠账的那些 id**，
+   *  而不是「发起本次 fetch 的那个」（它成功时必然已进 `done` → 补跑立即早退）。 */
+  private readonly subagentMetaPending = new Set<string>();
+
   constructor(
     private readonly opts: CodexAdapterOptions,
     private readonly emit: EngineEventSink,
@@ -612,6 +667,10 @@ export class CodexAdapter implements EngineAdapter {
     for (const flow of this.questionFlows.values()) flow.resolve({ answers: {} });
     this.questionFlows.clear();
     this.questionSteps.clear();
+    // 子代理取证账本清空：`disposed` 标记已挡住后续回填（在途 Promise 回来即早退），
+    // 这里只释放引用（跨代复用同一 adapter 实例的场景不存在，但保持状态自洽）。
+    this.subagentMetaDone.clear();
+    this.subagentMetaPending.clear();
     this.rpc?.close('disposed');
     // 树杀：孙进程继承了 SingletonLock 句柄，残留会堵死下次启动。
     // 必须等旧进程死透再返回：taskkill 是异步派单，热重启（合流回源/工作区
@@ -1214,7 +1273,7 @@ export class CodexAdapter implements EngineAdapter {
         // 异步 spawn 的 collab item 实测不带 prompt（52/52 空），这条是当前唯一稳定来源；
         // 标 taskPromptTruncated，真任务书（用户消息兜底②）到达时会被覆盖。
         if (typeof info?.preview === 'string' && info.preview.trim()) {
-          this.attachSubagentTaskPrompt(thread, info.preview.trim(), true);
+          this.attachSubagentTaskPrompt(thread, info.preview.trim(), { truncated: true });
         }
         return;
       }
@@ -1357,7 +1416,7 @@ export class CodexAdapter implements EngineAdapter {
         card.taskPromptSent = true;
         const attach = buildToolCard(
           {
-            turnId: this.turnId,
+            turnId: card.localTurnId,
             toolCallId: card.toolCallId,
             content: buildToolContent({
               taskPrompt: taskPrompt.taskPrompt,
@@ -1371,7 +1430,8 @@ export class CodexAdapter implements EngineAdapter {
       return card;
     }
     card = {
-      toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', apiCalls: 0,
+      toolCallId: `subagent:${thread}`, localTurnId: this.turnId,
+      path: '', textBuf: '', thinkBuf: '', apiCalls: 0,
       taskPromptSent: taskPrompt != null,
       ...(meta?.model ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
       // 过程流：正文 delta 合并 300ms 下发（防每 delta 重发全文的 O(n²) 放大）、
@@ -1448,22 +1508,40 @@ export class CodexAdapter implements EngineAdapter {
   /** 挂/更新子代理任务书（spawn item 的 prompt 与两类兜底共用）。
    *  **冻结前允许覆盖**：fork 型派发会重放父会话历史，只认「开工前最后一条」；
    *  `truncated` 用于 preview 这类**必然不完整**的来源（如实标「内容已截断」）。 */
-  private attachSubagentTaskPrompt(thread: string, text: string, truncated = false): void {
+  private attachSubagentTaskPrompt(
+    thread: string,
+    text: string,
+    opts: { truncated?: boolean; authoritative?: boolean } = {},
+  ): void {
+    if (this.disposed) return; // 会话已销毁：绝不向已销毁链路 emit
     const card = this.subagentCards.get(thread);
-    if (!card || card.taskPromptFrozen) return;
+    if (!card) return;
+    // `taskPromptFrozen` 挡的是「开工后到达的**子线程 user 消息**」（fork 型派发会重放
+    // 父会话历史，只有开工前最后一条才是本次派发书）。引擎权威来源（rollout 取证的
+    // NEW_TASK 信封）是**真值补正**，不受该守卫限制 —— 但它一到就锁死，后续来源不再覆盖。
+    if (opts.authoritative) {
+      if (card.taskPromptAuthoritative) return;
+    } else if (card.taskPromptFrozen || card.taskPromptAuthoritative) {
+      return;
+    }
     const captured = captureTaskPrompt(text);
     if (!captured) return;
-    const payload = truncated && !captured.taskPromptTruncated
+    // 权威来源恒为全文（`captureTaskPrompt` 恒产 truncated=false）；`truncated` 只可能
+    // 来自引擎侧 preview 兜底，权威来源不得被它污染。
+    const payload = !opts.authoritative && opts.truncated && !captured.taskPromptTruncated
       ? { ...captured, taskPromptTruncated: true }
       : captured;
     card.taskPromptSent = true;
+    if (opts.authoritative) card.taskPromptAuthoritative = true;
     const frame = buildToolCard(
       {
-        turnId: this.turnId,
+        turnId: card.localTurnId,
         toolCallId: card.toolCallId,
         content: buildToolContent({
           taskPrompt: payload.taskPrompt,
           taskPromptTruncated: payload.taskPromptTruncated,
+          // 权威任务书到手即抹掉此前的「未下发」占位（缺席键不建键 → 这里显式翻回 false）。
+          ...(opts.authoritative ? { taskPromptMissing: false } : {}),
         }),
       },
       { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
@@ -1480,14 +1558,22 @@ export class CodexAdapter implements EngineAdapter {
   /** 子代理元数据增量帧（模型 + 来源 + 角色整组下发）：缺席键不建键 —— 显式
    *  undefined 会擦掉渲染层已存键，而渲染层对 subagent 是整对象覆盖语义。 */
   private emitSubagentMeta(card: SubagentCard): void {
+    // 会话已销毁即不 emit：本函数拿的是**已从 Map 取出的 card 引用**，不受
+    // `dispose` 清空 `subagentCards` 的间接保护（`emitSubagentProgress` 靠重新查
+    // Map 兜住，本路径不适用）。
+    if (this.disposed) return;
+    // `default` 哨兵不上面（见 DEFAULT_AGENT_ROLE 注释）：卡内部仍保留 role
+    //（角色模型收敛与漂移审计要用它查 `roleModels`），只是不下发 `agentType` 键。
+    const showRole = card.role && card.role !== DEFAULT_AGENT_ROLE ? card.role : undefined;
     const frame = buildToolCard(
       {
-        turnId: this.turnId,
+        // 卡的**自己的**回合号（迟到元数据帧不得折进别的回合）。
+        turnId: card.localTurnId,
         toolCallId: card.toolCallId,
         content: buildToolContent({
           subagent: {
             ...(card.model ? { model: card.model, modelSource: card.modelSource ?? 'engine' } : {}),
-            ...(card.role ? { agentType: card.role } : {}),
+            ...(showRole ? { agentType: showRole } : {}),
             // 对账字段：确实为该角色配过模型时带上「配置值 → 实际值」（漂移时卡面警示）。
             ...(card.configuredModel && card.model ? { configured: card.configuredModel } : {}),
             ...(card.driftNoted ? { drift: true } : {}),
@@ -1515,6 +1601,170 @@ export class CodexAdapter implements EngineAdapter {
       { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
     );
     if (upsert) this.emit(upsert);
+  }
+
+  // ------------------------------------------- 子代理元数据取证（multi-agent v2）
+  // v2 下三项卡面元数据在父连接的**通知面**上全不可得（2026-10-04 实证）：
+  //   · v2 `spawn_agent` 不发公开 item（只写私有 analytics 通道）→ 无 `model`/`prompt`；
+  //   · 子线程 `thread/started` 不发给父连接 → 无 `agentRole`；
+  //   · 任务书走 `InterAgentCommunication`，history 投影显式排除 → 子线程无 userMessage。
+  // 正规通道：`thread/list { parentThreadId }` 给**生效模型/角色/rollout 路径**（实验面，
+  // initialize 已开 experimentalApi），rollout 头部给**派发任务书原文**（信封认领）。
+  // 全程**非关键路径**：任何失败都静默降级为改造前的形态（inherited + taskPromptMissing），
+  // 绝不 emit error 打断会话，也绝不复活已收的卡。
+
+  /** 触发一次子代理元数据取证（幂等；在途时**按线程记欠账**并在收尾补跑，绝不静默丢批）。 */
+  private ensureSubagentMeta(thread: string): void {
+    if (!thread || this.disposed) return;
+    if (this.subagentMetaDone.has(thread)) return;
+    if (this.subagentMetaFetch) {
+      // 在途：**按线程记欠账**（集合，不是布尔）。分页 + 串行读盘可能持续数秒，期间
+      // 第二批 spawn 的子线程既不在 `done`（没被拉过）也不在响应里 —— 直接 return
+      // 会让它们**永久**拿不到元数据（复审用真实适配器实测：`listCalls: 1,
+      // bGotMeta: false`）。
+      //
+      // ⚠ 欠账必须**按 id 记**、补跑时**逐个重放**：若只记一个布尔并在 finally 里重放
+      // 「发起本次 fetch 的那个 thread」，那个 thread 在成功路径上**必然已进 `done`**
+      // → 补跑第一行就早退，欠账被静默吞掉（这正是本条注释声称要修的那个 bug 的
+      // 另一种形态，复审实测确认）。
+      this.subagentMetaPending.add(thread);
+      return;
+    }
+    if (!this.threadId) return; // 父线程 id 未就绪 —— 没有关系过滤的锚点
+    const parent = this.threadId;
+    this.subagentMetaCursor = ''; // 每轮从首页起
+    this.subagentMetaFetch = this.fetchSubagentMeta(parent)
+      .catch(() => undefined) // 全链路静默：取证失败不是会话错误
+      .finally(() => {
+        this.subagentMetaFetch = undefined;
+        if (!this.subagentMetaPending.size || this.disposed) return;
+        // 补跑在途期间新到的线程：逐个重放（每个都会各自走一遍单飞/记账判定）。
+        const waiting = [...this.subagentMetaPending];
+        this.subagentMetaPending.clear();
+        for (const id of waiting) this.ensureSubagentMeta(id);
+      });
+  }
+
+  /** 拉 `thread/list` → 回填在册卡（含任务书）。失败/被拒一律静默。
+   *
+   *  **分页**：`thread/list` 是游标分页接口（响应带 `nextCursor`）。一个父线程下的
+   *  子代理通常远少于单页上限，但 followup/长任务会累积 —— 逐页拉到 `nextCursor`
+   *  为空或到 `SUBAGENT_META_MAX_PAGES` 为止（上限兜底防病态分页把本路径拖死）。 */
+  private async fetchSubagentMeta(parentThreadId: string): Promise<void> {
+    const rpc = this.requireRpc();
+    for (let page = 0; page < SUBAGENT_META_MAX_PAGES; page += 1) {
+      let result: unknown;
+      try {
+        result = await withTimeout(
+          rpc.request<Json>('thread/list', {
+            parentThreadId,
+            limit: SUBAGENT_META_PAGE_SIZE,
+            ...(page > 0 ? { cursor: this.subagentMetaCursor } : {}),
+          }),
+          SUBAGENT_META_TIMEOUT_MS,
+          'thread/list',
+        );
+      } catch (err) {
+        // 旧版 codex 无该实验字段 / 方法被拒 / 超时 —— 全部按「协议面拿不到」降级。
+        //
+        // 契约 282 要求「无此能力」的结论必须能区分**协议没有**与**本端没读**：
+        // `-32601` 由 rpc 层集中入账 `rejected-method`；但**未开 experimentalApi /
+        // 字段级门控**时引擎回的是 `-32600 invalid_request`（实测；`thread/list` 标了
+        // `inspect_params`），rpc 层不认这个码 —— 若只记 debug，「引擎没这字段」与
+        // 「本端没开实验面」在日志里同形。故这里把 code 一并落进兼容性审计。
+        const code = (err as { code?: number }).code;
+        if (code === -32600) {
+          compatAudit.record('codex', 'rejected-method', `thread/list(${parentThreadId}): invalid_request`, {
+            code,
+            hint: 'experimentalApi / parentThreadId 字段门控',
+          });
+        }
+        log.debug('engine.codex', 'subagent meta fetch unavailable (degraded)', {
+          reason: errorMessage(err),
+          code,
+        });
+        return;
+      }
+      if (this.disposed) return;
+      const metas = parseThreadListMeta(result);
+      for (const meta of metas) {
+        if (this.disposed) return;
+        if (this.subagentMetaDone.has(meta.threadId)) continue;
+        // 卡不在册（已收 / 从未开卡）→ **不登记 `done`**：该线程可能是 followup 复用
+        // 或稍后才开卡，登记了会让它永久失去取证机会（复审实测：登记后再查卡 →
+        // 同线程第二轮 `SKIP`）。仅当真正回填过才记账。
+        const card = this.subagentCards.get(meta.threadId);
+        if (!card) continue;
+        this.subagentMetaDone.add(meta.threadId);
+        await this.applySubagentRollout(card, meta);
+      }
+      const next = readNextCursor(result);
+      if (!next || next === this.subagentMetaCursor) return; // 无下一页 / 游标未推进（防死循环）
+      if (page === SUBAGENT_META_MAX_PAGES - 1) {
+        // 到顶仍有下一页 = 子代理数超过本路径的抓取上限（静默截断，需可发现）。
+        log.debug('engine.codex', 'subagent meta page cap reached (some agents not fetched)', {
+          pages: SUBAGENT_META_MAX_PAGES,
+          pageSize: SUBAGENT_META_PAGE_SIZE,
+        });
+        return;
+      }
+      this.subagentMetaCursor = next;
+    }
+  }
+
+  /** 生效模型 / 角色回填（元数据增量帧沿用**卡自己的**回合号）。
+   *  `disposed` 在此再查一次：调用方在 `await` 之后查过，但分页循环里每次迭代
+   *  之间也有 await（读盘），dispose 可能落在其间。
+   *
+   *  `forked` 为真时**不标 `engine` 权威档**：fork 型保留父 `TurnContext` 重放，
+   *  子线程自己还没落 turn_context 时 `threads.model` 是父模型 —— 标权威即说谎。
+   *  遵循「宁可少标权威，不可多标权威」，降为 `inherited` 推断档（卡面以 ≈ 区分）。 */
+  private applySubagentMeta(card: SubagentCard, meta: CodexThreadMeta, forked = false): void {
+    if (this.disposed) return;
+    let changed = false;
+    if (meta.model && this.takeSubagentModel(card, meta.model, forked ? 'inherited' : 'engine')) changed = true;
+    if (meta.role && card.role !== meta.role) {
+      card.role = meta.role;
+      // 角色配置对账：引擎已给权威模型时只记漂移，不再用配置值覆盖（takeSubagentModel 内部保证）。
+      const configured = this.roleModels[meta.role];
+      if (configured) {
+        card.configuredModel = configured;
+        this.auditCodexRoleModelDrift(card);
+      }
+      changed = true;
+    }
+    if (changed) this.emitSubagentMeta(card);
+  }
+
+  /** 从子线程 rollout 取**派发任务书原文**并挂到卡上（引擎权威来源，可覆盖 preview 兜底）。
+   *  **一次读盘同时服务两件事**：fork 判定（首行 `forked_from_id`）与任务书提取 ——
+   *  两者都要看 rollout 头部，分两次读等于把大文件读两遍。故模型/角色的权威档位
+   *  由本函数回填（`applySubagentMeta` 的 `forked` 参数），调用方不再先回填一次。 */
+  private async applySubagentRollout(card: SubagentCard, meta: CodexThreadMeta): Promise<void> {
+    const path = meta.rolloutPath;
+    // 认领键**只认引擎给的** `source.subAgent.thread_spawn.agent_path`，绝不用 `card.path`
+    // 兜底 —— 后者来自 `subAgentActivity.agentPath`，缺失/不同源时拿它去认领会把
+    // 「Task name 不匹配」的父历史重放派发书误认成本次任务书（实测反例见单测）。
+    const agentPath = meta.agentPath;
+    let text: string | undefined;
+    if (path && isInsideCodexHome(path, codexHomeDir())) {
+      try {
+        text = await readRolloutHead(path);
+      } catch {
+        text = undefined; // 读盘失败（文件还没落 / 被占用 / 权限）静默
+      }
+    }
+    if (this.disposed) return;
+    const forked = text ? isForkedRolloutHead(text) : false;
+    // 模型/角色先按 fork 判定回填（fork 型降为 inherited，不冒充引擎权威值）。
+    this.applySubagentMeta(card, meta, forked);
+    if (!text || !agentPath) return;
+    const body = extractSubagentTaskPrompt(text, agentPath);
+    if (!body) return;
+    // 卡可能已在读盘期间收掉 —— 再查一次，绝不复活。
+    const live = this.subagentCards.get(meta.threadId);
+    if (!live || live !== card) return;
+    this.attachSubagentTaskPrompt(meta.threadId, body, { authoritative: true });
   }
 
   /** cancel 级联：父线程的 turn/interrupt 不会波及子代理线程 —— 逐个补发中断；
@@ -1839,6 +2089,9 @@ export class CodexAdapter implements EngineAdapter {
           for (const r of receivers) {
             this.subagentCard(String(r), subagentMeta, taskPrompt);
             this.countBackgroundAgent(String(r));
+            // v2 取证：spawn item 在 v2 下**不会到达**（不发公开 item），故这条主要服务
+            // v1 与「SubAgentActivity 缺失」的兜底；v2 的常规触发点是 subAgentActivity。
+            this.ensureSubagentMeta(String(r));
           }
           return;
         }
@@ -1876,6 +2129,17 @@ export class CodexAdapter implements EngineAdapter {
             );
             if (titlePatch) this.emit(titlePatch);
           }
+          // v2 的常规取证触发点：`subAgentActivity(started)` 是 v2 下**唯一**必然到达的
+          // 开卡信号（spawn item 不发）。此时 agent_path 已就绪，正好作任务书信封的认领键。
+          //
+          // **followup 复用同一线程时必须重新取证**：`followup_task` 复用
+          // `receiver_thread_id`（不新建线程），第二轮开工信号带的是同一个 threadId ——
+          // 若按 threadId 永久记账，第二轮就再也刷不到新的模型/任务书（实测反例：
+          // 第二轮 `ensureSubagentMeta` 直接 SKIP）。故 started 时清掉该线程的记账。
+          // 注意与「任务书取第一条」的联动：清账后重取仍会命中同一条 NEW_TASK 信封，
+          // 卡面保持「一次派发 = 一张卡 = 一份任务书」的自洽语义（不追第二次派发书）。
+          this.subagentMetaDone.delete(agentThread);
+          this.ensureSubagentMeta(agentThread);
         } else if (kind === 'interrupted') {
           this.closeSubagentCard(agentThread, 'canceled');
           this.releaseBackgroundAgent(agentThread);
@@ -2263,6 +2527,102 @@ function codexUserMessageText(item: Json): string {
 
 function agentDisplayName(path: string): string {
   return path.split('/').filter(Boolean).pop() ?? (path || L('子代理', 'subagent'));
+}
+
+/** `thread/list` 响应的下一页游标（缺省 / 空串 = 没有下一页）。 */
+function readNextCursor(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const raw = (result as Json).nextCursor;
+  if (typeof raw !== 'string') return undefined;
+  const t = raw.trim();
+  return t ? t : undefined;
+}
+
+/**
+ * 读 rollout 的**行前缀**（流式分片，命中任务书即停）。
+ *
+ * 为什么不是「读固定头部窗口」：fork 型（`fork_turns: all`）子线程 rollout 头部有
+ * 父历史重放，实测首条 NEW_TASK 最深在 **1.59 MB**，固定小窗口会漏；而非 fork 型
+ * 几乎都在第 9 行。故按 256 KiB 分片读、**行边界对齐**（跨片的残行拼进下一片），
+ * 到 `SUBAGENT_ROLLOUT_READ_MAX_BYTES` 仍无命中就放弃。
+ *
+ * **这不是数据截断**（契约 225 管内容刀口）：调用方拿到的是完整行文本，本函数只决定
+ * 「读多少字节就不再读」—— 读到的命中行本身逐字完整。
+ */
+async function readRolloutHead(path: string): Promise<string | undefined> {
+  const handle = await open(path, 'r');
+  try {
+    const decoder = new StringDecoder('utf8');
+    const lines: string[] = [];
+    let carry = '';
+    let total = 0;
+    let claimed = false;
+    const buf = Buffer.allocUnsafe(SUBAGENT_ROLLOUT_CHUNK_BYTES);
+    while (total < SUBAGENT_ROLLOUT_READ_MAX_BYTES) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, total);
+      if (bytesRead <= 0) break;
+      total += bytesRead;
+      // `StringDecoder` 跨片持有不完整的多字节尾字节（按字节切分直接 toString 会把
+      // 跨界汉字劈成 U+FFFD —— 复审实测 19 份文件受损）。
+      const chunk = carry + decoder.write(buf.subarray(0, bytesRead));
+      const lastNl = chunk.lastIndexOf('\n');
+      if (lastNl < 0) {
+        carry = chunk; // 整片无换行：整段留待下一片（上限兜底，不会无界增长）
+        continue;
+      }
+      const head = chunk.slice(0, lastNl + 1);
+      carry = chunk.slice(lastNl + 1);
+      lines.push(head);
+      // 早退判据必须与 `extractSubagentTaskPrompt` **同源**：只认「本片里已经出现一条
+      // 可被认领的 NEW_TASK 行」，而不是裸子串 —— 子线程 developer 指令模板里就写着
+      // `Message Type: NEW_TASK | MESSAGE | FINAL_ANSWER`（复审实测：裸子串早退会让
+      // 3/403 份 rollout 的真任务书读不到，因为它落在 decoy 之后的分片里）。
+      if (hasClaimableNewTask(head)) {
+        claimed = true;
+        break;
+      }
+    }
+    if (carry) lines.push(carry);
+    if (!lines.length) return undefined;
+    return lines.join('');
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/** 该段文本里是否已出现**可被认领**的 NEW_TASK 行（与提取判据同源，供早退用）。
+ *  只做结构判定（`response_item` + `agent_message` + 行首 NEW_TASK），不比对 Task name ——
+ *  早退只是「不必再读更多字节」的优化，真正的认领仍由 `extractSubagentTaskPrompt` 决定。 */
+function hasClaimableNewTask(text: string): boolean {
+  if (!text.includes('"response_item"') || !text.includes('"agent_message"')) return false;
+  for (const line of text.split('\n')) {
+    if (!line || line.charCodeAt(0) !== 0x7b) continue;
+    if (!line.includes('Message Type: NEW_TASK')) continue;
+    let rec: unknown;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isAgentMessageRecord(rec)) continue;
+    return true;
+  }
+  return false;
+}
+
+/** `response_item` + `payload.type === 'agent_message'` 的结构判定（与提取同源）。 */
+function isAgentMessageRecord(rec: unknown): boolean {
+  if (!rec || typeof rec !== 'object') return false;
+  const r = rec as { type?: unknown; payload?: unknown };
+  if (r.type !== 'response_item') return false;
+  const p = r.payload as { type?: unknown; content?: unknown } | undefined;
+  if (!p || p.type !== 'agent_message') return false;
+  const blocks = Array.isArray(p.content) ? p.content : undefined;
+  if (!blocks) return typeof p.content === 'string';
+  return blocks.some((b) => {
+    const t = (b as { text?: unknown } | undefined)?.text;
+    return typeof t === 'string' && /^\s*Message Type:\s*NEW_TASK\b/.test(t);
+  });
 }
 
 function classifyError(err: unknown): 'client' | 'engine' | 'provider' {

@@ -897,6 +897,41 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     await p.dispose();
   });
 
+  it('★ codex v2：thread/list 取证 → 生效模型以 engine 回填（spawn item 不发时的唯一权威来源）', async () => {
+    // 背景（2026-10-04 实证）：multi-agent v2 的 spawn_agent 只写私有 analytics 通道、
+    // 不发公开 item；子线程 thread/started 也不发给父连接。故卡面模型/角色改由
+    // `thread/list { parentThreadId }` 取证（实验面，initialize 已开 experimentalApi）。
+    // 这里只钉「回填语义」：生效模型必须标 modelSource='engine'（不得与继承推断同形）。
+    const events: EngineEvent[] = [];
+    const adapter = new CodexAdapter({ cwd: '.', modelId: 'parent-model' }, (e) => events.push(e));
+    const as = adapter as unknown as {
+      threadId: string;
+      turnId: number;
+      rpc: unknown;
+      onNotification(m: string, p: Json): void;
+    };
+    as.threadId = 'thread-1';
+    as.turnId = 1;
+    as.rpc = {
+      request: () => Promise.resolve({ data: [{ id: 'sub-1', parentThreadId: 'thread-1', agentRole: 'explorer', model: 'engine-model' }] }),
+      close: () => undefined,
+      notify: () => undefined,
+    };
+    as.onNotification('item/completed', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'sa-1', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/x' },
+    });
+    await vi.waitFor(() => {
+      const sub = cardContent(events)?.subagent as Json | undefined;
+      expect(sub?.model).toBe('engine-model');
+    });
+    const sub = cardContent(events)?.subagent as Json | undefined;
+    expect(sub?.modelSource).toBe('engine');
+    expect(sub?.agentType).toBe('explorer');
+    await adapter.dispose();
+  });
+
   it('opencode：agentType = input.subagent_type', async () => {
     const p = await drive('opencode');
     expect((cardContent(p.events)?.subagent as Json | undefined)?.agentType).toBe('explore');
@@ -1028,7 +1063,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     await p.dispose();
   });
 
-  it('codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）', async () => {
+  it('codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）', async () => {
     const p = await drive('codex');
     const c = cardContent(p.events)!;
     const sub = c.subagent as Json;

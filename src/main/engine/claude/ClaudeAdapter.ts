@@ -3499,6 +3499,21 @@ export class ClaudeAdapter implements EngineAdapter {
         view.error = content || view.error || 'workflow rejected';
         this.emitWorkflow(id);
         this.cleanupWorkflow(id);
+        return;
+      }
+      // 成功启动回执（status='async_launched'）：携带 **transcriptDir**（子代理逐字转录的绝对
+      // 目录，引擎下发、不自行推导 —— runId ≠ task_id，推导必错）。子代理执行过程查看靠它寻址
+      // `agent-<agentId>.jsonl`。结构优先从 tool_use_result 取，回执正文有 `Transcript dir: <path>`
+      // 时作兜底（旧 CLI / 结构化字段缺失）。
+      const view = this.workflowViews.get(id);
+      if (view && !view.transcriptDir) {
+        const dir =
+          pickTranscriptDir(structuredToolUseResult) ??
+          (content ?? '').match(/Transcript dir:\s*(\S+)/)?.[1];
+        if (dir) {
+          view.transcriptDir = dir;
+          this.emitWorkflow(id);
+        }
       }
       return;
     }
@@ -4839,6 +4854,19 @@ function classifyResultError(msg: string): 'client' | 'engine' | 'provider' {
   if (m.includes('auth') || m.includes('401') || m.includes('403') || m.includes('login') || m.includes('credit')) return 'provider';
   if (m.includes('quota') || m.includes('rate') || m.includes('429') || m.includes('overloaded') || m.includes('usage limit')) return 'provider';
   return 'engine';
+}
+
+/** Workflow 工具 `async_launched` 回执 → 子代理转录目录（绝对路径，引擎下发）。
+ *  结构优先 `tool_use_result.transcriptDir`，兼容 `content` 内嵌对象与 `runId` 兜底推导禁用
+ *  （runId ≠ task_id，本端不推导）。取不到返回 undefined（该卡无执行过程入口）。 */
+function pickTranscriptDir(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const r = result as Record<string, unknown>;
+  const direct = str(r.transcriptDir);
+  if (direct) return direct;
+  const c = r.content;
+  if (c && typeof c === 'object') return str((c as Record<string, unknown>).transcriptDir);
+  return undefined;
 }
 
 function str(v: unknown): string | undefined {
