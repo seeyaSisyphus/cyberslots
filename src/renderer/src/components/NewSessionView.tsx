@@ -471,23 +471,40 @@ export default function NewSessionView(): JSX.Element {
           </div>
         </div>
       </div>
-      {/* 隔离 worktree 常驻开关 */}
-      <Tip content={t('worktreeIsolateTip')}>
-        <div
-          onClick={() => handleWorktreeToggle(!worktreeOn)}
-          className={`flex cursor-pointer select-none items-center gap-2 rounded-full border px-3 py-1 transition ${
-            worktreeOn
-              ? 'border-accent/50 bg-accent/10 text-accent font-medium'
-              : 'border-line/70 bg-bg-panel text-ink-soft hover:text-ink'
-          }`}
-        >
-          <GitBranch size={13} className="shrink-0" />
-          <span className="text-ui">
-            {t('worktreeIsolate')}
-          </span>
+      {/* 隔离 worktree 设置行：对齐手机端卡片宽度（max-w-[504px]），
+          主副标题结构化排版，与下方三卡片左右边缘绝对同轴对齐，消除孤儿小按钮突兀感 */}
+      <div
+        data-testid="worktree-toggle-row"
+        onClick={() => handleWorktreeToggle(!worktreeOn)}
+        className={`group flex w-full max-w-[504px] cursor-pointer select-none items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 transition active:scale-[0.99] ${
+          worktreeOn
+            ? 'border-accent/50 bg-accent/5 text-accent shadow-sm'
+            : 'border-line/70 bg-bg-panel/75 text-ink hover:border-line hover:bg-bg-panel'
+        }`}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <div
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition ${
+              worktreeOn
+                ? 'bg-accent/15 text-accent'
+                : 'bg-bg-input text-ink-faint group-hover:text-ink-soft'
+            }`}
+          >
+            <GitBranch size={16} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className={`text-[12.5px] font-medium leading-snug ${worktreeOn ? 'text-accent' : 'text-ink'}`}>
+              {t('worktreeIsolate')}
+            </div>
+            <div className="truncate text-[11px] leading-4 text-ink-faint">
+              {t('worktreeIsolateTip')}
+            </div>
+          </div>
+        </div>
+        <div className="shrink-0 pl-1" onClick={(e) => e.stopPropagation()}>
           <Toggle checked={worktreeOn} onChange={handleWorktreeToggle} />
         </div>
-      </Tip>
+      </div>
 
       {externalProjectTarget ? (
         <div className="view-enter flex w-full max-w-[480px] flex-col items-center gap-4">
