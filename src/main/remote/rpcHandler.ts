@@ -257,6 +257,13 @@ function str(v: unknown, name: string, max = 4096): string {
  *  可达 6 字节/码元并越过硬闸，但那同样只来自异常客户端，1009 断连可接受。） */
 export const MAX_SEND_TEXT_CHARS = 8 * 1024 * 1024;
 
+/** `approval.respond` 的 note（自定义回答/批注原文）上限。
+ *
+ *  超限**显式拒收**而不是静默 `slice`：批注清单被截断而 UI 报「已发送」，
+ *  是「批注丢了但用户不知道」的最隐蔽形态（长计划的多条批注很容易越过此线）。
+ *  8000 字符足够容纳数十条锚定批注 + 自由附言。 */
+export const MAX_APPROVAL_NOTE_CHARS = 8_000;
+
 /** `race.create` 的 prompt 上限（**有意保留，非遗漏**）：赛马 prompt 会扇出到最多
  *  6 个角色会话（racerA/B/C + judge/builder/auditor），8M × 6 的引擎上下文与落盘
  *  放大不可接受；且赛马发令面板不属用户所说的「长文输入」场景。 */
@@ -3703,7 +3710,13 @@ export class RpcHandler {
     const tracker = this.deps.tracker;
     const sessionId = str(params.sessionId, 'sessionId', 128);
     const requestId = str(params.requestId, 'requestId', 256);
-    const note = typeof params.note === 'string' && params.note.length > 0 ? params.note.slice(0, 8_000) : undefined;
+    // 超限显式拒收（**不得静默截断**）：批注清单/长自定义回答被截断而 UI 报成功，
+    // 是「批注丢了但用户不知道」的最隐蔽形态。上限与 note 语义匹配（8000 字符）。
+    const rawNote = typeof params.note === 'string' && params.note.length > 0 ? params.note : undefined;
+    if (rawNote && rawNote.length > MAX_APPROVAL_NOTE_CHARS) {
+      throw new RemoteError(-32602, `invalid_params: note too long (max ${MAX_APPROVAL_NOTE_CHARS})`);
+    }
+    const note = rawNote;
     const optionId = params.optionId as string | string[] | null | undefined;
 
     const card = tracker.get(sessionId, requestId);

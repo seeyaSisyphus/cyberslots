@@ -1750,6 +1750,9 @@ export class DshAdapter implements EngineAdapter {
       multiSelect: q.multiSelect,
       title: isPlanReview ? L('计划评审', 'Plan review') : `${prefix}${q.question}`,
       body: detail || undefined,
+      // 显式呈现位（勿与 planReview 合并：后者会触发 planDoc 正文卡合成，
+      // 而 dsh 没有 planExitRequestId 通道，会造出假实施按钮 —— 见 types.ts 注释）。
+      planReviewIntent: isPlanReview || undefined,
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });

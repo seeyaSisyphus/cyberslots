@@ -948,11 +948,17 @@ export class KimiKapAdapter implements EngineAdapter {
     this.turnWatchdog.resume();
     if (this.pendingApprovals.has(requestId)) {
       this.pendingApprovals.delete(requestId);
+      // note 是引擎原生的 reject feedback 通道（KAP approvals schema 的
+      // `feedback`）：附了 feedback 的 rejected 会让引擎**不 stopTurn**，
+      // 把「User rejected the plan. Feedback: …」作为 tool result 喂回同一回合
+      // 继续修订 —— 与 claude 的 deny message 完全同构（无 feedback 才 stopTurn
+      // 收尾并留在 plan 模式）。此前 note 被丢弃，计划批注重审只能靠补发 prompt。
+      const feedback = note?.trim();
       const body: Json =
         optionId === undefined
           ? { decision: 'cancelled' }
           : optionId === 'reject'
-            ? { decision: 'rejected' }
+            ? { decision: 'rejected', ...(feedback ? { feedback } : {}) }
             : optionId === 'approve_session'
               ? { decision: 'approved', scope: 'session' }
               : { decision: 'approved' };
