@@ -116,7 +116,7 @@ import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput }
 import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots } from './fsBrowse';
-import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
+import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, remoteFsKey, resolveSessionFs, sessionRootsOf } from './remoteFs';
 import { toPublicSettings, toRemoteCronTask, toRemoteMessageBody, toRemoteMessages, toRemoteWorkspaceEntry, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { generateTitle } from '../titleGen';
@@ -3235,7 +3235,32 @@ export class RpcHandler {
    * 作为写入对象（可能覆盖同名文件），保持「写必须由调用方给出确定绝对路径」。
    */
   private async resolveSessionPath(meta: SessionMeta, raw: string): Promise<{ root: string; target: string }> {
-    if (isAbsolute(raw)) return resolveSessionFs(meta, raw);
+    if (isAbsolute(raw)) {
+      try {
+        return resolveSessionFs(meta, raw);
+      } catch (err) {
+        if (!(err instanceof RemoteError) || err.message !== 'path_outside_workspace') throw err;
+
+        // CommonMark consumes a backslash before punctuation in a link destination. For a
+        // workspace-root dotfile such as `\.report.md`, that can join the filename to the
+        // absolute workspace path (`workspace.report.md`). Recover only an existing exact
+        // root child, then run it through the same session boundary gate again.
+        const target = resolve(raw);
+        const targetKey = remoteFsKey(target);
+        for (const root of sessionRootsOf(meta)) {
+          const rootPath = resolve(root);
+          const rootKey = remoteFsKey(rootPath);
+          if (!targetKey.startsWith(`${rootKey}.`)) continue;
+
+          const relativePath = target.slice(rootPath.length);
+          const expected = resolve(rootPath, relativePath);
+          const found = await resolveWorkspaceFile(root, relativePath);
+          if (!found || remoteFsKey(found) !== remoteFsKey(expected)) continue;
+          return resolveSessionFs(meta, found);
+        }
+        throw err;
+      }
+    }
     // 相对串也要过 NUL 闸（resolveSessionFs 的那道只在绝对分支生效）。
     if (raw.includes('\0')) throw new RemoteError(-32602, 'invalid_params: path');
     const roots = sessionRootsOf(meta);

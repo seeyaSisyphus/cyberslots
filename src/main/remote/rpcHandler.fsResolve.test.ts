@@ -44,6 +44,7 @@ const ROOT = mkdtempSync(join(tmpdir(), 'cs-fsresolve-'));
 mkdirSync(join(ROOT, 'tmp'), { recursive: true });
 mkdirSync(join(ROOT, 'src', 'deep', 'nested'), { recursive: true });
 writeFileSync(join(ROOT, 'tmp', 'workflow-icons-compare.html'), '<html>ok</html>');
+writeFileSync(join(ROOT, '.dsh-desktop-gap.md'), '# report');
 writeFileSync(join(ROOT, 'src', 'deep', 'nested', 'report.html'), '<html>deep</html>');
 // 工作区外的「同名诱饵」：模糊定位若越界就会命中它 —— 用来证明解析被限根。
 const OUTSIDE = mkdtempSync(join(tmpdir(), 'cs-fsresolve-out-'));
@@ -127,6 +128,20 @@ describe('fs.resolve —— 手机端相对文件引用解析', () => {
     const rpc = makeRpc(meta());
     const abs = join(ROOT, 'tmp', 'workflow-icons-compare.html');
     expect((await callResolve(rpc, abs)).path).toBe(abs);
+  });
+  it('★ Markdown 转义吞掉根目录点文件的分隔符时，只恢复工作区内精确存在的文件', async () => {
+    const rpc = makeRpc(meta());
+    const escaped = `${ROOT}.dsh-desktop-gap.md`;
+    const res = await callResolve(rpc, escaped);
+    expect(res.path).toBe(join(ROOT, '.dsh-desktop-gap.md'));
+    expect((await callRead(rpc, res.path)).text).toContain('# report');
+  });
+
+  it('Markdown 分隔符恢复不会放行不存在的工作区外目标', async () => {
+    const rpc = makeRpc(meta());
+    const err = await rejection(() => callResolve(rpc, `${ROOT}.not-a-workspace-file.md`));
+    expect(err.code).toBe(-32602);
+    expect(err.message).toBe('path_outside_workspace');
   });
 
   it('★ `..` 逃逸被拒：模糊/直拼都不得解析到工作区外', async () => {
