@@ -160,6 +160,57 @@ describe('手机端动态工作流卡接线', () => {
     expect(agentRowBtn, 'agent 行按钮必须暴露 aria-expanded').toBeTruthy();
   });
 
+  it('子代理行左缘与阶段行箭头同列（零缩进）且行尾不挂展开箭头（用户 2026-10-07 裁决）', async () => {
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={WF} />);
+    });
+
+    const agentBtn = [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('agent-标签标记'),
+    );
+    expect(agentBtn, 'agent 行按钮必须存在').toBeTruthy();
+
+    // 1. 行尾展开箭头已移除：整行点击即展开/收起（与 TaskCard 卡头「动作去重」同款，契约 236）。
+    //    判据必须**限定在 agent 行按钮内部** —— 阶段行与卡头仍各有自己的箭头，查全卡会恒真
+    //    （假绿）。「能红」自检：把 `{expandable ? <Ic name={...} /> : null}` 加回 agent 行首行，
+    //    本两条断言必红。
+    expect(agentBtn!.querySelector('path[d="m9 6 6 6-6 6"]'), 'agent 行尾不得再挂 chevR').toBeNull();
+    expect(agentBtn!.querySelector('path[d="m6 9 6 6 6-6"]'), 'agent 行尾不得再挂 chevD').toBeNull();
+    // 去箭头 ≠ 去语义：开合态照旧对屏幕阅读器暴露。
+    expect(agentBtn!.getAttribute('aria-expanded'), 'agent 行必须仍暴露 aria-expanded').toBe('false');
+    // 阶段行箭头必须保留（层级开合的唯一可见出口，不得被「顺手一起删」）。
+    const phaseBtn = [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('Scope-阶段标记'),
+    );
+    expect(phaseBtn, '阶段行按钮必须存在').toBeTruthy();
+    expect(
+      phaseBtn!.querySelector('path[d="m9 6 6 6-6 6"], path[d="m6 9 6 6 6-6"]'),
+      '阶段行箭头必须保留（按开合态出 chevR / chevD）',
+    ).toBeTruthy();
+
+    // 2. 左缘零缩进：行内左内边距与列表导轨缩进都必须缺席。
+    //    缩进原为「导轨 ml-[6px] + border-l-2 + pl-3」+ 行内 px-2 = 28px，手机窄屏下把标题
+    //    与元数据挤到右侧放不下。「能红」自检：把任一缩进加回去，本两条断言必红。
+    //    （真实像素残差见 scripts/_wfcard-row-probe.cjs：jsdom 无排版引擎，getBoundingClientRect
+    //    恒为零，几何只能在 Electron 离屏里量。）
+    expect(agentBtn!.className, 'agent 行不得再声明左内边距（px-2 的左半边）').not.toMatch(/(^|\s)(pl-|px-)/);
+    const railWrap = agentBtn!.closest('.space-y-1');
+    expect(railWrap, 'agent 列表容器必须存在').toBeTruthy();
+    expect(
+      railWrap!.className,
+      '导轨缩进（ml-[6px] / border-l-2 / pl-3）必须移除',
+    ).not.toMatch(/ml-\[6px\]|border-l-2|(^|\s)pl-3/);
+
+    // 3. 图标槽仍是首行首元素（与阶段行箭头同在容器内容左缘起排的结构前提）。
+    const firstRow = agentBtn!.firstElementChild;
+    expect(firstRow?.className).toContain('flex');
+    expect(
+      firstRow!.firstElementChild?.className,
+      'agent 首行首元素必须是 14px 状态图标槽',
+    ).toContain('h-3.5 w-3.5');
+  });
+
   it('★ 卡头计数口径：运行态出进度、终态出结局分解（与桌面同源）', async () => {
     // 修复前卡头恒为 `{已落地}/{总数}`，而「已落地」= done|failed|cancelled ⇒ run 结束时
     // 失败成员照样进分子（用户 2026-10-07 报障）。「能红」自检：把 TurnParts 的

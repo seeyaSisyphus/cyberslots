@@ -821,9 +821,12 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                   </span>
                 </button>
 
-                {/* 子代理列表：嵌套导轨与双行自适应排版（契约 236） */}
+                {/* 子代理列表：双行自适应排版（契约 236）。左缘**零缩进**（用户 2026-10-07 裁决）：
+                    此前「导轨 ml-[6px] + border-l-2 + pl-3」再加行内 px-2 共 28px 缩进，手机窄屏下
+                    把标题与元数据挤到右侧放不下；现与阶段行箭头（14px 图标槽）同列起排，
+                    省下的 28px 全量让给标题与元数据（层级由阶段行的字重与计数胶囊承担）。 */}
                 <Collapsible open={isPhaseOpen}>
-                  <div className="ml-[6px] border-l-2 border-line/60 pl-3 space-y-1">
+                  <div className="space-y-1">
                 {phase.agents.map((agent) => {
                   const durText =
                     agent.state === 'running' && agent.startedAt != null && agent.lastProgressAt != null
@@ -850,9 +853,13 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                             setAgentOpen((s) => ({ ...s, [agent.id]: !s[agent.id] }));
                           }}
                           aria-expanded={expandable ? !!agentOpen[agent.id] : undefined}
-                          className={`min-w-0 flex-1 text-left py-1.5 px-2 ${expandable ? 'active:bg-bg-hover' : 'cursor-default'}`}
+                          className={`min-w-0 flex-1 text-left py-1.5 pr-2 ${expandable ? 'active:bg-bg-hover' : 'cursor-default'}`}
                         >
-                          {/* 首行：状态图标 (14px) + 完整任务标题 (100% 宽度，零压缩零截断) + 展开箭头 */}
+                          {/* 首行：状态图标 (14px 图标槽) + 完整任务标题（弹性独占，零压缩零截断）。
+                              行尾**不挂**展开箭头（用户 2026-10-07 裁决，与子代理任务卡 TaskCard 的
+                              「动作去重」同款，契约 236）：整行点击即展开/收起，箭头既冗余又吃掉
+                              标题空间；开合态由展开卡片的出现本身表达，`aria-expanded` 照旧对外暴露。
+                              左内边距由 px-2 收敛为 0：图标槽与阶段行箭头同列起排（见上方容器注释）。 */}
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center text-ink-faint">
                               {agent.state === 'running' ? (
@@ -871,9 +878,6 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                             {agent.error && (
                               <span className="shrink-0 max-w-[90px] truncate text-[9.5px] text-err font-medium">{agent.error}</span>
                             )}
-                            {expandable ? (
-                              <Ic name={agentOpen[agent.id] ? 'chevD' : 'chevR'} size={10} className="shrink-0 self-center text-ink-faint ml-1" />
-                            ) : null}
                           </div>
 
                           {/* 次行：对齐于文字首列（pl-[22px]，契约 11 / 236），整洁串联各项元数据 */}
