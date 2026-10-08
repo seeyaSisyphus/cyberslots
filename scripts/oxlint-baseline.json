@@ -105,7 +105,7 @@
     {
       "path": "mobile/src/components/SessionUsageSheet.tsx",
       "rule": "eslint(no-unused-vars)",
-      "count": 3
+      "count": 1
     },
     {
       "path": "mobile/src/components/SlashSheet.tsx",
@@ -128,11 +128,6 @@
       "count": 1
     },
     {
-      "path": "mobile/src/components/workspace/WorkspaceFilesSheet.tsx",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "mobile/src/components/WorkspaceCreateSheet.test.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -149,11 +144,6 @@
     },
     {
       "path": "mobile/src/hooks/useAutoUpdate.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "mobile/src/hooks/useForeground.test.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 1
     },
@@ -410,11 +400,6 @@
     {
       "path": "scripts/_ws-tip-probe.cjs",
       "rule": "typescript(no-floating-promises)",
-      "count": 1
-    },
-    {
-      "path": "scripts/agents-md.mjs",
-      "rule": "eslint(no-unused-vars)",
       "count": 1
     },
     {
@@ -956,11 +941,6 @@
       "path": "src/shared/remote.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 2
-    },
-    {
-      "path": "src/shared/usageSeed.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
     },
     {
       "path": "test/conformance/capability.anchors.test.ts",
