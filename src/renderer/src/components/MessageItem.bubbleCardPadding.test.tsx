@@ -1,12 +1,13 @@
 /**
  * @vitest-environment jsdom
  *
- * 提问气泡内卡片/附件边距对称契约单测：
- *  ① WebDebugMagicCard 各类别（console/network/mixed/storage）作为气泡唯一/末位卡片时不带 mb-2，
- *     确保卡片上边缘与下边缘距气泡边缘 padding 严格对称（同由气泡 py-2.5 承载）；
- *  ② AnnotationSelectionCard 在无后置正文时末位不带 mb-2；后置有正文或后续卡片时保留 mb-2 留出呼吸间隔；
- *  ③ UserAttachments 首项不带 mt-1.5；纯图片提问时不带 mb-2（上下严格对称）；有后续内容时挂 mb-2 留出间隔；
- *  ④ 附件 + 数据卡混排时，附件挂 mb-2 与卡片隔开，卡片作为末位不带 mb-2。
+ * 提问气泡内卡片/附件边距对称与排版单一真源契约单测：
+ *  ① 包含实体块（WebDebugMagicCard / AnnotationSelectionCard / UserAttachments 图片）：
+ *     气泡外层统一采用 p-2.5（10px 四向等宽环带），彻底消除旧版 px-4 导致的左右 16px vs 上下 10px 几何失衡；
+ *  ② 纯实体块（无后置正文）：末位卡片/纯图片严禁带 mb-2，四向 padding 严格绝对等距；
+ *  ③ 实体块后有正文：挂载 mb-2 留出呼吸间隔，下方文字与上方实体块左缘垂直贯通；
+ *  ④ 纯文本提问（无实体块）：气泡外层采用 px-3 py-2.5（12px/10px），黄金比例消除原 px-4 偏心；
+ *  ⑤ 附件 + 数据卡混排时，附件挂 mb-2 与卡片隔开，卡片作为末位不带 mb-2。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -135,8 +136,8 @@ describe('提问气泡内卡片/附件边距对称契约', () => {
     expect(card).not.toBeNull();
     expect(card?.classList.contains('mb-2')).toBe(true);
     const bubble = host.querySelector('.rounded-sheet');
-    expect(bubble?.classList.contains('px-4')).toBe(true);
-    expect(bubble?.classList.contains('py-2.5')).toBe(true);
+    expect(bubble?.classList.contains('p-2.5')).toBe(true);
+    expect(bubble?.classList.contains('px-4')).toBe(false);
   });
   it('多张批注卡且无后置正文：前 N-1 张带 mb-2，最后一张末位不带 mb-2', async () => {
     const sel1: AnnotationSelection = {
@@ -172,8 +173,10 @@ describe('提问气泡内卡片/附件边距对称契约', () => {
     expect(container).not.toBeNull();
     expect(container?.classList.contains('mt-1.5')).toBe(false);
     expect(container?.classList.contains('mb-2')).toBe(false);
+    const bubble = host.querySelector('.rounded-sheet');
+    expect(bubble?.classList.contains('p-2.5')).toBe(true);
+    expect(bubble?.classList.contains('px-4')).toBe(false);
   });
-
   it('图片附件（UserAttachments）有后置正文：挂 mb-2 留出间隔，首项不带 mt-1.5', async () => {
     const msg = userMsg({
       text: '看看这张图',
@@ -184,8 +187,10 @@ describe('提问气泡内卡片/附件边距对称契约', () => {
     expect(container).not.toBeNull();
     expect(container?.classList.contains('mt-1.5')).toBe(false);
     expect(container?.classList.contains('mb-2')).toBe(true);
+    const bubble = host.querySelector('.rounded-sheet');
+    expect(bubble?.classList.contains('p-2.5')).toBe(true);
+    expect(bubble?.classList.contains('px-4')).toBe(false);
   });
-
   it('图片附件 + 数据卡混排：附件挂 mb-2，数据卡作为末位不带 mb-2', async () => {
     const msg = userMsg({
       text: '查看错误报告',
@@ -202,5 +207,30 @@ describe('提问气泡内卡片/附件边距对称契约', () => {
     expect(imgContainer?.classList.contains('mb-2')).toBe(true);
     const card = host.querySelector('.rounded-sheet .bg-bg-panel');
     expect(card?.classList.contains('mb-2')).toBe(false);
+  });
+  it('纯文本提问：无实体块，气泡外层采用 px-3 py-2.5，严禁使用过宽的 px-4', async () => {
+    const msg = userMsg({
+      text: '你好，请帮我分析一下这段代码的性能瓶颈',
+    });
+    const host = await render(msg);
+    const bubble = host.querySelector('.rounded-sheet');
+    expect(bubble).not.toBeNull();
+    expect(bubble?.classList.contains('px-3')).toBe(true);
+    expect(bubble?.classList.contains('py-2.5')).toBe(true);
+    expect(bubble?.classList.contains('px-4')).toBe(false);
+    expect(bubble?.classList.contains('p-2.5')).toBe(false);
+  });
+
+  it('纯文本带非图片文件附件（渲染为行内 chip）：气泡外层采用 px-3 py-2.5', async () => {
+    const msg = userMsg({
+      text: '请看 main.ts(src/main.ts)',
+      attachments: ['src/main.ts'],
+    });
+    const host = await render(msg);
+    const bubble = host.querySelector('.rounded-sheet');
+    expect(bubble).not.toBeNull();
+    expect(bubble?.classList.contains('px-3')).toBe(true);
+    expect(bubble?.classList.contains('py-2.5')).toBe(true);
+    expect(bubble?.classList.contains('px-4')).toBe(false);
   });
 });

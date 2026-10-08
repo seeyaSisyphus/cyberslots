@@ -1,6 +1,6 @@
 # 4.271 提问气泡内实体卡片边距对称与纯卡片等宽环带收口
 
-> 对应源码：`src/renderer/src/components/MessageItem.tsx`、`src/renderer/src/components/MessageItem.bubbleCardPadding.test.tsx`、`AGENTS.md`（契约 239）
+> 对应源码：`src/shared/userBubbleLayout.ts`（2026-10-08 起为判据单一真源）、`src/renderer/src/components/MessageItem.tsx`、`src/renderer/src/components/MessageItem.bubbleCardPadding.test.tsx`、`mobile/src/components/MessageBubble.tsx`、`mobile/src/components/MessageBubble.bubblePadding.test.tsx`、`AGENTS.md`（契约 239 / 165）
 
 ---
 
@@ -53,11 +53,9 @@
 ### 二、 核心落地细节
 
 #### 1. 纯卡片气泡四向等宽环带自适应（`src/renderer/src/components/MessageItem.tsx`）
-在 `UserBubble` 内部建立纯卡片模式判断：
+在 `UserBubble` 内部建立纯卡片模式判断（**2026-10-08 已升阶为全组合实体块判据并下沉 `@shared/userBubbleLayout` 单一真源，见本文 §五；下列为当时实现，保留以记录演进**）：
 ```tsx
-// 纯实体卡片（控制台/网络/存储调试卡，或无后置正文与附件的纯批注卡）：
-// 四周统一采用 p-2.5（10px 等宽环带），消除普通文字气泡 px-4 py-2.5 带来的左右 16px / 上下 10px 间距失衡，
-// 确保卡片四周（上、下、左、右）距气泡外壳 padding 绝对四向等距对称。
+// 【历史实现，已被 §五 的 resolveUserBubbleLayout 取代】
 const isPureCardBubble = !!msg.webDebugCard || (annSelections.length > 0 && !msg.text.trim() && !msg.attachments?.length);
 const bubblePaddingClass = isPureCardBubble ? 'p-2.5' : 'px-4 py-2.5';
 ```
@@ -122,7 +120,7 @@ function AnnotationSelectionCard({
    - 控制台数据卡（`console`）：断言无 `mb-2`，且气泡四向均为 `p-2.5` 等宽
    - 网络/混合/存储数据卡（`network`/`mixed`/`storage`）：断言无 `mb-2`，四向均为 `p-2.5` 等宽
    - 纯批注卡（无正文）：断言末位无 `mb-2`，气泡四向均为 `p-2.5`
-   - 批注卡 + 正文：断言卡片保留 `mb-2`，且气泡维持 `px-4 py-2.5` 文本舒适排版
+   - 批注卡 + 正文：断言卡片保留 `mb-2`（**2026-10-08 起该场景气泡已由 `p-2.5` 统一承载，不再维持 `px-4 py-2.5`，见 §五**）
    - 多张批注卡：断言前项带 `mb-2`，末项无 `mb-2`
    - 纯图片提问：断言无 `mt-1.5` 且无 `mb-2`
    - 图片 + 正文提问：断言首项无 `mt-1.5`，带 `mb-2` 隔开文字
@@ -132,3 +130,36 @@ function AnnotationSelectionCard({
 3. **全量门禁检查**：
    - `npm run typecheck`：Node + Web + Mobile 双端编译及 hooks-guard / check-reuse / ui-guard 全部通过，0 错误；
    - `npm run scope:check`：改动范围严格符合 allowed 声明。
+
+---
+
+### 五、 2026-10-08 升阶：全组合实体块判据下沉 `@shared/userBubbleLayout` 单一真源（契约 239 升阶 / 契约 165 补强）
+
+> 对应源码：`src/shared/userBubbleLayout.ts`、`src/shared/userBubbleLayout.test.ts`、`src/renderer/src/components/MessageItem.tsx`、`mobile/src/components/MessageBubble.tsx`、`scripts/check-reuse.mjs`
+
+#### 1. 用户诉求与根因
+用户附手机端实拍截图指出「移动端左 padding 比 top padding 大」，并给出对照物 —— 输入框发送按钮距右/下边缘相等、圆角匹配就很舒服；要求排查气泡内各种魔法贴、图片、文字组合场景，设计一套边距方案。
+
+**判据：功能设计遗漏（气泡内边距只按「纯文本可读性」规划过，漏了「实体块几何」）** —— 气泡外层一直是硬编码 `px-4 py-2.5`（16px/10px，1.6:1）：纯文本可读；但含图片缩略图（`rounded-xl` 12px）或实体卡片时，顶部 10px 与外框大圆角同心（移动端 22 − 10 = 12px），左侧 16px 却多出 6px 冗余偏心 —— 实体块被生硬右推、与下方文字左缘撕裂。移动端纯图片提问还残留 `mb-1` 使上下不对称。§一 的契约 239 只覆盖了「纯卡片」场景，未按「全组合实体块」规划。
+
+#### 2. 排版判据下沉单一真源（`src/shared/userBubbleLayout.ts` 新建 · 契约 202）
+新增纯函数 `resolveUserBubbleLayout(shape)`：
+
+- **输入**（跨端最小特征）：`text` / `attachments`（桌面）/ `previews` + `imageCount`（手机）/ `webDebugCard` / `hasAnnotationCards` / `selections`。
+- **输出**：`bubblePaddingClass`（含实体块 → `p-2.5` 四向 10px 等宽环带；纯文本 → `px-3 py-2.5` 12px/10px）、`imageMarginBottomClass`（图片后跟卡片或正文 → `mb-2`；纯图片 → `''` 归零）、`entityMarginBottomClass`、`hasEntityBlock` / `hasContentAfterImages` / `isPureEntityBubble` 等判据位。
+- **纪律**：两端**只消费**输出，严禁内联重写判据；`scripts/check-reuse.mjs` 的 R1 单一真源名单收录 `resolveUserBubbleLayout`，端内回抄即被静态门禁拦截。
+
+#### 3. 双端接线与旧判据清理
+- **桌面 `MessageItem.tsx`**：`isPureCardBubble` 三元与 `UserAttachments` 的 `hasBottomMargin` 布尔参数全部移除，改为 `layout.bubblePaddingClass` + `bottomMarginClass={layout.imageMarginBottomClass}`。
+- **手机 `MessageBubble.tsx`**：接入同一真源，预览图网格与等高骨架网格的硬编码 `mb-1` 改由 `layout.imageMarginBottomClass` 驱动（间隙同步对齐桌面 `gap-1.5`），两处内联三元彻底删除。
+
+#### 4. 验证与证据
+- `src/shared/userBubbleLayout.test.ts` **12/12**（纯文本 / 行内文件胶囊 / 桌面纯图 / 手机纯预览图 / 骨架 / 图文混排 / 调试卡 / 批注卡 / 图卡混排全组合）。
+- 桌面 `MessageItem.bubbleCardPadding.test.tsx` **10/10**、手机 `MessageBubble.bubblePadding.test.tsx` **5/5** 全绿。
+- `npm run typecheck`（Node / Web / Mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes-guard）全通过。
+
+#### 5. 提交窗口内的并发事故（如实记录，契约 359 重演）
+桌面接线在等待提交期间被并发会话 `2d39b98a` 的「陈旧基线整文件覆盖」静默回退（`MessageItem.tsx` 整体写回旧 `isPureCardBubble`，而契约单测已按新方案改写 → 5 例转红）；已按「HEAD + 仅本会话编辑」手术式重建（保留对方的契约 378 漂移徽标改动）后复绿。
+
+#### 6. 待用户实测
+手机端发一条「图片 + 文字」提问：缩略图距气泡上/左边缘应严格相等（各 10px）、与右上圆角同心，下方文字首字与图片左缘垂直对齐；纯图片提问四周等距；纯文本提问左右 12px / 上下 10px。桌面端同构。

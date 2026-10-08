@@ -71,6 +71,7 @@ import { ATTACHMENT_IMAGE_RE, escapeAttr, splitChipMarkers } from '../chipMarker
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { escapeHtml } from '@shared/text';
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount } from '../selections';
+import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
 import type { ChatSelection } from '@shared/types';
 import {
   WORKFLOW_OUTCOME_KEYS,
@@ -521,7 +522,7 @@ function AttachmentFileChip({ path }: { path: string }): JSX.Element {
 
 /** 用户消息附件区：仅图片缩略图（点击灯箱预览）。文件引用已由
  *  UserBubble 内的 renderUserTextWithChips 行内渲染，不再独立显示。 */
-function UserAttachments({ attachments, hasBottomMargin = false }: { attachments: string[]; hasBottomMargin?: boolean }): JSX.Element | null {
+function UserAttachments({ attachments, bottomMarginClass = '' }: { attachments: string[]; bottomMarginClass?: string }): JSX.Element | null {
   // 受控画廊索引（null = 关闭）+ 已就绪 data URL 表（缩略图异步读盘回填，未就绪槽位在灯箱内显占位）。
   const [zoom, setZoom] = useState<number | null>(null);
   const [srcs, setSrcs] = useState<Record<string, string>>({});
@@ -538,7 +539,7 @@ function UserAttachments({ attachments, hasBottomMargin = false }: { attachments
   const images = attachments.filter((p) => ATTACHMENT_IMAGE_RE.test(p));
   if (!images.length) return null;
   return (
-    <div className={`flex flex-wrap items-center gap-1.5${hasBottomMargin ? ' mb-2' : ''}`}>
+    <div className={`flex flex-wrap items-center gap-1.5${bottomMarginClass ? ` ${bottomMarginClass}` : ''}`}>
       {images.map((path, i) => (
         <AttachmentThumb
           key={path}
@@ -904,15 +905,17 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   // readOnly（子代理任务书合成气泡 `st-prompt`）：不走 copyQuestion —— 合成消息无附件，
   // 也不必构建富文本 / 选区 HTML，纯文本写入即可（仍共用同一个 useCopyFeedback 反馈）。
   const onCopyClick = readOnly ? (): void => void copyRich({ text: msg.text }) : copyQuestion;
-  // 提问气泡内各卡片及附件与后方内容的间距判定，保证末位卡片上下边缘距气泡边缘 padding 严格对称。
+  // 提问气泡排版与边距策略：走 @shared/userBubbleLayout 单一真源纯函数，
+  // 包含实体块统一采用 p-2.5 四向等宽环带，纯文本采用 px-3 py-2.5，彻底消除原 px-4 导致的 16px 偏心失衡。
   const annSelections = (msg.selections ?? []).filter(isAnnotationSelection);
+  const layout = resolveUserBubbleLayout({
+    text: msg.text,
+    attachments: msg.attachments,
+    webDebugCard: msg.webDebugCard,
+    hasAnnotationCards: annSelections.length > 0,
+  });
   const hasFollowingContent = !!msg.webDebugCard || (!msg.webDebugCard && !!msg.text.trim());
-  const hasContentAfterAttachments = annSelections.length > 0 || hasFollowingContent;
-  // 纯实体卡片（控制台/网络/存储调试卡，或无后置正文与附件的纯批注卡）：
-  // 四周统一采用 p-2.5（10px 等宽环带），消除普通文字气泡 px-4 py-2.5 带来的左右 16px / 上下 10px 间距失衡，
-  // 确保卡片四周（上、下、左、右）距气泡外壳 padding 绝对四向等距对称。
-  const isPureCardBubble = !!msg.webDebugCard || (annSelections.length > 0 && !msg.text.trim() && !msg.attachments?.length);
-  const bubblePaddingClass = isPureCardBubble ? 'p-2.5' : 'px-4 py-2.5';
+  const bubblePaddingClass = layout.bubblePaddingClass;
 
   return (
     <div className="group/user flex flex-col items-end">
@@ -922,7 +925,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
         <div className={`whitespace-pre-wrap rounded-sheet bg-bg-hover ${bubblePaddingClass} text-body [overflow-wrap:anywhere]`}>
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
           {msg.attachments && msg.attachments.length > 0 && (
-            <UserAttachments attachments={msg.attachments} hasBottomMargin={hasContentAfterAttachments} />
+            <UserAttachments attachments={msg.attachments} bottomMarginClass={layout.imageMarginBottomClass} />
           )}
           {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
           {annSelections.map((sel, idx) => (

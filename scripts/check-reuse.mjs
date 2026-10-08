@@ -174,6 +174,8 @@ const REPEAT_DENYLIST = [
   'workflowSummaryRender',
   'workflowOutcomeCounts',
   'workflowOutcomeSegments',
+  // 提问气泡边距与实体排版判据（真源 @shared/userBubbleLayout；契约 239/165 双端同源）
+  'resolveUserBubbleLayout',
   // 文本截断两种口径（真源 @shared/text；truncate = 前缀 + 已截断字数标注，
   // truncateOneLine = 压空白单行 + 省略号，二者不可互相替代）
   'truncate',

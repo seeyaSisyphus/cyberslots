@@ -354,7 +354,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 237. **气泡文本折叠羽化平直矩形遮罩与禁内部圆角契约（强制）**：长文本折叠（如 `UserMessageBubble` 超过 220px 限高）底部的渐隐遮罩必须为平直直角矩形（`inset-x-0 bottom-0`，严禁挂载 `rounded-b-*` 圆角）；严禁在距离外框圆角仍有安全留白的内层文本容器遮罩上套用气泡外框圆角，杜绝因圆角在左右下边缘挖出透明空洞导致被截断文字顶端像素泄露形成刺眼黑角；主对话与子代理/赛马泳道（全量复用 `StreamItems` 管线）同构收口。
 
-239. **提问气泡内实体卡片边距对称与纯卡片等宽环带契约（强制）**：提问气泡内嵌套实体圆角卡片（调试数据卡 `WebDebugMagicCard` 与浏览器批注卡 `AnnotationSelectionCard`）时，末位卡片严禁硬编码 `mb-2` 导致下边缘多出 8px 视觉断层（气泡下边距虚增为 18px 破坏对称）；仅在卡片后确有正文或其他卡片时方可挂载 `mb-2` 留出呼吸间隔。气泡内容为纯实体卡片时，外层容器必须统一采用 `p-2.5`（10px）四向等宽环带，彻底消除普通文本气泡 `px-4 py-2.5` 导致的左右 16px vs 上下 10px 几何失衡，使卡片四周距气泡边缘绝对等距对称；`UserAttachments` 图片附件位于首项严禁挂载 `mt-1.5`，纯图片提问下边距归零保对称。
+239. **提问气泡内实体卡片边距对称与纯卡片等宽环带契约（强制）**：提问气泡外层内边距与实体块下边缘呼吸间距**必须**统一经 `@shared/userBubbleLayout` 的 `resolveUserBubbleLayout` 推导（R1 在册，双端调用点严禁内联重写判据，契约 202）：含实体块（图片缩略图/骨架、调试数据卡 `WebDebugMagicCard`、浏览器批注卡 `AnnotationSelectionCard`）统一 `p-2.5`（10px 四向等宽环带，移动端 22 − 10 = 12px 与气泡大圆角同心），纯文本统一 `px-3 py-2.5`（12px/10px，消除原 `px-4` 16px 偏心）；图片缩略图容器必须直接消费 `imageMarginBottomClass`（后置有卡片或正文 `mb-2`、纯图片归零），末位卡片/纯图片严禁残留 `mb-2`，`UserAttachments` 首项严禁挂载 `mt-1.5`。
 
 240. **右侧快捷 Rail 展开按钮四向等距与分割线底边像素级齐平契约（强制）**：右侧快捷图标栏（Rail）外层容器定宽升阶为 `w-12`（$48\text{px}$）；顶部面板展开控制按钮（32px × 32px）必须置于独立 `h-12`（$48\text{px}$）槽位（`relative flex h-12 w-full shrink-0 items-center justify-center`），使其上、下、左、右四个方向的呼吸留白严格恒定为 $8\text{px}$（消除原 `py-2.5` 导致的 10/8/6/6 偏心失衡）；展开按钮下方的居中短分割线必须绝对定位锚定在底边缘（`absolute bottom-0 inset-x-0 mx-auto h-px w-5 bg-line`），占据垂直像素区间 $[47\text{px}, 48\text{px}]$，与左侧 RightDock Tab 栏 `h-12 border-b` 在同一像素行上 100% 绝对水平贯通对齐（0px 残差）；下方快捷功能列表由 `py-2` 开辟 $8\text{px}$ 呼吸间隙，实现全链路间隙韵律一致。
 

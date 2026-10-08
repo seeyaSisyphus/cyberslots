@@ -26,6 +26,7 @@ import { usePlanAnnotation } from './usePlanAnnotation';
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useSessionId } from './sessionScope';
+import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -737,12 +738,18 @@ function UserMessageBubble({
     },
   });
 
+  const layout = resolveUserBubbleLayout({
+    text: msg.text,
+    previews,
+    imageCount: msg.imageCount,
+  });
+
   return (
     <div className="flex justify-end pt-3 pb-1">
       <div className="max-w-[85%]">
         <div
           {...longPress}
-          className="min-w-0 select-none rounded-[22px] px-4 py-2.5 text-[13.5px] leading-relaxed shadow-sm"
+          className={`min-w-0 select-none rounded-[22px] ${layout.bubblePaddingClass} text-[13.5px] leading-relaxed shadow-sm`}
           style={{
             background: 'var(--bg-hover)',
             border: '1px solid color-mix(in srgb, var(--line) 75%, transparent)',
@@ -756,7 +763,7 @@ function UserMessageBubble({
         >
           {msg.steer && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>steer</div>}
         {previews && previews.length > 0 && (
-          <div className="mb-1 flex flex-wrap gap-1">
+          <div className={`flex flex-wrap gap-1.5${layout.imageMarginBottomClass ? ` ${layout.imageMarginBottomClass}` : ''}`}>
             {previews.map((u, i) => (
               <img
                 key={u}
@@ -772,9 +779,9 @@ function UserMessageBubble({
           </div>
         )}
         {!previews?.length && !!msg.imageCount && (
-          // 等高骨架格：与缩略图网格同容器（mb-1/flex-wrap/gap-1）同格尺寸（h-16 w-16），
+          // 等高骨架格：与缩略图网格同容器同格尺寸（h-16 w-16），
           // 图片回包后原位替换，列表高度不变、滚动零位移；桌面读不到图时定格为静态占位。
-          <div className="mb-1 flex flex-wrap gap-1">
+          <div className={`flex flex-wrap gap-1.5${layout.imageMarginBottomClass ? ` ${layout.imageMarginBottomClass}` : ''}`}>
             {Array.from({ length: msg.imageCount }, (_, i) => (
               <div key={i} className="img-ph h-16 w-16 rounded-xl">
                 <Image size={18} strokeWidth={1.5} />
