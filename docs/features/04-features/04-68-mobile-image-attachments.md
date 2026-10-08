@@ -167,6 +167,34 @@ interface RemoteUserAttachment {
 - **「其余引擎 10 张」是产品额度**，不是上游视觉能力保证；DSH 另有已证实的每消息 20 张硬闸（高于本额度，不构成约束）。
 - **omp 的历史累积裁图无法在客户端预判**（预算统计整个请求上下文的图片总数），本轮只保证「当次发送不超过 5 张」，历史累积需另立方案（会话内说明 / Vision 转写）。
 
+## 系统选择器唤起收敛为 click() 单一通道（2026-10-06 收口，契约 358）
+
+用户反馈「手机端点 ＋ 菜单的『相册图片』，**有时**相册弹不出来，关掉 PWA 重启可解」。判据为**纯代码 bug**（实现与既定设计不符，非功能设计遗漏）：唤起链路本身齐备，坏在派发通道的选择上。
+
+### 根因（引擎源码级，非推测）
+
+原 `triggerImagePicker` 是「优先 `showPicker()`，抛错才降级 `input.click()`」，两处不对称：
+
+- **手势凭据语义不同** —— WebKit 的 `showPicker()` 要求并**消耗**瞬时激活（`HTMLInputElement.cpp`：`window->consumeTransientActivation()`，失败抛 `NotAllowedError`）；而 `click()` 走 `FileInputType::handleDOMActivateEvent`，只**检查** `UserGestureIndicator::processingUserGesture()` 而**不消耗**。同一枚手势凭据在两条通道上语义不同，混用会让「谁消耗了凭据」不可推理。
+- **成功返回 ≠ 选择器已弹出** —— WebKit 对无 picker 的控件按规范**静默 no-op**（[WebKit #237192](https://bugs.webkit.org/show_bug.cgi?id=237192) 评审串结论为 intentional）。于是 `showPicker()` 正常返回但什么都没弹时，`triggered = true` 使代码不再走 `click()`，失败被静默吞掉、零信号 —— 正是「点了没反应」的形态。
+
+### 收口方案（`mobile/src/services/images.ts`）
+
+- **单一派发通道**：只调 `input.click()`，`showPicker()` 不再被调用；手势不足这类失败至少是**可观测**的（Blink 打 console 警告并 return，不静默假成功）。**不要改回双通道** —— 那会把可观测的失败重新变回静默失败。
+- **保留既有两条纪律**：派发严格先于触觉反馈（vibrate 属 Consuming API，抢在派发前会消耗手势凭据）；浮层收起延迟 30ms（防同帧重渲染给浮层挂 `pointer-events: none`）。
+- **失手留痕**（scope `ui.picker`）：`input` 为 null 时记 warn 返回；`!input.isConnected` **只记日志、照常派发** —— 查 `WKFileUploadPanel.mm` 确认元素不可见时 WebKit 回退用 `lastInteractionLocation` 作锚点，脱离文档**仍可能正常唤起**，提前 return 会凭空造出新的静默失败面。真机复现时据该日志可直接区分「本端 ref 悬空」与「内核层静默忽略」。
+
+### 验证
+
+- 回归守卫 3 条（`mobile/src/services/images.test.ts` / `mobile/src/pages/SessionPage.photo.test.tsx`）：`showPicker` 一次都不被调用；派发严格先于触觉反馈；脱离文档仍派发。
+- **契约 203 能红自检**：恢复双通道（2 例红）、触觉反馈提前（2 例红）、去掉 `isConnected` 记录（1 例红），还原即绿。
+- 定点 6 文件 37 例全绿；`typecheck:mobile` 通过；`notes:guard` 通过；`npm run build:mobile` 成功，**产物核验** `showPicker()` 派发调用 0 处、实际为 `e.click()` 单通道。
+
+### 边界（如实声明）
+
+- **平台层问题未消除**：iOS/PWA「程序化唤起偶发失效、重启恢复」是系统问题（WebKit #206219 / #235891 / #282327），非本仓可解。本轮修的是本端可修的那一层隐患，让失败不再无声。
+- **待真机实测**：结论基于引擎源码与打包产物，**未在真机验证**。最小复现：手机 PWA → 会话页点 ＋ → 「相册图片」→ 期望弹出系统相册；若未弹，查日志是否出现 `ui.picker` 记录。
+
 ## 验证
 
 - 单元测试：`mobile/src/services/images.test.ts` 覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话草稿恢复（4/4 PASS）；

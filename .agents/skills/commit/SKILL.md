@@ -75,7 +75,7 @@ description: 遵循开源 Conventional Commits 规范，按功能点拆分提交
 # 1. 盘点全部改动面
 git status
 git diff --stat
-npm run scope:check   # 改动面边界核对（只读；未声明 .dev/scope.json 会失败并提示声明）
+npm run scope:check   # 改动面边界核对（只读；用本会话声明 .dev/scope-session-<id>.json，未声明会失败并提示）
 
 # 2. 按功能点拆分，逐批精确暂存并提交
 git add src/main/browser/BrowserService.ts src/main/browser/policy.ts
@@ -92,7 +92,7 @@ git log --oneline -5
 ## 收尾自检清单
 
 - [ ] 【核心禁令】执行本 skill 期间未修改任何文件（含源码、测试、配置、脚本、.gitignore，未在代码中添加注释或修改逻辑，文件写入权限为 0），严格只进行了 `git status`、`git diff`、`git add`、`git commit`
-- [ ] 改动面边界已核对：`npm run scope:check` 已执行；存在越界或未声明的改动时，已在提交说明/最终回复中如实点名（严禁为消除越界而回退或修改他人改动）
+- [ ] 改动面边界已核对：`npm run scope:check` 已执行（读本会话声明 `.dev/scope-session-<id>.json`）；存在越界或未声明的改动时，已在提交说明/最终回复中如实点名并区分「本会话改动」与「他会话在途改动」（严禁为消除越界而回退或修改他人改动）
 - [ ] 细分原子功能点：每一个独立的特性/修复拆分为独立 commit，未按“大模块”粗暴打包
 - [ ] 提交信息面向开发者：Conventional Commits 规范，Why + What 结构清晰有信息量
 - [ ] 共编文件已按先后顺序整体提交，未碎拆导致中间态损坏

@@ -163,4 +163,11 @@
   - **升级后怎么做**：核验 `ModelCatalogModel` 是否新增 `contextWindow`（或 `buildModelCatalog` 开始透传 `resolved.context`）；若有，则 ① `DshCatalog.parseCatalogGroups` / `DshCatalogGroup` / `DshModelEntry` 接住该字段；② `resolveModelContextWindow` 的 dsh 分支即自动生效（无需改）；③ 摘除本条挂账，并把「条目不带 contextWindow」及其下游后果段从 `04-47` / `index.md` 删掉（**不留已不存在行为的描述**）。
   - **未定案的兜底选项（用户 2026-10-04 裁定「是 dsh 引擎问题则记录等上游修」，故本轮不实施）**：把 claude 的习得窗口表（`claude/modelWindows.ts`）推广为按 `(engine, modelId)` 的通用表，目录缺字段时回落 —— 单仓可修、覆盖所有引擎，代价是接受「路由改指向后旧值可能过期」（claude 现制已接受同风险）；或最小兜底：同引擎（dsh→dsh）预检回落到该会话的 `meta.contextWindow`。
 
+- **[ ] 4. 是否新增会话「废弃/删除」端点与客户端可达的 job 取消面（回退与会话删除对 dsh 引擎侧不生效，后台 job 亦无人清账）**（2026-10-07 挂账） —— 影响回退后重发的上下文纯净度（用户实测：dsh 会话里 workflow 回合报错 → 回退该提问 → 重发，模型仍认得 `workflow-1` 并主动 `job_output` 查询）。
+  - **现状（结构性：undo 对 dsh 是「客户端删消息 + 引擎侧零动作」）**：本端 undo 的统一约定是「截断本地消息库 + 清 `engineSessionId` + `contextSeed` 重播 ⇒ 下次 prompt 换新引擎会话」（`SessionManager.undoToMessage`，`src/main/engine/SessionManager.ts:4386`；「统一换新会话」意图见 :4487 注释）。该约定对 dsh 不成立 —— dsh 的引擎会话 id 预分配 = cyberslots 会话 id（`DshAdapter.ts:10-14` 文件头自证），`start()` 取 `resumeSessionId ?? sessionId`（`DshAdapter.ts:410-413`）后发 `session/create`，而该调用**同 id 同 cwd 幂等收养既有持久会话** ⇒ 回退后重发命中**同一个引擎会话**，被回退回合的工具调用（workflow → job `workflow-1`）与引擎侧历史原样存活，模型继续当上下文用。叠加：本端还会把截断后的 `contextSeed` 前缀拼进同一条消息（`SessionManager.ts:2095`），引擎旧历史 + 客户端新历史双份。
+  - **job 侧同根（无人取消、无人清账）**：workflow 的 job 注册表在 dsh server 进程内存中（`DshAdapter.dispose()` 明确「共享 server 不杀」，`DshAdapter.ts:476`；只有应用退出 / CLI 更新才杀树），回退链路无任何取消动作；job 结算还会以 `user/message`（sourceKind `tool-jobs`）投进该会话（`DshAdapter.ts:820-825`），模型据此继续得知 job 存活/完成。dsh 协议面只有 `session/cancel`（取消当前回合，`DshAdapter.ts:519`）——**没有**会话删除/释放端点（服务端 id↔cwd 焊死），客户端也没有 job 取消通道（`job_kill` 是模型侧工具）。
+  - **同一根因的另一面**：删除会话同样不清理 dsh 侧会话与 job。
+  - **升级后怎么做**：查 dsh 是否新增会话废弃/删除端点（`session/delete` / `remove` / discard 之类）与客户端可达的 job 取消面；若有，则 ① undo 与会话删除路径接上「真正废弃 dsh 会话（并取消其名下 job）」；② 摘除本条。
+  - **本端可选兜底（未定案、未实施）**：undo 时为 dsh 派生新会话 id（新上下文即干净；旧会话与 job 仍滞留 server 进程直至其退出，也不解决「删除会话」场景）—— 是否值得做待裁定。
+
 > [← 返回总览](../index.md)

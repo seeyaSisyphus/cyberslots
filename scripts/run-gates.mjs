@@ -34,7 +34,7 @@
  * 这样门禁本身仍可单独运行与单独自检。
  */
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 import os from 'node:os';
 import path, { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -84,6 +84,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/notes-guard.mjs', '--selftest'],
   },
+  'hooks:selftest': {
+    label: '条件 hook 守卫自检（return 之后 / 条件块 / 短路与三元表达式）',
+    cmd: process.execPath,
+    args: ['scripts/hooks-guard.mjs', '--selftest'],
+  },
+  'scope:selftest': {
+    label: '改动面声明门禁自检（会话隔离 / 匹配器 / 基线过滤）',
+    cmd: process.execPath,
+    args: ['scripts/scope-guard.mjs', '--selftest'],
+  },
   test: {
     label: '全量单测',
     cmd: 'npm',
@@ -118,6 +128,8 @@ const AGGREGATES = {
     'artifacts',
     'artifacts:selftest',
     'notes:selftest',
+    'hooks:selftest',
+    'scope:selftest',
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
@@ -400,6 +412,35 @@ function cmdSelftest() {
     }
   } catch (err) {
     problems.push(`[selftest] 无法核对 CI 口径：${err.message}`);
+  }
+
+  // 9) 改动面声明门禁必须真的接进静态 lane（否则「默认声明文件按会话隔离」修完没人守）。
+  //    反例自检：把该门禁从声明里摘掉，判据必须报红 —— 证明这条接线不是永远绿的摆设。
+  {
+    const wired = planGates(['ci-static']).includes('scope:selftest');
+    if (!wired) problems.push('[selftest] scope:selftest 未接进 ci-static（改动面声明门禁无人守）');
+    const gate = GATES['scope:selftest'];
+    if (!gate) problems.push('[selftest] scope:selftest 门禁未声明');
+    else {
+      // 声明了却指向不存在的脚本 = 假接线：必须真去磁盘核对目标文件。
+      const script = gate.args?.find((a) => String(a).endsWith('.mjs'));
+      if (!script || !existsSync(join(ROOT, script))) {
+        problems.push(`[selftest] scope:selftest 指向的脚本不存在：${script}`);
+      }
+    }
+    // 反例自检（可失败性）：把同一「接线判据」抽成对列表求值的检测器，
+    // 对真实聚合必须为真、对「摘掉该门禁」的聚合必须为假 —— 证明它不是一个恒真摆设。
+    const detectsScopeGate = (list) => list.includes('scope:selftest');
+    const prunedList = AGGREGATES['ci-static'].filter((g) => g !== 'scope:selftest');
+    if (prunedList.length === AGGREGATES['ci-static'].length) {
+      problems.push('[selftest] 反例构造失败：摘除后列表长度未变');
+    }
+    if (detectsScopeGate(prunedList)) {
+      problems.push('[selftest] 反例未被检出：摘掉 scope:selftest 后检测器仍报已接线');
+    }
+    if (!detectsScopeGate(AGGREGATES['ci-static'])) {
+      problems.push('[selftest] 检测器对真实聚合报未接线（判据与声明脱节）');
+    }
   }
 
   if (problems.length) {
