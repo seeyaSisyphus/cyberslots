@@ -1839,8 +1839,8 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 推断值有两种依据：inherited（按引擎语义跟随主模型）/ configured（按本应用为该角色配的模型）。
   const inferredSource = !sub?.modelsUsed?.length && modelBadge ? sub?.modelSource : undefined;
   const modelInferred = inferredSource === 'inherited' || inferredSource === 'configured';
-  // 「我配的 → 实际跑的」对账：配置值被引擎/网关改写时以警示样式同屏两个取值
-  //（诊断明细落兼容性审计；这里给的是用户在卡上第一眼要看到的结论）。
+  // 「我配的 → 实际跑的」对账：配置值被引擎/网关改写时同屏两个取值
+  //（中性呈现，不滥用报警色与感叹号误导用户；诊断明细落兼容性审计，悬浮提供解释）。
   const modelDrift = !!modelBadge && !sub?.modelsUsed?.length && sub?.drift === true && !!sub?.configured;
   // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
   const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
@@ -1926,8 +1926,8 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         {modelBadge &&
           (modelDrift ? (
             <Tip content={t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })}>
-              <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-warn">
-                ⚠ {sub?.configured} → {modelBadge}
+              <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">
+                {sub?.configured} → {modelBadge}
               </span>
             </Tip>
           ) : modelInferred ? (

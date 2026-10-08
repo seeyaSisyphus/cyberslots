@@ -117,7 +117,7 @@
 卡面展开区渲染「引擎未下发任务书（本次派发未回传任务书原文）」（双端同键同文案），
 并把该标记纳入 `hasDetail`（否则「只有占位」的卡展不开、占位不可达）；绝不猜内容、不塞假任务书。
 
-**卡头元数据来源诚实契约（2026-09-22 追加）**：`ToolCallContent.subagent.modelSource` 三态：`engine`（引擎自报权威值：Claude 的 `tool_use_result.resolvedModel`、Codex `collabAgentToolCall.model`）/ `inherited`（引擎未回报：Codex 未指定模型的 fork/新线程**按**语义继承父模型，适配层以当前主模型兜底并标记来源）/ `configured`（引擎未回报但该子代理绑定了角色，且本应用为此角色配过模型 —— Codex 的 `agents.<role>` 角色模型：比「继承主模型」更准，仍非实测）；**推断值一律以 `≈ ` 前缀 + 弱化色 + Tip 提示渲染，严禁与自报值同形** —— 收口的是「Codex 子代理卡模型徽标整片空白」与「空白被误读为没有模型」两个认知缺口。类别徽标只认引擎事实：Claude 取 `agentType`（引擎侧真实 agent 名，如 `Explore`，且引擎内置台账优先于别家同 slug 角色，避免 `Explore` 被显示成 OpenCode 的 `explore`），Codex 取子线程 `thread/started` 的 `agentRole`（无角色即无徽标，绝不编造类别）。**配置值 ↔ 实际值同屏对账**：适配器在本应用确实为该角色钉过模型时随帧带 `configured`（配置值）与 `drift`（实际值被引擎/网关改写）；卡面对漂移值渲染 `⚠ 配置 → 实际`（弱化警示色 + 提示，双端同口径），正常值不加噪声 —— 卡上第一眼就能看到「我配的」与「实际跑的」是否一致，明细另落兼容性审计 `model-drift`。
+**卡头元数据来源诚实契约（2026-09-22 追加）**：`ToolCallContent.subagent.modelSource` 三态：`engine`（引擎自报权威值：Claude 的 `tool_use_result.resolvedModel`、Codex `collabAgentToolCall.model`）/ `inherited`（引擎未回报：Codex 未指定模型的 fork/新线程**按**语义继承父模型，适配层以当前主模型兜底并标记来源）/ `configured`（引擎未回报但该子代理绑定了角色，且本应用为此角色配过模型 —— Codex 的 `agents.<role>` 角色模型：比「继承主模型」更准，仍非实测）；**推断值一律以 `≈ ` 前缀 + 弱化色 + Tip 提示渲染，严禁与自报值同形** —— 收口的是「Codex 子代理卡模型徽标整片空白」与「空白被误读为没有模型」两个认知缺口。类别徽标只认引擎事实：Claude 取 `agentType`（引擎侧真实 agent 名，如 `Explore`，且引擎内置台账优先于别家同 slug 角色，避免 `Explore` 被显示成 OpenCode 的 `explore`），Codex 取子线程 `thread/started` 的 `agentRole`（无角色即无徽标，绝不编造类别）。**配置值 ↔ 实际值同屏对账**：适配器在本应用确实为该角色钉过模型时随帧带 `configured`（配置值）与 `drift`（实际值被引擎/网关改写）；卡面对漂移值渲染 `配置 → 实际`（中性墨色 + 提示，双端同口径；**2026-10-08 收口：此前用弱化警示色 + `⚠`，被用户读成「任务报错」，已去警示色与报警符，见本文件 §20 与契约 378**），正常值不加噪声 —— 卡上第一眼就能看到「我配的」与「实际跑的」是否一致，明细另落兼容性审计 `model-drift`。
 **卡面模型徽标显示口径与已知差距（2026-09-28 诊断，未修）**：子代理卡模型徽标直接渲染**引擎上报原文**（`ToolCallContent.subagent.model`；多模型链取 `modelsUsed` 拼接），**不经过** claude 别名展示名映射。而引擎对同一模型存在多种拼写 —— 基础名 / 带 `[1M]`·`[262k]` 等窗口变体标 / 带 provider 前缀（适配器注释实测：同一模型会在 `result.modelUsage` 里以 `k3-256k[1m]` 与 `k3-256k[1M]` 两个键分列）；且实时路径（子代理转发消息 `message.model`，仅空位时写入）与收卡路径（`tool_use_result.resolvedModel`，直接覆盖）取值形状不同，故同一批子代理卡会出现「一张带 `[1M]`、另一张不带」。会话顶栏模型 chip 走另一套口径：槽位 `ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME` 的展示名（干净名），两处因此不一致。收口方向（待实现；**勿据卡面文案推断模型真实上下文窗口**）：卡面按与统计侧 `normalizeModelName` / `callMatchKey` 同一口径归一（剥 `[...]` 变体标与 provider 前缀；命中别名映射时优先展示名），原文移入悬浮提示。
 2. **桌面端双模阅读（`src/renderer/src/components/SubagentTranscript.tsx` & `MessageItem.tsx`）**：
    - **就地内嵌展开 `SubagentTranscript`**：复用既有 `Collapsible`，展开后渲染 `SubagentTranscriptBody`（默认限高 320px，启用静默滚动与贴底跟随）；
@@ -709,6 +709,7 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - **增量传输（交接文档「问题 2」）未做**：其设想在主进程对已取回的全量快照做 `seq` 过滤，但引擎仍每 3s 分页与序列化、主进程仍要解析 MB 级 JSON，只省了出主进程那一段；且把「增量事件」直接喂给无状态 `buildDshTranscript` 会让 `seenCalls` 为空、跨批次的 `tool_result` 被当孤儿丢掉。真要做得先把转录构建器改成有状态、并在主进程常驻一条 follow 流，属另一批。
 - **快照刷新器**：`test/snapshot/dsh.refresh-tmp.test.ts` 是一次性刷新器，用毕即删，不入库（refresh 模式无写盘实现）。
 
+
 ## 18. omp 单发 task 的派发回执认领补齐 —— 根除「刚派发即成已完成态」与幻影父卡（2026-10-06，功能设计遗漏补齐，契约 363）
 
 接续 §16（存活信号）。§16 让子代理卡在无帧期也能证明「还活着」，但那份实现只在**槽位成功关联到 agent** 时生效 —— 本批修的就是「关联这一步漏了一种回执形态」导致整条链路失效。
@@ -779,6 +780,28 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - 新增断言：`activity` 对象**只含 `at` 一个键**（`Object.keys(f1.activity)).toEqual(['at'])` —— 阶段字段复活即红）；bash 条目 `text` = 命令原文（`expect(calls[0]).toMatchObject({ text: 'git diff --stat', toolKind: 'execute' })`）；`read` 条目仍为工具名；手机微标活跃期 `textContent === ''`、过阈值才出现 `已静默 5m 1s`。
 - `npm run typecheck:node` + `npm run typecheck:mobile` 通过；`typecheck:web` 一处失败位于 `src/renderer/src/components/SettingsView.pricingWorkdays.test.tsx`（其他会话在途文件，非本对话改动）。
 - **待用户实测**：重启后重新派发 → 进度行右侧不再有任何文字；静默超 5 分钟才出现「已静默 N」；展开 bash 条目能看到命令。
+
+## 20. 子代理任务卡模型漂移徽标去警示色与去报警符（2026-10-08，功能设计遗漏收口，契约 378）
+
+用户附实拍截图反馈「sonnet -> qwen 也不用红色吧，看着像报错了似的」—— 子代理卡模型徽标的「配置 → 实际」对账（如 `⚠ sonnet → qwen3.8-flash`）带着警示色与感叹号，把正常的网关映射误读成了任务报错。
+
+### 20.1 根因（功能设计遗漏：对账信息只规划了「同屏呈现」，漏了「视觉分级」）
+
+「卡头元数据来源诚实契约」（本文件 §1，契约 218）把「我配的 → 实际跑的」做成卡面同屏对账，方向正确；但对账 ≠ 错误 —— 漂移（`content.subagent.drift === true`）是引擎/网关改写配置的**正常事实**，用报警色（`text-warn`）+ `⚠` 表达属过度警示，与同卡真正失败语义的 `Failed`（`text-err`）在视觉上撞车，用户第一眼会读成「这个子代理出错了」。
+
+### 20.2 改法（双端同口径，只改呈现）
+
+- **桌面（`src/renderer/src/components/MessageItem.tsx` · TaskCard）** —— 漂移徽标 `<span>` 由 `text-warn` 收敛为 `text-ink-soft`，文案由 `⚠ {configured} → {actual}` 改为 `{configured} → {actual}`；`<Tip>` 悬浮诊断（`subagentModelDriftTip`，含「配置被引擎或网关改写」解释与兼容性审计指引）保留不动。
+- **手机（`mobile/src/components/TurnParts.tsx` · TaskCard）** —— 同口径：类名三元分支去掉 `text-warn` 一档（只留推断值 `text-ink-faint`），文案去掉 `⚠` 前缀；`title` 悬浮说明保留。
+- **不受影响**：推断值 `≈`（`text-ink-faint`）与引擎自报值（中性）的渲染不变；数据层 `drift` / `configured` 字段、兼容性审计 `model-drift` 记录、i18n 三键（`subagentModelDriftTip` 等）全部不动 —— 本改动**只作用于呈现**。
+
+### 20.3 验证
+
+- 双端锚点用例更新为「中性断言」：`MessageItem.subagentBadge.test.tsx` 的漂移用例断言 `not.toContain('⚠')` + 徽标 `className` `not.toContain('text-warn')`（该文件 **21/21** 全绿）；`mobile/src/components/TurnParts.taskCard.test.tsx` 同构断言（该文件 **61/61** 全绿）。
+- **契约 203 可失败性自检**：故意把桌面断言翻成 `toContain('text-warn')` → 用例精准转红（`Expected: "text-warn" / Received: "… text-ink-soft"`），还原复绿。
+- `npm run typecheck`（Node / Web / Mobile 三配置 + `hooks-guard` / `check-reuse` / `ui-guard` / `agents-md` / `notes-guard` 五道静态守卫）通过。
+- **待用户实测**：重启后查看子代理任务卡模型徽标 —— 漂移对账应为中性墨色 `配置 → 实际`（无红色、无 ⚠），悬浮提示仍解释「配置被引擎或网关改写」；推断值仍为 `≈` 弱化色。
+- **附：提交窗口内的并发事故（契约 359 重演）** —— 本改动在等待提交期间**两次**被并发会话的「陈旧基线整文件覆盖」静默回退（`TurnParts.tsx` 漂移徽标被整体写回 `⚠` + `text-warn`），已按「`git show HEAD:<file>` + 仅本会话编辑」重建并以隔离暂存提交。
 
 
 > [← 返回功能索引](../index.md)

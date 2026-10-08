@@ -1240,7 +1240,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const inferredSource = !sub?.modelsUsed?.length && modelBadge ? sub?.modelSource : undefined;
   const modelInferred = inferredSource === 'inherited' || inferredSource === 'configured';
 
-  // 「我配的 → 实际跑的」对账（与桌面同口径，紧凑单行）：配置被改写时同屏两个取值。
+  // 「我配的 → 实际跑的」对账（与桌面同口径，紧凑单行，中性呈现）：配置被改写时同屏两个取值。
   const modelDrift = !!modelBadge && !sub?.modelsUsed?.length && sub?.drift === true && !!sub?.configured;
   // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
   const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
@@ -1416,7 +1416,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               {modelBadge && (
                 <span
                   className={'inline-flex min-w-0 shrink items-center rounded bg-bg-hover px-1.5 py-0.5'
-                    + (modelDrift ? ' text-warn' : modelInferred ? ' text-ink-faint' : '')}
+                    + (modelInferred ? ' text-ink-faint' : '')}
                   title={modelDrift
                     ? t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })
                     : modelInferred
@@ -1424,7 +1424,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                       : undefined}
                 >
                   <span className="min-w-0 truncate">
-                    {modelDrift ? `⚠ ${sub?.configured} → ${modelBadge}` : modelInferred ? `≈ ${modelBadge}` : modelBadge}
+                    {modelDrift ? `${sub?.configured} → ${modelBadge}` : modelInferred ? `≈ ${modelBadge}` : modelBadge}
                   </span>
                 </span>
               )}

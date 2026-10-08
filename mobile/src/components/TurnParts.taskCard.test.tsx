@@ -251,15 +251,24 @@ describe('子代理模型徽标：来源诚实标记', () => {
     expect(el.textContent).not.toContain('≈');
   });
 
-  it('漂移对账（配置值被改写）→ ⚠ 配置 → 实际 + title 解释', async () => {
+  it('漂移对账（配置值被改写）→ 中性「配置 → 实际」+ title 解释，不带 ⚠ 报警符且非 text-warn', async () => {
     const el = await render({
       ...BASE,
       status: 'completed',
       task: { subagent: { model: 'other-model', configured: 'haiku', drift: true } },
     });
-    expect(el.textContent).toContain('⚠ haiku → other-model');
-    const badge = Array.from(el.querySelectorAll('span')).find((x) => (x.textContent ?? '').includes('⚠'));
+    expect(el.textContent).toContain('haiku → other-model');
+    expect(el.textContent).not.toContain('⚠');
+    const badge = Array.from(el.querySelectorAll('span')).find((x) => (x.textContent ?? '').includes('haiku → other-model'));
     expect(badge?.getAttribute('title')).toBeTruthy();
+    // 手机端徽标自身不带色（颜色由元数据行 `text-ink-soft` 继承）——按「有效样式链」钉死：
+    // 链上出现任何警示色 / 错误色即红，且中性墨色必须在场。
+    const chain: string[] = [];
+    for (let n: HTMLElement | null = badge ?? null; n && chain.length < 5; n = n.parentElement) chain.push(n.className);
+    const joined = chain.join(' ');
+    expect(joined).not.toContain('text-warn');
+    expect(joined).not.toContain('text-err');
+    expect(joined).toContain('text-ink-soft');
     expect(el.textContent).not.toContain('≈');
   });
 

@@ -103,10 +103,14 @@ describe('桌面端任务卡模型徽标：来源诚实标记', () => {
     expect(host.textContent).not.toContain('≈');
   });
 
-  it('漂移对账（配置值被改写）→ ⚠ 配置 → 实际 + 提示，绝不与正常值同形', async () => {
+  it('漂移对账（配置值被改写）→ 中性「配置 → 实际」+ 提示，不带 ⚠ 报警符且不套推断标记', async () => {
     const host = await render(taskMsg(undefined, '审计代码', { model: 'other-model', configured: 'haiku', drift: true }));
-    expect(host.textContent).toContain('⚠ haiku → other-model');
+    expect(host.textContent).toContain('haiku → other-model');
+    expect(host.textContent).not.toContain('⚠');
     expect(host.textContent).not.toContain('≈');
+    const badge = Array.from(host.querySelectorAll('span')).find((x) => (x.textContent ?? '').includes('haiku → other-model'));
+    expect(badge?.className).not.toContain('text-warn');
+    expect(badge?.className).toContain('text-ink-soft'); // 正向钉死中性墨色：换任何警示色都会红
   });
 
   it('有 configured 但未漂移 → 不加警示（对账字段本身不制造噪声）', async () => {
