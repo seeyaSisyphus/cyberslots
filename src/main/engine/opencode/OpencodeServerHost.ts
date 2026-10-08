@@ -35,6 +35,28 @@ import { OC_V2_ROUTES, looksLikeHtml } from './opencodeProtocol';
 
 const READY_TIMEOUT_MS = 30_000;
 
+/**
+ * 目录「就绪」轮询的总预算。
+ *
+ * **必须显著小于** `rpcHandler.OPENCODE_CATALOG_BUDGET_MS`（15s）：聚合目录 RPC
+ * 用 `settleSegment` 到点即放弃该段，超预算会让手机端设置页**整段 opencode 不下发**。
+ * 这里取 8s，给其后的目录重试环留头寸。
+ *
+ * 实测（真机、真实配置）：正常冷启动 1.6~2.1s 即满足就绪判据（见 `catalogSettled`）。
+ */
+const CATALOG_SETTLE_DEADLINE_MS = 8_000;
+/** 就绪轮询间隔。实测 stale→full 跃迁是瞬时的，150ms 足以在 ~150ms 内捕获。 */
+const CATALOG_SETTLE_POLL_MS = 150;
+
+/**
+ * `settled:false` 目录的**重拉节流窗**（按 server 代次记账，含失败也记账）。
+ *
+ * 为什么必须节流：未就绪目录不缓存（见 `getCatalog`）后，每次调用都会重跑就绪轮询；
+ * 而 Composer / 赛马 / 设置页 / 手机端聚合段会**并发**调用 —— 不节流会形成
+ * 「每次都付 8s 预算」的停顿风暴，把聚合段的 15s 预算吃穿。
+ */
+const CATALOG_SETTLE_RETRY_MS = 10_000;
+
 type Json = Record<string, unknown>;
 
 export class OpencodeServerHost {
@@ -45,6 +67,8 @@ export class OpencodeServerHost {
   private generation = 0;
   private starting: Promise<string> | undefined;
   private catalogCache: { gen: number; catalog: OpencodeCatalog } | undefined;
+  /** `settled:false` 的上次尝试时刻（gen + 时刻）——重拉节流用。 */
+  private catalogRetry: { gen: number; at: number } | undefined;
   private readonly exitListeners = new Set<() => void>();
   private readonly stderrTail: string[] = [];
   /** 当前/期望的 OPENCODE_CONFIG_CONTENT（全局作用域；key=JSON 指纹）。 */
@@ -54,6 +78,13 @@ export class OpencodeServerHost {
   /** 全局子代理配置的实时来源（SessionManager 注入）：每次 spawn 现取，
    *  避免 host 长期持有「打开设置页那一刻」的旧快照。 */
   private subagentConfigProvider: (() => { content: string; key: string } | undefined) | undefined;
+
+  /** @param settleDeadlineMs 目录就绪轮询预算（测试注入用；生产走常量默认值）。
+   *  @param settleRetryMs    未就绪目录的重拉节流窗（同上）。 */
+  constructor(
+    private readonly settleDeadlineMs: number = CATALOG_SETTLE_DEADLINE_MS,
+    private readonly settleRetryMs: number = CATALOG_SETTLE_RETRY_MS,
+  ) {}
 
   setSubagentConfigProvider(fn: () => { content: string; key: string } | undefined): void {
     this.subagentConfigProvider = fn;
@@ -211,9 +242,37 @@ export class OpencodeServerHost {
    *
    * ⚠ **冷启动竞态（真机实测，2026-09-30）**：server ready 后**首次**调用该端点
    * 会回 `200 + {data:[]}`，隔 ~300ms 再调就是 79 条 —— location 是**惰性加载**的。
-   * 若把这次空结果按「按 server 代次缓存」写进 `catalogCache`，整个 server 生命周期
-   * 都会显示「没有模型」（用户侧表现为选择器空、模型校验失败回退），且**不再自愈**。
-   * 故：**空目录不缓存**，并在短窗口内重试几次等 location 就绪。
+   *
+   * ⚠⚠ **「非空」≠「完整」（2026-10-07 根治，用户报障「自加模型选不了思考深度」）**：
+   * v2 的 provider 注册是**两阶段**的 —— 内置 `ModelsDevPlugin`（bundled snapshot，本地）
+   * 在 `pre` 阶段注册，**用户配置的 provider**（`wb`/`qoder`/…）在 `post` 阶段的
+   * `ConfigProviderPlugin` 才注册。故目录会经历
+   * `0 → 83 条（仅内置 opencode）→ 41 条 → 442 条（含用户 provider）`，
+   * 而引擎自己的 API 文档也承认这一点：
+   *   "Retrieve the current snapshot of available models… **The snapshot may precede
+   *    initial plugin settlement.**"（`packages/protocol/src/groups/model.ts:21`）
+   *
+   * 旧实现把**首个非空**结果按 server 代次缓存 → 整个 server 生命周期都返回残缺目录
+   * （实测首拉 83 条 @0.7s，完整 442 条 @1.6~2.1s）。用户侧表现极具误导性：
+   * 模型**能选**（选择器另有兜底链），但 `effort.ts` 按目录条目取 `efforts` 查不到 →
+   * 思考深度控件**整块消失**；适配器还会因「目录里没这个模型」把它**静默重置**成免费模型。
+   *
+   * **就绪判据**（三条件，全部满足才算 `settled:true`）：
+   *   1. 目录非空；
+   *   2. `GET /api/plugin` 非空 —— 插件登记表非空 ⟺ `ConfigProviderPlugin` 已激活，
+   *      正是注册用户 provider 的那一步。实测与目录完备性**同刻跃迁**
+   *      （`plugin 0→86` 与 `442 条` 落在同一采样点；挂起场景下同样成立）；
+   *   3. provider 集合跨两次采样稳定（覆盖「插件表已非空但目录仍在长」的残余窗口）。
+   *
+   * **为何不用 `/api/integration` 做阻塞屏障**（曾评估，2026-10-07 实测否决）：
+   * 它的 handler 会 `yield* Plugin.awaitActivation`，看似权威；但引擎的 `ready` latch 在
+   * `npm reify` 期间**关闭且无 timeout**（`util/src/npm.ts` 的 reify 无包裹），实测
+   * 「配置了未安装的 plugin 包 + registry 不可达」时 `/api/integration` **>81s 不返回**，
+   * 而 `/api/model` 全程健康 —— 阻塞屏障会把本函数拖死。且 v2.0.2~v2.0.9 的该端点
+   * **不** await activation，拿它判就绪会**谎报**。`/api/plugin` 是非阻塞观测点，两个问题都没有。
+   *
+   * **为何不用 `/api/config`**：其响应**明文含用户 API key**（实测 `sk-or-v1-…`）；
+   * 且用它的 `enabled_providers` 当声明集会在「声明了但永不出现」的 provider 上死等。
    *
    * ⚠ **`force` 会重启进程**（语义是「用户显式点 ↻」）—— **目录刷新事件绝不能传它**：
    * 那些事件会在回合进行中到达，重启会把在跑的回合连同子进程一起杀掉
@@ -225,13 +284,26 @@ export class OpencodeServerHost {
   async getCatalog(force = false, refresh = false): Promise<OpencodeCatalog> {
     if (force && this.child) this.stop();
     await this.ensure();
+    // 缓存短路**仅对已就绪目录生效**：未就绪（settled:false）的目录必须能被重拉，
+    // 否则整个 server 代次锁死在残缺态（这正是本 bug 的原始形态）。
     if (!force && !refresh && this.catalogCache && this.catalogCache.gen === this.generation) {
-      return this.catalogCache.catalog;
+      const cached = this.catalogCache.catalog;
+      if (cached.settled !== false) return cached;
+      // 未就绪：按节流窗重拉（含失败也记账）——既自愈又不形成停顿风暴。
+      const retry = this.catalogRetry;
+      if (retry && retry.gen === this.generation && Date.now() - retry.at < this.settleRetryMs) {
+        return cached;
+      }
     }
-    let lastEmpty: OpencodeCatalog | undefined;
-    // 首次空 = location 未就绪；重试窗口 ~1.5s（实测第二次即可拿到）。
-    for (let attempt = 0; attempt < 6; attempt++) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 300));
+
+    const deadline = Date.now() + this.settleDeadlineMs;
+    let lastCatalog: OpencodeCatalog | undefined;
+    let prevProviders: string | undefined;
+    let attempt = 0;
+    for (;;) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, CATALOG_SETTLE_POLL_MS));
+      attempt++;
+
       let catalog: OpencodeCatalog;
       try {
         const res = await opencodeFetchWithTimeout(`${this.baseUrl}${OC_V2_ROUTES.models}`, { headers: this.headers() }, 12_000);
@@ -243,19 +315,73 @@ export class OpencodeServerHost {
         }
         catalog = normalizeCatalog(JSON.parse(raw) as Json);
       } catch (err) {
+        // 硬失败（协议错配/HTTP 非 2xx）：如实上报，不缓存。
         return { models: [], defaults: {}, error: err instanceof Error ? err.message : String(err) };
       }
+
       if (catalog.models.length > 0) {
-        this.catalogCache = { gen: this.generation, catalog };
-        return catalog;
+        const providers = providersSignature(catalog);
+        const settled = await this.catalogSettled(providers, prevProviders);
+        prevProviders = providers;
+        catalog.settled = settled;
+        lastCatalog = catalog;
+        if (settled) {
+          this.catalogCache = { gen: this.generation, catalog };
+          this.catalogRetry = undefined;
+          return catalog;
+        }
       }
-      // 空目录：先留着，重试；窗口走完仍空才认账（且**不缓存** —— 下次调用再试）。
-      lastEmpty = catalog;
+
+      if (Date.now() >= deadline) break;
     }
-    log.warn('host.opencode', 'model catalog is empty after retries — location may not be ready', {
+
+    // 预算用尽仍不就绪：返回**当前最好结果**并如实标 `settled:false`（不缓存就绪性，
+    // 下次调用按节流窗重拉自愈）。绝不谎报就绪。
+    const best = lastCatalog ?? { models: [], defaults: {} };
+    best.settled = false;
+    this.catalogCache = { gen: this.generation, catalog: best };
+    this.catalogRetry = { gen: this.generation, at: Date.now() };
+    log.warn('host.opencode', 'model catalog not settled within budget — serving partial catalog', {
       url: this.baseUrl,
+      models: best.models.length,
+      providers: providersSignature(best),
     });
-    return lastEmpty ?? { models: [], defaults: {} };
+    return best;
+  }
+
+  /**
+   * 目录是否已「就绪」（判定见 `getCatalog` 文档）。返回 true 才允许缓存短路。
+   *
+   * `GET /api/plugin` 的三种结果语义（**必须区分**，禁把「没读到」当「已就绪」）：
+   *   · 非空数组 → activation 已落地 → 本判据通过；
+   *   · 空数组   → 明确未激活 → 本判据**不**通过（继续轮询）；
+   *   · 请求失败/端点不可得（旧版/异常）→ **降级**为只看稳定性判据，不让整条目录失败。
+   */
+  private async catalogSettled(providers: string, prevProviders: string | undefined): Promise<boolean> {
+    const plugins = await this.pluginRegistryNonEmpty();
+    if (plugins === false) return false; // 明确未激活
+    // plugins === true（已激活）或 undefined（端点不可得，降级）→ 再看稳定性。
+    // 稳定性兜底覆盖「插件表因别的原因非空、但目录仍在长」的残余窗口。
+    return prevProviders !== undefined && prevProviders === providers;
+  }
+
+  /**
+   * `GET /api/plugin` 是否返回非空登记表。
+   *   true = 非空；false = 明确为空；undefined = 不可得（端点缺失/请求失败/非 JSON）。
+   */
+  private async pluginRegistryNonEmpty(): Promise<boolean | undefined> {
+    try {
+      const res = await opencodeFetchWithTimeout(`${this.baseUrl}${OC_V2_ROUTES.plugins}`, { headers: this.headers() }, 5_000);
+      if (!res.ok) return undefined;
+      const raw = await res.text();
+      if (looksLikeHtml(raw)) return undefined;
+      const body = JSON.parse(raw) as Json;
+      const rows = Array.isArray(body.data) ? (body.data as unknown[]) : undefined;
+      if (!rows) return undefined;
+      return rows.length > 0;
+    } catch {
+      return undefined;
+    }
   }
 
   stop(): void {
@@ -340,6 +466,16 @@ function strArray(v: unknown): string[] | undefined {
   if (!Array.isArray(v)) return undefined;
   const out = v.filter((x): x is string => typeof x === 'string');
   return out.length ? out : undefined;
+}
+
+/**
+ * 目录的 provider 集合签名（**顺序无关**）——就绪判据的「稳定性」比较用。
+ *
+ * 必须排序：`/api/model` 是按 release 时间排序的，provider 首次出现的位置不稳定；
+ * 不排序会把「同一集合、不同顺序」误判成「还在长」，白白拖到预算用尽。
+ */
+function providersSignature(catalog: OpencodeCatalog): string {
+  return [...new Set(catalog.models.map((m) => m.providerID))].sort().join(',');
 }
 
 function numOr(v: unknown): number | undefined {

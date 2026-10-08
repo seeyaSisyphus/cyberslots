@@ -2377,3 +2377,93 @@ describe('OpencodeAdapter 子代理权限/表单路由与看门狗让位（2026-
     await a.adapter.dispose();
   });
 });
+
+/**
+ * 模型合法性兜底 vs **残缺目录**（2026-10-07 用户报障「opencode 自加模型选不了思考深度」）。
+ *
+ * opencode v2 的 provider 注册分两阶段（内置 models.dev 在 `pre`、用户配置的 provider 在
+ * `post`），故 `/api/model` 会先给**只有内置 provider 的残缺集**。旧实现在这种目录里
+ * 「查不到用户模型」→ 判 `modelValid=false` → **静默重置**成内置免费模型
+ * （真机日志实证：会话建出来就是 `opencode/fledge-alpha-free`）。
+ * 残缺目录里的「查不到」**不等于**模型非法 —— 必须保留用户选择。
+ */
+describe('OpencodeAdapter 残缺目录不得重置用户模型', () => {
+  /** 自定义 host 目录的适配器（hostStub 固定回空目录，本册需要可控目录）。 */
+  function makeWithCatalog(catalog: {
+    models: Array<{ slug: string; providerID: string; modelID: string; costInput?: number }>;
+    settled?: boolean;
+  }): { adapter: OpencodeAdapter; events: EngineEvent[] } {
+    const events: EngineEvent[] = [];
+    vi.stubGlobal('fetch', (url: string) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      const body = path.includes('/api/session') ? JSON.stringify({ data: { id: 'ses_1' } }) : '';
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(body) });
+    });
+    const host = {
+      url: 'http://127.0.0.1:9',
+      headers: () => ({}),
+      gen: 1,
+      ensure: () => Promise.resolve(''),
+      onExit: () => () => undefined,
+      getCatalog: () => Promise.resolve({ models: catalog.models, defaults: {}, settled: catalog.settled }),
+    } as never;
+    const adapter = new OpencodeAdapter(
+      { cwd: '.', modelId: 'wb/global:deepseek-flash' },
+      host,
+      hubStub,
+      (e) => events.push(e),
+    );
+    return { adapter, events };
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('★ settled:false（残缺目录）里查不到 → **保留**用户模型，不重置成内置免费模型', async () => {
+    const { adapter, events } = makeWithCatalog({
+      models: [{ slug: 'opencode/fledge-alpha-free', providerID: 'opencode', modelID: 'fledge-alpha-free', costInput: 0 }],
+      settled: false,
+    });
+    await adapter.start();
+    const models = of(events, 'models.update');
+    expect(models.at(-1)?.current).toBe('wb/global:deepseek-flash');
+    await adapter.dispose();
+  });
+
+  it('★ settled:true（完整目录）里确实查不到 → 照旧重置（真非法 slug 的既有语义不回退）', async () => {
+    const { adapter, events } = makeWithCatalog({
+      models: [{ slug: 'opencode/fledge-alpha-free', providerID: 'opencode', modelID: 'fledge-alpha-free', costInput: 0 }],
+      settled: true,
+    });
+    await adapter.start();
+    const models = of(events, 'models.update');
+    expect(models.at(-1)?.current).toBe('opencode/fledge-alpha-free');
+    await adapter.dispose();
+  });
+
+  it('★ 跨引擎 fork 的旧别名（无 `/`）在残缺目录下**仍**重置（合法性判据不回退）', async () => {
+    const events: EngineEvent[] = [];
+    vi.stubGlobal('fetch', (url: string) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      const body = path.includes('/api/session') ? JSON.stringify({ data: { id: 'ses_1' } }) : '';
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(body) });
+    });
+    const host = {
+      url: 'http://127.0.0.1:9',
+      headers: () => ({}),
+      gen: 1,
+      ensure: () => Promise.resolve(''),
+      onExit: () => () => undefined,
+      getCatalog: () =>
+        Promise.resolve({
+          models: [{ slug: 'opencode/free', providerID: 'opencode', modelID: 'free', costInput: 0 }],
+          defaults: {},
+          settled: false,
+        }),
+    } as never;
+    const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'kimi-k3' }, host, hubStub, (e) => events.push(e));
+    await adapter.start();
+    expect(of(events, 'models.update').at(-1)?.current).toBe('opencode/free');
+    await adapter.dispose();
+  });
+});
+

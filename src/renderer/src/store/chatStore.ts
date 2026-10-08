@@ -1607,9 +1607,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
   webErrorReportRequests: {},
   webDownloads: {},
 
-  /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
+  /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。
+   *
+   *  **就绪判据（契约 173）**：失败 / 空 / **未就绪**（`settled === false`）的目录
+   *  一律**不得**作为可用缓存短路后续拉取。opencode 的 provider 注册分两阶段
+   *  （内置 models.dev 在 `pre`、用户配置的 provider 在 `post`），`/api/model` 会先给
+   *  只有内置 provider 的残缺集 —— 若把它当就绪缓存，用户自加模型的思考深度档位
+   *  （`effort.ts` 按目录条目取 `efforts`）会**整块消失**且**永不恢复**
+   *  （2026-10-07 用户报障）。主进程侧同判据见 `OpencodeServerHost.getCatalog`，
+   *  两处配合：主进程负责不自锁，渲染层负责不把残缺副本钉死。 */
   async loadOpencodeCatalog(force) {
-    if (!force && (get().opencodeCatalog || opencodeCatalogLoading)) return;
+    const cur = get().opencodeCatalog;
+    const ready = cur != null && !cur.error && cur.models.length > 0 && cur.settled !== false;
+    if (!force && (ready || opencodeCatalogLoading)) return;
     opencodeCatalogLoading = true;
     try {
       const catalog = await window.cyberslots.opencodeCatalogGet(force);

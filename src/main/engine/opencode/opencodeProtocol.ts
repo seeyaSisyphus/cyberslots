@@ -61,6 +61,12 @@ export const OC_V2_ROUTES = {
   modelDefault: `${OC_V2_API}/model/default`,
   /** agent 清单。 */
   agents: `${OC_V2_API}/agent`,
+  /**
+   * 插件登记表。**目录就绪判据**用（见 `OpencodeServerHost.getCatalog`）：
+   * 非空 ⟺ `ConfigProviderPlugin`（`post` 阶段）已激活 —— 正是注册用户 provider 的那一步。
+   * 该端点**不** await activation（否则读不到空表），故可安全轮询、无挂起风险。
+   */
+  plugins: `${OC_V2_API}/plugin`,
   /** 命令清单。 */
   commands: `${OC_V2_API}/command`,
   /** 技能清单。 */

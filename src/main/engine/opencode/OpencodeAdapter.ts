@@ -456,10 +456,25 @@ export class OpencodeAdapter implements EngineAdapter {
 
     // 模型合法性兜底：合法 slug 必含 '/'（providerID/modelID）——跨引擎 fork
     // 继承的旧引擎别名无 '/' 直接视为无效；catalog 可用时未命中条目也重置。
-    const modelValid = this.modelId.includes('/') && (!this.catalog.models.length || !!this.entryOf(this.modelId));
+    //
+    // ⚠ **目录未就绪时不得据「查不到」重置**（2026-10-07）：`settled === false` 表示
+    // 用户配置的 provider 还没注册完（目录残缺），此时未命中**不等于**模型非法 ——
+    // 旧行为会把用户选的 `wb/...` 静默重置成内置免费模型（实测会话建出来就是
+    // `opencode/fledge-alpha-free`）。残缺时保留用户选择并记账，等目录就绪再复核。
+    const catalogSettled = this.catalog.settled !== false;
+    const known = !!this.entryOf(this.modelId);
+    const modelValid = this.modelId.includes('/') && (!this.catalog.models.length || known || !catalogSettled);
     if (!modelValid) {
       const free = this.catalog.models.find((m) => m.providerID === 'opencode' && (m.costInput ?? 1) === 0);
       this.modelId = (free ?? this.catalog.models[0])?.slug ?? '';
+    } else if (!known && this.modelId && !catalogSettled) {
+      // 如实留痕（不阻断启动）：模型未命中且目录残缺 —— 下次 prompt 会重拉目录复核。
+      // 走 log 而非 compatAudit：新增审计 kind 要连带 i18n 四处齐备（契约 206），
+      // 而这是**正常降级**不是协议漂移，诊断面板加一条新分类反而噪声。
+      log.info('engine.opencode', 'model not in partial catalog — keeping user selection', {
+        modelId: this.modelId,
+        catalogModels: this.catalog.models.length,
+      });
     }
     this.emitModels();
     this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
@@ -2067,10 +2082,20 @@ export class OpencodeAdapter implements EngineAdapter {
     }
   }
 
-  /** prompt 前置：server 代次变了（崩溃重启）→ 验会话 + 重订阅。 */
+  /** prompt 前置：server 代次变了（崩溃重启）→ 验会话 + 重订阅。
+   *
+   *  另含**目录残缺自愈**：适配器持有自己的 `this.catalog` 快照（只在启动、
+   *  server 换代、目录事件时刷新），若它落在未就绪状态（`settled === false`），
+   *  这个残缺快照会**伴随整个会话** —— 经 `emitModels` 把残缺 `available` 下发，
+   *  渲染层 `Composer` 因「available 非空」不再走目录兜底，选择器少模型；
+   *  `entryOf` 查不到还会连带影响档位与窗口。故每次 prompt 前给一次复核机会。
+   *  （开销可控：host 侧对未就绪目录有重拉节流，命中节流时是纯内存返回。） */
   private async ensureLive(): Promise<void> {
     await this.host.ensure();
-    if (this.host.gen === this.boundGen) return;
+    if (this.host.gen === this.boundGen) {
+      if (this.catalog.settled === false) await this.refreshCatalogIfSettled();
+      return;
+    }
     this.catalog = await this.host.getCatalog();
     const res = await this.api(ocV2SessionRoute(this.sessionID));
     if (!res.ok) {
@@ -2078,6 +2103,20 @@ export class OpencodeAdapter implements EngineAdapter {
       this.emit({ type: 'session.meta', patch: { engineSessionId: this.sessionID } });
     }
     this.subscribe();
+  }
+
+  /** 重拉目录；**只在结果确有改善时**覆盖并广播（避免用残缺集顶掉已有值）。 */
+  private async refreshCatalogIfSettled(): Promise<void> {
+    try {
+      const next = await this.host.getCatalog();
+      if (this.disposed) return;
+      const improved = next.models.length > this.catalog.models.length || next.settled !== false;
+      if (!improved || next.models.length === 0) return;
+      this.catalog = next;
+      this.emitModels();
+    } catch {
+      /* 目录重拉失败不阻断 prompt（下次再试） */
+    }
   }
 
   /**

@@ -128,22 +128,41 @@ describe('OpencodeServerHost 共享 server 配置语义', () => {
  * 故这里把判据钉死，防日后「顺手改成 force」把在跑的回合杀掉。
  */
 describe('OpencodeServerHost 模型目录（v2 冷启动 + force 语义）', () => {
-  /** 让 /api/model 按调用序返回给定的 data 数组。 */
-  function stubCatalog(seq: Array<unknown[]>) {
-    let n = 0;
-    state.fetchWithTimeout.mockImplementation(async () =>
-      Promise.resolve({
-        ok: true,
-        status: 200,
-        text: async () => JSON.stringify({ location: { directory: '.' }, data: seq[Math.min(n++, seq.length - 1)] }),
-      }),
-    );
+  /**
+   * **按 URL 分派**的桩（旧版忽略 URL，所有端点回同一份 —— 那会让「插件表」与
+   * 「目录」无法分别表达，相关锚点全成假绿）。
+   *
+   * `modelSeq` 按调用序推进；`pluginSeq` 同理（缺省 = 始终空表）。
+   */
+  function stubEndpoints(opts: { modelSeq: Array<unknown[]>; pluginSeq?: Array<unknown[]> }) {
+    let modelN = 0;
+    let pluginN = 0;
+    const pluginSeq = opts.pluginSeq ?? [[]];
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        const data = pluginSeq[Math.min(pluginN++, pluginSeq.length - 1)];
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data }) };
+      }
+      if (u.includes('/api/model')) {
+        const data = opts.modelSeq[Math.min(modelN++, opts.modelSeq.length - 1)];
+        return { ok: true, status: 200, text: async () => JSON.stringify({ location: { directory: '.' }, data }) };
+      }
+      // 其它（健康检查等）回空 200。
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
   }
+
+  const model = (id: string, providerID: string) => ({ id, modelID: id, providerID });
+  /** 插件表非空（= activation 已落地）。 */
+  const PLUGINS_ON = [{ id: 'opencode.config.provider' }];
+  /** 测试用短预算：避免真等 8s（生产常量见 CATALOG_SETTLE_DEADLINE_MS）。 */
+  const FAST = [600, 0] as const;
 
   it('★ 冷启动回空 → 重试到非空（真机实测：首次 200+[] ，第二次 79 条）', async () => {
     state.spawn.mockImplementation(() => fakeChild(41250));
-    stubCatalog([[], [{ id: 'm1', modelID: 'm1', providerID: 'p' }]]);
-    const host = new OpencodeServerHost();
+    stubEndpoints({ modelSeq: [[], [model('m1', 'p')]], pluginSeq: [[], PLUGINS_ON] });
+    const host = new OpencodeServerHost(...FAST);
     const cat = await host.getCatalog();
     // 第一次空被重试掉，最终拿到非空目录（若把空结果缓存，这里会是 0）。
     expect(cat.models.map((m) => m.slug)).toEqual(['p/m1']);
@@ -151,8 +170,8 @@ describe('OpencodeServerHost 模型目录（v2 冷启动 + force 语义）', () 
 
   it('★ 空目录**不缓存**：下次调用仍会重试（而非整个代次都锁死为空）', async () => {
     state.spawn.mockImplementation(() => fakeChild(41251));
-    stubCatalog([[], [], [], [], [], []]); // 始终空
-    const host = new OpencodeServerHost();
+    stubEndpoints({ modelSeq: [[], [], [], [], [], []] }); // 始终空
+    const host = new OpencodeServerHost(...FAST);
     const first = await host.getCatalog();
     expect(first.models).toHaveLength(0);
     const callsAfterFirst = state.fetchWithTimeout.mock.calls.length;
@@ -163,8 +182,8 @@ describe('OpencodeServerHost 模型目录（v2 冷启动 + force 语义）', () 
 
   it('★ force=true 语义 = 重启进程（目录**事件**刷新绝不能传它）', async () => {
     state.spawn.mockImplementation(() => fakeChild(41252 + state.spawn.mock.calls.length));
-    stubCatalog([[{ id: 'm1', modelID: 'm1', providerID: 'p' }]]);
-    const host = new OpencodeServerHost();
+    stubEndpoints({ modelSeq: [[model('m1', 'p')]], pluginSeq: [PLUGINS_ON] });
+    const host = new OpencodeServerHost(...FAST);
     await host.ensure();
     expect(state.spawn).toHaveBeenCalledTimes(1);
 
@@ -176,8 +195,8 @@ describe('OpencodeServerHost 模型目录（v2 冷启动 + force 语义）', () 
 
   it('★ refresh=true 跳过缓存但**不重启**（目录变更事件的正确姿势）', async () => {
     state.spawn.mockImplementation(() => fakeChild(41260));
-    stubCatalog([[{ id: 'm1', modelID: 'm1', providerID: 'p' }]]);
-    const host = new OpencodeServerHost();
+    stubEndpoints({ modelSeq: [[model('m1', 'p')]], pluginSeq: [PLUGINS_ON] });
+    const host = new OpencodeServerHost(...FAST);
     await host.ensure();
     const spawnsBefore = state.spawn.mock.calls.length;
     const callsBefore = state.fetchWithTimeout.mock.calls.length;
@@ -190,3 +209,120 @@ describe('OpencodeServerHost 模型目录（v2 冷启动 + force 语义）', () 
     expect(state.fetchWithTimeout.mock.calls.length).toBeGreaterThan(callsBefore);
   });
 });
+
+/**
+ * 目录**就绪判据**回归（2026-10-07 用户报障「自加模型选不了思考深度」）。
+ *
+ * 根因：v2 的 provider 注册分两阶段（内置 models.dev 在 `pre`、用户配置的 provider 在
+ * `post`），`/api/model` 会先给**只有内置 provider 的残缺集**（实测 83 条），
+ * 1.6~2.1s 后才给完整集（442 条）。旧实现把「首个非空」按 server 代次缓存 →
+ * 整个代次锁死在残缺态 → `effort.ts` 按目录条目取 `efforts` 查不到 → 思考深度控件整块消失。
+ */
+describe('OpencodeServerHost 目录就绪判据（残缺集不得当就绪）', () => {
+  const model = (id: string, providerID: string) => ({ id, modelID: id, providerID });
+  const PLUGINS_ON = [{ id: 'opencode.config.provider' }];
+  const FAST = [600, 0] as const;
+
+  function stubEndpoints(opts: { modelSeq: Array<unknown[]>; pluginSeq?: Array<unknown[]> }) {
+    let modelN = 0;
+    let pluginN = 0;
+    const pluginSeq = opts.pluginSeq ?? [[]];
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        const data = pluginSeq[Math.min(pluginN++, pluginSeq.length - 1)];
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data }) };
+      }
+      if (u.includes('/api/model')) {
+        const data = opts.modelSeq[Math.min(modelN++, opts.modelSeq.length - 1)];
+        return { ok: true, status: 200, text: async () => JSON.stringify({ location: { directory: '.' }, data }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+  }
+
+  it('★ 插件表空 + 目录非空（残缺态）→ **继续轮询**，直到插件表非空且目录稳定才 settled', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41270));
+    stubEndpoints({
+      // 前两次：只有内置 provider 的残缺集（模拟 pre 阶段）；第三次起含用户 provider。
+      modelSeq: [
+        [model('a', 'opencode')],
+        [model('a', 'opencode')],
+        [model('a', 'opencode'), model('b', 'wb')],
+        [model('a', 'opencode'), model('b', 'wb')],
+      ],
+      pluginSeq: [[], [], PLUGINS_ON, PLUGINS_ON],
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    // 关键：**不能**停在第一份非空残缺集上。
+    expect(cat.models.map((m) => m.slug)).toEqual(['opencode/a', 'wb/b']);
+    expect(cat.settled).toBe(true);
+  });
+
+  it('★ 插件表始终为空（activation 未落地）→ 预算到点返回最好结果 + settled:false，不谎报', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41271));
+    stubEndpoints({ modelSeq: [[model('a', 'opencode')]], pluginSeq: [[]] });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    expect(cat.models.map((m) => m.slug)).toEqual(['opencode/a']);
+    expect(cat.settled).toBe(false);
+  });
+
+  it('★ 插件表端点不可得（404/异常）→ 降级只看稳定性判据，不抛不死等', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41272));
+    let modelN = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) return { ok: false, status: 404, text: async () => 'not found' };
+      if (u.includes('/api/model')) {
+        const data = [[model('a', 'opencode')]][Math.min(modelN++, 0)];
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data }) };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    // 端点不可得**不等于**未激活：降级后仍能判就绪（稳定性满足）。
+    expect(cat.models.map((m) => m.slug)).toEqual(['opencode/a']);
+    expect(cat.settled).toBe(true);
+  });
+
+  it('★★ 未就绪目录**不被代次缓存短路**：第二次 getCatalog 仍真发请求（当前最大盲区）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41273));
+    stubEndpoints({ modelSeq: [[model('a', 'opencode')]], pluginSeq: [[]] }); // 永远未就绪
+    // 节流窗设 0 → 允许立刻重拉（本用例验证的是「不短路」，节流由下一条覆盖）。
+    const host = new OpencodeServerHost(600, 0);
+    const first = await host.getCatalog();
+    expect(first.settled).toBe(false);
+
+    const callsAfterFirst = state.fetchWithTimeout.mock.calls.length;
+    await host.getCatalog();
+    // 若短路条件漏了 `settled !== false`，这里调用数不变 → 整个代次锁死残缺态（原 bug）。
+    expect(state.fetchWithTimeout.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+  });
+
+  it('★ 未就绪目录的重拉**受节流**（同代次窗内不重复付费，防停顿风暴）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41274));
+    stubEndpoints({ modelSeq: [[model('a', 'opencode')]], pluginSeq: [[]] });
+    // 节流窗给很大：第二次调用应直接吃缓存。
+    const host = new OpencodeServerHost(200, 60_000);
+    await host.getCatalog();
+    const callsAfterFirst = state.fetchWithTimeout.mock.calls.length;
+    const second = await host.getCatalog();
+    expect(second.settled).toBe(false);
+    expect(state.fetchWithTimeout.mock.calls.length).toBe(callsAfterFirst);
+  });
+
+  it('★ 已就绪目录走缓存短路（不重复拉）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41275));
+    stubEndpoints({ modelSeq: [[model('a', 'opencode')]], pluginSeq: [PLUGINS_ON] });
+    const host = new OpencodeServerHost(...FAST);
+    const first = await host.getCatalog();
+    expect(first.settled).toBe(true);
+    const callsAfterFirst = state.fetchWithTimeout.mock.calls.length;
+    await host.getCatalog();
+    expect(state.fetchWithTimeout.mock.calls.length).toBe(callsAfterFirst);
+  });
+});
+

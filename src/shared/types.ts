@@ -2540,6 +2540,17 @@ export interface OpencodeCatalog {
   models: OpencodeModelEntry[];
   /** providerID → 默认 modelID（server 侧声明）。 */
   defaults: Record<string, string>;
+  /**
+   * 目录是否已「就绪」（= 用户配置的 provider 已全部注册完）。
+   *
+   * 引擎的 provider 注册分两阶段（内置 models.dev 在 `pre`、用户 provider 在 `post`），
+   * 故 `/api/model` 会先给残缺集（仅内置 provider）再给完整集。`false` = **本次没读全**
+   * （不是「引擎没有」），消费端**不得**据此短路后续拉取（契约 173），
+   * 也**不得**据此判定用户选的模型非法。
+   *
+   * `undefined` = 未知（旧数据/未走就绪判据的调用方）——按「可用」处理以保兼容。
+   */
+  settled?: boolean;
   error?: string;
 }
 
