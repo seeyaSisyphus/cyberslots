@@ -124,8 +124,10 @@ export const EMPTY_SESSION_USAGE: SessionUsageSummary = {
   toolCallsCount: 0,
 };
 
-/** 具有统计必要字段的最小消息抽象，兼容 UnifiedMessage 与移动端 RemoteMessage。 */
+/** 具有统计必要字段的最小消息抽象，兼容 UnifiedMessage 与移动端 RemoteMessage。
+ *  `id` 供单回合出口按 turn_end 消息 id 建表；老的最小结构可缺省。 */
 export type UsageSummarizableMessage = {
+  id?: string;
   kind: string;
   turnId: number;
   durationMs?: number;
@@ -321,7 +323,9 @@ function accumulate(
   for (const m of msgs) {
     if (m.kind !== 'turn_end') continue;
     s.turns += 1;
-    const row = normalizeTurnUsage(m.usage, toolCallsByTurn.get(m.turnId) ?? 0);
+    const turnAgg = turnAggregates.get(m.turnId);
+    const toolCalls = turnAgg?.toolCalls ?? 0;
+    const row = normalizeTurnUsage(m.usage, toolCalls);
     if (!row) continue;
     // 仅 contextUsed 快照的行（kimi ACP 无 token 亦无 apiCalls）不算有数据，
     // 但 apiCalls 明确存在（omp fallback 路径只有上下文窗口 + 调用计数、无
@@ -338,38 +342,24 @@ function accumulate(
     s.cached += row.cached;
 
     // ---- 耗时口径：优先引擎/工具卡实测，老数据只在能可靠拆分时折算 ----
-    const turnId = m.turnId;
     const wallMs = m.durationMs ?? 0;
-    const waitMs = standaloneWaitByTurn.get(turnId) ?? 0;
-    const explicitToolMs = toolMsByTurn.get(turnId) ?? 0;
-    const toolCallCount = toolCallsByTurn.get(turnId) ?? 0;
-    const hasToolCalls = toolCallCount > 0;
-    const allToolDurationsKnown = hasToolCalls && toolDurationKnownByTurn.get(turnId) === toolCallCount;
-    let llmMs = m.apiDurationMs ?? 0;
-    let toolMs = explicitToolMs;
-    if (wallMs > 0) {
-      s.durationMs += wallMs;
-      if (llmMs > 0) {
-        // apiDuration 是「墙钟 − 工具/审批区间并集」：反推的工具时间
-        // 不会因并行工具被重复累计，优先于工具卡逐卡求和。
-        if (hasToolCalls) toolMs = Math.max(0, wallMs - llmMs);
-      } else if (!hasToolCalls || allToolDurationsKnown) {
-        // 新数据有工具卡耗时可扣（工具卡耗已含工具审批等待）；
-        // 纯文本/纯提问回合没有工具区间，墙钟扣独立提问等待后即 LLM。
-        const subtractWait = hasToolCalls ? 0 : waitMs;
-        llmMs = Math.max(0, wallMs - explicitToolMs - subtractWait);
-      }
-      // 有工具调用但既无 apiDuration 也无工具卡耗时（历史行）→ 无法拆分，跳过。
-      // 无墙钟的行仍可计入引擎已给的单侧值（apiDuration / 工具卡耗时）。
-    }
-    s.llmMs += Math.max(0, llmMs);
-    s.toolMs += Math.max(0, toolMs);
-    const turnRateMs = m.outputDurationMs != null && m.outputDurationMs > 0 ? m.outputDurationMs : llmMs;
+    const split = splitTurnDurations({
+      wallMs,
+      apiDurationMs: m.apiDurationMs ?? 0,
+      toolMsSum: turnAgg?.toolMsSum ?? 0,
+      toolCalls,
+      toolDurationKnown: turnAgg?.toolDurationKnown ?? 0,
+      standaloneWaitMs: turnAgg?.standaloneWaitMs ?? 0,
+    });
+    if (wallMs > 0) s.durationMs += wallMs;
+    s.llmMs += Math.max(0, split.llmMs);
+    s.toolMs += Math.max(0, split.toolMs);
+    const turnRateMs = m.outputDurationMs != null && m.outputDurationMs > 0 ? m.outputDurationMs : split.llmMs;
     if (turnRateMs > 0) rateMs += turnRateMs;
 
     // ---- 首 token 平均：回合起点 → 首个文本/思考块 ----
-    const outputAt = firstOutputAtByTurn.get(turnId);
-    const promptAt = promptAtByTurn.get(turnId);
+    const outputAt = turnAgg?.firstOutputAt;
+    const promptAt = turnAgg?.promptAt;
     const startAt = promptAt ?? (wallMs > 0 ? m.createdAt - wallMs : undefined);
     if (startAt !== undefined && outputAt !== undefined && outputAt >= startAt) {
       firstTokenSum += outputAt - startAt;
