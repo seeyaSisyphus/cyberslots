@@ -405,15 +405,56 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
     await p.dispose();
   });
 
+  it('claude：local_workflow 的 task_started → background.status started（2026-10-08 误杀事故锚点）', async () => {
+    // workflow 不挂起主回合，但**必须**登记账本 —— 活性守卫/双端徽标只认它。
+    const p = makeClaude();
+    p.feed({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'wf-1', name: 'Workflow', input: { name: 'audit', description: '审计' } }] },
+    });
+    p.feed({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-1',
+      tool_use_id: 'wf-1',
+      task_type: 'local_workflow',
+      workflow_name: 'audit',
+    });
+    const bg = of(p.events, 'background.status');
+    expect(bg).toHaveLength(1);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0, title: 'audit' });
+    await p.dispose();
+  });
+
+  it('dsh：tool-workflow/run-start → started；run-end → terminated（keyed 结算）', async () => {
+    const p = makeDsh();
+    // 入账无条件且先于一切早退（与 turnWatchdog.holdTool 同纪律）：无对应待认领卡
+    // 的 run-start 同样登记 —— 「run 在飞」是正交事实。
+    p.feed({ kind: 'workflowRunStart', sessionId: 'ses1', runId: 'R1', name: 'audit' });
+    p.feed({ kind: 'workflowRunEnd', sessionId: 'ses1', runId: 'R1', stopReason: 'completed' });
+    expect(of(p.events, 'background.status').map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 0],
+    ]);
+    await p.dispose();
+  });
+
+  it('dsh：未登记的 run-end keyed 空转（跨代重建残帧不结算别人的账）', async () => {
+    const p = makeDsh();
+    p.feed({ kind: 'workflowRunEnd', sessionId: 'ses1', runId: 'ghost', stopReason: 'completed' });
+    expect(of(p.events, 'background.status')).toHaveLength(0);
+    await p.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude'];
+    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'];
     const missing = nativesOf('backgroundLedger').filter((e) => !covered.includes(e));
     expect(missing, `backgroundLedger 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['antigravity', 'dsh']);
+    expect(unsupported.sort()).toEqual(['antigravity']);
   });
 
   it('★ 变异自检：alive 下溢成负数必须判红', () => {

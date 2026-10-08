@@ -184,3 +184,71 @@ describe('dsh 动态工作流生命周期', () => {
     expect(fresh.workflow?.agentsDone).toBe(1);
   });
 });
+
+// ---------------------------------------------------------------- 共享后台账本（契约 199）
+
+/**
+ * workflow run 生命周期必须登记共享 BackgroundLedger —— 活性守卫（canSuspendAdapter）/
+ * 双端徽标 / 延迟完成只认 `background.status` 事件流（2026-10-08 claude 侧 workflow
+ * 未入账、主对话回 idle 被空闲回收树杀的同型盲区）。dsh 无「已完成待接续回合」通道，
+ * pendingChannel 关闭（pending 恒 0）。
+ */
+describe('dsh workflow 共享后台账本', () => {
+  const bgStatus = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
+
+  it('run-start → started(alive 1)；run-end → terminated(alive 0, pending 恒 0)', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-bg', 'audit'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'R1', name: 'audit' }));
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+    h.feed(wire('tool-workflow/run-end', 4, { runId: 'R1', stopReason: 'completed' }));
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 0],
+    ]);
+  });
+
+  it('随后被吞的 tool/result 不二次结算（keyed 幂等，tombstone 拒残帧）', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-bg2', 'audit'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'R2', name: 'audit' }));
+    h.feed(wire('tool-workflow/run-end', 4, { runId: 'R2', stopReason: 'cancelled' }));
+    // cancelled 也 throw → isError 结果帧被 workflowCallIds 守卫吞掉；账本同样不得再动。
+    h.feed(resultFrame(5, 'call-bg2', 'Error: workflow run was cancelled', true));
+    expect(bgStatus(h.events).map((e) => e.change)).toEqual(['started', 'terminated']);
+    // 迟到残帧（同 runId 重复 run-start）被 tombstone 拒绝，不得重新记上假账。
+    h.feed(wire('tool-workflow/run-start', 6, { runId: 'R2', name: 'audit' }));
+    expect(bgStatus(h.events).map((e) => e.change)).toEqual(['started', 'terminated']);
+  });
+
+  it('入账无条件且先于一切早退：未认领 run-start 同样登记，run-end keyed 结算', () => {
+    // 首订窗口外 / 跨代重建的 run-start（无待认领卡）：「run 在飞」是正交事实，
+    // 与 turnWatchdog.holdTool 同纪律 —— 漏记即回到墙钟误杀形态。
+    const h = makeAdapter();
+    h.feed(wire('tool-workflow/run-start', 1, { runId: 'R-orphan', name: 'audit' }));
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive])).toEqual([['started', 1]]);
+    h.feed(wire('tool-workflow/run-end', 2, { runId: 'R-orphan', stopReason: 'completed' }));
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive])).toEqual([
+      ['started', 1],
+      ['terminated', 0],
+    ]);
+  });
+
+  it('完全未登记的 run-end keyed 空转：不误熄别人的徽章', () => {
+    const h = makeAdapter();
+    h.feed(wire('tool-workflow/run-end', 1, { runId: 'ghost', stopReason: 'completed' }));
+    expect(bgStatus(h.events)).toHaveLength(0);
+  });
+
+  it('dispose 清账不广播（quietReset：下一代 start 的首订归零负责广播重建）', async () => {
+    const h = makeAdapter();
+    h.feed(wire('tool-workflow/run-start', 1, { runId: 'R3', name: 'audit' }));
+    expect(bgStatus(h.events)).toHaveLength(1);
+    const adapter = adapters[adapters.length - 1]!;
+    await adapter.dispose();
+    expect(bgStatus(h.events)).toHaveLength(1);
+  });
+});

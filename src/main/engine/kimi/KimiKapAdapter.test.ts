@@ -656,10 +656,17 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
  * ② terminated 下溢补偿（alive 已为 0 不减、不变负，pending 照加）；③ turn.ended
  * 各发射点带 backgroundPending 快照；④ 引擎自发回合（bgTurn / compact 同族）开始
  * 消费 pendingCont（护 0）；⑤ 30s 无人认领兜底清零 + timeout 事件（fake timers）；
- * ⑥ （重）连握手归零广播 reset。直调私有 onEvent 驱动（同上文 internals 风格）。
+ * ⑥ 归零判据换代化（2026-10-08）：首次附着 / ack 判出换代（epoch 不同或缺 epoch
+ * 保守）/ resync_required 断档才归零广播 reset —— 同 epoch 干净续订保留计数
+ *（纯抖动重连不再清零活性账本，防后台任务在跑时被空闲回收误杀）。
  */
 type BgInternals = EventInternals & {
   resetBackgroundLedger(): void;
+  onAckFrame(p: Json): void;
+  onWsMessage(msg: Json): void;
+  lastSeq: number;
+  epoch: string | undefined;
+  towerMembers: Map<string, boolean>;
 };
 
 function makeBgAdapter(): { adapter: KimiKapAdapter; as: BgInternals; events: EngineEvent[] } {
@@ -790,6 +797,74 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     as.resetBackgroundLedger();
     const seq = bgStatuses(events);
     expect(seq.at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+
+  it('同 epoch 干净续订：游标 ack 不归零，活性计数保留（纯抖动重连不再清零）', async () => {
+    // 2026-10-08 事故锚点：旧实现 ws.on('open') 无条件归零 —— 后台任务在跑时
+    // 一次抖动重连就把活性计数清零，主对话回 idle 后被空闲回收树杀。
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.lastSeq = 100;
+    as.epoch = 'E1';
+    as.onAckFrame({ cursors: { 'sess-1': { seq: 100, epoch: 'E1' } }, accepted: ['sess-1'] });
+    expect(bgStatuses(events).map((e) => e.change)).toEqual(['started']);
+    await adapter.dispose();
+  });
+
+  it('换代续订（ack 游标 epoch ≠ 既有 epoch）：归零广播 reset，塔成员台账同判据迁移', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.towerMembers.set('worker-1', true);
+    as.lastSeq = 100;
+    as.epoch = 'E1';
+    as.onAckFrame({ cursors: { 'sess-1': { seq: 100, epoch: 'E2' } }, accepted: ['sess-1'] });
+    expect(bgStatuses(events).map((e) => e.change)).toEqual(['started', 'reset']);
+    // 塔成员台账随账本一并归零并广播（旧计数不再可信）。
+    expect(as.towerMembers.size).toBe(0);
+    const tm = events.filter((e) => e.type === 'tower.members');
+    expect(tm.length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('续订 ack 缺游标 / 缺 epoch（老服务端说不清代际）：保守归零', async () => {
+    // 缺整个游标。
+    const first = makeBgAdapter();
+    first.as.onEvent('background.task.started', { info: taskInfo });
+    first.as.lastSeq = 100;
+    first.as.epoch = 'E1';
+    first.as.onAckFrame({ accepted: ['sess-1'] });
+    expect(bgStatuses(first.events).map((e) => e.change)).toEqual(['started', 'reset']);
+    await first.adapter.dispose();
+    // 游标在但无 epoch 键。
+    const second = makeBgAdapter();
+    second.as.onEvent('background.task.started', { info: taskInfo });
+    second.as.lastSeq = 100;
+    second.as.epoch = 'E1';
+    second.as.onAckFrame({ cursors: { 'sess-1': { seq: 100 } }, accepted: ['sess-1'] });
+    expect(bgStatuses(second.events).map((e) => e.change)).toEqual(['started', 'reset']);
+    await second.adapter.dispose();
+  });
+
+  it('首次附着 ack：采纳服务端游标并归零广播（清镜像残留）', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    expect(as.lastSeq).toBe(0);
+    as.onAckFrame({ cursors: { 'sess-1': { seq: 42, epoch: 'E1' } }, accepted: ['sess-1'] });
+    expect(as.lastSeq).toBe(42);
+    expect(as.epoch).toBe('E1');
+    expect(bgStatuses(events).map((e) => e.change)).toEqual(['reset']);
+    await adapter.dispose();
+  });
+
+  it('resync_required（durable 断档不可重放）：账本归零广播 + 游标对齐', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.lastSeq = 100;
+    as.epoch = 'E1';
+    as.onWsMessage({ type: 'resync_required', payload: { current_seq: 120, epoch: 'E2' } });
+    expect(bgStatuses(events).map((e) => e.change)).toEqual(['started', 'reset']);
+    expect(as.lastSeq).toBe(120);
+    expect(as.epoch).toBe('E2');
     await adapter.dispose();
   });
 });

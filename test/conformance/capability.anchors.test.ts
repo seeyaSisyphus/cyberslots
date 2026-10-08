@@ -951,10 +951,25 @@ describe('锚点 · claude', () => {
     await adapter.dispose();
   });
 
-  it('claude.backgroundLedger：run_in_background 的 Bash 广播 started', async () => {
+  it('claude.backgroundLedger：run_in_background 的 Bash 与 local_workflow 的 task_started 广播 started', async () => {
     const { adapter, as, events } = claude();
     as.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
     expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
+    // local_workflow 的 task_started 同样登记（不挂起主回合，但活性守卫只认账本）。
+    as.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'wf-1', name: 'Workflow', input: { name: 'audit', description: '审计' } }] } }));
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'task_started', task_id: 'wf-task-1', tool_use_id: 'wf-1', task_type: 'local_workflow', workflow_name: 'audit' }));
+    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started', 'started']);
+    await adapter.dispose();
+  });
+
+  it('claude.backgroundLedger：local_workflow 终态 keyed 结算 terminated（2026-10-08 误杀事故锚点）', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'wf-1', name: 'Workflow', input: { name: 'audit', description: '审计' } }] } }));
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'task_started', task_id: 'wf-task-1', tool_use_id: 'wf-1', task_type: 'local_workflow', workflow_name: 'audit' }));
+    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
+    // 终态通知 keyed 结算 → terminated。
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'task_notification', task_id: 'wf-task-1', tool_use_id: 'wf-1', status: 'completed', summary: '报告' }));
+    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started', 'terminated']);
     await adapter.dispose();
   });
 
@@ -1049,6 +1064,17 @@ describe('锚点 · dsh', () => {
     const { adapter, as } = dsh();
     as.onEvent({ kind: 'usage', sessionId: 'ses1', usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, reasoning: 0 } });
     expect(adapter.snapshotInFlightUsage()?.inputTokens).toBe(140);
+    await adapter.dispose();
+  });
+
+  it('dsh.backgroundLedger：tool-workflow/run-start 广播 started（账本随 run 生命周期）', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'workflowRunStart', sessionId: 'ses1', runId: 'R1', name: 'audit' });
+    as.onEvent({ kind: 'workflowRunEnd', sessionId: 'ses1', runId: 'R1', stopReason: 'completed' });
+    expect(of(events, 'background.status').map((e) => [e.change, e.alive])).toEqual([
+      ['started', 1],
+      ['terminated', 0],
+    ]);
     await adapter.dispose();
   });
 

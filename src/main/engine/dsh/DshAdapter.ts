@@ -71,6 +71,7 @@ import { log } from '../../log/logger';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
+import { BackgroundLedger } from '../backgroundLedger';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
@@ -327,6 +328,10 @@ export class DshAdapter implements EngineAdapter {
    *     run-start**，故该 callId 永不在 `workflowRunToCallId` 里，须靠本集合区分
    *     「未认领（放行收卡 + 摘 pending）」与「已认领（吞 result）」。 */
   private readonly workflowCallIds = new Set<string>();
+  /** 共享后台任务账本（契约 199）：workflow run 生命周期登记处 —— 活性守卫/双端徽标/
+   *  延迟完成的唯一数据源。DSH 无「已完成待接续回合」通道（终态即完结），
+   *  pendingChannel 关闭（pending 恒 0）。 */
+  private readonly bg: BackgroundLedger;
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -346,6 +351,10 @@ export class DshAdapter implements EngineAdapter {
       () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
       (min) => this.onTurnWatchdogFire(min),
       () => this.onTurnWatchdogKill(),
+    );
+    this.bg = new BackgroundLedger(
+      { emit: (s) => this.emit({ type: 'background.status', ...s }) },
+      { pendingChannel: false },
     );
   }
 
@@ -374,6 +383,9 @@ export class DshAdapter implements EngineAdapter {
     await this.host.ensure();
     this.hostExitUnsub = this.host.onExit(() => {
       if (this.disposed) return;
+      // server 进程退出 = 全部在途 workflow run 陪葬（永无 run-end）：账本归零广播，
+      // 对齐 claude handleProcessExit 的收敛纪律（alive 残留会把活性守卫永久卡住）。
+      this.bg.rollback();
       if (this.turnDone) {
         // `transient: true` + `code`：**回合中途 server 死亡是瞬时故障**（下次发送
         // 自动重启续接，如本条文案所承诺）。不声明就会被文案里的「中断/interrupted」
@@ -421,6 +433,10 @@ export class DshAdapter implements EngineAdapter {
     if (!sid) throw new Error(L('dsh 建会话失败', 'dsh session creation failed'));
     this.sessionID = sid;
     this.subscribe();
+    // 首订建立即广播归零：清掉 SessionManager 镜像里上一代适配器的残留计数
+    //（本实例账本计数为零，但镜像只认事件流、不认实例更替）。同代 follow 重连
+    // 不归零 —— 断档补齐后 run-end 仍会到达，计数保持有效。
+    this.bg.rollback();
 
     // 模型绑定：显式 slug → selectModel（effort 随绑）；否则采用目录默认路由
     // （follow 快照的 modelSelection 投影到达后再精化）。
@@ -471,6 +487,8 @@ export class DshAdapter implements EngineAdapter {
     // 双双失效）。
     this.goalSnapshot = null;
     this.turnWatchdog.disarm();
+    // 账本清账不广播（销毁期：下一代 start 的首订归零会广播重建）。
+    this.bg.quietReset();
     this.turnDone?.();
     this.turnDone = undefined;
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
@@ -1192,6 +1210,10 @@ export class DshAdapter implements EngineAdapter {
     // 未认领 run-start（首订窗口外 / 跨代重建）同样是「run 在飞」，漏记即回到
     // 墙钟误杀形态；而 run-end 对未映射 runId 也无条件出账，两边口径必须一致。
     this.turnWatchdog.holdTool(`workflow-run:${evt.runId}`);
+    // 同一判据登记共享后台账本（契约 199）：活性守卫/双端徽标/延迟完成只认账本 ——
+    // 2026-10-08 claude 侧 workflow 未入账被空闲回收误杀的同型盲区。与 holdTool 同纪律：
+    // 无条件且先于一切早退；run-end 对未映射 runId 的 keyed 结算天然空转，两边对称。
+    this.bg.register(evt.runId, { title: evt.name });
     const at = this.pendingWorkflows.findIndex((p) => p.name === evt.name);
     const idx = at >= 0 ? at : 0;
     const pending = this.pendingWorkflows[idx];
@@ -1248,6 +1270,8 @@ export class DshAdapter implements EngineAdapter {
   private onWorkflowRunEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunEnd' }>): void {
     // 出账先于一切早退（契约 247：漏一次即永久让位，只能等绝对上界兜底）。
     this.turnWatchdog.releaseTool(`workflow-run:${evt.runId}`);
+    // 账本 keyed 结算与出账同点：未登记（跨代重建）整体空转，不误熄别人的徽章。
+    this.bg.settle({ key: evt.runId, onUnderflow: 'ignore' });
     const callId = this.workflowRunToCallId.get(evt.runId);
     if (!callId) {
       // 跨代重建（run-start 是过去事件、不会重投）时唯一能留下痕迹的观测点 ——

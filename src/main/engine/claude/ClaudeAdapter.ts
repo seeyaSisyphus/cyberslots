@@ -639,6 +639,11 @@ export class ClaudeAdapter implements EngineAdapter {
       // 进程退出 = 其后台子代理全部陪葬（claude 侧 registerCleanup 会 kill 掉
       // 异步 agent）—— 开着的子代理卡永远等不到终态事件，统一标 canceled。
       this.cancelOpenSubagentCards();
+      // 进程退出同样终结在途 workflow（看门狗/意外退出/resume 降级共用此路径）：
+      // 卡收 canceled + 账本归零广播。finishTurn('interrupted') 的归零因 hasBackgroundPending()
+      // 已假不会二次广播；dispose 路径已有自身收敛（cancelOpenWorkflowCards），无需改。
+      this.cancelOpenWorkflowCards();
+      this.resetBackgroundLedger('spawn');
       // 用户停止强杀的预期退出（挂起态 interrupt 无响应 → cancel() 宽限杀树）：
       // 按 interrupted 静默收尾 —— 不弹「意外退出」错误；后台任务已随进程陪葬，
       // finishTurn 的 interrupted 分支负责把挂起账本归零并广播。
@@ -2419,7 +2424,8 @@ export class ClaudeAdapter implements EngineAdapter {
       return;
     }
     if (subtype === 'task_started') {
-      // 动态工作流（Workflow 工具）：是独立后台任务，不挂起主回合；
+      // 动态工作流（Workflow 工具）：是独立后台任务，不挂起主回合（asyncTaskIds 通道刻意不动）；
+      // 但生命周期必须登记共享后台账本——活性守卫/双端徽标/延迟完成的唯一数据源（契约 199）。
       // 普通后台 Agent 沿用旧 asyncTaskIds 挂起语义。
       const workflowName = str(ev.workflow_name);
       if ((workflowName != null && workflowName !== '') || str(ev.task_type) === 'local_workflow') {
@@ -2735,6 +2741,9 @@ export class ClaudeAdapter implements EngineAdapter {
     );
     view.taskId = taskId;
     view.status = 'in_progress';
+    // 登记共享后台账本：活性守卫/双端徽标/延迟完成只认账本（契约 199）；
+    // 2026-10-08 真机事故——workflow 未入账，主对话回 idle 后被空闲回收树杀，13 个子代理结果丢失。
+    this.bg.register(toolUseId, { title: view.name });
     this.emitWorkflow(toolUseId);
   }
 
@@ -2859,6 +2868,8 @@ export class ClaudeAdapter implements EngineAdapter {
     view.summary = str(ev.summary) || view.summary;
     if (view.status === 'failed') view.error = view.summary || view.error || 'workflow failed';
     this.emitWorkflow(toolUseId);
+    // 结算后台账本（keyed：未存活即整体空转，不影响其他在途后台任务）。
+    this.bg.settle({ key: toolUseId, title: view.name, onUnderflow: 'ignore' });
     this.cleanupWorkflow(toolUseId);
   }
 
@@ -3499,6 +3510,8 @@ export class ClaudeAdapter implements EngineAdapter {
         view.error = content || view.error || 'workflow rejected';
         this.emitWorkflow(id);
         this.cleanupWorkflow(id);
+        // 派发被拒：回滚账本登记（未登记天然空转；已登记发 reset，不播假喜报——契约 199 不变量）。
+        this.bg.revoke(id);
         return;
       }
       // 成功启动回执（status='async_launched'）：携带 **transcriptDir**（子代理逐字转录的绝对

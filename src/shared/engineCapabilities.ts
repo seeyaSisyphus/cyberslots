@@ -987,7 +987,7 @@ export const ENGINE_CAPABILITIES = {
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'claude.askUserForm：AskUserQuestion 出 permission.request 提问卡'),
     askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'claude.askUserFreeText：note 原文进 answers 映射'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'claude.planStream：ExitPlanMode 计划文本投 plan.document'),
-    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'claude.backgroundLedger：run_in_background 的 Bash 广播 started'),
+    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'claude.backgroundLedger：run_in_background 的 Bash 与 local_workflow 的 task_started 广播 started'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'claude.usageMetering：stream_event 的 usage 归一为 usage.update'),
     goalState: N('test/conformance/capability.anchors.test.ts', 'claude.goalState：goal 生命周期事件归一为 goal.update'),
     swarmState: U(
@@ -1083,9 +1083,10 @@ export const ENGINE_CAPABILITIES = {
       'dsh.planStream：todo/write 归一为 plan.update（待办行条）',
       'todo/write 全量快照（tool-todo 插件，standard/ptc/cordis 挂载）→ plan.update；dsh 无 ExitPlanMode 式计划全文（与 omp 同为「只有 plan.update」的 native 实例）',
     ),
-    backgroundLedger: U(
-      'dsh 协议无后台任务概念（无子代理/无任务账本），不存在 background.status 事件源',
-      '不显示后台计数徽章',
+    backgroundLedger: N(
+      'test/conformance/capability.anchors.test.ts',
+      'dsh.backgroundLedger：tool-workflow/run-start 广播 started（账本随 run 生命周期）',
+      'dsh 的后台任务形态 = workflow run（run-start→run-end 全程入账）；普通子代理前台完结不入账',
     ),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'dsh.usageMetering：usage 事件归一为 usage.update'),
     goalState: N('test/conformance/capability.anchors.test.ts', 'dsh.goalState：goal 快照回放重建相位并归一为 goal.update'),

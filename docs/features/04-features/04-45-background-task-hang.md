@@ -209,6 +209,39 @@
 - `ClaudeAdapter.test.ts` 锚点注释同步扩到 ⑨（账本补「末个 pending 归零广播」+「用户中止归零」）；生命周期锚点注释扩 ⑥「兜底让位待应答交互态」；新增 2 用例覆盖。
 - 主进程 / 渲染层 / IPC / 共享契约零改动 —— 三处修复都在适配器内收口，对 §4.3 对话流 / §4.4 Composer / §4.18 总控台 / §4.20 赛马的既有消费契约完全向后兼容。
 
+## 2026-10-08 补充（workflow 类长编排活性入账 —— 引擎空闲回收误杀根治）
+
+> **判据为功能设计遗漏**：初版把「谁算后台任务」的判据按「挂起主回合」一件事规划 —— 而 claude 动态工作流（Workflow 工具）与 dsh `tool-workflow` run 刻意**不挂起主回合**（result 立即正常 `turn.ended`），整条生命周期从未登记共享账本；账本（`background.status`）恰是活性守卫（`canSuspendAdapter`）/ 双端徽标 / 完成语义 deferral 的**唯一数据源**。2026-10-08 真机事故（claude 会话 `d94f9b0e` 的 `wf_bb854a92-7ae`）：15 个探查子代理在后台跑、账本为零，主对话回 idle 后被空闲回收 `suspending engine adapter` → `killEngineTree` 树杀，13 份子代理结果丢失；且主回合结束时还播了「任务完成」假喜报（`deferredCompletion` 无挂起可延迟）。
+
+### 1. claude 动态工作流入账（`ClaudeAdapter.ts`）
+
+- **登记**：`task_started(local_workflow)` 在 `view.status='in_progress'` 后 `bg.register(toolUseId, { title })` —— `asyncTaskIds` 通道（回合挂起语义）刻意不动，两条账各司其职；
+- **结算**：`task_notification` 终态收卡前 keyed `bg.settle`（未存活即整体空转）；**回滚**：派发被拒（isError 的 `tool_result`）收卡后 `bg.revoke` —— 发 `reset` 不播假喜报（契约 199 不变量）；
+- **进程退出收敛**：`handleProcessExit` 在杀子代理卡旁补 `cancelOpenWorkflowCards()` + `resetBackgroundLedger('spawn')`（看门狗 / 意外退出 / resume 降级共用此路径）。
+
+### 2. dsh workflow run 入账（`DshAdapter.ts`）
+
+- 接入共享 `BackgroundLedger`（`pendingChannel: false` —— dsh 无「已完成待接续回合」通道，终态即完结）；
+- `tool-workflow/run-start` → `bg.register`（与 `turnWatchdog.holdTool` 同纪律：**无条件且先于一切早退**，未认领 run-start 同样是「run 在飞」）；`run-end` → keyed `bg.settle`；
+- 宿主 server 进程退出（`host.onExit`）→ `bg.rollback()` 归零广播；`start()` 首订建立即广播归零（清 SessionManager 镜像里上一代适配器残留）；`dispose()` → `bg.quietReset()`（销毁期不广播，下一代首订归零负责重建）；
+- 能力面 `backgroundLedger` 由 unsupported 翻 **native**（旧理由「dsh 无后台任务概念」失实），三处门禁断言同步翻转（emitParity / conformance 覆盖集 / unsupported 负锚点集）。
+
+### 3. kimi KAP 重连归零改换代判据（`KimiKapAdapter.ts`）
+
+- **同族根因**：旧实现每次 WS `open` 无条件 `resetBackgroundLedger()` —— 纯抖动重连（同 epoch 干净续订、断线窗口事件会按游标重放）也把活性计数清零，后台任务在跑时一次抖动即回到「账本为零」的误杀形态；
+- **改法**：归零判据收在 `onAckFrame` —— 首次附着（`lastSeq===0`）归零；游标续订仅在**换代**（ack 游标 `epoch ≠` 既有 epoch，或缺 epoch 保守）时归零，同 epoch 干净续订**保留计数**；`resync_required`（durable 断档不可重放）补归零。塔成员台账随账本同判据迁移。
+
+### 验证
+
+- `ClaudeAdapter.test.ts`：全生命周期用例补 `background.status` 序列与 `turn.ended.backgroundPending=true` 断言；新增「派发被拒 reset 回滚」「进程退出卡收 canceled + 归零广播」两例（claude 目录 296 例全绿）；
+- `DshAdapter.workflow.test.ts`：新增 5 例（started→terminated / 被吞结果帧不二次结算 / 未认领 run-start 同样入账 / 未登记 run-end 空转 / dispose 静默清账），该文件 19 例全绿；
+- `KimiKapAdapter.test.ts`：新增 5 例（同 epoch 保留 / 换代归零 + 塔台账迁移 / 缺游标与缺 epoch 保守 / 首次附着归零 / resync_required）（kimi 目录 92 例全绿）；
+- 门禁三件套：`engineCapabilityEmitParity.test.ts` dsh 负断言翻正、`capability.conformance.test.ts` 覆盖集加 dsh + unsupported 集合收敛 `['antigravity']`、`capability.anchors.test.ts` 新增 claude workflow / dsh 两锚点（`test/` 374 例全绿）；`npm run typecheck` 本会话改动面零错误。
+
+### 待用户实测
+
+- claude 会话发一个触发 Workflow 工具的任务，主回合结束后卡仍在跑：应出现「后台运行中」徽标、10 分钟以上无操作**不再出现** `suspending engine adapter` / `killEngineTree`、workflow 完成时才播「后台任务已完成」；dsh 会话同验；kimi 会话后台任务在跑时断网重连（同 server）徽标应不清零。
+
 ## 相关
 
 - §4.3 对话流（完成语义 deferral 与挂起回合处理）

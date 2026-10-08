@@ -137,8 +137,8 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     // usageMetering / backgroundLedger：agy 无发射点。
     expect(readSrc('antigravity')).not.toMatch(/type: 'usage\.update'/);
     expect(readSrc('antigravity')).not.toMatch(/type: 'background\.status'/);
-    // backgroundLedger：dsh 无发射点。
-    expect(readSrc('dsh')).not.toMatch(/type: 'background\.status'/);
+    // backgroundLedger：dsh 有发射点（workflow run-start 登记共享账本），agy 无。
+    expect(readSrc('dsh')).toMatch(/type: 'background\.status'/);
     // subagentCards：dsh 经 subagent 工具调用开子代理卡（toolKind='task'）。
     expect(ENGINE_CAPABILITIES.dsh.subagentCards.state).toBe('native');
     expect(readSrc('dsh')).toMatch(/toolKind:\s*'task'/);

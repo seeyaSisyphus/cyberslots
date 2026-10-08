@@ -1207,10 +1207,11 @@ export class KimiKapAdapter implements EngineAdapter {
         // makes every session cold again -- the recovery must not stay
         // exhausted from a previous generation).
         this.subscribeRetries = 0;
-        // （重）连握手完成 = 新事件代际：挂起账本归零并广播 reset 自愈渲染层
-        //（断线窗口的 started/terminated 可能已丢；后续事件会重建账本，
-        //  无对应 started 的 terminated 走下溢补偿路径照计 pending）。
-        this.resetBackgroundLedger();
+        // 账本归零**不在此处无条件做**（2026-10-08 起）：纯抖动的重连若发过游标，
+        // 断线窗口的 started/terminated 会按游标重放，同 epoch 干净续订必须保留
+        // 计数 —— 否则后台任务在跑时一次抖动就把活性计数清零，主对话回 idle 后
+        // 被空闲回收误杀（claude 侧 wf_bb854a92 事故的同型盲区）。归零判据收在
+        // onAckFrame（首次附着 / 换代 / 缺 epoch 保守归零）与 resync_required。
         if (!settled) {
           settled = true;
           resolve();
@@ -1233,7 +1234,8 @@ export class KimiKapAdapter implements EngineAdapter {
         if (this.ws !== ws) return;
         this.ws = undefined;
         // 断连期间不再跑 pending 兜底计时（停表但不动计数 —— 认领不可能到达，
-        // 让 TTL 到点清零会把「后台仍在跑」误报成消停）；重连握手会归零重建账本。
+        // 让 TTL 到点清零会把「后台仍在跑」误报成消停）；重连后由 onAckFrame
+        // 按换代判据决定是否归零重建（同 epoch 干净续订保留计数）。
         this.bg.suspendPendingTtl();
         if (!this.disposed) {
           log.warn('engine.kimi', 'kap ws closed, scheduling reconnect', { sessionId: this.sessionId, backoffMs: this.wsBackoff });
@@ -1275,6 +1277,15 @@ export class KimiKapAdapter implements EngineAdapter {
     if (cur && this.lastSeq === 0) {
       if (cur.seq != null) this.lastSeq = Number(cur.seq);
       if (cur.epoch != null) this.epoch = String(cur.epoch);
+      // 首次附着 = 新事件代际起步：归零广播清掉渲染层/主进程镜像的残留计数。
+      this.resetBackgroundLedger();
+    } else if (this.lastSeq > 0) {
+      // 游标续订的 ack：只在**换代**判据成立时归零 —— 同 epoch 干净续订保留计数
+      //（断线窗口的 started/terminated 会按游标重放回来，账本无需推倒）。
+      // 换代判据：回执游标的 epoch ≠ 既有 epoch（server 重启换代）；回执缺游标/
+      // 缺 epoch（老服务端说不清代际）时**保守归零** —— 只向少计容错，绝不多计卡死。
+      const ackEpoch = cur?.epoch != null ? String(cur.epoch) : undefined;
+      if (ackEpoch === undefined || ackEpoch !== this.epoch) this.resetBackgroundLedger();
     }
     const accepted = Array.isArray(p.accepted) ? p.accepted.map(String) : [];
     if (accepted.includes(this.sessionId)) this.subscribeRetries = 0;
@@ -1386,6 +1397,9 @@ export class KimiKapAdapter implements EngineAdapter {
         const p = (msg.payload ?? {}) as Json;
         if (p.current_seq != null) this.lastSeq = Number(p.current_seq);
         if (p.epoch != null) this.epoch = String(p.epoch);
+        // 断档不可重放 = 断线窗口的 started/terminated 已丢：账本不再可信，
+        // 归零广播自愈（rollback 只发 reset，不播完成公告；只向少计容错）。
+        this.resetBackgroundLedger();
         void this.refreshStatus().catch(() => undefined);
       }
       // server_hello / error control frames need no handling (close covers failures).
@@ -2140,8 +2154,10 @@ export class KimiKapAdapter implements EngineAdapter {
     });
   }
 
-  /** 引擎（重）连握手完成 = 新事件代际：账本归零并广播 reset 自愈渲染层
-   *（rollback 只发 reset，无发 terminated 的能力 —— 回滚不得播完成公告）。
+  /** 账本归零并广播 reset 自愈渲染层（rollback 只发 reset，无发 terminated 的能力
+   * —— 回滚不得播完成公告）。调用点（全部是「断线窗口事件已不可重放」的判据）：
+   * 首次附着的 ack / 游标续订 ack 判出换代（epoch 不同或缺 epoch 保守）/
+   * resync_required（durable 断档）。
    *
    * 塔成员台账同属「事件代际」：断线窗口可能已丢 spawned/终态帧，旧计数不再可信
    *（引擎重连后若塔仍在跑，后续 subagent 事件会重建；已终结的不会重复上报），

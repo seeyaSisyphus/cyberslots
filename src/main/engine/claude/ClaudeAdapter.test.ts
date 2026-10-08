@@ -1507,6 +1507,9 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
       workflow_name: 'deep-research',
       description: '调研',
     }));
+    // 2026-10-08 误杀事故回归锚点：workflow 起跑必须登记共享后台账本
+    // （活性守卫/双端徽标/延迟完成的唯一数据源，契约 199）。
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'started', alive: 1, title: 'deep-research' });
     // 派发回执：成功启动，WorkflowCard 保持 in_progress。
     as.handleLine(line({
       type: 'user',
@@ -1565,6 +1568,9 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     }));
     expect(turnEnded(events)).toHaveLength(1);
     expect(t.promptActive).toBe(false);
+    // 回合照常结束，但 turn.ended 必须背 backgroundPending=true（workflow 仍在跑，
+    // 活性守卫靠它认出「主对话空闲 ≠ 可以杀进程」）。
+    expect(turnEnded(events)[0]!.backgroundPending).toBe(true);
 
     // 后台完成通知收卡。
     as.handleLine(line({
@@ -1577,6 +1583,78 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     }));
     const close = upserts(events).find((e) => e.toolCallId === 'wf-2' && e.status === 'completed');
     expect(close?.content?.workflow?.summary).toBe('调研报告全文');
+    // 终态结算：started → terminated（alive 归零、pending+1 待接续回合消费）。
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'terminated']);
+    expect(bgStatus(events).at(-1)).toMatchObject({ alive: 0, pending: 1 });
+    await adapter.dispose();
+  });
+
+  it('已起跑的 workflow 派发回执失败：账本发 reset 回滚、不播假喜报', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-rej',
+          name: 'Workflow',
+          input: { name: 'deep-research', description: '调研' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-rej',
+      tool_use_id: 'wf-rej',
+      task_type: 'local_workflow',
+      workflow_name: 'deep-research',
+    }));
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started']);
+    as.handleLine(line({
+      type: 'user',
+      message: {
+        content: [{ type: 'tool_result', tool_use_id: 'wf-rej', content: 'permission denied', is_error: true }],
+      },
+    }));
+    // reset 而非 terminated：任务根本没起跑，terminated 会播报「后台任务已完成」。
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'reset']);
+    expect(bgStatus(events).at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+
+  it('workflow 在跑时进程退出：卡收 canceled + 账本归零广播（活性残留不自愈则下一代被误杀）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    const int = adapter as unknown as StopInternals;
+    armTurn(t);
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-exit',
+          name: 'Workflow',
+          input: { name: 'deep-research', description: '调研' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-exit',
+      tool_use_id: 'wf-exit',
+      task_type: 'local_workflow',
+      workflow_name: 'deep-research',
+    }));
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started']);
+    int.handleProcessExit(1, null);
+    // 在途 workflow 卡统一收 canceled（永无终态事件）。
+    const canceled = upserts(events).filter((e) => e.toolCallId === 'wf-exit' && e.status === 'canceled');
+    expect(canceled).toHaveLength(1);
+    // 账本归零广播：alive 1→0 reset（不发则渲染层「后台运行中」永久滞留）。
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'reset']);
+    expect(bgStatus(events).at(-1)).toMatchObject({ alive: 0, pending: 0 });
     await adapter.dispose();
   });
 
