@@ -1,0 +1,139 @@
+// @vitest-environment jsdom
+/**
+ * TowerRail · 「塔忙」两读数不得短路求值（React #311 回归）
+ *
+ * ## 事故（2026-10-07 用户实拍）
+ *
+ * 点行条里的「汇报」→ 投递把会话转成 `running` → 输入框上方整条 rails 变成
+ * 「界面渲染出错（已隔离，应用仍在运行）· Minified React error #311」。
+ *
+ * 根因是 `towerBusy` 的写法把**两个 hook 调用**放进了 `||` 的两侧：
+ *
+ *     const towerBusy = useChatStore(A) || (useChatStore(B) > 0);
+ *
+ * `||` 短路：A 由假变真时 B 那次 `useChatStore` **根本不会被调用**，前后两次渲染的
+ * hook 数量不等 → React 抛 #311（Rendered fewer hooks than expected）→ 行条被
+ * ErrorBoundary 隔离成报错卡。**这不是「多渲染了一次」，是渲染期 hook 链表错位**。
+ *
+ * ## 本文件钉住什么
+ *
+ * ① **真复现**：会话由空闲转 `running`（正是点「汇报」后的状态迁移）必须不抛错，
+ *    且行条正文仍在（不是被错误边界换掉的空壳）；
+ * ② **反向锚点**：同一迁移下「收尾」必须转为禁用 —— 证明「不抛错」不是因为
+ *    组件整条没渲染（那样断言会空过，正是契约 203 点名的恒真陷阱）。
+ *
+ * ## 为什么不用 ErrorBoundary 包一层再断言「boundary 没被触发」
+ *
+ * 那样测的是「错误边界好不好使」，而缺陷本身在渲染期。无边界时 React 会把渲染异常
+ * 直接抛出，用例当场红 —— 信号更直接，也更难被写歪（边界未触发 ≠ 渲染正确）。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type { SessionStatus } from '@shared/types';
+
+import TowerRail from './TowerRail';
+import { useChatStore } from '../store/chatStore';
+
+// 每个用例用**唯一 sessionId**：store 是模块级单例，跨用例复用同一 id 会让
+// 上一个用例的 ui 条目（tower / towerRunning）串到下一个，造成与业务无关的假通过。
+let SID = '';
+let sidSeq = 0;
+
+/** 挂载过的 root 统一持有：afterEach 必须 unmount。
+ *  只清 `document.body.innerHTML` 而不卸载会让 React 记 unhandled error ——
+ *  用例全绿也把退出码打成 1，直接阻断 npm test / pack:dir 的打包前闸门。 */
+const roots: Root[] = [];
+
+function mount(): { container: HTMLDivElement; root: Root } {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  roots.push(root);
+  act(() => {
+    root.render(<TowerRail sessionId={SID} />);
+  });
+  return { container, root };
+}
+
+/** 置会话状态 + 开塔。`tower: true` 是行条可见的前提（`buildTowerRailView`）。 */
+function setSession(status: SessionStatus, extraUi: Record<string, unknown> = {}): void {
+  useChatStore.setState({
+    settings: { language: 'zh' } as never,
+    sessions: [{ id: SID, status } as never],
+    ui: { [SID]: { tower: true, ...extraUi } } as never,
+    dismissedTower: {},
+  });
+}
+
+/** 取「收尾」按钮 —— 它带 border 类名，是操作行里唯一可据以定位的稳定锚点。 */
+function teardownButton(container: HTMLElement): HTMLButtonElement {
+  const btn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('收尾'));
+  if (!btn) throw new Error('未找到「收尾」按钮：行条未渲染或文案漂移');
+  return btn as HTMLButtonElement;
+}
+
+describe('TowerRail · 塔忙判据（条件 hook 回归）', () => {
+  beforeEach(() => {
+    SID = `s-tower-rail-${++sidSeq}`;
+    useChatStore.setState({ settings: { language: 'zh' } as never, sessions: [], ui: {}, dismissedTower: {} });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) root.unmount();
+    document.body.innerHTML = '';
+  });
+
+  it('★ 空闲 → running 的重渲染不得抛 React #311（两个读数各自独立订阅）', () => {
+    setSession('idle');
+    const { container } = mount();
+    // 正向锚点：行条真的渲染出来了（否则下面的断言会因「啥都没有」而空过）。
+    expect(container.textContent).toContain('汇报');
+    expect(container.textContent).toContain('塔');
+
+    // 正是点「汇报」之后的迁移：投递 → 会话转 running。
+    // 旧实现（`useChatStore(A) || useChatStore(B)`）在此短路掉第二个 hook → #311。
+    act(() => {
+      setSession('running');
+    });
+
+    expect(container.textContent).toContain('汇报');
+    expect(container.textContent).not.toContain('渲染出错');
+  });
+
+  it('★ 会话转 running 后「收尾」转禁用（证明上面不是「整条没渲染」的假绿）', () => {
+    setSession('idle');
+    const { container } = mount();
+    expect(teardownButton(container).disabled).toBe(false);
+
+    act(() => {
+      setSession('running');
+    });
+
+    expect(teardownButton(container).disabled).toBe(true);
+    // 汇报是只读语义：恒可用（塔忙也不禁用）。
+    const report = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('汇报'));
+    expect(report?.disabled).toBe(false);
+  });
+
+  it('★ 塔成员在跑（towerRunning > 0）同样禁用收尾，且不抛错', () => {
+    setSession('idle', { towerRunning: 2 });
+    const { container } = mount();
+    expect(teardownButton(container).disabled).toBe(true);
+    expect(container.textContent).toContain('塔在跑');
+  });
+
+  it('★ 反向迁移：running → idle 恢复可收尾（hook 数量两个方向都稳定）', () => {
+    setSession('running');
+    const { container } = mount();
+    expect(teardownButton(container).disabled).toBe(true);
+
+    act(() => {
+      setSession('idle');
+    });
+
+    expect(teardownButton(container).disabled).toBe(false);
+    expect(container.textContent).toContain('汇报');
+  });
+});

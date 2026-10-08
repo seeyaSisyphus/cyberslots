@@ -74,10 +74,19 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   // 塔忙（有成员在跑 / 会话回合在跑）→ 写操作禁用。
   // 新语义下投递 = steer 进当前回合（会与塔正在做的事打架），故忙时不投写指令。
-  const towerBusy = useChatStore((s) => {
+  //
+  // ⚠ 两个读数**必须各自独立订阅**，严禁写成 `useChatStore(A) || useChatStore(B)`：
+  // `||` 短路求值会在 A 为真时**跳过 B 的 hook 调用**，前后两次渲染的 hook 数量不等
+  // → React #311（Rendered fewer hooks than expected）→ 行条被错误边界隔离成
+  // 「界面渲染出错」。2026-10-07 实测事故：点「汇报」→ 会话转 `running` → 第一个订阅
+  // 由假变真 → 第二个被短路 → 输入框上方整条 rails 当场变报错卡。
+  // 判据合并必须放在两个 hook **之后**（静态守卫 `scripts/hooks-guard.mjs` 规则 3 硬拦）。
+  const sessionBusy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     return st === 'running' || st === 'awaiting';
-  }) || (useChatStore((s) => s.ui[sessionId]?.towerRunning ?? 0) > 0);
+  });
+  const membersRunning = useChatStore((s) => s.ui[sessionId]?.towerRunning ?? 0);
+  const towerBusy = sessionBusy || membersRunning > 0;
   // 1s 走针（与 GoalBar / RaceStatusPill 等全仓 11 处相对时间读数同口径）：
   // 「数据截至 X 前」**必须自己走针**，否则渲染期取一次 Date.now() 就永久冻结
   //（下次无关重渲染才诈尸跳变）—— 那是「把快照当实时」的假读数，正是本组件头
