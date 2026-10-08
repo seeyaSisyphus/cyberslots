@@ -303,11 +303,6 @@
       "count": 1
     },
     {
-      "path": "scripts/_confirm-integration-probe.bundle.js",
-      "rule": "eslint(no-unused-vars)",
-      "count": 43
-    },
-    {
       "path": "scripts/_confirm-integration-probe.cjs",
       "rule": "typescript(no-floating-promises)",
       "count": 1
