@@ -87,10 +87,11 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(host.textContent).toContain('总 Token');
     expect(host.textContent).toContain('$0.05');
 
-    // 验证 Token 卡片采用方案 A 极简分式展示：实际上行/总上行、下行与缓存率
-    expect(host.textContent).toContain('8k / 1.6 万');
+    // 验证 Token 卡片采用方案 1A：行 1 为总上行与缓存率，行 2 为实际冷上行与下行
+    expect(host.textContent).toContain('1.6 万');
+    expect(host.textContent).toContain('50.0%');
+    expect(host.textContent).toContain('实际 8k');
     expect(host.textContent).toContain('2.3k');
-    expect(host.textContent).not.toContain('省 8k');
     // 验证 2x2 性能四元组
     expect(host.textContent).toContain('API 调用');
     expect(host.textContent).toContain('1 次提问');

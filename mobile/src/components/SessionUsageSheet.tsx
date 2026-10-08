@@ -148,25 +148,35 @@ export function SessionUsageSheet({
                   </div>
                 </div>
                 <div className="mt-2.5 space-y-1">
-                  <div className="flex items-center gap-1 truncate text-[10px] font-mono text-ink-faint tabular-nums whitespace-nowrap">
-                    <span className="font-medium text-info">↑</span>
-                    <span>
-                      {totalCached > 0
-                        ? `${fmtShort(totalFreshInput, lang)} / ${fmtShort(totalInput, lang)}`
-                        : fmtShort(totalInput, lang)}
-                    </span>
-                  </div>
+                  {/* 行 1：总上行 与 缓存率（血缘同框归一） */}
                   <div className="flex items-center justify-between text-[10px] font-mono text-ink-faint tabular-nums whitespace-nowrap">
-                    <div className="flex items-center gap-1">
-                      <span className="font-medium text-ok">↓</span>
-                      <span>{fmtShort(totalOutput, lang)}</span>
+                    <div className="flex items-center gap-1 truncate">
+                      <span className="font-medium text-info">↑</span>
+                      <span>{fmtShort(totalInput, lang)}</span>
                     </div>
-                    {totalInput > 0 && (
-                      <div className="flex items-center gap-1">
+                    {totalCached > 0 && (
+                      <div className="flex items-center gap-1 shrink-0">
                         <Sparkles size={11} className="shrink-0 text-accent" />
                         <span className="text-ink-soft">{cachePct.toFixed(1)}%</span>
                       </div>
                     )}
+                  </div>
+                  {/* 行 2：实际冷上行 与 下行生成（真实计费净增） */}
+                  <div className="flex items-center justify-between text-[10px] font-mono text-ink-faint tabular-nums whitespace-nowrap">
+                    <div className="truncate">
+                      {totalCached > 0 ? (
+                        <span>
+                          <span className="opacity-80">{lang === 'zh' ? '实际' : 'Fresh'}</span>{' '}
+                          <span>{fmtShort(totalFreshInput, lang)}</span>
+                        </span>
+                      ) : (
+                        <span>&nbsp;</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="font-medium text-ok">↓</span>
+                      <span>{fmtShort(totalOutput, lang)}</span>
+                    </div>
                   </div>
                 </div>
               </div>
