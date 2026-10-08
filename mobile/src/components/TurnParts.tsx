@@ -33,7 +33,7 @@ import {
   type WorkflowSummaryRender,
 } from '@shared/workflowOutcome';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
-import { isLongSubagentBody, isSummaryRedundantByTranscript, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { isLongSubagentBody, isReceiptRowRedundant, isSummaryRedundantByTranscript, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
@@ -1260,6 +1260,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   //     承载，且必须排在最前（此前它被当状态摘要排在过程流之后，读起来像任务卡跑到了后面）。
   const briefInBubble = !!taskView?.taskPrompt;
   const briefOnly = !!summary && !taskView?.receipt && (briefInBubble ? summary === taskView.taskPrompt : active);
+  // 回执文案是否已被任务书取代（**双端同源判据**，见 @shared/subagentTranscript）：卡上已有
+  // 派发任务书时回执行是纯冗余（「已受理」已由「后台」微标 + 在途进度行 + 卡头星环承载），
+  // dsh 那类未改写回执的引擎更会把裸 childId 摆上卡面 —— 故该行不再呈现。**只作用于呈现**：
+  // `receipt` 标记与 codec/historySeed 的「回执 ≠ 结果」守卫一律不动，任务书气泡照旧置顶。
+  // 判据只看「任务书正文在不在」—— 刻意不读 `taskPromptMissing`：投影层在有正文时本就
+  // 抹掉该键，读它会让双端对同一张卡给出相反判定（对抗审核 2026-10-07 逮到的端差）。
+  const receiptRowHidden = isReceiptRowRedundant(taskView?.receipt, taskView?.taskPrompt);
   // 摘要已被上方转录正文覆盖 → 卡尾不再重复渲染（双端同源判据，见 @shared/subagentTranscript）。
   // `!receipt`：派发回执卡不回退本判据 —— 回执文案是派发 ack，不是结论。
   // 用已合并 `body` 的 `transcript`：卡内与抽屉同源，不会「抽屉抑制、卡内没抑制」。
@@ -1515,7 +1522,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         {transcript.length > 0 || taskView?.taskPrompt ? (
           <div
             className={`border-t border-line/60 bg-bg-canvas/30 ${
-              transcript.length > 0 && summary && !briefOnly && !summaryRedundant ? '' : 'pb-2.5'
+              transcript.length > 0 && summary && !briefOnly && !summaryRedundant && !receiptRowHidden ? '' : 'pb-2.5'
             }`}
           >
             {stats && (
@@ -1526,7 +1533,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} />
             {/* 无转录时摘要由下方旧进度区展示，避免重复；任务书同文本的卡（isBriefOnly）
                 由流首的任务书气泡呈现，不再在末尾重复一遍。 */}
-            {transcript.length > 0 && summary && !briefOnly && !summaryRedundant && (
+            {transcript.length > 0 && summary && !briefOnly && !summaryRedundant && !receiptRowHidden && (
               <SubagentResultSummary
                 text={summary}
                 label={taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
@@ -1534,7 +1541,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             )}
           </div>
         ) : null}
-        {transcript.length === 0 && (events.length > 0 || !!tail?.length || !!summary || !!stats) && (
+        {/* 旧面板的**入口条件必须与块内实际会渲染的东西一致** —— 否则「条件为真、里面全被
+            门控挡掉」就会留下一个空的 `border-t` + 底色条（用户看到一条无缘无故的横线与留白）。
+            本次教训（2026-10-07）：回执行被 `receiptRowHidden` 隐藏后，`!!summary` 这一项
+            仍然为真，于是本块照常渲染、里面却一行都没有。`briefOnly`（既有形态）同款，
+            一并按「摘要真的会渲染」收紧。 */}
+        {transcript.length === 0
+          && (events.length > 0 || !!tail?.length || !!stats || (!!summary && !briefOnly && !receiptRowHidden)) && (
           <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
             {/* 性能指标（旧卡）：与有转录分支同款呈现，排在面板首位（AGENTS.md 契约 29）。
                 条件里含 `stats` —— 只有 stats、没有 events/tail/summary 的卡也要出本面板。 */}
@@ -1578,7 +1591,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             {/* 结果摘要：与「有转录」分支同款（markdown + 左缘强调条）—— 该分支多为旧数据
                 （无转录 = 过程流功能之前落盘的卡），样式与语义保持一致不留两套。
                 是「任务」栏内容的卡（briefOnly）已在最前渲染，此处不再重复。 */}
-            {summary && !briefOnly && (
+            {summary && !briefOnly && !receiptRowHidden && (
               <SubagentResultSummary
                 text={summary}
                 label={taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}

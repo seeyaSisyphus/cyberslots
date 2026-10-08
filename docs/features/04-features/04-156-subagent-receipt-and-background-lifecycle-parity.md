@@ -125,4 +125,37 @@
 
 ---
 
+## 7. 回执行在有任务书时不再呈现（2026-10-07，功能设计遗漏补齐，契约 371）
+
+**背景与用户诉求**：用户看手机端 dsh 会话截图提问「这派发回执有啥用？都有任务书了就不需要这个了吧？」——截图里那张子代理卡已经带完整任务书（卡标题 + 任务书气泡），卡尾却还挂着一行 `started subagent ac368442-b1f1-4505-8341-acea1e3595fe`。
+
+**根因（功能设计遗漏：只规划了「回执要正名」，没规划「回执何时是冗余」）**：§1-§6 那批工作把「派发回执」从「冒充执行结果」纠正为「如实标注为回执」，方向正确；但判据只到「这段文字是什么」，没有回答「这段文字**还需不需要呈现**」。于是凡 `receipt: true` 的卡一律渲染回执行 —— 而这张卡上「已受理」这件事本就有更准的承载（`background` 微标 + 在途进度行 + 卡头星环），多出来的那行只重复一次「已派发」；代价是 dsh 这类**未改写回执文案**的引擎会把裸 childId 直接摆上卡面（与 `docs/agents/architecture.md` 「严禁向用户暴露裸任务 ID」相冲）。
+
+**分档按数据而非按引擎**（真机取证：全库 1085 张 `receipt` 卡，54 张命中本判据）：
+
+| 通道 | 回执卡上是否带任务书 | 处置 |
+| :--- | :--- | :--- |
+| dsh / opencode / kimi KAP / omp task | ✅ 带（`captureTaskPrompt` 同卡浅合并） | 隐藏回执行 |
+| claude 后台 **Bash** 命令卡 | ❌ 不带（`toolInputContent` 对 Bash 不捕获） | 保留（回执是唯一交代去向处） |
+| antigravity | ❌ 不带（任务文本经 `content.text` 承载而非 `taskPrompt`） | 保留（同上） |
+
+注：kimi 并非恒带任务书（真机早期 33 张 `keys=[text,receipt]` 无任务书 → 落「保留」档）；omp 单发 task 的回执帧本身不带任务书，靠**同一 `toolCallId` 浅合并**与开卡帧凑齐。故判据只看卡上的字段，不看引擎名。
+
+**落地细节**：
+
+- **判据（跨端单一真源）**：`@shared/subagentTranscript` 新增 `isReceiptRowRedundant(receipt, taskPrompt)` —— **只认「任务书正文在不在」**。`taskPromptMissing` 刻意**不参与**：它与 `taskPrompt` 同时在场是自相矛盾的陈旧旗标（codex 收卡按 `taskPromptSent` 挂 missing，而 `taskPrompt` 由浅合并保活），若让 missing 压过正文，会因远端投影在有正文时抹掉该键（`settingsProjection` 的 `taskPromptMissing: c?.taskPrompt ? undefined : …`）而导致**桌面保留、手机隐藏**的双端端差。
+- **接线六处**：桌面卡面（`MessageItem.tsx` 两处摘要段门控）、手机卡面（`TurnParts.tsx` 两处）、双端放大视图（桌面 `SubagentTranscriptModal`、手机 `SubagentTranscriptBody`）。
+- **只作用于呈现层**：`content.receipt` 标记本身与 codec / `historySeed` 那套「回执 ≠ 结果」数据层守卫（`codec/subagentCard` 的 `subagentResultText`）**一律不动** —— 标记是数据层语义，喂给下游模型时仍须如实标注（契约 363 / 282）。
+- **连带修复（手机端空面板条）**：回执行被隐藏后，旧面板入口条件里的 `!!summary` 仍为真 ⇒ 照常渲染一个空的 `border-t` + 底色条（用户看到一条无缘无故的横线与留白）。入口条件按「块内实际会渲染什么」收紧为 `(!!summary && !briefOnly && !receiptRowHidden)`；既有的 `briefOnly` 同款空洞一并收掉。
+
+**验证**：
+
+- 判据与双端卡面锚点 **93 例**（`src/shared/subagentTranscript.test.ts` + `MessageItem.taskSummary.test.tsx` + `TurnParts.taskCard.test.tsx`），两处放大视图锚点另 **4 例**（此前无覆盖：摘掉门控相关套件全绿）。
+- **可失败性双向验证（契约 203）**：判据改 `return false`（旧行为）→ 6 红；改 `return receipt === true`（恒真）→ 3 红；卡面摘掉 `!receiptRowHidden` → 双端各 1 红；两处放大视图摘掉门控 → 各 1 红；恢复后全绿。
+- 全量：`npm run typecheck` 三配置零错误；桌面 components **1135 例**、手机 components **822 例**、`src/main/engine` + `test/conformance` + `src/main/remote` + `src/shared` + `test/` **4445 例**通过。
+
+**待用户实测**：手机端下次遇到 dsh 后台子代理时，卡上应只剩任务书与「后台」微标，不再出现 `started subagent <uuid>` 那行。
+
+---
+
 > [← 返回总览](../index.md)

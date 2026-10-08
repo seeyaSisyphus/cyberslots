@@ -331,6 +331,41 @@ describe('手机端子代理长正文折叠（阈值与桌面同源）', () => {
     expect(host.textContent).toContain('ANSWER_HEAD_');
     expect(host.textContent).toContain('z'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
   });
+
+  it('★ 回执 + 任务书在场 → 回执行不呈现（此前该接线无锚点，摘掉门控全绿 → 红）', async () => {
+    // 覆盖缺口（2026-10-07 对抗审核点名）：卡面两处有锚点，但手机端**抽屉**这处接线
+    // 摘掉门控后相关套件全绿。此条与桌面模态同款补上。
+    await act(async () => {
+      root.render(
+        <SubagentTranscript
+          entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 } as RemoteTranscriptEntry]}
+          closed
+          receipt
+          taskPrompt="调研 opencode 目录残缺的根因"
+          summary="started subagent ac368442-b1f1-4505-8341-acea1e3595fe"
+          taskId="receipt-hide"
+        />,
+      );
+    });
+    const text = host.textContent ?? '';
+    expect(text).not.toContain('started subagent');
+    expect(text).toContain('调研 opencode 目录残缺的根因');
+  });
+
+  it('★ 回执但无任务书 → 回执行照旧呈现（保留档不得被误伤）', async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTranscript
+          entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 } as RemoteTranscriptEntry]}
+          closed
+          receipt
+          summary="已在后台运行，完成后自动汇报…"
+          taskId="receipt-keep"
+        />,
+      );
+    });
+    expect(host.textContent).toContain('已在后台运行');
+  });
 });
 
 describe('子代理转录回到底部按钮分层', () => {
