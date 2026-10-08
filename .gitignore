@@ -21,6 +21,12 @@ scripts/_timepanel-probe.bundle.js
 scripts/_code-fold-probe*.bundle.js
 scripts/_code-fold-probe*.css
 scripts/_code-fold-probe*.png
+# _confirm-integration / _wfcard-row 等同类探针产物（源与 HTML 入库，产物不入库）
+scripts/_confirm-integration-probe.bundle.js
+scripts/_confirm-integration-probe.png
+probes/**/*.bundle.js
+probes/**/*.bundle.css
+probes/**/*.bundle.png
 .dev/
 .env
 .env.*
@@ -52,6 +58,15 @@ release/
 *.tsbuildinfo
 # relay-server 移动端静态构建产物（scripts/deploy-*.mjs 生成）
 resources/relay-server/mobile/
+# 移动端性能剖析构建产物（`vite build --outDir dist-prof`，探针用，可随时重建）
+mobile/dist-prof/
+
+# ==== Scratch / 草稿（开发者本地临时工作区，永不入库） ====
+# tmp/ 是会话级草稿目录：改写脚本、diff 转储、一次性验证输出等。
+# 根目录 .patch / tmp_entry.txt 是同类散落物（补丁转储 / 临时条目清单）。
+/tmp/
+/tmp_entry.txt
+/.patch
 
 # ==== Runtime data (default %APPDATA%\CyberSlots; custom pointer via .data-path.json) ====
 
@@ -61,6 +76,8 @@ data/
 .data-path.json
 logs/
 *.log
+# 误落在仓根的运行时数据（真实落点是 userData/；见 src/main/engine/claude/modelWindows.ts）
+/claude-model-windows.json
 
 # ==== Editor / OS ====
 .vscode/*
@@ -96,3 +113,5 @@ scripts/tmp-*
 scripts/probe-*.mjs
 scripts/probe-*.cjs
 !scripts/probe-*.test.*
+# 开发者草稿（见 docs/tracked-artifacts-cleanup.md「未纳入清单的同类散落物」）
+/standalone.go
