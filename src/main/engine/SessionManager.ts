@@ -36,7 +36,7 @@ import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
 import { isImplausibleContextUsed, usageSeedFromMessages } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -805,6 +805,36 @@ export class SessionManager {
     log.warn('worktree', 'leftover auto-stash residues found on startup', { repos: residues.length, entries: total });
   }
 
+  /** 启动期孤儿隔离检出扫描（契约 367，只读 + 通知中心点名，**绝不自动删**）：
+   *  会话台账丢失 / 会话被删后，userData/worktrees 下的检出目录可能已无任何
+   *  会话引用 —— 但任务分支仍保留在源仓库，内容未丢失。这里逐条点名（路径 +
+   *  归属会话标题/ID，归属来自契约 365 的检出锚点文件）交用户处置。
+   *  孤儿没有宿主会话，**不发系统公告进会话流**（塞进无关会话会误导）。 */
+  async sweepOrphanedCheckouts(): Promise<void> {
+    const referenced = [...this.sessions.values()].flatMap((s) => (s.meta.worktree ? uniqueWorktreeEntries(s.meta.worktree).map((e) => e.path) : []));
+    const orphans = await worktreeService.findOrphanedCheckouts(referenced).catch((err) => {
+      log.warn('worktree', 'orphan checkout sweep failed', undefined, err instanceof Error ? err : undefined);
+      return null;
+    });
+    if (orphans === null) return; // 扫描整体失败：已记日志（不误报为「无孤儿」）
+    if (orphans.length === 0) return;
+    // 归属展示：锚点会话仍在台账 → 标题（更易认）；已随台账消失 → 会话 ID。
+    const lines = orphans
+      .map((o) => {
+        if (!o.owner) return o.path;
+        const ownerLabel = this.sessions.get(o.owner.sessionId)?.meta.title ?? o.owner.sessionId;
+        return `${o.path}（${L('归属会话', 'owner session')}：${ownerLabel}）`;
+      })
+      .join('\n');
+    const text = L(
+      `检测到 ${orphans.length} 个已失联会话遗留的隔离检出目录（原始分支仍保留在源仓库，未丢失）：\n${lines}\n可在 设置 → Worktree 隔离 中查看与清理，确认无用后也可手动删除目录。`,
+      `Found ${orphans.length} isolated checkout folder(s) left behind by lost sessions (their branches are still kept in the source repos — nothing was lost):\n${lines}\nReview and clean them up in Settings → Worktree isolation, or delete the folders manually once you confirm they are no longer needed.`,
+    );
+    // 通知中心（铃铛角标 + 失焦悬浮窗）；比 error 轻的 taskComplete 级 —— 内容未丢失。
+    notifyWithSession({ kind: 'taskComplete', title: L('遗留隔离检出', 'Orphaned isolated checkouts'), body: text });
+    log.warn('worktree', 'orphaned checkouts found on startup', { count: orphans.length });
+  }
+
   // ---------------------------------------------------------- workspaceTrust（kimi 桥）
 
   private async kimiTrustApi<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
@@ -1265,6 +1295,10 @@ export class SessionManager {
       worktreeWarnings = created.warnings;
       effectiveCwd = mapRootToWorktree(created.worktree, cwd);
       effectiveRoots = effectiveRoots?.map((r) => mapRootToWorktree(created.worktree, r));
+      // 归属锚点（契约 365）：台账丢失后磁盘检出可反查会话；best-effort 不阻断创建。
+      await worktreeService.markOwnership(worktreeMeta, { sessionId: id, engine: req.engine }).catch((err) => {
+        log.warn('worktree', 'ownership mark failed on create', { sessionId: id }, err instanceof Error ? err : undefined);
+      });
     }
     const meta: SessionMeta = {
       id,
@@ -2342,7 +2376,14 @@ export class SessionManager {
     this.noteAdapterUse(s);
     // 隔离 worktree 恢复保障（WT-11）：路径丢失按分支同路径重建（cwd 不变，
     // 引擎 resume 不受影响）；源仓库/分支没了抛类型化错误，绝不静默回主仓库。
-    if (s.meta.worktree) await worktreeService.ensureAlive(s.meta.worktree);
+    if (s.meta.worktree) {
+      await worktreeService.ensureAlive(s.meta.worktree);
+      // 归属锚点补标（契约 365）：重建检出会把锚点随 admin 目录一起抹掉；
+      // 未重建时 markOwnership 幂等跳过。best-effort 不阻断启动。
+      await worktreeService.markOwnership(s.meta.worktree, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
+        log.warn('worktree', 'ownership re-mark failed', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
+      });
+    }
     // 工作目录预检（spawn 前，全引擎统一）：目录被删/被改名/盘符离线时，
     // libuv 会把 uv_cwd 的 ENOENT 报成 CLI 缺失（`spawn ... ENOENT` +
     // `ACP connection closed`）——把「目录没了」误导成「引擎没装」。这里
@@ -3105,6 +3146,10 @@ export class SessionManager {
       const fk = await worktreeService.forkFrom(src.meta.worktree, src.meta.engine);
       forkedWorktree = fk.worktree;
       forkedWarnings = fk.warnings;
+      // 归属锚点（契约 365）：fork 新检出标新会话；best-effort 不阻断 fork。
+      await worktreeService.markOwnership(forkedWorktree, { sessionId: id, engine: src.meta.engine }).catch((err) => {
+        log.warn('worktree', 'ownership mark failed on fork', { sessionId: id }, err instanceof Error ? err : undefined);
+      });
       const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
       cwd = translate(cwd);
       workspaceRoots = workspaceRoots?.map(translate);
@@ -3901,11 +3946,17 @@ export class SessionManager {
     // 实时 tip 建独立检出（含未提交改动携带），任意对话不共用 worktree —— 后续
     // 合流/清理/归档都无需引用计数（共享判定仅为旧数据兜底）。
     let forkedWorktree: SessionWorktree | undefined;
+    let forkedWarnings: string[] = [];
     let cwd = src.meta.cwd;
     let workspaceRoots = src.meta.workspaceRoots;
     if (src.meta.worktree) {
       const fk = await worktreeService.forkFrom(src.meta.worktree, engine);
       forkedWorktree = fk.worktree;
+      forkedWarnings = fk.warnings;
+      // 归属锚点（契约 365）：换引擎 fork 的新检出标新会话 + 目标引擎；best-effort。
+      await worktreeService.markOwnership(forkedWorktree, { sessionId: id, engine }).catch((err) => {
+        log.warn('worktree', 'ownership mark failed on engine fork', { sessionId: id }, err instanceof Error ? err : undefined);
+      });
       const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
       cwd = translate(cwd);
       workspaceRoots = workspaceRoots?.map(translate);
@@ -4166,6 +4217,18 @@ export class SessionManager {
       createdAt: Date.now(),
     };
     await this.saveMessages(id, [...history, divider]);
+    // fork 警告透出（同 fork() 口径）：降级 fork（契约 369，父分支丢失未携带）/
+    // 依赖清单漂移等必须在新会话消息流可见，不能静默吞掉。
+    if (forkedWarnings.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
+        createdAt: Date.now(),
+      };
+      await this.appendSystemNote(id, note);
+    }
     // **不再发「上下文已接近目标引擎窗口上限 / 建议压缩」公告**（2026-10-01 用户裁定）。
     // 该公告的唯一触发条件是 tier='tight'，而 tight 的语义恰恰是「全量装得下」= **无损**
     // 交接 —— 用户原话：「这种原生交接，上下文只是占用较大，也没超，无损切换的，就不需要
@@ -6089,6 +6152,68 @@ export class SessionManager {
     return out;
   }
 
+  // ------------------------------------------------------------ 隔离工作区管理界面（契约 370）
+
+  /** 管理列表（设置页「Worktree 隔离」管理视图数据源）：WorktreeService 全量
+   *  探测 + 会话台账反查组装归属四态真源（session 字段；WorktreeService 不碰
+   *  sessions）。会话命中优先级 = 台账 entries 路径命中（当前事实）→ 归属锚点
+   *  sessionId（契约 365）。遗留分支的仓库集合 = 台账全部 worktree 条目
+   *  repoRoot ∪ 检出扫描解析出的 repoRoot（检出侧 worktree list 首行，源目录
+   *  已删也能解析）。 */
+  async worktreeManageList(): Promise<WorktreeManageList> {
+    const probes = await worktreeService.manageScanCheckouts();
+    const byPath = new Map<string, LiveSession>();
+    const repoRoots = new Set<string>();
+    for (const s of this.sessions.values()) {
+      if (!s.meta.worktree) continue;
+      for (const e of uniqueWorktreeEntries(s.meta.worktree)) {
+        byPath.set(workspacePathKey(e.path), s);
+        repoRoots.add(e.repoRoot);
+      }
+    }
+    const checkouts: WorktreeManageCheckout[] = probes.map((p) => {
+      if (p.repoRoot) repoRoots.add(p.repoRoot);
+      const s = byPath.get(workspacePathKey(p.path)) ?? (p.owner ? this.sessions.get(p.owner.sessionId) : undefined);
+      return {
+        ...p,
+        session: s ? { id: s.meta.id, title: s.meta.title, archived: !!s.meta.archived, busy: this.manageBusyOf(s.meta.id) } : null,
+      };
+    });
+    const branches = await worktreeService.manageScanBranches([...repoRoots]);
+    return { checkouts, branches };
+  }
+
+  /** 管理视图的会话忙判据：与 assertIdleForWorktreeOps 同口径（回合状态 +
+   *  在途投递 + worktree 写操作占用），只是只读不抛错。 */
+  private manageBusyOf(sessionId: string): boolean {
+    return this.isSessionBusy(sessionId) || (this.dispatchingCount.get(sessionId) ?? 0) > 0;
+  }
+
+  /** 管理界面删除检出（契约 370 三段式闸：忙禁用 → 脏 force → 分支保留语义）。
+   *  会话引用判定（含归档）在编排层：忙会话引用拒绝（错误文案指明正被使用）；
+   *  空闲会话引用只删检出**绝不删分支**（会话走 ensureAlive 自愈）；无引用
+   *  （孤儿）由 WorktreeService 按 cleanup 语义处置分支。 */
+  async worktreeManageRemoveCheckout(req: { path: string; force?: boolean }): Promise<WorktreeManageRemoveCheckoutResult> {
+    const key = workspacePathKey(req.path);
+    let holder: LiveSession | undefined;
+    for (const s of this.sessions.values()) {
+      if (!s.meta.worktree) continue;
+      if (uniqueWorktreeEntries(s.meta.worktree).some((e) => workspacePathKey(e.path) === key)) {
+        holder = s;
+        break;
+      }
+    }
+    if (holder && this.manageBusyOf(holder.meta.id)) {
+      throw new Error(L(`检出正被会话「${holder.meta.title}」使用（执行中），结束后才能删除`, `Checkout is in use by session "${holder.meta.title}" (running) — finish it before deleting`));
+    }
+    return worktreeService.manageRemoveCheckout(req.path, { force: req.force, keepBranch: !!holder });
+  }
+
+  /** 管理界面删除遗留任务分支（挂检出拒绝 / 未合入 force 闸在 WorktreeService）。 */
+  async worktreeManageDeleteBranch(req: { repoRoot: string; branch: string; force?: boolean }): Promise<void> {
+    return worktreeService.manageDeleteBranch(req.repoRoot, req.branch, req.force);
+  }
+
   /** 程序化快速提交（合流面板/手机抽屉「立即提交」）：固定纯 git 路径，不经引擎。
    *  闸口同其它合流写操作（忙闸）；标题强制单行非空。有真实提交时落系统公告
    *  （消息流可见的检查点，与 finalize 公告同通道）。 */
@@ -6124,6 +6249,10 @@ export class SessionManager {
     this.assertIdleForWorktreeOps(s, '合并', 'merging');
     return this.runWorktreeOp(s, '合并', 'merging', async () => {
       await worktreeService.ensureAlive(s.meta.worktree!);
+      // 归属锚点补标（契约 365）：ensureAlive 重建会抹掉锚点；best-effort 不阻断合流。
+      await worktreeService.markOwnership(s.meta.worktree!, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
+        log.warn('worktree', 'ownership re-mark failed on merge apply', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
+      });
       return worktreeService.mergeApply(s.meta.worktree!);
     });
   }
@@ -6158,6 +6287,10 @@ export class SessionManager {
     }
     return this.runWorktreeOp(s, '合并', 'merging', async () => {
       await worktreeService.ensureAlive(wt);
+      // 归属锚点补标（契约 365）：ensureAlive 重建会抹掉锚点；best-effort 不阻断合流。
+      await worktreeService.markOwnership(wt, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
+        log.warn('worktree', 'ownership re-mark failed on merge finalize', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
+      });
       const rows: WorktreeMergeFinalizeEntry[] = [];
       const tips = new Map<string, string>();
       for (const e of uniqueWorktreeEntries(wt)) {
@@ -6286,6 +6419,10 @@ export class SessionManager {
           throw err;
         }
       }
+      // 归属锚点（契约 365）：迁移成功后标新检出（先于 meta 反映射；best-effort）。
+      await worktreeService.markOwnership(created.worktree, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
+        log.warn('worktree', 'ownership mark failed on migrate', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
+      });
       s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
       if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
       s.meta.worktree = created.worktree;
@@ -8255,6 +8392,11 @@ export class SessionManager {
           planMode: meta.planMode,
           resumeThreadId: resumeSessionId,
           quietResumeFallback,
+          // 惰性分叉（sidechat/分支）：本进程首启时执行 thread/fork —— fork 出的线程
+          // 其 rollout writer 归执行进程，必须由分支自己建（见 CodexAdapter.forkSource）。
+          // 与 resumeThreadId 互斥（分支此刻无 engineSessionId）。
+          forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
+          forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
           configOverrideArgs: [
@@ -8264,11 +8406,6 @@ export class SessionManager {
               ...this.codexSubagentOverrideArgs(meta),
 
           ],
-          // 惰性分叉（sidechat/分支）：本进程首启时执行 thread/fork —— fork 出的线程
-          // 其 rollout writer 归执行进程，必须由分支自己建（见 CodexAdapter.forkSource）。
-          // 与 resumeThreadId 互斥（分支此刻无 engineSessionId）。
-          forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
-          forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
           // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
           // OS 沙盒会硬拦写的引擎）。
           extraWritableRoots: extraRoots,

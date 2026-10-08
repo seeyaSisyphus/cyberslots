@@ -864,6 +864,9 @@ function startApp(): void {
       // 残留自动 stash 扫描（只读，同批）：上次合流若崩在 push 与 apply 之间，
       // 用户未提交改动只在 stash 里、无任何提示 —— 启动期如实点名并给恢复指引。
       void sessions?.sweepStashResidues().catch((err) => log.warn('app.startup', 'stash residue sweep failed', undefined, err));
+      // 孤儿隔离检出扫描（只读，同批）：台账丢失/会话删除后残留的检出目录经通知
+      // 中心逐条点名（契约 367），绝不自动删 —— 原始分支仍保留在源仓库。
+      void sessions?.sweepOrphanedCheckouts().catch((err) => log.warn('app.startup', 'orphan checkout sweep failed', undefined, err));
     }, 20_000).unref();
     log.info('app.startup', 'app ready', { isDev, singleInstance: !isDev });
 

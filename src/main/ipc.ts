@@ -258,6 +258,10 @@ export function registerIpc(
   handle(IPC.worktreePendingSummary, () => sessions.worktreePendingSummary());
   handle(IPC.worktreeQuickCommit, (_e, req: { sessionId: string; title: string }) => sessions.worktreeQuickCommit(req));
   handle(IPC.worktreeMigrate, (_e, req: WorktreeMigrateRequest) => sessions.worktreeMigrate(req));
+  // 隔离工作区管理界面（契约 370）：编排（含会话台账反查）在 SessionManager。
+  handle(IPC.worktreeManageList, () => sessions.worktreeManageList());
+  handle(IPC.worktreeManageRemoveCheckout, (_e, req: { path: string; force?: boolean }) => sessions.worktreeManageRemoveCheckout(req));
+  handle(IPC.worktreeManageDeleteBranch, (_e, req: { repoRoot: string; branch: string; force?: boolean }) => sessions.worktreeManageDeleteBranch(req));
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
   handle(IPC.sessionSearch, (_e, req: SessionSearchRequest) => sessions.search(req));
   handle(IPC.sessionExport, async (e, sessionId: string) => {

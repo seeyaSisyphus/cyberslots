@@ -146,6 +146,12 @@ export const IPC = {
   worktreeQuickCommit: 'worktree:quick-commit',
   /** 中途迁移（WT-43）：普通会话 → 隔离会话（可携带未提交改动）。 */
   worktreeMigrate: 'worktree:migrate',
+  /** 隔离工作区管理界面（设置 → 工具 → Worktree 隔离）：全量检出 + 遗留任务分支总览。 */
+  worktreeManageList: 'worktree:manage-list',
+  /** 管理界面删除检出：忙会话引用拒绝；脏/有未合流提交须 force 重试。 */
+  worktreeManageRemoveCheckout: 'worktree:manage-remove-checkout',
+  /** 管理界面删除遗留任务分支：挂在检出上拒绝；有未合入提交须 force 重试。 */
+  worktreeManageDeleteBranch: 'worktree:manage-delete-branch',
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
   /** 视觉 MCP 配置连通性测试（内置 1x1 图片走一遍真实转写）。 */
@@ -735,6 +741,69 @@ export interface WorktreeMigrateResult {
   meta: SessionMeta;
   /** 迁移警告（子模块/嵌套仓库未随检出、携带失败文件清单等）。 */
   warnings: string[];
+}
+
+// ------------------------------------------------------------ 隔离工作区管理界面（契约 370）
+
+/** 归属锚点记录的 wire 镜像（契约 365；读写实现唯一在 main/worktree/ownership.ts，
+ *  这里只是 IPC 载荷类型，结构必须与其 WorktreeOwnerRecord 保持一致）。 */
+export interface WorktreeManageOwner {
+  sessionId: string;
+  engine: string;
+  branch: string;
+  sourceRepo: string;
+  createdAt: number;
+}
+
+/** 管理界面检出条目。归属四态单一真源在主进程：session/owner 的在场性组合
+ *  （活跃 = session 且未归档；已归档 = session.archived；孤儿 = 有 owner 无 session；
+ *  无归属 = 皆无），视图层只做标签映射，不得自行改写归属结论。 */
+export interface WorktreeManageCheckout {
+  /** 检出绝对路径（操作主键）。 */
+  path: string;
+  /** git 主工作区根（分组键）；源仓库/指针失踪探测失败 = ''（条目降级展示，不得丢弃）。 */
+  repoRoot: string;
+  /** 检出实时分支（symbolic-ref 读出；不从目录名反推 —— `/`→`-` 不可逆）。读失败 = ''。 */
+  branch: string;
+  /** 归属锚点 createdAt；无锚点回落目录 birthtime；再失败 = null。 */
+  createdAt: number | null;
+  owner: WorktreeManageOwner | null;
+  /** 会话台账反查（含归档；entries 路径命中优先，其次归属锚点 sessionId）。 */
+  session: { id: string; title: string; archived: boolean; busy: boolean } | null;
+  /** 任务分支仍在源仓库（false 时视图加「分支已删」灰胶囊）。 */
+  branchExists: boolean;
+  dirtyCount: number;
+  /** 脏文件样本（porcelain 截断 50，同 precheckDelete 口径）。 */
+  dirtySample: string[];
+  /** 相对基分支（config 二级真相）的领先提交数；探测失败降级 0。 */
+  commitsAhead: number;
+  /** 分支内容已全并入基分支。 */
+  merged: boolean;
+}
+
+/** 遗留任务分支条目（无检出挂靠的托管分支）：托管判据 = 仓内存在
+ *  git config branch.<name>.base（创建时双写的二级真相），严禁 cs/* 命名模式匹配。 */
+export interface WorktreeManageBranch {
+  repoRoot: string;
+  branch: string;
+  /** 合流目标（config 值）；缺失 = null（删除按不可知保守走 force 闸）。 */
+  base: string | null;
+  commitsAhead: number;
+  merged: boolean;
+  /** 非空 = 挂在该检出上（删除必须拒绝，先删检出）。 */
+  checkoutPath: string | null;
+}
+
+export interface WorktreeManageList {
+  checkouts: WorktreeManageCheckout[];
+  branches: WorktreeManageBranch[];
+}
+
+export interface WorktreeManageRemoveCheckoutResult {
+  /** 检出对应的任务分支名（'' = 检出已残读不出）。 */
+  branch: string;
+  /** true = 分支保留在源仓库（仍有会话引用，或有未合入提交）；false = 已连同分支删除。 */
+  branchKept: boolean;
 }
 
 
@@ -1330,6 +1399,12 @@ export interface CyberSlotsApi {
   worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult>;
   /** 中途迁移：普通会话 → 隔离会话。 */
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
+  /** 隔离工作区管理列表（只读）：全量检出 + 遗留任务分支（设置页管理视图数据源）。 */
+  worktreeManageList(): Promise<WorktreeManageList>;
+  /** 管理界面删除检出（CONFIRM_REQUIRED = 脏/有未合流提交，前端确认后带 force 重试）。 */
+  worktreeManageRemoveCheckout(req: { path: string; force?: boolean }): Promise<WorktreeManageRemoveCheckoutResult>;
+  /** 管理界面删除遗留任务分支（CONFIRM_REQUIRED = 有未合入提交，force 重试）。 */
+  worktreeManageDeleteBranch(req: { repoRoot: string; branch: string; force?: boolean }): Promise<void>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
   /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */
   sessionMarkPlanImplemented(sessionId: string, messageId: string): Promise<boolean>;

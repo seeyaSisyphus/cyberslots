@@ -40,6 +40,7 @@ import { createPortal } from 'react-dom';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
+import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { VisionSection } from './SettingsVision';
 import { DocumentsSection } from './SettingsDocuments';
@@ -173,7 +174,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'skillReproject', 'skillInstallBtn', 'skillEmpty',
   ],
   'tool-title': ['titleGen', 'titleGenProgram', 'titleGenAi', 'titleGenBaseUrl', 'titleGenApiKey', 'titleGenModel'],
-  'tool-worktree': ['worktreePromptCommitLabel', 'worktreePromptConflictLabel', 'worktreePromptReset'],
+  'tool-worktree': ['worktreePromptCommitLabel', 'worktreePromptConflictLabel', 'worktreePromptReset', 'wtManageSection', 'wtManageBranchesSection'],
   'tool-remote': [
     'remoteEnableLabel', 'remoteRelayUrl', 'remoteDeviceTrustLabel', 'remoteMobilePrefsTitle',
     'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
@@ -1218,7 +1219,15 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
     case 'tool-title':
       return <TitleGenSection settings={settings} commit={commit} />;
     case 'tool-worktree':
-      return <WorktreePromptsSection settings={settings} commit={commit} />;
+      // AI 指令模板配置在上，管理视图在下（用户 2026-10-07 口径）。
+      return (
+        <>
+          <WorktreePromptsSection settings={settings} commit={commit} />
+          <div className="mt-7">
+            <WorktreeManager />
+          </div>
+        </>
+      );
     case 'tool-remote':
       return <RemoteSection settings={settings} />;
     case 'tool-voice':
@@ -1501,7 +1510,7 @@ function WorktreePromptsSection({ settings, commit }: PaneProps): JSX.Element {
             <textarea
               value={prompts.commit ?? ''}
               onChange={(e) => patchPrompts({ commit: e.target.value || undefined })}
-              rows={4}
+              rows={3}
               className={textareaCls}
             />
             <span className="mt-1 block text-[11px] leading-5 text-ink-faint">{t('worktreePromptCommitHint')}</span>
@@ -1511,7 +1520,7 @@ function WorktreePromptsSection({ settings, commit }: PaneProps): JSX.Element {
             <textarea
               value={prompts.conflictResolve ?? ''}
               onChange={(e) => patchPrompts({ conflictResolve: e.target.value || undefined })}
-              rows={7}
+              rows={3}
               className={textareaCls}
             />
             <span className="mt-1 block text-[11px] leading-5 text-ink-faint">{t('worktreePromptConflictHint')}</span>
