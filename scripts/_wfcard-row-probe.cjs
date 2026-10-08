@@ -106,8 +106,8 @@ const LOCATE = `(() => {
   const taskBtn = [...document.querySelectorAll('button')].find((b) => (b.textContent || '').includes('子代理任务标题标记'));
   if (!taskBtn) return { error: 'task card header button not found' };
   const taskHead = taskBtn.parentElement;
-  // 标题行/徽标行按**文本锚点**定位：`taskBtn` 自身也带 `min-w-0 flex-1`，
-  // 用 `.min-w-0.flex-1 > div` 会命中它自己的直接子 div（= 两行的外层容器，高 42px），
+  // 标题行/徽标行按**文本锚点**定位：taskBtn 自身也带 min-w-0 flex-1，
+  // 用 .min-w-0.flex-1 > div 会命中它自己的直接子 div（= 两行的外层容器，高 42px），
   // 量出来的是两行合体，纵向判据会假红（实测踩过）。故锚定标题 span 再取父级。
   const taskTitleSpan = [...taskBtn.querySelectorAll('span')].find((s) => (s.textContent || '').includes('子代理任务标题标记'));
   const taskTitleRow = taskTitleSpan ? taskTitleSpan.parentElement : null;
