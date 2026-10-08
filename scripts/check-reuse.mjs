@@ -166,6 +166,14 @@ const REPEAT_DENYLIST = [
   'validateCronExpr',
   // 吸顶提问胶囊判据（真源 @shared/questionPin；两端调用点只留类型收窄）
   'isPinnableQuestion',
+  // 动态工作流卡头计数口径（真源 @shared/workflowOutcome；契约 206 单一真源）。
+  // 动机（2026-10-07）：卡头原先在两端各写一遍 `active ? \`${done}/${total}\` : ...`，
+  // 而「已落地」分子把 failed/cancelled 一并计入 ⇒ run 结束时失败成员照样进分子，
+  // `41/41` 与「已完成」并排读出来就是「41 个全成功」（用户报障）。端内再抄一份
+  // 分流判断就是口径分叉的起点，故把判据与分桶一并钉成单源。
+  'workflowSummaryRender',
+  'workflowOutcomeCounts',
+  'workflowOutcomeSegments',
   // 文本截断两种口径（真源 @shared/text；truncate = 前缀 + 已截断字数标注，
   // truncateOneLine = 压空白单行 + 省略号，二者不可互相替代）
   'truncate',

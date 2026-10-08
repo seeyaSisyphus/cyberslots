@@ -160,6 +160,75 @@ describe('手机端动态工作流卡接线', () => {
     expect(agentRowBtn, 'agent 行按钮必须暴露 aria-expanded').toBeTruthy();
   });
 
+  it('★ 卡头计数口径：运行态出进度、终态出结局分解（与桌面同源）', async () => {
+    // 修复前卡头恒为 `{已落地}/{总数}`，而「已落地」= done|failed|cancelled ⇒ run 结束时
+    // 失败成员照样进分子（用户 2026-10-07 报障）。「能红」自检：把 TurnParts 的
+    // `workflowSummaryRender` 调用换回裸 `${agentsDone}/${agentsTotal}`，终态断言必红。
+    root = createRoot(host);
+    const mk = (status: 'in_progress' | 'completed'): ToolCallMsg => ({
+      ...WF,
+      id: 'm-wf-count',
+      status,
+      workflow: {
+        ...WF.workflow!,
+        status,
+        phases: [
+          {
+            title: 'Per-version',
+            agents: [
+              { id: 'a1', label: 'A', state: 'done' },
+              { id: 'a2', label: 'B', state: 'failed' },
+            ],
+          },
+        ],
+        agentsTotal: 2,
+        // 引擎口径：failed 也算「已落地」⇒ 分子为 2（正是修复前显示 2/2 的来源）。
+        agentsDone: 2,
+      },
+    });
+
+    await act(async () => root.render(<ToolStandalone msg={mk('in_progress')} />));
+    expect(host.textContent, '运行态必须显示进度 2/2').toContain('2/2');
+    expect(host.textContent, '运行态不得出终态结局词').not.toContain('成功');
+
+    await act(async () => root.render(<ToolStandalone msg={mk('completed')} />));
+    const done = host.textContent ?? '';
+    expect(done, '终态必须出「成功 1」').toContain('成功 1');
+    expect(done, '终态必须出「失败 1」（失败成员必须可见）').toContain('失败 1');
+    expect(done, '终态不得再显示恒等的 2/2 分数').not.toContain('2/2');
+  });
+
+  it('★ 阶段行与卡头同口径：终态阶段行也出结局分解（不留 N/N 旧式）', async () => {
+    root = createRoot(host);
+    const msg: ToolCallMsg = {
+      ...WF,
+      id: 'm-wf-phase-count',
+      status: 'completed',
+      workflow: {
+        ...WF.workflow!,
+        status: 'completed',
+        phases: [
+          {
+            title: 'P1',
+            agents: [
+              { id: 'a1', label: 'A', state: 'done' },
+              { id: 'a2', label: 'B', state: 'done' },
+              { id: 'a3', label: 'C', state: 'failed' },
+            ],
+          },
+        ],
+        agentsTotal: 3,
+        agentsDone: 3,
+      },
+    };
+    await act(async () => root.render(<ToolStandalone msg={msg} />));
+    const text = host.textContent ?? '';
+    // 手机端卡头**不带**阶段数、阶段行独立成行 ⇒ 同一分解串出现两次（卡头 + 阶段行）。
+    const occurrences = text.split('成功 2 · 失败 1').length - 1;
+    expect(occurrences, '卡头与阶段行都必须出结局分解').toBe(2);
+    expect(text, '终态不得残留恒等的 3/3 分数').not.toContain('3/3');
+  });
+
   it('agent 耗时走 fmtDurationShort（>=60s 转 Nm Ns，契约 241），且运行中显示当前工具', async () => {
     root = createRoot(host);
     const done: ToolCallMsg = {

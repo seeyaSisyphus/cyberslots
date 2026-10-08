@@ -13,7 +13,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { agentMessageDetail, isUserStoppedTurn, parseAgentRoster, toolLabel, type GroupEntryOf, type RosterMember, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import { orbitStarPath } from '@shared/starGlyphs';
-import type { RemoteMessage, RemoteMessageBody, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
+import type { RemoteMessage, RemoteMessageBody, RemoteWorkflowAgentTranscript, RemoteWorkflowPhaseView } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
@@ -26,6 +26,12 @@ import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
+import {
+  WORKFLOW_OUTCOME_KEYS,
+  workflowSummaryRender,
+  type WorkflowOutcomeSegment,
+  type WorkflowSummaryRender,
+} from '@shared/workflowOutcome';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { isLongSubagentBody, isSummaryRedundantByTranscript, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { BrandSpinner } from './BrandSpinner';
@@ -535,6 +541,35 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       0,
     );
   const usage = wf?.usage;
+  // 卡头/阶段行计数口径（契约 206 单一真源，与桌面 100% 同源）：**运行态出进度、终态出结局
+  // 分解** —— 判据与文案选择全在 `@shared/workflowOutcome`。修复前的计数恒为
+  // `{已落地}/{总数}`，而「已落地」把 failed/cancelled 一并计入分子 ⇒ run 结束时失败成员照样
+  // 进分子，卡头 `41/41` 与「已完成」并排读出来就是「41 个全成功」（用户 2026-10-07 报障）。
+  const summary = workflowSummaryRender({ active, agentsDone, agentsTotal, phases });
+
+  /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
+  const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
+    segments.map((s) => t(WORKFLOW_OUTCOME_KEYS[s.outcome], { n: s.count })).join(' · ');
+
+  /** 计数计划 → 文案（卡头与阶段行同一渲染口径，避免两处各写一份分流）。 */
+  const countText = (render: WorkflowSummaryRender): string => {
+    if (render.kind === 'progress') return `${render.done}/${render.total}`;
+    if (render.kind === 'outcome') return outcomeText(render.segments);
+    return t('workflowAgents', { n: render.total });
+  };
+
+  /** 卡头胶囊（窄屏只留计数与「N 个子代理」：阶段数在手机端挤不下，旧式亦然）。 */
+  const headerCount = summary.kind === 'progress'
+    ? `${countText(summary)} · ${t('workflowAgents', { n: summary.total })}`
+    : countText(summary);
+
+  /** 阶段行计数（同一口径）：运行态 `2/3`、终态该阶段结局分解。 */
+  const phaseCountText = (phase: RemoteWorkflowPhaseView): string => countText(workflowSummaryRender({
+    active,
+    agentsDone: phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
+    agentsTotal: phase.agents.length,
+    phases: [phase],
+  }));
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
   const statusText =
     msg.status === 'failed'
@@ -714,7 +749,7 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             {msg.title || t('workflowTask')}
           </span>
           <span className="shrink-0 rounded-full bg-bg-active/70 px-1.5 py-0.5 text-[9.5px] font-mono text-ink-faint tabular-nums">
-            {agentsDone}/{agentsTotal} · {t('workflowAgents', { n: agentsTotal })}
+            {headerCount}
           </span>
         </div>
 
@@ -782,8 +817,7 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                   </span>
                   <span className="min-w-0 flex-1 truncate">{phase.title}</span>
                   <span className="shrink-0 text-[10px] font-mono text-ink-faint tabular-nums rounded bg-bg-active/60 px-1.5 py-0.5">
-                    {phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length}/
-                    {phase.agents.length}
+                    {phaseCountText(phase)}
                   </span>
                 </button>
 

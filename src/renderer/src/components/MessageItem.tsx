@@ -59,7 +59,7 @@ import { CompactionCard } from './CompactionCard';
 } from 'lucide-react';
 
 import { ENGINE_LABELS } from '@shared/types';
-import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebugCard } from '@shared/types';
+import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebugCard, WorkflowPhaseView } from '@shared/types';
 import type { UndoPreview } from '@shared/ipc';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
@@ -72,6 +72,12 @@ import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { escapeHtml } from '@shared/text';
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount } from '../selections';
 import type { ChatSelection } from '@shared/types';
+import {
+  WORKFLOW_OUTCOME_KEYS,
+  workflowSummaryRender,
+  type WorkflowOutcomeSegment,
+  type WorkflowSummaryRender,
+} from '@shared/workflowOutcome';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import { useT, type MsgKey } from '../i18n';
@@ -2073,6 +2079,37 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
     0,
   );
   const usage = wf?.usage;
+  // 卡头/阶段行计数口径（契约 206 单一真源）：**运行态出进度、终态出结局分解** —— 判据与
+  // 文案选择全在 `@shared/workflowOutcome`，本卡只把计划拼成字符串。修复前的计数恒为
+  // `{已落地}/{总数}`，而「已落地」把 failed/cancelled 一并计入分子 ⇒ run 结束时失败成员
+  // 照样进分子，卡头 `41/41` 与右侧「已完成」并排读出来就是「41 个全成功」（用户
+  // 2026-10-07 报障）。端内再写一遍 `active ? a : b` 就是双端口径分叉的起点，严禁。
+  const summary = workflowSummaryRender({ active, agentsDone, agentsTotal, phases });
+
+  /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
+  const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
+    segments.map((s) => t(WORKFLOW_OUTCOME_KEYS[s.outcome], { n: s.count })).join(' · ');
+
+  /** 计数计划 → 文案（卡头与阶段行同一渲染口径，避免两处各写一份分流）。 */
+  const countText = (render: WorkflowSummaryRender): string => {
+    if (render.kind === 'progress') return `${render.done}/${render.total}`;
+    if (render.kind === 'outcome') return outcomeText(render.segments);
+    return t('workflowAgents', { n: render.total });
+  };
+
+  /** 卡头胶囊：进度态补「N 个子代理」，结局态补「N 个阶段」。 */
+  const headerCount = summary.kind === 'progress'
+    ? `${countText(summary)} · ${t('workflowAgents', { n: summary.total })} · ${t('workflowPhases', { n: phases.length })}`
+    : `${countText(summary)} · ${t('workflowPhases', { n: phases.length })}`;
+
+  /** 阶段行计数（同一口径）：运行态 `2/3`、终态该阶段结局分解。终态恒为 `N/N` 的旧式
+   *  在阶段层面同样把失败算成完成 —— 卡头已如实分解，阶段行不得留旧口径。 */
+  const phaseCountText = (phase: WorkflowPhaseView): string => countText(workflowSummaryRender({
+    active,
+    agentsDone: phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
+    agentsTotal: phase.agents.length,
+    phases: [phase],
+  }));
   // 1s 走针（契约 273 同口径，与赛马 rail 的每秒走针一致）：**仅运行态挂定时器**、终态不跑，
   // 卸载清理。Hook 无条件顶层执行（hooks-guard 硬性守卫），绝不放进条件分支。
   // 走针把「帧驱动跳变」改为「每秒递增」——引擎只在 workflow_agent 帧到达时刷新时间戳，
@@ -2192,7 +2229,7 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
             {msg.title || t('workflowTask')}
           </span>
           <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 text-[10.5px] font-mono text-ink-faint tabular-nums">
-            {agentsDone}/{agentsTotal} · {t('workflowAgents', { n: agentsTotal })} · {t('workflowPhases', { n: phases.length })}
+            {headerCount}
           </span>
         </div>
 
@@ -2265,8 +2302,7 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                   </RowIconSlot>
                   <span className="min-w-0 flex-1 truncate">{phase.title}</span>
                   <span className="shrink-0 text-[10.5px] font-mono text-ink-faint tabular-nums rounded-md bg-bg-active/60 px-1.5 py-0.5">
-                    {phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length}/
-                    {phase.agents.length}
+                    {phaseCountText(phase)}
                   </span>
                 </button>
 

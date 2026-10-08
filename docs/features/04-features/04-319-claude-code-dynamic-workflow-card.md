@@ -164,3 +164,49 @@
 ## 6. 待用户实测
 
 双端真机渲染未跑（单测不算验收）。最小复现：打开一个 claude workflow 会话 → ① 移动端 agent 行右侧应为**淡灰 `⤢` 图标**（非橙色文字），点开为全屏大抽屉；② 卡头为 `∞` 而非 `{}`；③ 点阶段分类行应**展开/折叠**且箭头旋转；④ 移动端内容区滚动条**平时不可见**，仅滚动时淡显；⑤ 运行态右侧**无**「运行中」文字（星轨即信号），终态仍显示「已完成 / 失败 / 已取消」。
+
+# 4.319.3 Workflow 卡头计数口径（运行态出进度 · 终态出结局分解 · `@shared/workflowOutcome` 单一真源 · 契约 206）
+
+## 1. 背景与诉求
+
+用户提问「workflow 里如果有 subagent 失败了，顶部不应该 41/41 吧，分子只显示成功的？对吧」。
+
+排查后确认：**分子不是「成功数」而是「已落地数」**（`done | failed | cancelled` 三者都算，见 `src/main/engine/workflowView.ts` 的 `workflowViewRecount`）。所以 `41/41` 字面含义是「41 个都落地了」，不宣称都成功。**但该改** —— 歧义出在**同屏两句话打架**：run 的 `stopReason` 为 `completed` 时（脚本里 `filter(Boolean)` 吞掉失败成员是合法写法），卡头同时出现 `41/41` 与右侧「已完成」，两句话叠起来读就是「41 个全成功」；失败信号只剩成员行里的小红图标，且**藏在阶段折叠之下**。
+
+## 2. 判据结论（功能设计遗漏，非纯 bug）
+
+**「卡头计数」只按「运行中进度」一种语义规划过**，漏了「终态时这个计数该说什么」。同一份 `{已落地}/{总数}` 在运行态是有意义的进度、在终态是**恒等式**（分子恒等于分母，除非丢帧），且与「已完成」并置产生上述误读。属**功能设计遗漏补齐**。
+
+## 3. 落地细节
+
+- **口径按卡生命周期分流（双端同源）** —— **运行态** → 进度 `{done}/{total}`（分子就是已落地数，进度语义成立；分母随扇出增长）；**终态** → 结局分解 `成功 39 · 失败 2`（只出非零段）；**终态零成员** → 中性计数 `0 个子代理`（脚本校验失败等无成员可分，胶囊不得空）。
+- **为什么不把分子简单换成「只数成功」** —— 失败时进度永远到不了满分、整体取消时显示 `0/41`，比原样更糟。故运行态**保留**已落地口径，只在终态换语义。
+- **`未完成 N` 是必需段而非凑数** —— 卡终态与成员终态是**两条独立通道**：前台回合崩溃把卡收敛 `canceled` 时成员可仍停在 `running`（且 Claude 侧的 `task_notification` 收尾**不做**成员 sweep，只有 DSH 的 run-end 会按 run 终态收口丢帧成员）。缺这一段会让分解之和小于总数而看不出原因。
+- **`done` 是「引擎未报告失败」口径而非强成功证据** —— 丢帧成员会被 run-end 的收尾修复按 run 终态收成 `done`（`DshAdapter` 注释与用例都写明「帧丢失时成员几乎必然已完成，标红叉会误导」）。这与成员行已有的绿色对勾同源，不新增任何超出数据的宣称。
+- **单一真源（`src/shared/workflowOutcome.ts` 新建）** —— 导出 `workflowSummaryRender`（唯一判据：卡是否 `active`）、`workflowOutcomeCounts` / `workflowOutcomeSegments`（分桶与段序）、`WORKFLOW_OUTCOME_KEYS`（四桶 → 各端字典同名键，`satisfies Record<WorkflowOutcome, string>` 编译期穷举）。两端只做「计划 → 字典键 → 拼接」，**端内严禁再写一份 `active ? a : b`**（那就是双端口径分叉的起点）。未知成员状态一律归 `pending`，保证分解之和恒等于总数。
+- **阶段行同口径** —— 终态阶段行原先也是恒等的 `N/N`（同样把失败算成完成）；卡头既已如实分解，阶段行不得留旧口径。
+- **单源守门** —— `scripts/check-reuse.mjs` 的 R1 `REPEAT_DENYLIST` 收录 `workflowSummaryRender` / `workflowOutcomeCounts` / `workflowOutcomeSegments`，端内再抄一份即编译链拦截。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/workflowOutcome.ts` | 新建：计数口径唯一真源（渲染计划 + 分桶 + 段序 + 键名表） |
+| `src/shared/workflowOutcome.test.ts` | 新建：13 例（四态入桶 / 词表漂移归 pending / 段序 / 三条分流 / 判据取卡 active） |
+| `src/renderer/src/components/MessageItem.tsx` | `WorkflowCard` 卡头与阶段行改用 `workflowSummaryRender` |
+| `mobile/src/components/TurnParts.tsx` | 同款（窄屏胶囊只留计数与「N 个子代理」） |
+| `src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{types,zh,en}.ts` | 四键 × 四处齐备（`workflowOutcomeDone/Failed/Cancelled/Pending`） |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx`、`mobile/src/components/TurnParts.workflowCard.test.tsx` | 各新增 2 例（卡头分流 + 阶段行同口径） |
+| `scripts/check-reuse.mjs` | R1 收录三个符号，防端内回抄 |
+
+## 5. 验证
+
+- `src/shared/workflowOutcome.test.ts` **13 例全绿**；双端 workflow 卡测试与 i18n parity 共 **39 例全绿**。
+- **契约 203 可失败性自检（双向）**：① 桌面卡头换回裸 `${agentsDone}/${agentsTotal}` → 2 例精准转红，且报错原文正是修复前症状（`expected 'audit2/2 · 2 个子代理…' not to contain '2/2'`）；② 共享件强制恒走 `progress` 分支 → 4 例转红；两处还原即绿。
+- **单源守门能红自检**：合成一份端内 `workflowSummaryRender` 定义 → `check-reuse` 命中「R1 重复定义」并 exit 1。
+- `npm run typecheck` 三配置零新增错误（node 全绿；web / mobile 的既有报错在**未改动的他会话在途文件**里，与本次改动无关）。
+
+## 6. 待用户实测
+
+双端真机渲染未跑（单测不算验收）。最小复现：发一个**会失败成员**的 workflow → ① 运行中卡头为 `n/m · N 个子代理 …`；② run 结束后卡头应显示 `成功 N · 失败 M`（**不再出现恒等的 `41/41`**），阶段行同样出分解；③ 全部成功时只出 `成功 N` 一段；④ 卡终态但成员仍 `running` 时应出现 `未完成 N`。
+
