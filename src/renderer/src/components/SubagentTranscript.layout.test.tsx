@@ -1,13 +1,14 @@
 /**
  * @vitest-environment jsdom
  *
- * 桌面端子代理过程流正文左侧对齐契约：
- *  ① 过程流正文（MarkdownBody）必须显式挂载 `pl-[22px]` 内边距，
- *     确保正文左边缘与工具行（RowIconSlot 14px + gap-2 8px = 22px）、
- *     思考行及分段块（SubagentSection 22px）文本起始列绝对贯通对齐；
- *  ② 左侧与卡片左内边距（px-3 12px）共同构成 34px 呼吸缓冲带，
- *     根除正文直接贴死在卡片左边缘（12px）的拥挤感与参差锯齿；
- *  ③ 短文本与超长文本展开后均保持同口径 22px 边距。
+ * 桌面端子代理过程流左缘契约（用户 2026-10-07 截图裁决，取代 2026-09-28 口径）：
+ *  ① 过程流直接回复正文（`MarkdownBody` / `LongBodyText`）**不得**挂 `pl-[22px]`
+ *     一类缩进 —— 正文、`Worked for` 折叠行、折叠行下方的通宽分隔线三者左缘同轴；
+ *  ② 缩进层级由各自内部图标槽承担（工具行 `RowIconSlot`、思考行、分段块的
+ *     `ml-[6px] border-l-2 pl-3.5`），不体现在正文的外边距上；
+ *  ③ 短文本与超长文本展开后均保持同口径（0 起排）。
+ *
+ * 「能红」自检：把 `MarkdownBody` 的 `pl-[22px]` 加回去，本文件对应用例必须失败。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -18,6 +19,9 @@ import type { SubagentTranscriptEntry } from '@shared/types';
 
 /** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
 const roots: Root[] = [];
+
+/** 左缘缩进口径：任何 `pl-*` 类都必须缺席（0 起排）。 */
+const LEFT_PAD_RE = /(^|\s)pl-/;
 
 async function renderBody(entries: SubagentTranscriptEntry[], closed = false): Promise<HTMLElement> {
   const host = document.createElement('div');
@@ -30,13 +34,13 @@ async function renderBody(entries: SubagentTranscriptEntry[], closed = false): P
   return host;
 }
 
-describe('桌面端子代理过程流正文左侧对齐', () => {
+describe('桌面端子代理过程流正文左缘（2026-10-07 裁决：三线同轴 0 起排）', () => {
   afterEach(() => {
     for (const root of roots.splice(0)) act(() => { root.unmount(); });
     document.body.innerHTML = '';
   });
 
-  it('过程流正文（MarkdownBody）挂载 pl-[22px]，与工具调用文本起始列对齐', async () => {
+  it('过程流正文（MarkdownBody）不挂 pl-* —— 与分隔线/折叠行同轴', async () => {
     const entries: SubagentTranscriptEntry[] = [
       { seq: 1, kind: 'text', text: 'extraction rule ( qoder. removal) to reconstruct each damaged site.', ts: 1 },
       { seq: 2, kind: 'tool_call', text: 'Bash', input: '{}', toolCallId: 'c1', toolKind: 'execute', ts: 2 },
@@ -48,12 +52,11 @@ describe('桌面端子代理过程流正文左侧对齐', () => {
     const textBodies = host.querySelectorAll('.md-body');
     expect(textBodies.length).toBe(2);
     textBodies.forEach((el) => {
-      // 必须包含 pl-[22px]，使正文与工具行文本列对齐并留出呼吸空间
-      expect(el.className).toContain('pl-[22px]');
+      expect(LEFT_PAD_RE.test(el.className), '正文不得挂 pl-* 缩进（契约 305 修订后）').toBe(false);
     });
   });
 
-  it('长文本收起行展开后，内层正文同样持有 pl-[22px]', async () => {
+  it('长文本收起行展开后，内层正文同样不挂 pl-*', async () => {
     const big = 'A'.repeat(5000);
     const entries: SubagentTranscriptEntry[] = [
       { seq: 1, kind: 'text', text: big, ts: 1 },
@@ -71,6 +74,6 @@ describe('桌面端子代理过程流正文左侧对齐', () => {
 
     const textBody = host.querySelector('.md-body');
     expect(textBody).toBeTruthy();
-    expect(textBody!.className).toContain('pl-[22px]');
+    expect(LEFT_PAD_RE.test(textBody!.className), '展开后的正文同样不得挂 pl-*').toBe(false);
   });
 });
