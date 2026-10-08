@@ -27,7 +27,7 @@ export const zh = {
   planDocTitle: "计划预览",
   planImplementPrompt: "按上面的计划开始实施吧。",
   planAnnotate: "添加批注",
-  planAnnotatePlaceholder: "输入批注内容…",
+  planAnnotatePlaceholder: "输入批注意见…",
   planAnnotationCount: "{n} 条批注",
   planReviewAnnotations: "根据批注重审方案",
   planReviewBusy: "引擎仍在收尾上一回合，批注暂未送达——已放回输入框，稍后可直接重发",

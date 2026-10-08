@@ -165,3 +165,36 @@ answerPermissionTo(sessionId: string, requestId: string, optionId?: string | str
 ### 7.6 与既有实现的差异说明（以最新代码为准）
 
 - 桌面 `PermissionSheet` 的批注提交当前仍是 `onNote(prompt)`（`void` 无 catch）；本对话曾补「await + 失败回填 + Toast」，该改动**未落库**。手机端与 `PlanDocPanel` 两条路径的失败回填与 Toast 均在。
+
+---
+
+## 8. 2026-10-08 批注输入框占位符文案收口（去括号示例 + 「内容」→「意见」）
+
+**用户诉求**（附手机端实拍截图）：「计划模式那个 placeholder 改一下。**不要括号里的内容**。输入批注内容改成输入批注意见。」
+
+### 8.1 改法（唯一真源，调用点零改动）
+
+该占位符是计划评审批注框的**唯一文案键** `planAnnotatePlaceholder`，双端共用；改键值即全量生效，**7 个调用点一行未动**：
+
+| 端 | 文件 | 键值（改后） |
+|---|---|---|
+| 手机 zh | `mobile/src/i18n/zh.ts` | `输入批注意见…` |
+| 手机 en | `mobile/src/i18n/en.ts` | `Type your annotation…` |
+| 桌面 zh | `src/renderer/src/i18n/domains/transcript.ts` | `输入批注意见…` |
+
+- **去括号示例**：手机端 zh 原为 `输入批注内容（如：默认一律保活）…`、en 原为 `Add an annotation (e.g. keep-alive by default)…`，两处括号示例整段删除；桌面端原本就无括号，未动。
+- **「内容」→「意见」**：桌面 zh 原为 `输入批注内容…`，与手机端一并收口为「输入批注意见」；桌面 en 原已是 `Type your annotation…`，与手机端 en 收敛为同措辞。
+- **调用点（7 处，零改动）**：手机 `ApprovalCard.tsx`（选区弹窗 356 / 底部常驻 403）、手机 `MessageBubble.tsx`（PlanDocCard 选区弹窗 431 / 底部常驻 474）、桌面 `PlanDocPanel.tsx`（430 / 476）、桌面 `PermissionSheet.tsx`（dsh 计划评审卡，450）。
+- **i18n 四处齐备（契约 206）**：改动落在双端 zh/en 四处；`mobile/src/i18n/types.ts` 仅为类型声明（`planAnnotatePlaceholder: string`），无需随文案变更。
+
+### 8.2 验证
+
+- `npx vitest run` 聚焦 5 个文件（`test/i18nParity.test.ts`、`mobile/src/components/ApprovalCard.test.tsx`、`MessageBubble.planAnnotate.test.tsx`、`usePlanAnnotation.test.tsx`、`src/renderer/src/components/PermissionSheet.planAnnotate.test.tsx`）：**5 文件 / 28 项全部 PASS**。
+- **占位符集合一致性守卫**（`test/i18nParity.test.ts`）：本次只改文案、不动 `{}` 占位符，双端与端内 zh↔en 占位符集合仍一致。
+- 真链路实测：`npm run deploy:all` 双端（局域网 + 云端）部署后**回读实际下发的 JS 产物**核验 —— 新文案 `输入批注意见` 命中、旧文案 `输入批注内容` 与括号示例中英两处均不再出现。
+
+### 8.3 如实说明（手机端与桌面端的落地差异）
+
+- 手机端两处键值随并发会话的提交一并入库（`a4fe861a` 携带），**改后键值已在 HEAD 生效**。
+- 桌面端 `src/renderer/src/i18n/domains/transcript.ts` 的一行改动在本次提交落库。
+- 手机端 PWA 需用户设备拉取新版本后可见（杀后台重进或下拉刷新）；产物字节已核验，仅剩设备端渲染这一步，属**待用户实测**。
