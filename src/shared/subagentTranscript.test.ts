@@ -9,7 +9,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { captureTaskPrompt, isReceiptRowRedundant, isSummaryRedundantByTranscript } from './subagentTranscript';
+import { captureTaskPrompt, isSummaryRedundantByTranscript } from './subagentTranscript';
 
 /**
  * 旧任务书上限的字面量（`TASK_PROMPT_MAX` 已在 2026-09-23 随去截断一并删除）。
@@ -135,40 +135,5 @@ describe('isSummaryRedundantByTranscript', () => {
     const mid = 'MID_CONCLUSION_BODY';
     // 末条是另一段不同文本 → 不抑制（即使中间那条包含摘要）
     expect(isSummaryRedundantByTranscript(mid, [t(mid), t('tool_call'), t('FINAL_OTHER', 3)])).toBe(false);
-  });
-});
-
-/**
- * 派发回执行是否被任务书取代（跨引擎按**数据**分流，2026-10-07 用户裁定）。
- *
- * 判据一句话：**卡上有派发任务书 ⇒ 回执行不呈现**。五引擎逐格核查（真实落盘数据佐证）：
- *   · 带任务书的四个通道（dsh / opencode / kimi KAP / omp task）→ 命中隐藏，回执纯冗余；
- *   · 拿不到任务书的两个通道（claude 后台 Bash 命令卡 / antigravity 异步委派）→ 保留 ——
- *     回执文案是它们**唯一**交代去向的地方，信息不得丢。
- */
-describe('isReceiptRowRedundant', () => {
-  it('★ 回执 + 任务书在场 → 冗余（本判据的全部意义）', () => {
-    expect(isReceiptRowRedundant(true, '调研 opencode 目录残缺的根因')).toBe(true);
-  });
-
-  it('★ 回执但**无**任务书 → 不冗余（claude 后台 Bash / antigravity：回执是唯一交代去向的地方）', () => {
-    expect(isReceiptRowRedundant(true, undefined)).toBe(false);
-    expect(isReceiptRowRedundant(true, '')).toBe(false);
-    // 纯空白任务书不算「有任务书」（`captureTaskPrompt` 本就不产空白，此为兜底）。
-    expect(isReceiptRowRedundant(true, '   ')).toBe(false);
-  });
-
-  it('★ 双端同构：判据只认「任务书正文在不在」，**不读** `taskPromptMissing`（对抗审核逮到的端差）', () => {
-    // 背景：`taskPromptMissing` 与 `taskPrompt` 同时在场是**自相矛盾的陈旧旗标**（codex 收卡按
-    // `taskPromptSent` 挂 missing，而 taskPrompt 由浅合并保活）。旧实现让 missing 压过正文 ⇒
-    // 桌面读 IR 原字段（保留回执行）而手机读投影（`settingsProjection` 在有正文时抹掉 missing
-    // ⇒ 隐藏）—— 同一张卡两端不一致。现在判据只吃两个参数，该端差在**类型层**就不可能复现。
-    expect(isReceiptRowRedundant.length).toBe(2); // 形参个数：多传第三个也不会再影响判定
-    expect(isReceiptRowRedundant(true, '任务书正文')).toBe(true);
-  });
-
-  it('非回执卡一律不冗余（本判据只管回执行，不得波及普通结果摘要）', () => {
-    expect(isReceiptRowRedundant(undefined, '任务书')).toBe(false);
-    expect(isReceiptRowRedundant(false, '任务书')).toBe(false);
   });
 });

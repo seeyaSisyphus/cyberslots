@@ -854,6 +854,8 @@ export type RemoteMessage =
         cachedInputTokens?: number;
         contextUsed?: number;
         apiCalls?: number;
+        /** true = apiCalls 是工具循环估算值（omp ACP 无逐 API 调用信号），UI 据此显示 ≈。 */
+        apiCallsEstimated?: boolean;
         approx?: boolean;
       };
       engine?: string;
@@ -1785,6 +1787,17 @@ export interface SessionUsageCost {
   /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
    *  会话消耗合计；costUsd 已并入总额与 byModel。 */
   race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean };
+}
+
+/** 单回合预估费用（远程 RPC `session.turnUsageCosts`）。与桌面
+ *  `TurnUsageCost` 同口径：费率表与算价代码恒留在主进程，手机端只取结果。 */
+export interface RemoteTurnUsageCost {
+  /** turn_end 消息 id（结果按它回填）。 */
+  messageId: string;
+  /** 原币金额（单位与 currency 一致）。 */
+  cost: number;
+  /** 费率条目原币。 */
+  currency: 'usd' | 'cny';
 }
 
 export type QuotaProviderId = 'kimi' | 'minimax' | 'deepseek';

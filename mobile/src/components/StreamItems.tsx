@@ -14,7 +14,8 @@
  * 的同构决策）。赛马泳道不显示回合 token 统计行（turn_end 仍在折叠计算里当
  * 回合边界，仅过滤掉最终渲染项，与桌面 RaceLane 口径一致）。
  */
-import type { RemoteMessage } from '../rpc/protocol';
+import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
+import type { TurnMetrics } from '@shared/usageSummary';
 
 // 共享真源泛型落地为手机端消息类型（本地别名）。
 type RenderItem = RenderItemOf<RemoteMessage>;
@@ -40,6 +41,13 @@ export interface StreamRenderContext {
   sessionModelId?: string;
   /** 各回合结论正文（TurnStats 复制结论用）；不传则统计行只给复制回答。 */
   turnTexts?: Map<number, string[]>;
+  /** 各回合过程指标（键 = turn_end 消息 id，@shared/usageSummary.summarizeTurnMetrics 产出）。
+   *  **身份必须稳定**：本对象进 RenderItemNode 的 memo 比较器（p.ctx === n.ctx），
+   *  每次渲染新建 Map 会让全列表 memo 静默失效（见文件尾 memo 契约）。 */
+  turnMetrics?: Map<string, TurnMetrics>;
+  /** 各回合预估费用（键 = turn_end 消息 id，主进程算价；useTurnCosts 取回）。
+   *  **身份必须稳定**（同上）。 */
+  turnCosts?: Record<string, RemoteTurnUsageCost>;
   onToast?: (text: string) => void;
   /** 流内 Waiting 行 / 提问记录行点击定位审批卡（不传则行不可点，只留记录）。 */
   onOpenApproval?: (requestId: string) => void;
@@ -90,6 +98,8 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
         turnTexts={ctx.turnTexts?.get(m.turnId) ?? []}
         sessionEngine={ctx.sessionEngine}
         sessionModelId={ctx.sessionModelId}
+        metrics={ctx.turnMetrics?.get(m.id)}
+        turnCost={ctx.turnCosts?.[m.id]}
         onToast={ctx.onToast ?? noopToast}
       />
     );

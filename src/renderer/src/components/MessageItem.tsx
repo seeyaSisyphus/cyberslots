@@ -13,7 +13,7 @@ import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
 import { agentMessageDetail, isUserStoppedTurn, parseAgentRoster, toolLabel, type RosterMember } from '@shared/turnFold';
-import { isReceiptRowRedundant, isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
+import { isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
@@ -61,7 +61,7 @@ import { CompactionCard } from './CompactionCard';
 import { ENGINE_LABELS } from '@shared/types';
 import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebugCard, WorkflowPhaseView } from '@shared/types';
 import type { UndoPreview } from '@shared/ipc';
-import { normalizeTurnUsage } from '@shared/usageSummary';
+import { normalizeTurnUsage, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { openExecTranscript } from '../store/execTranscriptStore';
 import { translate } from '../i18n';
@@ -117,12 +117,15 @@ function MessageItem({
   sessionId,
   conclusionText,
   turnCost,
+  turnMetrics,
 }: {
   msg: UnifiedMessage;
   sessionId: string;
   conclusionText?: string;
   /** 该 turn_end 统计行的估算费用（未匹配费率/不可计算时缺省）。 */
   turnCost?: TurnUsageCost;
+  /** 该 turn_end 的单回合过程指标（@shared/usageSummary.summarizeTurnMetrics 产出）。 */
+  turnMetrics?: TurnMetrics;
 }): JSX.Element | null {
   switch (msg.kind) {
     case 'user':
@@ -172,7 +175,7 @@ function MessageItem({
       return <ErrorCard msg={msg} sessionId={sessionId} />;
 
     case 'turn_end':
-      return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} />;
+      return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} turnMetrics={turnMetrics} />;
 
     case 'system': {
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
@@ -226,7 +229,8 @@ const MessageItemMemo = memo(
     prev.msg === next.msg &&
     prev.sessionId === next.sessionId &&
     prev.conclusionText === next.conclusionText &&
-    prev.turnCost === next.turnCost,
+    prev.turnCost === next.turnCost &&
+    prev.turnMetrics === next.turnMetrics,
 );
 export default MessageItemMemo;
 
@@ -1018,12 +1022,15 @@ function TurnStats({
   sessionId,
   conclusionText,
   turnCost,
+  turnMetrics,
 }: {
   msg: Extract<UnifiedMessage, { kind: 'turn_end' }>;
   sessionId: string;
   conclusionText: string;
   /** 该统计行的估算费用（主进程按当前费率表计算；未匹配时缺省）。 */
   turnCost?: TurnUsageCost;
+  /** 单回合过程指标（API 调用 / LLM 时间 / 工具调用与耗时；缺省 = 不渲染新 4 行）。 */
+  turnMetrics?: TurnMetrics;
 }): JSX.Element | null {
   const t = useT();
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
@@ -1076,7 +1083,9 @@ function TurnStats({
   if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
   if (turnCost && turnCost.cost > 0) parts.push(fmtCostNative(turnCost.cost, turnCost.currency));
   if (isUserStoppedTurn(msg.stopReason)) parts.unshift(t('msgStopped'));
-  if (parts.length === 0) return null;
+  // 行内统计为空但仍有单回合指标时照常渲染：ⓘ 信息卡是这些指标的唯一入口，
+  // 早退会让「无 token / 无用时 / 无费用」的回合（如 kimi ACP 近似行）看不到 tip。
+  if (parts.length === 0 && !turnMetrics) return null;
   // 统计行 tooltip：↑ 段两种口径易误读（累计上行+缓存命中率 vs 上下文占用），
   // 悬浮说明消除歧义（2026-08-13 用户实测把缓存率当成上下文占用百分比）。
   const statsTitle = !showTokens
@@ -1182,6 +1191,24 @@ function TurnStats({
                 <>
                   <span className="text-ink-faint">{t('effort')}</span>
                   <span className="text-ink-soft">{effortLabel(infoEffort)}</span>
+                </>
+              )}
+              {turnMetrics && (
+                <>
+                  <span className="text-ink-faint">{t('turnInfoApiCalls')}</span>
+                  <span className="tabular-nums text-ink-soft">
+                    {(turnMetrics.estimatedCalls ? '≈ ' : '') + fmtInt(turnMetrics.calls)}
+                  </span>
+                  <span className="text-ink-faint">{t('turnInfoLlmTime')}</span>
+                  <span className="tabular-nums text-ink-soft">
+                    {turnMetrics.llmMs != null ? fmtDurationShort(turnMetrics.llmMs) : '—'}
+                  </span>
+                  <span className="text-ink-faint">{t('turnInfoToolCalls')}</span>
+                  <span className="tabular-nums text-ink-soft">{fmtInt(turnMetrics.toolCalls)}</span>
+                  <span className="text-ink-faint">{t('turnInfoToolTime')}</span>
+                  <span className="tabular-nums text-ink-soft">
+                    {turnMetrics.toolMs != null ? fmtDurationShort(turnMetrics.toolMs) : '—'}
+                  </span>
                 </>
               )}
             </div>
@@ -1787,13 +1814,6 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 本身，用带标签的「任务」段承载并排在最前。
   const briefInBubble = !!c?.taskPrompt;
   const briefOnly = !!summary && !c?.receipt && (briefInBubble ? summary === c.taskPrompt : active);
-  // 回执文案是否已被任务书取代（**双端同源判据**，见 @shared/subagentTranscript）：
-  // 卡上已有派发任务书时回执行是纯冗余（「已受理」已由 background 标 + 在途进度行承载），
-  // dsh 那类未改写回执的引擎更会把裸 childId 摆上卡面 —— 故该行**不再呈现**。
-  // **只作用于呈现**：`receipt` 标记与 codec/historySeed 的「回执 ≠ 结果」守卫一律不动。
-  // 展开区照旧可达（任务书气泡仍由 `transcript.length > 0 || !!c?.taskPrompt` 支路承载）。
-  // 判据只看「任务书正文在不在」（`taskPromptMissing` 不参与，否则与手机端投影口径分歧）。
-  const receiptRowHidden = isReceiptRowRedundant(c?.receipt, c?.taskPrompt);
   // 摘要已被上方转录正文覆盖 → 卡尾不再重复渲染（双端同源判据，见 @shared/subagentTranscript）。
   // `!receipt`：派发回执卡不回退本判据 —— 回执文案是引擎/应用侧生成的派发 ack，
   // 不是结论，被抑制会让用户看不到「已派发」。
@@ -2012,7 +2032,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
                 折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
                 渲染为「任务」段（briefOnly），此处不再重复。 */}
-            {summary && !briefOnly && !summaryRedundant && !receiptRowHidden && (
+            {summary && !briefOnly && !summaryRedundant && (
               /* 摘要段：走与「任务」段**同一个** SubagentSection（markdown + 左缘强调条 +
                 超阈值默认收起），不再就地手写第二份 —— 结果正文同样没有尺寸上限（数据层
                 已整体去截断，一条可到 MB 级），就地平铺会全量解析挂载。 */
@@ -2049,13 +2069,12 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             {tail?.length ? (
               <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
             ) : null}
-            {summary && !briefOnly && !summaryRedundant && !receiptRowHidden && (
+            {summary && !briefOnly && !summaryRedundant && (
               /* 摘要段：与「有转录」分支**同一件**（`SubagentSection` 的 `bare` 档 —— 本分支
                  外面已有面板容器，跳过它的 chrome 以免双层 padding/border）。此前这里是就地
                  手写的第二份 markdown 块：结果正文没有尺寸上限（数据层已整体去截断），平铺即
                  全量解析挂载（对抗复核点名的漏网）。`bare` 档同样带「超阈值默认收起」。
-                 本分支 `transcript.length === 0` → `summaryRedundant` 恒 false；`receiptRowHidden`
-                 同样恒 false（本支无 taskPrompt）—— 两处门控在此都是安全冗余。 */
+                 本分支 `transcript.length === 0` → `summaryRedundant` 恒 false，门控为安全冗余。 */
               <SubagentSection
                 bare
                 label={c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}

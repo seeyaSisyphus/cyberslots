@@ -188,6 +188,68 @@ describe('toRemoteMessages 动态工作流卡投影（契约 76）', () => {
   });
 });
 
+/**
+ * turn_end 的 usage 白名单投影（回合回答信息 tip 的跨端数据面）。
+ *
+ * `apiCallsEstimated` 是 omp 工具循环的**估算**标记：手机端据此在调用次数前加 `≈`
+ * （口径见 `@shared/usageSummary` 的 `normalizeTurnUsage` → `estimatedCalls`）。漏投影
+ * 会让手机端把估算值当实测值显示（假精确），故此处逐字段钉死。
+ */
+describe('toRemoteMessages turn_end usage 投影', () => {
+  it('★ usage 白名单逐字段透传（含 apiCallsEstimated 估算标记）', () => {
+    const msg: UnifiedMessage = {
+      kind: 'turn_end',
+      id: 'te-usage',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 1234,
+      apiDurationMs: 900,
+      outputDurationMs: 334,
+      createdAt: 1,
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        cachedInputTokens: 20,
+        contextUsed: 170,
+        apiCalls: 3,
+        apiCallsEstimated: true,
+        approx: false,
+      },
+      engine: 'omp',
+      modelId: 'gpt-x',
+      effort: 'high',
+    } as unknown as UnifiedMessage;
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'turn_end') throw new Error('kind mismatch');
+    expect(out.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedInputTokens: 20,
+      contextUsed: 170,
+      apiCalls: 3,
+      apiCallsEstimated: true,
+      approx: false,
+    });
+    // 回答信息卡快照字段同样下发（手机端据此渲染引擎/模型/思考档）。
+    expect(out.engine).toBe('omp');
+    expect(out.modelId).toBe('gpt-x');
+    expect(out.effort).toBe('high');
+  });
+
+  it('无 usage 的 turn_end 不带该键（旧消息维持旧观感）', () => {
+    const msg: UnifiedMessage = {
+      kind: 'turn_end',
+      id: 'te-no-usage',
+      turnId: 1,
+      stopReason: 'end_turn',
+      createdAt: 1,
+    } as unknown as UnifiedMessage;
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'turn_end') throw new Error('kind mismatch');
+    expect(out.usage).toBeUndefined();
+  });
+});
+
 describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调用携带 task 视图：进度/模型/统计/免审批标，摘要在 detail', () => {
     const msg = toolMsg({
       content: {

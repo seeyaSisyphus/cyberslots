@@ -17,6 +17,7 @@ import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'luc
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { fmtElapsed } from '@shared/format';
 import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
@@ -111,6 +112,9 @@ function MessageList({
   // store 更新（usage/models/草稿等）都会整段重扫长历史。
   const items = useMemo(() => foldFinishedTurns(buildStream(messages), messages), [messages]);
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
+  // 单回合过程指标（API 调用 / LLM 时间 / 工具调用与耗时）：回答信息 tip 用，
+  // 与 summarizeMessages 同源（@shared/usageSummary），只在 messages 引用变化时重算。
+  const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
   const visibleActivity = useMemo(() => hasVisibleActivity(messages), [messages]);
   return (
     <>
@@ -122,6 +126,7 @@ function MessageList({
               sessionId={sessionId}
               conclusionText={it.msg.kind === 'turn_end' ? (turnConclusions.get(it.msg.id) ?? '') : undefined}
               turnCost={it.msg.kind === 'turn_end' ? turnCosts[it.msg.id] : undefined}
+              turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics.get(it.msg.id) : undefined}
             />
           </div>
         ) : it.type === 'tools' ? (

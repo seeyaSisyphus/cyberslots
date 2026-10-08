@@ -11,6 +11,8 @@
  * - calls：引擎无逐调用信号（omp/antigravity/老数据）按
  *   1 + 回合内工具调用数估算并标 estimated；omp 适配器写的工具循环
  *   估算（apiCallsEstimated）与引擎真实逐调用信号按原值计入。
+ * - 单回合出口 summarizeTurnMetrics（回答信息 tip 的双端指标）：与
+ *   summarizeMessages 共用同一份中间态与耗时算术，撞号 turnId 按「代」切分。
  */
 
 import type { UnifiedMessage, UsageInfo } from './types';
@@ -143,43 +145,172 @@ export type UsageSummarizableMessage = {
   };
 };
 
-export function summarizeMessages(
+/** 单回合过程指标（键 = turn_end 消息 id；桌面/移动端回答信息 tip 共用）。
+ *  与 summarizeMessages 同源：同一份按回合中间态、同一套耗时拆分算术。 */
+export interface TurnMetrics {
+  /** API 调用次数（无逐调用信号时按 1 + 回合内工具调用数估算）。 */
+  calls: number;
+  /** true = calls 非真实逐调用信号（按回合/工具调用估算）。 */
+  estimatedCalls: boolean;
+  /** LLM/API 纯模型耗时（ms）。undefined = 该回合数据不足以可靠拆分。 */
+  llmMs?: number;
+  /** 工具调用次数（该回合 tool_call 消息数）。 */
+  toolCalls: number;
+  /** 工具调用耗时（ms）。undefined = 该回合工具卡无实测耗时。 */
+  toolMs?: number;
+}
+
+/** 单个「代」的按回合中间态（tool_call 计数/耗时、回合起点、审批等待）。 */
+interface TurnAggregate {
+  toolCalls: number;
+  toolMsSum: number;
+  toolDurationKnown: number;
+  promptAt?: number;
+  firstOutputAt?: number;
+  standaloneWaitMs: number;
+}
+
+function emptyTurnAggregate(): TurnAggregate {
+  return { toolCalls: 0, toolMsSum: 0, toolDurationKnown: 0, standaloneWaitMs: 0 };
+}
+
+/** 把一条消息并入按回合中间态（代级与 turnId 级共用同一份累计规则）。 */
+function accumulateTurnMessage(agg: TurnAggregate, m: UnifiedMessage | UsageSummarizableMessage): void {
+  if (m.kind === 'tool_call') {
+    agg.toolCalls += 1;
+    if (m.durationMs !== undefined) {
+      agg.toolMsSum += Math.max(0, m.durationMs);
+      agg.toolDurationKnown += 1;
+    }
+  } else if (m.kind === 'user') {
+    if (agg.promptAt === undefined || m.createdAt < agg.promptAt) agg.promptAt = m.createdAt;
+  } else if (m.kind === 'text' || m.kind === 'thinking') {
+    if (agg.firstOutputAt === undefined || m.createdAt < agg.firstOutputAt) agg.firstOutputAt = m.createdAt;
+  } else if (m.kind === 'permission' || m.kind === 'ask_user') {
+    const resAt = 'resolvedAt' in m ? (m.resolvedAt as number | undefined) : undefined;
+    if (!resAt || resAt <= m.createdAt) return;
+    const tcId = 'toolCallId' in m ? (m.toolCallId as string | undefined) : undefined;
+    if (m.kind === 'permission' && tcId) return; // 已含在该工具卡耗时内
+    agg.standaloneWaitMs += resAt - m.createdAt;
+  }
+}
+
+/** 回合耗时拆分（唯一算术，summarizeMessages 与 summarizeTurnMetrics 共用）：
+ *  llmMs 优先 apiDurationMs；apiDurationMs 有值且有工具调用时按
+ *  max(0, 墙钟 − llm) 反推工具耗时；无 apiDurationMs 且（无工具调用或
+ *  全部工具卡都有耗时）时按 墙钟 − 工具卡耗时和 − 无工具绑定审批等待 折算；
+ *  有工具调用但既无 apiDurationMs 也无完整工具卡耗时（老数据）→
+ *  `unreliable` 置真：累计口径照旧只计已实测的部分和，单回合出口两栏留
+ *  undefined（严禁把工具时间误算成 LLM 时间）。 */
+interface TurnDurationSplit {
+  llmMs: number;
+  toolMs: number;
+  unreliable: boolean;
+}
+
+function splitTurnDurations(args: {
+  wallMs: number;
+  apiDurationMs: number;
+  toolMsSum: number;
+  toolCalls: number;
+  toolDurationKnown: number;
+  standaloneWaitMs: number;
+}): TurnDurationSplit {
+  const { wallMs, apiDurationMs, toolMsSum, toolCalls, toolDurationKnown, standaloneWaitMs } = args;
+  const hasToolCalls = toolCalls > 0;
+  const allToolDurationsKnown = hasToolCalls && toolDurationKnown === toolCalls;
+  // `!(> 0)` 而非 `<= 0`：NaN 等非法值同样视为「无可用 apiDuration」。
+  const unreliable = hasToolCalls && !(apiDurationMs > 0) && !allToolDurationsKnown;
+  if (wallMs > 0) {
+    if (apiDurationMs > 0) {
+      // apiDuration 是「墙钟 − 工具/审批区间并集」：反推的工具时间
+      // 不会因并行工具被重复累计，优先于工具卡逐卡求和。
+      return { llmMs: apiDurationMs, toolMs: hasToolCalls ? Math.max(0, wallMs - apiDurationMs) : toolMsSum, unreliable };
+    }
+    if (!hasToolCalls || allToolDurationsKnown) {
+      // 新数据有工具卡耗时可扣（工具卡耗已含工具审批等待）；
+      // 纯文本/纯提问回合没有工具区间，墙钟扣独立提问等待后即 LLM。
+      const subtractWait = hasToolCalls ? 0 : standaloneWaitMs;
+      return { llmMs: Math.max(0, wallMs - toolMsSum - subtractWait), toolMs: toolMsSum, unreliable };
+    }
+    // 有工具调用但既无 apiDuration 也无工具卡耗时（历史行）→ 无法拆分。
+    return { llmMs: 0, toolMs: toolMsSum, unreliable };
+  }
+  // 无墙钟的行仍可计入引擎已给的单侧值（apiDuration / 工具卡耗时）。
+  return { llmMs: apiDurationMs, toolMs: toolMsSum, unreliable };
+}
+
+/** 单回合出口的一条指标：approx 行不产出；无 token 的行 calls 照给、耗时留 undefined。 */
+function turnMetricsOf(
+  end: Extract<UnifiedMessage, { kind: 'turn_end' }> | UsageSummarizableMessage,
+  agg: TurnAggregate,
+): TurnMetrics | undefined {
+  const row = normalizeTurnUsage(end.usage, agg.toolCalls);
+  if (!row) return undefined; // approx 行（字符估算）不产出条目
+  const metrics: TurnMetrics = {
+    calls: row.calls,
+    estimatedCalls: row.estimatedCalls,
+    toolCalls: agg.toolCalls,
+  };
+  const hasTokens = row.input + row.output + row.cached > 0;
+  if (!hasTokens) return metrics; // 仅 apiCalls（或无 usage）→ token/耗时无数据
+  const split = splitTurnDurations({
+    wallMs: end.durationMs ?? 0,
+    apiDurationMs: end.apiDurationMs ?? 0,
+    toolMsSum: agg.toolMsSum,
+    toolCalls: agg.toolCalls,
+    toolDurationKnown: agg.toolDurationKnown,
+    standaloneWaitMs: agg.standaloneWaitMs,
+  });
+  if (!split.unreliable) {
+    metrics.llmMs = Math.max(0, split.llmMs);
+    metrics.toolMs = Math.max(0, split.toolMs);
+  }
+  return metrics;
+}
+
+/**
+ * 全量聚合（内部共用实现，唯一中间态）：一次遍历把每条消息并入「代」级与
+ * turnId 级两份按回合中间态；turnId 撞号（引擎重启/切引擎后从 1 重计）时按
+ * 消息顺序以 turn_end 封闭当前代、代号自增（同 turnConclusion
+ * buildTurnGenerationKeys 的算法），每条消息归属其所在代。
+ * - totals：summarizeMessages 的累计口径（按 turnId 合并，逐字段与重构前一致）
+ * - byTurn：每个非 approx turn_end 一条单回合指标，键 = 该代 turn_end 消息 id
+ */
+function accumulate(
   msgs: readonly (UnifiedMessage | UsageSummarizableMessage)[],
-): SessionUsageSummary {
+): { totals: SessionUsageSummary; byTurn: Map<string, TurnMetrics> } {
   const s: SessionUsageSummary = { ...EMPTY_SESSION_USAGE };
-  // 工具调用消息按 turnId 计数（tool.upsert 语义 = 每 toolCallId 一条消息）。
-  const toolCallsByTurn = new Map<number, number>();
-  /** 工具卡实测耗时（chatStore 在终态 status 到达时定格）。 */
-  const toolMsByTurn = new Map<number, number>();
-  /** 回合内已定格耗时的工具卡数（全部工具卡都有值时才能可靠扣减）。 */
-  const toolDurationKnownByTurn = new Map<number, number>();
-  /** 回合起点：取本回合最早一条用户消息（steer 补充消息不顶掉原始提问）。 */
-  const promptAtByTurn = new Map<number, number>();
-  /** 首个可见模型输出（文本/思考，取最早一条）。 */
-  const firstOutputAtByTurn = new Map<number, number>();
-  /** 无工具绑定的审批/提问等待（不重复扣工具卡已包含的等待）。 */
-  const standaloneWaitByTurn = new Map<number, number>();
+  /** 代级中间态：键 `${turnId}#${generation}`。 */
+  const generationAggregates = new Map<string, TurnAggregate>();
+  /** turnId 级合并中间态（累计口径跨代合并，与重构前逐字段一致）。 */
+  const turnAggregates = new Map<number, TurnAggregate>();
+  /** 各 turnId 当前代号（遇 turn_end 自增）。 */
+  const nextGeneration = new Map<number, number>();
+  const byTurn = new Map<string, TurnMetrics>();
   for (const m of msgs) {
-    if (m.kind === 'tool_call') {
-      s.toolCallsCount += 1;
-      toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
-      if (m.durationMs !== undefined) {
-        toolMsByTurn.set(m.turnId, (toolMsByTurn.get(m.turnId) ?? 0) + Math.max(0, m.durationMs));
-        toolDurationKnownByTurn.set(m.turnId, (toolDurationKnownByTurn.get(m.turnId) ?? 0) + 1);
+    const generation = nextGeneration.get(m.turnId) ?? 0;
+    const generationKey = `${m.turnId}#${generation}`;
+    let generationAgg = generationAggregates.get(generationKey);
+    if (!generationAgg) {
+      generationAgg = emptyTurnAggregate();
+      generationAggregates.set(generationKey, generationAgg);
+    }
+    let turnAgg = turnAggregates.get(m.turnId);
+    if (!turnAgg) {
+      turnAgg = emptyTurnAggregate();
+      turnAggregates.set(m.turnId, turnAgg);
+    }
+    accumulateTurnMessage(generationAgg, m);
+    accumulateTurnMessage(turnAgg, m);
+    if (m.kind === 'tool_call') s.toolCallsCount += 1;
+    if (m.kind === 'turn_end') {
+      // 封闭当前代：Map 键 = 该代 turn_end 消息 id（撞号 turnId 各自独立）。
+      if (m.id !== undefined) {
+        const metrics = turnMetricsOf(m, generationAgg);
+        if (metrics) byTurn.set(m.id, metrics);
       }
-    } else if (m.kind === 'user') {
-      const prev = promptAtByTurn.get(m.turnId);
-      if (prev === undefined || m.createdAt < prev) promptAtByTurn.set(m.turnId, m.createdAt);
-    } else if (m.kind === 'text' || m.kind === 'thinking') {
-      const prev = firstOutputAtByTurn.get(m.turnId);
-      if (prev === undefined || m.createdAt < prev) firstOutputAtByTurn.set(m.turnId, m.createdAt);
-    } else if (m.kind === 'permission' || m.kind === 'ask_user') {
-      const resAt = 'resolvedAt' in m ? (m.resolvedAt as number | undefined) : undefined;
-      if (!resAt || resAt <= m.createdAt) continue;
-      const tcId = 'toolCallId' in m ? (m.toolCallId as string | undefined) : undefined;
-      if (m.kind === 'permission' && tcId) continue; // 已含在该工具卡耗时内
-      const wait = resAt - m.createdAt;
-      standaloneWaitByTurn.set(m.turnId, (standaloneWaitByTurn.get(m.turnId) ?? 0) + wait);
+      nextGeneration.set(m.turnId, generation + 1);
     }
   }
 
@@ -247,28 +378,23 @@ export function summarizeMessages(
   }
   if (firstTokenTurns > 0) s.firstTokenAvgMs = firstTokenSum / firstTokenTurns;
   if (rateMs > 0 && s.output > 0) s.tokensPerSec = s.output / (rateMs / 1000);
-  return s;
+  return { totals: s, byTurn };
 }
 
-/**
- * fork / 换引擎产生的会话会把父会话的历史消息**原样复制**进自己的消息文件
- * （`SessionManager.fork` 的 `saveMessages(id, history)`、`forkToEngineInner` 的
- * `saveMessages(id, [...history, divider])`）。那些 `turn_end` 行连 `id` 一起复制，
- * 于是同一批 API 调用在两条会话里各存一份 —— **全局统计按 sessionId 去重，识别
- * 不出这个重复**（实测 2026-09-23：86 条行里 42 条是重复行，全局总量虚高 43%）。
- *
- * 用户裁决（2026-09-24）：「fork 会话，原会话的 token 消耗不计入新对话，不然会重复」。
- * 故全局统计必须把继承行剔除，只在**原始会话**里计一次。
- *
- * 判据 = 该 `turn_end` 的落盘时刻早于**本会话的创建时刻**：本会话自己产生的回合
- * 必然晚于创建；复制来的历史必然早于（原会话产生它们时本会话还不存在）。
- * 实测 300+ 会话零重叠：继承行的 createdAt 均 ≤ 创建时刻 − 1ms，自有行均 ≥ 创建
- * 时刻 + 数秒。
- *
- * 边界（如实声明）：① `sessionCreatedAt` 缺省（老数据 / 会话已删）→ 不剔除，
- * 退回旧口径；② 父会话自身若是 fork 产物，它的继承行同样被本判据剔除，故跨代
- * fork 只计一次（判据是「本会话创建」而非「父会话创建」，天然递归成立）。
- */
+/** 单个会话的累计用量（口径与返回值见 SessionUsageSummary / EMPTY_SESSION_USAGE）。 */
+export function summarizeMessages(
+  msgs: readonly (UnifiedMessage | UsageSummarizableMessage)[],
+): SessionUsageSummary {
+  return accumulate(msgs).totals;
+}
+
+/** 按 turn_end 消息 id 聚合的单回合指标（双端回答信息 tip 共用）。
+ *  与 summarizeMessages 同源（同一份中间态与耗时拆分算术）；approx 行不产出条目。 */
+export function summarizeTurnMetrics(
+  msgs: readonly (UnifiedMessage | UsageSummarizableMessage)[],
+): Map<string, TurnMetrics> {
+  return accumulate(msgs).byTurn;
+}
 export function isInheritedTurnEnd(
   // 结构最小面：桌面传 `UnifiedMessage`、手机端传 `RemoteMessage`（两端的消息
   // 联合体在 `selections` 等字段上不同构），二者都满足 `kind` + `createdAt`。

@@ -163,47 +163,6 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(bubble!.querySelector('.file-chip')).toBeNull();
   });
 
-  it('★ 放大模态：回执 + 任务书在场 → 回执行不呈现（此前该接线无锚点，摘掉门控全绿 → 红）', async () => {
-    // 覆盖缺口（2026-10-07 对抗审核点名）：卡面两处有锚点，但**放大视图**那两处接线
-    // 摘掉门控后相关套件全绿 —— 等于没被门禁钉住。此条与手机端同款锚点补上。
-    await act(async () => {
-      root.render(
-        <SubagentTranscriptModal
-          open
-          title="子代理"
-          entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 }]}
-          closed
-          receipt
-          taskPrompt="调研 opencode 目录残缺的根因"
-          summary="started subagent ac368442-b1f1-4505-8341-acea1e3595fe"
-          sessionId="test-session"
-          onClose={() => {}}
-        />,
-      );
-    });
-    const text = host.textContent ?? '';
-    expect(text).not.toContain('started subagent'); // 回执文案不在模态里
-    expect(text).toContain('调研 opencode 目录残缺的根因'); // 任务书气泡照旧
-  });
-
-  it('★ 放大模态：回执但无任务书 → 回执行照旧呈现（保留档不得被误伤）', async () => {
-    await act(async () => {
-      root.render(
-        <SubagentTranscriptModal
-          open
-          title="子代理"
-          entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 }]}
-          closed
-          receipt
-          summary="已在后台运行，完成后自动汇报…"
-          sessionId="test-session"
-          onClose={() => {}}
-        />,
-      );
-    });
-    expect(host.textContent).toContain('已在后台运行');
-  });
-
   it('放大模态：结果摘要段的行内路径走 FileChip（sessionId 已透传；任务书气泡不产 file-chip）', async () => {
     await act(async () => {
       root.render(
@@ -234,44 +193,6 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(el.querySelector('strong')?.textContent).toBe('旧卡结论');
     const box = [...el.querySelectorAll('div')].find((d) => d.textContent === '旧卡结论');
     expect(box?.className).toContain('border-l-2');
-  });
-
-  it('★ 回执 + 任务书在场 → 回执行不再呈现（跨引擎按数据分流；旧实现照渲染 → 红）', async () => {
-    const msg = taskMsg('started subagent ac368442-b1f1-4505-8341-acea1e3595fe');
-    const c = (msg as unknown as { content: Record<string, unknown> }).content;
-    c.receipt = true;
-    c.taskPrompt = '调研 opencode 目录残缺的根因';
-    const el = await render(msg);
-    await expand(el);
-    const text = el.textContent ?? '';
-    // 回执文案（裸 childId）与「派发回执」标签都不再出现。
-    expect(text).not.toContain('started subagent');
-    expect(text).not.toContain('派发回执');
-    // 任务书照旧可见（它是这张卡的输入，不因回执行隐藏而受影响）。
-    expect(text).toContain('调研 opencode 目录残缺的根因');
-  });
-
-  it('★ 回执但无任务书 → 回执行照旧呈现（claude 后台 Bash / antigravity：回执是唯一交代去向处）', async () => {
-    const msg = taskMsg('已在后台运行，完成后自动汇报…');
-    (msg as unknown as { content: Record<string, unknown> }).content.receipt = true;
-    const el = await render(msg);
-    await expand(el);
-    expect(el.textContent).toContain('派发回执');
-    expect(el.textContent).toContain('已在后台运行');
-  });
-
-  it('★ 回执 + 任务书 + 陈旧 taskPromptMissing → 仍隐藏回执行（双端同构：判据不读 missing）', async () => {
-    // 该组合是自相矛盾的陈旧旗标（codex 收卡形态）。旧实现让 missing 压过正文 ⇒ 桌面保留、
-    // 手机隐藏（投影层抹 missing）—— 同一张卡两端相反。现判据只认正文，两端必然同判。
-    const msg = taskMsg('started subagent ac368442-b1f1-4505-8341-acea1e3595fe');
-    const c = (msg as unknown as { content: Record<string, unknown> }).content;
-    c.receipt = true;
-    c.taskPrompt = '调研 opencode 目录残缺的根因';
-    c.taskPromptMissing = true;
-    const el = await render(msg);
-    await expand(el);
-    expect(el.textContent).not.toContain('started subagent');
-    expect(el.textContent).toContain('调研 opencode 目录残缺的根因');
   });
 
   it('有转录时三维性能指标仍在（旧实现只挂在无转录分支 → 用量整块消失）', async () => {

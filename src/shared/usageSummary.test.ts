@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage, UsageInfo } from './types';
-import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages, type UsageSummarizableMessage } from './usageSummary';
+import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages, summarizeTurnMetrics, type UsageSummarizableMessage } from './usageSummary';
 
 describe('normalizeTurnUsage', () => {
   it('无 usage → calls 按 1 兜底并标 estimated', () => {
@@ -259,6 +259,135 @@ describe('summarizeMessages 耗时/性能口径', () => {
     const s = summarizeMessages([user(1, 0), at(1, 1), ask, at(1, 23), end(1, { inputTokens: 10, outputTokens: 10 }, 50_000)]);
     expect(s.llmMs).toBe(30_000);
     expect(s.firstTokenAvgMs).toBe(1_000);
+  });
+});
+
+describe('summarizeTurnMetrics（单回合指标，双端回答信息 tip 共用）', () => {
+  const tool = (turnId: number, id: string, durationMs?: number): UnifiedMessage =>
+    ({
+      kind: 'tool_call',
+      id,
+      turnId,
+      toolCallId: id,
+      title: 't',
+      toolKind: 'other',
+      status: 'completed',
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      createdAt: 1_700_000_000_000 + turnId * 60_000 + id.length,
+    }) as UnifiedMessage;
+  const end = (
+    turnId: number,
+    id: string,
+    usage: UsageInfo | undefined,
+    opts: { durationMs?: number; apiDurationMs?: number } = {},
+  ): UnifiedMessage =>
+    ({
+      kind: 'turn_end',
+      id,
+      turnId,
+      stopReason: 'end_turn',
+      usage,
+      ...opts,
+      createdAt: 1_700_000_000_000 + turnId * 60_000 + 60_000,
+    }) as UnifiedMessage;
+
+  it('每个非 approx 的 turn_end 都产出条目（仅 apiCalls 无 token 时 calls 照给、耗时留 undefined）', () => {
+    const m = summarizeTurnMetrics([
+      tool(1, 'tc1'),
+      end(1, 'te1', { contextUsed: 80_000, apiCalls: 3, apiCallsEstimated: true }),
+      end(2, 'te2', { approx: true, outputTokens: 99 }),
+    ]);
+    expect(m.size).toBe(1);
+    expect(m.get('te1')).toEqual({ calls: 3, estimatedCalls: true, toolCalls: 1 });
+  });
+
+  it('apiDuration + 工具卡耗时 → llmMs 取 apiDuration、toolMs 按墙钟反推', () => {
+    const m = summarizeTurnMetrics([
+      tool(1, 'tc1', 30_000),
+      tool(1, 'tc2', 30_000),
+      end(1, 'te1', { inputTokens: 10, outputTokens: 100, apiCalls: 4 }, { durationMs: 60_000, apiDurationMs: 40_000 }),
+    ]);
+    expect(m.get('te1')).toEqual({ calls: 4, estimatedCalls: false, llmMs: 40_000, toolCalls: 2, toolMs: 20_000 });
+  });
+
+  it('无 apiDuration 且全部工具卡有耗时 → llmMs = 墙钟 − 工具卡耗时和，toolMs = 工具卡和', () => {
+    const m = summarizeTurnMetrics([
+      tool(1, 'tc1', 10_000),
+      tool(1, 'tc2', 5_000),
+      end(1, 'te1', { inputTokens: 10, outputTokens: 90 }, { durationMs: 60_000 }),
+    ]);
+    expect(m.get('te1')).toEqual({ calls: 3, estimatedCalls: true, llmMs: 45_000, toolCalls: 2, toolMs: 15_000 });
+  });
+
+  it('老数据有工具调用但无 apiDuration/工具耗时 → llmMs/toolMs 均 undefined（不把工具时间算进 LLM）', () => {
+    const m = summarizeTurnMetrics([
+      tool(1, 'tc1'),
+      end(1, 'te1', { inputTokens: 10, outputTokens: 20 }, { durationMs: 80_000 }),
+    ]);
+    expect(m.get('te1')).toEqual({ calls: 2, estimatedCalls: true, toolCalls: 1 });
+  });
+
+  it('部分工具卡有耗时同样不可拆分 → 两栏均 undefined', () => {
+    const m = summarizeTurnMetrics([
+      tool(1, 'tc1', 10_000),
+      tool(1, 'tc2'),
+      end(1, 'te1', { inputTokens: 10, outputTokens: 20 }, { durationMs: 80_000 }),
+    ]);
+    expect(m.get('te1')).toEqual({ calls: 3, estimatedCalls: true, toolCalls: 2 });
+  });
+
+  it('纯文本回合：墙钟即 LLM', () => {
+    const m = summarizeTurnMetrics([end(1, 'te1', { inputTokens: 10, outputTokens: 100 }, { durationMs: 50_000 })]);
+    expect(m.get('te1')).toEqual({ calls: 1, estimatedCalls: true, llmMs: 50_000, toolCalls: 0, toolMs: 0 });
+  });
+
+  it('turnId 撞号按「代」切分：同号两代各归其 turn_end id，工具/耗时互不串代', () => {
+    const m = summarizeTurnMetrics([
+      tool(1, 'a1', 10_000),
+      end(1, 'te-gen0', { inputTokens: 10, outputTokens: 10 }, { durationMs: 50_000 }),
+      // 引擎重启/切引擎：turnId 从 1 重计
+      tool(1, 'b1', 20_000),
+      tool(1, 'b2', 20_000),
+      end(1, 'te-gen1', { inputTokens: 20, outputTokens: 20, apiCalls: 5 }, { durationMs: 60_000, apiDurationMs: 10_000 }),
+    ]);
+    expect(m.size).toBe(2);
+    expect(m.get('te-gen0')).toEqual({ calls: 2, estimatedCalls: true, llmMs: 40_000, toolCalls: 1, toolMs: 10_000 });
+    expect(m.get('te-gen1')).toEqual({ calls: 5, estimatedCalls: false, llmMs: 10_000, toolCalls: 2, toolMs: 50_000 });
+  });
+
+  it('无工具绑定的审批等待从纯文本回合 LLM 中扣除（与 summarizeMessages 同口径）', () => {
+    const ask = {
+      kind: 'ask_user',
+      id: 'q1',
+      turnId: 1,
+      requestId: 'r1',
+      question: '?',
+      options: [],
+      createdAt: 1_700_000_000_000 + 2_000,
+      resolvedAt: 1_700_000_000_000 + 22_000,
+    } as UnifiedMessage;
+    const m = summarizeTurnMetrics([
+      { kind: 'user', id: 'u1', turnId: 1, text: 'q', createdAt: 1_700_000_000_000 } as UnifiedMessage,
+      ask,
+      end(1, 'te1', { inputTokens: 10, outputTokens: 10 }, { durationMs: 50_000 }),
+    ]);
+    expect(m.get('te1')?.llmMs).toBe(30_000);
+  });
+
+  it('与 summarizeMessages 同源：多回合场景逐项对齐（工具/审批/纯文本混合）', () => {
+    const msgs: UnifiedMessage[] = [
+      tool(1, 'tc1', 10_000),
+      end(1, 'te1', { inputTokens: 10, outputTokens: 90 }, { durationMs: 60_000 }),
+      end(2, 'te2', { inputTokens: 10, outputTokens: 100, apiCalls: 4 }, { durationMs: 60_000, apiDurationMs: 40_000 }),
+    ];
+    const s = summarizeMessages(msgs);
+    const byTurn = summarizeTurnMetrics(msgs);
+    const t1 = byTurn.get('te1')!;
+    const t2 = byTurn.get('te2')!;
+    expect(t1.llmMs! + t2.llmMs!).toBe(s.llmMs);
+    expect(t1.toolMs! + t2.toolMs!).toBe(s.toolMs);
+    expect(t1.calls + t2.calls).toBe(s.calls);
+    expect(t1.toolCalls + t2.toolCalls).toBe(s.toolCallsCount);
   });
 });
 

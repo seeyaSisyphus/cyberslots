@@ -490,6 +490,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
                 cachedInputTokens: raw.usage.cachedInputTokens,
                 contextUsed: raw.usage.contextUsed,
                 apiCalls: raw.usage.apiCalls,
+                apiCallsEstimated: raw.usage.apiCallsEstimated,
                 approx: raw.usage.approx,
               }
             : undefined,

@@ -10,6 +10,9 @@
  *  ③ 换行时第一行末尾无多余点号 ·，第二行开头无多余点号 ·；
  *  ④ 无 token 统计时仅展示第一行用时与状态，不生成空第二行；
  *  ⑤ 无内容时返回 null。
+ *  ⑥ 回答信息 tip 新增指标行（API 调用 / LLM 执行时间 / 工具调用 / 工具耗时 / 预估费用）：
+ *     仅当 metrics / turnCost 传入时渲染；估算调用次数带 `≈`；缺省耗时显示 `—`。
+ *     无 metrics / turnCost 时这 5 行必须完全不渲染（回归保护）。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -17,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { TurnStats } from './TurnParts';
 import type { RemoteMessage } from '../rpc/protocol';
+import { useI18nStore } from '../i18n';
 
 type TurnEndMsg = Extract<RemoteMessage, { kind: 'turn_end' }>;
 
@@ -25,6 +29,8 @@ describe('TurnStats · 移动端回合统计行与自适应换行', () => {
   let root: Root;
 
   beforeEach(() => {
+    // 新增指标行的标签走 i18n；钉死 zh 以免测试机 navigator.language 漂移。
+    useI18nStore.setState({ locale: 'zh' });
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
@@ -55,6 +61,39 @@ describe('TurnStats · 移动端回合统计行与自适应换行', () => {
     });
 
     expect(host.firstElementChild).toBeNull();
+  });
+
+  it('无 token / 无用时但有单回合指标时照常渲染（ⓘ tip 可达）', () => {
+    // 可达性回归：早退条件若只判 metaParts/tokenParts，无 token 的回合整行不渲染，
+    // 新指标与费用一条都看不到。
+    const msg: TurnEndMsg = {
+      kind: 'turn_end',
+      id: 'te-metrics-only',
+      turnId: 1,
+      stopReason: 'completed',
+      createdAt: Date.now(),
+    };
+
+    act(() => {
+      root.render(
+        <TurnStats
+          msg={msg}
+          turnTexts={[]}
+          metrics={{ calls: 3, estimatedCalls: true, toolCalls: 0 }}
+          onToast={() => undefined}
+        />
+      );
+    });
+
+    const btn = host.querySelector('button[aria-label="回答信息"]');
+    expect(btn, 'ⓘ 按钮未渲染').toBeTruthy();
+    act(() => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const text = host.textContent ?? '';
+    expect(text).toContain('API 调用次数');
+    expect(text).toContain('≈ 3');
+    expect(text).toContain('工具调用次数');
   });
 
   it('正常有 token 与用时，默认单行展示', () => {
@@ -195,5 +234,113 @@ describe('TurnStats · 移动端回合统计行与自适应换行', () => {
     // 只有一个子区域，不换行
     const outerFlex = host.querySelector('.-my-1 > .flex');
     expect(outerFlex?.classList.contains('flex-col')).toBe(false);
+  });
+
+  // ── 回答信息 tip 新增指标行（契约 203：用例必须「能红」——本组用例已在实现侧
+  //    做坏过一次自检：把 `fmtInt(metrics.toolCalls)` 临时换成常量 '0' 后，
+  //    第一/第二条用例的 `工具调用次数 → 3` 断言当场变红；改回实现后恢复绿。） ──
+  const clickInfo = (): void => {
+    const btn = host.querySelector('button[aria-label="回答信息"]') as HTMLButtonElement | null;
+    expect(btn).toBeTruthy();
+    act(() => {
+      btn!.click();
+    });
+  };
+
+  /** 信息卡是 grid-cols-[auto_1fr]，子节点按「标签 / 值」成对排列 —— 逐对取出，
+   *  这样断言钉的是**该行的值**，不会被时间戳等其它文本里的数字假绿。 */
+  const infoRows = (): Record<string, string> => {
+    const grid = host.querySelector('.grid') as HTMLElement | null;
+    expect(grid).toBeTruthy();
+    const kids = Array.from(grid!.children) as HTMLElement[];
+    const rows: Record<string, string> = {};
+    for (let i = 0; i + 1 < kids.length; i += 2) {
+      rows[kids[i].textContent ?? ''] = kids[i + 1].textContent ?? '';
+    }
+    return rows;
+  };
+
+  const statsMsg = (id: string): TurnEndMsg => ({
+    kind: 'turn_end',
+    id,
+    turnId: 1,
+    stopReason: 'completed',
+    createdAt: Date.now(),
+    durationMs: 60000,
+  });
+
+  it('点按 ⓘ 后信息卡渲染 5 行新指标（API 调用/LLM 时间/工具调用/工具耗时/预估费用）', () => {
+    act(() => {
+      root.render(
+        <TurnStats
+          msg={statsMsg('te-x')}
+          turnTexts={[]}
+          onToast={() => undefined}
+          metrics={{ calls: 5, estimatedCalls: false, llmMs: 42_000, toolCalls: 3, toolMs: 12_000 }}
+          turnCost={{ messageId: 'te-x', cost: 0.42, currency: 'usd' }}
+        />
+      );
+    });
+
+    clickInfo();
+    const text = host.textContent ?? '';
+    expect(text).toContain('API 调用次数');
+    expect(text).toContain('LLM 执行时间');
+    expect(text).toContain('工具调用次数');
+    expect(text).toContain('工具调用耗时');
+    expect(text).toContain('预估费用');
+    // 逐行钉值（不是「页面上某处出现过」）
+    const rows = infoRows();
+    expect(rows['API 调用次数']).toBe('5');
+    expect(rows['LLM 执行时间']).toBe('42s');
+    expect(rows['工具调用次数']).toBe('3');
+    expect(rows['工具调用耗时']).toBe('12s');
+    expect(rows['预估费用']).toBe('$0.42');
+  });
+
+  it('estimatedCalls 时调用次数带 ≈；llmMs/toolMs 缺省时对应值为 —', () => {
+    act(() => {
+      root.render(
+        <TurnStats
+          msg={statsMsg('te-y')}
+          turnTexts={[]}
+          onToast={() => undefined}
+          metrics={{ calls: 7, estimatedCalls: true, toolCalls: 2 }}
+        />
+      );
+    });
+
+    clickInfo();
+    const text = host.textContent ?? '';
+    const rows = infoRows();
+    expect(rows['API 调用次数']).toBe('≈ 7');
+    expect(rows['LLM 执行时间']).toBe('—');
+    expect(rows['工具调用次数']).toBe('2');
+    expect(rows['工具调用耗时']).toBe('—');
+    // 未传 turnCost → 费用行不渲染
+    expect(text).not.toContain('预估费用');
+    expect(rows['预估费用']).toBeUndefined();
+  });
+
+  it('不传 metrics / turnCost 时新指标 5 行完全不渲染（回归保护）', () => {
+    act(() => {
+      root.render(
+        <TurnStats
+          msg={statsMsg('te-z')}
+          turnTexts={[]}
+          onToast={() => undefined}
+        />
+      );
+    });
+
+    clickInfo();
+    const text = host.textContent ?? '';
+    // 信息卡本身确实打开了（既有行在位），排除「没展开所以断言空过」的假绿
+    expect(text).toContain('完成时间');
+    expect(text).not.toContain('API 调用次数');
+    expect(text).not.toContain('LLM 执行时间');
+    expect(text).not.toContain('工具调用次数');
+    expect(text).not.toContain('工具调用耗时');
+    expect(text).not.toContain('预估费用');
   });
 });

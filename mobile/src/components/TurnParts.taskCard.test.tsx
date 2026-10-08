@@ -97,10 +97,6 @@ const REDUNDANT: ToolCallMsg = {
 let host: HTMLDivElement;
 let root: Root;
 
-/** 「派发回执」段标签的两种语言取值（本文件默认英文文案；正负例都断言全两种，
- *  避免改回中文环境后负例变假绿）。 */
-const RECEIPT_LABELS = ['Dispatch receipt', '派发回执'];
-
 async function render(msg: ToolCallMsg): Promise<HTMLElement> {
   await act(async () => {
     root.render(<ToolStandalone msg={msg} />);
@@ -526,68 +522,6 @@ describe('派发提问与顶层详情回归', () => {
     });
     await toggleCard(el);
     expect(el.textContent).toContain('DUP_BODY_MARKER');
-  });
-
-  it('★ 回执 + 任务书在场 → 不留下空的旧面板条（入口条件必须与块内实际渲染一致）', async () => {
-    // 本次改动的连带缺陷（2026-10-07 自检逮到）：回执行被隐藏后，旧面板的入口条件里
-    // `!!summary` 仍为真 → 照常渲染一个 `border-t` + 底色的**空条**（用户看到一条无缘无故
-    // 的横线与留白）。旧实现 `boxes=2 empty=1`，修复后 `boxes=1 empty=0`。
-    const el = await render({
-      ...BASE,
-      id: 'm-receipt-empty',
-      status: 'completed',
-      detail: 'started subagent ac368442-b1f1-4505-8341-acea1e3595fe',
-      task: { receipt: true, background: true, taskPrompt: '任务书正文' },
-    });
-    await toggleCard(el);
-    const boxes = [...el.querySelectorAll('div')].filter((d) => /border-t/.test(d.className));
-    expect(boxes.filter((d) => !(d.textContent ?? '').trim())).toHaveLength(0);
-    // 任务书仍可达（这是隐藏回执行后卡上唯一的内容）。
-    expect(el.textContent).toContain('任务书正文');
-  });
-
-  it('★ 回执 + 任务书在场 → 回执行不再呈现（与桌面同源判据；旧实现照渲染 → 红）', async () => {
-    const el = await render({
-      ...DONE,
-      id: 'm-receipt-prompt',
-      detail: 'started subagent ac368442-b1f1-4505-8341-acea1e3595fe',
-      task: { ...DONE.task, receipt: true, taskPrompt: '调研 opencode 目录残缺的根因' },
-    });
-    await toggleCard(el);
-    const text = el.textContent ?? '';
-    // 回执文案（裸 childId）不再出现；段标签两种语言都不许在（本文件默认英文文案，
-    // 中文键一并断言缺失 —— 否则改回中文环境后这条负例会变假绿）。
-    expect(text).not.toContain('started subagent');
-    for (const label of RECEIPT_LABELS) expect(text).not.toContain(label);
-    // 任务书照旧可见（这张卡的输入，不因回执行隐藏而受影响）。
-    expect(text).toContain('调研 opencode 目录残缺的根因');
-  });
-
-  it('★ 回执但无任务书 → 回执行照旧呈现（claude 后台 Bash / antigravity：回执是唯一交代去向处）', async () => {
-    const el = await render({
-      ...DONE,
-      id: 'm-receipt-only',
-      detail: '已在后台运行，完成后自动汇报…',
-      task: { ...DONE.task, receipt: true },
-    });
-    await toggleCard(el);
-    expect(el.textContent).toContain(RECEIPT_LABELS[0]); // 本文件默认英文文案
-    expect(el.textContent).toContain('已在后台运行');
-  });
-
-  it('★ 回执 + 任务书 + 陈旧 taskPromptMissing → 仍隐藏回执行（双端同构：判据不读 missing）', async () => {
-    // 与桌面端逐字同款锚点：投影层在有正文时抹掉 missing，若判据读它，同一张卡两端会相反。
-    const el = await render({
-      ...DONE,
-      id: 'm-receipt-missing',
-      detail: 'started subagent ac368442-b1f1-4505-8341-acea1e3595fe',
-      task: { ...DONE.task, receipt: true, taskPrompt: '调研 opencode 目录残缺的根因', taskPromptMissing: true },
-    });
-    await toggleCard(el);
-    const text = el.textContent ?? '';
-    expect(text).not.toContain('started subagent');
-    for (const label of RECEIPT_LABELS) expect(text).not.toContain(label);
-    expect(text).toContain('调研 opencode 目录残缺的根因');
   });
 
   it('旧记录放大仍有输出，但不伪造提问', async () => {

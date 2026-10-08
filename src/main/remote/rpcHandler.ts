@@ -16,6 +16,7 @@ import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
+  TurnUsageCostRequest,
   WorkflowAgentTranscript,
 } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
@@ -49,6 +50,7 @@ import {
   type RemoteTerminalOpenResult,
   type RemoteTerminalEntry,
   type RemoteMessage,
+  type RemoteTurnUsageCost,
   type RemoteProjectEntry,
   type RemoteQueuedItem,
   type RemoteSessionWorkspaceUpdateResult,
@@ -1198,6 +1200,8 @@ export class RpcHandler {
         return queryOmpQuota(params.force === true);
       case 'session.usageCost':
         return this.sessionUsageCost(params);
+      case 'session.turnUsageCosts':
+        return this.sessionTurnUsageCosts(params);
       case 'session.workspaceUpdate':
         return this.sessionWorkspaceUpdate(params);
       case 'trust.confirm':
@@ -2226,6 +2230,39 @@ export class RpcHandler {
   private sessionUsageCost(params: Record<string, unknown>): SessionUsageCost {
     const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
     return this.deps.sessions.sessionUsageCost(meta.id);
+  }
+
+  /** session.turnUsageCosts — 手机端回合信息 tip 的单回合预估费用。
+   *  **只收 messageId**：用量快照由主进程按权威消息库现读（客户端不可信、
+   *  也避免把 byModel 等计费细节投影上线）；费率表恒留在主进程。 */
+  private sessionTurnUsageCosts(params: Record<string, unknown>): RemoteTurnUsageCost[] {
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
+    const raw = params.messageIds;
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    if (raw.length > 500) throw new RemoteError(-32602, 'invalid_params: messageIds');
+    const ids = new Set<string>();
+    for (const id of raw) {
+      if (typeof id !== 'string' || !id) throw new RemoteError(-32602, 'invalid_params: messageIds');
+      ids.add(id);
+    }
+    const all = this.deps.sessions.getMessages(meta.id);
+    const requests: TurnUsageCostRequest[] = [];
+    for (const m of all) {
+      if (m.kind !== 'turn_end' || !ids.has(m.id)) continue;
+      requests.push({
+        messageId: m.id,
+        createdAt: m.createdAt,
+        usage: m.usage,
+        modelId: m.modelId,
+        resolvedModel: m.resolvedModel,
+      });
+    }
+    if (requests.length === 0) return [];
+    return this.deps.sessions.turnUsageCosts(meta.id, requests).map((c) => ({
+      messageId: c.messageId,
+      cost: c.cost,
+      currency: c.currency,
+    }));
   }
 
   private cronList(): RemoteCronTask[] {
