@@ -8,13 +8,22 @@
  * 列表停在旧数据，用户以为「桌面没反应」，只能手动点刷新。
  *
  * 语义：仅在**回到前台**时回调（`visibilitychange` 只在 `document.visibilityState === 'visible'`
- * 时触发；`pageshow` / `online` 直接触发）。解绑彻底，不泄漏监听。
+ * 时触发；`pageshow` 直接触发；`online` 直接触发但**经尾部去抖**，见 `ONLINE_DEBOUNCE_MS`）。
+ * 解绑彻底，不泄漏监听（含在途的去抖计时器）。
  *
  * 注意与「用途不同的 visibilitychange」区分：MdHtmlPreview 的暂停渲染循环、useAutoUpdate
  * 的更新检查各有自己的语义，**不要**并入本 hook。
  */
 
 import { useEffect, useRef } from 'react';
+
+/**
+ * `online` 通道尾部去抖窗口：网络抖动（Wi-Fi 漫游 / 代理重建 / 弱网反复掉线）会在数秒内
+ * 连发多次 `online`，而订阅者回调都是**整轮 refreshAll**（6+ 个请求）—— 不合并就把刚回填的
+ * 限流令牌立刻抽干，反过来拖长恢复时间（2026-10-07 真机：单分钟 222 个 RPC、单窗 145 次被限流）。
+ * 顺带纠正语义：`online` 只代表网卡报「有网」，此刻立刻打整轮请求多半打了也白打，等网络坐稳再对账更准。
+ */
+const ONLINE_DEBOUNCE_MS = 1500;
 
 /**
  * 订阅回前台三通道。返回解绑函数。
@@ -24,13 +33,24 @@ export function subscribeForeground(cb: () => void): () => void {
   const onVisible = (): void => {
     if (document.visibilityState === 'visible') cb();
   };
+  // `visibilitychange` 与 `pageshow` **不去抖** —— 它们是用户可见的恢复点，延迟对账会
+  // 让人以为「桌面没反应」；只有 `online` 会成串自激，故只对它去抖。
+  let onlineTimer: ReturnType<typeof setTimeout> | undefined;
+  const onOnline = (): void => {
+    if (onlineTimer) clearTimeout(onlineTimer);
+    onlineTimer = setTimeout(() => {
+      onlineTimer = undefined;
+      cb();
+    }, ONLINE_DEBOUNCE_MS);
+  };
   document.addEventListener('visibilitychange', onVisible);
   window.addEventListener('pageshow', cb);
-  window.addEventListener('online', cb);
+  window.addEventListener('online', onOnline);
   return () => {
+    if (onlineTimer) clearTimeout(onlineTimer);
     document.removeEventListener('visibilitychange', onVisible);
     window.removeEventListener('pageshow', cb);
-    window.removeEventListener('online', cb);
+    window.removeEventListener('online', onOnline);
   };
 }
 

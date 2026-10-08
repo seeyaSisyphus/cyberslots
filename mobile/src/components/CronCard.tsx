@@ -37,7 +37,7 @@ export function CronCard({ task }: { task: RemoteCronTask }): JSX.Element {
       .call('cron.trigger', { id: task.id })
       .then(() => {
         showToast(t('success'));
-        void refreshAll();
+        void refreshAll('cron-card');
       })
       .catch(() => showToast(t('failed')))
       .finally(() => setBusy(false));

@@ -74,11 +74,79 @@ describe('useForeground — 三通道契约', () => {
   });
 
   it('online（飞行模式恢复）触发回调 —— 迁移前 HomePage/SessionPage 缺这一通道', async () => {
-    await mount();
-    await act(async () => {
-      window.dispatchEvent(new Event('online'));
-    });
-    expect(calls).toEqual(['visible']);
+    vi.useFakeTimers();
+    try {
+      await mount();
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+      });
+      // 尾部去抖：网卡刚报「有网」时不立刻打整轮对账，等网络坐稳。
+      expect(calls).toEqual([]);
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(calls).toEqual(['visible']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('online 成串抖动只折成一次对账（去抖回归锚点）', async () => {
+    // 真机背景（2026-10-07）：Wi-Fi 漫游 / 代理重建会在数秒内连发多次 online，
+    // 每次订阅者都打整轮 refreshAll（6+ 个请求）—— 不合并就把刚回填的限流令牌
+    // 立刻抽干，反过来拖长恢复时间。这条钉住「N 次抖动 = 1 次回调」。
+    vi.useFakeTimers();
+    try {
+      await mount();
+      for (let i = 0; i < 5; i++) {
+        await act(async () => {
+          window.dispatchEvent(new Event('online'));
+          vi.advanceTimersByTime(300);
+        });
+      }
+      expect(calls).toEqual([]); // 五次抖动全落在同一个去抖窗内
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(calls).toEqual(['visible']); // 只折成一次
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('卸载时清掉在途的去抖计时器（既回调不了也不泄漏）', async () => {
+    vi.useFakeTimers();
+    try {
+      await mount();
+      await act(async () => {
+        window.dispatchEvent(new Event('online'));
+      });
+      act(() => root.unmount());
+      await act(async () => {
+        vi.advanceTimersByTime(5000);
+      });
+      expect(calls).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('visibilitychange / pageshow 不去抖（用户可见的恢复点必须即时）', async () => {
+    vi.useFakeTimers();
+    try {
+      await mount();
+      await act(async () => {
+        window.dispatchEvent(new Event('pageshow'));
+      });
+      setVisibility('visible');
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      // 尚未推进任何虚拟时间，两条通道都应已回调。
+      expect(calls).toEqual(['visible', 'visible']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('enabled=false 时不订阅任何通道', async () => {

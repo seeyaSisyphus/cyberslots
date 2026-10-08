@@ -19,7 +19,9 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { client, useRemoteStore } from './remoteStore';
+import { __resetRefreshReasonsForTest, client, emitRefreshReasons, useRemoteStore } from './remoteStore';
+import { mlog } from '../log/logger';
+import { RpcError } from '../rpc/client';
 import type { PublicSettings } from '../rpc/protocol';
 
 /** 一个形状合法的 settings（以 engineOrder 数组为形状锚）。 */
@@ -125,5 +127,131 @@ describe('RPC 回包形状异常不得污染 store', () => {
       await act();
       expect(Array.isArray(useRemoteStore.getState().crons), 'crons 必须仍是数组').toBe(true);
     }
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────────
+// 连接级拒绝（限流 4029 / 未连接与超时 -32000）不得放大成刷新风暴（2026-10-07）
+//
+// 真机事故：手机端单分钟 222 个 RPC、单窗 145 次被限流，连接被拖到 rttMax 3095ms
+// 后以 1006 断开。链路是「越限流越重试、越重试越限流」：
+//   ① 旧实现 `Promise.all` 六合一 —— 任一被拒即整批 reject，`sessionsLoaded`
+//      永远不置真，界面钉在加载态；
+//   ② 尾部仍无条件追加 race.list / digests / applyStatus —— 令牌桶见底时这三格
+//      必被拒，白白把桶抽得更干。
+// 本组钉死这两个口径。
+describe('连接级拒绝不得放大刷新风暴', () => {
+  /** 会话列表返回合法数组（让「列表落地」这一路径可达）。 */
+  const FRESH_SESSIONS = [{ id: 's-fresh' }] as never;
+
+  /** 逐个方法定制回包；未列出的方法一律返回 `{}`。 */
+  function callsByMethod(overrides: Record<string, () => Promise<unknown>>): void {
+    vi.spyOn(client, 'call').mockImplementation(((method: string) => {
+      const fn = overrides[method];
+      return fn ? fn() : Promise.resolve({});
+    }) as unknown as typeof client.call);
+  }
+
+  it('4029 限流：不追加 race.list / digests / applyStatus（自激回路的燃料）', async () => {
+    seedSentinels();
+    const race = useRemoteStore.getState().refreshRaces;
+    const digests = useRemoteStore.getState().refreshDigests;
+    const applyStatus = useRemoteStore.getState().refreshSubagentApplyStatus;
+    callsByMethod({ 'cron.list': () => Promise.reject(new RpcError(4029, 'rate_limited')) });
+    await useRemoteStore.getState().refreshAll();
+    expect(race, '被限流时不得再打 race.list').not.toHaveBeenCalled();
+    expect(digests, '被限流时不得再打 session.digests').not.toHaveBeenCalled();
+    expect(applyStatus, '被限流时不得再打 subagent applyStatus').not.toHaveBeenCalled();
+  });
+
+  it('-32000（未连接 / 超时）同样抑制追加', async () => {
+    seedSentinels();
+    const race = useRemoteStore.getState().refreshRaces;
+    callsByMethod({ 'approval.list': () => Promise.reject(new RpcError(-32000, 'timeout')) });
+    await useRemoteStore.getState().refreshAll();
+    expect(race).not.toHaveBeenCalled();
+  });
+
+  it('单个投影被拒不影响会话列表落地：sessionsLoaded 仍置真（杀死自激的核心锚点）', async () => {
+    // 旧实现下 `Promise.all` 因 cron.list 被拒而整批 reject → sessionsLoaded 恒 false
+    // → SessionPage 兜底重试环永久重试。这里钉住「部分失败也要让列表落地」。
+    seedSentinels();
+    callsByMethod({
+      'session.list': () => Promise.resolve(FRESH_SESSIONS),
+      'cron.list': () => Promise.reject(new RpcError(4029, 'rate_limited')),
+    });
+    await useRemoteStore.getState().refreshAll();
+    const s = useRemoteStore.getState();
+    expect(s.sessionsLoaded, '会话列表已落地就必须标记已加载').toBe(true);
+    expect((s.sessions as { id: string }[]).map((x) => x.id)).toEqual(['s-fresh']);
+    expect(Array.isArray(s.crons), '被拒的投影保持现值').toBe(true);
+  });
+
+  it('listArchived 被拒时保持旧归档列表（不得清空）', async () => {
+    // 旧实现是 `.catch(() => [])`：一次连接级失败就把归档页清空，与
+    // `refreshArchivedSessions` 的既定意图（网络抖动不要清空页面）相悖。
+    seedSentinels();
+    callsByMethod({
+      'session.list': () => Promise.resolve(FRESH_SESSIONS),
+      'session.listArchived': () => Promise.reject(new RpcError(4029, 'rate_limited')),
+    });
+    await useRemoteStore.getState().refreshAll();
+    const s = useRemoteStore.getState();
+    expect((s.archivedSessions as { id: string }[]).map((x) => x.id)).toEqual(['a-seed']);
+  });
+
+  it('无链路级失败时仍照常追加（不得把正常路径一并砍掉）', async () => {
+    seedSentinels();
+    callsByMethod({ 'session.list': () => Promise.resolve(FRESH_SESSIONS) });
+    await useRemoteStore.getState().refreshAll();
+    expect(useRemoteStore.getState().refreshRaces).toHaveBeenCalled();
+    expect(useRemoteStore.getState().refreshDigests).toHaveBeenCalled();
+    expect(useRemoteStore.getState().refreshSubagentApplyStatus).toHaveBeenCalled();
+  });
+
+  it('返回值的成败口径：六投影全成 → true；任一被拒 → false（HomePage 手动刷新据此报成败）', async () => {
+    // `HomePage.handleManualRefresh` 真实消费这个布尔值（`listRes.value === true`）决定
+    // 成功触觉还是失败 toast。**不得**按「主列表恰好落地」放宽 —— 用户显式下拉刷新时
+    // 在限流下等到的必须是如实的失败，否则就是冒认成功。
+    seedSentinels();
+    callsByMethod({ 'session.list': () => Promise.resolve(FRESH_SESSIONS) });
+    expect(await useRemoteStore.getState().refreshAll(), '六投影全 resolve').toBe(true);
+    seedSentinels();
+    callsByMethod({
+      'session.list': () => Promise.resolve(FRESH_SESSIONS),
+      'notification.list': () => Promise.reject(new RpcError(4029, 'rate_limited')),
+    });
+    expect(await useRemoteStore.getState().refreshAll(), '有一个被拒就是失败').toBe(false);
+  });
+
+  it('普通 Error（连接生命周期整批 reject）同样算链路级：不追加尾部', async () => {
+    // `RpcClient.rejectAllPending`（onclose / disconnect / 连接重置）用的是 `new Error(msg)`，
+    // 按构造只可能来自连接生命周期，不是服务端应答 —— 门必须认它，否则重连窗口仍会追加。
+    seedSentinels();
+    const race = useRemoteStore.getState().refreshRaces;
+    callsByMethod({ 'session.list': () => Promise.reject(new Error('connection reset')) });
+    await useRemoteStore.getState().refreshAll();
+    expect(race).not.toHaveBeenCalled();
+  });
+
+  it('★ 触发源归因：按 reason 计数，汇出后清零（2026-10-08 归因口径）', async () => {
+    // 真机只测得到「有突发」（单窗 76 次被限流 ≈ 5.3/s），测不到是谁触发的 ——
+    // 十几个调用点逐点猜无法收口，故这里钉住计数与「汇出即清零」。
+    seedSentinels();
+    __resetRefreshReasonsForTest();
+    callsByMethod({});
+    const warn = vi.spyOn(mlog, 'warn').mockImplementation(() => undefined);
+    await useRemoteStore.getState().refreshAll('list-changed');
+    await useRemoteStore.getState().refreshAll('list-changed');
+    await useRemoteStore.getState().refreshAll('auth-ok');
+    emitRefreshReasons();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![2], 'scope=perf.refreshAll').toMatchObject({
+      total: 3,
+      byReason: { 'list-changed': 2, 'auth-ok': 1 },
+    });
+    warn.mockClear();
+    emitRefreshReasons();
+    expect(warn, '汇出即清零：无新计数不再发').not.toHaveBeenCalled();
   });
 });

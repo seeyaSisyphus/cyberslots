@@ -143,7 +143,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       .call<RemoteWorkspaceEntry[]>('workspace.list', {}, 30_000)
       .then((list) => setWorkspaces(Array.isArray(list) ? list : []))
       .catch(() => undefined);
-    void refreshAll().finally(() => setLoaded(true));
+    void refreshAll('cron-sheet').finally(() => setLoaded(true));
     // 多目标运行台账：进入面板即拉全量（后续 cron.runsUpdated 推送全量对账）。
     void refreshCronRuns();
     // open 跳变时初始化一次；sessions/crons 后续变化由 store 驱动。
@@ -344,7 +344,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
               .call('cron.trigger', { id: c.task.id })
               .then(() => {
                 showToast(t('success'));
-                void refreshAll();
+                void refreshAll('cron-act');
               })
               .catch(() => showToast(t('failed')));
           } else {

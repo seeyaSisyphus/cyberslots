@@ -339,7 +339,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   useEffect(() => {
     void loadRace(raceId);
     void refreshRaces();
-    const timer = window.setInterval(() => void refreshRaces(), 2500);
+    // 隐藏期不轮询（同 HomePage：不可见时的 2.5s 轮询没有消费者）。
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshRaces();
+    }, 2500);
     return () => window.clearInterval(timer);
   }, [raceId, loadRace, refreshRaces]);
 

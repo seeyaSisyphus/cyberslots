@@ -560,7 +560,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // 与 `client.onRefresh` 同源：`connState → ready` 紧跟在认证成功之后，两处会各打一轮
     // refreshAll（一次 flap ≈ 12 个请求）→ 走同一个合并节流收口（见 remoteStore 的
     // scheduleAutoRefreshAll）。首次调用（lastAt 陈旧）仍是立即执行，不损首屏。
-    if (!sessionsLoaded) scheduleAutoRefreshAll();
+    if (!sessionsLoaded) scheduleAutoRefreshAll('conn-ready');
   }, [connState, sessionsLoaded, effectiveArchivedView, archivedLoaded, refreshAll, refreshArchivedSessions]);
   // 进入会话时对账该会话相关的赛马状态（未完成/中断/角色身份）
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
@@ -587,7 +587,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const tick = async (): Promise<void> => {
       tries += 1;
       try {
-        await (effectiveArchivedView ? refreshArchivedSessions() : refreshAll());
+        await (effectiveArchivedView ? refreshArchivedSessions() : refreshAll('list-retry'));
       } catch {
         /* 静默：失败按退避续试 */
       }
@@ -2911,7 +2911,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setAtBottom(true);
     setHasScrolledTop(false);
     // F5 直达详情页：列表是空的，先全量刷新（连接建立后 session.list 才有数据）
-    void refreshAll();
+    void refreshAll('session-mount');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, effectiveArchivedView]);
 
@@ -3814,9 +3814,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     let tries = 0;
     const t = setInterval(() => {
       tries += 1;
-      void loadRuntime(sessionId)
-        .then((v) => setRuntime(sessionId, v))
-        .catch(() => undefined);
+      // 隐藏期不发请求但仍照常计数/续排：用户看不到补拉结果，而回到前台由
+      // syncForeground 收口；纯粹省掉不可见期的白跑（预算消耗照旧，不改变语义）。
+      if (document.visibilityState === 'visible') {
+        void loadRuntime(sessionId)
+          .then((v) => setRuntime(sessionId, v))
+          .catch(() => undefined);
+      }
       if (tries >= 12) clearInterval(t);
     }, 2500);
     return () => clearInterval(t);
@@ -3838,7 +3842,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const tick = (): void => {
       if (!alive) return;
       tries += 1;
-      void startInitialLoad();
+      // 隐藏期不补拉，但**照常续排**：回到前台后的下一拍即可继续，不会把页面钉在加载态。
+      if (document.visibilityState === 'visible') void startInitialLoad();
       timer = setTimeout(tick, tries < FIRST_PAINT_RETRY_FAST_TRIES ? FIRST_PAINT_RETRY_FAST_MS : FIRST_PAINT_RETRY_SLOW_MS);
     };
     timer = setTimeout(tick, FIRST_PAINT_RETRY_FAST_MS);

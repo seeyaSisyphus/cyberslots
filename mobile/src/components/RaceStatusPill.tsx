@@ -382,7 +382,11 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   // P0 轮询：5s 一次。race.updated 推送接入后改为事件驱动，轮询降为 30s 兜底。
   useEffect(() => {
     void refreshRaces(sessionId);
-    const timer = window.setInterval(() => void refreshRaces(sessionId), 5000);
+    // 隐藏期不轮询（同上）。
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshRaces(sessionId);
+    }, 5000);
     return () => window.clearInterval(timer);
   }, [sessionId, refreshRaces]);
 

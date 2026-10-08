@@ -51,7 +51,7 @@ import { rpcErrorMessage } from '../rpc/errors';
 import { BOOT_MARKS } from '@shared/bootTrace';
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
-import { setSink } from '../log/logger';
+import { mlog, setSink } from '../log/logger';
 import { translate } from '../i18n';
 import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
@@ -244,7 +244,7 @@ interface RemoteStore extends PersistedState {
   switchRelay: (url: string) => void;
   onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
   unpair: () => void;
-  refreshAll: () => Promise<boolean>;
+  refreshAll: (reason?: string) => Promise<boolean>;
   /** 落一条引擎生效进度（事件推送入口）：排队→归零且非降级时弹一次「已生效」。 */
   setSubagentApplyStatus: (status: SubagentApplyStatus) => void;
   /** 拉生效进度全量快照（连接 / 回前台刷新）：补齐断线期丢失的事件并清掉旧状态。
@@ -678,7 +678,7 @@ export const useRemoteStore = create<RemoteStore>()(
       },
       onPaired: (token, deviceId, deviceName, info) => {
         set({ deviceToken: token, deviceId, deviceName, hostInfo: info });
-        void get().refreshAll();
+        void get().refreshAll('paired');
       },
 
       unpair: () => {
@@ -691,56 +691,85 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
       },
 
-      refreshAll: async () => {
-        let ok = false;
+      refreshAll: async (reason?: string) => {
         const epoch = ++sessionListEpoch;
-        try {
-          const [sessions, archivedSessions, approvals, notifications, crons, settings] = await Promise.all([
-            client.call<SessionSummary[]>('session.list'),
-            client.call<SessionSummary[]>('session.listArchived').catch(() => [] as SessionSummary[]),
-            client.call<PendingApproval[]>('approval.list'),
-            client.call<RemoteNotificationItem[]>('notification.list'),
-            client.call<RemoteCronTask[]>('cron.list'),
-            client.call<PublicSettings>('settings.getPublic'),
-          ]);
-          // 乱序让位：回包在途期间已有更新的 session.list 请求发出（归档/删除的对账
-          // 刷新），旧 sessions 整表覆盖直接丢弃——其余投影无互踩问题照常落地（旧一档
-          // 的 approvals/notifications 无人再补，丢了反而缺更新）。墓碑过滤与
-          // refreshSessions 同口径：归档前发出的旧快照不把刚划走的卡片写回首页。
-          // 运行时守卫（与 cron.updated 推送路径同口径）：`call<T[]>` 的泛型只是
-          // TS 断言，回包形状异常（服务端故障 / 测试替身对未覆盖方法默认返回 `{}`）
-          // 时直接 set 会把数组字段写成对象、把 settings 冲成 `{}`，下游
-          // `crons.find` / `settings.stt.enabled` 当场崩或静默失效。
-          // 语义：形状不可信 → **保持现值**（不制造新状态，也不吞掉真实 RPC 错误——
-          // 那些走 reject → catch 原路径）。
-          const safeCrons = Array.isArray(crons) ? crons : get().crons;
-          const safeApprovals = Array.isArray(approvals) ? approvals : get().approvals;
-          const safeNotifications = Array.isArray(notifications) ? notifications : get().notifications;
-          const safeArchived = Array.isArray(archivedSessions) ? archivedSessions : get().archivedSessions;
-          // settings 以 engineOrder 为形状锚（与 settings.updated 推送路径 :1345 同口径）。
-          const safeSettings =
-            settings && Array.isArray(settings.engineOrder) ? settings : get().settings;
-          if (epoch !== sessionListEpoch) {
-            set({ archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings });
-          } else if (Array.isArray(sessions)) {
-            // 注：此处**不**给 sessions 兜底成 get().sessions —— 形状异常时应整体跳过本次
-            // 对账（保留 dispatching/stream 等本地进行态），而非拿旧列表重跑 stripStaleActivity。
-            // stripStaleActivity 会清「status=idle 且有 dispatching」的条目，而投递在途
-            // （消息在途、回合未开始）时 status 恰为 idle —— 误清会让折叠组星轨不亮。
-            const visible = sessions.filter((s) => !isSessionBuried(s.id));
-            set({ sessions: visible, archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
-          }
-            void reconcilePushNotifications([
-              ...safeNotifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-              ...safeApprovals.map((a) => approvalPushTag(a.requestId)),
-            ]);
-          ok = true;
-        } catch (err) {
-          if (err instanceof RpcError && err.code === -32000) return false; // 超时静默，等下轮刷新
+        // 触发源归因（2026-10-08 补）：真机只测得到「有突发」（单窗 76 次被限流 ≈ 5.3/s），
+        // 测不到**是谁触发的** —— 这台手机上 refreshAll 有 15 个调用点，逐点猜无法收口。
+        // 这里只累计不落盘（一次整轮 9 个请求，上报本身也会变成负载），由页面就绪时
+        // 汇成一行走 mlog（见 emitRefreshReasons）。
+        refreshReasonCounts[reason ?? 'unknown'] = (refreshReasonCounts[reason ?? 'unknown'] ?? 0) + 1;
+        /** 逐请求结算，**不用 Promise.all 六合一**：限流（4029）与未连接/超时（-32000）
+         *  都是**连接级**的临时拒绝 —— 一个请求被拒不代表其余请求也不可用。旧实现任一
+         *  被拒即整批 reject，`sessionsLoaded` 永远不置真、界面钉在加载态；而 SessionPage
+         *  的兜底重试环以 `sessionsLoaded` 为闸，于是「越限流越重试、越重试越限流」自激。
+         *  真机实测（2026-10-07）：单分钟 222 个 RPC、单窗 145 次被限流、连接被拖到
+         *  rttMax 3095ms 后以 1006 断开。
+         *  注意收益边界：**写入仍以 `session.list` 落地为闸**（两个 set 分支即原有口径），
+         *  这里买到的是「单个投影被拒不再拖垮会话列表落地」，不是「六个字段各自独立落地」。 */
+        const settle = <T>(
+          p: Promise<T>,
+        ): Promise<{ ok: true; v: T } | { ok: false; err: unknown }> =>
+          p.then((v) => ({ ok: true as const, v })).catch((err: unknown) => ({ ok: false as const, err }));
+
+        const [sR, aR, apR, nR, cR, stR] = await Promise.all([
+          settle(client.call<SessionSummary[]>('session.list')),
+          settle(client.call<SessionSummary[]>('session.listArchived')),
+          settle(client.call<PendingApproval[]>('approval.list')),
+          settle(client.call<RemoteNotificationItem[]>('notification.list')),
+          settle(client.call<RemoteCronTask[]>('cron.list')),
+          settle(client.call<PublicSettings>('settings.getPublic')),
+        ]);
+        // 链路级不可用（限流 4029 / 未连接与超时 -32000 / 连接生命周期整批 reject 的普通
+        // Error）：本轮**不再追加任何请求**。轮末的 race.list / digests / applyStatus 在
+        // 令牌桶见底、或连接正在重建时同样不可能成功，白白多占三格配额，只会把桶抽得更干
+        // —— 那正是自激回路的燃料。
+        // 普通 `Error` 也算链路级：`RpcClient.rejectAllPending`（onclose / disconnect /
+        // 连接重置）用的正是 `new Error(msg)`，按构造只可能来自连接生命周期，不是服务端应答。
+        const linkLevel = (err: unknown): boolean =>
+          err instanceof RpcError ? err.code === 4029 || err.code === -32000 : true;
+        const linkDown = [sR, aR, apR, nR, cR, stR].some((r) => !r.ok && linkLevel(r.err));
+        // 乱序让位：回包在途期间已有更新的 session.list 请求发出（归档/删除的对账
+        // 刷新），旧 sessions 整表覆盖直接丢弃——其余投影无互踩问题照常落地（旧一档
+        // 的 approvals/notifications 无人再补，丢了反而缺更新）。墓碑过滤与
+        // refreshSessions 同口径：归档前发出的旧快照不把刚划走的卡片写回首页。
+        // 运行时守卫（与 cron.updated 推送路径同口径）：`call<T[]>` 的泛型只是
+        // TS 断言，回包形状异常（服务端故障 / 测试替身对未覆盖方法默认返回 `{}`）
+        // 时直接 set 会把数组字段写成对象、把 settings 冲成 `{}`，下游
+        // `crons.find` / `settings.stt.enabled` 当场崩或静默失效。
+        // 语义：形状不可信（**含请求本身被拒**）→ **保持现值**（不制造新状态）。
+        // 归档档改为「失败保持现值」而非旧实现的 `catch(() => [])`：连接级失败把归档
+        // 列表清空与 `refreshArchivedSessions` 的既定意图（「网络抖动不要清空页面」）相悖。
+        const safeCrons = cR.ok && Array.isArray(cR.v) ? cR.v : get().crons;
+        const safeApprovals = apR.ok && Array.isArray(apR.v) ? apR.v : get().approvals;
+        const safeNotifications = nR.ok && Array.isArray(nR.v) ? nR.v : get().notifications;
+        const safeArchived = aR.ok && Array.isArray(aR.v) ? aR.v : get().archivedSessions;
+        // settings 以 engineOrder 为形状锚（与 settings.updated 推送路径 :1345 同口径）。
+        const safeSettings =
+          stR.ok && stR.v && Array.isArray(stR.v.engineOrder) ? stR.v : get().settings;
+        if (epoch !== sessionListEpoch) {
+          set({ archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings });
+        } else if (sR.ok && Array.isArray(sR.v)) {
+          // 注：此处**不**给 sessions 兜底成 get().sessions —— 形状异常时应整体跳过本次
+          // 对账（保留 dispatching/stream 等本地进行态），而非拿旧列表重跑 stripStaleActivity。
+          // stripStaleActivity 会清「status=idle 且有 dispatching」的条目，而投递在途
+          // （消息在途、回合未开始）时 status 恰为 idle —— 误清会让折叠组星轨不亮。
+          const visible = sR.v.filter((s) => !isSessionBuried(s.id));
+          set({ sessions: visible, archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
         }
-        void get().refreshRaces(); // 重连/回前台全量刷新时同步赛马投影，避免 RacePage 短暂空态。
-        void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
-        void get().refreshSubagentApplyStatus(); // 生效进度同理：只靠实时事件会漏掉断线窗口
+        void reconcilePushNotifications([
+          ...safeNotifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
+          ...safeApprovals.map((a) => approvalPushTag(a.requestId)),
+        ]);
+        // 成功口径 = 六个投影**全部** resolve（与旧实现逐字一致，勿按「列表落地」放宽）：
+        // `HomePage` 的手动下拉刷新会读这个布尔值决定成败触觉与 toast
+        // （`handleManualRefresh` 里 `listRes.value === true`）。用户在限流下等到的必须是
+        // **如实的失败**，不能因为主列表恰好落地就冒认成功。
+        const ok = [sR, aR, apR, nR, cR, stR].every((r) => r.ok);
+        if (!linkDown) {
+          void get().refreshRaces(); // 重连/回前台全量刷新时同步赛马投影，避免 RacePage 短暂空态。
+          void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
+          void get().refreshSubagentApplyStatus(); // 生效进度同理：只靠实时事件会漏掉断线窗口
+        }
         return ok;
       },
 
@@ -1287,7 +1316,7 @@ export const useRemoteStore = create<RemoteStore>()(
         } catch (err) {
           // 实体已被别处移除（4004）：提示并全量对账，本地不会留一个点不动的幽灵组。
           get().showToast(err instanceof RpcError && err.code === 4004 ? translate('workspaceGone') : translate('failed'));
-          if (err instanceof RpcError && err.code === 4004) void get().refreshAll();
+          if (err instanceof RpcError && err.code === 4004) void get().refreshAll('workspace-gone');
           return false;
         }
       },
@@ -1355,7 +1384,7 @@ export const useRemoteStore = create<RemoteStore>()(
           if (next && Array.isArray(next.engineOrder)) set({ settings: next });
         } catch {
           get().showToast(t('settingsSaveFailed'));
-          void get().refreshAll(); // 与桌面重新对齐
+          void get().refreshAll('settings-fail'); // 与桌面重新对齐
         }
       },
 
@@ -1769,8 +1798,58 @@ function scheduleListRefresh(): void {
   if (listRefreshTimer) return;
   listRefreshTimer = setTimeout(() => {
     listRefreshTimer = undefined;
-    void useRemoteStore.getState().refreshAll();
+    void useRemoteStore.getState().refreshAll('list-changed');
   }, 600);
+}
+
+/** 自动触发源的整轮刷新「最小间隔」节流（供 store 的 onRefresh 与页面 effect 共用）。
+ *
+ *  为什么需要收口：`client.onRefresh` 在**每次认证成功**都会触发（连接每抖动一次就来一发），
+ *  SessionPage 的 `connState → ready` effect 再来一次 —— 一次 flap 最多打 2 轮 refreshAll
+ *  （约 12 个请求）。2026-10-07 真机实测连接反复以 1006 异常断开，这条足以把速率推回
+ *  3/s 回填线以上，重新点燃「越限流越重试」的自激。
+ *
+ *  为什么窗口内**丢弃**而不是补一次尾部：这两个调用方触发的是**同一个事件**（本连接刚
+ *  ready），尾部再打一轮是对同一份服务端状态的重复对账，白占配额；而本函数无返回值、
+ *  无人 await，丢弃不会造成「调用方等不到结果」。窗口只有 1.5s，代价上限是「这 1.5s 内
+ *  的对账由上一轮承担」。
+ *  只覆盖**自动**触发源：用户手动下拉刷新是显式动作，必须立即真打一轮并拿到如实成败
+ *  （`HomePage.handleManualRefresh` 读 `refreshAll()` 的返回值决定提示），不经此处、不被丢弃。 */
+const AUTO_REFRESH_MIN_INTERVAL_MS = 1500;
+let autoRefreshLastAt = 0;
+
+/** refreshAll 触发源计数（只累计、不落盘 —— 上报本身也会变成负载）。 */
+const refreshReasonCounts: Record<string, number> = {};
+
+/** 汇出触发源分布并清零（由页面就绪后的上报时机调用）。
+ *
+ *  为什么需要（2026-10-08）：真机只测得到「有突发」（单窗 76 次被限流 ≈ 5.3/s），
+ *  **测不到是谁触发的** —— 手机上 refreshAll 有十几个调用点，逐点猜无法收口。
+ *  走 mlog 的 warn 通道（`mobile-YYYY-MM-DD.jsonl`），每次页面就绪最多一行。 */
+export function emitRefreshReasons(): void {
+  const keys = Object.keys(refreshReasonCounts);
+  if (keys.length === 0) return;
+  const snapshot = { ...refreshReasonCounts };
+  for (const k of keys) delete refreshReasonCounts[k];
+  const total = Object.values(snapshot).reduce((a, b) => a + b, 0);
+  mlog.warn('perf.refreshAll', 'refreshAll 触发源分布', { total, byReason: snapshot });
+}
+
+/** 仅供单测：清掉触发源计数。 */
+export function __resetRefreshReasonsForTest(): void {
+  for (const k of Object.keys(refreshReasonCounts)) delete refreshReasonCounts[k];
+}
+
+/** 自动触发源入口。`reason` 是**归因口径**的一部分，不要漏传（漏了会记为 unknown）。 */
+export function scheduleAutoRefreshAll(reason: string): void {
+  if (Date.now() - autoRefreshLastAt < AUTO_REFRESH_MIN_INTERVAL_MS) return; // 窗口内 → 由上一轮覆盖
+  autoRefreshLastAt = Date.now();
+  void useRemoteStore.getState().refreshAll(reason);
+}
+
+/** 仅供单测：清掉节流的模块级状态（上次执行时刻）。 */
+export function __resetAutoRefreshForTest(): void {
+  autoRefreshLastAt = 0;
 }
 
 // ---------------------------------------------------------------- 客户端接线（模块级，一次性）
@@ -1831,6 +1910,8 @@ function ensureClientWiring(): void {
       setSink((entries) => {
         void client.call('device.logs', { entries }).catch(() => undefined);
       });
+      // 顺便把上一次运行的 refreshAll 触发源分布汇出去（每次就绪最多一行）。
+      emitRefreshReasons();
       void flushBootVerdicts();
     });
     client.onLatency((ms) => useRemoteStore.setState({ latencyMs: ms }));
@@ -1839,7 +1920,8 @@ function ensureClientWiring(): void {
       // 服务端候选为准（含主地址）+ 当前活跃地址兜底（防切换中态被清掉）。
       useRemoteStore.setState({ relayCandidates: [...new Set([...relays, s.relayUrl].filter((u) => !!u))] });
     });
-    client.onRefresh(() => void useRemoteStore.getState().refreshAll());
+    // 每次认证成功都会来一发（连接抖动即触发）→ 走合并节流，见 scheduleAutoRefreshAll。
+    client.onRefresh(() => scheduleAutoRefreshAll('auth-ok'));
     client.onReplaced(() => useRemoteStore.setState({ replacedNotice: true }));
     client.onRevoked(() => {
       useRemoteStore.setState({ deviceToken: '', deviceId: '' });
