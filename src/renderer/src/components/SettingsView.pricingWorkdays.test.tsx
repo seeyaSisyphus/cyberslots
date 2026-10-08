@@ -15,7 +15,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { HolidayCalendarStatus, PricingSourceEntry } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -69,7 +69,11 @@ const PLAIN: PricingSourceEntry = {
   source: 'builtin',
 };
 
-let commitSpy: ReturnType<typeof vi.fn>;
+// ⚠ 不要写成 `ReturnType<typeof vi.fn>`：vitest 4 把 `vi.fn()` 的返回类型放宽为
+// `Mock<Procedure | Constructable>`，该联合的 Constructable 分支**只有构造签名** ⇒
+// 类型不可调用（TS2348），而下面第 175 行确实要调用它（`commitSpy(patch)`）。
+// 显式给出函数签名既保可调用，又让 mock.calls 的下标类型准确。
+let commitSpy: Mock<(patch: Record<string, unknown>) => void>;
 
 function baseSettings(userPricing: PricingSourceEntry[] = []): never {
   return {
