@@ -383,7 +383,6 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 357. 内嵌滚动容器必须显式选边「静默 / 无滚动条」契约
 374. 卡片聚合计数必须按生命周期分流「运行态出进度 / 终态出结局分解」契约
 377. 限高网格必须显式声明行轨道 `auto-rows-max` 契约
-377. 限高网格必须显式声明行轨道 `auto-rows-max` 契约
 
 ### 工程流程 / 门禁 / 测试 → [`docs/agents/process.md`](docs/agents/process.md)
 4. 滚动守卫与等高骨架
