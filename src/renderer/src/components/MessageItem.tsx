@@ -13,7 +13,7 @@ import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
 import { agentMessageDetail, isUserStoppedTurn, parseAgentRoster, toolLabel, type RosterMember } from '@shared/turnFold';
-import { isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
+import { isReceiptRowRedundant, isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
@@ -1814,6 +1814,13 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 本身，用带标签的「任务」段承载并排在最前。
   const briefInBubble = !!c?.taskPrompt;
   const briefOnly = !!summary && !c?.receipt && (briefInBubble ? summary === c.taskPrompt : active);
+  // 回执文案是否已被任务书取代（**双端同源判据**，见 @shared/subagentTranscript）：
+  // 卡上已有派发任务书时回执行是纯冗余（「已受理」已由 background 标 + 在途进度行承载），
+  // dsh 那类未改写回执的引擎更会把裸 childId 摆上卡面 —— 故该行**不再呈现**。
+  // **只作用于呈现**：`receipt` 标记与 codec/historySeed 的「回执 ≠ 结果」守卫一律不动。
+  // 展开区照旧可达（任务书气泡仍由 `transcript.length > 0 || !!c?.taskPrompt` 支路承载）。
+  // 判据只看「任务书正文在不在」（`taskPromptMissing` 不参与，否则与手机端投影口径分歧）。
+  const receiptRowHidden = isReceiptRowRedundant(c?.receipt, c?.taskPrompt);
   // 摘要已被上方转录正文覆盖 → 卡尾不再重复渲染（双端同源判据，见 @shared/subagentTranscript）。
   // `!receipt`：派发回执卡不回退本判据 —— 回执文案是引擎/应用侧生成的派发 ack，
   // 不是结论，被抑制会让用户看不到「已派发」。
@@ -2032,7 +2039,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
                 折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
                 渲染为「任务」段（briefOnly），此处不再重复。 */}
-            {summary && !briefOnly && !summaryRedundant && (
+            {summary && !briefOnly && !summaryRedundant && !receiptRowHidden && (
               /* 摘要段：走与「任务」段**同一个** SubagentSection（markdown + 左缘强调条 +
                 超阈值默认收起），不再就地手写第二份 —— 结果正文同样没有尺寸上限（数据层
                 已整体去截断，一条可到 MB 级），就地平铺会全量解析挂载。 */
@@ -2069,12 +2076,13 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             {tail?.length ? (
               <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
             ) : null}
-            {summary && !briefOnly && !summaryRedundant && (
+            {summary && !briefOnly && !summaryRedundant && !receiptRowHidden && (
               /* 摘要段：与「有转录」分支**同一件**（`SubagentSection` 的 `bare` 档 —— 本分支
                  外面已有面板容器，跳过它的 chrome 以免双层 padding/border）。此前这里是就地
                  手写的第二份 markdown 块：结果正文没有尺寸上限（数据层已整体去截断），平铺即
                  全量解析挂载（对抗复核点名的漏网）。`bare` 档同样带「超阈值默认收起」。
-                 本分支 `transcript.length === 0` → `summaryRedundant` 恒 false，门控为安全冗余。 */
+                 本分支 `transcript.length === 0` → `summaryRedundant` 恒 false；`receiptRowHidden`
+                 同样恒 false（本支无 taskPrompt）—— 两处门控在此都是安全冗余。 */
               <SubagentSection
                 bare
                 label={c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}

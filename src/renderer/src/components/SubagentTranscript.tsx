@@ -22,6 +22,7 @@ import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState } from
 import {
   buildTranscriptMessages,
   isLongSubagentBody,
+  isReceiptRowRedundant,
   isSummaryRedundantByTranscript,
   SUBAGENT_LONG_BODY_CHARS,
   SUBAGENT_PROMPT_ID,
@@ -687,7 +688,8 @@ export function SubagentTranscriptModal({
             sessionId={sessionId}
             notice={notice}
             after={
-              summary && summary !== taskPrompt && !(receipt !== true && isSummaryRedundantByTranscript(summary, entries)) ? (
+              summary && summary !== taskPrompt && !isReceiptRowRedundant(receipt, taskPrompt)
+                && !(receipt !== true && isSummaryRedundantByTranscript(summary, entries)) ? (
                 <div className="border-t border-line pt-2">
                   <SubagentSection bare label={t('subagentResult')} text={summary} sessionId={sessionId} />
                 </div>

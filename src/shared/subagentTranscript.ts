@@ -224,6 +224,53 @@ export function isSummaryRedundantByTranscript(
 }
 
 /**
+ * 「这张回执卡的文案还要不要呈现」—— **双端唯一真源**（桌面 / 手机卡面 + 两处放大视图共用）。
+ *
+ * 判据一句话：**卡上已有派发任务书时，回执文案是纯冗余，不呈现**。
+ *
+ * 依据（2026-10-07 用户裁定「如果能获取到任务书，那么就不需要显示派发回执了」+ 五引擎逐格核查）：
+ *   · 任务书回答「派它去干什么」，回执回答「引擎收下了」；而「已受理」这件事在卡面上
+ *     **本来就有更准的承载** —— `background` 标 + 在途进度行 + 卡头星环动效。多出来的
+ *     那行只重复一次「已派发」，代价是 dsh 那类**未改写**的引擎会把裸 childId
+ *     （`started subagent 3f2a…`）直接摆上卡面（本仓口径：严禁向用户暴露裸任务 ID）。
+ *     真机取证（2026-10-07 全库 1085 张 receipt 卡）：**54 张命中**本判据 —— 41 omp `task`
+ *     / 6 dsh `subagent_fork` / 4 dsh `subagent` / 3 kimi `Agent`；其中 dsh 样本的 `text`
+ *     逐字就是 `started subagent <uuid>`（如 `12fb5f09` 三张，任务书 2059/2756/2720 字）。
+ *   · 分档**按数据而非按引擎**（同一引擎两种形态都存在，故判据只看卡上的字段）：
+ *     带任务书 → 隐藏（dsh / opencode / kimi KAP / omp task）；
+ *     拿不到任务书 → 保留（claude 后台 **Bash** 命令卡：`toolInputContent` 对 Bash 不捕获；
+ *     antigravity：任务文本经 `content.text` 承载而非 `taskPrompt`）—— 回执文案是它们
+ *     **唯一**交代去向的地方，信息不丢。
+ *     注：kimi 并非恒带任务书（真机早期 33 张 `keys=[text,receipt]` 无任务书 → 落「保留」档）；
+ *     omp 单发 task 的回执帧本身不带任务书，靠**同一 toolCallId 浅合并**与开卡帧凑齐。
+ *
+ * 刻意**只作用于呈现层**：`content.receipt` 标记本身、以及 codec / historySeed 那套
+ * 「回执 ≠ 结果」守卫（`codec/subagentCard` 的 `subagentResultText`）一律不动 ——
+ * 标记是**数据层语义**（这段文字不是产物），喂给下游模型时仍须如实标注，删了就退回
+ * 「回执冒充结果」的旧缺陷（契约 363 / 282）。
+ * ⚠ 已知存量缺口（本次**未**引入、也**未**修复，如实留痕）：真机存在 `receipt` 已翻 `false`
+ * 但 `content.text` 仍是 `started subagent <uuid>` 的终态卡 —— 那种卡在 codec 下 text 会被
+ * 当结果喂给下游模型。隐藏卡面那一行**不解决**契约 282 的这个违规面。
+ *
+ * `taskPromptMissing` **刻意不参与本判据**（2026-10-07 对抗审核逮到的双端分歧）：
+ * 该旗标的语义是「引擎没下发任务书」，与「卡上是否已有任务书正文」是**同一件事的两种说法**；
+ * 两者同时在场时是**自相矛盾的陈旧旗标**（codex 收卡时按 `taskPromptSent` 挂 missing，
+ * 而 taskPrompt 由浅合并保活 —— 见 `CodexAdapter` 收卡帧）。若让 missing 压过正文：
+ *   · 桌面读 IR 原字段（两键都在）→ 保留回执行；
+ *   · 手机读远端投影（`settingsProjection` 在有 taskPrompt 时**抹掉** missing）→ 隐藏。
+ * 同一张卡两端不一致。故本判据**只认「任务书正文在不在」**（用户裁定原话就是「能获取到
+ * 任务书就不需要显示派发回执」）：有正文即冗余（隐藏），无正文即保留（含只有 missing 的形态
+ * —— 那种卡回执行是唯一交代去向处，照旧保留）。两端对 `taskPrompt` 的透传同口径，判据因此天然同构。
+ */
+export function isReceiptRowRedundant(
+  receipt: boolean | undefined,
+  taskPrompt: string | undefined,
+): boolean {
+  if (receipt !== true) return false;
+  return !!taskPrompt?.trim();
+}
+
+/**
  * ## 2026-09-23 去截断留痕（本文件删掉的六个导出，**勿复活**）
  *
  * 用户原话：「你可以把截断机制给去掉。根本就不需要这个截断。」—— 数据层（落库 IR、
