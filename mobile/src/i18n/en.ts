@@ -318,7 +318,7 @@ export const en: MobileTranslations = {
   workflowProcessMissing: 'Process log was cleaned up.',
   workflowProcessUnavailable: 'No process log available.',
   workflowProcessTooLarge: 'Process log is very large; showing only the most recent tail.',
-  workflowCached: 'cached',
+  workflowCached: 'reused',
   teamRoster: 'Agent network',
   teamSubagents: '{n} subagents',
   teamPeers: '{n} peer sessions',

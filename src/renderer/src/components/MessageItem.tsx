@@ -2403,8 +2403,14 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                           {(agent.isolation === 'worktree' || agent.isolation === 'remote') && (
                             <span className="shrink-0 text-[9.5px] text-ink-faint font-mono">{agent.isolation}</span>
                           )}
+                          {/* 「未真正执行、直接复用已保存结果」微标。**刻意不写「缓存命中」** ——
+                              那个词在本产品已属用量口径（provider prompt/KV 前缀缓存：请求真发了、
+                              只是便宜），两义共存会让用户把这行读成「跑了但便宜」，而它其实是
+                              「没跑」。故词面取**结果语义**，Tip 补事实（不消耗 token）。 */}
                           {agent.cached && (
-                            <span className="shrink-0 text-[9.5px] text-accent font-sans">{t('workflowCached')}</span>
+                            <Tip content={t('workflowCachedTip')}>
+                              <span className="shrink-0 text-[9.5px] text-accent font-sans">{t('workflowCached')}</span>
+                            </Tip>
                           )}
                           {agent.error && (
                             <span className="shrink-0 max-w-[140px] truncate text-[10px] text-err font-medium">{agent.error}</span>

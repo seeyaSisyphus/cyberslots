@@ -1,11 +1,14 @@
 /**
- * 手机端 WorkflowCard「子代理行左缘」像素实测（Electron 离屏渲染，dpr=1，358px 正文列复刻）。
+ * 手机端卡片「放大按钮上提标题行」像素实测（Electron 离屏渲染，dpr=1，358px 正文列复刻）。
  *
- * 判据（用户 2026-10-07 裁决）：
- *   ① 子代理行首的 14px 状态图标槽（loading 图标所在槽）左缘，必须与**阶段行箭头槽**左缘
- *      同列 —— 残差 0.0px。此前「导轨 `ml-[6px]` + `border-l-2` + `pl-3`」再加行内 `px-2`
- *      共 28px 缩进，手机窄屏下把标题与元数据挤到右侧放不下。
- *   ② 子代理行尾不得再挂展开箭头（整行点击即展开），首行右缘因此再省 14px。
+ * 判据分两组：
+ *  ① 契约 375（用户 2026-10-07 裁决，沿用）—— 子代理行左缘零缩进：
+ *     图标槽与阶段行箭头槽同列（残差 0.0px）、行尾不挂展开箭头。
+ *  ② 契约 381（用户 2026-10-08 截图裁决）—— **放大按钮提到标题那行水平对齐，不占用第二行空间**：
+ *     a. ⤢ 图标纵向中心与标题行中心同轴（残差 ≤ 1px）；
+ *     b. ⤢ 热区底缘不得越过标题行底缘（即不再纵向贯穿到次行）；
+ *     c. 次行（元数据 / 徽标行）右缘必须贯穿到行容器右缘 —— 比首行多出的那截正是省下的空间；
+ *     d. 标题右缘不得越过 ⤢ 热区左缘（标题绝不钻到图标底下）。
  *
  * 为什么必须实测：jsdom 无排版引擎，`getBoundingClientRect` 恒为零 —— 这条判据只能在
  * Electron 离屏里按像素量（AGENTS.md 契约 9/10 同法）。
@@ -15,7 +18,8 @@
  *   node node_modules/electron/cli.js scripts/_wfcard-row-probe.cjs --revert   # 可失败性自检
  *
  * `--revert` 在**活 DOM** 上复刻修复前标记（列表容器加回导轨缩进、行按钮加回 `px-2`、
- * 行尾插回 chevR），用内联样式而非类名 —— 不依赖 Tailwind 是否仍生成该工具类，判据必须转红。
+ * 行尾插回 chevR、⤢ 改回 `alignSelf: stretch` 的弹性子项），用内联样式而非类名 ——
+ * 不依赖 Tailwind 是否仍生成该工具类，判据必须转红。
  */
 const path = require('path');
 const fs = require('fs');
@@ -76,7 +80,11 @@ function buildBundle() {
   return out;
 }
 
-/** 定位探针关心的四个盒：阶段箭头槽 / 子代理图标槽 / 子代理行按钮 / 标题与元数据行。 */
+/**
+ * 定位探针关心的盒。
+ * Workflow 卡：阶段箭头槽 / 子代理图标槽 / 子代理行按钮 / 首行 / 次行 / ⤢ 热区。
+ * TaskCard：卡头按钮 / 标题行 / 徽标行 / ⤢ 热区。
+ */
 const LOCATE = `(() => {
   const btns = [...document.querySelectorAll('button[aria-expanded]')];
   const phaseBtn = btns.find((b) => (b.textContent || '').includes('Scope 阶段'));
@@ -89,58 +97,153 @@ const LOCATE = `(() => {
   const metaRow = agentBtn.children[1] || null;
   // 内容区滚动容器：卡内唯一 max-h-[380px] 的滚动盒。
   const scroller = [...document.querySelectorAll('div')].find((d) => (d.className || '').toString().includes('max-h-[380px]'));
-  window.__probe = { phaseBtn, agentBtn, phaseArrow, iconSlot, title, metaRow, scroller };
-  return { ok: true };
+  // ⤢ 幽灵入口：与行按钮平级（行容器的直接子 button，带 aria-label）。
+  const rowWrap = agentBtn.parentElement;
+  const zoom = rowWrap && rowWrap.querySelector(':scope > button[aria-label]');
+
+  // TaskCard：卡头按钮含标题文本（**注意它没有 aria-expanded** —— 整卡点击即展开，
+  // 故须在全部 button 里按文本定位）；其父容器（flex items-stretch）里平级的 [role=button] 即 ⤢。
+  const taskBtn = [...document.querySelectorAll('button')].find((b) => (b.textContent || '').includes('子代理任务标题标记'));
+  if (!taskBtn) return { error: 'task card header button not found' };
+  const taskHead = taskBtn.parentElement;
+  // 标题行/徽标行按**文本锚点**定位：`taskBtn` 自身也带 `min-w-0 flex-1`，
+  // 用 `.min-w-0.flex-1 > div` 会命中它自己的直接子 div（= 两行的外层容器，高 42px），
+  // 量出来的是两行合体，纵向判据会假红（实测踩过）。故锚定标题 span 再取父级。
+  const taskTitleSpan = [...taskBtn.querySelectorAll('span')].find((s) => (s.textContent || '').includes('子代理任务标题标记'));
+  const taskTitleRow = taskTitleSpan ? taskTitleSpan.parentElement : null;
+  const taskMetaRow = taskTitleRow ? taskTitleRow.nextElementSibling : null;
+  const taskZoom = taskHead && taskHead.querySelector(':scope > [role="button"]');
+
+  window.__probe = {
+    phaseBtn, agentBtn, phaseArrow, iconSlot, title, metaRow, scroller,
+    rowWrap, zoom, taskBtn, taskHead, taskTitleRow, taskMetaRow, taskZoom,
+  };
+  return { ok: true, hasZoom: !!zoom, hasTaskZoom: !!taskZoom, hasTaskMeta: !!taskMetaRow };
 })()`;
 
-/** 量取几何：左缘残差、首行右缘余量、标题可用宽度与是否被截断、元数据行是否溢出。 */
+/** 量取几何：左缘残差、首行/次行右缘、⤢ 与标题行的纵向中心残差、标题可用宽度。 */
 const MEASURE = `(() => {
-  const { phaseBtn, agentBtn, phaseArrow, iconSlot, title, metaRow, scroller } = window.__probe;
-  const box = (el) => { const r = el.getBoundingClientRect(); return { left: +r.left.toFixed(2), right: +r.right.toFixed(2), width: +r.width.toFixed(2) }; };
-  const scrollerRect = scroller.getBoundingClientRect();
-  const cs = getComputedStyle(scroller);
+ try {
+  const P = window.__probe;
+  /** 盒：接受 Element 或已取到的 DOMRect（两者都要用，统一入口防重复取 rect）。 */
+  const box = (el) => {
+    if (!el) return null;
+    const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : el;
+    return { left: +r.left.toFixed(2), right: +r.right.toFixed(2), top: +r.top.toFixed(2), bottom: +r.bottom.toFixed(2), width: +r.width.toFixed(2), height: +r.height.toFixed(2) };
+  };
+  /** 元素内首个 svg 的盒（⤢ 图标墨迹，而非热区）。 */
+  const iconBox = (el) => (el ? box(el.querySelector('svg')) : null);
+  const rectOf = (el) => (el ? el.getBoundingClientRect() : null);
+  /** 内容右缘（border box 右缘 − 自身右内边距）—— 「让位」体现在内边距上，量 border box 看不出差别。 */
+  const contentRightOf = (el) => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return +(r.right - parseFloat(getComputedStyle(el).paddingRight)).toFixed(2);
+  };
+  const scrollerRect = rectOf(P.scroller);
+  const cs = getComputedStyle(P.scroller);
   const contentRight = scrollerRect.right - parseFloat(cs.paddingRight);
   const contentLeft = scrollerRect.left + parseFloat(cs.paddingLeft);
-  const firstRow = agentBtn.firstElementChild;
-  const rowRect = firstRow.getBoundingClientRect();
-  const lastChild = firstRow.lastElementChild;
+  const firstRow = P.agentBtn.firstElementChild;
+  const rowWrapRect = rectOf(P.rowWrap);
+  const titleRowRect = rectOf(firstRow);
+  const metaRowRect = rectOf(P.metaRow);
+  const zoomIcon = iconBox(P.zoom);
+  const zoomRect = rectOf(P.zoom);
+  const titleRect = rectOf(P.title);
+  // 行按钮的内容右缘 = 该行「不被 ⤢ 占用的最大可用右缘」（次行应抵达此处）。
+  const btnContentRight = contentRightOf(P.agentBtn);
+  const firstRowContentRight = contentRightOf(firstRow);
+  const metaContentRight = contentRightOf(P.metaRow);
+
+  // TaskCard 量取
+  const taskHeadRect = rectOf(P.taskHead);
+  const taskTitleRect = rectOf(P.taskTitleRow);
+  const taskMetaRect = rectOf(P.taskMetaRow);
+  const taskZoomIcon = iconBox(P.taskZoom);
+  const taskZoomRect = rectOf(P.taskZoom);
+  const taskTitle = P.taskTitleRow ? P.taskTitleRow.querySelector('span') : null;
+  const taskTitleRectEl = rectOf(taskTitle);
+  const taskBtnContentRight = contentRightOf(P.taskBtn);
+  const taskTitleContentRight = contentRightOf(P.taskTitleRow);
+  const taskMetaContentRight = contentRightOf(P.taskMetaRow);
+
   return {
     contentLeft: +contentLeft.toFixed(2),
     contentRight: +contentRight.toFixed(2),
-    phaseArrow: box(phaseArrow),
-    phaseBtn: box(phaseBtn),
-    iconSlot: box(iconSlot),
-    title: box(title),
-    titleScrollW: title.scrollWidth,
-    titleClientW: title.clientWidth,
-    titleTruncated: title.scrollWidth > title.clientWidth,
-    agentBtn: box(agentBtn),
-    firstRowRight: +rowRect.right.toFixed(2),
-    lastChildRight: +box(lastChild).right.toFixed(2),
-    metaRow: metaRow ? box(metaRow) : null,
-    metaOverflow: metaRow ? metaRow.scrollWidth - metaRow.clientWidth : null,
+    phaseArrow: box(P.phaseArrow),
+    iconSlot: box(P.iconSlot),
+    title: box(P.title),
+    titleScrollW: P.title.scrollWidth,
+    titleClientW: P.title.clientWidth,
+    titleTruncated: P.title.scrollWidth > P.title.clientWidth,
+    rowWrap: box(P.rowWrap),
+    titleRow: box(titleRowRect),
+    metaRow: box(metaRowRect),
+    zoomHot: box(zoomRect),
+    zoomIcon,
+    btnContentRight,
+    firstRowContentRight,
+    metaContentRight,
+    // 首行让位（内容右缘到行按钮内容右缘的距离）—— 应 = ⤢ 热区宽
+    firstRowClearance: +(btnContentRight - firstRowContentRight).toFixed(2),
+    // 次行让位 —— 应 = 0（次行贯穿到最大可用右缘）
+    metaClearance: metaContentRight === null ? null : +(btnContentRight - metaContentRight).toFixed(2),
+    // ⤢ 图标中心与标题行中心的纵向残差
+    zoomVsTitleCenter: zoomIcon && titleRowRect
+      ? +(((zoomIcon.top + zoomIcon.bottom) / 2) - ((titleRowRect.top + titleRowRect.bottom) / 2)).toFixed(2)
+      : null,
+    // ⤢ 热区底缘 − 次行顶缘：> 0 表示纵向侵入次行（修复前形态）
+    zoomIntrudesMetaRow: zoomRect && metaRowRect
+      ? +(zoomRect.bottom - metaRowRect.top).toFixed(2)
+      : null,
+    // 标题内容右缘 − ⤢ 热区左缘：> 0 表示标题钻到图标底下
+    titleVsZoomLeft: titleRect && zoomRect
+      ? +(titleRect.right - zoomRect.left).toFixed(2)
+      : null,
     chevronsInAgentRow: firstRow.querySelectorAll('svg[data-ic="chevR"], svg[data-ic="chevD"], path[d="m9 6 6 6-6 6"], path[d="m6 9 6 6 6-6"]').length,
-    // 首行右缘到内容右缘的余量（箭头/内边距省下的空间直接体现在这里）
-    rightGap: +(contentRight - box(lastChild).right).toFixed(2),
+    rightGap: +(contentRight - box(firstRow.lastElementChild).right).toFixed(2),
+
+    // —— TaskCard ——
+    task: {
+      head: box(taskHeadRect),
+      btn: box(P.taskBtn),
+      titleRow: box(taskTitleRect),
+      metaRow: box(taskMetaRect),
+      zoomHot: box(taskZoomRect),
+      zoomIcon: taskZoomIcon,
+      title: box(taskTitleRectEl),
+      titleTruncated: taskTitle ? taskTitle.scrollWidth > taskTitle.clientWidth : null,
+      btnContentRight: taskBtnContentRight,
+      titleRowContentRight: taskTitleContentRight,
+      metaContentRight: taskMetaContentRight,
+      titleClearance: taskTitleContentRight === null ? null : +(taskBtnContentRight - taskTitleContentRight).toFixed(2),
+      metaClearance: taskMetaContentRight === null ? null : +(taskBtnContentRight - taskMetaContentRight).toFixed(2),
+      zoomVsTitleCenter: taskZoomIcon && taskTitleRect
+        ? +(((taskZoomIcon.top + taskZoomIcon.bottom) / 2) - ((taskTitleRect.top + taskTitleRect.bottom) / 2)).toFixed(2)
+        : null,
+      zoomIntrudesMetaRow: taskZoomRect && taskMetaRect
+        ? +(taskZoomRect.bottom - taskMetaRect.top).toFixed(2)
+        : null,
+      titleVsZoomLeft: taskTitleRectEl && taskZoomRect
+        ? +(taskTitleRectEl.right - taskZoomRect.left).toFixed(2)
+        : null,
+    },
   };
+ } catch (e) { return { __throw: String((e && e.stack) || e) }; }
 })()`;
 
 /** 可失败性自检：在活 DOM 上复刻修复前标记（内联样式，不依赖 Tailwind 生成该工具类）。 */
 const REVERT_DOM = `(() => {
-  const { agentBtn, title } = window.__probe;
-  const firstRow = agentBtn.firstElementChild;
-  // ① 行内左内边距 px-2（8px）
-  agentBtn.style.paddingLeft = '8px';
-  // ② 列表容器导轨缩进：ml-[6px] + border-l-2 + pl-3(12px) = 20px。
-  //    取 group（agent 行容器）的直接父级 —— 阶段分组与列表容器都叫 space-y-1，
-  //    用 closest 语义含糊，直接父级是无歧义的定位。
-  const group = agentBtn.closest('.group');
+  const P = window.__probe;
+  // —— ① 契约 375 的修复前形态：导轨缩进 + 行内 px-2 + 行尾 chevR ——
+  P.agentBtn.style.paddingLeft = '8px';
+  const group = P.agentBtn.closest('.group');
   const listWrap = group && group.parentElement;
   if (!listWrap) return { error: 'list wrapper not found' };
   listWrap.style.marginLeft = '6px';
   listWrap.style.borderLeft = '2px solid var(--line)';
   listWrap.style.paddingLeft = '12px';
-  // ③ 行尾展开箭头：chevR 10px + ml-1 4px
   const chev = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   chev.setAttribute('width', '10');
   chev.setAttribute('height', '10');
@@ -153,8 +256,28 @@ const REVERT_DOM = `(() => {
   const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
   p.setAttribute('d', 'm9 6 6 6-6 6');
   chev.appendChild(p);
-  firstRow.appendChild(chev);
-  void title;
+  P.agentBtn.firstElementChild.appendChild(chev);
+
+  // —— ② 契约 381 的修复前形态：⤢ 改回纵向贯穿的弹性子项（alignSelf: stretch + px-2）——
+  const revertZoom = (el) => {
+    if (!el) return;
+    el.style.position = 'static';
+    el.style.top = 'auto';
+    el.style.right = 'auto';
+    el.style.height = 'auto';
+    el.style.width = 'auto';
+    el.style.padding = '0 8px';
+    el.style.alignSelf = 'stretch';
+    el.style.display = 'flex';
+    el.style.alignItems = 'center';
+    el.style.justifyContent = 'center';
+  };
+  revertZoom(P.zoom);
+  revertZoom(P.taskZoom);
+  // 首行右让位也一并撤回（修复前不存在，标题可用宽更窄）
+  const firstRow = P.agentBtn.firstElementChild;
+  firstRow.style.paddingRight = '0px';
+  if (P.taskTitleRow) P.taskTitleRow.style.paddingRight = '0px';
   return { ok: true };
 })()`;
 
@@ -170,7 +293,7 @@ app.whenReady().then(async () => {
   const page = path.join(WORK, 'index.html');
   fs.writeFileSync(page, html);
 
-  const win = new BrowserWindow({ width: 720, height: 900, show: false, webPreferences: { offscreen: true } });
+  const win = new BrowserWindow({ width: 720, height: 1100, show: false, webPreferences: { offscreen: true } });
   const pageErrors = [];
   win.webContents.on('console-message', (_e, level, message) => {
     if (level >= 2) pageErrors.push(String(message).slice(0, 300));
@@ -192,30 +315,92 @@ app.whenReady().then(async () => {
   }
 
   const after = await win.webContents.executeJavaScript(MEASURE);
+  if (after.__throw) {
+    check('MEASURE 脚本执行成功', false, after.__throw);
+    app.exit(1);
+    return;
+  }
   const shotAfter = path.join(WORK, 'after.png');
   fs.writeFileSync(shotAfter, (await win.webContents.capturePage()).toPNG());
 
-  console.log('\n=== 交付态（零缩进 + 无行尾箭头）===');
-  console.log('  ' + JSON.stringify(after));
+  console.log('\n=== 交付态 ===');
+  console.log('  Workflow: ' + JSON.stringify(after));
+  console.log('  TaskCard: ' + JSON.stringify(after.task));
 
+  // —— ① 契约 375：左缘零缩进 + 行尾无箭头 ——
   const deltaAfter = +(after.iconSlot.left - after.phaseArrow.left).toFixed(2);
   check(
-    '子代理图标槽左缘与阶段行箭头槽同列（残差 0.0px）',
+    '① 子代理图标槽左缘与阶段行箭头槽同列（残差 0.0px）',
     Math.abs(deltaAfter) <= 0.5,
     `iconSlot.left=${after.iconSlot.left} phaseArrow.left=${after.phaseArrow.left} delta=${deltaAfter}`,
   );
+  check('① 子代理行首行不得挂展开箭头', after.chevronsInAgentRow === 0, `chevrons=${after.chevronsInAgentRow}`);
   check(
-    '子代理行首行不得挂展开箭头',
-    after.chevronsInAgentRow === 0,
-    `chevrons=${after.chevronsInAgentRow}`,
-  );
-  check(
-    '图标槽左缘与内容区左缘同列（缩进彻底归零）',
+    '① 图标槽左缘与内容区左缘同列（缩进彻底归零）',
     Math.abs(after.iconSlot.left - after.contentLeft) <= 0.5,
     `iconSlot.left=${after.iconSlot.left} contentLeft=${after.contentLeft}`,
   );
+
+  // —— ② 契约 381：⤢ 上提标题行（Workflow 子代理行） ——
+  check('② Workflow 行存在 ⤢ 幽灵入口', located.hasZoom === true, `hasZoom=${located.hasZoom}`);
+  check(
+    '② Workflow：⤢ 图标中心与标题行中心同轴（残差 ≤ 1px）',
+    Math.abs(after.zoomVsTitleCenter) <= 1,
+    `zoomIcon.center=${after.zoomIcon ? (after.zoomIcon.top + after.zoomIcon.bottom) / 2 : null} titleRow.center=${(after.titleRow.top + after.titleRow.bottom) / 2} delta=${after.zoomVsTitleCenter}`,
+  );
+  check(
+    '② Workflow：⤢ 热区不纵向侵入次行（底缘不得越过次行顶缘）',
+    after.zoomIntrudesMetaRow <= 0.5,
+    `intrude=${after.zoomIntrudesMetaRow}px（>0 即侵占次行）`,
+  );
+  check(
+    '② Workflow：次行贯穿到最大可用右缘（让位 = 0，首行让位不落到次行）',
+    after.metaClearance !== null && Math.abs(after.metaClearance) <= 0.5,
+    `metaClearance=${after.metaClearance} firstRowClearance=${after.firstRowClearance}`,
+  );
+  check(
+    '② Workflow：次行内容右缘比首行多出 > 15px（= ⤢ 让位量，次行真正拿到空间）',
+    after.metaContentRight - after.firstRowContentRight > 15,
+    `次行内容右缘=${after.metaContentRight} 首行内容右缘=${after.firstRowContentRight} 净省=${+(after.metaContentRight - after.firstRowContentRight).toFixed(2)}px`,
+  );
+  check(
+    '② Workflow：标题右缘不得越过 ⤢ 热区左缘（标题不钻图标底）',
+    after.titleVsZoomLeft <= 0.5,
+    `title.right − zoom.left = ${after.titleVsZoomLeft}px`,
+  );
+  check(
+    '② Workflow：⤢ 热区 ≥ 28px 触控下限（契约 296/346）',
+    after.zoomHot.width >= 28 && after.zoomHot.height >= 28,
+    `hot=${after.zoomHot.width}×${after.zoomHot.height}`,
+  );
+
+  // —— ② 契约 381：TaskCard 卡头 ——
+  check('② TaskCard 卡头存在 ⤢ 入口', located.hasTaskZoom === true, `hasTaskZoom=${located.hasTaskZoom}`);
+  check('② TaskCard 卡头存在徽标次行', located.hasTaskMeta === true, `hasTaskMeta=${located.hasTaskMeta}`);
+  check(
+    '② TaskCard：⤢ 图标中心与标题行中心同轴（残差 ≤ 1px）',
+    Math.abs(after.task.zoomVsTitleCenter) <= 1,
+    `delta=${after.task.zoomVsTitleCenter}`,
+  );
+  check(
+    '② TaskCard：⤢ 热区不纵向侵入徽标行（底缘不得越过徽标行顶缘）',
+    after.task.zoomIntrudesMetaRow <= 0.5,
+    `intrude=${after.task.zoomIntrudesMetaRow}px`,
+  );
+  check(
+    '② TaskCard：徽标行贯穿到最大可用右缘（让位 = 0）',
+    after.task.metaClearance !== null && Math.abs(after.task.metaClearance) <= 0.5,
+    `metaClearance=${after.task.metaClearance} titleClearance=${after.task.titleClearance}`,
+  );
+  check(
+    '② TaskCard：标题右缘不得越过 ⤢ 热区左缘',
+    after.task.titleVsZoomLeft <= 0.5,
+    `title.right − zoom.left = ${after.task.titleVsZoomLeft}px`,
+  );
+
   console.log(
-    `  见：标题可用宽 ${after.title.width}px（截断=${after.titleTruncated}）· 首行右缘余量 ${after.rightGap}px · 元数据行溢出 ${after.metaOverflow}px`,
+    `  见：Workflow 标题可用宽 ${after.title.width}px（截断=${after.titleTruncated}）· 次行净省 ${+(after.metaContentRight - after.firstRowContentRight).toFixed(2)}px`
+      + ` / TaskCard 标题可用宽 ${after.task.title ? after.task.title.width : null}px（截断=${after.task.titleTruncated}）· 次行净省 ${+((after.task.metaContentRight ?? 0) - (after.task.titleRowContentRight ?? 0)).toFixed(2)}px`,
   );
 
   let before = null;
@@ -226,19 +411,36 @@ app.whenReady().then(async () => {
     before = await win.webContents.executeJavaScript(MEASURE);
     const shotBefore = path.join(WORK, 'before.png');
     fs.writeFileSync(shotBefore, (await win.webContents.capturePage()).toPNG());
-    console.log('\n=== 修复前标记（导轨缩进 + 行内 px-2 + 行尾 chevR）===');
-    console.log('  ' + JSON.stringify(before));
+    console.log('\n=== 修复前标记（导轨缩进 + 行内 px-2 + 行尾 chevR + ⤢ 纵向贯穿）===');
+    console.log('  Workflow: ' + JSON.stringify(before));
+    console.log('  TaskCard: ' + JSON.stringify(before.task));
     const deltaBefore = +(before.iconSlot.left - before.phaseArrow.left).toFixed(2);
+    check('自检 ①：缩进复刻后左缘判据必须转红（残差 28px）', Math.abs(deltaBefore) > 0.5, `delta=${deltaBefore}`);
+    check('自检 ①：箭头复刻后「无行尾箭头」判据必须转红', before.chevronsInAgentRow > 0, `chevrons=${before.chevronsInAgentRow}`);
     check(
-      '自检：缩进复刻后左缘判据必须转红（残差 28px）',
-      Math.abs(deltaBefore) > 0.5,
-      `delta=${deltaBefore}`,
-    );
-    check('自检：箭头复刻后「无行尾箭头」判据必须转红', before.chevronsInAgentRow > 0, `chevrons=${before.chevronsInAgentRow}`);
-    check(
-      '自检：箭头 + 缩进确实吃掉标题宽度（复刻后标题可用宽必须变小）',
+      '自检 ①：箭头 + 缩进确实吃掉标题宽度（复刻后标题可用宽必须变小）',
       before.title.width < after.title.width,
       `after=${after.title.width} before=${before.title.width} 省下=${+(after.title.width - before.title.width).toFixed(2)}px`,
+    );
+    check(
+      '自检 ②：⤢ 改回弹性子项后「不侵入次行」判据必须转红（Workflow）',
+      before.zoomIntrudesMetaRow > 0.5,
+      `intrude=${before.zoomIntrudesMetaRow}px`,
+    );
+    check(
+      '自检 ②：⤢ 改回弹性子项后「不侵入次行」判据必须转红（TaskCard）',
+      before.task.zoomIntrudesMetaRow > 0.5,
+      `intrude=${before.task.zoomIntrudesMetaRow}px`,
+    );
+    check(
+      '自检 ②：⤢ 纵向贯穿确实吃掉次行宽度（复刻后次行让位必须变大）',
+      before.metaClearance > (after.metaClearance ?? 0) + 20,
+      `after=${after.metaClearance} before=${before.metaClearance} 省下=${+(before.metaClearance - (after.metaClearance ?? 0)).toFixed(2)}px`,
+    );
+    check(
+      '自检 ②：⤢ 改回弹性子项后标题可用宽必须变小（首行让位被撤回）',
+      before.task.title.width < after.task.title.width,
+      `after=${after.task.title.width} before=${before.task.title.width}`,
     );
   }
 

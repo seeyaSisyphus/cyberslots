@@ -16,11 +16,24 @@
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import MessageItem from './MessageItem';
 import type { UnifiedMessage } from '../../../../src/shared/types';
+import { clearWorkflowCardState } from '@shared/workflowCardState';
+import MessageList from './MessageList';
+import { useChatStore } from '../store/chatStore';
 
+const PERSIST_SESSION = 's-wf-persist';
+afterEach(() => clearWorkflowCardState());
+
+beforeEach(() => {
+  useChatStore.setState({ settings: { language: 'zh' } } as never);
+  window.cyberslots = new Proxy(
+    { turnUsageCosts: vi.fn(async () => []) },
+    { get: (target, key) => key in target ? target[key as keyof typeof target] : () => Promise.resolve(undefined) },
+  ) as unknown as typeof window.cyberslots;
+});
 describe('桌面端动态工作流卡接线', () => {
   it('toolKind=workflow 渲染 WorkflowCard（phase + agent 可见），不落到 ToolLine', async () => {
     const host = document.createElement('div');
@@ -330,6 +343,77 @@ describe('桌面端动态工作流卡接线', () => {
     }
   });
 
+  it('成员「复用结果」微标：词面避开用量口径的「缓存命中」，且桌面端挂 Tip 解释（契约 203）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const wfMsg: UnifiedMessage = {
+      id: 'm-wf-cached',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-cached',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'reuse-run',
+      status: 'in_progress',
+      content: {
+        workflow: {
+          name: 'reuse-run',
+          status: 'in_progress',
+          phases: [
+            {
+              title: 'Sweep',
+              agents: [
+                { id: 'c1', label: 'sweep:electron-shell', state: 'done', cached: true },
+                { id: 'c2', label: 'sweep:desktop-ui', state: 'done' },
+              ],
+            },
+          ],
+          agentsTotal: 2,
+          agentsDone: 2,
+        },
+      },
+      createdAt: Date.now(),
+    };
+
+    try {
+      await act(async () => {
+        root.render(<MessageItem msg={wfMsg} sessionId="test-session" />);
+      });
+
+      // ① 词面：必须出现新微标，且**整卡**不得再出现「缓存命中」——那是用量口径
+      //    （provider prompt/KV 前缀缓存：请求真发了、只是便宜），与「本成员根本没执行」
+      //    是两件事。断言取「整卡一律不得出现」而非只查该 span，避免别处回抄。
+      expect(host.textContent, 'cached 成员必须出「复用结果」微标').toContain('复用结果');
+      expect(host.textContent, '「缓存命中」属用量口径，workflow 卡内不得复用该词').not.toContain('缓存命中');
+      // ② 精确落在 cached 那一行：非 cached 成员不得带该微标（判据不是「卡片里出现过」）。
+      const rows = [...host.querySelectorAll('button')].filter((b) => (b.textContent ?? '').includes('sweep:'));
+      const cachedRow = rows.find((b) => (b.textContent ?? '').includes('sweep:electron-shell'));
+      const plainRow = rows.find((b) => (b.textContent ?? '').includes('sweep:desktop-ui'));
+      expect(cachedRow?.textContent, 'cached 成员行必须带微标').toContain('复用结果');
+      expect(plainRow?.textContent, '未命中成员行不得带微标').not.toContain('复用结果');
+
+      // ③ Tip 接线：悬停**微标本身**（Tip 的 cloneElement 注入落在它这个 span 上，
+       //    不是整行 button）后 portal 出解释文案。删掉 <Tip> 包裹即转红。
+      const badge = [...cachedRow!.querySelectorAll('span')].find((s) => s.textContent === '复用结果');
+      expect(badge, '微标必须是 Tip 的触发元素').toBeTruthy();
+      await act(async () => {
+        badge!.dispatchEvent(new MouseEvent('pointerover', { bubbles: true }));
+        badge!.dispatchEvent(new Event('pointerenter', { bubbles: true }));
+      });
+      await act(async () => {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 450);
+        await promise;
+      });
+      expect(document.body.textContent, '必须 portal 出「复用结果」的解释 Tip').toContain('直接复用已保存的结果');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it('卡头升维（24px 星轨星芒圆片）+ 刚性列对齐 + 结构化展开卡片（契约 29 / 43）', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -488,4 +572,88 @@ describe('桌面端动态工作流卡接线', () => {
     root.unmount();
     host.remove();
   });
+  it('卡级折叠仍保留阶段摘要；阶段开合跨折叠与重挂载保持；新增 phase 默认展开', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const workflow = (status: 'in_progress' | 'completed', phases: Array<{ title: string; agents: Array<{ id: string; label: string; state: 'running' }> }>): UnifiedMessage => ({
+      id: 'm-wf-persist',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-persist',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'persist-test',
+      status,
+      createdAt: Date.now(),
+      content: {
+        workflow: {
+          name: 'persist-test',
+          status,
+          phases,
+          agentsTotal: phases.reduce((n, phase) => n + phase.agents.length, 0),
+          agentsDone: 0,
+        },
+      },
+    });
+    const user: UnifiedMessage = { id: 'u-persist', turnId: 1, kind: 'user', text: 'request', createdAt: Date.now() };
+    const end: UnifiedMessage = { id: 'end-persist', turnId: 1, kind: 'turn_end', createdAt: Date.now(), durationMs: 5000, stopReason: 'completed' };
+    const phases = [
+      { title: 'Phase A', agents: [{ id: 'agent-a', label: 'LABEL-A', state: 'running' as const }] },
+      { title: 'Phase B', agents: [{ id: 'agent-b', label: 'LABEL-B', state: 'running' as const }] },
+    ];
+    /** 折叠是过渡动画（Collapsible 卸载前保留子树 ~240ms）：等动画收口再断内容。 */
+    const settleCollapse = async (): Promise<void> => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 320));
+      });
+    };
+    const phaseButton = (title: string): HTMLButtonElement =>
+      [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((button) => button.textContent?.includes(title))!;
+    const cardHead = (): HTMLButtonElement =>
+      [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((button) => button.textContent?.includes('persist-test'))!;
+
+    await act(async () => root.render(<MessageList sessionId={PERSIST_SESSION} messages={[user, workflow('in_progress', phases)]} />));
+    // 折叠阶段 A：其 step 行随之收起，阶段 B 的 step 行不受影响。
+    await act(async () => phaseButton('Phase A').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(phaseButton('Phase A').getAttribute('aria-expanded')).toBe('false');
+    await settleCollapse();
+    expect(host.textContent).not.toContain('LABEL-A');
+    expect(host.textContent).toContain('LABEL-B');
+
+    // 卡级折叠：阶段摘要行仍在，step 行全部收起。
+    await act(async () => cardHead().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(host.textContent).toContain('Phase A');
+    await settleCollapse();
+    expect(host.textContent).toContain('Phase B');
+    expect(host.textContent).not.toContain('LABEL-B');
+
+    // 回合封闭 → 卡折进 Worked for → 展开后开合偏好原样恢复。
+    await act(async () => root.render(<MessageList sessionId={PERSIST_SESSION} messages={[user, workflow('completed', phases), end]} />));
+    expect(host.textContent).toContain('Worked for');
+    await act(async () => {
+      [...host.querySelectorAll('button')].find((button) => button.textContent?.includes('Worked'))?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(phaseButton('Phase A').getAttribute('aria-expanded')).toBe('false');
+    await settleCollapse();
+    expect(host.textContent).not.toContain('LABEL-A');
+    // 卡级开合同样跨折叠恢复（重挂载后仍是折叠态）——重开卡才能看到其余 step 行。
+    expect(host.textContent).not.toContain('LABEL-B');
+    await act(async () => cardHead().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await settleCollapse();
+    expect(host.textContent).toContain('LABEL-B');
+
+    // 动态新增 phase：新分组默认展开，既有折叠偏好不受影响。
+    const updated = workflow('completed', [
+      ...phases,
+      { title: 'Phase C', agents: [{ id: 'agent-c', label: 'LABEL-C', state: 'running' as const }] },
+    ]);
+    await act(async () => root.render(<MessageList sessionId={PERSIST_SESSION} messages={[user, updated, end]} />));
+    expect(host.textContent).toContain('LABEL-C');
+    expect(phaseButton('Phase A').getAttribute('aria-expanded')).toBe('false');
+    expect(host.textContent).not.toContain('LABEL-A');
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
 });

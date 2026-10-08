@@ -1,18 +1,24 @@
 /**
- * 一次性探针（用完即删）：真实渲染手机端 WorkflowCard，按像素量「子代理行左缘」。
+ * 一次性探针（用完即删）：真实渲染手机端 WorkflowCard 与子代理 TaskCard，按像素量几何。
  *
- * 为什么必须实测：jsdom 无排版引擎，`getBoundingClientRect` 恒为零 —— 「子代理 loading
- * 图标左缘是否与阶段行箭头左缘同列」「省下多少可用宽度」都只能在 Electron 离屏里量。
+ * 为什么必须实测：jsdom 无排版引擎，`getBoundingClientRect` 恒为零 —— 「⤢ 是否与标题行
+ * 水平对齐」「次行是否贯穿到行右缘」「标题是否钻到图标底下」都只能在 Electron 离屏里量。
  *
- * 「能红」自检由探针在**活 DOM** 上复刻修复前标记（给列表容器加回 `ml-[6px] border-l-2 pl-3`、
- * 给行按钮加回 `px-2`、行尾插回 chevR），再复测 —— 判据必须转红（契约 203）。
+ * 覆盖两组判据：
+ *   ① 契约 375（2026-10-07）：子代理行左缘零缩进 —— 图标槽与阶段行箭头槽同列（残差 0.0px）、
+ *      行尾不挂展开箭头。
+ *   ② 契约 381（2026-10-08）：⤢ 上提至标题行 —— ⤢ 图标中心与标题行中心同轴、⤢ 纵向不侵占
+ *      次行、次行右缘贯穿到行右缘、标题右缘不越过 ⤢ 热区左缘。
+ *
+ * 「能红」自检由探针在**活 DOM** 上复刻修复前标记（导轨缩进 + 行内 px-2 + 行尾 chevR；
+ * ⤢ 改回 `alignSelf: stretch` 的弹性子项），再复测 —— 判据必须转红（契约 203）。
  */
 import { createRoot } from 'react-dom/client';
 
 import { ToolStandalone } from '../mobile/src/components/TurnParts';
 
 /** 一个阶段、若干子代理：标题/元数据够长，好让「腾出空间」在像素上可见。 */
-const msg = {
+const wfMsg = {
   kind: 'tool_call',
   id: 'm-wf-probe',
   turnId: 1,
@@ -47,5 +53,28 @@ const msg = {
   },
 } as never;
 
-const host = document.getElementById('root');
-if (host) createRoot(host).render(<ToolStandalone msg={msg} />);
+/** 子代理 TaskCard：卡头两行（标题行 + 徽标行）+ 右端 ⤢ —— 与 Workflow 行同款判据。 */
+const taskMsg = {
+  kind: 'tool_call',
+  id: 'm-task-probe',
+  turnId: 1,
+  title: '子代理任务标题标记-长标题用于量可用宽度',
+  toolKind: 'task',
+  toolName: 'Task',
+  status: 'in_progress',
+  createdAt: 1,
+  task: {
+    subagent: { agentType: 'impl-reviewer', model: 'k3-256k-长模型名' },
+    taskPrompt: 'TASK_PROMPT_TEXT',
+    progress: {
+      line: '正在执行中',
+      transcript: [{ seq: 1, kind: 'text', text: 'TRANSCRIPT_BODY' }],
+    },
+  },
+} as never;
+
+const wfHost = document.getElementById('root');
+if (wfHost) createRoot(wfHost).render(<ToolStandalone msg={wfMsg} />);
+
+const taskHost = document.getElementById('task-root');
+if (taskHost) createRoot(taskHost).render(<ToolStandalone msg={taskMsg} />);

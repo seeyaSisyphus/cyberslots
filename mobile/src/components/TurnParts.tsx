@@ -844,7 +844,12 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
                   return (
                     <div key={agent.id} className="group">
-                      <div className="flex items-stretch rounded-lg transition-colors hover:bg-bg-hover/60">
+                      {/* 放大按钮**只占首行**（绝对定位于首行右端，见下方注释）：行容器因此必须是
+                          定位上下文。此前 ⤢ 是 `alignSelf: stretch` 的弹性子项，纵向贯穿两行 ——
+                          次行的「执行过程预览 / 模型名 / tokens / 耗时」被它恒定吃掉 27px
+                          （用户 2026-10-08 截图裁决「放大按钮提到标题那行水平对齐，不占用第二行
+                          空间」）。 */}
+                      <div className="relative flex items-stretch rounded-lg transition-colors hover:bg-bg-hover/60">
                         <button
                           type="button"
                           onClick={() => {
@@ -859,8 +864,13 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                               行尾**不挂**展开箭头（用户 2026-10-07 裁决，与子代理任务卡 TaskCard 的
                               「动作去重」同款，契约 236）：整行点击即展开/收起，箭头既冗余又吃掉
                               标题空间；开合态由展开卡片的出现本身表达，`aria-expanded` 照旧对外暴露。
-                              左内边距由 px-2 收敛为 0：图标槽与阶段行箭头同列起排（见上方容器注释）。 */}
-                          <div className="flex items-center gap-2 min-w-0">
+                              左内边距由 px-2 收敛为 0：图标槽与阶段行箭头同列起排（见上方容器注释）。
+                              `h-5`（20px）把首行钉成定高带：⤢ 的 28px 热区（触控下限，契约
+                              296/346）居中于此带时，上缘落在行内边距、下缘正好与次行顶缘齐平 ——
+                              既不越入次行，也不必把行撑高。`pr-5`（20px）+ 按钮 `pr-2`（8px）=
+                              28px，正好等于 ⤢ 热区宽：标题内容右缘与热区左缘严格齐平（残差 0px），
+                              标题绝不钻到图标底下；次行不加任何右让位，故贯穿到按钮内容右缘。 */}
+                          <div className="flex h-5 items-center gap-2 min-w-0 pr-5">
                             <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center text-ink-faint">
                               {agent.state === 'running' ? (
                                 <BrandSpinner size={11} />
@@ -880,7 +890,8 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                             )}
                           </div>
 
-                          {/* 次行：对齐于文字首列（pl-[22px]，契约 11 / 236），整洁串联各项元数据 */}
+                          {/* 次行：对齐于文字首列（pl-[22px]，契约 11 / 236），整洁串联各项元数据。
+                              **贯穿到行右缘**（无右让位）—— 这正是 ⤢ 上提首行换来的空间。 */}
                           <div className="mt-1 flex items-center gap-2 pl-[22px] font-mono text-[9.5px] text-ink-faint">
                             {agent.state === 'running' && agent.lastToolSummary && (
                               <span className="min-w-0 max-w-[110px] truncate text-ink-faint/80">
@@ -898,6 +909,9 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                             {durText && (
                               <span className="tabular-nums">{durText}</span>
                             )}
+                            {/* 「未真正执行、直接复用已保存结果」微标（词面刻意避开「缓存命中」——
+                                那个词在本产品已属用量口径，见桌面同处注释）。手机端**无 hover**，
+                                故不加 Tip（桌面专属组件），只保留自解释的短词面。 */}
                             {agent.cached && (
                               <span className="text-accent font-sans">{t('workflowCached')}</span>
                             )}
@@ -907,8 +921,13 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                           </div>
                         </button>
 
-                        {/* 过程流抽屉直达入口：幽灵放大图标（与 TaskCard 卡头同构，契约 236）；
-                            与行按钮平级非嵌套，热区纵向撑满（≥36px），点击打开全屏贴底大抽屉。 */}
+                        {/* 过程流抽屉直达入口：幽灵放大图标（与 TaskCard 卡头同构，契约 236）。
+                            **绝对定位于首行右端**（不再是纵向贯穿的弹性子项）—— 与首行标题水平
+                            对齐：首行 `h-5` 20px、起点 py-1.5 6px ⇒ 行心 16px；热区 `h-7` 28px
+                            （触控下限，契约 296/346）居中于此带 ⇒ `top-0.5` 2px，图标中心
+                            2 + 14 = 16px（残差 0.0px），热区下缘 30px 正好落在次行顶缘
+                            （6 + 20 + mt-1 4 = 30）—— **不占第二行任何空间**。
+                            与行按钮平级非嵌套；点击打开全屏贴底大抽屉。 */}
                         <button
                           type="button"
                           aria-label={t('workflowViewProcess')}
@@ -917,8 +936,7 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                             haptics.impact('light');
                             setExecAgent({ id: agent.id, label: agent.label });
                           }}
-                          className="flex shrink-0 items-center justify-center px-2 text-ink-faint active:text-accent active:scale-95"
-                          style={{ alignSelf: 'stretch' }}
+                          className="absolute right-0 top-0.5 flex h-7 w-7 items-center justify-center text-ink-faint active:text-accent active:scale-95"
                         >
                           <Ic name="maximize" size={11} />
                         </button>
@@ -1310,6 +1328,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
   const hasBottomContent = !!progressLine || !!activity || (open && hasDetail);
   const showSweep = active && hasBottomContent;
+  // 过程流放大入口的显隐（与下方渲染条件同源，故提为单一判据）：它决定首行要为右端
+  // 28px 热区让出多少宽度 —— 无入口时不留任何空隙（不白吃标题宽度）。
+  const hasZoom = transcript.length > 0 || !!taskView?.taskPrompt || taskView?.transcriptDeferred
+    || taskView?.eventsDeferred || taskView?.tailDeferred;
 
   return (
     <div
@@ -1319,9 +1341,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           : 'border-line bg-bg-panel/60'
       }`}
     >
-      {/* 头部行：整行按钮（点击展开/收起卡片）+ 右侧放大按钮并列（点击直接进入全屏大抽屉）。
-          card-sweep 底缘流动金线仅在分行时挂在满宽父容器上，保证光效完整流动至最右侧（含放大按钮下方）。 */}
-      <div className={`flex items-stretch ${showSweep ? 'card-sweep' : ''}`}>
+      {/* 头部行：整行按钮（点击展开/收起卡片）+ 右端放大按钮（点击直接进入全屏大抽屉）。
+          card-sweep 底缘流动金线仅在分行时挂在满宽父容器上，保证光效完整流动至最右侧（含放大按钮下方）。
+          `relative`：放大按钮**绝对定位于首行**（见下方注释），本容器是它的定位上下文。 */}
+      <div className={`relative flex items-stretch ${showSweep ? 'card-sweep' : ''}`}>
       <button
         type="button"
         onClick={() => hasDetail && openWithBody()}
@@ -1391,7 +1414,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         </span>
         {/* 标题（第一行独占空间）+ 自适应元数据（有角色/模型时出第二行，无则纯净单行） */}
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
+          {/* `h-5`（20px）把标题行钉成定高带（与 Workflow 子代理行同款）：⤢ 的 28px 热区
+              （`h-7`，触控下限，契约 296/346）居中于此带时上下各探出 4px —— 上缘落在卡头
+              内边距里，**不把卡头撑高**；下缘正好落在徽标行顶缘（8 + 20 + mt-1 4 = 32），
+              故不占徽标行任何空间。`pr-4`（16px）+ 按钮 `px-3`（12px）= 28px，正好等于
+              ⤢ 热区宽：标题内容右缘与热区左缘严格齐平（残差 0px），标题绝不钻到图标底下。
+              徽标行**不加**右让位，故贯穿到按钮内容右缘 —— 这正是 ⤢ 上提换来的空间。 */}
+          <div className={`flex h-5 items-center gap-1.5 ${hasZoom ? 'pr-4' : ''}`}>
             <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
               {msg.title || t('subagentTask')}
             </span>
@@ -1446,8 +1475,15 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           )}
         </div>
       </button>
-      {/* 子代理过程流放大入口：右侧唯一动作按钮，与展开解耦，点击打开全屏贴底大抽屉 */}
-      {(transcript.length > 0 || !!taskView?.taskPrompt || taskView?.transcriptDeferred || taskView?.eventsDeferred || taskView?.tailDeferred) && (
+      {/* 子代理过程流放大入口：右端唯一动作按钮，与展开解耦，点击打开全屏贴底大抽屉。
+          **绝对定位于标题行**（不再纵向贯穿两行）：此前它是 `alignSelf: stretch` 的弹性子项，
+          徽标行被它恒定吃掉约 36px（用户 2026-10-08 截图裁决「放大按钮提到标题那行水平对齐，
+          不占用第二行空间。这样第二行的时间等可以往右放，给左侧的执行过程预览和模型名留出
+          空间」）。与标题行水平对齐：卡头 py-2 8px + 标题行 `h-5` 20px ⇒ 行心 18px；热区
+          `h-7` 28px（触控下限，契约 296/346）居中于此带 ⇒ `top-1` 4px，图标中心 4 + 14
+          = 18px（残差 0.0px）；热区下缘 32px 正好落在徽标行顶缘（8 + 20 + mt-1 4 = 32），
+          故**不占徽标行任何空间**，也不把卡头撑高。 */}
+      {hasZoom && (
         <span
           role="button"
           tabIndex={0}
@@ -1462,8 +1498,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               openSheet();
             }
           }}
-          className="flex shrink-0 items-center justify-center px-2.5 text-ink-faint active:text-ink"
-          style={{ alignSelf: 'stretch' }}
+          className="absolute right-0 top-1 flex h-7 w-7 items-center justify-center text-ink-faint active:text-ink"
         >
           {/* 取回中只替换既有 13px 图标的内容：不新增行/容器，几何零变化。 */}
           {bodyLoading ? <BrandSpinner size={13} color="var(--accent)" /> : <Ic name="maximize" size={13} />}

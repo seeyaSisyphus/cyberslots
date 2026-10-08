@@ -280,6 +280,59 @@ describe('手机端动态工作流卡接线', () => {
     expect(text, '终态不得残留恒等的 3/3 分数').not.toContain('3/3');
   });
 
+  it('成员「复用结果」微标：与桌面同词面，且非 cached 成员不得带（契约 206 / 375）', async () => {
+    root = createRoot(host);
+    const twoAgents: ToolCallMsg = {
+      ...WF,
+      status: 'completed',
+      workflow: {
+        ...WF.workflow!,
+        status: 'completed',
+        phases: [
+          {
+            title: 'Sweep',
+            agents: [
+              { id: 'c1', label: 'sweep:electron-shell', state: 'done', cached: true },
+              { id: 'c2', label: 'sweep:desktop-ui', state: 'done' },
+            ],
+          },
+        ],
+        agentsTotal: 2,
+        agentsDone: 2,
+      },
+    };
+    await act(async () => {
+      root.render(<ToolStandalone msg={twoAgents} />);
+    });
+
+    // ① 词面：手机端与桌面**同词面**（词典各自持有，措辞可分叉但此键刻意不分叉 ——
+    //    「没跑、复用结果」在两端是同一件事，分叉只会让同一状态有两种说法）。
+    //    整卡一律不得出现「缓存命中」——那是用量口径（请求真发了、只是便宜）。
+    const text = host.textContent ?? '';
+    expect(text, 'cached 成员必须出「复用结果」微标').toContain('复用结果');
+    expect(text, '「缓存命中」属用量口径，workflow 卡内不得复用该词').not.toContain('缓存命中');
+
+    // ② 精确落在 cached 那一行：非 cached 成员不得带（判据不是「卡片里出现过」）。
+    //    定位方式：先取**该成员自己的行按钮**（label 在首行），再在其子树内取次行
+    //    元数据行（`pl-[22px]`）。不能直接 `querySelectorAll('div.pl-[22px]')` 后按
+    //    文本找 —— 元数据行不含 label，找不到；也不能取任意 div（会命中整卡祖先，
+    //    断言恒假，评审：首版就是这么假绿的）。
+    const rowOf = (label: string): HTMLElement | undefined =>
+      [...host.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(label));
+    const metaRowOf = (label: string): Element | null =>
+      rowOf(label)?.querySelector('div.pl-\\[22px\\]') ?? null;
+    const cachedRow = metaRowOf('sweep:electron-shell');
+    const plainRow = metaRowOf('sweep:desktop-ui');
+    expect(cachedRow, 'cached 成员的次行元数据行必须存在').toBeTruthy();
+    expect(plainRow, '未命中成员的次行元数据行必须存在').toBeTruthy();
+    expect(cachedRow?.textContent, 'cached 成员行必须带微标').toContain('复用结果');
+    expect(plainRow?.textContent, '未命中成员行不得带微标').not.toContain('复用结果');
+
+    // ③ 手机端**刻意不挂 Tip**（触屏无 hover；Tip 是桌面专属组件，ui-guard 扫描范围
+    //    也只含桌面渲染层）—— 钉住不出现 role=tooltip，防止有人照抄桌面写法。
+    expect(document.querySelector('[role="tooltip"]'), '手机端不得出现 Tip 浮层').toBeNull();
+  });
+
   it('agent 耗时走 fmtDurationShort（>=60s 转 Nm Ns，契约 241），且运行中显示当前工具', async () => {
     root = createRoot(host);
     const done: ToolCallMsg = {

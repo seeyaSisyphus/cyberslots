@@ -318,7 +318,7 @@ export const zh: MobileTranslations = {
   workflowProcessMissing: '执行过程记录已被清理。',
   workflowProcessUnavailable: '本次未获得执行过程记录。',
   workflowProcessTooLarge: '执行过程记录过大，仅展示尾部最近内容。',
-  workflowCached: '缓存命中',
+  workflowCached: '复用结果',
   teamRoster: '协作网络',
   teamSubagents: '{n} 子代理',
   teamPeers: '{n} 对等会话',
