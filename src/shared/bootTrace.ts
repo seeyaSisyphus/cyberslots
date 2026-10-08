@@ -175,20 +175,25 @@ export function classifyPrevBoot(prev: BootRecord | null, ctx: BootClassifyCtx):
     return { outcome: 'unknown', confidence: 'low' };
   }
 
-  // 2. 正常卸载（pagehide 跑到过）→ clean。这是唯一确定性证据。
-  if (prev.ended === 'clean') return { outcome: 'clean', confidence: 'high' };
-
-  // 3. 曾可用（到达 auth_ok）**但没有正常卸载痕迹**：
-  //    分两种，必须区分（2026-09-30 真机修正）。
+  // 2. 到过 ready（⇒ 必然到过 auth_ok）的页面是怎么结束的。
   //
-  //    原判据是「reachedAuthOk → clean」，过于宽松：它假设「曾可用 ⇒ 用户自己关的」。
-  //    但真机实测存在成串的「连上并认证成功、只活 3–6 秒、然后无痕消失」
-  //    （如 09:03:26/09:03:59/09:04:22/09:05:47 四次连击），用户视角就是
-  //    「打开了、能用一下、然后自己没了」—— 这正是用户报的闪退，却被原判据放过。
+  //    **`ended === 'clean'` 不能单独作为「正常」的证据**（2026-10-07 真机修正）。
+  //    `endBoot()` 的前置只有「到达过 ready」，而真机认证成功只要 ~200ms —— 于是一个
+  //    「打开、连上、3 秒后被拆掉」的页面同样带着 `ended='clean'`，被旧判据无条件当
+  //    「用户自己关的」吞掉。实测：15:50 后 24 次连接里 9 次存活 <10s，而
+  //    `mobile boot verdict` **一条都没有** —— 整类症状对取证完全不可见。
+  //    （写这两个条件是冗余的：`ended='clean'` 蕴含 `ready`，而 `ready` 记在
+  //    `auth_ok` 之后 ⇒ 蕴含 `reachedAuthOk`；并列写出来是为了标明两条写入路径。）
   //
-  //    区分依据：进过后台（hiddenAt 有值）说明用户主动切走、之后被系统回收 = 正常；
-  //    从未进后台就无痕消失 = 前台被杀 = 异常。
-  if (prev.reachedAuthOk === true) {
+  //    区分依据仍是 `hiddenAt`：pagehide 之前**先进入过后台**说明用户主动离开
+  //    （切应用 / 锁屏 / 打开最近任务都会先触发 visibilitychange→hidden），之后被系统
+  //    回收属正常；**从未进后台就 pagehide** = 页面在前台被拆掉（Activity 被结束 /
+  //    渲染进程被回收前的通告）—— 用户视角正是「打开后自己关了」。
+  //
+  //    已知取舍：用户在**前台**直接按返回键结束 Activity（不经过 hidden）也会落进
+  //    crash-suspect。verdict 带 `heartbeatAt` / `hbStopped`，可据此人工区分
+  //    「刚起来就没」与「用了很久才没」。
+  if (prev.reachedAuthOk === true || prev.ended === 'clean') {
     if (typeof prev.hiddenAt === 'number' && Number.isFinite(prev.hiddenAt)) {
       return { outcome: 'backgrounded', confidence: 'high' };
     }
@@ -319,9 +324,21 @@ export function slimBootRecord(rec: BootRecord): BootRecord {
       : {},
     lastMark: rec.lastMark,
     lastMarkAt: rec.lastMarkAt,
+    // activationStart 是**分类输入**（>0 ⇒ bfcache/prerender 恢复 ⇒ unknown），
+    // 丢掉它会让降级记录与原件不同判（审核 S2）。navType 不在瘦身白名单里 ——
+    // 分类读的是 `ctx.navType`，`prev.navType` 只进上报载荷，配额紧张时可以不保。
+    ...(typeof rec.activationStart === 'number' ? { activationStart: rec.activationStart } : {}),
     ...(rec.reachedAuthOk ? { reachedAuthOk: true as const } : {}),
     ...(rec.ended ? { ended: 'clean' as const } : {}),
     ...(typeof rec.hiddenAt === 'number' ? { hiddenAt: rec.hiddenAt } : {}),
+    // 存活/内存证据也必须跟着降级走：它们是 verdict 里**唯一**能回答「谁拆掉了页面」的
+    // 字段（见 mobile/src/log/bootTrace.ts 的心跳镜像）。丢掉后记录还在、结论却读不出来，
+    // 与「降级不得改变语义」相悖。五者合计约 60 字符，相对 RECORD_MAX_CHARS 微不足道。
+    ...(typeof rec.heartbeatAt === 'number' ? { heartbeatAt: rec.heartbeatAt } : {}),
+    ...(typeof rec.heartbeats === 'number' ? { heartbeats: rec.heartbeats } : {}),
+    ...(typeof rec.heapPeakMb === 'number' ? { heapPeakMb: rec.heapPeakMb } : {}),
+    ...(typeof rec.deviceMemory === 'number' ? { deviceMemory: rec.deviceMemory } : {}),
+    ...(rec.hbStopped ? { hbStopped: rec.hbStopped } : {}),
   };
 }
 

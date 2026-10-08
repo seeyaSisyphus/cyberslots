@@ -54,14 +54,31 @@ describe('classifyPrevBoot — 分类矩阵', () => {
     expect(classifyPrevBoot(rec({ lastMarkAt: -1 }), ctx()).outcome).toBe('unknown');
   });
 
-  it('正常卸载（ended=clean）→ clean', () => {
-    expect(classifyPrevBoot(rec({ ended: 'clean' }), ctx())).toEqual({ outcome: 'clean', confidence: 'high' });
-  });
-
-  it('曾可用 + 正常卸载 → clean', () => {
+  it('★ 曾可用 + 正常卸载但**从未进后台** → crash-suspect（2026-10-07 真机修正的核心锚点）', () => {
+    // 「到过 ready 就算正常结束」是错的：真机认证成功只要 ~200ms，于是「打开、连上、
+    // 3 秒后被拆掉」的页面同样带 ended='clean'，被旧判据整类吞成 clean ——
+    // 实测 15:50 后 24 次连接里 9 次存活 <10s，而 verdict 一条都没有。
     expect(
       classifyPrevBoot(rec({ reachedAuthOk: true, ended: 'clean', lastMarkAt: 30 }), ctx()).outcome,
-    ).toBe('clean');
+    ).toBe('crash-suspect');
+  });
+
+  it('曾可用 + 正常卸载且**先进入过后台** → backgrounded（用户主动离开后被回收，正常）', () => {
+    expect(
+      classifyPrevBoot(rec({ reachedAuthOk: true, ended: 'clean', hiddenAt: 30, lastMarkAt: 30 }), ctx()).outcome,
+    ).toBe('backgrounded');
+  });
+
+  it('旧版本写入的记录（无 reachedAuthOk 字段、只有 ended=clean）→ 同样不得判 clean', () => {
+    // 记录跨版本持久化在 localStorage：升级前的记录可能没有 reachedAuthOk。
+    // 判据里保留 `ended === 'clean'` 这条并列条件，正是为了不把这批旧记录漏成 clean
+    // （缺 marks[connect_intent] 会一路落到第 5 条被判 clean）。
+    const legacy = rec({
+      ended: 'clean',
+      lastMarkAt: 1200,
+      marks: { [BOOT_MARKS.connectIntent]: 200, [BOOT_MARKS.wsOpen]: 900 },
+    });
+    expect(classifyPrevBoot(legacy, ctx()).outcome).not.toBe('clean');
   });
 
   it('曾可用但**无卸载痕迹、也从未进后台** → crash-suspect（真机「用几秒就没了」形态）', () => {
@@ -280,7 +297,17 @@ describe('shouldReportVerdict — 流量自保', () => {
 describe('slimBootRecord — 配额满时的降级形态', () => {
   it('保留分类必需字段（lastMarkAt 是主证据，绝不能丢）', () => {
     const slim = slimBootRecord(
-      rec({ reachedAuthOk: true, ended: 'clean', hiddenAt: 300, errors: [{ at: 1, scope: 'x', message: 'y' }] }),
+      rec({
+        reachedAuthOk: true,
+        ended: 'clean',
+        hiddenAt: 300,
+        heartbeatAt: 43_210,
+        heartbeats: 172,
+        heapPeakMb: 812.5,
+        deviceMemory: 8,
+        hbStopped: 'unload',
+        errors: [{ at: 1, scope: 'x', message: 'y' }],
+      }),
     );
     expect(slim.lastMarkAt).toBe(120);
     expect(slim.lastMark).toBe(BOOT_MARKS.wsOpen);
@@ -289,22 +316,41 @@ describe('slimBootRecord — 配额满时的降级形态', () => {
     expect(slim.hiddenAt).toBe(300);
     // 瘦身：不带错误明细
     expect(slim.errors).toBeUndefined();
+    // 存活/内存证据必须跟着降级走：它们是 verdict 里唯一能回答「谁拆掉了页面」的字段，
+    // 丢掉后记录还在、结论却读不出来（与「降级不得改变语义」相悖）。
+    expect(slim.heartbeatAt).toBe(43_210);
+    expect(slim.heartbeats).toBe(172);
+    expect(slim.heapPeakMb).toBe(812.5);
+    expect(slim.deviceMemory).toBe(8);
+    expect(slim.hbStopped).toBe('unload');
   });
 
-  it('瘦身后仍可被 classifyPrevBoot 正确分类（降级不得改变语义）', () => {
-    // 正常卸载：瘦身保住了 ended
-    const clean = rec({ reachedAuthOk: true, ended: 'clean' });
-    expect(classifyPrevBoot(slimBootRecord(clean), ctx()).outcome).toBe('clean');
-    // 后台回收：瘦身保住了 hiddenAt
-    const bg = rec({ reachedAuthOk: true, hiddenAt: 4000, lastMarkAt: 4000 });
-    expect(classifyPrevBoot(slimBootRecord(bg), ctx()).outcome).toBe('backgrounded');
-    // 打算连但没连上：瘦身保住了 connectIntent（否则会被降级成 clean 漏报）
-    const dead = rec({
-      marks: { [BOOT_MARKS.boot]: 10, [BOOT_MARKS.connectIntent]: 200 },
-      lastMark: BOOT_MARKS.connectIntent,
-      lastMarkAt: 200,
-    });
-    expect(classifyPrevBoot(slimBootRecord(dead), ctx()).outcome).toBe('crash');
+  it('瘦身后与原件**同判**（降级不得改变语义）—— 逐形态对照，不硬编码 outcome', () => {
+    // 不变量口径：`classify(slim(rec)) === classify(rec)`。比给每种形态硬编码一个
+    // outcome 更能挡住「瘦身丢了判据字段」这类回归 —— 硬编码会在判据演进后失真
+    // （本例第一形态在新判据下已从 clean 变成 crash-suspect）。
+    const cases: BootRecord[] = [
+      // 曾可用 + 正常卸载但从未进后台：前台被拆（2026-10-07 新增判据）
+      rec({ reachedAuthOk: true, ended: 'clean' }),
+      // 曾可用 + 先进入过后台：用户离开后被回收
+      rec({ reachedAuthOk: true, ended: 'clean', hiddenAt: 30, lastMarkAt: 30 }),
+      // 纯后台回收
+      rec({ reachedAuthOk: true, hiddenAt: 4000, lastMarkAt: 4000 }),
+      // 打算连但没连上（瘦身必须保住 connectIntent，否则会被降级成 clean 漏报）
+      rec({
+        marks: { [BOOT_MARKS.boot]: 10, [BOOT_MARKS.connectIntent]: 200 },
+        lastMark: BOOT_MARKS.connectIntent,
+        lastMarkAt: 200,
+      }),
+      // bfcache/prerender 恢复（瘦身必须保住 activationStart，否则同判不成立）
+      rec({ activationStart: 500, reachedAuthOk: true, hiddenAt: 30, lastMarkAt: 30 }),
+    ];
+    for (const c of cases) {
+      expect(
+        classifyPrevBoot(slimBootRecord(c), ctx()).outcome,
+        `瘦身与原件应同判：lastMark=${c.lastMark} hiddenAt=${String(c.hiddenAt)} activationStart=${String(c.activationStart)}`,
+      ).toBe(classifyPrevBoot(c, ctx()).outcome);
+    }
   });
 });
 

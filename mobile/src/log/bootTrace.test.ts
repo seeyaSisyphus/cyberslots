@@ -208,14 +208,78 @@ describe('bootTrace 采集层', () => {
     expect(pending[0]!.payload.outcome).toBe('crash');
   });
 
-  it('正常结束的上一条不进待上报缓冲', () => {
+  it('正常结束的上一条不进待上报缓冲（先进入过后台才算正常结束）', () => {
     startBoot();
     mark(BOOT_MARKS.authOk);
+    // 2026-10-07 起：到过 ready **不再**单独算正常结束 —— 真机认证只要 ~200ms，
+    // 「打开、连上、几秒后被拆掉」的页面同样带 ended='clean'，旧判据把它整类吞成
+    // clean（实测 15:50 后 24 次连接含 9 次短命、verdict 一条都没有）。
+    // 正常结束的必要条件是**先进入过后台**（用户主动离开：切应用 / 锁屏 / 开最近任务）。
+    mark(BOOT_MARKS.hidden);
     endBoot();
     __resetBootTraceForTest();
     startBoot();
     expect(takeBootVerdicts().length).toBe(0);
     expect(localStorage.getItem(HIST_KEY)).toBeNull();
+  });
+
+  it('★ 心跳镜像：真实记录带上存活/内存证据（2026-10-08 真机修正）', () => {
+    // 此前心跳五件套只在**合成记录**（boot0-…，死在 bundle 之前那类）里被消费，
+    // 「跑到 startBoot 之后才死」的页面 verdict 里这几个字段恒为 null、
+    // hypothesis 恒为 unknown —— 恰好把「谁拆掉了页面」最需要的证据丢了。
+    localStorage.setItem(
+      'cs_mobile_boot0',
+      JSON.stringify({ at: 111, navType: 'navigate', heartbeatAt: 43210, heartbeats: 172, heapPeakMb: 812.5, deviceMemory: 8 }),
+    );
+    startBoot();
+    // 卸载现场：内联探针先写下 hbStopped，随后我们的镜像抄进真实记录。
+    const b0 = JSON.parse(localStorage.getItem('cs_mobile_boot0')!) as Record<string, unknown>;
+    b0.hbStopped = 'unload';
+    localStorage.setItem('cs_mobile_boot0', JSON.stringify(b0));
+    window.dispatchEvent(new Event('pagehide'));
+
+    const cur = readCur()!;
+    expect(cur.heartbeatAt).toBe(43210);
+    expect(cur.heartbeats).toBe(172);
+    expect(cur.heapPeakMb).toBe(812.5);
+    expect(cur.deviceMemory).toBe(8);
+    expect(cur.hbStopped).toBe('unload');
+  });
+
+  it('快照已被下次导航覆盖 → 停表，不把别的页面的心跳记到自己头上', () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem(
+        'cs_mobile_boot0',
+        JSON.stringify({ at: 111, navType: 'navigate', heartbeatAt: 1000, heartbeats: 4 }),
+      );
+      startBoot();
+      expect(readCur()!.heartbeatAt).toBe(1000);
+      // 下一次导航覆盖了快照（at 变了）：镜像必须停表而不是把新页面的心跳抄过来。
+      localStorage.setItem(
+        'cs_mobile_boot0',
+        JSON.stringify({ at: 222, navType: 'navigate', heartbeatAt: 999999, heartbeats: 999 }),
+      );
+      vi.advanceTimersByTime(5000);
+      expect(readCur()!.heartbeatAt, '不得抄别的页面').toBe(1000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 到过 ready 但从未进后台就结束 → 进待上报缓冲（2026-10-07 真机修正）', () => {
+    // 这正是用户报的「打开、能用一下、然后自己没了」：认证成功、没有 hidden 痕迹。
+    startBoot();
+    mark(BOOT_MARKS.connectIntent);
+    mark(BOOT_MARKS.wsOpen);
+    mark(BOOT_MARKS.authOk);
+    mark(BOOT_MARKS.ready);
+    endBoot(); // pagehide 跑到过 → ended='clean'，但从未 hidden
+    __resetBootTraceForTest();
+    startBoot();
+    const pending = takeBootVerdicts();
+    expect(pending.length, '不得因为 ended=clean 就当成正常结束').toBe(1);
+    expect(pending[0]?.payload.outcome).toBe('crash-suspect');
   });
 
   it('死在模块加载前（导航链残留、startBoot 从未跑）→ 被抓到并上报（2026-09-30 真机修正）', () => {
@@ -235,9 +299,11 @@ describe('bootTrace 采集层', () => {
     expect(pending.length).toBe(1);
     expect(pending[0]!.payload.outcome).toBe('crash');
     const synthId = pending[0]!.bootId;
-    // 导航链被裁剪成只留本次（避免合成记录被重复发现）
+    // 导航链**整链清空**（2026-10-07 修正）：原实现写回链尾那条，而链尾恰恰是
+    // **本次**页面（它正在执行 startBoot，必然成功）→ 下次启动会把它当「没跑到
+    // startBoot」合成崩溃，每次成功导航都产出一条假崩溃。
     const chain = JSON.parse(localStorage.getItem('cs_mobile_navs')!) as unknown[];
-    expect(chain.length).toBe(1);
+    expect(chain.length).toBe(0);
     // 再次 startBoot 不会把同一条合成记录**重复**入列（bootId 去重）。
     // 注：未 ack 前它仍会出现在待上报列表里 —— 那是刻意契约（「发了但没到」不得丢弃）。
     const histBefore = (JSON.parse(localStorage.getItem('cs_mobile_boot_hist')!) as unknown[]).length;
@@ -248,6 +314,30 @@ describe('bootTrace 采集层', () => {
     // ack 之后才真正消失
     ackBootVerdicts([synthId]);
     expect(takeBootVerdicts().some((p) => p.bootId === synthId)).toBe(false);
+  });
+
+  it('连续成功启动**不得**产生幻觉崩溃（2026-10-07 真机修正锚点）', () => {
+    // 真机实证：21 条 verdict 里 19 条的心跳显示页面活了 2 分钟到 3.2 小时、
+    // 且存活期内成功建连过（建连即证明 bundle 跑过、startBoot 跑过）—— 全是幻觉。
+    // 根因是消费后「只保留链尾」，而链尾恰是**本次**页面（正在执行 startBoot，必然成功），
+    // 下次启动便把它当「没跑到 startBoot」上报。
+    //
+    // 本锚点：模拟两次「探针追加 → startBoot 正常跑」的完整启动，必须零上报。
+    const t1 = Date.now() - 60_000;
+    localStorage.setItem('cs_mobile_navs', JSON.stringify([{ at: t1, navType: 'navigate' }]));
+    startBoot(); // 页面 A 成功（跑了 startBoot）
+    expect(takeBootVerdicts().length).toBe(0);
+
+    // 页面 B 加载：探针追加 B，startBoot 再次正常跑
+    __resetBootTraceForTest();
+    const t2 = Date.now();
+    const chain = JSON.parse(localStorage.getItem('cs_mobile_navs') ?? '[]') as unknown[];
+    chain.push({ at: t2, navType: 'navigate' });
+    localStorage.setItem('cs_mobile_navs', JSON.stringify(chain));
+    startBoot();
+    // A 是成功页面（它跑过 startBoot），绝不能被当成「死在模块加载前」
+    expect(takeBootVerdicts().length).toBe(0);
+    expect(localStorage.getItem(HIST_KEY)).toBeNull();
   });
 
   it('导航链只本次一条（正常启动）→ 不产生合成崩溃', () => {

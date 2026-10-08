@@ -46,6 +46,13 @@ const NAVS_KEY = 'cs_mobile_navs';
 /** 导航链上限（防无限增长；正常一次导航一条，这里给足余量）。 */
 const NAVS_MAX = 8;
 
+/** 内联探针（`index.html`）持续刷新的**存活心跳快照**键（每次导航覆盖）。 */
+const HB_SNAPSHOT_KEY = BOOT0_KEY;
+/** 心跳镜像周期。内联探针每 250ms 刷一次，这里**不必同频** —— 我们要的是「死前活到
+ *  第几毫秒」，1 秒滞后无关紧要；而每一拍都要把整条记录（1–2KB）同步写进
+ *  localStorage，手机上 4Hz 的额外写是有成本的。 */
+const HB_MIRROR_MS = 1000;
+
 const HIST_MAX = 8;
 const MARKS_MAX = 24;
 const ERRORS_MAX = 5;
@@ -62,6 +69,56 @@ const RECORD_MAX_CHARS = 4096;
 const REPORT_BATCH_MAX = 3;
 
 let cur: BootRecord | null = null;
+/** 心跳镜像计时器与「本次导航」的快照标识（`boot0.at`，用于识别快照是否已被下次导航覆盖）。 */
+let hbTimer: ReturnType<typeof setInterval> | undefined;
+let hbEntryAt: number | null = null;
+
+/** 把内联探针的存活心跳镜像进**真实记录**。
+ *
+ *  为什么需要（2026-10-08 真机）：心跳五件套（`heartbeatAt` / `heartbeats` /
+ *  `heapPeakMb` / `deviceMemory` / `hbStopped`）此前只写进 `cs_mobile_boot0` 与导航链，
+ *  而采集层**只在合成记录**（`boot0-…`，即「死在 bundle 之前」那一类）里消费它们。
+ *  于是一个「跑到了 startBoot 之后才死」的页面，其 verdict 里这几个字段**恒为 null**、
+ *  `hypothesis` 恒为 `unknown` —— 恰好把「谁拆掉了页面」最需要的证据丢了
+ *  （今天两条 crash-suspect 全是这个形态）。
+ *
+ *  幂等、失败静默：取证系统故障绝不外抛。 */
+function mirrorHeartbeat(): void {
+  if (!cur || hbEntryAt === null) return;
+  try {
+    const snap = readJson<Record<string, unknown>>(HB_SNAPSHOT_KEY);
+    // 快照已被**下一次导航**覆盖（at 变了）→ 本页已被取代，停表，别把别人的心跳记到自己头上。
+    if (!snap || snap.at !== hbEntryAt) {
+      stopHeartbeatMirror();
+      return;
+    }
+    const next: BootRecord = { ...cur };
+    if (typeof snap.heartbeatAt === 'number') next.heartbeatAt = snap.heartbeatAt;
+    if (typeof snap.heartbeats === 'number') next.heartbeats = snap.heartbeats;
+    if (typeof snap.heapPeakMb === 'number') next.heapPeakMb = snap.heapPeakMb;
+    if (typeof snap.deviceMemory === 'number' && snap.deviceMemory > 0) next.deviceMemory = snap.deviceMemory;
+    if (snap.hbStopped === 'unload' || snap.hbStopped === 'bfcache') next.hbStopped = snap.hbStopped;
+    cur = next;
+    writeRecord(CUR_KEY, cur);
+  } catch {
+    /* 静默 */
+  }
+}
+
+function stopHeartbeatMirror(): void {
+  if (hbTimer !== undefined) {
+    clearInterval(hbTimer);
+    hbTimer = undefined;
+  }
+}
+
+function startHeartbeatMirror(entryAt: number | null): void {
+  stopHeartbeatMirror();
+  hbEntryAt = entryAt;
+  if (hbEntryAt === null) return;
+  mirrorHeartbeat();
+  hbTimer = setInterval(mirrorHeartbeat, HB_MIRROR_MS);
+}
 
 // ------------------------------------------------------------------ 读写
 
@@ -198,8 +255,19 @@ export function startBoot(): void {
         if (shouldReportVerdict(v.outcome)) pushHistory(synthetic, v);
       }
     }
-    // 处理完清空：只保留本次导航，供下次启动比对。
-    writeJson(NAVS_KEY, Array.isArray(navs) && navs.length > 0 ? [navs[navs.length - 1]] : []);
+    // 处理完**整链清空**（不是只保留链尾）。
+    //
+    // 2026-10-07 真机修正 —— 原实现写回 `[navs[navs.length - 1]]`，而链尾恰恰是
+    // **本次**页面：它正在执行本函数，必然成功。于是下次启动时，这条「成功页面」
+    // 会被当作「没跑到 startBoot」合成崩溃 —— **每次成功导航都产出一条假崩溃**。
+    //
+    // 本链的语义是「尚未被 startBoot 认领的导航」，认领即清空：startBoot 跑到，
+    // 就说明本次导航成功；链里剩下的（若有）才是真正没跑到这里的失败品。
+    //
+    // 真机实证（10-06）：21 条 verdict 里 19 条的心跳显示页面活了 2 分钟到 3.2 小时、
+    // 且存活期内成功建连过（建连即证明 bundle 跑过、startBoot 跑过）—— 全是这类
+    // 幻觉；同一 bootId 还会被后续每次启动重新发现，重复上报 4 次。
+    writeJson(NAVS_KEY, []);
 
     // 轮转：上一条成为「上次记录」，供下次启动分类（本次分类完即用掉）。
     if (prev) writeRecord(PREV_KEY, prev);
@@ -238,6 +306,27 @@ export function startBoot(): void {
     } catch {
       /* sessionStorage 不可用：只影响 crash-suspect 的判别精度，不影响主链路 */
     }
+
+    // 起步即开心跳镜像，并在卸载前做最后一次抄写。
+    // 顺序保证：内联探针（index.html）的 pagehide 处理器**注册在前**（HTML 解析期就挂上），
+    // 所以它先写下 `hbStopped`，我们后跑才能把它与最后一批心跳一起抄进真实记录。
+    startHeartbeatMirror(typeof boot0?.at === 'number' && Number.isFinite(boot0.at) ? boot0.at : null);
+    window.addEventListener('pagehide', () => {
+      mirrorHeartbeat();
+      stopHeartbeatMirror();
+    });
+    // bfcache 还原：页面并没有结束（内联探针标的 'bfcache' 不是终态）→ 清掉标记并复表，
+    // 否则记录会带着 'bfcache' 被分类成 unknown，把之后真正的死亡漏掉。
+    window.addEventListener('pageshow', (e) => {
+      if (!e.persisted) return;
+      if (cur?.hbStopped === 'bfcache') {
+        const next: BootRecord = { ...cur };
+        delete next.hbStopped;
+        cur = next;
+        writeRecord(CUR_KEY, cur);
+      }
+      startHeartbeatMirror(hbEntryAt);
+    });
   } catch {
     /* 取证系统故障绝不外抛 */
   }
@@ -492,4 +581,6 @@ export function clearNavTrail(): Promise<void> {
 /** 仅单测使用：清空模块级状态。 */
 export function __resetBootTraceForTest(): void {
   cur = null;
+  stopHeartbeatMirror();
+  hbEntryAt = null;
 }
