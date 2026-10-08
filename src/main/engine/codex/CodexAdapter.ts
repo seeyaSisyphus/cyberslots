@@ -203,6 +203,12 @@ export interface CodexAdapterOptions {
   planMode?: boolean;
   /** Resume an existing thread instead of starting a new one. */
   resumeThreadId?: string;
+  /** 惰性分叉源线程（分支首启时 `thread/fork` 从此线程分叉；见 forkSource 注释）。
+   *  与 `resumeThreadId` 互斥 —— 分支首启只有这一条建链路径。 */
+  forkFromThreadId?: string;
+  /** 惰性分叉的回合锚点（`thread/fork` 的 `lastTurnId`，fork 到该回合含为止）。
+   *  父会话回合进行中时必须有值：缺省全量 fork 会复制半截在途回合。 */
+  forkFromLastTurnId?: string;
   /** 会话没有客户端历史时恢复失败静默降级（空会话的 rollout 常不存在，报错纯噪音）。 */
   quietResumeFallback?: boolean;
   /** 回合活性看门狗（分钟）：连续无协议事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
@@ -597,7 +603,9 @@ export class CodexAdapter implements EngineAdapter {
 
     const thread = this.opts.resumeThreadId
       ? await this.openThread('thread/resume', { threadId: this.opts.resumeThreadId, ...threadParams })
-      : await this.openThread('thread/start', threadParams);
+      : this.opts.forkFromThreadId
+        ? await this.openFork(this.opts.forkFromThreadId, this.opts.forkFromLastTurnId, threadParams)
+        : await this.openThread('thread/start', threadParams);
     this.threadId = thread;
 
     this.emitModels();
@@ -615,6 +623,58 @@ export class CodexAdapter implements EngineAdapter {
     const roots = this.opts.extraWritableRoots ?? [];
     if (!roots.length) return [];
     return ['-c', `sandbox_workspace_write.writable_roots=[${roots.map((r) => tomlScalar(r)).join(',')}]`];
+  }
+
+  /** 惰性分叉执行（**分支自己的进程**首启时调用，见 forkSource 的注释）。
+   *
+   *  与 `thread/start` 共用同一份 threadParams（探针 v8 实测：fork 接受同形参数，
+   *  含 `runtimeWorkspaceRoots`，需 initialize 已开 experimentalApi —— 本适配器已开）。
+   *  `excludeTurns: true` 只减响应载荷、不动 fork 出的历史（探针 v7 实测），
+   *  省掉整段历史的 IPC 搬运。
+   *
+   *  失败降级：源线程被清理/零轮次（`no rollout found`）或旧版无该方法 → 回落
+   *  `thread/start` 全新线程并置 `resumeDowngraded` —— 主进程据此补种历史
+   *  （分支此刻引擎侧白纸，本地有完整历史；不补就是无声失忆）。与 claude 的
+   *  resume 缺失降级同一口径：**降级 + 如实告知**，绝不静默。 */
+  private async openFork(sourceThreadId: string, lastTurnId: string | undefined, threadParams: Json): Promise<string> {
+    try {
+      const res = await withTimeout(
+        this.rpc!.request<Json>('thread/fork', {
+          threadId: sourceThreadId,
+          ...(lastTurnId ? { lastTurnId } : {}),
+          excludeTurns: true,
+          ...threadParams,
+        }),
+        INIT_TIMEOUT_MS,
+        'thread/fork',
+      );
+      const id = String((res.thread as Json | undefined)?.id ?? '');
+      if (!id) throw new Error(L('thread/fork 未返回 thread id', 'thread/fork returned no thread id'));
+      return id;
+    } catch (err) {
+      // 被拒（-32601 由 rpc 层入账 rejected-method）与源缺失（no rollout found）同路：
+      // 分支必须可用，降级为全新线程 + 补种。
+      const reason = errorMessage(err);
+      log.warn('engine.codex', 'lazy fork failed — falling back to a fresh thread with seeded history', {
+        sourceThreadId,
+        lastTurnId,
+        reason,
+      });
+      this.emit({
+        type: 'error',
+        source: 'engine',
+        transient: false, // 重试同一 id 必然再失败（源不存在/方法不支持）
+        code: 'fork source not found',
+        message: L(
+          `无法从主对话分叉（引擎侧源记录不可用），已新建独立会话并把本地历史重播为上下文。`,
+          `Could not fork from the main conversation (the engine-side source is unavailable). Started an independent session with local history replayed as context.`,
+        ),
+      });
+      const started = await this.openThread('thread/start', threadParams);
+      // 主进程按此旗标补种（与 claude 同名旗标同义：引擎侧上下文丢了、本地有历史就要重播）。
+      this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
+      return started;
+    }
   }
 
   private async openThread(method: string, params: Json): Promise<string> {
@@ -912,19 +972,40 @@ export class CodexAdapter implements EngineAdapter {
     }
   }
 
-  /** Native sidechat: codex thread/fork copies stored history engine-side. */
-  async fork(): Promise<{ engineSessionId: string } | null> {
+  /** 惰性分叉源采集（**不执行 fork**）：父进程只读源线程 id 与回合锚点。
+   *
+   *  **为什么必须把 fork 推迟到分支进程**（2026-10-07 真机事故，探针 v1/v2 实测）：
+   *  `thread/fork` 产出的线程其 rollout writer 归**执行 fork 的那个进程**，父进程代劳
+   *  会让分支自己的进程 `thread/resume` 永远撞 `already has an active writer` →
+   *  分支降级为整段文本种子重放（实测 469KB）；且 fork 期间的线程级通知打到父连接上，
+   *  父会话里冒出一张「幽灵子代理卡」。故这里只采集源，fork 交给分支首启
+   *  （见 start() 的 forkFromThreadId 分支）。
+   *
+   *  锚点 = 最后一个**非 inProgress** 回合（`thread/turns/list` desc 首个）。父会话
+   *  回合进行中时必须有它：缺省的全量 fork 会把半截在途回合复制进分支。零回合/取不到
+   *  时返回 undefined（fork 全量，与旧行为一致）。 */
+  async forkSource(): Promise<{ threadId: string; lastTurnId?: string } | null> {
+    const threadId = this.threadId;
+    if (!threadId) return null; // 父线程未就绪（start 未完成）—— 无从采集
+    let lastTurnId: string | undefined;
     try {
       const res = await withTimeout(
-        this.requireRpc().request<Json>('thread/fork', { threadId: this.threadId }),
+        this.requireRpc().request<Json>('thread/turns/list', { threadId, limit: 20, sortDirection: 'desc' }),
         INIT_TIMEOUT_MS,
-        'thread/fork',
+        'thread/turns/list',
       );
-      const id = String((res.thread as Json | undefined)?.id ?? '');
-      return id ? { engineSessionId: id } : null;
-    } catch {
-      return null;
+      const turns = Array.isArray(res?.data) ? (res.data as Json[]) : [];
+      const anchor = turns.find((t) => String(t.status ?? '') !== 'inProgress');
+      if (anchor?.id) lastTurnId = String(anchor.id);
+    } catch (err) {
+      // 锚点取不到不是致命：全量 fork 仍是可用分支（只是父会话忙时可能带上在途回合）。
+      // 旧版 codex 无该分页方法 → rejected-method 由 rpc 层集中入账。
+      log.warn('engine.codex', 'fork source anchor unavailable — will fork whole thread', {
+        threadId,
+        reason: errorMessage(err),
+      });
     }
+    return { threadId, lastTurnId };
   }
 
   /** Native compaction; progress streams through normal turn/item events. */

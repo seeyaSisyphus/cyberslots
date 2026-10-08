@@ -55,6 +55,17 @@ export interface EngineAdapter {
    * to history replay).
    */
   fork?(): Promise<{ engineSessionId: string } | null>;
+  /**
+   * **惰性分叉源采集**（不执行 fork）：返回「从哪个线程分叉 + 分叉到哪个回合」。
+   * 供引擎把 fork 的**执行**推迟到分支自己的进程（codex：fork 出的线程其 rollout
+   * writer 归**执行 fork 的进程**，父进程代劳会让分支永远 resume 不上 —— 2026-10-07
+   * 真机事故）。SessionManager.fork 在父进程调用它落 `forkPendingFromId` /
+   * `forkPendingLastTurnId`，thread/fork 由分支首启执行。
+   *
+   * 与 `fork()` 互斥：实现 `fork()` 的引擎不需要本方法（立即建分支即可）；
+   * 返回 null = 源不可采集（父线程未就绪），调用方回落历史种子重放。
+   */
+  forkSource?(): Promise<{ threadId: string; lastTurnId?: string } | null>;
   /** Compact/summarize the conversation context. Optional per engine. */
   compact?(): Promise<void>;
   /**

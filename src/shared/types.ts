@@ -431,11 +431,24 @@ export interface SessionMeta {
   /** fork / 切引擎产生新会话时的「定时任务去向」rail（一次性；见 CronRailState）。 */
   cronRail?: CronRailState;
   /**
-   * Claude 原生分叉待就：新会话首个 prompt 时以 --resume <此 id> --fork-session
-   * 从父会话分叉出独立副本（引擎侧真分支，无需重放历史）。
-   * 分叉实例化（首个 result 回新 session_id）后由主进程清空。
+   * 原生分叉待就：新会话首个 prompt 时从父会话分叉出独立副本（引擎侧真分支，
+   * 无需重放历史）。分叉实例化后由主进程清空。两个通道共用本字段：
+   *
+   *   · **claude**：`--resume <此 id> --fork-session`（转录复制失败时的惰性档）。
+   *   · **codex**：分支**自己的进程**首次启动时执行 `thread/fork`（见
+   *     `forkPendingLastTurnId` 与 CodexAdapter.forkFromThreadId）。
+   *     父进程执行会让分支永远 resume 不上（fork 的 rollout writer 归执行进程，
+   *     2026-10-07 真机事故），故必须延迟到分支进程。
    */
   forkPendingFromId?: string;
+  /**
+   * codex 惰性分叉的**回合锚点**：`thread/fork` 的 `lastTurnId`（fork 到该回合
+   * 含为止）。父会话回合进行中时必须有值 —— 缺省的全量 fork 会把**半截在途回合**
+   * 也复制进分支（用户会看到分支里凭空多出一段没答完的话）。
+   * 分叉实例化后与 `forkPendingFromId` 一起清空。
+   * **不进广播/远程投影**（纯主进程与 codec 之间的状态，见 projectMetasForBroadcast）。
+   */
+  forkPendingLastTurnId?: string;
   /**
    * **协议级原生交接待注入**（跨引擎切换，只有 `inject` 没有 `encode` 的 codec）：
    * 协议级 codec 把历史注入一个**已存在**的引擎侧会话，所以切引擎时拿不到

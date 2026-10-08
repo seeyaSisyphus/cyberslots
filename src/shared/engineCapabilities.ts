@@ -519,7 +519,11 @@ export const ENGINE_CAPABILITIES = {
     goal: N('test/conformance/capability.anchors.test.ts', 'codex.goal：thread/goal/set 建目标并归一为 goal.update'),
     goalLiveEdit: N('test/conformance/capability.anchors.test.ts', 'codex.goalLiveEdit：supportsLiveGoalEdit 为真（线程级元数据，busy 不打断）'),
     steer: N('test/conformance/capability.anchors.test.ts', 'codex.steer：活跃回合内 turn/steer 注入（返回 true）'),
-    fork: N('test/conformance/capability.anchors.test.ts', 'codex.fork：thread/fork 取新线程 id'),
+    fork: E(
+      'SessionManager.fork：codex 走**惰性分叉** —— 父进程只采集源线程 id 与回合锚点（CodexAdapter.forkSource），thread/fork 由分支自己的进程首启执行（writer 归属；见该处注释），非 adapter.fork 通道',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'codex 负锚点：不实现 adapter.fork（走惰性分叉通道）' },
+      { file: 'src/main/engine/codex/CodexAdapter.lazyFork.test.ts', title: '★ 首启执行 thread/fork：带 lastTurnId 锚点与 excludeTurns，回填新线程 id' },
+    ),
     compact: N('test/conformance/capability.anchors.test.ts', 'codex.compact：thread/compact/start 起压缩'),
     swarm: U(
       'codex 无原生 swarm 模式开关（多代理由 collab 工具按需 spawn，非会话级模式位）',

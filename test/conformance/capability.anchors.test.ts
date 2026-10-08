@@ -246,6 +246,10 @@ function codex(): {
   as.rpc = {
     request: async (method: string, params?: Json) => {
       calls.push({ method, params });
+      // turns/list：惰性分叉锚点采集（desc 首个非 inProgress 回合即锚点）。
+      if (method === 'thread/turns/list') {
+        return { data: [{ id: 'turn-live', status: 'inProgress' }, { id: 'turn-done', status: 'completed' }] };
+      }
       return { goal: { objective: 'x', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 }, thread: { id: 'forked-1' } };
     },
     // dispose() 会调 rpc.close()；桩必须给，否则每个用例尾部炸。
@@ -278,10 +282,22 @@ describe('锚点 · codex', () => {
     await adapter.dispose();
   });
 
-  it('codex.fork：thread/fork 取新线程 id', async () => {
+  it('codex 负锚点：不实现 adapter.fork（走惰性分叉通道）', () => {
     const { adapter } = codex();
-    const res = await adapter.fork();
-    expect(res).toEqual({ engineSessionId: 'forked-1' });
+    expect(adapter.fork).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('codex.forkSource：父进程只采集源线程与回合锚点，不执行 thread/fork', async () => {
+    const { adapter, as, calls } = codex();
+    const src = await adapter.forkSource();
+    // 源线程 id 来自适配器自己的 threadId；锚点取 desc 首个非 inProgress 回合。
+    expect(src).toEqual({ threadId: 'thread-1', lastTurnId: 'turn-done' });
+    // **关键负断言**：父进程绝不下发 thread/fork（fork 的 writer 会留在本进程，
+    // 分支永远 resume 不上 —— 2026-10-07 真机事故）。
+    expect(calls.some((c) => c.method === 'thread/fork')).toBe(false);
+    expect(calls.some((c) => c.method === 'thread/turns/list')).toBe(true);
+    void as;
     await adapter.dispose();
   });
 

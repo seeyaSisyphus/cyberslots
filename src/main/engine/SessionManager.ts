@@ -213,11 +213,22 @@ export interface EngineHandoverReceipt {
  */
 export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
   return metas.map((m) => {
-    // 绝大多数会话两字段皆无：原引用直出（避免每次广播整表深拷贝）。
-    if (m.contextSeed === undefined && m.nativeHandoverPending === undefined) return m;
+    // 绝大多数会话这些字段皆无：原引用直出（避免每次广播整表深拷贝）。
+    if (
+      m.contextSeed === undefined &&
+      m.nativeHandoverPending === undefined &&
+      m.forkPendingFromId === undefined &&
+      m.forkPendingLastTurnId === undefined
+    ) {
+      return m;
+    }
     const copy: SessionMeta = { ...m };
     delete copy.contextSeed;
     delete copy.nativeHandoverPending;
+    // 惰性分叉的两个待就标记同理：**落盘不可剥**（重启后仍要分叉），但纯属主进程与
+    // 适配器之间的状态 —— 两端渲染层不消费，下发只会暴露引擎内部概念。
+    delete copy.forkPendingFromId;
+    delete copy.forkPendingLastTurnId;
     return copy;
   });
 }
@@ -2460,6 +2471,15 @@ export class SessionManager {
         return;
       }
       s.meta.engineSessionId = engineSessionId;
+      // 惰性分叉已实例化 → 清待就标记（否则下次唤醒会**再分叉一次**：分支自己的
+      // 历史被复制到第三个线程，内容翻倍且越走越偏）。codex 的惰性档在本进程
+      // `thread/fork` 成功后由 start() 回填新线程 id，正好在这里收口；claude 的
+      // 惰性档首个 prompt 才回 id（start 返回空串），由下方 session.meta 分支清理
+      //（两处判据一致：拿到 engineSessionId 且有待就标记）。
+      if (engineSessionId && s.meta.forkPendingFromId) {
+        s.meta.forkPendingFromId = undefined;
+        s.meta.forkPendingLastTurnId = undefined;
+      }
       // cwd 绑死引擎的会话存储锚点：本次建链时的 cwd。合流回源/迁移换目录后
       // 与 meta.cwd 失配 → buildAdapter 据此跳过必败的 resume。
       if (CWD_BOUND_SESSION_ENGINES.has(s.meta.engine)) s.meta.engineSessionCwd = s.meta.cwd;
@@ -3033,12 +3053,18 @@ export class SessionManager {
     }
     const claudeForkAny = !!(claudeForkNewId || claudeForkPending);
     const native = !claudeForkAny && src.adapter?.fork ? await src.adapter.fork() : null;
+    // **惰性分叉**（codex）：父进程只采集源线程与回合锚点，`thread/fork` 交给分支
+    // 自己的进程首启执行 —— fork 出的线程其 rollout writer 归**执行 fork 的进程**，
+    // 父进程代劳会让分支永远 resume 不上（2026-10-07 真机事故：降级为 469KB 文本种子
+    // 重放），且 fork 期间的线程级通知会打到父连接上冒出一张幽灵子代理卡。
+    const lazyFork =
+      !claudeForkAny && !native && src.adapter?.forkSource ? await src.adapter.forkSource() : null;
     const id = randomUUID();
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     // 降级重放（无原生 fork）：种子序列化前转写历史图片 —— 纯文本通道里
     // 图片只能以文字描述带过去；转写成功的登记 textedImages，分支会话首个
     // prompt 的历史补注自动跳过（种子文本已含描述，不重复注入）。
-    const useSeed = !(native || claudeForkAny);
+    const useSeed = !(native || claudeForkAny || lazyFork);
     const seedImages = useSeed
       ? await this.transcribeHistoryImagesFor(id, src.meta.engine, this.visionModelId(src.meta.engine, src.meta.modelId), history)
       : undefined;
@@ -3105,7 +3131,8 @@ export class SessionManager {
       permissionMode: src.meta.permissionMode,
       planMode: planModeSupported(src.meta.engine, src.meta.agentPreset) ? src.meta.planMode : false,
       engineSessionId: claudeForkNewId ?? native?.engineSessionId, // undefined → fresh session on revive
-      forkPendingFromId: claudeForkPending,
+      forkPendingFromId: claudeForkPending ?? lazyFork?.threadId,
+      forkPendingLastTurnId: lazyFork?.lastTurnId,
       title: `⑂ ${src.meta.title.replace(/^⑂ /, '')}`,
       parentId: src.meta.id,
       sidechat: opts?.sidechat || undefined, // 临时分支：不入侧栏，只活在 SideChatPanel
@@ -3154,6 +3181,7 @@ export class SessionManager {
       engine: meta.engine,
       nativeFork: !!native,
       claudeFork: claudeForkNewId ? 'file' : claudeForkPending ? 'lazy' : false,
+      lazyFork: lazyFork ? lazyFork.threadId : false,
       historyMessages: history.length,
       worktreeFork: forkedWorktree?.branch,
     });
@@ -8236,6 +8264,11 @@ export class SessionManager {
               ...this.codexSubagentOverrideArgs(meta),
 
           ],
+          // 惰性分叉（sidechat/分支）：本进程首启时执行 thread/fork —— fork 出的线程
+          // 其 rollout writer 归执行进程，必须由分支自己建（见 CodexAdapter.forkSource）。
+          // 与 resumeThreadId 互斥（分支此刻无 engineSessionId）。
+          forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
+          forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
           // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
           // OS 沙盒会硬拦写的引擎）。
           extraWritableRoots: extraRoots,
@@ -8833,6 +8866,7 @@ export class SessionManager {
         // 否则重启/唤醒会对已分支的会话再次 --fork-session（重复分叉）。
         if (s.meta.forkPendingFromId && metaPatch.engineSessionId) {
           s.meta.forkPendingFromId = undefined;
+          s.meta.forkPendingLastTurnId = undefined;
         }
         // **resume 降级补种（反应式兜底）**：adapter 发现 resume 目标缺失、已换新会话 id，
         // 此刻引擎侧是白纸而本地有历史 —— 不补就是无声失忆（且失败回合的种子清空逻辑会

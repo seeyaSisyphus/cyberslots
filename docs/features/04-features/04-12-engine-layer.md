@@ -1,5 +1,15 @@
 # 4.12 引擎层
 
+- **codex 惰性分叉（lazy fork）—— 引擎侧 fork 的「执行者」归属收口（2026-10-07，功能设计遗漏补齐，契约 372，详见 [04-08-sidechat.md](04-08-sidechat.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：
+  - **背景与根因（功能设计遗漏）**：sidechat/分支的引擎侧 fork 此前统一由**父会话进程**执行，漏了 codex 的 writer 归属约束 —— `thread/fork` 产出的线程其 rollout **writer 归执行 fork 的进程**。后果两处：分支自己的进程 `thread/resume` 永远撞 `already has an active writer`（降级为整段文本种子重放，真机实测 469KB）；fork 期间的线程级通知打到父连接上，父会话冒出幽灵子代理卡。
+  - **① 缝与通道（`src/main/engine/EngineAdapter.ts`）** —— 新增 `forkSource?(): Promise<{ threadId: string; lastTurnId?: string } | null>`：语义是「**只采集**源，不执行 fork」。父进程侧 `CodexAdapter.forkSource()` 读源线程 id + 回合锚点（`thread/turns/list` desc 首个**非 `inProgress`** 回合，保证父会话回合进行中也不复制半截在途回合），零回合/取不到时 `lastTurnId` 缺省（全量，与旧行为一致）。
+  - **② 惰性执行（`CodexAdapter`）** —— 新增 `CodexAdapterOptions.forkFromThreadId` / `forkFromLastTurnId`，分支首启时走 `openFork()` 下发 `thread/fork`（带 `lastTurnId` 锚点与 `excludeTurns: true` —— 后者只减响应载荷、不动 fork 出的历史），与 `thread/start` 共用同一份 `threadParams`；原 `fork()` 已删（该方法在 codex 上已无调用方，保留只会重新打开事故通路）。
+  - **③ 标记与清账（`SessionManager`）** —— fork 时把源线程 id 与锚点落 `meta.forkPendingFromId` / `meta.forkPendingLastTurnId`（与 claude lazy `--fork-session` 同族：**落盘不剥**，重启后仍要分叉），分支首启回填 `engineSessionId` 后立即清空（**不清会在下次唤醒再分叉一次**，历史被复制到第三个线程）；两个标记**不进广播/远程投影**（`projectMetasForBroadcast` 剥离，纯主进程与适配器之间的状态）。
+  - **④ 降级仍如实** —— 源线程被清理（`no rollout found`）或旧版无该方法（-32601）→ 回落 `thread/start` 全新线程 + `resumeDowngraded` 旗标 + 明确 error 事件，主进程据此补种历史（与 claude resume 缺失降级同一口径，绝不静默失忆）。
+  - **⑤ 关键文件**：`src/main/engine/codex/CodexAdapter.ts`、`src/main/engine/EngineAdapter.ts`、`src/main/engine/SessionManager.ts`、`src/shared/types.ts`、`src/shared/engineCapabilities.ts`（`codex.fork` 由 native 改 **emulated**）。
+  - **⑥ 验证** —— `CodexAdapter.lazyFork.test.ts` 8 例 + `SessionManager.codexFork.test.ts` 4 例 + 能力位锚点 2 例；引擎与 conformance 回归 **141 文件 2505 例全绿**，能力位门禁 **77 例全绿**；**真机端到端**（真实 `codex app-server` + 隔离 `CODEX_HOME`）**5 项全过**：父 resume 源线程 / 分支自 fork 出新线程 / **父连接零 fork 线程通知** / **分支重启后 resume 自己的 fork** / fork rollout 带 `forked_from_id` 血缘头。
+  - **行为口诀**：**「fork 必须由**将来要写这个线程**的那个进程执行 —— 谁写谁 fork」**；**「锚点取最后一个已完成回合，绝不给分支复制半截在途回合」**。
+
 - **回合执行时长投影（主进程回合计时台账，2026-10-06，功能设计遗漏补齐，契约 44，详见 [04-features/04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) §44 与 [00-changelog.md](../00-changelog.md) 同日条目）**：
   - **背景与根因（功能设计遗漏）**：手机端顶栏 busy 胶囊只有状态词、没有时长位，而桌面 Heartbeat 早有「执行中 · 12s」的本轮计时（渲染层 `chatStore.ui[sessionId].turnStartedAt`）—— 端口补了词表、没补计时数据通路。
   - **① 主进程盖章（`SessionManager.turnClockStartedAt` + `turnElapsedFor()`）** —— 时钟真源必须在主进程：跨端严禁裸减对方时钟（契约 44）。开表 = `dispatchingBegin`（投递在途即计时）/ `session.status → running|awaiting`（覆盖引擎自发回合）；收表 = `session.status → idle|error|closed` / `turn.ended`（覆盖 `stopReason=background` 这类**不落 idle** 的挂起收尾）/ `dispatchingEnd` 而引擎未回运行态 / 会话删除与 `disposeAll`。**已忙碌不重盖**（steer / 排队续发 / 工具续跑重发 `turn.started` 不得推后起点）。进程内瞬态**不落盘**；**不复用** `inFlightTurn`（后者按 `turnId > 0` 过滤，「无回合」哨兵与 dispatching 窗口不在册）。
