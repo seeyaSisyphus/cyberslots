@@ -21,9 +21,6 @@ import {
 
 const THIS_YEAR = new Date().getFullYear();
 const NEXT_YEAR = THIS_YEAR + 1;
-/** 刷新会回溯的历史年数（与 holidayCalendar.ts 的 HISTORY_YEARS 同口径）：
- *  费用对历史回合逐条重算，库外年份的法定节假日会被按高峰计价，故必须回溯补齐。 */
-const HISTORY_YEARS = 3;
 const PREV_YEARS = [THIS_YEAR - 3, THIS_YEAR - 2, THIS_YEAR - 1];
 /** 一次成功刷新覆盖的全部年份。 */
 const ALL_YEARS = [...PREV_YEARS, THIS_YEAR, NEXT_YEAR];

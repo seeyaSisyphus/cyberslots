@@ -122,23 +122,6 @@ async function openPricingAsync(): Promise<void> {
   });
 }
 
-/** 行内编辑按钮（Pencil 图标钮，无文字）：按 aria/顺序取该行第一个图标钮。 */
-function rowEditButton(model: string): HTMLButtonElement {
-  const rows = Array.from(container.querySelectorAll('div')).filter((d) =>
-    (d.textContent ?? '').includes(model),
-  );
-  const row = rows[rows.length - 1];
-  if (!row) throw new Error(`未找到费率行：${model}`);
-  const btn = row.querySelector('button');
-  if (!btn) throw new Error(`费率行无可点按钮：${model}`);
-  return btn as HTMLButtonElement;
-}
-
-/** 按可见文案找 checkbox 的 label。 */
-function checkboxes(): HTMLInputElement[] {
-  return Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
-}
-
 function clickCheckboxWithLabel(fragment: string): void {
   const label = Array.from(container.querySelectorAll('label')).find((l) =>
     (l.textContent ?? '').includes(fragment),

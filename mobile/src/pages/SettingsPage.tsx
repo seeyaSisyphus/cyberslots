@@ -41,7 +41,7 @@ import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 // 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
-import { hiddenModelsDeltaForToggle, mergeHiddenModelsDelta } from '@shared/remote';
+import { mergeHiddenModelsDelta } from '@shared/remote';
 import type { ContextFallbackRule, EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
