@@ -110,6 +110,20 @@ describe('NewSessionView Worktree 常驻开关与一步直达', () => {
     expect([...container.querySelectorAll('button')].some((b) => b.textContent?.trim() === '开始')).toBe(false);
   });
 
+  it('PROJECTS 网格必须显式声明 auto-rows-max（防止行轨道被限高压缩吃掉胶囊内边距与降部）', async () => {
+    const { container } = await mount();
+
+    // PROJECTS 标签与网格：网格同时具备「受限高度 + 纵向滚动」，此时隐式 auto 行轨道
+    // 会被 Chromium 压缩到恰好塞进 max-height（实测 32px 胶囊被压到 24.8px），
+    // 内边距被吃光、truncate 裁剪矩形削平 g/j/p/q/y 降部。
+    // 显式 auto-rows-max（grid-auto-rows: max-content）让行保持内容高度、由容器内部滚动。
+    const grid = container.querySelector<HTMLDivElement>('div.grid.grid-cols-4');
+    expect(grid).not.toBeNull();
+    expect(grid!.classList.contains('auto-rows-max')).toBe(true);
+    expect(grid!.classList.contains('overflow-y-auto')).toBe(true);
+    expect(grid!.style.maxHeight).not.toBe('');
+  });
+
   it('非 Git 目录抛出 WORKTREE_NOT_GIT 时弹出 DialogFrame 确认框，支持以普通模式创建', async () => {
     localStorage.setItem('cyberslots:new-session-worktree', 'true');
     const createSession = vi

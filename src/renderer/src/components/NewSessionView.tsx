@@ -617,7 +617,7 @@ export default function NewSessionView(): JSX.Element {
                 <div className="flex flex-col gap-1.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">{t('projects')}</div>
                   <div
-                    className="scroll-quiet grid grid-cols-4 gap-1.5 overflow-y-auto overscroll-contain pr-1"
+                    className="scroll-quiet grid auto-rows-max grid-cols-4 gap-1.5 overflow-y-auto overscroll-contain pr-1"
                     style={{ maxHeight: PROJECTS_MAX_HEIGHT }}
                   >
                     {projects.map((p) => (
