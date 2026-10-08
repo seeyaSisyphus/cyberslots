@@ -939,8 +939,10 @@ export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
    *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
    *  displayName —— 展示名只在目录里，不投影则客户端只能显示原始 slug。
-   *  选择/下发真值恒为 current/available，labels 只影响显示。 */
-  models: { current: string; available: string[]; labels?: Record<string, string> };
+   *  选择/下发真值恒为 current/available，labels 只影响显示。
+   *  pending：`available` 是启动期暂定兜底（引擎握手未完成，主进程只能拿
+   *  meta.modelId 顶一条）→ 选择器应显示加载中而不是把兜底当真。缺省 = 权威列表。 */
+  models: { current: string; available: string[]; labels?: Record<string, string>; pending?: boolean };
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };

@@ -114,3 +114,43 @@
    - `npm run typecheck`（Node + Web hooks-guard + check-reuse + ui-guard + Mobile）全量通过；
    - 移动端全量测试 155 个测试套件 / 876 项用例全绿；主进程 remote + omp 38 个测试套件 / 330 项用例全绿；`test/engineParity.test.ts` 24 项全绿；
    - `npm run scope:check` 验证所有改动文件严格位于声明允许面内。
+
+---
+
+## 5. 启动期暂定列表标记 `models.pending`（2026-10-08，功能设计遗漏补齐，契约 380）
+
+### 5.1 用户诉求与根因
+
+用户附手机端实拍截图报障：「桌面端引擎启动中选择模型时是有 loading 效果的，手机端没有」。截图为手机端「模型 & 思考深度」贴底抽屉（OMP 引擎）：provider 分组下**只有一条**带勾选的模型行，看上去像「该引擎只有一个模型」。
+
+**根因（功能设计遗漏：`models` 投影只规划了「权威列表」一种语义，漏了「启动期暂定兜底」）** —— 桌面端 `ModelPicker` 用渲染层自持的引擎目录（`ompCatalog` / `opencodeCatalog`）判 loading（`!catalog || (available 为空 && status ∉ {closed,error})`），而手机端**不持有任何引擎目录**；主进程 `buildRuntimeView` 在无事件缓存与快照时只能回落 `{ current: meta.modelId, available: [meta.modelId] }` 兜底，投影里又没有任何「这份列表是暂定的」信号 —— 手机端无从区分「真单模型引擎」与「meta 兜底」，只能把兜底当真渲染。
+
+### 5.2 改法（主进程判据单一真源 + 手机端纯消费）
+
+- **协议类型两端同形**（`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts` 的 `SessionRuntimeView.models`）：新增可选 `pending?: boolean`，语义 = 「`available` 是启动期暂定兜底，不可信」，**缺省 = 权威列表**（不置 `false`，常态 wire 逐字节不变）。
+- **主进程 `buildRuntimeView` 计算并置位**（`src/main/remote/remoteService.ts`）：
+  ```ts
+  const provisional = (!c.models && !snap?.models) || models.available.length === 0;
+  if (meta.status === 'starting' && provisional) models.pending = true;
+  ```
+  `!c.models && !snap?.models` 严格等价于「上面用了 meta 兜底」（`c` 已按引擎变更重置）；第二条覆盖「缓存/快照里 `available` 为空」的形态。**仅 `starting` 门控**：omp 运行时面可能确无 model 项（空值域恒为 `[]`），照桌面「非 closed/error」口径会让空闲会话**永久转圈**；`starting` 是瞬态，成功 `idle` / 失败 `error` / 重启归一 `closed` 三条出口都会清掉它。每次 build 现算，条件不成立时字段**根本不出现**，无残留、无需手工清理；`pushRuntime` 的 JSON 去重不会吞掉清除帧（`session.status` 与 `models.update` 都触发重推）。
+- **手机端 `ModelEffortPicker` 两处渲染**（`mobile/src/components/SessionToolbar.tsx`）：模型列表视图在「返回/搜索」头下方插一行 `BrandSpinner` + `t('loading')`（镜像桌面下拉底部的「模型加载中…」）；仪表盘主模型名旁插一个 12px `BrandSpinner`（桌面退化态胶囊转圈的手机端对应物）。触发胶囊**不加**（手机端恒有回退名，且该位宽度敏感）。复用既有 `t('loading')` 键，不新增 i18n 词条。
+
+### 5.3 为何不做手机端本地判定
+
+两个调用点（`SessionPage` / `SideChatOverlay`）确实都拿得到会话状态，但判据的另一半「这条单模型列表是真单模型引擎、还是 meta 兜底」只有持有缓存与快照的 `buildRuntimeView` 知道。纯 `status === 'starting'` 会在**列表本就已知**的场景（工作区热重启 `rehomeRuntime`、审批档 respawn）误闪 loading。与契约 260「展示名通道必须由主进程下发」同一纪律。
+
+### 5.4 验证与测试
+
+- `src/main/remote/remoteService.modelPending.test.ts` **9 例**：starting+兜底→`true`；idle / error / closed / running / awaiting→缺省；starting+已喂非空 `models.update`→缺省（热重启形态）；starting+快照已有非空列表→缺省；starting+空值域→`true`；idle+空值域→缺省（**防永久转圈锚点**）；未置位时字段被**省略**而非 `false`。
+- `mobile/src/components/SessionToolbar.modelPending.test.tsx` **4 例**：pending 时列表视图出现加载行、仪表盘出现转圈；无 pending 时列表视图**无** spinner（防恒亮）；触发胶囊文本不含加载文案。
+- **契约 203 能红自检**：删 `!snap?.models` → 「快照已有非空列表」例精准转红；状态门控放宽到 `running|awaiting` → 对应例精准转红；关掉列表加载行 → 手机端例精准转红；三处还原后全绿（`remoteService.ts` 还原经 sha1 校验逐字节相同）。
+- 相邻套件（`SessionToolbar.labels` / `SessionToolbar.subagents` / `remoteService.runtimeLabels`）共 38 例全绿；`npm run typecheck`（node + mobile 段）通过；`node scripts/check-reuse.mjs` 通过（R3 协议 parity 含新字段，`SessionRuntimeView` 原在 allowlist，两端同加字段不新增违规）。
+
+### 5.5 已接受的缺口（如实标注）
+
+冷态 `idle` 且本进程从未启动过该引擎的会话（重启后 `runtimeSnaps` 是内存态已丢、列表为 `[meta.modelId]` 兜底）不显示 loading —— 实际被 `session.warmUp` 翻成 `starting` 覆盖。**不得**为补此缺口把门控放宽到 `running` / `awaiting`（会重新引入 omp 空闲永久转圈）。
+
+### 5.6 待用户实测
+
+手机端打开一个引擎尚未启动的会话（新建会话 / 冷会话），引擎握手期间点开输入框底栏的「模型 & 思考深度」抽屉：仪表盘主模型行旁应有转圈、模型列表顶部应有「加载中…」行；引擎就绪（出现真实多模型）后两处**自动消失**；工作区热重启 / 审批档切换导致引擎重启时，若列表本已加载则**不应**闪 loading。桌面端行为不变（本次未改桌面）。

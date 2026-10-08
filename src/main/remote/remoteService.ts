@@ -1250,6 +1250,14 @@ export class RemoteService {
       current: rawModels.current,
       available: this.filterHiddenModels(meta, rawModels.available),
     };
+    // 引擎启动窗口且列表仍是兜底（无事件缓存/快照 → 上面那行用了 meta 兜底，或
+    // 过滤后为空）→ 标记待定：手机端不持引擎目录，缺此标记启动期只能把兜底列表
+    // 当真、显示成「该引擎只有一个模型」。**仅 starting 门控** —— omp 运行时面
+    // 可能确无 model 项（空值域），照桌面「非 closed/error」口径会让空闲会话永久
+    // 转圈；starting 是瞬态，结构上不会卡死。条件不成立时字段**不出现**（不是
+    // 置 false），故不存在残留；每次 build 现算，无需手工清理。
+    const provisional = (!c.models && !snap?.models) || models.available.length === 0;
+    if (meta.status === 'starting' && provisional) models.pending = true;
     // 冷态与事件态同源补齐展示名；id/slug 仍是选择/下发真值，映射删除后不沿用旧标签。
     // claude 走别名映射（同步读 env，改配置即时生效）；其余引擎走目录水合表
     // （`setModelLabels`，与桌面 modelDisplayLabel 的目录分支同源）。
