@@ -24,6 +24,20 @@
  *   · 突发投递：lastTokenAt ≈ 该次调用结束 ⇒ 段长 = 调用全时长（含 TTFT）；
  *   · 渐进流式：段长同样 = 调用全时长。
  * 两种投递形态同一口径，且**只会把分母变大**（率更保守），不会再造虚高。
+ *
+ * **纯工具调用（无文本/思考）的 LLM 调用也必须计时**（2026-10-06）：omp + gemini-3.8-flash
+ * 的工具循环里，绝大多数 API 调用只产出 tool_call（思考被引擎隐藏，没有任何
+ * text/thinking delta）。旧口径只在 delta 上开段 ⇒ 这些调用的耗时一律为 0，
+ * 而它们的输出 token（工具入参）仍计入分子：实测 34 次调用 / 170s 回合 / 7856
+ * tokens，分母只量到 7.7s ⇒ 1022 t/s；整回合统计行曾显示 3000.7 t/s
+ * （↓1.24M / 131m）。现在：某次调用若在「首次见到其工具卡」时尚未开过段，则
+ * 该调用区间（上一边界 → 此刻）整段计入；并行多工具只记一次。
+ *
+ * **工具卡状态参与记账**（2026-10-08）：单帧即终态的卡（claude / kimi 压缩行、
+ * 失败收尾帧）按「首见」入账后立即把记账位交还给下一次调用（它不会再有后续帧，
+ * 残留记账位会把下一次纯工具调用整段漏掉）；同一卡的迟到重复终态帧不得推进
+ * 边界（否则下一次调用的区间被截短、率虚高）；边界取所有已收终态时刻的**最大
+ * 值**，并行工具因此自然落在最后一个收终态的时刻。
  */
 
 import type { EngineEvent } from '@shared/types';
@@ -36,6 +50,10 @@ interface OutputClock {
   /** 上一个非 LLM 区间（工具执行 / 审批等待）结束时刻 —— 新段的起点。 */
   lastBoundaryAt: number;
   lastTokenAt: number;
+  /** 自上一个边界起，当前这次 LLM 调用的耗时是否已入账（delta 开段 / 工具卡首见）。 */
+  callAccounted: boolean;
+  /** 已收终态的工具卡（去重迟到重复帧；边界取终态时刻的最大值）。 */
+  readonly settledToolIds: Set<string>;
   readonly toolCallIds: Set<string>;
   readonly permissionIds: Set<string>;
 }
@@ -69,6 +87,7 @@ export class TurnOutputDurationTracker {
         // 段起点 = 上一个边界结束时刻（不是首个 delta 到达时刻）：突发投递下
         // 后者会把整段生成量成 ~0，见模块头。
         if (clock.segmentStartedAt === undefined) clock.segmentStartedAt = clock.lastBoundaryAt;
+        clock.callAccounted = true;
         if (event.text) clock.lastTokenAt = Math.max(clock.lastTokenAt, now);
         // opencode reports the real reasoning interval in thinking.delta
         // (SSE snapshots often arrive in one burst, so local wall time is
@@ -86,13 +105,33 @@ export class TurnOutputDurationTracker {
         // split a still-flowing text stream — but the tool's *completion* is
         // when the engine becomes free to start the next LLM call, so it sets
         // the boundary a later segment opens from.
+        const terminal = event.status === 'completed' || event.status === 'failed' || event.status === 'canceled';
         if (!clock.toolCallIds.has(event.toolCallId)) {
           clock.toolCallIds.add(event.toolCallId);
           const now = this.now();
-          this.closeSegment(clock, now);
+          if (clock.segmentStartedAt !== undefined) {
+            this.closeSegment(clock, now);
+          } else if (!clock.callAccounted && now > clock.lastBoundaryAt) {
+            // 纯工具调用：没有任何 delta，调用区间 = 上一边界 → 工具卡首见。
+            // callAccounted 守卫使同一次调用的并行多工具只记一次。
+            clock.totalMs += now - clock.lastBoundaryAt;
+          }
+          clock.callAccounted = true;
           clock.lastBoundaryAt = now;
-        } else if (event.status === 'completed' || event.status === 'failed' || event.status === 'canceled') {
+          if (terminal) {
+            // 单帧即终态的卡（claude / kimi 压缩行、失败收尾帧）不会再有后续
+            // 帧：此刻即下一次 LLM 调用的起点，立即置位而非等未来帧 —— 否则
+            // callAccounted 残留会把下一次纯工具调用整段漏掉。
+            clock.settledToolIds.add(event.toolCallId);
+            clock.callAccounted = false;
+          }
+        } else if (terminal && !clock.settledToolIds.has(event.toolCallId)) {
+          clock.settledToolIds.add(event.toolCallId);
+          // 终态 = 引擎可开始下一次调用；并行工具靠 max 自然落在**最后一个**
+          // 收终态的时刻。同一卡的迟到重复终态帧（已 settled）整体跳过 ——
+          // 否则边界被顶到重复帧时刻，下一次调用的区间被截短、率虚高。
           clock.lastBoundaryAt = Math.max(clock.lastBoundaryAt, this.now());
+          clock.callAccounted = false;
         }
         return event;
       }
@@ -104,6 +143,10 @@ export class TurnOutputDurationTracker {
           const now = this.now();
           this.closeSegment(clock, now);
           clock.lastBoundaryAt = now;
+          // 发起审批的那次调用已结束（段已收）：下一次调用要等答复后才开始，
+          // 记账位在此交还 —— 否则审批后的纯工具调用会因 callAccounted 残留
+          // 被整段漏掉。
+          clock.callAccounted = false;
         }
         return event;
       }
@@ -122,6 +165,7 @@ export class TurnOutputDurationTracker {
           const now = this.now();
           this.closeSegment(clock, now);
           clock.lastBoundaryAt = now;
+          clock.callAccounted = false;
         }
         return event;
       }
@@ -133,6 +177,7 @@ export class TurnOutputDurationTracker {
           const now = this.now();
           this.closeSegment(clock, now);
           clock.lastBoundaryAt = now;
+          clock.callAccounted = false;
         }
         return event;
       }
@@ -160,6 +205,8 @@ export class TurnOutputDurationTracker {
       segmentStartedAt: undefined,
       lastBoundaryAt: now,
       lastTokenAt: 0,
+      callAccounted: false,
+      settledToolIds: new Set(),
       toolCallIds: new Set(),
       permissionIds: new Set(),
     };

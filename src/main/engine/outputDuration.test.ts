@@ -98,8 +98,104 @@ describe('TurnOutputDurationTracker', () => {
     t.observe({ type: 'text.delta', turnId: 1, text: 'b' });
     const ev = observeEnded(t);
 
-    // 过程更新（无终态）不关段：单段 1_000→5_000。
+    // 过程更新（无终态）不关段。0→1_000 是产出该工具卡的纯工具调用（计入），
+    // 随后文本段 1_000→5_000 不被 3_000 的进度帧切断：合计 5_000。
+    expect(ev.outputDurationMs).toBe(5_000);
+  });
+
+  it('★ 纯工具调用循环：每次调用区间都入账，分母不再塌缩（omp+gemini 实测形态）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    // 3 次「只产出 tool_call、没有任何 delta」的调用，各 2s；工具各执行 0.2s。
+    for (let i = 1; i <= 3; i++) {
+      now += 2_000;
+      t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: `t${i}`, status: 'in_progress' });
+      now += 200;
+      t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: `t${i}`, status: 'completed' });
+    }
+    now += 500;
+    const ev = observeEnded(t);
+
+    // 旧口径：0（undefined）；现在 3 × 2_000，工具执行与收尾间隙不计。
+    expect(ev.outputDurationMs).toBe(6_000);
+  });
+
+  it('同一次调用的并行多工具只记一次调用区间', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    now = 3_000;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'a', status: 'in_progress' });
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'b', status: 'in_progress' });
+    now = 3_100;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'a', status: 'completed' });
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'b', status: 'completed' });
+    const ev = observeEnded(t);
+
+    expect(ev.outputDurationMs).toBe(3_000);
+  });
+
+  it('★ 单帧即终态的工具卡（claude / kimi 压缩行）立刻起算下一次调用', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    // 首帧即 completed：该卡不会再有后续帧，其区间入账后必须立刻把记账位
+    // 交还给「下一次调用」。
+    now = 1_000;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'c1', status: 'completed' });
+    // 下一次纯工具调用：没有任何 delta，靠工具卡首见入账。
+    now = 4_000;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'c2', status: 'in_progress' });
+    const ev = observeEnded(t);
+
+    // 旧口径：1_000 + 0（第二次调用因 callAccounted 残留被整段漏掉）＝ 1_000。
     expect(ev.outputDurationMs).toBe(4_000);
+  });
+
+  it('同一工具卡的迟到重复终态帧不顶掉边界（下一次调用的区间不被截短）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    now = 1_000;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+    now = 1_200;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+    // 迟到重复终态帧（历史行加载 / 引擎重发）：不得推进边界。
+    now = 1_300;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+    now = 3_000;
+    t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
+    const ev = observeEnded(t);
+
+    // 1_000（纯工具调用）+ 1_200→3_000（文本段）；重复帧若顶掉边界会少算 100ms。
+    expect(ev.outputDurationMs).toBe(2_800);
+  });
+
+  it('★ 审批之后的纯工具调用也入账（答复 → 工具卡首见，无 delta）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    now = 1_000;
+    t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
+    now = 2_000;
+    t.observe({
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'p1',
+      isQuestion: false,
+      title: 'run tool',
+      options: [],
+    });
+    now = 7_500;
+    t.observe({ type: 'permission.resolved', requestId: 'p1', optionId: 'allow' });
+    // 答复后的下一次调用只产出工具卡（没有任何 delta）：仍须整段入账。
+    now = 9_000;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+    const ev = observeEnded(t);
+
+    // 段1 = 0→2_000；调用2 = 7_500→9_000；审批等待 2_000→7_500 在段外。
+    expect(ev.outputDurationMs).toBe(3_500);
   });
 
   it('审批等待前后各成一段，等待时间不计入', () => {
