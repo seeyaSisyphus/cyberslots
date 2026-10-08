@@ -147,6 +147,49 @@ export function mapWorkflowAgentState(state: string | undefined): WorkflowAgentS
   return 'queued';
 }
 
+/**
+ * 把一次用量观测**并入**运行视图的聚合用量行（累加语义），并可选地把同一观测
+ * 落到对应成员行上（`memberTokens`：成员 id → 该成员自耗 tokens）。
+ *
+ * DSH 的 token 数来自**每个成员子会话各自的** `session/projections`（引擎按子会话
+ * 折叠，workflow 帧上不带），逐成员分多次到达；整表覆盖会把先到的成员抹掉。
+ * Claude 侧一条 `task_progress.usage` 已是整场累计值，走覆盖语义（见
+ * `ClaudeAdapter.handleWorkflowTaskProgress`），两种口径刻意分开。
+ *
+ * `toolUses` 保持原值：DSH 无工具调用计数（成员的工具活动只存在于子会话内部）。
+ * 渲染层按 `> 0` 判门显示，0 = 「不显示这一格」而非「测到 0 次」。
+ * **全零输入不产**（该观测还没测到任何量），返回 false 让调用方跳过 emit ——
+ * 但零值观测里若有**正的成员读数**，成员行仍会写入（成员读数本身是有效观测）。
+ */
+export function workflowViewAddUsage(
+  view: WorkflowRunView,
+  add: {
+    totalTokens?: number;
+    durationMs?: number;
+    /** 同一批读取里逐成员的自耗 tokens（成员 id → tokens）。 */
+    memberTokens?: ReadonlyMap<string, number>;
+  },
+): boolean {
+  const tokens = add.totalTokens ?? 0;
+  const duration = add.durationMs ?? 0;
+  if (add.memberTokens) {
+    for (const phase of view.phases) {
+      for (const agent of phase.agents) {
+        const t = add.memberTokens.get(agent.id);
+        if (t !== undefined && t > 0) agent.tokens = t;
+      }
+    }
+  }
+  if (tokens <= 0 && duration <= 0) return false;
+  const prev = view.usage ?? { totalTokens: 0, toolUses: 0, durationMs: 0 };
+  view.usage = {
+    totalTokens: prev.totalTokens + tokens,
+    toolUses: prev.toolUses,
+    durationMs: prev.durationMs + duration,
+  };
+  return true;
+}
+
 /** 工作流工具名判据（Claude Code 2.1.220 与 DSH 出厂名都是 `workflow`）。 */
 export function isWorkflowToolName(name: string): boolean {
   return name === 'Workflow' || name === 'workflow';

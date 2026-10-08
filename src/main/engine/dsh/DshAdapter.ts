@@ -57,6 +57,7 @@ import {
   mapWorkflowAgentState,
   workflowPhaseOf,
   workflowRunStatusFromTerminal,
+  workflowViewAddUsage,
   workflowViewClone,
   workflowViewRecount,
   workflowViewSetAgentState,
@@ -317,17 +318,14 @@ export class DshAdapter implements EngineAdapter {
   /** runId → 成员序号(memberSeq) → 成员 id（childId）。DSH 的 `agent-end` 只带
    *  成员序号，须经此映射回落到具体成员改状态。 */
   private readonly workflowMemberIds = new Map<string, Map<number, string>>();
-  /** 已**认领** workflow 的 callId 集合。用途有二：
-   *  ① `tool/result` 守卫 —— 前台 run 的 `run-end` 在 `finally` 里**先于**工具结算
-   *     落盘（引擎源码 tool-workflow/index.ts:450-479），非 completed 一律 throw 成
-   *     `isError` 结果；若不拦，紧随的 `tool/result` 会把 run-end 写入的终态覆写
-   *     （`messageFold.ts:400` 是 `status: event.status ?? prev.status` 覆盖语义）——
-   *     例如 `run-end(cancelled)` 被翻成 `failed`，或后台模式的 "started in the
-   *     background as job…" 结果（isError=false）把刚开始的 run 提前翻成 `completed`。
-   *  ② 失败清理 —— 脚本校验失败（META_INVALID / 解析失败）时引擎**同步 throw、无
-   *     run-start**，故该 callId 永不在 `workflowRunToCallId` 里，须靠本集合区分
-   *     「未认领（放行收卡 + 摘 pending）」与「已认领（吞 result）」。 */
+  /** 已认领 workflow 的 callId 集合：保证 run-end/tool-result 时序不覆盖权威终态。 */
   private readonly workflowCallIds = new Set<string>();
+  /** runId → run 起点墙钟（`run-start.time`）。终态卡「总耗时」= run-end.time − 本值，
+   *  与 Claude 侧 `task_progress.usage.duration_ms` 同义（**run 墙钟**，非成员耗时之和）。
+   *  运行中由渲染层按卡片 `createdAt` 本地走针，本值只服务终态定格。 */
+  private readonly workflowRunStartedAt = new Map<string, number>();
+  /** run-end 错误终态视图暂存到结果帧到达，以补充原始错误正文。 */
+  private readonly workflowTerminalErrors = new Map<string, WorkflowRunView>();
   /** 共享后台任务账本（契约 199）：workflow run 生命周期登记处 —— 活性守卫/双端徽标/
    *  延迟完成的唯一数据源。DSH 无「已完成待接续回合」通道（终态即完结），
    *  pendingChannel 关闭（pending 恒 0）。 */
@@ -480,8 +478,9 @@ export class DshAdapter implements EngineAdapter {
     this.workflowViews.clear();
     this.pendingWorkflows.length = 0;
     this.workflowRunToCallId.clear();
-    this.workflowMemberIds.clear();
     this.workflowCallIds.clear();
+    this.workflowRunStartedAt.clear();
+    this.workflowTerminalErrors.clear();
     // goal 快照不跨适配器实例存活：新实例的首订会回放快照里的 goal 事件重建
     //（见 followSnapshot 分支的首订例外 —— 不回放则重启后 goal 显示与「停止即暂停」
     // 双双失效）。
@@ -935,14 +934,20 @@ export class DshAdapter implements EngineAdapter {
         //  后台模式的 "started…" 回执帧在适配器视角**完全同形**（view 在台账、status 非
         //  终态、runToCallId 已映射、isError 可为 false），而后台是一等路径
         //  （`enableRunInBackground` 默认 true）。既不可判，就只能一律吞；run-end 真丢帧
-        //  时由回合中断把卡收敛成 canceled（可接受的降级）。
+        const pendingIdx = this.pendingWorkflows.findIndex((p) => p.callId === evt.callId);
         if (this.workflowCallIds.has(evt.callId)) {
-          // 已认领：吞掉这一帧，并**此刻**才摘除守卫（run-end 不能摘 —— 结果帧在
-          // run-end 之后才到，提前摘会让它落进通用收卡、把终态覆写回 failed）。
           this.workflowCallIds.delete(evt.callId);
+          const terminalView = this.workflowTerminalErrors.get(evt.callId);
+          if (terminalView && evt.isError && evt.text.trim()) {
+            // **原地改写**终态视图并共用同一发射器：tokens 补读是异步的，迟到帧
+            // （见 enrichWorkflowUsage）可能在本帧之前到达；若各持一份对象，两帧
+            // 会互相顶掉对方的字段（补读抹掉错误正文 / 本帧抹掉 tokens）。
+            terminalView.error = evt.text.trim();
+            this.emitWorkflowView(evt.callId, terminalView);
+          }
+          this.workflowTerminalErrors.delete(evt.callId);
           return;
         }
-        const pendingIdx = this.pendingWorkflows.findIndex((p) => p.callId === evt.callId);
         if (pendingIdx >= 0) {
           this.pendingWorkflows.splice(pendingIdx, 1);
           this.workflowViews.delete(evt.callId);
@@ -1227,6 +1232,10 @@ export class DshAdapter implements EngineAdapter {
     this.workflowRunToCallId.set(evt.runId, pending.callId);
     this.workflowCallIds.add(pending.callId);
     this.workflowMemberIds.set(evt.runId, new Map());
+    // run 起点墙钟（终态「总耗时」的减数）。`time` 是 wire 帧自带的引擎时刻；
+    // 缺 time（老服务端 / 快照回放）则不记账 —— 宁可不出耗时，不拿本地 now 冒充
+    // （那会把「首订窗口外」的等待时长算进 run 耗时）。
+    if (evt.time !== undefined) this.workflowRunStartedAt.set(evt.runId, evt.time);
     const view = this.workflowViews.get(pending.callId);
     if (view && evt.name) view.name = evt.name;
     this.emitWorkflow(pending.callId);
@@ -1283,7 +1292,7 @@ export class DshAdapter implements EngineAdapter {
     if (view) {
       const terminal = evt.stopReason === 'completed' || evt.stopReason === 'cancelled' ? evt.stopReason : 'error';
       view.status = workflowRunStatusFromTerminal(terminal);
-      if (terminal === 'error') view.error = view.error ?? 'workflow run failed';
+      if (terminal === 'error') view.error = view.error ?? 'workflow failed';
       // 收尾修复：run-end 是权威终态，此后不应再有 agent-end 到达（引擎在 run-end
       // 前先 settle 全部成员 —— 前台 finally 与后台 job done 都是 `await run.dispose()`
       // 落盘成员结局之后才 recorder.finish）。仍停在 running/queued 的成员 = 其
@@ -1297,10 +1306,31 @@ export class DshAdapter implements EngineAdapter {
         }
       }
       workflowViewRecount(view);
-      this.emitWorkflow(callId);
+      // 终态「总耗时」：run 墙钟（run-end.time − run-start.time），与 Claude 的
+      // `usage.duration_ms` 同义。起点缺失 / 钟差非正则**不产**该格（渲染层终态
+      // 仍会沿用运行期最后一次本地走针读数，不会退化成 0）。
+      const startedAt = this.workflowRunStartedAt.get(evt.runId);
+      if (startedAt !== undefined && evt.time !== undefined && evt.time > startedAt) {
+        workflowViewAddUsage(view, { durationMs: evt.time - startedAt });
+      }
+      // 终态视图**移交**给补读/迟到结果帧共用（台账里那份稍后释放）。三处都写同一
+      // 对象：错误正文（tool/result）、耗时（本帧）、tokens（异步补读）——各持副本
+      // 会互相顶掉字段（见 toolResult 分支注释）。
+      const terminalView = workflowViewClone(view);
+      // 仅**等结果帧**的 run 才入台账：其唯一读者（toolResult 分支）在
+      // `workflowCallIds.has(callId)` 闸后 —— 后台模式的结果帧早已到达并出账（callId
+      // 已摘），前台结果帧永不到达（早退）的 run 同样没人来读，两种情况留下即永久
+      // 滞留。补读独立于本台账：它拿的是同一个对象，与结果帧是否迟到无关。
+      const awaitingResult = this.workflowCallIds.has(callId);
+      if (awaitingResult) this.workflowTerminalErrors.set(callId, terminalView);
+      this.emitWorkflowView(callId, terminalView);
+      // 成员自耗 tokens 引擎不上父流（只在各自子会话的 `session/projections` 里），
+      // 故在**成员全部结算之后**补读一轮（run-end 是「成员已 settle」的权威时点）。
+      this.enrichWorkflowUsage(callId, terminalView, [...(this.workflowMemberIds.get(evt.runId)?.values() ?? [])]);
     }
     this.workflowRunToCallId.delete(evt.runId);
     this.workflowMemberIds.delete(evt.runId);
+    this.workflowRunStartedAt.delete(evt.runId);
     // 卡内容已在 emitWorkflow 里深拷贝落库，台账无需留存 —— 长会话不积累整棵运行树。
     // **注意不摘 `workflowCallIds`**：守卫须活到紧随的 `tool/result` 被吞掉为止
     //（结果帧在 run-end 之后才到），摘除在 toolResult 分支完成。
@@ -1311,6 +1341,11 @@ export class DshAdapter implements EngineAdapter {
   private emitWorkflow(callId: string): void {
     const view = this.workflowViews.get(callId);
     if (!view) return;
+    this.emitWorkflowView(callId, view);
+  }
+
+  /** 同上，但视图由调用方给定（终态补读时原视图已随台账释放，手里只有快照）。 */
+  private emitWorkflowView(callId: string, view: WorkflowRunView): void {
     const card = buildToolCard(
       {
         turnId: this.turnId,
@@ -1324,6 +1359,63 @@ export class DshAdapter implements EngineAdapter {
       { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
     );
     if (card) this.emit(card);
+  }
+
+  /**
+   * 终态补读**成员自耗 tokens**：逐个成员读一次 `session/projections(childId)`。
+   *
+   * **为什么必须补读**：dsh 的 workflow 四条 `tool-workflow/*` 帧只带运行树骨架
+   * （runId / seq / label / phase / childId / outcome / stopReason），**没有**任何
+   * 用量字段；成员的 token 消耗只存在于各自子会话的 `tokenUsage` 投影里（引擎按
+   * 子会话折叠，本程序已在子代理卡上走同一条读取，见 `hydrateSubagent`）。父流
+   * 不开成员子流（workflow 成员的 catalog 无 label，不认领派发卡），故这是唯一来源。
+   *
+   * **口径**：只填引擎自己的折叠值，**不估算**；四桶全零的成员不产读数（同
+   * `parseSubagentDetail` 的纪律：宁可空着，不填 0 冒充「测到了」）。
+   * 工具调用数**不补**（成员的工具活动只存在于子会话内部，父侧无对应帧）——
+   * 聚合用量行的「工具调用」格对 dsh 恒不显示，这是如实表达而非缺失。
+   *
+   * **成本**：每成员一次本地 HTTP RPC（实测毫秒级），批 8 并发、fire-and-forget，
+   * 失败整体静默（卡维持「引擎未回报」的如实形态，绝不为补用量让收卡出错）。
+   * **每 run 至多一轮，靠调用点的可达性保证**（不是靠自带闸门）：本方法只有
+   * `onWorkflowRunEnd` 一个调用点，而同一 runId 的重复帧要重入该分支，必须**同时**
+   * 越过三道按 run 收尾的清理（`workflowRunToCallId` 摘除 → `!callId` 早退；
+   * `workflowMemberIds` 摘除 → `memberIds` 空数组早退；`workflowViews` 释放 →
+   * `view` 缺失跳过整块）。实测三道全摘后重复帧确实会再补读一轮（用例转红），
+   * 故曾加过的 `workflowUsageEnriched` 状态位是**冗余死重**，已删除。
+   */
+  private enrichWorkflowUsage(callId: string, snapshot: WorkflowRunView, memberIds: string[]): void {
+    const conn = this.host.conn();
+    if (!conn || memberIds.length === 0) return;
+    void (async () => {
+      let total = 0;
+      const perMember = new Map<string, number>();
+      const BATCH = 8;
+      for (let i = 0; i < memberIds.length; i += BATCH) {
+        const results = await Promise.all(
+          memberIds.slice(i, i + BATCH).map(async (childId) => {
+            const call = await dshRpc(
+              conn,
+              SESSION_PROJECTIONS_ENDPOINT,
+              sessionProjectionsArgs(childId),
+              DSH_CONTROL_TIMEOUT_MS,
+            ).catch(() => undefined);
+            if (!call?.ok) return { childId, tokens: 0 };
+            return { childId, tokens: parseSubagentDetail(call.value)?.totalTokens ?? 0 };
+          }),
+        );
+        for (const r of results) {
+          if (r.tokens <= 0) continue;
+          total += r.tokens;
+          perMember.set(r.childId, r.tokens);
+        }
+      }
+      if (this.disposed || total <= 0) return;
+      // 写的是**移交来的终态视图**（与 `workflowTerminalErrors` 里的同一对象）：
+      // 补读期间台账已释放，错误正文与耗时也写在这份对象上 —— 原地并入才不互相顶掉。
+      workflowViewAddUsage(snapshot, { totalTokens: total, memberTokens: perMember });
+      this.emitWorkflowView(callId, snapshot);
+    })().catch(() => undefined);
   }
 
   /**

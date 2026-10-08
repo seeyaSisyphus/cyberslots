@@ -40,7 +40,11 @@ interface Harness {
 function makeAdapter(): Harness {
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    {
+      conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
+      onCatalogSignal: () => () => {},
+      subscribeSubagent: () => () => undefined,
+    } as never,
     (_e: EngineEvent) => undefined,
   );
   adapters.push(adapter);

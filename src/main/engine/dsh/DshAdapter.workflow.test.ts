@@ -12,7 +12,7 @@
  *  ③ 同名重跑不被**滞留** pending 误认领（脚本校验失败无 run-start，pending 须摘除）。
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode, WorkflowRunView } from '@shared/types';
 
@@ -24,23 +24,74 @@ function wire(type: string, seq: number, data: Record<string, unknown>): Record<
   return { type: 'event', event: { type, seq, time: seq, data } };
 }
 
+/** 指定墙钟时刻的帧（`time` 是 run 耗时口径的唯一来源）。 */
+function wireAt(
+  type: string,
+  seq: number,
+  time: number,
+  data: Record<string, unknown>,
+): Record<string, unknown> {
+  return { type: 'event', event: { type, seq, time, data } };
+}
+
 const adapters: DshAdapter[] = [];
 
-function makeAdapter(): { events: EngineEvent[]; feed: (frame: Record<string, unknown>) => void } {
+function makeAdapter(): {
+  events: EngineEvent[];
+  feed: (frame: Record<string, unknown>) => void;
+  urls: string[];
+  bodies: string[];
+} {
   const events: EngineEvent[] = [];
+  const urls: string[] = [];
+  const bodies: string[] = [];
+  // 终态补读用量会打 `session/projections`（每成员一次）。默认回执「无该会话数据」
+  // —— 用量用例单独覆写 `setProjections`，其余用例拿到的是「引擎未回报」的如实形态。
+  vi.stubGlobal('fetch', async (url: unknown, init?: { body?: unknown }) => {
+    urls.push(String(url));
+    bodies.push(String(init?.body ?? ''));
+    const sessionId = String((JSON.parse(String(init?.body ?? '{}')) as {
+      payload?: { args?: { request?: { sessionId?: string } } };
+    }).payload?.args?.request?.sessionId ?? '');
+    const value = projectionsBySession.get(sessionId);
+    return new Response(
+      JSON.stringify({
+        type: 'server-response',
+        rpcId: 'x',
+        result: value === undefined
+          ? { ok: false, error: { code: 'not-found', message: 'no such session' } }
+          : { ok: true, value },
+      }),
+      { status: 200 },
+    );
+  });
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
+    {
+      conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
+      onCatalogSignal: () => () => {},
+      subscribeSubagent: () => () => undefined,
+    } as never,
     (e) => events.push(e),
   );
   adapters.push(adapter);
   return {
     events,
+    urls,
+    bodies,
     feed: (frame) => {
       const evt = normalizeFollowItem('ses1', frame);
       if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
     },
   };
+}
+
+/** 子会话 id → `session/projections` 回执（补读用量的打桩面）。 */
+const projectionsBySession = new Map<string, unknown>();
+
+/** 子会话用量回执（`tokenUsage` 四桶；与真机 wire 形态逐字同形）。 */
+function usageProjection(buckets: Record<string, number>): unknown {
+  return { asOfSeq: 9, values: { tokenUsage: buckets } };
 }
 
 function upserts(events: EngineEvent[]): ToolUpsertEvent[] {
@@ -100,6 +151,22 @@ describe('dsh 动态工作流生命周期', () => {
     // seq1 显式 agent-end(failed)；seq2 无 agent-end → 被 run-end(cancelled) 收尾修复为 cancelled。
     expect(wf.workflow?.agentsDone).toBe(2);
     expect(wf.workflow?.phases[0]?.agents.map((a) => a.state)).toEqual(['failed', 'cancelled']);
+  });
+  it('run-end 的原始错误正文回填到 workflow.error，tool/result 不改权威失败终态', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-run-error', 'parse-failure'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'R-error', name: 'parse-failure' }));
+    h.feed(wire('tool-workflow/run-end', 4, { runId: 'R-error', stopReason: 'error' }));
+    const terminal = lastWorkflow(h.events, 'call-run-error');
+    expect(terminal.status).toBe('failed');
+    expect(terminal.workflow?.error).toBe('workflow failed');
+
+    h.feed(resultFrame(5, 'call-run-error', 'SyntaxError: Unexpected identifier Compaction', true));
+    const detailed = lastWorkflow(h.events, 'call-run-error');
+    expect(detailed.status).toBe('failed');
+    expect(detailed.workflow?.status).toBe('failed');
+    expect(detailed.workflow?.error).toBe('SyntaxError: Unexpected identifier Compaction');
   });
 
   it('★ 后台模式：run 在跑时的 "started…" 结果不提前翻状态，run-end 才收尾', () => {
@@ -182,6 +249,198 @@ describe('dsh 动态工作流生命周期', () => {
     expect(fresh.status).toBe('completed');
     expect(fresh.workflow?.agentsTotal).toBe(1);
     expect(fresh.workflow?.agentsDone).toBe(1);
+  });
+});
+
+/**
+ * 用量行对接（用户 2026-10-07 报障：Claude 卡有「用量/工具调用/总耗时」，dsh 卡空白）。
+ *
+ * 两个口径来源**不同**，是本组用例的核心：
+ *  · 总耗时 = **run 墙钟**（`run-end.time − run-start.time`），帧上自带，同步产出；
+ *  · tokens = **成员各自子会话**的 `tokenUsage` 折叠，引擎不上父流，须在 run-end
+ *    （成员已 settle 的权威时点）逐成员补读 `session/projections`。
+ * 工具调用数**不补**（父侧无此帧，成员的工具活动只存在于子会话内部）——
+ * 「工具调用」格对 dsh 恒不显示，是如实表达而非缺失。
+ */
+describe('dsh 动态工作流 · 用量行对接', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    projectionsBySession.clear();
+  });
+
+  it('★ 总耗时 = run 墙钟（run-end.time − run-start.time），不累加成员耗时', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-dur', 'timed'));
+    h.feed(wireAt('tool-workflow/run-start', 3, 1_000, { runId: 'RD', name: 'timed' }));
+    h.feed(wireAt('tool-workflow/agent-start', 4, 1_050, { runId: 'RD', seq: 1, label: 'a', childId: 'cd1' }));
+    h.feed(wireAt('tool-workflow/agent-start', 5, 1_100, { runId: 'RD', seq: 2, label: 'b', childId: 'cd2' }));
+    // 两个成员各跑 300ms（重叠）→ 若错误地累加成员耗时，读数是 600 而非 400。
+    h.feed(wireAt('tool-workflow/agent-end', 6, 1_350, { runId: 'RD', seq: 1, outcome: 'completed' }));
+    h.feed(wireAt('tool-workflow/agent-end', 7, 1_400, { runId: 'RD', seq: 2, outcome: 'completed' }));
+    h.feed(wireAt('tool-workflow/run-end', 8, 1_400, { runId: 'RD', stopReason: 'completed' }));
+    const wf = lastWorkflow(h.events, 'call-dur').workflow;
+    expect(wf?.usage?.durationMs).toBe(400);
+    // 无成员用量（打桩面未注册任何子会话）→ 不产 tokens 格，也不伪造工具调用数。
+    expect(wf?.usage?.totalTokens).toBe(0);
+    expect(wf?.usage?.toolUses).toBe(0);
+  });
+
+  it('★ 成员 tokens 从各自子会话补读：逐成员落格 + 聚合求和，不产工具调用数', async () => {
+    projectionsBySession.set('cm1', usageProjection({
+      uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23,
+    }));
+    projectionsBySession.set('cm2', usageProjection({
+      uncachedInputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 50, outputTokens: 77,
+    }));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-tok', 'tok'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RT', name: 'tok' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'RT', seq: 1, label: 'one', childId: 'cm1' }));
+    h.feed(wire('tool-workflow/agent-start', 5, { runId: 'RT', seq: 2, label: 'two', childId: 'cm2' }));
+    h.feed(wire('tool-workflow/agent-end', 6, { runId: 'RT', seq: 1, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/agent-end', 7, { runId: 'RT', seq: 2, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/run-end', 8, { runId: 'RT', stopReason: 'completed' }));
+    await vi.waitFor(() => {
+      expect(lastWorkflow(h.events, 'call-tok').workflow?.usage?.totalTokens).toBe(1750);
+    });
+    const wf = lastWorkflow(h.events, 'call-tok').workflow;
+    // 逐成员读数落到成员行（与 Claude 的成员 Tokens 列同构）。
+    expect(wf?.phases[0]?.agents.map((a) => [a.label, a.tokens])).toEqual([['one', 623], ['two', 1127]]);
+    // 只读子会话（每个成员一次），不开流。
+    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(2);
+    expect(h.urls.filter((u) => u.includes('remote.mux'))).toHaveLength(0);
+    // 请求体钉死 childId（防把父 sessionId 误传，那会读到整棵树的用量）。
+    const ids = h.bodies.map((b) => (JSON.parse(b) as { payload?: { args?: { request?: { sessionId?: string } } } })
+      .payload?.args?.request?.sessionId);
+    expect(ids.sort()).toEqual(['cm1', 'cm2']);
+  });
+
+  it('★ 补读是异步的：终态帧先落卡（含耗时），tokens 迟到后再并一帧', async () => {
+    projectionsBySession.set('casync', usageProjection({ outputTokens: 42 }));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-async', 'async'));
+    h.feed(wireAt('tool-workflow/run-start', 3, 1_000, { runId: 'RA', name: 'async' }));
+    h.feed(wireAt('tool-workflow/agent-start', 4, 1_010, { runId: 'RA', seq: 1, label: 'a', childId: 'casync' }));
+    h.feed(wireAt('tool-workflow/agent-end', 5, 1_200, { runId: 'RA', seq: 1, outcome: 'completed' }));
+    h.feed(wireAt('tool-workflow/run-end', 6, 1_250, { runId: 'RA', stopReason: 'completed' }));
+    // 同步段：终态 + 耗时已可见，tokens 尚未到（补读还在飞）。
+    const immediate = lastWorkflow(h.events, 'call-async').workflow;
+    expect(immediate?.status).toBe('completed');
+    expect(immediate?.usage?.durationMs).toBe(250);
+    await vi.waitFor(() => {
+      expect(lastWorkflow(h.events, 'call-async').workflow?.usage?.totalTokens).toBe(42);
+    });
+    // 迟到帧**不倒退**已定的耗时与终态（合并语义，非覆盖）。
+    const settled = lastWorkflow(h.events, 'call-async').workflow;
+    expect(settled?.usage).toEqual({ totalTokens: 42, toolUses: 0, durationMs: 250 });
+    expect(settled?.status).toBe('completed');
+  });
+
+  it('成员四桶全零 / 读失败 → 静默（不填 0 冒充「测到了」，不重发 RPC）', async () => {
+    projectionsBySession.set('czero', usageProjection({
+      uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0,
+    }));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-zero', 'zero'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RZ', name: 'zero' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'RZ', seq: 1, label: 'z', childId: 'czero' }));
+    h.feed(wire('tool-workflow/agent-start', 5, { runId: 'RZ', seq: 2, label: 'missing', childId: 'cnope' }));
+    h.feed(wire('tool-workflow/agent-end', 6, { runId: 'RZ', seq: 1, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/agent-end', 7, { runId: 'RZ', seq: 2, outcome: 'failed' }));
+    h.feed(wire('tool-workflow/run-end', 8, { runId: 'RZ', stopReason: 'completed' }));
+    await vi.waitFor(() => {
+      expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(2);
+    });
+    // 重复 run-end（同一 runId 的第二帧）**不得**重发 RPC（计数保持 2）。真实时序里
+    // 这一帧可能来自跨代重建的快照回放；实测三道按 run 收尾的清理各自都能拦住它
+    // （台账摘除 / 成员表摘除 / 视图释放），三道**全摘**才转红（计数变 4）—— 本断言
+    // 钉的就是这组收尾不变量，不是某个单一闸门。
+    h.feed(wire('tool-workflow/run-end', 9, { runId: 'RZ', stopReason: 'completed' }));
+    await Promise.resolve();
+    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(2);
+    const wf = lastWorkflow(h.events, 'call-zero').workflow;
+    // 耗时来自 run 墙钟（本用例帧 time = seq，故 5ms）—— 但 tokens 格恒不产：
+    // 四桶全零的成员与读失败的成员都不写读数，聚合值保持 0（渲染层按 >0 判门不显示）。
+    expect(wf?.usage?.totalTokens).toBe(0);
+    expect(wf?.usage?.toolUses).toBe(0);
+    expect(wf?.phases[0]?.agents.map((a) => a.tokens)).toEqual([undefined, undefined]);
+  });
+
+  it('★ 错误正文与 tokens 迟到帧共用同一终态视图：两帧互不顶掉', async () => {
+    // 前台 run 的真机时序：run-end（error）→ tool/result（原始错误正文）→ 补读回执。
+    // 三处写同一份终态视图，故最终帧必须同时带**错误正文**与**tokens**：
+    // 任一处改回「各自 clone 一份」，本断言即转红（后发帧会顶掉先发帧的字段）。
+    projectionsBySession.set('cerr', usageProjection({ uncachedInputTokens: 300, outputTokens: 90 }));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-err', 'boom'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RE', name: 'boom' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'RE', seq: 1, label: 'a', childId: 'cerr' }));
+    h.feed(wire('tool-workflow/run-end', 5, { runId: 'RE', stopReason: 'error' }));
+    h.feed(resultFrame(6, 'call-err', 'SyntaxError: Unexpected identifier Compaction', true));
+    await vi.waitFor(() => {
+      expect(lastWorkflow(h.events, 'call-err').workflow?.usage?.totalTokens).toBe(390);
+    });
+    const wf = lastWorkflow(h.events, 'call-err').workflow;
+    expect(wf?.status).toBe('failed');
+    expect(wf?.error).toBe('SyntaxError: Unexpected identifier Compaction');
+    expect(wf?.usage?.totalTokens).toBe(390);
+    expect(wf?.phases[0]?.agents[0]?.tokens).toBe(390);
+  });
+
+  it('★ 批边界（真机单 run 实测 33 成员）：跨批求和与逐成员落格都不丢', async () => {
+    // 补读按 8 个一批并发（`BATCH`），成员数跨过批边界时最容易出现「只算最后一批」
+    // 或「批间覆盖」的退化 —— 真机最大单 run 为 33 成员（本机会话实测），故用例取 11。
+    const MEMBERS = 11;
+    for (let i = 0; i < MEMBERS; i++) {
+      // 第 i 个成员自耗 100*(i+1)，与成员数无关的固定增量：漏一个成员总和就变。
+      projectionsBySession.set(`cb${i}`, usageProjection({ outputTokens: 100 * (i + 1) }));
+    }
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-batch', 'batch'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RB', name: 'batch' }));
+    for (let i = 0; i < MEMBERS; i++) {
+      h.feed(wire('tool-workflow/agent-start', 4 + i, { runId: 'RB', seq: i + 1, label: `m${i}`, childId: `cb${i}` }));
+    }
+    const seqEnd = 4 + MEMBERS;
+    for (let i = 0; i < MEMBERS; i++) {
+      h.feed(wire('tool-workflow/agent-end', seqEnd + i, { runId: 'RB', seq: i + 1, outcome: 'completed' }));
+    }
+    h.feed(wire('tool-workflow/run-end', seqEnd + MEMBERS, { runId: 'RB', stopReason: 'completed' }));
+    const expected = (100 * (MEMBERS * (MEMBERS + 1))) / 2; // 100+200+…+1100
+    await vi.waitFor(() => {
+      expect(lastWorkflow(h.events, 'call-batch').workflow?.usage?.totalTokens).toBe(expected);
+    });
+    const wf = lastWorkflow(h.events, 'call-batch').workflow;
+    expect(wf?.phases[0]?.agents.map((a) => a.tokens)).toEqual(
+      Array.from({ length: MEMBERS }, (_, i) => 100 * (i + 1)),
+    );
+    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(MEMBERS);
+  });
+
+  it('★ 后台模式 error 终态：不得在终态台账里留下无人消费的滞留条目', async () => {
+    // 事故形态（审核逮出）：run-end(error) 曾**无条件**把终态视图写进
+    // `workflowTerminalErrors`，而该表的唯一读者（tool/result 分支）在
+    // `workflowCallIds.has(callId)` 闸后。后台模式的结果帧（"started in the
+    // background…"）在 run 开跑时就已到达并把 callId 摘掉 → 这条永远不会被读、
+    // 也不会被删，每个 error 后台 run 漏一条，直到适配器销毁。
+    // 判据：run-end 后该表必须为空（本用例直接读私有台账，钉住「写入点必须在闸内」）。
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-bg-err', 'bg-err'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RBE', name: 'bg-err' }));
+    // 后台回执先到（isError=false）：callId 出账，此后没人再来读终态台账。
+    h.feed(resultFrame(4, 'call-bg-err', 'started in the background as job workflow-1', false));
+    h.feed(wire('tool-workflow/run-end', 5, { runId: 'RBE', stopReason: 'error' }));
+    const adapter = adapters[adapters.length - 1] as unknown as {
+      workflowTerminalErrors: Map<string, unknown>;
+    };
+    expect([...adapter.workflowTerminalErrors.keys()]).toEqual([]);
   });
 });
 
