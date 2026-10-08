@@ -333,8 +333,9 @@ describe('HomePage 工作区分组', () => {
     const text = host.textContent ?? '';
     // 深滑主操作 = 在该 cwd 下新建对话
     expect(text).toContain('在「agents」中新建对话');
-    // 工作区只下发显示名（路径不外发），副标题给主目录 + 目录数
+    // 工作区只下发显示名（路径不外发），副标题横向微胶囊流给主目录 + 包含的项目 + 目录数
     expect(text).toContain('主目录 alpha');
+    expect(text).toContain('beta');
     expect(text).toContain('2 个目录');
     // 预置面板自带引擎选择器与金色主按钮
     expect(buttonByText('开始对话')).toBeTruthy();

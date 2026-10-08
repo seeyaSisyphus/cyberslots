@@ -205,8 +205,10 @@ describe('HomePage 组头左滑「在此新建对话」', () => {
     await swipe(row!, 100, 190);
     await click(newBtn);
     expect(host.textContent ?? '').toContain('在「agents」中新建对话');
-    // 副标题只给显示名与目录数，绝不给绝对路径
+    // 副标题方案 A 横向微胶囊流：主目录高光胶囊 + 协同目录胶囊 + 目录数，绝不给绝对路径
     expect(host.textContent ?? '').toContain('主目录 alpha');
+    expect(host.textContent ?? '').toContain('beta');
+    expect(host.textContent ?? '').toContain('共 2 个目录');
     expect(host.textContent ?? '').not.toContain('D:\\repo');
     const startBtn = [...host.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === '开始对话');
     await click(startBtn);

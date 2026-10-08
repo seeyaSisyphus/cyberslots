@@ -157,3 +157,46 @@
   5. 左边缘 20px 豁免区内起手不触发横滑（让位系统返回手势）；项目组左滑不接管（无设置动作）。
 - `mobile/src/pages/HomePage.workspaceGroup.test.tsx`（22 项，全绿）：覆盖工作区聚组、孤儿回落、×N 微标（纯展示不可点）、目录清单三源兜底、右滑露新建 / 左滑露设置 / **两侧深滑贯穿** / **长按不弹任何面板** / 双侧可点性按侧门控 / 贯穿蓄势态按侧门控，以及「右滑入口可达性」describe 的 5 项契约 269 回归（拖拽中途渐显、换行自愈回位、错位态基准取真实位移、停留态可点性与回位后不可点、慢滑不误触长按）。
 - `npm run typecheck:mobile` 通过。
+
+---
+
+## 6. 工作区组面板「横向微胶囊流」目录透出（2026-10-08 补齐 · 契约 332 补强）
+
+### ① 用户诉求与判据
+
+用户附手机端截图提问：**「手机端从 workspace 卡右滑弹出的新建对话菜单，是否应该展示该 workspace 下有哪些项目？怎么设计样式」** —— 当时面板副标题只有一行灰字 `主目录 deepseek-harness · 共 2 个目录`。
+
+**判据：功能设计遗漏** —— 预置面板的副标题只按「单目标确认」（项目组给一条 `cwd` 就够）规划过，**漏了「多目录工作区的成员确认」**：工作区区别于单项目卡的全部价值就是「它覆盖了哪几个库」，把成员折叠成一个数字后，用户无法确认「另一个目录到底是不是我预期的那个仓库」，建会话前失去确定感。
+
+**定位红线（两条）**：
+1. **轻量只读的上下文确认（Context Assurance），不是交互选择表单** —— 工作区会话天然拥有全量目录的读写与跨根权限，面板**严禁出现 Checkbox / Radio**（会让用户以为能临时剔除成员，且与「单仓库就用对应项目卡」的心智冲突）；
+2. **零垂直高度增长** —— 抽屉内已有标题区 + 引擎九宫格（DSH 还会展开模式附翼）+ worktree 开关 + 常驻「开始对话」主按钮 + 安全区，视口预算已近满；成员展示必须挤进**现有副标题那一行**，严禁展开为带分隔线的纵向列表（`renderWsFolders()` 那套 Inset Grouped 列表**只属于设置窗**，不得搬来）。
+
+### ② 关键改动（`mobile/src/pages/HomePage.tsx`）
+
+1. **`GroupNewChatTarget` 增带成员明细** —— workspace 变体新增 `folders?: string[]`（`firstFolder` / `folderCount` 保留，语义改为由 `folders` 派生）。
+2. **数据取源与三源兜底不复制（契约 202）** —— 组行装配处抽出 `roots`（会话 `workspaceRoots`，缺则回落 `cwd`）、`fallbackFolders`（`baseName` 去重短名）、`wsFound`（settings 投影里的工作区实体）与 `wsFolders`：
+   - `wsFolders = wsFound?.folders?.length ? wsFound.folders : fallbackFolders` —— 实体 `folders` 是权威（含**未开会话的空目录**），旧桌面形态（实体无 `folders`）由会话反推兜底；
+   - `ws`（设置窗数据源）与 `actionTarget`（面板数据源）**共用同一份 `wsFolders`**，不再各算一遍。
+3. **呈现层：单行横向微胶囊流** —— 副标题按目标类型分派：项目组仍原样显示 `cwd` 绝对路径；工作区组渲染
+
+   ```tsx
+   <div className="mt-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 text-[10.5px]">
+     {/* 主目录：金色高光胶囊 + 前置弱化「主目录」微标 */}
+     {/* 协同目录：中性胶囊（var(--bg-input) 底 / var(--ink-soft) 字） */}
+     {/* 尾部：「共 N 个目录」计数（isZh 分支） */}
+   </div>
+   ```
+
+   - 主目录胶囊 `color-mix(in srgb, var(--accent) 14%, transparent)` 底 + `var(--accent)` 字 + 9px 弱化 `workspacePrimaryFolder` 微标，与下方引擎分段胶囊在几何语言上同构呼应；
+   - 协同目录胶囊中性底，`max-w-[120px] truncate` + `title` 防长名溢出；
+   - 容器 `overflow-x-auto no-scrollbar`（横向可滑、不显滚动条），**高度恒定 ~22px**；
+   - `folders` 与 `firstFolder` 双空时回落旧文案 `newChatInWorkspaceHint`（`-` + 目录数），不出现空行。
+4. **绝对路径不外发（契约 185 不变）** —— 面板只吃 `baseName` 短名（实体 `folders` 本就是显示名形态，兜底路径经 `baseName` 提取），`session.create` 仍只下发 `{ cwd: '', workspaceId, worktree }`。
+
+### ③ 验证与回归
+
+- `mobile/src/pages/HomePage.groupNewChat.test.tsx` 与 `mobile/src/pages/HomePage.workspaceGroup.test.tsx` **两套 28 例全绿**；相关两例的断言升级为「`主目录 alpha` + 协同目录名 `beta` + `共 2 个目录` 三者同时在面板文本中」，**`expect(text).not.toContain('D:\\repo')` 绝对路径不外泄断言保持通过**（本模块自建模块以来的一贯红线）。
+- **可失败性自检（契约 203）**：临时把协同目录胶囊的 `rest.map(...)` 换成 `null` → 两套件**精准转红**（`expected '…' to contain 'beta'`），恢复即绿。
+- `npm run typecheck:mobile` 通过。
+- **待用户实测**：手机端首页对多目录工作区组右滑（或深滑贯穿）打开面板 → 标题下方应见金色「主目录 X」胶囊 + 中性成员胶囊（如 `cyberslots`）+ 尾部「共 2 个目录」；成员多时该行横向可滑且**不出现纵向滚动**；引擎网格 / 隔离 worktree 开关 /「开始对话」按钮仍在首屏，无需下滑即可直达创建。

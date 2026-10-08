@@ -313,7 +313,14 @@ const WS_EDGE_GUARD = 20;
 /** 组头「在此新建对话」目标：项目组下发 cwd，工作区组下发 workspaceId（主目录仅用于展示）。 */
 type GroupNewChatTarget =
   | { kind: 'project'; cwd: string; name: string }
-  | { kind: 'workspace'; workspaceId: string; name: string; firstFolder?: string; folderCount: number };
+  | {
+      kind: 'workspace';
+      workspaceId: string;
+      name: string;
+      firstFolder?: string;
+      folderCount: number;
+      folders?: string[];
+    };
 
 /** 品牌星芒（与首页 FAB 新建钮同源）：组头露出层主操作圆钮与预置面板主按钮共用。 */
 function StarGlyph({ size = 13 }: { size?: number }): JSX.Element {
@@ -1445,13 +1452,13 @@ export default function HomePage(): JSX.Element {
   // 需要最新状态。仅挂载期 fetch 不在此处（effect ③ 已覆盖，且本 effect 随
   // refreshAll 身份变化重跑，直接 fetch 会跟着 state 抖动连发）。
   useEffect(() => {
-    void refreshAll();
+    void refreshAll('home-mount');
   }, [refreshAll]);
 
   // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）——此前只接了
   // visibilitychange，恢复场景下列表会停在旧数据。
   useForeground(() => {
-    void refreshAll();
+    void refreshAll('foreground');
     fetchPendingMerge();
   });
 
@@ -1459,7 +1466,12 @@ export default function HomePage(): JSX.Element {
   // 宿主会话卡片要靠 races 投影表达「赛马进行中/待决策」）。
   useEffect(() => {
     void refreshRaces();
-    const timer = window.setInterval(() => void refreshRaces(), 5000);
+    // 隐藏期不轮询：用户看不到，纯粹白占配额与链路；回前台由 useForeground 的
+    // 整轮对账收口（2026-10-08：race.list 是活跃段 Top4 方法，219 次/5.5h）。
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshRaces();
+    }, 5000);
     return () => window.clearInterval(timer);
   }, [refreshRaces]);
 
@@ -1580,7 +1592,7 @@ export default function HomePage(): JSX.Element {
       // mobile lib 止步 ES2022、无 Promise.withResolvers —— 经典 new Promise 写法，勿升级回去。
       const minSpin = new Promise<void>((resolve) => setTimeout(resolve, 600));
       const [listRes] = await Promise.allSettled([
-        refreshAll(),
+        refreshAll('manual'),
         client.pingOnce().catch(() => undefined),
       ]);
       fetchPendingMerge(); // 手动刷新联动待合流快照（分支图标高亮保新鲜）
@@ -1957,26 +1969,32 @@ export default function HomePage(): JSX.Element {
               {groups.map((g) => (
                 <div key={g.key} className="overflow-hidden rounded-sheet">
                   {(() => {
+                    const roots = g.sessions.flatMap((x) => x.workspaceRoots ?? (x.cwd ? [x.cwd] : []));
+                    const fallbackFolders = Array.from(new Set(roots.map((r) => baseName(r) || r)));
+                    const wsFound = g.workspaceId ? workspaces.find((w) => w.id === g.workspaceId) : undefined;
+                    const wsFolders = wsFound?.folders && wsFound.folders.length > 0
+                      ? wsFound.folders
+                      : fallbackFolders;
                     const ws = g.workspaceId
-                      ? (workspaces.find((w) => w.id === g.workspaceId) ?? {
+                      ? (wsFound ?? {
                           id: g.workspaceId,
                           name: g.label,
-                          folderCount: g.folderCount ?? 0,
-                          folders: g.sessions.flatMap((s) => s.workspaceRoots ?? (s.cwd ? [s.cwd] : [])).map((r) => baseName(r) || r),
+                          folderCount: wsFolders.length || (g.folderCount ?? 0),
+                          folders: wsFolders,
                         })
                       : undefined;
                     const swipeKey = `ws-head:${g.key}`;
                     /** 组头动作目标：项目组下发真实 cwd（group.cwd，严禁从归一化 key 反解）；
                      *  工作区组下发 workspaceId（主目录仅用于面板副标题展示，路径不外发）。 */
-                    const roots = g.sessions.flatMap((x) => x.workspaceRoots ?? (x.cwd ? [x.cwd] : []));
                     const actionTarget: GroupNewChatTarget | null =
                       g.kind === 'workspace' && g.workspaceId
                         ? {
                             kind: 'workspace',
                             workspaceId: g.workspaceId,
                             name: g.label,
-                            ...(roots[0] ? { firstFolder: baseName(roots[0]) || roots[0] } : {}),
-                            folderCount: g.folderCount ?? 0,
+                            firstFolder: wsFolders[0] ?? (roots[0] ? baseName(roots[0]) || roots[0] : undefined),
+                            folderCount: wsFolders.length || (g.folderCount ?? 0),
+                            folders: wsFolders,
                           }
                         : g.kind === 'project' && g.cwd
                           ? { kind: 'project', cwd: g.cwd, name: g.label }
@@ -2112,13 +2130,59 @@ export default function HomePage(): JSX.Element {
                 {groupNewChat ? t('newChatIn', { name: groupNewChat.name }) : t('newChat')}
               </span>
             </div>
-            <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-              {groupNewChat?.kind === 'project'
-                ? groupNewChat.cwd
-                : groupNewChat
-                  ? t('newChatInWorkspaceHint', { first: groupNewChat.firstFolder ?? '-', n: groupNewChat.folderCount })
-                  : ''}
-            </div>
+            {groupNewChat?.kind === 'project' ? (
+              <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                {groupNewChat.cwd}
+              </div>
+            ) : groupNewChat?.kind === 'workspace' ? (
+              (() => {
+                const folders = groupNewChat.folders && groupNewChat.folders.length > 0
+                  ? groupNewChat.folders
+                  : (groupNewChat.firstFolder ? [groupNewChat.firstFolder] : []);
+                if (folders.length === 0) {
+                  return (
+                    <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                      {t('newChatInWorkspaceHint', { first: '-', n: groupNewChat.folderCount })}
+                    </div>
+                  );
+                }
+                const primary = folders[0];
+                const rest = folders.slice(1);
+                return (
+                  <div className="mt-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5 text-[10.5px]">
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium"
+                      style={{
+                        background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+                        color: 'var(--accent)',
+                      }}
+                      title={primary}
+                    >
+                      <span className="text-[9px] font-normal opacity-80">{t('workspacePrimaryFolder')} </span>
+                      <span className="max-w-[120px] truncate">{primary}</span>
+                    </span>
+                    {rest.map((f, i) => (
+                      <span
+                        key={`${f}-${i}`}
+                        className="inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 font-mono text-[10px]"
+                        style={{
+                          background: 'var(--bg-input)',
+                          color: 'var(--ink-soft)',
+                        }}
+                        title={f}
+                      >
+                        <span className="max-w-[120px] truncate">{f}</span>
+                      </span>
+                    ))}
+                    {groupNewChat.folderCount > 0 && (
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+                        {isZh ? `共 ${groupNewChat.folderCount} 个目录` : `${groupNewChat.folderCount} folders`}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()
+            ) : null}
           </div>
           <button
             type="button"
