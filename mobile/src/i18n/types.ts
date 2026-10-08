@@ -303,9 +303,21 @@ export interface MobileTranslations {
   workflowDone: string;
   workflowFailed: string;
   workflowCanceled: string;
+  /** 子代理大窗 header 状态徽标（与桌面 workflowAgent* 同词汇，同一事实两端同说）。 */
+  workflowAgentRunning: string;
+  workflowAgentQueued: string;
+  workflowAgentDone: string;
+  workflowAgentFailed: string;
+  workflowAgentCancelled: string;
   workflowAgents: string;
   workflowPhases: string;
+  /** 卡头终态结局分解（源 `@shared/workflowOutcome` 的 WORKFLOW_OUTCOME_KEYS；双端同名键）。 */
+  workflowOutcomeDone: string;
+  workflowOutcomeFailed: string;
+  workflowOutcomeCancelled: string;
+  workflowOutcomePending: string;
   workflowNoAgents: string;
+  workflowNoAgentsFailed: string;
   workflowShowPrompt: string;
   workflowShowResult: string;
   workflowViewProcess: string;
@@ -329,6 +341,12 @@ export interface MobileTranslations {
   copyAnswer: string;
   copyConclusion: string;
   answerInfo: string;
+  completedAt: string;
+  turnInfoApiCalls: string;
+  turnInfoLlmTime: string;
+  turnInfoToolCalls: string;
+  turnInfoToolTime: string;
+  turnInfoCost: string;
   copied: string;
   copiedShort: string;
   copyFailed: string;
@@ -538,6 +556,10 @@ export interface MobileTranslations {
   subagentKimiResidualNotCleared: string;
   /** 排队 → 归零的轻反馈（引擎已按新配置重启）。 */
   settingEffectSubagents: string;
+  /** 执行中切模型（引擎会话级热切换）：下一次模型调用即用新模型。 */
+  settingEffectModelHot: string;
+  /** 执行中切模型（无热切换的引擎）：当前回合仍用旧模型，下一条消息起换。 */
+  settingEffectModelNextTurn: string;
   subagentInheritUsesRole: string;
   subagentFollowMain: string;
   engineBuiltinAgentsTitle: string;

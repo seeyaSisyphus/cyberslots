@@ -18,6 +18,7 @@ import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { hasSubagentApplyNotice, normalizeSubagentApplyStatus } from '@shared/subagentApply';
+import { modelSwitchIsHot } from '@shared/modelSwitchEffect';
 // 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
 import { ENGINE_LABELS, type EngineId as SharedEngineId } from '@shared/types';
 
@@ -190,7 +191,8 @@ export function ModelPicker({
 }: {
   sessionId: string;
   runtime: SessionRuntimeView | undefined;
-  onToast: (s: string) => void;
+  /** 结果提示：生效说明较长，允许调用方指定停留时长（与子代理生效提示同口径）。 */
+  onToast: (s: string, opts?: { duration?: number }) => void;
   compact?: boolean;
 }): JSX.Element | null {
   const t = useT();
@@ -198,6 +200,14 @@ export function ModelPicker({
   const btnRef = useRef<HTMLButtonElement>(null);
   // 乐观更新写 store（hook 必须在 early return 之前 —— React #310 契约）。
   const setRuntime = useRemoteStore((s) => s.setRuntime);
+  /** 本会话引擎 + 是否真正在执行/等审批：执行中切模型给「生效说明」（与桌面
+   *  SettingEffectToast 的 effectBusy 同口径 —— starting / 投递在途不算，那时
+   *  切换天然对即将起跑的回合生效）。订阅必须早于下方 early return（#310）。 */
+  const sessionEngine = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
+  const sessionBusy = useRemoteStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting';
+  });
   if (!runtime) return null;
   const current = runtime.models?.current ?? '';
   const clean = runtime.models?.available?.filter(Boolean) ?? [];
@@ -236,7 +246,13 @@ export function ModelPicker({
           if (prev?.models) setRuntime(sessionId, { ...prev, models: { ...prev.models, current: id } });
           void client
             .call('session.setModel', { sessionId, modelId: id }, 60_000)
-            .then(() => onToast(t('success')))
+            // 执行中（本会话在跑/等审批）→ 显示与桌面 SettingEffectToast 同款的
+            // 「生效说明」，而不是中性的「操作成功」；空闲时保留既有中性反馈
+            // （与桌面口径一致：桌面只在忙碌时弹生效说明）。
+            .then(() => onToast(
+              sessionBusy ? t(modelSwitchIsHot(sessionEngine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn') : t('success'),
+              sessionBusy ? { duration: 4500 } : undefined,
+            ))
             .catch(() => {
               onToast(t('failed'));
               void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v)).catch(() => undefined);
@@ -544,14 +560,25 @@ export function ModelEffortPicker({
   runtime,
   engine,
   onToast,
+  busy,
 }: {
   sessionId: string;
   runtime: SessionRuntimeView | undefined;
   engine?: string;
-  onToast: (s: string) => void;
+  onToast: (s: string, opts?: { duration?: number }) => void;
+  /** 本会话是否真正在执行/等审批（可选覆盖：sidechat 分支不在会话列表里，
+   *  由调用方传层内 running）。缺省按会话列表状态取，与桌面 effectBusy 同口径。 */
+  busy?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const setRuntime = useRemoteStore((s) => s.setRuntime);
+  /** 执行中切模型 → 「生效说明」（与桌面 SettingEffectToast 同口径）；空闲时
+   *  保留中性「操作成功」。订阅必须早于下方 early return（React #310 契约）。 */
+  const storeBusy = useRemoteStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting';
+  });
+  const sessionBusy = busy ?? storeBusy;
   /** 本引擎当前是否有待生效/未应用的子代理配置（决定静态机制提示是否让位）。
    *  必须在任何 early return 之前订阅：放到 `if (!runtime) return null` 之后
    *  会变成条件 hook（React #310 黑屏）。 */
@@ -682,7 +709,14 @@ export function ModelEffortPicker({
     if (prev?.models) setRuntime(sessionId, { ...prev, models: { ...prev.models, current: id } });
     void client
       .call('session.setModel', { sessionId, modelId: id }, 60_000)
-      .then(() => onToast(t('success')))
+      // 同 ModelPicker.onPick：执行中改模型给「生效说明」（与桌面 SettingEffectToast
+      // 同一份判定 @shared/modelSwitchEffect），空闲时中性反馈。
+      .then(() =>
+        onToast(
+          sessionBusy ? t(modelSwitchIsHot(engine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn') : t('success'),
+          sessionBusy ? { duration: 4500 } : undefined,
+        ),
+      )
       .catch(() => {
         onToast(t('failed'));
         void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v)).catch(() => undefined);
@@ -789,6 +823,9 @@ export function ModelEffortPicker({
                 <span className="truncate text-[15px] font-semibold text-ink">
                   {modelName}
                 </span>
+                {/* 引擎启动期列表仍是兜底：主模型名旁给转圈，否则用户会把这唯一的
+                    兜底名当成「该引擎只有一个模型」（桌面退化态胶囊转圈的手机端对应物）。 */}
+                {runtime.models?.pending && <BrandSpinner size={12} />}
                 <ChevronRight size={15} className="shrink-0 text-ink-faint" />
               </div>
 
@@ -896,6 +933,15 @@ export function ModelEffortPicker({
                   <span className="text-[12px] font-semibold text-ink-faint pr-1">{t('model')}</span>
                 )}
               </div>
+
+              {/* 引擎启动期列表仍是兜底：显式加载行（镜像桌面下拉底部的
+                  「模型加载中…」），否则这唯一一条兜底会被当成真实目录。 */}
+              {runtime.models?.pending && (
+                <div className="flex items-center gap-2 px-2 py-2 text-[11px] text-ink-faint">
+                  <BrandSpinner size={12} color="var(--accent)" />
+                  <span>{t('loading')}</span>
+                </div>
+              )}
 
               {/* 模型列表 */}
               <div className="divide-y divide-line/40">

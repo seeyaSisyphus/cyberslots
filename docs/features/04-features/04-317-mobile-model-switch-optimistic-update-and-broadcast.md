@@ -116,3 +116,71 @@ this.persistMetas();
 4. **待用户实测**：
    - 手机端打开 omp 引擎会话，点击顶栏模型选择器切换模型（如 gemini → glm）；
    - **预期**：点击后顶栏模型名立即更新为 glm，无需退回首页再进入对话；切换失败时自动回滚对账。
+
+---
+
+## 2. 执行中切模型的「生效说明」与桌面端同款（2026-10-08，功能设计遗漏补齐，契约 311 + 373）
+
+> 用户反馈：「执行中切换模型桌面端不是有个通知吗？手机端也要一样的通知而不是现在的『操作成功』」。
+
+### 2.1 根因（同一份「生效时机」信息只规划了桌面端）
+
+桌面端在执行中（`running` / `awaiting`）切「模型 / 思考档 / 权限」时，经 `chatStore.raiseSettingEffectNotice(engine, item)` 弹一张 `SettingEffectToast` 悬浮卡（`src/renderer/src/components/SettingEffectToast.tsx`），明确说出这次切换是「已热切到引擎会话」还是「下次提问生效」。手机端两条切模型路径（`ModelPicker` / `ModelEffortPicker`）成功后**恒弹中性的「操作成功」**，用户无从判断切换是否已经落地、当前回合会不会受影响 —— 属**功能设计遗漏**（同一份信息只按桌面端规划过，手机端整条提示面缺失）。
+
+### 2.2 判定下沉单一真源（`src/shared/modelSwitchEffect.ts` 新建 · 契约 311）
+
+「哪些引擎会话级热切」原先在桌面渲染层**就地硬编码引擎名列表**（`engine === 'claude' || engine === 'omp' || engine === 'kimi'`），正是契约 311 点名的静默退化形态（漏改不报错，只静默套用别家语义）。现收敛为：
+
+```ts
+export type ModelSwitchEffect = 'hot' | 'next-turn';
+export const MODEL_SWITCH_EFFECT: Record<EngineId, ModelSwitchEffect> = {
+  kimi: 'hot',
+  codex: 'next-turn',
+  opencode: 'next-turn',
+  omp: 'hot',
+  antigravity: 'next-turn',
+  claude: 'hot',
+  dsh: 'next-turn',
+};
+export function modelSwitchEffect(engine: string | undefined): ModelSwitchEffect; // 未知引擎 = 'next-turn'
+export function modelSwitchIsHot(engine: string | undefined): boolean;
+```
+
+逐引擎判据（证据在各适配器 `setModel` 的实现注释里）：
+
+- `claude` —— 进程存活时发 `control_request{ subtype: 'set_model' }`（运行中热切；未起进程则下次 spawn 生效）；
+- `omp` —— `unstable_setSessionModel`，失败两段式降级到 `setSessionConfigOption(configId|optionId)`；
+- `kimi` —— `POST /sessions/{id}/profile` 写 `agent_config.model`（服务端会话级热切）；
+- `codex` —— 适配器自陈「Applied on the next turn/start; codex has no hot-switch RPC」；
+- `opencode` —— 适配器自陈「下一次 prompt 生效（会话级切换在 syncSessionSelection 统一做）」；
+- `antigravity` —— headless 每回合一个进程，`setModel` 只记账 + 广播（冻结面：只如实登记，不改其行为）；
+- **`dsh` —— 保守登记 `next-turn`**：dsh 确有 `session/selectModel` 端点，但 `DshAdapter.setModel` 只在「已建会话 ∧ 模型值是 `provider/model` 复合 slug」时才真下发，且下发失败仅记 `compatAudit` 不阻断（不承诺已生效）⇒ 文案上按「下次提问生效」处理。**宁可少说一句「已热切」，绝不谎报已生效**（与 `SettingEffectToast` 既有的「宁保守不误报」口径一致）。
+
+未知引擎一律回落 `next-turn`，与旧渲染层兜底逐字一致。桌面 `SettingEffectToast` 改消费该表（硬编码引擎名列表删除）。
+
+> 说明：这里判的是**提示文案口径**（敢不敢承诺「已生效」），不是「引擎有没有这个协议面」，故不进 `@shared/engineCapabilities` 的能力面表（那里管的是「声明 ↔ 实现 ↔ 消费点」三态对账）。
+
+### 2.3 手机端接线（`mobile/src/components/SessionToolbar.tsx`）
+
+两条切模型路径成功后按**会话忙碌态**分流：
+
+| 会话状态 | 提示 | 文案键 |
+| :--- | :--- | :--- |
+| 执行中（`running` / `awaiting`） | 生效说明（停留 4.5s，与子代理生效提示同口径） | `settingEffectModelHot` / `settingEffectModelNextTurn` |
+| 空闲（含 `starting` / 投递在途） | 保留既有中性反馈 | `success` |
+
+忙碌判定的单一来源：`ModelEffortPicker` 新增可选 `busy` prop —— 主会话由 `SessionPage` 传 `turnBusy`（与同排 `ContextRing` 同源），sidechat 由 `SideChatOverlay` 传层内 `running`（**分支会话不在会话列表里，store 查不到它的 status，缺省判定会误判成空闲**）；未传时按会话列表 `status` 取。与桌面 `effectBusy` 同口径：`starting` / 投递在途不算忙碌（那时切换天然对即将起跑的回合生效，不需要说明）。
+
+i18n 四处齐备（`mobile/src/i18n/` 的 `zh.ts` / `en.ts` / `types.ts`，端间同键同占位符，契约 206）；手机端文案按契约 25 保持紧凑（单行 toast 胶囊，不与桌面卡片逐字相同）。
+
+### 2.4 验证
+
+- `src/shared/modelSwitchEffect.test.ts` —— 表覆盖全引擎 / 热切清单与适配器实现一致（`claude` / `kimi` / `omp`）/ dsh 保守 / 未知引擎兜底 / 两态穷举；
+- `src/renderer/src/components/SettingEffectToast.engineCopy.test.tsx` 新增「模型项文案」段 —— 逐引擎文案（热切 3 家 / 无热切换 4 家 / 未知引擎保守）+ **源码扫描断言**「渲染层不得再出现引擎名比较」；
+- `mobile/src/components/SessionToolbar.modelSwitchNotice.test.tsx` 4 例 —— 热切引擎 / 无热切换引擎 / 空闲中性 / 未传 `busy` 时按会话状态兜底；
+- **契约 203 可失败性自检三连**：① 两条手机端提示回退成 `onToast(t('success'))` → 3 例精准转红；② `dsh` 改 `hot` → 共享表与桌面文案 3 例转红；③ 桌面判定改回硬编码引擎名 → 源码扫描断言转红（三条验证后均已还原）；
+- `npm run typecheck`（node + web + mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes-guard）与 `npm run build:mobile` 全绿；相关套件 10 文件 194 例通过；`npm run scope:check` 零越界。
+
+### 2.5 待用户实测
+
+手机端开会话发一条会跑一会儿的任务，**执行中**点模型胶囊换模型：`claude` / `omp` / `kimi` 会话应弹「已热切：下一次模型调用即用新模型（回合不中断）」、`codex` / `opencode` / `dsh` 会话应弹「下次提问生效：下一条消息起换模型」（不再是「操作成功」）；等会话空闲再切仍为「操作成功」；同刻桌面端弹的仍是原卡片，两端说法一致。

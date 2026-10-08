@@ -12,7 +12,7 @@ import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, Cli
 import { useForeground } from '../hooks/useForeground';
 import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
-import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, scheduleAutoRefreshAll, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { ENGINE_LABELS, planModeSupported, type EngineId } from '@shared/types';
@@ -38,6 +38,7 @@ import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
 import { hasVisibleActivity } from '@shared/turnFold';
 import { fmtTurnElapsed } from '@shared/format';
+import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
@@ -78,6 +79,7 @@ import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
+import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
 import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -170,6 +172,14 @@ const JUMP_STALL_FRAMES = 6;
 const JUMP_MISSING_LOAD_OLDER_MS = 300;
 /** search-flash 闪烁时长（观感与旧实现一致）。 */
 const JUMP_HIGHLIGHT_MS = 2000;
+
+// ── 列表兜底重试常量：连接建立晚于挂载（认证 / 退避）时补拉会话列表 ──
+/** 首次补拉延迟。 */
+const LIST_RETRY_BASE_MS = 2500;
+/** 退避上限（指数增长到顶即停在此值）。 */
+const LIST_RETRY_MAX_MS = 20_000;
+/** 总尝试次数预算；用尽后交给用户手势 / 下次回前台。 */
+const LIST_RETRY_MAX_TRIES = 8;
 
 /** 定位事务状态：begin 后由看门狗推进 flight → settle → hold → release。 */
 type JumpAlign = 'start' | 'center';
@@ -547,7 +557,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       void refreshArchivedSessions();
       return;
     }
-    if (!sessionsLoaded) void refreshAll();
+    // 与 `client.onRefresh` 同源：`connState → ready` 紧跟在认证成功之后，两处会各打一轮
+    // refreshAll（一次 flap ≈ 12 个请求）→ 走同一个合并节流收口（见 remoteStore 的
+    // scheduleAutoRefreshAll）。首次调用（lastAt 陈旧）仍是立即执行，不损首屏。
+    if (!sessionsLoaded) scheduleAutoRefreshAll();
   }, [connState, sessionsLoaded, effectiveArchivedView, archivedLoaded, refreshAll, refreshArchivedSessions]);
   // 进入会话时对账该会话相关的赛马状态（未完成/中断/角色身份）
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
@@ -556,18 +569,37 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       void refreshRaces(sessionId);
     }
   }, [connState, sessionId, refreshRaces]);
-  // 同步兜底重试：连接建立晚于挂载时（认证/退避），每 2.5s 重拉一次直到成功。
+  // 同步兜底重试：连接建立晚于挂载时（认证/退避）补拉，直到列表落地。
+  // **退避而非固定 2.5s**：失败若来自限流（桌面令牌桶见底）或链路抖动，匀速重试会
+  // 与限流互相点火 —— 每轮 refreshAll 又打出 6+ 个请求，把刚回填的令牌立刻抽干，
+  // 于是「永远重试、永远失败」（2026-10-07 真机实测：单窗 145 次被限流、连接被拖到
+  // rttMax 3095ms 后以 1006 断开）。成功即由 sessionsLoaded/archivedLoaded 变化
+  // 卸载本 effect，无需手动停表。
   useEffect(() => {
     const loaded = effectiveArchivedView ? archivedLoaded : sessionsLoaded;
     if (loaded || !deviceToken) return;
     let tries = 0;
-    const t = setInterval(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // 卸载/作废闸（沿同文件 `session.changesList`、`session.getQueued` 两处 effect 的既有约定）：
+    // cleanup 只能清掉**当前已触发**的那个计时器 id；若依赖恰在 `tick` 的 await 中变化，
+    // cleanup 清的是空操作，而 tick 恢复后排出的是**新 id**，无人再清 → 双环并存。
+    let disposed = false;
+    const tick = async (): Promise<void> => {
       tries += 1;
-      if (effectiveArchivedView) void refreshArchivedSessions();
-      else void refreshAll();
-      if (tries >= 24) clearInterval(t);
-    }, 2500);
-    return () => clearInterval(t);
+      try {
+        await (effectiveArchivedView ? refreshArchivedSessions() : refreshAll());
+      } catch {
+        /* 静默：失败按退避续试 */
+      }
+      if (disposed || tries >= LIST_RETRY_MAX_TRIES) return;
+      const delay = Math.min(LIST_RETRY_MAX_MS, LIST_RETRY_BASE_MS * 2 ** (tries - 1));
+      timer = setTimeout(() => void tick(), delay);
+    };
+    timer = setTimeout(() => void tick(), LIST_RETRY_BASE_MS);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
   }, [sessionsLoaded, effectiveArchivedView, archivedLoaded, deviceToken, refreshAll, refreshArchivedSessions]);
   /** 已加载消息窗口（可能从历史中间开始；start 为 items[0] 的全局下标）。 */
   const [msgWindow, setMsgWindow] = useState<MessageWindow>(() => emptyWindow(sessionId));
@@ -5078,6 +5110,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [items, msgWindow]);
   gapAnchorKeyRef.current = gapAnchorKey;
   const turnTexts = useTurnTexts(messages);
+  // 单回合过程指标（API 调用 / LLM 耗时 / 工具次数与耗时）：turn_end id 为键，
+  // 只在 messages 引用变化时重扫；身份稳定才能进 streamCtx。
+  const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
+  const turnCosts = useTurnCosts(sessionId, messages);
 
   // 新建会话瞬间：列表还没刷新到包含它 —— 4s 宽限期内显示「正在同步」，
   // 超时判定不存在并查具体原因（归档 ≠ 删除，与通知点击同口径；防误报闪屏）。
@@ -5124,6 +5160,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       sessionEngine: session?.engine,
       sessionModelId: session?.modelId,
       turnTexts,
+      turnMetrics,
+      turnCosts,
       onToast: showToast,
       onOpenApproval: openApprovalFor,
       onCopyUserPrompt: handleCopyQuestion,
@@ -5139,7 +5177,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       userPreviews,
     }),
     [
-      session?.engine, session?.modelId, turnTexts, showToast, openApprovalFor,
+      session?.engine, session?.modelId, turnTexts, turnMetrics, turnCosts, showToast, openApprovalFor,
       handleCopyQuestion, handleRequestUndo, canUndo, onBusyUndoClick,
       effectiveArchivedView, handleImplementPlan, canOpenFileRef, openSelectionView,
       busy, userPreviews,
@@ -6189,7 +6227,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             <div className="flex min-w-0 shrink items-center gap-1.5">
               {runtime && (
                 <>
-                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
+                  {/* busy 显式传 turnBusy（与同排 ContextRing 同源），执行中切模型给
+                      「生效说明」而非中性「操作成功」（桌面 SettingEffectToast 同款）。 */}
+                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} busy={turnBusy} />
                   <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />
                 </>
               )}

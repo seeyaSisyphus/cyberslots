@@ -8,6 +8,7 @@
 import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
+import { modelSwitchIsHot } from '@shared/modelSwitchEffect';
 import type { EngineId } from '@shared/types';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
@@ -33,11 +34,9 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
   if (item === 'subagents') return 'settingEffectSubagents';
   if (item === 'effort') return 'settingEffectEffort';
   if (item === 'model') {
-    // claude/omp/kimi 有会话级热切换；codex/opencode/antigravity 等无热切换路径的
-    // 引擎一律「下次提问生效」（宁保守不误报已生效）。
-    return engine === 'claude' || engine === 'omp' || engine === 'kimi'
-      ? 'settingEffectModelHot'
-      : 'settingEffectModelNextTurn';
+    // 「哪些引擎会话级热切」的判定在 @shared/modelSwitchEffect 单一真源（契约 311：
+    // 禁止在渲染层就地硬编码引擎名列表）；本处只做「文案键」映射。
+    return modelSwitchIsHot(engine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn';
   }
   switch (engine) {
     case 'codex':

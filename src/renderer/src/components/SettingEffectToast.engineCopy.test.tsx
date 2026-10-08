@@ -82,6 +82,51 @@ describe('SettingEffectToast 按引擎文案', () => {
 });
 
 /**
+ * 「模型项」文案的逐引擎取值 —— 2026-10-07 手机端同款通知收口时补的机器化锚点。
+ *
+ * 事故形态：该分派此前在渲染层就地硬编码 `engine === 'claude' || 'omp' || 'kimi'`
+ * （契约 311 点名的静默退化形态）。现判定下沉 `@shared/modelSwitchEffect`，
+ * 本段同时钉住「逐引擎文案」与「渲染层不得再出现引擎名比较」两件事 ——
+ * 手机端复用的正是同一份判定，改坏任一端这里先红。
+ */
+describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
+  /** 渲染一条「模型项」提示，返回可见文本。 */
+  function renderModelToast(engine: EngineId): string {
+    useChatStore.setState({
+      settingEffectNotice: { id: Date.now(), engine, item: 'model' } as never,
+    });
+    act(() => root.render(<SettingEffectToast />));
+    return container.textContent ?? '';
+  }
+
+  it('★ 热切引擎（claude / omp / kimi）显示「已热切」文案', () => {
+    for (const engine of ['claude', 'omp', 'kimi'] as const) {
+      expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelHot);
+      expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelNextTurn);
+    }
+  });
+
+  it('★ 无热切换引擎（codex / opencode / antigravity / dsh）显示「下次提问生效」', () => {
+    for (const engine of ['codex', 'opencode', 'antigravity', 'dsh'] as const) {
+      expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelNextTurn);
+      expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelHot);
+    }
+  });
+
+  it('★ 未知引擎保守落「下次提问生效」（绝不谎报已热切）', () => {
+    const text = renderModelToast('brand-new-engine' as EngineId);
+    expect(text).toContain(zh.settingEffectModelNextTurn);
+  });
+
+  it('★ 契约 311：判定走共享表，渲染层不得再出现引擎名比较（改回硬编码即红）', async () => {
+    const fs = await import('node:fs');
+    const src = fs.readFileSync('src/renderer/src/components/SettingEffectToast.tsx', 'utf8');
+    expect(src).toContain('modelSwitchIsHot');
+    expect(src).not.toMatch(/engine\s*===\s*'(claude|omp|kimi|codex|opencode|antigravity|dsh)'/);
+  });
+});
+
+/**
  * 「系统提示词注入方式」说明的逐引擎取值（同一次借款清理带出）。
  *
  * dsh 曾落到尾支 `engineSystemPromptAppend`（「以追加方式注入引擎 system prompt」）——
@@ -103,3 +148,4 @@ describe('SettingsView 系统提示词说明的逐引擎取值', () => {
     }
   });
 });
+

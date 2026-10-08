@@ -37,11 +37,13 @@ import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
 import { SessionIdContext } from './sessionScope';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
+import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { copyText } from '../services/clipboard';
@@ -86,9 +88,9 @@ export default function SideChatOverlay({
   /** fork 时从父会话继承的历史条数：仅作上下文，渲染与分页都止于该边界。 */
   const seed = branch?.forkSeedCount ?? 0;
   const toast = useCallback(
-    (msg: string): void => {
+    (msg: string, opts?: { duration?: number }): void => {
       if (onToast) onToast(msg);
-      else useRemoteStore.getState().showToast(msg);
+      else useRemoteStore.getState().showToast(msg, opts);
     },
     [onToast],
   );
@@ -921,6 +923,9 @@ export default function SideChatOverlay({
     [shown],
   );
   const turnTexts = useTurnTexts(messages);
+  // 单回合过程指标与费用（与 SessionPage 共用同一实现）：分支 sessionId 就绪后才发 RPC。
+  const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
+  const turnCosts = useTurnCosts(sessionId || undefined, messages);
   // 键盘避让：整屏浮层根节点按系统输入法占高让出底部空间（resizes-content 生效时恒 0，零介入），
   // 让列尾 shrink-0 的 composer 抬到键盘上方；不依赖内核是否自动平移可视视口。
   const kbInset = useKeyboardInset();
@@ -1021,6 +1026,8 @@ export default function SideChatOverlay({
           turnTexts={turnTexts.get(m.turnId) ?? []}
           sessionEngine={branch.engine}
           sessionModelId={branch.modelId}
+          metrics={turnMetrics.get(m.id)}
+          turnCost={turnCosts[m.id]}
           onToast={toast}
         />
       );
@@ -1295,7 +1302,10 @@ export default function SideChatOverlay({
             <div className="flex min-w-0 shrink items-center gap-1.5">
               {runtime && (
                 <>
-                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} />
+                  {/* busy 显式传层内 running（真在跑的回合）：分支会话不在会话列表里，
+                      store 查不到它的 status，缺省判定会误判成空闲；口径与桌面
+                      effectBusy（running/awaiting）同源。 */}
+                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} busy={running} />
                   <ContextRing sessionId={sessionId} runtime={runtime} busy={busy} />
                 </>
               )}
