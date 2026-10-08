@@ -8,7 +8,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -421,6 +421,83 @@ describe('fork 隔离会话 = 开新方向（forkFrom）', () => {
     expect(paMap.to).toBe(join(fk.worktree.entries[0]!.path, 'pa'));
     await worktreeService.cleanup(fk.worktree);
     await worktreeService.cleanup(parent);
+  });
+});
+
+describe('fork 降级：父任务分支已被删除（契约 369）', () => {
+  it('降级为从源仓库当前状态起新隔离区：不阻断、内容与源 HEAD 一致、warnings 点名未携带、pathMap 正常', async () => {
+    const repo = await makeRepo();
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    const pe = parent.entries[0]!;
+    commitIn(pe.path, 'p.txt', 'parent work', 'parent commit'); // 父分支产出（将随分支删除丢失）
+    const mainTip = branchTip(repo, 'main');
+    // 删检出 + 删分支（git 不允许删仍被检出的分支，先摘检出）
+    git(repo, ['worktree', 'remove', '--force', pe.path]);
+    git(repo, ['branch', '-D', pe.branch]);
+
+    const fk = await worktreeService.forkFrom(parent, 'codex');
+    const fe = fk.worktree.entries[0]!;
+    // 不阻断：新分支/新检出建成，基准 = 父条目 baseBranch（main）当前 tip
+    expect(fe.branch).not.toBe(pe.branch);
+    expect(fe.branch).toMatch(/^cs\//);
+    expect(fe.baseCommit).toBe(mainTip);
+    expect(fe.baseBranch).toBe('main'); // 合流目标沿用父条目记录
+    expect(git(repo, ['config', `branch.${fe.branch}.base`])).toBe('main'); // config 双写链路复用
+    expect(existsSync(fe.path)).toBe(true);
+    // 内容 = 源仓库当前状态：父分支那笔提交未携带
+    expect(readFileSync(join(fe.path, 'a.txt'), 'utf8')).toBe('hello');
+    expect(existsSync(join(fe.path, 'p.txt'))).toBe(false);
+    // 降级警告如实点名（分支名 + 未携带语义）
+    expect(fk.warnings.some((w) => w.includes(pe.branch) && w.includes('未携带'))).toBe(true);
+    // pathMap 正常翻译
+    expect(fk.pathMap).toEqual([{ from: pe.path, to: fe.path }]);
+    await worktreeService.cleanup(fk.worktree);
+  });
+
+  it('多仓混合：分支在的仓正常 fork（含父提交），分支删的仓独立降级', async () => {
+    const repoA = await makeRepo();
+    const repoB = await makeRepo();
+    const { worktree: parent } = await worktreeService.create([repoA, repoB], 'codex');
+    const pea = parent.entries.find((e) => e.sourceRepo === repoA)!;
+    const peb = parent.entries.find((e) => e.sourceRepo === repoB)!;
+    const tipA = commitIn(pea.path, 'p.txt', 'work A', 'parent A');
+    commitIn(peb.path, 'p.txt', 'work B', 'parent B');
+    // 只删 B 仓的分支（B 仓降级，A 仓正常）
+    git(repoB, ['worktree', 'remove', '--force', peb.path]);
+    git(repoB, ['branch', '-D', peb.branch]);
+
+    const fk = await worktreeService.forkFrom(parent, 'codex');
+    const fea = fk.worktree.entries.find((e) => e.sourceRepo === repoA)!;
+    const feb = fk.worktree.entries.find((e) => e.sourceRepo === repoB)!;
+    // A 仓正常 fork：含父提交、baseCommit = 父 tip
+    expect(fea.baseCommit).toBe(tipA);
+    expect(readFileSync(join(fea.path, 'p.txt'), 'utf8')).toBe('work A');
+    // B 仓降级：baseCommit = main tip、不含父提交
+    expect(feb.baseCommit).toBe(branchTip(repoB, 'main'));
+    expect(existsSync(join(feb.path, 'p.txt'))).toBe(false);
+    expect(readFileSync(join(feb.path, 'a.txt'), 'utf8')).toBe('hello');
+    // 恰好一条降级警告且点名 B 仓（repoRoot 取自 git porcelain 输出 = 正斜杠口径）
+    expect(fk.warnings).toHaveLength(1);
+    expect(fk.warnings[0]!.replace(/\//g, '\\')).toContain(repoB);
+    // pathMap 两仓齐备
+    expect(fk.pathMap).toHaveLength(2);
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
+
+  it('父分支删除且源仓库目录也没了 → 仍抛 WORKTREE_SOURCE_MISSING（无基可降）', async () => {
+    const repo = await makeRepo();
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    const pe = parent.entries[0]!;
+    git(repo, ['worktree', 'remove', '--force', pe.path]);
+    git(repo, ['branch', '-D', pe.branch]);
+    const moved = `${repo}-gone`;
+    await rename(repo, moved);
+    try {
+      await expect(worktreeService.forkFrom(parent, 'codex')).rejects.toThrow(/WORKTREE_SOURCE_MISSING/);
+    } finally {
+      await rename(moved, repo);
+    }
   });
 });
 

@@ -128,6 +128,28 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
   1. **错误判定优先级重构（`mobile/src/pages/HomePage.tsx`）**：将 `opts.worktree && (err.message.includes('NOT_GIT') || err.message.includes('not a git repository'))` 判定移至 `err.code === -32602` 之前，优先按 message 特征识别非 Git 目录并唤起 `NonGitConfirm`，支持一键转普通模式；其他 `WORKTREE_*` 前缀错误提示 `worktreeCreateFailed`；最后才回退至通用参数无效 Toast；
   2. **单测真实错误码对齐（`mobile/src/pages/HomePage.worktree.test.tsx`）**：纠正 mock 错误码为服务端真实的 `-32602`，彻底闭环端到端回归防守；
   3. **规范沉淀**：在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范】沉淀「跨端 RPC Worktree 错误分流与非 Git 降级确认契约（强制）」。
+
+### ⑯ 合流重叠分类三点 diff 口径 · 自动临时收起（auto-stash）通道与全回滚（2026-10-05 补齐）
+- **背景与痛点**：用户报「只要主分支有新的代码未提交，就无法合并」。排查发现两处「只按简单前提规划、漏了真实分叉形态」的功能设计遗漏：① 重叠分类用**两点 diff**（`base..task`）算「合流将触及的文件」，当基线（main）已超前于分叉点（用户在源目录又提交过）时，两点 diff 会把**基线独走的提交反向呈现为 `D`/`M`**，虚拟出「合流删除/修改 ∩ 源目录脏」的**假对撞**而误阻断——那些文件 finalize 的 ff 根本不写（ff 只写分支带入的改动）；② 源目录的未提交改动与合流触及文件重叠时一律硬阻断，而其中**纯修改型且未暂存**的一类本可安全自动处置。
+- **机制与实现（`src/main/worktree/WorktreeService.ts`）**：
+  - **三点 diff 口径（`classifyBaseOverlap`）**：改用 `${baseBranch}...${taskBranch}`（`merge-base..task` = 分支自身改动集），基线独走的提交不再计入；finalize 执行时任务分支已含基线（`merge-base` = 基线 tip），三点 ≡ 两点，执行路径口径不变。
+  - **重叠分级**：`autoStash` = 纯修改型且**未暂存**（合流侧 `op=M` ∩ 用户侧 ` M`），可走临时 stash 自动通道；`hard` = 一切类型对撞（合流新增 ∩ 未跟踪/被忽略的同名文件、合流删除 ∩ 用户改动、用户侧删除/未合并态、**任何已暂存改动（`X≠空格`，因 `stash apply` 不保 index）**、子模块 gitlink、超 `AUTO_STASH_MAX_FILES` 的病态规模）——维持手动阻断。
+  - **`ffWithAutoStash` 自动通道**：临时 `git stash push -- <重叠文件>` → `merge --ff-only` → 原样 `stash apply` 恢复；apply 按 **commit hash 寻址**（下标在核对与 apply 之间可能因用户并发压栈漂移，会把别人的条目 apply 进来），并用 `refs/stash` 前后比对判定条目归属（不受瞬时失败影响）；`drop` 因 git 只接受 `stash@{idx}` 而无法 hash 寻址，该残余窗口以「apply 已用 hash + 启动残留扫描兜底」缓解。
+  - **行级冲突全回滚（`rollbackBaseFf`）**：`ref` CAS 回旧 tip → 触及文件复原 → stash 重应用；任一失败路径都抛出携带 `git stash` 恢复指针（hash）的降级公告。
+  - **`GIT_LITERAL_PATHSPECS=1` 全程挂载**：带路径的 `stash push` / `checkout` / `rm` 一律加此环境变量，杜绝 `[ ]*?` 等特殊字符路径被 git pathspec 当 glob 过度匹配而误伤兄弟文件。
+  - **分类 fail-closed**：`classifyBaseOverlap` 抛错即阻断重试（旧实现 `.catch(() => 零重叠)` 会把分类失败当「无重叠」→ 裸 ff → 被忽略文件静默覆盖洞复活）；ignored 扫描失败同样向上传导。
+- **残留自愈（`SessionManager.sweepStashResidues`，启动期）**：崩溃/强杀/断电若落在「push 与 apply 之间」，改动会留在带 marker（`cyberslots-merge …`）的 stash 里、用户完全不知情。启动 20s 批对隔离会话覆盖的全部 repoRoot **只读** `git stash list` 扫 marker（正常路径 apply 干净即 drop，marker 还在 = 一定残留），命中即落系统公告 + 通知中心（铃铛角标）+ 精准匹配残留所在仓库的会话，**绝不自动 pop**（可能误并进已变化的源目录）；每仓失败记 `log.warn`，整体失败与「真无残留」区分。
+- **precheck 超时根治**：重叠分类曾用全树 `git ls-files --others --ignored` 扫「合流新增 ∩ 被忽略文件」，在病态自嵌套 `node_modules` 树下实测 >120s / 22.5MB，撞 30s 上限被杀 → 预检 31–32s 超手机端 20s 默认超时。改**逐候选 `lstatSync` 磁盘探测**（只对合流触及文件各一次 syscall，微秒级），检测语义是旧实现的**严格超集**（空目录、断链 symlink、junction、dir/file 冲突全 fail-closed 阻断）。
+- **单测与回归**：`WorktreeMerge.test.ts` 覆盖自动通道成功/行级冲突全回滚/暂存态硬阻断/被忽略同名文件阻断/`-uall` 目录形展开/基线超前分叉假对撞（反跑旧两点代码精确复现红单）/崩溃残留扫描（去掉 marker 过滤即变红）/空目录同名阻断，全套 37 项 PASS。
+
+### ⑰ 合流失败常驻失败卡 · 错误文案双端展示层解构（2026-10-06 补齐）
+- **背景与痛点**：用户真机实测报两处：① 「这个提示不要闪一下就消失啊，要常驻吧」——合流动作失败后提示一闪而过；② 「错误信息里文件每个纵向排列？」——错误正文里文件挤成一行、还被从单词中间截断（`st ash` / `inde x.ts`）。根因都是「错误提示只按『瞬时反馈』规划」的功能设计遗漏：**① 闪失**——双端错误是组件本地 `useState`，而失败路径在 `setError` 后紧跟 `await refresh()`，refresh 成功即 `setError(null)` 把错误清掉；且面板一关、会话一切，失败痕迹全无（桌面端部分路径靠「先 refresh 后 setError」的时序绕过，注释自承此坑）。**② 挤行**——主进程消息本就是「描述 + `\n` + 逐行文件清单」（`files.join('\n')`），渲染层整段塞进 `<p>{text}</p>`，HTML 把 `\n` 折叠成空格，再叠 `break-all` 从中间硬断单词。
+- **机制与实现**：
+  - **错误分级双轨（双端 `WorktreeMergeSheet.tsx` / `WorktreeMergePanel.tsx` + `remoteStore` / `chatStore`）**：`precheck` 拉取错误（轻量、可被重试成功自动清）留在组件本地 `error`；**动作执行错误**（提交/合流/派发/中止）提升为 store 字段 `worktreeMergeActionError`（`Record<sessionId, { msg, ts }>`），**precheck 成功绝不清它**（闪失根治）；仅「知道了」/「重试」（清卡 + 重新预检）/ 合流成功可清。内存级——面板重开保留，应用重启消失。
+  - **常驻失败卡 UI**：内容区顶部，`⚠ 上次合流动作未执行` + 右侧时间戳（提示这是历史事件，下方 precheck 数据才是最新）+ 描述段 + 文件清单 + 机器码小字徽标 + 「知道了 / 重试」。
+  - **错误文案展示层解构（新增 `src/shared/worktreeMergeError.ts` 纯函数，双端共用单一真源）**：`stripCodePrefix` 剥机器码前缀（`WORKTREE_MERGE_FAILED:` 进小字徽标、正文上卡，契约 309 双轨精神）；`parseWorktreeErrorBody` 把正文按「尾部连续路径样行」拆成描述 + `files[]`（判据：单行无空格且含 `/` 或 `\`——描述里含全角括号路径 `源目录（D:/x）` 不误判）。双端描述段用 `whitespace-pre-line break-words`（保留描述内换行、不再 `break-all` 断单词），文件清单复用 precheck 同款等宽逐行 `FileList` 组件渲染（观感与下方自动收起清单一致）。
+  - **同源缺陷顺带收口（桌面端）**：finalize 失败原走逐仓 `entryErrors`，在 merge/blocked 视图下无处展示 → 改上常驻卡；apply 失败原「行内 + 卡」重复展示 → 去复读（全局失败消息只上卡，逐仓各异错误才走行内）。
+- **单测与回归**：`src/shared/worktreeMergeError.test.ts` 7/7（剥前缀、描述含路径不误吞、Windows 反斜杠、多句描述换行保留、无清单、小写前缀不误判机器码）；双端 `WorktreeMergeSheet.test.tsx` 20/20 与 `WorktreeMergePanel.test.tsx` 12/12（含「失败上常驻卡 · precheck 成功不清 · 机器前缀剥成徽标 · 文件清单逐行渲染 · 知道了/重试清除」）；实施契约 203 可失败性自检：双端各一次——回退旧实现（失败走本地 `setError`）→ 新用例精准变红，去掉清单逐行渲染 → 文件清单节点数断言变红；双端 `typecheck` + `i18nParity` 通过。
 ---
 
 ## 3. 界面交互与双端功能闭环
@@ -159,7 +181,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
      - **冲突解决中（conflict）**：列出未解决冲突文件清单，支持一键「让 AI 解冲突」以及带两段防误触确认的「放弃合并」；
      - **可合流（mergeable）与 600ms 成功自动关闭**：展示提交计数、基线前进提示与冲突预演，支持「合并后删除隔离区并回到主目录」勾选（非末引用时安全置灰并给出说明），主按钮一键合流并自动 finalize；合流成功或纯清理成功后主按钮就地过渡为绿色 Check 成功态、条目带绿勾与短哈希，600ms 延迟平滑自动收起抽屉并弹出全局 Toast；
      - **已被基线包含（nothingToMerge / alreadyMerged）**：提示「已并入基线」，末引用时提供「清理并回主目录」；
-     - **阻断状态（blocked）**：主仓库存在未提交修改（baseDirtyFiles）时明确引导「请在电脑端主仓库提交或 stash 临时改动」；
+     - **阻断状态（blocked）**：主仓库存在未提交修改（baseDirtyFiles）时明确引导「请在电脑端主仓库提交或 stash 临时改动」；**（2026-10-05）** 源目录纯修改型未暂存重叠改走自动临时收起通道（不再阻断），面板以中性色列「将自动临时收起」区；
+     - **动作失败常驻失败卡（2026-10-06 收口）**：抽屉内容区顶部常驻「⚠ 上次合流动作未执行 + 时间戳 + 描述 + 逐行文件清单 + 机器码小字徽标 + 知道了/重试」——动作执行错误提升到 `remoteStore.worktreeMergeActionError`（按 sessionId 键控），**precheck 成功绝不清**（根治旧实现 `setError` 后 `refresh` 把错误清掉的「闪失」），面板重开保留、应用重启消失；文件清单复用 precheck 同款等宽逐行组件（不再被 HTML 折叠成一行 + `break-all` 从单词中间截断）；
    - **主进程提示词装配零漂移与只提交不修改红线（`worktree.mergeDispatch` / `worktreeMergePrompt.ts`）**：AI 提交与解冲突的提示词统一在主进程读取桌面设置中的模板（`settings.worktreePrompts`）与全局语言偏好，在服务端拼接后复用 `sessionSend` 原路投递；**在 dirty 提交提示词中注入严格红线约束**：禁止新建、编辑、删除任何代码文件、配置或注释，禁止执行格式化或 lint --fix 等改写命令，审查发现问题仅在回复说明、绝不顺手修改，防污染任务分支；
    - **合流成功即时感知**：合流成功后服务端显式补推 `session.updated`，移动端触发 `invalidateMessages` 重拉，消息流中即刻呈现 ✅ 系统合流总结公告，会话就地变回源目录普通会话。
    - **徽标色调快照驱动与投影 SSOT 收口（`remoteService.ts` / `SessionPage.tsx`）**：顶栏徽标三色（冲突琥珀 / 待合流或未提交金色 / 干净中性灰）的唯一数据源收敛为移动端共享 `pendingMerge` 快照（同桌面 Sidebar `worktreePending` 口径）——首页聚合拉取与本页 precheck 回写双通道保鲜，进入会话**首帧即正确着色**（无 precheck 往返灰窗）；快照缺失（未曾拉取/旧桌面）降级中性灰不误导。同时删除 `remoteService.ts` 内过期的本地 `toSummary()` 拷贝，`session.updated` 事件推送统一改用 `settingsProjection.toSessionSummary` 单一权威投影，根治引擎唤醒事件推送缺 `worktreeBranch` 字段导致「徽标消失→列表响应回来又重现」的闪烁；precheck 返回 null（非隔离会话）不回写快照。
@@ -212,26 +235,27 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 
 | 模块 / 路径 | 核心作用 |
 |---|---|
-| `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复；实现 `gitExact` 保证迁移补丁逐字节保真无损输出 |
+| `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复；实现 `gitExact` 保证迁移补丁逐字节保真无损输出。**（2026-10-05）** 合流重叠分类改三点 diff 口径（`merge-base..task`）根除基线超前假对撞；新增 `ffWithAutoStash` 自动临时收起通道（纯修改型未暂存重叠）+ `rollbackBaseFf` 行级冲突全回滚 + `stashResidues` 残留扫描；`GIT_LITERAL_PATHSPECS=1` 全程挂载；被忽略文件检测改逐候选 `lstatSync`（替代 >120s 全树扫描）；`quickCommit` 加 `--no-verify`（旧快照钩子脚本缺失不再挡提交） |
 | `src/main/worktree/sharedDeps.ts` | 隔离检出共享依赖软链单点模块：浅扫 package 根（≤3 层），两侧 package-lock.json 逐字节一致时 junction 到源仓 node_modules，开箱即跑 typecheck/vitest |
 | `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈、junction 摘链穿透回归以及共享依赖软链安全闸口等 18 项系统级单测 |
-| `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带及 diff 尾部空上下文行不被 trim（corrupt patch 回归）等 26 项合流单测 |
+| `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带、diff 尾部空上下文行不被 trim（corrupt patch 回归）、**自动临时收起通道成功/行级冲突全回滚/暂存态硬阻断/被忽略同名文件与空目录阻断/`-uall` 目录形展开/基线超前分叉假对撞/崩溃残留扫描/quickCommit 钩子脚本缺失** 等 37 项合流单测 |
 | `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突与 dirty 提交提示词模版与生成器，注入「只提交不修改任何代码/配置/注释」红线（含单测覆盖） |
-| `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；通过 `runWorktreeOp` 建立隔离区写操作占用闸与跨会话互斥防护（`worktreeOpsBusy`）；在 `appendSystemNote`（提交/合流/迁移系统公告）直写磁盘后通过 `session.noteAppended` 事件广播同步渲染层内存，消灭旧内存覆盖缺陷；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`） |
+| `src/shared/worktreeMergeError.ts` | **（2026-10-06 新增）** 合流错误文案展示层解构纯函数：`stripCodePrefix` 剥机器码前缀、`parseWorktreeErrorBody` 按「尾部连续路径样行」拆描述 + 文件清单（双端共用单一真源，含 7 项单测） |
+| `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；通过 `runWorktreeOp` 建立隔离区写操作占用闸与跨会话互斥防护（`worktreeOpsBusy`）；在 `appendSystemNote`（提交/合流/迁移系统公告）直写磁盘后通过 `session.noteAppended` 事件广播同步渲染层内存，消灭旧内存覆盖缺陷；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`）。**（2026-10-05）** 新增 `sweepStashResidues` 启动期残留 stash 扫描（只读，命中 marker 即落系统公告 + 通知中心 + 精准匹配残留仓库的会话） |
 | `src/main/engine/SessionManager.worktreeOpsGuard.test.ts` | 隔离区写操作占用闸单元测试：覆盖同会话重入拒绝、跨会话共享检出冲突拦截、占用期 prompt/steer 拦截与 cron 视忙排队及恢复（4/4 PASS） |
 | `src/renderer/src/store/chatStore.noteAppended.test.ts` | 主进程系统公告推送事件单元测试：覆盖渲染层折叠追加可见性、同 ID 幂等查重与不触发二次落盘调度（3/3 PASS） |
 | `src/main/ipc.ts` / `src/shared/ipc.ts` | 定义并注册 10 项 Worktree 专属 IPC 通道与数据结构（inspect, merge, delete-precheck 等） |
 | `src/main/remote/rpcHandler.ts` / `src/shared/remote.ts` | 注册 5 项远程合流 RPC（`worktree.mergePrecheck/Apply/Abort/Finalize/Dispatch`），复用 `SessionManager` 忙闸（4009）、末引用卡口与热重启编排；服务端拼装提示词 |
 | `src/main/remote/remoteService.worktreeMerge.test.ts` | 覆盖不可见会话 4004、非 worktree、busy 4009、AI 提交/解冲突提示词装配、finalize 补推等 10 项 RPC 单元测试 |
-| `mobile/src/rpc/protocol.ts` / `mobile/src/rpc/client.ts` | 移动端 Worktree 合流协议类型与 30s 动态超时覆盖 |
+| `mobile/src/rpc/protocol.ts` / `mobile/src/rpc/client.ts` | 移动端 Worktree 合流协议类型与**分方法 RPC 超时覆盖**（`worktree.mergePrecheck` 60s / `mergeApply` 120s / `mergeFinalize` 180s / `mergeAbort` 60s / `mergeDispatch` 60s / `pendingSummary` 120s / `quickCommit` 120s，替代原 20s 默认；finalize 等串行写操作与影子 git 争 `index.lock` 实测可拖 10–107s） |
 | `mobile/src/components/WorktreeMergeSheet.tsx` | 移动端贴底合流抽屉组件：全量镜像桌面状态机、无硬线视觉规范、提交标题输入框 focus 唤出 clear 清空按钮（pointerdown 防失焦 + haptics 反馈 + 光标保留）、Button Morphing 就地微动效与 600ms 自动关闭；移除 20 项截断，清单全量渲染 + 38vh 独立滚动 |
-| `mobile/src/components/WorktreeMergeSheet.test.tsx` | 移动端合流抽屉单元测试（覆盖 loading / dirty 自定义标题与 clear 按钮 focus 唤出防失焦 / conflict 两段放弃 / mergeable / cleanup 置灰 / quickCommit noop / 成功态按钮就地变形 / 600ms 延迟自动收起 / 大量清单全量渲染与独立滚动，16/16 PASS） |
+| `mobile/src/components/WorktreeMergeSheet.test.tsx` | 移动端合流抽屉单元测试（覆盖 loading / dirty 自定义标题与 clear 按钮 focus 唤出防失焦 / conflict 两段放弃 / mergeable / cleanup 置灰 / quickCommit noop / 成功态按钮就地变形 / 600ms 延迟自动收起 / 大量清单全量渲染与独立滚动，**含常驻失败卡：失败上卡 · precheck 成功不清 · 机器前缀剥徽标 · 文件清单逐行渲染 · 知道了/重试清除**，20/20 PASS） |
 | `mobile/src/components/WorktreeMergeSheet.tsx`（2026-10-05 收口） | dirty 态提交标题输入与「立即提交 / 让 AI 提交」两枚动作钮移出滚动区，改为卡片直接子节点 `shrink-0` 钉底操作区；卡片扣高（键盘抬起 82vh-inset）只压缩文件清单滚动区，根治输入框与按钮被顶出卡片下沿压在键盘后面（契约 180 收口） |
 | `mobile/src/components/WorktreeMergeSheet.test.tsx`（2026-10-05 收口） | 新增「dirty 态键盘抬起」回归锚点：铺设 `visualViewport` 键盘几何环境，断言输入与两枚动作钮不在滚动容器内、其容器为卡片直接子节点且 `shrink-0`（对旧结构可红；现 17/17 PASS） |
 | `src/renderer/src/components/WorktreeToggle.tsx` | 桌面端 Worktree 隔离开发开关组件 |
 | `src/renderer/src/components/WorktreeBranchPicker.tsx` | 桌面端已有任务分支附着选择器 |
-| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 提交标题 hover/focus 浮现 clear 清空按钮及 Tip 悬浮提示、dirty 快速提交（done/noop 反馈）与一键合流控制；清单全量展示 + 56 行独立滚动 |
-| `src/renderer/src/components/WorktreeMergePanel.test.tsx` | 桌面端合流面板单元测试（覆盖无冲突 finalize / dispatch 失败 / 非末引用禁用 / dirty 快速提交 / noop 提示 / blocked 展示 / 标题输入框 hover 与 focus 显隐 clear 按钮及点击清空并保留 focus，9/9 PASS） |
+| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 提交标题 hover/focus 浮现 clear 清空按钮及 Tip 悬浮提示、dirty 快速提交（done/noop 反馈）与一键合流控制；清单全量展示 + 56 行独立滚动。**（2026-10-06）** 动作失败上常驻失败卡（`chatStore.worktreeMergeActionError`）、错误文案按 shared 解构为描述 + 逐行文件清单、finalize 失败与 apply 失败去复读 |
+| `src/renderer/src/components/WorktreeMergePanel.test.tsx` | 桌面端合流面板单元测试（覆盖无冲突 finalize / dispatch 失败 / 非末引用禁用 / dirty 快速提交 / noop 提示 / blocked 展示 / 标题输入框 hover 与 focus 显隐 clear 按钮及点击清空并保留 focus，**含常驻失败卡用例**，12/12 PASS） |
 | `src/renderer/src/components/WorktreeMergeBar.tsx` | 桌面端会话内合流行条，busy 时 BrandSpinner 与真实合流状态解耦展示（含单测） |
 | `src/renderer/src/components/WorktreeDeleteDialog.tsx` | 桌面端会话删除未合流数据安全阻断与确认弹窗 |
 | `src/renderer/src/components/WorktreeMigrateDialog.tsx` | 桌面端中途迁移至隔离工作区确认弹窗 |
@@ -310,5 +334,14 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
     - 实施契约 203 可失败性自检：对修复前的旧结构跑同一条用例，精准转红（`expected true to be false`，即输入框仍被困在滚动容器内），修复后转绿；
     - 键盘避让 + 兄弟抽屉（`Sheet.keyboard` / `KeyboardInsetSpacer` / `KeyboardInsetSpacer.vk` / `FolderBrowser` / `WorkspaceSheet`）6 文件 44/44 PASS；`npm run typecheck:mobile` 0 错误；`npm run scope:check` 通过；
     - Chromium 真机视口（412×915 + 320px 键盘）像素级对账：修复前输入框底 657 / 键盘顶 595（被盖 62px）、「立即提交」底 710（被盖 115px）、「让 AI 提交」底 755（被盖 160px）；修复后三者分别为 481 / 534 / 579，全部落在键盘上方，文件清单仍可独立滚动。
+13. **合流重叠分类三点 diff · 自动临时收起通道 · 残留自愈 · precheck 超时根治验证（2026-10-05 收口）**：
+    - 运行 `npx vitest run src/main/worktree/`，全量 54 项通过；`WorktreeMerge.test.ts` 37/37（含「基线超前分叉假对撞」用例：完整复现 base 独走新增/修改文件 + 源目录脏/暂存的现场，反跑旧两点代码**精确复现红单** `['base-new.txt','base-changed.txt']`，修复后全绿）；
+    - 实施契约 203 可失败性自检：① 去掉崩溃残留扫描的 marker 过滤 → 用例红（用户自己的 stash 被误报）；② 删掉 hard 阻断段 → 类型对撞用例红（旧 `/源目录/` 宽断言下为绿，收紧为区分性 `类型冲突`/`行级冲突` 后才红）；③ 破坏 op-A 存在性检查 → 「被忽略文件/空目录」两用例红、`-uall` 用例保持绿；
+    - 手机端 `mergePrecheck` RPC 超时单独放宽（`mobile/src/rpc/client.ts`：precheck 60s / apply 120s / finalize 180s / abort 60s / dispatch 60s / pendingSummary 120s / quickCommit 120s，finalize 等串行写操作会与影子 git 争 `index.lock` 实测可拖 10–107s）；
+    - `git stash drop <hash>` 实测被 git 2.53 拒（`not a stash reference`），故 `drop` 无法 hash 寻址，已在代码注释如实标注该残余窗口与缓解（apply 已用 hash + 启动残留扫描兜底）。
+14. **合流失败常驻卡与错误文案解构验证（2026-10-06 收口）**：
+    - 运行 `npx vitest run src/shared/worktreeMergeError.test.ts mobile/src/components/WorktreeMergeSheet.test.tsx src/renderer/src/components/WorktreeMergePanel.test.tsx test/i18nParity.test.ts`，全量 45 项通过（shared 7 + Sheet 20 + Panel 12 + i18n 6）；
+    - 实施契约 203 可失败性自检：双端各一次——回退旧实现（失败走本地 `setError`）→ 新用例精准变红（卡被 refresh 清掉）；去掉文件清单逐行渲染 → 文件清单节点数断言变红；
+    - 双端 `typecheck`（Node + Web 双配置）与 `tsc --noEmit -p mobile/tsconfig.json` 零错误；`hooks-guard` / `ui-guard` 通过；`scope:check` 本次文件零越界。
 ---
 > [← 返回功能索引](../index.md)
