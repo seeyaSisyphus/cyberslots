@@ -114,11 +114,40 @@ const LOCATE = `(() => {
   const taskMetaRow = taskTitleRow ? taskTitleRow.nextElementSibling : null;
   const taskZoom = taskHead && taskHead.querySelector(':scope > [role="button"]');
 
+  // —— TaskCard **无徽标行**形态（fixture #task2-root）：无 agentType / 无 model / 非后台 ⇒ 卡头
+  //    没有第二行。契约 381 的「同轴」必须在这种形态下也成立（对抗审核 2026-10-09 逮出：
+  //    此处曾因卡头 items-center 把 20px 标题块居中到 10px 起而偏 2px，已用 self-start 修掉）。
+  const task2Btn = [...document.querySelectorAll('button')].find((b) => (b.textContent || '').includes('无徽标子代理标题标记'));
+  if (!task2Btn) return { error: 'task2 (no-badge TaskCard) header button not found' };
+  const task2Head = task2Btn.parentElement;
+  const task2TitleSpan = [...task2Btn.querySelectorAll('span')].find((s) => (s.textContent || '').includes('无徽标子代理标题标记'));
+  const task2TitleRow = task2TitleSpan ? task2TitleSpan.parentElement : null;
+  const task2MetaRow = task2TitleRow ? task2TitleRow.nextElementSibling : null;
+  const task2Zoom = task2Head && task2Head.querySelector(':scope > [role="button"]');
+
+  // —— fixture 自校验（对抗审核 A-F4）：定位器全是「位置/文本锚点」，卡片结构一变就可能静默
+  //    指到别的盒（几何判据随即量错对象却照样绿）。故在此硬校验「量到的就是它」，不满足直接红。
+  const anchorsOk =
+    (title && (title.textContent || '').includes('agent-标签标记'))
+    && (metaRow && (metaRow.textContent || '').includes('MiniMax-M3'))
+    && (taskTitleSpan && (taskTitleSpan.textContent || '').includes('子代理任务标题标记'))
+    && (task2TitleSpan && (task2TitleSpan.textContent || '').includes('无徽标子代理标题标记'))
+    && !!zoom && !!taskZoom && !!task2Zoom;
+  if (!anchorsOk) return { error: 'fixture anchor self-check failed（定位器指到了别的盒）' };
+
   window.__probe = {
     phaseBtn, agentBtn, phaseArrow, iconSlot, title, metaRow, scroller,
     rowWrap, zoom, taskBtn, taskHead, taskTitleRow, taskMetaRow, taskZoom,
+    task2Btn, task2Head, task2TitleRow, task2MetaRow, task2Zoom,
   };
-  return { ok: true, hasZoom: !!zoom, hasTaskZoom: !!taskZoom, hasTaskMeta: !!taskMetaRow };
+  return {
+    ok: true,
+    hasZoom: !!zoom,
+    hasTaskZoom: !!taskZoom,
+    hasTaskMeta: !!taskMetaRow,
+    hasTask2Zoom: !!task2Zoom,
+    hasTask2Meta: !!task2MetaRow,
+  };
 })()`;
 
 /** 量取几何：左缘残差、首行/次行右缘、⤢ 与标题行的纵向中心残差、标题可用宽度。 */
@@ -152,9 +181,13 @@ const MEASURE = `(() => {
   const zoomRect = rectOf(P.zoom);
   const titleRect = rectOf(P.title);
   // 行按钮的内容右缘 = 该行「不被 ⤢ 占用的最大可用右缘」（次行应抵达此处）。
+  // ⚠ 这是**相对量**：⤢ 回到弹性子项时行按钮会一起收窄 ⇒ 该字段在两态都读 0、对契约 381
+  // 零鉴别力。要用它证明「次行拿回空间」，必须换算到**不随 ⤢ 移动的绝对基线**（卡片内容盒
+  // 右缘 − 按钮自身右内边距），见下方 btnPadRight 与对应断言。
   const btnContentRight = contentRightOf(P.agentBtn);
   const firstRowContentRight = contentRightOf(firstRow);
   const metaContentRight = contentRightOf(P.metaRow);
+  const btnPadRight = parseFloat(getComputedStyle(P.agentBtn).paddingRight);
 
   // TaskCard 量取
   const taskHeadRect = rectOf(P.taskHead);
@@ -167,6 +200,30 @@ const MEASURE = `(() => {
   const taskBtnContentRight = contentRightOf(P.taskBtn);
   const taskTitleContentRight = contentRightOf(P.taskTitleRow);
   const taskMetaContentRight = contentRightOf(P.taskMetaRow);
+  const taskBtnPadRight = parseFloat(getComputedStyle(P.taskBtn).paddingRight);
+
+  // TaskCard **无徽标行**形态（fixture #task2-root）：契约 381 的「同轴」必须在没有第二行
+  // 时也成立 —— 无徽标行时卡头内容高由 24px 图标圈决定，标题块若被 items-center 居中就会
+  // 偏 2px（对抗审核 2026-10-09 逮出的真缺陷，已用 self-start 修掉，此 fixture 钉住它）。
+  const t2TitleRect = rectOf(P.task2TitleRow);
+  const t2ZoomRect = rectOf(P.task2Zoom);
+  const t2ZoomIcon = iconBox(P.task2Zoom);
+  const t2MetaRect = rectOf(P.task2MetaRow);
+  const task2 = {
+    hasMetaRow: !!P.task2MetaRow,
+    hasZoom: !!P.task2Zoom,
+    zoomHot: box(t2ZoomRect),
+    titleRow: box(t2TitleRect),
+    metaRow: box(t2MetaRect),
+    titleRowContentRight: contentRightOf(P.task2TitleRow),
+    btnContentRight: contentRightOf(P.task2Btn),
+    zoomVsTitleCenter: t2ZoomIcon && t2TitleRect
+      ? +(((t2ZoomIcon.top + t2ZoomIcon.bottom) / 2) - ((t2TitleRect.top + t2TitleRect.bottom) / 2)).toFixed(2)
+      : null,
+    zoomIntrudesMetaRow: t2ZoomRect && t2MetaRect
+      ? +(t2ZoomRect.bottom - t2MetaRect.top).toFixed(2)
+      : null,
+  };
 
   return {
     contentLeft: +contentLeft.toFixed(2),
@@ -189,6 +246,8 @@ const MEASURE = `(() => {
     firstRowClearance: +(btnContentRight - firstRowContentRight).toFixed(2),
     // 次行让位 —— 应 = 0（次行贯穿到最大可用右缘）
     metaClearance: metaContentRight === null ? null : +(btnContentRight - metaContentRight).toFixed(2),
+    // 行按钮自身右内边距：把上面的相对量换算到「卡片内容盒右缘」这条**绝对基线**时要用
+    btnPadRight,
     // ⤢ 图标中心与标题行中心的纵向残差
     zoomVsTitleCenter: zoomIcon && titleRowRect
       ? +(((zoomIcon.top + zoomIcon.bottom) / 2) - ((titleRowRect.top + titleRowRect.bottom) / 2)).toFixed(2)
@@ -228,7 +287,11 @@ const MEASURE = `(() => {
       titleVsZoomLeft: taskTitleRectEl && taskZoomRect
         ? +(taskTitleRectEl.right - taskZoomRect.left).toFixed(2)
         : null,
+      btnPadRight: taskBtnPadRight,
     },
+
+    // —— TaskCard 无徽标行形态（fixture #task2-root）——
+    task2,
   };
  } catch (e) { return { __throw: String((e && e.stack) || e) }; }
 })()`;
@@ -258,26 +321,34 @@ const REVERT_DOM = `(() => {
   chev.appendChild(p);
   P.agentBtn.firstElementChild.appendChild(chev);
 
-  // —— ② 契约 381 的修复前形态：⤢ 改回纵向贯穿的弹性子项（alignSelf: stretch + px-2）——
-  const revertZoom = (el) => {
+  // —— ② 契约 381 的修复前形态：⤢ 改回纵向贯穿的弹性子项（alignSelf: stretch）——
+  // 左右内边距按**该卡修复前的真实值**分别复刻：Workflow 成员行是 px-2（8px），
+  // TaskCard 卡头是 px-2.5（10px）。两处各写各的，别图省事共用 8px —— 复刻不保真
+  // 会让「次行缩水多少」这条自检判据读数失真（每个自检都必须真的在量修复前形态）。
+  // ⚠ 本块是模板字符串：注释里**严禁出现反引号**（会提前闭合模板串，整脚本语法错误）。
+  const revertZoom = (el, padX) => {
     if (!el) return;
     el.style.position = 'static';
     el.style.top = 'auto';
     el.style.right = 'auto';
     el.style.height = 'auto';
     el.style.width = 'auto';
-    el.style.padding = '0 8px';
+    el.style.padding = '0 ' + padX + 'px';
     el.style.alignSelf = 'stretch';
     el.style.display = 'flex';
     el.style.alignItems = 'center';
     el.style.justifyContent = 'center';
   };
-  revertZoom(P.zoom);
-  revertZoom(P.taskZoom);
+  revertZoom(P.zoom, 8);
+  revertZoom(P.taskZoom, 10);
   // 首行右让位也一并撤回（修复前不存在，标题可用宽更窄）
   const firstRow = P.agentBtn.firstElementChild;
   firstRow.style.paddingRight = '0px';
   if (P.taskTitleRow) P.taskTitleRow.style.paddingRight = '0px';
+  // ⤢ 上提依赖「标题块顶对齐」这一前提：修复前没有 self-start，卡头 items-center 会把
+  // **无徽标行**时的 20px 标题块居中（起点 10px）⇒ 标题行中心 20px、⤢ 中心 18px（偏 −2px）。
+  // 一并撤回，供 #task2-root 的「同轴」自检复现该偏差（证明那条判据真的能红）。
+  if (P.task2TitleRow && P.task2TitleRow.parentElement) P.task2TitleRow.parentElement.style.alignSelf = 'auto';
   return { ok: true };
 })()`;
 
@@ -343,29 +414,39 @@ app.whenReady().then(async () => {
 
   // —— ② 契约 381：⤢ 上提标题行（Workflow 子代理行） ——
   check('② Workflow 行存在 ⤢ 幽灵入口', located.hasZoom === true, `hasZoom=${located.hasZoom}`);
+  // ⚠ 判据一律 fail-closed（对抗审核 A-F3）：`null <= 阈值` 在 JS 里恒真（null→0），
+  //   任何「≤ 容差」式断言都必须先显式判 `!== null`，否则元素缺失时静默通过。
   check(
     '② Workflow：⤢ 图标中心与标题行中心同轴（残差 ≤ 1px）',
-    Math.abs(after.zoomVsTitleCenter) <= 1,
+    after.zoomVsTitleCenter !== null && Math.abs(after.zoomVsTitleCenter) <= 1,
     `zoomIcon.center=${after.zoomIcon ? (after.zoomIcon.top + after.zoomIcon.bottom) / 2 : null} titleRow.center=${(after.titleRow.top + after.titleRow.bottom) / 2} delta=${after.zoomVsTitleCenter}`,
   );
   check(
     '② Workflow：⤢ 热区不纵向侵入次行（底缘不得越过次行顶缘）',
-    after.zoomIntrudesMetaRow <= 0.5,
+    after.zoomIntrudesMetaRow !== null && after.zoomIntrudesMetaRow <= 0.5,
     `intrude=${after.zoomIntrudesMetaRow}px（>0 即侵占次行）`,
   );
   check(
-    '② Workflow：次行贯穿到最大可用右缘（让位 = 0，首行让位不落到次行）',
+    '② Workflow：次行贯穿到行按钮内容右缘（结构不变式 · 相对量）',
     after.metaClearance !== null && Math.abs(after.metaClearance) <= 0.5,
     `metaClearance=${after.metaClearance} firstRowClearance=${after.firstRowClearance}`,
   );
+  // 绝对基线判据（对抗审核 A-F1）：上面那条用的是「相对行按钮」的量，而 ⤢ 回到弹性子项时
+  // 行按钮会一起收窄 ⇒ 两态都读 0、对契约 381 零鉴别力。这条改用**不随 ⤢ 移动**的卡片内容盒
+  // 右缘做基线（交付态 0px；修复前 +27px ⇒ 真能红）。
   check(
-    '② Workflow：次行内容右缘比首行多出 > 15px（= ⤢ 让位量，次行真正拿到空间）',
-    after.metaContentRight - after.firstRowContentRight > 15,
-    `次行内容右缘=${after.metaContentRight} 首行内容右缘=${after.firstRowContentRight} 净省=${+(after.metaContentRight - after.firstRowContentRight).toFixed(2)}px`,
+    '② Workflow：次行右缘 = 卡片内容盒右缘 − 按钮右内边距（绝对基线 · 对 381 有鉴别力）',
+    Math.abs(after.contentRight - after.metaContentRight - after.btnPadRight) <= 0.5,
+    `contentRight=${after.contentRight} − metaContentRight=${after.metaContentRight} − btnPadRight=${after.btnPadRight} = ${+(after.contentRight - after.metaContentRight - after.btnPadRight).toFixed(2)}px（修复前为 +27 ⇒ 转红）`,
   );
   check(
-    '② Workflow：标题右缘不得越过 ⤢ 热区左缘（标题不钻图标底）',
-    after.titleVsZoomLeft <= 0.5,
+    '② Workflow：次行内容右缘比首行多出 > 15px（首行让位量，次行未被让位）',
+    after.metaContentRight - after.firstRowContentRight > 15,
+    `次行内容右缘=${after.metaContentRight} 首行内容右缘=${after.firstRowContentRight} 差值=${+(after.metaContentRight - after.firstRowContentRight).toFixed(2)}px`,
+  );
+  check(
+    '② Workflow：标题右缘与 ⤢ 热区左缘严格齐平（|残差| ≤ 0.5px —— 单边比较会把「齐平」退化成「不重叠」，修复前也成立 ⇒ 零鉴别力）',
+    after.titleVsZoomLeft !== null && Math.abs(after.titleVsZoomLeft) <= 0.5,
     `title.right − zoom.left = ${after.titleVsZoomLeft}px`,
   );
   check(
@@ -379,23 +460,59 @@ app.whenReady().then(async () => {
   check('② TaskCard 卡头存在徽标次行', located.hasTaskMeta === true, `hasTaskMeta=${located.hasTaskMeta}`);
   check(
     '② TaskCard：⤢ 图标中心与标题行中心同轴（残差 ≤ 1px）',
-    Math.abs(after.task.zoomVsTitleCenter) <= 1,
+    after.task.zoomVsTitleCenter !== null && Math.abs(after.task.zoomVsTitleCenter) <= 1,
     `delta=${after.task.zoomVsTitleCenter}`,
   );
   check(
     '② TaskCard：⤢ 热区不纵向侵入徽标行（底缘不得越过徽标行顶缘）',
-    after.task.zoomIntrudesMetaRow <= 0.5,
+    after.task.zoomIntrudesMetaRow !== null && after.task.zoomIntrudesMetaRow <= 0.5,
     `intrude=${after.task.zoomIntrudesMetaRow}px`,
   );
   check(
-    '② TaskCard：徽标行贯穿到最大可用右缘（让位 = 0）',
+    '② TaskCard：徽标行贯穿到行按钮内容右缘（结构不变式 · 相对量）',
     after.task.metaClearance !== null && Math.abs(after.task.metaClearance) <= 0.5,
     `metaClearance=${after.task.metaClearance} titleClearance=${after.task.titleClearance}`,
   );
+  // 绝对基线判据（对抗审核 A-F1）：同上，改用不随 ⤢ 移动的卡头右缘做基线
+  // （交付态 0px / 修复前 +29px ⇒ 真能红）。
   check(
-    '② TaskCard：标题右缘不得越过 ⤢ 热区左缘',
-    after.task.titleVsZoomLeft <= 0.5,
+    '② TaskCard：徽标行右缘 = 卡头右缘 − 按钮右内边距（绝对基线 · 对 381 有鉴别力）',
+    Math.abs(after.task.head.right - after.task.metaContentRight - after.task.btnPadRight) <= 0.5,
+    `head.right=${after.task.head.right} − metaContentRight=${after.task.metaContentRight} − btnPadRight=${after.task.btnPadRight} = ${+(after.task.head.right - after.task.metaContentRight - after.task.btnPadRight).toFixed(2)}px（修复前为 +29 ⇒ 转红）`,
+  );
+  check(
+    '② TaskCard：徽标行内容右缘比标题行多出 > 10px（首行让位量，次行未被让位）',
+    (after.task.metaContentRight ?? 0) - (after.task.titleRowContentRight ?? 0) > 10,
+    `徽标行内容右缘=${after.task.metaContentRight} 标题行内容右缘=${after.task.titleRowContentRight} 差值=${+((after.task.metaContentRight ?? 0) - (after.task.titleRowContentRight ?? 0)).toFixed(2)}px`,
+  );
+  check(
+    '② TaskCard：标题右缘与 ⤢ 热区左缘严格齐平（|残差| ≤ 0.5px）',
+    after.task.titleVsZoomLeft !== null && Math.abs(after.task.titleVsZoomLeft) <= 0.5,
     `title.right − zoom.left = ${after.task.titleVsZoomLeft}px`,
+  );
+  check(
+    '② TaskCard：⤢ 热区 ≥ 28px 触控下限（契约 296/346）',
+    after.task.zoomHot.width >= 28 && after.task.zoomHot.height >= 28,
+    `hot=${after.task.zoomHot.width}×${after.task.zoomHot.height}`,
+  );
+
+  // —— ② 契约 381：TaskCard **无徽标行**形态（对抗审核 C-F2 逮出的 2px 偏差在此钉住）——
+  check('② TaskCard(无徽标行)：fixture 确实没有第二行', located.hasTask2Meta === false, `hasTask2Meta=${located.hasTask2Meta}`);
+  check('② TaskCard(无徽标行)：⤢ 入口存在', located.hasTask2Zoom === true, `hasTask2Zoom=${located.hasTask2Zoom}`);
+  check(
+    '② TaskCard(无徽标行)：⤢ 图标中心与标题行中心同轴（残差 ≤ 1px —— 卡头 items-center 曾把 20px 标题块居中到 10px 起而偏 −2px）',
+    after.task2.zoomVsTitleCenter !== null && Math.abs(after.task2.zoomVsTitleCenter) <= 1,
+    `titleRow=${JSON.stringify(after.task2.titleRow)} delta=${after.task2.zoomVsTitleCenter}`,
+  );
+  check(
+    '② TaskCard(无徽标行)：⤢ 热区 ≥ 28px 触控下限',
+    after.task2.zoomHot.width >= 28 && after.task2.zoomHot.height >= 28,
+    `hot=${after.task2.zoomHot.width}×${after.task2.zoomHot.height}`,
+  );
+  check(
+    '② TaskCard(无徽标行)：标题行右让位 = 16px（pr-4，与 ⤢ 热区宽 28px 中按钮 px-3 12px 之差一致）',
+    Math.abs((after.task2.btnContentRight - after.task2.titleRowContentRight) - 16) <= 0.5,
+    `btnContentRight=${after.task2.btnContentRight} − titleRowContentRight=${after.task2.titleRowContentRight} = ${+(after.task2.btnContentRight - after.task2.titleRowContentRight).toFixed(2)}px`,
   );
 
   console.log(
@@ -432,15 +549,45 @@ app.whenReady().then(async () => {
       before.task.zoomIntrudesMetaRow > 0.5,
       `intrude=${before.task.zoomIntrudesMetaRow}px`,
     );
+    // ⚠ 口径纪律：这条**必须用「次行内容右缘的绝对值」**，严禁改回 `metaClearance`
+    // （= 行按钮内容右缘 − 次行内容右缘）。复刻态下 ⤢ 回到弹性子项，而**行按钮与 ⤢ 是同一行
+    // 弹性布局里的两个兄弟** —— 行按钮随 ⤢ 一起收窄，于是两个态下 clearance 都读 0，
+    // 判据恒绿（本探针 2026-10-09 修掉的正是这个假绿缺陷）。绝对右缘才反映「次行实际能画到
+    // 哪里」：修复前 326 → 修复后 353（Workflow，缩水 27px = px-2×2 + 图标 11）/
+    // 328 → 361（TaskCard，缩水 33px = px-2.5×2 + 图标 13）。⚠ 这两个「修复前」数必须与
+    // 上面 revertZoom 的逐卡 padX（8 / 10）自洽 —— 曾按统一 8px 写成 332/29px，是错的。
     check(
-      '自检 ②：⤢ 纵向贯穿确实吃掉次行宽度（复刻后次行让位必须变大）',
-      before.metaClearance > (after.metaClearance ?? 0) + 20,
-      `after=${after.metaClearance} before=${before.metaClearance} 省下=${+(before.metaClearance - (after.metaClearance ?? 0)).toFixed(2)}px`,
+      '自检 ②：⤢ 改回弹性子项后次行可用右缘必须显著左移（绝对值判据 · Workflow）',
+      after.metaContentRight - before.metaContentRight > 20,
+      `after=${after.metaContentRight} before=${before.metaContentRight} 缩水=${+(after.metaContentRight - before.metaContentRight).toFixed(2)}px`,
+    );
+    check(
+      '自检 ②：⤢ 改回弹性子项后次行可用右缘必须显著左移（绝对值判据 · TaskCard）',
+      after.task.metaContentRight - before.task.metaContentRight > 20,
+      `after=${after.task.metaContentRight} before=${before.task.metaContentRight} 缩水=${+(after.task.metaContentRight - before.task.metaContentRight).toFixed(2)}px`,
     );
     check(
       '自检 ②：⤢ 改回弹性子项后标题可用宽必须变小（首行让位被撤回）',
       before.task.title.width < after.task.title.width,
       `after=${after.task.title.width} before=${before.task.title.width}`,
+    );
+    // 交付态那条「标题右缘与 ⤢ 热区左缘严格齐平」若写成单边比较（≤0.5），复刻态读负值照样
+    // 绿 ⇒ 零鉴别力。这条自检证明它**确实能红**（复刻态实测 −30px：标题右缘 304 vs 热区左缘
+    // 334 —— 注意复刻态还把 chevR 插回了首行、又撤了 pr-5，故不是简单算术能推的 −8px）。
+    check(
+      '自检 ②：首行让位撤回后「标题与热区严格齐平」判据必须转红（复刻态实测 −30px ⇒ 证明 abs 口径可红）',
+      Math.abs(before.titleVsZoomLeft) > 0.5,
+      `before.titleVsZoomLeft=${before.titleVsZoomLeft}px`,
+    );
+    check(
+      '自检 ②：绝对基线判据（次行右缘 = 内容盒右缘 − 按钮右内边距）必须转红（Workflow）',
+      Math.abs(before.contentRight - before.metaContentRight - before.btnPadRight) > 0.5,
+      `before: ${before.contentRight} − ${before.metaContentRight} − ${before.btnPadRight} = ${+(before.contentRight - before.metaContentRight - before.btnPadRight).toFixed(2)}px`,
+    );
+    check(
+      '自检 ②：撤掉 self-start 后「无徽标行同轴」判据必须转红（TaskCard · 对抗审核 C-F2 的 −2px）',
+      before.task2.zoomVsTitleCenter !== null && Math.abs(before.task2.zoomVsTitleCenter) > 1,
+      `before.task2.zoomVsTitleCenter=${before.task2.zoomVsTitleCenter}px`,
     );
   }
 

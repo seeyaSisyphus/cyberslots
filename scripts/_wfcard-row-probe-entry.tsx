@@ -73,8 +73,32 @@ const taskMsg = {
   },
 } as never;
 
+/** TaskCard **无徽标行**形态：无 subagent（无 agentType / 无 model）、非后台 ⇒ 卡头只有标题行。
+ *  这是契约 381「同轴」的最脆形态 —— 卡头内容高由 24px 图标圈决定，标题块（20px）一旦被
+ *  `items-center` 居中就会偏 2px（对抗审核 2026-10-09 逮出的真缺陷）。 */
+const task2Msg = {
+  kind: 'tool_call',
+  id: 'm-task2-probe',
+  turnId: 1,
+  title: '无徽标子代理标题标记',
+  toolKind: 'task',
+  toolName: 'Task',
+  status: 'in_progress',
+  createdAt: 1,
+  task: {
+    taskPrompt: 'TASK2_PROMPT_TEXT',
+    progress: {
+      line: '正在执行中',
+      transcript: [{ seq: 1, kind: 'text', text: 'TASK2_TRANSCRIPT_BODY' }],
+    },
+  },
+} as never;
+
 const wfHost = document.getElementById('root');
 if (wfHost) createRoot(wfHost).render(<ToolStandalone msg={wfMsg} />);
 
 const taskHost = document.getElementById('task-root');
 if (taskHost) createRoot(taskHost).render(<ToolStandalone msg={taskMsg} />);
+
+const task2Host = document.getElementById('task2-root');
+if (task2Host) createRoot(task2Host).render(<ToolStandalone msg={task2Msg} />);
