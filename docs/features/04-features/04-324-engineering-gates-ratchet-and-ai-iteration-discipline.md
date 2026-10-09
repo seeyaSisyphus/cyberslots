@@ -70,6 +70,8 @@ DAG 模型（移植 dsh 的 run-gates）：
 
 **纪律**：本脚本只负责**编排与汇总**，不实现任何判据 —— 每条门禁都是既有脚本，这样门禁本身仍可单独运行与单独自检。
 
+**唯一一条「必须把东西跑起来」的门禁：`wfcard:probe`**（2026-10-10 接入，契约 381）—— 它跑 `scripts/_wfcard-row-probe.cjs --revert`，用 **Electron 离屏**渲染真实组件 + 真实构建 CSS，量手机端卡片的像素几何（⤢ 与标题行是否同轴 / 是否侵入次行 / 标题与命中盒是否严格齐平 / 命中盒是否在约束内取满）。**为什么非它不可**：jsdom 无排版引擎，`getBoundingClientRect` 恒为零 —— 契约里写死的那些像素口径在单测里量不出来。单次运行即覆盖两态（交付态 26 项 + 复刻态 12 项能红自检），故**只声明一条、不另立 `--selftest` 门禁**（`--revert` 就是它的自检）。它接进 `ci-static`，但**灰度期带 `allowFailure: true`**：离屏实测比纯静态门禁重（重建 Tailwind CSS + esbuild bundle + 起离屏窗口），首次进 CI 需观察宿主稳定性，稳定后摘掉开关转硬门禁；单跑用聚合 `node scripts/run-gates.mjs wfcard-probe`。
+
 ---
 
 ## 四、四道棘轮门
@@ -180,7 +182,7 @@ DAG 模型（移植 dsh 的 run-gates）：
 - **门禁自检**：`run-gates` / `lint-guard` / `verify-tracked-artifacts` / `coverage-guard` / `notes-guard` 的 `--selftest` **全部通过**（分别覆盖分层·成环·闭包·CI 口径一致性、去重键·计数·棘轮判定、8 条判据规则 + 端到端合成反例、分区归类 + 合成报告 + 棘轮判定、骨架 6 类反例 + 归档冻结）。
 - **回放快照**：`npx vitest run test/snapshot` **8 例通过**（2 文件）。
 - **持久化迁移**：`npx vitest run src/main/config/schemaVersion.test.ts` **18 例通过**（代次连续、逐级迁移、备份完整、当前代不写盘、高版本拒绝加载）。
-- **调度器依赖图**：`npm run gates:list` 打印 4 个聚合 / 12 条门禁，拓扑分层正确（`ci-static` L1 八条 → L2 `typecheck:web`；`ci-coverage` L1 两条 → L2 `coverage:guard`）。
-- **实跑 `ci-static`**：8 条门禁中 7 条绿，`lint` 红（2 处基线外新增违规，属**其他对话**的改动，本模块不修）。
+- **调度器依赖图**：`npm run gates:list` 打印 **5 个聚合 / 15 条门禁**，拓扑分层正确（`ci-static` L1 十条 → L2 `typecheck:web`；`ci-coverage` L1 两条 → L2 `coverage:guard`；单跑聚合 `wfcard-probe` L1 一条）。
+- **实跑 `ci-static`（2026-10-09 记录，当时 8 条）**：8 条门禁中 7 条绿，`lint` 红（2 处基线外新增违规，属**其他对话**的改动，本模块不修）。**2026-10-10 接入 `wfcard:probe`（灰度 `allowFailure`）后为 11 条**，该条单跑实测 `✓ 4.4s exit 0`（探针两态 ALL PASS）。
 
 **待用户实测 / 待办**：CI 文件尚未入库，`pull_request` 触发器需入库后才生效；分支保护勾选 `all-checks-passed` 为 required check 需在 GitHub 侧操作（灰度 2 周后再勾）；77 条存量散落物按清理清单逐条确认后 `git rm --cached`。
