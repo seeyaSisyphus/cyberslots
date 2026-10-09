@@ -94,6 +94,20 @@ describe('engineSwitch', () => {
       expect(detail).toContain('成功交接 10 轮（2 处工具输出格式差异已精简）');
       expect(detail).toContain('结构保真度最高');
     });
+
+    it('轮内硬截断（truncated）与整轮省略分开披露 —— 尾部截断子句按语言产出', () => {
+      // 2026-10-09 核实（原疑点「披露子句丢失」为误报）：该子句由本模块按
+      // `truncated` 旗标产出，调用方（SessionManager 切换分割线）传 `seed?.truncated`。
+      // 「整轮省略」（droppedTurns）与「轮内硬截断」是两层 —— 只报轮数会让
+      // 「仅带最近 N 轮」看起来一字未少，故子句必须存在且随语言分流。
+      const zh = formatEngineSwitchDetail({ mode: 'keep-prose', lang: 'zh', turns: 24, truncated: true });
+      expect(zh).toContain('尾部还有硬截断');
+      const en = formatEngineSwitchDetail({ mode: 'full', lang: 'en', turns: 24, truncated: true });
+      expect(en).toContain('tail-truncated');
+      // 旗标为假时不得出现（否则「无截断也报截断」是反向噪声）。
+      expect(formatEngineSwitchDetail({ mode: 'full', lang: 'zh', turns: 24 })).not.toContain('截断');
+      expect(formatEngineSwitchDetail({ mode: 'full', lang: 'en', turns: 24 })).not.toContain('truncated');
+    });
   });
 
   describe('parseEngineSwitchDivider', () => {

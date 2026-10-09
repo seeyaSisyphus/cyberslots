@@ -4185,7 +4185,9 @@ export class SessionManager {
     // 结构件数、不报 token（产物真值只有字节数，换算成 token 只是估算）。
     const actualTokens = handoverTokens; // 与 meta.branchSeedTokens 同源（上方已算）
     // 轮内硬截断（保底轮次仍超预算）必须与整轮省略分开披露：droppedTurns 不反映它，
-    // 只报轮数会让「仅带最近 N 轮」看起来一字未少。
+    // 只报轮数会让「仅带最近 N 轮」看起来一字未少。子句**不在本文件拼装** —— 由
+    // `@shared/engineSwitch` 的 formatEngineSwitchDetail 依下方传入的 `truncated`
+    // 旗标产出（2026-10-09 核实：本地曾有一对同名死变量，实为重构遗留，勿再就地拼）。
     const skippedImagesZh = native && native.stats.imagesSkipped ? `、${native.stats.imagesSkipped} 张未内联` : '';
     const skippedImagesEn = native && native.stats.imagesSkipped ? `, ${native.stats.imagesSkipped} not inlined` : '';
     // 图片子句按**该引擎声明的能力**出现：没有图片能力的格式不报「0 张图片」
