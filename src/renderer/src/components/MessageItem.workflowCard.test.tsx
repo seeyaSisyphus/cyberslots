@@ -784,4 +784,140 @@ describe('桌面端动态工作流卡接线', () => {
       host.remove();
     }
   });
+
+  it('★ 工作流说明按需揭示：不常驻卡面，点按 ⓘ 就地展开（用户 2026-10-09 裁定）', async () => {
+    // 用户裁定：description 不适合常驻显示，改为「点击后弹窗或 tip 出现」的形式 ——
+    // 双端同构走点按就地展开（与回合统计行 answerInfo 的触屏形态同型）。
+    // 本用例钉住四件事：① 正文绝不常驻（渲染成副标题即转红）；② ⓘ 触发器在场（无用量卡
+    // 也须渲染触发行）；③ 点按就地展开全文、aria-expanded 同步；④ 再点收起。
+    // 「能红」自检：摘掉 ⓘ 按钮 → ②③ 必红；把 description 改回卡面平铺 → ① 必红。
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const msg: UnifiedMessage = {
+      id: 'm-wf-desc',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-desc',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'desc-test',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'desc-test',
+          description: 'WF_DESC_TEXT 一句话说明',
+          status: 'completed',
+          // 刻意不给 usage：验证「只有说明」的卡也渲染触发行（行内只出右端 ⓘ）。
+          phases: [],
+          agentsTotal: 0,
+          agentsDone: 0,
+        },
+      },
+    };
+    try {
+      await act(async () => root.render(<MessageItem msg={msg} sessionId="s-desc" />));
+      // ① 说明正文不得常驻卡面。
+      expect(host.textContent, '说明正文不得常驻渲染').not.toContain('WF_DESC_TEXT');
+      // ② 触发器在场。
+      const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
+      expect(trigger, 'ⓘ 触发器必须存在（按需揭示的唯一入口）').toBeTruthy();
+      expect(trigger!.getAttribute('aria-expanded'), '初始必须为收起态').toBe('false');
+      // ③ 点按 → 就地展开全文。
+      await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(host.textContent, '点按后必须就地出现说明全文').toContain('WF_DESC_TEXT');
+      expect(trigger!.getAttribute('aria-expanded'), '展开后 aria 必须同步').toBe('true');
+      // ④ 再点收起（一次点击一个意图，不残留）。
+      await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(host.textContent, '再点必须收起').not.toContain('WF_DESC_TEXT');
+      expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('无 description 的卡不渲染 ⓘ 触发器（不空占位）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const msg: UnifiedMessage = {
+      id: 'm-wf-nodec',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-nodec',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'nodec-test',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'nodec-test',
+          status: 'completed',
+          phases: [],
+          agentsTotal: 0,
+          agentsDone: 0,
+        },
+      },
+    };
+    try {
+      await act(async () => root.render(<MessageItem msg={msg} sessionId="s-nodec" />));
+      expect(host.querySelector('[aria-label="工作流说明"]'), '无说明不得渲染触发器').toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('★ 纯空白 description 按缺席处理；非空白串判空与显示共用 trim（首尾空白不进揭示条）', async () => {
+    // 两个易错点合钉：① 只判 `!== ''` 不 trim ⇒ `' \n '` 会被当成有效说明、渲染一个点开
+    // 却空白的揭示条（假入口）；② 判空用 trim 但**显示取原串** ⇒ `'  hello\n'` 会把首尾
+    // 空白/空行带进 `whitespace-pre-wrap` 揭示条（审核逮出）。修法：判空与显示共用一份
+    // trim 结果。「能红」自检：把 `descText` 改回 `wf?.description && wf.description.trim()
+    // ? wf.description : undefined`，本用例第二条断言必红。
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const mk = (id: string, description: string): UnifiedMessage => ({
+      id,
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: `tu-${id}`,
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'trim-test',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'trim-test',
+          description,
+          status: 'completed',
+          phases: [],
+          agentsTotal: 0,
+          agentsDone: 0,
+        },
+      },
+    });
+    try {
+      // ① 纯空白（含换行）＝ 缺席：不渲染触发器。
+      await act(async () => root.render(<MessageItem msg={mk('m-wf-ws', ' \n\t ')} sessionId="s-ws" />));
+      expect(host.querySelector('[aria-label="工作流说明"]'), '纯空白串不得渲染触发器').toBeNull();
+
+      // ② 首尾空白被 trim 掉，揭示条只出正文。
+      await act(async () => root.render(<MessageItem msg={mk('m-wf-trim', '  WF_TRIM_TEXT  ')} sessionId="s-trim" />));
+      const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
+      expect(trigger, '非空白串必须渲染触发器').toBeTruthy();
+      await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      const strip = host.querySelector('[id^="wf-desc-"]');
+      expect(strip, '揭示条必须带 id（供 aria-controls 定位）').toBeTruthy();
+      expect(strip!.textContent, '揭示条正文必须已 trim（首尾空白均不得残留）').toBe('WF_TRIM_TEXT');
+      expect(trigger!.getAttribute('aria-controls'), '触发器必须 aria-controls 指向揭示条').toBe(strip!.id);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

@@ -325,6 +325,7 @@ export interface MobileTranslations {
   workflowProcessUnavailable: string;
   workflowProcessTooLarge: string;
   workflowCached: string;
+  workflowDescLabel: string;
   teamRoster: string;
   teamSubagents: string;
   teamPeers: string;

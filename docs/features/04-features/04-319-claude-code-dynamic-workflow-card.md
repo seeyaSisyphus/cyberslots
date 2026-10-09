@@ -395,3 +395,58 @@
 
 真机渲染未跑。最小复现：手机端打开一张**有阶段**的 Workflow 卡 → ① 先点某个阶段把它收起（箭头朝右）；② 再点卡头把整卡折叠 —— 此时阶段摘要行**仍在**屏上、step 行收起；③ 点该阶段 —— 期望**一下即展开**（旧行为要两下：第一下只开卡）；④ 卡折叠态下各阶段箭头一律朝右（反映「此刻不可见」），点任意一个都应展开它而不是反向收起。
 
+# 4.319.8 Workflow 卡信息呈现两处收口（claude 标题真名覆盖占位 · 卡说明按需揭示 ⓘ · 契约 386 / 387）
+
+## 1. 背景与诉求
+
+两处均由真实使用暴露：① 用户问「claude code 和 dsh 的 workflow 有具体的名字/标题吗」—— 核对发现本机消息库 **58 张 claude workflow 卡 100% 显示占位名 "Workflow"**（dsh 侧 15/15 真名），标题从未显示过真名；② 用户看到卡上落库的 description（95%+ 的卡都有、8~186 字符的「一句话任务意图」）后裁定「description 不适合显示，最好做成点击后弹窗或者 tip 出现的形式」。
+
+## 2. 判据结论
+
+- ① 属**功能设计遗漏（数据通路收口）**：真名一直在 wire 上（`task_started.workflow_name`），只是被本地写入判据挡住；dsh 侧同语义字段（`run-start.name`）无条件覆盖故一直正确 —— 双引擎行为不一致，收口对齐。
+- ② 属**用户裁定的交互设计**：说明性元数据不常驻卡面，由显式触发器按需揭示。
+
+## 3. 落地细节
+
+### 3.1 claude 卡头标题真名覆盖占位（`src/main/engine/claude/ClaudeAdapter.ts`）
+
+- 真名在脚本首行 `meta.name`，引擎经 `system/task_started.workflow_name` 下发（CLI 2.1.292 schema 自证：`meta.name from the workflow script`）；真实 `Workflow` 调用**入参不带 `name`**（本机 34 次真实调用零命中：20 次 `script`、14 次 `scriptPath`），`tool_use` 阶段只能播占位名。
+- 旧 `ensureWorkflowView` 判据「只在无名时写入」（`if (name && !view.name)`）⇒ 占位名永久占位、真名被丢 —— 58/58 张卡显示 "Workflow" 的真因。
+- 修法：`handleWorkflowTaskStarted` 取 `str(ev.workflow_name)`，在场即标记 `{ authoritative: true }`；`ensureWorkflowView` 增权威语义 —— `name && (opts?.authoritative || !view.name)` 才写入：**引擎下发值覆盖占位名**，非权威源（入参 `input.name` / 兜底串）仍只补位、绝不反向冲掉真名。后台账本/徽标登记标题（`bg.register`）在覆盖之后执行，与卡标题同源。
+- **历史卡不追溯**：旧卡占位名已随 `tool.upsert` 落库，仅**新跑**的 run 显示真名。
+
+### 3.2 卡说明按需揭示（双端，`MessageItem.tsx` / `TurnParts.tsx`）
+
+- 说明（`wf.description`）**不常驻卡面**：统计行右端 ⓘ 触发器（`aria-label` 走 `workflowDescLabel`），点按在行下方就地展开说明条、再点收起；揭示条渲染在限高滚动内容区**之外**（`max-h-[440px]` / `max-h-[380px]` 滚动区内会被裁掉）。
+- 揭示态是「看一眼就关」的瞬态 UI ⇒ 组件本地 `useState`（不进跨卸载持久化的展开偏好 store，契约 306 精神）；触发器带 `aria-expanded` / `aria-controls`（指向揭示条 `wf-desc-<msgId>`）。
+- 统计行**兼任触发器宿主**：`hasMetaRow = hasUsageStats || !!descText`，任一在场即渲染该行、皆无时不空占一行；底缘扫描线门禁（契约 300）的 `hasBottomContent` 与之同源（`open || hasPhases || hasMetaRow`）。
+- 边界：空白串按缺席处理（`wf?.description?.trim() || undefined` —— 判空与显示共用同一 trim 结果）；无说明时触发器整块不渲染（不空占位）。手机端热区 28px（`h-7`，契约 296/346）并触发轻触感（契约 176）。
+- i18n `workflowDescLabel` 四处齐备（桌面 `misc.ts` 中英 + 手机 `zh` / `en` / `types`，契约 206）。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/main/engine/claude/ClaudeAdapter.ts` | `handleWorkflowTaskStarted` 标记权威源；`ensureWorkflowView` 增 `authoritative` 覆盖语义 |
+| `src/main/engine/claude/ClaudeAdapter.test.ts` | 3 条回归锚点（真实形态覆盖 / 不吃掉入参真名 / 缺名保留既有名） |
+| `src/renderer/src/components/MessageItem.tsx` | 桌面 ⓘ 触发器 + 揭示条 + `hasMetaRow` 门禁拆分 |
+| `mobile/src/components/TurnParts.tsx` | 手机端同构（28px 热区 + 轻触感） |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx`、`mobile/src/components/TurnParts.workflowCard.test.tsx` | 双端各 3 条锚点（揭示 / 无说明不渲染 / 纯空白缺席） |
+| `src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{zh,en,types}.ts` | `workflowDescLabel` 四处齐备 |
+| `docs/agents/engine.md`、`docs/agents/ui.md` | 契约 386 / 387 |
+
+## 5. 验证
+
+- 标题侧：`ClaudeAdapter.test.ts` **459 例全绿**；3 条锚点逐条变异自检「能红」（还原旧实现即报 `Received: "Workflow"`，与报障现象逐字一致）；对抗审核子代理复核 **阻断 0 / 主要 0**（核实 `ensureWorkflowView` 全部调用点、空串边界、并发 workflow 按 `tool_use_id` 隔离、账本登记时序、双端投影链路）。
+- 说明侧：双端各 3 条锚点全部变异自检能红（摘掉触发器 → 触发器缺失断言红；说明改回常驻 → 「不得常驻」断言红；去掉 `trim` → 纯空白断言红）；聚焦用例 **60 例全绿**（双端 workflow 卡 + 执行过程模态 + 共享展开态 + `test/i18nParity.test.ts` 零 drift）。
+- `npm run typecheck` 本改动面零错误；`hooks-guard` / `agents-md` / `ui-guard` 通过。
+
+## 6. 待用户实测
+
+真机渲染未跑。最小复现：
+
+1. 打开任一 claude / dsh 会话里的 workflow 卡（**历史卡说明即时生效** —— description 本就在库中）。
+2. 期望：统计行右端出现 ⓘ；点按 → 说明条在统计行下方就地展开；再点 → 收起；**展开前卡面看不到说明正文**。
+3. 反向确认：无 description 的卡（约 5%）ⓘ 完全不出现、不空占位。
+4. 标题真名：重启应用后**新跑**一次动态工作流，卡头应显示脚本 `meta.name` 真名（如 `demo-borrow-scan`）而非 "Workflow"；左侧后台徽标同源。
+

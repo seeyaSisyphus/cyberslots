@@ -2131,6 +2131,9 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
   // 端内不再自己拼 `open && !phaseCollapsed[...]` —— 双端各拼一份正是「要点两下」那类分叉的温床。
   const open = cardState.open;
   const agentOpen = cardState.agentOpen;
+  // 说明揭示态：**瞬态 UI 用本地态**（与展开偏好相反 —— 那是跨卸载要保留的用户选择，故进
+  // 共享 store；说明是「看一眼就关」的揭示条，契约 306「瞬态 UI 反馈禁持久化」同精神）。
+  const [descOpen, setDescOpen] = useState(false);
   const wf = msg.content?.workflow;
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const phases = wf?.phases ?? [];
@@ -2140,6 +2143,13 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
     0,
   );
   const usage = wf?.usage;
+  // 工作流说明（脚本 meta.description / 调用入参 description）：**按需揭示的正文，绝不常驻
+  // 卡面**（用户 2026-10-09 裁定「不适合显示」，点按 ⓘ 就地展开）。空白串按缺席处理 ——
+  // 不渲染触发器、不空占位。判空与显示**共用同一份 trim 结果**：只判空不 trim，则
+  // `"  hello\n"` 这类合法非空白串会把首尾空白/空行带进 `whitespace-pre-wrap` 揭示条。
+  const descText = wf?.description?.trim() || undefined;
+  /** 揭示条 id（`aria-controls` 指向它）。按消息 id 派生 —— 同会话内消息 id 唯一。 */
+  const wfDescId = `wf-desc-${msg.id}`;
   // 卡头/阶段行计数口径（契约 206 单一真源）：**运行态出进度、终态出结局分解** —— 判据与
   // 文案选择全在 `@shared/workflowOutcome`，本卡只把计划拼成字符串。修复前的计数恒为
   // `{已落地}/{总数}`，而「已落地」把 failed/cancelled 一并计入分子 ⇒ run 结束时失败成员
@@ -2202,10 +2212,11 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
   // 金线，会被误读成「仍在运行」。门禁与「下方是否真有分行内容」同源 —— 阶段摘要行与用量行
   // 都恒在卡头之下（阶段行随 `hasPhases` 恒渲染、不随卡级折叠消失），展开态则额外放出 step 列表。
   const hasPhases = phases.length > 0;
-  const hasBottomContent =
-    open ||
-    hasPhases ||
-    (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0));
+  const hasUsageStats = !!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0);
+  // 统计行**兼任说明触发器宿主**：二者任一在场即渲染该行，皆无时不空占一行。扫描线门禁
+  // （契约 300）与行渲染条件同源，防「下方确有分行内容」判据漂移。
+  const hasMetaRow = hasUsageStats || !!descText;
+  const hasBottomContent = open || hasPhases || hasMetaRow;
   const showSweep = active && hasBottomContent;
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
   const statusText =
@@ -2317,22 +2328,24 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
           摘要**恒在**。用户 2026-10-09 实测的卡就是这个形态（折叠态下箭头朝右、三行阶段
           摘要照样在屏上）。这同时是「一次点击一个意图」的前提：阶段行在折叠态下可点，
           否则「点阶段要点两下」根本无从发生。 */}
-      {/* 聚合用量行：结构化指标分段呈现 */}
-      {usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0) && (
+      {/* 聚合用量行（**兼任说明触发器宿主**）：结构化指标分段呈现。工作流说明（description）
+          不常驻卡面（用户 2026-10-09 裁定），由行尾 ⓘ 点按就地揭示 —— 说明是「这张卡在干嘛」
+          的元信息，与用量同属卡级元数据，故共宿一行；两皆无时整行不渲染，不空占位。 */}
+      {hasMetaRow && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line/60 bg-bg-canvas/30 px-3.5 py-1.5 font-mono text-[11px] text-ink-faint">
-          {usage.totalTokens > 0 && (
+          {usage && usage.totalTokens > 0 && (
             <span className="flex items-center gap-1.5">
               <span className="text-[10px] font-sans uppercase tracking-wider text-ink-faint/70">{t('workflowStatTokens')}</span>
               <span className="text-ink-soft tabular-nums font-medium">{fmtTokens(usage.totalTokens)}</span>
             </span>
           )}
-          {usage.toolUses > 0 && (
+          {usage && usage.toolUses > 0 && (
             <span className="flex items-center gap-1.5">
               <span className="text-[10px] font-sans uppercase tracking-wider text-ink-faint/70">{t('workflowStatCalls')}</span>
               <span className="text-ink-soft tabular-nums font-medium">{fmtInt(usage.toolUses)}</span>
             </span>
           )}
-          {(usage.durationMs > 0 || liveMsRef.current > 0) && (
+          {usage && (usage.durationMs > 0 || liveMsRef.current > 0) && (
             <span className="flex items-center gap-1.5">
               <span className="text-[10px] font-sans uppercase tracking-wider text-ink-faint/70">{t('workflowStatTime')}</span>
               <span className="text-ink-soft tabular-nums font-medium">
@@ -2342,11 +2355,35 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
               </span>
             </span>
           )}
-
+          {/* 说明触发器（ⓘ）：**唯一入口**，正文绝不常驻卡面（用户 2026-10-09 裁定
+              「不适合显示」，点按才出现）。`ml-auto` 钉右端 —— 指标是读数、触发器是动作，
+              右端是动作位的既有语义（与卡头展开箭头同侧）。`aria-controls` 指向揭示条，
+              屏幕阅读器可定位被控区域（揭示条 id 按消息 id 派生，同一会话内唯一）。 */}
+          {descText && (
+            <button
+              type="button"
+              aria-label={t('workflowDescLabel')}
+              aria-expanded={descOpen}
+              aria-controls={wfDescId}
+              onClick={() => setDescOpen((v) => !v)}
+              className={`ml-auto flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors hover:bg-bg-hover hover:text-ink ${descOpen ? 'text-accent' : 'text-ink-faint/70'}`}
+            >
+              <Info size={11} />
+            </button>
+          )}
         </div>
       )}
 
-
+      {/* 说明揭示条：随 ⓘ 开合，紧贴统计行下方、内容区之外 —— 内容区有 `max-h-[440px]`
+          滚动限高，说明放进去会被滚动裁掉。 */}
+      {descText && descOpen && (
+        <div
+          id={wfDescId}
+          className="border-t border-line/60 bg-bg-canvas/20 px-3.5 py-2 text-[11.5px] leading-relaxed text-ink-soft whitespace-pre-wrap"
+        >
+          {descText}
+        </div>
+      )}
 
       {/* 卡级折叠**只收起 step 列表** —— 用量行、阶段摘要行（阶段标题 + 计数）与底部结论
           摘要**恒在**。用户 2026-10-09 实测的卡就是这个形态（折叠态下箭头朝右、三行阶段
