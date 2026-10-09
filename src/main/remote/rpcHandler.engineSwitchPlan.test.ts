@@ -62,14 +62,15 @@ const PLAN: EngineSwitchPlan = {
   ratio: 4.5,
 };
 
-function makeRpc(opts?: { undoing?: boolean; metas?: SessionMeta[] }) {
+function makeRpc(opts?: { undoing?: boolean; metas?: SessionMeta[]; forkNewId?: string }) {
   const metas = opts?.metas ?? [metaOf('s1')];
   const sessions = {
     list: vi.fn(() => metas),
     isUndoing: vi.fn(() => opts?.undoing === true),
     notifyMetasChanged: vi.fn(),
     planEngineSwitch: vi.fn(async () => ({ ...PLAN })),
-    forkToEngine: vi.fn(async (id: string, engine: string) => ({ ...metas[0]!, id, engine } as SessionMeta)),
+    // forkNewId：模拟「有历史 → 走 fork 腿」（新会话 id）；缺省同 id = 原地腿。
+    forkToEngine: vi.fn(async (id: string, engine: string) => ({ ...metas[0]!, id: opts?.forkNewId ?? id, engine } as SessionMeta)),
     warmUp: vi.fn(async () => undefined),
     invalidateRuntime: vi.fn(),
   };
@@ -84,7 +85,8 @@ function makeRpc(opts?: { undoing?: boolean; metas?: SessionMeta[] }) {
     } as never,
     sessions: sessions as never,
     notifications: {} as never,
-    cron: {} as never,
+    // cron 只在 fork 腿（新会话 id）被 attachCronRail 触及（原地腿同 id 直接早退）。
+    cron: { boundTaskIds: vi.fn(() => []) } as never,
     registry: {} as never,
     tracker: {} as never,
     service: { push: vi.fn(), invalidateRuntime: vi.fn(), pushRuntimeFor: vi.fn() } as never,
@@ -184,5 +186,20 @@ describe('session.forkToEngine 原地换引擎后的引擎唤醒', () => {
     const { rpc, sessions } = makeRpc();
     await rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi' }, ctx);
     expect(sessions.warmUp).toHaveBeenCalledWith('s1');
+    expect(sessions.warmUp).toHaveBeenCalledTimes(1);
+  });
+
+  it('fork 腿（有历史 → 新会话 id）→ 不在此处唤醒（由新会话挂载期的 session.warmUp 兜底）', async () => {
+    // 反向边界锚点：若把 `if (inPlace)` 放宽成无条件唤醒，本用例转红 —— 只钉「handler
+    // 层仅原地腿预热」这一当期设计（fork 腿的补偿在客户端挂载期；若未来两腿统一由主
+    // 进程预热，本锚点需同步改）。
+    const { rpc, sessions } = makeRpc({ forkNewId: 's2' });
+    const res = (await rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi' }, ctx)) as {
+      inPlace: boolean;
+      newSessionId: string;
+    };
+    expect(res.inPlace).toBe(false);
+    expect(res.newSessionId).toBe('s2');
+    expect(sessions.warmUp).not.toHaveBeenCalled();
   });
 });

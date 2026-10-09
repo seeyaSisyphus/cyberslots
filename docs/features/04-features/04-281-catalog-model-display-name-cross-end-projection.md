@@ -163,6 +163,8 @@
 
 **改法（远程边界补一次唤醒）** —— `rpcHandler.sessionForkToEngine` 在 `inPlace` 时补一次 `void sessions.warmUp(created.id)`（fire-and-forget：引擎启动可达秒级，不拖 RPC 回包；`warmUp` 内部已吞错），与 `sidechatOpen` 的「打开即预热」同语义。唤醒后既有状态机自然接管：`starting` → `models.pending=true`（loading 出现）→ 引擎报 `models.update` → 全量模型列表；输入框同步显示「引擎启动中…（发送后自动投递）」。**`buildRuntimeView` 的门控不动**（§5.2 的 `starting`-only 与 §5.5 的「不得放宽」红线照旧）。
 
-**验证** —— `rpcHandler.engineSwitchPlan.test.ts` 新增回归锚点「原地换引擎 → `sessions.warmUp` 被调用」；**契约 203 能红自检**：临时去掉唤醒调用 → 仅该例精准转红（1 failed / 56 passed），还原后全绿。该文件 **57 例全绿**、`remoteService.modelPending.test.ts` **9 例全绿**；`npm run typecheck:node` 零错误。
+**验证** —— `rpcHandler.engineSwitchPlan.test.ts` 新增 2 条回归锚点（原地换引擎 → `sessions.warmUp` 恰好被调用一次；fork 腿 → 不在此处唤醒）；**契约 203 能红自检（双向）**：① 临时去掉唤醒调用 → 正向例精准转红；② 改成无条件唤醒 → fork 反向例精准转红（各 1 failed / 9 passed），还原后本文件 **10 例全绿**。计数口径以 `npx vitest run --dir src/main/remote rpcHandler.engineSwitchPlan.test.ts` 为准 —— 仓内另有 6 份同名工作树副本会被无过滤的 vitest 一并扫到（曾致「57 例」这类跨副本计数误记，本段按对抗审核意见校正）。`remoteService.modelPending.test.ts` 主仓 **9 例全绿**；`npm run typecheck:node` 零错误。
+
+**对抗审核（2026-10-09，5 路 subagent：链路证伪 / 回归面 / 测试有效性 / 同类路径完备性 / 远程边界安全）** —— 结论：无 blocker/major、修复链路未被证伪；本段计数口径与测试反向边界即按审核意见收口。**两条挂账（既有根因，未在本轮改）**：① `startRuntimeInner` 的 spawn 收尾只校验 adapter 引用身份、不校验**引擎归属** —— 「切 A 后握手期立刻再切 B」可留下跑旧引擎的 adapter（本修复把服务端自发 spawn 引入切换路径，暴露面上升；建议加 `engineStartedFor` 判据，需复现测试与真机可达性核实）；② `sessions.warmUp` 未复检 `undoing`（对比 `session.warmUp` RPC 的 `assertNotUndoing`），与回退竞态残留一次多余/被复活的 spawn（影响有界、状态收敛）。
 
 **待用户实测** —— 手机端在空白会话（先发一条再回退清空）切换引擎到 omp：模型选择器应出现 loading 并随后列出 omp 全量模型；输入框短暂显示「引擎启动中…（发送后自动投递）」。
