@@ -15,7 +15,7 @@ import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo,
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo,
   WorkflowAgentTranscript,
   TowerSnapshot,
   TowerBranchList,
@@ -36,7 +36,7 @@ import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
 import { isImplausibleContextUsed, usageSeedFromMessages } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -112,7 +112,7 @@ import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
 import { formatEngineSwitchTitle, formatEngineSwitchDetail, type EngineSwitchDividerMode } from '@shared/engineSwitch';
-import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistory, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
+import { SEED_ABSOLUTE_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
@@ -132,6 +132,13 @@ const DSH_TRANSCRIPT_TAIL_ENTRIES = 400;
 interface LiveSession {
   meta: SessionMeta;
   adapter: EngineAdapter | undefined;
+  /** **运行时世代号**（可选，缺省 0）：唯一推进点 = `close()` —— 关闭/删除/回退/
+   *  原地换引擎共用的复位口。spawn 类操作（startRuntimeInner / rehomeRuntime）
+   *  开工取号、赋值/回写前比对，变了就地自毁：摘 `s.adapter` 引用这一既有判据
+   *  覆盖不到「close 落在 adapter 尚未赋值（或调用方已先清空）的窗口」——close
+   *  见 undefined 为 no-op，随后引用又被赋回去 → 复位会话被复活 + 引擎进程
+   *  孤儿化 + 状态可卡 starting（2026-10-09 对抗审核实证）。 */
+  runtimeGen?: number;
   /** 后台启动中的 promise — prompt 等路径据此汇合，避免重复 spawn。 */
   starting?: Promise<void>;
   /** 用户 setModel 在途的期望模型 — 引擎启动完成时回推的「启动时模型」
@@ -2429,6 +2436,8 @@ export class SessionManager {
     const wasResume = !!s.meta.engineSessionId;
     const priorEngineSessionId = s.meta.engineSessionId;
     const startTs = Date.now();
+    // 本 spawn 的世代号（见 LiveSession.runtimeGen）：收尾回写前逐处比对。
+    const genAtStart = s.runtimeGen ?? 0;
     // buildAdapter 也会抛（dsh 协议版本闸口、host ensure 失败等）：与 start()
     // 纳入同一 try 做 error 收尾 —— 否则会话永远停在 starting、无日志无错误卡。
     let adapter: EngineAdapter | undefined;
@@ -2464,6 +2473,19 @@ export class SessionManager {
         s.meta.engineSessionId = undefined;
       }
       adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId);
+      // ★ 复位竞态闸口（2026-10-09 对抗审核实证）：close 落在**本行之上**（buildAdapter
+      // 在途）时，close 见到的 s.adapter 还是 undefined（摘引用对它 no-op），而此后
+      // 会把引用赋回去 + 写 starting / engineSessionId —— 已复位会话被复活、引擎进程
+      // 孤儿化（下方 `s.adapter !== adapter` 判据只在 close 晚于赋值时才成立）。
+      // 世代号变了就地自毁：不赋值、不 spawn、不回写（状态保留 close 写的 closed）。
+      if ((s.runtimeGen ?? 0) !== genAtStart) {
+        log.info('session', 'engine runtime start raced reset, disposing', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+        });
+        await adapter.dispose().catch(() => undefined);
+        return;
+      }
       s.adapter = adapter;
       // 新适配器代：局部 turnId 从 1 重计 → 以会话已知最大回合号续号。
       this.turnIdBase.set(s.meta.id, this.sessionMaxTurnId(s.meta.id));
@@ -2574,6 +2596,16 @@ export class SessionManager {
           await this.announceSeedDowngrade(s.meta.id, s.meta.engine, seeded.stats, seeded.budget);
         }
       }
+      // 收尾段还有两次 await（原生交接注入 / 降级补种）—— 复位可能落在其中：状态
+      // 回写前再比对一次世代号，已复位会话不得被标成 idle（close 已置 closed、适配器
+      // 也已由 close dispose，此处只负责不回写）。
+      if ((s.runtimeGen ?? 0) !== genAtStart) {
+        log.info('session', 'engine runtime start raced reset, skipping status writeback', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+        });
+        return;
+      }
       s.meta.status = 'idle';
       this.persistMetas();
       log.info('session', 'engine runtime ready', {
@@ -2594,13 +2626,15 @@ export class SessionManager {
       // adapter → 迟到的启动失败。此刻 undo 已完成（消息截断、engineSessionId
       // 清空），回写 error 状态 + 红错会污染已回退干净的会话 — 静默收尾，
       // 下次 prompt 走全新启动。
-      if (adapter !== undefined && s.adapter !== adapter) {
+      // 世代号判据同时覆盖「close 落在 buildAdapter 窗口、且 buildAdapter 直接
+      // 抛错」的序：那时 adapter 尚未赋值，引用判据看不见 close，红错照样会写。
+      if ((s.runtimeGen ?? 0) !== genAtStart || (adapter !== undefined && s.adapter !== adapter)) {
         log.info('session', 'engine runtime start raced close, late failure dropped', {
           sessionId: s.meta.id,
           engine: s.meta.engine,
           ms: Date.now() - startTs,
         });
-        await adapter.dispose().catch(() => undefined);
+        if (adapter) await adapter.dispose().catch(() => undefined);
         return;
       }
       this.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
@@ -4152,8 +4186,6 @@ export class SessionManager {
     const actualTokens = handoverTokens; // 与 meta.branchSeedTokens 同源（上方已算）
     // 轮内硬截断（保底轮次仍超预算）必须与整轮省略分开披露：droppedTurns 不反映它，
     // 只报轮数会让「仅带最近 N 轮」看起来一字未少。
-    const truncZh = seed?.truncated ? '，尾部另有截断' : '';
-    const truncEn = seed?.truncated ? ', tail truncated' : '';
     const skippedImagesZh = native && native.stats.imagesSkipped ? `、${native.stats.imagesSkipped} 张未内联` : '';
     const skippedImagesEn = native && native.stats.imagesSkipped ? `, ${native.stats.imagesSkipped} not inlined` : '';
     // 图片子句按**该引擎声明的能力**出现：没有图片能力的格式不报「0 张图片」
@@ -4777,11 +4809,9 @@ export class SessionManager {
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'goal' });
     this.dispatchingBegin(sessionId);
-    let dispatched = false;
     const markDispatched = (): void => {
       // 已交到 adapter：后续「停止」走 adapter.cancel / goal pause 路径，
       // 不再 abort 本次投递。
-      dispatched = true;
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
@@ -5827,7 +5857,6 @@ export class SessionManager {
         : undefined;
     }
     const prevWorkspaceId = s.meta.workspaceId;
-    const prevRoots = currentRoots;
     const prevCwd = s.meta.cwd;
     s.meta.workspaceId = workspaceId;
     s.meta.workspaceRoots = members;
@@ -5894,6 +5923,10 @@ export class SessionManager {
 
   /** 会话工作区变化后的引擎热重启：dispose 旧进程 → 以 engineSessionId 续接。 */
   private async rehomeRuntime(s: LiveSession, adapter: EngineAdapter | undefined): Promise<void> {
+    // 同 startRuntimeInner：换目录热重启也是一次 spawn —— 复位（close）落在
+    // dispose 窗口内时，随后 startRuntime 会把已复位会话重新拉起来（调用方已先清
+    // s.adapter，close 的摘引用判据对它同样是 no-op）。取号 + 重启前复检。
+    const genAtStart = s.runtimeGen ?? 0;
     s.meta.status = 'starting';
     this.persistMetas();
     this.forward(s.meta.id, { type: 'session.status', status: 'starting' });
@@ -5903,12 +5936,23 @@ export class SessionManager {
     // 只读 `s.adapter` 的版本会恒空转（等于没接），随后 dispose 带走整笔。
     this.flushBackgroundUsage(s.meta.id, adapter);
     await adapter?.dispose().catch(() => undefined);
+    if ((s.runtimeGen ?? 0) !== genAtStart) {
+      log.info('session', 'engine rehome raced reset, skipping restart', {
+        sessionId: s.meta.id,
+        engine: s.meta.engine,
+      });
+      return;
+    }
     await this.startRuntime(s);
   }
 
   async close(sessionId: string): Promise<void> {
     const s = this.sessions.get(sessionId);
     if (!s) return;
+    // 会话世代号推进（见 LiveSession.runtimeGen）：在途 spawn 据此在赋值/回写前
+    // 自毁。必须放在最前 —— 晚于任何 await 都会留下「close 已发生、spawn 仍按
+    // 旧号收尾」的缝（本函数的摘引用判据覆盖不到 dispose await 之前的那段窗口）。
+    s.runtimeGen = (s.runtimeGen ?? 0) + 1;
     this.clearPendingSteerEcho(sessionId);
     this.cancelTurnRetry(sessionId, 'closed', false);
     // 关闭/删除/回退重开会话时，投递在途的 prompt 也不能再落到旧 adapter。
