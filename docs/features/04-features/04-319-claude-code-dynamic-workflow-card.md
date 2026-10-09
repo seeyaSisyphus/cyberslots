@@ -253,3 +253,59 @@
 
 真机渲染未跑（Electron 离屏像素实测 + 单测均不算真机验收）。最小复现：手机端打开一张 workflow 卡 → ① 子代理行的 loading 图标应与上方阶段行箭头**左对齐**（不再多出 28px 缩进）；② 子代理行尾**不再有小箭头**，点整行仍能展开任务/结果预览；③ 阶段行右侧的箭头照旧可开合；④ 标题比改动前显示更多字（长标题截断更靠右）。
 
+# 4.319.5 工作流子代理未执行微标语义收口（「缓存命中」→「复用结果」· 桌面悬停解释 Tip · 隔离 Token 用量缓存口径 · 契约 382）
+
+## 1. 背景与诉求
+
+用户对照工作流聚合卡实拍截图提问：「workflow的缓存命中啥意思」「文案怎么调整下呢」。
+
+排查与根因分析确认：
+1. **同词异义引发严重认知断层**：卡内子代理行的 `cached` 字段（来自 Claude Code 引擎 `workflow_agent` 快照事件）原写作「缓存命中」。但在 CyberSlots 中，「缓存命中」早已被用量看板、回合统计行（如 `↑ 8.27M (99.3%)`）等 Token 计费体系深度占用，专门代指 provider 的 Prompt / KV 前缀缓存（**真实发出了请求且已产生计费，仅前缀按折扣计价**）；而工作流子代理行上的 `cached: true` 是 Claude Code 运行时 journal 级断点续跑/重放机制（**该子代理本次根本未重新执行、直接复用先前保存的结果，耗时与 token 双双为 `—`**）。两处使用同一个中文词，导致用户自然将其误读为「这个子代理也跑了、只是 token 便宜」，与事实完全相悖。
+2. **答非所问未解用户困惑**：用户看到该行 token 与耗时均为 `—` 时核心疑问是「为什么没跑 / 数据去哪了」，「缓存命中」未能回答这一结果语义。
+3. **设计收口判据**：属**功能设计遗漏 / 跨模块术语歧义收口**（卡片状态设计时未按「避免与系统级用量计费口径冲突」规划）。
+
+## 2. 落地细节
+
+- **词面改用结果语义（双端同构 · 契约 382）**：微标文案由「缓存命中」/ `cached` 统一收敛为「复用结果」/ en `reused`（用户裁定采纳）。既保持 4 汉字以内的紧凑排版（不挤占子代理标题与元数据宽度），又直接向用户揭示「本次未重新运行，直接复用先前结果」的结局语义。
+- **桌面端悬停解释 Tip**：桌面端 `MessageItem.tsx` 为该微标接入 `<Tip>`（`workflowCachedTip`：`本次未重新执行，直接复用已保存的结果（不消耗 token）` / `Not re-run this time; reusing a saved result (no tokens spent)`），在鼠标悬停时提供进一步说明。
+- **移动端保持极简自解释**：移动端 `TurnParts.tsx` 触屏无 hover 机制，严格遵循移动端组件与视觉规范，不挂桌面专属的 Tip 浮层组件，直接呈现「复用结果」精练短词面。
+- **i18n 四处齐备（契约 206）**：
+  - 桌面 `src/renderer/src/i18n/domains/misc.ts` 替换 `workflowCached` 并新增 `workflowCachedTip`（中英两处）；
+  - 手机端 `mobile/src/i18n/zh.ts` 与 `en.ts` 同步更新 `workflowCached`；`types.ts` 接口定义同步对齐；
+  - 桌面专属 Tip 文案遵循仓库既有惯例（如 `pricingCalendarTip`），不冗余镜像至手机端词典。
+- **研发规范沉淀**：`docs/agents/ui.md` 沉淀第 382 条契约「卡片跳跑重放状态与用量缓存命中语义隔离契约（强制）」。
+
+## 3. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/renderer/src/components/MessageItem.tsx` | 桌面端 `WorkflowCard` 成员微标改调新文案并包裹 `<Tip>` |
+| `mobile/src/components/TurnParts.tsx` | 手机端 `WorkflowCard` 成员微标改调新文案，保持无 hover 极简呈现 |
+| `src/renderer/src/i18n/domains/misc.ts` | 桌面字典 `workflowCached` 改为「复用结果」/ `reused`，新增 `workflowCachedTip` |
+| `mobile/src/i18n/{zh,en,types}.ts` | 手机字典更新 `workflowCached`，接口定义同步 |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 新增桌面端微标词面、非 cached 成员隔离与 Tip 接线断言 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 新增手机端微标词面与非 cached 成员隔离断言 |
+| `docs/agents/ui.md`、`AGENTS.md` | 沉淀第 382 条契约并同步规则索引 |
+
+## 4. 验证
+
+- **单元测试与回归锚点**：
+  - `MessageItem.workflowCard.test.tsx` 专属用例 PASS（断言「复用结果」出现、未命中成员不带微标、悬停 portal 出解释 Tip）；
+  - `TurnParts.workflowCard.test.tsx` 专属用例 PASS（断言手机端呈现「复用结果」、未命中成员不带微标）；
+  - `test/i18nParity.test.ts` 6 项全绿，双端与端内占位符零 drift。
+- **契约 203 可失败性变异自检（四项全部精准转红后还原）**：
+  - 桌面去掉 `<Tip>` 包裹 → Tip 解释断言转红；
+  - 桌面词面篡改回「缓存命中」 → 词面断言转红；
+  - 手机端删掉微标渲染 → 成员微标断言转红；
+  - 手机端词面篡改回「缓存命中」 → 词面断言转红。
+- **工程门禁与类型检查**：`npm run typecheck`（Node + Web + Mobile + 5 道静态 AST 守卫）零错误全通过；`node scripts/agents-md.mjs check` 通过。
+
+## 5. 待用户实测
+
+单测与类型检查均不代表真机验收。最小复现：
+1. 在包含已重放/恢复成员的 Claude 工作流会话中打开 Workflow 卡；
+2. 观察命中缓存重放的子代理成员行：应清晰显示金色「复用结果」微标（不再出现「缓存命中」）；
+3. 桌面端将鼠标悬停在「复用结果」微标上方约 400ms：应弹出提示「本次未重新执行，直接复用已保存的结果（不消耗 token）」；
+4. 手机端对应位置呈现自解释的「复用结果」文本，且不触发多余浮层；
+5. 同卡中实际执行了的普通成员行不得带该微标。
+
