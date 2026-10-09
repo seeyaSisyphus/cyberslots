@@ -183,12 +183,17 @@ export interface UsageExtras {
  * 「各段之和 ≡ 总量」才是结构性事实。多模型条目各自归一是**正确**的 ——
  * 第三方端点（`cached > input`，缓存单列）逐条目归一后再相加，
  * 才等于 `Σ(条目 input + 条目 cached)`；把条目先合成总量再归一会少算。
+ *
+ * 零值段的取舍：**零 token 且无 calls 的段丢弃**；**零 token 但有 calls 的段保留** ——
+ * workflow 成员调用数入账时 token 已由引擎经另一通道（claude `modelUsage` 差分）
+ * 收账，段是「这批 calls 属于哪个模型」的唯一载体，丢了会退归主模型名下。
  */
 export function modelSegments(entries: ReadonlyArray<{ model: string; breakdown: UsageBreakdown | undefined; calls?: number }>): UsageModelSegment[] | undefined {
   const out: UsageModelSegment[] = [];
   for (const e of entries) {
-    if (!e.breakdown || isZeroBreakdown(e.breakdown)) continue;
-    const b = normalizeBreakdown(e.breakdown);
+    const zeroTokens = !e.breakdown || isZeroBreakdown(e.breakdown);
+    if (zeroTokens && !(e.calls != null && e.calls > 0)) continue;
+    const b = zeroTokens ? ZERO_BREAKDOWN : normalizeBreakdown(e.breakdown!);
     const seg: UsageModelSegment = { model: e.model, inputTokens: b.inputTokens, outputTokens: b.outputTokens };
     if (b.cachedInputTokens > 0) seg.cachedInputTokens = b.cachedInputTokens;
     if (e.calls != null && e.calls > 0) seg.calls = e.calls;
@@ -402,6 +407,11 @@ export class TurnUsageAccumulator {
       this.acc = addBreakdown(this.acc, nb);
       // 同一份已归一三元组同时进分账 —— 「各段之和 ≡ 总量」不是靠调用方自觉。
       if (opts?.model) TurnUsageAccumulator.credit(this.models, opts.model, nb, opts.calls ?? 0);
+    } else if (opts?.model && opts?.calls) {
+      // **只计数、不带三元组**的喂（claude workflow 成员调用数估算：成员的 token 已由
+      // 引擎经 `result.modelUsage` 差分收账，再喂 token 必双计 —— 这里只补 calls 且
+      // 保住模型归属；段按「零 token 但有 calls」在 `modelSegments` 保留）。
+      TurnUsageAccumulator.credit(this.models, opts.model, ZERO_BREAKDOWN, opts.calls);
     }
     if (opts?.calls) {
       this.calls += opts.calls;

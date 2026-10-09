@@ -601,6 +601,13 @@ describe('dsh protocol · 子代理子会话明细', () => {
     expect(v?.totalTokens).toBe(623);
   });
 
+  it('★ tokenUsage 四桶原值同出 usage（DshAdapter 携带池分账真源，不再只剩折叠后的 totalTokens）', () => {
+    const v = parseSubagentDetail(childProj({
+      tokenUsage: { uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 7, outputTokens: 23 },
+    }));
+    expect(v?.usage).toEqual({ input: 500, cacheRead: 100, cacheWrite: 7, output: 23 });
+  });
+
   it('tokenUsage 四桶全零 → 不产 totalTokens（无样本 ≠ 消耗 0，绝不填 0 冒充测到）', () => {
     const v = parseSubagentDetail(childProj({
       tokenUsage: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },

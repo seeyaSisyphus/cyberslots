@@ -1483,6 +1483,108 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     await adapter.dispose();
   });
 
+  it('★ 真实形态（入参无 name）：task_started.workflow_name 必须覆盖占位名 —— 卡头显示真名而非 "Workflow"', async () => {
+    // 反例锚点（2026-10-09 用户报障「claude code 和 dsh 的 workflow 有具体的名字/标题吗」）：
+    // 本机 34 次真实 `Workflow` 调用**零次**带顶层 `name`（20 次 script / 14 次 scriptPath /
+    // 10 次 resumeFromRunId），真名只存在于脚本首行 `export const meta = { name }`，引擎经
+    // `system/task_started.workflow_name` 下发（CLI 2.1.292 二进制 schema 自证：`meta.name
+    // from the workflow script (e.g. 'spec'). Only set when task_type is 'local_workflow'`）。
+    // 旧实现：tool_use 先以 `str(input.name) || 'Workflow'` 播种占位，task_started 到达时
+    // `ensureWorkflowView` 只在 `!view.name` 时写入 ⇒ 占位名永久占位，真名被丢。本机消息库
+    // 58 张 claude workflow 卡 **100% 显示 "Workflow"**，dsh 侧（无条件覆盖）则全部正确。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-name',
+          name: 'Workflow',
+          // 真实入参形状：只有 script（无 name）——占位名由此诞生。
+          input: { script: "export const meta = { name: 'demo-borrow-scan', phases: [] }" },
+        }],
+      },
+    }));
+    // 播种帧：此刻引擎还没下发真名，占位可接受（卡已建、用户看得到进度）。
+    expect(upserts(events).find((e) => e.toolCallId === 'wf-name')?.title).toBe('Workflow');
+
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-name',
+      tool_use_id: 'wf-name',
+      task_type: 'local_workflow',
+      workflow_name: 'demo-borrow-scan',
+      description: 'Demo vs CyberSlots deep comparison',
+    }));
+
+    const after = upserts(events).filter((e) => e.toolCallId === 'wf-name').at(-1);
+    expect(after?.title).toBe('demo-borrow-scan');
+    expect(after?.content?.workflow?.name).toBe('demo-borrow-scan');
+    // 后台账本徽标同源：登记标题必须是真名（此前同样出 "Workflow"）。
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'started', alive: 1, title: 'demo-borrow-scan' });
+    await adapter.dispose();
+  });
+
+  it('★ 真名覆盖不得吃掉入参真名：input.name 与 workflow_name 不同时以引擎下发为准，相同则原样', async () => {
+    // 边界：`{name, args}` 具名调用形态（会话被限制为具名 workflow 时）两处都可能给名。
+    // 引擎的 `workflow_name` 来自脚本 meta.name —— 它才是运行实体身份（落盘 wf_*.json 的
+    // `workflowName` 与 journal 同源）；入参 name 只是调度入口。冲突时以引擎下发为准。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-both',
+          name: 'Workflow',
+          input: { name: 'alias-name', args: '问题' },
+        }],
+      },
+    }));
+    expect(upserts(events).find((e) => e.toolCallId === 'wf-both')?.title).toBe('alias-name');
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-both',
+      tool_use_id: 'wf-both',
+      task_type: 'local_workflow',
+      workflow_name: 'canonical-name',
+    }));
+    const after = upserts(events).filter((e) => e.toolCallId === 'wf-both').at(-1);
+    expect(after?.title).toBe('canonical-name');
+    expect(after?.content?.workflow?.name).toBe('canonical-name');
+    await adapter.dispose();
+  });
+
+  it('★ workflow_name 缺席时保留既有名（不得回落兜底串冲掉入参名）', async () => {
+    // 旧 CLI / 快照回放：task_started 可能不带 workflow_name（`task_type==='local_workflow'`
+    // 仍是 workflow 分支判据）。此时不得把已播下的入参真名冲成兜底串。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-noname',
+          name: 'Workflow',
+          input: { name: 'keep-me', args: '问题' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-noname',
+      tool_use_id: 'wf-noname',
+      task_type: 'local_workflow',
+    }));
+    const after = upserts(events).filter((e) => e.toolCallId === 'wf-noname').at(-1);
+    expect(after?.title).toBe('keep-me');
+    expect(after?.content?.workflow?.name).toBe('keep-me');
+    await adapter.dispose();
+  });
+
   it('全生命周期：task_started + workflow_agent 聚合、主回合不被挂起、task_notification 收卡', async () => {
     const { adapter, as, events } = makeAdapter();
     const t = adapter as unknown as TurnInternals;
@@ -1588,6 +1690,101 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     expect(bgStatus(events).at(-1)).toMatchObject({ alive: 0, pending: 1 });
     await adapter.dispose();
   });
+
+  it('★ task_notification 终态喂携带池：成员调用数按 1+toolCalls 估算、按模型分账，token 不双计', async () => {
+    // 反例锚点（2026-10-09 用户报障）：claude workflow 数百成员的 API 调用数从未入账
+    // （面板 870 次全是主线程 num_turns）—— 成员 token 已含在 result.modelUsage 差分里，
+    // 携带池**只补 calls**；若连 token 一起喂，本断言的零 token 段即转红（双计现形）。
+    const { adapter, as } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-calls',
+          name: 'Workflow',
+          input: { name: 'deep-research', description: '调研', args: '问题' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-calls',
+      tool_use_id: 'wf-calls',
+      task_type: 'local_workflow',
+      workflow_name: 'deep-research',
+    }));
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 0, label: 'scope', phaseIndex: 0, phaseTitle: 'Scope', agentId: 'a-1',
+      state: 'done', model: 'MiniMax-M3', tokens: 100, toolCalls: 2,
+    }));
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 1, label: 'search', phaseIndex: 0, phaseTitle: 'Scope', agentId: 'a-2',
+      state: 'done', model: 'kimi/k3', tokens: 50,
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'wf-task-calls',
+      tool_use_id: 'wf-calls',
+      status: 'completed',
+    }));
+    const u = adapter.takeBackgroundUsage();
+    // a-1：1+2=3 次；a-2：tokens>0 但无工具信号 → 硬下限 1 次。合计 4，标估算。
+    expect(u).toMatchObject({ apiCalls: 4, apiCallsEstimated: true, inputTokens: 0, outputTokens: 0 });
+    expect(u?.totalTokens).toBeUndefined(); // 零 token 不建键（usageFromBreakdown 纪律）
+    const seg = Object.fromEntries((u?.byModel ?? []).map((s) => [s.model, s.calls ?? 0]));
+    expect(seg).toEqual({ 'MiniMax-M3': 3, 'kimi/k3': 1 });
+    // finish+reset：再取为空（各轮冲账是互不重叠的增量）。
+    expect(adapter.takeBackgroundUsage()).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('★ 旧形态 CLI（无逐成员快照）回退：整场 tool_uses 按原值入账、放弃逐成员 +1', async () => {
+    const { adapter, as } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-legacy',
+          name: 'Workflow',
+          input: { name: 'deep-research', description: '调研', args: '问题' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-legacy',
+      tool_use_id: 'wf-legacy',
+      task_type: 'local_workflow',
+      workflow_name: 'deep-research',
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_progress',
+      task_id: 'wf-task-legacy',
+      usage: { total_tokens: 999, tool_uses: 7, duration_ms: 1000 },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'wf-task-legacy',
+      tool_use_id: 'wf-legacy',
+      status: 'completed',
+    }));
+    const u = adapter.takeBackgroundUsage();
+    expect(u).toMatchObject({ apiCalls: 7, apiCallsEstimated: true });
+    expect(u?.byModel).toBeUndefined(); // 成员模型归属不可得，不臆造段
+    await adapter.dispose();
+  });
+
 
   it('已起跑的 workflow 派发回执失败：账本发 reset 回滚、不播假喜报', async () => {
     const { adapter, as, events } = makeAdapter();

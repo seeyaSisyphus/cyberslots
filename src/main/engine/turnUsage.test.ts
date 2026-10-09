@@ -235,6 +235,34 @@ describe('TurnUsageAccumulator', () => {
     expect(u.approx).toBeUndefined();
   });
 
+  it('★ add 仅计数带模型：零 token 段带 calls 进 byModel（claude workflow 成员调用数估算口径）', () => {
+    // 反例锚点：workflow 成员 token 已由引擎进程级累计帧收账，携带池只补 calls ——
+    // 若 modelSegments 滤掉零 token 段，模型归属与 calls 会整笔消失（退化成无分账）。
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(undefined, { calls: 3, callsEstimated: true, model: 'kimi/k3' });
+    acc.add(undefined, { calls: 5, callsEstimated: true, model: 'kimi/k3' });
+    expect(acc.isEmpty()).toBe(false);
+    const u = acc.finish()!;
+    expect(u.inputTokens).toBe(0); // input/output 恒为数字（usageFromBreakdown 纪律）
+    expect(u.totalTokens).toBeUndefined(); // 零 token 不建键
+    expect(u.apiCalls).toBe(8);
+    expect(u.apiCallsEstimated).toBe(true);
+    expect(u.byModel).toHaveLength(1);
+    expect(u.byModel![0]).toMatchObject({ model: 'kimi/k3', calls: 8, inputTokens: 0, outputTokens: 0 });
+  });
+
+  it('★ 零 token 有 calls 的段与有 token 的段并存（混合携带池不丢任何一段）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10), { calls: 1, model: 'wb/g:deepseek-flash' });
+    acc.add(undefined, { calls: 4, callsEstimated: true, model: 'kimi/k3' });
+    const u = acc.finish()!;
+    expect(u.apiCalls).toBe(5);
+    const seg = Object.fromEntries((u.byModel ?? []).map((s) => [s.model, s.calls ?? 0]));
+    expect(seg).toEqual({ 'wb/g:deepseek-flash': 1, 'kimi/k3': 4 });
+  });
+
   it('reset 彻底归零（含挂起池与估算标记）', () => {
     const acc = new TurnUsageAccumulator();
     acc.add(breakdownOf(9, 0, 9), { calls: 1, callsEstimated: true });

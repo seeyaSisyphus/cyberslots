@@ -1471,6 +1471,29 @@ describe('SessionManager 未入账后台用量冲账', () => {
     expect(checkpointRows(sm, 's1')).toHaveLength(0);
   });
 
+  it('★ calls-only 行照样落账（claude workflow 成员调用数估算：零 token ≠ 无数据）', async () => {
+    // 反例锚点：workflow 成员 token 已由引擎进程级累计帧收账，携带池只补 calls ——
+    // 若守卫把「零 token」当「无数据」拦截，数百成员的调用次数在面板里整笔消失。
+    const callsOnly: UsageInfo = {
+      inputTokens: 0,
+      outputTokens: 0,
+      apiCalls: 4,
+      apiCallsEstimated: true,
+      byModel: [{ model: 'kimi/k3', inputTokens: 0, outputTokens: 0, calls: 4 }],
+    };
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude', carryAdapter(callsOnly).adapter);
+    flush(sm, 's1');
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.calls).toBe(4);
+    expect(rows[0]!.model).toBe('kimi/k3');
+    expect(rows[0]!.input).toBe(0);
+    // 消费点：会话费用条的 calls 合计同步入账。
+    expect(sm.sessionUsageCost('s1')!.ledger.calls).toBe(4);
+  });
+
   it('★ 适配器没有该通道（其它引擎）→ 空转，不影响既有路径', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'dsh', { snapshotInFlightUsage: () => null, dispose: async () => {} } as unknown as EngineAdapter);

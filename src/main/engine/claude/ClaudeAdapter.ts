@@ -424,6 +424,11 @@ export class ClaudeAdapter implements EngineAdapter {
   private readonly closedSubagentToolUses = new Map<string, ToolCallContent['subagent']>();
   /** 动态工作流（Workflow 工具）卡：tool_use_id → 聚合视图。 */
   private readonly workflowViews = new Map<string, WorkflowRunView>();
+  /** 携带池：workflow 成员调用数估算（终态喂入，见 feedWorkflowCalls）—— 不属于
+   *  任何在途回合，由 `takeBackgroundUsage()` 交 SessionManager 冲进兜底台账
+   *  （与 opencode 后台子代理同一条通道）。**只喂 calls 不喂 token**：成员 token
+   *  已含在 CLI 进程级 `result.modelUsage` 累计里，随后续 result 差分收账。 */
+  private readonly backgroundUsage = new TurnUsageAccumulator();
   /** 后台工作流任务：task_id → tool_use_id。 */
   private readonly workflowTaskIdToToolUse = new Map<string, string>();
   /** tool_use_id → task_id（收尾/清理用）。 */
@@ -865,6 +870,15 @@ export class ClaudeAdapter implements EngineAdapter {
     this.disposed = true;
     if (this.turnWatchdog) clearTimeout(this.turnWatchdog);
     if (this.watchdogKillTimer) clearTimeout(this.watchdogKillTimer);
+      // 携带池残留审计：workflow 成员调用数估算是 calls-only（零 token、有 apiCalls），
+      // isEmpty() 含 calls 判定故可直用 —— 残留意味着终态后未被 SessionManager 取走。
+      if (!this.backgroundUsage.isEmpty()) {
+        const leftover = this.backgroundUsage.finish();
+        this.backgroundUsage.reset();
+        const calls = leftover?.apiCalls ?? 0;
+        compatAudit.record('claude', 'usage-dropped', `workflow calls dropped at dispose: apiCalls=${calls}`);
+        log.warn('claude', 'workflow background usage dropped at dispose (not flushed to ledger)', { apiCalls: calls });
+      }
       if (this.agentInitAckTimer) clearTimeout(this.agentInitAckTimer);
       this.agentInitAckTimer = undefined;
       this.agentInitRequests.clear();
@@ -2734,10 +2748,15 @@ export class ClaudeAdapter implements EngineAdapter {
     this.workflowToolUseToTaskId.set(toolUseId, taskId);
     // workflow_agent 快照不携带 task_id（2.1.220 实测），用最近活动工作流归属。
     this.activeWorkflowToolUseId = toolUseId;
+    // 真名在脚本首行 `meta.name`，引擎经 `workflow_name` 下发（见 ensureWorkflowView 注释）：
+    // 它在场即**权威**、覆盖 tool_use 阶段播下的占位名；缺席（旧 CLI / 快照回放）退化为
+    // 普通补位，不得把入参真名冲成兜底串。
+    const workflowName = str(ev.workflow_name);
     const view = this.ensureWorkflowView(
       toolUseId,
-      str(ev.workflow_name) || 'workflow',
+      workflowName || 'workflow',
       str(ev.description),
+      { authoritative: workflowName !== undefined },
     );
     view.taskId = taskId;
     view.status = 'in_progress';
@@ -2870,16 +2889,32 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emitWorkflow(toolUseId);
     // 结算后台账本（keyed：未存活即整体空转，不影响其他在途后台任务）。
     this.bg.settle({ key: toolUseId, title: view.name, onUnderflow: 'ignore' });
+    this.feedWorkflowCalls(view);
     this.cleanupWorkflow(toolUseId);
   }
 
-  private ensureWorkflowView(toolUseId: string, name: string, description?: string): WorkflowRunView {
+  /** 取/建 workflow 视图并写入名字与描述。
+   *
+   *  `opts.authoritative` = 名字来自**引擎下发的权威源**（`task_started.workflow_name`，
+   *  即脚本首行 `meta.name`，CLI 2.1.292 schema 自证 `meta.name from the workflow script`），
+   *  命中时**覆盖**既有名。为什么必须能覆盖：真实 `Workflow` 调用入参**不带** `name`
+   *  （本机 34 次真实调用零命中，真名只在脚本 `meta` 里），tool_use 阶段只能播占位名；
+   *  旧实现无条件「只在空时写入」⇒ 占位名永久占位、真名被丢 —— 本机消息库 58 张 claude
+   *  workflow 卡 100% 显示 "Workflow" 的真因（dsh 侧 `run-start` 无条件覆盖故一直正确）。
+   *  非权威源（tool_use 的 `input.name` / 缺省占位）仍只在无名时补位，绝不反向冲掉真名。 */
+  private ensureWorkflowView(
+    toolUseId: string,
+    name: string,
+    description?: string,
+    opts?: { authoritative?: boolean },
+  ): WorkflowRunView {
     let view = this.workflowViews.get(toolUseId);
     if (!view) {
       view = workflowViewStart(name, description);
       this.workflowViews.set(toolUseId, view);
+    } else if (name && (opts?.authoritative || !view.name)) {
+      view.name = name;
     }
-    if (name && !view.name) view.name = name;
     if (description && !view.description) view.description = description;
     return view;
   }
@@ -4391,6 +4426,40 @@ export class ClaudeAdapter implements EngineAdapter {
    *  会把上一回合用量记到本回合。纯只读。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
     return this.turnUsage.snapshot();
+  }
+
+  /** 携带池取走并清空（workflow 成员调用数估算），交 SessionManager 冲进兜底台账 ——
+   *  取出即清，各轮冲账是互不重叠的增量，不会双计。 */
+  takeBackgroundUsage(): UsageInfo | undefined {
+    const u = this.backgroundUsage.finish();
+    this.backgroundUsage.reset();
+    return u;
+  }
+
+  /** workflow 终态入账（契约 213）：成员调用数按引擎快照的逐成员 `toolCalls` 估算
+   *  （`1 + toolCalls`，与「无逐调用信号引擎」同口径、标 estimated）。**只喂 calls
+   *  不喂 token**：成员 token 已含在 CLI 进程级 `result.modelUsage` 累计里，会随后续
+   *  result 差分收账（2026-10-09 真实会话对账实证：完成态 run 的 k3-256k 成员
+   *  1.41M+0.35M ≈ 面板 1.78M 逐位吻合）——再喂必双计（契约 213：无法分辨引擎已折
+   *  子集时只向少计方向容错）。calls 协议无真值（成员 assistant 帧不上父流、
+   *  `workflow_agent` 快照无调用数），不估算则数百成员的调用在统计里整笔消失
+   *  （2026-10-09 用户报障：39 成员 / 4438 toolCalls 的 run，API 调用数仅 870）。 */
+  private feedWorkflowCalls(view: WorkflowRunView): void {
+    let perAgent = 0;
+    for (const phase of view.phases) {
+      for (const a of phase.agents) {
+        const toolCalls = a.toolCalls ?? 0;
+        if (toolCalls <= 0 && !(a.tokens ?? 0)) continue; // 无消耗证据的成员不臆造
+        const calls = 1 + toolCalls;
+        this.backgroundUsage.add(undefined, { calls, callsEstimated: true, model: a.model || undefined });
+        perAgent += calls;
+      }
+    }
+    if (perAgent > 0) return;
+    // 旧形态 CLI（无逐成员快照，如 2.1.220 的顶层帧期）：整场 `tool_uses` 是引擎真值，
+    // 成员数与模型归属不可得 —— 按原值计入（放弃逐成员 +1，只向少计方向容错）。
+    const toolUses = view.usage?.toolUses ?? 0;
+    if (toolUses > 0) this.backgroundUsage.add(undefined, { calls: toolUses, callsEstimated: true });
   }
 
   /** 统一的回合收尾：看门狗清理 + turn.ended + 兑现等待方。

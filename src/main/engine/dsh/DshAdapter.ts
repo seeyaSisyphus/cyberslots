@@ -48,6 +48,7 @@ import type {
   PermissionMode,
   PermissionOptionView,
   SubagentTranscriptEntry,
+  UsageInfo,
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
@@ -264,6 +265,10 @@ export class DshAdapter implements EngineAdapter {
    *  —— dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数（见
    *  applyUsage）。 */
   private readonly turnUsage = new TurnUsageAccumulator();
+  /** 携带池：workflow 成员自耗用量（引擎不上父流，`enrichWorkflowUsage` 补读后
+   *  喂这里）—— 不属于任何在途回合，由 `takeBackgroundUsage()` 交 SessionManager
+   *  冲进兜底台账（与 opencode 后台子代理同一条通道）。 */
+  private readonly backgroundUsage = new TurnUsageAccumulator();
   /** 最后一次 API 调用的总量（≈ 当前上下文占用；output 已含 reasoning）。 */
   private lastCallTotal = 0;
   /** request/context 事件的上下文上限（0 = 未知）。 */
@@ -463,6 +468,23 @@ export class DshAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // 携带池残留（workflow 成员用量未被任何冲账口取走）—— 如实记审计，绝不静默消失：
+    // SessionManager 的 close/rehome/退出路径都会在 dispose 前 `takeBackgroundUsage()`，
+    // 走到这里还有残量说明那条路没接上，用户在「引擎兼容性诊断」里能看到它。
+    const leftoverBg = this.backgroundUsage.peek();
+    if (leftoverBg && (leftoverBg.inputTokens || leftoverBg.outputTokens || leftoverBg.cachedInputTokens)) {
+      compatAudit.record(
+        'dsh',
+        'usage-dropped',
+        `workflow usage dropped at dispose: in=${leftoverBg.inputTokens} out=${leftoverBg.outputTokens} cached=${leftoverBg.cachedInputTokens}`,
+      );
+      log.warn('dsh', 'workflow background usage dropped at dispose (not flushed to ledger)', {
+        sessionId: this.sessionID,
+        input: leftoverBg.inputTokens,
+        output: leftoverBg.outputTokens,
+        cached: leftoverBg.cachedInputTokens,
+      });
+    }
     // 子代理实时流全关（退订 + 停表；disposed 已置位，尾条冲刷会被 emit 闸拦下 ——
     // 这正是想要的：进程要走了，卡面不再需要补帧）。
     for (const childId of [...this.childStreams.keys()]) this.stopChildStream(childId);
@@ -1400,14 +1422,21 @@ export class DshAdapter implements EngineAdapter {
               sessionProjectionsArgs(childId),
               DSH_CONTROL_TIMEOUT_MS,
             ).catch(() => undefined);
-            if (!call?.ok) return { childId, tokens: 0 };
-            return { childId, tokens: parseSubagentDetail(call.value)?.totalTokens ?? 0 };
+            if (!call?.ok) return { childId, detail: null };
+            return { childId, detail: parseSubagentDetail(call.value) };
           }),
         );
         for (const r of results) {
-          if (r.tokens <= 0) continue;
-          total += r.tokens;
-          perMember.set(r.childId, r.tokens);
+          const tokens = r.detail?.totalTokens ?? 0;
+          if (tokens <= 0) continue;
+          total += tokens;
+          perMember.set(r.childId, tokens);
+          // 入账（契约 213）：成员自耗引擎不上父流，本次补读是**唯一账源** —— 喂携带池
+          // （`takeBackgroundUsage` → 兜底台账），按成员实际路由模型分账。calls 无逐调用
+          // 信号：`tokens > 0` 蕴含 ≥1 次真实调用（硬下限，只向少计方向容错），标估算。
+          if (r.detail?.usage) {
+            this.backgroundUsage.addRaw(r.detail.usage, { calls: 1, callsEstimated: true, model: r.detail.model });
+          }
         }
       }
       if (this.disposed || total <= 0) return;
@@ -2145,6 +2174,14 @@ export class DshAdapter implements EngineAdapter {
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
     this.syncUsageContext();
     return this.turnUsage.snapshot();
+  }
+
+  /** 携带池取走并清空（workflow 成员用量），交 SessionManager 冲进兜底台账 ——
+   *  取出即清，各轮冲账是互不重叠的增量，不会双计。 */
+  takeBackgroundUsage(): UsageInfo | undefined {
+    const u = this.backgroundUsage.finish();
+    this.backgroundUsage.reset();
+    return u;
   }
 
   /** 上下文水位同步进回合账。`lastCallTotal` / `contextMax` 在事件流里独立更新，

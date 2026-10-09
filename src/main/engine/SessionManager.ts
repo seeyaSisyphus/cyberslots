@@ -8829,7 +8829,9 @@ export class SessionManager {
     const input = u.inputTokens ?? 0;
     const output = u.outputTokens ?? 0;
     const cached = u.cachedInputTokens ?? 0;
-    if (!input && !output && !cached) return;
+    // calls-only 行（claude workflow 成员调用数估算：token 已由引擎进程级累计帧收账，
+    // 携带池只补 calls）同样要落账 —— 零 token 不是「无数据」。
+    if (!input && !output && !cached && !(u.apiCalls ?? 0)) return;
     // 严格单调：同毫秒两次冲账在 `legacy:` 内容键上会互相覆盖。
     const ts = Math.max(Date.now(), (this.bgFlushTs.get(sessionId) ?? 0) + 1);
     this.bgFlushTs.set(sessionId, ts);

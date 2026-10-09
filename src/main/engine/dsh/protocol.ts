@@ -1229,6 +1229,9 @@ export interface DshSubagentDetail {
   turns?: Array<{ turn: number; response: string }>;
   /** 子会话自耗 tokens（`tokenUsage` 四桶求和；引擎自己的折叠，非本端估算）。 */
   totalTokens?: number;
+  /** `totalTokens` 的四桶原值（同一 `tokenUsage` 投影、同一次解析）—— workflow
+   *  run 终态入账（携带池 → 兜底台账）需要 input/cache 分账，只有合计不够。 */
+  usage?: { input: number; cacheRead: number; cacheWrite: number; output: number };
 }
 
 /**
@@ -1278,11 +1281,17 @@ export function parseSubagentDetail(value: unknown): DshSubagentDetail | null {
   // 绝不填 0 冒充「测到了」。
   const usage = isObj(values.tokenUsage) ? values.tokenUsage : undefined;
   if (usage) {
-    const total = ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'].reduce(
-      (sum, k) => sum + (numOr(usage[k]) ?? 0),
-      0,
-    );
-    if (total > 0) out.totalTokens = total;
+    const buckets = {
+      input: numOr(usage.uncachedInputTokens) ?? 0,
+      cacheRead: numOr(usage.cacheReadTokens) ?? 0,
+      cacheWrite: numOr(usage.cacheWriteTokens) ?? 0,
+      output: numOr(usage.outputTokens) ?? 0,
+    };
+    const total = buckets.input + buckets.cacheRead + buckets.cacheWrite + buckets.output;
+    if (total > 0) {
+      out.totalTokens = total;
+      out.usage = buckets;
+    }
   }
   return out.model !== undefined || out.turns !== undefined || out.totalTokens !== undefined ? out : null;
 }

@@ -14,7 +14,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, PermissionMode, WorkflowRunView } from '@shared/types';
+import type { EngineEvent, PermissionMode, UsageInfo, WorkflowRunView } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
@@ -422,6 +422,46 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     );
     expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(MEMBERS);
   });
+
+  it('★ 成员用量喂携带池：takeBackgroundUsage 取走 byModel 分账 + calls 硬下限，再取为空', async () => {
+    // 反例锚点：workflow 成员 token 不上父流，补读是**唯一账源** —— 若不喂携带池，
+    // 整笔消耗在用量面板里消失（2026-10-09 用户报障的 dsh 侧形态）。
+    const proj = (provider: string, model: string, buckets: Record<string, number>) => ({
+      asOfSeq: 9,
+      values: { modelSelection: { lastUsed: { provider, model } }, tokenUsage: buckets },
+    });
+    projectionsBySession.set('cm1', proj('deepseek-official', 'deepseek-flash', {
+      uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23,
+    }));
+    projectionsBySession.set('cm2', proj('deepseek-official', 'deepseek-reasoner', {
+      uncachedInputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 50, outputTokens: 77,
+    }));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-pool', 'pool'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RP', name: 'pool' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'RP', seq: 1, label: 'one', childId: 'cm1' }));
+    h.feed(wire('tool-workflow/agent-start', 5, { runId: 'RP', seq: 2, label: 'two', childId: 'cm2' }));
+    h.feed(wire('tool-workflow/agent-end', 6, { runId: 'RP', seq: 1, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/agent-end', 7, { runId: 'RP', seq: 2, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/run-end', 8, { runId: 'RP', stopReason: 'completed' }));
+    await vi.waitFor(() => {
+      expect(lastWorkflow(h.events, 'call-pool').workflow?.usage?.totalTokens).toBe(1750);
+    });
+    const adapter = adapters[adapters.length - 1]!;
+    const u = adapter.takeBackgroundUsage?.() as UsageInfo | undefined;
+    // 三桶互斥：billed 总上行 = uncached + cacheRead + cacheWrite；cached 只等于 cacheRead。
+    expect(u).toMatchObject({
+      inputTokens: 1650, outputTokens: 100, cachedInputTokens: 100,
+      apiCalls: 2, apiCallsEstimated: true, // tokens>0 蕴含 ≥1 次调用/成员（硬下限，标估算）
+    });
+    const seg = Object.fromEntries((u?.byModel ?? []).map((s) => [s.model, s]));
+    expect(seg['deepseek-official/deepseek-flash']).toMatchObject({ inputTokens: 600, outputTokens: 23, cachedInputTokens: 100, calls: 1 });
+    expect(seg['deepseek-official/deepseek-reasoner']).toMatchObject({ inputTokens: 1050, outputTokens: 77, calls: 1 });
+    // finish+reset：再取必须为空（各轮冲账是互不重叠的增量，绝不双计）。
+    expect(adapter.takeBackgroundUsage?.()).toBeUndefined();
+  });
+
 
   it('★ 后台模式 error 终态：不得在终态台账里留下无人消费的滞留条目', async () => {
     // 事故形态（审核逮出）：run-end(error) 曾**无条件**把终态视图写进
