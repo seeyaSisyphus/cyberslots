@@ -112,7 +112,7 @@ const LOCATE = `(() => {
   const taskTitleSpan = [...taskBtn.querySelectorAll('span')].find((s) => (s.textContent || '').includes('子代理任务标题标记'));
   const taskTitleRow = taskTitleSpan ? taskTitleSpan.parentElement : null;
   const taskMetaRow = taskTitleRow ? taskTitleRow.nextElementSibling : null;
-  const taskZoom = taskHead && taskHead.querySelector(':scope > [role="button"]');
+  const taskZoom = taskHead && taskHead.querySelector(':scope > button[aria-label]');
 
   // —— TaskCard **无徽标行**形态（fixture #task2-root）：无 agentType / 无 model / 非后台 ⇒ 卡头
   //    没有第二行。契约 381 的「同轴」必须在这种形态下也成立（对抗审核 2026-10-09 逮出：
@@ -123,7 +123,7 @@ const LOCATE = `(() => {
   const task2TitleSpan = [...task2Btn.querySelectorAll('span')].find((s) => (s.textContent || '').includes('无徽标子代理标题标记'));
   const task2TitleRow = task2TitleSpan ? task2TitleSpan.parentElement : null;
   const task2MetaRow = task2TitleRow ? task2TitleRow.nextElementSibling : null;
-  const task2Zoom = task2Head && task2Head.querySelector(':scope > [role="button"]');
+  const task2Zoom = task2Head && task2Head.querySelector(':scope > button[aria-label]');
 
   // —— fixture 自校验（对抗审核 A-F4）：定位器全是「位置/文本锚点」，卡片结构一变就可能静默
   //    指到别的盒（几何判据随即量错对象却照样绿）。故在此硬校验「量到的就是它」，不满足直接红。
@@ -450,9 +450,9 @@ app.whenReady().then(async () => {
     `title.right − zoom.left = ${after.titleVsZoomLeft}px`,
   );
   check(
-    '② Workflow：⤢ 热区 ≥ 28px 触控下限（契约 296/346）',
-    after.zoomHot.width >= 28 && after.zoomHot.height >= 28,
-    `hot=${after.zoomHot.width}×${after.zoomHot.height}`,
+    '② Workflow：⤢ 命中盒在「不越次行顶缘」约束内取满（宽 ≥28 触控下限 / 高 ≥30）',
+    after.zoomHot.width >= 28 && after.zoomHot.height >= 30,
+    `hot=${after.zoomHot.width}×${after.zoomHot.height}（次行顶缘 30px 是硬上界）`,
   );
 
   // —— ② 契约 381：TaskCard 卡头 ——
@@ -491,9 +491,9 @@ app.whenReady().then(async () => {
     `title.right − zoom.left = ${after.task.titleVsZoomLeft}px`,
   );
   check(
-    '② TaskCard：⤢ 热区 ≥ 28px 触控下限（契约 296/346）',
-    after.task.zoomHot.width >= 28 && after.task.zoomHot.height >= 28,
-    `hot=${after.task.zoomHot.width}×${after.task.zoomHot.height}`,
+    '② TaskCard：⤢ 命中盒在「不越徽标行顶缘」约束内取满（宽 ≥28 触控下限 / 高 ≥32）',
+    after.task.zoomHot.width >= 28 && after.task.zoomHot.height >= 32,
+    `hot=${after.task.zoomHot.width}×${after.task.zoomHot.height}（徽标行顶缘 32px 是硬上界）`,
   );
 
   // —— ② 契约 381：TaskCard **无徽标行**形态（对抗审核 C-F2 逮出的 2px 偏差在此钉住）——
@@ -505,8 +505,8 @@ app.whenReady().then(async () => {
     `titleRow=${JSON.stringify(after.task2.titleRow)} delta=${after.task2.zoomVsTitleCenter}`,
   );
   check(
-    '② TaskCard(无徽标行)：⤢ 热区 ≥ 28px 触控下限',
-    after.task2.zoomHot.width >= 28 && after.task2.zoomHot.height >= 28,
+    '② TaskCard(无徽标行)：⤢ 命中盒 ≥ 28×32（同卡头两行形态，下缘仍不越行底）',
+    after.task2.zoomHot.width >= 28 && after.task2.zoomHot.height >= 32,
     `hot=${after.task2.zoomHot.width}×${after.task2.zoomHot.height}`,
   );
   check(

@@ -942,12 +942,15 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                               「动作去重」同款，契约 236）：整行点击即展开/收起，箭头既冗余又吃掉
                               标题空间；开合态由展开卡片的出现本身表达，`aria-expanded` 照旧对外暴露。
                               左内边距由 px-2 收敛为 0：图标槽与阶段行箭头同列起排（见上方容器注释）。
-                              `h-5`（20px）把首行钉成定高带：⤢ 的 28px 热区（触控下限，契约
-                              296/346）居中于此带时，上缘落在行内边距、下缘正好与次行顶缘齐平 ——
-                              既不越入次行，也不必把行撑高。`pr-5`（20px）+ 按钮 `pr-2`（8px）=
-                              28px，正好等于 ⤢ 热区宽：标题内容右缘与热区左缘严格齐平（残差 0px），
-                              标题绝不钻到图标底下；次行不加任何右让位，故贯穿到按钮内容右缘。 */}
-                          <div className="flex h-5 items-center gap-2 min-w-0 pr-5">
+                              `min-h-5`（20px 最小高）把首行钉成定高带：⤢ 的命中盒 `top-0
+                              h-[30px]`（0..30px）+ `pt-0.5` ⇒ 内容盒 2..30，图标中心 16px 与
+                              标题行同心，下缘 30px 正好与次行顶缘（6 + 20 + mt-1 4 = 30）齐平 ——
+                              既不越入次行，也不必把行撑高。**刻意用 `min-h-5` 而非 `h-5`**：
+                              字号/文本缩放把行盒顶高时行跟着长高（不向 mt-1 的 4px 间隙外溢）。
+                              `pr-5`（20px）+ 按钮 `pr-2`（8px）= 28px，正好等于 ⤢ 命中盒宽：
+                              标题内容右缘与热区左缘严格齐平（残差 0px），标题绝不钻到图标底下；
+                              次行不加任何右让位，故贯穿到按钮内容右缘。 */}
+                          <div className="flex min-h-5 items-center gap-2 min-w-0 pr-5">
                             <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center text-ink-faint">
                               {agent.state === 'running' ? (
                                 <BrandSpinner size={11} />
@@ -1000,10 +1003,11 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
                         {/* 过程流抽屉直达入口：幽灵放大图标（与 TaskCard 卡头同构，契约 236）。
                             **绝对定位于首行右端**（不再是纵向贯穿的弹性子项）—— 与首行标题水平
-                            对齐：首行 `h-5` 20px、起点 py-1.5 6px ⇒ 行心 16px；热区 `h-7` 28px
-                            （触控下限，契约 296/346）居中于此带 ⇒ `top-0.5` 2px，图标中心
-                            2 + 14 = 16px（残差 0.0px），热区下缘 30px 正好落在次行顶缘
-                            （6 + 20 + mt-1 4 = 30）—— **不占第二行任何空间**。
+                            对齐：首行 `min-h-5` 20px、起点 py-1.5 6px ⇒ 行心 16px。
+                            **命中盒在「下缘不得越过次行顶缘（30px）」这条硬约束内取满**：
+                            `top-0 h-[30px]`（0..30px）+ `pt-0.5` ⇒ 内容盒 2..30（28px），图标
+                            中心 2 + 14 = 16px（残差 0.0px），命中盒拿到 **28×30** 而非只 28×28
+                            —— 触控面积是「上提」的固有代价，能在约束内补回的必须补满。
                             与行按钮平级非嵌套；点击打开全屏贴底大抽屉。 */}
                         <button
                           type="button"
@@ -1013,7 +1017,7 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                             haptics.impact('light');
                             setExecAgent({ id: agent.id, label: agent.label });
                           }}
-                          className="absolute right-0 top-0.5 flex h-7 w-7 items-center justify-center text-ink-faint active:text-accent active:scale-95"
+                          className="absolute right-0 top-0 flex h-[30px] w-7 items-center justify-center pt-0.5 text-ink-faint active:text-accent active:scale-95"
                         >
                           <Ic name="maximize" size={11} />
                         </button>
@@ -1497,13 +1501,15 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             与 ⤢ 严格同轴；**有徽标行时本块本就最高（42.25px > 24px）**，居中与顶对齐等价 ⇒
             常见形态零变化（对抗审核 2026-10-09 逮出，探针已补无徽标行 fixture 钉住）。 */}
         <div className="min-w-0 flex-1 self-start">
-          {/* `h-5`（20px）把标题行钉成定高带（与 Workflow 子代理行同款）：⤢ 的 28px 热区
-              （`h-7`，触控下限，契约 296/346）居中于此带时上下各探出 4px —— 上缘落在卡头
-              内边距里，**不把卡头撑高**；下缘正好落在徽标行顶缘（8 + 20 + mt-1 4 = 32），
-              故不占徽标行任何空间。`pr-4`（16px）+ 按钮 `px-3`（12px）= 28px，正好等于
-              ⤢ 热区宽：标题内容右缘与热区左缘严格齐平（残差 0px），标题绝不钻到图标底下。
-              徽标行**不加**右让位，故贯穿到按钮内容右缘 —— 这正是 ⤢ 上提换来的空间。 */}
-          <div className={`flex h-5 items-center gap-1.5 ${hasZoom ? 'pr-4' : ''}`}>
+          {/* `min-h-5`（20px 最小高）把标题行钉成定高带（与 Workflow 子代理行同款）：⤢ 的命中盒
+              `top-0 h-8`（0..32px）+ `pt-1` ⇒ 内容盒 4..32，图标中心 18px 与标题行同心；
+              下缘 32px 正好落在徽标行顶缘（8 + 20 + mt-1 4 = 32），故不占徽标行任何空间。
+              **刻意用 `min-h-5` 而非 `h-5`**：字号或文本缩放把行盒顶高时行跟着长高（不再向
+              `mt-1` 的 4px 间隙外溢），⤢ 中心只随增量上移半个 ⇒ 残差仍 ≤1px。`pr-4`（16px）+
+              按钮 `px-3`（12px）= 28px，正好等于 ⤢ 命中盒宽：标题内容右缘与热区左缘严格齐平
+              （残差 0px），标题绝不钻到图标底下。徽标行**不加**右让位，故贯穿到按钮内容右缘
+              —— 这正是 ⤢ 上提换来的空间。 */}
+          <div className={`flex min-h-5 items-center gap-1.5 ${hasZoom ? 'pr-4' : ''}`}>
             <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
               {msg.title || t('subagentTask')}
             </span>
@@ -1560,32 +1566,29 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       </button>
       {/* 子代理过程流放大入口：右端唯一动作按钮，与展开解耦，点击打开全屏贴底大抽屉。
           **绝对定位于标题行**（不再纵向贯穿两行）：此前它是 `alignSelf: stretch` 的弹性子项，
-          徽标行被它恒定吃掉约 36px（用户 2026-10-08 截图裁决「放大按钮提到标题那行水平对齐，
+          徽标行被它恒定吃掉约 33px（用户 2026-10-08 截图裁决「放大按钮提到标题那行水平对齐，
           不占用第二行空间。这样第二行的时间等可以往右放，给左侧的执行过程预览和模型名留出
-          空间」）。与标题行水平对齐：卡头 py-2 8px + 标题行 `h-5` 20px ⇒ 行心 18px；热区
-          `h-7` 28px（触控下限，契约 296/346）居中于此带 ⇒ `top-1` 4px，图标中心 4 + 14
-          = 18px（残差 0.0px）；热区下缘 32px 正好落在徽标行顶缘（8 + 20 + mt-1 4 = 32），
-          故**不占徽标行任何空间**，也不把卡头撑高。 */}
+          空间」）。与标题行水平对齐：卡头 py-2 8px + 标题行 `min-h-5` 20px ⇒ 行心 18px。
+          **热区在「下缘不得越过徽标行顶缘（32px）」这条硬约束内取满**：命中盒 `top-0 h-8`
+          （0..32px）再用 `pt-1` 把内容盒压回 4..32（28px）⇒ 图标中心 4 + 14 = 18px（与标题行
+          残差 0.0px），命中盒却拿到 **28×32** 而不是只 28×28 —— 触控面积是「上提」的固有代价，
+          能在约束内补回的必须补满。
+          **必须是原生 `<button>`**（不是 `span[role=button]`）：原生按钮自带 Enter/Space 激活
+          与 Space 的 `preventDefault`，根除「按空格既开抽屉又滚动消息列表」；手机端它与卡头
+          按钮是**平级兄弟**，本就不必像桌面那样为躲嵌套而降级成 span（桌面形态见契约 381 注）。 */}
       {hasZoom && (
-        <span
-          role="button"
-          tabIndex={0}
+        <button
+          type="button"
           aria-label={t('subagentExpand')}
           onClick={(e) => {
             e.stopPropagation();
             openSheet();
           }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.stopPropagation();
-              openSheet();
-            }
-          }}
-          className="absolute right-0 top-1 flex h-7 w-7 items-center justify-center text-ink-faint active:text-ink"
+          className="absolute right-0 top-0 flex h-8 w-7 items-center justify-center pt-1 text-ink-faint active:text-ink"
         >
           {/* 取回中只替换既有 13px 图标的内容：不新增行/容器，几何零变化。 */}
           {bodyLoading ? <BrandSpinner size={13} color="var(--accent)" /> : <Ic name="maximize" size={13} />}
-        </span>
+        </button>
       )}
       </div>
       {/* 在途实时指令行。上缘紧贴卡头 `card-sweep`（1px 金线）——再挂 `border-t` 就是

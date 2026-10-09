@@ -215,6 +215,40 @@ describe('手机端动态工作流卡接线', () => {
     ).toContain('h-3.5 w-3.5');
   });
 
+  it('★ 契约 381：⤢ 上提首行（绝对定位 · 首行 min-h-5 + pr-5 · 次行零右让位）', async () => {
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={WF} />);
+    });
+
+    const agentBtn = [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('agent-标签标记'),
+    );
+    expect(agentBtn, 'agent 行按钮必须存在').toBeTruthy();
+
+    // 1. ⤢ 幽灵入口：绝对定位于首行右端，命中盒在「不越次行顶缘」约束内取满（h-[30px] + pt-0.5
+    //    ⇒ 28×30）。「能红」自检：把 absolute/right-0 摘掉或改回 alignSelf: stretch 的弹性子项，
+    //    本组断言必红（后者是修复前的纵向贯穿形态）。
+    const zoom = host.querySelector<HTMLButtonElement>('div.group button[aria-label="查看执行过程"]');
+    expect(zoom, '⤢ 幽灵入口必须存在').toBeTruthy();
+    const zc = zoom!.className;
+    for (const cls of ['absolute', 'right-0', 'top-0', 'h-[30px]', 'w-7', 'pt-0.5']) {
+      expect(zc, `⤢ 必须带 ${cls}（契约 381 的几何配方）`).toContain(cls);
+    }
+    expect(zoom!.getAttribute('style') ?? '', '⤢ 不得再用内联 alignSelf: stretch').not.toContain('stretch');
+
+    // 2. 定位上下文：行容器必须 relative，否则 absolute 会挂到更外层（几何整体错位）。
+    expect(zoom!.parentElement?.className, '行容器必须是定位上下文（relative）').toContain('relative');
+
+    // 3. 首行定高带 + 让位；次行**零**右让位 —— 省下的那截正是次行多出来的宽度。
+    const firstRow = agentBtn!.firstElementChild as HTMLElement;
+    expect(firstRow.className, '首行必须是 min-h-5 定高带（不是定高 h-5）').toContain('min-h-5');
+    expect(firstRow.className, '首行必须为 ⤢ 让位 pr-5').toContain('pr-5');
+    const metaRow = agentBtn!.children[1] as HTMLElement;
+    expect(metaRow, '次行必须存在').toBeTruthy();
+    expect(metaRow.className, '次行严禁再挂右让位（否则 ⤢ 让位落到第二行）').not.toMatch(/(^|\s)pr-/);
+  });
+
   it('★ 卡头计数口径：运行态出进度、终态出结局分解（与桌面同源）', async () => {
     // 修复前卡头恒为 `{已落地}/{总数}`，而「已落地」= done|failed|cancelled ⇒ run 结束时
     // 失败成员照样进分子（用户 2026-10-07 报障）。「能红」自检：把 TurnParts 的

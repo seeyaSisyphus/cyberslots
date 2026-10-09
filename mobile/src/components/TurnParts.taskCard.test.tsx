@@ -146,14 +146,14 @@ describe('手机端子代理卡：折叠态与旧版一致', () => {
 
   it('放大入口仅有转录时出现（旧数据零变化）', async () => {
     const withTx = await render(RUNNING);
-    expect(withTx.querySelector('[aria-label]')).toBeTruthy();
+    expect(withTx.querySelector('button[aria-label]')).toBeTruthy();
     act(() => root.unmount());
 
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
     const legacy = await render(LEGACY);
-    expect(legacy.querySelector('[aria-label]')).toBeNull();
+    expect(legacy.querySelector('button[aria-label]')).toBeNull();
   });
 });
 
@@ -306,7 +306,7 @@ describe('任务书与结果摘要的位置/去重', () => {
 
   it('放大弹窗里带上结果摘要段（与卡片同款标签 + markdown）', async () => {
     const el = await render({ ...DONE, detail: '**结论**' });
-    await act(async () => { el.querySelector('[role="button"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await act(async () => { el.querySelector('button[aria-label]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     const overlay = document.body.querySelector('.sheet-overlay-in');
     expect(overlay?.textContent).toContain('Summary');
     expect(overlay?.querySelector('strong')?.textContent).toBe('结论');
@@ -396,7 +396,7 @@ describe('派发提问与顶层详情回归', () => {
     host.style.maskImage = 'linear-gradient(transparent, black)';
     const el = await render({ ...BASE, status: 'in_progress', task: { taskPrompt: 'PROMPT_MARKER' } });
     expect(el.textContent).not.toContain('PROMPT_MARKER');
-    const expand = el.querySelector('[role="button"]');
+    const expand = el.querySelector('button[aria-label]');
     expect(expand).toBeTruthy();
     await act(async () => { expand!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     const overlay = document.body.querySelector('.sheet-overlay-in');
@@ -601,7 +601,7 @@ describe('派发提问与顶层详情回归', () => {
 
   it('旧记录放大仍有输出，但不伪造提问', async () => {
     const el = await render(RUNNING);
-    await act(async () => { el.querySelector('[role="button"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    await act(async () => { el.querySelector('button[aria-label]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     const overlay = document.body.querySelector('.sheet-overlay-in');
     expect(overlay?.textContent).toContain('TEXT_MARKER');
     expect(overlay?.querySelector('[data-msg-id="st-prompt"]')).toBeNull();
@@ -666,13 +666,71 @@ describe('手机端子代理卡头自适应双行与展开箭头去重', () => {
 
   it('进行中底缘金线 card-sweep 挂在满宽父容器上，覆盖全宽（包含右侧放大按钮）', async () => {
     const el = await render(RUNNING);
-    // card-sweep 必须挂在父级 .flex.items-stretch 容器上，而不是仅限左侧 button
+    // card-sweep 必须挂在**卡头满宽父容器**上，而不是仅限左侧 button —— 否则金线在放大
+    // 按钮下方断层。`items-stretch` 是历史配方（⤢ 改 absolute 后它不再承载 ⤢ 的纵向拉伸），
+    // 这里保留它只为不动既有判据面；真正要守的是下面那条「⤢ 是该容器后代」。
     const sweepContainer = el.querySelector('.card-sweep');
     expect(sweepContainer).toBeTruthy();
     expect(sweepContainer?.className).toContain('flex items-stretch');
     // 放大按钮作为子元素包含在 card-sweep 内部，确保金线贯穿至最右侧底缘
-    const maxBtn = sweepContainer?.querySelector('[aria-label]');
-    expect(maxBtn).toBeTruthy();
+    const maxBtn = sweepContainer?.querySelector('button[aria-label]');
+    expect(maxBtn, '⤢ 必须在 card-sweep 容器内（金线才能贯穿到最右）').toBeTruthy();
+  });
+
+  it('★ 契约 381：⤢ 上提标题行（原生 button · 绝对定位 · 首行 min-h-5 + pr-4 · 徽标行零右让位）', async () => {
+    // 必须用**带徽标行**的 fixture（RUNNING 无 subagent ⇒ 没有第二行，量不到「次行零让位」）。
+    const withBadges: ToolCallMsg = {
+      ...BASE,
+      id: 'm-381-badges',
+      status: 'in_progress',
+      task: {
+        subagent: { agentType: 'impl-reviewer', model: 'k3-256k' },
+        progress: {
+          line: 'PROGRESS_LINE',
+          transcript: [{ seq: 1, kind: 'text', text: 'TEXT_MARKER', ts: 1 }],
+        },
+      },
+    };
+    const el = await render(withBadges);
+    const zoom = el.querySelector<HTMLButtonElement>('button[aria-label]');
+    expect(zoom, '⤢ 入口必须存在').toBeTruthy();
+
+    // 1. **原生 button**（不是 span[role=button]）：Space 由浏览器接管并 preventDefault，
+    //    根除「按空格既开抽屉又滚动消息列表」。手机端它与卡头按钮是平级兄弟，无需降级成 span。
+    expect(zoom!.tagName, '⤢ 必须是原生 button').toBe('BUTTON');
+    expect(zoom!.getAttribute('role'), '原生 button 不得再挂 role').toBeNull();
+
+    // 2. 绝对定位于首行右端，命中盒在「不越徽标行顶缘」约束内取满（h-8 + pt-1 ⇒ 28×32）。
+    const zc = zoom!.className;
+    for (const cls of ['absolute', 'right-0', 'top-0', 'h-8', 'w-7', 'pt-1']) {
+      expect(zc, `⤢ 必须带 ${cls}（契约 381 的几何配方）`).toContain(cls);
+    }
+    // 纵向贯穿的老形态必须绝迹。
+    expect(zoom!.getAttribute('style') ?? '', '⤢ 不得再用内联 alignSelf: stretch').not.toContain('stretch');
+
+    // 3. 定位上下文 + 首行定高带/让位 + 徽标行**零**右让位。
+    const head = zoom!.parentElement as HTMLElement;
+    expect(head.className, '卡头容器必须是定位上下文（relative）').toContain('relative');
+    const headBtn = head.querySelector('button') as HTMLElement;
+    const titleRow = [...headBtn.querySelectorAll<HTMLElement>('div')].find((d) =>
+      d.className.includes('min-h-5'),
+    );
+    expect(titleRow, '标题行必须是 min-h-5 定高带（不是定高 h-5）').toBeTruthy();
+    expect(titleRow!.className, 'hasZoom 时标题行必须为 ⤢ 让位 pr-4').toContain('pr-4');
+    const metaRow = titleRow!.nextElementSibling as HTMLElement;
+    expect(metaRow, '徽标行必须存在').toBeTruthy();
+    expect(metaRow.className, '徽标行严禁再挂右让位（否则 ⤢ 让位落到第二行）').not.toMatch(/(^|\s)pr-/);
+  });
+
+  it('★ 契约 381：无过程流入口时不留空隙（无 ⤢ 且标题行不带 pr-4）', async () => {
+    // LEGACY 形态：无 transcript / 无 taskPrompt / 无 *Deferred ⇒ hasZoom 为假。
+    const el = await render(LEGACY);
+    expect(el.querySelector('button[aria-label]'), '无入口时不得渲染 ⤢').toBeNull();
+    const titleRow = [...el.querySelectorAll<HTMLElement>('div')].find((d) =>
+      d.className.includes('min-h-5'),
+    );
+    expect(titleRow, '标题行必须存在').toBeTruthy();
+    expect(titleRow!.className, '无 ⤢ 时不得留右让位（不白吃标题宽度）').not.toContain('pr-4');
   });
 
   it('在途进度行不再自带 border-t：紧贴卡头的 card-sweep 金线，叠线即同位双线（用户 2026-09-26 裁决）', async () => {

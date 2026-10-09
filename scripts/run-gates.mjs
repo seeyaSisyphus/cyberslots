@@ -115,6 +115,19 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/coverage-guard.mjs', '--selftest'],
   },
+  // 手机端卡片几何像素实测（契约 381）。**为什么必须是一条门禁**：jsdom 无排版引擎
+  // （getBoundingClientRect 恒为零），「⤢ 是否与标题行同轴 / 是否侵入次行 / 标题是否与热区
+  // 齐平」只能在 Electron 离屏里量 —— 契约里写死的那些像素口径，靠人工跑探针是守不住的。
+  // `--revert` 即它的 `--selftest`：在活 DOM 上复刻修复前标记，证明每条判据真的能红（契约 203）。
+  // 单次运行覆盖两态（交付态 26 项 + 复刻态 12 项），故只声明这一条、不另立 selftest 门禁。
+  // allowFailure：离屏实测比纯静态门禁重（重建 Tailwind CSS + esbuild bundle + 起离屏窗口），
+  // 先按灰度观察若干轮 CI，确认在 CI 宿主上稳定后再摘掉这个开关转硬门禁（契约 205 纪律 4）。
+  'wfcard:probe': {
+    label: '手机端卡片几何像素实测（契约 381 · 交付态 + 复刻态能红自检）',
+    cmd: process.execPath,
+    args: ['node_modules/electron/cli.js', 'scripts/_wfcard-row-probe.cjs', '--revert'],
+    allowFailure: true,
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -130,9 +143,12 @@ const AGGREGATES = {
     'notes:selftest',
     'hooks:selftest',
     'scope:selftest',
+    'wfcard:probe',
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
+  // 单跑一条：`node scripts/run-gates.mjs wfcard-probe`（改手机端卡片几何时按需跑，不必等 ci-static 全量）。
+  'wfcard-probe': ['wfcard:probe'],
 };
 AGGREGATES['ci-all'] = [...AGGREGATES['ci-static'], ...AGGREGATES['ci-behavior'], ...AGGREGATES['ci-coverage']];
 
