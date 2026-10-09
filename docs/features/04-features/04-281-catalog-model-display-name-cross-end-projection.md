@@ -154,3 +154,15 @@
 ### 5.6 待用户实测
 
 手机端打开一个引擎尚未启动的会话（新建会话 / 冷会话），引擎握手期间点开输入框底栏的「模型 & 思考深度」抽屉：仪表盘主模型行旁应有转圈、模型列表顶部应有「加载中…」行；引擎就绪（出现真实多模型）后两处**自动消失**；工作区热重启 / 审批档切换导致引擎重启时，若列表本已加载则**不应**闪 loading。桌面端行为不变（本次未改桌面）。
+
+### 5.7 原地换引擎后补引擎唤醒（2026-10-09，功能设计遗漏收口 —— 补齐 §5.5 的前提）
+
+**用户报障**：手机端「先从其他引擎发个消息再回退，再切换引擎到 omp，就不加载 omp 的模型，就只有配置的引擎默认模型，也没有加载中，输入框也没有引擎启动中」。
+
+**根因（功能设计遗漏：预热只规划了 fork 腿、漏了原地换引擎腿）** —— 空白会话换引擎走 `forkToEngineInner` 的**原地腿**（同 id、不产生新会话）：旧引擎被 `close()` 关停后，新引擎停在 `closed` 等首条 prompt 懒启动。fork 腿的新会话会触发客户端**挂载期的 `session.warmUp`**（手机端会话页挂载 effect / 桌面端 `selectSession` 选中预热），而原地腿 sessionId 不变、不重新挂载，这一路预热不会重跑 —— 于是目标引擎一直不启动：模型选择器永远只剩 `meta.modelId` 兜底单条（手机端不持引擎目录，没有 `models.update` 就没有全量列表）、`models.pending` 也进不去（§5.2 的 `starting` 门控）、输入框 `busy=false` 无「引擎启动中」。桌面端因 `selectSession` 的选中预热不受影响。**§5.5 的「实际被 `session.warmUp` 翻成 `starting` 覆盖」对原地腿不成立**，即本条补齐的缺口。
+
+**改法（远程边界补一次唤醒）** —— `rpcHandler.sessionForkToEngine` 在 `inPlace` 时补一次 `void sessions.warmUp(created.id)`（fire-and-forget：引擎启动可达秒级，不拖 RPC 回包；`warmUp` 内部已吞错），与 `sidechatOpen` 的「打开即预热」同语义。唤醒后既有状态机自然接管：`starting` → `models.pending=true`（loading 出现）→ 引擎报 `models.update` → 全量模型列表；输入框同步显示「引擎启动中…（发送后自动投递）」。**`buildRuntimeView` 的门控不动**（§5.2 的 `starting`-only 与 §5.5 的「不得放宽」红线照旧）。
+
+**验证** —— `rpcHandler.engineSwitchPlan.test.ts` 新增回归锚点「原地换引擎 → `sessions.warmUp` 被调用」；**契约 203 能红自检**：临时去掉唤醒调用 → 仅该例精准转红（1 failed / 56 passed），还原后全绿。该文件 **57 例全绿**、`remoteService.modelPending.test.ts` **9 例全绿**；`npm run typecheck:node` 零错误。
+
+**待用户实测** —— 手机端在空白会话（先发一条再回退清空）切换引擎到 omp：模型选择器应出现 loading 并随后列出 omp 全量模型；输入框短暂显示「引擎启动中…（发送后自动投递）」。

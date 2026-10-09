@@ -37,7 +37,6 @@ import {
   type RemoteCronTask,
   type SettingsWritePatch,
   type RemoteFsListing,
-    type RemoteFsNode,
     type RemoteFsTreeResult,
     type RemoteFsResolveResult,
     type RemoteFileContent,
@@ -3837,6 +3836,12 @@ export class RpcHandler {
       await this.hydrateEngineCatalog(created);
       this.pushRuntime(created.id);
     }
+    // 原地换引擎后**目标引擎尚未启动**（fork 路径由新会话挂载期的 session.warmUp
+    // 兜底；原地换引擎 sessionId 不变、不重新挂载，挂载期 warmUp 不会重跑）：
+    // 不唤醒则 status 停在 closed —— 手机端模型选择器永远只剩兜底单条、无 loading，
+    // 输入框也无「引擎启动中」。补一次唤醒（与桌面 selectSession 的选中预热同语义）；
+    // fire-and-forget：引擎启动可达秒级，不拖 RPC 回包（warmUp 内部已吞错）。
+    if (inPlace) void sessions.warmUp(created.id);
     this.deps.sessions.notifyMetasChanged();
     log.info(SCOPE, 'fork to engine ok', { sessionId: meta.id, engineId, newSessionId: created.id, inPlace, engineChanged });
     return { newSessionId: created.id, session: toSessionSummary(created), inPlace };

@@ -70,6 +70,7 @@ function makeRpc(opts?: { undoing?: boolean; metas?: SessionMeta[] }) {
     notifyMetasChanged: vi.fn(),
     planEngineSwitch: vi.fn(async () => ({ ...PLAN })),
     forkToEngine: vi.fn(async (id: string, engine: string) => ({ ...metas[0]!, id, engine } as SessionMeta)),
+    warmUp: vi.fn(async () => undefined),
     invalidateRuntime: vi.fn(),
   };
   const rpc = new RpcHandler({
@@ -172,5 +173,16 @@ describe('session.forkToEngine 的 handover 入参消毒', () => {
     expect(res.newSessionId).toBe('s1');
     expect(res.inPlace).toBe(true);
     expect(res.session.id).toBe('s1');
+  });
+});
+
+describe('session.forkToEngine 原地换引擎后的引擎唤醒', () => {
+  it('原地换引擎（空白会话，id 不变）→ 立即唤醒目标引擎（否则模型选择器只剩兜底单条、无 loading）', async () => {
+    // 原地换引擎 sessionId 不变、手机端不重新挂载 → 挂载期的 session.warmUp 不会重跑；
+    // 不在此补唤醒，引擎停在 closed：模型选择器只剩兜底单条、无 loading，输入框也无
+    // 「引擎启动中」。本用例是「唤醒」这条出口的回归锚点（去掉 warmUp 调用即转红）。
+    const { rpc, sessions } = makeRpc();
+    await rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi' }, ctx);
+    expect(sessions.warmUp).toHaveBeenCalledWith('s1');
   });
 });
