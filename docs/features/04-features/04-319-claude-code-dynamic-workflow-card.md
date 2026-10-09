@@ -353,3 +353,45 @@
 
 真机渲染未跑（Electron 离屏像素实测与单测均不算真机验收）。最小复现：手机端打开一张 Workflow 卡或子代理任务卡 → ① `⤢` 放大图标应与**标题同一行**、垂直居中于标题；② 第二行（元数据 / 徽标行）右侧不再短一截，`grep -n "platform"…` 与模型名比改动前显示更多字，tokens / 耗时贴到行右缘；③ 点 `⤢` 仍能打开执行过程大抽屉，点行其余位置仍展开 / 收起；④ `⤢` 触控面积不缩小（28×28）。
 
+# 4.319.7 Workflow 卡折叠/展开交互收口（共享展开态真源接线 · 折叠态点阶段「一次点击一个意图」· 契约 202 / 385）
+
+## 1. 背景与诉求
+
+用户附手机端 Workflow 卡实拍截图（**折叠态**：卡头箭头朝右，而 `Implement / Review / Fix` 三行阶段摘要照常在屏上）报障：「如果 workflow 卡处于折叠态，点击展开一个 step 要点两下，第一次是 workflow 卡变展开态，step 仍是折叠态，再点 step 才展开」。
+
+## 2. 判据结论（功能设计遗漏补齐，非纯 bug）
+
+两处功能设计遗漏叠在同一张卡上：
+
+- **① 展开态被规划成「组件内 state」，共享真源建了却从未接线** —— `@shared/workflowCardState`（跨组件生命周期快照，含 `open` / `phaseCollapsed` / `agentOpen` 三份状态、按会话 + 消息 id 隔离、LRU 上限 500）早在 2026-10-08 就随提交建立，模块头注释写明「卡级折叠只收起 step 列表，阶段标题与 N/M 永远可见」，但**两端从未接线**（全仓仅它自己与单测引用它），是死代码 —— 桌面端那条断言该行为的规格测试（「卡级折叠仍保留阶段摘要；阶段开合跨折叠与重挂载保持；新增 phase 默认展开」）因此长期为红。属**半迁移**（契约 202）。
+- **② 卡级折叠与阶段折叠各自独立、没规划交汇点** —— 旧实现的阶段行点击是 `open ? 翻转 : 开卡`：卡折叠时只开卡、**不碰该阶段自己的偏好**，于是「此前收起过的阶段」第一击之后仍是收起的（可见性 = `open && isPhaseOpen`），必须再点一下；且卡折叠时所有阶段一律画 `>`（判据只看阶段自身偏好），下一击会发生什么**不可预判**。
+
+## 3. 落地细节
+
+- **接线（双端同构）** —— 桌面 `MessageItem.WorkflowCard` 与手机 `TurnParts.WorkflowCard` 的三份组件内 `useState` 换成 `useSyncExternalStore` 订阅共享快照（键 = `workflowCardKey(sessionId, msg.id)`）。卡片是**回合折叠的子树**：子代理终态后 `foldFinishedTurns` 把整条 `tool_call` 折进 `Worked for` 并**卸载**本卡，组件内 state 随卸载清零、展开偏好一折一展就没了 —— 提到组件之外才谈得上「跨折叠保留」。
+- **卡级折叠只收 step 列表** —— 内容区不再是整块 `Collapsible`：用量行、阶段摘要行（标题 + 计数）与底部结论摘要恒在，只有**阶段名下的 step 列表**受卡级折叠约束。这同时是「一次点击一个意图」的前提 —— 折叠态下阶段行可点，否则「点阶段要点两下」根本无从发生。
+- **折叠态点阶段 = 开卡 + 展开该阶段** —— 交互语义下沉为共享唯一实现 `toggleWorkflowPhase`（卡已展开时保持纯翻转、绝不反向收起）；新增 `isWorkflowPhaseVisible` 供箭头与 `aria-expanded` 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠），而不是只看阶段自身偏好。
+- **底缘扫描线门禁同步（契约 300）** —— `hasBottomContent` 补 `hasPhases`：卡级折叠不再卸载内容区，故「卡头下方有没有分行」不再等价于 `open`；旧式 `open || 用量` 在折叠且无用量时会漏挂一条本该有的金线。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/workflowCardState.ts` | 新增 `isWorkflowPhaseVisible`（生效可见性）与 `toggleWorkflowPhase`（阶段行点击唯一状态迁移） |
+| `src/renderer/src/components/MessageItem.tsx` | `WorkflowCard` 接入共享快照；内容区去整块折叠、阶段行恒在；阶段行/成员行改走共享谓词与 setter |
+| `mobile/src/components/TurnParts.tsx` | 同上（手机端同构） |
+| `src/shared/workflowCardState.test.ts` | 新增「可见性与点击语义」describe 5 例 |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 新增一次点击用例 + 折叠态扫描线用例 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 新增一次点击用例；`afterEach` 补 `clearWorkflowCardState()`（展开态已移出组件，用例间必须清账） |
+| `docs/agents/ui.md`、`AGENTS.md` | 沉淀契约 385 并同步规则索引 |
+
+## 5. 验证
+
+- 新增锚点 **8 条**：共享 `workflowCardState.test.ts` 5 条（生效可见性与阶段偏好两谓词分离 / 折叠态一击开卡且展开 / 本就展开的阶段只开卡不反收 / 卡已展开时纯翻转且不扰同卡他阶段 / 只通知本卡且未变更不空通知）、桌面 2 条（一次点击用例 + 折叠态扫描线不漏挂）、手机 1 条（一次点击用例）。
+- **契约 203 可失败性自检**：把 `toggleWorkflowPhase` 换回 `open ? 翻转 : 开卡` → 共享 / 桌面 / 手机三条「一次点击」用例**全部转红**，报错原文即用户现象 `第一击后该阶段必须已展开: expected 'false' to be 'true'`；把箭头判据退回「只看阶段自身偏好」→ 「卡折叠时不可见阶段一律报折叠」转红（`expected 'true' to be 'false'`）。
+- **回归**：`npm run typecheck` 三配置（node / web / mobile，含 `hooks-guard` / `check-reuse` / `ui-guard` / `agents-md` / `notes-guard`）零错误；定点三文件 **31 例全绿**（共享 8 / 桌面 11 / 手机 12）。
+
+## 6. 待用户实测
+
+真机渲染未跑。最小复现：手机端打开一张**有阶段**的 Workflow 卡 → ① 先点某个阶段把它收起（箭头朝右）；② 再点卡头把整卡折叠 —— 此时阶段摘要行**仍在**屏上、step 行收起；③ 点该阶段 —— 期望**一下即展开**（旧行为要两下：第一下只开卡）；④ 卡折叠态下各阶段箭头一律朝右（反映「此刻不可见」），点任意一个都应展开它而不是反向收起。
+

@@ -656,4 +656,132 @@ describe('桌面端动态工作流卡接线', () => {
     host.remove();
   });
 
+  it('★ 卡折叠时点阶段：一次点击即开卡并展开该阶段（根除「要点两下」）', async () => {
+    // 用户 2026-10-09 报障：「如果 workflow 卡处于折叠态，点击展开一个 step 要点两下，
+    // 第一次是 workflow 卡变展开态，step 仍是折叠态，再点 step 才展开」。
+    // 根因：旧实现卡折叠时点阶段只开卡、不碰该阶段自己的偏好，于是「此前收起过的阶段」
+    // 第一击之后仍是收起的（`可见 = open && isPhaseOpen`）。「能红」自检：把阶段行的
+    // onClick 换回 `open ? 翻转 : 开卡`，本用例第一条断言必红。
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const phases = [
+      { title: 'Implement', agents: [{ id: 'a-impl', label: 'LABEL-IMPL', state: 'running' as const }] },
+      { title: 'Review', agents: [{ id: 'a-rev', label: 'LABEL-REV', state: 'running' as const }] },
+    ];
+    const wf = (status: 'in_progress' | 'completed'): UnifiedMessage => ({
+      id: 'm-wf-oneclick',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-oneclick',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'one-click',
+      status,
+      createdAt: Date.now(),
+      content: {
+        workflow: {
+          name: 'one-click',
+          status,
+          phases,
+          agentsTotal: 2,
+          agentsDone: 0,
+        },
+      },
+    });
+    const phaseButton = (title: string): HTMLButtonElement =>
+      [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) => b.textContent?.includes(title))!;
+    const cardHead = (): HTMLButtonElement =>
+      [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) => b.textContent?.includes('one-click'))!;
+    const settleCollapse = async (): Promise<void> => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 320));
+      });
+    };
+
+    try {
+      await act(async () => root.render(<MessageItem msg={wf('in_progress')} sessionId="s-oneclick" />));
+
+      // 复现报障的确切组合：先把 Implement 收起，再把整卡折叠。
+      await act(async () => phaseButton('Implement').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(phaseButton('Implement').getAttribute('aria-expanded')).toBe('false');
+      await act(async () => cardHead().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      await settleCollapse();
+      // 卡折叠：阶段摘要行恒在（这正是「折叠态下还能点阶段」的前提）。
+      expect(host.textContent, '卡折叠后阶段标题仍须可见').toContain('Implement');
+      expect(host.textContent, '卡折叠后阶段标题仍须可见').toContain('Review');
+      expect(host.textContent, '卡折叠后 step 行应收起').not.toContain('LABEL-IMPL');
+
+      // 一击：必须同时开卡 + 展开 Implement。
+      await act(async () => phaseButton('Implement').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(phaseButton('Implement').getAttribute('aria-expanded'), '第一击后该阶段必须已展开').toBe('true');
+      await settleCollapse();
+      expect(host.textContent, '第一击后 step 行必须直接可见（无需第二击）').toContain('LABEL-IMPL');
+
+      // 卡折叠态下的箭头必须反映「此刻是否看得见」：Review 自身偏好是展开，但卡刚被折叠过，
+      // 故它此刻不可见 ⇒ 必须是折叠态（否则下一击会发生什么不可预判）。
+      await act(async () => cardHead().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      await settleCollapse();
+      expect(phaseButton('Review').getAttribute('aria-expanded'), '卡折叠时不可见阶段一律报折叠').toBe('false');
+      expect(phaseButton('Implement').getAttribute('aria-expanded'), '卡折叠时不可见阶段一律报折叠').toBe('false');
+
+      // 卡折叠时点一个「本就展开」的阶段：只开卡，绝不反向收起它。
+      await act(async () => phaseButton('Review').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(phaseButton('Review').getAttribute('aria-expanded'), '折叠卡上点阶段方向恒为「展开」').toBe('true');
+      await settleCollapse();
+      expect(host.textContent).toContain('LABEL-REV');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('卡级折叠只收 step 列表：阶段摘要行仍在，底缘扫描线不得漏挂（契约 300）', async () => {
+    // 卡级折叠不再卸载整块内容区，故「卡头下方有没有分行」不再等价于「open」——
+    // 底缘扫描线门禁必须与「下方是否真有分行内容」同源，否则折叠且无用量时会漏挂一条
+    // 本该有的金线（卡头与阶段行紧贴会被误读成单行紧凑态）。
+    // 「能红」自检：把 hasBottomContent 换回 `open || 用量`，本用例必红。
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const msg: UnifiedMessage = {
+      id: 'm-wf-sweep',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-sweep',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'sweep-test',
+      status: 'in_progress',
+      createdAt: Date.now(),
+      content: {
+        workflow: {
+          name: 'sweep-test',
+          status: 'in_progress',
+          // 刻意不给 usage：唯一的分行来源就是阶段摘要行本身。
+          phases: [{ title: 'Phase-X', agents: [{ id: 'a1', label: 'LABEL-X', state: 'running' }] }],
+          agentsTotal: 1,
+          agentsDone: 0,
+        },
+      },
+    };
+    try {
+      await act(async () => root.render(<MessageItem msg={msg} sessionId="s-sweep" />));
+      const cardHead = (): HTMLButtonElement =>
+        [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+          (b.textContent ?? '').includes('sweep-test'),
+        )!;
+
+      await act(async () => cardHead().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(cardHead().getAttribute('aria-expanded'), '卡头应已折叠').toBe('false');
+      expect(host.textContent, '折叠后阶段摘要行仍须在屏上').toContain('Phase-X');
+      expect(
+        host.querySelector('.card-sweep'),
+        '折叠态下阶段摘要行仍分行 ⇒ 扫描线不得漏挂（契约 300）',
+      ).toBeTruthy();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

@@ -5,6 +5,8 @@
  * 既有选择，新成员使用默认态。卡级折叠只收起 step 列表，阶段标题与 N/M 永远可见。
  *
  * 此模块不依赖 React / zustand；两端用 `useSyncExternalStore` 订阅同一份逻辑（规则 R2）。
+ * **交互语义（阶段行点击 / 阶段可见性判据）也只在这里实现一次** —— 双端各写一份
+ * `open ? 翻转 : 开卡` 正是「要点两下」那类分叉的温床。
  */
 export interface WorkflowCardExpansion {
   /** true = 阶段下的 step 列表可见；阶段摘要行恒可见。 */
@@ -88,6 +90,40 @@ export function setWorkflowAgentOpen(key: string, agentId: string, open: boolean
 /** 阶段是否展开：默认展开。 */
 export function isWorkflowPhaseOpen(key: string, phaseTitle: string): boolean {
   return getWorkflowCardState(key).phaseCollapsed[phaseTitle] !== true;
+}
+
+/** 阶段名下的 step 列表此刻是否真的可见 —— 卡级折叠与阶段折叠**同时**成立才可见。
+ *
+ *  为什么必须单独有这个谓词：卡级折叠只收起 step 列表、阶段摘要行恒可见，于是
+ *  「阶段自身的开合偏好」与「用户此刻看得见什么」是两件事。箭头与 `aria-expanded`
+ *  必须反映**后者** —— 否则卡折叠时所有阶段一律画 `>`，连上一击把哪个阶段展开了都看不出来，
+ *  下一次点击会发生什么完全不可预判（用户 2026-10-09 报障的同一处根因）。 */
+export function isWorkflowPhaseVisible(key: string, phaseTitle: string): boolean {
+  const state = getWorkflowCardState(key);
+  return state.open && state.phaseCollapsed[phaseTitle] !== true;
+}
+
+/**
+ * 点击阶段行的**唯一**状态迁移（双端共用，端内严禁再写一遍 `open ? 翻转 : 开卡`）。
+ *
+ * 「折叠态下点阶段」必须**一次点击兑现一个意图**：开卡 + 展开该阶段。旧实现在卡折叠时
+ * 只开卡、不碰该阶段自己的偏好，于是「此前收起过的阶段」要**点两下**才展开
+ * （第一下只开卡，此时该阶段因自身偏好仍是收起的），且第二下之前毫无提示。
+ *
+ * 卡已展开时保持纯翻转（一次点击 = 一次开合）。
+ */
+export function toggleWorkflowPhase(key: string, phaseTitle: string): void {
+  const state = getWorkflowCardState(key);
+  if (!state.open) {
+    writeCard(key, {
+      ...state,
+      open: true,
+      phaseCollapsed: { ...state.phaseCollapsed, [phaseTitle]: false },
+    });
+    notifyCard(key);
+    return;
+  }
+  setWorkflowPhaseCollapsed(key, phaseTitle, state.phaseCollapsed[phaseTitle] !== true);
 }
 
 /** 单个 step 明细是否展开：默认折叠。 */

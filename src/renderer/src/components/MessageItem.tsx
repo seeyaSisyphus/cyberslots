@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { orbitStarPath } from '@shared/starGlyphs';
 import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
@@ -79,6 +79,16 @@ import {
   type WorkflowOutcomeSegment,
   type WorkflowSummaryRender,
 } from '@shared/workflowOutcome';
+import {
+  getWorkflowCardState,
+  isWorkflowPhaseVisible,
+  setWorkflowAgentOpen,
+  setWorkflowCardOpen,
+  subscribeWorkflowCardState,
+  toggleWorkflowPhase,
+  workflowCardKey,
+  type WorkflowCardExpansion,
+} from '@shared/workflowCardState';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import { useT, type MsgKey } from '../i18n';
@@ -2105,9 +2115,22 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
  *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */
 function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
-  const [open, setOpen] = useState(true);
-   const [agentOpen, setAgentOpen] = useState<Record<string, boolean>>({});
-  const [phaseCollapsed, setPhaseCollapsed] = useState<Record<string, boolean>>({});
+  // 展开态放**组件之外**（`@shared/workflowCardState`，双端同一份）：卡片是回合折叠的子树，
+  // 子代理一终态 `foldFinishedTurns` 就把整条 tool_call 折进 `Worked for` 并**卸载**本卡 ——
+  // 组件内 `useState` 会随卸载清零，用户展开后一折一展偏好就没了。键按会话 + 消息 id 隔离，
+  // 流式新增 phase/agent 不挪动既有选择。
+  const cardKey = workflowCardKey(sessionId, msg.id);
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeWorkflowCardState(cardKey, listener),
+    [cardKey],
+  );
+  const getSnapshot = useCallback((): WorkflowCardExpansion => getWorkflowCardState(cardKey), [cardKey]);
+  const cardState = useSyncExternalStore(subscribe, getSnapshot);
+  // 卡级折叠只收起 step 列表，阶段摘要行恒可见（阶段标题与计数永远在屏上）。
+  // 阶段开合与可见性一律经共享谓词读取（`isWorkflowPhaseVisible` / `toggleWorkflowPhase`），
+  // 端内不再自己拼 `open && !phaseCollapsed[...]` —— 双端各拼一份正是「要点两下」那类分叉的温床。
+  const open = cardState.open;
+  const agentOpen = cardState.agentOpen;
   const wf = msg.content?.workflow;
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const phases = wf?.phases ?? [];
@@ -2175,10 +2198,13 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
   const openExec = (agentId: string, label: string): void =>
     openExecTranscript({ sessionId, msgId: msg.id, kind: 'workflow', agentId, label });
   // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅 **运行态且卡头下方确有
-  // 分行内容**（展开态 或 用量行有值）时才挂 card-sweep；终态（完成/失败/取消）与单行紧凑态
-  // 一律不挂 —— 否则终态卡挂着持续游走的金线，会被误读成「仍在运行」。
+  // 分行内容**时才挂 card-sweep；终态（完成/失败/取消）一律不挂 —— 否则终态卡挂着持续游走的
+  // 金线，会被误读成「仍在运行」。门禁与「下方是否真有分行内容」同源 —— 阶段摘要行与用量行
+  // 都恒在卡头之下（阶段行随 `hasPhases` 恒渲染、不随卡级折叠消失），展开态则额外放出 step 列表。
+  const hasPhases = phases.length > 0;
   const hasBottomContent =
     open ||
+    hasPhases ||
     (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0));
   const showSweep = active && hasBottomContent;
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
@@ -2199,7 +2225,7 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
     >
       <button
         type="button"
-        onClick={() => setOpen(!open)}
+        onClick={() => setWorkflowCardOpen(cardKey, !open)}
         aria-expanded={open}
         className={`flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left ${showSweep ? 'card-sweep' : ''} hover:bg-bg-hover/60 transition-colors`}
       >
@@ -2287,6 +2313,10 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
         </div>
       </button>
 
+      {/* 卡级折叠**只收起 step 列表** —— 用量行、阶段摘要行（阶段标题 + 计数）与底部结论
+          摘要**恒在**。用户 2026-10-09 实测的卡就是这个形态（折叠态下箭头朝右、三行阶段
+          摘要照样在屏上）。这同时是「一次点击一个意图」的前提：阶段行在折叠态下可点，
+          否则「点阶段要点两下」根本无从发生。 */}
       {/* 聚合用量行：结构化指标分段呈现 */}
       {usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0) && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line/60 bg-bg-canvas/30 px-3.5 py-1.5 font-mono text-[11px] text-ink-faint">
@@ -2312,40 +2342,49 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
               </span>
             </span>
           )}
+
         </div>
       )}
 
-      <Collapsible open={open}>
-        {/* 内容区滚动条走 `.scroll-quiet`（默认全透明、交互才淡显），与同卡预览块/摘要块口径一致。 */}
-        <div className="max-h-[440px] overflow-auto border-t border-line/60 bg-bg-panel/40 px-3.5 py-2.5 space-y-3 scroll-quiet">
-          {phases.length === 0 && (
-            <div className="py-2 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
-          )}
-          {phases.map((phase) => {
-            const isPhaseOpen = !phaseCollapsed[phase.title];
-            return (
-              <div key={phase.title} className="space-y-1.5">
-                {/* 阶段标题行（点击展开/折叠名下全部子代理） */}
-                <button
-                  type="button"
-                  onClick={() => setPhaseCollapsed((s) => ({ ...s, [phase.title]: !s[phase.title] }))}
-                  aria-expanded={isPhaseOpen}
-                  className="flex w-full items-center gap-2 py-1 text-left text-[12px] font-semibold text-ink-soft hover:text-ink transition-colors group/phase"
-                >
-                  <RowIconSlot className="text-ink-faint group-hover/phase:text-ink">
-                    <ChevronRight
-                      size={11}
-                      className={`transition-transform duration-150 ${isPhaseOpen ? 'rotate-90' : ''}`}
-                    />
-                  </RowIconSlot>
-                  <span className="min-w-0 flex-1 truncate">{phase.title}</span>
-                  <span className="shrink-0 text-[10.5px] font-mono text-ink-faint tabular-nums rounded-md bg-bg-active/60 px-1.5 py-0.5">
-                    {phaseCountText(phase)}
-                  </span>
-                </button>
 
-                {/* 子代理列表：嵌套导轨与刚性列对齐 */}
-                <Collapsible open={isPhaseOpen}>
+
+      {/* 卡级折叠**只收起 step 列表** —— 用量行、阶段摘要行（阶段标题 + 计数）与底部结论
+          摘要**恒在**。用户 2026-10-09 实测的卡就是这个形态（折叠态下箭头朝右、三行阶段
+          摘要照样在屏上）。这同时是「一次点击一个意图」的前提：阶段行在折叠态下可点，
+          否则「点阶段要点两下」根本无从发生。
+          内容区滚动条走 `.scroll-quiet`（默认全透明、交互才淡显），与同卡预览块/摘要块口径一致。 */}
+      <div className="max-h-[440px] overflow-auto border-t border-line/60 bg-bg-panel/40 px-3.5 py-2.5 space-y-3 scroll-quiet">
+        {!hasPhases && (
+          <div className="py-2 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
+        )}
+        {phases.map((phase) => {
+          // 箭头与 aria 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠），而不是只看阶段
+          // 自身的偏好 —— 后者在卡折叠时会让所有阶段一律画 `>`，连上一击展开了哪个阶段都
+          // 看不出来，下一次点击会发生什么完全不可预判。
+          const phaseVisible = isWorkflowPhaseVisible(cardKey, phase.title);
+          return (
+            <div key={phase.title} className="space-y-1.5">
+              {/* 阶段标题行（点击展开/折叠名下全部子代理；卡折叠时一下 = 开卡 + 展开本阶段） */}
+              <button
+                type="button"
+                onClick={() => toggleWorkflowPhase(cardKey, phase.title)}
+                aria-expanded={phaseVisible}
+                className="flex w-full items-center gap-2 py-1 text-left text-[12px] font-semibold text-ink-soft hover:text-ink transition-colors group/phase"
+              >
+                <RowIconSlot className="text-ink-faint group-hover/phase:text-ink">
+                  <ChevronRight
+                    size={11}
+                    className={`transition-transform duration-150 ${phaseVisible ? 'rotate-90' : ''}`}
+                  />
+                </RowIconSlot>
+                <span className="min-w-0 flex-1 truncate">{phase.title}</span>
+                <span className="shrink-0 text-[10.5px] font-mono text-ink-faint tabular-nums rounded-md bg-bg-active/60 px-1.5 py-0.5">
+                  {phaseCountText(phase)}
+                </span>
+              </button>
+
+              {/* 子代理列表：嵌套导轨与刚性列对齐 */}
+              <Collapsible open={phaseVisible}>
                   <div className="ml-[6px] border-l-2 border-line/60 pl-3.5 space-y-1">
                 {phase.agents.map((agent) => {
                   const durText =
@@ -2369,7 +2408,7 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                         type="button"
                         onClick={() => {
                           if (!expandable) return;
-                          setAgentOpen((s) => ({ ...s, [agent.id]: !s[agent.id] }));
+                          setWorkflowAgentOpen(cardKey, agent.id, !agentOpen[agent.id]);
                         }}
                         aria-expanded={expandable ? !!agentOpen[agent.id] : undefined}
                         className={`flex min-w-0 flex-1 items-center gap-2.5 py-1.5 px-2 rounded-lg text-left text-[11.5px] transition-colors ${expandable ? 'hover:bg-bg-hover/70' : 'cursor-default'}`}
@@ -2516,19 +2555,19 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
             );
           })}
 
-          {/* 底部工作流全局结论/摘要卡片 */}
-          {wf?.summary && (
-            <div className="mt-2 rounded-2xl border border-line/50 bg-bg-canvas/40 p-2">
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                {t('subagentResult')}
-              </div>
-              <div className="max-h-60 overflow-y-auto scroll-quiet whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-ink-soft">
-                {wf.summary}
-              </div>
+        {/* 底部工作流全局结论/摘要卡片：与用户实测通过的形态一致 —— 它仍随卡级折叠收起
+            （长正文属明细；恒可见的是阶段标题与计数，不是结论全文）。 */}
+        {open && wf?.summary && (
+          <div className="mt-2 rounded-2xl border border-line/50 bg-bg-canvas/40 p-2">
+            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+              {t('subagentResult')}
             </div>
-          )}
-        </div>
-      </Collapsible>
+            <div className="max-h-60 overflow-y-auto scroll-quiet whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-ink-soft">
+              {wf.summary}
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

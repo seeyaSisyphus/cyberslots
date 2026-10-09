@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToolStandalone } from './TurnParts';
 import { useI18nStore } from '../i18n';
 import type { RemoteMessage } from '../rpc/protocol';
+import { clearWorkflowCardState } from '@shared/workflowCardState';
 
 /** 执行过程轮询计数（停表断言的号源）：仅「查看执行过程」打开后的 effect 会递增。
  *  `unavailable` 置真时应答恒为「拉不到内容」（子路径 B 的引擎侧形态）。 */
@@ -80,6 +81,9 @@ beforeEach(() => {
   document.body.appendChild(host);
 });
 afterEach(() => {
+  // 展开态现在活在组件之外的 `@shared/workflowCardState`（跨卸载保留，正是产品要的语义）——
+  // 用例之间必须显式清账，否则前一条用例的折叠偏好会泄漏进后一条（按 (sessionId,msgId) 命中）。
+  clearWorkflowCardState();
   // 显式卸载：走针/轮询定时器与 React 树不得泄漏进后续用例（契约 203）。
   act(() => {
     root?.unmount();
@@ -395,6 +399,71 @@ describe('手机端动态工作流卡接线', () => {
     });
     expect(phaseBtn?.getAttribute('aria-expanded'), '再次点击应恢复展开态').toBe('true');
     expect(host.textContent).toContain('agent-标签标记');
+  });
+
+  it('★ 卡折叠时点阶段：一次点击即开卡并展开该阶段（根除「要点两下」）', async () => {
+    // 用户 2026-10-09 报障（手机端实拍）：「如果 workflow 卡处于折叠态，点击展开一个 step
+    // 要点两下，第一次是 workflow 卡变展开态，step 仍是折叠态，再点 step 才展开」。
+    // 根因：旧实现卡折叠时点阶段只开卡、不碰该阶段自己的偏好，于是「此前收起过的阶段」
+    // 第一击之后仍是收起的（`可见 = open && isPhaseOpen`）。
+    // 「能红」自检：把阶段行 onClick 换回 `open ? 翻转 : 开卡`，第一条断言必红。
+    const phases = [
+      { title: 'Implement', agents: [{ id: 'a-impl', label: 'LABEL-IMPL', state: 'running' as const }] },
+      { title: 'Review', agents: [{ id: 'a-rev', label: 'LABEL-REV', state: 'running' as const }] },
+    ];
+    const twoPhase: ToolCallMsg = {
+      ...WF,
+      id: 'm-wf-oneclick',
+      workflow: { ...WF.workflow!, phases, agentsTotal: 2, agentsDone: 0 },
+    };
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={twoPhase} />);
+    });
+
+    const phaseBtn = (title: string): HTMLButtonElement =>
+      [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+        (b.textContent ?? '').includes(title),
+      )!;
+    const cardHead = (): HTMLButtonElement =>
+      [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+        (b.textContent ?? '').includes('deep-research'),
+      )!;
+    /** 折叠是过渡动画（Collapsible 卸载前保留子树 ~240ms）：等动画收口再断内容。 */
+    const settle = async (): Promise<void> => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 320));
+      });
+    };
+
+    // 复现报障的确切组合：先把 Implement 收起，再把整卡折叠。
+    await act(async () => phaseBtn('Implement').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(phaseBtn('Implement').getAttribute('aria-expanded')).toBe('false');
+    await act(async () => cardHead().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await settle();
+    // 卡折叠：阶段摘要行恒在（这正是「折叠态下还能点阶段」的前提）。
+    expect(host.textContent, '卡折叠后阶段标题仍须可见').toContain('Implement');
+    expect(host.textContent, '卡折叠后阶段标题仍须可见').toContain('Review');
+    expect(host.textContent, '卡折叠后 step 行应收起').not.toContain('LABEL-IMPL');
+
+    // 一击：必须同时开卡 + 展开 Implement。
+    await act(async () => phaseBtn('Implement').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(phaseBtn('Implement').getAttribute('aria-expanded'), '第一击后该阶段必须已展开').toBe('true');
+    await settle();
+    expect(host.textContent, '第一击后 step 行必须直接可见（无需第二击）').toContain('LABEL-IMPL');
+
+    // 卡折叠态下的箭头必须反映「此刻是否看得见」：Review 自身偏好是展开，但卡刚被折叠过，
+    // 故它此刻不可见 ⇒ 必须是折叠态（否则下一击会发生什么不可预判）。
+    await act(async () => cardHead().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    await settle();
+    expect(phaseBtn('Review').getAttribute('aria-expanded'), '卡折叠时不可见阶段一律报折叠').toBe('false');
+    expect(phaseBtn('Implement').getAttribute('aria-expanded'), '卡折叠时不可见阶段一律报折叠').toBe('false');
+
+    // 卡折叠时点一个「本就展开」的阶段：只开卡，绝不反向收起它。
+    await act(async () => phaseBtn('Review').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(phaseBtn('Review').getAttribute('aria-expanded'), '折叠卡上点阶段方向恒为「展开」').toBe('true');
+    await settle();
+    expect(host.textContent).toContain('LABEL-REV');
   });
 });
 
