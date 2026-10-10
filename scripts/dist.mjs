@@ -11,7 +11,7 @@
  *   node scripts/dist.mjs --portable   仅生成免安装 zip
  *
  * 打包前检查闸口（默认开启，两档）：
- *   1. 通用档：npm run typecheck（类型 + 两道 AST 守卫）+ test/packGate.smoke.test.ts
+ *   1. 通用档：npm run typecheck（类型 + 五道静态守卫）+ test/packGate.smoke.test.ts
  *      （测试基建自检，秒级）。**每个 dist 入口都跑。**
  *   2. 全量档：npm test（~640 文件 / 12 分钟）。默认**只**在发布态入口
  *      （dist / dist:win / dist:installer / dist:portable）跑；pack:dir 是开发自测
@@ -22,6 +22,13 @@
  * 真信号（类型 / 测试基建）照样拦得住。
  * 紧急跳过用 --skip-checks（或 DIST_SKIP_CHECKS=1），跳过即视为未验证产物。
  *
+ * 输出目录占用闸口（契约 340，`scripts/lock-guard.mjs`）：破坏性步骤（electron-builder 的
+ * emptyDir → copyDir）之前**各跑一次**（前置检查链最前面一次 = 早失败，紧邻 builder 再一次 =
+ * 兜住等待期间用户把应用启动起来）。判据分两层：**主判据 = 有没有进程正从目标目录运行**
+ * （Windows 上「运行中的 exe/dll」可改名、不可删除，改名探测对它完全瞎；2026-10-09 实测），
+ * rename 探测只作补充信号。扫描不可用时 Windows 上按阻断处理；紧急放行用
+ * --skip-lock-gate（或 DIST_SKIP_LOCK_GATE=1），跳过即自担「产物被掏空」的风险。
+ *
  * 移动端：electron-builder.yml 会把 mobile/dist 打进产物（relay-server/mobile）。
  * mobile/dist 是未跟踪的构建产物，本脚本在打包前按 mtime 校验其新鲜度，缺产物或
  * 落后于 mobile/src、src/shared 就自动重跑 build:mobile（失败阻断）。
@@ -30,12 +37,13 @@
  * Windows / WSL / CI 行为一致。
  */
 import { spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import { applyCiPolicyForProcess } from './ci-guard.mjs';
+import { appOutDirFrom, assertOutputDirFree } from './lock-guard.mjs';
 import { collectMobileStaleness } from './mobile-guard.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -60,7 +68,7 @@ function restoreDataPathPointer() {
   if (!appData) return;
   const defaultDir = join(appData, 'CyberSlots');
   const src = join(defaultDir, 'data-path.json');
-  const dest = join(ROOT, 'dist/win-unpacked/data-path.json');
+  const dest = join(appOutDirFrom(ROOT), 'data-path.json');
   try {
     if (!existsSync(src)) return;
     const raw = JSON.parse(readFileSync(src, 'utf8').replace(/^\uFEFF/, ''));
@@ -133,6 +141,9 @@ function run(label, bin, args) {
  */
 const SKIP_CHECKS = process.argv.includes('--skip-checks') || process.env.DIST_SKIP_CHECKS === '1';
 
+/** 占用闸口跳过开关：只跳「目标目录占用探测」，不跳类型/测试档（自担产物被掏空的风险）。 */
+const SKIP_LOCK_GATE = process.argv.includes('--skip-lock-gate') || process.env.DIST_SKIP_LOCK_GATE === '1';
+
 /** 全量测试档：默认只随发布态入口跑；pack:dir 想跑需显式 --full-test。 */
 const FULL_TEST = process.argv.includes('--full-test');
 /** 目标参数（剔掉纯控制开关）：用来判定这是不是发布态入口。 */
@@ -171,7 +182,12 @@ function runNpmScript(label, script) {
 }
 
 function electronDistArgs() {
-  const dist = resolve(ROOT, 'node_modules/electron/dist');
+  // 与 scripts/ensure-electron.mjs 的 distRoot() 同口径：ELECTRON_OVERRIDE_DIST_PATH 可整体
+  // 改写 dist 根。只认 node_modules/electron/dist 会在该变量生效时「ensure-electron 已补齐、
+  // 这里却当没装」，静默退回 115MB 镜像下载（幂等性失效）。
+  const dist = process.env.ELECTRON_OVERRIDE_DIST_PATH
+    ? resolve(process.env.ELECTRON_OVERRIDE_DIST_PATH)
+    : resolve(ROOT, 'node_modules/electron/dist');
   if (existsSync(resolve(dist, 'electron.exe'))) {
     return [`--config.electronDist=${dist}`];
   }
@@ -303,53 +319,18 @@ const REQUIRED_UNPACKED_ENTRIES = [
 /**
  * 打包**前置**闸口：确认目标目录当前没有被占用。
  *
- * 为什么必须前置（2026-10-02 事故根因）：electron-builder 的
- * `emptyDir(appOutDir)` 是**破坏性**的 —— 它先把 win-unpacked 删空，再 copyDir
- * 拷 Electron 运行时。若此刻目录里还有被占用的文件（最典型：应用自身正在从该
- * 目录运行），copyDir 会在第一个 unlink 上抛 `EBUSY: resource busy or locked`，
- * 于是留下一个「被掏空但没重建」的目录：exe/DLL 因被占用而幸存，其余全没了。
- * 而事后闸口 verifyArtifact() 排在 electron-builder **之后**，中途抛出就整段跳过，
- * 残骸因此无人拦截。
- *
- * 探测手段用 `renameSync`（同目录改名再改回）：Windows 上被内存映射的文件
- * open('r')/open('r+') 都会**成功**（不报错），只有改名/删除才报 EBUSY ——
- * 与 electron-builder 的 unlink 失败口径一致（实测：icudtl.dat 被占用时
- * open 均 OK、rename EBUSY；未占用文件 rename OK）。
+ * 判据实现在 `scripts/lock-guard.mjs`（可单独跑、可自检）：**主判据 = 有没有进程正从目标
+ * 目录运行**，`renameSync` 探测只作补充信号 —— 2026-10-09 实测纠偏：Windows 上「运行中的
+ * 映像（exe/dll）」与「被映射的数据文件」是**可改名、不可删除**的，而 emptyDir 做的是删除，
+ * 所以改名探测对最致命的占用形态完全瞎（当时能拦住全靠 `resources/app.asar` 恰好被运行中的
+ * 应用以「不含 FILE_SHARE_DELETE」的方式持有；残骸态没有它，闸口就会放行破坏性打包）。
+ * 输出目录与 `electron-builder.yml` 的 `directories.output` 同源，配置改了不会静默探错目录。
  *
  * 失败即阻断：宁可让用户先关掉应用，也不要在占用状态下开一次破坏性打包。
  */
-function assertOutputDirFree() {
-  const outDir = resolve(ROOT, 'dist/win-unpacked');
-  if (!existsSync(outDir)) return;
-  const locked = [];
-  for (const f of REQUIRED_RUNTIME_FILES) {
-    const p = join(outDir, f);
-    if (!existsSync(p)) continue;
-    const probe = `${p}.cs-lockprobe`;
-    try {
-      renameSync(p, probe);
-      renameSync(probe, p);
-    } catch (err) {
-      locked.push(`${f}（${err instanceof Error ? err.code ?? err.message : String(err)}）`);
-      try {
-        if (existsSync(probe) && !existsSync(p)) renameSync(probe, p);
-      } catch {
-        /* 回滚尽力而为 */
-      }
-    }
-  }
-  if (locked.length === 0) return;
-  throw new Error(
-    `目标目录被占用，已中止打包（避免 emptyDir 把产物掏空后 EBUSY 半途而废）：\n` +
-      locked.map((l) => `  · ${l}`).join('\n') +
-      `\n  多半是本程序正从 dist/win-unpacked 运行（含它拉起的引擎/MCP 子进程）。\n` +
-      `  请先完全退出本程序（含残留子进程）再重跑；或改用独立输出目录：\n` +
-      `    node node_modules/electron-builder/cli.js --config.directories.output=dist44 --win --dir`,
-  );
-}
 
 function verifyArtifact() {
-  const outDir = resolve(ROOT, 'dist/win-unpacked');
+  const outDir = appOutDirFrom(ROOT);
   if (!existsSync(outDir)) return;
   const missing = REQUIRED_RUNTIME_FILES.filter((f) => !existsSync(join(outDir, f)));
   missing.push(...REQUIRED_UNPACKED_ENTRIES.filter((f) => !existsSync(join(outDir, f))));
@@ -376,10 +357,21 @@ function verifyArtifact() {
 }
 
 try {
+  // 占用闸口第一道：排在**所有耗时前置检查之前** —— 本仓常态就是「应用正从
+  // dist/win-unpacked 运行」，而探测只要毫秒级；放最后等于让用户先等几分钟
+  // （typecheck + 构建 + 移动端构建）才被告知「请先关掉程序」。
+  if (SKIP_LOCK_GATE) {
+    console.warn(
+      '\n[dist] !! 已跳过输出目录占用闸口（--skip-lock-gate / DIST_SKIP_LOCK_GATE=1）：' +
+        '占用状态下打包可能留下「被掏空但没重建」的残骸',
+    );
+  } else {
+    assertOutputDirFree(ROOT);
+  }
   if (SKIP_CHECKS) {
     console.warn('\n[dist] !! 已跳过打包前检查（--skip-checks / DIST_SKIP_CHECKS=1）：产物未经类型与测试验证');
   } else {
-    await runNpmScript('打包前类型检查（含两道 AST 守卫）', 'typecheck');
+    await runNpmScript('打包前类型检查（含五道静态守卫）', 'typecheck');
     // 通用档：测试基建自检（秒级）。历史事故：Composer.goalRounds 用例全绿但
     // unhandled error 把退出码打成 1，让 pack:dir 每次必挂且极难定位。
     await run('打包前测试基建自检', VITEST_BIN, ['run', 'test/packGate.smoke.test.ts']);
@@ -398,12 +390,14 @@ try {
   // 移动端静态页面（产物 relay-server/mobile）必须与源码同步：mobile/dist 未跟踪、
   // 本脚本原先也不构建它，改了 mobile/src 不重跑就会静默打出旧手机端。
   await ensureMobileDist();
-  // computer-sidecar 预编译（带元数据、全用户同哈希防杀软误报）；失败仅告警不阻断。
+  // computer-sidecar 预编译（带元数据、全用户同哈希防杀软误报）。**编译失败即阻断**：
+  // 只有「系统找不到 csc.exe」（非 Windows 构建机）才是 exit 0 放行、留给用户机运行时编译。
   await run('computer-sidecar prebuild', 'scripts/build-sidecar.mjs', []);
   await ensureRelayDeps();
   // 破坏性步骤（electron-builder 会先 emptyDir 掏空 win-unpacked）之前的**最后一道**
-  // 前置闸口：目标目录被占用就当场阻断，绝不带着占用开一次会掏空产物的打包。
-  assertOutputDirFree();
+  // 前置闸口：上面几步耗时几分钟，用户完全可能在这期间把应用启动起来 —— 故再探一次
+  // （探测毫秒级，重复调用无副作用），绝不带着占用开一次会掏空产物的打包。
+  if (!SKIP_LOCK_GATE) assertOutputDirFree(ROOT);
   await run('electron-builder', ELECTRON_BUILDER_BIN, [...electronDistArgs(), ...builderArgs()]);
   // electron-builder 已清空并重建 win-unpacked：把 exe 旁数据目录权威指针补回来
   // （产物 zip/安装包在上一步已生成，不会带上本机专属指针）。
