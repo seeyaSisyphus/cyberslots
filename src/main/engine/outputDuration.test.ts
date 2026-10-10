@@ -243,7 +243,7 @@ describe('TurnOutputDurationTracker', () => {
     now = 1_000;
     t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'sub', status: 'in_progress' });
     now = 5_000;
-    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'sub', content: { progress: { tail: ['x'] } } });
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'sub', content: { progress: { line: 'x', tail: ['x'] } } });
     now = 6_000;
     t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
     now = 7_000;
@@ -272,7 +272,7 @@ describe('TurnOutputDurationTracker', () => {
       type: 'tool.upsert',
       turnId: 1,
       toolCallId: 'bg',
-      content: { background: true, progress: { tail: ['y'] } },
+      content: { background: true, progress: { line: 'y', tail: ['y'] } },
     });
     now = 5_000;
     t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
