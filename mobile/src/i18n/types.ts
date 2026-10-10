@@ -973,7 +973,15 @@ export interface MobileTranslations {
   sessUsageOutput: string;
   sessUsageBreakdown: string;
   sessUsageRace: string;
-  sessUsageLedgerIncluded: string;
+  sessUsageScopeLife: string;
+  sessUsageToday: string;
+  sessUsageTodayHint: string;
+  sessUsageWall: string;
+  sessUsageWallHint: string;
+  sessUsageTokPerSec: string;
+  sessUsageLedger: string;
+  sessUsageLedgerHint: string;
+  sessUsageCallsN: string;
   // Slash Menu
   slashKindCommand: string;
   slashKindSkill: string;
