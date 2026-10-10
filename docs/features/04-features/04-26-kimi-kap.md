@@ -36,4 +36,17 @@
 - **稳定性提醒**：kap-server 是 private 包、版本 0.1.0、WS 协议刚经 v2 breaking change，**无对外稳定承诺**——kimi CLI 升级可能破协议，靠 ACP 兜底 + 兼容审计监控；全部字段按 kimi-code 源码逐项核实，**尚未在真实 `kimi web` 上联调**
 - 实现：`src/main/engine/kimi/KapServerHost.ts`（server 生命周期 + detectKap）/ `KimiKapAdapter.ts`（REST+WS+事件映射）；`SessionManager.ts`（工厂选路 + capabilities 快照 + setSwarm）；`shared/types.ts`（SessionCapabilities/kimiChannel/KapDetection/swarm.update 事件/permission body/AppSettings.kimiPreferKap）；`engineConfigs.ts`（kimi 快照 kap 字段）；`index.ts`（启动检测 + 停机）；IPC `session:set-swarm`；渲染层 `chatStore`（setSwarm/swarm.update/能力门控）/ `Composer`（SwarmToggle 分流 + goal 能力门控）/ `PermissionSheet`（富正文区）/ `MessageItem`（token 展示门控）；新增依赖 `ws`（Electron 主进程无全局 WebSocket）；i18n `goalUnsupported`/`swarmNativeTag`
 
+## ⏳ kimi 升级时必查清单（挂账项）
+
+> 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。
+
+- **[ ] 1. 危险命令守卫（dangerous-command guard）在 yolo 档是否仍对 `rm -rf` 类命令强制逐条审批、「本会话总是允许」是否仍无法覆盖**（2026-10-09 挂账，用户报障「这个对话已经 yolo 模式为何一直弹出权限申请」） —— 影响「YOLO = 免审批」的产品承诺：kimi 会话选 YOLO 后，含 `rm -rf` 的 Bash 命令**仍逐条弹审批卡**。
+  - **现状（kimi-code 2.1.1 源码级核验；行号随版本漂移，按符号名搜）**：引擎权限策略链 `AgentPermissionPolicyService.policies`（`dist/main.mjs`）按序求值、**首个非 undefined 结果即返回**；`dangerous-command-ask`（`DangerousCommandAskPermissionPolicyService`）排在 `yolo-mode-approve` 与 `session-approval-history` **之前**。其 `evaluate` 对 **Bash** 工具命令做 shell 解析：`auto` 档**整条跳过**（`if mode === "auto" return`）；`yolo` 档对 `dangerous` 判定**仍返回 `{kind:"ask"}`**（仅 `unanalyzable` 判定被 yolo 放过）。`rm -rf` 的豁免面只有「操作数全落在 `/tmp` / `/temp`」（`RM_SAFE_TEMP_ROOTS`）——项目目录内的 `rm -rf _use`、`rm -rf _tmp_e2e_*` 等**全部命中 dangerous**。守卫可整体关闭：`config.toml` 的 `[permission] dangerous_command_guard = false`（env `KIMI_CODE_DANGEROUS_COMMAND_GUARD=false` 同义），默认开；非交互式引导（`bootstrap.args.nonInteractive`）下该守卫**不装入**策略链。
+  - **「本会话总是允许」对它无效的双重原因（均为引擎设计）**：① **策略链顺序** —— 危险命令的 `ask` 在 `session-approval-history` 被查询**之前**就已返回，会话级允许规则根本到不了这一步（决定性）；② Bash 的会话规则是**命令字面量 pattern**（`literalRulePattern(name, args.command)`），命令文本一变即不匹配。
+  - **精确反例（真机，2026-10-09，会话 `d58a8a60`「qoder工具调用报错」，engine session `session_6b66f875`）**：引擎 `/status` 实报 `permission:"yolo"`（客户端 sessions.json 同为 yolo，两侧一致）；会话内多轮清理类命令（跑测试后清 `_use` / `_acc` / `_tmp_e2e_*`）——消息库 **18 张审批卡 18/18 含 `rm -rf`**（无一张是不含 rm -rf 的命令）；用户点「本会话总是允许」16 次、「允许」2 次，卡片照旧逐条弹出。**非本端缺陷**：适配器如实投射引擎挂起的 approvals（`surfaceApproval`），引擎侧确实在问。
+  - **底线（已保证）**：本端**不做**任何自动批准/静默丢弃 —— yolo 下卡面如实弹出、可正常应答（`answerPermission` → `POST /sessions/{id}/approvals/{id}`）；「切到 auto/yolo 时挂起审批卡自动放行一次」的既有设置联动不受影响（那是**档位热切**的一次性放行，不是对 dangerous 的特例）。
+  - **反直觉点（如实向用户解释）**：kimi 引擎里 **auto 档比 yolo 档更宽松** —— auto 被视作「无人可问」而整条跳过守卫（连 `rm -rf` 也放行，代价是 `AskUserQuestion` 被引擎禁用）；yolo 反而保留危险命令确认。选 YOLO 仍见审批卡属引擎语义，不是档位没生效。
+  - **用户可选应对（均已核实；本端零代码改动）**：① `~/.kimi-code/config.toml` 加 `[permission]` `dangerous_command_guard = false` 后重启 kimi 服务 —— yolo 下不再弹（代价：危险命令再无引擎侧确认）；② 会话档位切「全自动（auto）」—— 守卫整条跳过（代价：模型不能再向用户提问）；③ 保持现状，把弹卡当 `rm -rf` 的最后一道保险。
+  - **升级后怎么做**：① 在新版包内搜符号 `DangerousCommandAskPermissionPolicyService` / `dangerous-command-ask`，核验 `evaluate` 的 yolo 分支是否仍对 `dangerous` 返回 ask、auto 是否仍整条跳过；② 核验策略链顺序（`dangerous-command-ask` 与 `yolo-mode-approve` / `session-approval-history` 的相对位置）；③ 核验 `permission.dangerousCommandGuard` 配置键与 `KIMI_CODE_DANGEROUS_COMMAND_GUARD` env 是否仍存在、豁免面（`RM_SAFE_TEMP_ROOTS`）是否扩大；④ 上游若改为「yolo 跳过 dangerous」或「会话允许可覆盖 dangerous」——本端**零代码改动**即自动生效（卡不再弹），届时摘除本条挂账并把「auto 比 yolo 宽松」段从本文件 / `index.md` 删掉（**不留已不存在行为的描述**）；⑤ 上游若新增按项目/目录的豁免面，再评估是否在设置页暴露开关。
+
 > [← 返回总览](../index.md)
