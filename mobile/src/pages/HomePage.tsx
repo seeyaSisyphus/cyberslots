@@ -11,7 +11,7 @@ import { ArrowUpRight, ChevronDown, CircleHelp, GitBranch, MessageSquare, Pencil
 import { useForeground } from '../hooks/useForeground';
 import type { EngineInfo, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteRaceGroup, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
-import { client } from '../store/remoteStore';
+import { client, refreshAllOnNavigate } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
 import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps, sortSessions, type SessionSortKey } from '../components/sessionTree';
@@ -1452,7 +1452,9 @@ export default function HomePage(): JSX.Element {
   // 需要最新状态。仅挂载期 fetch 不在此处（effect ③ 已覆盖，且本 effect 随
   // refreshAll 身份变化重跑，直接 fetch 会跟着 state 抖动连发）。
   useEffect(() => {
-    void refreshAll('home-mount');
+    // 导航期挂载刷新走「数据新鲜度」判据：页面间跳转不改变服务端状态，
+    // 而每次跳转都全量打 7 个请求是突发量的第一大来源（见 refreshAllOnNavigate 注释）。
+    refreshAllOnNavigate('home-mount');
   }, [refreshAll]);
 
   // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）——此前只接了

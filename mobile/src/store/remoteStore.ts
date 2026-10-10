@@ -765,6 +765,7 @@ export const useRemoteStore = create<RemoteStore>()(
         // （`handleManualRefresh` 里 `listRes.value === true`）。用户在限流下等到的必须是
         // **如实的失败**，不能因为主列表恰好落地就冒认成功。
         const ok = [sR, aR, apR, nR, cR, stR].every((r) => r.ok);
+        if (ok) lastRefreshAllOkAt = Date.now();
         if (!linkDown) {
           void get().refreshRaces(); // 重连/回前台全量刷新时同步赛马投影，避免 RacePage 短暂空态。
           void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
@@ -1838,6 +1839,41 @@ export function emitRefreshReasons(): void {
 /** 仅供单测：清掉触发源计数。 */
 export function __resetRefreshReasonsForTest(): void {
   for (const k of Object.keys(refreshReasonCounts)) delete refreshReasonCounts[k];
+}
+
+/** 上次 refreshAll **成功落地**的时刻（数据新鲜度判据，见 refreshAllOnNavigate）。 */
+let lastRefreshAllOkAt = 0;
+
+/** 导航期挂载刷新：只在数据不可用或已陈旧时才真打。
+ *
+ *  为什么需要（2026-10-09 真机归因，数据说话）：`home-mount` / `session-mount` 是
+ *  refreshAll 的**第一大来源** —— 某次 73 次里占 64 次（88%）。真机实测一条 17 分钟
+ *  连接上有 **67 次 refreshAll，其中 37 次间隔 <3 秒**（p50 仅 2.6 秒），扇出
+ *  `settings.getPublic/cron.list/notification.list/approval.list` 全部同步激增，
+ *  并在 18:08 打出一个 **71 次被限流的窗口**。
+ *  根因不是"用户乱点"：`App.tsx` 的路由容器带 `key={route.page}`，**任何**路由跳转
+ *  （用户点进会话，或 `session.create` / `session.forkToEngine` / `session.setArchived`
+ *  这类程序化跳转）都会让整棵子树卸载重挂载，于是 mount effect 每次导航都无条件打
+ *  一轮 7 个请求 —— 而「在页面间导航」**并不改变服务端状态**，数据是几秒前刚拉的。
+ *
+ *  真正需要补数据的三条通道都已存在且不受影响：
+ *   · 冷启动 / F5：`sessionsLoaded` 不在 persist 白名单里，重载后必为 false → 这里放行；
+ *   · 断线重连：`client.onRefresh` → `scheduleAutoRefreshAll('auth-ok')`；
+ *   · 回前台：`useForeground` → `refreshAll('foreground')`。
+ *  实时更新另有 `session.updated` / `session.listChanged` 推送覆盖，故导航期的全量刷新
+ *  只是**冗余兜底**，跳过它不损失正确性。 */
+const NAVIGATE_REFRESH_MAX_AGE_MS = 60_000;
+
+export function refreshAllOnNavigate(reason: string): void {
+  const st = useRemoteStore.getState();
+  if (!st.sessionsLoaded || Date.now() - lastRefreshAllOkAt > NAVIGATE_REFRESH_MAX_AGE_MS) {
+    void st.refreshAll(reason);
+  }
+}
+
+/** 仅供单测：清掉数据新鲜度判据的模块级状态。 */
+export function __resetNavigateRefreshForTest(): void {
+  lastRefreshAllOkAt = 0;
 }
 
 /** 自动触发源入口。`reason` 是**归因口径**的一部分，不要漏传（漏了会记为 unknown）。 */
