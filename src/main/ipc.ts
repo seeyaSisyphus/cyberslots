@@ -342,6 +342,9 @@ export function registerIpc(
   handle(IPC.sessionTowerBranches, (_e, sessionId: string) =>
     sessions.towerBranchesFor(sessionId),
   );
+  // 塔收件箱（`.tower/comms/inbox/*.md` 只读投影）。同样刻意**不** ensureRuntime：
+  // 纯读盘，用户点开收件箱时引擎可能还没起。**绝不标已读**（见 shared/types 的红线）。
+  handle(IPC.sessionTowerInbox, (_e, sessionId: string) => sessions.towerInboxFor(sessionId));
   handle(IPC.sessionMarkRead, (_e, sessionId: string) => {
     sessions.markRead(sessionId);
     // 会话被查看/标记已读 = 关联通知在源头上已消费，通知中心同步回显。

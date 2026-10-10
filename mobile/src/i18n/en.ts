@@ -373,8 +373,52 @@ export const en: MobileTranslations = {
   towerRailIdle: 'on · no missions yet',
   towerRailNoBoard: 'The tower is on but not initialized yet — the mission board appears after it plans its first missions.',
   towerInboxCount: '{n} inbox messages',
-  towerMoreMissions: '{n} more missions…',
+  // Inbox viewer (read-only): the count opens the full bodies.
+  towerInboxTitle: 'Tower inbox',
+  towerInboxLoading: 'Loading…',
+  towerInboxEmpty: 'The inbox is empty — the tower has not received any messages.',
+  towerInboxNotInit: 'No tower has been started in this repo yet (no inbox directory).',
+  towerInboxUnreadable: 'Reading the inbox failed (permissions or disk).',
+  towerInboxOmitted: '{n} older messages not shown (per-view limit).',
+  // Board sections + task progress (isomorphic with desktop TowerRail: section header +
+  // count pill + progress). The mission list is uncapped, so there is no "N more" string.
+  towerSectionMissions: 'Missions',
+  towerSectionRoster: 'Roster',
+  towerSectionReview: 'Review gate',
+  towerBlocker: 'Blocked on',
+  towerBlockerMore: 'Blocked on ({n} total)',
+  towerRosterDied: 'died',
+  towerRosterStopped: 'stopped',
+  towerFindingsCount: '{n} findings',
+  towerSnapshotAge: 'Data as of {age} ago',
+  towerSnapshotHint: 'Expand to refresh',
   towerRailReport: 'Report',
+  // Write actions (toggle / teardown): same capability as desktop, but each write goes
+  // through a second confirmation (high mis-tap rate on touch; turning the tower on does
+  // a `git checkout -b` away from your main checkout). Plain text — ConfirmDialog does
+  // not render Markdown.
+  towerEnter: 'Turn on',
+  towerExit: 'Turn off',
+  towerTeardown: 'Tear down…',
+  towerBusyHint: 'Tower busy — teardown unavailable',
+  // Switch-row state pill (isomorphic with the Plan / Goal switch rows: state, not action).
+  towerSwitchOn: 'ON',
+  towerSwitchOff: 'OFF',
+  towerEnterConfirmTitle: 'Turn on tower mode?',
+  towerEnterConfirmBody:
+    'A tower is a workspace-level singleton: only one session can hold it per repo.\n\nThe base branch is your current branch — every mission forks from it and merges back into it, and your main checkout must stay on it while the tower runs, otherwise the tower refuses to merge.\n\nTurn it on?',
+  towerExitConfirmTitle: 'Exit tower mode?',
+  towerExitConfirmBody:
+    'This only exits tower mode: mission checkouts are not removed and branches are not deleted; mission records are kept (use "Tear down" to remove the checkouts). You can turn it back on later.',
+  towerTeardownConfirmTitle: 'Tear down the tower?',
+  towerTeardownConfirmBody:
+    'Have the tower remove the per-mission checkouts. Branches and mission records are kept; running members and dirty checkouts are protected.',
+  // Death explanations: desktop puts these on a hover Tip; mobile opens them by
+  // **tapping the label** (touch has no hover, so the explanation needs its own exit).
+  towerRosterDiedHint:
+    'This member died unexpectedly (not stopped by the user). The tower should diagnose the cause before reviving it — a blind revive fails again and destroys the death scene.',
+  towerRosterStoppedHint:
+    'This member was stopped by the user (dead by intent). The tower will not revive it or reassign its mission.',
   towerDismissToast: 'Notice hidden, will reappear when the tower makes progress',
   "towerDegrade_not-initialized": 'The tower is not initialized yet — the mission board appears after it plans its first missions.',
   "towerDegrade_owned-by-other-session": "This workspace's tower belongs to another session. A tower is a workspace-level singleton — only one session can hold it at a time. Check it there.",

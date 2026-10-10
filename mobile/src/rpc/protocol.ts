@@ -935,6 +935,29 @@ export interface RemoteTowerSnapshot {
   readAt: number;
 }
 
+/**
+ * 塔收件箱 —— 桌面 `TowerInboxView` / `TowerInboxMessage` 的同构拷贝
+ *（字段与桌面逐项对齐，`check-reuse.mjs` 的 R3 parity 校验两侧声明一致）。
+ *
+ * 语义见桌面侧注释：塔的内部协议通信（`TowerSend` → `TowerInbox`），落盘在
+ * `.tower/comms/inbox/*.md`，引擎永久保留作 audit trail。**只读，绝不标已读**。
+ */
+export interface RemoteTowerInboxMessage {
+  file: string;
+  from: string;
+  to: string;
+  subject: string;
+  sentAt: string;
+  body: string;
+}
+
+export interface RemoteTowerInboxView {
+  ok: boolean;
+  reason?: 'not-initialized' | 'unreadable';
+  messages: RemoteTowerInboxMessage[];
+  omitted: number;
+}
+
 export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
    *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的

@@ -61,6 +61,7 @@ import type {
   WorkflowAgentTranscript,
   TowerSnapshot,
 TowerBranchList,
+  TowerInboxView,
 } from './types';
 import type { DevicePerformanceMetrics } from './deviceMetrics';
 import type { RemoteFsListing } from './remote';
@@ -118,6 +119,7 @@ export const IPC = {
   sessionSetTower: 'session:set-tower',
   sessionTowerSnapshot: 'session:tower-snapshot',
   sessionTowerBranches: 'session:tower-branches',
+  sessionTowerInbox: 'session:tower-inbox',
   sessionMarkRead: 'session:mark-read',
   sessionSetArchived: 'session:set-archived',
   sessionSetPinned: 'session:set-pinned',
@@ -1472,6 +1474,10 @@ export interface CyberSlotsApi {
    *  **本地分支** + 当前分支；失败态经 `TowerBranchList.reason` 如实区分，
    *  **绝不谎报空列表**（那会让用户以为仓库干净，转而去别处找原因）。 */
   sessionTowerBranches(sessionId: string): Promise<TowerBranchList>;
+  /** 塔收件箱（`.tower/comms/inbox/*.md` 的只读投影，最新在前）。
+   *  **只读、绝不标已读** —— 引擎的已读水位线只由 `TowerInbox` 工具推进；
+   *  本程序代读若顺手标已读会绕过 worker 的「未读未清不得 completed」闸门。 */
+  sessionTowerInbox(sessionId: string): Promise<TowerInboxView>;
   sessionMarkRead(sessionId: string): Promise<void>;
   /** 归档/还原：归档仅从侧栏隐藏，数据与引擎会话全保留（区别于删除）。 */
   sessionSetArchived(sessionId: string, archived: boolean): Promise<void>;

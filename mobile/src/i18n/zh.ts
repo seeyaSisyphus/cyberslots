@@ -374,8 +374,51 @@ export const zh: MobileTranslations = {
   towerRailIdle: '已开启 · 尚无任务',
   towerRailNoBoard: '塔已开启，尚未初始化 —— 塔第一次规划任务后这里会出现任务看板。',
   towerInboxCount: '收件箱 {n} 条消息',
-  towerMoreMissions: '还有 {n} 个任务…',
+  // 收件箱查看器（只读）：条数点开读全文。在此之前只有条数、没有读取入口。
+  towerInboxTitle: '塔收件箱',
+  towerInboxLoading: '读取中…',
+  towerInboxEmpty: '收件箱是空的 —— 塔还没收到任何消息。',
+  towerInboxNotInit: '这个仓库还没开过塔（没有收件箱目录）。',
+  towerInboxUnreadable: '读取收件箱失败（权限或磁盘问题）。',
+  towerInboxOmitted: '另有 {n} 条更早的消息未显示（单次展示上限）。',
+  // 看板分组与任务进度（与桌面 TowerRail 同构：分组标题 + 计数胶囊 + 进度）。
+  // 任务列表**不设上限**，故无「还有 N 个任务…」这类截断文案。
+  towerSectionMissions: '任务',
+  towerSectionRoster: '成员',
+  towerSectionReview: '评审闸门',
+  towerBlocker: '卡在',
+  towerBlockerMore: '卡在（共 {n} 条）',
+  towerRosterDied: '意外死亡',
+  towerRosterStopped: '已停止',
+  towerFindingsCount: '发现 {n} 条',
+  towerSnapshotAge: '数据截至 {age} 前',
+  towerSnapshotHint: '展开即刷新',
   towerRailReport: '汇报',
+  // 写动作（开关塔 / 收尾）：手机端与桌面同能力，但每个写动作前都过二次确认
+  // （触屏误触率高；开塔会 git checkout -b 切走主检出）。正文与桌面同一套事实口径，
+  // **纯文本**（ConfirmDialog 不渲染 Markdown，写 ** 会原样显示）。
+  towerEnter: '开塔',
+  towerExit: '关塔',
+  towerTeardown: '收尾…',
+  towerBusyHint: '塔在跑，暂不可收尾',
+  // 开关行的状态胶囊（与 Plan / Goal 开关行同构：显示状态而非动作）。
+  towerSwitchOn: '已开启',
+  towerSwitchOff: '已关闭',
+  towerEnterConfirmTitle: '开启塔模式？',
+  towerEnterConfirmBody:
+    '塔是工作区级单例：一个仓库同时只能有一个会话持塔。\n\n基准分支取「当前分支」——所有任务从它派生、也合并回它；塔运行期间主检出需停在该分支上，否则塔会拒绝合并。\n\n确定开启？',
+  towerExitConfirmTitle: '退出塔模式？',
+  towerExitConfirmBody:
+    '只退出塔模式：不拆各任务的检出目录、不删分支，任务记录保留（要拆检出请用「收尾」）。之后可以再开。',
+  towerTeardownConfirmTitle: '收尾（拆除塔）？',
+  towerTeardownConfirmBody:
+    '让塔拆除各任务的检出目录。分支与任务记录保留；在跑成员与有未提交改动的检出受保护。',
+  // 成员死亡的长解释：桌面挂在 hover Tip 上，手机端改为**点按标签弹出**
+  // （触屏没有 hover，解释必须另有出口，否则只剩一个看不懂的词）。
+  towerRosterDiedHint:
+    '该成员意外死亡（非用户停止）。塔应先诊断死因再决定是否恢复 —— 盲目复活会再次失败并破坏现场。',
+  towerRosterStoppedHint:
+    '该成员被用户手动停止（死得其所）。塔不会自动复活它，也不会改派它的任务。',
   towerDismissToast: '提示已暂时隐藏，塔有进展时会自动出现',
   "towerDegrade_not-initialized": '塔尚未初始化 —— 塔第一次规划任务后这里会出现任务看板。',
   "towerDegrade_owned-by-other-session": '此工作区的塔属于另一个会话。塔是工作区级单例，同一时间只能有一个会话持有；请到那边查看。',

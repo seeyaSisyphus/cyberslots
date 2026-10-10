@@ -31,7 +31,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import type { SessionStatus } from '@shared/types';
+import type { SessionStatus, TowerSnapshot } from '@shared/types';
 
 import TowerRail from './TowerRail';
 import { useChatStore } from '../store/chatStore';
@@ -135,5 +135,77 @@ describe('TowerRail · 塔忙判据（条件 hook 回归）', () => {
 
     expect(teardownButton(container).disabled).toBe(false);
     expect(container.textContent).toContain('汇报');
+  });
+});
+
+/** 看板快照（任务行 + 成员行各一条，够覆盖两处混排行）。 */
+function snap(): TowerSnapshot {
+  return {
+    status: 'ok',
+    base: 'main',
+    missions: [
+      {
+        id: 'M1', title: 'usage token caliper audit', kind: 'build', status: 'active',
+        branch: 'b1', worktree: 'wt-1', deps: [], tasksDone: 0, tasksTotal: 6, tasksDropped: 0, blockerCount: 0,
+      },
+    ],
+    roster: [{ name: 'survey-ustk', kind: 'worker', missionId: 'M1', died: false, stoppedByUser: false }],
+    reviewGate: [],
+    inboxCount: 0,
+    findingsCount: 0,
+    readAt: Date.now(),
+  };
+}
+
+/**
+ * 数据行的**基线对齐**契约（2026-10-09 用户实拍：「M1、0/6 没和其他的水平对齐」）。
+ *
+ * 行内混排了等宽（id / 进度）与无衬线（标题 / 状态）两种字体，二者 ascent/descent
+ * 比例不同：固定 `leading-[18px]` + `items-center` 只把**行盒**居中，实测基线仍差
+ * 约 2px（截图逐像素量过：M1 基线 y=17、状态基线 y=19）。故行容器必须 `items-baseline`。
+ *
+ * jsdom 无布局引擎（量不到像素），只能钉住**产生该几何的类名** —— 这与仓内既有
+ * UI 契约测试同手法（如 `MessageBubble.bubblePadding` 钉 `px-3`/`py-2.5`）。
+ */
+describe('TowerRail · 数据行基线对齐', () => {
+  beforeEach(() => {
+    SID = `s-tower-rail-align-${++sidSeq}`;
+    useChatStore.setState({ settings: { language: 'zh' } as never, sessions: [], ui: {}, dismissedTower: {} });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) root.unmount();
+    document.body.innerHTML = '';
+  });
+
+  /** 取含指定文本的元素所在的行容器。 */
+  function rowOf(container: HTMLElement, text: string): HTMLElement {
+    const cell = [...container.querySelectorAll('span')].find((s) => s.textContent?.trim() === text);
+    if (!cell?.parentElement) throw new Error(`未找到文本为「${text}」的单元格：看板未渲染或结构漂移`);
+    return cell.parentElement;
+  }
+
+  it('★ 任务行：items-baseline（不是 items-center），表情槽保留 self-center', () => {
+    setSession('idle', { towerSnapshot: snap() });
+    const { container } = mount();
+    // 正向锚点：看板确实渲染（否则下面查不到行会空过）
+    expect(container.textContent).toContain('任务');
+    expect(container.textContent).toContain('M1');
+
+    const row = rowOf(container, 'M1');
+    expect(row.className).toContain('items-baseline');
+    expect(row.className).not.toContain('items-center');
+    // 表情无基线语义，必须继续光学居中（否则基线对齐会把它拽到基线上）
+    expect((row.firstElementChild as HTMLElement).className).toContain('self-center');
+  });
+
+  it('★ 成员行：同样 items-baseline（等宽 + 无衬线混排）', () => {
+    setSession('idle', { towerSnapshot: snap() });
+    const { container } = mount();
+    expect(container.textContent).toContain('成员');
+
+    const row = rowOf(container, 'survey-ustk');
+    expect(row.className).toContain('items-baseline');
+    expect(row.className).not.toContain('items-center');
   });
 });

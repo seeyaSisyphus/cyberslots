@@ -11,6 +11,8 @@ import { BrandSpinner } from './BrandSpinner';
 import { SubagentApplyStatusLine } from './SubagentApplyStatusLine';
 import { MobileSelect } from './SelectSheet';
 import { Sheet } from './Sheet';
+import { ConfirmDialog } from './ConfirmDialog';
+import { TowerGlyph } from './TowerPill';
 import { Cpu, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 
 import { effortLabel, fmtTokens } from '@shared/format';
@@ -1109,5 +1111,93 @@ export function ModeSwitch({ sessionId, runtime, onToast }: { sessionId: string;
         Plan
       </button>
     </div>
+  );
+}
+
+/**
+ * TowerSwitch — 塔模式开关（kimi 原生 `tower_mode`），与 Plan / Goal 开关同区。
+ *
+ * ## 为什么开关不在塔行条里
+ *
+ * 行条的可见性由 `@shared/towerRail` 判定：**塔已开启才渲染**（塔关着时没有看板可
+ * 展示）。所以「开塔」在行条里**永远点不到** —— 开关必须有一处常驻可达面。桌面把
+ * 它放在 Composer 工具条（`TowerToggle`），手机端放在 ＋ 菜单（本组件），
+ * 行条那边只留「汇报 / 收尾」。**两端同一分工**。
+ *
+ * ## 二次确认
+ *
+ * 开关都是写动作，而开塔会让引擎在当前分支上建立塔基准（`git checkout -b` 切走
+ * 主检出，可能把未提交改动带进新分支）—— 触屏误触率高，故必须过应用内确认
+ * （契约 127：禁原生 confirm/alert）。**base 不在此选择**：主进程按「当前分支」
+ * 解析（与官方 TUI `/tower on`、Web 🗼 同口径），分支选择器留在桌面。
+ */
+export function TowerSwitch({
+  capable,
+  active,
+  onSetTower,
+}: {
+  /** 引擎是否有原生塔面（`capabilities.tower` 投影）。false = 整行不渲染 ——
+   *  能力判定走投影单一真源，本组件不猜引擎（契约 311）。 */
+  capable: boolean;
+  active: boolean;
+  onSetTower?: (active: boolean) => void;
+}): JSX.Element | null {
+  const t = useT();
+  // hook 必须在 early return 之前（hooks-guard 硬拦）。
+  const [pending, setPending] = useState<'enter' | 'exit' | null>(null);
+  if (!capable || !onSetTower) return null;
+
+  return (
+    <>
+      <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+          <span style={{ color: active ? 'var(--accent)' : 'var(--ink-soft)' }}>
+            <TowerGlyph size={14} />
+          </span>
+        </span>
+        <span className="min-w-0 flex-1 text-ink">{t('towerRailTitle')}</span>
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            setPending(active ? 'exit' : 'enter');
+          }}
+          className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+          style={{
+            borderColor: active ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+            background: active ? 'var(--accent)' : 'var(--bg-panel)',
+            color: active ? '#fff' : 'var(--ink-faint)',
+          }}
+        >
+          {active ? t('towerSwitchOn') : t('towerSwitchOff')}
+        </button>
+      </div>
+
+      {/* 开塔确认：把「基准分支取当前分支」与后果讲清（见上方注释）。 */}
+      <ConfirmDialog
+        open={pending === 'enter'}
+        portal
+        title={t('towerEnterConfirmTitle')}
+        message={t('towerEnterConfirmBody')}
+        confirmLabel={t('towerEnter')}
+        onConfirm={() => {
+          setPending(null);
+          onSetTower(true);
+        }}
+        onClose={() => setPending(null)}
+      />
+      {/* 关塔确认：只退出塔模式，不拆检出、不删分支（要拆用行条的「收尾」）。 */}
+      <ConfirmDialog
+        open={pending === 'exit'}
+        portal
+        title={t('towerExitConfirmTitle')}
+        message={t('towerExitConfirmBody')}
+        confirmLabel={t('towerExit')}
+        onConfirm={() => {
+          setPending(null);
+          onSetTower(false);
+        }}
+        onClose={() => setPending(null)}
+      />
+    </>
   );
 }

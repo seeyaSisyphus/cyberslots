@@ -39,6 +39,8 @@ import {
   type TowerRailView,
 } from '@shared/towerRail';
 import { fmtDurationShort } from '@shared/format';
+import { sameDay, two } from '@shared/dates';
+import type { TowerInboxView } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
@@ -46,6 +48,7 @@ import { BrandSpinner } from './brand';
  *  避免两处画两个版本导致视觉漂移。 */
 import TowerGlyph from './TowerGlyph';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import DialogFrame from './DialogFrame';
 import { Tip } from './Tip';
 
 /** 行条可见性（由 TopRails 调用，参与容器空壳守卫）。
@@ -93,6 +96,10 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   // 注释声明的禁忌。**仅在有快照时挂定时器**（无快照不显示年龄，不必空跑），
   // 卸载清理。Hook 无条件顶层执行（hooks-guard 硬性守卫），绝不放进条件分支。
   const [nowTick, setNowTick] = useState(() => Date.now());
+  // 收件箱查看器：条数可点开（在此之前只有条数、没有任何读取入口 —— 那个数字是死路）。
+  // **只读**：不推进引擎的已读水位线（见 shared/types 的 TowerInboxMessage 红线）。
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inbox, setInbox] = useState<TowerInboxView | null>(null);
   const hasAge = snapshot?.status === 'ok';
   useEffect(() => {
     if (!hasAge) return;
@@ -113,6 +120,17 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   const ageMs = towerSnapshotAgeMs(snapshot, nowTick);
   const counts = view.counts;
   const segments = towerStatusSegments(counts);
+
+  /** 打开收件箱查看器（**只读**）。失败也把弹层打开并如实说明原因 ——
+   *  静默不弹会让用户以为「点了没反应」。 */
+  const openInbox = (): void => {
+    setInboxOpen(true);
+    setInbox(null);
+    void window.cyberslots
+      .sessionTowerInbox(sessionId)
+      .then((v) => setInbox(v))
+      .catch(() => setInbox({ ok: false, reason: 'unreadable', messages: [], omitted: 0 }));
+  };
 
   /** 投递塔的官方提示词（与 kimi TUI/Web 的 `/tower status` 同款自然语言投递）：
    *  塔的 mission 数据没有 REST 面，官方两个客户端都是「让 agent 自己去调 TowerStatus」，
@@ -196,7 +214,13 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
               <TowerSection title={t('towerSectionMissions')} n={counts.total}>
                 {snapshot?.missions.map((m) => (
                   <div key={m.id}>
-                    <div className="flex items-center gap-2 py-0.5">
+                    {/* ⚠ 行内对齐用 `items-baseline`（**不是** `items-center`）：本行混了
+                        等宽（id / 进度）与无衬线（标题 / 状态）两种字体，二者 ascent/descent
+                        比例不同 —— 固定 `leading-[18px]` + `items-center` 只把**行盒**居中，
+                        基线仍差约 2px（2026-10-09 用户实拍：「M1、0/6 没和其他的水平对齐」）。
+                        基线对齐后四列文字落在同一条水平线上。表情槽保留 `self-center`：
+                        表情无基线语义，不参与基线对齐，仍需光学居中。 */}
+                    <div className="flex items-baseline gap-2 py-0.5">
                       <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
                         {towerStatusEmoji(m.status)}
                       </span>
@@ -240,8 +264,9 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                 <TowerSection title={t('towerSectionRoster')} n={view.snapshot.roster.length}>
                   {view.snapshot.roster.map((r) => {
                     const unexpected = rosterUnexpectedDeath(r);
+                    // 同任务行：等宽 + 无衬线混排必须走基线对齐（见上方长注释）。
                     return (
-                      <div key={r.name} className="flex items-center gap-2 py-0.5">
+                      <div key={r.name} className="flex items-baseline gap-2 py-0.5">
                         <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
                           {r.died ? (r.stoppedByUser ? '🛑' : '💀') : '●'}
                         </span>
@@ -280,7 +305,8 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
               {view.snapshot && view.snapshot.reviewGate.length > 0 && (
                 <TowerSection title={t('towerSectionReview')} n={view.snapshot.reviewGate.length}>
                   {view.snapshot.reviewGate.map((g) => (
-                    <div key={g.target} className="flex items-center gap-2 py-0.5">
+                    // 同任务行：等宽 + 无衬线混排必须走基线对齐（见上方长注释）。
+                    <div key={g.target} className="flex items-baseline gap-2 py-0.5">
                       <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
                         {reviewGateClean(g.status) ? '✓' : '!'}
                       </span>
@@ -309,7 +335,14 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                     // **「条消息」不是「条未读」**：塔自身的已读水位线在引擎侧不可得
                     //（caller 名 tower 不在 roster，markInboxRead 静默返回），
                     // 写「未读」就是造假。
-                    <span>{t('towerInboxCount', { n: view.snapshot.inboxCount })}</span>
+                    <Tip content={t('towerInboxOpenHint')}>
+                      <button
+                        onClick={openInbox}
+                        className="rounded underline decoration-dotted underline-offset-2 transition hover:text-ink"
+                      >
+                        {t('towerInboxCount', { n: view.snapshot.inboxCount })}
+                      </button>
+                    </Tip>
                   )}
                   {view.snapshot.findingsCount > 0 && (
                     <span>{t('towerFindingsCount', { n: view.snapshot.findingsCount })}</span>
@@ -357,8 +390,83 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
           </div>
         </div>
       </CollapsibleGroup>
+
+      {/* 收件箱查看器（**只读**）：读 `.tower/comms/inbox/*.md` 的正文。
+          在此之前 UI 只显示条数、**没有任何读取入口** —— 那个数字是死路
+          （2026-10-10 用户实问「收到消息我能查看吗？怎么查看？」）。
+          只读是硬边界：不写盘、**不推进引擎的已读水位线**（那只有 TowerInbox 工具能做，
+          代读标已读会绕过 worker 的「未读未清不得 completed」闸门）。 */}
+      <DialogFrame
+        open={inboxOpen}
+        onClose={() => setInboxOpen(false)}
+        closeOnBackdrop
+        ariaLabel={t('towerInboxTitle')}
+        className="flex max-h-[76vh] w-[560px] flex-col rounded-2xl border border-line bg-bg p-4 shadow-2xl"
+      >
+        <div className="mb-2 flex items-center gap-2">
+          <span className="shrink-0 text-accent">
+            <TowerGlyph size={14} />
+          </span>
+          <span className="text-sm font-semibold text-ink">{t('towerInboxTitle')}</span>
+          <span className="flex-1" />
+          <button
+            onClick={() => setInboxOpen(false)}
+            aria-label={t('close')}
+            className="grid h-6 w-6 shrink-0 place-items-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <X size={13} />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 space-y-2 overflow-auto">
+          {inbox === null ? (
+            <div className="text-[12px] text-ink-faint">{t('towerInboxLoading')}</div>
+          ) : !inbox.ok ? (
+            <div className="text-[12px] leading-5 text-ink-faint">
+              {t(inbox.reason === 'not-initialized' ? 'towerInboxNotInit' : 'towerInboxUnreadable')}
+            </div>
+          ) : inbox.messages.length === 0 ? (
+            <div className="text-[12px] text-ink-faint">{t('towerInboxEmpty')}</div>
+          ) : (
+            <>
+              {inbox.messages.map((m) => (
+                <div key={m.file} className="rounded-lg border border-line/60 bg-bg-input px-3 py-2">
+                  <div className="flex flex-wrap items-baseline gap-x-2 text-[11px] leading-[16px] text-ink-faint">
+                    <span className="font-mono text-ink-soft">{m.from}</span>
+                    <span>→</span>
+                    <span className="font-mono text-ink-soft">{m.to}</span>
+                    <span className="flex-1" />
+                    <span className="tabular-nums">{fmtInboxTime(m.sentAt)}</span>
+                  </div>
+                  <div className="mt-0.5 text-[12px] font-medium leading-[18px] text-ink">{m.subject}</div>
+                  {m.body && (
+                    <pre className="mt-1 whitespace-pre-wrap break-words font-sans text-[11.5px] leading-5 text-ink-soft">
+                      {m.body}
+                    </pre>
+                  )}
+                </div>
+              ))}
+              {/* 截断**如实标注**（契约 345）：绝不静默少给几条。 */}
+              {inbox.omitted > 0 && (
+                <div className="text-[11px] leading-[16px] text-ink-faint">
+                  {t('towerInboxOmitted', { n: inbox.omitted })}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </DialogFrame>
     </div>
   );
+}
+
+/** 收件箱消息时间：今天只出 `HH:mm`，跨天补 `MM-DD`；解析失败原样透出
+ *  （**不编造时间** —— 读不到就说读不到）。 */
+function fmtInboxTime(iso: string): string {
+  const d = new Date(iso);
+  const ts = d.getTime();
+  if (Number.isNaN(ts)) return iso || '—';
+  const hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  return sameDay(ts, Date.now()) ? hm : `${two(d.getMonth() + 1)}-${two(d.getDate())} ${hm}`;
 }
 
 /** 分组标题行 + 计数胶囊 + 刚性列内容（照 TeamRosterCard 的排版手法）。

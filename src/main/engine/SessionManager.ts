@@ -19,6 +19,7 @@ import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, Engin
   WorkflowAgentTranscript,
   TowerSnapshot,
   TowerBranchList,
+  TowerInboxView,
 } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, planModeSupported } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
@@ -52,6 +53,7 @@ import { compatAudit } from './compatAudit';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
 import { readTowerSnapshot } from '../tower/towerSnapshot';
+import { readTowerInbox } from '../tower/towerInbox';
 import { readTowerBranches } from '../tower/towerBranches';
 import { MessageStore } from './messageStore';
 import type { FoldCtx } from '@shared/messageFold';
@@ -5022,6 +5024,19 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (!s) return { ok: false, reason: 'error', current: null, branches: [] };
     return readTowerBranches(s.meta.cwd);
+  }
+
+  /** 读该会话所属仓库的塔收件箱（只读；见 `towerInbox` 模块头注释）。
+   *
+   *  **无需 ensureRuntime**（与 `towerBranchesFor` 同因）：纯读盘，不碰适配器、
+   *  不碰引擎会话 —— 用户点开收件箱时引擎可能还没起，拉起来只为读几个 md 是浪费。
+   *
+   *  会话不存在时给 `unreadable` 而不是空列表：谎报「没有消息」会让用户以为塔
+   *  什么都没收到，而真实原因是会话已经不在了。 */
+  async towerInboxFor(sessionId: string): Promise<TowerInboxView> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { ok: false, reason: 'unreadable', messages: [], omitted: 0 };
+    return readTowerInbox(s.meta.cwd);
   }
 
   /** 主动把在跑成员数推给渲染层（IPC 补拉通道调用；见 towerRunningFor 的注释）。 */

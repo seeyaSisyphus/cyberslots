@@ -739,6 +739,47 @@ export interface TowerBranchList {
   branches: string[];
 }
 
+/**
+ * 塔收件箱的一条消息（`.tower/comms/inbox/*.md` 的只读投影）。
+ *
+ * **它是什么**：塔的内部协议通信 —— `TowerSend` 投递给某个 roster 成员 / `tower`
+ * （控制塔）/ `all`（广播），由 `TowerInbox` 读取。内容形如「scope 已批」「评审
+ * clean，可合流」「调研小结」。引擎把 `.tower/comms/` 永久保留作 **audit trail**，
+ * 本投影就是那条审计轨迹的读取面（在此之前 UI 只显示条数、没有任何读取入口）。
+ *
+ * **只读红线**：本投影只 `readFile`，**绝不写、绝不标记已读**。引擎的已读水位线
+ * 只由 `TowerInbox` 工具推进；本程序代读若顺手标已读，会让 worker 的「未读未清
+ * 不得 completed」闸门被绕过 —— 那是协议正确性问题，不是 UI 细节。
+ */
+export interface TowerInboxMessage {
+  /** 文件名（不含目录）—— 排序与定位的稳定键。 */
+  file: string;
+  /** 发件人（roster 名 / `tower`）。frontmatter 缺失时给 `—`。 */
+  from: string;
+  /** 收件人（roster 名 / `tower` / `all`）。 */
+  to: string;
+  subject: string;
+  /** 发送时刻 ISO 8601（frontmatter `sent_at`；缺失回落文件 mtime）。 */
+  sentAt: string;
+  /** 正文（frontmatter 之后的部分，原样）。 */
+  body: string;
+}
+
+/** 塔收件箱视图。 */
+export interface TowerInboxView {
+  /** 读取是否成功。false 时 `messages` 恒空，按 `reason` 给文案。 */
+  ok: boolean;
+  /** 失败原因（`ok: true` 时缺席）。
+   *  · `not-initialized` —— 该仓库还没开过塔（没有 inbox 目录）。
+   *  · `unreadable`      —— 目录存在但读不动（权限/磁盘）。**绝不与「没有消息」
+   *    混为一谈**：谎报空收件箱会让用户以为塔什么都没收到。 */
+  reason?: 'not-initialized' | 'unreadable';
+  /** 消息列表，**最新在前**。 */
+  messages: TowerInboxMessage[];
+  /** 因上限被省略的条数（0 = 全量展示）。**如实标注**，绝不静默截断。 */
+  omitted: number;
+}
+
 /** 塔的一个 mission（`.tower/comms/state.json` 的 `missions[]` 投影）。 */
 export interface TowerMissionView {
   id: string;

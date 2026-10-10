@@ -82,6 +82,12 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.setModel': 60_000,
   'session.setMode': 60_000,
   'session.setPlanMode': 60_000,
+  // 开关塔：开塔前主进程要跑两道 git 前置校验（各 8s 上限）+ 引擎 agent_config
+  // 下发，默认 20s 在慢链路/大仓库下会被误判超时 —— 与 setPlanMode 同档。
+  'session.setTower': 60_000,
+  // 收件箱：一次最多回 50 条消息**全文**（单条可达数 KB，整包可能数百 KB），
+  // 慢链路下别误判超时；纯读盘无副作用，重试代价低。
+  'session.towerInbox': 30_000,
   'fs.tree': 30_000,
   'fs.read': 30_000,
   // 相对引用解析：直拼不中会走工作区全树模糊定位（限深 10），与 fs.read 同档。

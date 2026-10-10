@@ -18,6 +18,7 @@ import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMerge
 import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
   TurnUsageCostRequest,
   WorkflowAgentTranscript,
+  TowerInboxView,
 } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
@@ -1301,6 +1302,10 @@ export class RpcHandler {
         return this.sessionSetMode(params);
       case 'session.setPlanMode':
         return this.sessionSetPlanMode(params);
+      case 'session.setTower':
+        return this.sessionSetTower(params);
+      case 'session.towerInbox':
+        return this.sessionTowerInbox(params);
       case 'session.fork':
         return this.sessionFork(params);
       case 'session.forkToEngine':
@@ -3727,6 +3732,42 @@ export class RpcHandler {
     const planMode = await sessions.setPlanMode(meta.id, params.active);
     this.pushRuntime(meta.id);
     return { planMode };
+  }
+
+  /**
+   * session.setTower — 手机端开关塔（kimi 原生 `tower_mode`）。
+   *
+   * **base 恒不传 = 引擎用当前分支**：`SessionManager.assertTowerBaseSafe` 明确
+   * 「不给 base = 引擎用当前分支（已存在）→ 安全，无需校验」，与官方 TUI `/tower on`、
+   * Web 🗼 同一口径。分支选择器（桌面 `TowerToggle` 的 base 下拉）留在桌面 ——
+   * 手机端不引入第二个选择面，改由二次确认把后果讲清（开塔会 `git checkout -b`
+   * 切走主检出，属有副作用动作）。
+   *
+   * **能力门禁不在此硬编码**（契约 200/311）：无原生面的引擎由 `sessions.setTower`
+   * 自己抛「引擎 X 不支持原生塔模式」，与桌面 IPC 走同一条通路、同一份判据。
+   * 开塔前的 git 前置校验（非仓库 / base 不存在）同样在 `SessionManager` 内完成，
+   * 本处只做参数形状校验与运行时回声。
+   */
+  private async sessionSetTower(params: Record<string, unknown>): Promise<null> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    if (typeof params.active !== 'boolean') throw new RemoteError(-32602, 'invalid_params: active');
+    await sessions.setTower(meta.id, params.active);
+    this.pushRuntime(meta.id);
+    return null;
+  }
+
+  /**
+   * session.towerInbox — 塔收件箱（`.tower/comms/inbox/*.md` 的只读投影，最新在前）。
+   *
+   * **只读红线**：不写盘、**不推进引擎的已读水位线** —— 那只有 `TowerInbox` 工具能做；
+   * 代读顺手标已读会绕过 worker 的「未读未清不得 completed」闸门（协议正确性）。
+   * 纯读盘，故与 `session.setTower` 不同：**不需要 ensureRuntime**，也不推 runtime。
+   */
+  private async sessionTowerInbox(params: Record<string, unknown>): Promise<TowerInboxView> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    return sessions.towerInboxFor(meta.id);
   }
 
   /** sidechat.open — 手机端打开（或复用）某会话的只读分支。幂等：同父已有活
