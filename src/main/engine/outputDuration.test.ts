@@ -234,4 +234,53 @@ describe('TurnOutputDurationTracker', () => {
     const ev = observeEnded(t, 1, 1234);
     expect(ev.outputDurationMs).toBe(1234);
   });
+
+  it('★ 卡无终态帧（折叠兜底收敛）：过程帧推进边界，工具执行不漏进分母', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    // 子代理卡：首见即派发，此后只有过程帧，永无终态帧（折叠侧在回合收尾兜底收敛）。
+    now = 1_000;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'sub', status: 'in_progress' });
+    now = 5_000;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 'sub', content: { progress: { line: 'x', tail: ['x'] } } });
+    now = 6_000;
+    t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
+    now = 7_000;
+    const ev = observeEnded(t);
+
+    // 旧口径：边界停在工具首见 1_000 ⇒ 段 = 1_000→6_000，工具执行的 1_000→5_000
+    // 整段漏进 t/s 分母（合计 6_000，率被压低）。新口径：5_000 的过程帧推进边界
+    // ⇒ 段 = 5_000→6_000，加上首段 0→1_000 的纯工具调用 = 2_000。
+    expect(ev.outputDurationMs).toBe(2_000);
+  });
+
+  it('后台卡（content.background）的过程帧不推进边界（不阻塞 LLM，截短会虚高）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    now = 1_000;
+    t.observe({
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg',
+      status: 'in_progress',
+      content: { background: true },
+    });
+    now = 3_000;
+    t.observe({
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg',
+      content: { background: true, progress: { line: 'y', tail: ['y'] } },
+    });
+    now = 5_000;
+    t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
+    now = 6_000;
+    const ev = observeEnded(t);
+
+    // 后台工具与 LLM 并行：进度帧不是调用起点证据。段 = 0→1_000（派发该卡的调用）
+    // + 1_000→5_000（下一次调用，含首 token 等待）；若被 3_000 的进度帧推进则只剩 3_000。
+    expect(ev.outputDurationMs).toBe(5_000);
+  });
 });
