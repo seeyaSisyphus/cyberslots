@@ -7023,6 +7023,8 @@ export class SessionManager {
       const rows = SessionManager.extractUsageRows(messages, meta?.modelId, 0, meta?.engine, meta?.createdAt);
       this.usageRowCache.set(sessionId, {
         mtimeMs: this.messageStore.mutatedAtOfIfResident(sessionId) ?? this.diskMtimeMs(sessionId),
+        // 本代号：该行就是本进程从当前内存内容算出的（与 usageRows miss 路径对称）。
+        gen: this.usageRowCacheGen,
         stamp: this.messageStore.stamp(sessionId),
         diskStamp: this.messageStore.diskStamp(sessionId),
         resident: this.messageStore.isResident(sessionId),
@@ -7224,10 +7226,18 @@ export class SessionManager {
    *  v5：`UsageRow` 新增 `display` 字段（忠实显示名，与计费键 `model` 分离）——
    *  旧缓存条目没有它，命中后明细会继续显示归一裸名（用户裁决要显示原样名）。 */
   private static readonly USAGE_ROW_CACHE_VERSION = 6;
+  /** 本实例（= 本进程）的代际号：`stamp` 的 `r<rev>` 是**进程内**计数器（每次加载
+   *  从 0 / revFloor 起算），跨进程不可比 —— 上一进程写下的 `r0` 在重启后必然等于
+   *  新进程刚加载时的 `r0`，会把重启前的旧行当新行返回（实测持久化文件 842 条里
+   *  576 条是 `r0`）。条目因此必须带代际号，只有本代算出的 `r<rev>` 才允许参与
+   *  比对；跨代条目按不新鲜处理（重算一次，绝不返回旧行）。 */
+  private readonly usageRowCacheGen = randomUUID();
   private readonly usageRowCache = new Map<
     string,
     {
       mtimeMs: number;
+      /** 算出该条目的**进程代际号**（见 `usageRowCacheGen`）；旧版文件无此字段。 */
+      gen?: string;
       /** 驻留态内容戳（r<rev>）。 */
       stamp?: string;
       /** 写入时的磁盘快照戳（m<mtime>:<size>）—— 冷态查询的命中依据。 */
@@ -7254,6 +7264,7 @@ export class SessionManager {
         version?: number;
         entries?: Record<string, {
           mtimeMs: number;
+          gen?: string;
           stamp?: string;
           diskStamp?: string;
           resident?: boolean;
@@ -7297,6 +7308,7 @@ export class SessionManager {
     const file = join(this.userDataDir, 'usage-row-cache.json');
     const entries: Record<string, {
       mtimeMs: number;
+      gen?: string;
       stamp?: string;
       diskStamp?: string;
       resident?: boolean;
@@ -7471,8 +7483,11 @@ export class SessionManager {
   }
 
   /** 单会话自身消耗（不含赛马归并）：
-   *  与该会话 usageRows 完全同口径；fork / 切引擎复制来的历史 turn_end 行
-   *  全部计入，因此切换引擎/分叉不会丢失历史费用。
+   *  与该会话 usageRows 完全同口径；**fork 复制来的历史 turn_end 行按继承行剔除**
+   *  （`isInheritedTurnEnd`：`createdAt` 早于本会话创建时刻的行归原会话，否则同一批
+   *  API 调用会在父子两会话各计一次 —— 判据见 `extractUsageRows` 的
+   *  `sessionCreatedAt`）。同会话内**切引擎**的回合 `createdAt` 晚于会话创建时刻，
+   *  故仍全部计入，切换引擎不会丢失历史费用。
    *  另叠加本会话的台账兜底行（回退台账 + 在途检查点台账 —— 中断/已回退
    *  回合无 turn_end 行，消息文件口径看不到，但消耗真实发生），去重口径与
    *  usageStats 一致：消息文件行先占 turnId 键，台账行同号让位（正常收尾
@@ -7836,10 +7851,16 @@ export class SessionManager {
       // 时间短路：当查询带 startTs 时，若会话最后修改时间早于 startTs，
       // 绝无可能产生在 [startTs, endTs] 区间内的提问或完成回合，立即短路跳过。
       if (startTs > 0) {
+        // 缓存的 mtimeMs 只在**条目新鲜**时可信：陈旧条目的 mtimeMs 是它**上一次
+        // 计算时刻**，内容可能在那之后又变过 —— 直接信它会把「今天有新回合」的
+        // 会话整会话跳过，而且跳过就不会重算，条目永远陈旧（实测 fae979da：条目
+        // mtimeMs = 10-08 20:31，盘上 10-09 有 5 个回合 / 18.6M input，旧判据下
+        // 全局「当天」少算这一整个会话）。
         const cached = this.usageRowCache.get(s.meta.id);
-        let mtimeMs = cached?.mtimeMs;
-        if (mtimeMs === undefined || cached?.resident === false) {
-          // 冷态缓存的 mtimeMs 已与磁盘同源；缺失/驻留态切换时现取磁盘。
+        let mtimeMs = cached && this.usageRowCacheFresh(s.meta.id, cached) ? cached.mtimeMs : undefined;
+        // 陈旧/缺失时取**当下真值**：驻留取内存墙钟（不触发加载），冷态取磁盘 mtime。
+        if (mtimeMs === undefined) mtimeMs = this.messageStore.mutatedAtOfIfResident(s.meta.id);
+        if (mtimeMs === undefined) {
           try {
             mtimeMs = statSync(this.messagesFile(s.meta.id)).mtimeMs;
           } catch {
@@ -8224,6 +8245,29 @@ export class SessionManager {
     }
   }
 
+  /** 缓存条目的**内容新鲜度**（行命中与「缓存的 mtimeMs 是否可信」共用同一判据）：
+   *  - 驻留：条目必须由**本代**（本进程）算出，且 `r<rev>` 与当前内容戳一致。
+   *    只看 `stamp === r<rev>` 不够 —— rev 是进程内计数器，重启后从 0 起算，
+   *    上一进程的 `r0` 会与新进程刚加载时的 `r0` 撞上 → 旧行被当新行返回
+   *    （见 `usageRowCacheGen`）。
+   *  - 未驻留：磁盘戳 `m<mtime>:<size>` 一致 —— 它是**内容戳**而非计数器，跨进程
+   *    仍然有效，故重启后冷会话照旧直接命中（不必重算）。
+   *  旧版文件（无 `gen`）一律按跨代处理：宁可重算一次，绝不返回旧行。 */
+  private usageRowCacheFresh(
+    sessionId: string,
+    hit: { resident?: boolean; gen?: string; stamp?: string; diskStamp?: string },
+  ): boolean {
+    if (this.messageStore.isResident(sessionId)) {
+      return (
+        hit.resident === true &&
+        hit.gen === this.usageRowCacheGen &&
+        hit.stamp !== undefined &&
+        hit.stamp === this.messageStore.stamp(sessionId)
+      );
+    }
+    return hit.diskStamp !== undefined && hit.diskStamp === this.messageStore.diskStamp(sessionId);
+  }
+
   private usageRows(
     sessionId: string,
     fallbackModel?: string,
@@ -8236,21 +8280,15 @@ export class SessionManager {
   ): UsageRow[] {
     // 缓存键按驻留态分别取用（**绝不在此调用会触发加载的 revOf** —— 一次缓存
     // 比对把整份历史 JSON.parse 进堆并永久常驻，正是 2026-09-29 主进程 OOM 的成因）：
-    //  - 驻留：内存权威，键 = r<rev>（rev 经 revFloor 保单调）；
+    //  - 驻留：内存权威，键 = r<rev>（rev 经 revFloor 保单调）**且必须本代算出**；
     //  - 未驻留：磁盘快照完整（淘汰必先快照），键 = m<mtime>:<size>。
     // 冷态必须比对**写入时记录的磁盘戳**：只比当前驻留态戳的话，冷会话每次判 miss
     // 并重新加载，加载又挤掉别人 → 形成「每次查询全量重解析」的抖动（用量面板
     // 跨多会话聚合时尤甚）。磁盘戳未变 ⇒ 快照未变 ⇒ 缓存行仍然有效。
-    const resident = this.messageStore.isResident(sessionId);
     const hit = this.usageRowCache.get(sessionId);
-    const stampFresh = hit
-      ? resident
-        ? hit.resident === true && hit.stamp === this.messageStore.stamp(sessionId)
-        : hit.diskStamp !== undefined && hit.diskStamp === this.messageStore.diskStamp(sessionId)
-      : false;
     if (
-      stampFresh &&
       hit &&
+      this.usageRowCacheFresh(sessionId, hit) &&
       hit.fallbackModel === fallbackModel &&
       hit.fallbackEngine === fallbackEngine &&
       hit.sessionCreatedAt === sessionCreatedAt
@@ -8273,6 +8311,8 @@ export class SessionManager {
       // 驻留态：内存墙钟（快照有滞后）；冷态：磁盘 mtime（与 stamp 同源，保证
       // 下次 warmup 能命中而不是恒 miss）。
       mtimeMs: this.messageStore.mutatedAtOfIfResident(sessionId) ?? this.diskMtimeMs(sessionId),
+      // 本代号随条目落盘：跨代（重启后）的 r<rev> 不可比，见 `usageRowCacheFresh`。
+      gen: this.usageRowCacheGen,
       stamp: this.messageStore.stamp(sessionId),
       // 同时记磁盘戳：冷态查询据此直接命中，不必把会话重新拉进内存。
       diskStamp: this.messageStore.diskStamp(sessionId),
