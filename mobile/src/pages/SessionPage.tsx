@@ -12,10 +12,11 @@ import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, Cli
 import { useForeground } from '../hooks/useForeground';
 import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
-import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, scheduleAutoRefreshAll, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { ENGINE_LABELS, planModeSupported, type EngineId } from '@shared/types';
+import type { UnifiedMessage } from '@shared/types';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -26,7 +27,7 @@ import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
 import { KeyboardInsetSpacer } from '../components/KeyboardInsetSpacer';
 import { MobileSelect } from '../components/SelectSheet';
-import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
+import { ContextRing, ModeSwitch, ModelEffortPicker, TowerSwitch } from '../components/SessionToolbar';
 import { Ic, useTurnTexts } from '../components/TurnParts';
 import { BackToBottom } from '../components/BackToBottom';
 import { QuestionPin } from '../components/QuestionPin';
@@ -57,6 +58,7 @@ import { LiveScreenPill } from '../components/LiveScreenPill';
 import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
 import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
+import WorkflowRailPill from '../components/WorkflowRailPill';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
 import { ShadowGitPill } from '../components/ShadowGitPill';
@@ -1622,6 +1624,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setGoalMode(active);
   };
 
+  /** 塔模式开关（`session.setTower`）：由 ＋ 菜单的 `TowerSwitch` 在**二次确认后**调用。
+   *
+   * 开塔**不带 base** —— 主进程按「当前分支」解析（`assertTowerBaseSafe` 明确
+   * 「不给 base = 引擎用当前分支，安全」），与官方 TUI `/tower on`、Web 🗼 同口径；
+   * 分支选择器留在桌面。前置 git 校验与能力门禁都在主进程同一条通路里
+   * （不在此硬编码引擎判断，契约 311）。写成功后补拉 runtime 让开关状态即时对账
+   * （塔的权威状态仍来自 tower.update 事件回声，这里不乐观改本地状态）。 */
+  const setTowerMode = (active: boolean): void => {
+    void client
+      .call('session.setTower', { sessionId, active }, 60_000)
+      .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
+      .then((v) => {
+        if (v && typeof v === 'object') setRuntime(sessionId, v as SessionRuntimeView);
+      })
+      .catch(() => showToast(translate('failed')));
+  };
+
   /** 文件/变更抽屉的自动刷新签名：消息失效、回合状态变化都会触发重读。 */
   const workspaceRefreshKey = `${messagesInvalidated}|${session?.status ?? ''}`;
   // ── 会话文件变更（Changes）──
@@ -1659,9 +1678,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       : null;
   const showShadowRefusalPill = !!shadowRefusal && !effectiveArchivedView;
   // ── 塔（Tower，kimi 多 Agent 编排）──
-  // 可见性/签名唯一真源在 @shared/towerRail（双端共用，契约 24）；手机端只读展示。
+  // 可见性/签名唯一真源在 @shared/towerRail（双端共用，契约 24）。
   const towerActive = runtime?.tower === true;
   const towerSnapshot = runtime?.towerSnapshot;
+  // 塔开关的能力门禁：走 `capabilities.tower` 投影（不猜引擎，契约 311）。
+  // **开关不放在行条里** —— 行条只在塔已开启时渲染，开塔入口必须另有一处常驻可达面，
+  // 即 ＋ 菜单里的 `TowerSwitch`（与桌面「开关在 Composer 工具条」同一分工）。
+  const towerCapable = runtime?.capabilities?.tower === true;
   const towerView = useTowerPillView(sessionId, towerActive, towerSnapshot, runtime?.towerRunning ?? 0);
   const showTowerPill = !!towerView && !effectiveArchivedView;
   // ── 上下文超窗（派生状态：占用 > 当前模型窗口）──
@@ -2910,8 +2933,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     downwardIntentRef.current = false;
     setAtBottom(true);
     setHasScrolledTop(false);
-    // F5 直达详情页：列表是空的，先全量刷新（连接建立后 session.list 才有数据）
-    void refreshAll('session-mount');
+    // F5 直达详情页：列表是空的，先全量刷新（连接建立后 session.list 才有数据）。
+    // 走新鲜度判据：正常从首页点进来时列表刚拉过，不必再全量打 7 个请求。
+    refreshAllOnNavigate('session-mount');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, effectiveArchivedView]);
 
@@ -3994,6 +4018,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
   // worktree 的 rail 永远在最顶上，其次定时任务去向等等。
   const cronRail = useCronRailView(sessionId);
+  // Workflow rail - 直接从消息窗口读取（通过 msgWindow.items）
+  const workflowHasWorkflow = useMemo(() => {
+    return msgWindow.items.some(
+      (m: any) => m.kind === 'tool_call' && (m.toolKind === 'workflow' || m.toolName?.toLowerCase() === 'workflow')
+    );
+  }, [msgWindow.items]);
+  
   const railsActive =
     !!mergeBar ||
     !!cronRail ||
@@ -4001,6 +4032,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     leavingIds.size > 0 ||
     showPlanPill ||
     hasRace ||
+    workflowHasWorkflow ||
     showGoalPill ||
     showLivePill ||
     showChangesPill ||
@@ -5723,6 +5755,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               />
             )}
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} onOpenFile={canOpenFileRef} />}
+            {workflowHasWorkflow && (
+              <WorkflowRailPill 
+                sessionId={sessionId} 
+                messages={msgWindow.items as Extract<UnifiedMessage, any>[]} 
+                onLocate={(msgId) => {
+                  // 同桌面：找到 DOM 并滚动
+                  const el = document.querySelector(`[data-message-id="${msgId}"]`);
+                  el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                }} 
+              />
+            )}
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
                 （队列段自带 borderBottom，不重复）。 */}
             {showGoalPill && (
@@ -5769,6 +5812,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       {
                         sessionId,
                         text: 'Report the current tower status: call TowerStatus and give a compact summary.',
+                      },
+                      60_000,
+                    )
+                    .catch(() => showToast(translate('failed')));
+                }}
+                onTeardown={() => {
+                  // 与桌面同一条自然语言投递（官方 /tower teardown 也是这么做的）：
+                  // 引擎的 TowerTeardown 保护在跑成员的 worktree（force 也不可覆盖）、
+                  // 保留分支与 .tower/comms/，故不是破坏性操作。
+                  void client
+                    .call(
+                      'session.send',
+                      {
+                        sessionId,
+                        text: 'Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.',
                       },
                       60_000,
                     )
@@ -6162,6 +6220,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                               </div>
 
                             )}
+
+                            {/* 塔模式：引擎无原生塔面时整行隐藏（走 `capabilities.tower`
+                                投影，与桌面 Composer 的 TowerToggle 同表门控）。
+                                **开关放这里而不是行条里** —— 行条只在塔**已开启**时渲染
+                                （@shared/towerRail 的可见性判定），开塔入口必须另有一处
+                                常驻可达面；二次确认与确认文案都在组件内。 */}
+                            <TowerSwitch capable={towerCapable} active={towerActive} onSetTower={setTowerMode} />
                           </>
                         )}
                       </div>

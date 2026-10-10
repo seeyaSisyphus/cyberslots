@@ -459,3 +459,76 @@
 3. 反向确认：无 description 的卡（约 5%）ⓘ 完全不出现、不空占位。
 4. 标题真名：重启应用后**新跑**一次动态工作流，卡头应显示脚本 `meta.name` 真名（如 `demo-borrow-scan`）而非 "Workflow"；左侧后台徽标同源。
 
+
+# 4.319.9 输入框上方动态工作流横条（WorkflowRail）与视口快速定位（多工作流选举 · 暂停/恢复态识别 · 点击平滑回贴定位与 search-flash 高亮 · 双端 TopRails 同构集成 · 契约 80）
+
+## 1. 背景与诉求
+
+用户提问：「workflow有必要在输入框上面做个rail吗？有时候workflow下面还有正文输出，有时候多个workflow，不好找位置。显示workflow基本运行状态总览，右侧加个按钮点击则跳转到该workflow滚动位置，但要考虑workflow暂停恢复的场景，可以看linux cyberslots这个对话日志，有多个workflow还有暂停和恢复。怎么设计交互和样式呢」。
+
+排查真实会话日志（`linux cyberslots`，会话 id `d94f9b0e-093b-488e-830f-cccf71d8388b`，共 688 条消息）实证以下典型痛点：
+1. **长周期与万字输出挤占视口**：单次主调研 Workflow 包含 166 个子代理、耗时长达 6.2 小时；完成后紧随几十次 Bash 执行与万字架构报告输出，Workflow 卡片被顶至视口数十屏甚至上百屏之外，输入框上方完全丧失运行态与完成态感知；
+2. **多回合存在多个 Workflow**：单会话累计出现 7 场 Workflow（Turn 1 8 agents 报 canceled、Turn 2 24 agents 报 canceled、Turn 3 160 agents 因用户提问断开、Turn 5 继续断点续跑终成 166 agents completed、Turn 14~16 另启实施 P0 与并行工作流），消息流中难以快速寻回与辨识各场次；
+3. **暂停、中断与断点续跑现场回溯**：工作流常因用户提问打断、关机重启或错误中断挂起；处于中断或暂停态时，用户迫切需要一键跳回现场卡片定位卡在哪个 Phase、哪个 Agent。
+
+## 2. 判据结论
+
+属**新增功能与交互体验升级**（长周期多子代理工作流状态全局感知与视口定位闭环收口）。
+
+## 3. 落地细节
+
+### 3.1 跨端纯状态模型与自动选举（`src/shared/workflowRailState.ts`）
+- 提取纯状态计算函数 `computeWorkflowRailState(messages)`，过滤 `toolKind === 'workflow' || toolName.toLowerCase() === 'workflow'` 工具调用并提取元数据（`messageId` / `name` / `status` / `agentsTotal` / `agentsDone` / `phaseCount` / `elapsedTimeMs`）。
+- **多工作流优先级选举**：`in_progress`（0，运行态优先）> `pending`（1，排队中）> `canceled`（2，暂停/中断态）> `completed`（3，完成态）> 其他（4）；同优先级按最近活动时间倒序排序，自动将最活跃的 Workflow 选为当前聚焦点，杜绝多 Workflow 并存时 TopRails 堆叠撑破。
+- **发布订阅模式**：提供 `subscribeWorkflowRailState(sessionId, listener)` 与 `clearWorkflowRailState()`，解耦组件生命周期与外部数据更新。
+
+### 3.2 桌面端 TopRails 集成（`WorkflowRail.tsx` / `Composer.tsx` · 契约 80）
+- **层级顺序列位**：在 `Composer.tsx` 的 `TopRails` 体系中挂载，严格依序排列在 `RaceStatusPill`（赛马状态）之后、`TowerRail`（塔编排状态）之前（契约 80 规范）。
+- **空壳守卫**：会话内无任何 Workflow 时 `useWorkflowRailState` 严格返回 `null`，整卡不渲染，不留 1px 边框残边。外层继承 `mx-6`（720px 同宽对齐），底边 `-mb-px` 与主输入框顶边无缝咬合。
+- **单行微排版与状态指示**：
+  - 运行态：强调色文本 + 旋转 `BrandSpinner`（品牌星芒脉冲）；
+  - 暂停/中断态：警告色文本 + 琥珀色 `PauseCircle`（定格警告）；
+  - 完成态：翠绿色文本 + 成功对勾微标。
+- **多工作流切换器**：会话存在多场 Workflow 时，标题旁显示微型 `[N/M ▾]` 切换胶囊，点击弹出轻量浮层菜单列出所有工作流（阶段数、完成率、状态标签），支持自由切换当前 Rail 聚焦点或直接点击定位。
+- **一键定位现场**：右侧定位按钮（`⤢` / ArrowUpRight），点击提取对应 `messageId` 的 DOM 节点（`[data-message-id="..."]`），执行 `el.scrollIntoView({ block: 'center', behavior: 'smooth' })`；关键细节：调用 `stick.interrupt()`（契约 221）打断贴底跟随，防止流式输出将视口拉回底部；给卡片挂载 `search-flash` 类提供 1.5s 柔和高光脉冲。
+
+### 3.3 移动端同构横条（`WorkflowRailPill.tsx` / `SessionPage.tsx`）
+- 移动端 `SessionPage.tsx` 的 `railsVis` 容器接入 `WorkflowRailPill`，列位在 `MobileRaceStatusPill` 之后。
+- 采用移动端单行紧凑布局（`py-2 px-3`），触屏点按标题切换胶囊时呼起应用内统一 `ConfirmDialog` 弹层（契约 127，彻底消除系统原生 `prompt`），列表展示全部工作流供选择与跳转。
+- 定位操作同样调用平滑居中滚动与高光闪烁，双端交互体验与状态机 100% 同构。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/workflowRailState.ts` | 共享工作流 Rail 状态提取、优先级自动选举与变更订阅 |
+| `src/renderer/src/components/WorkflowRail.tsx` | 桌面端 TopRails 工作流横条组件（状态指示、多工作流下拉切换、定位跳转） |
+| `src/renderer/src/components/Composer.tsx` | TopRails 挂载 `WorkflowRail`，空壳守卫与契约 80 层级顺序集成 |
+| `mobile/src/components/WorkflowRailPill.tsx` | 移动端紧凑横条组件（ConfirmDialog 多工作流切换、定位跳转） |
+| `mobile/src/pages/SessionPage.tsx` | 移动端 rails 容器挂载 `WorkflowRailPill` 与可见性门控 |
+| `docs/agents/race.md` | 契约 80 更新：补充 TopRails 中 `动态工作流（Workflow）状态` 垂直层级位置 |
+
+## 5. 验证
+
+- `npm run typecheck` 三配置（node / web / mobile，含 hooks-guard / check-reuse / ui-guard / agents-md / notes-guard）零错误全通过；
+- `ui-guard` 守卫验证：彻底根除原生 `window.prompt()`（U3 原生弹层违规 0 处）；
+- `agents-md` 契约校验：契约 80 更新后 `node scripts/agents-md.mjs sync && node scripts/agents-md.mjs check` 387 条契约校验通过；
+- `npm run scope:check` 通过。
+
+## 6. 待用户实测
+
+桌面与移动端开发服务器启动：
+```bash
+npm run dev
+# 移动端
+cd mobile && npm run dev
+```
+
+1. 打开一个包含 Claude Code / DSH 动态工作流（如 `linux cyberslots`）的会话。
+2. 期望：输入框上方正确浮现 Workflow 状态横条：
+   - 运行中显示 BrandSpinner 脉冲与实时进度 `N/M` 及耗时；
+   - 中断/暂停显示琥珀色 Pause 警告标；
+   - 完成显示绿色对勾与总完成数。
+3. 多个工作流时点击标题旁 `[N/M ▾]` 展开切换菜单，点击可切换当前聚焦项；
+4. 点击右侧定位按钮（`⤢`），页面平滑滚动并将对应 Workflow 卡片居中高亮闪烁，且不被在途消息打断拉回底部；
+5. 无 Workflow 的普通会话输入框上方不渲染任何空卡与残余边框。

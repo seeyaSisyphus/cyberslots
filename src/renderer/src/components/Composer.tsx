@@ -89,6 +89,7 @@ import ContextOverflowRail, { useContextOverflowRailState } from './ContextOverf
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
 import TowerRail, { useTowerRailState } from './TowerRail';
+import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -1542,12 +1543,15 @@ export function TopRails({
   // 它既不是「需要你动手」（不压过合流/定时任务），也不是「你改了文件」
   //（不沉到变更条后），与赛马态势同级（见 AGENTS.md 契约 80 的顺序串）。
   const tower = useTowerRailState(sessionId);
+  // Workflow rail: after race, before tower (契约 80: 赛马 → Workflow → 塔)
+  const workflowRail = useWorkflowRailState(sessionId);
   if (
     !hasQueue &&
     !hasGoal &&
     !hasPlan &&
     !visibleChanges &&
     !hasRace &&
+    !workflowRail &&
     !mergeBar &&
     !cronRail &&
     !shadowRefusal &&
@@ -1562,6 +1566,7 @@ export function TopRails({
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
+      {workflowRail && <WorkflowRail sessionId={sessionId} />}
       {tower && <TowerRail sessionId={sessionId} />}
       {shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />}
       {ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />}
