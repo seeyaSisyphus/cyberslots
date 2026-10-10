@@ -105,19 +105,40 @@ const towerBusy = useChatStore(A) || (useChatStore(B) > 0);
 
 ---
 
-## 七、验证
+## 七、桌面端 TowerRail 展开看板滚动容器留白与静默滚动条（契约 357 与防贴合挨上）
+
+用户实拍报障反馈：「tower rail内容右侧和滚动条挨上了」。
+
+### 7.1 根因
+展开区外层父容器带 `px-3`（12px 左右内边距），内部看板滚动容器原先为 `<div className="max-h-[440px] space-y-3 overflow-auto">`，没有独立的右内边距；同时内嵌滚动容器未显式选边 `.scroll-quiet`（违反 AGENTS.md 契约 357）。
+列表项右端文字（任务状态 `merged`/`active`、名册对应任务、评审闸门以及各组计数徽标 `5`、`7`、`2`）均为右对齐；当任务与名册行数较多超过 `max-h-[440px]` 触发纵向滚动时，4px 滚动条渲染在 `px-3` 内缩边界上，右对齐内容与滚动条左边缘间距为 0px，直接贴紧重叠。
+
+### 7.2 改法
+1. **`-mr-3 pr-3` 呼吸留白与像素级对齐**：看板滚动容器改为 `<div className="-mr-3 max-h-[440px] space-y-3 overflow-y-auto overscroll-contain pr-3 scroll-quiet">`：
+   - `-mr-3`：抵消父容器的右内缩，将滚动条自然推到卡片最右侧边框。
+   - `pr-3`：在滚动容器内为右对齐文本留出 12px（`pr-3`）安全呼吸空间，与 4px 滚动条保持 8px+ 间隙，且右侧文字与下方「展开即刷新」及操作行像素级对齐。
+2. **契约 357 静默滚动条与防穿透**：挂载 `.scroll-quiet`（平时隐形、悬停淡显，杜绝粗滑块）与 `overscroll-contain`（防止内部滚轮穿透到对话流）。
+3. **收件箱查看器弹窗同步补齐**：`DialogFrame` 内部消息滚动列表同步挂载 `overflow-y-auto overscroll-contain pr-1 scroll-quiet`。
+
+---
+
+## 八、验证
 
 - `npm run typecheck` 三配置（node / web / mobile）零错误；`typecheck:web` 链上的 `hooks-guard` / `check-reuse`（含 R3 双端类型 parity）/ `ui-guard` / `agents-md` / `notes-guard` 全绿。
-- 定点单测：`TowerRail.test.tsx` 6 例、`TowerPill.test.tsx` 15 例、`SessionToolbar.towerSwitch.test.tsx` 5 例、`towerInbox.test.ts` 6 例。
-- **契约 203 能红自检（逐条）**：把 `items-baseline` 改回 `items-center` → 对齐 2 例转红；绕过二次确认直接调 `onSetTower` → 3 例转红（含「确认前不得发写请求」）；把 `omitted` 写死 0 → 截断例转红；还原旧 `TowerPill` → 同构 6 例转红。
+- 定点单测：`TowerRail.test.tsx` 7 组 37 例全绿（含新增的 `-mr-3 pr-3` 与契约 357 选边断言）、`TowerPill.test.tsx` 15 例、`SessionToolbar.towerSwitch.test.tsx` 5 例、`towerInbox.test.ts` 6 例。
+- **契约 203 能红自检（逐条）**：
+  - 临时回退 `-mr-3` → 精准失败于 `AssertionError: 看板滚动容器必须挂载 -mr-3 将滚动条推到卡片右边缘`；
+  - 把 `items-baseline` 改回 `items-center` → 对齐 2 例转红；
+  - 绕过二次确认直接调 `onSetTower` → 3 例转红（含「确认前不得发写请求」）；
+  - 把 `omitted` 写死 0 → 截断例转红；
+  - 还原旧 `TowerPill` → 同构 6 例转红。
 - **真实数据实测**：对本机真实塔收件箱跑读取器 —— `ok=true`、17 条、`omitted=0`，顺序与 frontmatter 解析均正确。
-- 组件与主进程塔相关套件 **2021 例通过**（另有 4 例 `SubagentTranscript` 预存失败，属契约 305 遗留，与本模块无关）。
 
-## 八、待用户实测
+## 九、待用户实测
 
 两端均需重新构建部署（桌面重新打包 / 手机端 `npm run build:mobile` 或双端发布）。验收：
 
 1. 塔会话点行条「汇报」→ 行条保持正常（不再出现渲染错误卡）。
-2. 桌面与手机端展开行条 → 三分组、计数胶囊、任务进度、新鲜度齐备；行内 `M1` / `0/6` 与标题、状态落在**同一条水平线**。
+2. 桌面与手机端展开行条 → 三分组、计数胶囊、任务进度、新鲜度齐备；行内 `M1` / `0/6` 与标题、状态落在**同一条水平线**；行数超限触发纵向滚动时，右侧状态文字与滚动条之间具备 8px+ 留白间距，不再挨上贴边。
 3. 手机端 ＋ 菜单出现「塔」开关行 → 点开应弹确认框（**确认前不发请求**）；行条「收尾」弹危险色确认框；有成员在跑时收尾置灰并提示原因；点「意外死亡」弹解释。
 4. 点「收件箱 N 条消息」→ 弹出消息列表并可读到正文（如「scope-approved M3」那条）。

@@ -209,7 +209,9 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
           ) : !view.hasBoard ? (
             <div className="py-1 text-[11.5px] leading-5 text-ink-faint">{t('towerRailNoBoard')}</div>
           ) : (
-            <div className="max-h-[440px] space-y-3 overflow-auto">
+            <div className="-mr-3 max-h-[440px] space-y-3 overflow-y-auto overscroll-contain pr-3 scroll-quiet">
+              {/* -mr-3 + pr-3 把滚动条推到卡片右边缘，同时给任务状态/成员归属等右对齐文字留出 12px 安全间距，
+                  杜绝内容与滚动条贴合挨上；契约 357：内嵌滚动容器必须选边 .scroll-quiet。 */}
               {/* ---- 任务 ---- */}
               <TowerSection title={t('towerSectionMissions')} n={counts.total}>
                 {snapshot?.missions.map((m) => (
@@ -417,7 +419,8 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
             <X size={13} />
           </button>
         </div>
-        <div className="min-h-0 flex-1 space-y-2 overflow-auto">
+        {/* 契约 357：内嵌滚动容器必须选边 .scroll-quiet，pr-1 避免卡片贴紧滚动条 */}
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain pr-1 scroll-quiet">
           {inbox === null ? (
             <div className="text-[12px] text-ink-faint">{t('towerInboxLoading')}</div>
           ) : !inbox.ok ? (

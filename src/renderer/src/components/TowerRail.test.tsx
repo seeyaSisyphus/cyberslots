@@ -209,3 +209,59 @@ describe('TowerRail · 数据行基线对齐', () => {
     expect(row.className).not.toContain('items-center');
   });
 });
+
+/**
+ * 看板滚动容器与滚动条间距契约（2026-10-10 用户实拍：「tower rail内容右侧和滚动条挨上了」）。
+ *
+ * 事故根因：
+ *   展开看板父容器带 `px-3`，而内部列表直接使用了无内边距的滚动容器；当任务/名册行数
+ *   超过限高（`max-h-[440px]`）触发纵向滚动时，右对齐的状态文字（`merged`/`active`）
+ *   与计数徽标直接顶到滚动条左侧（0px 间距，视觉完全挨上贴死）。
+ *
+ * 修复与契约规范：
+ *   ① `-mr-3 pr-3`：将滚动容器拉至卡片右边缘（负边距抵消父容器内缩），同时在内容区内
+ *      注入 12px（`pr-3`）安全内边距，使内容右侧与 4px 滚动条保持 8px+ 充裕呼吸间隙，
+ *      且与下方新鲜度/操作行右边缘像素级对齐。
+ *   ② `scroll-quiet`：内嵌滚动容器必须选边静默滚动条（契约 357），交互淡显，杜绝系统粗滑块。
+ *   ③ `overflow-y-auto` + `overscroll-contain`：仅允许纵向滚动，防止滚动链穿透到消息流。
+ */
+describe('TowerRail · 看板滚动容器与滚动条间距（契约 357 与防挨上守卫）', () => {
+  beforeEach(() => {
+    SID = `s-tower-rail-scroll-${++sidSeq}`;
+    useChatStore.setState({ settings: { language: 'zh' } as never, sessions: [], ui: {}, dismissedTower: {} });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) root.unmount();
+    document.body.innerHTML = '';
+  });
+
+  it('★ 看板滚动容器必须带 -mr-3 pr-3 安全留白，且挂载 scroll-quiet 与 overscroll-contain（契约 357）', () => {
+    setSession('idle', { towerSnapshot: snap() });
+    const { container } = mount();
+    // 点击展开行条
+    const toggle = container.querySelector('button');
+    expect(toggle, '未找到行条折叠切换按钮').not.toBeNull();
+    act(() => {
+      toggle!.click();
+    });
+
+    // 查找包含 440px 限高的滚动容器
+    const scroller = [...container.querySelectorAll('div')].find((d) =>
+      (d.className ?? '').includes('max-h-[440px]'),
+    );
+    expect(scroller, '未找到看板滚动容器：结构漂移或未展开').toBeDefined();
+
+    const cls = scroller!.className;
+    // 1. -mr-3 与 pr-3：右侧负边距贴齐卡片边框 + 内部留白，彻底根除内容贴紧滚动条
+    expect(cls, '看板滚动容器必须挂载 -mr-3 将滚动条推到卡片右边缘').toContain('-mr-3');
+    expect(cls, '看板滚动容器必须挂载 pr-3 为右侧文字提供 12px 安全呼吸空间').toContain('pr-3');
+
+    // 2. 契约 357：内嵌滚动容器必须选边 .scroll-quiet
+    expect(cls, '看板滚动容器必须显式声明 .scroll-quiet 契约类名（契约 357）').toContain('scroll-quiet');
+
+    // 3. 溢出与防穿透控制
+    expect(cls, '看板滚动容器必须使用 overflow-y-auto 单向纵向滚动').toContain('overflow-y-auto');
+    expect(cls, '看板滚动容器必须使用 overscroll-contain 杜绝穿透到对话流').toContain('overscroll-contain');
+  });
+});
