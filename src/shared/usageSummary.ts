@@ -18,9 +18,13 @@
  *   LLM 栏）；totals 与 byTurn 同源（同一份**代级**中间态），面板与单回合 tip
  *   不再打架；速率分子分母同 scope（统一取 llmMs 这只钟），并另暴露 wallMs
  *   供面板交叉验算 llmMs / toolMs / tokensPerSec。
+ * - 面板合计出口 mergeSessionUsageTotals（文件末）：本会话自有回合 + 台账兜底
+ *   （中断/回退）+ 赛马归并三源合并的**唯一算术**，桌面 SessionUsageChip 与
+ *   手机端 SessionUsageSheet 共用；速率在合并集上重算，分子与面板「↓ 下行」
+ *   同一集合、分母与面板「LLM」栏同一只钟。
  */
 
-import type { UnifiedMessage, UsageInfo } from './types';
+import type { SessionUsageCost, UnifiedMessage, UsageInfo } from './types';
 
 export interface TurnUsageNumbers {
   /** API 调用次数（无逐调用信号时按 1 + 回合内工具调用数估算）。 */
@@ -488,4 +492,77 @@ export function isInheritedTurnEnd(
 ): boolean {
   if (sessionCreatedAt === undefined || !Number.isFinite(sessionCreatedAt)) return false;
   return m.kind === 'turn_end' && m.createdAt < sessionCreatedAt;
+}
+
+/** 会话用量面板的合计（本会话自有回合 + 台账兜底 + 赛马归并）。 */
+export interface SessionUsageTotals {
+  /** API 请求次数合计（含台账/赛马归并）。 */
+  calls: number;
+  /** 上行 token 总量（含缓存命中子集）。 */
+  input: number;
+  output: number;
+  cached: number;
+  /** 上行 − 缓存命中（计费净增，夹到 ≥ 0）。 */
+  fresh: number;
+  /** 上行 + 下行（面板 chip 与「总 Token」栏）。 */
+  total: number;
+  /** 墙钟合计（**仅本会话引擎回合**：台账/赛马只回合计值，无逐回合耗时）。 */
+  wallMs: number;
+  /** LLM/API 纯模型耗时合计（仅本会话引擎回合，同 wallMs 的边界）。 */
+  llmMs: number;
+  /** 工具调用耗时合计（仅本会话引擎回合）。 */
+  toolMs: number;
+  /** 生成速率（tok/s）：分子 = 面板「↓ 下行」**同一集合**（本会话自有回合 +
+   *  台账补账 + 赛马归并），分母 = 面板「LLM」栏同一只钟（本会话 llmMs）。
+   *  故「速率 × LLM 耗时 = ↓ 行」在面板上可逐位验算 —— 这正是本条口径存在的
+   *  理由（M2 用户实测：速率与 ↓ 各自只覆盖一部分回合，两行数字互相验算不上，
+   *  「接近但不吻合」被读成算错）。台账/赛马无耗时数据、其下行只进分子，占比
+   *  大时速率偏高，面板有对应的来源披露行。分母或分子为 0 时缺省（无样本）。 */
+  tokensPerSec?: number;
+  /** 台账兜底是否有量：面板据此决定是否披露「其中台账补账」行（任一项 > 0）。 */
+  ledgerActive: boolean;
+  /** 赛马归并是否含角色会话：面板据此决定是否拆「其中赛马」行。 */
+  raceActive: boolean;
+}
+
+/**
+ * 面板合计的唯一算术（桌面 SessionUsageChip 与手机端 SessionUsageSheet 共用）。
+ *
+ * 三个来源的合并**只在这里发生**：两端各自内联求和必然漂移（手机端旧判据只看
+ * ledger.calls/input，桌面端还看 output/cached，同一份台账在两端一个显示一个不显示）。
+ *
+ * 边界：台账兜底行（中断/已回退回合，无 turn_end 行）与赛马归并（本对话作为宿主的
+ * 角色会话消耗）**只贡献计数与 token**，没有墙钟/耗时数据 —— 故 wallMs / llmMs /
+ * toolMs 恒等于本会话自有回合的口径，面板的耗时与速率栏据此只反映引擎上报的回合。
+ */
+export function mergeSessionUsageTotals(
+  summary: SessionUsageSummary,
+  extras: {
+    /** 台账兜底（中断/已回退回合）；缺省 = 该会话无台账行。 */
+    ledger?: SessionUsageCost['ledger'] | null;
+    /** 赛马归并（本对话作为宿主的全部角色会话消耗）。 */
+    race?: SessionUsageCost['race'] | null;
+  } = {},
+): SessionUsageTotals {
+  const ledger = extras.ledger ?? null;
+  const race = extras.race ?? null;
+  const calls = summary.calls + (ledger?.calls ?? 0) + (race?.calls ?? 0);
+  const input = summary.input + (ledger?.input ?? 0) + (race?.input ?? 0);
+  const output = summary.output + (ledger?.output ?? 0) + (race?.output ?? 0);
+  const cached = summary.cached + (ledger?.cached ?? 0) + (race?.cached ?? 0);
+  const rateSec = summary.llmMs / 1000;
+  return {
+    calls,
+    input,
+    output,
+    cached,
+    fresh: Math.max(0, input - cached),
+    total: input + output,
+    wallMs: summary.wallMs,
+    llmMs: summary.llmMs,
+    toolMs: summary.toolMs,
+    ...(rateSec > 0 && output > 0 ? { tokensPerSec: output / rateSec } : {}),
+    ledgerActive: ledger != null && ledger.calls + ledger.input + ledger.output + ledger.cached > 0,
+    raceActive: race != null && race.sessions > 0,
+  };
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage, UsageInfo } from './types';
-import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages, summarizeTurnMetrics, type UsageSummarizableMessage } from './usageSummary';
+import { isInheritedTurnEnd, mergeSessionUsageTotals, normalizeTurnUsage, summarizeMessages, summarizeTurnMetrics, type UsageSummarizableMessage } from './usageSummary';
 
 describe('normalizeTurnUsage', () => {
   it('无 usage → calls 按 1 兜底并标 estimated', () => {
@@ -683,5 +683,138 @@ describe('M3 计时口径回归（工具区间并集 / 代级 totals / 首 token
     const tip = summarizeTurnMetrics(msgs);
     expect(tip.get('te-1')?.wallMs).toBe(20_000);
     expect(tip.get('te-2')?.wallMs).toBe(30_000);
+  });
+});
+
+describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜底 + 赛马归并）', () => {
+  const T = 1_700_000_000_000;
+  const user = (turnId: number, at: number): UnifiedMessage =>
+    ({ kind: 'user', id: `u-${turnId}-${at}`, turnId, text: 'q', createdAt: at }) as UnifiedMessage;
+  const text = (turnId: number, at: number): UnifiedMessage =>
+    ({ kind: 'text', id: `t-${turnId}-${at}`, turnId, text: 'x', streaming: false, createdAt: at }) as UnifiedMessage;
+  const tool = (turnId: number, id: string, at: number): UnifiedMessage =>
+    ({
+      kind: 'tool_call',
+      id,
+      turnId,
+      toolCallId: id,
+      title: 'tool',
+      toolKind: 'other',
+      status: 'completed',
+      createdAt: at,
+    }) as UnifiedMessage;
+  const end = (
+    turnId: number,
+    id: string,
+    at: number,
+    opts: { usage?: UsageInfo; durationMs?: number; apiDurationMs?: number } = {},
+  ): UnifiedMessage =>
+    ({
+      kind: 'turn_end',
+      id,
+      turnId,
+      stopReason: 'end_turn',
+      usage: opts.usage ?? { inputTokens: 10, outputTokens: 100 },
+      ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
+      ...(opts.apiDurationMs !== undefined ? { apiDurationMs: opts.apiDurationMs } : {}),
+      createdAt: at,
+    }) as UnifiedMessage;
+
+  /** 本会话自有回合：1 请求 / ↑1000（含缓存 400）/ ↓500 / 墙钟 20s / LLM 10s。 */
+  const ownSummary = (): ReturnType<typeof summarizeMessages> =>
+    summarizeMessages([
+      user(1, T),
+      text(1, T + 1_000),
+      end(1, 'te-1', T + 20_000, {
+        durationMs: 20_000,
+        apiDurationMs: 10_000,
+        usage: { inputTokens: 1_000, outputTokens: 500, cachedInputTokens: 400 },
+      }),
+    ]);
+  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number }> = {}) => ({
+    calls: 0,
+    input: 0,
+    output: 0,
+    cached: 0,
+    ...o,
+  });
+  const raceOf = (o: Partial<{ sessions: number; calls: number; input: number; output: number; cached: number }> = {}) => ({
+    sessions: 1,
+    calls: 1,
+    input: 50,
+    output: 25,
+    cached: 0,
+    costUsd: 0,
+    costPartial: false,
+    ...o,
+  });
+
+  it('三源逐项合并：calls / input / output / cached / total / fresh', () => {
+    const t = mergeSessionUsageTotals(ownSummary(), {
+      ledger: ledgerOf({ calls: 2, input: 300, output: 100 }),
+      race: raceOf(),
+    });
+    expect(t.calls).toBe(4); // 1 + 2 + 1
+    expect(t.input).toBe(1_350); // 1000 + 300 + 50
+    expect(t.output).toBe(625); // 500 + 100 + 25
+    expect(t.cached).toBe(400); // 400 + 0 + 0
+    expect(t.total).toBe(1_975);
+    expect(t.fresh).toBe(950); // 1350 − 400
+  });
+
+  it('缓存超过上行时 fresh 夹到 0（不回负数）', () => {
+    const t = mergeSessionUsageTotals(ownSummary(), { ledger: ledgerOf({ input: 10, cached: 900 }) });
+    expect(t.fresh).toBe(0);
+  });
+
+  it('速率分子取**合并集**下行 ÷ 本会话 llmMs —— 回退成 summary.tokensPerSec（只算自有回合）即红', () => {
+    const s = ownSummary();
+    expect(s.tokensPerSec).toBe(50); // 自有：500 / 10s
+    const t = mergeSessionUsageTotals(s, {
+      ledger: ledgerOf({ calls: 2, input: 300, output: 100 }),
+      race: raceOf(),
+    });
+    expect(t.tokensPerSec).toBe(62.5); // (500 + 100 + 25) / 10s
+    // 面板可逐位验算的口径：速率 × LLM 耗时 = 「↓ 下行」行本身
+    expect(t.tokensPerSec! * (t.llmMs / 1000)).toBe(t.output);
+  });
+
+  it('台账判据：只有下行/缓存的台账行也算「有量」（旧手机端判据 calls>0||input>0 判无 → 红）', () => {
+    expect(mergeSessionUsageTotals(ownSummary(), { ledger: ledgerOf({ output: 5 }) }).ledgerActive).toBe(true);
+    expect(mergeSessionUsageTotals(ownSummary(), { ledger: ledgerOf({ cached: 5 }) }).ledgerActive).toBe(true);
+    expect(mergeSessionUsageTotals(ownSummary(), { ledger: ledgerOf() }).ledgerActive).toBe(false);
+    expect(mergeSessionUsageTotals(ownSummary(), { ledger: null }).ledgerActive).toBe(false);
+    expect(mergeSessionUsageTotals(ownSummary()).ledgerActive).toBe(false);
+  });
+
+  it('赛马判据按角色会话数：空归并（sessions=0）不算有量', () => {
+    expect(mergeSessionUsageTotals(ownSummary(), { race: raceOf() }).raceActive).toBe(true);
+    expect(mergeSessionUsageTotals(ownSummary(), { race: raceOf({ sessions: 0 }) }).raceActive).toBe(false);
+    expect(mergeSessionUsageTotals(ownSummary(), { race: null }).raceActive).toBe(false);
+  });
+
+  it('耗时三栏恒等于本会话口径（台账/赛马只回合计值、无逐回合耗时）', () => {
+    const s = ownSummary();
+    const t = mergeSessionUsageTotals(s, {
+      ledger: ledgerOf({ calls: 2, input: 300, output: 100 }),
+      race: raceOf(),
+    });
+    expect(t.wallMs).toBe(s.wallMs);
+    expect(t.llmMs).toBe(s.llmMs);
+    expect(t.toolMs).toBe(s.toolMs);
+  });
+
+  it('无 LLM 耗时（拆分不可靠）或无下行 → 速率缺省，不落 NaN/Infinity', () => {
+    // 有工具调用但既无 apiDuration 也无工具卡耗时（老数据）→ 拆分不可靠，llmMs 记 0
+    const noSplit = summarizeMessages([
+      tool(1, 'tc-1', T + 1_000),
+      end(1, 'te-1', T + 20_000, { durationMs: 20_000, usage: { inputTokens: 10, outputTokens: 100 } }),
+    ]);
+    expect(noSplit.llmMs).toBe(0);
+    expect(mergeSessionUsageTotals(noSplit, { ledger: ledgerOf({ calls: 1 }) }).tokensPerSec).toBeUndefined();
+    const noOutput = summarizeMessages([
+      end(1, 'te-1', T + 20_000, { durationMs: 20_000, apiDurationMs: 10_000, usage: { inputTokens: 10 } }),
+    ]);
+    expect(mergeSessionUsageTotals(noOutput).tokensPerSec).toBeUndefined();
   });
 });
