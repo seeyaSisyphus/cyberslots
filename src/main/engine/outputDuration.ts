@@ -38,6 +38,13 @@
  * 残留记账位会把下一次纯工具调用整段漏掉）；同一卡的迟到重复终态帧不得推进
  * 边界（否则下一次调用的区间被截短、率虚高）；边界取所有已收终态时刻的**最大
  * 值**，并行工具因此自然落在最后一个收终态的时刻。
+ *
+ * **无终态帧的卡**（2026-10-09）：子代理卡跨回合在引擎侧继续跑，折叠侧只在回合收尾
+ * 兜底收敛（messageFold 的 turn.ended 分支），tracker 永远拿不到终态帧。这类卡的
+ * **过程帧**把边界推进到帧时刻 —— 否则边界停在「首见」时刻，下一次 LLM 调用的段起点
+ * 被回拨到工具首见，整段工具执行漏进 t/s 分母（率被系统性压低，M2 复现）。
+ * 例外：`content.background` 的后台卡（后台命令 / 后台子代理）不阻塞 LLM，其进度帧
+ * 不推进边界（否则下一次调用的区间被截短、率虚高）。
  */
 
 import type { EngineEvent } from '@shared/types';
@@ -125,13 +132,24 @@ export class TurnOutputDurationTracker {
             clock.settledToolIds.add(event.toolCallId);
             clock.callAccounted = false;
           }
-        } else if (terminal && !clock.settledToolIds.has(event.toolCallId)) {
-          clock.settledToolIds.add(event.toolCallId);
-          // 终态 = 引擎可开始下一次调用；并行工具靠 max 自然落在**最后一个**
-          // 收终态的时刻。同一卡的迟到重复终态帧（已 settled）整体跳过 ——
-          // 否则边界被顶到重复帧时刻，下一次调用的区间被截短、率虚高。
-          clock.lastBoundaryAt = Math.max(clock.lastBoundaryAt, this.now());
-          clock.callAccounted = false;
+        } else if (!clock.settledToolIds.has(event.toolCallId)) {
+          const now = this.now();
+          if (terminal) {
+            clock.settledToolIds.add(event.toolCallId);
+            // 终态 = 引擎可开始下一次调用；并行工具靠 max 自然落在**最后一个**
+            // 收终态的时刻。同一卡的迟到重复终态帧（已 settled）整体跳过 ——
+            // 否则边界被顶到重复帧时刻，下一次调用的区间被截短、率虚高。
+            clock.lastBoundaryAt = Math.max(clock.lastBoundaryAt, now);
+            clock.callAccounted = false;
+          } else if (event.content?.background !== true) {
+            // 未收终态的过程帧 = 「该工具此刻仍在跑」的最新证据，边界随之推进
+            // （2026-10-09）：无终态帧的卡（子代理卡，或只由折叠在回合收尾兜底
+            // 收敛的卡）否则会把边界留在**首见**时刻 —— 下一次 LLM 调用的段起点
+            // 被回拨到工具首见，整段工具执行漏进 t/s 分母（率被系统性压低）。
+            // 后台卡（content.background：后台命令 / 后台子代理）不阻塞 LLM，其
+            // 进度帧不构成调用起点证据，不推进（否则下一次调用的区间被截短、率虚高）。
+            clock.lastBoundaryAt = Math.max(clock.lastBoundaryAt, now);
+          }
         }
         return event;
       }
