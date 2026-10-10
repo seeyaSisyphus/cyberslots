@@ -72,12 +72,9 @@ jobs:
       ELECTRON_MIRROR_URL: https://github.com/electron/electron/releases/download/
       EB_BINARIES_MIRROR_URL: https://github.com/electron-userland/electron-builder-binaries/releases/download/
 
-      # ⚠️ 本仓 package-lock.json 里有 137 条 tarball 指向**内网私服** http://registry.npmmirror.com
-      # （历史遗留：某次在本机私服环境下 npm install 写进 lock 的）。GitHub runner 到不了该地址，
-      # 原样 `npm ci` 会 ECONNRESET/502 直接挂在第一步 —— 实测复现过。
-      # npm 的 replace-registry-host=always 会把 lock 里的 host 段整体改写成 --registry 指定的源，
-      # 两条必须成对出现（只给 registry 不改 host 是没用的：resolved 里是绝对 URL）。
-      # 这一组只作用于本次 runner 的安装过程，不改仓库里的 lockfile。
+      # lockfile 内 tarball 源已在 2026-10-10 清理（历史遗留的内网私服 URL 已全部改写为公共镜像）。
+      # NPM_CI_FLAGS 的 replace-registry-host=always 保留作兜底：万一 lock 再混入不可达 host，
+      # 会被整体改写成 --registry 指定的源（两条必须成对出现）。这一组只作用于 runner 安装过程，不改 lockfile。
       NPM_CI_FLAGS: --registry=https://registry.npmjs.org/ --replace-registry-host=always
 
     steps:
