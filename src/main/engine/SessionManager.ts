@@ -7023,6 +7023,8 @@ export class SessionManager {
       const rows = SessionManager.extractUsageRows(messages, meta?.modelId, 0, meta?.engine, meta?.createdAt);
       this.usageRowCache.set(sessionId, {
         mtimeMs: this.messageStore.mutatedAtOfIfResident(sessionId) ?? this.diskMtimeMs(sessionId),
+        // 本代号：该行就是本进程从当前内存内容算出的（与 usageRows miss 路径对称）。
+        gen: this.usageRowCacheGen,
         stamp: this.messageStore.stamp(sessionId),
         diskStamp: this.messageStore.diskStamp(sessionId),
         resident: this.messageStore.isResident(sessionId),
