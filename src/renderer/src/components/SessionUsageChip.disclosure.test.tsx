@@ -1,21 +1,18 @@
 /**
  * @vitest-environment jsdom
  *
- * M4 口径披露回归锚点（桌面 SessionUsageChip 明细卡）—— 用户原话「这个对话一个对话的
- * 用量都没计入总统计吗？对话是今天触发的吧？用量统计比总量还多？」的根因是面板不披露
- * 口径：面板是**会话全生命周期累计（可跨天）**、全局统计是**当天窗口**，两者直接相减
- * 必然「多出来」。数字本身没错，错在没有任何一行说明。
+ * 会话用量明细卡（桌面 SessionUsageChip）行集合回归锚点。
  *
- * 用例逐条钉住披露面：
- *  ① 标题下方常驻口径行（累计可跨天、非「当天」窗口）；
- *  ② 「其中今日」只统计今日（本地日切）回合：昨日回合与台账补账都不进该行；
- *  ③ 「墙钟合计」与 LLM / 工具两栏并列（wallMs 只覆盖引擎上报回合）；
- *  ④ 生成速率与「↓ 下行」同一集合：分子含台账补账的下行、分母为本会话 llmMs；
- *  ⑤ 「其中台账补账」如实披露来源（无回合行、非引擎上报），不冒认为引擎回合。
+ * 2026-10-11 用户裁决（截图逐行画线）：M4 时期加的整块披露面**移除** ——
+ *  ① 标题下的口径行（「自创建以来累计（可跨天）…」）不再渲染；
+ *  ② 「其中今日」行（含今日费用）不再渲染，面板也不再调 `turnUsageCosts` 算今日价；
+ *  ③ 「其中台账补账」行与其两条说明文字不再渲染；
+ *  ④ 「首 token 平均」「生成速率」标签后的括号小字去掉，两行本身保留。
+ * 但**算术不回退**：台账/赛马归并仍进合计，「生成速率」分子仍与「↓ 下行」同一集合。
  *
- * 「能红」自检（2026-10-10 实测）：把 mergeSessionUsageTotals 的速率分子从合并集
- * `output` 改回只取 `summary.output` 后重跑本文件 —— 用例 ④ 期望 '150 tok/s'
- * 实得 '100 tok/s' 转红；还原实现后本文件全绿。
+ * 「能红」自检（2026-10-10 实测，2026-10-11 沿用）：把 mergeSessionUsageTotals 的
+ * 速率分子从合并集 `output` 改回只取 `summary.output` 后重跑本文件 —— 用例 ② 期望
+ * '150 tok/s' 实得 '100 tok/s' 转红；还原实现后本文件全绿。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -39,8 +36,9 @@ const COST: SessionUsageCost = {
 let host: HTMLDivElement;
 let root: Root;
 let dayStart = 0;
+let turnUsageCosts: ReturnType<typeof vi.fn>;
 
-/** 昨日回合只进累计（无耗时、无下行）；今日回合进今日行与耗时/速率栏。 */
+/** 昨日回合只进累计（无耗时、无下行）；今日回合带耗时与速率分母。 */
 function messages(): UnifiedMessage[] {
   return [
     {
@@ -76,9 +74,10 @@ beforeEach(() => {
     sessions: [{ id: SID, createdAt: 0 }],
     ui: { [SID]: { messages: messages(), hydrated: true } },
   } as never);
+  turnUsageCosts = vi.fn(async () => [{ messageId: 'te-today', cost: 0.25, currency: 'usd' }]);
   (window as unknown as { cyberslots: unknown }).cyberslots = {
     sessionUsageCost: vi.fn(async () => COST),
-    turnUsageCosts: vi.fn(async () => [{ messageId: 'te-today', cost: 0.25, currency: 'usd' }]),
+    turnUsageCosts,
   };
 });
 
@@ -90,7 +89,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-/** 冲掉 fetchCost / turnUsageCosts 的微任务续体。 */
+/** 冲掉 fetchCost 的微任务续体。 */
 async function flush(): Promise<void> {
   await act(async () => {
     for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -121,25 +120,30 @@ async function openPanel(): Promise<void> {
   await flush();
 }
 
-describe('SessionUsageChip 口径披露（M4）', () => {
-  it('口径行 + 其中今日 + 墙钟合计 + 台账来源披露逐行上屏', async () => {
+describe('SessionUsageChip 行集合（2026-10-11 用户裁决：披露面移除）', () => {
+  it('口径行 / 其中今日 / 其中台账补账与两条说明 / 括号小字逐条不再上屏', async () => {
     await openPanel();
     const text = panelText();
-    // ① 累计口径常驻一行：与全局统计的「当天」窗口不是一回事
+    // ① 口径行（M4 加的「不是「当天」窗口」说明）
+    expect(text).not.toContain('不是「当天」窗口');
+    // ② 「其中今日」行与今日费用（今日回合 ↓1k 的费用 $0.25 也不再出现）
+    expect(text).not.toContain('其中今日');
+    expect(text).not.toContain('$0.25');
+    expect(turnUsageCosts).not.toHaveBeenCalled();
+    // ③ 台账补账行与两条来源/边界说明
+    expect(text).not.toContain('其中台账补账');
+    expect(text).not.toContain('非引擎上报');
+    expect(text).not.toContain('不计入该行');
+    // ④ 括号小字（标签本身保留）
+    expect(text).toContain('首 token 平均');
+    expect(text).not.toContain('提问 → 首字');
+    expect(text).toContain('生成速率');
+    expect(text).not.toContain('↓ ÷ LLM 耗时');
+    // 保留的行仍在（避免「删多了」）
     expect(text).toContain('本对话累计用量');
-    expect(text).toContain('不是「当天」窗口');
-    // ② 其中今日：只含今日回合（↑2k / ↓1k / $0.25，费用走主进程算价）
-    expect(text).toContain('其中今日');
-    expect(text).toContain('↑2k · ↓1k · $0.25');
-    // ③ 墙钟合计 = 今日回合墙钟 20s（昨日回合无 durationMs，不进墙钟）
+    expect(text).toContain('API 调用');
     expect(text).toContain('墙钟合计');
-    expect(text).toContain('20s');
-    // ⑤ 台账补账如实披露来源（zh 口径下 90 万走 fmtShort 的「万」档）
-    expect(text).toContain('其中台账补账');
-    expect(text).toContain('↑90.0 万 · ↓500 · 3 次调用');
-    expect(text).toContain('非引擎上报');
-    // 台账/赛马存在时，「其中今日」的边界也披露（它们无逐回合时间）
-    expect(text).toContain('不计入该行');
+    expect(text).toContain('预估费用');
   });
 
   it('生成速率与「↓ 下行」同集合：分子含台账补账下行（150 = (1000 + 500) / 10s）', async () => {
@@ -151,22 +155,5 @@ describe('SessionUsageChip 口径披露（M4）', () => {
     // 面板 ↓ 行含台账补账的 500（自有 1000 + 台账 500 = 1.5k）
     expect(text).toContain('↓ 下行');
     expect(text).toContain('1.5k');
-  });
-
-  it('台账/赛马为空时不留「其中台账补账」行与今日边界说明', async () => {
-    (window as unknown as { cyberslots: { sessionUsageCost: unknown } }).cyberslots.sessionUsageCost = vi.fn(
-      async () => ({
-        costUsd: 0.5,
-        costPartial: false,
-        byModel: [],
-        ledger: { calls: 0, input: 0, output: 0, cached: 0 },
-        race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
-      }),
-    );
-    await openPanel();
-    const text = panelText();
-    expect(text).toContain('其中今日');
-    expect(text).not.toContain('其中台账补账');
-    expect(text).not.toContain('不计入该行');
   });
 });

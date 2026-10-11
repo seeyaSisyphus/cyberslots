@@ -84,6 +84,19 @@
   4. **台账来源行 + 说明**（`:478-482`）—— 「其中台账补账 ↑x · ↓y · N 次调用」+「中断/已回退回合的用量（没有回合行、非引擎上报），已并入上方合计」；`ledgerActive` 判据收进共享件（旧判据只看 calls/input、漏 output/cached，已收敛）。
 - **验证** —— 移动抽屉用例 4 例绿；`test/i18nParity.test.ts` 6/6（新键四处齐备）；契约 203 红检：速率分子改回 `summary.output` → 移动断言 `697.0→636.4 t/s` 转红，还原即绿；`typecheck:mobile` 仅基座既有红。视觉排版**待用户实测**。
 
+**（2026-10-11 用户裁决：本小节第 1、2、4 项披露已整块移除，仅第 3 项「墙钟 + 生成速率」保留，见下节 ⑦）**
+
+### ⑦ 面板去披露噪声：口径行 / 「其中今日」行 / 台账来源块移除（2026-10-11，用户裁决，契约 391 披露子句反转）
+
+- **背景**：用户对桌面会话用量面板截图逐行画线（横线划掉的注释 + 红圈框住的内容）——「对话统计里这些红圈画的内容都不要」；§⑥ 补的四类披露里有三类属「注释/解释」，本次整体撤掉，双端同构。
+- **落地（`mobile/src/components/SessionUsageSheet.tsx`）**：
+  1. **口径行移除** —— 标题区由「图标 + 标题 + 口径行」收为「图标 + 标题」（`sessUsageScopeLife` 键删除）；
+  2. **「其中今日」行移除** —— 连同其本地日切过滤、`session.turnUsageCosts` 今日现算与费用折算链路一并删除（抽屉不再为该行发起 RPC），今日行的边界说明（`sessUsageTodayHint`）同步删除；
+  3. **台账来源块移除** —— 「其中台账补账 ↑x · ↓y · N 次调用」行与其来源说明（`sessUsageLedgerHint`）、`sessUsageCallsN` 键一并删除；**台账/赛马用量仍并入合计**（`mergeSessionUsageTotals` 不动，费率与 token 数字不变，只是不再单列、不再解释）；
+  4. **保留面** —— Token / 预估费用双卡、API 调用 / 首 Token 响应 / LLM 耗时 / 工具调用宫格、墙钟合计 + 生成速率（`sessUsageTokPerSec` 文案去括号小字）、按模型明细、「其中赛马」拆分行（费用含赛马时）全部不动。
+- **i18n** —— `mobile/src/i18n/{zh,en,types}.ts` 与桌面 `src/renderer/src/i18n/domains/usage.ts` 五处同步删除 6 个失去消费方的键（契约 206 口径不破）。
+- **验证** —— `mobile/src/components/SessionUsageSheet.test.tsx` 改写为「不再渲染口径行 / 其中今日 / 台账补账 / 两条说明 + 抽屉不再调 `session.turnUsageCosts`」并保留速率同集合断言（`697.0 t/s`），4 例绿；`npm run typecheck` 三配置通过。视觉排版**待用户实测**（渲染层改动需热更或重新构建后生效）。
+
 ---
 
 ## 验证

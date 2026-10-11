@@ -2,30 +2,28 @@
  * SessionUsageSheet — 手机端会话累计用量与费用详情抽屉（对应桌面 SessionUsageChip 明细卡）。
  *
  * 展示内容：
- * 1. 顶部口径说明：本行数字是**本会话自创建以来的全生命周期累计（可跨天）**，与全局
- *    用量统计的「当天」窗口不是一回事（桌面同款披露）；
- * 2. 顶部 Hero 看板：预估总费用（支持 USD/CNY 汇率换算与错峰折算）+ 总 Token 消耗（实际上行/下行/缓存命中）；
- * 3. 「其中今日」行：本会话今日（本地日切）引擎回合的 ↑/↓/费用；
- * 4. 2×2 核心指标格：请求次数与轮次、缓存命中率与节省量、LLM 纯模型耗时、工具调用耗时与次数，
+ * 1. 顶部 Hero 看板：预估总费用（支持 USD/CNY 汇率换算与错峰折算）+ 总 Token 消耗（实际上行/下行/缓存命中）；
+ * 2. 2×2 核心指标格：请求次数与轮次、缓存命中率与节省量、LLM 纯模型耗时、工具调用耗时与次数，
  *    另加「墙钟合计」全宽格（供 LLM / 工具两栏交叉对照）；
- * 5. 按模型明细列表：多模型/子代理场景下各模型的 Token 占比与分摊费用；
- * 6. 兜底台账与费率说明：中断/回退回合的台账自动并入合计，并**如实披露来源**
- *    （没有回合行、非引擎上报，不冒认为引擎回合）。
+ * 3. 按模型明细列表：多模型/子代理场景下各模型的 Token 占比与分摊费用。
  *
  * 口径算术走 @shared/usageSummary 的 mergeSessionUsageTotals（与桌面同源，端内不另写
  * 一份求和）：速率分子 = 面板「↓ 下行」同一集合（含台账/赛马归并）、分母 = 本会话
  * LLM 耗时，故「速率 × LLM 耗时 = ↓」在面板上可逐位验算。
+ *
+ * 用户裁决（2026-10-11，桌面截图逐行画线，双端同构）：抽屉**不再**渲染口径说明行、
+ * 「其中今日」行、「其中台账补账」行及其两条说明，以及「生成速率」标签后的括号小字；
+ * 中断/回退台账与赛马归并的 token / 费用照旧并入合计（只是不单列、不解释）。
  */
 
 import { useEffect, useMemo, useState } from 'react';
 import { Activity, Clock, Coins, Database, Sparkles, Wrench, X, Zap } from 'lucide-react';
 
-import type { RemoteMessage, RemoteTurnUsageCost, SessionUsageCost } from '../rpc/protocol';
+import type { RemoteMessage, SessionUsageCost } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
-import { fmtCost, fmtDurationShort, fmtDurationUsage, fmtInt, fmtShort } from '@shared/format';
-import { startOfDay } from '@shared/dates';
+import { fmtCost, fmtDurationShort, fmtDurationUsage, fmtShort } from '@shared/format';
 import { isInheritedTurnEnd, mergeSessionUsageTotals, summarizeMessages } from '@shared/usageSummary';
 import { useT, useI18nStore } from '../i18n';
 
@@ -94,7 +92,6 @@ export function SessionUsageSheet({
   const raceAgg = cost?.race;
   const totals = mergeSessionUsageTotals(summary, { ledger: ledgerAgg, race: raceAgg });
   const hasRace = totals.raceActive;
-  const hasLedger = totals.ledgerActive;
   const showRaceCost = hasRace && ((raceAgg?.costUsd ?? 0) > 0 || raceAgg?.costPartial === true);
   const totalCalls = totals.calls;
   const totalInput = totals.input;
@@ -103,67 +100,6 @@ export function SessionUsageSheet({
   const totalFreshInput = totals.fresh;
   const totalTokens = totals.total;
   const cachePct = totalInput > 0 ? (totalCached / totalInput) * 100 : 0;
-  const ledgerText = ledgerAgg
-    ? [
-        `↑${fmtShort(ledgerAgg.input, lang)}`,
-        `↓${fmtShort(ledgerAgg.output, lang)}`,
-        t('sessUsageCallsN', { n: fmtInt(ledgerAgg.calls) }),
-      ].join(' · ')
-    : '—';
-
-  // 「其中今日」：本会话今日（本地日切）引擎回合的 ↑/↓/费用 —— 标题下的口径行说明
-  // 「累计可跨天」，这一行回答「其中有多少是今天」（与全局用量统计的「当天」同口径
-  // 窗口）。**不按 open 门控**：Sheet 离场动画期间（240ms）抽屉仍在上屏，按 open 清空
-  // 会让今日行先闪成 `—` 再消失；而抽屉完全关闭时本组件根本不被渲染（Sheet 未挂载），
-  // 所以这里的扫描只发生在抽屉可见期。
-  // 台账补账与赛马归并无逐回合时间（主进程只回合计值），无法按日切分，故不计入
-  // 该行 —— 抽屉底部有对应说明，不冒认。
-  const todayMessages = useMemo(
-    () =>
-      messages.filter(
-        (m) => !isInheritedTurnEnd(m, sessionCreatedAt) && m.createdAt >= startOfDay(Date.now()),
-      ),
-    [messages, sessionCreatedAt],
-  );
-  const today = useMemo(() => summarizeMessages(todayMessages), [todayMessages]);
-  const todayIds = useMemo(
-    () => todayMessages.flatMap((m) => (m.kind === 'turn_end' ? [m.id] : [])),
-    [todayMessages],
-  );
-  const todayIdsKey = useMemo(() => todayIds.join(','), [todayIds]);
-  const [todayCostUsd, setTodayCostUsd] = useState<number | null>(null);
-  // 今日费用：与单回合费用同一条路（费率表只在主进程）—— 按今日回合 id 批量算价，
-  // 再按行原币折算成 USD 汇总（抽屉其余金额都是 USD 汇总口径）。
-  useEffect(() => {
-    if (todayIds.length === 0) {
-      setTodayCostUsd(null);
-      return;
-    }
-    let alive = true;
-    client
-      .call<RemoteTurnUsageCost[]>('session.turnUsageCosts', { sessionId, messageIds: todayIds }, 15_000)
-      .then((list) => {
-        if (!alive) return;
-        setTodayCostUsd(
-          list.reduce((sum, r) => sum + (r.currency === 'cny' ? r.cost / cnyRate : r.cost), 0),
-        );
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [sessionId, todayIdsKey, cnyRate]);
-  const todayCostText =
-    todayCostUsd != null && todayCostUsd > 0 ? fmtCost(todayCostUsd, currency, cnyRate) : null;
-  const todayText =
-    today.input + today.output > 0
-      ? [
-          `↑${fmtShort(today.input, lang)}`,
-          `↓${fmtShort(today.output, lang)}`,
-          ...(todayCostText ? [todayCostText] : []),
-        ].join(' · ')
-      : '—';
-
   const costUsd = cost?.costUsd ?? 0;
   const costPartial = cost?.costPartial ?? false;
 
@@ -178,10 +114,7 @@ export function SessionUsageSheet({
             <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent/10 text-[13px] text-accent">
               📊
             </span>
-            <div>
-              <h2 className="text-[14px] font-semibold text-ink">{t('sessUsageTitle')}</h2>
-              <p className="mt-0.5 text-[10.5px] leading-tight text-ink-faint">{t('sessUsageScopeLife')}</p>
-            </div>
+            <h2 className="text-[14px] font-semibold text-ink">{t('sessUsageTitle')}</h2>
           </div>
           <button
             onClick={onClose}
@@ -288,16 +221,6 @@ export function SessionUsageSheet({
                   {costPartial ? t('sessUsageCostPartial') : t('sessUsageCostHint')}
                 </p>
               </div>
-            </div>
-
-            {/* 「其中今日」：本会话今日（本地日切）引擎回合的 ↑/↓/费用（口径行说明
-                「累计可跨天」，这一行回答「其中有多少是今天」） */}
-            <div
-              className="flex items-center justify-between rounded-xl px-3 py-2 text-[11px] text-ink-faint"
-              style={{ background: 'var(--bg-input)', border: '1px solid var(--line)' }}
-            >
-              <span>{t('sessUsageToday')}</span>
-              <span className="font-mono tabular-nums text-ink">{todayText}</span>
             </div>
 
             {/* 赛马归并拆分行（费用含本场全部角色会话消耗时拆出） */}
@@ -464,29 +387,6 @@ export function SessionUsageSheet({
               </div>
             )}
 
-            {/* 4. 台账兜底披露（若包含中断/回退台账）：如实披露这部分用量的来源
-                （没有回合行、非引擎上报），不冒认为引擎回合（契约 349 同精神）；
-                「其中今日」行与耗时/速率三栏都不含它，故此处同时说明边界 */}
-            {hasLedger && (
-              <div
-                className="rounded-xl px-3 py-2 text-[11px] text-ink-faint"
-                style={{ background: 'var(--bg-input)', border: '1px solid var(--line)' }}
-              >
-                <div className="flex items-center justify-between">
-                  <span className="flex items-center gap-1.5">
-                    <span className="text-[12px]">ℹ️</span>
-                    <span>{t('sessUsageLedger')}</span>
-                  </span>
-                  <span className="font-mono tabular-nums text-ink">{ledgerText}</span>
-                </div>
-                <p className="mt-1 text-[10.5px] leading-tight">{t('sessUsageLedgerHint')}</p>
-              </div>
-            )}
-
-            {/* 今日行的口径边界：台账补账与赛马归并无逐回合时间，不进今日行 */}
-            {(hasLedger || hasRace) && (
-              <p className="text-[10.5px] leading-tight text-ink-faint">{t('sessUsageTodayHint')}</p>
-            )}
           </>
         )}
       </div>

@@ -1,9 +1,9 @@
 /**
  * SessionUsageChip — 会话顶栏的累计 token 用量入口：
  * 紧凑 chip 常驻显示总消耗（开奖滚动数字），hover 或回合完成时弹出明细卡
- * （口径说明 / 请求次数 / 上行总 / 实际上行 / 下行 / 缓存率 / 其中今日 +
+ * （请求次数 / 上行总 / 实际上行 / 下行 / 缓存率 +
  * LLM / 工具 / 墙钟耗时 + 首 token 平均 / 生成速率 + 预估费用（含按模型明细、
- * 其中赛马、其中台账补账）+ 引擎支持度说明）。
+ * 其中赛马）+ 引擎支持度说明）。
  * 数据纯渲染层派生：求和当前会话消息里的 turn_end 行 —— fork / 切引擎会把
  * 完整历史复制进新会话消息文件，累计天然含切换前历史；归一口径与全局用量
  * 统计同 SSOT（@shared/usageSummary，approx 行不入统计、omp/antigravity
@@ -11,11 +11,11 @@
  * 费用与台账兜底回合（中断/已回退，无 turn_end 行）经 IPC 从主进程查询
  * （含高峰/错峰分段、CNY 折算），台账行的请求/token 并入合计数字。
  *
- * 口径披露（M4）：标题下方常驻一行口径说明 —— 本面板是**本会话自创建以来的
- * 全生命周期累计（可跨天）**，与全局用量统计的「当天」窗口不是一回事
- * （用户实测把两者直接相减，读出「用量统计比总量还多」）。「其中今日」行给出
- * 该会话今日（本地日切）的 ↑/↓/费用；台账补账与赛马归并无逐回合时间，不计入
- * 今日行，面板有对应说明。
+ * 口径披露（用户裁决 2026-10-11）：面板**不再**渲染任何口径说明行与拆分行 ——
+ * 标题下的「自创建以来累计（可跨天）」说明、「其中今日」行、「其中台账补账」行及
+ * 其两条说明，以及生成速率 / 首 token 平均标签后的括号小字，均按截图逐行画线移除。
+ * 台账兜底（中断/已回退，无 turn_end 行）与赛马归并的 token / 费用**照旧**经
+ * mergeSessionUsageTotals 并入合计（只是不再单列、不再解释来源）。
  * 合计与速率走 @shared/usageSummary 的 mergeSessionUsageTotals（双端唯一算术）：
  * 速率分子 = 面板「↓ 下行」同一集合（含台账/赛马归并）、分母 = 面板「LLM」栏
  * 同一只钟，故「速率 × LLM 耗时 = ↓」可逐位验算；墙钟合计供三栏交叉对照。
@@ -31,14 +31,13 @@ import {
   summarizeMessages,
   type SessionUsageSummary,
 } from '@shared/usageSummary';
-import { startOfDay } from '@shared/dates';
 import { useChatStore } from '../store/chatStore';
 import { MENU_SWAP_MS, useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
 import { fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { RollingNumber } from './RollingNumber';
-import type { SessionUsageCost, TurnUsageCostRequest } from '@shared/types';
+import type { SessionUsageCost } from '@shared/types';
 
 /** 回合完成后明细卡自动停留时长（ms）。 */
 const AUTO_POP_MS = 20_000;
@@ -108,70 +107,6 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const prevRef = useRef<{ sid: string; turns: number } | null>(null);
   const prevSummaryRef = useRef<SessionUsageSummary | null>(null);
   const [rollFrom, setRollFrom] = useState<UsageRollFrom>(EMPTY_ROLL_FROM);
-
-  // 「其中今日」：本会话**今日**（本地日切）引擎回合的用量 —— 标题下的口径行说明
-  // 「累计可跨天」，这一行回答「其中有多少是今天」（与全局用量统计的「当天」同口径
-  // 窗口）。只在浮层展开时算：折叠态没有任何消费方，不必每帧扫长历史。
-  // 门控取 `menuOpen`（open || 离场动画中）而非 `open`：离场那 160ms 浮层仍在上屏，
-  // 若此时清空，今日行会先闪成 `—` 再消失。
-  // 台账补账与赛马归并无逐回合时间（主进程只回合计值），无法按日切分，故不计入
-  // 该行 —— 面板有对应说明（sessUsageTodayHint），不冒认。
-  const today = useMemo(
-    () =>
-      menuOpen && messages
-        ? summarizeMessages(
-            messages.filter(
-              (m) => !isInheritedTurnEnd(m, sessionCreatedAt) && m.createdAt >= startOfDay(Date.now()),
-            ),
-          )
-        : EMPTY_SESSION_USAGE,
-    [menuOpen, messages, sessionCreatedAt],
-  );
-
-  // 「其中今日」的费用：与单回合费用同一条路（费率表只在主进程）—— 按今日回合快照
-  // 批量算价，再按行原币折算成 USD 汇总（面板其余金额都是 USD 汇总口径）。
-  const todayRequests = useMemo<TurnUsageCostRequest[]>(
-    () =>
-      menuOpen && messages
-        ? messages.flatMap((m) =>
-            m.kind === 'turn_end' &&
-            !isInheritedTurnEnd(m, sessionCreatedAt) &&
-            m.createdAt >= startOfDay(Date.now())
-              ? [
-                  {
-                    messageId: m.id,
-                    createdAt: m.createdAt,
-                    usage: m.usage,
-                    modelId: m.modelId,
-                    resolvedModel: m.resolvedModel,
-                  },
-                ]
-              : [],
-          )
-        : [],
-    [menuOpen, messages, sessionCreatedAt],
-  );
-  const todayCostVersion = useMemo(() => JSON.stringify(todayRequests), [todayRequests]);
-  const [todayCostUsd, setTodayCostUsd] = useState<number | null>(null);
-  useEffect(() => {
-    if (todayRequests.length === 0) {
-      setTodayCostUsd(null);
-      return;
-    }
-    let alive = true;
-    void window.cyberslots
-      .turnUsageCosts(sessionId, todayRequests)
-      .then((list) => {
-        if (!alive) return;
-        setTodayCostUsd(
-          list.reduce((sum, r) => sum + (r.currency === 'cny' ? r.cost / cnyRate : r.cost), 0),
-        );
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [sessionId, todayCostVersion, cnyRate]);
 
   // 预估费用：主进程按 turn_end 行计算（含高峰/错峰分段、CNY 折算），
   // 回合结束时重新拉取。
@@ -348,25 +283,6 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const firstTokenAvg = summary.firstTokenAvgMs != null ? fmtSecondsCompact(summary.firstTokenAvgMs) : '—';
   const tokensPerSec = totals.tokensPerSec != null ? `${Math.round(totals.tokensPerSec)} tok/s` : null;
   const hasLatency = summary.firstTokenAvgMs != null || tokensPerSec != null;
-  const todayCostText =
-    todayCostUsd != null && todayCostUsd > 0 ? fmtCost(todayCostUsd, currency, cnyRate) : null;
-  const todayText =
-    today.input + today.output > 0
-      ? [
-          `↑${fmtShort(today.input, lang)}`,
-          `↓${fmtShort(today.output, lang)}`,
-          ...(todayCostText ? [todayCostText] : []),
-        ].join(' · ')
-      : '—';
-  // 台账补账行：如实披露这部分用量的来源（中断/已回退回合，没有回合行、非引擎上报），
-  // 不冒认为引擎回合（契约 349 同精神）。
-  const ledgerRowText = (l: { calls: number; input: number; output: number; cached: number }): string =>
-    [
-      `↑${fmtShort(l.input, lang)}`,
-      `↓${fmtShort(l.output, lang)}`,
-      t('sessUsageCallsN', { n: fmtInt(l.calls) }),
-    ].join(' · ');
-  const ledgerText = hasLedger && ledgerAgg ? ledgerRowText(ledgerAgg) : '—';
   // fixed 锚定 chip 下方右对齐；必须 portal 到 body —— 主视图根 view-enter 的
   // will-change: transform 会使 fixed 相对主视图而非视口（页面过渡规范红线）。
   const rect = menuOpen ? chipRef.current?.getBoundingClientRect() : undefined;
@@ -409,8 +325,6 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     llm: prevCountable && prev.llmMs > 0 ? fmtDurationCompact(prev.llmMs) : undefined,
     tool: prevCountable && prev.toolMs > 0 ? fmtDurationCompact(prev.toolMs) : undefined,
     wall: prevCountable && prev.wallMs > 0 ? fmtDurationCompact(prev.wallMs) : undefined,
-    ledger:
-      prevTotals.ledgerActive && prevLedger != null ? ledgerRowText(prevLedger) : undefined,
     firstTokenAvg:
       prevCountable && prev.firstTokenAvgMs != null
         ? fmtSecondsCompact(prev.firstTokenAvgMs)
@@ -460,22 +374,11 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
             onMouseLeave={onLeave}
           >
             <div className="mb-1 text-[11px] font-semibold text-ink">{t('sessUsageTitle')}</div>
-            <div className="mb-1.5 text-[10.5px] leading-4 text-ink-faint">{t('sessUsageScopeLife')}</div>
             {row(t('sessUsageRequests'), noData ? '—' : fmtInt(calls), fromValues.requests)}
             {row(`↑ ${t('usageColInput')}`, noData ? '—' : fmtShort(input, lang), fromValues.input)}
             {row(t('usageColFreshInput'), noData ? '—' : fmtShort(fresh, lang), fromValues.fresh)}
             {row(`↓ ${t('usageColOutput')}`, noData ? '—' : fmtShort(output, lang), fromValues.output)}
             {row(t('usageColCacheRate'), cacheRate, fromValues.cacheRate)}
-            {!noData && row(t('sessUsageToday'), todayText)}
-            {!noData && hasLedger && (
-              <>
-                {row(t('sessUsageLedger'), ledgerText, fromValues.ledger)}
-                <div className="text-[10.5px] leading-4 text-ink-faint">{t('sessUsageLedgerHint')}</div>
-              </>
-            )}
-            {!noData && (hasLedger || hasRace) && (
-              <div className="mt-1 text-[10.5px] leading-4 text-ink-faint">{t('sessUsageTodayHint')}</div>
-            )}
             {noData ? (
               <div className="mt-2 border-t border-line pt-2 text-[10.5px] leading-4 text-ink-faint">
                 {t('sessUsageNoData')}

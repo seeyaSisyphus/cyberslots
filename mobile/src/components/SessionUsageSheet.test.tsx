@@ -101,19 +101,12 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     // 速率分子与「↓ 下行」同一集合（2100 自有 + 200 台账）/ 3.3s LLM = 697.0
     // —— 回退成 summary.tokensPerSec（只算自有回合的 636.4）即红
     expect(host.textContent).toContain('697.0 t/s');
-    expect(host.textContent).toContain('生成速率（↓ ÷ LLM 耗时）');
+    expect(host.textContent).toContain('生成速率');
     expect(host.textContent).not.toMatch(/总 \d+/);
     expect(host.textContent).toContain('工具调用');
     expect(host.textContent).toContain('1 次');
-    // M4 口径披露：累计口径行（非「当天」窗口）+ 其中今日 + 墙钟合计
-    expect(host.textContent).toContain('不是「当天」窗口');
-    expect(host.textContent).toContain('其中今日');
     expect(host.textContent).toContain('墙钟合计');
     expect(host.textContent).toContain('LLM + 工具 ≤ 墙钟');
-    // 台账来源如实披露（不冒认为引擎回合）
-    expect(host.textContent).toContain('其中台账补账');
-    expect(host.textContent).toContain('↑1k · ↓200 · 1 次调用');
-    expect(host.textContent).toContain('非引擎上报');
     // 验证按模型明细
     expect(host.textContent).toContain('claude-3-7-sonnet');
     expect(host.textContent).toContain('deepseek-chat');
@@ -196,50 +189,30 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     host.remove();
   });
 
-  it('M4：「其中今日」按本地日切只统计今日回合（↑/↓ + 主进程算价），台账补账不进该行', async () => {
-    const dayStart = new Date();
-    dayStart.setHours(0, 0, 0, 0);
-    const todayStart = dayStart.getTime();
-
-    vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
+  it('2026-10-11 用户裁决：口径行 / 其中今日 / 台账补账与两条说明不再渲染', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
       if (method === 'session.usageCost') {
         return {
           costUsd: 1.5,
           costPartial: false,
           byModel: [],
-          // 台账补账：900k 上行只进累计合计，不进今日行
           ledger: { calls: 3, input: 900_000, output: 90_000, cached: 0 },
           race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
         } satisfies SessionUsageCost;
-      }
-      if (method === 'session.turnUsageCosts') {
-        return [{ messageId: 'te-today', cost: 0.25, currency: 'usd' }];
       }
       return undefined;
     });
 
     const messages: RemoteMessage[] = [
-      // 昨日回合：只进累计合计
-      {
-        kind: 'turn_end',
-        id: 'te-old',
-        turnId: 1,
-        stopReason: 'stop',
-        durationMs: 10_000,
-        apiDurationMs: 10_000,
-        usage: { inputTokens: 1_000_000, outputTokens: 100_000 },
-        createdAt: todayStart - 60_000,
-      },
-      // 今日回合：今日行 = ↑2k / ↓1k / $0.25（费用走 session.turnUsageCosts）
       {
         kind: 'turn_end',
         id: 'te-today',
-        turnId: 2,
+        turnId: 1,
         stopReason: 'stop',
         durationMs: 20_000,
         apiDurationMs: 20_000,
         usage: { inputTokens: 2_000, outputTokens: 1_000 },
-        createdAt: todayStart + 60_000,
+        createdAt: 60_000,
       },
     ];
 
@@ -249,14 +222,22 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
 
     await act(async () => {
       root.render(
-        <SessionUsageSheet open={true} onClose={vi.fn()} sessionId="s-today" messages={messages} />,
+        <SessionUsageSheet open={true} onClose={vi.fn()} sessionId="s-rows" messages={messages} />,
       );
     });
 
-    expect(host.textContent).toContain('其中今日');
-    expect(host.textContent).toContain('↑2k · ↓1k · $0.25');
-    // 昨日回合与台账补账都不进今日行（累计合计里才有）
-    expect(host.textContent).not.toContain('↑902k');
+    expect(host.textContent).not.toContain('不是「当天」窗口');
+    expect(host.textContent).not.toContain('其中今日');
+    expect(host.textContent).not.toContain('其中台账补账');
+    expect(host.textContent).not.toContain('非引擎上报');
+    expect(host.textContent).not.toContain('不计入该行');
+    expect(host.textContent).toContain('生成速率');
+    expect(host.textContent).not.toContain('↓ ÷ LLM 耗时');
+    // 抽屉不再为「其中今日」算价
+    const methods = callSpy.mock.calls.map((c) => String(c[0]));
+    expect(methods).not.toContain('session.turnUsageCosts');
+    // 台账仍并入合计（保留的行照旧）
+    expect(host.textContent).toContain('API 调用');
 
     await act(async () => root.unmount());
     host.remove();
