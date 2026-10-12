@@ -700,9 +700,11 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 展开态则额外放出 step 列表。旧式写 `open || 用量`，在折叠且无用量时会漏挂一条本该有的线。
   const hasPhases = phases.length > 0;
   const hasUsageStats = !!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0);
-  // 统计行**兼任说明触发器宿主**：二者任一在场即渲染该行，皆无时不空占一行。扫描线门禁
-  // （契约 300）与行渲染条件同源，防「下方确有分行内容」判据漂移。
-  const hasMetaRow = hasUsageStats || !!descText;
+  // 统计行**只承载读数**（说明触发器已上提到卡头，见卡头条注释）：有读数才渲染该行，
+  // 零读数整行不渲染 —— 用户 2026-10-12 实拍报障「第二行信息为何是空的，只有后面一个
+  // 信息图标」：DSH 的 run 用量只在 run-end 补读，运行中的卡「有说明、零读数」是常态，
+  // ⓘ 挂在统计行上就会让这行只剩右端一个图标。扫描线门禁（契约 300）同源。
+  const hasMetaRow = hasUsageStats;
   const hasBottomContent = open || hasPhases || hasMetaRow;
   const showSweep = active && hasBottomContent;
 
@@ -714,100 +716,131 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           : 'border-line bg-bg-panel/60'
       }`}
     >
-      <button
-        type="button"
-        onClick={() => {
-          haptics.impact('light');
-          setWorkflowCardOpen(cardKey, !open);
-        }}
-        aria-expanded={open}
-        className={`flex w-full items-center gap-2.5 px-3 py-2.5 text-left ${showSweep ? 'card-sweep' : ''}`}
-      >
-        {/* 左侧 24px 复合圆片 + 金色引力星轨与公转星芒（与 TaskCard 100% 同构，契约 29） */}
-        <span
-          className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
-            active
-              ? 'ring-1 ring-accent/35 bg-accent/10'
-              : msg.status === 'failed'
-                ? 'bg-err/10 text-err'
-                : 'bg-bg-hover text-ink-faint'
-          }`}
-          aria-hidden
+      {/* 卡头行 = 折叠开关（左，占满剩余宽度）+ 说明触发器（右，**兄弟节点**）+ 展开箭头。
+          ⓘ 放这里而不是统计行里：统计行是「有读数才有」的行，把触发器挂在它上面，会让
+          「有说明、零读数」（DSH 的 run 用量只在 run-end 补读，运行中的卡恒为此态）多出
+          一条只有 ⓘ 的空行 —— 用户 2026-10-12 实拍报障「第二行信息为何是空的，只有后面
+          一个信息图标」。触屏热区 28px（`h-7 w-7`，契约 296/346）不变，只换挂载位。 */}
+      <div className={`flex w-full items-center gap-0.5 px-2.5 ${showSweep ? 'card-sweep' : ''}`}>
+        <button
+          type="button"
+          onClick={() => {
+            haptics.impact('light');
+            setWorkflowCardOpen(cardKey, !open);
+          }}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-2.5 px-1 py-2.5 text-left"
         >
-          <Infinity
-            size={13}
-            strokeWidth={2.2}
-            className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}
-          />
-          {active && (
-            <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                {/* 金色引力星轨 */}
-                <circle
-                  cx="16"
-                  cy="16"
-                  r="14"
-                  stroke="var(--accent)"
-                  strokeWidth="0.75"
-                  strokeDasharray="1.5 2.5"
-                  opacity="0.35"
-                />
-                {/* 顺时针公转星芒群 */}
-                <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                  {/* 主星芒 (12点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '0s' }}
-                    d={orbitStarPath(16, 2, 2.6)}
-                    fill="var(--brand-star)"
+          {/* 左侧 24px 复合圆片 + 金色引力星轨与公转星芒（与 TaskCard 100% 同构，契约 29） */}
+          <span
+            className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
+              active
+                ? 'ring-1 ring-accent/35 bg-accent/10'
+                : msg.status === 'failed'
+                  ? 'bg-err/10 text-err'
+                  : 'bg-bg-hover text-ink-faint'
+            }`}
+            aria-hidden
+          >
+            <Infinity
+              size={13}
+              strokeWidth={2.2}
+              className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}
+            />
+            {active && (
+              <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+                <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
+                  {/* 金色引力星轨 */}
+                  <circle
+                    cx="16"
+                    cy="16"
+                    r="14"
+                    stroke="var(--accent)"
+                    strokeWidth="0.75"
+                    strokeDasharray="1.5 2.5"
+                    opacity="0.35"
                   />
-                  {/* 次星芒 (4点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.8s' }}
-                    d={orbitStarPath(28.12, 23, 2.0)}
-                    fill="var(--brand-star)"
-                  />
-                  {/* 伴星芒 (8点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.4s' }}
-                    d={orbitStarPath(3.88, 23, 1.6)}
-                    fill="var(--brand-star)"
-                  />
-                </g>
-              </svg>
-            </div>
-          )}
-        </span>
-
-        {/* 标题与统计胶囊 */}
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <span className="truncate text-[13px] font-semibold text-ink leading-tight">
-            {msg.title || t('workflowTask')}
+                  {/* 顺时针公转星芒群 */}
+                  <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
+                    {/* 主星芒 (12点) */}
+                    <path
+                      className="brand-sparkle"
+                      style={{ animationDelay: '0s' }}
+                      d={orbitStarPath(16, 2, 2.6)}
+                      fill="var(--brand-star)"
+                    />
+                    {/* 次星芒 (4点) */}
+                    <path
+                      className="brand-sparkle"
+                      style={{ animationDelay: '-0.8s' }}
+                      d={orbitStarPath(28.12, 23, 2.0)}
+                      fill="var(--brand-star)"
+                    />
+                    {/* 伴星芒 (8点) */}
+                    <path
+                      className="brand-sparkle"
+                      style={{ animationDelay: '-0.4s' }}
+                      d={orbitStarPath(3.88, 23, 1.6)}
+                      fill="var(--brand-star)"
+                    />
+                  </g>
+                </svg>
+              </div>
+            )}
           </span>
-          <span className="shrink-0 rounded-full bg-bg-active/70 px-1.5 py-0.5 text-[9.5px] font-mono text-ink-faint tabular-nums">
-            {headerCount}
-          </span>
-        </div>
+  
+          {/* 标题与统计胶囊 */}
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="truncate text-[13px] font-semibold text-ink leading-tight">
+              {msg.title || t('workflowTask')}
+            </span>
+            <span className="shrink-0 rounded-full bg-bg-active/70 px-1.5 py-0.5 text-[9.5px] font-mono text-ink-faint tabular-nums">
+              {headerCount}
+            </span>
+          </div>
+  
+          {/* 状态与展开图标。运行态**不挂文字**：卡头左侧 24px 圆片已有金色引力星轨 + 三颗
+              公转星芒（契约 29），卡框金描边与底缘扫描线（契约 300）同为其「在跑」信号 ——
+              再叠「运行中」是同义三重表达，且窄屏下挤占标题（用户 2026-10-05 裁定）。
+              终态无星轨，文字是唯一状态出口，必须保留。 */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!active && (
+              <span className={`shrink-0 text-[11.5px] ${msg.status === 'failed' ? 'text-err font-medium' : 'text-ink-faint'}`}>{statusText}</span>
+            )}
+            <Ic name={open ? 'chevD' : 'chevR'} size={12} className="shrink-0 text-ink-faint" />
+          </div>
+        </button>
 
-        {/* 状态与展开图标。运行态**不挂文字**：卡头左侧 24px 圆片已有金色引力星轨 + 三颗
-            公转星芒（契约 29），卡框金描边与底缘扫描线（契约 300）同为其「在跑」信号 ——
-            再叠「运行中」是同义三重表达，且窄屏下挤占标题（用户 2026-10-05 裁定）。
-            终态无星轨，文字是唯一状态出口，必须保留。 */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {!active && (
-            <span className={`shrink-0 text-[11.5px] ${msg.status === 'failed' ? 'text-err font-medium' : 'text-ink-faint'}`}>{statusText}</span>
-          )}
-          <Ic name={open ? 'chevD' : 'chevR'} size={12} className="shrink-0 text-ink-faint" />
-        </div>
-      </button>
+        {/* 说明触发器（ⓘ）：**唯一入口**，正文绝不常驻卡面（用户 2026-10-09 裁定
+            「不适合显示」）。触屏无 hover（契约 346），故走**点按就地展开**。挂卡头而
+            不挂统计行（见卡头条注释）：统计行是「有读数才有」的行，触发器挂上去会在
+            「有说明、零读数」时多出一条只有 ⓘ 的空行。热区 28px（h-7）满足触控下限
+            （契约 296/346），并触发轻触感（契约 176）。`aria-controls` 指向揭示条。 */}
+        {descText && (
+          <button
+            type="button"
+            aria-label={t('workflowDescLabel')}
+            aria-expanded={descOpen}
+            aria-controls={wfDescId}
+            onClick={() => {
+              haptics.impact('light');
+              setDescOpen((v) => !v);
+            }}
+            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition-colors active:opacity-70 ${descOpen ? 'text-accent' : 'text-ink-faint/70'}`}
+          >
+            <Ic name="info" size={12} />
+          </button>
+        )}
+      </div>
 
-      {/* 聚合用量行（**兼任说明触发器宿主**）：工作流说明（description）不常驻卡面
-          （用户 2026-10-09 裁定），由行尾 ⓘ 点按就地揭示 —— 说明与用量同属卡级元数据，
-          故共宿一行；两皆无时整行不渲染，不空占位。 */}
+      {/* 聚合用量行（**纯读数行**）：有读数才渲染、零读数整行不渲染。说明触发器不在这里
+          （已在卡头，见卡头条注释）—— 它若挂本行，零读数时本行就只剩一个右端图标、
+          读成一条空条（用户 2026-10-12 报障）。 */}
       {hasMetaRow && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5 font-mono text-[10px] text-ink-faint">
+        <div
+          data-meta-row
+          className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5 font-mono text-[10px] text-ink-faint"
+        >
           {usage && usage.totalTokens > 0 && (
             <span className="flex items-center gap-1">
               <span className="text-[9px] uppercase font-sans text-ink-faint/70 tracking-wider">{t('workflowStatTokens')}</span>
@@ -829,26 +862,6 @@ function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 )}
               </span>
             </span>
-          )}
-          {/* 说明触发器（ⓘ）：**唯一入口**，正文绝不常驻卡面（用户 2026-10-09 裁定
-              「不适合显示」）。触屏无 hover（契约 346），故走**点按就地展开** —— 与回合
-              统计行 answerInfo 的触屏形态同型。`ml-auto` 钉右端（指标是读数、触发器是
-              动作）；热区 28px（h-7）满足触控下限（契约 296/346），并触发轻触感（契约 176）。
-              `aria-controls` 指向揭示条，屏幕阅读器可定位被控区域。 */}
-          {descText && (
-            <button
-              type="button"
-              aria-label={t('workflowDescLabel')}
-              aria-expanded={descOpen}
-              aria-controls={wfDescId}
-              onClick={() => {
-                haptics.impact('light');
-                setDescOpen((v) => !v);
-              }}
-              className={`ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition-colors active:opacity-70 ${descOpen ? 'text-accent' : 'text-ink-faint/70'}`}
-            >
-              <Ic name="info" size={12} />
-            </button>
           )}
         </div>
       )}

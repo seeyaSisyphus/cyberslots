@@ -537,6 +537,78 @@ describe('手机端动态工作流卡接线', () => {
     expect(host.textContent, '再点必须收起').not.toContain('WF_DESC_TEXT');
   });
 
+  it('★ 只有说明、零读数：不产出那条「只剩一个 ⓘ」的空统计行（用户 2026-10-12 报障 · 桌面同构）', async () => {
+    // 与桌面 `MessageItem.workflowCard.test.tsx` 的对偶锚点：DSH 的 run 用量只在 run-end
+    // 补读，运行中的卡「有说明、零读数」是常态 —— 旧式统计行仍被 `|| !!descText` 拉起，
+    // 行内三格全被 `> 0` 门禁挡住、只剩右端 ⓘ，读成一条坏掉的空白条。
+    // 修法：说明触发器上提卡头（触屏热区 28px 不变），统计行回归纯读数行。
+    // 「能红」自检：`hasMetaRow` 换回 `hasUsageStats || !!descText`，第一条断言必红。
+    root = createRoot(host);
+    const msg: ToolCallMsg = {
+      ...WF,
+      id: 'm-wf-bare',
+      workflow: {
+        ...WF.workflow!,
+        description: 'WF_DESC_TEXT 一句话说明',
+        usage: undefined,
+      },
+    };
+    await act(async () => {
+      root.render(<ToolStandalone msg={msg} />);
+    });
+    expect(
+      host.querySelector('[data-meta-row]'),
+      '零读数 ⇒ 统计行整行不渲染（不能再留一条只有 ⓘ 的空条）',
+    ).toBeNull();
+    const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
+    expect(trigger, '说明触发器必须仍在（点按揭示的唯一入口，触屏无 hover）').toBeTruthy();
+    expect(trigger!.closest('[data-meta-row]'), '触发器不得再挂统计行').toBeNull();
+    const header = host.querySelector<HTMLElement>('button[aria-expanded]');
+    expect(header, '卡头折叠开关必须在场').toBeTruthy();
+    expect(
+      header!.contains(trigger),
+      '触发器必须是卡头的**兄弟**节点（不是嵌在折叠开关里 —— 嵌套按钮非法）',
+    ).toBe(false);
+    expect(header!.parentElement?.contains(trigger), '触发器与折叠开关同属卡头行容器').toBe(true);
+    expect(
+      host.querySelectorAll('[aria-label="工作流说明"]'),
+      '触发器只许有一个（不得卡头 + 统计行各挂一份）',
+    ).toHaveLength(1);
+    // 卡头里是两个**兄弟**按钮：点 ⓘ 只该揭示说明，绝不顺带折叠/展开卡片。
+    expect(header!.getAttribute('aria-expanded'), '初始：卡片展开').toBe('true');
+    await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(host.textContent, '点 ⓘ 必须就地揭示说明').toContain('WF_DESC_TEXT');
+    expect(header!.getAttribute('aria-expanded'), '点 ⓘ 不得改卡片开合（非嵌套按钮）').toBe('true');
+  });
+
+  it('★ 有读数时统计行仍在（分隔线 + 底衬），读数在左、触发器不在其中（与桌面对偶）', async () => {
+    // 与桌面同一条对偶：读数行只在**有读数**时出现，说明触发器不再挂在行内（已上提卡头）。
+    // 「能红」自检：`hasMetaRow` 改恒 `false` 必红。
+    root = createRoot(host);
+    const msg: ToolCallMsg = {
+      ...WF,
+      id: 'm-wf-stats',
+      workflow: {
+        ...WF.workflow!,
+        description: 'WF_DESC_TEXT 一句话说明',
+        usage: { totalTokens: 1234, toolUses: 0, durationMs: 0 },
+      },
+    };
+    await act(async () => {
+      root.render(<ToolStandalone msg={msg} />);
+    });
+    const row = host.querySelector<HTMLElement>('[data-meta-row]');
+    expect(row, '有读数 ⇒ 统计行必须在场').toBeTruthy();
+    expect(row!.className, '统计行必须保留分隔线').toContain('border-t');
+    expect(row!.className, '统计行必须保留底衬').toContain('bg-bg-canvas');
+    expect(row!.className, '统计行必须保留换行能力（窄屏读数折行）').toContain('flex-wrap');
+    expect(row!.textContent, '读数必须在行内渲染').toContain('1.2k');
+    expect(
+      host.querySelector('[aria-label="工作流说明"]')?.closest('[data-meta-row]'),
+      '说明触发器已上提卡头，不得再混进读数行',
+    ).toBeNull();
+  });
+
   it('无 description 的卡不渲染 ⓘ 触发器（不空占位）', async () => {
     root = createRoot(host);
     const msg: ToolCallMsg = {

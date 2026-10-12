@@ -838,6 +838,119 @@ describe('桌面端动态工作流卡接线', () => {
     }
   });
 
+  it('★ 只有说明、零读数：不产出那条「只剩一个 ⓘ」的空统计行（用户 2026-10-12 报障）', async () => {
+    // 报障原文：「workflow 第二行信息行为何是空的，只有后面一个信息图标」。成因：DSH 的 run
+    // 用量只在 run-end 补读（`workflowViewAddUsage` 全零不产 `usage`），故**运行中**的卡
+    // 「有说明、零读数」是常态 —— 此时三格指标全被各自 `> 0` 门禁挡住，而统计行仍因
+    // `hasMetaRow = hasUsageStats || !!descText` 被渲染，行里只剩右端 ⓘ，读出来就是一条
+    // 坏掉的空白条。
+    // 修法：说明触发器上提卡头（与展开箭头同侧的动作位），统计行回归**纯读数行**
+    // （`hasMetaRow = hasUsageStats`）⇒ 零读数时整行不渲染，一行空条都不留。
+    // 「能红」自检：把 `hasMetaRow` 换回 `hasUsageStats || !!descText`，第一条断言必红。
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const msg: UnifiedMessage = {
+      id: 'm-wf-bare',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-bare',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'bare-test',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'bare-test',
+          description: 'WF_DESC_TEXT 一句话说明',
+          status: 'completed',
+          // 刻意不给 usage：复现「只有说明、零读数」这一常态。
+          phases: [],
+          agentsTotal: 0,
+          agentsDone: 0,
+        },
+      },
+    };
+    try {
+      await act(async () => root.render(<MessageItem msg={msg} sessionId="s-bare" />));
+      expect(
+        host.querySelector('[data-meta-row]'),
+        '零读数 ⇒ 统计行整行不渲染（不能再留一条只有 ⓘ 的空条）',
+      ).toBeNull();
+      // 触发器仍在 —— 但挂卡头（契约 387 的「唯一入口」不因移挂载位而丢）。
+      const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
+      expect(trigger, '说明触发器必须仍在（揭示的唯一入口）').toBeTruthy();
+      expect(trigger!.closest('[data-meta-row]'), '触发器不得再挂统计行').toBeNull();
+      const header = host.querySelector<HTMLElement>('button[aria-expanded]');
+      expect(header, '卡头折叠开关必须在场').toBeTruthy();
+      expect(
+        header!.contains(trigger),
+        '触发器必须是卡头的**兄弟**节点（不是嵌在折叠开关里 —— 嵌套按钮非法）',
+      ).toBe(false);
+      expect(header!.parentElement?.contains(trigger), '触发器与折叠开关同属卡头行容器').toBe(true);
+      expect(
+        host.querySelectorAll('[aria-label="工作流说明"]'),
+        '触发器只许有一个（不得卡头 + 统计行各挂一份）',
+      ).toHaveLength(1);
+      // 卡头里是两个**兄弟**按钮：点 ⓘ 只该揭示说明，绝不顺带折叠/展开卡片。
+      expect(header!.getAttribute('aria-expanded'), '初始：卡片展开').toBe('true');
+      await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(host.textContent, '点 ⓘ 必须就地揭示说明').toContain('WF_DESC_TEXT');
+      expect(header!.getAttribute('aria-expanded'), '点 ⓘ 不得改卡片开合（非嵌套按钮）').toBe('true');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('★ 有读数时统计行仍是完整元信息行（分隔线 + 底衬），读数在左、触发器不在其中', async () => {
+    // 与上一条对偶：读数行只在**有读数**时出现，且说明触发器不再挂在行内（挂卡头），
+    // 故读数占满整行、不再被 `ml-auto` 的触发器挤出一段空位。
+    // 「能红」自检：把 `hasMetaRow` 改恒 `false` 必红。
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const msg: UnifiedMessage = {
+      id: 'm-wf-stats',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-stats',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'stats-test',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'stats-test',
+          description: 'WF_DESC_TEXT 一句话说明',
+          status: 'completed',
+          phases: [],
+          agentsTotal: 0,
+          agentsDone: 0,
+          usage: { totalTokens: 1234, toolUses: 0, durationMs: 0 },
+        },
+      },
+    };
+    try {
+      await act(async () => root.render(<MessageItem msg={msg} sessionId="s-stats" />));
+      const row = host.querySelector<HTMLElement>('[data-meta-row]');
+      expect(row, '有读数 ⇒ 统计行必须在场').toBeTruthy();
+      expect(row!.className, '统计行必须保留分隔线').toContain('border-t');
+      expect(row!.className, '统计行必须保留底衬').toContain('bg-bg-canvas');
+      expect(row!.className, '统计行必须保留换行能力（窄屏读数折行）').toContain('flex-wrap');
+      expect(row!.textContent, '读数必须在行内渲染').toContain('1.2k');
+      expect(
+        host.querySelector('[aria-label="工作流说明"]')?.closest('[data-meta-row]'),
+        '说明触发器已上提卡头，不得再混进读数行',
+      ).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it('无 description 的卡不渲染 ⓘ 触发器（不空占位）', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
