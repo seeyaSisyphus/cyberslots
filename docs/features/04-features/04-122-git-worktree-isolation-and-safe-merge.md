@@ -150,6 +150,16 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
   - **错误文案展示层解构（新增 `src/shared/worktreeMergeError.ts` 纯函数，双端共用单一真源）**：`stripCodePrefix` 剥机器码前缀（`WORKTREE_MERGE_FAILED:` 进小字徽标、正文上卡，契约 309 双轨精神）；`parseWorktreeErrorBody` 把正文按「尾部连续路径样行」拆成描述 + `files[]`（判据：单行无空格且含 `/` 或 `\`——描述里含全角括号路径 `源目录（D:/x）` 不误判）。双端描述段用 `whitespace-pre-line break-words`（保留描述内换行、不再 `break-all` 断单词），文件清单复用 precheck 同款等宽逐行 `FileList` 组件渲染（观感与下方自动收起清单一致）。
   - **同源缺陷顺带收口（桌面端）**：finalize 失败原走逐仓 `entryErrors`，在 merge/blocked 视图下无处展示 → 改上常驻卡；apply 失败原「行内 + 卡」重复展示 → 去复读（全局失败消息只上卡，逐仓各异错误才走行内）。
 - **单测与回归**：`src/shared/worktreeMergeError.test.ts` 7/7（剥前缀、描述含路径不误吞、Windows 反斜杠、多句描述换行保留、无清单、小写前缀不误判机器码）；双端 `WorktreeMergeSheet.test.tsx` 20/20 与 `WorktreeMergePanel.test.tsx` 12/12（含「失败上常驻卡 · precheck 成功不清 · 机器前缀剥成徽标 · 文件清单逐行渲染 · 知道了/重试清除」）；实施契约 203 可失败性自检：双端各一次——回退旧实现（失败走本地 `setError`）→ 新用例精准变红，去掉清单逐行渲染 → 文件清单节点数断言变红；双端 `typecheck` + `i18nParity` 通过。
+
+### ⑱ 隔离区自建共享依赖软链不再误判为未提交改动（dirtyFilesFor 单一口径 + quickCommit 提交排除，2026-10-12 补齐）
+- **背景与痛点**：用户手机端合流抽屉截图报障「怎么 worktree 里 node_modules 还要合流」——`node_modules` / `mobile/node_modules` / `resources/relay-server/node_modules` 三条被列为未提交改动、要求先提交才能合流。根因属**功能设计遗漏**：§⑭ `linkSharedDeps` 规划了软链共享依赖，但没规划软链与 git 脏判定/提交路径的交汇——`node_modules/` 尾斜杠 ignore 只匹配**目录**，git 把 symlink/junction 当非目录条目，裸 `git status --porcelain` 把自建软链报成 `?? node_modules`（本地最小复现 + 用户真实隔离区逐条实证，三个 package 根均为 symlink）；合流/删除预检/待合流探测/管理界面全部脏判定直读裸 porcelain，自己造的软链把合流堵死；且 `quickCommit`（「立即提交」）的 `git add -A` 会把软链收进提交——软链入树后随合流写进基线，与源检出同路径真实目录撞车。
+- **机制与实现（`src/main/worktree/`）**：
+  - **软链清单单点（`sharedDeps.ts`）**：新增 `listSharedDepLinks(checkoutPath)` —— 复用 linkSharedDeps 同款 package 根扫描（≤3 层、跳过隐藏目录），只认 symlink/junction 形态的 `node_modules`（真实目录 = 会话自装，与本通道无关）；扫描失败退化为无豁免（裸 porcelain 口径）不阻断主流程。
+  - **脏判定单一口径（`WorktreeService.ts` `dirtyFilesFor`）**：裸 porcelain 之后仅剔除 `??`（未跟踪）形软链条目（已跟踪路径的改动照常算脏；兼容 Windows junction 被 git 报成目录形的尾斜杠），9 个读点统一改走它：`mergePrecheck` / `mergeApply` / `mergeFinalizeEntry` / `mergeCleanupEntry`、`pendingSummary`、`precheckDelete`、管理界面 `probeManageCheckout` / `manageRemoveCheckout`、`quickCommit` 脏判定。
+  - **提交排除（`quickCommit`）**：`git add -A` 改 `git add -A -- . ':(exclude,literal)<每条软链>'` —— 逐 path 自带字面量语义（不能用 `GIT_LITERAL_PATHSPECS`，它会连 pathspec magic 一起关掉）；软链绝不入树；检出仅剩软链「脏」时判 noop，不制造空提交。
+- **单测与回归**：`WorktreeService.test.ts` 补「自建软链不算脏（裸口径确为 `?? node_modules`）→ precheckDelete/pendingSummary 不报脏、真实改动照常报出且清单不混软链」；`WorktreeMerge.test.ts` 补 3 例：仅挂软链时 precheck→apply→finalize→cleanup 全链路直通（用户截图场景）、quickCommit 提交树无 `node_modules` 且软链保持未跟踪不卡 finalize、仅有软链时判 noop。**契约 203 能红自检**：4 条新用例在未修复代码上精准转红（软链被算脏 / quickCommit 把软链收编提交），修复后转绿；worktree 四文件 96/98 绿（2 例存量 Windows 路径断言在 Linux 基线同样红，已按契约 207 用 stash 归因）；消费方 5 文件（SessionManager 相关 + towerBranches）73/73 绿；`npm run typecheck` 双配置零错误、`scope:check` 通过。
+- **已知边界（如实）**：AI 在隔离区**自行**跑 `git add -A`（如「让 AI 提交」路径的引擎自由命令）仍可能把软链提交进任务分支——产品管不了 AI 自由命令；此情形合流 finalize 的**类型对撞闸会安全阻断**（不污染基线，需手动 `git rm --cached node_modules` 清账）。彻底封死需给用户仓库开 `extensions.worktreeConfig` 写 per-worktree `core.excludesFile`（实测可行但属持久修改用户仓库配置），侵入性大，未做。
+- **规范沉淀**：`docs/agents/worktree.md` 新增第 393 条契约「隔离区自建共享依赖软链不算未提交产出（强制）」。
 ---
 
 ## 3. 界面交互与双端功能闭环

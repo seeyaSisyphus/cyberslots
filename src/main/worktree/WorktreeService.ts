@@ -67,7 +67,7 @@ import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
 import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../workspace/workspacePaths';
 import { readOwnership, writeOwnership, type WorktreeOwnerRecord } from './ownership';
-import { linkSharedDeps, sourceTopOf } from './sharedDeps';
+import { linkSharedDeps, listSharedDepLinks, sourceTopOf } from './sharedDeps';
 
 const execFileAsync = promisify(execFile);
 
@@ -202,6 +202,23 @@ function porcelainFiles(out: string): string[] {
     .map((l) => l.replace(/^[A-Z?! ]{1,2} /, '').trim())
     .filter(Boolean)
     .map((p) => p.replace(/^"|"$/g, '').split(' -> ').pop() ?? p);
+}
+
+/** 从 porcelain 原始输出剔除共享依赖软链条目（只剔 `??` 未跟踪形 —— 已跟踪
+ *  路径的改动照常算脏）。软链是 git 视角的非目录条目，仓库 `node_modules/`
+ *  目录型 ignore 覆盖不到；兼容 Windows junction 被 git 报成目录形（尾部斜杠）。 */
+function filterDepLinks(raw: string, links: string[]): string[] {
+  if (!raw || links.length === 0) return porcelainFiles(raw);
+  const linkSet = new Set(links);
+  const kept = raw
+    .split('\n')
+    .filter((line) => {
+      if (!line.startsWith('??')) return true;
+      const p = line.slice(3).replace(/^"|"$/g, '');
+      return !linkSet.has(p.endsWith('/') ? p.slice(0, -1) : p);
+    })
+    .join('\n');
+  return porcelainFiles(kept);
 }
 
 /** `status --porcelain -z --no-renames` 解析：path → XY 状态码（-z 无引号转义，
@@ -348,6 +365,15 @@ class WorktreeService {
   private repoLocks = new Map<string, Promise<unknown>>();
   /** merge-tree --write-tree 能力（git ≥ 2.38）一次性探测缓存（机器级）。 */
   private mergeTreeCapable: boolean | null = null;
+
+  /** 检出脏文件清单（共享依赖软链豁免，全 dirty 判定唯一口径）：linkSharedDeps
+   *  挂进检出的 node_modules 是 symlink/junction —— git 视角的非目录条目，仓库
+   *  `node_modules/` 目录型 ignore（尾斜杠只匹配目录）覆盖不到它，裸 porcelain
+   *  会把自家软链误报成未提交产出，进而堵死合流/删除预检/管理界面删除闸、
+   *  甚至被 quickCommit 的 add -A 收进任务分支（软链随合流写进基线的灾难口子）。 */
+  private async dirtyFilesFor(checkoutPath: string): Promise<string[]> {
+    return filterDepLinks(await gitRead(checkoutPath, ['status', '--porcelain'], 30000), await listSharedDepLinks(checkoutPath));
+  }
 
   private repoMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.repoLocks.get(key) ?? Promise.resolve();
@@ -596,8 +622,7 @@ class WorktreeService {
       let merged = false;
       if (existsSync(e.path)) {
         try {
-          const out = await gitRead(e.path, ['status', '--porcelain'], 30000);
-          dirtyFiles = porcelainFiles(out).slice(0, DIRTY_LIST_CAP);
+          dirtyFiles = (await this.dirtyFilesFor(e.path)).slice(0, DIRTY_LIST_CAP);
           commitsAhead = await this.countCommitsAhead(e);
           merged = commitsAhead > 0 && (await this.isMergedIntoBase(e));
         } catch (err) {
@@ -856,8 +881,7 @@ class WorktreeService {
         try {
           const cur = await gitRead(e.path, ['branch', '--show-current']);
           row.branchSwitched = cur !== e.branch; // '' = detached，同样算被切走
-          const out = await gitRead(e.path, ['status', '--porcelain'], 30000);
-          row.dirtyFiles = porcelainFiles(out).slice(0, DIRTY_LIST_CAP);
+          row.dirtyFiles = (await this.dirtyFilesFor(e.path)).slice(0, DIRTY_LIST_CAP);
           row.commitsAhead = await this.countCommitsAhead(e);
           row.mergeInProgress = await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
           if (row.mergeInProgress) {
@@ -941,8 +965,8 @@ class WorktreeService {
           out.push(row);
           continue;
         }
-        const dirty = await gitRead(e.path, ['status', '--porcelain'], 30000);
-        if (dirty) {
+        const dirty = await this.dirtyFilesFor(e.path);
+        if (dirty.length > 0) {
           row.status = 'error';
           row.error = L('隔离区有未提交改动（请先提交）', 'Uncommitted changes in the isolated checkout');
           out.push(row);
@@ -1020,7 +1044,7 @@ class WorktreeService {
    *  ahead = 分叉点起尚未被基线包含的提交合计（merge-base --is-ancestor 先判
    *  外部已并入，口径同 precheck 的 alreadyMerged）；merging = 任一条目
    *  MERGE_HEAD 在；dirty = 任一检出有未提交改动（porcelain 含 untracked——
-   *  AI 新建未跟踪文件同样算产出）。只读快速通道——不做冲突预演，单条目
+   *  AI 新建未跟踪文件同样算产出；自建共享依赖软链豁免，见 dirtyFilesFor）。只读快速通道——不做冲突预演，单条目
    *  失败按 0/非合并态/非脏计，不拖垮整表。 */
   async pendingSummary(wt: SessionWorktree): Promise<{ ahead: number; merging: boolean; dirty: boolean }> {
     let ahead = 0;
@@ -1036,7 +1060,7 @@ class WorktreeService {
       } catch { /* 检出丢失按非合并态 */ }
       if (!dirty) {
         try {
-          if (porcelainFiles(await gitRead(e.path, ['status', '--porcelain'], 30000)).length > 0) dirty = true;
+          if ((await this.dirtyFilesFor(e.path)).length > 0) dirty = true;
         } catch { /* 检出丢失按非脏 */ }
       }
     }
@@ -1059,9 +1083,15 @@ class WorktreeService {
           return;
         }
         try {
-          const dirty = porcelainFiles(await gitRead(e.path, ['status', '--porcelain'], 30000));
+          // 共享依赖软链（linkSharedDeps 挂的 node_modules symlink）不算产出：
+          // 脏判定豁免（口径同 dirtyFilesFor）；add 用 pathspec 逐条字面量排除，
+          // 绝不收进提交 —— 软链入树会随合流写进基线，而源检出同路径是真实目录，
+          // ff 检出必然撞车。不用 GIT_LITERAL_PATHSPECS（会连 pathspec magic 一起
+          // 关掉）；`:(exclude,literal)` 逐 path 自带字面量语义。
+          const links = await listSharedDepLinks(e.path);
+          const dirty = filterDepLinks(await gitRead(e.path, ['status', '--porcelain'], 30000), links);
           if (dirty.length === 0) return; // noop
-          const add = await gitRaw(e.path, ['add', '-A'], 30000);
+          const add = await gitRaw(e.path, ['add', '-A', '--', '.', ...links.map((l) => `:(exclude,literal)${l}`)], 30000);
           if (add.code !== 0) {
             Object.assign(row, { status: 'error', error: (add.stderr || 'git add failed').slice(0, 300) });
             return;
@@ -1102,8 +1132,7 @@ class WorktreeService {
       }
       const un = await gitRead(e.path, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
       if (un) throw new WorktreeError('MERGE_NOT_READY', 'unresolved conflicts');
-      const dirty = await gitRead(e.path, ['status', '--porcelain'], 30000);
-      if (dirty) throw new WorktreeError('MERGE_NOT_READY', 'uncommitted changes');
+      if ((await this.dirtyFilesFor(e.path)).length > 0) throw new WorktreeError('MERGE_NOT_READY', 'uncommitted changes');
       const head = await git(e.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]);
       // 无新增提交 = 无产出需要 ff（旧数据缺 baseBranch 记录也能走通清理路径）。
       if ((await this.countCommitsAhead(e)) === 0) return { tip: head };
@@ -1471,7 +1500,7 @@ class WorktreeService {
     let dirtyCount = 0;
     let dirtySample: string[] = [];
     try {
-      const files = porcelainFiles(await gitRead(path, ['status', '--porcelain'], 30000));
+      const files = await this.dirtyFilesFor(path);
       dirtyCount = files.length;
       dirtySample = files.slice(0, DIRTY_LIST_CAP);
     } catch (err) {
@@ -1588,7 +1617,7 @@ class WorktreeService {
     let merged = false;
     if (existsSync(path)) {
       try {
-        dirtyFiles = porcelainFiles(await gitRead(path, ['status', '--porcelain'], 30000));
+        dirtyFiles = await this.dirtyFilesFor(path);
       } catch (err) {
         log.warn('worktree', 'manage remove precheck failed, treated as clean', { path }, err instanceof Error ? err : undefined);
       }
@@ -1678,8 +1707,8 @@ class WorktreeService {
    *  返回 'kept'，由编排方在公告里点名（分支也删不动：检出挂着 git 拒删）。 */
   async mergeCleanupEntry(e: WorktreeEntry, expectedTip: string): Promise<'removed' | 'kept'> {
     if (existsSync(e.path)) {
-      const dirty = await gitRead(e.path, ['status', '--porcelain'], 30000).catch(() => '');
-      if (dirty) {
+      const dirty = await this.dirtyFilesFor(e.path).catch(() => [] as string[]);
+      if (dirty.length > 0) {
         log.warn('worktree', 'merge cleanup kept dirty checkout', { branch: e.branch, path: e.path });
         return 'kept';
       }

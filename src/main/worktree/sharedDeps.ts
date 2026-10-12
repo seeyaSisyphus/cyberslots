@@ -68,6 +68,27 @@ async function linkOne(checkoutPath: string, sourceTop: string, rel: string): Pr
   return 'linked';
 }
 
+/** 列出检出内本程序自建的共享依赖软链（相对检出根的 posix 路径，如
+ *  `node_modules` / `mobile/node_modules`）：package 根扫描口径同 linkSharedDeps，
+ *  只认 symlink/junction（真实目录 = 会话自装，与本通道无关）。
+ *  用途 = 脏判定与提交排除：软链在 git 视角是非目录条目，仓库 `node_modules/`
+ *  目录型 ignore（尾斜杠只匹配目录）覆盖不到它，裸 `git status` 会把自建软链
+ *  误报成未提交产出，堵死合流/预检，甚至被 add -A 收进任务分支。 */
+export async function listSharedDepLinks(checkoutPath: string): Promise<string[]> {
+  const out: string[] = [];
+  try {
+    for (const rel of await findPackageRoots(checkoutPath)) {
+      const nm = rel ? `${rel}/node_modules` : 'node_modules';
+      const st = await lstat(join(checkoutPath, ...nm.split('/'))).catch(() => null);
+      if (st?.isSymbolicLink()) out.push(nm);
+    }
+  } catch (err) {
+    // 同 linkSharedDeps：扫描失败不阻断主流程，退化为无豁免（裸 porcelain 口径）。
+    log.warn('worktree', 'shared deps link scan failed', { checkoutPath }, err instanceof Error ? err : undefined);
+  }
+  return out;
+}
+
 /** 依赖闸口：两侧 package-lock.json 逐字节一致才共享；任一侧缺 lockfile 退比 package.json。 */
 async function depsMatch(checkoutDir: string, srcDir: string): Promise<boolean> {
   const [cLock, sLock] = await Promise.all([

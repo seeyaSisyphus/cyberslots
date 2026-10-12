@@ -7,7 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1024,6 +1024,72 @@ describe('程序化快速提交（quickCommit，「立即提交」按钮）', ()
       await rm(join(hooksDir, 'pre-commit'), { force: true });
     }
 
+    await worktreeService.cleanup(wt);
+  });
+});
+
+describe('共享依赖软链不算未提交产出（node_modules symlink 合流阻断回归）', () => {
+  /** 带 package.json + lockfile + .gitignore(node_modules/) 且已装依赖的仓库：
+   *  create 时 linkSharedDeps 会把源仓 node_modules 软链进隔离检出。 */
+  async function makePkgRepo(): Promise<string> {
+    const repo = await makeRepo();
+    writeFileSync(join(repo, 'package.json'), '{"name":"t","version":"1.0.0"}');
+    writeFileSync(join(repo, 'package-lock.json'), '{"name":"t","lockfileVersion":3}');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'pkg']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'shared-deps');
+    return repo;
+  }
+
+  it('检出仅挂自建软链：precheck 不脏、apply 不拦、finalize/cleanup 直通', async () => {
+    const repo = await makePkgRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    expect(lstatSync(join(e.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    // git 裸口径下软链确为未跟踪条目（仓库 node_modules/ 尾斜杠 ignore 不覆盖 symlink）
+    expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    // 但合流链路全程不得把它当未提交产出
+    writeFileSync(join(e.path, 'task.txt'), 'work');
+    git(e.path, ['add', 'task.txt']); // 定点 add：AI/用户 `git add .` 误收软链属另一层危害，由类型对撞闸兜底
+    git(e.path, ['commit', '-m', 'task']);
+    const pre = await worktreeService.mergePrecheck(wt);
+    expect(pre.dirty).toBe(false);
+    expect(pre.entries[0]!.dirtyFiles).toEqual([]);
+    const applied = await worktreeService.mergeApply(wt);
+    expect(applied.entries[0]!.status).toBe('ready');
+    const { tip } = await worktreeService.mergeFinalizeEntry(e);
+    expect(branchTip(repo, 'main')).toBe(tip);
+    await expect(worktreeService.mergeCleanupEntry(e, tip)).resolves.toBe('removed');
+    expect(branchExists(repo, e.branch)).toBe(false);
+    expect(existsSync(join(repo, 'node_modules', 'marker.txt'))).toBe(true); // 源仓依赖未被穿透
+  });
+
+  it('quickCommit 收编真实改动但绝不收软链：提交树无 node_modules，软链保持未跟踪不卡 finalize', async () => {
+    const repo = await makePkgRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    writeFileSync(join(e.path, 'real.txt'), 'real work');
+    const rows = await worktreeService.quickCommit(wt, 'feat: 收编');
+    expect(rows[0]!.status).toBe('done');
+    // 软链入树 = 合流把 node_modules symlink 写进基线的灾难口子，必须封死
+    expect(git(e.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).not.toContain('node_modules');
+    expect(git(e.path, ['ls-tree', '-r', '--name-only', 'HEAD'])).toContain('real.txt');
+    // 软链仍是未跟踪条目，但不再被当作脏阻断收尾
+    expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    const { tip } = await worktreeService.mergeFinalizeEntry(e);
+    await worktreeService.mergeCleanupEntry(e, tip);
+    expect(readFileSync(join(repo, 'real.txt'), 'utf8')).toBe('real work');
+  });
+
+  it('检出除软链外无改动：quickCommit 判 noop（不制造空提交）', async () => {
+    const repo = await makePkgRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const before = git(e.path, ['rev-parse', 'HEAD']);
+    expect(await worktreeService.quickCommit(wt, 't')).toEqual([{ sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' }]);
+    expect(git(e.path, ['rev-parse', 'HEAD'])).toBe(before);
     await worktreeService.cleanup(wt);
   });
 });

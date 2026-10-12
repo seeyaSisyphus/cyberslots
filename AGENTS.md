@@ -302,6 +302,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 367. 孤儿检出启动清扫契约
 369. fork 降级契约
 370. 隔离工作区管理界面契约
+393. 隔离区自建共享依赖软链不算未提交产出
 
 ### 内置浏览器 / 电脑控制 → [`docs/agents/browser-computer.md`](docs/agents/browser-computer.md)
 89. 内置浏览器弹出窗双层顶栏对齐与书签条心智契约
@@ -419,6 +420,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 344. 工程门禁体系化与「棘轮」口径
 359. 并发会话的「陈旧基线整文件覆盖」防护与提交隔离契约
 368. 多会话共享工作树的改动面声明按会话隔离契约
+392. Linux 桌面端开机自启走 XDG Autostart 与 Exec 路径自愈契约
 <!-- agents-index:end -->
 
 ## 常用命令

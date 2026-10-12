@@ -284,6 +284,26 @@ describe('共享依赖软链（create/ensureAlive 自动 junction node_modules�
     // 真 git worktree 子进程：全量并发实测 22.9~27.1s（超默认 20s），显式放宽到 60s。
   }, 60000);
 
+  it('自建软链不算脏（node_modules/ 尾斜杠 ignore 不覆盖 symlink 回归）：precheckDelete/pendingSummary 不报脏，真实改动照常报出', async () => {
+    const repo = await makePkgRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex'); // 自动建链
+    const e = wt.entries[0]!;
+    // git 裸口径：软链确为未跟踪条目（gitignore 尾斜杠只匹配目录，symlink 是文件条目）
+    expect(git(e.path, ['status', '--porcelain'])).toBe('?? node_modules');
+    // 服务口径：自建共享依赖软链不算未提交产出，不得卡删除预检与待合流探测
+    expect((await worktreeService.precheckDelete(wt)).dirty).toBe(false);
+    expect((await worktreeService.pendingSummary(wt)).dirty).toBe(false);
+    // 真实未提交改动照常报出，且清单里不混软链
+    writeFileSync(join(e.path, 'real-dirty.txt'), 'x');
+    const pre = await worktreeService.precheckDelete(wt);
+    expect(pre.dirty).toBe(true);
+    expect(pre.entries[0]!.dirtyFiles).toEqual(['real-dirty.txt']);
+    expect((await worktreeService.pendingSummary(wt)).dirty).toBe(true);
+    await worktreeService.cleanup(wt);
+    await rm(repo, { recursive: true, force: true });
+    // 真 git worktree 子进程：全量并发实测 22.9~27.1s（超默认 20s），显式放宽到 60s。
+  }, 60000);
+
   it('ensureAlive 重建检出后链恢复', async () => {
     const repo = await makePkgRepo();
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
