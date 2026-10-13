@@ -131,6 +131,52 @@ const DSH_TRANSCRIPT_MAX_MESSAGES = 500;
  *  `tooLarge` —— 模态每 3s 重拉一次，无上限的载荷会把几 MB 结构反复过 IPC。 */
 const DSH_TRANSCRIPT_TAIL_ENTRIES = 400;
 
+/** **首条手输 `/命令` 复核**等「首次命令目录落地」的上限（ms；U1T-1 收口，契约 203）。
+ *
+ *  为什么要有上限：`EngineAdapter.commandsReady` 是适配器 best-effort 拉取的一次性
+ *  信号（dsh 的 `commands/list` 发射后不管，最坏要等一个控制面超时 15s）。命令目录
+ *  缺席绝不该把首条消息无限期挂住 —— 超限即按「本端尚未拿到注册表」的既有口径回落
+ *  文本投递（与复核仍未命中同一出口，语义不变、只少了那次等待）。
+ *
+ *  取值口径：必须够覆盖「宿主已就绪、目录帧在途」的正常冷启动往返（实测同一宿主的
+ *  建会话 + 目录 RPC 在百毫秒级），又必须显著小于控制面超时 —— 1500ms 给足一个数量级
+ *  余量，超限时用户只多等这一下、不会误判为卡死。 */
+const COMMAND_CATALOG_READY_CAP_MS = 1_500;
+
+/** 上限计时器（`awaitFirstCommandCatalog` 的兜底；unref 不拖住进程退出）。 */
+function commandCatalogReadyCap(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const t = setTimeout(resolve, COMMAND_CATALOG_READY_CAP_MS);
+    if (typeof t.unref === 'function') t.unref();
+  });
+}
+
+/**
+ * **等首次命令目录落地**（U1T-1 收口，契约 203）—— 首条手输 `/命令` 的复核闸门。
+ * 传入的是 `ensureRuntime` 的 promise（调用方本就要 `await` 它），故这里顺带把
+ * runtime 失败也吞掉 —— 与既有「让下方原有 `await runtime` 按原语义抛错」的分工一致。
+ *
+ * 缺陷形态：`startInner` 里那次 `refreshCommands()` 是发射后不管的（U1 收口：
+ * 不阻断 `session.status idle`），于是 `await runtime` 只保证「适配器建好了」，
+ * **不保证目录已到**。目录迟到于 runtime 时，复核读到的 `runtimeSnaps.commands`
+ * 仍是空 → 引擎注册表命令落回普通文本投递（用户以为命令执行了，实际只发给模型）。
+ *
+ * 等待对象是**适配器自报的一次性信号** `EngineAdapter.commandsReady`（缺席 =
+ * 该引擎没有这种异步目录，立即放行）。等待有上限 `COMMAND_CATALOG_READY_CAP_MS`：
+ * 目录是 best-effort 面，慢/挂住的引擎、或启动失败（适配器从未建出 → 无人兑现）
+ * 都由上限兑现，出口与「复核仍未命中」同一支（回落文本投递），语义不变。
+ */
+async function awaitFirstCommandCatalog(s: LiveSession, runtime: Promise<void>): Promise<void> {
+  try {
+    await runtime;
+  } catch {
+    return; // 启动失败：下方原有 `await runtime` 按原语义抛错，此处不抢口径
+  }
+  const ready = s.adapter?.commandsReady;
+  if (!ready) return; // 该引擎没有这种异步目录面（或本端不认这一面）→ 不付等待代价
+  await Promise.race([ready, commandCatalogReadyCap()]);
+}
+
 interface LiveSession {
   meta: SessionMeta;
   adapter: EngineAdapter | undefined;
@@ -2020,10 +2066,44 @@ export class SessionManager {
     // 图片转写随后与引擎启动并行 —— 带图首条消息不再「先等引擎再等转写」。
     // 两个等待都可在投递期被停止键打断（无需等 spawn/握手或路由解析完成）。
     const runtime = this.abortable(signal, this.ensureRuntime(s));
+    // 斜杠路由带上该会话的引擎命令清单（runtimeSnaps 由 commands.update 事件喂值）：
+    // dsh 这类「命令真源在引擎注册表、本地无命令文件」的引擎，路由必须靠它才能把
+    // 引擎命令派发到 command() 而不是当文本发给模型（见 slashService.routeSlashPrompt）。
     const routePromise = text.startsWith('/')
-      ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text).catch(() => null)
+      ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.runtimeSnaps.get(sessionId)?.commands).catch(() => null)
       : Promise.resolve(null);
-    const route = await this.abortable(signal, routePromise);
+    let route = await this.abortable(signal, routePromise);
+    // **首条手输斜杠命令的路由窗口**（U1 收口，契约 203）：上面这次求值用的是**此刻**
+    // 的 runtimeSnaps，而冷启动首条消息时引擎刚建会话、`commands.update` 尚未到达
+    // （runtimeSnaps.commands 为空）→ 引擎注册表命令会落到「未命中 → 原样透传」，
+    // 被当普通文本发给模型（用户以为命令执行了，实际是假成功）。
+    // 修法：首轮未命中且文本确是斜杠命令时，等 runtime 就绪后用**导入后**的快照复核
+    // 一次 —— followSnapshot / commands/change / eventsReset 三条补拉都会在此之前把
+    // 目录喂进 runtimeSnaps。本地文件型路由仍与 runtime 并行（复核只在首轮未命中时
+    // 付一次代价）；runtime 失败在此吞掉，让下方原有 `await runtime` 按原语义抛错。
+    //
+    // **窗口收口（U1T-1）**：只等 runtime 还不够 —— `startInner` 的那次目录拉取是
+    // **发射后不管**的（不阻断会话就绪），「适配器建好」不再蕴含「目录已到」。目录
+    // 迟到于 runtime 时，复核仍会读到空清单、命令照样落回文本投递。故这里额外等
+    // 适配器自报的**首次目录落地信号**（`EngineAdapter.commandsReady`，带短上限
+    // `COMMAND_CATALOG_READY_CAP_MS`）—— 等的是事实（目录落地），不是又一段睡眠。
+    // **复核触发面（对抗审核 major 收口）**：不能只看「首轮没路由」—— 首轮用空快照
+    // 求值时，同名**通用技能**（`.agents/skills/<name>/SKILL.md`，`visible()` 对 dsh 放行
+    // `engine==='generic'`）会命中 skill 分支、返回非 null 的「请读取技能文件…」**文本**
+    // 路由，于是复核被跳过、注册表永远赢不了（热态能赢、冷态不能，正是这条漏接）。
+    // 故：首轮没路由 **或** 首轮命中的不是 command 型路由时都要复核；command 型路由
+    // **不复核** —— 本地文件型命令优先是 `routeSlashPrompt` 的既定语义，且它已直达
+    // `adapter.command`，复核只会白付一次目录扫描。
+    // 仅对有命令目录面的引擎放宽（无目录面的引擎注册表项无从产生，多等一次上限纯属
+    // 浪费；契约 311：判据走能力面单一真源，不按引擎名硬编码）。
+    const registryFace = capabilityOf(s.meta.engine, 'commandCatalog')?.state !== 'unsupported';
+    if (text.startsWith('/') && (!route || (registryFace && route.type !== 'command'))) {
+      await this.abortable(signal, awaitFirstCommandCatalog(s, runtime)).catch(() => undefined);
+      route = await this.abortable(
+        signal,
+        routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.runtimeSnaps.get(sessionId)?.commands).catch(() => null),
+      );
+    }
     // Fallback-fork branches carry the parent history as a one-shot prefix.
     let engineText = text;
     let seedAttached = false;
@@ -2117,46 +2197,52 @@ export class SessionManager {
       // 发送侧斜杠路由：引擎不解析斜杠文本时客户端补齐执行语义
       //（opencode 命令/技能走原生端点；codex 技能原生注入；
       //  codex/antigravity 展开模板/技能文本）。
-      if (route.type === 'command' && s.adapter?.command) {
-        // 斜杠命令带图同样走转写：描述并入 arguments 文本、图片从附件移除
-        // （纯文本模型收到原图 part 读不了；命令端点无独立图片通道）。
-        try {
-          await runtime;
-          // 用户消息落库紧随「引擎就绪（含信任闸）」：与旧渲染层「发送即落盘、
-          // 投递中止也保留」同语义（置于 throwIfAborted 之前）。
-          appendUser();
-          await this.abortable(signal, marking ?? Promise.resolve());
-          throwIfAborted(signal);
-          const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
-          // 先本轮、后历史：命令带图的转写顺序与普通 prompt 一致，
-          // 「跳过历史转写」只会在本轮图片完成后出现。
-          const fallbackAttachments = this.withoutForcedExtractedDocuments(
-            attachments,
-            this.documentPlan(s).forcedExtractExtensions,
-          );
-          const tx = await this.withVisionDeadline(
-            sessionId,
-            deadlineAt,
-            transcribeAttachments(route.args),
-            () => degradeOnDeadline(route.args, fallbackAttachments, this.visionOnError(s.meta.engine)),
-            signal,
-          );
-          if (tx?.degraded) tracker.skip('current'); // 降级=本轮已收尾，进入历史阶段
-          throwIfAborted(signal);
-          const historyNote = this.visionTools && visionCfg().enabled
-            ? await this.withHistoryVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history'), historySignal), signal, historySignal, historySkipSignal)
-            : undefined;
-          throwIfAborted(signal);
-          this.announceVisionOutcome(sessionId, tx);
-          const argsText = [historyNote, tx?.text ?? route.args].filter(Boolean).join('\n\n');
-          this.guardAutomatedPrompt(s, origin);
-          markDispatched();
-          await s.adapter.command(route.name, argsText, tx ? tx.attachments : attachments, route.path, route.skill, effort);
-          this.touch(s.meta);
-          return;
-        } finally {
-          tracker.close();
+      if (route.type === 'command') {
+        // 能力判定**必须等适配器就绪**：冷启动首条消息时 s.adapter 尚未建出，提前判
+        // 会把引擎命令静默降级成普通文本下发（dsh 的 commands/execute 通道正靠这里
+        // 选中 —— 它没有「引擎自己解析斜杠」的兜底，见 dsh/protocol.ts 文件头）。
+        await runtime;
+        if (s.adapter?.command) {
+          // 斜杠命令带图同样走转写：描述并入 arguments 文本、图片从附件移除
+          // （纯文本模型收到原图 part 读不了；命令端点无独立图片通道）。
+          try {
+            // 用户消息落库紧随「引擎就绪（含信任闸）」：与旧渲染层「发送即落盘、
+            // 投递中止也保留」同语义（置于 throwIfAborted 之前）。
+            appendUser();
+            await this.abortable(signal, marking ?? Promise.resolve());
+            throwIfAborted(signal);
+            const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
+            // 先本轮、后历史：命令带图的转写顺序与普通 prompt 一致，
+            // 「跳过历史转写」只会在本轮图片完成后出现。
+            const fallbackAttachments = this.withoutForcedExtractedDocuments(
+              attachments,
+              this.documentPlan(s).forcedExtractExtensions,
+            );
+            const tx = await this.withVisionDeadline(
+              sessionId,
+              deadlineAt,
+              transcribeAttachments(route.args),
+              () => degradeOnDeadline(route.args, fallbackAttachments, this.visionOnError(s.meta.engine)),
+              signal,
+            );
+            if (tx?.degraded) tracker.skip('current'); // 降级=本轮已收尾，进入历史阶段
+            throwIfAborted(signal);
+            const historyNote = this.visionTools && visionCfg().enabled
+              ? await this.withHistoryVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history'), historySignal), signal, historySignal, historySkipSignal)
+              : undefined;
+            throwIfAborted(signal);
+            this.announceVisionOutcome(sessionId, tx);
+            const argsText = [historyNote, tx?.text ?? route.args].filter(Boolean).join('\n\n');
+            this.guardAutomatedPrompt(s, origin);
+            markDispatched();
+            await s.adapter.command(route.name, argsText, tx ? tx.attachments : attachments, route.path, route.skill, effort);
+            this.touch(s.meta);
+            return;
+          } finally {
+            tracker.close();
+          }
         }
+        // 适配器无 command 面（理论兜底）：不消耗 route，落回下方普通文本投递。
       }
       if (route.type === 'skill') {
         if (s.adapter?.promptSkill) {

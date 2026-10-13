@@ -27,7 +27,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { resolveSystemNode as sharedResolveSystemNode } from '../systemNode';
 
@@ -223,10 +223,31 @@ export function resolveDshLaunch(input: DshResolveInput, extraArgs: string[]): D
   return { command: 'dsh', args: extraArgs, label: 'dsh (PATH)', shell: true };
 }
 
-/** 解析到的 DSH_HOME（env DSH_HOME > ~/.dsh）。本程序只读其中既有会话与凭据；
- *  唯一的写入点是跨引擎交接合成的**本会话自己的**新会话文件（见 dshCodec）。 */
+/** `~` / `~/…` / `~\…` 展开（与 dsh `@deepseek-ai/dsh-home-paths` 的 `expandHomePath`
+ *  逐字同构：只有裸 `~` 与紧跟分隔符的前缀算家目录，`~user` 之类原样保留）。 */
+function expandHomePath(path: string): string {
+  if (path === '~') return homedir();
+  if (path.startsWith('~/') || path.startsWith('~\\')) return join(homedir(), path.slice(2));
+  return path;
+}
+
+/**
+ * 解析到的 DSH_HOME —— **与引擎 `resolveDshHome()` 同口径**（`@deepseek-ai/dsh-home-paths`
+ * 的 `resolveRoot`）：`DSH_HOME` **非空白**时取它，否则 `<homedir>/.dsh`；随后
+ * `resolve(expandHomePath(值))`（`~` 展开 + 相对路径按进程 cwd 绝对化）。
+ * 为什么必须逐字对齐：读路径（工具结果图片实体）与写路径（交接合成附件、会话目录）
+ * 都按这里的值拼路径，而引擎按它自己那份解析——口径一歪，图片就整批判 missing、
+ * 交接产物则落到引擎读不到的目录（后者会让会话此后每回合失败，见 dshCodec 的硬闸门）。
+ *
+ * **差异边界（如实标注）**：dsh 侧还有更高优先级的一档 `settings.config.dshHome`
+ * （profile 配置，`resolveRoot` 的 `configured` 参数），本进程读不到；默认 bundle 不给
+ * attachment-local 配这个键（`packages/bundle/base/cordis.patch.yml`），故生产上两档
+ * 等价。将来默认 bundle 引入该键时，这里要跟着读。
+ */
 export function dshHome(): string {
-  return process.env.DSH_HOME ?? join(homedir(), '.dsh');
+  const configured = process.env.DSH_HOME;
+  const selected = configured !== undefined && configured.trim().length > 0 ? configured : join(homedir(), '.dsh');
+  return resolve(expandHomePath(selected));
 }
 
 // 版本探测（缓存 / 失败 TTL / 输入变化作废 / 异步去重）收在共享件 `../cliVersionProbe`；

@@ -60,6 +60,13 @@ export function auditAdapterCapabilities(
   const seen = deps?.seen ?? ((k: string) => reported.has(k));
   const markSeen = deps?.markSeen ?? ((k: string) => reported.add(k));
 
+  // 实例实况判据 = **成员存在性**（`FACE_ADAPTER_MEMBER` 给的实现标识）。多数面标的是
+  // `EngineAdapter` 接口上的可选方法；`commandCatalog`（引擎命令目录读取）标的是适配器
+  // **内部**的读取方法（接口上没有「读目录」这一可选方法）—— 核对方式完全相同：有该方法
+  // 才说明本端真的去读引擎目录（声明 native 而方法缺失即 `DECLARED_NATIVE_WITHOUT_IMPL`，
+  // 正是契约 282 要区分的「本端没读」）。emulated 的引擎（目录经服务端推送/本端合成）
+  // 运行时走推送/合成路径（本面 meta.seam 仍为 adapter-method，用于成员存在性核对），
+  // **不得**有该方法，其真实路径由各自的行为锚点举证。
   const has = (member: string): boolean => !!(adapter as unknown as Record<string, unknown>)[member];
 
   for (const face of CAPABILITY_FACE_IDS) {

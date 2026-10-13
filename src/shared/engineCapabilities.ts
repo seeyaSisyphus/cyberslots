@@ -132,6 +132,7 @@ export type CapabilityFaceId =
   | 'builtinAgentSwitches'
   | 'builtinAgentTakeovers'
   | 'nativeSlashCommand'
+  | 'commandCatalog'
   | 'nativeSkillPrompt'
   | 'nativeInject'
   | 'nativeDocumentAttach'
@@ -256,6 +257,53 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     normalized: 'command(name, args, attachments, path, isSkill, effort) 原生命令回合',
     consumers: ['桌面 Composer 斜杠路由', '移动端斜杠面板', '编排层 SessionManager.prompt 发送侧路由'],
     degradation: '无原生命令端点：路由层退回「读命令模板文本展开」成普通 prompt',
+  },
+  commandCatalog: {
+    // 命令面的**第二问**（与 `nativeSlashCommand` 正交，两者不可互相代替）：
+    //   · `nativeSlashCommand` 问「能不能把命令**派发**进引擎」（`adapter.command` 方法存在性）；
+    //   · 本面问「能不能**读到引擎的命令目录**」——判据必须是探针（本端确实去读了注册表/
+    //     目录，且读到的结果归一成同一形状），不是引擎名分支（契约 311），且「无此能力」
+    //     的结论必须以探针区分「协议没有」与「本端没读」（契约 282）。
+    // 三态按「本端有没有**主动拉取**目录」判（实现标识 = 适配器内的目录读取方法
+    // `refreshCommands`）：
+    //   · native      —— 引擎协议有**命令注册表拉取端点**（拉回来的就是注册表清单）、
+    //                     本端已接线（dsh `commands/list`、opencode `GET /api/command`）；
+    //   · emulated    —— 目录**可用**但不经过「命令注册表拉取端点」：服务端**推送**
+    //                     （omp `available_commands_update` / claude `init.slash_commands`），
+    //                     或本端从**非命令注册表**的清单合成（kimi 会话技能端点
+    //                     `GET /sessions/{id}/skills` + 本端补 compact 内置项 —— 拉的是
+    //                     技能清单，不是命令注册表，故不因「同为本端主动拉取」判 native）
+    //                     ——与 `kimi.subagentRoles` 同款：emulated 的实现标识落
+    //                     client-path，故 `via` 里写清通道；
+    //   · unsupported —— 本端没有可读路径（斜杠/技能面只有「按名注入」或引擎自解析），
+    //                     菜单只出本端文件型条目。
+    // ⚠ 分档不按成员名：native 的判据是「注册表拉取端点已接线」，不是「恰好有叫
+    // `refreshCommands` 的方法」—— 将来某引擎用别的方法名拉注册表，照样是 native
+    // （此时审计侧的 `FACE_ADAPTER_MEMBER` 需同步指向该方法）；反之，拉的是技能/其它
+    // 清单（如 kimi）不得因方法存在就升 native，应保持 emulated + client-path via。
+    // ⚠ emulated 方向同样按成员名判 —— 判据是「`present(FACE_ADAPTER_MEMBER[face])`
+    // 是否为真」，故此处的**映射名必须与适配器里的真实方法名逐字一致**。方法改名而映射
+    // 漏改时（**未撞名**时，撞名例外见本段末）`present()` 为 false，后果不对称：**native
+    // 侧误报** `DECLARED_NATIVE_WITHOUT_IMPL`（声明 native 却「查无此方法」；该告警对
+    // 版本门引擎 claude/antigravity 豁免，本面当前 native 引擎 dsh/opencode 不在门内），
+    // 而**本面（emulated 侧）漏报** —— emulated 分支只在 `present() === true` 时才 push
+    // `EMULATED_WITH_IMPL`（见 `checkCapabilityConsistency` 的 emulated 分支），恒假的
+    // 存在性判定换不来任何告警；仅当错留的映射名**撞上该 emulated 适配器已有的其它方法**
+    // 时，才会误报 `EMULATED_WITH_IMPL`（审计以为「声明 emulated 但有原生实现，该标
+    // native」）。故改名时映射与真实方法名必须同步，两个方向都要核对。
+    // ⚠ 消费方读法：`native`/`emulated` 都表示「双端菜单能拿到引擎侧命令」（用户可见事实
+    // 一致），`unsupported` 才表示「不期待引擎注册表项」。不得把本面当成「有没有斜杠命令」
+    // 的唯一判据 —— 本端文件型命令（prompts/commands/skills 扫描）与本地展开与它无关。
+    seam: 'adapter-method',
+    normalized:
+      '引擎命令目录（注册表命令清单）→ commands.update（SlashCommandInfo[]）→ 编排层 SessionManager.runtimeSnaps.commands → 双端斜杠菜单与发送侧路由',
+    consumers: [
+      '主进程 slashService.routeSlashPrompt（注册表命中的能力面闸口：目录不可读就不认注册表项）',
+      '编排层 SessionManager（runtimeSnaps.commands 喂发送侧路由）',
+      '桌面 Composer 斜杠菜单 / 移动端斜杠面板（经 slashList 同源投影）',
+    ],
+    degradation:
+      '无可读目录：菜单只出本端文件型条目（prompts/commands/skills 扫描），不期待引擎注册表项；发送侧路由不查注册表 —— 未命中即原样透传，既不把已注册命令误当普通文本发出，也不误吞用户文本',
   },
   nativeSkillPrompt: {
     seam: 'adapter-method',
@@ -464,6 +512,14 @@ export const ENGINE_CAPABILITIES = {
       'kimi 无专用命令端点：斜杠命令由引擎自行解析（NATIVE_SLASH_ENGINES 名单），不走 command() 通道',
       '斜杠路由按「引擎自解析」处理，不调 command()',
     ),
+    // 命令目录：ACP 无「命令注册表」读取端点（kimi 的 ACP 面只有按需注入的 skill 回合），
+    // 但**会话技能端点**（`GET /sessions/{id}/skills`）给出的技能清单 + 本端合成的 compact
+    // 内置项构成同一份目录（归一形状一致），故 emulated（实现标识落 client-path，见 via）。
+    commandCatalog: E(
+      'KimiKapAdapter.refreshSkills：会话技能端点（GET /sessions/{id}/skills）+ 本端合成 compact 内置项 → commands.update（ACP 无命令注册表读取端点）',
+      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ kimi 负锚点：不实现 refreshCommands（目录由会话技能端点 + 本端合成）' },
+      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ kimi 命令目录路径：会话技能端点 → commands.update（含 compact 内置项）' },
+    ),
     nativeSkillPrompt: U(
       'kimi 无原生技能注入面（协议无 skill 输入项），技能只能读文件全文文本展开',
       '技能路由退回文本展开路径',
@@ -545,6 +601,15 @@ export const ENGINE_CAPABILITIES = {
     nativeSlashCommand: U(
       'codex 的原生命中走 promptSkill()（turn/start 的 skill 输入项），不走 command() 通道',
       '斜杠路由按「专用端点」处理，不调 command()',
+    ),
+    // 命令目录：本端**没有**目录读取路径，也没有 commands.update 发射点（负探针见
+    // engineCapabilityAudit.test.ts），故 unsupported。契约 282 的如实口径：这条负探针
+    // 证明的是「本端没读」（本端未接线目录读取），**不是**「协议没有」—— 本单元的探针
+    // 没有枚举 codex app-server 的完整方法清单，故不得写成「app-server 无此端点」。
+    // 若将来枚举到目录端点而本端未接：把本格升为 native/emulated 并补锚点。
+    commandCatalog: U(
+      '本端未接线命令目录读取（无读取方法、无 commands.update 发射点）：斜杠命令由 CLI 自解析，技能经 promptSkill 按名注入；codex app-server 是否暴露目录查询端点未经探针核实',
+      '菜单只出本端 prompts/commands 扫描项；发送侧路由不查引擎注册表（未命中即原样透传）',
     ),
     nativeSkillPrompt: N('test/conformance/capability.anchors.test.ts', 'codex.nativeSkillPrompt：promptSkill 走 turn/start 的 skill 输入项'),
     nativeInject: U(
@@ -639,6 +704,11 @@ export const ENGINE_CAPABILITIES = {
       '设置页不渲染同名接管区',
     ),
     nativeSlashCommand: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeSlashCommand：command 走 POST /api/session/{id}/command 端点'),
+    commandCatalog: N(
+      'src/main/engine/engineCapabilityAudit.test.ts',
+      '★ opencode 命令目录探针：GET /api/command 拉取归一为 commands.update（改坏即红）',
+      '服务端命令清单一等端点：`GET /api/command` → commands.update + 拦截表（OpencodeAdapter.refreshCommands；v2 起 rows 兼容裸数组与 {data:[]} 两形）。探针用例断言调用的**端点路径字面量** `/api/command`（不 import `OC_V2_ROUTES.commands`，避免常量与断言同源假绿；出处 opencodeProtocol.ts 的 v2 协议实测）。',
+    ),
     nativeSkillPrompt: U(
       'opencode 无 skill 输入项（技能经 command 端点 + 模板展开），无独立 promptSkill 通道',
       '技能路由走 command() 模板展开路径',
@@ -756,6 +826,13 @@ export const ENGINE_CAPABILITIES = {
       'omp 的斜杠命令由引擎自解析（NATIVE_SLASH_ENGINES 名单），不走 command() 通道',
       '斜杠路由按「引擎自解析」处理，不调 command()',
     ),
+    // 命令目录：ACP 无拉取端点，目录由服务端 `available_commands_update` **推送**
+    //（适配器归一为 commands.update，含引擎侧黑名单过滤），故 emulated（client-path）。
+    commandCatalog: E(
+      'OmpAdapter.onSessionUpdate：服务端 available_commands_update → commands.update（ACP 无目录拉取端点）',
+      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ omp 负锚点：不实现 refreshCommands（目录由服务端 available_commands_update 推送）' },
+      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ omp 命令目录路径：available_commands_update → commands.update' },
+    ),
     nativeSkillPrompt: U(
       'omp 无 skill 输入项（技能经斜杠自解析 + 文件展开），无独立 promptSkill 通道',
       '技能路由退回文本展开路径',
@@ -853,6 +930,14 @@ export const ENGINE_CAPABILITIES = {
     nativeSlashCommand: U(
       'agy 的原生命中走 CLI 自解析（斜杠原文透传），不走 command() 专用端点',
       '斜杠路由按「引擎自解析」处理，不调 command()',
+    ),
+    // 命令目录：本端无目录读取路径（负探针见 engineCapabilityAudit.test.ts），故
+    // unsupported。契约 282 的如实口径：探针证明的是「本端没读」（本端未接线），
+    // **不是**「协议没有」—— 未枚举 agy CLI 的完整命令面，不得声称 CLI 无此端点。
+    // 冻结面只做登记，不改其任何行为（契约 200 逐面门禁）。
+    commandCatalog: U(
+      '本端未接线命令目录读取（负探针核实无读取方法）：斜杠原文由 CLI 自解析；agy headless CLI 是否暴露目录端点未经探针核实',
+      '菜单只出本端扫描项；发送侧路由不查引擎注册表（未命中即原样透传）',
     ),
     nativeSkillPrompt: U(
       'agy 无 skill 输入项（无技能概念），无 promptSkill 通道',
@@ -966,6 +1051,13 @@ export const ENGINE_CAPABILITIES = {
       'claude 的斜杠命令由 CLI 自解析（NATIVE_SLASH_ENGINES 名单），不走 command() 通道',
       '斜杠路由按「引擎自解析」处理，不调 command()',
     ),
+    // 命令目录：CLI 无目录端点，目录随 `system/init` 的 `slash_commands`/`skills` **推送**
+    //（每回合重发；另有本端内置缓存兜底），故 emulated（client-path）。
+    commandCatalog: E(
+      'ClaudeAdapter init：system/init 的 slash_commands/skills → commands.update（CLI 无目录端点；本端内置缓存兜底）',
+      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ claude 负锚点：不实现 refreshCommands（目录随 init 的 slash_commands 携带）' },
+      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ claude 命令目录路径：init.slash_commands → commands.update' },
+    ),
     nativeSkillPrompt: U(
       'claude 无 skill 输入项（技能经斜杠自解析 + 文件展开），无独立 promptSkill 通道',
       '技能路由退回文本展开路径',
@@ -1054,9 +1146,18 @@ export const ENGINE_CAPABILITIES = {
       'dsh 协议无 agent 定义面，无内置代理名可顶替',
       '设置页不渲染同名接管区',
     ),
-    nativeSlashCommand: U(
-      'dsh 无斜杠命令面：0.1.2 起 prompt 通道不再拦截斜杠，「/」开头的文本直接发给模型',
-      '斜杠路由按「直发模型」处理，不调 command()',
+    nativeSlashCommand: N(
+      'src/main/engine/dsh/DshAdapter.command.test.ts',
+      '★ dsh.command：引擎注册表命令经 commands/execute 下发（不是当文本发）',
+      'dsh 无「引擎自解析斜杠文本」通道（0.1.2 起宿主 prompt 通道不再拦截斜杠），但**有**命令注册表面：`commands/list(agentId)` 列命令、`commands/execute(agentId, line, submittedAttachments)` 执行（packages/interaction/commands/lib/typert.remote-client.d.ts）。本端由适配器 `command()` 派发，命令来源 = commands.update 推送的注册表项。',
+    ),
+    // 命令目录（本面）：判据 = **探针**——`DshAdapter.refreshCommands()` 真的调 `commands/list`
+    // 并把结果归一为 commands.update（锚点 = 打桩 wire 面的真实链路回归）；不是按引擎名分支。
+    // 锚点落本单元自持的探针文件（自包含，不依赖场景回归文件），场景回归见 evidence。
+    commandCatalog: N(
+      'src/main/engine/engineCapabilityAudit.test.ts',
+      '★ dsh 命令目录探针：commands/list 拉取归一为 commands.update（改坏即红）',
+      '探针原始帧（U1 已接线）：会话就绪 / commands/change / eventsReset / 首订快照四处触发 `refreshCommands()` → Typert `commands/list(agentId)`；失败保留旧目录、畸形载荷不推空、epoch 作废迟到帧（场景回归见 `src/main/engine/dsh/DshAdapter.command.test.ts`）。',
     ),
     nativeSkillPrompt: U(
       'dsh 无 skill 输入项（协议无技能概念），无 promptSkill 通道',
@@ -1386,6 +1487,13 @@ export const FACE_ADAPTER_MEMBER: Partial<Record<CapabilityFaceId, string>> = {
   builtinAgentSwitches: 'setBuiltinAgentSwitches',
   builtinAgentTakeovers: 'setBuiltinAgentTakeovers',
   nativeSlashCommand: 'command',
+  // 本面（命令目录读取）的实现标识是**适配器内部的目录读取方法**（不在 `EngineAdapter`
+  // 接口上 —— 接口上没有「读目录」这一可选方法，且新增接口方法会牵连全部引擎适配器）。
+  // 它仍完全满足本映射的用途：存在性可机械核对（审计 `has()` / 快照对账 / 源码漂移规则
+  // 都按成员名核对），且「方法缺失 ⇒ 本端没读目录」正是本面要探的事实（契约 282）。
+  // emulated 的引擎（omp/claude/kimi）运行时走推送/合成路径（本面 meta.seam 仍为
+  // adapter-method，用于成员存在性核对），**不得**有该方法 —— 负锚点即此举证。
+  commandCatalog: 'refreshCommands',
   nativeSkillPrompt: 'promptSkill',
   nativeInject: 'nativeInjectTransport',
   nativeDocumentAttach: 'nativeDocumentExtensions',

@@ -33,11 +33,19 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     expect(normalizeEventsItem(frame)).toEqual({ kind: 'unknown', frameType: `emit:${frame.event}`, raw: frame });
   });
 
-  it('★ 0.1.7 的插件管理族静默（不登记会持续刷 unknown 审计噪音）', () => {
+  it('★ 0.1.7 插件管理族：changed 归一为 pluginsChange，安装日志/进度仍静默', () => {
     // 这三条是 0.1.7 起新增进转发白名单的（packages/api/remotes/src/remote-events.ts）。
-    // 本程序不装/不管插件、不自建镜像 → 必须静默，否则 compatAudit 会被噪音灌满，
-    // 真正的协议漂移反而看不见。
-    for (const event of ['plugin-manager/changed', 'plugin-manager/install-log', 'plugin-manager/install-state']) {
+    // `plugin-manager/changed` 是 profile 插件拓扑变了的信号（管理器每次包/组合操作
+    // 收尾都发）→ **必须归一**：消费方据此提示「新建会话才生效」并复读加载状态；
+    // 静默它 = 用户配了插件却没生效，界面上没有任何解释（U3 前的实际行为）。
+    expect(normalizeEventsItem({ type: 'emit', event: 'plugin-manager/changed', args: [{ reason: 'bundle' }] }))
+      .toEqual({ kind: 'pluginsChange', reason: 'bundle' });
+    // reason 缺失/未知**仍是变更**（白名单语义不看取值）：落到 'unknown' 而非 null。
+    expect(normalizeEventsItem({ type: 'emit', event: 'plugin-manager/changed', args: [] }))
+      .toEqual({ kind: 'pluginsChange', reason: 'unknown' });
+    // 安装日志/安装进度是**安装过程**的流式诊断（本程序不发起安装）→ 仍静默，否则
+    // compatAudit 会被噪音灌满，真正的协议漂移反而看不见。
+    for (const event of ['plugin-manager/install-log', 'plugin-manager/install-state']) {
       expect(normalizeEventsItem({ type: 'emit', event, args: [] })).toBeNull();
     }
     // 反向：**未知**的 plugin-manager 子事件仍必须记账（静默表是白名单不是前缀匹配）。
@@ -260,6 +268,149 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
         },
       },
     })).toMatchObject({ kind: 'toolResult', callId: 'call-x', isError: true, text: 'interrupted' });
+  });
+
+  // ── 图片块（read_image / 插件工具 / 返回截图的 MCP 工具）──────────────────────
+  // 形状口径 = dsh 源码 payload-validation.ts 的 imageAttachmentValue（键集恰好
+  // {type,attachment}；attachment = 五必填 + 可选 name；mediaType 四型白名单）。
+  // 旧实现只拼 type==='text' 的块 → 图片引用被整块丢弃，卡上只剩文字。
+  const IMAGE_SHA = 'a'.repeat(64);
+  const imageBlock = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+    type: 'image',
+    attachment: {
+      attachmentId: `sha256:${IMAGE_SHA}`,
+      mediaType: 'image/png',
+      bytes: 1058,
+      width: 462,
+      height: 154,
+      name: 'shot.png',
+      ...over,
+    },
+  });
+
+  it('★ tool/result（v4）：content 里的 image 块连同完整引用一起归一化（不再只剩文字）', () => {
+    const evt = normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 20,
+        time: 9,
+        data: {
+          turn: 2,
+          step: 5,
+          message: {
+            role: 'tool',
+            source: { kind: 'tool', callId: 'call-img' },
+            toolCallId: 'call-img',
+            content: [{ type: 'text', text: '<path>/tmp/shot.png</path>' }, imageBlock()],
+            isError: false,
+          },
+        },
+      },
+    });
+    expect(evt).toMatchObject({
+      kind: 'toolResult',
+      callId: 'call-img',
+      text: '<path>/tmp/shot.png</path>',
+      images: [{
+        attachmentId: `sha256:${IMAGE_SHA}`,
+        mediaType: 'image/png',
+        bytes: 1058,
+        width: 462,
+        height: 154,
+        name: 'shot.png',
+      }],
+    });
+    // 有图时不留畸形台账（两个字段互斥，消费端据此判「这条结果有没有图」）。
+    expect((evt as { droppedImages?: unknown }).droppedImages).toBeUndefined();
+  });
+
+  it('tool/result（v3 包装形态）：图片块嵌在 ToolResultBlock 的 content[] 里同样取到', () => {
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 21,
+        time: 10,
+        data: {
+          turn: 2,
+          step: 6,
+          message: {
+            role: 'user',
+            content: [{
+              type: 'tool-result',
+              toolCallId: 'call-v3-img',
+              isError: false,
+              content: [{ type: 'text', text: 'legacy image' }, imageBlock({ name: undefined })],
+            }],
+          },
+        },
+      },
+    })).toMatchObject({
+      kind: 'toolResult',
+      callId: 'call-v3-img',
+      text: 'legacy image',
+      // name 缺省时**不塞键**（而非塞 undefined）：键集可判。
+      images: [{ attachmentId: `sha256:${IMAGE_SHA}`, mediaType: 'image/png', bytes: 1058, width: 462, height: 154 }],
+    });
+  });
+
+  it('tool/result：纯文本结果**不建** images / droppedImages 键（旧行为逐字不变）', () => {
+    const evt = normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 22,
+        time: 11,
+        data: {
+          turn: 2,
+          step: 7,
+          message: { role: 'tool', toolCallId: 'call-txt', content: [{ type: 'text', text: 'ok' }] },
+        },
+      },
+    });
+    expect(evt).toEqual({ kind: 'toolResult', sessionId: 'ses1', callId: 'call-txt', isError: false, text: 'ok', meta: undefined, seq: 22, time: 11 });
+  });
+
+  it('★ tool/result：畸形图片引用如实丢弃 + 留审计，绝不抛错也不冒充有图', () => {
+    // 六种与 dsh 校验器不符的形态（各对应源码里一条 assert），**全是真实的
+    // `{type:'image',attachment}` 块**（裸 attachment 对象不是合法块，压根不进计数）：
+    //   · attachment 不是对象；· attachmentId 为空串；
+    //   · mediaType 不在四型白名单；· bytes 为负（countValue）；
+    //   · width 为 0（positiveIntegerValue）；· height 缺失。
+    const bad: unknown[] = [
+      { type: 'image', attachment: null },
+      { type: 'image', attachment: { attachmentId: '', mediaType: 'image/png', bytes: 1, width: 1, height: 1 } },
+      imageBlock({ mediaType: 'image/svg+xml' }),
+      imageBlock({ bytes: -1 }),
+      imageBlock({ width: 0 }),
+      {
+        type: 'image',
+        attachment: { attachmentId: `sha256:${IMAGE_SHA}`, mediaType: 'image/png', bytes: 1, width: 1 },
+      },
+    ];
+    const evt = normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 23,
+        time: 12,
+        data: {
+          turn: 2,
+          step: 8,
+          message: {
+            role: 'tool',
+            toolCallId: 'call-bad-img',
+            // 混一条**合法**引用：坏块只丢自己，好图照常留下（不是整条结果报废）。
+            content: [{ type: 'text', text: 'partial' }, ...bad, imageBlock()],
+          },
+        },
+      },
+    });
+    expect(evt).toMatchObject({ kind: 'toolResult', callId: 'call-bad-img', text: 'partial' });
+    const withImages = evt as { images?: unknown[]; droppedImages?: unknown[] };
+    expect(withImages.images).toHaveLength(1);
+    expect(withImages.droppedImages).toEqual(bad.map(() => ({ reason: 'malformed' })));
   });
 
   it('未知事件仍走 unknown 记账', () => {

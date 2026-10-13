@@ -51,6 +51,7 @@ import { app } from 'electron';
 
 import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
+import { capabilityOf } from '@shared/engineCapabilities';
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 
@@ -464,9 +465,33 @@ export function multiRootWhitelistViolations(): EngineId[] {
  * - command（codex/antigravity，遗留 prompts 目录）→ 读 md 模板客户端展开
  *   （$ARGUMENTS / $1..$9）；
  * - skill（antigravity）→ 展开为「读技能文件并执行」指令；
+ * - **引擎命令注册表**（`commands/list` 推送，`engineCommands`）命中且该引擎声明
+ *   `nativeSlashCommand: native` → `{type:'command'}`（走 adapter.command）。dsh 的
+ *   命令只存在于注册表（无本地 prompts/commands 扫描根），宿主 prompt 通道自 0.1.2
+ *   起也不再拦截斜杠 —— 不查注册表就会把 `/feedback` 之类当普通文本发给模型；
  * - 未知名字 → null 原样透传（用户笔误或引擎私有命令）。
+ *
+ * **同名的抢占次序（U1 收口）**：引擎注册表命中**优先于同名通用技能**（`visible()`
+ * 对 dsh/… 放行 `engine==='generic'`，故 `~/.agents/skills/feedback/SKILL.md` 存在时
+ * 旧次序会把 `/feedback` 路由成「读技能文件」文本，永远进不了 `commands/execute`）。
+ * 本地**文件型命令**（`kind==='command'`）保持优先：它的路由带 `path`，供 opencode
+ * 服务端清单缺项时客户端展开兜底 —— 注册表项本就来自同一个服务端清单，命中即说明
+ * 服务端认识该命令，无需降级展开。两个能力面各管一段，判据全部走能力面单一真源
+ * （契约 311：禁止按引擎名硬编码；契约 282：「无此能力」不得靠猜）：
+ *   · `commandCatalog`     —— 有没有**可读的命令目录**（探针面：本端确实读到了引擎注册表）；
+ *   · `nativeSlashCommand` —— 能不能把命令**派发**进引擎（`adapter.command`）。
+ * 目录不可读（unsupported）时注册表项无从产生，故此处按面收敛、不认注册表项
+ * （对 codex = 既有本地路由结果不变）。
+ *
+ * @param engineCommands 该会话最近一次 `commands.update` 的引擎命令清单（主进程
+ *   `runtimeSnaps.commands`）。缺省 = 本端尚未拿到注册表 → 回落「原样透传」。
  */
-export async function routeSlashPrompt(cwd: string, engine: EngineId, text: string): Promise<SlashRoute | null> {
+export async function routeSlashPrompt(
+  cwd: string,
+  engine: EngineId,
+  text: string,
+  engineCommands?: SlashCommandInfo[],
+): Promise<SlashRoute | null> {
   if (NATIVE_SLASH_ENGINES.has(engine)) return null;
   // 名字字符类含 '/'（opencode 子路径命令 sub/cmd）与 ':'（claude 命名空间）。
   const m = /^\/([A-Za-z0-9][\w:./-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
@@ -475,22 +500,35 @@ export async function routeSlashPrompt(cwd: string, engine: EngineId, text: stri
   const args = (m[2] ?? '').trim();
   const items = await listSlashItems(cwd, engine);
   const item = items.find((it) => it.name.toLowerCase() === name);
-  if (!item) return null;
-  if (item.kind === 'command') {
-    if (engine === 'opencode') return { type: 'command', name: item.name, args, path: item.path };
-    return { type: 'text', text: substituteArgs(await readCommandBody(item.path), args) };
+  // 注册表抢占：只在「本地没有同名**文件型命令**」时生效（见函数头抢占次序）。
+  const registryHit =
+    (!item || item.kind !== 'command') &&
+    engineCommands?.length &&
+    capabilityOf(engine, 'commandCatalog')?.state !== 'unsupported' &&
+    capabilityOf(engine, 'nativeSlashCommand')?.state === 'native'
+      ? engineCommands.find((c) => (c.name ?? '').replace(/^\//, '').trim().toLowerCase() === name)
+      : undefined;
+  if (registryHit) return { type: 'command', name: registryHit.name.replace(/^\//, '').trim(), args };
+  if (item) {
+    if (item.kind === 'command') {
+      if (engine === 'opencode') return { type: 'command', name: item.name, args, path: item.path };
+      return { type: 'text', text: substituteArgs(await readCommandBody(item.path), args) };
+    }
+    if (item.kind !== 'skill') return null;
+    if (engine === 'opencode') return { type: 'command', name: item.name, args, path: item.path, skill: true };
+    if (engine === 'codex') return { type: 'skill', name: item.name, path: item.path, args };
+    // antigravity：通用激活指令 — 与 TUI 侧的斜杠展开等效（模型自行读 SKILL.md）。
+    return {
+      type: 'text',
+      text: [
+        `请读取技能文件 ${item.path}，严格按其中的说明执行任务。`,
+        args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
+      ].join('\n'),
+    };
   }
-  if (item.kind !== 'skill') return null;
-  if (engine === 'opencode') return { type: 'command', name: item.name, args, path: item.path, skill: true };
-  if (engine === 'codex') return { type: 'skill', name: item.name, path: item.path, args };
-  // antigravity：通用激活指令 — 与 TUI 侧的斜杠展开等效（模型自行读 SKILL.md）。
-  return {
-    type: 'text',
-    text: [
-      `请读取技能文件 ${item.path}，严格按其中的说明执行任务。`,
-      args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
-    ].join('\n'),
-  };
+  // 本地扫描无源文件且注册表也没有（dsh 无 prompts/commands 扫描根，菜单项即注册表项）：
+  // 未命中即原样透传，不误吞用户文本。
+  return null;
 }
 
 /** 读命令模板全文并剥 frontmatter（listSlashItems 只读文件头取描述，此处要全文）。

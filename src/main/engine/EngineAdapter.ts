@@ -69,9 +69,10 @@ export interface EngineAdapter {
   /** Compact/summarize the conversation context. Optional per engine. */
   compact?(): Promise<void>;
   /**
-   * 原生斜杠命令回合（opencode POST /session/{id}/command）。仅引擎侧
-   * 不解析 prompt 文本里的斜杠、但提供专用命令端点时实现；由
-   * SessionManager.prompt 的发送侧斜杠路由调度。attachments 为附件路径
+   * 原生斜杠命令回合（opencode POST /session/{id}/command；dsh `commands/execute`）。
+   * 仅引擎侧不解析 prompt 文本里的斜杠、但提供专用命令端点/命令注册表时实现；
+   * 由 SessionManager.prompt 的发送侧斜杠路由调度（能力面
+   * `engineCapabilities.nativeSlashCommand` 单一真源）。attachments 为附件路径
    * （实现方按自家协议并入或文本注入）。
    */
   /** path/isSkill 仅 opencode 兜底用：服务端清单缺项时客户端读源文件展开
@@ -79,6 +80,25 @@ export interface EngineAdapter {
  * effort = 该会话当前思考档（同 prompt 下发值）：命令回合也是完整回合，
  * 支持思考档的引擎需在命令载荷里同样携带（opencode → body.variant）。 */
 command?(name: string, args: string, attachments?: string[], path?: string, isSkill?: boolean, effort?: string): Promise<void>;
+  /**
+   * **首次命令目录落地**信号（可选；缺席 = 该引擎的目录不来自「发射后不管」的异步
+   * 拉取，或由 `start()` 同步带出，调用方无需等待）。
+   *
+   * 为什么需要：`nativeSlashCommand` 引擎的命令目录可能是 best-effort 的异步拉取
+   * （dsh 的 `commands/list` 就是发射后不管，见 DshAdapter.startInner —— 它不阻断
+   * `session.status idle`）。于是「adapter 就绪」不再蕴含「目录已到」，
+   * `SessionManager.promptInner` 的**首条手输 `/命令` 复核**（契约 203）只等 runtime
+   * 就会在「目录迟到于 runtime」时复核到空清单 → 命令原文落回普通文本投递给模型
+   * （用户以为命令执行了，实际只是发了一段文本）。
+   *
+   * **契约**（消费方 `SessionManager` 依赖，实现方必须满足）：
+   *  · 一次性：首次拉取**settle**（成功/失败/畸形/抛错/会话销毁换代丢弃）即
+   *    resolve 并**永不重置** —— 消费方只拿它闭合冷启动那一个窗口；
+   *  · 永不 reject（失败也 resolve：目录是 best-effort 面，异常在适配器内已归一）；
+   *  · 消费方**必须自带上限**（`COMMAND_CATALOG_READY_CAP_MS`）—— 本信号可能因
+   *    引擎慢而久等，命令目录缺席不该把首条消息无限期挂住。
+   */
+  readonly commandsReady?: Promise<void>;
   /**
    * 原生技能注入回合（codex app-server v2 turn/start 的 {type:'skill'} 输入
    * 项 — core 直读 SKILL.md 全文注入，与 TUI $mention 等效）。仅引擎协议

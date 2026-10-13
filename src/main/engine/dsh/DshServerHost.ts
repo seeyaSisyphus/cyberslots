@@ -124,6 +124,14 @@ export class DshServerHost {
   /** 本代 $events 的 clientId（ready 帧到达后才有；应答瀑布必带）。 */
   private eventsClientId = '';
   private readonly catalogSignalListeners = new Set<(event: string) => void>();
+  /** 命令注册表变更（`commands/change`，宿主级无参）订阅者：每个在线会话的命令目录
+   *  消费方各拉自己那份 `commands/list`。与目录信号分开成一路 —— 命令注册表变更**不**该
+   *  触发模型目录重拉（两者失效面不同）。 */
+  private readonly commandSignalListeners = new Set<() => void>();
+  /** 插件配置/组合变更（`plugin-manager/changed`，宿主级无 sessionId —— 改动影响
+   *  该 profile 的全部会话）订阅者：每个在线会话的适配器据此做**一次性**提示并
+   *  复读已选组合包的加载状态（见 DshAdapter 的插件状态回声）。 */
+  private readonly pluginSignalListeners = new Set<(reason: string) => void>();
 
   constructor(input: DshResolveInput = {}) {
     this.input = input;
@@ -421,8 +429,8 @@ export class DshServerHost {
         this.followListeners.delete(key);
         this.closeFollow(target);
       }
-      // 无任何订阅者（会话/子代理流 + 目录信号）= 无活面：关 WS，下个会话来了重开。
-      if (this.followListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
+      // 无任何订阅者（会话/子代理流 + 目录/命令信号）= 无活面：关 WS，下个会话来了重开。
+      if (!this.hasLiveSubscribers()) this.closeWs();
     };
   }
 
@@ -436,8 +444,53 @@ export class DshServerHost {
     this.openWs();
     return () => {
       this.catalogSignalListeners.delete(fn);
-      if (this.followListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
+      if (!this.hasLiveSubscribers()) this.closeWs();
     };
+  }
+
+  /**
+   * 订阅**命令注册表变更**信号（`commands/change`，宿主级无参 emit；插件注册/注销
+   * 斜杠命令时广播）。返回退订函数。
+   *
+   * 为什么不并进 `onCatalogSignal`：模型目录与命令注册表是两个失效面 —— 并成一路会
+   * 让每次插件装卸都白拉一次模型目录（`session/modelCatalog` 是重活）。
+   */
+  onCommandsChanged(fn: () => void): () => void {
+    this.commandSignalListeners.add(fn);
+    this.openWs();
+    return () => {
+      this.commandSignalListeners.delete(fn);
+      if (!this.hasLiveSubscribers()) this.closeWs();
+    };
+  }
+
+  /**
+   * 订阅**插件配置/组合变更**信号（`plugin-manager/changed`，宿主级 emit；管理器
+   * 每次包/组合操作收尾都发）。返回退订函数。`reason` 只作归因，消费方不得据此
+   * 反推「是否真变更」。
+   *
+   * 为什么独立成一路：命令注册表与插件拓扑是两个面 —— 插件装卸**可能**顺带改命令
+   * 目录（另有 commands/change 那条信号负责），但「已配置插件加载失败」只有这条路
+   * 能触发复读（契约 311：能力/状态判定不得靠本地硬编码分支）。
+   */
+  onPluginsChanged(fn: (reason: string) => void): () => void {
+    this.pluginSignalListeners.add(fn);
+    this.openWs();
+    return () => {
+      this.pluginSignalListeners.delete(fn);
+      if (!this.hasLiveSubscribers()) this.closeWs();
+    };
+  }
+
+  /** WS 是否仍有活订阅面（follow 流 / 目录信号 / 命令信号 / 插件信号任一）。关 WS 与
+   *  退避重连共用此判据 —— 漏算任一路会让「还有订阅者却关了 WS」（信号永久收不到）。 */
+  private hasLiveSubscribers(): boolean {
+    return (
+      this.followListeners.size > 0 ||
+      this.catalogSignalListeners.size > 0 ||
+      this.commandSignalListeners.size > 0 ||
+      this.pluginSignalListeners.size > 0
+    );
   }
 
   /**
@@ -459,7 +512,7 @@ export class DshServerHost {
 
   private openWs(): void {
     if (!this.info) return;
-    if (this.followListeners.size === 0 && this.catalogSignalListeners.size === 0) return;
+    if (!this.hasLiveSubscribers()) return;
     if (this.ws && this.wsGen === this.generation) return;
     if (this.wsRetry) {
       clearTimeout(this.wsRetry);
@@ -535,7 +588,7 @@ export class DshServerHost {
       // 旧 eventId 全废：清未决瀑布卡，重连后服务端以新 eventId 重投。
       for (const reg of this.followListeners.values()) for (const fn of [...reg.listeners]) fn({ kind: 'eventsReset' });
       // 同代内断线：有订阅者才退避重连（server 换代由 ensure/subscribe 路径重开）。
-      if (this.followListeners.size + this.catalogSignalListeners.size > 0 && this.info && this.generation === gen) {
+      if (this.hasLiveSubscribers() && this.info && this.generation === gen) {
         const wait = this.wsBackoff;
         this.wsBackoff = Math.min(this.wsBackoff * 2, WS_RECONNECT_MAX_MS);
         log.warn('dsh.host', 'remote mux closed; reconnecting', { gen, waitMs: wait });
@@ -597,8 +650,8 @@ export class DshServerHost {
     }
   }
 
-  /** $events item 分派：ready 收 clientId；目录信号 → 目录监听器；瀑布/撤回/
-   *  agent 错误 → 按会话路由。 */
+  /** $events item 分派：ready 收 clientId；目录/命令注册表/插件配置信号 → 各路监听器；瀑布/
+   *  撤回/agent 错误 → 按会话路由。 */
   private handleEventsItem(value: unknown): void {
     let item: ReturnType<typeof normalizeEventsItem>;
     try {
@@ -615,6 +668,15 @@ export class DshServerHost {
         return;
       case 'catalogSignal':
         for (const fn of [...this.catalogSignalListeners]) fn(item.event);
+        return;
+      case 'commandsChange':
+        // 宿主级无参帧：向全部在线会话广播（各自重拉自己那份 commands/list）。
+        for (const fn of [...this.commandSignalListeners]) fn();
+        return;
+      case 'pluginsChange':
+        // 宿主级（profile 级）帧：向全部在线会话广播 —— 已存在的 Agent 组成稳定
+        //（新会话才用新定义），故各会话各自提示并复读加载状态。
+        for (const fn of [...this.pluginSignalListeners]) fn(item.reason);
         return;
       case 'approvalRequested':
       case 'questionRequested':

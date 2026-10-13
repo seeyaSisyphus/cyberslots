@@ -148,6 +148,13 @@ export const DSH_EVENTS_STREAM_ID = 'events';
 export const DSH_EVENTS_RESULT_ENDPOINT = '$events/result';
 export const DSH_FOLLOW_ENDPOINT = 'session/follow';
 export const COMMANDS_EXECUTE_ENDPOINT = 'commands/execute';
+/** 命令注册表读取（Typert Remote `commands/list(agentId)`，**按会话**解析生效命令集）。 */
+export const COMMANDS_LIST_ENDPOINT = 'commands/list';
+/** 插件组合包**只读**清单（Typert Remote `pluginManager/listBundles()`，无参）。
+ *  本程序不做插件管理 UI，只读它取「已选中但加载失败」的诚实信号（见
+ *  `parseBundleList` 的判据）。宿主未挂该服务时端点会以错误回执拒绝 —— 调用方
+ *  按能力缺失静默记账（见 DshAdapter.checkPluginHealth）。 */
+export const PLUGIN_BUNDLES_LIST_ENDPOINT = 'pluginManager/listBundles';
 /** 会话投影读取（`{asOfSeq, values}`）。用于**压缩后的水位回流** —— follow 流的
  *  projections 只在**快照**里给（服务端不实时推送投影变化），压缩成功若不主动取
  *  一次，上下文占用环会一直停在压缩前读数。 */
@@ -295,6 +302,81 @@ export interface DshContextPressure {
 /** 回合终止原因（TurnEndReasonMap 的宽容读取面；未知 kind 归 'unknown'）。 */
 export type DshTurnEndReason = 'completed' | 'aborted' | 'blocked' | 'error' | 'max-tokens' | 'interrupted' | 'unknown';
 
+/**
+ * 图片附件的准入类型（dsh 源码 `ImageMediaType` 的**手写镜像**）。
+ *
+ * 为什么不 import `codec/dshCodec` 的 `DSH_IMAGE_MEDIA_TYPES`：那是**写侧**（跨引擎
+ * 交接合成会话文件）的常量，而本文件是协议层 —— 协议层 import codec 会把 zstd 后端
+ * 一整条链拖进纯 wire 解析（且既有分层是 codec → protocol，反向会成环）。wire 校验
+ * 必须自带运行时白名单；两处任何一侧新增类型都要同步另一侧（官方 `ui-tool` 的镜像
+ * 常量同样是手写的，同一取舍）。
+ */
+const DSH_IMAGE_MEDIA_TYPES: ReadonlySet<string> = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/**
+ * 一条**结构合法**的图片附件引用（`content[]` 里的 `{type:'image',attachment}` 块）。
+ *
+ * 形状口径 = dsh 源码 `payload-validation.ts` 的 `imageAttachmentValue`（键集恰好
+ * `{attachmentId,mediaType,bytes,width,height}` + 可选 `name` **与 `originalDimensions`**；
+ * mediaType 四型白名单；width/height 正整数）；其中 `originalDimensions` 本端**允许存在
+ * 但不取用**（无消费方，故 `DshImageAttachmentRef` 不声明它）。注意本层**只判形状**：
+ * `attachmentId` 的 `sha256:<64hex>` 格式
+ * 与实体是否存在交给适配器 —— 那里本来就要读盘，读不到会如实降级并记账。
+ */
+export interface DshImageAttachmentRef {
+  attachmentId: string;
+  mediaType: string;
+  bytes: number;
+  width: number;
+  height: number;
+  name?: string;
+}
+
+/** 被丢弃的图片块（畸形引用）—— 审计口径见 DshAdapter 的 compatAudit 记账。 */
+export interface DshDroppedImage {
+  reason: 'malformed';
+}
+
+/** tool/result 的正文/图片通道：v4 平铺在 `message.content[]`、v3 嵌在 ToolResultBlock
+ *  的 `content[]`（空则回落外层）—— 两代形态共取同一份 span。 */
+function toolResultBodies(content: unknown[], block: Record<string, unknown> | undefined): unknown[] {
+  const inner = block !== undefined && Array.isArray(block.content) ? block.content : [];
+  return inner.length > 0 ? inner : content;
+}
+
+/** 从结果 content 里挑出图片引用块：合法的进 `images`，畸形的进 `dropped`（不抛错）。 */
+function imagePartsOf(bodies: unknown[]): { images: DshImageAttachmentRef[]; dropped: DshDroppedImage[] } {
+  const images: DshImageAttachmentRef[] = [];
+  const dropped: DshDroppedImage[] = [];
+  for (const b of bodies) {
+    if (!isObj(b) || b.type !== 'image') continue;
+    const ref = parseImageAttachment(b.attachment);
+    if (ref) images.push(ref);
+    else dropped.push({ reason: 'malformed' });
+  }
+  return { images, dropped };
+}
+
+/**
+ * 图片块引用 → 归一化引用；**严格拒绝**任何与 dsh 校验器不符的形态（宁可丢一张图并
+ * 记账，也不让一个坏引用在下游被当路径拼出来 —— 那会读错盘或抛死回合）。
+ */
+function parseImageAttachment(value: unknown): DshImageAttachmentRef | undefined {
+  if (!isObj(value)) return undefined;
+  const attachmentId = strOr(value.attachmentId);
+  const mediaType = strOr(value.mediaType);
+  if (!attachmentId || !mediaType || !DSH_IMAGE_MEDIA_TYPES.has(mediaType)) return undefined;
+  // countValue（非负整数）/ positiveIntegerValue（正整数）逐条对齐源码校验口径。
+  const bytes = numOr(value.bytes);
+  if (bytes === undefined || !Number.isInteger(bytes) || bytes < 0) return undefined;
+  const width = numOr(value.width);
+  const height = numOr(value.height);
+  if (width === undefined || height === undefined || !Number.isInteger(width) || !Number.isInteger(height)) return undefined;
+  if (width <= 0 || height <= 0) return undefined;
+  const name = strOr(value.name);
+  return { attachmentId, mediaType, bytes, width, height, ...(name === undefined ? {} : { name }) };
+}
+
 // ------------------------------------------------------- normalized events
 
 /**
@@ -327,8 +409,12 @@ export type DshNormalizedEvent =
   | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; goalRound?: number; sourceKind?: string; sourceSummary?: string; senderSessionId?: string; text?: string; seq?: number; time?: number }
   /** 模型请求一次工具调用（参数已拼装为完整 JSON 串；0.1.2 起无 view 槽）。 */
   | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number; time?: number }
-  /** meta = 工具自报 presentationMeta（minimal preset 的持久 shell 未声明，防御性透传）。 */
-  | { kind: 'toolResult'; sessionId: string; callId: string; isError: boolean; text: string; meta?: unknown; seq?: number; time?: number }
+  /** meta = 工具自报 presentationMeta（minimal preset 的持久 shell 未声明，防御性透传）。
+   *  `images` = 结果 content 里的图片引用块（read_image / 插件工具 / MCP 截图的唯一
+   *  载体，官方客户端同样直接读 content、不读 meta）；只有**结构合法**的引用才在这里，
+   *  畸形引用落入 `droppedImages`（适配器据它 compatAudit 记账，绝不静默蒸发）。
+   *  bytes 不在本层读盘：引用→字节由适配器落工具卡（见 DshAdapter 的图片落卡）。 */
+  | { kind: 'toolResult'; sessionId: string; callId: string; isError: boolean; text: string; meta?: unknown; images?: DshImageAttachmentRef[]; droppedImages?: DshDroppedImage[]; seq?: number; time?: number }
   /** 一次真实 API 调用的 token 计量（assistant-stream 的 usage chunk；
    *  settlement 兜底走 assistantSettled.usage，二者互斥由 adapter 判重）。 */
   | { kind: 'usage'; sessionId: string; usage: DshTokenUsage; seq?: number; time?: number }
@@ -406,6 +492,16 @@ export type DshNormalizedEvent =
  * 的旧判断被静默，但 dsh 的 `tool-todo` 插件确实发这条全量快照，且载荷与
  * CyberSlots 的 `PlanEntry` 几乎同形 —— 静默会让 dsh 会话的待办行条永不出现
  * （其余 5 家引擎都有）。现归一为 `todoWrite` → 适配器投 `plan.update`。
+ *
+ * ⚠ `command/run` / `command/done`（U1 收口后的口径）：这两条事件本身仍是
+ * **log-only**（服务端 `appendLifecycle` 直写，无 surfaceOp），本端**继续不消费**
+ * —— 原先「静默」的理由（「命令回执由适配器按应答为准」）**只对了一半**：
+ * 适配器确实能从 `commands/execute` 的 RPC 回执读到结果，但旧实现把成功路径的
+ * `result.text` 丢掉了，于是「命令事件静默 + 回执被丢弃」= 只靠回执表达结果的
+ * 命令（如 /feedback）点了没反应。现由 `DshAdapter.runSlashCommand` 把成功回执
+ * 文本经 `system.notice` 投影给用户，本表保持静默才有依据（事件回放会与 RPC
+ * 回执**双份**呈现）。故此处静默的理由已部分作废、改为「回执的权威来源是 RPC
+ * 结果而非事件流」。
  */
 const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'step/start', 'step/end',
@@ -431,21 +527,29 @@ const KNOWN_IGNORED_CHUNKS = new Set(['block-start', 'tool-call-delta', 'block-e
 const DSH_CATALOG_SIGNAL_EVENTS = new Set(['llm/adapters-updated', 'settings/document-updated']);
 /**
  * 已知且刻意静默的 $events emit 事件（remote-events 白名单的其余成员：
- * 会话列表/状态/活动推送、命令注册表变更、凭据引用、cordis 自检族 ——
- * 本客户端不自建这些镜像）。
+ * 会话列表/状态/活动推送、凭据引用、cordis 自检族 —— 本客户端不自建这些镜像）。
+ *
+ * 注：`commands/change` **已移出**本表 —— 命令注册表是真消费的面（见
+ * `normalizeEventsItem` 的 commandsChange 分支）。`agent-preset/selected` 仍静默：
+ * preset 是会话身份且建会话即锁定、无中途切换入口（契约 268），不存在需要按会话
+ * 重置命令目录的场景，登记进静默表（而非当 unknown 记账）以免掩盖真漂移。
  */
 const KNOWN_IGNORED_EMITS = new Set([
   // 权限选项由客户端固定提供，不消费宿主动态目录。
   'permission-presets/catalog-changed',
   'agent-preset/selected',
   'api-session/activity', 'api-session/added', 'api-session/removed', 'api-session/status',
-  'commands/change', 'credentials/reference-updated',
+  'credentials/reference-updated',
   'cordis/request-run', 'cordis/request-run-resolved',
   'cordis/dynamic-package', 'cordis/dynamic-retract',
   'cordis/inspect-query', 'cordis/inspect-query-resolved',
-  // 0.1.7 起进入转发白名单的插件管理族（本程序不装/不管插件，不自建镜像）。
-  // 不登记这三条会持续产生 unknown-event 审计噪音 —— 而噪音会掩盖真正的漂移。
-  'plugin-manager/changed', 'plugin-manager/install-log', 'plugin-manager/install-state',
+  // 0.1.7 起进入转发白名单的插件管理族。本程序**不装/不管插件、不自建管理镜像**
+  //（没有插件面板/清单/安装入口），但「已配置插件的应用面」必须如实回声 —— 故
+  // `plugin-manager/changed` **已移出本表**（见 normalizeEventsItem 的 pluginsChange
+  // 分支：它是 profile 插件拓扑变了的信号，消费方据此提示「新建会话」）。
+  // 安装日志/安装进度是**安装过程**的流式诊断（本程序不发起安装）→ 仍静默；
+  // 不登记会持续产生 unknown-event 审计噪音，而噪音会掩盖真正的漂移。
+  'plugin-manager/install-log', 'plugin-manager/install-state',
 ]);
 
 // ------------------------------------------------------- $events 帧归一化
@@ -454,7 +558,14 @@ const KNOWN_IGNORED_EMITS = new Set([
 export type DshEventsItem =
   | DshNormalizedEvent
   | { kind: 'ready'; clientId: string; home?: string }
-  | { kind: 'catalogSignal'; event: string };
+  | { kind: 'catalogSignal'; event: string }
+  /** 命令注册表变更（宿主级、无 sessionId）：消费方按会话重拉 commands/list。 */
+  | { kind: 'commandsChange' }
+  /** 插件配置/组合变更（`plugin-manager/changed`，宿主级 + profile 级 --
+   *  改动影响使用同一 profile 的全部会话）。`reason` 是宿主给出的变更来源
+   *  （plugin/bundle/install/remove），只作归因记录，**不参与任何判据**
+   *  （未知来源照常当变更，见白名单而非前缀匹配的反向用例）。 */
+  | { kind: 'pluginsChange'; reason: string };
 
 /** $events 帧 → 归一化事件 / ready / 目录失效信号 / null（已知静默）。 */
 export function normalizeEventsItem(value: unknown): DshEventsItem | null {
@@ -465,6 +576,19 @@ export function normalizeEventsItem(value: unknown): DshEventsItem | null {
     case 'emit': {
       const event = strOr(value.event) ?? '';
       if (DSH_CATALOG_SIGNAL_EVENTS.has(event)) return { kind: 'catalogSignal', event };
+      // 命令注册表变更（`commands/change(): void`，**宿主级无参**；官方客户端同款
+      // 全量失效）。插件注册/注销命令后由宿主广播 —— 不消费就会让新命令永久不可见。
+      if (event === 'commands/change') return { kind: 'commandsChange' };
+      // 插件配置/组合变更（`plugin-manager/changed(change:{reason})`，packages/boot/
+      // plugin-manager/src/index.ts 的 845 行 —— 管理器每次操作收尾都发；HMR 监视到
+      // 的手工编辑**不发**）。宿主级无 sessionId：改动影响该 profile 的全部会话。
+      if (event === 'plugin-manager/changed') {
+        const args = Array.isArray(value.args) ? value.args : [];
+        const change = isObj(args[0]) ? args[0] : {};
+        // reason 只作归因记录；缺失/未知一律落到 'unknown' —— **绝不**用 reason 值
+        // 反推「是不是真变更」（未知来源同样是变更，白名单语义不看前缀也不看取值）。
+        return { kind: 'pluginsChange', reason: strOr(change.reason) ?? 'unknown' };
+      }
       if (event === 'api-session/error') {
         const args = Array.isArray(value.args) ? value.args : [];
         return { kind: 'agentError', sessionId: strOr(args[0]) ?? '', message: strOr(args[1]) ?? 'agent error' };
@@ -1112,6 +1236,14 @@ function normalizeAssistantMessage(sessionId: string, data: Record<string, unkno
  *  callId 是这条事件的唯一对账键：取不到就等于结果卡与调用卡对不上号 —— 调用卡
  *  永远停在 `in_progress`（卡面「Generating…」流光不落、工具组永不折叠），只剩
  *  一张 `result-<turnId>` 孤儿卡（v4 上线后实测整个回合 100+ 张卡全挂死）。
+ *
+ *  **图片**（`read_image` 工具结果 / 插件工具 / 返回截图的 MCP 工具）：结果 content
+ *  里除 text 外还有 `{type:'image',attachment}` 块，**content 是唯一权威载体** ——
+ *  官方 `ui-tool` 的 image-card-model 明文注释：settled content 已带完整引用，再从
+ *  meta 读一份会留下两处会分叉的事实（post-execute 钩子合法替换结果后，陈旧的 meta
+ *  会让卡上出现结果里已不存在的图）。旧实现只拼 `type==='text'` 的块 → 图片被整块
+ *  丢掉、卡上只剩文字。本层只做形状校验（见 parseImageAttachment），引用 → 字节
+ *  落卡在适配器（见 DshAdapter 的图片落卡）。
  */
 function normalizeToolResult(sessionId: string, data: Record<string, unknown>): DshNormalizedEvent {
   const message = isObj(data.message) ? data.message : {};
@@ -1123,12 +1255,13 @@ function normalizeToolResult(sessionId: string, data: Record<string, unknown>): 
     ?? (block === undefined ? undefined : strOr(block.toolCallId))
     ?? '';
   // v4 正文平铺在 content[]；v3 嵌在 ToolResultBlock 的 content[]（空则回落外层）。
-  const inner = block !== undefined && Array.isArray(block.content) ? block.content : [];
-  const text = (inner.length > 0 ? inner : content)
+  const bodies = toolResultBodies(content, block);
+  const text = bodies
     .filter(isObj)
     .filter((b) => b.type === 'text' && typeof b.text === 'string')
     .map((b) => b.text as string)
     .join('\n');
+  const { images, dropped } = imagePartsOf(bodies);
   return {
     kind: 'toolResult',
     sessionId,
@@ -1136,6 +1269,8 @@ function normalizeToolResult(sessionId: string, data: Record<string, unknown>): 
     isError: message.isError === true || (block !== undefined && block.isError === true) || isObj(data.error),
     text,
     meta: data.meta,
+    ...(images.length ? { images } : {}),
+    ...(dropped.length ? { droppedImages: dropped } : {}),
   };
 }
 
@@ -1199,6 +1334,59 @@ export function sessionSelectModelArgs(sessionId: string, provider: string, mode
  *  第三参 0.1.3 起叫 submittedAttachments —— 旧名 images 会被 exact-keys 校验拒绝）。 */
 export function commandsExecuteArgs(agentId: string, line: string, submittedAttachments: Array<Record<string, unknown>> = []): Record<string, unknown> {
   return { agentId, line, submittedAttachments };
+}
+
+/** commands/list 的 args：Typert 位置参数 `agent` 的 **wire 名是 `agentId`**
+ *  （见 packages/interaction/commands/lib/typert.host.js 的 `wire: 'agentId'`），
+ *  与 commands/execute 同源 —— 写成 `agent` 会被 exact-keys 校验拒绝。 */
+export function commandsListArgs(agentId: string): Record<string, unknown> {
+  return { agentId };
+}
+
+/** 一个**已选中却加载失败**的组合包（插件加载失败如实回声的载荷）。 */
+export interface DshFailedBundle {
+  name: string;
+  /** 宿主给的错误码（`not-bundle` / `incompatible-version` / `not-found` …）；
+   *  渲染方按需展示 —— 本端不做管理 UI，只把名字与码如实转述给用户。 */
+  code: string;
+  /** 宿主的诊断原文（可选；不翻译、不加工）。 */
+  diagnostic?: string;
+}
+
+/** pluginManager/listBundles 归一化结果：形状不可用（`ok:false`）与「确实没有
+ *  加载失败」（空清单）**严格二分** —— 与 parseCommandList 同纪律（契约 282：
+ *  「读不到」不得当成「没问题」）。 */
+export type DshBundleListParse = { ok: true; failed: DshFailedBundle[] } | { ok: false; reason: string };
+
+/**
+ * `pluginManager/listBundles()` 应答 → 「已选中但加载失败」列表。
+ *
+ * wire 事实（deepseek-harness packages/boot/plugin-manager/src/index.ts 的 `@Remote
+ * listBundles`，`BundleInfo`）：
+ * - `enabled` = **保存的选择**，不代表加载成功；「已选择但无法加载的组合包仍会出现
+ *   在 listBundles 中，并携带 error」（README.zh.md）——这正是**不靠猜**的失败信号；
+ * - 只有 `enabled && error` 才算「用户配了、却没生效」。判据只看 `enabled`，**不按错误码
+ *   分类**：`not-bundle` 是「被选中的名字没有组合包 patch」的回声（index.ts:277 「listed,
+ *   as a `not-bundle` problem, only while it is selected」、:310 仅 `enabled` 才附该码）
+ *   —— 属应报面；同一个码也会挂在**未选中**的官方按需目录项上（:327 对 `offered` 条目
+ *   无条件附诊断，此时 enabled=false），那才是管理面诊断（「这条为什么启不了」），报成
+ *   加载失败就是谎报，故按 `enabled` 剔除（反向用例钉住）；
+ * - 载荷不是数组 / 条目缺 name → `ok:false`（形状漂移必须审计，不许当成「无失败」）。
+ */
+export function parseBundleList(value: unknown): DshBundleListParse {
+  if (!Array.isArray(value)) return { ok: false, reason: `expected array, got ${value === null ? 'null' : typeof value}` };
+  const failed: DshFailedBundle[] = [];
+  for (const item of value) {
+    if (!isObj(item)) continue;
+    if (item.enabled !== true) continue; // 未选中：其 error 是管理面诊断，非「配了没生效」
+    const error = isObj(item.error) ? item.error : undefined;
+    if (!error) continue; // 选中的组合包且能读到清单 = 正常加载路径
+    const name = strOr(item.name);
+    if (!name) return { ok: false, reason: 'entry without name' };
+    const diagnostic = strOr(error.diagnostic);
+    failed.push({ name, code: strOr(error.code) ?? 'unknown', ...(diagnostic === undefined ? {} : { diagnostic }) });
+  }
+  return { ok: true, failed };
 }
 
 /** `session/projections` 的 args（session/* 恒为单个 request 参数）。 */
@@ -1450,6 +1638,81 @@ export function parseCommandExecution(value: unknown): { matched: boolean; ok: b
   const result = isObj(value.result) ? value.result : undefined;
   if (!result) return { matched: true, ok: false };
   return { matched: true, ok: result.kind === 'success', text: strOr(result.text) };
+}
+
+/** 命令描述符的对外镜像（结构 = `@shared/types` 的 `SlashCommandInfo`；本模块保持
+ *  零外部 import 的可单测纪律，故在此就地声明）。 */
+export interface DshCommandEntry {
+  name: string;
+  description?: string;
+  hint?: string;
+  /** `input.attachments === true` 才置真（缺省 = 不接受附件，见 commands.execute 的
+   *  admission：不声明就带附件会被引擎结算成 error 结果）。 */
+  attachments?: boolean;
+}
+
+/** commands/list 归一化结果：形状不可用（`ok:false`）与「引擎确实没有命令」（空清单）
+ *  **严格二分** —— 前者必须审计且**不得**用空清单覆盖已知目录（「读不到」≠「没有」）。 */
+export type DshCommandListParse =
+  | { ok: true; commands: DshCommandEntry[]; dropped: number }
+  | { ok: false; reason: string };
+
+/**
+ * commands/list 响应值 → 斜杠命令归一化（宽容但**不把畸形当空**）。
+ *
+ * wire 事实（packages/interaction/commands/src/index.ts 的 `@Remote list`）：
+ * `CommandDescriptor[]`，name 必填（`/^[a-z][a-z0-9_-]*$/u`）、description 必填、
+ * `input.hint` / `input.attachments` 可选。归一化：name 去前导 `/` 并按小写去重
+ * （首见胜），description 取 `description`、缺则退 `input.hint`，hint 与 attachments
+ * 声明一并保留。
+ *
+ * 防御口径（三态二分，不许有第四态）：
+ *  - 整包不是数组 → `ok:false`（含 `null`/字符串/对象包装 —— 这些是**形状漂移**，必须审计）；
+ *  - 数组非空但**一条都没解析出来**（全畸形）→ `ok:false`：这是「上游描述符字段整体
+ *    改名」的信号，与「引擎确实没有命令」在**结果**上同形但在**含义**上相反，推空会把
+ *    旧目录连同用户的排障线索一起抹掉；
+ *  - 只要还有可用条目就照常下发（部分可用优于全空），丢弃数照常计数。
+ *  **空数组才是合法的「引擎真无命令」**。
+ */
+export function parseCommandList(value: unknown): DshCommandListParse {
+  if (!Array.isArray(value)) {
+    return { ok: false, reason: `expected descriptor array, got ${value === null ? 'null' : typeof value}` };
+  }
+  const commands: DshCommandEntry[] = [];
+  const seen = new Set<string>();
+  let dropped = 0;
+  for (const item of value) {
+    if (!isObj(item)) {
+      dropped++;
+      continue;
+    }
+    const raw = strOr(item.name) ?? '';
+    const name = raw.replace(/^\//, '').trim();
+    // 命令名不得含空白（含空白的触发名永远解析不出来 —— 菜单可见但点了即旁路）。
+    if (!name || /\s/.test(name)) {
+      dropped++;
+      continue;
+    }
+    const key = name.toLowerCase();
+    if (seen.has(key)) {
+      dropped++;
+      continue;
+    }
+    seen.add(key);
+    const input = isObj(item.input) ? item.input : undefined;
+    const hint = input ? strOr(input.hint) : undefined;
+    const description = strOr(item.description) ?? hint;
+    // `attachments === true` 才置真：描述符的缺省/显式 false 都是「不接受附件」，
+    // 但把 false 也带上会让等价载荷形状抖动（只表达「声明支持」这一条正向事实）。
+    const attachments = input?.attachments === true ? { attachments: true } : {};
+    commands.push({ name, ...(description ? { description } : {}), ...(hint ? { hint } : {}), ...attachments });
+  }
+  if (commands.length === 0 && value.length > 0) {
+    // 非空输入、零可用条目 = 整批畸形（不是「没有命令」）：按 ok:false 上报，
+    // 调用方据此保留旧目录并记 parse-error 审计。
+    return { ok: false, reason: `all ${value.length} descriptor(s) malformed (dropped ${dropped})` };
+  }
+  return { ok: true, commands, dropped };
 }
 
 // ------------------------------------------------------------------- misc

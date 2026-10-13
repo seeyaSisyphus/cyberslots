@@ -454,7 +454,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     omp: R,
     antigravity: L('核实 agy 是否应入名单：它的 /goal 确实靠 CLI 自展开（≥1.1.9），但 stream-json 输入下斜杠命令被官方明示不可用 —— 两者矛盾，需实测定论'),
     claude: R,
-    dsh: W('dsh 无斜杠命令面：0.1.2 起 prompt 通道不再拦截斜杠，「/」开头的文本直接发给模型'),
+    dsh: W('dsh 不入 NATIVE_SLASH_ENGINES：它没有「引擎自解析斜杠原文」的通道（0.1.2 起宿主 prompt 通道不再拦截斜杠），命令改走**命令注册表** commands/list → commands/execute 派发'),
   },
   'registry.mcpEngineIds': {
     kimi: R,

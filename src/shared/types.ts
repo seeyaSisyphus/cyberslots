@@ -2208,6 +2208,11 @@ export interface SlashCommandInfo {
   name: string;
   description?: string;
   hint?: string;
+  /** 该命令是否声明接受附件（dsh 描述符 `input.attachments === true`）。
+   *  **缺省/false = 不接受**（引擎侧会把带附件的调用结算成错误结果）——
+   *  派发前据此拒绝带附件的调用并如实报错，而不是白读一遍图再被引擎拒。
+   *  并非所有引擎都会填：缺省只代表「本端没读到该声明」，不代表引擎没有该能力。 */
+  attachments?: boolean;
 }
 
 /** Envelope pushed main → renderer. */

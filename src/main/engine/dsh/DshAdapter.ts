@@ -75,13 +75,18 @@ import { compatAudit } from '../compatAudit';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { BackgroundLedger } from '../backgroundLedger';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { dshHome } from './resolveDsh';
+import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
 import {
   COMMANDS_EXECUTE_ENDPOINT,
+  COMMANDS_LIST_ENDPOINT,
+  PLUGIN_BUNDLES_LIST_ENDPOINT,
   SESSION_PROJECTIONS_ENDPOINT,
   approvalOutcome,
   commandsExecuteArgs,
+  commandsListArgs,
   dshRpc,
   isObj,
   jobSettlementStatus,
@@ -89,6 +94,8 @@ import {
   numOr,
   strOr,
   parseCommandExecution,
+  parseCommandList,
+  parseBundleList,
   parseSessionCreated,
   parseSessionForked,
   parseSessionProjections,
@@ -102,6 +109,9 @@ import {
   sessionPromptArgs,
   sessionSelectModelArgs,
   subagentSettlementStatus,
+  type DshDroppedImage,
+  type DshCommandEntry,
+  type DshImageAttachmentRef,
   type DshModelSelection,
   type DshNormalizedEvent,
   type DshQuestion,
@@ -135,6 +145,10 @@ export interface DshAdapterOptions {
   unattended?: boolean;
   /** 回合活性看门狗（分钟）：连续无 follow 事件判僵死并中止；0 = 关。 */
   turnTimeoutMin?: number;
+  /** DSH_HOME 覆盖（**仅供测试注入**，与 `codec/dshCodec` 的同名 ctx 字段同义）：
+   *  工具结果里的图片实体要按**引擎真正解析的那个 home** 去读；缺省 = `dshHome()`
+   *  （env `DSH_HOME` > `~/.dsh`，与宿主 spawn 引擎时继承的 env 同源）。 */
+  dshHome?: string;
 }
 
 /** 权限选项现用现算 — DSH 应答面只有 allowed-once/rejected（无 always）。 */
@@ -243,6 +257,45 @@ export class DshAdapter implements EngineAdapter {
   private muxUnsub: (() => void) | undefined;
   private hostExitUnsub: (() => void) | undefined;
   private catalogUnsub: (() => void) | undefined;
+  /** 命令注册表变更（`commands/change`）订阅 — 会话在线期内常驻。 */
+  private commandsSignalUnsub: (() => void) | undefined;
+  /** 命令目录拉取代次：每次重拉 +1；响应落地时不等即丢弃（迟到帧不得覆盖新代，
+   *  会话关闭/换代后到达的响应也据此作废 —— 见 refreshCommands）。 */
+  private commandsEpoch = 0;
+  /** **首次**命令目录拉取的落地信号（U1T-1 收口，契约 203）。
+   *
+   *  为什么必须有：`startInner` 里那次 `refreshCommands()` 是发射后不管的
+   *  （不阻断 `session.status idle`），于是「runtime 就绪」不再蕴含「目录已到」。
+   *  SessionManager 的首条 `/命令` 复核若只等 runtime，就会在目录迟到于 runtime 时
+   *  复核到空清单 → 命令原文落回普通文本投递（用户以为命令跑了，实际只是发给模型）。
+   *  这里给出可等待的落地信号：**首次拉取 settle**（成功/失败/畸形/抛错/换代丢弃，
+   *  即 `refreshCommands` 的 finally）即 resolve，此后永不重置 —— 一次性信号，
+   *  只用来闭合「冷启动首条命令」这一个窗口；稳态的目录刷新靠 commands/change 与
+   *  三条补拉，不需要（也不应该）让发送路径去等。
+   *
+   *  消费方是 `SessionManager.promptInner` 的复核分支（经 EngineAdapter 的可选成员
+   *  `commandsReady` 读取，本类不 import 通用层任何东西）。 */
+  readonly commandsReady: Promise<void>;
+  /** `commandsReady` 的 settle 口（一次性：resolve 后再调用无副作用；构造期赋值前
+   *  不可能有调用点 —— `refreshCommands` / `dispose` 的全部触发者都在 `start()` 之后）。 */
+  private markCommandsReady: (() => void) | undefined;
+  /** 最近一次**成功**归一化的注册表条目（含 `input.attachments` 声明）。
+   *  用途单一：派发前判断「这条命令声明接受附件吗」（见 command()）——
+   *  不保留这面声明就只能先把图读成 wire 块再被引擎以
+   *  `/<name> does not accept attachments` 拒掉（白付一次读盘 + 一次 RPC）。 */
+  private commandRegistry: DshCommandEntry[] = [];
+  /** 插件配置/组合变更（`plugin-manager/changed`）订阅 — 会话在线期内常驻。 */
+  private pluginsSignalUnsub: (() => void) | undefined;
+  /** 插件加载状态复读的代次（迟到响应作废，同 commandsEpoch）。 */
+  private pluginEpoch = 0;
+  /** 「插件配置已变更，请新建会话」是否已提示过 —— **每适配器实例一次**
+   *  （一次性提示：重复事件不得刷屏）。注意粒度：适配器实例可跨 server 代次
+   *  （`ensureLive` 换代只重订阅、不换实例），本字段**不随代次清零** —— 与
+   *  `reportedBundleFailures` 同一条纪律（换代不是刷屏的理由）。 */
+  private pluginsChangeNoticed = false;
+  /** 上一次已如实回声的**加载失败集合签名**（`名字:码` 排序拼接）。只有集合真的
+   *  变了才再报一条 —— 同一次故障反复投递不刷屏，改成另一组失败照常报（如实）。 */
+  private reportedBundleFailures: string | undefined;
   private turnDone: (() => void) | undefined;
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
@@ -259,6 +312,14 @@ export class DshAdapter implements EngineAdapter {
   private liveAttempt: { attemptId: string; text: string; thinking: string } | undefined;
   /** 本 step 实时帧是否已报过 usage（settlement 的 usage 只在没报过时兜底）。 */
   private liveUsageSeen = false;
+  /** 工具结果图片的读盘结果台账（attachmentId → data URL / 失败原因）。
+   *  内容寻址 ⇒ 同一 id 的字节永不改变，读一次就够；同一条结果被重投（断线补档 /
+   *  用户重放历史）时不再重复读盘，也让失败在同一代内稳定（不抖成「有时有图」）。
+   *  封顶 = `DSH_CARD_IMAGE_CACHE_MAX_BYTES`（**累计载荷字节**，不是条目数：单条最大
+   *  约 16 MiB data URL，「64 条」名义上界 ≈1 GiB 常驻，与真实用量无关）。 */
+  private readonly cardImages = new Map<string, { ok: true; dataUrl: string } | { ok: false; reason: DshCardImageFailure }>();
+  /** 台账已占的载荷字节（计入 `cardImages` 里的 data URL 长度；失败条目记 0）。 */
+  private cardImagePayloadBytes = 0;
 
   /** 回合用量账（三桶互斥 → 总上行 / 逐调用计数 / 上下文水位的唯一实现，
    *  见 `../turnUsage`）。usage chunk 每条 = 一次真实 API 调用；reasoning 不单列
@@ -359,6 +420,10 @@ export class DshAdapter implements EngineAdapter {
       { emit: (s) => this.emit({ type: 'background.status', ...s }) },
       { pendingChannel: false },
     );
+    // 首次命令目录落地信号（见字段注释）：resolve 一次即终态；后续再调用是 no-op。
+    this.commandsReady = new Promise<void>((resolve) => {
+      this.markCommandsReady = resolve;
+    });
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -462,6 +527,41 @@ export class DshAdapter implements EngineAdapter {
     }
 
     this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+
+    // 命令目录（斜杠菜单的引擎命令区）：会话就绪即拉一次并常驻订阅注册表变更信号。
+    // 订阅先于拉取 —— 建会话与插件装卸竞态时不会漏掉那条 commands/change。
+    // **不阻断启动**（U1 收口）：这条 RPC 最坏要等一整个控制面超时（15s），把它
+    // await 在 `session.status idle` 之前会把「会话可用」整整推迟一个超时窗。
+    // 目录是 best-effort 面：`followSnapshot` / `commands/change` / `eventsReset`
+    // 三条补拉都能自愈这次拉取（见 refreshCommands 的触发点），故此处发射后不管；
+    // 内部 try/catch 已把一切异常收敛成审计，不会形成 unhandled rejection。
+    this.commandsSignalUnsub?.();
+    this.commandsSignalUnsub = this.host.onCommandsChanged(() => void this.refreshCommands());
+    void this.refreshCommands();
+
+    // 插件状态回声（U3）：订阅插件配置变更信号（同样是"先订阅后复读"，竞态不丢那条
+    // 变更），再复读一次已选组合包的加载状态 —— 会话建起来时就已经有坏插件的场景，
+    // 只在建会话这一刻能看到（此后管理者编辑 patch 不发通知，只有 listBundles 能读出来）。
+    this.pluginsSignalUnsub?.();
+    this.pluginsSignalUnsub = this.host.onPluginsChanged(() => {
+      // **一次信号最多一条公告**（口径见 checkPluginHealth 的返回值）：健康面这次报出
+      // 了「配了没生效」的失败时，就不再补「配置已变更」—— 一条信号 = 一次用户动作，
+      // 两条公告同时落地只会让人不知道先信哪条；而且插件根本没加载起来时，「新建会话
+      // 才生效」还是误导（新会话救不了坏补丁/无 patch 的选择）。反过来，健康面没新料
+      // 可报（同一组失败复读 / 确实没失败 / 端点不可用）时，变更提示按**其自身**的
+      // 一次性去重独立成立 —— 它只是让位给更该看的那条，**在健康面无新料的信号上**
+      // 不会被吞掉。
+      //
+      // **边界（不普遍成立）**：若每条信号都携带**新的**失败集合，`checkPluginHealth`
+      // 每次都返回 true，本条就一直让位 —— 变更提示可被无限期压制，这是刻意的取舍
+      //（一次信号最多一条公告：插件起不来的解释比「要新建会话」更该先看，去重签名
+      // 本身也保证同一组失败不会刷屏）；代价是变更提示在这种持续变化下可能永远等不到。
+      void this.checkPluginHealth().then((reportedFailure) => {
+        if (!reportedFailure) this.noticePluginsChanged();
+      });
+    });
+    await this.checkPluginHealth();
+
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.sessionID };
   }
@@ -494,6 +594,17 @@ export class DshAdapter implements EngineAdapter {
     this.hostExitUnsub = undefined;
     this.catalogUnsub?.();
     this.catalogUnsub = undefined;
+    this.commandsSignalUnsub?.();
+    this.commandsSignalUnsub = undefined;
+    // 在途的命令目录拉取就此作废（迟到响应不得再 emit 到已销毁的会话）。
+    this.commandsEpoch++;
+    // 会话销毁即放行「首次目录落地」的等待者（U1T-1）：本代不会再有目录可等，
+    // 悬挂只会让首条命令白白吃满 SessionManager 的复核上限。
+    this.markCommandsReady?.();
+    this.pluginsSignalUnsub?.();
+    this.pluginsSignalUnsub = undefined;
+    // 在途的插件加载状态复读同样作废（会话关闭后不得再 emit 公告）。
+    this.pluginEpoch++;
     this.pendingApprovals.clear();
     this.questionFlows.clear();
     this.questionSteps.clear();
@@ -677,6 +788,17 @@ export class DshAdapter implements EngineAdapter {
     this.subscribe();
     if (this.explicitModel) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
     await this.assertPermissionPreset();
+    // 新代 = 新 agent：命令注册表按会话解析，必须重拉（旧代目录可能来自另一进程的
+    // 插件拓扑）。epoch 自增使旧代在途响应作废（见 refreshCommands）。
+    //
+    // 两条都是 best-effort 面，**不阻断**投递路径（对抗审核 minor 收口：串行 `await`
+    // 会在 server 换代后的首条 prompt 上最坏叠两条控制面超时 = +30s）。它们各自自带
+    // try/catch（不会逃逸成 unhandled rejection），目录与失败集也各自有 `commands/change`
+    // / 下次 ensureLive / SessionManager 的 1500ms 上限兜底。
+    void this.refreshCommands();
+    // 新代 = 新进程的插件拓扑：加载失败集合必须重读（旧代的结论不作数）。但**不**
+    // 重置去重签名 —— 集合没变就不重复弹（换代不该变成刷屏的理由）。
+    void this.checkPluginHealth();
   }
 
   /** 落定 Plan 态并广播（`plan/mode` 事件、follow 快照的 plan 投影、`/plan` 乐观写
@@ -707,6 +829,7 @@ export class DshAdapter implements EngineAdapter {
       case 'followSnapshot': {
         // 断档补齐：仅重连（已有 seq 台账）时回放快照里 seq 更大的事件；
         // 首次订阅不回放历史（本程序自有消息存储，回放会重复渲染）。
+        const firstOpen = this.lastSeq < 0;
         if (this.lastSeq >= 0) {
           for (const e of evt.events) this.onEvent(e);
         } else {
@@ -791,6 +914,10 @@ export class DshAdapter implements EngineAdapter {
             this.emit({ type: 'usage.update', used, size });
           }
         }
+        // 首订快照 = 服务端确认该会话已开通 —— 建会话后紧跟的那次 `commands/list` 可能
+        // 抢在 agent 就绪前失败（届时只留审计、目录为空），此处补拉一次封住该竞态。
+        // **重连快照不在此补**（lastSeq ≥ 0）：那条路已由 eventsReset 统一补拉，避免双拉。
+        if (firstOpen) void this.refreshCommands();
         return;
       }
       case 'turnStart':
@@ -942,6 +1069,13 @@ export class DshAdapter implements EngineAdapter {
         // 出账必须无条件且先于一切早退分支（契约 247）：漏一次 → id 永久泄漏 →
         // 守卫永久让位 → 回合收尾悬挂（只能等绝对上界兜底）。
         if (evt.callId) this.turnWatchdog.releaseTool(evt.callId);
+        // 图片台账同样**无条件前置**（同一纪律）：本帧下面有三处早退 —— 回合已终结/已取消
+        // （`!turnDone || cancelRequested`）、workflow 工具已认领（终态归 run-end 权威）、
+        // 子代理派发回执结算 —— 它们都不落卡。若把「protocol 层丢掉的畸形图片引用」的记账
+        // 留在落卡路径上，这三种帧的 dropped 就永远无人记，与「绝不静默蒸发」直接矛盾。
+        // （`evt.images` 不在此列：早退时整张卡都被抑制，图片与结果正文同命运，不是图片
+        //  独有的蒸发现象。）
+        this.accountDroppedImages(evt.droppedImages, evt.callId);
         if (!this.turnDone || this.cancelRequested) return;
         // 动态工作流的工具结算**不得**走通用收卡：
         //   · 已认领（run-start 到过）→ 运行树的终态由 `run-end` 权威写入，而 dsh 的
@@ -979,6 +1113,7 @@ export class DshAdapter implements EngineAdapter {
         // 必须原样留作「派发回执」（`receipt: true`），卡仍保持 in_progress 等结算通知。
         // 前台派发（`started foreground subagent…`）结果就是子代理正文，走普通卡。
         if (this.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
+        const images = this.cardImageDataUrls(evt.images, evt.callId);
         const settled = buildToolCard({
           turnId: this.turnId,
           toolCallId: evt.callId || syntheticCardId('result'),
@@ -987,6 +1122,7 @@ export class DshAdapter implements EngineAdapter {
             text: evt.text ? evt.text.slice(0, 20_000) : undefined,
             exitCode: meta ? (numOr(meta.exitCode) ?? undefined) : undefined,
             matches: meta ? (numOr(meta.total) ?? undefined) : undefined,
+            ...(images.length ? { images } : {}),
           }),
         });
         if (settled) this.emit(settled);
@@ -1100,6 +1236,10 @@ export class DshAdapter implements EngineAdapter {
           }
           this.questionFlows.delete(flow.uiId);
         }
+        // $events 流断线期间的 `commands/change` 广播已丢 —— 重连即重拉命令目录
+        //（官方客户端 `connection/reset` → `directory.resetConnected()` 同义）。
+        // 幂等：目录没变时只是多推一条同内容 commands.update。
+        void this.refreshCommands();
         return;
       }
       case 'streamError':
@@ -1174,6 +1314,74 @@ export class DshAdapter implements EngineAdapter {
    *                     （`hydrateSubagent`；逐格三态见 `@shared/engineCapabilities` 的
    *                     `SUBAGENT_CARD_FIELDS.dsh`）。
    */
+
+  /**
+   * 畸形图片引用（protocol 层判形状时丢的）的**无条件**出账 —— 调用点在 toolResult 的
+   * 早退分支之前（见那里的注释）：这些引用没有卡可挂，若不在此记账就真的蒸发了。
+   */
+  private accountDroppedImages(dropped: DshDroppedImage[] | undefined, callId: string): void {
+    const malformed = dropped?.length ?? 0;
+    if (!malformed) return;
+    compatAudit.record('dsh', 'parse-error', `tool/result images not rendered (${malformed} malformed refs)`, {
+      callId,
+      malformed,
+    });
+    log.warn('dsh', 'tool result images dropped', { sessionId: this.sessionID, callId, malformed });
+  }
+
+  /**
+   * 工具结果里的图片引用 → 卡面 `content.images`（data URL 数组，与其他引擎的
+   * 截图/generate_image 卡**同一载荷形态**，渲染层 `ToolImages` 原样消费）。
+   *
+   * 落卡三条：
+   *   · 读盘 / 摘要校验 / 类型嗅探 / 预算全在 `codec/dshCodec.dshImageRefToDataUrl`
+   *     （**唯一实现**，与跨引擎交接写实体时同一份附件根与 ID 形态；契约 202 不许这里
+   *     再拼一遍路径）；
+   *   · **契约 225 口径**：data URL 是图像本身、没有「截断」这回事 —— 单张过
+   *     `DSH_CARD_IMAGE_MAX_BYTES` 的图如实丢弃（不是截一半），卡照常出文字；
+   *   · **绝不入日志**：字节 / base64 / data URL 一律不落日志（AGENTS.md 日志规范），
+   *     留痕只记 attachmentId 前缀 + 声明元数据 + 失败原因（本方法的失败账与
+   *     `accountDroppedImages` 的畸形引用账是**两条**记录，各记各的口径）。
+   */
+  private cardImageDataUrls(refs: DshImageAttachmentRef[] | undefined, callId: string): string[] {
+    const home = this.opts.dshHome ?? dshHome();
+    const urls: string[] = [];
+    const failures: Array<{ id: string; mediaType: string; bytes: number; reason: DshCardImageFailure }> = [];
+    for (const ref of refs ?? []) {
+      // 内容寻址 ⇒ 同一 id 的字节不会变：同一代内读一次就够（重投帧不重复读盘，
+      // 失败也不抖成「有时有图」）。
+      let hit = this.cardImages.get(ref.attachmentId);
+      if (!hit) {
+        hit = dshImageRefToDataUrl(home, ref);
+        // 台账按**累计载荷字节**封顶（见 `DSH_CARD_IMAGE_CACHE_MAX_BYTES`）：超限即本代
+        // 不再缓存新条目（只是多读一次盘，不改变行为正确性）。
+        // **只缓存成功与「确定」的失败**（`invalid-id`/`too-large`/`corrupt`/`not-image`
+        // —— 重读一百次都是同一结论）；`missing`/`read-failed` 是**瞬态**面（实体可能
+        // 稍后才写出、盘可能临时不可读），缓存它们会把一次竞态固化成整代会话的假 missing
+        //（对抗审核 minor 收口）。代价：同代重投帧对这两类会再读一次盘。
+        const definitive = hit.ok || (hit.reason !== 'missing' && hit.reason !== 'read-failed');
+        const cost = hit.ok ? hit.dataUrl.length : 0;
+        if (definitive && this.cardImagePayloadBytes + cost <= DSH_CARD_IMAGE_CACHE_MAX_BYTES) {
+          this.cardImages.set(ref.attachmentId, hit);
+          this.cardImagePayloadBytes += cost;
+        }
+      }
+      if (hit.ok) urls.push(hit.dataUrl);
+      else failures.push({ id: ref.attachmentId.slice(0, 24), mediaType: ref.mediaType, bytes: ref.bytes, reason: hit.reason });
+    }
+    if (failures.length) {
+      compatAudit.record(
+        'dsh',
+        'parse-error',
+        `tool/result images not rendered (${failures.length} unreadable/malformed)`,
+        // 只记元数据：**没有字节、没有 base64、没有 data URL**。
+        { callId, failures },
+      );
+      log.warn('dsh', 'tool result images dropped', { sessionId: this.sessionID, callId, failures });
+    }
+    return urls;
+  }
+
   private openSubagentCard(callId: string, name: string, argsText: string): void {
     if (!callId) return;
     const parsed = parseJsonObject(argsText);
@@ -2375,17 +2583,277 @@ export class DshAdapter implements EngineAdapter {
   }
 
   /**
+   * 命令目录拉取（Typert Remote `commands/list(agentId)` → `commands.update`）。
+   *
+   * 口径（对齐 dsh 官方 `ui-commands` 的会话级目录）：
+   * - **失败保留旧目录**：链路/RPC 失败只审计、不广播空 —— 「拉不到」≠「没有命令」，
+   *   推空会把菜单里的引擎命令整片抹掉，且用户分不清是引擎没了还是插件没了；
+   * - **畸形载荷**（整包非数组）同样只审计不广播；条目级畸形丢弃并计数，其余照常下发；
+   * - **空清单是合法结果**，照常下发（引擎确实没注册命令）；
+   * - **epoch 守卫**：响应落地时若已换代（更晚的重拉 / 会话已销毁 / 换了 agent id）
+   *   即丢弃 —— 迟到帧不得覆盖新目录（官方 directory 的 epoch guard 同义）。
+   */
+  private async refreshCommands(): Promise<void> {
+    /** 本次拉取的代次（0 = 根本没发起）。只有当代才有资格放行 `commandsReady`。 */
+    let epoch = 0;
+    /** 本次拉取针对的会话 id —— 与 epoch **同判**：`ensureLive` 的换代窗口里 `sessionID`
+     *  已经改、`commandsEpoch` 还没 bump，此时旧代响应会走 `sessionID !== sid` 早退，
+     *  但 `epoch === commandsEpoch` 仍成立 → 必须同样不放行（对抗审核 nit 收口）。 */
+    let sid = '';
+    try {
+      if (this.disposed || !this.sessionID) return;
+      sid = this.sessionID;
+      try {
+        const conn = this.host.conn();
+        if (!conn) return; // 宿主未就绪：startInner / ensureLive 在就绪后必再拉一次
+        epoch = ++this.commandsEpoch;
+        const call = await dshRpc(conn, COMMANDS_LIST_ENDPOINT, commandsListArgs(sid), DSH_CONTROL_TIMEOUT_MS).catch(
+          (err): { ok: false; transport: string } => ({ ok: false, transport: err instanceof Error ? err.message : String(err) }),
+        );
+        if (epoch !== this.commandsEpoch || this.disposed || this.sessionID !== sid) return;
+        if (!call.ok) {
+          const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+          log.warn('dsh', 'commands/list failed — previous directory kept', { sessionId: sid, message });
+          compatAudit.record('dsh', 'rejected-method', 'commands/list', message);
+          return;
+        }
+        const parsed = parseCommandList(call.value);
+        if (!parsed.ok) {
+          log.warn('dsh', 'commands/list malformed — previous directory kept', { sessionId: sid, reason: parsed.reason });
+          compatAudit.record('dsh', 'parse-error', 'commands/list:value', parsed.reason);
+          return;
+        }
+        if (parsed.dropped) {
+          // 条目级畸形：如实记账（可能正是上游描述符字段改名 —— 静默丢弃会让命令凭空消失）。
+          compatAudit.record('dsh', 'parse-error', 'commands/list:item', `dropped ${parsed.dropped} malformed descriptor(s)`);
+          log.warn('dsh', 'commands/list dropped malformed descriptors', { sessionId: sid, dropped: parsed.dropped });
+        }
+        // 目录**落地**才换本端台账（失败/畸形路径都已 return，旧台账与旧目录同代保留
+        // —— 附件支持声明与菜单目录必须同源，不得一新一旧）。
+        this.commandRegistry = parsed.commands;
+        this.emit({ type: 'commands.update', commands: parsed.commands });
+        log.info('dsh', 'command registry fetched', { sessionId: sid, commands: parsed.commands.length });
+      } catch (err) {
+        // 本方法有多个 `void this.refreshCommands()` 触发点（信号/快照），异常逃逸即成
+        // unhandled rejection —— 一律归一为审计后再吞（命令目录是 best-effort 面，
+        // 不得反过来影响会话链路）。**可达出口**：`host.conn()` 自身抛错（宿主进程
+        // 切换期的竞态）不经过 `dshRpc`（它只把链路失败折成 `ok:false`），只会落到
+        // 这里；回归见 DshAdapter.command.test.ts 的「conn 抛错」用例。
+        const message = err instanceof Error ? err.message : String(err);
+        log.warn('dsh', 'commands/list threw', { sessionId: sid, message });
+        compatAudit.record('dsh', 'rejected-method', 'commands/list', message);
+      }
+    } finally {
+      // 放行条件（对抗审核 minor + nit 收口）：只认**未被作废**的那一代 —— 被
+      // `commands/change` 或换代超越的那次若也放行，闸门会在新目录落地前开闸，首条
+      // `/命令` 又回落文本投递。`sessionID === sid` 是与 epoch 同判的第二项：换代窗口里
+      // `sessionID` 已改而 epoch 未 bump，旧代响应会以 `sessionID !== sid` 早退，若只看
+      // epoch 就会误放行。`epoch === 0`（未就绪 / 已销毁：根本没发起）同样不放行 ——
+      // startInner / ensureLive / dispose 各有自己的出口，SessionManager 侧还有 1500ms 上限。
+      if (epoch !== 0 && epoch === this.commandsEpoch && this.sessionID === sid) this.markCommandsReady?.();
+    }
+  }
+
+  /**
+   * 插件配置变更的**一次性**提示（U3-a）。
+   *
+   * 触发：宿主级 `plugin-manager/changed`（管理器每次操作收尾都发）。
+   * 为什么文案是「新建会话」而不是「已生效」：dsh 的 preset 组合与插件拓扑对
+   * **已存在的 Agent 稳定**，新 Agent 才用新定义
+   * （`packages/preset/agent-preset/README.md`："A live Agent's composition stays
+   * stable; new Agents can use an updated definition"）—— 已开着的会话按旧拓扑运行，
+   * 新工具/新命令只有新会话才拿得到。
+   *
+   * 一次性：本会话一代只发一条（`pluginsChangeNoticed`），重复事件不再刷屏；
+   * 事件会落一条 system 公告（翻旧对话时它解释了「这个会话为什么没有新工具」，
+   * 属会话事实，不是瞬态点击回执 —— 契约 306 的保留面）。
+   *
+   * **投放时机**：由插件信号处理者裁定 —— 同一次信号里若 `checkPluginHealth` 刚投递了
+   * 「配了没生效」的失败公告，本条让位（一次信号最多一条公告）；让位只影响这一次，
+   * `pluginsChangeNoticed` 不动，**健康面无新料**的下一条信号仍会把它投出去
+   *（每条信号都带新失败集合时不成立，见插件信号处理者的边界注释）。
+   */
+  private noticePluginsChanged(): void {
+    if (this.disposed || this.pluginsChangeNoticed) return;
+    this.pluginsChangeNoticed = true;
+    this.emit({
+      type: 'system.notice',
+      turnId: -1,
+      text: L(
+        '插件配置已变更：已打开的会话沿用原插件组合，新工具/新命令要新建会话才生效。',
+        'Plugin configuration changed: this open session keeps its previous plugin composition — start a new session to pick up new tools or commands.',
+      ),
+    });
+  }
+
+  /**
+   * 插件加载失败**如实回声**（U3-b）—— 只读 `pluginManager/listBundles`，不猜。
+   *
+   * 判据（不靠字符串启发式）：`BundleInfo.enabled && error` = 用户**配了这个组合包、
+   * 它却没加载成功**（README.zh.md：「已选择但无法加载的组合包仍会出现在 listBundles
+   * 中，并携带 error；enabled 表示保存的选择，不代表加载成功」）。
+   *
+   * `not-bundle` 的归属（以 dsh 侧源码裁定，不按字面猜）：它是**被选中的名字没有组合包
+   * patch** 时的回声（packages/boot/plugin-manager/src/index.ts:277 「A dependency without
+   * a bundle patch is listed, as a `not-bundle` problem, only while it is selected」、
+   * :310 只有 `enabled` 才附 `{code:'not-bundle'}`）—— 即「用户配了、它起不来」，属本判据
+   * 的**应报**面，故 `enabled && not-bundle` 照报。同一码也会挂在**未选中**的官方按需目录
+   * 项上（:327 对 `offered !== undefined` 的条目无条件附诊断，此时 enabled=false）——那是
+   * 管理面诊断（「这条为什么启不了」），报成加载失败才是谎报，故按 `enabled` 剔除。
+   * **判据是 `enabled` 这一个字段，不是按错误码分类**。
+   *
+   * 能力缺失不是故障：宿主未挂 plugin-manager 服务时端点会以错误回执拒绝
+   *（minimal 等未启用 `tool-plugin-manager` 的 preset）—— 按 rejected-method
+   * 记审计（引擎兼容性诊断里可见），**不**给用户弹「插件坏了」的谎报。
+   *
+   * 去重按**失败集合签名**：同一组失败反复投递只报一次；换成另一组照常报（如实）。
+   * 迟到响应按代次作废（会话关闭/换代后不得再 emit）。
+   *
+   * @returns 本次是否**刚**投递了失败公告（true 仅当签名变化且非空）—— 唯一用途是让
+   * 插件信号处理者裁定「一次信号最多一条公告」：true = 别再加「配置已变更」。其余一切
+   * 出口（未就绪/端点不可用/载荷畸形/同一组失败/已恢复/异常）一律 false。
+   */
+  private async checkPluginHealth(): Promise<boolean> {
+    if (this.disposed || !this.sessionID) return false;
+    const sid = this.sessionID;
+    try {
+      const conn = this.host.conn();
+      if (!conn) return false; // 宿主未就绪：startInner 在就绪后必再跑一次
+      const epoch = ++this.pluginEpoch;
+      // listBundles 无参（Typert Remote `pluginManager/listBundles()`）。
+      const call = await dshRpc(conn, PLUGIN_BUNDLES_LIST_ENDPOINT, {}, DSH_CONTROL_TIMEOUT_MS).catch(
+        (err): { ok: false; transport: string } => ({ ok: false, transport: err instanceof Error ? err.message : String(err) }),
+      );
+      if (epoch !== this.pluginEpoch || this.disposed || this.sessionID !== sid) return false;
+      if (!call.ok) {
+        const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+        log.warn('dsh', 'pluginManager/listBundles unavailable — plugin load state not echoed', { sessionId: sid, message });
+        compatAudit.record('dsh', 'rejected-method', PLUGIN_BUNDLES_LIST_ENDPOINT, message);
+        return false;
+      }
+      const parsed = parseBundleList(call.value);
+      if (!parsed.ok) {
+        log.warn('dsh', 'pluginManager/listBundles malformed — load state not echoed', { sessionId: sid, reason: parsed.reason });
+        compatAudit.record('dsh', 'parse-error', `${PLUGIN_BUNDLES_LIST_ENDPOINT}:value`, parsed.reason);
+        return false;
+      }
+      const signature = parsed.failed
+        .map((b) => `${b.name}:${b.code}`)
+        .sort()
+        .join(',');
+      if (signature === this.reportedBundleFailures) return false; // 同一组失败：不重复投递
+      this.reportedBundleFailures = signature;
+      if (!signature) return false; // 已恢复（或确无失败）：不报「都好了」的噪声
+      const names = parsed.failed.map((b) => b.name).join('、');
+      this.emit({
+        type: 'system.notice',
+        turnId: -1,
+        text: L(
+          `插件加载失败：${names}。已在 dsh 配置里启用的插件未能生效，请检查该插件的说明或 dsh 的输出。`,
+          `Plugin failed to load: ${names}. The plugin enabled in your dsh configuration did not take effect — check the plugin's notes or the dsh output.`,
+        ),
+      });
+      log.warn('dsh', 'configured plugin bundles failed to load', { sessionId: sid, failed: signature });
+      // 诊断面板留痕：这是一次「已配置能力未生效」，与 rejected-method 同族（用户侧
+      // 已由上面的公告如实告知，这里只为维护者区分「插件没加载」与「协议漂移」）。
+      compatAudit.record('dsh', 'rejected-method', `plugin-load-failed:${signature}`, signature);
+      return true;
+    } catch (err) {
+      // 本方法有多个触发点（startInner / 插件信号），异常逃逸即 unhandled rejection
+      // —— 归一为审计（加载状态回声是 best-effort 面，不得影响会话链路）。
+      const message = err instanceof Error ? err.message : String(err);
+      log.warn('dsh', 'pluginManager/listBundles threw', { sessionId: sid, message });
+      compatAudit.record('dsh', 'rejected-method', PLUGIN_BUNDLES_LIST_ENDPOINT, message);
+      return false;
+    }
+  }
+
+  /**
+   * 引擎命令回合 —— 斜杠菜单里引擎注册表来的命令（`kind='builtin'`）经此派发
+   * `commands/execute`（SessionManager 发送侧路由按 `EngineAdapter.command` 能力面
+   * 选中本方法，见 slashService.routeSlashPrompt）。
+   *
+   * 与 `/goal`、`/compact`、`/plan` **共用 `runSlashCommand` 的同一条 RPC 与错误口径**：
+   * 链路失败 / 未注册 / 引擎拒绝三类都如实上抛，绝不假装成功。
+   *
+   * @param name 命令名（不含前导 `/`；调用方已按注册表描述符的权威拼写归一）。
+   * @param args 命令后的自由文本。
+   * @param attachments 本地附件路径：图片按 wire 的 `submittedAttachments` 内联
+   *   （`{type:'image'} & EncodedImageAttachment`，与 prompt 的 image part 同形）；
+   *   非图片按 `[附件] <路径>` 追加到命令行尾部（与 buildContent 同口径 —— dsh 的
+   *   `{type:'file'}` 需要服务端 staged receipt，本端无该通道，不伪造 receiptId）。
+   *   **闸门只对「可内联的图片」生效**：该命令未声明 `input.attachments` 时，
+   *   带图在派发前就地拒绝；纯非图片附件（PDF 等走 `[附件] <路径>` 文本追加、
+   *   根本不进 `submittedAttachments`）照常派发 —— 引擎侧的 `input.attachments`
+   *   判据看的正是 wire 提交的附件，文本追加不在其内，本端不得比引擎更严（见下）。
+   */
+  async command(name: string, args: string, attachments?: string[]): Promise<void> {
+    const bare = name.replace(/^\//, '');
+    // 附件分流与闸门共用**同一次**读盘结果：`submitted` 进 wire、`pathNotes` 进命令行
+    // 文本——分流口径只算一遍，避免闸门判据与实际上送内容各读各的（读两次还可能
+    // 出现「闸门放行、上送为空」的错位）。
+    const submitted: Array<Record<string, unknown>> = [];
+    const pathNotes: string[] = [];
+    for (const path of attachments ?? []) {
+      const img = readInlineImage(path);
+      if (img) submitted.push({ type: 'image', mediaType: img.mediaType, data: img.data, name: basename(path) });
+      else pathNotes.push(path);
+    }
+    if (submitted.length) {
+      // 附件准入闸门（U1 收口）：引擎协议把附件准入放在 executor（`commands.execute`
+      // 里 `input.attachments !== true` 即结算成 `/<name> does not accept attachments`），
+      // 本端若把声明丢掉，就会白读一遍图、白发一次 RPC 才知道被拒。注册表里有该条目
+      // 且未声明 → 就地如实报错（**同一条判据、同一句口径**，不另造文案）。
+      // 注册表里**没有**该条目 = 本端无从判断（未拉取/条目刚被插件撤销），此时不猜、
+      // 放行给引擎仲裁 —— 引擎的拒绝文案同样会如实上抛。
+      //
+      // **闸门只看 `submitted`（可内联图片），不看 `attachments?.length`**（U1T-3 收口）：
+      // 引擎的准入判据是 **wire 提交的附件**（`submittedAttachments`），非图片走
+      // `[附件] <路径>` 文本追加、压根不提交，引擎不会因此拒。按 `attachments?.length`
+      // 一刀切会把「给 /feedback 附一份 PDF 路径」也拒掉，比引擎口径更严 —— 用户看到
+      // 的拒绝在引擎里本不会发生（本端自造的假拒绝）。
+      const entry = this.commandRegistry.find((c) => c.name.replace(/^\//, '').trim().toLowerCase() === bare.toLowerCase());
+      if (entry && entry.attachments !== true) {
+        throw new Error(
+          L(`dsh 命令 /${bare} 不接受附件（该命令未声明 input.attachments）`, `dsh command /${bare} does not accept attachments`),
+        );
+      }
+    }
+    const line = `/${bare}${args ? ` ${args}` : ''}`;
+    const full = pathNotes.length ? [line, ...pathNotes.map((p) => `[附件] ${p}`)].join('\n') : line;
+    // receipt：本方法派发的命令**只靠回执表达结果**（无 GoalBar/压缩卡那样的结构化
+    // 回传面），成功回执文本经 system.notice 如实投影 —— 否则 /feedback 这类命令
+    // 表现为「点了没反应」（见 protocol.ts 静默表注释：command/run|command/done
+    // 继续静默的依据正是这里把回执接了出来）。
+    await this.runSlashCommand(full, `/${bare}`, { attachments: submitted, receipt: true });
+  }
+
+  /**
    * 发一条斜杠命令并解析回执（`/goal`、`/compact`、`/plan` 共用；失败按 compatAudit
    * 记账，与 `assertPermissionPreset` 同口径）。
    * @param line 完整命令行（含前导 `/`）。
    * @param label 记账与报错用的命令名（如 `/goal`）。
    * @param opts.timeoutMs 该命令的合理时限（缺省 = 控制面超时）。
    * @param opts.notFound 未注册时的文案（缺省 = 通用「未注册」；压缩要说明 preset 差异）。
+   * @param opts.attachments 随命令提交的附件（图片内联块；缺省 `[]`）。
+   * @param opts.receipt 成功回执文本是否经 `system.notice` 投影（缺省 false）。
+   *   `/goal`、`/compact`、`/plan` 有各自的一等状态面（GoalBar / 压缩卡 / 模式芯片）
+   *   且其回执是「用户刚点的那一下」的瞬态确认（契约 306），故不投影；只有注册表
+   *   命令（`command()`）没有别的结果表达面，才需要这条公告。
    */
-  private async runSlashCommand(line: string, label: string, opts: { timeoutMs?: number; notFound?: string } = {}): Promise<void> {
+  private async runSlashCommand(
+    line: string,
+    label: string,
+    opts: { timeoutMs?: number; notFound?: string; attachments?: Array<Record<string, unknown>>; receipt?: boolean } = {},
+  ): Promise<void> {
     const conn = this.host.conn();
     if (!conn) throw new Error(L('dsh 宿主未就绪', 'dsh host is not ready'));
-    const call = await dshRpc(conn, COMMANDS_EXECUTE_ENDPOINT, commandsExecuteArgs(this.sessionID, line), opts.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS);
+    const call = await dshRpc(
+      conn,
+      COMMANDS_EXECUTE_ENDPOINT,
+      commandsExecuteArgs(this.sessionID, line, opts.attachments ?? []),
+      opts.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS,
+    );
     if (!call.ok) {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
       compatAudit.record('dsh', 'rejected-method', `commands/execute(${label})`, message);
@@ -2402,6 +2870,12 @@ export class DshAdapter implements EngineAdapter {
       // 引擎拒绝（如 /goal blocked 时不允许 resume、/compact 时 agent 非空闲）：
       // 文案是引擎给的且人类可读，原样上抛给 UI。
       throw new Error(exec.text || L(`${label} 被引擎拒绝`, `${label} was refused by the engine`));
+    }
+    // 成功回执（引擎给的是人类可读文案，原样投影，不做二次措辞；引擎没给文本
+    // 就不发空公告 —— 「没有回执」与「回执为空」都不是失败）。
+    const receipt = (exec.text ?? '').trim();
+    if (opts.receipt && receipt) {
+      this.emit({ type: 'system.notice', turnId: -1, text: receipt });
     }
   }
 

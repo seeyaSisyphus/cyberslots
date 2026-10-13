@@ -143,14 +143,14 @@
  * 失败一律抛出（调用方回落文本种子 + compatAudit + log）。
  */
 
-import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
 
 import { dshHome, dshNativeHandoverAvailable, dshNativeHandoverRefusal, peekDshVersion, MIN_DSH_VERSION_FOR_NATIVE_HANDOVER } from '../dsh/resolveDsh';
-import { collectNativeImages, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
+import { collectNativeImages, parseRasterImage, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGES } from './inlineImages';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源，见该文件头）。dsh 的落位是**降级
 // 形态**（无子代理工具 → 注记 + 命令文本 + 配对回执），见 dshSubagentCommand 与
@@ -640,6 +640,113 @@ export function dshAttachmentRoot(home: string): string {
 /** 一张图片实体的绝对路径（与源码 `normalizedImagePath(root, ref)` 同构）。 */
 export function dshAttachmentObjectPath(home: string, sha256: string): string {
   return join(dshAttachmentRoot(home), 'objects', sha256.slice(0, 2), sha256);
+}
+
+/** 附件 id 的**唯一**格式（源码 `attachment-local/src/store.ts` 的 `ID_PATTERN`）。 */
+const DSH_ATTACHMENT_ID_PATTERN = /^sha256:([a-f0-9]{64})$/;
+
+/**
+ * 工具卡图片的**单张字节上限**（3 × 引擎归一路上限 `DSH_MAX_IMAGE_BYTES` = 12 MiB）。
+ *
+ * 数字**绑真源**（不再写死 12MiB 字面量）：引擎的附件准入/归一化目标上限就是
+ * `DSH_MAX_IMAGE_BYTES`（4 MiB，见本文件顶部那三条预算）；卡面这条是**我们自己的内存与
+ * IPC 开销**上界（卡面图片以 data URL 随帧下发，渲染层 `ToolImages` 只接 data URL /
+ * 路径字符串，base64 膨胀 4/3），故取真源的固定倍数、随真源一起漂移（契约 202）。
+ *
+ * 为什么不是 1×（= 归一路上限）：归一化在「质量阶梯全部超限」时**保留最小的那一份**
+ * （`attachment-local/src/normalization.ts` → `encodeFirstWithinLimit` →
+ * `isExhaustedEncoding.smallest`），即引擎**真会**发布略超 maxBytes 的实体；取等值会
+ * 误伤这类合法附件。3× 是留量，同时把单帧规模封在 ~16 MiB 字符串。
+ *
+ * 可达性如实说明：真实 dsh 附件（过归一路径写出的）除上述穷尽路径外都 ≤ 4 MiB，故本
+ * 闸门实测只能靠**人为造的大实体**触发（用例即如此）—— 它挡的不是「引擎会不会重编码」，
+ * 而是「别把超过预算的实体整份读进内存再 base64 一遍」；超限如实丢弃并计数（不静默：
+ * 调用方记账，卡照常出文字）。
+ */
+export const DSH_CARD_IMAGE_MAX_BYTES = 3 * DSH_MAX_IMAGE_BYTES;
+
+/**
+ * 卡面图片台账的累计**载荷字节**上界（8 × `DSH_MAX_IMAGE_BYTES` = 32 MiB）。
+ *
+ * 为什么按字节而不是条目数封顶：台账是纯内存缓存，单条最大约 16 MiB data URL
+ * （12 MiB × 4/3），「64 条」的名义上界 ≈1 GiB 常驻，与真实用量无关。超出的条目本代
+ * 不再缓存 —— 只是重投帧多读一次盘（内容寻址 ⇒ 同一 id 字节不变），不改变任何行为
+ * 正确性。计入口径 = data URL 字符串长度（纯 ASCII，V8 按单字节串驻留，length ≈ 驻留
+ * 字节数）。
+ *
+ * **边界（如实声明）**：本上界只管**常驻**载荷字节，**不管**两件事 ——
+ * ① 单帧瞬时构造（`DSH_MAX_IMAGES` × 单张上限的 data URL 会在一次投递里同时存在于内存，
+ *    与台账是否命中无关）；② 失败条目的**条目数**（失败载荷为 0，仍入 `cardImages`，
+ *    故 Map 条目数没有字节意义上的上界）。要硬上界就得再加一层「失败条目数上限 / 单帧
+ *    预算」，本实现刻意不做（那会把「读盘结果不抖」换掉）。
+ */
+export const DSH_CARD_IMAGE_CACHE_MAX_BYTES = 8 * DSH_MAX_IMAGE_BYTES;
+
+/** 读盘落卡的失败口径（调用方按它如实降级 + 记账；**绝不**抛出去打死回合）。 */
+export type DshCardImageFailure = 'invalid-id' | 'missing' | 'too-large' | 'read-failed' | 'not-image' | 'corrupt';
+
+export interface DshCardImageRef {
+  attachmentId: string;
+  /** 引用里声明的 mediaType（**不采信**为输出类型 —— 见返回值说明）。 */
+  mediaType: string;
+}
+
+/**
+ * 工具结果里的图片引用 → 卡面用的 data URL（工具卡 `content.images` 的既有载荷形态）。
+ *
+ * 三件事都在这里一次做完，调用方（dsh 适配器）不再拼路径、不再嗅探：
+ *   · **读盘**：`<DSH_HOME>/attachments/v1/objects/<sha[:2]>/<sha>`（与源码
+ *     `normalizedImagePath` 同构，只走内容寻址的规范名，绝不按引用里的展示名找文件）；
+ *   · **类型以字节为准**：`imagePayload.parseRasterImage` 是四条内联通道共用的**单一**
+ *     嗅探实现（png/gif/webp/jpeg）—— 引用里的 mediaType 只用来决定「像不像图」，
+ *     输出 URL 的类型取嗅探结果（声明与字节不符时绝不撒谎）；
+ *   · **预算闸门**：先 `statSync` 后读，超 `DSH_CARD_IMAGE_MAX_BYTES` 直接判 too-large，
+ *     不把大实体整份读进内存；
+ *   · **摘要校验**：读完先核 `sha256(字节) === 引用里的 sha`（与引擎权威读
+ *     `attachment-local/src/store.ts` 的 `readImageFile` 同一条 `ATTACHMENT_CORRUPT`
+ *     口径）—— 内容寻址的目录名即摘要，摘要不符说明实体被截断/篡改，此时**不能**把
+ *     坏字节当图下发。**如实标注分叉**：引擎随后还会逐项核对引用里的
+ *     mediaType/bytes/width/height，我们**刻意不核**（读侧只认实体字节与嗅探结果，
+ *     写侧才是那些声明值的守卫点；见 `DshAdapter.images.test.ts` 的同名用例）。
+ *
+ * 失败一律返回 reason（**不抛**）：工具结果里的一张坏图不该打死整个回合 —— 调用方
+ * 如实降级（卡照常出文字）并记账。
+ */
+export function dshImageRefToDataUrl(
+  home: string,
+  ref: DshCardImageRef,
+): { ok: true; dataUrl: string } | { ok: false; reason: DshCardImageFailure } {
+  const sha256 = DSH_ATTACHMENT_ID_PATTERN.exec(ref.attachmentId)?.[1];
+  if (!sha256) return { ok: false, reason: 'invalid-id' };
+  const path = dshAttachmentObjectPath(home, sha256);
+  let size: number;
+  try {
+    size = statSync(path).size;
+  } catch (err) {
+    // 「读不到」与「确实没有」的二分（对抗审核 minor 收口）：只有 `ENOENT` 才是「引擎
+    // 没有这个实体」，`EACCES`/`ELOOP`/`ENOTDIR` 等属**读失败** —— 两者都如实降级并
+    // 记账，但审计口径不许混（另两处二分：命令目录 `parseCommandList`、插件清单
+    // `parseBundleList`）。
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return { ok: false, reason: code === 'ENOENT' ? 'missing' : 'read-failed' };
+  }
+  if (size > DSH_CARD_IMAGE_MAX_BYTES) return { ok: false, reason: 'too-large' };
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(path);
+  } catch (err) {
+    // 与 `statSync` 同源分流（对抗审核 nit 收口）：`stat` 之后实体被删 → `ENOENT`，
+    // 语义同样是「确实没有」；其余 errno 才是读失败。两者都不入台账缓存。
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return { ok: false, reason: code === 'ENOENT' ? 'missing' : 'read-failed' };
+  }
+  // `stat` 与 `read` 之间实体仍可能被替换/增长（TOCTOU，对抗审核 nit）：按**真实读到的
+  // 字节数**再判一次闸门，否则「先 stat 判大小」只挡住了 stat 那一刻的小实体。
+  if (bytes.byteLength > DSH_CARD_IMAGE_MAX_BYTES) return { ok: false, reason: 'too-large' };
+  if (createHash('sha256').update(bytes).digest('hex') !== sha256) return { ok: false, reason: 'corrupt' };
+  const info = parseRasterImage(bytes);
+  if (!info) return { ok: false, reason: 'not-image' };
+  return { ok: true, dataUrl: `data:${info.mediaType};base64,${bytes.toString('base64')}` };
 }
 
 /** home 归一（Windows 大小写不敏感 + 相对路径先解析）—— 只用于**比较**，不用于拼接。 */
