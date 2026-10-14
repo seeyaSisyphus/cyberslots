@@ -22,6 +22,7 @@ import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
 import type { RemoteSelectionRef } from '@shared/remote';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
+import { computerUseSessionSupported } from '../computer/platform';
 import { pathBaseName } from '@shared/remote';
 import type {
   PublicSettings,
@@ -726,9 +727,11 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     ompHiddenModels: s.ompHiddenModels ?? [],
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
+    // computerEnabled 叠加平台能力门禁（与 ScreencastHub 同一真源）——平台不支持时
+    // 不下发死入口（否则手机端显示「桌面」页签但永远选不出源，卡在等待画面）。
     screencast: {
       browserEnabled: s.browserUse.enabled,
-      computerEnabled: s.computerUse,
+      computerEnabled: s.computerUse && computerUseSessionSupported(),
       inputEnabled: s.remote?.screencastInput?.enabled !== false,
       pinSet: typeof s.remote?.screencastInput?.pinHash === 'string' && typeof s.remote?.screencastInput?.pinSalt === 'string',
       ttlMin: sanitizeScreencastPinTtlMin(s.remote?.screencastInput?.ttlMin),

@@ -127,6 +127,13 @@
 - **实时执行动态嵌入（`LiveTicker.tsx`）**：
   - 在画面下方或折叠面板中内嵌 `LiveTicker`，与消息流 `mergeStreamEcho` 同步展示 AI 当前思考状态与正在执行的工具名称，画面与 Agent 思考同屏可读。
 
+### 3.4 平台能力门禁单一真源（computer 源 Linux 解禁 · 跨端死入口根除）
+
+- **缺陷与根因（功能设计遗漏）**：`ScreencastHub.kindAvailable` 的 computer 源门禁自功能首提交起硬编码 `process.platform === 'win32'`（当时 computer use 仅 Windows）；后续 computer use 支持 Linux(X11) 时该门禁未同步，且跨端能力投影 `computerEnabled` 直接透传 `settings.computerUse` 不做平台过滤 —— Linux 上手机端显示「桌面」页签，订阅成功却永远选不出源（`paused/unavailable` 无出口，前端按等待卡渲染），卡死在「等待画面源…」。CI 全量跑在 Windows，仓库自带 `screencastHub` 单测在 Linux 上 3 条红（假定 computer 源可用、未 mock 平台），是同一缺陷的第二个信号。
+- **改法（单一真源 + 三处消费点）**：新增 `src/main/computer/platform.ts` —— `computerUseSessionSupported()`（win32 全量 / Linux 仅 X11 会话：Wayland 硬拒 + `DISPLAY` 必需 / 其余平台不支持）＋ `isWaylandSession` / `hasX11Display` 谓词；`screencastHub.kindAvailable('computer')` 改走该真源；`settingsProjection` 的 `computerEnabled` 叠加同一门禁（平台不支持不下发死入口）；`ComputerHost.planLinuxSidecar` 的 Wayland/DISPLAY 预检同口径共用谓词。
+- **测试**：新增 `platform.test.ts`（平台 × 会话全组合）；`screencastHub.test.ts` / `settingsProjection.test.ts` 平台门禁 mock 化（不再依赖宿主平台；修复前本机 Linux 3 条红 → 绿）并各补「平台不支持」反向用例。
+- **真机验证**：本机 X11 会话按 `ComputerService` 同路径跑 `desktopCapturer`，抓到 1920x1080 主屏非空帧（JPEG ~30KB）；`npm run typecheck` 全链通过；定向 4 文件 61 例全绿。
+
 ---
 
 ## 4. 关键接口、数据结构与协议 SSOT
@@ -189,6 +196,9 @@ export interface RemoteScreencastInputParams {
 
 在 `AGENTS.md` 移动端无硬线/无生硬嵌套框一体化规范中沉淀第 44 条：
 - **移动端画面观测层零权限 CSS 横屏与双端钟差消除（强制）**：全屏画面观测（`LiveScreenOverlay`）横屏严禁依赖 `requestFullscreen` 与 `screen.orientation.lock`（在 iOS/非 PWA/系统方向锁下必挂且伴随系统提示弹窗），必须采用容器宽高互换与 `rotate(90deg)` 的纯 CSS 旋转方案铺满长边；手势落点、捏合平移与滚轮注入坐标必须同步执行逆旋转变换（$R(-90^\circ)$）防触控错位；手机物理旋转进入真横屏时自动退出 CSS 旋转防双重旋转；跨设备帧延迟计算严禁裸减时钟（双端非 NTP 对齐会产生负数延迟或误判超时丢帧），必须以观测到的最小滞后为动态物理基线（`skewRef`）做归零对齐，有效延迟与降级统计恒严格计算为 $\max(0, \text{rawLag} - \text{skewRef})$。
+
+在 `docs/agents/remote.md` 沉淀第 406 条契约（2026-10-14）：
+- **跨端画面观测的 computer 源平台门禁必须与 computer use 平台能力单一真源同源（强制）**：`ScreencastHub.kindAvailable` 的源判定、跨端能力投影 `PublicScreencastSettings.computerEnabled` 与桌面侧车预检必须共用 `src/main/computer/platform.ts`（win32 全量 / Linux 仅 X11 会话 / 其余平台不支持），严禁单点硬编码平台；能力投影与源选择同源 —— 平台不支持时不下发死入口，支持时保证订阅即出源。
 
 ---
 

@@ -72,6 +72,21 @@ function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
   } as unknown as AppSettings;
 }
 
+describe('toPublicSettings — 画面观测能力投影', () => {
+  afterEach(() => {
+    platformGate.supported = true;
+  });
+
+  it('computerEnabled = computerUse 开关 ∧ 平台能力（平台不支持时不下发死入口）', () => {
+    platformGate.supported = true;
+    expect(toPublicSettings(legacySettings({ computerUse: true })).screencast?.computerEnabled).toBe(true);
+    expect(toPublicSettings(legacySettings({ computerUse: false })).screencast?.computerEnabled).toBe(false);
+    // 平台/会话不支持（如 Linux Wayland）：开关开着也投影 false，手机端不显示「桌面」页签。
+    platformGate.supported = false;
+    expect(toPublicSettings(legacySettings({ computerUse: true })).screencast?.computerEnabled).toBe(false);
+  });
+});
+
 describe('toPublicSettings — 引擎内置代理开关', () => {
   it('开关集原样投影；空/缺省不带键（手机端据此不渲染任何勾选）', () => {
     expect(toPublicSettings(legacySettings({ builtinAgentSwitches: ['claude:Explore'] })).builtinAgentSwitches).toEqual(['claude:Explore']);
@@ -134,10 +149,16 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
  *    已于 2026-09-23 按「能不截断则不截断」删除）—— 用例改为**反向锚点**：刀口复活即红；
  * ③ 非 task 工具不带 task 视图；纯 Task 工具调用（无 content）也给卡壳。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi, afterEach } from 'vitest';
 import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { toPublicSettings, toRemoteMessageBody, toRemoteMessages } from './settingsProjection';
+
+/** computer 平台能力门禁 mock：投影口径不得依赖宿主平台（CI 在 win32）。 */
+const platformGate = vi.hoisted(() => ({ supported: true }));
+vi.mock('../computer/platform', () => ({
+  computerUseSessionSupported: () => platformGate.supported,
+}));
 
 /** 旧任务书上限（64KB）的**字面量** —— 常量已随 2026-09-23 去截断删除，
  *  用例仍跨过它做反向锚点：手机下行刀口复活即红。 */

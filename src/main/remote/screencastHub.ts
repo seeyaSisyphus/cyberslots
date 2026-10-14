@@ -33,6 +33,7 @@ import type { SettingsStore } from '../config/settings';
 import type { BrowserService } from '../browser/BrowserService';
 import type { ScreencastFrameOut, ScreencastStateOut } from '../browser/browserScreencast';
 import type { ComputerService, ComputerStreamFrame, ComputerStreamState } from '../computer/ComputerService';
+import { computerUseSessionSupported } from '../computer/platform';
 import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
 import { SCREENCAST_ERR, type InputUnlockManager } from './inputUnlock';
@@ -244,7 +245,7 @@ export class ScreencastHub {
   private kindAvailable(kind: RemoteScreencastKind): boolean {
     const s = this.deps.settings.get();
     if (kind === 'browser') return !!this.deps.browser && s.browserUse?.enabled === true;
-    return !!this.deps.computer && s.computerUse === true && process.platform === 'win32';
+    return !!this.deps.computer && s.computerUse === true && computerUseSessionSupported();
   }
 
   private chooseKind(stream: SessionStream): RemoteScreencastKind | null {

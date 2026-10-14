@@ -9,6 +9,13 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+/** computer 平台能力门禁 mock：用例不得依赖宿主平台/会话类型（CI 在 win32、
+ *  开发机可能是 linux/headless），默认放行，按需置 false 打「不支持」分支。 */
+const platformGate = vi.hoisted(() => ({ supported: true }));
+vi.mock('../computer/platform', () => ({
+  computerUseSessionSupported: () => platformGate.supported,
+}));
+
 import { createHash } from 'node:crypto';
 import type { RemoteSettings } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
@@ -132,6 +139,7 @@ const FRAME: ScreencastFrameOut = { data: 'a'.repeat(64), width: 1024, height: 7
 describe('ScreencastHub', () => {
   beforeEach(() => {
     vi.useFakeTimers({ now: 1_000_000 });
+    platformGate.supported = true;
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -212,6 +220,21 @@ describe('ScreencastHub', () => {
     h2.browser.lastCbs!.onFrame(FRAME);
     await h2.hub.input('dev1', { sessionId: 's1', kind: 'key', key: 'enter' });
     expect(h2.browser.remoteInput).toHaveBeenCalledWith('s1', { kind: 'key', key: 'Enter' });
+  });
+
+  it('平台不支持 computer 源：指定 computer 订阅选不出源、不起抓帧循环、状态挂起', () => {
+    platformGate.supported = false; // 如 macOS / Linux Wayland 会话
+    const h = makeHarness();
+    const r = h.hub.subscribe('c1', 'dev1', 's1', 'computer');
+    expect(r.activeKind).toBeNull();
+    expect(h.computer.startScreenStream).not.toHaveBeenCalled();
+    const state = h.pushed.filter((m) => m.method === 'screencast.state').pop();
+    expect(state!.params).toMatchObject({ sessionId: 's1', activeKind: null });
+    // auto 语义同样跳过 computer：computer acting 边沿也不应选它
+    const h2 = makeHarness();
+    h2.hub.subscribe('c1', 'dev1', 's1', 'auto');
+    h2.computer.stateListener!({ actions: [] } as never, new Map([['s1', 1]]));
+    expect(h2.computer.startScreenStream).not.toHaveBeenCalled();
   });
 
   it('滞后上报触发降档并重启 browser 源；5s 防抖窗口内不连降', async () => {

@@ -271,6 +271,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 362. 跨端相对文件引用必须在主进程按会话工作区解析 + 失败原因必须点名引用
 379. 被 Markdown 转义吞掉分隔符的绝对路径必须按「根前缀 + 精确存在」窄恢复
 380. 模型列表「暂定兜底」必须由主进程投影、消费端严禁本地判定
+406. 跨端画面观测的 computer 源平台门禁必须与 computer use 平台能力单一真源同源契约
 
 ### 工作区 / Worktree / Git → [`docs/agents/worktree.md`](docs/agents/worktree.md)
 47. 普通对话与工作区会话元信息分流与防内部临时路径暴露

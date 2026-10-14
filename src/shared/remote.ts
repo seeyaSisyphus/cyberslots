@@ -1388,7 +1388,7 @@ export interface PublicSettings {
 export interface PublicScreencastSettings {
   /** browser use 已开启（browser 源可观测）。 */
   browserEnabled: boolean;
-  /** computer use 已开启（computer 源可观测）。 */
+  /** computer use 已开启且当前平台/会话支持（win32 / Linux X11；不支持的桌面不下发死入口）。 */
   computerEnabled: boolean;
   /** 触控接管总开关。 */
   inputEnabled: boolean;
