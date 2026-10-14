@@ -3368,8 +3368,9 @@ describe('ClaudeAdapter resume 补拉上下文用量（get_context_usage）', ()
  * 全库同签名（无 usage + 时长 <3s）共 71 条，其中 claude 69 条、紧邻 user 消息 60 条。
  *
  * 修复口径：兜底超时**登记挂账**（expireInternalCommand），迟到帧按签名吞掉
- * （isStaleInternalCommandResult：非 error + num_turns=0 + usage 四桶全零 +
- * modelUsage 为空）。只向「少计」方向容错 —— 真回合必然至少一次模型调用。
+ * （isStaleInternalCommandResult：非 error + num_turns=0 + usage 四桶全零；
+ * `modelUsage` 是历史累计口径、不作判据，只种差分基线）。只向「少计」方向
+ * 容错 —— 真回合必然至少一次模型调用。
  */
 type InternalCmdInternals = AdapterInternals & {
   child: unknown;
@@ -3417,6 +3418,70 @@ describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点�
     expect(c.promptActive).toBe(true);       // 真回合**不受影响**，继续跑
     expect(c.turnDone).toBeDefined();
     expect(c.staleInternalResults).toHaveLength(0); // 挂账按序消费
+    await adapter.dispose();
+  });
+
+  it('★ 迟到回执带历史累计 modelUsage（resume 真实形状）同样被吞，且只种基线不产回合账', async () => {
+    // 2026-10-11 生产事故（会话 4b65b7f5 turn_end idx148）：resume 代际的 /effort
+    // 回执 19s 才到（超 8s 兜底），`modelUsage` 携带**整段历史累计**（非空）——
+    // 旧签名要求 modelUsage 为空，把它当成「真回合证据」放行，产出复制上一轮
+    // 用量的 51ms 幽灵统计行（↑7.65M / calls 1），真回合以注入回合续跑。
+    // 真机探针定死帧形状（2.1.296，--resume + /effort max，零模型调用）：
+    //   num_turns:0 · usage 四桶全零 · modelUsage 非空（历史累计）。
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    c.promptActive = true;
+    c.turnId = 2;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    c.expireInternalCommand();
+    const history = { inputTokens: 7_653_674, outputTokens: 84_808, cacheReadInputTokens: 7_067_008, cacheCreationInputTokens: 0 };
+    c.handleLine(line({
+      type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 54,
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      modelUsage: { 'wb/g:deepseek-flash[1M]': history },
+      result: 'Set effort level to max',
+    }));
+    expect(turnEnded(events)).toHaveLength(0); // 修复前：这里冒出幽灵 turn_end
+    expect(c.promptActive).toBe(true);
+    expect(c.staleInternalResults).toHaveLength(0);
+    // 基线已种：随后真回合的 result（历史累计 + 本回合增量）只记增量。
+    c.handleLine(line({
+      type: 'result', subtype: 'success', is_error: false, num_turns: 2, duration_ms: 5_000,
+      usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      modelUsage: { 'wb/g:deepseek-flash[1M]': { ...history, inputTokens: history.inputTokens + 1_000, outputTokens: history.outputTokens + 50 } },
+    }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.usage?.totalTokens ?? 0).toBeLessThan(10_000); // 未种基线 ≈ 7.7M
+    await adapter.dispose();
+  });
+
+  it('★ 准时兼现的内部命令回执同样只种基线：resume 首回合不再整段重记历史用量', async () => {
+    // 同族另一半：回执在 8s 内到达（快路径 internalCommandDone），旧实现直接
+    // return，`lastModelUsage` 仍是 spawn 时清空的空表 —— resume 代际首个真回合
+    // 把整段历史累计差分成本回合（实测 e7194b17 tid=6 一记 64.4M 上行 / 53 次调用）。
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    let acked = false;
+    c.internalCommandDone = () => { acked = true; c.internalCommandDone = undefined; };
+    const history = { inputTokens: 886_173, outputTokens: 32_654, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 };
+    c.handleLine(line({
+      type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 34,
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      modelUsage: { 'wb/g:deepseek-flash[1M]': history },
+      result: 'Set effort level to max',
+    }));
+    expect(acked).toBe(true);
+    expect(turnEnded(events)).toHaveLength(0);
+    // 真回合起跑：result 携带历史 + 本回合增量 → 只记增量。
+    c.promptActive = true;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    c.handleLine(line({
+      type: 'result', subtype: 'success', is_error: false, num_turns: 3, duration_ms: 20_000,
+      usage: { input_tokens: 200, output_tokens: 80, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      modelUsage: { 'wb/g:deepseek-flash[1M]': { ...history, inputTokens: history.inputTokens + 2_000, outputTokens: history.outputTokens + 80 } },
+    }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.usage?.totalTokens ?? 0).toBeLessThan(10_000); // 未种基线 ≈ 918k
     await adapter.dispose();
   });
 

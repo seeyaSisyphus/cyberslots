@@ -1146,13 +1146,19 @@ export class ClaudeAdapter implements EngineAdapter {
 
   /** 该 result 是否为**本地命令回执**（`/effort`、`/goal clear` 等斜杠命令在 CLI
    *  侧就地执行，不产生模型调用）。签名（全部成立才算）：
-   *    · 未报错；· `num_turns` 为 0 或缺席；· usage 四桶全零；· modelUsage 为空；
+   *    · 未报错；· `num_turns` 为 0 或缺席；· usage 四桶全零；
    *    · **本回合零活动**（无工具调用、无逐调用帧、无输出字符、无在途请求）。
    *
    *  为什么必须要求「零 token 零轮次」：真回合**必然**至少一次模型调用，哪怕
-   *  上游只回空正文，`result.usage` / `modelUsage` 也会带 token。反过来说，
+   *  上游只回空正文，`result.usage` 也会带 token、`num_turns` 也 ≥1。反过来说，
    *  零轮次零 token 的 result 结构上不可能是真回合收尾 —— 吞掉它只会让一个
    *  「什么都没干」的回合不产出统计行，**只向「少计」方向容错**。
+   *
+   *  签名**不看 `modelUsage`**：它是**会话历史累计**口径（resume 代际从磁盘历史
+   *  播种，2.1.296 探针实测 `/effort` 回执必带非空全量），与「本次执行有没有调
+   *  模型」无关 —— 拿它当真回合证据会让 resume 代际的迟到回执 100% 漏吞，产出
+   *  复制上一轮用量的幽灵统计行（2026-10-11 会话 4b65b7f5，51ms / ↑7.65M 假行）。
+   *  本次执行无模型调用的证据只看逐次口径：`num_turns` + `usage` 四桶。
    *
    *  为什么还要「本回合零活动」这道保险：吞掉**真**回合的 result 会让 `turnDone`
    *  永不兑现，回合一直挂到看门狗（默认 30 分钟）—— 那比多一条假统计行严重得多。
@@ -1176,9 +1182,23 @@ export class ClaudeAdapter implements EngineAdapter {
       (num(u.input_tokens) ?? 0) + (num(u.cache_read_input_tokens) ?? 0)
       + (num(u.cache_creation_input_tokens) ?? 0) + (num(u.output_tokens) ?? 0);
     if (tokens > 0) return false;
-    const modelUsage = ev.modelUsage as Record<string, unknown> | undefined;
-    if (modelUsage && Object.keys(modelUsage).length > 0) return false;
     return (num(ev.num_turns) ?? 0) === 0;
+  }
+
+  /** 内部命令回执（`/effort` 等）的 `modelUsage` 只种**差分基线**、不产生任何
+   *  回合账：它是会话历史累计口径（见 isStaleInternalCommandResult），不种会让
+   *  resume 代际的首个真回合把整段历史差分成本回合（实测 e7194b17 tid=6 一记
+   *  64.4M 上行 / 53 次调用）。迟到吞帧与准时兼现两条路径共用。 */
+  private seedModelUsageBaseline(ev: Record<string, unknown>): void {
+    const modelUsage = (ev.modelUsage ?? {}) as Record<string, Record<string, unknown> | undefined>;
+    for (const [id, mu] of Object.entries(modelUsage)) {
+      this.lastModelUsage.set(id, bucketsToBreakdown({
+        input: num(mu?.inputTokens) ?? 0,
+        cacheRead: num(mu?.cacheReadInputTokens) ?? 0,
+        cacheWrite: num(mu?.cacheCreationInputTokens) ?? 0,
+        output: num(mu?.outputTokens) ?? 0,
+      }));
+    }
   }
 
   /** 消费一条挂账（按序，FIFO —— 超时是按发生顺序登记的）。 */
@@ -4129,19 +4149,23 @@ export class ClaudeAdapter implements EngineAdapter {
 
   private handleResult(ev: Record<string, unknown>): void {
     this.captureSession(ev.session_id);
-    // 内部静默命令（/effort 等）的 result：兼现其等待，不当真回合收尾（不发 turn.ended）。
+    // 内部静默命令（/effort 等）的 result：兼现其等待，不当真回合收尾（不发
+    // turn.ended）；历史累计 modelUsage 只种差分基线（见 seedModelUsageBaseline）。
     if (this.internalCommandDone) {
+      this.seedModelUsageBaseline(ev);
       this.internalCommandDone(String(ev.result ?? ''));
       return;
     }
     // **迟到回执吞帧**（幽灵 turn_end 根治）：内部命令的兜底超时已放行正文回合，
     // 那条 result 此刻才到 —— 它属于本地斜杠命令而非模型回合，落进下面任何收尾
-    // 路径都会产出一条无 usage 的假统计行（实测 120ms「0.1s」行 + 紧接真回合）。
-    // 判据见 isStaleInternalCommandResult：零轮次零 token 零 modelUsage。
+    // 路径都会产出一条假统计行（实测 51ms「0.1s」行复制上一轮用量 + 紧接真回合）。
+    // 判据见 isStaleInternalCommandResult：零轮次零 token（modelUsage 是历史累计
+    // 口径，不作判据，只种基线）。
     // 注意位置：必须在 `internalCommandDone` 快路径**之后**（未超时的正常兼现优先），
     // 且在 `goalCommandPending` 认领与任何 emit 之前（彻底不产生任何 UI 痕迹）。
     if (this.isStaleInternalCommandResult(ev)) {
       this.consumeStaleInternalResult(Date.now());
+      this.seedModelUsageBaseline(ev);
       log.info('engine.claude', 'swallowed late internal-command result (not a real turn end)', {
         turnId: this.turnId,
         result: String(ev.result ?? '').slice(0, 120),
