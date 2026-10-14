@@ -386,6 +386,78 @@ describe('SessionPage 长文输入弹层', () => {
     }
   });
 
+  it('长文弹层就地呈现图片草稿行：缩略图可看可删，点按开灯箱', async () => {
+    const sleep = (ms: number): Promise<void> => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, ms);
+      return promise;
+    };
+    seedSession('s-expand-images');
+    useRemoteStore.setState({
+      draftImages: {
+        's-expand-images': [
+          { mime: 'image/png', dataBase64: 'AAAA', previewUrl: 'data:image/png;base64,AAAA' },
+          { mime: 'image/png', dataBase64: 'BBBB', previewUrl: 'data:image/png;base64,BBBB' },
+        ],
+      },
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-expand-images" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      await act(async () => { typeIntoTextarea(document.querySelector('textarea')!, '配图说明'); });
+      const moreButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '会话选项',
+      )!;
+      await act(async () => { moreButton.click(); });
+      const expandButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('放大输入框'),
+      )!;
+      await act(async () => { expandButton.click(); });
+      await act(async () => { await sleep(260); });
+
+      // 回归点：图片草稿只画在主输入卡里，长文弹层看不见图（用户以为图丢了）。
+      const expanded = document.querySelectorAll('textarea')[1]!;
+      const editorCard = expanded.parentElement!;
+      const thumbs = Array.from(editorCard.querySelectorAll('img'));
+      expect(thumbs.map((im) => im.getAttribute('src'))).toEqual([
+        'data:image/png;base64,AAAA',
+        'data:image/png;base64,BBBB',
+      ]);
+
+      // 点缩略图 → 全屏灯箱（多图同组，可左右切换）
+      await act(async () => { thumbs[1]!.click(); });
+      expect(document.querySelector('[role="dialog"][aria-label="图片预览"]')).not.toBeNull();
+      await act(async () => {
+        document.querySelector('[role="dialog"][aria-label="图片预览"]')!.dispatchEvent(
+          new MouseEvent('click', { bubbles: true }),
+        );
+      });
+
+      // 弹层内删除单张：同一份草稿 state，两处（弹层 + 主输入卡）同步出列
+      const removeButton = editorCard.querySelector<HTMLButtonElement>('button[aria-label="移除图片"]')!;
+      await act(async () => { removeButton.click(); });
+      expect(useRemoteStore.getState().draftImages['s-expand-images']?.map((im) => im.previewUrl)).toEqual([
+        'data:image/png;base64,BBBB',
+      ]);
+      expect(editorCard.querySelectorAll('img').length).toBe(1);
+    } finally {
+      // 等灯箱/抽屉的离场动画计时器跑完再卸载：残留 timer 会在环境销毁后
+      // 触发 setState（`window is not defined`）污染别的用例文件。
+      await act(async () => { await sleep(320); });
+      await act(async () => root.unmount());
+      host.remove();
+      useRemoteStore.setState({ draftImages: {} });
+    }
+  });
+
   it('发送消息在途（sending）期间：主发送按钮渲染 BrandSpinner 三星芒 loading 动效', async () => {
     seedSession('s-send-loading');
     const { promise: sendPromise, resolve: resolveSend } = Promise.withResolvers<unknown>();

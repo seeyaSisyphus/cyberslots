@@ -13,6 +13,8 @@
  * 时序重放的价值在于把「旧判据会击穿、新判据不击穿」变成可执行锚点。
  */
 
+import { tmpdir } from 'node:os';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -25,6 +27,7 @@ import {
   isSweptArgv,
   normalizeExternalFolderKey,
   readExternalFolderSource,
+  readExternalFolderTarget,
   type DeliveryState,
   type ExternalFolderEvent,
   type ExternalFolderSource,
@@ -65,6 +68,25 @@ describe('normalizeExternalFolderKey — 平台大小写规范化', () => {
     expect(normalizeExternalFolderKey('/Repo/App', 'linux')).toBe('/Repo/App');
     expect(normalizeExternalFolderKey('/Repo/App', 'linux')).not.toBe(normalizeExternalFolderKey('/repo/app', 'linux'));
   });
+
+  /**
+   * 尾部分隔符必须被剥掉（评审 F5）：`path.win32.resolve` 对**根**保留尾分隔符
+   * （实测 `\\server\share\` 原样保留），若去重键只做小写，同一 UNC 根会产出两个
+   * key → 判 `different-folder` → 同一次意图二次投递（契约 174 要防的方向）。
+   */
+  it('尾部路径分隔符不得穿透去重（UNC 根 / 盘根 / 普通目录）', () => {
+    for (const platform of ['win32', 'linux'] as const) {
+      expect(normalizeExternalFolderKey('\\\\server\\share\\', platform)).toBe(
+        normalizeExternalFolderKey('\\\\server\\share', platform),
+      );
+      expect(normalizeExternalFolderKey('D:\\repo\\', platform)).toBe(
+        normalizeExternalFolderKey('D:\\repo', platform),
+      );
+      expect(normalizeExternalFolderKey('/home/u/repo/', platform)).toBe(
+        normalizeExternalFolderKey('/home/u/repo', platform),
+      );
+    }
+  });
 });
 
 describe('readExternalFolderSource / externalFolderLockPayload — 广播来源标记的 wire 形状', () => {
@@ -81,6 +103,60 @@ describe('readExternalFolderSource / externalFolderLockPayload — 广播来源�
     expect(readExternalFolderSource({ csExternalFolderSource: {} })).toBeNull();
     expect(readExternalFolderSource({ csExternalFolderSource: { bootId: '', sweptDescendant: false } })).toBeNull();
     expect(readExternalFolderSource({ csExternalFolderSource: { bootId: 'b', sweptDescendant: 'yes' } })).toBeNull();
+  });
+});
+
+/**
+ * 目标目录随载荷广播 —— 2026-10-14 Windows 故障的修复核心。
+ *
+ * 广播方与首实例**未必是同一份程序**（实测：开发态 Electron 命令行广播给打包版首实例），
+ * 首实例自行解析 argv 会把开发态 appPath 当成目标目录。故目标目录的判据跑在产生 argv
+ * 的那个进程里，首实例只认结果；`null`（解析过、确实没有目标）必须与
+ * `undefined`（老版本没这个字段）严格区分 —— 前者不投递，后者才退回本地解析。
+ */
+describe('readExternalFolderTarget / payload — 目标目录的 wire 形状', () => {
+  it('payload 与 reader 成对：目标目录（含 null）都能原样读出', () => {
+    const s: ExternalFolderSource = { bootId: 'b-1', sweptDescendant: false };
+    expect(readExternalFolderTarget(externalFolderLockPayload(s, 'D:\\projects\\scanner'))).toBe(
+      'D:\\projects\\scanner',
+    );
+    // 显式 null 与「字段缺失」必须可区分（JSON 会丢弃 undefined 键，故用 null 表达）
+    expect(readExternalFolderTarget(externalFolderLockPayload(s, null))).toBeNull();
+    expect(readExternalFolderTarget(externalFolderLockPayload(s, '   '))).toBeNull();
+  });
+
+  it('字段缺失 / 形状不符 → undefined（调用方退回本地 argv 解析）', () => {
+    expect(readExternalFolderTarget(undefined)).toBeUndefined();
+    expect(readExternalFolderTarget(null)).toBeUndefined();
+    expect(readExternalFolderTarget('nope')).toBeUndefined();
+    expect(readExternalFolderTarget({})).toBeUndefined();
+    // 老版本广播方：只有来源标记、没有目标目录键
+    expect(
+      readExternalFolderTarget({ csExternalFolderSource: { bootId: 'b', sweptDescendant: false } }),
+    ).toBeUndefined();
+    expect(readExternalFolderTarget({ csExternalFolderTarget: 42 })).toBeUndefined();
+  });
+
+  /**
+   * 评审 F4：`folder` 省略时必须**不写这个键**，否则「漏传参」会被读成「解析过、无目标」，
+   * 首实例就不再回退 argv → 真实打开被静默吞掉。undefined（不写）与 null（写了、值为空）
+   * 是两种不同语义，必须分别钉住。
+   */
+  it('省略 folder ⇒ 不写键（读者得到 undefined → 可回退 argv）；显式 null ⇒ 写键', () => {
+    const s: ExternalFolderSource = { bootId: 'b-3', sweptDescendant: false };
+    const omitted = externalFolderLockPayload(s);
+    expect('csExternalFolderTarget' in omitted).toBe(false);
+    expect(readExternalFolderTarget(omitted)).toBeUndefined();
+    expect('csExternalFolderTarget' in externalFolderLockPayload(s, null)).toBe(true);
+    expect(readExternalFolderTarget(externalFolderLockPayload(s, null))).toBeNull();
+  });
+
+  it('JSON 往返（Electron 实际传输形态）后语义不变', () => {
+    const s: ExternalFolderSource = { bootId: 'b-2', sweptDescendant: true };
+    const roundTrip = (payload: Record<string, unknown>) =>
+      readExternalFolderTarget(JSON.parse(JSON.stringify(payload)));
+    expect(roundTrip(externalFolderLockPayload(s, 'D:\\a\\b'))).toBe('D:\\a\\b');
+    expect(roundTrip(externalFolderLockPayload(s, null))).toBeNull();
   });
 });
 
@@ -188,13 +264,29 @@ describe('真实意图不得被误杀', () => {
     expect(r.reasons[1]).toBe('different-folder');
   });
 
-  it('大小写不同的同一目录仍视为同一目标（win32）', () => {
+  it('大小写不同的同一目录仍视为同一目标（按运行平台的大小写口径）', () => {
+    // 该用例断言的是「大小写口径」本身（win32 不敏感 / 其余平台敏感），故路径必须
+    // 在该平台上**真实存在**才能落到口径分支：
+    //   · win32：把 `C:\Users` 当小写写（`c:\users`），系统本就不区分 → 同一目标；
+    //   · 其余：对 tmpdir 做大小写翻转，Linux 上这是**不同**路径 → 放行。
+    // 旧写法用 Windows 盘符字面量（`D:\Software\…` vs `d:\software\…`）：在 Linux 上
+    // `normalizeExternalFolderKey` 保留大小写 → 必然判成两个目标，该用例**只在 Windows
+    // 能过**（2026-10-14 本机顺手改成平台无关，否则它就是一条在开发机上永远红的假信号）。
+    const base = process.env.USERPROFILE ?? process.env.HOME ?? tmpdir();
+    const flip = (s: string) => (s === s.toUpperCase() ? s.toLowerCase() : s.toUpperCase());
+    const first = process.platform === 'win32' ? base.toLowerCase() : base;
+    const second = process.platform === 'win32' ? base.toUpperCase() : flip(base);
     const r = replay([
-      { folder: 'D:\\Software\\sample-app', source: P2, at: T.b1 },
-      { folder: 'D:\\tools\\sample-app', source: { bootId: 'boot-other', sweptDescendant: false }, at: T.b2 },
+      { folder: first, source: P2, at: T.b1 },
+      { folder: second, source: { bootId: 'boot-other', sweptDescendant: false }, at: T.b2 },
     ]);
-    expect(r.delivered).toEqual([0]);
-    expect(r.reasons[1]).toBe('same-folder-window');
+    if (process.platform === 'win32') {
+      expect(r.delivered).toEqual([0]);
+      expect(r.reasons[1]).toBe('same-folder-window');
+    } else {
+      expect(r.delivered).toEqual([0, 1]);
+      expect(r.reasons[1]).toBe('different-folder');
+    }
   });
 
   it('来源不可识别且已出兜底窗 → 放行', () => {

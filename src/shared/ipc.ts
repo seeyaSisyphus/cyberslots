@@ -173,7 +173,7 @@ export const IPC = {
   appRelaunch: 'app:relaunch',
   /** 托盘/外部入口「新建会话」主动推送（主 → 渲染）。 */
   appNewChat: 'app:new-chat',
-  /** 开机自启状态（打包版 Windows/macOS 才支持）。 */
+  /** 开机自启状态（打包版 Windows/macOS/Linux 才支持）。 */
   appLoginItemGet: 'app:login-item-get',
   appLoginItemSet: 'app:login-item-set',
   /** Windows 资源管理器右键菜单状态（Windows 平台生效）。 */
@@ -184,6 +184,13 @@ export const IPC = {
   /** 全局界面缩放（Ctrl/Cmd +/-/0）。 */
   appZoomGet: 'app:zoom-get',
   appZoomSet: 'app:zoom-set',
+  /** 自绘窗口控制（Linux 红绿灯三键；win32/darwin 由原生 WCO 承担，契约 144）。 */
+  windowMinimize: 'window:minimize',
+  windowToggleMaximize: 'window:toggle-maximize',
+  windowClose: 'window:close',
+  /** 自绘三键所需的窗口 chrome 状态（初值查询 + 变更推送）。 */
+  windowChromeState: 'window:chrome-state',
+  windowChromeStateChanged: 'window:chrome-state-changed',
   storageUsageGet: 'storage:usage-get',
   storageShadowClean: 'storage:shadow-clean',
   storageShadowGc: 'storage:shadow-gc',
@@ -841,6 +848,19 @@ export interface LoginItemStatus {
   enabled: boolean;
   isPackaged: boolean;
   platform: string;
+}
+
+/** 主进程 process.platform 的投影 —— 渲染层平台分流的唯一真源。
+ *  窗口 chrome 自绘仅 Linux（契约 144：Electron 的 WCO 三键在 Linux 是固定单色
+ *  形态，无法呈现主题红绿灯）；win32/darwin 走原生 WCO。 */
+export type DesktopPlatform = 'win32' | 'darwin' | 'linux' | 'other';
+
+/** 自绘窗口控制（Linux 红绿灯三键）所需的最小窗口状态。 */
+export interface WindowChromeState {
+  /** 窗口是否聚焦 —— macOS 语义：失焦三键转灰、不出符号。 */
+  focused: boolean;
+  /** 是否最大化 —— 绿钮图标在「最大化 / 还原」间切换。 */
+  maximized: boolean;
 }
 
 /** 数据目录设置结果（IPC 返回）。 */
@@ -1517,7 +1537,7 @@ export interface CyberSlotsApi {
   appRelaunch(): Promise<void>;
   /** 订阅托盘「新建会话」动作。 */
   onAppNewChat(listener: () => void): () => void;
-  /** 开机自启状态查询（打包版 Windows/macOS 才支持）。 */
+  /** 开机自启状态查询（打包版 Windows/macOS/Linux 才支持）。 */
   appLoginItemGet(): Promise<LoginItemStatus>;
   /** 设置开机自启；返回设置后的状态。 */
   appLoginItemSet(enabled: boolean): Promise<LoginItemStatus>;
@@ -1531,6 +1551,16 @@ export interface CyberSlotsApi {
   appZoomGet(): Promise<number>;
   /** 设置全局缩放并广播到所有窗口。 */
   appZoomSet(factor: number): Promise<number>;
+  /** 主进程 process.platform 直传 —— 渲染层平台分流（自绘三键仅 Linux）的唯一真源。 */
+  platform: DesktopPlatform;
+  /** 自绘窗口控制（Linux 红绿灯三键；win32/darwin 走原生 WCO，不调用）。 */
+  windowMinimize(): Promise<void>;
+  windowToggleMaximize(): Promise<void>;
+  windowClose(): Promise<void>;
+  /** 当前窗口 chrome 状态（自绘三键挂载时取初值）。 */
+  windowChromeState(): Promise<WindowChromeState>;
+  /** 订阅窗口 chrome 状态变化（聚焦 / 最大化）；返回退订函数。 */
+  onWindowChromeStateChanged(listener: (state: WindowChromeState) => void): () => void;
   /** 订阅数据目录迁移进度推送；返回退订函数。 */
   onDataDirMigrateProgress(listener: (p: DataDirMigrateProgress) => void): () => void;
   /** 数据目录分类占用统计（主进程带缓存；force = 重新扫描）。 */
@@ -1634,7 +1664,8 @@ export interface CyberSlotsApi {
    *  挂起后会生效的会话数（0 = 已生效）。渲染层据此显示一行状态，返回取消订阅函数。 */
   onSubagentApplyStatus(listener: (status: SubagentApplyStatus) => void): () => void;
   dialogPickFolder(): Promise<string | null>;
-  /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
+  /** 目录只读浏览（盘符/子目录，内置目录选择器用）。
+   *  缺省 path = 「起始位置」设置的默认起点（主目录 / 根层）；'' = 显式回根层（「此电脑」按钮）。 */
   fsBrowse(path?: string): Promise<RemoteFsListing>;
   fsTree(root: string, sub?: string): Promise<FsNode[]>;
   /** 工作区文本搜索：主进程递归扫描（跳过 IGNORED / symlink / 二进制 / 超大文件）。 */

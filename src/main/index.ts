@@ -5,9 +5,9 @@
 
 import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
-import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
 import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
@@ -56,10 +56,12 @@ import {
   initialDeliveryState,
   isSweptArgv,
   readExternalFolderSource,
+  readExternalFolderTarget,
   type DeliveryState,
   type ExternalFolderSource,
 } from './externalFolderGate';
-import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
+import { executableDir, pickExternalFolder, resolveSecondInstanceFolder } from './externalFolderTarget';
+import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesNativeWindowControls } from './windowTheme';
 import {
   applyZoom,
   attachWindowBoundsPersistence,
@@ -69,6 +71,7 @@ import {
   resolveInitialWindowBounds,
   setZoomAppliedHook,
 } from './windowState';
+import { healLinuxAutostart } from './platform/linuxAutostart';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive } from '@shared/race';
@@ -169,8 +172,12 @@ function createWindow(appSettings: AppSettings): void {
     // window chrome follows the active theme (主题切换时顶部融为一体).
     // 三键区背景透明（WCO_OVERLAY_COLOR）后右上一小块同样归渲染层：控制光晕
     // 才能从三键背后透出，不被系统不透明底色截断成方角。
+    // Linux 不用 WCO（Electron 三键为固定单色形态，无法呈现主题红绿灯）——
+    // 关掉叠加层，改由渲染层自绘 macOS 风三键（契约 144）。
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: TITLEBAR_HEIGHT },
+    ...(usesNativeWindowControls()
+      ? { titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: TITLEBAR_HEIGHT } }
+      : {}),
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.cjs'),
       // 首帧主题：把建窗时已解析的明暗传下去，preload 在页面脚本执行前
@@ -183,6 +190,7 @@ function createWindow(appSettings: AppSettings): void {
   });
 
   applyWindowTheme(mainWindow, appearance);
+  attachWindowChromeState(mainWindow);
   pet?.watch(mainWindow);
 
   // 主窗首次显示：优先等首帧 ready-to-show 避免白闪；但 Windows 打包版在
@@ -266,26 +274,41 @@ function showMainWindow(): void {
   // 让 Electron 聚焦应用首个窗口，提升唤回成功率。
   if (process.platform === 'win32') app.focus();
 }
-/** 从命令行参数中解析出目标工作区文件夹路径（忽略 flags 与非目录）。 */
+/** 从命令行参数中解析出目标工作区文件夹路径（忽略 flags 与非目录）。
+ *
+ * 判据本体在 `externalFolderTarget`（纯函数、可单测）。这里只注入「本应用自身的路径」：
+ * 开发态启动命令形如 `electron.exe "<appPath>" "%1"`，appPath 会**出现在 argv 里**，
+ * 必须排除，否则会被当成用户右键的目录（2026-10-14 Windows 实测故障）。
+ */
 function extractFolderFromArgv(argv: string[]): string | null {
-  for (let i = 1; i < argv.length; i++) {
-    const raw = argv[i]?.trim();
-    if (!raw || raw.startsWith('-')) continue;
-    if (!app.isPackaged && (raw === '.' || raw === app.getAppPath())) continue;
-    try {
-      const target = resolve(raw);
-      if (existsSync(target)) {
-        const st = statSync(target);
-        if (st.isDirectory()) {
-          return target;
-        }
-      }
-    } catch {
-      // 静默忽略无法解析的路径
-    }
-  }
-  return null;
+  return pickExternalFolder(argv, SELF_APP_PATHS);
 }
+
+/** `app.getAppPath()` 的容错取值（拿单实例锁之前就要用，缺方法/抛错时退回 cwd）。 */
+function safeAppPath(): string {
+  try {
+    return app.getAppPath();
+  } catch {
+    return process.cwd();
+  }
+}
+
+/**
+ * 本应用自身的路径（argv 里出现即不是用户目标）：
+ *  - `app.getAppPath()`：开发态命令行 `electron.exe "<appPath>" "%1"` 的第一个位置参数；
+ *  - exe 所在目录：安装目录被当成参数传进来时同样不是「用户想打开的工程」。
+ */
+const SELF_APP_PATHS: readonly string[] = [safeAppPath(), executableDir(process.execPath)];
+
+/**
+ * 本进程 argv 解析出的目标目录（拿锁**之前**算好，随 `requestSingleInstanceLock` 载荷
+ * 广播出去）。
+ *
+ * 为什么必须在拿锁前解析：见 `externalFolderTarget.ts` 头部 —— 广播方与首实例未必是
+ * 同一份程序（2026-10-14 实测：开发态 Electron 命令行广播给打包版首实例），首实例
+ * 自行解析 argv 会选中 appPath。判据放在产生 argv 的进程里，首实例只认结果。
+ */
+const SELF_LAUNCH_FOLDER: string | null = extractFolderFromArgv(process.argv);
 
 let pendingExternalFolder: string | null = null;
 
@@ -426,8 +449,16 @@ function ensureTray(): void {
  * 删除 userData 下 Chromium 残留的 SingletonLock / SingletonSocket /
  * SingletonCookie 文件。Windows 上重启电脑后（尤其 Fast Startup 场景），
  * 这些文件可能残留导致 Error Code 32。在 sweep 确认无孤儿进程后安全删除。
+ *
+ * 只限 win32：Windows 的单例锁是内核 mutex + 隐藏窗口，删这些文件不会影响
+ * 活着的持有者（这正是本函数能安全存在的前提）。而 Linux 的单例锁**就是**
+ * SingletonSocket 本体 —— 无条件删除会把单例保护整个废掉：第二个实例启动时
+ * 先删掉活实例的 socket，再拿锁必然成功，于是���实例并存（2026-10-11 实测：
+ * 双实例同 hostId 在中继互踢、抢占 LAN 中继 9190 端口，界面卡在「启动中」）。
+ * Linux 的陈旧 socket 由 Chromium 自身自愈（connect 失败即接管重建），无需清理。
  */
 function cleanupStaleLockFiles(): void {
+  if (process.platform !== 'win32') return;
   const userDataPath = app.getPath('userData');
   for (const name of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
     const lockPath = join(userDataPath, name);
@@ -462,15 +493,21 @@ if (isDev) {
   startApp();
 } else {
   cleanupStaleLockFiles();
-  // 每次拿锁都带上本进程的来源标记：拿锁失败会向首实例广播 second-instance，
-  // 首实例据此认出「这是同一次启动的重试/自愈链回声」而非新的用户意图。
-  const gotLock = app.requestSingleInstanceLock(externalFolderLockPayload(SELF_SOURCE));
+  // 每次拿锁都带上本进程的来源标记 + 已解析的目标目录：拿锁失败会向首实例广播
+  // second-instance，首实例据此认出「这是同一次启动的重试/自愈链回声」而非新的用户
+  // 意图，并直接采用本进程解析出的目标（而不是自己重解析 argv —— 两边可能不是同一份
+  // 程序，见 externalFolderTarget.ts 头部）。
+  const gotLock = app.requestSingleInstanceLock(
+    externalFolderLockPayload(SELF_SOURCE, SELF_LAUNCH_FOLDER),
+  );
   if (!gotLock) {
     // 拿锁失败：可能是真实第二实例，也可能是残留锁/孤儿进程。
     // 清孤儿 + 删 lock 文件 + 重试一次。仍失败时的处置由纯函数判定（可单测）。
     const swept = sweepOrphanEngines();
     cleanupStaleLockFiles();
-    if (app.requestSingleInstanceLock(externalFolderLockPayload(SELF_SOURCE))) {
+    if (
+      app.requestSingleInstanceLock(externalFolderLockPayload(SELF_SOURCE, SELF_LAUNCH_FOLDER))
+    ) {
       startApp();
     } else {
       const action = decideLockFailureAction({
@@ -510,16 +547,28 @@ if (isDev) {
 }
 
 function startApp(): void {
-  pendingExternalFolder = extractFolderFromArgv(process.argv);
+  pendingExternalFolder = SELF_LAUNCH_FOLDER;
   if (pendingExternalFolder) {
     log.info('app.startup', 'external folder detected on cold launch', { folder: pendingExternalFolder });
   }
 
-  app.on('second-instance', (_event, argv, _workingDirectory, additionalData) => {
+  app.on('second-instance', (_event, argv, workingDirectory, additionalData) => {
     // 缩到托盘后主窗已隐藏：二次启动统一走 showMainWindow 唤回并抢前台。
     if (mainWindow && !mainWindow.isDestroyed()) {
       showMainWindow();
-      const folder = extractFolderFromArgv(argv);
+      // 目标目录**优先取广播方解析出的结果**（additionalData 不会被 Chromium 追加/重排，
+      // 且判据在产生 argv 的那个进程里跑过 —— 2026-10-14 实测：开发态命令行广播给打包版
+      // 首实例时，首实例自行解析 argv 会把开发态 appPath 当成目标目录）。
+      // 三态判据本体在 `resolveSecondInstanceFolder`（纯函数、可单测）：字段缺失才回退
+      // 本地解析，广播方明确的 `null` 不投递；载荷字符串还要过「存在且是绝对目录」校验
+      // （广播与处理之间目录可能已被删，或广播方是异常启动器发来相对/文件路径）。
+      const resolved = resolveSecondInstanceFolder({
+        payloadFolder: readExternalFolderTarget(additionalData),
+        argv,
+        selfPaths: SELF_APP_PATHS,
+        cwd: workingDirectory || process.cwd(),
+      });
+      const folder = resolved.folder;
       if (folder) {
         // 来源优先取 additionalData（argv 会被 Chromium 追加/重排，additionalData
         // 不会）；拿不到时退回 argv 里的 --cs-swept 兜底 —— 首实例可能是未升级的
@@ -529,9 +578,17 @@ function startApp(): void {
           fromData ?? (isSweptArgv(argv) ? { bootId: 'unknown-swept', sweptDescendant: true } : null);
         log.info('app.startup', 'external folder received via second-instance', {
           folder,
+          targetFrom: resolved.targetFrom,
           source: source ? (source.sweptDescendant ? 'swept-descendant' : 'instance') : 'unknown',
         });
         sendExternalFolderToRenderer(folder, source);
+      } else {
+        // 无目标（广播方明确报告没有 / 载荷校验不通过 / argv 也解析不出）：留痕但不投递。
+        // 旧实现在「载荷为 null」时仍会退回 argv 解析，可能选中 appPath —— 正是本轮故障。
+        log.info('app.startup', 'second-instance carried no usable external folder', {
+          targetFrom: resolved.targetFrom,
+          hadPayloadField: readExternalFolderTarget(additionalData) !== undefined,
+        });
       }
     }
   });
@@ -552,6 +609,9 @@ function startApp(): void {
     void ensureToastShortcut();
     // 登录项改名迁移：历史 AUMID 值名 → 品牌值名（任务管理器「启动」页显示 CyberSlots）。
     migrateLoginItem();
+    // Linux 自启动条目自愈：AppImage 升级后文件名变化（含版本号）/被挪目录时，把
+    // Exec 重写为当前运行路径；条目不存或已被用户在系统面板停用则一概不触碰。
+    if (process.platform === 'linux') healLinuxAutostart();
     const settings = new SettingsStore();
     settingsStore = settings;
     // 日志保留时长注入：initLogger 已按默认 14 天清过一轮，此处按用户配置

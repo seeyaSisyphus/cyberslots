@@ -63,7 +63,7 @@ import { L, setMainLang } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { loadOutbox, saveOutbox } from './outbox';
-import { listDirs, listRoots } from './remote/fsBrowse';
+import { listDirs, listRoots, listStart } from './remote/fsBrowse';
 import { handleIpc as handle } from './util/ipcHandle';
 
 // 本文件 180+ 个 handler 统一走主进程唯一包装（见 util/ipcHandle.ts）；别名保持既有调用点不变。
@@ -484,20 +484,43 @@ export function registerIpc(
   });
   handle(IPC.appLoginItemGet, () => loginItemStatus());
   handle(IPC.appLoginItemSet, (_e, enabled: boolean) => setLoginItemEnabled(!!enabled));
-  // 查询失败（reg.exe 超时/被拦截）时 enabled 回退到用户偏好并带 queryFailed，
-  // 渲染层据其提示「状态未知」—— 严禁把未知态谎报成「关」。
-  handle(IPC.appContextMenuGet, () => getContextMenuStatus(settings.get().contextMenuEnabled === true));
+  // 查询失败（注册表被安全软件拦截 / Linux 配置文件不可读）时 enabled 回退到用户偏好并带
+  // queryFailed，渲染层据其提示「状态未知」—— 严禁把未知态谎报成「关」。语言随设置传下去：
+  // 生效后端的显示名（Linux 各文件管理器）与菜单文案都要本地化。
+  handle(IPC.appContextMenuGet, () =>
+    getContextMenuStatus(settings.get().contextMenuEnabled === true, settings.get().language),
+  );
   handle(IPC.appContextMenuSet, async (_e, enabled: boolean) => {
+    const lang = settings.get().language;
     const res = enabled
-      ? await enableContextMenu(contextMenuLabel(settings.get().language))
-      : await disableContextMenu();
+      ? await enableContextMenu(contextMenuLabel(lang), lang)
+      : await disableContextMenu(lang);
     // 注册/注销成功才落偏好；失败保持原值，由返回的实时状态驱动开关回落。
     if (res.success) settings.set({ contextMenuEnabled: enabled });
-    return getContextMenuStatus(enabled);
+    return getContextMenuStatus(enabled, lang);
   });
   handle(IPC.appZoomGet, () => clampZoom(settings.get().zoomFactor));
   // 缩放落地后的内置浏览器重算由 windowState 的 hook 统一负责（见 setZoomFactor 注释）。
   handle(IPC.appZoomSet, (_e, factor: number) => setZoomFactor(factor, settings));
+  // 自绘窗口控制（Linux 红绿灯三键，契约 144）：目标窗口 = 调用方 webContents 所在窗口
+  // （主窗与内置浏览器弹窗共用同一组通道）。win32/darwin 渲染层不渲染自绘三键，不会调用。
+  handle(IPC.windowMinimize, (e) => {
+    BrowserWindow.fromWebContents(e.sender)?.minimize();
+  });
+  handle(IPC.windowToggleMaximize, (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    if (!win) return;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+  });
+  handle(IPC.windowClose, (e) => {
+    // close() 走窗口既有 close 流程（Windows 托盘拦截 / 其余平台直接关闭），不绕行 destroy。
+    BrowserWindow.fromWebContents(e.sender)?.close();
+  });
+  handle(IPC.windowChromeState, (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    return { focused: win?.isFocused() ?? true, maximized: win?.isMaximized() ?? false };
+  });
   // 存储占用：分类统计带缓存；清理/压缩后失效缓存，前端重扫拿新值。
   handle(IPC.storageUsageGet, (_e, force?: boolean) => scanStorageUsage(!!force));
   handle(IPC.storageShadowClean, async () => {
@@ -695,16 +718,28 @@ export function registerIpc(
     actCronRail(sessions, cron, sessionId, decision),
   );
 
+  // 原生「选文件夹」对话框的起点兜底（跟随「起始位置」设置）：主目录 → 显式传 home
+  // （绕开 Electron 43 起的「下载目录」默认）；根层 → 不传（原生对话框没有根层概念，
+  // 交回系统默认）。仅在本进程尚无「上次目录」记忆时生效（有记忆时仍回填上次目录）。
+  const nativePickFallback = (): string | undefined =>
+    settings.get().folderPickerStart === 'home' ? app.getPath('home') : undefined;
   handle(IPC.dialogPickFolder, async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     // Electron 43 起不传 defaultPath 会强制从「下载」目录起，且 OS 不再记忆上次目录
     // （见 dialogDir 模块注释）；这里回填本进程记住的上次选择，恢复旧行为。
-    const opts = { ...withRememberedDir(DialogDirKey.PickFolder), properties: ['openDirectory' as const] };
+    const opts = {
+      ...withRememberedDir(DialogDirKey.PickFolder, nativePickFallback()),
+      properties: ['openDirectory' as const],
+    };
     const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
     rememberDirFrom(DialogDirKey.PickFolder, result);
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
-  handle(IPC.fsBrowse, (_e, p?: string) => (p ? listDirs(p) : listRoots()));
+  // 缺省 path = 「起始位置」设置的默认起点（主目录 / 根层）；'' = 显式回根层（「此电脑」按钮，
+  // 不随设置漂移）；其余 = 列该目录。
+  handle(IPC.fsBrowse, (_e, p?: string) =>
+    p == null ? listStart(settings.get().folderPickerStart) : p === '' ? listRoots() : listDirs(p),
+  );
   handle(IPC.fsTree, (_e, root: string, sub?: string) => listTree(root, sub));
   handle(IPC.fsRead, (_e, path: string, full?: boolean) => readFilePreview(path, full));
   handle(IPC.fsSearch, (_e, root: string, req?: FsSearchRequest) => searchWorkspaceText(root, req));
@@ -794,7 +829,10 @@ export function registerIpc(
     if (!dir) {
       const win = BrowserWindow.fromWebContents(e.sender);
       // 同 dialogPickFolder：回填上次选过的目录，绕开 Electron 43 的「下载目录」默认。
-      const opts = { ...withRememberedDir(DialogDirKey.PickFolder), properties: ['openDirectory' as const] };
+      const opts = {
+        ...withRememberedDir(DialogDirKey.PickFolder, nativePickFallback()),
+        properties: ['openDirectory' as const],
+      };
       const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       if (result.canceled || !result.filePaths[0]) return { ok: false, error: 'canceled' };
       rememberDirFrom(DialogDirKey.PickFolder, result);

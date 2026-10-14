@@ -1452,12 +1452,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         <ExpandDialog
           value={text}
           caret={expandCaretRef.current}
+          images={images}
           onChange={setText}
           onSend={() => {
             setExpanded(false);
             send();
           }}
           onClose={() => setExpanded(false)}
+          onOpenImage={setLightbox}
+          onRemoveImage={removeAttachment}
+          onPasteImages={handleImagePaste}
+          onDropFiles={addFiles}
         />
       )}
 
@@ -4262,19 +4267,35 @@ export function AddMenu({
 function ExpandDialog({
   value,
   caret = null,
+  images,
   onChange,
   onSend,
   onClose,
+  onOpenImage,
+  onRemoveImage,
+  onPasteImages,
+  onDropFiles,
 }: {
   value: string;
   /** 打开瞬间原输入框的光标偏移（排除胶囊文本的纯文本坐标系；null = 无落点）。 */
   caret?: number | null;
+  /** 图片草稿（与主输入框同一份 state；就地呈现在编辑区卡片内部顶端）。 */
+  images: Attachment[];
   onChange: (v: string) => void;
   onSend: () => void;
   onClose: () => void;
+  /** 点缩略图 → 灯箱（索引即本行序号，多图可左右切换）。 */
+  onOpenImage: (index: number) => void;
+  /** 移除单张草稿（撤销预览 URL 与出列由调用方统一处理）。 */
+  onRemoveImage: (path: string) => void;
+  /** 剪贴板图片（Ctrl+V）：返回 true = 已处理，调用方阻止默认粘贴。 */
+  onPasteImages: (items: DataTransferItem[]) => boolean;
+  /** 拖入 / 选中的文件（图片进附件，其余插行内胶囊）。 */
+  onDropFiles: (files: File[]) => void;
 }): JSX.Element {
   const t = useT();
   const taRef = useRef<HTMLTextAreaElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   // 挂载时把光标落到原输入框的落点（缺省/越界 → 末尾）：layout 阶段执行，
   // 先于绘制、与 autoFocus 同一提交，改掉 textarea 挂载「光标恒在开头」的
   // 默认行为；只跑一次，之后用户打字不再被重置。
@@ -4293,31 +4314,88 @@ function ExpandDialog({
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent">
-      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        onDrop={(e) => {
+          e.preventDefault();
+          const files = Array.from(e.dataTransfer.files);
+          if (files.length) onDropFiles(files);
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+        }}
+        className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"
+      >
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>
           <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">
             <X size={16} />
           </button>
         </div>
-        <textarea
-          ref={taRef}
-          autoFocus
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          className="no-scrollbar min-h-0 flex-1 resize-none rounded-xl border border-line bg-bg-input px-4 py-3 text-body leading-6 outline-none transition focus:border-accent"
-        />
-        <div className="mt-3 flex justify-end gap-2">
-          <button onClick={onClose} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
-            {t('close')}
-          </button>
-          <button
-            onClick={onSend}
-            disabled={!value.trim()}
-            className="rounded-lg bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
-          >
-            {t('send')}
-          </button>
+        {/* 编辑区卡片：图片草稿行钉在卡片内部顶端（与主输入卡同构：缩略图 56px、
+            自适应换行），textarea 铺满卡片剩余高度，附件栏不随长文滚动滚走。 */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-bg-input transition focus-within:border-accent">
+          {images.length > 0 && (
+            <div className="flex flex-wrap gap-2 px-3 pb-0.5 pt-3">
+              {images.map((a, i) => (
+                <ImageThumb
+                  key={a.path}
+                  att={a}
+                  onOpen={() => onOpenImage(i)}
+                  onRemove={() => onRemoveImage(a.path)}
+                />
+              ))}
+            </div>
+          )}
+          <textarea
+            ref={taRef}
+            autoFocus
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onPaste={(e) => {
+              if (onPasteImages(Array.from(e.clipboardData?.items ?? []))) e.preventDefault();
+            }}
+            className={`no-scrollbar min-h-0 flex-1 resize-none bg-transparent px-4 pb-3 text-body leading-6 outline-none ${images.length > 0 ? 'pt-1.5' : 'pt-3'}`}
+          />
+        </div>
+        <div className="mt-3 flex items-center justify-between gap-2">
+          {/* 图片入口：弹窗遮住主输入卡的拖拽区后，仍需可发现的加图通道
+              （拖拽与 Ctrl+V 之外）。非图片文件不入此口——行内胶囊在主输入卡里，
+              弹窗期间插进去用户看不见。 */}
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const list = Array.from(e.target.files ?? []);
+              if (list.length) onDropFiles(list);
+              e.target.value = '';
+            }}
+          />
+          <Tip content={t('addImage')}>
+            <button
+              onClick={() => fileRef.current?.click()}
+              aria-label={t('addImage')}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ImageIcon size={15} />
+            </button>
+          </Tip>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
+              {t('close')}
+            </button>
+            <button
+              onClick={onSend}
+              disabled={!value.trim() && images.length === 0}
+              className="rounded-lg bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+            >
+              {t('send')}
+            </button>
+          </div>
         </div>
       </div>
     </ColumnOverlay>

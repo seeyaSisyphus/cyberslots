@@ -1,7 +1,12 @@
+import { normalizeForCompare } from './externalFolderTarget';
+
 /**
- * externalFolderGate — 「通过 CyberSlots 打开」外部文件夹事件的**投递判据**。
+ * externalFolderGate — 「通过 CyberSlots 打开」外部文件夹事件的**投递判据与广播载荷**。
  *
  * 纯逻辑、不 import electron，可单测（与 windowPlacement 同款）。
+ * 载荷里带两样东西：**来源标记**（去重判据，见下）与**目标目录**（广播方解析结果；
+ * 解析判据本体在 `externalFolderTarget.ts` —— 广播方与首实例未必是同一份程序，
+ * 2026-10-14 实测就是「开发态命令行广播给打包版」导致首实例自行解析选错目录）。
  *
  * ── 为什么固定时间窗兜不住 ─────────────────────────────────────────────────
  * 旧判据是「同文件夹 + 距上次投递 < 10s → 抑制」。它默认「同一次右键产生的
@@ -49,9 +54,53 @@ export interface ExternalFolderSource {
  */
 export const EXTERNAL_FOLDER_SOURCE_KEY = 'csExternalFolderSource';
 
-/** 第二实例传给首实例的 additionalData（与 readExternalFolderSource 共享同一形状）。 */
-export function externalFolderLockPayload(source: ExternalFolderSource): Record<string, unknown> {
-  return { [EXTERNAL_FOLDER_SOURCE_KEY]: { bootId: source.bootId, sweptDescendant: source.sweptDescendant } };
+/**
+ * additionalData 里的**目标目录**键。
+ *
+ * 为什么目标目录也要随载荷走：广播方（第二实例）与首实例**未必是同一份程序** ——
+ * 2026-10-14 实测故障就是「开发态 Electron 命令行广播给打包版首实例」，两边对「哪个
+ * 位置参数是 appPath」的认知不同，首实例自行解析 argv 会选中错的那个目录。判据放在
+ * **产生 argv 的那个进程**里（它知道自己的 appPath / exe 路径），首实例只认结果。
+ */
+export const EXTERNAL_FOLDER_TARGET_KEY = 'csExternalFolderTarget';
+
+/**
+ * 第二实例传给首实例的 additionalData（来源标记 + 目标目录）。
+ *
+ * `folder` 显式序列化：**拿不到目标时写 `null` 而不是省略** —— 省略与「老版本广播方
+ * 没有这个字段」无法区分，而 `JSON.stringify` 会丢弃 `undefined` 键，于是 `null` 是
+ * 唯一能表达「我解析过了，确实没有目标目录」的形态（契约：首实例据此不投递任何事件，
+ * 避免退回 argv 解析又选错目录）。
+ */
+export function externalFolderLockPayload(
+  source: ExternalFolderSource,
+  folder?: string | null,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    [EXTERNAL_FOLDER_SOURCE_KEY]: { bootId: source.bootId, sweptDescendant: source.sweptDescendant },
+  };
+  // `undefined` = **不写这个键**（读者据此回退本地解析）；`null` = 解析过、确实没有目标。
+  // 两者绝不可混：漏传参数若被写成 null，首实例就不再回退 argv，真实打开会被静默吞掉。
+  if (folder !== undefined) payload[EXTERNAL_FOLDER_TARGET_KEY] = folder;
+  return payload;
+}
+
+/**
+ * 从 additionalData 里读广播方解析出的目标目录。
+ *
+ * 三态刻意区分（调用方据此决定是否退回 argv 解析）：
+ *   - `undefined` = 字段缺失（广播方是未升级的老版本）→ 退回本地解析；
+ *   - `null`     = 广播方解析过、确实没有目标目录 → **不投递**，也不退回本地解析；
+ *   - `string`   = 广播方认定的目标目录 → 直接采用。
+ */
+export function readExternalFolderTarget(data: unknown): string | null | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  if (!(EXTERNAL_FOLDER_TARGET_KEY in (data as Record<string, unknown>))) return undefined;
+  const raw = (data as Record<string, unknown>)[EXTERNAL_FOLDER_TARGET_KEY];
+  if (raw === null) return null;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 /**
@@ -125,7 +174,11 @@ export function initialDeliveryState(): DeliveryState {
  * （`D:\repo` vs `d:\repo`）不得穿透去重。
  */
 export function normalizeExternalFolderKey(folder: string, platform: string = process.platform): string {
-  return platform === 'win32' ? folder.toLowerCase() : folder;
+  // 复用解析器的比较口径（小写 + 剥尾部路径分隔符）。只做小写是不够的：win32 的
+  // `path.win32.resolve` 对**根**会保留尾分隔符（实测 `\\server\share\` 原样保留），
+  // 于是 `\\server\share\` 与 `\\server\share` 会被判成两个不同目标 → 同一次意图
+  // 二次投递（正是契约 174 要防的方向）。
+  return normalizeForCompare(folder, platform);
 }
 
 /**

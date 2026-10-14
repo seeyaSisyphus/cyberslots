@@ -101,6 +101,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'autoCompactOff', 'contextFallbackMatch', 'contextFallbackTo', 'contextFallbackAdd',
     'motionPack', 'motionStandard', 'motionSnappy', 'motionCalm', 'motionOff',
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
+    'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
   ],
   permissions: [
@@ -644,6 +645,7 @@ interface PaneProps {
 function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   const [loginItem, setLoginItem] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+  const [loginItemBusy, setLoginItemBusy] = useState(false);
   useEffect(() => {
     let alive = true;
     void window.cyberslots
@@ -827,14 +829,32 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           onChange={(mode) => commit({ folderPickerMode: mode as AppSettings['folderPickerMode'] })}
         />
         <p className="text-[11px] leading-5 text-ink-faint">{t('folderPickerModeHint')}</p>
+        <Segmented
+          value={settings.folderPickerStart ?? 'home'}
+          options={[
+            { id: 'home', label: t('folderPickerStartHome') },
+            { id: 'roots', label: t('folderPickerStartRoots') },
+          ]}
+          onChange={(start) => commit({ folderPickerStart: start as AppSettings['folderPickerStart'] })}
+        />
+        <p className="text-[11px] leading-5 text-ink-faint">{t('folderPickerStartHint')}</p>
       </Section>
       <Section title={t('settingsOpenAtLogin')}>
         <Toggle
           checked={settings.openAtLogin === true && loginItem?.enabled === true}
-          disabled={!loginItem?.supported}
+          disabled={!loginItem?.supported || loginItemBusy}
           onChange={(v) => {
-            setLoginItem((prev) => (prev ? { ...prev, enabled: v } : prev));
-            commit({ openAtLogin: v });
+            setLoginItemBusy(true);
+            void window.cyberslots
+              .appLoginItemSet(v)
+              .then((r) => {
+                // 先落系统真源、再回显、最后按真实结果写偏好（主进程侧会再幂等应用一次）：
+                // Linux 写 ~/.config/autostart 可能失败（只读/权限），Windows 注册表也可能被
+                // 安全软件拦下 —— 失败时开关与偏好都不得停在「已开」。
+                setLoginItem(r);
+                if (r.enabled !== (settings.openAtLogin === true)) commit({ openAtLogin: r.enabled });
+              })
+              .finally(() => setLoginItemBusy(false));
           }}
         />
         <p className="text-[11px] leading-5 text-ink-faint">{t('settingsOpenAtLoginHint')}</p>
@@ -843,7 +863,7 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         <div className="flex items-center gap-3">
           <Toggle
             checked={contextMenu?.enabled === true}
-            disabled={!contextMenu?.supported || contextMenuBusy}
+            disabled={!contextMenu?.supported || contextMenu?.readOnly === true || contextMenuBusy}
             onChange={(v) => {
               setContextMenuBusy(true);
               void window.cyberslots
@@ -869,9 +889,26 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
             </span>
           )}
         </div>
+        {/* 文案按平台分流：Windows 走资源管理器注册表，Linux 走文件管理器动作文件；
+            生效后端显示名由主进程下发（渲染层不猜桌面环境）。 */}
         <p className="text-[11px] leading-5 text-ink-faint">
-          {contextMenu?.supported ? t('settingsContextMenuHint') : t('settingsContextMenuNotSupported')}
+          {!contextMenu?.supported
+            ? t('settingsContextMenuNotSupported')
+            : contextMenu?.platform === 'win32'
+              ? t('settingsContextMenuHintWindows')
+              : contextMenu?.platform
+                ? t('settingsContextMenuHintLinux')
+                : t('settingsContextMenuHintUnsupported')}
         </p>
+        {contextMenu?.supported && contextMenu?.backendLabel && (
+          <p className="text-[11px] leading-5 text-ink-faint">
+            {t('settingsContextMenuActiveOn').replace('{backend}', contextMenu.backendLabel)}
+          </p>
+        )}
+        {/* 有落点但当前不可写（开发模式）：禁用的开关必须说明原因，不留「点了没反应」。 */}
+        {contextMenu?.supported && contextMenu?.readOnly === true && (
+          <p className="text-[11px] leading-5 text-ink-faint">{t('settingsContextMenuDevMode')}</p>
+        )}
       </Section>
       <Section title={t('settingsZoom')}>
         <div className="flex items-center gap-2">

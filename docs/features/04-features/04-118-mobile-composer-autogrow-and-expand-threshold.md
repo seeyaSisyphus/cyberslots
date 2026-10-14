@@ -43,9 +43,9 @@
 ### 3.3 放大输入框贴底大抽屉与收起/发送语义重构（ExpandedInputSheet）
 
 针对点击放大按钮或加号菜单内「放大输入框」弹出的编辑视图进行全屏沉浸重构：
-- **大抽屉贴底形态**：将 `ExpandedInputSheet` 由误用的悬浮卡片形态切换为 `Sheet` 的 `dock={true}` 贴底抽屉模式，设置 `cardClassName="h-[82vh]"`；内部容器 `flex h-full min-h-0 flex-1 flex-col`，让多行输入 textarea（`flex-1 min-h-0 w-full`）占满剩余全部高度；
+- **大抽屉形态**：将 `ExpandedInputSheet` 由误用的悬浮卡片形态切换为 `Sheet` 的 `dock={true}` 贴底抽屉模式；**高度已按契约 54 升级为顶格全屏**（`fullHeight` + `cardClassName="h-[100dvh] flex flex-col"`，软键盘弹起时弹性自适应），内部容器 `flex h-full min-h-0 flex-1 flex-col`，让多行输入 textarea（`flex-1 min-h-0 w-full`）占满剩余全部高度；
 - **视觉与微排版**：采用 `bg-[var(--bg-panel)]` 柔和底衬与 15px 舒适字阶，无生硬外框，支持自动聚焦 `autoFocus` 与软键盘（`kbInset`）自适应高度调整；
-- **顶部把手与标题**：顶部居中挂载 36px 拖拽把手，左侧展示「长文输入」标题，右上角配备 `X` 快捷收起按钮；
+- **顶部标题栏**：左侧展示「长文输入」标题，右上角配备 `X` 快捷收起按钮（**原居中拖拽把手已按契约 42 彻底移除**，顶栏保持平整纯净）；
 - **按钮更名与草稿保真**：底部关闭按钮由「取消」更名为「收起」（`{t('collapse')}` / `Collapse`），准确传达“关闭后原样回填保留草稿”的交互心智；发送按钮支持强调色与 `BrandSpinner` 动效，直接发送当前编辑结果；
 - **光标落点继承与末尾兜底（2026-09-17 追加，详见 §4.231）**：彻底消除此前打开放大输入框时光标恒落开头（0）的缺陷；主输入框解耦用户主动落点与程序化聚焦，打开弹框时优先继承实时或最后落点，长文框改挂稳定 callback ref 在挂载同一提交精准应用；无落点记录（未碰过输入框的草稿）则统一兜底落文本末尾；长文框内落点双向回写，收起重开无缝衔接。
 
@@ -87,3 +87,13 @@
 - **发送超时**：`sendTimeoutMs` 纳入文本体积（长文在慢链路下不再确定性超时）。
 
 详见 [04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md](04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md)。
+
+---
+
+## 7. 长文抽屉内联图片附件草稿行（2026-10-14 追加，功能设计遗漏补齐，契约 70 / 85 / 405）
+
+用户提请「长文显示时的附件图片怎么展示，怎么设计界面呢。桌面和手机都要」—— `ExpandedInputSheet` 此前只渲染一个 textarea：图片草稿留在主输入卡的缩略图行里，进长文模式即「消失」。属契约 70「输入框内嵌图片草稿」只按主输入卡规划、漏了放大编辑面的功能设计遗漏（桌面端 `ExpandDialog` 同批收口，见 [04-04-composer.md](04-04-composer.md)）。
+
+- **卡片壳与缩略图行**：编辑区由裸 textarea 改为卡片壳（`flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px]` + `--bg-panel` + `focus-within:ring-1 focus-within:ring-[var(--accent)]`，聚焦光环由 textarea 本体移到壳上）；图片草稿行钉在卡片内部顶端并声明 `shrink-0`（软键盘挤压时只压 textarea、绝不压附件行）：`h-11 w-11` 圆角缩略图 + 横向滚动 `no-scrollbar` + 删除角标 `bg-black/65 backdrop-blur-md` 正向锚定 `top-0 right-0`（外层 `pt-1 pr-1` 呼吸槽，杜绝负坐标被滚动容器裁剪）；textarea 铺满卡片剩余高度，有图 `pt-1.5`、无图 `pt-3.5`（与缩略图行 `pb-0.5` 合成 8px 呼吸间距，与主输入卡同口径）。
+- **交互与单一真源**：点缩略图 → 页面级 `Lightbox`（`setPreviewIndex`，`z-50` portal 压在 `z-40` 抽屉之上，多图同组可左右切换）；点 × → 新抽出的共用 `removeDraftImage(previewUrl)`（触觉 + `blob:` 撤销 + 出列），主输入卡与长文抽屉共用同一份行为，删除后两处同步出列；`ExpandedInputSheet` 新增 `images` / `onOpenImage` / `onRemoveImage` 三个入参，与主输入卡共用同一份 `draftImages[sessionId]` 草稿 state（弹层内不另存副本）。
+- **验证** —— `SessionPage.expand.test.tsx` 新增 1 例（抽屉内两图可见 → 点图开灯箱 → 抽屉内删除后 store 与两处 UI 同步），契约 203 能红自检通过（抽屉不传 `images` → `expected [] to equal [...]`）；`npx tsc -p mobile/tsconfig.json` 零错误。

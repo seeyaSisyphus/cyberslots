@@ -3103,6 +3103,10 @@ export interface TitleGenSettings {
   model: string;
 }
 
+/** 文件夹选择器起始位置：'home' = 主目录（~），'roots' = 此电脑根层
+ *  （Windows 盘符列表 / posix `/`）。 */
+export type FolderPickerStart = 'home' | 'roots';
+
 export interface AppSettings {
   /** 明暗模式：浅色（米色护眼）/ 白色（纯白中性）/ 深色 / 跟随系统（只解析出浅色/深色）。 */
   themeMode: ThemeMode;
@@ -3114,6 +3118,10 @@ export interface AppSettings {
   closeBehavior: 'quit' | 'tray';
   /** 文件夹选择器形态：'builtin'（应用内置，支持多选与购物车）/ 'native'（操作系统原生）。默认 'builtin'。 */
   folderPickerMode?: 'builtin' | 'native';
+  /** 文件夹选择器起始位置。平台默认（Windows 'roots' 盘符列表，其余 'home' 主目录 ~）
+   *  由主进程 migrate 在缺字段/脏值时回填（src/main/config/settings.ts 单一真源）。
+   *  桌面内置选择器起点、原生对话框无记忆时的兜底、手机端浏览桌面目录的起点共用同一值。 */
+  folderPickerStart: FolderPickerStart;
   defaultPermissionMode: PermissionMode;
   /** 新建会话的初始计划模式开关（true = Plan，false = Agent）—— 与
    *  SessionMeta.planMode 同构，随会话落盘。antigravity 无真 plan（适配器
@@ -3323,9 +3331,10 @@ export interface AppSettings {
   windowBounds?: WindowBounds;
   /** 全局界面缩放（Ctrl/Cmd +/-/0 调整；undefined = 100%）。 */
   zoomFactor?: number;
-  /** 开机自启（仅打包后的 Windows/macOS 生效）。 */
+  /** 开机自启（仅打包后的 Windows/macOS/Linux 生效）。 */
   openAtLogin?: boolean;
-  /** Windows 资源管理器右键菜单「通过 CyberSlots 打开」偏好状态。 */
+  /** 系统右键菜单「通过 CyberSlots 打开」偏好状态（Windows 资源管理器 / Linux 文件管理器，
+   *  真源分别是注册表与文件管理器动作文件；本字段只是用户意图，如实回显以实测状态为准）。 */
   contextMenuEnabled?: boolean;
   /** 语音转文字（STT / Voice Input）配置。 */
   stt?: STTSettings;
@@ -3345,21 +3354,30 @@ export interface EngineDefaults {
 }
 
 
-/** Windows 系统右键菜单「通过 CyberSlots 打开」状态。 */
+/** 系统右键菜单「通过 CyberSlots 打开」状态（跨平台；后端由主进程按桌面环境选择）。 */
 export interface ContextMenuStatus {
-  /** 当前系统平台是否支持（Windows 支持）。 */
+  /** 当前平台/桌面环境是否有集成的落点（Windows 资源管理器、Linux 文件管理器）。 */
   supported: boolean;
-  /** 是否已在注册表中注册。 */
+  /** 是否已注册（Windows = 注册表键在位；Linux = 文件管理器动作文件在位）。 */
   enabled: boolean;
-  /** 注册表中绑定的路径与当前运行的 exe 路径是否失配（如免安装版移动了文件夹）。 */
+  /** 注册物绑定的启动路径与当前运行路径是否失配（便携版换目录 / AppImage 升级改名 /
+   *  参数被写改，如 `--no-sandbox` 丢失）。 */
   pathMismatch: boolean;
-  /** 当前注册表内已绑定的命令（失配时提示用户）。 */
+  /** 注册物里已绑定的命令（失配时提示用户）。 */
   registeredPath?: string;
   /** 当前程序可执行文件实际路径。 */
   currentPath: string;
-  /** 注册表查询失败（reg.exe 超时/被安全软件拦截等）：enabled 是用户偏好回退值
-   *  而非实测，状态未知。消费端必须据此提示，严禁把未知态谎报成「关」。 */
+  /** 查询失败（Windows 注册表被安全软件拦截 / Linux 配置文件不可读等）：enabled 是用户
+   *  偏好回退值而非实测，状态未知。消费端必须据此提示，严禁把未知态谎报成「关」。 */
   queryFailed?: boolean;
+  /** 当前平台标识（`process.platform`）：UI 按平台选文案提示。 */
+  platform?: string;
+  /** 生效后端的稳定 id（如 `linux-thunar` / `win32-registry`），日志与排查用。 */
+  backendId?: string;
+  /** 生效后端的本地化显示名（如「Thunar（XFCE）自定义动作」），用于「已接入 XXX」文案。 */
+  backendLabel?: string;
+  /** 有集成落点但当前不允许写（开发模式不污染用户配置）：开关应禁用并提示「打包版可用」。 */
+  readOnly?: boolean;
 }
 // ------------------------------------------------------------ remote control
 

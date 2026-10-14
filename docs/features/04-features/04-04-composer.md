@@ -102,4 +102,9 @@
     - **② 移动端单 DOM 节点复用与触屏状态机**：翻面改在单一 `<button>` 上置换内容与样式，确保 `touchstart` → `touchend` 触屏手势目标链完整；引入 `btnTouchRef` 锁，触摸长按期间抑制原生 `contextmenu` 防双翻抵消；在 `canFlipStop` 复位 effect 中熔断清理计时器防下一轮污染；移动端 i18n 补齐 `stopping` 词条并消除硬编码。
     - **③ 桌面端切会话清理**：`Composer.tsx` 在 `sessionId` 变更 effect 中补齐 `setFlipBack(false)`。
   - **验证**：自动化测试 `Composer.stopFlip.test.tsx`（6 例全绿）与 `SessionPage.stopFlip.test.tsx`（4 例全绿，包含节点复用断言 `toBe(queueBtn)` 与长按期间回合收尾作废断言）；契约 203 可失败性反例自检通过（模拟强行卸载重挂与撤销熔断均精确转红）；双端类型检查零错误。
+- **长文展开弹窗内联图片附件草稿行与加图三通道（2026-10-14 追加，功能设计遗漏补齐，契约 123 / 405，详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：
+  - **痛点与现象**：长文展开弹窗（`ExpandDialog`）此前只渲染一个 textarea —— 图片附件留在背后的主输入卡缩略图行里，进长文模式图「消失」（用户以为丢图）；弹窗遮住主输入卡后，拖拽区与「+」附件入口都不可达；发送按钮 `disabled={!value.trim()}` 让纯图片长文发不出去。
+  - **根因（功能设计遗漏）**：契约 70「输入框内嵌图片草稿」只按主输入卡规划，放大编辑面（桌面 `ExpandDialog` / 手机端 `ExpandedInputSheet`）未纳入；契约 123 的纯图片放行面也只登记了手机端三处（主会话 / Sidechat / `ExpandedInputSheet`），桌面放大弹窗是漏网的第四个。
+  - **改法（`src/renderer/src/components/Composer.tsx`）** —— `ExpandDialog` 新增 `images` / `onOpenImage` / `onRemoveImage` / `onPasteImages` / `onDropFiles` 五个入参，与主输入卡**共用同一份** `attachments` 草稿 state（弹窗内删除即两处同步出列，`removeAttachment` 单一口径）；编辑区由裸 textarea 改为卡片壳（`rounded-xl border border-line bg-bg-input` + `focus-within:border-accent`），顶部 `ImageThumb` 自适应换行缩略图行（56px、hover 显 ×、点击开灯箱 —— 灯箱 `z-50` 压在弹窗 `z-40` 之上，Esc 关灯箱后弹窗仍在），textarea 铺满剩余高度（有图 `pt-1.5` / 无图 `pt-3`）；加图三通道 = **Ctrl+V**（复用 `handleImagePaste`：落临时文件 → 附件）+ **整窗拖放**（复用 `addFiles`，FileTree 内部拖拽的 `TREE_NODE_MIME` 通道照旧）+ **底部 `ImageIcon` 按钮与隐藏 `accept="image/*"` 输入**（非图片文件刻意不入此口 —— 行内胶囊挂在主输入卡里，弹窗期间插进去用户看不见）；发送门禁改 `disabled={!value.trim() && images.length === 0}`。
+  - **验证** —— 新增 `src/renderer/src/components/Composer.expandAttachments.test.tsx` 2 例（缩略图/灯箱/删除/纯图片可发；Ctrl+V 粘贴落附件），回归 `Composer.expandCaret` / `Composer.cutAttachments`；契约 203 能红自检逐条通过（去掉缩略图行 / 回退发送门禁为只看文本 / 去掉弹窗 `onPaste` 各自精准转红）。
 > [← 返回总览](../index.md)

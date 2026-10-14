@@ -1,221 +1,236 @@
 /**
- * contextMenu.ts —— Windows 资源管理器「通过 CyberSlots 打开」右键菜单管理模块。
+ * contextMenu.ts —— 系统右键菜单「通过 CyberSlots 打开」的**跨平台门面**。
  *
- * 针对免安装绿色版/便携版与安装版统一管理：
- * - 注册至当前用户注册表分支（HKCU\Software\Classes），无需管理员 UAC 提权。
- * - 注册位置包括：
- *     1) 文件夹自身右键：Directory\shell\CyberSlots
- *     2) 文件夹背景空白处右键：Directory\Background\shell\CyberSlots
- *     3) 驱动器根目录右键：Drive\shell\CyberSlots
- * - 支持检测绿色版移动目录后的路径漂移（pathMismatch），并提供一键重新对齐更新。
- * - 查询三态区分「键不存在（reg 退出码 1）」与「查询失败（超时/被拦截，queryFailed）」，
- *   未知态回退用户偏好展示，不谎报为关。
- * - 启动自愈（ensureContextMenuRegistration）：偏好开启但键被清理误删/换机丢失/路径
- *   漂移时静默重注册。
- * - 非 win32 环境优雅降级（supported: false）。
+ * 架构（高内聚低耦合）：
+ *   ┌─────────────────────────── 本文件（门面） ───────────────────────────┐
+ *   │  只做三件事：① 按平台装配后端 → ② 选一个当前生效的后端 → ③ 把结果投影 │
+ *   │  成 IPC 状态（补启动目标/平台/后端显示名）。不认识注册表，也不认识    │
+ *   │  Thunar/KDE 的配置文件格式。                                          │
+ *   └───────────────┬──────────────────────────────────────────────────────┘
+ *                   │  ContextMenuBackend（统一契约，见 contextMenu/core.ts）
+ *       ┌───────────┴────────────┬───────────────┬───────────────┐
+ *   backend-win32.ts        backends/thunar.ts  backends/kde.ts  backends/nemo.ts
+ *   （HKCU 注册表）          （uca.xml）         （servicemenu）  （nemo_action）
+ *                                   └──── backends/desktopAction.ts ────┘
+ *                                       （.desktop 的 [Desktop Action]）
+ *
+ * 新增一个桌面环境 = 新增一个 backend 文件并在 `backends/linux.ts` 注册一行：
+ * 本文件、`core.ts`、IPC 契约都不需要改。
+ *
+ * 历史：Windows 注册表实现原先就在本文件里（契约 301），现已原样搬进
+ * `backend-win32.ts`，行为逐字未变；本文件保留同名导出以维持 IPC/启动自愈入口稳定。
  */
-
-import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
-import { promisify } from 'node:util';
-import { app } from 'electron';
 
 import { log } from '../log/logger';
 import type { ContextMenuStatus } from '../../shared/types';
-
-const execFileAsync = promisify(execFile);
+import {
+  clearContextMenuBackends,
+  defaultContextMenuLabel,
+  getContextMenuBackend,
+  pickContextMenuBackend,
+  registerContextMenuBackend,
+  registeredContextMenuBackends,
+  type ContextMenuBackend,
+} from './contextMenu/core';
+import { createWin32Backend } from './contextMenu/backend-win32';
+import {
+  __resetLinuxBackendRegistration,
+  registerLinuxContextMenuBackends,
+} from './contextMenu/backends/linux';
+import { currentContextMenuEnv, launchCommandFor } from './contextMenu/env';
+import type { ContextMenuEnv } from './contextMenu/env';
 
 const SCOPE = 'platform.contextMenu';
 
-/** 注册表项集合（统一生命周期维护）。 */
-const REG_KEYS = [
-  'HKCU\\Software\\Classes\\Directory\\shell\\CyberSlots',
-  'HKCU\\Software\\Classes\\Directory\\Background\\shell\\CyberSlots',
-  'HKCU\\Software\\Classes\\Drive\\shell\\CyberSlots',
-] as const;
+/** 后端装配是否已完成（进程内幂等）。 */
+let assembled = false;
 
-
-/** 获取当前启动命令（区分打包版与开发版）。 */
-function buildLaunchCommand(argToken: string): string {
-  if (app?.isPackaged) {
-    return `"${process.execPath}" ${argToken}`;
-  }
-  const appPath = app?.getAppPath ? app.getAppPath() : process.cwd();
-  return `"${process.execPath}" "${appPath}" ${argToken}`;
-}
-
-/** 获取图标路径（直接使用当前 exe 内嵌图标或资源 ico）。 */
-function resolveIconPath(): string {
-  if (app?.isPackaged) {
-    return `"${process.execPath}",0`;
-  }
-  const appPath = app?.getAppPath ? app.getAppPath() : process.cwd();
-  const icoPath = join(appPath, 'resources', 'icon.ico');
-  if (existsSync(icoPath)) {
-    return `"${icoPath}"`;
-  }
-  return `"${process.execPath}",0`;
-}
-
-/** 执行 reg.exe 辅助函数。 */
-async function runReg(args: string[]): Promise<{ stdout: string; stderr: string }> {
-  return execFileAsync('reg.exe', args, { windowsHide: true, timeout: 10_000 });
-}
-
-/** reg 查询三态：found = 已注册并解析出命令；missing = 键/值不存在（确定未启用）；
- *  failed = 查询本身失败（超时被杀/被安全软件拦截/无法执行），状态未知。 */
-type RegLookup = { state: 'found'; command: string } | { state: 'missing' } | { state: 'failed' };
-
-/** 查询主键 command 的默认值。reg.exe 查不到键时以退出码 1 结束 —— 必须与超时被杀
- *  （killed / 其他退出码 / ENOENT）区分开：前者是确定的「未启用」，后者是未知态。 */
-async function lookupRegisteredCommand(): Promise<RegLookup> {
-  try {
-    const { stdout } = await runReg(['query', `${REG_KEYS[0]}\\command`, '/ve']);
-    // 匹配 stdout 中的默认值: REG_SZ    <command>
-    const match = /REG_SZ\s+(.+)$/m.exec(stdout);
-    return match?.[1] ? { state: 'found', command: match[1].trim() } : { state: 'missing' };
-  } catch (err) {
-    // execFile 失败时 error.code = 退出码（1 = 键不存在）；超时被杀时 killed=true、
-    // code 为 null/SIGTERM；无法执行时 code 为 'ENOENT' 字符串 —— 后两者均属未知态。
-    const code = err && typeof err === 'object' && 'code' in err ? err.code : undefined;
-    return code === 1 ? { state: 'missing' } : { state: 'failed' };
-  }
-}
-
-/** 查询当前右键菜单注册状态。preferredEnabled 仅在查询失败（状态未知）时作 enabled
- *  的回退展示值，并带 queryFailed 标记 —— 严禁把未知态谎报成「关」。 */
-export async function getContextMenuStatus(preferredEnabled?: boolean): Promise<ContextMenuStatus> {
-  const supported = process.platform === 'win32';
-  const appPath = app?.getAppPath ? app.getAppPath() : process.cwd();
-  const currentPath = app?.isPackaged ? process.execPath : join(appPath, 'resources');
-  if (!supported) {
-    return {
-      supported: false,
-      enabled: false,
-      pathMismatch: false,
-      currentPath,
-    };
-  }
-
-  let lookup = await lookupRegisteredCommand();
-  // 查询失败重试一次吸收 reg.exe 瞬态卡顿；仍失败则如实报告未知态。
-  if (lookup.state === 'failed') lookup = await lookupRegisteredCommand();
-  if (lookup.state === 'failed') {
-    log.warn(SCOPE, 'registry query failed; context menu state unknown', {});
-    return {
-      supported: true,
-      enabled: preferredEnabled === true,
-      pathMismatch: false,
-      currentPath,
-      queryFailed: true,
-    };
-  }
-  if (lookup.state === 'missing') {
-    return {
-      supported: true,
-      enabled: false,
-      pathMismatch: false,
-      currentPath,
-    };
-  }
-
-  // 如果包含的 exe 路径与当前 process.execPath 不一致，则视为路径漂移
-  const isPathMatched = lookup.command.toLowerCase().includes(process.execPath.toLowerCase());
+/** macOS 等无集成面平台的固定状态（`supported: false`，UI 显示「本平台不支持」）。 */
+function unsupportedStatus(currentPath: string): ContextMenuStatus {
   return {
-    supported: true,
-    enabled: true,
-    pathMismatch: !isPathMatched,
-    registeredPath: lookup.command,
+    supported: false,
+    enabled: false,
+    pathMismatch: false,
     currentPath,
+    platform: process.platform,
   };
 }
 
-/** 注册系统右键菜单（支持中英文文案）。 */
-export async function enableContextMenu(label?: string): Promise<{ success: boolean; error?: string }> {
-  if (process.platform !== 'win32') {
-    return { success: false, error: 'Platform not supported' };
+/**
+ * 装配当前平台的后端（幂等）。
+ *
+ * win32：只装注册表后端；linux：装全部文件管理器后端（顺序即探测优先级）；
+ * 其它平台：不装任何后端 → 门面统一回 `supported: false`。
+ */
+export function assembleContextMenuBackends(env?: ContextMenuEnv): void {
+  if (assembled) return;
+  assembled = true;
+  if (process.platform === 'win32') {
+    registerContextMenuBackend(createWin32Backend());
+    return;
   }
-
-  const menuText = label?.trim() || '通过 CyberSlots 打开';
-  const iconPath = resolveIconPath();
-
-  try {
-    for (const baseKey of REG_KEYS) {
-      const isBackground = baseKey.includes('Background');
-      const argToken = isBackground ? '"%V"' : '"%1"';
-      const command = buildLaunchCommand(argToken);
-
-      // 1. 设置菜单显示文本 (Default)
-      await runReg(['add', baseKey, '/ve', '/d', menuText, '/f']);
-      // 2. 设置图标
-      await runReg(['add', baseKey, '/v', 'Icon', '/d', iconPath, '/f']);
-      // 3. 设置执行命令
-      await runReg(['add', `${baseKey}\\command`, '/ve', '/d', command, '/f']);
-    }
-
-    log.info(SCOPE, 'context menu enabled successfully in HKCU', {
-      menuText,
-      execPath: process.execPath,
-      isPackaged: app?.isPackaged ?? false,
-    });
-    return { success: true };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error(SCOPE, 'failed to enable context menu', { error: message }, err);
-    return { success: false, error: message };
+  if (process.platform === 'linux') {
+    registerLinuxContextMenuBackends(env ?? currentContextMenuEnv());
   }
 }
 
-/** 注销系统右键菜单。 */
-export async function disableContextMenu(): Promise<{ success: boolean; error?: string }> {
-  if (process.platform !== 'win32') {
-    return { success: false, error: 'Platform not supported' };
-  }
-
-  try {
-    for (const baseKey of REG_KEYS) {
-      try {
-        await runReg(['delete', baseKey, '/f']);
-      } catch {
-        // 键可能本就不存在，静默跳过
-      }
-    }
-
-    log.info(SCOPE, 'context menu disabled successfully in HKCU', {});
-    return { success: true };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error(SCOPE, 'failed to disable context menu', { error: message }, err);
-    return { success: false, error: message };
-  }
+/** 当前生效的后端（可能为 null：平台无集成面）。 */
+export async function activeContextMenuBackend(lang: string): Promise<ContextMenuBackend | null> {
+  assembleContextMenuBackends();
+  const candidates = registeredContextMenuBackends().filter((b) => b.supported());
+  if (candidates.length === 0) return null;
+  const env = currentContextMenuEnv();
+  return pickContextMenuBackend(candidates, env.desktopEnv, lang);
 }
 
-/** 右键菜单显示文案（随应用语言，中英文）。 */
-export function contextMenuLabel(lang: string): string {
-  return lang === 'en' ? 'Open with CyberSlots' : '通过 CyberSlots 打开';
+/** 把后端状态投影成跨端 IPC 状态（补上启动目标/平台/后端显示名）。 */
+function project(
+  backend: ContextMenuBackend | null,
+  status: {
+    supported: boolean;
+    enabled: boolean;
+    pathMismatch: boolean;
+    registeredPath?: string;
+    queryFailed?: boolean;
+    readOnly?: boolean;
+    /** 后端自报的当前启动目标（缺省时门面退回 `launchCommandFor` 的结果）。 */
+    currentPath?: string;
+  },
+  env: ContextMenuEnv,
+  lang: string,
+): ContextMenuStatus {
+  const command = launchCommandFor(env);
+  return {
+    supported: status.supported,
+    enabled: status.enabled,
+    pathMismatch: status.pathMismatch,
+    ...(status.registeredPath ? { registeredPath: status.registeredPath } : {}),
+    // 后端的自报优先：Windows 后端在开发态改指发布版产物（见 ContextMenuBackendStatus.currentPath），
+    // 用统一的 launchCommandFor 会与 registeredPath 矛盾。
+    currentPath: status.currentPath ?? command?.execPath ?? env.execPath,
+    ...(status.queryFailed ? { queryFailed: true } : {}),
+    ...(status.readOnly ? { readOnly: true } : {}),
+    platform: process.platform,
+    ...(backend ? { backendId: backend.id, backendLabel: backend.displayName(lang) } : {}),
+  };
 }
 
 /**
- * 启动自愈：用户偏好开启，但注册表键被清理/安全软件误删或换机丢失（或路径漂移失配）
- * 时静默重注册对齐。查询失败（状态未知）不动注册表；dev（未打包）不写注册表防污染；
- * 任何失败只记日志，绝不阻塞启动。
+ * 查询当前系统右键菜单注册状态。
+ *
+ * `preferredEnabled` 仅在状态未知（查询失败）时作 enabled 的回退展示值并带
+ * `queryFailed` —— 契约 301：严禁把未知态谎报成「关」。
  */
-export async function ensureContextMenuRegistration(preferredEnabled: boolean, lang: string): Promise<void> {
-  if (process.platform !== 'win32' || !app?.isPackaged || !preferredEnabled) return;
+export async function getContextMenuStatus(
+  preferredEnabled?: boolean,
+  lang = 'zh',
+): Promise<ContextMenuStatus> {
+  const env = currentContextMenuEnv();
+  const backend = await activeContextMenuBackend(lang);
+  if (!backend) {
+    return unsupportedStatus(launchCommandFor(env)?.execPath ?? env.execPath);
+  }
   try {
-    const status = await getContextMenuStatus(true);
+    const status = await backend.probeStatus(preferredEnabled === true, lang);
+    return project(backend, status, env, lang);
+  } catch (err) {
+    log.error(backend.scope, 'context menu status probe crashed', { backend: backend.id }, err);
+    return {
+      ...project(backend, { supported: true, enabled: preferredEnabled === true, pathMismatch: false }, env, lang),
+      queryFailed: true,
+    };
+  }
+}
+
+/** 注册系统右键菜单（按当前生效后端）。 */
+export async function enableContextMenu(
+  label?: string,
+  lang = 'zh',
+): Promise<{ success: boolean; error?: string }> {
+  const env = currentContextMenuEnv();
+  const backend = await activeContextMenuBackend(lang);
+  if (!backend) {
+    return { success: false, error: `Platform not supported: ${process.platform}` };
+  }
+  void label; // 文案由内核统一给（`defaultContextMenuLabel`），保留参数仅为兼容旧调用点。
+  const res = await backend.enable(lang);
+  if (res.success) {
+    log.info(backend.scope, 'context menu enabled', { backend: backend.id, execPath: env.execPath });
+  }
+  return res;
+}
+
+/** 注销系统右键菜单（按当前生效后端）。 */
+export async function disableContextMenu(lang = 'zh'): Promise<{ success: boolean; error?: string }> {
+  const backend = await activeContextMenuBackend(lang);
+  if (!backend) {
+    return { success: false, error: `Platform not supported: ${process.platform}` };
+  }
+  const res = await backend.disable();
+  if (res.success) {
+    log.info(backend.scope, 'context menu disabled', { backend: backend.id });
+  }
+  return res;
+}
+
+/** 右键菜单显示文案（随应用语言，中英文）——跨平台统一文案真源。 */
+export function contextMenuLabel(lang: string): string {
+  return defaultContextMenuLabel(lang);
+}
+
+/**
+ * 启动自愈：偏好开启，但注册物被清理/换机丢失/路径漂移（或参数被写改）时静默重注册对齐。
+ *
+ * 与平台无关的编排（原 Windows 专属逻辑，现对 Linux 后端同样生效）：
+ *  - 查询失败（状态未知）→ 不动注册物（避免把用户刚关掉的又打开）；
+ *  - 已注册且路径/参数对齐 → 不重写（幂等，否则每次启动都改用户的文件/注册表）；
+ *  - dev（未打包）由各后端自己决定是否落地（桌面动作后端拒绝污染用户菜单）。
+ */
+export async function ensureContextMenuRegistration(
+  preferredEnabled: boolean,
+  lang: string,
+): Promise<void> {
+  if (!preferredEnabled) return;
+  try {
+    const env = currentContextMenuEnv();
+    const backend = await activeContextMenuBackend(lang);
+    if (!backend) return;
+    const status = await backend.probeStatus(true, lang);
     if (status.queryFailed || (status.enabled && !status.pathMismatch)) return;
-    const res = await enableContextMenu(contextMenuLabel(lang));
+    // readOnly（dev 不写用户配置）必须连自愈一起挡住：否则「开关禁用 + 提示打包版可用」
+    // 与「启动期悄悄写文件」并存，同一份偏好在两处得到相反兑现 —— 状态与行为必须同源。
+    if (status.readOnly) return;
+    const res = await backend.enable(lang);
     if (res.success) {
-      log.info(SCOPE, 'context menu self-healed on startup', {
+      log.info(backend.scope, 'context menu self-healed on startup', {
+        backend: backend.id,
         wasEnabled: status.enabled,
         pathMismatch: status.pathMismatch,
+        execPath: env.execPath,
       });
     } else {
-      log.warn(SCOPE, 'context menu self-heal failed', { error: res.error });
+      log.warn(backend.scope, 'context menu self-heal failed', {
+        backend: backend.id,
+        error: res.error,
+      });
     }
   } catch (err) {
     log.error(SCOPE, 'context menu self-heal crashed', undefined, err);
   }
+}
+
+/** 仅测试：解析后端 id（断言门面按桌面环境选中了正确的后端）。 */
+export function contextMenuBackendById(id: string): ContextMenuBackend | undefined {
+  return getContextMenuBackend(id);
+}
+
+/**
+ * 仅测试：重置装配与注册表，让每个用例能在自己的假 home / 桌面环境下重新装配。
+ *
+ * 生产路径**绝不能**调用：装配是进程内一次性幂等（避免热重载双份后端）。
+ */
+export function __resetContextMenuAssemblyForTest(): void {
+  assembled = false;
+  __resetLinuxBackendRegistration();
+  clearContextMenuBackends();
 }
