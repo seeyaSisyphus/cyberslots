@@ -21,6 +21,7 @@ import ArchivedView from './components/ArchivedView';
 import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import GlobalSearchDialog from './components/GlobalSearchDialog';
 import TrustDialog from './components/TrustDialog';
+import { WindowControls } from './components/WindowControls';
 import WebPasswordSaveDialog from './components/WebPasswordSaveDialog';
 import WebPermissionDialog from './components/WebPermissionDialog';
 import WebSendConfirmDialog from './components/WebSendConfirmDialog';
@@ -246,11 +247,25 @@ export default function App(): JSX.Element {
     peekTimer.current = setTimeout(() => setPeek(false), 250);
   };
 
+  // 平台分流：Linux 无 WCO 叠加层（契约 144）—— 顶栏右簇改与下方内容行同构对齐
+  // （铃铛居中于 48px 槽位 = 右侧 rail 列心；性能徽标右缘 = 内容行 px-5 右缘）。
+  const isLinux = window.cyberslots.platform === 'linux';
+
   return (
     <div className="flex h-full flex-col bg-bg-canvas text-ink">
       {/* 40px 拖拽标题条 — 与侧栏同色融合（codex 桌面版风），无分隔线；
-          右侧让出原生三键区（titlebar-right-inset），铃铛与右上角光晕不再被三键盖住 */}
-      <header className="drag titlebar-right-inset flex h-10 shrink-0 items-center gap-2 pl-4">
+          两侧按系统三键实际所在侧让位（titlebar-inset）—— 三键在右（Windows 默认）或
+          在左（Linux 跟随 WM/主题，如 WhiteSur CHM|）时，品牌 logo 与右上角铃铛/光晕
+          都不会被三键盖住 */}
+      {/* Linux 无 WCO 叠加层：顶栏右侧让位改由「与右侧 rail 同构的 48px 槽位」
+          （见下方通知簇）承担 —— 这里清零 .titlebar-inset 的右内边距，否则铃铛列心
+          比 rail 图标列心偏左 6px（2026-10-11 用户实测）；win32/darwin 保留 WCO 安全区 */}
+      <header
+        className="drag titlebar-inset flex h-10 shrink-0 items-center gap-2"
+        style={isLinux ? { paddingRight: 0 } : undefined}
+      >
+        {/* Linux 自绘红绿灯三键（win32/darwin 渲染 null，由原生 WCO 承担；契约 144） */}
+        <WindowControls />
         {/* 品牌占标题栏最左（Windows 应用图标惯例位，品牌优先）；
             折叠按钮紧随其后 — 品牌宽度恒定，按钮在两种状态下位置依然不变，图标交叉旋转淡入淡出 */}
         <span className="flex items-center gap-1 text-[12px] font-semibold tracking-wide text-ink-soft">
@@ -278,10 +293,23 @@ export default function App(): JSX.Element {
               }`}
           />
         </IconButton>
-        {/* 通知中心铃铛：靠右（drag 区内 button 自动 no-drag 可点） */}
-        <span className="ml-auto flex items-center gap-2">
-          <DeviceOverloadBadge />
-          <NotificationCenterButton />
+        {/* 通知中心铃铛 + 性能徽标：靠右（drag 区内 button 自动 no-drag 可点）。
+            Linux（无 WCO）：与下方内容行共用竖直基准线 —— 铃铛居中于 48px 槽位
+            （与右侧 rail 列同宽同轴，列心 = 窗右缘-24px），徽标 mr-5 使右缘 =
+            内容行 px-5 右缘（rail 左缘-20px）；两者共同对齐「● 执行中 · 耗时」行
+            （2026-10-11 用户实测：铃铛列心 1892 vs rail 1896、徽标右缘 1889 vs 文字 1850）。
+            win32/darwin 保持 gap-2 + WCO 安全区让位不变。 */}
+        <span className={`ml-auto flex items-center ${isLinux ? '' : 'gap-2'}`}>
+          <span className={isLinux ? 'mr-5' : ''}>
+            <DeviceOverloadBadge />
+          </span>
+          {isLinux ? (
+            <span className="flex w-12 shrink-0 items-center justify-center">
+              <NotificationCenterButton />
+            </span>
+          ) : (
+            <NotificationCenterButton />
+          )}
         </span>
       </header>
 

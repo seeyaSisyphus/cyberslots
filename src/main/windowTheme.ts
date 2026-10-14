@@ -8,6 +8,8 @@ import { app, nativeTheme } from 'electron';
 import type { BrowserWindow } from 'electron';
 import { join } from 'node:path';
 
+import { IPC } from '@shared/ipc';
+import type { WindowChromeState } from '@shared/ipc';
 import type { ResolvedMode, ThemeMode, WindowAppearance } from '@shared/types';
 
 interface ChromeColors {
@@ -49,12 +51,42 @@ export function chromeFor(appearance: WindowAppearance): ChromeColors {
  *  底色，渲染层自绘的顶栏底色与「控制光晕」会被整块盖住：电脑/浏览器控制期间四周泛起
  *  品牌金脉冲时，右上角留下一块与边缘光线不匹配的方角（用户实测反馈）。透明后该区域
  *  颜色完全交给页面 —— 主窗 40px 标题条与内置浏览器弹窗 36px 页签条都已按
- *  env(titlebar-area-width) 让出三键区并自绘同色底，静止态像素与原先一致。 */
+ *  env(titlebar-area-x/width) 双侧让出三键区（Linux 无 WCO，改由渲染层自绘三键，
+ *  见 usesNativeWindowControls）并自绘同色底，静止态像素与原先一致。 */
 export const WCO_OVERLAY_COLOR = 'rgba(0, 0, 0, 0)';
+
+/** 原生 WCO 三键（win32/darwin）平台判据。
+ *
+ *  Linux 不用 WCO：Electron 在 Linux 的 WCO 三键是**固定单色形态**（半透明黑圆盘 +
+ *  单色符号，`color`/`symbolColor` 之外无任何旋钮），2026-10-11 实测：聚焦/失焦
+ *  完全同色（无 macOS 语义）、`height: 0` 与透明 `symbolColor` 也去不掉圆盘 ——
+ *  在苹果风桌面（WhiteSur 等）上呈现为突兀的灰圆盘。故 Linux 关掉 WCO，由渲染层
+ *  自绘 macOS 风红绿灯三键（`WindowControls`，契约 144）。 */
+export function usesNativeWindowControls(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' || platform === 'darwin';
+}
+
+/** 挂自绘三键所需的状态推送（仅 Linux）：聚焦 / 最大化变化 → 该窗口渲染层。
+ *  win32/darwin 由原生 WCO 承担，不挂（既有行为零变化）。初值由渲染层经
+ *  `IPC.windowChromeState` 主动查询，这里只负责变化推送。 */
+export function attachWindowChromeState(win: BrowserWindow, platform: NodeJS.Platform = process.platform): void {
+  if (usesNativeWindowControls(platform)) return;
+  const push = (): void => {
+    if (win.isDestroyed()) return;
+    const state: WindowChromeState = { focused: win.isFocused(), maximized: win.isMaximized() };
+    win.webContents.send(IPC.windowChromeStateChanged, state);
+  };
+  win.on('focus', push);
+  win.on('blur', push);
+  win.on('maximize', push);
+  win.on('unmaximize', push);
+}
 
 export function applyWindowTheme(win: BrowserWindow, appearance: WindowAppearance, overlayHeight = TITLEBAR_HEIGHT): void {
   const colors = chromeFor(appearance);
   win.setBackgroundColor(colors.bg);
+  // Linux：无 WCO 叠加层（三键由渲染层自绘），不调用 setTitleBarOverlay。
+  if (!usesNativeWindowControls()) return;
   try {
     win.setTitleBarOverlay({ color: WCO_OVERLAY_COLOR, symbolColor: colors.symbol, height: overlayHeight });
   } catch {

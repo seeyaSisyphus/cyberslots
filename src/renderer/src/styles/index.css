@@ -186,13 +186,17 @@ body > :not(#root) {
   -webkit-app-region: no-drag;
 }
 
-/* WCO 三键安全区（主窗 40px 标题条右侧）：titleBarOverlay 由系统绘制在网页之上、
-   不参与页面布局 —— 右侧内容必须自己让出三键区宽度，否则会被整块盖住（历史 bug：
-   通知中心铃铛在标题条最右，被三键完全遮挡，既不可见也不可点）。三键区宽 = 标题条
-   宽 100% - env(titlebar-area-width)（= 窗口宽），+8px 取内置浏览器页签条同款呼吸
-   间距；env 缺失（非 WCO 环境，回退 100%）时为 16px = 原 px-4 右内边距，不塌陷。 */
-.titlebar-right-inset {
-  padding-right: max(16px, calc(100% - env(titlebar-area-width, 100%) + 8px));
+/* WCO 三键安全区（主窗 40px 标题条，双侧）：titleBarOverlay 由系统绘制在网页之上、
+   不参与页面布局，且三键**在哪一侧由系统窗口布局决定**（Windows 默认在右；Linux
+   跟随 WM/主题 —— WhiteSur `CHM|` 三键在左，实测 env(titlebar-area-x) = 113px），
+   故两侧都必须按系统几何让位，否则被整块盖住（历史 bug：三键在右时通知中心铃铛
+   被遮；2026-10-11 三键在左时品牌 logo 与「赛博老虎机」被遮）。几何口径：
+   env(titlebar-area-x) = 可用区左缘（= 左侧三键宽），env(titlebar-area-width) = 可用
+   区宽 → 左让位 x，右让位 100% - x - width；+8px 取内置浏览器页签条同款呼吸间距；
+   env 缺失（非 WCO 环境，回退 0px / 100%）时两侧均为 16px = 原 px-4 内边距，不塌陷。 */
+.titlebar-inset {
+  padding-left: max(16px, calc(env(titlebar-area-x, 0px) + 8px));
+  padding-right: max(16px, calc(100% - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100%) + 8px));
 }
 
 body {

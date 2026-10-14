@@ -69,6 +69,10 @@ const I18N = {
     permTitlePointerLock: '想要锁定你的鼠标指针',
     permTitleFullscreen: '想要进入全屏',
     permTitleUnknown: '想要请求权限',
+    windowClose: '关闭窗口',
+    windowMinimize: '最小化',
+    windowMaximize: '最大化',
+    windowRestore: '还原窗口',
   },
   en: {
     back: 'Back',
@@ -125,6 +129,10 @@ const I18N = {
     permTitlePointerLock: 'This page wants to lock the pointer',
     permTitleFullscreen: 'This page wants to enter fullscreen',
     permTitleUnknown: 'This page requests a permission',
+    windowClose: 'Close window',
+    windowMinimize: 'Minimize',
+    windowMaximize: 'Maximize',
+    windowRestore: 'Restore window',
   },
 } as const;
 const t = I18N[lang];
@@ -256,6 +264,62 @@ function applyDownloadState(s: WebViewState): void {
   if (s.downloadActive > 0 && dlActive.size === 0 && !dlSyncInFlight) void syncDownloads();
 }
 
+// ---------- 窗口控制三键（Linux 自绘红绿灯，契约 144） ----------
+// Linux 上 Electron 的 WCO 三键是固定单色形态（无法呈现主题红绿灯），主进程在 Linux
+// 关掉了 titleBarOverlay（见 usesNativeWindowControls）—— 这里在页签条最左自绘；
+// win32/darwin 由原生 WCO 承担，不渲染。失焦转灰、悬停整组显形符号（macOS 语义）。
+// 符号几何与主窗 WindowControls 同源：12×12 盒（= 圆盘盒，居中为结构保证）、几何关于
+// (6,6) 点对称、墨迹跨 ~6px（盘径 50%、边距 3px）、笔画 1.1（1x 下四瓣留空隙，不糊成实心菱形）。
+const WC_GLYPH = {
+  close: '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><g stroke="currentColor" stroke-width="1.1" stroke-linecap="round"><path d="M3.4 3.4L8.6 8.6"/><path d="M8.6 3.4L3.4 8.6"/></g></svg>',
+  minimize: '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M3.6 6H8.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
+  maximize: '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><g fill="currentColor"><path d="M6.1 3.1H8.9V5.9Z"/><path d="M5.9 8.9H3.1V6.1Z"/></g></svg>',
+  restore: '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><g fill="currentColor"><path d="M3.1 3.1H5.9V5.9Z"/><path d="M8.9 8.9H6.1V6.1Z"/></g></svg>',
+} as const;
+
+let wctlEl: HTMLDivElement | null = null;
+/** 订阅后是否已收到过推送 —— 初值查询晚于推送返回时，不得用旧值覆盖新值。 */
+let wctlPushed = false;
+
+function applyWindowChromeState(s: { focused: boolean; maximized: boolean }): void {
+  if (!wctlEl) return;
+  wctlEl.dataset.focused = s.focused ? '1' : '0';
+  const maxBtn = wctlEl.querySelector<HTMLButtonElement>('button[data-act="maximize"]');
+  if (maxBtn) {
+    maxBtn.setAttribute('aria-label', s.maximized ? t.windowRestore : t.windowMaximize);
+    const disc = maxBtn.firstElementChild;
+    if (disc) disc.innerHTML = s.maximized ? WC_GLYPH.restore : WC_GLYPH.maximize;
+  }
+}
+
+/** 创建（一次）并返回窗口控制组；非 Linux 返回 null（由原生 WCO 承担）。 */
+function ensureWindowControls(): HTMLDivElement | null {
+  if (window.cyberslots.platform !== 'linux') return null;
+  if (wctlEl) return wctlEl;
+  const wrap = document.createElement('div');
+  wrap.className = 'wctl';
+  wrap.dataset.focused = '1';
+  wrap.innerHTML =
+    `<button type="button" data-act="close" aria-label="${escapeHtml(t.windowClose)}"><span class="disc close">${WC_GLYPH.close}</span></button>` +
+    `<button type="button" data-act="minimize" aria-label="${escapeHtml(t.windowMinimize)}"><span class="disc min">${WC_GLYPH.minimize}</span></button>` +
+    `<button type="button" data-act="maximize" aria-label="${escapeHtml(t.windowMaximize)}"><span class="disc max">${WC_GLYPH.maximize}</span></button>`;
+  wrap.addEventListener('click', (e) => {
+    const act = (e.target as HTMLElement).closest('button')?.dataset.act;
+    if (act === 'close') void window.cyberslots.windowClose();
+    else if (act === 'minimize') void window.cyberslots.windowMinimize();
+    else if (act === 'maximize') void window.cyberslots.windowToggleMaximize();
+  });
+  window.cyberslots.onWindowChromeStateChanged((s) => {
+    wctlPushed = true;
+    applyWindowChromeState(s);
+  });
+  void window.cyberslots.windowChromeState().then((s) => {
+    if (!wctlPushed) applyWindowChromeState(s);
+  });
+  wctlEl = wrap;
+  return wrap;
+}
+
 // ---------- 页签条 ----------
 // 数据源 = 主进程 web:event 全量推送的 tabs / activeTabId（与 dock 面板 rail 同源），
 // 无需新 IPC：点页签 = webTabActivate，关闭 = webTabClose，末尾「+」= webTabNew。
@@ -271,6 +335,9 @@ function applyTabs(s: WebViewState): void {
   const tabs = s.tabs ?? [];
   const limit = s.tabLimit || 8;
   const frag = document.createDocumentFragment();
+  // 窗口控制三键最左（Linux 自绘；非 Linux 为 null，由原生 WCO 承担）
+  const wctl = ensureWindowControls();
+  if (wctl) frag.appendChild(wctl);
   if (sessionTitle) {
     const pill = document.createElement('button');
     pill.className = 'session-pill';

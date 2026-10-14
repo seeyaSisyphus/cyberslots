@@ -1,4 +1,4 @@
-# 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 142 / 228）
+# 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 安全区双侧让位 titlebar-inset · 通知中心铃铛遮挡根治修复 · Linux 自绘红绿灯三键与顶栏右簇对齐 · Chromium 152 拖拽区继承性回归与守卫重写 · 契约 144 / 228 / 341）
 
 ## 1. 概述与设计背景
 
@@ -227,5 +227,71 @@ Electron 44.5.1 搭载 Chromium 152，把 `window-drag` / `-webkit-app-region` �
 
 - `src/main/index.ts` `select-client-certificate`：`callback()` 语义是「**不提供**客户端证书继续请求」，**不是**「走 Chromium 默认证书选择」—— 本事件没有第二级默认选择，不选就是不选。该注释是承重的（按错描述理解会误删 `!wc` 守卫）。
 - `WebBrowserService.ts` `clearStorageData`：`storages` 联合类型去掉 `'websql'` 是 **Electron 43** 的变更（WebSQL 功能本身早在 Electron 31 被 Chromium 上游移除），原注释写作 44。集差恰为 `{websql}`，无其他 storage 被顺手丢掉。
+
+---
+
+## 7. 追加收口：安全区双侧让位与 Linux 自绘红绿灯三键（契约 144 修订）
+
+### 7.1 现象与根因（功能设计遗漏：安全区只按「三键在右」规划）
+
+用户报障「本系统做了苹果风格美化，然后本程序的关闭按钮就跑到左侧来了和系统 logo 重叠呢。这种情况能自动识别到并处理吗」。本机为 XFCE + WhiteSur 主题（xfwm4 `button_layout = CHM|`：关闭 / 最小化 / 最大化全在左侧），即「三键在左」的 macOS 风布局。
+
+§3.3 的 `.titlebar-right-inset` 隐含假设 `env(titlebar-area-x) = 0`（三键恒在右），三键在左时该假设失效，两处症状同时出现：
+
+- **左侧没让位**：品牌 logo 与「赛博老虎机」从 16px 起排，正好落在 0–113px 三键区下面（实测 `env(titlebar-area-x)` = 113px）；
+- **右侧多让幽灵空间**：右内边距按 `100% - width` 算得 113px + 8px，通知铃铛被无谓推离右缘。
+
+### 7.2 双侧让位（`.titlebar-right-inset` → `.titlebar-inset`）
+
+主窗 40px 标题条与内置浏览器弹窗 36px 页签条统一改双侧公式（三键在左 / 右 / 混排都成立）：
+
+```css
+.titlebar-inset {
+  padding-left: max(16px, calc(env(titlebar-area-x, 0px) + 8px));
+  padding-right: max(16px, calc(100% - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100%) + 8px));
+}
+```
+
+- 三键在左（本机）：左 121 / 右 16 —— 品牌顺移三键右侧 8px（macOS 风排布，配 WhiteSur 刚好）；
+- 三键在右（Windows 默认）：`x = 0` 时代数化简与旧公式逐像素一致，零回归；
+- 混排布局（如 `CHM|S`）两侧同时让位；env 缺失（非 WCO 环境）回退 16px，不塌陷。
+
+弹窗页签条 `#tabs` 同口径（左 `max(8px, calc(env(titlebar-area-x, 0px) + 8px))`、右 `calc(100% - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100%) + 8px)`，下限取页签条自身内边距 8px）。
+
+### 7.3 Linux 关 WCO、自绘 macOS 风红绿灯（用户确认方案）
+
+用户追问「不是那种红绿灯的吗」的实测结论：Linux 上 WCO 三键是 **Electron 自己画的固定形态**（半透明黑圆盘 + 单色符号），`color` / `symbolColor` 之外无任何旋钮 —— 聚焦 / 失焦完全同色（无 macOS 语义）、透明 `symbolColor` 与 `height: 0` 都去不掉圆盘（三组最小探针实测）；在苹果风桌面（WhiteSur 等）上呈现为突兀灰圆盘。**唯一路径 = Linux 关掉 WCO、渲染层自绘**（win32/darwin 保持原生 WCO 不受影响；用户确认「自绘红绿灯 · 固定放左」）。
+
+落地：
+
+- **主进程**（`src/main/windowTheme.ts`）—— 平台判据单一真源 `usesNativeWindowControls()`（win32/darwin = 原生；linux / 未知 = 自绘）；`applyWindowTheme` 在自绘平台不再调用 `setTitleBarOverlay`；新增 `attachWindowChromeState()`（自绘平台挂 focus / blur / maximize / unmaximize 四事件推送 chrome 状态，初值由渲染层主动查询）。
+- **建窗**（`src/main/index.ts` / `WebBrowserService.ts`）—— Linux 用条件展开让 `titleBarOverlay` 键整体缺席（非 undefined 兜底）。
+- **窗口控制 IPC**（`src/main/ipc.ts` / `src/shared/ipc.ts`）—— `window:minimize` / `window:toggle-maximize` / `window:close`（按调用方 webContents 路由到窗口）+ `window:chrome-state` 初值查询 + `window:chrome-state-changed` 推送。
+- **preload** —— `platform` 直传（渲染层平台分流的唯一真源，非 UA 嗅探）+ 5 个新 API（含状态订阅，返回退订函数）。
+- **渲染层** —— `WindowControls` 组件（主窗标题条最左；win32/darwin 渲染 `null`，不与原生三键双份）与弹窗页签条 `#tabs .wctl`（`popup/main.ts` 自绘、样式在 `popup.html`）同构：固定放左（与 WhiteSur `CHM|` 同侧）、聚焦红黄绿 / 失焦转灰（macOS 语义）、悬停整组显形符号、最大化态切内向双三角；i18n 四键（关闭 / 最小化 / 最大化 / 还原窗口，桌面 zh+en 与弹窗 chrome 小字典同步）。
+- **可点性** —— 三键是 `<button>`（命中 `.drag button { no-drag }` 既有白名单，契约 341），容器再显式 `no-drag` 兜住圆盘 span（drag 继承化后 span 会继承容器计算值）。
+- **前置条件实测** —— 无 WCO 的无边框窗：拖边缩放照常（500→590）、双击拖拽条仍可最大化（xfwm4 处理；首测「不最大化」系探针窗口被最大化窗遮挡的测试失误，干净重测可用）。
+
+### 7.4 符号几何结构居中与苹果比例（两轮反馈收口）
+
+- **首轮「按钮没有严格在圆圈里居中」** —— 像素级实测：三盘质心偏移 (0.000, 0.000)、点对称 maxDiff ≤ 3.8/255 —— **位置本就居中，糊的是形态**：旧几何（6px 符号盒 + 1.7 笔画）在 1x 下两条对角线把 4×4 区域糊成实心菱形，四瓣无空隙、对称轴肉眼不可辨。改法：符号盒 = 圆盘盒（12×12，1 单位 = 1px，无外层 flex 偏移可漂移）、全部顶点关于盘心 (6,6) **严格点对称**（叉 / 杠 / 双三角互为点镜像）、笔画 1.1。
+- **次轮「这按钮是苹果尺寸吗？图标和圆圈边缘挨着了」** —— 圆盘实测 12×12px、中心距 20px（= 12px 盘 + 8px 边距），与 macOS 红绿灯逐像素一致；「贴边」观感来自**未压制的 UA 方形焦点框**（紧贴 16px 按钮盒）。改法：按钮 `rounded-full + outline-none + focus-visible:ring-2 focus-visible:ring-accent/70`（鼠标点击不出框；键盘焦点走圆形金色细环，探针实测计算样式 `accent 70% / 2px / radius 9999px`），墨迹跨度收至 ~6px（盘径 50%、边距 3px）。
+- **双实现同源守卫** —— 弹窗 `WC_GLYPH` 与主窗 `Glyph` 的 path 集合逐条 parity（只改一端即红）；几何不变量（盒尺寸 / 顶点点对称 / 笔画宽度 / 圆形焦点环）由 `WindowControls.test.tsx` 解析绝对命令钉死（相对命令即红）。
+
+### 7.5 顶栏右簇与内容行同构对齐
+
+无 WCO 时（Linux）顶栏右侧不再需要给原生三键让位，改与内容行共用竖直基准线：
+
+- **通知铃铛** 进 48px 槽位（`w-12`）居中 —— 列心 = 窗右缘 − 24px，与右侧 rail 图标列、rail 顶部折叠钮同轴（实测列心 1511.5 ≈ 目标 1512 = 1536 − 24）；顶栏在 Linux 下清零 `.titlebar-inset` 的右内边距（否则列心偏左 6px）。
+- **性能徽标** `mr-5`（20px）—— 右缘 = 内容行 `px-5` 右缘（= rail 左缘 − 20px，与「● 执行中 · 耗时」文字右缘同线）。
+- **跨文件 parity 守卫** —— `wcoSafeArea.test.ts` 把 48 / 20 与 `ChatView` 的 rail `w-12`、内容行 `px-5` 逐条钉住，改任一侧即红；win32/darwin 保持 `gap-2` + WCO 安全区让位不变。
+
+### 7.6 研发规范沉淀与验证
+
+- **契约修订** —— `docs/agents/session.md` 契约 144 修订为三条款：安全区**双侧**让位公式（严禁只让右侧）、**Linux 不用 WCO、三键由渲染层自绘**（平台判据单一真源 `usesNativeWindowControls()`，禁止各处散写 `process.platform === 'linux'`）、**顶栏右簇与内容行同构对齐**（48 / 20 基准与 `ChatView` 同源）；锚点指向三个守卫文件。
+- **真机实测**（本机 XFCE + WhiteSur `CHM|`，隔离数据目录 dev 实例 + 按窗口 id 抓图）—— 聚焦红黄绿 / 悬停显形符号 / 失焦转灰三态实拍；绿钮最大化 1920×1002 ↔ 再点还原 1536×901；黄钮最小化（IsUnMapped）→ 恢复；红钮关闭 → 进程干净退出；弹窗页签条三盘实测 `rgb(255,95,87)` / `rgb(254,188,46)` / `rgb(40,200,64)`、`.wctl` 为首子元素、起始 8px。
+- **守卫与变异自检** —— 双侧公式回退旧式 ⇒ 3 红；平台集合 / 平台闸 / 失焦分支 / 竞态守卫 / 顶点偏移 / 笔画回粗 / 双实现漂移 / 圆形焦点环 / 跨文件 parity 各自「改坏必红 → 还原复绿」。
+- **门禁** —— `npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes-guard）全绿；本模块定向 26 例全绿。
+- **待用户实测** —— 重新打包/重启后：三键在左的桌面上红黄绿三键在最左、品牌顺移其右；铃铛与右侧 rail 列同轴、性能徽标与「执行中 · 耗时」同右缘。Windows 侧未实测（平台门控，`x = 0` 时代数上与旧公式逐像素一致）。
 
 > [← 返回总览](../index.md)

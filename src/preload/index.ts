@@ -5,7 +5,7 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
-import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView, WindowChromeState } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
@@ -147,6 +147,20 @@ const api: CyberSlotsApi = {
   },
   appZoomGet: () => ipcRenderer.invoke(IPC.appZoomGet),
   appZoomSet: (factor) => ipcRenderer.invoke(IPC.appZoomSet, factor),
+  // 平台直传（渲染层平台分流的唯一真源）；非三大桌面平台归并为 'other'。
+  platform: process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
+    ? process.platform
+    : 'other',
+  // 自绘窗口控制（Linux 红绿灯三键；win32/darwin 走原生 WCO，契约 144）。
+  windowMinimize: () => ipcRenderer.invoke(IPC.windowMinimize),
+  windowToggleMaximize: () => ipcRenderer.invoke(IPC.windowToggleMaximize),
+  windowClose: () => ipcRenderer.invoke(IPC.windowClose),
+  windowChromeState: () => ipcRenderer.invoke(IPC.windowChromeState) as Promise<WindowChromeState>,
+  onWindowChromeStateChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, state: WindowChromeState): void => listener(state);
+    ipcRenderer.on(IPC.windowChromeStateChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.windowChromeStateChanged, wrapped);
+  },
   onDataDirMigrateProgress: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, p: DataDirMigrateProgress): void => listener(p);
     ipcRenderer.on(IPC.dataDirMigrateProgress, wrapped);

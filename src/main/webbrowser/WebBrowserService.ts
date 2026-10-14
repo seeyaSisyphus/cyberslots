@@ -36,7 +36,7 @@ import { log } from '../log/logger';
 import { handleIpc as handle } from '../util/ipcHandle';
 import { L } from '../i18n';
 import { saveTempAttachment } from '../fs/fsService';
-import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
+import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesNativeWindowControls } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
 import {
   FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
@@ -1733,9 +1733,12 @@ export class WebBrowserService {
       backgroundColor: chrome.bg,
       icon: appIconPath(),
       // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区背景全透明交给页面
-      // （顶部 36px 自绘页签条已按 env(titlebar-area-width) 让位并自绘同色底）。
+      // （顶部 36px 自绘页签条已按 env(titlebar-area-x/width) 双侧让位并自绘同色底）。
+      // Linux 不用 WCO（三键由渲染层自绘，见 usesNativeWindowControls，契约 144）。
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
+      ...(usesNativeWindowControls()
+        ? { titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H } }
+        : {}),
       title: this.popupTitle(g, tab),
       show: false,
       webPreferences: {
@@ -1751,6 +1754,7 @@ export class WebBrowserService {
     });
     try { popup.setIcon(appIconPath()); } catch { /* noop */ }
     applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
+    attachWindowChromeState(popup);
     // 标题钉住：popup.html 自带静态 <title>CyberSlots Browser</title>，chrome 页一提交
     // 就会经 page-title-updated 把窗口标题（任务栏 / Alt+Tab / 窗口列表）覆盖成那句
     // 通用串 —— 两个弹出窗在任务栏完全同名，分不清哪个是哪个对话。

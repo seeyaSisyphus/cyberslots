@@ -8,7 +8,8 @@
   <title>CyberSlots Browser</title>
   <style>
     /* 弹出窗 Chrome 经典双层顶栏：
-       第一层：页签条（#tabs），高 36px，右侧让出系统控制按钮（titleBarOverlay）；
+       第一层：页签条（#tabs），高 36px，按系统三键实际所在侧让出（titleBarOverlay；
+       Linux 无 WCO，三键由页内自绘，见 .wctl）；
        第二层：工具栏（#bar），高 38px，包含导航钮、大圆角胶囊地址栏与功能钮；
        总高 74px，与主进程 POPUP_CHROME_TOTAL_H 对齐。
     */
@@ -68,7 +69,8 @@
     }
 
     /* ---------- 页签条（最顶层，36px，模仿 Chrome Tab Strip） ----------
-       整条设置 drag 属性，右侧精确让出 titleBarOverlay 窗口控制三键安全区；
+       整条设置 drag 属性，两侧按系统三键实际所在侧让位（同主窗 .titlebar-inset 口径：
+       左 = env(titlebar-area-x)，右 = 100% - x - width，三键在左/右/混排都成立）；
        贴底排列使得活动页签与下方的工具栏无缝融合。 */
     #tabs {
       box-sizing: border-box;
@@ -76,13 +78,68 @@
       display: flex;
       align-items: flex-end;
       gap: 2px;
-      padding: 0 6px 0 8px;
-      padding-right: calc(100% - env(titlebar-area-width, 100%) + 8px);
+      padding: 0 6px 0 max(8px, calc(env(titlebar-area-x, 0px) + 8px));
+      padding-right: calc(100% - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100%) + 8px);
       background: var(--tabstrip-bg);
       user-select: none;
       -webkit-app-region: drag;
       overflow: hidden;
     }
+
+    /* ---------- 窗口控制三键（Linux 自绘红绿灯，契约 144） ----------
+       Linux 无 WCO（Electron 三键为固定单色形态，无法呈现主题红绿灯），由 main.ts
+       在页签条最左自绘；win32/darwin 由原生 WCO 承担，不渲染本块。失焦转灰、
+       悬停整组显形符号（macOS 语义）。 */
+    #tabs .wctl {
+      -webkit-app-region: no-drag;
+      align-self: center;
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-right: 2px;
+    }
+
+    #tabs .wctl button {
+      display: flex;
+      height: 16px;
+      width: 16px;
+      align-items: center;
+      justify-content: center;
+      padding: 0;
+      border: 0;
+      border-radius: 9999px;
+      outline: none;
+      background: transparent;
+      cursor: default;
+    }
+
+    /* 键盘焦点：圆形金色细环（默认 UA 方框会紧贴圆盘且不成形；鼠标点击不触发） */
+    #tabs .wctl button:focus-visible {
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 70%, transparent);
+    }
+
+    #tabs .wctl .disc {
+      display: flex;
+      height: 12px;
+      width: 12px;
+      align-items: center;
+      justify-content: center;
+      border-radius: 9999px;
+      background: color-mix(in srgb, var(--bar-fg) 14%, transparent);
+    }
+
+    #tabs .wctl[data-focused="1"] .disc.close { background: #ff5f57; }
+    #tabs .wctl[data-focused="1"] .disc.min { background: #febc2e; }
+    #tabs .wctl[data-focused="1"] .disc.max { background: #28c840; }
+
+    #tabs .wctl .disc svg {
+      opacity: 0;
+      transition: opacity 0.1s;
+      color: rgba(0, 0, 0, 0.55);
+    }
+
+    #tabs .wctl:hover .disc svg { opacity: 1; }
 
     /* ---------- 会话胶囊徽章（位于页签条最左端） ---------- */
     .session-pill {
