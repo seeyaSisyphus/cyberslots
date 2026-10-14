@@ -145,6 +145,12 @@ const REPEAT_DENYLIST = [
   'foldFinishedTurns',
   // 回合流构建 / 折叠 / 工具标签（shared 单源化）
   'hasVisibleActivity',
+  // 流尾 Working… 准入与「回合是否仍在途」判据（shared 单源化：双端门控 + 尾行
+  // 重绘触发点，端内再抄一份就是「虚假进行态」口径分叉的起点，契约 8）
+  'hasInFlightTurn',
+  // 流尾 Working… 准入与「回合是否仍在途」判据（shared 单源化：双端门控 + 尾行
+  // 重绘触发点，端内再抄一份就是「虚假进行态」口径分叉的起点，契约 8）
+  'shouldShowWorkingTail',
   // 回合流构建 / 折叠 / 工具标签（shared 单源化）
   'toolLabel',
   // 代理间消息（SendMessage / ListAgents）行标签与明细的人话化（shared 单源化）

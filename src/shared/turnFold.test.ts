@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasVisibleActivity, isUserStoppedTurn, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasInFlightTurn, hasVisibleActivity, isUserStoppedTurn, shouldShowWorkingTail, toolLabel } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -2730,6 +2730,79 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
     const msgs = cases.find((c) => c.name === '无 turn_end 进行中不折叠')!.messages;
     const stream = buildStream(msgs);
     expect(foldFinishedTurns(stream, msgs)).toEqual(stream);
+  });
+
+  // ── 流尾「是否还有未收尾回合」与 Working… 准入判据（2026-10-13 真机报障：
+  //    中止回答后「已停止」统计行下方透出半截 Working…，会话状态投影晚于消息流
+  //    落地时旧门控只看 status 就会渲染虚假进行态）。契约 8 的互斥子句在此钉死。
+  //    可失败性自检（契约 203）：把 shouldShowWorkingTail 里的 hasInFlightTurn
+  //    改回恒 true，下面「已停止收尾」两例当场变红；把 hasInFlightTurn 的
+  //    turn_end 分支删掉，同样变红（不会永远返回「通过」）。
+  describe('流尾在途回合判据（hasInFlightTurn / shouldShowWorkingTail）', () => {
+    const user = (turnId: number, id = `u${turnId}`) => ({ kind: 'user', id, turnId, text: 'q', createdAt: 1 });
+    const doneTool = (turnId: number, id = `t${turnId}`) => ({
+      kind: 'tool_call',
+      id,
+      turnId,
+      toolName: 'read',
+      toolKind: 'read',
+      status: 'completed',
+      title: 'read /p/a.ts',
+      createdAt: 2,
+    });
+    const turnEnd = (turnId: number, stopReason: string, id = `e${turnId}`) => ({
+      kind: 'turn_end',
+      id,
+      turnId,
+      stopReason,
+      createdAt: 3,
+    });
+
+    it('未收尾回合（尾部只有已完成的工具卡/思考）算在途 → 允许 Working…', () => {
+      const msgs = [user(1), doneTool(1)];
+      expect(hasInFlightTurn(msgs)).toBe(true);
+      // 无可见进行态 + 回合在途 = 静默空窗 → 指示器该出现
+      expect(shouldShowWorkingTail(msgs)).toBe(true);
+    });
+
+    it('回合被 turn_end 收尾（含用户停止）算收口 → 不得再挂 Working…', () => {
+      // 报障现场：用户停止 → turn_end(cancelled) 已落消息流，统计行显示「已停止」。
+      const stopped = [user(1), doneTool(1), turnEnd(1, 'cancelled')];
+      expect(hasInFlightTurn(stopped)).toBe(false);
+      expect(hasVisibleActivity(stopped)).toBe(false);
+      expect(shouldShowWorkingTail(stopped)).toBe(false);
+
+      // 正常收尾同规（status 投影迟到/丢帧时同样不得造虚假进行态）
+      const completed = [user(1), doneTool(1), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(completed)).toBe(false);
+      expect(shouldShowWorkingTail(completed)).toBe(false);
+    });
+
+    it('收尾后起新回合（user 气泡或新活动在尾）→ 重新算在途', () => {
+      const nextTurn = [user(1), turnEnd(1, 'cancelled'), user(2)];
+      expect(hasInFlightTurn(nextTurn)).toBe(true);
+      expect(shouldShowWorkingTail(nextTurn)).toBe(true);
+    });
+
+    it('流内已有可见进行态时一律静默（不与思考/工具/正文的进行态标签重复）', () => {
+      const streaming = [
+        user(1),
+        { kind: 'text', id: 'x1', turnId: 1, text: '写', streaming: true, createdAt: 2 },
+      ];
+      expect(hasInFlightTurn(streaming)).toBe(true);
+      expect(shouldShowWorkingTail(streaming)).toBe(false);
+    });
+
+    it('空流不判定在途（hasInFlightTurn=false）但准入为真（由调用方门控决定）', () => {
+      expect(hasInFlightTurn([])).toBe(false);
+      // 桌面新建会话首投：消息流还没落任何条目，指示器必须能出（否则像死机）。
+      expect(shouldShowWorkingTail([])).toBe(true);
+    });
+
+    it('只有 turn_end 的异常流同样按「已收口」处理', () => {
+      expect(hasInFlightTurn([turnEnd(1, 'end_turn')])).toBe(false);
+      expect(shouldShowWorkingTail([turnEnd(1, 'end_turn')])).toBe(false);
+    });
   });
 
   it('同 turnId 撞号跨代按代折叠（key 带代号）', () => {

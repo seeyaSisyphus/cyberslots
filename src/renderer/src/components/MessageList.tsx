@@ -28,7 +28,7 @@ import { IconButton } from './IconButton';
 import {
   buildStream,
   foldFinishedTurns,
-  hasVisibleActivity,
+  shouldShowWorkingTail,
   toolLabel,
   type GroupEntryOf,
   type RenderItemOf,
@@ -115,7 +115,7 @@ function MessageList({
   // 单回合过程指标（API 调用 / LLM 时间 / 工具调用与耗时）：回答信息 tip 用，
   // 与 summarizeMessages 同源（@shared/usageSummary），只在 messages 引用变化时重算。
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
-  const visibleActivity = useMemo(() => hasVisibleActivity(messages), [messages]);
+  // Working… 准入判据（可见进行态 ⊕ 流尾未收尾回合）已收口到共享真源，随渲染现算。
   return (
     <>
       {items.map((it) =>
@@ -153,7 +153,11 @@ function MessageList({
           text={vision.text}
         />
       )}
-      {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && !visibleActivity && <ActivityIndicator />}
+      {/* Working… 准入与手机端同源（@shared/turnFold.shouldShowWorkingTail）：除「无可见
+          进行态」外还必须「流尾确有未收尾回合」——只按会话状态门控时，状态投影晚于
+          消息流落地（推送乱序/丢帧）会在「已停止」统计行下留一行虚假进行态（契约 8
+          双端同构；2026-10-13 真机报障）。 */}
+      {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && shouldShowWorkingTail(messages) && <ActivityIndicator />}
       {/* 子代理执行过程大窗宿主：挂在**折叠之上**（本层正是折叠的决策者），故卡片被折进
           `Worked for` 后大窗照旧存活 —— 修「subagent 完成后弹窗被自动关掉」。 */}
       <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />

@@ -292,6 +292,50 @@ export function hasVisibleActivity<T extends StreamMsg>(messages: T[]): boolean 
   return false;
 }
 
+/**
+ * 流尾是否还有**未收尾**的回合（末回合尚未被 turn_end 封闭）——即「消息流里
+ * 是否还有一个正在跑的回合」这一**流内事实**，与任何会话状态投影（`session.status`
+ * / dispatching）无关。倒扫约定与 hasVisibleActivity 完全同规：turn_end 封闭该
+ * turnId 及其之前的所有条目。空流返回 false（无从判定，交由调用方的前置门控）。
+ *
+ * 用途有二（都是「回合收口时刻」的判据，故必须与 hasVisibleActivity 同源）：
+ *  ① shouldShowWorkingTail 的准入；② 手机端尾行卸载后的重绘触发点。
+ */
+export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
+  const closedTurns = new Set<number>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'turn_end') {
+      closedTurns.add(m.turnId);
+      continue;
+    }
+    if (closedTurns.has(m.turnId)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 流尾 Working… 指示器的准入判据（双端唯一真源：桌面 MessageList /
+ * 手机 SessionPage、SideChatOverlay 共用，禁止端内各写一份）。
+ *
+ * 两个正交条件必须同时成立：
+ *  ① 流尾**没有可见进行态**（hasVisibleActivity）——思考/工具/正文自带进行态标签时
+ *     不再重复同一个词；
+ *  ② 流尾**确实还有在跑的回合**（hasInFlightTurn）——回合已被 turn_end 封口即
+ *     「本回合结束」，此刻在「已停止 / 已完成」统计行下再造一行 Working… 是**虚假
+ *     进行态**：会话状态投影（推送乱序、断线窗口丢帧、旧快照回包）偶尔会晚于消息
+ *     流落地，只按 status 门控就会出现「已停止 + Working… 同现」（契约 8 明令禁止）。
+ *
+ * 空流（长度 0）返回 true：此时「有没有回合」无从判定，指示器由调用方自己的
+ * 前置门控决定（桌面新建会话首投必须装死等引擎，不能因为列表为空就静默）。
+ */
+export function shouldShowWorkingTail<T extends StreamMsg>(messages: T[]): boolean {
+  if (hasVisibleActivity(messages)) return false;
+  if (messages.length === 0) return true;
+  return hasInFlightTurn(messages);
+}
+
 /** 原始工具名 → 英文过去式动词（qoder/claude code 风格明细行）。 */
 const TOOL_VERBS: Array<[RegExp, string]> = [
   // kimi 塔模式（Tower* 工具族）必须**排在表头**：下面 `/todo|plan/` 会匹配

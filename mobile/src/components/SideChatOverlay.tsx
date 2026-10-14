@@ -36,7 +36,7 @@ import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../servi
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
 import { SessionIdContext } from './sessionScope';
-import { buildStream, foldFinishedTurns, hasVisibleActivity, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { buildStream, foldFinishedTurns, hasVisibleActivity, shouldShowWorkingTail, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -1173,8 +1173,10 @@ export default function SideChatOverlay({
                 })}
               </div>
             )}
-            {/* 回合进行中指示：流尾已有可见活动则静默，防同词重复（同 SessionPage）。 */}
-            {tailLoaded && items.length > 0 && busy && !hasVisibleActivity(shown) && workingRow}
+            {/* 回合进行中指示：流尾已有可见活动则静默，防同词重复（同 SessionPage）；
+                并同样要求「流尾确有未收尾回合」——分支的回合状态投影也可能晚于消息流
+                落地，只按 busy 门控会在「已停止」统计行下留一行虚假 Working…（契约 8）。 */}
+            {tailLoaded && items.length > 0 && busy && !hasVisibleActivity(shown) && (sending || shouldShowWorkingTail(shown)) && workingRow}
           </div>
         </div>
       </div>

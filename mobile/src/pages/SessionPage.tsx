@@ -37,7 +37,7 @@ import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
-import { hasVisibleActivity } from '@shared/turnFold';
+import { hasInFlightTurn, hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
 import { fmtTurnElapsed } from '@shared/format';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from '../components/turnFold';
@@ -5125,6 +5125,42 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown, sending, enqueuing, turnBusy]);
 
+  // 流尾 Working… 准入（契约 8）与「本回合是否仍在途」两项判据：同源 @shared/turnFold，
+  // 一次 memo 出（长会话下每次渲染重扫纯属白烧）。准入除「无可见进行态」外还必须
+  // 「流尾确实还有未收尾的回合」——否则会话状态投影迟到/丢帧时会在「已停止」统计行
+  // 下再造一行虚假 Working…（2026-10-13 真机报障形态之一）。
+  const tailState = useMemo(
+    () => ({ open: hasInFlightTurn(shown), showWorking: shouldShowWorkingTail(shown) }),
+    [shown],
+  );
+
+  // ── 尾行残影重绘保护（2026-10-13 真机实拍：中止回答后「已停止」统计行下方透出
+  //    半截 Working… 字形）──
+  // 现场判据：同帧表头「执行中」胶囊同时缺席 ⇒ busy=false ⇒ Working 行早已卸载，
+  // 故这不是状态/DOM 双写问题，而是滚动容器底缘复用了陈旧栅格：被视口底边裁掉一半
+  // 字形的尾行在「卸载 + 紧随的内容整体替换（turnEnded → refetch）」同帧里没有被重绘。
+  // 治法：在「尾行卸载」与「本回合被 turn_end 收口」两个时刻各重建一次滚动容器渲染面
+  // （opacity 0.999 一帧，视觉零变化；渲染面重建迫使整层内容重新栅格化，残影随之消失）。
+  // 触发面被「行消失的时刻」自然限流：一个回合里只随静默窗口/回合收口的切换发生，
+  // 不随流式增量帧触发（契约 315 的每拍成本红线不受影响）。
+  const repaintScrollStrip = useCallback((): void => {
+    const el = listRef.current;
+    if (!el) return;
+    el.style.opacity = '0.999';
+    requestAnimationFrame(() => {
+      if (listRef.current === el) el.style.opacity = '';
+    });
+  }, []);
+  const prevTailOpenRef = useRef(tailState.open);
+  const prevShowWorkingRef = useRef(tailState.showWorking);
+  useLayoutEffect(() => {
+    const tailClosed = prevTailOpenRef.current && !tailState.open;
+    const workingGone = prevShowWorkingRef.current && !tailState.showWorking;
+    prevTailOpenRef.current = tailState.open;
+    prevShowWorkingRef.current = tailState.showWorking;
+    if (tailClosed || workingGone) repaintScrollStrip();
+  }, [tailState, repaintScrollStrip]);
+
   // 历史用户消息图片懒加载：只对「有 imageCount 且还没有本地预览/缓存」的消息请求。
   const missingUserImageIds = useMemo(() => {
     const ids: string[] = [];
@@ -5545,8 +5581,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             )}
             {/* 发送/排队 RPC 在途先显示「派发中 / 排队中」——手机刚发出时桌面不一定
                 收到，此时显示 Working 会把「卡住/超时失败」误读成桌面已在跑；
-                Working… 只在桌面侧出现 dispatching / running / awaiting 后显示。 */}
-            {tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (
+                Working… 只在桌面侧出现 dispatching / running / awaiting 后显示，
+                且必须「流尾确有未收尾回合」（tailState.showWorking，契约 8）——
+                只按会话状态投影门控会在推送迟到/丢帧时给出虚假进行态。 */}
+            {tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (sending || enqueuing || tailState.showWorking) && (
               sending || enqueuing ? (
                 <div className="flex items-center gap-1.5 text-[13px]">
                   <BrandSpinner size={14} color="var(--accent)" />
