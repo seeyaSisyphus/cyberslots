@@ -12,7 +12,7 @@ import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, Cli
 import { useForeground } from '../hooks/useForeground';
 import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteTowerInboxView, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
-import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, type DraftFileRef, type LocalImage, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { ENGINE_LABELS, planModeSupported, type EngineId } from '@shared/types';
@@ -550,6 +550,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setDraftImages(sessionId, update);
     },
     [sessionId, setDraftImages],
+  );
+  /** 移除一张图片草稿（撤销 blob 预览 URL + 出列）。主输入卡与长文抽屉共用同一份
+   *  行为，防两处各自实现漂移（双端同构）。 */
+  const removeDraftImage = useCallback(
+    (previewUrl: string): void => {
+      haptics.impact('light');
+      if (previewUrl.startsWith('blob:')) {
+        try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+      }
+      setImages((list) => list.filter((x) => x.previewUrl !== previewUrl));
+    },
+    [setImages],
   );
   // F5 直达：连接就绪但列表未拉到（挂载时连接尚未建立）→ 立即补拉，防卡同步。
   useEffect(() => {
@@ -5916,11 +5928,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      haptics.impact('light');
-                      if (im.previewUrl.startsWith('blob:')) {
-                        try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
-                      }
-                      setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
+                      removeDraftImage(im.previewUrl);
                     }}
                     className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white shadow-sm backdrop-blur-md transition active:scale-90"
                     aria-label="移除图片"
@@ -6892,6 +6900,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }}
         hasImages={images.length > 0}
         hasFiles={fileChips.length > 0}
+        images={images}
+        onOpenImage={setPreviewIndex}
+        onRemoveImage={removeDraftImage}
         onPasteImages={(files) => addImageFiles(files, images, setImages, showToast, { limit: imageLimit })}
         sttAvailable={Boolean(settings?.stt?.enabled)}
         sttActive={sttActive}
@@ -7226,6 +7237,9 @@ function ExpandedInputSheet({
   onSend,
   hasImages,
   hasFiles,
+  images = [],
+  onOpenImage,
+  onRemoveImage,
   onPasteImages,
   sttAvailable,
   sttActive,
@@ -7247,6 +7261,12 @@ function ExpandedInputSheet({
   onSend: () => void;
   hasImages: boolean;
   hasFiles?: boolean;
+  /** 图片草稿（长文抽屉内就地呈现缩略图行；与主输入卡同一份 state）。 */
+  images?: LocalImage[];
+  /** 点缩略图 → 打开灯箱（索引即该行序号，多图可左右切换）。 */
+  onOpenImage?: (index: number) => void;
+  /** 移除单张草稿（撤销 blob URL 与出列由调用方统一处理）。 */
+  onRemoveImage?: (previewUrl: string) => void;
   onPasteImages?: (files: File[]) => void;
   sttAvailable?: boolean;
   sttActive?: boolean;
@@ -7289,32 +7309,63 @@ function ExpandedInputSheet({
           </div>
         )}
 
-        {/* 长文输入 textarea：撑满整页，支持自动聚焦与换行，轻柔底衬无生硬边框 */}
-        <textarea
-          ref={textareaRef}
-          autoFocus
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onSelect={(e) => onRecordSelection?.(e.currentTarget)}
-          onClick={(e) => onRecordSelection?.(e.currentTarget)}
-          onKeyUp={(e) => onRecordSelection?.(e.currentTarget)}
-          className="no-scrollbar min-h-0 flex-1 w-full resize-none rounded-[22px] p-3.5 text-[15px] leading-relaxed outline-none transition focus:ring-1 focus:ring-[var(--accent)]"
-          onPaste={(e) => {
-            const items = Array.from(e.clipboardData?.items ?? []);
-            const imageItems = items.filter((it) => it.type.startsWith('image/'));
-            if (imageItems.length > 0) {
-              e.preventDefault();
-              const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
-              onPasteImages?.(files);
-            }
-          }}
-          placeholder={t('inputPlaceholder')}
-          enterKeyHint="enter"
-          style={{
-            background: 'var(--bg-panel)',
-            color: 'var(--ink)',
-          }}
-        />
+        {/* 编辑区卡片：图片草稿行钉在卡片内部顶端（契约 70：与主输入卡同构，缩略图
+            44px + 横向滚动 + 角标内联不负坐标），textarea 铺满卡片剩余高度。 */}
+        <div
+          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] transition focus-within:ring-1 focus-within:ring-[var(--accent)]"
+          style={{ background: 'var(--bg-panel)' }}
+        >
+          {images.length > 0 && (
+            <div className="view-enter flex shrink-0 gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
+              {images.map((im, i) => (
+                <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
+                  <img
+                    src={im.previewUrl}
+                    alt=""
+                    onClick={() => onOpenImage?.(i)}
+                    className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
+                    style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveImage?.(im.previewUrl);
+                    }}
+                    className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white shadow-sm backdrop-blur-md transition active:scale-90"
+                    aria-label="移除图片"
+                  >
+                    <X size={9} strokeWidth={2.5} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* 长文输入 textarea：撑满卡片剩余高度，支持自动聚焦与换行，无生硬边框 */}
+          <textarea
+            ref={textareaRef}
+            autoFocus
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onSelect={(e) => onRecordSelection?.(e.currentTarget)}
+            onClick={(e) => onRecordSelection?.(e.currentTarget)}
+            onKeyUp={(e) => onRecordSelection?.(e.currentTarget)}
+            className={`no-scrollbar min-h-0 w-full flex-1 resize-none bg-transparent px-3.5 pb-3.5 text-[15px] leading-relaxed outline-none ${images.length > 0 ? 'pt-1.5' : 'pt-3.5'}`}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items ?? []);
+              const imageItems = items.filter((it) => it.type.startsWith('image/'));
+              if (imageItems.length > 0) {
+                e.preventDefault();
+                const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
+                onPasteImages?.(files);
+              }
+            }}
+            placeholder={t('inputPlaceholder')}
+            enterKeyHint="enter"
+            style={{ color: 'var(--ink)' }}
+          />
+        </div>
 
         {/* 底部操作区：收起 / 语音输入 / 发送 —— shrink-0：键盘避让压缩抽屉高度时该行必须留在可视区 */}
         <div className="mt-3 flex shrink-0 items-center justify-between gap-2.5">
