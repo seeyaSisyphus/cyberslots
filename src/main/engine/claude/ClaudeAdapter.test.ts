@@ -3455,6 +3455,44 @@ describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点�
     await adapter.dispose();
   });
 
+  it('★ 迟到回执随行的 <synthetic> 回显帧不算本回合活动：吞帧守卫不被自家回显毒化', async () => {
+    // 2026-10-15 生产事故（会话 287ddc51 turn 3，82ms / ↑12.51M / apiCalls 1 幽灵行）：
+    // /effort 超 8s 兜底后，CLI 的迟到回执**不是一帧而是一串** —— assistant 回显帧
+    // （model "<synthetic>" + local_command_source 标记 + 零 usage，本地合成非计费调用）
+    // 总比 result 早一拍到。旧实现把回显按 id+model 登记进 apiCallIdsByModel ⇒
+    // 「本回合零活动」判据被随行回显击穿 ⇒ result 漏吞 ⇒ 全会话历史差分当本回合账。
+    // 探针实捕帧序（2.1.296，慢 MCP 把 stdin 队列压过 8s 兜底）：
+    //   assistant{model:"<synthetic>", id, usage 全零} → result{num_turns:0, usage 全零,
+    //   modelUsage 历史累计} → （随后才是 system/status requesting 与真回合首帧）。
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    c.promptActive = true;
+    c.turnId = 3;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    c.expireInternalCommand();
+    // 随行回显帧（T-1ms）：本地合成，绝非 API 调用。
+    c.handleLine(line({
+      type: 'assistant',
+      message: {
+        id: '6b45af2b-7144-442c-a754-bd9b6715eba5', model: '<synthetic>', role: 'assistant',
+        content: [{ type: 'text', text: 'Set effort level to max (this session only)' }],
+        usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+      local_command_source: '<local-command-stdout>Set effort level to max (this session only)</local-command-stdout>',
+    }));
+    // 判别点：合成帧不进逐调用台账（修复前 =1，正是它毒化了零活动判据）。
+    expect(c.apiCallIdsByModel.size).toBe(0);
+    c.handleLine(line({
+      type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 82,
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      modelUsage: { 'wb/g:deepseek-flash[1M]': { inputTokens: 12_510_527, outputTokens: 119_516, cacheReadInputTokens: 11_463_936, cacheCreationInputTokens: 0 } },
+      result: 'Set effort level to max (this session only)',
+    }));
+    expect(turnEnded(events)).toHaveLength(0); // 修复前：这里冒出 0.1s 幽灵 turn_end
+    expect(c.promptActive).toBe(true);         // 真回合不受影响，继续跑
+    expect(c.staleInternalResults).toHaveLength(0);
+    await adapter.dispose();
+  });
+
   it('★ 准时兼现的内部命令回执同样只种基线：resume 首回合不再整段重记历史用量', async () => {
     // 同族另一半：回执在 8s 内到达（快路径 internalCommandDone），旧实现直接
     // return，`lastModelUsage` 仍是 spawn 时清空的空表 —— resume 代际首个真回合

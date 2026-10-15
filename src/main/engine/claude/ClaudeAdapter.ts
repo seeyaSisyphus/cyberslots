@@ -3240,7 +3240,13 @@ export class ClaudeAdapter implements EngineAdapter {
     if (role === 'assistant') {
       const msgId = str(message.id);
       const frameModel = str(message.model);
-      if (msgId && frameModel) {
+      // `model: "<synthetic>"` 是 CLI 本地合成帧（斜杠命令就地回显 / 中断通告），
+      // 不是一次真实 API 调用（零 usage、零计费）：登记它会虚增逐调用计数（幽灵
+      // apiCalls=1），更会撑破 `isStaleInternalCommandResult` 的「本回合零活动」
+      // 判据 —— 迟到回执的随行回显总比其 result 早一拍到（2026-10-15 探针实捕
+      // 帧序 assistant<"synthetic"> → result{num_turns:0}），吞帧守卫被自家回显
+      // 毒化漏吞，产出复制全会话历史用量的 0.1s 幽灵统计行（会话 287ddc51 turn 3）。
+      if (msgId && frameModel && frameModel !== '<synthetic>') {
         const base = callMatchKey(frameModel);
         let ids = this.apiCallIdsByModel.get(base);
         if (!ids) {
