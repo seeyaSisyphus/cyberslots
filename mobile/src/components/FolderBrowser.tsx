@@ -1,7 +1,8 @@
 /**
  * FolderBrowser — 手机端远程目录浏览器（新建对话弹层的「浏览电脑文件夹」入口）。
  *
- * 数据源 fs.browse（桌面 RpcHandler）：缺省 path 列根层盘符，逐层点入；
+ * 数据源 fs.browse（桌面 RpcHandler）：缺省 path 列「起始位置」设置的起点（主目录 / 根层），
+ * 逐层点入；根层按钮显式发 `path: ''`，不随设置漂移；
  * 选定具体目录后经 onPick 回传 cwd，由 HomePage 走既有 session.create 创建
  * （未受信任目录仍会被桌面信任门拦截并提示）。只读浏览，不含文件。
  */
@@ -234,7 +235,8 @@ export function FolderBrowser({
           <button
             type="button"
             disabled={loading || atRoots}
-            onClick={() => load()}
+            // '' 哨兵 = 显式回根层（与首开缺省不同：首开缺省跟随桌面「起始位置」设置）。
+            onClick={() => load('')}
             title="此电脑（盘符列表）"
             className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line/40 bg-bg-panel/80 text-ink-soft transition active:scale-95 active:bg-bg-hover hover:text-ink disabled:opacity-35"
           >

@@ -233,8 +233,10 @@ export function FolderBrowserModal({
             <button
               type="button"
               aria-disabled={loading || atRoots}
+              aria-label="此电脑（盘符列表）"
               onClick={() => {
-                if (!loading && !atRoots) load();
+                // '' 哨兵 = 显式回根层（与首开缺省不同：首开缺省跟随「起始位置」设置）。
+                if (!loading && !atRoots) load('');
               }}
               className={`flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95 ${
                 loading || atRoots ? 'cursor-not-allowed opacity-40' : ''

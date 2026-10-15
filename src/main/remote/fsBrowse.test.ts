@@ -3,13 +3,13 @@
  * parent 计算、不存在/非目录的错误映射。每用例独立 tmp 目录，不碰真实数据。
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { RemoteError } from './deviceRegistry';
-import { listDirs, listRoots } from './fsBrowse';
+import { listDirs, listRoots, listStart } from './fsBrowse';
 
 let dir: string;
 
@@ -90,5 +90,24 @@ describe('listDirs', () => {
     }
     const out = await listDirs(dir);
     expect(out.dirs.map((d) => d.name)).toContain('link');
+  });
+});
+
+describe('listStart（「起始位置」设置的落点）', () => {
+  it('home = 主目录：列出 homedir 本身（parent 指向其上级，不再回根层）', async () => {
+    const out = await listStart('home');
+    const home = path.normalize(homedir());
+    expect(out.path).toBe(home);
+    // 与根层明确区分：path 非空串（atRoots 判据不会误命中）；homedir 不在磁盘根时 parent 为其上级。
+    expect(out.path).not.toBe('');
+    if (path.dirname(home) !== home) {
+      expect(out.parent).toBe(path.dirname(home));
+    }
+  });
+
+  it('roots = 根层：与 listRoots 同构（path 为空串，无 parent）', async () => {
+    const out = await listStart('roots');
+    expect(out.path).toBe('');
+    expect(out.parent).toBeUndefined();
   });
 });

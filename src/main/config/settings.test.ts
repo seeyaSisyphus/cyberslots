@@ -467,3 +467,38 @@ describe('builtinAgentTakeovers 消毒（同名接管键集）', () => {
     expect(storeWith(undefined).get().builtinAgentTakeovers).toBeUndefined();
   });
 });
+
+describe('folderPickerStart 平台默认与消毒', () => {
+  // 平台默认：Windows 沿用「此电脑」盘符列表，Linux/macOS 落主目录 ~。
+  const platformDefault = process.platform === 'win32' ? 'roots' : 'home';
+
+  it('新装（无 settings.json）默认 = 平台默认', () => {
+    expect(storeWith(undefined).get().folderPickerStart).toBe(platformDefault);
+  });
+
+  it('老配置缺字段 → 回填平台默认且不丢既有字段', () => {
+    const s = storeWith({ language: 'zh', themeMode: 'dark' }).get();
+    expect(s.folderPickerStart).toBe(platformDefault);
+    expect(s.themeMode).toBe('dark');
+  });
+
+  it('合法值双向保留（显式选择不被平台默认顶替）', () => {
+    expect(storeWith({ folderPickerStart: 'roots' }).get().folderPickerStart).toBe('roots');
+    expect(storeWith({ folderPickerStart: 'home' }).get().folderPickerStart).toBe('home');
+  });
+
+  it('非法值（非枚举/旧脏值）回退平台默认', () => {
+    expect(storeWith({ folderPickerStart: 'desktop' }).get().folderPickerStart).toBe(platformDefault);
+    expect(storeWith({ folderPickerStart: 1 }).get().folderPickerStart).toBe(platformDefault);
+  });
+
+  it('set() 写入并持久化（新实例重读同目录可见）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    const store = new SettingsStore(dir);
+    const flipped = platformDefault === 'home' ? 'roots' : 'home';
+    const next = store.set({ folderPickerStart: flipped });
+    expect(next.folderPickerStart).toBe(flipped);
+    expect(new SettingsStore(dir).get().folderPickerStart).toBe(flipped);
+  });
+});

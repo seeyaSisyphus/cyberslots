@@ -606,6 +606,9 @@ const DEFAULTS: AppSettings = {
   language: 'zh',
   closeBehavior: 'tray',
   folderPickerMode: 'builtin',
+  // 起始位置平台默认：Windows 沿用「此电脑」盘符列表（Explorer 惯例），
+  // Linux/macOS 落主目录 ~（GTK/VS Code 惯例；根层只有一条 `/`，从它起步纯负担）。
+  folderPickerStart: process.platform === 'win32' ? 'roots' : 'home',
   defaultPermissionMode: 'default',
   defaultPlanMode: false,
   sendKey: 'enter',
@@ -886,6 +889,11 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     language: s.language ?? DEFAULTS.language,
     closeBehavior: s.closeBehavior === 'quit' ? 'quit' : 'tray',
     folderPickerMode: s.folderPickerMode === 'native' ? 'native' : 'builtin',
+    // 合法值原样保留；缺字段/脏值回退平台默认（Windows 'roots' / 其余 'home'）。
+    folderPickerStart:
+      s.folderPickerStart === 'home' || s.folderPickerStart === 'roots'
+        ? s.folderPickerStart
+        : DEFAULTS.folderPickerStart,
     defaultPermissionMode:
       (s.defaultPermissionMode as string) === 'plan'
         ? DEFAULTS.defaultPermissionMode

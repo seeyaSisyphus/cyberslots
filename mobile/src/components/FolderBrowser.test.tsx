@@ -452,4 +452,26 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     expect(document.body.querySelector('.absolute.right-0.top-full')).toBeNull();
   });
+
+  it("起始位置契约：首开缺省（{}）交桌面按设置解析；「此电脑」按钮显式发 path: ''", async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const root = createRoot(host);
+    roots.push(root);
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
+    });
+
+    // 首开不指定路径：起点由桌面端按「起始位置」设置（主目录 ~ / 根层）解析
+    expect(callSpy).toHaveBeenCalledWith('fs.browse', {});
+
+    // 当前在子目录 → 「此电脑」按钮可点；点击后显式回根层（'' 哨兵，不随设置漂移）
+    const rootsBtn = document.body.querySelector<HTMLButtonElement>('button[title="此电脑（盘符列表）"]');
+    expect(rootsBtn, '应有「此电脑」按钮').toBeTruthy();
+    await act(async () => {
+      rootsBtn!.click();
+    });
+
+    expect(callSpy).toHaveBeenLastCalledWith('fs.browse', { path: '' });
+  });
 });

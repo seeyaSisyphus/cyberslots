@@ -129,6 +129,20 @@
    - 将 `leading-tight` 替换为安全行距 `leading-normal`（1.5x = 18px），并补齐 `pb-0.5`（2px 底部内边距缓冲）；
    - 容器可用高度提升至 20px（单行）/ 38px（双行），距离文字底边留出 3px 安全呼吸余量；
    - `g`、`y` 等下伸部笔画完整圆润舒展，同时与下方的修改时间日期行（`mt-1`）保持清晰自然的垂直留白与层次感。
+
+### 3.9 「起始位置」设置与平台默认起点（`folderPickerStart`，双端同源，功能设计遗漏补齐 + 新增设置项）
+1. **问题与根因分析（功能设计遗漏：起点只按 Windows 盘符心智规划）**：
+   - Linux 实测（用户提请「linux 里新对话等选择文件夹时默认就是 ~ 路径，合理吧」→「改默认行为并加上对应的设置项」）：内置选择器首开恒走 `fsBrowse()` 无参 → `listRoots()`，posix 分支只返回一条 `/`，从「此电脑 → /」起步到主目录要点三次；原生对话框在 Electron 43+ 未传 `defaultPath` 时恒落「下载」目录（下载不存在才回落 home）。起点语义既无平台口径、也无用户选择面；
+   - 既有 `folderPickerMode`（内置 / 原生双模，§3.3）只规划了「形态」，没有规划「起点」。
+2. **平台默认与设置项**：
+   - 新增 `AppSettings.folderPickerStart: 'home' | 'roots'`（`FolderPickerStart` 类型，`src/shared/types.ts`）；主进程 `migrate` 在缺字段 / 脏值时回填平台默认 —— Windows `'roots'`（沿用「此电脑」盘符列表，Explorer 惯例）/ Linux 与 macOS `'home'`（主目录 ~，GTK / VS Code 惯例）；
+   - 设置 → 文件夹选择器新增「起始位置」分段（「主目录（~）」/「此电脑（根目录）」，中英双语齐备并登记设置搜索索引，`SettingsView.tsx`）。
+3. **三面同源消费（同一真源）**：
+   - 桌面内置选择器：首开缺省（`fsBrowse` 无参）→ 主进程 `listStart(settings.folderPickerStart)`（`fsBrowse.ts`）；`FolderBrowserModal` 首开不自行指定路径；
+   - 原生对话框：`nativePickFallback()`（`ipc.ts`）—— 主目录设置显式传 `home`（绕开 Electron 43 起的「下载目录」默认），根层设置不传、交回系统默认；仅在本进程尚无「上次目录」记忆时生效（有记忆仍回填上次目录，dialogDir 行为不变）；
+   - 手机端：`fs.browse` 缺省跟随桌面设置（`rpcHandler.ts`，浏览 Linux 主机落 ~、Windows 主机照旧盘符列表），手机端不设独立设置项。
+4. **`path: ''` 哨兵（显式回根层）**：
+   - 桌面与手机端「此电脑」按钮固定发 `path: ''`，显式回根层、**不随「起始位置」设置漂移**；缺省（`undefined` / `null`）才表示「按设置给起点」；桌面 `FolderBrowserModal` 的「此电脑」按钮补 `aria-label`。
 ---
 
 ## 4. 验证结果
@@ -138,3 +152,4 @@
 3. **移动端单测**：`mobile/src/components/FolderBrowser.test.tsx`（9 项测试覆盖单选严格限制、Radio 直接选定子文件夹交付、2 列大卡片网格渲染、排序切换、状态持久化、高抽屉高度 `h-[88vh]` 断言、绝对定位 Popover 及遮罩收起，**9/9 PASS**）；
 4. **全局类型检查**：移动端 `tsc --noEmit`、`npm --prefix mobile run build` 与主工程 `npm run typecheck`（Node + Web 双配置 + hooks-guard + check-reuse + ui-guard）全量零错误通过；
 5. **研发契约沉淀**：在 `AGENTS.md` 沉淀第 91 条、第 92 条、第 149 条、第 63 条，并强化第 270 条契约「文本截断与行高下伸部（Descender）安全契约（强制）」，将多行 `line-clamp` 小字号场景明确纳管。
+6. **「起始位置」专项验证（2026-10-11）**：`src/main/remote/fsBrowse.test.ts` 新增 `listStart` 落点用例（home 列主目录本身 / roots 与 `listRoots` 同构）、`src/main/config/settings.test.ts` 新增 `folderPickerStart` 平台默认与消毒 5 例、`src/renderer/src/components/FolderBrowserModal.test.tsx`（起始位置锚点用例与既有 7 例同档）与 `mobile/src/components/FolderBrowser.test.tsx` 各新增「首开缺省不指定路径 / 「此电脑」按钮发 `''` 哨兵」用例；契约 203 能红自检（按钮改回 `load()` / `listStart` 恒根层 ⇒ 对应用例准确变红，还原即绿）；`npm run typecheck` 全链（node / web / mobile + 各守卫）与 `scope:check` 通过；研发规范沉淀：`docs/agents/remote.md` 新增契约 410。

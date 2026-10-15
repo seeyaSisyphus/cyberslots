@@ -9,9 +9,11 @@
  */
 
 import { promises as fsp } from 'node:fs';
+import { homedir } from 'node:os';
 import * as path from 'node:path';
 
 import type { RemoteFsEntry, RemoteFsListing } from '@shared/remote';
+import type { FolderPickerStart } from '@shared/types';
 import { RemoteError } from './deviceRegistry';
 
 /** 单层扫描上限：超过即截断并置 truncated（防 network 盘/巨型目录拖垮 RPC）。 */
@@ -39,6 +41,15 @@ export async function listRoots(): Promise<RemoteFsListing> {
     }),
   );
   return { path: '', dirs: probes.filter((d): d is RemoteFsEntry => d !== undefined).sort(byName) };
+}
+
+/**
+ * 「选择器起始位置」的落点列表：home = 主目录（~），roots = 根层（Windows 盘符 / posix `/`）。
+ * 桌面 IPC 与手机 RPC 共用同一语义（设置由桌面端持有，手机端浏览桌面目录时跟随同一口径）；
+ * 显式 `path: ''` 仍表示「回根层」——根层按钮不随起始位置设置漂移。
+ */
+export async function listStart(start: FolderPickerStart): Promise<RemoteFsListing> {
+  return start === 'home' ? listDirs(homedir()) : listRoots();
 }
 
 /** 列出某目录下的子目录。路径归一化为平台原生分隔符（与 session.create/trust 同口径）。 */

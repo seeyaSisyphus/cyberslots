@@ -115,7 +115,7 @@ import type { WebPushService } from './webPushService';
 import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
 import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
-import { listDirs, listRoots } from './fsBrowse';
+import { listDirs, listRoots, listStart } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, remoteFsKey, resolveSessionFs, sessionRootsOf } from './remoteFs';
 import { toPublicSettings, toRemoteCronTask, toRemoteMessageBody, toRemoteMessages, toRemoteWorkspaceEntry, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
@@ -3217,11 +3217,13 @@ export class RpcHandler {
     }
   }
 
-  /** fs.browse：手机端目录浏览器。缺省 path = 根层（Windows 盘符列表）；
+  /** fs.browse：手机端目录浏览器。缺省 path = 「起始位置」设置的默认起点（主目录 ~ / 根层），
+   *  跟随桌面端设置；path '' = 显式回根层（根层按钮不随设置漂移）。
    *  只读列子目录，错误映射为 -32602 + 原因码（dir_not_found / dir_unavailable）。 */
   private async fsBrowse(params: Record<string, unknown>): Promise<RemoteFsListing> {
     const raw = params.path;
-    if (raw === undefined || raw === null || raw === '') return listRoots();
+    if (raw === undefined || raw === null) return listStart(this.deps.settings.get().folderPickerStart);
+    if (raw === '') return listRoots();
     return listDirs(str(raw, 'path', 1024));
   }
 
