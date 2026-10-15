@@ -899,3 +899,450 @@ describe('CodexAdapter resume 重放用量帧（无在途回合）', () => {
     void adapter.dispose();
   });
 });
+
+/**
+ * 压缩卡生命周期（2026-10-11 事故回归）：codex app-server 的
+ * `ThreadItem::ContextCompaction` 协议上只有 `id` 字段（无 status；对照
+ * FileChange/McpToolCall 均带 status，见 codex-rs/app-server-protocol
+ * v2/item.rs）。生命周期必须按**通知方法名**（item/started vs item/completed）
+ * 区分 —— 旧实现依赖 `item.status` 判完成，该字段恒缺席 → 完成帧被误判为
+ * 进行帧 → 卡片永远转圈（用户实测：「正在压缩上下文…」没有结束态）。
+ *
+ * 「能红」自检（实测）：把 `onItem` 的 phase 判据还原成 `item.status` 后，
+ * 用例 1/2 全红；用例 3 由兜底逻辑独立兜住（不依赖 phase），恒绿属预期。
+ */
+describe('CodexAdapter 压缩卡生命周期（2026-10-11 事故回归）', () => {
+  /** 直设压缩请求标记（compact() 需 RPC 连接；测试面直接落字段）。 */
+  function markCompactPending(as: AdapterInternals): void {
+    const internals = as as unknown as { compactPending: boolean; compactPendingAt: number };
+    internals.compactPending = true;
+    internals.compactPendingAt = Date.now();
+  }
+
+  it('★ 事故锚点：item/completed（ContextCompaction 无 status）→ 卡必须收尾为完成态，不得停在转圈', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    // 协议实测形态：item 只有 id，无 status（rollout 实证 2026-10-11）。
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-1' },
+    });
+
+    const cards = upserts(events).filter((e) => e.toolKind === 'compact');
+    expect(cards.length).toBeGreaterThan(0);
+    const last = cards[cards.length - 1];
+    expect(last?.toolCallId).toBe('cc-1');
+    expect(last?.status).toBe('completed');
+    expect(last?.title).toContain('已压缩上下文');
+    // 完成帧绝不能落成进行态卡（修复前：误判为进行帧 → 转圈卡）。
+    expect(cards.some((e) => e.status === 'in_progress')).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('★ 手动压缩全链路：起跑记录 before（不被压缩任务用量覆盖）→ 完成帧 → 下一条消息回填 X→Y·释放', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 压缩前真实水位（90 万 / 100 万窗口）。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000 },
+        last: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000, totalTokens: 901000 },
+        modelContextWindow: 1000000,
+      },
+    });
+    markCompactPending(as);
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    // 压缩任务自身的 token_count（小值）——起跑已记录 before，不得被它污染。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 145, cachedInputTokens: 0, outputTokens: 456 },
+        last: { inputTokens: 145, cachedInputTokens: 0, outputTokens: 456, totalTokens: 601 },
+      },
+    });
+    // 完成帧（无 status）→ 简单完成卡即时收尾。
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-2' },
+    });
+    // 回合收尾（兜底让位：完成帧已到）。
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct', status: 'completed' } });
+    // 用户下一条消息：真实水位骤降 → 同 id 回填完整卡。
+    // 消费帧时回合号已前进（模拟后续回合）——回填必须挂**压缩回合**号（2），不得漂移。
+    as.turnId = 3;
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500 },
+        last: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500, totalTokens: 10500 },
+        modelContextWindow: 1000000,
+      },
+    });
+
+    const cards = upserts(events).filter((e) => e.toolKind === 'compact' && e.toolCallId === 'cc-2');
+    const final = cards[cards.length - 1];
+    expect(final?.status).toBe('completed');
+    // before = 起跑时的 lastContextUsed（= 压缩前 last.totalTokens 901000，含 output 1000）；
+    // after = 下一条消息的 10500。绝不能是压缩任务自身的 601（污染即回归）。
+    expect(final?.title).toContain('901k');
+    expect(final?.title).toContain('10.5k');
+    expect(final?.title).toContain('释放');
+    expect(final?.title).not.toContain('601');
+    // 回填帧挂压缩回合号（backgroundLocalTurnId=2），不是消费帧时的 this.turnId=3。
+    expect(final?.turnId).toBe(2);
+    void adapter.dispose();
+  });
+
+  it('★ 完成帧缺失：进行帧后回合结束 → 兜底收尾（卡不得停在转圈）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-3' },
+    });
+    expect(upserts(events).some((e) => e.toolCallId === 'cc-3' && e.status === 'in_progress')).toBe(true);
+
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct', status: 'completed' } });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-3');
+    const last = cards[cards.length - 1];
+    expect(last?.status).toBe('completed');
+    expect(last?.title).toContain('已压缩上下文');
+    void adapter.dispose();
+  });
+
+  it('压缩回合失败（无完成帧）→ 兜底发失败卡（不伪装成功）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-4' },
+    });
+    as.onNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: { id: 'ct', status: 'failed', error: { message: 'compaction failed' } },
+    });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-4');
+    const last = cards[cards.length - 1];
+    expect(last?.status).toBe('failed');
+    expect(last?.title).toContain('上下文压缩失败');
+    void adapter.dispose();
+  });
+
+  it('非压缩回合（无压缩 item）回合结束 → 不得凭空发出压缩卡', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'gt' } });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'gt', status: 'completed' } });
+    expect(upserts(events).some((e) => e.toolKind === 'compact')).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('压缩请求被引擎吞掉（起跑标记但无任何压缩 item）→ 回合结束不得凭空发卡', () => {
+    const { adapter, as, events } = makeAdapter();
+    markCompactPending(as);
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'gt2' } });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'gt2', status: 'completed' } });
+    expect(upserts(events).some((e) => e.toolKind === 'compact')).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('★ 中断的压缩回合（完成帧缺失）→ 兜底发 canceled「未发生压缩」，不得冒认成功', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-5' },
+    });
+    // 用户点停止 / 引擎中断：压缩根本没执行完（replace_compacted_history 未跑）。
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct', status: 'interrupted' } });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-5');
+    const last = cards[cards.length - 1];
+    expect(last?.status).toBe('canceled');
+    expect(last?.title).toContain('未发生压缩');
+    expect(cards.some((e) => e.status === 'completed')).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('★ prompt 回合内联自动压缩（完成帧缺失）→ prompt 收尾同样兜底（不依赖 background 回合）', () => {
+    const { adapter, as, events } = makeAdapter();
+    // prompt 回合在飞：引擎在普通回合内联自动压缩（上游 run_pre_sampling_compact），
+    // 该路径 backgroundTurnActive 恒 false、不进 endBackgroundTurn。
+    as.turnDone = () => {};
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-6' },
+    });
+    expect(upserts(events).some((e) => e.toolCallId === 'cc-6' && e.status === 'in_progress')).toBe(true);
+
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-6');
+    const last = cards[cards.length - 1];
+    expect(last?.status).toBe('completed');
+    expect(last?.title).toContain('已压缩上下文');
+    void adapter.dispose();
+  });
+
+  it('★ 完成帧缺失 → 兜底收尾后，下一条消息仍可回填数字（reportId 被补上）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000 },
+        last: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000, totalTokens: 901000 },
+        modelContextWindow: 1000000,
+      },
+    });
+    markCompactPending(as);
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    // 只有进行帧（完成帧缺失）→ 回合结束兜底收尾。
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-8' },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct', status: 'completed' } });
+    // 下一条消息的真实水位 → 同 id 回填完整卡（兜底已把 reportId 补成 cc-8）。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500 },
+        last: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500, totalTokens: 10500 },
+        modelContextWindow: 1000000,
+      },
+    });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-8');
+    const final = cards[cards.length - 1];
+    expect(final?.title).toContain('901k');
+    expect(final?.title).toContain('释放');
+    void adapter.dispose();
+  });
+
+  it('双帧序列（item/started + item/completed 同 id）→ 同 id 覆盖，终态为完成、无孤儿进行卡', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-7' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-7' },
+    });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-7');
+    expect(cards[0]?.status).toBe('in_progress');
+    expect(cards[cards.length - 1]?.status).toBe('completed');
+    // 同 id：消息库按 toolCallId 合并，只应产生一条卡的身份。
+    expect(new Set(cards.map((c) => c.toolCallId)).size).toBe(1);
+    void adapter.dispose();
+  });
+
+  it('★ 竞态：压缩帧晚于排队 prompt 回合到达 → 帧挂压缩回合号，兜底不被跳过', () => {
+    const { adapter, as, events } = makeAdapter();
+    markCompactPending(as);
+    // 压缩回合起跑（backgroundLocalTurnId = ++turnId = 2）。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    // 排队 prompt 回合先自增（runTurn 的 ++turnId → 3）：此后到达的压缩帧若按
+    // this.turnId 记回合号，就会挂到排队回合上，endBackgroundTurn 的回合匹配
+    // 会让位 → 真兜底被跳过（复审实证的竞态）。
+    as.turnId = 3;
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-race' },
+    });
+    const opening = upserts(events).find((e) => e.toolCallId === 'cc-race' && e.status === 'in_progress');
+    expect(opening?.turnId).toBe(2);
+
+    // 压缩回合中断收尾（完成帧缺失）→ 兜底必须以**压缩回合**的状态定案。
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct', status: 'interrupted' } });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-race');
+    expect(cards[cards.length - 1]?.status).toBe('canceled');
+    expect(cards[cards.length - 1]?.title).toContain('未发生压缩');
+    void adapter.dispose();
+  });
+
+  it('★ 上一轮取消收尾的残留 before 不得被下一轮复用（数字失真防护）', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 第一轮：20k 处压缩被中断（canceled 收尾，before 残留）。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 20000, cachedInputTokens: 0, outputTokens: 1000 },
+        last: { inputTokens: 20000, cachedInputTokens: 0, outputTokens: 1000, totalTokens: 21000 },
+        modelContextWindow: 1000000,
+      },
+    });
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct1' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-old' },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct1', status: 'interrupted' } });
+    // 上下文随后长到 900k。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000 },
+        last: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000, totalTokens: 901000 },
+        modelContextWindow: 1000000,
+      },
+    });
+    // 第二轮压缩（完成帧缺失 → 兜底成功 → 下一条消息回填）。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct2' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-new' },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct2', status: 'completed' } });
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500 },
+        last: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500, totalTokens: 10500 },
+        modelContextWindow: 1000000,
+      },
+    });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-new');
+    const final = cards[cards.length - 1];
+    // before 必须是第二轮开始时的 901k，不是第一轮残留的 21k。
+    expect(final?.title).toContain('901k');
+    expect(final?.title).toContain('释放');
+    expect(final?.title).not.toContain('21k');
+    void adapter.dispose();
+  });
+
+  it('★ 引擎吞掉压缩请求后起跑快照作废：下一轮压缩的 before 必须重取（不得复用旧快照）', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 第一轮：marked-compact 起跑（快照=21k）但引擎吞掉请求（无任何 item）。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 20000, cachedInputTokens: 0, outputTokens: 1000 },
+        last: { inputTokens: 20000, cachedInputTokens: 0, outputTokens: 1000, totalTokens: 21000 },
+        modelContextWindow: 1000000,
+      },
+    });
+    markCompactPending(as);
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct1' } });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct1', status: 'completed' } });
+    // 上下文随后长到 900k。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000 },
+        last: { inputTokens: 900000, cachedInputTokens: 0, outputTokens: 1000, totalTokens: 901000 },
+        modelContextWindow: 1000000,
+      },
+    });
+    // 第二轮：正常压缩 → 完成帧 → 回合收尾 → 下一条消息回填。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct2' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-r' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-r' },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct2', status: 'completed' } });
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500 },
+        last: { inputTokens: 10000, cachedInputTokens: 0, outputTokens: 500, totalTokens: 10500 },
+        modelContextWindow: 1000000,
+      },
+    });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-r');
+    const final = cards[cards.length - 1];
+    // before 必须是第二轮的 901k（快照已作废重取），不是第一轮残留的 21k。
+    expect(final?.title).toContain('901k');
+    expect(final?.title).not.toContain('21k');
+    void adapter.dispose();
+  });
+
+  it('★ 看门狗中止的压缩回合（完成帧缺失）→ 兜底按 failed 收（契约 349），不得落「未发生压缩」', () => {
+    const { adapter, as, events } = makeAdapter();
+    // prompt 回合在飞 + 引擎内联压缩。
+    as.turnDone = () => {};
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-wd' },
+    });
+    // 看门狗火警（直设台账模拟 fire；onTurnWatchdogFire 记录的即本回合号 this.turnId=1）。
+    (as as unknown as { watchdogFiredTurnId: number | undefined }).watchdogFiredTurnId = 1;
+    // 引擎把看门狗中断报成 interrupted（与用户停止同形态）——但火警台账在场。
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'interrupted' } });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'cc-wd');
+    const last = cards[cards.length - 1];
+    expect(last?.status).toBe('failed');
+    expect(last?.title).toContain('上下文压缩失败');
+    void adapter.dispose();
+  });
+
+  it('完成帧已到的卡不被回合收尾的兜底重复发帧（settled 让位，emit 计数锚定）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-g' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-g' },
+    });
+    const before = upserts(events).filter((e) => e.toolCallId === 'cc-g').length;
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct', status: 'completed' } });
+    const after = upserts(events).filter((e) => e.toolCallId === 'cc-g').length;
+    // settled 让位：兜底不得再发帧（同 id upsert 会把真实结果顶成无数字版本）。
+    expect(after).toBe(before);
+    void adapter.dispose();
+  });
+
+  it('★ 两连压缩：第二张卡的收尾标志被复位，完成帧缺失时兜底仍为它收尾（不串卡）', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 第一轮：完成帧正常收尾（settled=true）。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct1' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-a' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-a' },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct1', status: 'completed' } });
+    // 第二轮：只有进行帧（完成帧缺失）。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'ct2' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'contextCompaction', id: 'cc-b' },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'ct2', status: 'completed' } });
+
+    // 第二张卡必须收尾（不因第一轮 settled 残留让位）。
+    const bCards = upserts(events).filter((e) => e.toolCallId === 'cc-b');
+    expect(bCards[bCards.length - 1]?.status).toBe('completed');
+    // 第一张卡不受影响（id 不串）。
+    const aCards = upserts(events).filter((e) => e.toolCallId === 'cc-a');
+    expect(aCards[aCards.length - 1]?.status).toBe('completed');
+    void adapter.dispose();
+  });
+});

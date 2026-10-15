@@ -392,6 +392,17 @@ export class CodexAdapter implements EngineAdapter {
   /** 压缩开始时的占用快照 + 待回填的压缩行 id（真实释放量要等压缩后的 tokenUsage）。 */
   private compactBeforeUsed: number | undefined;
   private compactReportId: string | undefined;
+  /** 压缩卡原卡 id（进行/完成帧共用同一 item id）—— 完成帧缺失时兜底收尾仍更新原卡。 */
+  private compactCardId: string | undefined;
+  /** 压缩回合的本地回合号 —— 回填/兜底帧统一挂它（不随消费它的新回合漂移）。 */
+  private compactLocalTurnId: number | undefined;
+  /** 压缩卡是否已收尾（完成帧或兜底帧已发）—— 防兜底重复覆盖真实结果。 */
+  private compactCardSettled = false;
+  /** 看门狗火警台账（按回合记 `this.turnId`，回合收尾消费后清）。
+   *  契约 349：看门狗中止必须判 `failed` —— `cancel()` 会把「用户停止」的旗标
+   *  一并置真，单看旗标会把 error 回合误收成「未发生压缩」（同 OMP 的
+   *  `watchdogFiredTurnId` 口径）。 */
+  private watchdogFiredTurnId: number | undefined;
   /** 活子代理线程（agentThreadId → 卡片视图）— 多代理事件分流目标。 */
   private readonly subagentCards = new Map<string, SubagentCard>();
   /** 角色 → 应用配置模型（构造期注入；codex 的角色模型随 spawn 参数固化，运行期不改）。 */
@@ -840,6 +851,9 @@ export class CodexAdapter implements EngineAdapter {
       code: 'watchdog-idle-timeout',
       transient: true,
     });
+    // 按回合记录火警（契约 349）：`cancel()` 会把「用户停止」的旗标一并置真，
+    // 无此标记则压缩卡的兜底收尾无法把它与「用户主动停止」区分开。
+    this.watchdogFiredTurnId = this.turnId;
     void this.cancel().catch(() => undefined);
   }
 
@@ -1164,6 +1178,19 @@ export class CodexAdapter implements EngineAdapter {
           // goal 续跑（showStats 被吞）；contextCompaction item 到来时还有兜底。
           this.backgroundIsCompact = this.compactPending && Date.now() - this.compactPendingAt < 120_000;
           this.compactPending = false;
+          if (this.backgroundIsCompact) {
+            // 压缩回合起跑即记录 before 水位 —— 此刻尚未收到本回合 token_count，
+            // lastContextUsed 仍是压缩前真实水位；完成帧往往晚于本回合 token_count
+            // 到达（该帧是压缩任务自身用量，会把它覆盖成小值），故不能等 item 才取。
+            // 注意：本快照只保护压缩卡的 before；lastContextUsed 本身仍会被压缩任务
+            // 的 token_count 覆盖并经 usage.update 广播（上下文环瞬时显示小值，
+            // 下一条消息即自愈）。
+            this.compactBeforeUsed = this.lastContextUsed || undefined;
+            this.compactCardSettled = false;
+            this.compactReportId = undefined;
+            this.compactCardId = undefined;
+            this.compactLocalTurnId = undefined;
+          }
           this.bgUsageBaseline = this.latestTotalUsage;
           this.bgApiCalls = 0;
           this.emit({ type: 'turn.started', turnId: this.backgroundLocalTurnId });
@@ -1190,7 +1217,7 @@ export class CodexAdapter implements EngineAdapter {
       case 'item/completed': {
         const item = params.item as Json | undefined;
         this.trackBusy(item, method === 'item/started');
-        this.onItem(item, turnId);
+        this.onItem(item, turnId, method === 'item/started' ? 'started' : 'completed');
         return;
       }
       case 'turn/plan/updated': {
@@ -1244,11 +1271,21 @@ export class CodexAdapter implements EngineAdapter {
         this.lastContextUsed = used;
         this.emit({ type: 'usage.update', used, size });
         // 压缩完成后的首个 usage 更新 → 用 X→Y 回填压缩行标题（真实释放量）。
-        if (this.compactReportId && this.compactBeforeUsed != null && used < this.compactBeforeUsed) {
+        // turnId 挂**压缩回合**的号（compactLocalTurnId）：回填帧若挂消费它的新回合号，
+        // 会被 outputDuration 的按回合匹配当成本回合「首次工具出现」而切段记账
+        //（messageFold 合并路径本就不写 turnId，展示排序不受影响）。
+        // `!backgroundIsCompact` 护栏：压缩回合自身晚到的 usage 帧是压缩任务用量，
+        // 不能当压缩后水位（防「901k → 601」式错数）；回合结束后的首帧才是真水位。
+        if (
+          this.compactReportId &&
+          this.compactBeforeUsed != null &&
+          used < this.compactBeforeUsed &&
+          !this.backgroundIsCompact
+        ) {
           const t = formatCompactionTitle(this.compactBeforeUsed, used, size, false);
           const backfill = buildToolCard(
             {
-              turnId: this.turnId,
+              turnId: this.compactLocalTurnId ?? this.turnId,
               toolCallId: this.compactReportId,
               title: L(t.zh, t.en),
               toolKind: 'compact',
@@ -1259,6 +1296,8 @@ export class CodexAdapter implements EngineAdapter {
           if (backfill) this.emit(backfill);
           this.compactReportId = undefined;
           this.compactBeforeUsed = undefined;
+          this.compactCardId = undefined;
+          this.compactLocalTurnId = undefined;
         }
         return;
       }
@@ -1298,6 +1337,15 @@ export class CodexAdapter implements EngineAdapter {
         if (status === 'failed' && err) {
           this.emit({ type: 'error', turnId, source: 'provider', message: String(err.message ?? 'turn failed') });
         }
+        // 压缩卡兜底（2026-10-11 事故修复）：引擎可在普通 prompt 回合内**内联**
+        // 自动压缩（上游 run_pre_sampling_compact）——该路径不进 endBackgroundTurn，
+        // 完成帧缺失（中断/失败/丢帧）时这里必须收尾，否则卡转圈到加载期。
+        // 契约 349：看门狗中止按**按回合记录的火警**判 failed（`cancel()` 会把
+        // 用户停止旗标一并置真，单看 status/旗标会把 error 回合误收成「未发生压缩」）。
+        const compactStatus =
+          status === 'interrupted' && this.watchdogFiredTurnId === turnId ? 'failed' : status;
+        this.settleCompactCardFallback(compactStatus, turnId);
+        this.watchdogFiredTurnId = undefined;
         // 协议的 Turn 不携带 usage（0.145.0）——一轮问答通常有多次 API
         // 调用（工具循环），按 thread 级 `total` 在回合前后的差值累计；
         // `last` 只是最后一次调用，仅保留其 contextUsed/contextMax。
@@ -1989,6 +2037,14 @@ export class CodexAdapter implements EngineAdapter {
     const isCompact = this.backgroundIsCompact;
     this.backgroundIsCompact = false;
     const usage = this.settleUsage(this.bgUsageBaseline, this.bgApiCalls);
+
+    // 压缩卡兜底收尾（见 settleCompactCardFallback）。看门狗火警判断同 prompt 路径
+    // （background 回合期间看门狗 disarmed，此判断为防御性一致性）。
+    if (isCompact) {
+      const compactStatus =
+        status === 'interrupted' && this.watchdogFiredTurnId === localTurn ? 'failed' : status;
+      this.settleCompactCardFallback(compactStatus, localTurn);
+    }
     this.bgUsageBaseline = undefined;
     this.emit({
       type: 'turn.ended',
@@ -2005,6 +2061,69 @@ export class CodexAdapter implements EngineAdapter {
     });
     // prompt 回合在飞（排队消息撞进续跑）时不发 idle —— 那回合自己收尾。
     if (!this.turnDone && !this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+  }
+
+  /**
+   * 压缩卡兜底收尾（2026-10-11 事故修复）。
+   *
+   * 为什么需要：完成帧缺失（引擎只发进行帧 / 帧丢失 / 回合中断）时，卡会一直
+   * 停在进行态转圈，直到加载期被收敛成「未发生压缩」—— 对已发生的压缩是错误
+   * 语义，对中断的压缩（`interrupted`）才是对的。故回合收尾必须主动定案。
+   *
+   * 两个调用点：`endBackgroundTurn`（压缩 background 回合）与 prompt 回合收尾
+   * （引擎在普通回合内**内联**自动压缩时，卡挂在 prompt 回合上，见上游
+   * `run_pre_sampling_compact`）。
+   *
+   * 让位规则：
+   *   ① `compactCardSettled` 已置位（完成帧/兜底已收尾）→ 不覆盖真实结果
+   *      （同 id upsert 会把「已压缩上下文 X→Y」顶成无数字版本）；
+   *   ② 本回合从未见过压缩 item（cardId 空）→ 防「引擎吞掉压缩请求」时
+   *      凭空造出假卡；
+   *   ③ 卡不属于本回合（compactLocalTurnId 不匹配）→ 防跨回合残留误报。
+   *
+   * 状态三分（对齐 OMP 同类兜底与 2026-10-03「失败不得静默伪装成功」收口）：
+   *   completed → 成功卡（数字随后由 usage.update 回填，见下方补 reportId）；
+   *   failed    → 失败卡（引擎原文已由 error 事件承载）；
+   *   其余（interrupted / cancelled / 未知）→ canceled +「未发生压缩」。
+   */
+  private settleCompactCardFallback(status: string, turnId: number): void {
+    if (this.compactCardSettled) return;
+    const cardId = this.compactReportId || this.compactCardId || undefined;
+    if (!cardId) {
+      // 本回合没有卡：起跑快照（引擎吞掉压缩请求）或上一轮残留均作废 ——
+      // 不清会让下一轮 started 帧的「保留快照」分支误用旧水位（复审实证的
+      // 数字失真通路）。
+      this.compactBeforeUsed = undefined;
+      return;
+    }
+    if (this.compactLocalTurnId != null && this.compactLocalTurnId !== turnId) return;
+    const ok = status === 'completed';
+    const failed = status === 'failed';
+    if (ok) {
+      // 成功路径必有完成帧；走到兜底 = 完成帧缺失（丢帧/上游吞错）——留一条
+      // warn 供事后对账（post-turn 自动压缩失败被上游吞成 completed 时，
+      // 这是唯一可观测信号；该路径需显式配置，默认关闭）。
+      log.warn('engine.codex', 'compaction card settled without completion frame', { turnId, cardId });
+    }
+    const settled = buildToolCard(
+      {
+        turnId: this.compactLocalTurnId ?? turnId,
+        toolCallId: cardId,
+        title: ok
+          ? L('已压缩上下文', 'Context compacted')
+          : failed
+            ? L('上下文压缩失败', 'Context compaction failed')
+            : L('未发生压缩', 'No compaction happened'),
+        toolKind: 'compact',
+        status: ok ? 'completed' : failed ? 'failed' : 'canceled',
+      },
+      { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+    );
+    if (settled) this.emit(settled);
+    this.compactCardSettled = true;
+    // 成功收尾补上待回填 id（进行帧分支清过 reportId；完成帧缺失场景只有
+    // cardId）—— 数字仍可由下一条消息的 usage.update 升级为 X→Y·释放 Z。
+    if (ok && this.compactReportId == null) this.compactReportId = cardId;
   }
 
   // -------------------------------------------------- 后台子代理挂起账本
@@ -2058,7 +2177,7 @@ export class CodexAdapter implements EngineAdapter {
     log.info('engine.codex', 'multi-agent version inferred from collab tool', { tool: t, version: next });
   }
 
-  private onItem(item: Json | undefined, turnId: number): void {
+  private onItem(item: Json | undefined, turnId: number, phase: 'started' | 'completed'): void {
     if (!item) return;
     const id = String(item.id ?? '');
     switch (item.type) {
@@ -2233,17 +2352,50 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'contextCompaction': {
         // 压缩渲染为一条工具行；完成后的真实释放量由下一次 tokenUsage 回填。
-        // 仅 completed 才 upsert：in_progress 会命中 SessionManager.trackTurnText
-        // 的「新工具活动重置」分支，把赛马 transcript 清成空串（压缩无实质产物）。
-        const status = mapItemStatus(String(item.status ?? 'inProgress'));
+        //
+        // 【2026-10-11 事故修复】生命周期判据必须按**通知方法名**（item/started vs
+        // item/completed），不能依赖 `item.status`：codex app-server 协议里
+        // `ThreadItem::ContextCompaction` 只有 `id` 字段（对照 FileChange/McpToolCall
+        // 均带 status；见 codex-rs/app-server-protocol v2/item.rs），`item.status`
+        // 恒缺席 → 旧实现的 completed 分支永不可达 → 完成帧被误判为进行帧 →
+        // 卡片永远转圈（用户实测）。status 判据保留作并集兼容。
+        //
+        // 完成帧发**简单完成卡**即时收尾（数字待回填，见 usage.update 分支）；
+        // 不能只记录 reportId 不发卡 —— 完成帧与回填之间隔着用户下一条消息，
+        // 那段窗口里卡片会停在上一帧（进行态）或凭空消失。
+        const completed = phase === 'completed' || item.status === 'completed';
         // 引擎侧事实兜底：background 回合内出现压缩 item 即认定为压缩回合，
         // 不依赖 compactPending 的新鲜度（其有效窗过期/漏标的场景）。
-        if (this.backgroundTurnActive) this.backgroundIsCompact = true;
-        if (status !== 'completed') {
-          this.compactBeforeUsed = this.lastContextUsed || undefined;
+        // 首帧顺带复位收尾标志：起跑判定漏标（自动压缩等）时 settled 可能残留
+        // 上一压缩回合的 true，不复位会让兜底对进行态卡让位、转圈卡永不收尾。
+        if (this.backgroundTurnActive && !this.backgroundIsCompact) {
+          this.backgroundIsCompact = true;
+          this.compactCardSettled = false;
+        }
+        // 回合号按**引擎回合归属**取：压缩回合在飞时用其本地回合号 —— 竞态下
+        // （压缩帧晚于排队 prompt 回合到达）`this.turnId` 已属排队回合，item 帧
+        // 挂错号会让 endBackgroundTurn 的回合匹配让位、真兜底被跳过，随后又被
+        // prompt 回合的终态误定案（复审实证）。
+        const compactTurnId = this.backgroundTurnActive && this.backgroundLocalTurnId
+          ? this.backgroundLocalTurnId
+          : turnId;
+        if (!completed) {
+          // before 判据补「属本轮」：background 起跑那一刻同时清了 cardId，故
+          // 「before 在、cardId 也非空」只可能是上一轮残留（canceled/failed 收尾
+          // 不补 reportId、不清理）——沿用旧水位会让下一轮（尤其内联自动压缩）
+          // 的释放量失真（复审实证）。
+          if (this.compactBeforeUsed == null || this.compactCardId != null) {
+            this.compactBeforeUsed = this.lastContextUsed || undefined;
+          }
+          // 新压缩开始 → 作废上一压缩回合的待回填机会（水位已变，旧 before 不再适用），
+          // 并复位收尾标志（同回合第二张卡的完成帧缺失时，兜底仍须为它收尾）。
+          this.compactReportId = undefined;
+          this.compactCardId = id;
+          this.compactLocalTurnId = compactTurnId;
+          this.compactCardSettled = false;
           const compacting = buildToolCard(
             {
-              turnId,
+              turnId: compactTurnId,
               toolCallId: id,
               title: L('正在压缩上下文…', 'Compacting context…'),
               toolKind: 'compact',
@@ -2254,18 +2406,24 @@ export class CodexAdapter implements EngineAdapter {
           if (compacting) this.emit(compacting);
           return;
         }
+        // 完成帧收尾。降级口径：若 started 帧丢帧（仅 completed 到达），before
+        // 无从取得（完成帧时刻 lastContextUsed 可能已被压缩任务用量覆盖，取它
+        // 反而会写出错数）→ 卡片收尾但无 X→Y 数字（不转圈、不冒认，可接受降级）。
         const compacted = buildToolCard(
           {
-            turnId,
+            turnId: compactTurnId,
             toolCallId: id,
             title: L('已压缩上下文', 'Context compacted'),
             toolKind: 'compact',
-            status,
+            status: 'completed',
           },
           { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
         );
         if (compacted) this.emit(compacted);
         this.compactReportId = id;
+        this.compactCardId = id;
+        this.compactLocalTurnId = compactTurnId;
+        this.compactCardSettled = true;
         return;
       }
       case 'plan': {

@@ -61,6 +61,15 @@
      - **卡号同源**：`compactCardIdFor(turnId)` 由调用方显式传入本回合号（原读字段 `this.turnId`，压缩回合在途被第二个 prompt 抢先自增时会取到新号 ⇒ 起跑卡永不收尾的孤儿转圈卡 + 同回合重复终态卡）。
 3. **CodexAdapter**：
    - `contextCompaction` 项起跑发 `in_progress`，完成发 `completed`，水位更新事件到达时二次刷新同卡；`toolKind` 统一为 `'compact'`；
+   - **生命周期判据按通知方法名 + 双调用点兜底收尾（2026-10-15 追加，功能设计遗漏补齐，契约 413）**：
+     - **背景与根因**：codex app-server 协议 `ThreadItem::ContextCompaction` **只有 `id`、无 `status`**（对照同协议 FileChange/McpToolCall 均带 status；rollout 实证压缩 turn 只发 `item_completed` 且 item 无 status 字段）；旧实现按 `item.status ?? 'inProgress'` 判完成 ⇒ completed 分支永不可达 ⇒ 完成帧被误判为进行帧、卡片永远转圈（2026-10-11 用户手机端实测「正在压缩上下文…」无结束态）。跨引擎对照：OMP（三出口归一 + `settleCompactCardFallback`）与 Claude（`compactCardSettled` 闭锁兜底）均有兜底收尾，codex 侧缺失 —— 属「跨引擎协议形态覆盖不全」的功能设计遗漏。
+     - **收口改动**：
+       1. 生命周期判据改按**通知方法名**（`onItem` 增 `phase: 'started' | 'completed'` 参数；`completed = phase === 'completed' || item.status === 'completed'` 并集兼容）；
+       2. 压缩回合起跑（`turn/started`）即记录 before 水位快照 `compactBeforeUsed`（防压缩任务自身 token_count 小值污染 —— 完成帧往往晚于该帧到达）；完成帧发**简单完成卡**即时收尾，数字由下一条消息的 `usage.update` 同 id 回填（`formatCompactionTitle` 出「X→Y · 释放 Z」）；
+       3. 兜底抽 `settleCompactCardFallback(status, turnId)`：**双调用点**（`endBackgroundTurn` 背景压缩回合 + prompt 回合收尾 —— 引擎内联自动压缩 `run_pre_sampling_compact` 不进背景回合）；状态三分（`completed → 成功卡` / `failed → 失败卡` / `其余（interrupted/cancelled/未知）→ canceled +「未发生压缩」`）；让位三规则（`compactCardSettled` 已收尾 / 无卡 id 不造幻影卡 / 回合号不匹配防残留误报）；成功收尾补 `compactReportId`（数字回填链路可达）；
+       4. 看门狗中止按**按回合火警台账**（`watchdogFiredTurnId`，`onTurnWatchdogFire` 记录、回合收尾消费）判 `failed` —— `cancel()` 会把用户停止旗标一并置真，单看 status 会把 error 回合误收成「未发生压缩」（契约 349 同款口径，对齐 OMP 的 `watchdogFiredTurnId`）；
+       5. 边界：回填/兜底帧挂压缩回合号（`compactLocalTurnId`，不随消费帧的新回合漂移，防 `outputDuration` 按回合匹配把回填当新回合「首次工具出现」切段记账）；回填护栏 `!backgroundIsCompact`（压缩任务自身 usage 不当压缩后水位）；竞态取号（压缩帧晚于排队 prompt 回合到达时按 `backgroundLocalTurnId` 归属取号，防兜底让位被跳过）；引擎吞掉压缩请求后起跑快照作废（兜底 `cardId` 空时清 before）；进行帧复位收尾标志（同回合第二张卡不串）。
+     - **验证**：`CodexAdapter.test.ts` **63/63**（新增 15 例回归锚点：事故锚点 / 全链路回填 / 完成帧缺失兜底 / 中断 canceled / prompt 内联 / 看门狗 failed / 竞态取号 / 快照作废 / 双帧序列 / 两连压缩 / 残留 before 防护等）；能红自检 5 项（还原 phase 判据 / 看门狗 / 竞态 / 快照作废 / before 判据 ⇒ 对应用例精准转红）；`npm run typecheck` 通过。
 4. **KimiKapAdapter**：
    - `compaction.started` 发射 `in_progress`，`compaction.completed` 原地更新为 `completed`；`toolKind` 统一为 `'compact'`；
 5. **KimiAdapter (ACP)**：
