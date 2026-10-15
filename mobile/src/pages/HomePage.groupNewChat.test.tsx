@@ -1,13 +1,13 @@
 /**
  * @vitest-environment jsdom
  *
- * HomePage 组头「在此新建对话」左滑入口回归（项目组 / 工作区组）：
+ * HomePage 组头「在此新建对话」滑动入口回归（项目组 / 工作区组 / 聊天组）：
  *  - 项目组**右滑**（屏幕左侧）露出 ✦ 新建钮，点击弹出预置面板，`session.create` 收到该组**真实 cwd**
  *    （不是 pathKey 归一化 key —— 大小写与反斜杠必须保真）；
  *  - worktree 会话所在项目组下发的是**源仓库**路径（worktreeSource），不是临时检出目录；
  *  - 工作区组：右滑露出 ✦ 新建（屏幕左侧）、左滑露出 ⚙ 设置（屏幕右侧），✦ 下发 workspaceId（路径不外发）；
- *  - 聊天组（无 cwd）同样挂手势：右滑露出 ✦ 新建 → 预置面板创建**不绑定目录的普通聊天**
- *    （不下发 cwd / workspaceId / worktree），其左滑不接管；
+ *  - 聊天组（无 cwd）同样挂手势：右滑露出 ✦ 新建 → 预置面板（标题同构点名组名「在「聊天」中新建对话」）
+ *    创建**不绑定目录的普通聊天**（不下发 cwd / workspaceId / worktree），其左滑不接管；
  *  - 左边缘 20px 豁免区内起手不触发横滑（让位系统返回手势）；项目组左滑不接管（无设置动作）。
  */
 import { createRoot, type Root } from 'react-dom/client';
@@ -221,7 +221,7 @@ describe('HomePage 组头左滑「在此新建对话」', () => {
     expect(create!.params).toMatchObject({ engineId: 'kimi', workspaceId: 'ws-agents', cwd: '' });
   });
 
-  it('聊天组右滑露出「新建对话」：面板无位置名 / 无 worktree 开关，创建不绑定目录的普通聊天', async () => {
+  it('聊天组右滑露出「新建对话」：面板标题点名组名 / 无 worktree 开关，创建不绑定目录的普通聊天', async () => {
     // worktree 偏好刻意置真：聊天组无目录，绝不允许把它透传给 session.create
     try { localStorage.setItem('cyberslots:mobile-worktree', 'true'); } catch { /* jsdom 允许无 storage */ }
     useRemoteStore.setState({
@@ -236,11 +236,10 @@ describe('HomePage 组头左滑「在此新建对话」', () => {
     expect(newBtn, '右滑应露出新建圆钮').toBeTruthy();
     expect(newBtn!.closest('.swipe-hint')?.className ?? '', '新建层可点').toContain('pointer-events-auto');
     await click(newBtn);
-    // 面板：无位置可点名 → 标题回落纯「新建对话」，不出「在「…」中新建对话」；也无 cwd 副标题
+    // 面板：三档组头同构 —— 标题点名组名（聊天组即「在「聊天」中新建对话」）；无 cwd 副标题
     const panel = panelCard();
     expect(panel, '应弹出预置面板').toBeTruthy();
-    expect(panel!.querySelector('.text-\\[13px\\]')?.textContent?.trim(), '面板标题应为纯「新建对话」').toBe('新建对话');
-    expect(host.textContent ?? '').not.toContain('在「');
+    expect(panel!.querySelector('.text-\\[13px\\]')?.textContent?.trim(), '面板标题应点名组名').toBe('在「聊天」中新建对话');
     // 无目录 → worktree 开关整行不呈现（不是置灰）
     expect(host.textContent ?? '').not.toContain('隔离 worktree');
     const startBtn = startButton();
@@ -277,13 +276,16 @@ describe('HomePage 组头左滑「在此新建对话」', () => {
     await swipe(row!, 100, 190);
     await click(row!.querySelector('button[aria-label="新建对话"]'));
     expect(host.textContent ?? '').not.toContain('隔离 worktree');
-    // 关闭面板：离场动画期内子树仍挂载（groupNewChat 已置 null），判据不得因此翻回「非聊天组」。
-    // 离场窗口是真实 240ms 墙钟，满载机器上会假红 —— 用假定时器把窗口钉死。
+    expect(panelCard()!.querySelector('.text-\\[13px\\]')?.textContent?.trim()).toBe('在「聊天」中新建对话');
+    // 关闭面板：离场动画期内子树仍挂载（groupNewChat 已置 null），内容判据必须吃滞留目标 ——
+    // 否则 worktree 行凭空多出、标题也会掉回「新建对话」。离场窗口是真实 240ms 墙钟，
+    // 满载机器上会假红 —— 用假定时器把窗口钉死。
     vi.useFakeTimers();
     try {
       await click(panelCard()?.querySelector('button[aria-label="关闭"]'));
       expect(host.querySelector('.sheet-dock-out'), '离场期面板应仍挂载').toBeTruthy();
       expect(host.textContent ?? '').not.toContain('隔离 worktree');
+      expect(panelCard()!.querySelector('.text-\\[13px\\]')?.textContent?.trim(), '离场期标题应保持打开时的目标名').toBe('在「聊天」中新建对话');
       await act(async () => {
         vi.advanceTimersByTime(300);
       });

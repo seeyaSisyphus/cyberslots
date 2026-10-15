@@ -311,10 +311,11 @@ const WS_LOCK_AT = 8;
 const WS_EDGE_GUARD = 20;
 
 /** 组头「在此新建对话」目标：项目组下发 cwd，工作区组下发 workspaceId（主目录仅用于展示），
- *  聊天组无目录 —— 不向 session.create 下发任何目标（普通聊天，与会话页 FAB 的 Chat 卡同源）。 */
+ *  聊天组无目录 —— 不向 session.create 下发任何目标（普通聊天，与会话页 FAB 的 Chat 卡同源）；
+ *  三档都带 `name`：面板标题统一「在「<组名>」中新建对话」（聊天组即「在「聊天」中新建对话」）。 */
 type GroupNewChatTarget =
   | { kind: 'project'; cwd: string; name: string }
-  | { kind: 'chat' }
+  | { kind: 'chat'; name: string }
   | {
       kind: 'workspace';
       workspaceId: string;
@@ -1089,11 +1090,12 @@ export default function HomePage(): JSX.Element {
   /** 组头「在此新建对话」的目标：项目组 = cwd；工作区组 = workspaceId；聊天组 = 无目录。
    *  null 表示未开启（面板关闭）；预置面板复用自己的引擎选择器与 worktree 开关。 */
   const [groupNewChat, setGroupNewChat] = useState<GroupNewChatTarget | null>(null);
-  /** 最后一次打开的目标类别（只由 openGroupNewChat 写入，关闭时不复位）。
-   *  Sheet 离场动画期（useEnterLeave 240ms）groupNewChat 已置 null 但子树仍挂载 ——
-   *  面板内容的判据必须吃这份滞留值：若直接读 groupNewChat，聊天组面板关闭瞬间
-   *  kind 变 undefined，`!== 'chat'` 反被判真 ⇒ worktree 整行凭空多出来（卡片上抬约 40px）。 */
-  const [groupNewChatKind, setGroupNewChatKind] = useState<GroupNewChatTarget['kind'] | null>(null);
+  /** 最后一次打开的目标（只由 openGroupNewChat 写入，关闭时不复位）—— 面板**内容**（标题 /
+   *  副标题 / worktree 行）的判据必须吃这份滞留值：Sheet 离场动画期（useEnterLeave 240ms）
+   *  groupNewChat 已置 null 但子树仍挂载，直接读它会让内容整块塌陷（标题掉回「新建对话」、
+   *  副标题消失、聊天组凭空多出 worktree 整行，卡片上抬约 40px）。
+   *  动作面（主按钮 / 返回栈帧 / Sheet 开合）仍读实时的 groupNewChat。 */
+  const [groupNewChatShown, setGroupNewChatShown] = useState<GroupNewChatTarget | null>(null);
   // 组行左滑展开停留态：与会话卡共用 activeSwipeId 全局单行互斥
   const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
@@ -1178,7 +1180,7 @@ export default function HomePage(): JSX.Element {
     setNonGitConfirm(null);
     setShowWsCreate(false);
     setShowBrowser(false);
-    setGroupNewChatKind(target.kind);
+    setGroupNewChatShown(target);
     setGroupNewChat(target);
   };
 
@@ -1997,7 +1999,7 @@ export default function HomePage(): JSX.Element {
                     const swipeKey = `ws-head:${g.key}`;
                     /** 组头动作目标：项目组下发真实 cwd（group.cwd，严禁从归一化 key 反解）；
                      *  工作区组下发 workspaceId（主目录仅用于面板副标题展示，路径不外发）；
-                     *  聊天组无目录，只标记「普通聊天」——面板不下发任何目标字段。 */
+                     *  聊天组无目录（不下发任何目标字段），只带组名供面板标题点名。 */
                     const actionTarget: GroupNewChatTarget | null =
                       g.kind === 'workspace' && g.workspaceId
                         ? {
@@ -2011,7 +2013,7 @@ export default function HomePage(): JSX.Element {
                         : g.kind === 'project' && g.cwd
                           ? { kind: 'project', cwd: g.cwd, name: g.label }
                           : g.kind === 'chat'
-                            ? { kind: 'chat' }
+                            ? { kind: 'chat', name: g.label }
                             : null;
                     return (
                       <PositionGroupHeader
@@ -2141,22 +2143,22 @@ export default function HomePage(): JSX.Element {
                 <StarGlyph size={13} />
               </span>
               <span className="min-w-0 truncate" style={{ color: 'var(--ink)' }}>
-                {groupNewChat && groupNewChat.kind !== 'chat' ? t('newChatIn', { name: groupNewChat.name }) : t('newChat')}
+                {groupNewChatShown ? t('newChatIn', { name: groupNewChatShown.name }) : t('newChat')}
               </span>
             </div>
-            {groupNewChat?.kind === 'project' ? (
+            {groupNewChatShown?.kind === 'project' ? (
               <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {groupNewChat.cwd}
+                {groupNewChatShown.cwd}
               </div>
-            ) : groupNewChat?.kind === 'workspace' ? (
+            ) : groupNewChatShown?.kind === 'workspace' ? (
               (() => {
-                const folders = groupNewChat.folders && groupNewChat.folders.length > 0
-                  ? groupNewChat.folders
-                  : (groupNewChat.firstFolder ? [groupNewChat.firstFolder] : []);
+                const folders = groupNewChatShown.folders && groupNewChatShown.folders.length > 0
+                  ? groupNewChatShown.folders
+                  : (groupNewChatShown.firstFolder ? [groupNewChatShown.firstFolder] : []);
                 if (folders.length === 0) {
                   return (
                     <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                      {t('newChatInWorkspaceHint', { first: '-', n: groupNewChat.folderCount })}
+                      {t('newChatInWorkspaceHint', { first: '-', n: groupNewChatShown.folderCount })}
                     </div>
                   );
                 }
@@ -2188,9 +2190,9 @@ export default function HomePage(): JSX.Element {
                         <span className="max-w-[120px] truncate">{f}</span>
                       </span>
                     ))}
-                    {groupNewChat.folderCount > 0 && (
+                    {groupNewChatShown.folderCount > 0 && (
                       <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-                        {isZh ? `共 ${groupNewChat.folderCount} 个目录` : `${groupNewChat.folderCount} folders`}
+                        {isZh ? `共 ${groupNewChatShown.folderCount} 个目录` : `${groupNewChatShown.folderCount} folders`}
                       </span>
                     )}
                   </div>
@@ -2229,7 +2231,7 @@ export default function HomePage(): JSX.Element {
             />
           )}
         </div>
-        {groupNewChatKind !== 'chat' && (
+        {groupNewChatShown?.kind !== 'chat' && (
           <div className="px-4 pb-3">
             <WorktreeToggle checked={worktreeOn} onChange={handleWorktreeToggle} available={true} />
           </div>

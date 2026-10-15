@@ -203,25 +203,25 @@
 
 ---
 
-## 7. 「聊天」组头补齐右滑新建 —— 三档位置组头同构 · 无目录目标建普通聊天（2026-10-15 补齐 · 契约 332 修订）
+## 7. 「聊天」组头补齐右滑新建 —— 三档位置组头同构（标题同构点名组名）· 无目录目标建普通聊天（2026-10-15 补齐 · 契约 332 修订）
 
 ### ① 用户诉求与判据
 
-用户真机反馈：**「手机端左滑聊天栏怎么不弹出新建对话？project 和 workspace 都可以」** —— 项目组 / 工作区组头右滑都能露「✦ 新建对话」，纯聊天组（无目录会话所在的「聊天」组）怎么滑都没反应。
+用户真机反馈：**「手机端左滑聊天栏怎么不弹出新建对话？project 和 workspace 都可以」** —— 项目组 / 工作区组头右滑都能露「✦ 新建对话」，纯聊天组（无目录会话所在的「聊天」组）怎么滑都没反应。随后用户就面板文案再收一口径：**「project 里新建都有在 xx 新建对话，聊天是否应该也加个标题？在聊天中新建对话？」** —— 三档组头同构，标题也应同构点名组名。
 
-**判据：功能设计遗漏** —— 组行装配处 `actionTarget` 只给 workspace / project 两档写过分支，聊天组恒为 `null` ⇒ `onNewChat` 缺失 ⇒ `swipable = !!onNewChat || canSettings` 为假 ⇒ **整个手势（含左边缘豁免、互斥、逐帧反馈）根本不挂载**。首轮判据「纯聊天组没有目录身份，天然不该有『在该 cwd 下新建』语义」把「无目录」误推成了「无动作」：聊天组确实没有 cwd，但它仍承载一个有效动作 —— **不绑定目录的普通聊天**（与首页 FAB 的 Chat 卡同一语义）。
+**判据：功能设计遗漏** —— 组行装配处 `actionTarget` 只给 workspace / project 两档写过分支，聊天组恒为 `null` ⇒ `onNewChat` 缺失 ⇒ `swipable = !!onNewChat || canSettings` 为假 ⇒ **整个手势（含左边缘豁免、互斥、逐帧反馈）根本不挂载**。首轮判据「纯聊天组没有目录身份，天然不该有『在该 cwd 下新建』语义」把「无目录」误推成了「无动作」：聊天组确实没有 cwd，但它仍承载一个有效动作 —— **不绑定目录的普通聊天**（与首页 FAB 的 Chat 卡同一语义）。标题同理：「无目录」不等于「无位置可点名」，组名本身就是落点（新会话就出现在这一组里）。
 
 ### ② 关键改动（`mobile/src/pages/HomePage.tsx`）
 
-1. **目标类型补第三档** —— `GroupNewChatTarget` 新增 `{ kind: 'chat' }`（无 cwd / 无 name）；组行装配处 `actionTarget` 补 `g.kind === 'chat'` 分支。手势本体零改动：聊天组与项目组**完全同源复用** `PositionGroupHeader`（未另写一套），`activeSwipeId` 互斥键沿用 `ws-head:${g.key}`（聊天组 key 为空串 → `ws-head:`，与项目组 pathKey / 工作区组 `ws:<id>` / 会话卡 id 均不撞）。
+1. **目标类型补第三档** —— `GroupNewChatTarget` 新增 `{ kind: 'chat'; name }`（无 cwd；`name` 取组名 `g.label`，随语言 = `聊天` / `Chats`）；组行装配处 `actionTarget` 补 `g.kind === 'chat'` 分支。手势本体零改动：聊天组与项目组**完全同源复用** `PositionGroupHeader`（未另写一套），`activeSwipeId` 互斥键沿用 `ws-head:${g.key}`（聊天组 key 为空串 → `ws-head:`，与项目组 pathKey / 工作区组 `ws:<id>` / 会话卡 id 均不撞）。
 2. **方向语义不变（契约 332）** —— 新建恒在**右滑**侧（屏幕左侧露出），左滑不接管（无设置动作，让位系统返回与列表滚动）；深滑贯穿 ≥140px 松手直接开面板、左边缘 20px 豁免、阻尼从 `WS_COMMIT_DEEP` 起算，全部走原实现。
-3. **面板按目标分派** —— 聊天组标题回落纯 `t('newChat')`（不出「在「聊天」中新建对话」这种无信息量的位置点名），副标题走原 `null` 分支（无 cwd 行 / 无目录胶囊）；**worktree 整行不渲染**（无目录时该开关无意义，置灰更误导）；主按钮 `createSession({})` —— 与会话页 FAB 的 Chat 卡同源，**不下发 cwd / workspaceId / worktree**（即便 localStorage 里 worktree 偏好为真；主进程 `sessionCreate` 对缺失 `cwd` 判空 → `chatMode: 'chat'` 纯聊天 scratch）。
-4. **离场窗口滞留值（防内容跳变）** —— Sheet 离场动画期（`useEnterLeave` 240ms）`groupNewChat` 已置 null 但子树仍挂载：内容判据若直接读 `groupNewChat`，`undefined !== 'chat'` 反被判真 ⇒ worktree 整行凭空多出（卡片上抬约 40px）。新增 `groupNewChatKind` 滞留值（只由 `openGroupNewChat` 写入、关闭不复位，与 `groupNewChat` 同一次事件批处理更新），worktree 行守卫改读它。
+3. **面板按目标分派（标题三档同构）** —— 标题统一走既有 `newChatIn` 键点名组名（聊天组即「在「聊天」中新建对话」，**零 i18n 新增**）；副标题按类型分派：项目组出 cwd、工作区组出目录胶囊、聊天组走 `null` 分支（无 cwd 行 / 无目录胶囊）；**worktree 整行不渲染**（无目录时该开关无意义，置灰更误导）；主按钮 `createSession({})` —— 与会话页 FAB 的 Chat 卡同源，**不下发 cwd / workspaceId / worktree**（即便 localStorage 里 worktree 偏好为真；主进程 `sessionCreate` 对缺失 `cwd` 判空 → `chatMode: 'chat'` 纯聊天 scratch）。
+4. **离场窗口滞留值（防内容跳变）** —— Sheet 离场动画期（`useEnterLeave` 240ms）`groupNewChat` 已置 null 但子树仍挂载：内容判据若直接读它，标题会掉回「新建对话」、`undefined !== 'chat'` 反被判真 ⇒ worktree 整行凭空多出（卡片上抬约 40px）。新增 **`groupNewChatShown` 滞留目标**（只由 `openGroupNewChat` 写入、关闭不复位，与 `groupNewChat` 同一次事件批处理更新），面板**内容**（标题 / 副标题 / worktree 行）全部改读它；动作面（主按钮、返回栈帧、Sheet 开合、✕）仍读实时 `groupNewChat`。副产品：项目组 / 工作区组面板的标题与副标题在关闭动画期也不再塌陷。
 
 ### ③ 验证与回归
 
-- `mobile/src/pages/HomePage.groupNewChat.test.tsx` **9 例全绿**：原「纯聊天组不可滑」用例按新语义改写为「聊天组右滑露出 ✦ → 面板标题恰为纯『新建对话』且无『隔离 worktree』行 → `session.create` 只带 `engineId`」，另新增三条守卫用例（**深滑贯穿 ≥140px 直接开面板**、**左滑不接管**、**离场窗口不凭空多出 worktree 行**，后者用假定时器钉死 240ms 窗口防满载假红）。
+- `mobile/src/pages/HomePage.groupNewChat.test.tsx` **9 例全绿**：原「纯聊天组不可滑」用例按新语义改写为「聊天组右滑露出 ✦ → 面板标题恰为『在「聊天」中新建对话』且无『隔离 worktree』行 → `session.create` 只带 `engineId`」，另新增三条守卫用例（**深滑贯穿 ≥140px 直接开面板**、**左滑不接管**、**离场窗口不凭空多出 worktree 行且标题保持目标名**，后者用假定时器钉死 240ms 窗口防满载假红）。
 - 7 个 HomePage 相关文件（groupNewChat / positionGroup / workspaceGroup / worktree / pinnedCollapse / tab / dshMode）**61 例全绿**；`npm run typecheck:mobile` 通过。
-- **可失败性自检（契约 203）**：还原 `HomePage.tsx` 到修复前 ⇒ 聊天组用例精准转红（`expected 'translateX(0px)' to contain 'translateX(104'`）；`wantNew = dxRaw > 0` 变异为恒真 ⇒ 左滑守卫用例红；禁用贯穿分支 ⇒ 深滑用例红；worktree 守卫还原成读 `groupNewChat` ⇒ 离场窗口用例红。还原即复绿。
+- **可失败性自检（契约 203）**：还原 `HomePage.tsx` 到修复前 ⇒ 聊天组用例精准转红（`expected 'translateX(0px)' to contain 'translateX(104'`）；`wantNew = dxRaw > 0` 变异为恒真 ⇒ 左滑守卫用例红；禁用贯穿分支 ⇒ 深滑用例红；标题改回纯 `t('newChat')` ⇒ 4 例红（项目组 / 工作区组 / 聊天组 / 离场窗口的标题断言）；内容判据改回读实时 `groupNewChat` ⇒ 离场窗口标题断言红（`expected '新建对话' to be '在「聊天」中新建对话'`）；worktree 守卫还原成读 `groupNewChat` ⇒ 离场窗口 worktree 断言红。还原即复绿。
 - **对抗审核**：sonnet 子代理两轮（0 阻断 / 0 主要）；次要项（离场窗口跳变、正面断言鉴别力、陈旧注释）已修并复核通过。
-- **待用户实测**：手机端首页「按位置分组」→ 对「聊天」组头**右滑** → 应逐帧跟手露出金色 ✦ 圆钮（深滑 ≥140px 松手直接弹面板）→ 面板标题为纯「新建对话」且**无「隔离 worktree」行** → 点「开始对话」→ 进入一条不绑定目录的普通聊天（会话卡无路径胶囊）；左边缘 20px 内起手应让位系统返回；关闭面板瞬间无内容跳变。
+- **待用户实测**：手机端首页「按位置分组」→ 对「聊天」组头**右滑** → 应逐帧跟手露出金色 ✦ 圆钮（深滑 ≥140px 松手直接弹面板）→ 面板标题应为 **在「聊天」中新建对话**（英文界面 `New chat in "Chats"`）且**无「隔离 worktree」行** → 点「开始对话」→ 进入一条不绑定目录的普通聊天（会话卡无路径胶囊）；左边缘 20px 内起手应让位系统返回；关闭面板的动画期间标题不得跳变。
