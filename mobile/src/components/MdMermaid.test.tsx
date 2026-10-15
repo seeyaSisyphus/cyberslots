@@ -214,6 +214,61 @@ describe('MdMermaid 移动端图表渲染', () => {
     host.remove();
   });
 
+  it('渲染成功后出现放大按钮，点击打开灯箱并注入底色 svg，✕ 关闭', async () => {
+    mermaidMock.parse.mockResolvedValue(undefined);
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="30">ok</text></svg>',
+    });
+    const code = 'flowchart LR\n  A --> B';
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+          <MdPre>
+            <code className="language-mermaid">{code}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    const zoomBtn = host.querySelector<HTMLButtonElement>('button[aria-label="放大查看"]');
+    expect(zoomBtn).toBeTruthy();
+
+    await act(async () => {
+      zoomBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // 灯箱经 portal 挂 document.body（契约 55 顶层提升），断言查 body
+    const img = document.body.querySelector<HTMLImageElement>('img');
+    expect(img).toBeTruthy();
+    const PREFIX = 'data:image/svg+xml;charset=utf-8,';
+    expect(img!.src.startsWith(PREFIX)).toBe(true);
+    const decoded = decodeURIComponent(img!.src.slice(PREFIX.length));
+    // 透明底图表必须垫上底色矩形（--bg-panel），且图形本体完整保留
+    expect(decoded).toContain('<rect width="100%" height="100%"');
+    expect(decoded.indexOf('<rect width="100%"')).toBeLessThan(decoded.indexOf('<text'));
+    expect(decoded).toContain('<text x="10" y="30">ok</text>');
+
+    const closeBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭"]');
+    expect(closeBtn).toBeTruthy();
+    await act(async () => {
+      closeBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // 灯箱有 180ms 离场动画（useEnterLeave），等它走完再断言消失
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 240));
+    });
+    expect(document.body.querySelector('img')).toBeNull();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+
   /**
    * 定位事务（jump lock）独占滚动容器写入权：图表异步渲染完成后的 scrollTop 补偿
    * 必须让位 —— 它会腰斩在途 smooth scroll（「只滑一半」的根因）。

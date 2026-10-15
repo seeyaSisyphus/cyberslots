@@ -3,16 +3,20 @@
  * 动态 import mermaid（独立 chunk，不占首屏体积）；主题跟随 <html data-mode>
  * （light→default / white→neutral / dark→dark），MutationObserver 热切重绘。
  * 解析失败（含流式期间未闭合围栏的半截语法）回退为普通代码块展示源码。
- * 图表就绪后可导出 PNG（2x 光栅化）与 SVG 矢量文件。
+ * 图表就绪后可导出 PNG（2x 光栅化）与 SVG 矢量文件，并可放大查看 ——
+ * 复用图片灯箱 Lightbox（滚轮锚点缩放 + 拖拽平移 + 双击复位），svg 注入
+ * --bg-panel 底色后作 data URL 传入（@shared/mermaidSvg），透明底不瞎主题。
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, FileCode2, ImageDown } from 'lucide-react';
+import { Check, Copy, FileCode2, ImageDown, Maximize2 } from 'lucide-react';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { findParseableMermaidSource } from '@shared/mermaidRepair';
+import { mermaidLightboxDataUrl, standaloneSvg } from '@shared/mermaidSvg';
+import { Lightbox } from './attachments';
 import { rlog } from '../log/logger';
 
 type MermaidApi = (typeof import('mermaid'))['default'];
@@ -56,19 +60,6 @@ function deriveExportName(code: string): string {
   return `mermaid-${kind}`;
 }
 
-/** 归一化根 svg 为独立尺寸（去响应式 width/style，按 viewBox 显式定尺寸），
- *  否则 <img> 按 width=100%/max-width 解析，光栅化尺寸不可控。 */
-function standaloneSvg(svg: string): { text: string; width: number; height: number } {
-  const vb = /viewBox="\S+\s+\S+\s+(\S+)\s+(\S+)"/.exec(svg);
-  const width = Math.ceil(parseFloat(vb?.[1] ?? '800'));
-  const height = Math.ceil(vb ? parseFloat(vb[2] ?? '600') : 600);
-  const text = svg.replace(/<svg([^>]*)>/, (_m, attrs: string) => {
-    const cleaned = attrs.replace(/\s(width|height)="[^"]*"/g, '').replace(/\sstyle="[^"]*"/g, '');
-    return `<svg${cleaned} width="${width}" height="${height}">`;
-  });
-  return { text, width, height };
-}
-
 function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -83,6 +74,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   const [mode, setMode] = useState(() => document.documentElement.dataset.mode ?? 'light');
   const [svg, setSvg] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
   // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
   const { isCopied, copy: copyText } = useCopyFeedback();
 
@@ -123,6 +115,14 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   }, [code, mode]);
 
   const exportName = useMemo(() => deriveExportName(code), [code]);
+
+  // 灯箱源：svg 换主题重渲染时同步重建（--bg-panel 随主题变化，注入色必须当帧取）。
+  const lightboxSrc = useMemo(() => {
+    if (!svg) return null;
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg-panel').trim() || '#ffffff';
+    return mermaidLightboxDataUrl(svg, bg);
+  }, [svg]);
+  const lightboxSrcs = useMemo(() => (lightboxSrc ? [lightboxSrc] : []), [lightboxSrc]);
 
   const copy = (): void => {
     void copyText(code);
@@ -174,6 +174,11 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-faint">mermaid</span>
         {svg && (
           <>
+            <Tip content={t('mermaidZoomOpen')}>
+              <button type="button" aria-label={t('mermaidZoomOpen')} onClick={() => setZoomOpen(true)} className={iconBtn}>
+                <Maximize2 size={12} />
+              </button>
+            </Tip>
             <Tip content={t('mermaidExportPng')}>
               <button type="button" onClick={exportPngFile} className={iconBtn}>
                 <ImageDown size={12} />
@@ -206,6 +211,14 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
           <span>{t('mermaidRendering')}</span>
         </div>
       )}
+      {/* 放大查看：复用图片灯箱（滚轮缩放 + 拖拽平移 + 双击复位）。单图无切换，
+          onIndexChange 不会被触发（箭头/方向键在 count=1 时一律置空）。 */}
+      <Lightbox
+        srcs={lightboxSrcs}
+        index={zoomOpen && lightboxSrc ? 0 : null}
+        onIndexChange={() => {}}
+        onClose={() => setZoomOpen(false)}
+      />
     </div>
   );
 }

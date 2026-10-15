@@ -398,6 +398,7 @@ export interface MobileTranslations {
   mermaidInvalid: string;
   mermaidExportPng: string;
   mermaidExportSvg: string;
+  mermaidZoomOpen: string;
   htmlPreviewDoc: string;
   htmlPreviewFragment: string;
   htmlPreviewGenerating: string;

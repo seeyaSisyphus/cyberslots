@@ -3,14 +3,18 @@
  * 桌面端 MdMermaid 的移动移植：mermaid 保持动态 import（独立 chunk，
  * 不占首屏体积），主题跟随移动端 light/dark；解析失败（含流式期间
  * 未闭合围栏的半截语法）回退为普通源码展示。图表就绪后支持导出
- * PNG（2x 光栅化）与 SVG 矢量文件。
+ * PNG（2x 光栅化）与 SVG 矢量文件，并可放大查看 —— 复用全屏图片灯箱
+ * Lightbox（双指捏合缩放 + 双击 2.5x/还原 + 放大态单指平移），svg 注入
+ * --bg-panel 底色后作 data URL 传入（@shared/mermaidSvg），透明底不瞎主题。
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, FileCode2, ImageDown } from 'lucide-react';
+import { Check, Copy, FileCode2, ImageDown, Maximize2 } from 'lucide-react';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { useThemeStore } from '../theme';
 import { findParseableMermaidSource } from '@shared/mermaidRepair';
+import { mermaidLightboxDataUrl, standaloneSvg } from '@shared/mermaidSvg';
+import { Lightbox } from './Lightbox';
 import { haptics } from '../services/haptics';
 import { isJumpLockActive } from '../services/jumpLockSignal';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
@@ -54,19 +58,6 @@ function deriveExportName(code: string): string {
   return `mermaid-${kind}`;
 }
 
-/** 归一化根 svg 为独立尺寸（去响应式 width/style，按 viewBox 显式定尺寸），
- *  否则 <img> 按 width=100%/max-width 解析，光栅化尺寸不可控。 */
-function standaloneSvg(svg: string): { text: string; width: number; height: number } {
-  const vb = /viewBox="\S+\s+\S+\s+(\S+)\s+(\S+)"/.exec(svg);
-  const width = Math.ceil(parseFloat(vb?.[1] ?? '800'));
-  const height = Math.ceil(vb ? parseFloat(vb[2] ?? '600') : 600);
-  const text = svg.replace(/<svg([^>]*)>/, (_m, attrs: string) => {
-    const cleaned = attrs.replace(/\s(width|height)="[^"]*"/g, '').replace(/\sstyle="[^"]*"/g, '');
-    return `<svg${cleaned} width="${width}" height="${height}">`;
-  });
-  return { text, width, height };
-}
-
 function download(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -87,6 +78,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   const mode = useThemeStore((s) => s.effectiveTheme);
   const [svg, setSvg] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
   // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
   const { isCopied, copy: copyToClipboard } = useCopyFeedback();
 
@@ -159,6 +151,20 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
 
   const exportName = useMemo(() => deriveExportName(code), [code]);
 
+  // 灯箱源：svg 换主题重渲染时同步重建（--bg-panel 随主题变化，注入色必须当帧取）。
+  const lightboxSrc = useMemo(() => {
+    if (!svg) return null;
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg-panel').trim() || '#ffffff';
+    return mermaidLightboxDataUrl(svg, bg);
+  }, [svg]);
+  const lightboxSrcs = useMemo(() => (lightboxSrc ? [lightboxSrc] : []), [lightboxSrc]);
+
+  const openZoom = (e: React.MouseEvent): void => {
+    e.stopPropagation();
+    haptics.impact('light');
+    setZoomOpen(true);
+  };
+
   const copy = (e: React.MouseEvent): void => {
     e.stopPropagation();
     void copyToClipboard(code);
@@ -219,6 +225,16 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
           <>
             <button
               type="button"
+              onClick={openZoom}
+              title={t('mermaidZoomOpen')}
+              aria-label={t('mermaidZoomOpen')}
+              className={iconBtn}
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              <Maximize2 size={12} />
+            </button>
+            <button
+              type="button"
               onClick={exportPngFile}
               title={t('mermaidExportPng')}
               aria-label={t('mermaidExportPng')}
@@ -264,6 +280,14 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
           <span>{t('mermaidRendering')}</span>
         </div>
       )}
+      {/* 放大查看：复用全屏图片灯箱（捏合缩放 + 双击 2.5x/还原 + 平移 + 返回键关闭）。
+          单图无切换，onIndexChange 不会被触发（箭头/滑动手势在 count=1 时一律锁住）。 */}
+      <Lightbox
+        srcs={lightboxSrcs}
+        index={zoomOpen && lightboxSrc ? 0 : null}
+        onIndexChange={() => {}}
+        onClose={() => setZoomOpen(false)}
+      />
     </div>
   );
 }

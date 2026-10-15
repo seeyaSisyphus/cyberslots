@@ -421,3 +421,5 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 390. **行内等宽与无衬线混排必须基线对齐契约（强制）**：同一行内混排**等宽**（id / 数字 / 进度）与**无衬线**（标题 / 状态）两种字体时，行容器一律用 `items-baseline`，**严禁** `items-center` —— 二者 ascent/descent 比例不同，固定 `leading-*` 下 `items-center` 只把**行盒**居中、基线仍差约 2px（2026-10-10 逐像素实测：`M1` 基线 y=17 而状态基线 y=19，用户报障「M1、0/6 没和其他的水平对齐」）。无基线语义的槽位（表情 / 图标）保留 `self-center` 做光学居中，不参与基线对齐。
 
 405. **双端长文编辑弹层必须就地呈现图片附件草稿契约（强制）**：桌面 `ExpandDialog` 与手机端 `ExpandedInputSheet` 的编辑区一律为「卡片壳 + 顶端图片草稿行」（与主输入卡同款几何：桌面 `ImageThumb` 56px 自适应换行 / 手机 44px 横向滚动 + 角标正向锚定），`textarea` 铺满卡片剩余高度并按「有图 `pt-1.5`、无图 `pt-3` / `pt-3.5`」切换呼吸间距；点缩略图开灯箱、删除与主输入卡**共用同一份草稿 state**（严禁弹层内另存一份副本）。弹层遮住主输入卡后必须自带加图通道（桌面：Ctrl+V + 整窗拖放 + 仅图片的文件选择器），发送门禁**严禁只看文本**（纯图片可发 —— 契约 123 的放行面必须含长文弹层）。
+
+409. **双端 Mermaid 图放大查看复用灯箱与透明底注入契约（强制）**：双端 `MdMermaid` 图表就绪后的「放大查看」必须复用既有图片灯箱（桌面 `attachments.tsx` Lightbox / 移动 `Lightbox.tsx`），缩放、平移、关闭与返回键体系零重写，严禁另造缩放弹窗；透明底 SVG 进灯箱前必须经 `@shared/mermaidSvg.mermaidLightboxDataUrl` 注入当前主题 `--bg-panel` 底色矩形再作 data URL（否则移动端黑色遮罩下浅色主题文字不可读），独立尺寸归一化（`standaloneSvg`）与 PNG/SVG 导出、灯箱共用该唯一真源，严禁两端各抄。

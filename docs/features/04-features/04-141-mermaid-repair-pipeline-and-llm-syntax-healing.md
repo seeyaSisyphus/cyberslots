@@ -1,4 +1,4 @@
-# 4.141 跨端 Mermaid 语法自动修复容错管线与特殊符号自愈体系（原始源码优先 · 多规则逐级自愈 · 沙盒二次校验 · 嵌套方括号与特殊形状保护 · 回归语料固化）
+# 4.141 跨端 Mermaid 语法自动修复容错管线与特殊符号自愈体系（原始源码优先 · 多规则逐级自愈 · 沙盒二次校验 · 嵌套方括号与特殊形状保护 · 回归语料固化 · 双端放大查看与透明底注入）
 
 ## 一、 用户诉求与设计背景
 
@@ -171,3 +171,31 @@ if (!cancelled) setSvg(out);
    - 移动端类型检查：`npx tsc --noEmit -p mobile/tsconfig.json` 零错误；
    - 桌面端生产构建：`npm run build` 耗时 14.27s 顺利产出静态资源；
    - 移动端生产构建：`npm run build:mobile` 耗时 14.45s 顺利构建通过。
+
+---
+
+## 八、 双端「放大查看」—— 图片灯箱复用与透明底注入（2026-10-15 追加）
+
+### 1. 用户诉求与判据结论
+
+用户提请：「双端 mermaid 图需要支持点击按钮后弹窗里可以缩放查看，不然有时候看不清小图的内容」。此前渲染卡只规划了「出图 + 导出 PNG/SVG」两条通道，没有「看不清时放大细看」的查看通道（小图在消息流里受列宽/屏宽限制，节点文字常常糊成一团），**属新增功能（图表查看链路补齐）**。
+
+### 2. 落地实现（不新造弹窗，复用双端既有图片灯箱）
+
+- **入口**：双端 `MdMermaid` 卡片头部新增「放大查看」图标钮（`Maximize2`，位于导出钮之前，仅 `svg` 就绪时出现；桌面挂 `Tip` + `aria-label`，移动端 `stopPropagation` + `haptics.impact('light')`），点击把当前 SVG 注入双端既有图片灯箱 `Lightbox`（桌面 `src/renderer/src/components/attachments.tsx`，移动 `mobile/src/components/Lightbox.tsx`），**缩放/平移/关闭/返回键体系零重写**：
+  - 桌面：滚轮以光标为锚缩放（20%~800%，`ZOOM_MIN/ZOOM_MAX`）、拖拽平移、双击/HUD「重置」复位、Esc/点遮罩/右上同心圆钮关闭；
+  - 移动：全屏灯箱，双指捏合 1x~4x、双击 2.5x/还原、放大态单指平移、系统返回键/轻点/✕ 关闭、打开自动收软键盘（契约 55）。
+- **透明底注入（关键坑）**：mermaid 输出 SVG 无背景矩形，而移动端灯箱是黑色遮罩 —— 浅色主题的深色字会直接不可读。故进灯箱前必须先注入一块与卡片同源的底色矩形（`--bg-panel` 当帧计算值，`<rect>` 紧跟开标签垫在所有图形之下）再整体 `encodeURIComponent` 作 data URL。
+- **共享收口（契约 202）**：`standaloneSvg`（viewBox 显式定尺寸、剥除响应式 `width`/`style`）原为双端各抄一份，现下沉 `src/shared/mermaidSvg.ts` 唯一真源，新增 `mermaidLightboxDataUrl(svg, bgColor)` 承载底色注入；双端 `MdMermaid` 的 PNG 导出与放大查看共用该真源（本地副本同次删除，全仓已无第二份定义）。
+- **i18n**：新增 `mermaidZoomOpen`（放大查看 / Enlarge），桌面 zh+en、移动 types+zh+en 四处齐备（契约 206）。
+
+### 3. 研发规范沉淀 —— 契约 409
+
+`docs/agents/ui.md` 新增第 409 条「双端 Mermaid 图放大查看复用灯箱与透明底注入契约（强制）」：放大查看必须复用既有图片灯箱、严禁另造缩放弹窗；透明底 SVG 进灯箱前必须经 `@shared/mermaidSvg.mermaidLightboxDataUrl` 注入当前主题 `--bg-panel` 底色，独立尺寸归一化与导出/灯箱共用唯一真源。
+
+### 4. 验证与待实测
+
+- 新增 `src/shared/mermaidSvg.test.ts`（6 例：viewBox 归一化/兜底/取整 + 底色注入/防注入/空值兜底）、`src/renderer/src/components/MdMermaid.test.tsx`（3 例：放大钮出现与灯箱打开含底色注入 / 关闭收起 / 失败态无按钮）、`mobile/src/components/MdMermaid.test.tsx` 追加 1 例（放大钮 → 灯箱 → ✕ 关闭）；连同周边 10 个测试文件 **204 例全绿**；
+- **契约 203 能红自检**三处：拔掉底色注入 ⇒ 3 文件 5 条红；藏掉桌面 / 移动放大按钮 ⇒ 各自用例红，还原即绿；
+- `npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes-guard）全链通过；`scope:check` 本任务 10 文件零越界；
+- **待用户实测**：① 桌面端点「放大查看」→ 滚轮缩放/拖拽/双击复位，Esc 关闭；② 手机端点「放大查看」→ 双指捏合、双击 2.5x/还原、放大态单指拖动，返回键只关弹层；③ 深浅主题下灯箱内图表底色均可读。

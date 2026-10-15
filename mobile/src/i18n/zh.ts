@@ -459,6 +459,7 @@ export const zh: MobileTranslations = {
   mermaidInvalid: 'mermaid 语法无法解析，先按源码展示',
   mermaidExportPng: '导出 PNG 图片',
   mermaidExportSvg: '导出 SVG 矢量图',
+  mermaidZoomOpen: '放大查看',
   htmlPreviewDoc: 'HTML 文档',
   htmlPreviewFragment: 'HTML 片段',
   htmlPreviewGenerating: '生成中',

@@ -459,6 +459,7 @@ export const en: MobileTranslations = {
   mermaidInvalid: 'Cannot parse mermaid syntax; showing source instead',
   mermaidExportPng: 'Export PNG image',
   mermaidExportSvg: 'Export SVG vector',
+  mermaidZoomOpen: 'Enlarge',
   htmlPreviewDoc: 'HTML document',
   htmlPreviewFragment: 'HTML fragment',
   htmlPreviewGenerating: 'Generating',
