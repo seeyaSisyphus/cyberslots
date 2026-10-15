@@ -22,8 +22,8 @@
 
 ## 三、能力与实现
 
-- **输出**：按 5 组分组（browser 工具层 / 受管 Chrome 生命周期 / computer 工具层 / C# 侧车生命周期 / ipc 逃逸），组内按「错误签名」去重聚合计数（引号串/数字归一化防每条唯一导致去重失效），每类带首末时间 + 最近样本（时间、工具名、错误文本）。
-- **数据目录自动探测**（与主进程 `dataDir.ts` 对齐）：`%APPDATA%/CyberSlots/data-path.json` 指针 → 默认目录 logs → cwd 旁 `.data-path.json` dev 指针 → `cwd/logs`；也可 `--dir` 显式指定。
+- **输出**：按 5 组分组（browser 工具层 / 受管 Chrome 生命周期 / computer 工具层 / 桌面侧车生命周期 / ipc 逃逸），组内按「错误签名」去重聚合计数（引号串/数字归一化防每条唯一导致去重失效），每类带首末时间 + 最近样本（时间、工具名、错误文本）。
+- **数据目录自动探测**（与主进程 `dataDir.ts` 对齐，userData 根按平台分流）：`<userData根>/CyberSlots/data-path.json` 指针 → 默认目录 logs → cwd 旁 `.data-path.json` dev 指针 → `cwd/logs`；userData 根：Windows `%APPDATA%` / Linux `$XDG_CONFIG_HOME`（缺省 `~/.config`）/ macOS `~/Library/Application Support`；也可 `--dir` 显式指定。
 - **参数**：`--dir <目录>` / `--days N`（默认 7）/ `--all`（保留期内全部）/ `--json`（结构化输出）/ `--samples N`（默认 3）。
 - **纯只读**：不写任何文件、不执行 git 操作；SKILL.md 内置「何时使用 / 怎么跑 / 输出解读 / 盲区告知」完整指引。
 
@@ -45,3 +45,9 @@
 - 真实日志实测（7 天窗口）：命中 88 条——browser 66 条 11 类 / computer 21 条 11 类；Top 错误：`cdp app attach failed: connect over CDP` ×43（browser.host 集中爆发）、内置浏览器视图不可见等待超时 ×11、computer activate 找不到目标窗口 ×9、CDP 接管失败（疑似单实例锁）×3。
 - `--days 2`（87 条/3 文件）、`--json` 结构化输出、`--dir` 错误路径报错均验证通过，中文输出无损。
 - 迁入 `.agents/skills/` 后从新路径实跑 `--days 2` 复验：3 个日志文件、87 条命中，路径无关可用性确认。
+
+## 七、2026-10-15 平台自适应收口（Linux/macOS 数据目录探测 · 侧车称谓去 Windows 化）
+
+- **问题（功能设计遗漏：探测只按 Windows 路径规划）**：自动探测只探 `%APPDATA%`——Linux 上会落到 cwd 旁的 dev `logs/`（实测 0 命中、给出误导性的「窗口内无报错命中」），真实数据在 `~/.config/CyberSlots/logs` 却扫不到；输出分组名「C# 侧车生命周期」在 Linux Python 侧车落地（§4.32）后也已过时。
+- **落地**：`scan.mjs` 的 `resolveLogsDir()` userData 根按平台分流（Windows `%APPDATA%` / Linux `$XDG_CONFIG_HOME`（缺省 `~/.config`）/ macOS `~/Library/Application Support`），Windows 行为不变；探测失败提示点名已探测路径。分组名改「桌面侧车生命周期」（`scan.mjs` 的 `GROUP_LABEL` 与 `SKILL.md` 同步，SKILL.md 探测顺序说明一并更新）。
+- **验证**：从 `/tmp` 裸跑 `node <skill目录>/scan.mjs --days 3`（排除 cwd 兜底干扰）自动命中 `~/.config/CyberSlots/logs`，输出正常。

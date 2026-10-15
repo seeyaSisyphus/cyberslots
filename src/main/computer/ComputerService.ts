@@ -1,8 +1,9 @@
 /**
- * ComputerService —— computer use 工具服务层（Windows 桌面，照 BrowserService 平移）。
+ * ComputerService —— computer use 工具服务层（Windows / Linux X11 桌面，照 BrowserService 平移）。
  *
  * 职责：
- * 1. 经 ComputerHost 托管 UIA/SendInput 侧车（DesktopSidecar.cs 编译产物）；
+ * 1. 经 ComputerHost 托管桌面侧车（Windows = DesktopSidecar.cs 编译产物，
+ *    Linux/X11 = DesktopSidecar.py 直跑 python3；同一 stdio JSON Lines 协议）；
  * 2. 十一个工具原语（policy.COMPUTER_TOOLS）的执行 + 上下文预算硬约束；
  *    launch 支持 cdp:true（Electron 应用 DOM 级接管）：node:net 取空闲端口 →
  *    追加 --remote-debugging-port 启动 → 委托 attachCdpApp（由 index.ts 接线
@@ -27,7 +28,8 @@
  * 6. 审计：只记摘要（动作类型/坐标或元素 id/耗时/成功否）到 scope `computer`，
  *    截图、控件树正文、输入文本内容绝不落盘；
  *
- * Windows-only：非 win32 ensure() 直接抛友好错误。回滚：全部代码集中在
+ * 平台门禁：win32 / linux（X11 会话）ensure() 可用，其余平台直接抛友好
+ * 错误（Wayland 会话由 ComputerHost 预检拒绝并给可操作提示）。回滚：全部代码集中在
  * src/main/computer/ + resources/computer-sidecar/，settings.computerUse=false
  * 时 ensure() 直接抛错、引擎侧不注册 MCP —— 零侵入。
  */
@@ -99,10 +101,24 @@ const EMPTY_FRAME_RETRY_DELAY_MS = 250;
 /** 截图超预算降档：先降质量重编（同帧），仍超再按此最长边重抓重编，全超才丢弃。 */
 const SCREENSHOT_FALLBACK_QUALITY = 60;
 const SCREENSHOT_FALLBACK_MAX_DIM = 1024;
-/** Chromium 系浏览器主程序名（basename 去 .exe 小写）。launch cdp 时识别浏览器
+/** Chromium 系浏览器主程序名（basename 去 .exe 小写，含 Linux 包名变体）。launch cdp 时识别浏览器
  *  目标 —— 只有浏览器才追加独立 --user-data-dir（Electron 应用有自己的 userData
  *  语义，改写其目录会导致应用数据丢失，代价远大于撞单实例锁）。 */
-const BROWSER_LAUNCH_BASENAMES = new Set(['chrome', 'msedge', 'brave', 'vivaldi', 'chromium', 'opera']);
+const BROWSER_LAUNCH_BASENAMES = new Set([
+  'chrome',
+  'msedge',
+  'brave',
+  'vivaldi',
+  'chromium',
+  'opera',
+  // Linux 发行版包名变体（Debian/Ubuntu/Fedora 常见命名）。
+  'google-chrome',
+  'google-chrome-stable',
+  'chromium-browser',
+  'brave-browser',
+  'microsoft-edge',
+  'microsoft-edge-stable',
+]);
 /** 轮询等待（实现下沉 util/async，全仓唯一；测试仍可用假定时器接管避免真等）。 */
 const cdpSleep = sleep;
 
@@ -521,7 +537,9 @@ export class ComputerService {
    * 文字经侧车剪贴板粘贴路径（中文 IME 安全），内容不落日志只记长度。
    */
   async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
-    if (process.platform !== 'win32') throw new Error('computer use 仅支持 Windows');
+    if (process.platform !== 'win32' && process.platform !== 'linux') {
+      throw new Error(`computer use 目前支持 Windows 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
+    }
     if (!this.settings.get().computerUse) throw new Error('computer use 未开启');
     if (this.isLocked()) throw new Error('locked');
     await this.ensure();
@@ -566,8 +584,8 @@ export class ComputerService {
 
   /** 懒启动：侧车编译/拉起 + loopback HTTP 出口 + MCP 脚本物化（幂等）。 */
   async ensure(): Promise<ComputerPanelState> {
-    if (process.platform !== 'win32') {
-      throw new Error(`computer use 目前仅支持 Windows（当前平台 ${process.platform}）。`);
+    if (process.platform !== 'win32' && process.platform !== 'linux') {
+      throw new Error(`computer use 目前支持 Windows 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
     }
     if (!this.settings.get().computerUse) {
       throw new Error('computer use 未开启（settings.computerUse=false）。请在设置中打开后重试。');

@@ -28,10 +28,12 @@ description: 扫描 CyberSlots 内置浏览器（browser use）与电脑控制�
 | --json | 输出结构化 JSON；缺省输出人读汇总 |
 | --samples N | 每类错误保留的最近样本数（默认 3） |
 
-数据目录自动探测顺序（与主进程 dataDir.ts 对齐）：
+数据目录自动探测顺序（与主进程 dataDir.ts 对齐；userData 根目录按平台分流：
+Windows 为 %APPDATA%，Linux 为 $XDG_CONFIG_HOME（缺省 ~/.config），macOS 为
+~/Library/Application Support）：
 
-1. %APPDATA%/CyberSlots/data-path.json 指针文件（打包版切换过数据目录时）
-2. %APPDATA%/CyberSlots/logs（默认数据目录）
+1. <userData根>/CyberSlots/data-path.json 指针文件（打包版切换过数据目录时）
+2. <userData根>/CyberSlots/logs（默认数据目录）
 3. 当前工作目录旁的 .data-path.json 指针（开发态）
 4. 当前工作目录/logs
 
@@ -46,7 +48,7 @@ description: 扫描 CyberSlots 内置浏览器（browser use）与电脑控制�
 ## 输出解读与汇报建议
 
 输出按模块分组（browser 工具层 / 受管 Chrome 生命周期 / computer 工具层 /
-C# 侧车生命周期 / ipc 逃逸），组内按「错误签名」去重聚合计数，每类带首末时间
+桌面侧车生命周期 / ipc 逃逸），组内按「错误签名」去重聚合计数，每类带首末时间
 与最近样本（时间、工具名、错误文本）。汇报时：
 
 - 次数高且持续到最近的排前面，给出排查方向（对照源码 src/main/browser/ 与

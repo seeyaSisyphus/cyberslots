@@ -1,11 +1,12 @@
-# 4.32 computer use 桌面控制（受管桌面自动化，Windows-only）
+# 4.32 computer use 桌面控制（受管桌面自动化，Windows / Linux-X11 双平台）
 
 > 本模块此前在该文档体系中从未建档（browser use 有 §4.29，桌面端一直无专属模块）；2026-08-12 补齐建档，并把本对话收口的「write 占用回合结束即释放」「SKILL 如实报告规则」「移除 FocusGuard 鼠标穿透」一并落档。实现集中在 `src/main/computer/` + `resources/computer-sidecar/`，`settings.computerUse` 全局开关默认关（关闭即零侵入，引擎侧不注册 MCP）。
 
-- **定位**：computer use 是 browser use 的桌面对称物——让引擎控制本机桌面（启动程序、点按钮、输文本、切窗口、截图验证）。Windows-only：非 win32 直接抛友好错误。与 browser use 共用：MCP 注入、分级审批闸口、写动作自验证、审计只记摘要不落正文。桌面侧特有的则是 UIA/SendInput 侧车 + desktopCapturer 现抓截图 + `write 会话独占`互斥。
+- **定位**：computer use 是 browser use 的桌面对称物——让引擎控制本机桌面（启动程序、点按钮、输文本、切窗口、截图验证）。Windows / Linux-X11 双平台（2026-10-15 起，见文末小节）：其余平台直接抛友好错误。与 browser use 共用：MCP 注入、分级审批闸口、写动作自验证、审计只记摘要不落正文。桌面侧特有的则是 UIA/SendInput（Windows）或 xdotool/AT-SPI（Linux）侧车 + desktopCapturer 现抓截图 + `write 会话独占`互斥。
 
 ## 宿主与侧车
 - `ComputerHost` 托管 C# UIA 侧车 `resources/computer-sidecar/DesktopSidecar.cs`（dist 打包期预编译随包分发 + PE 元数据/asInvoker 清单/图标嵌入，运行时校验 `sidecar.dist.json` 源码 sha1 匹配直接拷贝进 `userData/computer-sidecar/sidecar.exe` 免去本地编译以锁定全网稳定哈希，不匹配或缺失回退 csc.exe 动态编译；同 notify-sidecar 模式），UIA 树 / Invoke / focus + SendInput 输入注入。
+- **Linux（2026-10-15 起）**：同目录 Python 侧车 `resources/computer-sidecar/DesktopSidecar.py`（`python3` 直跑、零编译，随包分发即用），xdotool 键鼠注入 + AT-SPI 控件树 + ImageMagick 窗口截图 + xclip/xsel 剪贴板粘贴；平台分流与预检见文末「2026-10-15 Linux/X11 支持」小节。
 - 截图**不经侧车**：Electron `desktopCapturer` 主屏现抓 → toJPEG(75)、最长边 ≤1568px（预算见 `policy.ts` BUDGET）。
 - 上下文预算硬约束：截图 JPEG q75 ≤1568px、树文本 40000 字符上限、回执 200 字符截断；输入文本只记长度、日志/审批卡/历史均不落正文（防泄漏）。
 
@@ -180,3 +181,33 @@
 - **PE 元数据校验**：PowerShell 读取生成的 `sidecar.exe` 的 `VersionInfo`，验证 `ProductName=CyberSlots`、`FileDescription=CyberSlots Desktop Sidecar`、`CompanyName=CyberSlots`、`FileVersion=0.1.0.0`、`LegalCopyright=Copyright (c) CyberSlots contributors` 均已完整且标准地嵌入 PE 资源区；
 - **侧车功能冒烟测试**：通过 Node.js 脚本直接拉起生成的 `sidecar.exe` 并通过 stdio JSON Lines 通道发送 `list_windows` 指令，顺利收到 `id: 1` 且包含 15 个活跃桌面窗口的正确回执，耗时在毫秒级内，无任何异常抛出；
 - **全项目类型检查**：运行 `npm run typecheck`，主进程 Node 与渲染层 Web 双配置无缝编译，类型 100% 零错误通过。
+
+## 2026-10-15 Linux/X11 支持（Python 侧车 · 平台分流 · 超时按平台分档）
+
+> 用户提请「linux 里怎么支持 computer use？同目录下有 computer use demo 的几个开源项目见」→「按最佳方案处理好」→「用 apt 装」。判据为**功能设计遗漏（平台扩展）**：computer use 自建立起只按 Windows 单平台规划——`ComputerService.ensure()` / `remoteInput()` 对非 win32 直接抛「目前仅支持 Windows」（`/browser-computer-errors` 错误扫描在 10-11 日志实测 14 次命中），侧车只有 C# UIA 一份实现。Linux/X11 的能力面其实对称可做，本次与 Windows 版讲同一套协议补齐。
+
+### 1. Linux 侧车（`resources/computer-sidecar/DesktopSidecar.py`）
+
+- **同协议同方法面（契约 411）**：与 C# 侧车同一 stdio JSON Lines 协议（`{"id",method,params}` → `{"id",result|error}`），方法全量对齐：`get_screen_size` / `list_windows` / `activate` / `click` / `double_click` / `right_click` / `type` / `scroll` / `hotkey` / `get_tree`（别名 `tree`）/ `capture_window` / `launch`；平台分流只改「启动计划与超时档位」，wire 协议零分叉。
+- **依赖分层（缺了只降级对应方法，不整体拒启）**：xdotool（必备：键鼠注入与窗口管理）；ImageMagick `import`/`identify`（窗口截图）；xclip/xsel（剪贴板粘贴，缺则回退 `xdotool type` 逐键输入）；python3-pyatspi（AT-SPI 控件树，缺则仅 `tree` 报错并引导改用坐标路线）。
+- **bg 模式诚实降级**：id 级动作走 AT-SPI Action / setTextContents（真后台，不抢焦点）；handle 坐标 / bg scroll / bg hotkey 明确报错，绝不静默回退前台注入。
+- **关键坑（真机实测修复）**：xprop `_NET_CLIENT_LIST` 输出为 `# 0x…` 无 `=` 格式（按 `=` 解析会让 list_windows 恒空）；pyatspi 2.46 坐标常量名是 `DESKTOP_COORDS`（误用 `DESKTOP_COORD_SYS` 导致控件树恒空）；AT-SPI 对未展开菜单项返回 INT_MIN 哨兵坐标必须过滤；树性能经「零窗口应用跳过 + `_NET_ACTIVE_WINDOW` pid 活动应用优先 + STATE_SHOWING 子树剪枝」从 3.5s 截断降到 0.2s 全量；Python `str.isalpha()` 对 CJK 返回 True（键名合法性改显式 ASCII 判定，`win+下` 类非法键名正确报错）。
+- **环境前提**：GTK 应用需装 `python3-pyatspi` 且开 `toolkit-accessibility`（XFCE 实测）才暴露 AT-SPI 树；新起 GTK 应用注册进 AT-SPI 注册表有 1–2s 延迟（模型侧靠 wait_for_window + tree 重试自然覆盖）。
+
+### 2. 平台分流与预检（`ComputerHost.ts` / `ComputerService.ts`）
+
+- `ComputerHost` 平台分流：win32 走原 csc 编译链；linux `spawn python3 DesktopSidecar.py`（零编译，随包分发即用）。
+- 纯函数 `planLinuxSidecar(env, deps, sourceDir)`：Wayland 硬拒（提示登录界面切 X11 会话）→ DISPLAY 为空拒绝 → python3 / xdotool 缺一即拒（错误文案带 `sudo apt install` 提示）→ 脚本缺失点名路径；`probeLinuxDeps()` 做 `--version` 探测。
+- `ComputerService` 门禁放开为 win32||linux（其余平台错误文案「目前支持 Windows 与 Linux（X11 会话）」）；`BROWSER_LAUNCH_BASENAMES` 补 Linux 发行版包名变体（google-chrome / google-chrome-stable / chromium-browser / brave-browser / microsoft-edge / microsoft-edge-stable），launch 走内置浏览器 CDP 接管的识别跨发行版可用。
+
+### 3. 请求超时按平台分档（契约 411）
+
+- 新增 `LINUX_ACTION_TIMEOUT_MS = 10s` / `LINUX_TREE_TIMEOUT_MS = 15s`；Windows 维持动作 3s / 树 5s；`launch` 两平台同为 15s。
+- 默认超时收口纯函数 `defaultRequestTimeoutMs(method, platform)` 单一真源；看门狗（连续 3 次超时树杀自愈）语义不变。
+- 依据：侧车日志实测 Linux 两次 3s 假红（Android Studio 冷启动索引期 click/double_click，侧车并未楔死、下一拍即恢复）——高负载下 X 往返会被拖过 Windows 档。
+
+### 4. 验证与待实测
+
+- `npx vitest run src/main/computer/` 92/92 通过（`ComputerHost.test.ts` 10 例：planLinuxSidecar 六分支 + defaultRequestTimeoutMs 四例；契约 203 能红口径写入头注释）；`npm run typecheck` 全链通过。
+- 本机 X11 真机探针逐方法实测侧车全通过（list_windows / tree / click / type / hotkey / capture_window / launch）；日志回看 10-14 应用内真实会话已跑通全链路（大量 `ok:true`）。
+- **待用户实测**：应用内端到端闭环（设置开 computer use → 让 AI 跑 tree → 点元素 id → 截图验证）。

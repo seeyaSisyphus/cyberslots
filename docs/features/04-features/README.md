@@ -33,7 +33,7 @@
 | 4.29 browser use 日常浏览器模式（复用登录态与现有标签页） | [04-29-browser-everyday.md](04-29-browser-everyday.md) |
 | 4.30 Antigravity 引擎 goal 模式（借 agy `/goal`，引擎原生自主目标） | [04-30-antigravity-goal.md](04-30-antigravity-goal.md) |
 | 4.31 AI 回答代码块一键复制（语言标签 + 复制按钮） | [04-31-code-block-copy.md](04-31-code-block-copy.md) |
-| 4.32 computer use 桌面控制（受管桌面自动化，Windows-only） | [04-32-computer-use.md](04-32-computer-use.md) |
+| 4.32 computer use 桌面控制（受管桌面自动化，Windows / Linux-X11 双平台） | [04-32-computer-use.md](04-32-computer-use.md) |
 | 4.33 快捷键体系（应用内全局 / Composer / ChatView + 设置页说明） | [04-33-keyboard-shortcuts.md](04-33-keyboard-shortcuts.md) |
 | 4.34 统一扩展管理子系统（skill / MCP 注册表 + 会话投影） | [04-34-extension-management.md](04-34-extension-management.md) |
 | 4.35 全局会话搜索（跨会话检索标题 + 消息内容 · Ctrl+F 跳转高亮 · 三端回车提交制与脏态解耦 · 主进程异步分批让位与双闸 O(1) LRU 索引缓存 · 契约 329） | [04-35-session-search.md](04-35-session-search.md) |

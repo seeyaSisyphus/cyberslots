@@ -26,7 +26,7 @@ const GROUP_LABEL = {
   browser: 'browser（browser use 工具层）',
   'browser.host': 'browser.host（受管 Chrome 生命周期）',
   computer: 'computer（computer use 工具层）',
-  'computer.host': 'computer.host（C# 侧车生命周期）',
+  'computer.host': 'computer.host（桌面侧车生命周期）',
   'ipc-escape': 'ipc 逃逸（面板 handler 抛错，scope=ipc）',
 };
 
@@ -67,8 +67,16 @@ function resolveLogsDir() {
     if (!existsSync(explicitDir)) fail('--dir 目录不存在: ' + explicitDir);
     return basename(explicitDir).toLowerCase() === 'logs' ? explicitDir : join(explicitDir, 'logs');
   }
-  const appData = process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming');
-  const def = join(appData, 'CyberSlots');
+  // userData 根目录按平台分流（Electron userData = 平台 appData 根 + 应用名）：
+  // win %APPDATA%；linux $XDG_CONFIG_HOME（缺省 ~/.config）；mac ~/Library/Application Support。
+  let def;
+  if (process.platform === 'linux') {
+    def = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'CyberSlots');
+  } else if (process.platform === 'darwin') {
+    def = join(homedir(), 'Library', 'Application Support', 'CyberSlots');
+  } else {
+    def = join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'CyberSlots');
+  }
   const candidates = [];
   // 打包版切换数据目录后的兜底指针（dataDir.ts fallbackPointerFile）
   const p1 = readPointer(join(def, 'data-path.json'));
@@ -79,7 +87,7 @@ function resolveLogsDir() {
   if (p2) candidates.push(join(p2, 'logs'));
   candidates.push(join(process.cwd(), 'logs'));
   for (const c of candidates) if (existsSync(c)) return c;
-  fail('未找到 CyberSlots 日志目录，请用 --dir <数据目录> 显式指定');
+  fail('未找到 CyberSlots 日志目录（已探测 ' + def + ' 等），请用 --dir <数据目录> 显式指定');
 }
 
 /** 本地时区日期串（YYYY-MM-DD），offsetDays 为相对今天的偏移。 */

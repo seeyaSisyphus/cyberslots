@@ -1,7 +1,8 @@
 /**
- * ComputerHost —— 托管 Windows 桌面侧车（DesktopSidecar.cs 编译产物）子进程。
+ * ComputerHost —— 托管桌面侧车子进程（Windows = DesktopSidecar.cs 编译产物；
+ * Linux/X11 = DesktopSidecar.py 直跑 python3，零编译）。
  * 生命周期照 BrowserHost/OpencodeServerHost：懒启动单例（starting 去重）→
- * 优先复用随包预编译的 sidecar.exe（scripts/build-sidecar.mjs 产物，
+ * Windows 优先复用随包预编译 sidecar.exe（scripts/build-sidecar.mjs 产物，
  * sidecar.dist.json 记源码 sha1，匹配即拷贝免编译、全用户同哈希便于
  * 杀软误报提交）→ 缺失/不匹配回退 .NET Framework 4.x 自带 csc.exe 把
  * resources/computer-sidecar/DesktopSidecar.cs 运行时编译到
@@ -9,13 +10,17 @@
  * exe 存在则跳过）→ spawn → 就绪探测 → stop() 树杀。
  *
  * 协议：stdio JSON Lines（每行 {"id",method,params} → {"id",result|error}），
+ * 两个平台的侧车讲同一套协议（方法名/参数/结果形状逐项对齐）。
  * 请求带超时（get_tree 5s、其余动作 3s）；进程崩溃自动标记 error 并拒绝全部
- * 挂起请求。另有连续超时看门狗：侧车单 STA 线程被 OLE/SendKeys/UIA 调用楔死
+ * 挂起请求。另有连续超时看门狗：侧车被 OLE/SendKeys/UIA/AT-SPI 调用楔死
  * 时进程仍活着（此后所有请求全部超时且永不自愈），连续 N 次超时树杀侧车，
- * 走 exit 钩子既有重拉路径自愈。Windows-only：非 win32 ensure() 直接抛友好错误。
+ * 走 exit 钩子既有重拉路径自愈。平台门禁：win32 / linux（X11 会话）可用，
+ * 其余（含 Wayland 会话）ensure() 直接抛友好错误。Linux 依赖与降级口径见
+ * DesktopSidecar.py 头注释（xdotool 必备；pyatspi/ImageMagick/xclip 缺失
+ * 只降级对应方法）。
  */
 
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -26,19 +31,38 @@ import { app } from 'electron';
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
 import { writeJsonAtomicSync } from '../util/atomicFile';
+import { hasX11Display, isWaylandSession } from './platform';
 
 const execFileAsync = promisify(execFile);
 
 const SCOPE = 'computer.host';
 const SOURCE_FILE = 'DesktopSidecar.cs';
+const LINUX_SOURCE_FILE = 'DesktopSidecar.py';
 const TREE_TIMEOUT_MS = 5_000;
 const ACTION_TIMEOUT_MS = 3_000;
+/** Linux X11 档超时：系统高负载时 X 往返会被拖过 Windows 档（实测 Android Studio 冷启动
+ *  索引期 click/double_click 在 3s 档假红，侧车并未楔死、下一拍即恢复）；Windows UIA
+ *  走 COM 无此现象。只放宽判定阈值，看门狗（连续 3 次超时树杀）语义不变。 */
+const LINUX_TREE_TIMEOUT_MS = 15_000;
+const LINUX_ACTION_TIMEOUT_MS = 10_000;
 /** launch 可能要等目标进程创建窗口，单独放宽（实测慢盘/冷启动可超 3s）。 */
 const LAUNCH_TIMEOUT_MS = 15_000;
 const READY_TIMEOUT_MS = 30_000; // 含首次 csc 编译时间
 const COMPILE_TIMEOUT_MS = 60_000;
 /** 连续超时看门狗阈值：达到即判定 STA 线程楔死，树杀侧车走 exit 钩子自愈。 */
 const WATCHDOG_TIMEOUT_LIMIT = 3;
+
+/** 侧车启动计划：spawn 的命令与参数（平台分流纯决策，见 planLinuxSidecar）。 */
+interface SidecarPlan {
+  command: string;
+  args: string[];
+}
+
+/** Linux 侧车预检依赖探测结果（python3 / xdotool 是否可执行）。 */
+export interface LinuxDeps {
+  python3: boolean;
+  xdotool: boolean;
+}
 
 interface PendingRequest {
   method: string;
@@ -84,18 +108,15 @@ export class ComputerHost {
   }
 
   private async start(): Promise<void> {
-    if (process.platform !== 'win32') {
-      throw new Error(`computer use 目前仅支持 Windows（当前平台 ${process.platform}），无法启动桌面侧车。`);
-    }
-    const exe = await this.ensureCompiled();
-    const child = spawn(exe, [], {
+    const plan = await this.sidecarPlan();
+    const child = spawn(plan.command, plan.args, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
     this.crashed = false;
     this.consecutiveTimeouts = 0;
-    log.info(SCOPE, 'sidecar spawned', { exe, pid: child.pid });
+    log.info(SCOPE, 'sidecar spawned', { exe: plan.command, pid: child.pid });
 
     let stderrTail = '';
     child.stderr!.setEncoding('utf8');
@@ -114,7 +135,7 @@ export class ComputerHost {
       this.exitHook?.();
     });
     child.once('error', (err) => {
-      log.error(SCOPE, 'sidecar spawn failed', { exe }, err);
+      log.error(SCOPE, 'sidecar spawn failed', { exe: plan.command }, err);
       if (this.child === child) {
         this.child = undefined;
         this.crashed = true;
@@ -138,12 +159,12 @@ export class ComputerHost {
     log.info(SCOPE, 'sidecar ready', { pid: child.pid });
   }
 
-  /** 向侧车发请求（get_tree 5s、动作 3s 超时，可由调用方覆盖）。 */
+  /** 向侧车发请求（默认超时按方法+平台分档，见 defaultRequestTimeoutMs；可由调用方覆盖）。 */
   call(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
     const child = this.child;
     if (!child || this.crashed) return Promise.reject(new Error('桌面侧车未运行'));
     const id = ++this.seq;
-    const timeout = timeoutMs ?? (method === 'get_tree' ? TREE_TIMEOUT_MS : method === 'launch' ? LAUNCH_TIMEOUT_MS : ACTION_TIMEOUT_MS);
+    const timeout = timeoutMs ?? defaultRequestTimeoutMs(method);
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
@@ -223,6 +244,17 @@ export class ComputerHost {
   }
 
   // ------------------------------------------------------------ 编译
+
+  /** 平台分流：win32 走 csc 编译链路；linux 走 python3 直跑（零编译）。 */
+  private async sidecarPlan(): Promise<SidecarPlan> {
+    if (process.platform === 'win32') {
+      return { command: await this.ensureCompiled(), args: [] };
+    }
+    if (process.platform === 'linux') {
+      return planLinuxSidecar(process.env, probeLinuxDeps(), this.sourceDir());
+    }
+    throw new Error(`computer use 目前支持 Windows 与 Linux（X11 会话），当前平台 ${process.platform} 不支持，无法启动桌面侧车。`);
+  }
 
   private runDir(): string {
     const dir = join(app.getPath('userData'), 'computer-sidecar');
@@ -326,4 +358,58 @@ function locateCsc(): string {
     if (existsSync(c)) return c;
   }
   throw new Error('未找到 .NET Framework 4.x 编译器（csc.exe）—— computer use 依赖系统自带 .NET Framework，请确认 Windows 功能已启用。');
+}
+
+/**
+ * Linux 侧车启动计划（纯函数，单测直打）：会话与依赖预检全部在这里收口，
+ * 错误文案即可操作提示。Wayland 硬拒（全局注入/截屏被协议禁止，XDG Portal
+ * 链路 v1 未实现）；DISPLAY 为空 = 无图形会话；python3 / xdotool 缺一即拒
+ * （pyatspi / ImageMagick / xclip 缺失只降级对应方法，由侧车按方法报错）。
+ */
+export function planLinuxSidecar(
+  env: { XDG_SESSION_TYPE?: string; DISPLAY?: string },
+  deps: LinuxDeps,
+  sourceDir: string,
+): SidecarPlan {
+  if (isWaylandSession(env)) {
+    throw new Error(
+      '当前为 Wayland 会话：Wayland 禁止全局键鼠注入与屏幕抓取，computer use 暂仅支持 X11 会话（可在登录界面选择 X11 会话后重试）。',
+    );
+  }
+  if (!hasX11Display(env)) {
+    throw new Error('未检测到图形会话（DISPLAY 为空）—— computer use 需要 X11 桌面环境。');
+  }
+  if (!deps.python3) {
+    throw new Error('缺少依赖 python3—— Linux 桌面侧车为 Python 脚本，请先安装（sudo apt install python3）。');
+  }
+  if (!deps.xdotool) {
+    throw new Error('缺少依赖 xdotool—— Linux 桌面侧车的键鼠注入与窗口管理依赖它（sudo apt install xdotool）。');
+  }
+  const script = join(sourceDir, LINUX_SOURCE_FILE);
+  if (!existsSync(script)) {
+    throw new Error(`桌面侧车脚本缺失：${script}`);
+  }
+  return { command: 'python3', args: [script] };
+}
+
+/** 各侧车方法的默认请求超时（平台分档纯函数，单测直打）：launch 平台无关；
+ *  linux 下动作/get_tree 走放宽档（见 LINUX_*_TIMEOUT_MS 注释的实测依据）。 */
+export function defaultRequestTimeoutMs(method: string, platform: NodeJS.Platform = process.platform): number {
+  if (method === 'launch') return LAUNCH_TIMEOUT_MS;
+  if (platform === 'linux') return method === 'get_tree' ? LINUX_TREE_TIMEOUT_MS : LINUX_ACTION_TIMEOUT_MS;
+  return method === 'get_tree' ? TREE_TIMEOUT_MS : ACTION_TIMEOUT_MS;
+}
+
+/** Linux 依赖探测（--version 试跑，超时/非零退出视为缺失）。 */
+export function probeLinuxDeps(): LinuxDeps {
+  return { python3: toolRunnable('python3'), xdotool: toolRunnable('xdotool') };
+}
+
+function toolRunnable(name: string): boolean {
+  try {
+    const r = spawnSync(name, ['--version'], { stdio: 'ignore', timeout: 5_000 });
+    return !r.error && r.status === 0;
+  } catch {
+    return false;
+  }
 }
