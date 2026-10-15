@@ -8921,6 +8921,11 @@ export class SessionManager {
       tracker = new TurnOutputDurationTracker();
       this.turnOutputDuration.set(sessionId, tracker);
     }
+    // Handle subagent duration events from opencode v2 before main observe()
+    if (event.type === 'usage.subagent-duration') {
+      tracker.observeUsageSubagentDuration(event as Extract<EngineEvent, { type: 'usage.subagent-duration' }>);
+      return event;
+    }
     const enriched = tracker.observe(event);
     if (event.type === 'turn.ended') this.turnOutputDuration.delete(sessionId);
     return enriched;

@@ -111,6 +111,8 @@ interface ChildSubagentView {
    *  逐步 75120 + 差分 73360，回合结算 162766 ≈ 父自身 + 2×子代理）。
    *  有逐步值时累计差分只作**兜底**（子代理只发累计、从不发逐步时才用它）。 */
   sawStepUsage?: boolean;
+  /** Timestamp when the last step started, used to compute subagent output duration. */
+  stepStartMs?: number;
 }
 
 /** 表单跳过项的保留 optionId —— 与兄弟引擎同值（`CodexAdapter` / `OmpAdapter` 都用
@@ -1923,7 +1925,22 @@ export class OpencodeAdapter implements EngineAdapter {
     const raw = { input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning };
     // **非零才 latch**：该帧 `tokens` 缺失/被截断时 `tokensOf` 全零，若照样记「已有正源」，
     // 后续累计差分就被**永久闸掉** → 整笔少计（真实值只存在于累计帧里）。
-    if (raw.input || raw.cacheRead || raw.cacheWrite || raw.output) view.sawStepUsage = true;
+    if (raw.input || raw.cacheRead || raw.cacheWrite || raw.output) {
+      view.sawStepUsage = true;
+      // 计算子代理该步骤的输出时长（从上次 step 开始到此刻）并发射事件供 tracker 汇总
+      const now = Date.now();
+      if (view.stepStartMs) {
+        const stepDuration = now - view.stepStartMs;
+        if (stepDuration > 0) {
+          this.emit({
+            type: 'usage.subagent-duration',
+            turnId: this.turnId,
+            durationMs: stepDuration,
+          });
+        }
+      }
+      view.stepStartMs = now;
+    }
     this.bookChildUsage(view, raw);
     void d.cost;
   }

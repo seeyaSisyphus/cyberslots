@@ -2102,6 +2102,9 @@ export type EngineEvent =
    *  时从本地消息库推导的种子帧（最后一条 turn_end 的 contextUsed）。两者都是
    *  非实时读数，渲染层一律不参与满窗降切判定（守卫写法 = 只放行无 origin 的帧）。 */
   | { type: 'usage.update'; used: number; size: number; costUsd?: number; origin?: 'model-switch' | 'resume-seed' }
+  /** Opencode v2 subagent output duration for fairer t/s denominator (2026-10-15).
+   *  Emitted at each step boundary to track cumulative subagent generation time. */
+  | { type: 'usage.subagent-duration'; turnId?: number; durationMs: number }
   /** 引擎原生 swarm 模式状态（kimi KAP；开关回声与引擎自发退出同源）。 */
   | { type: 'swarm.update'; active: boolean }
   /** 引擎原生塔模式状态（kimi KAP；开关回声与引擎自发退出同源）。

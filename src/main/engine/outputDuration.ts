@@ -47,11 +47,26 @@
  * 不推进边界（否则下一次调用的区间被截短、率虚高）。
  */
 
+/**
+ * Subagent usage accounting (2026-10-15, opencode v2 t/s bug fix):
+ * Opencode v2 merges subagent tokens into parent turn's usage, but the tracker's segment
+ * logic only measures the parent session's own text/thinking deltas. Result: subagent
+ * execution time is excluded from denominator while their tokens are in numerator, causing
+ * inflated t/s (e.g., 161k tokens / 157s = 1027 t/s instead of realistic ~100-150 t/s).
+ *
+ * Fix: Add cumulativeSubagentMs field to track total subagent generation time emitted by
+ * adapters via a new event type 'usage.subagent-duration' at step boundaries. The adapter
+ * must sum up all step intervals that produced output tokens and report them back to the
+ * tracker at turn.ended. The tracker adds this to outputDurationMs at finish().
+ */
+
 import type { EngineEvent } from '@shared/types';
 
 interface OutputClock {
   turnId: number;
   totalMs: number;
+  /** Cumulative time from all subagent steps that contributed to this turn's usage. */
+  cumulativeSubagentMs: number;
   /** 当前输出段起点（undefined = 无在流段）。取「上一个边界结束时刻」，见模块头。 */
   segmentStartedAt: number | undefined;
   /** 上一个非 LLM 区间（工具执行 / 审批等待）结束时刻 —— 新段的起点。 */
@@ -220,6 +235,7 @@ export class TurnOutputDurationTracker {
     this.clock = {
       turnId,
       totalMs: 0,
+      cumulativeSubagentMs: 0,
       segmentStartedAt: undefined,
       lastBoundaryAt: now,
       lastTokenAt: 0,
@@ -246,10 +262,18 @@ export class TurnOutputDurationTracker {
     clock.lastTokenAt = 0;
   }
 
+  observeUsageSubagentDuration(event: Extract<EngineEvent, { type: 'usage.subagent-duration' }>): void {
+    const clock = this.clock;
+    if (!clock) return;
+    if (event.turnId !== undefined && event.turnId !== clock.turnId) return;
+    // Sum all subagent duration contributions for fairer denominator
+    clock.cumulativeSubagentMs += event.durationMs;
+  }
+
   private finish(): number | undefined {
     if (!this.clock) return undefined;
     this.closeSegment(this.clock);
-    const total = this.clock.totalMs;
+    const total = this.clock.totalMs + this.clock.cumulativeSubagentMs;
     this.clock = undefined;
     return total > 0 ? total : undefined;
   }
