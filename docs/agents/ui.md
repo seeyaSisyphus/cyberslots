@@ -280,7 +280,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 43. **圆角同心与药丸（rounded-full）准入契约（强制）**：嵌套容器内外圆角必须满足几何同心 $R_{\text{inner}} = R_{\text{outer}} - \text{padding}$（外层 `rounded-2xl` 必配内层 `rounded-xl`，外层 `rounded-xl` 必配内层 `rounded-lg`）；三级尺度阶梯：大容器/底槽 `rounded-2xl`、交互项/分段选项/过滤标签 `rounded-xl`、微角标 `rounded-md`；`rounded-full` 仅限 1:1 正圆（图标圆钮/状态点）与独立悬浮岛（如 FAB 坞），严禁在 `flex-wrap` 折行容器、`grid` 网格或矩形底槽选项卡内使用，多选/分段一律使用 `rounded-xl` 软圆角矩形并优先复用 `Segmented` 组件；`Segmented` 嵌套圆角严格几何平行：sm 档外层 `rounded-xl p-0.5`（12px 外角、2px 边距）内层滑块与按钮严格锁定 `rounded-[10px]`（$12 - 2 = 10\text{px}$，严禁误配 8px `rounded-lg` 导致滑块偏方与拐角留白断层），md 档外层 `rounded-2xl p-1` 内层锁定 `rounded-xl`（$16 - 4 = 12\text{px}$）。
 
-48. **双端 Markdown 技术排版与版面灰度平衡规范（强制）**：移动端正文行高恒定 1.78 + 93% 中性墨色，次级嵌套列表缩进紧凑收紧至 1.15em 防窄屏技术长句碎折行；桌面端段间距 0.7em（~10.5px）+ li 项间距 0.45em，表格去除封闭竖网格，仅保留极淡行横线 + 桌面端专属 tr:hover td 鼠标悬停行追踪防宽屏多列串行；坚决严守 Windows ClearType LCD 亚像素抗锯齿红线，禁止在正文使用产合成层的常驻 transform。
+48. **双端 Markdown 技术排版与版面灰度平衡规范（强制）**：移动端正文行高恒定 1.78 + 93% 中性墨色，次级嵌套列表缩进紧凑收紧至 1.15em 防窄屏技术长句碎折行；桌面端段间距 0.7em（~10.5px）+ li 项间距 0.45em，表格去除封闭竖网格，仅保留极淡行横线 + 桌面端专属 tr:hover td 鼠标悬停行追踪防宽屏多列串行；桌面端统一采用本地打包的高质量现代无衬线屏显字体（Noto Sans SC 分片）与全局灰阶抗锯齿（antialiased），彻底消除 Windows ClearType 在暗色模式与半透明合成层上的红蓝伪彩毛刺与阶梯折角；禁止在正文使用产合成层的常驻 transform。
 
 51. **卡片进行态动效去边缘重叠与品牌星芒脉冲规范（强制）**：小卡片（如 `EditCard`）执行态严禁在外层已具边框时在内层边缘叠加相同色系 1px 扫描线（如 `card-sweep`），防止线条同位重影与圆角生硬切割；统一采用轻柔微金描边（`border-accent/25`）+ 柔焦底衬光晕（`shadow-[0_2px_12px_rgba(212,168,83,0.06)]`），进行态指示由 12px `BrandSpinner` 搭配中性墨流光（`.activity-text`）行内承载。
 

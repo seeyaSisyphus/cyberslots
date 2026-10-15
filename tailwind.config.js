@@ -37,7 +37,16 @@ export default {
         info: withAlpha('--info'),
       },
       fontFamily: {
-        sans: ['"Noto Sans SC"', 'Montserrat', 'system-ui', 'Segoe UI', 'sans-serif'],
+        sans: [
+          '"Noto Sans SC"',
+          '-apple-system',
+          'BlinkMacSystemFont',
+          '"Segoe UI"',
+          '"PingFang SC"',
+          '"Hiragino Sans GB"',
+          '"Microsoft YaHei UI"',
+          'sans-serif',
+        ],
         mono: ['Iosevka', '"Cascadia Code"', 'Consolas', 'monospace'],
       },
       fontSize: {

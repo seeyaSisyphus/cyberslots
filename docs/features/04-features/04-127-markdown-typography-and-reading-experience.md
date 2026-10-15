@@ -293,17 +293,44 @@
    - 桌面端的 `18rem`（288px）是基于 768px 消息列设计的，若直接照搬到手机端（~358px 可用宽度），单列仍会吃掉 80% 宽度，正文列依然严重逼仄；
    - 因此移动端必须改按字符数封顶：`.md-body table .file-chip { max-width: 20ch; }`，强迫胶囊自身 `truncate` 省略，第一列宽度收敛至 152px，释放 200px+ 宽度给正文列。
 5. **跨端静态守卫机制**：新增 `src/renderer/src/styles/mdTableFileChipGuard.test.ts`，静态 AST 块级解析桌面与移动端 CSS，强制断言桌面具备 `18rem` 约束、移动端具备 `ch` 字符级封顶约束，杜绝任一端样式丢失。
+
+### 5. 桌面端 Noto Sans SC 现代化屏显字体分片打包与全局灰阶抗锯齿收口（2026-10-15 专项收口 · 契约 48 补强）
+
+用户报障反馈：「系统现在是什么字体啊，为何感觉文字太纤细了，有点锯齿的感觉」。
+
+#### 核心病灶机制
+1. **未打包 WebFont 导致的 Fallback 割裂**：工程历史配置了 `font-sans: ['"Noto Sans SC"', 'Montserrat', 'system-ui', 'Segoe UI', 'sans-serif']`，但未打包任何字体文件。Windows 系统未预装 Noto Sans SC，西文优先匹配 `Segoe UI`（细身、字重单薄），中文回退至 2006 年设计的 `Microsoft YaHei`（微软雅黑），中西文墨迹粗细失衡割裂。
+2. **`subpixel-antialiased` ClearType 与暗色底冲突**：Windows ClearType 针对白底黑字设计；在深色模式（`#1a1918`）搭配浅色墨（`#cecdc3`）下，RGB 子像素分离产生严重的红蓝彩色毛刺与硬折角（锯齿感）；且当遇到 Tailwind `withAlpha` 的 `color-mix(..., transparent)` 或圆角裁剪图层时，Chromium 会被强行降级为灰阶，导致平滑度跳跃断层。
+3. **标准 DPI 下的 Hinting 点阵台阶**：微软雅黑在低分屏/100% 缩放下带有网格对齐指令（Hinting），斜笔画（如撇捺）被离散量化，形成台阶锯齿。
+
+#### 收口方案
+1. **引入 `@fontsource/noto-sans-sc` 官方标准分片包**：
+   - 按 `unicode-range` 切片按需加载，兼顾首屏与完整汉字覆盖；
+   - 在 `src/renderer/src/styles/index.css` 引入 `400.css`（Regular）、`500.css`（Medium）、`700.css`（Bold）三档字重；
+   - 满足 CSP `'self'` 安全策略，构建产物打包至 `out/renderer/assets/noto-sans-sc-*.woff2`。
+2. **全局灰阶抗锯齿切换（`antialiased`）**：
+   - `body` 将 `subpixel-antialiased` 改为 `antialiased`（`-webkit-font-smoothing: antialiased`）；
+   - 彻底消除暗底 ClearType 彩边毛刺，字形边缘由灰阶平滑渐变羽化，笔画饱满圆润。
+3. **Tailwind 字体栈加固**：
+   - 首项锁定 `'"Noto Sans SC"'`，保留 `-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` 高韧性系统级回退栈。
+
 ---
 
 ## 四、 验证与结果
 
-1. **类型与 Hook 守卫**：
-   - 桌面端：`npm run typecheck`（Node + Web 双配置 + `hooks-guard` 静态守卫）零错误全通过；
-   - 移动端：`npx tsc --noEmit -p mobile/tsconfig.json` 与 `npm run typecheck:web` 零错误通过。
+1. **类型与门禁**：
+   - 桌面端与全仓：`npm run typecheck`（Node + Web + Mobile + 5 道 AST 守卫）零错误全通过；
+   - 静态约束与构建：`npm run build` 产物构建成功，字体切片全量入 assets。
 2. **自动化测试与静态 CSS 约束守卫**：
-   - `src/renderer/src/styles/mdTableFileChipGuard.test.ts`：2/2 PASS（断言桌面 18rem 与移动端 ch 封顶）；
+   - `test/typography.test.ts`（3/3 PASS）：覆盖首选字体、CSS 切片导入与 `antialiased` 守卫断言；
+   - `src/renderer/src/styles/mdTableFileChipGuard.test.ts`（2/2 PASS）：断言桌面 18rem 与移动端 ch 封顶；
    - 移动端组件与 Markdown 相关测试：`MessageBubble.fileChip.test.tsx`（9/9 PASS）、`MdCodeBlock.test.tsx`（9/9 PASS）、`MobileMdLink.test.tsx`（8/8 PASS）全量绿灯通过。
-3. **实际排版与尺寸像素级实测**：
+3. **真实 Electron 探针度量结果（`out/renderer/index.html` 离屏加载实测）**：
+   - `fontFamily`: `""Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif"`；
+   - `fontSize`: `14px`；
+   - `fontSmoothing`: `antialiased`；
+   - `document.fonts.check('14px "Noto Sans SC"')`: `true`（中西文字符即时命中并激活分片，无暗底毛刺）。
+4. **实际排版与尺寸像素级实测**：
    - **桌面端（768px 视口）**：包含块 768px，`table.width` 从 834.34px 收敛至 716px，向右溢出 0px；第一列 309px 路径自然截断、第二列 77.6px 舒展双行、第三列 328.4px 充裕排版；
    - **移动端（390px 视口实测真实数据对比）**：
      - 表格总高：从 **5674px** 骤降至 **944px**（高度降低 83.4%）；

@@ -1,4 +1,7 @@
 @import 'katex/dist/katex.min.css';
+@import '@fontsource/noto-sans-sc/400.css';
+@import '@fontsource/noto-sans-sc/500.css';
+@import '@fontsource/noto-sans-sc/700.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -200,11 +203,10 @@ body > :not(#root) {
 }
 
 body {
-  /* Windows 小字号 CJK 用灰阶 antialiased 时斜笔/点画阶梯感重；
-     subpixel-antialiased（= -webkit-font-smoothing:auto）启用 ClearType
-     子像素渲染，在已移除常驻合成层、底色不透明的前提下边缘更平滑。
-     不改变字体族、字号、字重。 */
-  @apply bg-bg text-ink font-sans subpixel-antialiased;
+  /* 现代无衬线屏显字体（MiSans）搭配灰阶抗锯齿（antialiased），
+     彻底根除 ClearType 在暗色模式与透明层上的彩色毛刺与阶梯折角；
+     字形曲线饱满圆润，中西文墨迹粗细与基线同轴一致。 */
+  @apply bg-bg text-ink font-sans antialiased;
   font-size: 14px;
 }
 
