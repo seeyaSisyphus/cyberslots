@@ -310,9 +310,11 @@ const WS_LOCK_AT = 8;
 /** 左边缘豁免区（px）：起手落在系统返回手势热区时不进入横滑，交给系统处理。 */
 const WS_EDGE_GUARD = 20;
 
-/** 组头「在此新建对话」目标：项目组下发 cwd，工作区组下发 workspaceId（主目录仅用于展示）。 */
+/** 组头「在此新建对话」目标：项目组下发 cwd，工作区组下发 workspaceId（主目录仅用于展示），
+ *  聊天组无目录 —— 不向 session.create 下发任何目标（普通聊天，与会话页 FAB 的 Chat 卡同源）。 */
 type GroupNewChatTarget =
   | { kind: 'project'; cwd: string; name: string }
+  | { kind: 'chat' }
   | {
       kind: 'workspace';
       workspaceId: string;
@@ -341,11 +343,12 @@ function StarGlyph({ size = 13 }: { size?: number }): JSX.Element {
  *
  * **双向滑动动作族**（契约 269 三条同源铁律）：
  *  - **右滑**（屏幕左侧露出）「✦ 新建对话」= 主操作：短滑停留点钮、深滑贯穿（≥140px）
- *    松手直接弹出预置新建面板；项目组与工作区组都有；
+ *    松手直接弹出预置新建面板；**三档组头同构**（项目组 / 工作区组 / 聊天组）——
+ *    聊天组无 cwd，面板直接创建不绑定目录的普通聊天（与会话页 FAB 的 Chat 卡同源）；
  *  - **左滑**（屏幕右侧露出）「⚙ 工作区设置」= 低频次级操作，仅工作区组；
  *    与会话卡左滑归档同侧同源，不与主操作抢方向（设置另有「×N」微标常驻可点）——
  *    **同样支持深滑贯穿**（≥140px 松手直接开设置框），与会话卡左滑归档心智一致。
- * 纯聊天组无 cwd，不可滑 —— 手势只在项目组与工作区组挂载。
+ * 项目组与聊天组无设置动作，其左滑不接管（让位系统返回与列表滚动）。
  */
 function PositionGroupHeader({
   group,
@@ -1083,9 +1086,14 @@ export default function HomePage(): JSX.Element {
   const [wsRenaming, setWsRenaming] = useState<{ id: string; name: string } | null>(null);
   const [wsRenameDraft, setWsRenameDraft] = useState('');
   const [wsBusy, setWsBusy] = useState(false);
-  /** 组头左滑「在此新建对话」的目标：项目组 = cwd；工作区组 = workspaceId。
+  /** 组头「在此新建对话」的目标：项目组 = cwd；工作区组 = workspaceId；聊天组 = 无目录。
    *  null 表示未开启（面板关闭）；预置面板复用自己的引擎选择器与 worktree 开关。 */
   const [groupNewChat, setGroupNewChat] = useState<GroupNewChatTarget | null>(null);
+  /** 最后一次打开的目标类别（只由 openGroupNewChat 写入，关闭时不复位）。
+   *  Sheet 离场动画期（useEnterLeave 240ms）groupNewChat 已置 null 但子树仍挂载 ——
+   *  面板内容的判据必须吃这份滞留值：若直接读 groupNewChat，聊天组面板关闭瞬间
+   *  kind 变 undefined，`!== 'chat'` 反被判真 ⇒ worktree 整行凭空多出来（卡片上抬约 40px）。 */
+  const [groupNewChatKind, setGroupNewChatKind] = useState<GroupNewChatTarget['kind'] | null>(null);
   // 组行左滑展开停留态：与会话卡共用 activeSwipeId 全局单行互斥
   const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
@@ -1170,6 +1178,7 @@ export default function HomePage(): JSX.Element {
     setNonGitConfirm(null);
     setShowWsCreate(false);
     setShowBrowser(false);
+    setGroupNewChatKind(target.kind);
     setGroupNewChat(target);
   };
 
@@ -1987,7 +1996,8 @@ export default function HomePage(): JSX.Element {
                       : undefined;
                     const swipeKey = `ws-head:${g.key}`;
                     /** 组头动作目标：项目组下发真实 cwd（group.cwd，严禁从归一化 key 反解）；
-                     *  工作区组下发 workspaceId（主目录仅用于面板副标题展示，路径不外发）。 */
+                     *  工作区组下发 workspaceId（主目录仅用于面板副标题展示，路径不外发）；
+                     *  聊天组无目录，只标记「普通聊天」——面板不下发任何目标字段。 */
                     const actionTarget: GroupNewChatTarget | null =
                       g.kind === 'workspace' && g.workspaceId
                         ? {
@@ -2000,7 +2010,9 @@ export default function HomePage(): JSX.Element {
                           }
                         : g.kind === 'project' && g.cwd
                           ? { kind: 'project', cwd: g.cwd, name: g.label }
-                          : null;
+                          : g.kind === 'chat'
+                            ? { kind: 'chat' }
+                            : null;
                     return (
                       <PositionGroupHeader
                         group={g}
@@ -2120,7 +2132,7 @@ export default function HomePage(): JSX.Element {
 
       {/* 组头「在此新建对话」预置面板：引擎选择器 + DSH 模式附翼 + worktree 开关 + 金色主按钮。
           与 FAB 新建抽屉同源（共用 createCache / createSession / trustAsk / 非 git 降级链），
-          仅把目标从「三卡选一」收敛为已定的项目 cwd / 工作区 workspaceId。 */}
+          仅把目标从「三卡选一」收敛为已定的项目 cwd / 工作区 workspaceId / 聊天组的普通聊天。 */}
       <Sheet open={!!groupNewChat} onClose={() => setGroupNewChat(null)} dock>
         <div className="flex items-start justify-between px-4 pb-2 pt-3">
           <div className="min-w-0 flex-1 pr-2">
@@ -2129,7 +2141,7 @@ export default function HomePage(): JSX.Element {
                 <StarGlyph size={13} />
               </span>
               <span className="min-w-0 truncate" style={{ color: 'var(--ink)' }}>
-                {groupNewChat ? t('newChatIn', { name: groupNewChat.name }) : t('newChat')}
+                {groupNewChat && groupNewChat.kind !== 'chat' ? t('newChatIn', { name: groupNewChat.name }) : t('newChat')}
               </span>
             </div>
             {groupNewChat?.kind === 'project' ? (
@@ -2217,9 +2229,11 @@ export default function HomePage(): JSX.Element {
             />
           )}
         </div>
-        <div className="px-4 pb-3">
-          <WorktreeToggle checked={worktreeOn} onChange={handleWorktreeToggle} available={true} />
-        </div>
+        {groupNewChatKind !== 'chat' && (
+          <div className="px-4 pb-3">
+            <WorktreeToggle checked={worktreeOn} onChange={handleWorktreeToggle} available={true} />
+          </div>
+        )}
         {trustAsk && (
           <div className="mx-4 mb-3 rounded-xl px-3 py-2.5" style={{ border: '1px solid var(--warn, #d97706)', background: 'var(--bg-input)' }}>
             <div className="text-[12px] font-medium">目录尚未受信任</div>
@@ -2255,6 +2269,9 @@ export default function HomePage(): JSX.Element {
               if (!target) return;
               if (target.kind === 'workspace') {
                 void createSession({ cwd: '', workspaceId: target.workspaceId, worktree: worktreeOn }, target.name);
+              } else if (target.kind === 'chat') {
+                // 聊天组无目录：与会话页 FAB 的 Chat 卡同源 —— 不下发 cwd / workspaceId / worktree。
+                void createSession({});
               } else {
                 void createSession({ cwd: target.cwd, worktree: worktreeOn }, target.name);
               }
