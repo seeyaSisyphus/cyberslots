@@ -72,3 +72,12 @@
 1. **类型检查**：`npm run typecheck`（Node + Web 双配置 + 193 个 Hooks 守卫）全量通过，无任何类型错误。
 2. **移动端 PWA 编译**：`npm run build:mobile` 打包正常，产物构建成功（5.92s）。
 3. **单元测试回归**：`npx vitest run mobile` 45 个测试套件全量通过，194 项测试无一失败（194/194 passed）。
+
+---
+
+## 五、2026-10-15 补充：弹层壳层交互分层加固（卡片显式 `pointerEvents: 'auto'`）
+
+- **背景**：用户报障「移动端有时候打开已经在后台的 PWA，ask_user_question 无法回答、无法选择选项；选项菜单可以弹开，但点击选项没反应」。
+- **改动**：`Sheet.tsx` 卡片根节点显式 `pointerEvents: 'auto'`。遮罩离场态（`.sheet-overlay-out` 类 + Sheet 内联）会经 `pointer-events` 继承波及卡片内全部控件；显式 `auto` 后卡片可交互性归卡片自身所有，遮罩瞬态（含 pointer-events 卡死态兜底）不再中断内容交互，遮罩自身的点击穿透与离场防误触语义不变。
+- **排查结论（未闭合）**：离场态指针事件**已证伪**为报障主因 —— 离场态卡片按 `animation … both` 填充最终 `opacity: 0`（float）/ `translateY(100%)`（dock），不存在「菜单可见却不可点」的形态。真因候选：回前台重连窗口内 `approval.respond` 静默失败 —— `client.call` 立即被 `-32000 not connected` 拒绝或僵尸 socket 挂起至默认 20s 超时；`ApprovalCard.respond` 的 `catch` 全吞失败、无 Toast / 无重试 / 无等待就绪，选项按钮 `disabled={busy}` 无禁用视觉态。同族先例 `STTClient` / `VertexLiveClient` 的 `waitRpcReady` 已接、`ApprovalCard` 未接 —— 待后续收口。
+- **验证**：`npm run typecheck`（node / web / mobile + 守卫链）通过；`Sheet.keyboard.test.tsx` + `ApprovalCard.test.tsx` 17 例全绿。

@@ -2,7 +2,7 @@
  * Sheet — 底部弹层共享壳（进/离场动画统一出口）。
  *
  * - float（默认）：悬浮卡片式（px-6 pb-10 留边、rounded-2xl）——会话选项/操作菜单等小弹层；
- * - dock：贴底抽屉式（通栏、rounded-t-2xl、max-h-[82vh]）——新建对话/目录浏览器等大弹层。
+ * - dock：贴底抽屉式（通栏、rounded-t-2xl、max-h-[82vh]）——新建对话/目录浏览等大弹层。
  *
  * 进场：遮罩淡入 + 卡片上浮（dock 为整程滑入，house 曲线）；离场反向播放完后才卸载
  * （useEnterLeave，useLayoutEffect 防硬切闪帧）。离场期遮罩 pointer-events-none。
@@ -144,6 +144,7 @@ export function Sheet({
               : undefined,
           transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
           transition: draggingRef.current ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
+          pointerEvents: 'auto',
         }}
         onClick={(e) => e.stopPropagation()}
         onTouchStart={onTouchStart}
