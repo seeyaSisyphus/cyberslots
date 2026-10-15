@@ -15,6 +15,9 @@
  */
 
 import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 
 import {
   cancelQueuedEngineCliUpdate,
@@ -223,6 +226,31 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toBeUndefined();
   });
 
+  it('omp 原生 exe 安装 → unmanaged/native 且文案如实（不误报「经 PATH 解析」）', async () => {
+    // 2026-10-14 事故：omp 官方 Windows 安装器落 %LOCALAPPDATA%\omp\omp.exe（原生分发，
+    // 走自带更新器），旧逻辑锚定失败后落「经 PATH 解析」的误导文案 —— 必须按原生安装如实报。
+    primeLatest('9.9.9');
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      label: 'omp (native)',
+      installType: 'native-exe',
+    };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: '18.2.8',
+      force: true,
+    });
+    expect(info.state).toBe('unmanaged');
+    expect(info.channel).toBe('native');
+    expect(plan).toBeUndefined();
+    // latest 仍照查 registry（同项目的 npm 分发版本）：用户能看到「有新版、需手动升」。
+    expect(info.latest).toBe('9.9.9');
+    expect(info.reason).toContain('原生安装');
+    expect(info.reason).not.toContain('PATH');
+  });
+
   it('dsh 完全不参与本功能（未发稳定版 → 无 spec → 不给计划，也不打 registry）', async () => {
     primeLatest('9.9.9');
     const { info, plan } = await computeEngineCliPlan({
@@ -383,6 +411,41 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 必须是单个 `=` 形式参数：拆成两个会被当成 flag 的值吞掉包名。
     expect(spec.args).toContain('--allow-scripts=@moonshot-ai/kimi-code');
     expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+  });
+
+  it('npm 执行走 `node <npm-cli.js>` 形态（含空格 prefix 不被 shell 拆分）', async () => {
+    // 2026-10-14 事故：`npm.cmd` + `shell:true` 下 cmd.exe 把含空格的 prefix
+    // （`C:/Program Files/nodejs`）拆成多个 argv slot → npm 把多余参数当 GitHub 仓库
+    // → git ls-remote → exit 128。修复：数组参数直传 spawn、以 node 跑 npm 自身 CLI。
+    // 本测试造真实临时布局（findNpmCliJs 走真实 existsSync），钉住执行形态。
+    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-'));
+    try {
+      mkdirSync(join(tmp, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist'), { recursive: true });
+      const npmCliJs = join(tmp, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      mkdirSync(dirname(npmCliJs), { recursive: true });
+      writeFileSync(npmCliJs, '// stub');
+      npmRoots.value = [join(tmp, 'node_modules')];
+      primeNpm(tmp);
+      primeLatest('2.0.0');
+      resolveStub.kimi = {
+        command: join(tmp, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist', 'main.mjs'),
+        args: [],
+      };
+      const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+      await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+      const spec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[]; shell?: boolean };
+      // 不经 shell、不用 npm.cmd：这两个正是 argv 被拆分的入口。
+      expect(spec.shell).not.toBe(true);
+      expect(spec.command).not.toBe('npm.cmd');
+      expect(spec.command).not.toBe('npm');
+      // npm 自身 CLI 以脚本形态直传（第一个参数），安装参数逐元素独立紧随其后。
+      expect(spec.args[0]).toBe(npmCliJs);
+      expect(spec.args[1]).toBe('install');
+      expect(spec.args[spec.args.indexOf('--prefix') + 1]).toBe(tmp);
+      expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('同引擎并发 → 第二次直接 busy（不重复停进程/安装）', async () => {

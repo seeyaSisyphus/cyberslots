@@ -48,17 +48,20 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 
+import { join } from 'node:path';
+
 import type { AppSettings, EngineCliUpdatePlan, EngineCliVersionInfo, EngineId } from '@shared/types';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from './npmGlobal';
-import { spawnProbe } from './spawnProbe';
+import { spawnProbe, type SpawnProbeResult } from './spawnProbe';
+import { resolveSystemNode } from './systemNode';
 import { resolveClaudeCli } from './claude/resolveClaude';
 import { resolveCodexCli } from './codex/resolveCodex';
 import { resolveKimiCli } from './kimi/resolveKimi';
-import { resolveOmpCli } from './omp/resolveOmp';
+import { resolveOmpCli, type OmpInstallType } from './omp/resolveOmp';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
 
 // --------------------------------------------------------------- 引擎声明表
@@ -69,6 +72,8 @@ interface ResolvedSpec {
   args: string[];
   /** codex 直启 vendor exe 时回写：npm 托管包根（…/@openai/codex）。 */
   managedRoot?: string;
+  /** omp 解析产物带的安装形态（native-exe / npm-bun / path-shell）；其它引擎不带。 */
+  installType?: OmpInstallType;
 }
 
 interface EngineCliSpec {
@@ -268,6 +273,25 @@ export function resetNpmGlobalPrefixCache(): void {
   npmGlobalPrefixCache = undefined;
 }
 
+/** 定位 npm 自身的 CLI 脚本（`<npm 包>/bin/npm-cli.js`）：以 `node <cli>` 形态执行
+ *  npm，绕开 Windows shell 的参数拆分 —— `npm.cmd` + `shell:true` 下 cmd.exe 会把含
+ *  空格参数拆成多个 argv slot（`--prefix C:/Program Files/nodejs` →
+ *  `["C:/Program", "Files/nodejs"]`），多出的裸词被 npm 当 GitHub 仓库解析
+ *  （`git ls-remote ssh://…` → exit 128，2026-10-14 实测）。
+ *  候选：prefix 的两种官方布局（Windows node 目录 / POSIX lib）+ 全部已知全局根
+ *  （prefix 可能不指向装 npm 自身的那一份，如自定义 prefix / nvm）。 */
+function findNpmCliJs(prefix: string): string | undefined {
+  const candidates = [
+    join(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    join(prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ...npmNodeModulesRoots().map((root) => join(root, 'npm', 'bin', 'npm-cli.js')),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return undefined;
+}
+
 // --------------------------------------------------------- latest 版本查询
 
 /** npm registry 查询缓存 TTL（10 分钟）：版本检查是低频动作，但用户会反复点开
@@ -424,6 +448,26 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     resolved = spec.resolve(settings);
   } catch {
     return { info: base };
+  }
+
+  // omp 原生分发（%LOCALAPPDATA%\omp\omp.exe 等）：不走 npm，升级通道是 omp 自带的
+  // 更新器 —— 如实判 unmanaged/native，绝不落进「经 PATH 解析」的误导文案。
+  // latest 仍照查 registry（同项目的 npm 分发版本），让用户看到「有新版、需手动升」。
+  if (engine === 'omp' && resolved.installType === 'native-exe') {
+    const latest = spec.npmPackage ? await latestFor(spec.npmPackage, force) : undefined;
+    return {
+      info: {
+        ...base,
+        latest,
+        state: 'unmanaged',
+        channel: 'native',
+        package: spec.npmPackage,
+        reason: L(
+          '原生安装（由 omp 自带更新器升级），本程序不代为升级',
+          "Native install (upgraded by omp's own updater); not upgraded by this app",
+        ),
+      },
+    };
   }
 
   // 锚定顺序：解析产物里的绝对路径 → PATH shim 反查（裸命令名形态，如 kimi/dsh 的
@@ -622,6 +666,54 @@ function tail(text: string, n: number): string {
 }
 
 /**
+ * 以 `node <npm-cli.js> install -g …` 形态执行 npm（**不经 shell**）。
+ *
+ * Windows 上 `npm.cmd` + `shell:true` 会让 cmd.exe 拼接参数：含空格的 prefix
+ * （node 官方安装器的默认布局 `C:/Program Files/nodejs`）被拆成多个 argv slot，
+ * 多出的裸词被 npm 当 GitHub 仓库解析 → `git ls-remote` → exit 128（2026-10-14
+ * 实测）。数组参数直传 spawn 则由 Node 保证一元素一 slot，与路径内容无关。
+ *
+ * node 运行时优先系统 Node（Electron 跑脚本需 ELECTRON_RUN_AS_NODE，且内置
+ * Node 版本可能过老 —— 同 resolveKimi 的 node 策略）；npm 自身 CLI 定位不到
+ * （非常规分发，如 corepack）时退回 shell 形态兜底。
+ */
+function spawnNpmInstall(plan: EngineCliUpdatePlan): Promise<SpawnProbeResult> {
+  // `--allow-scripts=<pkg>` 必须是**单个** `=` 形式参数：写成 `--allow-scripts <pkg>`
+  // 会把包名当成该 flag 的值吞掉，安装目标随之丢失。`--prefix` 锚定到解析出的
+  // 那一份；`--allow-scripts` 兜住 npm 11.19+/12 默认拦截依赖 install 脚本的行为
+  // （实测 claude-code 带 postinstall，被拦会装出一个「在但跑不起来」的壳）。
+  const args = [
+    'install',
+    '-g',
+    '--prefix',
+    plan.prefix,
+    `--allow-scripts=${plan.package}`,
+    `${plan.package}@latest`,
+  ];
+  const npmCliJs = findNpmCliJs(plan.prefix);
+  if (npmCliJs) {
+    const systemNode = resolveSystemNode();
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (systemNode) delete env.ELECTRON_RUN_AS_NODE;
+    else env.ELECTRON_RUN_AS_NODE = '1';
+    return spawnProbe(
+      { command: systemNode ?? process.execPath, args: [npmCliJs, ...args], env },
+      NPM_INSTALL_TIMEOUT_MS,
+    );
+  }
+  // 兜底：找不到 npm 自身的 CLI（非常规分发）→ 退回 shell 形态。
+  // 注意：Windows 上含空格的 prefix 在此路径仍会被 cmd.exe 拆分（仅兜底）。
+  return spawnProbe(
+    {
+      command: process.platform === 'win32' ? 'npm.cmd' : 'npm',
+      args,
+      shell: process.platform === 'win32',
+    },
+    NPM_INSTALL_TIMEOUT_MS,
+  );
+}
+
+/**
  * 执行一次引擎 CLI 升级。
  *
  * 顺序是契约（Windows 上引擎持有 exe 句柄时 npm 写不进去）：
@@ -677,21 +769,9 @@ export async function runEngineCliUpdate(
     // ③ 停引擎并等死透。
     await deps.gate.stopEngine(engine);
 
-    // ④ npm。`--prefix` 锚定到解析出的那一份；`--allow-scripts` 兜住 npm 11.19+/12
-    // 默认拦截依赖 install 脚本的行为（实测 claude-code 带 postinstall，被拦会
-    // 装出一个「在但跑不起来」的壳）。显式传参而不改用户 npmrc。
-    const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    // `--allow-scripts=<pkg>` 必须是**单个** `=` 形式参数：写成 `--allow-scripts <pkg>`
-    // 会把包名当成该 flag 的值吞掉，安装目标随之丢失。
-    const args = [
-      'install',
-      '-g',
-      '--prefix',
-      plan.prefix,
-      `--allow-scripts=${plan.package}`,
-      `${plan.package}@latest`,
-    ];
-    const res = await spawnProbe({ command: npm, args, shell: process.platform === 'win32' }, NPM_INSTALL_TIMEOUT_MS);
+    // ④ npm 安装（`node <npm-cli.js>` 形态，避开 Windows shell 参数拆分 —— 见
+    // spawnNpmInstall 的注释）。
+    const res = await spawnNpmInstall(plan);
     if (res.timedOut) {
       log.warn('engine.update', 'engine CLI upgrade timed out', { engine, package: plan.package });
       return {

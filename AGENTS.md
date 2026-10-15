@@ -178,6 +178,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 383. 动态工作流（workflow）成员用量必须入账且防双计契约
 386. 引擎下发的权威展示名必须能覆盖本地占位名契约
 388. 会话复位与在途 spawn 自毁契约
+408. 跨平台 spawn 外部 CLI 不得依赖 shell 拼接参数契约
 
 ### 会话 / 消息库 / 用量与费用 → [`docs/agents/session.md`](docs/agents/session.md)
 16. 微型辅助状态指示与垂直留白压缩

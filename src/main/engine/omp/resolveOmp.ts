@@ -21,14 +21,22 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { SpawnSpec } from '../kimi/resolveKimi';
 
-export function resolveOmpCli(extraArgs: string[], explicitPath?: string): SpawnSpec {
+/** omp 安装形态：原生 exe（走自带更新器）/ npm+bun shim / PATH shell —— 升级目标定位用。 */
+export type OmpInstallType = 'native-exe' | 'npm-bun' | 'path-shell';
+
+/** resolveOmpCli 产物：SpawnSpec + 安装形态。 */
+export interface OmpSpawnSpec extends SpawnSpec {
+  installType: OmpInstallType;
+}
+
+export function resolveOmpCli(extraArgs: string[], explicitPath?: string): OmpSpawnSpec {
   const candidates = [
     explicitPath,
     process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'omp', 'omp.exe') : undefined,
     process.env.HOME ? join(process.env.HOME, '.local', 'bin', 'omp') : undefined,
   ].filter((p): p is string => !!p);
   for (const bin of candidates) {
-    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin };
+    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native-exe' };
   }
   // npm 安装形态（本机实测）：omp.cmd 依赖 bun.exe，Electron 环境只解析到
   // bun.cmd/bun.ps1；直接用 npm bun.cmd 启动 package 的 cli.js。
@@ -37,10 +45,10 @@ export function resolveOmpCli(extraArgs: string[], explicitPath?: string): Spawn
     const bunCmd = join(npmDir, 'bun.cmd');
     const cliJs = join(npmDir, 'node_modules', '@oh-my-pi', 'pi-coding-agent', 'dist', 'cli.js');
     if (existsSync(bunCmd) && existsSync(cliJs)) {
-      return { command: bunCmd, args: [cliJs, ...extraArgs], label: 'bun pi-coding-agent (npm)', shell: true };
+      return { command: bunCmd, args: [cliJs, ...extraArgs], label: 'bun pi-coding-agent (npm)', shell: true, installType: 'npm-bun' };
     }
   }
-  return { command: 'omp', args: extraArgs, label: 'omp (PATH)', shell: true };
+  return { command: 'omp', args: extraArgs, label: 'omp (PATH)', shell: true, installType: 'path-shell' };
 }
 
 
