@@ -29,6 +29,7 @@ import type { NotificationCenterItem } from '@shared/types';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import { getDeviceMonitor } from '../system/deviceMonitor';
 import { log } from '../log/logger';
+import { nonTaskbarWindowOptions, applyFloatingWindowTitle } from '../windowHints';
 import { PetBubbleWindow } from './PetBubbleWindow';
 
 // 帧画布 924:889 等比缩到桌面尺寸（200x192 → 100x96，按需求减半）
@@ -542,7 +543,8 @@ export class PetWindow {
       minimizable: false,
       maximizable: false,
       alwaysOnTop,
-      skipTaskbar: true,
+      // 不占任务栏/Dock：Linux 下 skipTaskbar 是 no-op，靠 toolbar 类型（见 windowHints）。
+      ...nonTaskbarWindowOptions(),
       hasShadow: false,
       show: false,
       webPreferences: {
@@ -555,6 +557,9 @@ export class PetWindow {
     this.win.on('closed', () => {
       this.win = undefined;
     });
+    // 专属窗口名：合成器（如 picom 的圆角/阴影/背景模糊）按名精确排除本浮窗，
+    // 不必连带排除 class 同为 cyberslots 的主窗（见 windowHints 的 2026-10-11 追加）。
+    applyFloatingWindowTitle(this.win, 'pet');
     this.win.webContents.on('did-finish-load', () => {
       this.pushMood(this.lastMood);
     });

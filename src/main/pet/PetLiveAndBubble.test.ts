@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
-import { screen } from 'electron';
+import { BrowserWindow, screen } from 'electron';
 import { PetBubbleWindow, BUBBLE_W, BUBBLE_H } from './PetBubbleWindow';
+import { nonTaskbarWindowOptions, FLOATING_WINDOW_TITLES } from '../windowHints';
 import type { SettingsStore } from '../config/settings';
 
 // Mock electron screen
@@ -35,6 +36,7 @@ vi.mock('electron', () => {
         }),
         destroy: vi.fn(),
         on: vi.fn(),
+        setTitle: vi.fn(),
         loadFile: vi.fn().mockResolvedValue(undefined),
         webContents: {
           send: vi.fn(),
@@ -224,5 +226,28 @@ describe('PetBubbleWindow lifecycle and showInactive', () => {
     expect(win).toBeDefined();
     expect(win?.isVisible()).toBe(false);
     expect(win?.loadFile).toHaveBeenCalled();
+  });
+
+  it('气泡窗构造必须携带「不占任务栏」选项（Linux 走 toolbar 类型，见 windowHints）', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    bubble.warmup();
+    const calls = (BrowserWindow as unknown as { mock: { calls: Array<[Record<string, unknown>]> } }).mock.calls;
+    const opts = calls[calls.length - 1]?.[0];
+    // 期望值现算自同一 helper：本用例守「接线」（删 spread 即红），helper 自身的
+    // 平台口径由 windowHints.test.ts 的 toEqual 严格钉住。win32/darwin 机器上
+    // 期望退化为 { skipTaskbar: true }（不覆盖 type），属预期。
+    expect(opts).toMatchObject(nonTaskbarWindowOptions());
+  });
+
+  it('气泡窗必须带上专属窗口名（合成器按名排除圆角/阴影/背景模糊，Linux 生效）', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    bubble.warmup();
+    const win = bubble.getWindow() as unknown as { setTitle: ReturnType<typeof vi.fn> };
+    if (process.platform === 'linux') {
+      expect(win.setTitle).toHaveBeenCalledWith(FLOATING_WINDOW_TITLES.bubble);
+    } else {
+      // 非 Linux 不设标题（既有行为零变化）：本用例守的是「Linux 分支真的接线」。
+      expect(win.setTitle).not.toHaveBeenCalled();
+    }
   });
 });

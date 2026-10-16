@@ -16,6 +16,7 @@ import type { NotificationCenterItem, ResolvedMode } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import { resolveMode } from '../windowTheme';
 import { log } from '../log/logger';
+import { nonTaskbarWindowOptions } from '../windowHints';
 
 const SCOPE = 'notification';
 /** 卡片铺满整窗，不再为阴影溢出预留透明边（透明窗口会禁用 ClearType）。 */
@@ -92,7 +93,8 @@ export class NotifyPopupWindow {
       minimizable: false,
       maximizable: false,
       alwaysOnTop: true,
-      skipTaskbar: true,
+      // 不占任务栏/Dock：Linux 下 skipTaskbar 是 no-op，靠 toolbar 类型（见 windowHints）。
+      ...nonTaskbarWindowOptions(),
       // 不设 focusable:false — Windows 上会导致窗口无法接收鼠标事件。
       // 改用 showInactive() 无焦显示，用户主动点击时才自然获焦。
       hasShadow: false,

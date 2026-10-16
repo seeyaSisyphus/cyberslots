@@ -95,4 +95,18 @@
   - **动效通道解耦**：将持续态与即时报警分流，持续态改为 `pet-error-sway 2.4s ease-in-out infinite`（$\pm 1.3\text{px} / \pm 1.3^\circ$ 慢速不安摇摆，达到 $\ge 0.8\text{s}$ 持续动效地板）；进入报错瞬态由 `.error-alarm` 触发 `pet-error-alarm 0.9s 1` 有界报警震颤，阻尼衰减播完即停；
   - **JS 状态机守卫**：`setMood()` 在进入 error 时通过 `void stage.offsetWidth` 强制重排起播并在 900ms 后精准摘除；同值短路拦截防止持续信号反复重播；
   - **真机探针与静态守卫**：`scripts/pet-error-anim-probe.cjs` 实测 2.4s 窗内横向穿越从修复前的 27 次骤降至 1 次，`src/main/pet/petPageAnimation.test.ts` 7 项断言与 6 条反例自检全绿。详见 [04-279-desktop-pet-error-shake-bounded-and-sustained-sway.md](04-279-desktop-pet-error-shake-bounded-and-sustained-sway.md)。
+### 4.28.6 桌面萌宠/伴随气泡「不占任务栏/Dock」三平台补齐与失焦通知浮窗同源（2026-10-16 追加）
+- **问题现象**：用户报「程序的弹出机器人可以不占用系统的一个状态栏 tab 或者 docker 里的一项吗，就主程序一个就好了」（Linux/XFCE 下萌宠窗与主窗在任务栏/Dock 并列各占一项）；随后追加「windows/mac 里机器人也不要占用状态栏」。
+- **根因（功能设计遗漏：浮窗「不占任务栏」只按「一个 `skipTaskbar` 开关通吃三平台」规划，未按各平台真实机制分档）**：三处浮窗（萌宠 / 伴随气泡 / 失焦通知浮窗）此前只写 `skipTaskbar: true` 一个开关，而它在三平台都不成立 ——
+  - **Linux 是 no-op**（官方标注 `@platform darwin,win32`）：真机实测萌宠窗 `_NET_WM_STATE` 既无 `SKIP_TASKBAR` 也无 `SKIP_PAGER`、libwnck `is_skip_tasklist()=False`；
+  - **Windows 走 `ITaskbarList::DeleteTab`**（Electron 44.5.1 `native_window_views.cc` 源码核实）：对「创建即隐藏、之后反复 `showInactive()`/`hide()`」的浮窗不持久 —— 任务栏按钮会随窗口再次显示回来（萌宠正是该模式）；
+  - **macOS 是空实现**（`native_window_mac.mm` 的 `SetSkipTaskbar` 无实现体），`type` 也只认 desktop/textured/panel。
+- **改法（`src/main/windowHints.ts` 单一真源 + 三处创建点接线）**：
+  - 新增 `nonTaskbarWindowOptions(platform?)`：**Linux/Windows** 返回 `{ skipTaskbar: true, type: 'toolbar' }`（Linux：GTK 下发 `_NET_WM_WINDOW_TYPE_TOOLBAR`，WM 据此补 `SKIP_TASKBAR + SKIP_PAGER`；Windows：置 `WS_EX_TOOLWINDOW` 窗口样式，壳层每次显示重新判定，任务栏与 Alt+Tab 均不再出现）；**macOS** 返回 `{ skipTaskbar: true, hiddenInMissionControl: true }`（`NSWindowCollectionBehaviorTransient`；Dock 本就按 App 单图标、逐窗不产生 Dock 项，逐窗可排除的只剩 Mission Control）；
+  - `PetWindow.create()`、`PetBubbleWindow.create()`、`NotifyPopupWindow.create()` 三处 `skipTaskbar: true` 全部改走 `...nonTaskbarWindowOptions()`；内置浏览器「弹出到独立窗口」是用户显式弹出的正式窗口，任务栏条目属其应有行为，未动。
+- **验证与待实测**：
+  - **Linux 真机 A/B（同机同会话）**：改前萌宠窗 `skip_tasklist=False`（复现问题）→ 改后 `type=TOOLBAR`、`state=SKIP_PAGER,SKIP_TASKBAR,ABOVE`、libwnck `skip_tasklist=True`，两个主窗仍 `False`；点击唤回主窗 / 悬停出气泡 / 点击气泡唤回 / 点击通知浮窗关闭并聚焦 / 透明渲染 / `setPosition` 拖动 / `showInactive()` 无焦展现全链路实测正常；气泡与通知浮窗同判据通过（通知浮窗以损坏 `settings.json` 触发启动期 error 通知实测）；
+  - **单测与守卫**：`src/main/windowHints.test.ts` 覆盖三平台口径 + 三处创建点静态接线守卫（必须出现 `...nonTaskbarWindowOptions()` 且不得残留裸 `skipTaskbar:`），**契约 203 能红自检**（win32 去 `type` / darwin 去 `hiddenInMissionControl` / 任一处删 spread ⇒ 对应用例精准转红，恢复转绿）；`npm run typecheck` 与 `npm run build` 通过；
+  - **待用户实测（Windows/macOS 本机跑不了，不谎报）**：Windows 重打包 → 最小化主窗弹出萌宠 → 任务栏只剩「赛博老虎机」，且**反复最小化/恢复 3~5 次**（旧 `DeleteTab` 失效路径）按钮不回来；macOS → Dock 仍只一个 App 图标、Mission Control 中不再出现萌宠/气泡/通知卡片。口径沉淀为契约 414。
+
 > [← 返回总览](../index.md)

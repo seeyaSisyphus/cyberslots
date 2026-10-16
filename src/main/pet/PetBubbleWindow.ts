@@ -16,6 +16,7 @@ import { IPC } from '@shared/ipc';
 import type { PetBubblePayload, PetMode } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
+import { nonTaskbarWindowOptions, applyFloatingWindowTitle } from '../windowHints';
 
 const SCOPE = 'pet.bubble';
 
@@ -312,7 +313,8 @@ export class PetBubbleWindow {
       minimizable: false,
       maximizable: false,
       alwaysOnTop,
-      skipTaskbar: true,
+      // 不占任务栏/Dock：Linux 下 skipTaskbar 是 no-op，靠 toolbar 类型（见 windowHints）。
+      ...nonTaskbarWindowOptions(),
       hasShadow: false,
       show: false,
       webPreferences: {
@@ -326,6 +328,8 @@ export class PetBubbleWindow {
     this.win.on('closed', () => {
       this.win = undefined;
     });
+    // 专属窗口名：合成器（如 picom 的圆角/阴影/背景模糊）按名精确排除本浮窗（见 windowHints）。
+    applyFloatingWindowTitle(this.win, 'bubble');
     this.win.webContents.on('did-finish-load', () => {
       if (this.currentPayload && this.win && !this.win.isDestroyed() && this.win.isVisible()) {
         const petBounds = this.lastPetBounds;
