@@ -83,6 +83,7 @@
   - **槽位恒定（`scrollbar-gutter: stable`）**：在 `mobile/src/styles/index.css` 中定义 `.scrollbar-stable` 实用类（`scrollbar-gutter: stable`），并在 `HomePage.tsx` 与 `ArchivePage.tsx` 滚动容器上统一挂载（配合 `style={{ scrollbarGutter: 'stable' }}` 双重守卫）；无论内容是否溢出，浏览器均常驻预留 4px 滚动条槽位，彻底消除无/有滚动条切换时的 `clientWidth` 跳变；
   - **左右对称呼吸留白补偿（`pl-4 pr-3`）**：左内边距保持 `pl-4`（16px）；右内边距从原本的 `px-4`（16px）调整为 `pr-3`（12px），加上常驻预留的 4px gutter 槽位，右边缘总留白恒定为 $12\text{px} + 4\text{px} = 16\text{px}$；
   - **贯通对齐与零抖动契约**：卡片左右两侧到屏幕视口边缘的距离无论有无滚动条均恒定为 16px，与顶部 Header 栏（`px-4`）绝对垂直贯通，卡片宽度恒定（`widthDiff = 0`），展开折叠零抽搐。
+  - **演进（2026-10-17，契约 96 修订）**：首页 `HomePage` 主列表容器不再走「预留槽位」档，改为 **`.no-scrollbar` + `pl-4 pr-4`** —— 触屏没有 hover，全局桌面口径的 4px 滑块在该容器上常驻显形，用户裁决「能滚动但不要滚动条」；隐藏后 `scrollbar-gutter` 槽位归零（实测占位 0px），右侧 16px 呼吸改由 `pr-4` 独立承担，卡片宽度与改前逐像素一致（358px，零内容位移）。**本节所述 `.scrollbar-stable` 槽位机制仍在 `ArchivePage` 归档列表与 Workflow 卡内滚动区沿用**；`HomePage.tab.test.tsx` 守卫同步改判据（`no-scrollbar` + `pl-4/pr-4` 在场、`scrollbar-stable` 缺席）。详见 [04-98-subtle-scrollbars-parity.md](04-98-subtle-scrollbars-parity.md)。
 ---
 
 ## 3. 关键改动文件清单

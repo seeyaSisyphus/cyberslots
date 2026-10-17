@@ -1670,13 +1670,16 @@ export default function HomePage(): JSX.Element {
         </div>
       </div>
 {/* 内容区：key=tab 重挂播 view-enter（轻微上浮淡入）；手动切 tab 滚动位置
-    随分区重置，但离开首页再回来会恢复离开前的 tab 与滚动位置 */}
+    随分区重置，但离开首页再回来会恢复离开前的 tab 与滚动位置。
+    滚动条：触屏无 hover，全局桌面口径的 4px 滑块会**常驻显形**（契约 357），故显式挂
+    `no-scrollbar` 彻底隐藏（手势/惯性滚动完整保留）；滚动条不再占位后原 `pr-3` + 4px
+    槽位的对称补偿改由 `pr-4` 承担（左右各 16px，卡片宽度与旧版逐像素一致，且宽度恒定
+    无抖动 —— 契约 96 的防抖目标由「没有滚动条」本身兑现，无需再预留槽位）。 */}
       <div
         ref={listRef}
         onScroll={handleHomeScroll}
-        className={`view-enter scrollbar-stable min-h-0 flex-1 space-y-2.5 overflow-y-auto pl-4 pr-3 py-2.5 pb-32 [scrollbar-gutter:stable] ${!sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
+        className={`view-enter no-scrollbar min-h-0 flex-1 space-y-2.5 overflow-y-auto pl-4 pr-4 py-2.5 pb-32 ${!sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
         style={{
-          scrollbarGutter: 'stable',
           WebkitMaskImage: hasScrolledTop
             ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 calc(100% - 36px), transparent 100%)'
             : 'linear-gradient(to bottom, #000 calc(100% - 36px), transparent 100%)',

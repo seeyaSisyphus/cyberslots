@@ -123,7 +123,7 @@ describe('HomePage 顶部 Tab 切换测试', () => {
     });
   });
 
-  it('首页内容列表容器挂载 scrollbar-stable 与对称补偿 padding 防展开折叠时宽度跳变', async () => {
+  it('首页内容列表容器隐藏滚动条（no-scrollbar）且保持左右对称呼吸留白防宽度跳变', async () => {
     const root = createRoot(container);
     await act(async () => {
       root.render(<HomePage />);
@@ -131,14 +131,13 @@ describe('HomePage 顶部 Tab 切换测试', () => {
 
     const scrollEl = container.querySelector('.overflow-y-auto') as HTMLDivElement | null;
     expect(scrollEl).toBeTruthy();
-    expect(scrollEl?.classList.contains('scrollbar-stable')).toBe(true);
+    // 滚动能力保留（手势/惯性滚动完整），仅视觉上隐藏滚动条 —— 契约 357 的显式选边。
+    expect(scrollEl?.classList.contains('no-scrollbar')).toBe(true);
+    // 滚动条不再占位，对称呼吸留白由 pl-4/pr-4 各 16px 承担（旧版 pr-3 + 4px 槽位同宽）。
     expect(scrollEl?.classList.contains('pl-4')).toBe(true);
-    expect(scrollEl?.classList.contains('pr-3')).toBe(true);
-
-    // 验证 style 声明了 scrollbarGutter: 'stable'
-    const key = Object.keys(scrollEl!).find((k) => k.startsWith('__reactProps'));
-    const style = (key ? (scrollEl as unknown as Record<string, { style?: Record<string, string> }>)[key]?.style : {}) ?? {};
-    expect(style.scrollbarGutter || scrollEl?.style.scrollbarGutter).toBe('stable');
+    expect(scrollEl?.classList.contains('pr-4')).toBe(true);
+    // 槽位预留类必须缺席：scrollbar-width:none 下它不再生效（实测占位 0px），留着只会谎报防抖机制。
+    expect(scrollEl?.classList.contains('scrollbar-stable')).toBe(false);
 
     await act(async () => {
       root.unmount();

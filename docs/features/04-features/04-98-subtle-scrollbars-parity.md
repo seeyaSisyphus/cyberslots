@@ -27,4 +27,12 @@
   - **唯一真源 `src/shared/appScrollbar.ts`**：输出与主程序同形的规则（`width/height: 4px`、track / track-piece / corner 走 `var(--cs-scrollbar-track, transparent)`（缺省透明）、button `display:none`、thumb `color-mix(in srgb, ink 14%|28%|42%, transparent)` + `border-radius: 9999px`），**红线：严禁输出 `scrollbar-width` / `scrollbar-color`**（Windows 上会让 Chromium 退回系统原生粗边滚动条）；滑块墨色由 `SCROLLBAR_INK_PROBE` 按页面画布明度自适应（html 背景 → body 背景 → `color-scheme` 推定三级判定，暗底亮墨 `#cecdc3` / 亮底暗墨 `#37352f`，探不到回落 `currentColor`），避免深色主题里打开白底页面滑块整条隐形。**轨道（2026-09-20 演进）**：新增 `SCROLLBAR_TRACK_PROBE` 实测页面画布色（html 背景 → body 背景，透明 / 解析不了按「没有」算），预览侧 runtime 把颜色写进 `--cs-scrollbar-track` 让轨道铺满滚动条槽区 —— 槽区是宿主底色（预览 iframe 白底）唯一露出来的地方，深色文档右侧不再挂一条 4px 白竖条；探不到画布色时保持透明（此时页面观感本就等于宿主底色）。
   - **预览侧注入（`src/shared/htmlPreview.ts`）**：预览文档注入真源 `<style>`，并由 runtime 探针把墨色与画布色分别写进 `--cs-scrollbar-ink` / `--cs-scrollbar-track`；注入点位于**作者样式之前**，作者自写的滚动条规则仍然优先（保真预览不被覆盖）；fragment 脚手架与 document 注入共用同一份。
   - **内置浏览器侧注入（`WebBrowserService.applyLocalFileScrollbar`）**：仅对 `file:` 文档在 `dom-ready` 逐文档 `insertCSS(appScrollbarCss(ink), { cssOrigin: 'user' })`（user normal 级低于 author → 作者样式优先），http(s) 站点一律不注入；注入失败只记 `web.scrollbar` warn，不阻断导航。
-  - **测试**：`src/shared/appScrollbar.test.ts` 17 例（形状 / 三态透明度阶梯 / 禁用标准属性 / 墨色白名单防注入 / 明度探测判定顺序 / 画布色轨道探针 / file: 闸门），`src/shared/htmlPreview.test.ts` 增加 3 例断言注入存在（含画布色轨道探针）且作者样式在后。> [← 返回总览](../index.md)
+  - **测试**：`src/shared/appScrollbar.test.ts` 17 例（形状 / 三态透明度阶梯 / 禁用标准属性 / 墨色白名单防注入 / 明度探测判定顺序 / 画布色轨道探针 / file: 闸门），`src/shared/htmlPreview.test.ts` 增加 3 例断言注入存在（含画布色轨道探针）且作者样式在后。
+
+- **移动端首页主列表容器隐藏滚动条与对称留白补偿（2026-10-17，功能设计遗漏补齐 · 契约 96 修订）**：
+  - **用户诉求**：「移动端首页就能滚动，但隐藏滚动条」。
+  - **根因**：首页内容列表容器（`mobile/src/pages/HomePage.tsx`）此前只按契约 96 挂 `.scrollbar-stable` + `[scrollbar-gutter:stable]`，未按契约 357 为触屏口径显式选边 —— 触屏无 hover，全局桌面口径的 4px 滑块在该容器上**常驻显形**（离屏 Chromium 实测：右边缘 4px 列 732 个非白像素、滑块色 `rgb(226,227,229)`、滚动条占位 4px）。
+  - **改法**：容器 class 改为 `.no-scrollbar` + `pl-4 pr-4`（手势与惯性滚动完整保留）。关键点：`scrollbar-width: none` 会让 `scrollbar-gutter: stable` 槽位**归零**（实测占位 0px），因此原先由「`pr-3` 12px + 4px 槽位」凑出的右侧 16px 呼吸必须改由 `pr-4` 独立承担 —— 左右各 16px、卡片内容盒 358px 与改前逐像素一致，且宽度恒定无抖动（契约 96 的防抖目标由「没有滚动条」本身兑现）。
+  - **验证**：Electron 离屏探针四栏 A/B/C/D 对照（改前 732 滑块像素 → 改后 0；占位 4px → 0；卡片宽 358.0px 不变；`scrollTop` 可写、`scrollHeight > clientHeight` 保留滚动能力）；`mobile/src/pages/HomePage.tab.test.tsx` 锚点用例改判据（`no-scrollbar` + `pl-4/pr-4` 在场、`scrollbar-stable` 缺席），契约 203 能红自检通过；`npx vitest run mobile/src/pages/HomePage` 14 套件 88 例全绿，`npm run typecheck` 三配置 + 全部静态守卫通过。**待用户实测**：手机端首页滚动正常且右侧无 4px 灰条。
+
+> [← 返回总览](../index.md)
