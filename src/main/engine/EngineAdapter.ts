@@ -18,6 +18,9 @@ export interface InFlightUsageSnapshot {
   /** 按模型分账（多模型回合才有；各段之和 ≡ 上面三个总量字段）——检查点台账
    *  也按真模型计费，否则中断回合的子代理 token 会按主模型费率计价。 */
   byModel?: UsageModelSegment[];
+  /** 本回合派生模型流（异步子代理等）的实测生成时长累计（ms）：随快照落台账行
+   *  `genMs`（omp 异步子代理在 lossy/中断回合的唯一时长通道）；缺省 = 无派生流。 */
+  durationMs?: number;
 }
 
 export interface EngineAdapter {

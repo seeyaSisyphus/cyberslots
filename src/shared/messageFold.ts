@@ -649,6 +649,9 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           durationMs: event.durationMs,
           apiDurationMs: event.apiDurationMs,
           outputDurationMs: event.outputDurationMs,
+          // 派生流生成时长（主进程 outputDuration tracker 透出；面板 genMs 口径用，
+          // 缺省 = 无派生流）。lossy 回合不到这里（上方已早退），其时长走台账 genMs。
+          subagentDurationMs: event.subagentDurationMs,
           engine: ctx?.engine,
           modelId: ctx?.modelId,
           resolvedModel: event.resolvedModel,

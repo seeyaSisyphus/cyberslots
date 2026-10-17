@@ -29,8 +29,8 @@ const COST: SessionUsageCost = {
   costUsd: 1.5,
   costPartial: false,
   byModel: [],
-  ledger: { calls: 3, input: 900_000, output: 500, cached: 0 },
-  race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+  ledger: { calls: 3, input: 900_000, output: 500, cached: 0, genMs: 0 },
+  race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
 };
 
 let host: HTMLDivElement;
@@ -155,5 +155,35 @@ describe('SessionUsageChip 行集合（2026-10-11 用户裁决：披露面移除
     // 面板 ↓ 行含台账补账的 500（自有 1000 + 台账 500 = 1.5k）
     expect(text).toContain('↓ 下行');
     expect(text).toContain('1.5k');
+  });
+
+  it('LLM 行与速率分母读 genMs（父级 llmMs + 派生流 + 台账 + 存量回算）：退回 llmMs 即红', async () => {
+    // genMs = 本会话 10s（apiDuration）+ 派生流 30s（turn_end.subagentDurationMs）
+    //       + 台账 5s + 存量回算 5s = 50s；↓ = 1000 + 500 = 1.5k ⇒ 30 tok/s。
+    // 面板恒等式逐位成立：30 tok/s × 50s = 1500 = ↓ 1.5k。
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionUsageCost: vi.fn(async () => ({
+        ...COST,
+        ledger: { ...COST.ledger, genMs: 5_000 },
+        backfillGenMs: 5_000,
+      })),
+      turnUsageCosts,
+    };
+    const msgs = messages();
+    const today = msgs[1]!;
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          messages: [msgs[0]!, { ...today, subagentDurationMs: 30_000 }],
+          hydrated: true,
+        },
+      },
+    } as never);
+    await openPanel();
+    const text = panelText();
+    expect(text).toContain('50s'); // LLM 行 = genMs（退回 llmMs 的 10s 即红）
+    expect(text).toContain('30 tok/s'); // 1500 / 50s（退回 llmMs 得 150 tok/s 即红）
+    expect(text).not.toContain('150 tok/s');
+    expect(text).toContain('1.5k'); // ↓ 行分子一个 token 不动
   });
 });

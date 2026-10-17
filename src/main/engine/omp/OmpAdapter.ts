@@ -387,6 +387,10 @@ export class OmpAdapter implements EngineAdapter {
    *  并入出账回合的分账槽（`turnUsage.add(..., { model })`）——于是「对话累计」与
    *  「按模型表」同时补上这块，且 Σ段 ≡ 总量仍由累积器结构性保证。 */
   private readonly subagentUsage = new SubagentUsageTracker(() => ompSubagentRoot(this.opts.cwd, this.sessionId));
+  /** 本回合已采到的子代理生成活跃时长累计（ms）：随 `turnUsage.reset()` 同点清零；
+   *  正常回合经 `usage.subagent-duration` 事件进消息（turn_end.subagentDurationMs），
+   *  lossy/后台批次经 `usage.durationMs` 进台账（genMs）—— 双通道按收尾形态互斥。 */
+  private turnSubagentDurationMs = 0;
   private lastUsage: { used: number; size: number } | undefined;
   private turnOutputChars = 0;
   /** 回合内主文本流缓冲（== text.delta 原文拼接，截顶防超大回复占内存）——
@@ -796,7 +800,10 @@ export class OmpAdapter implements EngineAdapter {
    *  offset，多取不重复计。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
     this.absorbSubagentUsage();
-    return this.turnUsage.snapshot();
+    const snap = this.turnUsage.snapshot();
+    // 本回合已采到的子代理生成时长随快照带出（在途检查点 / lossy 终账的 genMs 来源）。
+    if (snap && this.turnSubagentDurationMs > 0) return { ...snap, durationMs: this.turnSubagentDurationMs };
+    return snap;
   }
 
   async dispose(): Promise<void> {
@@ -843,6 +850,7 @@ export class OmpAdapter implements EngineAdapter {
     // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor），此处不预取。
     const turnId = ++this.turnId;
     this.turnUsage.reset();
+    this.turnSubagentDurationMs = 0;
     this.turnToolCallIds.clear();
     this.echoCommands.clear(); // 回显台账逐回合清（命令原文只在当回合的末帧复用）
     this.splitter.reset();
@@ -1025,13 +1033,13 @@ export class OmpAdapter implements EngineAdapter {
           },
           { calls: turnApiCalls, callsEstimated: true },
         );
-        usage = this.turnUsage.finish();
+        usage = this.withTurnSubagentDuration(this.turnUsage.finish());
       } else if (this.lastUsage) {
         // 无真实 token：带上下文水位与调用次数的兜底行 —— **刻意不标 approx**
         //（它不是纯估算行；越标的估算值越多，统计侧就会把真实水位当估算丢弃）。
         this.turnUsage.bumpCalls(turnApiCalls, { estimated: true });
         this.turnUsage.addRaw({ output: estimateTokens(this.turnOutputChars) });
-        usage = this.turnUsage.finish();
+        usage = this.withTurnSubagentDuration(this.turnUsage.finish());
       } else {
         // 三者皆无：纯估算行，**必须带 approx**（估算绝不当真实数据入账）。
         usage = approxUsage(this.turnOutputChars);
@@ -1822,6 +1830,7 @@ export class OmpAdapter implements EngineAdapter {
       // 触发它的那个真实回合行里），此前记的是别人账。与契约 213「只向少计方向
       // 容错」同向：本修复消除的是**多计**源。
       this.turnUsage.reset();
+      this.turnSubagentDurationMs = 0;
       this.emit({ type: 'turn.started', turnId: this.backgroundTurnId });
       // 接续到达收账：结果注入的自发回合是 omp 侧主要的后台完成信号，开新
       // 回合即清零 bgAlive。刻意排在 turn.started 之后：drain「无活跃回合」
@@ -2411,12 +2420,33 @@ export class OmpAdapter implements EngineAdapter {
    *   · 有模型名 → 该模型独占一段（「按模型表」因此出现 `deepseek-v4.1-flash` 这类行）；
    *   · 无模型名（文件未自报）→ 只计总量、不建段，由统计侧的「残差归行模型」兜住，
    *     Σ段 ≡ 总量 不破。
+   *  时长同批入账（契约 412）：harvest 返回的生成活跃时长增量与本批 token 同集合 ——
+   *   · 进 `turnSubagentDurationMs`（本回合累计）：正常回合随 `usage.durationMs`
+   *     带出（lossy 收尾时由台账行 `genMs` 承载），在途快照同理；
+   *   · 主回合在途时另发 `usage.subagent-duration`：主进程 outputDuration tracker
+   *     据以在 turn.ended 上透出 `subagentDurationMs`（正常回合的消息通道）。
    *  调用点只有出账前与在途快照两处 —— 增量语义（采集器按字节 offset 推进），
    *  多调不会重复计。 */
   private absorbSubagentUsage(): void {
-    for (const s of this.subagentUsage.harvest()) {
+    const { samples, durationMs } = this.subagentUsage.harvest();
+    for (const s of samples) {
       this.turnUsage.add(s.breakdown, { calls: s.calls, model: s.model || undefined });
     }
+    if (durationMs <= 0) return;
+    this.turnSubagentDurationMs += durationMs;
+    // 事件通道只对**主回合在途**有意义：tracker 的钟只活在回合窗口内，此外发射
+    // 必被丢弃（后台/已收尾批次的时长由 `usage.durationMs` → 台账 `genMs` 承载）。
+    if (this.promptActive && this.turnId > 0) {
+      this.emit({ type: 'usage.subagent-duration', turnId: this.turnId, durationMs });
+    }
+  }
+
+  /** 回合出账行附上本回合已采到的子代理生成时长（`UsageInfo.durationMs`）：
+   *  正常回合它被消息通道忽略（时长走 turn_end.subagentDurationMs），error/background
+   *  等 lossy 收尾由 SessionManager 台账路径落 `genMs` —— 时长与 token 同批同入口。 */
+  private withTurnSubagentDuration(usage: UsageInfo | undefined): UsageInfo | undefined {
+    if (!usage || this.turnSubagentDurationMs <= 0) return usage;
+    return { ...usage, durationMs: this.turnSubagentDurationMs };
   }
 
   /** 把一帧 tool_call/update 交给子代理用量台账（task 帧才有 progress/results）。

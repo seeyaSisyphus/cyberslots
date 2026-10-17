@@ -264,13 +264,17 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
 
   // 面板合计的唯一算术在 @shared/usageSummary（mergeSessionUsageTotals）：本会话
   // 自有回合 + 台账兜底（中断/已回退，无 turn_end 行）+ 赛马归并（本对话作为宿主的
-  // 全部角色会话消耗）三源合并，双端同源。台账/赛马只贡献计数与 token（无耗时
-  // 数据），故墙钟 / LLM / 工具三栏恒等于本会话口径；生成速率在**合并集**上重算 ——
-  // 分子与面板「↓ 下行」同一集合、分母与「LLM」栏同一只钟，用户可用
+  // 全部角色会话消耗）三源合并，双端同源。生成速率在**合并集**上重算 ——
+  // 分子与面板「↓ 下行」同一集合、分母与「LLM」栏同一只钟（genMs = 父级 llmMs
+  // + 派生流实测时长 + 台账/赛马 genMs + 存量回算），用户可用
   // 「速率 × LLM 耗时 = ↓」逐位验算。
   const ledgerAgg = cost?.ledger;
   const raceAgg = cost?.race;
-  const totals = mergeSessionUsageTotals(summary, { ledger: ledgerAgg, race: raceAgg });
+  const totals = mergeSessionUsageTotals(summary, {
+    ledger: ledgerAgg,
+    race: raceAgg,
+    backfillGenMs: cost?.backfillGenMs,
+  });
   const hasLedger = totals.ledgerActive;
   const hasRace = totals.raceActive;
   const showRaceCost = hasRace && ((raceAgg?.costUsd ?? 0) > 0 || raceAgg?.costPartial === true);
@@ -279,7 +283,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const noData = summary.countableTurns === 0 && !hasLedger && !hasRace;
   const { calls, input, output, cached, total, fresh } = totals;
   const cacheRate = !noData && input > 0 ? `${((cached / input) * 100).toFixed(1)}%` : '—';
-  const hasTiming = totals.llmMs > 0 || totals.toolMs > 0 || totals.wallMs > 0;
+  const hasTiming = totals.genMs > 0 || totals.toolMs > 0 || totals.wallMs > 0;
   const firstTokenAvg = summary.firstTokenAvgMs != null ? fmtSecondsCompact(summary.firstTokenAvgMs) : '—';
   const tokensPerSec = totals.tokensPerSec != null ? `${Math.round(totals.tokensPerSec)} tok/s` : null;
   const hasLatency = summary.firstTokenAvgMs != null || tokensPerSec != null;
@@ -306,6 +310,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const prevTotals = mergeSessionUsageTotals(prev ?? EMPTY_SESSION_USAGE, {
     ledger: prevLedger,
     race: prevRace,
+    backfillGenMs: prevCost?.backfillGenMs,
   });
   const prevHas =
     prev != null &&
@@ -322,7 +327,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
       prevHas && prevTotals.input > 0
         ? `${((prevTotals.cached / prevTotals.input) * 100).toFixed(1)}%`
         : undefined,
-    llm: prevCountable && prev.llmMs > 0 ? fmtDurationCompact(prev.llmMs) : undefined,
+    llm: prevHas && prevTotals.genMs > 0 ? fmtDurationCompact(prevTotals.genMs) : undefined,
     tool: prevCountable && prev.toolMs > 0 ? fmtDurationCompact(prev.toolMs) : undefined,
     wall: prevCountable && prev.wallMs > 0 ? fmtDurationCompact(prev.wallMs) : undefined,
     firstTokenAvg:
@@ -330,7 +335,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
         ? fmtSecondsCompact(prev.firstTokenAvgMs)
         : undefined,
     tokensPerSec:
-      prevCountable && prevTotals.tokensPerSec != null
+      prevHas && prevTotals.tokensPerSec != null
         ? `${Math.round(prevTotals.tokensPerSec)} tok/s`
         : undefined,
   };
@@ -389,7 +394,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                   <div className="mt-2 border-t border-line pt-2">
                     {hasTiming && (
                       <>
-                        {row('LLM', fmtDurationCompact(totals.llmMs), fromValues.llm)}
+                        {row('LLM', fmtDurationCompact(totals.genMs), fromValues.llm)}
                         {row(t('sessUsageToolTime'), fmtDurationCompact(totals.toolMs), fromValues.tool)}
                         {row(t('sessUsageWall'), fmtDurationCompact(totals.wallMs), fromValues.wall)}
                       </>

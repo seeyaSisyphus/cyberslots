@@ -11,13 +11,14 @@
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { assert, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
 import type { EngineEvent, EngineId, SessionMeta, UsageInfo, UsageStatsQuery } from '@shared/types';
 import { estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
+import { ompSessionSlug } from './codec/ompCodec';
 import { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
@@ -420,7 +421,7 @@ describe('SessionManager 在途兜底记账', () => {
     // 明细行名忠实于引擎上报（`gateway/` 供应商前缀保留）—— 归一裸名只用于查费率。
     expect(cost.byModel.find((m) => m.model === 'gateway/deepseek-v4-pro')?.costUsd).toBeCloseTo(cpCost, 12);
     // ledger 合计只含台账行（检查点 4 次 + 回退 2 次），不含消息文件行与残行。
-    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850 });
+    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850, genMs: 0 });
     expect(cost.costPartial).toBe(false);
   });
 
@@ -1087,7 +1088,7 @@ describe('fork/换引擎继承行不计入统计（用户裁决 2026-09-24）', 
     const sumIn = (c: { byModel: Array<{ input: number }> }): number => c.byModel.reduce((a, m) => a + m.input, 0);
     const cost = sm.sessionUsageCost('child');
     expect(sumIn(cost)).toBe(300_388); // 只算子会话自己的回合
-    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0 });
+    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0, genMs: 0 });
     // 父会话不受影响：仍是它自己的两个回合
     const parent = sm.sessionUsageCost('parent');
     expect(sumIn(parent)).toBe(11_000_000);
@@ -1433,7 +1434,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     // 消费点①：全局统计聚合。
     expect(statsOf(sm).totals.inputTokens).toBe(204_951);
     // 消费点②：会话费用条（台账行并入 ledger 合计）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000, genMs: 0 });
   });
 
   it('★ 幂等与不覆盖：取出即空（第二次不建行）；两次真冲账各成一行（ts 单调）', async () => {
@@ -1600,7 +1601,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
     // 消费点①：会话费用条 —— 台账行照常并入（没被当幻影剔掉）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50, genMs: 0 });
     // 消费点②：全局统计聚合 —— 权威行 + 冲账行**各自计一次**（它们是两笔真实消耗：
     // 一个来自父会话的回合，一个来自后台子代理；五元组相同纯属本用例刻意构造）。
     expect(statsOf(sm).totals.inputTokens).toBe(600);
@@ -1616,5 +1617,173 @@ describe('SessionManager 未入账后台用量冲账', () => {
     (sm as unknown as { suspendAdapter: (s: unknown, reason: string) => void }).suspendAdapter(s, 'probe');
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
+  });
+});
+
+describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-10-16）', () => {
+  it('lossy 终账：turn.ended.usage.durationMs 随 token 同批落台账，并计入 ledger.genMs 聚合', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    track(sm, 's1', { type: 'turn.started', turnId: 5 });
+    track(sm, 's1', {
+      type: 'turn.ended',
+      turnId: 5,
+      stopReason: 'error',
+      usage: { inputTokens: 100, outputTokens: 50, apiCalls: 2, durationMs: 45_000 },
+    });
+    await flushLedger(sm);
+    // 时长与 token 同批次、同入口：哪批 token 进哪个回合，其时长就进哪个回合。
+    expect(checkpointRows(sm, 's1')[0]!.genMs).toBe(45_000);
+    expect(sm.sessionUsageCost('s1').ledger.genMs).toBe(45_000);
+  });
+
+  it('快照兜底：snapshotInFlightUsage.durationMs 落台账（无 usage 事件的回合）', async () => {
+    const sm = makeSM();
+    const holder = {
+      value: { inputTokens: 70, outputTokens: 80, cachedInputTokens: 0, apiCalls: 2, durationMs: 8_000 } as InFlightUsageSnapshot,
+    };
+    injectSession(sm, 's1', 'omp', stubAdapter(holder));
+    track(sm, 's1', { type: 'turn.started', turnId: 6 });
+    track(sm, 's1', { type: 'turn.ended', turnId: 6, stopReason: 'error' });
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')[0]!.genMs).toBe(8_000);
+    expect(sm.sessionUsageCost('s1').ledger.genMs).toBe(8_000);
+  });
+
+  it('后台冲账：携带池 durationMs 落成无 turnId 台账行并聚合（异步批次的唯一通道）', async () => {
+    const sm = makeSM();
+    let pending: UsageInfo | undefined = { inputTokens: 100, outputTokens: 50, apiCalls: 1, durationMs: 12_000 };
+    const adapter = {
+      takeBackgroundUsage: () => {
+        const u = pending;
+        pending = undefined;
+        return u;
+      },
+      dispose: async () => {},
+    } as unknown as EngineAdapter;
+    injectSession(sm, 's1', 'opencode', adapter);
+    (sm as unknown as { flushBackgroundUsage: (s: string) => void }).flushBackgroundUsage('s1');
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.genMs).toBe(12_000);
+    expect(sm.sessionUsageCost('s1').ledger.genMs).toBe(12_000);
+  });
+
+  it('赛马归并：角色会话 genMs（父级 llmMs + 派生流时长）并入宿主 race.genMs', () => {
+    const sm = makeSM();
+    injectSession(sm, 'host', 'dsh');
+    injectSession(sm, 'racerA', 'codex');
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('racerA')!.meta.raceId = 'race-1';
+    sm.setRaceRoleSessionsResolver((parentId) => (parentId === 'host' ? ['racerA'] : []));
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(msgDir, 'host.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q1', turnId: 1, text: 'hi', createdAt: now - 1_000 },
+        { kind: 'turn_end', id: 't1', turnId: 1, stopReason: 'end_turn', createdAt: now, usage: { inputTokens: 100, outputTokens: 50 }, modelId: 'deepseek-chat' },
+      ]),
+      'utf8',
+    );
+    writeFileSync(
+      join(msgDir, 'racerA.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q2', turnId: 1, text: 'go', createdAt: now - 1_000 },
+        {
+          kind: 'turn_end',
+          id: 't2',
+          turnId: 1,
+          stopReason: 'end_turn',
+          createdAt: now,
+          usage: { inputTokens: 1000, outputTokens: 200 },
+          modelId: 'deepseek-chat',
+          apiDurationMs: 4_000,
+          subagentDurationMs: 7_000,
+        },
+      ]),
+      'utf8',
+    );
+    const cost = sm.sessionUsageCost('host');
+    // 赛马段分母 = 角色会话同口径 genMs（4000 + 7000）；与 token 归并同集合。
+    expect(cost.race.genMs).toBe(11_000);
+    // 宿主自身无时长字段：台账段与赛马段之外的存量不受影响（零影响口径）。
+    expect(cost.ledger.genMs).toBe(0);
+    expect(cost.backfillGenMs).toBeUndefined();
+  });
+
+  it('omp 存量回算：转写全量（同一把尺）− 已入账 accounted = backfillGenMs；文件缺 = 不加', async () => {
+    const agentDir = mkdtempSync(join(tmpdir(), 'omp-backfill-'));
+    dirs.push(agentDir);
+    const prevEnv = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      // cwd 用真实存在的目录（slug 计算经 realpath，平台无关）；目录布局与生产同源：
+      // <agentDir>/sessions/<slug>/<stamp>_<engineSessionId>/*.jsonl
+      const cwd = mkdtempSync(join(tmpdir(), 'omp-backfill-cwd-'));
+      dirs.push(cwd);
+      const engSession = 'sess-x';
+      const artDir = join(agentDir, 'sessions', ompSessionSlug(cwd, homedir(), tmpdir()), `2026-10-16T01-00-00-000Z_${engSession}`);
+      mkdirSync(artDir, { recursive: true });
+      const T0 = Date.parse('2026-10-16T03:00:00.000Z');
+      const line = (ms: number, tokens: number): string =>
+        `${JSON.stringify({
+          type: 'message',
+          id: 'x',
+          parentId: 'y',
+          timestamp: new Date(T0 + ms).toISOString(),
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'hi' }],
+            model: 'deepseek-v4.1-flash',
+            usage: { input: tokens, output: tokens, cacheRead: 0, cacheWrite: 0, totalTokens: tokens * 2 },
+          },
+        })}\n`;
+      // a.jsonl：相邻区间 5s（计入）；b.jsonl：相邻区间 3s（计入）→ 全量 8s。
+      writeFileSync(join(artDir, 'a.jsonl'), line(0, 10) + line(5_000, 10));
+      writeFileSync(join(artDir, 'b.jsonl'), line(0, 10) + line(3_000, 10));
+
+      const sm = makeSM();
+      injectSession(sm, 's1', 'omp', undefined, { engineSessionId: engSession, engineSessionCwd: cwd, cwd });
+      // 无任何已入账：回算补全量 8s。连调两次：第二次命中指纹缓存（文件未变 → 复用全量值）。
+      expect(sm.sessionUsageCost('s1').backfillGenMs).toBe(8_000);
+      expect(sm.sessionUsageCost('s1').backfillGenMs).toBe(8_000);
+      // s4 指向**同一** artifacts 目录，但消息行已入账 3s 派生流时长
+      // （subagentDurationMs）→ 回算只补差值（双通道不双计）。
+      // 消息文件必须在首次 sessionUsageCost 之前落盘：usageRowCache 驻留后
+      // 绕后写盘不会被感知（读路径零重活契约）。
+      const msgDir = join(state.dir, 'messages');
+      mkdirSync(msgDir, { recursive: true });
+      const now = Date.now();
+      writeFileSync(
+        join(msgDir, 's4.json'),
+        JSON.stringify([
+          { kind: 'user', id: 'q1', turnId: 1, text: 'hi', createdAt: now - 1_000 },
+          {
+            kind: 'turn_end',
+            id: 't1',
+            turnId: 1,
+            stopReason: 'end_turn',
+            createdAt: now,
+            usage: { inputTokens: 10, outputTokens: 5 },
+            modelId: 'deepseek-chat',
+            apiDurationMs: 2_000,
+            subagentDurationMs: 3_000,
+          },
+        ]),
+        'utf8',
+      );
+      injectSession(sm, 's4', 'omp', undefined, { engineSessionId: engSession, engineSessionCwd: cwd, cwd });
+      expect(sm.sessionUsageCost('s4').backfillGenMs).toBe(5_000);
+      // 非 omp 会话（同一 engineSessionId 也不回算）与「目录不存在」均不向面板加数。
+      injectSession(sm, 's2', 'codex', undefined, { engineSessionId: engSession, engineSessionCwd: cwd, cwd });
+      expect(sm.sessionUsageCost('s2').backfillGenMs).toBeUndefined();
+      injectSession(sm, 's3', 'omp', undefined, { engineSessionId: 'ghost', engineSessionCwd: cwd, cwd });
+      expect(sm.sessionUsageCost('s3').backfillGenMs).toBeUndefined();
+    } finally {
+      if (prevEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = prevEnv;
+    }
   });
 });

@@ -26,7 +26,7 @@ import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { isVirtualPath } from '@shared/virtualPath';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
-import { isInheritedTurnEnd, normalizeTurnUsage } from '@shared/usageSummary';
+import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
@@ -49,6 +49,7 @@ import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
 import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
+import { ompSubagentRoot, subagentFilesFingerprint, subagentGenMsFromFiles } from './omp/subagentUsage';
 import { compatAudit } from './compatAudit';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
@@ -472,6 +473,9 @@ export class SessionManager {
    *  冲账行刻意不带 turnId（见 `flushBackgroundUsage`），其台账 merge 键退化为
    *  `legacy:${ts}|…` —— 同毫秒两次冲账会互相覆盖，故保证 ts 严格递增。 */
   private readonly bgFlushTs = new Map<string, number>();
+  /** omp 存量回算的进程内缓存（sessionId → 目录指纹 + 全量时长）：指纹不变即
+   *  复用，面板反复打开零重读；内存表随进程消亡，天然不跨进程代际。 */
+  private readonly ompBackfillCache = new Map<string, { fp: string; totalMs: number }>();
   /** 完成语义延迟登记：turn.ended 时 backgroundPending=true（引擎后台任务
    *  存活或待接续）的会话未「消停」——不盖 completedAt、不发完成通知，等
    *  drain 统一实现（路径 A = 无挂起回合收尾；路径 B = background.status
@@ -7525,8 +7529,8 @@ export class SessionManager {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0 },
-      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const meta = this.sessions.get(sessionId)?.meta;
     if (!meta || meta.raceId) return out;
@@ -7544,6 +7548,9 @@ export class SessionManager {
       out.race.input += sub.rows.input;
       out.race.output += sub.rows.output;
       out.race.cached += sub.rows.cached;
+      // 角色会话同口径 genMs（其 summarizeMessages.genMs + 台账/回算段）——
+      // 面板速率分母的赛马段，与 token 归并同集合。
+      out.race.genMs += sub.genMs;
       out.race.costUsd += sub.cost.costUsd;
       out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
       out.costUsd += sub.cost.costUsd;
@@ -7580,7 +7587,7 @@ export class SessionManager {
    *  回合的检查点残行不双计）；回退台账先于检查点扫描。台账行 token/请求
    *  合计单列返回（out.ledger），渲染层并入面板数字；费用直接并入总额。
    *  rows = 消息文件行 + 台账行的全部 token/请求合计（赛马归并的展示口径）。 */
-  private ownUsageCost(sessionId: string): { cost: SessionUsageCost; rows: { calls: number; input: number; output: number; cached: number } } | null {
+  private ownUsageCost(sessionId: string): { cost: SessionUsageCost; rows: { calls: number; input: number; output: number; cached: number }; genMs: number } | null {
     const meta = this.sessions.get(sessionId)?.meta;
     if (!meta) return null;
     const cnyRate = this.settings.get().cnyRate;
@@ -7588,10 +7595,11 @@ export class SessionManager {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0 },
-      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
+    let liveGenMs = 0;
     const modelMap = new Map<string, { model: string; costUsd: number; input: number; output: number; cached: number; priced: boolean }>();
     const liveRows = this.usageRows(sessionId, meta.modelId, meta.engine);
     const pricingTbl = pricingTable();
@@ -7624,6 +7632,8 @@ export class SessionManager {
       rows.input += r.input;
       rows.output += r.output;
       rows.cached += r.cached;
+      // 消息行的派生流时长（= turn_end.subagentDurationMs）：存量回算的 accounted 一臂。
+      liveGenMs += r.genMs ?? 0;
       accumRow(r);
     }
     // 台账兜底行：回退（已截断回合）+ 检查点（中断/在途）。同 turnId 的
@@ -7656,6 +7666,9 @@ export class SessionManager {
           out.ledger.input += r0.input;
           out.ledger.output += r0.output;
           out.ledger.cached += r0.cached;
+          // 台账行的派生流时长（异步批次/中断回合的 genMs）：与 token 同批同行，
+          // 去重让位口径与 token 完全一致 —— 分子分母天然同集合。
+          out.ledger.genMs += r0.genMs ?? 0;
           rows.calls += r0.calls;
           rows.input += r0.input;
           rows.output += r0.output;
@@ -7681,7 +7694,50 @@ export class SessionManager {
     }
     // 排序：有费用的按费用降序在前，无费率的按 token 量排在后面（两者都保留）。
     out.byModel.sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
-    return { cost: out, rows };
+    // 本会话自有 genMs（= 消息行同口径 summarizeMessages.genMs + 台账 genMs）：
+    // 赛马归并的角色会话时长从这里取（面板分母的赛马段）；消息取 messageStore
+    // 既有驻留（上方 usageRows 已走同一条读路径，零新增加载）。
+    let summaryGenMs = 0;
+    try {
+      summaryGenMs = summarizeMessages(
+        this.getMessages(sessionId).filter((m) => !isInheritedTurnEnd(m, meta.createdAt)),
+      ).genMs;
+    } catch {
+      summaryGenMs = 0;
+    }
+    // omp 存量回算（只读）：现存子代理转写按同一把尺求全量，减去已被消息/台账
+    // 覆盖的 accounted —— 差值即「转写还在、但时长从未入账」的存量缺口。
+    // **omp-rpc 刻意不列**：本回算是给 omp (ACP) 的**历史存量**（适配器接子代理
+    // 时长入账之前落下的行）兜底；omp-rpc 是新增引擎、全程按 `sessionFile` 采集
+    // （见 `ompRpc/subagentUsage`），不存在未入账存量 —— 且它的 engineSessionId 是
+    // **文件路径**，套用 `ompSubagentRoot`（按 `_<id>` 后缀找目录）会恒不命中。
+    if (meta.engine === 'omp') {
+      const backfill = this.ompBackfillGenMs(sessionId, meta, liveGenMs + out.ledger.genMs);
+      if (backfill !== undefined && backfill > 0) out.backfillGenMs = backfill;
+    }
+    return { cost: out, rows, genMs: summaryGenMs + out.ledger.genMs + (out.backfillGenMs ?? 0) };
+  }
+
+  /** omp 存量回算（只读、按需、进程内缓存）：`sessionId + engineSessionCwd/cwd`
+   *  定位 artifacts 目录，`subagentGenMsFromFiles`（与发射端同一把
+   *  `SubagentGenClock` 钳制口径）求现存转写的全量生成活跃时长，减去
+   *  `accountedGenMs`（消息行 + 台账已覆盖的派生流时长）后返回非负差值。
+   *  目录不存在 / 无文件 / 无时间戳 = undefined（不向面板加任何数，不造假）。
+   *  缓存键 = 目录指纹（全部 `*.jsonl` 的 size+mtimeMs 汇总串）：内容未变直接
+   *  命中，进程重启自然失效（内存表随进程消亡）。 */
+  private ompBackfillGenMs(sessionId: string, meta: SessionMeta, accountedGenMs: number): number | undefined {
+    const engSession = meta.engineSessionId;
+    if (!engSession) return undefined;
+    const root = ompSubagentRoot(meta.engineSessionCwd ?? meta.cwd, engSession);
+    if (!root) return undefined;
+    const fp = subagentFilesFingerprint(root);
+    if (fp === undefined) return undefined;
+    // 指纹不变 = 现存转写全量不变：在线采集新落的 turn_end/台账只会让 accounted
+    // 增长，直接拿缓存全量减**当前** accounted 即得存量缺口（负值夹 0，只向少计收敛）。
+    const hit = this.ompBackfillCache.get(sessionId);
+    const totalMs = hit && hit.fp === fp ? hit.totalMs : subagentGenMsFromFiles(root);
+    if (!hit || hit.fp !== fp) this.ompBackfillCache.set(sessionId, { fp, totalMs });
+    return Math.max(0, totalMs - accountedGenMs);
   }
 
   /** 单条回答（turn_end 统计行）费用估算：渲染层传当前消息快照批量计算，
@@ -8245,6 +8301,12 @@ export class SessionManager {
           // 跳过二次差分（否则增量会被当成累计再差一次）。
           ...(m.usageRepaired ? { usageRepaired: true as const } : {}),
           ...(byModel ? { byModel } : {}),
+          // 派生模型流生成时长随行带出（= turn_end.subagentDurationMs 原值）：undo/删除
+          // 沉淀台账后面板分母的派生流段不丢，存量回算的 accounted 也由此求和。
+          // 纯数据列 —— 不进 merge 键/内容指纹（否则历史副本双计）。
+          ...(m.subagentDurationMs !== undefined && m.subagentDurationMs > 0
+            ? { genMs: Math.max(0, m.subagentDurationMs) }
+            : {}),
         },
       ];
     });
@@ -8438,7 +8500,7 @@ export class SessionManager {
       // 分账必须一并带上（`snap.byModel`）：否则退出冲账这条**同 turnId 覆盖式**写入
       // 会把周期 sweep 已落盘的带分账行整行冲掉（`mergeUsageRows` 同键取新值），
       // 在途多模型回合（主线程 + 子代理）在退出路径上退化成「整笔归主模型」。
-      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel);
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs);
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
     }
     this.inFlightTurn.clear();
@@ -8966,6 +9028,9 @@ export class SessionManager {
     engine?: LedgerEngineId,
     /** 按模型分账（多模型回合才有；各段之和 ≡ 上面三个总量参数）。 */
     byModel?: UsageModelSegment[],
+    /** 随本批 token 同批入账的派生模型流生成时长（ms）：异步子代理批次才有。
+     *  刻意只作数据列 —— 严禁进 merge 键/内容指纹（否则历史副本双计）。 */
+    genMs?: number,
   ): UsageRow {
     return {
       ts,
@@ -8984,6 +9049,7 @@ export class SessionManager {
       // （实测合成序列 −42.9%；与消息行同一个 P0，见 `claude/cumulativeUsageRepair`）。
       ...(engine === 'claude' ? { usageRepaired: true as const } : {}),
       ...(byModel?.length ? { byModel: byModel.map((s) => ({ ...s })) } : {}),
+      ...(genMs !== undefined && genMs > 0 ? { genMs } : {}),
     };
   }
 
@@ -9042,6 +9108,8 @@ export class SessionManager {
       ts,
       s.meta.engine,
       u.byModel,
+      // 时长随 token 同批入账（契约 412）：携带池里的批次时长只走台账这条道。
+      u.durationMs,
     );
     void this.usageCheckpointLedger.append(sessionId, s.meta.engine, [row], { merge: true });
     log.info('session', 'background usage flushed to checkpoint ledger', {
@@ -9052,6 +9120,7 @@ export class SessionManager {
       output,
       cached,
       calls: u.apiCalls ?? 0,
+      genMs: u.durationMs ?? 0,
     });
   }
 
@@ -9095,11 +9164,11 @@ export class SessionManager {
     const usable = u != null && u.approx !== true && (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cachedInputTokens ?? 0) > 0;
     let row: UsageRow | null = null;
     if (usable && u) {
-      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel);
+      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel, u.durationMs);
     } else {
       const snap = s.adapter?.snapshotInFlightUsage?.();
       if (snap && snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0) {
-        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel);
+        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs);
       }
     }
     // row 为 null = 事件与快照皆无真数据 → 保留既有检查点行（它是最好数据），
@@ -9124,7 +9193,7 @@ export class SessionManager {
       if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
       const last = inflight.lastWritten;
       if (last && last.calls === snap.apiCalls && last.input === snap.inputTokens && last.output === snap.outputTokens && last.cached === snap.cachedInputTokens) continue;
-      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel);
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs);
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
       inflight.lastWritten = { calls: snap.apiCalls, input: snap.inputTokens, output: snap.outputTokens, cached: snap.cachedInputTokens };
     }

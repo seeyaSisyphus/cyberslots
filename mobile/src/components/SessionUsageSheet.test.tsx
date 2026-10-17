@@ -25,8 +25,8 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
         { model: 'claude-3-7-sonnet', costUsd: 0.045, input: 12000, output: 1500, cached: 8000 },
         { model: 'deepseek-chat', costUsd: 0.007, input: 4000, output: 800, cached: 0 },
       ],
-      ledger: { calls: 1, input: 1000, output: 200, cached: 0 },
-      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+      ledger: { calls: 1, input: 1000, output: 200, cached: 0, genMs: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
 
     vi.spyOn(client, 'call').mockResolvedValue(mockUsageCost);
@@ -98,7 +98,7 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(host.textContent).toContain('首 Token 响应');
     expect(host.textContent).toContain('平均响应');
     expect(host.textContent).toContain('LLM 耗时');
-    // 速率分子与「↓ 下行」同一集合（2100 自有 + 200 台账）/ 3.3s LLM = 697.0
+    // 速率分子与「↓ 下行」同一集合（2100 自有 + 200 台账）/ 3.3s genMs = 697.0
     // —— 回退成 summary.tokensPerSec（只算自有回合的 636.4）即红
     expect(host.textContent).toContain('697.0 t/s');
     expect(host.textContent).toContain('生成速率');
@@ -106,7 +106,9 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(host.textContent).toContain('工具调用');
     expect(host.textContent).toContain('1 次');
     expect(host.textContent).toContain('墙钟合计');
-    expect(host.textContent).toContain('LLM + 工具 ≤ 墙钟');
+    // 「LLM + 工具 ≤ 墙钟」hint 已删（fan-out 会话 genMs 按串行累加可超墙钟，
+    // 不等号是伪约束 —— 契约 391；键已整体移除，复活即红）
+    expect(host.textContent).not.toContain('≤');
     // 验证按模型明细
     expect(host.textContent).toContain('claude-3-7-sonnet');
     expect(host.textContent).toContain('deepseek-chat');
@@ -196,8 +198,8 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
           costUsd: 1.5,
           costPartial: false,
           byModel: [],
-          ledger: { calls: 3, input: 900_000, output: 90_000, cached: 0 },
-          race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+          ledger: { calls: 3, input: 900_000, output: 90_000, cached: 0, genMs: 0 },
+          race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
         } satisfies SessionUsageCost;
       }
       return undefined;
@@ -238,6 +240,49 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(methods).not.toContain('session.turnUsageCosts');
     // 台账仍并入合计（保留的行照旧）
     expect(host.textContent).toContain('API 调用');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('LLM 耗时与速率分母读 genMs（父级 llmMs + 派生流 + 台账）：退回 llmMs 即红', async () => {
+    // genMs = 本会话 3.3s + 派生流 4s（turn_end.subagentDurationMs）+ 台账 0.7s = 8s；
+    // ↓ = 2100 + 200 = 2300 ⇒ 287.5 t/s。恒等式：287.5 t/s × 8s = 2300 = ↓ 行。
+    vi.spyOn(client, 'call').mockResolvedValue({
+      costUsd: 0.01,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 1, input: 1000, output: 200, cached: 0, genMs: 700 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
+    } satisfies SessionUsageCost);
+
+    const messages: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'Hi', createdAt: 1000 },
+      {
+        kind: 'turn_end',
+        id: 'te1',
+        turnId: 1,
+        stopReason: 'stop',
+        durationMs: 4500,
+        apiDurationMs: 3300,
+        subagentDurationMs: 4000,
+        usage: { inputTokens: 15000, outputTokens: 2100, cachedInputTokens: 8000 },
+        createdAt: 5500,
+      },
+    ];
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionUsageSheet open={true} onClose={vi.fn()} sessionId="s-gen" messages={messages} />);
+    });
+
+    expect(host.textContent).toContain('LLM 耗时');
+    expect(host.textContent).toContain('8s'); // LLM 耗时 = genMs（退回 llmMs 的 3s 即红）
+    expect(host.textContent).toContain('287.5 t/s'); // 2300 / 8s（退回 llmMs 得 697.0 即红）
+    expect(host.textContent).not.toContain('697.0 t/s');
 
     await act(async () => root.unmount());
     host.remove();

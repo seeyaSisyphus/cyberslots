@@ -483,6 +483,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           durationMs: raw.durationMs,
           apiDurationMs: raw.apiDurationMs,
           outputDurationMs: raw.outputDurationMs,
+          subagentDurationMs: raw.subagentDurationMs,
           createdAt: raw.createdAt,
           usage: raw.usage
             ? {

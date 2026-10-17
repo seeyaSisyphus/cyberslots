@@ -1134,6 +1134,12 @@ export type UnifiedMessage =
        *  等待 / 工具执行 / 审批等待）。t/s 优先用此值；缺省依次退回
        *  apiDurationMs / durationMs。 */
       outputDurationMs?: number;
+      /** 本回合**派生模型流**（异步子代理等）的实测生成时长合计（ms；适配器经
+       *  `usage.subagent-duration` 上报、主进程 outputDuration tracker 累计）。
+       *  与 outputDurationMs 的关系：后者 = 父级输出流 + 本字段（tip 口径不变）；
+       *  面板「本对话累计」的 LLM 行/速率分母（genMs）= llmMs + 本字段。
+       *  缺省 = 本回合无派生流时长（无子代理 / 引擎无真值来源，只向少计容错）。 */
+      subagentDurationMs?: number;
       /** 回合结束时刻的引擎/模型快照 —— 回答信息 tooltip 用；旧消息文件
        *  无此字段，UI 回退显示会话当前值。 */
       engine?: EngineId;
@@ -1517,6 +1523,11 @@ export interface UsageInfo {
   byModel?: UsageModelSegment[];
   /** 字符数估算值（kimi ACP 不推 usage 时的兜底），UI 带 ~ 标注。 */
   approx?: boolean;
+  /** 本批次用量对应的**派生流生成时长**（ms；omp 异步子代理转写时间戳实测 /
+   *  workflow 成员步长 / dsh run 墙钟）。仅用于 lossy/后台批次随台账行落账
+   * （→ `UsageRow.genMs`），正常回合的派生流时长走 `turn_end.subagentDurationMs`
+   *  消息字段 —— 双通道按收尾形态互斥，不双计（契约 412）。缺省 = 无真值。 */
+  durationMs?: number;
 }
 
 // ---------------------------------------------------------- usage stats
@@ -1610,12 +1621,18 @@ export interface SessionUsageCost {
   /** 按模型聚合的费用明细（costUsd > 0 的模型）。 */
   byModel: SessionModelCost[];
   /** 台账兜底回合的用量合计（费用已含在 costUsd / byModel 内，勿重复计价）。
-   *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。 */
-  ledger: { calls: number; input: number; output: number; cached: number };
+   *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。
+   *  `genMs` = 台账行携带的派生流生成时长合计（速率分母的台账段；旧行缺省 = 0）。 */
+  ledger: { calls: number; input: number; output: number; cached: number; genMs: number };
   /** 赛马归并：本对话作为宿主发起的全部赛马的角色会话消耗合计（展示层归并，
    *  全局用量统计按会话各自聚合、不受影响）。其 costUsd 已并入上方总额与
-   *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。 */
-  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean };
+   *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。
+   *  `genMs` = 角色会话同口径生成时长合计（速率分母的赛马段）。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };
+  /** 存量回算（只读）：omp 会话现存子代理转写按同一钳制口径求得的派生流生成
+   *  时长中、**尚未**被消息/台账覆盖的部分（文件已清理或无时间戳 = 0，不造假）。
+   *  速率分母的回算段；非 omp 会话 / 无存量缺口 = undefined（不进分母）。 */
+  backfillGenMs?: number;
 }
 
 /** 单个模型在该会话中的累计费用。 */
@@ -2132,6 +2149,11 @@ export type EngineEvent =
       durationMs?: number;
       apiDurationMs?: number;
       outputDurationMs?: number;
+      /** 本回合派生模型流（异步子代理等）的实测生成时长合计（ms）——由主进程
+       *  outputDuration tracker 在收尾时从 `usage.subagent-duration` 累计额透出；
+       *  lossy 回合（无 turn_end 行）该字段随事件落地即弃，时长由台账行
+       *  `genMs` 承载（契约 412）。 */
+      subagentDurationMs?: number;
       /** 引擎解析出的后端实际模型全名（claude 用 init.model）；用于 turn_end
        *  快照，让按模型聚合落到真实模型名而非 'sonnet' 别名。 */
       resolvedModel?: string;

@@ -330,6 +330,10 @@ export class DshAdapter implements EngineAdapter {
    *  喂这里）—— 不属于任何在途回合，由 `takeBackgroundUsage()` 交 SessionManager
    *  冲进兜底台账（与 opencode 后台子代理同一条通道）。 */
   private readonly backgroundUsage = new TurnUsageAccumulator();
+  /** 携带池同行的 **run 墙钟时长**（ms）：workflow 成员 token 补读落池时，其 run 的
+   *  墙钟（run-end.time − run-start.time）同批累计，`takeBackgroundUsage()` 一并
+   *  带出（台账行 `genMs`；契约 412 的 dsh 时长真源）。 */
+  private backgroundDurationMs = 0;
   /** 最后一次 API 调用的总量（≈ 当前上下文占用；output 已含 reasoning）。 */
   private lastCallTotal = 0;
   /** request/context 事件的上下文上限（0 = 未知）。 */
@@ -1540,8 +1544,10 @@ export class DshAdapter implements EngineAdapter {
       // `usage.duration_ms` 同义。起点缺失 / 钟差非正则**不产**该格（渲染层终态
       // 仍会沿用运行期最后一次本地走针读数，不会退化成 0）。
       const startedAt = this.workflowRunStartedAt.get(evt.runId);
-      if (startedAt !== undefined && evt.time !== undefined && evt.time > startedAt) {
-        workflowViewAddUsage(view, { durationMs: evt.time - startedAt });
+      const runWallMs =
+        startedAt !== undefined && evt.time !== undefined && evt.time > startedAt ? evt.time - startedAt : undefined;
+      if (runWallMs !== undefined) {
+        workflowViewAddUsage(view, { durationMs: runWallMs });
       }
       // 终态视图**移交**给补读/迟到结果帧共用（台账里那份稍后释放）。三处都写同一
       // 对象：错误正文（tool/result）、耗时（本帧）、tokens（异步补读）——各持副本
@@ -1556,7 +1562,8 @@ export class DshAdapter implements EngineAdapter {
       this.emitWorkflowView(callId, terminalView);
       // 成员自耗 tokens 引擎不上父流（只在各自子会话的 `session/projections` 里），
       // 故在**成员全部结算之后**补读一轮（run-end 是「成员已 settle」的权威时点）。
-      this.enrichWorkflowUsage(callId, terminalView, [...(this.workflowMemberIds.get(evt.runId)?.values() ?? [])]);
+      // run 墙钟随补读一起进携带池（成员 token 的时长段，台账行 `genMs` 来源）。
+      this.enrichWorkflowUsage(callId, terminalView, [...(this.workflowMemberIds.get(evt.runId)?.values() ?? [])], runWallMs);
     }
     this.workflowRunToCallId.delete(evt.runId);
     this.workflowMemberIds.delete(evt.runId);
@@ -1614,7 +1621,7 @@ export class DshAdapter implements EngineAdapter {
    * `view` 缺失跳过整块）。实测三道全摘后重复帧确实会再补读一轮（用例转红），
    * 故曾加过的 `workflowUsageEnriched` 状态位是**冗余死重**，已删除。
    */
-  private enrichWorkflowUsage(callId: string, snapshot: WorkflowRunView, memberIds: string[]): void {
+  private enrichWorkflowUsage(callId: string, snapshot: WorkflowRunView, memberIds: string[], runWallMs?: number): void {
     const conn = this.host.conn();
     if (!conn || memberIds.length === 0) return;
     void (async () => {
@@ -1648,6 +1655,9 @@ export class DshAdapter implements EngineAdapter {
         }
       }
       if (this.disposed || total <= 0) return;
+      // run 墙钟随成员 token 同批进携带池（时长只向有量的批次归属；拿不到真值
+      // —— 起点缺失/钟差非正 —— 则不加，只向少计容错）。
+      if (runWallMs !== undefined && runWallMs > 0) this.backgroundDurationMs += runWallMs;
       // 写的是**移交来的终态视图**（与 `workflowTerminalErrors` 里的同一对象）：
       // 补读期间台账已释放，错误正文与耗时也写在这份对象上 —— 原地并入才不互相顶掉。
       workflowViewAddUsage(snapshot, { totalTokens: total, memberTokens: perMember });
@@ -2384,12 +2394,17 @@ export class DshAdapter implements EngineAdapter {
     return this.turnUsage.snapshot();
   }
 
-  /** 携带池取走并清空（workflow 成员用量），交 SessionManager 冲进兜底台账 ——
-   *  取出即清，各轮冲账是互不重叠的增量，不会双计。 */
+  /** 携带池取走并清空（workflow 成员用量 + 其 run 墙钟时长），交 SessionManager
+   *  冲进兜底台账 —— 取出即清，各轮冲账是互不重叠的增量，不会双计。 */
   takeBackgroundUsage(): UsageInfo | undefined {
     const u = this.backgroundUsage.finish();
+    const durationMs = this.backgroundDurationMs;
     this.backgroundUsage.reset();
-    return u;
+    this.backgroundDurationMs = 0;
+    // 时长随本批 token 同批带出（台账行 `genMs`）；空池连时长一起丢（时长只向
+    // 有量批次归属，见 enrichWorkflowUsage）。
+    if (!u) return undefined;
+    return durationMs > 0 ? { ...u, durationMs } : u;
   }
 
   /** 上下文水位同步进回合账。`lastCallTotal` / `contextMax` 在事件流里独立更新，

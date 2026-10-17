@@ -934,6 +934,8 @@ export type RemoteMessage =
       durationMs?: number;
       apiDurationMs?: number;
       outputDurationMs?: number;
+      /** 本回合派生模型流（异步子代理等）实测生成时长（ms）：手机端面板 genMs 口径依赖。 */
+      subagentDurationMs?: number;
       createdAt: number;
       /** 回合统计（手机端统计行同桌面 TurnStats）：原始 usage 白名单投影。 */
       usage?: {

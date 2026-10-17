@@ -847,6 +847,8 @@ export type RemoteMessage =
       durationMs?: number;
       apiDurationMs?: number;
       outputDurationMs?: number;
+      /** 本回合派生模型流（异步子代理等）实测生成时长（ms）：面板 genMs 口径依赖。 */
+      subagentDurationMs?: number;
       createdAt: number;
       usage?: {
         inputTokens?: number;
@@ -1808,10 +1810,13 @@ export interface SessionUsageCost {
   costUsd: number;
   costPartial: boolean;
   byModel: SessionModelCost[];
-  ledger: { calls: number; input: number; output: number; cached: number };
+  /** genMs = 台账行携带的派生流生成时长合计（速率分母的台账段；旧行缺省 = 0）。 */
+  ledger: { calls: number; input: number; output: number; cached: number; genMs: number };
   /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
-   *  会话消耗合计；costUsd 已并入总额与 byModel。 */
-  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean };
+   *  会话消耗合计；costUsd 已并入总额与 byModel。genMs = 角色会话同口径生成时长。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };
+  /** 存量回算的派生流生成时长（omp 历史会话只读回算；只进速率分母不进分子）。 */
+  backfillGenMs?: number;
 }
 
 /** 单回合预估费用（远程 RPC `session.turnUsageCosts`）。与桌面

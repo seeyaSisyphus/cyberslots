@@ -429,6 +429,11 @@ export class ClaudeAdapter implements EngineAdapter {
    *  （与 opencode 后台子代理同一条通道）。**只喂 calls 不喂 token**：成员 token
    *  已含在 CLI 进程级 `result.modelUsage` 累计里，随后续 result 差分收账。 */
   private readonly backgroundUsage = new TurnUsageAccumulator();
+  /** 携带池同行的 **workflow run 墙钟**（ms；引擎 `usage.duration_ms` 真值，与卡面
+   *  「总耗时」同源）：终态喂 calls 时同批累计，`takeBackgroundUsage()` 一并带出
+   *  （台账行 `genMs`）。成员 token 由进程级 modelUsage 差分收进回合账、其父级
+   *  llmMs 不含该工具区间 —— 时长只经本条道落账，两通道不双计。 */
+  private backgroundDurationMs = 0;
   /** 后台工作流任务：task_id → tool_use_id。 */
   private readonly workflowTaskIdToToolUse = new Map<string, string>();
   /** tool_use_id → task_id（收尾/清理用）。 */
@@ -875,6 +880,7 @@ export class ClaudeAdapter implements EngineAdapter {
       if (!this.backgroundUsage.isEmpty()) {
         const leftover = this.backgroundUsage.finish();
         this.backgroundUsage.reset();
+        this.backgroundDurationMs = 0;
         const calls = leftover?.apiCalls ?? 0;
         compatAudit.record('claude', 'usage-dropped', `workflow calls dropped at dispose: apiCalls=${calls}`);
         log.warn('claude', 'workflow background usage dropped at dispose (not flushed to ledger)', { apiCalls: calls });
@@ -4458,12 +4464,17 @@ export class ClaudeAdapter implements EngineAdapter {
     return this.turnUsage.snapshot();
   }
 
-  /** 携带池取走并清空（workflow 成员调用数估算），交 SessionManager 冲进兜底台账 ——
-   *  取出即清，各轮冲账是互不重叠的增量，不会双计。 */
+  /** 携带池取走并清空（workflow 成员调用数估算 + run 墙钟时长），交 SessionManager
+   *  冲进兜底台账 —— 取出即清，各轮冲账是互不重叠的增量，不会双计。 */
   takeBackgroundUsage(): UsageInfo | undefined {
     const u = this.backgroundUsage.finish();
+    const durationMs = this.backgroundDurationMs;
     this.backgroundUsage.reset();
-    return u;
+    this.backgroundDurationMs = 0;
+    // 时长随本批调用数同批带出（台账行 `genMs`）；空池连时长一起丢（时长只向
+    // 有量批次归属）。
+    if (!u) return undefined;
+    return durationMs > 0 ? { ...u, durationMs } : u;
   }
 
   /** workflow 终态入账（契约 213）：成员调用数按引擎快照的逐成员 `toolCalls` 估算
@@ -4475,6 +4486,10 @@ export class ClaudeAdapter implements EngineAdapter {
    *  `workflow_agent` 快照无调用数），不估算则数百成员的调用在统计里整笔消失
    *  （2026-10-09 用户报障：39 成员 / 4438 toolCalls 的 run，API 调用数仅 870）。 */
   private feedWorkflowCalls(view: WorkflowRunView): void {
+    // run 墙钟（引擎 `usage.duration_ms`，与卡面「总耗时」同值同源）随本批入池 ——
+    // 拿不到真值（引擎未回报）则不加，只向少计容错。
+    const runMs = view.usage?.durationMs ?? 0;
+    if (runMs > 0) this.backgroundDurationMs += runMs;
     let perAgent = 0;
     for (const phase of view.phases) {
       for (const a of phase.agents) {

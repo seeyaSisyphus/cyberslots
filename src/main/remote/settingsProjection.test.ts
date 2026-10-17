@@ -269,6 +269,29 @@ describe('toRemoteMessages turn_end usage 投影', () => {
     if (!out || out.kind !== 'turn_end') throw new Error('kind mismatch');
     expect(out.usage).toBeUndefined();
   });
+
+  it('★ subagentDurationMs 随 turn_end 投影（手机端 genMs 分母的消息通道来源，契约 412）', () => {
+    const msg: UnifiedMessage = {
+      kind: 'turn_end',
+      id: 'te-sub',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 20_000,
+      apiDurationMs: 10_000,
+      subagentDurationMs: 30_000,
+      usage: { inputTokens: 100, outputTokens: 50 },
+      createdAt: 1,
+    } as unknown as UnifiedMessage;
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'turn_end') throw new Error('kind mismatch');
+    expect(out.subagentDurationMs).toBe(30_000);
+    // 无派生流的回合读不出值（缺省 = 无派生流，genMs 退化为 llmMs）。
+    const plain = toRemoteMessages([
+      { kind: 'turn_end', id: 'te-plain', turnId: 1, stopReason: 'end_turn', createdAt: 1 } as unknown as UnifiedMessage,
+    ])[0];
+    if (!plain || plain.kind !== 'turn_end') throw new Error('kind mismatch');
+    expect(plain.subagentDurationMs).toBeUndefined();
+  });
 });
 
 describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调用携带 task 视图：进度/模型/统计/免审批标，摘要在 detail', () => {

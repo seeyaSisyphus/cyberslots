@@ -151,6 +151,7 @@ describe('summarizeMessages 耗时/性能口径', () => {
     durationMs?: number,
     apiDurationMs?: number,
     outputDurationMs?: number,
+    subagentDurationMs?: number,
   ): UnifiedMessage =>
     ({
       kind: 'turn_end',
@@ -161,6 +162,7 @@ describe('summarizeMessages 耗时/性能口径', () => {
       durationMs,
       apiDurationMs,
       outputDurationMs,
+      subagentDurationMs,
       createdAt: 1_700_000_000_000 + turnId * 60_000 + 60_000,
     }) as UnifiedMessage;
 
@@ -172,15 +174,56 @@ describe('summarizeMessages 耗时/性能口径', () => {
     expect(s.firstTokenAvgMs).toBe(5_000);
   });
 
-  it('面板速率分母统一取 LLM 耗时：outputDurationMs（第三只钟）不再参与聚合', () => {
+  it('速率分母 = llmMs + 派生流时长（genMs），不消费 outputDurationMs（第三只钟）；无派生流时 genMs 退化为 llmMs', () => {
     const s = summarizeMessages([
       user(1, 0),
       at(1, 5),
       end(1, { inputTokens: 10, outputTokens: 100 }, 50_000, 40_000, 10_000),
     ]);
     expect(s.llmMs).toBe(40_000);
-    // 100 tokens / 40s LLM（旧口径混用 outputDurationMs=10s ⇒ 10 tok/s，与 LLM 栏对不上）
+    expect(s.subagentMs).toBe(0);
+    expect(s.genMs).toBe(40_000); // 无派生流 → genMs 退化为 llmMs（既有会话四项数字逐位不变）
+    // 100 tokens / 40s LLM（旧口径混用 outputDurationMs=10s ⇒ 10 tok/s，与 LLM 栏对不上；
+    // outputDurationMs 含主线时长，面板消费它会与 llmMs 双计 —— 面板永不读它）
     expect(s.tokensPerSec).toBe(2.5);
+  });
+
+  it('★ 1620 t/s 事故锚点：分子含子代理分账 ⇒ 分母必须含同一批派生流时长（退回 llmMs 即红）', () => {
+    // 事故现场（2026-10-16 omp 异步子代理）：↓ 246.5 万已含子代理分账，父级 llmMs 仅
+    // 1521s ⇒ 旧口径 2_465_000 / 1521 ≈ 1620.9 t/s（恒等式「速率 × LLM = ↓」破裂）；
+    // 派生流实测时长 30_000s 经 turn_end.subagentDurationMs 同批入账后回落到 ~78 t/s。
+    const s = summarizeMessages([
+      end(1, { inputTokens: 10, outputTokens: 2_465_000 }, 1_600_000, 1_521_000, undefined, 30_000_000),
+    ]);
+    expect(s.llmMs).toBe(1_521_000); // 父级主线口径不动
+    expect(s.subagentMs).toBe(30_000_000);
+    expect(s.genMs).toBe(31_521_000); // 面板「LLM 耗时」与速率分母读这只钟
+    expect(s.tokensPerSec).toBeCloseTo(2_465_000 / 31_521, 6); // ≈78.2；退回 llmMs（≈1620.9）即红
+    expect(s.tokensPerSec!).toBeLessThan(100); // 从 ~1620 回落到 tip 量级
+    // 面板恒等式：速率 × LLM 耗时（genMs）= ↓ 下行
+    expect(s.tokensPerSec! * (s.genMs / 1000)).toBeCloseTo(2_465_000, 6);
+  });
+
+  it('父级拆分不可靠（llmMs=0）但派生流时长在 → 该回合凭 genMs 进入速率（子代理生成也是生成）', () => {
+    const toolNoDuration = { ...tool(1, 0), durationMs: undefined };
+    const s = summarizeMessages([
+      toolNoDuration,
+      end(1, { inputTokens: 10, outputTokens: 1_000 }, 20_000, undefined, undefined, 8_000),
+    ]);
+    expect(s.llmMs).toBe(0); // 老数据父级拆分不可靠照旧不折算
+    expect(s.subagentMs).toBe(8_000);
+    expect(s.genMs).toBe(8_000);
+    expect(s.tokensPerSec).toBe(125); // 1000 / 8s
+  });
+
+  it('无 token 入账的回合不累计派生流时长（时长与 token 同批次同集合）', () => {
+    const s = summarizeMessages([
+      end(1, { contextUsed: 80_000, apiCalls: 2 }, 20_000, 10_000, undefined, 5_000),
+    ]);
+    expect(s.calls).toBe(2);
+    expect(s.subagentMs).toBe(0);
+    expect(s.genMs).toBe(0);
+    expect(s.tokensPerSec).toBeUndefined();
   });
 
   it('工具卡耗时：LLM = 墙钟 − 工具耗时；tok/s 不把工具时间当分母', () => {
@@ -731,14 +774,15 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
         usage: { inputTokens: 1_000, outputTokens: 500, cachedInputTokens: 400 },
       }),
     ]);
-  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number }> = {}) => ({
+  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number; genMs: number }> = {}) => ({
     calls: 0,
     input: 0,
     output: 0,
     cached: 0,
+    genMs: 0,
     ...o,
   });
-  const raceOf = (o: Partial<{ sessions: number; calls: number; input: number; output: number; cached: number }> = {}) => ({
+  const raceOf = (o: Partial<{ sessions: number; calls: number; input: number; output: number; cached: number; genMs: number }> = {}) => ({
     sessions: 1,
     calls: 1,
     input: 50,
@@ -746,6 +790,7 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     cached: 0,
     costUsd: 0,
     costPartial: false,
+    genMs: 0,
     ...o,
   });
 
@@ -767,16 +812,17 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(t.fresh).toBe(0);
   });
 
-  it('速率分子取**合并集**下行 ÷ 本会话 llmMs —— 回退成 summary.tokensPerSec（只算自有回合）即红', () => {
+  it('速率分子取**合并集**下行 ÷ 合并集 genMs —— 回退成 summary.tokensPerSec（只算自有回合）即红', () => {
     const s = ownSummary();
     expect(s.tokensPerSec).toBe(50); // 自有：500 / 10s
+    expect(s.genMs).toBe(10_000); // 无派生流 → 退化为 llmMs
     const t = mergeSessionUsageTotals(s, {
       ledger: ledgerOf({ calls: 2, input: 300, output: 100 }),
       race: raceOf(),
     });
     expect(t.tokensPerSec).toBe(62.5); // (500 + 100 + 25) / 10s
-    // 面板可逐位验算的口径：速率 × LLM 耗时 = 「↓ 下行」行本身
-    expect(t.tokensPerSec! * (t.llmMs / 1000)).toBe(t.output);
+    // 面板可逐位验算的口径：速率 × LLM 耗时（genMs 栏）= 「↓ 下行」行本身
+    expect(t.tokensPerSec! * (t.genMs / 1000)).toBe(t.output);
   });
 
   it('台账判据：只有下行/缓存的台账行也算「有量」（旧手机端判据 calls>0||input>0 判无 → 红）', () => {
@@ -793,15 +839,29 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(mergeSessionUsageTotals(ownSummary(), { race: null }).raceActive).toBe(false);
   });
 
-  it('耗时三栏恒等于本会话口径（台账/赛马只回合计值、无逐回合耗时）', () => {
+  it('耗时三栏恒等于本会话口径；genMs 额外并入台账/赛马段（面板 LLM 栏与速率分母读它）', () => {
     const s = ownSummary();
     const t = mergeSessionUsageTotals(s, {
-      ledger: ledgerOf({ calls: 2, input: 300, output: 100 }),
-      race: raceOf(),
+      ledger: ledgerOf({ calls: 2, input: 300, output: 100, genMs: 2_000 }),
+      race: raceOf({ genMs: 500 }),
     });
     expect(t.wallMs).toBe(s.wallMs);
     expect(t.llmMs).toBe(s.llmMs);
     expect(t.toolMs).toBe(s.toolMs);
+    // genMs = 本会话 10s + 台账 2s + 赛马 0.5s = 12.5s（625 / 12.5s = 50 逐位整除）
+    expect(t.genMs).toBe(12_500);
+    expect(t.tokensPerSec).toBe(50);
+    expect(t.tokensPerSec! * (t.genMs / 1000)).toBe(t.output);
+  });
+
+  it('存量回算 backfillGenMs 只进分母不进分子（↓ 行不变），负值按 0 容错（只向少计容错）', () => {
+    const s = ownSummary();
+    const t = mergeSessionUsageTotals(s, { backfillGenMs: 2_500 });
+    expect(t.output).toBe(500); // 分子一个 token 不动
+    expect(t.genMs).toBe(12_500); // 10s + 2.5s
+    expect(t.tokensPerSec).toBe(40); // 500 / 12.5s
+    const neg = mergeSessionUsageTotals(s, { backfillGenMs: -999 });
+    expect(neg.genMs).toBe(10_000);
   });
 
   it('无 LLM 耗时（拆分不可靠）或无下行 → 速率缺省，不落 NaN/Infinity', () => {

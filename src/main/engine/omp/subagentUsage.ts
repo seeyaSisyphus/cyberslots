@@ -55,8 +55,17 @@
  * 起始时刻判定基线：文件出生早于本次启动 = 上一实例已报过（或引擎已折过）→ 从
  * 当前 EOF 起算；本次启动后出生 = 从 0 起算。进程重启后不重复吞旧内容。
  *
+ * ## 生成活跃时长（契约 412：分子里的子代理 token，分母必须含其生成时长）
+ *
+ * omp 从不上报子代理时长，唯一真源是转写行自带的时间戳。每个文件挂一只
+ * `SubagentGenClock`（相邻用量行区间累加 + 超阈值 gap 剔除 + span 保守回退，
+ * 口径见该类注释），随增量采集**同行喂入**、`harvest()` 以 latch 差额与 token
+ * 同批次返回 —— 时长与 token 同集合由构造保证。拿不到任何时间戳 = 不上报
+ * （回落现状，只向少计容错）。存量（基线前旧区间）由 `subagentGenMsFromFiles`
+ * 离线同口径回算补足。
+ *
  * 刻意不做的事（保持本模块纯粹、可单测）：不认识 ACP 事件、不认识回合，
- * 只回答「到目前为止，这些子代理新增了多少、分别属于哪个模型」。
+ * 只回答「到目前为止，这些子代理新增了多少、分别属于哪个模型、新生成活跃了多久」。
  */
 
 import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
@@ -84,11 +93,36 @@ export interface SubagentUsageSample {
   breakdown: UsageBreakdown;
   /** API 调用次数（每个 assistant / model_usage 行 = 一次真实请求）。 */
   calls: number;
+  /** 该行时间戳（ms epoch，由 `entry.timestamp` ISO 串解析）；缺省 = 该行无可用时间戳。 */
+  ts?: number;
 }
+
+/** 子代理「生成活跃时长」相邻区间阈值（ms）：相邻两条**用量行**的时间戳间距 ≤ 此值
+ *  才计入生成时长，超过则判为「子代理在等工具/等调度」剔除（只向少计方向容错）。
+ *
+ * 阈值由本机真实转写分布裁定（2026-10-16 实测 `~/.omp/agent/sessions` 16 个子代理
+ * 文件 / 1123 条用量行 / 1107 个相邻间隔）：min 9ms、p50 5.9s、p90 19.4s、p95 27.0s、
+ * p99 66.6s、max 274.8s；区间分布 [60s,120s) 11 个、[120s,300s) 2 个、≥300s 0 个。
+ * 取 120s：已覆盖 p99 之外仅剩 2 个样本，再大放进来的只能是等待/工具窗口。
+ * 回归锚点见 `subagentUsage.test.ts`（跨阈值两侧的区间必须一进一出）。 */
+export const SUBAGENT_GEN_GAP_THRESHOLD_MS = 120_000;
 
 interface FileState {
   offset: number;
   carry: string;
+  /** 该文件的生成活跃时长钟（与增量采集同行喂入，跨 harvest 桥接）。 */
+  clock: SubagentGenClock;
+  /** 已随 harvest 上报过的时长 latch：时长与 token 同批次、同入口入账，
+   *  增量语义 = max(0, 当前累计 − 本 latch)，进程内幂等（offset 不重读 ⇒ 钟不倒退）。 */
+  reportedGenMs: number;
+}
+
+/** 转写行时间戳（`entry.timestamp` ISO 串 → ms epoch）；无字段/解析失败 = undefined。 */
+function entryTimestampMs(entry: Record<string, unknown>): number | undefined {
+  const raw = entry.timestamp;
+  if (typeof raw !== 'string' || !raw) return undefined;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 /** 解析一行 JSONL → 一条用量记录；非用量行返回 undefined（纯函数，单测直取）。 */
@@ -122,7 +156,70 @@ export function usageSampleFromLine(line: string): SubagentUsageSample | undefin
   // 失败/被拒调用）。引擎自己的 `SingleResult.requests` 把这类 message_end 一并计数，
   // 故只计请求、不建三元组 —— `TurnUsageAccumulator.add` 对零三元组只走 calls 槽，
   // 不产生分账段（Σ段 ≡ 总量 不受影响）。
-  return { model: typeof modelSource === 'string' ? modelSource : '', breakdown, calls: 1 };
+  return { model: typeof modelSource === 'string' ? modelSource : '', breakdown, calls: 1, ts: entryTimestampMs(entry) };
+}
+
+/**
+ * 单文件「生成活跃时长」钟（唯一钳制口径，发射端增量采集与存量离线回算共用
+ * 同一把尺 —— 契约 412）。
+ *
+ * 主口径 = 相邻**用量行**时间戳区间累加：区间 ≤ `SUBAGENT_GEN_GAP_THRESHOLD_MS`
+ * 计入，超过判为等待/工具窗口剔除；时钟回退（d ≤ 0）跳过且锚点不前进（单调
+ * latch，误差只向少计方向）。
+ * 回退 = 可用用量时间戳不足 2 个时（拿不到条间边界），取**一切带时间戳行**的
+ * 整段 span `max(0, last − first)` 作保守估计；连时间戳都没有 = `undefined`
+ * （调用方不上报，回落现状）。
+ */
+export class SubagentGenClock {
+  private genMs = 0;
+  private lastUsageTs: number | undefined;
+  private usageTsCount = 0;
+  private spanFirst: number | undefined;
+  private spanLast: number | undefined;
+
+  /** 喂一行原始转写文本；返回该行的用量样本（非用量行 = undefined，其时间戳
+   *  仍进 span 回退池）。残行/坏行整体忽略（与采集侧的跳过语义一致）。 */
+  observeLine(line: string): SubagentUsageSample | undefined {
+    const sample = usageSampleFromLine(line);
+    const ts = sample ? sample.ts : entryTimestampMsFromLine(line);
+    if (ts !== undefined) {
+      if (this.spanFirst === undefined || ts < this.spanFirst) this.spanFirst = ts;
+      if (this.spanLast === undefined || ts > this.spanLast) this.spanLast = ts;
+    }
+    if (sample?.ts !== undefined) {
+      this.usageTsCount += 1;
+      const prev = this.lastUsageTs;
+      if (prev !== undefined) {
+        const d = sample.ts - prev;
+        if (d > 0) {
+          if (d <= SUBAGENT_GEN_GAP_THRESHOLD_MS) this.genMs += d;
+          this.lastUsageTs = sample.ts;
+        }
+        // d <= 0 = 时钟回退：跳过且不推进锚点（单调 latch）。
+      } else {
+        this.lastUsageTs = sample.ts;
+      }
+    }
+    return sample;
+  }
+
+  /** 当前累计生成活跃时长（ms）；无任何可用时间戳 = undefined（不上报）。 */
+  totalMs(): number | undefined {
+    if (this.usageTsCount >= 2) return this.genMs;
+    if (this.spanFirst !== undefined && this.spanLast !== undefined) return Math.max(0, this.spanLast - this.spanFirst);
+    return undefined;
+  }
+}
+
+/** 非用量行的时间戳解析（span 回退池用；解析失败/无字段 = undefined）。 */
+function entryTimestampMsFromLine(line: string): number | undefined {
+  const trimmed = line.trim();
+  if (!trimmed) return undefined;
+  try {
+    return entryTimestampMs(JSON.parse(trimmed) as Record<string, unknown>);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -204,6 +301,15 @@ export function readRange(path: string, from: number, to: number): { text: strin
   }
 }
 
+/** 一次采集的产出：token 增量样本 + 同批次生成活跃时长增量（ms）。
+ *  两者出自同一批新读字节 —— 时长与 token 同批次、同入口入账由构造保证
+ * （契约 412：哪批 token 进哪个回合，其时长就进哪个回合）。 */
+export interface SubagentHarvest {
+  samples: SubagentUsageSample[];
+  /** 本次新增的子代理生成活跃时长（ms；各文件 delta 之和，latch 幂等）。 */
+  durationMs: number;
+}
+
 /**
  * 异步子代理用量采集器（每个 adapter 实例一个）。
  *
@@ -267,12 +373,13 @@ export class SubagentUsageTracker {
     }
   }
 
-  /** 采集增量（幂等推进 offset；无新增返回空数组）。 */
-  harvest(): SubagentUsageSample[] {
-    if (this.harvestable.size === 0) return [];
+  /** 采集增量（幂等推进 offset；无新增返回空批次）。 */
+  harvest(): SubagentHarvest {
+    if (this.harvestable.size === 0) return { samples: [], durationMs: 0 };
     if (!this.root) this.root = this.resolveRoot(); // 目录惰性落盘：命中前每次重试
-    if (!this.root) return [];
+    if (!this.root) return { samples: [], durationMs: 0 };
     const samples: SubagentUsageSample[] = [];
+    let durationMs = 0;
     for (const path of this.collectFiles(this.root)) {
       const stat = statSafe(path);
       if (!stat) continue;
@@ -281,8 +388,10 @@ export class SubagentUsageTracker {
         // 首见基线：本次实例启动后出生的文件从 0 采（全新内容）；更早出生的从
         // 当前 EOF 采（既有内容归上一实例/引擎，重复采集即双计）。birthtime 不可用
         // （个别文件系统返回 0）时退回 mtime 判定 —— 两向都只可能少计。
+        // 时长同挂这条基线：基线前的旧区间本实例整段不读，自然不会重吞（其存量
+        // 由读侧回算通道补，见 SessionManager 的 backfillGenMs）。
         const bornBeforeStart = stat.birthtimeMs > 0 ? stat.birthtimeMs < this.startedAt : stat.mtimeMs < this.startedAt;
-        state = { offset: bornBeforeStart ? stat.size : 0, carry: '' };
+        state = { offset: bornBeforeStart ? stat.size : 0, carry: '', clock: new SubagentGenClock(), reportedGenMs: 0 };
         this.files.set(path, state);
       }
       if (stat.size <= state.offset) continue;
@@ -295,11 +404,21 @@ export class SubagentUsageTracker {
       const lines = text.split('\n');
       state.carry = text.endsWith('\n') ? '' : (lines.pop() ?? '');
       for (const line of lines) {
-        const sample = usageSampleFromLine(line);
+        const sample = state.clock.observeLine(line);
         if (sample) samples.push(sample);
       }
+      // 时长增量与 token 同批次出账：latch 差额法，进程重启后旧内容被基线跳过、
+      // 不倒退不重吞；主口径(span→相邻区间)切换导致总额回落时 delta 夹 0（少计方向）。
+      const total = state.clock.totalMs();
+      if (total !== undefined) {
+        const delta = Math.max(0, total - state.reportedGenMs);
+        if (delta > 0) {
+          state.reportedGenMs = total;
+          durationMs += delta;
+        }
+      }
     }
-    return samples;
+    return { samples, durationMs };
   }
 
   /** 清空台账（适配器销毁）。 */
@@ -321,4 +440,46 @@ export class SubagentUsageTracker {
     }
     return out;
   }
+}
+
+/**
+ * 存量回算（只读、离线）：对会话 artifacts 目录下**现存的全部**子代理转写文件，
+ * 用与发射端完全同一把尺（`SubagentGenClock`）求生成活跃时长总和。
+ *
+ * 与在线采集的分工：在线侧按实例基线只采增量（进程重启不重吞），本函数全量重读 ——
+ * 调用方（SessionManager 的 backfillGenMs）负责从中减去已被消息/台账覆盖的部分，
+ * 双通道因此不双计。文件已清理 / 无时间戳 / 正在写的残行一律只向 0 收敛（不造假）。
+ */
+export function subagentGenMsFromFiles(root: string): number {
+  const files: string[] = [];
+  collectJsonl(root, 0, files);
+  let total = 0;
+  for (const path of files) {
+    const stat = statSafe(path);
+    if (!stat || stat.size <= 0) continue;
+    const chunk = readRange(path, 0, stat.size);
+    if (!chunk || chunk.consumed <= 0) continue;
+    const lines = chunk.text.split('\n');
+    // 与发射端同口径：末段无换行 = 引擎正在写，残行整段丢弃。
+    if (!chunk.text.endsWith('\n')) lines.pop();
+    const clock = new SubagentGenClock();
+    for (const line of lines) clock.observeLine(line);
+    total += clock.totalMs() ?? 0;
+  }
+  return total;
+}
+
+/** 存量回算的缓存指纹：目录下全部 `*.jsonl` 的 `路径:size:mtimeMs` 汇总串 ——
+ *  文件增长 / 新增 / 清理 / 改写都会改变它（内容与落盘时刻任一变化即失效重算）。
+ *  目录不存在或无可读文件返回 `undefined`（调用方对否定结果**不缓存**，下次重试）。 */
+export function subagentFilesFingerprint(root: string): string | undefined {
+  const files: string[] = [];
+  collectJsonl(root, 0, files);
+  if (files.length === 0) return undefined;
+  const parts: string[] = [];
+  for (const path of files.sort()) {
+    const stat = statSafe(path);
+    if (stat) parts.push(`${path}:${stat.size}:${stat.mtimeMs}`);
+  }
+  return parts.length > 0 ? parts.join('|') : undefined;
 }

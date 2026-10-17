@@ -1,5 +1,5 @@
 /**
- * subagentUsage 单测：omp **异步** task 子代理用量的采集口径。
+ * subagentUsage 单测：omp **异步** task 子代理用量的采集口径 + 生成活跃时长钟。
  *
  * 回归锚点（每条都对应一个真实缺口/踩坑）：
  *  ① 逐行解析口径 —— 归一后的 `inputTokens` = input + cacheRead + cacheWrite、
@@ -11,17 +11,29 @@
  *     双计比漏计更坏（引擎的折叠会经 `res.usage` 落进正式回合行）；
  *  ⑤ 无 `async.state === 'running'` 的帧不登记（`async.enabled=false` / 无 job
  *     manager 的形态，那两类引擎也已折过）；
- *  ⑥ 首见文件基线：实例启动前出生的文件从 EOF 采（重启不重吞），启动后出生的从 0 采。
+ *  ⑥ 首见文件基线：实例启动前出生的文件从 EOF 采（重启不重吞），启动后出生的从 0 采；
+ *  ⑦ 生成活跃时长（契约 412）：相邻用量行区间 ≤ 阈值计入、超阈值 gap 剔除、
+ *     时钟回退跳过且锚点不前进；时长与 token 同批次同入口（latch 差额），
+ *     重启基线外存量由读侧回算通道补（`subagentGenMsFromFiles` 同一把尺）。
  *
  * 全部用临时目录 + 真实 JSONL 行（形状取自本机真实 store，不 mock 文件系统）。
  */
 import { mkdir, mkdtemp, rm, appendFile, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { SubagentUsageTracker, ompSubagentRoot, usageSampleFromLine } from './subagentUsage';
+import { ompSessionSlug } from '../codec/ompCodec';
+import {
+  SUBAGENT_GEN_GAP_THRESHOLD_MS,
+  SubagentGenClock,
+  SubagentUsageTracker,
+  ompSubagentRoot,
+  subagentFilesFingerprint,
+  subagentGenMsFromFiles,
+  usageSampleFromLine,
+} from './subagentUsage';
 
 const dirs: string[] = [];
 
@@ -45,6 +57,8 @@ function assistantLine(opts: {
   output: number;
   cacheRead?: number;
   cacheWrite?: number;
+  /** 覆盖行时间戳（ISO 串；默认固定值）。时长用例靠它排区间。 */
+  ts?: string;
 }): string {
   const cacheRead = opts.cacheRead ?? 0;
   const cacheWrite = opts.cacheWrite ?? 0;
@@ -52,7 +66,7 @@ function assistantLine(opts: {
     type: 'message',
     id: 'x',
     parentId: 'y',
-    timestamp: '2026-09-23T03:04:30.124Z',
+    timestamp: opts.ts ?? '2026-09-23T03:04:30.124Z',
     message: {
       role: 'assistant',
       content: [{ type: 'text', text: 'hi' }],
@@ -66,6 +80,17 @@ function assistantLine(opts: {
         totalTokens: opts.input + opts.output + cacheRead + cacheWrite,
       },
     },
+  })}\n`;
+}
+
+/** 一条**非用量**但带时间戳的转写行（span 回退池成员；用量行计数不含它）。 */
+function userLine(ts: string): string {
+  return `${JSON.stringify({
+    type: 'message',
+    id: 'u',
+    parentId: 'x',
+    timestamp: ts,
+    message: { role: 'user', content: [{ type: 'text', text: 'go' }] },
   })}\n`;
 }
 
@@ -125,14 +150,14 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
     tracker.begin(Date.now() - 60_000);
     tracker.observe('tc-1', asyncReceipt(['Review']), true);
 
-    const first = tracker.harvest();
+    const first = tracker.harvest().samples;
     expect(first).toHaveLength(1);
     expect(first[0]?.breakdown.inputTokens).toBe(12731 + 1536);
     // 无新增 → 空（offset 已推进；重复采集会让同一批 token 入两次账）
-    expect(tracker.harvest()).toEqual([]);
+    expect(tracker.harvest().samples).toEqual([]);
 
     await appendFile(file, assistantLine({ input: 1665, output: 151, cacheRead: 14208 }));
-    const second = tracker.harvest();
+    const second = tracker.harvest().samples;
     expect(second).toHaveLength(1);
     expect(second[0]?.breakdown).toEqual({ inputTokens: 1665 + 14208, cachedInputTokens: 14208, outputTokens: 151 });
     tracker.clear();
@@ -146,10 +171,10 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
     const tracker = new SubagentUsageTracker(() => root);
     tracker.begin(Date.now() - 60_000);
     tracker.observe('tc-1', asyncReceipt(['Review']), true);
-    expect(tracker.harvest()).toEqual([]); // 半行不是数据
+    expect(tracker.harvest().samples).toEqual([]); // 半行不是数据
 
     await writeFile(file, full); // 引擎把这一行写完了
-    const after = tracker.harvest();
+    const after = tracker.harvest().samples;
     expect(after).toHaveLength(1);
     expect(after[0]?.breakdown).toEqual({ inputTokens: 100, cachedInputTokens: 0, outputTokens: 10 });
     tracker.clear();
@@ -167,7 +192,7 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
     // 拉黑是**永久**的：此后任何迟到的 running/空 results 帧都不得把它招回来
     // （同步半程返回后，同一调用的后续帧仍可能带 async.running）。
     tracker.observe('tc-sync', asyncReceipt(['Blocking']), true);
-    expect(tracker.harvest()).toEqual([]);
+    expect(tracker.harvest().samples).toEqual([]);
     tracker.clear();
   });
 
@@ -177,7 +202,7 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
     const tracker = new SubagentUsageTracker(() => root);
     tracker.begin(Date.now() - 60_000);
     tracker.observe('tc-inline', { progress: [{ id: 'Inline' }] }, false);
-    expect(tracker.harvest()).toEqual([]);
+    expect(tracker.harvest().samples).toEqual([]);
     tracker.clear();
   });
 
@@ -189,9 +214,9 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
     const tracker = new SubagentUsageTracker(() => root);
     tracker.begin(Date.now() + 60_000); // 基线晚于文件出生 → 既有内容不计
     tracker.observe('tc-1', asyncReceipt(['Old']), true);
-    expect(tracker.harvest()).toEqual([]);
+    expect(tracker.harvest().samples).toEqual([]);
     await appendFile(file, assistantLine({ input: 30, output: 3 }));
-    expect(tracker.harvest()[0]?.breakdown).toEqual({ inputTokens: 30, cachedInputTokens: 0, outputTokens: 3 });
+    expect(tracker.harvest().samples[0]?.breakdown).toEqual({ inputTokens: 30, cachedInputTokens: 0, outputTokens: 3 });
     tracker.clear();
   });
 
@@ -201,7 +226,7 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
     const tracker = new SubagentUsageTracker(() => root);
     tracker.begin(Date.now() - 60_000);
     tracker.observe('tc-2', asyncReceipt(['New']), true);
-    expect(tracker.harvest()[0]?.breakdown).toEqual({ inputTokens: 55, cachedInputTokens: 0, outputTokens: 5 });
+    expect(tracker.harvest().samples[0]?.breakdown).toEqual({ inputTokens: 55, cachedInputTokens: 0, outputTokens: 5 });
     tracker.clear();
   });
 
@@ -213,7 +238,7 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
       return root;
     });
     tracker.begin();
-    expect(tracker.harvest()).toEqual([]);
+    expect(tracker.harvest().samples).toEqual([]);
     expect(resolved).toBe(0);
     tracker.clear();
   });
@@ -227,7 +252,7 @@ describe('SubagentUsageTracker（增量 / 防双计 / 基线）', () => {
     const tracker = new SubagentUsageTracker(() => root);
     tracker.begin(Date.now() - 60_000);
     tracker.observe('tc-1', asyncReceipt(['Parent']), true);
-    const samples = tracker.harvest();
+    const samples = tracker.harvest().samples;
     expect(samples).toHaveLength(2);
     expect(samples.reduce((n, s) => n + s.breakdown.inputTokens, 0)).toBe(30);
     tracker.clear();
@@ -245,13 +270,183 @@ describe('ompSubagentRoot（会话 artifacts 目录定位）', () => {
   it('按 <stamp>_<sessionId> 后缀认目录（时间戳只有引擎知道，不自己拼）', async () => {
     const agentDir = await makeDir();
     const sessionId = '01a0cbd6-b9ef-7214-9471-e076413070a5';
-    // 真实布局：<agentDir>/sessions/<slug>/<stamp>_<sessionId>/
-    const slugDir = path.join(agentDir, 'sessions', '--D--fake--');
+    // 真实布局：<agentDir>/sessions/<slug>/<stamp>_<sessionId>/。
+    // slug 由 ompSessionSlug 按平台规则产出（'D:\fake' 这类 Windows 式盘符路径只在
+    // Windows 上才编码成 '--D--fake--'；Linux 上它是相对路径、走另一分支）—— 本用例
+    // 锚的是「后缀认目录」而不是 slug 文本，故与生产同源计算，不手拼平台相关字面量。
+    const cwd = 'D:\\fake';
+    const slugDir = path.join(agentDir, 'sessions', ompSessionSlug(cwd, homedir(), tmpdir()));
     await mkdir(path.join(slugDir, `2026-09-23T01-17-22-287Z_${sessionId}`), { recursive: true });
-    expect(ompSubagentRoot('D:\\fake', sessionId, { PI_CODING_AGENT_DIR: agentDir })).toBe(
+    expect(ompSubagentRoot(cwd, sessionId, { PI_CODING_AGENT_DIR: agentDir })).toBe(
       path.join(slugDir, `2026-09-23T01-17-22-287Z_${sessionId}`),
     );
     // 别的会话 id 认不到本目录
-    expect(ompSubagentRoot('D:\\fake', '00000000-0000-7000-8000-000000000000', { PI_CODING_AGENT_DIR: agentDir })).toBeUndefined();
+    expect(ompSubagentRoot(cwd, '00000000-0000-7000-8000-000000000000', { PI_CODING_AGENT_DIR: agentDir })).toBeUndefined();
+  });
+});
+
+describe('SubagentGenClock（生成活跃时长：主口径 + span 回退）', () => {
+  const T0 = Date.parse('2026-09-23T03:00:00.000Z');
+  const iso = (ms: number): string => new Date(T0 + ms).toISOString();
+
+  it('时间戳解析：用量行带 ts；无 timestamp 的用量行样本在、ts 缺省', () => {
+    expect(usageSampleFromLine(assistantLine({ input: 1, output: 1 }).trim())?.ts).toBe(
+      Date.parse('2026-09-23T03:04:30.124Z'),
+    );
+    const noTs = JSON.stringify({ type: 'message', message: { role: 'assistant', usage: { input: 1, output: 1 } } });
+    const s = usageSampleFromLine(noTs);
+    expect(s?.calls).toBe(1);
+    expect(s?.ts).toBeUndefined();
+  });
+
+  it('主口径：相邻用量行区间累加，超阈值 gap 剔除（阈值两侧一进一出）', () => {
+    const clock = new SubagentGenClock();
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(0) }));
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(5_000) })); // +5s 计
+    // gap = 阈值 + 1ms：判为等待/工具窗口，剔除
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(5_000 + SUBAGENT_GEN_GAP_THRESHOLD_MS + 1) }));
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(5_000 + SUBAGENT_GEN_GAP_THRESHOLD_MS + 1 + 10_000) })); // +10s 计
+    expect(clock.totalMs()).toBe(15_000);
+  });
+
+  it('阈值边界逐毫秒：gap == 阈值计入、gap == 阈值 + 1 剔除', () => {
+    const inside = new SubagentGenClock();
+    inside.observeLine(assistantLine({ input: 1, output: 1, ts: iso(0) }));
+    inside.observeLine(assistantLine({ input: 1, output: 1, ts: iso(SUBAGENT_GEN_GAP_THRESHOLD_MS) }));
+    expect(inside.totalMs()).toBe(SUBAGENT_GEN_GAP_THRESHOLD_MS);
+    const outside = new SubagentGenClock();
+    outside.observeLine(assistantLine({ input: 1, output: 1, ts: iso(0) }));
+    outside.observeLine(assistantLine({ input: 1, output: 1, ts: iso(SUBAGENT_GEN_GAP_THRESHOLD_MS + 1) }));
+    expect(outside.totalMs()).toBe(0);
+  });
+
+  it('时钟回退（d ≤ 0）：跳过且锚点不前进，后续正区间仍按旧锚点计', () => {
+    const clock = new SubagentGenClock();
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(10_000) }));
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(4_000) })); // 回退：跳过
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(12_000) })); // 锚点仍是 10s → +2s
+    expect(clock.totalMs()).toBe(2_000);
+  });
+
+  it('span 回退：可用用量时间戳不足 2 个时取一切带时间戳行的 max(0, last − first)', () => {
+    const clock = new SubagentGenClock();
+    clock.observeLine(userLine(iso(0)));
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(30_000) })); // 唯一用量行
+    clock.observeLine(userLine(iso(45_000)));
+    expect(clock.totalMs()).toBe(45_000);
+    // 主口径一旦可用（≥2 个用量时间戳），span 让位（30s → 50s = 20s）
+    clock.observeLine(assistantLine({ input: 1, output: 1, ts: iso(50_000) }));
+    expect(clock.totalMs()).toBe(20_000);
+  });
+
+  it('全文件无时间戳 = undefined（调用方不上报，回落现状）', () => {
+    const clock = new SubagentGenClock();
+    clock.observeLine('{"type":"message","message":{"role":"assistant","usage":{"input":1,"output":1}}}');
+    clock.observeLine('{"type":"message","message":{"role":"user","content":[]}}');
+    expect(clock.totalMs()).toBeUndefined();
+  });
+});
+
+describe('SubagentUsageTracker（时长与 token 同批次同入口）', () => {
+  const T0 = Date.parse('2026-09-23T03:00:00.000Z');
+  const iso = (ms: number): string => new Date(T0 + ms).toISOString();
+
+  it('时长随 token 同批次返回；连采两次时长不重复（latch），增量只报新区间', async () => {
+    const root = await makeDir();
+    const file = path.join(root, 'Bg.jsonl');
+    await writeFile(file, assistantLine({ input: 10, output: 1, ts: iso(0) }) + assistantLine({ input: 10, output: 1, ts: iso(8_000) }));
+    const tracker = new SubagentUsageTracker(() => root);
+    tracker.begin(Date.now() - 60_000);
+    tracker.observe('tc-1', asyncReceipt(['Bg']), true);
+    const first = tracker.harvest();
+    expect(first.samples).toHaveLength(2);
+    expect(first.durationMs).toBe(8_000);
+    // 无新增 → token 与时长同为空（latch：重复采集会把同一段时长入两次账）
+    const again = tracker.harvest();
+    expect(again.samples).toEqual([]);
+    expect(again.durationMs).toBe(0);
+    await appendFile(file, assistantLine({ input: 10, output: 1, ts: iso(20_000) }));
+    const more = tracker.harvest();
+    expect(more.samples).toHaveLength(1);
+    expect(more.durationMs).toBe(12_000); // 20s − 8s
+    tracker.clear();
+  });
+
+  it('重启基线：启动前出生的文件其存量区间不重吞（存量由读侧回算通道补）', async () => {
+    const root = await makeDir();
+    const file = path.join(root, 'Old.jsonl');
+    await writeFile(file, assistantLine({ input: 10, output: 1, ts: iso(0) }) + assistantLine({ input: 10, output: 1, ts: iso(8_000) }));
+    const tracker = new SubagentUsageTracker(() => root);
+    tracker.begin(Date.now() + 60_000); // 基线晚于文件出生 → 既有内容与存量区间都不计
+    tracker.observe('tc-1', asyncReceipt(['Old']), true);
+    const first = tracker.harvest();
+    expect(first.samples).toEqual([]);
+    expect(first.durationMs).toBe(0);
+    // 新行落盘：钟从首个新时间戳起锚（不产横跨基线的伪区间）
+    await appendFile(file, assistantLine({ input: 10, output: 1, ts: iso(100_000) }));
+    await appendFile(file, assistantLine({ input: 10, output: 1, ts: iso(103_000) }));
+    const more = tracker.harvest();
+    expect(more.samples).toHaveLength(2);
+    expect(more.durationMs).toBe(3_000);
+    tracker.clear();
+  });
+
+  it('残行不产时长：半行挂着时只认已收完整的行，补齐后区间到账', async () => {
+    const root = await makeDir();
+    const file = path.join(root, 'Frag.jsonl');
+    const l1 = assistantLine({ input: 10, output: 1, ts: iso(0) });
+    const l2 = assistantLine({ input: 10, output: 1, ts: iso(8_000) });
+    await writeFile(file, l1 + l2.slice(0, Math.floor(l2.length / 2)));
+    const tracker = new SubagentUsageTracker(() => root);
+    tracker.begin(Date.now() - 60_000);
+    tracker.observe('tc-1', asyncReceipt(['Frag']), true);
+    const first = tracker.harvest();
+    expect(first.samples).toHaveLength(1);
+    expect(first.durationMs).toBe(0); // 单点时间戳 span = 0
+    await appendFile(file, l2.slice(Math.floor(l2.length / 2)));
+    const second = tracker.harvest();
+    expect(second.samples).toHaveLength(1);
+    expect(second.durationMs).toBe(8_000);
+    tracker.clear();
+  });
+});
+
+describe('subagentGenMsFromFiles / subagentFilesFingerprint（存量回算，与发射端同一把尺）', () => {
+  const T0 = Date.parse('2026-09-23T03:00:00.000Z');
+  const iso = (ms: number): string => new Date(T0 + ms).toISOString();
+
+  it('目录缺失/空目录 = 0 且指纹 undefined（不造假）', async () => {
+    const root = await makeDir();
+    expect(subagentGenMsFromFiles(root)).toBe(0);
+    expect(subagentFilesFingerprint(root)).toBeUndefined();
+    expect(subagentGenMsFromFiles(path.join(root, 'nope'))).toBe(0);
+    expect(subagentFilesFingerprint(path.join(root, 'nope'))).toBeUndefined();
+  });
+
+  it('全量求和 = 同口径逐文件钟之和（含孙代目录与超阈值剔除）', async () => {
+    const root = await makeDir();
+    await writeFile(
+      path.join(root, 'A.jsonl'),
+      assistantLine({ input: 10, output: 1, ts: iso(0) }) +
+        assistantLine({ input: 10, output: 1, ts: iso(8_000) }) +
+        // 超阈值 gap 剔除（与发射端同一把尺：同样剔除）
+        assistantLine({ input: 10, output: 1, ts: iso(8_000 + SUBAGENT_GEN_GAP_THRESHOLD_MS + 60_000) }),
+    );
+    const sub = path.join(root, 'A', 'sub');
+    await mkdir(sub, { recursive: true });
+    // B：仅 1 个用量时间戳 → span 回退（30s − 0s）
+    await writeFile(path.join(sub, 'B.jsonl'), userLine(iso(0)) + assistantLine({ input: 5, output: 1, ts: iso(30_000) }));
+    expect(subagentGenMsFromFiles(root)).toBe(8_000 + 30_000);
+  });
+
+  it('指纹随内容增长变化、不变则稳定（回算缓存判据）', async () => {
+    const root = await makeDir();
+    const file = path.join(root, 'A.jsonl');
+    await writeFile(file, assistantLine({ input: 10, output: 1, ts: iso(0) }));
+    const fp1 = subagentFilesFingerprint(root);
+    expect(fp1).toBeDefined();
+    expect(subagentFilesFingerprint(root)).toBe(fp1);
+    await appendFile(file, assistantLine({ input: 10, output: 1, ts: iso(5_000) }));
+    expect(subagentFilesFingerprint(root)).not.toBe(fp1);
   });
 });

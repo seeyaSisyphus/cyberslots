@@ -373,6 +373,11 @@ export class OpencodeAdapter implements EngineAdapter {
    *
    *  契约：**只存已归一的量**（`normalizeBreakdown` 对加法不成立，见 turnUsage.ts:129）。 */
   private readonly backgroundUsage = new TurnUsageAccumulator();
+  /** 携带池同行的**派生流生成时长**（ms）：进池的 step 区间时长随 token 同批累计，
+   *  `takeBackgroundUsage()` 一并带出（台账行 `genMs`）。与事件通道互斥 ——
+   *  回合在途的 step 时长走 `usage.subagent-duration` 事件（tracker 落 turn_end
+   *  的 `subagentDurationMs`），只有进池批次才累计到这里，同批时长只走一条道。 */
+  private backgroundDurationMs = 0;
   /**
    * 引擎会**异步**确认 steer 真正被消费（`session.inbox.delivered`）→ 见 `steer()`。
    *
@@ -1929,8 +1934,9 @@ export class OpencodeAdapter implements EngineAdapter {
       view.sawStepUsage = true;
       // 计算子代理该步骤的输出时长（从上次 step 开始到此刻）并发射事件供 tracker 汇总
       const now = Date.now();
+      let stepDuration = 0;
       if (view.stepStartMs) {
-        const stepDuration = now - view.stepStartMs;
+        stepDuration = now - view.stepStartMs;
         if (stepDuration > 0) {
           this.emit({
             type: 'usage.subagent-duration',
@@ -1940,6 +1946,9 @@ export class OpencodeAdapter implements EngineAdapter {
         }
       }
       view.stepStartMs = now;
+      this.bookChildUsage(view, raw, stepDuration);
+      void d.cost;
+      return;
     }
     this.bookChildUsage(view, raw);
     void d.cost;
@@ -1954,6 +1963,10 @@ export class OpencodeAdapter implements EngineAdapter {
   private bookChildUsage(
     view: ChildSubagentView,
     raw: { input: number; cacheRead: number; cacheWrite: number; output: number },
+    /** 本批 token 对应的 step 生成时长（ms；`session.step.ended` 实测区间）。
+     *  仅进携带池分支消费（在途回合的时长已由 `usage.subagent-duration` 事件承担，
+     *  两条道互斥、同批不双计）。 */
+    stepDurationMs = 0,
   ): void {
     if (this.turnStartedAt) {
       this.turnUsage.addRaw(raw, { calls: 1, model: view.model });
@@ -1962,6 +1975,7 @@ export class OpencodeAdapter implements EngineAdapter {
       // 父回合已收尾：账已被 finish() 取空，直接入账会被下回合 reset() 清掉 ——
       // 故**携带**到 `backgroundUsage`，由 takeBackgroundUsage() 冲进兜底台账。
       this.backgroundUsage.addRaw(raw, { calls: 1, model: view.model });
+      if (stepDurationMs > 0) this.backgroundDurationMs += stepDurationMs;
       log.info('engine.opencode', 'child usage carried past turn end (will be flushed to ledger)', {
         toolCallId: view.toolCallId,
       });
@@ -2704,14 +2718,19 @@ export class OpencodeAdapter implements EngineAdapter {
   takeBackgroundUsage(): UsageInfo | undefined {
     const u = this.backgroundUsage.finish();
     if (!u) return undefined;
+    const durationMs = this.backgroundDurationMs;
     this.backgroundUsage.reset();
+    this.backgroundDurationMs = 0;
     log.info('engine.opencode', 'background subagent usage taken for ledger flush', {
       inputTokens: u.inputTokens,
       outputTokens: u.outputTokens,
       cachedInputTokens: u.cachedInputTokens ?? 0,
       apiCalls: u.apiCalls ?? 0,
+      durationMs,
     });
-    return u;
+    // 时长随本批 token 同批带出（SessionManager 落台账行 `genMs`）；无真值时长
+    // 的旧路径（差分兜底）自然为 0 → 不带字段，只向少计容错。
+    return durationMs > 0 ? { ...u, durationMs } : u;
   }
 
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {

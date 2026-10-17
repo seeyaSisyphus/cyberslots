@@ -58,6 +58,13 @@
  * adapters via a new event type 'usage.subagent-duration' at step boundaries. The adapter
  * must sum up all step intervals that produced output tokens and report them back to the
  * tracker at turn.ended. The tracker adds this to outputDurationMs at finish().
+ *
+ * 2026-10-16（契约 412 扩面）：`finish()` 同时把纯派生流时长单列透出为
+ * `subagentMs` → turn.ended/turn_end 的 `subagentDurationMs`。`outputDurationMs`
+ * 语义不变（= 父级输出流 + 派生流，单回合 tip 零回归）；会话用量面板的
+ * 「LLM 耗时 / 生成速率」分母改由 `genMs = llmMs + ΣsubagentDurationMs(+台账/赛马)`
+ * 承担（见 @shared/usageSummary）——面板**不消费** `outputDurationMs`（其含主线
+ * 时长，会与 llmMs 双计）。
  */
 
 import type { EngineEvent } from '@shared/types';
@@ -216,8 +223,11 @@ export class TurnOutputDurationTracker {
       }
       case 'turn.ended': {
         const measured = this.finish();
-        if (measured === undefined || event.outputDurationMs !== undefined) return event;
-        return { ...event, outputDurationMs: measured };
+        if (measured === undefined) return event;
+        // 派生流时长单列透出（>0 才带）：面板 genMs 口径的消息通道来源。
+        const sub = measured.subagentMs > 0 ? { subagentDurationMs: measured.subagentMs } : undefined;
+        if (event.outputDurationMs !== undefined) return { ...event, ...sub };
+        return { ...event, outputDurationMs: measured.outputDurationMs, ...sub };
       }
       default:
         return event;
@@ -270,11 +280,14 @@ export class TurnOutputDurationTracker {
     clock.cumulativeSubagentMs += event.durationMs;
   }
 
-  private finish(): number | undefined {
+  /** 收尾测量：`outputDurationMs` 语义不变（父级输出流 + 派生流，tip 口径），
+   *  `subagentMs` 是纯派生流时长的单列透出（面板 genMs 用，互不双计）。 */
+  private finish(): { outputDurationMs: number; subagentMs: number } | undefined {
     if (!this.clock) return undefined;
     this.closeSegment(this.clock);
-    const total = this.clock.totalMs + this.clock.cumulativeSubagentMs;
+    const subagentMs = this.clock.cumulativeSubagentMs;
+    const total = this.clock.totalMs + subagentMs;
     this.clock = undefined;
-    return total > 0 ? total : undefined;
+    return total > 0 ? { outputDurationMs: total, subagentMs } : undefined;
   }
 }

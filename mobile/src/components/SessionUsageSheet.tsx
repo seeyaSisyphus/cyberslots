@@ -85,12 +85,16 @@ export function SessionUsageSheet({
   // 面板合计的唯一算术在 @shared/usageSummary（mergeSessionUsageTotals，与桌面
   // SessionUsageChip 同源，端内不再自持一份求和）：本会话自有回合 + 台账兜底
   // （中断/已回退回合，无 turn_end 行）+ 赛马归并（本对话作为宿主的全部角色会话
-  // 消耗）三源合并。台账/赛马只贡献计数与 token（无耗时数据），故墙钟 / LLM /
-  // 工具三栏恒等于本会话口径；生成速率在**合并集**上重算 —— 分子与「↓ 下行」同一
-  // 集合、分母与「LLM 耗时」同一只钟，「速率 × LLM 耗时 = ↓」可逐位验算。
+  // 消耗）三源合并。生成速率在**合并集**上重算 —— 分子与「↓ 下行」同一集合、
+  // 分母与「LLM 耗时」同一只钟（genMs = 父级 llmMs + 派生流实测时长 + 台账/赛马
+  // genMs + 存量回算），「速率 × LLM 耗时 = ↓」可逐位验算。
   const ledgerAgg = cost?.ledger;
   const raceAgg = cost?.race;
-  const totals = mergeSessionUsageTotals(summary, { ledger: ledgerAgg, race: raceAgg });
+  const totals = mergeSessionUsageTotals(summary, {
+    ledger: ledgerAgg,
+    race: raceAgg,
+    backfillGenMs: cost?.backfillGenMs,
+  });
   const hasRace = totals.raceActive;
   const showRaceCost = hasRace && ((raceAgg?.costUsd ?? 0) > 0 || raceAgg?.costPartial === true);
   const totalCalls = totals.calls;
@@ -290,7 +294,7 @@ export function SessionUsageSheet({
                 </div>
                 <div className="mt-1.5 flex items-baseline justify-between">
                   <span className="font-mono text-[16px] font-semibold text-ink tabular-nums">
-                    {fmtDurationUsage(totals.llmMs)}
+                    {fmtDurationUsage(totals.genMs)}
                   </span>
                 </div>
               </div>
@@ -314,10 +318,10 @@ export function SessionUsageSheet({
                 </div>
               </div>
 
-              {/* 5. 计时口径（全宽）：墙钟合计（LLM / 工具两栏的对照基准，
-                  llmMs + toolMs ≤ wallMs 恒成立）+ 生成速率（与桌面同款口径说明：
-                  分子 = 「↓ 下行」同一集合、分母 = 上面这只 LLM 钟）。
-                  台账/赛马无耗时数据，这两行只覆盖本会话引擎上报的回合 */}
+              {/* 5. 计时口径（全宽）：墙钟合计（对照基准 —— 并行派生流的 genMs
+                  按串行累加、可超墙钟，故 LLM + 工具 与墙钟之间无不立等式宣示）+
+                  生成速率（与桌面同款口径：分子 = 「↓ 下行」同一集合、分母 = 上面
+                  这只 LLM 钟 genMs）。台账/赛马段无逐回合墙钟与工具耗时。 */}
               <div
                 className="col-span-2 rounded-2xl border p-3"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
@@ -328,7 +332,6 @@ export function SessionUsageSheet({
                     <span>{t('sessUsageWall')}</span>
                   </div>
                   <div className="flex items-baseline gap-2">
-                    <span className="text-[10.5px] font-mono text-ink-faint">{t('sessUsageWallHint')}</span>
                     <span className="font-mono text-[16px] font-semibold text-ink tabular-nums">
                       {fmtDurationUsage(totals.wallMs)}
                     </span>

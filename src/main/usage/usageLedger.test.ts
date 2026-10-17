@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { UsageLedger, type UsageLedgerEntry, type UsageRow } from './usageLedger';
+import { UsageLedger, usageRowFpVariants, type UsageLedgerEntry, type UsageRow } from './usageLedger';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -104,5 +104,39 @@ describe('UsageLedger', () => {
     await ledger.flush();
     const ids = ledger.entries().find((e) => e.sessionId === 's1')!.rows.map((r) => r.turnId);
     expect(ids).toEqual([3]);
+  });
+
+  it('genMs 随 append 落盘并原值读回（异步批次时长随 token 同批入账）', async () => {
+    const { ledger, file } = makeLedger();
+    await ledger.append('s1', 'omp', [row({ turnId: 1, output: 500, genMs: 45_000 })], { merge: true });
+    const onDisk = readEntries(file);
+    expect(onDisk[0]!.rows[0]!.genMs).toBe(45_000);
+    expect(ledger.entries()[0]!.rows[0]!.genMs).toBe(45_000);
+  });
+
+  it('genMs 不进 merge 键：同 turnId 仅 genMs 不同的二次 append 仍取新值、不产生第二行', async () => {
+    const { ledger } = makeLedger();
+    await ledger.append('s1', 'omp', [row({ turnId: 1, genMs: 10_000 })], { merge: true });
+    await ledger.append('s1', 'omp', [row({ turnId: 1, ts: 2_000, genMs: 45_000 })], { merge: true });
+    const entry = ledger.entries().find((e) => e.sessionId === 's1')!;
+    expect(entry.rows).toHaveLength(1);
+    expect(entry.rows[0]!.genMs).toBe(45_000);
+  });
+
+  it('genMs 不进内容指纹：legacy 行五元组相同仅 genMs 不同仍并为一行；指纹变体集全等', async () => {
+    const { ledger } = makeLedger();
+    const base = { ts: 5_000, model: 'deepseek-chat', calls: 1, input: 10, output: 20, cached: 3 };
+    await ledger.append('s1', 'omp', [{ ...base, questions: 0 }], { merge: true });
+    // 同一行的迟到副本只补了 genMs —— 不得顶出第二行（双计）。
+    await ledger.append('s1', 'omp', [{ ...base, questions: 0, genMs: 12_345 }], { merge: true });
+    const entry = ledger.entries().find((e) => e.sessionId === 's1')!;
+    expect(entry.rows).toHaveLength(1);
+    expect(entry.rows[0]!.genMs).toBe(12_345); // 同键取新值：迟到副本的时长入账
+    const fpA: UsageRow = { ...base, turnId: 7, genMs: 1 };
+    const fpB: UsageRow = { ...base, turnId: 7, genMs: 9_999 };
+    const fpC: UsageRow = { ...base, genMs: 1 };
+    const fpD: UsageRow = { ...base };
+    expect(usageRowFpVariants(fpA)).toEqual(usageRowFpVariants(fpB));
+    expect(usageRowFpVariants(fpC)).toEqual(usageRowFpVariants(fpD));
   });
 });

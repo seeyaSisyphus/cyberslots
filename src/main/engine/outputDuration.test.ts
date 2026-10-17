@@ -284,3 +284,66 @@ describe('TurnOutputDurationTracker', () => {
     expect(ev.outputDurationMs).toBe(5_000);
   });
 });
+
+/**
+ * subagentDurationMs 单列透出（2026-10-16，契约 412）：适配器经 `usage.subagent-duration`
+ * 上报派生模型流（异步子代理等）实测生成时长，tracker 在 finish() 把它**单列**贴到
+ * turn.ended —— 会话用量面板的 genMs 分母（= llmMs + ΣsubagentDurationMs）由此取数；
+ * `outputDurationMs` 语义不变（父级输出流 + 派生流，单回合 tip 口径），两条路互不双计。
+ */
+describe('TurnOutputDurationTracker subagentDurationMs 透出', () => {
+  function sub(turnId: number, durationMs: number): Extract<EngineEvent, { type: 'usage.subagent-duration' }> {
+    return { type: 'usage.subagent-duration', turnId, durationMs };
+  }
+
+  it('★ 派生流时长累计进 finish：turn.ended 带 subagentDurationMs，outputDurationMs 语义不变（含派生流）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    now = 3_000;
+    t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
+    t.observeUsageSubagentDuration(sub(1, 12_000));
+    t.observeUsageSubagentDuration(sub(1, 8_000));
+    now = 5_000;
+    const ev = observeEnded(t);
+
+    // 父级段 0→3_000 = 3s；派生流 20s 单列透出；outputDurationMs = 3s + 20s（tip 口径不变）。
+    expect(ev.subagentDurationMs).toBe(20_000);
+    expect(ev.outputDurationMs).toBe(23_000);
+  });
+
+  it('无派生流事件 → turn.ended 不带 subagentDurationMs（缺省 = 无派生流，不落 0）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    now = 2_000;
+    t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
+    const ev = observeEnded(t);
+
+    expect(ev.outputDurationMs).toBe(2_000);
+    expect(ev.subagentDurationMs).toBeUndefined();
+  });
+
+  it('适配器已给 outputDurationMs 时仍附 subagentDurationMs（引擎自带钟不丢派生流段）', () => {
+    const t = new TurnOutputDurationTracker(() => 0);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    t.observeUsageSubagentDuration(sub(1, 7_000));
+    const ev = observeEnded(t, 1, 1234);
+
+    expect(ev.outputDurationMs).toBe(1234); // 引擎自带值原样保留
+    expect(ev.subagentDurationMs).toBe(7_000);
+  });
+
+  it('回合号不匹配的派生流事件不入账（防串回合双计）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+    t.observe({ type: 'turn.started', turnId: 1 });
+    now = 1_000;
+    t.observe({ type: 'text.delta', turnId: 1, text: 'a' });
+    t.observeUsageSubagentDuration(sub(2, 9_000)); // 别的回合的派生流
+    const ev = observeEnded(t);
+
+    expect(ev.outputDurationMs).toBe(1_000);
+    expect(ev.subagentDurationMs).toBeUndefined();
+  });
+});
