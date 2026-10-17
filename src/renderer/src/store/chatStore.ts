@@ -1833,14 +1833,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     metasUnsubscribe = window.cyberslots.onSessionMetasChanged((list) => {
       if (!list) return;
       const prev = get().sessions;
-      // 内容未变不触发订阅者重渲染（每回合状态落盘都会推一次）。
-      const unchanged =
-        list.length === prev.length &&
-        list.every((m, i) => {
-          const p = prev[i];
-          return !!p && p.id === m.id && p.updatedAt === m.updatedAt;
-        });
-      if (unchanged) return;
+      // 内容未变不触发订阅者重渲染（每回合状态落盘都会推一次）。判据必须逐字段：
+      // 改名/归档/置顶等展示态变更不刷 updatedAt，只比时间戳会把标题广播整表丢掉
+      //（手机端自动命名的标题在桌面永远不生效，直到下一次无关活动）。
+      if (sessionMetasEqual(prev, list)) return;
       set((s) => ({ sessions: list, efforts: seedEffortsFromMetas(s.efforts, list) }));
     });
     // 定时任务列表变更推送（主进程侧触发消耗：一次性任务自动停用/删除、
@@ -5140,6 +5136,46 @@ export function bumpSessionUpdatedAt(sessions: SessionMeta[], sessionId: string)
     return { ...m, updatedAt: now };
   });
   return found ? next : sessions;
+}
+
+/** 台账广播与本地快照是否等价（订阅侧去重判据；导出供单测）。
+ *
+ *  **不能只比 id + updatedAt**：主进程对展示态变更（改名/归档/置顶/锁定/未读/
+ *  上下文窗口…）按规则不刷新 updatedAt（`touch` 只给真实回合活动，见
+ *  SessionManager.touch 注释），只比时间戳会把这类广播误判成「内容未变」整表
+ *  丢弃 —— 手机端 AI 自动命名的标题在桌面端永远不生效，直到下一次无关活动把
+ *  updatedAt 顶起来（2026-10-17 报障：手机端标题已更新、PC 仍显示「新会话」）。
+ *  逐字段比较（广播已剥 contextSeed 等大字段，成本可忽略）；嵌套对象按值比较。 */
+export function sessionMetasEqual(prev: readonly SessionMeta[], next: readonly SessionMeta[]): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (a === b) continue;
+    if (!a || !b || !metaFieldsEqual(a, b)) return false;
+  }
+  return true;
+}
+
+/** SessionMeta 逐字段等价：基本类型严格比较，嵌套对象/数组按值（JSON）比较。
+ *  JSON 口径的边界：嵌套对象里 `undefined` 值 vs 缺键、`NaN`/`Infinity`→null、
+ *  `Date`→ISO 串、`Map`/`Set`→`{}` 会被判相等。当前 SessionMeta 的嵌套字段只有
+ *  字符串/数字/布尔（worktree / subagentOverrides / capabilities / cronRail /
+ *  interrupted / workspaceRoots），构造侧恒带同一组键，不会产生这些形态；
+ *  将来若引入 Date/Map/NaN，必须改成按类型递归比较，否则会静默丢广播。 */
+function metaFieldsEqual(a: SessionMeta, b: SessionMeta): boolean {
+  const ka = Object.keys(a) as (keyof SessionMeta)[];
+  if (ka.length !== Object.keys(b).length) return false;
+  for (const k of ka) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    const va = a[k];
+    const vb = b[k];
+    if (Object.is(va, vb)) continue;
+    if (typeof va !== 'object' || va === null || typeof vb !== 'object' || vb === null) return false;
+    if (JSON.stringify(va) !== JSON.stringify(vb)) return false;
+  }
+  return true;
 }
 
 /** 会话级思考档 override 的内存水合兜底（导出供单测）。
