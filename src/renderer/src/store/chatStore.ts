@@ -1136,12 +1136,21 @@ const manualModelPicks = new Map<string, { modelId: string; at: number }>();
  *  超时后长任务续跑自动化恢复兜底）。 */
 const MANUAL_PICK_FALLBACK_GRACE_MS = 15 * 60_000;
 
-/** noteActivity 首行标签缓存（sessionId → label）：连续 text.delta 复用，
- *  避免每个 token 都 O(n) 倒序扫消息数组找首行。turn.ended 时清除。 */
-const activityLabelCache = new Map<string, string>();
+/** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
+ *  （background 自发回合的 local turnId 可能小于当前回合），避免旧收尾
+ *  把新回合的活动行锁进终态。
+ *  前提：同一 adapter 内 turnId 单调递增（自发回合不早于 prompt 回合）；
+ *  adapter 重启后 turnId 归 1，由新的 turn.started 覆盖。 */
+const activityLatestTurn = new Map<string, number>();
 /** noteActivity 的 set() 200ms 节流定时器（sessionId → timer）：侧栏
  *  lastActivity 更新频率上限 ~5 次/秒，消除每 delta 触发的副作用。 */
 const activityThrottleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** 节流窗口内最新待发标签（sessionId → label）：后到事件覆盖先到，
+ *  避免工具标题/新正文段在窗口内被「首帧语义」丢弃。 */
+const activityPendingLabels = new Map<string, string>();
+/** 已进入终态、尚未起新回合的会话：丢弃迟到事件，防止旧活动行回填
+ *  并遮住被打断列从消息尾扫出的新鲜 step。 */
+const activityTerminalSessions = new Set<string>();
 const ACTIVITY_THROTTLE_MS = 200;
 
 /** 选中即预热的防抖 — 快速连点浏览会话时，只预热最终停留的那一个，
@@ -4556,6 +4565,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       goals: { ...s.goals, [id]: undefined },
       efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
       queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
+      lastActivity: Object.fromEntries(Object.entries(s.lastActivity).filter(([k]) => k !== id)),
       turnRetry: Object.fromEntries(Object.entries(s.turnRetry).filter(([k]) => k !== id)),
       undoing: Object.fromEntries(Object.entries(s.undoing).filter(([k]) => k !== id)),
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
@@ -4592,6 +4602,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     queueDispatchTimers.delete(id);
     autoCompactGuard.delete(id);
     agyAutoSwitchSessionWins.delete(id);
+    clearActivityThrottle(id);
+    activityTerminalSessions.delete(id);
+    activityLatestTurn.delete(id);
   },
 
   async requestDeleteSession(id) {
@@ -5393,6 +5406,12 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // （ops 已在函数入口应用；没人在跑 = 不存在进行中）。挂在这里而非
       // turn.ended，是为了连 background 自发回合收尾也一并覆盖。
       if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') {
+        // 终态：活动行（含未触发的节流定时器）立即失效；迟到帧由 noteActivity 丢弃。
+        // status 帧不带 turnId：这里依赖主进程 16ms 合批 FIFO 与适配器在起跑点
+        // 本地同步发 turn.started + running（所有适配器一致），不存在「新回合
+        // 起跑后迟到的旧 idle」乱序；若未来引入非 FIFO 通道需补 turnId。
+        activityTerminalSessions.add(sessionId);
+        clearActivity(set, get, sessionId);
         // 本轮计时收表（无 turn.ended 的收尾如 closed / background 回合也覆盖）。
         mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
         // 引擎确认回到非运行态 → 停止态一并收掉（即使没有 turn.ended，
@@ -5401,6 +5420,9 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
         // 回合收尾可能产出了新提交/新改动 —— 重拉待合流汇总表（侧栏分支
         // 图标高亮与「仅看待合流」筛选共用数据源；action 内部在途去重）。
         void get().refreshWorktreePending();
+      } else {
+        // running / awaiting / starting：新回合/新等待开始，解除终态守卫。
+        activityTerminalSessions.delete(sessionId);
       }
       // 新建会话 starting→idle：排队消息此前只能等 turn.ended，而新会话
       // 没有回合可结束 —— 引擎就绪后立即补派发，防首条消息滞留。
@@ -5807,8 +5829,13 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'turn.ended': {
-      // 回合边界清掉活动摘要缓存与待发节流，下个回合重新扫描。
-      clearActivityThrottle(sessionId);
+      // 回合边界清掉活动摘要（含待发节流）。迟到的旧回合收尾（background
+      // 自发回合的 local turnId 小于当前回合）不得把新回合锁进终态。
+      const latestTurn = activityLatestTurn.get(sessionId);
+      if (latestTurn === undefined || event.turnId >= latestTurn) {
+        activityTerminalSessions.add(sessionId);
+        clearActivity(set, get, sessionId);
+      }
       // 验收闭环（§5.6）：归因回合结束 → 结算锚定到本回合的批次（台账有改动转待验收）。
       useWebAcceptStore.getState().settleTurn(sessionId, event.turnId);
       // 步骤5：任何 turn.ended 到达即取消该会话未触发的停止定时器。
@@ -6072,10 +6099,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
 }
 
 /** 从事件流提炼「正在做什么」摘要：工具标题 > 正文首行 > 思考中 > 错误首行。
- *  同值跳过 + 200ms 节流 + 首行缓存：流式 delta 不再每个 token 都 O(n)
- *  扫描并触发侧栏/看板重渲染。 */
+ *  尾扫最近正文段取首行 + 200ms 节流（窗口内后到值覆盖先到），
+ *  避免每个 token 都触发侧栏/看板重渲染。 */
 function clearActivityThrottle(sessionId: string): void {
-  activityLabelCache.delete(sessionId);
+  activityPendingLabels.delete(sessionId);
   const timer = activityThrottleTimers.get(sessionId);
   if (timer) {
     clearTimeout(timer);
@@ -6083,38 +6110,81 @@ function clearActivityThrottle(sessionId: string): void {
   }
 }
 
+/** 回合边界/新输入/终态：清掉活动行本身（不只是缓存），避免旧标签
+ *  跨回合残留或用户停止后继续显示旧回答。 */
+function clearActivity(set: SetFn, get: GetFn, sessionId: string): void {
+  clearActivityThrottle(sessionId);
+  if (get().lastActivity[sessionId] === undefined) return;
+  set((s) => {
+    const next = { ...s.lastActivity };
+    delete next[sessionId];
+    return { lastActivity: next };
+  });
+}
+
 function noteActivity(set: SetFn, get: GetFn, sessionId: string, event: EngineEvent): void {
+  // 回合起跑/用户新输入：旧活动行立即失效（含尚未触发的节流定时器）。
+  if (event.type === 'turn.started') {
+    activityLatestTurn.set(sessionId, event.turnId);
+    activityTerminalSessions.delete(sessionId);
+    clearActivity(set, get, sessionId);
+    return;
+  }
+  if (event.type === 'user.echo') {
+    activityTerminalSessions.delete(sessionId);
+    clearActivity(set, get, sessionId);
+    return;
+  }
+  // 终态后的迟到帧（引擎收尾残留/重连重放）不得把旧活动行写回来。
+  // error 帧例外仅作乱序兜底（终态帧先到、error 后到）；正常顺序下
+  // error 先写入、随后 turn.ended / status 终态会清掉活动行。
+  if (activityTerminalSessions.has(sessionId) && event.type !== 'error') return;
+
   let label: string | undefined;
   if (event.type === 'tool.upsert') {
     label = event.title;
   } else if (event.type === 'thinking.delta') {
     label = get().settings?.language === 'en' ? 'Thinking…' : '思考中…';
   } else if (event.type === 'text.delta' && event.text) {
-    const cached = activityLabelCache.get(sessionId);
-    if (cached !== undefined) {
-      label = cached;
-    } else {
-      const msgs = get().ui[sessionId]?.messages ?? [];
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        const m = msgs[i]!;
-        if (m.kind === 'text') {
-          label = m.text.trimStart().split('\n', 1)[0]!.slice(0, 80);
-          activityLabelCache.set(sessionId, label);
-          break;
-        }
+    // 取「最近一条非空正文」并遇到 user 边界即停：同一 turn 内 steer 后
+    // 还没产出新正文时，不要再显示 steer 前的旧回答。
+    const msgs = get().ui[sessionId]?.messages ?? [];
+    let current: Extract<UnifiedMessage, { kind: 'text' }> | undefined;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.kind === 'text' && m.text.trim()) {
+        current = m;
+        break;
       }
+      if (m.kind === 'user') break;
+    }
+    if (current) {
+      // 每拍都从当前段取首行：同一消息内首行也会随 appendText 增长
+      // （首 delta 可能只有一两个字），不能按 messageId 缓存冻结残词。
+      // 先截 400 字符再切行，避免超长单行每拍全量 split。
+      label = current.text.trimStart().slice(0, 400).split('\n', 1)[0]!.slice(0, 80);
     }
   } else if (event.type === 'error') {
     label = event.message.split('\n', 1)[0]!.slice(0, 80);
   }
-  if (!label || get().lastActivity[sessionId] === label) return;
-  // 200ms 节流：窗口内已有待发更新则跳过（首帧语义，侧栏不会跳频）。
-  if (activityThrottleTimers.has(sessionId)) return;
+  if (!label) return;
+  // 200ms 节流：窗口内后到事件覆盖先到值（工具标题/新正文段不被丢弃）。
+  if (activityThrottleTimers.has(sessionId)) {
+    if (activityPendingLabels.get(sessionId) !== label) {
+      activityPendingLabels.set(sessionId, label);
+    }
+    return;
+  }
+  if (get().lastActivity[sessionId] === label) return;
+  activityPendingLabels.set(sessionId, label);
   activityThrottleTimers.set(
     sessionId,
     setTimeout(() => {
       activityThrottleTimers.delete(sessionId);
-      set((s) => ({ lastActivity: { ...s.lastActivity, [sessionId]: label! } }));
+      const latest = activityPendingLabels.get(sessionId);
+      activityPendingLabels.delete(sessionId);
+      if (latest === undefined || get().lastActivity[sessionId] === latest) return;
+      set((s) => ({ lastActivity: { ...s.lastActivity, [sessionId]: latest } }));
     }, ACTIVITY_THROTTLE_MS),
   );
 }
