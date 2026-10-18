@@ -1,5 +1,19 @@
 # 4.12 引擎层
 
+- **Claude Code 2.1.296 现有对接层适配 —— 运行时面审计 · 撤回/中断回执 · 终止原因 · 会话重置（2026-10-18，功能设计遗漏补齐，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **背景与根因（功能设计遗漏）**：适配层按 2.1.220 协议校对，2.1.296 新增/变更的 `system/init` 面、`control_cancel_request`、`interrupt_receipt_v1`、`terminal_reason`、`turn_preempted`、`conversation_reset`、`api_retry` 等未被消费 —— 旧行为是「静默落到 `unknown-event`」或「按旧字段猜」，用户可见为审批卡悬挂、停止语义不准、`/clear` 后重启 resume 旧会话、重试无可见反馈。
+  - **① `system/init` 运行时面审计（`src/main/engine/claude/ClaudeAdapter.ts`）** —— 每帧对比 `tools` / `capabilities` / `permissionMode` / `cwd` 与已登记集合，漂移只落 `compatAudit`（不改变行为）；跳过 `mcp__*` 动态工具，路径归一，同代去重。用途是把「CLI 升级后新增工具/能力位」变成可观察信号，而不是等用户报「消息少了半截」。
+  - **② `control_cancel_request`（引擎撤回审批）** —— 顶层 `{type, request_id}`；按 CLI `request_id` 收掉普通权限卡与 AskUserQuestion 全部已出卡步骤，**不回** `control_response`（协议明载撤回无回执）；仅当 `pendingPermissions` 与 `questionFlows` 都空时才恢复回合看门狗；未匹配用稳定指纹 `control_cancel_request:untracked`，避免每个唯一 request_id 生成新审计指纹。
+  - **③ interrupt 回执（`interrupt_receipt_v1`）** —— 消费 `still_queued` / `cancelled`；`sendInterrupt` 登记 `pendingInterruptIds`（上界 8，换代清空），停止路径从「5s 宽限后杀树」的猜测变为可核对。
+  - **④ 终止原因与抢占** —— `terminal_reason` 补全 2.1.296 的 19 个值（含正常回合 `completed`），`aborted_streaming` / `aborted_tools` → `interrupted`，未知值只记账；`system/turn_preempted` 优先判定，抢占回合按 `end_turn` 收尾，不触发用户中止副作用（队列扣留 / 重试取消 / 后台账本归零）。
+  - **⑤ fork 清理** —— `captureSession` 在引擎回填**新** session id 时清 `forkFromSessionId`（父 id 先到不误清），同实例重 spawn 不再二次 `--fork-session`；引擎回填新 id 后 `ownSessionId=false`。
+  - **⑥ 自动压缩失败可见** —— 普通回合内 `status.compact_result:'failed'` 出 failed 卡并回灌真实占用（按 `turnId` 去重），不再只靠回合兜底显示「未发生压缩」。
+  - **⑦ 重试可见性（`system/api_retry`）** —— 2.1.296 线上帧是 `api_retry`（旧版 `api_error` 兼容）；连续 ≥3 次每回合最多一条 `system.notice`，响应进度帧清零；错误文本按帧形态取字符串，不再把对象打成 `[object Object]`。
+  - **⑧ `conversation_reset`（`/clear` / plan-mode exit / fresh-session / onboarding）** —— `new_conversation_id` 是 transcript id 不是 CLI session id（探针实测 A≠B），**不写入** `engineSessionId`；换本端新 UUID 供重 spawn，旧 id 迟到帧守卫；清后台/子代理/工作流/计划/goal/权限/提问/steer/interrupt/内部命令台账，发 `usage.update{0,0}` 与 `session.meta{engineSessionId:undefined}`（防重启后 resume 旧会话），恢复看门狗。消息库/UI transcript 清空仍待上层专用事件（本次未接线）。
+  - **关键文件**：`src/main/engine/claude/ClaudeAdapter.ts`、`src/main/engine/claude/ClaudeAdapter.existingFeatures.test.ts`。
+  - **验证** —— `npm run typecheck`（node / web / mobile + 全部门禁）通过；`npx vitest run src/main/engine/claude/` **18 文件 / 359 例全绿**；定向 16 例覆盖撤回/回执/终止原因/重置清账。**待用户实测**：`/clear` 后旧卡消失、ContextRing 归零、重启不 resume 旧会话；连续 500/529 重试第 3 次出现公告；有排队 steer 时停止不再「停了又跑」。
+  - **行为口诀**：**「`new_conversation_id` 是 transcript id，不是可 resume 的 session id」**；**「撤回无回执，收卡后只在无其他待答卡时恢复看门狗」**；**「正常回合也有 `terminal_reason: completed` —— 未知值只记账，绝不按前缀猜中断」**。
+
 - **codex 惰性分叉（lazy fork）—— 引擎侧 fork 的「执行者」归属收口（2026-10-07，功能设计遗漏补齐，契约 372，详见 [04-08-sidechat.md](04-08-sidechat.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：
   - **背景与根因（功能设计遗漏）**：sidechat/分支的引擎侧 fork 此前统一由**父会话进程**执行，漏了 codex 的 writer 归属约束 —— `thread/fork` 产出的线程其 rollout **writer 归执行 fork 的进程**。后果两处：分支自己的进程 `thread/resume` 永远撞 `already has an active writer`（降级为整段文本种子重放，真机实测 469KB）；fork 期间的线程级通知打到父连接上，父会话冒出幽灵子代理卡。
   - **① 缝与通道（`src/main/engine/EngineAdapter.ts`）** —— 新增 `forkSource?(): Promise<{ threadId: string; lastTurnId?: string } | null>`：语义是「**只采集**源，不执行 fork」。父进程侧 `CodexAdapter.forkSource()` 读源线程 id + 回合锚点（`thread/turns/list` desc 首个**非 `inProgress`** 回合，保证父会话回合进行中也不复制半截在途回合），零回合/取不到时 `lastTurnId` 缺省（全量，与旧行为一致）。

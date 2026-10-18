@@ -1,5 +1,24 @@
 # 更新记录
 
+> 🆕 **2026-10-18 追加（Claude Code 2.1.296 现有对接层适配 —— 运行时面审计 · 撤回/中断回执 · 终止原因 · 会话重置收口，功能设计遗漏补齐，详见 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 与 [index.md](index.md) 同日条目）**：CLI 升级到 2.1.296 后，闭源协议新增/变更的帧与字段未被现有适配层消费（旧适配按 2.1.220 校对），属「协议面只按旧版校对、未覆盖新帧」的功能设计遗漏。
+> - **① `system/init` 运行时面审计（`src/main/engine/claude/ClaudeAdapter.ts`）** —— 每帧对比 `tools` / `capabilities` / `permissionMode` / `cwd` 与已登记集合，漂移只落 `compatAudit`（不改变行为）；跳过 `mcp__*` 动态工具，路径归一，同代去重。
+> - **② `control_cancel_request`（引擎撤回审批）** —— 按 CLI `request_id` 收掉普通权限卡与 AskUserQuestion 全部已出卡步骤，**不回** `control_response`（协议明载无回执）；仅当无其他待答卡时恢复回合看门狗；未匹配用稳定指纹 `control_cancel_request:untracked`。
+> - **③ interrupt 回执（`interrupt_receipt_v1`）** —— 消费 `still_queued` / `cancelled`；`sendInterrupt` 登记 request_id（上界 8，换代清空），停止语义从「猜」变为可核对。
+> - **④ 终止原因与抢占** —— `terminal_reason` 补全 2.1.296 的 19 个值（含 `completed`），`aborted_streaming` / `aborted_tools` → `interrupted`，未知值只记账；`system/turn_preempted` 优先判定，抢占回合按 `end_turn` 收尾，不触发用户中止副作用。
+> - **⑤ fork 清理** —— 子会话 id 回填后清 `forkFromSessionId`（父 id 先到不误清），同实例重 spawn 不再二次分叉。
+> - **⑥ 自动压缩失败可见** —— 普通回合内 `status.compact_result:'failed'` 出 failed 卡并回灌真实占用（按 `turnId` 去重）。
+> - **⑦ 重试可见性（`system/api_retry`）** —— 2.1.296 线上帧是 `api_retry`（非旧版 `api_error`）；连续 ≥3 次每回合最多一条公告，响应进度帧清零；旧版兼容。
+> - **⑧ `conversation_reset`（/clear 等）** —— `new_conversation_id` 是 transcript id 不是 CLI session id（探针实测 A≠B），不写入 `engineSessionId`；换本端新 UUID 供重 spawn，旧 id 迟到帧守卫；清后台/子代理/工作流/计划/goal/权限/提问/steer/interrupt/内部命令台账，发 `usage.update{0,0}` 与 `session.meta{engineSessionId:undefined}`，恢复看门狗。
+> - **验证** —— `npm run typecheck`（node / web / mobile + 全部门禁）通过；`npx vitest run src/main/engine/claude/` **18 文件 / 359 例全绿**。**待用户实测**：`/clear` 后旧卡消失、ContextRing 归零、重启不 resume 旧会话；连续 500/529 重试第 3 次出现公告；有排队 steer 时停止不再「停了又跑」。
+
+> 🆕 **2026-10-18 追加（双端代码评审卡（`ReportFindings`）—— 结构化 findings + 可跳转/可复制的评审清单，新增功能，详见 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 与 [index.md](index.md) 同日条目）**：Claude Code `/code-review` 通过 `ReportFindings` 上报「文件 + 行号 + 缺陷摘要 + 失败场景 + 验证状态（CONFIRMED / PLAUSIBLE）+ 修复后处置（outcome）」，此前落到通用 `ToolLine`（一行工具名 + 原始 JSON），且 `reportfindings` 含 `find` 子串被 `mapToolKind` 误判成 `search`。
+> - **① 数据面（`src/shared/types.ts` / `toolCard.ts` / `ClaudeAdapter.ts`）** —— 新增 `ReviewFinding` / `ReviewFindings` 与 `ToolCallContent.findings`；适配器把 wire 的 `short_summary` / `failure_scenario` 归一为 camelCase，`verdict` / `outcome` 白名单校验，**数据层不截断**（40 条全收）；`mapToolKind` 在 `includes('find')` 之前判 `review`。
+> - **② 桌面卡（`src/renderer/src/components/ReviewCard.tsx`）** —— 卡头「代码评审」+ `N 条发现` + `level` + `CONFIRMED/PLAUSIBLE` 计数；逐条 `file:line`（work 会话已完成时可点开变更面板）+ verdict/outcome/category 徽标 + 摘要，点摘要展开失败场景全文；默认 5 条 + 「还有 N 条」；卡头复制整份 Markdown；空清单显示引擎原文兜底或「未发现问题」。
+> - **③ 移动端（`mobile/src/components/TurnParts.tsx`）** —— 同构卡，默认 3 条 + 「还有 N 条」，点按展开（轻触觉），复制按钮常驻（无 hover，契约 346）。
+> - **④ 跨端通路与词表** —— `settingsProjection` 投影 `findings` 到 `RemoteMessage`（桌面 / 移动端协议同步）；`@shared/reviewFindings` 提供 `findingLine` 与 outcome 文案键单一真源；`toolLabel` 增 `Reviewed` 动词；双端 i18n 齐备。
+> - **验证** —— 定向 5 文件 **156 例全绿**（适配器映射 6 例、桌面卡 5 例、移动卡 4 例、turnFold 2 例、远程投影 1 例）；`npm run typecheck` 通过。**待用户实测**：Claude 会话跑 `/code-review` → 出现评审卡，点 `file:line` 跳转、点摘要展开失败场景、复制得到 Markdown、手机端默认 3 条可展开。
+> 最后更新：2026-10-18（**Claude Code 2.1.296 现有对接层适配** —— init 面审计 / 撤回 / 中断回执 / 终止原因 / 会话重置；**双端代码评审卡（ReportFindings）** —— 结构化 findings + 可跳转/可复制清单）
+
 > 🆕 **2026-10-17 追加（会话台账广播去重判据逐字段化 —— 根除「手机端自动命名后 PC 标题仍停在『新会话』」：主进程改名/归档/置顶等展示态变更按设计不刷 `updatedAt`，渲染层旧判据只比 `id + updatedAt` 把广播整表丢弃；改 `chatStore.sessionMetasEqual` 逐字段比较（嵌套值按值）+ init 接线回归用例，新增契约 416，纯代码 bug 修复（非功能设计遗漏），详见 [04-features/04-01-session-sidebar.md](04-features/04-01-session-sidebar.md) 与 [index.md](index.md) 同日条目）**：用户在手机端触发对话后反馈「手机端对话标题自动更新成『清楚iPad锁屏密码』，而 PC 端还显示『新会话』；现在对话名称正常了，在我截图时不对的」。
 > - **① 根因（纯代码 bug：实现与既定设计不符）** —— 手机端 `session.send` 直达主进程，`RpcHandler.autoTitleRemote` 生成标题后经 `SessionManager.rename` 只改 `meta.title` 并 `persistMetas`；主进程对展示态变更按设计不刷 `updatedAt`（`touch` 只给真实回合活动）。渲染层 `onSessionMetasChanged` 的去重判据只比 `id + updatedAt`，于是这次广播被判「内容未变」整表丢弃，PC 标题一直停在哨兵值，直到回合结束 `turn.ended` 刷新 `updatedAt` 才被带进来（截图时回合仍在跑，故只有手机端正确）。
 > - **② 改法（`src/renderer/src/store/chatStore.ts`）** —— 新增 `sessionMetasEqual(prev, next)`：长度 + 下标顺序 + 逐字段比较，嵌套对象/数组按值（JSON）比较；订阅侧 `if (sessionMetasEqual(prev, list)) return;` 取代旧判据。改名、归档、置顶、锁定、未读、状态、`contextWindow` 等不刷 `updatedAt` 的广播此后都能落到桌面；内容真未变时仍提前 return，不触发无谓重渲染。
