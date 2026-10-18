@@ -94,6 +94,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/scope-guard.mjs', '--selftest'],
   },
+  'test-policy': {
+    label: '测试执行分级策略（契约 417）',
+    cmd: process.execPath,
+    args: ['scripts/test-policy-guard.mjs'],
+  },
+  'test-policy:selftest': {
+    label: '测试执行分级策略自检（契约 417）',
+    cmd: process.execPath,
+    args: ['scripts/test-policy-guard.mjs', '--selftest'],
+  },
   test: {
     label: '全量单测',
     cmd: 'npm',
@@ -143,6 +153,8 @@ const AGGREGATES = {
     'notes:selftest',
     'hooks:selftest',
     'scope:selftest',
+    'test-policy',
+    'test-policy:selftest',
     'wfcard:probe',
   ],
   'ci-behavior': ['test'],

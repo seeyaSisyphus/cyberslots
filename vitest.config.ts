@@ -13,6 +13,15 @@ import { configDefaults, defineConfig } from 'vitest/config';
 export default defineConfig({
   resolve: { alias: { '@shared': resolve('src/shared'), '@test': resolve('test') } },
   test: {
+    // ---------------------------------------------------------------- workers
+    // 本地默认限流：8 核机器上 40% ≈ 3 个 worker，给桌面应用/其他进程留核，
+    // 同时避免 7 个 fork 同时把内存顶进 swap。实测 6 文件小样本：
+    // 1 worker 10.7s / 795MB，3 workers 5.2s / 1.1GB，7 workers 4.7s / 1.4GB ——
+    // 3 是拐点；再往上只快约 10%，内存与 CPU 争用却继续涨。
+    // CI 保持 vitest 默认（availableParallelism - 1），以最短时间跑完。
+    // 需要临时提速：`npx vitest run --maxWorkers=6`。
+    maxWorkers: process.env.CI ? undefined : '40%',
+
     // ---------------------------------------------------------------- coverage
     // 棘轮门的取数口：`npm run test:coverage` 产出 coverage/coverage-final.json，
     // 再由 scripts/coverage-guard.mjs 按顶层目录比对 scripts/coverage-baseline.json。

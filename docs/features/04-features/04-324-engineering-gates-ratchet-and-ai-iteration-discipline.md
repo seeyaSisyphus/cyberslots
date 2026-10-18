@@ -186,3 +186,23 @@ DAG 模型（移植 dsh 的 run-gates）：
 - **实跑 `ci-static`（2026-10-09 记录，当时 8 条）**：8 条门禁中 7 条绿，`lint` 红（2 处基线外新增违规，属**其他对话**的改动，本模块不修）。**2026-10-10 接入 `wfcard:probe`（灰度 `allowFailure`）后为 11 条**，该条单跑实测 `✓ 4.4s exit 0`（探针两态 ALL PASS）。
 
 **待用户实测 / 待办**：CI 文件尚未入库，`pull_request` 触发器需入库后才生效；分支保护勾选 `all-checks-passed` 为 required check 需在 GitHub 侧操作（灰度 2 周后再勾）；77 条存量散落物按清理清单逐条确认后 `git rm --cached`。
+
+---
+
+## 十、测试执行分级与全量入口（契约 417，2026-10-18 追加）
+
+**背景**：全量 Vitest 约 900 个测试文件 / 9000+ 用例。vitest 4 默认 `forks` 池按 `availableParallelism - 1` 起 worker，8 核机器上 7 个 Node 进程会把 CPU 打满，峰值 RSS 1.4GB+；对话内 agent 此前没有分级纪律，容易顺手 `npm test`。
+
+**决策**（用户明确选择 advisory，不做运行时硬拦截）：
+- 代理默认只跑定向用例：`npx vitest run <file...>` / `--changed` / `--dir <dir>` / `-t <pattern>` / `npx vitest related <file>`。
+- 全量只在 CI/发布闸口、跨切面改动、用户明确要求时升级。
+- 人工全量入口：`npm run test:full`（转发 `vitest run`，支持 `--coverage` / 文件过滤）。
+- 本地默认并发：`vitest.config.ts` 的 `maxWorkers: process.env.CI ? undefined : '40%'`（8 核 → 3 worker；实测 1/3/7 worker 为 10.7s/5.2s/4.7s，峰值 795MB/1.1GB/1.4GB，3 是拐点）。
+
+**落地**：
+- 契约 417 写入 `docs/agents/process.md`，`AGENTS.md` 索引与常用命令同步；engine-onboard skill 的全量指引改为 `npm run test:full`。
+- `scripts/test-full.mjs`：跨平台全量入口，透传参数/退出码（信号按 `128 + n`）。
+- `scripts/test-policy-guard.mjs`：静态策略门禁，校验 `test:full` 入口、契约 417、AGENTS 索引、skill 指引；`--selftest` 10 组（1 正例 + 9 反例）。
+- `typecheck:web` 同时跑真实校验与 selftest；`run-gates` 的 `ci-static` 新增 `test-policy`（真实校验）与 `test-policy:selftest`。
+
+**验证**：`node scripts/test-policy-guard.mjs --selftest` 10 组通过；真实校验通过；`node scripts/run-gates.mjs --selftest` 5 聚合 / 17 门禁通过；`npm run typecheck` 通过；`npm run test:full -- test/packGate.smoke.test.ts` 3 例通过。**未跑全量**（advisory 设计）。Opus 两轮对抗审核：0 阻断 / 0 主要。

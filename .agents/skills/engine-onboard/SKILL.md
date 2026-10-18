@@ -8,7 +8,7 @@ description: 仅斜线命令触发（禁止 AI 自动触发）。把一个新引
 
 把新引擎接到与既有引擎**对齐**的功能覆盖上，一次到位不返工。
 
-判据不是「能跑一轮」，而是：`npm run typecheck` 绿 + `npm test` 全绿 +
+判据不是「能跑一轮」，而是：`npm run typecheck` 绿 + `npm run test:full` 全绿（或受控入口 `npm run check:ci:behavior`）+
 `node test/…` 门禁零硬违例 + 子代理三件套（任务卡 / 过程流 / 结果）在双端可见（或已登记缺席）。
 
 ## 何时使用
@@ -104,7 +104,7 @@ grep 证据与日期。实测一句错注释（声称转录上限各家不同，
 ```bash
 npx vitest run test/engineParity.test.ts   # 门禁：矩阵 × 源码逐面核对（硬违例必须为 0）
 npm run typecheck                          # node + web 双配置（含两个 AST 守卫）
-npm test                                   # 全量（含 mobile）
+npm run test:full                          # 全量（含 mobile；日常改用 npx vitest run <file> 定向）
 npm run scope:check                        # 改动面边界（需先 --init 声明 allowed）
 ```
 
@@ -154,7 +154,7 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 
 - [ ] 门禁无硬违例（`npx vitest run test/engineParity.test.ts` 绿）
 - [ ] `npm run typecheck` 绿（含 node + web；无 `as any` / `@ts-ignore` 绕过引擎矩阵）
-- [ ] `npm test` 绿（注意本机 `resolveClaude.test.ts` 有已知环境性失败，需定点复跑归因）
+- [ ] `npm run test:full` 绿（受控全量；不要直接 `npm test`；注意本机 `resolveClaude.test.ts` 有已知环境性失败，需定点复跑归因）
 - [ ] `npm run build:mobile` 绿（移动端有独立 tsconfig，不在根 typecheck 覆盖内）
 - [ ] **能力面三态表逐面表态**（`ENGINE_CAPABILITIES`）：native 有可执行锚点、emulated 三件套齐备、unsupported 有机制理由 + 双端 UI 收敛；**命令型面无 no-op / 静默 return**（`SILENT_STUB` 门禁为 0）
 - [ ] **能力面行为 conformance**：本引擎声明 `native` 的六个先行面（用量口径 / 后台账本 / 压缩 / 提问表单 / 思考档 / 计划文档）在 `test/conformance/` 里跑通同一 fixture；`emulated` 跑通降级路径；`unsupported` 过负锚点
