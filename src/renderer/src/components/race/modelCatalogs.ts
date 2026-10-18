@@ -11,7 +11,7 @@
 
 import { useEffect, useState } from 'react';
 
-import type { CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, OmpCatalog, OpencodeCatalog } from '@shared/types';
+import type { CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, KimiConfigModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { CLAUDE_MODELS, CLAUDE_LABELS, claudeModelLabel, engineRoleModelLabel } from '@shared/claudeModelLabels';
 export { CLAUDE_LABELS, claudeModelLabel, engineRoleModelLabel } from '@shared/claudeModelLabels';
@@ -99,6 +99,9 @@ export function modelDisplayLabel(
     ompCatalog?: OmpCatalog | null;
     opencodeCatalog?: OpencodeCatalog | null;
     dshCatalog?: DshCatalog | null;
+    kimiCatalog?: KimiCatalogModel[];
+    /** config.toml 的用户别名表（`[models.X]`）—— 别名即用户选定的展示名，见下。 */
+    kimiModels?: KimiConfigModel[];
     claudeLabels?: Record<string, string> | null;
     lang: 'zh' | 'en';
     /** 紧凑位（输入框触发胶囊）：claude 网关映射只显示自定义名，省略「（别名）」。 */
@@ -130,6 +133,21 @@ export function modelDisplayLabel(
 		// 目录缺条目 → 去 provider/ 前缀显示裸模型 id（omp 同款兜底）。
 		const slash = id.indexOf('/');
 		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
+	}
+	if (engine === 'kimi') {
+		// 目录 `display_name` 的语义是 `displayName ?? name ?? id`（引擎 catalog.ts
+		// 核实，displayName 来自 config.toml 的同名字段）：它是**用户自己写的名**，
+		// 直接用最准（`kimi/k3` → config `display_name = "K3"`）。
+		// 唯一要挡的是**回落态**：用户没写 display_name 时引擎回落到上游模型 id
+		// （`Kimi K3` → `kimi-k3-1`、`GLM 5.3` → `glm-5.3`）—— 此时别名才是用户
+		// 选定的名字，拿 id 覆盖等于把用户的命名改掉。
+		// 判据 = 展示名与该别名的上游模型 id 相同（config.toml 的 `model` 键）。
+		// 不做去 provider 前缀：kimi 的 `kimi/k3` 是真实模型键，去前缀会与别名撞名。
+		const kimiName = ctx.kimiCatalog?.find((m) => m.model === id)?.displayName;
+		if (kimiName) {
+			const cfg = ctx.kimiModels?.find((m) => m.alias === id);
+			if (cfg?.model !== kimiName) return kimiName;
+		}
 	}
 	return ANTIGRAVITY_LABELS[id] ?? CLAUDE_LABELS[id] ?? id;
 }
