@@ -32,6 +32,15 @@ type GitResult = { code: number; stdout: string; stderr: string };
 
 export type FileStatus = 'modified' | 'added' | 'deleted';
 
+/** 两树 raw diff 的一条：状态 + 两侧 blob hash（该侧不存在时 null，如新增的 old / 删除的 new）。 */
+export type RawDiffEntry = { status: FileStatus; oldHash: string | null; newHash: string | null };
+
+/** raw diff 里「该侧不存在」用全零 hash 表示（长度随 core.abbrev 变，故只认全零）。 */
+const NULL_HASH_RE = /^0+$/;
+
+/** numstat 内部形态：binary 供 EOL 过滤判据使用（对外投影时只暴露增删数）。 */
+type NumstatEntry = { adds: number; dels: number; binary: boolean };
+
 /** 影子仓库忽略：用户真实 .git 与常见重目录，避免首次 add 卷入海量文件。 */
 const SHADOW_EXCLUDE = ['.git/', 'node_modules/', '.venv/', 'venv/', 'dist/', 'out/', 'build/', 'target/', '.next/'];
 
@@ -400,18 +409,33 @@ export class ShadowGit {
     hash: string,
     paths?: readonly string[],
   ): Promise<Map<string, { adds: number; dels: number; status: FileStatus }>> {
+    return (await this.diffStatChecked(root, hash, paths)).changes;
+  }
+
+  /** 与 diffStat 同口径，但额外如实回报「本次 git 调用是否可信」。
+   *
+   *  为什么必须能区分：diffStat 在 ensure 失败 / spawn 错误 / 基线悬空时同样
+   *  返回**空 Map**，与「真的已经没有差异」不可区分。修剪类调用方（ChangeTracker
+   *  的 touched prune）若把不可信空结果当「与基线一致」，一次 git 抖动就会把
+   *  合法变更连同证据永久清账。`ok=false` 时调用方必须罢手。 */
+  async diffStatChecked(
+    root: string,
+    hash: string,
+    paths?: readonly string[],
+  ): Promise<{ ok: boolean; changes: Map<string, { adds: number; dels: number; status: FileStatus }> }> {
     return this.lock(root, async () => {
       const out = new Map<string, { adds: number; dels: number; status: FileStatus }>();
       const gitdir = await this.ensure(root);
-      if (!gitdir) return out;
+      if (!gitdir) return { ok: false, changes: out };
       // 路径限定时 add 也带同一 pathspec：`-A` 语义下未跟踪的新建文件照常入 index，
       // 但不必为与本次查询无关的文件做整树 stat/哈希（那正是慢的来源）。索引因此
       // 只在这几个路径上保持新鲜 —— 需要全量的调用方各自跑一次整树 add（snapshot/
       // 不带 paths 的 diffStat），口径不变。
       const scoped = !!paths && paths.length > 0;
       const spec = scoped ? [...paths] : ['.'];
-      if (scoped) await this.git(gitdir, root, ['add', '-A', '--', ...spec]);
-      else await this.git(gitdir, root, ['add', '-A']); // 刷新 index=工作树，纳入新建/删除
+      const add = scoped
+        ? await this.git(gitdir, root, ['add', '-A', '--', ...spec])
+        : await this.git(gitdir, root, ['add', '-A']); // 刷新 index=工作树，纳入新建/删除
       const nam = await this.git(gitdir, root, ['diff', '--cached', '--name-status', '--no-renames', hash, '--', ...spec]);
       const status = new Map<string, FileStatus>();
       if (nam.code === 0) {
@@ -474,6 +498,191 @@ export class ShadowGit {
       for (const [file, st] of status)
         if (!out.has(file) && !(numstatOk && st === 'modified'))
           out.set(file, { adds: 0, dels: 0, status: st });
+      // 可信判据：index 刷新成功，且至少一条 diff 命令成功。两条都失败 =
+      // 基线悬空 / git 不可用 / 命令异常，空 Map 不代表「无差异」。
+      const ok = add.code === 0 && (nam.code === 0 || numstatOk);
+      return { ok, changes: out };
+    });
+  }
+
+  /**
+   * 解析 `git diff --raw` 输出行（`:100644 100644 <old> <new> <STATUS>\t<path>`）。
+   * 调用方一律带 `--no-abbrev`（全长 40 字符）：`core.abbrev=auto` 会随对象数
+   * 增长自动升位，缩写形态随之变化 —— 台账里落账的 hash 若按缩写存，跨进程/
+   * 跨回合比较就会因长度不同而恒不等（回退被永久误拦）。两侧缺失用全零占位
+   * → 投影为 null。路径按第一个 TAB 切（路径自身可含空格）。
+   */
+  private parseRawDiff(stdout: string): Map<string, RawDiffEntry> {
+    const out = new Map<string, RawDiffEntry>();
+    for (const line of stdout.split('\n')) {
+      const t = line.replace(/\r$/, '');
+      if (!t.startsWith(':')) continue;
+      const tab = t.indexOf('\t');
+      if (tab < 0) continue;
+      const meta = t.slice(1, tab).split(' ');
+      if (meta.length < 5) continue;
+      const oldHash = meta[2]!;
+      const newHash = meta[3]!;
+      const code = meta[4]!;
+      const file = t.slice(tab + 1).trim();
+      if (!file) continue;
+      out.set(file, {
+        status: code.startsWith('A') ? 'added' : code.startsWith('D') ? 'deleted' : 'modified',
+        oldHash: NULL_HASH_RE.test(oldHash) ? null : oldHash,
+        newHash: NULL_HASH_RE.test(newHash) ? null : newHash,
+      });
+    }
+    return out;
+  }
+
+  /** 解析 `git diff --numstat` 输出行（`<adds>\t<dels>\t<path>`；二进制侧为 `-`）。 */
+  private parseNumstat(stdout: string): Map<string, NumstatEntry> {
+    const out = new Map<string, NumstatEntry>();
+    for (const line of stdout.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      const parts = t.split('\t');
+      if (parts.length < 3) continue;
+      const [a, d] = parts;
+      const file = parts.slice(2).join('\t');
+      const binary = a === '-' || d === '-';
+      out.set(file, {
+        adds: binary ? 0 : parseInt(a!, 10) || 0,
+        dels: binary ? 0 : parseInt(d!, 10) || 0,
+        binary,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 两快照树之间的 raw diff：相对路径 → 状态 + 两侧 blob hash。
+   * 纯 tree-to-tree（不碰 index/工作树）；git 失败返回空 Map（调用方按「无变更」处理）。
+   */
+  async diffRawBetween(
+    root: string,
+    from: string,
+    to: string,
+    paths?: readonly string[],
+  ): Promise<Map<string, RawDiffEntry>> {
+    return this.lock(root, async () => {
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return new Map<string, RawDiffEntry>();
+      const spec = paths && paths.length > 0 ? [...paths] : ['.'];
+      // --no-abbrev：落账/比较一律用全长 hash（缩写长度会随 core.abbrev 升位）。
+      const r = await this.git(gitdir, root, ['diff', '--raw', '--no-abbrev', '--no-renames', from, to, '--', ...spec]);
+      if (r.code !== 0) return new Map<string, RawDiffEntry>();
+      return this.parseRawDiff(r.stdout);
+    });
+  }
+
+  /** 两快照树之间的增删行数（`-w` 可忽略空白差异；`--ignore-cr-at-eol`
+   *  可忽略行尾 CR 差异；二进制侧记 0）。失败返回空 Map。
+   *  需要区分「成功但无差异」与「调用失败」时用 diffNumstatBetweenChecked。 */
+  async diffNumstatBetween(
+    root: string,
+    from: string,
+    to: string,
+    paths?: readonly string[],
+    opts?: { ignoreWhitespace?: boolean; ignoreCrAtEol?: boolean },
+  ): Promise<Map<string, { adds: number; dels: number }>> {
+    return (await this.diffNumstatBetweenChecked(root, from, to, paths, opts)).changes;
+  }
+
+  /** diffNumstatBetween 的**成败可判**形态：`ok=false` = ensure 失败 / 最终 git
+   *  命令非零退出（含 --ignore-cr-at-eol 回退后仍失败）/ 解析抛错。
+   *
+   *  调用方不得把 `ok=false` 的空表读成「git 成功但无差异」：`git diff -w`
+   *  对语义无变化的文件是**整条省略**（不是输出 `0 0`），「缺席 = 零语义变更」
+   *  只有在调用本身成功时才成立；否则会把每个文件都臆造成纯格式改动。 */
+  async diffNumstatBetweenChecked(
+    root: string,
+    from: string,
+    to: string,
+    paths?: readonly string[],
+    opts?: { ignoreWhitespace?: boolean; ignoreCrAtEol?: boolean },
+  ): Promise<{ ok: boolean; changes: Map<string, { adds: number; dels: number }> }> {
+    return this.lock(root, async () => {
+      const out = new Map<string, { adds: number; dels: number }>();
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return { ok: false, changes: out };
+      const args = ['diff', '--numstat', '--no-renames'];
+      if (opts?.ignoreWhitespace) args.push('-w');
+      if (opts?.ignoreCrAtEol) args.push('--ignore-cr-at-eol');
+      const spec = paths && paths.length > 0 ? [...paths] : ['.'];
+      args.push(from, to, '--', ...spec);
+      let r = await this.git(gitdir, root, args);
+      // git 2.14+ 才支持 --ignore-cr-at-eol；不识别时回退裸 numstat（口径退化为
+      // 无行尾忽略，而不是整表为空），与 diffStat/diffStatDetailed 的兜底一致。
+      if (opts?.ignoreCrAtEol && r.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(r.stderr)) {
+        r = await this.git(gitdir, root, args.filter((a) => a !== '--ignore-cr-at-eol'));
+      }
+      if (r.code !== 0) return { ok: false, changes: out };
+      try {
+        for (const [file, e] of this.parseNumstat(r.stdout)) out.set(file, { adds: e.adds, dels: e.dels });
+      } catch {
+        // 解析失败时已有条目来源不可信，整表作废（不可与「成功空表」混同）。
+        return { ok: false, changes: new Map<string, { adds: number; dels: number }>() };
+      }
+      return { ok: true, changes: out };
+    });
+  }
+
+  /**
+   * diffStat 的**详细**形态：额外给出两侧 blob hash（供回退 hash 闸门/精确归因）。
+   * 统计口径与 diffStat 完全一致（scoped `add -A` → `--cached --raw` 取状态+hash →
+   * `--cached --numstat --ignore-cr-at-eol` 取行数；M+0/0 纯 EOL 过滤 + numstat
+   * 失败时保留 name-status 兜底条目）。diffStat 本身保持不变（其他调用方依赖）。
+   */
+  async diffStatDetailed(
+    root: string,
+    hash: string,
+    paths?: readonly string[],
+  ): Promise<Map<string, { adds: number; dels: number; status: FileStatus; oldHash: string | null; newHash: string | null }>> {
+    return this.lock(root, async () => {
+      const out = new Map<
+        string,
+        { adds: number; dels: number; status: FileStatus; oldHash: string | null; newHash: string | null }
+      >();
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return out;
+      const scoped = !!paths && paths.length > 0;
+      const spec = scoped ? [...paths] : ['.'];
+      if (scoped) await this.git(gitdir, root, ['add', '-A', '--', ...spec]);
+      else await this.git(gitdir, root, ['add', '-A']);
+      // --no-abbrev：台账 lastWriteHash / 回退闸门按全长 hash 落账与比较
+      // （缩写长度会随 core.abbrev 升位，跨进程比较会恒不等）。
+      const raw = await this.git(gitdir, root, ['diff', '--cached', '--raw', '--no-abbrev', '--no-renames', hash, '--', ...spec]);
+      const parsed = raw.code === 0 ? this.parseRawDiff(raw.stdout) : new Map<string, RawDiffEntry>();
+      let num = await this.git(gitdir, root, [
+        'diff',
+        '--cached',
+        '--numstat',
+        '--no-renames',
+        '--ignore-cr-at-eol',
+        hash,
+        '--',
+        ...spec,
+      ]);
+      if (num.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(num.stderr)) {
+        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', hash, '--', ...spec]);
+      }
+      for (const [file, e] of this.parseNumstat(num.stdout)) {
+        const entry = parsed.get(file) ?? { status: 'modified' as FileStatus, oldHash: null, newHash: null };
+        // M + 0/0（非二进制）= 纯行尾/文件末尾换行/mode 翻转，无内容变更 → 不进统计。
+        if (!e.binary && entry.status === 'modified' && e.adds === 0 && e.dels === 0) continue;
+        out.set(file, { adds: e.adds, dels: e.dels, ...entry });
+      }
+      // numstat 成功时纯 EOL 的 M 已滤除；numstat 整体失败（基线损坏等）时必须保留
+      // 状态条目（可见性优先），与 diffStat 的兜底口径一致。
+      const numstatOk = num.code === 0;
+      if (!numstatOk)
+        log.warn('changes', 'diffStatDetailed numstat failed — keep raw-status fallback entries visible', {
+          stderr: num.stderr.slice(0, 300),
+        });
+      for (const [file, entry] of parsed)
+        if (!out.has(file) && !(numstatOk && entry.status === 'modified'))
+          out.set(file, { adds: 0, dels: 0, ...entry });
       return out;
     });
   }
