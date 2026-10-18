@@ -128,7 +128,10 @@ describe('手机端动态工作流卡接线', () => {
       wfScroller?.className.toString(),
       'Workflow 内容区滚动容器必须挂载 .scroll-quiet（契约 9）',
     ).toContain('scroll-quiet');
-
+    expect(
+      wfScroller?.className.toString(),
+      'Workflow 内容区滚动容器必须挂载 scrollbar-stable 常驻预留槽位（契约 96）',
+    ).toContain('scrollbar-stable');
     // 3. 未展开时：行头有快捷 aria-label="查看执行过程" 幽灵按钮，且外部绝不裸露平铺「查看执行过程」文字横条
     expect(host.textContent, '折叠态严禁向列表流平铺裸露「查看执行过程」文字横条').not.toContain('查看执行过程');
     const ghostViewBtn = host.querySelector('div.group button[aria-label="查看执行过程"]');
@@ -193,19 +196,15 @@ describe('手机端动态工作流卡接线', () => {
       '阶段行箭头必须保留（按开合态出 chevR / chevD）',
     ).toBeTruthy();
 
-    // 2. 左缘零缩进：行内左内边距与列表导轨缩进都必须缺席。
-    //    缩进原为「导轨 ml-[6px] + border-l-2 + pl-3」+ 行内 px-2 = 28px，手机窄屏下把标题
-    //    与元数据挤到右侧放不下。「能红」自检：把任一缩进加回去，本两条断言必红。
-    //    （真实像素残差见 scripts/_wfcard-row-probe.cjs：jsdom 无排版引擎，getBoundingClientRect
-    //    恒为零，几何只能在 Electron 离屏里量。）
-    expect(agentBtn!.className, 'agent 行不得再声明左内边距（px-2 的左半边）').not.toMatch(/(^|\s)(pl-|px-)/);
+    // 2. 方案 B：子代理列表采用 1px 极细微导轨（ml-[6px] border-l pl-2，中心对齐上方箭头 x=7px）。
+    //    行内左内边距收敛为 0，不再叠加多余内边距（契约 375）。
+    expect(agentBtn!.className, 'agent 行不得声明多余左内边距').not.toMatch(/(^|\s)(pl-[1-9]|px-[1-9])/);
     const railWrap = agentBtn!.closest('.space-y-1');
     expect(railWrap, 'agent 列表容器必须存在').toBeTruthy();
     expect(
       railWrap!.className,
-      '导轨缩进（ml-[6px] / border-l-2 / pl-3）必须移除',
-    ).not.toMatch(/ml-\[6px\]|border-l-2|(^|\s)pl-3/);
-
+      '子代理容器挂载 1px 极细半透明树形微导轨（方案 B）',
+    ).toContain('border-l');
     // 3. 图标槽仍是首行首元素（与阶段行箭头同在容器内容左缘起排的结构前提）。
     const firstRow = agentBtn!.firstElementChild;
     expect(firstRow?.className).toContain('flex');
@@ -646,6 +645,177 @@ describe('手机端动态工作流卡接线', () => {
     expect(strip, '揭示条必须带 id（供 aria-controls 定位）').toBeTruthy();
     expect(strip!.textContent, '揭示条正文必须已 trim（首尾空白均不得残留）').toBe('WF_TRIM_TEXT');
     expect(trigger!.getAttribute('aria-controls'), '触发器必须 aria-controls 指向揭示条').toBe(strip!.id);
+    // ③ info 按钮必须位于折叠箭头左侧（折叠箭头为最右端锚点，用户裁决：info 按钮不得位于折叠箭头右侧）
+    const chevronHandle = host.querySelector('button svg path[d="m9 6 6 6-6 6"], button svg path[d="m6 9 6 6 6-6"]');
+    expect(chevronHandle, '折叠箭头必须在场').toBeTruthy();
+    expect(
+      trigger!.compareDocumentPosition(chevronHandle!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      'info 按钮必须位于折叠箭头左侧（DOM 顺序在折叠箭头之前）',
+    ).toBeTruthy();
+  });
+
+  it('★ 工作流阶段行：折叠态下在途 Step 显著标识（金边高亮 + BrandSpinner）且空/完成态区分明确', async () => {
+    root = createRoot(host);
+    const multiPhaseMsg: ToolCallMsg = {
+      ...WF,
+      id: 'm-wf-multiphase',
+      workflow: {
+        name: 'omp-research',
+        status: 'in_progress',
+        phases: [
+          {
+            title: 'Recon',
+            agents: [
+              { id: 'p1-1', label: 'recon-agent', state: 'done' },
+            ],
+          },
+          {
+            title: 'Feature scan',
+            agents: [
+              { id: 'p2-1', label: 'scan-agent-1', state: 'done' },
+              { id: 'p2-2', label: 'scan-agent-2', state: 'running' },
+            ],
+          },
+          {
+            title: 'Synthesis',
+            agents: [],
+          },
+        ],
+        agentsTotal: 3,
+        agentsDone: 2,
+      },
+    };
+
+    await act(async () => {
+      root.render(<ToolStandalone msg={multiPhaseMsg} />);
+    });
+
+    const phaseButtons = host.querySelectorAll<HTMLButtonElement>('button.group\\/phase');
+    expect(phaseButtons.length, '应渲染 3 个阶段行按钮').toBe(3);
+
+    // 1. 各阶段标题清晰呈现，去冗余「步骤 N」文字标签（用户裁决：去 boilerplate 标签）
+    expect(phaseButtons[0]!.textContent).toContain('Recon');
+    expect(phaseButtons[1]!.textContent).toContain('Feature scan');
+    expect(phaseButtons[2]!.textContent).toContain('Synthesis');
+    expect(host.textContent).not.toContain('步骤 1');
+
+    // 2. 步骤 2 正在运行：左侧为 Chevron 折叠箭头并呈现 text-accent 高亮，右侧计数胶囊呈现 BrandSpinner
+    const runningBtn = phaseButtons[1]!;
+    expect(runningBtn.className, '在途步骤行不得带有整行大金框 border-accent').not.toContain('border-accent');
+    expect(runningBtn.className, '在途步骤行不得带有整行大底色 bg-accent').not.toContain('bg-accent');
+    const runningChev = runningBtn.firstElementChild?.querySelector('svg');
+    expect(runningChev, '在途步骤行左侧首项必须是折叠箭头').toBeTruthy();
+    expect(runningBtn.firstElementChild?.className).toContain('text-accent');
+    const runningSpinner = runningBtn.querySelector('.brand-sparkle');
+    expect(runningSpinner, '在途步骤行右侧计数胶囊内必须呈现 BrandSpinner 指示器').toBeTruthy();
+
+    // 3. 步骤 1 已完成：右侧计数胶囊带有 CircleCheck 图标且无 BrandSpinner
+    const doneBtn = phaseButtons[0]!;
+    expect(doneBtn.querySelector('.brand-sparkle'), '已完成步骤行不得带有 BrandSpinner').toBeNull();
+    const doneCheck = doneBtn.querySelector('svg.text-ok\\/80');
+    expect(doneCheck, '已完成步骤行右侧计数胶囊内必须带有完成勾选图标 CircleCheck').toBeTruthy();
+
+    // 4. 步骤 3 为空阶段（0/0）：文字弱化呈淡色
+    const emptyBtn = phaseButtons[2]!;
+    expect(emptyBtn.textContent).toContain('0/0');
+    expect(emptyBtn.querySelector('span.text-ink-faint\\/70'), '未启动空阶段标题文字应弱化显示').toBeTruthy();
+  });
+
+  it('★ 方案 B：阶段行左侧独占 Chevron，子代理名下挂 1px 微导轨线（父子层级清晰区分）', async () => {
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={WF} />);
+    });
+
+    const phaseBtn = host.querySelector<HTMLButtonElement>('button.group\\/phase');
+    expect(phaseBtn, 'Step 行必须存在').toBeTruthy();
+    expect(phaseBtn!.className, 'Step 行左侧不得附加任何缩进 padding（防层级倒挂）').not.toMatch(/(^|\s)px-[1-9]|(^|\s)pl-[1-9]/);
+    expect(phaseBtn!.className, 'Step 行不得挂载多层边框容器样式（契约 2 去嵌套框）').not.toContain('border');
+    expect(phaseBtn!.className, 'Step 行不得挂载圆角底框样式').not.toContain('rounded-lg');
+
+    // 阶段行首元素必须是 14px 箭头插槽
+    const phaseIconSlot = phaseBtn!.firstElementChild;
+    expect(phaseIconSlot?.className, '阶段行首元素必须为 14px 插槽').toContain('h-3.5 w-3.5');
+    expect(phaseIconSlot?.querySelector('svg'), '阶段行左侧必须独占折叠箭头').toBeTruthy();
+
+    // 子代理容器挂载 1px 树形微导轨线（方案 B）
+    const agentRow = host.querySelector<HTMLElement>('div.group button[aria-expanded]');
+    const railContainer = agentRow!.closest('.border-l');
+    expect(railContainer, '子代理必须嵌套在 1px 半透明微导轨容器内（方案 B）').toBeTruthy();
+    expect(railContainer!.className).toContain('ml-[6px]');
+    expect(railContainer!.className).toContain('border-line/40');
+  });
+
+  it('★ 次行元数据两段分流：用量 Tokens 与耗时恒定右对齐，在途与终态时间列永不左跳', async () => {
+    root = createRoot(host);
+    const splitMsg: ToolCallMsg = {
+      ...WF,
+      id: 'm-wf-split',
+      workflow: {
+        name: 'omp-align',
+        status: 'in_progress',
+        phases: [
+          {
+            title: 'Align Phase',
+            agents: [
+              {
+                id: 'done-agent',
+                label: '06j interactive',
+                state: 'done',
+                model: 'deepseek-flash',
+                tokens: 514_000,
+                durationMs: 2_747_000,
+              },
+              {
+                id: 'running-agent',
+                label: '06l workspace',
+                state: 'running',
+                model: 'deepseek-flash',
+                lastToolSummary: 'cd /home/user/ai-agent',
+                startedAt: Date.now() - 2_779_000,
+                lastProgressAt: Date.now(),
+              },
+            ],
+          },
+        ],
+        agentsTotal: 2,
+        agentsDone: 1,
+      },
+    };
+
+    await act(async () => {
+      root.render(<ToolStandalone msg={splitMsg} />);
+    });
+
+    const metaRows = host.querySelectorAll<HTMLElement>('div.pl-\\[22px\\]');
+    expect(metaRows.length, '应渲染 2 行子代理次行元数据').toBe(2);
+
+    // 1. 次行必须采用两段式布局：justify-between
+    for (const row of metaRows) {
+      expect(row.className, '次行必须声明 justify-between 以实现左右两段分流').toContain('justify-between');
+    }
+
+    // 2. 已完成项（06j）：左侧首项必须是模型名（垂直对齐真源），右侧是 tokens + duration
+    const doneMeta = metaRows[0]!;
+    const doneLeft = doneMeta.children[0] as HTMLElement;
+    const doneRight = doneMeta.children[1] as HTMLElement;
+    expect(doneLeft.firstElementChild?.textContent, '已完成项左侧首元素必须是模型名').toContain('deepseek-flash');
+    expect(doneLeft.firstElementChild?.className, '已完成项模型名应拥有宽裕空间 max-w-[190px]（无在途命令挤占）').toContain('max-w-[190px]');
+    expect(doneRight.textContent).toContain('514k');
+    expect(doneRight.textContent).toContain('45m 47s');
+    expect(doneRight.className).toContain('shrink-0');
+    expect(doneRight.className).toContain('tabular-nums');
+
+    // 3. 运行中项（06l）：左侧首项同样必须是模型名（与已完成项垂直对齐！），随后才是在途工具命令
+    const runningMeta = metaRows[1]!;
+    const runningLeft = runningMeta.children[0] as HTMLElement;
+    const runningRight = runningMeta.children[1] as HTMLElement;
+    expect(runningLeft.firstElementChild?.textContent, '运行中项左侧首元素同样必须是模型名（消除跨行错位）').toContain('deepseek-flash');
+    expect(runningLeft.firstElementChild?.className, '在途项模型名受控于 max-w-[110px] 给在途工具命令留出空间').toContain('max-w-[110px]');
+    expect(runningLeft.children[1]?.textContent, '在途工具紧跟模型名之后呈现').toContain('cd /home/user/ai-agent');
+    expect(runningRight.textContent).toMatch(/46m \d+s/);
+    expect(runningRight.className).toContain('shrink-0');
+    expect(runningRight.className).toContain('tabular-nums');
   });
 });
 

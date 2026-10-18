@@ -466,11 +466,10 @@ describe('桌面端动态工作流卡接线', () => {
     const sparkles = orbit?.querySelectorAll('.brand-sparkle');
     expect(sparkles?.length, '星轨内必须包含 3 颗错峰脉冲星芒').toBe(3);
 
-    // 2. 刚性列宽槽位（模型 130px、tokens 64px、耗时 58px）
-    expect(host.querySelector('.w-\\[130px\\]'), '模型位必须定宽 130px 锁定对齐').toBeTruthy();
-    expect(host.querySelector('.w-\\[64px\\]'), 'Tokens 列必须定宽 64px 锁定右对齐').toBeTruthy();
-    expect(host.querySelector('.w-\\[58px\\]'), '耗时列必须定宽 58px 锁定右对齐').toBeTruthy();
-
+    // 2. 刚性列宽槽位（模型 96px、tokens 46px、耗时 44px）
+    expect(host.querySelector('.w-\\[96px\\]'), '模型位必须定宽 96px 锁定对齐').toBeTruthy();
+    expect(host.querySelector('.w-\\[46px\\]'), 'Tokens 列必须定宽 46px 锁定右对齐').toBeTruthy();
+    expect(host.querySelector('.w-\\[44px\\]'), '耗时列必须定宽 44px 锁定右对齐').toBeTruthy();
     // 3. 点击展开子代理预览（行容器是 button —— a11y：键盘可达，非 div onClick）
     const agentRow = [...host.querySelectorAll('button')].find((b) =>
       (b.textContent ?? '').includes('agent-1'),
@@ -1028,6 +1027,139 @@ describe('桌面端动态工作流卡接线', () => {
       expect(strip, '揭示条必须带 id（供 aria-controls 定位）').toBeTruthy();
       expect(strip!.textContent, '揭示条正文必须已 trim（首尾空白均不得残留）').toBe('WF_TRIM_TEXT');
       expect(trigger!.getAttribute('aria-controls'), '触发器必须 aria-controls 指向揭示条').toBe(strip!.id);
+      // ③ info 按钮必须位于折叠箭头左侧（折叠箭头为最右端锚点，用户裁决：info 按钮不得位于折叠箭头右侧）
+      const chevronHandle = host.querySelector('svg.lucide-chevron-right, svg.lucide-chevron-down');
+      expect(chevronHandle, '折叠箭头必须在场').toBeTruthy();
+      expect(
+        trigger!.compareDocumentPosition(chevronHandle!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        'info 按钮必须位于折叠箭头左侧（DOM 顺序在折叠箭头之前）',
+      ).toBeTruthy();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('★ 桌面端工作流阶段行：折叠态下在途 Step 显著标识（金边高亮 + BrandSpinner）且空/完成态区分明确', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const multiPhaseMsg: UnifiedMessage = {
+      id: 'm-wf-desktop-multiphase',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-desktop-multiphase',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'omp-research',
+      status: 'in_progress',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'omp-research',
+          status: 'in_progress',
+          phases: [
+            {
+              title: 'Recon',
+              agents: [
+                { id: 'p1-1', label: 'recon-agent', state: 'done' },
+              ],
+            },
+            {
+              title: 'Feature scan',
+              agents: [
+                { id: 'p2-1', label: 'scan-agent-1', state: 'done' },
+                { id: 'p2-2', label: 'scan-agent-2', state: 'running' },
+              ],
+            },
+            {
+              title: 'Synthesis',
+              agents: [],
+            },
+          ],
+          agentsTotal: 3,
+          agentsDone: 2,
+        },
+      },
+    };
+
+    try {
+      await act(async () => {
+        root.render(<MessageItem msg={multiPhaseMsg} sessionId="s-desktop-multiphase" />);
+      });
+
+      const phaseButtons = host.querySelectorAll<HTMLButtonElement>('button.group\\/phase');
+      expect(phaseButtons.length, '应渲染 3 个阶段行按钮').toBe(3);
+
+      // 1. 各阶段标题清晰呈现，去冗余「步骤 N」文字标签
+      expect(phaseButtons[0]!.textContent).toContain('Recon');
+      expect(phaseButtons[1]!.textContent).toContain('Feature scan');
+      expect(phaseButtons[2]!.textContent).toContain('Synthesis');
+      expect(host.textContent).not.toContain('步骤 1');
+
+      // 2. 步骤 2 正在运行：左侧 14px 插槽内呈现 BrandSpinner（与 subagent 同列同侧！），折叠箭头置于右端
+      const runningBtn = phaseButtons[1]!;
+      expect(runningBtn.className, '在途步骤行不得带有整行大金框 border-accent').not.toContain('border-accent');
+      expect(runningBtn.className, '在途步骤行不得带有整行大底色 bg-accent').not.toContain('bg-accent');
+      const runningSpinner = runningBtn.firstElementChild?.querySelector('.brand-sparkle');
+      expect(runningSpinner, '在途步骤行左侧首项插槽内必须呈现 BrandSpinner 指示器').toBeTruthy();
+
+      // 3. 步骤 1 已完成：左侧 14px 插槽内带有 CircleCheck 图标且无 BrandSpinner
+      const doneBtn = phaseButtons[0]!;
+      expect(doneBtn.className, '已完成步骤行不得带有金边高亮').not.toContain('border-accent');
+      expect(doneBtn.querySelector('.brand-sparkle'), '已完成步骤行不得带有 BrandSpinner').toBeNull();
+      const doneCheck = doneBtn.firstElementChild?.querySelector('svg.text-ok\\/80');
+      expect(doneCheck, '已完成步骤行左侧必须带有完成勾选图标 CircleCheck').toBeTruthy();
+      // 4. 步骤 3 为空阶段（0/0）：文字弱化呈现淡色
+      const emptyBtn = phaseButtons[2]!;
+      expect(emptyBtn.textContent).toContain('0/0');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('★ 桌面端展开态下 Step 行左缘与导轨列齐平（去嵌套框与多余缩进）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const wfMsg: UnifiedMessage = {
+      id: 'm-wf-desktop-expand',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-desktop-expand',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'expand-test',
+      status: 'in_progress',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'expand-test',
+          status: 'in_progress',
+          phases: [
+            {
+              title: 'Phase-1',
+              agents: [
+                { id: 'a1', label: 'Agent-1', state: 'done' },
+              ],
+            },
+          ],
+          agentsTotal: 1,
+          agentsDone: 1,
+        },
+      },
+    };
+
+    try {
+      await act(async () => {
+        root.render(<MessageItem msg={wfMsg} sessionId="s-desktop-expand" />);
+      });
+
+      const phaseBtn = host.querySelector<HTMLButtonElement>('button.group\\/phase');
+      expect(phaseBtn, 'Step 行必须存在').toBeTruthy();
+      expect(phaseBtn!.className, 'Step 行不得声明 border 嵌套外框').not.toContain('border');
+      expect(phaseBtn!.className, 'Step 行不得声明 rounded-lg 容器').not.toContain('rounded-lg');
     } finally {
       await act(async () => root.unmount());
       host.remove();

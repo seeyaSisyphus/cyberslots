@@ -1839,9 +1839,12 @@ function MonitorCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call'
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
   const canceled = msg.status === 'canceled';
-  const elapsed = active
-    ? (msg.content?.elapsedMs ?? (m.startedAt ? Date.now() - m.startedAt : undefined))
-    : msg.durationMs;
+  // 终态用适配器定格的 elapsedMs（旧卡片无该字段才回退 durationMs）；运行中才按
+  // 本机 startedAt 外推 —— 否则任务结束后耗时仍随墙钟增长。
+  const elapsed =
+    msg.content?.elapsedMs ??
+    (active && m.startedAt ? Date.now() - m.startedAt : undefined) ??
+    msg.durationMs;
   const statusLabel = active
     ? t('bgMonitorWatching')
     : m.timedOut

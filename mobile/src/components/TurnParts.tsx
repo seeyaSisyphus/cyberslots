@@ -1377,9 +1377,10 @@ function MonitorCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
   const canceled = msg.status === 'canceled';
-  const elapsed = active
-    ? (msg.elapsedMs ?? (m.startedAt ? Date.now() - m.startedAt : undefined))
-    : msg.durationMs;
+  // 耗时只认主进程算好的 elapsedMs（运行中由投影按主进程时钟外推，终态由适配器
+  // 定格）。**绝不用本机时钟减远端 startedAt**（契约 347：主机/手机钟差会显示负值
+  // 或虚高；startedAt 也不再下发）。
+  const elapsed = msg.elapsedMs ?? msg.durationMs;
   const statusLabel = active
     ? t('bgMonitorWatching')
     : m.timedOut
@@ -1435,7 +1436,7 @@ function MonitorCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 haptics.impact('light');
                 void copyText(m.target);
               }}
-              className="shrink-0 text-accent"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-accent active:bg-bg-hover"
               aria-label={t('bgMonitorCopyTarget')}
             >
               <Copy size={12} />
