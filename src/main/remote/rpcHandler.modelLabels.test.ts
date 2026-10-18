@@ -27,6 +27,8 @@ vi.mock('../config/engineConfigs', () => ({
     codex: { catalogModels: [] },
     opencode: {},
     omp: {},
+    // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
+    'omp-rpc': {},
     antigravity: {},
     claude: { installed: true },
     dsh: {},

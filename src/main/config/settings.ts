@@ -24,7 +24,10 @@ import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/r
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 
-const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh'];
+// 顺序即「全新安装的默认展示序」（engineOrder = [...ENGINE_IDS]）→ 必须与
+// `EngineIcon.tsx` 的 DEFAULT_ENGINE_ORDER 及 i18n 的 engineHint 序号（第N引擎）
+// 一致：新引擎一律**追加到末尾**（老用户 sanitizeEngineOrder 也是补到末尾）。
+const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh', 'omp-rpc'];
 
 /** 远程控制设置消毒（docs/远程控制实施规格.md §4.8）：migrate()/set() 两条
  *  入口都走这里。结构非法整体回退 undefined；字段级非法丢弃/回默认并留痕。 */
@@ -621,6 +624,7 @@ const DEFAULTS: AppSettings = {
   workspaces: [],
   opencodeHiddenModels: [],
   ompHiddenModels: [],
+  ompRpcHiddenModels: [],
   antigravityDefaultModel: '',
   antigravityHiddenModels: [],
   antigravityAutoSwitch: false,
@@ -923,6 +927,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       : [],
     ompHiddenModels: Array.isArray(s.ompHiddenModels)
       ? s.ompHiddenModels.filter((x): x is string => typeof x === 'string')
+      : [],
+    ompRpcHiddenModels: Array.isArray(s.ompRpcHiddenModels)
+      ? s.ompRpcHiddenModels.filter((x): x is string => typeof x === 'string')
       : [],
     antigravityDefaultModel:
       typeof s.antigravityDefaultModel === 'string' ? s.antigravityDefaultModel : DEFAULTS.antigravityDefaultModel,

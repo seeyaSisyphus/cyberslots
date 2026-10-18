@@ -11,10 +11,10 @@
 import { app } from 'electron';
 import type { WebContents } from 'electron';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
-import type { EngineEvent, UsageInfo } from '@shared/types';
+import type { EngineEvent, EngineId, UsageInfo } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
 import { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -26,6 +26,23 @@ import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
+
+/** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
+ *   · `omp`（ACP）：engineSessionId 就是引擎会话 id，直接用；
+ *   · `omp-rpc`：engineSessionId 是**会话文件绝对路径**（适配器的主锚，见
+ *     `OmpRpcAdapter.postSpawnHandshake`），而工件目录名是 `<stamp>_<id>` ——
+ *     两者取「尾部 UUID 段」即得同一 id（文件名 `<stamp>_<uuid>.jsonl`，
+ *     stamp 自身不含下划线/字母表外字符）。
+ *  取不到 UUID 形状 = 不解，返回 undefined（`inlineOmpLocalArtifacts` 原样返回，
+ *  由 finalPlanProblems 的虚拟引用门槛兜底）——不猜键、不误配到别的会话目录。 */
+function ompLocalSessionRef(engine: EngineId | undefined, engineSessionId: string | undefined): string | undefined {
+  if (!engineSessionId) return undefined;
+  if (engine === 'omp') return engineSessionId;
+  if (engine !== 'omp-rpc') return undefined;
+  const base = basename(engineSessionId).replace(/\.jsonl$/i, '');
+  const hit = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(base);
+  return hit?.[1];
+}
 
 /** 角色回合后台挂起等待 drain 的绝对上限：挂起正常由「无挂起回合收尾」
  *  （接续回合）或 KAP 30s 超时广播解除；两者都不到来（引擎账本假阳性、

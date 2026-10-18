@@ -109,7 +109,7 @@ export function modelDisplayLabel(
 	if (engine === 'claude') return claudeModelLabel(id, ctx.claudeLabels?.[id], ctx.lang, { short: ctx.short });
 	const codexName = ctx.codexCatalog?.find((c) => c.slug === id)?.displayName;
 	if (codexName) return codexName;
-	if (engine === 'omp') {
+	if (engine === 'omp' || engine === 'omp-rpc') {
 		const ompName = ctx.ompCatalog?.models.find((m) => m.slug === id)?.displayName;
 		if (ompName) return ompName;
 		// 目录缺条目（如扩展模型超时未拉全）→ 去掉 provider/ 前缀显示裸模型 id，
@@ -173,6 +173,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   const hiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
   const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
+  const ompRpcHiddenList = useChatStore((s) => s.settings?.ompRpcHiddenModels);
   const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
 
@@ -184,11 +185,16 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     void loadDshCatalog();
   }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, refreshEngineConfigs]);
 
-  // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp/antigravity 模型。
+  // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp/omp-rpc/antigravity 模型。
   const hidden = new Set(hiddenList ?? []);
   const ocVisible = (ocCatalog?.models ?? []).filter((m) => !hidden.has(m.slug));
   const ompHidden = new Set(ompHiddenList ?? []);
-  const ompVisible = (ompCatalog?.models ?? []).filter((m) => !ompHidden.has(m.slug));
+  const ompCatalogModels = ompCatalog?.models ?? [];
+  const ompVisible = ompCatalogModels.filter((m) => !ompHidden.has(m.slug));
+  // omp-rpc 有**自己那一栏**的黑名单（`ompRpcHiddenModels`），与 omp 的互不套用：
+  // 同一份目录、两份可见集。
+  const ompRpcHidden = new Set(ompRpcHiddenList ?? []);
+  const ompRpcVisible = ompCatalogModels.filter((m) => !ompRpcHidden.has(m.slug));
   const agyHidden = new Set(agyHiddenList ?? []);
 
   const modelOptions = (engine: EngineId): ModelOption[] => {
@@ -202,6 +208,12 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     if (engine === 'omp') {
       // 平铺 <select> 无 grouping，重名模型必须靠前缀区分；与 Composer ompGroupLabel 同解析链。
       return ompVisible.map((m) => ({ value: m.slug, label: ompModelLabel(m) }));
+    }
+    if (engine === 'omp-rpc') {
+      // omp-rpc 与 omp 同目录 → 同款前缀标签，**绝不落下方 opencode fallthrough**（那会出别家模型）。
+      // 黑名单取**自己那一栏**的 `ompRpcHiddenModels`（与 omp 互不套用），与桌面 Composer、
+      // 主进程 rpcHandler 目录分支 / remoteService.filterHiddenModels、手机端同口径。
+      return ompRpcVisible.map((m) => ({ value: m.slug, label: ompModelLabel(m) }));
     }
     if (engine === 'antigravity') {
       return ANTIGRAVITY_MODELS.filter((m) => !agyHidden.has(m.value));
@@ -224,7 +236,10 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const defaultModel = (engine: EngineId): string => {
     if (engine === 'codex') return snap?.codex.model ?? snap?.codex.catalogModels?.[0]?.slug ?? '';
     if (engine === 'kimi') return snap?.kimi.defaultModel ?? modelOptions('kimi')[0]?.value ?? '';
+    // 默认模型各取**自己那一栏**的可见集首项：合并成一支会让 omp-rpc 的默认模型吃
+    // omp 的黑名单（2026-10-17 修正的既有不一致）。
     if (engine === 'omp') return ompVisible[0]?.slug ?? '';
+    if (engine === 'omp-rpc') return ompRpcVisible[0]?.slug ?? '';
     if (engine === 'antigravity') return 'claude-sonnet-4-6';
     if (engine === 'claude') return 'default';
     // dsh 目录无默认模型字段 — 取目录首项（空目录 = 引擎默认）。
@@ -255,8 +270,8 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       // 无声明的模型禁用控件。
       return dshCatalog?.models.find((m) => m.slug === modelId)?.efforts ?? [];
     }
-    if (engine === 'omp') {
-      // 值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型禁用控件。
+    if (engine === 'omp' || engine === 'omp-rpc') {
+      // 值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型禁用控件。omp-rpc 同目录。
       const entry = ompCatalog?.models.find((m) => m.slug === modelId);
       if (entry && entry.reasoning === false) return [];
       return entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;

@@ -9,6 +9,7 @@ import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { SubagentApplyStatusLine } from './SubagentApplyStatusLine';
+import { ModelList, modelSlugProvider } from './ModelList';
 import { MobileSelect } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -504,7 +505,8 @@ export function EffortPicker({
       .catch(() => onToast(t('failed')));
   };
 
-  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'claude';
+  // omp-rpc 与 omp 同二进制同目录 → 与 omp 同款「全名展示」策略（不自截断 provider 前缀）。
+  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'omp-rpc' || engine === 'claude';
 
   return (
     <>
@@ -667,6 +669,18 @@ export function ModelEffortPicker({
     return alias ? t('subagentInheritUsesRole', { role: alias }) : t('subagentFollowMain');
   };
 
+  /** 角色选择器选项：可见模型（服务端已按展示黑名单过滤 runtime.available）；
+   *  **当前角色模型即使被隐藏也保留** —— 否则选择器显示空值、用户也无法改回原模型。 */
+  const subagentOptionsFor = (role: { slug: string; model?: string }): { value: string; label: string; group?: string }[] => {
+    const base = [
+      { value: 'inherit', label: inheritLabel(role.slug) },
+      ...subagentModels.map((m) => ({ value: m, label: labelModel(m), group: modelSlugProvider(m) })),
+    ];
+    const current = role.model ?? 'inherit';
+    if (current === 'inherit' || base.some((o) => o.value === current)) return base;
+    return [{ value: current, label: labelModel(current), group: modelSlugProvider(current) }, ...base];
+  };
+
   const groups = groupModels(availableModels);
   const q = query.trim().toLowerCase();
 
@@ -753,7 +767,8 @@ export function ModelEffortPicker({
       .catch(() => onToast(t('failed')));
   };
 
-  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'claude';
+  // omp-rpc 与 omp 同二进制同目录 → 与 omp 同款「全名展示」策略（不自截断 provider 前缀）。
+  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'omp-rpc' || engine === 'claude';
 
   return (
     <>
@@ -945,31 +960,14 @@ export function ModelEffortPicker({
                 </div>
               )}
 
-              {/* 模型列表 */}
-              <div className="divide-y divide-line/40">
-                {filteredGroups.map((g) => (
-                  <div key={g.provider} className="py-1.5">
-                    <div className="px-2 pb-1 pt-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                      {g.provider}
-                    </div>
-                    {g.models.map((m) => {
-                      const isCur = m === currentModel;
-                      return (
-                        <button
-                          key={m}
-                          onClick={() => handlePickModel(m)}
-                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:bg-bg-hover ${
-                            isCur ? 'font-semibold text-accent' : 'text-ink'
-                          }`}
-                        >
-                          <span className="min-w-0 flex-1 truncate">{labelModel(m)}</span>
-                          {isCur && <span className="shrink-0 text-[11px] text-accent">✓</span>}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
+              {/* 模型列表（渲染件与设置页子代理选择器共用 `ModelList`，分组/选中态单源） */}
+              <ModelList
+                items={filteredGroups.flatMap((g) =>
+                  g.models.map((m) => ({ value: m, label: labelModel(m), group: g.provider })),
+                )}
+                current={currentModel}
+                onPick={handlePickModel}
+              />
             </div>
           ) : (
             <div className="flex flex-col -mx-2">
@@ -1021,13 +1019,11 @@ export function ModelEffortPicker({
                       <MobileSelect
                         title={r.displayName}
                         value={r.model ?? 'inherit'}
-                        options={[
-                          { value: 'inherit', label: inheritLabel(r.slug) },
-                          ...subagentModels.map((m) => ({ value: m, label: labelModel(m) })),
-                        ]}
+                        options={subagentOptionsFor(r)}
                         onChange={(m) => handlePickSubagent(r.slug, m)}
                         variant="ghost"
                         className="w-full"
+                        listStyle="model"
                       />
                     </div>
                   ))}

@@ -547,6 +547,9 @@ export class OmpAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     this.emit({ type: 'session.status', status: 'starting' });
+    // stderr 尾巴**按进程清零**：respawnForApproval 复用同一实例重跑 start()，若新
+    // 进程秒退且没打 stderr，启动错误会拼上**上一个进程**的陈旧尾巴，把真因指错。
+    this.stderrTail.length = 0;
     // （重）启动归零并广播 — 后台账本只在内存，respawn/重启后引擎侧作业状态
     // 不可知，渲染层据此清掉可能残留的后台派生态（自愈点同 kimi ACP）。
     this.resetBackgroundSniff();
@@ -580,7 +583,22 @@ export class OmpAdapter implements EngineAdapter {
     });
     child.on('exit', (code, signal) => {
       // respawn 主动杀掉的旧进程不算意外退出（this.child 已指向新进程/置空）。
-      if (this.disposed || this.child !== child) return;
+      if (this.disposed || this.child !== child) {
+        // **启动期失败**（还没拿到 sessionId）常常走「start 抛错 → SessionManager
+        // 随即 dispose → 本回调被 disposed 短路」这条链：此时别的日志只剩
+        // `ACP connection closed`，而真因全在引擎 stderr 里（实证：会话模型已被
+        // 下线时 omp 打印 `Model "…" not found` 后 exit 1）。丢掉 stderr 等于把
+        // 可行动的错误变成不可诊断的握手失败 —— 这里补一条，绝不静默。
+        if (!this.sessionId && this.stderrTail.length > 0) {
+          log.warn('engine.omp', 'engine exited during startup', {
+            code,
+            signal: signal ?? 'none',
+            pid: child.pid,
+            stderrTail: this.stderrTail.slice(-12).join(' | '),
+          });
+        }
+        return;
+      }
       // 进程退出 = 其后台子代理全部陪葬（子代理是引擎进程内的执行体）：开着的
       // fan-out 子卡永远等不到终态帧，此刻统一收 canceled（对齐 claude child exit）。
       this.cancelOpenSubagentCards();
@@ -624,7 +642,9 @@ export class OmpAdapter implements EngineAdapter {
       }),
       INIT_TIMEOUT_MS,
       'ACP initialize',
-    );
+    ).catch((err: unknown) => {
+      throw this.withStartupStderr(err);
+    });
     this.lastInitDoneTs = Date.now();
     this.lastSpawnToInitMs = this.lastInitDoneTs - this.lastSpawnTs;
     this.imagePromptCap =
@@ -634,7 +654,9 @@ export class OmpAdapter implements EngineAdapter {
       (initRes as { agentCapabilities?: { sessionCapabilities?: { resume?: unknown } } })
         .agentCapabilities?.sessionCapabilities?.resume != null;
 
-    const sess = await this.openSession();
+    const sess = await this.openSession().catch((err: unknown) => {
+      throw this.withStartupStderr(err);
+    });
     this.sessionId = sess.sessionId;
     // resume 成功的会话补一帧真实用量种子：omp ACP 在 resume/bootstrap 不推
     // usage_update（引擎 #emitBootstrapUpdates 实证），ContextRing 要等首个回合才亮。
@@ -675,6 +697,27 @@ export class OmpAdapter implements EngineAdapter {
 
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.sessionId };
+  }
+
+  /**
+   * 启动失败时把引擎 stderr 尾巴并进错误消息（2026-10-17 实机定位后补）。
+   *
+   * ACP 层在子进程退出时只会报 `ACP connection closed`，而**真因全在 stderr**：
+   * 实证「会话落盘的 modelId 已被 provider 下线」时，omp 打印
+   * `Model "wb/global:deepseek-v4.1-flash" not found. Run "omp models" …` 后 exit 1。
+   * 不拼上去，用户看到的只是一句无从下手的握手失败。
+   *
+   * 幂等：首行已在消息里则原样返回（避免被上层二次包装时重复）。
+   */
+  private withStartupStderr(err: unknown): Error {
+    const base = err instanceof Error ? err : new Error(String(err));
+    const tail = this.stderrTail.slice(-8).join('\n').trim();
+    if (!tail) return base;
+    const firstLine = tail.split('\n')[0] ?? '';
+    if (firstLine && base.message.includes(firstLine)) return base;
+    const wrapped = new Error(`${base.message}\n${tail}`);
+    wrapped.stack = base.stack;
+    return wrapped;
   }
 
   /** Resume the persisted engine session when possible, else start fresh. */

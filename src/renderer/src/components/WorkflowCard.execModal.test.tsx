@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import MessageList from './MessageList';
 import { SubagentTranscriptModal } from './SubagentTranscript';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
+import { useToastStore } from '../store/toastStore';
 import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
 
 const mockChat = vi.hoisted(() => ({
@@ -70,6 +71,8 @@ beforeEach(() => {
   (window as unknown as { cyberslots: unknown }).cyberslots = {
     // MessageList 自身会拉单条回答费用（与本次被测行为无关，缺了会抛）。
     turnUsageCosts: vi.fn(async () => []),
+    // 后台子代理单独停止（大窗 header）；默认按「两个都在跑」应答。
+    sessionCancelSubagents: vi.fn(async () => ({ cancelled: 2, noop: 0, failed: 0 })),
     sessionWorkflowTranscript: vi.fn(async (): Promise<WorkflowAgentTranscript> => {
       transcriptMock.calls += 1;
       if (transcriptMock.unavailable) return { entries: [], unavailable: true };
@@ -438,5 +441,106 @@ describe('子代理执行过程大窗：轮询停表（run 终态兜底收口）
     });
     await flush();
     expect(transcriptMock.calls, '运行中必须照常续排').toBe(2);
+  });
+});
+
+describe('子代理执行过程大窗：后台子代理单独停止', () => {
+  /** 可取消的 task 卡：后台 + 引擎侧 ids（批量派发一张卡多个 id）。 */
+  function cancelableTask(status: 'in_progress' | 'completed', background = true): UnifiedMessage {
+    return {
+      kind: 'tool_call',
+      id: 'm-task',
+      turnId: 1,
+      toolCallId: 'tc-task',
+      toolKind: 'task',
+      toolName: 'task',
+      title: '审计代码',
+      status,
+      createdAt: 1000,
+      content: {
+        text: 'SUMMARY_TEXT',
+        background,
+        subagent: { agentType: 'reviewer', ids: ['A', 'B'] },
+        progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: 'TASK_BODY', ts: 1 }] },
+      },
+    } as unknown as UnifiedMessage;
+  }
+
+  const openTaskModal = async (container: HTMLElement): Promise<void> => {
+    const btn = [...container.querySelectorAll('[role="button"]')].find(
+      (b) => b.getAttribute('aria-label') === '放大查看执行过程',
+    );
+    expect(btn, '找不到 TaskCard 的 ⤢').toBeTruthy();
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+  };
+  const stopButton = (container: HTMLElement): HTMLButtonElement | undefined =>
+    [...container.querySelectorAll('button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').startsWith('停止'),
+    ) as HTMLButtonElement | undefined;
+  const cancelSpy = (): ReturnType<typeof vi.fn> =>
+    (window as unknown as { cyberslots: { sessionCancelSubagents: ReturnType<typeof vi.fn> } }).cyberslots
+      .sessionCancelSubagents;
+
+  it('★ 后台运行中：显示「停止」，点击按卡上 ids 一次取消并进入停止中', async () => {
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), cancelableTask('in_progress')]} />,
+    );
+    await openTaskModal(container);
+    const btn = stopButton(container);
+    expect(btn, '后台运行卡没有停止按钮').toBeTruthy();
+
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(cancelSpy()).toHaveBeenCalledWith('s1', ['A', 'B']);
+    // 引擎终态帧未到之前保持「停止中…」（不乐观改卡状态，终态由引擎帧收）。
+    expect(stopButton(container)?.getAttribute('aria-label')).toBe('停止中…');
+  });
+
+  it('前台卡不显示停止（跟回合停）', async () => {
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), cancelableTask('in_progress', false)]} />,
+    );
+    await openTaskModal(container);
+    expect(stopButton(container)).toBeUndefined();
+  });
+
+  it('终态卡不显示停止（无可取消）', async () => {
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), cancelableTask('completed')]} />,
+    );
+    await openTaskModal(container);
+    expect(stopButton(container)).toBeUndefined();
+  });
+
+  it('引擎回报 no-op（已结束）→ 提示「已结束」，不进入停止中', async () => {
+    (cancelSpy() as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ cancelled: 0, noop: 2, failed: 0 });
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), cancelableTask('in_progress')]} />,
+    );
+    await openTaskModal(container);
+    await act(async () => {
+      stopButton(container)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(useToastStore.getState().active?.message).toBe('子代理已结束');
+    expect(stopButton(container)?.getAttribute('aria-label')).toBe('停止');
+  });
+
+  it('部分失败 → toast 带失败计数（不静默）', async () => {
+    (cancelSpy() as ReturnType<typeof vi.fn>).mockResolvedValueOnce({ cancelled: 1, noop: 0, failed: 1 });
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), cancelableTask('in_progress')]} />,
+    );
+    await openTaskModal(container);
+    await act(async () => {
+      stopButton(container)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(useToastStore.getState().active?.message).toContain('1 个子代理取消失败');
   });
 });

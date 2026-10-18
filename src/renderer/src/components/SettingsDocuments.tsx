@@ -34,6 +34,10 @@ interface DocumentsSectionProps {
  *
  * ⚠ 新引擎接入时若给适配器加了 `nativeDocumentExtensions`，**必须同时**把它的 id 加到这里，
  * 否则用户无法为该引擎新建覆盖规则（门禁的 `registry.docOverrideEngines` 面盯这条）。
+ *
+ * **omp-rpc 刻意不入列**：它的适配器**未声明 `nativeDocumentExtensions`**
+ * （RPC 的 `prompt` 只有文本与图片 part，无原生文档 part —— 见 `@shared/engineCapabilities`
+ * 里 omp-rpc 的原生文档扩展行）—— 文档一律本地提取后注入，加覆盖规则是死配置。
  */
 const OVERRIDE_ENGINES: EngineId[] = ['kimi', 'opencode'];
 

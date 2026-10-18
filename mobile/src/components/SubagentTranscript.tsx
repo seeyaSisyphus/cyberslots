@@ -7,6 +7,7 @@
  *  「现在挂载哪些」；展开进度是本地 state，收展不重置。步长与封装见 ./TailWindow
  *  （内层折叠段 WorkedForRow / ToolSummary 复用同一份，勿在此另立魔数）。 */
 import { useMemo, type CSSProperties } from 'react';
+import { Square } from 'lucide-react';
 import { SUBAGENT_PROMPT_ID, buildTranscriptMessages, isReceiptRowRedundant, isSummaryRedundantByTranscript, type TranscriptMessage } from '@shared/subagentTranscript';
 import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
@@ -153,7 +154,23 @@ export function SubagentTranscript({ maxHeight = 260, ...props }: TranscriptProp
   return <div><SubagentTranscriptBody {...props} showBackToBottom={false} className="min-h-0" style={{ maxHeight }} /></div>;
 }
 
-export function SubagentTranscriptSheet({ open, title, onClose, ...props }: TranscriptProps & { open: boolean; title: string; onClose: () => void }): JSX.Element | null {
+export function SubagentTranscriptSheet({
+  open,
+  title,
+  onClose,
+  canCancel,
+  cancelBusy,
+  onCancel,
+  ...props
+}: TranscriptProps & {
+  open: boolean;
+  title: string;
+  onClose: () => void;
+  /** 单独停止（仅后台运行态）：能力由数据在场判定（卡上有引擎侧 ids），不按引擎名硬编码。 */
+  canCancel?: boolean;
+  cancelBusy?: boolean;
+  onCancel?: () => void;
+}): JSX.Element | null {
   const t = useT();
   useBackIntercept(open, onClose, { modal: 'subagent-transcript' });
   return (
@@ -163,6 +180,18 @@ export function SubagentTranscriptSheet({ open, title, onClose, ...props }: Tran
           <div className="mb-1 text-[10.5px] text-ink-faint">{t('subagentTask')} · {t('subagentProcess')}</div>
           <div className="text-[14px] font-medium text-ink break-words">{title}</div>
         </div>
+        {canCancel && onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={cancelBusy === true}
+            aria-label={t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}
+            className="mt-0.5 flex h-7 shrink-0 items-center gap-1 rounded-full border border-line/60 px-2.5 text-[11px] text-ink-soft transition active:scale-95 active:bg-bg-hover disabled:opacity-60"
+          >
+            {cancelBusy === true ? <BrandSpinner size={11} /> : <Square size={11} />}
+            <span>{t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}</span>
+          </button>
+        )}
         <button type="button" onClick={onClose} aria-label={t('close')} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint active:scale-90 active:bg-bg-hover"><Ic name="x" size={15} /></button>
       </div>
       <SubagentTranscriptBody {...props} showMissing />

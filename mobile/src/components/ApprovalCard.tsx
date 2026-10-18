@@ -184,6 +184,8 @@ export function ApprovalCard({
     try {
       // omp 的 reject（Refine plan）= 同一回合继续修订，不会收尾 —— 必须显式中断，
       // 否则补发永远撞忙（4009）。plan 模式保留，批注作为新回合注入后模型照旧重提计划。
+      // **omp-rpc 不入此分支**：它 PLAN_MODE_SUPPORT=false（无 plan 轴）→ 不会出
+      // planDocument 卡，这段「计划批注重审」路径对它不可达；不需要额外中断语义。
       if (engine === 'omp') {
         try {
           await client.call('session.cancel', { sessionId: card.sessionId }, 30_000);

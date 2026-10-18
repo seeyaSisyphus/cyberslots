@@ -1275,6 +1275,9 @@ export class CronService {
           return snap.opencode.installed;
         case 'omp':
           return snap.omp.installed;
+        case 'omp-rpc':
+          // 与 omp 同一二进制同一安装读数（无 `dshEnabled` 那种总开关）。
+          return snap['omp-rpc'].installed;
         case 'antigravity':
           return snap.antigravity.installed;
         case 'claude':

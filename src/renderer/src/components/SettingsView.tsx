@@ -3252,6 +3252,8 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
       case 'opencode':
         return { installed: snap.opencode.installed, version: snap.opencode.version };
       case 'omp':
+      // omp-rpc 与 omp 同一二进制 → 安装态/版本取同一份快照（readEngineConfigs 未单开段）。
+      case 'omp-rpc':
         return { installed: snap.omp.installed, version: snap.omp.version };
       case 'antigravity':
         return { installed: snap.antigravity.installed, version: snap.antigravity.version };
@@ -3368,7 +3370,8 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
     setReloadBusy(true);
     // 显式点击刷新 → force 跳过主进程短 TTL 缓存，确保改完配置立刻可见。
     const jobs: Promise<unknown>[] = [refreshEngineConfigs(true).then(setSnap)];
-    if (forceCatalog && engine === 'omp') jobs.push(loadOmpCatalog(true));
+    // omp-rpc 与 omp 共用同一份目录（同二进制、同 `omp models --json`）→ 同一次强制重拉。
+    if (forceCatalog && (engine === 'omp' || engine === 'omp-rpc')) jobs.push(loadOmpCatalog(true));
     if (forceCatalog && engine === 'opencode') jobs.push(loadOpencodeCatalog(true));
     if (forceCatalog && engine === 'dsh') jobs.push(loadDshCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
@@ -3403,7 +3406,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         {engine === 'claude' && <SubagentRolesCard engine={engine} />}
         {engine === 'opencode' && <SubagentRolesCard engine={engine} />}
         {engine === 'codex' && <SubagentRolesCard engine={engine} />}
-        {engine === 'omp' && <SubagentRolesCard engine={engine} />}
+        {(engine === 'omp' || engine === 'omp-rpc') && <SubagentRolesCard engine={engine} />}
         {engine === 'kimi' && <KimiSubagentCard />}
 
       {!snap ? (
@@ -3417,7 +3420,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
           {engine === 'codex' && <CodexConfigCard snap={snap.codex} />}
           {engine === 'kimi' && <KimiConfigCard snap={snap.kimi} />}
           {engine === 'opencode' && <OpencodeConfigCard snap={snap.opencode} />}
-          {engine === 'omp' && <OmpConfigCard snap={snap.omp} />}
+          {(engine === 'omp' || engine === 'omp-rpc') && <OmpConfigCard engine={engine} snap={snap.omp} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
           {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
         </>
@@ -3742,7 +3745,15 @@ function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): JSX.Ele
  *  风险）与目录加载；并常驻两条行为提示：子代理免审批、魔法关键词。 */
 const OMP_PINNED_VERSION = '17.1.8';
 
-function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
+/** omp 家族（ACP 的 omp 与 RPC 的 omp-rpc）配置卡：两者共享同一二进制、同一
+ *  `~/.omp` 配置与同一份 `omp models --json` 目录，故**只有两处按引擎分叉**
+ *  —— 卡片标题与模型展示管理的黑名单（各自独立互不套用）。其余（pin 版本、
+ *  目录拉取与缓存、CLI 提示文案、`~/.omp/agent` 状态、目录计数/重拉）刻意共享：
+ *  分叉反而是错（会把同一份事实说成两样）。
+ *
+ *  导出供单测（`SettingsView.ompRpcVisibility.test.tsx`）：标题/黑名单分派是
+ *  「omp-rpc 被静默当成 omp」这类缺陷的唯一暴露面，必须在组件层可测。 */
+export function OmpConfigCard({ engine, snap }: { engine: 'omp' | 'omp-rpc'; snap: OmpConfigSnapshot }): JSX.Element {
   const t = useT();
   const catalog = useChatStore((s) => s.ompCatalog);
   const loadCatalog = useChatStore((s) => s.loadOmpCatalog);
@@ -3760,7 +3771,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
-        <span className="text-[13px] font-semibold">Oh My Pi</span>
+        <span className="text-[13px] font-semibold">{ENGINE_LABELS[engine]}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={snap.configPath}>
           {snap.configPath ?? ''}
         </span>
@@ -3803,7 +3814,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
                     {t('ompRefetch')}
                   </button>
                 </div>
-                <OmpModelVisibility catalog={catalog} />
+                <OmpModelVisibility engine={engine} catalog={catalog} />
               </>
             )
           ) : (
@@ -4659,11 +4670,14 @@ function OpencodeModelVisibility({ catalog }: { catalog: OpencodeCatalog }): JSX
   );
 }
 
-/** omp 模型展示管理 — 与 opencode 同款 UI，黑名单存 ompHiddenModels；
- *  只影响本程序内的选择器/赛马配置，不限制 omp 实际可用模型。 */
-function OmpModelVisibility({ catalog }: { catalog: OmpCatalog }): JSX.Element {
+/** omp 家族的模型展示管理 — 与 opencode 同款 UI；黑名单按引擎分派：
+ *  omp → `ompHiddenModels`、omp-rpc → `ompRpcHiddenModels`（**两份独立、互不套用**）。
+ *  只影响本程序内的选择器/赛马配置，不限制引擎实际可用模型。
+ *
+ *  导出供单测：分派错了就是「在 A 栏隐藏、B 栏跟着变」的静默耦合。 */
+export function OmpModelVisibility({ engine, catalog }: { engine: 'omp' | 'omp-rpc'; catalog: OmpCatalog }): JSX.Element {
   const t = useT();
-  const hiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
+  const hiddenList = useChatStore((s) => s.settings?.[engine === 'omp' ? 'ompHiddenModels' : 'ompRpcHiddenModels']);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const rows = useMemo(
     () =>
@@ -4680,8 +4694,8 @@ function OmpModelVisibility({ catalog }: { catalog: OmpCatalog }): JSX.Element {
     <ModelVisibility
       rows={rows}
       hiddenList={hiddenList}
-      hint={t('ompHideHint')}
-      onPersist={(delta) => void saveSettings({ ompHiddenModelsDelta: delta })}
+      hint={t(engine === 'omp' ? 'ompHideHint' : 'ompRpcHideHint')}
+      onPersist={(delta) => void saveSettings(engine === 'omp' ? { ompHiddenModelsDelta: delta } : { ompRpcHiddenModelsDelta: delta })}
     />
   );
 }

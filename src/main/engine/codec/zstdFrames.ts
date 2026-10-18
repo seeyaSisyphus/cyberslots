@@ -1,5 +1,8 @@
 /**
- * zstdFrames — dsh 会话日志「zstd 帧」的**唯一后端接缝**（原生优先、依赖兜底）。
+ * zstdFrames — zstd 帧压/解的**唯一后端接缝**（原生优先、依赖兜底）。
+ *
+ * 消费方（2026-10-16）：dsh 会话日志物理层（一串独立帧，格式事实见 `dshCodec` 文件头）；
+ * codex 冷 rollout 读侧（`.jsonl.zst` 单帧，见 `engine/codex/CodexAdapter.ts`）。
  *
  * 为什么单独抽一层：dsh 的物理层是一串独立 zstd 帧（格式事实见 `dshCodec` 文件头），
  * 压缩/解压落在两个**同步**调用点上（`encode` / `materialize` 路径），而可用后端随
@@ -296,7 +299,7 @@ export function zstdDecompressFrame(buf: Uint8Array): Buffer {
   const plain = wasmStreaming.decompress(buf);
   // 解不出（半截帧 / 非法帧）→ 抛错，**绝不**返回空串让上游误以为「这帧就是空的」。
   if (plain === undefined || plain === null) {
-    throw new Error('dsh frame decompressed to nothing (incomplete frame?)');
+    throw new Error('zstd frame decompressed to nothing (incomplete frame?)');
   }
   return Buffer.from(plain);
 }

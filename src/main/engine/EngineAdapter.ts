@@ -220,6 +220,11 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    * 不是 `Object.keys(adapter)`）—— 新成员不会凭空造出一个 UI 能力位。
    */
   setContextWindow?(size: number): void;
+  /** 单独取消一个**运行中**的子代理（可选；缺席 = 该引擎没有逐子代理取消通道）。
+   *  返回 true = 确实在运行并已中止；false = 已结束/未知（引擎按 no-op 成功返回，
+   *  调用方提示「已结束」而不是报错）。入参是引擎侧子代理 id —— 卡上
+   *  `content.subagent.ids` 的来源；**不参与能力快照**（显式键表，不会造 UI 能力位）。 */
+  cancelSubagent?(subagentId: string): Promise<boolean>;
   /** Kill the engine process and release resources. */
   dispose(): Promise<void>;
 

@@ -11,6 +11,7 @@ import { Check, ChevronDown, Search, X } from 'lucide-react';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { ModelList } from './ModelList';
 import { Sheet } from './Sheet';
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -31,6 +32,9 @@ export interface SelectSheetProps<T extends string = string> {
   searchPlaceholder?: string;
   emptyText?: string;
   portal?: boolean;
+  /** 列表渲染风格：`model` = 模型目录专用（等宽 provider 组头 + 当前值强调色 ✓），
+   *  与对话内「模型 & 思考深度」抽屉**共用** `ModelList`；缺省 = 通用选择器。 */
+  listStyle?: 'default' | 'model';
 }
 
 export function SelectSheet<T extends string = string>({
@@ -44,6 +48,7 @@ export function SelectSheet<T extends string = string>({
   searchPlaceholder,
   emptyText,
   portal = true,
+  listStyle = 'default',
 }: SelectSheetProps<T>): JSX.Element | null {
   const t = useT();
   const [query, setQuery] = useState('');
@@ -139,6 +144,15 @@ export function SelectSheet<T extends string = string>({
           <div className="py-8 text-center text-[12.5px] text-ink-faint">
             {emptyText || t('noOptions')}
           </div>
+        ) : listStyle === 'model' ? (
+          <ModelList
+            items={filtered.map((o) => ({ value: o.value, label: o.label, group: o.group, disabled: o.disabled }))}
+            current={value}
+            onPick={(v) => {
+              const opt = filtered.find((o) => o.value === v);
+              if (opt) handlePick(opt);
+            }}
+          />
         ) : (
           <div className="space-y-1">
             {grouped.map(({ group, items }) => (
@@ -194,6 +208,7 @@ export interface MobileSelectProps<T extends string = string> {
   emptyText?: string;
   className?: string;
   variant?: 'default' | 'ghost';
+  listStyle?: 'default' | 'model';
   renderTrigger?: (selected: SelectOption<T> | undefined, openSheet: () => void) => ReactNode;
   portal?: boolean;
 }
@@ -210,6 +225,7 @@ export function MobileSelect<T extends string = string>({
   emptyText,
   className = '',
   variant = 'default',
+  listStyle = 'default',
   renderTrigger,
   portal = true,
 }: MobileSelectProps<T>): JSX.Element {
@@ -255,6 +271,7 @@ export function MobileSelect<T extends string = string>({
         searchPlaceholder={searchPlaceholder}
         emptyText={emptyText}
         portal={portal}
+        listStyle={listStyle}
       />
     </>
   );

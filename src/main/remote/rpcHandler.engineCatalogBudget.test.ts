@@ -33,13 +33,18 @@ vi.mock('../config/engineConfigs', () => ({
     codex: { catalogModels: [{ slug: 'gpt-5', displayName: 'GPT-5', efforts: ['low', 'high'] }] },
     opencode: {},
     omp: {},
+    // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
+    'omp-rpc': {},
     antigravity: {},
     claude: { installed: true, modelLabels: { opus: 'k3-256k' } },
     dsh: {},
   }),
 }));
-// omp 段：内部已有 15s 硬超时，方案刻意不再包一层预算；这里桩成「秒回空目录」。
-vi.mock('../engine/omp/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: [] }) }));
+// omp 段：内部已有 15s 硬超时，方案刻意不再包一层预算；这里桩成「秒回目录」。
+// `ompModels` 可变（默认空 = 与旧桩等价）：omp-rpc 的端到端作废用例要往这条目录里塞模型，
+// 工厂只捕获绑定、读发生在 async 调用时，故模块级 `let` 声明在其后也安全。
+let ompModels: Array<{ slug: string; provider: string; providerName?: string; modelID: string; displayName?: string }> = [];
+vi.mock('../engine/omp/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
 
 import type { AppSettings } from '@shared/types';
 import { DSH_CATALOG_BUDGET_MS } from './rpcHandler';
@@ -371,5 +376,95 @@ describe('engine.settingsCatalog — 黑名单变更的缓存作废', () => {
     for (const r of resolvers) r({ models: [], defaults: {} });
     await inflight.catch(() => undefined);
     await second.catch(() => undefined);
+  });
+});
+
+/**
+ * omp-rpc 黑名单变更 → 聚合目录作废（端到端，**第三栏**）。
+ *
+ * 这条钉的是「副作用链真的接在第三键上」：`hiddenModelsChanged` 若不看
+ * `ompRpcHiddenModels`（只比 opencode/omp 两栏），`settings.update` 写了 omp-rpc 黑名单
+ * 也不会作废缓存 —— 用户刚隐藏一个 omp-rpc 模型、立刻重开设置页仍看到改动前的目录，
+ * 用户侧就是「点了没反应」。只测 `invalidateEngineSettingsCatalog` 函数本身、或只看
+ * 前两栏的同类用例，都抓不到这个缺口（第三键没接上时它们照样全绿）。
+ */
+describe('engine.settingsCatalog — omp-rpc 黑名单变更的缓存作废（端到端）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    ompModels = [
+      { slug: 'p/a', provider: 'p', providerName: 'P', modelID: 'a', displayName: 'A' },
+      { slug: 'p/b', provider: 'p', providerName: 'P', modelID: 'b', displayName: 'B' },
+    ];
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    ompModels = [];
+  });
+
+  /** 每用例重建模块（`engineCatalogCache` / 世代号都是模块级状态）。 */
+  async function makeRpcWithOmpSettings(hidden: string[]) {
+    vi.resetModules();
+    const mod = await import('./rpcHandler');
+    let current = {
+      language: 'zh',
+      themeMode: 'dark',
+      remote: { enabled: false },
+      ompRpcHiddenModels: hidden,
+      // `toPublicSettings` 会解引用这些（settings.update 落库后要广播投影）：
+      notifications: { taskComplete: true, question: true, error: true },
+      vision: { enabled: false },
+      browserUse: { enabled: false, mode: 'managed' },
+      computerUse: false,
+      computerUseMode: 'foreground',
+      engineOrder: [],
+      errorRetry: { enabled: false, maxAttempts: 3 },
+      contextFallbackRules: [],
+    } as unknown as AppSettings;
+    const rpc = new mod.RpcHandler({
+      settings: {
+        get: () => current,
+        // 真落库语义（返回新对象并更新权威值）：就地改写同一引用会让 before/next 同体，
+        // `hiddenModelsChanged` 恒 false、副作用整条链静默不触发。
+        set: (p: Record<string, unknown>) => {
+          current = { ...(current as unknown as Record<string, unknown>), ...p } as unknown as AppSettings;
+          return current;
+        },
+      } as never,
+      sessions: { list: () => [] } as never,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push: vi.fn(), pushRuntimeFor: vi.fn() } as never,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    } as never);
+    return { rpc };
+  }
+
+  it('★ settings.update { ompRpcHiddenModelsDelta } → 下一次请求目录 cache=miss 且 omp-rpc 选择面已滤', async () => {
+    const { rpc } = await makeRpcWithOmpSettings([]);
+    const rpcCtx = { connId: 'c1', deviceId: 'd1' };
+
+    // 1) 预热缓存。
+    const warm = (await rpc.handle('engine.settingsCatalog', {}, rpcCtx)) as Record<
+      string,
+      { models: Array<{ value: string }> }
+    >;
+    expect(warm['omp-rpc']?.models.map((m) => m.value)).toEqual(['p/a', 'p/b']);
+
+    // 2) 新鲜窗口内 → 命中缓存（基线，证明缓存确实在工作）。
+    const hitCtx: Ctx = { connId: 'c2', deviceId: 'd2' };
+    await rpc.handle('engine.settingsCatalog', {}, hitCtx);
+    expect(hitCtx.diag?.cache).toBe('hit');
+
+    // 3) 经真实 RPC 改 **omp-rpc** 黑名单（增量）。
+    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['p/a'] } }, rpcCtx);
+
+    // 4) 下一次拉目录必须**重建**，且 omp-rpc 选择面已滤掉 p/a。
+    const afterCtx: Ctx = { connId: 'c3', deviceId: 'd3' };
+    const after = (await rpc.handle('engine.settingsCatalog', {}, afterCtx)) as typeof warm;
+    expect(afterCtx.diag?.cache, '写第三栏黑名单后必须作废缓存（否则 60s 内一直看到旧目录）').toBe('miss');
+    expect(after['omp-rpc']?.models.map((m) => m.value)).toEqual(['p/b']);
   });
 });

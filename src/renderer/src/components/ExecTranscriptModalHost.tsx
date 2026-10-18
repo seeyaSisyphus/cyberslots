@@ -23,6 +23,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SubagentTranscriptEntry, ToolCallStatus, UnifiedMessage, WorkflowAgentState, WorkflowAgentTranscript } from '@shared/types';
 import { isSummaryRedundantByTranscript, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
+import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { SubagentTranscriptModal } from './SubagentTranscript';
 
@@ -91,6 +92,13 @@ export default function ExecTranscriptModalHost({
   // task 卡：没有逐成员快照，卡级状态就是它的状态。
   const live = kind === 'workflow' && agent ? isLive(state) && cardActive : cardActive;
 
+  // 后台子代理的单独停止：能力由**数据在场**判定（卡上有引擎侧 ids + background），
+  // 不按引擎名硬编码；前台子代理跟回合停，不显示。批量派发一张卡聚合多个 id → 一次全停。
+  const subagentIds = useMemo(() => msg?.content?.subagent?.ids ?? [], [msg]);
+  const canCancel = kind === 'task' && cardActive && msg?.content?.background === true && subagentIds.length > 0;
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelRequested, setCancelRequested] = useState(false);
+
   // 轮询停表判据要读「最新」状态，但又不能把 agent 放进 effect deps（每个 workflow 帧
   // 都是新对象，会把在飞的请求整片打断重起）。渲染期同步进 ref，与卡片同款做法。
   const stateRef = useRef<WorkflowAgentState | undefined>(undefined);
@@ -115,6 +123,21 @@ export default function ExecTranscriptModalHost({
   useEffect(() => {
     if (gone) useExecTranscriptStore.getState().close();
   }, [gone]);
+
+  // 引擎终态帧收卡 → 复位停止态（按钮随 canCancel 一起消失）。
+  useEffect(() => {
+    if (!cardActive) setCancelRequested(false);
+  }, [cardActive]);
+
+  // 兜底：请求已发但终态帧迟迟不到 → 复位并中性提示（不谎报成功、不无限转圈）。
+  useEffect(() => {
+    if (!cancelRequested) return;
+    const timer = setTimeout(() => {
+      setCancelRequested(false);
+      showToast({ message: t('subagentCancelPending'), kind: 'info' });
+    }, 12_000);
+    return () => clearTimeout(timer);
+  }, [cancelRequested, t]);
 
   // workflow 卡：读盘转录（**运行中**每 3s 轮询刷新，转录文件流式追加；终态/缺失停表）。
   // task 卡的转录随消息帧到达，不需要这条通道。
@@ -205,6 +228,31 @@ export default function ExecTranscriptModalHost({
   const view = shown ?? lastShown.current;
   if (!view) return null;
   // task 卡：结果摘要与转录正文同源时不重复渲染（与卡内 `!receipt` 同款判据）。
+  /** 停止 = 一次取消这张卡聚合的全部运行中子代理（引擎按 id 硬杀；已结束的 no-op）。 */
+  const handleCancel = async (): Promise<void> => {
+    if (cancelBusy || subagentIds.length === 0) return;
+    setCancelBusy(true);
+    try {
+      const r = await window.cyberslots.sessionCancelSubagents(sessionId, subagentIds);
+      if (r.cancelled > 0) {
+        setCancelRequested(true);
+        // 部分失败不能静默：用户需要知道有 id 没停成（否则以为全停了）。
+        showToast({
+          message: r.failed > 0 ? t('subagentCancelPartial', { n: r.failed }) : t('subagentCancelSent'),
+          kind: r.failed > 0 ? 'warn' : 'info',
+        });
+      } else if (r.noop > 0) {
+        showToast({ message: t('subagentCancelAlreadyDone'), kind: 'info' });
+      } else {
+        showToast({ message: t('subagentCancelFailed'), kind: 'warn' });
+      }
+    } catch {
+      showToast({ message: t('subagentCancelFailed'), kind: 'warn' });
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
   const showSummary =
     view.summary != null &&
     view.summary !== view.taskPrompt &&
@@ -222,6 +270,9 @@ export default function ExecTranscriptModalHost({
       receipt={view.receipt}
       sessionId={sessionId}
       notice={view.notice}
+      canCancel={canCancel}
+      cancelBusy={cancelBusy || cancelRequested}
+      onCancel={() => void handleCancel()}
       onClose={() => useExecTranscriptStore.getState().close()}
     />
   );

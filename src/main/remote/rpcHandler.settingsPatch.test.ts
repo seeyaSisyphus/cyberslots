@@ -24,6 +24,10 @@ function settings(extra: Record<string, unknown> = {}): AppSettings {
     errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },
     contextFallbackRules: [{ match: 'k3 256k', to: 'k3' }],
     remote: { enabled: false, relayUrl: 'wss://relay.example', hostId: 'host', hostSecretEncrypted: 'x'.repeat(64), devices: [] },
+    // 三栏黑名单各自独立（opencode / omp / omp-rpc）：夹具给全三栏，「互不串写」类断言才有真实基准。
+    opencodeHiddenModels: [],
+    ompHiddenModels: [],
+    ompRpcHiddenModels: [],
     ...extra,
   } as unknown as AppSettings;
 }
@@ -380,5 +384,72 @@ describe('settings.update — 模型展示黑名单增量写', () => {
     expect(() => rpc.applyHiddenModelsSideEffects(undefined, next)).not.toThrow();
     // 有 before 且真变了 → 正常触发（不因容忍 undefined 而整体失效）。
     expect(() => rpc.applyHiddenModelsSideEffects(settings({}), next)).not.toThrow();
+  });
+
+  // ── omp-rpc 的第三栏：与既有两栏同构，但**各自独立互不套用** ──────────────────
+  // omp-rpc 与 omp 复用同一条目录（同二进制、同 `omp models --json`），但黑名单是
+  // 两栏各管各的。若把任一边的 delta 键漏接（不在白名单数组里）或把两栏写串，
+  // 用户就会看到「在 A 隐藏，B 也跟着变了」这类沉默耦合 —— 下面这组是它的锚点。
+
+  it('★ omp-rpc 增量合并：另一端隐藏项不被抹掉（与 omp 同款，主进程对权威值合并）', async () => {
+    // a/x 是「另一台设备此前隐藏的」；本次只点 b/y。整表写入会把 a/x 抹掉。
+    const { rpc, current } = harness(settings({ ompRpcHiddenModels: ['a/x'] }));
+    const res = await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['b/y'] } }, ctx);
+    expect(current().ompRpcHiddenModels).toEqual(['a/x', 'b/y']);
+    expect((res as { ompRpcHiddenModels: unknown }).ompRpcHiddenModels).toEqual(['a/x', 'b/y']);
+  });
+
+  it('★ omp-rpc 取消隐藏可表达：remove 删空如实落 []（不是 undefined）', async () => {
+    const { rpc, current } = harness(settings({ ompRpcHiddenModels: ['a/x', 'b/y'] }));
+    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { remove: ['a/x'] } }, ctx);
+    expect(current().ompRpcHiddenModels).toEqual(['b/y']);
+
+    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { remove: ['b/y'] } }, ctx);
+    // 收敛成 undefined 会被 set 的展开当成「未提供」而保留旧值 → 用户侧「全部显示」点了没反应。
+    expect(current().ompRpcHiddenModels).toEqual([]);
+    expect(current().ompRpcHiddenModels).not.toBeUndefined();
+  });
+
+  it('★ 三栏互不串写：现改 omp-rpc 不动 opencode / omp 两栏（本设计的核心语义）', async () => {
+    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['omp/y'] }));
+    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['rpc/z'] } }, ctx);
+    expect(current().ompRpcHiddenModels).toEqual(['rpc/z']);
+    expect(current().opencodeHiddenModels, 'opencode 栏不得被 omp-rpc 的写牵连').toEqual(['oc/x']);
+    expect(current().ompHiddenModels, 'omp 栏不得被 omp-rpc 的写牵连').toEqual(['omp/y']);
+  });
+
+  it('★ omp-rpc delta 形状非法 → 整包拒绝（-32602）且不落库', async () => {
+    for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, { add: [42] }, { remove: [null] }]) {
+      const { rpc, current } = harness(settings({ ompRpcHiddenModels: ['keep/me'] }));
+      await expect(
+        rpc.handle('settings.update', { ompRpcHiddenModelsDelta: bad }, ctx),
+        `bad payload ${JSON.stringify(bad)}`,
+      ).rejects.toMatchObject({ code: -32602 });
+      expect(current().ompRpcHiddenModels).toEqual(['keep/me']);
+    }
+  });
+
+  it('★ omp-rpc 整表键不在白名单 → 静默忽略（防「顺手加回整表」架空增量语义）', async () => {
+    const { rpc, current } = harness(settings({ ompRpcHiddenModels: ['a/x'] }));
+    await rpc.handle('settings.update', { ompRpcHiddenModels: ['only/this'] }, ctx);
+    expect(current().ompRpcHiddenModels).toEqual(['a/x']);
+  });
+
+  it('★ omp-rpc 黑名单真变化才逐会话重推 runtime；同集合重放不推', async () => {
+    const { rpc, pushRuntimeFor } = harness(settings({ ompRpcHiddenModels: ['a/x'] }));
+    // 重复提交同一集合 = 无变化 → 一次都不推（判据必须覆盖第三栏）。
+    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['a/x'] } }, ctx);
+    expect(pushRuntimeFor).not.toHaveBeenCalled();
+    // 真变化 → 每个**远程可见**会话各推一次，否则刚隐藏的模型会一直留在会话内选择器里。
+    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['b/y'] } }, ctx);
+    expect(pushRuntimeFor.mock.calls.map((c) => c[0])).toEqual(['s1', 's2']);
+  });
+
+  it('★ omp-rpc 落库后广播 settings.updated，且投影带新字段', async () => {
+    const { rpc, push } = harness(settings({}));
+    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['a/x'] } }, ctx);
+    const call = push.mock.calls.find((c) => c[0] === 'settings.updated');
+    expect(call, '必须广播权威投影').toBeTruthy();
+    expect((call![1] as { ompRpcHiddenModels: string[] }).ompRpcHiddenModels).toEqual(['a/x']);
   });
 });

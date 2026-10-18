@@ -32,6 +32,7 @@ import { InstallCard } from '../components/InstallCard';
 import { PushSettings } from '../components/PushSettings';
 import { MobileSelect } from '../components/SelectSheet';
 import { ModelVisibilitySheet } from '../components/ModelVisibilitySheet';
+import { modelSlugProvider } from '../components/ModelList';
 import { Segmented } from '../components/Segmented';
 import { SubagentApplyStatusLine } from '../components/SubagentApplyStatusLine';
 import { client } from '../store/remoteStore';
@@ -113,9 +114,10 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
   // 它们原样挂进本地 settings（`{opencodeHiddenModelsDelta: {...}}`），既污染本地快照，
   // 又让下游 `settings.opencodeHiddenModels` 的语义变得可疑 —— 服务端同样要剥离
   //（`resolveHiddenModelsDeltaPatch`），两端同口径。
-  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ...plain } = patch;
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ompRpcHiddenModelsDelta, ...plain } = patch;
   void opencodeHiddenModelsDelta;
   void ompHiddenModelsDelta;
+  void ompRpcHiddenModelsDelta;
   // engineDefaults 本地乐观投影：**刻意与服务端 sanitize 口径相反** —— 这里必须保留显式空串
   // （'' = 清空信号，JSON 会丢 undefined，用 undefined 表达清空会被服务端当作「未提供」保留旧值）；
   // 而 @shared/engineDefaults 的 mergeEngineDefaultsPatch 是服务端 sanitize（空串 = 删除字段回落引擎默认）。
@@ -153,6 +155,9 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
   const ompHiddenModels = patch.ompHiddenModelsDelta
     ? mergeHiddenModelsDelta(prev.ompHiddenModels, patch.ompHiddenModelsDelta)
     : prev.ompHiddenModels;
+  const ompRpcHiddenModels = patch.ompRpcHiddenModelsDelta
+    ? mergeHiddenModelsDelta(prev.ompRpcHiddenModels, patch.ompRpcHiddenModelsDelta)
+    : prev.ompRpcHiddenModels;
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
@@ -213,6 +218,7 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
     subagentRoles,
     opencodeHiddenModels,
     ompHiddenModels,
+    ompRpcHiddenModels,
   };
 }
 
@@ -365,6 +371,25 @@ function EngineBuiltinAgentsBlock({
   );
 }
 
+/** 模型目录项 → 选择器选项：provider 分组与对话内模型选择器**同一口径**
+ *  （`SessionToolbar.groupModels`：slug 的 `provider/` 前缀即分组键）。
+ *  主进程目录 label 拼的是「provider / 展示名」，分组头已表达 provider →
+ *  行内去掉同前缀，避免组头下每行再重复一遍。无斜杠的槽位（claude 别名 /
+ *  `inherit`）不分组、原样展示。 */
+function modelOptionOf(m: { value: string; label: string }): { value: string; label: string; group?: string } {
+  const group = modelSlugProvider(m.value);
+  const prefix = group ? `${group} / ` : '';
+  // 大小写不敏感：opencode 的 label 用 providerName（`Anthropic / …`），slug 前缀是
+  // providerID（`anthropic`）—— 同一 provider 的两种写法，不能因大小写漏剥。
+  const bare =
+    prefix && m.label.toLowerCase().startsWith(prefix.toLowerCase()) ? m.label.slice(prefix.length) : m.label;
+  return {
+    value: m.value,
+    label: bare,
+    ...(group ? { group } : {}),
+  };
+}
+
 /** 子代理角色（引擎级作用域）：只提供模型覆盖，其余字段原样回传不丢。
  *  与桌面同源 —— 内置角色清单与「不覆盖」真值语义都来自 @shared，不另立一份。 */
 function SubagentRolesSection({
@@ -413,12 +438,17 @@ function SubagentRolesSection({
   /** 候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
    *  主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝 —— 判定单一真源在
    *  @shared/subagentCapabilities，与桌面 Composer / SettingsSubagents 同口径。 */
-  const options = [
+  const baseOptions = [
     { value: 'inherit', label: t('engineDefaultFollow') },
-    ...models
-      .filter((m) => isValidSubagentModel(engine as SharedEngineId, m.value))
-      .map((m) => ({ value: m.value, label: m.label })),
+    ...models.filter((m) => isValidSubagentModel(engine as SharedEngineId, m.value)).map(modelOptionOf),
   ];
+  /** 当前角色模型即使被隐藏也保留：目录已被服务端按展示黑名单过滤，缺了它选择器
+   *  只剩「跟随引擎默认」，用户既看不到原模型也无法改回（与模型选择器同口径）。 */
+  const optionsFor = (current: string): typeof baseOptions => {
+    if (!current || current === 'inherit' || baseOptions.some((o) => o.value === current)) return baseOptions;
+    const group = modelSlugProvider(current);
+    return [{ value: current, label: current, ...(group ? { group } : {}) }, ...baseOptions];
+  };
   /** 只有**内置** slug 才允许在「不覆盖」时被折掉（存储只留真覆盖，其余由
    *  mergedSubagentRoles 用内置默认补回）；自定义角色任何情况都不折。 */
   const builtinSlugs = new Set((BUILTIN_SUBAGENT_ROLES[engine as SharedEngineId] ?? []).map((r) => r.slug));
@@ -483,10 +513,11 @@ function SubagentRolesSection({
               title={r.displayName}
               value={r.model}
               disabled={!modelsAvailable || restoring}
-              options={options}
+              options={optionsFor(r.model)}
               onChange={(model) => setModel(r.slug, model)}
               placeholder={t('engineDefaultFollow')}
               className="max-w-[190px]"
+              listStyle="model"
             />
           </SettingRow>
         ))}
@@ -804,7 +835,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const catalogRefreshRef = useRef(false);
   const [catalogRetry, setCatalogRetry] = useState(0);
   const [addingFallback, setAddingFallback] = useState(false);
-  /** 模型展示管理抽屉（opencode / omp 专属）。 */
+  /** 模型展示管理抽屉（opencode / omp / omp-rpc 专属）。 */
   const [visibilityOpen, setVisibilityOpen] = useState(false);
   const commit = (patch: PublicSettingsPatch): void => {
     if (settings) useRemoteStore.setState({ settings: applyPublicSettingsPatch(settings, patch) });
@@ -899,17 +930,24 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const enginePresets = catalog?.[selectedEngine]?.presets ?? [];
   const defaultPreset = enginePresets.find((p) => p.isDefault) ?? enginePresets[0];
 
-  // ── 模型展示管理（opencode / omp 专属）──
+  // ── 模型展示管理（opencode / omp / omp-rpc）──
+  // omp 与 omp-rpc **同二进制同模型目录**，但**黑名单各自独立、互不套用**（`ompHiddenModels`
+  // 与 `ompRpcHiddenModels` 是设置页两栏各自那一栏的设置）—— 与桌面 `Composer`/`modelCatalogs`、
+  // 主进程 `rpcHandler` 目录分支 / `remoteService.filterHiddenModels` 同口径。若把 omp-rpc 的
+  // `onPersist` 落到 omp 名单上，就会污染另一栏的隐藏集（跨引擎静默耦合）。
   // `rows` 取**未过滤**的 `visibility.rows`（管理面），不是 `models`（选择面，已滤掉
   // 黑名单）—— 用 `models` 渲染管理列表会让刚隐藏的模型当场消失、用户再也点不回来。
   // 黑名单本体恒下发数组；`undefined` = 电脑端版本较旧没有该功能 → 只读态。
-  const visibilityEngine = selectedEngine === 'opencode' || selectedEngine === 'omp' ? selectedEngine : null;
+  const visibilityEngine =
+    selectedEngine === 'opencode' || selectedEngine === 'omp' || selectedEngine === 'omp-rpc' ? selectedEngine : null;
   const visibilityRows = catalog?.[selectedEngine]?.visibility?.rows ?? [];
   const visibilityHidden =
     visibilityEngine === 'opencode'
       ? settings.opencodeHiddenModels
       : visibilityEngine === 'omp'
         ? settings.ompHiddenModels
+        : visibilityEngine === 'omp-rpc'
+          ? settings.ompRpcHiddenModels
         : undefined;
 
   return (
@@ -1336,10 +1374,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         value={engineDef.modelId ?? ''}
                         options={[
                           { value: '', label: t('engineDefaultFollow') },
-                          ...engineModels.map((m) => ({
-                            value: m.value,
-                            label: m.label,
-                          })),
+                          ...engineModels.map(modelOptionOf),
                         ]}
                         onChange={(modelId) => {
                           // 只提交被改引擎的条目（服务端按引擎合并），不把本地整表写回，
@@ -1350,6 +1385,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         }}
                         placeholder={t('engineDefaultFollow')}
                         className="max-w-[200px]"
+                        listStyle="model"
                       />
                     </SettingRow>
                     <SettingRow label={t('engineDefaultEffort')}>
@@ -1412,7 +1448,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               )}
             </Section>
 
-            {/* 模型展示管理（opencode / omp）：**独立 Section**，不塞进上面 engineDefaults 的
+            {/* 模型展示管理（opencode / omp / omp-rpc）：**独立 Section**，不塞进上面 engineDefaults 的
                 SettingGroup —— 目录 RPC 失败时那一整块 SettingGroup 不渲染，入口会连着重试
                 按钮一起消失（恰恰是最需要它的时候）。 */}
             {visibilityEngine && (
@@ -1791,7 +1827,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
         )}
       </div>
 
-      {/* 模型展示管理抽屉（portal 顶层，仅 opencode / omp 可达） */}
+      {/* 模型展示管理抽屉（portal 顶层，仅 opencode / omp / omp-rpc 可达） */}
       {visibilityEngine && (
         <ModelVisibilitySheet
           open={visibilityOpen}
@@ -1806,13 +1842,22 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           // 的「目录加载失败 + 重试」互相矛盾（用户被困在抽屉里，只能关掉再去找页面按钮）。
           failed={(!catalogLoading && !catalog) || (!!catalog && !catalog[selectedEngine])}
           stale={catalogError}
-          hint={visibilityEngine === 'omp' ? t('ompHideHint') : t('ocHideHint')}
+          hint={
+            visibilityEngine === 'omp'
+              ? t('ompHideHint')
+              : visibilityEngine === 'omp-rpc'
+                ? t('ompRpcHideHint')
+                : t('ocHideHint')
+          }
           onPersist={(delta) =>
             // 只提交被改动的 slug（增量）；服务端对权威当前值合并。
+            // 三个引擎各走**自己那一栏**的 delta 键（互不套用）。
             commit(
               visibilityEngine === 'omp'
                 ? { ompHiddenModelsDelta: delta }
-                : { opencodeHiddenModelsDelta: delta },
+                : visibilityEngine === 'omp-rpc'
+                  ? { ompRpcHiddenModelsDelta: delta }
+                  : { opencodeHiddenModelsDelta: delta },
             )
           }
           onRetry={() => {

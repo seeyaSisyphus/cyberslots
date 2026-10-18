@@ -80,6 +80,8 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.compact': 180_000,
   'session.warmUp': 60_000,
   'session.setModel': 60_000,
+  // 单独取消后台子代理：引擎侧硬杀 + 等待 tombstone 落盘，给足余量（默认 20s 偏紧）。
+  'session.cancelSubagents': 65_000,
   'session.setMode': 60_000,
   'session.setPlanMode': 60_000,
   // 开关塔：开塔前主进程要跑两道 git 前置校验（各 8s 上限）+ 引擎 agent_config

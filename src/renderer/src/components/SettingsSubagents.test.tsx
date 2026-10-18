@@ -9,7 +9,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
-import { SubagentRolesCard } from './SettingsSubagents';
+import { SubagentRolesCard, subagentModelOptions } from './SettingsSubagents';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -159,5 +159,85 @@ describe('SubagentRolesCard 交互与视觉设计', () => {
 
     expect(saveSettings).toHaveBeenCalledWith({ subagentRoles: { claude: [] } });
     expect(container.querySelector('textarea')).toBeNull();
+  });
+});
+
+describe('子代理角色模型列表：跟随模型展示黑名单', () => {
+  const CATALOG = {
+    models: [{ slug: 'wb/g:glm-5.3' }, { slug: 'wb/g:gpt-6-luna' }, { slug: 'wb/g:deepseek-flash' }],
+  };
+  /** 打开「当前值 = current」那一行的下拉，返回弹层里的选项文本。 */
+  const openRowMenu = async (current: string): Promise<string[]> => {
+    const combos = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="combobox"]'));
+    const btn = combos.find((b) => (b.textContent ?? '').includes(current));
+    expect(btn, `未找到当前值为 ${current} 的触发钮`).toBeTruthy();
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    const menu = document.body.querySelector<HTMLElement>('[role="listbox"]');
+    expect(menu).toBeTruthy();
+    return Array.from(menu!.querySelectorAll<HTMLElement>('[role="option"]')).map((o) => (o.textContent ?? '').trim());
+  };
+
+  it('★ 纯函数：隐藏项剔除，当前项（即使被隐藏）保留在首位', () => {
+    const base = ['inherit', 'wb/a', 'wb/b', 'wb/c'];
+    expect(subagentModelOptions(base, new Set(['wb/b']), 'inherit')).toEqual(['inherit', 'wb/a', 'wb/c']);
+    expect(subagentModelOptions(base, new Set(['wb/b']), 'wb/b')).toEqual(['wb/b', 'inherit', 'wb/a', 'wb/c']);
+    expect(subagentModelOptions(base, new Set(['wb/b', 'wb/c']), 'wb/c')).toEqual(['wb/c', 'inherit', 'wb/a']);
+  });
+
+  it('★ omp-rpc 卡：隐藏项不进下拉；当前角色的隐藏模型仍可选', async () => {
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        subagentRoles: {
+          'omp-rpc': [{ slug: 'reviewer', displayName: 'Reviewer', description: 'x', prompt: '', model: 'wb/g:glm-5.3' }],
+        },
+        // omp-rpc 的黑名单：当前角色模型 + 另一个隐藏项
+        ompRpcHiddenModels: ['wb/g:glm-5.3', 'wb/g:gpt-6-luna'],
+        ompHiddenModels: [],
+        builtinAgentTakeovers: [],
+      } as never,
+      subagentApply: {},
+      subagentApplyEvidence: {},
+      subagentApplyDegraded: {},
+      opencodeCatalog: { models: [] } as never,
+      codexCatalog: [] as never,
+      ompCatalog: CATALOG as never,
+      claudeModelLabels: {},
+      saveSettings: vi.fn(),
+    });
+    renderCard(<SubagentRolesCard engine="omp-rpc" />);
+    const options = await openRowMenu('wb/g:glm-5.3');
+    expect(options).toContain('wb/g:deepseek-flash'); // 可见项在
+    expect(options).not.toContain('wb/g:gpt-6-luna'); // 隐藏项不在
+    expect(options).toContain('wb/g:glm-5.3'); // 当前角色的隐藏模型仍可选（不会静默改成第一项）
+  });
+
+  it('★ omp 卡只吃 omp 的黑名单（与 omp-rpc 互不套用）', async () => {
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        subagentRoles: {
+          omp: [{ slug: 'reviewer', displayName: 'Reviewer', description: 'x', prompt: '', model: 'wb/g:deepseek-flash' }],
+        },
+        ompHiddenModels: ['wb/g:deepseek-flash'], // 只隐藏当前项
+        ompRpcHiddenModels: ['wb/g:glm-5.3'], // 另一栏的隐藏项不得影响本卡
+        builtinAgentTakeovers: [],
+      } as never,
+      subagentApply: {},
+      subagentApplyEvidence: {},
+      subagentApplyDegraded: {},
+      opencodeCatalog: { models: [] } as never,
+      codexCatalog: [] as never,
+      ompCatalog: CATALOG as never,
+      claudeModelLabels: {},
+      saveSettings: vi.fn(),
+    });
+    renderCard(<SubagentRolesCard engine="omp" />);
+    const options = await openRowMenu('wb/g:deepseek-flash');
+    expect(options).toContain('wb/g:glm-5.3'); // omp-rpc 栏的隐藏不作用于 omp
+    expect(options).toContain('wb/g:gpt-6-luna');
+    expect(options).toContain('wb/g:deepseek-flash'); // 当前项保留
   });
 });

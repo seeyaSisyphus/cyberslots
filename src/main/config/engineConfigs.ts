@@ -354,6 +354,9 @@ export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliP
     codex,
     opencode,
     omp,
+    // omp-rpc 与 omp **共享同一份快照**：同一二进制、同一 ~/.omp 配置/凭据 ——
+    // 版本/登录/目录读数逐字相同，重复探测（各 spawn 一次 CLI）纯浪费。
+    'omp-rpc': omp,
     antigravity,
     claude,
     dsh,

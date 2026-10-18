@@ -1534,8 +1534,15 @@ export class RaceOrchestrator {
    *  虽只剩受沙箱约束的持久 shell，但赛马泳道没有审批操作区、以 auto 自动批准
    *  跑，靠 READONLY_GUARD 兑底）。注意 dsh 的只读角色自 2026-09-30 起**已放开可选**
    *  （不再有 UI 层 Builder-only 前置闸），护栏是它们唯一的只读约束来源。 */
+  /** 只读角色靠**提示词护栏**兜底的引擎（引擎侧无真只读沙箱/不进 plan）——
+   *  名单必须与 `@shared/race` 的 `readOnlyMode` 同口径：**漏一处 = 只读角色既不进
+   *  plan 也不挂护栏（无任何只读约束）**。omp-rpc 与 kimi 同组（无 plan 模式，
+   *  readOnlyMode 给 `{auto, planMode:false}`），故在此具名。 */
   private needsGuard(role: RaceRole, cfg: RaceRoleConfig): boolean {
-    return role !== 'builder' && (cfg.engine === 'kimi' || cfg.engine === 'antigravity' || cfg.engine === 'dsh');
+    return (
+      role !== 'builder' &&
+      (cfg.engine === 'kimi' || cfg.engine === 'antigravity' || cfg.engine === 'dsh' || cfg.engine === 'omp-rpc')
+    );
   }
 
   private setStage(g: RaceGroup, stage: RaceStage): void {

@@ -216,6 +216,27 @@ describe('planEngineSwitch：纯测量 + 四档判定', () => {
     expect((await sm.planEngineSwitch('s1', 'codex')).targetModelId).toBe('gpt-x');
   });
 
+  it('★ 同族跨引擎（omp ↔ omp-rpc）且目标未配默认 → 沿用源会话模型（不得落空）', async () => {
+    // 2026-10-17 实测事故：omp → omp-rpc 切引擎时目标模型落空（`engineDefaults` 未配
+    // 默认），fork 出的会话 `modelId=''` → spawn 不带 `--model`；而原生交接转录里
+    // 模型是 `unknown/unknown` → omp 恢复时 `Could not restore model unknown/unknown`
+    // 直接退出（code=1）。omp 与 omp-rpc 同一二进制/同一模型目录/slug 通用，故同族
+    // 沿用是零风险回填（与目标引擎默认同优先级的最后一档兜底）。
+    const sm = makeSM({});
+    injectSession(sm, metaOf('s1', 'omp', { modelId: 'google-antigravity/gemini-3.8-flash' }));
+    seedMessages(sm, 's1', history(1));
+    state.window = 1_000_000;
+    expect((await sm.planEngineSwitch('s1', 'omp-rpc')).targetModelId).toBe('google-antigravity/gemini-3.8-flash');
+    // 反向同理（omp-rpc → omp）
+    injectSession(sm, metaOf('s2', 'omp-rpc', { modelId: 'wb/global:deepseek-v4.1-flash' }));
+    seedMessages(sm, 's2', history(1));
+    expect((await sm.planEngineSwitch('s2', 'omp')).targetModelId).toBe('wb/global:deepseek-v4.1-flash');
+    // 非 omp 家族不套用（跨族 slug 不通用，不能凭空沿用一个别家的模型标识）
+    injectSession(sm, metaOf('s3', 'omp', { modelId: 'google-antigravity/gemini-3.8-flash' }));
+    seedMessages(sm, 's3', history(1));
+    expect((await sm.planEngineSwitch('s3', 'kimi')).targetModelId).toBe('');
+  });
+
   it('占比 (0.6, 1] → tight', async () => {
     const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
     injectSession(sm, metaOf('s1', 'codex'));

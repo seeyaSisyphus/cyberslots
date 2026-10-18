@@ -261,7 +261,9 @@ describe('子代理配置生效分流', () => {
     const snap = sm.subagentApplyStatusSnapshot();
     // 快照是**整表**语义：手机端靠它清掉断线期间的旧状态，所以零值项也必须在场
     //（只回放非零项的 pushSubagentApplyStatus 满足不了这个用途）。
-    expect(snap.map((s) => s.engine).sort()).toEqual(['claude', 'codex', 'kimi', 'omp', 'opencode']);
+    // omp-rpc 也在册（与 omp 同能力：per-role / session / process 重启面）—— 快照整表
+    // 语义要求有能力的引擎都在场。
+    expect(snap.map((s) => s.engine).sort()).toEqual(['claude', 'codex', 'kimi', 'omp', 'omp-rpc', 'opencode']);
     expect(snap.find((s) => s.engine === 'opencode')).toEqual({ engine: 'opencode', pending: 1, degraded: false });
     // 与推送同源：同一时刻两处报的值必须一致，否则手机端与桌面会显示两种状态。
     const pushed: SubagentApplyStatus[] = [];

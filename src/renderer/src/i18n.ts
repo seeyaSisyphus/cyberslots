@@ -196,6 +196,7 @@ const ENGINE_HINT_KEYS: Record<EngineId, MsgKey> = {
   antigravity: 'engineHintAntigravity',
   claude: 'engineHintClaude',
   dsh: 'engineHintDsh',
+  'omp-rpc': 'engineHintOmpRpc',
 };
 export const engineHintKey = (engine: EngineId): MsgKey => ENGINE_HINT_KEYS[engine];
 
@@ -216,6 +217,9 @@ const ENGINE_PSEUDO_WS_KEYS: Partial<Record<EngineId, MsgKey>> = {
   kimi: 'enginePseudoWsKimi',
   antigravity: 'enginePseudoWsAntigravity',
   dsh: 'enginePseudoWsDsh',
+  // **omp-rpc 刻意不在列**（与 omp 同表态）：它是 `omp --mode rpc-ui` 同一二进制，
+  // `--add-dir`（可重复）给出原生多根工作区，与旧 omp 一致 —— 真多根引擎不显示
+  // 「非原生工作区」琥珀警示（{@link PseudoWorkspaceBadge} 对缺省项返回 null）。
 };
 export const enginePseudoWsKey = (engine: EngineId): MsgKey | undefined => ENGINE_PSEUDO_WS_KEYS[engine];
 

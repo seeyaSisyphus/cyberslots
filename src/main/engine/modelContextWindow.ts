@@ -138,13 +138,16 @@ export async function resolveModelContextWindow(
         if (window === undefined) logWindowMiss('codex', modelId, { models }, slugKnown(models, modelId));
         return window;
       }
-      case 'omp': {
+      case 'omp':
+      case 'omp-rpc': {
+        // omp-rpc 与 omp 同一二进制同一模型目录（`fetchOmpCatalogCached` 进程级缓存）
+        // —— 窗口读数同源；engine 标签按调用方实际引擎归属，不混记成 'omp'。
         const catalog = await fetchOmpCatalogCached(false);
         // 同 codex：omp 目录 slug 也可能带 `workbuddy/` 之类前缀，而会话 meta 里存短名。
         const window = windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
-          logSuffixHit('omp', modelId, hit),
+          logSuffixHit(engine, modelId, hit),
         );
-        if (window === undefined) logWindowMiss('omp', modelId, catalog, slugKnown(catalog.models, modelId));
+        if (window === undefined) logWindowMiss(engine, modelId, catalog, slugKnown(catalog.models, modelId));
         return window;
       }
       case 'opencode': {

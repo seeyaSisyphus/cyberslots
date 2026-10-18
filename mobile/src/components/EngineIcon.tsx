@@ -40,8 +40,9 @@ export function EngineIcon({
       </svg>
     );
   }
-  // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题
-  if (engine === 'omp') {
+  // omp / omp-rpc：π/TT 字形，粉→紫品牌对角渐变，不随主题。两者同一品牌二进制
+  // （不同协议壳），字形一致（`ENGINE_GLYPH_PATHS` 两条同值）。
+  if (engine === 'omp' || engine === 'omp-rpc') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill={`url(#${gradId})`} aria-hidden="true" className={className}>
         <defs>

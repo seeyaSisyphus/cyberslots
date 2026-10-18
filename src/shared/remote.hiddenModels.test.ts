@@ -145,3 +145,42 @@ describe('resolveHiddenModelsDeltaPatch — 命令字段落盘收口', () => {
     expect(out.opencodeHiddenModels).not.toBeUndefined();
   });
 });
+
+/** omp-rpc 的第三栏（2026-10-17）：与 omp **各自独立、互不套用**的黑名单。
+ *
+ *  同一根 `ompRpcHiddenModelsDelta` 穿过 `hiddenModelsChanged` /
+ *  `HiddenModelsDeltaPatch` / `resolveHiddenModelsDeltaPatch` 三处硬编码 ——
+ *  漏一处的失败模式是静默的：要么目录缓存不失效/不重推（点了没反应），
+ *  要么命令键残留落进 settings.json（污染持久化）。 */
+describe('omp-rpc 黑名单（第三栏，与 omp 互不套用）', () => {
+  it('hiddenModelsChanged 认第三键：只改 omp-rpc 也算变（否则缓存不失效、runtime 不重推）', () => {
+    expect(hiddenModelsChanged({ ompRpcHiddenModels: [] }, { ompRpcHiddenModels: ['p/x'] })).toBe(true);
+    expect(hiddenModelsChanged({ ompRpcHiddenModels: ['p/x'] }, { ompRpcHiddenModels: ['p/x'] })).toBe(false);
+    // 集合语义：顺序无意义。
+    expect(hiddenModelsChanged({ ompRpcHiddenModels: ['a', 'b'] }, { ompRpcHiddenModels: ['b', 'a'] })).toBe(false);
+    // `undefined` 与 `[]` 等价（旧存档 = 空集，不该触发无谓重推）。
+    expect(hiddenModelsChanged({}, { ompRpcHiddenModels: [] })).toBe(false);
+  });
+
+  it('★ ompRpcHiddenModelsDelta 必须被剥离，且对 before（权威值）合并', () => {
+    const out = resolveHiddenModelsDeltaPatch(
+      { ompRpcHiddenModels: ['other/x'] },
+      { ompRpcHiddenModelsDelta: { add: ['own/y'] }, themeMode: 'dark' },
+    );
+    expect('ompRpcHiddenModelsDelta' in out, '命令字段绝不能出现在结果里').toBe(false);
+    expect(out.ompRpcHiddenModels).toEqual(['other/x', 'own/y']);
+    expect(out.themeMode).toBe('dark');
+  });
+
+  it('★ 三引擎互不干扰：改 omp-rpc 不碰 omp / opencode 两栏', () => {
+    const out = resolveHiddenModelsDeltaPatch(
+      { opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: ['rpc/z'] },
+      { ompRpcHiddenModelsDelta: { remove: ['rpc/z'] } },
+    );
+    // 删空如实落 `[]`（两态语义）。
+    expect(out.ompRpcHiddenModels).toEqual([]);
+    // 另两栏**不出现在结果里**（未提供 = 保留旧值），一个字节都没被碰。
+    expect('ompHiddenModels' in out).toBe(false);
+    expect('opencodeHiddenModels' in out).toBe(false);
+  });
+});

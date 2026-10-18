@@ -102,6 +102,13 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     if (!card) return [];
     return Array.from(card.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === text);
   };
+  /** 整张抽屉的文本（含分组头）：与 sheetButtons 同一取卡口径。 */
+  const sheetText = (title: string): string => {
+    const head = Array.from(document.body.querySelectorAll('h3'))
+      .filter((h) => (h.textContent ?? '').trim() === title)
+      .pop();
+    return head?.parentElement?.parentElement?.textContent ?? '';
+  };
   /** 角色行的选择器触发器：找到文本恰为角色显示名的标签节点 → 取同一行内的按钮。 */
   const roleTrigger = (displayName: string): HTMLButtonElement | undefined =>
     Array.from(host.querySelectorAll('div'))
@@ -227,6 +234,65 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     const roles = patch.subagentRoles.codex as Array<{ slug: string; model: string }>;
     expect(roles.map((r) => r.slug)).toEqual(['explorer']);
     expect(roles[0]?.model).toBe('gpt-5');
+  });
+
+  it('子代理模型选择器与对话内同口径：按 provider 分组，行内不再重复 provider', async () => {
+    // 手机端子代理角色模型过去是平铺列表（无 provider 分类、每行重复「provider / 名称」），
+    // 与对话内模型选择器（SessionToolbar.groupModels 按 slug 前缀分组）不一致。
+    // 分组键与那边**同一口径**：slug 的 `provider/` 前缀。
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp-rpc'] }) });
+    callSpy.mockResolvedValue({
+      'omp-rpc': {
+        models: [
+          { value: 'google-antigravity/claude-opus-4-6', label: 'google-antigravity / Claude Opus 4.6', efforts: ['low'] },
+          { value: 'wb/g:deepseek-flash', label: 'wb / DeepSeek Flash', efforts: ['low'] },
+          { value: 'wb/glm-5.3', label: 'wb / GLM 5.3', efforts: ['low'] },
+        ],
+        defaultEfforts: [],
+      },
+    });
+    await openEngines();
+    await click(roleTrigger('Reviewer'));
+
+    const text = sheetText('Reviewer');
+    expect(text).toContain('google-antigravity'); // 组头 = provider 前缀
+    expect(text).toContain('wb');
+    expect(text).toContain('Claude Opus 4.6'); // 行内只留展示名
+    expect(text).not.toContain('google-antigravity / Claude Opus 4.6');
+    expect(text).not.toContain('wb / DeepSeek Flash');
+    // ★ 用的是**共享渲染件**（不是各写一份）：对话内模型抽屉与设置页同源。
+    expect(document.body.querySelector('[data-model-list]')).toBeTruthy();
+    // 组头是等宽小字（模型列表 idiom），与对话内抽屉一致。
+    const groupHead = Array.from(document.body.querySelectorAll('div')).find(
+      (d) => d.className.includes('font-mono') && (d.textContent ?? '').trim() === 'google-antigravity',
+    );
+    expect(groupHead).toBeTruthy();
+  });
+
+  it('★ 子代理角色当前模型被隐藏（不在服务端目录里）→ 仍保留可选，不静默回落', async () => {
+    // 服务端 `engine.settingsCatalog.models` 已按展示黑名单过滤：隐藏的当前模型不在目录里。
+    // 若选择器只铺目录，值会变成「找不到」→ 用户既看不到原模型也无法改回。
+    useRemoteStore.setState({
+      settings: baseSettings({
+        engineOrder: ['omp-rpc'],
+        subagentRoles: {
+          'omp-rpc': [
+            { slug: 'reviewer', displayName: 'Reviewer', description: 'x', prompt: '', model: 'wb/g:glm-5.3' },
+          ],
+        },
+      }),
+    });
+    callSpy.mockResolvedValue({
+      'omp-rpc': {
+        models: [{ value: 'wb/g:deepseek-flash', label: 'wb / DeepSeek Flash', efforts: ['low'] }],
+        defaultEfforts: [],
+      },
+    });
+    await openEngines();
+    await click(roleTrigger('Reviewer'));
+    const text = sheetText('Reviewer');
+    expect(text).toContain('wb/g:glm-5.3'); // 当前隐藏模型保留（选项 = slug 兜底标签）
+    expect(text).toContain('DeepSeek Flash'); // 可见项照常
   });
 
   it('kimi 提供统一子代理模型和强制覆盖，保存后回显并支持 inherit', async () => {

@@ -526,19 +526,7 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     if (!Array.isArray(p.builtinAgentSwitches) || p.builtinAgentSwitches.some((v) => typeof v !== 'string')) return null;
     patch.builtinAgentSwitches = p.builtinAgentSwitches as string[];
   }
-  // 模型展示黑名单（opencode / omp）：**整体替换**语义（集合即全集），与桌面
-  // `saveSettings({ opencodeHiddenModels: next })` 逐字同口径 —— 桌面端持久化整表，
-  // 手机端也必须整表，两端才是同一个语义（契约 46 的增量合并针对的是 engineDefaults/
-  // subagentRoles 那类「按引擎分片」的映射，扁平数组不是那个形状）。
-  //
-  // 形状非法 → 整 patch 拒绝（同 builtinAgentSwitches 的「不产生半截写入」口径）。
-  // **空数组必须原样放行成 `[]`，绝不能收敛成 undefined**：`undefined` 是「未提供」
-  // （SettingsStore.set 的 `{...get(), ...clean}` 会保留旧值），把它当「清空」会让
-  // 手机端「全部显示」变成静默 no-op —— 用户点了、界面回弹、黑名单一个没少。
-  // 这与相邻 sanitizeBuiltinAgentSwitches 的 `out.length ? out : undefined` 惯例
-  // **刻意相反**：那边 undefined = 不注入任何变量（等价语义），这边 `[]` 与
-  // undefined 语义不同（「全显示」≠「未提供」），不可照抄。
-  // 模型展示黑名单（opencode / omp）：**逐 slug 增量**写，主进程对权威当前值合并。
+  // 模型展示黑名单（opencode / omp / omp-rpc）：**逐 slug 增量**写，主进程对权威当前值合并。
   //
   // 为什么不是整表（这是跨端同步正确性的关键，勿改回整表）：用户的动作是「点某一行
   // 的眼睛」，他从未检视数组里另外那几百项；整表写入等于替他没看过的每一项都做断言，
@@ -559,7 +547,7 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   // **不在这里合并** —— 合并真源是 @shared/remote 的 `resolveHiddenModelsDeltaPatch`
   //（与桌面 IPC.settingsSet 同一份实现），由调用方对**权威当前值**应用；
   // sanitize 里看不到「合并基准」，预合并一次会让两处实现分叉。
-  for (const key of ['opencodeHiddenModelsDelta', 'ompHiddenModelsDelta'] as const) {
+  for (const key of ['opencodeHiddenModelsDelta', 'ompHiddenModelsDelta', 'ompRpcHiddenModelsDelta'] as const) {
     const raw = p[key];
     if (raw === undefined) continue;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -656,6 +644,8 @@ const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
   codex: true,
   opencode: true,
   omp: true,
+  // omp-rpc 与 omp 同一模型目录（`fetchOmpCatalogCached`）→ 展示名同源可得。
+  'omp-rpc': true,
   antigravity: false,
   claude: false,
   dsh: true,
@@ -753,7 +743,7 @@ function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promi
 function defaultEffortsFor(engine: EngineId): string[] {
   if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
   if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
-  if (engine === 'omp') return ['off', 'auto'];
+  if (engine === 'omp' || engine === 'omp-rpc') return ['off', 'auto'];
   return [];
 }
 
@@ -765,6 +755,8 @@ function availabilityFromSnap(settings: SettingsStore, snap: EngineConfigsSnapsh
     codex: snap.codex.exists,
     opencode: snap.opencode.installed,
     omp: snap.omp.installed,
+    // 与 omp 同一二进制同一安装读数（见 EngineConfigsSnapshot 的同源说明）。
+    'omp-rpc': snap['omp-rpc'].installed,
     antigravity: snap.antigravity.installed,
     claude: snap.claude.installed,
     dsh: !!settings.get().dshEnabled && snap.dsh.installed,
@@ -938,13 +930,16 @@ export class RpcHandler {
     //  - 真实空目录（无 error、models 为空）→ 可用，如实表达「确实没有」。
     const segUsable = (engine: EngineId): boolean => {
       if (engine === 'opencode') return !!ocCatalog && !ocCatalog.error;
-      if (engine === 'omp') return !!ompCatalog && !ompCatalog.error;
+      // omp-rpc 与 omp 共用同一目录段（同一次拉取的 ompCatalog）。
+      if (engine === 'omp' || engine === 'omp-rpc') return !!ompCatalog && !ompCatalog.error;
       if (engine === 'dsh') return !!dshCatalog && (!dshCatalog.error || (dshCatalog.presets?.length ?? 0) > 0);
       return true;
     };
       const settings = this.deps.settings.get();
       const hidden = new Set(settings.opencodeHiddenModels ?? []);
       const ompHidden = new Set(settings.ompHiddenModels ?? []);
+      // omp-rpc 的黑名单**独立于** omp（两栏各管各的）：同一条目录、两份黑名单。
+      const ompRpcHidden = new Set(settings.ompRpcHiddenModels ?? []);
       const agyHidden = new Set(settings.antigravityHiddenModels ?? []);
       const out: RemoteEngineSettingsCatalog = {};
 
@@ -971,6 +966,13 @@ export class RpcHandler {
       } else if (engine === 'omp') {
         models = (ompCatalog?.models ?? [])
           .filter((m) => !ompHidden.has(m.slug))
+          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto']));
+      } else if (engine === 'omp-rpc') {
+        // 同一份 omp 目录（同二进制、同 `omp models --json`），但黑名单是**自己那一栏**
+        // 的 `ompRpcHiddenModels` —— 与 omp 的 `ompHiddenModels` 互不套用（跨引擎套用属
+        // 沉默耦合：用户以为只在 A 隐藏，B 也跟着变了；见 filterHiddenModels 同款说明）。
+        models = (ompCatalog?.models ?? [])
+          .filter((m) => !ompRpcHidden.has(m.slug))
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto']));
       } else if (engine === 'antigravity') {
         const staticModels: RemoteEngineModelOption[] = [
@@ -1004,7 +1006,7 @@ export class RpcHandler {
         defaultEfforts: defaultEffortsFor(engine),
         // 模型展示管理行（**未过滤**黑名单）：`models` 已滤掉隐藏项，手机端若拿它
         // 渲染管理列表，刚隐藏的模型当场消失、再也点不回来。故管理面另给全量行
-        // （只给 opencode/omp —— 其余引擎没有隐藏黑名单，无此面）。
+        // （只给 opencode/omp/omp-rpc —— 其余引擎没有隐藏黑名单，无此面）。
         // label 取**裸展示名**，与桌面 SettingsView 的 VisibilityRow 同源；
         // provider 分组靠 providerID/providerName，绝不切分 label。
         ...(engine === 'opencode'
@@ -1020,7 +1022,7 @@ export class RpcHandler {
               },
             }
           : {}),
-        ...(engine === 'omp'
+        ...(engine === 'omp' || engine === 'omp-rpc'
           ? {
               visibility: {
                 rows: (ompCatalog?.models ?? []).map((m) => ({
@@ -1276,6 +1278,8 @@ export class RpcHandler {
         return this.sessionCreate(params);
       case 'session.cancel':
         return this.sessionCancel(params);
+      case 'session.cancelSubagents':
+        return this.sessionCancelSubagents(params);
       case 'session.compact':
         return this.sessionCompact(params);
       case 'session.warmUp':
@@ -2809,6 +2813,28 @@ export class RpcHandler {
     assertNotUndoing(sessions, meta);
     const r = await sessions.cancel(meta.id);
     return { goalPauseFailed: r.goalPauseFailed };
+  }
+
+  /** session.cancelSubagents — 单独取消运行中的后台子代理（不打断主回合）。
+   *  与桌面 IPC 同一条主进程链路；引擎对已结束/未知 id 返回 no-op 成功。 */
+  private async sessionCancelSubagents(
+    params: Record<string, unknown>,
+  ): Promise<{ cancelled: number; noop: number; failed: number }> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
+    assertNotUndoing(sessions, meta);
+    const raw = params.subagentIds;
+    // 上界与相邻方法同口径：每个 id 都是串行引擎 RPC（单次最长 60s），
+    // 超长数组可让 handler 挂很久 —— 数组 ≤64、单 id ≤128（引擎 id 远短于此）。
+    if (
+      !Array.isArray(raw) ||
+      raw.length === 0 ||
+      raw.length > 64 ||
+      raw.some((id) => typeof id !== 'string' || id.length === 0 || id.length > 128)
+    ) {
+      throw new RemoteError(-32602, 'subagentIds must be a non-empty string array (≤64, each ≤128)');
+    }
+    return sessions.cancelSubagents(meta.id, raw as string[]);
   }
 
   /** session.compact — 手机端主动触发上下文压缩（桌面 ContextRing 同款动作）。

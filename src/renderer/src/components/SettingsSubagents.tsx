@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Pencil, Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
-import { ENGINE_LABELS, type EngineId, type SubagentRole } from '@shared/types';
+import { ENGINE_LABELS, type AppSettings, type EngineId, type SubagentRole } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, builtinAgentSwitchKey, engineBuiltinAgents, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { useChatStore } from '../store/chatStore';
@@ -11,6 +11,35 @@ import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT, subagentInheritLabel } from '../i18n';
 import { Select } from './Select';
+
+/** 子代理角色模型选项 = 可见模型（隐藏项剔除）+ **当前项保留**。
+ *  当前项即使被隐藏也放在首位：`Select` 的「选中项不在候选里」会原样显示 value，
+ *  但用户在下拉里找不到它、无法改回；与模型选择器「当前模型恒保留」同口径。
+ *  纯函数，便于直接钉「过滤 + 保留」两条规则。 */
+export function subagentModelOptions(
+  base: readonly string[],
+  hidden: ReadonlySet<string>,
+  current: string,
+): string[] {
+  const visible = base.filter((m) => m === 'inherit' || !hidden.has(m));
+  return current !== 'inherit' && hidden.has(current) ? [current, ...visible] : visible;
+}
+
+/** 引擎的模型展示黑名单（与设置页模型选择器 / 桌面 Composer 同源）。
+ *  子代理角色模型列表**必须**跟随同一规则：用户在「模型展示」里隐藏的模型，
+ *  不该在子代理选择器里又冒出来（2026-10-17 用户实测：隐藏规则只作用于会话模型，
+ *  子代理侧仍是全量目录）。无该面的引擎返回空集。 */
+function hiddenModelSet(engine: EngineId, settings: AppSettings | null | undefined): Set<string> {
+  const list =
+    engine === 'opencode'
+      ? settings?.opencodeHiddenModels
+      : engine === 'omp'
+        ? settings?.ompHiddenModels
+        : engine === 'omp-rpc'
+          ? settings?.ompRpcHiddenModels
+          : undefined;
+  return new Set(list ?? []);
+}
 
 /** 设置页「子代理角色」管理卡。当前仅 claude 实现逐角色下发。 */
 export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element | null {
@@ -25,7 +54,8 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   useEffect(() => {
     if (engine === 'opencode') void loadOpencodeCatalog();
-    if (engine === 'omp') void loadOmpCatalog();
+    // omp-rpc 与 omp 同二进制同目录 → 一并预拉 omp 目录（角色模型选项的来源）。
+    if (engine === 'omp' || engine === 'omp-rpc') void loadOmpCatalog();
   }, [engine, loadOpencodeCatalog, loadOmpCatalog]);
   const roles = settings?.subagentRoles?.[engine] ?? [];
   const evidence = useChatStore((s) => s.subagentApplyEvidence?.[engine]);
@@ -55,6 +85,13 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
     return <BuiltinSubagentModelsCard engine={engine} />;
   }
 
+  // 自定义角色编辑器（当前只有 claude 走到这里）：模型列表同样跟随展示黑名单；
+  // 正在编辑的角色模型即使被隐藏也保留（否则 native select 会退到第一项）。
+  // 三元链**必须内联在 modelOptions 属性窗口内**：engineParity 的
+  // `fallback.settingsSubagents` 探针按「每个引擎名都在锚点 ±12 行」证明没有落到别家
+  // 目录；提到独立 const 会让探针看不到引擎名（2026-10-17 实测 5 家全红）。
+  const hidden = hiddenModelSet(engine, settings);
+
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
       <div className="mb-1 flex items-center gap-2">
@@ -65,7 +102,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
         </span>
       </div>
       <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('subagentRoleSettingsHint')}</p>
-      {engine === 'omp' && <p className="mb-3 text-[10.5px] leading-4 text-warn">{t('ompSubagentRoleHint')}</p>}
+      {(engine === 'omp' || engine === 'omp-rpc') && <p className="mb-3 text-[10.5px] leading-4 text-warn">{t('ompSubagentRoleHint')}</p>}
       <EngineBuiltinAgentsBlock engine={engine} />
       {/* 下发证据档：ack = 引擎回执（确认生效），assumed = 未回执/被拒（按投递处理）。
           没有档位就不渲染（未下发过 vs 引擎不支持回执，不编造）。 */}
@@ -175,7 +212,19 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
           // claude/opencode/codex/omp 渲染（kimi 走 KimiSubagentCard，dsh/agy 无此卡），
           // 故它不会被别的引擎走到。新引擎若接入本卡，**必须显式具名**加一支 ——
           // 落尾支等于「只给跟随主模型」（门禁的 fallback.settingsSubagents 面盯这条）。
-          modelOptions={engine === 'claude' ? ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])] : engine === 'opencode' ? ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)] : engine === 'codex' ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)] : engine === 'omp' ? ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)] : ['inherit']}
+          modelOptions={subagentModelOptions(
+            engine === 'claude'
+              ? ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])]
+              : engine === 'opencode'
+                ? ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)]
+                : engine === 'codex'
+                  ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)]
+                  : engine === 'omp' || engine === 'omp-rpc'
+                    ? ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)]
+                    : ['inherit'],
+            hidden,
+            editing?.model ?? 'inherit',
+          )}
           onClose={() => setEditing(null)}
           onSave={(role) => {
             const next = isNew ? [...roles, role] : roles.map((r) => (r.slug === editing.slug ? role : r));
@@ -363,6 +412,10 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
         : engine === 'codex'
           ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)]
           : ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)];
+  const hidden = hiddenModelSet(engine, settings);
+  /** 选项 = 可见模型；**当前角色的模型即使被隐藏也保留**（否则 native select 会
+   *  退到第一项 = 静默改模型；与模型选择器「当前模型恒保留」同口径）。 */
+  const optionsFor = (current: string): string[] => subagentModelOptions(modelOptions, hidden, current);
   const stored = settings?.subagentRoles?.[engine] ?? [];
   const rows = mergedSubagentRoles(engine, stored);
   const subagentScope = subagentCapability(engine)?.scope;
@@ -383,8 +436,9 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
         </span>
       </div>
       <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('builtinSubagentHint')}</p>
-      {/* omp 专属：@smol/@slow 档位语义，别的引擎不适用（勿无条件渲染）。 */}
-      {engine === 'omp' && (
+      {/* omp 家族专属：@smol/@slow 档位语义，别的引擎不适用（勿无条件渲染）。
+          omp-rpc 与 omp 同一二进制、内建角色与 inherit 别名逐字相同 → 同渲染。 */}
+      {(engine === 'omp' || engine === 'omp-rpc') && (
         <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('builtinSubagentOmpHint')}</p>
       )}
       {/* 引擎级作用域警示：仅 scope='global' 的引擎（opencode）渲染 —— codex/omp 是
@@ -410,7 +464,7 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
               onChange={(v) => setModel(r.slug, v)}
               className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-1 text-ui outline-none"
             >
-              {modelOptions.map((m) => <option key={m} value={m}>{m === 'inherit' ? subagentInheritLabel(t, engine, r.slug) : m}</option>)}
+              {optionsFor(r.model).map((m) => <option key={m} value={m}>{m === 'inherit' ? subagentInheritLabel(t, engine, r.slug) : m}</option>)}
             </Select>
           </div>
         ))}

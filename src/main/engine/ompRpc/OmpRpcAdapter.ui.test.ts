@@ -1,0 +1,456 @@
+/**
+ * OmpRpcAdapter 交互面（审批 / 提问 / 宿主工具桥）单测。
+ *
+ * 框架：**不经真实子进程** —— 直调私有 `handleFrame` 驱动帧流，并把 `transport`
+ * 换成记录出站帧的假对象（与 `OmpRpcAdapter.subagent.test.ts` 同一手法）。
+ * 帧样本取自 10/11/12 号探针真机原文，字段名逐字保真。
+ *
+ * 钉住的契约：
+ *   · 审批与提问共用 `select` 传输，**恰 `["Approve","Deny"]` 才是审批**；
+ *   · 并发两审批**按帧 id 路由**（与到达顺序无关）；
+ *   · `Deny`（回 value）与取消（回 cancelled）都必须显式发出，不得沉默；
+ *   · ask 富帧逐问出卡、收齐后**一次整单** `answers[]`（顺序与 questions 对应），
+ *     `skip` = 空 `selectedOptions`（回合继续），取消 = 整单 `cancelled`（引擎 abort 回合）；
+ *   · 无人值守自动应答（审批自动批准、ask 取推荐项），防无人应答把回合挂死；
+ *   · `cancel()` 先撤挂起输入再发协议中断；引擎 `cancel{targetId}` 收口对应卡；
+ *   · 宿主工具调用在无桥 / 桥未注册时**必须显式回 isError 结果**（不得静默）。
+ */
+import { describe, expect, it } from 'vitest';
+
+import type { EngineEvent } from '@shared/types';
+
+import { OmpRpcAdapter } from './OmpRpcAdapter';
+
+type Json = Record<string, unknown>;
+
+interface FakeTransport {
+  sent: Json[];
+  requests: Json[];
+  send(frame: Json): void;
+  request(command: Json): Promise<Json>;
+}
+
+type AdapterInternals = {
+  handleFrame(frame: Json): void;
+  transport: FakeTransport | undefined;
+};
+
+function makeAdapter(opts: Json = {}): {
+  adapter: OmpRpcAdapter;
+  as: AdapterInternals;
+  events: EngineEvent[];
+  transport: FakeTransport;
+} {
+  const events: EngineEvent[] = [];
+  const adapter = new OmpRpcAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
+  const transport: FakeTransport = {
+    sent: [],
+    requests: [],
+    send(frame) {
+      this.sent.push(frame);
+    },
+    request: async (command) => {
+      transport.requests.push(command);
+      return { success: true, data: {} };
+    },
+  };
+  const internals = adapter as unknown as AdapterInternals;
+  internals.transport = transport;
+  return { adapter, as: internals, events, transport };
+}
+
+const uiRequests = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
+const resolved = (events: EngineEvent[]) =>
+  events.filter((e) => e.type === 'permission.resolved') as Array<{ requestId: string; optionId?: unknown }>;
+const uiResponses = (transport: FakeTransport) =>
+  transport.sent.filter((frame) => frame.type === 'extension_ui_response');
+
+// ---------------------------------------------------------------- 审批
+
+describe('OmpRpcAdapter 审批（2 档 Approve/Deny）', () => {
+  const approvalFrame = (id: string, command: string): Json => ({
+    type: 'extension_ui_request',
+    id,
+    method: 'select',
+    title: `Allow tool: bash\nCommand: ${command}`,
+    options: ['Approve', 'Deny'],
+  });
+
+  it('select 恰 ["Approve","Deny"] → 审批卡（body 保真命令原文）', () => {
+    const { as, events } = makeAdapter();
+    as.handleFrame(approvalFrame('req-1', 'echo title-probe'));
+    const cards = uiRequests(events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ requestId: 'req-1', isQuestion: false });
+    expect(cards[0]!.body).toBe('Command: echo title-probe');
+    expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['Approve', 'Deny']);
+    expect(cards[0]!.options.map((o) => o.kind)).toEqual(['allow_once', 'reject_once']);
+  });
+
+  it('并发两审批**按帧 id 路由**（先答第二个也正确）', () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    as.handleFrame(approvalFrame('req-1', 'echo first'));
+    as.handleFrame(approvalFrame('req-2', 'echo second'));
+    expect(uiRequests(events).map((c) => c.requestId)).toEqual(['req-1', 'req-2']);
+
+    adapter.answerPermission('req-2', 'Approve');
+    adapter.answerPermission('req-1', 'Deny');
+
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'req-2', value: 'Approve' },
+      { type: 'extension_ui_response', id: 'req-1', value: 'Deny' },
+    ]);
+    expect(resolved(events).map((r) => [r.requestId, r.optionId])).toEqual([
+      ['req-2', 'Approve'],
+      ['req-1', 'Deny'],
+    ]);
+  });
+
+  it('Deny 回 value、UI 取消回 cancelled —— 两者都**显式发出**，不沉默', () => {
+    const { adapter, as, transport } = makeAdapter();
+    as.handleFrame(approvalFrame('req-deny', 'echo a'));
+    as.handleFrame(approvalFrame('req-cancel', 'echo b'));
+    adapter.answerPermission('req-deny', 'Deny');
+    adapter.answerPermission('req-cancel', undefined);
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'req-deny', value: 'Deny' },
+      { type: 'extension_ui_response', id: 'req-cancel', cancelled: true },
+    ]);
+  });
+
+  it('非法选项值 → 回 cancelled 且记账（协议漂移不静默）', () => {
+    const { adapter, as, transport } = makeAdapter();
+    as.handleFrame(approvalFrame('req-bad', 'echo a'));
+    adapter.answerPermission('req-bad', 'maybe');
+    expect(uiResponses(transport)).toEqual([{ type: 'extension_ui_response', id: 'req-bad', cancelled: true }]);
+  });
+
+  it('引擎 cancel{targetId} 收口对应审批卡', () => {
+    const { as, events } = makeAdapter();
+    as.handleFrame(approvalFrame('req-1', 'echo a'));
+    as.handleFrame({ type: 'extension_ui_request', id: 'cancel-1', method: 'cancel', targetId: 'req-1' });
+    expect(resolved(events).map((r) => r.requestId)).toEqual(['req-1']);
+  });
+
+  it('cancel() 先撤挂起审批再发协议中断（abort_and_restore_queue）', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    as.handleFrame(approvalFrame('req-1', 'echo a'));
+    await adapter.cancel();
+    expect(uiResponses(transport)[0]).toEqual({ type: 'extension_ui_response', id: 'req-1', cancelled: true });
+    expect(transport.requests[0]).toMatchObject({ type: 'abort_and_restore_queue' });
+    expect(resolved(events).map((r) => r.requestId)).toEqual(['req-1']);
+  });
+
+  it('title 漂移（无 `Allow tool: ` 前缀）仍出卡：原始 title 原样进正文（不吞审批）', () => {
+    const { as, events } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'req-drift',
+      method: 'select',
+      title: 'do you allow this?',
+      options: ['Approve', 'Deny'],
+    });
+    const cards = uiRequests(events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.body).toBe('do you allow this?');
+  });
+
+  it('无人值守：自动批准（不出卡）', () => {
+    const { as, events, transport } = makeAdapter({ unattended: true });
+    as.handleFrame(approvalFrame('req-1', 'rm -rf /tmp/x'));
+    expect(uiRequests(events)).toHaveLength(0);
+    expect(uiResponses(transport)).toEqual([
+      { type: 'extension_ui_response', id: 'req-1', value: 'Approve' },
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------- 提问
+
+describe('OmpRpcAdapter 提问', () => {
+  it('提问 select（非审批选项）→ 提问卡，选项原样（含 Other）', () => {
+    const { as, events } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'sel-1',
+      method: 'select',
+      title: 'Which color do you prefer?',
+      options: ['Red', 'Green', 'Blue', 'Other (type your own)'],
+    });
+    const cards = uiRequests(events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ requestId: 'sel-1', isQuestion: true });
+    expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['Red', 'Green', 'Blue', 'Other (type your own)']);
+  });
+
+  it('提问 select 选 Other → 回 value；随后的 editor 出输入卡并按 note 回填', () => {
+    const { adapter, as, transport, events } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'sel-1',
+      method: 'select',
+      title: 'Which?',
+      options: ['A', 'Other (type your own)'],
+    });
+    adapter.answerPermission('sel-1', 'Other (type your own)');
+    expect(uiResponses(transport)[0]).toEqual({
+      type: 'extension_ui_response',
+      id: 'sel-1',
+      value: 'Other (type your own)',
+    });
+
+    as.handleFrame({ type: 'extension_ui_request', id: 'edit-1', method: 'editor', title: 'Type your own', promptStyle: true });
+    expect(uiRequests(events).map((c) => c.requestId)).toEqual(['sel-1', 'edit-1']);
+    adapter.answerPermission('edit-1', undefined, '自定义文本');
+    expect(uiResponses(transport)[1]).toEqual({
+      type: 'extension_ui_response',
+      id: 'edit-1',
+      value: '自定义文本',
+    });
+  });
+
+  it('confirm → Yes/No 卡；回 confirmed 布尔', () => {
+    const { adapter, as, transport, events } = makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'cf-1', method: 'confirm', title: 'Apply?', message: 'detail' });
+    const card = uiRequests(events)[0]!;
+    expect(card.options.map((o) => o.optionId)).toEqual(['yes', 'no']);
+    expect(card.body).toBe('detail');
+    adapter.answerPermission('cf-1', 'yes');
+    expect(uiResponses(transport)[0]).toEqual({ type: 'extension_ui_response', id: 'cf-1', confirmed: true });
+  });
+
+  it('ask 富帧两问：逐问出卡（(n/N) + canBack），收齐后**一次整单** answers[]', () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ask-1',
+      method: 'ask',
+      questions: [
+        {
+          id: 'color',
+          question: 'Which color do you prefer?',
+          header: 'Color',
+          options: [{ label: 'Red' }, { label: 'Green' }, { label: 'Blue' }],
+          recommended: 1,
+        },
+        { id: 'size', question: 'Which size do you prefer?', options: [{ label: 'S' }, { label: 'M' }] },
+      ],
+    });
+    const first = uiRequests(events);
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ requestId: 'ask-1#0', isQuestion: true });
+    expect(first[0]!.title).toBe('(1/2) Which color do you prefer?');
+    expect(first[0]!.canBack).toBeUndefined();
+    expect(first[0]!.options.map((o) => o.optionId)).toEqual(['Red', 'Green', 'Blue', 'skip']);
+
+    adapter.answerPermission('ask-1#0', 'Green');
+    expect(uiResponses(transport)).toHaveLength(0); // 还没收齐 → 不回包
+
+    const second = uiRequests(events)[1]!;
+    expect(second).toMatchObject({ requestId: 'ask-1#1', canBack: true });
+    expect(second.title).toBe('(2/2) Which size do you prefer?');
+
+    adapter.answerPermission('ask-1#1', 'M');
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'ask-1',
+        answers: [
+          { id: 'color', selectedOptions: ['Green'] },
+          { id: 'size', selectedOptions: ['M'] },
+        ],
+      },
+    ]);
+  });
+
+  it('ask 跳过 → 空 selectedOptions（回合继续，不 abort）；自由文本 → customInput', () => {
+    const { adapter, as, transport } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ask-2',
+      method: 'ask',
+      questions: [
+        { id: 'a', question: 'A?', options: [{ label: 'x' }, { label: 'y' }] },
+        { id: 'b', question: 'B?', options: [{ label: 'z' }] },
+      ],
+    });
+    adapter.answerPermission('ask-2#0', 'skip');
+    adapter.answerPermission('ask-2#1', undefined, '  手写回答  ');
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'ask-2',
+        answers: [
+          { id: 'a', selectedOptions: [] },
+          { id: 'b', selectedOptions: [], customInput: '手写回答' },
+        ],
+      },
+    ]);
+  });
+
+  it('ask 取消（UI 传 undefined）→ 整单 cancelled（= 引擎 abort 该回合）', () => {
+    const { adapter, as, transport, events } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ask-3',
+      method: 'ask',
+      questions: [{ id: 'a', question: 'A?', options: [{ label: 'x' }] }],
+    });
+    adapter.answerPermission('ask-3#0', undefined);
+    expect(uiResponses(transport)).toEqual([{ type: 'extension_ui_response', id: 'ask-3', cancelled: true }]);
+    expect(resolved(events).map((r) => r.requestId)).toEqual(['ask-3#0']);
+  });
+
+  it('ask 回上一题：__back__ → 同 id 重出前一题卡', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ask-4',
+      method: 'ask',
+      questions: [
+        { id: 'a', question: 'A?', options: [{ label: 'x' }] },
+        { id: 'b', question: 'B?', options: [{ label: 'z' }] },
+      ],
+    });
+    adapter.answerPermission('ask-4#0', 'x');
+    adapter.answerPermission('ask-4#1', '__back__');
+    const cards = uiRequests(events);
+    expect(cards.map((c) => c.requestId)).toEqual(['ask-4#0', 'ask-4#1', 'ask-4#0']);
+    expect(cards[2]!.canBack).toBeUndefined();
+  });
+
+  it('无人值守：ask 立即按 recommended 整单作答（不出卡）', () => {
+    const { as, events, transport } = makeAdapter({ unattended: true });
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ask-u',
+      method: 'ask',
+      questions: [
+        { id: 'color', question: 'color?', options: [{ label: 'Red' }, { label: 'Green' }], recommended: 1 },
+        { id: 'size', question: 'size?', options: [{ label: 'S' }] },
+      ],
+    });
+    expect(uiRequests(events)).toHaveLength(0);
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'ask-u',
+        answers: [
+          { id: 'color', selectedOptions: ['Green'] },
+          { id: 'size', selectedOptions: ['S'] },
+        ],
+      },
+    ]);
+  });
+
+  it('ask 无有效提问 → 显式取消（不静默悬挂）', () => {
+    const { as, transport } = makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'ask-bad', method: 'ask', questions: [] });
+    expect(uiResponses(transport)).toEqual([{ type: 'extension_ui_response', id: 'ask-bad', cancelled: true }]);
+  });
+
+  it('旁路帧（notify / setWidget）不占卡面：notify 折进系统公告，setWidget 静默忽略', () => {
+    const { as, events } = makeAdapter();
+    as.handleFrame({ type: 'extension_ui_request', id: 'n1', method: 'notify', message: 'hello', notifyType: 'info' });
+    as.handleFrame({ type: 'extension_ui_request', id: 'w1', method: 'setWidget', widgetKey: 'x', widgetLines: [] });
+    expect(uiRequests(events)).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------- 宿主工具
+
+describe('OmpRpcAdapter 宿主工具桥', () => {
+  it('无桥时的 host_tool_call → 显式回 isError 结果（不静默悬挂）', async () => {
+    const { as, transport } = makeAdapter();
+    as.handleFrame({
+      type: 'host_tool_call',
+      id: 'hcall-1',
+      toolCallId: 'call_00_x',
+      toolName: 'mcp__cyberslots-browser__navigate_page',
+      arguments: { url: 'https://example.test' },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const results = transport.sent.filter((frame) => frame.type === 'host_tool_result');
+    expect(results).toHaveLength(1);
+    expect(results[0]!.id).toBe('hcall-1');
+    expect(results[0]!.isError).toBe(true);
+    expect((results[0]!.result as { content: Array<{ text: string }> }).content[0]!.text).toContain('not registered');
+  });
+
+  it('host_tool_cancel 对未知 target 静默无害（引擎陈旧 id）', () => {
+    const { as, transport } = makeAdapter();
+    as.handleFrame({ type: 'host_tool_cancel', id: 'c1', targetId: 'nope' });
+    expect(transport.sent).toHaveLength(0);
+  });
+
+  it('已注册的工具：进度 → host_tool_update，结果 → host_tool_result（帧级 isError）', async () => {
+    const { as, transport } = makeAdapter();
+    // 注入假桥（不真起 MCP server）：只验证适配器侧的帧契约。
+    (as as unknown as { hostTools: unknown }).hostTools = {
+      definitions: [],
+      has: () => true,
+      call: async (
+        _name: string,
+        _args: unknown,
+        options: { onProgress?: (p: unknown) => void },
+      ) => {
+        options.onProgress?.({ content: [{ type: 'text', text: '50/100' }], details: { progress: 50, total: 100 } });
+        return { content: [{ type: 'text', text: 'done' }], isError: true };
+      },
+    };
+    as.handleFrame({
+      type: 'host_tool_call',
+      id: 'hcall-2',
+      toolCallId: 'call_00_y',
+      toolName: 'mcp__probe__probe_progress',
+      arguments: {},
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const updates = transport.sent.filter((frame) => frame.type === 'host_tool_update');
+    const results = transport.sent.filter((frame) => frame.type === 'host_tool_result');
+    expect(updates).toEqual([
+      {
+        type: 'host_tool_update',
+        id: 'hcall-2',
+        partialResult: { content: [{ type: 'text', text: '50/100' }], details: { progress: 50, total: 100 } },
+      },
+    ]);
+    expect(results).toEqual([
+      {
+        type: 'host_tool_result',
+        id: 'hcall-2',
+        result: { content: [{ type: 'text', text: 'done' }] },
+        isError: true,
+      },
+    ]);
+  });
+
+  it('引擎 cancel 后不再回包（cancel 与结果互斥）', async () => {
+    const { as, transport } = makeAdapter();
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    (as as unknown as { hostTools: unknown }).hostTools = {
+      definitions: [],
+      has: () => true,
+      call: async (
+        _name: string,
+        _args: unknown,
+        options: { onProgress?: (p: unknown) => void; signal?: AbortSignal },
+      ) => {
+        options.onProgress?.({ content: [{ type: 'text', text: 'early' }] });
+        await gate;
+        return { content: [{ type: 'text', text: 'late' }] };
+      },
+    };
+    as.handleFrame({ type: 'host_tool_call', id: 'hcall-3', toolCallId: 'c', toolName: 'x.y', arguments: {} });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    as.handleFrame({ type: 'host_tool_cancel', id: 'cancel-2', targetId: 'hcall-3' });
+    release?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(transport.sent.filter((frame) => frame.type === 'host_tool_result')).toHaveLength(0);
+  });
+});

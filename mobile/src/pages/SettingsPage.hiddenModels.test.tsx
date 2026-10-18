@@ -27,10 +27,20 @@ vi.mock('../components/PushDeviceManager', () => ({ PushDeviceManager: () => nul
 import SettingsPage, { resetSettingsBrowseStateForTest } from './SettingsPage';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+import { zh as mobileZh } from '../i18n/zh';
+import { mergeHiddenModelsDelta } from '@shared/remote';
 
 /** opencode 目录：两个模型，`prov/x` 被隐藏。
  *  `efforts` 必须给（引擎默认区的思考深度行读 `selectedModel.efforts`；
- *  未选模型时回落 `defaultEfforts`，两者都缺会读到 undefined）。 */
+ *  未选模型时回落 `defaultEfforts`，两者都缺会读到 undefined）。
+ *
+ *  注意两套形状**不同源**：`models` 是选择面（`{value,label,efforts}`，label 为
+ *  主进程拼的「provider / 展示名」）；`visibility.rows` 是管理面（`slug/providerID/
+ *  providerName/label`，label 是裸展示名）。混用会让设置页读到 undefined。 */
+const OC_MODELS = [
+  { value: 'prov/x', label: 'Prov / Model X', efforts: ['low', 'high'] },
+  { value: 'prov/y', label: 'Prov / Model Y', efforts: ['low', 'high'] },
+];
 const OC_ROWS = [
   { slug: 'prov/x', providerID: 'prov', providerName: 'Prov', label: 'Model X', efforts: ['low', 'high'] },
   { slug: 'prov/y', providerID: 'prov', providerName: 'Prov', label: 'Model Y', efforts: ['low', 'high'] },
@@ -73,7 +83,7 @@ function baseSettings(over: Record<string, unknown> = {}): never {
 
 /** 目录响应：opencode 段带 `visibility.rows`（管理面，未过滤）。 */
 function catalogResponse(rows = OC_ROWS): unknown {
-  return { opencode: { models: rows, defaultEfforts: ['low', 'high'], visibility: { rows } } };
+  return { opencode: { models: OC_MODELS, defaultEfforts: ['low', 'high'], visibility: { rows } } };
 }
 
 describe('SettingsPage 模型展示管理', () => {
@@ -246,7 +256,14 @@ describe('SettingsPage 模型展示管理', () => {
     ];
     callSpy.mockImplementation(async (method: string) =>
       method === 'engine.settingsCatalog'
-        ? { opencode: { models: rows, defaultEfforts: ['low'], visibility: { rows } } }
+        ? {
+            opencode: {
+              // 选择面形状（value/label）与管理面（visibility.rows）不同源，不能复用同一数组。
+              models: rows.map((r) => ({ value: r.slug, label: r.label, efforts: r.efforts })),
+              defaultEfforts: ['low'],
+              visibility: { rows },
+            },
+          }
         : {},
     );
     useRemoteStore.setState({ settings: baseSettings({ opencodeHiddenModels: [] }) });
@@ -386,7 +403,7 @@ describe('SettingsPage 模型展示管理', () => {
     useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp'], ompHiddenModels: [] }) });
     callSpy.mockImplementation(async (method: string) => {
       if (method === 'engine.settingsCatalog') {
-        return { omp: { models: OC_ROWS, defaultEfforts: ['low', 'high'], visibility: { rows: OC_ROWS } } };
+        return { omp: { models: OC_MODELS, defaultEfforts: ['low', 'high'], visibility: { rows: OC_ROWS } } };
       }
       return {};
     });
@@ -396,5 +413,106 @@ describe('SettingsPage 模型展示管理', () => {
     const rowY = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model Y'));
     await click(rowY);
     expect(updateSettings).toHaveBeenLastCalledWith({ ompHiddenModelsDelta: { add: ['prov/y'] } });
+  });
+
+  // ── omp-rpc（「Oh My Pi RPC」）—— 与 omp **同二进制同目录**，但黑名单是**另一栏**：
+  //    计数/写入/提示/乐观投影四处都必须落到 `ompRpc*`，任一处串到 `omp*` 就是跨引擎
+  //    静默耦合（用户在 A 栏隐藏却动了 B 栏）。以下用例把四个出口分别钉住，并留一条
+  //    「两栏互不影响」的交叉锚点。
+
+  /** omp-rpc 目录段（管理面 `visibility.rows` 未过滤黑名单）。 */
+  const ompRpcCatalog = (): void => {
+    callSpy.mockImplementation(async (method: string) =>
+      method === 'engine.settingsCatalog'
+        ? { 'omp-rpc': { models: OC_MODELS, defaultEfforts: ['low', 'high'], visibility: { rows: OC_ROWS } } }
+        : {},
+    );
+  };
+
+  it('★ omp-rpc 引擎分类下出现入口行且计数取 ompRpcHiddenModels（不是 omp 那份）', async () => {
+    // 两份名单刻意不同：omp 空、omp-rpc 隐藏 1 个。读错名单会显示 2 / 2。
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['omp-rpc'], ompHiddenModels: [], ompRpcHiddenModels: ['prov/x'] }),
+    });
+    ompRpcCatalog();
+    await openEngines();
+    expect(host.textContent).toContain('管理展示的模型');
+    expect(host.textContent).toContain('显示 1 / 2');
+  });
+
+  it('★ omp-rpc 点一行发出 ompRpcHiddenModelsDelta 增量（绝不夹带 omp 键）', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['omp-rpc'], ompHiddenModels: [], ompRpcHiddenModels: ['prov/x'] }),
+    });
+    ompRpcCatalog();
+    await openEngines();
+    await openSheet();
+    const rowY = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model Y'));
+    await click(rowY);
+    expect(updateSettings).toHaveBeenLastCalledWith({ ompRpcHiddenModelsDelta: { add: ['prov/y'] } });
+    const last = updateSettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(last.ompHiddenModelsDelta, '不得串到 omp 那一栏').toBeUndefined();
+  });
+
+  it('★ omp-rpc 本地乐观投影：命令键不落进 settings，且与服务端 mergeHiddenModelsDelta 同口径', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['omp-rpc'], ompHiddenModels: [], ompRpcHiddenModels: ['prov/x'] }),
+    });
+    ompRpcCatalog();
+    await openEngines();
+    await openSheet();
+    const rowY = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model Y'));
+    await click(rowY);
+    const local = useRemoteStore.getState().settings as unknown as Record<string, unknown>;
+    // 口径必须与主进程同一把尺（不是本机另算一套）。
+    expect(local.ompRpcHiddenModels).toEqual(mergeHiddenModelsDelta(['prov/x'], { add: ['prov/y'] }));
+    expect(local.ompRpcHiddenModels).toEqual(['prov/x', 'prov/y']);
+    // 命令字段是**写形态**，绝不能挂进本地设置快照。
+    expect('ompRpcHiddenModelsDelta' in local).toBe(false);
+    expect('ompHiddenModelsDelta' in local).toBe(false);
+  });
+
+  it('★ omp-rpc 抽屉 hint 用 ompRpcHideHint（不是 omp 版）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: [] }) });
+    ompRpcCatalog();
+    await openEngines();
+    await openSheet();
+    const body = sheet()?.textContent ?? '';
+    expect(body).toContain(mobileZh.ompRpcHideHint);
+    expect(body, '不得回落到 omp 的说明').not.toContain(mobileZh.ompHideHint);
+  });
+
+  it('★ omp-rpc 桌面推送 settings.updated → 行态实时翻转（无需重挂载）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: [] }) });
+    ompRpcCatalog();
+    await openEngines();
+    await openSheet();
+    const before = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model X'));
+    expect(before?.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      useRemoteStore.getState().handleEvent(
+        'settings.updated',
+        baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: ['prov/x'] }),
+      );
+    });
+    await flush();
+    const after = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model X'));
+    expect(after?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('★ 交叉：omp-rpc 栏的隐藏不影响 omp 页计数（两栏互不套用）', async () => {
+    // omp-rpc 栏隐藏了 prov/x；切到 omp 页时应仍显示 2 / 2（omp 自己那栏是空的）。
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['omp'], ompHiddenModels: [], ompRpcHiddenModels: ['prov/x'] }),
+    });
+    callSpy.mockImplementation(async (method: string) =>
+      method === 'engine.settingsCatalog'
+        ? { omp: { models: OC_MODELS, defaultEfforts: ['low', 'high'], visibility: { rows: OC_ROWS } } }
+        : {},
+    );
+    await openEngines();
+    expect(host.textContent).toContain('管理展示的模型');
+    expect(host.textContent).toContain('显示 2 / 2');
   });
 });

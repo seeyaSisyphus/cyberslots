@@ -72,6 +72,10 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   claude: false,
   opencode: true,
   omp: false,
+  // omp-rpc **无 plan 模式**（PLAN_MODE_SUPPORT=false），但它有专属的 todo 轴事件
+  //（`plan.update`，按 native 表态，见 `@shared/engineCapabilities` 的 planStream 面）
+  // —— 普通回复不该被提升成计划卡，故与 omp 同值 false。
+  'omp-rpc': false,
   codex: false,
   // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
   antigravity: true,

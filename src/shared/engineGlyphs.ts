@@ -23,6 +23,9 @@ export const ENGINE_GLYPH_PATHS = {
   // omp 品牌标识：π/TT 字形（oh-my-pi favicon mark，64×64 等比缩至 24×24）。
   // 不随 currentColor，走粉→紫品牌对角渐变（与 omp.sh 视觉 identity 一致）。
   omp: 'M5.25 6h13.5v3H15v12h-3V9h-2.25v8.25h-3V9h-1.5z',
+  // omp-rpc（「Oh My Pi RPC」）：与旧 omp **同一品牌二进制**（不同协议壳），
+  // 用户裁决复用 omp 字形 —— 两者靠展示名区分，不造第二个 mark。
+  'omp-rpc': 'M5.25 6h13.5v3H15v12h-3V9h-2.25v8.25h-3V9h-1.5z',
   // claude 品牌标识：Anthropic 旭日放射星形（simple-icons: claude 完整路径）。
   // 不跟 currentColor，而是用品牌珊瑚橙 var(--claude-brand)（浅/深色各一档，
   // 见 index.css）— 与官方 mark 一致且两种主题下均有足够对比。

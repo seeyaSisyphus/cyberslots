@@ -27,7 +27,7 @@ export * from './types';
  *  等于让用户的历史在没有证据的情况下走一条新链路）。
  *
  *  两条实现路线都已在册：
- *   · **文件级**（claude / codex / omp / dsh）：有 encode + materialize，fork 时就能合成产物；
+ *   · **文件级**（claude / codex / omp / **omp-rpc** / dsh）：有 encode + materialize，fork 时就能合成产物；
  *   · **协议级**（opencode）：**只有 inject**。v2 走
  *     `POST /api/experimental/session/import`（交一份 `{info,messages}` 让服务端**建**会话，
  *     会话 id 由客户端给）；注入时机与 v1 相同 —— 适配器建好会话后灌
@@ -46,11 +46,18 @@ export * from './types';
  *   · opencode —— v2 的 `Prompt.FileAttachment`（`data` base64 + `mime` + `source`）。
  *  声明 true 的引擎在回执/分割线上报**真张数**，没能内联的那部分照实计 `imagesSkipped`。
  */
+/** omp-rpc 的 codec：**与 omp 同一实现**（同一二进制、同一会话文件格式 —— 只是
+ *  另一条协议壳），仅把身份字段改成 `'omp-rpc'`（该字段被 compatAudit / 日志当
+ *  归属名用，沿用 `'omp'` 会把 omp-rpc 的交接事件记到 omp 账上，属静默错误归属）。
+ *  浅拷贝共享全部行为，不复制实现（红线 11）。 */
+const ompRpcNativeCodec: NativeCodec = { ...ompNativeCodec, engine: 'omp-rpc' };
+
 const REGISTRY: Partial<Record<EngineId, NativeCodec>> = {
   claude: claudeNativeCodec,
   codex: codexNativeCodec,
   dsh: dshNativeCodec,
   omp: ompNativeCodec,
+  'omp-rpc': ompRpcNativeCodec,
   opencode: opencodeNativeCodec,
 };
 

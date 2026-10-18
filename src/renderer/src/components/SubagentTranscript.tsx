@@ -11,12 +11,13 @@
  *
  * 两种承载：
  *  - `SubagentTranscript`：卡内就地展开（限高内滚，进行中贴底跟随）；
- *  - `SubagentTranscriptModal`：⤢ 全屏只读模态（Esc / 点遮罩 / ✕ 关闭，
- *    复刻 RaceView.LaneZoom 的遮罩壳）。
+ *  - `SubagentTranscriptModal`：⤢ 全屏模态（Esc / 点遮罩 / ✕ 关闭，复刻 RaceView.LaneZoom
+ *    的遮罩壳）。**内容只读**；后台子代理运行中时 header 提供「停止」生命周期动作
+ *    （与内容编辑无关，见契约 343 的措辞）。
  */
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 
-import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleSlash, Clock, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleSlash, Clock, Square, X } from 'lucide-react';
 
 import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState } from '@shared/types';
 import {
@@ -616,7 +617,8 @@ function AgentStateBadge({ state }: { state: WorkflowAgentState }): JSX.Element 
   );
 }
 
-/** ⤢ 全屏只读模态（Esc / 点遮罩 / ✕ 关闭）。 */
+/** ⤢ 全屏模态（Esc / 点遮罩 / ✕ 关闭）。**内容只读**；后台子代理运行中时
+ *  header 额外提供「停止」生命周期动作（不是内容编辑，见契约 343）。 */
 export function SubagentTranscriptModal({
   open,
   title,
@@ -629,6 +631,9 @@ export function SubagentTranscriptModal({
   receipt,
   sessionId,
   notice,
+  canCancel,
+  cancelBusy,
+  onCancel,
   onClose,
 }: {
   open: boolean;
@@ -646,6 +651,11 @@ export function SubagentTranscriptModal({
   sessionId: string;
   /** 降级/不可得说明（契约 225）：模态内如实呈现，勿被模态遮罩吞掉。 */
   notice?: string;
+  /** 单独停止（仅后台运行态）：能力由数据在场判定（卡上有引擎侧 ids），
+   *  不按引擎名硬编码；前台子代理跟回合停，不显示。 */
+  canCancel?: boolean;
+  cancelBusy?: boolean;
+  onCancel?: () => void;
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
@@ -665,6 +675,19 @@ export function SubagentTranscriptModal({
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2.5">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
+          {/* 停止（仅后台运行态）：放在状态徽标左侧、远离 ✕，防误触；内容仍只读。 */}
+          {canCancel && onCancel && (
+            <button
+              type="button"
+              onClick={onCancel}
+              disabled={cancelBusy === true}
+              aria-label={t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}
+              className="flex h-7 shrink-0 items-center gap-1 rounded-full border border-line/60 px-2.5 text-[11px] text-ink-soft transition hover:border-err/40 hover:bg-bg-hover hover:text-err disabled:opacity-60"
+            >
+              {cancelBusy === true ? <BrandSpinner size={11} /> : <Square size={11} />}
+              <span>{t(cancelBusy === true ? 'subagentCancelling' : 'subagentCancel')}</span>
+            </button>
+          )}
           {/* 状态徽标贴 ✕ 左侧：用户报障「弹窗里看不出还在跑还是已经完了」——
               原先只能靠正文有没有 `Worked for` 反推（且终态折叠后连这点线索都收进了一行）。 */}
           {status && <AgentStateBadge state={status} />}
