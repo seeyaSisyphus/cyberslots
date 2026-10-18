@@ -12,12 +12,16 @@
  *  - 流式贴底跟随 + 上划解锁 + 「回到底部」悬浮钮；
  *  - 进离场动画期间沿用最后一份角色/消息渲染，抽屉内容不闪空；
  *  - 引擎等待审批时角色会话不可从侧栏进入，抽屉内提供直通应答入口
- *    （桌面 RaceLane 同款事故兜底：曾出现选手审批卡死 25 分钟）。
+ *    （桌面 RaceLane 同款事故兜底：曾出现选手审批卡死 25 分钟）；
+ *  - 执行者/审计员运行中提供 💬 人工补充指令（含图片）：race.steer 走引擎
+ *    steer 通道即时注入当前回合，**仅引擎确认后回执成功**，不可注入如实报错
+ *    并保留草稿（不做「排队到下一条」假成功：执行/审计常常没有下一条 prompt）。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CircleAlert, X } from 'lucide-react';
+import { CircleAlert, ImagePlus, MessageCircle, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
+import { rpcErrorMessage } from '../rpc/errors';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -34,11 +38,17 @@ import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { StreamPane } from './StreamPane';
 import { SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
-import { client } from '../store/remoteStore';
+import { client, type LocalImage } from '../store/remoteStore';
+import { addImageFiles, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { copyText } from '../services/clipboard';
 
 const EMPTY_MESSAGES: RemoteMessage[] = [];
 const EMPTY_ITEMS: ReturnType<typeof buildRenderItems> = [];
+
+/** 触屏设备（粗指针）：虚拟键盘没有 Shift，若拦截 Enter 发送则换行永无入口 ——
+ *  触屏上 Enter 不拦截（浏览器原生插入换行），发送只走发送钮（同 SessionPage）。 */
+const TOUCH = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
 type LaneState = 'running' | 'finished' | 'stopped' | 'waiting';
 
@@ -129,8 +139,107 @@ export default function RaceLaneSheet({
     }
   }, [role]);
 
+  // ── 💬 人工补充指令（执行者/审计员运行中；含图片附件）─────────────────
+  // 只在**正在施工/审计**的角色泳道开放：选手规划/反驳阶段严禁人工插话（会污染
+  // 竞赛公平），执行/审计环节才是人机协同的补充通道；角色停跑即无入口。
+  const steerRole = shownRole === 'builder' || shownRole === 'auditor' ? shownRole : null;
+  const canSteer = !!role && !!sessionId && !race?.interrupted &&
+    ((steerRole === 'builder' && (race?.stage === 'building' || race?.stage === 'repairing')) ||
+      (steerRole === 'auditor' && race?.stage === 'auditing')) && state === 'running';
+  const [steerOpen, setSteerOpen] = useState(false);
+  const [steerText, setSteerText] = useState('');
+  const [steerImages, setSteerImages] = useState<LocalImage[]>([]);
+  const [steerSending, setSteerSending] = useState(false);
+  const steerFileRef = useRef<HTMLInputElement>(null);
+  // 图片额度按**本角色引擎**取单角色收图口径（omp 5 张、其余 10 张；7MiB 总量）——
+  // 不是 race.create 的扇出额度（6 张 / 5MiB，那是对多选手同时抬图的总量收口）。
+  const steerImageLimit = imageLimitForEngine(cfg?.engine);
+  /** 移除一张草稿图（撤销 blob 预览 URL；与 SessionPage / RaceFireSheet 同款）。 */
+  const removeSteerImage = (previewUrl: string): void => {
+    if (previewUrl.startsWith('blob:')) {
+      try { URL.revokeObjectURL(previewUrl); } catch { /* ignore */ }
+    }
+    setSteerImages((list) => list.filter((im) => im.previewUrl !== previewUrl));
+  };
+  /** 泳道代际：关闭/换角色即自增；在途回执的 setState 只落地到发送时的那一代
+   *  （否则换道后旧回执会把草稿/发送态写进新泳道，或谎报新泳道的发送结果）。 */
+  const steerGenRef = useRef(0);
+  useEffect(() => {
+    steerGenRef.current += 1;
+    setSteerOpen(false);
+    setSteerText('');
+    setSteerImages([]);
+    setSteerSending(false);
+  }, [raceId, role]);
+  // 角色转停（冲线/失败/等待）立即收起输入器：不给已停的泳道留可发送的假入口。
+  useEffect(() => {
+    if (!canSteer) setSteerOpen(false);
+  }, [canSteer]);
+
+  /** 发送补充指令（文本/图片至少其一）。桌面 race.steer 仅在**引擎确认注入**后
+   *  回执成功；引擎不支持/当前不可引导/角色未运行一律 4xxx 抛错 —— 失败保留
+   *  草稿与图片并如实报错，不做「排队到下一条」假成功（执行/审计常常没有下一条）。 */
+  const submitSteer = async (): Promise<void> => {
+    const text = steerText.trim();
+    const roleAtSend = steerRole;
+    if (!roleAtSend || !canSteer || steerSending) return;
+    if (!text && steerImages.length === 0) return;
+    // 图片配额判据走共享 imageDraftIssue（张数/体积/未编码完成），额度按本角色引擎 —— 超限保留草稿。
+    const issue = imageDraftIssue(steerImages, undefined, { limit: steerImageLimit, byteLimit: MOBILE_IMAGE_BASE64_MAX });
+    if (issue) {
+      showToast(
+        issue === 'processing'
+          ? t('raceFireImageProcessing')
+          : issue === 'count'
+            ? locale === 'zh'
+              ? `图片最多 ${steerImageLimit} 张`
+              : `Max ${steerImageLimit} images`
+            : locale === 'zh'
+              ? '图片总体积过大，请移除部分图片'
+              : 'Images are too large — remove some',
+      );
+      return;
+    }
+    const gen = steerGenRef.current;
+    setSteerSending(true);
+    try {
+      const ack = await client.call<{ delivery: 'steered' }>(
+        'race.steer',
+        {
+          raceId,
+          role: roleAtSend,
+          text,
+          ...(steerImages.length
+            ? { images: steerImages.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) }
+            : {}),
+        },
+        // 超时随载荷体积缩放（附件 + 文本，与发送类 RPC 同口径），基线 30s。
+        sendTimeoutMs(steerImages, 30_000, text),
+      );
+      if (ack?.delivery !== 'steered') throw new Error('race_steer_unsupported');
+      // 只通知当前仍在看的泳道；换道/离场后的迟到回执不得打断新泳道。
+      if (steerGenRef.current === gen) {
+        showToast(t('raceLaneSteerSent', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) }));
+        setSteerText('');
+        setSteerImages([]);
+        setSteerOpen(false);
+      }
+    } catch (err) {
+      if (steerGenRef.current === gen) {
+        // race.* 的状态/能力拒绝是机器码，给人类读的是「未送达，草稿保留」。
+        const reason = err instanceof Error ? err.message : '';
+        const fallback = t('raceLaneSteerFailed', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) });
+        showToast(reason === 'race_not_steerable' || reason === 'race_steer_unsupported' || reason === 'race_invalid_state'
+          ? fallback : rpcErrorMessage(err, fallback));
+      }
+    } finally {
+      if (steerGenRef.current === gen) setSteerSending(false);
+    }
+  };
+
   useBackIntercept(!!role, onClose, { modal: 'race-lane' });
   useBackIntercept(approvalOpen, () => setApprovalOpen(false), { modal: 'race-lane-approval' });
+  useBackIntercept(steerOpen, () => setSteerOpen(false), { modal: 'race-lane-steer' });
 
   const ctx: StreamRenderContext = {
     sessionEngine: cfg?.engine,
@@ -204,14 +313,29 @@ export default function RaceLaneSheet({
                 )}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-              aria-label={t('close')}
-            >
-              <X size={15} />
-            </button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {canSteer && (
+                <button
+                  type="button"
+                  onClick={() => setSteerOpen((v) => !v)}
+                  className={`flex h-7 w-7 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover ${
+                    steerOpen ? 'text-accent' : 'text-ink-faint active:text-ink'
+                  }`}
+                  aria-label={t('raceLaneSteer')}
+                  aria-expanded={steerOpen}
+                >
+                  <MessageCircle size={15} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+                aria-label={t('close')}
+              >
+                <X size={15} />
+              </button>
+            </div>
           </div>
           <div className="flex items-center gap-1.5 px-4 pb-2.5 pt-1.5 text-[10.5px]">
             {(state === 'stopped' || state === 'waiting') && <span style={mobileMemberDotStyle(state)} />}
@@ -223,6 +347,108 @@ export default function RaceLaneSheet({
             )}
           </div>
         </div>
+
+        {/* 人工补充指令输入器（执行者/审计员运行中）：钉在头部与消息流之间 ——
+            shrink-0 定高、消息流 min-h-0 flex-1 自适应收缩，不遮挡流内容。
+            与桌面 RaceLane 内嵌 steering 框同构：Enter 发送 / Shift+Enter 换行 /
+            Esc 收起；触屏不拦截 Enter（换行交给原生），发送只走发送钮。
+            图片附件沿用手机端统一选图闸口（仅图片、压缩、按本角色引擎的张数/体积上限）。 */}
+        {steerOpen && canSteer && (
+          <div className="shrink-0 px-4 pb-3 pt-0">
+            <textarea
+              value={steerText}
+              onChange={(e) => setSteerText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
+                  e.preventDefault();
+                  void submitSteer();
+                } else if (e.key === 'Escape') {
+                  setSteerOpen(false);
+                }
+              }}
+              placeholder={t('raceLaneSteerPlaceholder')}
+              rows={2}
+              autoFocus
+              enterKeyHint={TOUCH ? 'enter' : 'send'}
+              className="no-scrollbar max-h-[120px] min-h-[48px] w-full resize-none rounded-xl border border-line bg-bg-input px-3 py-2 text-[13px] leading-snug text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+            />
+            {steerImages.length > 0 && (
+              <div className="mt-1.5 flex gap-1.5 overflow-x-auto py-0.5 no-scrollbar">
+                {steerImages.map((im) => (
+                  <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
+                    <img
+                      src={im.previewUrl}
+                      alt=""
+                      className="h-12 w-12 rounded-lg object-cover"
+                      style={{ border: '1px solid var(--line)' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeSteerImage(im.previewUrl)}
+                      className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
+                      style={{ background: 'var(--err)' }}
+                      aria-label={t('raceLaneSteerRemoveImage')}
+                    >
+                      <X size={10} strokeWidth={2.5} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="mt-1.5 flex items-center gap-2">
+              <input
+                ref={steerFileRef}
+                type="file"
+                accept="image/*"
+                multiple
+                tabIndex={-1}
+                aria-hidden="true"
+                style={{
+                  position: 'fixed',
+                  top: '-9999px',
+                  left: '-9999px',
+                  opacity: 0,
+                  width: '1px',
+                  height: '1px',
+                  pointerEvents: 'none',
+                }}
+                onChange={(e) => {
+                  addImageFiles(e.target.files, steerImages, setSteerImages, showToast, {
+                    limit: steerImageLimit,
+                    byteLimit: MOBILE_IMAGE_BASE64_MAX,
+                  });
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => triggerImagePicker(steerFileRef.current)}
+                className="flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] text-ink-faint transition active:bg-bg-hover active:text-ink"
+                style={{ borderColor: 'var(--line)' }}
+              >
+                <ImagePlus size={12} /> {t('addImage')}
+              </button>
+              <div className="ml-auto flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSteerOpen(false)}
+                  className="rounded-lg px-2.5 py-1 text-[11.5px] text-ink-faint transition active:scale-95 active:bg-bg-hover active:text-ink"
+                >
+                  {t('cancel')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void submitSteer()}
+                  disabled={steerSending || (!steerText.trim() && steerImages.length === 0)}
+                  className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-[11.5px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
+                >
+                  {steerSending && <BrandSpinner size={10} color="#fff" />}
+                  {t('send')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* 泳道也渲染工具卡（StreamPane → RenderItemNode）：注入本角色会话 id 与
             **race 面的取回通道** —— 角色会话带 raceId，`session.messageBody` 的守卫会

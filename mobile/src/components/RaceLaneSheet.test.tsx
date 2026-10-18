@@ -5,7 +5,9 @@
  * 而不是把 thinking / tool_call 拍平成纯文字行。
  *  - 已结束回合：过程块折叠成 Worked for Xs，思考原文不裸露；
  *  - 进行中回合：活动窗显示 Running / Thinking / 工具行，思考可点开原文；
- *  - hideTurnStats：过滤 turn_end 统计行但保留回合折叠边界。
+ *  - hideTurnStats：过滤 turn_end 统计行但保留回合折叠边界；
+ *  - 人工补充指令（race.steer）：入口只给运行中的执行者/审计员，引擎 ACK
+ *    后才回执成功；拒绝如实报错并保留草稿（见文件尾部 describe）。
  */
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
@@ -20,7 +22,8 @@ import RaceLaneSheet from "./RaceLaneSheet";
 import { buildRenderItems } from "./StreamItems";
 import { client, useRemoteStore } from "../store/remoteStore";
 import { useI18nStore } from "../i18n";
-import type { RemoteMessage, RemoteRaceGroup } from "../rpc/protocol";
+import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from "../rpc/protocol";
+import { RpcError } from "../rpc/client";
 
 const callMock = vi.spyOn(client, "call");
 const RACE: RemoteRaceGroup = {
@@ -118,29 +121,90 @@ const RUNNING_MSGS: RemoteMessage[] = [
   },
 ];
 
-function seed(items: RemoteMessage[]): void {
+/** 执行环节：执行者会话运行中 —— 人工补充指令入口开放的基准场景。 */
+const BUILDER_RACE: RemoteRaceGroup = {
+  ...RACE,
+  stage: "building",
+  roles: { builder: { engine: "claude", modelId: "claude-sonnet-4-5" } },
+  sessions: { builder: "sess-builder" },
+  roleViews: { builder: { status: "running", finished: false, active: true, inputTokens: 800, outputTokens: 120 } },
+};
+
+/** 审计环节：审计员会话运行中。 */
+const AUDITOR_RACE: RemoteRaceGroup = {
+  ...RACE,
+  stage: "auditing",
+  roles: { auditor: { engine: "codex", modelId: "gpt-5" } },
+  sessions: { auditor: "sess-auditor" },
+  roleViews: { auditor: { status: "running", finished: false, active: true } },
+};
+
+/** 执行者已停跑（会话已关闭）：泳道「已停止」，不应再有人工插话入口。 */
+const STOPPED_BUILDER_RACE: RemoteRaceGroup = {
+  ...BUILDER_RACE,
+  roleViews: { builder: { status: "closed", finished: false, active: true } },
+};
+
+/** race.steer 实参（组件下发形状：文本与图片至少其一）。 */
+interface SteerParams {
+  raceId: string;
+  role: RemoteRaceRole;
+  text: string;
+  images?: { mime: string; dataBase64: string }[];
+}
+
+function seedLane(
+  role: RemoteRaceRole,
+  items: RemoteMessage[],
+  steer?: (params: SteerParams) => Promise<unknown>,
+): void {
   useRemoteStore.setState({
-    raceMessages: { "r1:racerB": items },
+    raceMessages: { [`r1:${role}`]: items },
     approvals: [],
+    toast: null,
   });
-  callMock.mockImplementation(async (method: string): Promise<unknown> => {
+  callMock.mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {
     if (method === "race.messages") return { total: items.length, items };
+    if (method === "race.steer") return steer ? await steer(params as SteerParams) : { delivery: "steered" };
     return {};
   });
 }
 
-async function renderSheet(items: RemoteMessage[]): Promise<{ root: Root; host: HTMLDivElement }> {
-  seed(items);
+async function renderSheet(
+  items: RemoteMessage[],
+  opts: { race?: RemoteRaceGroup; role?: RemoteRaceRole; steer?: (params: SteerParams) => Promise<unknown> } = {},
+): Promise<{ root: Root; host: HTMLDivElement }> {
+  const race = opts.race ?? RACE;
+  const role = opts.role ?? "racerB";
+  seedLane(role, items, opts.steer);
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
   await act(async () => {
-    root.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+    root.render(<RaceLaneSheet raceId="r1" race={race} role={role} onClose={() => undefined} />);
   });
   await act(async () => {
     await new Promise((r) => setTimeout(r, 30));
   });
   return { root, host };
+}
+
+async function clickEl(el: Element | null | undefined): Promise<void> {
+  await act(async () => {
+    el?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  });
+}
+
+async function typeInto(el: HTMLTextAreaElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+  await act(async () => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function findSendButton(host: HTMLElement): HTMLButtonElement | undefined {
+  return Array.from(host.querySelectorAll("button")).find((b) => (b.textContent ?? "").includes("发送"));
 }
 
 describe("RaceLaneSheet 执行过程渲染", () => {
@@ -218,7 +282,7 @@ describe("RaceLaneSheet 执行过程渲染", () => {
         racerB: { status: "idle", finished: true, active: false, inputTokens: 1234, outputTokens: 567 },
       },
     };
-    seed(CLOSED_MSGS);
+    seedLane("racerB", CLOSED_MSGS);
     const host = document.createElement("div");
     document.body.appendChild(host);
     const r = createRoot(host);
@@ -237,5 +301,218 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     const headerStatusRow = host.querySelector(".text-\\[10\\.5px\\]");
     const dots = headerStatusRow?.querySelectorAll("span[style*='border-radius: 99']");
     expect(dots?.length ?? 0).toBe(0);
+  });
+});
+
+/**
+ * 💬 人工补充指令（race.steer）回归：入口只属于**运行中的执行者/审计员**，
+ * 且只在**引擎确认注入**后才回执成功 —— 不可注入必须如实报错并原样保留草稿，
+ * 严禁「排队到下一条」假成功（执行/审计常常没有下一条 prompt）。
+ */
+describe("RaceLaneSheet 人工补充指令（执行者/审计员运行中）", () => {
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: "zh" });
+    callMock.mockClear();
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    root = null;
+    document.body.innerHTML = "";
+    useRemoteStore.setState({ toast: null });
+  });
+
+  it("运行中执行者：打开 → 发送 race.steer → 引擎 ACK 后才回执成功并收起输入器", async () => {
+    const { promise: steerAck, resolve: resolveSteer } = Promise.withResolvers<unknown>();
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder", steer: () => steerAck });
+    root = r.root;
+
+    const toggle = r.host.querySelector('button[aria-label="补充指令"]');
+    expect(toggle).not.toBeNull();
+    await clickEl(toggle);
+
+    const textarea = r.host.querySelector("textarea");
+    expect(textarea).not.toBeNull();
+    expect(textarea!.getAttribute("placeholder") ?? "").toContain("引擎受理");
+    // 空草稿（无文本无图片）不可发送
+    expect(findSendButton(r.host)?.disabled).toBe(true);
+
+    const draft = "补充：先跑全量回归测试";
+    await typeInto(textarea!, draft);
+    const sendBtn = findSendButton(r.host);
+    expect(sendBtn?.disabled).toBe(false);
+
+    await clickEl(sendBtn);
+    // 引擎尚未确认：不乐观假成功 —— 输入器保持打开、草稿原样、发送态复位前禁点
+    expect(useRemoteStore.getState().toast).toBeNull();
+    expect(r.host.querySelector("textarea")?.value).toBe(draft);
+    expect(findSendButton(r.host)?.disabled).toBe(true);
+
+    await act(async () => {
+      resolveSteer({ delivery: "steered" });
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    // 引擎确认后才如实回执，并收起输入器、清空草稿
+    expect(useRemoteStore.getState().toast?.message).toContain("引擎已受理");
+    expect(r.host.querySelector("textarea")).toBeNull();
+
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    expect(r.host.querySelector("textarea")?.value).toBe("");
+
+    const steerArgs = callMock.mock.calls.find(([method]) => method === "race.steer")?.[1] as SteerParams;
+    expect(steerArgs).toMatchObject({ raceId: "r1", role: "builder", text: draft });
+    expect(steerArgs?.images).toBeUndefined();
+  });
+
+  it("引擎拒绝注入：如实报错不假成功，草稿保留且可重试", async () => {
+    let failing = true;
+    const r = await renderSheet(RUNNING_MSGS, {
+      race: BUILDER_RACE,
+      role: "builder",
+      steer: () =>
+        failing
+          ? Promise.reject(new RpcError(4009, "race_steer_unsupported"))
+          : Promise.resolve({ delivery: "steered" }),
+    });
+    root = r.root;
+
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    const draft = "补充：这次一定要带上审计证据";
+    await typeInto(r.host.querySelector("textarea")!, draft);
+    await clickEl(findSendButton(r.host));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+
+    // 拒绝必须明确未送达，不暴露机器原因码或误报成功。
+    const failedToast = useRemoteStore.getState().toast?.message ?? "";
+    expect(failedToast).toContain("未收到指令");
+    expect(failedToast).not.toContain("已向");
+    // 草稿原样保留、输入器未收起、发送钮恢复可重试
+    expect(r.host.querySelector("textarea")?.value).toBe(draft);
+    expect(findSendButton(r.host)?.disabled).toBe(false);
+
+    // 重试成功后才回执并收起
+    failing = false;
+    await clickEl(findSendButton(r.host));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(r.host.querySelector("textarea")).toBeNull();
+    expect(useRemoteStore.getState().toast?.message).toContain("引擎已受理");
+    expect(callMock.mock.calls.filter(([method]) => method === "race.steer")).toHaveLength(2);
+  });
+
+  it("换泳道后迟到的旧 ACK 不覆盖新泳道草稿或成功提示", async () => {
+    const { promise: oldAck, resolve: resolveOld } = Promise.withResolvers<unknown>();
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder", steer: () => oldAck });
+    root = r.root;
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    await typeInto(r.host.querySelector("textarea")!, "旧泳道补充");
+    await clickEl(findSendButton(r.host));
+
+    await act(async () => {
+      seedLane("auditor", RUNNING_MSGS);
+      r.root.render(<RaceLaneSheet raceId="r1" race={AUDITOR_RACE} role="auditor" onClose={() => undefined} />);
+    });
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    await typeInto(r.host.querySelector("textarea")!, "新泳道草稿");
+    await act(async () => {
+      resolveOld({ delivery: "steered" });
+      await Promise.resolve();
+    });
+    expect(r.host.querySelector("textarea")?.value).toBe("新泳道草稿");
+    expect(useRemoteStore.getState().toast).toBeNull();
+  });
+
+  it("规划阶段运行中的选手没有人工插话入口（严禁污染竞赛公平）", async () => {
+    const r = await renderSheet(RUNNING_MSGS); // RACE：planning + racerB 运行中
+    root = r.root;
+    // 泳道确实是「运行中」而非没渲染出来 —— 缺席不能是渲染失败造成的假阴性
+    expect(r.host.textContent ?? "").toContain("进行中");
+    expect(r.host.querySelector('button[aria-label="补充指令"]')).toBeNull();
+    expect(r.host.querySelector("textarea")).toBeNull();
+  });
+
+  it("已停止的执行者没有人工插话入口", async () => {
+    const r = await renderSheet(RUNNING_MSGS, { race: STOPPED_BUILDER_RACE, role: "builder" });
+    root = r.root;
+    expect(r.host.textContent ?? "").toContain("已停止");
+    expect(r.host.querySelector('button[aria-label="补充指令"]')).toBeNull();
+    expect(r.host.querySelector("textarea")).toBeNull();
+  });
+
+  it("执行者运行中转停：输入器立即收起、入口同步消失", async () => {
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder" });
+    root = r.root;
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    expect(r.host.querySelector("textarea")).not.toBeNull();
+
+    await act(async () => {
+      r.root.render(<RaceLaneSheet raceId="r1" race={STOPPED_BUILDER_RACE} role="builder" onClose={() => undefined} />);
+    });
+
+    expect(r.host.textContent ?? "").toContain("已停止");
+    expect(r.host.querySelector('button[aria-label="补充指令"]')).toBeNull();
+    expect(r.host.querySelector("textarea")).toBeNull();
+  });
+
+  it("审计员运行中同样开放入口", async () => {
+    const r = await renderSheet(RUNNING_MSGS, { race: AUDITOR_RACE, role: "auditor" });
+    root = r.root;
+    expect(r.host.textContent ?? "").toContain("进行中");
+    const toggle = r.host.querySelector('button[aria-label="补充指令"]');
+    expect(toggle).not.toBeNull();
+    await clickEl(toggle);
+    const textarea = r.host.querySelector("textarea");
+    expect(textarea).not.toBeNull();
+    expect(textarea!.getAttribute("placeholder") ?? "").toContain("引擎受理");
+  });
+
+  it("仅图片草稿：编码完成后即可发送，图片随 race.steer 载荷下发，ACK 后草稿清空", async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((_blob: Blob) => "blob:mock-steer-preview");
+    URL.revokeObjectURL = vi.fn();
+    try {
+      const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder" });
+      root = r.root;
+      await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+
+      const fileInput = r.host.querySelector('input[type="file"]');
+      expect(fileInput).not.toBeNull();
+      // gif 走原样透传编码（jsdom 无 canvas，PNG 解码链不可用），FileReader 真读字节
+      const gif = new File(["fake-gif-content"], "steer.gif", { type: "image/gif" });
+      await act(async () => {
+        Object.defineProperty(fileInput, "files", { value: [gif], configurable: true });
+        fileInput!.dispatchEvent(new Event("change", { bubbles: true }));
+        await new Promise((res) => setTimeout(res, 20));
+      });
+
+      // 编码完成：占位 blob 已换成自包含 data URL 缩略图
+      expect(r.host.querySelector('img[src^="data:image/gif;base64,"]')).not.toBeNull();
+      // 仅图片、无文本也可发送
+      expect(findSendButton(r.host)?.disabled).toBe(false);
+
+      await clickEl(findSendButton(r.host));
+      await act(async () => {
+        await new Promise((res) => setTimeout(res, 0));
+      });
+
+      const steerArgs = callMock.mock.calls.find(([method]) => method === "race.steer")?.[1] as SteerParams;
+      expect(steerArgs).toMatchObject({ raceId: "r1", role: "builder", text: "" });
+      expect(steerArgs?.images?.[0]?.mime).toBe("image/gif");
+      expect((steerArgs?.images?.[0]?.dataBase64 ?? "").length).toBeGreaterThan(0);
+
+      // ACK 后输入器收起、图片草稿清空
+      expect(useRemoteStore.getState().toast?.message).toContain("引擎已受理");
+      expect(r.host.querySelector("textarea")).toBeNull();
+      expect(r.host.querySelector('img[src^="data:image/gif;base64,"]')).toBeNull();
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
   });
 });

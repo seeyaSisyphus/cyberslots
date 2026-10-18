@@ -1,0 +1,303 @@
+/**
+ * 赛马「人工补充指令」（sendSteering）回归测试 —— 2026-10-16。
+ *
+ * 契约：只有**当前在飞**的 builder（building/repairing）或 auditor（auditing）
+ * 回合能收到 steer；引擎明确受理才算送达。其余一律**显式报错**：
+ *   - race_not_found：赛马不存在；
+ *   - race_not_steerable：阶段不产出可引导角色 / 会话 id 不是该角色当前会话 /
+ *     回合不在飞（如重启后未恢复）/ 已打断；
+ *   - race_empty_steering：文本与附件皆空；
+ *   - race_steer_unsupported：适配器无 steer 能力或受理返回 false。
+ *
+ * 拒绝 = 错误而不是「排队到下一条 prompt」的承诺（执行/审计常常没有下一条）。
+ * 本文件锁住：拒绝的文本不会在任何后续 prompt 里复活；受理 = 不中断、不重发、
+ * 不由编排器发假回显事件（回显归 SessionManager 在引擎受理后补）。
+ *
+ * 切面：构造持久化 RaceGroup + `new RaceOrchestrator(host, [g])`，用 resume()
+ * 驱动真实阶段链到「回合在飞」（fake host 把指定会话的回合挂住不交卷），
+ * 再调 sendSteering —— 断言到引擎侧实参，不碰来源文本。
+ */
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import type { RaceEvent, RaceGroup, RaceRoleConfigs } from '@shared/race';
+import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
+
+const dirs: string[] = [];
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'race-steer-'));
+  dirs.push(state.dir);
+});
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const RACE_ID = 'race-steer';
+const BUILDER_SID = 'role-builder-1';
+const AUDITOR_SID = 'role-auditor-1';
+
+const ROLES: RaceRoleConfigs = {
+  racerA: { engine: 'codex', modelId: 'm' },
+  racerB: { engine: 'codex', modelId: 'm' },
+  judge: { engine: 'codex', modelId: 'm' },
+  builder: { engine: 'codex', modelId: 'm' },
+  auditor: { engine: 'codex', modelId: 'm' },
+};
+
+const FINAL_PLAN = '## 目标\n把 X 改成 Y。\n## 实施步骤\n1. 改 a.ts；\n2. 改 b.ts。\n## 验收标准\n单测全绿。';
+const PASS_AUDIT = '## 审计结论\n实现与方案一致。\nVERDICT: PASS';
+
+type TurnEnded = Parameters<RaceSessionHost['onTurnEnded']>[1];
+
+interface Harness {
+  host: RaceSessionHost;
+  prompts: Array<{ sessionId: string; text: string; attachments?: string[] }>;
+  spawns: RaceSpawnSpec[];
+  cancels: string[];
+  steers: Array<{ sessionId: string; text: string; attachments?: string[] }>;
+  emits: Array<{ raceId: string; event: RaceEvent }>;
+  /** 让挂住的回合交卷（stopReason 缺省 end_turn），阶段链随之继续。 */
+  endTurn(sessionId: string, stopReason?: string): void;
+}
+
+/**
+ * 回合驱动器：`hold` 里的会话 prompt 后**不**自动交卷（复现「角色回合正在跑」
+ * 的可引导窗口），其余会话 prompt 时同步弹出罐装交卷。
+ * `steer: 'absent'` 模拟引擎适配器根本没有 steer 能力；`false` 模拟明确不受理。
+ */
+function makeHarness(opts: {
+  hold?: string[];
+  steer?: boolean | 'absent';
+  canned?: Record<string, string>;
+} = {}): Harness {
+  const listeners = new Map<string, TurnEnded>();
+  const held = new Set(opts.hold ?? []);
+  const lastTranscript = new Map<string, string>();
+  const prompts: Harness['prompts'] = [];
+  const spawns: RaceSpawnSpec[] = [];
+  const cancels: string[] = [];
+  const steers: Harness['steers'] = [];
+  const emits: Harness['emits'] = [];
+  let seq = 0;
+  const host: RaceSessionHost = {
+    spawn: async (spec) => {
+      spawns.push(spec);
+      seq += 1;
+      return `role-spawned-${seq}`;
+    },
+    prompt: async (sessionId, text, _effort, attachments) => {
+      prompts.push({ sessionId, text, attachments });
+      lastTranscript.set(sessionId, opts.canned?.[sessionId] ?? '已按方案实施完毕。');
+      if (!held.has(sessionId)) listeners.get(sessionId)?.('end_turn', undefined, false, undefined);
+    },
+    cancelTurn: (sessionId) => {
+      cancels.push(sessionId);
+    },
+    transcript: (sessionId) => lastTranscript.get(sessionId) ?? '',
+    changesDigest: async () => 'M a.ts (+1/-1)',
+    onTurnEnded: (sessionId, cb) => {
+      listeners.set(sessionId, cb);
+      return () => listeners.delete(sessionId);
+    },
+    emit: (raceId, event) => {
+      emits.push({ raceId, event });
+    },
+    persist: () => undefined,
+  };
+  const mode = opts.steer ?? true;
+  if (mode !== 'absent') {
+    host.steer = async (sessionId, text, attachments) => {
+      steers.push({ sessionId, text, attachments });
+      return mode;
+    };
+  }
+  return {
+    host,
+    prompts,
+    spawns,
+    cancels,
+    steers,
+    emits,
+    endTurn: (sessionId, stopReason = 'end_turn') => {
+      listeners.get(sessionId)?.(stopReason, undefined, false, undefined);
+    },
+  };
+}
+
+async function flush(times = 120): Promise<void> {
+  for (let i = 0; i < times; i++) await Promise.resolve();
+}
+
+function makeGroup(over: Partial<RaceGroup> = {}): RaceGroup {
+  return {
+    id: RACE_ID,
+    prompt: '把 X 改成 Y',
+    cwd: 'D:/repo',
+    roles: ROLES,
+    stage: 'building',
+    sessions: { builder: BUILDER_SID, auditor: AUDITOR_SID, racerA: 'role-racer-a' },
+    finalPlan: FINAL_PLAN,
+    finalPlanVersion: 1,
+    annotations: [],
+    repairRound: 0,
+    maxRepairRounds: 3,
+    createdAt: 1,
+    updatedAt: 1,
+    ...over,
+  };
+}
+
+/** 构造持久化场次 + 用 resume() 把当前阶段链推到「角色回合在飞」。 */
+async function startLive(
+  opts: Parameters<typeof makeHarness>[0],
+  groupOver: Partial<RaceGroup> = {},
+): Promise<{ h: Harness; g: RaceGroup; orch: RaceOrchestrator }> {
+  const h = makeHarness(opts);
+  const g = makeGroup(groupOver);
+  const orch = new RaceOrchestrator(h.host, [g]);
+  orch.resume(g.id);
+  await flush();
+  return { h, g, orch };
+}
+
+describe('赛马 sendSteering · 受理路径', () => {
+  it('T1 在飞 builder：文本 + 图片附件 → steered；送达引擎的是 trim 后正文与原附件路径（无中断/无重发/无假回显）', async () => {
+    const { h, g, orch } = await startLive({ hold: [BUILDER_SID] });
+    // 前置：builder 回合确实在飞（不是空转的持久化态）。
+    expect(h.prompts.map((p) => p.sessionId)).toContain(BUILDER_SID);
+    const promptsBefore = h.prompts.length;
+    const emitsBefore = h.emits.length;
+
+    await expect(
+      orch.sendSteering(g.id, BUILDER_SID, '  先把空态补上  ', ['/tmp/shot-a.png']),
+    ).resolves.toEqual({ delivery: 'steered' });
+
+    expect(h.steers).toEqual([
+      { sessionId: BUILDER_SID, text: '先把空态补上', attachments: ['/tmp/shot-a.png'] },
+    ]);
+    // 不打断（无 cancelTurn）、不重发（无第二个 prompt）、不发任何 race 事件
+    // —— 回显由 SessionManager 在引擎受理后补，编排器不许抢跑。
+    expect(h.cancels).toEqual([]);
+    expect(h.prompts).toHaveLength(promptsBefore);
+    expect(h.emits).toHaveLength(emitsBefore);
+  });
+
+  it('T2 仅图片（空白文本）放行；文本与图片皆空 → race_empty_steering 且引擎不被触碰', async () => {
+    const { h, g, orch } = await startLive({ hold: [BUILDER_SID] });
+
+    await expect(orch.sendSteering(g.id, BUILDER_SID, '   ', ['/tmp/shot-b.png'])).resolves.toEqual({
+      delivery: 'steered',
+    });
+    expect(h.steers[0]).toEqual({ sessionId: BUILDER_SID, text: '', attachments: ['/tmp/shot-b.png'] });
+
+    await expect(orch.sendSteering(g.id, BUILDER_SID, '   ')).rejects.toThrow('race_empty_steering');
+    expect(h.steers).toHaveLength(1);
+  });
+
+  it('T3 在飞 auditor：审计阶段可引导', async () => {
+    const { h, g, orch } = await startLive({ hold: [AUDITOR_SID] }, { stage: 'auditing' });
+    expect(h.prompts.map((p) => p.sessionId)).toContain(AUDITOR_SID);
+
+    await expect(orch.sendSteering(g.id, AUDITOR_SID, '这条改动还需覆盖 B 路径')).resolves.toEqual({
+      delivery: 'steered',
+    });
+    expect(h.steers).toEqual([
+      { sessionId: AUDITOR_SID, text: '这条改动还需覆盖 B 路径', attachments: [] },
+    ]);
+  });
+
+  it('T4 repairing 阶段同样映射到 builder（修复回环中可引导）', async () => {
+    const { h, g, orch } = await startLive(
+      { hold: [BUILDER_SID] },
+      { stage: 'repairing', audit: { passed: false, issues: ['A 未覆盖空态'], body: '审计正文' } },
+    );
+    expect(g.stage).toBe('repairing');
+    expect(h.prompts.map((p) => p.sessionId)).toContain(BUILDER_SID);
+
+    await expect(orch.sendSteering(g.id, BUILDER_SID, 'B 路径也要修')).resolves.toEqual({
+      delivery: 'steered',
+    });
+    expect(h.steers).toHaveLength(1);
+  });
+});
+
+describe('赛马 sendSteering · 拒绝路径（不假成功、不排队）', () => {
+  it('R1 未知赛马 → race_not_found', async () => {
+    const h = makeHarness();
+    const orch = new RaceOrchestrator(h.host, [makeGroup()]);
+    await expect(orch.sendSteering('race-missing', BUILDER_SID, 'x')).rejects.toThrow('race_not_found');
+    expect(h.steers).toEqual([]);
+  });
+
+  it('R2 阶段不产出可引导角色（planning/judging/done）→ race_not_steerable', async () => {
+    for (const stage of ['planning', 'judging', 'done'] as const) {
+      const h = makeHarness();
+      const g = makeGroup({ stage });
+      const orch = new RaceOrchestrator(h.host, [g]);
+      await expect(orch.sendSteering(g.id, BUILDER_SID, 'x')).rejects.toThrow('race_not_steerable');
+      await expect(orch.sendSteering(g.id, AUDITOR_SID, 'x')).rejects.toThrow('race_not_steerable');
+      expect(h.steers).toEqual([]);
+    }
+  });
+
+  it('R3 陌生会话 id（不是该角色当前会话）→ race_not_steerable，不回落到「任意会话」', async () => {
+    const { h, g, orch } = await startLive({ hold: [BUILDER_SID] });
+    await expect(orch.sendSteering(g.id, 'role-other', 'x')).rejects.toThrow('race_not_steerable');
+    expect(h.steers).toEqual([]);
+  });
+
+  it('R4 选手/裁判会话一律不可引导（选手 id 即使在场也被拒）→ race_not_steerable', async () => {
+    const { h, g, orch } = await startLive({ hold: [BUILDER_SID] });
+    await expect(orch.sendSteering(g.id, 'role-racer-a', 'x')).rejects.toThrow('race_not_steerable');
+    expect(h.steers).toEqual([]);
+  });
+
+  it('R5 阶段与角色错配（auditing 阶段引导 builder 会话）→ race_not_steerable', async () => {
+    const { h, g, orch } = await startLive({ hold: [AUDITOR_SID] }, { stage: 'auditing' });
+    await expect(orch.sendSteering(g.id, BUILDER_SID, 'x')).rejects.toThrow('race_not_steerable');
+    expect(h.steers).toEqual([]);
+  });
+
+  it('R6 已打断（interrupted）→ race_not_steerable，即使回合等待还没收束', async () => {
+    const { h, g, orch } = await startLive({ hold: [BUILDER_SID] });
+    // 持久化现场的最坏组合：打断标记已落（g.interrupted），但挂着的回合等待尚未被唤醒收束。
+    g.interrupted = true;
+    await expect(orch.sendSteering(g.id, BUILDER_SID, 'x')).rejects.toThrow('race_not_steerable');
+    expect(h.steers).toEqual([]);
+  });
+
+  it('R7 回合不在飞（重启后的持久化 building 态）→ race_not_steerable，且不开任何「稍后补发」回合', async () => {
+    const h = makeHarness();
+    const g = makeGroup(); // stage=building + sessions.builder 已绑定，但本进程未跑任何回合
+    const orch = new RaceOrchestrator(h.host, [g]);
+    await expect(orch.sendSteering(g.id, BUILDER_SID, 'MARKER-未在飞')).rejects.toThrow('race_not_steerable');
+    expect(h.steers).toEqual([]);
+    expect(h.prompts).toEqual([]);
+  });
+
+  it('R8 引擎不受理（无 steer 能力 / 受理返回 false）→ race_steer_unsupported；被拒文本不随下一条 prompt 复活', async () => {
+    for (const steer of ['absent', false] as const) {
+      const { h, g, orch } = await startLive({ hold: [BUILDER_SID], steer, canned: { [AUDITOR_SID]: PASS_AUDIT } });
+
+      await expect(orch.sendSteering(g.id, BUILDER_SID, 'MARKER-未受理')).rejects.toThrow('race_steer_unsupported');
+      // absent：引擎侧根本没被问；false：问了但明确拒收 —— 两种都不许当成功。
+      expect(h.steers).toHaveLength(steer === 'absent' ? 0 : 1);
+
+      // 回合照常收尾继续跑，被拒文本不会在下游任何 prompt（含审计）里复活。
+      h.endTurn(BUILDER_SID);
+      await flush();
+      expect(g.stage).toBe('done');
+      expect(h.prompts.every((p) => !p.text.includes('MARKER-未受理'))).toBe(true);
+      expect(h.steers).toHaveLength(steer === 'absent' ? 0 : 1); // 拒绝后无自动重试
+    }
+  });
+});

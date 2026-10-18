@@ -7,10 +7,13 @@ import { X } from 'lucide-react';
 
 import type { PastedImage } from '../hooks/usePasteImages';
 
-export function PastedImageTray({ images, onRemove, className = '' }: {
+export function PastedImageTray({ images, onRemove, className = '', removeLabel }: {
   images: PastedImage[];
   onRemove: (id: string) => void;
   className?: string;
+  /** ✕ 按钮的无障碍名称（键盘/读屏用）。opacity 方案让按钮可被 Tab 聚焦并显形 ——
+   *  旧的 `hidden` 方案下按钮不可聚焦，纯粹只能鼠标悬停发现。 */
+  removeLabel?: string;
 }): JSX.Element | null {
   if (!images.length) return null;
   return (
@@ -24,7 +27,8 @@ export function PastedImageTray({ images, onRemove, className = '' }: {
           )}
           <button
             type="button"
-            className="absolute -right-1 -top-1 hidden rounded-full bg-err p-0.5 text-white group-hover/paste:block"
+            aria-label={removeLabel}
+            className="absolute -right-1 -top-1 rounded-full bg-err p-0.5 text-white opacity-0 transition group-hover/paste:opacity-100 focus-visible:opacity-100"
             onClick={() => onRemove(img.id)}
           >
             <X size={10} />

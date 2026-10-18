@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, CircleAlert, ListChecks, Maximize2, OctagonX, RotateCcw, Square, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, Square, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -735,9 +735,18 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   // 现场实时泳道的放大弹层（LaneZoom 直播/轨迹双页签）。与报告 ArtifactZoom 分开
   // 两份状态：两者渲染分支互斥（现场泳道 vs 已出报告），但同一卡片内并存。
   const [zoomedLane, setZoomedLane] = useState(false);
+  // 审计卡头 💬 追加指令按钮的展开态（泳道 hideHeader，按钮挂卡头；输入框仍在泳道内嵌）。
+  const [auditorSteeringOpen, setAuditorSteeringOpen] = useState(false);
   const audit = race.audit;
 
   const auditorSessionId = race.sessions.auditor;
+  // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（钩子/记忆化
+  // 依赖它的实现会跟着每拍失效）。依赖只取原子量，身份跨流式更新不变。
+  const sendAuditorSteering = useCallback(
+    (text: string, attachments?: string[]) =>
+      window.cyberslots.raceSendSteering(race.id, auditorSessionId!, text, attachments),
+    [race.id, auditorSessionId],
+  );
   const auditorCancelling = useChatStore((s) => (auditorSessionId ? !!s.cancelling[auditorSessionId] : false));
   const auditorStatus = useChatStore((s) => (auditorSessionId ? s.sessions.find((m) => m.id === auditorSessionId)?.status : undefined));
   // 最近一次收笔原因（选择器只返回字符串：流式期间每拍同值，不触发重渲染）。
@@ -780,6 +789,14 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
     return () => window.clearTimeout(timer);
   }, [auditorSettling]);
   const auditorBusy = auditorRunning || auditorGraceBusy;
+  // 停摆/收笔即收起追加指令输入框：渲染期同步本地展开态（不放进 effect —— 反向调
+  // 子层/父层回调都不合适，且 RaceLane 侧已按其自身 busy 收口）。不重置的话，卡头
+  // 💬 在停摆前开到一半的输入框会在下次运行（如重试当前阶段）自动弹开。
+  const [prevAuditorBusy, setPrevAuditorBusy] = useState(auditorBusy);
+  if (prevAuditorBusy !== auditorBusy) {
+    setPrevAuditorBusy(auditorBusy);
+    if (!auditorBusy) setAuditorSteeringOpen(false);
+  }
   // 非忙碌即「已停止」（含 idle 宽限后 / error / closed）：与 RaceLane 的落点一致，
   // 状态未知（undefined）由 auditorRunning 兜住，不会误报。
   const auditorStopped = !review && race.stage === 'auditing' && !!auditorSessionId && !auditorBusy;
@@ -835,6 +852,22 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
                         ) : (
                           <Square size={10} fill="currentColor" />
                         )}
+                      </button>
+                    </Tip>
+                  )}
+                  {/* 审计进行中 💬 人工补充指令入口（输入框在下方泳道内嵌展开）。
+                      与执行者泳道同语义：走 raceSendSteering 通道，引擎自行决定何时消化。 */}
+                  {auditorSessionId && (
+                    <Tip content={t('raceQuickQuestion')}>
+                      <button
+                        onClick={() => setAuditorSteeringOpen((v) => !v)}
+                        aria-label={t('raceSteeringLabel')}
+                        aria-expanded={auditorSteeringOpen}
+                        className={`ml-0.5 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent ${
+                          auditorSteeringOpen ? 'text-accent' : ''
+                        }`}
+                      >
+                        <MessageCircle size={12} />
                       </button>
                     </Tip>
                   )}
@@ -903,6 +936,9 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
               fill
               hideHeader
               borderless
+              steeringOpen={auditorSteeringOpen}
+              onSteeringOpenChange={setAuditorSteeringOpen}
+              sendSteering={!review && !race.interrupted && auditorSessionId ? sendAuditorSteering : undefined}
             />
           </div>
         ) : (
@@ -973,6 +1009,13 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
   const modelLabel = useRoleModelLabel();
   const [zoomed, setZoomed] = useState(false);
   const building = !review && (race.stage === 'building' || race.stage === 'repairing');
+  const builderSessionId = race.sessions.builder;
+  // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（同 AuditCard）。
+  const sendBuilderSteering = useCallback(
+    (text: string, attachments?: string[]) =>
+      window.cyberslots.raceSendSteering(race.id, builderSessionId!, text, attachments),
+    [race.id, builderSessionId],
+  );
   // 冲线口径必须与 RacePitWall.raceRoleFinished 一致（live repairing 时
   // Builder 重新上场，不算冲线）。缺这一位时 RaceLane 会按 `!running` 兜底
   // → 回看/现场都显示「已冲线 🏁」，而横幅同时说「仍在后台继续」，自相矛盾。
@@ -991,6 +1034,7 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
         race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
       }
       onZoom={() => setZoomed(true)}
+      sendSteering={building && builderSessionId ? sendBuilderSteering : undefined}
     />
   );
   const openLink = race.sessions.builder && (

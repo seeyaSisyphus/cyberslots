@@ -79,6 +79,27 @@ describe('usePasteImages', () => {
     expect(api!.images).toHaveLength(1);
   });
 
+  it('文件选择后仅在写盘完成时变为可发送附件，清除草稿会移除附件', async () => {
+    act(() => root.render(<Probe />));
+    const { promise, resolve: resolveSave } = Promise.withResolvers<string>();
+    vi.mocked(window.cyberslots.attachmentSaveTemp).mockImplementationOnce(() => promise);
+    const file = new File([new Uint8Array([4, 5, 6])], 'picked.png', { type: 'image/png' });
+    if (typeof file.arrayBuffer !== 'function') {
+      Object.defineProperty(file, 'arrayBuffer', { value: async () => new Uint8Array([4, 5, 6]).buffer });
+    }
+    act(() => api!.addFiles([file]));
+    expect(api!.saving).toBe(true);
+    expect(api!.paths).toEqual([]);
+    await act(async () => {
+      resolveSave('C:/tmp/picked.png');
+      await Promise.resolve();
+    });
+    expect(api!.saving).toBe(false);
+    expect(api!.paths).toEqual(['C:/tmp/picked.png']);
+    act(() => api!.clear());
+    expect(api!.paths).toEqual([]);
+  });
+
   it('纯文本粘贴：不拦截、不产生附件', async () => {
     act(() => root.render(<Probe />));
     const { event, preventDefault } = fakePaste([{ type: 'text/plain' }]);

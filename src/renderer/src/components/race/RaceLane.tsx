@@ -4,17 +4,21 @@
  * thinking 动效与折叠、shell/explore 分组进行中展开·结束自动折叠、
  * 活动指示器等交互与主对话完全一致，主区逻辑演进时泳道自动同步。
  */
-import { Maximize2, RotateCcw, Square } from 'lucide-react';
+import { ImagePlus, Maximize2, MessageCircle, RotateCcw, Square } from 'lucide-react';
 import { Tip } from '../Tip';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
 import { useChatStore } from '../../store/chatStore';
+import { showToast } from '../../store/toastStore';
 import { useT } from '../../i18n';
+import { usePasteImages } from '../../hooks/usePasteImages';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import EliminateButton from './EliminateButton';
+import { IconButton } from '../IconButton';
 import MessageList from '../MessageList';
+import { PastedImageTray } from '../PastedImageTray';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
@@ -35,6 +39,9 @@ export default function RaceLane({
   onEliminate,
   finished,
   onZoom,
+  steeringOpen,
+  onSteeringOpenChange,
+  sendSteering,
   anchorMessageId,
   hideHeader = false,
   borderless = false,
@@ -61,6 +68,14 @@ export default function RaceLane({
   finished?: boolean;
   /** 提供则在头部显示 ⤢ 放大按钮（父层挂 LaneZoom 弹层）；不传零影响。 */
   onZoom?: () => void;
+  /** 内嵌追加指令输入框是否展开（受控；hideHeader 泳道由父层按钮控制，如审计卡）。 */
+  steeringOpen?: boolean;
+  /** 受控展开态变更回调（缺省 = RaceLane 内部自管）。显式布尔而非 toggle：
+   *  发送成功/取消的闭合动作必须幂等，不依赖调用时序。 */
+  onSteeringOpenChange?: (open: boolean) => void;
+  /** 提供则在运行中显示 💬 追加指令入口；走 steer 通道即时发送（可带图片附件）。
+   *  引擎/环节不受理时 Promise reject（不静默排队）—— UI 据此如实报失败并保留草稿。 */
+  sendSteering?: (text: string, attachments?: string[]) => Promise<{ delivery: 'steered' }>;
   /** 只显示该用户消息起、下一条用户消息前的区间（回看单轮修复）。 */
   anchorMessageId?: string;
   /** 隐藏泳道内置标题栏（嵌入已有独立标题栏的卡片如 AuditCard 时使用）。 */
@@ -153,6 +168,58 @@ export default function RaceLane({
   const toneText = tone === 'neutral' ? 'text-ink-soft' : 'text-accent';
   const toneBorder = tone === 'neutral' ? 'border-line' : 'border-accent';
 
+  // 追加指令内嵌输入框：父层没给 onSteeringOpenChange 时自管展开态（普通泳道头部 💬）；
+  // 父层给了（如审计卡 hideHeader 把按钮挂卡头）则以父层为准。
+  const [steeringOpenInner, setSteeringOpenInner] = useState(false);
+  const [steeringText, setSteeringText] = useState('');
+  const [steeringSending, setSteeringSending] = useState(false);
+  const images = usePasteImages({
+    onFileError: () => showToast({ message: t('raceSteeringImageFailed'), kind: 'error' }),
+  });
+  const attachInputRef = useRef<HTMLInputElement>(null);
+  const setSteeringOpen = (open: boolean): void => {
+    if (onSteeringOpenChange) onSteeringOpenChange(open);
+    else setSteeringOpenInner(open);
+  };
+  // 只有「运行中 + 有会话 + 有 steer 通道」才可发指令：停摆/冲线后不该挂着可编辑
+  // 输入框。渲染期同步收起本地展开态 —— 不放进 effect 反向调父层回调（那等于在父层
+  // 渲染里 setState，且回调身份每拍变化会让 effect 反复跑）；受控方的展开态由父层按
+  // 同样的「停摆即收起」规则自行复位（见 AuditCard）。
+  const steerable = showBusy && !!sessionId && !!sendSteering;
+  const [prevSteerable, setPrevSteerable] = useState(steerable);
+  if (prevSteerable !== steerable) {
+    setPrevSteerable(steerable);
+    if (!steerable) setSteeringOpenInner(false);
+  }
+  const steeringShown = steerable && (steeringOpen ?? steeringOpenInner);
+  const submitSteering = async (): Promise<void> => {
+    const text = steeringText.trim();
+    const paths = images.paths;
+    // 上传在途时禁发：刚落盘的图还没进 paths，此刻发会静默漏附件。
+    if (!sendSteering || steeringSending || images.saving) return;
+    if (!text && !paths.length) return; // 文字与图片至少有一项
+    setSteeringSending(true);
+    try {
+      const ack = await sendSteering(text, paths.length ? paths : undefined);
+      // 只有真实 steer 受理才算成功（resolve 但无投递标记 = 异常通道，报失败不装成功）。
+      if (ack?.delivery !== 'steered') throw new Error('steer_not_acknowledged');
+      showToast({ message: t('raceSteeringSent'), kind: 'success' });
+      setSteeringText('');
+      images.clear();
+      setSteeringOpen(false);
+    } catch {
+      // 失败不清草稿、不 clear 图片（预览 objectURL 一并保留）：原样可重试。
+      showToast({ message: t('raceSteeringFailed'), kind: 'error', duration: 5000 });
+    } finally {
+      setSteeringSending(false);
+    }
+  };
+  const pickImageFiles = (e: ChangeEvent<HTMLInputElement>): void => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = ''; // 清值：同一张图连选两次也要触发 change
+    if (files.length) images.addFiles(files);
+  };
+
   // 流式期间贴底自动滚动；用户上翻离底后不打扰（与 SideChatPanel 同策略）。
   // 实现下沉到共享件 useStickToBottom（桌面唯一真源，含「输入层立即打断 + 位置归属
   // 校验 + 粘性打断复挂门禁」三道闸）—— 泳道窄、流式又密，此前那份私有实现只按
@@ -197,6 +264,22 @@ export default function RaceLane({
                       className="ml-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
                     >
                       {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />}
+                    </button>
+                  </Tip>
+                )}
+                {/* 💬 追加指令：运行中且父层提供了 sendSteering 通道时显示。
+                    展开后输入框内嵌在泳道内容区顶部（见下方 steeringShown 分支）。 */}
+                {steerable && (
+                  <Tip content={t('raceQuickQuestion')}>
+                    <button
+                      onClick={() => setSteeringOpen(!steeringShown)}
+                      aria-label={t('raceSteeringLabel')}
+                      aria-expanded={steeringShown}
+                      className={`ml-1 rounded-md p-1 transition hover:bg-bg-hover hover:text-accent ${
+                        steeringShown ? 'text-accent' : 'text-ink-faint'
+                      }`}
+                    >
+                      <MessageCircle size={12} />
                     </button>
                   </Tip>
                 )}
@@ -254,6 +337,82 @@ export default function RaceLane({
                 </button>
               );
             })}
+          </div>
+        </div>
+      )}
+      {/* 追加指令内嵌输入框（展开态）：钉在滚动区上方，与审批直通卡同层 ——
+          泳道无消息（等待输出）时也能发指令。submit 走父层 sendSteering → steer 通道，
+          可带图片附件（粘贴或选择图片，attachmentSaveTemp 落盘后随指令发送）。
+          Enter 发送 / Shift+Enter 换行；Esc 收起（草稿与图片保留）。 */}
+      {steeringShown && (
+        <div
+          role="group"
+          aria-label={t('raceSteeringLabel')}
+          className="mx-1 mb-1.5 shrink-0 rounded-lg border border-accent/40 bg-bg-input p-2"
+        >
+          <textarea
+            value={steeringText}
+            onChange={(e) => setSteeringText(e.target.value)}
+            onPaste={images.paste}
+            placeholder={t('raceSteeringPlaceholder')}
+            aria-label={t('raceSteeringLabel')}
+            className="w-full resize-none rounded-md border border-line bg-bg px-2.5 py-1.5 text-[12.5px] leading-snug outline-none placeholder:text-ink-faint focus:border-accent"
+            rows={2}
+            // eslint-disable-next-line jsx-a11y/no-autofocus
+            autoFocus
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return; // 输入法组词中的 Enter/Esc 不触发
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void submitSteering();
+              } else if (e.key === 'Escape') {
+                setSteeringOpen(false);
+              }
+            }}
+          />
+          <PastedImageTray
+            images={images.images}
+            onRemove={images.remove}
+            removeLabel={t('raceSteerRemoveImage')}
+            className="mt-1.5"
+          />
+          <div className="mt-1.5 flex items-center gap-1.5">
+            <input
+              ref={attachInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={pickImageFiles}
+            />
+            <IconButton
+              label={t('addImage')}
+              onClick={() => attachInputRef.current?.click()}
+              disabled={steeringSending}
+            >
+              <ImagePlus size={14} />
+            </IconButton>
+            {images.saving && (
+              <span className="flex items-center gap-1 text-[11px] text-ink-faint">
+                <BrandSpinner size={10} color="var(--accent)" /> {t('raceSteeringUploading')}
+              </span>
+            )}
+            <div className="ml-auto flex items-center gap-2">
+              <button
+                onClick={() => setSteeringOpen(false)}
+                className="rounded-md px-2.5 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                onClick={() => void submitSteering()}
+                disabled={(!steeringText.trim() && !images.paths.length) || steeringSending || images.saving}
+                className="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
+              >
+                {steeringSending && <BrandSpinner size={10} color="#fff" />}
+                {t('send')}
+              </button>
+            </div>
           </div>
         </div>
       )}

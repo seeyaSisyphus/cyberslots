@@ -1069,6 +1069,8 @@ export class RpcHandler {
         return this.raceMessageBody(params);
       case 'race.workflowTranscript':
         return await this.raceWorkflowTranscript(params);
+      case 'race.steer':
+        return this.raceSteer(params);
       case 'race.stop':
         return this.raceStop(params);
       case 'race.resume':
@@ -1550,6 +1552,43 @@ export class RpcHandler {
       return { total: all.length, items: toRemoteMessages(all.slice(-limit), this.msgLang()) };
     }
     return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit), this.msgLang()) };
+  }
+
+  /** A role-bound live intervention; race sessions are intentionally hidden from session.* RPCs. */
+  private async raceSteer(params: Record<string, unknown>): Promise<{ delivery: 'steered' }> {
+    const { race, group } = this.requireRace(params.raceId);
+    const role = params.role;
+    if (role !== 'builder' && role !== 'auditor') throw new RemoteError(-32602, 'invalid_params: role');
+    const sessionId = group.sessions[role];
+    const stageMatches = role === 'builder'
+      ? group.stage === 'building' || group.stage === 'repairing'
+      : group.stage === 'auditing';
+    if (!stageMatches || group.interrupted || !sessionId) {
+      throw new RemoteError(4009, 'race_invalid_state');
+    }
+    const stageAtRequest = group.stage;
+    const configAtRequest = group.roles[role];
+    const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS).trim();
+    const hasImages = Array.isArray(params.images) && params.images.length > 0;
+    if (!text && !hasImages) throw new RemoteError(-32602, 'invalid_params: text');
+    const paths = await this.ingestAttachments(sessionId, params.images, {
+      count: imageLimitForEngine(group.roles[role].engine),
+      base64: MOBILE_IMAGE_BASE64_MAX,
+    });
+    // Image ingestion is asynchronous. Reject if the stage/role changed while bytes were written.
+    const current = race.get(group.id);
+    if (!current || current.stage !== stageAtRequest || current.interrupted || current.sessions[role] !== sessionId ||
+      current.roles[role] !== configAtRequest) {
+      throw new RemoteError(4009, 'race_invalid_state');
+    }
+    try {
+      return await race.sendSteering(group.id, sessionId, text, paths);
+    } catch (err) {
+      if (err instanceof Error && (err.message === 'race_not_steerable' || err.message === 'race_steer_unsupported')) {
+        throw new RemoteError(4009, err.message);
+      }
+      throw err;
+    }
   }
 
   private raceStop(params: Record<string, unknown>): Record<string, never> {
