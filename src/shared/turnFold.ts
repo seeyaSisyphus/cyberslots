@@ -350,6 +350,8 @@ const TOOL_VERBS: Array<[RegExp, string]> = [
   [/^towersend|^towerinbox/, 'Coordinated'],
   [/^towerfinding/, 'Filed'],
   [/^towerstatus/, 'Checked'],
+  // 代码评审结论（claude ReportFindings）：必须在任何包含 "find" 的规则之前。
+  [/^report_?findings/, 'Reviewed'],
   [/grep/, 'Grepped'],
   [/glob/, 'Globbed'],
   [/read/, 'Read'],
@@ -670,4 +672,30 @@ export function agentMessageDetail(call: { toolName?: string; content?: { text?:
     return parseAgentRoster(raw) ? raw : undefined;
   }
   return agentMessageView(call)?.detail;
+}
+
+// ---------------------------------------------------------------- 工具组摘要
+
+/**
+ * 取工具组的一行引擎摘要（claude `tool_use_summary.summary`）—— 双端唯一实现。
+ *
+ * 为什么挂在**最后一条带摘要的条目**上而不是组对象：摘要在 wire 上是独立帧，
+ * 携带 `preceding_tool_use_ids`；它到达时组可能已收口。按「组内最后一个非空
+ * `groupSummary`」取值，既不受到达顺序影响，也能在历史回放（消息库）里原样复原。
+ *
+ * 只读 `groupSummary`（`content.text` 是工具结果正文，任何摘要都不得覆盖它）。
+ * **两种载体都要认**：桌面 `UnifiedMessage(tool_call)` 放在 `content.groupSummary`，
+ * 手机端的 `RemoteMessage` 投影把它提到**顶层** `groupSummary` —— 只认前者会让
+ * 手机端整条摘要通道静默失效（两端同源调用本函数）。
+ */
+export function toolGroupSummary<
+  T extends { kind: string; content?: { groupSummary?: string }; groupSummary?: string },
+>(entries: readonly T[]): string | undefined {
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i]!;
+    if (e.kind !== 'tool_call') continue;
+    const text = (e.content?.groupSummary ?? e.groupSummary)?.trim();
+    if (text) return text;
+  }
+  return undefined;
 }

@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasInFlightTurn, hasVisibleActivity, isUserStoppedTurn, shouldShowWorkingTail, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasInFlightTurn, hasVisibleActivity, isUserStoppedTurn, shouldShowWorkingTail, toolGroupSummary, toolLabel } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -3038,5 +3038,53 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(agentMessageView({ toolName: undefined })).toBeUndefined();
     // 同名但非代理消息语义（别的引擎自造）→ 解析不出就回落，不会误改动词
     expect(toolLabel({ title: 'Read', toolKind: 'read', toolName: 'read', locations: ['a/b.ts'] } as never)).toEqual({ verb: 'Read', object: 'b.ts' });
+  });
+});
+
+describe('toolGroupSummary（引擎工具组摘要）', () => {
+  const tool = (id: string, groupSummary?: string): { kind: 'tool_call'; id: string; content?: { groupSummary?: string } } =>
+    ({ kind: 'tool_call', id, ...(groupSummary !== undefined ? { content: { groupSummary } } : {}) });
+
+  it('取组内**最后一个**非空 groupSummary（按 id 归组，不受到达顺序影响）', () => {
+    expect(toolGroupSummary([tool('a', 'first'), tool('b'), tool('c', 'last')])).toBe('last');
+  });
+
+  it('没有摘要 / 只有空白 → undefined（组头不留空槽）', () => {
+    expect(toolGroupSummary([tool('a'), tool('b')])).toBeUndefined();
+    expect(toolGroupSummary([tool('a', '   ')])).toBeUndefined();
+    expect(toolGroupSummary([])).toBeUndefined();
+  });
+
+  it('忽略非工具条目（thinking 行不参与认领）', () => {
+    const entries = [
+      { kind: 'thinking' as const, content: { groupSummary: '不应命中' } },
+      tool('a', 'tool-summary'),
+    ];
+    expect(toolGroupSummary(entries)).toBe('tool-summary');
+  });
+
+  it('摘要原样返回（不翻译、不裁剪）', () => {
+    const long = '已定位登录态问题并补了两个回归用例，同时把重复的鉴权分支合并到同一个 helper';
+    expect(toolGroupSummary([tool('a', long)])).toBe(long);
+  });
+
+  it('★ 手机端投影形态：顶层 groupSummary 同样命中（无 content 载体）', () => {
+    expect(toolGroupSummary([{ kind: 'tool_call', id: 'a', groupSummary: 'remote-summary' }])).toBe('remote-summary');
+    expect(toolGroupSummary([{ kind: 'tool_call', id: 'a' }, { kind: 'tool_call', id: 'b', groupSummary: 'later' }])).toBe('later');
+    // 两种载体同时在场时嵌套优先（桌面历史行 + 远程投影混用的边界）。
+    expect(toolGroupSummary([{ kind: 'tool_call', id: 'c', groupSummary: 'top', content: { groupSummary: 'nested' } }])).toBe('nested');
+  });
+});
+
+describe('toolLabel：代码评审（ReportFindings）', () => {
+  it('动词为 Reviewed，且不被 search 规则抢先（reportfindings 含 "find"）', () => {
+    expect(toolLabel({ title: '2 findings', toolKind: 'review', toolName: 'ReportFindings' } as never)).toEqual({
+      verb: 'Reviewed',
+      object: '2 findings',
+    });
+  });
+
+  it('别名 report_findings 同认', () => {
+    expect(toolLabel({ title: '1 findings', toolKind: 'review', toolName: 'report_findings' } as never).verb).toBe('Reviewed');
   });
 });

@@ -9,11 +9,11 @@
  * 下发，引擎会静默沿用残留档，界面与实际运行脱节（显示 High 实跑 Low）。
  *
  * 返回 undefined = 该引擎/模型无档位面（控件隐藏、不下发）：
- * antigravity 无档位面；omp/opencode 目录懒加载未就绪；模型无思考档
- * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
+ * antigravity 无档位面；omp / omp-rpc / opencode 目录懒加载未就绪；模型无思考档
+ * 声明（kimi 无可选档 / omp·omp-rpc 非 reasoning / opencode 无 variants）。
  */
 
-import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog } from '@shared/types';
+import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog } from '@shared/types';
 
 /** codex 系通用四档（无 catalog 声明时的兜底值域）。 */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
@@ -46,6 +46,9 @@ export interface EffortResolveContext {
    *  三者皆可空 → undefined；解析器按无匹配处理）。 */
   activeModel: string | undefined;
   kimiModels: KimiConfigModel[];
+  /** kimi KAP 目录（会话 ui 的 `models.catalog`）：引擎权威档位面，含未在
+   *  config.toml 声明过的模型。与 `kimiModels` 按各自 id 命中，缺省即回落。 */
+  kimiCatalog?: KimiCatalogModel[];
   codexCatalog: CodexCatalogModel[];
   codexDefaultEffort: string | undefined;
   opencodeCatalog: OpencodeCatalog | null | undefined;
@@ -64,13 +67,20 @@ function finalize(override: string | undefined, options: string[], fallback: str
 export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffort | undefined {
   switch (ctx.engine) {
     case 'kimi': {
-      // 值域 = config.toml support_efforts 声明（off 行规则已在主进程合成）。
-      const entry = ctx.kimiModels.find((m) => m.alias === ctx.activeModel);
+      // 值域优先取 KAP 目录（引擎权威面，含未在 config.toml 声明过的模型；off 行
+      // 规则两侧共用 @shared/kimiEfforts，不会分叉）；目录无该 id 时回落 config
+      // 别名表，兜住用户自建别名。
+      const entry =
+        ctx.kimiCatalog?.find((m) => m.model === ctx.activeModel) ??
+        ctx.kimiModels.find((m) => m.alias === ctx.activeModel);
       const options = entry?.efforts ?? [];
       if (options.length < 2) return undefined; // 无可选 → 控件隐藏，不下发
       return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
     }
-    case 'omp': {
+    // omp-rpc（RPC 协议的 oh-my-pi）与旧 omp **同二进制同模型目录** → 档位面完全一致
+    // （off/auto + 目录 thinking[] 精细档；非 reasoning 模型无档位面）。
+    case 'omp':
+    case 'omp-rpc': {
       // ACP 运行时推送的 thinking configOptions 优先（精细档 = off/auto/high/max 等）
       // —— 但该值域是「模型相关」的：omp 的 thinking[] 随模型变化，而切模型后
       // 引擎不保证回推 config_option_update（OmpAdapter.setModel 只乐观回发

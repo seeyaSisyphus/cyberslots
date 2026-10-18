@@ -5,6 +5,8 @@
 
 export const zh = {
   send: "发送",
+  injectedIntoRunningTurn: "已注入当前回合 —— 后台任务等待中，不再排队等它跑完",
+  injectIntoRun: "注入当前回合",
   addToChat: "添加到对话",
   termSel: "终端",
   selRefs: "选区",
@@ -49,6 +51,8 @@ export const zh = {
 
 export const en: Record<keyof typeof zh, string> = {
   send: "Send",
+  injectedIntoRunningTurn: "Injected into the running turn — it was waiting on a background task",
+  injectIntoRun: "Inject into current turn",
   addToChat: "Add to chat",
   termSel: "TERM",
   selRefs: "selections",
