@@ -349,3 +349,21 @@ SGVsbG8gd29ybGQ…
 两处均加了注释说明「与 `console-message` 同批迁移」及静默失效的机理，防止后续被误改回旧形态。
 
 **验证**：隔离 Electron 44.5.1 探针实测新形态可用 —— `details.url` 有值（`file:///…/b.html`）、`typeof details.preventDefault === 'function'`，且 `preventDefault()` 确实拦住了导航（`finalUrl` 仍停在 `a.html`，`blocked: true`）。
+
+## 内置浏览器页面右键原生菜单（2026-10-18 · 契约 415）
+
+**背景与判据（功能设计遗漏补齐）**：用户反馈内置浏览器里按右键没有任何反应。根因不在实现 bug：内置浏览器页面内容是 Electron `WebContentsView`，Electron **不自带**页面右键菜单（与 Chrome 浏览器不同），宿主必须自行监听 `webContents` 的 `context-menu` 事件并 `Menu.popup()`；此前内置浏览器只规划了工具栏 / 批注 / 调试 / 录制等交互，漏掉了页面右键菜单这一常规浏览器基础能力。
+
+**落地实现**：
+
+- **纯函数分流真源（`src/main/webbrowser/webContextMenu.ts`）**：`buildWebContextMenuEntries(input)` 接收 params 快照（linkURL / mediaType / srcURL / isEditable / hasSelection / editFlags / canGoBack / canGoForward），输出声明式条目数组（`{ action, zh, en, enabled }` 或 `'separator'`），零 Electron 依赖、可单测。五形态分流：
+  - 链接组：在新页签打开链接 / 在系统浏览器打开 / 复制链接地址（打开类仅 http(s) 可用，复制不受协议限制）；
+  - 媒体组：图片 / 视频 / 音频名词随类型切换（在新页签打开图片 / 图片另存为… / 复制图片 / 复制图片地址），blob: 等非 http(s) 源不出「新页签打开」，另存与复制保留；图链接时链接组与媒体组并存；
+  - 可编辑组：撤销 / 重做 | 剪切 / 复制 / 粘贴 | 全选，按 `editFlags` 置灰不隐藏（位置稳定形成肌肉记忆）；
+  - 选中文本组：复制 / 全选（仅非可编辑态，可编辑态由编辑组覆盖）；
+  - 页面兜底组：后退 / 前进 / 重新加载（仅在什么都没命中时出现，按 `navigationHistory` 置灰），末尾恒定「检查」；导航措辞与渲染层工具栏同源（后退 / 前进 / 重新加载）。
+- **原生菜单接线（`src/main/webbrowser/WebBrowserService.ts`）**：`wireWebContents` 单点挂 `context-menu` —— 嵌入视图与弹出窗共用同一 `WebContentsView`，换宿主自动生效；`Menu.popup` 走原生菜单避开 WCV airspace（渲染层 HTML 菜单会被页面画面盖住，与 `devtoolsModeMenu` 同一约束），宿主窗口跟随 view 当前宿主。动作执行映射全部走显式 `wc.*` 方法（`cut/copy/paste/selectAll/undo/redo/copyImageAt/downloadURL/navigationHistory`），**不用 Menu role**（主窗 / 嵌入 view / 弹出窗多 webContents 并存，role 按焦点派发有歧义）；「另存为」自动进既有 `will-download → trackDownload` 下载管道；「检查」在 DevTools 未开时先 `openDevTools` 再等 `devtools-opened` 落点 `inspectElement`。链接 / 媒体地址可能携带 SSO token，日志只记动作摘要、不记 URL。
+
+**与既有模式的优先级（无需额外判据）**：页面 `preventDefault(contextmenu)` 时 Chromium 不上报 `context-menu` 事件 —— Google Docs 等网页自定义右键菜单天然优先；批注 / 元素拾取模式的注入层 `block`（`preventDefault`）同理压住原生菜单；录制模式按契约 151 不拦 `contextmenu`，原生菜单正常可用且不污染录制流。
+
+**契约与验证**：`docs/agents/browser-computer.md` 沉淀契约 415（`AGENTS.md` 索引经 `agents-md.mjs sync` 同步）；新增 `webContextMenu.test.ts` 12 例全绿（逐形态条目序列、enabled 映射、组间单分隔符、文案 zh/en 完备、图链接并存、blob 降级）；`src/main/webbrowser/` 套件 16 文件 288 例无回归；`npm run typecheck`（node / web / mobile + 全部门禁）通过；`npm run lint` 本文件零违规。**待用户实测**：嵌入视图与弹出窗分别右键链接 / 图片 / 输入框 / 选中文本 / 空白页，确认菜单形态与置灰状态；Google Docs 类网页右键仍出网页自定义菜单；批注模式右键无原生菜单。

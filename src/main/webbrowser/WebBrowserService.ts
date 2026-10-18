@@ -12,9 +12,10 @@
  * IPC 注册在文件底部 registerWebBrowserIpc（由 main/ipc.ts 调用）。
  */
 import {
-  app, BrowserWindow, dialog, ipcMain, Menu, net, screen, session, shell,
+  app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, screen, session, shell,
   WebContentsView,
 } from 'electron';
+import type { ContextMenuParams, WebContents } from 'electron';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -58,6 +59,7 @@ import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
 import { wsClosedText, wsFrameErrorText, wsFrameText } from './wsFrameFormat';
 import { appendBodyLine, applyResponseBody, trimNetBuffer } from './netBuffer';
 import { stripWrapperTokens } from './userAgent';
+import { buildWebContextMenuEntries, type WebContextMenuAction } from './webContextMenu';
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
@@ -1254,6 +1256,15 @@ export class WebBrowserService {
       if (mod && !input.shift && key === 'f') { event.preventDefault(); emit('find'); return; }
       if (mod && !input.shift && key === ',') { event.preventDefault(); emit('settings'); return; }
     });
+
+    // 页面右键菜单（契约 415）：Electron webContents 无自带右键菜单，必须监听
+    // context-menu 自行 Menu.popup（原生菜单 —— 页面内容是 WebContentsView，渲染层
+    // HTML 菜单会被 airspace 盖住，与 devtoolsModeMenu 同一约束）。页面
+    // preventDefault(contextmenu) 时 Chromium 不上报本事件（网页自定义菜单天然
+    // 优先）；批注/拾取模式的注入层 block（preventDefault）同理天然压住本菜单。
+    wc.on('context-menu', (_e, params) => {
+      this.showWebContextMenu(g, tab, wc, params);
+    });
   }
 
   /**
@@ -1930,6 +1941,84 @@ export class WebBrowserService {
       click: () => this.setDevtoolsMode(sessionId, mode),
     })));
     menu.popup({ window: g.popup && !g.popup.isDestroyed() ? g.popup : this.win ?? undefined });
+  }
+
+  /**
+   * 页面右键菜单（契约 415）：条目分流在纯函数 buildWebContextMenuEntries，
+   * 这里只做 params 快照拍平 + Menu.popup（宿主窗口跟随 view 当前宿主：
+   * 嵌入 = 主窗，弹出 = popup）+ 动作执行映射。
+   */
+  private showWebContextMenu(g: WebGroup, tab: WebTab, wc: WebContents, params: ContextMenuParams): void {
+    const entries = buildWebContextMenuEntries({
+      linkURL: params.linkURL,
+      mediaType: params.mediaType === 'image' || params.mediaType === 'audio' || params.mediaType === 'video'
+        ? params.mediaType
+        : null,
+      srcURL: params.srcURL,
+      isEditable: params.isEditable,
+      hasSelection: params.selectionText.trim().length > 0,
+      editFlags: {
+        canUndo: params.editFlags.canUndo,
+        canRedo: params.editFlags.canRedo,
+        canCut: params.editFlags.canCut,
+        canCopy: params.editFlags.canCopy,
+        canPaste: params.editFlags.canPaste,
+        canSelectAll: params.editFlags.canSelectAll,
+      },
+      canGoBack: wc.navigationHistory.canGoBack(),
+      canGoForward: wc.navigationHistory.canGoForward(),
+    });
+    const menu = Menu.buildFromTemplate(entries.map((entry) =>
+      entry === 'separator'
+        ? { type: 'separator' as const }
+        : {
+            label: L(entry.zh, entry.en),
+            enabled: entry.enabled,
+            click: () => this.runWebContextMenuAction(g, tab, wc, params, entry.action),
+          },
+    ));
+    // 只记形态摘要：linkURL/srcURL/selectionText 可能携带 SSO token 或隐私正文，绝不进日志。
+    log.debug('web.ctxmenu', 'popup', { sessionId: g.sessionId, tabId: tab.id, items: entries.length });
+    menu.popup({ window: g.popup && !g.popup.isDestroyed() ? g.popup : this.win ?? undefined });
+  }
+
+  /** 右键菜单动作执行映射：编辑类走显式 webContents 方法（不用 Menu role ——
+   *  主窗 / 嵌入 view / 弹出窗多 webContents 并存，role 按焦点派发有歧义）。 */
+  private runWebContextMenuAction(g: WebGroup, tab: WebTab, wc: WebContents, params: ContextMenuParams, action: WebContextMenuAction): void {
+    switch (action) {
+      case 'openLinkInTab': this.newTab(g, params.linkURL); break;
+      case 'openLinkExternal':
+        // 用户显式动作，不过页面自发导航的权限闸；协议白名单（http/https）已在纯函数层 gate 显隐。
+        log.info('web.ctxmenu', 'open link external', { sessionId: g.sessionId, tabId: tab.id });
+        void shell.openExternal(params.linkURL);
+        break;
+      case 'copyLink': void clipboard.writeText(params.linkURL); break;
+      case 'openMediaInTab': this.newTab(g, params.srcURL); break;
+      case 'saveMedia': wc.downloadURL(params.srcURL); break; // 自动进既有 will-download → trackDownload 管道
+      case 'copyImage': wc.copyImageAt(params.x, params.y); break;
+      case 'copyMediaAddress': void clipboard.writeText(params.srcURL); break;
+      case 'undo': wc.undo(); break;
+      case 'redo': wc.redo(); break;
+      case 'cut': wc.cut(); break;
+      case 'copy': wc.copy(); break;
+      case 'paste': wc.paste(); break;
+      case 'selectAll': wc.selectAll(); break;
+      case 'back': wc.navigationHistory.goBack(); break;
+      case 'forward': wc.navigationHistory.goForward(); break;
+      case 'reload': wc.reload(); break;
+      case 'inspect': {
+        // devtools 未开时 inspectElement 不会顺带开门 —— 先按配置模式开，等 devtools-opened 再落点检查。
+        if (wc.isDevToolsOpened()) {
+          wc.inspectElement(params.x, params.y);
+        } else {
+          wc.openDevTools({ mode: this.cfg().devtoolsMode });
+          tab.devtoolsOpen = true;
+          this.pushState(g);
+          wc.once('devtools-opened', () => wc.inspectElement(params.x, params.y));
+        }
+        break;
+      }
+    }
   }
 
   // ---------- 证书 / 数据清理 ----------
