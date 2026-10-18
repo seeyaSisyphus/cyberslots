@@ -91,10 +91,9 @@ export function OncePicker({
   };
 
   const curDateLabel = useMemo(() => {
-    const y = curDate.getFullYear();
     const mo = curDate.getMonth() + 1;
     const d = curDate.getDate();
-    return isZh ? `${y}年${mo}月${d}日` : `${y}-${two(mo)}-${two(d)}`;
+    return isZh ? `${mo}月${d}日` : `${two(mo)}-${two(d)}`;
   }, [curDate, isZh]);
 
   const curTimeLabel = useMemo(() => {
@@ -152,15 +151,12 @@ export function OncePicker({
             haptics.impact('light');
             setDateOpen(true);
           }}
-          className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-xl border border-line bg-bg-input px-3 py-2.5 transition active:scale-[0.98] hover:border-accent"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-bg-input px-3 py-2.5 transition active:scale-[0.98] hover:border-accent"
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <CalendarDays size={14} className="shrink-0 text-accent" />
-            <span className="truncate font-mono text-[13px] font-medium text-ink">
-              {curDateLabel}
-            </span>
-          </div>
-          <span className="text-[11px] text-ink-faint">{isZh ? '修改' : 'Edit'}</span>
+          <CalendarDays size={14} className="shrink-0 text-accent" />
+          <span className="truncate font-mono text-[13px] font-medium text-ink">
+            {curDateLabel}
+          </span>
         </button>
 
         {/* 时间卡片 */}
@@ -170,15 +166,12 @@ export function OncePicker({
             haptics.impact('light');
             setTimeOpen(true);
           }}
-          className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-xl border border-line bg-bg-input px-3 py-2.5 transition active:scale-[0.98] hover:border-accent"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-bg-input px-3 py-2.5 transition active:scale-[0.98] hover:border-accent"
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <Clock size={14} className="shrink-0 text-accent" />
-            <span className="truncate font-mono text-[13px] font-medium text-ink">
-              {curTimeLabel}
-            </span>
-          </div>
-          <span className="text-[11px] text-ink-faint">{isZh ? '修改' : 'Edit'}</span>
+          <Clock size={14} className="shrink-0 text-accent" />
+          <span className="truncate font-mono text-[13px] font-medium text-ink">
+            {curTimeLabel}
+          </span>
         </button>
       </div>
 

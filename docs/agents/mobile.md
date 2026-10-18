@@ -83,7 +83,7 @@
 
 86. **移动端套餐余量网格对齐与重置倒计时纵向贯通契约（强制）**：移动端套餐余量（`ProviderQuotaRow`，如 Kimi 5小时与7天窗口）多时间窗并列时，严禁使用单行 `justify-between` 将百分比与恢复时间作为一个整体内联 Flex 容器粗暴右对齐（会导致不同字符长度的倒计时将「恢复」二字向左反向推挤形成视觉台阶）；必须采用 CSS Grid 弹性三列排布（`grid-cols-[1fr_auto_auto]` 或无倒计时自适应 `grid-cols-[1fr_auto]`），第 1 列标签左对齐撑满剩余空间，第 2 列百分比 `justify-self-end text-right` 保证 `%` 号绝对右对齐，第 3 列恢复时间 `justify-self-start text-left` 保证多行「恢复」二字在同一垂线基准绝对对齐（残差 0px），彻底消除字符长度漂移带来的排版锯齿。
 
-87. **移动端时间与日期选择主题化抽屉契约（强制）**：移动端表单（定时任务 OncePicker / CronBuilder 等）严禁直接使用 HTML 原生 `<input type="date">`、`<input type="time">` 或 `<input type="datetime-local">` 控件（移动浏览器与 PWA 会唤起操作系统白底灰框原生滚轮或表盘，严重割裂暗黑/明亮主题与通透设计）；必须统一采用项目自研的贴底主题化抽屉（`DatePickerSheet` / `TimePickerSheet`），提供平滑滚动列、常用快捷时段 chips、大字符居中预览与触觉反馈（haptics）；会话顶栏定时任务角标（CalendarClock）与桌面端保持同构，只要绑定任务数 $>0$ 必须恒定展示图标与数量数字（如 1、2），严禁因仅 1 个任务隐藏数字。
+87. **移动端时间与日期选择主题化抽屉契约（强制）**：移动端表单（定时任务 OncePicker / CronBuilder 等）严禁直接使用 HTML 原生 `<input type="date">`、`<input type="time">` 或 `<input type="datetime-local">` 控件（移动浏览器与 PWA 会唤起操作系统白底灰框原生滚轮或表盘，严重割裂暗黑/明亮主题与通透设计）；必须统一采用项目自研的贴底主题化抽屉（`DatePickerSheet` / `TimePickerSheet`），提供平滑滚动列、常用快捷时段 chips、大字符居中预览与触觉反馈（haptics）；并排日期与时间卡片本身作为点击触发器，严禁在卡片内冗余显示「修改」/「Edit」文本防窄屏折行，紧凑视图日期严禁展示年份、优先展示月日（`M月d日` / `MM-DD`）防截断；会话顶栏定时任务角标（CalendarClock）与桌面端保持同构，只要绑定任务数 $>0$ 必须恒定展示图标与数量数字（如 1、2），严禁因仅 1 个任务隐藏数字。
 
 90. **移动端整页/面板级等待与大场面拉霸动效契约（强制）**：全屏或容器宽高 $\ge 300\text{px} \times 60\text{px}$ 的整页未就绪态（如用量统计 `UsageStatsTab` 首次加载、会话详情 `SessionPage` 冷启动/重连握手 `!listLoaded`/`!session`）必须使用 `BrandHero size={56}` 搭配 `.hero-in` 错峰入场动效，与桌面端 `UsageView` 及移动端 `HomePage` 首屏占位保持同构；行内 `BrandSpinner`（推荐 11~18px）严禁放大至 32px 充当大场面等待导致视觉空旷单薄；切入会话时的毫秒级瞬态消息拉取（`!tailLoaded`）维持轻量指示，防 3.2s 长周期动效被腰斩闪烁。
 

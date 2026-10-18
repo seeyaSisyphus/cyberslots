@@ -51,4 +51,59 @@ describe('OncePicker 移动端一次性定时任务选择器', () => {
 
     expect(onChange).toHaveBeenCalled();
   });
+
+  it('日期和时间卡片不显示“修改”，且日期卡片不显示年份优先月日', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const fixedTs = new Date(2026, 9, 18, 2, 30, 0).getTime(); // 2026-10-18 02:30
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <OncePicker
+          value={fixedTs}
+          onChange={() => {}}
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const dateBtn = buttons.find((b) => b.textContent?.includes('10月18日'));
+    const timeBtn = buttons.find((b) => b.textContent?.includes('02:30'));
+
+    expect(dateBtn).toBeDefined();
+    expect(timeBtn).toBeDefined();
+
+    // 核心断言 1：日期卡片与时间卡片绝对不包含“修改”字样
+    expect(dateBtn?.textContent).not.toContain('修改');
+    expect(timeBtn?.textContent).not.toContain('修改');
+
+    // 核心断言 2：日期卡片不显示年份，放不下了优先月日
+    expect(dateBtn?.textContent).not.toContain('2026');
+    expect(dateBtn?.textContent).not.toContain('2026年');
+    expect(dateBtn?.textContent).toContain('10月18日');
+
+    // 英文环境下同样不含年份和 Edit
+    useI18nStore.setState({ locale: 'en' });
+    await act(async () => {
+      root.render(
+        <OncePicker
+          value={fixedTs}
+          onChange={() => {}}
+        />,
+      );
+    });
+
+    const dateBtnEn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('10-18'));
+    const timeBtnEn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('02:30'));
+
+    expect(dateBtnEn).toBeDefined();
+    expect(timeBtnEn).toBeDefined();
+    expect(dateBtnEn?.textContent).not.toContain('Edit');
+    expect(timeBtnEn?.textContent).not.toContain('Edit');
+    expect(dateBtnEn?.textContent).not.toContain('2026');
+  });
 });
