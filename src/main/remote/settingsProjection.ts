@@ -413,7 +413,10 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           locations: raw.locations,
           task: taskView,
           workflow: toRemoteWorkflowView(raw),
-          monitor: toRemoteMonitorView(raw.content?.monitor),
+          monitor: toRemoteMonitorView(
+            raw.content?.monitor,
+            raw.status === 'in_progress' || raw.status === 'pending',
+          ),
           changeKind: raw.content?.changeKind,
           additions: raw.content?.additions,
           deletions: raw.content?.deletions,
@@ -536,17 +539,30 @@ function toRemoteWorkflowView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }
   return safe;
 }
 
-/** Monitor 投影：事件是被监控命令的输出，仍按「有界」口径下发 —— 最多 20 条、
- *  单条 2k 字符；`target` 是用户自己让模型监控的命令/URL 原文。
- *  手机端每收到一条消息更新都会重收这份投影，故窗口取比主进程（50 条）更小的 20，
- *  真实条数由 `eventCount`（不受窗口限制）承担。 */
-function toRemoteMonitorView(raw: MonitorTaskView | undefined): RemoteMonitorView | undefined {
+/** Monitor 投影：
+ *  - `events` **原样**下发（主进程已按 50 条有界）——数据层不截断/不丢弃，
+ *    显示层自行收缩（契约 225）；
+ *  - `elapsedMs` 由**主进程**计算后下发（运行中按 startedAt 外推，终态由适配器
+ *    定格）；消费端绝不拿本机时钟减远端 startedAt（契约 347）；
+ *  - `startedAt` 不下发：从类型上堵死跨机时钟运算。 */
+function toRemoteMonitorView(
+  raw: MonitorTaskView | undefined,
+  active: boolean,
+): RemoteMonitorView | undefined {
   if (!raw) return undefined;
-  const clip = (s: string): string => (s.length > 2000 ? `${s.slice(0, 2000)}…` : s);
+  const elapsedMs =
+    raw.elapsedMs ??
+    (active && raw.startedAt !== undefined ? Math.max(0, Date.now() - raw.startedAt) : undefined);
   return {
-    ...raw,
-    ...(raw.lastEvent ? { lastEvent: clip(raw.lastEvent) } : {}),
-    ...(raw.events ? { events: raw.events.slice(-20).map(clip) } : {}),
+    kind: raw.kind,
+    target: raw.target,
+    timeoutMs: raw.timeoutMs,
+    ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+    ...(raw.eventCount !== undefined ? { eventCount: raw.eventCount } : {}),
+    ...(raw.lastEvent !== undefined ? { lastEvent: raw.lastEvent } : {}),
+    ...(raw.events !== undefined ? { events: raw.events } : {}),
+    ...(raw.exitCode !== undefined ? { exitCode: raw.exitCode } : {}),
+    ...(raw.timedOut !== undefined ? { timedOut: raw.timedOut } : {}),
   };
 }
 

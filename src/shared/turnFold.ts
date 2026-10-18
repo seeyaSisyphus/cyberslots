@@ -151,9 +151,17 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
 }
 
 /** 过程块判定（思考 / 独立工具 / 工具组）— trailing text 分界用。
- *  压缩上下文卡片是系统级维护卡片，不作过程块处理。 */
+ *  压缩上下文卡片是系统级维护卡片，不作过程块处理。
+ *  技能提案卡是**用户待审的交互卡**（保存按钮在卡内），折进 Worked for 会把它藏起来，
+ *  用户看不到「有待审提案」——同样不作过程块处理（与压缩卡同一门控）。 */
 function isProcessItem(it: StreamItemOf<AnyMsg>): boolean {
-  if (it.type === 'msg' && it.msg.kind === 'tool_call' && (it.msg.toolKind === 'compact' || ('title' in it.msg && isCompactionTitle(it.msg.title)))) {
+  if (
+    it.type === 'msg' &&
+    it.msg.kind === 'tool_call' &&
+    (it.msg.toolKind === 'compact' ||
+      it.msg.toolKind === 'skill_proposal' ||
+      ('title' in it.msg && isCompactionTitle(it.msg.title)))
+  ) {
     return false;
   }
   return it.type === 'tools' || (it.type === 'msg' && (it.msg.kind === 'thinking' || it.msg.kind === 'tool_call'));
@@ -230,7 +238,15 @@ export function foldFinishedTurns<T extends StreamMsg>(
     // 「Worked for」会把卡内实时进度行藏起来，用户看不到它还在干活。
     if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return false;
     // 压缩上下文卡片（CompactionCard）是系统级维护卡片，不折入 Worked for，保持常驻可见。
-    if (m.kind === 'tool_call' && (m.toolKind === 'compact' || ('title' in m && isCompactionTitle(m.title)))) return false;
+    // 技能提案卡（ProposeSkills）是用户待审的交互卡 —— 折进去等于藏掉保存入口。
+    if (
+      m.kind === 'tool_call' &&
+      (m.toolKind === 'compact' ||
+        m.toolKind === 'skill_proposal' ||
+        ('title' in m && isCompactionTitle(m.title)))
+    ) {
+      return false;
+    }
     if (m.kind === 'thinking' || m.kind === 'tool_call') return true;
     // 中间陈述 text（在末个过程块之前）收进折叠；trailing / planDoc 保持可见。
     // 关键修正：仅当存在真正的 trailing text（最后一个 text 段位于最后一个

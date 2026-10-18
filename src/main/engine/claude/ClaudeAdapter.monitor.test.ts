@@ -26,6 +26,7 @@ type AdapterInternals = {
   monitorCards: Map<string, { title: string; monitor: unknown; taskId?: string; eventCount: number }>;
   monitorTaskIdToToolUse: Map<string, string>;
   asyncTaskIds: Set<string>;
+  hasBackgroundPending(): boolean;
 };
 
 const adapters: ClaudeAdapter[] = [];
@@ -162,12 +163,15 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
     as.handleLine(monitorEvent('task-1', '<task-notification>VITE ready\nLocal: http://localhost:5173</task-notification>'));
 
     const card = monitorCards(events, 'mon-1').at(-1);
-    expect(card?.status).toBe('in_progress');
+    // 事件帧**不带 status**：重复 in_progress 会被 SessionManager 当成「新工具开始」
+    // 清空回合正文累计（正文被高频监控事件截碎）。
+    expect(card?.status).toBeUndefined();
     expect(card?.content?.monitor).toMatchObject({
       eventCount: 2,
       lastEvent: 'Local: http://localhost:5173',
     });
     expect(card?.content?.monitor?.events).toEqual(['VITE ready', 'Local: http://localhost:5173']);
+    expect(card?.content?.background).toBe(true);
     expect(as.bg.alive).toBe(1);
   });
 
@@ -273,7 +277,10 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
     const done = monitorCards(events, 'mon-1').find((c) => c.status === 'completed');
     expect(done).toBeTruthy();
     expect(done?.content?.monitor?.lastEvent).toBe('server ready');
+    expect(done?.content?.background).toBe(false);
     expect(as.bg.alive).toBe(0);
+    // Monitor 终态不会自起接续回合 → 不进 pending（否则完成语义空等 30s）。
+    expect(as.bg.pending).toBe(0);
     expect(as.monitorCards.size).toBe(0);
     expect(as.monitorTaskIdToToolUse.size).toBe(0);
   });
@@ -313,5 +320,71 @@ describe('ClaudeAdapter Monitor 工具链路', () => {
     expect(as.bg.alive).toBe(0);
     expect(as.monitorCards.size).toBe(0);
     expect(as.monitorTaskIdToToolUse.size).toBe(0);
+  });
+
+  it('★ Monitor 只保引擎活性、不挂起回合完成（普通后台任务仍挂起）', () => {
+    const { as } = makeAdapter();
+    as.handleLine(toolUse('mon-1', { description: '等待 dev server', command: 'npm run dev' }));
+    expect(as.bg.alive).toBe(1);
+    // 监控可跑 30 分钟：若按普通后台任务挂起回合，完成通知/队列派发会被整段压住。
+    expect(as.hasBackgroundPending()).toBe(false);
+
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'bg-bash', name: 'Bash', input: { command: 'sleep 60', run_in_background: true } }],
+      },
+    }));
+    expect(as.hasBackgroundPending()).toBe(true);
+  });
+
+  it('★ 终态早于派发回执：迟到回执不把 canceled 翻成 completed', () => {
+    const { as, events } = makeAdapter();
+    as.handleLine(toolUse('mon-1', { description: '等待 dev server', command: 'npm run dev' }));
+    as.handleLine(taskStarted('task-1', 'mon-1'));
+    as.handleLine(taskNotification('task-1', 'stopped'));
+    expect(monitorCards(events, 'mon-1').some((c) => c.status === 'canceled')).toBe(true);
+    const before = monitorCards(events).length;
+
+    as.handleLine(toolResult('mon-1', 'Monitor started (task task-1)'));
+
+    expect(monitorCards(events)).toHaveLength(before);
+    expect(monitorCards(events).some((c) => c.status === 'completed')).toBe(false);
+  });
+
+  it('★ 带 watchId 但映射已删：不按「唯一在跑」兜底（A 的迟到事件不得挂到 B）', () => {
+    const { as, events } = makeAdapter();
+    as.handleLine(toolUse('mon-1', { description: 'mon A', command: 'a' }));
+    as.handleLine(toolUse('mon-2', { description: 'mon B', command: 'b' }));
+    as.handleLine(taskStarted('task-a', 'mon-1'));
+    as.handleLine(taskNotification('task-a', 'completed'));
+    const before = monitorCards(events, 'mon-2').length;
+
+    // A 已终态、映射已删；此刻只剩 B 在跑，不能把 A 的事件挂到 B。
+    as.handleLine(monitorEvent('task-a', '<task-notification><event>A late line</event></task-notification>'));
+
+    expect(monitorCards(events, 'mon-2')).toHaveLength(before);
+    expect(monitorCards(events, 'mon-2').some((c) => c.content?.monitor?.lastEvent === 'A late line')).toBe(false);
+  });
+
+  it('★ task_started 的 monitor 命名族：即使没有卡也绝不进 asyncTaskIds', () => {
+    const { as } = makeAdapter();
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'task-x',
+      tool_use_id: 'ghost-mon',
+      task_type: 'local_monitor',
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'task-y',
+      tool_use_id: 'ghost-shell',
+      shell_kind: 'monitor',
+    }));
+    expect(as.asyncTaskIds.has('ghost-mon')).toBe(false);
+    expect(as.asyncTaskIds.has('ghost-shell')).toBe(false);
   });
 });

@@ -72,6 +72,7 @@ import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { builtinAgentEnvOverrides, builtinAgentSwitchKey, engineBuiltinAgent, engineBuiltinAgents } from '@shared/subagentPresets';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { stripGatewaySegments } from '@shared/modelName';
+import { normalizeSkillProposals } from '@shared/skillProposal';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import {
@@ -140,7 +141,7 @@ const KNOWN_CLAUDE_TOOLS: ReadonlySet<string> = new Set([
   'Projects', 'EnterPlanMode', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList',
   'Workflow', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup',
   'RemoteTrigger', 'ShowOnboardingRolePicker', 'OfferChromeSetup',
-  'ReadNotifications', 'Monitor', 'ProposeSkills', 'ProposeGoal', 'Artifact',
+  'ReadNotifications', 'Monitor', 'ProposeSkills', 'propose_skills', 'ProposeGoal', 'Artifact',
   'PushNotification', 'EnterWorktree', 'ExitWorktree', 'SendUserMessage', 'Brief',
   'ListAgents', 'TeamCreate', 'TeamDelete', 'KillShell', 'KillBash', 'MultiEdit',
   'NotebookRead', 'ListPeers', 'SendMessage', 'Skill', 'WaitForMcpServers',
@@ -904,6 +905,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emittedToolIds.clear();
     this.toolProgressSeen.clear();
     this.toolSummarySeen.clear();
+    this.retryToolUses.clear();
     // goal 权威面按进程代际重新学习：新 CLI 可能升/降级（旧版不推 active_goal），
     // 不能把上一代的能力结论外推。
     this.goalAuthority = false;
@@ -1061,6 +1063,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emittedToolIds.clear();
     this.toolProgressSeen.clear();
     this.toolSummarySeen.clear();
+    this.retryToolUses.clear();
     this.requestInFlight = false;
     // 内部命令挂账同组清（会话销毁后不存在「迟到回执」这回事）。
     this.staleInternalResults.length = 0;
@@ -2004,6 +2007,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emittedToolIds.clear();
     this.toolProgressSeen.clear();
     this.toolSummarySeen.clear();
+    this.retryToolUses.clear();
     this.turnHeld = false;
     if (!activeTurn) this.heldDurationMs = 0;
     this.staleInternalResults.length = 0;
@@ -2484,9 +2488,15 @@ export class ClaudeAdapter implements EngineAdapter {
     clearTimeout(this.goalCompletionTimer);
     this.goalCompletionTimer = undefined;
     this.goalHookBroken = false;
+    // 续跑真的发生 = 机制仍在工作：blocked 标签作废、回到 active；暂停意图仍优先
+    //（暂停期的续跑会走下面的 interrupt 掐断，不能把状态翻回 active）。
+    if (!this.goalPauseRequested) {
+      if (!this.goalResumedAt) this.goalResumedAt = Date.now();
+    }
     // 续跑 init 到达：更新 goal 用量快照（本地累计）。
     this.goal = {
       ...this.goal,
+      ...(this.goalPauseRequested ? {} : { status: 'active' as const }),
       tokensUsed: this.goalTokensAccum,
       timeUsedSeconds: this.goalTimeSeconds(),
     };
@@ -2930,7 +2940,9 @@ export class ClaudeAdapter implements EngineAdapter {
     const clearedRetry = retry ? false : this.retryToolUses.delete(toolUseId);
     if (retry) this.retryToolUses.add(toolUseId);
     if (!elapsedChanged && !retry && !clearedRetry) return;
-
+    // 后台卡标记：outputDuration 只对未带 background 的过程帧推进调用边界
+    //（后台任务不阻塞下一次 LLM 调用；漏标会把下一段输出时长算短、Rate 虚高）。
+    const isBg = this.bgTaskToolUses.has(toolUseId) || this.bgSniffedToolUses.has(toolUseId);
     const card = buildToolCard({
       turnId: this.turnId,
       toolCallId: toolUseId,
@@ -2938,6 +2950,7 @@ export class ClaudeAdapter implements EngineAdapter {
         ...(elapsedChanged ? { elapsedMs: elapsedSec * 1000 } : {}),
         ...(retry ? { retry } : {}),
         ...(clearedRetry ? { retry: undefined } : {}),
+        ...(isBg ? { background: true } : {}),
       },
     });
     if (card) this.emit(card);
@@ -2946,14 +2959,24 @@ export class ClaudeAdapter implements EngineAdapter {
   /** 子代理重试微标：中性呈现（重试 ≠ 失败，不借用错误色）。 */
   private emitToolRetry(toolCallId: string, retry: NonNullable<ToolCallContent['retry']>): void {
     this.retryToolUses.add(toolCallId);
-    const card = buildToolCard({ turnId: this.turnId, toolCallId, content: buildToolContent({ retry }) });
+    const isBg = this.bgTaskToolUses.has(toolCallId) || this.bgSniffedToolUses.has(toolCallId);
+    const card = buildToolCard({
+      turnId: this.turnId,
+      toolCallId,
+      content: buildToolContent({ retry, ...(isBg ? { background: true } : {}) }),
+    });
     if (card) this.emit(card);
   }
 
   /** 重试已恢复：显式清掉卡上的 retry 键（content 浅合并不移除缺键）。 */
   private clearToolRetry(toolCallId: string): void {
     if (!this.retryToolUses.delete(toolCallId)) return;
-    const card = buildToolCard({ turnId: this.turnId, toolCallId, content: { retry: undefined } });
+    const isBg = this.bgTaskToolUses.has(toolCallId) || this.bgSniffedToolUses.has(toolCallId);
+    const card = buildToolCard({
+      turnId: this.turnId,
+      toolCallId,
+      content: { retry: undefined, ...(isBg ? { background: true } : {}) },
+    });
     if (card) this.emit(card);
   }
 
@@ -3486,6 +3509,13 @@ export class ClaudeAdapter implements EngineAdapter {
       this.bgTaskTitles.delete(monitorToolUseId);
       this.asyncTaskIds.delete(monitorToolUseId);
       this.stopOutputPolling(monitorToolUseId);
+      // 终态可能**早于**派发回执（task_notification → tool_result）：登记 tombstone，
+      // 让迟到的回执被 emitToolResult 的回执支路吞掉，不把 canceled/failed 翻成 completed。
+      this.bgReceiptTombstones.add(monitorToolUseId);
+      if (this.bgReceiptTombstones.size > 64) {
+        const oldest = this.bgReceiptTombstones.values().next().value;
+        if (oldest !== undefined) this.bgReceiptTombstones.delete(oldest);
+      }
       const statusRaw = str(ev.status);
       const stopped = statusRaw === 'stopped';
       const failed = statusRaw === 'failed';
@@ -3493,15 +3523,28 @@ export class ClaudeAdapter implements EngineAdapter {
       const lines = summary.split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean);
       if (lines.length) monitorEntry.eventCount += lines.length;
       const events = [...(monitorEntry.monitor.events ?? []), ...lines].slice(-50);
+      // 终态耗时在**主进程**定格（远端投影不再拿手机时钟减 startedAt）。
+      const elapsedMs =
+        monitorEntry.monitor.elapsedMs ??
+        (monitorEntry.monitor.startedAt !== undefined
+          ? Math.max(0, Date.now() - monitorEntry.monitor.startedAt)
+          : undefined);
       const updated: MonitorTaskView = {
         ...monitorEntry.monitor,
+        ...(elapsedMs !== undefined ? { elapsedMs } : {}),
         ...(lines.length
           ? { eventCount: monitorEntry.eventCount, lastEvent: events.at(-1), events }
           : { eventCount: monitorEntry.eventCount }),
       };
       // Monitor 已真实运行到终态：completed/failed/stopped 都走 settle（终止快照），
       // 卡面再按 stopped→canceled、failed→failed 区分；revoke 只留给「根本没跑起来」。
-      this.bg.settle({ key: monitorToolUseId, title: monitorEntry.title, onUnderflow: 'ignore' });
+      this.bg.settle({
+        key: monitorToolUseId,
+        title: monitorEntry.title,
+        onUnderflow: 'ignore',
+        // Monitor 终态不会自起接续回合：不进 pending（否则完成语义空等 30s）。
+        expectContinuation: false,
+      });
       const card = buildToolCard(
         {
           turnId: this.turnId,
@@ -3510,7 +3553,12 @@ export class ClaudeAdapter implements EngineAdapter {
           toolKind: 'other',
           toolName: 'Monitor',
           status: stopped ? 'canceled' : failed ? 'failed' : 'completed',
-          content: buildToolContent({ monitor: updated, ...(summary ? { text: summary } : {}) }),
+          content: buildToolContent({
+            monitor: updated,
+            // 事件帧挂过 background:true，终态必须显式翻回（浅合并不会自动清）。
+            background: false,
+            ...(summary ? { text: summary } : {}),
+          }),
         },
         { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
       );
@@ -3671,9 +3719,9 @@ export class ClaudeAdapter implements EngineAdapter {
       str(value?.taskId) ??
       str(value?.task_id);
     let toolUseId = watchId ? this.monitorTaskIdToToolUse.get(watchId) : undefined;
-    // 线网不带 id 时：只有**唯一**在跑的 Monitor 才能无歧义归属；多路并发必须丢弃
-    // （宁可少一条事件，绝不把 A 的输出挂到 B 的卡上）。
-    if (!toolUseId && this.monitorCards.size === 1) {
+    // **仅线网完全不带 id** 时才允许按「唯一在跑」归属：带 id 但映射已随终态删除
+    // （A 结束、B 仍在跑）时按唯一性兜底会把 A 的迟到事件挂到 B 的卡上。
+    if (!toolUseId && !watchId && this.monitorCards.size === 1) {
       toolUseId = this.monitorCards.keys().next().value;
     }
     const entry = toolUseId ? this.monitorCards.get(toolUseId) : undefined;
@@ -3705,8 +3753,10 @@ export class ClaudeAdapter implements EngineAdapter {
           title: entry.title,
           toolKind: 'other',
           toolName: 'Monitor',
-          status: 'in_progress',
-          content: buildToolContent({ monitor: entry.monitor }),
+          // **不带 status**：卡已 in_progress，重复带 in_progress 会让 SessionManager
+          // 把它当成「新工具开始」清空 turnText（监控事件很频繁，正文会被截碎）；
+          // 后台标记让 outputDuration 不把事件帧当 LLM 调用边界。
+          content: buildToolContent({ monitor: entry.monitor, background: true }),
         },
         { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
       );
@@ -4058,9 +4108,18 @@ export class ClaudeAdapter implements EngineAdapter {
     if (had) log.info('engine.claude', 'background ledger reset', { reason });
   }
 
-  /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。 */
+  /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。
+   *  **Monitor 只计「引擎活性」不计「回合未消停」**：长驻观察可跑 30 分钟（persistent
+   *  型到会话结束），若按普通后台任务挂起回合完成语义，统计行/完成通知/队列派发
+   *  会被整段监控期压住。它仍占 `alive` —— SessionManager 的 canSuspendAdapter
+   *  据此保住引擎进程，监控不会被空闲回收杀掉。 */
   private hasBackgroundPending(): boolean {
-    return this.bg.hasPending();
+    if (this.bg.pending > 0) return true;
+    let aliveMonitors = 0;
+    for (const id of this.monitorCards.keys()) {
+      if (this.bg.isAlive(id)) aliveMonitors += 1;
+    }
+    return this.bg.alive > aliveMonitors;
   }
 
   /** 进程退出时收敛仍开着的子代理卡与后台命令卡（后台任务随引擎进程陪葬，
@@ -4108,8 +4167,14 @@ export class ClaudeAdapter implements EngineAdapter {
       this.bgSniffedToolUses.delete(id);
       this.bgTaskToolUses.delete(id);
       this.bgTaskTitles.delete(id);
+      // 取消 = 任务没跑完，用 revoke（不发「已完成」公告）减记存活数；
       // 不在这里 settle：调用方随后会 resetBackgroundLedger/quietReset 归零，
       // 逐卡 settle 会发 terminated，造成「取消也播报后台任务已完成」的假报喜。
+      this.bg.revoke(id);
+      const elapsedMs =
+        entry.monitor.elapsedMs ??
+        (entry.monitor.startedAt !== undefined ? Math.max(0, Date.now() - entry.monitor.startedAt) : undefined);
+      const monitor = elapsedMs !== undefined ? { ...entry.monitor, elapsedMs } : entry.monitor;
       const card = buildToolCard(
         {
           turnId: this.turnId,
@@ -4118,7 +4183,7 @@ export class ClaudeAdapter implements EngineAdapter {
           toolKind: 'other',
           toolName: 'Monitor',
           status: 'canceled',
-          content: buildToolContent({ monitor: entry.monitor }),
+          content: buildToolContent({ monitor, background: false }),
         },
         { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
       );
@@ -4669,7 +4734,12 @@ export class ClaudeAdapter implements EngineAdapter {
         if (isError) {
           this.bg.revoke(id);
         } else {
-          this.bg.settle({ key: id, title: monitorEntry.title, onUnderflow: 'ignore' });
+          this.bg.settle({
+            key: id,
+            title: monitorEntry.title,
+            onUnderflow: 'ignore',
+            expectContinuation: false,
+          });
         }
         const card = buildToolCard(
           {
@@ -4679,7 +4749,7 @@ export class ClaudeAdapter implements EngineAdapter {
             toolKind: 'other',
             toolName: 'Monitor',
             status: isError ? 'failed' : 'completed',
-            content: buildToolContent({ monitor: updated, text: content }),
+            content: buildToolContent({ monitor: updated, background: false, text: content }),
           },
           { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
         );
@@ -5052,6 +5122,15 @@ export class ClaudeAdapter implements EngineAdapter {
     const toolName = String(request.tool_name ?? '');
     const input = request.input;
     const isExitPlan = /^exit_?plan_?mode$/i.test(toolName);
+    // ProposeSkills 防御性放行：headless（`-p`）实测走普通 tool_use、CLI 自产
+    // tool_result（"Shown N skill proposal(s)… do not wait…"），**不发** can_use_tool；
+    // 若某版本改走审批通道，也绝不能 park 成权限卡（用户看不到提案、回合卡死）——
+    // 直接 allow 并留审计，审核动作交给卡内的保存入口。
+    if (isSkillProposalTool(toolName)) {
+      compatAudit.record('claude', 'protocol-mismatch', 'can_use_tool:propose_skills', request);
+      this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
+      return;
+    }
     // AskUserQuestion = 模型结构化提问（1-4 问，选项 2-4 个 + Other 自定义）：
     // 交互模式（含 yolo）一律出提问卡 —— 提问不是权限门，bypassPermissions 的
     // CLI 也照常发 can_use_tool（探针实测）；yolo 自动放行会让模型收到空答案
@@ -5941,6 +6020,8 @@ export class ClaudeAdapter implements EngineAdapter {
 
 /** Claude 工具名 → 统一 toolKind（与 kimi/codex 同口径，供渲染层折叠分组）。 */
 function mapToolKind(name: string): string {
+  // 技能提案同样必须先于通用词表：它要在渲染层分派到专属审核卡，不能被归成 other。
+  if (isSkillProposalTool(name)) return 'skill_proposal';
   // 评审结论必须先于 `includes('find')` 判定：`reportfindings` 含 "find"，
   // 否则会被归成 search，既误导折叠分组也丢失专属卡分派。
   if (isReviewTool(name)) return 'review';
@@ -5971,6 +6052,12 @@ function isReviewTool(name: string): boolean {
   return /^report_?findings$/i.test(name);
 }
 
+/** 技能提案工具（2.1.296）：线网工具名 `propose_skills`，SDK 类型名 `ProposeSkills`
+ *  （`ProposeSkillsTool` 形态一并认）。 */
+function isSkillProposalTool(name: string): boolean {
+  return /^propose_?skills(?:tool)?$/i.test(name);
+}
+
 
 
 /** 从工具参数提取展示主体（命令行 / 文件路径 / 查询词）。 */
@@ -5988,6 +6075,12 @@ function toolSubject(name: string, input: Record<string, unknown>): string | und
   if (isReviewTool(name)) {
     const n = Array.isArray(input.findings) ? input.findings.length : 0;
     return n > 0 ? `${n} findings` : undefined;
+  }
+  // ProposeSkills：多条取条数，单条取技能名（专属卡另有卡头；此处是通用行兜底）。
+  if (isSkillProposalTool(name)) {
+    const view = normalizeSkillProposals(input);
+    if (!view) return undefined;
+    return view.items.length > 1 ? `${view.items.length} skill proposals` : view.items[0]!.name;
   }
   if (kind === 'execute') return str(input.command) ?? str(input.cmd);
   const known = str(input.file_path) ?? str(input.path) ?? str(input.notebook_path) ?? str(input.pattern) ?? str(input.query) ?? str(input.url);
@@ -6055,6 +6148,12 @@ function toolInputContent(name: string, input: Record<string, unknown>): ToolCal
     if (!items.length && !level) return undefined;
     return buildToolContent({ findings: { ...(level ? { level } : {}), items } });
   }
+  // ProposeSkills：结构化技能提案（专属审核卡渲染；skillMd 全文保留、不截断）。
+  // CLI 的 tool_result 只是固定回执文本，不承载提案正文 —— 数据面只能从这里来。
+  if (isSkillProposalTool(name)) {
+    const view = normalizeSkillProposals(input);
+    return view ? buildToolContent({ skillProposals: view }) : undefined;
+  }
   // ProposeGoal：条件原文作为卡片正文（审批卡之外留一份可回看的记录）。
   if (isGoalProposalTool(name)) {
     const condition = str(input.condition)?.trim();
@@ -6100,7 +6199,13 @@ function toolInputContent(name: string, input: Record<string, unknown>): ToolCal
   // 白名单守卫：只带 command（命令卡原文）的 content 必须放行，否则命令卡的 command
   // 会被这里丢掉（Bash 卡不再预置 text 预览后就只剩 command）。
   return content &&
-    (content.text || content.diff || content.command || content.taskPrompt || content.subagent?.agentType || content.findings)
+    (content.text ||
+      content.diff ||
+      content.command ||
+      content.taskPrompt ||
+      content.subagent?.agentType ||
+      content.findings ||
+      content.skillProposals)
     ? content
     : undefined;
 }

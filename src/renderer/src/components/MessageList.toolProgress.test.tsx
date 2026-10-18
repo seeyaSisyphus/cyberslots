@@ -1,0 +1,165 @@
+// @vitest-environment jsdom
+/**
+ * 工具卡进度 / 组摘要的渲染锚点（claude tool_progress / tool_use_summary）：
+ *  ① 进行中工具卡显示引擎自报耗时（≥2s 才出现；终态不显示）；
+ *  ② 工具组的引擎摘要渲染在组头第二行（折叠态与进行中都可见）；
+ *  ③ 摘要缺失时不留空槽。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { UnifiedMessage } from '@shared/types';
+
+import MessageList from './MessageList';
+
+const mockChat = vi.hoisted(() => ({
+  sessions: [{ id: 's1', status: 'running' as const }],
+  sending: {},
+  dispatching: {},
+  visionProgress: {},
+  settings: {},
+  undoing: {},
+}));
+
+const mockChatState = new Proxy(mockChat, {
+  get(target, prop) {
+    if (prop in target) return Reflect.get(target, prop);
+    return {};
+  },
+});
+
+vi.mock('../store/chatStore', () => {
+  const useChatStore = (selector: (s: typeof mockChatState) => unknown): unknown => selector(mockChatState);
+  useChatStore.getState = (): typeof mockChatState => mockChatState;
+  return { useChatStore };
+});
+
+vi.mock('../store/raceStore', () => ({
+  useRaceStore: (selector: (s: { races: Record<string, never> }) => unknown): unknown => selector({ races: {} }),
+}));
+
+const roots: Root[] = [];
+
+async function mount(ui: React.ReactElement): Promise<HTMLDivElement> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  roots.push(root);
+  await act(async () => {
+    root.render(ui);
+  });
+  return container;
+}
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  document.body.innerHTML = '';
+  vi.useRealTimers();
+});
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  // 回合统计行的费用查询走 preload 桥：jsdom 里给最小替身。
+  (window as unknown as { cyberslots: unknown }).cyberslots = {
+    turnUsageCosts: async () => [],
+  };
+});
+
+function user(id: string): UnifiedMessage {
+  return { kind: 'user', id, turnId: 1, text: 'go', createdAt: 1000 } as UnifiedMessage;
+}
+
+type ToolContent = Extract<UnifiedMessage, { kind: 'tool_call' }>['content'];
+
+function shell(id: string, status: 'in_progress' | 'completed', content: ToolContent): UnifiedMessage {
+  return {
+    kind: 'tool_call',
+    id,
+    turnId: 1,
+    toolCallId: id,
+    title: 'npm test',
+    toolKind: 'execute',
+    status,
+    createdAt: 2000,
+    content,
+  };
+}
+
+describe('工具卡进度与组摘要渲染', () => {
+  it('进行中 shell 卡显示引擎耗时（12s）；<2s 不显示', async () => {
+    const container = await mount(
+      <MessageList
+        sessionId="s1"
+        messages={[
+          user('u1'),
+          shell('t1', 'in_progress', { command: 'npm test', elapsedMs: 12_000 }),
+          shell('t2', 'in_progress', { command: 'sleep 1', elapsedMs: 1_000 }),
+        ]}
+      />,
+    );
+    const text = container.textContent ?? '';
+    expect(text).toContain('Running');
+    expect(text).toContain('12s');
+    // 不能写 `not.toContain('1s')`：'12s' 含 '1s' 子串，恒假红/假绿（本文件既有缺陷）。
+    expect(text).not.toMatch(/\b1s\b/);
+  });
+
+  it('终态不显示耗时（避免把最后一帧秒值当成精确耗时）', async () => {
+    // 同组再放一条进行中工具，强制走 ActivityWindow/CompactRow 渲染路径 ——
+    // 只有终态卡时走 ToolSummary，`running` 守卫根本不会被执行（假绿）。
+    const container = await mount(
+      <MessageList
+        sessionId="s1"
+        messages={[
+          user('u1'),
+          shell('t1', 'completed', { command: 'npm test', elapsedMs: 12_000 }),
+          shell('t2', 'in_progress', { command: 'npm run dev', elapsedMs: 5_000 }),
+        ]}
+      />,
+    );
+    const text = container.textContent ?? '';
+    expect(text).toContain('5s');
+    expect(text).not.toContain('12s');
+  });
+
+  it('进行中工具组：摘要渲染在组头第二行', async () => {
+    const container = await mount(
+      <MessageList
+        sessionId="s1"
+        messages={[
+          user('u1'),
+          shell('t1', 'in_progress', { command: 'npm test', elapsedMs: 5_000, groupSummary: '跑测试并修了两个用例' }),
+        ]}
+      />,
+    );
+    const summary = container.querySelector('[data-tool-group-summary]');
+    expect(summary?.textContent).toBe('跑测试并修了两个用例');
+  });
+
+  it('已收口工具组：摘要同样可见（折叠态第二行）', async () => {
+    const container = await mount(
+      <MessageList
+        sessionId="s1"
+        messages={[
+          user('u1'),
+          shell('t1', 'completed', { command: 'npm test', text: 'ok', groupSummary: '跑测试并修了两个用例' }),
+        ]}
+      />,
+    );
+    const summary = container.querySelector('[data-tool-group-summary]');
+    expect(summary?.textContent).toBe('跑测试并修了两个用例');
+  });
+
+  it('无摘要时不留空槽', async () => {
+    const container = await mount(
+      <MessageList sessionId="s1" messages={[user('u1'), shell('t1', 'in_progress', { command: 'npm test', elapsedMs: 5_000 })]} />,
+    );
+    expect(container.querySelector('[data-tool-group-summary]')).toBeNull();
+  });
+});

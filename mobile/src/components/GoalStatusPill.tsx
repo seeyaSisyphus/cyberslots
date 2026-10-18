@@ -7,7 +7,7 @@
  * 直达桌面主进程，与桌面 GoalBar 同语义；编辑经 onEdit 回调回填输入框并进目标模式。
  */
 import { useEffect, useState } from 'react';
-import { Check, Pause, Pencil, Play, Target, Trash2 } from 'lucide-react';
+import { Check, CircleAlert, Pause, Pencil, Play, Target, Trash2 } from 'lucide-react';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { cleanGoalObjective } from '@shared/goal';
 import { useT } from '../i18n';
@@ -181,7 +181,7 @@ export default function GoalStatusPill({
         <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
           {t(STATUS_KEY[goal.status] ?? 'goalPillActive')}
         </span>
-        {/* 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义，紧随状态呈现。
+        {/* 轮次进度（dsh / claude）：引擎侧自动续跑的唯一进度语义，紧随状态呈现。
             总轮次上限为引擎内部 cap，不占主行空间，仅显示当前轮次。
             使用 font-sans tabular-nums 避免 monospace 对中文字形的基线偏移失真。 */}
         {(goal.roundsStarted !== undefined || goal.maxGoalRounds !== undefined) && (
@@ -218,12 +218,26 @@ export default function GoalStatusPill({
           setDeleteOpen(true);
         }, true)}
       </div>
+      {/* 引擎自报的「上次评估未通过」原因（claude active_goal.last_reason）：
+          只在 active 时存在，是「还在推进」的状态说明而非终态；单行截断，
+          完整原因进目标详情弹框（点目标正文）。 */}
+      {goal.lastReason && (
+        <div className="flex items-center gap-1 px-3 pb-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+          <CircleAlert size={11} className="shrink-0" />
+          <span className="shrink-0">{t('goalPillLastReason')}</span>
+          <span className="min-w-0 flex-1 truncate">{goal.lastReason}</span>
+        </div>
+      )}
       {/* 目标内容弹框：**只读展示**（无「复制正文」按钮）—— 目标正文已在 rail 与弹框
           里完整可见，复制入口属冗余；弹框只需「关闭」一个动作；纯查看禁用背景毛玻璃模糊（保持底层对话清晰可见）。 */}
       <ConfirmDialog
         open={detailOpen}
         title={t('goalDetailTitle')}
-        message={cleanObjective}
+        message={
+          goal.lastReason
+            ? `${cleanObjective}\n\n${t('goalPillLastReason')}${goal.lastReason}`
+            : cleanObjective
+        }
         cancelLabel={t('close')}
         portal
         backdropBlur={false}

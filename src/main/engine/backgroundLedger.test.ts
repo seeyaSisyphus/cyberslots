@@ -34,6 +34,20 @@ describe('backgroundLedger 不变量', () => {
     expect(events.map((e) => e.change)).toEqual(['started', 'terminated', 'reset']);
   });
 
+  it('★ expectContinuation:false：终态只减 alive，不产生待接续 pending（Monitor 口径）', () => {
+    const { ledger, events } = makeLedger({ pendingChannel: true, pendingTtlMs: 30_000 });
+    ledger.register('m');
+    ledger.settle({ key: 'm', onUnderflow: 'ignore', expectContinuation: false });
+    expect(ledger.alive).toBe(0);
+    expect(ledger.pending).toBe(0);
+    expect(events.at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 0 });
+
+    // 缺省档不变：普通后台任务终态仍进 pending（等引擎自起的接续回合认领）。
+    ledger.register('a');
+    ledger.settle({ key: 'a', onUnderflow: 'ignore' });
+    expect(ledger.pending).toBe(1);
+  });
+
   it('alive 地板不为负：重复终态 / 无登记终态都不产生负数', () => {
     const { ledger, events } = makeLedger({ pendingChannel: true });
     // 无登记终态：补偿档照减不下溢

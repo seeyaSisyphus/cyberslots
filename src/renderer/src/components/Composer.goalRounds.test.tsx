@@ -143,4 +143,26 @@ describe('GoalBar · 轮次显示', () => {
     const { container } = mount();
     expect(container.textContent).toContain('1:05');
   });
+
+  // ★ claude 权威面（active_goal.iterations）：没有 maxGoalRounds 也要显示轮次，
+  // 且计数 tip 不能退化成重复的「第 N 轮」——claude 的 tokensUsed 只有这一个出口。
+  it('★ claude 有 roundsStarted、无上限：显示第 N 轮，tip 给 tokens/预算', async () => {
+    setGoal(base({ roundsStarted: 3, tokensUsed: 1234, tokenBudget: 50000 }));
+    const { container } = mount();
+    expect(container.textContent).toContain('第 3 轮');
+    const tip = await hoverIcon(container);
+    expect(tip).toContain('1.2k');
+    expect(tip).toContain('预算');
+  });
+
+  // ★ 上次评估未通过的原因（active_goal.last_reason）：第二行展示，不是终态。
+  it('★ lastReason：第二行展示原因原文', () => {
+    setGoal(base({ roundsStarted: 2, lastReason: '仍有 2 个测试失败' }));
+    const { container } = mount();
+    expect(container.textContent).toContain('上次未达成：');
+    expect(container.textContent).toContain('仍有 2 个测试失败');
+    // 不是 blocked：状态行仍是进行态（桌面文案为「Goal 模式」），暂停按钮仍在
+    expect(container.textContent).toContain('Goal 模式');
+    expect(container.textContent).not.toContain('已阻塞');
+  });
 });

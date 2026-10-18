@@ -74,3 +74,10 @@
 - **「任务 id 带代际，终态粘滞才不会吞掉下一次同名派发」**。
 - **「原生台账上报过（structuralRevision > 0）就不再回落消息派生」**。
 - **「隐藏记忆只认活跃任务的结构签名：进度不重现，新任务/状态跃迁才重现」**。
+
+## 九、二轮审核收口（2026-10-18，契约 423）
+
+- **活性与完成语义分离（`src/main/engine/backgroundLedger.ts` / `ClaudeAdapter.ts`）** —— Monitor 是长驻观察任务，进共享账本只应为「保住引擎进程不被空闲回收」；若按普通后台任务挂起回合完成，`turn.ended.backgroundPending=true` 会持续整段监控期（最长 30 分钟），压住完成通知、统计行与队列派发。`BackgroundLedger.settle()` 新增 `expectContinuation?: boolean`（缺省 true）：Monitor 终态传 `false`，只减 `alive`、不进 `pending`（不再空等 30s TTL）；`hasBackgroundPending()` 改为「`pending > 0` 或有非 Monitor 存活任务」，Monitor-only 存活不算回合未消停；取消路径 `bg.revoke()` 减记（不发「已完成」公告）。
+- **事件与回执（`ClaudeAdapter.ts`）** —— 监控事件 upsert **不带 `status:'in_progress'`**（重复 in_progress 会被 SessionManager 当成新工具开始、清空回合正文累计），并带 `background:true` 让 outputDuration 不把事件帧当 LLM 调用边界；终态/取消卡显式 `background:false` 翻回。终态可能早于派发回执：登记 `bgReceiptTombstones`，迟到回执不把 canceled/failed 翻成 completed。「唯一在跑」兜底**仅当 wire 完全不带 id** 时生效（带 id 但映射已删时不得把 A 的事件挂到 B）。
+- **跨端投影（`settingsProjection.ts` / `shared/remote.ts` / `mobile/.../TurnParts.tsx`）** —— 远端 `RemoteMonitorView` 只下发主进程算好的 `elapsedMs`（运行中按主进程时钟外推，终态由适配器定格），**`startedAt` 从类型与投影移除**（契约 347，禁止手机时钟减主进程时间戳）；事件尾部原样下发适配器已有界的 50 条，不再裁成 20 条/2k 字符（数据层不截断）；手机端 Monitor 复制按钮补齐 `h-7 w-7` 触控目标。
+- **验证** —— `ClaudeAdapter.monitor.test.ts` 21 例、`ClaudeAdapter.toolProgress.test.ts` 17 例、`backgroundLedger.test.ts` 全绿；`settingsProjection.test.ts` 新增「startedAt 不下发 / 终态定格 / 事件原样」3 例；`npm run typecheck` 三配置通过。**已知限制**：Monitor 若始终没有 `task_notification`，账本 `alive` 会保留到进程重建（回合完成/队列已不受影响，但空闲回收不会回收该引擎）；未加本地过期定时器，因为 `persistent` 型监控可能合法地跑过 `timeout_ms`，误杀风险更高。

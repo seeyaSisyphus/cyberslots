@@ -1,5 +1,13 @@
 # 4.12 引擎层
 
+- **Claude Code 2.1.296 Goal 权威状态与暂停/清除状态机（2026-10-18，功能设计遗漏补齐 + 设计收口，契约 423 / 424，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **背景与根因（功能设计遗漏）**：2.1.296 把 Goal 运行时升级为引擎侧权威面（顶层 `active_goal` + 模型工具 `ProposeGoal`），适配层仍只有本地推断 —— 干净收尾后 30s 无新 init 就猜完成、Stop hook 报错就猜 blocked；模型提议的目标既没有审批卡（真实通道是 `request_user_dialog`，不是 `can_use_tool`），又会在 auto/yolo 下被静默放行。另有两个状态机死路：暂停后的续跑 init 因「只认 active」永远进不到 interrupt 分支；手动清除后、`/goal clear` 落笔前，旧目标的续跑帧会把 GoalBar 重新点亮，随后 null 被误报「已达成」。
+  - **① 权威状态（`src/main/engine/claude/ClaudeAdapter.ts` / `src/shared/types.ts`）** —— `active_goal` 顶层帧（兼容 `system/active_goal` 信封）：`value` 非空建立/更新 goal（`condition`、`iterations → roundsStarted`、`last_reason → lastReason`），`null` 收 `complete`；**缺 `value` 键 ≠ null**（畸形帧只记 `parse-error`）；首帧到达置 `goalAuthority` 并关闭 30s 推断，仅 Stop hook 故障保留 blocked 兜底；换目标构造全新快照，同目标续跑缺 `iterations` 沿用上一帧；blocked 被续跑帧救回时恢复 active 并重启计时。
+  - **② ProposeGoal 审批（`request_user_dialog`）** —— 审批卡复用权限卡形态（标题「模型提议设定目标」、正文 `condition`）；批准回 `{approved:true}`、拒绝回 `{approved:false, explicit:true}`；无人值守直接拒绝；未知 `dialog_kind` 不回包、只记稳定指纹；`can_use_tool` 分支保留作防御。
+  - **③ 暂停 / 清除** —— 续跑 init 对 paused 状态同样进入处理并发 interrupt（连续 3 次仍自起升级 clear）；`clearedGoalObjective` tombstone 拦截引擎确认前的同目标残响；换目标 / 批准提议 / reset / spawn 清理 tombstone；`setGoal` 重设同文本目标显式清轮次与原因。
+  - **关键文件**：`src/main/engine/claude/ClaudeAdapter.ts`、`src/shared/types.ts`、`src/renderer/src/components/Composer.tsx`、`mobile/src/components/GoalStatusPill.tsx`、`src/main/engine/claude/ClaudeAdapter.goalAuthority.test.ts`。
+  - **验证** —— `npx vitest run src/main/engine/claude/` **18 文件 / 393 例全绿**；`npm run typecheck`（node / web / mobile + 全部门禁）通过；关键变异（删暂停路径 / tombstone / 推断定时器取消 / 批准清 tombstone）均按预期转红。**待用户实测**：暂停后引擎不再自起续跑；`/clear` 后旧目标不闪回；模型提议目标在任意权限档出审批卡。
+
 - **Claude Code 2.1.296 现有对接层适配 —— 运行时面审计 · 撤回/中断回执 · 终止原因 · 会话重置（2026-10-18，功能设计遗漏补齐，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
   - **背景与根因（功能设计遗漏）**：适配层按 2.1.220 协议校对，2.1.296 新增/变更的 `system/init` 面、`control_cancel_request`、`interrupt_receipt_v1`、`terminal_reason`、`turn_preempted`、`conversation_reset`、`api_retry` 等未被消费 —— 旧行为是「静默落到 `unknown-event`」或「按旧字段猜」，用户可见为审批卡悬挂、停止语义不准、`/clear` 后重启 resume 旧会话、重试无可见反馈。
   - **① `system/init` 运行时面审计（`src/main/engine/claude/ClaudeAdapter.ts`）** —— 每帧对比 `tools` / `capabilities` / `permissionMode` / `cwd` 与已登记集合，漂移只落 `compatAudit`（不改变行为）；跳过 `mcp__*` 动态工具，路径归一，同代去重。用途是把「CLI 升级后新增工具/能力位」变成可观察信号，而不是等用户报「消息少了半截」。

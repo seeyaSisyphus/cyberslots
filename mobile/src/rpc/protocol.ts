@@ -678,12 +678,12 @@ export interface RemoteTaskCardView {
 
 /** Claude Code Monitor 工具的监控任务视图（桌面 MonitorTaskView 同构投影）。
  *  手机端只读展示：目标、有界事件尾部、状态、超时。`target` 是命令原文/URL；
- *  投影层已把 events 限制为最近 20 条、单条 2k 字符。 */
+ *  `events` 原样下发（主进程已按 50 条有界，数据层不截断）。
+ *  **不带 startedAt**：耗时一律用主进程算好的 `elapsedMs`（契约 347，禁止跨机时钟）。 */
 export interface RemoteMonitorView {
   kind: 'command' | 'ws';
   target: string;
   timeoutMs: number;
-  startedAt?: number;
   elapsedMs?: number;
   eventCount?: number;
   lastEvent?: string;

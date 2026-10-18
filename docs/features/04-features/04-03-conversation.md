@@ -1,5 +1,12 @@
 # 4.3 对话流
 
+- **Claude 工具进度 / 组摘要（`tool_progress` / `tool_use_summary`，2026-10-18，功能设计遗漏补齐，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：2.1.296 新增的两种工具元数据帧此前未消费 —— 长工具卡看不到已耗时、子代理模型重试没有微标、一批工具调用结束后没有模型给出的一行摘要。
+  - **① 进度（`src/main/engine/claude/ClaudeAdapter.ts` / `src/shared/types.ts`）** —— `tool_progress` 的 `elapsed_time_seconds` 归一为 `content.elapsedMs`（整秒 → ms，24h 上限），只更新**进行中**卡面且不改 status/title；未知 / 已结束 id 一律丢弃（不凭空建 pending 卡）；子代理内部工具只把 `subagent_retry` 投到父卡；`heartbeat` / 同值帧不重绘；后台任务跨回合继续更新。
+  - **② 重试微标清键** —— 后续不带 `subagent_retry` 的帧显式写 `retry: undefined`（content 浅合并不移除缺键），重试恢复后徽标不再挂到任务结束；工具终态 / 回合起点 / reset / dispose 清账。
+  - **③ 组摘要（`@shared/turnFold` 的 `toolGroupSummary`）** —— `tool_use_summary` 挂到 `preceding_tool_use_ids` 命中的最后一条已发卡工具；摘要只写 `content.groupSummary`，绝不覆盖 `content.text` 结果正文；桌面折叠组头第二行与手机端同源读取，**两种载体都认**（桌面 `content.groupSummary`、手机远程投影顶层 `groupSummary`）。
+  - **④ 渲染** —— 桌面 `MessageList` 的 `CompactRow` 在进行中且 ≥2s 时显示耗时（终态不显示），活动窗与折叠组头显示摘要；手机 `TurnParts` 同构（`ToolLine` / `ActivityWindow` / `ToolSummary`）。
+  - **验证** —— `ClaudeAdapter.toolProgress.test.ts` 与 `MessageList.toolProgress.test.tsx` 定向全绿；`npm run typecheck` 通过；`'12s'` 子串断言等假绿已收口（词边界断言 + 强制走 `CompactRow`）。**待用户实测**：长命令进行中显示秒数、完成后消失；子代理重试徽标在恢复后消失；手机端折叠组第二行出现引擎摘要。
+
 - **代码评审卡（`ReportFindings`，2026-10-18，新增功能，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：Claude Code `/code-review` 通过 `ReportFindings` 一次性上报「文件 + 行号 + 缺陷摘要 + 失败场景 + 验证状态（`CONFIRMED` / `PLAUSIBLE`）+ 修复后处置（`outcome`）」。此前该工具落到通用 `ToolLine`（一行工具名 + 原始 JSON），且 `reportfindings` 含 `find` 子串被 `mapToolKind` 误判成 `search` —— 信息全在，但没法扫、没法跳、没法复制。
   - **① 数据面（`src/shared/types.ts` / `src/main/engine/toolCard.ts` / `src/main/engine/claude/ClaudeAdapter.ts`）** —— 新增 `ReviewFinding` / `ReviewFindings` 与 `ToolCallContent.findings`；适配器把 wire 的 `short_summary` / `failure_scenario` 归一为 camelCase，`verdict` / `outcome` 白名单校验，**数据层不截断**（40 条全收）；`mapToolKind` 在 `includes('find')` 之前判 `review`。
   - **② 桌面卡（`src/renderer/src/components/ReviewCard.tsx`）** —— 卡头「代码评审」+ `N 条发现` + `level` + `CONFIRMED/PLAUSIBLE` 计数；逐条 `file:line`（work 会话已完成时可点开变更面板 `requestChangePreview`）+ verdict/outcome/category 徽标 + `shortSummary || summary`，点摘要展开 `failureScenario` 全文；默认 5 条 + 「还有 N 条」；卡头复制整份 Markdown；空清单显示 `content.text` 兜底或「未发现问题」。

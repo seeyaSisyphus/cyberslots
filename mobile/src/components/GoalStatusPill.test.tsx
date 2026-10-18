@@ -189,6 +189,44 @@ describe('GoalStatusPill', () => {
     expect(dialogOverlay?.className).not.toContain('backdrop-blur');
    });
 
+  it('★ claude 权威面：无上限也显示轮次，并展示上次未达成原因', () => {
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({
+          objective: '修复全部测试', status: 'active', tokensUsed: 0, timeUsedSeconds: 5,
+          roundsStarted: 2, lastReason: '还有 2 个测试失败',
+        }),
+      },
+    });
+    const host = renderPill('s1');
+    expect(host.textContent).toContain('第 2 轮');
+    expect(host.textContent).toContain('上次未达成：');
+    expect(host.textContent).toContain('还有 2 个测试失败');
+  });
+
+  it('★ lastReason 进入目标详情弹框（手机端无 hover，完整原因只能在这里看）', () => {
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({
+          objective: '修复全部测试', status: 'active', tokensUsed: 0, timeUsedSeconds: 5,
+          roundsStarted: 2, lastReason: '还有 2 个测试失败',
+        }),
+      },
+    });
+    const host = renderPill('s1');
+    const titleBtn = host.querySelector('button[aria-label="修复全部测试"]');
+    expect(titleBtn).toBeTruthy();
+    act(() => {
+      titleBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    // 只认弹框内的正文：行内第二行也含原因，body 级断言会对「弹框漏带原因」假绿。
+    expect(dialog?.textContent).toContain('修复全部测试');
+    expect(dialog?.textContent).toContain('上次未达成：');
+    expect(dialog?.textContent).toContain('还有 2 个测试失败');
+  });
+
   it('★ 行内水平对齐规范：外层容器 items-center 且子文本统一 leading-[20px] 垂直居中对齐', () => {
     useRemoteStore.setState({
       runtimeBySession: {

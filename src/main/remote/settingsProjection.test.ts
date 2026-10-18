@@ -934,4 +934,48 @@ describe('toRemoteMessages Monitor 卡投影', () => {
     if (!outPlain || outPlain.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(outPlain.monitor).toBeUndefined();
   });
+
+  it('★ 运行中耗时由主进程外推；startedAt 不下发（禁止跨机时钟，契约 347）', () => {
+    const startedAt = Date.now() - 5_000;
+    const out = toRemoteMessages([
+      toolMsg({
+        toolKind: 'other',
+        toolName: 'Monitor',
+        status: 'in_progress',
+        content: { monitor: { kind: 'command', target: 'npm run dev', timeoutMs: 300_000, startedAt } },
+      }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.monitor?.elapsedMs).toBeGreaterThanOrEqual(4_000);
+    expect(out.monitor && 'startedAt' in out.monitor).toBe(false);
+  });
+
+  it('★ 终态耗时用适配器定格值，不按 now − startedAt 重新外推', () => {
+    const out = toRemoteMessages([
+      toolMsg({
+        toolKind: 'other',
+        toolName: 'Monitor',
+        status: 'completed',
+        content: { monitor: { kind: 'command', target: 'x', timeoutMs: 1000, startedAt: Date.now() - 60_000, elapsedMs: 12_000 } },
+      }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.monitor?.elapsedMs).toBe(12_000);
+  });
+
+  it('★ 事件尾部原样下发（不裁剪条数、不截断单条正文）', () => {
+    const events = Array.from({ length: 30 }, (_, i) => `line ${i}`);
+    const long = 'x'.repeat(3_000);
+    const out = toRemoteMessages([
+      toolMsg({
+        toolKind: 'other',
+        toolName: 'Monitor',
+        status: 'in_progress',
+        content: { monitor: { kind: 'command', target: 'x', timeoutMs: 1000, events: [...events, long], lastEvent: long } },
+      }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.monitor?.events).toHaveLength(31);
+    expect(out.monitor?.events?.at(-1)).toBe(long);
+  });
 });

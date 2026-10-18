@@ -163,3 +163,7 @@
 418. **会话重置帧的 id 语义与撤回回执契约（强制）**：`conversation_reset` 的 `new_conversation_id` 是**新 transcript 的 conversation id**，不是可 `--resume` 的 CLI session id（claude 2.1.296 探针实测 reset 帧 A ≠ 随后 init/result 的 B）；**严禁**写入 `engineSessionId` 或作重 spawn 锚点，会话号只由后续 `init` / `result` 的 `session_id` 回填，reset 期间清空持久化锚点并用本端新 UUID 承接重 spawn。`control_cancel_request` 撤回的 `control_request` **无回执**（协议明载），收卡时不得再发 `control_response`；撤回后仅当无其他待答权限/提问卡时才恢复回合看门狗。
 
 419. **跨引擎后台任务台账单一真源契约（强制）**：引擎适配器只上报事实（任务 id / kind / status / 终态来源），会话级 `BackgroundTaskRegistry` 是唯一台账与计数真源；rail、`background.status` 计数与 `backgroundPending` 必须由台账派生，**严禁**再从消息卡另算一套。**派发回执不得当终态**（契约 363 延伸）：`tool_result` / `details.async` 的 running 回执只置「已派发」，终态只认引擎终态事件，丢失时如实标 `lost`，**绝不伪造 `completed`**；任务 id 必须带派发代际（子代理含 `parentToolCallId`、异步作业含 `spawnGen`），防止 id 复用被终态粘滞吞掉。跨端只下发投影时刻的已流逝毫秒（`elapsedMs` / `settledAgoMs`），消费端按收帧锚点外推，**严禁**本地时钟减远端时间戳（契约 347/44）。
+
+423. **长驻观察型后台任务的「活性 / 完成」分离契约（强制）**：Monitor 等长驻观察任务在共享后台账本中**只计引擎活性、不计回合未消停** —— 终态不自起接续回合时必须 `settle({expectContinuation:false})`（只减 `alive`、不进 `pending`），适配器的 `backgroundPending` 不得把 Monitor-only 存活算作未消停；取消/退出用 `revoke` 减记，绝不播「已完成」。远端耗时只下发主进程投影时刻的 `elapsedMs`（运行中由主进程外推、终态定格），`startedAt` 不得下发，消费端严禁本地时钟相减（契约 347）。
+
+424. **引擎权威状态帧的缺键语义与本地清除意图契约（强制）**：引擎权威状态帧（如 claude `active_goal`）的**缺键 ≠ 空值** —— `value` 缺键是畸形帧，只能记 `parse-error`，不得按 null 收「达成」；权威面首帧到达即关闭本地静默推断，仅机制性故障（Stop hook 报错）保留兜底。本端主动清除后必须记录目标原文 tombstone：引擎确认 `null` 前同目标残响帧一律忽略，换目标 / 批准新提议 / reset / spawn 时清理，避免 GoalBar 闪回与随后的 null 被误报「已达成」。

@@ -189,8 +189,17 @@ export class BackgroundLedger {
    *   · `'ignore'`（codex 带上 key / opencode 不带）：终态事件不足以判定是否孤儿时
    *     `alive` 为 0 就整体空转，不误熄别人的「后台运行中」徽章 —— 代价是可能
    *     漏掉一次完成语义（由回合起点兜底收账补上）。
+   *
+   * `expectContinuation`（缺省 true）：该终态之后引擎是否会**自起接续回合**。
+   * Monitor 这类长驻观察任务结束时不会自起接续；若仍 `pending +1`，完成语义会被
+   * 空等 30s（TTL 到期才收敛）。显式 false = 只减 alive、不进 pending。
    */
-  settle(opts: { key?: string; title?: string; onUnderflow: 'compensate' | 'ignore' }): boolean {
+  settle(opts: {
+    key?: string;
+    title?: string;
+    onUnderflow: 'compensate' | 'ignore';
+    expectContinuation?: boolean;
+  }): boolean {
     const { key, onUnderflow } = opts;
     if (key !== undefined) {
       if (!this.live.delete(key)) return false;
@@ -199,7 +208,7 @@ export class BackgroundLedger {
       return false;
     }
     if (this.aliveCount > 0) this.aliveCount -= 1;
-    if (this.opts.pendingChannel) this.bumpPending();
+    if (this.opts.pendingChannel && opts.expectContinuation !== false) this.bumpPending();
     this.host.emit(this.snapshot('terminated', opts.title));
     return true;
   }
