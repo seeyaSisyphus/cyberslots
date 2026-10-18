@@ -8,7 +8,7 @@ import { EngineIcon } from './EngineIcon';
 import { Ic } from './TurnParts';
 import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
-import { baseName } from '@shared/format';
+import { baseName, splitPrefixEmoji } from '@shared/format';
 import { orbitStarPath } from '@shared/starGlyphs';
 import { useI18nStore, useT } from '../i18n';
 
@@ -706,27 +706,35 @@ export function SessionCard({
                   {/* 「正在做什么」一行（总控台同款语义）：执行中走双层流光
                       （activity-text，正文实色保 LCD 清晰）；等待操作琥珀、
                       出错红墨、被打断/完成弱墨。赛马衍生的 busy 只驱动轨道环，
-                      不让宿主的陈旧活动行流光（conversationBusy 才是真实回合）。 */}
-                  {digest?.activity && (
-                    <span
-                      className={`mt-1 block truncate text-[11.5px] ${conversationBusy && session.status !== 'awaiting' ? 'activity-text' : ''}`}
-                      data-text={digest.activity}
-                      style={
-                        conversationBusy && session.status !== 'awaiting'
-                          ? undefined
-                          : {
-                              color:
-                                session.status === 'error'
-                                  ? 'var(--err)'
-                                  : session.status === 'awaiting'
-                                    ? 'var(--warn)'
-                                    : 'var(--ink-faint)',
-                            }
-                      }
-                    >
-                      {digest.activity}
-                    </span>
-                  )}
+                      不让宿主的陈旧活动行流光（conversationBusy 才是真实回合）。
+                      前缀 emoji 独立渲染，避免 background-clip:text 遮罩将彩色 emoji 整体闪黑。 */}
+                  {digest?.activity && (() => {
+                    const { emoji, text: actText } = splitPrefixEmoji(digest.activity);
+                    const isStreaming = conversationBusy && session.status !== 'awaiting';
+                    return (
+                      <span className="mt-1 flex min-w-0 items-center text-[11.5px]">
+                        {emoji && <span className="mr-1 shrink-0 select-none">{emoji}</span>}
+                        <span
+                          className={`min-w-0 truncate ${isStreaming ? 'activity-text' : ''}`}
+                          data-text={actText}
+                          style={
+                            isStreaming
+                              ? undefined
+                              : {
+                                  color:
+                                      session.status === 'error'
+                                        ? 'var(--err)'
+                                        : session.status === 'awaiting'
+                                          ? 'var(--warn)'
+                                          : 'var(--ink-faint)',
+                                }
+                          }
+                        >
+                          {actText}
+                        </span>
+                      </span>
+                    );
+                  })()}
                 </span>
               </button>
             </div>

@@ -266,3 +266,30 @@ export const EFFORT_LABELS: Record<string, string> = {
 export function effortLabel(ef: string): string {
   return EFFORT_LABELS[ef.toLowerCase()] ?? ef;
 }
+
+// ---------------------------------------------------------------- 前缀 Emoji 提取
+
+/** 前缀 Emoji 匹配正则：
+ *  匹配开头的 Extended_Pictographic（含变体选择器 \uFE0F 与零宽连字 \u200D 组合），
+ *  以及其后跟随的可选空白。
+ *  用于总控台看板任务卡、会话行等「正在做什么」活动文本：
+ *  将前缀 emoji（如 ✅、❌、🎯、🚀、⚠️ 等）与正文解耦独立渲染，
+ *  防止双层流光（.activity-text）在 ::after 上施加的 -webkit-background-clip: text
+ *  遮罩把彩色 emoji 的 Alpha 整体涂黑。
+ */
+export const PREFIX_EMOJI_REGEX = /^(\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)\s*/u;
+
+export interface SplitPrefixEmojiResult {
+  emoji?: string;
+  text: string;
+}
+
+export function splitPrefixEmoji(text: string): SplitPrefixEmojiResult {
+  if (!text) return { text: '' };
+  const match = text.match(PREFIX_EMOJI_REGEX);
+  if (!match) return { text };
+  return {
+    emoji: match[1],
+    text: text.slice(match[0].length),
+  };
+}

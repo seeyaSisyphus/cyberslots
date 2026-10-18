@@ -51,4 +51,12 @@
     - **③ 双端 50 余处调用点实色高对比与语义状态色核查**：`WorktreeMergeBar.tsx` 待合流忙碌态恢复金色品牌色；实色背景主按钮（`WorkspaceDialog`、`WorktreeDeleteDialog`、`FilePreview`、`RaceSetup` 等）显式绑定 `color="#fff"` 或 `color="var(--bg)"` 保证高对比可读；删除/中断/错误操作绑定 `color="var(--err)"`，警告/继续操作绑定 `color="var(--warn)"`，定格态绑定 `text-ink-faint`。
     - **④ 研发规范精简收口（`AGENTS.md`）**：在 `AGENTS.md` 品牌 loading 动效规范中精简为单条约束：明确组件内部默认绑定品牌主题色，无需业务调用方手动传参，仅在定制语义或实色按钮时显式覆盖；同步废弃已合入主干的旧规则冗余文件 `.qoder/rules/brand-loading.md`。
     - **⑤ 自动化回归与测试验证**：扩充并验证 `BrandSpinner.test.tsx`、`WorktreeMergeBar.test.tsx`、`WorktreeMergePanel.test.tsx` 单元测试通过；双端 `npm run typecheck`（Node + Web 双配置 + 462 个文件 hooks 守卫）零错误通过。
+- **总控台与移动端会话卡前缀彩色 Emoji 与双层流光遮罩解耦（2026-10-18，视觉规范与功能设计收口，契约 420）**：
+  - **问题与根因**：总控台 One-Man Army 看板任务卡及移动端会话卡第三行实时活动摘要（`activity`）使用 `.activity-text` 双层流光（底层 `var(--ink-faint)` 保 LCD 亚像素抗锯齿，`::after` 复制文字走 `background-clip: text` 施加 `--shimmer-hi` 流光）。当活动文本以绿色对号 `✅`（U+2705）等彩色 Emoji 开头时（如 `✅ 6/6 tests passed`），Chromium/WebKit 在裁剪背景遮罩时提取的是该字形的实心 Alpha 通道（Emoji 内部白勾未镂空，整个方框 Alpha=1.0）。在浅色模式下，流光高光峰值（近纯黑主墨色）掠过该位置时会将整块圆角方框全量涂黑，产生「绿色方框先变成黑块、流光移开后才恢复绿色」的闪烁瑕疵。
+  - **收口改动**：
+    - **① 提取共享纯函数 `splitPrefixEmoji`（`src/shared/format.ts`）**：定义 `PREFIX_EMOJI_REGEX`（匹配以 `\p{Extended_Pictographic}` 开头及其跟随的空白），将前缀 Emoji 与正文纯净解耦，返回 `{ emoji?, text }`。
+    - **② 桌面总控台看板任务卡接入（`src/renderer/src/components/mission/SessionCard.tsx`）**：在「正在做什么」与「进行到哪一步」中，前缀 Emoji 剥离至独立 `<span>` 渲染，不受流光遮罩污染；正文保留 `.activity-text` 双层流光与 `min-w-0 truncate` 省略截断。
+    - **③ 移动端会话卡同构对齐（`mobile/src/components/SessionCard.tsx`）**：移动端会话卡活动行同步接入 `splitPrefixEmoji`，前缀 Emoji 独立渲染，消除全平台 Emoji 闪黑。
+    - **④ 研发与设计契约沉淀（`docs/agents/ui.md` 契约 420）**：在双端 UI 规范中明确固化「动态活动行前缀彩色 Emoji 与双层流光遮罩解耦契约（强制）」。
+    - **⑤ 自动化回归验证**：新增 `src/shared/format.test.ts` 20 组边界测试（覆盖有无空格、紧凑中文、纯 Emoji、组合 Emoji、普通文本等）；新增 `SessionCard.activity.test.tsx` 验证 Emoji 独立 DOM 结构与 `data-text` 纯净度（4/4 PASS）；全工程 `npm run typecheck` 0 错误通过。
 > [← 返回总览](../index.md)

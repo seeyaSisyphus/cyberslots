@@ -34,6 +34,7 @@ import {
   formatMtime,
   timeAgo,
   timeAgoHuman,
+  splitPrefixEmoji,
   timeAgoLong,
 } from './format';
 
@@ -807,5 +808,34 @@ describe('format 共享真源', () => {
     ];
     expect(cases.length).toBeGreaterThanOrEqual(20);
     for (const [id, expected] of cases) expect(effortLabel(id)).toBe(expected);
+  });
+
+  it('splitPrefixEmoji：前缀 emoji 剥离与正文保真', () => {
+    const cases: Array<[string, { emoji?: string; text: string }]> = [
+      ['', { text: '' }],
+      ['   ', { text: '   ' }],
+      ['普通中文无 emoji', { text: '普通中文无 emoji' }],
+      ['echo "chatStore hydrate"', { text: 'echo "chatStore hydrate"' }],
+      ['✅ 6/6 tests passed', { emoji: '✅', text: '6/6 tests passed' }],
+      ['✅6/6 tests passed', { emoji: '✅', text: '6/6 tests passed' }],
+      ['✅  双空格测试', { emoji: '✅', text: '双空格测试' }],
+      ['✅', { emoji: '✅', text: '' }],
+      ['✔️ All green', { emoji: '✔️', text: 'All green' }],
+      ['☑️ Checked item', { emoji: '☑️', text: 'Checked item' }],
+      ['❌ Failed build', { emoji: '❌', text: 'Failed build' }],
+      ['⚠️ Warning found', { emoji: '⚠️', text: 'Warning found' }],
+      ['🎯 目标已达成', { emoji: '🎯', text: '目标已达成' }],
+      ['🚀 部署进行中', { emoji: '🚀', text: '部署进行中' }],
+      ['💡 计划评审', { emoji: '💡', text: '计划评审' }],
+      ['✨ 新特性支持', { emoji: '✨', text: '新特性支持' }],
+      ['🔥 热重载', { emoji: '🔥', text: '热重载' }],
+      ['中间包含 ✅ 不误切', { text: '中间包含 ✅ 不误切' }],
+      ['👨‍💻 工程师编码中', { emoji: '👨‍💻', text: '工程师编码中' }],
+      ['⏳ 等待就绪', { emoji: '⏳', text: '等待就绪' }],
+    ];
+    expect(cases.length).toBeGreaterThanOrEqual(20);
+    for (const [input, expected] of cases) {
+      expect(splitPrefixEmoji(input)).toEqual(expected);
+    }
   });
 });

@@ -28,7 +28,7 @@ import { useT } from '../../i18n';
 import { pathBaseName, sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
-import { fmtShort, timeAgo } from '@shared/format';
+import { fmtShort, splitPrefixEmoji, timeAgo } from '@shared/format';
 import { Tip } from '../Tip';
 import { WorkspaceFoldersTip } from '../Sidebar';
 // ------------------------------------------------------------- helpers
@@ -477,18 +477,35 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       )}
 
       {/* 「正在做什么」实时行（运行中 activity-text 双层流光——正文实色保 LCD 抗锯齿，
-          ::after 高光层走 background-clip:text 遮罩；出错/完成列不显示避免噪音） */}
-      {live && activity && (
-        <div className={`mt-1.5 truncate text-[12px] ${meta.status !== 'awaiting' ? 'activity-text' : 'text-ink-soft'}`} data-text={activity}>
-          {activity}
-        </div>
-      )}
+          ::after 高光层走 background-clip:text 遮罩；出错/完成列不显示避免噪音。
+          前缀 emoji 独立渲染，避免 background-clip:text 遮罩将彩色 emoji 整体闪黑） */}
+      {live && activity && (() => {
+        const { emoji, text: actText } = splitPrefixEmoji(activity);
+        const isStreaming = meta.status !== 'awaiting';
+        return (
+          <div className="mt-1.5 flex min-w-0 items-center text-[12px]">
+            {emoji && <span className="mr-1 shrink-0 select-none">{emoji}</span>}
+            <span
+              className={`min-w-0 truncate ${isStreaming ? 'activity-text' : 'text-ink-soft'}`}
+              data-text={actText}
+            >
+              {actText}
+            </span>
+          </div>
+        );
+      })()}
 
       {/* 被打断：一行「进行到哪一步」（实时活动缺失时从历史消息兜底取） */}
-      {column === 'interrupted' && (activity ?? step) && (
-        <div className="mt-1.5 truncate text-[12px] text-ink-soft">{(activity ?? step)!}</div>
-      )}
-
+      {column === 'interrupted' && (activity ?? step) && (() => {
+        const text = (activity ?? step)!;
+        const { emoji, text: actText } = splitPrefixEmoji(text);
+        return (
+          <div className="mt-1.5 flex min-w-0 items-center text-[12px] text-ink-soft">
+            {emoji && <span className="mr-1 shrink-0 select-none">{emoji}</span>}
+            <span className="min-w-0 truncate">{actText}</span>
+          </div>
+        );
+      })()}
       {/* 指标行：上下文占用环 · 任务进度条（主角）· 排队数 · 费用 */}
       {(plan || ui?.usage || queueLen > 0) && (
         <div className="mt-2 flex items-center gap-2">
