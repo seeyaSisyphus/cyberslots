@@ -676,12 +676,21 @@ function tail(text: string, n: number): string {
  * node 运行时优先系统 Node（Electron 跑脚本需 ELECTRON_RUN_AS_NODE，且内置
  * Node 版本可能过老 —— 同 resolveKimi 的 node 策略）；npm 自身 CLI 定位不到
  * （非常规分发，如 corepack）时退回 shell 形态兜底。
+ *
+ * 失败诊断：自定义 registry（国内镜像等）可能缺包或未同步，安装失败时把 registry
+ * 与 npm 错误尾部一并落日志 —— 否则只剩一句 ETARGET，无法区分「版本不存在」与
+ * 「镜像没同步」。
  */
 function spawnNpmInstall(plan: EngineCliUpdatePlan): Promise<SpawnProbeResult> {
   // `--allow-scripts=<pkg>` 必须是**单个** `=` 形式参数：写成 `--allow-scripts <pkg>`
   // 会把包名当成该 flag 的值吞掉，安装目标随之丢失。`--prefix` 锚定到解析出的
   // 那一份；`--allow-scripts` 兜住 npm 11.19+/12 默认拦截依赖 install 脚本的行为
   // （实测 claude-code 带 postinstall，被拦会装出一个「在但跑不起来」的壳）。
+
+  // 先读取 registry，用于失败时的诊断和友好提示
+  const registry = npmRegistry();
+  const isOfficialRegistry = registry === 'https://registry.npmjs.org';
+
   const args = [
     'install',
     '-g',
@@ -696,10 +705,23 @@ function spawnNpmInstall(plan: EngineCliUpdatePlan): Promise<SpawnProbeResult> {
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (systemNode) delete env.ELECTRON_RUN_AS_NODE;
     else env.ELECTRON_RUN_AS_NODE = '1';
+
     return spawnProbe(
       { command: systemNode ?? process.execPath, args: [npmCliJs, ...args], env },
       NPM_INSTALL_TIMEOUT_MS,
-    );
+    ).then((res) => {
+      // 如果失败且不是官方 registry，记录警告以便上层给出友好提示
+      if (res.status !== 0 && !isOfficialRegistry) {
+        const detail = res.stderr || res.stdout;
+        log.warn('engine.update', 'npm install failed; custom registry may lack package', {
+          engine: plan.engine,
+          package: plan.package,
+          registry,
+          detail: detail?.slice(0, 500),
+        });
+      }
+      return res;
+    });
   }
   // 兜底：找不到 npm 自身的 CLI（非常规分发）→ 退回 shell 形态。
   // 注意：Windows 上含空格的 prefix 在此路径仍会被 cmd.exe 拆分（仅兜底）。
@@ -710,7 +732,18 @@ function spawnNpmInstall(plan: EngineCliUpdatePlan): Promise<SpawnProbeResult> {
       shell: process.platform === 'win32',
     },
     NPM_INSTALL_TIMEOUT_MS,
-  );
+  ).then((res) => {
+    if (res.status !== 0 && !isOfficialRegistry) {
+      const detail = res.stderr || res.stdout;
+      log.warn('engine.update', 'npm install failed via fallback; custom registry may lack package', {
+        engine: plan.engine,
+        package: plan.package,
+        registry,
+        detail: detail?.slice(0, 500),
+      });
+    }
+    return res;
+  });
 }
 
 /**
