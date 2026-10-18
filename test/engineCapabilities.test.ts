@@ -45,7 +45,11 @@ const readSource = (rel: string): string | undefined => {
   }
 };
 
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+/** 能力表的引擎键集 = `EngineId`（`omp-rpc` 已是其成员，见 `@shared/engineCapabilities`
+ *  的 `CapabilityEngineId` 说明）。 */
+type CapabilityEngine = EngineId;
+
+const ENGINES: readonly CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
 
 /** 换源前的旧推导（**逐字**保留在此，作为对账基准，不再被生产代码引用）。
  *
@@ -353,9 +357,14 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
     expect(SUBAGENT_CARD_FIELDS.dsh.agentType.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.opencode.model.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.omp.transcript.state).toBe('unsupported');
+    // ⚠ omp-rpc（RPC 壳）与 omp(ACP) **刻意分叉**：RPC 三档子代理帧（订阅 events 后）
+    // 给出完整过程流与逐代理用量 → transcript/stats 均为 native（不是顺手统一，是协议事实）。
+    expect(SUBAGENT_CARD_FIELDS['omp-rpc'].transcript.state).toBe('native');
+    expect(SUBAGENT_CARD_FIELDS['omp-rpc'].stats.state).toBe('native');
+    expect(SUBAGENT_CARD_FIELDS['omp-rpc'].bgTracking.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.antigravity.bgTracking.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.antigravity.background.state).toBe('unsupported');
-    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'claude'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].bgTracking.state, `${e}.bgTracking`).toBe('unsupported');
     }
   });

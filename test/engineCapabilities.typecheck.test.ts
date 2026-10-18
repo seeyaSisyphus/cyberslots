@@ -27,9 +27,11 @@ const FAKE = 'fakeengine';
 /** 把声明模块搬进临时目录并注入假引擎（`extra` 控制它有没有格子）。 */
 function stageDecl(dir: string, extra: string): string {
   const src = readFileSync(join(ROOT, 'src/shared/engineCapabilities.ts'), 'utf8');
+  // staged `EngineId` 是**真实 `EngineId` 的手写镜像** + 假引擎（新增引擎加入联合时
+  // 必须同步这里，否则声明表按新引擎填的格会变成多余的 TS2353 而非缺格断言）。
   const patched = src.replace(
     "import type { EngineId } from './types';",
-    `type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | '${FAKE}';`,
+    `type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'omp-rpc' | 'antigravity' | 'claude' | 'dsh' | '${FAKE}';`,
   );
   const file = join(dir, 'engineCapabilities.ts');
   writeFileSync(file, extra ? `${patched}\n${extra}\n` : patched);

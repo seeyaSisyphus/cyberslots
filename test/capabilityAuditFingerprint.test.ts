@@ -22,10 +22,10 @@ import { auditAdapterCapabilities, VERSION_GATED } from '../src/main/engine/engi
 import { buildStubAdapters } from './stubAdapters';
 import type { EngineId } from '@shared/types';
 
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
 
 describe('验收 7 · compat-audit 指纹零增量（可自动验证半边）', () => {
-  it('★ 7 引擎实例跑能力审计 → 零违规（即不写任何 capability-decl-drift 指纹）', () => {
+  it('★ 8 引擎实例跑能力审计 → 零违规（即不写任何 capability-decl-drift 指纹）', () => {
     const stubs = buildStubAdapters();
     const recorded: string[] = [];
     const notified: string[] = [];

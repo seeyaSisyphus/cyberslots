@@ -19,6 +19,13 @@ import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
+import { OmpRpcAdapter } from '../../src/main/engine/ompRpc/OmpRpcAdapter';
+import {
+  assistantMessageEnd,
+  bashApprovalSelect,
+  subagentLifecycle,
+  subagentProgress,
+} from '../../src/main/engine/ompRpc/fixtures/rpcSamples';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
 import type { EngineEvent } from '@shared/types';
 
@@ -1488,5 +1495,275 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     // 台账已清（否则会永久堆积）。
     expect((adapter as unknown as { pendingSteerUuids: Map<string, string> }).pendingSteerUuids.size).toBe(0);
     await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- omp-rpc（RPC 壳）
+
+/**
+ * omp-rpc 的最小事件入口：直调私有 `handleFrame` 驱动帧流，并把 `transport` 换成
+ * 记录出站帧的假对象（与 `src/main/engine/ompRpc/*.test.ts` 同一手法，**不 spawn**）。
+ * 帧样本取自 `src/main/engine/ompRpc/fixtures/rpcSamples`（探针原始帧的脱敏副本，
+ * 代码不引用 `.dev`）。
+ */
+type OmpRpcInternals = {
+  handleFrame(frame: Json): void;
+  transport: {
+    maxOutboundBytes: number;
+    send(frame: Json): void;
+    request(command: Json): Promise<Json>;
+    newId(): string;
+    dispose(reason?: Error): Promise<void>;
+  };
+  refreshContextUsage(origin: 'model-switch' | undefined): Promise<void>;
+};
+
+function ompRpc(): {
+  adapter: OmpRpcAdapter;
+  as: OmpRpcInternals;
+  events: EngineEvent[];
+  sent: Json[];
+  requests: Json[];
+} {
+  const events: EngineEvent[] = [];
+  const adapter = new OmpRpcAdapter({ cwd: '.' }, (e) => events.push(e));
+  const sent: Json[] = [];
+  const requests: Json[] = [];
+  let seq = 0;
+  const transport = {
+    maxOutboundBytes: 1024 * 1024,
+    send: (frame: Json) => {
+      sent.push(frame);
+    },
+    request: async (command: Json) => {
+      requests.push(command);
+      return { success: true, data: {} } as Json;
+    },
+    newId: () => `p${(seq += 1)}`,
+    dispose: async () => undefined,
+  };
+  const as = adapter as unknown as OmpRpcInternals;
+  as.transport = transport;
+  return { adapter, as, events, sent, requests };
+}
+
+describe('锚点 · omp-rpc（RPC 壳 --mode rpc-ui，与 omp(ACP) 并行）', () => {
+  it('omp-rpc.goal：goal 命令建目标并归一为 goal.update', async () => {
+    const { adapter, as, events, requests } = ompRpc();
+    as.transport.request = async (command: Json) => {
+      requests.push(command);
+      return { success: true, data: { goal: { objective: '修好登录', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 } } } as Json;
+    };
+    await adapter.setGoal('修好登录');
+    expect(requests.some((c) => c.type === 'goal' && c.op === 'create')).toBe(true);
+    expect(of(events, 'goal.update').at(-1)?.goal?.objective).toBe('修好登录');
+    // `clear` → RPC `drop`：引擎侧清空后的目标态是「无目标」（goal.update 带 null）。
+    await adapter.controlGoal('clear');
+    expect(requests.some((c) => c.type === 'goal' && c.op === 'drop')).toBe(true);
+    expect(of(events, 'goal.update').at(-1)?.goal).toBeNull();
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.steer：steer 帧注入在途回合（受理即回返回 true）', async () => {
+    const { adapter, as, requests } = ompRpc();
+    await expect(adapter.steer('补一句')).resolves.toBe(true);
+    const frame = requests.find((c) => c.type === 'steer');
+    expect(frame?.message).toBe('补一句');
+    // 被拒（引擎仍未受理）→ false，调用方把该条留在队列（不吞、不假装成功）。
+    as.transport.request = async () => ({ success: false, error: 'Subagent not running' }) as Json;
+    await expect(adapter.steer('再补一句')).resolves.toBe(false);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.compact：compact 命令 + auto_compaction_start/end 归一为压缩卡', async () => {
+    const { adapter, as, events, requests } = ompRpc();
+    // 手动路径：命令发起即起跑（引擎侧零事件审计），成败由响应归一。
+    await adapter.compact();
+    expect(requests.some((c) => c.type === 'compact')).toBe(true);
+    const compactCards = events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact');
+    expect(compactCards.at(-1)?.status).toBe('completed');
+    // 自动路径：引擎自报 start/end 两帧 → 同一张卡就地推进到终态。
+    as.handleFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
+    as.handleFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 49796 } });
+    expect(
+      events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact').at(-1)?.status,
+    ).toBe('completed');
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.commandCatalog：get_available_commands 拉取归一为 commands.update', async () => {
+    const { adapter, as, events } = ompRpc();
+    as.transport.request = async () => ({
+      success: true,
+      data: { commands: [{ name: 'dirs', description: 'List workspace roots', input: { hint: '[path]' } }] },
+    }) as Json;
+    // 拉取端点是适配器内部的目录读取方法（推送帧之外的可编程刷新通道）。
+    await (as as unknown as { refreshCommands(): Promise<void> }).refreshCommands();
+    const update = of(events, 'commands.update').at(-1);
+    expect(update?.commands.map((c) => c.name)).toEqual(['dirs']);
+    // 目录落地即闭合 `commandsReady`（契约：永不 reject，best-effort 面）。
+    await expect(adapter.commandsReady).resolves.toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.inFlightUsage：在途快照先收子代理增量再返回', async () => {
+    const { adapter, as } = ompRpc();
+    // RPC 逐消息 usage 是**逐 API 调用增量**（禁差分）——两帧相加才是在途真值。
+    as.handleFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 30, cacheWrite: 0 }));
+    as.handleFrame(assistantMessageEnd({ input: 50, output: 10, cacheRead: 0, cacheWrite: 0 }));
+    const snap = adapter.snapshotInFlightUsage();
+    expect(snap).not.toBeNull();
+    expect(snap!.apiCalls).toBe(2);
+    expect(snap!.outputTokens).toBe(30);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.contextWindowPush：setContextWindow 下发后 usage.update 带 size', async () => {
+    const { adapter, as, events } = ompRpc();
+    // RPC 无 usage 事件通道：水位靠主动拉取（这里造出「引擎自报」那一步）。
+    as.transport.request = async (command: Json) =>
+      (command.type === 'get_session_stats'
+        ? { success: true, data: { contextUsage: { tokens: 1000, contextWindow: 0 } } }
+        : { success: true, data: {} }) as Json;
+    await as.refreshContextUsage(undefined);
+    expect(of(events, 'usage.update').length).toBeGreaterThan(0);
+    adapter.setContextWindow(200_000);
+    expect(of(events, 'usage.update').at(-1)?.size).toBe(200_000);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.askUserForm：rpc-ui ask 富帧出 permission.request 提问卡', async () => {
+    const { adapter, as, events } = ompRpc();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ui-ask-1',
+      method: 'ask',
+      questions: [{ id: 'q0', question: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }],
+    });
+    const ask = of(events, 'permission.request').at(-1);
+    expect(ask?.isQuestion).toBe(true);
+    expect(ask?.title).toBe('选哪个？');
+    // 审批是同一条传输的另一形态 —— 靠选项集合精确分流（恰 Approve/Deny 才是审批），
+    // 且帧**无 toolCallId**：正文唯一通道是 `title`（原样保留命令/路径，见 approvalTitle）。
+    as.handleFrame(bashApprovalSelect('ui-appr-1', 'rm -rf /tmp/probe'));
+    const approval = of(events, 'permission.request').at(-1);
+    expect(approval?.isQuestion).toBe(false);
+    expect(approval?.body ?? '').toContain('rm -rf /tmp/probe');
+    expect(approval?.options?.map((o) => o.optionId)).toEqual(['Approve', 'Deny']);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.askUserFreeText：note 原文进 answers 的 customInput', async () => {
+    const { adapter, as, events, sent } = ompRpc();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'ui-ask-2',
+      method: 'ask',
+      questions: [{ id: 'q0', question: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }],
+    });
+    const requestId = of(events, 'permission.request').at(-1)!.requestId;
+    // 用户不选预设、直接敲自由文本 → note 即答案（单选下与 selectedOptions 互斥）。
+    adapter.answerPermission(requestId, undefined, '我要 C');
+    const out = sent.filter((f) => f.type === 'extension_ui_response').at(-1);
+    expect(out?.answers).toEqual([{ id: 'q0', selectedOptions: [], customInput: '我要 C' }]);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.planStream：todo_reminder 归一为 plan.update（计划轴走 todo）', async () => {
+    const { adapter, as, events } = ompRpc();
+    as.handleFrame({
+      type: 'todo_reminder',
+      todos: [
+        { content: 'alpha', status: 'in_progress' },
+        { content: 'beta', status: 'pending' },
+      ],
+      attempt: 1,
+      maxAttempts: 3,
+    });
+    expect(of(events, 'plan.update').at(-1)?.entries).toEqual([
+      { content: 'alpha', status: 'in_progress' },
+      { content: 'beta', status: 'pending' },
+    ]);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.backgroundLedger：异步作业与 agent_end{awaitingAsyncWork} 广播 background.status started', async () => {
+    const { adapter, as, events } = ompRpc();
+    as.handleFrame({ type: 'agent_end', isTerminal: false, awaitingAsyncWork: true });
+    expect(of(events, 'background.status').some((e) => e.change === 'started' && e.alive >= 1)).toBe(true);
+    // `session_settled` 是权威完结信号：一次清空全部后台账（红线 2：绝不留在挂起态）。
+    as.handleFrame({ type: 'session_settled' });
+    expect(of(events, 'background.status').at(-1)?.alive).toBe(0);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.usageMetering：contextUsage 拉取归一为 usage.update（活动窗口口径）', async () => {
+    const { adapter, as, events } = ompRpc();
+    as.transport.request = async () =>
+      ({ success: true, data: { contextUsage: { tokens: 26901, contextWindow: 1000000, percent: 0.0269 } } }) as Json;
+    await as.refreshContextUsage(undefined);
+    const update = of(events, 'usage.update').at(-1);
+    expect(update?.used).toBe(26901);
+    expect(update?.size).toBe(1000000);
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.goalState：goal_updated 归一为 goal.update（dropped 即清）', async () => {
+    const { adapter, as, events } = ompRpc();
+    as.handleFrame({
+      type: 'goal_updated',
+      goal: { objective: '修好登录', status: 'budget-limited', tokensUsed: 120, timeUsedSeconds: 5 },
+    });
+    expect(of(events, 'goal.update').at(-1)?.goal?.status).toBe('budgetLimited');
+    // `dropped` 是瞬时态（无 null 帧）—— 收到即清，GoalBar 收敛为「无目标」。
+    as.handleFrame({ type: 'goal_updated', goal: { status: 'dropped' } });
+    expect(of(events, 'goal.update').at(-1)?.goal).toBeNull();
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.subagentCards：task 工具调用开子代理卡（toolKind=task）', async () => {
+    const { adapter, as, events } = ompRpc();
+    as.handleFrame(subagentLifecycle({ status: 'started' }));
+    as.handleFrame(subagentProgress());
+    const cards = events.filter((e) => e.type === 'tool.upsert' && e.toolCallId === 'call_1');
+    expect(cards.length).toBeGreaterThanOrEqual(2);
+    // 三锚点齐备：`toolKind='task'`（渲染层 TaskCard 判据）+ 卡内 `progress` + 任务书。
+    expect(cards.at(-1)?.toolKind).toBe('task');
+    expect(cards.at(-1)?.content?.taskPrompt).toBe('Reply with SUB_OK');
+    await adapter.dispose();
+  });
+
+  it('omp-rpc.thinkingTier：thinking_level_changed/config_update 归一为 thinking.update', async () => {
+    const { adapter, as, events } = ompRpc();
+    // `set_thinking_level` **无 data 回执**（raw/29）—— 生效观测只认事件，不认「发出去了」。
+    as.handleFrame({ type: 'thinking_level_changed', thinkingLevel: 'high' });
+    expect(of(events, 'thinking.update').at(-1)?.current).toBe('high');
+    as.handleFrame({
+      type: 'config_update',
+      thinkingLevel: 'max',
+      model: { provider: 'wb', id: 'deepseek-v4.1-flash' },
+    });
+    expect(of(events, 'thinking.update').at(-1)?.current).toBe('max');
+    await adapter.dispose();
+  });
+
+  it('omp-rpc 负锚点：不实现 adapter.fork（走历史种子重放降级）', () => {
+    const { adapter } = ompRpc();
+    expect(adapter.fork).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('omp-rpc 负锚点：不实现 setSubagentModels（角色经 spawn 级 config overlay 下发）', () => {
+    const { adapter } = ompRpc();
+    expect(adapter.setSubagentModels).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('omp-rpc 负锚点：不产 steer.confirmed（不打 steerConfirmable）', () => {
+    const { adapter } = ompRpc();
+    // RPC 的 steer 不回声任何 client id → 无法把「引擎真正消费」锚回 messageId；
+    // 谎报可确认会让 SessionManager 把回显延迟到 60s 超时兜底。
+    expect(adapter.steerConfirmable).toBeUndefined();
+    void adapter.dispose();
   });
 });

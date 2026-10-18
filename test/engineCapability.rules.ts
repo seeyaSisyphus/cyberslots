@@ -62,12 +62,17 @@ function readSource(rel: string): string | undefined {
   return cache.get(rel);
 }
 
-/** 适配器源码路径（命令型面「实现存在性」核对的对象）。 */
+/** 适配器源码路径（命令型面「实现存在性」核对的对象）。
+ *
+ *  ⚠ 键集 = `EngineId`（`omp-rpc` 已是其成员）——
+ *  信息与 `test/engineCapabilityEmitParity.test.ts` 的 `ADAPTER_SRC` **手写两份**，
+ *  两处必须同步（该重复是既有的，见 plan「最容易漏登记 Top 10」第 8 条）。 */
 export const ADAPTER_SOURCE: Record<EngineId, string> = {
   kimi: 'src/main/engine/kimi/KimiKapAdapter.ts',
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   opencode: 'src/main/engine/opencode/OpencodeAdapter.ts',
   omp: 'src/main/engine/omp/OmpAdapter.ts',
+  'omp-rpc': 'src/main/engine/ompRpc/OmpRpcAdapter.ts',
   antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
