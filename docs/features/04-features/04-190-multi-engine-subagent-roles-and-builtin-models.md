@@ -431,4 +431,23 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 
 ---
 
+## 12. 子代理角色模型列表跟随展示黑名单（2026-10-18，功能设计遗漏补齐）
+
+### 12.1 根因（同一交互多入口只规划了一条）
+
+「模型展示管理」的隐藏黑名单（opencode / omp / omp-rpc）已作用于主对话选择器、赛马下拉与手机端服务端目录，但**子代理角色的模型下拉**没有跟上：桌面 `SettingsSubagents` 的 `modelOptions` 直接铺全量目录（完全不过滤），手机端 `SettingsPage` 虽然服务端已过滤，但选择器渲染与对话内列表不同源。用户隐藏一个模型后，在子代理角色设置里仍能选到它 —— 同一份黑名单在不同入口表现不一致。
+
+### 12.2 改法（双端同规则，当前值保留）
+
+- **桌面（`src/renderer/src/components/SettingsSubagents.tsx`）** —— `hiddenModelSet` + `subagentModelOptions(engine, catalog)`：过滤隐藏项，**但保留当前已选中的值**（受控选择器若候选项不含当前值，会静默回退显示「引擎默认」，等于替用户改配置）。内置角色卡与自定义编辑器共用该函数；自定义编辑器的过滤链内联在 `modelOptions` 属性内（engineParity 探针锚点约束）。
+- **手机（`mobile/src/pages/SettingsPage.tsx` + `mobile/src/components/SessionToolbar.tsx`）** —— 同规则：子代理角色与引擎默认模型选择器都走 `optionsFor` / `subagentOptionsFor`，保留隐藏的当前模型。
+- **列表呈现同源**：手机端三处选择器统一走共享件 `ModelList`（provider 等宽分组标题 + 强调色 ✓ + 禁用支持），见 [04-96](04-96-mobile-settings-categories-and-engine-defaults.md) §⑧。
+
+### 12.3 验证
+
+- `SettingsSubagents.test.tsx` 补 3 例（隐藏项不出现 / 当前隐藏值保留 / 无黑名单时全量）；`SettingsPage.engineDefaults.test.tsx` 补分组与保留用例；`SettingsPage.hiddenModels.test.tsx` 补 omp-rpc 交叉不影响 omp。定向全绿；`npm run typecheck` 三配置通过。
+- **待用户实测**：隐藏某模型 → 子代理角色下拉不再出现它；若该角色此前正选着它，下拉仍显示它（不静默回退「引擎默认」）。
+
+---
+
 > [← 返回功能索引](../index.md)

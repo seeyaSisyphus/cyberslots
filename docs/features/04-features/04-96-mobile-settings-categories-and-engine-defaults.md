@@ -121,6 +121,14 @@
 9. **桌面侧同步收口**：`src/renderer/src/components/SettingsView.tsx` 的 `ModelVisibility` 改发增量（`onPersist` 由 `(next: string[])` 改为 `(delta: HiddenModelsDelta)`），**删除** `persist()` 里的隐式残留清理；组级批量只报本组 slug。
 10. **研发规范沉淀**：`docs/agents/mobile.md` 沉淀第 346 条契约「移动端触屏无 hover 的批量操作必须常驻且动作齐全契约（强制）」。
 
+### ⑧ omp-rpc 模型展示管理扩展与模型列表共享件 ModelList（2026-10-18，功能设计遗漏补齐）
+
+1. **背景与根因**：⑦ 的「模型展示管理」只覆盖 `opencode` / `omp`；omp-rpc 与 omp 同二进制同目录，却被 16 处代码以「无隐藏模型面」明确排除 —— 用户在同一台引擎上隐藏模型的需求在 omp-rpc 页完全不可用。另一处不一致：手机端会话内模型抽屉、设置页子代理角色模型选择器、引擎默认模型选择器此前各写一份列表（子代理列表无 provider 分组、样式与对话选择器不同）。
+2. **omp-rpc 判据扩三引擎（`mobile/src/pages/SettingsPage.tsx`）**：`visibilityEngine` 由双引擎扩为三引擎；`visibilityHidden` 按引擎分派（omp-rpc → `settings.ompRpcHiddenModels`，与 omp **互不套用**）；写入按引擎发各自的 delta（`{ompRpcHiddenModelsDelta: delta}`）；乐观投影 `applySettingsPatch` 解构剥离新 delta 键并按同一口径合并（`mergeHiddenModelsDelta(prev.ompRpcHiddenModels, …)`，漏改会让界面点一下回弹）。入口 `Section` 与计数随判据自动生效，hint 用新键 `ompRpcHideHint`（点明「只作用于 Oh My Pi RPC，与 Oh My Pi 各自独立」）。
+3. **共享件 `ModelList`（`mobile/src/components/ModelList.tsx` 新建）**：provider 等宽分组标题 + 强调色 ✓ 选中态 + 禁用支持；`SelectSheet` 增 `listStyle?: 'default' | 'model'` 单点接入（`MobileSelect` 透传）。三处选择器同源：会话内模型抽屉（`SessionToolbar`）、设置页子代理角色、引擎默认模型。
+4. **子代理角色列表跟随黑名单**：隐藏项不出现、**当前已选中的隐藏模型保留**（防受控选择器静默回退「引擎默认」），详见 [04-190](04-190-multi-engine-subagent-roles-and-builtin-models.md) §12。
+5. **验证**：`SettingsPage.hiddenModels.test.tsx`（omp-rpc 入口 / 计数 / 写回新 delta / 乐观投影 / 桌面推送实时翻转 / 交叉不影响 omp）、`SettingsPage.engineDefaults.test.tsx`（provider 分组 / 当前值保留）、`ModelList.test.tsx`（分组 / 选中态 / 禁用）全绿；`npm run typecheck` 三配置通过。**待用户实测**：设置 → 引擎 → Oh My Pi RPC →「管理展示的模型」隐藏一项 → 返回计数即变、会话内选择器同步；omp 页黑名单不受影响（反向再验）。
+
 ---
 
 ## 验证

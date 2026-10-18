@@ -803,5 +803,33 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - **待用户实测**：重启后查看子代理任务卡模型徽标 —— 漂移对账应为中性墨色 `配置 → 实际`（无红色、无 ⚠），悬浮提示仍解释「配置被引擎或网关改写」；推断值仍为 `≈` 弱化色。
 - **附：提交窗口内的并发事故（契约 359 重演）** —— 本改动在等待提交期间**两次**被并发会话的「陈旧基线整文件覆盖」静默回退（`TurnParts.tsx` 漂移徽标被整体写回 `⚠` + `text-warn`），已按「`git show HEAD:<file>` + 仅本会话编辑」重建并以隔离暂存提交。
 
+## 21. 后台子代理单独停止（2026-10-18，新增功能，契约 343 修订）
+
+后台子代理（detached）在回合中止后仍继续运行，此前唯一停止路径是撤销会话 / 回合 —— 而撤销会连前台子代理一起杀死。用户需要「只停这一个后台子代理、不动主回合」的通道。
+
+### 21.1 设计裁决
+
+- **入口只放大窗 header**：卡片正文不放停止按钮（卡是折叠子树、终态即收，放卡上会在折叠后失去入口；大窗是既有生命周期宿主）。
+- **只对后台运行态出现**：`background === true` + 卡运行中 + 卡上带引擎侧 ids。前台子代理跟回合停（`cancel()` 已覆盖），终态无可取消。
+- **单点即停、无确认弹窗**：停止是低风险可重试动作，确认弹窗会拖慢操作；点击后按钮变「停止中…」并禁用，直到引擎 lifecycle 终态帧收卡。
+- **不乐观改卡状态**：终态归属唯一真源是引擎帧（契约 210），点击只发请求；12s 无终态则给中性兜底提示（「停止请求已发送」），不伪造结果。
+- **批量卡按成员聚合**：一张卡可能对应多个引擎子代理 id（批量派发），一次点击全停；`{cancelled,noop,failed}` 计数如实回传，部分失败给带计数的 warn toast。
+
+### 21.2 端到端链路
+
+- **数据面**：`OmpRpcAdapter.emitSubagentCard` 把**仍在运行**的成员引擎 id 聚合进 `content.subagent.ids`（`runningIds`，仅运行中、不展示给用户）；`ToolCallContent['subagent'].ids?: string[]` 与 `RemoteTaskCardView.subagent.ids` 双端协议同步。
+- **适配器**：`OmpRpcAdapter.cancelSubagent(subagentId)` 发 `cancel_subagent` RPC；`{success, data:{cancelled}}`，`cancelled === false` 表示「已结束 / 未知」的 no-op 成功（不计失败）。
+- **编排层**：`SessionManager.cancelSubagents(sessionId, ids)` 去重、空串剔除、单 id 失败隔离（一个失败不拖累其余），返回 `{cancelled,noop,failed}`；适配器无此通道时明确拒绝（不静默空转）。
+- **跨端**：IPC `session:cancel-subagents` + 手机 RPC `session.cancelSubagents`（参数上界 ≤64 个 / 单 id ≤128；超时 65s 与主进程 60s 对齐）。
+- **双端 UI**：桌面 `SubagentTranscriptModal` / 手机 `SubagentTranscriptSheet` 的 header 状态徽标左侧「■ 停止」；busy「停止中…」；toast 分「已请求停止 / 已结束 / 部分失败 N 个 / 失败」；i18n 七键四处齐备（契约 206）。
+
+### 21.3 批量部分终止的卡生命周期（审核揪出的 P1）
+
+适配器原先对**整张卡**发终态帧：批量卡里一个成员先完成，卡即被 `SettledTools.guard` 锁死并 `background:false` → 存活成员的停止入口消失。修法：终态帧先看同卡是否还有运行中成员，有则保持 `in_progress`（detached 保留 `background:true`），**只有最后一个成员终态才收卡**。`OmpRpcAdapter.test.ts` 补断言，契约 203 变异证明（还原旧逻辑 ⇒ 恰好该用例转红）。
+
+### 21.4 验证
+
+- `OmpRpcAdapter.test.ts`（取消 true/false + 批量部分终止）、`SessionManager.cancelSubagents.test.ts`（去重 / no-op / 失败隔离 / 无通道拒绝）、`WorkflowCard.execModal.test.tsx`（桌面按钮显隐 + busy + no-op / 部分 toast）、`mobile/src/components/TurnParts.taskCancel.test.tsx`（手机同构）全绿；定向 21 文件 / 292 例通过；`npm run typecheck` 三配置 + 全部门禁通过。
+- **待用户实测**：后台子代理卡点 ⤢ → header「停止」→ 变「停止中…」→ 引擎终态帧到达后卡收 canceled、用量仍入账；前台 / 终态卡无按钮；批量 3 个成员先完成 1 个时卡保持运行中、停止按钮仍在。
 
 > [← 返回功能索引](../index.md)
