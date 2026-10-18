@@ -220,9 +220,11 @@ export interface MobileTranslations {
   goalPillUsageLimited: string;
   goalPillBudgetLimited: string;
   goalDetailTitle: string;
-  /** 轮次进度（仅 dsh）：`{n}` = 已续跑轮次（「第 N 轮」），`{m}` = 上限。 */
+  /** 轮次进度（dsh / claude）：`{n}` = 已续跑轮次（「第 N 轮」），`{m}` = 上限。 */
   goalPillRoundCurrent: string;
   goalPillRoundCap: string;
+  /** 最近一次 goal 评估未通过的前缀标签（原因原文紧随其后）。 */
+  goalPillLastReason: string;
   goalPause: string;
   goalResume: string;
   goalEdit: string;
@@ -293,6 +295,13 @@ export interface MobileTranslations {
   subagentUsage: string;
   subagentResult: string;
   subagentReceipt: string;
+  subagentCancel: string;
+  subagentCancelling: string;
+  subagentCancelSent: string;
+  subagentCancelAlreadyDone: string;
+  subagentCancelFailed: string;
+  subagentCancelPartial: string;
+  subagentCancelPending: string;
   subagentBrief: string;
   subagentExpand: string;
   subagentShowEarlier: string;
@@ -311,6 +320,7 @@ export interface MobileTranslations {
   workflowAgentCancelled: string;
   workflowAgents: string;
   workflowPhases: string;
+  workflowStep: string;
   /** 卡头终态结局分解（源 `@shared/workflowOutcome` 的 WORKFLOW_OUTCOME_KEYS；双端同名键）。 */
   workflowOutcomeDone: string;
   workflowOutcomeFailed: string;
@@ -334,6 +344,18 @@ export interface MobileTranslations {
   teamEmpty: string;
   teamLoading: string;
   teamRosterDeferred: string;
+  reviewTitle: string;
+  reviewFindings: string;
+  reviewConfirmedCount: string;
+  reviewPlausibleCount: string;
+  reviewNoFindings: string;
+  reviewLoading: string;
+  reviewMore: string;
+  reviewCopyAll: string;
+  reviewFailureScenario: string;
+  reviewOutcomeFixed: string;
+  reviewOutcomeSkipped: string;
+  reviewOutcomeNoChange: string;
   teamAgeAgo: string;
   workflowStatTokens: string;
   workflowStatCalls: string;
@@ -528,6 +550,7 @@ export interface MobileTranslations {
   mvCurrentModelNote: string;
   ocHideHint: string;
   ompHideHint: string;
+  ompRpcHideHint: string;
   ocSearchModel: string;
   ocNoMatch: string;
   /** 清空搜索框（**不可**复用 `close`：同屏两个「关闭」会让读屏用户无法分辨）。 */
@@ -975,7 +998,6 @@ export interface MobileTranslations {
   sessUsageBreakdown: string;
   sessUsageRace: string;
   sessUsageWall: string;
-  sessUsageWallHint: string;
   sessUsageTokPerSec: string;
   // Slash Menu
   slashKindCommand: string;
@@ -1072,6 +1094,7 @@ export interface MobileTranslations {
     agentPresetFollowNamed: string;
     agentPresetStandard: string;
     agentPresetMinimal: string;
+    raceDshPresetLockedWhy: string;
     raceFireRacerC: string;
     raceFirePreJudgeLabel: string;
     raceFirePreJudgeOff: string;
@@ -1120,6 +1143,11 @@ export interface MobileTranslations {
     raceLaneLoadFailed: string;
     raceLaneViewAction: string;
     raceLaneRunningAction: string;
+    raceLaneSteer: string;
+    raceLaneSteerPlaceholder: string;
+    raceLaneSteerSent: string;
+    raceLaneSteerFailed: string;
+    raceLaneSteerRemoveImage: string;
     raceWaitingOutput: string;
     raceNoOutput: string;
     raceWinnerBadge: string;
@@ -1367,6 +1395,26 @@ export interface MobileTranslations {
   deviceAlertHint: string;
   deviceAlertThreshold: string;
   deviceAlertDuration: string;
+
+  // 后台任务 rail / Monitor 卡（与桌面 misc 域同名键，占位符由 i18nParity 自动比对）
+  bgMonitorWatching: string;
+  bgMonitorDone: string;
+  bgMonitorFailed: string;
+  bgMonitorCanceled: string;
+  bgMonitorTimedOut: string;
+  bgMonitorEvents: string;
+  bgMonitorNoEvents: string;
+  bgMonitorExitCode: string;
+  bgMonitorCopyTarget: string;
+  bgRailTitle: string;
+  bgRailMonitor: string;
+  bgRailCommand: string;
+  bgRailSubagent: string;
+  bgRailOther: string;
+  bgRailEvents: string;
+  bgRailExpand: string;
+  bgRailCollapse: string;
+  bgRailDismissToast: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

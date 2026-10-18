@@ -15,7 +15,8 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
-import { fmtElapsed } from '@shared/format';
+import { fmtDurationShort, fmtElapsed } from '@shared/format';
+import { toolGroupSummary } from '@shared/turnFold';
 import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
@@ -42,6 +43,11 @@ type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
 type GroupEntry = GroupEntryOf<UnifiedMessage>;
 type GroupKind = 'explore' | 'shell';
 type StreamItem = StreamItemOf<UnifiedMessage>;
+
+/** 一个渲染项包含的全部消息 id（供 rail/搜索定位；工具组只挂首条 id 会漏点）。 */
+function streamItemIds(item: StreamItem): string[] {
+  return item.type === 'msg' ? [item.msg.id] : item.entries.map((e) => e.id);
+}
 type RenderItem = RenderItemOf<UnifiedMessage>;
 
 function MessageList({
@@ -130,11 +136,15 @@ function MessageList({
             />
           </div>
         ) : it.type === 'tools' ? (
-          <div key={it.id} data-msg-id={it.entries[0]!.id}>
+          <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
             <ToolGroup gkind={it.gkind} entries={it.entries} />
           </div>
         ) : (
-          <div key={`worked-${it.key}`} data-msg-id={it.items[0]!.type === 'msg' ? (it.items[0] as Extract<StreamItem, { type: 'msg' }>).msg.id : (it.items[0] as Extract<StreamItem, { type: 'tools' }>).entries[0]!.id}>
+          <div
+            key={`worked-${it.key}`}
+            data-msg-id={it.items[0]!.type === 'msg' ? (it.items[0] as Extract<StreamItem, { type: 'msg' }>).msg.id : (it.items[0] as Extract<StreamItem, { type: 'tools' }>).entries[0]!.id}
+            data-message-ids={it.items.flatMap(streamItemIds).join(' ')}
+          >
             <WorkedFor durationMs={it.durationMs} items={it.items} sessionId={sessionId} />
           </div>
         ),
@@ -252,9 +262,21 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
     prevActive.current = active;
   }, [active, thinkOverrides]);
 
+  // 引擎对这批工具调用的一行摘要（claude tool_use_summary）：折叠/进行中都显示，
+  // 取组内最后一个非空 groupSummary（按 id 归组，不受到达顺序影响）。
+  const groupSummary = toolGroupSummary(entries);
+
   // 进行中 → 活动窗（不可折叠；1~3 行渐进增高，3 行后恒定）。
   if (active) {
-    return <ActivityWindow gkind={gkind} entries={entries} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />;
+    return (
+      <ActivityWindow
+        gkind={gkind}
+        entries={entries}
+        groupSummary={groupSummary}
+        thinkOverrides={thinkOverrides}
+        onThinkOverride={setThinkOverride}
+      />
+    );
   }
 
   // 已完成 → 单行摘要，点击展开完整历史。
@@ -274,6 +296,7 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
     <ToolSummary
       Icon={gkind === 'shell' ? TerminalSquare : Telescope}
       summary={summary}
+      groupSummary={groupSummary}
       failed={failed}
       entries={entries}
       gkind={gkind}
@@ -301,11 +324,13 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
 function ActivityWindow({
   gkind,
   entries,
+  groupSummary,
   thinkOverrides,
   onThinkOverride,
 }: {
   gkind: GroupKind;
   entries: GroupEntry[];
+  groupSummary?: string;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
@@ -350,6 +375,12 @@ function ActivityWindow({
           {fmtElapsed(now - start)}
         </span>
       </div>
+      {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击（细节看展开）。 */}
+      {groupSummary && (
+        <div className="truncate pl-[22px] text-[11.5px] leading-[16px] text-ink-soft/90" data-tool-group-summary>
+          {groupSummary}
+        </div>
+      )}
       <div className="tool-scan my-[3px]" />
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
@@ -444,6 +475,14 @@ function CompactRow({
       {matches != null && !running && (
         <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">{matches}</span>
       )}
+      {/* 进行中已耗时（引擎自报；活动窗是最需要它的地方 —— 长工具在这里只有一个动词）。 */}
+      {running && entry.content?.elapsedMs != null && entry.content.elapsedMs >= 2000 && (
+        <span className="ml-auto shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">
+          {/* 工具耗时统一用 fmtDurationShort（整秒）：与 ShellCard/ToolLine/手机端同一口径，
+              不混入 fmtElapsed 的一位小数（引擎上报本就是整秒）。 */}
+          {fmtDurationShort(entry.content.elapsedMs)}
+        </span>
+      )}
       {failed && <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
     </div>
   );
@@ -498,6 +537,7 @@ function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean 
 function ToolSummary({
   Icon,
   summary,
+  groupSummary,
   failed,
   entries,
   gkind,
@@ -508,6 +548,7 @@ function ToolSummary({
 }: {
   Icon: typeof Telescope;
   summary: string;
+  groupSummary?: string;
   failed: number;
   entries: GroupEntry[];
   gkind: GroupKind;
@@ -530,6 +571,12 @@ function ToolSummary({
           <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
         )}
       </button>
+      {/* 引擎摘要（第二行，与摘要文字左缘同轴）：模型原文，不翻译；不可点。 */}
+      {groupSummary && (
+        <div className="truncate pl-[22px] text-[11.5px] leading-[16px] text-ink-faint" data-tool-group-summary>
+          {groupSummary}
+        </div>
+      )}
       <Collapsible open={open}>
         <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5">
           {entries.map((e) =>

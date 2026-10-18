@@ -1,0 +1,128 @@
+/**
+ * backgroundTask — 跨引擎后台任务视图的统一模型（主进程注册表 / IPC / 双端 rail 共用）。
+ *
+ * 与 `backgroundRailState`（从消息流**扫描**旧式后台卡）不同，本模型是引擎
+ * **主动上报**的后台任务台账：omp RPC 的 job/task 事件、子代理、monitor、
+ * workflow 等统一折成 `BackgroundTaskView`，由主进程 `BackgroundTaskRegistry`
+ * 维护会话级快照（`BackgroundTaskSnapshot`），再经 IPC 投影到桌面/移动端。
+ *
+ * 字段名是跨端契约（主进程、preload、渲染层、移动端 RPC 同一套），不得按端
+ * 自行改名。`id` 在会话内唯一，注册表以它做合并键。
+ */
+import type { EngineId } from './types';
+
+export type BackgroundTaskKind =
+  | 'shell'
+  | 'subagent'
+  | 'monitor'
+  | 'workflow'
+  | 'agent-team'
+  | 'terminal'
+  | 'service'
+  | 'job'
+  | 'other';
+
+export type BackgroundTaskStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting'
+  | 'stopping'
+  | 'completed'
+  | 'failed'
+  | 'canceled'
+  | 'timed_out'
+  | 'lost';
+
+export interface BackgroundTaskView {
+  id: string;
+  engine: EngineId;
+  kind: BackgroundTaskKind;
+  status: BackgroundTaskStatus;
+  title: string;
+  subtitle?: string;
+  startedAt?: number;
+  updatedAt: number;
+  endedAt?: number;
+  elapsedMs?: number;
+  progressText?: string;
+  eventCount?: number;
+  lastEvent?: string;
+  outputTail?: string[];
+  exitCode?: number;
+  error?: string;
+  timedOut?: boolean;
+  cancellable: boolean;
+  tracking: 'live' | 'detached' | 'unknown';
+  link?: { toolCallId?: string; messageId?: string; toolName?: string };
+  parentId?: string;
+  source: 'engine' | 'derived';
+  detail?: { agentType?: string; model?: string; tokens?: number; toolCount?: number; cost?: number };
+}
+
+export interface BackgroundTaskSnapshot {
+  sessionId: string;
+  revision: number;
+  structuralRevision: number;
+  /** 注册表实例代次（每次 `new BackgroundTaskRegistry` 递增）。会话 close/undo 会
+   *  重建注册表，新实例的 `revision` 从 0 重来 —— 消费端的补拉单调守卫必须按
+   *  `(generation, revision)` 比较，否则旧实例的高 revision 会永久拒绝新实例的
+   *  权威空快照（幽灵任务清不掉）。 */
+  generation: number;
+  tasks: BackgroundTaskView[];
+  activeCount: number;
+  updatedAt: number;
+}
+
+/** 终态集合（终态粘滞、rail 保留窗口都以此为准）。 */
+const TERMINAL_STATUSES: ReadonlySet<BackgroundTaskStatus> = new Set([
+  'completed',
+  'failed',
+  'canceled',
+  'timed_out',
+  'lost',
+]);
+
+export function isTerminalBackgroundTaskStatus(status: BackgroundTaskStatus): boolean {
+  return TERMINAL_STATUSES.has(status);
+}
+
+/** 活跃 = 仍在推进（含 stopping：已请求停止但尚未落终态）。 */
+export function isActiveBackgroundTask(task: Pick<BackgroundTaskView, 'status'>): boolean {
+  return !TERMINAL_STATUSES.has(task.status);
+}
+
+/**
+ * 结构签名：只反映「有哪些**活跃**任务、各是什么类型/状态」。
+ *
+ * progress / updatedAt / elapsedMs / outputTail 等高频字段**不得**进入签名 ——
+ * 消费端据签名相等跳过整棵树的 re-render。按 `id:kind:status` 排序后 join('|')，
+ * 与任务数组顺序无关。
+ *
+ * **终态任务不计入签名**：它们退场（保留窗结束 / 注册表剪枝）不是「任务变化」，
+ * 计入会让已手动隐藏的行条无端重新弹出。活跃任务进入终态时签名本来就会变化
+ * （该任务从签名中消失），「状态跃迁即重现」的语义不受影响。
+ */
+export function backgroundTaskSignature(tasks: readonly BackgroundTaskView[]): string {
+  return tasks
+    .filter((task) => isActiveBackgroundTask(task))
+    .map((task) => `${task.id}:${task.kind}:${task.status}`)
+    .sort()
+    .join('|');
+}
+
+/**
+ * rail 可见任务：活跃任务 + 终态保留窗口内的任务（默认 5s，让用户看到
+ * 「刚完成/刚失败」的结果再淡出）。终态时刻优先 `endedAt`，缺省回落到
+ * `updatedAt`；输入顺序原样保留（排序由注册表快照负责）。
+ */
+export function visibleBackgroundTasks(
+  tasks: readonly BackgroundTaskView[],
+  now: number,
+  terminalGraceMs = 5000,
+): BackgroundTaskView[] {
+  return tasks.filter((task) => {
+    if (isActiveBackgroundTask(task)) return true;
+    const settledAt = task.endedAt ?? task.updatedAt;
+    return now - settledAt <= terminalGraceMs;
+  });
+}

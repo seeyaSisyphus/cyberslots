@@ -18,6 +18,7 @@ import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
 import { CompactionCard } from './CompactionCard';
+import { ReviewCard } from './ReviewCard';
  import {
   ArrowUpRight,
    Bot,
@@ -52,6 +53,7 @@ import { CompactionCard } from './CompactionCard';
   MessageCircleQuestion,
   Minimize2,
   RotateCcw,
+  Radar,
   Target,
   TerminalSquare,
   Users,
@@ -1112,13 +1114,22 @@ function TurnStats({
   // 回合快照优先（turn_end 创建时盖章），旧消息回退会话当前引擎/模型/思考深度。
   const infoEngine = msg.engine ?? engine;
   const infoModelId = msg.modelId ?? sessionModelId ?? '';
-  const infoModel = modelDisplayLabel(infoEngine, infoModelId, { codexCatalog, ompCatalog, dshCatalog, claudeLabels, lang });
+  const infoModel = modelDisplayLabel(infoEngine, infoModelId, {
+    codexCatalog,
+    ompCatalog,
+    dshCatalog,
+    kimiCatalog: sessionModels?.catalog,
+    kimiModels,
+    claudeLabels,
+    lang,
+  });
   // 思考深度回退：按会话当前状态重算生效档（与 EffortPicker/sendPromptTo 同一解析）。
   const currentEffort = resolveEffectiveEffort({
     engine: infoEngine,
     override: sessionEffort,
     activeModel: sessionModels?.current || sessionModels?.available[0] || infoModelId || '',
     kimiModels,
+    kimiCatalog: sessionModels?.catalog,
     codexCatalog,
     codexDefaultEffort,
     opencodeCatalog,
@@ -1723,8 +1734,10 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
 /** 工具调用分派：编辑 → 矩形卡片；shell → 命令条；task 子代理 → 进度卡；
  *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
+  if (msg.content?.monitor) return <MonitorCard msg={msg} />;
   if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} sessionId={sessionId} />;
   if (isTeamRosterTool(msg)) return <TeamRosterCard msg={msg} />;
+  if (msg.toolKind === 'review') return <ReviewCard msg={msg} sessionId={sessionId} />;
   if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
     return <CompactionCard title={msg.title} status={msg.status} />;
   }
@@ -1789,6 +1802,12 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         {matches != null && !active && (
           <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">{matches}</span>
         )}
+        {/* 进行中已耗时（同 ShellCard 口径：只在进行中、≥2s）。 */}
+        {active && msg.content?.elapsedMs != null && msg.content.elapsedMs >= 2000 && (
+          <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">
+            {fmtDurationShort(msg.content.elapsedMs)}
+          </span>
+        )}
         {failed && <span className="shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
         {msg.status === 'canceled' && <span className="shrink-0 text-[10.5px] leading-[20px] text-ink-faint">canceled</span>}
         {detail &&
@@ -1804,6 +1823,107 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         </pre>
       </Collapsible>
       <ToolImages images={msg.content?.images} />
+    </div>
+  );
+}
+
+/** Claude Code `Monitor` 工具卡：命令 / WebSocket 长驻观察。
+ *  折叠态一行（描述 + 状态 + 耗时 + 事件数 + 最后事件），展开看目标与有界事件尾部；
+ *  不把每行 stdout 灌进主对话（那是 ShellCard 的职责，长驻观察会淹没正文）。 */
+function MonitorCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const { copy, isCopied } = useCopyFeedback();
+  const m = msg.content?.monitor;
+  if (!m) return <ToolLine msg={msg} />;
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const failed = msg.status === 'failed';
+  const canceled = msg.status === 'canceled';
+  const elapsed = active
+    ? (msg.content?.elapsedMs ?? (m.startedAt ? Date.now() - m.startedAt : undefined))
+    : msg.durationMs;
+  const statusLabel = active
+    ? t('bgMonitorWatching')
+    : m.timedOut
+      ? t('bgMonitorTimedOut')
+      : canceled
+        ? t('bgMonitorCanceled')
+        : failed
+          ? t('bgMonitorFailed')
+          : t('bgMonitorDone');
+  return (
+    <div className="text-ui">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="group flex w-full items-center gap-2 text-left"
+        style={{ minHeight: 20 }}
+        aria-expanded={open}
+        aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
+      >
+        <RowIconSlot>
+          {active ? (
+            <BrandSpinner size={12} className="shrink-0 text-accent" />
+          ) : (
+            <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
+          )}
+        </RowIconSlot>
+        <Radar size={12} className="shrink-0 text-accent" strokeWidth={2} />
+        <span className="min-w-0 truncate text-[12px] leading-[20px] font-medium text-ink-soft">
+          {msg.title || m.target}
+        </span>
+        <span className="shrink-0 text-[10.5px] leading-[20px] text-ink-faint">{statusLabel}</span>
+        {elapsed != null && (
+          <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">
+            {fmtDurationShort(elapsed)}
+          </span>
+        )}
+        {m.eventCount != null && (
+          <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">
+            {t('bgMonitorEvents', { n: m.eventCount })}
+          </span>
+        )}
+        {m.lastEvent && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-[20px] text-ink-faint/80">
+            {m.lastEvent}
+          </span>
+        )}
+        {open ? (
+          <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
+        )}
+      </button>
+      <Collapsible open={open}>
+        <div className="ml-[6px] mt-1 border-l-2 border-line pl-3.5">
+          <div className="group flex items-center gap-2 font-mono text-[11.5px] leading-5 text-ink-faint">
+            <span className="shrink-0">{m.kind === 'ws' ? 'WS' : '$'}</span>
+            <span className="min-w-0 flex-1 truncate">{m.target}</span>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void copy(m.target, 'monitor');
+              }}
+              className="shrink-0 rounded p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100"
+              aria-label={t('bgMonitorCopyTarget')}
+            >
+              {isCopied('monitor') ? <Check size={11} className="text-success" /> : <Copy size={11} />}
+            </button>
+          </div>
+          {m.events?.length ? (
+            <pre className="mt-1 max-h-56 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">
+              {m.events.join('\n')}
+            </pre>
+          ) : (
+            <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('bgMonitorNoEvents')}</div>
+          )}
+          {(m.exitCode != null || m.timedOut) && (
+            <div className="mt-1 flex gap-2 text-[11px] leading-4 text-ink-faint">
+              {m.exitCode != null && <span>{t('bgMonitorExitCode', { code: m.exitCode })}</span>}
+              {m.timedOut && <span className="text-warning">{t('bgMonitorTimedOut')}</span>}
+            </div>
+          )}
+        </div>
+      </Collapsible>
     </div>
   );
 }
@@ -1969,6 +2089,17 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             </span>
           </Tip>
         )}
+        {/* 子代理模型调用重试微标（claude tool_progress.subagent_retry）：中性色 ——
+            重试是瞬时状态，不是失败（不借用错误色，契约 81）。仅运行期显示。 */}
+        {active && c?.retry && (
+          <span
+            data-badge="subagent-retry"
+            className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft"
+          >
+            retry {c.retry.attempt}/{c.retry.maxRetries}
+            {c.retry.delayMs != null ? ` · ${Math.max(1, Math.round(c.retry.delayMs / 1000))}s` : ''}
+          </span>
+        )}
         {msg.status === 'failed' ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
@@ -2113,7 +2244,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
 
 /** Claude Code Workflow / 动态工作流聚合卡：
  *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */
-function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
+export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   // 展开态放**组件之外**（`@shared/workflowCardState`，双端同一份）：卡片是回合折叠的子树，
   // 子代理一终态 `foldFinishedTurns` 就把整条 tool_call 折进 `Worked for` 并**卸载**本卡 ——
@@ -2319,28 +2450,14 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
             </span>
           </div>
   
-          {/* 状态与展开图标。运行态**不挂文字**：卡头 24px 圆片已有金色引力星轨 + 三颗公转
-              星芒（契约 29），卡框金描边与底缘扫描线（契约 300）同为其「在跑」信号 ——
-              再叠「运行中」是同义三重表达（用户 2026-10-05 裁定，双端同构）。
-              终态无星轨，文字是唯一状态出口，必须保留。 */}
-          <div className="flex shrink-0 items-center gap-2">
-            {!active && (
-              <span className={`shrink-0 text-[11.5px] ${msg.status === 'failed' ? 'text-err font-medium' : 'text-ink-faint'}`}>{statusText}</span>
-            )}
-            {open ? (
-              <ChevronDown size={13} className="shrink-0 text-ink-faint" />
-            ) : (
-              <ChevronRight size={13} className="shrink-0 text-ink-faint" />
-            )}
-          </div>
+          {/* 终态状态文字。运行态不挂文字：卡头 24px 圆片已有金色引力星轨 + 三颗公转星芒（契约 29），
+              卡框金描边与底缘扫描线（契约 300）同为其在跑信号。终态无星轨，文字是唯一出口。 */}
+          {!active && (
+            <span className={`shrink-0 text-[11.5px] ${msg.status === 'failed' ? 'text-err font-medium' : 'text-ink-faint'}`}>{statusText}</span>
+          )}
         </button>
 
-        {/* 说明触发器（ⓘ）：**唯一入口**，正文绝不常驻卡面（用户 2026-10-09 裁定
-            「不适合显示」，点按才出现）。挂卡头而不挂统计行（见卡头注释）：统计行是
-            「有读数才有」的行，触发器挂上去会在「有说明、零读数」时多出一条只有 ⓘ 的
-            空行。`aria-controls` 指向揭示条，屏幕阅读器可定位被控区域（揭示条 id 按
-            消息 id 派生，同一会话内唯一）。桌面有 hover，故补 `Tip` 说明这条能点开
-            什么（原生 `title` 禁用，U1）。 */}
+        {/* 说明触发器（ⓘ）：置于折叠箭头左侧，作为卡头辅助入口（用户裁决：info 按钮不得位于折叠箭头右侧）。 */}
         {descText && (
           <Tip content={t('workflowDescLabel')}>
             <button
@@ -2349,12 +2466,28 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
               aria-expanded={descOpen}
               aria-controls={wfDescId}
               onClick={() => setDescOpen((v) => !v)}
-              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors hover:bg-bg-hover hover:text-ink ${descOpen ? 'text-accent' : 'text-ink-faint/70'}`}
+              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-bg-hover hover:text-ink ${descOpen ? 'text-accent' : 'text-ink-faint/70'}`}
             >
-              <Info size={11} />
+              <Info size={12} />
             </button>
           </Tip>
         )}
+
+        {/* 展开/折叠箭头（行尾终极操作，置于最右端）：点击展开/收起卡片。
+            主卡头已暴露完整可访问性（aria-expanded 与键盘焦点），此处作为右缘对齐手柄，标 aria-hidden 避免无障碍重复报读 */}
+        <button
+          type="button"
+          onClick={() => setWorkflowCardOpen(cardKey, !open)}
+          aria-hidden="true"
+          tabIndex={-1}
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+        >
+          {open ? (
+            <ChevronDown size={13} className="shrink-0" />
+          ) : (
+            <ChevronRight size={13} className="shrink-0" />
+          )}
+        </button>
       </div>
 
       {/* 卡级折叠**只收起 step 列表** —— 用量行、阶段摘要行（阶段标题 + 计数）与底部结论
@@ -2409,40 +2542,90 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
           摘要**恒在**。用户 2026-10-09 实测的卡就是这个形态（折叠态下箭头朝右、三行阶段
           摘要照样在屏上）。这同时是「一次点击一个意图」的前提：阶段行在折叠态下可点，
           否则「点阶段要点两下」根本无从发生。
-          内容区滚动条走 `.scroll-quiet`（默认全透明、交互才淡显），与同卡预览块/摘要块口径一致。 */}
-      <div className="max-h-[440px] overflow-auto border-t border-line/60 bg-bg-panel/40 px-3.5 py-2.5 space-y-3 scroll-quiet">
+          内容区滚动条走 `.scroll-quiet`。挂载 `scrollbarGutter: 'stable'` 常驻预留滚动条槽位，
+          杜绝展开子代理列表生成垂直滚动条时可用宽度突变导致右侧指标横向左移抖动。 */}
+      <div
+        className="max-h-[440px] overflow-y-auto border-t border-line/60 bg-bg-panel/40 pl-3.5 pr-2.5 py-2.5 space-y-3 scroll-quiet [scrollbar-gutter:stable]"
+        style={{ scrollbarGutter: 'stable' }}
+      >
         {!hasPhases && (
           <div className="py-2 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
         )}
-        {phases.map((phase) => {
-          // 箭头与 aria 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠），而不是只看阶段
-          // 自身的偏好 —— 后者在卡折叠时会让所有阶段一律画 `>`，连上一击展开了哪个阶段都
-          // 看不出来，下一次点击会发生什么完全不可预判。
+        {phases.map((phase, phaseIdx) => {
+          const totalAgents = phase.agents.length;
+          const runningAgents = phase.agents.filter((a) => a.state === 'running').length;
+          const queuedAgents = phase.agents.filter((a) => a.state === 'queued').length;
+          const doneAgents = phase.agents.filter((a) => a.state === 'done').length;
+          const failedAgents = phase.agents.filter((a) => a.state === 'failed').length;
+          const cancelledAgents = phase.agents.filter((a) => a.state === 'cancelled').length;
+
+          const isPhaseRunning = active && runningAgents > 0;
+          const isPhaseQueued = active && !isPhaseRunning && queuedAgents > 0;
+          const isPhaseFailed = failedAgents > 0 && !isPhaseRunning;
+          const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAgents) && failedAgents === 0;
+          const isPhaseEmpty = totalAgents === 0;
+
+          // 箭头与 aria 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠，契约 385）
           const phaseVisible = isWorkflowPhaseVisible(cardKey, phase.title);
           return (
-            <div key={phase.title} className="space-y-1.5">
-              {/* 阶段标题行（点击展开/折叠名下全部子代理；卡折叠时一下 = 开卡 + 展开本阶段） */}
+            <div key={phase.title} className={phaseIdx > 0 ? "pt-2 space-y-1.5" : "space-y-1.5"}>
+              {/* 阶段标题行（克制极简 Section Header）：左缘与子代理列齐平，去整行背景色与边框，在途信号收敛于右侧胶囊 */}
               <button
                 type="button"
                 onClick={() => toggleWorkflowPhase(cardKey, phase.title)}
                 aria-expanded={phaseVisible}
-                className="flex w-full items-center gap-2 py-1 text-left text-[12px] font-semibold text-ink-soft hover:text-ink transition-colors group/phase"
+                className="group/phase flex w-full items-center gap-2 py-1.5 text-left transition-opacity hover:opacity-90 select-none"
               >
-                <RowIconSlot className="text-ink-faint group-hover/phase:text-ink">
+                {/* 左侧 14px 状态插槽：与子代理状态图标同列同轴，在途出 BrandSpinner，终态出 CircleCheck */}
+                <RowIconSlot className="text-ink-faint">
+                  {isPhaseRunning ? (
+                    <BrandSpinner size={11} className="text-accent" />
+                  ) : isPhaseDone ? (
+                    <CircleCheck size={11} className="text-ok/80" />
+                  ) : isPhaseFailed ? (
+                    <CircleAlert size={11} className="text-err" />
+                  ) : (
+                    <Circle size={9} className="text-ink-faint/60" />
+                  )}
+                </RowIconSlot>
+                <span
+                  className={`min-w-0 flex-1 truncate text-[12px] font-semibold ${
+                    isPhaseRunning
+                      ? 'text-ink'
+                      : isPhaseFailed
+                        ? 'text-err'
+                        : isPhaseEmpty
+                          ? 'text-ink-faint/70'
+                          : 'text-ink-soft group-hover/phase:text-ink'
+                  }`}
+                >
+                  {phase.title}
+                </span>
+                {/* 右侧：计数胶囊 + 折叠箭头（Accordion 标准布局） */}
+                <div className="shrink-0 flex items-center gap-2 text-ink-faint">
+                  <span
+                    className={`text-[10.5px] font-mono tabular-nums rounded-md px-1.5 py-0.5 ${
+                      isPhaseRunning
+                        ? 'bg-accent/15 text-accent font-semibold'
+                        : isPhaseFailed
+                          ? 'bg-err/10 text-err font-medium'
+                          : isPhaseDone
+                            ? 'bg-bg-active/80 text-ink-soft'
+                            : 'bg-bg-active/60 text-ink-faint'
+                    }`}
+                  >
+                    {phaseCountText(phase)}
+                  </span>
                   <ChevronRight
                     size={11}
                     className={`transition-transform duration-150 ${phaseVisible ? 'rotate-90' : ''}`}
                   />
-                </RowIconSlot>
-                <span className="min-w-0 flex-1 truncate">{phase.title}</span>
-                <span className="shrink-0 text-[10.5px] font-mono text-ink-faint tabular-nums rounded-md bg-bg-active/60 px-1.5 py-0.5">
-                  {phaseCountText(phase)}
-                </span>
+                </div>
               </button>
 
               {/* 子代理列表：嵌套导轨与刚性列对齐 */}
               <Collapsible open={phaseVisible}>
-                  <div className="ml-[6px] border-l-2 border-line/60 pl-3.5 space-y-1">
+                <div className="ml-[6px] border-l-2 border-line/60 pl-3.5 space-y-1 pt-1 pb-1">
                 {phase.agents.map((agent) => {
                   const durText =
                     agent.state === 'running' && agent.startedAt != null && agent.lastProgressAt != null
@@ -2460,7 +2643,7 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
 
                   return (
                     <div key={agent.id} className="group">
-                      <div className="flex items-center gap-1">
+                      <div className="relative flex items-center rounded-lg transition-colors hover:bg-bg-hover/60">
                       <button
                         type="button"
                         onClick={() => {
@@ -2468,7 +2651,7 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                           setWorkflowAgentOpen(cardKey, agent.id, !agentOpen[agent.id]);
                         }}
                         aria-expanded={expandable ? !!agentOpen[agent.id] : undefined}
-                        className={`flex min-w-0 flex-1 items-center gap-2.5 py-1.5 px-2 rounded-lg text-left text-[11.5px] transition-colors ${expandable ? 'hover:bg-bg-hover/70' : 'cursor-default'}`}
+                        className={`flex min-w-0 flex-1 items-center gap-2 py-1.5 pl-2 pr-0 text-left text-[11.5px] ${expandable ? 'cursor-pointer' : 'cursor-default'}`}
                       >
                         {/* 状态图标（14px 定宽插槽） */}
                         <RowIconSlot className="text-ink-faint">
@@ -2483,13 +2666,16 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                           )}
                         </RowIconSlot>
 
-                        {/* 任务名称与类型徽章（弹性独占空间） */}
+                        {/* 任务名称与实时状态（优先保证标题可读，实时命令享有充裕展开空间） */}
                         <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                          <span className="min-w-0 truncate text-ink font-medium">{agent.label}</span>
-                          {/* 运行中「当前工具」实时信号（旧行同款 md:inline 口径）：
-                              这是判断某个子代理此刻在干什么的唯一行内线索，不得省略。 */}
+                          <span className="shrink-0 max-w-[200px] truncate text-ink font-medium">
+                            {agent.label}
+                          </span>
+                          {/* 运行中「当前工具」实时信号：给予充裕的展开空间与轻量中性底衬，与名称清晰分区 */}
                           {agent.state === 'running' && agent.lastToolSummary && (
-                            <span className="hidden min-w-0 max-w-[180px] truncate font-mono text-[9.5px] text-ink-faint/80 md:inline">
+                            <span
+                              className="hidden min-w-0 max-w-[260px] truncate font-mono text-[9.5px] text-ink-faint/90 bg-bg-active/60 rounded px-1.5 py-0.5 md:inline"
+                            >
                               {agent.lastToolSummary}
                             </span>
                           )}
@@ -2499,10 +2685,7 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                           {(agent.isolation === 'worktree' || agent.isolation === 'remote') && (
                             <span className="shrink-0 text-[9.5px] text-ink-faint font-mono">{agent.isolation}</span>
                           )}
-                          {/* 「未真正执行、直接复用已保存结果」微标。**刻意不写「缓存命中」** ——
-                              那个词在本产品已属用量口径（provider prompt/KV 前缀缓存：请求真发了、
-                              只是便宜），两义共存会让用户把这行读成「跑了但便宜」，而它其实是
-                              「没跑」。故词面取**结果语义**，Tip 补事实（不消耗 token）。 */}
+                          {/* 「未真正执行、直接复用已保存结果」微标 */}
                           {agent.cached && (
                             <Tip content={t('workflowCachedTip')}>
                               <span className="shrink-0 text-[9.5px] text-accent font-sans">{t('workflowCached')}</span>
@@ -2513,27 +2696,32 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                           )}
                         </div>
 
-                        {/* 模型列（定宽 130px，左对齐，空位保底破折号防列坍塌） */}
-                        <div className="w-[130px] shrink-0 font-mono text-[10px] text-ink-faint truncate text-left">
-                          {agent.model || <span className="opacity-20">—</span>}
+                        {/* 指标列：模型名 + 用量 Tokens + 耗时，间距收敛为 gap-2，为左侧标题与状态腾出空间 */}
+                        <div className="flex items-center gap-2 shrink-0 font-mono text-ink-faint">
+                          {/* 模型列：收紧至 96px，超长自动截断，空位破折号 */}
+                          <div className="w-[96px] shrink-0 truncate text-left text-[10px]">
+                            {agent.model || <span className="opacity-20">—</span>}
+                          </div>
+
+                          {/* Tokens 列：收紧至 46px，等宽右对齐 */}
+                          <div className="w-[46px] shrink-0 text-right text-[10.5px] tabular-nums">
+                            {agent.tokens != null && agent.tokens > 0 ? (
+                              fmtTokens(agent.tokens)
+                            ) : (
+                              <span className="opacity-20">—</span>
+                            )}
+                          </div>
+
+                          {/* 耗时列：收紧至 44px，等宽右对齐 */}
+                          <div className="w-[44px] shrink-0 text-right text-[10.5px] tabular-nums">
+                            {durText || <span className="opacity-20">—</span>}
+                          </div>
                         </div>
 
-                        {/* Tokens 列（定宽 64px，等宽数字右对齐） */}
-                        <div className="w-[64px] shrink-0 font-mono text-[10.5px] text-right text-ink-faint tabular-nums">
-                          {agent.tokens != null && agent.tokens > 0 ? (
-                            fmtTokens(agent.tokens)
-                          ) : (
-                            <span className="opacity-20">—</span>
-                          )}
-                        </div>
+                        {/* 快捷查看过程按钮的预留槽位（20px），保证非 hover 时也有自然呼吸留白 */}
+                        <div className="w-5 shrink-0" />
 
-                        {/* 耗时列（定宽 58px，等宽数字右对齐） */}
-                        <div className="w-[58px] shrink-0 font-mono text-[10.5px] text-right text-ink-faint tabular-nums">
-                          {durText || <span className="opacity-20">—</span>}
-                        </div>
-
-                        {/* 展开箭头放在行按钮**内部**：整行（含箭头）都是展开热区，
-                            消除「箭头是死区」的跨端分裂（评审）。无可展开内容时留等宽占位。 */}
+                        {/* 展开折叠箭头：放置在行按钮最右侧末尾（pr-0），与 Step 标题行的 ChevronRight 绝对垂直对齐 */}
                         {expandable ? (
                           <ChevronRight
                             size={11}
@@ -2544,20 +2732,21 @@ function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind:
                         )}
                       </button>
 
-                      {/* 快捷「查看执行过程」：与行按钮平级（杜绝嵌套交互元素）；不可见时必须
-                          同时关掉命中（pointer-events-none）—— `opacity-0` 不等于不可点，
-                          否则行右缘的透明热区会被误点开大窗（评审）。 */}
+                      {/* 快捷「查看执行过程」：绝对定位在展开箭头左侧（right-[17px]），hover 该行时平滑显现 */}
                       <Tip content={t('workflowViewProcess')} side="top">
                         <button
                           type="button"
                           aria-label={t('workflowViewProcess')}
-                          onClick={() => openExec(agent.id, agent.label)}
-                          className="pointer-events-none flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-accent focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openExec(agent.id, agent.label);
+                          }}
+                          className="pointer-events-none absolute right-[17px] top-1/2 -translate-y-1/2 flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-accent focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
                         >
                           <FileSearch size={11} />
                         </button>
                       </Tip>
-                      </div>
+                    </div>
 
                       {/* 结构化展开卡片（契约 43 同心圆角 rounded-xl 搭配内层 rounded-lg，告别生硬大黑字 pre） */}
                       {agentOpen[agent.id] && (agent.promptPreview || agent.resultPreview) && (
@@ -2994,8 +3183,16 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
     if (open && active && el) el.scrollTop = el.scrollHeight;
   }, [out, open, active]);
 
+  // 进行中已耗时（引擎自报，claude tool_progress）：只在进行中、且 ≥2s 才显示 ——
+  // 1s 内的工具闪一下数字比没有更吵；终态不显示（帧值可能早于真实结束，假精度）。
+  const elapsed = active ? msg.content?.elapsedMs : undefined;
   const label = active ? (
-    <span className="activity-text shrink-0 text-[11.5px] font-medium leading-none" data-text="Running…">Running…</span>
+    <span className="flex shrink-0 items-baseline gap-1">
+      <span className="activity-text text-[11.5px] font-medium leading-none" data-text="Running…">Running…</span>
+      {elapsed != null && elapsed >= 2000 && (
+        <span className="font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">{fmtDurationShort(elapsed)}</span>
+      )}
+    </span>
   ) : msg.status === 'failed' ? (
     <span className="shrink-0 text-[11.5px] font-medium leading-none text-err">Failed</span>
   ) : msg.status === 'canceled' ? (

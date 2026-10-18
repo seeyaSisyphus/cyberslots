@@ -4,6 +4,7 @@
  */
 
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
@@ -37,6 +38,7 @@ import { readEngineConfigs, invalidateEngineConfigVersionCache } from './config/
 import { computeAllEngineCliPlans, cancelQueuedEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener } from './engine/engineCliUpdate';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
+import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { resolveHiddenModelsDeltaPatch, type SettingsWritePatch } from '@shared/remote';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
@@ -49,7 +51,7 @@ import { contextMenuLabel, disableContextMenu, enableContextMenu, getContextMenu
 import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, searchWorkspaceText, writeFileChecked } from './fs/fsService';
 import { clearWatcher, initFileWatcher, setWatchedFiles } from './fs/fileWatcher';
 import { compatAudit } from './engine/compatAudit';
-import { inlineImageDataUrl } from './engine/attachments';
+import { inlineImageDataUrl, inlineImageMime } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
 import { trustService } from './trust/trustService';
 import { worktreeService } from './worktree/WorktreeService';
@@ -88,6 +90,9 @@ function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId
       return snap.opencode.version;
     case 'omp':
       return snap.omp.version;
+    case 'omp-rpc':
+      // 与 omp 同一二进制同一版本读数（见 EngineConfigsSnapshot 的同源说明）。
+      return snap['omp-rpc'].version;
     case 'claude':
       return snap.claude.version;
     case 'dsh':
@@ -190,6 +195,9 @@ export function registerIpc(
     }),
   );
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
+  handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
+    sessions.cancelSubagents(sessionId, subagentIds),
+  );
   handle(IPC.sessionRetryCancel, (_e, sessionId: string) => sessions.cancelAutoRetry(sessionId));
   handle(IPC.sessionVisionSkipHistory, (_e, sessionId: string) => sessions.skipHistoryVision(sessionId));
   handle(IPC.sessionWarmUp, (_e, sessionId: string) => sessions.warmUp(sessionId));
@@ -263,6 +271,9 @@ export function registerIpc(
   handle(IPC.worktreeManageRemoveCheckout, (_e, req: { path: string; force?: boolean }) => sessions.worktreeManageRemoveCheckout(req));
   handle(IPC.worktreeManageDeleteBranch, (_e, req: { repoRoot: string; branch: string; force?: boolean }) => sessions.worktreeManageDeleteBranch(req));
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
+  // 跨引擎后台任务台账补拉（`background.tasks` 事件只在变化时下发，切会话/
+  // 重连窗口必须能取权威快照）。会话不存在返回 null，与事件投影同形。
+  handle(IPC.sessionBackgroundTasks, (_e, sessionId: string) => sessions.backgroundTasksSnapshot(sessionId) ?? null);
   handle(IPC.sessionSearch, (_e, req: SessionSearchRequest) => sessions.search(req));
   handle(IPC.sessionExport, async (e, sessionId: string) => {
     const meta = sessions.list().find((m) => m.id === sessionId);
@@ -583,6 +594,7 @@ export function registerIpc(
         codex: snap.codex.version,
         opencode: snap.opencode.version,
         omp: snap.omp.version,
+        'omp-rpc': snap['omp-rpc'].version,
         claude: snap.claude.version,
         dsh: snap.dsh?.version,
         antigravity: snap.antigravity.version,
@@ -896,6 +908,28 @@ export function registerIpc(
   handle(IPC.raceCancel, (_e, raceId: string) => race.cancel(raceId));
   handle(IPC.raceAcceptPreJudge, (_e, raceId: string) => race.acceptPreJudge(raceId));
   handle(IPC.raceDismissPreJudge, (_e, raceId: string) => race.dismissPreJudge(raceId));
+  handle(IPC.raceSendSteering, (_e, raceId: string, sessionId: string, text: string, attachments?: string[]) => {
+    const group = race.get(raceId);
+    const role = group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
+      ? 'builder' : group?.sessions.auditor === sessionId && group.stage === 'auditing' ? 'auditor' : undefined;
+    if (!group || !role || group.interrupted) throw new Error('race_not_steerable');
+    if (attachments !== undefined) {
+      if (!Array.isArray(attachments) || attachments.length > imageLimitForEngine(group.roles[role].engine)) {
+        throw new Error('race_invalid_image_attachment');
+      }
+      let totalBytes = 0;
+      for (const path of attachments) {
+        if (typeof path !== 'string' || !inlineImageMime(path)) throw new Error('race_invalid_image_attachment');
+        try {
+          totalBytes += statSync(path).size;
+        } catch {
+          throw new Error('race_invalid_image_attachment');
+        }
+        if (totalBytes > MOBILE_IMAGE_BASE64_MAX * 0.75) throw new Error('race_invalid_image_attachment');
+      }
+    }
+    return race.sendSteering(raceId, sessionId, text, attachments);
+  });
   handle(IPC.notificationList, () => notificationCenter().list());
   handle(IPC.notificationMarkRead, (_e, id: string) => notificationCenter().markRead(id));
   handle(IPC.notificationMarkReadForSession, (_e, sessionId: string) =>

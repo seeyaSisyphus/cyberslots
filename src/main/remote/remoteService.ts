@@ -24,6 +24,7 @@ import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
 import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
+import { isActiveBackgroundTask, type BackgroundTaskView } from '@shared/backgroundTask';
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -36,6 +37,7 @@ import {
   type EngineInfo,
   type PendingApproval,
   type RelayEnvelope,
+  type RemoteBackgroundTask,
   type RemoteNotificationItem,
   type RemoteQueueConsumedItem,
   type RemoteQueuedItem,
@@ -73,6 +75,53 @@ import type { ComputerService } from '../computer/ComputerService';
 import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
 const SCOPE = 'remote';
+
+/** 后台任务台账 → 远程投影（`SessionRuntimeView.backgroundTasks` 的唯一映射点）。
+ *  只保留手机 rail 需要的字段：裁掉桌面专用的 outputTail / detail / lastEvent /
+ *  parentId / source / engine，`link` 摊平成 toolCallId/messageId。
+ *  `undefined` 字段不落键 —— 线上 JSON 更小，且与消费端「缺省 = 无值」同口径。
+ *
+ *  **时间口径（契约 347/44）**：`elapsedMs` / `settledAgoMs` 是**投影时刻现算的年龄**，
+ *  不是起点时间戳。消费端以收帧时刻为锚点本地外推，绝不拿本机时钟减远端时间戳
+ *  （双端不做 NTP 对齐）。`startedAt/updatedAt` 仍原样保留供对表，但不得用于本地减法。 */
+export function projectRemoteBackgroundTasks(
+  tasks: readonly BackgroundTaskView[],
+  now: number = Date.now(),
+): RemoteBackgroundTask[] {
+  return tasks.map((task) => {
+    const active = isActiveBackgroundTask(task);
+    const settledAt = task.endedAt ?? task.updatedAt;
+    const byClock = active
+      ? task.startedAt !== undefined
+        ? Math.max(0, now - task.startedAt)
+        : undefined
+      : task.startedAt !== undefined
+        ? Math.max(0, settledAt - task.startedAt)
+        : undefined;
+    const candidates = [task.elapsedMs, byClock].filter((v): v is number => v !== undefined);
+    const elapsedMs = candidates.length > 0 ? Math.max(...candidates) : undefined;
+    return {
+      id: task.id,
+      kind: task.kind,
+      status: task.status,
+      title: task.title,
+      ...(task.subtitle !== undefined ? { subtitle: task.subtitle } : {}),
+      ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+      updatedAt: task.updatedAt,
+      ...(elapsedMs !== undefined ? { elapsedMs } : {}),
+      ...(active ? {} : { settledAgoMs: Math.max(0, now - settledAt) }),
+      ...(task.progressText !== undefined ? { progressText: task.progressText } : {}),
+      ...(task.eventCount !== undefined ? { eventCount: task.eventCount } : {}),
+      ...(task.exitCode !== undefined ? { exitCode: task.exitCode } : {}),
+      ...(task.error !== undefined ? { error: task.error } : {}),
+      ...(task.timedOut !== undefined ? { timedOut: task.timedOut } : {}),
+      cancellable: task.cancellable,
+      tracking: task.tracking,
+      ...(task.link?.toolCallId !== undefined ? { toolCallId: task.link.toolCallId } : {}),
+      ...(task.link?.messageId !== undefined ? { messageId: task.link.messageId } : {}),
+    };
+  });
+}
 
 /**
  * 硬件指标推送门（纯函数，便于测试锚定 —— 契约 203）。
@@ -1003,6 +1052,17 @@ export class RemoteService {
         }
         break;
       }
+      case 'background.tasks': {
+        // 跨引擎后台任务台账全量快照 → runtime 投影（手机端 BackgroundRailPill
+        // 数据源）。与 bg 计数同形：事件喂缓存 + 推 runtime。**刻意不动 bg
+        // 计数**：两者来源不同（台账 vs 旧式 background.status 镜像），拿任务
+        // 数反推计数会把「已结算但仍在 rail 保留窗」的任务算成在跑。
+        if (meta) {
+          this.runtimeFor(meta).backgroundTasks = projectRemoteBackgroundTasks(ev.snapshot.tasks);
+          this.pushRuntime(meta);
+        }
+        break;
+      }
       case 'session.shadowRefusal': {
         // 影子 git 判拒 → runtime 投影（手机端 ShadowGitPill 数据源）。与 bg 同形：
         // 事件喂缓存 + 推 runtime；判拒不写消息、不动消息签名，故同样需要
@@ -1235,13 +1295,17 @@ export class RemoteService {
   }
 
   /** 完整视图：优先级 = 事件喂的缓存 > SessionManager 快照 > meta 兜底。
-   *  models.available 过滤设置页隐藏黑名单（opencode/omp/antigravity，同桌面
+   *  models.available 过滤设置页隐藏黑名单（opencode/omp/omp-rpc/antigravity，同桌面
    *  渲染层选择器口径；当前模型始终保留）。thinking 另有目录兜底。 */
   buildRuntimeView(meta: SessionMeta): SessionRuntimeView {
     let c = this.runtimeCache.get(meta.id) ?? {};
     const cachedEngine = this.runtimeCacheEngine.get(meta.id);
     if (cachedEngine !== undefined && cachedEngine !== meta.engine) c = {};
     const snap = this.deps.sessions.remoteRuntimeSnapshot(meta.id);
+    // 后台任务台账快照（冷启动回落源）：与 bg 计数同构 —— 事件在手机连上之前
+    // 就发生过时，只能靠主进程注册表补拉。可选调用与 tower* 同因（单测 stub
+    // deps 只实现用到的子集）。
+    const bgTasksSnap = this.deps.sessions.backgroundTasksSnapshot?.(meta.id);
     const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
     // 本轮计时快照（**每次现算**，见下方 return 处注释）：一次 build 只取一次，
     // 保证 ms 与 id 来自同一次采样（分两次取可能跨回合，配对错位）。
@@ -1296,6 +1360,15 @@ export class RemoteService {
       // SessionManager 的实时镜像 —— 冷启动/远程服务重启（事件在连接之前就发生过）
       // 只能靠这条回填，否则「后台任务启动之后才连上手机的会话」永远看不到徽标。
       bg: c.bg ?? this.deps.sessions.remoteBackgroundCounts(meta.id) ?? { alive: 0, pending: 0 },
+      // 跨引擎后台任务台账：事件喂值优先；缺失时回落主进程注册表快照
+      // （冷启动/远程服务重启窗口）。**与 bg 计数互不推导**（见 ingest 分支）。
+      // 只有**确实上报过任务**（structuralRevision > 0）的台账才投影：懒建的空注册表
+      // 投影成 [] 会让手机把「无台账引擎」误判为「权威空台账」而不再回落消息派生。
+      backgroundTasks:
+        c.backgroundTasks ??
+        (bgTasksSnap && bgTasksSnap.structuralRevision > 0
+          ? projectRemoteBackgroundTasks(bgTasksSnap.tasks)
+          : undefined),
       // 影子 git 判拒（工作区级能力状态）：事件喂值优先，冷启动/重连窗口回落
       // SessionManager 的进程内记忆 —— 与 bg 同一取舍（判拒可能在手机连上之前
       // 就发生过）。缺省 = 未拒用，手机端据此隐藏 pill。
@@ -1364,9 +1437,14 @@ export class RemoteService {
         ? (s.antigravityHiddenModels ?? [])
         : meta.engine === 'omp'
           ? (s.ompHiddenModels ?? [])
-          : meta.engine === 'opencode'
-            ? (s.opencodeHiddenModels ?? [])
-            : [];
+          : meta.engine === 'omp-rpc'
+            ? (s.ompRpcHiddenModels ?? [])
+            : meta.engine === 'opencode'
+              ? (s.opencodeHiddenModels ?? [])
+              : [];
+    // `omp-rpc` 的黑名单是**自己那一栏**的 `ompRpcHiddenModels`：它的模型目录与 omp
+    // 同源，但两份黑名单**互不套用**（跨引擎套用是静默耦合 —— 用户以为只在 omp 隐藏，
+    // omp-rpc 也跟着变了）。桌面 `Composer`/`modelCatalogs`/`rpcHandler` 目录段同口径。
     if (hidden.length === 0) return available;
     return available.filter((m) => m === meta.modelId || !hidden.includes(m));
   }
@@ -1386,6 +1464,8 @@ export class RemoteService {
         defaultEffort = 'max';
         break;
       case 'omp':
+      case 'omp-rpc':
+        // omp-rpc 与 omp 同一档位值域（模型目录 thinking[]）；目录未水合时回落基础两档。
         efforts = fb?.efforts?.length ? fb.efforts : OMP_BASE_EFFORTS;
         defaultEffort = fb?.defaultEffort ?? efforts[efforts.length - 1];
         break;

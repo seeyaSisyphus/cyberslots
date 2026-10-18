@@ -55,6 +55,8 @@ const api: CyberSlotsApi = {
   sessionList: () => ipcRenderer.invoke(IPC.sessionList),
   sessionPrompt: (req) => ipcRenderer.invoke(IPC.sessionPrompt, req),
   sessionCancel: (sessionId) => ipcRenderer.invoke(IPC.sessionCancel, sessionId),
+  sessionCancelSubagents: (sessionId, subagentIds) =>
+    ipcRenderer.invoke(IPC.sessionCancelSubagents, sessionId, subagentIds),
   sessionRetryCancel: (sessionId) => ipcRenderer.invoke(IPC.sessionRetryCancel, sessionId),
   sessionVisionSkipHistory: (sessionId) => ipcRenderer.invoke(IPC.sessionVisionSkipHistory, sessionId),
   sessionWarmUp: (sessionId) => ipcRenderer.invoke(IPC.sessionWarmUp, sessionId),
@@ -63,6 +65,7 @@ const api: CyberSlotsApi = {
   sessionMarkPlanImplemented: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMarkPlanImplemented, sessionId, messageId),
   sessionWorkflowTranscript: (sessionId, messageId, agentId) =>
     ipcRenderer.invoke(IPC.sessionWorkflowTranscript, sessionId, messageId, agentId),
+  sessionBackgroundTasks: (sessionId) => ipcRenderer.invoke(IPC.sessionBackgroundTasks, sessionId),
   sessionRaceResultPatch: (req) => ipcRenderer.invoke(IPC.sessionRaceResultPatch, req),
     sessionSetSubagentModel: (sessionId, engine, slug, model) =>
       ipcRenderer.invoke(IPC.sessionSetSubagentModel, sessionId, engine, slug, model),
@@ -487,6 +490,7 @@ const api: CyberSlotsApi = {
   raceCancel: (raceId) => ipcRenderer.invoke(IPC.raceCancel, raceId),
   raceAcceptPreJudge: (raceId) => ipcRenderer.invoke(IPC.raceAcceptPreJudge, raceId),
   raceDismissPreJudge: (raceId) => ipcRenderer.invoke(IPC.raceDismissPreJudge, raceId),
+  raceSendSteering: (raceId, sessionId, text, attachments) => ipcRenderer.invoke(IPC.raceSendSteering, raceId, sessionId, text, attachments),
   onRaceEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, envelope: RaceEventEnvelope): void => listener(envelope);
     ipcRenderer.on(IPC.raceEvent, wrapped);

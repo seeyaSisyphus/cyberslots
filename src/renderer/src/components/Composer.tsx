@@ -17,6 +17,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  CornerDownRight,
   CircleAlert,
   ClipboardList,
   Cpu,
@@ -90,6 +91,7 @@ import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
 import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
+import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -294,6 +296,32 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 回合收尾但引擎后台任务仍存活/待接续：不拦输入，占位提示后台在跑。
   const bg = ui?.bgPending;
   const bgRunning = !inFlight && !starting && !!bg && bg.alive + bg.pending > 0;
+  // 本会话排队深度（响应式）：注入判据用 —— 已排队的消息必须先于新输入消费，
+  // 否则 steer 会插队（后发的先到引擎，提交顺序倒置；上游 kimi-tui.ts
+  // sendMessage 以同款理由拒绝 steer 插队）。
+  const queuedHere = useChatStore((s) => (s.queues[sessionId] ?? []).length);
+  // 在途注入判据（对齐上游 TUI `canSteerQueueIntoRunningTurn`）：引擎**确在跑**
+  //（投递在途/回退事务没有可注入的回合），且
+  //   · 后台任务在跑（bgPending.alive > 0）= 主 agent 可能正卡在 WaitFor 上，
+  //     其单次上限 90s（agent-core-v2 task-wait.ts WAIT_FOR_MAX_TIMEOUT_S）；
+  //   · 塔模式开启 = 上游同样无条件注入。
+  // 满足即「新输入 steer 进当前回合、立刻结束等待」，而不是排到队尾等它跑完。
+  // `pending`（已完成、接续回合未起）**不计入**：那一段是引擎自起回合的窗口，
+  // 注入会与即将开跑的回合计到同一拍，交给既有排队逻辑更稳。
+  // 能力面门控（契约 311）：ui.bgPending 是各引擎共用的账本投影，无原生 steer 的
+  // 引擎（如 omp）也会满足后台任务条件——按钮不得谎报「注入当前回合」，那些引擎
+  // 交给 steerLive 降级排队并如实提示「已在队首」。
+  // 排队纪律（上游 kimi-tui.ts sendMessage 同款）：已排队的消息必须先于新输入
+  // 消费（steer 只送新输入会让后发的先到引擎）；本条还在投递在途（sending，
+  // 如视觉转写期）同理退回排队，保持提交顺序。
+  const injectable =
+    meta?.capabilities?.steer === true &&
+    (meta?.status === 'running' || meta?.status === 'awaiting') &&
+    !sending &&
+    !undoing &&
+    !dispatching &&
+    queuedHere === 0 &&
+    ((bg?.alive ?? 0) > 0 || ui?.tower === true);
   // 右键翻面中止（彩蛋）：执行中且有草稿时，右下角显示的是「加入等待队列」时钟，
   // 老交互死角是「想中止须先把草稿剪切走、停完再贴回」。改为**右键就地翻面**成
   // 中止钮 —— 鼠标原地左键即停、草稿原样保留；指针移开 / 回合收尾 / 草稿清空 /
@@ -320,6 +348,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // dsh 的 Plan 轴按 preset 收看：minimal 未挂载 plan-mode，无按钮；
   // 其余档位可用（旧会话残留的 planMode 快照在 minimal 下按 Agent 呈现）。
   const planSupported = meta ? planModeSupported(meta.engine, meta.agentPreset) : false;
+  // **引擎级** Plan 支持（判据 `planModeSupported(meta.engine)`，不看 dsh preset）：
+  // false = 引擎根本没有 Plan 轴（如 omp-rpc，PLAN_MODE_SUPPORT=false）→ Plan 入口
+  // **整条隐藏**（不是置灰）。dsh 恒 true（其 preset 差异仍由上面的 planSupported
+  // 细化，minimal 下按钮仍出现且置灰，行为不变）。
+  const planEngineSupported = meta ? planModeSupported(meta.engine) : false;
   const isPlan = planSupported && ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
@@ -460,7 +493,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     if (sels) useChatStore.getState().clearSelections(sessionId);
     // 清空行内胶囊（文件 + 选区），避免发送后胶囊残留在输入框里。
     chipRef.current?.setPlainText('');
-    if (inFlight) {
+    // 在途注入：见 `injectable` 判据（等待后台任务/塔模式 → 立即注入当前回合）。
+    // 引擎拒绝注入时 steerLive 内部自动降级入队（附件与选区一并带走）。
+    if (injectable) {
+      void useChatStore
+        .getState()
+        .steerLive(sessionId, fullText, paths, sels)
+        .then((r) => {
+          if (r === 'steered') showToast({ message: t('injectedIntoRunningTurn') });
+        })
+        .catch(() => undefined);
+    } else if (inFlight) {
       // 忙碌/投递在途时入队，回合结束（或投递完成开跑）后自动依次发送
       useChatStore.getState().enqueue(fullText, paths, sels);
     } else {
@@ -531,7 +574,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       const current = uiModels?.current || meta.modelId || '';
       // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp slugs / opencode slugs / current）。
       const catalogSlugs = s.codexCatalog.map((c) => c.slug);
-      const ompSlugs = meta.engine === 'omp' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
+      const ompSlugs = meta.engine === 'omp' || meta.engine === 'omp-rpc' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
       const ocSlugs = meta.engine === 'opencode' ? (s.opencodeCatalog?.models ?? []).map((m) => m.slug) : [];
       const rawAvailable = uiModels?.available.length
         ? uiModels.available
@@ -541,10 +584,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             : current
               ? [current]
               : []
-          : meta.engine === 'omp'
+          : meta.engine === 'omp' || meta.engine === 'omp-rpc'
             ? current
               ? [current]
-              : [] // ACP 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）
+              : [] // 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）
             : ompSlugs.length
               ? current && !ompSlugs.includes(current)
                 ? [current, ...ompSlugs]
@@ -560,15 +603,19 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 : current
                   ? [current]
                   : [];
-      // antigravity/omp/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
+      // antigravity/omp/omp-rpc/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
+      // omp-rpc 与 omp 同目录，但取**自己那一栏**的 `ompRpcHiddenModels` —— 两份黑名单
+      // 互不套用（跨引擎套用 omp 那一栏的设置属沉默耦合）。改口径须与 ModelPicker 两处同步。
       const hidden =
         meta.engine === 'antigravity'
           ? (s.settings?.antigravityHiddenModels ?? [])
           : meta.engine === 'omp'
             ? (s.settings?.ompHiddenModels ?? [])
-            : meta.engine === 'opencode'
-              ? (s.settings?.opencodeHiddenModels ?? [])
-              : [];
+            : meta.engine === 'omp-rpc'
+              ? (s.settings?.ompRpcHiddenModels ?? [])
+              : meta.engine === 'opencode'
+                ? (s.settings?.opencodeHiddenModels ?? [])
+                : [];
       const available = hidden.length
         ? rawAvailable.filter((m) => m === current || !hidden.includes(m))
         : rawAvailable;
@@ -590,6 +637,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         override: s.efforts[sessionId],
         activeModel,
         kimiModels: s.kimiModels,
+        kimiCatalog: ui?.models?.catalog,
         codexCatalog: s.codexCatalog,
         codexDefaultEffort: s.codexDefaultEffort,
         opencodeCatalog: s.opencodeCatalog,
@@ -1251,7 +1299,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
           {/* omp 魔法关键词提示 — 正文里的 ultrathink/orchestrate/workflowz
               会静默触发特殊行为（深度思考/并行编排），此处提醒不拦截。 */}
-          {meta?.engine === 'omp' && MAGIC_KEYWORD_RE.test(text) && (
+          {(meta?.engine === 'omp' || meta?.engine === 'omp-rpc') && MAGIC_KEYWORD_RE.test(text) && (
             <div className="mx-3 mb-1 rounded-md bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-600 dark:text-amber-400">
               {t('ompMagicHint')}
             </div>
@@ -1312,8 +1360,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               <PermissionPicker sessionId={sessionId} />
             </AnimatedBarItem>
 
-            {/* PlanToggle: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={!hidePlan}>
+            {/* PlanToggle: 独立平滑动画展开/收起（引擎级无 Plan 轴 → 整条隐藏） */}
+            <AnimatedBarItem visible={!hidePlan && planEngineSupported}>
               <PlanToggle
                 isPlan={isPlan}
                 onToggle={cycleMode}
@@ -1390,7 +1438,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                     </button>
                   </Tip>
                 ) : (
-                  <Tip content={t('enqueue')}>
+                  // 等待后台任务 / 塔模式：图标与行为必须一致（时钟 = 排队，
+                  // 折返箭头 = 注入当前回合）。右键翻面中止的彩蛋两种形态都保留。
+                  <Tip content={injectable ? t('injectIntoRun') : t('enqueue')}>
                     <button
                       onClick={() => send()}
                       onContextMenu={(e) => {
@@ -1400,10 +1450,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                         setStopFlip(true);
                       }}
                       onAnimationEnd={() => setFlipBack(false)}
-                      aria-label={t('enqueue')}
+                      aria-label={injectable ? t('injectIntoRun') : t('enqueue')}
                       className={`${flipBack ? 'composer-flip-back' : ''} flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90`}
                     >
-                      <Clock size={15} />
+                      {injectable ? <CornerDownRight size={15} /> : <Clock size={15} />}
                     </button>
                   </Tip>
                 )
@@ -1550,6 +1600,10 @@ export function TopRails({
   const tower = useTowerRailState(sessionId);
   // Workflow rail: after race, before tower (契约 80: 赛马 → Workflow → 塔)
   const workflowRail = useWorkflowRailState(sessionId);
+  // 后台任务 rail：原生台账快照优先，缺省回落到消息流派生（Monitor / 后台 Bash /
+  // 异步子代理；Workflow 仍由上面专属 rail 承载）。数据在 Composer 只取一次，
+  // 组件只渲染不重复扫描（旧实现组件内再算一遍，每秒全量扫两趟）。
+  const backgroundRail = useBackgroundRailData(sessionId);
   if (
     !hasQueue &&
     !hasGoal &&
@@ -1557,6 +1611,7 @@ export function TopRails({
     !visibleChanges &&
     !hasRace &&
     !workflowRail &&
+    !backgroundRail &&
     !mergeBar &&
     !cronRail &&
     !shadowRefusal &&
@@ -1572,6 +1627,7 @@ export function TopRails({
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
       {workflowRail && <WorkflowRail sessionId={sessionId} />}
+      {backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />}
       {tower && <TowerRail sessionId={sessionId} />}
       {shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />}
       {ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />}
@@ -2409,6 +2465,7 @@ export function ModelPicker({
   const maybeRefreshEngineConfigs = useChatStore((s) => s.maybeRefreshEngineConfigs);
   const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
   const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
+  const ompRpcHiddenList = useChatStore((s) => s.settings?.ompRpcHiddenModels);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
@@ -2416,7 +2473,9 @@ export function ModelPicker({
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const ocHiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
-  const isOmp = meta?.engine === 'omp';
+  // omp-rpc 与 omp 同二进制同目录 → ModelPicker/EffortPicker 的 omp 分支一并覆盖它
+  // （模型清单、off/auto+thinking[] 档位、ompCatalog 懒加载触发）。
+  const isOmp = meta?.engine === 'omp' || meta?.engine === 'omp-rpc';
   const isDsh = meta?.engine === 'dsh';
   const isOpencode = meta?.engine === 'opencode';
   useEffect(() => {
@@ -2450,7 +2509,7 @@ export function ModelPicker({
           : current
             ? [current]
             : []
-        : meta?.engine === 'omp'
+        : meta?.engine === 'omp' || meta?.engine === 'omp-rpc'
           ? current
             ? [current]
             : []
@@ -2479,14 +2538,17 @@ export function ModelPicker({
       rawAvailable = merged;
     }
   }
+  // omp-rpc 取自己那一栏的黑名单（与 omp 互不套用，同上）。
   const available =
     meta?.engine === 'antigravity' && agyHiddenList?.length
       ? rawAvailable.filter((m) => m === current || !agyHiddenList.includes(m))
       : meta?.engine === 'omp' && ompHiddenList?.length
         ? rawAvailable.filter((m) => m === current || !ompHiddenList.includes(m))
-        : meta?.engine === 'opencode' && ocHiddenList?.length
-          ? rawAvailable.filter((m) => m === current || !ocHiddenList.includes(m))
-          : rawAvailable;
+        : meta?.engine === 'omp-rpc' && ompRpcHiddenList?.length
+          ? rawAvailable.filter((m) => m === current || !ompRpcHiddenList.includes(m))
+          : meta?.engine === 'opencode' && ocHiddenList?.length
+            ? rawAvailable.filter((m) => m === current || !ocHiddenList.includes(m))
+            : rawAvailable;
   const ompGroups = useMemo(() => {
     if (!isOmp || !ompCatalog) return null;
     const out = new Map<string, string[]>();
@@ -2562,7 +2624,7 @@ export function ModelPicker({
   const ompEntryOf = (id: string): OmpModelEntry | undefined => (isOmp ? ompCatalog?.models.find((c) => c.slug === id) : undefined);
   const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (isOpencode ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, claudeLabels, lang, short });
+    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
   const activeId = current || available[0]!;
 
   const subagentCap = subagentCapability(meta?.engine);
@@ -2577,6 +2639,7 @@ export function ModelPicker({
     override,
     activeModel: activeId,
     kimiModels,
+    kimiCatalog: uiModels?.catalog,
     codexCatalog: catalog,
     codexDefaultEffort: cfgDefault,
     opencodeCatalog: ocCatalog,
@@ -2647,7 +2710,9 @@ export function ModelPicker({
       newOptions = dEntry?.efforts ?? [];
       defaultEffort = dEntry?.defaultEffort;
     } else if (meta?.engine === 'kimi') {
-      const kEntry = kimiModels.find((m) => m.alias === id);
+      // 目录优先、config 别名表回落（与 resolveEffectiveEffort 同源）：目录里有、
+      // config 未声明的模型也有档位面；目录缺该 id（用户自建别名）时才回落。
+      const kEntry = uiModels?.catalog?.find((m) => m.model === id) ?? kimiModels.find((m) => m.alias === id);
       domainKnown = !!kEntry;
       newOptions = kEntry?.efforts ?? [];
       defaultEffort = kEntry?.defaultEffort;
@@ -3189,7 +3254,9 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     return s;
   };
   const isOpencode = meta?.engine === 'opencode';
-  const isOmp = meta?.engine === 'omp';
+  // omp-rpc 与 omp 同二进制同目录 → ModelPicker/EffortPicker 的 omp 分支一并覆盖它
+  // （模型清单、off/auto+thinking[] 档位、ompCatalog 懒加载触发）。
+  const isOmp = meta?.engine === 'omp' || meta?.engine === 'omp-rpc';
   // omp 精细档来自模型目录 thinking[]，目录是懒加载的 → 此前只有设置页
   // 赛马面板会触发拉取，普通会话里 ompCatalog 恒为 null，档位退化成
   // off/auto 两档。挂载即拉（in-flight 去重 + 主进程缓存，代价低）。
@@ -3219,6 +3286,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     override,
     activeModel: activeModel ?? '',
     kimiModels,
+    kimiCatalog: models?.catalog,
     codexCatalog: catalog,
     codexDefaultEffort: cfgDefault,
     opencodeCatalog: ocCatalog,
@@ -3773,13 +3841,13 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   const displaySeconds = entry.shown;
 
   const paused = goal.status === 'paused';
-  // 轮次进度（dsh）：引擎侧自动续跑的**第几轮**。codex/kimi 无此字段 → null，
-  // 展示退回 tokens 口径。roundsStarted 缺省按 0（goal 刚建、尚未起续跑轮）。
-  // 语义：dsh 的 roundsStarted 计「**已起**的续跑轮数」（round k 进行中即 = k），
-  // 首个人类回合不计入 → 主行显「第 0 轮」= 尚未起续跑轮（不是「没在干活」）。
-  // 上限（模型可自定，缺省 256）不占主行、进 tip，避免与「第 N 轮」读数打架。
+  // 轮次进度（dsh / claude）：引擎侧自动续跑的**第几轮**。
+  //   · dsh 有 maxGoalRounds → 主行「第 N 轮」、上限进 tip；
+  //   · claude 来自 active_goal.iterations（通常无上限）→ 同样显示当前轮；
+  //   · codex/kimi/agy 无此字段 → null，展示退回 tokens 口径。
+  // 任一字段在场即渲染（maxGoalRounds 单独在场时按 0 起算，保持旧数据兼容）。
   const goalRounds =
-    goal.maxGoalRounds === undefined
+    goal.roundsStarted === undefined && goal.maxGoalRounds === undefined
       ? null
       : {
           started: goal.roundsStarted ?? 0,
@@ -3811,19 +3879,24 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
           ? `${t('goal')} · ${t(statusKey)}`
           : `${t('goal')} · ${goal.status}`;
 
+  // 计数 tip：有轮次上限（dsh）时走轮次口径；无上限（claude 的 active_goal.iterations）
+  // 时主行已显示「第 N 轮」，tip 留给 token/预算 —— 否则 claude 的 tokensUsed 在整个
+  // GoalBar 里没有任何出口（旧实现挂 token tip，接轮次后不能把它挤掉）。
+  const goalTokenTip = `${t('goalTokensTitle', { n: fmtTokens(goal.tokensUsed) })}${goal.tokenBudget ? t('goalTokensBudget', { n: fmtTokens(goal.tokenBudget) }) : ''}`;
+
   return (
     <div className="border-b border-line bg-bg-panel">
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         {/* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
             两者互斥——dsh 的 tokensUsed 恒 0，挂 token tip 会显示「已用 0 tokens」。 */}
         {goalRounds ? (
-          <Tip content={t('goalRoundTip', { n: goalRounds.started, m: goalRounds.max })} side="bottom">
+          <Tip content={goalRounds.max === undefined ? goalTokenTip : t('goalRoundTip', { n: goalRounds.started, m: goalRounds.max })} side="bottom">
             <span className="inline-flex shrink-0 self-center">
               <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
             </span>
           </Tip>
         ) : (
-          <Tip content={`${t('goalTokensTitle', { n: fmtTokens(goal.tokensUsed) })}${goal.tokenBudget ? t('goalTokensBudget', { n: fmtTokens(goal.tokenBudget) }) : ''}`} side="bottom">
+          <Tip content={goalTokenTip} side="bottom">
             <span className="inline-flex shrink-0 self-center">
               <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
             </span>
@@ -3864,6 +3937,18 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
           <Trash2 size={11} />
         </IconBtn>
       </div>
+      {/* 引擎自报的「上次评估未通过」原因（claude active_goal.last_reason）：
+          只在 active 时存在，属于「还在推进」的状态说明，不是 blocked 终态。
+          单行截断 + Tip 看全文，避免长原因把输入区顶高。 */}
+      {goal.lastReason && (
+        <div className="flex items-center gap-1 px-3 pb-1.5 text-[11px] leading-[16px] text-ink-faint">
+          <CircleAlert size={11} className="shrink-0" />
+          <span className="shrink-0">{t('goalLastReasonLabel')}</span>
+          <Tip content={goal.lastReason} side="bottom" onlyOverflow delay={500}>
+            <span className="min-w-0 flex-1 truncate">{goal.lastReason}</span>
+          </Tip>
+        </div>
+      )}
       <GoalDeleteDialog
         open={deleteOpen}
         sessionId={sessionId}
@@ -4091,8 +4176,13 @@ export function AddMenu({
     (hideSwarm && swarmOn) ||
     (hideRace && raceActive) ||
     (hideGoal && goalOn);
+  // Plan 行可见性：引擎级无 Plan 轴（`planModeSupported(meta.engine)` === false，如
+  // omp-rpc）→ 不进菜单，也不占 hasAnyCollapsed（否则会留一条空分割线）。dsh 恒可见
+  // （置灰与否由 planSupported prop 决定，行为不变）。
+  const planEngineSupported = meta ? planModeSupported(meta.engine) : false;
+  const planVisible = hidePlan && planEngineSupported;
   const hasAnyCollapsed =
-    hideGoal || hideRace || hideSwarm || hidePermission || hidePlan;
+    hideGoal || hideRace || hideSwarm || hidePermission || planVisible;
   return (
     <div className={`relative ${className ?? ''}`}>
       <Tip content={t('addMenu')}>
@@ -4148,7 +4238,7 @@ export function AddMenu({
               <div className="my-1 border-t border-line" />
 
               {/* Plan 进菜单 */}
-              {hidePlan && (
+              {planVisible && (
                 <Tip content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
                   <button
                     onClick={() => {

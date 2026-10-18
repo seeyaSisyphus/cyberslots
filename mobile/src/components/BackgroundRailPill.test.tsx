@@ -1,0 +1,330 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * BackgroundRailPill 规格单测（移动端输入框上方「后台任务」行条）：
+ * 1. 无任务（原生台账与消息派生皆空）→ 不渲染；
+ * 2. 原生台账优先：`tasks` 非空时不再展示消息派生的后台卡；
+ * 3. 统一任务字段：标题 / 进度 / 事件数 / 耗时 / kind / status 双处（行条 + 抽屉）一致；
+ * 4. 终态任务保留窗口：窗口内可见，超时后随 rails 容器一起退场；
+ * 5. 左滑隐藏记录任务集合签名，任务变化（状态跃迁）后自动重新出现；
+ * 6. 撤销隐藏清签名；
+ * 7. 定位只认 link.messageId（摊平后的 `messageId`），无锚点只展开详情。
+ */
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+
+import BackgroundRailPill, {
+  BACKGROUND_RAIL_TERMINAL_GRACE_MS,
+  backgroundRailItemSignature,
+  buildBackgroundRailItems,
+  createBackgroundRailClock,
+  visibleBackgroundRailItems,
+} from './BackgroundRailPill';
+import { useI18nStore } from '../i18n';
+import { useRemoteStore } from '../store/remoteStore';
+import type { RemoteBackgroundTask, RemoteMessage } from '../rpc/protocol';
+
+let host: HTMLDivElement;
+let root: Root;
+
+const NOW = 1_700_000_000_000;
+
+function makeTask(over: Partial<RemoteBackgroundTask> = {}): RemoteBackgroundTask {
+  return {
+    id: 'task-1',
+    kind: 'shell',
+    status: 'running',
+    title: 'npm run build',
+    startedAt: NOW - 5000,
+    updatedAt: NOW - 1000,
+    cancellable: true,
+    tracking: 'live',
+    ...over,
+  };
+}
+
+/** 消息派生回落样本：Monitor 工具卡（仍在进行）。 */
+function makeMonitorMsg(id: string, title = 'watch server'): RemoteMessage {
+  return {
+    kind: 'tool_call',
+    id,
+    turnId: 1,
+    title,
+    toolKind: 'monitor',
+    toolName: 'Monitor',
+    status: 'in_progress',
+    createdAt: NOW - 3000,
+    monitor: { kind: 'ws', target: 'ws://127.0.0.1:9', timeoutMs: 0, eventCount: 4, lastEvent: 'tick' },
+  } as unknown as RemoteMessage;
+}
+
+function render(props: React.ComponentProps<typeof BackgroundRailPill>): void {
+  act(() => {
+    root.render(React.createElement(BackgroundRailPill, props));
+  });
+}
+
+/** 左滑贯穿（dx <= -110）松手直接触发隐藏，走 SwipeRail 的真实手势链路。 */
+function swipeDismiss(): void {
+  const track = host.querySelector('.swipe-track') as HTMLElement;
+  act(() => {
+    track.dispatchEvent(
+      new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 200, clientY: 10 }] as never }),
+    );
+    track.dispatchEvent(
+      new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 40, clientY: 10 }] as never }),
+    );
+    track.dispatchEvent(
+      new TouchEvent('touchend', { bubbles: true, changedTouches: [{ clientX: 40, clientY: 10 }] as never }),
+    );
+  });
+}
+
+function openSheet(): void {
+  // 行条主体带 aria-expanded；SwipeRail 底层的「隐藏」按钮没有（且 DOM 序更前）。
+  const row = host.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
+  expect(row).not.toBeNull();
+  act(() => {
+    row!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
+describe('BackgroundRailPill 移动端后台任务行条', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    localStorage.clear();
+    useI18nStore.getState().setLocale('zh');
+    useRemoteStore.setState({ backgroundRailDismissed: {} });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    localStorage.clear();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('无任务（原生台账与消息派生皆空）→ 不渲染', () => {
+    render({ sessionId: 's1', messages: [] });
+    expect(host.innerHTML).toBe('');
+  });
+
+  it('★ 原生台账优先：有 tasks 时不再展示消息派生的后台卡', () => {
+    render({ sessionId: 's1', messages: [makeMonitorMsg('msg-1')], tasks: [makeTask()] });
+    expect(host.textContent).toContain('npm run build');
+    expect(host.textContent).not.toContain('watch server');
+  });
+
+  it('★ 统一任务字段：行条展示标题/事件数/耗时，抽屉展示进度正文', () => {
+    render({
+      sessionId: 's1',
+      tasks: [makeTask({ eventCount: 3, elapsedMs: 5000, progressText: 'compiling...' })],
+    });
+
+    expect(host.textContent).toContain('后台任务');
+    expect(host.textContent).toContain('npm run build');
+    expect(host.textContent).toContain('3 事件');
+    expect(host.textContent).toContain('5s');
+
+    openSheet();
+    const drawer = document.body.querySelector('.pb-safe');
+    expect(drawer).not.toBeNull();
+    expect(drawer?.textContent).toContain('npm run build');
+    expect(drawer?.textContent).toContain('compiling...');
+    expect(drawer?.textContent).toContain('3 事件');
+  });
+
+  it('无原生台账时回落消息派生（Monitor 卡）', () => {
+    render({ sessionId: 's1', messages: [makeMonitorMsg('msg-1')] });
+    expect(host.textContent).toContain('watch server');
+    expect(host.textContent).toContain('4 事件');
+  });
+
+  it('★ 终态任务只在保留窗口内可见，超时后退场', () => {
+    render({
+      sessionId: 's1',
+      tasks: [makeTask({ status: 'completed', updatedAt: NOW - 1000, settledAgoMs: 1000 })],
+    });
+    expect(host.textContent).toContain('npm run build');
+
+    act(() => {
+      vi.advanceTimersByTime(BACKGROUND_RAIL_TERMINAL_GRACE_MS);
+    });
+    expect(host.innerHTML).toBe('');
+  });
+
+  it('终态任务已超出保留窗口 → 初始即不渲染', () => {
+    render({
+      sessionId: 's1',
+      tasks: [
+        makeTask({
+          status: 'failed',
+          updatedAt: NOW - BACKGROUND_RAIL_TERMINAL_GRACE_MS - 1,
+          settledAgoMs: BACKGROUND_RAIL_TERMINAL_GRACE_MS + 1,
+        }),
+      ],
+    });
+    expect(host.innerHTML).toBe('');
+  });
+
+  it('★ 左滑隐藏记录签名；任务状态跃迁（签名变化）后自动重新出现', () => {
+    render({ sessionId: 's1', tasks: [makeTask()] });
+    expect(host.textContent).toContain('npm run build');
+
+    swipeDismiss();
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(host.innerHTML).toBe('');
+    const recorded = useRemoteStore.getState().backgroundRailDismissed['s1'];
+    expect(recorded).toBe(backgroundRailItemSignature(buildBackgroundRailItems([makeTask()], [], NOW)));
+
+    // 同一签名：保持隐藏。
+    render({ sessionId: 's1', tasks: [makeTask()] });
+    expect(host.innerHTML).toBe('');
+
+    // 状态跃迁 → 签名变化 → 重新出现。
+    render({ sessionId: 's1', tasks: [makeTask({ status: 'waiting' })] });
+    expect(host.textContent).toContain('npm run build');
+  });
+
+  it('撤销隐藏：清空签名后立即恢复显示', () => {
+    const sig = backgroundRailItemSignature(buildBackgroundRailItems([makeTask()], [], NOW));
+    useRemoteStore.setState({ backgroundRailDismissed: { s1: sig } });
+    render({ sessionId: 's1', tasks: [makeTask()] });
+    expect(host.innerHTML).toBe('');
+
+    act(() => {
+      useRemoteStore.getState().dismissBackgroundRail('s1', '');
+    });
+    expect(host.textContent).toContain('npm run build');
+    expect(useRemoteStore.getState().backgroundRailDismissed['s1']).toBeUndefined();
+  });
+
+  it('★ 抽屉定位只认 link.messageId：有锚点跳转，无锚点只展开详情', () => {
+    const onLocate = vi.fn();
+    render({
+      sessionId: 's1',
+      tasks: [
+        makeTask({ id: 'linked', title: 'linked-task', messageId: 'msg-1' }),
+        makeTask({ id: 'plain', title: 'plain-task' }),
+      ],
+      onLocate,
+    });
+
+    openSheet();
+    const drawer = document.body.querySelector('.pb-safe') as HTMLElement;
+    expect(drawer).not.toBeNull();
+
+    const plainBtn = Array.from(drawer.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('plain-task'),
+    ) as HTMLButtonElement;
+    act(() => {
+      plainBtn.click();
+    });
+    expect(onLocate).not.toHaveBeenCalled();
+
+    const linkedBtn = Array.from(drawer.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('linked-task'),
+    ) as HTMLButtonElement;
+    act(() => {
+      linkedBtn.click();
+    });
+    expect(onLocate).toHaveBeenCalledWith('msg-1');
+  });
+});
+
+describe('buildBackgroundRailItems / 签名', () => {
+  it('原生任务归一：kind/status/title/progress/eventCount/elapsedMs 全量映射', () => {
+    const [item] = buildBackgroundRailItems(
+      [makeTask({ kind: 'subagent', status: 'waiting', progressText: '2/5', eventCount: 7, elapsedMs: 9000 })],
+      [],
+      NOW,
+    );
+    expect(item).toMatchObject({
+      key: 'native:task-1',
+      kind: 'subagent',
+      status: 'waiting',
+      title: 'npm run build',
+      progressText: '2/5',
+      eventCount: 7,
+      elapsedMs: 9000,
+    });
+  });
+
+  it('签名只含身份/类型/状态：进度与耗时变化不改签名，且与顺序无关', () => {
+    const a = buildBackgroundRailItems(
+      [makeTask({ id: 'a', progressText: '1/3', elapsedMs: 1000 }), makeTask({ id: 'b', status: 'waiting' })],
+      [],
+      NOW,
+    );
+    const b = buildBackgroundRailItems(
+      [makeTask({ id: 'b', status: 'waiting', progressText: '9/9', elapsedMs: 9999 }), makeTask({ id: 'a' })],
+      [],
+      NOW,
+    );
+    expect(backgroundRailItemSignature(a)).toBe('native:a:shell:running|native:b:shell:waiting');
+    expect(backgroundRailItemSignature(a)).toBe(backgroundRailItemSignature(b));
+  });
+
+  it('★ 原生台账为空数组 = 权威「没有任务」：不回落消息派生（防已 lost 任务复活）', () => {
+    const items = buildBackgroundRailItems([], [makeMonitorMsg('msg-1')], NOW);
+    expect(items).toEqual([]);
+  });
+
+  it('原生台账缺省（undefined）= 无台账引擎 → 回落消息派生', () => {
+    const items = buildBackgroundRailItems(undefined, [makeMonitorMsg('msg-1')], NOW);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ key: 'derived:msg-1', kind: 'monitor', status: 'in_progress' });
+  });
+
+  it('★ 可见性过滤只裁终态保留窗：全量列表（签名口径）不随退场变化', () => {
+    const settled = makeTask({ id: 'done', status: 'completed', updatedAt: NOW - 1000, settledAgoMs: 1000 });
+    const running = makeTask({ id: 'live' });
+    const all = buildBackgroundRailItems([settled, running], [], NOW);
+    // 全量保留（签名稳定）；可见列表只留活跃 + 窗口内终态。
+    expect(all.map((i) => i.key)).toEqual(['native:done', 'native:live']);
+    expect(visibleBackgroundRailItems(all, NOW).map((i) => i.key)).toEqual(['native:done', 'native:live']);
+    expect(visibleBackgroundRailItems(all, NOW + BACKGROUND_RAIL_TERMINAL_GRACE_MS + 1).map((i) => i.key)).toEqual([
+      'native:live',
+    ]);
+    // 退场前后签名一致 —— 退场不得触发「有变化再出现」。
+    const allLater = buildBackgroundRailItems([settled, running], [], NOW + BACKGROUND_RAIL_TERMINAL_GRACE_MS + 1);
+    expect(backgroundRailItemSignature(all)).toBe(backgroundRailItemSignature(allLater));
+  });
+
+  it('★ 终态任务退场（保留窗结束 / 主进程剪枝）不改变签名，已隐藏行条不无端复现', () => {
+    const settled = makeTask({ id: 'done', status: 'completed', settledAgoMs: 0 });
+    const running = makeTask({ id: 'live' });
+    const withTerminal = buildBackgroundRailItems([settled, running], [], NOW);
+    const afterExit = buildBackgroundRailItems([running], [], NOW + BACKGROUND_RAIL_TERMINAL_GRACE_MS + 1);
+    expect(backgroundRailItemSignature(withTerminal)).toBe(backgroundRailItemSignature(afterExit));
+    expect(backgroundRailItemSignature(withTerminal)).toBe('native:live:shell:running');
+  });
+
+  it('★ 收帧锚点外推：不拿本地时钟减远端 startedAt（时钟偏差不出现负数/跳变）', () => {
+    const clock = createBackgroundRailClock();
+    // 远端时钟比本地快 5 分钟：startedAt 在未来，裸减会得到负数。
+    const task = makeTask({ startedAt: NOW + 300_000, updatedAt: NOW + 300_000, elapsedMs: 2000 });
+    const [first] = buildBackgroundRailItems([task], [], NOW, clock);
+    expect(first!.elapsedMs).toBe(2000);
+    const [later] = buildBackgroundRailItems([task], [], NOW + 3000, clock);
+    expect(later!.elapsedMs).toBe(5000); // 锚点外推：2000 + 3s
+  });
+
+  it('★ 终态保留窗按收帧锚点外推（远端 updatedAt 偏差不导致立刻消失/长期滞留）', () => {
+    const clock = createBackgroundRailClock();
+    const task = makeTask({ status: 'completed', updatedAt: NOW + 300_000, settledAgoMs: 0 });
+    const items = buildBackgroundRailItems([task], [], NOW, clock);
+    expect(visibleBackgroundRailItems(items, NOW).map((i) => i.key)).toEqual(['native:task-1']);
+    const itemsLater = buildBackgroundRailItems([task], [], NOW + BACKGROUND_RAIL_TERMINAL_GRACE_MS + 1, clock);
+    expect(visibleBackgroundRailItems(itemsLater, NOW + BACKGROUND_RAIL_TERMINAL_GRACE_MS + 1)).toEqual([]);
+  });
+});

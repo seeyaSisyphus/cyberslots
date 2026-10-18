@@ -129,10 +129,34 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
     expect(pub.ompHiddenModels).not.toBeUndefined();
   });
 
+  it('★ omp-rpc 第三栏缺省也**恒下发 []**（不是省略键）—— 删掉投影行即红', () => {
+    // 与 opencode/omp 同口径：`undefined` = 桌面无此功能（手机端整块只读），
+    // `[]` = 有功能、当前全显示。写成条件展开（空则省略）会让新手机端配旧桌面退化成永久只读。
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.ompRpcHiddenModels).toEqual([]);
+    expect(pub.ompRpcHiddenModels).not.toBeUndefined();
+    // 键必须**在场**（不是靠 `?? []` 的读侧兜底；`in` 判定投影层真的写下了这一项）。
+    expect('ompRpcHiddenModels' in pub).toBe(true);
+  });
+
   it('显式值原样下发；显式空数组也是 []', () => {
-    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'] })))
-      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'] });
+    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: ['rpc/z'] })))
+      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: ['rpc/z'] });
     expect(toPublicSettings(legacySettings({ opencodeHiddenModels: [] })).opencodeHiddenModels).toEqual([]);
+    expect(toPublicSettings(legacySettings({ ompRpcHiddenModels: [] })).ompRpcHiddenModels).toEqual([]);
+  });
+
+  it('★ 三栏各自独立、互不套用：只改一栏时另两栏投影不受影响', () => {
+    // 跨引擎套用是静默耦合（用户以为只在 omp 隐藏，omp-rpc 也跟着变）——两份黑名单
+    // 必须各读各的键。改错键名（如 omp-rpc 支读 ompHiddenModels）会让本用例转红。
+    const onlyOc = toPublicSettings(legacySettings({ opencodeHiddenModels: ['oc/x'] }));
+    expect(onlyOc).toMatchObject({ opencodeHiddenModels: ['oc/x'], ompHiddenModels: [], ompRpcHiddenModels: [] });
+
+    const onlyOmp = toPublicSettings(legacySettings({ ompHiddenModels: ['omp/y'] }));
+    expect(onlyOmp).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: [] });
+
+    const onlyRpc = toPublicSettings(legacySettings({ ompRpcHiddenModels: ['rpc/z'] }));
+    expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: [], ompRpcHiddenModels: ['rpc/z'] });
   });
 
   it('antigravity 黑名单不下发（冻结期：不新增任何 agy 跨端面）', () => {
@@ -567,6 +591,26 @@ describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调�
 });
 
 describe('toRemoteMessages 编辑类工具投影', () => {
+  it('代码评审 findings 原样投影（移动端 ReviewCard 依赖）', () => {
+    const findings = {
+      level: 'high',
+      items: [
+        {
+          file: 'src/main/foo.ts',
+          line: 42,
+          summary: '并发 flush 时 map 未加锁',
+          shortSummary: '并发竞态',
+          failureScenario: '两个会话同时 flush → 后者覆盖前者',
+          category: 'correctness',
+          verdict: 'CONFIRMED' as const,
+        },
+      ],
+    };
+    const out = toRemoteMessages([toolMsg({ toolKind: 'review', toolName: 'ReportFindings', content: { findings } })])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.findings).toEqual(findings);
+  });
+
   it('edit 类调用携带 changeKind / additions / deletions / patch / diff', () => {
     const msg = toolMsg({
       toolKind: 'edit',
@@ -855,5 +899,39 @@ describe('toRemoteMessages 赛马结果卡投影（人工放行后手机端必�
     expect(out.raceResult).toMatchObject({ delivered: true, overridden: true, auditPassed: false, repairRound: 3 });
     // 正文尾行同步翻案（导出/搜索/种子不再与卡片矛盾）。
     expect(out.text).toContain('已交付（人工放行）');
+  });
+});
+
+describe('toRemoteMessages Monitor 卡投影', () => {
+  it('monitor 视图随投影下发；普通工具不携带', () => {
+    const msg = toolMsg({
+      toolKind: 'other',
+      toolName: 'Monitor',
+      title: '等待 dev server',
+      status: 'in_progress',
+      content: {
+        monitor: {
+          kind: 'command',
+          target: 'npm run dev',
+          timeoutMs: 300_000,
+          eventCount: 2,
+          lastEvent: 'VITE ready',
+        },
+      },
+    });
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.monitor).toMatchObject({
+      kind: 'command',
+      target: 'npm run dev',
+      timeoutMs: 300_000,
+      eventCount: 2,
+      lastEvent: 'VITE ready',
+    });
+
+    const plain = toolMsg({ toolKind: 'read', toolName: 'Read' });
+    const outPlain = toRemoteMessages([plain])[0];
+    if (!outPlain || outPlain.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(outPlain.monitor).toBeUndefined();
   });
 });

@@ -1,0 +1,76 @@
+# 04-326 · 跨引擎后台任务 rail v1 与 Claude Monitor 工具全链路
+
+> 起点是三个问题：「Monitor 工具卡有什么内容？怎么设计优雅的界面与交互？rail 里也有后台任务 rail 吗？」
+> 随后落地为两批实施：① Claude `Monitor` 工具全链路 + 从消息流派生的通用 `BackgroundRail`；
+> ② 跨引擎后台任务台账（主进程 `BackgroundTaskRegistry`）+ omp RPC 原生任务上报 + 双端 rail
+> 「桌面点击隐藏 / 手机左滑隐藏，有结构变化再出现」。两批都经对抗审核（Monitor 批次 Opus 首轮 +
+> 复审；跨引擎 rail 批次 workflow 双审核：协议/账本 + 双端 UI/契约），本文记录最终形态。
+
+## 一、问题事实与判据
+
+1. **Monitor 只被「认识」，没被「接住」**：`Monitor` 仅进了 `KNOWN_CLAUDE_TOOLS` 审计白名单（避免被误报为上游新工具）；`mapToolKind` 落到 `other`，标题只有工具名，`description / command / ws / timeout_ms` 全部丢失；后台账本零登记 —— 长驻监控（默认 5 分钟、上限 30 分钟、persistent 型到会话结束）期间主回合结束后会话被判 idle，空闲回收可能直接杀掉引擎进程（契约 199/247 的 `local_workflow` 同型事故）。
+2. **Monitor 的 `tool_result` 是派发回执，不是终态（对抗审核 P0）**：2.1.296 的 `MonitorOutput` 是 `{taskId, timeoutMs, persistent?}`，回执文本为 `Monitor started (task …)`；真终态走 `system/task_notification`，事件走排队 user 消息（`monitorEvent` / `<task-notification>`）。按回执收卡会「启动即报喜、事件全丢、卡面假完成」。
+3. **`task_started` 不得挂起主回合（P0）**：Monitor 是环境观察型任务，不是「需要等结果才能续跑」的子代理；塞进 `asyncTaskIds` 会让主回合统计行/置闲被压整段监控期，终局若只走 user 消息通道则回合永久挂死、且没有兜底定时器。
+4. **旧 rail 只扫消息卡**：`computeBackgroundRailState` 从 `tool_call` 消息派生，覆盖不到无卡任务（omp RPC 的后台 bash/eval job、detached 子代理等），也没有「任务集合/状态真变化才重现」的隐藏语义；各引擎原生 task/job 注册表字段高度相似，但适配器大多只消费了一小部分。
+5. **判据结论**：以上均属**功能设计遗漏**（Monitor 只规划了「识别工具名」，未规划生命周期/事件/账本/卡片；后台任务只规划了「消息卡派生」一条通路，未规划原生台账与统一 rail），不是纯代码 bug。
+
+## 二、统一模型与主进程台账（单一真源）
+
+- **共享模型（`src/shared/backgroundTask.ts`）**：`BackgroundTaskView` 跨主进程 / preload / 渲染层 / 手机 RPC 同一套字段 —— `id / engine / kind / status / title / subtitle / startedAt / updatedAt / endedAt / elapsedMs / progressText / eventCount / lastEvent / outputTail / exitCode / error / timedOut / cancellable / tracking / link{toolCallId,messageId,toolName} / parentId / source / detail`。`kind` = shell / subagent / monitor / workflow / agent-team / terminal / service / job / other；`status` = pending / running / waiting / stopping / completed / failed / canceled / timed_out / lost。
+- **结构签名 `backgroundTaskSignature`**：只含**活跃**任务的 `id:kind:status`（排序后 join），进度/耗时/输出尾巴一律不入签名；终态任务也不入 —— 终态退场不是「任务变化」，计入会让用户刚隐藏的 rail 无端重现。
+- **可见窗口 `visibleBackgroundTasks`**：活跃任务 + 终态保留窗（5s，`endedAt ?? updatedAt`），让用户看到「刚完成/刚失败」再淡出。
+- **会话级注册表（`src/main/engine/backgroundTaskRegistry.ts`）**：唯一写入口。`upsert` 合并（首次值优先、占位标题可升级、`eventCount` 取 max、`outputTail` 有界 20 行）、**终态粘滞**（终态后迟到的非终态帧整帧忽略，终态之间也不翻案）、`settle` 幂等；结构变化（新增/状态变化/lost/reset）立即 emit，纯进度 200ms 合并后 emit；终态任务 5s 后惰性剪枝（`snapshot()` 读路径剪枝，台账不随会话时长无界增长）；`generation` 每次 `new` 递增，消费端按 `(generation, revision)` 比较 —— close/undo 重建注册表后权威空快照能落地（否则旧实例的高 revision 会永久拒绝，幽灵任务清不掉）。
+- **事件与快照（`src/shared/types.ts`）**：`background.task.upsert` / `background.task.settled` / `background.task.lost`（引擎连接丢失时全量标失联）/ `background.task.reset` / `background.tasks`（权威全量快照）。`revision` 单调递增，`structuralRevision` 只在任务集合/状态变化时递增，消费端据此区分「进度刷新」与「结构变化」。
+- **接线**：`SessionManager` 懒建会话级注册表（`bgTasksFor`），`background.task.*` 在消息折叠前分流，`close()` 先 `reset()` 再 `dispose()`，`engine-exited` 分支 `markLost`；IPC `session:background-tasks` + preload `sessionBackgroundTasks` 供切会话/冷启动/重连补拉；远程 `SessionRuntimeView.backgroundTasks` + `RemoteBackgroundTask` 投影。
+- **跨端时间口径（契约 347/44）**：主进程在**投影时刻**现算 `elapsedMs`（活跃任务）与 `settledAgoMs`（终态任务），手机端以收帧时刻为锚点本地外推（同一 id 只接受更大的源值），**严禁**本地时钟减远端时间戳。
+
+## 三、omp RPC 端：只接原生事实，不猜终态
+
+- **只上报 `detached === true` 的子代理**：前台/阻塞式子代理照常开卡，但不打 `background`、不进 rail（旧实现无条件 `background:true`，把前台子代理误报成后台任务）。
+- **`agent_end{isTerminal}` 只收卡面，不结算 rail**：该事件在 wire 上只有 `type/isTerminal/yielded`，没有成功/失败判据，且真机实测比 `subagent_lifecycle{status}` 早约 4ms —— 抢先按 `completed` 结算会让随后到达的 `failed/aborted` 被终态粘滞吞掉，失败/被取消的子代理在 rail 上永久显示「已完成」。rail 终态统一由 `subagent_lifecycle` 终态 / `subagent_progress.status` 终态 / `async-result` 信封裁决；三者都没来则 `session_settled` 如实标 `lost`。
+- **异步作业**：`details.async{state,jobId,type}` 的 `running` → 登记（key 带代际），其他 state → 结算；`details.jobs[]` / `details.cancelled[]`（`wait/jobs/cancel` 工具的带内终态快照）按 id 结算 bash/eval 作业（`task` 型跳过，批终态由聚合回执与子代理帧裁决）；`async-result` 的 `details.jobs[]` **不带 status**（真机实测只有 `jobId/type/label/durationMs`），没有 status 证据时保持 running 交 `session_settled` 标 lost，**绝不默认 completed**。
+- **失联收口**：`session_settled` / 引擎意外退出 / 换审批档重启 / dispose —— 仍活跃的 detached 子代理与异步作业逐任务 `lost`，子代理卡同口径收 `canceled`（正文注明「会话已结算 / 引擎已退出，任务结果未知」），账本归零并广播 `background.status{change:'reset'}`；绝不伪造 `completed`，也不让卡永久停在 in_progress + background。
+- **任务 id 带派发代际**：子代理 `subagent:<parentToolCallId>:<id>`、异步作业 `async:<spawnGen>:<jobId>`。探针证实子代理 id 是模型自选 name（可重复）、作业 id 重启后从 1 重来；不带代际会被注册表的终态粘滞吞掉，同名复用后新任务在 rail 上完全不可见。
+- **标题**：模型自选 name（帧 `id`）→ 任务书首行；**不得用 `agent`**（它是子代理类型，真机实测恒为 `'task'`，批量派发会在 rail 上出现 N 行同名「task」）。
+- **进度字段**：`lastIntent` / `recentTools` / `recentOutput` / `toolCount` / `tokens` / `cost` / `durationMs` / `resolvedModel` 折进 `progressText / lastEvent / outputTail / eventCount / elapsedMs / detail`；`eventCount` 对 omp 子代理取的是 `toolCount`（工具调用数），文案仍是「N 事件」（已知语义未拆，见「明确不做与已知限制」）。
+
+## 四、Claude Monitor 全链路
+
+- **工具卡（`MonitorTaskView` + `ToolCallContent.monitor`）**：`kind: 'command' | 'ws'`、`target`（命令原文 / WS URL）、`timeoutMs`、`startedAt/elapsedMs`、`eventCount`、`lastEvent`、`events[]`（有界尾部）、`exitCode`、`timedOut`。桌面 `MessageItem.MonitorCard`、移动端 `TurnParts.MonitorCard` 同构：折叠态一行（雷达图标 + `description` + 状态 + 耗时 + 事件数），展开看目标（可复制）、最近事件、退出码/超时；事件不灌进主对话。
+- **生命周期**：`tool_use` 建卡 + `bg.register` → `tool_result` 若带结构化 `taskId` 或文本 `Monitor started (task …)`，判为**派发回执**：登记 `task_id ↔ tool_use_id`、保持 `in_progress`、**不 settle**、不把回执文本切进事件；`system/task_started` 识别 Monitor（已建卡 / `task_type` 含 monitor / `shell_kind==='monitor'`）后只登记映射，**不进 `asyncTaskIds`**；真终态 `system/task_notification` 收卡 + keyed settle（`stopped→canceled` / `failed→failed` / 其他→completed）。
+- **事件通道**：拦截 user 消息里的 `monitorEvent` / `mode:'task-notification'` / `<task-notification>` 文本，按 watchId 追加有界事件尾部（`outputTail` 上限 20 行）；user 角色的 text 块本就不进主时间线，吞掉不丢正文。映射不到唯一在跑的 Monitor 时记 `compatAudit('monitorEvent:unmapped')`，不造卡、不误挂。
+- **收口**：`finishTurn('interrupted')`、进程退出、回合边界重启、`conversation_reset`、`dispose` 全部收 canceled 卡并清 `monitorTaskIdToToolUse`；dispose 不广播，账本随后 `quietReset`。
+- **跨端**：`settingsProjection` 投影 `monitor` 到 `RemoteMessage`（桌面 / 手机协议同步），手机端同构卡。
+
+## 五、双端 rail 与隐藏交互
+
+- **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；展开列出全部任务，有 `link.messageId` 的点击定位正文（同时查 `data-msg-id` 与 `data-message-ids`，工具组内非首条也能命中），无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
+- **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/kimi/opencode/dsh）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow 与 `bgWait` 等待卡排除）。
+- **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按打开贴底 Sheet 查看全部任务，点击有锚点的任务定位并关闭 Sheet。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。Sheet 滚动区挂 `min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet`（契约 357）。
+- **重现语义**：桌面与手机同口径 —— 签名只计活跃任务的 `key:kind:status`；进度/耗时变化不重现，任务新增/状态跃迁重现；终态退场不算变化。
+
+## 六、验证与对抗审核
+
+- **审核**：Monitor 批次 Opus 首轮发现 2 个 P0（`tool_result` 当终态、`task_started` 挂起主回合）与事件捕获/停止收卡/投影限界等 P1/P2，修复后复审确认无阻断；跨引擎 rail 批次 workflow 双审核首轮均为 NOT READY —— 阻断：`agent_end` 抢跑结算、引擎退出/重启/销毁后台账与计数无生产者、`hydrateSession` 新增 IPC 未在测试替身中提供（3 个既有测试文件 9 例红）；主要：桌面原生→派生回落复活 lost/终态任务、隐藏签名随终态退场变化、`session_settled` 只标 rail 不收卡、注册表无界增长、任务 id 无代际、移动端裸减双端时钟、`bgKeys` 漏记 bash/eval key、缺 `details.jobs[]/cancelled[]` 通道、async-result 默认 completed、rail 标题退化为 `"task"`。全部修复后复审确认无阻断；另补 5 个次要项（事件快照 revision 守卫、活跃任务耗时兜底、桌面活跃计数/图标、移动端撤销竞态、Sheet 滚动容器选边）。
+- **测试**：`npx vitest run` 定向 9 文件 **94 例全绿**（`backgroundTask` 10、`backgroundTaskRegistry` 17、`OmpRpcAdapter.backgroundTask` 20、`remoteService.backgroundTasks` 8、`backgroundRailState` 11、`BackgroundRailPill` 17、3 个 chatStore 水合回归 11）；另定向 5 文件 **63 例全绿**；`ClaudeAdapter.monitor.test.ts` 15 例、`ClaudeAdapter.existingFeatures.test.ts` 15 例。
+- **类型检查**：`npm run typecheck:node` / `typecheck:web`（含 hooks-guard、check-reuse R3 协议 parity、ui-guard、agents-md、notes、test-policy）/ `typecheck:mobile` 全绿。
+- **未跑全量**（契约 417，仅定向 + 三端 typecheck）。
+
+## 七、明确不做与已知限制
+
+- **只有 omp RPC 接原生台账**；claude/codex/kimi/opencode/dsh 仍走消息派生兜底（后续按引擎逐步接 `backgroundTasks` 能力面）。
+- **Monitor 事件 wire 形态来自 2.1.296 二进制/schema 证据**，尚未跑真实 Monitor 探针；解析是防御式的（三种入口 + 八种 watchId 键名），建议后续补真机探针固定帧序。
+- **rail 不带逐任务取消按钮**：omp RPC 的 `cancel_subagent` 已有独立入口（后台子代理大窗），未接进 rail；Monitor 卡也未提供停止按钮（停止走模型/引擎侧）。
+- **omp 任务只有 `link.toolCallId`，没有 `link.messageId`**：桌面/手机对无卡任务只能就地展开详情，不能定位正文。
+- **`eventCount` 语义未拆**：omp 子代理取 `toolCount`（工具调用数），文案仍是「N 事件」；跨引擎语义不完全一致。
+- **桌面 rail 定位只滚动、无闪烁高亮**；桌面 rail 的隐藏/重现 hook 无组件级回归测试（移动端 pill 有 17 例）。
+- **移动端派生 rail 只扫描已加载的消息窗口**：任务卡被划出尾部窗口后 rail 会消失（与 WorkflowRail 同源限制）；omp RPC 有原生台账不受影响。
+- **终态任务 5s 后从台账剔除**：这是有意的内存上界；需要更长的「刚完成」回看时，正文卡仍是权威记录。
+
+## 八、行为口诀
+
+- **「派发回执 ≠ 终态」**：Monitor 的 `tool_result`、omp 的 `agent_end`、`details.async.running` 都只证明「引擎收下了」。
+- **「没有终态证据就标 lost，绝不伪造 completed」**。
+- **「任务 id 带代际，终态粘滞才不会吞掉下一次同名派发」**。
+- **「原生台账上报过（structuralRevision > 0）就不再回落消息派生」**。
+- **「隐藏记忆只认活跃任务的结构签名：进度不重现，新任务/状态跃迁才重现」**。

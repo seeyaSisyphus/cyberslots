@@ -386,6 +386,12 @@ interface RemoteStore extends PersistedState {
    *  赛马换代 / 流转 / 有新进展后自动恢复显示。localStorage 持久。 */
   raceNoticeDismissed: Record<string, string | undefined>;
   dismissRaceNotice: (raceId: string, signature: string) => void;
+  /** 会话 → 被手动左滑隐藏的后台任务 rail 签名（任务集合快照 id:kind:status）。
+   *  任务有变化（新增 / 状态跃迁）后自动恢复显示。**纯内存**：后台任务本身是
+   *  瞬态台账，重启后的旧签名没有意义（也不该把「隐藏」跨进程记住）。 */
+  backgroundRailDismissed: Record<string, string | undefined>;
+  /** 隐藏后台任务 rail（signature 传空串 = 撤销隐藏，清掉该会话的签名）。 */
+  dismissBackgroundRail: (sessionId: string, signature: string) => void;
 }
 
 let seq = 1;
@@ -606,6 +612,15 @@ export const useRemoteStore = create<RemoteStore>()(
         if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete next[k];
         persistDismissedMap(RACE_NOTICE_DISMISS_KEY, next);
         set({ raceNoticeDismissed: next });
+      },
+      backgroundRailDismissed: {},
+      dismissBackgroundRail: (sessionId, signature) => {
+        const next = { ...get().backgroundRailDismissed };
+        // 空签名 = 撤销隐藏：删键而不是记空串（读取侧 `dismissed === signature`
+        // 对空任务集合也成立，留空串会让「无任务」误判成已隐藏）。
+        if (signature) next[sessionId] = signature;
+        else delete next[sessionId];
+        set({ backgroundRailDismissed: next });
       },
       notifications: [],
       crons: [],

@@ -16,7 +16,6 @@ import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, 
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { ENGINE_LABELS, planModeSupported, type EngineId } from '@shared/types';
-import type { UnifiedMessage } from '@shared/types';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -59,6 +58,15 @@ import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
 import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
 import WorkflowRailPill from '../components/WorkflowRailPill';
+import BackgroundRailPill, {
+  BACKGROUND_RAIL_TERMINAL_GRACE_MS,
+  backgroundRailItemSignature,
+  buildBackgroundRailItems,
+  createBackgroundRailClock,
+  visibleBackgroundRailItems,
+  type BackgroundRailClock,
+} from '../components/BackgroundRailPill';
+import { isTerminalBackgroundTaskStatus, type BackgroundTaskStatus } from '@shared/backgroundTask';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
 import { ShadowGitPill } from '../components/ShadowGitPill';
@@ -4036,6 +4044,44 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       (m: any) => m.kind === 'tool_call' && (m.toolKind === 'workflow' || m.toolName?.toLowerCase() === 'workflow')
     );
   }, [msgWindow.items]);
+  // 后台任务 rail（原生台账优先，无台账时回落 Monitor / 后台 Bash / 异步子代理
+  // 消息派生；Workflow 仍由上面专属 rail 承载）。可见性判据与 pill 同源：
+  // 任务签名 === 已隐藏签名 → 不占位（含 rails 容器，防留下空壳边框）。
+  const backgroundRailDismissed = useRemoteStore((s) => s.backgroundRailDismissed[sessionId]);
+  const [bgRailClock, setBgRailClock] = useState(0);
+  // 收帧锚点表（契约 347/44）：主进程投影的 elapsedMs / settledAgoMs 是投影时刻的
+  // 年龄，本端以收帧本地时刻为锚点外推；绝不拿本地时钟减远端时间戳。
+  const bgRailClockRef = useRef<BackgroundRailClock | null>(null);
+  if (!bgRailClockRef.current) bgRailClockRef.current = createBackgroundRailClock();
+  // 终态任务在 rail 上保留 5s：窗口内每秒重算可见性，窗口结束即让 rails 容器
+  // 随空任务一起卸载。自终止定时器 —— 没有待退场任务就不再挂表。
+  useEffect(() => {
+    const tasks = runtime?.backgroundTasks ?? [];
+    if (tasks.length === 0) return;
+    const now = Date.now();
+    const items = buildBackgroundRailItems(tasks, [], now, bgRailClockRef.current ?? undefined);
+    const expiring = items.some(
+      (item) =>
+        isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus) &&
+        item.settledAt !== undefined &&
+        now - item.settledAt <= BACKGROUND_RAIL_TERMINAL_GRACE_MS,
+    );
+    if (!expiring) return;
+    const timer = setTimeout(() => setBgRailClock((n) => n + 1), 1000);
+    return () => clearTimeout(timer);
+  }, [runtime?.backgroundTasks, bgRailClock]);
+  const backgroundHasTasks = useMemo(() => {
+    const now = Date.now();
+    const items = buildBackgroundRailItems(
+      runtime?.backgroundTasks,
+      msgWindow.items,
+      now,
+      bgRailClockRef.current ?? undefined,
+    );
+    const visible = visibleBackgroundRailItems(items, now);
+    // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
+    return visible.length > 0 && backgroundRailItemSignature(items) !== backgroundRailDismissed;
+  }, [runtime?.backgroundTasks, msgWindow.items, backgroundRailDismissed, bgRailClock]);
   
   const railsActive =
     !!mergeBar ||
@@ -4045,6 +4091,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     showPlanPill ||
     hasRace ||
     workflowHasWorkflow ||
+    backgroundHasTasks ||
     showGoalPill ||
     showLivePill ||
     showChangesPill ||
@@ -5801,19 +5848,31 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 messages={messages}
                 running={sessionRunning}
-                separatorBottom={hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill}
+                separatorBottom={hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill}
               />
             )}
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} onOpenFile={canOpenFileRef} />}
             {workflowHasWorkflow && (
               <WorkflowRailPill 
                 sessionId={sessionId} 
-                messages={msgWindow.items as Extract<UnifiedMessage, any>[]} 
+                messages={msgWindow.items}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace}
+                separatorBottom={backgroundHasTasks || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill || showChangesPill}
                 onLocate={(msgId) => {
-                  // 同桌面：找到 DOM 并滚动
-                  const el = document.querySelector(`[data-message-id="${msgId}"]`);
-                  el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-                }} 
+                  // 走定位事务机（含让位闸门/闪烁高亮/贴底打断），与提问跳转同通道；
+                  // 旧实现查的 data-message-id 属性在本端 DOM 上不存在，恒 no-op。
+                  beginJumpToMessage(msgId, { align: 'center' });
+                }}
+              />
+            )}
+            {backgroundHasTasks && (
+              <BackgroundRailPill
+                sessionId={sessionId}
+                messages={msgWindow.items}
+                tasks={runtime?.backgroundTasks}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow}
+                separatorBottom={showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill || showChangesPill}
+                onLocate={(msgId) => beginJumpToMessage(msgId, { align: 'center' })}
               />
             )}
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
@@ -5821,7 +5880,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {showGoalPill && (
               <GoalStatusPill
                 sessionId={sessionId}
-                separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && hasRace}
+                separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && (hasRace || workflowHasWorkflow || backgroundHasTasks)}
                 onEdit={(objective) => {
                   // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即更新 Goal
                   //（桌面 GoalBar onEdit 同语义）；能力守卫防困在无出口的目标模式。
@@ -5841,7 +5900,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {showLivePill && (
               <LiveScreenPill
                 sessionId={sessionId}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill}
                 onOpen={() => setShowLive(true)}
               />
             )}
@@ -5887,7 +5946,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   //（引擎的已读水位线只由 TowerInbox 工具推进）。
                   client.call<RemoteTowerInboxView>('session.towerInbox', { sessionId }, 30_000)
                 }
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill}
               />
             )}
             {/* 影子 git 判拒行条（桌面 ShadowGitRail 同构）：工作区级能力状态，排变更条之前
@@ -5896,7 +5955,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <ShadowGitPill
                 sessionId={sessionId}
                 refusal={shadowRefusal}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showTowerPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showTowerPill}
               />
             )}
             {/* 上下文超窗行条（桌面 ContextOverflowRail 同构）：派生状态，整行点按
@@ -5906,7 +5965,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 used={ctxOverflow.used}
                 size={ctxOverflow.size}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill}
               />
             )}
             {/* 变更行条：存在代码变更时浮现，整行点按直达变更抽屉；X 关闭后有新变更自动重现。 */}
@@ -5914,7 +5973,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <ChangesStatusPill
                 sessionId={sessionId}
                 entries={changes}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill}
                 onOpen={() => void openChangesSheet()}
               />
             )}

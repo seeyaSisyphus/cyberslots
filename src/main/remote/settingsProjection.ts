@@ -11,6 +11,7 @@ import type {
   EngineId,
   AppSettings,
   CronTask,
+  MonitorTaskView,
   SessionMeta,
   UnifiedMessage,
   WorkspaceInfo,
@@ -31,6 +32,7 @@ import type {
   RemoteCronTask,
   RemoteMessage,
   RemoteMessageBody,
+  RemoteMonitorView,
   RemoteSubagentEvent,
   RemoteTaskCardView,
   RemoteWorkspaceEntry,
@@ -302,6 +304,8 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
           configured: sub.configured,
           drift: sub.drift,
           agentType: sub.agentType,
+          // 取消通道的寻址键：手机端大窗「停止」按它下发（缺了就只剩桌面能停）。
+          ids: sub.ids,
           stats: sub.stats,
         }
       : undefined,
@@ -409,11 +413,21 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           locations: raw.locations,
           task: taskView,
           workflow: toRemoteWorkflowView(raw),
+          monitor: toRemoteMonitorView(raw.content?.monitor),
           changeKind: raw.content?.changeKind,
           additions: raw.content?.additions,
           deletions: raw.content?.deletions,
           patch: raw.content?.patch,
           diff: raw.content?.diff,
+          // 工具进度元数据（claude tool_progress / tool_use_summary）：
+          // elapsed 只在进行中有意义（手机端同样按 active 门控渲染）；
+          // retry 是子代理模型调用的重试微标；groupSummary 是折叠组头第二行。
+          elapsedMs: raw.content?.elapsedMs,
+          retry: raw.content?.retry,
+          groupSummary: raw.content?.groupSummary,
+          // 代码评审结论（claude ReportFindings）：结构化条目原样透传，
+          // 移动端 ReviewCard 据此渲染；引擎原文仍走 detail。
+          findings: raw.content?.findings,
           // 后台/派发回执标记：手机端 ShellCard 卡头据此显示 in background /
           // dispatched receipt（与桌面同构，见 04-45 §后台任务）。
           background: raw.content?.background,
@@ -520,6 +534,20 @@ function toRemoteWorkflowView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }
   // 按「内部路径永不进 RPC」口径**剥除**（同 engineSessionId / contextSeed）。
   const { transcriptDir: _drop, ...safe } = wf;
   return safe;
+}
+
+/** Monitor 投影：事件是被监控命令的输出，仍按「有界」口径下发 —— 最多 20 条、
+ *  单条 2k 字符；`target` 是用户自己让模型监控的命令/URL 原文。
+ *  手机端每收到一条消息更新都会重收这份投影，故窗口取比主进程（50 条）更小的 20，
+ *  真实条数由 `eventCount`（不受窗口限制）承担。 */
+function toRemoteMonitorView(raw: MonitorTaskView | undefined): RemoteMonitorView | undefined {
+  if (!raw) return undefined;
+  const clip = (s: string): string => (s.length > 2000 ? `${s.slice(0, 2000)}…` : s);
+  return {
+    ...raw,
+    ...(raw.lastEvent ? { lastEvent: clip(raw.lastEvent) } : {}),
+    ...(raw.events ? { events: raw.events.slice(-20).map(clip) } : {}),
+  };
 }
 
 /** UnifiedMessage(tool_call) → `session.messageBody` 应答（**恒回全文，永不截断**）。
@@ -726,6 +754,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
     opencodeHiddenModels: s.opencodeHiddenModels ?? [],
     ompHiddenModels: s.ompHiddenModels ?? [],
+    ompRpcHiddenModels: s.ompRpcHiddenModels ?? [],
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     // computerEnabled 叠加平台能力门禁（与 ScreencastHub 同一真源）——平台不支持时

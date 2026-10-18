@@ -55,11 +55,13 @@ import type {
   ToolCallContent,
   ToolCallStatus,
   TurnRetryViewState,
+  KimiCatalogModel,
   UnifiedMessage,
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
 import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
+import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { SettingsWritePatch } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shared/subagentApply';
@@ -117,7 +119,7 @@ export type SearchPanelCause = 'hotkey' | 'sidebar-button' | 'navigate' | 'revea
 export interface SessionUiState {
   messages: UnifiedMessage[];
   usage?: { used: number; size: number; costUsd?: number };
-  models: { current: string; available: string[] };
+  models: { current: string; available: string[]; /** kimi KAP 目录元数据（展示名/档位/窗口）；非 kimi 引擎恒缺省。 */ catalog?: KimiCatalogModel[] };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   commands: SlashCommandInfo[];
   /** 引擎原生 swarm 模式状态（kimi KAP；swarm.update 推送，含自发退出）。 */
@@ -139,6 +141,13 @@ export interface SessionUiState {
    *  即「后台运行中」派生态，组件按需读取。易失运行态，不落盘
    * （引擎重启发 change:'reset' 自愈，会话删除随 ui 条目清理）。 */
   bgPending?: { alive: number; pending: number };
+  /** 跨引擎后台任务台账快照（`background.tasks` 事件 + 切会话/冷启动补拉）：
+   *  任务级明细（kind/status/摘要），与 bgPending 的聚合计数**互不替代**。
+   *  易失运行态，不落盘（引擎重启发 reset 快照自愈，会话删除随 ui 条目清理）。 */
+  backgroundTasks?: BackgroundTaskSnapshot;
+  /** BackgroundRail 手动隐藏时记住的任务结构签名（`backgroundTaskSignature`）：
+   *  任务集合/状态真变化即签名不同，行条自动重现。 */
+  backgroundRailDismissed?: string;
   /** 本会话所属工作区的影子 git 判拒（session.shadowRefusal 事件；切会话/
    *  重连后经 sessionShadowRefusal 补拉）。**工作区级能力状态**，不是对话
    *  事件：输入框上方行条据此表达「本工作区改动无法回退」，绝不落成消息。
@@ -597,6 +606,8 @@ interface ChatState {
   dismissContextOverflow(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的塔（Tower）行条（记录塔状态签名；塔真推进后自动恢复显示）。 */
   dismissTower(sessionId: string, signature: string): void;
+  /** 手动关闭输入框上方的后台任务行条（记录任务结构签名；任务集合/状态真变化后自动恢复显示）。 */
+  dismissBackgroundRail(sessionId: string, signature: string): void;
   /** 请求展开该会话的模型选择器（超窗行条「换大模型」快捷入口）。 */
   requestModelPicker(sessionId: string): void;
   /** 触发该会话变更清单重取（接受/回退后调用；所有 useChangedFiles 实例同步刷新）。 */
@@ -675,7 +686,11 @@ interface ChatState {
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
   /** 子代理配置生效进度（引擎 → 还在跑、挂起后会生效的会话数）。
    *  仅 codex/omp（spawn 级配置）与 opencode/kimi（共享 server）会推送；
-   *  缺省/0 = 无待生效。设置页据此显示一行状态。 */
+   *  缺省/0 = 无待生效。设置页据此显示一行状态。
+   *  **omp-rpc 刻意不推送**：它的适配器不实现 `setSubagentModels`（角色模型经 spawn 级
+   *  `--config` overlay 下发，非 adapter 方法，见 `@shared/engineCapabilities` 负锚点），
+   *  主进程没有下发回执可报 → 三张表对 omp-rpc 恒缺省（0 / 无 evidence / 无 degraded），
+   *  设置页按「无待生效」正常呈现。禁止为它造一条无源的 apply 行。 */
   subagentApply: Partial<Record<EngineId, number>>;
   /** 引擎内置/角色配置**最近一次下发的证据档**：ack = 引擎真回执（claude 的
    *  initialize 成功回执）；assumed = 引擎未回执/被拒，只算「已投递」。
@@ -713,9 +728,15 @@ interface ChatState {
   markSessionRead(id: string): Promise<void>;
   /** 错误卡一键重试：重发该会话最后一条用户提问（未水合时直接读持久化历史）。 */
   retryLast(sessionId: string): Promise<boolean>;
-  /** 卡面 steer：运行中注入指令（codex 原生），不可注入降级排队（kimi），
+  /** 卡面 steer：运行中注入指令（kimi KAP `prompts:steer` / codex 原生），
+   *  不可注入降级排队（连同附件与选区一并入队，不丢内容），
    *  空闲/出错会话直接作为新提问发送。 */
-  steerLive(sessionId: string, text: string): Promise<'steered' | 'queued' | 'sent'>;
+  steerLive(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    selections?: ChatSelection[],
+  ): Promise<'steered' | 'queued' | 'sent'>;
   enqueue(text: string, attachments?: string[], selections?: ChatSelection[]): void;
   /** Enqueue into a specific session（PermissionSheet 补充说明 / 定时任务忙碌插入用）。
    *  extra.source='cron' 时队列项带 ⏰ 定时任务角标。 */
@@ -1182,8 +1203,15 @@ export function applySessionMessagesTruncated(
   const ui = get().ui[payload.sessionId];
   if (!ui) return;
   const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === payload.messageId);
-  if (idx < 0) return;
-  mutateUi(set, payload.sessionId, (u) => ({ ...u, messages: u.messages.slice(0, idx) }));
+  // 回退 = 引擎会话被换新（主进程 close → 台账 reset）。即使本端视图里已找不到
+  // 锚点（本端发起的回退已自行截断），也必须清掉后台任务台账与隐藏签名 ——
+  // 否则旧引擎的幽灵任务会一直留在 rail 上，直到下一次新任务出现。
+  mutateUi(set, payload.sessionId, (u) => ({
+    ...u,
+    backgroundTasks: undefined,
+    backgroundRailDismissed: undefined,
+    ...(idx >= 0 ? { messages: u.messages.slice(0, idx) } : {}),
+  }));
 }
 
 /**
@@ -1643,7 +1671,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set({ ompCatalog: catalog });
       // 自愈：catalog 里缺运行时扩展 → 强制重试一次 full 路径（不阻塞 UI）
       const activeEngine = (get().sessions ?? []).find((s) => s.id === get().activeSessionId)?.engine;
-      if (activeEngine === 'omp') {
+      // omp-rpc 共用同一份 omp 模型目录 / `ompCatalogGet` 端点，运行时扩展 provider
+      // 自愈（codebuddy 等）对它同样适用，故一并触发。
+      if (activeEngine === 'omp' || activeEngine === 'omp-rpc') {
         const knownRuntime = new Set(['codebuddy']);
         const seenProviders = new Set(catalog.models.map((m) => (m.provider || '').toLowerCase()));
         const missing = [...knownRuntime].filter((p) => !seenProviders.has(p));
@@ -1715,6 +1745,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           codex: snap.codex.exists,
           opencode: snap.opencode.installed,
           omp: snap.omp.installed,
+          // omp-rpc 与旧 omp **同一二进制**（`omp --mode rpc-ui`）→ 安装态取自 snap.omp
+          // （readEngineConfigs 未为它单开一段；装没装 omp 即装没装 omp-rpc）。
+          'omp-rpc': snap.omp.installed,
           antigravity: snap.antigravity.installed,
           claude: snap.claude.installed,
           // dsh 预览引擎：总开关（settings.dshEnabled，默认关）折叠进可用性，
@@ -2338,6 +2371,31 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
       mutateUi(set, id, (ui) => ({ ...ui, shadowRefusal: refusal ?? undefined }));
     });
+    // 后台任务台账补拉（同影子 git 判拒的教训）：`background.tasks` 只在台账变化
+    // 时下发，切会话/冷启动/重连后必须主动取一次，否则行条丢失。null = 会话已
+    // 不存在（删除/关闭），按清空处理。事件帧可能先于补拉返回，revision 更旧的
+    // 结果不得覆盖更新的快照。**调用可缺省**：旧 preload / 不完整测试替身没有
+    // 该方法时静默跳过（同步抛错会让整个 hydrateSession 失败）。
+    void window.cyberslots?.sessionBackgroundTasks?.(id)
+      ?.then((snapshot) => {
+        if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
+        mutateUi(set, id, (ui) => {
+          if (!snapshot) return ui.backgroundTasks ? { ...ui, backgroundTasks: undefined } : ui;
+          const prev = ui.backgroundTasks;
+          // 跨注册表实例的 revision 不可比：close/undo 重建注册表后 revision 从 0
+          // 重来，必须按 (generation, revision) 比较，否则旧实例的高 revision 会
+          // 永久拒绝新实例的权威空快照（幽灵任务清不掉）。
+          if (
+            prev &&
+            (prev.generation > snapshot.generation ||
+              (prev.generation === snapshot.generation && prev.revision > snapshot.revision))
+          ) {
+            return ui;
+          }
+          return { ...ui, backgroundTasks: snapshot };
+        });
+      })
+      ?.catch(() => undefined);
     // 塔快照补拉（同影子 git 判拒的教训）：tower.update / tower.snapshot 只在状态
     // 变化时下发，切会话/冷启动/重连后必须主动取一次，否则行条与看板丢失。
     // 只在能力面支持时拉（其余引擎不会开塔，白拉一次 IPC 无意义）。
@@ -3182,6 +3240,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ dismissedTower: next });
   },
 
+  dismissBackgroundRail(sessionId, signature) {
+    // 会话级瞬态记忆（不落 localStorage）：任务结构签名变化即自动重现；
+    // 跨重启保留没有意义（重启后引擎台账与消息流都会重新对账）。
+    mutateUi(set, sessionId, (ui) => ({ ...ui, backgroundRailDismissed: signature }));
+  },
+
   requestModelPicker(sessionId) {
     set((s) => ({ modelPickerRequests: { ...s.modelPickerRequests, [sessionId]: (s.modelPickerRequests[sessionId] ?? 0) + 1 } }));
   },
@@ -3513,6 +3577,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       kimiModels: get().kimiModels,
       codexCatalog: get().codexCatalog,
       codexDefaultEffort: get().codexDefaultEffort,
+      kimiCatalog: effortModels?.catalog,
       opencodeCatalog: get().opencodeCatalog,
       ompCatalog: get().ompCatalog,
       dshCatalog: get().dshCatalog,
@@ -4110,24 +4175,37 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return true;
   },
 
-  async steerLive(sessionId, text) {
+  async steerLive(sessionId, text, attachments, selections) {
     const status = get().sessions.find((m) => m.id === sessionId)?.status;
     // 空闲/出错会话没有可注入的回合 — 直接作为新提问发送。
     if (status !== 'running' && status !== 'awaiting' && !get().sending[sessionId]) {
       void get()
-        .sendPromptTo(sessionId, text)
+        // 与 steerQueued 的空闲分支同口径：附件与选区一并直发，不能只发正文
+        //（Composer 已清空本地草稿，丢了就找不回）。
+        .sendPromptTo(sessionId, text, attachments, undefined, selections)
         .catch((err) => rlog.error('chat', 'steer idle direct send failed', { sessionId }, err));
       return 'sent';
     }
     let ok = false;
     try {
-      ok = await window.cyberslots.sessionSteer(sessionId, text, undefined, crypto.randomUUID());
+      // 选区随信封下发（与 steerQueued 同口径）：注入不丢「这段代码/这条批注」。
+      ok = await window.cyberslots.sessionSteer(
+        sessionId,
+        (selections?.length ? serializeSelections(selections) : '') + text,
+        attachments,
+        crypto.randomUUID(),
+        // 回显/落库用显示文本（用户真正打的那段）：信封只随请求下发。
+        // 缺省时 SessionManager 用整段信封正文回显（echoText = displayText ?? text），
+        // 选区信封会永久落进权威消息库、加载期重序列化判据命中不了（见 steerQueued 同参注释）。
+        text,
+      );
     } catch (err) {
       // 引擎/网络异常（如 KAP POST /prompts 失败）：不丢消息，降级排队。
       rlog.error('chat', 'sessionSteer ipc failed', { sessionId }, err);
     }
     if (ok) return 'steered';
-    get().enqueueTo(sessionId, text);
+    // 降级入队必须连同附件与选区 —— 只 enqueue 正文会把它们静默丢掉。
+    get().enqueueTo(sessionId, text, attachments, selections);
     return 'queued';
   },
 
@@ -5013,12 +5091,23 @@ export function contextWindowForModel(
   snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog'>,
   engine: EngineId | undefined,
   modelId: string,
+  /** kimi KAP 目录（会话 ui 里的那一份，见 SessionUiState.models.catalog）。 */
+  kimiCatalog?: KimiCatalogModel[],
 ): number | undefined {
   if (!modelId || !engine) return undefined;
   switch (engine) {
     case 'kimi':
-      return snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize;
+      // KAP 目录是引擎权威面（含未在 config.toml 声明过的模型）；config 别名表
+      // 兜住用户自建别名（目录里没有该 alias）。两者按各自 id 命中，缺省即 undefined
+      // （保持原值等引擎 usage 回推，绝不猜）。
+      return (
+        kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ??
+        snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize
+      );
     case 'omp':
+    // omp-rpc 与 omp 同二进制、同模型目录（`ompCatalog`），窗口口径一致 —— 绝不落到
+    // 下方 codex 目录 default（那会让 ContextRing 占比全错且无报错）。
+    case 'omp-rpc':
       return snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
     case 'opencode':
       return snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
@@ -5049,7 +5138,7 @@ export function syncUsageContextWindow(
   if (!usage || usage.size <= 0) return;
   const meta = s.sessions.find((m) => m.id === sessionId);
   if (!meta) return;
-  const size = contextWindowForModel(s, meta.engine, modelId);
+  const size = contextWindowForModel(s, meta.engine, modelId, s.ui[sessionId]?.models.catalog);
   if (!size || size <= 0 || size === usage.size) return;
   mutateUi(set, sessionId, (ui) => (ui.usage ? { ...ui, usage: { ...ui.usage, size } } : ui));
   clearOverflowDismissIfResolved(set, get, sessionId, { used: usage.used, size });
@@ -5381,6 +5470,25 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // 进视图），渲染层不再本地合成，避免与回声双份。
       return;
     }
+    case 'background.tasks':
+      // 跨引擎后台任务台账快照（主进程 BackgroundTaskRegistry 的权威全量视图）。
+      // 增量帧（background.task.*）已在主进程折进快照，渲染层只认全量帧；
+      // 只喂 ui 状态，不落消息流、不触发持久化。乱序/迟到的旧帧必须按
+      // (generation, revision) 丢弃 —— 补拉与事件是两条独立通道，旧事件
+      // 覆盖新补拉会让已结算任务重新变 running。
+      mutateUi(set, sessionId, (ui) => {
+        const prev = ui.backgroundTasks;
+        const next = event.snapshot;
+        if (
+          prev &&
+          (prev.generation > next.generation ||
+            (prev.generation === next.generation && prev.revision > next.revision))
+        ) {
+          return ui;
+        }
+        return { ...ui, backgroundTasks: next };
+      });
+      return;
     case 'vision.progress':
       // 视觉转写进度（瞬态）：active 期间流末尾显示转写指示；startedAt 在
       // 首个 active 事件锚定，后续 tick 复用（否则已用时秒数每帧归零）。
@@ -5504,7 +5612,13 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       }
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
-        models: { current: event.current, available: event.available.length ? event.available : ui.models.available },
+        models: {
+          current: event.current,
+          available: event.available.length ? event.available : ui.models.available,
+          // 目录同理「空视为无更新」：引擎未发该字段（旧 CLI）或发了空表时保留
+          // 已知目录，否则档位/展示名会在一次回声后整批消失。
+          catalog: event.catalog?.length ? event.catalog : ui.models.catalog,
+        },
       }));
       set((s) => ({
         sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: event.current } : m)),

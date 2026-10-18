@@ -179,8 +179,10 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 386. 引擎下发的权威展示名必须能覆盖本地占位名契约
 388. 会话复位与在途 spawn 自毁契约
 408. 跨平台 spawn 外部 CLI 不得依赖 shell 拼接参数契约
-412. 子代理用量并入父回合的 t/s 分母口径契约
+412. 派生流用量与生成时长同批入账契约
 413. 引擎 item 生命周期判据必须按通知方法名契约
+418. 会话重置帧的 id 语义与撤回回执契约
+419. 跨引擎后台任务台账单一真源契约
 
 ### 会话 / 消息库 / 用量与费用 → [`docs/agents/session.md`](docs/agents/session.md)
 16. 微型辅助状态指示与垂直留白压缩
@@ -331,6 +333,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 233. 内置浏览器调试抽屉模态弹窗视口防溢出契约
 267. 内置浏览器窗口几何与缩放口径契约
 411. 桌面侧车跨平台同协议与请求超时按平台分档契约
+415. 内置浏览器页面右键菜单原生弹出与上下文分流单一真源契约
 
 ### 双端 UI 规范 → [`docs/agents/ui.md`](docs/agents/ui.md)
 3. 操作按钮
@@ -433,15 +436,17 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 359. 并发会话的「陈旧基线整文件覆盖」防护与提交隔离契约
 368. 多会话共享工作树的改动面声明按会话隔离契约
 392. Linux 桌面端开机自启走 XDG Autostart 与 Exec 路径自愈契约
+417. 代理默认只跑定向单测、全量按需升级
 <!-- agents-index:end -->
 
 ## 常用命令
 
 - 开发：`npm run dev`（HMR）/ `npm run dev:frozen`（关 HMR）
 - 类型检查（改完代码必跑）：`npm run typecheck`（= node + web 双配置）
+- 单测（agent 默认只跑定向）：`npx vitest run <file...>` / `--changed` / `--dir <dir>` / `-t <pattern>`；全量只在 CI/发布或用户明确要求时跑：`npm run test:full`（受控入口：`npm run check:ci:behavior` / `check:ci:coverage` / `npm run dist`）。只跑定向时报告必须注明「未跑全量」（契约 417）。
 - 改动面检查（收尾必跑）：`npm run scope:check`（越界改动必须回退或经确认扩展，见「改动边界（强制）」）
 - 构建 / 打包：`npm run build`（先跑 typecheck）/ `npm run dist`（先跑 typecheck + test，覆盖全部 dist:* 入口；紧急跳过 `node scripts/dist.mjs --skip-checks`）
-- 打包闸口两档（`scripts/dist.mjs`）：**通用档**（typecheck + `test/packGate.smoke.test.ts` 测试基建自检，秒级）每个 dist 入口都跑；**全量档**（`npm test`）只在发布态入口（`dist` / `dist:win` / `dist:installer` / `dist:portable`）默认跑。`pack:dir` 是开发自测产物，默认免全量（要跑加 `--full-test`）。理由：全量里有一批负载敏感用例（真 git 子进程 / 墙钟性能断言）在 8 核满载下会假红，会把「打包失败」与「代码有问题」搅成同一信号。**单测超时口径**：全局 `testTimeout` 为 60s（`vitest.config.ts`），显式超时一律 ≥60s —— 真 git/文件系统子进程在满载下会被 I/O 争用顶到 20s 以上，健康用例会精确卡在超时线上假红；超时不削弱断言强度，退化实现照样会红。墙钟性能断言取宽阈值并注明实测依据（隔离值 + 满载值 + 退化基线）。**测试基建自检不可省**：`createRoot` 挂载后清空 `document.body` 却不 `unmount()` 会让 vitest 记 unhandled error —— 用例全绿也把退出码打成 1（2026-09-29 `Composer.goalRounds` 事故，pack:dir 每次必挂）。
+- 打包闸口两档（`scripts/dist.mjs`）：**通用档**（typecheck + `test/packGate.smoke.test.ts` 测试基建自检，秒级）每个 dist 入口都跑；**全量档**（`npm test`；人工入口 `npm run test:full`）只在发布态入口（`dist` / `dist:win` / `dist:installer` / `dist:portable`）默认跑。`pack:dir` 是开发自测产物，默认免全量（要跑加 `--full-test`）。理由：全量里有一批负载敏感用例（真 git 子进程 / 墙钟性能断言）在 8 核满载下会假红，会把「打包失败」与「代码有问题」搅成同一信号。**单测超时口径**：全局 `testTimeout` 为 60s（`vitest.config.ts`），显式超时一律 ≥60s —— 真 git/文件系统子进程在满载下会被 I/O 争用顶到 20s 以上，健康用例会精确卡在超时线上假红；超时不削弱断言强度，退化实现照样会红。墙钟性能断言取宽阈值并注明实测依据（隔离值 + 满载值 + 退化基线）。**测试基建自检不可省**：`createRoot` 挂载后清空 `document.body` 却不 `unmount()` 会让 vitest 记 unhandled error —— 用例全绿也把退出码打成 1（2026-09-29 `Composer.goalRounds` 事故，pack:dir 每次必挂）。
 - OS 图标重新生成：`node scripts/gen-icon.mjs` → 产出 `resources/icon.png`
 - 移动端 PWA 双端全量部署（LAN + WAN 对齐）：`npm run deploy:all`（自动检测依赖自愈、本地局域网免重启热生效与云端 VPS 原子部署对账）
 
@@ -452,7 +457,8 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - **一次跑齐**：`npm run check:ci`（= 调度器 `scripts/run-gates.mjs` 的 `ci-all` 聚合）。本地与 CI 读**同一份**门禁声明，口径不可能分叉；`npm run check:ci:static|behavior|coverage` 对应 CI 三条 lane。`npm run gates:list` 看依赖图。
 - **仓库卫生** `npm run verify:artifacts`：拦住一次性散落物入库（数字名 / `$null` / `.tmp-*` / `patch*.txt` / `__patch_*.py` / `scripts/probe-*.mjs` / `scripts/tmp-*`）。存量见 [清理清单](docs/tracked-artifacts-cleanup.md)，逐个人工确认后 `git rm --cached`（**保留磁盘文件**）再 `--update-baseline` 收紧。
 - **最小规则集 lint** `npm run lint`（oxlint，仅 `no-unused-vars` + `no-floating-promises`）：规则面刻意只有 2 条，不引入风格规则。**改代码时不要顺手全量 `--fix`**（见「改动边界」）。
-- **覆盖率棘轮** `npm run test:coverage && npm run coverage:guard`：按顶层目录（`src/main`、`src/renderer`、`src/shared`、`src/preload`、`mobile/src`）记基线，只许涨不许跌。基线在 `scripts/coverage-baseline.json`。
+- **覆盖率棘轮** `npm run check:ci:coverage`（= `test:coverage` + `coverage:guard` + 自检）：按顶层目录（`src/main`、`src/renderer`、`src/shared`、`src/preload`、`mobile/src`）记基线，只许涨不许跌。基线在 `scripts/coverage-baseline.json`。
+- **测试执行分级** `node scripts/test-policy-guard.mjs`：守住契约 417 的 `test:full` 入口、文档与 engine-onboard skill 指引不漂移；真校验与 `--selftest` 均已挂进 `typecheck` 链与 CI static lane。它**不拦截运行时全量**（advisory 规则，执行靠 agent 遵守）。
 - **决策记录** `.agents/notes/`：只在取舍过程值得留存时写（机械改动不写）。强制 `## Alternatives considered` 章节；`archived/` 冻结（sha256 封印，改一个字节即红）。见 [notes/README](.agents/notes/README.md)。门禁 `npm run notes:guard` 已挂进 `typecheck` 链。
 - **会话回放快照** `test/snapshots/<engine>/<scenario>/`：录制的 wire 帧经**真实**适配器归一化后与 `expected.json` 比对，防上游 wire 格式漂移（字段改名/搬层会导致消息静默丢失且不报错）。`CS_SNAPSHOT=replay`（默认，CI 用）/ `record` / `refresh`；后两者需 `CS_SNAPSHOT_ALLOW_WRITE=1` 才写盘。**上游升级导致快照红时，先看 diff 判断新行为是否正确，再决定改代码还是刷新期望**。
 - **持久化版本纪律** `src/main/config/schemaVersion.ts`：单一 `SCHEMA_VERSION` + append-only 迁移（每代一个 `migrate-vN-vN+1`，**永不改写历史迁移**）。迁移前旧文件另存为 `*.v<N>.bak`（**旧文件永不静默改写**），已是当前代则不写盘。

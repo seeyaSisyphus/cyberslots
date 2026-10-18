@@ -72,6 +72,12 @@ export interface ToolCardContentInput {
   diff?: { path?: string; oldText?: string; newText?: string };
   patch?: string;
   command?: string;
+  /** 进行中已耗时（引擎自报；见 `ToolCallContent.elapsedMs`）。 */
+  elapsedMs?: number;
+  /** 子代理调用重试微标（见 `ToolCallContent.retry`）。 */
+  retry?: ToolCallContent['retry'];
+  /** 一批工具调用的一行摘要（见 `ToolCallContent.groupSummary`）。 */
+  groupSummary?: string;
   matches?: number;
   exitCode?: number;
   changeKind?: 'add' | 'modify' | 'delete';
@@ -89,6 +95,10 @@ export interface ToolCardContentInput {
   bgTracking?: 'live' | 'detached';
   images?: string[];
   workflow?: ToolCallContent['workflow'];
+  /** Monitor 监控任务视图（见 `ToolCallContent.monitor`）。 */
+  monitor?: ToolCallContent['monitor'];
+  /** 代码评审结论（见 `ToolCallContent.findings`）。 */
+  findings?: ToolCallContent['findings'];
 }
 
 /**
@@ -108,6 +118,9 @@ export function buildToolContent(input: ToolCardContentInput): ToolCallContent |
   put('text', input.text);
   put('patch', input.patch);
   put('command', input.command);
+  put('elapsedMs', input.elapsedMs);
+  put('retry', input.retry);
+  put('groupSummary', input.groupSummary);
   put('matches', input.matches);
   put('exitCode', input.exitCode);
   put('changeKind', input.changeKind);
@@ -125,6 +138,8 @@ export function buildToolContent(input: ToolCardContentInput): ToolCallContent |
   put('bgTracking', input.bgTracking);
   put('images', input.images);
   put('workflow', input.workflow);
+  put('monitor', input.monitor);
+  put('findings', input.findings);
 
   // diff 的嵌套字段同样「有值才建键」（claude / omp / KAP 都有嵌套 undefined 的历史）。
   // `path` 是全形态**必填**（`ToolCallContent['diff'].path: string`），故这里必有键；

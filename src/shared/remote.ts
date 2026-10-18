@@ -26,6 +26,7 @@ import type {
   PlanEntry,
   ProviderQuotaInfo,
   QuotaTierInfo,
+  ReviewFindings,
   SessionCapabilities,
   ShadowRefusal,
   SessionMeta,
@@ -37,6 +38,7 @@ import type {
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { ErrorDetail } from './errorDetail';
 import type { RemoteSubagentActivity } from './subagentLiveness';
+import type { BackgroundTaskKind, BackgroundTaskStatus } from './backgroundTask';
 import type { PublicSTTSettings } from './stt';
 import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
 export * from './stt';
@@ -81,7 +83,7 @@ export type RemoteEngineSettingsCatalog = Partial<
       presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
-      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
+      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp/omp-rpc 有）。
        *
        *  为什么必须另开一份而**不能**直接读 `models`：`models` 是给选择器用的，
        *  已经滤掉黑名单 —— 手机端若拿它渲染「隐藏模型管理」，刚隐藏的模型当场从
@@ -161,7 +163,7 @@ export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId'>
   return !m.archived && !m.raceId;
 }
 
-/** 模型展示黑名单是否真的变了（opencode / omp）。
+/** 模型展示黑名单是否真的变了（opencode / omp / omp-rpc）。
  *
  *  为什么不能只看 `patch.opencodeHiddenModels !== undefined`：手机端每次提交都是
  *  **整表**（集合即全集），点一次「全部显示」与点一次「隐藏 A」都会带该键；按
@@ -175,14 +177,16 @@ export function hiddenModelsChanged(
   after: HiddenModelsCarrier,
 ): boolean {
   return !sameStringSet(before.opencodeHiddenModels, after.opencodeHiddenModels)
-    || !sameStringSet(before.ompHiddenModels, after.ompHiddenModels);
+    || !sameStringSet(before.ompHiddenModels, after.ompHiddenModels)
+    || !sameStringSet(before.ompRpcHiddenModels, after.ompRpcHiddenModels);
 }
 
 /** 结构类型而非 `AppSettings`：本文件刻意不引 ./types 的运行时符号（避免循环依赖，
- *  见文件头注），故这里只声明用得到的两个字段。 */
+ *  见文件头注），故这里只声明用得到的三个字段。 */
 export interface HiddenModelsCarrier {
   opencodeHiddenModels?: string[];
   ompHiddenModels?: string[];
+  ompRpcHiddenModels?: string[];
 }
 
 /** 模型展示黑名单的**增量写形态**：`add` / `remove` 两组 slug。
@@ -242,12 +246,13 @@ export function hiddenModelsDeltaForToggle(slug: string, hidden: boolean): Hidde
 
 /** 模型展示黑名单的**增量命令字段**（写形态，绝不落盘）。
  *
- *  与 `PublicSettings` 上的 `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）
- *  刻意分开：读是「当前全量」，写是「我这次改了什么」。混用会让写者被迫对他没看过的
- *  slug 做断言 —— 那正是丢更新的根因。 */
+ *  与 `PublicSettings` 上的 `opencodeHiddenModels` / `ompHiddenModels` /
+ *  `ompRpcHiddenModels`（读投影，整表）刻意分开：读是「当前全量」，写是「我这次
+ *  改了什么」。混用会让写者被迫对他没看过的 slug 做断言 —— 那正是丢更新的根因。 */
 export interface HiddenModelsDeltaPatch {
   opencodeHiddenModelsDelta?: HiddenModelsDelta;
   ompHiddenModelsDelta?: HiddenModelsDelta;
+  ompRpcHiddenModelsDelta?: HiddenModelsDelta;
 }
 
 /** 桌面 `IPC.settingsSet` / `saveSettings` 的写入形态：设置字段 + 增量命令字段。
@@ -272,13 +277,16 @@ export function resolveHiddenModelsDeltaPatch<P extends object>(
   before: HiddenModelsCarrier,
   rawPatch: P & HiddenModelsDeltaPatch,
 ): Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier {
-  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ...rest } = rawPatch;
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ompRpcHiddenModelsDelta, ...rest } = rawPatch;
   const out = rest as unknown as Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier;
   if (opencodeHiddenModelsDelta !== undefined) {
     out.opencodeHiddenModels = mergeHiddenModelsDelta(before.opencodeHiddenModels, opencodeHiddenModelsDelta);
   }
   if (ompHiddenModelsDelta !== undefined) {
     out.ompHiddenModels = mergeHiddenModelsDelta(before.ompHiddenModels, ompHiddenModelsDelta);
+  }
+  if (ompRpcHiddenModelsDelta !== undefined) {
+    out.ompRpcHiddenModels = mergeHiddenModelsDelta(before.ompRpcHiddenModels, ompRpcHiddenModelsDelta);
   }
   return out;
 }
@@ -648,6 +656,13 @@ export interface RemoteSessionChangeEntry {
   status: 'modified' | 'added' | 'deleted' | 'accepted';
   sessions: number;
   tracked?: boolean;
+  /** 归属证据强度：confirmed = 有回合归因；suspected = 仅工具窗口 mtime（E4
+   *  疑似轨）；legacy = 旧台账或只有 touched、无回合记录。 */
+  confidence?: 'confirmed' | 'suspected' | 'legacy';
+  /** 回合落账后磁盘又被回合外改动（UI 可提示「外部修改」）。 */
+  externalModified?: boolean;
+  /** 回合统计里的「纯格式」增删近似（缺省 = 语言不安全或无法分解）。 */
+  formatting?: { adds: number; dels: number; only: boolean };
 }
 
 /** 单个变更文件的编辑前/后内容（null = 不存在）。 */
@@ -720,6 +735,22 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** Claude Code Monitor 工具的监控任务视图（桌面 MonitorTaskView 同构投影）。
+ *  手机端只读展示：目标、有界事件尾部、状态、超时。`target` 是命令原文/URL；
+ *  投影层已把 events 限制为最近 20 条、单条 2k 字符。 */
+export interface RemoteMonitorView {
+  kind: 'command' | 'ws';
+  target: string;
+  timeoutMs: number;
+  startedAt?: number;
+  elapsedMs?: number;
+  eventCount?: number;
+  lastEvent?: string;
+  events?: string[];
+  exitCode?: number;
+  timedOut?: boolean;
+}
+
 /** session.messageBody 返回 —— 单条工具调用的**全文正文**（按需拉取，替代随帧下发）。
  *  投影只带「未下发」标记时，手机端展开卡片前用本方法取回。
  *  **恒回全文、永不截断**（数据层 2026-09-23 去截断原则）；handler 内不做 defer 判断，幂等。
@@ -784,6 +815,8 @@ export interface RemoteTaskCardView {
     drift?: boolean;
     /** 子代理类别（各引擎派发入参的类别名，卡头徽标数据源）。 */
     agentType?: string;
+    /** 引擎侧子代理 id（单独取消的寻址键；不是展示字段）。批量派发一张卡多个 id。 */
+    ids?: string[];
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }
@@ -861,6 +894,14 @@ export type RemoteMessage =
       patch?: string;
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
+      /** 进行中已耗时（引擎自报；手机端同样只在进行中、≥2s 显示）。 */
+      elapsedMs?: number;
+      /** 子代理模型调用重试微标（中性色：重试 ≠ 失败）。 */
+      retry?: { attempt: number; maxRetries: number; delayMs?: number };
+      /** 引擎对一批工具调用的一行摘要（折叠工具组头第二行；模型原文）。 */
+      groupSummary?: string;
+      /** 代码评审结论（claude ReportFindings）：结构化条目供移动端评审卡渲染。 */
+      findings?: ReviewFindings;
       /** 后台命令卡：跨回合在引擎侧后台运行，真终态由引擎后续事件驱动 ——
        *  手机端卡头显「in background」而非「已结束」。 */
       background?: boolean;
@@ -871,6 +912,8 @@ export type RemoteMessage =
        *  仅 Claude Code 的 Workflow 工具调用携带（toolKind/toolName='workflow'）。
        *  phases/agents 内嵌为普通对象（类型同 @shared/types 的 WorkflowRunView）。 */
       workflow?: WorkflowRunView;
+      /** Claude Code Monitor 工具的监控任务视图（桌面同构投影）。 */
+      monitor?: RemoteMonitorView;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {
@@ -995,6 +1038,37 @@ export interface RemoteTowerSnapshot {
   readAt: number;
 }
 
+/** 跨引擎后台任务台账的远程投影（`SessionRuntimeView.backgroundTasks` 元素）。
+ *  字段名与 `@shared/backgroundTask` 的 `BackgroundTaskView` 保持同构，仅把
+ *  `link.toolCallId/messageId` 摊平、裁掉桌面专用的 outputTail/detail/lastEvent
+ *  等重字段 —— 手机 rail 只需要「还在跑 / 已结算」与一行摘要。
+ *  **不是** `bg` 计数（alive/pending）的替代：两者来源不同、口径不同，
+ *  后者是旧式「后台运行中」徽标，前者是任务级台账。 */
+export interface RemoteBackgroundTask {
+  id: string;
+  kind: BackgroundTaskKind;
+  status: BackgroundTaskStatus;
+  title: string;
+  subtitle?: string;
+  startedAt?: number;
+  updatedAt: number;
+  /** 主进程在**投影时刻**现算的已流逝毫秒（活跃任务）或最终耗时（终态任务）。
+   *  消费端以收帧时刻为锚点本地外推，**绝不本地时钟减远端时间戳**（契约 347/44）。 */
+  elapsedMs?: number;
+  /** 终态任务在**投影时刻**已结算多久（ms）。消费端以收帧锚点本地外推保留窗，
+   *  不拿本地时钟减 `updatedAt`（双端时钟不对齐，契约 44）。 */
+  settledAgoMs?: number;
+  progressText?: string;
+  eventCount?: number;
+  exitCode?: number;
+  error?: string;
+  timedOut?: boolean;
+  cancellable: boolean;
+  tracking: 'live' | 'detached' | 'unknown';
+  toolCallId?: string;
+  messageId?: string;
+}
+
 export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
    *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
@@ -1007,6 +1081,11 @@ export interface SessionRuntimeView {
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
+  /** 跨引擎后台任务台账（`background.tasks` 事件投影）：手机端 BackgroundRailPill
+   *  的数据源。与 `bg` 计数**互不替代** —— 这是任务级明细（kind/status/摘要），
+   *  `bg` 是旧式聚合计数。**缺省 = 该会话无权威台账**（引擎未上报过任务，消费端
+   *  可回落消息派生）；空数组 = 权威「没有任务」，不得回落派生。 */
+  backgroundTasks?: RemoteBackgroundTask[];
   /** 本轮执行已流逝毫秒（主进程 `SessionManager` 盖章的回合起点算起；无活跃
    *  回合/旧桌面缺省）。手机端顶栏「执行中」胶囊据此显示时长 —— **不裸减
    *  对方时钟**（契约 44）：消费侧以收帧时刻为锚点本地外推，本字段只作对表基准。 */
@@ -1372,18 +1451,20 @@ export interface PublicSettings {
   contextFallbackRules?: ContextFallbackRule[];
   /** 并行定时任务派发并发窗口（1–20，缺省 5；手机端在定时任务编辑表单就地调）。 */
   cronParallelConcurrency?: number;
-  /** 模型展示管理黑名单（opencode / omp）：手机端设置页据此渲染每行的隐藏态。
+  /** 模型展示管理黑名单（opencode / omp / omp-rpc）：手机端设置页据此渲染每行的隐藏态。
    *
    *  **恒下发数组**（未设置 = `[]`），不用「空则省略」写法 —— 手机端要靠
    *  `undefined` 与 `[]` 区分「桌面版本较旧、没有这个功能」（只读）与「桌面有该
    *  功能、当前一个都没隐藏」（可写）。混用会让旧包把「全显示」误判成「不支持」。
    *
-   *  写入语义 = **整体替换**（同 `builtinAgentSwitches` 的「勾选集即全集」）：
-   *  黑名单是集合，取消隐藏必须真的从集合里移除。**不要**按契约 46 的复合对象
-   *  增量合并处理 —— 那条针对的是 `engineDefaults`/`subagentRoles` 这类「按引擎
-   *  分片、只提交自己改的那片」的映射，扁平字符串数组不是那个形状。 */
+   *  写入语义 = **增量** `{add,remove}`（`*HiddenModelsDelta`）：读是「当前全量」、
+   *  写是「我这次改了什么」，两者刻意分开 —— 整表写会替用户没检视过的 slug 做断言，
+   *  从而静默抹掉另一端的改动（见 `HiddenModelsDelta` 的长注释）。主进程对权威当前值
+   *  合并（`resolveHiddenModelsDeltaPatch`），写者绝不触碰自己没点过的 slug。 */
   opencodeHiddenModels?: string[];
   ompHiddenModels?: string[];
+  /** omp-rpc 的独立黑名单（与 `ompHiddenModels` 互不套用，两个引擎各管各的）。 */
+  ompRpcHiddenModels?: string[];
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */

@@ -1,4 +1,4 @@
-本章 294 个功能模块（编号至 4.323）已按模块拆分为独立文件：
+本章 311 个功能模块（编号至 4.326）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -309,3 +309,4 @@
 | 4.323 AGENTS.md 分域拆分与标题索引（根治巨型 repo-memory 占满上下文窗口 · 332 条契约按领域落 `docs/agents/*.md` · AGENTS.md 只留核心 + 标题索引 · 契约编号跨分域稳定 · `scripts/agents-md.mjs` sync/check/verify-migration/--selftest · check 接进 `typecheck:web`） | [04-323-agents-md-domain-split-and-title-index.md](04-323-agents-md-domain-split-and-title-index.md) |
 | 4.324 工程门禁体系化：CI 骨架 · DAG 调度器 · 四道棘轮门 · 会话回放快照 · 持久化版本纪律（按同类实现`ci.yml` 三 lane + `all-checks-passed` 聚合作唯一 required check · 灰度走分支保护而非 `continue-on-error` · `run-gates.mjs` DAG 只编排不判据 · 仓库卫生/oxlint 最小规则集/覆盖率分区/决策记录树四道棘轮 · 真实 wire 回放 6 场景无密钥可跑 · 单一 `SCHEMA_VERSION` + append-only 迁移 + 旧文件永不静默改写 · 契约 344） | [04-324-engineering-gates-ratchet-and-ai-iteration-discipline.md](04-324-engineering-gates-ratchet-and-ai-iteration-discipline.md) |
 | 4.325 塔（Tower）双端能力补齐（行条分组/进度/新鲜度同构 · 行内等宽与无衬线混排**基线对齐** · 手机端开关塔与收尾**二次确认** · 死亡解释点按弹出 · 任务列表去上限 · **只读收件箱查看器**双端可读全文 · React #311 短路 hook 纯 bug 修复 + `hooks-guard` 规则 3 与 `hooks:selftest` 门禁 · 契约 389） | [04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md](04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md) |
+| 4.326 跨引擎后台任务 rail v1 与 Claude Monitor 工具全链路（主进程 `BackgroundTaskRegistry` 单一真源 · 统一 `BackgroundTaskView` 模型与结构签名 · omp RPC 原生任务上报（回执不当终态 / 任务 id 带派发代际 / 失联标 lost）· 双端 rail 点击与滑动隐藏（有结构变化再出现）· 契约 419） | [04-326-cross-engine-background-task-rail-and-monitor.md](04-326-cross-engine-background-task-rail-and-monitor.md) |

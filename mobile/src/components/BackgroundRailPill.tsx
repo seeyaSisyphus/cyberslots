@@ -1,0 +1,397 @@
+/**
+ * BackgroundRailPill — 移动端「后台任务」状态行条（输入框上方 TopRails）。
+ *
+ * 覆盖非 Workflow 的长驻后台工作：Monitor（命令/WS 观察）、后台 Bash、异步子代理。
+ * Workflow 仍由 WorkflowRailPill 专门承载。样式遵循 rails 行条范式：
+ * 20px 定宽图标槽、单行摘要、右侧轻量态势；点按整行打开贴底抽屉看全部任务，
+ * 点某条定位到正文对应工具卡。零嵌套框、零视口破坏。
+ *
+ * 数据源双轨（同一套统一任务形状）：
+ *   ① 原生台账 `tasks`（runtime.backgroundTasks，跨引擎 BackgroundTaskRegistry
+ *      的远程投影）—— 非空时优先；
+ *   ② 旧式消息派生（@shared/backgroundRailState 扫描消息流）—— 无原生台账时回落。
+ * 左滑隐藏（SwipeRail）：记录「任务集合签名」，任务有变化（新增/状态跃迁）后
+ * 自动重新出现；纯内存记忆，不跨重启。
+ */
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Bot, ChevronRight, Radar, TerminalSquare, X } from 'lucide-react';
+
+import { fmtDurationShort } from '@shared/format';
+import {
+  isActiveBackgroundTask,
+  isTerminalBackgroundTaskStatus,
+  type BackgroundTaskKind,
+  type BackgroundTaskStatus,
+} from '@shared/backgroundTask';
+import {
+  computeBackgroundRailState,
+  type BackgroundTaskKind as DerivedBackgroundTaskKind,
+  type BackgroundRailTask as DerivedBackgroundRailTask,
+} from '@shared/backgroundRailState';
+import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
+import { useT } from '../i18n';
+import { useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from './BrandSpinner';
+import { Sheet } from './Sheet';
+import { SwipeRail } from './SwipeRail';
+import { haptics } from '../services/haptics';
+
+/** 终态任务在 rail 上的保留窗口（与 @shared/backgroundTask.visibleBackgroundTasks 同口径）。 */
+export const BACKGROUND_RAIL_TERMINAL_GRACE_MS = 5000;
+
+/** 统一任务视图的 kind：原生台账九种 + 消息派生的 `command`。 */
+export type BackgroundRailKind = BackgroundTaskKind | DerivedBackgroundTaskKind;
+
+/** 行条与抽屉共用的任务形状（原生台账 / 消息派生在此归一）。 */
+export interface BackgroundRailItem {
+  /** 稳定键：来源前缀防 native id 与消息 id 撞车。 */
+  key: string;
+  kind: BackgroundRailKind;
+  status: BackgroundTaskStatus | ToolCallStatus;
+  title: string;
+  progressText?: string;
+  eventCount?: number;
+  elapsedMs?: number;
+  /** 终态落定时刻（**本地时钟**：由收帧锚点换算，仅终态原生任务有值）。
+   *  保留窗口按 `now - settledAt` 计算，全程本地时钟，不跨端减时间戳。 */
+  settledAt?: number;
+  /** 正文定位锚点（原生 = link.messageId；派生 = 消息 id）；缺省 = 只展开详情。 */
+  messageId?: string;
+}
+
+/**
+ * 收帧时钟（契约 347/44）：主进程投影的 `elapsedMs` / `settledAgoMs` 是**投影时刻**
+ * 的年龄，消费端以收到该帧的本地时刻为锚点外推；同一任务只接受更大的源值
+ *（迟到/重复帧不得把表拨回去）。绝不拿本机时钟减远端 `startedAt/updatedAt`。
+ */
+export interface BackgroundRailClock {
+  /** 源年龄 → 当前年龄（本地外推）。源缺失返回 undefined。 */
+  advance(key: string, field: 'elapsed' | 'settled', src: number | undefined, now: number): number | undefined;
+}
+
+export function createBackgroundRailClock(): BackgroundRailClock {
+  const anchors = new Map<
+    string,
+    { elapsed?: { src: number; at: number }; settled?: { src: number; at: number } }
+  >();
+  return {
+    advance(key, field, src, now) {
+      if (src === undefined) return undefined;
+      let rec = anchors.get(key);
+      if (!rec) {
+        rec = {};
+        anchors.set(key, rec);
+      }
+      const prev = rec[field];
+      if (!prev || src > prev.src) rec[field] = { src, at: now };
+      const anchor = rec[field]!;
+      return anchor.src + Math.max(0, now - anchor.at);
+    },
+  };
+}
+
+export interface BackgroundRailPillProps {
+  sessionId: string;
+  messages?: readonly unknown[];
+  /** 原生任务台账（runtime.backgroundTasks）。`undefined` = 该会话无台账 → 回落
+   *  消息派生；空数组 = 权威「没有任务」，不回落（防已 lost 任务从正文卡复活）。 */
+  tasks?: readonly RemoteBackgroundTask[];
+  separator?: boolean;
+  separatorBottom?: boolean;
+  onLocate?: (msgId: string) => void;
+}
+
+function kindIcon(kind: BackgroundRailKind): JSX.Element {
+  switch (kind) {
+    case 'monitor':
+      return <Radar size={13} strokeWidth={2} />;
+    case 'subagent':
+      return <Bot size={13} strokeWidth={2} />;
+    case 'command':
+    case 'shell':
+    case 'terminal':
+      return <TerminalSquare size={13} strokeWidth={2} />;
+    default:
+      return <Activity size={13} strokeWidth={2} />;
+  }
+}
+
+function nativeRailItem(task: RemoteBackgroundTask, now: number, clock?: BackgroundRailClock): BackgroundRailItem {
+  const active = isActiveBackgroundTask(task);
+  const key = `native:${task.id}`;
+  const elapsedMs = active
+    ? (clock?.advance(key, 'elapsed', task.elapsedMs, now) ?? task.elapsedMs)
+    : task.elapsedMs;
+  // 终态保留窗：主进程投影的 `settledAgoMs` 是投影时刻的年龄，收帧后本地外推。
+  const settledAgoMs = active
+    ? undefined
+    : (clock?.advance(key, 'settled', task.settledAgoMs, now) ?? task.settledAgoMs);
+  return {
+    key,
+    kind: task.kind,
+    status: task.status,
+    title: task.title,
+    progressText: task.progressText,
+    eventCount: task.eventCount,
+    elapsedMs,
+    settledAt: settledAgoMs !== undefined ? now - settledAgoMs : undefined,
+    messageId: task.messageId,
+  };
+}
+
+function derivedRailItem(task: DerivedBackgroundRailTask): BackgroundRailItem {
+  return {
+    key: `derived:${task.messageId}`,
+    kind: task.kind,
+    status: task.status,
+    title: task.title,
+    progressText: task.detail,
+    eventCount: task.eventCount,
+    elapsedMs: task.elapsedTimeMs,
+    messageId: task.messageId,
+  };
+}
+
+/** 原生任务是否仍在 rail 可见窗口内：活跃任务常驻，终态任务保留 5s 后淡出。 */
+function isVisibleRailItem(item: BackgroundRailItem, now: number): boolean {
+  if (!isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus)) return true;
+  return item.settledAt !== undefined && now - item.settledAt <= BACKGROUND_RAIL_TERMINAL_GRACE_MS;
+}
+
+/**
+ * 归一化 rail 任务列表（**含已超出保留窗口的终态任务** —— 签名必须稳定，
+ * 否则终态任务退场会被误判成「任务变化」让已隐藏的行条重新弹出）。
+ * `tasks !== undefined` = 原生台账**权威**（空数组 = 确实没有任务，不得回落派生，
+ * 否则已 lost / 已终态的任务会被正文卡复活）；`undefined` = 无台账引擎才回落派生。
+ */
+export function buildBackgroundRailItems(
+  tasks: readonly RemoteBackgroundTask[] | undefined,
+  messages: readonly unknown[],
+  now: number = Date.now(),
+  clock?: BackgroundRailClock,
+): BackgroundRailItem[] {
+  if (tasks !== undefined) {
+    return tasks.map((task) => nativeRailItem(task, now, clock));
+  }
+  const state = computeBackgroundRailState(messages, now);
+  return state ? state.tasks.map(derivedRailItem) : [];
+}
+
+/** 当前应展示的任务：活跃任务 + 终态保留窗口内的任务。 */
+export function visibleBackgroundRailItems(
+  items: readonly BackgroundRailItem[],
+  now: number = Date.now(),
+): BackgroundRailItem[] {
+  return items.filter((item) => isVisibleRailItem(item, now));
+}
+
+/** 结构签名：只含**活跃**任务的身份 / 类型 / 状态，顺序无关；进度与耗时不得入签名。
+ *  终态任务不计入 —— 它们退场（保留窗结束 / 主进程剪枝）不是「任务变化」，计入会
+ *  让已隐藏的行条无端重新弹出；活跃任务进入终态时签名本来就会变化。 */
+export function backgroundRailItemSignature(items: readonly BackgroundRailItem[]): string {
+  return items
+    .filter((item) => isActiveRailItem(item))
+    .map((item) => `${item.key}:${item.kind}:${item.status}`)
+    .sort()
+    .join('|');
+}
+
+/** 活跃判据（终态任务在保留窗口内仍展示，但不计入「运行中」）。 */
+function isActiveRailItem(item: BackgroundRailItem): boolean {
+  return !isTerminalBackgroundTaskStatus(item.status as BackgroundTaskStatus);
+}
+
+export default function BackgroundRailPill({
+  sessionId,
+  messages,
+  tasks,
+  separator = false,
+  separatorBottom = false,
+  onLocate,
+}: BackgroundRailPillProps): JSX.Element | null {
+  const t = useT();
+  const dismissed = useRemoteStore((s) => s.backgroundRailDismissed[sessionId]);
+  const dismiss = useRemoteStore((s) => s.dismissBackgroundRail);
+  const [showSheet, setShowSheet] = useState(false);
+  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  // 收帧锚点表：跨渲染保持（源年龄只在前进时重锚，迟到/重复帧不回拨）。
+  const clockRef = useRef<BackgroundRailClock | null>(null);
+  if (!clockRef.current) clockRef.current = createBackgroundRailClock();
+  const clock = clockRef.current;
+  /** 210ms 离场动画的定时器：撤销必须在它落账前取消，否则撤销后仍会隐藏。 */
+  const dismissTimerRef = useRef<number | null>(null);
+
+  const allItems = useMemo(
+    () => buildBackgroundRailItems(tasks, messages ?? [], now, clock),
+    [tasks, messages, now, clock],
+  );
+  const items = useMemo(() => visibleBackgroundRailItems(allItems, now), [allItems, now]);
+  const activeCount = useMemo(() => items.filter(isActiveRailItem).length, [items]);
+  // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
+  const signature = backgroundRailItemSignature(allItems);
+  const active = items.length > 0;
+
+  useEffect(() => {
+    if (!active) return;
+    // 激活瞬间先对一次表：长时间无任务后 `now` 可能陈旧，不能拿旧时钟算首帧。
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+
+  // 离场态派生自「正在关闭的签名」：任务真变化（新增/状态跃迁）时离场态自动
+  // 失效，行条带新内容原地弹出（与 ShadowGitPill / ChangesStatusPill 同手法）。
+  const dismissing = dismissingSig !== null && dismissingSig === signature;
+
+  if (!active) return null;
+  if (dismissed === signature) return null;
+
+  const current = items.filter(isActiveRailItem).at(-1) ?? items[items.length - 1]!;
+
+  const locate = (messageId: string): void => {
+    haptics.impact('light');
+    setShowSheet(false);
+    onLocate?.(messageId);
+  };
+
+  const handleDismiss = (): void => {
+    if (dismissing) return;
+    const clickedSig = signature;
+    setDismissingSig(clickedSig);
+    setShowSheet(false);
+    if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
+    dismissTimerRef.current = window.setTimeout(() => {
+      dismissTimerRef.current = null;
+      dismiss(sessionId, clickedSig);
+      setDismissingSig(null);
+    }, 210);
+  };
+
+  const handleUndoDismiss = (): void => {
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+    dismiss(sessionId, '');
+    setDismissingSig(null);
+  };
+
+  return (
+    <>
+      <SwipeRail
+        onDismiss={handleDismiss}
+        onUndoDismiss={handleUndoDismiss}
+        dismissToastText={t('bgRailDismissToast')}
+        dismissing={dismissing}
+        separator={separator}
+        separatorBottom={separatorBottom}
+      >
+        <button
+          type="button"
+          onClick={() => {
+            haptics.impact('light');
+            setShowSheet(true);
+          }}
+          className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:opacity-70"
+          style={{ color: 'var(--ink-faint)' }}
+          aria-expanded={showSheet}
+          aria-label={showSheet ? t('bgRailCollapse') : t('bgRailExpand')}
+        >
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
+            {activeCount > 0 ? (
+              <BrandSpinner size={12} color="var(--accent)" />
+            ) : (
+              <Activity size={12} strokeWidth={2} />
+            )}
+          </span>
+          <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
+            {t('bgRailTitle')}
+          </span>
+          {activeCount > 1 && (
+            <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
+              ({activeCount})
+            </span>
+          )}
+          <span className="min-w-0 flex-1 truncate">{current.title}</span>
+          {current.eventCount != null && (
+            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+              {t('bgRailEvents', { n: current.eventCount })}
+            </span>
+          )}
+          {current.elapsedMs != null && (
+            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+              {fmtDurationShort(current.elapsedMs)}
+            </span>
+          )}
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+            <ChevronRight size={12} />
+          </span>
+        </button>
+      </SwipeRail>
+
+      <Sheet open={showSheet} onClose={() => setShowSheet(false)} dock portal>
+        <div className="flex min-h-0 flex-1 flex-col pb-safe">
+          <div className="flex items-center justify-between border-b border-line/40 px-3.5 pb-2.5 pt-3">
+            <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
+                {activeCount > 0 ? (
+                  <BrandSpinner size={13} color="var(--accent)" />
+                ) : (
+                  <Activity size={13} strokeWidth={2} />
+                )}
+              </span>
+              <span className="truncate text-[13.5px] font-semibold text-ink">
+                {t('bgRailTitle')} ({items.length})
+              </span>
+            </div>
+            <button
+              onClick={() => setShowSheet(false)}
+              className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-ink-faint transition active:bg-bg-hover"
+              aria-label={t('bgRailCollapse')}
+            >
+              <X size={15} />
+            </button>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet px-2 py-1.5">
+            {items.map((item) => (
+              <button
+                key={item.key}
+                onClick={() => {
+                  // 无正文锚点 = 只展开详情（抽屉本身），不做无意义跳转。
+                  if (item.messageId) locate(item.messageId);
+                  else haptics.impact('light');
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition active:bg-bg-hover"
+              >
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent/80">
+                  {kindIcon(item.kind)}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-[12.5px] font-medium text-ink">{item.title}</span>
+                  {item.progressText && (
+                    <span className="mt-0.5 block truncate font-mono text-[10.5px] text-ink-faint">
+                      {item.progressText}
+                    </span>
+                  )}
+                </span>
+                {item.eventCount != null && (
+                  <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                    {t('bgRailEvents', { n: item.eventCount })}
+                  </span>
+                )}
+                {item.elapsedMs != null && (
+                  <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                    {fmtDurationShort(item.elapsedMs)}
+                  </span>
+                )}
+                {item.messageId && <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
+              </button>
+            ))}
+          </div>
+        </div>
+      </Sheet>
+    </>
+  );
+}

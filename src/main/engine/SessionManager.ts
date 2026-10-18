@@ -8,14 +8,14 @@ import { app } from 'electron';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir as mkdirAsync, stat as statAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo,
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, KimiCatalogModel, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo,
   WorkflowAgentTranscript,
   TowerSnapshot,
   TowerBranchList,
@@ -47,7 +47,9 @@ import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
-import { mayMutateWorkspaceFiles } from './fileMutationRisk';
+import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
+import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
+import { attributionWindowKind, commandMayWrite, shellNamedPaths } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { ompSubagentRoot, subagentFilesFingerprint, subagentGenMsFromFiles } from './omp/subagentUsage';
 import { compatAudit } from './compatAudit';
@@ -68,6 +70,10 @@ import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { OmpAdapter } from './omp/OmpAdapter';
 import { fetchOmpCatalogCached } from './omp/resolveOmp';
+import { isModelNotFoundError, pickReplacementModel } from './modelHeal';
+import { OmpRpcAdapter, OMP_RPC_GOAL_OVERLAY_YAML } from './ompRpc/OmpRpcAdapter';
+import { resolveOmpRpcResumeTarget, sameOmpRpcSessionRef } from './ompRpc/resumeTarget';
+import type { HostMcpServerSpec } from './ompRpc/hostToolsBridge';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows, repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
@@ -75,6 +81,7 @@ import { repairUsageInputNormalization } from './usageInputNormalization';
 import { resolveClaudeActualModelId } from './claude/resolveClaude';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
+import { buildOpencodeSubagentConfig } from './opencode/subagentConfig';
 import { DshAdapter } from './dsh/DshAdapter';
 import type { DshServerHost } from './dsh/DshServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
@@ -200,6 +207,10 @@ interface LiveSession {
    *  待接续的后台任务，破坏完成语义。 */
   bgAlive: number;
   bgPending: number;
+  /** 跨引擎后台任务台账（`background.task.*` 事件写入）。懒建：只有真的收到
+   *  台账帧的会话才有；`close()` 销毁时 `dispose()` 清定时器并丢弃台账。
+   *  与 bgAlive/bgPending（旧式计数镜像）**各自独立**，互不推导。 */
+  bgTasks?: BackgroundTaskRegistry;
 }
 
 /** 切引擎交接的**瞬时回执**：forkToEngineInner 写入，首条 prompt **投递成功即清**
@@ -538,6 +549,30 @@ export class SessionManager {
     return { alive: rec.bgAlive ?? 0, pending: rec.bgPending ?? 0 };
   }
 
+  /** 跨引擎后台任务台账快照（`background.task.*` 的权威全量视图）。
+   *  会话不存在返回 null（随删除清理）；会话存在但从未收到台账帧时懒建空台账
+   *  并返回空快照 —— 冷启动/重连补拉与 `background.tasks` 事件同形，消费端
+   *  无需区分「没收到事件」与「确实没有任务」。 */
+  backgroundTasksSnapshot(sessionId: string): BackgroundTaskSnapshot | null {
+    return this.bgTasksFor(sessionId)?.snapshot() ?? null;
+  }
+
+  /** 懒建会话级后台任务台账。emit 回调只走 `forward`（合批 + 远程旁路），
+   *  **不**回灌 `onEngineEvent` —— 台账快照不是引擎事件，不应再进折叠/通知链。 */
+  private bgTasksFor(sessionId: string): BackgroundTaskRegistry | undefined {
+    const rec = this.sessions.get(sessionId);
+    if (!rec) return undefined;
+    if (!rec.bgTasks) {
+      // 已关闭的会话不再建台账：close() 已 dispose，迟到的引擎帧不得把 rail
+      // 复活。undo/重启路径会先把 status 改回 starting，故不影响重新开跑。
+      if (rec.meta.status === 'closed') return undefined;
+      rec.bgTasks = new BackgroundTaskRegistry(sessionId, (snapshot) => {
+        this.forward(sessionId, { type: 'background.tasks', snapshot });
+      });
+    }
+    return rec.bgTasks;
+  }
+
   /** 远程摘要签名：驻留会话用 store rev（内存权威，快照有滞后）；未驻留用文件
    *  mtimeMs:size（淘汰必先快照 = 磁盘完整）。比整读+JSON.parse 便宜几个量级；
    *  文件不存在返回 '0'（空会话），读取异常返回 undefined（调用方按无签名处理）。 */
@@ -563,6 +598,13 @@ export class SessionManager {
     this.runtimeSnaps.set(sessionId, { ...cur, ...patch });
   }
 
+  /** kimi KAP 目录（server 级共享缓存，见 `KapServerHost.fetchModelCatalog`）。
+   *  远端目录水合**一次调用**同时取展示名与思考档位（手机端不持引擎目录）；
+   *  桌面侧不经过这里 —— 它消费会话事件里的 `models.update.catalog` 载荷。 */
+  kimiCatalog(): Promise<KimiCatalogModel[]> {
+    return this.kapHost.fetchModelCatalog();
+  }
+
   /** 引擎运行时目录 → 指定模型的思考档位值域与默认档（远程手机端选择器
    *  水合用）。opencode = /config/providers 的 reasoning variants 键名；
    *  dsh = session/modelCatalog 的 reasoning.efforts；omp = 模型目录 thinking[]
@@ -571,9 +613,10 @@ export class SessionManager {
   async engineEffortsFor(engine: EngineId, modelId: string): Promise<{ efforts: string[]; defaultEffort?: string } | undefined> {
     if (!modelId) return undefined;
     try {
-      if (engine === 'omp') {
-        // omp 的 thinking[] 是模型相关的：切模型后必须按新模型水合，否则手机端
-        // 只剩基础两档且下发 auto（引擎侧精细档丢失，与桌面所见即所得脱节）。
+      if (engine === 'omp' || engine === 'omp-rpc') {
+        // omp 家族（ACP 与 RPC 同一二进制、同一模型目录）的 thinking[] 是模型相关的：
+        // 切模型后必须按新模型水合，否则手机端只剩基础两档且下发 auto（引擎侧精细档
+        // 丢失，与桌面所见即所得脱节）。
         const entry = (await fetchOmpCatalogCached()).models.find((m) => m.slug === modelId);
         if (entry?.reasoning === false) return undefined; // 非思考模型无档位面
         const efforts = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : [...OMP_BASE_EFFORTS];
@@ -2524,7 +2567,11 @@ export class SessionManager {
     }
   }
 
-  private async startRuntimeInner(s: LiveSession): Promise<void> {
+  /** @param healBudget 本次启动链上还剩几次「模型失效自愈」机会。用**参数**而非
+   *  LiveSession 上的持久旗标：旗标一旦置位就永不复位，用户之后再改坏 models.yml
+   *  时自愈会静默失效（2026-10-17 对抗审核）。参数随递归递减 → 同一条链上最多
+   *  重试一次，且每次全新启动（prompt/undo 触发）都自带一次新预算。 */
+  private async startRuntimeInner(s: LiveSession, healBudget = 1): Promise<void> {
     const wasResume = !!s.meta.engineSessionId;
     const priorEngineSessionId = s.meta.engineSessionId;
     const startTs = Date.now();
@@ -2663,10 +2710,19 @@ export class SessionManager {
       // —— 它的 contextSeed 是引擎初始化种子而非继承历史，不适用「分支已带
       // 种子、再灌即双份」的豁免。漏排会让角色会话在种子未消费时丢掉补种。
       const isForkBranch = (!!s.meta.parentId && !s.meta.raceId) || !!s.meta.chained;
+      // 同一会话的**两种表示**：omp-rpc 的 resume 主锚是会话文件路径，而原生交接
+      // 落盘的是 codec 合成的引擎会话 id（适配器恢复后回报路径）。直接 !== 会把
+      // **成功**的恢复误判成降级 —— 既弹假警报「未能恢复自己的会话记录」，又把
+      // 整份历史重播进已恢复的会话（2026-10-17 实测：125k 字符种子叠在 838k 字符
+      // 原生转录上 → 上下文翻倍超窗）。判据见 `sameOmpRpcSessionRef`。
+      const continuedSession =
+        !!priorEngineSessionId &&
+        (priorEngineSessionId === engineSessionId ||
+          (s.meta.engine === 'omp-rpc' && sameOmpRpcSessionRef(s.meta.cwd, priorEngineSessionId, engineSessionId)));
       if (
         wasResume &&
         priorEngineSessionId &&
-        priorEngineSessionId !== engineSessionId &&
+        !continuedSession &&
         (!pendingSeed || !isForkBranch) &&
         this.getMessages(s.meta.id).length > 0
       ) {
@@ -2729,6 +2785,39 @@ export class SessionManager {
         if (adapter) await adapter.dispose().catch(() => undefined);
         return;
       }
+      // ★ 模型失效自愈（2026-10-17）：`models.yml` 改过之后，会话落盘的 modelId 可能
+      //   变成不存在的 slug，omp 家族启动必失败（引擎原文 `Model "…" not found` → exit 1）
+      //   —— 过去只能手改模型，9 个会话同时中招。此处按引擎原文判据回退到「引擎默认
+      //   模型 → 目录首项」并**只重试一次**；改写全程留痕，模型选择器随事件同步。
+      if (healBudget > 0) {
+        const healed = await this.healUnavailableModel(s, err, genAtStart);
+        // heal 内部拉目录是 await（冷缓存上限 15s）：close/undo 可能落在其中。递归会
+        // **重新取世代号**（入口闸口届时恒等失效）→ 继续收尾（含失败上报）前必须复检，
+        // 已复位会话不得被标 error / 被复活（2026-10-17 对抗审核实证）。
+        if ((s.runtimeGen ?? 0) !== genAtStart || this.sessions.get(s.meta.id) !== s) {
+          log.info('session', 'model heal raced close, late failure dropped', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+          });
+          if (adapter) await adapter.dispose().catch(() => undefined);
+          return;
+        }
+        if (healed) {
+          this.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
+          s.adapter = undefined;
+          if (adapter) await adapter.dispose().catch(() => undefined);
+          // dispose 同样是 await：同一个竞态窗口。递归前最后一次复检（中间无 await，
+          // close 插不进来）。
+          if ((s.runtimeGen ?? 0) !== genAtStart || this.sessions.get(s.meta.id) !== s) {
+            log.info('session', 'model heal retry raced close, dropped', {
+              sessionId: s.meta.id,
+              engine: s.meta.engine,
+            });
+            return;
+          }
+          return this.startRuntimeInner(s, healBudget - 1);
+        }
+      }
       this.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
       s.adapter = undefined;
       this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err);
@@ -2756,6 +2845,62 @@ export class SessionManager {
       source: 'client',
       message: err instanceof WorkspaceMissingError ? raw : `${L('会话启动失败', 'Session failed to start')}: ${raw}`,
     });
+  }
+
+  /**
+   * 模型失效自愈（2026-10-17 实机事故后的产品级修复；判据见 `./modelHeal`）。
+   *
+   * 只在**引擎原文**明确说 `Model "…" not found` 时生效，且只对 omp 家族
+   * （omp / omp-rpc —— 同一目录、同一错误格式，目录可离线拉取）。其它引擎维持
+   * 原有失败语义，不猜。
+   *
+   * @param genAtStart 本次启动取的世代号：目录拉取是 await，回来时要确认会话没被
+   *                  close/undo/delete（写 meta / 下发事件都不得落在已复位会话上）。
+   * @returns true = 已改写 `meta.modelId`（调用方重试一次），false = 不能自愈。
+   */
+  private async healUnavailableModel(s: LiveSession, err: unknown, genAtStart: number): Promise<boolean> {
+    const engine = s.meta.engine;
+    if (engine !== 'omp' && engine !== 'omp-rpc') return false;
+    // 用户 setModel 在途（desiredModel）：显式选择优先，别和用户抢。启动失败若正是
+    // 他刚选的模型，等这条链失败收尾后由下一次启动带新预算再自愈。
+    if (s.desiredModel) return false;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!isModelNotFoundError(msg)) return false;
+    try {
+      // **强制重拉**：本次事故就是 provider 前缀整族改名（`wb/global:*` → `wb/g:*`），
+      // 进程级缓存可能是改名**之前**水合的 —— 那时缓存里每个 slug 都已不存在，
+      // 用缓存挑「替代模型」等于把唯一一次重试浪费在另一个死 slug 上。
+      const catalog = await fetchOmpCatalogCached(true);
+      if ((s.runtimeGen ?? 0) !== genAtStart || this.sessions.get(s.meta.id) !== s) return false;
+      const slugs = (catalog?.models ?? []).map((m) => m.slug);
+      const preferred = this.settings.get().engineDefaults?.[engine]?.modelId;
+      const next = pickReplacementModel(s.meta.modelId, preferred, slugs);
+      if (!next) return false;
+      log.warn('session', 'model unavailable → healed to fallback', {
+        sessionId: s.meta.id,
+        engine,
+        from: s.meta.modelId,
+        to: next,
+      });
+      // 走统一事件入口（与适配器真实事件同一条路径）：meta 回写、runtimeSnap、
+      // 上下文窗口同步、双端广播都在 onEngineEvent 里，不另开旁路 —— 否则手机端
+      // 快照会短暂停在死模型上（2026-10-17 对抗审核次要项）。
+      this.onEngineEvent(s.meta.id, { type: 'models.update', current: next, available: slugs });
+      this.persistMetas();
+      return true;
+    } catch (e) {
+      log.warn('session', 'model heal skipped: catalog unavailable', { sessionId: s.meta.id, engine }, e);
+      return false;
+    }
+  }
+
+  /** cwd 绑死引擎：用户显式换 cwd 前若 engineSessionCwd 缺省，先钉在旧 cwd 上 ——
+   *  否则 `cwdBoundResumeBlocked` 会放行 resume，适配器的 location 对账会把
+   *  meta.cwd 倒回引擎旧目录（用户显式切换被静默覆盖）。 */
+  private pinEngineSessionCwd(s: LiveSession): void {
+    if (CWD_BOUND_SESSION_ENGINES.has(s.meta.engine) && !s.meta.engineSessionCwd) {
+      s.meta.engineSessionCwd = s.meta.cwd;
+    }
   }
 
   /** 会话是否运行在应用自管的 scratch 目录（纯聊天会话；含其 fork 继承父会话
@@ -3104,6 +3249,43 @@ export class SessionManager {
     }
   }
 
+  /**
+   * 单独取消**运行中的后台子代理**（不打断主回合；只对实现了 `cancelSubagent` 的
+   * 适配器可用）。
+   *
+   * 为什么不在 `cancel()` 里做：主停止是「停本回合」，后台子代理按引擎设计跨回合
+   * 存活；把两者绑在一起会让「中止后后台结果自动接上」这条能力消失。逐子代理取消
+   * 是独立动作（卡上 `content.subagent.ids` 的来源见适配器）。
+   *
+   * 引擎对已结束/未知 id 返回 no-op 成功（不是错误）：调用方按「已结束」提示。
+   * 批量卡一次取消一批，单个失败不拖累其余 id，三类计数如实回传。
+   */
+  async cancelSubagents(
+    sessionId: string,
+    subagentIds: string[],
+  ): Promise<{ cancelled: number; noop: number; failed: number }> {
+    const s = this.require(sessionId);
+    const adapter = s.adapter;
+    if (!adapter?.cancelSubagent) {
+      throw new Error(L('该引擎不支持单独取消子代理', 'This engine does not support cancelling a subagent'));
+    }
+    const ids = [...new Set(subagentIds.filter((id) => typeof id === 'string' && id.length > 0))];
+    let cancelled = 0;
+    let noop = 0;
+    let failed = 0;
+    for (const id of ids) {
+      try {
+        if (await adapter.cancelSubagent(id)) cancelled += 1;
+        else noop += 1;
+      } catch (err) {
+        failed += 1;
+        log.warn('session', 'subagent cancel failed', { sessionId, subagentId: id }, err);
+      }
+    }
+    log.info('session', 'subagent cancel requested', { sessionId, ids: ids.length, cancelled, noop, failed });
+    return { cancelled, noop, failed };
+  }
+
   async cancel(sessionId: string): Promise<CancelSessionResult> {
     log.info('session', 'turn cancel requested', { sessionId });
     const s = this.require(sessionId);
@@ -3390,7 +3572,15 @@ export class SessionManager {
    * 切引擎的目标模型/思考档/preset 解析 —— **唯一真源**：`planEngineSwitch`（预检）
    * 与 `forkToEngineInner`（真切）必须完全同链，否则预检量的是 A 模型的窗口、
    * 实际切到 B 模型，闸门形同虚设。链同 create 的默认链（settings.engineDefaults）：
-   * opts 显式值 > 目标引擎配置默认（仅真正换引擎时）> 当前会话值（同引擎续聊）。
+   * opts 显式值 > 目标引擎配置默认（仅真正换引擎时）> **同族引擎沿用源会话模型** >
+   * 当前会话值（同引擎续聊）。
+   *
+   * 「同族沿用」是 2026-10-17 修的一处**静默落空**：omp 与 omp-rpc 是同一二进制、
+   * 同一 `omp models --json` 目录、同一套 slug —— 目标引擎没配默认模型时，
+   * `defaultsModel` 落空会让 fork 出来的会话 `modelId=''`，进而 omp-rpc 的 spawn
+   * 不带 `--model`，而其原生交接转录里模型是 `unknown/unknown` → omp 恢复时
+   * `Could not restore model unknown/unknown` 直接退出（code=1）。同族沿用源 slug
+   * 是零风险回填（两者目录同源，slug 必然可解析）。
    */
   private resolveSwitchTarget(
     src: { meta: SessionMeta },
@@ -3399,7 +3589,12 @@ export class SessionManager {
   ): { engineChanged: boolean; targetModel: string; targetEffort: string | undefined; targetPreset: string | undefined } {
     const engineChanged = engine !== src.meta.engine;
     const defaults = this.settings.get().engineDefaults?.[engine];
-    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
+    /** omp 家族：ACP 壳与 RPC 壳共用同一二进制/目录/slug。 */
+    const ompFamily = (e: SessionMeta['engine']): boolean => e === 'omp' || e === 'omp-rpc';
+    // 同族但跨引擎（omp ↔ omp-rpc）且目标未配默认 → 沿用源会话模型（slug 通用）。
+    const familyModel =
+      engineChanged && ompFamily(engine) && ompFamily(src.meta.engine) ? (src.meta.modelId ?? '') : '';
+    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '') || familyModel;
     const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
     // preset 仅 dsh 有概念：非 dsh 目标恒 undefined —— 否则 dsh→claude 会把
     // agentPreset 残带进 claude 的 meta 并随投影外泄。同引擎腿沿源会话值
@@ -5403,26 +5598,52 @@ export class SessionManager {
   }
 
   /** opencode 全局角色表  OPENCODE_CONFIG_CONTENT。共享 server 是全局作用域，
-   *  因此这里忽略会话覆盖；空表返回 undefined（零注入）。 */
+   *  因此这里忽略会话覆盖；空表返回 undefined（零注入）。
+   *  形状构建（canonical `agents` + `system` + `permissions`）收在
+   *  `./opencode/subagentConfig`（纯函数，单测直接钉）。 */
   private opencodeSubagentConfig(): { content: string; key: string } | undefined {
-    const roles = this.settings.get().subagentRoles?.opencode ?? [];
-    if (!roles.length) return undefined;
-    const agents: Record<string, Record<string, unknown>> = {};
-    for (const role of roles) {
-      const isBuiltin = (BUILTIN_SUBAGENT_ROLES.opencode ?? []).some((b) => b.slug === role.slug);
-      const key = isBuiltin ? role.slug : 'cs-' + role.slug;
-      const agent: Record<string, unknown> = {};
-      if (role.model && role.model !== 'inherit') agent.model = role.model;
-      if (!isBuiltin) {
-        agent.description = role.description;
-        agent.mode = 'subagent';
-        if (role.prompt) agent.prompt = role.prompt;
-        if (role.tools?.length) agent.tools = role.tools;
+    return buildOpencodeSubagentConfig(this.settings.get().subagentRoles?.opencode ?? []);
+  }
+
+  /** ACP 形态的 MCP server 规格 → host-tools 桥规格（两形状逐字同源：stdio =
+   *  name/command/args/env[{name,value}]，http/sse = name/url/headers[{name,value}]）。
+   *  `type:'acp'`（ACP 独有的第三种传输）→ undefined（调用方留痕跳过）。 */
+  private acpServerToHostSpec(server: McpServer): HostMcpServerSpec | undefined {
+    // 判别式在 ACP 联合里不对称：http/sse 带 `type`，stdio **不带**（故用 `in` 收窄）。
+    if ('type' in server && server.type === 'http') return { name: server.name, type: 'http', url: server.url, headers: server.headers };
+    if ('type' in server && server.type === 'sse') return { name: server.name, type: 'sse', url: server.url, headers: server.headers };
+    if ('command' in server) return { name: server.name, command: server.command, args: server.args, env: server.env };
+    return undefined;
+  }
+
+  /** omp-rpc 的 spawn 级 `--config` overlay 清单（RPC 面的配置只有这一条通道）：
+   *   · **goal 续跑 overlay（必需）**：`goal.continuationModes:["rpc"]` —— 默认
+   *     `interactive` 下 goal create/resume 后引擎**一动不动**（raw/26 实测 0 次
+   *     `agent_start`）。内容恒定，物化一次即可（定文件名，不逐会话生成）。
+   *   · 子代理模型覆盖：与旧 omp 的 `task.agentModelOverrides` 同源，直接复用
+   *     `ompSubagentConfigFile`（同一二进制读同一份配置面）。 */
+  private ompRpcConfigFiles(meta: SessionMeta): string[] {
+    const dir = join(this.userDataDir, 'omp-rpc');
+    mkdirSync(dir, { recursive: true });
+    const goalFile = join(dir, 'goal-continuation.yml');
+    // 原子写（tmp + rename）：引擎在别的进程读它，半截文件 = 配置解析失败。
+    const tmp = `${goalFile}.tmp-${process.pid}`;
+    try {
+      writeFileSync(tmp, OMP_RPC_GOAL_OVERLAY_YAML, 'utf8');
+      renameSync(tmp, goalFile);
+    } catch (err) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        /* 清理尽力而为：原错才是要抛/要记的那个 */
       }
-      agents[key] = agent;
+      log.warn('session', 'omp-rpc goal overlay materialize failed', { file: goalFile }, err);
+      return [];
     }
-    const content = JSON.stringify({ agent: agents });
-    return { content, key: content };
+    const files = [goalFile];
+    const subagent = this.ompSubagentConfigFile(meta);
+    if (subagent) files.push(subagent);
+    return files;
   }
 
   /** 全局角色表 ⊕ 会话覆盖 ⊖ 最终下发 defs（model='inherit' 折叠为 undefined）。
@@ -5967,6 +6188,7 @@ export class SessionManager {
     const prevCwd = s.meta.cwd;
     s.meta.workspaceId = workspaceId;
     s.meta.workspaceRoots = members;
+    this.pinEngineSessionCwd(s);
     s.meta.cwd = activeCwd;
     s.meta.chatMode = 'work';
     this.persistMetas();
@@ -6089,6 +6311,13 @@ export class SessionManager {
       /* 忽略 */
     }
     s.meta.status = 'closed';
+    // 会话销毁：后台任务台账先**广播空快照**再丢弃（dispose 静默不 emit —— 不发
+    // reset 的话 close/undo 后桌面 `ui.backgroundTasks` 与手机 runtime 缓存会永久
+    // 保留幽灵任务，因为会话仍存活、消费端没有任何清账信号）。`bgTasksFor` 见
+    // closed 不再新建，迟到帧不得把 rail 复活。
+    s.bgTasks?.reset();
+    s.bgTasks?.dispose();
+    s.bgTasks = undefined;
     // 引擎既已销毁，其后台任务计数也必须归零：adapter 被摘引用后不会再发
     // background.status，唯一的复位点是下次 spawn 的 reset 快照 —— 不归零则
     // 侧栏「后台运行中」徽标与队列放行判据（canDispatchQueuedNow 看 bgPending）
@@ -6523,6 +6752,7 @@ export class SessionManager {
 
   /** 合流后会话回源：反映射 cwd/workspaceRoots、清 worktree 身份、公告 + 热重启。 */
   private async rebindFromWorktree(s: LiveSession, wt: SessionWorktree): Promise<void> {
+    this.pinEngineSessionCwd(s);
     s.meta.cwd = mapWorktreeToRoot(wt, s.meta.cwd);
     if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapWorktreeToRoot(wt, r));
     s.meta.worktree = undefined;
@@ -6574,6 +6804,7 @@ export class SessionManager {
       await worktreeService.markOwnership(created.worktree, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
         log.warn('worktree', 'ownership mark failed on migrate', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
       });
+      this.pinEngineSessionCwd(s);
       s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
       if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
       s.meta.worktree = created.worktree;
@@ -8504,6 +8735,12 @@ export class SessionManager {
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
     }
     this.inFlightTurn.clear();
+    // 进程退出：各会话后台任务台账连同节流定时器一并丢弃（定时器已 unref，
+    // 这里只是让退出路径不留悬挂引用）。
+    for (const s of this.sessions.values()) {
+      s.bgTasks?.dispose();
+      s.bgTasks = undefined;
+    }
     this.turnClockStartedAt.clear();
     // 合批队列尾部事件直接冲刷；防抖元数据改为强制落盘。
     this.flushBatch();
@@ -8772,6 +9009,60 @@ export class SessionManager {
             configFiles: (() => { const p = this.ompSubagentConfigFile(meta); return p ? [p] : undefined; })(),
 
           systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
+        },
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+      );
+    }
+    if (meta.engine === 'omp-rpc') {
+      // 「Oh My Pi RPC」= **同一二进制**的另一条协议壳（`omp --mode rpc-ui`），与上面的
+      // omp（ACP）分支完全独立：各自进程、各自会话（CS 消息库按 sessionId 键控）。
+      // MCP 不走 ACP 的 `mcpServers` 字段（RPC 面没有它）→ 走 **host tools 桥**：
+      // 用**同一份** server 规格来源（内置 browser/computer/vision 的 acpMcpServers +
+      // 注册表 registryAcpServers）交给适配器，由它在进程内 listTools → `set_host_tools`
+      // 注册 → `host_tool_call/update/result/cancel` 直连（旧 omp 的 ACP 注入不动）。
+      const hostMcpServers: HostMcpServerSpec[] = [
+        ...acpMcpServers,
+        ...registryAcpServers(mcpEntries, 'omp-rpc'),
+      ].flatMap((server) => {
+        const spec = this.acpServerToHostSpec(server);
+        if (!spec) {
+          // ACP 独有的 `type:'acp'` 传输（本程序不产）：**显式跳过并留痕**，
+          // 绝不猜成 http（猜错 = 桥静默连不上，用户以为 MCP 已挂）。
+          log.warn('extension.mcp', 'mcp server has unsupported transport for omp-rpc host tools, skipped', {
+            sessionId: meta.id,
+            name: server.name,
+          });
+        }
+        return spec ? [spec] : [];
+      });
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
+      browserTools?.prewarm?.();
+      return new OmpRpcAdapter(
+        {
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          permissionMode: meta.permissionMode,
+          // resume 主锚 = **会话文件绝对路径**：适配器自持的路径原样续接；原生交接
+          // （换引擎 fork）给的是 codec 产出的引擎会话 **id** → 先解回它的会话文件路径
+          // （见 resumeTarget 头注释），否则 `--session` 缺席、历史在 `nativeish`
+          // 已跳过 contextSeed 的情况下**静默丢失**。
+          resumeSessionId: resolveOmpRpcResumeTarget(meta.cwd, effectiveResumeSessionId),
+          // 真注入面（`--append-system-prompt`）—— 故 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
+          // 不收 omp-rpc（收了会双份重复）。
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+          // 其余工作区根走 omp 原生 multi-root（spawn 级 `--add-dir`，与旧 omp 同）。
+          extraDirs: extraRoots,
+          // 赛马角色会话无人值守（审批/提问自动应答，对齐 claude/旧 omp）。
+          unattended: !!meta.raceId,
+          // `--config` overlay：goal 续跑（必需）+ 子代理模型覆盖（T2）—— 见该方法注释。
+          configFiles: this.ompRpcConfigFiles(meta),
+          hostMcpServers: hostMcpServers.length ? hostMcpServers : undefined,
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
@@ -9200,6 +9491,37 @@ export class SessionManager {
   }
 
   private onEngineEvent(sessionId: string, event: EngineEvent): void {
+    // 跨引擎后台任务台账帧（`background.task.*`）：只喂会话级注册表，由其合并/
+    // 节流后经 `background.tasks` 全量快照广播。**必须在折叠之前 return** ——
+    // 台账帧不产消息、不落盘、不参与回合计时/通知，进 messageStore fold 只会
+    // 让消息库收到一堆 default 分支的空转。settled 未找到任务时注册表静默忽略
+    //（迟到帧不得复活已结算任务），这里同样不报错。
+    if (
+      event.type === 'background.task.upsert' ||
+      event.type === 'background.task.settled' ||
+      event.type === 'background.task.lost' ||
+      event.type === 'background.task.reset'
+    ) {
+      const registry = this.bgTasksFor(sessionId);
+      if (registry) {
+        if (event.type === 'background.task.upsert') {
+          registry.upsert(event.task);
+        } else if (event.type === 'background.task.settled') {
+          registry.settle(event.taskId, {
+            status: event.status,
+            exitCode: event.exitCode,
+            error: event.error,
+            timedOut: event.timedOut,
+            endedAt: event.endedAt,
+          });
+        } else if (event.type === 'background.task.lost') {
+          registry.markLost(event.reason);
+        } else {
+          registry.reset();
+        }
+      }
+      return;
+    }
     event = this.withSessionTurnId(sessionId, event);
     // t/s 分母：先按事件流计算 LLM 实际输出耗时，再让 turn.ended 带下去。
     event = this.trackTurnOutputDuration(sessionId, event);
@@ -9238,6 +9560,10 @@ export class SessionManager {
           // 会连带把这笔真实消耗一起抹掉。
           this.flushBackgroundUsage(s.meta.id, s.adapter);
           s.adapter = undefined;
+          // 适配器正常退出路径会自己发 lost/reset（见 OmpRpcAdapter.handleExit）；
+          // 这里再对台账做一次兜底：进程被外部杀掉 / 适配器没来得及收口时，rail
+          // 上的活跃任务不可能再等到终态，必须如实标 lost，否则双端永久「后台运行中」。
+          s.bgTasks?.markLost(L('引擎已退出，任务结果未知', 'Engine exited before the task reported a result'));
         }
         // 仅真正开跑才刷 updatedAt — 预热/唤醒的状态过渡不该改变
         // 侧栏排序（与 renderer 侧同规则）。子分支开跑时家族冒泡在排序期
@@ -9261,7 +9587,58 @@ export class SessionManager {
         // event**，不换掉的话渲染层的内存 meta 副本会留下 resumeDowngraded:true 直到
         // 下次全量刷新（落盘已是干净的 —— persist 的是摘后 meta）。审核次要项②。
         event = { ...event, patch: metaPatch };
+        const prevCwd = s.meta.cwd;
         Object.assign(s.meta, metaPatch);
+        // **引擎把会话搬到新目录**（opencode `session_move` / worktree 工具）：
+        //  - 旧变更台账的影子仓库基线属于旧根，跨根复用会让 list/diff/revert 失效
+        //    → rebindRoot：丢弃旧根台账；回合中移动时在新根重建基线/pending，移动后的
+        //    编辑仍可归属/回退（旧根改动不再出现在本会话台账）；
+        //  - engineSessionCwd 是 cwd 绑死引擎的 resume 锚点，必须跟新目录（否则重启后
+        //    `cwdBoundResumeBlocked` 误判失配、直接新建会话丢上下文）；
+        //  - 旧 worktree 归属若已不覆盖新 cwd，摘掉（侧栏分组不再指向旧检出）；
+        //  - 如实公告，用户知道会话已不在原目录。
+        if (metaPatch.cwd && !isSameWorkspacePath(prevCwd, s.meta.cwd)) {
+          const running = s.meta.status === 'running' || s.meta.status === 'awaiting';
+          void this.changes
+            .rebindRoot(s.meta.id, s.meta.cwd, running)
+            .catch((err) => log.warn('session', 'change ledger rebind failed after cwd move', { sessionId: s.meta.id }, err));
+          if (CWD_BOUND_SESSION_ENGINES.has(s.meta.engine) && metaPatch.engineSessionCwd === undefined) {
+            s.meta.engineSessionCwd = s.meta.cwd;
+          }
+          let detachedWorktree = false;
+          if (s.meta.worktree) {
+            const cwdKey = workspacePathKey(s.meta.cwd);
+            const stillInside = uniqueWorktreeEntries(s.meta.worktree).some((entry) => {
+              const rootKey = workspacePathKey(entry.path);
+              return cwdKey === rootKey || cwdKey.startsWith(`${rootKey}/`);
+            });
+            if (!stillInside) {
+              s.meta.worktree = undefined;
+              detachedWorktree = true;
+            }
+          }
+          this.deliverSessionSystemNote(s.meta.id, {
+            kind: 'system',
+            id: randomUUID(),
+            turnId: -1,
+            text: detachedWorktree
+              ? L(
+                  `引擎已将本会话的工作目录切换到：${s.meta.cwd}（已脱离原 worktree，未自动合流；变更记录已切换到新目录）`,
+                  `The engine moved this session's working directory to: ${s.meta.cwd} (detached from the previous worktree without merging; change history now tracks the new directory)`,
+                )
+              : L(
+                  `引擎已将本会话的工作目录切换到：${s.meta.cwd}（变更记录已切换到新目录）`,
+                  `The engine moved this session's working directory to: ${s.meta.cwd} (change history now tracks the new directory)`,
+                ),
+            createdAt: Date.now(),
+          });
+          log.info('session', 'engine moved session working directory', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+            prevCwd,
+            cwd: s.meta.cwd,
+          });
+        }
         // claude 原生分叉已实例化（拿到新 engineSessionId）→ 清分叉待就标记，
         // 否则重启/唤醒会对已分支的会话再次 --fork-session（重复分叉）。
         if (s.meta.forkPendingFromId && metaPatch.engineSessionId) {
@@ -9544,16 +9921,43 @@ export class SessionManager {
         this.flushPendingSteerEcho(sessionId, event.messageId, event.turnId, true);
         return;
       } else if (event.type === 'tool.upsert') {
-        // 回合内出现可能写文件的工具 → 才允许回合末把无 fileChange 事件的
-        // 树间 diff 归因给本会话（纯浏览器/搜索/任务清单回合不抢并发改动）。
-        if (mayMutateWorkspaceFiles(event)) {
-          this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status);
+        // 只有可能写文件的 shell/execute 工具才打开「无事件归因」窗口；编辑类
+        // 工具走 noteEdit 的路径直报（E2），子代理任务由子会话台账归因 ——
+        // 给它们开窗口只会把回合内的并发外部写入误挂到本对话。
+        const rawKind = event.toolKind ?? '';
+        const eventKind = rawKind.toLowerCase();
+        const kind: 'shell' | 'edit' | 'task' | 'other' = ['execute', 'shell', 'bash', 'command'].includes(eventKind)
+          ? 'shell'
+          : ['edit', 'write', 'delete', 'move'].includes(eventKind)
+            ? 'edit'
+            : eventKind === 'task'
+              ? 'task'
+              : 'other';
+        // 窗口类型由 fileMutationRisk 单一真源判定：未知 toolKind 但靠工具名/
+        // 标题识别为写类的工具（mcp__shell__bash / apply_patch…）同样按 shell
+        // 开窗 —— 在调用侧把它们映射成 'other' 会让 noteFileCapable 只记状态、
+        // 不开窗，写入从此既进不了清单也进不了审计轨。
+        const windowKind = attributionWindowKind(event);
+        if (windowKind === 'shell') {
+          const command = event.content?.command;
+          if (command) {
+            // 纯读命令（ls/cat/git status…）不开窗口：否则回合内并发的外部
+            // 写入会被工具时间窗误挂到本会话。可能写的命令再解析具名路径（E3）。
+            if (commandMayWrite(command)) {
+              this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status, windowKind);
+              this.changes.noteShellPaths(s.meta.id, shellNamedPaths(command), s.meta.cwd);
+            }
+          } else {
+            this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status, windowKind);
+          }
         }
         // 文件编辑事件 → 标记本会话编辑过该文件（供变更面板过滤）。
-        const kind = event.toolKind ?? '';
         const editish =
-          ['edit', 'write', 'delete', 'move'].includes(kind) ||
+          kind === 'edit' ||
           /^(writing|editing|creating|deleting|moving|\u4fee\u6539|\u521b\u5efa|\u5220\u9664|\u5199\u5165)/i.test(event.title ?? '');
+        // 终态失败也要上报：in_progress 阶段的直报是乐观的，工具最终失败时
+        // ChangeTracker 必须凭 toolCallId 回收那份归属（否则同回合的并发外部
+        // 写入会被当成 E2 铁证错挂进回合/回退轨）。
         if (editish) {
           const paths = new Set<string>(event.locations ?? []);
           if (event.content?.diff?.path) paths.add(event.content.diff.path);
@@ -9561,7 +9965,7 @@ export class SessionManager {
             // omp 等引擎的内部 URL scheme（agent:// / pr:// / conflict:// …）
             // 不是磁盘文件，不进变更台账。
             if (isVirtualPath(p)) continue;
-            this.changes.noteEdit(s.meta.id, p, s.meta.cwd);
+            this.changes.noteEdit(s.meta.id, p, s.meta.cwd, { toolCallId: event.toolCallId, status: event.status });
           }
         }
       } else if (event.type === 'session.contextLost') {

@@ -13,10 +13,14 @@ import type { STTSettings } from './stt';
 import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
 import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 import type { SubagentActivity } from './subagentLiveness';
+import type { BackgroundTaskSnapshot, BackgroundTaskStatus, BackgroundTaskView } from './backgroundTask';
 
 // ---------------------------------------------------------------- engines
 
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh';
+// `omp-rpc` =「Oh My Pi RPC」（RPC 协议壳 `omp --mode rpc-ui`），与 `omp`（ACP，同一
+// 二进制、另一条协议）**并行**运行。id 永久稳定（进会话元数据/设置/赛马角色），改名只改
+// 展示名三处（ENGINE_LABELS / ENGINE_SHORT_LABELS / 桌面 i18n 提示键），零数据迁移。
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'omp-rpc' | 'antigravity' | 'claude' | 'dsh';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -117,6 +121,7 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   kimi: 'Kimi Code',
   opencode: 'opencode',
   omp: 'Oh My Pi',
+  'omp-rpc': 'Oh My Pi RPC',
   antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DeepSeek Harness',
@@ -129,6 +134,9 @@ export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
   kimi: 'Kimi Code',
   opencode: 'opencode',
   omp: 'Oh My Pi',
+  // 空间敏感位仍给全名「Oh My Pi RPC」：短名是**改名日的单点**（plan §A），
+  // 与 omp 并存期两者必须可区分（截成 "OMP" 就与旧 omp 撞名）。
+  'omp-rpc': 'Oh My Pi RPC',
   antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DSH',
@@ -150,6 +158,10 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   kimi: 'unsupported',
   opencode: 'unsupported',
   omp: 'supported',
+  // omp-rpc 走 **host tools 桥**（`set_host_tools` 注册 + 进程内 `host_tool_call`
+  // 直连，见 `src/main/engine/ompRpc/hostToolsBridge.ts`）——RPC 面没有 ACP 的
+  // `mcpServers` 字段，注入面换桥但**支持**（与旧 omp 同源 server 清单）。
+  'omp-rpc': 'supported',
   antigravity: 'unsupported',
   claude: 'supported',
   dsh: 'unsupported',
@@ -163,6 +175,10 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   kimi: true,
   opencode: true,
   omp: true,
+  // omp-rpc **无 plan 模式**（用户裁决 ⑤）：RPC 面没有 plan 通道，计划轴整体走 todo 轴
+  //（`plan.update` 仍按 native 表态，见 `@shared/engineCapabilities`）。引擎级不支持 →
+  // UI Plan 入口隐藏（不是置灰）。旧 omp（ACP）的 plan 模式**原样不动**。
+  'omp-rpc': false,
   antigravity: true,
   claude: true,
   dsh: false,
@@ -486,6 +502,61 @@ export interface SessionMeta {
 
 export type ToolCallStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'canceled' | 'proposed';
 
+/** 代码评审单条结论（claude `ReportFindings`；字段名归一为 camelCase，引擎原文的
+ *  `short_summary` / `failure_scenario` 由适配器映射）。 */
+export interface ReviewFinding {
+  /** 仓库相对路径（引擎原文，不重写）。 */
+  file: string;
+  /** 1-based 行号；引擎未给则缺省。 */
+  line?: number;
+  /** 一句话缺陷陈述。 */
+  summary: string;
+  /** ≤60 字符的紧凑标签（引擎自报；缺失时消费端回落 summary）。 */
+  shortSummary?: string;
+  /** 具体输入/状态 → 错误输出（数据层不截断，契约 225）。 */
+  failureScenario: string;
+  /** 缺陷类别原文（correctness / simplification / efficiency / test-coverage …）。 */
+  category?: string;
+  /** 验证状态（**不是**严重度；数组顺序才是严重度降序）。 */
+  verdict?: 'CONFIRMED' | 'PLAUSIBLE';
+  /** 修复后重报时的处置结果（首次报告缺省）。 */
+  outcome?: 'fixed' | 'skipped' | 'no_change_needed';
+}
+
+/** 一次评审调用的结构化结论。`level` 是引擎自报档位原文，不翻译。 */
+export interface ReviewFindings {
+  level?: string;
+  /** 按引擎上报顺序（= 严重度降序）；**不合并**多次调用的结果。 */
+  items: ReviewFinding[];
+}
+
+/** Claude Code `Monitor` 工具（2.1.296）的监控任务视图。
+ *  引擎侧一个工具调用盯一条命令（每行 stdout 一个事件）或一个 WebSocket
+ *  （每个文本帧一个事件），到期/退出/断连结束。适配器只做投影与有界聚合，
+ *  不伪造事件。 */
+export interface MonitorTaskView {
+  /** 监控对象类型。 */
+  kind: 'command' | 'ws';
+  /** 命令行原文或 WebSocket URL。 */
+  target: string;
+  /** 引擎下发的超时（ms）。 */
+  timeoutMs: number;
+  /** 开卡时刻（epoch ms，本地计时兜底）。 */
+  startedAt?: number;
+  /** 已运行时长（引擎自报优先，缺失时由 startedAt 推算）。 */
+  elapsedMs?: number;
+  /** 已收到的事件数（stdout 行 / WS 文本帧）。 */
+  eventCount?: number;
+  /** 最后一条事件原文（折叠态一行摘要）。 */
+  lastEvent?: string;
+  /** 有界事件尾部（最近 N 条，仅供展开区）。 */
+  events?: string[];
+  /** 命令退出码（命令型）。 */
+  exitCode?: number;
+  /** 是否因 `timeout_ms` 到期结束。 */
+  timedOut?: boolean;
+}
+
 export interface ToolCallContent {
   /** Best-effort textual output/diff preview extracted from the engine. */
   text?: string;
@@ -507,9 +578,24 @@ export interface ToolCallContent {
    *  份原文 —— 包装层被剥掉不等于信息丢失，需要看「到底怎么执行的」时以它为准。
    *  仅命令类卡（toolKind execute）产出。 */
   command?: string;
+  /** 该工具**当前已执行**的时长（引擎自报，claude `tool_progress.elapsed_time_seconds`
+   *  的毫秒形态）。只在进行中有意义：终态不保留 —— 最后一帧的秒值可能早于真实结束，
+   *  当作精确耗时会造假精度（终态耗时另有 `UnifiedMessage.durationMs`）。 */
+  elapsedMs?: number;
+  /** 子代理模型调用的重试微标（claude `tool_progress.subagent_retry`）：
+   *  `attempt`/`maxRetries` 为引擎自报，`delayMs` 是本轮退避。中性色呈现 ——
+   *  重试是瞬时状态，不是失败（不得借用错误色，契约 81）。 */
+  retry?: { attempt: number; maxRetries: number; delayMs?: number };
+  /** 引擎对**一批**工具调用生成的一行摘要（claude `tool_use_summary.summary`）：
+   *  挂在 `preceding_tool_use_ids` 命中的**最后一条**工具消息上，供折叠工具组头展示。
+   *  模型原文，不翻译、不覆盖 `text`（结果正文）。 */
+  groupSummary?: string;
   /** 子代理（task）进度流：最新进度行 + 尾部输出 + 过程事件（卡内滚动/时间序）。 */
   progress?: {
-    line: string;
+    /** 最新进度行。**可选**：适配层允许只带过程流（`transcript`）而不带行 —— 空串会经
+     *  渲染层 `{...prev.progress, ...next.progress}` 浅合并把上一帧已有的行冲空，故
+     *  「本帧没有行」只能以**不建键**表达（消费端一律 `progress?.line` 可选链）。 */
+    line?: string;
     tail?: string[];
     events?: SubagentProgressEvent[];
     /** 子代理自己的过程流（展开后按主对话同款渲染管线还原）。适配层只传**发生
@@ -536,6 +622,11 @@ export interface ToolCallContent {
     /** 配置值被引擎/网关改写（实际模型 ≠ 配置模型）：卡面以警示样式呈现并提示双方取值。 */
     drift?: boolean;
     agentType?: string;
+    /** 引擎侧子代理 id（用于**单独取消**；不是展示字段，卡面严禁渲染）。
+     *  一次派发可能包含多个子代理（批量 task），故为数组；只列**仍在运行**的。
+     *  只有提供取消通道的适配器才写（omp-rpc 写 job/subagent id），其余引擎缺省
+     *  → 大窗不显示停止按钮（能力由数据在场判定，不按引擎名硬编码）。 */
+    ids?: string[];
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
   /** 子代理免审批标记（仅 omp headless 子代理强制 yolo 时置位）——
@@ -584,8 +675,13 @@ export interface ToolCallContent {
    *  整体去截断），故该标记置位的唯一来源是「引擎给的本来就是残片」，不是我们切的。
    *  消费端据此提示「已截断」，绝不靠正文里的省略号反推。 */
   taskPromptTruncated?: boolean;
+  /** 代码评审结论（claude `ReportFindings`）：结构化条目供专属评审卡渲染；
+   *  引擎原文仍保留在 `text`（tool_result 全文）作为兜底。 */
+  findings?: ReviewFindings;
   /** Claude Code Workflow / 动态工作流聚合视图。 */
   workflow?: WorkflowRunView;
+  /** Claude Code Monitor 工具的监控任务视图（命令/WS 长驻观察）。 */
+  monitor?: MonitorTaskView;
   /** 工具输出图片（generate_image / inspect_image）：data URI 或文件路径。 */
   images?: string[];
 }
@@ -1828,12 +1924,18 @@ export interface GoalInfo {
   tokensUsed: number;
   timeUsedSeconds: number;
   tokenBudget?: number;
-  /** 已消耗的续跑轮次 / 轮次上限。**仅 dsh 提供**（其 goal 是引擎侧自动续跑，
-   *  轮次即「自起了几轮」；codex/kimi/claude/agy 无此概念 → 缺省）。
+  /** 已消耗的续跑轮次 / 轮次上限。**dsh 与 claude 提供**（dsh 的 goal 是引擎侧
+   *  自动续跑，轮次即「自起了几轮」；claude 来自 2.1.296 `active_goal.iterations`）。
+   *  codex/kimi/agy 无此概念 → 缺省。
    *  与 tokensUsed 的取舍：dsh 不给 token 计量却给轮次，故 dsh 的进度条语义
    *  走轮次而非 token（见 GoalBar 的计数 tip）。 */
   roundsStarted?: number;
   maxGoalRounds?: number;
+  /** 最近一次 goal 评估**未通过**的原因（引擎原文）。**仅 claude 提供**
+   *  （2.1.296 `active_goal.last_reason`：Stop hook 每次评估后推送，未达成时带原因）。
+   *  只在 status='active' 时有意义；达成/清除后缺省。UI 按需揭示（GoalBar/Pill
+   *  的第二行），不得据此推断 blocked —— 它表达「还在推进，上次没过」，不是终态。 */
+  lastReason?: string;
   /** goal 的**绝对创建时刻**（ms epoch）。**仅 dsh 提供**。
    *  用途：dsh 不给 `timeUsedSeconds`（恒 0），渲染层只能自走表；而走表基线放在
    *  组件内会在重挂载（手机重进会话 / 桌面切回 / 重载）时归零 → 耗时"重新从 0 计"。
@@ -2103,7 +2205,15 @@ export type EngineEvent =
     }
   | { type: 'permission.resolved'; requestId: string; optionId?: string | string[]; note?: string }
   | { type: 'commands.update'; commands: SlashCommandInfo[] }
-  | { type: 'models.update'; current: string; available: string[] }
+  | {
+      type: 'models.update';
+      current: string;
+      available: string[];
+      /** kimi KAP 目录的权威元数据（`GET /models` 的 display_name / 思考档位 /
+       *  窗口 / 退役迁移）。**加法字段**：旧 CLI 不发、消费端缺省即回落既有
+       *  来源（config.toml 别名表），故可用性以「条目是否存在」为准，不设版本闸。 */
+      catalog?: KimiCatalogModel[];
+    }
   /** 子代理模型配置下发状态：key 为当前 defs 指纹；degraded = 旧 CLI 拒绝 initialize。 */
   | { type: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean }
   /** 检测到全局 env 覆盖逐角色配置（如 CLAUDE_CODE_SUBAGENT_MODEL）；仅 CLI <2.1.251 旧语义下可能 active（2.1.251 起该变量仅作子代理默认模型，角色 model: 优先，不再构成覆盖冲突 —— 适配层按版本门控不再上报）。 */
@@ -2141,6 +2251,25 @@ export type EngineEvent =
    *  timeout=待接续超时兜底清零，reset=引擎启动归零自愈）；alive = 存活后台
    *  任务数，pending = 已完成但结果接续回合尚未开始的任务数。 */
   | { type: 'background.status'; change: 'started' | 'terminated' | 'timeout' | 'reset'; alive: number; pending: number; title?: string }
+  /** 跨引擎后台任务台账（主进程 `BackgroundTaskRegistry` 的增量帧 / 快照）。
+   *  `background.task.*` 是**单任务**增量：upsert 合并、settled 结算、lost 为
+   *  引擎连接丢失时全量标失联、reset 为会话重置清空；`background.tasks` 是
+   *  权威全量快照（切会话/重连补拉同形）。消费端以 `revision` 单调递增与
+   *  `structuralRevision`（仅在任务集合/状态变化时递增）区分「进度刷新」与
+   *  「结构变化」，后者才允许触发整树重建。 */
+  | { type: 'background.task.upsert'; task: BackgroundTaskView }
+  | {
+      type: 'background.task.settled';
+      taskId: string;
+      status: BackgroundTaskStatus;
+      exitCode?: number;
+      error?: string;
+      timedOut?: boolean;
+      endedAt?: number;
+    }
+  | { type: 'background.task.lost'; reason?: string }
+  | { type: 'background.task.reset' }
+  | { type: 'background.tasks'; snapshot: BackgroundTaskSnapshot }
   | {
       type: 'turn.ended';
       turnId: number;
@@ -2316,7 +2445,7 @@ export type McpTransport =
 /** MCP 条目可投影的引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
-export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude';
+export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'omp-rpc' | 'claude';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
 /** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
@@ -2504,6 +2633,30 @@ export interface KimiConfigProvider {
   baseUrl: string;
   hasKey: boolean;
   models: KimiConfigModel[];
+}
+
+/** kimi KAP 目录条目（`GET /api/v1/models` 的 `items[]`）。
+ *
+ *  **与 `KimiConfigModel` 的分工**：config.toml 是**用户别名表**（alias → 模型，
+ *  别名可任意含空格/斜杠，只有用户声明过的模型才有条目）；本类型是**引擎权威
+ *  目录**（引擎认识的全部模型，含 provider 默认项），`model` 是下发与计费键。
+ *  两者按 id 各自命中：目录条目给「未在 config 里声明过」的模型补上展示名 /
+ *  思考档位 / 上下文窗口；config 条目继续兜住用户自建别名。 */
+export interface KimiCatalogModel {
+  /** 下发/计费键（引擎 `modelCatalogItemSchema.model`）。 */
+  model: string;
+  /** 引擎权威展示名；缺省 = 引擎未声明（消费端回落原始 id）。 */
+  displayName?: string;
+  maxContextSize?: number;
+  /** 思考档位面板值域 —— 由 `@shared/kimiEfforts` 从引擎的
+   *  `capabilities`/`support_efforts`/`default_effort` 合成，与 config.toml 侧
+   *  同口径（含 `off` 行规则）；无档位面时缺省。 */
+  efforts?: string[];
+  /** 默认档（合成结果，恒在 efforts 值域内）。 */
+  defaultEffort?: string;
+  /** 退役迁移指引（引擎声明的替代模型与迁移说明）。**未发布的 2.3 面**：
+   *  当前无任何已发布 CLI 会下发，字段存在即为引擎已支持。 */
+  upgrade?: { model: string; migrationMarkdown: string; retirementAt?: string };
 }
 
 export interface KimiConfigSnapshot {
@@ -2887,6 +3040,10 @@ export interface EngineConfigsSnapshot {
   codex: CodexConfigSnapshot;
   opencode: OpencodeConfigSnapshot;
   omp: OmpConfigSnapshot;
+  /** 与 `omp` **同一份快照**：两引擎共享同一二进制与同一 `~/.omp` 配置/凭据
+   *  （RPC 与 ACP 只是两条协议壳）—— 故版本/登录/模型目录读数逐字相同，
+   *  重复探测没有意义（见 `readEngineConfigs`）。 */
+  'omp-rpc': OmpConfigSnapshot;
   antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
@@ -3175,6 +3332,16 @@ export interface AppSettings {
   /** omp 隐藏模型黑名单（slug = provider/modelID）。默认全显示，
    *  只影响本程序内的选择器/赛马配置展示 — 不写 ~/.omp。 */
   ompHiddenModels: string[];
+  /** omp-rpc（「Oh My Pi RPC」）隐藏模型黑名单（slug 与 omp **同源**：同一二进制、
+   *  同一 `omp models --json` 目录）。默认全显示，只影响本程序内的选择器/赛马配置
+   *  展示 — 不写 ~/.omp。
+   *
+   *  **与 `ompHiddenModels` 各自独立、互不套用**：两个引擎在设置页是两栏，各管各的
+   *  —— 跨引擎套用是沉默耦合（用户以为只在 A 隐藏，B 也跟着变了）。
+   *
+   *  **两态语义**：`[]` = 「一个都不隐藏」≠「未配置」（与相邻 `builtinAgentSwitches`
+   *  的「空 = 不注入」三态字段刻意相反，见 `@shared/remote` 的 `mergeHiddenModelsDelta`）。 */
+  ompRpcHiddenModels: string[];
   /** antigravity 新会话的默认模型 slug（空 = 用适配器内置默认 claude-sonnet-4-6）。
    *  仅作用于「未显式选模型」的新会话；已有会话与显式选择不受影响。 */
   antigravityDefaultModel?: string;

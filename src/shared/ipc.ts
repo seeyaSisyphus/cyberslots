@@ -65,6 +65,7 @@ TowerBranchList,
 } from './types';
 import type { DevicePerformanceMetrics } from './deviceMetrics';
 import type { RemoteFsListing } from './remote';
+import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
@@ -75,6 +76,8 @@ export const IPC = {
   sessionList: 'session:list',
   sessionPrompt: 'session:prompt',
   sessionCancel: 'session:cancel',
+  /** 单独取消运行中的后台子代理（不打断主回合；引擎侧按 subagentId 硬杀）。 */
+  sessionCancelSubagents: 'session:cancel-subagents',
   sessionRetryCancel: 'session:retry-cancel',
   /** 仅跳过历史图片转写（本次附件转写与后续 prompt 投递继续）。 */
   sessionVisionSkipHistory: 'session:vision-skip-history',
@@ -86,6 +89,8 @@ export const IPC = {
   sessionRaceResultPatch: 'session:race-result-patch',
   sessionMarkPlanImplemented: 'session:mark-plan-implemented',
   sessionWorkflowTranscript: 'session:workflow-transcript',
+  /** 会话后台任务台账快照（切会话/重连补拉；事件只在变化时下发）。 */
+  sessionBackgroundTasks: 'session:background-tasks',
     sessionSetSubagentModel: 'session:set-subagent-model',
 
   sessionSetEffort: 'session:set-effort',
@@ -316,6 +321,7 @@ export const IPC = {
   raceCancel: 'race:cancel',
   raceAcceptPreJudge: 'race:accept-pre-judge',
   raceDismissPreJudge: 'race:dismiss-pre-judge',
+  raceSendSteering: 'race:send-steering',
   // 受管浏览器（browser use 工具服务层；settings.browserUse 开关控制）
   browserGetState: 'browser:get-state',
   browserEnsure: 'browser:ensure',
@@ -1175,6 +1181,14 @@ export interface SessionChangeEntry {
   /** 省略 = true；false = 引擎事件直报但影子 git 不可见（嵌套 git 仓库/会话目录
    *  之外）：无行数统计、不提供 diff 与回退。 */
   tracked?: boolean;
+  /** 归属证据强度：confirmed = 有回合归因（E2 事件直报 / E3 shell 具名路径）；
+   *  suspected = 只有工具窗口内的 mtime/ctime（E4 疑似轨，UI 应弱化展示）；
+   *  legacy = 旧台账或只有 touched、无回合记录。 */
+  confidence?: 'confirmed' | 'suspected' | 'legacy';
+  /** 回合统计里的「纯格式」增删近似（缺省 = 语言不安全或无法分解）。 */
+  formatting?: { adds: number; dels: number; only: boolean };
+  /** 回合落账后磁盘又被回合外改动（afterHash 与现态不符）。 */
+  externalModified?: boolean;
 }
 
 /** 单个变更文件的编辑前/后内容（null = 不存在），供 before/after diff 视图。 */
@@ -1194,6 +1208,11 @@ export interface SessionChangeDiff {
 export interface SessionRevertResult {
   reverted: string[];
   conflicts: string[];
+  /** 被闸门阻断（未动盘）的文件 → 原因（缺省 = 无阻断项）：
+   *  - external-after-claim：台账记过的回合末内容已被回合外改写，整恢复会毁掉外部改动；
+   *  - shared-no-attribution / merge-conflict / git-invisible / suspect-only：
+   *    预留的其他阻断原因（共享文件无归因、三方合并冲突、影子 git 不可见、仅疑似归因）。 */
+  blocked?: Record<string, 'external-after-claim' | 'shared-no-attribution' | 'merge-conflict' | 'git-invisible' | 'suspect-only'>;
 }
 
 export interface UndoPreview {
@@ -1380,6 +1399,12 @@ export interface CyberSlotsApi {
   sessionList(): Promise<SessionMeta[]>;
   sessionPrompt(req: SessionPromptRequest): Promise<void>;
   sessionCancel(sessionId: string): Promise<CancelSessionResult>;
+  /** 单独取消运行中的后台子代理（不打断主回合）。引擎对已结束/未知 id 返回 no-op
+   *  成功（cancelled=0/noop>0）；部分失败不拖累其余 id。 */
+  sessionCancelSubagents(
+    sessionId: string,
+    subagentIds: string[],
+  ): Promise<{ cancelled: number; noop: number; failed: number }>;
   /** 仅取消当前错误自动重试链（waiting 清定时器；running 顺带中断当前重试回合）。 */
   sessionRetryCancel(sessionId: string): Promise<void>;
   /** 仅跳过当前在途的历史图片转写（不中止本次附件转写，也不中止回合）。 */
@@ -1436,6 +1461,9 @@ export interface CyberSlotsApi {
     messageId: string,
     agentId: string,
   ): Promise<WorkflowAgentTranscript>;
+  /** 会话后台任务台账快照（切会话/重连补拉；null = 会话无注册表或未知）。
+   *  事件 `background.tasks` 只在变化时下发，故消费端必须另有此补拉通道。 */
+  sessionBackgroundTasks(sessionId: string): Promise<BackgroundTaskSnapshot | null>;
   /** 就地改写落库的赛马结果卡（交付态翻案：人工放行后把卡从「未交付」改为
    *  「已交付（人工放行）」）。返回 true = 主进程确有该 raceId 的卡且已改写；
    *  false = 无卡（属首次交付，调用方走正常落库路径）。 */
@@ -1981,6 +2009,8 @@ export interface CyberSlotsApi {
   raceAcceptPreJudge(raceId: string): Promise<void>;
   /** 忽略 AI 初审推荐，回到纯人工 4 选 1。 */
   raceDismissPreJudge(raceId: string): Promise<void>;
+  /** Inject a human intervention into the active builder/auditor turn; rejects if not delivered. */
+  raceSendSteering(raceId: string, sessionId: string, text: string, attachments?: string[]): Promise<{ delivery: 'steered' }>;
   /** 订阅赛马阶段/角色/融合方案/审计等编排事件（main → renderer）。 */
   onRaceEvent(listener: (e: RaceEventEnvelope) => void): () => void;
   /** 渲染进程日志批量上报（fire-and-forget；主进程落 renderer-*.jsonl）。 */

@@ -3,8 +3,10 @@
  * 修改桌面端协议时同步此文件（字段只增不改语义）。
  */
 
+import type { BackgroundTaskKind, BackgroundTaskStatus } from '@shared/backgroundTask';
 import type { ErrorDetail } from '@shared/errorDetail';
 import type { RemoteSubagentActivity } from '@shared/subagentLiveness';
+import type { ReviewFindings } from '@shared/types';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
@@ -668,8 +670,26 @@ export interface RemoteTaskCardView {
     drift?: boolean;
     /** 子代理类别（各引擎派发入参的类别名，卡头徽标数据源）。 */
     agentType?: string;
+    /** 引擎侧子代理 id（单独取消的寻址键；不是展示字段）。批量派发一张卡多个 id。 */
+    ids?: string[];
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
+}
+
+/** Claude Code Monitor 工具的监控任务视图（桌面 MonitorTaskView 同构投影）。
+ *  手机端只读展示：目标、有界事件尾部、状态、超时。`target` 是命令原文/URL；
+ *  投影层已把 events 限制为最近 20 条、单条 2k 字符。 */
+export interface RemoteMonitorView {
+  kind: 'command' | 'ws';
+  target: string;
+  timeoutMs: number;
+  startedAt?: number;
+  elapsedMs?: number;
+  eventCount?: number;
+  lastEvent?: string;
+  events?: string[];
+  exitCode?: number;
+  timedOut?: boolean;
 }
 
 /** session.messageBody 返回 —— 单条工具调用的**全文正文**（按需拉取，替代随帧下发）。
@@ -773,6 +793,8 @@ export type RemoteMessage =
       task?: RemoteTaskCardView;
       /** 动态工作流聚合视图（桌面 WorkflowCard 同构）：仅 Claude Workflow 工具调用投影。 */
       workflow?: RemoteWorkflowRunView;
+      /** Claude Code Monitor 工具的监控任务视图（桌面同构投影）。 */
+      monitor?: RemoteMonitorView;
       /** 编辑类工具文件变更性质（A/M/D 徽章）。 */
       changeKind?: 'add' | 'modify' | 'delete';
       /** 行数变更统计（+N / -N 徽章）。 */
@@ -782,6 +804,14 @@ export type RemoteMessage =
       patch?: string;
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
+      /** 进行中已耗时（引擎自报；终态不显示 —— 帧值可能早于真实结束）。 */
+      elapsedMs?: number;
+      /** 子代理模型调用重试微标（中性色：重试 ≠ 失败）。 */
+      retry?: { attempt: number; maxRetries: number; delayMs?: number };
+      /** 引擎对一批工具调用的一行摘要（折叠工具组头第二行；模型原文）。 */
+      groupSummary?: string;
+      /** 代码评审结论（claude ReportFindings）：结构化条目供移动端评审卡渲染。 */
+      findings?: ReviewFindings;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {
@@ -873,9 +903,12 @@ export interface RemoteGoalView {
   tokensUsed: number;
   timeUsedSeconds: number;
   tokenBudget?: number;
-  /** 续跑轮次 / 上限：仅 dsh 提供（GoalInfo 同名字段的口径见 shared/types.ts）。 */
+  /** 续跑轮次 / 上限：dsh 与 claude 提供（GoalInfo 同名字段的口径见 shared/types.ts）。 */
   roundsStarted?: number;
   maxGoalRounds?: number;
+  /** 最近一次 goal 评估未通过的原因（claude `active_goal.last_reason` 原文；
+   *  只在 active 时有意义，不是终态）。 */
+  lastReason?: string;
   /** goal 绝对创建时刻（ms epoch）：仅 dsh 提供；重进会话后据此锚定耗时，
    *  避免计时从 0 重计（见 shared/types.ts GoalInfo.createdAtMs）。 */
   createdAtMs?: number;
@@ -960,6 +993,34 @@ export interface RemoteTowerInboxView {
   omitted: number;
 }
 
+/** 跨引擎后台任务台账的远程投影（`SessionRuntimeView.backgroundTasks` 元素）。
+ *  与 `src/shared/remote.ts` 的同名声明逐字段同构（R3 parity），仅依赖
+ *  `@shared/backgroundTask` 的 kind/status 值域；`link` 已摊平为
+ *  toolCallId/messageId，桌面专用重字段（outputTail/detail/lastEvent 等）不下发。 */
+export interface RemoteBackgroundTask {
+  id: string;
+  kind: BackgroundTaskKind;
+  status: BackgroundTaskStatus;
+  title: string;
+  subtitle?: string;
+  startedAt?: number;
+  updatedAt: number;
+  /** 主进程在**投影时刻**现算的已流逝毫秒 / 最终耗时。消费端以收帧时刻为锚点
+   *  本地外推，**绝不本地时钟减远端时间戳**（契约 347/44）。 */
+  elapsedMs?: number;
+  /** 终态任务在**投影时刻**已结算多久（ms）：保留窗按收帧锚点本地外推。 */
+  settledAgoMs?: number;
+  progressText?: string;
+  eventCount?: number;
+  exitCode?: number;
+  error?: string;
+  timedOut?: boolean;
+  cancellable: boolean;
+  tracking: 'live' | 'detached' | 'unknown';
+  toolCallId?: string;
+  messageId?: string;
+}
+
 export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
    *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
@@ -971,6 +1032,11 @@ export interface SessionRuntimeView {
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
+  /** 跨引擎后台任务台账（`background.tasks` 事件投影 + 冷启动回落）：手机端
+   *  BackgroundRailPill 的数据源。与 `bg` 计数**互不替代** —— 这是任务级明细
+   *  （kind/status/摘要），`bg` 是旧式聚合计数。**缺省 = 该会话无权威台账**
+   *  （可回落消息派生）；空数组 = 权威「没有任务」，不得回落派生。 */
+  backgroundTasks?: RemoteBackgroundTask[];
   /** 本轮执行已流逝毫秒（桌面主进程盖章的回合起点算起；无活跃回合/旧桌面缺省）。
    *  顶栏「执行中」胶囊据此显示时长 —— **不裸减对方时钟**（契约 44）：本端以
    *  收帧时刻为锚点本地外推（锚点缺失回落「执行中」文字）。与桌面
@@ -1274,6 +1340,13 @@ export interface RemoteSessionChangeEntry {
   status: 'modified' | 'added' | 'deleted' | 'accepted';
   sessions: number;
   tracked?: boolean;
+  /** 归属证据强度：confirmed = 有回合归因；suspected = 仅工具窗口 mtime（E4
+   *  疑似轨）；legacy = 旧台账或只有 touched、无回合记录。 */
+  confidence?: 'confirmed' | 'suspected' | 'legacy';
+  /** 回合落账后磁盘又被回合外改动（UI 可提示「外部修改」）。 */
+  externalModified?: boolean;
+  /** 回合统计里的「纯格式」增删近似（缺省 = 语言不安全或无法分解）。 */
+  formatting?: { adds: number; dels: number; only: boolean };
 }
 
 /** session.changesDiff 返回 — 单个变更文件的 before/after（null = 不存在）。 */
@@ -1466,7 +1539,7 @@ export type RemoteEngineSettingsCatalog = Partial<
       presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
-      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
+      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp/omp-rpc 有）。
        *
        *  `models` 是给选择器用的、已滤掉黑名单 —— 管理列表**不能**用它渲染：
        *  刚隐藏的模型会当场从列表消失，用户再也点不回来（无法取消隐藏）。
@@ -1605,13 +1678,15 @@ export interface PublicSettings {
   contextFallbackRules?: ContextFallbackRule[];
   /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
   cronParallelConcurrency?: number;
-  /** 模型展示管理黑名单（opencode / omp）：设置页据此渲染每行的隐藏态。
+  /** 模型展示管理黑名单（opencode / omp / omp-rpc）：设置页据此渲染每行的隐藏态。
    *
    *  **恒下发数组**（未设置 = `[]`）：手机端靠 `undefined` 与 `[]` 区分
    *  「桌面版本较旧、没这个功能」（只读态）与「有功能、当前一个都没隐藏」（可写）。
-   *  写入 = **整体替换**（黑名单是集合，取消隐藏必须真的从集合里移除）。 */
+   *  写入 = **增量** `{add,remove}`（见下方 `*HiddenModelsDelta`）。 */
   opencodeHiddenModels?: string[];
   ompHiddenModels?: string[];
+  /** omp-rpc 的独立黑名单（与 `ompHiddenModels` 互不套用）。 */
+  ompRpcHiddenModels?: string[];
 }
 
 /** 满窗降切规则（settings.contextFallbackRules）。 */
@@ -1625,10 +1700,10 @@ export interface ContextFallbackRule {
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。
  *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
  *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。
- *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）同样排除：写入走
- *  `*Delta` 增量，见下。 */
+ *  `opencodeHiddenModels` / `ompHiddenModels` / `ompRpcHiddenModels`（读投影，整表）
+ *  同样排除：写入走 `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'ompRpcHiddenModels'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1642,6 +1717,7 @@ export type PublicSettingsPatch = Partial<
    *  不是整表 —— 整表会替用户没看过的 slug 做断言并静默抹掉另一端的改动。 */
   opencodeHiddenModelsDelta?: HiddenModelsDelta;
   ompHiddenModelsDelta?: HiddenModelsDelta;
+  ompRpcHiddenModelsDelta?: HiddenModelsDelta;
 };
 
 /** 模型展示黑名单增量（与 `@shared/remote` 的 `HiddenModelsDelta` 同构）。 */
