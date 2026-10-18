@@ -216,6 +216,11 @@ export class RaceManager implements RaceSessionHost {
     this.orchestrator.dismissPreJudge(raceId);
   }
 
+  /** Inject into the current builder/auditor turn; resolve only after actual steer acceptance. */
+  sendSteering(raceId: string, sessionId: string, text: string, attachments: string[] = []): Promise<{ delivery: 'steered' }> {
+    return this.orchestrator.sendSteering(raceId, sessionId, text, attachments);
+  }
+
   /** ✂ 剔除选手（标记式；约束与竞态处理在编排器）。 */
   eliminateRacer(raceId: string, role: RaceRole): void {
     log.info('race', 'racer eliminated', { raceId, role });
@@ -312,16 +317,24 @@ export class RaceManager implements RaceSessionHost {
     }
   }
 
+  /** Adapter boundary: SessionManager handles the user echo after an accepted steer. */
+  steer(sessionId: string, text: string, attachments?: string[]): Promise<boolean> {
+    return this.sessions.steer(sessionId, text, attachments);
+  }
+
   transcript(sessionId: string): string {
     const text = this.sessions.transcript(sessionId);
     // omp 裁判/选手在 plan 模式下惯于把产物写进 local:// 引擎私有工件，
     // 正文只剩「见 local://…」式的摘要；下一环节是另一个引擎进程，读不到
     // 该引用 → 主进程代为定位工件并把全文内联回交接文本（兜底桥）。
+    // omp-rpc 与 omp 同一二进制、**同一会话目录布局**（`<root>/<slug>/<stamp>_<id>/local/`）
+    // → 复用同一解析（见 ompLocalSessionRef 的键形态说明）。
     const ref = this.sessions.engineRef(sessionId);
-    if (ref?.engine !== 'omp' || !ref.engineSessionId || !text.includes('local://')) return text;
-    const { text: inlined, resolved } = inlineOmpLocalArtifacts(text, ref.engineSessionId);
+    const engineSessionRef = ompLocalSessionRef(ref?.engine, ref?.engineSessionId);
+    if (!engineSessionRef || !text.includes('local://')) return text;
+    const { text: inlined, resolved } = inlineOmpLocalArtifacts(text, engineSessionRef);
     if (resolved.length) {
-      log.info('race', 'omp local:// artifact inlined into race handoff', { sessionId, count: resolved.length, names: resolved });
+      log.info('race', `${ref?.engine} local:// artifact inlined into race handoff`, { sessionId, count: resolved.length, names: resolved });
     }
     return inlined;
   }

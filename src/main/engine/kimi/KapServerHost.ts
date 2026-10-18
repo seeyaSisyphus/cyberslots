@@ -18,14 +18,19 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import type { KapDetection } from '@shared/types';
+import type { KapDetection, KimiCatalogModel } from '@shared/types';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
 import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
+import { kimiEffortDomain } from '@shared/kimiEfforts';
 
 const READY_TIMEOUT_MS = 30_000;
+
+/** `GET /models` 目录缓存保鲜期。目录只随 CLI 升级/供应商切换而变，
+ *  一次会话内不必反复拉；换代（reset）时另行作废。 */
+const CATALOG_TTL_MS = 60_000;
 
 /** 已就绪 server 的连接信息 — adapter 据此建 REST/WS 客户端。 */
 export interface KapServerInfo {
@@ -110,6 +115,9 @@ export class KapServerHost {
   /** kimi 统一子代理模型配置（全局作用域）。 */
   private secondaryModel: { key: string; payload: Record<string, unknown> } | undefined;
 
+  /** `GET /models` 目录缓存（server 级、与会话无关；见 fetchModelCatalog）。 */
+  private catalogCache: { at: number; entries: KimiCatalogModel[] } | undefined;
+
   /** server 侧**实际生效**的 [secondary_model]（每次 ensure/PATCH 后回读）。
    *  与 secondaryModel（本应用想要的）分开：两者不一致时正是「显示≠实际」的现场。 */
   private liveSecondary: { model?: string; hasPool: boolean; force: boolean } | undefined;
@@ -188,13 +196,57 @@ export class KapServerHost {
     return this.detection;
   }
 
+  /** `GET /api/v1/models` 的权威目录（server 级、与会话无关，含引擎的
+   *  display_name / 思考档位 / 上下文窗口 / 退役迁移元数据）。
+   *
+   *  两处消费共用这一份缓存，避免每会话各拉一次：
+   *   ① 适配器 `refreshCatalog`（会话内 `models.update` 事件的 catalog 载荷）；
+   *   ② 远端目录水合（`rpcHandler` 的 `models.labels` 与思考档位兜底 ——
+   *      手机端不持引擎目录，见契约 260）。
+   *  失败返回上一次成功值（无则空表）：调用方按「引擎未声明」处理，绝不猜值。 */
+  async fetchModelCatalog(): Promise<KimiCatalogModel[]> {
+    if (this.catalogCache && Date.now() - this.catalogCache.at < CATALOG_TTL_MS) return this.catalogCache.entries;
+    try {
+      const info = await this.ensure();
+      const res = await fetch(`${info.origin}/api/v1/models`, {
+        headers: { Authorization: `Bearer ${info.token}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      // 裸数组回包（无信封）：直接交给解析（parseCatalogItems 两形态都收）。
+      if (res.ok) {
+        const body = (await res.json()) as unknown[] | { code?: number; data?: unknown };
+        const entries = Array.isArray(body)
+          ? parseCatalogItems(body)
+          : body.code === 0
+            ? parseCatalogItems(body.data)
+            : [];
+        // 代次守卫（同 OpencodeServerHost.getCatalog 的 catalogCache.gen）：fetch
+        // 在途期间 host 可能换代（空闲 stop/换 home/子进程退出）—— 旧 server 的
+        // 目录不得写进新代次缓存（新 CLI/供应商的档位与展示名会错挂），也不得
+        // 凭旧响应刷新 TTL。换代后 invalidateCatalog 已清缓存，此处返回空表即
+        // 「引擎未声明」，下一次调用对新 server 重新拉。
+        if (info === this.info) this.catalogCache = { at: Date.now(), entries };
+        return entries;
+      }
+      return this.catalogCache?.entries ?? [];
+    } catch (err) {
+      log.warn('host.kap', 'model catalog fetch failed', { detail: err instanceof Error ? err.message : String(err) });
+      return this.catalogCache?.entries ?? [];
+    }
+  }
+
+  /** 目录换代（引擎重启/CLI 升级）时作废缓存 —— 否则旧档位会一直挂在选择器上。 */
+  private invalidateCatalog(): void {
+    this.catalogCache = undefined;
+  }
+
   /** 确保 server 可用（幂等；并发汇合）。home 变化时换代重启。
    *  子代理配置指纹变化**不在此处硬杀**：那会打断正在执行的回合。由
    *  SessionManager 等到该引擎全部空闲再 stop()，随后按新配置 spawn/PATCH。 */
   ensure(explicitHome?: string, secondaryModel?: { key: string; payload: Record<string, unknown> }): Promise<KapServerInfo> {
     const home = kimiHomeOf(explicitHome);
     // provider 注册后即唯一真源；返回 undefined = 显式清除（跟随主模型）。
-    // 清除必须真落到缓存与 spawn env，见下方 KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL。
+    // 清除靠「最小合法形态 + 回读对账」，无 env 通道（见下方 spawn env 注释）。
     const next = this.secondaryModelProvider ? this.secondaryModelProvider() : secondaryModel;
     this.secondaryModel = next;
     if (this.info && this.homeKey === home) {
@@ -242,16 +294,16 @@ export class KapServerHost {
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-        env: (() => {
-          const env = kimiSpawnEnv(explicitOrUndefined(home), spec.command);
-          // 统一子代理模型开关：有配置 = 开（起完 server 立刻 PATCH 下发）；
-          // 无配置（跟随主模型）= 显式关。关必须显式写 '0'：KAP 的 config 是
-          // merge 语义，本应用早期版本 PATCH 写进用户 config.toml 的
-          // [secondary_model] 无法用空对象清除，只有这个 env 能压过它，
-          // 让子代理真正回到「继承主模型」。
-          env.KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = this.secondaryModel ? '1' : '0';
-          return env;
-        })(),
+      env: (() => {
+        const env = kimiSpawnEnv(explicitOrUndefined(home), spec.command);
+        // 这里**刻意不写** KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL：该实验开关已随
+        // kimi-code 0.42.0（PR #3634）连同「池始终开启」一起删除，全包内零读取点，
+        // 写它对本窗口的 CLI 是空操作（契约 334 已认定）。「跟随主模型」现在只靠
+        // ① POST /api/v1/config 的最小合法形态 ② 回读对账（`hasResidualSecondary`
+        // → `degradedReason: 'residual'`）如实上报残留，不靠 env 压过任何东西。
+        // 继承环境里的同名变量也不动 —— 那是用户自己的环境，不属于本程序。
+        return env;
+      })(),
     });
     this.child = child;
     this.external = false;
@@ -504,6 +556,8 @@ export class KapServerHost {
     // server 已不在：liveSecondary 是「当前 server 的实际配置」，随之作废。
     // 保留会让「停掉外部实例」后仍谎报残留（该残留只属于那个已消失的进程）。
     this.liveSecondary = undefined;
+    // 目录同理：换 server 可能换了 CLI 版本/供应商，旧档位不能挂在新进程上。
+    this.invalidateCatalog();
 
     this.generation++;
   }
@@ -522,4 +576,55 @@ export class KapServerHost {
 function explicitOrUndefined(home: string): string | undefined {
   const def = join(homedir(), '.kimi-code');
   return home === def && !process.env.KIMI_CODE_HOME ? undefined : home;
+}
+
+/** 非数组对象 → 可安全按键读取的字典（`in` 窄化做不到任意键读取，故此处一次性
+ *  收口；与 `towerSnapshot.asRecord` 同款，模块内本地持有）。 */
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+/** `GET /api/v1/models` 的 `items[]` → 目录条目。
+ *
+ *  字段名是引擎 wire 的 snake_case（`display_name` / `max_context_size` /
+ *  `support_efforts` / `default_effort` / `upgrade.*`）；缺失一律缺省，**不猜值**。
+ *  思考档位在此合成（`@shared/kimiEfforts`，与 config.toml 侧同一份规则），
+ *  故消费端拿到的是可直接渲染/下发的面板值域。
+ *  回包两种形态都收：裸数组与 `{ items: [...] }`。 */
+function parseCatalogItems(data: unknown): KimiCatalogModel[] {
+  const holder = asRecord(data);
+  const raw = Array.isArray(data) ? data : Array.isArray(holder?.items) ? holder.items : [];
+  const out: KimiCatalogModel[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    const model = typeof rec?.model === 'string' ? rec.model : '';
+    if (!model) continue;
+    const strings = (v: unknown): string[] | undefined =>
+      Array.isArray(v) ? v.filter((e): e is string => typeof e === 'string' && e.length > 0) : undefined;
+    const up = asRecord(rec?.upgrade);
+    const upgradeModel = typeof up?.model === 'string' ? up.model : '';
+    const domain = kimiEffortDomain({
+      capabilities: strings(rec?.capabilities),
+      supportEfforts: strings(rec?.support_efforts),
+      defaultEffort: typeof rec?.default_effort === 'string' ? rec.default_effort : undefined,
+    });
+    out.push({
+      model,
+      ...(typeof rec?.display_name === 'string' && rec.display_name ? { displayName: rec.display_name } : {}),
+      ...(typeof rec?.max_context_size === 'number' && rec.max_context_size > 0
+        ? { maxContextSize: rec.max_context_size }
+        : {}),
+      ...(domain ? { efforts: domain.efforts, defaultEffort: domain.defaultEffort } : {}),
+      ...(upgradeModel
+        ? {
+            upgrade: {
+              model: upgradeModel,
+              migrationMarkdown: typeof up?.migration_markdown === 'string' ? up.migration_markdown : '',
+              ...(typeof up?.retirement_at === 'string' ? { retirementAt: up.retirement_at } : {}),
+            },
+          }
+        : {}),
+    });
+  }
+  return out;
 }

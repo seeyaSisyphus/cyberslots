@@ -98,6 +98,8 @@ export interface RaceSessionHost {
   beforeRacePrompts?(g: RaceGroup): Promise<void>;
   /** 取消会话当前回合（剔除选手时就地叫停其运行中回合）。 */
   cancelTurn(sessionId: string): void;
+  /** Inject into a role's active turn. False means the adapter did not accept the steer. */
+  steer?(sessionId: string, text: string, attachments?: string[]): Promise<boolean>;
   /** 会话是否仍存活（未被删除/归档）。ensureRole 用它避免复用死 id：
    *  角色会话被外部删除后（桌面归档页/未来入口），缓存的 g.sessions[role]
    *  会指向一个不存在的会话，prompt 抛 unknown session → 阶段永久报错循环。 */
@@ -1179,6 +1181,27 @@ export class RaceOrchestrator {
     log.info('race', 'dismiss pre-judge recommendation', { raceId });
     g.preJudgeRecommendation = undefined;
     this.touch(g);
+  }
+
+  /** Only the live builder or auditor may receive an intervention. A rejected steer
+   *  is an error, not a promise to deliver on an unrelated future prompt. */
+  async sendSteering(raceId: string, sessionId: string, text: string, attachments: string[] = []): Promise<{ delivery: 'steered' }> {
+    const g = this.groups.get(raceId);
+    if (!g) throw new Error('race_not_found');
+    const role = g.stage === 'building' || g.stage === 'repairing'
+      ? 'builder'
+      : g.stage === 'auditing' ? 'auditor' : undefined;
+    if (!role || g.interrupted || g.sessions[role] !== sessionId || !this.pendingTurns.has(sessionId)) {
+      throw new Error('race_not_steerable');
+    }
+    if (!text.trim() && attachments.length === 0) throw new Error('race_empty_steering');
+    // An engine may acknowledge just as the stage advances; acceptance is still
+    // real delivery, not a promise of later work. Never turn that accepted steer
+    // into a false rejection (and invite a duplicate user retry).
+    const accepted = await this.host.steer?.(sessionId, text.trim(), attachments);
+    if (!accepted) throw new Error('race_steer_unsupported');
+    log.info('race', 'steering delivered', { raceId, sessionId, chars: text.length, attachments: attachments.length });
+    return { delivery: 'steered' };
   }
 
   private async runBuilding(g: RaceGroup): Promise<void> {
