@@ -5,7 +5,8 @@
  * 1. 当 Builder 是 DSH 引擎时，卡片主行独立保留思考深度位（点击可调 effort，如 low/high/max）；
  * 2. 同时下方渲染模式附属行（展示「模式」及「标准模式 / 极简模式」，点击可切 preset）；
  * 3. 发令时，payloadRoles.builder 同时带上选中的 effort 与 agentPreset；
- * 4. 切换为非 DSH 引擎时，模式附属行消失；切回 DSH 引擎时模式附属行恢复。
+ * 4. 切换为非 DSH 引擎时，模式附属行消失；切回 DSH 引擎时模式附属行恢复；
+ * 5. 只读角色（选手等）选 DSH 时渲染只读模式附翼（静态「标准模式」胶囊 + ⓘ 原因说明，无可点档位）。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -131,7 +132,9 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     // 附属行展示模式和标准模式
     expect(text).toContain('模式');
     expect(text).toContain('标准模式');
-
+    // 附属行去除了重复的次级鲸鱼图标，由 w-3.5 占位让「模式」与上方角色名垂直对齐
+    expect(getBuilderCard().querySelector('.text-accent')).toBeNull();
+    expect(getBuilderCard().querySelector('.w-3\\.5')).toBeDefined();
     // 1. 点击思考深度按钮，验证能弹出思考深度并切换
     const builderCard = getBuilderCard();
     const mainButtons = Array.from(builderCard.querySelectorAll('button'));
@@ -260,7 +263,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(getBuilderCard().textContent).toContain('模式');
   });
 
-  it('只读角色（如选手 A）可选 DSH 引擎，且保持单行卡片不渲染模式附翼', async () => {
+  it('只读角色（如选手 A）可选 DSH 引擎，并渲染只读模式附翼（标准模式胶囊，无可点档位）', async () => {
     await act(async () => {
       root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
     });
@@ -302,10 +305,33 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
 
     // 选手 A 引擎已切换为 DSH（主行空间敏感位展示短名）
     expect(racerACard!.textContent).toContain('DSH');
-    // 选手 A 属于只读角色：绝不渲染模式附翼（不含模式标签与 Segmented）
-    expect(racerACard!.textContent).not.toContain('模式');
-    // 选手 A 正常具备 3 个主行按钮（引擎、模型、思考深度，无模式附翼胶囊）
+    // 只读附翼：展示模式标签与静态「标准模式」胶囊（零点击即可知该角色固定标准模式）
+    expect(racerACard!.textContent).toContain('模式');
+    expect(racerACard!.textContent).toContain('标准模式');
+    // 附属行无重复次级鲸鱼图标，带 w-3.5 占位避让首行图标
+    expect(racerACard!.querySelector('.text-accent')).toBeNull();
+    expect(racerACard!.querySelector('.w-3\\.5')).toBeDefined();
     const racerAButtons = Array.from(racerACard!.querySelectorAll('button'));
-    expect(racerAButtons.length).toBe(3);
+    expect(racerAButtons.some((b) => b.textContent?.includes('极简模式'))).toBe(false);
+    expect(racerACard!.textContent).not.toContain('只读角色');
+    // 主行 3 个字段按钮（引擎/模型/思考深度）+ ⓘ 原因说明按钮 = 4
+    expect(racerAButtons.length).toBe(4);
+
+    // 点 ⓘ 就地展开原因说明，再点收起
+    const whyBtn = racerAButtons[3]!;
+    click(whyBtn);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 20);
+      await promise;
+    });
+    expect(racerACard!.textContent).toContain('只读角色');
+    click(whyBtn);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 20);
+      await promise;
+    });
+    expect(racerACard!.textContent).not.toContain('只读角色');
   });
 });

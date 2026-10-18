@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * RaceSetup 桌面端赛马发令角色选择测试：
- * 1. 选手 A/B/C 等只读角色放开 DSH 引擎选择，且不渲染模式下拉行；
+ * 1. 选手 A/B/C 等只读角色放开 DSH 引擎选择，并渲染只读模式行（标准模式静态胶囊，非下拉）；
  * 2. 执行者（Builder）选择 DSH 引擎时，独立呈现模式下拉行（标准模式 / 极简模式）。
  */
 
@@ -83,7 +83,7 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     document.body.innerHTML = '';
   });
 
-  it('只读角色（如选手 A）可选 DSH 引擎，且不渲染模式下拉行', () => {
+  it('只读角色（如选手 A）可选 DSH 引擎，并渲染只读模式行（非下拉）', () => {
     renderSetup();
 
     // 找到所有角色行的第一列 span
@@ -118,9 +118,13 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     // 验证选手 A 引擎显示为 DeepSeek Harness
     expect(engineCombobox.textContent).toContain('DeepSeek Harness');
 
-    // 验证选手 A 所在容器下不包含模式选择行
+    // 验证选手 A 所在容器渲染只读模式行（零点击即可知固定标准模式）
     const racerAContainer = racerARow.parentElement as HTMLElement;
-    expect(racerAContainer.textContent).not.toContain('模式');
+    expect(racerAContainer.textContent).toContain('模式');
+    expect(racerAContainer.textContent).toContain('标准模式');
+    // 只读呈现：不存在展示「标准模式」的可点 combobox（区别于 Builder 行的 Select）
+    const comboboxes = Array.from(racerAContainer.querySelectorAll('button[role="combobox"]'));
+    expect(comboboxes.some((b) => b.textContent?.includes('标准模式'))).toBe(false);
   });
 
   it('执行者（Builder）选 DSH 引擎时，独立展示模式下拉行', () => {

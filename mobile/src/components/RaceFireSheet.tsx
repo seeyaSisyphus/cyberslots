@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Mic, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Lock, Mic, Square, X } from 'lucide-react';
 
 import {
   SEED_EXCLUDED_ROLES,
@@ -125,6 +125,8 @@ export default function RaceFireSheet({
   const [seedTipOpen, setSeedTipOpen] = useState(false);
   const seedTouched = useRef<Set<string>>(new Set());
   const [picker, setPicker] = useState<{ role: RemoteRaceRole; field: RoleField } | null>(null);
+  // 只读 DSH 附翼的 ⓘ 原因说明展开态（按角色互斥，同一时间最多展开一行）。
+  const [presetWhyRole, setPresetWhyRole] = useState<RemoteRaceRole | null>(null);
   const [strategyOpen, setStrategyOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
@@ -440,6 +442,7 @@ export default function RaceFireSheet({
     setImages([]);
     setSending(false);
     setPicker(null);
+    setPresetWhyRole(null);
     setStrategyOpen(false);
     setDefaultsApplied(!!raceDefaults);
     setLoading(true);
@@ -946,6 +949,9 @@ export default function RaceFireSheet({
                 const roleName = t(`raceRole${role[0].toUpperCase()}${role.slice(1)}` as never);
                 const curModelLabel = modelLabel(cfg);
                 const showPreset = role === 'builder' && cfg.engine === 'dsh';
+                // 只读角色（选手/裁判/审计/初审）配 DSH 时渲染只读附翼：preset 由主进程
+                // resolveRoleAgentPreset 硬编码 standard，附翼如实告知，无可点档位。
+                const showPresetReadonly = role !== 'builder' && cfg.engine === 'dsh';
                 return (
                   <div
                     key={role}
@@ -985,19 +991,20 @@ export default function RaceFireSheet({
                       <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
                     </div>
 
-                    {/* DSH 模式附翼（仅 Builder 行、仅 dsh 引擎）：对齐新建对话采用同构附翼形态，
-                        金色小鲸鱼图标 + Segmented 紧凑滑动分段胶囊，原地直接切换，免次级抽屉。 */}
+                    {/* DSH 模式附翼（仅 Builder 行、仅 dsh 引擎）：
+                        首行已有引擎图标，附翼内去重复图标；左侧 14px 占位对齐首行图标，
+                        「模式」定宽 56px 与角色名对齐，Segmented 滑块与上方「引擎」列同轴贯通对齐。 */}
                     {showPreset && (
                       <div
-                        className="flex flex-wrap items-center gap-2.5 px-3 py-1.5"
+                        className="flex flex-wrap items-center gap-1.5 px-2 py-1.5"
                         style={{
                           borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
                         }}
                       >
-                        <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
-                          <EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />
-                          <span>{t('agentPreset')}</span>
-                        </div>
+                        <div className="w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="w-14 shrink-0 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+                          {t('agentPreset')}
+                        </span>
                         <Segmented
                           size="sm"
                           value={cfg.agentPreset ?? 'standard'}
@@ -1008,6 +1015,48 @@ export default function RaceFireSheet({
                           onChange={(v) => pickPreset(v)}
                           className="shrink-0"
                         />
+                      </div>
+                    )}
+
+                    {/* DSH 模式只读附翼（非 Builder 行、仅 dsh 引擎）：与 Builder 附翼同位同几何，
+                        静态胶囊 + 锁形与上方「引擎」列同轴贯通对齐，替代可点 Segmented ——
+                        「执行者可选、其他角色锁定」靠形态差传达；点 ⓘ 就地展开原因说明。 */}
+                    {showPresetReadonly && (
+                      <div
+                        className="flex flex-wrap items-center gap-1.5 px-2 py-1.5"
+                        style={{
+                          borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
+                        }}
+                      >
+                        <div className="w-3.5 shrink-0" aria-hidden="true" />
+                        <span className="w-14 shrink-0 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+                          {t('agentPreset')}
+                        </span>
+                        <span
+                          className="flex shrink-0 select-none items-center gap-1 rounded-md px-2 py-0.5 text-[11px]"
+                          style={{ color: 'var(--ink-faint)', border: '1px solid var(--line)' }}
+                        >
+                          {t('agentPresetStandard')}
+                          <Lock size={10} strokeWidth={2.5} />
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPresetWhyRole((v) => (v === role ? null : role))}
+                          aria-expanded={presetWhyRole === role}
+                          aria-label={t('raceDshPresetLockedWhy')}
+                          className="flex shrink-0 items-center transition active:scale-90"
+                          style={{ color: 'var(--ink-faint)' }}
+                        >
+                          <CircleHelp size={13} />
+                        </button>
+                        {presetWhyRole === role && (
+                          <div
+                            className="w-full pl-5 pt-0.5 text-[10.5px] leading-snug"
+                            style={{ color: 'var(--ink-faint)' }}
+                          >
+                            {t('raceDshPresetLockedWhy')}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

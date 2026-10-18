@@ -7,7 +7,7 @@
  * 工作目录取当前激活会话的 cwd（work 模式）；纯聊天会话则各角色走草稿目录。
  */
 
-import { Flag, Paperclip, X } from 'lucide-react';
+import { Flag, Lock, Paperclip, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
@@ -377,6 +377,9 @@ export default function RaceSetup(): JSX.Element | null {
             const effOpts = effortOptions(d.engine, d.modelId);
             // dsh 模式选择只对 Builder 行呈现（选手/裁判/审计由主进程硬编码 standard）。
             const showPreset = role === 'builder' && d.engine === 'dsh';
+            // 只读角色配 dsh 时渲染只读模式行（resolveRoleAgentPreset 硬编码 standard）：
+            // 如实告知当前固定标准模式，Tip 说明原因；无下拉，与 Builder 行形态区分。
+            const showPresetReadonly = role !== 'builder' && d.engine === 'dsh';
             return (
               <div key={role}>
               <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
@@ -449,6 +452,20 @@ export default function RaceSetup(): JSX.Element | null {
                         <option value="minimal">{t('agentPresetMinimal')}</option>
                       </Select>
                     </label>
+                  </Tip>
+                </div>
+              )}
+              {showPresetReadonly && (
+                <div className="mb-1.5 grid grid-cols-[88px_1fr] items-center gap-2">
+                  <span />
+                  <Tip content={t('raceDshPresetLockedWhy')}>
+                    <span className="flex w-fit cursor-help items-center gap-2 text-[11px] text-ink-faint">
+                      <span className="shrink-0">{t('agentPreset')}</span>
+                      <span className="flex items-center gap-1 rounded-md border border-line bg-bg-panel px-2 py-0.5">
+                        {t('agentPresetStandard')}
+                        <Lock size={10} />
+                      </span>
+                    </span>
                   </Tip>
                 </div>
               )}
