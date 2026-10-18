@@ -8,10 +8,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlarmClock,
+  ChevronDown,
+  ChevronUp,
   CircleAlert,
   CircleCheck,
   Info,
+  Layers,
   LayoutDashboard,
+  MessageSquare,
   OctagonX,
   Play,
   Search,
@@ -694,6 +698,11 @@ function InterruptedCronCard({
   );
 }
 
+/** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容）。 */
+function taskTargetIds(task: { sessionId?: string; sessionIds?: string[] }): string[] {
+  return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
+}
+
 /** 总控台 cron 条只展示临近执行窗口内的任务；暂停 / 更远的任务去「定时任务」管理面板。 */
 const CRON_STRIP_WINDOW_MS = 5 * 3600_000;
 
@@ -726,8 +735,12 @@ function useImminentCronTasks(): {
     return tasks
       .map((task) => ({ task, next: cronNextAt(task, now) }))
       .filter(
-        (r): r is { task: CronTask; next: number } =>
-          r.next != null && r.next - now <= CRON_STRIP_WINDOW_MS && !(r.task.sessionId != null && archivedIds.has(r.task.sessionId)),
+        (r): r is { task: CronTask; next: number } => {
+          if (r.next == null || r.next - now > CRON_STRIP_WINDOW_MS) return false;
+          const targets = taskTargetIds(r.task);
+          if (targets.length > 0 && targets.every((id) => archivedIds.has(id))) return false;
+          return true;
+        },
       );
   }, [tasks, sessions, now]);
 
@@ -736,24 +749,45 @@ function useImminentCronTasks(): {
 
 function CronStrip({ visible, now }: { visible: Array<{ task: CronTask; next: number }>; now: number }): JSX.Element {
   const t = useT();
+  const [detailTask, setDetailTask] = useState<CronTask | null>(null);
+  const [expanded, setExpanded] = useState(false);
+
+  const canCollapse = visible.length > 4;
+  const displayTasks = canCollapse && !expanded ? visible.slice(0, 4) : visible;
 
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-3 py-2">
-      <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-ink-soft">
-        <AlarmClock size={12} className="text-info" />
-        {t('scheduled')}
-        {/* 窗口过滤说明 */}
-        <Tip content={t('mcCronWindowHint')}>
-          <span className="inline-flex cursor-help self-center text-ink-faint">
-            <Info size={11} />
+    <div className="rounded-xl border border-line bg-bg-panel px-3 py-1.5">
+      <div className="mb-1 flex items-center justify-between text-[11.5px] font-semibold text-ink-soft">
+        <div className="flex items-center gap-1.5">
+          <AlarmClock size={12} className="text-info" />
+          {t('scheduled')}
+          <span className="text-[10.5px] font-normal text-ink-faint tabular-nums">
+            {visible.length}
           </span>
-        </Tip>
+          {/* 窗口过滤说明 */}
+          <Tip content={t('mcCronWindowHint')}>
+            <span className="inline-flex cursor-help self-center text-ink-faint">
+              <Info size={11} />
+            </span>
+          </Tip>
+        </div>
+        {canCollapse && (
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-normal text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            {expanded ? t('collapse') : t('sidebarShowMore', { n: visible.length - 4 })}
+            {expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+          </button>
+        )}
       </div>
-      <div className="flex flex-col gap-1">
-        {visible.map(({ task, next }) => (
-          <CronRow key={task.id} task={task} next={next} now={now} />
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-0.5">
+        {displayTasks.map(({ task, next }) => (
+          <CronRow key={task.id} task={task} next={next} now={now} onOpenDetail={setDetailTask} />
         ))}
       </div>
+      {detailTask && <RunDetailModal open task={detailTask} onClose={() => setDetailTask(null)} />}
     </div>
   );
 }
@@ -780,22 +814,98 @@ function GlobalStrips({ liveRaces }: { liveRaces: RaceGroup[] }): JSX.Element | 
 }
 
 // 只接已过滤的行：task 必 enabled 且 next 非空（CronStrip 的 visible 不变量）。
-function CronRow({ task, next, now }: { task: CronTask; next: number; now: number }): JSX.Element {
+function CronRow({
+  task,
+  next,
+  now,
+  onOpenDetail,
+}: {
+  task: CronTask;
+  next: number;
+  now: number;
+  onOpenDetail?: (task: CronTask) => void;
+}): JSX.Element {
   const t = useT();
   const crons = task.crons?.length ? task.crons : [task.cron];
   const [running, setRunning] = useState(false);
+  const sessions = useChatStore((s) => s.sessions);
+
+  const targets = useMemo(() => taskTargetIds(task), [task.sessionId, task.sessionIds]);
+  const singleTarget = targets.length === 1 ? targets[0] : undefined;
+  const boundSession = singleTarget ? sessions.find((m) => m.id === singleTarget) : undefined;
+  const lastSession = task.lastSessionId ? sessions.find((m) => m.id === task.lastSessionId) : undefined;
+  const navSessionId = singleTarget ?? task.lastSessionId;
+
+  const navigateToSession = (sessionId: string): void => {
+    const cs = useChatStore.getState();
+    cs.selectSession(sessionId);
+    cs.requestSidebarReveal(sessionId);
+  };
+
+  const hasPill = targets.length > 0 || Boolean(task.lastSessionId);
 
   return (
     // 行内混排对齐（离屏墨迹实测 scripts/_cron-align.cjs + scripts/_cron-once-probe.cjs）：
-    // items-baseline + 文本 leading-[19px]（行内容高 = 19px 图标按钮），chip / 按钮组 self-center；
+    // items-baseline + 文本 leading-[19px]（行内容高 = 19px 图标按钮），chip / 按钮组 / sessionPill self-center；
     // chip 挂 relative top-px 下移 1px 补齐 self-center 盒几何中心与 19px 行盒 baseline 文本墨迹低 ~1px 差额；
     // 一次性任务自然语言标签使用 font-sans（避免 monospace 中文字形回退上浮失真，实测残差从 -2.52px 降至 -0.53px）；
     // mono 的 * 字形天然上浮 ~2.7px，inline-block + translate-y-[1.5px] 后与数字质心齐平（残差 0.1px）；
     // OctagonX 图标上下左右严格对称，在 self-center 下天然居中对齐；终止/暂停任务统一为 OctagonX。
-    <div className="group flex items-baseline gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
-      <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink">
-        {task.name}
-      </span>
+    <div className="group flex items-baseline gap-1.5 rounded-lg px-1.5 py-0.5 transition hover:bg-bg-hover">
+      <div className="min-w-0 flex-1 flex items-baseline gap-1.5">
+        <span
+          className={`truncate text-[12px] leading-[19px] text-ink ${
+            hasPill ? 'shrink-0 max-w-[140px] xl:max-w-[200px]' : 'min-w-0 flex-1'
+          }`}
+        >
+          {task.name}
+        </span>
+        {singleTarget && (
+          <Tip content={boundSession ? `${t('cronBoundToChat')}: ${boundSession.title}` : t('cronBoundToChat')}>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                navigateToSession(singleTarget);
+              }}
+              className="group/pill inline-flex h-[19px] shrink-0 self-center items-center gap-1 rounded-md bg-bg-active/70 px-1.5 text-[11px] leading-[19px] text-ink-soft transition hover:bg-bg-active hover:text-accent"
+            >
+              <MessageSquare size={10.5} className="shrink-0 self-center text-ink-faint transition group-hover/pill:text-accent" />
+              <span className="truncate max-w-[140px] xl:max-w-[200px]">{boundSession?.title ?? singleTarget}</span>
+            </button>
+          </Tip>
+        )}
+        {targets.length > 1 && (
+          <Tip content={t('cronTargetsBadge', { n: targets.length })}>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenDetail?.(task);
+              }}
+              className="group/pill inline-flex h-[19px] shrink-0 self-center items-center gap-1 rounded-md bg-bg-active/70 px-1.5 text-[11px] leading-[19px] text-ink-soft transition hover:bg-bg-active hover:text-accent"
+            >
+              <Layers size={10.5} className="shrink-0 self-center text-ink-faint transition group-hover/pill:text-accent" />
+              <span className="tabular-nums">{t('cronTargetsBadge', { n: targets.length })}</span>
+            </button>
+          </Tip>
+        )}
+        {targets.length === 0 && task.lastSessionId && (
+          <Tip content={lastSession ? `${t('mcCronLastSession')}: ${lastSession.title}` : t('mcCronLastSession')}>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                navigateToSession(task.lastSessionId!);
+              }}
+              className="group/pill inline-flex h-[19px] shrink-0 self-center items-center gap-1 rounded-md bg-bg-active/40 px-1.5 text-[11px] leading-[19px] text-ink-faint transition hover:bg-bg-active hover:text-accent"
+            >
+              <MessageSquare size={10.5} className="shrink-0 self-center text-ink-faint transition group-hover/pill:text-accent" />
+              <span className="truncate max-w-[140px] xl:max-w-[180px]">{lastSession?.title ?? t('mcCronLastSession')}</span>
+            </button>
+          </Tip>
+        )}
+      </div>
       <Tip content={task.onceAt != null ? new Date(task.onceAt).toLocaleString() : crons.join(' | ')}>
         <code
           className={`shrink-0 self-center relative top-px rounded bg-bg-hover px-1.5 text-[10.5px] text-ink-faint ${task.onceAt != null ? 'font-sans' : 'font-mono'}`}
@@ -825,14 +935,11 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
         {task.lastResult === 'ok' ? '✓' : task.lastResult === 'error' ? '✗' : '\u00A0'}
       </span>
       <span className="flex w-[61px] shrink-0 items-center justify-end gap-0.5 self-center opacity-0 transition group-hover:opacity-100">
-        {task.lastSessionId && (
-          <Tip content={t('mcCronLastSession')}>
+        {navSessionId && (
+          <Tip content={singleTarget ? t('cronBoundToChat') : t('mcCronLastSession')}>
             <button
               onClick={() => {
-                // 打开定时任务最近会话 = 导航：侧栏同步定位。
-                const cs = useChatStore.getState();
-                cs.selectSession(task.lastSessionId!);
-                cs.requestSidebarReveal(task.lastSessionId!);
+                if (navSessionId) navigateToSession(navSessionId);
               }}
               className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
             >
