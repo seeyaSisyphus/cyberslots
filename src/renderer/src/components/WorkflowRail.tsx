@@ -6,215 +6,334 @@
  *  - 暂停/中断：琥珀色警示 + 断点标注
  *  - 完成态：终态用量 + 总耗时
  *
- * 多 Workflow 场景：标题旁带下拉选择器，可切换到同一会话的其他 Workflow。
+ * 方案 A 极简高信噪比排版：左侧名字 + 轻量角标，中间弹性留白，右侧核心完成度 + 状态微标 + 纯净视觉。
+ * 交互心智：只看不跳、零视口破坏。点击整行直接呼起桌面端沉浸式工作流全景大窗（Workflow Modal），
+ * 内部完整挂载 WorkflowCard（支持全阶段折叠、子代理成员列表、点击 ⤢ 下钻查看执行过程大窗）。
+ * 大窗顶栏支持「‹ 1/7 ▾ ›」：不仅能前后翻阅，点击中间即可一键展开全部工作流概览清单并快速直达！
  */
 
-import React, { useEffect, useState } from 'react';
-import { ArrowUpRight, ChevronDown, PauseCircle } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronDown, ChevronLeft, ChevronRight, Infinity, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
-import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
+import { useT } from '../i18n';
 import { fmtElapsed } from '@shared/format';
 import type { WorkflowRailState } from '@shared/workflowRailState';
-import type { ToolCallStatus } from '@shared/types';
+import type { UnifiedMessage } from '@shared/types';
 import { computeWorkflowRailState } from '@shared/workflowRailState';
+import {
+  workflowStatusLabelKey,
+  workflowStatusTone,
+  type WorkflowStatusTone,
+} from '@shared/workflowStatus';
+import { WorkflowCard } from './MessageItem';
 
-export function workflowRailForSession(sessionId: string): Array<{
-  messageId: string;
-  name: string;
-  status: ToolCallStatus;
-  agentsTotal: number;
-  agentsDone: number;
-  phaseCount: number;
-  elapsedTimeMs?: number;
-}> | undefined {
-  const meta = useChatStore.getState().sessions.find((s) => s.id === sessionId);
-  if (!meta) return undefined;
-  const messages = (meta as any).messages ?? [];
-  const state = computeWorkflowRailState(messages);
-  return state?.allWorkflows;
-}
+/** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
+const NO_MESSAGES: UnifiedMessage[] = [];
 
-function getRailTone(status: string): 'running' | 'attention' | 'done' {
-  switch (status) {
-    case 'in_progress':
-      return 'running';
-    case 'pending':
-    case 'canceled':
-      return 'attention';
-    case 'completed':
-      return 'done';
-    default:
-      return 'running';
-  }
-}
+/**
+ * 行条 / 大窗 / 全量清单共用的 tone → className 表。
+ *
+ * 只留样式，不留状态判断：`status === 'failed'` 这类分流必须走 `@shared/workflowStatus`，
+ * 本文件原先的 `getRailTone` 没有 failed 分支，失败工作流落进 default → 转圈 + 金色计数，
+ * 读起来像还在跑（本轮修复的正是这个事故）。
+ */
+const TONE_ICON_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'text-accent',
+  attention: 'text-warning',
+  done: 'text-success',
+  failed: 'text-err',
+  neutral: 'text-ink-faint',
+};
 
-function getTitleKey(status: string): 
-  | 'workflowStatusRunning'
-  | 'workflowStatusPending'
-  | 'workflowStatusCanceled'
-  | 'workflowStatusCompleted' {
-  if (status === 'in_progress') return 'workflowStatusRunning';
-  if (status === 'pending') return 'workflowStatusPending';
-  if (status === 'canceled') return 'workflowStatusCanceled';
-  return 'workflowStatusCompleted';
-}
+const TONE_TEXT_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'text-accent',
+  attention: 'text-warning',
+  done: 'text-success',
+  failed: 'text-err',
+  neutral: 'text-ink-faint',
+};
 
-const EMPTY_STATE = null;
+const TONE_BADGE_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'bg-accent/10 text-accent',
+  attention: 'bg-warning/10 text-warning',
+  done: 'bg-success/10 text-success',
+  failed: 'bg-err/10 text-err',
+  neutral: 'bg-bg-input text-ink-faint',
+};
 
-type ListenerSet = Set<() => void>;
-const listeners: Map<string, ListenerSet> = new Map();
-const stateCache = new Map<string, typeof EMPTY_STATE>();
-
-export function subscribeWorkflowRailState(sessionId: string, listener: () => void): () => void {
-  let sessionListeners = listeners.get(sessionId);
-  if (!sessionListeners) {
-    sessionListeners = new Set();
-    listeners.set(sessionId, sessionListeners);
-  }
-  sessionListeners.add(listener);
-  
-  return () => sessionListeners.delete(listener);
-}
-
-function notifySession(sessionId: string): void {
-  for (const listener of listeners.get(sessionId) ?? []) {
-    listener();
-  }
-}
-
-export function refreshWorkflowRailStateForSession(sessionId: string, messages: unknown[]): void {}
-export function getWorkflowRailState(sessionId: string): typeof EMPTY_STATE {
-  return stateCache.get(sessionId) ?? EMPTY_STATE;
-}
-export function clearWorkflowRailState(): void {
-  stateCache.clear();
-  listeners.forEach((_, sid) => notifySession(sid));
-}
-
-export function useWorkflowRailState(sessionId: string): typeof EMPTY_STATE | ReturnType<typeof computeWorkflowRailState> {
-  const [state, setState] = useState<typeof EMPTY_STATE | ReturnType<typeof computeWorkflowRailState>>(null);
-
-  useEffect(() => {
-    const handleUpdate = () => {
-      const meta = useChatStore.getState().sessions.find((s) => s.id === sessionId);
-      if (!meta) {
-        setState(null);
-        return;
-      }
-      const messages = (meta as any).messages ?? [];
-      setState(computeWorkflowRailState(messages));
-    };
-
-    handleUpdate();
-    const unsub = subscribeWorkflowRailState(sessionId, handleUpdate);
-    return unsub;
-  }, [sessionId]);
-
-  return state;
+/** 会话级 Workflow 选举状态：直接订阅消息流（ui[sessionId].messages 是渲染层
+ *  消息唯一真源），消息引用变化即重算 —— 无独立推送通道，与 PlanWidget 等
+ *  其他 Rail 同口径。 */
+export function useWorkflowRailState(sessionId: string): WorkflowRailState | null {
+  const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
+  return useMemo(() => computeWorkflowRailState(messages), [messages]);
 }
 
 export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element | null {
+  // hooks 一律在 `if (!state …) return null` 之前无条件执行（契约 389）。
   const t = useT();
-  const state = useWorkflowRailState(sessionId);
-  const [dropdownOpen, setDropdownOpen] = useState(false);
-  const anchorRef = React.useRef<HTMLSpanElement>(null);
+  const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
+  const state = useMemo(() => computeWorkflowRailState(messages), [messages]);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [showListOverview, setShowListOverview] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // Esc 键关闭沉浸式大窗
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        setModalOpen(false);
+        setShowListOverview(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modalOpen]);
 
   if (!state || state.allWorkflows.length === 0) {
     return null;
   }
 
-  const currentWorkflow = state.allWorkflows[state.selectedIndex];
+  // 当前激活展示的 workflow ID（默认取选举出的最优活跃条目：最新进行中，或最新终态）
+  const activeId = selectedId && state.allWorkflows.some((w) => w.messageId === selectedId)
+    ? selectedId
+    : state.selectedMessageId;
+
+  const currentIdx = Math.max(0, state.allWorkflows.findIndex((w) => w.messageId === activeId));
+  const currentWorkflow = state.allWorkflows[currentIdx] ?? state.allWorkflows[0];
   if (!currentWorkflow) {
     return null;
   }
 
-  const railTone = getRailTone(currentWorkflow.status);
-  const titleKey = getTitleKey(currentWorkflow.status);
+  // 状态语义只有共享件一个来源（自带未知状态兜底，端内不再 `??`）。
+  const railTone = workflowStatusTone(currentWorkflow.status);
 
-  const handleLocateClick = (messageId: string) => {
-    const el = document.querySelector(`[data-message-id="${messageId}"]`) as HTMLElement | null;
-    if (el) {
-      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      const stick = (window.cyberslots as any)?.stick;
-      stick?.interrupt();
-      el.classList.add('search-flash');
-      setTimeout(() => el.classList.remove('search-flash'), 2000);
-    }
-  };
+  // 查找对应的完整 tool_call 消息（供 WorkflowCard 完整挂载渲染）
+  const currentMsg = messages.find(
+    (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
+      m.kind === 'tool_call' && m.id === currentWorkflow.messageId,
+  );
 
   return (
     <div className="group border-b border-line bg-bg-panel">
-      <div className="relative flex items-center py-1.5 pr-8">
-        <div className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition">
-          <span className="shrink-0">
-            {railTone === 'running' && <BrandSpinner size={14} />}
-            {railTone === 'attention' && <PauseCircle size={14} className="text-warning" />}
-            {railTone === 'done' && <span className="text-success">✓</span>}
-          </span>
-
-          <button
-            onClick={() => setDropdownOpen((o) => !o)}
-            className={`flex min-w-0 flex-1 items-center gap-1.5 font-medium ${
-              railTone === 'running' ? 'text-accent' : railTone === 'attention' ? 'text-warning' : 'text-success'
-            }`}
-            aria-label="workflow-status"
-          >
-            <span>{currentWorkflow.name}</span>
-            {state.allWorkflows.length > 1 && (
-              <>
-                <span className="shrink-0 text-ink-faint">[{state.selectedIndex + 1}/{state.allWorkflows.length}]</span>
-                <ChevronDown size={12} className={`shrink-0 text-ink-faint transition-transform ${dropdownOpen ? 'rotate-180' : ''}`} />
-              </>
+      <div className="relative flex items-center py-1.5 px-3">
+        <button
+          onClick={() => {
+            setShowListOverview(false);
+            setModalOpen(true);
+          }}
+          className="flex min-w-0 flex-1 items-center gap-2 text-[12px] text-left transition hover:bg-bg-hover/50 rounded py-0.5 px-1"
+          aria-label="workflow-status"
+        >
+          {/* 左侧 16px 居中图标槽：专属 Infinity 工作流莫比乌斯环图标（进行中为 BrandSpinner） */}
+          <span data-workflow-rail-icon="1" className="flex h-4 w-4 shrink-0 items-center justify-center">
+            {/* 转圈只属于 running（图形信号），failed / canceled 用 ∞ + tone 色。 */}
+            {railTone === 'running' ? (
+              <BrandSpinner size={13} />
+            ) : (
+              <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
             )}
-          </button>
-
-          <span className="shrink-0 text-ink-faint tabular-nums">
-            {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
           </span>
 
-          <span className="hidden shrink-0 tabular-nums text-ink-faint sm:inline">
-            {currentWorkflow.elapsedTimeMs ? fmtElapsed(currentWorkflow.elapsedTimeMs) : ''}
+          {/* 名字区：充足空间，超长自动截断 */}
+          <span className="min-w-0 truncate font-medium text-ink">
+            {currentWorkflow.name}
           </span>
 
-          <button
-            onClick={() => handleLocateClick(currentWorkflow.messageId)}
-            className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition group-hover:opacity-100 hover:bg-bg-hover hover:text-ink focus-visible:opacity-100"
-            aria-label="定位到卡片"
-          >
-            <ArrowUpRight size={14} />
-          </button>
-        </div>
+          {/* 多工作流轻量角标 */}
+          {state.allWorkflows.length > 1 && (
+            <span className="shrink-0 text-[11px] text-ink-faint tabular-nums font-normal">
+              ({state.allWorkflows.length})
+            </span>
+          )}
 
-        <span ref={anchorRef} className="hidden" />
+          {/* 弹性留白 */}
+          <span className="min-w-0 flex-1" />
+
+          {/* 右侧核心态势数据 */}
+          <div data-workflow-rail-count="1" className="flex items-center gap-1.5 shrink-0 font-mono text-[11.5px] tabular-nums pr-1">
+            {railTone === 'done' && <span className="text-success font-sans">✓</span>}
+            <span className={TONE_TEXT_CLASS[railTone]}>
+              {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
+            </span>
+            {railTone === 'running' && <BrandSpinner size={11} />}
+          </div>
+        </button>
       </div>
 
-      {dropdownOpen && (
-        <div className="absolute right-2 top-full z-50 mt-1 overflow-hidden rounded-lg border border-line bg-bg-panel shadow-lg">
-          <ul className="max-h-60 min-w-[200px] overflow-y-auto py-1">
-            {state.allWorkflows.map((w, idx) => (
-              <li key={w.messageId}>
-                <button
-                  onClick={() => {
-                    handleLocateClick(w.messageId);
-                    setDropdownOpen(false);
-                  }}
-                  className={`flex w-full items-center justify-between px-4 py-2 text-left text-[12px] hover:bg-bg-hover ${
-                    idx === state.selectedIndex ? 'font-medium text-accent' : ''
-                  }`}
-                >
-                  <span className="min-w-0 truncate">{w.name}</span>
-                  <span className="shrink-0 text-ink-faint">
-                    {w.agentsDone}/{w.agentsTotal} · {w.status === 'in_progress' ? '运行中' : w.status === 'completed' ? '已完成' : '已中断'}
+      {/* 沉浸式工作流全景大窗（契约 293 大弹窗 HUD 范式） */}
+      {modalOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 backdrop-blur-sm p-8"
+            onClick={() => {
+              setModalOpen(false);
+              setShowListOverview(false);
+            }}
+          >
+            <div
+              className="relative flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* HUD 顶栏 */}
+              <div className="flex items-center justify-between border-b border-line px-5 py-3.5 bg-bg-panel shrink-0">
+                <div className="flex min-w-0 flex-1 items-center gap-2.5 pr-4">
+                  <span className="flex h-6 w-6 shrink-0 items-center justify-center">
+                    {railTone === 'running' ? (
+                      <BrandSpinner size={15} />
+                    ) : (
+                      <Infinity size={17} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
+                    )}
                   </span>
-                </button>
-              </li>
-            ))}
-          </ul>
-          <div className="fixed inset-0 z-[-1]" onClick={() => setDropdownOpen(false)} />
-        </div>
-      )}
+                  <span className="truncate text-[15px] font-semibold text-ink">
+                    {showListOverview ? `全部工作流 (${state.allWorkflows.length})` : currentWorkflow.name}
+                  </span>
+                  {!showListOverview && (
+                    <span
+                      data-workflow-status-badge="current"
+                      className={`shrink-0 rounded px-2 py-0.5 text-[11.5px] font-medium ${TONE_BADGE_CLASS[railTone]}`}
+                    >
+                      {t(workflowStatusLabelKey(currentWorkflow.status))}
+                    </span>
+                  )}
+                  {!showListOverview && currentWorkflow.elapsedTimeMs != null && (
+                    <span className="text-[12px] text-ink-faint tabular-nums">
+                      · {fmtElapsed(currentWorkflow.elapsedTimeMs)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {/* 多工作流无缝切换控制器：‹ 1/7 ▾ ›，点击中间展开全部工作流列表 */}
+                  {state.allWorkflows.length > 1 && (
+                    <div className="flex items-center rounded-lg border border-line/70 bg-bg-input">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const next = (currentIdx - 1 + state.allWorkflows.length) % state.allWorkflows.length;
+                          setSelectedId(state.allWorkflows[next]?.messageId ?? null);
+                          setShowListOverview(false);
+                        }}
+                        className="grid h-7 w-7 place-items-center text-ink-faint hover:text-ink active:bg-bg-hover rounded-l-md transition"
+                        aria-label="上一项工作流"
+                      >
+                        <ChevronLeft size={14} />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShowListOverview((v) => !v);
+                        }}
+                        className="flex items-center gap-1 px-2 h-7 text-[12px] tabular-nums font-medium text-ink hover:text-accent transition"
+                        aria-label="切换工作流概览清单"
+                      >
+                        <span>{currentIdx + 1}/{state.allWorkflows.length}</span>
+                        <ChevronDown size={11} className={`shrink-0 opacity-70 transition-transform ${showListOverview ? 'rotate-180' : ''}`} />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const next = (currentIdx + 1) % state.allWorkflows.length;
+                          setSelectedId(state.allWorkflows[next]?.messageId ?? null);
+                          setShowListOverview(false);
+                        }}
+                        className="grid h-7 w-7 place-items-center text-ink-faint hover:text-ink active:bg-bg-hover rounded-r-md transition"
+                        aria-label="下一项工作流"
+                      >
+                        <ChevronRight size={14} />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 关闭弹窗按钮：右侧唯一出口，干净克制 */}
+                  <button
+                    onClick={() => {
+                      setModalOpen(false);
+                      setShowListOverview(false);
+                    }}
+                    className="grid h-8 w-8 place-items-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    aria-label="关闭"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+
+              {/* 沉浸窗体主体：支持「全量工作流列表总览」与「单个工作流卡片详情」自由切换 */}
+              {showListOverview ? (
+                <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                  <div className="flex items-center justify-between px-2 pb-1 text-xs text-ink-faint border-b border-line/40 font-medium">
+                    <span>全部工作流清单 ({state.allWorkflows.length})</span>
+                    <span>点击任意工作流直接查看详情卡片</span>
+                  </div>
+                  {state.allWorkflows.map((w, idx) => {
+                    const isSelected = idx === currentIdx;
+                    const wtone = workflowStatusTone(w.status);
+                    return (
+                      <button
+                        key={w.messageId}
+                        data-workflow-list-row={w.messageId}
+                        onClick={() => {
+                          setSelectedId(w.messageId);
+                          setShowListOverview(false);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-xl p-3 text-left transition border ${
+                          isSelected
+                            ? 'border-accent/30 bg-accent/5'
+                            : 'border-line/50 hover:bg-bg-hover hover:border-line'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-bg-input">
+                            {wtone === 'running' ? (
+                              <BrandSpinner size={13} />
+                            ) : (
+                              <Infinity size={14} strokeWidth={2.2} className={TONE_ICON_CLASS[wtone]} />
+                            )}
+                          </span>
+                          <div className="flex flex-col min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className={`text-[13px] font-medium truncate ${isSelected ? 'text-accent' : 'text-ink'}`}>
+                                {w.name}
+                              </span>
+                              <span className="text-[11px] text-ink-faint tabular-nums font-mono">#{idx + 1}</span>
+                            </div>
+                            <span className="text-[11px] text-ink-faint">
+                              {w.phaseCount > 0 ? `${w.phaseCount} 阶段 · ` : ''}{w.agentsDone}/{w.agentsTotal} 成员完成
+                              {w.elapsedTimeMs != null ? ` · 耗时 ${fmtElapsed(w.elapsedTimeMs)}` : ''}
+                            </span>
+                          </div>
+                        </div>
+
+                        <span
+                          data-workflow-status-badge="row"
+                          className={`shrink-0 text-xs font-medium px-2 py-0.5 rounded ${TONE_BADGE_CLASS[wtone]}`}
+                        >
+                          {t(workflowStatusLabelKey(w.status))}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex-1 overflow-y-auto p-4">
+                  {currentMsg ? (
+                    <WorkflowCard msg={currentMsg} sessionId={sessionId} />
+                  ) : (
+                    <div className="py-16 text-center text-ui text-ink-faint">
+                      {currentWorkflow.name} ({currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal})
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
