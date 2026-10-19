@@ -93,7 +93,6 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const view = useChatStore((s) => s.webViews[sessionId]);
   const anns = useChatStore((s) => s.webAnnotations[sessionId]) ?? [];
   const webShortcut = useChatStore((s) => s.webShortcut);
-  const webOpenInPanel = useChatStore((s) => s.webOpenInPanel);
   const removeWebAnnotation = useChatStore((s) => s.removeWebAnnotation);
   const updateWebAnnotation = useChatStore((s) => s.updateWebAnnotation);
   const sendWebAnnotations = useChatStore((s) => s.sendWebAnnotations);
@@ -383,9 +382,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     if (!url) return;
     setAddrFocused(false);
     addrRef.current?.blur();
-    if (hasView) void window.cyberslots.webNavigate(sessionId, url).catch(() => undefined);
-    else void webOpenInPanel(sessionId, url).catch(() => undefined);
-  }, [hasView, sessionId, webOpenInPanel]);
+    // 地址栏是唯一的「手动输入」通道：webNavigate 允许裸本地路径，并在组不存在时就地建组
+    // （不再分流到程序化 webOpen —— 那条通道保持严格 URL 归一化）。
+    void window.cyberslots.webNavigate(sessionId, url).catch(() => undefined);
+  }, [sessionId]);
 
   const loadPool = useCallback((): void => {
     if (!meta.cwd) return;

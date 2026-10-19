@@ -38,7 +38,7 @@ import { handleIpc as handle } from '../util/ipcHandle';
 import { L } from '../i18n';
 import { saveTempAttachment } from '../fs/fsService';
 import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesNativeWindowControls } from '../windowTheme';
-import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
+import { classifyWebUrl, normalizeAddressBarInput, normalizeNavUrl } from './urlClassify';
 import {
   FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
 } from './fileNavGuard';
@@ -615,7 +615,7 @@ export class WebBrowserService {
 
   // ---------- group / tab 生命周期 ----------
 
-  private createGroup(sessionId: string, url: string, root: string): WebGroup {
+  private createGroup(sessionId: string, url: string, root: string, manualInput = false): WebGroup {
     const partition = this.partitionFor(sessionId, root);
     const g: WebGroup = {
       sessionId, root, partition,
@@ -627,7 +627,7 @@ export class WebBrowserService {
       permDecisions: new Map(),
     };
     this.groups.set(sessionId, g);
-    this.newTab(g, url);
+    this.newTab(g, url, manualInput);
     log.info('web.view', 'group created', { sessionId, partition, url: redactUrlForTool(url) });
     return g;
   }
@@ -765,8 +765,9 @@ export class WebBrowserService {
   }
 
   /** 指定 tab 加载 URL（面板导航 / 新 tab 首载 / 冻结重建 / window.open 回退共用）。 */
-  private loadTabUrl(g: WebGroup, tab: WebTab, rawUrl: string): void {
-    const target = normalizeNavUrl(rawUrl);
+  private loadTabUrl(g: WebGroup, tab: WebTab, rawUrl: string, manualInput = false): void {
+    // manualInput 只由地址栏导航传入：允许裸本地路径；其余入口保持严格协议判定。
+    const target = manualInput ? normalizeAddressBarInput(rawUrl) : normalizeNavUrl(rawUrl);
     if (!target || !tab.view || tab.dead) return;
     // 地址栏主动输入 / tab 首载 / 冻结重建同一条闸门：不可渲染的本地文件不导航。
     if (this.blockFileNavigation(g, target, tab)) return;
@@ -808,7 +809,7 @@ export class WebBrowserService {
   }
 
   /** 新建 tab 并激活（「+」/ window.open 同源 / 建组首个 tab）。超限（tabLimit）返回 null。 */
-  private newTab(g: WebGroup, url: string): WebTab | null {
+  private newTab(g: WebGroup, url: string, manualInput = false): WebTab | null {
     if (g.tabs.length >= this.tabLimit()) {
       log.warn('web.tab', 'tab limit reached', { sessionId: g.sessionId, limit: this.cfg().tabLimit });
       return null;
@@ -834,7 +835,7 @@ export class WebBrowserService {
     tab.view = this.buildView(g, tab, !!url);
     log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url: redactUrlForTool(url) });
     this.activateTab(g.sessionId, tab.id); // 内含挂载 / enforceTabLru / pushState
-    if (url) this.loadTabUrl(g, tab, url);
+    if (url) this.loadTabUrl(g, tab, url, manualInput);
     return tab;
   }
 
@@ -1457,7 +1458,8 @@ export class WebBrowserService {
   async open(sessionId: string, url: string, root: string): Promise<void> {
     const existing = this.groups.get(sessionId);
     if (existing) {
-      if (url) this.navigate(sessionId, url);
+      // 程序化打开（聊天链接 / 终端 URL / 通知）：严格归一化，不享受地址栏的裸路径放宽。
+      if (url) this.navigateExisting(existing, url);
       this.pushState(existing);
       return;
     }
@@ -1465,10 +1467,26 @@ export class WebBrowserService {
     this.evictLru(sessionId);
   }
 
-  /** 地址栏导航 = 活动 tab 导航。 */
-  navigate(sessionId: string, url: string): void {
+  /**
+   * 地址栏导航（手动输入）= 活动 tab 导航；组尚未建立时按地址栏语义就地建组。
+   * **唯一**允许裸本地路径（`/…`、`C:\…`、`\\host\share\…`）的入口，见
+   * `normalizeAddressBarInput`。程序化打开走 `navigateExisting` / `loadTabUrl` 默认严格档。
+   */
+  navigate(sessionId: string, url: string, root = ''): void {
     const g = this.groups.get(sessionId);
-    if (!g) return;
+    if (!g) {
+      if (!url.trim()) return;
+      this.createGroup(sessionId, url, root, true);
+      this.evictLru(sessionId);
+      return;
+    }
+    const tab = this.activeTab(g);
+    if (tab.dead || tab.frozen) return;
+    this.loadTabUrl(g, tab, url, true);
+  }
+
+  /** 程序化 URL 导航（非地址栏）：严格只认显式协议。 */
+  private navigateExisting(g: WebGroup, url: string): void {
     const tab = this.activeTab(g);
     if (tab.dead || tab.frozen) return;
     this.loadTabUrl(g, tab, url);
@@ -4342,7 +4360,9 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   handle(IPC.webOpen, (_e, a: { sessionId: string; url?: string }) =>
     service.open(a.sessionId, a.url ?? '', cwdOf(a.sessionId) ?? ''));
   handle(IPC.webClose, (_e, a: { sessionId: string }) => service.close(a.sessionId));
-  handle(IPC.webNavigate, (_e, a: { sessionId: string; url: string }) => service.navigate(a.sessionId, a.url));
+  // 地址栏手动输入：组尚未建立时需要 root（工作区归属/分区），与 webOpen 同源。
+  handle(IPC.webNavigate, (_e, a: { sessionId: string; url: string }) =>
+    service.navigate(a.sessionId, a.url, cwdOf(a.sessionId) ?? ''));
   handle(IPC.webTabNew, (_e, a: { sessionId: string; url?: string }) => service.tabNew(a.sessionId, a.url));
   handle(IPC.webTabClose, (_e, a: { sessionId: string; tabId: string }) => service.tabClose(a.sessionId, a.tabId));
   handle(IPC.webTabActivate, (_e, a: { sessionId: string; tabId: string }) => service.activateTab(a.sessionId, a.tabId));

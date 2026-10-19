@@ -4,6 +4,7 @@
  * agent 永远只改本会话工作区的代码，URL 只是"问题发生的位置"。
  */
 
+import { fileUrlFromPath } from '@shared/localLinks';
 import type { WebOwnershipRule, WebUrlOwnership } from '@shared/webBrowser';
 
 /** 常见隧道服务后缀（指向本地代码 → 工程本地）。 */
@@ -91,4 +92,66 @@ export function normalizeNavUrl(input: string): string | null {
   if (/^(localhost|127\.|0\.0\.0\.0|\[::1\]|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(raw)) return `http://${raw}`;
   if (/^[\w-]+(\.[\w-]+)+(:\d+)?([/?#]|$)/.test(raw)) return `https://${raw}`;
   return null;
+}
+
+/**
+ * 地址栏「手动输入」归一化：在标准 URL 归一化前，额外接受三类裸本地绝对路径
+ * （POSIX 根 / Windows 盘符 / UNC），转成 file:// 后交给同一道类型闸门。
+ *
+ * 边界（刻意收窄，仅地址栏手动输入可用）：
+ * - 唯一调用方是地址栏导航（`WebBrowserService.navigate`）。页面导航 / window.open /
+ *   程序化打开仍走严格的 `normalizeNavUrl`，不会因此获得裸路径解析能力。
+ * - 不做相对路径（`./x.html` / `x.html`）解析：没有工作区基准，猜错比不动更糟。
+ * - 不展开 `~`：本模块是纯函数，拿不到用户主目录。
+ * - 以 `//` 开头的串不按 UNC 处理（协议相对写法保持原有归一化结果）。
+ * - `#` / `?` 按 URL 后缀处理（与聊天本地链接一致）；文件名里的字面 `#`/`?`
+ *   需写成 `%23` / `%3F`。
+ */
+export function normalizeAddressBarInput(input: string): string | null {
+  const raw = input.trim();
+  if (!raw) return null;
+  // Windows 扩展长度路径前缀（`\\?\C:\…` / `\\?\UNC\server\share\…`）里的 `?` 不是
+  // query 分隔符：先剥前缀，否则整条路径会被切成一截垃圾后缀。
+  const pathInput = stripWindowsExtendedPrefix(raw);
+  if (isBareLocalPath(pathInput)) {
+    const cut = pathInput.search(/[?#]/);
+    const pathPart = cut >= 0 ? pathInput.slice(0, cut) : pathInput;
+    const suffix = cut >= 0 ? pathInput.slice(cut) : undefined;
+    // 地址栏粘贴常带 URL 编码（%20 等）：先解码，避免 fileUrlFromPath 里的
+    // encodeURI 把 `%` 二次转义成 `%25`。
+    const decoded = safeDecodePath(pathPart);
+    // 编码分隔符（%2F / %5C）解码后若把首段变成 `//` / `\\`，POSIX 本地路径会升级成
+    // UNC host（`/%2Fevil/share` → `file://evil/share`）。这种结构变化一律不采用解码
+    // 结果，按字面编码路径打开；路径中段的 %2F 仍按 Chromium 语义解成目录分隔符。
+    const decodeUncEscalation = !startsWithUnc(pathPart) && startsWithUnc(decoded);
+    return fileUrlFromPath(decodeUncEscalation ? pathPart : decoded, suffix);
+  }
+  return normalizeNavUrl(raw);
+}
+
+/** 是否以 UNC 形态开头（`//host` 或 `\\host`）。 */
+function startsWithUnc(path: string): boolean {
+  return path.startsWith('//') || path.startsWith('\\\\');
+}
+
+/** 剥掉 Windows 扩展长度路径前缀；非该形态原样返回。 */
+function stripWindowsExtendedPrefix(raw: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(raw)) return `\\\\${raw.slice(8)}`;
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(raw)) return raw.slice(4);
+  return raw;
+}
+
+/** 裸本地绝对路径：POSIX 根（单斜杠）/ Windows 盘符 / Windows UNC（反斜杠）。 */
+function isBareLocalPath(raw: string): boolean {
+  if (/^[A-Za-z]:[\\/]/.test(raw)) return true;
+  if (raw.startsWith('\\\\')) return true;
+  return raw.startsWith('/') && !raw.startsWith('//');
+}
+
+function safeDecodePath(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
