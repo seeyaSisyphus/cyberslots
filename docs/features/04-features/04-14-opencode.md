@@ -77,7 +77,7 @@
   4. **回合钉住** —— 新增 `childCardTurn`（callId → 开卡 turnId），迟到 meta 帧沿用卡自己的回合号，避免用户取消后新回合的 `turnId` 污染 `outputDuration` / 远端分隔的 t/s 边界。
   5. **评审收口** —— 4 路子代理对抗评审后，删除子会话 `session.model.selected` 的补发点：引擎只在 `switchModel` 发 `ModelSelected`，续跑子会话时它发生在 `context.progress` 之前，适配器尚未订阅（主路径收不到），属边角而非本 bug 的修复证据。
 - **测试**（`src/main/engine/opencode/OpencodeAdapter.test.ts`）：新增 5 例——运行中即有 model（success 前快照，断言 `in_progress` + model + agentType、无 stats）、progress→created 顺序兜底、后台回执卡运行中带 model 且回执标不被顶掉、无卡不发孤儿卡、迟到帧沿用开卡回合。
-- **验证**：`npx vitest run src/main/engine/opencode/OpencodeAdapter.test.ts test/conformance/capability.subagentCard.test.ts` **185 例全绿**（119 + 66）；变异自检：禁用 `emitChildMeta` 后主路径/后台回执 2 例精准转红，恢复复绿；`npm run typecheck`（node / web / mobile + 全部门禁）通过；`npm run scope:check` 通过（仅 2 文件在允许面）。未跑全量（契约 417）。
+- **验证**：`npx vitest run src/main/engine/opencode/OpencodeAdapter.test.ts test/conformance/capability.subagentCard.test.ts` **183 例全绿**（117 + 66）；变异自检：禁用 `emitChildMeta` 后主路径/后台回执 2 例精准转红，恢复复绿；`npm run typecheck`（node / web / mobile + 全部门禁）通过；`npm run scope:check` 通过（仅 2 文件在允许面）。未跑全量（契约 417）。
 - **已知缺口（未扩面）**：① 续跑子会话（`input.sessionID`）仍无运行中 model——引擎在 progress 前发 `model.selected`，需 called 时提前订阅（带已知 child 守卫）或 HTTP 补拉；② 并行后台的 `bgTaskCards` / `childIdFor` 绑定启发式仍是存量缺陷（本次已避免从该启发式发模型帧，转录串卡未修）；③ SSE 重连同时丢 `created` + `progress` 时仍无运行中 model；④ 桌面模型 chip 仍 `shrink-0` 无截断（既有终态口径）。
 
 **待用户实测**：本项目无法在此环境真机验收。最小复现：opencode 会话派多路子代理（如「派多路子代理对抗审核」）→ 运行中每张子代理卡应在 `general` 旁出现模型 chip，不再等结束；结束后 chip 保持、展开 stats 正常；手机端第二行元数据不空行/不跳行。
