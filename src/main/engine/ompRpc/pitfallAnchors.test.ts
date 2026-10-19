@@ -483,6 +483,84 @@ describe('锚点 · omp-rpc 元坑 9（引擎把致命失败当正常正文吐�
   });
 });
 
+describe('锚点 · omp-rpc 元坑 9 补（伪工具转录当正常正文吐回）', () => {
+  /** 2026-10-18 实测事故节选：```cmd + 工具语法 + 伪输出围栏（两块）。 */
+  const TRANSCRIPT = [
+    '```cmd',
+    'glob path="docs/features/04-features/*.md"',
+    '```',
+    '```',
+    'docs/features/04-features/04-45-background-tasks.md',
+    '```',
+    '```cmd',
+    'grep path="docs/features/04-features/*.md" pattern="WorkflowCard"',
+    '```',
+    '```',
+    'docs/features/04-features/04-42-subagent-execution-modal.md:37: WorkflowCard',
+    '```',
+  ].join('\n');
+
+  const sendText = (as: AdapterInternals, text: string): void => {
+    as.handleFrame({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', delta: text },
+    });
+  };
+
+  it('【元坑9补】零真实 toolCall + 伪工具转录 → provider error（语言无关 code + transient）并改判 error', async () => {
+    // 防的坑（2026-10-18 事故 `5a704743…`）：模型把工具调用写成 ```cmd 文本，
+    // 整回合 27 处伪转录 / 0 个真实 toolCall，并编造测试通过与不存在的 commit SHA；
+    // omp 按 end_turn 正常收尾，客户端此前按普通 text 落库、无任何错误态。
+    const { adapter, as, events, transport } = makeAdapter();
+    const promptId = await openPrompt(adapter, transport);
+    sendText(as, TRANSCRIPT);
+    as.handleFrame(promptResultOk(promptId));
+    const err = of(events, 'error').at(-1)!;
+    expect(err).toMatchObject({
+      source: 'provider',
+      code: 'omp-text-tool-transcript',
+      transient: true,
+      retryMaxAttempts: 1,
+    });
+    expect(err.retryText).toContain('不要输出伪工具调用转录');
+    expect(of(events, 'turn.ended').at(-1)!.stopReason).toBe('error');
+    expect(of(events, 'session.contextLost')).toHaveLength(0);
+    void adapter.dispose();
+  });
+
+  it('【元坑9补】伪转录之后有真实 toolCall → 不改判（判据只看最后一次真实调用之后）', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    const promptId = await openPrompt(adapter, transport);
+    sendText(as, TRANSCRIPT);
+    as.handleFrame({ type: 'tool_execution_start', toolCallId: 'tc-real-1', toolName: 'bash', args: { command: 'ls' } });
+    as.handleFrame(promptResultOk(promptId));
+    expect(of(events, 'error')).toHaveLength(0);
+    expect(of(events, 'turn.ended').at(-1)!.stopReason).toBe('end_turn');
+    void adapter.dispose();
+  });
+
+  it('【元坑9补】host=false 引擎自发回合不判伪转录（可能夹带子代理/注入文本）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'agent_start' }); // 无宿主 prompt = 自发回合
+    sendText(as, TRANSCRIPT);
+    as.handleFrame({ type: 'session_settled' });
+    expect(of(events, 'error')).toHaveLength(0);
+    expect(of(events, 'turn.ended').at(-1)!.stopReason).toBe('background');
+    void adapter.dispose();
+  });
+
+  it('【元坑9补】真实 toolCall 之后又成规模伪转录 → 只记账、不改判（不重做已完成工作）', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    const promptId = await openPrompt(adapter, transport);
+    as.handleFrame({ type: 'tool_execution_start', toolCallId: 'tc-real-2', toolName: 'bash', args: { command: 'ls' } });
+    sendText(as, TRANSCRIPT);
+    as.handleFrame(promptResultOk(promptId));
+    expect(of(events, 'error')).toHaveLength(0);
+    expect(of(events, 'turn.ended').at(-1)!.stopReason).toBe('end_turn');
+    void adapter.dispose();
+  });
+});
+
 // ===================================== 元坑 10 平台层 + 逐引擎家族坑 a
 
 describe('锚点 · omp-rpc 元坑 10 与家族坑 a（平台层复用 / cwd 与 --add-dir）', () => {

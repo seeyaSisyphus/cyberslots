@@ -77,6 +77,8 @@ type RetryEntry = {
   phase: 'waiting' | 'running';
   activeTurnId?: number;
   message: string;
+  retryText?: string;
+  retryDisplayText?: string;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -86,6 +88,10 @@ type TurnErrorEntry = {
   message: string;
   quotaExhausted?: boolean;
   code?: string;
+  transient?: boolean;
+  retryText?: string;
+  retryDisplayText?: string;
+  retryMaxAttempts?: number;
 };
 
 const turnErrorOf = (sm: SessionManager): Map<string, TurnErrorEntry> =>
@@ -114,6 +120,59 @@ describe('SessionManager 回合自动重试状态机', () => {
 
     const retry = retriesOf(sm).get('s1');
     expect(retry).toMatchObject({ failedTurnId: 1, attempt: 1, maxAttempts: 5, phase: 'waiting', message: '503 Service Unavailable' });
+  });
+
+  it('产出点可指定纠正提示与更小的重试上限（伪工具转录只值得再试一次）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      source: 'provider',
+      message: '模型把工具调用写成了文本',
+      code: 'omp-text-tool-transcript',
+      transient: true,
+      retryText: '请改用真实工具调用',
+      retryDisplayText: '自动重试：纠正伪工具转录',
+      retryMaxAttempts: 1,
+    });
+    endTurn(sm, 's1', 1, 'error');
+
+    const retry = retriesOf(sm).get('s1');
+    expect(retry).toMatchObject({
+      maxAttempts: 1,
+      retryText: '请改用真实工具调用',
+      retryDisplayText: '自动重试：纠正伪工具转录',
+      phase: 'waiting',
+    });
+  });
+
+  it('fireTurnRetry 把纠正提示发给引擎，用户气泡只用本地化短标签', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      source: 'provider',
+      message: '模型把工具调用写成了文本',
+      code: 'omp-text-tool-transcript',
+      transient: true,
+      retryText: '请改用真实工具调用',
+      retryDisplayText: '自动重试：纠正伪工具转录',
+      retryMaxAttempts: 1,
+    });
+    endTurn(sm, 's1', 1, 'error');
+    // 退避带 ±jitterRatio 抖动：按首次退避的上界推进，避免随机值把用例打成偶发红。
+    await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * (1 + ERROR_RETRY.jitterRatio) + 1);
+
+    expect(promptSpy).toHaveBeenCalledWith(
+      's1',
+      '请改用真实工具调用',
+      undefined,
+      undefined,
+      undefined,
+      'auto',
+      { displayText: '自动重试：纠正伪工具转录' },
+    );
   });
 
   it('waiting 期无关错误回合不推进链（attempt/文案/相位原样）', () => {

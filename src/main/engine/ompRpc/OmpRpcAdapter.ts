@@ -45,6 +45,13 @@ import type { BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskView } fro
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { endsWithToolCallEcho } from '@shared/mdFence';
+import {
+  detectOmpTextToolTranscriptStall,
+  TEXT_SINCE_TOOL_CAP,
+  TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
+  TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+  type OmpTextToolTranscriptAnomaly,
+} from '../omp/textToolTranscriptGuard';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -193,6 +200,12 @@ interface TurnFailure {
   message: string;
   code?: string;
   status?: number;
+  /** 产出点显式声明的瞬时性（自动重试分类优先信它，见 turnRetry）。 */
+  transient?: boolean;
+  /** 自动重试的纠正提示与气泡短标签（见 EngineEvent.error）。 */
+  retryText?: string;
+  retryDisplayText?: string;
+  retryMaxAttempts?: number;
 }
 
 interface ActiveTurn {
@@ -867,6 +880,12 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   private turnTextBuffer = '';
   private turnTextTail = '';
+  /** 最后一次真实 `tool_execution_start` 之后的正文（伪工具转录判据）。 */
+  private turnTextSinceTool = '';
+  /** 本回合真实工具调用 id（去重；伪转录判据的 `realToolCalls`）。 */
+  private readonly turnToolCallIds = new Set<string>();
+  /** 本回合最近一次伪工具转录判定明细（仅命中时写）。 */
+  private textToolAnomaly: OmpTextToolTranscriptAnomaly | undefined;
   private turnFailure: TurnFailure | undefined;
   private turnDurationObservedMs: number | undefined;
 
@@ -1682,6 +1701,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     // 与旧 omp 同口径；收尾时用于「致命失败当正文」的改判（红线 9）。
     if (this.turnTextBuffer.length < 8 * 1024) this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, 8 * 1024);
     this.turnTextTail = (this.turnTextTail + text).slice(-64 * 1024);
+    this.turnTextSinceTool = (this.turnTextSinceTool + text).slice(-TEXT_SINCE_TOOL_CAP);
   }
 
   private onMessageEnd(frame: OmpRpcFrame): void {
@@ -1824,9 +1844,18 @@ export class OmpRpcAdapter implements EngineAdapter {
     return title;
   }
 
+  /** 记录一次真实工具调用（任意生命周期帧都可作为首次证据）：伪转录判据只看
+   *  「最后一次真实调用之后」的正文，首次见到该 id 即清空判据缓冲。 */
+  private noteRealToolCall(toolCallId: string): void {
+    if (!toolCallId || this.turnToolCallIds.has(toolCallId)) return;
+    this.turnToolCallIds.add(toolCallId);
+    this.turnTextSinceTool = '';
+  }
+
   private onToolStart(frame: OmpRpcFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
+    this.noteRealToolCall(toolCallId);
     const turn = this.ensureTurn(false);
     this.turnWatchdog.holdTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
@@ -1844,6 +1873,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   private onToolUpdate(frame: OmpRpcFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
+    this.noteRealToolCall(toolCallId);
     const toolName = str(frame.toolName) ?? '';
     const text = resultText(frame.partialResult);
     const title = this.takeToolTitle(toolCallId, text);
@@ -1866,6 +1896,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   private onToolEnd(frame: OmpRpcFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
+    this.noteRealToolCall(toolCallId);
     // 在途工具出账必须无条件（红线 2 的让位预算泄漏防护）。
     this.turnWatchdog.releaseTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
@@ -3408,6 +3439,9 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.turnUsage.reset();
     this.turnTextBuffer = '';
     this.turnTextTail = '';
+    this.turnTextSinceTool = '';
+    this.turnToolCallIds.clear();
+    this.textToolAnomaly = undefined;
     this.turnFailure = undefined;
     this.turnDurationObservedMs = undefined;
     this.activeTurn = { id, host, startedAt: Date.now(), backgroundPending: false };
@@ -3430,6 +3464,67 @@ export class OmpRpcAdapter implements EngineAdapter {
     if (generation) {
       return { message: L('上游生成失败（模型未产出可用回复）', 'Upstream generation failed'), code: 'omp-generation-failed' };
     }
+    // 伪工具转录（2026-10-18 事故）：模型把 `glob path=…` / `read "…"` 写成
+    // ```cmd 围栏正文，整回合零真实 toolCall，却继续编造测试通过/提交 SHA。
+    // 判据本体在 `../omp/textToolTranscriptGuard`（omp ACP 共用同一份）。
+    // 只对宿主 prompt 回合判：引擎自发回合的正文可能夹带子代理输出，误伤面更大。
+    if (this.activeTurn?.host) {
+      const transcript = detectOmpTextToolTranscriptStall({
+        textSinceLastTool: this.turnTextSinceTool,
+        realToolCalls: this.turnToolCallIds.size,
+        stopReason,
+      });
+      if (transcript) {
+        this.textToolAnomaly = transcript;
+        const claimCount = transcript.claims.commit + transcript.claims.tests + transcript.claims.typecheck;
+        if (transcript.reason === 'no-real-tool-calls') {
+          log.warn('engine.omp-rpc', 'text tool transcript detected in turn text', {
+            turnId: this.activeTurn.id,
+            blocks: transcript.blocks,
+            chars: transcript.chars,
+            claims: claimCount,
+            realToolCalls: this.turnToolCallIds.size,
+          });
+          ompRpcAudit('transcript-anomaly', 'text-tool-transcript', {
+            blocks: transcript.blocks,
+            chars: transcript.chars,
+            claims: transcript.claims,
+            realToolCalls: this.turnToolCallIds.size,
+          });
+          return {
+            message: claimCount > 0
+              ? L(
+                  `模型把工具调用写成了文本，且没有真正执行（检测到 ${transcript.blocks} 处伪工具转录；其中 ${claimCount} 处声称测试/提交已完成，未证实）；将自动重试续跑一次。`,
+                  `The model wrote tool calls as text without executing them (${transcript.blocks} pseudo tool transcripts; ${claimCount} claimed test/commit completion, unverified); retrying once automatically.`,
+                )
+              : L(
+                  `模型把工具调用写成了文本，且没有真正执行（检测到 ${transcript.blocks} 处伪工具转录）；将自动重试续跑一次。`,
+                  `The model wrote tool calls as text without executing them (${transcript.blocks} pseudo tool transcripts); retrying once automatically.`,
+                ),
+            code: 'omp-text-tool-transcript',
+            transient: true,
+            retryText: TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+            retryDisplayText: L('自动重试：纠正伪工具转录', 'Auto-retry: correcting pseudo tool transcript'),
+            retryMaxAttempts: TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
+          };
+        }
+        // 本回合做过真实工具：伪转录只是中途噪声，**不能整段重试**（会重做
+        // 已完成的真实工作）；只记账，继续走后续失败判据。
+        log.warn('engine.omp-rpc', 'pseudo tool transcript after real tool calls (audit only)', {
+          turnId: this.activeTurn.id,
+          blocks: transcript.blocks,
+          chars: transcript.chars,
+          realToolCalls: this.turnToolCallIds.size,
+        });
+        ompRpcAudit('transcript-anomaly', 'text-tool-transcript-noise', {
+          blocks: transcript.blocks,
+          chars: transcript.chars,
+          claims: transcript.claims,
+          realToolCalls: this.turnToolCallIds.size,
+        });
+        this.textToolAnomaly = undefined;
+      }
+    }
     // 尾沿缓冲（非头截断缓冲）：dump 可达 3KB+ 且可跨帧投递。
     if (endsWithToolCallEcho(this.turnTextTail)) {
       return { message: L('引擎以工具调用回执收尾（疑似畸形调用被当正文）', 'Turn ended on a tool-call echo dump'), code: 'omp-tool-call-echo' };
@@ -3449,7 +3544,11 @@ export class OmpRpcAdapter implements EngineAdapter {
       const textFailure = this.detectTurnTextFailure(stopReason);
       if (textFailure) {
         this.turnFailure = textFailure;
-        this.emitError('provider', textFailure.message, textFailure.code);
+        this.emitError('provider', textFailure.message, textFailure.code, textFailure.status, textFailure.transient, {
+          text: textFailure.retryText,
+          displayText: textFailure.retryDisplayText,
+          maxAttempts: textFailure.retryMaxAttempts,
+        });
         finalStop = 'error';
       }
     }
@@ -3773,6 +3872,10 @@ export class OmpRpcAdapter implements EngineAdapter {
       message,
       ...(code ? { code } : {}),
       ...(status !== undefined ? { status } : {}),
+      ...(transient === true ? { transient: true } : {}),
+      ...(retry?.text ? { retryText: retry.text } : {}),
+      ...(retry?.displayText ? { retryDisplayText: retry.displayText } : {}),
+      ...(retry?.maxAttempts !== undefined ? { retryMaxAttempts: retry.maxAttempts } : {}),
     });
   }
 

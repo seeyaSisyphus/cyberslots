@@ -4518,6 +4518,7 @@ const AUDIT_KIND_KEYS: Record<CompatAuditKind, MsgKey> = {
   'deprecated-event': 'auditDeprecatedEvent',
   'usage-dropped': 'auditUsageDropped',
   'steer-unconfirmed': 'auditSteerUnconfirmed',
+  'transcript-anomaly': 'auditTranscriptAnomaly',
 };
 
 /** 引擎兼容性诊断 — 各 adapter 降级点的审计计数（未知事件/被拒方法/

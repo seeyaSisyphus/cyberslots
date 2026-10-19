@@ -2371,7 +2371,17 @@ export type EngineEvent =
       /** 坐实耗尽的账号邮箱与最长重置秒数（probe 坐实耗尽时随事件下发）——
        *  渲染层无需再为拿 resetTime/邮箱补一次真实 Google 查询。仅
        *  quotaExhausted=true 时可能出现；缺省即退回现状（无字段不解读）。 */
-      quotaEmail?: string; quotaResetsInSeconds?: number }
+      quotaEmail?: string; quotaResetsInSeconds?: number;
+      /** 自动重试时发给引擎的**纠正提示**（缺省 = 固定「继续」）。仅 `transient` 可重试
+       *  错误消费：某些形态（如 omp 把工具调用写成文本）重发一句「继续」只会重复犯错，
+       *  需要点名「不要输出伪转录、改用真实工具」。 */
+      retryText?: string;
+      /** 纠正重试在用户气泡中的短标签（缺省 = `retryText` 原文）——长指令不应污染
+       *  用户可见气泡；引擎收到的仍是 `retryText`。 */
+      retryDisplayText?: string;
+      /** 本错误自动重试的次数上限（与全局 `errorRetry.maxAttempts` 取较小者）。
+       *  缺省 = 沿用全局；用于「已污染上下文、只值得再试一次」的形态。 */
+      retryMaxAttempts?: number }
   /** 引擎侧对话上下文已不可信（典型信号：上游把「会话已在用」冲突以正常文本
    *  流回、或 adapter 静默降级新建了引擎会话）——主进程据此把当前消息历史
    *  序列化进 contextSeed，下一条 prompt 自动附带历史重播种子。仅主进程消费，
@@ -2430,7 +2440,10 @@ export type CompatAuditKind =
   /** **引导（steer）未被引擎确认**：引擎接受了注入，但确认超时窗口内没有回执，
    *  本应用按「已送达」回显（否则队列项会永久卡在「引导中」）—— 模型可能并未看到
    *  这条输入。只记在兼容性诊断里，用户侧观感不变；用它区分「真确认」与「超时兜底」。 */
-  | 'steer-unconfirmed';
+  | 'steer-unconfirmed'
+  /** **模型把工具调用写成了文本**（omp ` ```cmd ` 伪转录）：不是协议解析失败，
+   *  而是模型行为异常 / 未真实执行。独立成类，避免诊断面板把它误读成 parse-error。 */
+  | 'transcript-anomaly';
 
 /** 同一指纹（kind + detail）的聚合条目 — 原始报文样本落磘 JSONL，
  *  内存只留计数，防高频未知事件刷爆。 */

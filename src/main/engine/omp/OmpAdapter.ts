@@ -91,6 +91,13 @@ import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 import { ompSessionFileFor, readResumeUsageSeed } from './resumeUsage';
 import { SubagentUsageTracker, ompSubagentRoot } from './subagentUsage';
 import { OmpSubagentTail, type SubagentTailFrame } from './subagentTail';
+import {
+  detectOmpTextToolTranscriptStall,
+  TEXT_SINCE_TOOL_CAP,
+  TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
+  TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+  type OmpTextToolTranscriptAnomaly,
+} from './textToolTranscriptGuard';
 
 const INIT_TIMEOUT_MS = 30_000;
 /** resume/load 的**独立**超时（2026-09-26）：实测成功 resume 的 p99=59.3s、max=78.7s
@@ -399,6 +406,12 @@ export class OmpAdapter implements EngineAdapter {
   /** 回合文本尾沿缓冲（保留尾部 TURN_TEXT_TAIL_CAP 字符）——`endsWithToolCallEcho`
    *  的判尾数据源；dump 可达 3KB+ 且可跨帧投递，头截断缓冲接不住（见该常量注释）。 */
   private turnTextTail = '';
+  /** **最后一次真实 toolCall 之后**的正文（伪工具转录判据，见 `./textToolTranscriptGuard`）。
+   *  与头/尾错误缓冲分离：判据只关心「模型在最后一次真调用之后还说了什么」，真实
+   *  toolCall 一到就清空；无真实调用时即整回合正文。 */
+  private turnTextSinceTool = '';
+  /** 本回合最近一次伪工具转录判定的明细（仅命中时写；供错误文案/日志取块数）。 */
+  private textToolAnomaly: OmpTextToolTranscriptAnomaly | undefined;
   /** 本回合去重工具调用 id 集：omp ACP 面无逐 API 调用信号，请求次数按
    *  1 + 去重工具调用数估算（子代理内部循环漏计与同响应多工具调用超计
    *  大体抵消，幅度级准确）；仅 prompt 主回合收账（background/error 回合
@@ -903,6 +916,8 @@ export class OmpAdapter implements EngineAdapter {
     this.turnOutputChars = 0;
     this.turnTextBuffer = '';
     this.turnTextTail = '';
+    this.turnTextSinceTool = '';
+    this.textToolAnomaly = undefined;
     this.emit({ type: 'turn.started', turnId });
     if (compactTurn) {
       // 闭锁台账复位：本回合的卡尚未被任何真实结果收尾。
@@ -1130,6 +1145,31 @@ export class OmpAdapter implements EngineAdapter {
           elapsedMs: Date.now() - started,
         });
         const echoShape = failedReason === 'TOOL_CALL_ECHO';
+        const transcriptShape = failedReason === 'TEXT_TOOL_TRANSCRIPT';
+        // 显式放宽：回合起点把字段复位成 undefined 后，TS 会把本函数内的属性
+        // 流分析窄到 undefined（看不到私有方法里的赋值）—— 不改变运行时语义。
+        const anomaly = this.textToolAnomaly as OmpTextToolTranscriptAnomaly | undefined;
+        const claimCount = anomaly
+          ? anomaly.claims.commit + anomaly.claims.tests + anomaly.claims.typecheck
+          : 0;
+        if (transcriptShape) {
+          // 伪工具转录：模型只写了 ```cmd 文本、没真正调用工具（实测整回合零
+          // toolCall 并编造完成结论）。留痕块数/字符/声明计数，不落正文。
+          log.warn('engine.omp', 'text tool transcript detected in turn text', {
+            turnId,
+            elapsedMs: Date.now() - started,
+            blocks: anomaly?.blocks ?? 0,
+            chars: anomaly?.chars ?? 0,
+            claims: claimCount,
+            realToolCalls: this.turnToolCallIds.size,
+          });
+          compatAudit.record('omp', 'transcript-anomaly', 'text-tool-transcript', {
+            blocks: anomaly?.blocks ?? 0,
+            chars: anomaly?.chars ?? 0,
+            claims: anomaly?.claims,
+            realToolCalls: this.turnToolCallIds.size,
+          });
+        }
         this.emit({
           type: 'error',
           turnId,
@@ -1139,16 +1179,36 @@ export class OmpAdapter implements EngineAdapter {
           // 兜底分类会随文案/正则漂移 —— 按看门狗同款手法显式声明瞬时，保证
           // 自动继续重试链判定与文案解耦（turnRetry 分类器优先信 transient，
           // 见该模块「显式声明必须压过文本表」）。
-          ...(echoShape ? { code: 'tool-call-echo-stall', transient: true } : {}),
-          message: echoShape
-            ? L(
-                '模型把想发起的工具调用序列化成了文本（回合未完成）；将自动重试续跑。',
-                'The model emitted a tool-call echo as plain text (turn did not complete); it will be retried automatically.',
-              )
-            : L(
-                `模型生成了畸形的工具调用（${failedReason}），本回合未完成；将自动重试续跑。`,
-                `The model produced a malformed tool call (${failedReason}); the turn did not complete and will be retried automatically.`,
-              ),
+          ...(transcriptShape
+            ? {
+                code: 'omp-text-tool-transcript',
+                transient: true,
+                retryText: TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+                retryDisplayText: L('自动重试：纠正伪工具转录', 'Auto-retry: correcting pseudo tool transcript'),
+                retryMaxAttempts: TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
+              }
+            : echoShape
+              ? { code: 'tool-call-echo-stall', transient: true }
+              : {}),
+          message: transcriptShape
+            ? claimCount > 0
+              ? L(
+                  `模型把工具调用写成了文本，且没有真正执行（检测到 ${anomaly?.blocks ?? 0} 处伪工具转录；其中 ${claimCount} 处声称测试/提交已完成，未证实）；将自动重试续跑一次。`,
+                  `The model wrote tool calls as text without executing them (${anomaly?.blocks ?? 0} pseudo tool transcripts; ${claimCount} claimed test/commit completion, unverified); retrying once automatically.`,
+                )
+              : L(
+                  `模型把工具调用写成了文本，且没有真正执行（检测到 ${anomaly?.blocks ?? 0} 处伪工具转录）；将自动重试续跑一次。`,
+                  `The model wrote tool calls as text without executing them (${anomaly?.blocks ?? 0} pseudo tool transcripts); retrying once automatically.`,
+                )
+            : echoShape
+              ? L(
+                  '模型把想发起的工具调用序列化成了文本（回合未完成）；将自动重试续跑。',
+                  'The model emitted a tool-call echo as plain text (turn did not complete); it will be retried automatically.',
+                )
+              : L(
+                  `模型生成了畸形的工具调用（${failedReason}），本回合未完成；将自动重试续跑。`,
+                  `The model produced a malformed tool call (${failedReason}); the turn did not complete and will be retried automatically.`,
+                ),
         });
         this.emit({
           type: 'turn.ended',
@@ -1320,6 +1380,39 @@ export class OmpAdapter implements EngineAdapter {
   private detectGenerationFailure(stopReason: string): string | undefined {
     const m = GENERATION_FAILED_RE.exec(this.turnTextBuffer.trim());
     if (m) return m[1];
+    // 伪工具转录（2026-10-18 事故）：模型把 `glob path=…` / `read "…"` 写成
+    // ```cmd 围栏正文，整回合零真实 toolCall，却继续编造测试通过/提交 SHA。
+    // 判据本体在 `./textToolTranscriptGuard`（omp-rpc 共用同一份）；这里只负责
+    // 在正常收尾时把「最后一次真实调用之后的正文」喂进去。
+    // /compact 回合不参与伪转录判据：压缩结果本身可能复述工具调用文本，且它最终
+    // 会以 background 收尾（`:1216` 的映射晚于本判据）；误改判会打断压缩卡。
+    const transcript = this.compactPromptActive
+      ? undefined
+      : detectOmpTextToolTranscriptStall({
+          textSinceLastTool: this.turnTextSinceTool,
+          realToolCalls: this.turnToolCallIds.size,
+          stopReason,
+        });
+    if (transcript) {
+      this.textToolAnomaly = transcript;
+      if (transcript.reason === 'no-real-tool-calls') return 'TEXT_TOOL_TRANSCRIPT';
+      // 本回合做过真实工具：伪转录只是中途噪声。**绝不能整段改判重试** ——
+      // 那会把已完成的真实编辑/命令全部重做（与 endsWithToolCallEcho 的
+      // 「中途 dump 后继续产出不改判」方向性一致）。只记账，继续走后续判据。
+      log.warn('engine.omp', 'pseudo tool transcript after real tool calls (audit only)', {
+        turnId: this.turnId,
+        blocks: transcript.blocks,
+        chars: transcript.chars,
+        realToolCalls: this.turnToolCallIds.size,
+      });
+      compatAudit.record('omp', 'transcript-anomaly', 'text-tool-transcript-noise', {
+        blocks: transcript.blocks,
+        chars: transcript.chars,
+        claims: transcript.claims,
+        realToolCalls: this.turnToolCallIds.size,
+      });
+      this.textToolAnomaly = undefined;
+    }
     // 尾沿缓冲（非头截断缓冲）：dump 可达 3KB+ 且可跨帧投递，见 TURN_TEXT_TAIL_CAP。
     // 只认引擎自称正常收尾（end_turn）：用户中止（cancelled）等已是非正常信号，
     // 在取消路径重复改判会在用户主动停止时误报错误卡（假阳性）。
@@ -1635,6 +1728,7 @@ export class OmpAdapter implements EngineAdapter {
           this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, TURN_TEXT_BUFFER_CAP);
         }
         this.turnTextTail = (this.turnTextTail + text).slice(-TURN_TEXT_TAIL_CAP);
+        this.turnTextSinceTool = (this.turnTextSinceTool + text).slice(-TEXT_SINCE_TOOL_CAP);
         if (this.compactPromptActive) {
           // /compact 回合延迟到收尾统一格式化发射，防生硬原文流出
           return;
@@ -1671,7 +1765,13 @@ export class OmpAdapter implements EngineAdapter {
         this.observeSubagentUsageFrame(u);
         // 回合内收账嗅探（同回合 hub 轮询消费结果后 omp 抑制注入，接续回合不来）。
         this.sniffBackgroundSettle(u);
-        if (toolCallId) this.turnToolCallIds.add(toolCallId);
+        // 伪工具转录判据只看「最后一次真实 toolCall 之后」的正文：新调用一到即清空。
+        // 必须按 id 判新（tool_call_update 同 id 也会走这里，清空会把真实调用之后的
+        // 文本误当成「调用之前」而漏判）。
+        if (toolCallId && !this.turnToolCallIds.has(toolCallId)) {
+          this.turnTextSinceTool = '';
+          this.turnToolCallIds.add(toolCallId);
+        }
         let toolName = extractToolName(u);
         const content = mapToolContent(u, toolCallId ? this.echoCommands.get(toolCallId) : undefined);
         // task 子代理在 omp 下强制 yolo（headless 不受主会话审批约束）——

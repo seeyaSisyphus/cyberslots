@@ -347,7 +347,25 @@ interface PendingTurnRetry {
   /** 重试 prompt 已派发后，实际新回合的会话全局号。 */
   activeTurnId?: number;
   message: string;
+  /** 产出点指定的纠正提示（缺省 = 固定「继续」；见 EngineEvent.error.retryText）。 */
+  retryText?: string;
+  /** 纠正提示在用户气泡中的短标签。 */
+  retryDisplayText?: string;
   timer?: ReturnType<typeof setTimeout>;
+}
+
+/** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
+interface TurnErrorEntry {
+  turnId: number;
+  source: 'client' | 'engine' | 'provider';
+  message: string;
+  quotaExhausted?: boolean;
+  code?: string;
+  transient?: boolean;
+  /** 自动重试的纠正提示与气泡短标签（见 EngineEvent.error）。 */
+  retryText?: string;
+  retryDisplayText?: string;
+  retryMaxAttempts?: number;
 }
 
 /** 挂起 → 立刻重 spawn 的串行等待上限：超时兜底放行，绝不把发送悬挂住。 */
@@ -756,7 +774,7 @@ export class SessionManager {
     { turnId: number; engine: EngineId; model: string; lastWritten?: { calls: number; input: number; output: number; cached: number } }
   >();
   /** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
-  private readonly turnError = new Map<string, { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean; code?: string; transient?: boolean }>();
+  private readonly turnError = new Map<string, TurnErrorEntry>();
   /** 每会话进行中的回合级自动重试。 */
   private readonly turnRetries = new Map<string, PendingTurnRetry>();
   /** 重试协调器自己发出的 prompt 标记（避免 prompt() 入口把重试当成新消息取消）。 */
@@ -1725,26 +1743,25 @@ export class SessionManager {
     return this.settings.get().errorRetry;
   }
 
-  private takeTurnError(sessionId: string): { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean; code?: string; transient?: boolean } | undefined {
+  private takeTurnError(sessionId: string): TurnErrorEntry | undefined {
     const err = this.turnError.get(sessionId);
     if (err) this.turnError.delete(sessionId);
     return err;
   }
 
-  private startTurnRetry(
-    sessionId: string,
-    failedTurnId: number,
-    error: { source: 'client' | 'engine' | 'provider'; message: string },
-  ): void {
+  private startTurnRetry(sessionId: string, failedTurnId: number, error: TurnErrorEntry): void {
     const cfg = this.retrySettings();
     const retryId = randomUUID();
     const retry: PendingTurnRetry = {
       retryId,
       failedTurnId,
       attempt: 1,
-      maxAttempts: cfg.maxAttempts,
+      // 产出点可收紧上限（如伪工具转录已污染上下文，只值得再试一次）；全局仍是天花板。
+      maxAttempts: Math.max(1, Math.min(cfg.maxAttempts, error.retryMaxAttempts ?? cfg.maxAttempts)),
       phase: 'waiting',
       message: error.message,
+      ...(error.retryText ? { retryText: error.retryText } : {}),
+      ...(error.retryDisplayText ? { retryDisplayText: error.retryDisplayText } : {}),
     };
     this.turnRetries.set(sessionId, retry);
     const delayMs = retryDelayMs(retry.attempt, cfg.initialDelayMs, cfg.maxDelayMs, cfg.jitterRatio);
@@ -1776,7 +1793,14 @@ export class SessionManager {
   /** 重试回合再次失败：耗尽则收尾，否则递增退避后调度下一次。 */
   private retryAttemptFailed(
     sessionId: string,
-    error: { source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean },
+    error: {
+      source: 'client' | 'engine' | 'provider';
+      message: string;
+      quotaExhausted?: boolean;
+      retryText?: string;
+      retryDisplayText?: string;
+      retryMaxAttempts?: number;
+    },
     retryable: boolean,
   ): void {
     const retry = this.turnRetries.get(sessionId);
@@ -1803,6 +1827,12 @@ export class SessionManager {
     retry.phase = 'waiting';
     retry.activeTurnId = undefined;
     retry.message = error.message;
+    // 后续失败若没带纠正提示，保留触发本链时的提示（不会把纠正文案洗成空）。
+    if (error.retryText !== undefined) retry.retryText = error.retryText;
+    if (error.retryDisplayText !== undefined) retry.retryDisplayText = error.retryDisplayText;
+    if (error.retryMaxAttempts !== undefined) {
+      retry.maxAttempts = Math.max(1, Math.min(retry.maxAttempts, error.retryMaxAttempts));
+    }
     const delayMs = retryDelayMs(retry.attempt, cfg.initialDelayMs, cfg.maxDelayMs, cfg.jitterRatio);
     const nextAt = Date.now() + delayMs;
     if (retry.timer) clearTimeout(retry.timer);
@@ -1857,7 +1887,18 @@ export class SessionManager {
     const marker = retry.retryId;
     this.retryPromptMarkers.set(sessionId, marker);
     try {
-      await this.prompt(sessionId, TURN_RETRY_TEXT, undefined, undefined, undefined, 'auto');
+      // 产出点可带纠正提示（如伪工具转录：重发「继续」只会重复犯错）。引擎收到的是
+      // 完整指令；用户气泡用短标签，避免长指令污染可见消息（契约 297 的显示/投递分离）。
+      const retryText = retry.retryText?.trim() || TURN_RETRY_TEXT;
+      await this.prompt(
+        sessionId,
+        retryText,
+        undefined,
+        undefined,
+        undefined,
+        'auto',
+        retry.retryDisplayText ? { displayText: retry.retryDisplayText } : undefined,
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // 回合事件路径（turn.ended）已把重试链推进到下一步/耗尽/恢复，这里只是补漏。
@@ -10191,6 +10232,10 @@ export class SessionManager {
           // （重试等于把同一份超大请求原样再发一遍，白烧一份上行）。
           code: overflow ? CONTEXT_OVERFLOW_CODE : event.code,
           transient: event.transient,
+          // 纠正重试字段原样带下去（超窗时无意义，但保留产出点声明不影响分类）。
+          retryText: event.retryText,
+          retryDisplayText: event.retryDisplayText,
+          retryMaxAttempts: event.retryMaxAttempts,
         });
         // 引擎/供应商侧错误全量留痕（UI 通知可能关闭或被错过）。
         log.warn('session', 'engine error event', {

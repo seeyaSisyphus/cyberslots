@@ -171,3 +171,5 @@
 425. **引擎内部自动重试必须有用户可见信号契约（强制）**：凡适配器把引擎的自动重试事件归为静默（如 dsh `llm/retry`），重试等待期就没有任何 surface 帧，界面与真卡死同形（2026-10-18 真机事故：300s idle timeout 后进入 5 次重试链，20 分钟无提示）。必须以会话内公告（`system.notice`）投影失败原因与「第 n/m 次」，按重试链 id 去重；回合归属一律用**引擎轮次号**（`turn/start.turn`）而非适配器本地自增计数（resume 后两者不同步），回合外/重放迟到帧不得公告。
 
 426. **用量账真值口径契约（强制）**：引擎用量必须以原生**逐回合 / 逐调用增量**入账，会话累计快照（如 Claude `result.modelUsage`）只能作为差分基线，严禁把 resume / 重连首帧的历史累计当成本回合；独立子会话（DSH / OpenCode / OMP 子代理）的用量必须从 `session/projections(childId).tokenUsage` 等原生累计投影按 childId 差分补入，重复结算只补增量，workflow 成员不得再走普通子代理通道。历史账修复必须按 transcript 逐调用 / 逐回合 / 逐模型重算并打 `usageRepaired`，严禁用日级比例缩放只保总量。
+
+436. **引擎文本工具转录（伪工具调用）兜底契约（强制）**：引擎把工具调用写成正文（如 omp 的 ```cmd `glob path=…` / `read "…"` 围栏）而非结构化 toolCall 时，必须由专用纯函数判据识别（`src/main/engine/omp/textToolTranscriptGuard.ts`，omp 与 omp-rpc 共用），**严禁**把文本解析成真实调用执行、也严禁静默丢弃正文；仅「正常收尾 + 本回合零真实 toolCall + 伪转录成规模」才改判 `provider` error 并允许**一次**纠正重试（`retryText` 点名纠正、`retryMaxAttempts:1`、用户气泡用本地化短标签），真实调用之后的中途伪转录只记账不改判；审计走 `transcript-anomaly` 独立类别，日志只记块数/字符数/声明计数，不落正文。

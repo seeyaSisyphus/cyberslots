@@ -2646,3 +2646,140 @@ describe('OmpAdapter 启动模型对齐（resume 漂移 reconcile）', () => {
     await adapter.dispose();
   });
 });
+
+/**
+ * 伪工具转录（` ```cmd glob path=… `）假正常收尾的引擎层回归锚点。
+ *
+ * 2026-10-18 事故：omp + gemini-3.8-flash 把工具调用写成文本，整回合零真实
+ * toolCall，却继续编造测试通过/提交 SHA（58,107 字符 / 27 处伪转录），引擎按
+ * `end_turn` 正常收尾。判据本体在 `./textToolTranscriptGuard`（omp-rpc 共用），
+ * 本组只钉接线：命中 → provider error（语言无关 code + transient）→ error 收尾；
+ * 真实 toolCall 之后的短引用/用户取消不误伤。
+ */
+describe('OmpAdapter 伪工具转录假正常检测', () => {
+  /** 两处伪调用（`glob path=` / `grep path= pattern=`）+ 伪输出围栏。 */
+  const TRANSCRIPT = [
+    '```cmd',
+    'glob path="docs/features/04-features/*.md"',
+    '```',
+    '```',
+    'docs/features/04-features/04-45-background-tasks.md',
+    '```',
+    '```cmd',
+    'grep path="docs/features/04-features/*.md" pattern="WorkflowCard"',
+    '```',
+    '```',
+    'docs/features/04-features/04-42-subagent-execution-modal.md:37: WorkflowCard',
+    '```',
+  ].join('\n');
+
+  const mockTurn = (as: AdapterInternals, fn: () => void, stopReason = 'end_turn'): void => {
+    as.client = {
+      prompt: async () => {
+        fn();
+        return { stopReason, usage: { inputTokens: 10, outputTokens: 36, totalTokens: 46 } };
+      },
+    };
+  };
+
+  it('零真实 toolCall + 伪转录 → provider error（omp-text-tool-transcript, transient）+ error 收尾', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurn(as, () => {
+      as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: TRANSCRIPT } } });
+    });
+    events.length = 0;
+    await adapter.prompt('继续');
+    const err = events.find((e) => e.type === 'error');
+    expect(err).toMatchObject({
+      source: 'provider',
+      code: 'omp-text-tool-transcript',
+      transient: true,
+      retryMaxAttempts: 1,
+    });
+    // 纠正提示必须点名「不要输出伪调用」——只重发「继续」会顺着已污染上下文继续编造。
+    expect((err as Extract<EngineEvent, { type: 'error' }>).retryText).toContain('不要输出伪工具调用转录');
+    expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
+  it('伪转录之后有真实 toolCall → 不改判（最后一次调用已清空判据缓冲）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurn(as, () => {
+      as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: TRANSCRIPT } } });
+      as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-real-1', status: 'in_progress', rawInput: {} } });
+    });
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('真实 toolCall 之后又成规模伪转录 → 只记账、不改判（重试会重做已完成的真实工作）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurn(as, () => {
+      as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-real-2', status: 'completed', rawInput: {} } });
+      as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: TRANSCRIPT } } });
+    });
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('/compact 回合不参与伪转录改判（压缩回执可能复述工具文本）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 100, size: 1000 };
+    mockTurn(as, () => {
+      as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: TRANSCRIPT } } });
+    });
+    events.length = 0;
+    await adapter.prompt('/compact');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({
+      stopReason: 'background',
+      backgroundKind: 'compact',
+    });
+    await adapter.dispose();
+  });
+
+  it('用户取消（cancelled）即便有伪转录也不改判', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurn(
+      as,
+      () => {
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: TRANSCRIPT } } });
+      },
+      'cancelled',
+    );
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'cancelled' });
+    await adapter.dispose();
+  });
+
+  it('跨回合重置：上一回合的伪转录不泄漏进下一回合判定', async () => {
+    const { adapter, as, events } = makeAdapter();
+    let first = true;
+    as.client = {
+      prompt: async () => {
+        if (first) {
+          first = false;
+          as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: TRANSCRIPT } } });
+        } else {
+          as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好' } } });
+        }
+        return { stopReason: 'end_turn' };
+      },
+    };
+    await adapter.prompt('第一问'); // 命中检测的回合
+    events.length = 0;
+    await adapter.prompt('第二问');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+});
