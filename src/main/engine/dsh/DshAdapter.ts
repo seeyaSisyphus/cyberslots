@@ -7,11 +7,13 @@
  * 关键契约（0.1.5-rc.1 源码实读，详见 protocol.ts 文件头）：
  * - 回合结束权威信号 = 会话事件 `turn/end`（session/prompt 的 RPC 响应只作
  *   准入/错误通道，回合异步跑，事件流经 follow 流推送）。
- * - 会话创建幂等：session/create 预分配 sessionId = cyberslots 会话 id，
- *   同 id 同 cwd 重复调用返回同一会话（重启后续接 = 同一调用）；异 cwd 报
- *   session/conflict（服务端 id↔cwd 焊死、无释放端点），适配器换全新 id
- *   重建并返回新 engineSessionId（worktree 合流回源/迁移场景，历史经
- *   SessionManager contextSeed 重播兜底）。
+ * - 会话创建与恢复是两条路径：`session/create` 只用于**全新会话**并预分配
+ *   sessionId = cyberslots 会话 id；既有会话必须先经 `session/projections`
+ *   确认存在，随后直接 `session/follow` + 后续 `session/prompt`（prompt 会
+ *   resolveAgent 恢复）。DSH 的 create 对已启动会话会 mint 一个新 id，拿它当
+ *   resume 用会静默丢失引擎侧上下文。异 cwd 的 create 报 session/conflict，
+ *   全新会话路径才换新 id（worktree 合流回源/迁移场景，历史经 SessionManager
+ *   contextSeed 重播兜底）；恢复目标缺失则新建**不同 id**的替代会话并触发补种。
  * - 权限档经 Typert Remote `commands/execute` 发 `/permission <preset>`
  *  （0.1.2 起 prompt 通道不再有斜杠拦截，'/' 开头文本直接发给模型）；映射：
  *   default/auto → workspace-write（auto 由适配器对 approval 自动应答
@@ -96,6 +98,7 @@ import {
   parseCommandExecution,
   parseCommandList,
   parseBundleList,
+  parseProjectionsResult,
   parseSessionCreated,
   parseSessionForked,
   parseSessionProjections,
@@ -319,6 +322,9 @@ export class DshAdapter implements EngineAdapter {
   private liveAttempt: { attemptId: string; text: string; thinking: string } | undefined;
   /** 本 step 实时帧是否已报过 usage（settlement 的 usage 只在没报过时兜底）。 */
   private liveUsageSeen = false;
+  /** agentPreset 投影值：**会话启动时从 follow 快照读取**，后续随 `agent-preset/selected` 变化更新。
+   *  与 opts.agentPreset 同源：opts 是「期望值」，liveAgentPreset 是「引擎实跑值」。 */
+  private liveAgentPreset: string | undefined;
   /** 工具结果图片的读盘结果台账（attachmentId → data URL / 失败原因）。
    *  内容寻址 ⇒ 同一 id 的字节永不改变，读一次就够；同一条结果被重投（断线补档 /
    *  用户重放历史）时不再重复读盘，也让失败在同一代内稳定（不抖成「有时有图」）。
@@ -517,16 +523,32 @@ export class DshAdapter implements EngineAdapter {
       this.emitModels();
     });
 
-    // 建会话（幂等）：resumeSessionId 优先（fork/恢复），否则预分配 cyberslots
-    // 会话 id —— 同 id 同 cwd 重复 create 返回同一会话，重启续接同一路径。
-    const wanted = this.opts.resumeSessionId ?? this.opts.sessionId;
-    let sid = await this.createSession(wanted, true);
-    if (!sid && this.opts.resumeSessionId) {
-      // 恢复目标不在服务端（宿主数据目录已换等）：回退全新会话。
-      if (!this.opts.quietResumeFallback) {
-        this.emit({ type: 'error', source: 'engine', message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)') });
+    // 恢复与会话创建是两条**不同**的 DSH 路径：
+    // - 已有会话：直接 follow + 后续 prompt（prompt 会 resolveAgent 并恢复）；
+    // - 只有确认不存在时才 session/create（DSH 对已启动会话会新建一个 id）。
+    // `session/projections` 是存在性探针；探针失败绝不降级为 create（那会把
+    // “读不到状态”误判成“会话不存在”，继而静默丢上下文）。
+    const resumeId = this.opts.resumeSessionId;
+    let sid: string;
+    if (resumeId) {
+      if (await this.sessionExists(resumeId)) {
+        log.info('dsh', 'resume target exists — reusing without session/create', { sessionId: resumeId });
+        sid = resumeId;
+      } else {
+        // 恢复目标确实不存在（宿主数据目录已换等）：必须换一个**全新 id**。
+        // 若仍拿旧 id create，SessionManager 会看到 prior === new 而误以为恢复成功，
+        // 本地历史不会补种 —— 这正是长期「无声失忆」的来源。
+        if (!this.opts.quietResumeFallback) {
+          this.emit({ type: 'error', source: 'engine', message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)') });
+        }
+        log.warn('dsh', 'resume target missing — creating a fresh session id', { staleSessionId: resumeId });
+        sid = await this.createReplacementSession(true);
       }
-      sid = await this.createSession(this.opts.sessionId, true);
+    } else {
+      // 全新会话（无 resume 目标）：此时才允许 create。注意这里**不能**先探针再复用：
+      // SessionManager 在 cwd 绑定的会话目录变化时会主动不传 resumeSessionId，目的正是
+      // 要求新开一个引擎会话；若探到旧 id 仍存在就复用，会把会话拉回旧 cwd。
+      sid = await this.createFreshSession(this.opts.sessionId, true);
     }
     if (!sid) throw new Error(L('dsh 建会话失败', 'dsh session creation failed'));
     this.sessionID = sid;
@@ -812,10 +834,18 @@ export class DshAdapter implements EngineAdapter {
   private async ensureLive(): Promise<void> {
     await this.host.ensure();
     if (this.host.gen === this.boundGen) return;
-    const sid = await this.createSession(this.sessionID, true);
-    if (sid && sid !== this.sessionID) {
+    // 同一会话在新 server 进程中仍存在时，**只重订阅**，绝不 session/create。
+    // 确实不存在才换全新 id，并显式告知 SessionManager“引擎侧历史已丢、需补种”。
+    const previousSessionId = this.sessionID;
+    if (!(await this.sessionExists(previousSessionId))) {
+      const sid = await this.createReplacementSession(true);
+      if (!sid) throw new Error(L('dsh 会话恢复失败且无法新建替代会话', 'dsh session resume failed and no replacement session could be created'));
       this.sessionID = sid;
-      this.emit({ type: 'session.meta', patch: { engineSessionId: sid } });
+      log.warn('dsh', 'session disappeared across server generations — created a fresh session with seeded history pending', {
+        staleSessionId: previousSessionId,
+        engineSessionId: sid,
+      });
+      this.emit({ type: 'session.meta', patch: { engineSessionId: sid, resumeDowngraded: true } });
     }
     this.subscribe();
     if (this.explicitModel) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
@@ -859,6 +889,17 @@ export class DshAdapter implements EngineAdapter {
     }
     switch (evt.kind) {
       case 'followSnapshot': {
+        // agentPreset 投影恢复：**会话启动权威**。首订（lastSeq < 0）即挂载；重连时
+        // 按「引擎实跑值」覆盖 opts.agentPreset，避免 preset 被静默篡改。
+        // `undefined` = 服务端未给该键（旧版），空字符串 / null 视为无。
+        if (evt.agentPresetProjection !== undefined) {
+          const projection = evt.agentPresetProjection;
+          if (projection !== this.liveAgentPreset) {
+            this.liveAgentPreset = projection;
+            this.opts.agentPreset = projection ?? undefined;
+            this.emit({ type: 'session.meta', patch: { agentPreset: projection ?? undefined } });
+          }
+        }
         // 断档补齐：仅重连（已有 seq 台账）时回放快照里 seq 更大的事件；
         // 首次订阅不回放历史（本程序自有消息存储，回放会重复渲染）。
         const firstOpen = this.lastSeq < 0;
@@ -2585,20 +2626,69 @@ export class DshAdapter implements EngineAdapter {
     done();
   }
 
-  // -------------------------------------------------------------- helpers
+  /**
+   * DSH 会话存在性探针。**只有服务端明确返回 null 才算不存在**。
+   *
+   * `session/projections` 的 wire 回执：
+   * - `null` → 持久化中无此会话；
+   * - `{kind:'sequenced'|'migration-required', values}` → 会话存在。
+   *
+   * transport / 业务错误 / 畸形载荷全部上抛。绝不能把它们吞成 false：调用方会把
+   * “读不到”当成“不存在”，转去 session/create；而 DSH 的 create 对已启动会话会
+   * 生成一个新 id，导致引擎侧上下文静默丢失、上层却看不到 id 变化。
+   */
+  private async sessionExists(sessionId: string): Promise<boolean> {
+    const conn = this.host.conn();
+    if (!conn) {
+      throw new Error(L('dsh 未连接，无法确认会话状态；本次未新建会话', 'dsh is not connected, so the session state cannot be verified; no session was created'));
+    }
+    let call: Awaited<ReturnType<typeof dshRpc>>;
+    try {
+      call = await dshRpc(conn, SESSION_PROJECTIONS_ENDPOINT, sessionProjectionsArgs(sessionId), DSH_CONTROL_TIMEOUT_MS);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      compatAudit.record('dsh', 'rejected-method', 'session/projections(existence)', detail);
+      throw new Error(L(`dsh 会话状态探测失败：${detail}；为避免误建新会话，本次未继续`, `dsh session lookup failed: ${detail}; no new session was created to avoid losing context`));
+    }
+    if (!call.ok) {
+      const detail = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+      compatAudit.record('dsh', 'rejected-method', 'session/projections(existence)', detail);
+      throw new Error(L(`dsh 会话状态探测失败：${detail}；为避免误建新会话，本次未继续`, `dsh session lookup failed: ${detail}; no new session was created to avoid losing context`));
+    }
+    // 明确不存在。
+    if (call.value === null) return false;
+    // 存在性响应的形状漂移也必须报错，不能按 true/false 猜。
+    if (parseProjectionsResult(call.value) === null) {
+      compatAudit.record('dsh', 'parse-error', 'session/projections(existence):value', call.value);
+      throw new Error(L('dsh 会话状态探测返回了无法识别的载荷；为避免误建新会话，本次未继续', 'dsh session lookup returned an unrecognized payload; no new session was created to avoid losing context'));
+    }
+    return true;
+  }
 
   /**
-   * 建会话（幂等预分配 id）：同 id 同 cwd 重复 create 返回同一会话。
-   * agent-preset/conflict（既存会话 preset 不同）退化为不带 preset 收养一次；
-   * session/conflict（该 id 已被绑到别的 cwd —— worktree 合流回源/迁移后热重启
-   * 的必然结果，服务端注册表 id↔cwd 焊死且无释放端点）时换全新 id 重建：
-   * engineSessionId 随之换新，历史由 SessionManager 的 contextSeed 降级重播兜底；
-   * 其余失败返回 ''（上层走既有降级链）。
+   * 只用于**全新会话**路径的 create + conflict 兜底。
+   *
+   * 恢复既有会话绝不能走这里：DSH 的 session/create 对已启动会话会 mint 一个新 id，
+   * 既有上下文不会续接。恢复路径必须是 `sessionExists → follow+prompt`。
+   * create 返回不同 id 时如实留痕并采用服务端值：这是全新会话的竞态结果，不是恢复降级。
    */
-  private async createSession(sessionId: string, withPreset: boolean): Promise<string> {
+  private async createFreshSession(sessionId: string, withPreset: boolean): Promise<string> {
     const first = await this.createSessionOnce(sessionId, withPreset);
-    if (first.sid || !first.conflict) return first.sid;
+    if (first.sid) {
+      if (first.sid !== sessionId) {
+        log.warn('dsh', 'session/create returned a different id for a fresh session — adopting server id', { sessionId, createdId: first.sid });
+      }
+      return first.sid;
+    }
+    if (!first.conflict) return '';
+    // 竞态下 id 在 create 前被别处绑定到另一 cwd：与旧行为一致，换新 id 重建。
     log.warn('dsh', 'session/create id already bound to another cwd — recreating with a fresh id', { sessionId });
+    return (await this.createSessionOnce(randomUUID(), withPreset)).sid;
+  }
+
+  /** 恢复目标确认不存在后，新建一个**不同 id** 的替代会话。
+   *  新 id 是给 SessionManager 的降级信号（prior !== new → 触发本地历史补种）。 */
+  private async createReplacementSession(withPreset: boolean): Promise<string> {
     return (await this.createSessionOnce(randomUUID(), withPreset)).sid;
   }
 

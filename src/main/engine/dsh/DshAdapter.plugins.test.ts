@@ -69,6 +69,9 @@ function stubFetch(bundles: BundleResponse[], hold = false): FetchStub {
     const req = JSON.parse(String(init?.body)) as { rpcId: string; method: string; payload: { args: { request?: { sessionId: string } } } };
     calls.push(req.method);
     switch (req.method) {
+      // 新会话启动：存在性探针明确返回「不存在」，随后才允许 create。
+      case 'session/projections':
+        return okResponse(req, null);
       case 'session/create':
         return okResponse(req, { sessionId: req.payload.args.request!.sessionId, agentPreset: 'standard' });
       case 'session/modelCatalog':

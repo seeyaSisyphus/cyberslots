@@ -388,7 +388,7 @@ export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
    *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; hasMore?: boolean; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null; planProjection?: { active: boolean } | null }
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; hasMore?: boolean; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; agentPresetProjection?: string; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null; planProjection?: { active: boolean } | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number; time?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number; time?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
@@ -664,6 +664,9 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     const values = isObj(projections.values) ? projections.values : {};
     const modelSelection = 'modelSelection' in values ? parseModelSelection(values.modelSelection) : undefined;
     const contextPressure = 'contextPressure' in values ? parseContextPressure(values.contextPressure) : undefined;
+    // agentPreset 投影：**恢复会话的权威来源**。引擎启动时读取，冷启和重连均以此为准。
+    // `null` = 引擎侧明确无 preset（与「缺键」同义），'' 视作 null。
+    const agentPresetProjection = 'agentPreset' in values ? parseAgentPreset(values.agentPreset) : undefined;
     // goal 投影（**权威**，见 parseGoalProjection）：不依赖 records 窗口，是跨
     // 「程序退出/长时间重连」恢复 goal 状态的可靠来源。
     const goalProjection = 'goal' in values ? parseGoalProjection(values.goal) : undefined;
@@ -689,7 +692,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // `hasMore` 是**服务端的截断声明**（快照是尾部窗口，true = 前面还有没取到的历史）。
     // 必须原样带出：子代理转录据此如实标 `tooLarge` —— 丢掉它会把「只看到尾部」
     // 伪装成「这就是全部」，而任务书恰好在被截掉的那一头。
-    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, ...(value.hasMore === true ? { hasMore: true } : {}), modelSelection, contextPressure, goalProjection, todosProjection, planProjection };
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, ...(value.hasMore === true ? { hasMore: true } : {}), modelSelection, contextPressure, agentPresetProjection, goalProjection, todosProjection, planProjection };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
   if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
@@ -1356,6 +1359,15 @@ function parseModelSelection(value: unknown): DshModelSelection | null {
   return pick(value.next) ?? pick(value.lastUsed);
 }
 
+/** agentPreset 投影（string | null）→ 会话实跑 preset 或 null（未配置 / preset 不可用）。 */
+function parseAgentPreset(value: unknown): string | undefined {
+  if (!isObj(value)) return undefined;
+  // 'null' / '' → 引擎明确无 preset；转为 undefined。
+  if ('preset' in value && (value.preset === null || value.preset === '')) return undefined;
+  const s = strOr(value.preset);
+  return s !== '' ? s : undefined;
+}
+
 /** contextPressure 投影（{pressureTokens?, projectedTokens?, contextWindow?}）
  *  → {used, size}。used 恒取 projectedTokens 优先（它面向「下一次请求」回答占用，
  *  会把采样之后的 surface 增减折进去）；两值全无 = null。 */
@@ -1365,6 +1377,15 @@ function parseContextPressure(value: unknown): DshContextPressure | null {
   const size = numOr(value.contextWindow);
   if (used === undefined && size === undefined) return null;
   return { ...(used === undefined ? {} : { used }), ...(size === undefined ? {} : { size }) };
+}
+
+/** session/projections 回执（{kind:'sequenced'｜'migration-required'|null, values:{...}}）→ 投影基线。 */
+export function parseProjectionsResult(value: unknown): { kind: 'sequenced'; values: unknown } | { kind: 'migration-required'; values: unknown } | null {
+  if (!isObj(value)) return null;
+  const kind = strOr(value.kind) as string | undefined;
+  if (kind !== 'sequenced' && kind !== 'migration-required') return null;
+  const values = isObj(value.values) ? value.values : {};
+  return { kind, values };
 }
 
 // ------------------------------------------------------- request payloads

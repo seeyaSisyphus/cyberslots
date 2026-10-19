@@ -1,0 +1,175 @@
+/**
+ * DshAdapter 恢复路径回归：
+ *  - 已有 engineSessionId → start 只走 `session/projections` + follow，不做 create；
+ *  - server 换代后同一会话仍存在 → ensureLive 只重订阅，不做 create；
+ *  - 恢复目标确实缺失 → 换**全新 id** 建替代会话（让 SessionManager 能识别降级并补种）；
+ *  - 探测失败 → start 拒绝，绝不误判为不存在去 create。
+ *
+ * 这些用例钉住 2026-10 线上事故的根因：把 session/create 当 resume 用会让 DSH
+ * 给已启动会话 mint 新 id，既有上下文不会续接，上层却可能把新 id 当成正常恢复。
+ */
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineEvent } from '@shared/types';
+import { DshAdapter } from './DshAdapter';
+import type { DshServerHost } from './DshServerHost';
+
+interface WireCall {
+  method: string;
+  sessionId?: string;
+  agentPreset?: string;
+}
+
+interface StubOptions {
+  existingIds?: Set<string>;
+  /** 命中后 projections 直接 500。 */
+  lookupBrokenIds?: Set<string>;
+}
+
+function ok(req: { rpcId: string }, value: unknown): Response {
+  return new Response(JSON.stringify({ type: 'server-response', rpcId: req.rpcId, result: { ok: true, value } }), { status: 200 });
+}
+
+function stubFetch(opts: StubOptions = {}): { calls: WireCall[]; creates: () => WireCall[] } {
+  const calls: WireCall[] = [];
+  vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+    const req = JSON.parse(String((init as { body: string }).body)) as {
+      rpcId: string;
+      method: string;
+      payload: { args: Record<string, unknown> };
+    };
+    if (req.method === 'session/projections') {
+      const request = req.payload.args.request as { sessionId: string };
+      calls.push({ method: req.method, sessionId: request.sessionId });
+      if (opts.lookupBrokenIds?.has(request.sessionId)) return new Response('boom', { status: 500 });
+      if (opts.existingIds?.has(request.sessionId)) {
+        return ok(req, { kind: 'sequenced', asOfSeq: 3, values: {} });
+      }
+      return ok(req, null);
+    }
+    if (req.method === 'session/create') {
+      const request = req.payload.args.request as { sessionId: string; agentPreset?: string };
+      calls.push({ method: req.method, sessionId: request.sessionId, agentPreset: request.agentPreset });
+      return ok(req, { sessionId: request.sessionId, agentPreset: request.agentPreset ?? 'standard' });
+    }
+    calls.push({ method: req.method });
+    switch (req.method) {
+      case 'session/modelCatalog':
+        return ok(req, { groups: [] });
+      case 'agentPresets/list':
+        return ok(req, { presets: [{ id: 'standard' }] });
+      case 'commands/list':
+        return ok(req, []);
+      case 'pluginManager/listBundles':
+        return ok(req, []);
+      case 'commands/execute':
+        return ok(req, { commandId: 'c1', result: { kind: 'success', text: 'ok' } });
+      default:
+        return ok(req, {});
+    }
+  });
+  return { calls, creates: () => calls.filter((c) => c.method === 'session/create') };
+}
+
+function makeAdapter(opts: { sessionId?: string; resumeSessionId?: string } = {}): {
+  adapter: DshAdapter;
+  events: EngineEvent[];
+  serverGen: { value: number };
+} {
+  const events: EngineEvent[] = [];
+  const serverGen = { value: 1 };
+  const host = {
+    ensure: async () => undefined,
+    get gen() {
+      return serverGen.value;
+    },
+    stop: () => undefined,
+    conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }),
+    onExit: () => () => undefined,
+    onCatalogSignal: () => () => undefined,
+    onCommandsChanged: () => () => undefined,
+    onPluginsChanged: () => () => undefined,
+    subscribeSession: () => () => undefined,
+    subscribeSubagent: () => () => undefined,
+  } as unknown as DshServerHost;
+  const adapter = new DshAdapter(
+    {
+      sessionId: opts.sessionId ?? 'app-ses1',
+      ...(opts.resumeSessionId ? { resumeSessionId: opts.resumeSessionId } : {}),
+      cwd: '/tmp/work',
+      permissionMode: 'default',
+    },
+    host,
+    (e) => events.push(e),
+  );
+  return { adapter, events, serverGen };
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('DshAdapter · 恢复已有 DSH 会话', () => {
+  it('★ start 对已存在 resume 目标只探测 + 复用，绝不 session/create', async () => {
+    const { calls, creates } = stubFetch({ existingIds: new Set(['engine-old']) });
+    const { adapter } = makeAdapter({ resumeSessionId: 'engine-old' });
+
+    await expect(adapter.start()).resolves.toEqual({ engineSessionId: 'engine-old' });
+    expect(creates()).toHaveLength(0);
+    expect(calls.filter((c) => c.method === 'session/projections')).toEqual([
+      { method: 'session/projections', sessionId: 'engine-old' },
+    ]);
+  });
+
+  it('★ server 换代后同一会话仍存在：ensureLive 只重订阅，绝不 session/create', async () => {
+    const { creates } = stubFetch({ existingIds: new Set(['engine-old']) });
+    const { adapter, serverGen } = makeAdapter({ resumeSessionId: 'engine-old' });
+    await adapter.start();
+    expect(creates()).toHaveLength(0);
+
+    serverGen.value = 2;
+    await (adapter as unknown as { ensureLive: () => Promise<void> }).ensureLive();
+    expect(creates()).toHaveLength(0);
+  });
+
+  it('★ server 换代后会话确实消失：换新 id 并置 resumeDowngraded 让主进程补种', async () => {
+    const existingIds = new Set(['engine-old']);
+    const { creates } = stubFetch({ existingIds });
+    const { adapter, events, serverGen } = makeAdapter({ resumeSessionId: 'engine-old' });
+    await adapter.start();
+    expect(creates()).toHaveLength(0);
+
+    // 模拟宿主数据目录被替换/清理后 server 重启：同一 id 已不存在。
+    existingIds.delete('engine-old');
+    serverGen.value = 2;
+    await (adapter as unknown as { ensureLive: () => Promise<void> }).ensureLive();
+
+    expect(creates()).toHaveLength(1);
+    const replacement = creates()[0]!.sessionId!;
+    expect(replacement).not.toBe('engine-old');
+    expect(events.some((e) =>
+      e.type === 'session.meta'
+      && e.patch.engineSessionId === replacement
+      && e.patch.resumeDowngraded === true
+    )).toBe(true);
+  });
+
+  it('★ 恢复目标确实缺失：新建**不同 id**的替代会话并如实报错', async () => {
+    const { creates } = stubFetch();
+    const { adapter, events } = makeAdapter({ resumeSessionId: 'engine-gone' });
+
+    const started = await adapter.start();
+    expect(started.engineSessionId).not.toBe('engine-gone');
+    expect(started.engineSessionId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(creates()).toHaveLength(1);
+    expect(creates()[0]!.sessionId).toBe(started.engineSessionId);
+    expect(events.some((e) => e.type === 'error' && /会话恢复失败|Session resume failed/.test(e.message))).toBe(true);
+  });
+
+  it('★ 探测失败时 start 拒绝，且绝不 session/create', async () => {
+    const { creates } = stubFetch({ lookupBrokenIds: new Set(['engine-old']) });
+    const { adapter } = makeAdapter({ resumeSessionId: 'engine-old' });
+
+    await expect(adapter.start()).rejects.toThrow(/会话状态探测失败|session lookup failed/);
+    expect(creates()).toHaveLength(0);
+  });
+});

@@ -68,6 +68,9 @@ function stubFetch(listResponses: ListResponse[]): { calls: Call[]; listCalls: (
       attachments: req.payload.args.submittedAttachments,
     });
     switch (req.method) {
+      // 新会话启动：存在性探针明确返回「不存在」，随后才允许 create。
+      case 'session/projections':
+        return okResponse(req, null);
       case 'session/create': {
         const r = req.payload.args.request as { sessionId: string };
         return okResponse(req, { sessionId: r.sessionId, agentPreset: 'standard' });
@@ -506,6 +509,7 @@ describe('DshAdapter · 命令执行通道（commands/execute）', () => {
   it('★ 回执失败如实上抛（引擎拒绝 / 未注册），不假装成功', async () => {
     vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
       const req = JSON.parse(String(init?.body)) as { rpcId: string; method: string; payload: { args: { line?: string; request?: { sessionId: string } } } };
+      if (req.method === 'session/projections') return okResponse(req, null);
       if (req.method === 'session/create') return okResponse(req, { sessionId: req.payload.args.request!.sessionId, agentPreset: 'standard' });
       if (req.method === 'commands/list') return okResponse(req, []);
       // U3 起 `start()` 还会读一次已配置组合包的加载状态；给真实形状（空数组），
@@ -528,6 +532,7 @@ describe('DshAdapter · 命令执行通道（commands/execute）', () => {
   it('★ 未注册回执（ok:true 无 result）→ 明确报「未注册」而不是静默', async () => {
     vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
       const req = JSON.parse(String(init?.body)) as { rpcId: string; method: string; payload: { args: { line?: string; request?: { sessionId: string } } } };
+      if (req.method === 'session/projections') return okResponse(req, null);
       if (req.method === 'session/create') return okResponse(req, { sessionId: req.payload.args.request!.sessionId, agentPreset: 'standard' });
       if (req.method === 'commands/list') return okResponse(req, []);
       // 同上一处：补真实形状（空数组）防 checkPluginHealth 记 pluginManager/listBundles:value 噪声。
