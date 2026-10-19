@@ -49,4 +49,6 @@
   - 契约 203 可失败性自检逐项执行（改坏实现即精准转红）：签名丢规模、丢参数、去 `trimStart`、忽略关闭记忆、投影不喂值、缺 `markUpdated` —— 六轮全部按预期变红后还原。
   - 本改动新增读取 `deps.sessions.shadowRefusalFor`，连带修正 6 个既有投影测试的 dep 桩（`remoteService.background/goal/runtimeLabels/subagentsView/worktreeMerge/usageProjection`）—— 属本次改动的爆散面，非既有缺陷。
 
+- **规模闸门改为 git 可见集口径（2026-10-19，功能设计遗漏收口，契约 427）**：用户实拍报障「本工作区已停用改动回退（工作树超过上限）」。复核发现闸门 2 的 BFS 虽跳过 `SHADOW_EXCLUDE`/`.git`，却不读 `.gitignore`：同一仓库 git 可见文件 **2,559**、BFS 原始 **37,369**，正常仓库被误判 `too-large` 并销毁影子库。现 `ShadowGit.ensure()` 先初始化影子 gitdir（HEAD 已存在时幂等补写 `info/exclude`），再用 `git ls-files --cached --others --exclude-standard -z` 计数——与 `git add -A` 同源，嵌套仓库按 1 个 gitlink 计，64 条/批 `lstat` 统计字节；`ls-files` 非零退出回退旧 BFS，超时仍判 `scan-timeout` 并保库，真超限仍 `too-large` 并销毁遗留库。新增 `src/main/engine/shadowGit.assess.test.ts` 5 例（`.gitignore` 忽略物不计、gitlink 计 1、失败回退不放行、超时保库、`isTimeoutKill` 区分 maxBuffer），`npx vitest run src/main/engine/shadowGit.assess.test.ts src/main/engine/shadowGitGuard.test.ts` 通过。判拒按进程缓存，更新后需重启一次应用按新口径重新评估。
+
 > [← 返回总览](../index.md)

@@ -17,7 +17,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const userData = vi.hoisted(() => {
   const sep = process.platform === 'win32' ? '\\' : '/';
-  const raw = process.env.TEMP || process.env.TMP || process.cwd();
+  const raw = process.env.TEMP || process.env.TMP || (process.platform === 'win32' ? process.cwd() : '/tmp');
   const base = /^([A-Za-z]:[\\/]|\\|\/)/.test(raw) ? raw : `${process.cwd()}${sep}${raw}`;
   return `${base}${sep}cs-shadow-scope-${process.pid}-${Date.now()}`;
 });
@@ -77,5 +77,29 @@ describe('ShadowGit.diffStat 路径限定', () => {
     const empty = await git.diffStat(root, hash!, []);
     expect([...empty.keys()].sort()).toEqual([...full.keys()].sort());
     expect(empty.get('a.txt')?.adds).toBe(1); // 相对新基线只多出 more 一行
+  });
+
+  it('字面 pathspec：`[x].txt` 不把 `x.txt` 带进限定口径（glob 通配关闭）', async () => {
+    const git = new ShadowGit();
+    const globRoot = join(userData, 'glob');
+    mkdirSync(globRoot, { recursive: true });
+    writeFileSync(join(globRoot, 'x.txt'), 'x\n');
+    writeFileSync(join(globRoot, '[x].txt'), 'y\n');
+    const hash = await git.snapshot(globRoot);
+    expect(hash).toBeTruthy();
+
+    writeFileSync(join(globRoot, 'x.txt'), 'x\nchanged\n');
+    writeFileSync(join(globRoot, '[x].txt'), 'y\nchanged\n');
+
+    // 宿主若恰好设了 GIT_LITERAL_PATHSPECS=1，退化实现（依赖默认 glob）会假绿；
+    // 显式置 0 后只有命令行 --literal-pathspecs 才能通过。
+    vi.stubEnv('GIT_LITERAL_PATHSPECS', '0');
+    try {
+      const scoped = await git.diffStat(globRoot, hash!, ['[x].txt']);
+      expect([...scoped.keys()]).toEqual(['[x].txt']);
+      expect(scoped.has('x.txt')).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

@@ -28,6 +28,7 @@ import FilePreview from './FilePreview';
 import DiffView from './DiffView';
 import { BrandHero } from '../brand';
 import { FileLabel } from '../changedFilePath';
+import { ChangeEntryChips, changeEntryTips } from '../ChangesBar';
 import { Tip } from '../Tip';
 import { changeStatCh, DiffStat } from '../changeStats';
 
@@ -600,7 +601,7 @@ function ChangesList({
           // diff 与回退 —— 行点击禁用，只留接受与说明图标。
           const untracked = c.tracked === false;
           return (
-            <div key={c.path} className="group flex items-baseline gap-2 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover">
+            <div key={c.path} className="group flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover">
               {untracked ? (
                 <Tip content={c.path}>
                   <span className="flex min-w-0 flex-1 items-baseline gap-2 text-left text-ink-faint">
@@ -619,12 +620,13 @@ function ChangesList({
                   </span>
                 </Tip>
               ) : (
-                <Tip content={c.path}>
-                  <button onClick={() => onOpen(c.path, c.status === 'accepted')} className="flex min-w-0 flex-1 items-baseline gap-2 text-left">
+                <Tip content={[c.path, ...changeEntryTips(c, t)].join(' · ')}>
+                  <button onClick={() => onOpen(c.path, c.status === 'accepted')} className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left">
                     <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
                     <span className="min-w-0 flex-1 overflow-hidden">
                       <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} tip={false} />
                     </span>
+                    <ChangeEntryChips entry={c} />
                     {diffComments.some((cm) => cm.path === c.path) && (
                       <Tip content={t('diffCommentCount', { n: diffComments.filter((cm) => cm.path === c.path).length })}>
                         <span className="shrink-0 self-center rounded bg-accent/10 px-1 text-[10px] text-accent">

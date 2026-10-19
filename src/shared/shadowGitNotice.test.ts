@@ -58,9 +58,26 @@ describe('shadowRefusalRender', () => {
     expect(r.params).toEqual({ size: '2.0 GB' });
   });
 
-  it('规模缺省时回退 0 / 0 B（不产生 undefined 参数与字面量 {files}）', () => {
-    expect(shadowRefusalRender({ reason: 'too-large' }).params).toEqual({ files: 0, size: '0 B' });
-    expect(shadowRefusalRender({ reason: 'repo-too-large' }).params).toEqual({ size: '0 B' });
+  it('规模缺省时回退 0 / 未统计占位（不产生 undefined 参数与字面量 {files}）', () => {
+    expect(shadowRefusalRender({ reason: 'too-large' }).params).toEqual({ files: 0, size: '—' });
+    expect(shadowRefusalRender({ reason: 'repo-too-large' }).params).toEqual({ size: '—' });
+  });
+
+  it('★ 文件数闸早退（bytes 缺省）→ size 为「未统计」，绝不投影假的 0 B', () => {
+    // 退化实现（bytes ?? 0）会渲染「250000 个文件 / 0 B」，与文案的
+    // 「按实际纳入集合统计」自相矛盾。
+    expect(shadowRefusalRender({ reason: 'too-large', files: 250_000 }).params).toEqual({
+      files: 250_000,
+      size: '—',
+    });
+    expect(shadowRefusalRender({ reason: 'scan-timeout', files: 120 }).params).toEqual({
+      files: 120,
+      size: '—',
+    });
+  });
+
+  it('显式 bytes=0（全空文件树）仍如实显示 0 B', () => {
+    expect(shadowRefusalRender({ reason: 'too-large', files: 3, bytes: 0 }).params.size).toBe('0 B');
   });
 });
 

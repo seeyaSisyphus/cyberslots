@@ -3501,6 +3501,7 @@ export class RpcHandler {
         merged: entries.filter((e) => e.sessions > 1).length,
         listMs,
       };
+      // 证据分级 / 回合外改动 / 纯格式统计：都是可选字段，旧客户端忽略即可。
       return entries.map((e) => ({
         path: e.path,
         name: e.name,
@@ -3509,6 +3510,10 @@ export class RpcHandler {
         status: e.status,
         sessions: e.sessions,
         ...(e.tracked !== undefined ? { tracked: e.tracked } : {}),
+        ...(e.confidence !== undefined ? { confidence: e.confidence } : {}),
+        ...(e.externalModified !== undefined ? { externalModified: e.externalModified } : {}),
+        ...(e.formatting !== undefined ? { formatting: e.formatting } : {}),
+        ...(e.verified !== undefined ? { verified: e.verified } : {}),
       }));
     }
 
@@ -3539,8 +3544,13 @@ export class RpcHandler {
         status: e.status,
         sessions: e.sessions,
         ...(e.tracked !== undefined ? { tracked: e.tracked } : {}),
+        ...(e.verified !== undefined ? { verified: e.verified } : {}),
       })),
       unattributed: preview.unattributed,
+      ...(preview.stale !== undefined ? { stale: preview.stale } : {}),
+      ...(preview.unknown !== undefined ? { unknown: preview.unknown } : {}),
+      ...(preview.skipped !== undefined ? { skipped: preview.skipped } : {}),
+      ...(preview.sharedTurn !== undefined ? { sharedTurn: preview.sharedTurn } : {}),
     };
   }
 

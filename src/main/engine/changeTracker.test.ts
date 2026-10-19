@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -5,7 +6,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const userData = vi.hoisted(() => {
   const sep = process.platform === 'win32' ? '\\' : '/';
-  const raw = process.env.TEMP || process.env.TMP || process.cwd();
+  // 回退到系统临时目录而不是 process.cwd()：TEMP/TMP 未设置时（CI/Linux），
+  // cwd 回退会把测试目录建在仓库根，进程被强杀时留下未跟踪垃圾。
+  const raw = process.env.TEMP || process.env.TMP || (process.platform === 'win32' ? process.cwd() : '/tmp');
   const base = /^([A-Za-z]:[\\/]|\\|\/)/.test(raw) ? raw : `${process.cwd()}${sep}${raw}`;
   return `${base}${sep}cs-change-tracker-${process.pid}-${Date.now()}`;
 });
@@ -14,18 +17,22 @@ vi.mock('electron', () => ({
   app: { getPath: () => userData },
 }));
 
+import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
 import { ChangeTracker } from './changeTracker';
-import { ShadowGit } from './shadowGit';
+import { ShadowGit, gitBlobHashHex } from './shadowGit';
+import { SessionManager } from './SessionManager';
+
+// 顶层清理：本文件有 17 个 describe，清理挂在第一个 describe 内会在后续
+// describe 继续写 userData 之前就删掉目录，进程结束时留下未跟踪残留。
+afterAll(() => {
+  rmSync(userData, { recursive: true, force: true });
+});
 
 describe('ChangeTracker unattributed diff gating', () => {
   const root = join(userData, 'work');
 
   beforeAll(() => {
     mkdirSync(root, { recursive: true });
-  });
-
-  afterAll(() => {
-    rmSync(userData, { recursive: true, force: true });
   });
 
   it('纯只读回合不把窗口内并发 diff 归因给会话', async () => {
@@ -40,18 +47,77 @@ describe('ChangeTracker unattributed diff gating', () => {
     await expect(tracker.list('readonly-session', root)).resolves.toEqual([]);
   });
 
-  it('shell/execute 工具窗口内写入的无事件 diff 仍可归因', async () => {
+  it('shell/execute 工具窗口内写入的无事件 diff 只有具名路径才可归因（E3）', async () => {
     const tracker = new ChangeTracker();
     await tracker.onTurnStart('shell-session', root);
 
-    tracker.noteFileCapable('shell-session', 'cmd-1', 'in_progress');
+    tracker.noteFileCapable('shell-session', 'cmd-1', 'in_progress', 'shell');
+    // 精度优先：窗口内 diff 必须命中 shell 输出里具名的路径（E3）；
+    // 没有具名的窗口内写入只进疑似轨（E4，见「疑似分轨」用例）。
+    tracker.noteShellPaths('shell-session', [join(root, 'shell-written.txt')], root);
     writeFileSync(join(root, 'shell-written.txt'), 'shell\n');
-    tracker.noteFileCapable('shell-session', 'cmd-1', 'completed');
+    tracker.noteFileCapable('shell-session', 'cmd-1', 'completed', 'shell');
 
     await tracker.scanTurnEnd('shell-session', root);
     const entries = await tracker.list('shell-session', root);
     expect(entries.map((e) => e.path)).toContain(join(root, 'shell-written.txt'));
   });
+
+  it('★ rebindRoot：回合中换根后，新根上的编辑仍可归属（移动后不回退失明）', async () => {
+    const newRoot = join(userData, 'work-new');
+    mkdirSync(newRoot, { recursive: true });
+    writeFileSync(join(newRoot, 'after-move.txt'), 'base\n');
+
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('rebind-session', root);
+    // 引擎在回合安全边界把会话搬到新根：重建基线 + pending 回合。
+    await tracker.rebindRoot('rebind-session', newRoot, true);
+
+    // 移动后的编辑（事件直报）必须仍能归到当前回合并出现在变更清单。
+    tracker.noteEdit('rebind-session', join(newRoot, 'after-move.txt'), newRoot);
+    writeFileSync(join(newRoot, 'after-move.txt'), 'changed\n');
+    await tracker.scanTurnEnd('rebind-session', newRoot);
+
+    const entries = await tracker.list('rebind-session', newRoot);
+    expect(entries.map((e) => e.path)).toContain(join(newRoot, 'after-move.txt'));
+  });
+
+  it('★ rebindRoot(running)：换根后失败终态的 E2 回收与跨会话写窗口仍生效', async () => {
+    const movedRoot = join(userData, 'work-rebind-fail');
+    mkdirSync(movedRoot, { recursive: true });
+    const failedPath = join(movedRoot, 'rebind-failed-edit.txt');
+    writeFileSync(failedPath, 'base\n');
+
+    const tracker = new ChangeTracker();
+    const sid = 'rebind-fail-s';
+    await tracker.onTurnStart(sid, root);
+    await tracker.rebindRoot(sid, movedRoot, true);
+
+    // in_progress 乐观记下 E2；通用终态帧（不带 toolKind/command）随后失败。
+    // 回收动作只认 sessionRoots —— 换根后若没重建，失败编辑会被冻结进清单。
+    tracker.noteEdit(sid, failedPath, movedRoot, { toolCallId: 'e1', status: 'in_progress' });
+    writeFileSync(failedPath, 'external write\n');
+    tracker.noteToolTerminal(sid, 'e1', 'failed');
+    await tracker.scanTurnEnd(sid, movedRoot);
+    await expect(tracker.list(sid, movedRoot)).resolves.toEqual([]);
+
+    // 换根后 shell 工具的跨会话写窗口也必须登记（同根并发会话据此避让）。
+    const livePath = join(movedRoot, 'rebind-window.txt');
+    writeFileSync(livePath, 'base\n');
+    tracker.noteFileCapable(sid, 'e2', 'in_progress', 'shell');
+
+    const otherId = 'rebind-fail-other';
+    await tracker.onTurnStart(otherId, movedRoot);
+    tracker.noteFileCapable(otherId, 'o1', 'in_progress', 'shell');
+    tracker.noteShellPaths(otherId, [livePath], movedRoot);
+    writeFileSync(livePath, 'written while other window open\n');
+    await tracker.scanTurnEnd(otherId, movedRoot);
+
+    await expect(tracker.list(otherId, movedRoot)).resolves.toEqual([]);
+    // 仍进审计宽召回（E4），证明这次写入确实被看见、只是没挂给 other。
+    const audited = await tracker.auditList(otherId, movedRoot);
+    expect(audited.entries.map((e) => e.path)).toContain(livePath);
+  }, 60000);
 
   // ---- 2026-09-29 事故锚点：悬空 baseline 让变更摘要永久失明 ----
   //
@@ -329,11 +395,12 @@ describe('ChangeTracker scoped revert safety', () => {
     const path = join(root, 'guard-held.txt');
     writeFileSync(path, 'v1\n');
 
-    // B 会话先经工具窗口兜底认领（此刻 A 尚未持有）。
+    // B 会话先经工具窗口 + shell 具名路径认领（E3；此刻 A 尚未持有）。
     await tracker.onTurnStart('guard-b', root);
-    tracker.noteFileCapable('guard-b', 'cmd-1', 'in_progress');
+    tracker.noteFileCapable('guard-b', 'cmd-1', 'in_progress', 'shell');
+    tracker.noteShellPaths('guard-b', [path], root);
     writeFileSync(path, 'v2-external\n');
-    tracker.noteFileCapable('guard-b', 'cmd-1', 'completed');
+    tracker.noteFileCapable('guard-b', 'cmd-1', 'completed', 'shell');
     await tracker.scanTurnEnd('guard-b', root);
     expect((await tracker.list('guard-b', root)).map((e) => e.path)).toContain(path);
 
@@ -461,6 +528,59 @@ describe('ChangeTracker scoped revert safety', () => {
     // 单槽消费：再用即空。
     expect(tracker.revertSafety('undo-last')).toBeNull();
     expect(await tracker.undoLastRevert('undo-last', root)).toEqual([]);
+  }, 60000);
+
+  it('★ 回退 hash 闸门：无回合归因时外部改写 → blocked=external-after-claim，磁盘不动', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'hash-gate-revert.txt');
+    writeFileSync(path, 'base\n');
+
+    await tracker.onTurnStart('gate-r', root);
+    writeFileSync(path, 'mine-A\n');
+    tracker.noteEdit('gate-r', path, root);
+    await tracker.scanTurnEnd('gate-r', root);
+
+    // 第一轮回退走回合合并（合法），随后撤销回退重新挂账：此刻该文件已无
+    // 回合归因（dropTurnFiles 摘掉），但 lastWriteHash 仍记着回合末内容。
+    expect((await tracker.revert('gate-r', root, path)).reverted).toContain(path);
+    expect((await tracker.undoLastRevert('gate-r', root)).length).toBeGreaterThan(0);
+
+    // 回合外外部改写：现态 blob hash 已不是台账记的回合末 hash。
+    writeFileSync(path, 'external-B\n');
+    const result = await tracker.revert('gate-r', root, path);
+
+    expect(result.reverted).not.toContain(path);
+    expect(result.conflicts).toContain(path);
+    expect(result.blocked?.[path]).toBe('external-after-claim');
+    expect(readFileSync(path, 'utf8')).toBe('external-B\n');
+    // 文件仍挂账（未被闸门误摘）。
+    expect((await tracker.list('gate-r', root)).map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('★ 撤销提问的 hash 闸门：无回合归因文件被外部改写 → skipped=external-after-claim', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'hash-gate-undo.txt');
+    writeFileSync(path, 'base\n');
+
+    await tracker.markPrompt('gate-u', root, 'uq-gate');
+    await tracker.onTurnStart('gate-u', root);
+    writeFileSync(path, 'mine-A\n');
+    tracker.noteEdit('gate-u', path, root);
+    await tracker.scanTurnEnd('gate-u', root);
+
+    // 接受摘掉回合归因（lastWriteHash 保留），文件转入 accepted 台账。
+    await tracker.accept('gate-u', root, path);
+    writeFileSync(path, 'external-B\n');
+
+    const preview = await tracker.undoPreview('gate-u', root, 'uq-gate');
+    expect(preview?.files).toEqual([]);
+    // 静默跳过升级为逐文件原因：既解释「为什么不会回退」，也不与
+    // unattributed 双计（退化实现会给出 skipped 缺失 + unattributed=1）。
+    expect(preview?.skipped?.[path]).toBe('external-after-claim');
+    expect(preview?.unattributed).toBe(0);
+
+    await tracker.undoRevert('gate-u', root, 'uq-gate');
+    expect(readFileSync(path, 'utf8')).toBe('external-B\n');
   }, 60000);
 
   it('虚拟协议路径（agent://, artifact://, xd://）不进入变更台账与快照', async () => {
@@ -745,12 +865,14 @@ describe('ChangeTracker 赛马审计口径（auditList）', () => {
     tracker.noteEdit('audit-owner', shared, root);
     await tracker.scanTurnEnd('audit-owner', root);
 
-    // B 会话（Builder 角色）在其 shell 工具窗口内写 shared，另写自己的 own。
+    // B 会话（Builder 角色）在其 shell 工具窗口内写 shared，另写自己的 own
+    //（own 具名 → E3 进保守口径；shared 被 A 持有 → 只进审计口径）。
     await tracker.onTurnStart('audit-builder', root);
-    tracker.noteFileCapable('audit-builder', 'cmd-1', 'in_progress');
+    tracker.noteFileCapable('audit-builder', 'cmd-1', 'in_progress', 'shell');
+    tracker.noteShellPaths('audit-builder', [own], root);
     writeFileSync(shared, 'v3-by-b\n');
     writeFileSync(own, 'b-own\n');
-    tracker.noteFileCapable('audit-builder', 'cmd-1', 'completed');
+    tracker.noteFileCapable('audit-builder', 'cmd-1', 'completed', 'shell');
     await tracker.scanTurnEnd('audit-builder', root);
 
     // 保守口径（变更面板/回退）不变：只认自己的文件，不抢 A 的。
@@ -860,5 +982,2024 @@ describe('ChangeTracker 赛马审计口径（auditList）', () => {
     expect(audited.entries).toEqual(listed);
     expect(audited.entries.find((e) => e.path === accepted)?.status).toBe('accepted');
     expect(audited.widened).toBe(0);
+  }, 60000);
+});
+
+describe('ChangeTracker 精度优先归因（E2/E3/E4）', () => {
+  const root = join(userData, 'work-attribution');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('failed 编辑事件不归因：回合内外部写入也不进清单', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'failed-edit.txt');
+    writeFileSync(path, 'base\n');
+    await tracker.onTurnStart('failed-edit-s', root);
+
+    writeFileSync(path, 'changed\n');
+    tracker.noteEdit('failed-edit-s', path, root, { toolCallId: 't1', status: 'failed' });
+    await tracker.scanTurnEnd('failed-edit-s', root);
+
+    await expect(tracker.list('failed-edit-s', root)).resolves.toEqual([]);
+  }, 60000);
+
+  it('touched 修剪：回合内还原到基线后不再常驻清单（回合后外部写入也不归因）', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'prune-touched.txt');
+    writeFileSync(path, 'base\n');
+    await tracker.onTurnStart('prune-s', root);
+
+    writeFileSync(path, 'changed\n');
+    tracker.noteEdit('prune-s', path, root);
+    // 扫描前又改回基线（AI 自己撤回编辑）。
+    writeFileSync(path, 'base\n');
+    await tracker.scanTurnEnd('prune-s', root);
+
+    // 回合结束后的外部写入：touched/evidence 已被修剪，不得再冒出来。
+    writeFileSync(path, 'external-after\n');
+    await expect(tracker.list('prune-s', root)).resolves.toEqual([]);
+  }, 60000);
+
+  it('疑似分轨（E4）：窗口内无具名路径的写入不进 list，只进 auditList', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'suspect-window.txt');
+    await tracker.onTurnStart('suspect-s', root);
+
+    tracker.noteFileCapable('suspect-s', 'cmd-1', 'in_progress', 'shell');
+    writeFileSync(path, 'shell write\n');
+    tracker.noteFileCapable('suspect-s', 'cmd-1', 'completed', 'shell');
+    await tracker.scanTurnEnd('suspect-s', root);
+
+    expect((await tracker.list('suspect-s', root)).map((e) => e.path)).not.toContain(path);
+    const audited = await tracker.auditList('suspect-s', root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+    expect(audited.widened).toBeGreaterThanOrEqual(1);
+    // E4 条目应带 confidence='suspected'（新增字段）
+    expect(audited.entries.find((e) => e.path === path)?.confidence).toBe('suspected');
+  }, 60000);
+
+  it('shell 具名路径（E3）：窗口内写具名文件进清单', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'shell-named.txt');
+    await tracker.onTurnStart('named-s', root);
+
+    tracker.noteFileCapable('named-s', 'cmd-1', 'in_progress', 'shell');
+    tracker.noteShellPaths('named-s', [path], root);
+    writeFileSync(path, 'named write\n');
+    tracker.noteFileCapable('named-s', 'cmd-1', 'completed', 'shell');
+    await tracker.scanTurnEnd('named-s', root);
+
+    const entries = await tracker.list('named-s', root);
+    expect(entries.map((e) => e.path)).toContain(path);
+    // 有回合归因 → confirmed（E3），行数来自回合 stats。
+    expect(entries.find((e) => e.path === path)?.confidence).toBe('confirmed');
+  }, 60000);
+
+  it('跨会话窗口：别会话 shell 窗口覆盖的写入不被本会话认领', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'cross-window.txt');
+    writeFileSync(path, 'base\n');
+
+    await tracker.onTurnStart('xwin-a', root);
+    tracker.noteFileCapable('xwin-a', 'a1', 'in_progress', 'shell');
+
+    await tracker.onTurnStart('xwin-b', root);
+    tracker.noteFileCapable('xwin-b', 'b1', 'in_progress', 'shell');
+
+    // B 的 shell 写入落在 A 的窗口区间内；A 不得认领。
+    writeFileSync(path, 'b write\n');
+    await tracker.scanTurnEnd('xwin-a', root);
+
+    await expect(tracker.list('xwin-a', root)).resolves.toEqual([]);
+    // 但不能从审计口径消失：被别会话窗口否决的文件降级进 E4 疑似轨，
+    // auditList 仍能宽召回（否则并行写入在审计摘要里静默丢失）。
+    const audited = await tracker.auditList('xwin-a', root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('跨会话窗口 mtime/ctime 对称：保留 mtime 的改写也按 ctime 否决', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'ctime-window.txt');
+    writeFileSync(path, 'base\n');
+
+    // A 的 shell 窗口 + 具名路径：若无跨会话否决，A 会以 E3 认领。
+    await tracker.onTurnStart('ctime-a', root);
+    tracker.noteFileCapable('ctime-a', 'a1', 'in_progress', 'shell');
+    tracker.noteShellPaths('ctime-a', [path], root);
+
+    // B 的并行 shell 窗口（end=null 的在途窗口）。
+    await tracker.onTurnStart('ctime-b', root);
+    tracker.noteFileCapable('ctime-b', 'b1', 'in_progress', 'shell');
+
+    // B 的写入：把 mtime 退回 60s（保留 mtime 的原地改写），ctime 仍为当前。
+    // 只比 mtime 的旧口径会漏过 B 的窗口，把这次外部写入错挂给 A。
+    writeFileSync(path, 'b write\n');
+    const oldTime = new Date(Date.now() - 60_000);
+    utimesSync(path, oldTime, oldTime);
+
+    await tracker.scanTurnEnd('ctime-a', root);
+
+    expect(await tracker.list('ctime-a', root)).toEqual([]);
+    // 但仍要进审计宽召回（降级 E4，只否决不正向认领）。
+    const audited = await tracker.auditList('ctime-a', root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('★ 失败 shell 终态闭合（而非删除）跨会话窗口：执行期间的写入不被别会话认领', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'fail-window.txt');
+    writeFileSync(path, 'base\n');
+
+    // A 的 shell 在途窗口打开后写入；随后命令以非零退出（失败 ≠ 没写过）。
+    await tracker.onTurnStart('failwin-a', root);
+    tracker.noteFileCapable('failwin-a', 'a1', 'in_progress', 'shell');
+    // B 的窗口与 A 重叠，且把该文件当成自己的 shell 具名路径。
+    await tracker.onTurnStart('failwin-b', root);
+    tracker.noteFileCapable('failwin-b', 'b1', 'in_progress', 'shell');
+    tracker.noteShellPaths('failwin-b', [path], root);
+    writeFileSync(path, 'a writes then exits non-zero\n');
+    tracker.noteFileCapable('failwin-a', 'a1', 'failed', 'shell');
+
+    await tracker.scanTurnEnd('failwin-b', root);
+    // A 的失败区间 [start, failure] 必须仍是否决证据：B 不得认领。
+    await expect(tracker.list('failwin-b', root)).resolves.toEqual([]);
+    const audited = await tracker.auditList('failwin-b', root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('★ 回合末扫描在途（快照挂起）时，并发会话不得认领本会话的 shell 写入', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'inflight-scan-race.txt');
+    writeFileSync(path, 'base\n');
+
+    // A / B 同根并行，窗口重叠；A 先写并收尾。
+    await tracker.onTurnStart('inflight-a', root);
+    await tracker.onTurnStart('inflight-b', root);
+    tracker.noteFileCapable('inflight-a', 'a1', 'in_progress', 'shell');
+    tracker.noteShellPaths('inflight-a', [path], root);
+    tracker.noteFileCapable('inflight-b', 'b1', 'in_progress', 'shell');
+    tracker.noteShellPaths('inflight-b', [path], root);
+    writeFileSync(path, 'a shell write\n');
+    tracker.noteFileCapable('inflight-a', 'a1', 'completed', 'shell');
+
+    // 把 A 的回合后快照挂起，模拟大根 add -A 的真实耗时窗口。
+    const originalSnapshot = ShadowGit.prototype.snapshot;
+    let releaseSnapshot!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    let gateReached!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      gateReached = resolve;
+    });
+    let gated = false;
+    const spy = vi
+      .spyOn(ShadowGit.prototype, 'snapshot')
+      .mockImplementation(function (this: ShadowGit, snapRoot: string): Promise<string | null> {
+        if (!gated) {
+          gated = true;
+          gateReached();
+          return gate.then(() => originalSnapshot.call(this, snapRoot));
+        }
+        return originalSnapshot.call(this, snapRoot);
+      });
+
+    let aScan: Promise<void> | undefined;
+    try {
+      aScan = tracker.scanTurnEnd('inflight-a', root);
+      await reached;
+      // A 仍在本回合扫描中（台账尚未落账）：B 的同步仲裁必须仍能看到 A 的
+      // 在途窗口与 pending，不能把 A 的写入挂进自己的清单。
+      await tracker.scanTurnEnd('inflight-b', root);
+      await expect(tracker.list('inflight-b', root)).resolves.toEqual([]);
+      const audited = await tracker.auditList('inflight-b', root);
+      expect(audited.entries.map((e) => e.path)).toContain(path);
+    } finally {
+      releaseSnapshot();
+      await aScan;
+      spy.mockRestore();
+    }
+  }, 60000);
+
+  it('回合 stats 冻结：回合外编辑不增加本对话报告的 adds/dels', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'stats.ts');
+    writeFileSync(path, 'line1\n');
+    await tracker.onTurnStart('stats-s', root);
+
+    writeFileSync(path, 'line1\nline2\n');
+    tracker.noteEdit('stats-s', path, root);
+    await tracker.scanTurnEnd('stats-s', root);
+
+    const first = (await tracker.list('stats-s', root)).find((e) => e.path === path);
+    expect(first?.adds).toBe(1);
+    expect(first?.dels).toBe(0);
+    expect(first?.confidence).toBe('confirmed');
+
+    // 回合外外部编辑：现态 +2 行，但本对话报告仍应冻结在回合口径。
+    writeFileSync(path, 'line1\nline2\nline3\nline4\n');
+    const second = (await tracker.list('stats-s', root)).find((e) => e.path === path);
+    expect(second?.adds).toBe(1);
+    expect(second?.dels).toBe(0);
+  }, 60000);
+
+  it('externalModified：回合落账后的外部编辑被如实标记', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'external-modified.ts');
+    writeFileSync(path, 'alpha\n');
+    await tracker.onTurnStart('extmod-s', root);
+
+    writeFileSync(path, 'alpha-ai\n');
+    tracker.noteEdit('extmod-s', path, root);
+    await tracker.scanTurnEnd('extmod-s', root);
+    expect((await tracker.list('extmod-s', root)).find((e) => e.path === path)?.externalModified).toBe(false);
+
+    writeFileSync(path, 'alpha-external\n');
+    const after = (await tracker.list('extmod-s', root)).find((e) => e.path === path);
+    expect(after?.externalModified).toBe(true);
+  }, 60000);
+
+  it('failed 编辑 + 回合内外部写入：文件不因失败编辑进入清单', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'failed-plus-external.txt');
+    writeFileSync(path, 'base\n');
+    await tracker.onTurnStart('failed-ext-s', root);
+
+    tracker.noteEdit('failed-ext-s', path, root, { toolCallId: 't9', status: 'failed' });
+    writeFileSync(path, 'external\n');
+    await tracker.scanTurnEnd('failed-ext-s', root);
+
+    await expect(tracker.list('failed-ext-s', root)).resolves.toEqual([]);
+  }, 60000);
+
+  it('★ 非 ASCII 路径：E2 直报文件的清单/统计/归因全链路成立', async () => {
+    const tracker = new ChangeTracker();
+    const session = 'unicode-path-s';
+    const path = join(root, '中文变更.ts');
+    writeFileSync(path, 'const a = 1;\n');
+    await tracker.onTurnStart(session, root);
+    // 固定被验证的 git 配置（契约 203）：退化实现（无 -z）在 quotePath=true 下
+    // 用 C-style 引号串做键 —— diffNames 命中失败 → 回合不落账 → touched 被
+    // 当作「已还原」修剪 → list 里整条消失。宿主若全局 quotePath=false 会假绿。
+    execFileSync('git', [
+      '--git-dir',
+      join(userData, 'shadow-git', ShadowGit.repoNameFor(root)),
+      'config',
+      'core.quotePath',
+      'true',
+    ]);
+
+    writeFileSync(path, 'const a = 1;\nconst b = 2;\n');
+    tracker.noteEdit(session, path, root);
+    await tracker.scanTurnEnd(session, root);
+
+    const entry = (await tracker.list(session, root)).find((e) => e.path === path);
+    expect(entry).toBeTruthy();
+    expect(entry?.confidence).toBe('confirmed');
+    expect(entry?.adds).toBe(1);
+    expect(entry?.dels).toBe(0);
+  }, 60000);
+});
+
+describe('ChangeTracker 台账持久化（evidence / suspectTurns / lastWriteHash）', () => {
+  const root = join(userData, 'work-persist-fields');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('新实例装载台账后仍能看到归属证据、疑似轨与回合外改动判定', async () => {
+    const path = join(root, 'persisted.ts');
+    const suspect = join(root, 'persist-suspect.txt');
+    writeFileSync(path, 'one\n');
+    writeFileSync(suspect, 'base\n');
+
+    const writer = new ChangeTracker();
+    await writer.onTurnStart('persist-fields-s', root);
+    writeFileSync(path, 'one\ntwo\n');
+    writer.noteEdit('persist-fields-s', path, root);
+    // E4 疑似轨：工具窗口内写入、但既无事件直报也无 shell 具名路径。
+    writer.noteFileCapable('persist-fields-s', 'cmd-1', 'in_progress', 'shell');
+    writeFileSync(suspect, 'suspect\n');
+    writer.noteFileCapable('persist-fields-s', 'cmd-1', 'completed', 'shell');
+    await writer.scanTurnEnd('persist-fields-s', root);
+
+    // 落盘形态：三张新表都在（evidence / lastWriteHash / suspectTurns）。
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', 'persist-fields-s.json'), 'utf8')) as {
+      evidence?: Record<string, string>;
+      lastWriteHash?: Record<string, string>;
+      suspectTurns?: Array<{ files: string[] }>;
+    };
+    expect(ledger.evidence?.[path]).toBe('E2');
+    expect(typeof ledger.lastWriteHash?.[path]).toBe('string');
+    expect(ledger.suspectTurns?.some((t) => t.files.includes('persist-suspect.txt'))).toBe(true);
+
+    // 换实例（模拟应用重启：内存态全丢，只能凭台账文件恢复）。
+    const reader = new ChangeTracker();
+    const entries = await reader.list('persist-fields-s', root);
+    const entry = entries.find((e) => e.path === path);
+    expect(entry?.confidence).toBe('confirmed');
+    // 回合 stats/lastWriteHash 跨实例可用：落账后未再改 → false。
+    expect(entry?.externalModified).toBe(false);
+    // 疑似轨只进审计口径，保守口径跨实例同样不可见。
+    expect(entries.map((e) => e.path)).not.toContain(suspect);
+    const audited = await reader.auditList('persist-fields-s', root);
+    expect(audited.entries.map((e) => e.path)).toContain(suspect);
+
+    // 回合外外部编辑 → 新实例同样如实标记。
+    writeFileSync(path, 'one\ntwo\nthree\n');
+    const after = await reader.list('persist-fields-s', root);
+    expect(after.find((e) => e.path === path)?.externalModified).toBe(true);
+
+    // 再落盘（accept 会重写台账）：只有 ensureLoaded 真把 evidence/lastWriteHash
+    // 读回了内存，这两个键在重写后才会继续存在（装载时丢弃 → 重写即消失）。
+    await reader.accept('persist-fields-s', root);
+    const rewritten = JSON.parse(readFileSync(join(userData, 'changes', 'persist-fields-s.json'), 'utf8')) as {
+      evidence?: Record<string, string>;
+      lastWriteHash?: Record<string, string>;
+    };
+    expect(rewritten.evidence?.[path]).toBe('E2');
+    expect(typeof rewritten.lastWriteHash?.[path]).toBe('string');
+  }, 60000);
+
+  it('旧台账（无 evidence/lastWriteHash/suspectTurns/turns.stats）按缺省安全降级', async () => {
+    const path = join(root, 'legacy.ts');
+    writeFileSync(path, 'one\n');
+    const writer = new ChangeTracker();
+    await writer.onTurnStart('legacy-fields-s', root);
+    writeFileSync(path, 'one\ntwo\n');
+    writer.noteEdit('legacy-fields-s', path, root);
+    await writer.scanTurnEnd('legacy-fields-s', root);
+
+    // 模拟旧版本台账：保留 baseline/touched，剥掉新表与回合记录（stats 随 turns 一起消失）。
+    const file = join(userData, 'changes', 'legacy-fields-s.json');
+    const legacy = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    delete legacy.evidence;
+    delete legacy.lastWriteHash;
+    delete legacy.suspectTurns;
+    delete legacy.turns;
+    writeFileSync(file, JSON.stringify(legacy));
+
+    const reader = new ChangeTracker();
+    const entry = (await reader.list('legacy-fields-s', root)).find((e) => e.path === path);
+    // 旧台账无回合证据：confidence=legacy，且不臆造 formatting / externalModified。
+    expect(entry?.confidence).toBe('legacy');
+    expect(entry?.formatting).toBeUndefined();
+    expect(entry?.externalModified).toBeUndefined();
+    // 审计宽召回也无从谈起（两条审计轨都缺省为空）。
+    expect((await reader.auditList('legacy-fields-s', root)).widened).toBe(0);
+  }, 60000);
+});
+
+describe('ChangeTracker 纯格式分解（formatting）', () => {
+  const root = join(userData, 'work-formatting');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('安全语言（.ts）纯缩进改动给出 formatting 且语义行数为 0', async () => {
+    const path = join(root, 'fmt.ts');
+    writeFileSync(path, 'const a = 1;\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('fmt-ts', root);
+
+    // 只改行首缩进：行级守卫（trim 后逐行相等）认证为纯格式。内部空白
+    // 改动不再认证（见下方字符串字面量用例）——宁可漏报，不清零。
+    writeFileSync(path, '    const a = 1;\n');
+    tracker.noteEdit('fmt-ts', path, root);
+    await tracker.scanTurnEnd('fmt-ts', root);
+
+    const entry = (await tracker.list('fmt-ts', root)).find((e) => e.path === path);
+    // B：纯格式回合按 0 计（原始 numstat 是 1/1），文件仍保留在清单里。
+    expect(entry?.adds).toBe(0);
+    expect(entry?.dels).toBe(0);
+    expect(entry?.formatting).toEqual({ adds: 1, dels: 1, only: true });
+  }, 60000);
+
+  it('纯空行改动（--ignore-blank-lines）判定为纯格式且语义行数为 0', async () => {
+    const path = join(root, 'fmt-blank.ts');
+    writeFileSync(path, 'const a=1;\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('fmt-blank', root);
+
+    // 只追加一个空行：plain numstat = 1/0，仅 -w 仍报 1/0（-w 不忽略空行），
+    // 必须靠 --ignore-blank-lines 让整条记录缺席才能判成纯格式。
+    writeFileSync(path, 'const a=1;\n\n');
+    tracker.noteEdit('fmt-blank', path, root);
+    await tracker.scanTurnEnd('fmt-blank', root);
+
+    const entry = (await tracker.list('fmt-blank', root)).find((e) => e.path === path);
+    expect(entry?.adds).toBe(0);
+    expect(entry?.dels).toBe(0);
+    expect(entry?.formatting).toEqual({ adds: 1, dels: 0, only: true });
+  }, 60000);
+
+  it('★ 字符串字面量内部空白不算纯格式（行级守卫不得清零语义改动）', async () => {
+    const path = join(root, 'fmt-string.ts');
+    writeFileSync(path, 'const a = "x y";\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('fmt-string', root);
+
+    // -w 会忽略字符串字面量内部的空白（整条 numstat 缺席），但这是**语义**
+    // 改动：行级守卫 trim 后不相等 → 必须保留原始行数且不给 formatting。
+    writeFileSync(path, 'const a = "x  y";\n');
+    tracker.noteEdit('fmt-string', path, root);
+    await tracker.scanTurnEnd('fmt-string', root);
+
+    const entry = (await tracker.list('fmt-string', root)).find((e) => e.path === path);
+    expect(entry?.adds).toBe(1);
+    expect(entry?.dels).toBe(1);
+    expect(entry?.formatting).toBeUndefined();
+  }, 60000);
+
+  it('★ 含引号的变更行即使只改缩进也不清零（行级 trim 无法证明空白不在字面量内）', async () => {
+    const path = join(root, 'fmt-quote-indent.ts');
+    writeFileSync(path, 'const a = "x";\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('fmt-quote-indent', root);
+
+    // 只改行首缩进：trim 后完全相等，但该行含双引号 —— 守卫必须保守拒绝，
+    // 否则字符串字面量内的空白规则会被「缩进恰好在外侧」的样本掩盖。
+    writeFileSync(path, '    const a = "x";\n');
+    tracker.noteEdit('fmt-quote-indent', path, root);
+    await tracker.scanTurnEnd('fmt-quote-indent', root);
+
+    const entry = (await tracker.list('fmt-quote-indent', root)).find((e) => e.path === path);
+    // 退化实现（仅 trim 比较）会给出 0/0 + formatting；本用例必须红。
+    expect(entry?.adds).toBe(1);
+    expect(entry?.dels).toBe(1);
+    expect(entry?.formatting).toBeUndefined();
+  }, 60000);
+
+  it('★ 多回合混合：格式回合按 0 计、语义回合照算（不是简单求和）', async () => {
+    const path = join(root, 'fmt-multi-turn.ts');
+    writeFileSync(path, 'const a = 1;\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fmt-multi-turn';
+
+    // 回合1：纯格式（1/1，fmtOnly）
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, '    const a = 1;\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    // 回合2：新增一行语义内容（1/0）
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, '    const a = 1;\nconst b = 2;\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    // 旧实现直接求和 = 2/1；语义口径 = (0/0) + (1/0) = 1/0。
+    expect(entry?.adds).toBe(1);
+    expect(entry?.dels).toBe(0);
+    expect(entry?.formatting).toBeUndefined(); // 混入语义回合 → 不输出整体 fmt
+  }, 60000);
+
+  it('★ accept 后的已接受条目沿用语义行数（纯格式文件 = 0/0）', async () => {
+    const path = join(root, 'fmt-accept.ts');
+    writeFileSync(path, 'const a = 1;\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fmt-accept';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, '    const a = 1;\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    await tracker.accept(sid, root, path);
+    const accepted = (await tracker.list(sid, root)).find((e) => e.path === path);
+    // 旧实现 accept 用基线 raw diff（1/1）；语义口径必须是 0/0。
+    expect(accepted?.status).toBe('accepted');
+    expect(accepted?.adds).toBe(0);
+    expect(accepted?.dels).toBe(0);
+  }, 60000);
+
+  it('★ 回退预览沿用语义行数（纯格式文件 = 0/0）', async () => {
+    const path = join(root, 'fmt-undo-preview.ts');
+    writeFileSync(path, 'const a = 1;\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fmt-undo-preview';
+    // 真实提问顺序：mark 先于 turn.started 入账（两者都取 nextTurnSeq）。
+    await tracker.markPrompt(sid, root, 'm1');
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, '    const a = 1;\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    const preview = await tracker.undoPreview(sid, root, 'm1');
+    const entry = preview?.files.find((e) => e.path === path);
+    // 旧实现 undoPreview 直接用 mark→现态 raw diff（1/1）；语义口径必须是 0/0。
+    expect(entry?.adds).toBe(0);
+    expect(entry?.dels).toBe(0);
+  }, 60000);
+
+  it('★ 混合文件（格式行 + 语义行）不输出任何格式分解', async () => {
+    const path = join(root, 'fmt-mixed.ts');
+    writeFileSync(path, 'const a = 1;\nconst b = 2;\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('fmt-mixed', root);
+
+    // 第 1 行纯缩进、第 2 行改内容。plain = 2/2，忽略类 numstat 仍报 1/1。
+    // 旧实现用 2-1 合成出 fmtAdds=1/fmtDels=1（两次总数相减，不是可归因 hunk）。
+    writeFileSync(path, 'const   a   =   1;\nconst b = 3;\n');
+    tracker.noteEdit('fmt-mixed', path, root);
+    await tracker.scanTurnEnd('fmt-mixed', root);
+
+    const entry = (await tracker.list('fmt-mixed', root)).find((e) => e.path === path);
+    expect(entry?.adds).toBe(2);
+    expect(entry?.dels).toBe(2);
+    expect(entry?.formatting).toBeUndefined();
+
+    // 冻结口径同样不得出现合成值（缺省 = 未知，不是 0）。
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', 'fmt-mixed.json'), 'utf8')) as {
+      turns: { stats: Record<string, Record<string, unknown>> }[];
+    };
+    const stat = ledger.turns[0]!.stats['fmt-mixed.ts']!;
+    expect(stat.fmtAdds).toBeUndefined();
+    expect(stat.fmtDels).toBeUndefined();
+    expect(stat.fmtOnly).toBeUndefined();
+  }, 60000);
+
+  it('不安全语言（.py）缩进改动不臆造 formatting（语言闸门）', async () => {
+    const path = join(root, 'indent.py');
+    writeFileSync(path, 'print(1)\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('fmt-py', root);
+
+    writeFileSync(path, '    print(1)\n');
+    tracker.noteEdit('fmt-py', path, root);
+    await tracker.scanTurnEnd('fmt-py', root);
+
+    const entry = (await tracker.list('fmt-py', root)).find((e) => e.path === path);
+    // 改动本身被识别（1 add / 1 del），但语言不安全 → 不得给出 fmt 字段。
+    expect(entry?.adds).toBe(1);
+    expect(entry?.dels).toBe(1);
+    expect(entry?.formatting).toBeUndefined();
+  }, 60000);
+
+  it('★ `-w` numstat 调用失败（ok=false）时不得把 .ts 改动臆造成纯格式', async () => {
+    const path = join(root, 'fmt-wfail.ts');
+    writeFileSync(path, 'const a = 1;\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('fmt-wfail', root);
+
+    writeFileSync(path, 'const b = 2;\n');
+    tracker.noteEdit('fmt-wfail', path, root);
+
+    // 非 -w 调用成功（1 增 1 删）证明 git 本身可用；-w 调用则**失败**（ok=false）。
+    // 旧实现只看非 -w 是否非空（semanticKnown），会把失败后的空 sem 读成
+    // 「语义无变化」→ 臆造 fmtOnly=true；修复后必须保持 fmt 缺省。
+    const spy = vi.spyOn(ShadowGit.prototype, 'diffNumstatBetweenChecked').mockImplementation(async (...args) => {
+      const opts = args[4];
+      if (opts?.ignoreWhitespace) {
+        return { ok: false, changes: new Map<string, { adds: number; dels: number }>() };
+      }
+      return { ok: true, changes: new Map([['fmt-wfail.ts', { adds: 1, dels: 1 }]]) };
+    });
+    try {
+      await tracker.scanTurnEnd('fmt-wfail', root);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const entry = (await tracker.list('fmt-wfail', root)).find((e) => e.path === path);
+    // 改动本身照常可见（非 -w 统计可信），但 `-w` 结果不可知 → 零格式分解。
+    expect(entry?.adds).toBe(1);
+    expect(entry?.dels).toBe(1);
+    expect(entry?.formatting).toBeUndefined();
+
+    // 落账的回合统计同样不得带 fmt 字段（视图层的 formatting 由它聚合而来）。
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', 'fmt-wfail.json'), 'utf8')) as {
+      turns: { stats: Record<string, Record<string, unknown>> }[];
+    };
+    const stat = ledger.turns[0]!.stats['fmt-wfail.ts']!;
+    expect(stat.fmtAdds).toBeUndefined();
+    expect(stat.fmtDels).toBeUndefined();
+    expect(stat.fmtOnly).toBeUndefined();
+  }, 60000);
+});
+
+describe('ChangeTracker 归因生命周期与台账卫生（P0 审核修复）', () => {
+  const root = join(userData, 'work-attribution-lifecycle');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('in_progress 直报后工具失败：归属被回收，回合内外部写入不归因', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'revoke-failed.ts');
+    writeFileSync(path, 'base\n');
+    await tracker.onTurnStart('revoke-s', root);
+
+    writeFileSync(path, 'ai write\n');
+    tracker.noteEdit('revoke-s', path, root, { toolCallId: 't1', status: 'in_progress' });
+    // 同一工具随后失败（upsert 生命周期）：乐观归属必须被精确回收。
+    tracker.noteEdit('revoke-s', path, root, { toolCallId: 't1', status: 'failed' });
+    await tracker.scanTurnEnd('revoke-s', root);
+
+    await expect(tracker.list('revoke-s', root)).resolves.toEqual([]);
+  }, 60000);
+
+  it('多回合统计按本对话累计（不是只取最新回合）', async () => {
+    const path = join(root, 'multi-turn.ts');
+    writeFileSync(path, 'l1\n');
+    const tracker = new ChangeTracker();
+
+    await tracker.onTurnStart('multi-stats-s', root);
+    writeFileSync(path, 'l1\nl2\n');
+    tracker.noteEdit('multi-stats-s', path, root);
+    await tracker.scanTurnEnd('multi-stats-s', root);
+
+    await tracker.onTurnStart('multi-stats-s', root);
+    writeFileSync(path, 'l1\nl2\nl3\nl4\n');
+    tracker.noteEdit('multi-stats-s', path, root);
+    await tracker.scanTurnEnd('multi-stats-s', root);
+
+    // 回合1 +1、回合2 +2 → 本对话累计 +3（旧实现只报最新回合的 +2）。
+    const entry = (await tracker.list('multi-stats-s', root)).find((e) => e.path === path);
+    expect(entry?.adds).toBe(3);
+    expect(entry?.dels).toBe(0);
+  }, 60000);
+
+  it('diffStat 不可信（基线悬空）时不修剪 touched：合法变更不被静默清账', async () => {
+    const sid = 'untrusted-prune-s';
+    const path = join(root, 'untrusted-prune.txt');
+    writeFileSync(path, 'base\n');
+    const writer = new ChangeTracker();
+    await writer.onTurnStart(sid, root);
+    writeFileSync(path, 'changed\n');
+    writer.noteEdit(sid, path, root);
+    await writer.scanTurnEnd(sid, root);
+
+    // 模拟影子库被销毁：基线 hash 悬空，且去掉回合记录（touched-only 类，
+    // 正是修剪会动的那一类）。
+    const file = join(userData, 'changes', `${sid}.json`);
+    const ledger = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    ledger.baselineHash = '0'.repeat(40);
+    delete ledger.turns;
+    writeFileSync(file, JSON.stringify(ledger));
+
+    const reader = new ChangeTracker();
+    await reader.scanTurnEnd(sid, root); // 无 pending，走基线扫描 + 修剪
+
+    const after = JSON.parse(readFileSync(file, 'utf8')) as { touched?: Record<string, number> };
+    expect(after.touched?.[path]).toBeTypeOf('number');
+  }, 60000);
+
+  it('丢失终态事件的跨会话窗口不跨回合永久压制归因', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'stale-window.txt');
+    writeFileSync(path, 'base\n');
+
+    // A 打开 shell 窗口但终态事件丢失（end=null），随后回合结束。
+    await tracker.onTurnStart('stale-a', root);
+    tracker.noteFileCapable('stale-a', 'a1', 'in_progress', 'shell');
+    await tracker.scanTurnEnd('stale-a', root);
+
+    // B 之后的 E3 写入：不该再被 A 的孤儿窗口压制。
+    await tracker.onTurnStart('stale-b', root);
+    tracker.noteFileCapable('stale-b', 'b1', 'in_progress', 'shell');
+    tracker.noteShellPaths('stale-b', [path], root);
+    writeFileSync(path, 'b write\n');
+    tracker.noteFileCapable('stale-b', 'b1', 'completed', 'shell');
+    await tracker.scanTurnEnd('stale-b', root);
+
+    expect((await tracker.list('stale-b', root)).map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('旧台账的非规范路径键在首次访问时归一：同一文件不产生双行', async () => {
+    const sid = 'legacy-canon-s';
+    const path = join(root, 'legacy-canon.txt');
+    writeFileSync(path, 'base\n');
+    const writer = new ChangeTracker();
+    await writer.onTurnStart(sid, root);
+    writeFileSync(path, 'changed\n');
+    writer.noteEdit(sid, path, root);
+    await writer.scanTurnEnd(sid, root);
+
+    // 模拟旧台账里同一文件的两种等价形态（正斜杠 + `.` 段）。
+    const file = join(userData, 'changes', `${sid}.json`);
+    const ledger = JSON.parse(readFileSync(file, 'utf8')) as {
+      touched: Record<string, number>;
+      evidence?: Record<string, string>;
+      lastWriteHash?: Record<string, string>;
+    };
+    const legacyKey = `${root}/./legacy-canon.txt`;
+    ledger.touched[legacyKey] = ledger.touched[path] ?? Date.now();
+    if (ledger.evidence?.[path]) ledger.evidence[legacyKey] = ledger.evidence[path];
+    if (ledger.lastWriteHash?.[path]) ledger.lastWriteHash[legacyKey] = ledger.lastWriteHash[path];
+    writeFileSync(file, JSON.stringify(ledger));
+
+    const reader = new ChangeTracker();
+    const entries = (await reader.list(sid, root)).filter((e) => e.path === path);
+    expect(entries).toHaveLength(1);
+  }, 60000);
+
+  it('undoRevert 等待在途换根：不对即将清账的旧台账动手', async () => {
+    const sid = 'undo-rebind-s';
+    const path = join(root, 'undo-rebind.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart(sid, root);
+    await tracker.markPrompt(sid, root, 'm1');
+    writeFileSync(path, 'ai write\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    // 换根在途（running=false → clearState 后不重建）。
+    const rebind = tracker.rebindRoot(sid, join(root, 'elsewhere'), false);
+    // 不 await rebind：undoRevert 必须自己等在途链。
+    const result = await tracker.undoRevert(sid, root, 'm1');
+    await rebind;
+
+    expect(result.reverted).toEqual([]);
+    // 旧台账已被换根清掉，文件不应被回退。
+    expect(readFileSync(path, 'utf8')).toBe('ai write\n');
+  }, 60000);
+
+  it('list() 的 detailed diff 走 5s 单飞缓存：连续轮询不重复 spawn', async () => {
+    const sid = 'detailed-cache-s';
+    const path = join(root, 'detailed-cache.ts');
+    writeFileSync(path, 'a\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'a\nb\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    const spy = vi.spyOn(ShadowGit.prototype, 'diffStatDetailed');
+    try {
+      const first = await tracker.list(sid, root);
+      const second = await tracker.list(sid, root);
+      expect(first).toEqual(second);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60000);
+
+  it('★ CRLF-only 改写：回合统计与 diffStat 同口径（忽略行尾 CR）', async () => {
+    const sid = 'crlf-eol-s';
+    const path = join(root, 'crlf-eol.txt');
+    writeFileSync(path, 'line one\nline two\nline three\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart(sid, root);
+
+    // 语义零变化，只把 LF 换成 CRLF（外部工具/autocrlf 的典型整文件翻转）。
+    writeFileSync(path, 'line one\r\nline two\r\nline three\r\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    // 冻结回合统计必须为 0/0：去掉 --ignore-cr-at-eol 后这里会报 3/3。
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+      turns?: Array<{ stats?: Record<string, { adds: number; dels: number }> }>;
+    };
+    const frozen = ledger.turns?.[0]?.stats?.['crlf-eol.txt'];
+    expect(frozen).toBeTruthy();
+    expect(frozen?.adds).toBe(0);
+    expect(frozen?.dels).toBe(0);
+
+    // list() 若仍展示该文件（diffStat 通常已滤除纯 EOL 的 M），行数也必须为 0。
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    if (entry) {
+      expect(entry.adds).toBe(0);
+      expect(entry.dels).toBe(0);
+    }
+  }, 60000);
+
+  it('★ 回合末 raw diff 失败：afterHash 不可知，不臆造 externalModified', async () => {
+    const sid = 'raw-fail-s';
+    const path = join(root, 'raw-fail.txt');
+    writeFileSync(path, 'alpha\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart(sid, root);
+
+    writeFileSync(path, 'alpha\nbeta\n');
+    tracker.noteEdit(sid, path, root);
+
+    // 模拟回合末 `git diff --raw` 失败：没有任何 raw 条目（afterHash 未知）。
+    const spy = vi.spyOn(ShadowGit.prototype, 'diffRawBetween').mockResolvedValue(new Map());
+    try {
+      await tracker.scanTurnEnd(sid, root);
+    } finally {
+      spy.mockRestore();
+    }
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry).toBeTruthy();
+    // 旧行为会走 existsSync → 文件在 → 误报 true；不可知时必须留空。
+    expect(entry?.externalModified).toBeUndefined();
+  }, 60000);
+
+  it('★ 失败的 shell 工具不留跨会话写窗口：别会话仍能认领', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'failed-intent-shared.txt');
+    writeFileSync(path, 'base\n');
+
+    // A 的 shell 先进入在途、随后失败：在途 intent 必须被清掉。
+    await tracker.onTurnStart('intent-a', root);
+    tracker.noteFileCapable('intent-a', 'a1', 'in_progress', 'shell');
+    tracker.noteFileCapable('intent-a', 'a1', 'failed', 'shell');
+
+    // B 在同一时间窗口内成功写入并具名 → 必须归 B（A 的失败 intent 不得压制）。
+    await tracker.onTurnStart('intent-b', root);
+    tracker.noteFileCapable('intent-b', 'b1', 'in_progress', 'shell');
+    tracker.noteShellPaths('intent-b', [path], root);
+    writeFileSync(path, 'b write\n');
+    tracker.noteFileCapable('intent-b', 'b1', 'completed', 'shell');
+    await tracker.scanTurnEnd('intent-b', root);
+
+    expect((await tracker.list('intent-b', root)).map((e) => e.path)).toContain(path);
+
+    // A 自己的失败回合也不认领该文件。
+    await tracker.scanTurnEnd('intent-a', root);
+    expect(await tracker.list('intent-a', root)).toEqual([]);
+  }, 60000);
+});
+
+/**
+ * P4：失败与不可知状态不得留下/销毁归因证据。
+ *
+ * 真实引擎的通用收卡终态帧只有 {turnId,toolCallId,status,content}（Claude）
+ * 或 {toolCallId,text}（Kimi）—— 没有 toolKind/toolName/title/command。旧实现
+ * 把所有收口都挂在 windowKind/command/editish 门上，这些终态帧整段跳过：
+ * in_progress 登记的 shell 具名路径与 E2 归属永久残留，同回合另一成功 shell
+ * 打开 allowUnattributed 后，失败命令点名的文件会以 E3 错挂进清单。
+ *
+ * 下面的集成用例**走真实帧序**（SessionManager.onEngineEvent → tool.upsert），
+ * 只驱动 changes 的回合生命周期，不启动适配器/渲染层。
+ */
+describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁证据）', () => {
+  const root = join(userData, 'work-terminal');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  /** 与 SessionManager.turnRetry.test.ts 同款最小桩；本路径只碰 changes/消息折叠。 */
+  function makeSM(): SessionManager {
+    return new SessionManager(
+      {
+        get: () => ({
+          notifications: {},
+          workspaces: [],
+          // 构造器把 settings.shadowGit 灌进 ShadowGit.limits（整体覆盖默认值）——
+          // 缺省会让 minFreeBytes=undefined → 所有快照都被「磁盘不足」跳过。
+          shadowGit: {
+            maxFiles: 200_000,
+            maxBytes: 4 * 1024 ** 3,
+            minFreeBytes: 0,
+            maxRepoBytes: 2 * 1024 ** 3,
+            allowDriveRoot: false,
+          },
+        }),
+      } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+  }
+
+  function injectSession(sm: SessionManager, id: string, engine: EngineId, cwd: string): void {
+    (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+      meta: {
+        id,
+        engine,
+        title: id,
+        cwd,
+        chatMode: 'chat',
+        modelId: 'glm',
+        permissionMode: 'default',
+        planMode: false,
+        status: 'idle',
+        createdAt: 1,
+        updatedAt: 1,
+        pinned: false,
+      } as SessionMeta,
+      adapter: null,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+  }
+
+  const emit = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
+    (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent(sessionId, event);
+
+  const changesOf = (sm: SessionManager): ChangeTracker =>
+    (sm as unknown as { changes: ChangeTracker }).changes;
+
+  it('noteToolTerminal 按 toolCallId 撤销具名 shell 路径：失败命令点名的文件不进 list', async () => {
+    const sid = 'terminal-unit-e3';
+    const path = join(root, 'terminal-e3.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart(sid, root);
+
+    tracker.noteFileCapable(sid, 't1', 'in_progress', 'shell');
+    tracker.noteShellPaths(sid, [path], root, { toolCallId: 't1' });
+    writeFileSync(path, 'changed\n');
+    // 真实终态帧等价调用：没有 kind/command，只有 toolCallId + status。
+    tracker.noteToolTerminal(sid, 't1', 'failed');
+
+    await tracker.scanTurnEnd(sid, root);
+    expect(await tracker.list(sid, root)).toEqual([]);
+    const audit = await tracker.auditList(sid, root);
+    expect(audit.entries.map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('真实帧序（Claude）：失败 shell 的终态帧无 toolKind/command 也能回收 E3', async () => {
+    const sid = 'terminal-frame-e3';
+    const path = join(root, 'g.txt');
+    writeFileSync(path, 'x\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'claude', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+
+    emit(sm, sid, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 't1',
+      toolKind: 'execute',
+      status: 'in_progress',
+      content: { command: "sed -i 's/x/y/' g.txt" },
+    } as unknown as EngineEvent);
+    writeFileSync(path, 'y\n');
+    // 通用收卡终态帧：只有 toolCallId/status/content.text。
+    emit(sm, sid, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 't1',
+      status: 'failed',
+      content: { text: 'exit 1' },
+    } as unknown as EngineEvent);
+
+    await changes.scanTurnEnd(sid, root);
+    expect(await changes.list(sid, root)).toEqual([]);
+    const audit = await changes.auditList(sid, root);
+    expect(audit.entries.map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('真实帧序（Claude）：失败编辑的终态帧无 toolKind/title 也能回收 E2 归属', async () => {
+    const sid = 'terminal-frame-e2';
+    const path = join(root, 'e.ts');
+    writeFileSync(path, 'base\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'claude', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+
+    emit(sm, sid, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 't2',
+      toolKind: 'edit',
+      title: 'Edit',
+      status: 'in_progress',
+      content: { diff: { path: 'e.ts' } },
+    } as unknown as EngineEvent);
+    writeFileSync(path, 'ai write\n');
+    emit(sm, sid, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 't2',
+      status: 'failed',
+      content: { text: 'permission denied' },
+    } as unknown as EngineEvent);
+
+    await changes.scanTurnEnd(sid, root);
+    expect(await changes.list(sid, root)).toEqual([]);
+  }, 60000);
+
+  it('匿名工具事件用稳定键：终态能关闭 in_progress 留下的开放 intent', async () => {
+    const sid = 'terminal-anonymous';
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart(sid, root);
+
+    tracker.noteFileCapable(sid, undefined, 'in_progress', 'shell');
+    tracker.noteFileCapable(sid, undefined, 'completed', 'shell');
+
+    const intents = (tracker as unknown as {
+      writeIntents: Map<string, { sessionId: string; end: number | null }>;
+    }).writeIntents;
+    const mine = [...intents.values()].filter((i) => i.sessionId === sid);
+    // 随机键会留下 2 条（其中 in_progress 那条 end=null 永不关闭）。
+    expect(mine).toHaveLength(1);
+    expect(mine[0]?.end).not.toBeNull();
+  }, 60000);
+
+  it('★ 回合末 raw diff 失败（afterHash 不可知）：保留上一条 lastWriteHash，不销毁回退闸门', async () => {
+    const sid = 'terminal-hash-keep';
+    const path = join(root, 'hash-keep.txt');
+    writeFileSync(path, 'one\n');
+    const tracker = new ChangeTracker();
+
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'one\ntwo\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+    const readHash = (): string | undefined =>
+      (JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+        lastWriteHash?: Record<string, string>;
+      }).lastWriteHash?.[path];
+    const first = readHash();
+    expect(typeof first).toBe('string');
+
+    // 第二回合：raw diff 抖动（空 Map → afterHashKnown=false）。
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'one\ntwo\nthree\n');
+    tracker.noteEdit(sid, path, root);
+    const spy = vi.spyOn(ShadowGit.prototype, 'diffRawBetween').mockResolvedValue(new Map());
+    try {
+      await tracker.scanTurnEnd(sid, root);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 旧实现 delete → undefined；不可知时必须保留旧值（保守拦截）。
+    expect(readHash()).toBe(first);
+  }, 60000);
+});
+
+describe('ChangeTracker E2 内容回执（预测-实际精确校验）', () => {
+  const root = join(userData, 'work-receipts');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('★ 同回合同一文件多次编辑按事件顺序链式应用', async () => {
+    const path = join(root, 'chain.txt');
+    writeFileSync(path, 'a\nb\nc\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-chain';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'a\nX\nY\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'r1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'r1', kind: 'replace', oldText: 'b', newText: 'X' },
+    });
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'r2',
+      status: 'completed',
+      receipt: { path, toolCallId: 'r2', kind: 'replace', oldText: 'c', newText: 'Y' },
+    });
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    // 链式实现：base(a/b/c) → b→X → c→Y = a/X/Y。只应用最后一条的实现会 mismatch。
+    expect(entry?.verified).toBe(true);
+  }, 60000);
+
+  it('★ 同一工具后续终态帧不带 diff：不得把已绑定的回执链标成 receiptless', async () => {
+    const path = join(root, 'terminal-no-diff.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-terminal-frame';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'written\n');
+    // tool_use 帧：带内容回执。
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'w1',
+      status: 'in_progress',
+      receipt: { path, toolCallId: 'w1', kind: 'full', newText: 'written\n' },
+    });
+    // tool_result 终态帧：只带 text（Claude 普通收卡不带 diff）。
+    tracker.noteEdit(sid, path, root, { toolCallId: 'w1', status: 'completed' });
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry?.verified).toBe(true);
+  }, 60000);
+
+  it('★ 回执内容与实际写盘不符 → 降审计（不进主清单、不冒认 success）', async () => {
+    const path = join(root, 'mismatch.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-mismatch';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'actual-written\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'w1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'w1', kind: 'full', newText: 'predicted-content\n' },
+    });
+    await tracker.scanTurnEnd(sid, root);
+
+    const listed = await tracker.list(sid, root);
+    expect(listed.map((e) => e.path)).not.toContain(path);
+    const audited = await tracker.auditList(sid, root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+    expect(audited.widened).toBeGreaterThan(0);
+    // 本回合新挂上的 touched/evidence 已被回收（文件不能继续留在回退轨）。
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+      touched?: Record<string, unknown>;
+      evidence?: Record<string, unknown>;
+    };
+    expect(ledger.touched?.[path]).toBeUndefined();
+    expect(ledger.evidence?.[path]).toBeUndefined();
+  }, 60000);
+
+  it('★ 回执只绑定 content.diff.path：locations 的其它路径不得被误判 mismatch', async () => {
+    const a = join(root, 'bind-a.txt');
+    const b = join(root, 'bind-b.txt');
+    writeFileSync(a, 'a-base\n');
+    writeFileSync(b, 'b-base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-bind';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(a, 'a-written\n');
+    writeFileSync(b, 'b-written\n');
+    // A 的回执正确；B 以 locations 上报，但 receipt.path 仍指向 A（不得绑定到 B）。
+    tracker.noteEdit(sid, a, root, {
+      toolCallId: 't1',
+      status: 'completed',
+      receipt: { path: a, toolCallId: 't1', kind: 'full', newText: 'a-written\n' },
+    });
+    tracker.noteEdit(sid, b, root, {
+      toolCallId: 't1',
+      status: 'completed',
+      receipt: { path: a, toolCallId: 't1', kind: 'full', newText: 'a-written\n' },
+    });
+    await tracker.scanTurnEnd(sid, root);
+
+    const entries = await tracker.list(sid, root);
+    expect(entries.find((e) => e.path === a)?.verified).toBe(true);
+    // B 无回执 → verified=false，但仍进主清单（不能因“回执指向别处”被丢弃）。
+    expect(entries.find((e) => e.path === b)?.verified).toBe(false);
+  }, 60000);
+
+  it('无回执的引擎（opencode/codex/MultiEdit）保持可见但 verified=false', async () => {
+    const path = join(root, 'no-receipt.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-none';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'changed\n');
+    tracker.noteEdit(sid, path, root, { toolCallId: 'e1', status: 'completed' });
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry).toBeTruthy();
+    expect(entry?.verified).toBe(false);
+  }, 60000);
+
+  it('★ CRLF：回执 LF、磁盘写 CRLF 仍按原始字节候选精确匹配', async () => {
+    const path = join(root, 'crlf.txt');
+    writeFileSync(path, 'a\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-crlf';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'a\r\nX\r\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'w1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'w1', kind: 'full', newText: 'a\nX\n' },
+    });
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry?.verified).toBe(true);
+  }, 60000);
+
+  it('★ 未具名 shell 窗口命中 → unknown（不降级、不 mismatch）', async () => {
+    const path = join(root, 'unnamed-shell.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-unnamed-shell';
+    await tracker.onTurnStart(sid, root);
+    tracker.noteFileCapable(sid, 'sh1', 'in_progress', 'shell');
+    writeFileSync(path, 'actual\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'w1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'w1', kind: 'full', newText: 'predicted\n' },
+    });
+    tracker.noteFileCapable(sid, 'sh1', 'completed', 'shell');
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry).toBeTruthy();
+    expect(entry?.verified).toBe(false);
+    // 不降审计：没有其它具名证据，但未具名 shell 让校验只能 unknown。
+    const audited = await tracker.auditList(sid, root);
+    expect(audited.widened).toBe(0);
+  }, 60000);
+
+  it('★ 具名 shell 窗口命中 → mismatch 降级 E3 保留（不回退轨、不进 eventFiles）', async () => {
+    const path = join(root, 'named-shell.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-named-shell';
+    await tracker.onTurnStart(sid, root);
+    tracker.noteFileCapable(sid, 'sh1', 'in_progress', 'shell');
+    tracker.noteShellPaths(sid, [path], root, { toolCallId: 'sh1' });
+    writeFileSync(path, 'actual\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'w1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'w1', kind: 'full', newText: 'predicted\n' },
+    });
+    tracker.noteFileCapable(sid, 'sh1', 'completed', 'shell');
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry).toBeTruthy();
+    expect(entry?.verified).toBe(false);
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+      turns?: { files: string[]; eventFiles?: string[]; stats?: Record<string, { tier?: string }> }[];
+    };
+    expect(ledger.turns?.[0]?.files).toContain('named-shell.txt');
+    expect(ledger.turns?.[0]?.eventFiles ?? []).not.toContain('named-shell.txt');
+    expect(ledger.turns?.[0]?.stats?.['named-shell.txt']?.tier).toBe('E3');
+  }, 60000);
+
+  it('★ 具名 shell 但文件已被别会话台账持有 → 不进 mine', async () => {
+    const root2 = join(userData, 'work-receipts-e3-other');
+    mkdirSync(root2, { recursive: true });
+    const path = join(root2, 'shared.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+
+    // 另一会话先写并落账，持有该 rel。
+    await tracker.onTurnStart('receipt-e3-other', root2);
+    writeFileSync(path, 'other\n');
+    tracker.noteEdit('receipt-e3-other', path, root2);
+    await tracker.scanTurnEnd('receipt-e3-other', root2);
+
+    const sid = 'receipt-e3-mine';
+    await tracker.onTurnStart(sid, root2);
+    tracker.noteFileCapable(sid, 'sh1', 'in_progress', 'shell');
+    tracker.noteShellPaths(sid, [path], root2, { toolCallId: 'sh1' });
+    writeFileSync(path, 'mine\n');
+    tracker.noteEdit(sid, path, root2, {
+      toolCallId: 'w1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'w1', kind: 'full', newText: 'predicted\n' },
+    });
+    tracker.noteFileCapable(sid, 'sh1', 'completed', 'shell');
+    await tracker.scanTurnEnd(sid, root2);
+
+    // ledgeredByOther → mismatch 只能进审计，不得挂进本会话回退轨。
+    expect((await tracker.list(sid, root2)).map((e) => e.path)).not.toContain(path);
+    const audited = await tracker.auditList(sid, root2);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+  }, 60000);
+
+  it('★ 链尾回执来自失败工具 → unknown（失败工具可能成功写过盘，不得 mismatch）', async () => {
+    const path = join(root, 'failed-receipt.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-failed';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'right\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'b1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'b1', kind: 'full', newText: 'right\n' },
+    });
+    writeFileSync(path, 'wrong\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'a1',
+      status: 'in_progress',
+      receipt: { path, toolCallId: 'a1', kind: 'full', newText: 'wrong\n' },
+    });
+    tracker.noteEdit(sid, path, root, { toolCallId: 'a1', status: 'failed' });
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry).toBeTruthy();
+    expect(entry?.verified).toBe(false);
+  }, 60000);
+
+  it('回执 + 无回执写者并存 / opaque 写者 → unknown 不降级', async () => {
+    const path = join(root, 'receiptless.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'receipt-mixed';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'changed\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'w1',
+      status: 'completed',
+      receipt: { path, toolCallId: 'w1', kind: 'full', newText: 'changed\n' },
+    });
+    // 同 rel 还有一个没有回执的成功写者（例如 MultiEdit）。
+    tracker.noteEdit(sid, path, root, { toolCallId: 'e2', status: 'completed' });
+    await tracker.scanTurnEnd(sid, root);
+    let entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    expect(entry).toBeTruthy();
+    expect(entry?.verified).toBe(false);
+
+    const path2 = join(root, 'opaque.txt');
+    writeFileSync(path2, 'base2\n');
+    const sid2 = 'receipt-opaque';
+    await tracker.onTurnStart(sid2, root);
+    writeFileSync(path2, 'changed2\n');
+    tracker.noteEdit(sid2, path2, root, {
+      toolCallId: 'w2',
+      status: 'completed',
+      receipt: { path: path2, toolCallId: 'w2', kind: 'full', newText: 'changed2\n' },
+    });
+    // 子代理任务 / 无路径编辑：整回合 E2 回执链不可信。
+    tracker.noteOpaqueWrite(sid2);
+    await tracker.scanTurnEnd(sid2, root);
+    entry = (await tracker.list(sid2, root)).find((e) => e.path === path2);
+    expect(entry).toBeTruthy();
+    expect(entry?.verified).toBe(false);
+  }, 60000);
+});
+
+describe('gitBlobHashHex（按 afterHash 长度选算法）', () => {
+  it('sha1 / sha256 已知向量', () => {
+    const bytes = Buffer.from('hello\n', 'utf8');
+    expect(gitBlobHashHex(bytes, 'sha1')).toBe('ce013625030ba8dba906f756967f9e9ca394464a');
+    expect(gitBlobHashHex(bytes, 'sha256')).toBe('2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4');
+  });
+});
+
+describe('ChangeTracker 回合序号（turnSeq）', () => {
+  const root = join(userData, 'work-turn-seq');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  const readLedger = (sid: string): {
+    marks?: { messageId: string; ts: number; turnSeq?: number }[];
+    turns?: { ts: number; turnSeq?: number; files: string[] }[];
+    nextTurnSeq?: number;
+    touched?: Record<string, number>;
+    lastWriteHash?: Record<string, string>;
+  } => JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as never;
+
+  it('onTurnStart / markPrompt / scanTurnEnd 同步分配并持久化单调序号', async () => {
+    const path = join(root, 'seq.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'turn-seq-basic';
+    await tracker.markPrompt(sid, root, 'm1'); // 正常提问：mark 先于回合
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v1\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    let ledger = readLedger(sid);
+    expect(ledger.marks?.[0]?.turnSeq).toBe(1);
+    expect(ledger.turns?.[0]?.turnSeq).toBe(1);
+    expect(ledger.nextTurnSeq).toBeGreaterThanOrEqual(2);
+
+    // 新进程（重新载入台账）第二回合必须拿到 2（不得回到 1）。
+    const reloaded = new ChangeTracker();
+    await reloaded.onTurnStart(sid, root);
+    writeFileSync(path, 'v2\n');
+    reloaded.noteEdit(sid, path, root);
+    await reloaded.scanTurnEnd(sid, root);
+    ledger = readLedger(sid);
+    expect(ledger.turns?.[1]?.turnSeq).toBe(2);
+  }, 60000);
+
+  it('★ 普通 markPrompt 永不借用运行中的 pending（即使 pending 未闭合）；steer 显式共享才借', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'turn-seq-normal-running';
+    await tracker.onTurnStart(sid, root); // seq=1, next=2
+    // 普通提问不传 shareRunningTurn：必须取 nextTurnSeq=2（借用 pending
+    // 的实现会得 1 —— 若上一回合扫描在途，undo 会多撤一回合）。
+    await tracker.markPrompt(sid, root, 'normal');
+    expect(readLedger(sid).marks?.[0]?.turnSeq).toBe(2);
+
+    const sid2 = 'turn-seq-steer-running';
+    await tracker.onTurnStart(sid2, root); // seq=1
+    // steer 显式共享运行回合：mark 属于当前运行回合。
+    await tracker.markPrompt(sid2, root, 'steer', { shareRunningTurn: true });
+    expect(readLedger(sid2).marks?.[0]?.turnSeq).toBe(1);
+  }, 60000);
+
+  it('★ noteTurnEnded 后 markPrompt 不复用已结束回合的 seq（普通/steer 一律取 nextTurnSeq）', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'turn-seq-closed';
+    await tracker.onTurnStart(sid, root); // seq=1, next=2
+    tracker.noteTurnEnded(sid);
+    await tracker.markPrompt(sid, root, 'steer-after-end', { shareRunningTurn: true });
+    expect(readLedger(sid).marks?.[0]?.turnSeq).toBe(2);
+
+    const sid2 = 'turn-seq-closed-normal';
+    await tracker.onTurnStart(sid2, root); // seq=1, next=2
+    tracker.noteTurnEnded(sid2);
+    // 普通提问（不传 shareRunningTurn）在 pending 闭合后同样取 nextTurnSeq。
+    await tracker.markPrompt(sid2, root, 'normal-after-end');
+    expect(readLedger(sid2).marks?.[0]?.turnSeq).toBe(2);
+  }, 60000);
+
+  it('★ undoRevert 优先按 turnSeq 选回合；旧台账无 seq 时回退 ts 比较', async () => {
+    const mk = async (sid: string): Promise<{ path: string; file: string }> => {
+      const path = join(root, `${sid}.txt`);
+      writeFileSync(path, 'base\n');
+      const tracker = new ChangeTracker();
+      await tracker.markPrompt(sid, root, 'm1');
+      await tracker.onTurnStart(sid, root);
+      writeFileSync(path, 'changed\n');
+      tracker.noteEdit(sid, path, root);
+      await tracker.scanTurnEnd(sid, root);
+      return { path, file: join(userData, 'changes', `${sid}.json`) };
+    };
+
+    // seq 口径：turn.turnSeq=2 >= mark.turnSeq=1（ts 关系故意反转）。
+    const a = await mk('turn-seq-undo-a');
+    let ledger = readLedger('turn-seq-undo-a') as Record<string, unknown> & {
+      marks: { ts: number; turnSeq?: number }[];
+      turns: { ts: number; turnSeq?: number }[];
+      touched: Record<string, number>;
+      lastWriteHash: Record<string, string>;
+    };
+    ledger.marks[0]!.ts = 1;
+    ledger.marks[0]!.turnSeq = 1;
+    ledger.turns[0]!.ts = 0;
+    ledger.turns[0]!.turnSeq = 2;
+    ledger.touched[a.path] = 0;
+    writeFileSync(a.file, JSON.stringify(ledger));
+    const t1 = new ChangeTracker();
+    await t1.undoRevert('turn-seq-undo-a', root, 'm1');
+    expect(readFileSync(a.path, 'utf8')).toBe('base\n');
+
+    // 无 seq：ts 回退（turn.ts=0 < mark.ts=1 → 回合不被选中）。用错误的
+    // lastWriteHash 卡住整文件还原分支，证明「不还原」而不是「回了但被拒」。
+    const b = await mk('turn-seq-undo-b');
+    ledger = readLedger('turn-seq-undo-b') as typeof ledger;
+    delete ledger.marks[0]!.turnSeq;
+    delete ledger.turns[0]!.turnSeq;
+    ledger.marks[0]!.ts = 1;
+    ledger.turns[0]!.ts = 0;
+    ledger.touched[b.path] = 0;
+    ledger.lastWriteHash[b.path] = '0000000000000000000000000000000000000000';
+    writeFileSync(b.file, JSON.stringify(ledger));
+    const t2 = new ChangeTracker();
+    await t2.undoRevert('turn-seq-undo-b', root, 'm1');
+    expect(readFileSync(b.path, 'utf8')).toBe('changed\n');
+  }, 60000);
+
+  it('旧台账/损坏序号：非正整数 turnSeq 被丢弃，nextTurnSeq 从 1 起且旧记录仍可加载', async () => {
+    const sid = 'turn-seq-legacy';
+    const dir = join(userData, 'changes');
+    mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(dir, `${sid}.json`),
+      JSON.stringify({
+        baselineHash: null,
+        touched: {},
+        marks: [
+          { messageId: 'corrupt-zero', hash: '0'.repeat(40), ts: now, turnSeq: 0 },
+          { messageId: 'legacy', hash: '0'.repeat(40), ts: now },
+        ],
+        turns: [
+          { before: '0'.repeat(40), after: '0'.repeat(40), files: [], ts: now, turnSeq: -2 },
+          { before: '0'.repeat(40), after: '0'.repeat(40), files: [], ts: now, turnSeq: 1.5 },
+        ],
+        nextTurnSeq: 0,
+      }),
+    );
+    const tracker = new ChangeTracker();
+    await tracker.markPrompt(sid, root, 'new-mark');
+    const ledger = readLedger(sid);
+    // 0 / 负数 / 小数一律按损坏丢弃；旧台账无 seq 保持缺省。
+    expect(ledger.marks?.[0]?.turnSeq).toBeUndefined();
+    expect(ledger.marks?.[1]?.turnSeq).toBeUndefined();
+    expect(ledger.turns?.[0]?.turnSeq).toBeUndefined();
+    expect(ledger.turns?.[1]?.turnSeq).toBeUndefined();
+    // 无任何合法序号 → nextTurnSeq 从 1 起（损坏的 0 不得当合法下界）。
+    expect(ledger.nextTurnSeq).toBe(1);
+    expect(ledger.marks?.[2]?.turnSeq).toBe(1);
+  }, 60000);
+
+  it('★ 同一 turnSeq 的两条 mark：undoRevert(m2) 后 m1 仍在、m2 已删（修剪仍按 ts）', async () => {
+    const path = join(root, 'seq-prune.txt');
+    writeFileSync(path, 'base\n');
+    const sid = 'turn-seq-prune';
+    const tracker = new ChangeTracker();
+    await tracker.markPrompt(sid, root, 'm1');
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'changed\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    const file = join(userData, 'changes', `${sid}.json`);
+    const ledger = readLedger(sid) as Record<string, unknown> & {
+      marks: { messageId: string; hash: string; ts: number; turnSeq?: number }[];
+    };
+    const hash = ledger.marks[0]!.hash;
+    ledger.marks = [
+      { messageId: 'm1', hash, ts: 1, turnSeq: 1 },
+      { messageId: 'm2', hash, ts: 2, turnSeq: 1 },
+    ];
+    writeFileSync(file, JSON.stringify(ledger));
+
+    const t2 = new ChangeTracker();
+    await t2.undoRevert(sid, root, 'm2');
+    const after = readLedger(sid);
+    expect(after.marks?.map((m) => m.messageId)).toContain('m1');
+    expect(after.marks?.map((m) => m.messageId)).not.toContain('m2');
+  }, 60000);
+});
+
+describe('ChangeTracker undoPreview 外部改写提示（stale/unknown）', () => {
+  const root = join(userData, 'work-undo-preview');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('★ 回合后外部改写 → stale；文件仍留在回退预览里（只提示不阻断）', async () => {
+    const path = join(root, 'stale.txt');
+    // 外部改写放在与回合编辑**不同**的行：同位置改写会被合并预检判成
+    // merge-conflict 并移出 files（口径更准，不是回归）。
+    writeFileSync(path, 'l1\nl2\nl3\n');
+    const tracker = new ChangeTracker();
+    const sid = 'undo-preview-stale';
+    await tracker.markPrompt(sid, root, 'm1');
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v1\nl2\nl3\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+    // 回合后外部编辑（不同行）。
+    writeFileSync(path, 'v1\nl2\nv3-external\n');
+
+    const preview = await tracker.undoPreview(sid, root, 'm1');
+    expect(preview?.files.map((f) => f.path)).toContain(path);
+    expect(preview?.stale).toContain(path);
+    expect(preview?.unknown ?? []).not.toContain(path);
+    expect(preview?.skipped?.[path]).toBeUndefined();
+  }, 60000);
+
+  it('afterHashKnown=false → unknown（不得当成 stale）', async () => {
+    const path = join(root, 'unknown.txt');
+    writeFileSync(path, 'l1\nl2\nl3\n');
+    const tracker = new ChangeTracker();
+    const sid = 'undo-preview-unknown';
+    await tracker.markPrompt(sid, root, 'm1');
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v1\nl2\nl3\n');
+    tracker.noteEdit(sid, path, root);
+    const spy = vi.spyOn(ShadowGit.prototype, 'diffRawBetween').mockResolvedValue(new Map());
+    try {
+      await tracker.scanTurnEnd(sid, root);
+    } finally {
+      spy.mockRestore();
+    }
+    // 外部改写不同行，避免被合并预检移出 files。
+    writeFileSync(path, 'v1\nl2\nv3-external\n');
+
+    const preview = await tracker.undoPreview(sid, root, 'm1');
+    expect(preview?.files.map((f) => f.path)).toContain(path);
+    expect(preview?.unknown).toContain(path);
+    expect(preview?.stale ?? []).not.toContain(path);
+    expect(preview?.skipped?.[path]).toBeUndefined();
+  }, 60000);
+
+  it('diffStatDetailedChecked 失败 → unknown，不输出 stale', async () => {
+    const path = join(root, 'checked-fail.txt');
+    writeFileSync(path, 'l1\nl2\nl3\n');
+    const tracker = new ChangeTracker();
+    const sid = 'undo-preview-checked-fail';
+    await tracker.markPrompt(sid, root, 'm1');
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v1\nl2\nl3\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+    writeFileSync(path, 'v1\nl2\nv3-external\n');
+
+    const spy = vi
+      .spyOn(ShadowGit.prototype, 'diffStatDetailedChecked')
+      .mockResolvedValue({ ok: false, changes: new Map() });
+    let preview;
+    try {
+      preview = await tracker.undoPreview(sid, root, 'm1');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(preview?.unknown).toContain(path);
+    expect(preview?.stale ?? []).not.toContain(path);
+    expect(preview?.skipped?.[path]).toBeUndefined();
+  }, 60000);
+
+  it('旧台账 afterHashKnown 缺省 + afterHash=null → unknown（不得判 stale）', async () => {
+    const path = join(root, 'legacy-unknown.txt');
+    writeFileSync(path, 'l1\nl2\nl3\n');
+    const tracker = new ChangeTracker();
+    const sid = 'undo-preview-legacy-unknown';
+    await tracker.markPrompt(sid, root, 'm1');
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v1\nl2\nl3\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+    writeFileSync(path, 'v1\nl2\nv3-external\n');
+
+    // 旧台账：缺 afterHashKnown 且 afterHash=null（旧版无法区分「回合末删除」
+    // 与「raw diff 不可知」）。
+    const file = join(userData, 'changes', `${sid}.json`);
+    const ledger = JSON.parse(readFileSync(file, 'utf8')) as {
+      turns: { stats: Record<string, Record<string, unknown>> }[];
+    };
+    const stat = ledger.turns[0]!.stats['legacy-unknown.txt']!;
+    delete stat.afterHashKnown;
+    stat.afterHash = null;
+    writeFileSync(file, JSON.stringify(ledger));
+
+    const reloaded = new ChangeTracker();
+    const preview = await reloaded.undoPreview(sid, root, 'm1');
+    expect(preview?.files.map((f) => f.path)).toContain(path);
+    expect(preview?.unknown).toContain(path);
+    expect(preview?.stale ?? []).not.toContain(path);
+  }, 60000);
+});
+
+describe('ChangeTracker undoPreview 信任信息（skipped / sharedTurn）', () => {
+  const root = join(userData, 'work-undo-trust');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('★ steer mark 记 sharedTurn 且跨重启保留；普通 mark 不带', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'undo-shared-turn';
+    const path = join(root, 'shared-turn.txt');
+    writeFileSync(path, 'base\n');
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v1\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.markPrompt(sid, root, 'steer-m', { shareRunningTurn: true });
+
+    // 同一未闭合回合借用 seq → 预览提示「会连带回退本回合更早编辑」。
+    expect((await tracker.undoPreview(sid, root, 'steer-m'))?.sharedTurn).toBe(true);
+    // 跨重启（新实例从磁盘台账加载）仍保留。
+    expect((await new ChangeTracker().undoPreview(sid, root, 'steer-m'))?.sharedTurn).toBe(true);
+
+    // 普通 mark（不借 seq）不得带提示 —— 退化实现若对所有 mark 落标记会红。
+    await tracker.markPrompt(sid, root, 'plain-m');
+    expect((await tracker.undoPreview(sid, root, 'plain-m'))?.sharedTurn).toBeUndefined();
+  }, 60000);
+
+  it('★ shared-no-attribution：B 的 mark 后 A 继续落账，B 只 noteEdit 不启动回合', async () => {
+    const tracker = new ChangeTracker();
+    const sidA = 'undo-shared-a';
+    const sidB = 'undo-shared-b';
+    const path = join(root, 'shared-attr.txt');
+    writeFileSync(path, 'base\n');
+    // A 第一回合认领文件并落账。
+    await tracker.onTurnStart(sidA, root);
+    writeFileSync(path, 'A1\n');
+    tracker.noteEdit(sidA, path, root);
+    await tracker.scanTurnEnd(sidA, root);
+    // B 在此之后拍 mark。
+    await tracker.markPrompt(sidB, root, 'bm');
+    // A 再改一回合（mark 之后的差异）。
+    await tracker.onTurnStart(sidA, root);
+    writeFileSync(path, 'A2\n');
+    tracker.noteEdit(sidA, path, root);
+    await tracker.scanTurnEnd(sidA, root);
+    // B 不启动回合、仅 noteEdit：E2 铁证不会落入 pending，避免绕过
+    // ledgeredByOther（正确实现下 B 必须被判共享归因）。
+    tracker.noteEdit(sidB, path, root);
+
+    const preview = await tracker.undoPreview(sidB, root, 'bm');
+    expect(preview?.skipped?.[path]).toBe('shared-no-attribution');
+    expect(preview?.files.some((f) => f.path === path)).toBe(false);
+  }, 60000);
+
+  it('★ isForeign 且与 mark 零差异 → 不进 skipped（不做 diff 门控会幻影刷屏）', async () => {
+    const tracker = new ChangeTracker();
+    const sidA = 'undo-foreign-ghost-a';
+    const sidB = 'undo-foreign-ghost-b';
+    const path = join(root, 'foreign-ghost.txt');
+    writeFileSync(path, 'base\n');
+    // A 回合认领该文件 → 对本会话 B 而言它是「历史错挂的别会话文件」。
+    await tracker.onTurnStart(sidA, root);
+    writeFileSync(path, 'A1\n');
+    tracker.noteEdit(sidA, path, root);
+    await tracker.scanTurnEnd(sidA, root);
+    // B 在自己 mark 之后仅登记路径，磁盘相对 mark 快照零差异。
+    await tracker.markPrompt(sidB, root, 'ghost-m');
+    tracker.noteEdit(sidB, path, root);
+
+    const preview = await tracker.undoPreview(sidB, root, 'ghost-m');
+    // 退化实现（在 stat 之前无条件记因）会把该文件永久列进「不会回退的文件」。
+    expect(preview?.skipped?.[path]).toBeUndefined();
+    expect(preview?.files.some((f) => f.path === path)).toBe(false);
+  }, 60000);
+
+  it('★ git-invisible：mark 后编辑嵌套仓库文件 → skipped=git-invisible', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'undo-git-invisible';
+    // 必须是**真实**嵌套仓库（有 HEAD 提交）：影子 git 的 add -A 只记 gitlink，
+    // 不下钻其内文件；空 .git 目录仍会被当普通目录递归收录。
+    const nested = join(root, 'nested');
+    mkdirSync(nested, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: nested });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: nested });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: nested });
+    writeFileSync(join(nested, 'seed.txt'), 'seed\n');
+    execFileSync('git', ['add', '-A'], { cwd: nested });
+    execFileSync('git', ['commit', '-qm', 'init'], { cwd: nested });
+
+    const path = join(nested, 'inside.txt');
+    writeFileSync(path, 'base\n');
+    await tracker.markPrompt(sid, root, 'm');
+    writeFileSync(path, 'changed\n');
+    tracker.noteEdit(sid, path, root);
+
+    const preview = await tracker.undoPreview(sid, root, 'm');
+    expect(preview?.skipped?.[path]).toBe('git-invisible');
+    expect(preview?.files.some((f) => f.path === path)).toBe(false);
+  }, 60000);
+
+  it('★ suspect-only：工具窗口内无事件/无具名路径写入 → skipped=suspect-only', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'undo-suspect-only';
+    const path = join(root, 'suspect-only.txt');
+    writeFileSync(path, 'base\n');
+    await tracker.markPrompt(sid, root, 'm');
+    await tracker.onTurnStart(sid, root);
+    tracker.noteFileCapable(sid, 'cmd-1', 'in_progress', 'shell');
+    writeFileSync(path, 'suspect\n');
+    tracker.noteFileCapable(sid, 'cmd-1', 'completed', 'shell');
+    await tracker.scanTurnEnd(sid, root);
+
+    const preview = await tracker.undoPreview(sid, root, 'm');
+    // 疑似轨不进回退集，但比「未归属」更可解释。
+    expect(preview?.skipped?.[path]).toBe('suspect-only');
+    expect(preview?.unattributed).toBe(0);
+  }, 60000);
+
+  it('★ merge-conflict 预检：同位置外部改写 → 移出 files 并记 skipped', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'undo-merge-conflict';
+    const path = join(root, 'conflict.txt');
+    const base = Array.from({ length: 20 }, (_, i) => `l${i + 1}`).join('\n') + '\n';
+    writeFileSync(path, base);
+    await tracker.markPrompt(sid, root, 'm');
+    await tracker.onTurnStart(sid, root);
+    const mine = base.replace('l1\n', 'MINE\n');
+    writeFileSync(path, mine);
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+    // 回合外把同一行改成另一内容：执行时三方合并必冲突。
+    writeFileSync(path, mine.replace('MINE\n', 'EXTERNAL\n'));
+
+    const preview = await tracker.undoPreview(sid, root, 'm');
+    expect(preview?.files.some((f) => f.path === path)).toBe(false);
+    expect(preview?.skipped?.[path]).toBe('merge-conflict');
+    expect(preview?.unattributed).toBe(0);
+  }, 60000);
+});
+
+describe('ChangeTracker 补充审核修复（R1/R2/B1-B4/B6）', () => {
+  const root = join(userData, 'work-fix-round');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('★ R1 多行模板字面量内部缩进不算纯格式（语义行数不得清零）', async () => {
+    const path = join(root, 'multi-template.ts');
+    // 模板字面量跨三行：变更行（第 2 行）自身既无引号也无反引号。
+    writeFileSync(path, 'export const msg = `\n  Hello\n`;\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fix-r1-multiline-template';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'export const msg = `\n    Hello\n`;\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+
+    const entry = (await tracker.list(sid, root)).find((e) => e.path === path);
+    // -w 会整条省略该文件（空白差异），但这是字符串值变更：不得清零。
+    // 退化实现（只按变更行 trim 比较）会给出 0/0 + formatting —— 本用例必须红。
+    expect(entry?.adds).toBe(1);
+    expect(entry?.dels).toBe(1);
+    expect(entry?.formatting).toBeUndefined();
+  }, 60000);
+
+  it('★ R2 mismatch 降级清掉旧 accepted 行，且审计宽召回仍可见', async () => {
+    const path = join(root, 'accepted-then-mismatch.txt');
+    writeFileSync(path, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fix-r2-accepted-mismatch';
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v1\n');
+    tracker.noteEdit(sid, path, root);
+    await tracker.scanTurnEnd(sid, root);
+    await tracker.accept(sid, root, path);
+    expect((await tracker.list(sid, root)).find((e) => e.path === path)?.status).toBe('accepted');
+
+    // 回合2：回执预测的内容与实际写盘不符。
+    await tracker.onTurnStart(sid, root);
+    writeFileSync(path, 'v2-actual\n');
+    tracker.noteEdit(sid, path, root, {
+      toolCallId: 'w2',
+      status: 'completed',
+      receipt: { path, toolCallId: 'w2', kind: 'full', newText: 'predicted\n' },
+    });
+    await tracker.scanTurnEnd(sid, root);
+
+    // 退化实现：accepted 未清 → list() 复活旧 accepted 行、auditList 的
+    // covered(touched ∪ accepted) 又把它挡在宽召回之外（两轨都不可见）。
+    const listed = await tracker.list(sid, root);
+    expect(listed.map((e) => e.path)).not.toContain(path);
+    const audited = await tracker.auditList(sid, root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+    expect(audited.widened).toBeGreaterThan(0);
+  }, 60000);
+
+  it('★ B1 steer mark 的快照期间回合结束 → 不得绑定已结束回合的 seq', async () => {
+    const tracker = new ChangeTracker();
+    const sid = 'fix-b1-steer-closed-during-snapshot';
+    await tracker.onTurnStart(sid, root); // seq=1, next=2
+
+    const orig = ShadowGit.prototype.snapshot;
+    let enteredResolve!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => {
+      enteredResolve = r;
+    });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let calls = 0;
+    let armed = false;
+    const spy = vi
+      .spyOn(ShadowGit.prototype, 'snapshot')
+      .mockImplementation(async function (this: ShadowGit, snapshotRoot: string) {
+        calls += 1;
+        if (armed) {
+          armed = false;
+          enteredResolve();
+          await gate;
+        }
+        return orig.call(this, snapshotRoot);
+      });
+    try {
+      armed = true;
+      const marking = tracker.markPrompt(sid, root, 'steer', { shareRunningTurn: true });
+      await entered;
+      // 快照尚未返回时回合结束（scanTurnEnd 仍在排队）。
+      tracker.noteTurnEnded(sid);
+      release();
+      await marking;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(calls).toBeGreaterThan(0);
+    // 退化实现会写旧 pending.seq=1 → undo 把已结束回合判成「mark 之后」并多撤。
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+      marks?: { turnSeq?: number }[];
+    };
+    expect(ledger.marks?.[0]?.turnSeq).toBe(2);
+  }, 60000);
+
+  it('★ B2 onTurnStart 快照期间 rebind → 不得用旧 state 覆盖新根 pending', async () => {
+    const rootA = join(root, 'b2-a');
+    const rootB = join(root, 'b2-b');
+    mkdirSync(rootA, { recursive: true });
+    mkdirSync(rootB, { recursive: true });
+    writeFileSync(join(rootA, 'before.txt'), 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fix-b2-rebind-during-start';
+    await tracker.onTurnStart(sid, rootA);
+    await tracker.scanTurnEnd(sid, rootA); // 首回合完成，台账序号推进
+
+    const orig = ShadowGit.prototype.snapshot;
+    let enteredResolve!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => {
+      enteredResolve = r;
+    });
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    let armed = false;
+    const spy = vi
+      .spyOn(ShadowGit.prototype, 'snapshot')
+      .mockImplementation(async function (this: ShadowGit, snapshotRoot: string) {
+        if (armed) {
+          armed = false;
+          enteredResolve();
+          await gate;
+        }
+        return orig.call(this, snapshotRoot);
+      });
+    try {
+      armed = true;
+      const starting = tracker.onTurnStart(sid, rootA);
+      await entered;
+      // 快照期间引擎把会话搬到新根（running=true：新根重建基线/pending）。
+      await tracker.rebindRoot(sid, rootB, true);
+      release();
+      await starting;
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 退化实现：旧 onTurnStart 恢复后把 pending 覆盖成旧根 hash，换根后本回合
+    // 的编辑无法 diff → 无回合归因（confidence=legacy）。
+    const pathB = join(rootB, 'after-rebind.ts');
+    writeFileSync(pathB, 'v1\n');
+    tracker.noteEdit(sid, pathB, rootB);
+    await tracker.scanTurnEnd(sid, rootB);
+    const entry = (await tracker.list(sid, rootB)).find((e) => e.path === pathB);
+    expect(entry?.confidence).toBe('confirmed');
+  }, 60000);
+
+  it('★ B3 排队扫描消费 noteTurnEnded 的回合，不误扫下一回合', async () => {
+    const r = join(root, 'b3');
+    mkdirSync(r, { recursive: true });
+    const first = join(r, 'first.txt');
+    const second = join(r, 'second.txt');
+    writeFileSync(first, 'base\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fix-b3-queued-scan';
+
+    await tracker.onTurnStart(sid, r); // 回合 N（seq=1）
+    writeFileSync(first, 'turn1\n');
+    tracker.noteEdit(sid, first, r);
+    tracker.noteTurnEnded(sid); // N 的 scanTurnEnd 在串行链里排队，暂不执行
+
+    await tracker.onTurnStart(sid, r); // 排队期间回合 N+1 已开始（seq=2）
+    writeFileSync(second, 'turn2\n');
+    tracker.noteEdit(sid, second, r);
+
+    // 轮到 N 的扫描：必须消费 N 的 closed pending，而不是当前 N+1 的。
+    await tracker.scanTurnEnd(sid, r);
+    // 再轮到 N+1。
+    await tracker.scanTurnEnd(sid, r);
+
+    const ledger = JSON.parse(readFileSync(join(userData, 'changes', `${sid}.json`), 'utf8')) as {
+      turns?: { turnSeq?: number; files: string[] }[];
+    };
+    expect(ledger.turns?.map((t) => t.turnSeq)).toEqual([1, 2]);
+    expect(ledger.turns?.find((t) => t.turnSeq === 1)?.files).toContain('first.txt');
+    expect(ledger.turns?.find((t) => t.turnSeq === 2)?.files).toContain('second.txt');
+  }, 60000);
+
+  it('★ B4 回退预览 batch 含已删除文件时，其余文件仍可判 stale', async () => {
+    const r = join(root, 'b4');
+    mkdirSync(r, { recursive: true });
+    const a = join(r, 'a.txt');
+    const b = join(r, 'b.txt');
+    writeFileSync(a, 'l1\nl2\nl3\n');
+    writeFileSync(b, 'l1\nl2\nl3\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fix-b4-deleted-scope';
+    await tracker.markPrompt(sid, r, 'm1');
+    await tracker.onTurnStart(sid, r);
+    writeFileSync(a, 'a1\nl2\nl3\n');
+    // 本回合删除 b（仍是回退 target；b 不在磁盘 → 详细 diff 的 scope 不得
+    // 包含它，否则整批 128 会让 a 的 stale 一起丢失）。
+    rmSync(b, { force: true });
+    tracker.noteEdit(sid, a, r);
+    tracker.noteEdit(sid, b, r);
+    await tracker.scanTurnEnd(sid, r);
+    // 回合后：a 被外部改写（不同行，避免被合并预检判成 merge-conflict）。
+    writeFileSync(a, 'a1\nl2\na3-external\n');
+
+    const preview = await tracker.undoPreview(sid, r, 'm1');
+    expect(preview?.files.map((f) => f.path)).toEqual(expect.arrayContaining([a, b]));
+    // 退化实现：scope 含已删除 b → `git add -A -- a b` 128 → 整批 unknown，a 的
+    // stale 也一起丢失。
+    expect(preview?.stale).toContain(a);
+    expect(preview?.unknown ?? []).not.toContain(a);
+  }, 60000);
+
+  it('★ B6 未结算回合在途时 stale 降级 unknown（不误报外部改写）', async () => {
+    const r = join(root, 'b6');
+    mkdirSync(r, { recursive: true });
+    const path = join(r, 'unsettled.txt');
+    writeFileSync(path, 'l1\nl2\nl3\n');
+    const tracker = new ChangeTracker();
+    const sid = 'fix-b6-unsettled';
+    await tracker.markPrompt(sid, r, 'm1');
+    await tracker.onTurnStart(sid, r);
+    writeFileSync(path, 'turn1\nl2\nl3\n');
+    tracker.noteEdit(sid, path, r);
+    await tracker.scanTurnEnd(sid, r);
+
+    // 下一回合已开始但尚未结算：磁盘差异可能来自本会话最新回合，不是外部。
+    // 改不同行，避免被合并预检判成 merge-conflict（那会移出 files）。
+    await tracker.onTurnStart(sid, r);
+    writeFileSync(path, 'turn1\nl2\nlatest-turn-write\n');
+
+    const preview = await tracker.undoPreview(sid, r, 'm1');
+    expect(preview?.files.map((f) => f.path)).toContain(path);
+    // 退化实现：拿旧回合 afterHash 与现状比较 → 误报 stale。
+    expect(preview?.unknown).toContain(path);
+    expect(preview?.stale ?? []).not.toContain(path);
   }, 60000);
 });

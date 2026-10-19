@@ -1189,6 +1189,10 @@ export interface SessionChangeEntry {
   formatting?: { adds: number; dels: number; only: boolean };
   /** 回合落账后磁盘又被回合外改动（afterHash 与现态不符）。 */
   externalModified?: boolean;
+  /** 内容级诚实标记（仅 confirmed 条目）：本会话所有相关回合的 E2 内容回执
+   *  链都经「预测-实际」精确校验通过。false = 无回执/有其它写者/校验不可知
+   *  （不冒认成功）。缺省 = 旧台账或 legacy 条目。 */
+  verified?: boolean;
 }
 
 /** 单个变更文件的编辑前/后内容（null = 不存在），供 before/after diff 视图。 */
@@ -1199,9 +1203,9 @@ export interface SessionChangeDiff {
 }
 
 /** 「回退到某提问」预览：files = 将撤销的本会话变更（diff ∩ 本会话台账，剔除
- *  不安全项后实际会还原文档）；unattributed = 快照后存在但不会被回退的变更数
- *  （不归属于本对话的 + 纯兜底误挂且别会话持有的 + 无回合归因而别会话持有的，
- *  仅提示，不会被回退）。 */
+ *  不安全项后实际会还原文档）；不会回退的变更按原因经 `skipped` 透出（共享
+ *  归因 / 回合外外部改写 / 影子 git 不可见 / 仅疑似归因 / 三方合并冲突），
+ *  `unattributed` 只统计既不在 files、也不在 skipped 的剩余条目。 */
 /** 回退结果：reverted = 已还原的文件；conflicts = 回合 changeset 与现状位置交叉
  *  （或纯兜底误挂且别会话持有/二进制不可合并/旧台账无回合归因且共编）而跳过
  *  的文件 —— 可用 force 整文件恢复到基线。 */
@@ -1212,12 +1216,37 @@ export interface SessionRevertResult {
    *  - external-after-claim：台账记过的回合末内容已被回合外改写，整恢复会毁掉外部改动；
    *  - shared-no-attribution / merge-conflict / git-invisible / suspect-only：
    *    预留的其他阻断原因（共享文件无归因、三方合并冲突、影子 git 不可见、仅疑似归因）。 */
-  blocked?: Record<string, 'external-after-claim' | 'shared-no-attribution' | 'merge-conflict' | 'git-invisible' | 'suspect-only'>;
+  blocked?: Record<string, 'external-after-claim' | 'external-since-turn' | 'shared-no-attribution' | 'merge-conflict' | 'git-invisible' | 'suspect-only'>;
 }
 
+/** 回退预览里「不会回退」的逐文件原因（仅提示，不阻断确认）。 */
+export type UndoSkipReason =
+  | 'shared-no-attribution'
+  | 'external-after-claim'
+  | 'git-invisible'
+  | 'suspect-only'
+  | 'merge-conflict';
+
 export interface UndoPreview {
+  /** 待回退清单。⚠ `adds`/`dels` 是 **mark→当前** 的 raw 口径（跨多个回合，
+   *  且含回合外差异），与变更清单 `list()` 的「逐回合语义行数」（纯格式回合
+   *  按 0 计）不同：回退预览不折算，外部改写提示由下方 `stale`/`unknown`
+   *  承担，二者分工固定。 */
   files: SessionChangeEntry[];
+  /** stat 中既不在 `files`、也不在 `skipped` 的剩余条目数（不含已解释的跳过项）。 */
   unattributed: number;
+  /** 回合落账后又被外部改写（最后回合 afterHash ≠ 当前 newHash）的绝对路径。
+   *  仅提示，不阻断回退（回退仍走逐回合三方合并）。 */
+  stale?: string[];
+  /** 无法判断是否被外部改写（afterHashKnown=false / diff 读取失败 / raw 不可知）
+   *  的绝对路径。**不是** stale —— UI 不得把它呈现成「已被改过」。 */
+  unknown?: string[];
+  /** 本次回退会主动跳过的文件（绝对路径 → 原因）。仅提示，不阻断确认；
+   *  回退执行路径仍会按同一口径重算并跳过。 */
+  skipped?: Record<string, UndoSkipReason>;
+  /** 该提问属于进行中的回合（steer 共享 turnSeq）：回退会同时撤销本回合更早
+   *  的编辑。仅提示，不阻断。 */
+  sharedTurn?: boolean;
 }
 
 /** 停止请求的返回：软失败不抛错，通过字段回传，避免 UI 只看到「请求成功」却无提示。 */

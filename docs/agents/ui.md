@@ -429,3 +429,5 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 420. **动态活动行前缀彩色 Emoji 与双层流光遮罩解耦契约（强制）**：全应用「正在做什么 / 进行到哪一步」等动态活动文本（如总控台 `SessionCard` 与移动端 `SessionCard` 的 `activity`）若包含前缀彩色 Emoji（如 `✅`、`❌`、`⚠️`、`🎯`、`🚀` 等），**严禁**将 Emoji 包含在 `.activity-text` 遮罩内 —— Chromium/WebKit 的 `-webkit-background-clip: text` 提取的是 Emoji 的 Alpha 通道，彩色方块 Emoji 的 Alpha 通道为整块实心矩形，高光扫过会使方框瞬间闪黑遮蔽勾选；必须统一使用 `@shared/format` 的 `splitPrefixEmoji` 将前缀 Emoji 剥离至独立 `<span>` 渲染，仅对后续正文挂载 `.activity-text` 与 `data-text` 流光，确保彩色 Emoji 恒定保真、正文平滑流光且截断正常。
 
 421. **总控台定时任务条带双列自适应排布与两行封顶折叠契约（强制）**：桌面总控台（`MissionControl.tsx`）临近定时任务条带（`CronStrip`）为防止横向留白荒废及垂直侵占核心工作台，条带任务容器必须使用响应式双列网格（`grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-0.5`）；行容器内边距紧缩为 `px-1.5 py-0.5`；当临近任务多于 4 项时触发两行封顶折叠保护（默认仅呈现前 4 项），顶栏提供展开/收起切换开关，严禁因多任务纵向堆叠推挤下方活跃工作台。
+
+430. **变更行中性标注 chip 单一真源契约（强制）**：变更面板与变更条对 `externalModified` / `formatting` 的标注必须共用 `ChangesBar` 导出的 `ChangeEntryChips`（唯一渲染真源），显示「外部已改 / 纯格式 / 含格式」中性 chip；严禁把 `verified` 做成主列表徽标。chip 必须可换行且不与 accepted/多会话/评论徽标抢位，说明文本走 `Tip`/`sr-only`，不用原生 title。

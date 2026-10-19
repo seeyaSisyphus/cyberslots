@@ -12,6 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { UndoPreview } from '@shared/ipc';
 import UndoConfirmDialog from './UndoConfirmDialog';
 
 const PREVIEW = { files: [], unattributed: 0 };
@@ -136,6 +137,103 @@ describe('UndoConfirmDialog 非阻塞执行', () => {
     expect(overlay).not.toBeNull();
     expect(overlay.className).toContain('bg-transparent');
     expect(overlay.className).not.toContain('modal-backdrop');
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+});
+
+describe('UndoConfirmDialog 回退信任信息', () => {
+  it('★ 透出 stale/unknown/skipped/sharedTurn，且确认按钮不被提示阻断', async () => {
+    const preview: UndoPreview = {
+      files: [
+        { path: '/w/stale.ts', name: 'stale.ts', adds: 1, dels: 1, status: 'modified', sessions: 1 },
+        { path: '/w/unknown.ts', name: 'unknown.ts', adds: 2, dels: 0, status: 'modified', sessions: 1 },
+      ],
+      unattributed: 0,
+      stale: ['/w/stale.ts'],
+      unknown: ['/w/unknown.ts'],
+      skipped: { '/w/skip.ts': 'external-after-claim' },
+      sharedTurn: true,
+    };
+    const { container, root } = await mountDialog(
+      <UndoConfirmDialog preview={preview} onConfirm={async () => undefined} onClose={() => undefined} />,
+    );
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('外部已改');
+    expect(text).toContain('无法校验');
+    expect(text).toContain('不会回退的文件（1）');
+    expect(text).toContain('回合外被外部改写');
+    expect(text).toContain('该提问属于进行中的回合');
+
+    // 只提示、不阻断：确认按钮仍可点。
+    const confirmBtn = button(container, '确认回退');
+    expect(confirmBtn.disabled).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('★ files 为空但 skipped 非空时仍需渲染跳过原因', async () => {
+    const preview: UndoPreview = {
+      files: [],
+      unattributed: 0,
+      skipped: { '/w/skip.ts': 'git-invisible' },
+    };
+    const { container, root } = await mountDialog(
+      <UndoConfirmDialog preview={preview} onConfirm={async () => undefined} onClose={() => undefined} />,
+    );
+
+    const text = container.textContent ?? '';
+    // 全部变更被跳过时不得再声称「没有代码变更」——文案必须与下方跳过清单一致。
+    // 退化实现（沿用 undoConfirmNoFiles）必红。
+    expect(text).toContain('该提问之后的变更均不会被回退');
+    expect(text).not.toContain('该提问之后没有代码变更');
+    // 退化实现（只在非空 files 分支渲染 skipped）必红。
+    expect(text).toContain('不会回退的文件（1）');
+    expect(text).toContain('影子 Git 不可见');
+    // 跳过行必须能取回全路径（同名基名 + 单段父目录在深路径下无法区分）。
+    // 项目规范禁止新增原生 title，走 <Tip>；退化实现（无 tooltip）必红。
+    const skipRow = Array.from(container.querySelectorAll('div'))
+      .filter((d) => d.textContent?.includes('skip.ts') && d.textContent?.includes('影子 Git 不可见'))
+      .at(-1);
+    expect(skipRow).toBeTruthy();
+    expect(skipRow?.querySelector('[title]')).toBeNull();
+    const tipTrigger = skipRow?.querySelector('span');
+    expect(tipTrigger).toBeTruthy();
+    await act(async () => {
+      tipTrigger!.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]');
+    expect(tooltip?.textContent).toContain('/w/skip.ts');
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('★ 30 条 skipped 位于滚动容器内，确认按钮在滚动容器外且可点', async () => {
+    const skipped: Record<string, 'git-invisible'> = {};
+    for (let i = 0; i < 30; i += 1) skipped[`/w/skip-${i}.ts`] = 'git-invisible';
+    const preview: UndoPreview = { files: [], unattributed: 0, skipped };
+    const { container, root } = await mountDialog(
+      <UndoConfirmDialog preview={preview} onConfirm={async () => undefined} onClose={() => undefined} />,
+    );
+
+    const scroll = container.querySelector('[data-testid="undo-dialog-scroll"]') as HTMLElement | null;
+    expect(scroll).not.toBeNull();
+    expect(scroll?.textContent).toContain('skip-29.ts');
+    // 无界静态块会把按钮顶出视口：按钮必须在滚动容器之外。
+    const confirmBtn = button(container, '确认回退');
+    expect(scroll?.contains(confirmBtn)).toBe(false);
+    expect(confirmBtn.disabled).toBe(false);
+
     await act(async () => {
       root.unmount();
     });

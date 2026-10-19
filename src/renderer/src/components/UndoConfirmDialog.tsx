@@ -9,21 +9,40 @@
  */
 
 import { useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { AlertTriangle, X } from 'lucide-react';
 
-import type { SessionChangeEntry, UndoPreview } from '@shared/ipc';
+import { baseName } from '@shared/format';
+import type { SessionChangeEntry, UndoPreview, UndoSkipReason } from '@shared/ipc';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
+import type { MsgKey } from '../i18n';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
 import { useTopOverlaySlot } from '../store/topOverlayStore';
 import { IconButton } from './IconButton';
+import { Tip } from './Tip';
 
 const STATUS_BADGE: Record<SessionChangeEntry['status'], { label: string; cls: string }> = {
   modified: { label: 'M', cls: 'text-warn' },
   added: { label: 'A', cls: 'text-ok' },
   deleted: { label: 'D', cls: 'text-err' },
   accepted: { label: '✓', cls: 'text-ok' },
+};
+
+/** 跳过原因 → 文案键（仅提示，不阻断确认）。 */
+/** skipped 行的目录尾段（`parent/`，正反斜杠通吃）：与文件名同排弱化展示，
+ *  同名基名文件（index.ts / package.json）可区分。 */
+function dirTail(p: string): string {
+  const parts = p.split(/[\\/]/).filter(Boolean);
+  return parts.length >= 2 ? `${parts[parts.length - 2]}/` : '';
+}
+
+const SKIP_REASON_KEY: Record<UndoSkipReason, MsgKey> = {
+  'shared-no-attribution': 'undoSkipSharedNoAttribution',
+  'external-after-claim': 'undoSkipExternalAfterClaim',
+  'git-invisible': 'undoSkipGitInvisible',
+  'suspect-only': 'undoSkipSuspectOnly',
+  'merge-conflict': 'undoSkipMergeConflict',
 };
 
 export default function UndoConfirmDialog({
@@ -106,10 +125,11 @@ export default function UndoConfirmDialog({
   // 进度态但未拿到槽位：先不渲染（等更高优先级通知退场后自然补位）。
   if (busy || error) return null;
 
+  const skippedEntries = preview?.skipped ? Object.entries(preview.skipped) : [];
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={close}>
       <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex shrink-0 items-center justify-between">
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>
           <button
             onClick={close}
@@ -120,48 +140,113 @@ export default function UndoConfirmDialog({
           </button>
         </div>
 
-        {preview === undefined ? (
-          <div className="flex items-center gap-2 py-4 text-ui text-ink-soft">
-            <BrandSpinner size={14} color="var(--accent)" />
-          </div>
-        ) : preview === null ? (
-          <div className="text-ui leading-6 text-ink-soft">{t('undoConfirmNoSnapshot')}</div>
-        ) : preview.files.length === 0 ? (
-          <div className="text-ui leading-6 text-ink-soft">
-            {t('undoConfirmNoFiles')}
-            {/* 空集兜底：快照后有变更但不归属于本对话（用户手改/他会话/构建副作用），
-                不会被回退 —— 数量显式透出，避免文件残留却无任何信号。 */}
-            {preview.unattributed > 0 && <div className="mt-1 text-ink-faint">{t('undoConfirmUnattributed', { n: preview.unattributed })}</div>}
-          </div>
-        ) : (
-          <>
-            <div className="text-ui leading-6 text-ink-soft">{t('undoConfirmFiles')}</div>
-            <div className="mt-2 min-h-0 overflow-y-auto rounded-xl border border-line bg-bg-input py-1">
-              {preview.files.map((c) => (
-                <div key={c.path} title={c.path} className="flex items-center gap-2 px-3 py-1.5 text-[12.5px]">
-                  <span className={`w-3 shrink-0 text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
-                  <span className="min-w-0 flex-1 truncate">{c.name}</span>
-                  {c.sessions > 1 && (
-                    <span
-                      title={t('wsMultiSessionTitle', { n: c.sessions })}
-                      className="shrink-0 rounded bg-warn/15 px-1 text-[10px] text-warn"
-                    >
-                      {t('wsSessionsBadge', { n: c.sessions })}
-                    </span>
-                  )}
-                  <span className="font-mono text-[11px] text-ok">+{c.adds}</span>
-                  <span className="font-mono text-[11px] text-err">−{c.dels}</span>
-                </div>
-              ))}
+        {/* 单一滚动容器：清单再长也不会把底部按钮顶出视口。 */}
+        <div data-testid="undo-dialog-scroll" className="min-h-0 flex-1 overflow-y-auto">
+          {preview === undefined ? (
+            <div className="flex items-center gap-2 py-4 text-ui text-ink-soft">
+              <BrandSpinner size={14} color="var(--accent)" />
             </div>
-            {/* 跨会话共编警示：共享 cwd 下磁盘物理共享，回退会一并还原并影响其他会话。 */}
-            {preview.files.some((c) => c.sessions > 1) && (
-              <div className="mt-2 text-[12px] leading-5 text-warn">{t('undoConfirmShared')}</div>
-            )}
-          </>
-        )}
+          ) : preview === null ? (
+            <div className="text-ui leading-6 text-ink-soft">{t('undoConfirmNoSnapshot')}</div>
+          ) : (
+            <>
+              {preview.files.length === 0 ? (
+                <div className="text-ui leading-6 text-ink-soft">
+                  {/* 全部变更都被跳过时不能再说「没有代码变更」：下方恰有一份
+                      「不会回退的文件」清单与原因，两句必须口径一致。 */}
+                  {skippedEntries.length > 0 ? t('undoConfirmNoFilesSkipped') : t('undoConfirmNoFiles')}
+                  {/* 空集兜底：快照后有变更但不归属于本对话（用户手改/他会话/构建副作用），
+                      不会被回退 —— 数量显式透出，避免文件残留却无任何信号。 */}
+                  {preview.unattributed > 0 && <div className="mt-1 text-ink-faint">{t('undoConfirmUnattributed', { n: preview.unattributed })}</div>}
+                </div>
+              ) : (
+                <>
+                  <div className="text-ui leading-6 text-ink-soft">{t('undoConfirmFiles')}</div>
+                  <div className="mt-2 rounded-xl border border-line bg-bg-input py-1">
+                    {preview.files.map((c) => {
+                      const stale = preview.stale?.includes(c.path) === true;
+                      const unknown = preview.unknown?.includes(c.path) === true;
+                      return (
+                        <div key={c.path} title={c.path} className="flex items-center gap-2 px-3 py-1.5 text-[12.5px]">
+                          <span className={`w-3 shrink-0 text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
+                          <span className="min-w-0 flex-1 truncate">{c.name}</span>
+                          {/* 中性 chip：只提示，不用原生 title。说明由下方唯一的内联
+                              段落承担（chip 内不再叠 sr-only，避免同一句逐行复读）。 */}
+                          {stale && (
+                            <span className="shrink-0 rounded border border-line/60 bg-bg px-1 text-[10px] text-ink-soft">
+                              {t('undoStaleChip')}
+                            </span>
+                          )}
+                          {unknown && (
+                            <span className="shrink-0 rounded px-1 text-[10px] text-ink-faint">
+                              {t('undoUnknownChip')}
+                            </span>
+                          )}
+                          {c.sessions > 1 && (
+                            <span
+                              title={t('wsMultiSessionTitle', { n: c.sessions })}
+                              className="shrink-0 rounded bg-warn/15 px-1 text-[10px] text-warn"
+                            >
+                              {t('wsSessionsBadge', { n: c.sessions })}
+                            </span>
+                          )}
+                          <span className="font-mono text-[11px] text-ok">+{c.adds}</span>
+                          <span className="font-mono text-[11px] text-err">−{c.dels}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
 
-        <div className="mt-4 flex justify-end gap-2">
+              {/* 外部改写 / 无法校验的说明（内联，不依赖 files 数量）。 */}
+              {(preview.stale?.length ?? 0) > 0 && (
+                <div className="mt-2 text-[12px] leading-5 text-ink-soft">{t('undoStaleHint')}</div>
+              )}
+              {(preview.unknown?.length ?? 0) > 0 && (
+                <div className="mt-1 text-[12px] leading-5 text-ink-faint">{t('undoUnknownHint')}</div>
+              )}
+
+              {/* 不会回退的文件及原因（空文件清单时同样渲染）。 */}
+              {skippedEntries.length > 0 && (
+                <div className="mt-3">
+                  <div className="text-[12px] font-medium text-ink">{t('undoSkippedTitle', { n: skippedEntries.length })}</div>
+                  <div className="mt-1 rounded-xl border border-line bg-bg-input py-1">
+                    {skippedEntries.map(([path, reason]) => (
+                      <div key={path} className="flex items-center gap-2 px-3 py-1 text-[12px]">
+                        {/* 目录尾段弱化前置（同 FileLabel 规则）：同名基名文件可区分。
+                            仅单段父目录在深路径下仍可能撞名，hover 用 <Tip> 补回全路径
+                            （项目规范禁止新增原生 title）。 */}
+                        <Tip content={path}>
+                          <span className="flex min-w-0 flex-1 items-baseline">
+                            {dirTail(path) !== '' && <span className="min-w-0 truncate text-ink-faint">{dirTail(path)}</span>}
+                            <span className="shrink-0 text-ink-soft">{baseName(path)}</span>
+                          </span>
+                        </Tip>
+                        <span className="shrink-0 text-[11px] text-ink-faint">{t(SKIP_REASON_KEY[reason])}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* steer：提问与进行中的回合共享 turnSeq，回退会连带更早编辑。 */}
+              {preview.sharedTurn === true && (
+                <div className="mt-2 flex items-start gap-2 rounded-xl bg-warn/10 p-3 text-[12px] leading-5 text-warn">
+                  <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                  <span>{t('undoSharedTurnHint')}</span>
+                </div>
+              )}
+
+              {/* 跨会话共编警示：共享 cwd 下磁盘物理共享，回退会一并还原并影响其他会话。 */}
+              {preview.files.some((c) => c.sessions > 1) && (
+                <div className="mt-2 text-[12px] leading-5 text-warn">{t('undoConfirmShared')}</div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="mt-4 flex shrink-0 justify-end gap-2">
           <button
             onClick={close}
             className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"

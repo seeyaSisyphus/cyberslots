@@ -49,7 +49,7 @@ import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
-import { attributionWindowKind, commandMayWrite, shellNamedPaths } from './fileMutationRisk';
+import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { ompSubagentRoot, subagentFilesFingerprint, subagentGenMsFromFiles } from './omp/subagentUsage';
 import { compatAudit } from './compatAudit';
@@ -1597,13 +1597,20 @@ export class SessionManager {
 
   /** best-effort 提问 mark 快照：独立超时 + 会话删除/undo 后丢弃迟到结果。
    *  markPrompt 失败（影子 git 不可用）保持原语义：吞掉，不阻断 prompt。 */
-  private markPromptBestEffort(sessionId: string, root: string, messageId: string, signal: AbortSignal): Promise<void> {
+  private markPromptBestEffort(
+    sessionId: string,
+    root: string,
+    messageId: string,
+    signal: AbortSignal,
+    shareRunningTurn = false,
+  ): Promise<void> {
     const deadline = new AbortController();
     const guard = AbortSignal.any([signal, deadline.signal]);
     const mark = this.changes
       .markPrompt(sessionId, root, messageId, {
         signal: guard,
         isMessageAlive: () => !this.retiredPromptMarks.get(sessionId)?.has(messageId),
+        shareRunningTurn,
       })
       .catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -5107,7 +5114,9 @@ export class SessionManager {
       // 快照失败/超时（引擎正在写盘/影子 git 不可用）不影响注入，undo 自动
       // 降级为「无快照」消息级回退——最坏情况与旧行为一致，不会更糟。
       if (messageId && s.meta.cwd) {
-        await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal));
+        // steer 注入运行中的回合：mark 与当前回合共享 turnSeq（回退时按回合
+        // 选择会包含 steer 之前的部分 —— 已知限制，与既有 ts 行为一致）。
+        await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
       }
       throwIfAborted(signal);
       markDispatched();
@@ -9937,6 +9946,10 @@ export class SessionManager {
         // 而 `stopReason='background'`（回合挂起、引擎侧仍在跑后台任务）刻意**不**
         // 落 idle（见下方 deferredCompletion），不在这里收表胶囊会一直显示时长。
         this.clearTurnClock(sessionId);
+        // 回合已结束（turn.ended 同步到达）：先闭合 pending 的 turnSeq 借用资格，
+        // 再排队 scanTurnEnd（扫描可能在大根上耗时数秒，期间的 markPrompt 不得
+        // 复用这个已结束回合的序号）。
+        this.changes.noteTurnEnded(s.meta.id);
         // shell 命令产生的文件改动没有 fileChange 事件 → 回合结束快照 diff 扫尾登记。
         // 串行化进 scanSettle 链：changesDigest（赛马审计）会等它落地再取摘要。
         this.scanSettle.set(
@@ -10063,7 +10076,11 @@ export class SessionManager {
             // 写入会被工具时间窗误挂到本会话。可能写的命令再解析具名路径（E3）。
             if (commandMayWrite(command)) {
               this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status, windowKind);
-              this.changes.noteShellPaths(s.meta.id, shellNamedPaths(command), s.meta.cwd);
+              // 按 toolCallId 登记：终态帧通常不带 command（Claude/Kimi/opencode），
+              // 失败时只能凭 id 精确撤销这份 E3 证据（见 noteToolTerminal）。
+              this.changes.noteShellPaths(s.meta.id, shellNamedPaths(command), s.meta.cwd, {
+                toolCallId: event.toolCallId,
+              });
             }
           } else {
             this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status, windowKind);
@@ -10073,18 +10090,38 @@ export class SessionManager {
         const editish =
           kind === 'edit' ||
           /^(writing|editing|creating|deleting|moving|\u4fee\u6539|\u521b\u5efa|\u5220\u9664|\u5199\u5165)/i.test(event.title ?? '');
+        const editPaths = new Set<string>(event.locations ?? []);
+        if (event.content?.diff?.path) editPaths.add(event.content.diff.path);
+        const terminalBad = event.status === 'failed' || event.status === 'canceled';
+        // 内容不可见的成功写者：子代理任务与「没有任何路径的编辑」可能改写
+        // 任意文件 → 整回合的 E2 回执链都不可信（预测-实际校验退化为 unknown）。
+        if (!terminalBad && (kind === 'task' || (editish && editPaths.size === 0))) {
+          this.changes.noteOpaqueWrite(s.meta.id);
+        }
         // 终态失败也要上报：in_progress 阶段的直报是乐观的，工具最终失败时
         // ChangeTracker 必须凭 toolCallId 回收那份归属（否则同回合的并发外部
         // 写入会被当成 E2 铁证错挂进回合/回退轨）。
         if (editish) {
-          const paths = new Set<string>(event.locations ?? []);
-          if (event.content?.diff?.path) paths.add(event.content.diff.path);
-          for (const p of paths) {
+          // 内容回执只由 content.diff 构造；ChangeTracker 只会把它绑定到
+          // 规范路径相同的 noteEdit，locations 里的其它路径不会误绑。
+          const receipt = editReceiptFor(event);
+          for (const p of editPaths) {
             // omp 等引擎的内部 URL scheme（agent:// / pr:// / conflict:// …）
             // 不是磁盘文件，不进变更台账。
             if (isVirtualPath(p)) continue;
-            this.changes.noteEdit(s.meta.id, p, s.meta.cwd, { toolCallId: event.toolCallId, status: event.status });
+            this.changes.noteEdit(s.meta.id, p, s.meta.cwd, {
+              toolCallId: event.toolCallId,
+              status: event.status,
+              ...(receipt ? { receipt } : {}),
+            });
           }
+        }
+        // 终态收口必须与 toolKind/toolName/title/command **完全无关**：Claude 的
+        // 通用收卡终态帧与 Kimi 的 tool.result 只带 toolCallId/status/text，上面
+        // 所有门都会整段跳过。不在这里无条件收口，in_progress 登记的 shell 窗口/
+        // 具名路径与 E2 乐观归属会永久残留（失败命令点名的文件以 E3 错挂清单）。
+        if (event.status === 'completed' || event.status === 'failed' || event.status === 'canceled') {
+          this.changes.noteToolTerminal(s.meta.id, event.toolCallId, event.status);
         }
       } else if (event.type === 'session.contextLost') {
         // 引擎侧上下文已不可信（omp 上游「会话已在用」假回合 / 同族静默降级）：

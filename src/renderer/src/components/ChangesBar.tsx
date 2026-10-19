@@ -20,6 +20,57 @@ import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { Tip } from './Tip';
 
+/** 中性标注 chip 的统一视觉：10px 小字号、弱描边/弱底、不抢路径与统计的主层级。
+ *  只作提示，不使用原生 title（避免与行级 Tip 形成双 tooltip）。 */
+const CHANGE_CHIP_CLASS =
+  'shrink-0 self-center whitespace-nowrap rounded border border-line/60 bg-bg-input/40 px-1 text-[10px] leading-4 text-ink-faint';
+
+/**
+ * 变更行的中性标注 chip（外部已改 / 纯格式 / 含格式）。
+ * 唯一渲染真源：ChangesBar 与 WorkspacePanel 共用，保证两处口径一致。
+ * 解释文本以 sr-only 附在 chip 内进入行按钮可访问名；无字段返回 null。
+ * 刻意不渲染 verified —— 内容校验结论不做主列表徽标。
+ */
+export function ChangeEntryChips({ entry }: { entry: SessionChangeEntry }): JSX.Element | null {
+  const t = useT();
+  const chips: { label: string; hint: string }[] = [];
+  if (entry.externalModified === true) {
+    chips.push({ label: t('changesExternalChip'), hint: t('changesExternalTip') });
+  }
+  if (entry.formatting?.only === true) {
+    chips.push({ label: t('changesFormatOnlyChip'), hint: t('changesFormatOnlyTip') });
+  } else if (entry.formatting) {
+    chips.push({
+      label: t('changesFormatChip'),
+      hint: t('changesFormatTip', { adds: entry.formatting.adds, dels: entry.formatting.dels }),
+    });
+  }
+  if (chips.length === 0) return null;
+  return (
+    <>
+      {chips.map((c) => (
+        <span key={c.label} className={CHANGE_CHIP_CLASS}>
+          {c.label}
+          <span className="sr-only"> {c.hint}</span>
+        </span>
+      ))}
+    </>
+  );
+}
+
+/** 行级 tooltip 的标注说明段（与 {@link ChangeEntryChips} 同源）：
+ *  调用方按「路径 · 外部已改说明 · 格式说明」合成，全行只出现一个 tooltip。 */
+export function changeEntryTips(entry: SessionChangeEntry, t: ReturnType<typeof useT>): string[] {
+  const tips: string[] = [];
+  if (entry.externalModified === true) tips.push(t('changesExternalTip'));
+  if (entry.formatting?.only === true) {
+    tips.push(t('changesFormatOnlyTip'));
+  } else if (entry.formatting) {
+    tips.push(t('changesFormatTip', { adds: entry.formatting.adds, dels: entry.formatting.dels }));
+  }
+  return tips;
+}
+
 export default function ChangesBar({ sessionId, entries }: { sessionId: string; entries: SessionChangeEntry[] }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -62,11 +113,12 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
           {entries.map((e) => {
             const untracked = e.tracked === false;
             return (
-              <li key={e.path} className="flex items-baseline gap-2 text-ui transition hover:bg-bg-hover">
+              <li key={e.path} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-ui transition hover:bg-bg-hover">
                 {untracked ? (
                   // 影子 git 不可见（嵌套仓库/目录外）：无行数、不提供 diff 跳转。
                   <>
                     <FileLabel path={e.path} name={e.name} root={cwd} faint />
+                    <ChangeEntryChips entry={e} />
                     <Tip content={t('wsUntrackedFileTitle')}>
                       <span className="shrink-0 self-center text-ink-faint">
                         <Info size={12} />
@@ -74,12 +126,13 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
                     </Tip>
                   </>
                 ) : (
-                  <Tip content={e.path}>
+                  <Tip content={[e.path, ...changeEntryTips(e, t)].join(' · ')}>
                     <button
                       onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
-                      className="flex min-w-0 flex-1 items-baseline gap-2 text-left"
+                      className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
                     >
                       <FileLabel path={e.path} name={e.name} root={cwd} tip={false} />
+                      <ChangeEntryChips entry={e} />
                       {e.status === 'accepted' && (
                         <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
                       )}

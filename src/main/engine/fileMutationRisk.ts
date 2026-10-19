@@ -3,6 +3,68 @@ import type { EngineEvent } from '@shared/types';
 /** tool.upsert 事件的窄类型 — 只读取判断「工具是否可能改动工作区文件」所需字段。 */
 export type ToolUpsertEvent = Extract<EngineEvent, { type: 'tool.upsert' }>;
 
+/** 一次编辑工具的内容回执（E2「预测-实际」校验的唯一内容证据）。
+ *
+ *  只由 `content.diff.path` 绑定：`event.locations` 里的其它路径可能只是工具
+ *  读取/提及的文件，不能拿来当写盘证据。`full` = Write/Create（newText 即完整
+ *  文件内容）；`replace` = Edit（oldText 在文件里必须恰好出现一次）。 */
+export interface EditReceipt {
+  /** 引擎上报的 diff 路径原文（绑定前由调用方规范化后比较）。 */
+  path: string;
+  /** 产出该回执的工具调用 id（必须与 noteEdit 的 toolCallId 一致）。 */
+  toolCallId: string;
+  kind: 'full' | 'replace';
+  oldText?: string;
+  newText: string;
+}
+
+/** 明确是「整文件写入」的工具名（小写比较）。 */
+const WRITE_TOOL_NAMES = new Set([
+  'write',
+  'write_file',
+  'writefile',
+  'create_file',
+  'createfile',
+  'create',
+  'new_file',
+  'newfile',
+]);
+
+/** 只有 toolKind 与 toolName 都缺失时才允许用标题兜底判 Write/Create。 */
+const WRITE_TITLE_RE = /^(?:writing|creating|写入|创建)/i;
+
+/**
+ * 从 tool.upsert 构造内容回执（null = 该工具没有可重放的内容证据）。
+ *
+ * 判定顺序（宁可 no-receipt，不可把 Edit 当 Write）：
+ *  1. toolName 命中 Write/Create 家族 → full；
+ *  2. toolName 是已识别的 Edit/MultiEdit → 永不被 toolKind/title 改判
+ *     （MultiEdit 聚合多段编辑，无法链式重放 → no-receipt）；
+ *  3. toolKind === 'write' → full；
+ *  4. toolKind 与 toolName 都缺失时，title 以 writing/creating/写入/创建 开头 → full；
+ *  5. 否则只有 oldText（非空）+ newText 同时存在才算 replace。
+ */
+export function editReceiptFor(event: ToolUpsertEvent): EditReceipt | undefined {
+  const toolCallId = (event.toolCallId ?? '').trim();
+  if (!toolCallId) return undefined;
+  const diff = event.content?.diff;
+  if (!diff || typeof diff.path !== 'string' || !diff.path) return undefined;
+  if (typeof diff.newText !== 'string') return undefined;
+  const name = (event.toolName ?? '').trim().toLowerCase();
+  const kind = (event.toolKind ?? '').trim().toLowerCase();
+  // MultiEdit 的 diff 是多段编辑的聚合（或仅最终片段），无法按事件顺序重放。
+  if (name === 'multiedit' || name === 'multi_edit') return undefined;
+  // 已识别 Edit：只有 old+new 才能构成 replace；缺 old 时不得靠 kind/title 升级成 Write。
+  const namedEdit = name === 'edit';
+  let full = WRITE_TOOL_NAMES.has(name);
+  if (!full && !namedEdit && kind === 'write') full = true;
+  if (!full && !name && !kind && WRITE_TITLE_RE.test(event.title ?? '')) full = true;
+  if (full) return { path: diff.path, toolCallId, kind: 'full', newText: diff.newText };
+  const oldText = typeof diff.oldText === 'string' ? diff.oldText : '';
+  if (oldText.length === 0) return undefined;
+  return { path: diff.path, toolCallId, kind: 'replace', oldText, newText: diff.newText };
+}
+
 /** 统一定义的「会写文件/可能间接写文件」的 toolKind。 */
 const MUTATING_KINDS = new Set(['edit', 'write', 'delete', 'move', 'execute', 'shell', 'bash', 'command', 'task']);
 

@@ -16,7 +16,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
-import { readdir, stat, unlink } from 'node:fs/promises';
+import { lstat, readdir, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, parse, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -28,7 +28,22 @@ import { dirSize } from '../fs/dirSize';
 
 const execFileAsync = promisify(execFile);
 
-type GitResult = { code: number; stdout: string; stderr: string };
+type GitResult = { code: number; stdout: string; stderr: string; timedOut: boolean };
+
+/** execFile 的失败是否来自 **timeout 杀进程**（而不是 maxBuffer 爆掉）。
+ *
+ *  Node 在两种情况下都会以 `killed=true, signal='SIGTERM'` 结束子进程：
+ *  显式 `timeout` 到期，以及 stdout 超过 `maxBuffer`（此外 maxBuffer 还带
+ *  `code='ERR_CHILD_PROCESS_STDIO_MAXBUFFER'`）。二者语义天差地别：
+ *  - timeout = **没扫完**（判据不可信 → scan-timeout 保库 + 冷却重试）；
+ *  - maxBuffer = 输出太大（本次命令不可用 → 交回 BFS 回退，绝不能死循环重试）。
+ *  因此判定必须显式排除 maxBuffer 的 code。 */
+export function isTimeoutKill(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; killed?: unknown; signal?: unknown };
+  if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return false;
+  return e.killed === true && e.signal === 'SIGTERM';
+}
 
 export type FileStatus = 'modified' | 'added' | 'deleted';
 
@@ -66,6 +81,15 @@ const LOW_DISK_WARN_MS = 60_000;
 const REPO_SIZE_CHECK_MS = 300_000;
 /** statfs 结果缓存：回合起止/mark 密集快照点共享一次系统调用。 */
 const STATFS_CACHE_MS = 10_000;
+
+/** git blob 对象 hash（raw bytes 精确口径）：`<algo>("blob " + len + "\0" + bytes)`。
+ *
+ *  与 `git hash-object --stdin` 完全一致；导出给纯单测锁定「按 afterHash 长度
+ *  选算法（40=sha1 / 64=sha256）」的语义，避免把 sha256 仓库硬算成 sha1。 */
+export function gitBlobHashHex(bytes: Buffer, algo: 'sha1' | 'sha256'): string {
+  const header = Buffer.from(`blob ${bytes.length}\0`, 'utf8');
+  return createHash(algo).update(header).update(bytes).digest('hex');
+}
 
 /** cwd 是否就是盘符根（E:\ / \\server\share\ / /）——整盘工作区直接拒用影子 git。 */
 export function isDriveRoot(root: string): boolean {
@@ -121,18 +145,102 @@ export class ShadowGit {
     return next;
   }
 
-  private async git(gitdir: string, root: string, args: string[]): Promise<GitResult> {
+  /** 继承的 GIT_* 重定向变量会把影子 index/对象库静默指到别处（宿主若在
+   *  git hook / IDE 内启动本进程尤其常见）：显式删除这 7 个「改写到哪」的
+   *  变量，影子仓库的坐标只由 --git-dir/--work-tree 决定。PATH/HOME/
+   *  GIT_CONFIG_* 不动 —— 本轮只收口重定向面，避免跨平台行为漂移。
+   *  单一真源：所有 git 调用（含 showBytes 的 buffer 通道）共用这份清理表。 */
+  private gitEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.GIT_DIR;
+    delete env.GIT_WORK_TREE;
+    delete env.GIT_INDEX_FILE;
+    delete env.GIT_OBJECT_DIRECTORY;
+    delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+    delete env.GIT_CEILING_DIRECTORIES;
+    delete env.GIT_TEMPLATE_DIR;
+    return env;
+  }
+
+  /** 影子仓库的固定坐标 + 机器可读参数（单一真源，text/buffer 通道共用）。 */
+  private gitArgv(gitdir: string, root: string, args: string[]): string[] {
+    return [
+      // 路径输出一律机器可读：调用方另加 -z 走 NUL 记录（不经过 C-style
+      // 引号）；quotePath=false 是双保险（-z 下 git 本就不再引号）。
+      '-c',
+      'core.quotePath=false',
+      '-c',
+      'core.ignoreStat=false',
+      '-c',
+      'core.splitIndex=false',
+      // 所有 rel/`.` 都是**字面** pathspec：默认 glob 语义下 `[x].txt`
+      // 会同时命中 `x.txt`，scoped diff 会把未 touched 的文件带进本会话。
+      '--literal-pathspecs',
+      '--git-dir',
+      gitdir,
+      '--work-tree',
+      root,
+      ...args,
+    ];
+  }
+
+  private async git(
+    gitdir: string,
+    root: string,
+    args: string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<GitResult> {
     try {
-      const { stdout, stderr } = await execFileAsync('git', ['--git-dir', gitdir, '--work-tree', root, ...args], {
+      const { stdout, stderr } = await execFileAsync('git', this.gitArgv(gitdir, root, args), {
         cwd: root,
+        env: this.gitEnv(),
         windowsHide: true,
         maxBuffer: 64 * 1024 * 1024,
+        ...(opts?.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {}),
       });
-      return { code: 0, stdout, stderr };
+      return { code: 0, stdout, stderr, timedOut: false };
     } catch (e) {
       const err = e as { code?: unknown; stdout?: string; stderr?: string };
-      return { code: typeof err.code === 'number' ? err.code : 1, stdout: err.stdout ?? '', stderr: err.stderr ?? String(e) };
+      // 先留原始 code 再做数值归一化：isTimeoutKill 必须能看见 maxBuffer 的
+      // 字符串 code（归一化后它就变成 1，与普通失败不可区分）。
+      return {
+        code: typeof err.code === 'number' ? err.code : 1,
+        stdout: err.stdout ?? '',
+        stderr: err.stderr ?? String(e),
+        timedOut: isTimeoutKill(e),
+      };
     }
+  }
+
+  /** 与 git() 同坐标/同环境的 **原始字节** 通道（showBytes 用）。
+   *  不能复用 git()：它按 utf8 解码 stdout，非法 UTF-8 会被替换成 U+FFFD，
+   *  而回执校验必须拿到与 git blob 完全一致的字节。 */
+  private async gitBuffer(
+    gitdir: string,
+    root: string,
+    args: string[],
+  ): Promise<{ code: number; stdout: Buffer; stderr: string }> {
+    return new Promise((resolve) => {
+      execFile(
+        'git',
+        this.gitArgv(gitdir, root, args),
+        {
+          cwd: root,
+          env: this.gitEnv(),
+          windowsHide: true,
+          maxBuffer: 64 * 1024 * 1024,
+          encoding: 'buffer',
+        },
+        (err, stdout, stderr) => {
+          const code = err && typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : err ? 1 : 0;
+          resolve({
+            code,
+            stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? ''),
+            stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr ?? ''),
+          });
+        },
+      );
+    });
   }
 
   private ensure(root: string): Promise<string | null> {
@@ -164,9 +272,12 @@ export class ShadowGit {
         await this.refuse(root, { reason: 'drive-root' });
         return null;
       }
-      const over = await this.assessRoot(root);
-      if (over) {
-        await this.refuse(root, over);
+      // 快速闸：maxFiles<=0 = 明确不放行任何文件，无需先建库再扫（也避免对
+      // 盘根跑 ls-files）。必须在 init 之前，否则这里会白建一个马上被 refuse
+      // 销毁的影子库。
+      if (this.limits.maxFiles <= 0) {
+        // 体积未知：不是「工作树 0 字节」，留给展示层用「未统计」占位。
+        await this.refuse(root, { reason: 'too-large', files: 0 });
         return null;
       }
       const gitdir = this.gitdirFor(root);
@@ -194,18 +305,29 @@ export class ShadowGit {
           for (const [k, v] of configs) {
             await this.git(gitdir, root, ['config', k, v]);
           }
-          try {
-            mkdirSync(join(gitdir, 'info'), { recursive: true });
-            writeFileSync(join(gitdir, 'info', 'exclude'), SHADOW_EXCLUDE.join('\n') + '\n', 'utf8');
-          } catch {
-            /* ignore */
-          }
         }
-        return gitdir;
+        // info/exclude 幂等补写（HEAD 已存在时也写）：规模闸门的 git 可见集
+        // 依赖 `ls-files --exclude-standard`，旧版本建的影子库可能缺这个文件
+        // 或内容已过期；只在 init 分支写会让老库把 node_modules 等重目录算进去。
+        try {
+          mkdirSync(join(gitdir, 'info'), { recursive: true });
+          writeFileSync(join(gitdir, 'info', 'exclude'), SHADOW_EXCLUDE.join('\n') + '\n', 'utf8');
+        } catch {
+          /* ignore */
+        }
       } catch (err) {
         log.warn('changes', 'shadow git ensure failed — change tracking disabled for this root', { root }, err);
         return null;
       }
+      // 规模闸门放在库初始化之后：按 `git ls-files --cached --others
+      // --exclude-standard` 的可见集计数（与 `git add -A` 同源、尊重
+      // .gitignore / 影子 info/exclude），而不是原始 BFS 文件数。
+      const over = await this.assessRoot(root, gitdir);
+      if (over) {
+        await this.refuse(root, over);
+        return null;
+      }
+      return gitdir;
     })();
     this.ready.set(root, p);
     return p;
@@ -256,16 +378,94 @@ export class ShadowGit {
   }
 
   /**
-   * 规模扫描：BFS 累计工作树文件数/字节数，超阈值或超时返回判拒原因（null = 放行）。
+   * 规模扫描入口：创建**单一** 30s deadline，先按 git 可见集计数；git 不可用
+   * 时（非零退出 / 输出超过 maxBuffer）退回旧 BFS，并共享同一 deadline。
+   * 超时 = scan-timeout（保库 + 冷却重试），与真超限严格区分。
+   */
+  private async assessRoot(root: string, gitdir: string): Promise<ShadowRefusal | null> {
+    const deadline = Date.now() + ASSESS_TIMEOUT_MS;
+    const visible = await this.assessVisibleSet(root, gitdir, deadline);
+    if (visible !== 'fallback') return visible;
+    return this.assessByBfs(root, deadline);
+  }
+
+  /**
+   * git 可见集口径的规模扫描（与 `git add -A` 同源）。
+   *
+   *  `ls-files --cached --others --exclude-standard` = 索引里已有的 + 未跟踪但
+   *  不被 .gitignore/影子 info/exclude 忽略的文件。这正是快照实际会纳入的集合：
+   *  大工作区里常见的 `node_modules/`、`dist/`、本地缓存等 gitignore 产物不再
+   *  被当成「工作树规模」误判 too-large。
+   *
+   *  - `-z`：NUL 记录，非 ASCII 路径不被引号化；
+   *  - Set 去重（--cached 与 --others 理论上不重叠，但索引态异常时可能重复）；
+   *  - 尾斜杠条目 = 嵌套仓库 gitlink：按 1 文件 0 字节计；
+   *  - 64 条/批 lstat：ENOENT 跳过（扫描期间被删），其它 stat 错误按 0 字节但
+   *    仍计 1 文件（宁可多看不可漏看）；
+   *  - 超时没有可信的部分结果：返回 scan-timeout 而不是把已解析条数当结论。
+   *  - 非零退出返回 'fallback'（**绝不 fail-open**：git 失败时不能当 0 文件放行）。 */
+  private async assessVisibleSet(
+    root: string,
+    gitdir: string,
+    deadline: number,
+  ): Promise<ShadowRefusal | null | 'fallback'> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { reason: 'scan-timeout', files: 0 };
+    const ls = await this.git(gitdir, root, ['ls-files', '--cached', '--others', '--exclude-standard', '-z'], {
+      timeoutMs: Math.max(1, remaining),
+    });
+    const listed = new Set<string>();
+    for (const p of ls.stdout.split('\0')) if (p) listed.add(p);
+    if (ls.timedOut) {
+      // 没扫完 ≠ 太大：保库 + 冷却重试（files 只作诊断投影）。字节未统计，
+      // 不投影假的 bytes=0（展示层会据此显示「未统计」占位）。
+      return { reason: 'scan-timeout', files: listed.size };
+    }
+    if (ls.code !== 0) return 'fallback';
+    if (listed.size > this.limits.maxFiles) {
+      // 文件数闸在 lstat 之前命中：字节数未知（同上，不伪造 0 B）。
+      return { reason: 'too-large', files: listed.size };
+    }
+    const paths = [...listed];
+    let files = 0;
+    let bytes = 0;
+    for (let i = 0; i < paths.length; i += 64) {
+      const batch = paths.slice(i, i + 64);
+      const sizes = await Promise.all(
+        batch.map(async (rel): Promise<number | null> => {
+          if (rel.endsWith('/')) return 0; // 嵌套仓库 gitlink
+          try {
+            const st = await lstat(join(root, rel));
+            return st.size;
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null; // 扫描期间消失
+            return 0;
+          }
+        }),
+      );
+      for (const s of sizes) {
+        if (s === null) continue;
+        files++;
+        bytes += s;
+      }
+      if (Date.now() > deadline) return { reason: 'scan-timeout', files, bytes };
+      if (files > this.limits.maxFiles) return { reason: 'too-large', files, bytes };
+      if (bytes > this.limits.maxBytes) return { reason: 'too-large', files, bytes };
+    }
+    return null;
+  }
+
+  /**
+   * 旧 BFS 口径（git 不可用时的兜底；与旧实现逐行一致）：累计工作树文件数/
+   * 字节数，超阈值或超时返回判拒原因（null = 放行）。
    * 跳过影子 exclude 目录、任何 .git 目录（git add 同样不下钻嵌套仓库）、
    * symlink/junction（防穿透别盘与环）与无权限目录（如 System Volume Information）。
-   * 每 root 每进程只经 ensure 记忆化跑一次；git add -A 本身也要整树遍历，
-   * 这里提前一轮只读探测的代价与首张快照同量级。
+   * 与 assessVisibleSet 共享同一个 deadline —— git 尝试耗尽时间后很快
+   * scan-timeout，如实表达「没扫完」而不是误报 too-large。
    */
-  private async assessRoot(root: string): Promise<ShadowRefusal | null> {
+  private async assessByBfs(root: string, deadline: number): Promise<ShadowRefusal | null> {
     const skip = new Set(SHADOW_EXCLUDE.map((x) => x.replace(/\/+$/, '').toLowerCase()));
     skip.add('.git');
-    const deadline = Date.now() + ASSESS_TIMEOUT_MS;
     let files = 0;
     let bytes = 0;
     const queue: string[] = [root];
@@ -398,6 +598,20 @@ export class ShadowGit {
     });
   }
 
+  /** 快照里某文件的**原始字节**（null = 快照中不存在/不可读）。
+   *
+   *  与 show() 的差别只在解码：回执校验要按 git blob 协议精确计算 hash，
+   *  非法 UTF-8 一旦被 `toString('utf8')` 替换成 U+FFFD 就再也无法往返。 */
+  async showBytes(root: string, hash: string, abs: string): Promise<Buffer | null> {
+    const rel = relative(root, abs).split('\\').join('/');
+    return this.lock(root, async () => {
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return null;
+      const r = await this.gitBuffer(gitdir, root, ['cat-file', '-p', `${hash}:${rel}`]);
+      return r.code === 0 ? r.stdout : null;
+    });
+  }
+
   /** 自快照以来的全部变更（相对路径 → 增删/类型）。
    *  paths 给定时只刷新/比对这些路径（posix、相对 root）—— 调用方 ChangeTracker.list
    *  只关心本会话碰过的那几个文件，而整树口径的代价随根规模线性上涨：实测
@@ -436,17 +650,24 @@ export class ShadowGit {
       const add = scoped
         ? await this.git(gitdir, root, ['add', '-A', '--', ...spec])
         : await this.git(gitdir, root, ['add', '-A']); // 刷新 index=工作树，纳入新建/删除
-      const nam = await this.git(gitdir, root, ['diff', '--cached', '--name-status', '--no-renames', hash, '--', ...spec]);
+      // -z：路径输出机器可读（`STATUS\0path\0`），非 ASCII 路径不再被引号化。
+      const nam = await this.git(gitdir, root, [
+        'diff',
+        '--cached',
+        '--name-status',
+        '--no-renames',
+        '-z',
+        hash,
+        '--',
+        ...spec,
+      ]);
       const status = new Map<string, FileStatus>();
       if (nam.code === 0) {
-        for (const line of nam.stdout.split('\n')) {
-          const t = line.trim();
-          if (!t) continue;
-          const tab = t.indexOf('\t');
-          if (tab < 0) continue;
-          const code = t.slice(0, tab);
-          const file = t.slice(tab + 1).trim();
-          if (!file) continue;
+        const tokens = nam.stdout.split('\0');
+        for (let i = 0; i + 1 < tokens.length; i += 2) {
+          const code = tokens[i]!;
+          const file = tokens[i + 1]!;
+          if (!code || !file) continue;
           status.set(file, code.startsWith('A') ? 'added' : code.startsWith('D') ? 'deleted' : 'modified');
         }
       }
@@ -458,33 +679,23 @@ export class ShadowGit {
         '--cached',
         '--numstat',
         '--no-renames',
+        '-z',
         '--ignore-cr-at-eol',
         hash,
         '--',
         ...spec,
       ]);
       if (num.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(num.stderr)) {
-        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', hash, '--', ...spec]);
+        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', '-z', hash, '--', ...spec]);
       }
-      for (const line of num.stdout.split('\n')) {
-        const t = line.trim();
-        if (!t) continue;
-        const parts = t.split('\t');
-        if (parts.length < 3) continue;
-        const [a, d] = parts;
-        const file = parts.slice(2).join('\t');
-        const binary = a === '-' || d === '-';
+      for (const [file, e] of this.parseNumstat(num.stdout)) {
         const st = status.get(file) ?? 'modified';
         // M + 0/0（非二进制）= 纯行尾/文件末尾换行/mode 翻转，无内容变更 → 不进统计。
         // A/D + 0/0 = 空文件增删（真实文件级变更），二进制（-）照常 —— 都必须保留。
         // 注：T（typechange）在上方 name-status 解析处归并为 modified，极罕见；
         // T+0/0 随 M 一并滤除，接受。
-        if (!binary && st === 'modified' && parseInt(a!, 10) === 0 && parseInt(d!, 10) === 0) continue;
-        out.set(file, {
-          adds: a === '-' ? 0 : parseInt(a!, 10) || 0,
-          dels: d === '-' ? 0 : parseInt(d!, 10) || 0,
-          status: st,
-        });
+        if (!e.binary && st === 'modified' && e.adds === 0 && e.dels === 0) continue;
+        out.set(file, { adds: e.adds, dels: e.dels, status: st });
       }
       // numstat 成功时：name-status 不受 --ignore-cr-at-eol 影响，仍列出 EOL 文件，
       // 照旧补回会以 +0/-0 混进面板 → 只补非 M 条目。
@@ -506,49 +717,58 @@ export class ShadowGit {
   }
 
   /**
-   * 解析 `git diff --raw` 输出行（`:100644 100644 <old> <new> <STATUS>\t<path>`）。
-   * 调用方一律带 `--no-abbrev`（全长 40 字符）：`core.abbrev=auto` 会随对象数
-   * 增长自动升位，缩写形态随之变化 —— 台账里落账的 hash 若按缩写存，跨进程/
-   * 跨回合比较就会因长度不同而恒不等（回退被永久误拦）。两侧缺失用全零占位
-   * → 投影为 null。路径按第一个 TAB 切（路径自身可含空格）。
+   * 解析 `git diff --raw -z` 输出：记录形如 `:<meta>\0<path>\0`（成对 NUL
+   * token）。调用方一律带 `--no-abbrev`（全长 40 字符）：`core.abbrev=auto`
+   * 会随对象数增长自动升位，缩写形态随之变化 —— 台账里落账的 hash 若按缩写
+   * 存，跨进程/跨回合比较就会因长度不同而恒不等（回退被永久误拦）。两侧缺失
+   * 用全零占位 → 投影为 null。
+   *
+   *  **必须用 -z**：默认输出对非 ASCII/特殊字符路径做 C-style 引号（`"\346..."`），
+   * 与台账的 UTF-8 rel 永不相等 → 文件从 diffNames/统计/afterHash 全链路静默
+   * 消失。NUL 记录里路径原样保留（不 trim、不 strip 空白）。
    */
   private parseRawDiff(stdout: string): Map<string, RawDiffEntry> {
     const out = new Map<string, RawDiffEntry>();
-    for (const line of stdout.split('\n')) {
-      const t = line.replace(/\r$/, '');
-      if (!t.startsWith(':')) continue;
-      const tab = t.indexOf('\t');
-      if (tab < 0) continue;
-      const meta = t.slice(1, tab).split(' ');
+    const tokens = stdout.split('\0');
+    for (let i = 0; i + 1 < tokens.length; i += 1) {
+      const metaTok = tokens[i]!;
+      if (!metaTok.startsWith(':')) continue;
+      const meta = metaTok.slice(1).split(' ');
       if (meta.length < 5) continue;
+      const file = tokens[i + 1]!;
+      if (!file) continue;
       const oldHash = meta[2]!;
       const newHash = meta[3]!;
       const code = meta[4]!;
-      const file = t.slice(tab + 1).trim();
-      if (!file) continue;
       out.set(file, {
         status: code.startsWith('A') ? 'added' : code.startsWith('D') ? 'deleted' : 'modified',
         oldHash: NULL_HASH_RE.test(oldHash) ? null : oldHash,
         newHash: NULL_HASH_RE.test(newHash) ? null : newHash,
       });
+      i += 1; // 消费 path token
     }
     return out;
   }
 
-  /** 解析 `git diff --numstat` 输出行（`<adds>\t<dels>\t<path>`；二进制侧为 `-`）。 */
+  /** 解析 `git diff --numstat -z` 输出：NUL 分隔记录（`<adds>\t<dels>\t<path>`；
+   *  二进制侧为 `-`）。路径为第二个 TAB 之后的**全部**内容（可含空格/制表符），
+   *  不 trim —— 默认非 -z 输出会对非 ASCII 路径加 C-style 引号，导致键永不匹配。 */
   private parseNumstat(stdout: string): Map<string, NumstatEntry> {
     const out = new Map<string, NumstatEntry>();
-    for (const line of stdout.split('\n')) {
-      const t = line.trim();
-      if (!t) continue;
-      const parts = t.split('\t');
-      if (parts.length < 3) continue;
-      const [a, d] = parts;
-      const file = parts.slice(2).join('\t');
+    for (const rec of stdout.split('\0')) {
+      if (!rec) continue;
+      const t1 = rec.indexOf('\t');
+      if (t1 < 0) continue;
+      const t2 = rec.indexOf('\t', t1 + 1);
+      if (t2 < 0) continue;
+      const a = rec.slice(0, t1);
+      const d = rec.slice(t1 + 1, t2);
+      const file = rec.slice(t2 + 1);
+      if (!file) continue; // --no-renames 下不应出现空路径；renames 记录保守跳过
       const binary = a === '-' || d === '-';
       out.set(file, {
-        adds: binary ? 0 : parseInt(a!, 10) || 0,
-        dels: binary ? 0 : parseInt(d!, 10) || 0,
+        adds: binary ? 0 : parseInt(a, 10) || 0,
+        dels: binary ? 0 : parseInt(d, 10) || 0,
         binary,
       });
     }
@@ -570,7 +790,7 @@ export class ShadowGit {
       if (!gitdir) return new Map<string, RawDiffEntry>();
       const spec = paths && paths.length > 0 ? [...paths] : ['.'];
       // --no-abbrev：落账/比较一律用全长 hash（缩写长度会随 core.abbrev 升位）。
-      const r = await this.git(gitdir, root, ['diff', '--raw', '--no-abbrev', '--no-renames', from, to, '--', ...spec]);
+      const r = await this.git(gitdir, root, ['diff', '--raw', '--no-abbrev', '--no-renames', '-z', from, to, '--', ...spec]);
       if (r.code !== 0) return new Map<string, RawDiffEntry>();
       return this.parseRawDiff(r.stdout);
     });
@@ -590,7 +810,7 @@ export class ShadowGit {
   }
 
   /** diffNumstatBetween 的**成败可判**形态：`ok=false` = ensure 失败 / 最终 git
-   *  命令非零退出（含 --ignore-cr-at-eol 回退后仍失败）/ 解析抛错。
+   *  命令非零退出（含忽略类标志回退后仍失败）/ 解析抛错。
    *
    *  调用方不得把 `ok=false` 的空表读成「git 成功但无差异」：`git diff -w`
    *  对语义无变化的文件是**整条省略**（不是输出 `0 0`），「缺席 = 零语义变更」
@@ -600,22 +820,38 @@ export class ShadowGit {
     from: string,
     to: string,
     paths?: readonly string[],
-    opts?: { ignoreWhitespace?: boolean; ignoreCrAtEol?: boolean },
+    opts?: { ignoreWhitespace?: boolean; ignoreBlankLines?: boolean; ignoreCrAtEol?: boolean },
   ): Promise<{ ok: boolean; changes: Map<string, { adds: number; dels: number }> }> {
     return this.lock(root, async () => {
       const out = new Map<string, { adds: number; dels: number }>();
       const gitdir = await this.ensure(root);
       if (!gitdir) return { ok: false, changes: out };
-      const args = ['diff', '--numstat', '--no-renames'];
+      const args = ['diff', '--numstat', '--no-renames', '-z'];
       if (opts?.ignoreWhitespace) args.push('-w');
+      if (opts?.ignoreBlankLines) args.push('--ignore-blank-lines');
       if (opts?.ignoreCrAtEol) args.push('--ignore-cr-at-eol');
       const spec = paths && paths.length > 0 ? [...paths] : ['.'];
       args.push(from, to, '--', ...spec);
       let r = await this.git(gitdir, root, args);
-      // git 2.14+ 才支持 --ignore-cr-at-eol；不识别时回退裸 numstat（口径退化为
-      // 无行尾忽略，而不是整表为空），与 diffStat/diffStatDetailed 的兜底一致。
-      if (opts?.ignoreCrAtEol && r.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(r.stderr)) {
-        r = await this.git(gitdir, root, args.filter((a) => a !== '--ignore-cr-at-eol'));
+      // 老 git 不识别某个忽略标志（2.14 前的 --ignore-cr-at-eol 等）时，回退必须
+      // **只删 stderr 点名的那一个**：它决定了剩余标志是否仍然生效。绝不能按
+      // 「累积删除」一次性剥掉全部标志（那会在只缺一个标志的 git 上永久丢掉其它
+      // 忽略语义，把语义差异误读成纯格式）。两个新标志都不被试别出来时才退到裸
+      // numstat（口径退化为无忽略，而不是整表为空）。
+      const ignoreFlags = ['-w', '--ignore-blank-lines', '--ignore-cr-at-eol'];
+      const requested = ignoreFlags.filter((f) => args.includes(f));
+      const usageFailed =
+        r.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(r.stderr);
+      if (usageFailed && requested.length > 0) {
+        let retryArgs: string[] | null = null;
+        if (r.stderr.includes('--ignore-cr-at-eol') && args.includes('--ignore-cr-at-eol')) {
+          retryArgs = args.filter((a) => a !== '--ignore-cr-at-eol');
+        } else if (r.stderr.includes('--ignore-blank-lines') && args.includes('--ignore-blank-lines')) {
+          retryArgs = args.filter((a) => a !== '--ignore-blank-lines');
+        } else if (requested.some((f) => f !== '-w')) {
+          retryArgs = args.filter((a) => !ignoreFlags.includes(a));
+        }
+        if (retryArgs) r = await this.git(gitdir, root, retryArgs);
       }
       if (r.code !== 0) return { ok: false, changes: out };
       try {
@@ -625,6 +861,63 @@ export class ShadowGit {
         return { ok: false, changes: new Map<string, { adds: number; dels: number }>() };
       }
       return { ok: true, changes: out };
+    });
+  }
+
+  /** 两快照树之间的 unified=0 patch（按相对路径分组；只供「纯格式」行级守卫）。
+   *
+   *  为什么用 patch 而不是再读两份全文：格式化守卫只关心**改动行**是否仅
+   *  首尾空白/空行差异；-U0 只输出变更行，配对成本最低。git 失败/不可用时
+   *  `ok=false`（调用方必须保持「未知」，不得据此臆造纯格式）。 */
+  async diffPatchBetween(
+    root: string,
+    from: string,
+    to: string,
+    paths?: readonly string[],
+  ): Promise<{ ok: boolean; patches: Map<string, string> }> {
+    return this.lock(root, async () => {
+      const patches = new Map<string, string>();
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return { ok: false, patches };
+      const spec = paths && paths.length > 0 ? [...paths] : ['.'];
+      const r = await this.git(gitdir, root, [
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--unified=0',
+        '--no-renames',
+        from,
+        to,
+        '--',
+        ...spec,
+      ]);
+      if (r.code !== 0) return { ok: false, patches };
+      let current: { rel: string; lines: string[] } | null = null;
+      const flush = (): void => {
+        if (current) patches.set(current.rel, current.lines.join('\n'));
+        current = null;
+      };
+      for (const line of r.stdout.split('\n')) {
+        if (line.startsWith('diff --git ')) {
+          flush();
+          continue;
+        }
+        if (line.startsWith('+++ ')) {
+          const p = line.slice(4);
+          current = p === '/dev/null' ? current : { rel: p.startsWith('b/') ? p.slice(2) : p, lines: [] };
+          continue;
+        }
+        if (line.startsWith('--- ')) {
+          const p = line.slice(4);
+          if (!current && p !== '/dev/null') current = { rel: p.startsWith('a/') ? p.slice(2) : p, lines: [] };
+          continue;
+        }
+        if (line.startsWith('\\')) continue; // "\ No newline at end of file"
+        current?.lines.push(line);
+      }
+      flush();
+      return { ok: true, patches };
     });
   }
 
@@ -639,33 +932,56 @@ export class ShadowGit {
     hash: string,
     paths?: readonly string[],
   ): Promise<Map<string, { adds: number; dels: number; status: FileStatus; oldHash: string | null; newHash: string | null }>> {
+    return (await this.diffStatDetailedChecked(root, hash, paths)).changes;
+  }
+
+  /** diffStatDetailed 的**成败可判**形态（同 diffStatChecked 的语义）：
+   *  `ok=false` = 本次 git 调用不可信（ensure/raw/numstat 均失败），空表不能
+   *  读成「没有差异」。回退预览的 stale/unknown 判定必须区分这一点。 */
+  async diffStatDetailedChecked(
+    root: string,
+    hash: string,
+    paths?: readonly string[],
+  ): Promise<{ ok: boolean; changes: Map<string, { adds: number; dels: number; status: FileStatus; oldHash: string | null; newHash: string | null }> }> {
     return this.lock(root, async () => {
       const out = new Map<
         string,
         { adds: number; dels: number; status: FileStatus; oldHash: string | null; newHash: string | null }
       >();
       const gitdir = await this.ensure(root);
-      if (!gitdir) return out;
+      if (!gitdir) return { ok: false, changes: out };
       const scoped = !!paths && paths.length > 0;
       const spec = scoped ? [...paths] : ['.'];
-      if (scoped) await this.git(gitdir, root, ['add', '-A', '--', ...spec]);
-      else await this.git(gitdir, root, ['add', '-A']);
+      const add = scoped
+        ? await this.git(gitdir, root, ['add', '-A', '--', ...spec])
+        : await this.git(gitdir, root, ['add', '-A']);
       // --no-abbrev：台账 lastWriteHash / 回退闸门按全长 hash 落账与比较
       // （缩写长度会随 core.abbrev 升位，跨进程比较会恒不等）。
-      const raw = await this.git(gitdir, root, ['diff', '--cached', '--raw', '--no-abbrev', '--no-renames', hash, '--', ...spec]);
+      const raw = await this.git(gitdir, root, [
+        'diff',
+        '--cached',
+        '--raw',
+        '--no-abbrev',
+        '--no-renames',
+        '-z',
+        hash,
+        '--',
+        ...spec,
+      ]);
       const parsed = raw.code === 0 ? this.parseRawDiff(raw.stdout) : new Map<string, RawDiffEntry>();
       let num = await this.git(gitdir, root, [
         'diff',
         '--cached',
         '--numstat',
         '--no-renames',
+        '-z',
         '--ignore-cr-at-eol',
         hash,
         '--',
         ...spec,
       ]);
       if (num.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(num.stderr)) {
-        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', hash, '--', ...spec]);
+        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', '-z', hash, '--', ...spec]);
       }
       for (const [file, e] of this.parseNumstat(num.stdout)) {
         const entry = parsed.get(file) ?? { status: 'modified' as FileStatus, oldHash: null, newHash: null };
@@ -683,7 +999,8 @@ export class ShadowGit {
       for (const [file, entry] of parsed)
         if (!out.has(file) && !(numstatOk && entry.status === 'modified'))
           out.set(file, { adds: 0, dels: 0, ...entry });
-      return out;
+      // 可信判据与 diffStatChecked 同口径：index 刷新成功，且至少一条 diff 命令成功。
+      return { ok: add.code === 0 && (raw.code === 0 || numstatOk), changes: out };
     });
   }
 
@@ -692,12 +1009,11 @@ export class ShadowGit {
     return this.lock(root, async () => {
       const gitdir = await this.ensure(root);
       if (!gitdir) return [];
-      const r = await this.git(gitdir, root, ['diff', '--name-only', '--no-renames', from, to, '--', '.']);
+      const r = await this.git(gitdir, root, ['diff', '--name-only', '--no-renames', '-z', from, to, '--', '.']);
       if (r.code !== 0) return [];
-      return r.stdout
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
+      // -z：NUL 分隔、路径原样（非 ASCII 不再被 C-style 引号化 —— 引号串与台账
+      // rel 永不相等，会让回合的 E2 文件在树 diff 里命中失败）。
+      return r.stdout.split('\0').filter(Boolean);
     });
   }
 

@@ -49,8 +49,9 @@
  *
  * 「回退到某个提问」（undoPreview/undoRevert）的回退集 = diffStat(mark.hash)
  * ∩（touched ∪ accepted），口径与变更面板 list() 一致 —— 只还原本会话动过
- * 的文件；用户手改、构建/依赖副作用、共享 cwd 的其他会话写入一律不动（未
- * 归属 + 不安全跳过数经 preview.unattributed 透出给用户）。还原文式按
+ * 的文件；用户手改、构建/依赖副作用、共享 cwd 的其他会话写入一律不动（不
+ * 会回退的变更按原因经 preview.skipped 透出，preview.unattributed 只统计
+ * 既不在 files 也不在 skipped 的剩余条目）。还原文式按
  * undoSet 计划：mark 后有回合归因的文件逐回合三方合并（只撤本会话 hunk，
  * 保留他人不同位置编辑；位置交叉冲突跳过），无回合归因的整文件还原（别
  * 会话持有时跳过）。
@@ -69,11 +70,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import { app } from 'electron';
 
-import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
+import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview, UndoSkipReason } from '@shared/ipc';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
-import { ShadowGit } from './shadowGit';
+import type { EditReceipt } from './fileMutationRisk';
+import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import type { FileStatus } from './shadowGit';
 
 interface SessionState {
@@ -115,6 +117,9 @@ interface SessionState {
    *  实际归属会话，保持单一事实来源，避免把 Builder 改动复制进主对话
    *  台账后产生双份归因。 */
   linked: Map<string, string>;
+  /** 单调回合序号分配器（下一个待分配的 turnSeq，从 1 起；持久化）。
+   *  旧台账无此字段 → 载入时按已有 turnSeq 的最大值 +1 推导。 */
+  nextTurnSeq: number;
 }
 
 interface PromptMark {
@@ -123,6 +128,11 @@ interface PromptMark {
   /** 该提问发送前的影子快照 tree hash。 */
   hash: string;
   ts: number;
+  /** 该 mark 对应的回合序号（新台账）。旧台账缺省 → undo 回退到 ts 比较。 */
+  turnSeq?: number;
+  /** steer 提问借用了进行中回合的 seq：回退会一并撤销本回合更早的编辑。
+   *  仅提示面使用（undoPreview.sharedTurn），不参与选回合。 */
+  sharedTurn?: boolean;
 }
 
 /** 单文件归属证据等级（精度优先的归因核心）：
@@ -152,6 +162,11 @@ interface TurnFileStat {
   fmtAdds?: number;
   fmtDels?: number;
   fmtOnly?: boolean;
+  /** E2 内容回执链的「预测-实际」校验结果（纯内容级诚实标记）：
+   *  true = 回执链重放后的内容与回合末 blob hash 精确相等；
+   *  false/缺省 = 无可重放回执、其它写者存在或校验不可知（绝不臆造 match）。
+   *  E3 不产生内容回执 → 恒缺省（list() 按 false 呈现）。 */
+  verified?: boolean;
 }
 
 interface TurnRecord {
@@ -159,8 +174,10 @@ interface TurnRecord {
   before: string;
   /** 回合结束时的快照 tree hash。 */
   after: string;
-  /** 该回合内归属到本会话的变更文件（相对 posix 路径；归属仲裁见模块头注释）。 */
+  /** 该回合内的归属文件（相对 posix 路径；归属仲裁见模块头注释）。 */
   files: string[];
+  /** 单调回合序号（新台账；旧台账缺省 → undo 回退到 ts 比较）。 */
+  turnSeq?: number;
   /** files 中经编辑事件直报（铁证）的子集；其余为工具窗口兜底归因。
    *  旧台账无此字段 = 全部按兜底归因对待（保守：回退守卫会拒动别会话持有的文件）。 */
   eventFiles?: string[];
@@ -168,6 +185,55 @@ interface TurnRecord {
   ts: number;
   /** 逐文件统计（键为相对 posix 路径）。旧台账无此字段 = 现态统计兜底。 */
   stats?: Record<string, TurnFileStat>;
+}
+
+/** 「回合 t 是否属于 mark 及其之后」——undo 选择回合的唯一判据。
+ *  双方都有 turnSeq 时用单调序号比较；任一侧缺省（旧台账）→ 回退 ts。
+ *  单调序号消除同毫秒 / 时钟回拨 / 上一回合扫描在途导致的错选。 */
+function turnAfterMark(
+  t: Pick<TurnRecord, 'ts' | 'turnSeq'>,
+  mark: Pick<PromptMark, 'ts' | 'turnSeq'>,
+): boolean {
+  if (t.turnSeq !== undefined && mark.turnSeq !== undefined) return t.turnSeq >= mark.turnSeq;
+  return t.ts >= mark.ts;
+}
+
+/** 「mark m 是否属于 mark 及其之后」（marks 修剪用）。
+ *  双方都有 turnSeq 且不等时比 turnSeq >；**同 seq（同一运行回合里的多条
+ *  mark）用 ts >= 打破平局** —— 否则回退后来的 mark 会把同一回合更早的
+ *  mark 一并删除，用户失去该回合内更早的还原点。任一侧缺省 → 回退 ts。 */
+function markAfter(
+  m: Pick<PromptMark, 'ts' | 'turnSeq'>,
+  mark: Pick<PromptMark, 'ts' | 'turnSeq'>,
+): boolean {
+  if (m.turnSeq !== undefined && mark.turnSeq !== undefined) {
+    if (m.turnSeq !== mark.turnSeq) return m.turnSeq > mark.turnSeq;
+    return m.ts >= mark.ts;
+  }
+  return m.ts >= mark.ts;
+}
+
+/** 某文件在 mark 之后**最后一个有统计**的回合落账（undoPreview stale 判定用）。
+ *  倒序找「stats 里确有该文件」的回合，而不是只看最后一个归因回合：旧台账
+ *  可能只有 files 没有 stats，跳过它们才能找到真正可比较的 afterHash。 */
+function lastTurnStat(
+  s: Pick<SessionState, 'turns'>,
+  rel: string,
+  mark: Pick<PromptMark, 'ts' | 'turnSeq'>,
+): TurnFileStat | undefined {
+  for (let i = s.turns.length - 1; i >= 0; i -= 1) {
+    const t = s.turns[i]!;
+    if (!turnAfterMark(t, mark)) continue;
+    const st = t.stats?.[rel];
+    if (st) return st;
+  }
+  return undefined;
+}
+
+/** 台账里的回合序号只接受正整数；0 / 负数 / 小数 / NaN 一律视为损坏并丢弃，
+ *  否则会污染 nextTurnSeq 推导（Math.max 会把 0 当成合法下界）。 */
+function positiveSeq(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : undefined;
 }
 
 /** 审计口径候选（**只供 auditList / 赛马审计摘要消费**）：本回合工具窗口内
@@ -215,6 +281,11 @@ interface PendingTurn {
   /** 本回合 shell 输出里**具名**的文件（noteShellPaths 解析）；窗口内 diff
    *  只有命中这里才是 E3，否则降级 E4 疑似轨。 */
   shellNamed?: Set<string>;
+  /** toolCallId → 该工具点名的具名路径（noteShellPaths 带 id 时登记）。
+   *  工具最终 failed/canceled 时必须能按 **toolCallId** 精确撤销它此前那份
+   *  E3 证据 —— 终态帧通常不带 toolKind/command，调用侧无法按 kind 门控
+   *  补救（见 noteToolTerminal）。 */
+  shellNamedByTool?: Map<string, Set<string>>;
   /** rel → 本回合以 E2 成功直报过该路径的 toolCallIds（失败回收时判断
    *  「是否还有别的成功工具持有该归属」）。
    *  in_progress 先按成功记（乐观），若同一工具随后 failed/canceled 必须能
@@ -225,6 +296,29 @@ interface PendingTurn {
   newTouched?: Set<string>;
   /** 本回合是否出现过成功完成的写类工具（供后续收紧策略；当前只记录）。 */
   anySuccessfulMutation?: boolean;
+  /** rel → 按事件顺序排列的**内容回执**（E2 预测-实际校验用）。
+   *  同一工具重复上报同一文件时按 toolCallId 原位去重（保留链上位置）。 */
+  receipts?: Map<string, EditReceipt[]>;
+  /** 本回合有过成功 E2 直报但**没有可绑定回执**的 rel：无法预测最终内容，
+   *  校验一律 unknown（绝不 mismatch）。 */
+  receiptless?: Set<string>;
+  /** 曾因工具失败/取消被摘除过回执的 rel：链中已缺环，后续补回执也不得
+   *  清除 receiptless（否则中间写者的未知内容会被后半条链「洗白」）。 */
+  receiptDropped?: Set<string>;
+  /** 本回合出现过「内容不可见」的成功写者（子代理 task / 无路径编辑）：
+   *  整回合的 E2 回执链都可能被它改写 → 全部 unknown。 */
+  opaqueWrites?: boolean;
+  /** 回合已结束（turn.ended 已到达，scanTurnEnd 可能仍在排队）。
+   *  markPrompt 据此判断「旧 pending 属于已结束的回合」，不再复用它的 seq。 */
+  closed?: boolean;
+  /** 本回合的单调序号（onTurnStart 分配；旧 pending/rebind 前可能缺省）。 */
+  seq?: number;
+  /** 本回合登记的可写文件工具窗口（随 pending 走，而非会话级 map）。
+   *  为什么必须按回合携带：scanTurnEnd 排在 per-session 串行链上，前面的扫描
+   *  可能跑数秒；这期间下一回合已 onTurnStart 并登记了自己的窗口。若扫描在
+   *  「轮到它时」才读会话级 map，就会用下一回合的窗口去解释上一回合的 diff，
+   *  并把下一回合的在途窗口取走清空。 */
+  windows?: Map<string, FileToolWindow>;
 }
 
 /** shell/execute 类工具的起止窗口（无 fileChange 事件时的归因证据）。 */
@@ -234,12 +328,27 @@ interface FileToolWindow {
   end: number | null;
 }
 
+/** 跨会话写窗口登记条目（见 writeIntents）。 */
+interface WriteIntent {
+  sessionId: string;
+  rootKey: string;
+  start: number;
+  /** null = 工具尚未收到终态；窗口按当前时刻外推（只在回合内有效）。 */
+  end: number | null;
+  /** 登记时的回合对象（身份比较）：扫描排队期间下一回合会登记自己的窗口，
+   *  上一回合的 settle 只许收走属于自己 pending 的条目。 */
+  owner?: PendingTurn;
+}
+
 /** 文件 mtime 与工具窗口对齐的容差：事件到达/文件系统时间戳的毫秒级偏差。 */
 const FILE_TOOL_WINDOW_PAD_MS = 1000;
 
 /** 「纯格式分解」不安全的后缀（空白不敏感语义不成立：注释/缩进/换行即语义，
  *  或数据文件本身按空白排版）。这些语言的回合统计只给原始 adds/dels。 */
 const UNSAFE_FORMAT_EXTENSIONS = new Set(['.py', '.yml', '.yaml', '.mk', '.md', '.txt']);
+
+/** 模板字面量支持 `${...}` 表达式语义的扩展名（见 multilineLiteralStartLines）。 */
+const JS_TEMPLATE_EXTENSIONS = new Set(['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.vue', '.svelte']);
 
 /** diffStat 的单条变更（相对 posix 路径 → 增删/类型）。 */
 type DiffEntry = { adds: number; dels: number; status: FileStatus };
@@ -285,6 +394,15 @@ const REL_MEMO_MAX = 50_000;
 /** list() 的 diffStat 路径限定阈值：touched 不超过它就走逐路径口径（整树口径在
  *  大根上要十几秒，见 shadowGit.diffStat）；超过则回退整树（命令行长度上限）。 */
 const DIFFSTAT_SCOPE_MAX_PATHS = 200;
+/** 回执链校验每回合允许读取的「回合前 blob」上限（仅链首为 replace 时需要；
+ *  full-first 链零读取）。超过上限 = 内容不可知，保持 unknown（不降级）。 */
+const MAX_RECEIPT_BASE_READS = 32;
+/** 纯格式行级守卫每回合允许读取的「前后全文」上限：只有 `-w` 整条省略的候选
+ *  才需要，但一次全仓 formatter 可能产生上千个候选，而每个候选要两次
+ *  `git cat-file`（影子 git 按 root 串行，等于 2N 次进程 spawn）。超过上限的
+ *  候选不读原文 → 守卫无法证明其安全 → 保留原始行数（精度优先，绝不臆造
+ *  纯格式）。 */
+const MAX_FMT_TEXT_READS = 64;
 /** 跨会话写窗口登记表上限：会话级清扫（回合边界/删会话）是主路径，这里只做
  *  兜底 —— 防「终态事件丢失 + 长进程」把表涨到无界（windowOfOther 每候选文件
  *  都要遍历全表）。 */
@@ -298,6 +416,11 @@ export class ChangeTracker {
   private readonly sessions = new Map<string, SessionState>();
   private readonly loaded = new Set<string>();
   private readonly pendingTurns = new Map<string, PendingTurn>();
+  /** 已收到 turn.ended、但 scanTurnEnd 仍在串行链里排队的回合（FIFO）。
+   *  为什么不能只靠 pendingTurns：扫描轮到执行时，下一回合可能已经 onTurnStart
+   *  并安装了新 pending；此时读 pendingTurns 会把「上一回合的结束」扫成下一
+   *  回合（起始 hash 错配、序号错配），并顺手删掉新回合的 pending。 */
+  private readonly closedPendings = new Map<string, PendingTurn[]>();
   /** 在途 rebindRoot（换根快照是异步的）：onTurnStart/scanTurnEnd/list 必须先等它，
    *  否则「清账 → 快照」窗口内的回合扫描会读到空 pending，整回合归属丢失。 */
   private readonly rebinds = new Map<string, Promise<void>>();
@@ -308,7 +431,7 @@ export class ChangeTracker {
   /** 跨会话写窗口登记表（rootKey\0sessionId\0toolCallId → 起止）：同根下别的
    *  会话的 shell 窗口覆盖某次写入时，本会话不认领该文件（避免并行会话的
    *  shell 写入被对端窗口误挂）。 */
-  private readonly writeIntents = new Map<string, { sessionId: string; rootKey: string; start: number; end: number | null }>();
+  private readonly writeIntents = new Map<string, WriteIntent>();
   /** 会话当前根（onTurnStart 记录）：noteFileCapable 没有 root 入参，跨会话
    *  窗口登记需要按根分账。 */
   private readonly sessionRoots = new Map<string, string>();
@@ -367,7 +490,20 @@ export class ChangeTracker {
       s.fallbackEligible = false;
       dirty = true;
     }
+    // 单调回合序号：**在任何 await 之前同步分配**。snapshot 是异步的（大根上
+    // 可达数秒），期间 rebindRoot 可能 clearState 并用新台账重建 pending；
+    // 若等到快照返回再从旧 state 对象上取号，会把已被丢弃的旧计数器写回，
+    // 「nextTurnSeq 递增」静默丢失且 pending.seq 与新台账编号脱钩。
+    const seq = s.nextTurnSeq;
+    s.nextTurnSeq = seq + 1;
+    dirty = true;
     const hash = await this.shadow.snapshot(root);
+    // 快照期间换根（rebind 已 clearState + 安装自己的新 pending）或会话被删除：
+    // 本次回合属于旧根，绝不能覆盖新 pending / 写旧基线。
+    if (this.sessions.get(sessionId) !== s || this.sessionRoots.get(sessionId) !== root) {
+      if (dirty) this.persist(sessionId);
+      return;
+    }
     if (!hash) {
       if (dirty) this.persist(sessionId);
       return;
@@ -381,6 +517,7 @@ export class ChangeTracker {
       toolStatus: new Map(),
       shellNamed: new Set(),
       anySuccessfulMutation: false,
+      seq,
     });
     // 基线自愈：**悬空的 baselineHash 必须重拍**，否则本会话的变更清单永久失明。
     // 旧实现只在 `!s.baselineHash`（从未拍过）时写入 —— 基线对象被销毁/被 gc 后
@@ -422,8 +559,10 @@ export class ChangeTracker {
     const now = Date.now();
     const terminal = status === 'completed' || status === 'failed' || status === 'canceled';
     // 没有 toolCallId 的引擎事件：只能拿到当前这一次时间点；有终态就按
-    // 单点窗口记录，否则记开放窗口（回合结束闭合）。随机 key 防同回合冲突。
-    const key = toolCallId?.trim() || `anonymous:${now}:${Math.random().toString(16).slice(2)}`;
+    // 单点窗口记录，否则记开放窗口（回合结束闭合）。匿名事件用**稳定键** —
+    // 随机键会让 in_progress 与终态各开一条记录，开放 intent 永不关闭（长回合
+    // 堆到上限后淘汰最老条目会误删别会话的在途窗口）。稳定键让终态能关闭它。
+    const key = toolCallId?.trim() || 'anonymous';
     if (pending && status === 'completed') pending.anySuccessfulMutation = true;
     if (kind === 'edit' || kind === 'task') {
       // 路径由编辑事件直报；不建窗口、不打开「无事件归因」。
@@ -449,10 +588,20 @@ export class ChangeTracker {
         pending.allowUnattributed = true;
       }
     }
-    let windows = this.fileToolWindows.get(sessionId);
-    if (!windows) {
-      windows = new Map();
-      this.fileToolWindows.set(sessionId, windows);
+    // 窗口按**回合**登记（pending.windows）：scanTurnEnd 可能排队数秒，期间
+    // 下一回合已开始；会话级 map 会让上一回合的扫描读走下一回合的窗口。
+    // 没有 pending（测试/回合外工具事件）时仍退到会话级 map。
+    let windows: Map<string, FileToolWindow>;
+    if (pending) {
+      windows = pending.windows ??= new Map();
+    } else {
+      const existing = this.fileToolWindows.get(sessionId);
+      if (existing) {
+        windows = existing;
+      } else {
+        windows = new Map();
+        this.fileToolWindows.set(sessionId, windows);
+      }
     }
     const win = windows.get(key);
     if (!win) {
@@ -464,27 +613,31 @@ export class ChangeTracker {
     const root = this.sessionRoots.get(sessionId);
     if (root) {
       const intentKey = `${dirKey(root)}\u0000${sessionId}\u0000${key}`;
+      const intent = this.writeIntents.get(intentKey);
       if (status === 'failed' || status === 'canceled') {
-        // 失败/取消的工具没有写成功，不构成跨会话避让窗口：必须清掉它在
-        // in_progress 时登记的在途 intent，否则同根其它会话在 [start, now+PAD]
-        // 内的合法写入会被永久压制（文件从别会话清单里静默消失）。
-        this.writeIntents.delete(intentKey);
-      } else {
-        const intent = this.writeIntents.get(intentKey);
-        if (!intent) {
-          if (this.writeIntents.size >= MAX_WRITE_INTENTS) {
-            const oldest = this.writeIntents.keys().next();
-            if (!oldest.done) this.writeIntents.delete(oldest.value);
-          }
-          this.writeIntents.set(intentKey, {
-            sessionId,
-            rootKey: dirKey(root),
-            start: terminal ? now - FILE_TOOL_WINDOW_PAD_MS : now,
-            end: terminal ? now : null,
-          });
-        } else if (terminal && intent.end === null) {
-          intent.end = now;
+        // 失败 ≠ 没写过：`sed -i ... && exit 1`、构建/格式化部分成功后非零退出
+        // 都真实存在。这里**闭合到失败时刻**而不是删除 —— 保留 [start, failure]
+        // 的跨会话否决证据（同根别的会话在同一区间内的写入仍须避让）；又不
+        // 会像 end=null 那样向未来无限外推（回合边界仍会整体清理）。
+        // end 回退一个 PAD：windowOfOther 在末端又会加 PAD，净效果 = 覆盖到失败
+        // 时刻为止 —— 失败之后（哪怕只差几毫秒）别的会话的合法写入不得被压制。
+        // +1：文件系统 mtime 带亚毫秒小数（如 …870.025），而 Date.now() 截断为
+        // 整数毫秒 —— 同一毫秒内先写后失败时，mtime 会“晚于”整数失败时刻。
+        if (intent && intent.end === null) intent.end = now - FILE_TOOL_WINDOW_PAD_MS + 1;
+      } else if (!intent) {
+        if (this.writeIntents.size >= MAX_WRITE_INTENTS) {
+          const oldest = this.writeIntents.keys().next();
+          if (!oldest.done) this.writeIntents.delete(oldest.value);
         }
+        this.writeIntents.set(intentKey, {
+          sessionId,
+          rootKey: dirKey(root),
+          start: terminal ? now - FILE_TOOL_WINDOW_PAD_MS : now,
+          end: terminal ? now : null,
+          owner: pending,
+        });
+      } else if (terminal && intent.end === null) {
+        intent.end = now;
       }
     }
     this.noteFallbackEligible(sessionId);
@@ -508,15 +661,97 @@ export class ChangeTracker {
   }
 
   /** shell 输出里具名的文件路径（相对/绝对均可）：只在**本回合窗口**内把
-   *  该文件的 diff 提升为 E3；没有具名的窗口内文件一律降级 E4 疑似轨。 */
-  noteShellPaths(sessionId: string, paths: readonly string[], root: string): void {
+   *  该文件的 diff 提升为 E3；没有具名的窗口内文件一律降级 E4 疑似轨。
+   *  opts.toolCallId 给定时同时按工具登记（终态失败时按 id 精确撤销）；
+   *  缺省 = 只进回合级聚合集合（兼容旧调用，无法按工具撤销）。 */
+  noteShellPaths(
+    sessionId: string,
+    paths: readonly string[],
+    root: string,
+    opts?: { toolCallId?: string },
+  ): void {
     const pending = this.pendingTurns.get(sessionId);
     if (!pending || paths.length === 0) return;
     const named = (pending.shellNamed ??= new Set());
+    const toolKey = opts?.toolCallId?.trim();
+    let byTool: Set<string> | undefined;
+    if (toolKey) {
+      byTool = (pending.shellNamedByTool ??= new Map()).get(toolKey);
+      if (!byTool) {
+        byTool = new Set<string>();
+        pending.shellNamedByTool.set(toolKey, byTool);
+      }
+    }
     for (const rawPath of paths) {
       if (!rawPath || isVirtualPath(rawPath)) continue;
-      named.add(normRel(root, this.canonicalAbs(root, rawPath)));
+      const rel = normRel(root, this.canonicalAbs(root, rawPath));
+      named.add(rel);
+      byTool?.add(rel);
     }
+  }
+
+  /** 工具终态（与 toolKind/toolName/title/command **无关**）：只收证据、不建证据。
+   *
+   *  为什么需要它：Claude 的通用收卡终态帧只有 {turnId,toolCallId,status,content}，
+   *  Kimi 的 tool.result 同样只有 text —— 调用侧的 windowKind/command/editish
+   *  门全部跳过。若不在这里按 toolCallId 收口，in_progress 阶段登记的 shell
+   *  窗口/具名路径与 E2 归属会永久残留：同回合另一成功 shell 打开
+   *  allowUnattributed 后，失败命令点名的文件会以 E3 错挂进本对话清单。
+   *
+   *  本方法**不创建窗口、不设置 allowUnattributed、不写新证据**（completed 也
+   *  不补归属）；找不到任何记录时 no-op。 */
+  noteToolTerminal(sessionId: string, toolCallId: string | undefined, status: ToolCallStatus): void {
+    if (status !== 'completed' && status !== 'failed' && status !== 'canceled') return;
+    this.ensureLoaded(sessionId);
+    const key = toolCallId?.trim() || 'anonymous';
+    const now = Date.now();
+    // ① 关闭本回合该工具的执行窗口（只在已登记时闭合，不新建）。窗口可能登记在
+    //    pending.windows（回合内）或会话级 map（回合外/旧路径），两处都查。
+    const pendingForWindow = this.pendingTurns.get(sessionId);
+    const win = pendingForWindow?.windows?.get(key) ?? this.fileToolWindows.get(sessionId)?.get(key);
+    if (win && win.end === null) win.end = now;
+    // ② 跨会话在途窗口：无论成败都**闭合到终态时刻**（只改已登记的，不新建）。
+    //    失败/取消也必须闭合而不是删除：命令失败不代表没写过（部分成功后非零
+    //    退出很常见），删除会把 [start, failure] 的真实执行区间从跨会话证据里
+    //    抹掉，让同根并发会话把这段窗口内的写入错挂到自己清单。失败时 end 回
+    //    退一个 PAD（windowOfOther 会再加回来）= 覆盖到失败时刻为止，失败之后
+    //    对端会话的合法写入不受压制；+1 吸收 mtime 亚毫秒小数与 Date.now()
+    //    整数截断的边界（同一毫秒内先写后失败）。
+    const root = this.sessionRoots.get(sessionId);
+    if (root) {
+      const intentKey = `${dirKey(root)}\u0000${sessionId}\u0000${key}`;
+      const intent = this.writeIntents.get(intentKey);
+      if (intent && intent.end === null) {
+        intent.end = status === 'completed' ? now : now - FILE_TOOL_WINDOW_PAD_MS + 1;
+      }
+    }
+    const pending = this.pendingTurns.get(sessionId);
+    if (!pending) return;
+    (pending.toolStatus ??= new Map()).set(key, status === 'completed' ? 'success' : 'failed');
+    if (status === 'completed') {
+      pending.anySuccessfulMutation = true;
+      return;
+    }
+    // ③ 失败/取消：先按引用计数撤销该工具点名的 shell 路径（别的工具仍持有
+    //    同一 rel 时保留聚合集合），再回收它此前乐观记下的 E2 归属。
+    //    内容回执同样按工具回收（失败工具可能在成功后写过盘 → 链尾删除即
+    //    receiptless，校验退化为 unknown 而不是拿残缺链判 mismatch）。
+    this.dropReceiptsForTool(pending, key);
+    const named = pending.shellNamedByTool?.get(key);
+    if (named) {
+      pending.shellNamedByTool!.delete(key);
+      for (const rel of named) {
+        let heldElsewhere = false;
+        for (const set of pending.shellNamedByTool!.values()) {
+          if (set.has(rel)) {
+            heldElsewhere = true;
+            break;
+          }
+        }
+        if (!heldElsewhere) pending.shellNamed?.delete(rel);
+      }
+    }
+    if (root) this.revokeToolAttribution(sessionId, root, pending, key);
   }
 
   /** 台账路径键的规范形（`join(root, normRel(root, raw))`）：引擎可能上报正
@@ -534,7 +769,7 @@ export class ChangeTracker {
     sessionId: string,
     rawPath: string,
     root: string,
-    opts?: { toolCallId?: string; status?: ToolCallStatus },
+    opts?: { toolCallId?: string; status?: ToolCallStatus; receipt?: EditReceipt },
   ): void {
     if (!rawPath || isVirtualPath(rawPath)) return;
     this.ensureLoaded(sessionId);
@@ -548,6 +783,9 @@ export class ChangeTracker {
       // in_progress 阶段已按成功记过这份归属；工具最终失败必须回收，否则同
       // 回合的并发外部写入会被 pending.files 的「铁证」错挂进回合/回退轨。
       if (pending && opts.toolCallId) {
+        // 回执也要按工具回收：失败工具可能**成功写过盘后才失败**，因此删到
+        // 链尾时必须标 receiptless（未知），绝不能留下一条不完整的链去判 mismatch。
+        this.dropReceiptsForTool(pending, opts.toolCallId);
         this.revokeToolAttribution(sessionId, root, pending, opts.toolCallId);
         this.noteToolPath(pending, opts.toolCallId, rel, 'failed');
       }
@@ -566,9 +804,94 @@ export class ChangeTracker {
         owners.add(opts.toolCallId);
         pending.successOwners.set(rel, owners);
       }
+      // 回执只能绑定本次 noteEdit 的规范路径与同一 toolCallId；location 里的
+      // 其它路径（或指向别的文件的 receipt.path）一律不绑定。
+      const receipt = opts?.receipt;
+      const bindable =
+        !!receipt &&
+        !!opts?.toolCallId &&
+        receipt.toolCallId === opts.toolCallId &&
+        this.canonicalAbs(root, receipt.path) === canonical;
+      if (bindable) {
+        this.addReceipt(pending, rel, receipt);
+        this.refreshReceiptless(pending, rel);
+      } else {
+        // 同一工具先在 tool_use 帧给了回执、终态帧只带 text（Claude 等）时，
+        // 不能再把该 rel 标成「无回执写者」——那会让整条链永远 unknown。
+        const sameToolHasReceipt =
+          !!opts?.toolCallId && (pending.receipts?.get(rel) ?? []).some((r) => r.toolCallId === opts.toolCallId);
+        if (!sameToolHasReceipt) (pending.receiptless ??= new Set()).add(rel);
+      }
       if (isNew) (pending.newTouched ??= new Set()).add(canonical);
     }
     if (isNew) this.persist(sessionId);
+  }
+
+  /** 追加/替换一条内容回执：同一 toolCallId 对同一文件重复上报时**原位**
+   *  替换（in_progress → completed 的最终内容），保持事件顺序不变。 */
+  private addReceipt(pending: PendingTurn, rel: string, receipt: EditReceipt): void {
+    const map = (pending.receipts ??= new Map<string, EditReceipt[]>());
+    let list = map.get(rel);
+    if (!list) map.set(rel, (list = []));
+    const idx = list.findIndex((r) => r.toolCallId === receipt.toolCallId);
+    if (idx >= 0) list[idx] = receipt;
+    else list.push(receipt);
+  }
+
+  /** 回执补全后重算 receiptless：该 rel 的**每个**成功工具都已持有回执时，
+   *  清除「无回执写者」标记（早期 in_progress 帧没带 diff 的情况）。
+   *  没有按工具归属（无 toolCallId 的历史 note）时保持保守，不擅自清除。 */
+  private refreshReceiptless(pending: PendingTurn, rel: string): void {
+    // 出现过「回执被失败工具摘除」的 rel：链已缺环，永不自动清除。
+    if (pending.receiptDropped?.has(rel)) return;
+    const owners = pending.successOwners?.get(rel);
+    if (!owners || owners.size === 0) return;
+    const withReceipt = new Set((pending.receipts?.get(rel) ?? []).map((r) => r.toolCallId));
+    for (const id of owners) if (!withReceipt.has(id)) return;
+    pending.receiptless?.delete(rel);
+  }
+
+  /** 按 toolCallId 回收内容回执（工具失败/取消）。若被删的是该 rel 的**链尾**
+   *  （或删空），说明最终内容已不可预测 → 标 receiptless，让校验退化为
+   *  unknown；只删中间回执不记（链前缀仍可重放，断链会在重放时自然 unknown）。 */
+  private dropReceiptsForTool(pending: PendingTurn, toolCallId: string): void {
+    const map = pending.receipts;
+    if (!map) return;
+    for (const [rel, list] of [...map]) {
+      const last = list[list.length - 1];
+      const next = list.filter((r) => r.toolCallId !== toolCallId);
+      if (next.length === list.length) continue;
+      (pending.receiptDropped ??= new Set()).add(rel);
+      if (next.length === 0) map.delete(rel);
+      else map.set(rel, next);
+      if (next.length === 0 || last?.toolCallId === toolCallId) {
+        (pending.receiptless ??= new Set()).add(rel);
+      }
+    }
+  }
+
+  /** 本回合出现过内容不可见的成功写者（子代理任务 / 无路径编辑）：
+   *  整回合的 E2 内容回执链都可能被它改写 → 全部按 unknown 处理。 */
+  noteOpaqueWrite(sessionId: string): void {
+    const pending = this.pendingTurns.get(sessionId);
+    if (pending) pending.opaqueWrites = true;
+  }
+
+  /** 回合结束（turn.ended 同步到达）：标记 pending 已闭合。scanTurnEnd 可能
+   *  仍在串行链里排队，此后的 markPrompt 不得再复用这个已结束回合的 seq。 */
+  noteTurnEnded(sessionId: string): void {
+    const pending = this.pendingTurns.get(sessionId);
+    if (!pending) return;
+    pending.closed = true;
+    // 把**这个对象**留给稍后轮到的 scanTurnEnd（FIFO，与 turn.ended 顺序一致）：
+    // 扫描在串行链上排队期间，下一回合可能已 onTurnStart 并替换 pendingTurns。
+    const queue = this.closedPendings.get(sessionId);
+    if (!queue) {
+      this.closedPendings.set(sessionId, [pending]);
+      return;
+    }
+    if (!queue.includes(pending)) queue.push(pending);
+    if (queue.length > MAX_TURNS) queue.splice(0, queue.length - MAX_TURNS);
   }
 
   /** 工具在 in_progress 阶段直报过路径、随后 failed/canceled：回收它此前的
@@ -615,16 +938,34 @@ export class ChangeTracker {
     let dirty = false;
     /** 本回合窗口内归属到本会话的文件；null = 无回合数据（走基线扫描兜底）。 */
     let attributed: Set<string> | null = null;
-    const pending = this.pendingTurns.get(sessionId);
+    // 优先消费 noteTurnEnded 留给本次扫描的那个 pending（FIFO）：本函数排在
+    // per-session 串行链上，轮到执行时 pendingTurns 可能已是下一回合的对象。
+    // 队列为空 = 直接调用（测试/旧路径），退回当前 pending。
+    const closedQueue = this.closedPendings.get(sessionId);
+    const queued = closedQueue?.shift();
+    if (closedQueue && closedQueue.length === 0) this.closedPendings.delete(sessionId);
+    const pending = queued ?? this.pendingTurns.get(sessionId);
     const allowUnattributed = pending ? pending.allowUnattributed : false;
     // 本回合可写文件工具的起止窗口：无文件路径直报的 diff 只能落到这些窗口内。
-    const fileToolWindows = this.collectFileToolWindows(sessionId);
-    this.fileToolWindows.delete(sessionId);
-    // 本回合结束 = 本会话的跨会话窗口全部终结；残留的开放窗口（丢失终态
-    // 事件/回合被中止）会按 now 外推，永久压制同根其它会话的归因。
-    this.clearWriteIntents(sessionId);
+    // 回合自带窗口时优先用它；绝不读取（更不删除）可能属于下一回合的会话级 map。
+    const fileToolWindows = pending?.windows
+      ? [...pending.windows.values()].map((w) => ({ start: w.start, end: w.end ?? Date.now() }))
+      : this.collectFileToolWindows(sessionId);
+    // 排队的是旧回合时，会话级 map（若有）属于当前/下一回合，不得清理。
+    if (!queued) this.fileToolWindows.delete(sessionId);
+    // 本回合的跨会话写窗口与 pending **保留到归属落账之后**：快照/diff/统计在
+    // 大根上可达数秒（冷索引过万文件时更久），入口就清掉会让同根并发会话在
+    // 这一段里既看不到本会话的在途写入（windowOfOther），也看不到仍在本回合中
+    // 的 pending（claimedByOther），从而把本会话的写入错挂到自己清单
+    // （sessions=2 = 错报）；同一窗口里迟到的失败终态也还能回收 E2 乐观归属。
+    // 出口只收走**入口这批** intent 条目并按身份守卫删除 pending。
+    const settledIntents = this.takeWriteIntents(sessionId, pending);
+    const settleTurn = (): void => {
+      this.releaseWriteIntents(settledIntents);
+      // 身份守卫：扫描 await 期间下一回合可能已开始并写下新 pending，绝不误删。
+      if (this.pendingTurns.get(sessionId) === pending) this.pendingTurns.delete(sessionId);
+    };
     if (pending) {
-      this.pendingTurns.delete(sessionId);
       const after = await this.shadow.snapshot(root);
       // 快照失败 = 窗口情况未知，attributed 保持 null；下面不再做无证据兜底。
       if (after) {
@@ -649,7 +990,7 @@ export class ChangeTracker {
             if (!allowUnattributed) continue; // 纯只读回合：并发 diff 不归本会话
             const times = this.changedInFileToolWindow(root, rel, fileToolWindows);
             if (!times) continue; // 外部并发写入 / 工具窗口外不认领
-            if (this.windowOfOther(sessionId, root, times.mtimeMs)) {
+            if (this.windowOfOther(sessionId, root, times)) {
               windowSuppressed.push(rel);
               continue;
             }
@@ -675,9 +1016,102 @@ export class ChangeTracker {
               suspects.push(rel);
             }
           }
-          for (const rel of mine) attributed.add(rel);
+          if (mine.length > 0) {
+            const { stats, mismatch } = await this.turnStats(
+              root,
+              pending.hash,
+              after,
+              mine,
+              tiers,
+              pending,
+              fileToolWindows,
+            );
+            // E2 内容回执「预测-实际」不匹配：本回合实际写出的内容与引擎回执
+            // 可重放出的内容不一致（截断/错写/工具撒谎）。只有链完整且无其它
+            // 写者的窄场景才会走到这里 —— 该 rel 必须先摘除全部归属证据，再按
+            // 「具名 shell 兜底」或「审计宽召回」二选一。
+            for (const rel of mismatch) {
+              pending.files.delete(rel);
+              pending.successOwners?.delete(rel);
+              pending.receipts?.delete(rel);
+              pending.receiptless?.delete(rel);
+              // 回执与实际写盘不符 = 该文件的「已接受」旧行也不可信：accepted
+              // 是冻结的历史统计，若不清除，list() 会在 touched 被摘掉后用旧
+              // 行数/old status 复活该文件，auditList 的 covered(touched ∪ accepted)
+              // 又会把它挡在宽召回之外 —— 可疑写入在两条轨上都不可见。
+              if (s.accepted.delete(join(root, rel))) {
+                this.markLedgerDirty();
+                dirty = true;
+              }
+              const times = this.changedInFileToolWindow(root, rel, fileToolWindows);
+              const keepAsE3 =
+                pending.shellNamed?.has(rel) === true &&
+                times !== null &&
+                !this.windowOfOther(sessionId, root, times) &&
+                !this.claimedByOther(sessionId, root, rel, pending.ts) &&
+                !this.ledgeredByOther(sessionId, root, rel);
+              if (keepAsE3) {
+                tiers.set(rel, 'E3');
+                const st = stats[rel];
+                if (st) {
+                  st.tier = 'E3';
+                  st.verified = false;
+                }
+              } else {
+                const idx = mine.indexOf(rel);
+                if (idx >= 0) mine.splice(idx, 1);
+                delete stats[rel];
+                suspects.push(rel);
+                const abs = join(root, rel);
+                if (pending.newTouched?.delete(abs)) {
+                  s.touched.delete(abs);
+                  s.evidence.delete(abs);
+                  dirty = true;
+                }
+              }
+            }
+            // 落账前按**最新** pending.files 复核 E2：本函数在快照/diff/统计处
+            // 多次 await，迟到的失败/取消终态可能已在此期间回收乐观归属
+            // （noteToolTerminal → revokeToolAttribution）。不复核就会把已撤销
+            // 的「铁证」冻结进回合台账，并让它以 confirmed 进变更清单。
+            const settled = mine.filter((rel) => tiers.get(rel) !== 'E2' || pending.files.has(rel));
+            if (settled.length > 0) {
+              const eventFiles = settled.filter((rel) => pending.files.has(rel));
+              s.turns.push({
+                before: pending.hash,
+                after,
+                files: settled,
+                eventFiles,
+                ts: Date.now(),
+                ...(pending.seq !== undefined ? { turnSeq: pending.seq } : {}),
+                stats,
+              });
+              if (s.turns.length > MAX_TURNS) s.turns.splice(0, s.turns.length - MAX_TURNS);
+              for (const rel of settled) {
+                const abs = join(root, rel);
+                s.evidence.set(abs, tiers.get(rel) ?? 'E3');
+                // 回退 hash 闸门：afterHash 不可知（raw diff 失败/无常量输出）时
+                // **保留上一条已知值**，绝不 delete —— 一次 git 抖动就会把闸门
+                // 永久削弱（旧实现如此）。只有「明确已知的删除」（raw 有条目且
+                // newHash=null，afterHashKnown=true）才清账。
+                const st = stats[rel];
+                if (st?.afterHashKnown === false) {
+                  // 不可知：保守保留旧值（宁可回退时 blocked，也不放过外部改写）。
+                } else if (st?.afterHash) {
+                  s.lastWriteHash.set(abs, st.afterHash);
+                } else {
+                  s.lastWriteHash.delete(abs);
+                }
+              }
+              // 新回合已落账：索引必须重建，末尾 prune 的 turnsFor 才能看到它。
+              this.markLedgerDirty();
+              dirty = true;
+              for (const rel of settled) attributed.add(rel);
+            }
+          }
           // 审计轨（旧字段）：仍记录被别会话台账持有否决的候选，保持既有台账/
           // 持久化语义；审计口径合并 auditTurns + suspectTurns 去重读取。
+          // 放在 mismatch 路由之后：被降级的 E2 文件也进入宽召回。
           const auditOnly = suspects.filter((rel) => this.ledgeredByOther(sessionId, root, rel));
           if (auditOnly.length > 0) {
             s.auditTurns.push({ files: auditOnly, ts: Date.now() });
@@ -695,26 +1129,11 @@ export class ChangeTracker {
               dirty = true;
             }
           }
-          if (mine.length > 0) {
-            const eventFiles = mine.filter((rel) => pending.files.has(rel));
-            const stats = await this.turnStats(root, pending.hash, after, mine, tiers);
-            s.turns.push({ before: pending.hash, after, files: mine, eventFiles, ts: Date.now(), stats });
-            if (s.turns.length > MAX_TURNS) s.turns.splice(0, s.turns.length - MAX_TURNS);
-            for (const rel of mine) {
-              const abs = join(root, rel);
-              s.evidence.set(abs, tiers.get(rel) ?? 'E3');
-              const afterHash = stats[rel]?.afterHash ?? null;
-              if (afterHash) s.lastWriteHash.set(abs, afterHash);
-              else s.lastWriteHash.delete(abs);
-            }
-            // 新回合已落账：索引必须重建，末尾 prune 的 turnsFor 才能看到它。
-            this.markLedgerDirty();
-            dirty = true;
-          }
         }
       }
     }
     if (!s.baselineHash) {
+      settleTurn();
       if (dirty) this.persist(sessionId); // 回合归因已落账也要持久化（基线缺失不丢）
       return;
     }
@@ -758,26 +1177,34 @@ export class ChangeTracker {
         dirty = true;
       }
     }
+    settleTurn();
     if (dirty) this.persist(sessionId);
   }
 
   /** 回合统计（冻结「本回合」口径）：raw 给状态/afterHash，numstat 给增删；
-   *  安全语言再跑一次 `-w` 得到「纯格式」近似（不安全语言省略 fmt 字段）。
+   *  安全语言再跑一次忽略类 diff 得到「纯格式」**二值**判定（不安全语言省略 fmt 字段）。
    *  git 失败时各 map 为空 → 统计归零，但 afterHash=null 会如实反映「不可知」。
    *
    *  ⚠ `git diff -w --numstat` 对**语义无变化**的文件是**整条省略**（不是输出
-   *  `0 0`）：纯空白/缩进改动因此不在 sem 里。把「缺席」当 0 必须带前提 ——
-   *  调用方必须知道 `-w` 那次 diff **成功**了；非 `-w` 调用成功只证明 git 能用，
-   *  不能替 `-w` 调用作证（-w 自己 spawn 抖动/失败时同样返回空表）。因此两次
+   *  `0 0`）：纯空白/缩进/空行改动因此不在 sem 里。把「缺席」当 0 必须带前提 ——
+   *  调用方必须知道「忽略类 diff 成功」了；非忽略调用成功只证明 git 能用，
+   *  不能替忽略调用作证（它自己 spawn 抖动/失败时同样返回空表）。因此两次
    *  numstat 都走 *Checked 形态，只有 `numOk && semOk` 才允许把缺席读成纯格式。
-   */
+   *
+   *  格式行数只做**整文件二值判定**，绝不拿 plain 与 sem 的两次总数相减：
+   *  `-w`/`--ignore-blank-lines` 只要还报出该文件，就说明其中既有格式行也有
+   *  语义行 —— 两次总数之差不是可归因 hunk，混合文件一律不输出 fmt 字段
+   *  （缺省 = 未知，不是 0）。只有「忽略类 diff 整条省略该文件」才把 plain
+   *  统计判为纯格式（fmtOnly=true）。 */
   private async turnStats(
     root: string,
     before: string,
     after: string,
     files: string[],
     tiers: Map<string, EvidenceLevel>,
-  ): Promise<Record<string, TurnFileStat>> {
+    pending: PendingTurn | undefined,
+    fileToolWindows: Array<{ start: number; end: number }>,
+  ): Promise<{ stats: Record<string, TurnFileStat>; mismatch: Set<string> }> {
     const raw = await this.shadow.diffRawBetween(root, before, after, files);
     // --ignore-cr-at-eol：与 diffStat/diffStatDetailed 同一 EOL 口径 —— 否则
     // autocrlf/外部工具的整文件行尾翻转会被冻结进回合统计（每行都算增删）。
@@ -791,14 +1218,53 @@ export class ChangeTracker {
       safe.length > 0
         ? await this.shadow.diffNumstatBetweenChecked(root, before, after, safe, {
             ignoreWhitespace: true,
+            ignoreBlankLines: true,
             ignoreCrAtEol: true,
           })
         : { ok: true, changes: new Map<string, { adds: number; dels: number }>() };
     const sem = semChecked.changes;
-    // 无安全语言文件时压根没跑 `-w`：absent 与成败无关（也不会进 fmt 分支）。
+    // 无安全语言文件时压根没跑忽略类 diff：absent 与成败无关（也不会进 fmt 分支）。
     const semOk = safe.length === 0 ? true : semChecked.ok;
-    const safeSet = new Set(safe);
+    // 「纯格式」候选：安全语言 + 两次 numstat 都成功 + 忽略类 diff 整条省略 +
+    // plain 非零。**只有这些**才需要行级 patch 守卫（一次 spawn 批量取回）。
+    const fmtCandidates = safe.filter((rel) => {
+      const n = num.get(rel);
+      return !sem.has(rel) && numOk && semOk && (n?.adds ?? 0) + (n?.dels ?? 0) > 0;
+    });
+    const fmtCandidateSet = new Set(fmtCandidates);
+    const fmtPatch =
+      fmtCandidates.length > 0
+        ? await this.shadow.diffPatchBetween(root, before, after, fmtCandidates)
+        : { ok: true, patches: new Map<string, string>() };
+    // 行级守卫还需要两侧原文：`-U0` patch 只有变更行，无法判断该行是否落在
+    // 跨行字面量（模板字符串/raw string）内部。只对「忽略类 diff 整条省略」
+    // 的少量候选读取，代价有界（每个候选两次 cat-file）。
+    const fmtTexts = new Map<string, { from: string | null; to: string | null }>();
+    if (fmtCandidates.length > 0 && fmtPatch.ok) {
+      // 上限：全仓 formatter 可产生上千候选，逐个读两份全文会把回合扫描拖成
+      // 数分钟（shadow 按 root 串行）。未读到原文的候选在守卫里两侧都是 null
+      // → 不允许清零，保留原始行数（漏报方向，符合精度原则）。
+      const targets = fmtCandidates.slice(0, MAX_FMT_TEXT_READS);
+      if (targets.length < fmtCandidates.length) {
+        log.debug('changes', 'fmt text read cap reached', {
+          candidates: fmtCandidates.length,
+          read: targets.length,
+        });
+      }
+      await Promise.all(
+        targets.map(async (rel) => {
+          const abs = join(root, rel);
+          const [fromText, toText] = await Promise.all([
+            this.shadow.show(root, before, abs),
+            this.shadow.show(root, after, abs),
+          ]);
+          fmtTexts.set(rel, { from: fromText, to: toText });
+        }),
+      );
+    }
     const stats: Record<string, TurnFileStat> = {};
+    const mismatch = new Set<string>();
+    const budget = { used: 0 };
     for (const rel of files) {
       const n = num.get(rel);
       const adds = n?.adds ?? 0;
@@ -814,22 +1280,98 @@ export class ChangeTracker {
         afterHashKnown: raw.has(rel),
         tier: tiers.get(rel) ?? 'E3',
       };
-      const s = sem.get(rel);
-      if (s) {
-        entry.fmtAdds = Math.max(0, adds - s.adds);
-        entry.fmtDels = Math.max(0, dels - s.dels);
-        entry.fmtOnly = adds + dels > 0 && s.adds === 0 && s.dels === 0;
-      } else if (numOk && semOk && safeSet.has(rel)) {
-        // 安全语言 + **两次 numstat 都成功** + `-w` 省略 = 语义变更 0（纯格式）。
-        // 只有成功的 `-w` 调用才允许把「缺席」解释成纯格式；调用失败时 sem 是
-        // 不可信空表，此处必须保持 fmt 缺省，绝不臆造「全是格式」。
-        entry.fmtAdds = adds;
-        entry.fmtDels = dels;
-        entry.fmtOnly = adds + dels > 0;
+      // 忽略类 diff 仍报出该文件 = 存在语义行（可能夹带格式行）→ 不提供任何
+      // 格式分解。旧实现用 `adds - s.adds` 合成 fmtAdds，会把混合文件编出
+      // 一个不属于任何 hunk 的差值，且被 Math.max 静默截断。
+      // 行级守卫（B）：只认证「每行仅首尾空白/空行差异」的改动；字符串字面量
+      // 内部空白、token 间空白、换行重排等真实语义改动宁可漏报（保留原始行数）。
+      if (fmtCandidateSet.has(rel) && fmtPatch.ok) {
+        const patch = fmtPatch.patches.get(rel);
+        const texts = fmtTexts.get(rel);
+        if (patch !== undefined && isEdgeWhitespaceOnlyPatch(patch, rel, texts?.from ?? null, texts?.to ?? null)) {
+          entry.fmtAdds = adds;
+          entry.fmtDels = dels;
+          entry.fmtOnly = true;
+        }
+      }
+      if (entry.tier === 'E2') {
+        const verdict = await this.verifyReceiptChain(root, before, rel, entry.afterHash, pending, fileToolWindows, budget);
+        if (verdict === 'match') entry.verified = true;
+        else if (verdict === 'mismatch') mismatch.add(rel);
+        else entry.verified = false;
       }
       stats[rel] = entry;
     }
-    return stats;
+    return { stats, mismatch };
+  }
+
+  /** E2 内容回执链的「预测-实际」精确校验。
+   *
+   *  以回合开始时的 blob 为基底，按**事件顺序**应用全部可绑定回执，得到一份
+   *  确定性的最终内容；再按 git blob 协议（`blob <len>\0<bytes>`）用 afterHash
+   *  的长度选择 sha1/sha256 精确比较。只有「链完整、无其它写者、候选全不等」
+   *  才返回 mismatch；其余一律 unknown（精度原则：宁漏报，不错报）。
+   *
+   *  未知条件：无 pending / opaqueWrites / receiptless / 无回执 / 回执被失败
+   *  状态过滤 / 未具名 shell 窗口命中（可能有别的写者）/ base 读取超预算 /
+   *  非严格 UTF-8 / oldText 出现 0 或 >1 次 / afterHash 非 40/64。 */
+  private async verifyReceiptChain(
+    root: string,
+    before: string,
+    rel: string,
+    afterHash: string | null,
+    pending: PendingTurn | undefined,
+    fileToolWindows: Array<{ start: number; end: number }>,
+    budget: { used: number },
+  ): Promise<'match' | 'mismatch' | 'unknown'> {
+    if (!pending || pending.opaqueWrites) return 'unknown';
+    if (!afterHash || (afterHash.length !== 40 && afterHash.length !== 64)) return 'unknown';
+    if (pending.receiptless?.has(rel)) return 'unknown';
+    // 链中任一环被失败工具摘除 = 缺环；不能拿剩余部分猜最终内容。
+    if (pending.receiptDropped?.has(rel)) return 'unknown';
+    const all = pending.receipts?.get(rel);
+    if (!all || all.length === 0) return 'unknown';
+    // 未具名 shell 窗口命中 = 可能有别的写者；具名 shell（E3 证据）仍允许校验，
+    // mismatch 在 scanTurnEnd 里按 E3 兜底保留可见。
+    const times = this.changedInFileToolWindow(root, rel, fileToolWindows);
+    if (times && !pending.shellNamed?.has(rel)) return 'unknown';
+    const healthy = (list: EditReceipt[]): EditReceipt[] =>
+      list.filter((r) => (pending.toolStatus?.get(r.toolCallId) ?? 'success') !== 'failed');
+    const receipts = healthy(all);
+    // 有回执被失败状态过滤 = 链中间/链尾缺环，重放结果不再是最终内容。
+    if (receipts.length !== all.length || receipts.length === 0) return 'unknown';
+    let content: string | null = null;
+    for (const receipt of receipts) {
+      if (receipt.kind === 'full') {
+        content = receipt.newText;
+        continue;
+      }
+      if (content === null) {
+        // 链首就是 replace：需要回合前内容作基底。每回合最多读 32 个 base，
+        // full-first 链零读取（写类工具绝大多数是整文件写入）。
+        if (budget.used >= MAX_RECEIPT_BASE_READS) return 'unknown';
+        budget.used += 1;
+        const base = await this.shadow.showBytes(root, before, join(root, rel));
+        if (!base) return 'unknown';
+        const decoded = base.toString('utf8');
+        // 严格 UTF-8 往返：有任何替换字符就说明字节不可往返，绝不拿它算 hash。
+        if (!Buffer.from(decoded, 'utf8').equals(base)) return 'unknown';
+        content = decoded;
+      }
+      if (!receipt.oldText || countOccurrences(content, receipt.oldText) !== 1) return 'unknown';
+      // 函数形式替换：newText 里的 `$&` / `$1` 等不得被解释成替换模式。
+      content = content.replace(receipt.oldText, () => receipt.newText);
+    }
+    if (content === null) return 'unknown';
+    // await 之后复核：期间可能有新回执/失败终态/opaque 写者到达。
+    if (pending.opaqueWrites || pending.receiptless?.has(rel)) return 'unknown';
+    const latest = pending.receipts?.get(rel) ?? [];
+    if (latest.length !== all.length || healthy(latest).length !== latest.length) return 'unknown';
+    const algo = afterHash.length === 64 ? 'sha256' : 'sha1';
+    for (const candidate of blobHashCandidates(content)) {
+      if (gitBlobHashHex(Buffer.from(candidate, 'utf8'), algo) === afterHash) return 'match';
+    }
+    return 'mismatch';
   }
 
   /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。
@@ -1018,9 +1560,14 @@ export class ChangeTracker {
         .map((t) => t.stats?.[rel])
         .filter((x): x is TurnFileStat => !!x);
       const latestStats = turnStats[turnStats.length - 1];
-      const adds = turnStats.length > 0 ? turnStats.reduce((sum, x) => sum + x.adds, 0) : st.adds;
-      const dels = turnStats.length > 0 ? turnStats.reduce((sum, x) => sum + x.dels, 0) : st.dels;
+      // 语义行数（B）：纯格式回合按 0 计，保留文件在清单里（不隐藏）。这样
+      // 首部缩进/空行噪音不再污染变更行数，而字符串/模板字面量内的语义空白
+      // 改动不会被清零（fmtOnly 只由行级首尾空白守卫认证）。
+      const { adds, dels } = semanticCounts(turnStats, { adds: st.adds, dels: st.dels });
       const status = turnStats.length > 0 ? turnStats[0]!.status : st.status;
+      // 内容级诚实标记：只有每个回合都被回执链精确验证过才算 verified。
+      // E3（shell 具名路径）/无回执/旧台账 → false 或省略，绝不冒认。
+      const verified = turnStats.length > 0 && turnStats.every((x) => x.verified === true);
       const fmtKnown =
         turnStats.length > 0 &&
         turnStats.every((x) => x.fmtAdds !== undefined && x.fmtDels !== undefined && x.fmtOnly !== undefined);
@@ -1051,6 +1598,7 @@ export class ChangeTracker {
         confidence: mineTurns.length > 0 ? 'confirmed' : 'legacy',
         ...(formatting ? { formatting } : {}),
         ...(externalModified !== undefined ? { externalModified } : {}),
+        ...(mineTurns.length > 0 ? { verified } : {}),
       });
     }
     for (const acc of s.accepted.values()) {
@@ -1356,17 +1904,56 @@ export class ChangeTracker {
     sessionId: string,
     root: string,
     messageId: string,
-    opts?: { signal?: AbortSignal; isMessageAlive?: () => boolean },
+    opts?: { signal?: AbortSignal; isMessageAlive?: () => boolean; shareRunningTurn?: boolean },
   ): Promise<void> {
     await this.awaitRebind(sessionId);
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
+    // turnSeq 必须在 await snapshot **之前**捕获：快照是异步的，期间可能
+    // turn.started / turn.ended（分配或闭合序号），等价于按「发送时刻」定
+    // 回合归属。只有 steer 显式 shareRunningTurn=true 才借用运行中的
+    // pending.seq —— 普通 prompt 若借用，扫描在途的上一回合会把新提问的
+    // mark 错误绑到旧回合（undo 多撤一回合）。
+    // pending 已由 turn.ended 闭合（closed）时绝不复用：scanTurnEnd 可能
+    // 还在排队，但那个回合已经结束。
+    // 已知语义限制：steer 与回合共享 seq，undo 选回合时会把 steer 之前
+    // 的部分一并撤销（与既有 ts 行为一致；回合内分段不在本轮实现）。
+    const before = this.state(sessionId);
+    const pending = this.pendingTurns.get(sessionId);
+    const borrowRunning =
+      opts?.shareRunningTurn === true &&
+      pending !== undefined &&
+      pending.closed !== true &&
+      pending.seq !== undefined;
     const hash = await this.shadow.snapshot(root);
     if (!hash) return;
     if (opts?.signal?.aborted) return;
     if (opts?.isMessageAlive && !opts.isMessageAlive()) return;
+    // 快照成功后重新取 state：快照期间若发生 rebind，旧对象可能已被清账
+    // 丢弃，写入旧对象会静默丢 mark。
     const s = this.state(sessionId);
-    s.marks.push({ messageId, hash, ts: Date.now() });
+    // 借用运行回合的 seq 必须在 **await 之后**复核：snapshot 是整树 add +
+    // write-tree（大根可达数秒），期间 turn.ended 完全可能到达并把同一个
+    // pending.closed 置位（scanTurnEnd 还在排队）。若仍写旧回合的 seq，undo
+    // 的 `t.turnSeq >= mark.turnSeq` 会把该已结束回合判成「mark 之后」，撤销
+    // 用户提问之前就存在的改动（错报方向的数据丢失）。闭合/被替换 → 用当前
+    // 台账的 nextTurnSeq（steer 实际启动的新回合会拿到这个序号）。
+    const livePending = this.pendingTurns.get(sessionId);
+    const borrowed = borrowRunning && livePending === pending && pending!.closed !== true;
+    const turnSeq = borrowed
+      ? pending!.seq!
+      : borrowRunning
+        ? s.nextTurnSeq
+        : before.nextTurnSeq;
+    s.marks.push({
+      messageId,
+      hash,
+      ts: Date.now(),
+      turnSeq,
+      // 仅当确实借用了同一未闭合回合的 seq 才标记：回落 nextTurnSeq 的 mark
+      // 属于下一回合，不应提示「会连带回退本回合更早编辑」。
+      ...(borrowed ? { sharedTurn: true } : {}),
+    });
     if (s.marks.length > MAX_MARKS) s.marks.splice(0, s.marks.length - MAX_MARKS);
     this.persist(sessionId);
   }
@@ -1390,14 +1977,109 @@ export class ChangeTracker {
     const s = this.state(sessionId);
     const mark = s.marks.find((m) => m.messageId === messageId);
     if (!mark) return null;
-    const { targets, unattributed } = await this.undoSet(s, sessionId, root, mark);
+    // 预览额外做一次有界的三方合并预检（≤20 个 target）：把「执行时一定会
+    // 因冲突跳过」的文件提前解释清楚；超过上限直接跳过预检，绝不臆造结论。
+    const { targets, merges, unattributed, skipped: skippedMap } = await this.undoSet(s, sessionId, root, mark, {
+      detectConflicts: true,
+    });
+    const skipped: Record<string, UndoSkipReason> = {};
+    for (const abs of [...skippedMap.keys()].sort()) skipped[abs] = skippedMap.get(abs)!;
     const index = this.pathIndexFor(root);
     const files: SessionChangeEntry[] = [];
     for (const [rel, st] of targets) {
       const abs = join(root, rel);
-      files.push({ path: abs, name: basename(abs), adds: st.adds, dels: st.dels, status: st.status, sessions: index.touched.get(rel)?.size ?? 0 });
+      // 与 list()/accept() 同一语义口径：可证明的纯格式回合按 0 计，避免
+      // 「待回退预览显示 +1/-1、接受后变 0」的同文件口径分裂。
+      const turnStats = (merges.get(rel) ?? [])
+        .map((t) => t.stats?.[rel])
+        .filter((x): x is TurnFileStat => !!x);
+      const semantic = semanticCounts(turnStats, { adds: st.adds, dels: st.dels });
+      files.push({
+        path: abs,
+        name: basename(abs),
+        adds: semantic.adds,
+        dels: semantic.dels,
+        status: st.status,
+        sessions: index.touched.get(rel)?.size ?? 0,
+      });
     }
-    return { files, unattributed };
+    // 回合后被外部改写提示（D）：只对有回合归因的文件，一次 scoped detailed
+    // diff 批量比较「最后回合 afterHash」与当前 newHash。只提示、不阻断。
+    // 精度原则：afterHashKnown=false / 旧台账 afterHash 为 null（不可知）/
+    // 读取失败一律 unknown，绝不臆造 stale。
+    // 已知盲区（漏报方向）：纯 EOL / 文件末尾换行的外部改写会被 diffStat 的
+    // M+0/0 过滤挡在 targets 之外（甚至不产生现态条目），不报 stale。
+    const stale: string[] = [];
+    const unknown: string[] = [];
+    // 已从工作树删除的 target 不参与批量检查：scoped `git add -A -- <已删除路径>`
+    // 会以 128（pathspec did not match any files）整批失败，把所有文件误报成
+    // unknown。删除类本就算「已知盲区」（漏报方向），跳过即可。
+    const attributed = [...targets.keys()].filter(
+      (rel) => merges.has(rel) && existsSync(join(root, rel)),
+    );
+    // 本会话还有未结算的回合（turn.ended 已到但 scanTurnEnd 仍在串行链里排队，
+    // 或下一回合已开始）：lastTurnStat 会停在更早的回合，拿旧 afterHash 与磁盘
+    // 现状比较会把 AI 最新一回合的写入误报成「外部改写」。此时一律降级为
+    // unknown（仅提示面，不阻断回退）。
+    const unsettled =
+      this.pendingTurns.has(sessionId) || (this.closedPendings.get(sessionId)?.length ?? 0) > 0;
+    if (unsettled) {
+      for (const rel of attributed) unknown.push(join(root, rel));
+    } else if (attributed.length > 0) {
+      // 与 list() 同口径：路径数 ≤200 时逐路径限定，超限退整树（分批限定会
+      // 把 git 调用从 3 次涨到上百次，实测更慢）。
+      const scope = this.diffScopeFor(root, attributed.map((rel) => join(root, rel)));
+      const checked =
+        scope !== undefined && scope.length === 0
+          ? // 本根无可比路径（理论上不该发生）→ 无法检查，不能当成「没有 stale」。
+            { ok: false, changes: new Map<string, DetailedDiffEntry>() }
+          : await this.shadow.diffStatDetailedChecked(root, mark.hash, scope);
+      for (const rel of attributed) {
+        const abs = join(root, rel);
+        if (!checked.ok) {
+          unknown.push(abs);
+          continue;
+        }
+        const st = lastTurnStat(s, rel, mark);
+        if (!st) {
+          // 回合归因但旧台账没有该文件统计 → 回合末内容不可知。
+          unknown.push(abs);
+          continue;
+        }
+        if (st.afterHashKnown === false) {
+          unknown.push(abs);
+          continue;
+        }
+        // 旧台账可能缺 afterHashKnown 且 afterHash=null：无法区分「回合末删除」
+        // 与「raw 不可知」，不得判 stale。只有显式 afterHashKnown=true 才可信。
+        if (st.afterHashKnown !== true && st.afterHash === null) {
+          unknown.push(abs);
+          continue;
+        }
+        const current = checked.changes.get(rel);
+        // 现态无条目：已知盲区（见上），漏报而不臆断。
+        if (!current) continue;
+        // newHash=null 只有「明确删除」才可信；raw 不可知时 newHash 也是 null。
+        if (current.newHash === null && current.status !== 'deleted') {
+          unknown.push(abs);
+          continue;
+        }
+        if (st.afterHash === null) {
+          // 回合末明确删除；现在又出现 = 回合后被重建 → stale；仍删除则不是。
+          if (current.status !== 'deleted') stale.push(abs);
+          continue;
+        }
+        if (!sameBlobHash(current.newHash, st.afterHash)) stale.push(abs);
+      }
+    }
+    return {
+      files,
+      unattributed,
+      ...(stale.length > 0 ? { stale } : {}),
+      ...(unknown.length > 0 ? { unknown } : {}),
+      ...(Object.keys(skipped).length > 0 ? { skipped } : {}),
+      ...(mark.sharedTurn === true ? { sharedTurn: true } : {}),
+    };
   }
 
   /** 执行回退：还原回退集内的文件，并丢弃该时点及之后的 marks/turns。
@@ -1420,7 +2102,9 @@ export class ChangeTracker {
     const blocked: NonNullable<SessionRevertResult['blocked']> = {};
     const mark = s.marks.find((m) => m.messageId === messageId);
     if (!mark) return { reverted: [], conflicts: [] };
-    const { targets, merges, unattributed } = await this.undoSet(s, sessionId, root, mark); // 重算，勿复用预览（见上）
+    // 重算，勿复用预览（见上）。执行路径不做合并预检（detectConflicts 缺省）。
+    const { targets, merges, skipped } = await this.undoSet(s, sessionId, root, mark);
+    log.info('changes', 'undo set planned', { sessionId, targets: targets.size, skipReasons: skipped.size });
     // 反悔快照（undo-the-undo）：动手改盘前先拍全树快照，hash 留台账 + 日志。
     // 回退会丢弃 ts ≥ mark.ts 的 marks，被还原文件的「回退前内容」自此失去
     // 可查询引用 —— 误确认后的手动恢复路径见模块头注释。
@@ -1473,9 +2157,11 @@ export class ChangeTracker {
       if (reverted.has(normRel(root, abs))) s.accepted.delete(abs);
     }
     // 该提问及其后的消息已被移除 — 对应还原点/回合归因一并作废。
-    s.marks = s.marks.filter((m) => m.ts < mark.ts);
-    s.turns = s.turns.filter((t) => t.ts < mark.ts);
-    log.info('changes', 'undo revert applied', { sessionId, reverted: reverted.size, mergeConflicts, skipped: unattributed });
+    // 有 turnSeq 的台账按单调序号修剪（同一运行回合内的多条 mark 用 ts 打
+    // 破平局，较早的 mark 保留）；旧台账逐对回退 ts。
+    s.marks = s.marks.filter((m) => !markAfter(m, mark));
+    s.turns = s.turns.filter((t) => !turnAfterMark(t, mark));
+    log.info('changes', 'undo revert applied', { sessionId, reverted: reverted.size, mergeConflicts, skipped: skipped.size });
     this.persist(sessionId);
     const result: SessionRevertResult = { reverted: [...reverted].map((rel) => join(root, rel)), conflicts };
     if (Object.keys(blocked).length > 0) result.blocked = blocked;
@@ -1536,6 +2222,13 @@ export class ChangeTracker {
       if (!s.touched.has(abs)) continue;
       const rel = normRel(root, abs);
       const st = stat.get(rel);
+      // 与 list() 同口径的语义行数（纯格式回合按 0 计）：必须在摘回合归因
+      // **之前**取，否则 accept 后的「已接受」行会退回原始 adds/dels。
+      const accStats = this.turnsFor(root, rel)
+        .filter((t) => t.sid === sessionId)
+        .map((t) => t.turn.stats?.[rel])
+        .filter((x): x is TurnFileStat => !!x);
+      const semantic = semanticCounts(accStats, { adds: st?.adds ?? 0, dels: st?.dels ?? 0 });
       s.touched.delete(abs);
       // 已接受 = 确认保留 —— 摘掉此前的回合归因，避免下次回退把已接受的
       // 旧回合再撤销一遍（此后再被编辑会产生新的回合记录）。
@@ -1548,7 +2241,14 @@ export class ChangeTracker {
         }
         continue; // 已回退/与基线一致，不生成已接受记录
       }
-      s.accepted.set(abs, { path: abs, name: basename(abs), status: st.status, adds: st.adds, dels: st.dels, ts: Date.now() });
+      s.accepted.set(abs, {
+        path: abs,
+        name: basename(abs),
+        status: accStats.length > 0 ? accStats[0]!.status : st.status,
+        adds: semantic.adds,
+        dels: semantic.dels,
+        ts: Date.now(),
+      });
     }
     this.persist(sessionId);
   }
@@ -1565,9 +2265,13 @@ export class ChangeTracker {
     this.sessions.delete(sessionId);
     this.loaded.delete(sessionId);
     this.pendingTurns.delete(sessionId);
+    this.closedPendings.delete(sessionId);
     // 窗口登记与根记忆属于该会话：不清会让丢失终态的开放窗口按 now 外推，
-    // 永久压制同根其它会话的归因（map 也随会话删除无界滞留）。
+    // 永久压制同根其它会话的归因（map 也随会话删除无界滞留）。回合工具窗口
+    // 同理：换根后旧根窗口若残留，会被下一次 scanTurnEnd 以 end=now 收口，
+    // 跨根覆盖 [start, now]。
     this.clearWriteIntents(sessionId);
+    this.fileToolWindows.delete(sessionId);
     this.sessionRoots.delete(sessionId);
     this.canonicalRoots.delete(sessionId);
     this.markLedgerDirty();
@@ -1596,13 +2300,23 @@ export class ChangeTracker {
         this.clearState(sessionId);
         if (!running) return;
         this.ensureLoaded(sessionId);
+        // clearState 会删掉 sessionRoots —— 回合中换根后必须立刻重记新根：
+        // noteFileCapable/noteToolTerminal 的跨会话 intent key 只认它（snapshot
+        // 是异步的，期间到达的 tool.upsert 也要按新根登记），否则换根后同一
+        // 回合内 (a) 失败编辑的 E2 回收被 `if (root)` 门控整段跳过（乐观归属
+        // 冻结进清单），(b) shell 写窗口一个都不登记（同根并发会话无从避让）。
+        this.sessionRoots.set(sessionId, root);
         const hash = await this.shadow.snapshot(root);
         if (!hash) return;
         // 快照期间会话被删除 → 不重建孤儿台账。
         if (this.deleted.has(sessionId)) return;
         const s = this.state(sessionId);
         s.baselineHash = hash;
-        this.pendingTurns.set(sessionId, { hash, ts: Date.now(), files: new Set(), allowUnattributed: false });
+        // clearState 已把 nextTurnSeq 重置为 1（新根 = 新台账）；换根后的回合
+        // 仍需要一个单调序号供 markPrompt/undo 使用。
+        const seq = s.nextTurnSeq;
+        s.nextTurnSeq = seq + 1;
+        this.pendingTurns.set(sessionId, { hash, ts: Date.now(), files: new Set(), allowUnattributed: false, seq });
         this.persist(sessionId);
       });
     this.rebinds.set(sessionId, next);
@@ -1687,6 +2401,7 @@ export class ChangeTracker {
         evidence: new Map(),
         lastWriteHash: new Map(),
         linked: new Map(),
+        nextTurnSeq: 1,
       };
       this.sessions.set(sessionId, s);
     }
@@ -1785,6 +2500,30 @@ export class ChangeTracker {
     }
   }
 
+  /** 取走本会话当前的跨会话写窗口条目（键 → 条目引用）。回合末扫描期间这批
+   *  条目继续留在表里：同根并发会话的 windowOfOther 仍能看到本会话的在途写入
+   *  （入口就清空会造成跨会话错报），出口再按身份收回。 */
+  private takeWriteIntents(sessionId: string, pending?: PendingTurn): Array<[string, WriteIntent]> {
+    const out: Array<[string, WriteIntent]> = [];
+    for (const [key, intent] of this.writeIntents) {
+      if (intent.sessionId !== sessionId) continue;
+      // 给了 pending = 只收属于这个回合的窗口：排队期间下一回合已登记的
+      // intent 不能被上一回合的 settle 提前清掉（同根并发会话会因此失去
+      // 避让证据）。无 pending（基线兜底扫描）沿用旧的「全会话」口径。
+      if (pending && intent.owner !== pending) continue;
+      out.push([key, intent]);
+    }
+    return out;
+  }
+
+  /** 收回 takeWriteIntents 的条目：只按对象身份删除。扫描 await 期间下一回合
+   *  可能已登记同名键（匿名工具键稳定），不能把新回合的窗口误删。 */
+  private releaseWriteIntents(entries: Array<[string, WriteIntent]>): void {
+    for (const [key, intent] of entries) {
+      if (this.writeIntents.get(key) === intent) this.writeIntents.delete(key);
+    }
+  }
+
   /** 把本会话本回合记录的可写文件工具窗口取出（开放窗口闭合到当前时刻）。
    *  调用方随后清理 fileToolWindows，避免跨回合串台。 */
   private collectFileToolWindows(sessionId: string): Array<{ start: number; end: number }> {
@@ -1833,19 +2572,24 @@ export class ChangeTracker {
   }
 
   /** 同根、别的会话的 shell 写窗口是否覆盖该文件时间 → 不认领（并行会话的
-   *  shell 写入不能被对端窗口误挂）。end=null 的在途窗口按当前时刻外推。 */
-  private windowOfOther(sessionId: string, root: string, fileMtimeMs: number): boolean {
+   *  shell 写入不能被对端窗口误挂）。end=null 的在途窗口按当前时刻外推。
+   *  mtime 与 ctime 任一命中即视为被覆盖：与 changedInFileToolWindow 的窗口
+   *  口径对称，保留 mtime 的原地改写（utimes/备份还原/部分编辑器保存）只推进
+   *  ctime，只看 mtime 会把对端写入漏过否决、误挂回本会话。
+   *  这里只用于否决（降级 E4），不产生任何正向认领。 */
+  private windowOfOther(
+    sessionId: string,
+    root: string,
+    times: { mtimeMs: number; ctimeMs: number },
+  ): boolean {
     const rootKey = dirKey(root);
     const now = Date.now();
     for (const intent of this.writeIntents.values()) {
       if (intent.sessionId === sessionId || intent.rootKey !== rootKey) continue;
       const end = intent.end ?? now;
-      if (
-        fileMtimeMs >= intent.start - FILE_TOOL_WINDOW_PAD_MS &&
-        fileMtimeMs <= end + FILE_TOOL_WINDOW_PAD_MS
-      ) {
-        return true;
-      }
+      const covered = (t: number): boolean =>
+        t >= intent.start - FILE_TOOL_WINDOW_PAD_MS && t <= end + FILE_TOOL_WINDOW_PAD_MS;
+      if (covered(times.mtimeMs) || covered(times.ctimeMs)) return true;
     }
     return false;
   }
@@ -1899,21 +2643,38 @@ export class ChangeTracker {
    * （无编辑时刻语义，且被接受的文件本就是本会话确认的变更），视为恒有效。
    * 每个目标文件的处置计划（merges）：mark 之后有回合归因 → 逐回合三方合并
    * （位置感知，保留他人不同位置编辑）；无回合归因 → 整文件还原到 mark 快照。
-   * 跳过（计入 unattributed，不动盘）：纯兜底归因且别会话台账持有的文件
-   * （同 revert() 守卫），以及无回合归因却被别会话持有的文件（整文件还原会
-   * 抹掉他人内容）。
+   * 跳过（不动盘，按原因记入 skipped）：纯兜底归因且别会话台账持有的文件
+   * （同 revert() 守卫）、无回合归因却被别会话持有的文件（整文件还原会抹掉
+   * 他人内容）、回合外被外部改写的文件、影子 git 不可见文件、疑似轨文件，
+   * 以及（仅预览）三方合并预检冲突的文件。unattributed 只统计剩余无解释项。
    */
   private async undoSet(
     s: SessionState,
     sessionId: string,
     root: string,
     mark: PromptMark,
-  ): Promise<{ targets: Map<string, DiffEntry>; merges: Map<string, TurnRecord[]>; unattributed: number }> {
+    opts?: { detectConflicts?: boolean },
+  ): Promise<{
+    targets: Map<string, DiffEntry>;
+    merges: Map<string, TurnRecord[]>;
+    unattributed: number;
+    /** 内部 rel → 跳过原因；出口统一转绝对路径（UI/远端投影同形）。 */
+    skipped: Map<string, UndoSkipReason>;
+  }> {
+    const skipped = new Map<string, UndoSkipReason>();
     const eligible = new Set<string>();
+    // 历史错挂的别会话文件：先排除出回退集，但**原因延后到 stat 已知之后再记**
+    // —— 只有相对 mark 快照确有差异的文件才值得进入「不会回退」清单。旧台账
+    // ts=0 条目恒通过 ts 过滤，若在 stat 之前无条件记因，共享 cwd 下每次预览
+    // 都会把与本次回退毫无差异的错挂文件刷进清单（旧实现里它们完全不可见）。
+    const foreign = new Set<string>();
     for (const [abs, ts] of s.touched) {
       if (ts !== 0 && ts < mark.ts) continue;
       const rel = this.relOf(root, abs);
-      if (this.isForeign(sessionId, root, rel)) continue; // 历史错挂的别会话文件不参与回退
+      if (this.isForeign(sessionId, root, rel)) {
+        foreign.add(rel);
+        continue;
+      }
       eligible.add(rel);
     }
     for (const abs of s.accepted.keys()) eligible.add(this.relOf(root, abs));
@@ -1921,34 +2682,88 @@ export class ChangeTracker {
     const targets = new Map<string, DiffEntry>();
     const merges = new Map<string, TurnRecord[]>();
     for (const [rel, st] of stat) {
-      if (!eligible.has(rel)) continue;
+      if (foreign.has(rel)) {
+        // 错挂的别会话文件确有 mark 后的差异（stat 命中）→ 逐文件解释「不会
+        // 回退」的原因，避免静默消失；零差异条目已在上面被排除且不记因。
+        skipped.set(rel, 'shared-no-attribution');
+        continue;
+      }
+      if (!eligible.has(rel)) {
+        // 疑似轨（E4）：stat 有差异、但从未进 touched/turns（只有工具窗口内
+        // 的 mtime/ctime 证据）。不会回退，但比「未归属」更可解释。
+        if (!skipped.has(rel) && s.suspectTurns.some((t) => t.ts >= mark.ts && t.files.includes(rel))) {
+          skipped.set(rel, 'suspect-only');
+        }
+        continue;
+      }
+      const inWindow = (t: IndexedTurn): boolean => turnAfterMark(t.turn, mark);
       const turns = this.turnsFor(root, rel)
-        .filter((t) => t.sid === sessionId && t.ts >= mark.ts)
+        .filter((t) => t.sid === sessionId && inWindow(t))
         .map((t) => t.turn);
       if (turns.length > 0) {
         // 与 revert() 同款守卫：纯兜底归因且别会话持有 → 不动。
-        const eventful = this.turnsFor(root, rel).some((t) => t.sid === sessionId && t.ts >= mark.ts && t.eventful);
-        if (!eventful && this.ledgeredByOther(sessionId, root, rel)) continue;
+        const eventful = this.turnsFor(root, rel).some((t) => t.sid === sessionId && inWindow(t) && t.eventful);
+        if (!eventful && this.ledgeredByOther(sessionId, root, rel)) {
+          skipped.set(rel, 'shared-no-attribution');
+          continue;
+        }
         merges.set(rel, turns);
       } else {
         if (this.ledgeredByOther(sessionId, root, rel)) {
-          continue; // 无回合归因只能整文件还原，会抹掉别会话持有的内容 → 不动
+          // 无回合归因只能整文件还原，会抹掉别会话持有的内容 → 不动。
+          skipped.set(rel, 'shared-no-attribution');
+          continue;
         }
         // hash 闸门（与 revert 同口径，但撤销提问没有 force 逃生门）：无回合
         // 归因 = 整文件还原到 mark 快照，台账记过的回合末 hash 与现态不符时
-        // 说明回合外有人改过，整恢复会抹掉外部内容 → 跳过（计入 unattributed）。
+        // 说明回合外有人改过，整恢复会抹掉外部内容 → 跳过。
         const abs = join(root, rel);
         const recorded = s.lastWriteHash.get(abs);
         if (recorded !== undefined) {
           const current = await this.shadow.diffStatDetailed(root, mark.hash, [rel]);
           const entry = current.get(rel);
           // sameBlobHash：兼容存量台账里的缩写 hash（见 shadowGit 注释）。
-          if (entry && !sameBlobHash(entry.newHash, recorded)) continue;
+          if (entry && !sameBlobHash(entry.newHash, recorded)) {
+            skipped.set(rel, 'external-after-claim');
+            continue;
+          }
         }
       }
       targets.set(rel, st);
     }
-    return { targets, merges, unattributed: stat.size - targets.size };
+    // 影子 git 不可见（嵌套仓库/会话目录之外）：diffStat 永远不含它，用户却
+    // 在本回合编辑过 —— 明确告知「不会回退」，而不是静默略过。
+    for (const rel of eligible) {
+      // foreign 条目一律不进清单：它们在 stat 之后才决定是否记因（见上）。
+      if (stat.has(rel) || skipped.has(rel) || foreign.has(rel)) continue;
+      if (this.isGitInvisible(root, join(root, rel))) skipped.set(rel, 'git-invisible');
+    }
+    // 有界三方合并预检（仅预览开启；执行路径不传 detectConflicts）。预检异常
+    // 不跳过 —— 无法预判时保持原回退计划，绝不凭空标记冲突。
+    if (opts?.detectConflicts && targets.size > 0 && targets.size <= 20) {
+      for (const [rel, turns] of [...merges]) {
+        try {
+          const merged = await this.mergeTurnsOut(root, join(root, rel), mark.hash, turns);
+          if (merged.kind === 'conflict') {
+            skipped.set(rel, 'merge-conflict');
+            merges.delete(rel);
+            targets.delete(rel);
+          }
+        } catch {
+          /* 预检失败：保留原计划（执行时仍会按真实合并结果处理） */
+        }
+      }
+    }
+    // unattributed 只统计「既不会回退、也没有原因解释」的 stat 条目；避免与
+    // skipped 双计（同一文件不得既显示「不会回退及原因」又计入未归属）。
+    let unattributed = 0;
+    for (const rel of stat.keys()) {
+      if (targets.has(rel) || skipped.has(rel)) continue;
+      unattributed += 1;
+    }
+    const skippedAbs = new Map<string, UndoSkipReason>();
+    for (const [rel, reason] of skipped) skippedAbs.set(join(root, rel), reason);
+    return { targets, merges, unattributed, skipped: skippedAbs };
   }
 
   /** rel → 归因回合列表（只含调用方要看的会话/时间窗之外的口径裁剪由调用方做）。 */
@@ -2100,6 +2915,7 @@ export class ChangeTracker {
         lastUndoSafety?: unknown;
         fallbackEligible?: unknown;
         linked?: unknown;
+        nextTurnSeq?: unknown;
       };
       // touched 双格式：旧 = string 数组（无编辑时刻 → ts=0 恒有效，undo 过滤
       // 退化为纯路径交集）；新 = { path: ts }。只读旧、不丢旧、不阻断。
@@ -2109,10 +2925,21 @@ export class ChangeTracker {
       const linkedValid = !!raw.linked && typeof raw.linked === 'object' && !Array.isArray(raw.linked);
       if (raw && typeof raw === 'object' && (touchedValid || linkedValid)) {
         const marks = Array.isArray(raw.marks)
-          ? raw.marks.filter(
-              (m): m is PromptMark =>
-                !!m && typeof m === 'object' && typeof (m as PromptMark).messageId === 'string' && typeof (m as PromptMark).hash === 'string' && typeof (m as PromptMark).ts === 'number',
-            )
+          ? raw.marks
+              .filter(
+                (m): m is PromptMark =>
+                  !!m && typeof m === 'object' && typeof (m as PromptMark).messageId === 'string' && typeof (m as PromptMark).hash === 'string' && typeof (m as PromptMark).ts === 'number',
+              )
+              // 逐项清洗 turnSeq：只接受正整数（0/负数/小数视为损坏并丢弃，
+              // 否则会污染 nextTurnSeq 推导并把旧 mark 错绑到回合 0）。旧台账
+              // 无此字段 → 保持缺省（undo 走 ts 回退）。
+              .map((m): PromptMark => {
+                const out: PromptMark = { messageId: m.messageId, hash: m.hash, ts: m.ts };
+                const seq = positiveSeq((m as { turnSeq?: unknown }).turnSeq);
+                if (seq !== undefined) out.turnSeq = seq;
+                if ((m as { sharedTurn?: unknown }).sharedTurn === true) out.sharedTurn = true;
+                return out;
+              })
           : [];
         const turns = Array.isArray(raw.turns)
           ? raw.turns
@@ -2129,6 +2956,8 @@ export class ChangeTracker {
                 const stats = normalizeTurnStats((t as { stats?: unknown }).stats);
                 const out: TurnRecord = { before: t.before, after: t.after, files: t.files, ts: t.ts };
                 if (t.eventFiles) out.eventFiles = t.eventFiles;
+                const seq = positiveSeq((t as { turnSeq?: unknown }).turnSeq);
+                if (seq !== undefined) out.turnSeq = seq;
                 if (stats) out.stats = stats;
                 return out;
               })
@@ -2209,6 +3038,16 @@ export class ChangeTracker {
             if (sourceId && typeof sourceRoot === 'string' && sourceRoot) linked.set(sourceId, sourceRoot);
           }
         }
+        // 单调序号：旧台账无字段 → 从已有 turnSeq 的最大值 +1 续起；有字段时
+        // 也必须不小于 max+1（手工损坏/并发写盘不得把序号倒回去）。
+        const maxSeq = Math.max(
+          0,
+          ...marks.map((m) => m.turnSeq ?? 0),
+          ...turns.map((t) => t.turnSeq ?? 0),
+        );
+        // raw.nextTurnSeq 同样只认正整数（损坏值按 0 处理）；至少从
+        // max(已有序号)+1 与 1 起步，手工损坏/并发写盘不得把序号倒回去。
+        const nextTurnSeq = Math.max(positiveSeq(raw.nextTurnSeq) ?? 0, maxSeq + 1, 1);
         this.sessions.set(sessionId, {
           baselineHash: typeof raw.baselineHash === 'string' ? raw.baselineHash : null,
           touched,
@@ -2222,6 +3061,7 @@ export class ChangeTracker {
           lastUndoSafety,
           fallbackEligible: typeof raw.fallbackEligible === 'boolean' ? raw.fallbackEligible : undefined,
           linked,
+          nextTurnSeq,
         });
         // 从磁盘装入的台账同样是「结构变化」——索引必须重建（否则首次查询会
         // 拿到装入前的空表）。
@@ -2272,6 +3112,7 @@ export class ChangeTracker {
           lastUndoSafety: s.lastUndoSafety,
           fallbackEligible: s.fallbackEligible,
           linked: Object.fromEntries(s.linked),
+          nextTurnSeq: s.nextTurnSeq,
         }),
         'utf8',
       );
@@ -2320,6 +3161,7 @@ function normalizeTurnStats(value: unknown): Record<string, TurnFileStat> | unde
       tier: e.tier,
     };
     if (typeof e.afterHashKnown === 'boolean') stat.afterHashKnown = e.afterHashKnown;
+    if (typeof e.verified === 'boolean') stat.verified = e.verified;
     if (typeof e.fmtAdds === 'number') stat.fmtAdds = e.fmtAdds;
     if (typeof e.fmtDels === 'number') stat.fmtDels = e.fmtDels;
     if (typeof e.fmtOnly === 'boolean') stat.fmtOnly = e.fmtOnly;
@@ -2353,4 +3195,314 @@ function safeRead(path: string): string | null {
 /** 含 NUL 即视为二进制 —— 文本三方合并不适用（merge-file 会产出乱码）。 */
 function isBinaryish(content: string): boolean {
   return content.includes('\0');
+}
+
+/** needle 在 text 中出现的次数（非重叠；空 needle 视作 0 —— 回执必须非空）。 */
+function countOccurrences(text: string, needle: string): number {
+  if (!needle) return 0;
+  let count = 0;
+  let idx = 0;
+  for (;;) {
+    const found = text.indexOf(needle, idx);
+    if (found < 0) break;
+    count += 1;
+    idx = found + needle.length;
+  }
+  return count;
+}
+
+/** 回执重放结果的确定性字节候选（顺序无关；任一 hash 全等即 match）：
+ *  原始 / CRLF→LF / LF→CRLF / 去 BOM / 加 BOM。每次比较都是对候选**完整
+ *  字节**按 git blob 协议精确计算 hash，不做「归一化后再算」。 */
+function blobHashCandidates(content: string): string[] {
+  const out = new Set<string>();
+  out.add(content);
+  const lf = content.replace(/\r\n/g, '\n');
+  out.add(lf);
+  out.add(lf.replace(/\n/g, '\r\n'));
+  for (const variant of [...out]) {
+    if (variant.startsWith('\uFEFF')) out.add(variant.slice(1));
+    else out.add('\uFEFF' + variant);
+  }
+  return [...out];
+}
+
+/** patch（-U0）里某一侧的变更行号（1-based）。`@@ -a,b +c,d @@` 的 b/d
+ *  省略 = 1 行；显式 0 = 该侧无变更行。用于把「变更位置」映射回原文行号，
+ *  判断这些行是否落在跨行字面量内部。 */
+function hunkChangedLines(patch: string, side: 'from' | 'to'): number[] {
+  const out: number[] = [];
+  const re = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+  for (const line of patch.split('\n')) {
+    const m = re.exec(line);
+    if (!m) continue;
+    const start = Number(side === 'from' ? m[1] : m[3]);
+    const rawCount = side === 'from' ? m[2] : m[4];
+    const count = rawCount === undefined ? 1 : Number(rawCount);
+    for (let i = 0; i < count; i += 1) out.push(start + i);
+  }
+  return out;
+}
+
+/** 原文中「行首位于跨行字面量内部」的行号（1-based）。
+ *
+ *  为什么行级 trim 不够：`-w` 会忽略多行模板字符串/raw string **内部**的空白
+ *  （真实语义改动），而变更行本身可能既没有引号也没有反引号（例如模板里的一
+ *  行缩进），行级检查无法区分。这里按行维护字面量开关（行首快照），命中即
+ *  拒绝清零 —— 宁可漏报，不可错报。
+ *
+ *  覆盖：反引号（JS/TS 模板字面量、Go raw string）、Rust `r#"…"#`、C# `@"…"`。
+ *  注释/普通字符串里的同类记号可能造成误判（把可清零的判成不可清零）——
+ *  方向保守，符合精度原则。 */
+function multilineLiteralStartLines(text: string, ext: string): Set<number> {
+  if (ext === '.rs') return rustRawStringStartLines(text);
+  if (ext === '.cs') return verbatimStringStartLines(text);
+  // JS 家族按 `${...}` 表达式栈处理嵌套模板；其它反引号语言（Go raw string）
+  // 里 `${` 只是普通文本，不能据此切换状态。
+  const jsLike = JS_TEMPLATE_EXTENSIONS.has(ext);
+  return templateLiteralStartLines(text, jsLike);
+}
+
+/** JS/TS（及反引号字符串语言）里「行首位于模板字面量内部」的行号。
+ *  用**状态栈**而非「反引号计数奇偶」：`${` 内的嵌套模板会让行内反引号成对
+ *  出现，单纯计数会把「仍在字符串内」误判成「已闭合」，从而漏掉跨行内部的
+ *  空白改动（正是 R1 要堵的错误方向）。注释/普通引号串里的反引号不参与
+ *  状态切换。 */
+function templateLiteralStartLines(text: string, expressions: boolean): Set<number> {
+  type Frame = { kind: 'code'; brace: number } | { kind: 'template' };
+  const out = new Set<number>();
+  const stack: Frame[] = [{ kind: 'code', brace: 0 }];
+  const inTemplate = (): boolean => stack.some((f) => f.kind === 'template');
+  let line = 1;
+  let i = 0;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '\n') {
+      line += 1;
+      if (inTemplate()) out.add(line);
+      lineComment = false;
+      i += 1;
+      continue;
+    }
+    if (lineComment) {
+      i += 1;
+      continue;
+    }
+    if (blockComment) {
+      if (ch === '*' && text[i + 1] === '/') {
+        blockComment = false;
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    const top = stack[stack.length - 1]!;
+    if (top.kind === 'template') {
+      if (escaped) {
+        escaped = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '`') {
+        stack.pop();
+        i += 1;
+        continue;
+      }
+      if (expressions && ch === '$' && text[i + 1] === '{') {
+        stack.push({ kind: 'code', brace: 1 });
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    // code（顶层或 `${...}` 表达式）模式：先跳过普通字符串与注释。
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '/') {
+      lineComment = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      blockComment = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      stack.push({ kind: 'template' });
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      top.brace += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (top.brace > 0) top.brace -= 1;
+      // 表达式帧的收尾 `}` 返回模板；顶层 code 帧永不弹出。
+      if (top.brace === 0 && stack.length > 1) stack.pop();
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  return out;
+}
+
+/** Rust raw string（`r"…"` / `r#"…"#`，可跨行）的行首内部判定。 */
+function rustRawStringStartLines(text: string): Set<number> {
+  const out = new Set<number>();
+  const lines = text.split('\n');
+  let open: number | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (open !== null) out.add(i + 1);
+    const line = lines[i]!;
+    let j = 0;
+    while (j < line.length) {
+      if (open === null) {
+        const m = /^r(#*)"/.exec(line.slice(j));
+        if (m) {
+          open = m[1]!.length;
+          j += m[0].length;
+          continue;
+        }
+        j += 1;
+        continue;
+      }
+      const close = `"${'#'.repeat(open)}`;
+      const idx = line.indexOf(close, j);
+      if (idx < 0) break;
+      j = idx + close.length;
+      open = null;
+    }
+  }
+  return out;
+}
+
+/** C# verbatim string（`@"…"`，内部 `""` 为转义引号）的行首内部判定。 */
+function verbatimStringStartLines(text: string): Set<number> {
+  const out = new Set<number>();
+  const lines = text.split('\n');
+  let inside = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (inside) out.add(i + 1);
+    const line = lines[i]!;
+    for (let j = 0; j < line.length; j += 1) {
+      if (!inside) {
+        if (line[j] === '@' && line[j + 1] === '"') {
+          inside = true;
+          j += 1;
+        }
+      } else if (line[j] === '"') {
+        if (line[j + 1] === '"') j += 1;
+        else inside = false;
+      }
+    }
+  }
+  return out;
+}
+
+/** 「纯格式」行级守卫（B）：patch（-U0）里每个 hunk 的删除/新增行，去掉纯
+ *  空行后 trim 结果的**排序多重集必须完全相等**。
+ *
+ *  这刻意只认证「行首/行尾空白 + 空行」差异：字符串/模板字面量内部的空白、
+ *  token 之间的空白、换行重排都是语义改动，宁可漏报（保留原始行数）也不清零。
+ *  两道闸门：
+ *   1. 含引号/反引号的变更行一律拒绝（即使只是缩进）——该行里的空白可能落在
+ *      单行字符串字面量内，行级 trim 无法区分；
+ *   2. 变更行落在**跨行字面量**（模板字符串/raw string/verbatim string）内部
+ *      时同样拒绝 —— 这类字面量内部行不必含任何引号，只有按原文行号回看
+ *      字面量开关才能识别。
+ *  收益是零噪音，代价只是少清零一次。 */
+function isEdgeWhitespaceOnlyPatch(
+  patch: string,
+  rel: string,
+  fromText: string | null,
+  toText: string | null,
+): boolean {
+  // 二进制差异没有可逐行比较的文本语义（GIT binary patch 的 base85 行甚至
+  // 可能以 '+'/'-' 开头）——直接拒绝，绝不据此清零。
+  if (patch.includes('Binary files ') || patch.includes('GIT binary patch')) return false;
+  const removed: string[] = [];
+  const added: string[] = [];
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('+')) added.push(line.slice(1));
+    else if (line.startsWith('-')) removed.push(line.slice(1));
+  }
+  if (removed.length === 0 && added.length === 0) return false; // 无 hunk
+  const changedLines = [...removed, ...added];
+  if (changedLines.some((l) => /["'`]/.test(l))) return false;
+  const normalized = (lines: string[]): string[] =>
+    lines
+      .map((l) => l.trim())
+      .filter((l) => l !== '')
+      .sort();
+  const r = normalized(removed);
+  const a = normalized(added);
+  if (r.length !== a.length) return false;
+  for (let i = 0; i < r.length; i++) {
+    if (r[i] !== a[i]) return false;
+  }
+  // 两侧原文都读不到 = 无法证明变更行不在跨行字面量内部 → 拒绝（保守）。
+  if (fromText === null && toText === null) return false;
+  const ext = extname(rel).toLowerCase();
+  if (fromText !== null) {
+    const risk = multilineLiteralStartLines(fromText, ext);
+    if (hunkChangedLines(patch, 'from').some((n) => risk.has(n))) return false;
+  }
+  if (toText !== null) {
+    const risk = multilineLiteralStartLines(toText, ext);
+    if (hunkChangedLines(patch, 'to').some((n) => risk.has(n))) return false;
+  }
+  return true;
+}
+
+/** 文件的语义行数（B）：逐回合把「经行级守卫认证的纯格式回合」按 0 计，
+ *  其余回合照加原始 adds/dels。回合统计缺失（旧台账/未归因）才回退到
+ *  fallback（现态 diff 或 baseline 原值）。
+ *
+ *  list() 与 accept() 共用同一口径，避免「接受后行数从 0 跳回格式噪音」。 */
+function semanticCounts(
+  turnStats: readonly TurnFileStat[],
+  fallback: { adds: number; dels: number },
+): { adds: number; dels: number } {
+  if (turnStats.length === 0) return { adds: fallback.adds, dels: fallback.dels };
+  let adds = 0;
+  let dels = 0;
+  for (const x of turnStats) {
+    if (x.fmtOnly === true) continue;
+    adds += x.adds;
+    dels += x.dels;
+  }
+  return { adds, dels };
 }

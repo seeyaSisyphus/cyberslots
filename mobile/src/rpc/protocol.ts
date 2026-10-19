@@ -1365,9 +1365,25 @@ export interface RemoteSessionChangeDiff {
 }
 
 /** 「回退到某提问」预览投影（session.undoPreview）。 */
+/** 回退预览里「不会回退」的逐文件原因（与桌面 `UndoSkipReason` 同形）。 */
+export type RemoteUndoSkipReason =
+  | 'shared-no-attribution'
+  | 'external-after-claim'
+  | 'git-invisible'
+  | 'suspect-only'
+  | 'merge-conflict';
+
 export interface RemoteUndoPreview {
   files: RemoteSessionChangeEntry[];
   unattributed: number;
+  /** 回合落账后又被外部改写的绝对路径（仅提示，不阻断）。 */
+  stale?: string[];
+  /** 无法判断是否被外部改写的绝对路径（不是 stale）。 */
+  unknown?: string[];
+  /** 本次回退会主动跳过的文件 → 原因（仅提示，不阻断）。 */
+  skipped?: Record<string, RemoteUndoSkipReason>;
+  /** 该提问属于进行中的回合（steer）：回退会一并撤销本回合更早的编辑。 */
+  sharedTurn?: boolean;
 }
 
 /** session.undo 返回（被移除的提问文本与附件，供输入框回填）。 */

@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const userData = vi.hoisted(() => {
   const sep = process.platform === 'win32' ? '\\' : '/';
-  const raw = process.env.TEMP || process.env.TMP || process.cwd();
+  const raw = process.env.TEMP || process.env.TMP || (process.platform === 'win32' ? process.cwd() : '/tmp');
   const base = /^([A-Za-z]:[\\/]|\\|\/)/.test(raw) ? raw : `${process.cwd()}${sep}${raw}`;
   return `${base}${sep}cs-shadow-guard-${process.pid}-${Date.now()}`;
 });
@@ -34,8 +34,10 @@ describe('isDriveRoot', () => {
   it('盘符根 / UNC 根 / 相对路径各态', () => {
     expect(isDriveRoot('')).toBe(false);
     expect(isDriveRoot(join('some', 'dir'))).toBe(false);
-    expect(isDriveRoot(parse(process.cwd()).root)).toBe(true);
     if (process.platform === 'win32') {
+      // POSIX 的 parse(cwd).root === '/'，按 isDriveRoot 现有语义 strip 后为空，
+      // 不视为「盘符根」；该断言只在 Windows 有意义。
+      expect(isDriveRoot(parse(process.cwd()).root)).toBe(true);
       expect(isDriveRoot('E:\\')).toBe(true);
       expect(isDriveRoot('e:\\')).toBe(true);
       expect(isDriveRoot('E:/')).toBe(true);
@@ -101,7 +103,9 @@ describe('ShadowGit 容量闸门', () => {
     expect(existsSync(gitdir)).toBe(false);
   });
 
-  it('盘根 cwd 直接拒用（不经规模扫描）', async () => {
+  // POSIX 的 parse(cwd).root === '/'，isDriveRoot 现有语义不把它当盘符根；
+  // 该用例验证的是 Windows 盘符根闸门。
+  it.skipIf(process.platform !== 'win32')('盘根 cwd 直接拒用（不经规模扫描）', async () => {
     const shadow = new ShadowGit();
     shadow.limits = { ...loose, allowDriveRoot: false };
     const driveRoot = parse(process.cwd()).root;

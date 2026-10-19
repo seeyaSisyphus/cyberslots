@@ -27,6 +27,14 @@ export interface ShadowRefusalRender {
   params: Record<string, string | number>;
 }
 
+/** 判拒规模里的体积投影。
+ *  `bytes === undefined` = 扫描在统计字节前就早退（文件数已超限 / ls-files
+ *  超时），此时 0 是假数据而不是「工作树 0 字节」——用占位符表达「未统计」，
+ *  避免标题出现「N 个文件 / 0 B」。显式 `bytes: 0` 仍如实显示 0 B。 */
+function sizeParam(bytes: number | undefined): string {
+  return bytes === undefined ? '—' : fmtBytes(bytes);
+}
+
 /** 判拒 → i18n 键与参数（各端用自己的字典渲染，措辞可不同、语义必须一致）。
  *
  *  **穷尽性由编译器强制**：末尾 `never` 赋值 + 显式列出 `repo-too-large` 分支。
@@ -44,18 +52,18 @@ export function shadowRefusalRender(refusal: ShadowRefusal): ShadowRefusalRender
     return {
       key: 'shadowRefusalScanTimeout',
       hintKey: 'shadowRefusalScanTimeoutHint',
-      params: { files: refusal.files ?? 0, size: fmtBytes(refusal.bytes ?? 0) },
+      params: { files: refusal.files ?? 0, size: sizeParam(refusal.bytes) },
     };
   }
   if (refusal.reason === 'too-large') {
     return {
       key: 'shadowRefusalTooLarge',
       hintKey: 'shadowRefusalTooLargeHint',
-      params: { files: refusal.files ?? 0, size: fmtBytes(refusal.bytes ?? 0) },
+      params: { files: refusal.files ?? 0, size: sizeParam(refusal.bytes) },
     };
   }
   if (refusal.reason === 'repo-too-large') {
-    return { key: 'shadowRefusalRepoTooLarge', hintKey: 'shadowRefusalRepoTooLargeHint', params: { size: fmtBytes(refusal.bytes ?? 0) } };
+    return { key: 'shadowRefusalRepoTooLarge', hintKey: 'shadowRefusalRepoTooLargeHint', params: { size: sizeParam(refusal.bytes) } };
   }
   // 新增 reason 而漏了上面任一分支 → 本行编译失败（`never` 不再可赋值）。
   const exhaustive: never = refusal.reason;

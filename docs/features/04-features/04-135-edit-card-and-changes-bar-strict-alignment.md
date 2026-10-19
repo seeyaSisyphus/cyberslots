@@ -94,3 +94,9 @@
 - 核心组件单测 `src/renderer/src/components/changeStats.test.ts` 4/4 PASS；
 - 移动端单测 `mobile/src/components/TurnParts.edit.test.tsx`（**2026-09-18 追加同款「整卡即开关」用例**）；
 - 全应用静态守卫与类型检查 `npm run typecheck`（Node + Web 双配置 + 197 文件 hooks-guard）与移动端 `tsc` 100% 零错误通过。
+
+### 四、变更行中性标注 chip（2026-10-19，功能设计补齐，契约 430）
+
+- **用户诉求**：变更面板/变更条需要解释「这个文件为什么行数不涨」「为什么明明有改动」——外部手改与格式化是两类高频疑问；把 `verified` 做成徽标则会造成主列表噪音。
+- **落地**：`ChangesBar.tsx` 导出唯一渲染真源 `ChangeEntryChips`，`WorkspacePanel` 复用。按 `SessionChangeEntry` 的可选字段渲染 10px 中性 chip：`externalModified=true` →「外部已改」；`formatting.only=true` →「纯格式」；`formatting` 存在但非 only →「含格式」+ `+N/−N` tooltip；**不渲染 `verified`**。行容器改 `flex-wrap` + `gap-x-2 gap-y-0.5`，accepted / 多会话 / 评论徽标并存时不溢出；解释文本经 `Tip` / `sr-only` 提供，不用原生 title（ui-guard 棘轮）。
+- **测试**：`src/renderer/src/components/ChangesBar.chips.test.tsx` 覆盖三类 chip、无字段不占位、英文与回退弹窗同词（`Changed externally`）、窄行换行；契约 203 反向自检（强制 `ChangeEntryChips` 返回 null 时 3 例转红）。`npm run typecheck` 全绿。
