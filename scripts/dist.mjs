@@ -9,6 +9,15 @@
  *   node scripts/dist.mjs --dir        仅生成 win-unpacked（开发自测）
  *   node scripts/dist.mjs --installer  仅生成 NSIS 安装包
  *   node scripts/dist.mjs --portable   仅生成免安装 zip
+ *   node scripts/dist.mjs --linux --dir  仅生成 Linux 免安装目录 linux-unpacked（开发自测）
+ *
+ * 平台面（契约 340）：`--linux` 选中 Linux 产物 —— 配置（electron-builder-linux.yml）、appOutDir
+ * （linux-unpacked）、占用探测面、产物完整性判据一并按平台切换，单一真源在 `scripts/pack-target.mjs`。
+ * 为什么 `pack:dir:linux` 也必须走本脚本（2026-10-16 修复）：它此前直接调 electron-builder CLI，
+ * 于是 typecheck 之外的**全部**闸口（占用探测 ×2、移动端新鲜度、中继依赖、Electron 运行时补齐、
+ * 侧车预编译、产物完整性）都被绕过 —— 而本机常态就是「应用正从 dist/linux-unpacked 运行」：
+ * 实测多个 cyberslots 进程在跑时两侧都报「通过」（写死的 win-unpacked 根本不存在），
+ * 打包会直接掏空正在运行的应用目录。
  *
  * 打包前检查闸口（默认开启，两档）：
  *   1. 通用档：npm run typecheck（类型 + 五道静态守卫）+ test/packGate.smoke.test.ts
@@ -45,6 +54,7 @@ import { fileURLToPath } from 'node:url';
 import { applyCiPolicyForProcess } from './ci-guard.mjs';
 import { appOutDirFrom, assertOutputDirFree } from './lock-guard.mjs';
 import { collectMobileStaleness } from './mobile-guard.mjs';
+import { DEFAULT_PACK_TARGET, resolvePackTarget } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ELECTRON_VITE_BIN = 'node_modules/electron-vite/bin/electron-vite.js';
@@ -68,7 +78,7 @@ function restoreDataPathPointer() {
   if (!appData) return;
   const defaultDir = join(appData, 'CyberSlots');
   const src = join(defaultDir, 'data-path.json');
-  const dest = join(appOutDirFrom(ROOT), 'data-path.json');
+  const dest = join(appOutDirFrom(ROOT, TARGET), 'data-path.json');
   try {
     if (!existsSync(src)) return;
     const raw = JSON.parse(readFileSync(src, 'utf8').replace(/^\uFEFF/, ''));
@@ -148,6 +158,12 @@ const SKIP_LOCK_GATE = process.argv.includes('--skip-lock-gate') || process.env.
 const FULL_TEST = process.argv.includes('--full-test');
 /** 目标参数（剔掉纯控制开关）：用来判定这是不是发布态入口。 */
 const TARGET_ARGS = process.argv.slice(2).filter((a) => a !== '--skip-checks' && a !== '--full-test');
+
+/**
+ * 目标平台（默认 Windows；`--linux` 切 Linux）。配置 / appOutDir / 探测面 / 完整性判据全部
+ * 从它派生 —— 单一真源在 `scripts/pack-target.mjs`，绝不在这里另写一份平台判断。
+ */
+const TARGET = resolvePackTarget(TARGET_ARGS);
 /** 发布态入口 = 除 --dir（开发自测）之外的一切。 */
 const RELEASE_ENTRY = !TARGET_ARGS.includes('--dir');
 
@@ -185,6 +201,12 @@ function electronDistArgs() {
   // 与 scripts/ensure-electron.mjs 的 distRoot() 同口径：ELECTRON_OVERRIDE_DIST_PATH 可整体
   // 改写 dist 根。只认 node_modules/electron/dist 会在该变量生效时「ensure-electron 已补齐、
   // 这里却当没装」，静默退回 115MB 镜像下载（幂等性失效）。
+  //
+  // 只对 Windows 产物生效：`electronDist` 是「按目录原样拷贝」，目录里必须已经是**目标平台**的
+  // 运行时，而 `electron.exe` 这个标记只能证明「这份 dist 是 Windows 版」（本机 node_modules
+  // 里的那份是宿主平台）。Linux 产物交给 builder 自己的 zip 缓存（`buildEnv()` 已带
+  // ELECTRON_MIRROR，缓存命中即零网络），不冒「拷错平台」的险。
+  if (TARGET.platform !== 'win32') return [];
   const dist = process.env.ELECTRON_OVERRIDE_DIST_PATH
     ? resolve(process.env.ELECTRON_OVERRIDE_DIST_PATH)
     : resolve(ROOT, 'node_modules/electron/dist');
@@ -194,10 +216,19 @@ function electronDistArgs() {
   return [];
 }
 
+/**
+ * `--config`：只有非默认平台才显式传 —— Windows 保持 builder 的默认发现（electron-builder.yml），
+ * 逐字不动既有行为；Linux 必须显式指向自己的配置（否则会拿 Windows 配置去打 Linux 包）。
+ */
+function configArgs() {
+  return TARGET.configFile === DEFAULT_PACK_TARGET.configFile ? [] : ['--config', TARGET.configFile];
+}
+
 function builderArgs() {
   const argv = process.argv.slice(2);
+  const platformFlag = TARGET.builderFlag;
   if (argv.includes('--dir')) {
-    return ['--win', '--dir'];
+    return [platformFlag, '--dir'];
   }
   const targets = [];
   if (argv.includes('--installer') || argv.includes('--target=nsis')) {
@@ -206,9 +237,11 @@ function builderArgs() {
   if (argv.includes('--portable') || argv.includes('--target=zip')) {
     targets.push('zip');
   }
-  // 指定了单/双目标就按指定目标打；不带目标参数时走 electron-builder.yml
-  // 的 win.target（固定为 nsis + zip 两种）。
-  return targets.length > 0 ? ['--win', '--publish', 'never', ...targets] : ['--win', '--publish', 'never'];
+  // 指定了单/双目标就按指定目标打；不带目标参数时走该平台配置里的 target
+  // （Windows：nsis + zip；Linux：AppImage + tar.gz）。
+  return targets.length > 0
+    ? [platformFlag, '--publish', 'never', ...targets]
+    : [platformFlag, '--publish', 'never'];
 }
 
 /**
@@ -286,9 +319,12 @@ function ensureMobileDist() {
  * 判据取 Electron 运行时**必需**文件（对照 electron/dist 与已验证的良好产物）。
  * 注意 LICENSE / version 不在判据里：builder 的 cleanupAfterUnpack 会把它们
  * 有意删除或改名为 LICENSE.electron.txt，不是缺失。
+ *
+ * 主程序名（`CyberSlots.exe` / `cyberslots`）与下面的 asarUnpack 实体路径按目标平台取
+ * （`PACK_TARGETS` 单一真源）：平台面写死会在另一个平台上判出「缺 CyberSlots.exe」这类
+ * **假红**，白阻断一次已经成功的打包。
  */
 const REQUIRED_RUNTIME_FILES = [
-  'CyberSlots.exe',
   'icudtl.dat',
   'resources.pak',
   'chrome_100_percent.pak',
@@ -298,7 +334,7 @@ const REQUIRED_RUNTIME_FILES = [
 ];
 
 /**
- * asarUnpack 产物必须真实落盘（见 electron-builder.yml 的 asarUnpack 通配项）。
+ * asarUnpack 产物必须真实落盘（见两份配置的 asarUnpack 通配项）。
  *
  * 为什么单列一条：`out/main/index.js` 顶层 `import * as pty from "@lydell/node-pty"`
  * 是**急切**导入，主进程加载期就要解析它。而 asar 头里这些条目被标成 unpacked，
@@ -310,11 +346,11 @@ const REQUIRED_RUNTIME_FILES = [
  * 2026-10-02 实测坐实：`dist/win-unpacked` 被中断的打包掏空后，缺的正是这个目录；
  * 精确复刻该目录状态启动 → 必弹 Error 框；补回该目录 → 正常启动。
  * 而当时的 verifyArtifact 判据里**没有它**，故拦不住。
+ *
+ * 路径取 `TARGET.nativeUnpackedEntries`（与占用探测面共用同一份，防两处各写一份漂移）：
+ * Linux 产物里是 `@lydell/node-pty-linux-x64/pty.node`（本机 dist/linux-unpacked 实测）。
  */
-const REQUIRED_UNPACKED_ENTRIES = [
-  'resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
-  'resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-win32-x64/conpty.node',
-];
+const REQUIRED_UNPACKED_ENTRIES = TARGET.nativeUnpackedEntries;
 
 /**
  * 打包**前置**闸口：确认目标目录当前没有被占用。
@@ -324,15 +360,18 @@ const REQUIRED_UNPACKED_ENTRIES = [
  * 映像（exe/dll）」与「被映射的数据文件」是**可改名、不可删除**的，而 emptyDir 做的是删除，
  * 所以改名探测对最致命的占用形态完全瞎（当时能拦住全靠 `resources/app.asar` 恰好被运行中的
  * 应用以「不含 FILE_SHARE_DELETE」的方式持有；残骸态没有它，闸口就会放行破坏性打包）。
- * 输出目录与 `electron-builder.yml` 的 `directories.output` 同源，配置改了不会静默探错目录。
+ * 输出目录与**目标平台配置**的 `directories.output` 同源（Windows 读 electron-builder.yml、
+ * Linux 读 electron-builder-linux.yml），配置改了不会静默探错目录。
  *
  * 失败即阻断：宁可让用户先关掉应用，也不要在占用状态下开一次破坏性打包。
+ * Linux 上同样阻断（unlink 运行中的映像虽不报错，但产物会被整体换新、老实例变幽灵，且它仍占着
+ * 单实例锁 —— 新构建的实例根本起不来，「构建成功却打不开新版」比直接报错更难排查）。
  */
 
 function verifyArtifact() {
-  const outDir = appOutDirFrom(ROOT);
+  const outDir = appOutDirFrom(ROOT, TARGET);
   if (!existsSync(outDir)) return;
-  const missing = REQUIRED_RUNTIME_FILES.filter((f) => !existsSync(join(outDir, f)));
+  const missing = [TARGET.executableName, ...REQUIRED_RUNTIME_FILES].filter((f) => !existsSync(join(outDir, f)));
   missing.push(...REQUIRED_UNPACKED_ENTRIES.filter((f) => !existsSync(join(outDir, f))));
   // locales 非空：半拷贝时它常是空目录（好产物 55 个 .pak）。
   let localeCount = 0;
@@ -342,7 +381,7 @@ function verifyArtifact() {
     /* 目录不存在按 0 处理 */
   }
   if (missing.length === 0 && localeCount > 0) {
-    console.log(`[dist] 产物完整性校验通过（locales ${localeCount} 项）`);
+    console.log(`[dist] 产物完整性校验通过（${TARGET.label}：locales ${localeCount} 项）`);
     return;
   }
   const detail = [
@@ -351,22 +390,22 @@ function verifyArtifact() {
   ]
     .filter(Boolean)
     .join('；');
-  throw new Error(
-    `产物不完整（${detail}）——多半是上一次打包被中断留下的半拷贝目录。请重跑 npm run pack:dir`,
-  );
+  const rerun = TARGET.platform === DEFAULT_PACK_TARGET.platform ? 'npm run pack:dir' : 'npm run pack:dir:linux';
+  throw new Error(`产物不完整（${detail}）——多半是上一次打包被中断留下的半拷贝目录。请重跑 ${rerun}`);
 }
 
 try {
-  // 占用闸口第一道：排在**所有耗时前置检查之前** —— 本仓常态就是「应用正从
-  // dist/win-unpacked 运行」，而探测只要毫秒级；放最后等于让用户先等几分钟
-  // （typecheck + 构建 + 移动端构建）才被告知「请先关掉程序」。
+  console.log(`\n[dist] 目标平台：${TARGET.label}（配置 ${TARGET.configFile}，产物目录 ${TARGET.appOutDirName}）`);
+  // 占用闸口第一道：排在**所有耗时前置检查之前** —— 本仓常态就是「应用正从产物目录运行」，
+  // 而探测只要毫秒级；放最后等于让用户先等几分钟（typecheck + 构建 + 移动端构建）才被告知
+  // 「请先关掉程序」。
   if (SKIP_LOCK_GATE) {
     console.warn(
       '\n[dist] !! 已跳过输出目录占用闸口（--skip-lock-gate / DIST_SKIP_LOCK_GATE=1）：' +
         '占用状态下打包可能留下「被掏空但没重建」的残骸',
     );
   } else {
-    assertOutputDirFree(ROOT);
+    assertOutputDirFree(ROOT, TARGET);
   }
   if (SKIP_CHECKS) {
     console.warn('\n[dist] !! 已跳过打包前检查（--skip-checks / DIST_SKIP_CHECKS=1）：产物未经类型与测试验证');
@@ -394,13 +433,13 @@ try {
   // 只有「系统找不到 csc.exe」（非 Windows 构建机）才是 exit 0 放行、留给用户机运行时编译。
   await run('computer-sidecar prebuild', 'scripts/build-sidecar.mjs', []);
   await ensureRelayDeps();
-  // 破坏性步骤（electron-builder 会先 emptyDir 掏空 win-unpacked）之前的**最后一道**
-  // 前置闸口：上面几步耗时几分钟，用户完全可能在这期间把应用启动起来 —— 故再探一次
-  // （探测毫秒级，重复调用无副作用），绝不带着占用开一次会掏空产物的打包。
-  if (!SKIP_LOCK_GATE) assertOutputDirFree(ROOT);
-  await run('electron-builder', ELECTRON_BUILDER_BIN, [...electronDistArgs(), ...builderArgs()]);
-  // electron-builder 已清空并重建 win-unpacked：把 exe 旁数据目录权威指针补回来
-  // （产物 zip/安装包在上一步已生成，不会带上本机专属指针）。
+  // 破坏性步骤（electron-builder 会先 emptyDir 掏空 appOutDir）之前的**最后一道**前置闸口：
+  // 上面几步耗时几分钟，用户完全可能在这期间把应用启动起来 —— 故再探一次（探测毫秒级，重复
+  // 调用无副作用），绝不带着占用开一次会掏空产物的打包。
+  if (!SKIP_LOCK_GATE) assertOutputDirFree(ROOT, TARGET);
+  await run('electron-builder', ELECTRON_BUILDER_BIN, [...configArgs(), ...electronDistArgs(), ...builderArgs()]);
+  // electron-builder 已清空并重建 appOutDir：把 exe 旁数据目录权威指针补回来
+  // （产物 zip/安装包在上一步已生成，不会带上本机专属指针）。仅 Windows 有这枚指针。
   restoreDataPathPointer();
   // 最后一道：确认产物不是被中断留下的半拷贝目录（缺运行时文件时阻断，别让它
   // 冒充成功产物流出去）。

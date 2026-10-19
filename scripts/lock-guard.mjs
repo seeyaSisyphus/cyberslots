@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * lock-guard — 打包前置「输出目录被占用」判据（pack:dir / dist / dist:installer / dist:portable 共用）。
+ * lock-guard — 打包前置「输出目录被占用」判据（pack:dir / pack:dir:linux / dist / dist:installer / dist:portable 共用）。
  *
  * 为什么必须有（契约 340）：electron-builder 的 `emptyDir(appOutDir)` 是**先删后建**的破坏性
  * 操作。此刻目录里若还有被占用的文件，copyDir 会在第一个 unlink 上抛 EBUSY 而中止，留下
@@ -34,15 +34,28 @@
  * ② 主判据已证实占用时**不做** rename 探测（不动运行中应用的文件），故那种情况下报告里不会列
  * 「被锁文件」—— 占用进程清单本身就是阻断依据。
  *
+ * 平台面（2026-10-16 补，契约 340）：目标平台由 `scripts/pack-target.mjs` 单一真源给出 —— 配置
+ * 文件、appOutDir 目录名（Windows `win-unpacked` / Linux `linux-unpacked`）、嵌套探测面代表文件
+ * （原生依赖包名与侧车源码后缀都不同）全部按平台取。此前这里写死 Windows 口径，于是 Linux 产物
+ * 在闸口眼里是「目标目录不存在 → 跳过探测 → 通过」：实证 —— 本机多个 `cyberslots` 进程正从
+ * `dist/linux-unpacked` 运行（当日快照 15 → 7，随渲染/引擎子进程生灭浮动），`--check` 仍报「通过」。
+ * Linux 上另改用 `/proc/<pid>/exe` 做**精确**枚举（内核给出的真实
+ * 可执行路径，比 `ps` 的 argv[0] 可靠；相对路径启动 / argv0 被改写都能认），并剥掉内核给「已被
+ * unlink 的运行中映像」附加的 ` (deleted)` 后缀 —— 不剥的话，恰恰是被上一次打包掏空过的幽灵实例
+ * 会从占用清单里消失，闸口在它最该拦的场景假绿。
+ *
  * 用法：
- *   node scripts/lock-guard.mjs --check       # 检查真实仓库的 <output>/win-unpacked
- *   node scripts/lock-guard.mjs --selftest    # 反例自检（改坏判据必须红）
+ *   node scripts/lock-guard.mjs --check             # 检查真实仓库的 Windows 产物目录
+ *   node scripts/lock-guard.mjs --check --linux     # 检查真实仓库的 Linux 产物目录
+ *   node scripts/lock-guard.mjs --selftest          # 反例自检（改坏判据必须红）
  *   import { assertOutputDirFree } from './lock-guard.mjs'
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { DEFAULT_PACK_TARGET, PACK_TARGETS, appOutDirNameFor, packTargetFor, resolvePackTarget } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const LOCK_PROBE_SUFFIX = '.cs-lockprobe';
@@ -51,15 +64,28 @@ export const LOCK_PROBE_SUFFIX = '.cs-lockprobe';
  * rename 探测的**嵌套**代表文件（顶层文件由 probeTargets 动态枚举，不需要登记）。
  * 取「emptyDir 会删、且最可能被占用」的每一类各一个代表：asar 实体、asarUnpack 的原生
  * 依赖（主进程急切 import）、locales、extraResources（中继 / 侧车）。
+ *
+ * 按平台分表（`PACK_TARGETS` 单一真源）：Windows 与 Linux 的原生依赖包名（`conpty.node` /
+ * `pty.node`）与侧车源码后缀（`.cs` / `.py`）都不同 —— 拿 Windows 清单去探 Linux 产物，探测面
+ * 会**静默缩水**成「asar + locales 两条」，正是本文件要防的那类假绿。
  */
-export const PROBE_NESTED_FILES = [
-  'resources/app.asar',
-  'resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
-  'resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-win32-x64/conpty.node',
-  'locales/en-US.pak',
-  'resources/relay-server/relay.js',
-  'resources/computer-sidecar/DesktopSidecar.cs',
-];
+export const PROBE_NESTED_FILES_BY_PLATFORM = Object.fromEntries(
+  Object.values(PACK_TARGETS).map((target) => [
+    target.platform,
+    [
+      'resources/app.asar',
+      ...target.nativeUnpackedEntries,
+      'locales/en-US.pak',
+      'resources/relay-server/relay.js',
+      target.sidecarSourceFile,
+    ],
+  ]),
+);
+
+/** 目标平台的嵌套代表文件清单（未知平台回落 Windows 口径，绝不静默给空表）。 */
+export function probeNestedFiles(platform = DEFAULT_PACK_TARGET.platform) {
+  return PROBE_NESTED_FILES_BY_PLATFORM[platform] ?? PROBE_NESTED_FILES_BY_PLATFORM[DEFAULT_PACK_TARGET.platform];
+}
 
 /** 路径比较口径：统一分隔符、去尾斜杠、小写（Windows 路径大小写不敏感）。 */
 export function normalizePath(p) {
@@ -70,15 +96,16 @@ export function normalizePath(p) {
 }
 
 /**
- * electron-builder.yml 顶层 `directories.output`（缺失/读不到回落 `dist`）。
+ * 目标平台配置里的顶层 `directories.output`（缺失/读不到回落 `dist`）。
  * 只认这两行、不引 yaml 依赖：输出目录是「闸口探测面」与「builder 实际落盘面」的单一真源，
- * 写死在闸口里会在配置改动后静默探测错目录（假绿）。
+ * 写死在闸口里会在配置改动后静默探测错目录（假绿）。配置文件名由平台决定（见 pack-target.mjs）——
+ * Linux 产物读的是 `electron-builder-linux.yml`，拿 Windows 配置的输出目录去探同样是假绿。
  */
-export function outputDirFromConfig(root, readFile = readFileSync) {
+export function outputDirFromConfig(root, { configFile = DEFAULT_PACK_TARGET.configFile, readFile = readFileSync } = {}) {
   const fallback = 'dist';
   let yml;
   try {
-    yml = readFile(join(root, 'electron-builder.yml'), 'utf8');
+    yml = readFile(join(root, configFile), 'utf8');
   } catch {
     return fallback;
   }
@@ -87,9 +114,14 @@ export function outputDirFromConfig(root, readFile = readFileSync) {
   return hit ? hit[1] : fallback;
 }
 
-/** 打包解包目录 = `<output>/win-unpacked`（electron-builder 的 appOutDir）。 */
-export function appOutDirFrom(root, readFile = readFileSync) {
-  return resolve(root, outputDirFromConfig(root, readFile), 'win-unpacked');
+/**
+ * 打包解包目录 = `<output>/<平台 appOutDir 名>`（electron-builder 的 appOutDir）：
+ * Windows `win-unpacked` / Linux `linux-unpacked`。目录名与配置都按平台取，
+ * 未知平台回落 Windows 口径（与 pack-target.mjs 的表一致）。
+ */
+export function appOutDirFrom(root, { platform = DEFAULT_PACK_TARGET.platform, configFile, readFile = readFileSync } = {}) {
+  const config = configFile ?? packTargetFor(platform).configFile;
+  return resolve(root, outputDirFromConfig(root, { configFile: config, readFile }), appOutDirNameFor(platform));
 }
 
 /** 纯决策：哪些进程正从 outDir 里运行（前缀匹配，且不吃同前缀的兄弟目录）。 */
@@ -141,6 +173,39 @@ function pickWindowsShell(runner) {
 }
 
 /**
+ * Linux：直接读 `/proc/<pid>/exe`（内核维护的**可执行文件真实路径**）。
+ *
+ * 比 `ps -eo args=` 取 argv[0] 可靠：相对路径启动、argv[0] 被改写、`ELECTRON_RUN_AS_NODE`
+ * 拉起的子进程都能认；也省掉一次子进程。两个必须处理的细节：
+ *   · 权限不足 / 进程刚退出 → `readlink` 抛错，跳过该条（与 Windows 侧「读不到路径就跳过」同口径）；
+ *   · **运行中已被 unlink 的映像**（上一次打包把产物掏空重建过，老实例还在跑）内核会给路径加
+ *     ` (deleted)` 后缀 —— 必须剥掉再比对：不剥的话这种「幽灵实例」会从占用清单里消失，
+ *     而它恰恰是占用闸口最该拦的形态（它的文件已经不在目录里了，可它仍在跑、仍占着单实例锁）。
+ */
+export function collectProcProcesses({ procRoot = '/proc', readdir = readdirSync, readlink = readlinkSync } = {}) {
+  let entries;
+  try {
+    entries = readdir(procRoot);
+  } catch (err) {
+    return { processes: [], error: `无法读取 ${procRoot}（${err?.message ?? String(err)}）` };
+  }
+  const processes = [];
+  for (const entry of entries) {
+    if (!/^\d+$/u.test(String(entry))) continue;
+    let target;
+    try {
+      target = String(readlink(join(procRoot, String(entry), 'exe')));
+    } catch {
+      continue; // 读不到（权限 / 已退出）→ 跳过，不伪造成空路径条目
+    }
+    const path = target.replace(/ \(deleted\)$/u, '');
+    if (!path) continue;
+    processes.push({ pid: Number(entry), name: basename(path), path });
+  }
+  return { processes, error: null };
+}
+
+/**
  * 枚举本机进程（pid / 名称 / 可执行路径）。返回 `{ processes, error, note }`：
  * error 非空 = 扫描不可信（调用方在 Windows 上按阻断处理），绝不能当成「清单为空 = 空闲」。
  */
@@ -174,7 +239,15 @@ export function collectProcesses({
     return { processes, error: canaryError(processes, execPath, note), note };
   }
 
-  // 非 Windows 兜底：pack:dir 的目标产物是 Windows 应用，这里只做 best-effort（按 argv[0] 判）。
+  // Linux 是一等产物平台（`pack:dir:linux` → `dist/linux-unpacked`），主判据必须在这里真的成立，
+  // 故走 /proc 精确枚举；只有 /proc 不可用（容器裁剪 / 非 Linux 内核）才回落 ps 的 best-effort。
+  if (platform === 'linux') {
+    const proc = collectProcProcesses();
+    if (!proc.error) return { processes: proc.processes, error: canaryError(proc.processes, execPath, note), note };
+    note.push(`/proc 枚举不可用（${proc.error}），回落 ps 的 argv[0] 口径`);
+  }
+
+  // 其他非 Windows（macOS 等）兜底：只做 best-effort（按 argv[0] 判）。
   const r = run('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env });
   if (r.error || r.status !== 0) {
     return { processes: [], error: `ps 不可用（${r.error ? r.error.message : `exit=${r.status ?? 'null'}`}）`, note };
@@ -188,7 +261,7 @@ export function collectProcesses({
       return argv0 ? { pid: Number(m[1]), name: basename(argv0), path: argv0 } : null;
     })
     .filter(Boolean);
-  note.push('非 Windows 平台按 argv[0] 判定（best-effort），仅作补充信号');
+  note.push('非 Windows 平台回落 ps 的 argv[0] 口径（best-effort），仅作补充信号');
   return { processes, error: null, note };
 }
 
@@ -205,8 +278,11 @@ function canaryError(processes, execPath, note) {
   return `进程清单里找不到本进程（${execPath}），扫描结果不可信`;
 }
 
-/** 探测面：顶层全部文件（动态枚举，覆盖 exe/dll/pak/data-path.json）+ 嵌套代表文件。 */
-export function probeTargets(outDir) {
+/**
+ * 探测面：顶层全部文件（动态枚举，覆盖可执行文件 / dll·so / pak / data-path.json）+ 目标平台的
+ * 嵌套代表文件。顶层是动态的，所以换平台不会漏掉主程序；嵌套面按平台取（见 probeNestedFiles）。
+ */
+export function probeTargets(outDir, platform = DEFAULT_PACK_TARGET.platform) {
   let names = [];
   try {
     names = readdirSync(outDir, { withFileTypes: true })
@@ -215,7 +291,7 @@ export function probeTargets(outDir) {
   } catch {
     /* 目录不可读：交给调用方按「不存在」处理 */
   }
-  return [...healProbeResidue(outDir, names), ...PROBE_NESTED_FILES];
+  return [...healProbeResidue(outDir, names), ...probeNestedFiles(platform)];
 }
 
 /**
@@ -295,19 +371,20 @@ export function probeRenameLocks(outDir, files = probeTargets(outDir)) {
 }
 
 /** 汇总一次完整探测（不抛错；判定交给 evaluateOccupancy / assertOutputDirFree）。 */
-export function inspectOutputDirOccupancy(root, { collect = collectProcesses } = {}) {
-  const outDir = appOutDirFrom(root);
+export function inspectOutputDirOccupancy(root, { collect = collectProcesses, platform = DEFAULT_PACK_TARGET.platform, configFile } = {}) {
+  const outDir = appOutDirFrom(root, { platform, configFile });
   if (!existsSync(outDir)) {
-    return { outDir, exists: false, occupants: [], locked: [], probed: 0, missing: 0, scan: { count: 0, error: null, note: [] } };
+    return { outDir, platform, exists: false, occupants: [], locked: [], probed: 0, missing: 0, scan: { count: 0, error: null, note: [] } };
   }
   const scan = collect();
   const occupants = decideOutputDirOccupancy({ outDir, processes: scan.processes });
   // 主判据已经证实被占用时**不再做改名探测**：阻断理由已充分，没必要；更重要的是别在应用
   // 正在运行时去动它的文件 —— 探针会瞬时改名 `icudtl.dat` 这类「可改名」文件，恰逢新进程
   // 启动就可能读不到（窗口极小，但这是可以零成本避开的）。
-  const probe = occupants.length > 0 ? { locked: [], probed: 0, missing: 0 } : probeRenameLocks(outDir);
+  const probe = occupants.length > 0 ? { locked: [], probed: 0, missing: 0 } : probeRenameLocks(outDir, probeTargets(outDir, platform));
   return {
     outDir,
+    platform,
     exists: true,
     occupants,
     locked: probe.locked,
@@ -317,7 +394,15 @@ export function inspectOutputDirOccupancy(root, { collect = collectProcesses } =
   };
 }
 
-/** 判定：是否阻断。扫描不可用只在 Windows 上阻断（本仓产物是 Windows 应用，删除口径才是风险面）。 */
+/**
+ * 判定：是否阻断。
+ *
+ * 「有占用者 / 有改名失败」在**所有平台**都阻断（Linux 也一样：产物被掏空重建时老实例会变成
+ * 幽灵，且它仍占着单实例锁，新构建的实例根本起不来）。
+ * 只有「扫描不可信」按平台分流：Windows 上必须阻断 —— emptyDir 删不掉被占用的文件会在 copyDir
+ * 第一个 unlink 上 EBUSY 中止，留下「被掏空但没重建」的残骸；Linux 上 unlink 运行中的映像会成功，
+ * 不存在这种残骸形态，扫描故障只降级为告警（否则容器里 /proc 被裁剪就会白阻断一次打包）。
+ */
 export function evaluateOccupancy(report, { blockOnScanError = process.platform === 'win32' } = {}) {
   const reasons = [];
   if (report.scan.error && blockOnScanError) reasons.push(`占用扫描不可用：${report.scan.error}`);
@@ -326,10 +411,19 @@ export function evaluateOccupancy(report, { blockOnScanError = process.platform 
   return { blocked: reasons.length > 0, reasons };
 }
 
-/** 阻断正文：点名占用者与被锁文件 + 可执行的两条出路。 */
+/** 阻断正文：点名占用者与被锁文件 + 可执行的两条出路（出路按目标平台给，不给错平台的命令）。 */
 export function formatOccupancyMessage(report, verdict) {
+  const target = packTargetFor(report.platform);
+  // Windows 是默认平台，`--dir` 即 Windows 口径；其他平台必须带上平台参数，否则用户照抄会打错产物。
+  const platformArgs = target.platform === DEFAULT_PACK_TARGET.platform ? '--dir' : `${target.builderFlag} --dir`;
+  // 阻断理由按平台说人话：Windows 是「掏空后 EBUSY 半途而废」，Linux 是「老实例变幽灵 + 单实例锁」。
+  const why =
+    target.platform === DEFAULT_PACK_TARGET.platform
+      ? '避免 emptyDir 撞上被占用文件后半途而废，留下「被掏空但没重建」的残骸'
+      : '避免把正在运行的应用目录整体换新：老实例会变成幽灵且仍占着单实例锁，新构建的实例起不来';
   const lines = [
-    '目标目录被占用，已中止打包（避免 emptyDir 把产物掏空后 EBUSY 半途而废）：',
+    `目标目录被占用，已中止打包（${why}）：`,
+    `  目标平台：${target.label}（配置 ${target.configFile}）`,
     `  目标目录：${report.outDir}`,
     `  判定依据：${verdict.reasons.join('；')}`,
   ];
@@ -339,8 +433,8 @@ export function formatOccupancyMessage(report, verdict) {
   for (const l of report.locked) lines.push(`  · 文件被占用：${l.file}（${l.code}）`);
   lines.push(
     '  多半是本程序正从该目录运行（含它拉起的引擎/中继/MCP 子进程）。请先完全退出本程序再重跑；',
-    '  或改用独立输出目录：node node_modules/electron-builder/cli.js --config.directories.output=dist44 --win --dir',
-    '  确认风险自担时可显式跳过本闸口：node scripts/dist.mjs --dir --skip-lock-gate',
+    `  或改用独立输出目录：node node_modules/electron-builder/cli.js --config.directories.output=dist44 ${target.builderFlag} --dir`,
+    `  确认风险自担时可显式跳过本闸口：node scripts/dist.mjs ${platformArgs} --skip-lock-gate`,
   );
   return lines.join('\n');
 }
@@ -348,9 +442,12 @@ export function formatOccupancyMessage(report, verdict) {
 /**
  * 前置闸口入口：占用即抛错（调用方在破坏性步骤之前调用）。
  * 返回探测报告，供调用方打印覆盖面（契约 205 ③）。
+ * `platform` / `configFile` 决定探哪个平台的产物目录（见 pack-target.mjs 单一真源）。
  */
-export function assertOutputDirFree(root, { collect, blockOnScanError, log = console.log } = {}) {
-  const report = inspectOutputDirOccupancy(root, { collect });
+export function assertOutputDirFree(root, { collect, blockOnScanError, platform = DEFAULT_PACK_TARGET.platform, configFile, log = console.log } = {}) {
+  const report = inspectOutputDirOccupancy(root, { collect, platform, configFile });
+  const target = packTargetFor(platform);
+  log(`[lock-guard] 目标：${target.label} 产物 ${report.outDir}（配置 ${target.configFile}）`);
   if (!report.exists) {
     log(`[lock-guard] 目标目录不存在（${report.outDir}），跳过占用探测`);
     return report;
@@ -513,6 +610,73 @@ function runSelftest() {
   const selfHit = scan.processes.some((p) => normalizePath(p.path) === normalizePath(process.execPath));
   failures.push(!caseLog(!scan.error && selfHit, 'collectProcesses 真枚举到本进程', scan.error ?? `${scan.processes.length} 条`));
 
+  // ⑥ 平台面（契约 340 · 2026-10-16 补）：配置 / appOutDir / 探测面必须按平台同源 —— 此前写死
+  //    Windows 口径，Linux 产物在闸口眼里是「目录不存在 → 跳过探测 → 通过」（本次修复的假绿）。
+  const platRoot = mkdtempSync(join(tmpBase, 'plat-'));
+  try {
+    writeFileSync(join(platRoot, 'electron-builder.yml'), 'directories:\n  output: distWin\n');
+    writeFileSync(join(platRoot, 'electron-builder-linux.yml'), 'directories:\n  output: distLinux\n');
+    const winDir = appOutDirFrom(platRoot);
+    const linuxDir = appOutDirFrom(platRoot, { platform: 'linux' });
+    failures.push(!caseLog(winDir.endsWith(join('distWin', 'win-unpacked')), 'Windows 口径：electron-builder.yml + win-unpacked', winDir));
+    failures.push(
+      !caseLog(
+        linuxDir.endsWith(join('distLinux', 'linux-unpacked')),
+        '★ Linux 口径：electron-builder-linux.yml + linux-unpacked（不得拿 Windows 面顶替）',
+        linuxDir,
+      ),
+    );
+    const winProbe = probeNestedFiles('win32');
+    const linuxProbe = probeNestedFiles('linux');
+    failures.push(
+      !caseLog(
+        linuxProbe.includes('resources/computer-sidecar/DesktopSidecar.py') &&
+          linuxProbe.some((f) => f.includes('node-pty-linux-x64/pty.node')) &&
+          !linuxProbe.some((f) => f.includes('win32-x64')),
+        'Linux 探测面登记 Linux 侧车与原生依赖（不含 win32 专有项）',
+        `${linuxProbe.length} 项`,
+      ),
+    );
+    failures.push(
+      !caseLog(
+        winProbe.includes('resources/computer-sidecar/DesktopSidecar.cs') && winProbe.some((f) => f.includes('win32-x64/conpty.node')),
+        'Windows 探测面保持原样（回归锚点）',
+        `${winProbe.length} 项`,
+      ),
+    );
+  } finally {
+    rmSync(platRoot, { recursive: true, force: true });
+  }
+
+  // ⑦ Linux 占用判据：/proc 清单（注入）→ 目录内进程命中，且「已被 unlink 的幽灵实例」仍算占用
+  const procReadlink = (p) => {
+    if (p.includes('/4242/')) return '/repo/dist/linux-unpacked/cyberslots (deleted)';
+    if (p.includes('/4243/')) return '/repo/node_modules/electron/dist/electron';
+    throw new Error('ENOENT');
+  };
+  const got = collectProcProcesses({ readdir: () => ['1', '4242', '4243', 'self', 'uptime'], readlink: procReadlink });
+  failures.push(
+    !caseLog(
+      got.processes.length === 2 && got.processes.find((p) => p.pid === 4242)?.path === '/repo/dist/linux-unpacked/cyberslots',
+      '★ collectProcProcesses 剥掉内核的 " (deleted)" 后缀（幽灵实例必须仍算占用）',
+      JSON.stringify(got.processes),
+    ),
+  );
+  const linuxHit = decideOutputDirOccupancy({ outDir: '/repo/dist/linux-unpacked', processes: got.processes });
+  failures.push(
+    !caseLog(
+      linuxHit.length === 1 && linuxHit[0].pid === 4242,
+      'Linux 目录内进程命中、打包自身的 electron 不误伤',
+      JSON.stringify(linuxHit.map((p) => p.pid)),
+    ),
+  );
+  failures.push(
+    !caseLog(
+      evaluateOccupancy({ ...fake({}), outDir: '/repo/dist/linux-unpacked', occupants: linuxHit }).blocked,
+      '★ Linux 口径占用 → 阻断（闸口在 Linux 上真的会红）',
+    ),
+  );
+
   rmSync(tmpBase, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 
   if (failures.some(Boolean)) {
@@ -531,13 +695,13 @@ if (invokedDirectly) {
     runSelftest();
   } else if (process.argv.includes('--check')) {
     try {
-      assertOutputDirFree(ROOT);
+      assertOutputDirFree(ROOT, resolvePackTarget(process.argv.slice(2)));
       console.log('[lock-guard] 通过');
     } catch (err) {
       console.error(`\n[lock-guard] ${err instanceof Error ? err.message : String(err)}`);
       process.exitCode = 1;
     }
   } else {
-    console.log('用法：node scripts/lock-guard.mjs --check | --selftest');
+    console.log('用法：node scripts/lock-guard.mjs --check [--linux] | --selftest');
   }
 }

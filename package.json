@@ -46,7 +46,7 @@
     "notes:guard": "node scripts/notes-guard.mjs",
     "phase0": "node scripts/phase0-verify.mjs",
     "pack:dir": "node scripts/dist.mjs --dir",
-    "pack:dir:linux": "npm run build && node node_modules/vitest/vitest.mjs run test/packGate.smoke.test.ts && node node_modules/electron-builder/cli.js --linux --dir --config electron-builder-linux.yml",
+    "pack:dir:linux": "node scripts/dist.mjs --linux --dir",
     "dist": "node scripts/dist.mjs",
     "dist:win": "node scripts/dist.mjs",
     "dist:installer": "node scripts/dist.mjs --installer",
