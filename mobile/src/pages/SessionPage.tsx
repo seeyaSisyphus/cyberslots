@@ -292,7 +292,11 @@ function keepProseFitDetail(
     fit.keptSubagentOutputs > 0 ? t('engineSwitchOverKeepProseSub', { sub: fit.keptSubagentOutputs }) : '',
     fit.droppedTurns > 0 ? t('engineSwitchOverKeepProseOverflow', { dropped: fit.droppedTurns }) : '',
     fit.truncated ? t('engineSwitchOverKeepProseTruncated') : '',
-    t('engineSwitchOverKeepProseTokens', { tokens: groupDigits(fit.seedChars), pct }),
+    t('engineSwitchOverKeepProseTokens', { chars: groupDigits(fit.seedChars), pct }),
+    // 窗口未知：这一档的预算回落到 40k 声明地板 —— 必须说清它不是目标窗口容量。
+    plan.window == null
+      ? t('engineSwitchOverKeepProseDeclaredBudget', { budget: groupDigits(fit.budgetChars) })
+      : '',
     // 含图会话：上面的保留条数只是上界（预检不跑转写，fork 会跑并占用同一预算）。
     fit.historyImagesBridged ? t('engineSwitchOverKeepProseUpperBound') : '',
   ]
@@ -3659,7 +3663,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 预检不可用（断网 / 旧桌面无此方法）：不挡路，说明后按全量继续（plan 留 null）。
         plan = null;
       }
-      if (plan && plan.tier === 'over') {
+      // 目标模型明确不在目录：换档位救不了，直接给可行动提示，不混进 over 决策框。
+      if (plan && plan.targetModelIssue === 'not-in-catalog') {
+        showToast(t('engineSwitchTargetModelMissing', { model: plan.targetModelId }));
+        return;
+      }
+      // 有原生交接时全量档不经过文本种子，预检按实际通道给 ok；over 只在
+      // 文本种子真的装不下且没有原生出路时出现。
+      if (plan && plan.tier === 'over' && !plan.nativeCapable) {
         // 决策框期不持锁：它是等待人输入的静止态，不是在途动作 —— 用户可能取消或改选
         // 别的引擎，占锁会把入口永久锁死。真相干的互斥由真正 fork 时的 forkingEngine 承担。
         setEngineSwitchOver({ engineId, plan, agentPreset });
@@ -7267,7 +7278,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         title={t('engineSwitchOverTitle')}
         message={[
           t('engineSwitchOverBody', {
-            tokens: engineSwitchOver ? groupDigits(engineSwitchOver.plan.estTokens) : '',
+            chars: engineSwitchOver ? groupDigits(engineSwitchOver.plan.estTokens) : '',
             window: engineSwitchOver?.plan.window ? groupDigits(engineSwitchOver.plan.window) : '—',
             pct: engineSwitchOver?.plan.ratio != null ? `${Math.round(engineSwitchOver.plan.ratio * 100)}%` : '—',
           }),

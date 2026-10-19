@@ -453,6 +453,8 @@ export type RemoteEngineSwitchHandover = { mode: 'full' } | { mode: 'keep-prose'
  *  真正带过去的量（与主进程种子同源）。 */
 export interface RemoteEngineSwitchFit {
   seedChars: number;
+  /** 该档实际使用的字符预算（窗口未知时为 40k 声明地板）。 */
+  budgetChars: number;
   keptToolOutputs: number;
   droppedToolOutputs: number;
   droppedTurns: number;
@@ -475,7 +477,11 @@ export interface RemoteEngineSwitchPlan {
   turns: number;
   targetModelId: string;
   ratio?: number;
-  /** over 档且目标窗口已知时的出路测算；缺省 = 该档不可用（窗口未知时只能选 recent）。 */
+  /** 目标引擎有可用原生交接 codec 时，over 不应拦截（不经过文本种子）。 */
+  nativeCapable?: boolean;
+  /** 目标模型解析问题；not-in-catalog = 明确不可用，必须阻断并提示换模型。 */
+  targetModelIssue?: 'not-in-catalog' | 'window-not-declared' | 'catalog-unavailable';
+  /** over 档的出路测算：窗口未知时按 40k 声明预算，并在文案里披露。 */
   keepProseFit?: RemoteEngineSwitchFit;
 }
 

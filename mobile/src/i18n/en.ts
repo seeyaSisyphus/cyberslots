@@ -520,7 +520,7 @@ export const en: MobileTranslations = {
   forkChatFailed: 'Failed to fork chat',
   engineSwitchOverTitle: 'Cannot hand over the full history',
   engineSwitchOverBody:
-    "This chat's history is about {tokens} tokens ({pct} of the {window} window) and a full handover would leave no room for the target engine's system prompt and tool definitions, so the switch was cancelled. Pick a handover mode — the original chat stays intact either way:",
+    "This chat's history is about {chars} characters (conservative 1 char ≈ 1 token; {pct} of the {window} window) and a full handover would leave no room for the target engine's system prompt and tool definitions, so the switch was cancelled. Pick a handover mode — the original chat stays intact either way:",
   engineSwitchOverKeepProse: 'Keep all prose ({kept} full tool outputs kept)',
   engineSwitchOverKeepProseNone: 'Keep all prose (tool outputs trimmed to headlines)',
   engineSwitchOverKeepProseDesc:
@@ -530,11 +530,16 @@ export const en: MobileTranslations = {
   engineSwitchOverKeepProseSub: '{sub} subagent/task results are exempt from the cutoff and kept in full.',
   engineSwitchOverKeepProseOverflow: 'Note: the prose alone already exceeds the window — the earliest {dropped} turns will still be omitted whole.',
   engineSwitchOverKeepProseTruncated: 'The carried part will also be tail-truncated.',
-  engineSwitchOverKeepProseTokens: 'This mode comes to about {tokens} tokens ({pct} of the target window)',
+  engineSwitchOverKeepProseTokens:
+    'This mode comes to about {chars} characters (conservative 1 char ≈ 1 token; {pct} of the target window)',
+  engineSwitchOverKeepProseDeclaredBudget:
+    "Target window unknown: this mode uses a conservative {budget}-character declared budget (not the target window's capacity).",
   engineSwitchOverKeepProseUpperBound:
     "(This chat has history images: the precheck does not transcribe them, while the handover will add their descriptions into the same budget — so the number of tool outputs actually kept can only be lower than the count above. The divider after the switch reports the real figure.)",
   engineSwitchOverKeepProseNoWindow:
     "\"Keep all prose (trims early tool output)\" is unavailable this time: the target engine has not reported a context window, and this mode computes its cutoff from that window (no guessing). Let it run one turn in the target engine so it reports a window, or switch to an engine/model that already reports one.",
+  engineSwitchTargetModelMissing:
+    "Target model {model} is not in the target engine's catalog; choose an available model in Settings before switching.",
   engineSwitchPrecheckFailed: 'Precheck failed — continuing with a full handover',
 
   // Settings Page
@@ -893,9 +898,10 @@ export const en: MobileTranslations = {
   cronHandoverAuto: 'Auto',
   cronHandoverAutoHint: 'Full handover when it fits; otherwise all prose is kept (only early tool outputs are trimmed) and the run ledger says so',
   cronHandoverFail: 'Fail if it does not fit',
-  cronHandoverLedgerFull: 'Full handover · {turns} turns ≈{tokens} tokens',
+  cronHandoverLedgerFull: 'Full handover · {turns} turns ≈{chars} characters (conservative 1 char ≈ 1 token)',
   cronHandoverLedgerLegacy: 'Legacy mode (retired) · latest {turns} turns only ({dropped} dropped)',
-  cronHandoverLedgerKeepProse: 'All prose kept · {turns} turns ≈{tokens} tokens ({kept} tool outputs kept, {dropped} trimmed)',
+  cronHandoverLedgerKeepProse:
+    'All prose kept · {turns} turns ≈{chars} characters (conservative 1 char ≈ 1 token; {kept} tool outputs kept, {dropped} trimmed)',
   cronHandoverLedgerNative: 'Native handover · {turns} turns ({tools} tool calls, {images} images, {skipped} not inlined)',
   cronFieldModel: 'Model',
   cronFieldEffort: 'Thinking effort',

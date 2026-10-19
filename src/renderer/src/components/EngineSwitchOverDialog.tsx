@@ -41,17 +41,16 @@ export default function EngineSwitchOverDialog(): JSX.Element {
   const confirmKeepProse = useChatStore((s) => s.confirmEngineSwitchKeepProse);
   const plan = pending?.plan;
   // 三个数字都直接取自主进程预检结果（renderer 不自己算，避免口径漂移）；
-  // window 未知时契约要求「不猜值」，此处如实显示 ——（破折号）而非编个数。
-  const tokens = plan ? String(plan.estTokens) : '—';
+  // window 未知时如实显示 ——（破折号）而非编个数。estTokens 是**字符数**
+  // （1 字符≈1 token 的保守上界），文案必须写字符，不能冒充真实 token。
+  const chars = plan ? String(plan.estTokens) : '—';
   const windowTokens = plan?.window != null ? String(plan.window) : '—';
   const pct = plan?.ratio != null ? `${Math.round(plan.ratio * 100)}%` : '—';
-  // 「正文全留」档的取舍（缺省 = 该档不可用）。**不可用有两种成因，文案必须分开**：
-  //  · 窗口未知（`plan.window == null`）：预算的分母就是窗口，没有分母算不出切点 ——
-  //    契约是「不猜值」，所以不给这一档，但**必须说明为什么**（此前它只是静默消失，
-  //    用户看到的是「说好的第三档呢」，正是本轮报障）；
-  //  · 其余（窗口已知却不给）：当前实现不会发生，真发生也不该编原因 —— 只给「取消」。
+  // 「正文全留」档的取舍。窗口未知时预算回落 40k 声明地板（主进程 keepProseFitFor
+  // 仍给 fit），但**必须披露它不是目标窗口容量**；只有旧主进程/异常缺 fit 时才走
+  // 「不可用」说明。
   const fit = plan?.keepProseFit;
-  const fitUnavailableByWindow = !!plan && plan.tier === 'over' && plan.window == null;
+  const fitUnavailableByWindow = !!plan && plan.tier === 'over' && plan.window == null && !fit;
   const fitTurns = plan && fit ? Math.max(0, plan.turns - fit.droppedTurns) : 0;
   const fitPct = fit && plan?.window ? `${Math.round((fit.seedChars / plan.window) * 100)}%` : '—';
   // 披露句子按**真实取舍**拼：一条不裁 / 裁了几条 / 正文自身超窗 / 尾部截断 / 子代理保底。
@@ -63,7 +62,11 @@ export default function EngineSwitchOverDialog(): JSX.Element {
         fit.keptSubagentOutputs > 0 ? t('engineSwitchOverKeepProseSub', { sub: String(fit.keptSubagentOutputs) }) : '',
         fit.droppedTurns > 0 ? t('engineSwitchOverKeepProseOverflow', { dropped: String(fit.droppedTurns) }) : '',
         fit.truncated ? t('engineSwitchOverKeepProseTruncated') : '',
-        t('engineSwitchOverKeepProseTokens', { tokens: String(fit.seedChars), pct: fitPct }),
+        t('engineSwitchOverKeepProseTokens', { chars: String(fit.seedChars), pct: fitPct }),
+        // 窗口未知：这一档的预算不是窗口推导值，而是 40k 声明地板 —— 必须说清。
+        plan?.window == null
+          ? t('engineSwitchOverKeepProseDeclaredBudget', { budget: String(fit.budgetChars) })
+          : '',
         // 含图会话：上面的数字只是上界（预检不跑转写，fork 会跑并占用同一预算）。
         fit.historyImagesBridged ? t('engineSwitchOverKeepProseUpperBound') : '',
       ]
@@ -84,7 +87,7 @@ export default function EngineSwitchOverDialog(): JSX.Element {
         {t('engineSwitchOverTitle')}
       </div>
       <p className="mb-4 text-ui leading-6 text-ink-soft">
-        {t('engineSwitchOverBody', { tokens, window: windowTokens, pct })}
+        {t('engineSwitchOverBody', { chars, window: windowTokens, pct })}
       </p>
       {fit && (
         <div className="mb-4 rounded-lg border border-line bg-bg-panel p-3">

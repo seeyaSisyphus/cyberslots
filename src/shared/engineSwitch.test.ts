@@ -76,11 +76,11 @@ describe('engineSwitch', () => {
         mode: 'full',
         lang: 'zh',
         turns: 15,
-        tokens: 654321,
+        chars: 654321,
       });
       expect(detail).toContain('本次为「全量交接」');
       expect(detail).toContain('完整交接 15 轮');
-      expect(detail).toContain('654,321 tokens');
+      expect(detail).toContain('654,321 字符');
     });
 
     it('格式化 native 模式说明', () => {

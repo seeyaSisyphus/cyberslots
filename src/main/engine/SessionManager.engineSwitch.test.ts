@@ -21,10 +21,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ dir: '', window: 0 }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 // 窗口真源整模块替换：tier 的 four-way 判定全由 state.window 驱动。
-vi.mock('./modelContextWindow', () => ({
-  resolveModelContextWindow: async () => state.window,
-}));
+// 其余导出（catalogEntryBySlug 等）保留真实实现 —— targetModelIssue 的目录匹配
+// 与窗口解析共用同一口径，mock 掉会让「模型是否存在」的判定失真。
+vi.mock('./modelContextWindow', async (importOriginal) => {
+  const actual = await importOriginal<typeof ModelContextWindowModule>();
+  return { ...actual, resolveModelContextWindow: async () => state.window };
+});
 
+import type * as ModelContextWindowModule from './modelContextWindow';
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { handoverSeedBudget } from './historySeed';
 import { worktreeService } from '../worktree/WorktreeService';
@@ -360,8 +364,8 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     expect(divider).toContain('全量交接');
     const detail = detailOf(sm, created.id).find((d) => d.includes('全量交接'))!;
     expect(detail).toContain('完整交接 3 轮');
-    // detail 里 tokens 走 `toLocaleString()`（千分位），故允许逗号。
-    expect(detail).toMatch(/≈[\d,]+ tokens/);
+    // detail 里字符数走 `toLocaleString()`（千分位），故允许逗号。
+    expect(detail).toMatch(/≈[\d,]+ 字符/);
     // 无省略 → 不产生有损披露公告
     expect(dividerOf(sm, created.id).some((t) => t.includes('未随行'))).toBe(false);
   });
@@ -399,6 +403,10 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     expect(plan.tier).toBe('over'); // 与窗口无关的绝对闸门
     expect(plan.window).toBeUndefined();
     expect(plan.seedChars).toBeGreaterThan(1_200_000);
+    // 窗口未知不再抽走 keep-prose：预算回落到 40k 声明地板，并如实带出该值。
+    expect(plan.keepProseFit).toBeDefined();
+    expect(plan.keepProseFit!.budgetChars).toBe(40_000);
+    expect(plan.keepProseFit!.seedChars).toBeLessThanOrEqual(40_000);
 
     await expect(sm.forkToEngine('s1', 'kimi')).rejects.toThrow(/无法整体交接|可投递上限/);
     expect(liveSessions(sm).size).toBe(before); // 拒绝仍在任何副作用之前
@@ -408,6 +416,57 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
     expect(created.id).not.toBe('s1');
     expect(seedOf(sm, created.id).length).toBeLessThanOrEqual(40_000);
+  });
+
+  it('原生交接可用时，超过文本绝对上限的全量档按 ok 放行（不产生文本种子）', async () => {
+    const sm = makeSM({ codex: { modelId: 'gpt-native' } });
+    injectSession(sm, metaOf('s1', 'kimi', { modelId: 'kimi-k2' }));
+    seedMessages(sm, 's1', history(2, 1_300_000));
+    state.window = 0;
+
+    const plan = await sm.planEngineSwitch('s1', 'codex');
+    expect(plan.nativeCapable).toBe(true);
+    // 原生档不经过文本种子，1.2M 的文本上限不适用；tier 反映实际通道。
+    expect(plan.tier).toBe('ok');
+    // 不需要、也不应该再算文本档的出路。
+    expect(plan.keepProseFit).toBeUndefined();
+  });
+
+  it('目录未声明窗口时回退同 engine+model 的已学窗口（取最近更新的一条）', async () => {
+    const sm = makeSM();
+    injectSession(sm, metaOf('s1', 'kimi', { modelId: 'kimi-k2' }));
+    seedMessages(sm, 's1', history(2));
+    injectSession(
+      sm,
+      metaOf('dsh-old', 'dsh', { modelId: 'deepseek-official/deepseek-flash', contextWindow: 500_000, updatedAt: 1 }),
+    );
+    injectSession(
+      sm,
+      metaOf('dsh-new', 'dsh', { modelId: 'deepseek-official/deepseek-flash', contextWindow: 1_000_000, updatedAt: 9 }),
+    );
+    state.window = 0; // 目录解析不到（dsh 目录本来就不带 contextWindow）
+
+    const plan = await sm.planEngineSwitch('s1', 'dsh', { modelId: 'deepseek-official/deepseek-flash' });
+    expect(plan.window).toBe(1_000_000);
+    expect(plan.targetModelId).toBe('deepseek-official/deepseek-flash');
+  });
+
+  it('目录已就绪但明确没有目标模型 → targetModelIssue=not-in-catalog', async () => {
+    const sm = makeSM();
+    // 测试缝：替换只读的 opencodeHost，注入「目录已就绪」的同一 getCatalog 面
+    //（生产由构造器注入真实 host）。命名后赋值，避免内联 cast 成员访问。
+    const seam = sm as unknown as {
+      opencodeHost: { getCatalog: () => Promise<{ models: { slug: string; contextWindow?: number }[]; settled: boolean }> };
+    };
+    seam.opencodeHost = {
+      getCatalog: async () => ({ models: [{ slug: 'opencode/exists', contextWindow: 200_000 }], settled: true }),
+    };
+    injectSession(sm, metaOf('s1', 'kimi', { modelId: 'kimi-k2' }));
+    seedMessages(sm, 's1', history(2));
+    state.window = 0;
+
+    const plan = await sm.planEngineSwitch('s1', 'opencode', { modelId: 'opencode/missing' });
+    expect(plan.targetModelIssue).toBe('not-in-catalog');
   });
 
   it('单飞键把 handover 纳入：同档位并发汇合，不同档位各自成行', async () => {

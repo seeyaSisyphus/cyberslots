@@ -1979,6 +1979,9 @@ export type EngineSwitchHandoverMode = 'full' | 'keep-prose';
 export interface EngineSwitchFit {
   /** 该档种子字符数（≈ 上行 token 上界，同 1 token/字符口径）。 */
   seedChars: number;
+  /** 该档实际使用的字符预算（= 目标窗口可用部分；窗口未知时为 40k 声明地板）。
+   *  UI 必须在窗口未知时披露「这是保守声明值，不是目标窗口容量」。 */
+  budgetChars: number;
   /** 保留完整输出 / 只剩标题行（+ 改动标记）的工具调用条数。只数实际渲染的轮次。 */
   keptToolOutputs: number;
   droppedToolOutputs: number;
@@ -2016,10 +2019,12 @@ export interface EngineSwitchOptions {
  *  双端据此决定「直接切 / 切后提示 / 先让用户决策」—— 测量与决策分离，
  *  保证「不替用户做有损选择」且拒绝永远发生在产生副作用之前。 */
 export interface EngineSwitchPlan {
-  /** ok=全量装得下；tight=装得下但占新窗口偏高（切后提示建议压缩）；
-   *  over=全量装不下（缺省拒绝，需用户显式选 keep-prose 档）；unknown=目标窗口未知。
+  /** ok=全量装得下（或可走原生交接）；tight=文本种子装得下但占新窗口偏高；
+   *  over=文本种子装不下且没有可用原生交接（缺省拒绝，需用户显式选 keep-prose 档）；
+   *  unknown=目标窗口未知且没有可用原生交接。
    *  判据是**可用窗口**（窗口扣除引擎自身开销预留，见 SEED_RESERVE_RATIO）——
-   *  种子只是一条消息，同一窗口还要装系统提示、工具定义与模型输出。 */
+   *  种子只是一条消息，同一窗口还要装系统提示、工具定义与模型输出。
+   *  `nativeCapable` 为 true 时全量档不经过文本种子，tier 按实际通道给 ok。 */
   tier: 'ok' | 'tight' | 'over' | 'unknown';
   /** 全量种子的字符数（未截断、未注入目标引擎）。 */
   seedChars: number;
@@ -2033,8 +2038,18 @@ export interface EngineSwitchPlan {
   targetModelId: string;
   /** estTokens / window（window 已知时）；供双端文案直接使用。 */
   ratio?: number;
-  /** over 档且目标窗口已知时的出路测算（keep-prose 档的真实取舍）。缺省 = 该档
-   *  不可用（窗口未知时无法定预算 —— 此时交互端只给「取消」并说明原因）。 */
+  /** 目标引擎是否有可用的**原生交接** codec。true 时全量档不再经过文本种子，
+   *  `SEED_ABSOLUTE_MAX_CHARS` 的文本可投递上限不适用 —— 交互端不得按 over
+   *  拦截，主进程 fork 也不得按文本种子闸门拒绝。 */
+  nativeCapable?: boolean;
+  /** 目标模型解析问题（只报**已确认**的成因，不猜值）：
+   *  · not-in-catalog：目录已就绪且明确没有该模型 → 目标模型不可用，阻断切换；
+   *  · window-not-declared：目录认得模型但没有声明窗口（可走 keep-prose 保守预算）；
+   *  · catalog-unavailable：目录拉取失败/未就绪，无法确认（维持既有 unknown 语义）。 */
+  targetModelIssue?: 'not-in-catalog' | 'window-not-declared' | 'catalog-unavailable';
+  /** over 档的出路测算（keep-prose 档的真实取舍）。窗口已知时按可用窗口预算；
+   *  窗口未知时按 `handoverSeedBudget(undefined)` 的 40k 声明地板预算，并由
+   *  `budgetChars` + `window` 缺失双端如实披露「这不是目标窗口容量」。 */
   keepProseFit?: EngineSwitchFit;
 }
 

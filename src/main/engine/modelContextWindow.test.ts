@@ -10,7 +10,12 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { windowByCatalogSlug } from './modelContextWindow';
+import {
+  catalogEntryBySlug,
+  resolveModelContextWindow,
+  windowByCatalogSlug,
+  type ModelContextWindowDeps,
+} from './modelContextWindow';
 
 interface M {
   slug: string;
@@ -55,5 +60,48 @@ describe('windowByCatalogSlug（精确优先 + 唯一后缀兜底）', () => {
   it('命中了条目但该条没报窗口 → undefined（不拿别人的窗口顶上）', () => {
     const noWin: M[] = [{ slug: 'wb:global:deepseek-flash' }];
     expect(windowByCatalogSlug(noWin, 'deepseek-flash', slugOf, windowOf)).toBeUndefined();
+  });
+
+  it('catalogEntryBySlug 与窗口判定共用同一匹配口径（精确优先、唯一后缀）', () => {
+    expect(catalogEntryBySlug(catalog, 'deepseek-flash', slugOf)).toEqual({
+      entry: catalog[1],
+      how: 'suffix',
+    });
+    expect(catalogEntryBySlug(catalog, 'deepseek:deepseek-flash', slugOf)).toEqual({
+      entry: catalog[1],
+      how: 'exact',
+    });
+    expect(catalogEntryBySlug([{ slug: 'a:x' }, { slug: 'b:x' }], 'x', slugOf)).toBeUndefined();
+  });
+});
+
+describe('resolveModelContextWindow：dsh / opencode 的唯一后缀兜底', () => {
+  it('dsh：短名经唯一后缀命中目录条目（目录本身不声明窗口时仍返回 undefined）', async () => {
+    // 测试缝：只用到 get() 的目录面；DshCatalogService 的其余成员与本用例无关。
+    const deps = {
+      dshCatalog: {
+        get: async () => ({
+          models: [{ slug: 'deepseek-official/deepseek-flash', contextWindow: 1_000_000 }],
+          presets: [],
+        }),
+      },
+    } as unknown as ModelContextWindowDeps;
+    const window = await resolveModelContextWindow('dsh', 'deepseek-flash', deps);
+    expect(window).toBe(1_000_000);
+  });
+
+  it('opencode：短名经唯一后缀命中目录条目', async () => {
+    // 测试缝：只用到 getCatalog() 的宿主面；其余成员与本用例无关。
+    const deps = {
+      opencodeHost: {
+        getCatalog: async () => ({
+          models: [{ slug: 'opencode/exists', contextWindow: 200_000 }],
+          defaults: {},
+          settled: true,
+        }),
+      },
+    } as unknown as ModelContextWindowDeps;
+    const window = await resolveModelContextWindow('opencode', 'exists', deps);
+    expect(window).toBe(200_000);
   });
 });

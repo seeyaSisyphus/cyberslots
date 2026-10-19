@@ -79,7 +79,7 @@ export const zh = {
   switchingEngine: "正在切换引擎…",
   engineSwitchOverTitle: "无法整体交接历史",
   engineSwitchOverBody:
-    "全量交接约 {tokens} tokens（目标窗口 {window} 的 {pct}），会撑满目标引擎的可用上下文（须为系统提示与工具定义留出空间），本次切换已取消。请选一种交接口径 —— 原会话都完整保留，可随时重切：",
+    "全量交接约 {chars} 字符（按 1 字符≈1 token 保守估算；目标窗口 {window} 的 {pct}），会撑满目标引擎的可用上下文（须为系统提示与工具定义留出空间），本次切换已取消。请选一种交接口径 —— 原会话都完整保留，可随时重切：",
   engineSwitchOverKeepProse: "正文全留（保留 {kept} 条完整输出）",
   // kept=0 的变体：真实存在这种会话（本机 77M 字符级会话实测 —— 地板本身超预算，
   // 一条输出都留不下）。此时「保留 0 条」读起来像故障，而它其实是这一档的正常态。
@@ -90,13 +90,17 @@ export const zh = {
   engineSwitchOverKeepProseSub: "子代理/任务卡结论 {sub} 条不受裁剪，原文全部保留。",
   engineSwitchOverKeepProseOverflow: "注意：正文本身已超出窗口，最早 {dropped} 轮仍会整轮省略。",
   engineSwitchOverKeepProseTruncated: "带过来的部分尾部还会截断。",
-  engineSwitchOverKeepProseTokens: "该档实际约 {tokens} tokens（占目标窗口 {pct}）",
+  engineSwitchOverKeepProseTokens: "该档实际约 {chars} 字符（按 1 字符≈1 token 保守估算；占目标窗口 {pct}）",
+  engineSwitchOverKeepProseDeclaredBudget:
+    "目标窗口未知：本档按保守 {budget} 字符预算裁切（这是声明地板，不是目标窗口容量）。",
   engineSwitchOverKeepProseUpperBound:
     "（本会话含历史图片：预检不做图片转写，切过去时会补上转写描述并占用同一预算 —— 实际保留的工具输出只会比上面这个数少，切完的分割线报的是真值。）",
-  // 窗口未知 ⇒ 「正文全留」档按契约不给（预算的分母是窗口，没有分母就不能算切点）。
-  // 必须说明原因：此前它是静默消失的，用户看到的是「说好的那一档呢」。
+  // 兼容面：旧主进程/异常缺 `keepProseFit` 时仍如实说明；新主进程窗口未知时
+  // 会给出 40k 声明预算的 fit，并在 `engineSwitchOverKeepProseDeclaredBudget` 披露。
   engineSwitchOverKeepProseNoWindow:
     "「正文全留（只裁早期工具输出）」这一档本次不可用：目标引擎未上报上下文窗口，而该档要按窗口算切点（不猜值）。可在目标引擎里先跑一回合让它上报窗口，或改选一个已上报窗口的引擎/模型后重试。",
+  engineSwitchTargetModelMissing:
+    "目标模型 {model} 不在目标引擎的模型目录里；请先在设置中更换目标模型再切换。",
   engineSwitchPrecheckFailed: "⚠ 切换引擎预检失败，按全量交接继续",
   engineSwitchDetail: "交接详情",
   branchExpand: "展开分支",
@@ -247,7 +251,7 @@ export const en: Record<keyof typeof zh, string> = {
   switchingEngine: "Switching engine…",
   engineSwitchOverTitle: "Cannot hand over the full history",
   engineSwitchOverBody:
-    "A full handover is about {tokens} tokens ({pct} of the {window} window) and would leave no room for the target engine's system prompt and tool definitions. The switch was cancelled — pick a handover mode (the original conversation is kept intact either way):",
+    "A full handover is about {chars} characters (conservative 1 char ≈ 1 token; {pct} of the {window} window) and would leave no room for the target engine's system prompt and tool definitions. The switch was cancelled — pick a handover mode (the original conversation is kept intact either way):",
   engineSwitchOverKeepProse: "Keep all prose ({kept} full tool outputs kept)",
   engineSwitchOverKeepProseNone: "Keep all prose (tool outputs trimmed to headlines)",
   engineSwitchOverKeepProseDesc:
@@ -257,11 +261,16 @@ export const en: Record<keyof typeof zh, string> = {
   engineSwitchOverKeepProseSub: "{sub} subagent/task results are exempt from the cutoff and kept in full.",
   engineSwitchOverKeepProseOverflow: "Note: the prose alone already exceeds the window — the earliest {dropped} turns will still be omitted whole.",
   engineSwitchOverKeepProseTruncated: "The carried part will also be tail-truncated.",
-  engineSwitchOverKeepProseTokens: "This mode comes to about {tokens} tokens ({pct} of the target window)",
+  engineSwitchOverKeepProseTokens:
+    "This mode comes to about {chars} characters (conservative 1 char ≈ 1 token; {pct} of the target window)",
+  engineSwitchOverKeepProseDeclaredBudget:
+    "Target window unknown: this mode uses a conservative {budget}-character declared budget (not the target window's capacity).",
   engineSwitchOverKeepProseUpperBound:
     "(This chat has history images: the precheck does not transcribe them, while the handover will add their descriptions into the same budget — so the number of tool outputs actually kept can only be lower than the count above. The divider after the switch reports the real figure.)",
   engineSwitchOverKeepProseNoWindow:
     "\"Keep all prose (trims early tool output)\" is unavailable this time: the target engine has not reported a context window, and this mode computes its cutoff from that window (no guessing). Let it run one turn in the target engine so it reports a window, or switch to an engine/model that already reports one.",
+  engineSwitchTargetModelMissing:
+    "Target model {model} is not in the target engine's catalog; choose an available model in Settings before switching.",
   engineSwitchPrecheckFailed: "⚠ Engine-switch precheck failed — continuing with a full handover",
   engineSwitchDetail: "Handover details",
   branchExpand: "Show branches",

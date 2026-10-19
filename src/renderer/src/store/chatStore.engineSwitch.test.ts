@@ -135,6 +135,25 @@ describe('beginEngineSwitch — 预检编排', () => {
     expect(useChatStore.getState().engineSwitch).toBeNull();
   });
 
+  it('tier=over 但 nativeCapable：不弹决策框，直接全量走原生交接', async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => ({ ...plan('over'), nativeCapable: true }));
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+    expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
+  });
+
+  it('目标模型不在目录：不 fork、不弹 over 框，给可行动 Toast', async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => ({ ...plan('ok'), targetModelIssue: 'not-in-catalog' as const }));
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+    expect(useToastStore.getState().active?.message).toContain('不在目标引擎的模型目录里');
+  });
+
   it('预检 IPC 抛错：不挡路，Toast 提示后仍按全量切（不落消息流）', async () => {
     bridge.sessionEngineSwitchPlan = vi.fn(async () => {
       throw new Error("Error invoking remote method 'session:engine-switch-plan': Error: 引擎未就绪");

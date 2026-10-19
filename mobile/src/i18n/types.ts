@@ -468,8 +468,10 @@ export interface MobileTranslations {
   engineSwitchOverKeepProseOverflow: string;
   engineSwitchOverKeepProseTruncated: string;
   engineSwitchOverKeepProseTokens: string;
+  engineSwitchOverKeepProseDeclaredBudget: string;
   engineSwitchOverKeepProseUpperBound: string;
   engineSwitchOverKeepProseNoWindow: string;
+  engineSwitchTargetModelMissing: string;
   engineSwitchPrecheckFailed: string;
 
   // Settings Page

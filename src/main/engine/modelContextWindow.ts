@@ -39,6 +39,26 @@ export interface ModelContextWindowDeps {
  *  `onHit`（可选）把**命中方式**交回调用方留痕：精确命中与「唯一残段兜底」在返回值上
  *  无法区分，而后者可能选到语义不同的同尾模型（`a:x` vs `x`）—— 窗口取错，预检的 tier
  *  与「正文全留」的预算跟着错，排障时必须能回溯到是哪条 slug 给的。 */
+/** 取 slug 的最后一段：codex/omp 用 `:` 分隔 provider，opencode/dsh 用 `/` ——
+ *  两族共用同一兜底规则，否则 `deepseek-official/deepseek-flash` 的短名永远
+ *  命中不了 `deepseek-flash`（这正是 opencode/dsh 窗口解析静默落空的成因之一）。 */
+function shortSlug(slug: string): string {
+  return slug.split(/[:/]/).filter(Boolean).pop() ?? slug;
+}
+
+export function catalogEntryBySlug<T>(
+  models: readonly T[],
+  modelId: string,
+  slugOf: (m: T) => string,
+): { entry: T; how: 'exact' | 'suffix' } | undefined {
+  const exact = models.find((m) => slugOf(m) === modelId);
+  if (exact) return { entry: exact, how: 'exact' };
+  const short = shortSlug(modelId);
+  if (!short) return undefined;
+  const hits = models.filter((m) => shortSlug(slugOf(m)) === short);
+  return hits.length === 1 ? { entry: hits[0]!, how: 'suffix' } : undefined;
+}
+
 export function windowByCatalogSlug<T>(
   models: readonly T[],
   modelId: string,
@@ -46,17 +66,10 @@ export function windowByCatalogSlug<T>(
   windowOf: (m: T) => number | undefined,
   onHit?: (info: { how: 'exact' | 'suffix'; slug: string }) => void,
 ): number | undefined {
-  const exact = models.find((m) => slugOf(m) === modelId);
-  if (exact) {
-    onHit?.({ how: 'exact', slug: slugOf(exact) });
-    return windowOf(exact);
-  }
-  const short = modelId.split(':').pop()!;
-  if (!short) return undefined;
-  const hits = models.filter((m) => slugOf(m).split(':').pop() === short);
-  if (hits.length !== 1) return undefined;
-  onHit?.({ how: 'suffix', slug: slugOf(hits[0]!) });
-  return windowOf(hits[0]!);
+  const hit = catalogEntryBySlug(models, modelId, slugOf);
+  if (!hit) return undefined;
+  onHit?.({ how: hit.how, slug: slugOf(hit.entry) });
+  return windowOf(hit.entry);
 }
 
 /** 窗口未命中时留痕（方案 §6-6②）。
@@ -94,8 +107,8 @@ function logWindowMiss(
  *  匹配语义与 `windowByCatalogSlug` 同源（`split(':').pop()` 的同尾规则），本函数只服务
  *  日志归因 —— 它区分「模型不在目录里（换个模型）」与「在目录里但没声明窗口（等目录/换口径）」。 */
 function slugKnown(models: readonly { slug: string }[], modelId: string): boolean {
-  const short = modelId.split(':').pop();
-  return models.some((m) => m.slug === modelId || (!!short && m.slug.split(':').pop() === short));
+  const short = shortSlug(modelId);
+  return models.some((m) => m.slug === modelId || (!!short && shortSlug(m.slug) === short));
 }
 
 /** 后缀兜底命中时留痕：返回值上看不出窗口是「这条 slug 精确给的」还是「同尾唯一一条兜的」，
@@ -152,17 +165,29 @@ export async function resolveModelContextWindow(
       }
       case 'opencode': {
         const catalog = await deps.opencodeHost?.getCatalog(false);
-        const hit = catalog?.models.find((m) => m.slug === modelId);
-        if (!hit) logWindowMiss('opencode', modelId, catalog);
-        else if (hit.contextWindow === undefined) logWindowMiss('opencode', modelId, catalog, true);
-        return hit?.contextWindow;
+        const window = catalog
+          ? windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
+              logSuffixHit('opencode', modelId, hit),
+            )
+          : undefined;
+        if (window === undefined) {
+          logWindowMiss('opencode', modelId, catalog, !!catalog && slugKnown(catalog.models, modelId));
+        }
+        return window;
       }
       case 'dsh': {
         const catalog = await deps.dshCatalog?.get(false);
-        const hit = catalog?.models.find((m) => m.slug === modelId);
-        if (!hit) logWindowMiss('dsh', modelId, catalog);
-        else if (hit.contextWindow === undefined) logWindowMiss('dsh', modelId, catalog, true);
-        return hit?.contextWindow;
+        const window = catalog
+          ? windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
+              logSuffixHit('dsh', modelId, hit),
+            )
+          : undefined;
+        // dsh 目录**不声明** contextWindow（窗口由会话内 request/context 学得），
+        // 所以这里不把「命中条目但无窗口」当异常；调用方会回退已学窗口。
+        if (window === undefined && catalog) {
+          logWindowMiss('dsh', modelId, catalog, slugKnown(catalog.models, modelId));
+        }
+        return window;
       }
       case 'claude': {
         // modelId 是别名槽位；习得表按实际模型 id 登记（custom 槽位取

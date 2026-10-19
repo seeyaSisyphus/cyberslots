@@ -3432,7 +3432,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 走 i18n（契约 206）：与移动端同键同占位符（无占位符），细节换行附在第二行。
         showToast({ message: `${translate('engineSwitchPrecheckFailed')}\n${(m?.[1] || raw).trim()}`, kind: 'warn' });
       }
-      if (plan?.tier === 'over') {
+      // 目标模型明确不在目录：这不是「装不下」，换档位也救不了 —— 直接给出
+      // 可行动提示，绝不把它混进 over 决策框（否则用户会以为选「正文全留」就能过）。
+      if (plan?.targetModelIssue === 'not-in-catalog') {
+        showToast({
+          message: translate('engineSwitchTargetModelMissing', { model: plan.targetModelId }),
+          kind: 'warn',
+        });
+        return;
+      }
+      // over 且没有原生交接可用 → 交决策框；有原生交接时全量档不经过文本种子，
+      // 预检已按实际通道给 ok，直接继续 fork。
+      if (plan?.tier === 'over' && !plan.nativeCapable) {
         // 不创建任何会话：把「有损裁剪」这个决定交还用户。**预检锁由 finally 释放** ——
         // 用户可能点取消，也可能转去点别的引擎；锁留到决策框期，取消后入口就永久
         // 禁用了（EngineBadge 一直转圈）。决策框期不持锁是有意为之：它不是「在途

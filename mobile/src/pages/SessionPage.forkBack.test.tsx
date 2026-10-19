@@ -38,6 +38,10 @@ function seedSession(
     /** over 档时随预检一并给出「正文全留」档的取舍（keepProseFit）：
      *  true = 窗口已知，可提供该档；缺省/false = 不给该档（决策框只剩「取消」）。 */
     fit?: boolean;
+    /** 原生交接可用：over 也不应弹框（全量档不经过文本种子）。 */
+    nativeCapable?: boolean;
+    /** 目标模型明确不在目录：应阻断并 toast，不弹 over 框。 */
+    targetModelIssue?: 'not-in-catalog';
     /** fork 挂起不返回：用于在 fork 收尾前检查瞬态（如 toast 单槽内容）。 */
     forkHangs?: boolean;
   } = {},
@@ -112,11 +116,14 @@ function seedSession(
         turns: 42,
         targetModelId: 'kimi-k2',
         ratio: tier === 'over' ? 4.5 : 0.9,
+        ...(opts.nativeCapable ? { nativeCapable: true } : {}),
+        ...(opts.targetModelIssue ? { targetModelIssue: opts.targetModelIssue } : {}),
         // 「正文全留」档的真实取舍（与主进程 keepProseFitFor 同形）。
         ...(opts.fit && tier === 'over'
           ? {
               keepProseFit: {
                 seedChars: 151_000,
+                budgetChars: 150_000,
                 keptToolOutputs: 24,
                 droppedToolOutputs: 7,
                 droppedTurns: 0,
@@ -357,7 +364,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     ) as HTMLButtonElement | undefined;
   }
 
-  it("预检 tier='over'：不 fork，弹决策框并摆出实测数字（≈tokens / 窗口 / 占比）", async () => {
+  it("预检 tier='over'：不 fork，弹决策框并摆出实测数字（字符 / 窗口 / 占比）", async () => {
     seedSession('main-sess-1', { plan: 'over' });
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -383,6 +390,49 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     expect([...dlg!.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['取消']);
     // 未产生任何会话切换
     expect(replaceStateSpy).not.toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("预检 tier='over' 但 nativeCapable：不弹框，直接全量 fork（原生交接）", async () => {
+    seedSession('main-sess-1', { plan: 'over', nativeCapable: true });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    const fork = callMock.mock.calls.find((c) => c[0] === 'session.forkToEngine');
+    expect(fork).toBeDefined();
+    expect(fork![1]).toMatchObject({ handover: { mode: 'full' } });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("目标模型不在目录：不弹 over 框、不 fork，给可行动 toast", async () => {
+    seedSession('main-sess-1', { plan: 'ok', targetModelIssue: 'not-in-catalog' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
+    expect(useRemoteStore.getState().toast?.message).toContain('不在目标引擎的模型目录里');
 
     await act(async () => {
       root.unmount();

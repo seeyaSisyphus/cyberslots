@@ -138,12 +138,12 @@ export const zh = {
   // 降级档位（2026-09-27 起为 keep-prose：正文全留、只裁早期工具输出原文）。双端同键。
   cronHandoverAutoHint: "优先全量交接；全量装不下时改为「正文全留」（保住全部正文与子代理结论，只裁早期工具输出的原文），并在运行台账如实留账",
   cronHandoverFail: "装不下即失败",
-  cronHandoverLedgerFull: "全量交接 {turns} 轮 ≈ {tokens} tokens",
+  cronHandoverLedgerFull: "全量交接 {turns} 轮 ≈ {chars} 字符（按 1 字符≈1 token 保守估算）",
   // 「正文全留」档：正文与工具标题行全带，裁的是早期工具输出的原文 —— 台账按**该档
   // 自己的口径**报，别写成「全量」也别写成「最近 N 轮」（种子里丢了什么必须一致）。
   // {kept}/{dropped} 是真账（2026-09-27 给回执补了这三个字段）：该档 droppedTurns 正常为 0，
   // 没有这两个数，无人值守场景裁掉上千条工具输出在台账上完全不可见。
-  cronHandoverLedgerKeepProse: "正文全留 {turns} 轮 ≈ {tokens} tokens（工具输出保留 {kept} 条、裁掉 {dropped} 条）",
+  cronHandoverLedgerKeepProse: "正文全留 {turns} 轮 ≈ {chars} 字符（按 1 字符≈1 token 保守估算；工具输出保留 {kept} 条、裁掉 {dropped} 条）",
   // 历史记录的**旧档**（`{mode:'recent'}` 于 2026-09-27 删除）：旧 cron-runs.json 里仍有，
   // 必须按「已下线的旧档」如实标注 —— 落进 else 被报成 keep-prose 就是账目撒谎。
   cronHandoverLedgerLegacy: "旧档（已下线）：仅带最近 {turns} 轮（省略 {dropped} 轮）",
@@ -321,8 +321,9 @@ export const en: Record<keyof typeof zh, string> = {
   cronHandoverAuto: "Automatic",
   cronHandoverAutoHint: "Prefers a full handover; when it does not fit it keeps all prose (dropping only the raw text of early tool outputs) and says so in the run ledger",
   cronHandoverFail: "Fail if it does not fit",
-  cronHandoverLedgerFull: "Full handover of {turns} turns ≈ {tokens} tokens",
-  cronHandoverLedgerKeepProse: "All prose kept, {turns} turns ≈ {tokens} tokens ({kept} tool outputs kept, {dropped} trimmed)",
+  cronHandoverLedgerFull: "Full handover of {turns} turns ≈ {chars} characters (conservative 1 char ≈ 1 token)",
+  cronHandoverLedgerKeepProse:
+    "All prose kept, {turns} turns ≈ {chars} characters (conservative 1 char ≈ 1 token; {kept} tool outputs kept, {dropped} trimmed)",
   cronHandoverLedgerLegacy: "Legacy mode (retired): latest {turns} turns only ({dropped} dropped)",
   cronHandoverLedgerNative: "Native handover · {turns} turns ({tools} tool calls, {images} images, {skipped} not inlined)",
   cronExecMode: "Execution",

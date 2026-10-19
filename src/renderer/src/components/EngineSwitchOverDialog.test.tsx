@@ -138,7 +138,16 @@ describe('EngineSwitchOverDialog', () => {
   });
 });
 /** 「正文全留」档的预检测算（与主进程 keepProseFitFor 同形）：窗口已知时才有。 */
-const FIT = { seedChars: 151_000, keptToolOutputs: 24, droppedToolOutputs: 7, droppedTurns: 0, truncated: false, keptSubagentOutputs: 3, historyImagesBridged: false };
+const FIT = {
+  seedChars: 151_000,
+  budgetChars: 96_000,
+  keptToolOutputs: 24,
+  droppedToolOutputs: 7,
+  droppedTurns: 0,
+  truncated: false,
+  keptSubagentOutputs: 3,
+  historyImagesBridged: false,
+};
 
 describe('EngineSwitchOverDialog · 正文全留档（keep-prose）', () => {
   /** 预检给全量 over + 该档取舍（真实数字：留 24 条 / 丢 7 条 / 子代理 3 条全留）。 */
@@ -173,10 +182,33 @@ describe('EngineSwitchOverDialog · 正文全留档（keep-prose）', () => {
     expect(useChatStore.getState().engineSwitchOver).toBeNull();
   });
 
-  it('窗口未知（无 keepProseFit）→ 不提供该档，且**说明原因**（不得静默消失）', async () => {
-    // 本轮报障：手机端看到的正是「对话框里目标窗口 ——，且没有第三档」。窗口未知是
-    // 契约允许的（不猜值），但**必须说清为什么**，否则用户以为功能没做。
-    // 注意 window 必须真的缺席：默认 fixture 是带窗口的（128000），那样走不到这一支。
+  it('窗口未知但有 keepProseFit → 仍提供该档，并披露 40k 声明预算（不是窗口容量）', async () => {
+    // 窗口未知不再抽走唯一的有损出路：预算回落到 40k 声明地板，按钮必须出现，
+    // 且文案必须说清「这不是目标窗口容量」。
+    useChatStore.setState({
+      engineSwitchOver: {
+        sessionId: SID,
+        engine: TARGET,
+        plan: {
+          ...PLAN,
+          window: undefined,
+          ratio: undefined,
+          keepProseFit: { ...FIT, seedChars: 39_000, budgetChars: 40_000 },
+        },
+      },
+    });
+    const container = await mount(<EngineSwitchOverDialog />);
+    const text = container.textContent ?? '';
+    expect(text).toContain('正文全留（保留 24 条完整输出）');
+    expect(text).toContain('保守 40000 字符预算');
+    expect(text).toContain('不是目标窗口容量');
+    expect(text).toContain('—'); // 窗口那一格如实显示破折号
+    expect(text).not.toContain('这一档本次不可用');
+    expect(text).not.toContain('仅带最近');
+  });
+
+  it('旧主进程/异常缺 keepProseFit → 不提供该档，且说明原因（不得静默消失）', async () => {
+    // 兼容面：主进程未给 fit（旧版本/异常）时，窗口未知的说明仍然保留。
     useChatStore.setState({
       engineSwitchOver: { sessionId: SID, engine: TARGET, plan: { ...PLAN, window: undefined, ratio: undefined } },
     });
@@ -185,10 +217,8 @@ describe('EngineSwitchOverDialog · 正文全留档（keep-prose）', () => {
     expect(text).not.toContain('正文全留（保留');
     expect(text).toContain('这一档本次不可用');
     expect(text).toContain('未上报上下文窗口');
-    expect(text).toContain('—'); // 窗口那一格如实显示破折号
+    expect(text).toContain('—');
     expect(buttonByText(container, '取消')).toBeTruthy();
-    // 2026-09-27：「仅带最近 N 轮」已删除 → 窗口未知时**只剩「取消」**（文案须指向
-    // 真实出路：换窗口更大的引擎/模型）。
     expect(text).not.toContain('仅带最近');
   });
 

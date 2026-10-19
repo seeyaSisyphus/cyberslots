@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 /**
  * RunDetailModal 交接台账测试：
- * - item.handover.mode='full' → 「全量交接 N 轮 ≈ X tokens」；
- * - item.handover.mode='keep-prose' → 「正文全留 N 轮 ≈ X tokens（留 k 条 / 裁 d 条）」；
+ * - item.handover.mode='full' → 「全量交接 N 轮 ≈ X 字符」；
+ * - item.handover.mode='keep-prose' → 「正文全留 N 轮 ≈ X 字符（留 k 条 / 裁 d 条）」；
  * - 已下线的 mode='recent'（只在历史 cron-runs.json 里）→ 标注「旧档（已下线）」，绝不冒充；
  * - 无 handover（未换引擎的 item）→ 台账整行不渲染（不能凭空冒出「全量交接 0 轮」）。
  */
@@ -74,11 +74,11 @@ afterEach(() => {
 });
 
 describe('RunDetailModal 交接台账', () => {
-  it('全量交接 → 「全量交接 N 轮 ≈ X tokens」（token 走共享紧凑格式）', async () => {
+  it('全量交接 → 「全量交接 N 轮 ≈ X 字符」（字符数走共享紧凑格式）', async () => {
     const container = await mount([
       { sessionId: 's1', status: 'done', handover: { mode: 'full', turns: 42, droppedTurns: 0, estTokens: 320_000 } },
     ]);
-    expect(container.textContent).toContain('全量交接 42 轮 ≈ 320k tokens');
+    expect(container.textContent).toContain('全量交接 42 轮 ≈ 320k 字符');
     expect(container.textContent).not.toContain('省略');
   });
 
@@ -104,7 +104,7 @@ describe('RunDetailModal 交接台账', () => {
     const container = await mount([
       { sessionId: 's1', status: 'done', handover: { mode: 'keep-prose', turns: 31, droppedTurns: 0, estTokens: 719_000 } },
     ]);
-    expect(container.textContent).toContain('正文全留 31 轮 ≈ 719k tokens');
+    expect(container.textContent).toContain('正文全留 31 轮 ≈ 719k 字符');
     expect(container.textContent).not.toContain('全量交接');
     expect(container.textContent).not.toContain('仅带最近');
   });
@@ -135,7 +135,7 @@ describe('RunDetailModal 交接台账', () => {
       { sessionId: 's1', status: 'done', handover: { mode: 'full', turns: 3, droppedTurns: 0, estTokens: 1500 } },
       { sessionId: 's2', status: 'done' },
     ]);
-    expect(container.textContent).toContain('全量交接 3 轮 ≈ 1.5k tokens');
+    expect(container.textContent).toContain('全量交接 3 轮 ≈ 1.5k 字符');
   });
 
   it('★ 原生档（native）→ 披露件数、不报 token', async () => {

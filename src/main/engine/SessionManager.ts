@@ -113,7 +113,7 @@ import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverflowError';
-import { resolveModelContextWindow } from './modelContextWindow';
+import { catalogEntryBySlug, resolveModelContextWindow } from './modelContextWindow';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { isLegacyStrippedNote } from '@shared/legacyNotes';
 import { isCompactionFailureText } from '@shared/compaction';
@@ -3620,7 +3620,9 @@ export class SessionManager {
    *
    * seedChars 是**下界估算**：这里刻意不跑视觉转写（昂贵、且转写描述会再加
    * 字符），真切的种子只会 ≥ 这个值；tight 阈值（SEED_TIGHT_RATIO）因此留了
-   * 余量。窗口解析不到一律 tier 'unknown'（契约：不猜值）——unknown 不拦切换。
+   * 余量。窗口解析：目录 → 同 engine+model 的已学 meta；两者都没有才 tier
+   * 'unknown'（契约：不猜值）——unknown 不拦切换。原生交接可用（nativeCapable）
+   * 时全量档不经过文本种子，tier 按实际通道给 ok，文本种子估算只作展示。
    */
   async planEngineSwitch(
     sessionId: string,
@@ -3642,39 +3644,130 @@ export class SessionManager {
     const measured = serializeHistoryWithStats(history, undefined, { budget: 'full' });
     const seedChars = history.length ? measured.text.length : 0;
     const estTokens = estimateSeedTokens(seedChars);
-    const window = targetModel
+    const resolvedWindow = targetModel
       ? await resolveModelContextWindow(engine, targetModel, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog })
       : undefined;
-    const base = { seedChars, estTokens, turns: measured.turns, targetModelId: targetModel };
+    // 目录解析不到时回退**已学窗口**（会话 meta 里引擎实报过的值）：dsh 目录
+    // 刻意不声明 contextWindow、opencode 目录可能残缺，若不回退就会把「本机
+    // 明明跑过这个模型」误判成窗口未知。只认同 engine+model 的精确匹配，取
+    // 最近更新的会话；不跨模型/不猜值。
+    const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel);
+    // 原生交接可行性：有 codec 且其 available() 放行（版本/存储/后端闸门），
+    // 且不是视觉桥目标（视觉桥必须走文本种子 + 历史图片转写）。命中时全量档
+    // 不经过文本种子，1.2M 的**文本**可投递上限不适用 —— tier 按实际通道给 ok。
+    const nativeCapable = this.nativeHandoverCapable(engine, targetModel, history);
+    const targetModelIssue = targetModel ? await this.targetModelIssueFor(engine, targetModel) : undefined;
+    const base = {
+      seedChars,
+      estTokens,
+      turns: measured.turns,
+      targetModelId: targetModel,
+      ...(nativeCapable ? { nativeCapable: true } : {}),
+      ...(targetModelIssue ? { targetModelIssue } : {}),
+    };
     // 空历史：forkToEngine 走原地换引擎（无上下文可迁），恒 ok。
     if (!history.length) return { tier: 'ok', ...base, ...(window ? { window, ratio: 0 } : {}) };
     // 与窗口无关的**绝对可投递闸门**：窗口未知（antigravity 恒不报窗口、claude
     // 习得表未命中）时没有分母可判，此前一律放行 —— 实测 7,754 万字符的种子会
     // 原样落 sessions.json、随 meta 广播、并作为一条消息塞给引擎（必然失败，且
     // 仅在投递成功后才清种子 → 永久残留）。超过任何现实窗口可容量的种子，
-    // 无论窗口是否已知一律按 over 拒绝。
+    // 无论窗口是否已知一律按 over 拒绝 —— **原生交接除外**：它不产生那条
+    // 消息，引擎读的是自己的会话文件，容量由引擎自己承担。
     if (seedChars > SEED_ABSOLUTE_MAX_CHARS) {
-      const over: EngineSwitchPlan = { tier: 'over', ...base, ...(window && window > 0 ? { window, ratio: estTokens / window } : {}) };
-      return { ...over, ...(needProseFit ? this.keepProseFitFor(over, history, engine) : {}) };
+      const over: EngineSwitchPlan = {
+        tier: nativeCapable ? 'ok' : 'over',
+        ...base,
+        ...(window && window > 0 ? { window, ratio: estTokens / window } : {}),
+      };
+      return { ...over, ...(needProseFit && !nativeCapable ? this.keepProseFitFor(over, history, engine) : {}) };
     }
-    if (!window || window <= 0) return { tier: 'unknown', ...base };
+    if (!window || window <= 0) return { tier: nativeCapable ? 'ok' : 'unknown', ...base };
     // 判「装得下」必须对着**可用窗口**（窗口扣掉引擎自身开销的预留），否则会在
     // 边界上撒谎：说装得下、真实首条请求却 400。ratio 仍按原始窗口算（双端文案
-    // 展示的是「占窗口多少」，用户面语义）。
+    // 展示的是「占窗口多少」，用户面语义）。原生交接不做文本种子的 over 拦截：
+    // 它的容量约束是目标引擎读自己的会话文件，不是首条消息的长度。
     const usable = window * (1 - SEED_RESERVE_RATIO);
     const ratio = estTokens / window;
-    const tier = estTokens <= usable * SEED_TIGHT_RATIO ? 'ok' : estTokens <= usable ? 'tight' : 'over';
+    const textTier = estTokens <= usable * SEED_TIGHT_RATIO ? 'ok' : estTokens <= usable ? 'tight' : 'over';
+    const tier = nativeCapable ? 'ok' : textTier;
     const plan: EngineSwitchPlan = { tier, ...base, window, ratio };
-    return { ...plan, ...(needProseFit ? this.keepProseFitFor(plan, history, engine) : {}) };
+    return { ...plan, ...(needProseFit && !nativeCapable ? this.keepProseFitFor(plan, history, engine) : {}) };
   }
 
-  /** over 档的出路测算：**窗口已知**时给出「正文全留、工具输出按预算回填」档的确切
-   *  取舍（保留几条完整输出、丢掉几条、是否另有整轮省略/硬截断）。
+  /** 同 engine+model 的**已学窗口**（会话 meta 由引擎回合实报回填）。取最近更新的
+   *  一条；目录未声明窗口的引擎（dsh）与目录残缺的引擎（opencode）靠它补分母。
+   *  只做精确 modelId 匹配：短名/前缀差异交给目录的唯后缀兜底，避免把不同模型
+   *  的窗口张冠李戴（契约：不猜值）。 */
+  private knownContextWindowFor(engine: SessionMeta['engine'], modelId: string): number | undefined {
+    if (!modelId) return undefined;
+    let best: { win: number; at: number } | undefined;
+    for (const s of this.sessions.values()) {
+      if (s.meta.engine !== engine || s.meta.modelId !== modelId) continue;
+      const win = s.meta.contextWindow;
+      if (!win || win <= 0) continue;
+      const at = s.meta.updatedAt ?? 0;
+      if (!best || at > best.at) best = { win, at };
+    }
+    return best?.win;
+  }
+
+  /** 目标引擎当前是否具备**可用**的原生交接 codec。判据与
+   *  `forkToEngineInner` 的 nativeCodec 前置逐条同源：非视觉桥目标、有历史、
+   *  codec 存在且 available() 放行。`available()` 自身可能触发版本/存储闸门，
+   *  但都是缓存过的轻量判定；这里不 encode、不落盘。 */
+  private nativeHandoverCapable(
+    engine: SessionMeta['engine'],
+    targetModel: string,
+    history: UnifiedMessage[],
+  ): boolean {
+    if (!history.length || !targetModel) return false;
+    if (isVisionTarget(this.settings.get().vision, engine, this.visionModelId(engine, targetModel))) return false;
+    const codec = codecFor(engine);
+    if (!codec) return false;
+    try {
+      return !codec.available || codec.available();
+    } catch {
+      return false;
+    }
+  }
+
+  /** 目标模型是否明确不可用（目录已就绪但无此模型）。只对目录型引擎做判定：
+   *  `not-in-catalog` = 阻断并提示换模型；`window-not-declared` = 目录认得模型但
+   *  没给窗口（keep-prose 可走保守预算）；`catalog-unavailable` = 目录失败/未就绪
+   *  （维持既有 unknown 语义，不阻断）。 */
+  private async targetModelIssueFor(
+    engine: SessionMeta['engine'],
+    modelId: string,
+  ): Promise<EngineSwitchPlan['targetModelIssue']> {
+    if (!modelId) return undefined;
+    if (engine === 'opencode') {
+      const catalog = this.opencodeHost?.getCatalog ? await this.opencodeHost.getCatalog(false) : undefined;
+      if (!catalog || catalog.models.length === 0) return 'catalog-unavailable';
+      const hit = catalogEntryBySlug(catalog.models, modelId, (m) => m.slug);
+      if (!hit) return catalog.settled === false || catalog.error ? 'catalog-unavailable' : 'not-in-catalog';
+      return hit.entry.contextWindow === undefined ? 'window-not-declared' : undefined;
+    }
+    if (engine === 'dsh') {
+      const catalog = this.dshCatalog?.get ? await this.dshCatalog.get(false) : undefined;
+      if (!catalog || catalog.models.length === 0) return 'catalog-unavailable';
+      const hit = catalogEntryBySlug(catalog.models, modelId, (m) => m.slug);
+      if (!hit) return catalog.error ? 'catalog-unavailable' : 'not-in-catalog';
+      // dsh 目录不声明 contextWindow（窗口由会话内 request/context 学得），
+      // 命中模型即视为可用；窗口缺失由 knownContextWindowFor / 40k 保守预算接住。
+      return undefined;
+    }
+    return undefined;
+  }
+
+  /** over 档的出路测算：给出「正文全留、工具输出按预算回填」档的确切取舍
+   *（保留几条完整输出、丢掉几条、是否另有整轮省略/硬截断）。
    *
    *  **单一真源**：forkToEngineInner 的 keep-prose 档用**同一个函数、同一个预算**
    *  （handoverSeedBudget(plan.window)）生成种子 —— 框里显示的数字即切完真正带过去的量。
-   *  窗口未知（或窗口 ≤0）时返回空：没有分母就没有预算，此时双端**不给这一档**
-   *（改为说明原因 + 只剩「取消」），不编一个数出来（契约：不猜值）。
+   *  窗口未知（或窗口 ≤0）时预算回落 `SEED_MAX_CHARS`（40k 声明地板），该档仍然
+   *  可用；`EngineSwitchFit.budgetChars` 如实带出这个地板值，双端必须披露
+   *  「这是保守声明预算，不是目标窗口容量」—— 不再以「窗口未知」为由静默抽走
+   *  唯一的有损出路。
    *
    *  **一处已知且必须披露的偏离**：预检不跑历史图片转写（转写要网络、要钱，而预检
    *  必须能在用户确认前随意调用），fork 侧会把转写描述真写进种子 —— 两者共用同一个
@@ -3683,12 +3776,12 @@ export class SessionManager {
    *  会话两条路径逐字符相同。 */
   private keepProseFitFor(plan: EngineSwitchPlan, history: UnifiedMessage[], engine: SessionMeta['engine']): { keepProseFit?: EngineSwitchFit } {
     if (plan.tier !== 'over') return {};
-    const window = plan.window;
-    if (!window || window <= 0) return {};
-    const fit = serializeHistoryFitted(history, undefined, handoverSeedBudget(window));
+    const budget = handoverSeedBudget(plan.window);
+    const fit = serializeHistoryFitted(history, undefined, budget);
     return {
       keepProseFit: {
         seedChars: fit.text.length,
+        budgetChars: budget,
         keptToolOutputs: fit.keptToolOutputs,
         droppedToolOutputs: fit.droppedToolOutputs,
         droppedTurns: fit.droppedTurns,
@@ -4175,10 +4268,20 @@ export class SessionManager {
     // needProseFit=false：fork 只用到 window/tier/turns/estTokens，「正文全留」档的
     // 取舍测算（大历史上的重活）在这里是纯浪费 —— 决策框那一次已经算过了。
     const plan = await this.planEngineSwitch(sessionId, engine, opts, false);
-    if (handover.mode === 'full' && plan.tier === 'over') {
-      // 全量装不下（窗口已知超可用窗口 / 窗口未知但种子超绝对可投递上限）：
-      // 不静默裁剪、不替用户做有损选择 —— 抛错让调用方（桌面/手机预检框）请
-      // 用户自己决策。此刻零副作用。
+    // 目录已就绪且明确没有目标模型：这不是「装不下」，换档位也救不了 —— 必须在
+    // 任何副作用之前给出可行动错误，而不是让用户在三档选择里反复试错。
+    if (plan.targetModelIssue === 'not-in-catalog') {
+      throw new Error(
+        L(
+          `目标模型 ${plan.targetModelId} 不在 ${ENGINE_LABELS[engine]} 的模型目录里；请先在设置中更换目标模型再切换。`,
+          `Target model ${plan.targetModelId} is not in ${ENGINE_LABELS[engine]}'s catalog; choose an available model in Settings before switching.`,
+        ),
+      );
+    }
+    if (handover.mode === 'full' && plan.tier === 'over' && !plan.nativeCapable) {
+      // 全量**文本种子**装不下（窗口已知超可用窗口 / 窗口未知但种子超绝对可投递
+      // 上限）：不静默裁剪、不替用户做有损选择 —— 抛错让调用方（桌面/手机预检框）
+      // 请用户自己决策。此刻零副作用。原生交接不经过文本种子，故不在这一支。
       const target = `${ENGINE_LABELS[engine]}·${plan.targetModelId}`;
       throw new Error(
         plan.window
@@ -4187,17 +4290,15 @@ export class SessionManager {
               // （压缩只改引擎侧会话文件、不改 IR 历史），压缩对交接量毫无作用 ——
               // 这条建议曾把用户支去做一件不会改变结果的事。真正的出路是本轮新增的
               // 「正文全留」档（只裁早期工具输出的原文，见 serializeHistoryFitted）。
-              `上下文全量交接装不下目标窗口：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，${target} 的窗口 ≈${plan.window} tokens。请改选「正文全留（只裁早期工具输出）」再切换。`,
-              `Full-context handover does not fit the target window: ${plan.turns} turns ≈${plan.estTokens} tokens vs ${target} window ≈${plan.window} tokens. Choose "keep all prose (trims early tool output)".`,
+              `上下文全量交接装不下目标窗口：历史 ${plan.turns} 轮 ≈${plan.estTokens} 字符（按 1 字符≈1 token 保守估算），${target} 的窗口 ≈${plan.window} tokens。请改选「正文全留（只裁早期工具输出）」再切换。`,
+              `Full-context handover does not fit the target window: ${plan.turns} turns ≈${plan.estTokens} characters (conservative 1 char ≈ 1 token) vs ${target} window ≈${plan.window} tokens. Choose "keep all prose (trims early tool output)".`,
             )
           : L(
-              // 窗口未知时**不提**「正文全留」档：该档的预算分母正是窗口，没有分母就只能
-              // 回落 40k 缺省，接不了这条大历史的量 —— 提一个对当前情形无效的选项
-              // 等于把用户支进另一个死胡同。
-              // 2026-09-27：原先此处建议「只带最近 N 轮」，该档已删除 → 改为指向真实出路
-              //（换窗口更大的引擎/模型；本机只有 antigravity 会落到这一支）。
-              `历史过大，无法整体交接：${plan.turns} 轮 ≈${plan.estTokens} tokens，且 ${target} 的窗口未知（引擎未上报）——已超过任何现实窗口的可投递上限。请改换窗口更大的引擎或模型后重试。`,
-              `History too large to hand over in full: ${plan.turns} turns ≈${plan.estTokens} tokens, and the ${target} window is unknown (never reported) — beyond what any realistic window can accept. Switch to an engine or model with a larger window and retry.`,
+              // 窗口未知时仍给「正文全留」：它的预算回落到 40k 声明地板（预算真源
+              // 见 historySeed.handoverSeedBudget），比只剩取消多一条真实可走的出路；
+              // 框里会披露「这是保守预算，不是目标窗口容量」。
+              `历史过大，无法整体交接：${plan.turns} 轮 ≈${plan.estTokens} 字符（按 1 字符≈1 token 保守估算），且 ${target} 的窗口未知（引擎未上报）。请改选「正文全留（按保守 40k 字符预算）」或换窗口更大的引擎/模型后重试。`,
+              `History too large to hand over in full: ${plan.turns} turns ≈${plan.estTokens} characters (conservative 1 char ≈ 1 token), and the ${target} window is unknown (never reported). Choose "keep all prose (conservative 40k-character budget)" or switch to an engine/model with a larger window.`,
             ),
       );
     }
@@ -4316,6 +4417,23 @@ export class SessionManager {
       nativeCodec?.encode ? this.nativeHandover(nativeCodec, cwd, targetModelId, history, targetPreset) : undefined;
     // 「历史已由原生承载（或已排定注入）」：种子/图片转写/披露口径三处共用同一判据。
     const nativeish = !!native || !!pendingInject;
+    // 预检放行了原生档，但真正 encode/materialize 失败（版本/后端/写盘竞态）：
+    // 此时**不能**默默回落到全量文本种子 —— 那条路正是 1.2M 绝对闸门要拦的
+    // 「一条塞不下的消息」。只有文本种子本身装得下时才允许回落。
+    if (handover.mode === 'full' && plan.nativeCapable && !nativeish) {
+      const textSeedFits =
+        plan.window && plan.window > 0
+          ? plan.estTokens <= plan.window * (1 - SEED_RESERVE_RATIO)
+          : plan.seedChars <= SEED_ABSOLUTE_MAX_CHARS;
+      if (!textSeedFits) {
+        throw new Error(
+          L(
+            '原生交接失败，且全量文本种子超过可投递上限；请改选「正文全留」后重试。',
+            'Native handover failed and the full text seed exceeds the deliverability ceiling; choose "keep all prose" and retry.',
+          ),
+        );
+      }
+    }
     const seedImages = nativeish
       ? undefined
       : await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
@@ -4346,7 +4464,7 @@ export class SessionManager {
     const droppedOut = seed?.droppedToolOutputs ?? 0;
     const keptSub = seed?.keptSubagentOutputs ?? 0;
     // 交接量（token 估算）——**先算**：既进 meta.branchSeedTokens（首回合前的占用种子），
-    // 又是切换分割线 detail 的 tokens（下方 actualTokens 与之同源，勿各算一遍）。
+    // 又是切换分割线 detail 的字符数（下方 actualChars 与之同源，勿各算一遍）。
     // 原生档取预检的 IR 估算（产物真值只有字节数），文本档取种子字符数（1 token/字符）。
     const handoverTokens = nativeish ? plan.estTokens : estimateSeedTokens(seedText.length);
     const meta: SessionMeta = {
@@ -4470,7 +4588,7 @@ export class SessionManager {
     // 转写、也不含 codec 内联的 base64 图片）→ 图片多的会话会**低估**真实占用；文案用
     // 「≈」表述。该值只进**文本档**的分割线 detail —— 原生/协议级的 detail 报的是轮数与
     // 结构件数、不报 token（产物真值只有字节数，换算成 token 只是估算）。
-    const actualTokens = handoverTokens; // 与 meta.branchSeedTokens 同源（上方已算）
+    const actualChars = handoverTokens; // 与 meta.branchSeedTokens 同源（上方已算）
     // 轮内硬截断（保底轮次仍超预算）必须与整轮省略分开披露：droppedTurns 不反映它，
     // 只报轮数会让「仅带最近 N 轮」看起来一字未少。子句**不在本文件拼装** —— 由
     // `@shared/engineSwitch` 的 formatEngineSwitchDetail 依下方传入的 `truncated`
@@ -4510,7 +4628,7 @@ export class SessionManager {
       lang: 'zh',
       turns: native ? native.stats.turns : seedCarriedTurns,
       droppedTurns: seed?.droppedTurns ?? 0,
-      tokens: actualTokens,
+      chars: actualChars,
       keptToolOutputs: keptOut,
       droppedToolOutputs: droppedOut,
       keptSubagents: keptSub,
@@ -4522,7 +4640,7 @@ export class SessionManager {
       lang: 'en',
       turns: native ? native.stats.turns : seedCarriedTurns,
       droppedTurns: seed?.droppedTurns ?? 0,
-      tokens: actualTokens,
+      chars: actualChars,
       keptToolOutputs: keptOut,
       droppedToolOutputs: droppedOut,
       keptSubagents: keptSub,

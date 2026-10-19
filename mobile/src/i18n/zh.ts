@@ -520,7 +520,7 @@ export const zh: MobileTranslations = {
   forkChatFailed: '创建分支失败',
   engineSwitchOverTitle: '无法整体交接历史',
   engineSwitchOverBody:
-    '本对话历史约 {tokens} tokens（目标窗口 {window} 的 {pct}），全量交接会撑满目标引擎的可用上下文（须为系统提示与工具定义留出空间），已取消切换。请选一种交接口径 —— 原对话都完整保留，可随时重切：',
+    '本对话历史约 {chars} 字符（按 1 字符≈1 token 保守估算；目标窗口 {window} 的 {pct}），全量交接会撑满目标引擎的可用上下文（须为系统提示与工具定义留出空间），已取消切换。请选一种交接口径 —— 原对话都完整保留，可随时重切：',
   engineSwitchOverKeepProse: '正文全留（保留 {kept} 条完整输出）',
   // kept=0 变体：地板本身超预算的会话真实存在（实测 77M 字符级），「保留 0 条」像故障。
   engineSwitchOverKeepProseNone: '正文全留（工具输出只留标题行）',
@@ -530,12 +530,16 @@ export const zh: MobileTranslations = {
   engineSwitchOverKeepProseSub: '子代理/任务卡结论 {sub} 条不受裁剪，原文全部保留。',
   engineSwitchOverKeepProseOverflow: '注意：正文本身已超出窗口，最早 {dropped} 轮仍会整轮省略。',
   engineSwitchOverKeepProseTruncated: '带过来的部分尾部还会截断。',
-  engineSwitchOverKeepProseTokens: '该档实际约 {tokens} tokens（占目标窗口 {pct}）',
+  engineSwitchOverKeepProseTokens: '该档实际约 {chars} 字符（按 1 字符≈1 token 保守估算；占目标窗口 {pct}）',
+  engineSwitchOverKeepProseDeclaredBudget:
+    '目标窗口未知：本档按保守 {budget} 字符预算裁切（这是声明地板，不是目标窗口容量）。',
   engineSwitchOverKeepProseUpperBound:
     '（本对话含历史图片：预检不做图片转写，切过去时会补上转写描述并占用同一预算 —— 实际保留的工具输出只会比上面这个数少，切完的分割线报的是真值。）',
-  // 窗口未知 ⇒ 该档按契约不给（预算分母是窗口）。必须说明原因，别静默消失。
+  // 兼容面：旧主进程/异常缺 fit 时说明原因；新主进程窗口未知时给 40k 声明预算，
+  // 并由 engineSwitchOverKeepProseDeclaredBudget 披露「不是窗口容量」。
   engineSwitchOverKeepProseNoWindow:
     '「正文全留（只裁早期工具输出）」这一档本次不可用：目标引擎未上报上下文窗口，而该档要按窗口算切点（不猜值）。可在目标引擎里先跑一回合让它上报窗口，或改选一个已上报窗口的引擎/模型后重试。',
+  engineSwitchTargetModelMissing: '目标模型 {model} 不在目标引擎的模型目录里；请先在设置中更换目标模型再切换。',
   engineSwitchPrecheckFailed: '预检失败，按全量交接继续',
 
   // Settings Page
@@ -894,12 +898,12 @@ export const zh: MobileTranslations = {
   cronHandoverAuto: '自动',
   cronHandoverAutoHint: '装得下就全量交接；装不下改为「正文全留」（保住全部正文与子代理结论，只裁早期工具输出的原文），并在运行台账里记一笔',
   cronHandoverFail: '装不下即失败',
-  cronHandoverLedgerFull: '全量交接 {turns} 轮 ≈{tokens} tokens',
+  cronHandoverLedgerFull: '全量交接 {turns} 轮 ≈{chars} 字符（按 1 字符≈1 token 保守估算）',
   // 历史记录的旧档（mode:'recent' 已下线）—— 台账如实标注，不得冒充别档。
   cronHandoverLedgerLegacy: '旧档（已下线）：仅带最近 {turns} 轮（省略 {dropped} 轮）',
   // 「正文全留」档与桌面逐字同口径：不能报成「全量」或「最近 N 轮」；也**不写「有裁剪」**
   //（回执里没有「裁了几条」这个数，无条件断言会在一单未裁的交接上撒谎）。
-  cronHandoverLedgerKeepProse: '正文全留 {turns} 轮 ≈{tokens} tokens（工具输出保留 {kept} 条、裁掉 {dropped} 条）',
+  cronHandoverLedgerKeepProse: '正文全留 {turns} 轮 ≈{chars} 字符（按 1 字符≈1 token 保守估算；工具输出保留 {kept} 条、裁掉 {dropped} 条）',
   // 原生档：不报 token（种子字符数含 base64 图片，换算会夸大数个数量级），改披露件数。
   cronHandoverLedgerNative: '原生交接 {turns} 轮（{tools} 次工具调用、{images} 张图片，{skipped} 张未内联）',
   cronFieldModel: '模型',
