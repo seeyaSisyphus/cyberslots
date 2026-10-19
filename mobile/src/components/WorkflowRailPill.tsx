@@ -17,9 +17,37 @@ import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 import type { WorkflowRailState } from '@shared/workflowRailState';
 import { computeWorkflowRailState } from '@shared/workflowRailState';
+import { workflowStatusLabelKey, workflowStatusTone, type WorkflowStatusTone } from '@shared/workflowStatus';
 import { Sheet } from './Sheet';
 import { haptics } from '../services/haptics';
 import { WorkflowCard, type ToolCallMsg } from './TurnParts';
+
+// 状态词 → 样式的唯一映射留在端内（这里是样式表，不是状态判据）；谁该红、谁该转圈、
+// 谁显示「失败」全由 `@shared/workflowStatus` 决定。旧实现自写 `running/paused/completed`
+// 三个布尔，failed 落进最后一段：行条计数灰色、抽屉徽标绿色「已完成」。
+const TONE_ICON_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'text-accent',
+  attention: 'text-warning',
+  done: 'text-success',
+  failed: 'text-err',
+  neutral: 'text-ink-faint',
+};
+
+const TONE_TEXT_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'text-accent',
+  attention: 'text-warning',
+  done: 'text-success',
+  failed: 'text-err',
+  neutral: 'text-ink-faint',
+};
+
+const TONE_BADGE_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'bg-accent/10 text-accent',
+  attention: 'bg-warning/10 text-warning',
+  done: 'bg-success/10 text-success',
+  failed: 'bg-err/10 text-err',
+  neutral: 'bg-bg-input text-ink-faint',
+};
 
 export interface WorkflowRailPillProps {
   sessionId: string;
@@ -62,9 +90,10 @@ export default function WorkflowRailPill({
     return null;
   }
 
-  const running = current.status === 'in_progress';
-  const completed = current.status === 'completed';
-  const paused = current.status === 'canceled' || current.status === 'pending';
+  // 状态语义只取共享访问器：本地再判 `paused/completed` 就会把 failed 归进「非运行非取消」
+  // 桶，抽屉里显示成绿色「已完成」（与桌面 Rail 的 failed→转圈是同一类分叉）。
+  const tone = workflowStatusTone(current.status);
+  const running = tone === 'running';
 
   // 从 messages 查找对应的完整消息对象（供 WorkflowCard 渲染）
   const currentMsg = (messages ?? []).find(
@@ -114,14 +143,14 @@ export default function WorkflowRailPill({
           aria-label="查看工作流全景"
         >
           {/* 左侧 20px 居中图标槽：专属 Infinity 工作流莫比乌斯环图标（进行中为 BrandSpinner） */}
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+          <span data-workflow-rail-icon="1" className="flex h-5 w-5 shrink-0 items-center justify-center">
             {running ? (
               <BrandSpinner size={12} color="var(--accent)" />
             ) : (
               <Infinity
                 size={13}
                 strokeWidth={2.2}
-                className={paused ? 'text-warning' : completed ? 'text-success' : 'text-err'}
+                className={TONE_ICON_CLASS[tone]}
               />
             )}
           </span>
@@ -142,9 +171,9 @@ export default function WorkflowRailPill({
           <span className="min-w-0 flex-1" />
 
           {/* 右侧核心态势数据 */}
-          <div className="flex items-center gap-1.5 shrink-0 font-mono text-[11px] tabular-nums">
-            {completed && <span className="text-success font-sans">✓</span>}
-            <span className={running ? 'text-accent' : paused ? 'text-warning' : completed ? 'text-success' : 'text-ink-faint'}>
+          <div data-workflow-rail-count="1" className={`flex items-center gap-1.5 shrink-0 font-mono text-[11px] tabular-nums ${TONE_TEXT_CLASS[tone]}`}>
+            {tone === 'done' && <span className="text-success font-sans">✓</span>}
+            <span className={TONE_TEXT_CLASS[tone]}>
               {current.agentsDone}/{current.agentsTotal}
             </span>
             {running && <BrandSpinner size={10} color="var(--accent)" />}
@@ -171,17 +200,18 @@ export default function WorkflowRailPill({
           {/* 吸顶 Header：标题 + 多工作流切换分段器（支持单步翻阅与一键展开总览清单） + 关闭按钮 */}
           <div className="flex items-center justify-between px-3.5 pt-3 pb-2.5 border-b border-line/40">
             <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
+              <span className={`flex h-5 w-5 shrink-0 items-center justify-center ${TONE_ICON_CLASS[tone]}`}>
                 {running ? <BrandSpinner size={13} color="var(--accent)" /> : <Infinity size={15} strokeWidth={2.2} />}
               </span>
               <span className="truncate text-[13.5px] font-semibold text-ink">
                 {showListOverview ? `${t('workflowTask')} (${state.allWorkflows.length})` : current.name}
               </span>
               {!showListOverview && (
-                <span className={`shrink-0 text-[11px] font-medium px-1.5 py-0.5 rounded ${
-                  running ? 'bg-accent/10 text-accent' : paused ? 'bg-warning/10 text-warning' : 'bg-success/10 text-success'
-                }`}>
-                  {running ? t('workflowAgentRunning') : paused ? t('workflowCanceled') : t('workflowDone')}
+                <span
+                  data-workflow-status-badge="current"
+                  className={`shrink-0 text-[11px] font-medium px-1.5 py-0.5 rounded ${TONE_BADGE_CLASS[tone]}`}
+                >
+                  {t(workflowStatusLabelKey(current.status))}
                 </span>
               )}
             </div>
@@ -246,13 +276,14 @@ export default function WorkflowRailPill({
               </div>
               {state.allWorkflows.map((w, idx) => {
                 const isSelected = idx === currentIdx;
-                const wRunning = w.status === 'in_progress';
-                const wPaused = w.status === 'canceled' || w.status === 'pending';
-                const wCompleted = w.status === 'completed';
+                // 清单行只收口图标色（现状没有徽标/独立计数，不新增 UI 面）：failed 红、
+                // proposed 灰、pending/canceled 琥珀、completed 绿，全由共享 tone 决定。
+                const wtone = workflowStatusTone(w.status);
                 return (
                   <button
                     key={w.messageId}
                     type="button"
+                    data-workflow-list-row={w.messageId}
                     onClick={() => {
                       haptics.impact('light');
                       setSelectedId(w.messageId);
@@ -265,13 +296,13 @@ export default function WorkflowRailPill({
                     }`}
                   >
                     <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg-input">
-                      {wRunning ? (
+                      {wtone === 'running' ? (
                         <BrandSpinner size={12} color="var(--accent)" />
                       ) : (
                         <Infinity
                           size={12}
                           strokeWidth={2.2}
-                          className={wPaused ? 'text-warning' : wCompleted ? 'text-success' : 'text-err'}
+                          className={TONE_ICON_CLASS[wtone]}
                         />
                       )}
                     </span>
