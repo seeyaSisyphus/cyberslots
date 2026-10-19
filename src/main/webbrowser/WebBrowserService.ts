@@ -45,6 +45,10 @@ import {
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { POPUP_TABSTRIP_H, resolvePopupBounds, type PopupDisplay } from './popupPlacement';
 import { cssPxToDip } from '../windowPlacement';
+// 导航日志脱敏（契约 415「地址绝不进日志」的端到端兑现）：复用 browser use 的
+// 数据出口唯一真源 —— 敏感 query 参数打码（token/auth/secret…）、hash 剥除。
+// 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
+import { redactUrlForTool } from '../browser/policy';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { WEB_NOTIFY_LAYER_SRC } from './webNotifyLayer';
@@ -59,7 +63,11 @@ import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
 import { wsClosedText, wsFrameErrorText, wsFrameText } from './wsFrameFormat';
 import { appendBodyLine, applyResponseBody, trimNetBuffer } from './netBuffer';
 import { stripWrapperTokens } from './userAgent';
-import { buildWebContextMenuEntries, type WebContextMenuAction } from './webContextMenu';
+import {
+  buildWebContextMenuEntries,
+  executeWebContextMenuAction,
+  type WebContextMenuAction,
+} from './webContextMenu';
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
@@ -620,7 +628,7 @@ export class WebBrowserService {
     };
     this.groups.set(sessionId, g);
     this.newTab(g, url);
-    log.info('web.view', 'group created', { sessionId, partition, url });
+    log.info('web.view', 'group created', { sessionId, partition, url: redactUrlForTool(url) });
     return g;
   }
 
@@ -765,7 +773,7 @@ export class WebBrowserService {
     tab.status = 'loading';
     tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
     this.pushState(g);
-    log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target });
+    log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target: redactUrlForTool(target) });
     const seq = ++tab.navSeq;
     void (async () => {
       // 采集闸门：view 刚建 / 冻结重建后 Network 域尚未 enable，先预热再导航。
@@ -788,14 +796,20 @@ export class WebBrowserService {
           void this.ensureDebugger(g, tab).catch(() => undefined);
         })
         .catch((err: unknown) => {
-          log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target }, err);
+          log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target: redactUrlForTool(target) }, err);
         });
     })();
   }
 
+  /** 组内页签上限（tabLimit 未配置时默认 8）：newTab / agent tab / window.open
+   *  策略 / 右键菜单置灰共用同一口径 —— 各写一份 `|| 8` 会在改默认值时漂移。 */
+  private tabLimit(): number {
+    return this.cfg().tabLimit || 8;
+  }
+
   /** 新建 tab 并激活（「+」/ window.open 同源 / 建组首个 tab）。超限（tabLimit）返回 null。 */
   private newTab(g: WebGroup, url: string): WebTab | null {
-    if (g.tabs.length >= (this.cfg().tabLimit || 8)) {
+    if (g.tabs.length >= this.tabLimit()) {
       log.warn('web.tab', 'tab limit reached', { sessionId: g.sessionId, limit: this.cfg().tabLimit });
       return null;
     }
@@ -818,7 +832,7 @@ export class WebBrowserService {
     };
     g.tabs.push(tab);
     tab.view = this.buildView(g, tab, !!url);
-    log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url });
+    log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url: redactUrlForTool(url) });
     this.activateTab(g.sessionId, tab.id); // 内含挂载 / enforceTabLru / pushState
     if (url) this.loadTabUrl(g, tab, url);
     return tab;
@@ -1055,7 +1069,7 @@ export class WebBrowserService {
     }
     if (url) this.loadTabUrl(g, tab, url);
     this.pushState(g);
-    log.info('web.view', 'tab recreated after crash', { sessionId: g.sessionId, tabId: tab.id, url });
+    log.info('web.view', 'tab recreated after crash', { sessionId: g.sessionId, tabId: tab.id, url: redactUrlForTool(url) });
   }
 
   private wireWebContents(g: WebGroup, tab: WebTab, view: WebContentsView): void {
@@ -1144,7 +1158,7 @@ export class WebBrowserService {
       tab.errorText = desc;
       this.pushState(g);
     });
-    wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: wc.getURL() }));
+    wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: redactUrlForTool(wc.getURL()) }));
     // 本地文件页滚动条视觉：dom-ready = 新文档 DOM 就绪，逐文档重新注入（每 view 只挂一次，
     // 与 HTML 预览沙箱共用 @shared/appScrollbar 真源；详见 applyLocalFileScrollbar）。
     wc.on('dom-ready', () => {
@@ -1222,7 +1236,7 @@ export class WebBrowserService {
         url: details.url, features: details.features, disposition: details.disposition,
         hasPostBody: details.postBody != null,
         openerUrl: wc.getURL(), root: g.root, rules: this.cfg().ownershipRules,
-        tabFull: g.tabs.length >= (this.cfg().tabLimit || 8),
+        tabFull: g.tabs.length >= this.tabLimit(),
         popupFull: g.popupGuests.size >= POPUP_LIMIT,
       });
       return this.executeWindowOpen(g, decision, tab);
@@ -1371,12 +1385,12 @@ export class WebBrowserService {
           overrideBrowserWindowOptions: this.popupWindowOptions(g, d),
         };
       case 'new-tab':
-        log.info('web.pop', 'window.open → new tab', { sessionId: g.sessionId, target: d.target });
+        log.info('web.pop', 'window.open → new tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
         // 决策已按 tabFull 分流，超限理论不可达；兜底回退当前上下文导航。
         if (!this.newTab(g, d.target)) navCurrent(d.target);
         return { action: 'deny' };
       case 'navigate-current':
-        log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: d.target });
+        log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
         navCurrent(d.target);
         return { action: 'deny' };
       case 'open-external': {
@@ -1386,7 +1400,7 @@ export class WebBrowserService {
           log.info('web.pop', 'window.open → external suppressed by remembered deny', { sessionId: g.sessionId, scheme });
           return { action: 'deny' };
         }
-        log.info('web.pop', 'window.open → external', { sessionId: g.sessionId, url: d.url });
+        log.info('web.pop', 'window.open → external', { sessionId: g.sessionId, url: redactUrlForTool(d.url) });
         void shell.openExternal(d.url);
         return { action: 'deny' };
       }
@@ -1409,7 +1423,7 @@ export class WebBrowserService {
         url: details.url, features: details.features, disposition: details.disposition,
         hasPostBody: details.postBody != null,
         openerUrl: gwc.getURL(), root: g.root, rules: this.cfg().ownershipRules,
-        tabFull: g.tabs.length >= (this.cfg().tabLimit || 8),
+        tabFull: g.tabs.length >= this.tabLimit(),
         popupFull: g.popupGuests.size >= POPUP_LIMIT,
       });
       return this.executeWindowOpen(g, decision, undefined, win);
@@ -1946,7 +1960,7 @@ export class WebBrowserService {
   /**
    * 页面右键菜单（契约 415）：条目分流在纯函数 buildWebContextMenuEntries，
    * 这里只做 params 快照拍平 + Menu.popup（宿主窗口跟随 view 当前宿主：
-   * 嵌入 = 主窗，弹出 = popup）+ 动作执行映射。
+   * 嵌入 = 主窗，弹出 = popup）。
    */
   private showWebContextMenu(g: WebGroup, tab: WebTab, wc: WebContents, params: ContextMenuParams): void {
     const entries = buildWebContextMenuEntries({
@@ -1955,6 +1969,9 @@ export class WebBrowserService {
         ? params.mediaType
         : null,
       srcURL: params.srcURL,
+      // 图片是否真有内容：404 / 懒加载未取到 / 被 CSP 拦掉的 <img> 也是 'image'
+      // 且 srcURL 非空，copyImageAt 那时取不到位图、会静默失败（契约 415 复核）。
+      hasImageContents: params.hasImageContents,
       isEditable: params.isEditable,
       hasSelection: params.selectionText.trim().length > 0,
       editFlags: {
@@ -1967,6 +1984,9 @@ export class WebBrowserService {
       },
       canGoBack: wc.navigationHistory.canGoBack(),
       canGoForward: wc.navigationHistory.canGoForward(),
+      // 页签满时「在新页签打开」置灰：newTab 超限只记 warn 返回 null，常亮即纯空转
+      // （与页签栏「+」的 disabled 同口径）。
+      canOpenInTab: g.tabs.length < this.tabLimit(),
     });
     const menu = Menu.buildFromTemplate(entries.map((entry) =>
       entry === 'separator'
@@ -1982,43 +2002,27 @@ export class WebBrowserService {
     menu.popup({ window: g.popup && !g.popup.isDestroyed() ? g.popup : this.win ?? undefined });
   }
 
-  /** 右键菜单动作执行映射：编辑类走显式 webContents 方法（不用 Menu role ——
+  /** 右键菜单动作执行入口：动作 → 目标方法 + 实参的唯一真源在
+   *  webContextMenu.executeWebContextMenuAction；这里只保留宿主存活守卫，并把
+   *  宿主副作用接成 effects。编辑类走显式 webContents 方法（不用 Menu role ——
    *  主窗 / 嵌入 view / 弹出窗多 webContents 并存，role 按焦点派发有歧义）。 */
   private runWebContextMenuAction(g: WebGroup, tab: WebTab, wc: WebContents, params: ContextMenuParams, action: WebContextMenuAction): void {
-    switch (action) {
-      case 'openLinkInTab': this.newTab(g, params.linkURL); break;
-      case 'openLinkExternal':
-        // 用户显式动作，不过页面自发导航的权限闸；协议白名单（http/https）已在纯函数层 gate 显隐。
-        log.info('web.ctxmenu', 'open link external', { sessionId: g.sessionId, tabId: tab.id });
-        void shell.openExternal(params.linkURL);
-        break;
-      case 'copyLink': void clipboard.writeText(params.linkURL); break;
-      case 'openMediaInTab': this.newTab(g, params.srcURL); break;
-      case 'saveMedia': wc.downloadURL(params.srcURL); break; // 自动进既有 will-download → trackDownload 管道
-      case 'copyImage': wc.copyImageAt(params.x, params.y); break;
-      case 'copyMediaAddress': void clipboard.writeText(params.srcURL); break;
-      case 'undo': wc.undo(); break;
-      case 'redo': wc.redo(); break;
-      case 'cut': wc.cut(); break;
-      case 'copy': wc.copy(); break;
-      case 'paste': wc.paste(); break;
-      case 'selectAll': wc.selectAll(); break;
-      case 'back': wc.navigationHistory.goBack(); break;
-      case 'forward': wc.navigationHistory.goForward(); break;
-      case 'reload': wc.reload(); break;
-      case 'inspect': {
-        // devtools 未开时 inspectElement 不会顺带开门 —— 先按配置模式开，等 devtools-opened 再落点检查。
-        if (wc.isDevToolsOpened()) {
-          wc.inspectElement(params.x, params.y);
-        } else {
-          wc.openDevTools({ mode: this.cfg().devtoolsMode });
-          tab.devtoolsOpen = true;
-          this.pushState(g);
-          wc.once('devtools-opened', () => wc.inspectElement(params.x, params.y));
-        }
-        break;
-      }
-    }
+    // 菜单是异步弹出的（Menu.popup 立即返回，click 与 wc 生命周期无关）：弹出期间
+    // tab 可能被销毁 / 冻结后重建 / 组被注销（远端归档 → syncSessions → destroyGroup）。
+    // 不校验就会对已销毁的 webContents 调方法（抛 Object has been destroyed，被
+    // uncaughtException 吞成一条日志 = 用户侧「点了没反应」），或在已注销的组上
+    // newTab 建出无人挂载、永不回收的孤儿 view。只判 wc.isDestroyed() 不够：
+    // 组已注销时 wc 往往还活着，故必须同时比对注册表与 tab 当前 view。
+    if (wc.isDestroyed() || this.groups.get(g.sessionId) !== g || !g.tabs.includes(tab)) return;
+    if (tab.view?.webContents !== wc) return;
+    executeWebContextMenuAction(action, wc, params, {
+      openNewTab: (url) => { this.newTab(g, url); },
+      openExternal: (url) => { void shell.openExternal(url); },
+      writeClipboard: (text) => { void clipboard.writeText(text); },
+      devtoolsMode: () => this.cfg().devtoolsMode,
+      markDevtoolsOpen: () => { tab.devtoolsOpen = true; this.pushState(g); },
+      logOpenExternal: () => { log.info('web.ctxmenu', 'open link external', { sessionId: g.sessionId, tabId: tab.id }); },
+    });
   }
 
   // ---------- 证书 / 数据清理 ----------
@@ -2508,7 +2512,7 @@ export class WebBrowserService {
 
   /** 创建 agent tab（不激活、不挂载、不入用户焦点；rail 可见）。 */
   private createAgentTab(g: WebGroup): WebTab | null {
-    if (g.tabs.length >= (this.cfg().tabLimit || 8)) {
+    if (g.tabs.length >= this.tabLimit()) {
       log.warn('web.tab', 'tab limit reached (agent tab)', { sessionId: g.sessionId, limit: this.cfg().tabLimit });
       return null;
     }
