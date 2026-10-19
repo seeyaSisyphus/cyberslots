@@ -5,20 +5,22 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { orbitStarPath } from '@shared/starGlyphs';
 import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
-import { agentMessageDetail, isUserStoppedTurn, parseAgentRoster, toolLabel, type RosterMember } from '@shared/turnFold';
+import { agentMessageDetail, isUserStoppedTurn, toolLabel } from '@shared/turnFold';
+import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import { isReceiptRowRedundant, isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
-import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
+import { isCompactionNotice } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
 import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
+import { SkillProposalCard } from './SkillProposalCard';
  import {
   ArrowUpRight,
    Bot,
@@ -56,7 +58,6 @@ import { ReviewCard } from './ReviewCard';
   Radar,
   Target,
   TerminalSquare,
-  Users,
   X,
 } from 'lucide-react';
 
@@ -83,14 +84,24 @@ import {
 } from '@shared/workflowOutcome';
 import {
   getWorkflowCardState,
+  isWorkflowHeaderExpanded,
   isWorkflowPhaseVisible,
   setWorkflowAgentOpen,
-  setWorkflowCardOpen,
   subscribeWorkflowCardState,
+  toggleWorkflowCardHeader,
   toggleWorkflowPhase,
   workflowCardKey,
   type WorkflowCardExpansion,
 } from '@shared/workflowCardState';
+import {
+  isWorkflowStatusActive,
+  workflowEmptyStateKey,
+  workflowStatusLabelKey,
+  workflowStatusTone,
+  type WorkflowStatusTone,
+} from '@shared/workflowStatus';
+import { WORKFLOW_FAILURE_MISSING_KEY, workflowFailureView } from '@shared/workflowFailure';
+import { workflowMemberTally } from '@shared/workflowMembers';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import { useT, type MsgKey } from '../i18n';
@@ -1731,44 +1742,46 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
   );
 }
 
-/** 工具调用分派：编辑 → 矩形卡片；shell → 命令条；task 子代理 → 进度卡；
- *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
+/** 工具调用分派：呈现分类的唯一真源在 @shared/toolPresentation（双端共用）。
+ *  本地不再写 workflow / task / 花名册 等第二套判定 — 新增一类产物卡只改真源
+ *  与本 switch（见契约 202）。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
-  if (msg.content?.monitor) return <MonitorCard msg={msg} />;
-  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} sessionId={sessionId} />;
-  if (isTeamRosterTool(msg)) return <TeamRosterCard msg={msg} />;
-  if (msg.toolKind === 'review') return <ReviewCard msg={msg} sessionId={sessionId} />;
-  if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
-    return <CompactionCard title={msg.title} status={msg.status} />;
+  const presentation = toolPresentationOf(msg);
+  switch (presentation) {
+    case 'monitor':
+      return <MonitorCard msg={msg} />;
+    case 'workflow':
+      return <WorkflowCard msg={msg} sessionId={sessionId} />;
+    case 'review':
+      return <ReviewCard msg={msg} sessionId={sessionId} />;
+    case 'skillProposal':
+      return <SkillProposalCard msg={msg} sessionId={sessionId} />;
+    case 'compact':
+      return <CompactionCard title={msg.title} status={msg.status} />;
+    case 'task':
+      return <TaskCard msg={msg} sessionId={sessionId} />;
+    case 'edit':
+      return <EditCard msg={msg} sessionId={sessionId} />;
+    case 'shell':
+      return <ShellCard msg={msg} />;
+    case 'line':
+      // line / agent 类（ListAgents、SendMessage、MCP…）：一次性查询只成行。
+      return <ToolLine msg={msg} />;
   }
-  if (isTaskTool(msg)) return <TaskCard msg={msg} sessionId={sessionId} />;
-  if (msg.toolKind === 'edit') return <EditCard msg={msg} sessionId={sessionId} />;
-  if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
-  return <ToolLine msg={msg} />;
+  // 穷尽性守卫：新增 presentation 而这里漏接线 → typecheck 报错（不静默降级）。
+  return assertNever(presentation);
 }
 
-/** 动态工作流（Claude Code Workflow）工具判定。 */
-function isWorkflowTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
-  return msg.toolKind === 'workflow' || (msg.toolName ?? '').toLowerCase() === 'workflow';
-}
-
-/** Agent Team 花名册（claude 的 `ListAgents`）判定：结果为纯文本花名册，单独成卡。 */
-function isTeamRosterTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
-  return (msg.toolName ?? '').toLowerCase() === 'listagents';
-}
-
-/** 子代理（task）工具判定：原始工具名为 task，或 toolKind='task'（claude 的
- *  Task/Agent 卡、kimi KAP / codex 子代理），或卡内携带进度流（omp）。 */
-function isTaskTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
-  return (msg.toolName ?? '').toLowerCase() === 'task' || msg.toolKind === 'task' || !!msg.content?.progress;
-}
-
-/** 工具动词/对象标签的唯一实现在 @shared/turnFold；此处再导出保持端内消费点稳定。 */
+/** 工具动词/对象标签的唯一实现在 `@shared/turnFold` 的 `toolLabel`；本端直接调用，
+ *  不再做端内二次实现（旧注释说「此处再导出」但并无导出，已按实现改正）。 */
 
 /** 无框工具明细行（20px 紧凑态）：左侧 3px 状态刻度 + 动词 + 对象 +
  *  命中数；进行中用 BrandSpinner + `activity-text` 双层流光动词（单独渲染时无组级
- *  spinner，这里自带），点击展开输出。既是摘要展开区的明细，也是 mcp/其它工具的兑底行。 */
-export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+ *  spinner，这里自带），点击展开输出。既是摘要展开区的明细，也是 mcp/其它工具的兑底行。
+ *
+ *  `repeat`：同一签名快照被折成一行时的次数（由 `collapseSnapshotRuns` 派生），
+ *  仅在 >1 时于行尾渲染 `×N`；默认不传 → 与既有单条工具行逐字同形。 */
+export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; repeat?: number }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
@@ -1810,6 +1823,11 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         )}
         {failed && <span className="shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
         {msg.status === 'canceled' && <span className="shrink-0 text-[10.5px] leading-[20px] text-ink-faint">canceled</span>}
+        {repeat != null && repeat > 1 && (
+          <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint" data-tool-repeat>
+            ×{repeat}
+          </span>
+        )}
         {detail &&
           (open ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
@@ -1823,6 +1841,63 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         </pre>
       </Collapsible>
       <ToolImages images={msg.content?.images} />
+    </div>
+  );
+}
+
+/**
+ * 同签名快照压缩行（`collapseSnapshotRuns` 的渲染出口，桌面唯一实现）。
+ *
+ * 行 = 代表条目的 `toolLabel`（ListAgents → `Listed N agents · M peers`）+ `×N` + chevron；
+ * 展开后**逐条**渲染 `ToolLine`（每条自带展开态与原文回退）—— 折叠没有丢条目，
+ * 只是把「完全相同的终态快照」在过程块里收成一行。`repeat === 1` 的调用方直接渲染
+ * 普通 `ToolLine`，不引入额外层级。
+ */
+export function SnapshotRun({ entries, repeat }: { entries: Extract<UnifiedMessage, { kind: 'tool_call' }>[]; repeat: number }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const lead = entries[0]!;
+  const { verb, object } = toolLabel(lead);
+  const hasObject = !!object && object !== verb;
+  const failed = entries.some((e) => e.status === 'failed');
+  return (
+    <div className="text-ui" data-snapshot-run>
+      <button
+        onClick={() => setOpen(!open)}
+        className="group flex w-full items-baseline gap-2 text-left"
+        style={{ minHeight: 20 }}
+      >
+        <RowIconSlot>
+          <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
+        </RowIconSlot>
+        <span className={`${hasObject ? 'shrink-0' : 'min-w-0 truncate'} text-[12px] leading-[20px] text-ink-soft`} data-text={verb}>
+          {verb}
+        </span>
+        {hasObject && (
+          <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
+        )}
+        <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint" data-snapshot-repeat>
+          ×{repeat}
+        </span>
+        {open ? (
+          <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
+        )}
+      </button>
+      <Collapsible open={open}>
+        <div className="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pl-3.5">
+          {entries.map((m, i) => (
+            <div key={m.id} className="flex items-baseline gap-1.5">
+              <span className="w-4 shrink-0 text-right font-mono text-[10px] leading-[20px] tabular-nums text-ink-faint/70">
+                {i + 1}
+              </span>
+              <div className="min-w-0 flex-1">
+                <ToolLine msg={m} />
+              </div>
+            </div>
+          ))}
+        </div>
+      </Collapsible>
     </div>
   );
 }
@@ -1963,8 +2038,8 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   const summaryRedundant = !c?.receipt && isSummaryRedundantByTranscript(summary, transcript);
   const sub = c?.subagent;
   // 后台任务等待卡：引擎「等后台任务」调用因带 progress 行而套用本卡外观
-  // （见 isTaskTool 的 `|| progress` 支路），但它不是子代理 —— 卡头换沙漏且
-  // 不显子代理星环（源 content.bgWait）。
+  // （见 @shared/toolPresentation 的 task 判定 —— 携带 progress 即 task），但它不是
+  // 子代理 —— 卡头换沙漏且不显子代理星环（源 content.bgWait）。
   const wait = c?.bgWait === true;
   // 执行态微标（唯一判据在 @shared/taskExecBadge，与手机端共用同一份源码）：运行中才有标；
   // 结束一律清标、不留痕（用户裁定 2026-09-22）；detached = 引擎无逐任务终态事件。
@@ -2245,6 +2320,35 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   );
 }
 
+/**
+ * 工作流卡的 tone → className 表（样式留在端内，状态语义全部来自 `@shared/workflowStatus`）。
+ * 卡片刻意只把 failed 染红：canceled 沿用既有的中性灰（与 Rail 的琥珀口径不同，属卡片既有视觉），
+ * 所以这里按 tone 出类而不是再写 `msg.status === 'failed' ? …` —— 状态三元回抄就是双端分叉的起点。
+ */
+const CARD_ICON_SLOT_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'ring-1 ring-accent/35 bg-accent/10',
+  attention: 'bg-bg-hover text-ink-faint',
+  done: 'bg-bg-hover text-ink-faint',
+  failed: 'bg-err/10 text-err',
+  neutral: 'bg-bg-hover text-ink-faint',
+};
+
+const CARD_ICON_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'text-accent',
+  attention: 'text-ink-faint',
+  done: 'text-ink-faint',
+  failed: 'text-err',
+  neutral: 'text-ink-faint',
+};
+
+const CARD_STATUS_CLASS: Record<WorkflowStatusTone, string> = {
+  running: '',
+  attention: 'text-ink-faint',
+  done: 'text-ink-faint',
+  failed: 'text-err font-medium',
+  neutral: 'text-ink-faint',
+};
+
 /** Claude Code Workflow / 动态工作流聚合卡：
  *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */
 export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
@@ -2260,6 +2364,11 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   );
   const getSnapshot = useCallback((): WorkflowCardExpansion => getWorkflowCardState(cardKey), [cardKey]);
   const cardState = useSyncExternalStore(subscribe, getSnapshot);
+  // 复制反馈与原因块的 `id` 都必须顶层无条件执行（契约 389）：本组件没有 early return，
+  // 但仍放在既有 hooks 同区，避免将来加早退分支时踩到调度链表错位。
+  // `useId` 而不是 `wf-failure-${msg.id}`：主消息流与大窗会同时挂载同一张卡，固定 id 会撞。
+  const { isCopied, copy } = useCopyFeedback();
+  const wfFailureId = useId();
   // 卡级折叠只收起 step 列表，阶段摘要行恒可见（阶段标题与计数永远在屏上）。
   // 阶段开合与可见性一律经共享谓词读取（`isWorkflowPhaseVisible` / `toggleWorkflowPhase`），
   // 端内不再自己拼 `open && !phaseCollapsed[...]` —— 双端各拼一份正是「要点两下」那类分叉的温床。
@@ -2300,9 +2409,16 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
     scroller.scrollTop = scroller.scrollHeight;
   }, [descOpen]);
   const wf = msg.content?.workflow;
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const active = isWorkflowStatusActive(msg.status);
   const phases = wf?.phases ?? [];
-  const agentsTotal = wf?.agentsTotal ?? phases.reduce((n, p) => n + p.agents.length, 0);
+  // 成员数与「实际会渲染的阶段数」只有共享件一份归一：端内各写 `?? 求和` + `Math.max`
+  // 时，任一端改一处就会让空态、卡头计数与失败原因块对「这张卡有没有成员」给出不同结论
+  // —— Claude 预建 `{ title, agents: [] }` 的空阶段正是这种分叉的入口。
+  const { agentsTotal, memberCount, phaseCount } = workflowMemberTally({
+    agentsTotal: wf?.agentsTotal,
+    phases,
+  });
+  const statusTone = workflowStatusTone(msg.status);
   const agentsDone = wf?.agentsDone ?? phases.reduce(
     (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
     0,
@@ -2321,6 +2437,16 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   // 照样进分子，卡头 `41/41` 与右侧「已完成」并排读出来就是「41 个全成功」（用户
   // 2026-10-07 报障）。端内再写一遍 `active ? a : b` 就是双端口径分叉的起点，严禁。
   const summary = workflowSummaryRender({ active, agentsDone, agentsTotal, phases });
+  // 失败视图模型（清洗 / 内部兜底串 / 回落 / 摘要去重 / 卡头意图）只有共享件一份实现；
+  // 端内只消费返回值 —— 原因块、空态、卡头与箭头全部由它驱动，避免第二份判据。
+  const failure = workflowFailureView({
+    status: msg.status,
+    error: wf?.error,
+    summary: wf?.summary,
+    memberCount,
+  });
+  const reasonText = failure.text || t(WORKFLOW_FAILURE_MISSING_KEY);
+  const headerExpanded = isWorkflowHeaderExpanded(cardState, failure.headerIntent);
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
   const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
@@ -2333,10 +2459,12 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
     return t('workflowAgents', { n: render.total });
   };
 
-  /** 卡头胶囊：进度态补「N 个子代理」，结局态补「N 个阶段」。 */
+  /** 卡头胶囊：进度态补「N 个子代理」；只有实际渲染了阶段行时才补「N 个阶段」。
+   *  0 成员时阶段行整批不渲染，再报「N 个阶段」会让卡头与内容区互相打脸。 */
+  const phaseText = phaseCount > 0 ? ` · ${t('workflowPhases', { n: phaseCount })}` : '';
   const headerCount = summary.kind === 'progress'
-    ? `${countText(summary)} · ${t('workflowAgents', { n: summary.total })} · ${t('workflowPhases', { n: phases.length })}`
-    : `${countText(summary)} · ${t('workflowPhases', { n: phases.length })}`;
+    ? `${countText(summary)} · ${t('workflowAgents', { n: summary.total })}${phaseText}`
+    : `${countText(summary)}${phaseText}`;
 
   /** 阶段行计数（同一口径）：运行态 `2/3`、终态该阶段结局分解。终态恒为 `N/N` 的旧式
    *  在阶段层面同样把失败算成完成 —— 卡头已如实分解，阶段行不得留旧口径。 */
@@ -2374,9 +2502,11 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
     openExecTranscript({ sessionId, msgId: msg.id, kind: 'workflow', agentId, label });
   // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅 **运行态且卡头下方确有
   // 分行内容**时才挂 card-sweep；终态（完成/失败/取消）一律不挂 —— 否则终态卡挂着持续游走的
-  // 金线，会被误读成「仍在运行」。门禁与「下方是否真有分行内容」同源 —— 阶段摘要行与用量行
-  // 都恒在卡头之下（阶段行随 `hasPhases` 恒渲染、不随卡级折叠消失），展开态则额外放出 step 列表。
-  const hasPhases = phases.length > 0;
+  // 金线，会被误读成「仍在运行」。门禁与「下方是否真有分行内容」同源：阶段行只在
+  // `memberCount > 0` 时渲染（`phaseCount` 即实际渲染的阶段数），0 成员时既有实现只留空态句、
+  // 不产阶段行，故不得再用 `phases.length` 把扫描线挂住。旧注释说「阶段行随 hasPhases 恒渲染」
+  // 对 Claude 预建的空阶段已失真。
+  const hasPhases = phaseCount > 0;
   const hasUsageStats = !!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0);
   // 统计行**只承载读数**（说明触发器已上提到卡头，见卡头条注释）：有读数才渲染该行，零读数
   // 时整行不渲染 —— 用户 2026-10-12 实拍报障「第二行信息为何是空的，只有后面一个信息图标」：
@@ -2388,15 +2518,12 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   const hasBottomContent = open || hasPhases || hasMetaRow;
   const showSweep = active && hasBottomContent;
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
-  const statusText =
-    msg.status === 'failed'
-      ? t('workflowFailed')
-      : msg.status === 'canceled'
-        ? t('workflowCanceled')
-        : t('workflowDone');
+  // 状态词走共享访问器：旧三元把 proposed 落进「已完成」，那是双端各写一份的直接后果。
+  const statusText = t(workflowStatusLabelKey(msg.status));
 
   return (
     <div
+      data-workflow-card="1"
       className={`overflow-hidden rounded-xl border transition-all duration-200 ${
         active
           ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
@@ -2412,25 +2539,23 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
       <div className={`flex w-full items-center gap-1 px-3.5 ${showSweep ? 'card-sweep' : ''}`}>
         <button
           type="button"
-          onClick={() => setWorkflowCardOpen(cardKey, !open)}
-          aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-2.5 py-2.5 text-left hover:bg-bg-hover/60 transition-colors"
+          data-workflow-header="1"
+          onClick={() => toggleWorkflowCardHeader(cardKey, failure.headerIntent)}
+          // 0 成员失败且连兜底串都没有时，卡头没有任何可兑现的内容：禁用而不是制造
+          // 「点了没变化」的死操作；`aria-expanded` 也无意义，故不挂。
+          disabled={failure.headerIntent === 'none'}
+          aria-expanded={failure.headerIntent === 'none' ? undefined : headerExpanded}
+          className="flex min-w-0 flex-1 items-center gap-2.5 py-2.5 text-left hover:bg-bg-hover/60 transition-colors disabled:cursor-default disabled:hover:bg-transparent"
         >
           {/* 左侧 24px 复合圆片 + 金色引力星轨与公转星芒（与 TaskCard 100% 同构，契约 29） */}
           <span
-            className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
-              active
-                ? 'ring-1 ring-accent/35 bg-accent/10'
-                : msg.status === 'failed'
-                  ? 'bg-err/10 text-err'
-                  : 'bg-bg-hover text-ink-faint'
-            }`}
+            className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${CARD_ICON_SLOT_CLASS[statusTone]}`}
             aria-hidden
           >
             <InfinityIcon
               size={13}
               strokeWidth={2.2}
-              className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}
+              className={CARD_ICON_CLASS[statusTone]}
             />
             {active && (
               <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
@@ -2487,7 +2612,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
           {/* 终态状态文字。运行态不挂文字：卡头 24px 圆片已有金色引力星轨 + 三颗公转星芒（契约 29），
               卡框金描边与底缘扫描线（契约 300）同为其在跑信号。终态无星轨，文字是唯一出口。 */}
           {!active && (
-            <span className={`shrink-0 text-[11.5px] ${msg.status === 'failed' ? 'text-err font-medium' : 'text-ink-faint'}`}>{statusText}</span>
+            <span className={`shrink-0 text-[11.5px] ${CARD_STATUS_CLASS[statusTone]}`}>{statusText}</span>
           )}
         </button>
 
@@ -2511,21 +2636,75 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
         )}
 
         {/* 展开/折叠箭头（行尾终极操作，置于最右端）：点击展开/收起卡片。
-            主卡头已暴露完整可访问性（aria-expanded 与键盘焦点），此处作为右缘对齐手柄，标 aria-hidden 避免无障碍重复报读 */}
-        <button
-          type="button"
-          onClick={() => setWorkflowCardOpen(cardKey, !open)}
-          aria-hidden="true"
-          tabIndex={-1}
-          className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
-        >
-          {open ? (
-            <ChevronDown size={13} className="shrink-0" />
-          ) : (
-            <ChevronRight size={13} className="shrink-0" />
-          )}
-        </button>
+            主卡头已暴露完整可访问性（aria-expanded 与键盘焦点），此处作为右缘对齐手柄，标 aria-hidden 避免无障碍重复报读。
+            方向必须跟「生效展开态」而不是卡级 `open`：0 成员失败卡的卡头翻的是失败原因，
+            绑 `open` 会让箭头朝下而 `aria-expanded=false`（契约 385）。无意图时不渲染箭头。 */}
+        {failure.headerIntent !== 'none' && (
+          <button
+            type="button"
+            data-workflow-header-arrow="1"
+            data-expanded={headerExpanded}
+            onClick={() => toggleWorkflowCardHeader(cardKey, failure.headerIntent)}
+            aria-hidden="true"
+            tabIndex={-1}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+          >
+            {headerExpanded ? (
+              <ChevronDown size={13} className="shrink-0" />
+            ) : (
+              <ChevronRight size={13} className="shrink-0" />
+            )}
+          </button>
+        )}
       </div>
+
+      {/* 失败原因块：位于卡头与 meta/阶段列表之间，**在内容滚动容器之外**，也不随卡级
+          `open` 消失 —— 它回答的是「这张卡为什么失败」，属于卡头级信息而不是列表明细。
+          中性底衬、无红框、无扫描线（契约 81/300）：失败信号由卡头红 ∞ 与标题色承担。 */}
+      {failure.show && (
+        <div data-workflow-failure="1" className="border-t border-line/60 bg-bg-canvas/20 px-3.5 py-2">
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-err">
+              <CircleAlert size={10} aria-hidden />
+              {t('workflowFailureReason')}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              {failure.text && (
+                <button
+                  type="button"
+                  aria-expanded={cardState.reasonOpen}
+                  aria-controls={wfFailureId}
+                  onClick={() => toggleWorkflowCardHeader(cardKey, 'reason')}
+                  className="rounded px-1.5 py-0.5 text-[10.5px] text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                >
+                  {cardState.reasonOpen ? t('collapse') : t('expand')}
+                </button>
+              )}
+              {failure.text && (
+                <Tip content={isCopied('reason') ? t('copied') : t('workflowCopyReason')}>
+                  <button
+                    type="button"
+                    aria-label={t('workflowCopyReason')}
+                    onClick={() => void copy(failure.text, 'reason')}
+                    className="flex h-6 w-6 items-center justify-center rounded text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                  >
+                    {isCopied('reason') ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
+                  </button>
+                </Tip>
+              )}
+            </div>
+          </div>
+          <div
+            id={wfFailureId}
+            data-workflow-failure-body="1"
+            className={`whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-soft ${
+              cardState.reasonOpen ? 'max-h-[240px] overflow-y-auto scroll-quiet' : 'line-clamp-2'
+            }`}
+          >
+            {reasonText}
+          </div>
+        </div>
+      )}
 
       {/* 卡级折叠**只收起 step 列表** —— 用量行、阶段摘要行（阶段标题 + 计数）与底部结论
           摘要**恒在**。用户 2026-10-09 实测的卡就是这个形态（折叠态下箭头朝右、三行阶段
@@ -2585,10 +2764,13 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
         className="max-h-[440px] overflow-y-auto border-t border-line/60 bg-bg-panel/40 pl-3.5 pr-2.5 py-2.5 space-y-3 scroll-quiet [scrollbar-gutter:stable]"
         style={{ scrollbarGutter: 'stable' }}
       >
-        {!hasPhases && (
-          <div className="py-2 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
+        {/* 空态按生命周期分流（`workflowEmptyStateKey`）：终态零成员不再显示「等待子代理…」；
+            判据看成员总数而不是阶段数 —— Claude 预建的 `agents: []` 空阶段曾让阶段行门禁为真，
+            导致 0 成员卡既不显示空态句、又渲染一个「Phase 1」空阶段头。 */}
+        {memberCount === 0 && (
+          <div className="py-2 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(msg.status))}</div>
         )}
-        {phases.map((phase, phaseIdx) => {
+        {phaseCount > 0 && phases.map((phase, phaseIdx) => {
           const totalAgents = phase.agents.length;
           const runningAgents = phase.agents.filter((a) => a.state === 'running').length;
           const queuedAgents = phase.agents.filter((a) => a.state === 'queued').length;
@@ -2839,147 +3021,20 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
           })}
 
         {/* 底部工作流全局结论/摘要卡片：与用户实测通过的形态一致 —— 它仍随卡级折叠收起
-            （长正文属明细；恒可见的是阶段标题与计数，不是结论全文）。 */}
-        {open && wf?.summary && (
-          <div className="mt-2 rounded-2xl border border-line/50 bg-bg-canvas/40 p-2">
+            （长正文属明细；恒可见的是阶段标题与计数，不是结论全文）。
+            正文只读 `failure.summaryText`：失败时引擎常把 summary 写成与 error 同值，直接渲染
+            `wf.summary` 会让原因在屏上出现两遍，纯空白 summary 还会留下一个只有标题的空块。 */}
+        {open && failure.summaryText && (
+          <div data-workflow-summary="1" className="mt-2 rounded-2xl border border-line/50 bg-bg-canvas/40 p-2">
             <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
               {t('subagentResult')}
             </div>
             <div className="max-h-60 overflow-y-auto scroll-quiet whitespace-pre-wrap font-sans text-[12px] leading-relaxed text-ink-soft">
-              {wf.summary}
+              {failure.summaryText}
             </div>
           </div>
         )}
       </div>
-    </div>
-  );
-}
-
-
-/** 花名册成员状态词 → 状态圆点配色（未知词一律中性；不译词面，词面原文展示）。 */
-function rosterStateColor(state: string | undefined): string {
-  const s = (state ?? '').toLowerCase();
-  if (s === 'running' || s === 'active') return 'text-accent';
-  if (s === 'busy' || s === 'waiting') return 'text-warn';
-  return 'text-ink-faint';
-}
-
-/** 花名册成员行（子代理 / 对等会话共用）：刚性列对齐，空列以 `—` 占位不塌缩。 */
-function RosterRow({ m }: { m: RosterMember }): JSX.Element {
-  const t = useT();
-  return (
-    <div className="flex items-center gap-2.5 py-1">
-      <RowIconSlot className={rosterStateColor(m.state)}>
-        <Circle size={9} />
-      </RowIconSlot>
-      {/* 主名：subagent → 角色名；peer → 会话名。truncate 但**绝不配 leading-none**（U4 守卫）。 */}
-      <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px] text-ink">{m.name}</span>
-      {/* ref 列：subagent → 引擎 id；peer → 6 位短引用。窄屏（<360px）隐藏。 */}
-      <span className="hidden w-[150px] shrink-0 truncate font-mono text-[10px] text-ink-faint min-[360px]:block">
-        {m.ref || <span className="opacity-20">—</span>}
-      </span>
-      {/* 状态列：peer 的模式词与状态并置（`busy · interactive`）。 */}
-      <span className="w-[96px] shrink-0 truncate text-[10.5px] text-ink-faint">
-        {m.mode && m.state ? `${m.state} · ${m.mode}` : m.state || <span className="opacity-20">—</span>}
-      </span>
-      {/* 年龄列：原文年龄串 + 「前」；缺失以 `—` 占位。 */}
-      <span className="w-[58px] shrink-0 text-right font-mono text-[10.5px] tabular-nums text-ink-faint">
-        {m.age ? t('teamAgeAgo', { n: m.age }) : <span className="opacity-20">—</span>}
-      </span>
-    </div>
-  );
-}
-
-/** Agent Team 花名册卡（claude 的 `ListAgents`）：把引擎的**纯文本花名册**解析成
- *  结构化只读视图（子代理 / 对等会话两段），复用 WorkflowCard 的设计语言。
- *
- *  与 WorkflowCard 的刻意差异：**不挂星轨** —— 星轨（`engine-orbit-ring`）是
- *  「有代理正在跑」的运行态语义（契约 29/300），花名册是快照、非在途。 */
-function TeamRosterCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
-  const t = useT();
-  const [open, setOpen] = useState(true);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
-  const roster = parseAgentRoster(msg.content?.text);
-  const subN = roster?.subagents.length ?? 0;
-  const peerN = roster?.peers.length ?? 0;
-  return (
-    <div
-      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
-        active ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]' : 'border-line bg-bg-panel/40'
-      }`}
-    >
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left hover:bg-bg-hover/60 transition-colors"
-      >
-        {/* 静态圆片（非运行态：花名册是快照，不挂星轨） */}
-        <span className="relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full bg-bg-hover text-ink-faint">
-          <Users size={12} />
-        </span>
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="truncate text-[13px] font-semibold leading-tight text-ink">
-            {roster?.sessionName ? `${t('teamRoster')} · ${roster.sessionName}` : t('teamRoster')}
-          </span>
-          <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">
-            {t('teamSubagents', { n: subN })} · {t('teamPeers', { n: peerN })}
-          </span>
-        </div>
-        {open ? (
-          <ChevronDown size={13} className="shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight size={13} className="shrink-0 text-ink-faint" />
-        )}
-      </button>
-      <Collapsible open={open}>
-        <div className="max-h-[440px] space-y-3 overflow-auto border-t border-line/60 bg-bg-panel/40 px-3.5 py-2.5 scroll-quiet">
-          {!roster && <div className="py-2 text-[11.5px] text-ink-faint">{active ? t('teamLoading') : t('teamEmpty')}</div>}
-          {roster && (
-            <>
-              {subN > 0 && (
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-soft">
-                    <span className="min-w-0 flex-1 truncate">{t('teamSectionSubagents')}</span>
-                    <span className="shrink-0 rounded-md bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">{subN}</span>
-                  </div>
-                  {roster.subagents.map((m, i) => (
-                    <RosterRow key={`s${i}`} m={m} />
-                  ))}
-                </div>
-              )}
-              {peerN > 0 && (
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-soft">
-                    <span className="min-w-0 flex-1 truncate">{t('teamSectionPeers')}</span>
-                    <span className="shrink-0 rounded-md bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">{peerN}</span>
-                  </div>
-                  {roster.peers.map((m, i) => (
-                    <RosterRow key={`p${i}`} m={m} />
-                  ))}
-                </div>
-              )}
-              {roster.extras.map((ex, i) => (
-                <div key={`e${i}`} className="space-y-0.5">
-                  <div className="flex items-center gap-2 py-1 text-[12px] font-semibold text-ink-soft">
-                    <span className="min-w-0 flex-1 truncate">{ex.title}</span>
-                    <span className="shrink-0 rounded-md bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">{ex.lines.length}</span>
-                  </div>
-                  {ex.lines.map((l, j) => (
-                    <div key={`e${i}-${j}`} className="pl-[22px] font-mono text-[10.5px] text-ink-faint">{l}</div>
-                  ))}
-                </div>
-              ))}
-              {roster.rawLines.length > 0 && (
-                <div className="space-y-0.5 pl-[22px] font-mono text-[10.5px] text-ink-faint/80">
-                  {roster.rawLines.map((l, i) => (
-                    <div key={`r${i}`} className="whitespace-pre-wrap break-words">{l}</div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      </Collapsible>
     </div>
   );
 }

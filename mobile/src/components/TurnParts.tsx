@@ -2,18 +2,27 @@
  * TurnParts — 回合过程/统计的移动端渲染（桌面 MessageList / MessageItem 像素级移植）：
  *  - ActivityWindow：BrandSpinner + activity-text 流光动词 + 步数·用时 + 扫描线 +
  *    尾部 3 行渐隐视窗（底部行严格 = 最新条目，思考行手风琴展开）；
- *  - ToolSummary：完成态单行摘要（Explored N files · M searches / Ran N commands），
- *    点开完整明细（Thought 行 / 工具行）；
+ *  - ToolSummary：完成态单行摘要（`@shared/toolPresentation.formatActivitySummary` 的
+ *    类别计数：Ran N commands · N files · N searches · N agent queries …），
+ *    点开完整明细（Thought 行 / 快照 ×N / 工具行）；
  *  - ThinkingBlock：流式中正文默认展开限高自动滚底，结束自动折叠成 Thought for Ns；
  *  - WorkedForRow：已结束回合总折叠行 + 通宽分隔线；
  *  - TurnStats：复制结论/回答 + 信息卡 + ↑↓·t/s·用时统计。
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, useCallback } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 
-import { agentMessageDetail, isUserStoppedTurn, parseAgentRoster, toolLabel, type GroupEntryOf, type RosterMember, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import { agentMessageDetail, collapseSnapshotRuns, isUserStoppedTurn, toolLabel, type CollapsedRow, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import {
+  activityCategoryOf,
+  activityLeadKind,
+  assertNever,
+  formatActivitySummary,
+  summarizeActivity,
+  toolPresentationOf,
+} from '@shared/toolPresentation';
 import { orbitStarPath } from '@shared/starGlyphs';
-import type { RemoteMessage, RemoteMessageBody, RemoteTurnUsageCost, RemoteWorkflowAgentTranscript, RemoteWorkflowPhaseView } from '../rpc/protocol';
+import type { RemoteMessage, RemoteTurnUsageCost, RemoteWorkflowAgentTranscript, RemoteWorkflowPhaseView } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
 export type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
@@ -38,14 +47,24 @@ import {
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import {
   getWorkflowCardState,
+  isWorkflowHeaderExpanded,
   isWorkflowPhaseVisible,
   setWorkflowAgentOpen,
-  setWorkflowCardOpen,
   subscribeWorkflowCardState,
+  toggleWorkflowCardHeader,
   toggleWorkflowPhase,
   workflowCardKey,
   type WorkflowCardExpansion,
 } from '@shared/workflowCardState';
+import {
+  isWorkflowStatusActive,
+  workflowEmptyStateKey,
+  workflowStatusLabelKey,
+  workflowStatusTone,
+  type WorkflowStatusTone,
+} from '@shared/workflowStatus';
+import { WORKFLOW_FAILURE_MISSING_KEY, workflowFailureView } from '@shared/workflowFailure';
+import { workflowMemberTally } from '@shared/workflowMembers';
 import { isLongSubagentBody, isReceiptRowRedundant, isSummaryRedundantByTranscript, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
@@ -58,69 +77,19 @@ import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { Md } from './MdBody';
 import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
-import { isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
 import { client, useRemoteStore } from '../store/remoteStore';
-import { useSessionId, useMessageBodyFetcher, useWorkflowTranscriptFetcher } from './sessionScope';
+import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
+// 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
+import { hasBody, useMessageBody } from './useToolBody';
+import { SkillProposalCard } from './SkillProposalCard';
 
-// ------------------------------------------------- 工具卡大正文按需拉取
-
-/** 工具卡「大正文」的按需取回：投影对终态超阈值的 detail/command/子代理过程流只带
- *  `*Deferred` 标记（见主进程 settingsProjection 的 REMOTE_BODY_INLINE_MAX），
- *  展开时经 `session.messageBody` 取回全文并缓存。
- *
- *  **fetch-then-open**：点按后先取数、到位再展开 —— 展开区内不做「先占位再填」，
- *  否则占位高度不可能等于真实内容高，到达时必然二次长高（正是用户点名的抖动类）。
- *  loading 期间只把**既有固定尺寸槽位**（chevron 12px / 卡头图标圈 24px）的内容
- *  换成 spinner，DOM 结构与几何零变化。
- *
- *  不预取：任何无手势回填都会改变已渲染卡的高度，可能顶动正在阅读的视口。 */
-function useMessageBody(msg: ToolCallMsg): { body: RemoteMessageBody | undefined; loading: boolean; ensure: () => Promise<boolean> } {
-  const sessionId = useSessionId();
-  // 泳道（赛马）覆盖成 race.messageBody：角色会话带 raceId，会话面守卫会拒。
-  const laneFetch = useMessageBodyFetcher();
-  const [loading, setLoading] = useState(false);
-  // 只订阅本条消息的缓存槽位：别的卡取回正文不会让本卡重渲染。
-  const body = useRemoteStore((s) => (sessionId ? s.messageBodies[`${sessionId}:${msg.id}`] : undefined));
-  const ensure = async (): Promise<boolean> => {
-    if (body) return true;
-    if (laneFetch) {
-      setLoading(true);
-      try {
-        return await laneFetch(msg.id);
-      } finally {
-        setLoading(false);
-      }
-    }
-    if (!sessionId) return false;
-    setLoading(true);
-    try {
-      return await useRemoteStore.getState().loadMessageBody(sessionId, msg.id);
-    } finally {
-      setLoading(false);
-    }
-  };
-  return { body, loading, ensure };
-}
-
-/** 展开性判据的统一口径：值已内联 → 有；未内联但带 deferred 标记 → 有（需取回）。
- *  消费端永不感知阈值，只看 `!!值 || !!标记`。 */
-const hasBody = (value: unknown, deferred: true | undefined): boolean => !!value || !!deferred;
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'folderOpen' | 'layers' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize' | 'users'; size?: number; className?: string }): JSX.Element {
+export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'folderOpen' | 'layers' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number; className?: string }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
     chevL: <path d="m15 18-6-6 6-6" />,
-    // lucide Users 同路径（Agent Team 花名册卡）
-    users: (
-      <>
-        <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-        <circle cx="9" cy="7" r="4" />
-        <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-        <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-      </>
-    ),
     // lucide Maximize2 同路径（子代理过程流放大入口）
     maximize: (
       <>
@@ -483,8 +452,12 @@ export function ThinkingBlock({
 // ------------------------------------------------------------- 工具行
 
 /** 活动窗/明细内的工具紧凑行（20px）：3px 刻度（self-center 对齐）
- *  + 动词（进行中 activity-text 流光）+ mono 对象 + failed/canceled 尾注。 */
-export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolean }): JSX.Element {
+ *  + 动词（进行中 activity-text 流光）+ mono 对象 + failed/canceled 尾注。
+ *
+ *  **纯知情、不可展**（含 ListAgents）：活动窗是 3 行定高视窗，内联展开会把高度打穿；
+ *  花名册的展开入口在组终态后的摘要展开（`ToolSummary` → `ToolLine`），或该 line 工具
+ *  单独成行时（`CollapsedRow`）。 */
+export function ToolRow({ msg, inWindow, repeat }: { msg: ToolCallMsg; inWindow?: boolean; repeat?: number }): JSX.Element {
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
@@ -526,16 +499,45 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
           canceled
         </span>
       )}
+      {/* 同签名快照折叠计数（活动窗紧凑行；完整展开在原位 ToolSummary）。 */}
+      {repeat != null && repeat > 1 && (
+        <span className="ml-auto shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+          ×{repeat}
+        </span>
+      )}
     </div>
   );
 }
 
 // ------------------------------------------------- 独立工具明细（展开瀑布流）
 
-/** 动态工作流（Claude Code Workflow）工具判定（桌面 isWorkflowTool 同口径）。 */
-function isWorkflowTool(msg: ToolCallMsg): boolean {
-  return msg.toolKind === 'workflow' || (msg.toolName ?? '').toLowerCase() === 'workflow';
-}
+// 工作流卡的三张 tone → className 表：状态语义（谁该红、谁该转圈）由
+// `@shared/workflowStatus` 唯一决定，端内只负责把它翻译成手机端的样式 token。
+// 此前这里直接写 `msg.status === 'failed' ? ...`，与桌面各自一份，改一处必漏一处；
+// 现在卡片内不允许再出现任何 status 字面量分流（契约 202/206）。
+const CARD_ICON_SLOT_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'ring-1 ring-accent/35 bg-accent/10',
+  attention: 'bg-bg-hover text-ink-faint',
+  done: 'bg-bg-hover text-ink-faint',
+  failed: 'bg-err/10 text-err',
+  neutral: 'bg-bg-hover text-ink-faint',
+};
+
+const CARD_ICON_CLASS: Record<WorkflowStatusTone, string> = {
+  running: 'text-accent',
+  attention: 'text-ink-faint',
+  done: 'text-ink-faint',
+  failed: 'text-err',
+  neutral: 'text-ink-faint',
+};
+
+const CARD_STATUS_CLASS: Record<WorkflowStatusTone, string> = {
+  running: '',
+  attention: 'text-ink-faint',
+  done: 'text-ink-faint',
+  failed: 'text-err font-medium',
+  neutral: 'text-ink-faint',
+};
 
 /** 动态工作流聚合卡（桌面 WorkflowCard 手机口径）：一次 Workflow 工具调用下的大量子代理
  *  按 phase 分组展示，不拆成几十张 TaskCard。数据经主进程 toRemoteWorkflowView 投影
@@ -554,6 +556,11 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
   );
   const getSnapshot = useCallback((): WorkflowCardExpansion => getWorkflowCardState(cardKey), [cardKey]);
   const cardState = useSyncExternalStore(subscribe, getSnapshot);
+  // 复制反馈与原因块 id 无条件顶层执行（契约 389）：失败原因块只在 failed 时渲染，
+  // 但它下面没有 early return，Hook 顺序在每次渲染里恒定。
+  const { isCopied, copy } = useCopyFeedback();
+  // 同一张卡可能同时挂在主消息流与抽屉里（`useId` 保证两份 DOM id 不撞）。
+  const wfFailureId = useId();
   // 卡级折叠只收起 step 列表，阶段摘要行恒可见（阶段标题与计数永远在屏上）。
   // 阶段开合与可见性一律经共享谓词读取（`isWorkflowPhaseVisible` / `toggleWorkflowPhase`），
   // 端内不再自己拼 `open && !phaseCollapsed[...]` —— 双端各拼一份正是「要点两下」那类分叉的温床。
@@ -594,9 +601,18 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
     scroller.scrollTop = scroller.scrollHeight;
   }, [descOpen]);
   const wf = msg.workflow;
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  // 在途判据与状态语义一律走共享访问器：端内再写一份三元就是 failed 在两端变成
+  // 「转圈」与「已完成」两种结论的根因（契约 202/206）。
+  const active = isWorkflowStatusActive(msg.status);
+  const statusTone = workflowStatusTone(msg.status);
   const phases = wf?.phases ?? [];
-  const agentsTotal = wf?.agentsTotal ?? phases.reduce((n, p) => n + p.agents.length, 0);
+  // 成员数与「实际会渲染的阶段数」只有共享件一份归一：端内各写 `?? 求和` + `Math.max`
+  // 时，任一端改一处就会让空态、卡头计数与失败原因块对「这张卡有没有成员」给出不同结论
+  // —— Claude 预建 `{ title, agents: [] }` 的空阶段正是这种分叉的入口。
+  const { agentsTotal, memberCount, phaseCount } = workflowMemberTally({
+    agentsTotal: wf?.agentsTotal,
+    phases,
+  });
   const agentsDone =
     wf?.agentsDone ??
     phases.reduce(
@@ -616,6 +632,18 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
   // `{已落地}/{总数}`，而「已落地」把 failed/cancelled 一并计入分子 ⇒ run 结束时失败成员照样
   // 进分子，卡头 `41/41` 与「已完成」并排读出来就是「41 个全成功」（用户 2026-10-07 报障）。
   const summary = workflowSummaryRender({ active, agentsDone, agentsTotal, phases });
+  // 失败视图：清洗 `<tool_use_error>`、识别引擎内部兜底串、error 回落 summary、
+  // 同文摘要去重与卡头点击意图全部在共享件里判一次；端内不得再读 `wf.error/summary`。
+  const failure = workflowFailureView({
+    status: msg.status,
+    error: wf?.error,
+    summary: wf?.summary,
+    memberCount,
+  });
+  const reasonText = failure.text || t(WORKFLOW_FAILURE_MISSING_KEY);
+  // 箭头 / aria-expanded 必须反映**此刻真正生效的展开态**：失败原因与 step 列表是两个
+  // 不同的可见性来源，各写一份就会出现「箭头朝下但内容是收起的」。
+  const headerExpanded = isWorkflowHeaderExpanded(cardState, failure.headerIntent);
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
   const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
@@ -641,12 +669,8 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
     phases: [phase],
   }));
   // 运行态不出文字（星轨即信号，见卡头注释），故本式只在终态被求值。
-  const statusText =
-    msg.status === 'failed'
-      ? t('workflowFailed')
-      : msg.status === 'canceled'
-        ? t('workflowCanceled')
-        : t('workflowDone');
+  // 状态词由共享件给键：proposed 是「排队中」而不是旧三元的「已完成」。
+  const statusText = t(workflowStatusLabelKey(msg.status));
   // 1s 走针（契约 273 / 双端同构）：仅运行态挂定时器、终态不跑，卸载清理；Hook 无条件顶层。
   // 与桌面 WorkflowCard 同口径 —— 引擎只在 workflow_agent 帧到达时刷新时间戳，帧间会冻结
   // （用户报障「时间怎么是跳变的」）。run 起点取 msg.createdAt（落库字段，重挂载后仍在）。
@@ -733,10 +757,10 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
   }, [execAgent, msg.id, sessionId, laneWfFetch]);
   const execView = execData && execAgent && execData.forId === execAgent.id ? execData.data : null;
   // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅**运行态且卡头下方确有
-  // 分行内容**时才挂；终态一律不挂，防误导「仍在运行」。门禁与「下方是否真有分行内容」同源 ——
-  // 阶段摘要行与用量行都恒在卡头之下（阶段行随 `hasPhases` 恒渲染、不随卡级折叠消失），
-  // 展开态则额外放出 step 列表。旧式写 `open || 用量`，在折叠且无用量时会漏挂一条本该有的线。
-  const hasPhases = phases.length > 0;
+  // 分行内容**时才挂；终态一律不挂，防误导「仍在运行」。阶段行只在 `memberCount > 0` 时渲染
+  // （`phaseCount` 即实际渲染的阶段数），0 成员时预建空阶段不产下行，故不得再用
+  // `phases.length` 把扫描线挂住；旧注释说「阶段行随 hasPhases 恒渲染」已失真。
+  const hasPhases = phaseCount > 0;
   const hasUsageStats = !!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0 || liveMsRef.current > 0);
   // 统计行**只承载读数**（说明触发器已上提到卡头，见卡头条注释）：有读数才渲染该行，
   // 零读数整行不渲染 —— 用户 2026-10-12 实拍报障「第二行信息为何是空的，只有后面一个
@@ -748,6 +772,7 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
 
   return (
     <div
+      data-workflow-card="1"
       className={`overflow-hidden rounded-xl border transition-all duration-200 ${
         active
           ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
@@ -762,28 +787,26 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
       <div className={`flex w-full items-center gap-0.5 px-2.5 ${showSweep ? 'card-sweep' : ''}`}>
         <button
           type="button"
+          data-workflow-header="1"
+          disabled={failure.headerIntent === 'none'}
           onClick={() => {
+            // 禁用的卡头不再发触觉：没有可兑现的意图却震动一下，等于告诉用户「有反应」。
+            if (failure.headerIntent === 'none') return;
             haptics.impact('light');
-            setWorkflowCardOpen(cardKey, !open);
+            toggleWorkflowCardHeader(cardKey, failure.headerIntent);
           }}
-          aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-2.5 px-1 py-2.5 text-left"
+          aria-expanded={failure.headerIntent === 'none' ? undefined : headerExpanded}
+          className="flex min-w-0 flex-1 items-center gap-2.5 px-1 py-2.5 text-left disabled:cursor-default"
         >
           {/* 左侧 24px 复合圆片 + 金色引力星轨与公转星芒（与 TaskCard 100% 同构，契约 29） */}
           <span
-            className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
-              active
-                ? 'ring-1 ring-accent/35 bg-accent/10'
-                : msg.status === 'failed'
-                  ? 'bg-err/10 text-err'
-                  : 'bg-bg-hover text-ink-faint'
-            }`}
+            className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${CARD_ICON_SLOT_CLASS[statusTone]}`}
             aria-hidden
           >
             <Infinity
               size={13}
               strokeWidth={2.2}
-              className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}
+              className={CARD_ICON_CLASS[statusTone]}
             />
             {active && (
               <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
@@ -840,7 +863,7 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
           {/* 终态状态文字。运行态不挂文字：左侧 24px 圆片已有金色引力星轨 + 公转星芒（契约 29），
               卡框金描边与底缘扫描线（契约 300）同为其在跑信号。终态无星轨，文字是唯一出口。 */}
           {!active && (
-            <span className={`shrink-0 text-[11.5px] ${msg.status === 'failed' ? 'text-err font-medium' : 'text-ink-faint'}`}>{statusText}</span>
+            <span className={`shrink-0 text-[11.5px] ${CARD_STATUS_CLASS[statusTone]}`}>{statusText}</span>
           )}
         </button>
 
@@ -863,21 +886,82 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
           </button>
         )}
 
-        {/* 展开/折叠箭头（行尾终极操作，置于最右端）：点击展开/收起卡片。
-            主卡头已暴露完整可访问性（aria-expanded 与手势响应），此处作为右缘对齐手柄，标 aria-hidden 避免无障碍重复报读 */}
-        <button
-          type="button"
-          onClick={() => {
-            haptics.impact('light');
-            setWorkflowCardOpen(cardKey, !open);
-          }}
-          aria-hidden="true"
-          tabIndex={-1}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-ink-faint transition-colors active:opacity-70"
-        >
-          <Ic name={open ? 'chevD' : 'chevR'} size={12} className="shrink-0" />
-        </button>
+        {/* 展开/折叠箭头（行尾终极操作，置于最右端）：与卡头共用同一意图迁移。
+            箭头方向取「此刻真正生效的展开态」；没有可兑现意图（`headerIntent === 'none'`）
+            时不渲染箭头 —— 画一个点了不动的手柄比没有手柄更糟。
+            主卡头已暴露完整可访问性（aria-expanded 与手势响应），此处标 aria-hidden 避免重复报读 */}
+        {failure.headerIntent !== 'none' && (
+          <button
+            type="button"
+            data-workflow-header-arrow="1"
+            data-expanded={headerExpanded}
+            onClick={() => {
+              haptics.impact('light');
+              toggleWorkflowCardHeader(cardKey, failure.headerIntent);
+            }}
+            aria-hidden="true"
+            tabIndex={-1}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-ink-faint transition-colors active:opacity-70"
+          >
+            <Ic name={headerExpanded ? 'chevD' : 'chevR'} size={12} className="shrink-0" />
+          </button>
+        )}
       </div>
+
+      {/* 失败原因块：位于卡头与 meta 行之间，**在 `max-h-[380px]` 内容滚动容器之外** ——
+          失败原因不该随内容区一起滚走。中性底衬、无红框（契约 81）。
+          0 成员与有成员共用同一块：前者是「为什么一个都没起来」的唯一答案。 */}
+      {failure.show && (
+        <div data-workflow-failure="1" className="border-t border-line/60 bg-bg-canvas/20 px-3 py-2">
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-err">
+              <CircleAlert size={10} aria-hidden />
+              {t('workflowFailureReason')}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              {failure.text && (
+                <button
+                  type="button"
+                  aria-expanded={cardState.reasonOpen}
+                  aria-controls={wfFailureId}
+                  onClick={() => {
+                    haptics.impact('light');
+                    toggleWorkflowCardHeader(cardKey, 'reason');
+                  }}
+                  className="flex h-7 items-center rounded-lg px-2 text-[11px] text-ink-faint transition-colors active:bg-bg-hover"
+                >
+                  {cardState.reasonOpen ? t('collapse') : t('expand')}
+                </button>
+              )}
+              {failure.text && (
+                <button
+                  type="button"
+                  aria-label={t('workflowCopyReason')}
+                  // 触觉只由 useCopyFeedback 发声（成功/失败各一次 notification）：
+                  // 同一动作再叠 impact 是双震动、没有信息增量（契约 176 已由 Hook 兑现）。
+                  onClick={() => void copy(failure.text, 'reason')}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-faint transition-colors active:bg-bg-hover"
+                >
+                  <Ic
+                    name={isCopied('reason') ? 'check' : 'copy'}
+                    size={12}
+                    className={isCopied('reason') ? 'text-ok' : undefined}
+                  />
+                </button>
+              )}
+            </div>
+          </div>
+          <div
+            id={wfFailureId}
+            data-workflow-failure-body="1"
+            className={`whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-soft ${
+              cardState.reasonOpen ? 'max-h-[200px] overflow-y-auto scroll-quiet' : 'line-clamp-2'
+            }`}
+          >
+            {reasonText}
+          </div>
+        </div>
+      )}
 
       {/* 聚合用量行（**纯读数行**）：有读数才渲染、零读数整行不渲染。说明触发器不在这里
           （已在卡头，见卡头条注释）—— 它若挂本行，零读数时本行就只剩一个右端图标、
@@ -934,8 +1018,9 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
         className="max-h-[380px] overflow-y-auto border-t border-line/60 bg-bg-panel/40 pl-3 pr-2 py-2 space-y-2 scroll-quiet scrollbar-stable [scrollbar-gutter:stable]"
         style={{ scrollbarGutter: 'stable' }}
       >
-        {!hasPhases && <div className="py-1 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>}
-        {phases.map((phase, phaseIdx) => {
+        {memberCount === 0 && <div className="py-1 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(msg.status))}</div>}
+        {/* 0 成员时连预建的空阶段头也不渲染：`Phase 1 0/0` 对用户是纯噪声，空态句已说明。 */}
+        {phaseCount > 0 && phases.map((phase, phaseIdx) => {
           // 阶段多状态细分判据：
           // - isPhaseRunning：活跃卡中存在 running 子代理，折叠态与展开态均由金边/微背景/BrandSpinner 强显
           // - isPhaseQueued：活跃卡中无 running 但有 queued 子代理在候命
@@ -1205,14 +1290,16 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
           })}
 
         {/* 底部工作流全局结论/摘要卡片：与用户实测通过的形态一致 —— 它仍随卡级折叠收起
-            （长正文属明细；恒可见的是阶段标题与计数，不是结论全文）。 */}
-        {open && wf?.summary && (
-          <div className="mt-2 rounded-2xl border border-line/50 bg-bg-canvas/40 p-2">
+            （长正文属明细；恒可见的是阶段标题与计数，不是结论全文）。
+            正文只读共享清洗后的 `summaryText`：同文摘要与引擎内部兜底串已在共享层清空，
+            这里不再直接读 `wf.summary`（否则失败原因会在同屏出现两遍）。 */}
+        {open && failure.summaryText && (
+          <div data-workflow-summary="1" className="mt-2 rounded-2xl border border-line/50 bg-bg-canvas/40 p-2">
             <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
               {t('subagentResult')}
             </div>
             <div className="max-h-60 overflow-y-auto scroll-quiet whitespace-pre-wrap font-sans text-[11.5px] leading-relaxed text-ink-soft">
-              {wf.summary}
+              {failure.summaryText}
             </div>
           </div>
         )}
@@ -1493,166 +1580,34 @@ function MonitorCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   );
 }
 
-/** 独立工具分派（桌面 ToolCallItem 手机口径）：task → TaskCard（子代理高科技卡片）；
- *  execute → ShellCard（命令卡带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
+/** 独立工具分派（桌面 ToolCallItem 手机口径）：分派类别一律走
+ *  `@shared/toolPresentation.toolPresentationOf`（双端唯一真源），端内不再写
+ *  isWorkflowTool / isTaskTool / isTeamRosterTool 这类本地判定。
+ *  ListAgents 不再是独立卡：它归类为 `line`，落 ToolLine（活动组内同理）。 */
 export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
-  if (msg.monitor) return <MonitorCard msg={msg} />;
-  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
-  if (isTeamRosterTool(msg)) return <TeamRosterCard msg={msg} />;
-  if (msg.toolKind === 'review') return <ReviewCard msg={msg} />;
-  if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
-    return <CompactionCard title={msg.title} status={msg.status} />;
+  const presentation = toolPresentationOf(msg);
+  switch (presentation) {
+    case 'skillProposal':
+      return <SkillProposalCard msg={msg} />;
+    case 'monitor':
+      return <MonitorCard msg={msg} />;
+    case 'workflow':
+      return <WorkflowCard msg={msg} />;
+    case 'review':
+      return <ReviewCard msg={msg} />;
+    case 'compact':
+      return <CompactionCard title={msg.title} status={msg.status} />;
+    case 'task':
+      return <TaskCard msg={msg} />;
+    case 'edit':
+      return <EditCard msg={msg} />;
+    case 'shell':
+      return <ShellCard msg={msg} />;
+    case 'line':
+      return <ToolLine msg={msg} />;
   }
-  if (msg.toolKind === 'task' || msg.task) return <TaskCard msg={msg} />;
-  if (msg.toolKind === 'edit') return <EditCard msg={msg} />;
-  if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
-  return <ToolLine msg={msg} />;
-}
-
-/** Agent Team 花名册（claude 的 `ListAgents`）判定：结果为纯文本花名册，单独成卡。 */
-function isTeamRosterTool(msg: ToolCallMsg): boolean {
-  return (msg.toolName ?? '').toLowerCase() === 'listagents';
-}
-
-/** 花名册成员状态词 → 状态圆点配色（未知词一律中性；词面原文展示，不译）。 */
-function rosterStateColor(state: string | undefined): string {
-  const s = (state ?? '').toLowerCase();
-  if (s === 'running' || s === 'active') return 'var(--accent)';
-  if (s === 'busy' || s === 'waiting') return 'var(--warn)';
-  return 'var(--ink-faint)';
-}
-
-/** 花名册成员行（子代理 / 对等会话共用）：刚性列对齐，空列以 `—` 占位不塌缩。
- *  移动端窄屏：ref 列在 <360px 隐藏，主名优先截断（契约 111）。 */
-function RosterRow({ m }: { m: RosterMember }): JSX.Element {
-  const t = useT();
-  return (
-    <div className="flex items-center gap-2.5 py-1">
-      <RowIconSlot style={{ color: rosterStateColor(m.state) }}>
-        <Circle size={9} />
-      </RowIconSlot>
-      {/* 主名：truncate 但**绝不配 leading-none**（U4 守卫）。 */}
-      <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px] text-ink">{m.name}</span>
-      <span className="hidden w-[150px] shrink-0 truncate font-mono text-[10px] text-ink-faint min-[360px]:block">
-        {m.ref || <span className="opacity-20">—</span>}
-      </span>
-      <span className="w-[92px] shrink-0 truncate text-[10.5px] text-ink-faint">
-        {m.mode && m.state ? `${m.state} · ${m.mode}` : m.state || <span className="opacity-20">—</span>}
-      </span>
-      <span className="w-[54px] shrink-0 text-right font-mono text-[10.5px] tabular-nums text-ink-faint">
-        {m.age ? t('teamAgeAgo', { n: m.age }) : <span className="opacity-20">—</span>}
-      </span>
-    </div>
-  );
-}
-
-/** Agent Team 花名册卡（claude 的 `ListAgents`）：解析引擎的纯文本花名册成结构化
- *  只读视图。移动端**必须处理 `detailDeferred`**（契约 225）：终态且超阈值时
- *  `detail` 不下发，只带 deferred 标记 —— 此时点按卡头经 `useMessageBody` 取回后渲染。
- *
- *  与 WorkflowCard 的刻意差异：**不挂星轨**（花名册是快照，非「有代理正在跑」）。 */
-function TeamRosterCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
-  const t = useT();
-  const [open, setOpen] = useState(true);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
-  // 正文可能未随帧（detailDeferred）：先按「有正文」渲染，点按卡头取回后解析。
-  const { body, loading, ensure } = useMessageBody(msg);
-  const raw = msg.detail ?? body?.detail;
-  const roster = parseAgentRoster(raw);
-  const pending = !raw && hasBody(raw, msg.detailDeferred);
-  const subN = roster?.subagents.length ?? 0;
-  const peerN = roster?.peers.length ?? 0;
-  const onHead = (): void => {
-    haptics.impact('light');
-    if (!raw && hasBody(raw, msg.detailDeferred)) {
-      void ensure();
-      return;
-    }
-    setOpen(!open);
-  };
-  return (
-    <div
-      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
-        active ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]' : 'border-line bg-bg-panel/60'
-      }`}
-    >
-      <button
-        type="button"
-        onClick={onHead}
-        aria-expanded={open}
-        className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left"
-      >
-        <span className="relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full bg-bg-hover text-ink-faint">
-          {loading ? <BrandSpinner size={12} /> : <Ic name="users" size={12} />}
-        </span>
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="truncate text-[13px] font-semibold leading-tight text-ink">
-            {roster?.sessionName ? `${t('teamRoster')} · ${roster.sessionName}` : t('teamRoster')}
-          </span>
-          <span className="shrink-0 rounded-full bg-bg-active/70 px-2 py-0.5 font-mono text-[10.5px] tabular-nums text-ink-faint">
-            {t('teamSubagents', { n: subN })} · {t('teamPeers', { n: peerN })}
-          </span>
-        </div>
-        {open ? (
-          <Ic name="chevD" size={13} className="shrink-0 self-center text-ink-faint" />
-        ) : (
-          <Ic name="chevR" size={13} className="shrink-0 self-center text-ink-faint" />
-        )}
-      </button>
-      <Collapsible open={open}>
-        <div className="max-h-[380px] space-y-3 overflow-auto border-t border-line/60 bg-bg-panel/40 px-3 py-2 scroll-quiet">
-          {pending ? (
-            <div className="py-2 text-[11.5px] text-ink-faint">{t('teamRosterDeferred')}</div>
-          ) : !roster ? (
-            <div className="py-2 text-[11.5px] text-ink-faint">{active ? t('teamLoading') : t('teamEmpty')}</div>
-          ) : (
-            <>
-              {subN > 0 && (
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2 py-1 text-[11.5px] font-semibold text-ink-soft">
-                    <span className="min-w-0 flex-1 truncate">{t('teamSectionSubagents')}</span>
-                    <span className="shrink-0 rounded bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-ink-faint">{subN}</span>
-                  </div>
-                  {roster.subagents.map((m, i) => (
-                    <RosterRow key={`s${i}`} m={m} />
-                  ))}
-                </div>
-              )}
-              {peerN > 0 && (
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-2 py-1 text-[11.5px] font-semibold text-ink-soft">
-                    <span className="min-w-0 flex-1 truncate">{t('teamSectionPeers')}</span>
-                    <span className="shrink-0 rounded bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-ink-faint">{peerN}</span>
-                  </div>
-                  {roster.peers.map((m, i) => (
-                    <RosterRow key={`p${i}`} m={m} />
-                  ))}
-                </div>
-              )}
-              {roster.extras.map((ex, i) => (
-                <div key={`e${i}`} className="space-y-0.5">
-                  <div className="flex items-center gap-2 py-1 text-[11.5px] font-semibold text-ink-soft">
-                    <span className="min-w-0 flex-1 truncate">{ex.title}</span>
-                    <span className="shrink-0 rounded bg-bg-active/60 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-ink-faint">{ex.lines.length}</span>
-                  </div>
-                  {ex.lines.map((l, j) => (
-                    <div key={`e${i}-${j}`} className="pl-[22px] font-mono text-[10.5px] text-ink-faint">{l}</div>
-                  ))}
-                </div>
-              ))}
-              {roster.rawLines.length > 0 && (
-                <div className="space-y-0.5 pl-[22px] font-mono text-[10.5px] text-ink-faint/80">
-                  {roster.rawLines.map((l, i) => (
-                    <div key={`r${i}`} className="whitespace-pre-wrap break-words">{l}</div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      </Collapsible>
-    </div>
-  );
+  // 穷尽性守卫：新增 presentation 而这里漏接线 → typecheck 报错（不静默降级）。
+  return assertNever(presentation);
 }
 
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
@@ -2185,25 +2140,36 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
 /** 无框工具明细行（桌面 ToolLine 像素移植，摘要展开区/独立工具共用）：
  *  进行中 BrandSpinner / 完成态 3px 刻度 + 动词 + mono 对象 + 命中数 +
- *  failed/canceled 尾注；有输出正文时点击展开 `<pre>` 明细手风琴。 */
-export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
+ *  failed/canceled 尾注；有输出正文时点击展开 `<pre>` 明细手风琴。
+ *  `repeat` = 同签名快照折叠计数（默认不渲染）；`children` = 自定义展开体
+ *  （`SnapshotRun` 用它把被折叠的每条快照逐条渲染成 ToolLine）。 */
+export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?: number; children?: ReactNode }): JSX.Element {
+  const t = useT();
   const [open, setOpen] = useState(false);
+  // 正文取回失败（detailDeferred 且 ensure() 返回 false）：行尾占位，点按重试。
+  const [bodyError, setBodyError] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
-  const { verb, object } = toolLabel(msg);
-  const hasObject = !!object && object !== verb;
+  const hasCustomBody = children != null;
+  // 大正文未随帧时（detailDeferred）先按「有正文」渲染 chevron，点按取回后再展开。
+  const { body, loading, ensure } = useMessageBody(msg);
   // 代理间消息类（SendMessage / ListAgents）：结果是一行 JSON，展开区给人话化的
   // 「做了什么 + 对谁做」（同源见 @shared/turnFold；手机端结果正文在 `detail` 里）；
   // 解析不出时返回 undefined → 回退原文。
-  // 大正文未随帧时（detailDeferred）先按「有正文」渲染 chevron，点按取回后再展开。
-  const { body, loading, ensure } = useMessageBody(msg);
   // 代理间消息类的正文可能未随帧（detailDeferred）：**先取回再解析**，否则
   // agentMessageDetail 只看 msg.detail（defer 后恒 undefined）会落到原始 JSON 回退，
   // 展开区从「做了什么 + 对谁做」退化成人话化前的 JSON 原文。
+  // 标签也必须用「已取回的正文」重算 —— 否则 deferred 时 ListAgents 的计数永远出不来。
   // 末位 `?? raw` 保留既有「解析不出时原文照常进展开区（不吞原文）」语义。
   const rawDetail = msg.detail ?? body?.detail;
+  // 正文已到位（内联，或别的卡取回了同一 messageBody）时清掉失败占位，避免过期报错常驻。
+  useEffect(() => {
+    if (rawDetail) setBodyError(false);
+  }, [rawDetail]);
+  const { verb, object } = toolLabel({ ...msg, detail: rawDetail });
+  const hasObject = !!object && object !== verb;
   const effDetail = agentMessageDetail({ ...msg, detail: rawDetail }) ?? rawDetail;
-  const canExpand = hasBody(effDetail, msg.detailDeferred);
+  const canExpand = hasCustomBody || hasBody(effDetail, msg.detailDeferred);
   const matches = msg.matches;
   return (
     <div className="text-[13px]">
@@ -2211,13 +2177,19 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
         onClick={() => {
           if (!canExpand) return;
           haptics.impact('light');
+          if (hasCustomBody) {
+            setOpen(!open);
+            return;
+          }
           // 已内联（或已取回）→ 直接开合；未取回 → 先取数、到位再开（避免展开区二次长高）。
           if (open || effDetail) {
             setOpen(!open);
             return;
           }
+          setBodyError(false);
           void ensure().then((ok) => {
             if (ok) setOpen(true);
+            else setBodyError(true);
           });
         }}
         className={`flex w-full items-baseline gap-2 text-left ${canExpand ? '' : 'cursor-default'}`}
@@ -2266,6 +2238,18 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
             canceled
           </span>
         )}
+        {/* 同签名快照折叠计数：行尾等宽数字，默认不渲染（ToolLine 也被普通工具行直接使用）。 */}
+        {repeat != null && repeat > 1 && (
+          <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+            ×{repeat}
+          </span>
+        )}
+        {/* 正文按需取回失败：行尾占位（不静默 no-op），再次点按行即重试。 */}
+        {bodyError && !loading && (
+          <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--err)' }}>
+            {t('toolBodyUnavailable')}
+          </span>
+        )}
         {canExpand && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
             {/* loading 只替换既有 12px chevron 槽位的内容：DOM 结构与几何零变化。 */}
@@ -2273,13 +2257,17 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
           </span>
         )}
       </button>
-      <Collapsible open={open && !!effDetail}>
-        <pre
-          className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3.5 font-mono text-[11.5px] leading-5"
-          style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
-        >
-          {effDetail}
-        </pre>
+      <Collapsible open={open && (hasCustomBody || !!effDetail)}>
+        {hasCustomBody ? (
+          children
+        ) : (
+          <pre
+            className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3.5 font-mono text-[11.5px] leading-5"
+            style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
+          >
+            {effDetail}
+          </pre>
+        )}
       </Collapsible>
     </div>
   );
@@ -2876,6 +2864,32 @@ function ThinkReveal({ text, streaming }: { text: string; streaming: boolean }):
 
 // ------------------------------------------------------------- 工具活动组
 
+/** 同签名终态快照的折叠行（ListAgents ×N）：行 = 代表条目的 toolLabel + ×N + chevron；
+ *  展开后**逐条**渲染 ToolLine（每条各自持有展开态、各自按需取回正文）。
+ *  `repeat === 1` 时直接渲染普通 ToolLine，不引入额外层级。 */
+function SnapshotRun({ row }: { row: CollapsedRow<GroupEntry> }): JSX.Element {
+  const tools = row.entries.filter((e): e is ToolCallMsg => e.kind === 'tool_call');
+  const head = tools[0]!;
+  // 调用点只在 repeat > 1 时渲染本组件（repeat === 1 由调用方直接出 ToolLine），
+  // 故这里不再保留 `repeat === 1` 的死分支（桌面同件亦无）。
+  return (
+    <ToolLine msg={head} repeat={row.repeat}>
+      <div className="ml-[6px] mt-1 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
+        {tools.map((m, i) => (
+          <div key={m.id} className="flex items-start gap-2">
+            <span className="w-4 shrink-0 pt-[3px] text-right font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+              {i + 1}.
+            </span>
+            <div className="min-w-0 flex-1">
+              <ToolLine msg={m} />
+            </div>
+          </div>
+        ))}
+      </div>
+    </ToolLine>
+  );
+}
+
 export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element {
   const tools = group.entries.filter((e): e is ToolCallMsg => e.kind === 'tool_call');
   const active = group.entries.some((e) =>
@@ -2906,10 +2920,18 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
   // 取组内最后一个非空 groupSummary（按 id 归组，不受到达顺序影响）。
   const groupSummary = toolGroupSummary(group.entries);
 
+  // **先折叠、后开窗**：签名解析（含 parseAgentRoster）只随 entries 引用变化算一次；
+  // 活动窗每秒走针的重渲染直接消费 rows，不重算签名（契约 315）。
+  const rows = useMemo(() => collapseSnapshotRuns(group.entries), [group.entries]);
+  const counts = summarizeActivity(group.entries);
+  const lead = activityLeadKind(counts);
+
   if (active) {
     return (
       <ActivityWindow
         group={group}
+        rows={rows}
+        lead={lead}
         groupSummary={groupSummary}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
@@ -2917,26 +2939,66 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
     );
   }
 
-  // 已完成 → 单行摘要（桌面同款文案），点击展开完整历史。
-  const failed = tools.filter((m) => m.status === 'failed').length;
-  let summary: string;
-  if (group.gkind === 'shell') {
-    summary = `Ran ${tools.length} ${tools.length === 1 ? 'command' : 'commands'}`;
-  } else {
-    const files = tools.filter((m) => m.toolKind === 'read').length;
-    const searches = tools.length - files;
-    const parts: string[] = [];
-    if (files > 0) parts.push(`${files} ${files === 1 ? 'file' : 'files'}`);
-    if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'search' : 'searches'}`);
-    summary = `Explored ${parts.join(' · ')}`;
+  // 已完成分支优先级（「单行组」的关键是工具侧只剩一行，thinking 行不算）：
+  const toolRows = rows.filter((row) => row.entries[0]?.kind === 'tool_call');
+  const onlyToolRow = toolRows.length === 1 ? toolRows[0] : undefined;
+
+  // ① 纯快照单行组：工具侧恰好一行且 repeat > 1（可同时含 thinking 行）→ 不渲染组摘要，
+  //    组行直接是 `Listed … ×N`，不再套一层 `N agent queries`。
+  if (onlyToolRow && onlyToolRow.repeat > 1) {
+    return (
+      <div className="text-[13px]">
+        {rows.map((row) => {
+          const first = row.entries[0]!;
+          if (first.kind === 'thinking') {
+            return (
+              <div key={first.id}>
+                <ThinkRow
+                  msg={first}
+                  expanded={thinkOverrides[first.id] === true}
+                  onToggle={() => setThinkOverride(first.id, thinkOverrides[first.id] !== true)}
+                />
+              </div>
+            );
+          }
+          return <SnapshotRun key={first.id} row={row} />;
+        })}
+      </div>
+    );
   }
+
+  // ② 单条 line 工具（agent / other）：紧邻思考之后也不被「1 agent query」摘要吞掉。
+  if (tools.length === 1) {
+    const only = tools[0]!;
+    const category = activityCategoryOf(only);
+    if (toolPresentationOf(only) === 'line' && (category === 'agent' || category === 'other')) {
+      return (
+        <div className="text-[13px]">
+          {group.entries.map((e) =>
+            e.kind === 'thinking' ? (
+              <ThinkingBlock
+                key={e.id}
+                msg={e}
+                expanded={thinkOverrides[e.id] === true}
+                onExpandedChange={(next) => setThinkOverride(e.id, next)}
+              />
+            ) : (
+              <ToolLine key={e.id} msg={e} />
+            ),
+          )}
+        </div>
+      );
+    }
+  }
+
+  // ③ 其余 → 类别计数摘要（Ran / Explored / agent-only 无动词），展开按折叠行渲染。
   return (
     <ToolSummary
-      gkind={group.gkind}
-      summary={summary}
+      lead={lead}
+      summary={formatActivitySummary(counts)}
       groupSummary={groupSummary}
-      failed={failed}
-      entries={group.entries}
+      failed={counts.failed}
+      rows={rows}
       open={summaryOpen}
       onOpenChange={setSummaryOpen}
       thinkOverrides={thinkOverrides}
@@ -2946,14 +3008,19 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
 }
 
 /** 进行中活动窗：状态行 + 扫描线 + 渐隐历史视窗（1~3 行渐进、3 行封顶、
- *  底部对齐；折叠态只 render 最后 N 条 → 底部行严格 = 最新条目）。 */
+ *  底部对齐；折叠态只 render 最后 N 行 → 底部行严格 = 最新条目）。
+ *  行来自 `collapseSnapshotRuns` 的结果，窗口边界绝不把同一个 run 切成两行。 */
 function ActivityWindow({
   group,
+  rows,
+  lead,
   groupSummary,
   thinkOverrides,
   onThinkOverride,
 }: {
   group: ToolGroupItem;
+  rows: Array<CollapsedRow<GroupEntry>>;
+  lead: 'shell' | 'explore';
   groupSummary?: string;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
@@ -2968,16 +3035,18 @@ function ActivityWindow({
   // 避免 active 边界切换卸载本组件时丢失。
   const isThinkOpen = (id: string): boolean => thinkOverrides[id] === true;
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  const steps = group.entries.filter((e) => e.kind === 'tool_call').length;
-  const tail = group.entries.slice(-8);
-  const tailIds = new Set(tail.map((e) => e.id));
-  const openInTail = tail.some((e) => e.kind === 'thinking' && isThinkOpen(e.id));
+  // 步数按**工具条目**计（不是折叠行数）：`Listed ×N` 仍代表 N 次调用。
+  const steps = rows.reduce((n, row) => n + row.entries.filter((e) => e.kind === 'tool_call').length, 0);
+  const tail = rows.slice(-8);
+  const tailIds = new Set(tail.flatMap((row) => row.entries).map((e) => e.id));
+  const openInTail = tail.some((row) => row.entries.some((e) => e.kind === 'thinking' && isThinkOpen(e.id)));
   const windowRows = Math.min(tail.length, 3);
   const visibleTail = openInTail ? tail : tail.slice(-windowRows);
-  const rows = visibleTail.length;
-  const revealed = group.entries.filter(
-    (e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
-  );
+  const revealed = rows
+    .flatMap((row) => row.entries)
+    .filter(
+      (e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
+    );
 
   return (
     <div className="text-[13px]">
@@ -2985,8 +3054,8 @@ function ActivityWindow({
         <RowIconSlot>
           <BrandSpinner size={13} color="var(--accent)" />
         </RowIconSlot>
-        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={group.gkind === 'shell' ? 'Running' : 'Exploring'}>
-          {group.gkind === 'shell' ? 'Running' : 'Exploring'}
+        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={lead === 'shell' ? 'Running' : 'Exploring'}>
+          {lead === 'shell' ? 'Running' : 'Exploring'}
         </span>
         <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
           {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
@@ -3003,21 +3072,22 @@ function ActivityWindow({
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
-          height: openInTail ? undefined : rows * 20,
+          height: openInTail ? undefined : visibleTail.length * 20,
           WebkitMaskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
           maskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
         <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
-          {visibleTail.map((e) =>
-            e.kind === 'thinking' ? (
-              <div key={e.id}>
-                <ThinkRow msg={e} expanded={isThinkOpen(e.id)} onToggle={() => toggleThink(e.id)} />
+          {visibleTail.map((row) => {
+            const first = row.entries[0]!;
+            return first.kind === 'thinking' ? (
+              <div key={first.id}>
+                <ThinkRow msg={first} expanded={isThinkOpen(first.id)} onToggle={() => toggleThink(first.id)} />
               </div>
             ) : (
-              <ToolRow key={e.id} msg={e} inWindow />
-            ),
-          )}
+              <ToolRow key={first.id} msg={first} inWindow repeat={row.repeat} />
+            );
+          })}
         </div>
       </div>
       {/* 兜底：被展开的思考行滚出尾部视窗时，正文渲染到视窗下方 */}
@@ -3030,32 +3100,32 @@ function ActivityWindow({
 
 /** 完成态摘要行 + 完整明细瀑布流（桌面 ToolSummary 像素移植）：
  *  Thought 行用 ThinkingBlock、shell 用 ShellCard（输出查看）、其余用
- *  ToolLine（可展开输出）—— 桌面同构，不再共用窗口紧凑行。
+ *  ToolLine（可展开输出）；同签名快照行用 SnapshotRun（×N 可逐条展开）。
  *  注意：摘要文本与折叠箭头紧挨排布，禁止给 summary span 加 flex-1 或 button 加 w-full，避免折叠箭头被推至屏幕右边缘。 */
 function ToolSummary({
-  gkind,
+  lead,
   summary,
   groupSummary,
   failed,
-  entries,
+  rows,
   open,
   onOpenChange,
   thinkOverrides,
   onThinkOverride,
 }: {
-  gkind: 'explore' | 'shell';
+  lead: 'shell' | 'explore';
   summary: string;
   groupSummary?: string;
   failed: number;
-  entries: ToolGroupItem['entries'];
+  rows: Array<CollapsedRow<GroupEntry>>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
   // 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
-  // 展开组摘要时按同粒度窗口化（与 WorkedForRow 内层、转录顶层同一封装）。
-  const { start, showEarlier } = useTailWindow(entries.length);
+  // 展开组摘要时按**折叠行**窗口化（同一个 run 不可被窗口切成两行）。
+  const { start, showEarlier } = useTailWindow(rows.length);
   return (
     <div className="text-[13px]">
       <button
@@ -3067,7 +3137,7 @@ function ToolSummary({
         style={{ color: 'var(--ink-faint)' }}
       >
         <RowIconSlot>
-          <Ic name={gkind === 'shell' ? 'terminalSquare' : 'telescope'} size={13} />
+          <Ic name={lead === 'shell' ? 'terminalSquare' : 'telescope'} size={13} />
         </RowIconSlot>
         <span className="truncate">{summary}</span>
         {failed > 0 && (
@@ -3086,20 +3156,27 @@ function ToolSummary({
         </div>
       )}
       <Collapsible open={open}>
-          <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
+        <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
           <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-tools" />
-          {entries.slice(start).map((e) =>
-            e.kind === 'thinking' ? (
-              <ThinkingBlock
-                key={e.id}
-                msg={e}
-                expanded={thinkOverrides[e.id] === true}
-                onExpandedChange={(next) => onThinkOverride(e.id, next)}
-              />
+          {rows.slice(start).map((row) => {
+            const first = row.entries[0]!;
+            if (first.kind === 'thinking') {
+              return (
+                <ThinkingBlock
+                  key={first.id}
+                  msg={first}
+                  expanded={thinkOverrides[first.id] === true}
+                  onExpandedChange={(next) => onThinkOverride(first.id, next)}
+                />
+              );
+            }
+            if (row.repeat > 1) return <SnapshotRun key={first.id} row={row} />;
+            return toolPresentationOf(first) === 'shell' ? (
+              <ShellCard key={first.id} msg={first} />
             ) : (
-              <ToolStandalone key={e.id} msg={e} />
-            ),
-          )}
+              <ToolLine key={first.id} msg={first} />
+            );
+          })}
         </div>
       </Collapsible>
     </div>

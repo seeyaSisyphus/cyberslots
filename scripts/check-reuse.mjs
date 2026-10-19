@@ -156,6 +156,21 @@ const REPEAT_DENYLIST = [
   // 代理间消息（SendMessage / ListAgents）行标签与明细的人话化（shared 单源化）
   'agentMessageView',
   'agentMessageDetail',
+  // 工具呈现分类 / 活动组 / 快照压缩（真源 @shared/toolPresentation 与 @shared/turnFold；
+  // 契约 202/205）。两端的 dispatch、入组资格、组摘要与同签名快照 `×N` 折叠过去各写一份，
+  // 正是「ListAgents 变卡片 / 组摘要口径分叉」的起点；端内再抄一份必须被门禁看见。
+  'toolPresentationOf',
+  'joinsActivityGroup',
+  'activityCategoryOf',
+  'summarizeActivity',
+  'formatActivitySummary',
+  'activityLeadKind',
+  'isResidentPresentation',
+  'isBackgroundTool',
+  'hasToolImages',
+  'isAgentToolName',
+  'snapshotSignature',
+  'collapseSnapshotRuns',
   // 引擎档位标签
   'effortLabel',
   // 定时任务「可视化 cron」解析/序列化/摘要/校验（真源 @shared/cronFmt；
@@ -861,6 +876,11 @@ function selftest() {
     { path: 'src/main/computer/FakeSleep.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
     { path: 'src/main/browser/FakeGrant.ts', text: 'export class GrantMemory { has(k: string): boolean { return !!k; } }\n' },
     { path: 'mobile/src/components/FakeTruncate.tsx', text: 'export function truncateOneLine(t: string, m: number): string { return t.slice(0, m); }\n' },
+    // 工具呈现分类 / 活动组 / 快照压缩（@shared/toolPresentation、@shared/turnFold）：
+    // 端内再写一份同名实现必须报红（函数声明 / 箭头常量 / 泛型函数三种形态）。
+    { path: 'mobile/src/components/FakeToolPresentation.tsx', text: "export function toolPresentationOf(m: { toolKind?: string }): string { return m.toolKind === 'execute' ? 'shell' : 'line'; }\n" },
+    { path: 'src/renderer/src/components/FakeActivity.ts', text: 'export const summarizeActivity = (xs: readonly unknown[]): number => xs.length;\n' },
+    { path: 'src/renderer/src/components/FakeSnapshot.ts', text: 'export function collapseSnapshotRuns<T>(xs: readonly T[]): T[] { return [...xs]; }\n' },
   ];
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },

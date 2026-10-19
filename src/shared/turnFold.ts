@@ -3,14 +3,17 @@
  *
  * 来源：桌面 MessageList 的 buildStream / foldFinishedTurns / hasVisibleActivity
  * 与 MessageItem 的 toolLabel，以及手机端同构移植（含 todo 工具行跳过、围栏
- * 碎片跳过两处共同修正）。抽取前用 60 组语料对拍两端实现，输出序列逐项相等
- * （见 turnFold.test.ts；录制脚本已删除）。
+ * 碎片跳过两处共同修正）。抽取前用 60 组语料对拍两端实现，输出序列逐项相等；
+ * 统一入组后新增 2 组语料（后台命令 / agent 混合）共 62 组（见 turnFold.test.ts；
+ * 录制脚本已删除）。
  *
  * buildStream（桌面同款规则）：
  *  - 跳过：空 plan、会话级/无回合 plan、已定稿空 text、作答过的授权/提问、
  *    todo 工具行、裸 ``` / ~~~ 围栏碎片（会切断工具分组）；
- *  - read/search/fetch → explore 组；execute → shell 组；其余工具独立渲染；
- *  - 同类组相���合并；紧邻组前的 thinking 回拉并入组头（Thought 行开头）；
+ *  - 一段连续的活动工具（shell + line）聚成**一个**组；产物卡（workflow/task/
+ *    review/edit/monitor/compact/skillProposal）独立渲染并打断分组；后台跨回合
+ *    工具与带图工具不入组（会永久 active / 吞掉缩略图，见 @shared/toolPresentation）；
+ *  - 相邻活动组合并；紧邻组前的 thinking 回拉并入组头（Thought 行开头）；
  *    工具间隙的思考并入所在组尾（不切断分组）。
  *
  * foldFinishedTurns：回合级二次折叠 —— 只对已有 turn_end 的回合生效：
@@ -20,13 +23,13 @@
  * 喊停多半是要检查干到哪一步，过程块原地保留（工具组/思考块自带二级摘要，
  * 不会全文摊开），统计行同口径显示「已停止」。
  *
- * 边界：本文件只依赖 shared 内部纯逻辑（mdFence），不触 react / DOM / node /
- * 三方包（守门脚本 R2 强制）。mergeStreamEcho（手机端流式回显对齐 + 思考
+ * 边界：本文件只依赖 shared 内部纯逻辑（mdFence / compaction / toolPresentation），
+ * 不触 react / DOM / node / 三方包（守门脚本 R2 强制）。mergeStreamEcho（手机端流式回显对齐 + 思考
  * 收尾）为手机端专有，留在 mobile/src/components/turnFold.ts。
  */
 
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
-import { isCompactionTitle } from './compaction';
+import { isAgentToolName, isResidentPresentation, joinsActivityGroup, toolPresentationOf } from './toolPresentation';
 
 /** 折叠流构建所需的最小消息结构（UnifiedMessage / RemoteMessage 共有字段子集）。 */
 export interface StreamMsg {
@@ -62,6 +65,8 @@ export function isUserStoppedTurn(stopReason: string | undefined): boolean {
 export interface ToolCallView extends StreamMsg {
   title: string;
   toolKind: string;
+  /** 手机端结果正文载体（与 `content.text` 同口径；桌面保留 `content.text`）。 */
+  detail?: string;
   locations?: string[];
   content?: { text?: string; diff?: { path: string; oldText?: string; newText?: string } };
   diff?: { path: string; oldText?: string; newText?: string };
@@ -79,8 +84,19 @@ export interface StreamMsgItemOf<T> {
 export interface ToolGroupItemOf<T> {
   type: 'tools';
   id: string;
-  gkind: 'explore' | 'shell';
   entries: Array<GroupEntryOf<T>>;
+  /**
+   * @deprecated 兼容派生字段（仅存量测试/老消费者读取）。
+   * 真源是 `@shared/toolPresentation` 的 `summarizeActivity` / `activityLeadKind`：
+   * 组的摘要、图标与进行态动词一律由 entries 现算，**严禁**读本字段做分派或摘要。
+   *
+   * **显式例外（不是「以后删」的口头欠账）**：唯一读者是
+   * `test/turnFold.skillProposal.test.ts`，该未跟踪文件属并发会话
+   * `.dev/scope-session-skill-proposal.json` 的 allowed 面；按契约 359 本任务
+   * 不得改写它，故保留本字段让对方的 `{ type:'tools', gkind:'explore' }` 断言继续成立。
+   * 待该会话把断言迁到 `type` + entries 序列后，删除本字段与 buildStream 的 lead 写入。
+   */
+  gkind?: 'explore' | 'shell';
 }
 
 /** 流项：单条消息 或 折叠工具组。 */
@@ -92,15 +108,6 @@ export type RenderItemOf<T> =
   | { type: 'worked'; key: string; durationMs?: number; items: Array<StreamItemOf<T>> };
 
 type AnyMsg = StreamMsg | ToolCallView;
-
-const EXPLORE_KINDS = new Set(['read', 'search', 'fetch']);
-
-/** 该工具调用归属哪类可折叠组（null = 不入组，单独渲染）。 */
-function groupKindOf(m: ToolCallView): 'explore' | 'shell' | null {
-  if (m.toolKind && EXPLORE_KINDS.has(m.toolKind)) return 'explore';
-  if (m.toolKind === 'execute') return 'shell';
-  return null;
-}
 
 export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {
   const items: Array<StreamItemOf<T>> = [];
@@ -121,19 +128,22 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
     if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
     if (m.kind === 'tool_call') {
       const tool = m as unknown as ToolCallView;
-      const gk = groupKindOf(tool);
-      if (gk) {
+      // 连续活动（shell + line）共用一个组；产物卡/后台/带图工具不入组，打断分组。
+      if (joinsActivityGroup(tool)) {
+        // 兼容派生值：组内只要出现过命令就是 'shell'（与 activityLeadKind 同口径）。
+        const lead = toolPresentationOf(tool) === 'shell' ? 'shell' : 'explore';
         const last = items[items.length - 1];
-        if (last && last.type === 'tools' && last.gkind === gk) {
+        if (last && last.type === 'tools') {
           last.entries.push(m as unknown as GroupEntryOf<T>);
+          if (lead === 'shell') last.gkind = 'shell';
           continue;
         }
         // 紧邻的前一段思考回拉并入新组（qoder：组可以 Thought 行开头）。
         if (last && last.type === 'msg' && last.msg.kind === 'thinking') {
-          items[items.length - 1] = { type: 'tools', id: `tools-${m.id}`, gkind: gk, entries: [last.msg as unknown as GroupEntryOf<T>, m as unknown as GroupEntryOf<T>] };
+          items[items.length - 1] = { type: 'tools', id: `tools-${m.id}`, gkind: lead, entries: [last.msg as unknown as GroupEntryOf<T>, m as unknown as GroupEntryOf<T>] };
           continue;
         }
-        items.push({ type: 'tools', id: `tools-${m.id}`, gkind: gk, entries: [m as unknown as GroupEntryOf<T>] });
+        items.push({ type: 'tools', id: `tools-${m.id}`, gkind: lead, entries: [m as unknown as GroupEntryOf<T>] });
         continue;
       }
     }
@@ -155,13 +165,7 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
  *  技能提案卡是**用户待审的交互卡**（保存按钮在卡内），折进 Worked for 会把它藏起来，
  *  用户看不到「有待审提案」——同样不作过程块处理（与压缩卡同一门控）。 */
 function isProcessItem(it: StreamItemOf<AnyMsg>): boolean {
-  if (
-    it.type === 'msg' &&
-    it.msg.kind === 'tool_call' &&
-    (it.msg.toolKind === 'compact' ||
-      it.msg.toolKind === 'skill_proposal' ||
-      ('title' in it.msg && isCompactionTitle(it.msg.title)))
-  ) {
+  if (it.type === 'msg' && it.msg.kind === 'tool_call' && isResidentPresentation(toolPresentationOf(it.msg))) {
     return false;
   }
   return it.type === 'tools' || (it.type === 'msg' && (it.msg.kind === 'thinking' || it.msg.kind === 'tool_call'));
@@ -237,14 +241,9 @@ export function foldFinishedTurns<T extends StreamMsg>(
     // 仍在跑的子代理卡（claude 异步 Agent 跨回合执行是常态）不折叠 —— 折进
     // 「Worked for」会把卡内实时进度行藏起来，用户看不到它还在干活。
     if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return false;
-    // 压缩上下文卡片（CompactionCard）是系统级维护卡片，不折入 Worked for，保持常驻可见。
-    // 技能提案卡（ProposeSkills）是用户待审的交互卡 —— 折进去等于藏掉保存入口。
-    if (
-      m.kind === 'tool_call' &&
-      (m.toolKind === 'compact' ||
-        m.toolKind === 'skill_proposal' ||
-        ('title' in m && isCompactionTitle(m.title)))
-    ) {
+    // 常驻卡（压缩卡 / 技能提案卡）不折入 Worked for：折进去等于藏掉保存入口。
+    // 判定只有 isResidentPresentation 一份，数据驱动形态（手机顶层 skillProposals）同源。
+    if (m.kind === 'tool_call' && isResidentPresentation(toolPresentationOf(m))) {
       return false;
     }
     if (m.kind === 'thinking' || m.kind === 'tool_call') return true;
@@ -466,8 +465,6 @@ export interface AgentMessageView {
   detail?: string;
 }
 
-/** 认成「代理间消息」的工具名（小写；claude 专属）。 */
-const AGENT_MESSAGE_TOOLS = new Set(['sendmessage', 'listagents']);
 /** 已被明细消费的顶层键（不再重复出现在 `k: v` 尾巴里）。 */
 const AGENT_MESSAGE_CONSUMED = new Set(['success', 'message', 'error', 'resumedAgentId', 'pin']);
 
@@ -577,7 +574,12 @@ function parseRosterMemberLine(line: string, kind: 'subagent' | 'peer'): RosterM
  *
  * 零启发式逐行解析：header 行 → 小节头（`Subagents (N):` / `Peer sessions (N):`）
  * → 成员行。任何解析不出的行都进 `rawLines` / `extras`，**绝不丢内容**。
- * 文本为空、或无任何可识别小节 → 返回 `undefined`（调用方回退既有 ToolLine 路径）。
+ *
+ * 判定：**header 命中即返回 roster**（即使 0 小节，未识别文本落 `rawLines`）——
+ * 空团队的真实回包是 `This session is …` + `No reachable agents…`，旧口径因
+ * 「无小节」把它整块判成解析失败，用户只看到「Listed」而看不到原因。有可识别
+ * 小节但没有 header 仍返回 roster（保持既有容错）；**无 header 且无小节仍返回
+ * `undefined`**（不把错误页 / 日志误报成空花名册，调用方回退 ToolLine 原文）。
  */
 export function parseAgentRoster(text: string | undefined): AgentRoster | undefined {
   const src = (text ?? '').trim();
@@ -622,7 +624,92 @@ export function parseAgentRoster(text: string | undefined): AgentRoster | undefi
       roster.rawLines.push(t);
     }
   }
-  return sawSection ? roster : undefined;
+  return header !== null || sawSection ? roster : undefined;
+}
+
+// ------------------------------------------------ 终态快照重复压缩（相邻折叠）
+
+/** 快照折叠只认终态；`proposed` 不是终态（在途提案不能被当成「同一快照」折叠）。 */
+const SNAPSHOT_TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled']);
+
+/** 第一个非空正文（`content.text` 桌面 / `detail` 手机）：空串与纯空白视为缺失。 */
+function firstNonEmptyText(...values: Array<string | undefined>): string | undefined {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return undefined;
+}
+
+/**
+ * 终态 ListAgents 快照的稳定签名（`undefined` = 不参与折叠）。
+ *
+ * 只认 `toolName === 'listagents'`（小写）且 status ∈ 终态集合
+ * `{completed, failed, canceled}`；`pending / in_progress / proposed` 一律 undefined。
+ *
+ * 正文取 `content.text` 与 `detail` 中**第一个非空者**（空串视为缺失，不能因为
+ * 桌面 `content.text === ''` 就丢掉手机 `detail`）。两者都缺失时返回 undefined：
+ * 手机端 `detailDeferred` 未取回时，绝不能把不同快照误判成同一签名（宁可少折）。
+ *
+ * 签名区分状态与原因：
+ *  · 花名册解析成功 → 结构化签名，**只忽略 `age`**；`rawLines/extras` 必须进签名
+ *    （不同失败原因 / 告警不能被当成同一快照）；
+ *  · 解析失败 → `{v, toolName, status, text}`，状态不同不折叠。
+ * `age` 随时间自然增长（`started 6m ago` → `started 9m ago`），把它算进签名会让
+ * 同一份花名册永远折不起来；其余字段都是引擎快照的稳定内容。
+ */
+export function snapshotSignature(msg: ToolCallView): string | undefined {
+  const toolName = (msg.toolName ?? '').toLowerCase();
+  if (toolName !== 'listagents') return undefined;
+  const status = msg.status;
+  if (!status || !SNAPSHOT_TERMINAL_STATUSES.has(status)) return undefined;
+  const text = firstNonEmptyText(msg.content?.text, msg.detail);
+  if (!text) return undefined;
+  const roster = parseAgentRoster(text);
+  if (!roster) return JSON.stringify({ v: 1, toolName, status, text: text.trim() });
+  const member = (m: RosterMember): { name: string; ref?: string; mode?: string; state?: string } => ({
+    name: m.name,
+    ref: m.ref,
+    mode: m.mode,
+    state: m.state,
+  });
+  return JSON.stringify({
+    v: 1,
+    toolName,
+    status,
+    sessionName: roster.sessionName,
+    sessionRef: roster.sessionRef,
+    subagents: roster.subagents.map(member),
+    peers: roster.peers.map(member),
+    extras: roster.extras,
+    rawLines: roster.rawLines,
+  });
+}
+
+/** 折叠后的一行：`entries` 保留被折叠的全部条目（供 `×N` 逐条展开），`repeat` ≥ 1。 */
+export interface CollapsedRow<T> {
+  entries: T[];
+  repeat: number;
+}
+
+/**
+ * 只折叠**相邻**同签名行：思考或其它工具（签名为 undefined）会打断；`repeat` 初值 1，
+ * `repeat === entries.length`。返回的每一行都携带全部被折叠条目（不是只留代表条目）。
+ */
+export function collapseSnapshotRuns<T extends { kind: string }>(entries: readonly T[]): Array<CollapsedRow<T>> {
+  const rows: Array<CollapsedRow<T>> = [];
+  let lastSignature: string | undefined;
+  for (const e of entries) {
+    const signature = e.kind === 'tool_call' ? snapshotSignature(e as unknown as ToolCallView) : undefined;
+    const last = rows[rows.length - 1];
+    if (signature !== undefined && signature === lastSignature && last) {
+      last.entries.push(e);
+      last.repeat += 1;
+      continue;
+    }
+    rows.push({ entries: [e], repeat: 1 });
+    lastSignature = signature;
+  }
+  return rows;
 }
 
 /**
@@ -634,22 +721,25 @@ export function parseAgentRoster(text: string | undefined): AgentRoster | undefi
  */
 export function agentMessageView(call: { toolName?: string; content?: { text?: string }; detail?: string }): AgentMessageView | undefined {
   const name = (call.toolName ?? '').toLowerCase();
-  if (!AGENT_MESSAGE_TOOLS.has(name)) return undefined;
+  if (!isAgentToolName(name)) return undefined;
   const raw = call.content?.text ?? call.detail;
   if (name === 'listagents') {
     // ListAgents 的结果是**纯文本花名册**（不是 JSON）—— 走 parseAgentRoster 取计数，
     // 解析成功才带数量；解析不出（在途 / 旧格式）只给动词（调用方回退原文）。
     const roster = parseAgentRoster(raw);
     if (roster) {
+      // 与验收文案逐字一致：`Listed 0 agents · 0 peers` / `Listed 1 agent · 3 peers`。
+      const count = (v: number, one: string, many: string): string => `${v} ${v === 1 ? one : many}`;
       return {
         verb: 'Listed',
-        object: `agents (${roster.subagents.length}) · peers (${roster.peers.length})`,
+        object: `${count(roster.subagents.length, 'agent', 'agents')} · ${count(roster.peers.length, 'peer', 'peers')}`,
       };
     }
     const parsed0 = parseResultJson(raw);
     const rec0 = asRecord(parsed0);
     const list0 = Array.isArray(parsed0) ? parsed0 : Array.isArray(rec0?.agents) ? (rec0!.agents as unknown[]) : undefined;
-    return { verb: 'Listed', object: list0 ? `agents (${list0.length})` : 'agents' };
+    // 既非 roster 也非 JSON 列表（headerless 裸原因句）：只给动词，不带计数。
+    return list0 ? { verb: 'Listed', object: `agents (${list0.length})` } : { verb: 'Listed' };
   }
   const parsed = parseResultJson(raw);
   const rec = asRecord(parsed);

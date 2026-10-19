@@ -2,8 +2,8 @@
  * StreamItems - 一路 agent 消息流的通用渲染出口（SessionPage 主对话 /
  * 赛马角色执行过程抽屉共用）。
  *
- * 管线与 SessionPage 完全一致：buildStream 分组（read/search/fetch -> explore、
- * execute -> shell、紧邻思考回拉组头）-> foldFinishedTurns 回合折叠（已结束回合的
+ * 管线与 SessionPage 完全一致：buildStream 分组（连续活动工具共用一组、紧邻思考
+ * 回拉组头）-> foldFinishedTurns 回合折叠（已结束回合的
  * 过程块收成 Worked for Xm Xs，trailing text 常驻）-> 逐项落到 TurnParts /
  * MessageBubble（思考卡、活动窗、工具组摘要、shell/edit/task 卡、Markdown 气泡、
  * 审批/提问记录行、TurnStats 统计行）。
@@ -142,7 +142,7 @@ export function streamItemEqual(a: StreamItem, b: StreamItem): boolean {
   if (a.type !== b.type) return false;
   if (a.type === 'msg') return b.type === 'msg' && a.msg === b.msg;
   if (b.type !== 'tools') return false;
-  if (a.id !== b.id || a.gkind !== b.gkind || a.entries.length !== b.entries.length) return false;
+  if (a.id !== b.id || a.entries.length !== b.entries.length) return false;
   for (let i = 0; i < a.entries.length; i++) {
     if (a.entries[i] !== b.entries[i]) return false;
   }

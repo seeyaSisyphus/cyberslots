@@ -4,10 +4,12 @@
  * 数据链路：适配层把子代理的过程流按条目下发（SubagentTranscriptEntry）→
  * chatStore 按 seq 合并成完整转录 → 本组件用 `@shared/subagentTranscript`
  * 还原成消息流 → 走与主对话同一条 `@shared/turnFold` 分组/折叠规则
- * （buildStream 的 explore/shell 分组、foldFinishedTurns 的 `Worked for`）。
+ * （buildStream 的连续活动分组、collapseSnapshotRuns 的同签名快照 `×N`、
+ * foldFinishedTurns 的 `Worked for`）。
  *
- * 视觉刻意与主对话同构：思考块开合、探索/命令组摘要、工具行展开看输出、正文
- * markdown —— 直接复用 MessageItem 已导出的那些组件，不新造第二套风格。
+ * 视觉刻意与主对话同构：思考块开合、按类别计数的活动组摘要（同源
+ * `@shared/toolPresentation`）、工具行展开看输出、正文 markdown —— 直接复用
+ * MessageItem 已导出的那些组件，不新造第二套风格。
  *
  * 两种承载：
  *  - `SubagentTranscript`：卡内就地展开（限高内滚，进行中贴底跟随）；
@@ -30,9 +32,10 @@ import {
   SUBAGENT_TRANSCRIPT_WINDOW,
   type TranscriptMessage,
 } from '@shared/subagentTranscript';
-import { buildStream, foldFinishedTurns, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { buildStream, collapseSnapshotRuns, foldFinishedTurns, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@shared/toolPresentation';
 import { fmtDurationShort, fmtTokens, fmtElapsed } from '@shared/format';
-import { Collapsible, MdCode, RowIconSlot, ShellCard, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
+import { Collapsible, MdCode, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
 import { BrandSpinner } from './brand';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
@@ -259,22 +262,20 @@ function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'work
  *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
 function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: string }): JSX.Element {
   const [open, setOpen] = useState(false);
+  // 摘要 / 快照折叠只随流项引用变化重算（ActivityWindow 那种每秒计时器不在这里，
+  // 但组内条目可能上千，仍不在每次渲染重跑 parseAgentRoster）。
+  const { summary, rows } = useMemo(() => {
+    if (it.type !== 'tools') return { summary: '', rows: [] as Array<CollapsedRow<TxMessage>> };
+    const counts = summarizeActivity(it.entries as TxMessage[]);
+    return {
+      summary: formatActivitySummary(counts),
+      rows: collapseSnapshotRuns(it.entries as TxMessage[]),
+    };
+  }, [it]);
   if (it.type === 'tools') {
-    // 摘要文案与主对话 ToolGroup 逐字同口径（MessageList.tsx:246-257）：只数
-    // 工具卡（不计思考行）、explore 拆 files/searches、复数随数量走；该行是
-    // 引擎行为的英文标注，不随界面语言变化 —— 与正文保持一致。
-    const tools = (it.entries as TxMessage[]).filter((e) => e.kind === 'tool_call');
-    let summary: string;
-    if (it.gkind === 'shell') {
-      summary = `Ran ${tools.length} ${tools.length === 1 ? 'command' : 'commands'}`;
-    } else {
-      const files = tools.filter((m) => m.toolKind === 'read').length;
-      const searches = tools.length - files;
-      const parts: string[] = [];
-      if (files > 0) parts.push(`${files} ${files === 1 ? 'file' : 'files'}`);
-      if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'search' : 'searches'}`);
-      summary = `Explored ${parts.join(' · ')}`;
-    }
+    // 摘要文案与主对话 ToolGroup 同源（@shared/toolPresentation 的
+    // summarizeActivity / formatActivitySummary）：只数工具卡（不计思考行）、按类别
+    // 计数、复数随数量走；该行是引擎行为的英文标注，不随界面语言变化。
     return (
       <div className="text-ui">
         <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
@@ -290,14 +291,14 @@ function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: strin
         </button>
         <Collapsible open={open}>
           {/* 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
-              展开组摘要时按同粒度窗口化。
+              展开组摘要时按「折叠后的行」同粒度窗口化（×N 不会被窗口边界切开）。
               左缘与上方 14px 行图标插槽同轴（`ml-[6px]`：2px 边框中心落在插槽中心
               7px 处）——与主对话 ToolGroup 同款口径。 */}
           <div className="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pb-0.5 pl-3.5">
             <TailWindowed
-              items={it.entries as readonly TxMessage[]}
-              keyOf={(e) => e.id}
-              render={(e) => <EntryLine entry={e} />}
+              items={rows}
+              keyOf={(row) => row.entries[0]!.id}
+              render={(row) => <RowLine row={row} />}
             />
           </div>
         </Collapsible>
@@ -319,19 +320,31 @@ function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: strin
     );
   }
   if (m.kind === 'thinking') return <ThinkingBlock text={m.text ?? ''} streaming={m.streaming === true} createdAt={m.createdAt} />;
-  if (m.kind === 'tool_call') {
-    // 命令类走 ShellCard（含输出折叠），其余走 ToolLine —— 与主对话分派同口径。
-    return m.toolKind === 'execute' ? <ShellCard msg={asToolCall(m)} /> : <ToolLine msg={asToolCall(m)} />;
-  }
+  if (m.kind === 'tool_call') return <EntryLine entry={m} />;
   // turn_end 只是折叠边界（转录合成），不渲染为内容行。
   if (m.kind === 'turn_end') return <></>;
   return <LongBodyText text={m.text ?? ''} />;
 }
 
-/** 组内条目行：条目本身就是消息（thinking / tool_call 两种），按 kind 分派。 */
+/** 折叠后的一行：思考 → ThinkingBlock；×N → SnapshotRun；工具 → EntryLine。 */
+function RowLine({ row }: { row: CollapsedRow<TxMessage> }): JSX.Element {
+  const first = row.entries[0]!;
+  if (first.kind === 'thinking') {
+    return <ThinkingBlock text={first.text ?? ''} streaming={first.streaming === true} createdAt={first.createdAt} />;
+  }
+  if (row.repeat > 1) {
+    const runs = row.entries.filter((e) => e.kind === 'tool_call').map((e) => asToolCall(e));
+    return <SnapshotRun entries={runs} repeat={row.repeat} />;
+  }
+  return <EntryLine entry={first} />;
+}
+
+/** 组内条目行：条目本身就是消息（thinking / tool_call 两种），按共享呈现分类分派
+ *  （shell → ShellCard，其余 → ToolLine），不再手写 `toolKind === 'execute'` 第二套映射。 */
 function EntryLine({ entry }: { entry: TxMessage }): JSX.Element {
   if (entry.kind === 'thinking') return <ThinkingBlock text={entry.text ?? ''} streaming={entry.streaming === true} createdAt={entry.createdAt} />;
-  return <ToolLine msg={asToolCall(entry)} />;
+  const msg = asToolCall(entry);
+  return toolPresentationOf(msg) === 'shell' ? <ShellCard msg={msg} /> : <ToolLine msg={msg} />;
 }
 
 /** 转录 → 渲染项（分组 + 已结束段折叠）。导出供单测直接断言。 */

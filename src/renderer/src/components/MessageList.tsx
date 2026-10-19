@@ -1,11 +1,13 @@
 /**
  * MessageList — 消息流渲染层（ChatView / SideChatPanel 共用）：
- * 1. 连续的同类工具调用聚合成可折叠组（qoder 风格）：
- *    - explore 组（read/search/fetch）：进行中 "Exploring" 展开明细流，
- *      结束自动折叠成 "Explored N files · M searches"；
- *    - shell 组（execute）：进行中 "Running" 展开命令卡流，结束自动
- *      折叠成 "Ran N commands"（带失败计数）。
- *    两类组都允许思考段并入组内渲染（Thought 行不切断分组）。
+ * 1. 一段连续的工具活动聚合成**一个**可折叠组（qoder 风格）：
+ *    - 进行中按类别动词 "Running"（有命令）/ "Exploring"（无命令），展开活动窗；
+ *    - 结束自动折叠成按类别计数的英文摘要，例如
+ *      "Ran 18 commands · 3 files · 1 search · 1 agent query" /
+ *      "Explored 1 file · 1 search · 2 tools"；
+ *    - 同签名终态快照（ListAgents）相邻时收成一行 `×N`，展开可逐条查看。
+ *    思考段并入组内渲染（Thought 行不切断分组）；产物卡（workflow/task/review/
+ *    edit/monitor/compact/skillProposal）独立成卡并打断活动组。
  * 2. 流尾挂活动指示器：仅在静默空窗期（末尾没有任何可见进行态）
  *    显示旋转 ✻ + "Working…"。思考/探索/编辑/命令/审批各块自带
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
@@ -21,27 +23,38 @@ import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
+import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
 import { IconButton } from './IconButton';
 import {
   buildStream,
+  collapseSnapshotRuns,
   foldFinishedTurns,
   shouldShowWorkingTail,
   toolLabel,
+  type CollapsedRow,
   type GroupEntryOf,
   type RenderItemOf,
   type StreamItemOf,
 } from '@shared/turnFold';
+import {
+  activityCategoryOf,
+  activityLeadKind,
+  formatActivitySummary,
+  summarizeActivity,
+  toolPresentationOf,
+  type ActivityCounts,
+} from '@shared/toolPresentation';
 
 // 流构建 / 回合折叠 / 活动判定 / 工具标签的唯一实现在 @shared/turnFold（双端共享，
 // 由 scripts/check-reuse.mjs 守门）；这里按桌面消息类型落地泛型别名，组件壳留端内。
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
 type GroupEntry = GroupEntryOf<UnifiedMessage>;
-type GroupKind = 'explore' | 'shell';
+/** 折叠后的一行（同签名快照合并；`entries` 保留全部条目供 ×N 逐条展开）。 */
+type ToolRow = CollapsedRow<GroupEntry>;
 type StreamItem = StreamItemOf<UnifiedMessage>;
 
 /** 一个渲染项包含的全部消息 id（供 rail/搜索定位；工具组只挂首条 id 会漏点）。 */
@@ -137,7 +150,7 @@ function MessageList({
           </div>
         ) : it.type === 'tools' ? (
           <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
-            <ToolGroup gkind={it.gkind} entries={it.entries} />
+            <ToolGroup entries={it.entries} />
           </div>
         ) : (
           <div
@@ -217,7 +230,7 @@ function WorkedFor({
             it.type === 'msg' ? (
               <MessageItem key={it.msg.id} msg={it.msg} sessionId={sessionId} />
             ) : (
-              <ToolGroup key={it.id} gkind={it.gkind} entries={it.entries} />
+              <ToolGroup key={it.id} entries={it.entries} />
             ),
           )}
         </div>
@@ -228,13 +241,16 @@ function WorkedFor({
 
 // -------------------------------------------------------------- tool group
 
-/** 工具活动组（explore / shell）—— 活动窗方案：
+/** 工具活动组 —— 活动窗方案：
  *  进行中 = 状态行 + 1px 扫描线 + 历史视窗（按可见行数 20/40/60px 渐进，
  *  3 行封顶；新行从底部推入、旧行上移到顶部被渐隐遮罩吞掉），回合结束
  *  坍缩成单行摘要，点击展开完整历史（含各行的输出/diff 查看入口）。
  *  3 行后高度恒定不随步数增长，「进行→折叠」的高度突变只发生一次且在
- *  回合边界，页面跳动被压到最小。 */
-function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[] }): JSX.Element {
+ *  回合边界，页面跳动被压到最小。
+ *
+ *  分类 / 入组 / 摘要 / 快照签名全部读 @shared/toolPresentation 与
+ *  @shared/turnFold，端内只做呈现映射（契约 202/431）。 */
+function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
   const tools = entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
   const active = entries.some((e) =>
     e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
@@ -266,11 +282,20 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
   // 取组内最后一个非空 groupSummary（按 id 归组，不受到达顺序影响）。
   const groupSummary = toolGroupSummary(entries);
 
+  // **先折叠、后开窗**：签名计算（含 parseAgentRoster）只在 entries 引用变化时跑一次，
+  // ActivityWindow 的 1s 计时重渲染只消费 rows（契约 315）。活动窗与摘要展开区
+  // 都按「行」切窗，窗口边界不会把同一个 run 切成两行。
+  const { counts, rows } = useMemo(
+    () => ({ counts: summarizeActivity(entries), rows: collapseSnapshotRuns(entries) }),
+    [entries],
+  );
+
   // 进行中 → 活动窗（不可折叠；1~3 行渐进增高，3 行后恒定）。
   if (active) {
     return (
       <ActivityWindow
-        gkind={gkind}
+        rows={rows}
+        counts={counts}
         entries={entries}
         groupSummary={groupSummary}
         thinkOverrides={thinkOverrides}
@@ -279,33 +304,88 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
     );
   }
 
-  // 已完成 → 单行摘要，点击展开完整历史。
-  const failed = tools.filter((m) => m.status === 'failed').length;
-  let summary: string;
-  if (gkind === 'shell') {
-    summary = `Ran ${tools.length} ${tools.length === 1 ? 'command' : 'commands'}`;
-  } else {
-    const files = tools.filter((m) => m.toolKind === 'read').length;
-    const searches = tools.length - files;
-    const parts: string[] = [];
-    if (files > 0) parts.push(`${files} ${files === 1 ? 'file' : 'files'}`);
-    if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'search' : 'searches'}`);
-    summary = `Explored ${parts.join(' · ')}`;
+  // 完成态优先「纯快照单行组」：工具侧只剩一行且被折叠（repeat > 1）→ 不套组摘要，
+  // 组行本身就是 `Listed … ×N`（thinking 行照常逐条渲染）。
+  const toolRows = rows.filter((r) => r.entries[0]!.kind === 'tool_call');
+  if (toolRows.length === 1 && toolRows[0]!.repeat > 1) {
+    return <CollapsedRows rows={rows} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />;
   }
+
+  // 单条 line 工具的行组（agent / other）：不套 `1 agent query` 摘要，直接出行 ——
+  // 紧邻思考之后的 ListAgents / MCP 仍带计数与行内语义。shell 单条与 read/search/fetch
+  // 单条继续走 ToolSummary（`Ran 1 command` / `Explored 1 file`），既有行为不变。
+  if (counts.total === 1 && tools[0]) {
+    const only = tools[0];
+    const category = activityCategoryOf(only);
+    if (toolPresentationOf(only) === 'line' && (category === 'agent' || category === 'other')) {
+      return <CollapsedRows rows={rows} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />;
+    }
+  }
+
+  // 其余 → 单行摘要，点击展开完整历史（按 rows 逐行：思考 / SnapshotRun / ShellCard / ToolLine）。
   return (
     <ToolSummary
-      Icon={gkind === 'shell' ? TerminalSquare : Telescope}
-      summary={summary}
+      lead={activityLeadKind(counts)}
+      summary={formatActivitySummary(counts)}
       groupSummary={groupSummary}
-      failed={failed}
-      entries={entries}
-      gkind={gkind}
+      failed={counts.failed}
+      rows={rows}
       open={summaryOpen}
       onOpenChange={setSummaryOpen}
       thinkOverrides={thinkOverrides}
       onThinkOverride={setThinkOverride}
     />
   );
+}
+
+/** 完成态无组摘要时的逐行视图（纯快照单行组 / 单条 line 工具）：思考与明细原样落地。 */
+function CollapsedRows({
+  rows,
+  thinkOverrides,
+  onThinkOverride,
+}: {
+  rows: ToolRow[];
+  thinkOverrides: Record<string, boolean>;
+  onThinkOverride: (id: string, open: boolean) => void;
+}): JSX.Element {
+  return (
+    <div className="text-ui flex flex-col gap-0.5">
+      {rows.map((row) => (
+        <CollapsedRow key={row.entries[0]!.id} row={row} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
+      ))}
+    </div>
+  );
+}
+
+/** 一行折叠条目：思考 → ThinkingBlock；同签名快照（repeat>1）→ SnapshotRun；
+ *  命令 → ShellCard；其余 → ToolLine。展开区与无摘要分支共用这一份映射。 */
+function CollapsedRow({
+  row,
+  thinkOverrides,
+  onThinkOverride,
+}: {
+  row: ToolRow;
+  thinkOverrides: Record<string, boolean>;
+  onThinkOverride: (id: string, open: boolean) => void;
+}): JSX.Element {
+  const first = row.entries[0]!;
+  if (first.kind === 'thinking') {
+    return (
+      <ThinkingBlock
+        text={first.text}
+        streaming={first.streaming}
+        createdAt={first.createdAt}
+        durationMs={first.durationMs}
+        expanded={thinkOverrides[first.id] === true}
+        onExpandedChange={(next) => onThinkOverride(first.id, next)}
+      />
+    );
+  }
+  if (row.repeat > 1) {
+    const runs = row.entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
+    return <SnapshotRun entries={runs} repeat={row.repeat} />;
+  }
+  return toolPresentationOf(first) === 'shell' ? <ShellCard msg={first} /> : <ToolLine msg={first} />;
 }
 
 /** 进行中的活动窗：状态行（品牌 spinner + `activity-text` 双层流光动词 + 步数·用时）
@@ -322,13 +402,16 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
  *  底部行 = `tail[tail.length-1]` = 真正最新；展开态（手风琴在尾部视窗内）
  *  回落到 render 全 tail + 解除定高，让内联正文落地。 */
 function ActivityWindow({
-  gkind,
+  rows,
+  counts,
   entries,
   groupSummary,
   thinkOverrides,
   onThinkOverride,
 }: {
-  gkind: GroupKind;
+  /** 已按同签名快照折叠后的行 —— 开窗按行切，run 不会被窗口边界切成两行。 */
+  rows: ToolRow[];
+  counts: ActivityCounts;
   entries: GroupEntry[];
   groupSummary?: string;
   thinkOverrides: Record<string, boolean>;
@@ -349,27 +432,34 @@ function ActivityWindow({
   const autoOpenId = [...entries].reverse().find((e) => e.kind === 'thinking' && e.streaming)?.id ?? null;
   const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? (id === autoOpenId);
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  const steps = entries.filter((e) => e.kind === 'tool_call').length;
-  const tail = entries.slice(-8);
-  const tailIds = new Set(tail.map((e) => e.id));
-  const openInTail = tail.some((e) => e.kind === 'thinking' && isThinkOpen(e.id));
-  // 视窗行数封顶 3 行。折叠态 only render 最后 N 条 → 底部行严格 = 最新条目；
+  // steps 按 rows 内的工具条目总数计（不是行数）——折叠后的 ×N 仍是 N 次调用。
+  const steps = counts.total;
+  // 先折叠、后开窗：tail 取最后 8 行。
+  const tail = rows.slice(-8);
+  const tailIds = new Set(tail.map((r) => r.entries[0]!.id));
+  const openInTail = tail.some((r) => {
+    const head = r.entries[0]!;
+    return head.kind === 'thinking' && isThinkOpen(head.id);
+  });
+  // 视窗行数封顶 3 行。折叠态 only render 最后 N 行 → 底部行严格 = 最新条目；
   // 展开态 render 全 tail（行数仍按 min(8,3) 用于高度 fallback，正式高度靠内容自决）。
   const windowRows = Math.min(tail.length, 3);
   const visibleTail = openInTail ? tail : tail.slice(-windowRows);
-  const rows = visibleTail.length;
+  const visibleRows = visibleTail.length;
 
   // 被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。
   const revealed = entries.filter(
     (e): e is ThinkMsg => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
   );
+  // 图标与进行态动词同源（activityLeadKind）：有命令走 shell（Running），否则 explore（Exploring）。
+  const verb = activityLeadKind(counts) === 'shell' ? 'Running' : 'Exploring';
   return (
     <div className="text-ui">
       <div className="flex items-baseline gap-2" style={{ height: 22 }}>
         <RowIconSlot className="self-center">
           <BrandSpinner size={14} className="shrink-0 text-accent" />
         </RowIconSlot>
-        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={gkind === 'shell' ? 'Running' : 'Exploring'}>{gkind === 'shell' ? 'Running' : 'Exploring'}</span>
+        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={verb}>{verb}</span>
         <span className="ml-auto shrink-0 font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint">
           {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
           {fmtElapsed(now - start)}
@@ -387,25 +477,30 @@ function ActivityWindow({
         style={{
           // 行高 20px × N：1~2 行时视窗随之收窄，消除状态行与明细行之间的空档；
           // N=3 后定高不再增长。思考行展开（手风琴）期间解除定高让正文落地。
-          // 顶部渐隐遮罩仅在折叠态 + 有「被裁掉」的更早条目时启用，提示用户
+          // 顶部渐隐遮罩仅在折叠态 + 有「被裁掉」的更早行时启用，提示用户
           // 上方还有历史（见 ToolSummary 展开入口）。
-          height: openInTail ? undefined : rows * 20,
+          height: openInTail ? undefined : visibleRows * 20,
           WebkitMaskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
           maskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
         <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
-          {visibleTail.map((e) => (
-            <div key={e.id}>
-              <CompactRow
-                entry={e}
-                expanded={isThinkOpen(e.id)}
-                onToggle={() => toggleThink(e.id)}
-              />
-              {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
-              {isThinkOpen(e.id) && e.kind === 'thinking' && <ThinkingReveal text={e.text} streaming={e.streaming} />}
-            </div>
-          ))}
+          {visibleTail.map((row) => {
+            const head = row.entries[0]!;
+            const think = head.kind === 'thinking' ? head : undefined;
+            return (
+              <div key={head.id}>
+                <CompactRow
+                  entry={head}
+                  repeat={row.repeat}
+                  expanded={think ? isThinkOpen(think.id) : undefined}
+                  onToggle={think ? () => toggleThink(think.id) : undefined}
+                />
+                {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
+                {think && isThinkOpen(think.id) && <ThinkingReveal text={think.text} streaming={think.streaming} />}
+              </div>
+            );
+          })}
         </div>
       </div>
       {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
@@ -418,13 +513,15 @@ function ActivityWindow({
 
 /** 活动窗内的单行紧凑态（20px）：3px 状态刻度 + 动词 + 对象 + 辅助数。
  *  工具行纯知情不可展；思考行是真推理内容，带箭头可点击展开（正文手
- *  风琴式内联在该行正下方）。 */
+ *  风琴式内联在该行正下方）。`repeat`：同签名快照折叠后的次数，>1 时行尾 `×N`。 */
 function CompactRow({
   entry,
+  repeat,
   expanded,
   onToggle,
 }: {
   entry: GroupEntry;
+  repeat?: number;
   expanded?: boolean;
   onToggle?: () => void;
 }): JSX.Element {
@@ -455,9 +552,13 @@ function CompactRow({
       </button>
     );
   }
+  // 活动窗内的工具行是**纯知情、不可展**（含 ListAgents）：窗口是 3 行定高视窗，
+  // 内联展开会打穿高度；花名册在原地展开的入口有两个 —— 组终态后的摘要展开
+  // （`ToolSummary` → `ToolLine`），或组内只有这一条 line 工具时的单行渲染。
   const running = entry.status === 'in_progress' || entry.status === 'pending';
   const failed = entry.status === 'failed';
-  const isShell = entry.toolKind === 'execute';
+  // 呈现分类走共享真源（不再本地手写 toolKind === 'execute'）。
+  const isShell = toolPresentationOf(entry) === 'shell';
   const label = toolLabel(entry);
   const verb = isShell ? (running ? 'Running' : 'Ran') : label.verb;
   const object = isShell ? entry.title : label.object;
@@ -484,6 +585,12 @@ function CompactRow({
         </span>
       )}
       {failed && <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
+      {/* 同签名快照折叠后的次数（先折叠后开窗，窗口行也带计数）。 */}
+      {repeat != null && repeat > 1 && (
+        <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint" data-tool-repeat>
+          ×{repeat}
+        </span>
+      )}
     </div>
   );
 }
@@ -531,32 +638,32 @@ function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean 
   );
 }
 
-/** 完成态摘要行：图标 + 概览（Explored/Ran …），点击展开完整历史。
- *  展开区沿用原明细：explore → ToolLine、shell → ShellCard（含输出查看）、
- *  思考 → ThinkingBlock。 */
+/** 完成态摘要行：图标 + 概览（按类别计数），点击展开完整历史。
+ *  展开区按「折叠后的行」渲染：思考 → ThinkingBlock、×N → SnapshotRun、
+ *  命令 → ShellCard（含输出查看）、其余 → ToolLine。 */
 function ToolSummary({
-  Icon,
+  lead,
   summary,
   groupSummary,
   failed,
-  entries,
-  gkind,
+  rows,
   open,
   onOpenChange,
   thinkOverrides,
   onThinkOverride,
 }: {
-  Icon: typeof Telescope;
+  /** 图标来源（activityLeadKind）：有命令 shell，否则 explore。 */
+  lead: 'shell' | 'explore';
   summary: string;
   groupSummary?: string;
   failed: number;
-  entries: GroupEntry[];
-  gkind: GroupKind;
+  rows: ToolRow[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
+  const Icon = lead === 'shell' ? TerminalSquare : Telescope;
   return (
     <div className="text-ui">
       <button onClick={() => onOpenChange(!open)} className="group flex items-center gap-2">
@@ -579,23 +686,14 @@ function ToolSummary({
       )}
       <Collapsible open={open}>
         <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5">
-          {entries.map((e) =>
-            e.kind === 'thinking' ? (
-              <ThinkingBlock
-                key={e.id}
-                text={e.text}
-                streaming={e.streaming}
-                createdAt={e.createdAt}
-                durationMs={e.durationMs}
-                expanded={thinkOverrides[e.id] === true}
-                onExpandedChange={(next) => onThinkOverride(e.id, next)}
-              />
-            ) : gkind === 'shell' ? (
-              <ShellCard key={e.id} msg={e} />
-            ) : (
-              <ToolLine key={e.id} msg={e} />
-            ),
-          )}
+          {rows.map((row) => (
+            <CollapsedRow
+              key={row.entries[0]!.id}
+              row={row}
+              thinkOverrides={thinkOverrides}
+              onThinkOverride={onThinkOverride}
+            />
+          ))}
         </div>
       </Collapsible>
     </div>

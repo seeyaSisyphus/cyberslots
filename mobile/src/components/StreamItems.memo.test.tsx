@@ -178,6 +178,6 @@ describe('手机端流式渲染 memo 契约', () => {
     // 同 id 同内容但是不同对象 → 判不等（保守：宁可多渲染一次）。
     expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'msg', msg: b })).toBe(false);
     // 类型不同即不等。
-    expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'tools', id: 'tools-1', gkind: 'explore', entries: [] })).toBe(false);
+    expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'tools', id: 'tools-1', entries: [] })).toBe(false);
   });
 });

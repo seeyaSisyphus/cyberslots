@@ -44,6 +44,7 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandTitle } from '@shared/shellCommand';
+import { ompToolKind, ompToolTarget } from '@shared/ompTool';
 import { endsWithToolCallEcho } from '@shared/mdFence';
 import {
   detectOmpTextToolTranscriptStall,
@@ -579,30 +580,6 @@ function toolCardContentFor(
     }
     default:
       return intent ? { text: intent } : undefined;
-  }
-}
-
-/** 工具名 → CS 归一化 `toolKind`（ACP 枚举口径：read|edit|search|execute|fetch|other）。 */
-function toolKindFor(toolName: string): string | undefined {
-  switch (toolName) {
-    case 'bash':
-    case 'eval':
-      return 'execute';
-    case 'write':
-    case 'edit':
-      return 'edit';
-    case 'read':
-      return 'read';
-    case 'glob':
-    case 'grep':
-    case 'find':
-      return 'search';
-    case 'web_search':
-      return 'fetch';
-    case 'task':
-      return 'task';
-    default:
-      return undefined;
   }
 }
 
@@ -2114,7 +2091,7 @@ export class OmpRpcAdapter implements EngineAdapter {
         turnId,
         toolCallId,
         ...(cleaned !== undefined ? { title: cleaned } : {}),
-        toolKind: toolKindFor(toolName),
+        toolKind: ompToolKind(toolName),
         ...(toolName ? { toolName } : {}),
         ...(extra.status !== undefined ? { status: extra.status } : {}),
         ...(content !== undefined ? { content } : {}),
@@ -2300,19 +2277,38 @@ export class OmpRpcAdapter implements EngineAdapter {
       case 'message_start':
       case 'message_update': {
         const inner = isRecord(event.assistantMessageEvent) ? event.assistantMessageEvent : undefined;
+        const innerType = str(inner?.type);
         const delta = inner ? str(inner.delta) : undefined;
+        // **只认正文 / 思考两类增量**。同一个 `assistantMessageEvent` 通道还会带
+        // `toolcall_delta` —— 它的 `delta` 是**工具入参 JSON 的分片**（如
+        // `{"command":"ls ...`），不是模型说的正文。旧实现「非 thinking 即正文」
+        // 把它整段灌进转录：卡内过程流里每两个工具行之间夹一大段原始入参
+        // （2026-10-18 用户实拍 `"cwd":…,"i":…}` 与 `{"command":…}`），进度行
+        // 也被 JSON 末行污染。工具调用本身由 `tool_execution_start`（完整 args）
+        // 建卡，这里无需也不得代劳。
         if (delta !== undefined) {
-          if (str(inner?.type) === 'thinking_delta') view.stream.pushThink(delta);
-          else view.stream.pushText(delta);
+          if (innerType === 'thinking_delta') view.stream.pushThink(delta);
+          else if (innerType === 'text_delta') view.stream.pushText(delta);
         }
         return;
       }
       case 'tool_execution_start': {
         const toolCallId = str(event.toolCallId);
+        const toolName = str(event.toolName);
+        const args = isRecord(event.args) ? event.args : undefined;
+        // 展示目标（命令/路径/pattern）与工具名分离：主对话卡面怎么读，子代理过程流
+        // 就怎么读（ShellCard / Read / Grepped…）。旧实现只给工具名，于是 omp-rpc 的
+        // 子代理转录长期是裸 `bash` / `read` 行（2026-10-19 用户实拍收口）。
+        const target = toolName !== undefined ? ompToolTarget(toolName, args, this.opts.cwd) : undefined;
+        const toolKind = toolName !== undefined ? ompToolKind(toolName) : undefined;
         view.stream.pushToolCall({
           ...(toolCallId !== undefined ? { toolCallId } : {}),
-          ...(str(event.toolName) !== undefined ? { toolName: str(event.toolName) } : {}),
-          ...(isRecord(event.args) ? { input: JSON.stringify(event.args) } : {}),
+          ...(toolName !== undefined ? { toolName } : {}),
+          ...(target !== undefined ? { text: target } : {}),
+          ...(args !== undefined ? { input: JSON.stringify(args) } : {}),
+          // `task` 不映射 'task'：转录条目没有任务书/结果结构，TaskCard 会成空卡；
+          // 保留 ToolLine 的「Delegated」行更如实。
+          ...(toolKind !== undefined && toolKind !== 'task' ? { toolKind } : {}),
         });
         return;
       }
@@ -3864,7 +3860,14 @@ export class OmpRpcAdapter implements EngineAdapter {
     return out;
   }
 
-  private emitError(source: 'client' | 'engine' | 'provider', message: string, code?: string, status?: number): void {
+  private emitError(
+    source: 'client' | 'engine' | 'provider',
+    message: string,
+    code?: string,
+    status?: number,
+    transient?: boolean,
+    retry?: { text?: string; displayText?: string; maxAttempts?: number },
+  ): void {
     this.emit({
       type: 'error',
       ...(this.activeTurn ? { turnId: this.activeTurn.id } : {}),

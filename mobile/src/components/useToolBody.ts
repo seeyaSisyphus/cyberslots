@@ -1,0 +1,59 @@
+/**
+ * useToolBody — 工具卡「大正文」按需取回（从 TurnParts 抽出的共享 Hook）。
+ *
+ * 投影对终态超阈值的 detail/command/子代理过程流/技能提案 `skillMd` 只带
+ * `*Deferred` 标记（见主进程 settingsProjection 的 REMOTE_BODY_INLINE_MAX），
+ * 展开时经 `session.messageBody` 取回全文并缓存。
+ *
+ * 抽成独立文件的理由：`SkillProposalCard` 也要按需取回被 defer 的 SKILL.md 正文，
+ * 而它由 TurnParts 渲染 —— Hook 留在 TurnParts 里会形成 `TurnParts ⇄ Card` 循环引用。
+ *
+ * **fetch-then-open**：点按后先取数、到位再展开 —— 展开区内不做「先占位再填」，
+ * 否则占位高度不可能等于真实内容高，到达时必然二次长高（用户点名的抖动类）。
+ * loading 期间只把**既有固定尺寸槽位**的内容换成 spinner，DOM 结构与几何零变化。
+ *
+ * 不预取：任何无手势回填都会改变已渲染卡的高度，可能顶动正在阅读的视口。
+ */
+import { useState } from 'react';
+
+import type { RemoteMessage, RemoteMessageBody } from '../rpc/protocol';
+import { useRemoteStore } from '../store/remoteStore';
+import { useMessageBodyFetcher, useSessionId } from './sessionScope';
+
+export type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
+
+export function useMessageBody(msg: ToolCallMsg): {
+  body: RemoteMessageBody | undefined;
+  loading: boolean;
+  ensure: () => Promise<boolean>;
+} {
+  const sessionId = useSessionId();
+  // 泳道（赛马）覆盖成 race.messageBody：角色会话带 raceId，会话面守卫会拒。
+  const laneFetch = useMessageBodyFetcher();
+  const [loading, setLoading] = useState(false);
+  // 只订阅本条消息的缓存槽位：别的卡取回正文不会让本卡重渲染。
+  const body = useRemoteStore((s) => (sessionId ? s.messageBodies[`${sessionId}:${msg.id}`] : undefined));
+  const ensure = async (): Promise<boolean> => {
+    if (body) return true;
+    if (laneFetch) {
+      setLoading(true);
+      try {
+        return await laneFetch(msg.id);
+      } finally {
+        setLoading(false);
+      }
+    }
+    if (!sessionId) return false;
+    setLoading(true);
+    try {
+      return await useRemoteStore.getState().loadMessageBody(sessionId, msg.id);
+    } finally {
+      setLoading(false);
+    }
+  };
+  return { body, loading, ensure };
+}
+
+/** 展开性判据的统一口径：值已内联 → 有；未内联但带 deferred 标记 → 有（需取回）。
+ *  消费端永不感知阈值，只看 `!!值 || !!标记`。 */
+export const hasBody = (value: unknown, deferred: true | undefined): boolean => !!value || !!deferred;

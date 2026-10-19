@@ -122,6 +122,9 @@ export function MessageBubble({
     case 'thinking':
       return <ThinkingBlock msg={msg} />;
     case 'tool_call': {
+      // 兜底分支：正常路径由 StreamItems / SideChatOverlay 把 tool_call 交给
+      // ToolStandalone（呈现分类唯一真源 @shared/toolPresentation），此处不可达。
+      // 仅防漏网，**禁止**在这里扩展新的分类或卡片分派。
       if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
         return <CompactionCard title={msg.title} status={msg.status} />;
       }

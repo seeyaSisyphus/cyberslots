@@ -246,6 +246,9 @@ export class SubagentStream {
     this.append({
       kind: 'tool_call',
       ...(text !== undefined ? { text } : {}),
+      // 原始工具名单独存：`text` 可以是命令/路径等展示目标，渲染层不能拿它当工具名
+      // （否则 `read src/a.ts` 会被动词表按路径里的子串误判，见 2026-10-19 收口）。
+      ...(input.toolName !== undefined ? { toolName: input.toolName } : {}),
       input: input.input,
       toolCallId: input.toolCallId,
       toolKind: input.toolKind,

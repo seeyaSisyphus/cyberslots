@@ -19,7 +19,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import MessageItem from './MessageItem';
-import type { UnifiedMessage } from '../../../../src/shared/types';
+import type { UnifiedMessage, WorkflowPhaseView } from '../../../../src/shared/types';
 import { clearWorkflowCardState } from '@shared/workflowCardState';
 import MessageList from './MessageList';
 import { useChatStore } from '../store/chatStore';
@@ -924,9 +924,11 @@ describe('桌面端动态工作流卡接线', () => {
           description: 'WF_DESC_TEXT 一句话说明',
           status: 'completed',
           // 刻意不给 usage：复现「只有说明、零读数」这一常态。
-          phases: [],
-          agentsTotal: 0,
-          agentsDone: 0,
+          // 保留一个成员：0 成员且无摘要的卡头现在按「无可收放内容」禁用（无 aria-expanded），
+          // 本用例钉的是 ⓘ 与折叠开关的兄弟关系，需要一个可折叠的卡头。
+          phases: [{ title: 'P1', agents: [{ id: 'a1', label: 'A', state: 'done' }] }],
+          agentsTotal: 1,
+          agentsDone: 1,
         },
       },
     };
@@ -1066,9 +1068,10 @@ describe('桌面端动态工作流卡接线', () => {
           name: 'trim-test',
           description,
           status: 'completed',
-          phases: [],
-          agentsTotal: 0,
-          agentsDone: 0,
+          // 保留一个成员：0 成员卡头现在禁用（无折叠箭头），而本用例要钉 ⓘ 位于箭头左侧。
+          phases: [{ title: 'P1', agents: [{ id: 'a1', label: 'A', state: 'done' }] }],
+          agentsTotal: 1,
+          agentsDone: 1,
         },
       },
     });
@@ -1222,6 +1225,293 @@ describe('桌面端动态工作流卡接线', () => {
     } finally {
       await act(async () => root.unmount());
       host.remove();
+    }
+  });
+});
+
+/**
+ * 失败卡的 DOM 锚点：原因可达、空态按生命周期分流、卡头意图与复制。
+ *
+ * 每条用例都写了「能红点」：把对应实现还原成修复前形态（或改回本地判据）时，
+ * 具体哪条断言会失败。只读渲染、不写全局状态；`clearWorkflowCardState` 由文件顶部的
+ * afterEach 统一清账。
+ */
+describe('桌面端动态工作流失败卡', () => {
+  interface WfFixture {
+    id?: string;
+    status: 'in_progress' | 'pending' | 'proposed' | 'completed' | 'failed' | 'canceled';
+    error?: string;
+    summary?: string;
+    phases?: WorkflowPhaseView[];
+    agentsTotal?: number;
+    agentsDone?: number;
+  }
+
+  function makeWorkflowMsg(f: WfFixture): UnifiedMessage {
+    return {
+      id: f.id ?? 'm-wf-failure',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: `tu-${f.id ?? 'wf-failure'}`,
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'deep-research',
+      status: f.status,
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'deep-research',
+          status: f.status,
+          phases: f.phases ?? [],
+          agentsTotal: f.agentsTotal ?? 0,
+          agentsDone: f.agentsDone ?? 0,
+          ...(f.error !== undefined ? { error: f.error } : {}),
+          ...(f.summary !== undefined ? { summary: f.summary } : {}),
+        },
+      },
+    };
+  }
+
+  async function renderCard(msg: UnifiedMessage, sessionId = 's-wf-failure'): Promise<{
+    host: HTMLDivElement;
+    root: ReturnType<typeof createRoot>;
+    cleanup: () => Promise<void>;
+  }> {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<MessageItem msg={msg} sessionId={sessionId} />);
+    });
+    return {
+      host,
+      root,
+      cleanup: async () => {
+        await act(async () => root.unmount());
+        host.remove();
+      },
+    };
+  }
+
+  it('★ 0 成员失败卡：显示清洗后的失败原因，且不再出现「等待子代理…」', async () => {
+    // 能红点：还原 `!hasPhases` 空态判据 + 不渲染失败原因块时，
+    // 「失败原因」「派发被拒绝」「工作流未启动…」多条同时失败（预建空阶段让 hasPhases 为真）。
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({
+      status: 'failed',
+      error: '<tool_use_error>派发被拒绝\n第二行</tool_use_error>',
+      // Claude 会预建 `agents: []` 的空阶段：阶段数 > 0 但成员数为 0。
+      phases: [{ title: 'Phase 1', agents: [] }],
+      agentsTotal: 0,
+    }));
+
+    try {
+      const card = host.querySelector('[data-workflow-card]');
+      expect(card, '工作流卡根必须可 scoped 定位').toBeTruthy();
+      const header = host.querySelector('[data-workflow-header]');
+      expect(header, '卡头必须存在').toBeTruthy();
+      // 能红点：卡头阶段数仍取 `phases.length` 时，预建空阶段会让卡头出现「1 个阶段」，
+      // 而内容区按 `memberCount > 0` 一个阶段行都不渲染 —— 卡头与内容区互相打脸。
+      expect(
+        header!.textContent,
+        '0 成员时卡头不得出现「N 个阶段」（预建空阶段不渲染）',
+      ).not.toContain('个阶段');
+      const failure = host.querySelector('[data-workflow-failure]');
+      expect(failure, '失败卡必须渲染失败原因块').toBeTruthy();
+      expect(failure!.textContent, '原因块要有小标题').toContain('失败原因');
+      expect(failure!.textContent, '原因正文必须来自 error').toContain('派发被拒绝');
+      expect(failure!.textContent, '清洗必须保留换行').toContain('第二行');
+      expect(failure!.textContent, 'tool_use_error 标签不得漏到用户面前').not.toContain('tool_use_error');
+      expect(failure!.textContent, '原因块中不得出现引擎内部兜底串').not.toContain('workflow failed');
+
+      const text = card!.textContent ?? '';
+      expect(text, '失败终态空态句必须陈述「未启动任何子代理」').toContain('工作流未启动任何子代理');
+      expect(text, '空态句不得再指路「上方」：缺原因时与「引擎未提供失败原因」自相矛盾').not.toContain('上方');
+      expect(text, '空态句不得再说「下方」').not.toContain('下方');
+      expect(text, '失败终态不得再显示「等待子代理…」').not.toContain('等待子代理');
+      expect(text, '0 成员时预建空阶段不得单独渲染').not.toContain('Phase 1');
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('★ 有成员失败卡：原因块在阶段列表之前且不在内容滚动容器内', async () => {
+    // 能红点：把原因块塞进 `{open && …}` 或内容滚动区（`max-h-[440px]`）时，
+    // `closest` 与文档顺序断言会失败。
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({
+      status: 'failed',
+      error: '子代理 B 在 write 阶段失败：磁盘配额不足',
+      phases: [{
+        title: 'Scope 阶段标记',
+        agents: [
+          { id: 'a1', label: 'agent-A', state: 'done' },
+          { id: 'a2', label: 'agent-B', state: 'failed' },
+        ],
+      }],
+      agentsTotal: 2,
+      agentsDone: 1,
+    }));
+
+    try {
+      const failure = host.querySelector('[data-workflow-failure]');
+      expect(failure, '有成员失败卡同样必须显示原因').toBeTruthy();
+      expect(failure!.textContent).toContain('子代理 B 在 write 阶段失败');
+      expect(failure!.textContent).not.toContain('引擎未提供失败原因');
+
+      const phaseBtn = host.querySelector('button.group\\/phase');
+      expect(phaseBtn, '阶段行必须存在').toBeTruthy();
+      expect(
+        failure!.compareDocumentPosition(phaseBtn!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        '原因块必须在阶段列表之前',
+      ).toBeTruthy();
+      expect(
+        failure!.closest('.max-h-\\[440px\\]'),
+        '原因块不得放进内容滚动容器（折叠/滚动都不得把它裁掉）',
+      ).toBeNull();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('★ 缺原因：显示「引擎未提供失败原因」，卡头禁用且不渲染复制/展开/箭头', async () => {
+    // 能红点：`headerIntent` 仍为 'reason'（或按 hasPhases 判）时，卡头可点、箭头在、
+    // 空 text 仍渲染复制/展开按钮；不接共享兜底键时也不会有「引擎未提供失败原因」。
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({
+      status: 'failed',
+      phases: [{ title: 'Phase 1', agents: [] }],
+      agentsTotal: 0,
+    }));
+
+    try {
+      const failure = host.querySelector('[data-workflow-failure]');
+      expect(failure).toBeTruthy();
+      expect(failure!.textContent).toContain('引擎未提供失败原因');
+      expect(failure!.querySelector('button'), '没有可复制/可展开的内容时不得渲染按钮').toBeNull();
+
+      const header = host.querySelector<HTMLButtonElement>('[data-workflow-header]');
+      expect(header, '卡头必须存在').toBeTruthy();
+      expect(header!.disabled, '没有可兑现意图时卡头必须禁用（消灭死操作）').toBe(true);
+      expect(header!.hasAttribute('aria-expanded'), '禁用卡头不挂 aria-expanded').toBe(false);
+      expect(host.querySelector('[data-workflow-header-arrow]'), '禁用卡头不渲染行尾箭头').toBeNull();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('★ 复制原因：按钮 aria-label 正确，写入的是清洗后的完整全文', async () => {
+    // 能红点：复制预览（两行）/原始串（含标签）时 writeText 入参断言失败；
+    // 未接 `useCopyFeedback` 时不会出现 lucide-check 反馈图标。
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({
+      status: 'failed',
+      error: '<tool_use_error>派发被拒绝\n第二行</tool_use_error>',
+      phases: [{ title: 'Phase 1', agents: [] }],
+      agentsTotal: 0,
+    }));
+
+    try {
+      const copyBtn = host.querySelector<HTMLButtonElement>('button[aria-label="复制原因"]');
+      expect(copyBtn, '复制按钮必须存在且 aria-label 正确').toBeTruthy();
+
+      await act(async () => {
+        copyBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText.mock.calls[0]?.[0], '复制的是完整清洗文本（不含标签、保留换行）')
+        .toBe('派发被拒绝\n第二行');
+      expect(
+        host.querySelector('button[aria-label="复制原因"] svg.lucide-check'),
+        '复制成功后按钮应变对勾',
+      ).toBeTruthy();
+    } finally {
+      Reflect.deleteProperty(navigator, 'clipboard');
+      await cleanup();
+    }
+  });
+
+  it('★ 运行态 0 成员（预建空阶段）：不渲染空阶段，卡头无死操作，扫描线只因空态行在场', async () => {
+    // 「能红」点：阶段门禁回退成 `phases.length` → 预建空阶段会渲染出「Phase 1」；
+    // 卡头意图恒 'card' → 0 成员卡仍可点，而 `open` 只控制一个空的 step 列表（点了没变化）。
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({
+      status: 'in_progress',
+      phases: [{ title: 'Phase 1', agents: [] }],
+      agentsTotal: 0,
+    }));
+
+    try {
+      expect(host.textContent, '运行态零成员显示等待态').toContain('等待子代理');
+      expect(host.textContent, '0 成员不渲染预建空阶段头').not.toContain('Phase 1');
+      const header = host.querySelector<HTMLButtonElement>('[data-workflow-header]');
+      expect(header!.disabled, '0 成员且无摘要：卡头无可兑现内容 → 禁用').toBe(true);
+      expect(host.querySelector('[data-workflow-header-arrow]'), '无意图不渲染折叠箭头').toBeNull();
+      // 空态句仍在卡头下方 ⇒ 底缘扫描线有真实内容可指示。
+      expect(host.querySelector('.card-sweep'), '空态句是卡头下方唯一内容').not.toBeNull();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('有成员时卡头仍按实际渲染的阶段数报数（回归守卫）', async () => {
+    // 回归守卫：旧实现（phases.length）本来就绿。锁定「0 成员不报阶段」的收口不得把
+    // 有成员卡的阶段计数一并抹掉，也锁住 phaseCount 与实际渲染的阶段行同源。
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({
+      status: 'failed',
+      error: '子代理 B 失败',
+      phases: [{
+        title: 'Scope',
+        agents: [
+          { id: 'a1', label: 'agent-A', state: 'done' },
+          { id: 'a2', label: 'agent-B', state: 'failed' },
+        ],
+      }],
+      agentsTotal: 2,
+    }));
+
+    try {
+      expect(host.querySelector('[data-workflow-header]')!.textContent).toContain('1 个阶段');
+      expect(host.querySelectorAll('button.group\\/phase')).toHaveLength(1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('★ proposed 状态词为「排队中」，不再是「已完成」', async () => {
+    // 「能红」点：卡头状态词还原成本地三元（非 failed / canceled 一律 workflowDone）时，
+    // proposed 会显示「已完成」——「含排队中 / 不含已完成」两条同时红。
+    const { host, cleanup } = await renderCard(makeWorkflowMsg({ status: 'proposed' }));
+
+    try {
+      const text = host.querySelector('[data-workflow-card]')!.textContent ?? '';
+      expect(text).toContain('排队中');
+      expect(text).not.toContain('已完成');
+      expect(host.querySelector('[data-workflow-failure]')).toBeNull();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it('★ 完成态摘要：纯空白不渲染空块，真实摘要照常渲染', async () => {
+    // 「能红」点：摘要不清洗（旧实现原样返回 '   \n  '）→ `{open && summaryText}` 判真，
+    // 只剩「结果」标题的空块出现；清洗后为空则整块不渲染。
+    const blank = await renderCard(makeWorkflowMsg({ status: 'completed', summary: '   \n  ' }));
+    try {
+      expect(blank.host.querySelector('[data-workflow-summary]')).toBeNull();
+    } finally {
+      await blank.cleanup();
+    }
+
+    // 回归守卫：清洗不得把真实摘要一并抹掉。
+    const real = await renderCard(makeWorkflowMsg({ id: 'm-wf-summary', status: 'completed', summary: '  结论  ' }));
+    try {
+      expect(real.host.querySelector('[data-workflow-summary]')?.textContent).toContain('结论');
+    } finally {
+      await real.cleanup();
     }
   });
 });

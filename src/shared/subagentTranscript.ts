@@ -24,6 +24,7 @@
 
 import type { SubagentTranscriptEntry } from './types';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+import { ompToolKind, ompToolTarget } from './ompTool';
 
 /** 派发任务书在转录消息流里的固定 id（契约 189：双端子代理转录把 taskPrompt
  *  作为首条 user 角色消息注入时使用；渲染层按此把它摘出尾部窗口、恒定置顶）。
@@ -392,10 +393,172 @@ export function createTailCoalescer(windowMs: number | (() => number), onFlush: 
 
 /** 工具卡标题：取首行截断；无文本时回落工具名。 */
 function titleOf(entry: SubagentTranscriptEntry): string {
-  const raw = (entry.text ?? '').trim();
+  const raw = (entry.text ?? entry.toolName ?? '').trim();
   if (!raw) return 'tool';
   const oneLine = raw.split(/\r?\n/, 1)[0]!.trim();
   return oneLine.length > TITLE_MAX ? `${oneLine.slice(0, TITLE_MAX)}…` : oneLine;
+}
+
+/**
+ * 历史 omp-rpc 子代理转录的**显示层自愈**：剥掉混进正文里的工具入参 JSON。
+ *
+ * 2026-10-18 报障：`OmpRpcAdapter` 曾把 `assistantMessageEvent.toolcall_delta`
+ * （工具入参 JSON 的流式分片）当正文喂进转录，于是每个工具行前都夹一段
+ * `{"command":…,"cwd":…,"i":…}`。适配器已修（只认 `text_delta`/`thinking_delta`），
+ * 但**已落库的旧条目**仍带着这些分片，且 journal 会原样重放 —— 这里在还原
+ * 消息流时按「结构特征」剥除，双端与历史数据一律受益。
+ *
+ * 判据刻意收得很窄（宁可漏剥，不可误伤模型正文）：
+ *   · 必须是能整体 `JSON.parse` 的对象；
+ *   · 必须含工具目标键（command/path/pattern/query/url/task…）；
+ *   · 其余键必须全部落在已知工具入参名单内。
+ * 刻意**不要求**带 `i`（intent）：引擎在执行期会把 `i`/`ready` 等展示字段剥掉，
+ * 落库实测 bash/grep 的入参里根本没有它们 —— 拿 `i` 当判据会漏剥一半污染。
+ * 只有同时满足的 `{…}` 才删。模型正文里随口引用的 `{"foo":1}`、代码片段里的
+ * 对象、以及不完整的 JSON 分片都原样保留。
+ */
+const TOOL_ARG_ECHO_KEYS = new Set([
+  'i',
+  'command',
+  'cwd',
+  'timeout',
+  'pty',
+  'async',
+  'name',
+  'ready',
+  'path',
+  'file_path',
+  'pattern',
+  'case',
+  'gitignore',
+  'skip',
+  'query',
+  'url',
+  'task',
+  'tasks',
+  'agent',
+  'note',
+  'description',
+  'oldText',
+  'newText',
+  'content',
+  'mode',
+  'code',
+]);
+const TOOL_ARG_ECHO_TARGETS = new Set([
+  'command',
+  'path',
+  'file_path',
+  'pattern',
+  'query',
+  'url',
+  'task',
+  'tasks',
+  'oldText',
+  'newText',
+  'code',
+]);
+
+/** `{` 起、按字符串转义规则配平到对应的 `}`；找不到返回 -1。 */
+function matchJsonObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const c = text[i]!;
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === '\\') escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === '{') depth += 1;
+    else if (c === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isToolArgEchoObject(json: string): boolean {
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    return false;
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const keys = Object.keys(value as Record<string, unknown>);
+  if (keys.length === 0 || !keys.some((k) => TOOL_ARG_ECHO_TARGETS.has(k))) return false;
+  return keys.every((k) => TOOL_ARG_ECHO_KEYS.has(k));
+}
+
+/** 剥除正文中混入的工具入参 JSON 分片（见上方注释）；无命中时原样返回。 */
+export function stripToolCallArgEcho(text: string): string {
+  if (!text.includes('{')) return text;
+  let out = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    const start = text.indexOf('{', cursor);
+    if (start < 0) {
+      out += text.slice(cursor);
+      break;
+    }
+    const end = matchJsonObjectEnd(text, start);
+    if (end < 0) {
+      out += text.slice(cursor);
+      break;
+    }
+    const candidate = text.slice(start, end + 1);
+    if (isToolArgEchoObject(candidate)) {
+      out += text.slice(cursor, start);
+      cursor = end + 1;
+      continue;
+    }
+    // 不是工具入参：整段原样保留并**跳过这个平衡对象**，绝不逐字符重扫 ——
+    // 否则一段上万字符、层层嵌套的代码块会让每个 `{` 都把余文扫一遍（O(n²)）。
+    // 工具入参 echo 只出现在正文顶层（delta 直接拼接），不存在于别的 JSON 内层。
+    out += text.slice(cursor, end + 1);
+    cursor = end + 1;
+  }
+  return out;
+}
+
+/**
+ * 旧 omp-rpc 工具条目的**显示层还原**（2026-10-19 前落库的数据）。
+ *
+ * 旧适配器建转录条目时不写 `toolName`/`toolKind`：`text` 只有工具名（`bash`/`read`），
+ * 展示目标埋在 `input` 的入参 JSON 里。这里按同一份 `ompTool*` 映射无损还原，避免
+ * 历史卡停留在裸 `bash` 行；新条目自带 `toolName`，不会走到本分支。
+ *
+ * 判据刻意收窄：`text` 必须是纯工具名、`input` 必须能解析出该工具的展示目标 ——
+ * 其它引擎（codex 的 text=命令、claude/kimi/opencode 自带 toolKind）一律不碰。
+ */
+function legacyOmpToolCall(
+  entry: SubagentTranscriptEntry,
+): { toolName: string; text: string; toolKind?: string } | undefined {
+  if (entry.kind !== 'tool_call' || entry.toolName !== undefined || entry.toolKind !== undefined || !entry.input) {
+    return undefined;
+  }
+  const name = (entry.text ?? '').trim();
+  if (!/^[a-z][a-z0-9_]*$/.test(name)) return undefined;
+  const kind = ompToolKind(name);
+  if (kind === undefined || kind === 'task') return undefined;
+  let args: unknown;
+  try {
+    args = JSON.parse(entry.input);
+  } catch {
+    return undefined;
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  // 展示目标必须取得出来（命令/路径/pattern）：既保证还原有意义，也避免把
+  // 恰好同名的其它引擎条目误认成 omp（`i` 在**执行期 args 里会被引擎剥掉**，
+  // 落库实测 bash 只剩 command/cwd/pty/timeout，不能拿它当判据）。
+  const target = ompToolTarget(name, args as Record<string, unknown>);
+  if (target === undefined) return undefined;
+  return { toolName: name, toolKind: kind, text: target };
 }
 
 /**
@@ -426,16 +589,21 @@ export function buildTranscriptMessages(
       case 'text':
       case 'think': {
         const kind = e.kind === 'think' ? 'thinking' : 'text';
+        const raw = e.text ?? '';
+        // 旧 omp-rpc 把工具入参 JSON 分片当正文灌进转录（2026-10-19 收口）：
+        // 显示层按结构剥除，已落库的条目同样恢复干净（数据层不动，journal 重放安全）。
+        const text = e.kind === 'text' ? stripToolCallArgEcho(raw) : raw;
+        if (!text.trim()) continue; // 纯 echo / 空条目：不产出空气泡
         // 同 kind 且紧邻 → 续写同一条气泡（跨 kind / 跨工具调用即开新段）。
         if (openKind === e.kind && openAt === out.length - 1) {
-          out[openAt]!.text = (out[openAt]!.text ?? '') + (e.text ?? '');
+          out[openAt]!.text = (out[openAt]!.text ?? '') + text;
           continue;
         }
         out.push({
           id: `st-${e.seq}`,
           turnId: 0,
           kind,
-          text: e.text ?? '',
+          text,
           createdAt: e.ts,
         });
         openKind = e.kind;
@@ -445,14 +613,19 @@ export function buildTranscriptMessages(
       case 'tool_call': {
         const id = `st-${e.seq}`;
         if (e.toolCallId) toolAt.set(e.toolCallId, out.length);
+        // 旧 omp-rpc 条目没有 toolName/toolKind：从 `input` 的入参 JSON 无损还原，
+        // 历史卡也能出命令/路径/pattern 与正确动词（见 legacyOmpToolCall）。
+        const legacy = legacyOmpToolCall(e);
         out.push({
           id,
           turnId: 0,
           kind: 'tool_call',
           toolCallId: e.toolCallId ?? id,
-          title: titleOf(e),
-          toolName: e.text,
-          toolKind: e.toolKind ?? 'other',
+          title: legacy?.text ?? titleOf(e),
+          // 原始工具名（动词/卡片形态的判据）与展示目标（`text`）分离；旧条目没有
+          // toolName 时仍按 `text` 兜底，历史渲染不倒退。
+          toolName: e.toolName ?? legacy?.toolName ?? e.text,
+          toolKind: e.toolKind ?? legacy?.toolKind ?? 'other',
           // 自足工具条目（引擎把结果写回同一条目）：output 即终态。分离式
           // （kimi/claude 另发 tool_result）由下方配对分支回填。
           status: e.ok === false ? 'failed' : e.output != null ? 'completed' : 'in_progress',
@@ -482,8 +655,9 @@ export function buildTranscriptMessages(
             turnId: 0,
             kind: 'tool_call',
             toolCallId: e.toolCallId ?? `st-${e.seq}`,
-            title: 'tool',
-            toolKind: 'other',
+            title: titleOf(e),
+            toolName: e.toolName,
+            toolKind: e.toolKind ?? 'other',
             status: e.ok === false ? 'failed' : 'completed',
             content: text ? { text } : undefined,
             createdAt: e.ts,

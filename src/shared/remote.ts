@@ -747,6 +747,8 @@ export interface RemoteTranscriptEntry {
   output?: string;
   toolCallId?: string;
   toolKind?: string;
+  /** 引擎原始工具名（与展示目标 `text` 分离；旧数据缺省时按 `text` 兜底）。 */
+  toolName?: string;
   ok?: boolean;
   ts: number;
 }
@@ -767,6 +769,32 @@ export interface RemoteMonitorView {
   timedOut?: boolean;
 }
 
+/** 技能提案条目（桌面 `SkillProposalItem` 的同构投影）。
+ *
+ *  `skillMd` 是**完整 SKILL.md 原文**（契约 225：数据层永不截断）：随帧内联或按需下发，
+ *  只取决于传输时机。元数据（name/kind/target/description/evidence）恒内联 —— 手机端
+ *  列表行不依赖 `skillMd`；只有展开 Preview/Source 才需要正文。 */
+export interface RemoteSkillProposalItem {
+  /** kebab-case slug（与桌面同名同判据）。 */
+  name: string;
+  kind: 'new' | 'improvement';
+  /** improvement 的覆盖目标（与 name 相同才允许保存）。 */
+  target?: string;
+  description: string;
+  /** 证据（memory 文件路径，仅展示）。 */
+  evidence?: string[];
+  /** 完整 SKILL.md；`skillMdDeferred` 置位时缺省，展开时经 `session.messageBody` 取回。 */
+  skillMd?: string;
+  /** skillMd 未随帧下发（truthy-only）：终态且超 `REMOTE_BODY_INLINE_MAX`。
+   *  **标记 ≠ 内容被截断** —— 数据层仍是全文，只是把传输时机挪到展开时。 */
+  skillMdDeferred?: true;
+}
+
+/** 一次工具调用的技能提案视图（按引擎上报顺序，1–3 条）。 */
+export interface RemoteSkillProposalsView {
+  items: RemoteSkillProposalItem[];
+}
+
 /** session.messageBody 返回 —— 单条工具调用的**全文正文**（按需拉取，替代随帧下发）。
  *  投影只带「未下发」标记时，手机端展开卡片前用本方法取回。
  *  **恒回全文、永不截断**（数据层 2026-09-23 去截断原则）；handler 内不做 defer 判断，幂等。
@@ -775,6 +803,8 @@ export interface RemoteMessageBody {
   detail?: string;
   command?: string;
   progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
+  /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
+  skillProposals?: RemoteSkillProposalsView;
 }
 
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带
@@ -930,6 +960,9 @@ export type RemoteMessage =
       workflow?: WorkflowRunView;
       /** Claude Code Monitor 工具的监控任务视图（桌面同构投影）。 */
       monitor?: RemoteMonitorView;
+      /** 技能提案（Claude Code `ProposeSkills`）：结构化条目供双端审核卡渲染。
+       *  数据在场即分派（不按引擎名硬编码）；`skillMd` 超阈值时按需取回。 */
+      skillProposals?: RemoteSkillProposalsView;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {

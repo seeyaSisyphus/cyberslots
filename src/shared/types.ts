@@ -84,7 +84,8 @@ export interface SubagentTranscriptEntry {
   seq: number;
   kind: 'text' | 'think' | 'tool_call' | 'tool_result';
   /** text/think = 正文全文（适配层每次发该条目**当前完整正文**，非 delta ——
-   *  渲染层整体替换，丢帧不会永久损坏文本）；tool_call = 工具名。 */
+   *  渲染层整体替换，丢帧不会永久损坏文本）；tool_call = **展示目标**（命令原文 /
+   *  文件路径 / 搜索 pattern；缺省退到工具名，见 `subagentTranscript.titleOf`）。 */
   text?: string;
   /** tool_call 的入参 JSON 原文（截断见各适配层）。 */
   input?: string;
@@ -94,6 +95,10 @@ export interface SubagentTranscriptEntry {
   toolCallId?: string;
   /** tool_call 的工具类别（映射 ToolCallContent.toolKind 的同一枚举口径）。 */
   toolKind?: string;
+  /** tool_call 的**引擎原始工具名**（`bash` / `read` / `grep`…）。渲染层据它选动词与
+   *  卡片形态；`text` 承载展示目标（命令 / 路径），两者不可互相顶替。
+   *  旧数据无此字段时由 `text` 兜底（历史 omp-rpc 曾把二者混用）。 */
+  toolName?: string;
   ok?: boolean;
   ts: number;
 }

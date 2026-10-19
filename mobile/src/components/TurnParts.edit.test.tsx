@@ -288,14 +288,13 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
       id: 'tc-shell-1',
       turnId: 1,
       title: 'bash npm test',
-      toolKind: 'shell',
+      toolKind: 'execute',
       status: 'in_progress',
       createdAt: 1000,
     };
     const groupItem: ToolGroupItem = {
       type: 'tools',
       id: 'grp-shell-1',
-      gkind: 'shell',
       entries: [activeShellMsg],
     };
     const host = document.createElement('div');

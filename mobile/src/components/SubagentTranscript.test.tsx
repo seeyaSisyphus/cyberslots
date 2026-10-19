@@ -85,6 +85,9 @@ const showEarlierButton = (scope: ParentNode): HTMLButtonElement | null =>
   scope.querySelector('button[data-testid="subagent-show-earlier"]');
 const innerShowEarlier = (scope: ParentNode, id: string): HTMLButtonElement | null =>
   scope.querySelector(`button[data-testid="${id}"]`);
+/** 活动组摘要行（统一入组后，连续 line 工具先出一个摘要，展开才逐条）。 */
+const groupSummaryButton = (scope: ParentNode, text: string): HTMLButtonElement | undefined =>
+  [...scope.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(text));
 /** 已挂载的过程行数：ToolLine 的动词 span 带 data-text（与窗口实现方式无关 ——
  *  旧实现「一次性全挂」时这里同样是全量，故它是「旧行为必红」的独立证据）。 */
 const renderedProcessRows = (scope: ParentNode): number => scope.querySelectorAll('[data-text]').length;
@@ -219,11 +222,15 @@ describe('子代理转录懒渲染窗口', () => {
     expect(renderedProcessRows(host)).toBe(0); // 折叠态不挂任何过程行
 
     await clickEl(workedRowButton(host));
+    // 统一入组后，2000 条 line 工具先并成**一个** tools 组：Worked for 内层先出组摘要，
+    // 组摘要展开才是被窗口化的 120 条过程行（旧断言直接数 120 会红，正是分组语义变更）。
+    expect(renderedProcessRows(host)).toBe(0);
+    await clickEl(groupSummaryButton(host, '2000 tools')!);
     expect(renderedProcessRows(host)).toBe(120);
 
-    await clickEl(innerShowEarlier(host, 'subagent-show-earlier-worked')!);
+    await clickEl(innerShowEarlier(host, 'subagent-show-earlier-tools')!);
     expect(renderedProcessRows(host)).toBe(240);
-    expect(innerShowEarlier(host, 'subagent-show-earlier-worked')!.textContent).toContain('120');
+    expect(innerShowEarlier(host, 'subagent-show-earlier-tools')!.textContent).toContain('120');
   });
 
   it('已结束子代理：内层窗口逐次放到底（最早一条可达、按钮随之消失）', async () => {
@@ -231,13 +238,14 @@ describe('子代理转录懒渲染窗口', () => {
       root.render(<SubagentTranscript entries={manyToolEntries(300)} closed={true} taskId="win-closed-all" />);
     });
     await clickEl(workedRowButton(host));
+    await clickEl(groupSummaryButton(host, '300 tools')!);
     expect(renderedProcessRows(host)).toBe(120);
-    for (let i = 0; i < 5 && innerShowEarlier(host, 'subagent-show-earlier-worked'); i++) {
-      await clickEl(innerShowEarlier(host, 'subagent-show-earlier-worked')!);
+    for (let i = 0; i < 5 && innerShowEarlier(host, 'subagent-show-earlier-tools'); i++) {
+      await clickEl(innerShowEarlier(host, 'subagent-show-earlier-tools')!);
     }
     expect(renderedProcessRows(host)).toBe(300);
     expect(host.textContent).toContain('tool-0');
-    expect(innerShowEarlier(host, 'subagent-show-earlier-worked')).toBeNull();
+    expect(innerShowEarlier(host, 'subagent-show-earlier-tools')).toBeNull();
   });
 
   it('已结束子代理：Worked for 里的工具组摘要展开时同样窗口化（组内 300 条只挂 120）', async () => {
@@ -270,6 +278,7 @@ describe('子代理转录懒渲染窗口', () => {
     expect(renderedProcessRows(host)).toBe(0);
 
     await clickEl(workedRowButton(host));
+    await clickEl(groupSummaryButton(host, '400 tools')!);
     expect(renderedProcessRows(host)).toBe(120);
     expect(host.textContent).toContain('PROMPT_MARKER'); // 展开过程流也不把任务书挤走
   });
@@ -408,5 +417,67 @@ describe('子代理转录回到底部按钮分层', () => {
     // 抽屉是 portal 到 document.body，因此在 document.body 中查找
     const button = document.body.querySelector('button[aria-label="回到底部"]');
     expect(button).not.toBeNull();
+  });
+});
+
+/**
+ * 旧 omp-rpc 转录的**显示层自愈**（2026-10-19）：历史条目只有工具名 + 入参 JSON。
+ * 手机端必须与桌面同源地还原成主对话卡面，且原始入参不得出现在正文里。
+ */
+describe('子代理转录 · 旧 omp-rpc 污染自愈', () => {
+  it('text=工具名 + input=入参 → 渲染命令卡 / Read 行，不铺原始 JSON', async () => {
+    const entries: RemoteTranscriptEntry[] = [
+      {
+        seq: 1,
+        kind: 'tool_call',
+        text: 'bash',
+        input: JSON.stringify({ command: 'ls -la', cwd: '/repo', timeout: 30, pty: false, async: false, name: 'ls' }),
+        toolCallId: 'b1',
+        output: 'a b c',
+        ok: true,
+        ts: 1,
+      },
+      {
+        seq: 2,
+        kind: 'tool_call',
+        text: 'read',
+        input: JSON.stringify({ path: 'src/main/engine/historySeed.ts' }),
+        toolCallId: 'r1',
+        output: 'file body',
+        ok: true,
+        ts: 2,
+      },
+    ];
+    await act(async () => {
+      root.render(<SubagentTranscript entries={entries} closed={false} taskId="legacy-tools" />);
+    });
+    // 与主对话同一条管线：连续 execute + read 归入**同一个**活动组，摘要走共享
+    // formatActivitySummary（`Ran 1 command · 1 file`）；还原端内旧「execute/read 各成一组」
+    // 的本地摘要 → 这里会红。
+    expect(host.textContent).toContain('Ran 1 command · 1 file');
+    expect(host.textContent).not.toContain('"cwd"'); // 原始入参绝不上卡面
+    const groupBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Ran 1 command'));
+    expect(groupBtn).toBeTruthy();
+    await clickEl(groupBtn!);
+    expect(host.textContent).toContain('ls -la');
+    expect(host.textContent).toContain('historySeed.ts');
+    expect(host.textContent).toContain('Read');
+  });
+
+  it('旧正文里混入的工具入参 JSON 被剥除，正文保留', async () => {
+    const dirty =
+      'I will inspect the files.{"command":"ls && cat AGENTS.md","cwd":"/repo","timeout":30,"pty":false,"async":false,"name":"ls"}';
+    await act(async () => {
+      root.render(
+        <SubagentTranscript
+          entries={[{ seq: 1, kind: 'text', text: dirty, ts: 1 } as RemoteTranscriptEntry]}
+          closed={false}
+          taskId="legacy-text"
+        />,
+      );
+    });
+    expect(host.textContent).toContain('I will inspect the files.');
+    expect(host.textContent).not.toContain('"command"');
+    expect(host.textContent).not.toContain('"cwd"');
   });
 });

@@ -328,6 +328,14 @@ export interface MobileTranslations {
   workflowOutcomePending: string;
   workflowNoAgents: string;
   workflowNoAgentsFailed: string;
+  /** 失败原因块小标题（与桌面 misc.ts 同键同名）。 */
+  workflowFailureReason: string;
+  /** 复制失败原因按钮文案 / aria-label。 */
+  workflowCopyReason: string;
+  /** 引擎只给内部兜底串或空串时的本地化兜底句（键名由 @shared/workflowFailure 给出）。 */
+  workflowFailureUnknown: string;
+  /** 取消 / 完成终态的零成员中性句（运行态仍用 workflowNoAgents）。 */
+  workflowNoAgentsEnded: string;
   workflowShowPrompt: string;
   workflowShowResult: string;
   workflowViewProcess: string;
@@ -336,14 +344,8 @@ export interface MobileTranslations {
   workflowProcessTooLarge: string;
   workflowCached: string;
   workflowDescLabel: string;
-  teamRoster: string;
-  teamSubagents: string;
-  teamPeers: string;
-  teamSectionSubagents: string;
-  teamSectionPeers: string;
-  teamEmpty: string;
-  teamLoading: string;
-  teamRosterDeferred: string;
+  /** 工具正文按需取回失败（detailDeferred）时的行尾占位；点按重试。 */
+  toolBodyUnavailable: string;
   reviewTitle: string;
   reviewFindings: string;
   reviewConfirmedCount: string;
@@ -356,7 +358,40 @@ export interface MobileTranslations {
   reviewOutcomeFixed: string;
   reviewOutcomeSkipped: string;
   reviewOutcomeNoChange: string;
-  teamAgeAgo: string;
+  // 技能提案审核卡（Claude ProposeSkills；键名与桌面 misc 域同名）
+  skillProposalTitle: string;
+  skillProposalCount: string;
+  skillProposalNew: string;
+  skillProposalImprove: string;
+  skillProposalImproveTarget: string;
+  skillProposalEvidence: string;
+  skillProposalEvidenceTitle: string;
+  skillProposalPreview: string;
+  skillProposalSource: string;
+  skillProposalSave: string;
+  skillProposalSaving: string;
+  skillProposalSaved: string;
+  skillProposalOverwrite: string;
+  skillProposalConfirmOverwrite: string;
+  skillProposalSaveDisabled: string;
+  skillProposalTargets: string;
+  skillProposalSaveUnavailable: string;
+  /** 赛马角色会话（无人值守泳道）只读：隐藏保存按钮，卡内以中性说明披露。 */
+  skillProposalReadOnly: string;
+  skillProposalFailed: string;
+  skillProposalCanceled: string;
+  skillProposalEmpty: string;
+  skillProposalLoading: string;
+  skillProposalSaveFailed: string;
+  skillProposalConflictName: string;
+  skillProposalManagerOff: string;
+  skillProposalFrontmatterHint: string;
+  skillProposalClose: string;
+  skillProposalEmptyBody: string;
+  /** SKILL.md 正文按需取回（skillMdDeferred）时的加载/失败态。 */
+  skillProposalBodyLoading: string;
+  skillProposalBodyFailed: string;
+  skillProposalRetry: string;
   workflowStatTokens: string;
   workflowStatCalls: string;
   workflowStatTime: string;

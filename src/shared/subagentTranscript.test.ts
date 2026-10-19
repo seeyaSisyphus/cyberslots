@@ -9,7 +9,13 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { captureTaskPrompt, isReceiptRowRedundant, isSummaryRedundantByTranscript } from './subagentTranscript';
+import {
+  buildTranscriptMessages,
+  captureTaskPrompt,
+  isReceiptRowRedundant,
+  isSummaryRedundantByTranscript,
+  stripToolCallArgEcho,
+} from './subagentTranscript';
 
 /**
  * 旧任务书上限的字面量（`TASK_PROMPT_MAX` 已在 2026-09-23 随去截断一并删除）。
@@ -170,5 +176,115 @@ describe('isReceiptRowRedundant', () => {
   it('非回执卡一律不冗余（本判据只管回执行，不得波及普通结果摘要）', () => {
     expect(isReceiptRowRedundant(undefined, '任务书')).toBe(false);
     expect(isReceiptRowRedundant(false, '任务书')).toBe(false);
+  });
+});
+
+/**
+ * 旧 omp-rpc 子代理转录的**显示层自愈**：2026-10-19 前，适配器把
+ * `assistantMessageEvent.toolcall_delta`（工具入参 JSON 分片）当正文灌进转录，
+ * 每个工具行前夹一段 `{"command":…,"cwd":…,"i":…}`。适配器已修，但已落库的
+ * 旧条目仍在（journal 会重放）—— 还原消息流时按结构剥除，双端与历史数据同享。
+ */
+describe('stripToolCallArgEcho + buildTranscriptMessages 旧 omp-rpc 污染自愈', () => {
+  const BASH = JSON.stringify({
+    command: 'ls && cat AGENTS.md',
+    cwd: '/repo',
+    i: 'Listing repo root',
+    timeout: 30,
+    pty: false,
+    async: false,
+    name: 'ls',
+    ready: null,
+  });
+  const READ = JSON.stringify({ i: 'Reading historySeed.ts', path: 'src/main/engine/historySeed.ts' });
+
+  it('正文前后的工具入参分片被剥除，正文逐字保留（含多个连续分片）', () => {
+    expect(stripToolCallArgEcho(`I'll read the files.${BASH}${READ} Done.`)).toBe("I'll read the files. Done.");
+    expect(stripToolCallArgEcho(`${BASH}${READ}`)).toBe('');
+  });
+
+  it('命令字符串里的花括号 / 转义引号不破坏配平；未闭合的 JSON 原样保留', () => {
+    const nested = JSON.stringify({
+      command: 'printf \'{"a":1}\'',
+      cwd: '/repo',
+      i: 'Echo braces',
+      timeout: 30,
+      pty: false,
+      async: false,
+      name: 'x',
+      ready: null,
+    });
+    expect(stripToolCallArgEcho(`before${nested}after`)).toBe('beforeafter');
+    expect(stripToolCallArgEcho('hello {"command":"ls"')).toBe('hello {"command":"ls"');
+  });
+
+  it('非工具入参的 JSON 一律不误伤（未知键 / 无 intent / 普通对象）', () => {
+    expect(stripToolCallArgEcho('see {"foo":1}')).toBe('see {"foo":1}');
+    expect(stripToolCallArgEcho('see {"i":"x","path":"a","extra":true}')).toBe('see {"i":"x","path":"a","extra":true}');
+    // 执行期 args 会被引擎剥掉 `i`（真实落库形态）—— 单键工具入参也必须剥。
+    expect(stripToolCallArgEcho('{"path":"a"}')).toBe('');
+    expect(stripToolCallArgEcho('x{"pattern":"model-switch"}y')).toBe('xy');
+    expect(stripToolCallArgEcho('plain text')).toBe('plain text');
+  });
+
+  it('纯 echo 正文条目整条丢弃，不产出空气泡；相邻真实正文照常合并', () => {
+    const msgs = buildTranscriptMessages([
+      { seq: 1, kind: 'text', text: `Hello.${BASH}`, ts: 1 },
+      { seq: 2, kind: 'text', text: READ, ts: 2 },
+      { seq: 3, kind: 'text', text: ' world', ts: 3 },
+    ]);
+    expect(msgs.filter((m) => m.kind === 'text')).toHaveLength(1);
+    expect(msgs[0]?.text).toBe('Hello. world');
+  });
+
+  it('工具条目：toolName 与展示目标分离；旧条目无 toolName 时按 text 兜底', () => {
+    const msgs = buildTranscriptMessages([
+      { seq: 1, kind: 'tool_call', toolCallId: 'a', toolName: 'read', text: 'src/a.ts', toolKind: 'read', ts: 1 },
+      { seq: 2, kind: 'tool_call', toolCallId: 'b', text: 'legacy-tool', ts: 2 },
+    ]);
+    expect(msgs[0]).toMatchObject({ title: 'src/a.ts', toolName: 'read', toolKind: 'read' });
+    // 历史条目把工具名放在 text 里 —— toolName 缺省时不得丢动词判据。
+    expect(msgs[1]).toMatchObject({ title: 'legacy-tool', toolName: 'legacy-tool', toolKind: 'other' });
+  });
+});
+
+/**
+ * 旧 omp-rpc 条目（2026-10-19 前落库）的显示层还原：当时只把工具名写进 `text`，
+ * 没有 toolName/toolKind，但入参 JSON 仍在 `input` 里 —— 历史卡也该出
+ * 「命令卡 / Read 路径 / Grepped pattern」，而不是停在裸 `bash` 行。
+ */
+describe('buildTranscriptMessages 旧 omp-rpc 工具条目还原', () => {
+  it('text=工具名 + input=入参 JSON → 还原展示目标 / toolName / toolKind', () => {
+    // 真实落库形态：执行期 args 已剥掉 `i`/`ready`（只剩工具自己认的字段）。
+    const bashInput = JSON.stringify({
+      command: 'ls -la',
+      cwd: '/repo',
+      timeout: 30,
+      pty: false,
+      async: false,
+      name: 'ls',
+    });
+    const msgs = buildTranscriptMessages([
+      { seq: 1, kind: 'tool_call', toolCallId: 'a', text: 'bash', input: bashInput, ts: 1 },
+      { seq: 2, kind: 'tool_call', toolCallId: 'b', text: 'read', input: '{"path":"src/a.ts"}', ts: 2 },
+    ]);
+    expect(msgs[0]).toMatchObject({ title: 'ls -la', toolName: 'bash', toolKind: 'execute' });
+    expect(msgs[1]).toMatchObject({ title: 'src/a.ts', toolName: 'read', toolKind: 'read' });
+  });
+
+  it('非 omp 形态的旧条目不被误还原（text=命令 / input 非对象）', () => {
+    const msgs = buildTranscriptMessages([
+      { seq: 1, kind: 'tool_call', toolCallId: 'a', text: 'ls -la', input: 'ls -la', toolKind: 'execute', ts: 1 },
+    ]);
+    expect(msgs[0]).toMatchObject({ title: 'ls -la', toolName: 'ls -la', toolKind: 'execute' });
+  });
+});
+
+describe('stripToolCallArgEcho 非工具 JSON 的保留与线性扫描', () => {
+  it('嵌套代码块 / 非工具 JSON 原样保留（平衡对象整段跳过，不逐字符重扫）', () => {
+    const code = 'function f() { if (x) { return {a:1}; } }';
+    expect(stripToolCallArgEcho(code)).toBe(code);
+    const big = `prefix ${'{'.repeat(2000)}x${'}'.repeat(2000)} suffix`;
+    expect(stripToolCallArgEcho(big)).toBe(big);
   });
 });

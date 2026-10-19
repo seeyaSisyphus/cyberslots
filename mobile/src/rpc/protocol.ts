@@ -563,6 +563,8 @@ export interface RemoteTranscriptEntry {
   output?: string;
   toolCallId?: string;
   toolKind?: string;
+  /** 引擎原始工具名（与展示目标 `text` 分离；旧数据缺省时按 `text` 兜底）。 */
+  toolName?: string;
   ok?: boolean;
   ts: number;
 }
@@ -698,6 +700,25 @@ export interface RemoteMonitorView {
   timedOut?: boolean;
 }
 
+/** 技能提案条目（与 src/shared/remote.ts 的 RemoteSkillProposalItem 同步维护）。
+ *  `skillMd` 是完整 SKILL.md 原文：内联或按需下发只影响传输时机，内容永不截断。 */
+export interface RemoteSkillProposalItem {
+  name: string;
+  kind: 'new' | 'improvement';
+  target?: string;
+  description: string;
+  evidence?: string[];
+  /** 完整 SKILL.md；`skillMdDeferred` 置位时缺省，展开时经 `session.messageBody` 取回。 */
+  skillMd?: string;
+  /** skillMd 未随帧下发（truthy-only）：终端态且超阈值。标记 ≠ 截断。 */
+  skillMdDeferred?: true;
+}
+
+/** 一次工具调用的技能提案视图（与桌面同构）。 */
+export interface RemoteSkillProposalsView {
+  items: RemoteSkillProposalItem[];
+}
+
 /** session.messageBody 返回 —— 单条工具调用的**全文正文**（按需拉取，替代随帧下发）。
  *  投影只带「未下发」标记时，展开卡片前用本方法取回；**恒回全文、永不截断**。
  *  与 src/shared/remote.ts 同步维护（R3 协议 parity 门禁配对）。 */
@@ -705,7 +726,41 @@ export interface RemoteMessageBody {
   detail?: string;
   command?: string;
   progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
+  /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
+  skillProposals?: RemoteSkillProposalsView;
 }
+
+/** 技能投影目标（桌面 @shared/types 的 SkillTargetId 同形镜像）。 */
+export type SkillTargetId = 'codex' | 'kimi' | 'claude' | 'opencode' | 'generic';
+
+/** skill.proposalSave 请求：只传定位信息，提案正文由主进程回读权威消息取得。
+ *  `messageId` 是消息库主键（UnifiedMessage.id），不是 toolCallId。 */
+export interface RemoteSkillProposalSaveRequest {
+  sessionId: string;
+  messageId: string;
+  index: number;
+  targets: SkillTargetId[];
+}
+
+export type RemoteSkillProposalTargetOutcome =
+  | { target: SkillTargetId; status: 'projected'; method?: string }
+  | { target: SkillTargetId; status: 'conflict'; path: string }
+  | { target: SkillTargetId; status: 'error'; error: string };
+
+/** skill.proposalSave 结果（与桌面 SkillProposalSaveResult 同构；`entry` 手机端不消费）。 */
+export type RemoteSkillProposalSaveResult =
+  | {
+      ok: true;
+      targets: RemoteSkillProposalTargetOutcome[];
+      alreadySaved: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      /** 投影阶段失败时携带逐目标结果（conflict / partial / error）。 */
+      targets?: RemoteSkillProposalTargetOutcome[];
+    };
 
 /** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
 export interface RemoteRaceResult {
@@ -818,6 +873,9 @@ export type RemoteMessage =
       groupSummary?: string;
       /** 代码评审结论（claude ReportFindings）：结构化条目供移动端评审卡渲染。 */
       findings?: ReviewFindings;
+      /** 技能提案（Claude Code ProposeSkills）：结构化条目供移动端审核卡渲染。
+       *  数据在场即分派（不按引擎名硬编码）；`skillMd` 超阈值时经 messageBody 取回。 */
+      skillProposals?: RemoteSkillProposalsView;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {

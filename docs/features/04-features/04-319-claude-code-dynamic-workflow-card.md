@@ -723,3 +723,104 @@ cd mobile && npm run dev
 1. 手机端保持消息列表贴底，点击 Workflow 卡 ⓘ：说明条出现时下方 job_output 不应先被顶出视口再弹回。
 2. 上滑离开底部后点击 ⓘ：说明条只就地展开 / 收起，视口不被强制拽回底部。
 3. 桌面端与手机端行为一致；大窗内点击 ⓘ 不产生滚动跳动。
+
+---
+
+# 4.319.13 ListAgents 归位为工具行 · 连续活动分组 · 快照重复压缩（一次性查询不再成卡 · 分组按连续活动 · 同签名 ×N · 契约 351 / 431）
+
+## 1. 背景与诉求
+
+用户连续两次附手机端截图追问：
+
+1. 「总看到有这种空的 workflow 卡，是识别错误吗」——截图里是一张 `协作网络 · 0 子代理 · 0 对等会话 / 暂无成员` 的空卡，下方是 `∞ open-source-agent-borrow-sweep (10) 4/5` 的工作流行条。
+2. 「这不就是工具调用命令的执行结果吗，为什么要单独输出到正文」——同一张卡在执行流里夹在 `Ran 3 commands` 与 `Ran 18 commands` 之间。
+
+核对本机消息库（会话 `289b61f2…`「shadow git优化」）：
+
+- 09:10:07 的一次 `ListAgents` 返回 `No reachable agents — no other Claude session is running on this machine right now`；卡片据此渲染 0/0 与「暂无成员」，**引擎给出的原因被丢弃**。
+- 两端 `ToolCallItem` / `ToolStandalone` 对 `ListAgents` early-return `TeamRosterCard`，**工具行整个消失**，卡片成为正文兄弟节点；空查询也占一张完整卡。
+- `buildStream` 按 `toolKind` 切 shell / explore，`other` 永不入组；卡片把连续命令切成 `Ran 3 commands` / 卡片 / `Ran 18 commands` 三段。
+- 频率实测：本会话 `ListAgents` 13 次，其中 10 次挤在 3 分钟内；全库 12 个会话共 41 次。卡片形态会连续刷屏。
+
+判据结论：**功能设计遗漏**——把「一次性查询」抬成了「有生命周期的产物卡」，且工具结果脱离了自己的工具行独立成块。与既定的「卡 = 产物 / 行 = 动作」分层相冲。
+
+## 2. 目标与分层
+
+| 层 | 判据 | 形态 | 例子 |
+|---|---|---|---|
+| 卡 | 有生命周期、可下钻、用户会回来 | 卡头 + 分阶段内容 | Workflow、Task、Review、Edit、Monitor、Compaction、SkillProposal |
+| 行 | 一次性动作/查询，结果是载荷 | 单行 + 原地展开 | Bash、grep、ListAgents、SendMessage、MCP |
+| 面板 | 会话级持续状态，跨回合存在 | TopRails 行条 + 抽屉 | Goal、Race、Workflow Rail、后台任务 |
+
+一句话：**能被「完成」的东西才配卡；只是「发生过」的东西只配行。**
+
+## 3. 落地
+
+### 3.1 单一真源 `src/shared/toolPresentation.ts`（新增）
+
+- `toolPresentationOf(msg)`：固定顺序 `monitor → workflow → review → skillProposal → compact → task → edit → shell → line`，双载体（桌面 `content.*` / 手机顶层投影）全认；两端 dispatch 只剩 `switch` 映射。
+- `joinsActivityGroup(msg)`：只有 `shell | line` 入组；后台跨回合工具（顶层 `background` / `content.background`）与带图工具（`content.images`）额外否决——前者会让整组永久 active、后者会把缩略图吞进组摘要。
+- `activityCategoryOf` / `summarizeActivity` / `formatActivitySummary` / `activityLeadKind`：类别（command / read / search / fetch / agent / other）、计数与英文摘要（单复数、混合、agent-only）统一在这里；thinking 行不计入类别。
+- `assertNever(value: never)`：两端 switch 显式 `case 'line'` 后调用；新增 presentation 而某端漏接线 → **typecheck 直接报错**，不再静默降级成工具行。
+
+### 3.2 ListAgents 归位工具行
+
+- 删除两端 `TeamRosterCard` / `RosterRow` / `rosterStateColor` / `isTeamRosterTool` 与 9 个 roster 专用 i18n 键。
+- 行标签：`Listed N agents · M peers`（`agentMessageView` 产出；空花名册也出 0/0 计数）。
+- 展开：引擎原文花名册（`agentMessageDetail` 回退原文），不再有「暂无成员」空态。
+- 空查询：header 命中即返回 roster（`parseAgentRoster` 允许 0 小节，原因落 `rawLines`），行出 `0 agents · 0 peers`、展开出原因；无 header 的裸文本保持 `Listed` + 原文回退，不揣造计数。
+- 手机端 `detailDeferred`：展开前经 `useMessageBody` 取回；取回失败显示 `toolBodyUnavailable` 占位并可再次点按重试。
+
+### 3.3 连续活动分组
+
+- `buildStream` 不再按 `toolKind` 分 shell / explore：连续的「非产物工具」共用一个活动组（含 ListAgents / SendMessage / MCP），紧邻思考回拉组头。
+- 产物卡、后台工具、带图工具**打断**分组，保持顶层可见。
+- 完成态摘要按类别计数：`Ran 18 commands · 3 files · 1 search · 1 agent query`；只有 agent 时 `1 agent query`，只有 other 时 `2 tools`。
+- 单条 line 工具（agent / other）不套 `1 agent query` 摘要，直接出带计数的行；纯快照单行组直接出 `Listed … ×N`。
+
+### 3.4 同签名快照压缩
+
+- `snapshotSignature(msg)`：仅终态（completed / failed / canceled）的 `ListAgents`；按解析后的稳定结构签名（`sessionRef` + 成员 `name/ref/mode/state` + `rawLines` + `extras` + status），**忽略 age**；解析失败回退规范化原文；正文缺失 / 非终态返回 `undefined`。
+- `collapseSnapshotRuns(entries)`：只压**相邻**同签名行；思考或其它工具会打断；每行携带全部被折叠条目与 `repeat`。
+- 渲染：行尾 `×N`，展开逐条 `ToolLine`（每条可独立展开原文）；`repeat === 1` 不引入额外层级。
+
+### 3.5 门禁与契约
+
+- 12 个共享符号登记进 `scripts/check-reuse.mjs` 的 `REPEAT_DENYLIST`，并补 3 条 selftest 反例（函数声明 / 箭头常量 / 泛型函数）；端内再抄一份会被拦。
+- 契约 351 改写为「活动组内的工具行 + 原地展开花名册；不得单独成卡」；新增契约 431「工具结果归属分层（卡 / 行 / 面板；工具结果不得作为正文兄弟块）」；`node scripts/agents-md.mjs sync` 重生索引。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/toolPresentation.ts`（新增） | 呈现分类 / 入组资格 / 类别计数 / 摘要 / lead kind / 穷尽性守卫 |
+| `src/shared/turnFold.ts` | `buildStream` 连续活动分组；`parseAgentRoster` header-only；`snapshotSignature` / `collapseSnapshotRuns`；删除 `gkind` |
+| `src/renderer/src/components/MessageItem.tsx` | 删除花名册卡与早退；`ToolCallItem` switch；`ToolLine` 支持 `repeat`；`SnapshotRun` |
+| `src/renderer/src/components/MessageList.tsx` | `ToolGroup` 类别摘要、按 rows 开窗、逐条分派、`CollapsedRows` |
+| `src/renderer/src/components/SubagentTranscript.tsx` | 删除本地摘要，统一共享摘要与 presentation 分派 |
+| `mobile/src/components/TurnParts.tsx` | 手机同构：删除花名册卡、`ToolStandalone` switch、`ActivityGroup` / `ActivityWindow` / `ToolRow` / `SnapshotRun` |
+| `mobile/src/components/StreamItems.tsx` | memo 比较去掉 `gkind`，保留 id + entries 长度 + 逐条身份 |
+| `mobile/src/components/MessageBubble.tsx` | 兜底分支注释：不可达、非呈现真源、禁止扩展分类 |
+| `src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{zh,en,types}.ts` | 删除 9 个 roster 键；手机新增 `toolBodyUnavailable` |
+| `scripts/check-reuse.mjs` | 12 个共享符号登记 + selftest 反例 |
+| `docs/agents/engine.md`、`docs/agents/ui.md`、`AGENTS.md` | 契约 351 改写、431 新增、索引 sync |
+
+## 5. 验证
+
+- `npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes / test-policy）通过。
+- 定向 **15 文件 / 273 例全绿**：`toolPresentation` 35、`turnFold` 107、`turnFold.agentRoster` 8、`MessageItem.listAgents` 4、`MessageList.thinkingFold` 14、`SubagentTranscript.toolSummary` 3、`SubagentTranscript.window` 23、`TurnParts.listAgents` 9、`TurnParts.thinkingFold` 3、`TurnParts.edit` 10、`SubagentTranscript`（手机）20、`StreamItems.memo` 6、`turnFold.streamEcho` 22、`i18nParity` 6，以及并发会话的 `turnFold.skillProposal` 3。
+- 变异自检：删 shell 分支 / 删 background 否决 / 还原卡片分派（background ListAgents）/ 加 presentation 成员 → 均实测转红；`assertNever` 变异得到 `TS2345`。
+- 未跑全量（契约 417）。
+
+## 6. 已知边界
+
+- **`gkind` 兼容字段**：`test/turnFold.skillProposal.test.ts` 是并发会话的未跟踪文件且在其 scope 内（契约 359），仍以 `{ type:'tools', gkind:'explore' }` 断言分组；为不打红共享树，`ToolGroupItemOf` 保留 `gkind?` 作为**显式豁免**的 deprecated 派生字段（只写不读）。对方迁到 `type + entries` 后即可删除。
+- **deferred 快照不折叠**：手机 `detailDeferred` 的正文取回后落在 `messageBodies`，不触发组 rows 重算；属「少折、不误折」，已在测试注释写明。
+- **活动窗进行中紧凑行不可展**：定高 3 行视窗不被内联展开打穿；花名册入口在组终态后的摘要展开，或该 line 工具单独成行时。
+
+## 7. 待用户实测
+
+1. 桌面与手机端各打开一个调用过 `ListAgents` 的会话：回合结束后组摘要 → 展开 → `Listed …` 行 → 展开看引擎原文；空查询显示 `0 agents · 0 peers` + 原因，不再出现「暂无成员」空卡。
+2. 连续两次相同快照：只出现一行 `×N`，展开后逐条可看；被思考或其它工具隔开时不合并。
+3. 回归：Workflow / Task / Review / Edit 仍各自成卡并打断活动组；命令组摘要仍正确。
+4. 手机端需重新构建 / 部署 PWA 后验证（旧 bundle 仍会显示旧卡）。

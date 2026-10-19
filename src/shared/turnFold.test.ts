@@ -5,20 +5,20 @@
  * 私有实现（逐字复制的临时夹具）」「手机端同构移植实现」，把 `buildStream`
  * 的 items 序列、`foldFinishedTurns` 的 RenderItem 序列、流尾活动位、
  * `toolLabel` 输出序列化落盘；两端实测 60/60 完全一致。共享真源建成后，
- * 三者逐字节相等（含条目顺序、组 id 生成、gkind、worked key/durationMs）。
+ * 三者逐字节相等（含条目顺序、组 id 生成、worked key/durationMs）。
  * 一次性对拍脚本与临时夹具已按纪律删除；语料与投影在本文件内联，不参与应用构建。
  *
  * 覆盖：空数组 / 单条 / plan（空 / sessionLevel / turnId=0）/ 已定稿空 text /
  * streaming 空 text / 已作答与未作答 permission / 未作答 ask_user / todo 工具行 /
- * explore 与 shell 连续成组 / 同类组不相邻 / 组前 thinking 回拉 / 组间 thinking
- * 并入 / 非分组工具独立渲染 / 同 turnId 撞号跨代 / 多回合 / trailing text /
+ * 连续活动成组（shell + line 不再分家）/ 同类组不相邻（同一组）/ 组前 thinking
+ * 回拉 / 组间 thinking 并入 / 产物卡打断活动组 / 同 turnId 撞号跨代 / 多回合 / trailing text /
  * 单 text 不折叠 / 无 turn_end 进行中 / 组内含进行中工具 / planDoc / 中文 /
  * 超长行 / 围栏碎片 / toolLabel 全动词表 + 双端 diff 形态。
  */
 
 import { describe, expect, it } from 'vitest';
 
-import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasInFlightTurn, hasVisibleActivity, isUserStoppedTurn, shouldShowWorkingTail, toolGroupSummary, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, collapseSnapshotRuns, foldFinishedTurns, hasInFlightTurn, hasVisibleActivity, isUserStoppedTurn, parseAgentRoster, shouldShowWorkingTail, snapshotSignature, toolGroupSummary, toolLabel } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -278,7 +278,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m3",
-    "g": "explore",
     "e": [
      "tool_call:m3"
     ]
@@ -331,7 +330,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
      "tool_call:m2",
      "tool_call:m3",
@@ -400,7 +398,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "shell",
     "e": [
      "tool_call:m2",
      "tool_call:m3"
@@ -462,24 +459,9 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
-     "tool_call:m2"
-    ]
-   },
-   {
-    "t": "tools",
-    "id": "tools-m3",
-    "g": "shell",
-    "e": [
-     "tool_call:m3"
-    ]
-   },
-   {
-    "t": "tools",
-    "id": "tools-m4",
-    "g": "explore",
-    "e": [
+     "tool_call:m2",
+     "tool_call:m3",
      "tool_call:m4"
     ]
    },
@@ -505,9 +487,7 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "key": "1#0",
     "d": 7000,
     "items": [
-     "tools:tools-m2[tool_call:m2]",
-     "tools:tools-m3[tool_call:m3]",
-     "tools:tools-m4[tool_call:m4]"
+     "tools:tools-m2[tool_call:m2|tool_call:m3|tool_call:m4]"
     ]
    },
    {
@@ -546,7 +526,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m3",
-    "g": "explore",
     "e": [
      "thinking:m2",
      "tool_call:m3"
@@ -606,7 +585,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
      "tool_call:m2",
      "thinking:m3",
@@ -661,7 +639,7 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    }
   ]
  },
- "非分组工具独立渲染": {
+ "line 工具入组": {
   "stream": [
    {
     "t": "msg",
@@ -674,9 +652,11 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "id": "m2"
    },
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m3"
+    "t": "tools",
+    "id": "tools-m3",
+    "e": [
+     "tool_call:m3"
+    ]
    },
    {
     "t": "msg",
@@ -701,7 +681,7 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "d": 6000,
     "items": [
      "tool_call:m2",
-     "tool_call:m3"
+     "tools:tools-m3[tool_call:m3]"
     ]
    },
    {
@@ -736,7 +716,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
      "tool_call:m2"
     ]
@@ -759,7 +738,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m6",
-    "g": "explore",
     "e": [
      "tool_call:m6"
     ]
@@ -845,7 +823,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m3",
-    "g": "shell",
     "e": [
      "thinking:m2",
      "tool_call:m3"
@@ -869,7 +846,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m8",
-    "g": "explore",
     "e": [
      "thinking:m7",
      "tool_call:m8"
@@ -908,7 +884,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m8",
-    "g": "explore",
     "e": [
      "thinking:m7",
      "tool_call:m8"
@@ -941,7 +916,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m3",
-    "g": "explore",
     "e": [
      "tool_call:m3"
     ]
@@ -1001,7 +975,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
      "tool_call:m2"
     ]
@@ -1060,7 +1033,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m3",
-    "g": "explore",
     "e": [
      "thinking:m2",
      "tool_call:m3"
@@ -1081,7 +1053,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m3",
-    "g": "explore",
     "e": [
      "thinking:m2",
      "tool_call:m3"
@@ -1111,7 +1082,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
      "tool_call:m2",
      "tool_call:m3"
@@ -1142,7 +1112,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
      "tool_call:m2",
      "tool_call:m3"
@@ -1247,7 +1216,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m5",
-    "g": "shell",
     "e": [
      "thinking:m4",
      "tool_call:m5"
@@ -1316,7 +1284,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m2",
-    "g": "explore",
     "e": [
      "tool_call:m2"
     ]
@@ -1373,14 +1340,12 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "id": "m1"
    },
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m2"
-   },
-   {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m3"
+    "t": "tools",
+    "id": "tools-m2",
+    "e": [
+     "tool_call:m2",
+     "tool_call:m3"
+    ]
    },
    {
     "t": "msg",
@@ -1404,8 +1369,7 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "key": "1#0",
     "d": 1,
     "items": [
-     "tool_call:m2",
-     "tool_call:m3"
+     "tools:tools-m2[tool_call:m2|tool_call:m3]"
     ]
    },
    {
@@ -1439,7 +1403,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m3",
-    "g": "explore",
     "e": [
      "tool_call:m3",
      "tool_call:m5"
@@ -1496,16 +1459,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 grep": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1519,16 +1486,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 glob": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1544,7 +1515,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -1554,7 +1524,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -1571,16 +1540,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 ls": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1594,16 +1567,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 list_dir": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1617,16 +1594,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 web_search": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1642,7 +1623,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -1652,7 +1632,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -1671,7 +1650,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -1681,7 +1659,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -1709,16 +1686,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 plan": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1755,16 +1736,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 agent": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1778,16 +1763,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 lsp": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1801,16 +1790,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 debug": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1824,16 +1817,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 browser": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1847,16 +1844,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 eval": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1870,16 +1871,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 python": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1893,16 +1898,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 notebook": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1916,16 +1925,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 hub": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1939,16 +1952,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 ast_grep": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1962,16 +1979,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 inspect_image": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -1985,16 +2006,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 vision": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -2008,16 +2033,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 generate_image": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -2054,16 +2083,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 patch": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -2077,16 +2110,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 write": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -2100,16 +2137,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 动词表 unknown_tool": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -2169,16 +2210,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
  "toolLabel 无 locations 用标题路径": {
   "stream": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "folded": [
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m1"
+    "t": "tools",
+    "id": "tools-m1",
+    "e": [
+     "tool_call:m1"
+    ]
    }
   ],
   "activity": false,
@@ -2194,7 +2239,6 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -2205,30 +2249,20 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "id": "m2"
    },
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m3"
-   },
-   {
     "t": "tools",
-    "id": "tools-m4",
-    "g": "explore",
+    "id": "tools-m3",
     "e": [
+     "tool_call:m3",
      "tool_call:m4",
-     "tool_call:m5"
+     "tool_call:m5",
+     "tool_call:m6"
     ]
-   },
-   {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m6"
    }
   ],
   "folded": [
    {
     "t": "tools",
     "id": "tools-m1",
-    "g": "explore",
     "e": [
      "tool_call:m1"
     ]
@@ -2239,23 +2273,14 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "id": "m2"
    },
    {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m3"
-   },
-   {
     "t": "tools",
-    "id": "tools-m4",
-    "g": "explore",
+    "id": "tools-m3",
     "e": [
+     "tool_call:m3",
      "tool_call:m4",
-     "tool_call:m5"
+     "tool_call:m5",
+     "tool_call:m6"
     ]
-   },
-   {
-    "t": "msg",
-    "k": "tool_call",
-    "id": "m6"
    }
   ],
   "activity": false,
@@ -2282,6 +2307,134 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    },
    {
     "verb": "Plain 标题"
+   }
+  ]
+ },
+ "background Bash + read + turn_end": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m2"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "e": [
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m2"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 4000,
+    "items": [
+     "tools:tools-m3[tool_call:m3]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "execute 2"
+   },
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   }
+  ]
+ },
+ "other/agent 混合入组": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "e": [
+     "tool_call:m2",
+     "tool_call:m3",
+     "tool_call:m4"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 5000,
+    "items": [
+     "tools:tools-m2[tool_call:m2|tool_call:m3|tool_call:m4]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "other 2"
+   },
+   {
+    "verb": "Listed",
+    "object": "1 agent · 0 peers"
+   },
+   {
+    "verb": "Read",
+    "object": "a.ts"
    }
   ]
  }
@@ -2324,7 +2477,13 @@ interface CorpusMsg {
   engine?: string;
   modelId?: string;
   message?: string;
-  content?: { diff?: { path: string; oldText?: string; newText?: string } };
+  content?: {
+    text?: string;
+    diff?: { path: string; oldText?: string; newText?: string };
+    background?: boolean;
+    progress?: unknown;
+    images?: string[];
+  };
   diff?: { path: string; oldText?: string; newText?: string };
   planImplemented?: boolean;
 }
@@ -2412,8 +2571,9 @@ const system = (turnId: number, t: string): CorpusMsg => ({ ...base(), kind: 'sy
 const error = (turnId: number, m: string): CorpusMsg => ({ ...base(), kind: 'error', turnId, message: m });
 
 /** 规范化投影（录制器与永久测试共用同一把尺子）：保留折叠结构与顺序、
- *  分组 id / gkind、条目 kind:id 序列、worked key/durationMs、流尾活动位、
- *  toolLabel 输出；消息正文不投影（由结构化对拍与实际数据驱动断言覆盖）。 */
+ *  分组 id、条目 kind:id 序列、worked key/durationMs、流尾活动位、
+ *  toolLabel 输出；消息正文不投影（由结构化对拍与实际数据驱动断言覆盖）。
+ *  组类型（旧版的分组类别字段）已删除：渲染端改用 summarizeActivity 派生。 */
 interface TurnFoldGolden {
   stream: Array<Record<string, unknown>>;
   folded: Array<Record<string, unknown>>;
@@ -2422,7 +2582,7 @@ interface TurnFoldGolden {
 }
 
 function projectTurnFold(
-  stream: ReadonlyArray<{ type: string; msg?: { kind: string; id: string }; id?: string; gkind?: string; entries?: ReadonlyArray<{ kind: string; id: string }> }>,
+  stream: ReadonlyArray<{ type: string; msg?: { kind: string; id: string }; id?: string; entries?: ReadonlyArray<{ kind: string; id: string }> }>,
   folded: ReadonlyArray<object>,
   activity: boolean,
   labels: Array<{ verb: string; object?: string }>,
@@ -2431,7 +2591,7 @@ function projectTurnFold(
   const streamItem = (it: (typeof stream)[number]): Record<string, unknown> =>
     it.type === 'msg'
       ? { t: 'msg', k: it.msg!.kind, id: it.msg!.id }
-      : { t: 'tools', id: it.id, g: it.gkind, e: (it.entries ?? []).map(entryKey) };
+      : { t: 'tools', id: it.id, e: (it.entries ?? []).map(entryKey) };
   return {
     stream: stream.map(streamItem),
     folded: folded.map((raw): Record<string, unknown> => {
@@ -2439,11 +2599,10 @@ function projectTurnFold(
         type: string;
         msg?: { kind: string; id: string };
         id?: string;
-        gkind?: string;
         entries?: Array<{ kind: string; id: string }>;
         key?: string;
         durationMs?: number;
-        items?: Array<{ type: string; msg?: { kind: string; id: string }; id?: string; gkind?: string; entries?: Array<{ kind: string; id: string }> }>;
+        items?: Array<{ type: string; msg?: { kind: string; id: string }; id?: string; entries?: Array<{ kind: string; id: string }> }>;
       };
       if (it.type === 'worked') {
         return {
@@ -2459,6 +2618,10 @@ function projectTurnFold(
     labels,
   };
 }
+
+/** 单子代理花名册（新语料用；结构同真实样本，只缩短字段内容）。 */
+const ROSTER_ONE =
+  'This session is s1 [aa11bb]\n\nSubagents (1):\n  id1  ·  role-a  ·  running  ·  started 1m ago';
 
 const ENTRIES = [
   { content: 'step 1', status: 'completed' },
@@ -2546,7 +2709,7 @@ function corpusCases(): CorpusCase[] {
     turnEnd(1, 8000),
   ]);
 
-  add('非分组工具独立渲染', [
+  add('line 工具入组', [
     user(1, 'q'),
     tool(1, 'edit', { toolName: 'edit', locations: ['/p/a.ts'] }),
     tool(1, 'other', { toolName: 'mcp__x__y' }),
@@ -2679,6 +2842,27 @@ function corpusCases(): CorpusCase[] {
     tool(1, 'other', { toolKind: 'other', title: 'Plain 标题' }),
   ]);
 
+  // 后台跨回合 Bash 不得入组：组内一旦含进行中条目，foldFinishedTurns 会让整组
+  // 永不折叠（活动窗只留最后 3 行、整回合进不了 Worked for）。本条 golden 钉住
+  // 「background 独立成行 + 同回合 read 组照常折叠」；删掉 isBackgroundTool 判定 → 红。
+  add('background Bash + read + turn_end', [
+    user(1, 'q'),
+    tool(1, 'execute', { toolName: 'bash', status: 'in_progress', content: { background: true } }),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    turnEnd(1, 4000),
+  ]);
+
+  // other/agent 混合入组：ListAgents（line）与 MCP、read 属于同一段连续活动，
+  // 不再各自单独成行。把 ListAgents 改回卡片 early-return / 让 other 不入组 → 红。
+  add('other/agent 混合入组', [
+    user(1, 'q'),
+    tool(1, 'other', { toolName: 'mcp__x__y' }),
+    tool(1, 'other', { toolName: 'ListAgents', content: { text: ROSTER_ONE } }),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    text(1, 'done'),
+    turnEnd(1, 5000),
+  ]);
+
   return cases;
 }
 
@@ -2691,7 +2875,7 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
 
   it('语料规模 ≥ 20 组边界', () => {
     expect(cases.length).toBeGreaterThanOrEqual(20);
-    expect(cases.length).toBe(60);
+    expect(cases.length).toBe(62);
   });
 
   for (const c of cases) {
@@ -2998,7 +3182,7 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(agentMessageDetail({ toolName: 'ListAgents', content: { text: list } })).toBeUndefined();
   });
 
-  it('ListAgents：真实纯文本花名册 → 明细返回原文（供 TeamRosterCard 解析），计数含 peers', () => {
+  it('ListAgents：真实纯文本花名册 → 明细返回原文（供工具行展开），计数含 peers', () => {
     const roster =
       'This session is cyberslots-f9 [42ba04] — the name other sessions use to message it.\n\n' +
       'Subagents (1):\n  a6315e02e249b1966  ·  racer-opus  ·  running  ·  started 6m ago\n\n' +
@@ -3006,7 +3190,7 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
       '  cyberslots-c2 [4606e7]  ·  interactive  ·  idle  ·  started 3m ago\n' +
       '  cyberslots-0b [de783b]  ·  interactive  ·  busy  ·  started 6m ago';
     const label = toolLabel({ title: 'ListAgents', toolKind: 'other', toolName: 'ListAgents', content: { text: roster } } as never);
-    expect(label).toEqual({ verb: 'Listed', object: 'agents (1) · peers (3)' });
+    expect(label).toEqual({ verb: 'Listed', object: '1 agent · 3 peers' });
     expect(agentMessageDetail({ toolName: 'ListAgents', content: { text: roster } })).toBe(roster);
   });
 
@@ -3038,6 +3222,113 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(agentMessageView({ toolName: undefined })).toBeUndefined();
     // 同名但非代理消息语义（别的引擎自造）→ 解析不出就回落，不会误改动词
     expect(toolLabel({ title: 'Read', toolKind: 'read', toolName: 'read', locations: ['a/b.ts'] } as never)).toEqual({ verb: 'Read', object: 'b.ts' });
+  });
+});
+
+describe('snapshotSignature / collapseSnapshotRuns：终态快照相邻折叠', () => {
+  const roster = (age: string, tail = ''): string =>
+    'This session is s1 [aa11bb]\n\nSubagents (1):\n  id1  ·  role-a  ·  running  ·  started ' + age + ' ago' + tail;
+  const snapshot = (id: string, text: string, over: Record<string, unknown> = {}) => ({
+    kind: 'tool_call',
+    id,
+    turnId: 1,
+    title: 'ListAgents',
+    toolKind: 'other',
+    toolName: 'ListAgents',
+    status: 'completed',
+    content: { text },
+    ...over,
+  });
+  const thinking = (id: string) => ({ kind: 'thinking', id, turnId: 1, text: '想想' });
+  const other = (id: string) => ({ kind: 'tool_call', id, turnId: 1, title: 'read a', toolKind: 'read', toolName: 'read', status: 'completed' });
+
+  it('★ 忽略 age：同一份花名册年龄增长仍是同一签名', () => {
+    // 把 age 加回 member 序列化（`age: m.age`）→ 本断言红（同一快照永远折不起来）。
+    expect(snapshotSignature(snapshot('a', roster('6m')) as never)).toBe(snapshotSignature(snapshot('b', roster('9m')) as never));
+    expect(snapshotSignature(snapshot('a', roster('6m')) as never)).toBeTruthy();
+  });
+
+  it('区分状态与原因：failed / completed、不同 rawLines / extras 不得同签名', () => {
+    // 去掉签名里的 status → failed 与 completed 相等，断言红（失败快照被折叠成成功）。
+    expect(snapshotSignature(snapshot('a', roster('6m')) as never)).not.toBe(snapshotSignature(snapshot('a', roster('6m'), { status: 'failed' }) as never));
+    // 去掉签名里的 rawLines → 带告警与不带告警同签名，断言红。
+    expect(snapshotSignature(snapshot('a', roster('6m')) as never)).not.toBe(snapshotSignature(snapshot('a', roster('6m', '\n  warning: rate limited'))) as never);
+    // 去掉签名里的 extras → 带未知小节与不带同签名，断言红。
+    expect(snapshotSignature(snapshot('a', roster('6m')) as never)).not.toBe(snapshotSignature(snapshot('a', roster('6m', '\nOrchestrators (1):\n  lead-1'))) as never);
+  });
+
+  it('非终态 / proposed / 非 listagents / 正文缺失 → undefined（禁止折叠）', () => {
+    // 把 proposed 放进终态集合 → 第三条断言红（在途提案被折叠）。
+    for (const status of ['in_progress', 'pending', 'proposed']) {
+      expect(snapshotSignature(snapshot('a', roster('6m'), { status }) as never)).toBeUndefined();
+    }
+    // 终态集合必须含 canceled（用户取消的快照同样可折叠）。
+    expect(snapshotSignature(snapshot('a', roster('6m'), { status: 'canceled' }) as never)).toBeTruthy();
+    // 放开「只认 listagents」→ read 工具也带签名，断言红。
+    expect(snapshotSignature({ ...other('a'), content: { text: roster('6m') } } as never)).toBeUndefined();
+    // 允许空正文签署名 → detailDeferred 未取回的快照会被误折，断言红。
+    expect(snapshotSignature(snapshot('a', '') as never)).toBeUndefined();
+    expect(snapshotSignature({ kind: 'tool_call', id: 'a', turnId: 1, title: 'ListAgents', toolKind: 'other', toolName: 'ListAgents', status: 'completed' } as never)).toBeUndefined();
+  });
+
+  it('正文取 content.text 与 detail 的第一个非空者（空串不得遮住 detail）', () => {
+    // 把 `firstNonEmptyText(content.text, detail)` 写成 `content.text ?? detail` → 断言红。
+    const viaDetail = { kind: 'tool_call', id: 'a', turnId: 1, title: 'ListAgents', toolKind: 'other', toolName: 'ListAgents', status: 'completed', content: { text: '' }, detail: roster('6m') };
+    expect(snapshotSignature(viaDetail as never)).toBe(snapshotSignature(snapshot('b', roster('6m')) as never));
+  });
+
+  it('★ 只折叠相邻同签名行；思考/其它工具打断；rows 携带全部条目', () => {
+    // 去掉 `signature === lastSignature` 条件 → 不同快照被折成一行，断言红；
+    // 去掉「签名 undefined 也重置 lastSignature」→ 被思考隔开的两段合并，断言红。
+    const entries = [
+      snapshot('a', roster('6m')),
+      snapshot('b', roster('9m')),
+      thinking('c'),
+      snapshot('d', roster('6m')),
+      other('e'),
+      snapshot('f', roster('6m'), { status: 'failed' }),
+    ];
+    const rows = collapseSnapshotRuns(entries);
+    expect(rows.map((r) => r.repeat)).toEqual([2, 1, 1, 1, 1]);
+    expect(rows[0]!.entries.map((e) => e.id)).toEqual(['a', 'b']);
+    // 被折叠行携带全部条目（不是只留代表条目），供 `×N` 展开逐条查看。
+    expect(rows[0]!.entries).toHaveLength(rows[0]!.repeat);
+    // 每行 repeat 之和等于输入条数（既不多折也不丢行）。
+    expect(rows.reduce((n, r) => n + r.repeat, 0)).toBe(entries.length);
+  });
+
+  it('没有快照时每行 repeat=1（普通活动组不产生假折叠）', () => {
+    const rows = collapseSnapshotRuns([thinking('a'), other('b'), thinking('c')]);
+    expect(rows.map((r) => r.repeat)).toEqual([1, 1, 1]);
+  });
+});
+
+describe('ListAgents 行计数（header-only / headerless 与单复数）', () => {
+  const view = (text: string) => agentMessageView({ toolName: 'ListAgents', content: { text } });
+
+  it('★ header-only（合成样本）→ 0 agents · 0 peers，原因落 rawLines', () => {
+    // 还原 parseAgentRoster 的 `header !== null ||` → 本用例红（行上出不来计数）。
+    // 样本说明：本机真实会话未取得空团队 ListAgents 的逐字回包，此处按计划用
+    // 「header + 原因句」合成形态，不冒充真实样本。
+    const text = 'This session is cyberslots-f9 [42ba04]\n\nNo reachable agents or peer sessions.';
+    expect(parseAgentRoster(text)!.rawLines).toEqual(['No reachable agents or peer sessions.']);
+    expect(view(text)).toEqual({ verb: 'Listed', object: '0 agents · 0 peers' });
+    // 解析成功时明细回退原文（工具行展开可看到原因）。
+    expect(agentMessageDetail({ toolName: 'ListAgents', content: { text } })).toBe(text);
+  });
+
+  it('★ headerless 裸原因句 → 只给动词 Listed（不带计数、不回退成空花名册）', () => {
+    // 把「解析不出」改成编一个空 roster / `1 agent · 0 peers` → 断言红。
+    expect(view('No reachable agents or peer sessions.')).toEqual({ verb: 'Listed' });
+    expect(toolLabel({ title: 'ListAgents', toolKind: 'other', toolName: 'ListAgents', content: { text: 'No reachable agents.' } } as never)).toEqual({ verb: 'Listed' });
+  });
+
+  it('计数单复数：0 / 1 与 3 peers', () => {
+    // 把单复数判断删掉（恒用复数）→ 第二条断言红（1 agent / 3 peers）。
+    const one = 'This session is s1 [aa11bb]\n\nSubagents (1):\n  id1  ·  role-a  ·  running  ·  started 1m ago';
+    const three = one + '\n\nPeer sessions (3):\n  p1 [aa0001]  ·  interactive  ·  idle  ·  started 1m ago\n  p2 [aa0002]  ·  interactive  ·  idle  ·  started 1m ago\n  p3 [aa0003]  ·  interactive  ·  idle  ·  started 1m ago';
+    expect(view('This session is s0 [aa0000]')).toEqual({ verb: 'Listed', object: '0 agents · 0 peers' });
+    expect(view(three)).toEqual({ verb: 'Listed', object: '1 agent · 3 peers' });
   });
 });
 

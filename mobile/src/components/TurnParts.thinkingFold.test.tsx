@@ -73,7 +73,7 @@ function readTool(id: string, status: 'completed' | 'in_progress', createdAt: nu
 }
 
 function group(entries: ToolGroupItem['entries']): ToolGroupItem {
-  return { type: 'tools', id: 'tools-t1', gkind: 'explore', entries };
+  return { type: 'tools', id: 'tools-t1', entries };
 }
 
 function clickButtonWithText(container: HTMLElement, text: string): void {

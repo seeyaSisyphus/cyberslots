@@ -261,7 +261,7 @@ describe('buildStream 过滤裸围栏碎片', () => {
       tool(1),
     ]);
     expect(items.map((it) => it.type)).toEqual(['tools']);
-    expect(items[0]).toMatchObject({ type: 'tools', gkind: 'shell' });
+    expect(items[0]).toMatchObject({ type: 'tools' });
     const group = items[0] as Extract<StreamItem, { type: 'tools' }>;
     expect(group.entries).toHaveLength(2);
   });
