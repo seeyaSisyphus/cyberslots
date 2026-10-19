@@ -2,7 +2,7 @@
  * SessionManager 恢复会话用量种子（seedUsageOnStart / usageSnapshotFor）测试 ——
  * 不启动 Electron，直接实例化 SessionManager（tmp userData）。验证：
  * 恢复启动时无在册快照即从消息库最后一条 turn_end 合成 usage.update 种子帧
- * （origin 'resume-seed'，不参与满窗降切）；有快照不盖；远端投影回落同源。
+ * （origin 'resume-seed'，标为非实时读数）；有快照不盖；远端投影回落同源。
  */
 
 import { mkdtempSync, rmSync } from 'node:fs';

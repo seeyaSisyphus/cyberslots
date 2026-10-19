@@ -84,7 +84,7 @@ export const IPC = {
   sessionVisionSkipHistory: 'session:vision-skip-history',
   sessionWarmUp: 'session:warm-up',
   sessionSetModel: 'session:set-model',
-  /** 渲染层直发系统公告（满窗降切等）：主进程落盘 + 回声 + 手机 invalidate。 */
+  /** 渲染层直发系统公告（自动切号等）：主进程落盘 + 回声 + 手机 invalidate。 */
   sessionAppendNote: 'session:append-note',
   /** 主进程就地改写落库的赛马结果卡（人工放行后的交付态翻案）。 */
   sessionRaceResultPatch: 'session:race-result-patch',

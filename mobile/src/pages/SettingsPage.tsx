@@ -1,7 +1,7 @@
 /** SettingsPage — 查看 + 修改桌面公开设置（像素级对齐桌面设置页的分段控件/开关/卡片行）。 */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp, ChevronRight, RotateCw, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, ChevronRight, RotateCw } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 
 import { two } from '@shared/dates';
@@ -43,7 +43,7 @@ import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 // 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
 import { mergeHiddenModelsDelta } from '@shared/remote';
-import type { ContextFallbackRule, EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
+import type { EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
 
@@ -667,58 +667,6 @@ function NumberField({
   );
 }
 
-/** 满窗降切规则行：本地草稿 + 失焦提交（同系统提示词草稿模式，防回流打断输入）。 */
-function FallbackRuleRow({
-  rule,
-  onCommit,
-  onRemove,
-}: {
-  rule: ContextFallbackRule;
-  onCommit: (next: ContextFallbackRule) => void;
-  onRemove: () => void;
-}): JSX.Element {
-  const t = useT();
-  const [match, setMatch] = useState(rule.match);
-  const [to, setTo] = useState(rule.to);
-  useEffect(() => {
-    setMatch(rule.match);
-    setTo(rule.to);
-  }, [rule.match, rule.to]);
-  const commitLocal = (): void => {
-    const next = { match: match.trim(), to: to.trim() };
-    if (next.match !== rule.match || next.to !== rule.to) onCommit(next);
-  };
-  const inputClass =
-    'min-w-0 flex-1 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent';
-  return (
-    <div className="flex items-center gap-2 px-4 py-3">
-      <input
-        value={match}
-        onChange={(e) => setMatch(e.target.value)}
-        onBlur={commitLocal}
-        placeholder={t('contextFallbackMatch')}
-        className={inputClass}
-      />
-      <span className="shrink-0 text-ink-faint">→</span>
-      <input
-        value={to}
-        onChange={(e) => setTo(e.target.value)}
-        onBlur={commitLocal}
-        placeholder={t('contextFallbackTo')}
-        className={inputClass}
-      />
-      <button
-        type="button"
-        onClick={onRemove}
-        aria-label={t('delete')}
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint transition active:scale-90 active:bg-bg-hover"
-      >
-        <X size={14} />
-      </button>
-    </div>
-  );
-}
-
 export default function SettingsPage({ focusEngine }: { focusEngine?: string } = {}): JSX.Element {
   const t = useT();
   const [currentLocale, setLocale] = useLocale();
@@ -834,7 +782,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 「引擎」分类都会绕开桌面聚合缓存，反而让某引擎挂掉的机器反复重付段预算。
   const catalogRefreshRef = useRef(false);
   const [catalogRetry, setCatalogRetry] = useState(0);
-  const [addingFallback, setAddingFallback] = useState(false);
   /** 模型展示管理抽屉（opencode / omp / omp-rpc 专属）。 */
   const [visibilityOpen, setVisibilityOpen] = useState(false);
   const commit = (patch: PublicSettingsPatch): void => {
@@ -1171,21 +1118,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           <>
             <Section title={t('catContext')}>
               <SettingGroup>
-                <SettingRow label={t('autoCompactRatio')} hint={t('autoCompactRatioHint')}>
-                  <Segmented
-                    value={String(settings.autoCompactRatio)}
-                    options={[
-                      { id: '0', label: t('close') },
-                      { id: '50', label: '50%' },
-                      { id: '60', label: '60%' },
-                      { id: '70', label: '70%' },
-                      { id: '80', label: '80%' },
-                      { id: '90', label: '90%' },
-                      { id: '95', label: '95%' },
-                    ]}
-                    onChange={(v) => commit({ autoCompactRatio: Number(v) })}
-                  />
-                </SettingRow>
                 <SettingRow label={t('codeCollapseThreshold')} hint={t('codeCollapseThresholdHint')}>
                   <NumberField
                     value={settings.codeCollapseThreshold ?? 20}
@@ -1207,55 +1139,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                   />
                 </SettingRow>
               </SettingGroup>
-            </Section>
-
-            <Section title={t('contextFallbackTitle')}>
-              <SettingGroup>
-                {(settings.contextFallbackRules ?? []).length === 0 && !addingFallback && (
-                  <p className="px-4 py-3 text-[12px] text-ink-faint">{t('contextFallbackEmpty')}</p>
-                )}
-                {(settings.contextFallbackRules ?? []).map((rule, i) => (
-                  <FallbackRuleRow
-                    key={`${rule.match}→${rule.to}`}
-                    rule={rule}
-                    onCommit={(next) =>
-                      commit({
-                        contextFallbackRules: (settings.contextFallbackRules ?? []).map((r, idx) => (idx === i ? next : r)),
-                      })
-                    }
-                    onRemove={() =>
-                      commit({
-                        contextFallbackRules: (settings.contextFallbackRules ?? []).filter((_, idx) => idx !== i),
-                      })
-                    }
-                  />
-                ))}
-                {addingFallback && (
-                  <FallbackRuleRow
-                    rule={{ match: '', to: '' }}
-                    onCommit={(next) => {
-                      setAddingFallback(false);
-                      if (next.match && next.to && next.match !== next.to) {
-                        commit({ contextFallbackRules: [...(settings.contextFallbackRules ?? []), next] });
-                      }
-                    }}
-                    onRemove={() => setAddingFallback(false)}
-                  />
-                )}
-              </SettingGroup>
-              <div className="mt-1.5 flex items-start justify-between gap-2 px-1">
-                <span className="text-[11px] leading-5 text-ink-faint">{t('contextFallbackHint')}</span>
-                {!addingFallback && (
-                  <button
-                    type="button"
-                    onClick={() => setAddingFallback(true)}
-                    className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-accent transition active:scale-95"
-                    style={{ background: 'var(--bg-active)' }}
-                  >
-                    {t('contextFallbackAdd')}
-                  </button>
-                )}
-              </div>
             </Section>
           </>
         )}

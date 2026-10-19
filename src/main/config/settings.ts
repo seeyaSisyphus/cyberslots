@@ -9,7 +9,7 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, BrowserUseSettings, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
 import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
@@ -615,8 +615,6 @@ const DEFAULTS: AppSettings = {
   defaultPermissionMode: 'default',
   defaultPlanMode: false,
   sendKey: 'enter',
-  autoCompactRatio: 90,
-  contextFallbackRules: [{ match: 'k3 256k', to: 'k3' }],
   cronParallelConcurrency: 5,
   notifications: { taskComplete: true, question: true, error: true },
   errorRetry: { enabled: true, maxAttempts: 5, initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0.25 },
@@ -904,16 +902,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         : (s.defaultPermissionMode ?? DEFAULTS.defaultPermissionMode),
     sendKey: s.sendKey ?? DEFAULTS.sendKey,
     defaultPlanMode: typeof s.defaultPlanMode === 'boolean' ? s.defaultPlanMode : DEFAULTS.defaultPlanMode,
-    autoCompactRatio:
-      typeof s.autoCompactRatio === 'number' ? Math.max(0, Math.min(100, s.autoCompactRatio)) : DEFAULTS.autoCompactRatio,
-    // 存过则以用户的为准（含故意清空），仅剔除缺字段/空白的脏行；
-    // 老版本没存过才回填内置 k3 规则。
-    contextFallbackRules: Array.isArray(s.contextFallbackRules)
-      ? s.contextFallbackRules
-          .filter((r): r is ContextFallbackRule => !!r && typeof r.match === 'string' && typeof r.to === 'string')
-          .map((r) => ({ match: r.match.trim(), to: r.to.trim() }))
-          .filter((r) => r.match && r.to)
-      : DEFAULTS.contextFallbackRules,
     cronParallelConcurrency:
       typeof s.cronParallelConcurrency === 'number' && Number.isFinite(s.cronParallelConcurrency)
         ? Math.max(1, Math.min(20, Math.round(s.cronParallelConcurrency)))

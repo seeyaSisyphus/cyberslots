@@ -92,7 +92,6 @@ function baseSettings(userPricing: PricingSourceEntry[] = []): never {
     rightPanelWidth: 420,
     treeWidth: 240,
     logRetentionDays: 14,
-    autoCompactRatio: 80,
     notifications: { taskComplete: true, question: true, error: true },
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,

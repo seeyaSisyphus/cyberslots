@@ -254,7 +254,6 @@ describe('engine.settingsCatalog — 黑名单变更的缓存作废', () => {
       computerUseMode: 'foreground',
       engineOrder: [],
       errorRetry: { enabled: false, maxAttempts: 3 },
-      contextFallbackRules: [],
     } as unknown as AppSettings;
     const rpc = new mod.RpcHandler({
       settings: {
@@ -419,7 +418,6 @@ describe('engine.settingsCatalog — omp-rpc 黑名单变更的缓存作废（�
       computerUseMode: 'foreground',
       engineOrder: [],
       errorRetry: { enabled: false, maxAttempts: 3 },
-      contextFallbackRules: [],
     } as unknown as AppSettings;
     const rpc = new mod.RpcHandler({
       settings: {

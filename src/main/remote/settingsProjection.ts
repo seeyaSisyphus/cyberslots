@@ -773,7 +773,6 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     computerUse: s.computerUse,
     computerUseMode: s.computerUseMode,
     dshEnabled: s.dshEnabled,
-    autoCompactRatio: s.autoCompactRatio,
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
     deviceMonitor: s.deviceMonitor,
     engineDefaults: s.engineDefaults ?? {},
@@ -796,7 +795,6 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },
     workspaceAutoTrust: s.workspaceAutoTrust,
     terminalScrollback: s.terminalScrollback,
-    contextFallbackRules: s.contextFallbackRules ?? [],
     cronParallelConcurrency: s.cronParallelConcurrency ?? 5,
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
     // 模型展示黑名单：**恒下发数组**（缺省 `?? []`）—— 手机端用 `undefined` 判定

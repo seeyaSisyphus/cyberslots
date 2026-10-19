@@ -4,8 +4,7 @@
  * 覆盖三处修复（方案 §Phase 5 #21）：
  *  ① 桌面 `Composer` 的压缩入口按 `capabilities.compact` 前置收敛（ContextRing 面板
  *     与 CtxFullDialog 都不再出按钮）；
- *  ② `chatStore.compactSession` 与两处 autoCompact 路径对 unsupported 跳过，
- *     **不发必败 IPC**；
+ *  ② `chatStore.compactSession` 对 unsupported 跳过，**不发必败 IPC**；
  *  ③ 主进程 `SessionManager.compact` 在 `ensureRuntime` **之前**类型化拒绝
  *     （不为不支持的引擎冷启动进程）。
  *
@@ -62,17 +61,6 @@ describe('Phase 5 · chatStore 不再发必败 IPC', () => {
     const call = body.indexOf('await window.cyberslots.sessionCompact');
     expect(gate).toBeGreaterThan(0);
     expect(call).toBeGreaterThan(gate);
-  });
-
-  it('★ 两处 autoCompact 路径都有能力门', () => {
-    const gates = store.match(/capabilities\?\.compact\s*!==\s*false/g) ?? [];
-    expect(gates.length, 'autoCompact 两处 + compactSession 前置门应 ≥2 处').toBeGreaterThanOrEqual(2);
-    expect(store).toMatch(/autoCompactCapable/);
-    expect(store).toMatch(/fallbackCompactCapable/);
-  });
-
-  it('★ 支持引擎的自动压缩逻辑不变（守卫仍按 baselineUsed 置位）', () => {
-    expect(store).toMatch(/autoCompactGuard\.set\(sessionId, \{ baselineUsed: u\.used, skipTurns: 3 \}\)/);
   });
 });
 

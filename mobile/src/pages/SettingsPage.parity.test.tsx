@@ -4,7 +4,7 @@
  * 手机端设置跨端补齐回归（本次「手机端设置做全」新增项）：
  * - 通用：错误自动重试（无人值守跑任务）/ 费用显示币种与汇率；
  * - 权限：未信任目录自动信任；
- * - 上下文：代码折叠行数、满窗降切规则增删改、HTML 实时预览两个开关；
+ * - 上下文：代码折叠行数、HTML 实时预览两个开关；
  * - 工具：终端滚动历史。
  * 断言落在 settings.update 的实际 patch 上（这些字段必须真的发给桌面）。
  */
@@ -40,7 +40,6 @@ function baseSettings(): never {
     computerUse: false,
     computerUseMode: 'foreground',
     dshEnabled: false,
-    autoCompactRatio: 80,
     engineTurnTimeoutMin: 0,
     engineDefaults: {},
     displayCurrency: 'usd',
@@ -54,7 +53,6 @@ function baseSettings(): never {
     errorRetry: { enabled: false, maxAttempts: 3 },
     workspaceAutoTrust: false,
     terminalScrollback: false,
-    contextFallbackRules: [],
     screencast: { browserEnabled: false, computerEnabled: false, inputEnabled: true, pinSet: false },
   } as never;
 }
@@ -167,21 +165,12 @@ describe('SettingsPage 跨端设置补齐', () => {
     expect(updateSettings).toHaveBeenLastCalledWith({ workspaceAutoTrust: true });
   });
 
-  it('上下文：代码折叠行数 + 满窗降切规则新增', async () => {
+  it('上下文：代码折叠行数发出 patch', async () => {
     await openCategory('上下文');
     const collapseInput = host.querySelectorAll('input')[0];
     await setInput(collapseInput as HTMLInputElement, '40');
     await blur(collapseInput as HTMLInputElement);
     expect(updateSettings).toHaveBeenLastCalledWith({ codeCollapseThreshold: 40 });
-
-    await click(buttonsIn('添加规则')[0]);
-    const rowInputs = Array.from(host.querySelectorAll('input'));
-    const [matchInput, toInput] = [rowInputs[rowInputs.length - 2], rowInputs[rowInputs.length - 1]];
-    await setInput(matchInput as HTMLInputElement, 'k3 256k');
-    await setInput(toInput as HTMLInputElement, 'k3');
-    await blur(toInput as HTMLInputElement);
-    const calls = updateSettings.mock.calls.map((c) => JSON.stringify(c[0]));
-    expect(calls.some((c) => c.includes('"contextFallbackRules":[{"match":"k3 256k","to":"k3"}]'))).toBe(true);
   });
 
   it('HTML 预览：总开关与外部资源默认开关都真的发出 patch', async () => {

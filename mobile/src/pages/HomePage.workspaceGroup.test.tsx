@@ -38,7 +38,6 @@ function makeSettings(workspaces: PublicSettings['workspaces']): PublicSettings 
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
     computerUseMode: 'foreground',
-    autoCompactRatio: 80,
     engineTurnTimeoutMin: 0,
     engineDefaults: {},
   } as unknown as PublicSettings;

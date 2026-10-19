@@ -2252,7 +2252,7 @@ export type EngineEvent =
   | { type: 'thinking.update'; current: string; available: string[]; model?: string }
   /** origin 语义：'model-switch' = 切模型后的窗口桥接帧；'resume-seed' = 恢复会话
    *  时从本地消息库推导的种子帧（最后一条 turn_end 的 contextUsed）。两者都是
-   *  非实时读数，渲染层一律不参与满窗降切判定（守卫写法 = 只放行无 origin 的帧）。 */
+   *  非实时读数，只用于刷新占比，不代表引擎在本回合的真实上报。 */
   | { type: 'usage.update'; used: number; size: number; costUsd?: number; origin?: 'model-switch' | 'resume-seed' }
   /** Opencode v2 subagent output duration for fairer t/s denominator (2026-10-15).
    *  Emitted at each step boundary to track cumulative subagent generation time. */
@@ -2324,7 +2324,7 @@ export type EngineEvent =
       /** 回合收尾时引擎侧仍有未完结的后台工作（后台任务存活、或已完成但
        *  结果接续回合尚未开始）——true = 本会话未「消停」：主进程据此延迟
        *  完成语义（任务完成通知 / completedAt 盖章，drain 时统一实现），
-       *  渲染层据此扣留排队消息与自动压缩，赛马编排器据此不推进阶段。
+       *  渲染层据此扣留排队消息，赛马编排器据此不推进阶段。
        *  缺省 = 无后台挂起（未实现的引擎保持现状行为）。 */
       backgroundPending?: boolean;
       /** 本回合的失败已坐实为额度耗尽（引擎在发 turn.ended 前完成核实，
@@ -3301,16 +3301,6 @@ export interface WindowAppearance {
   mode: ResolvedMode;
 }
 
-/** 满窗降切规则：「同能力不同上下文窗口」模型对（如 k3 256k → k3）。
- *  两侧均为词元串：按非字母数字分词、忽略大小写与分隔符后做包含匹配，
- *  兼容 "Kimi k3 256k" / "kimi-k3-256K" 等任意写法。 */
-export interface ContextFallbackRule {
-  /** 命中当前模型的词元串，如 "k3 256k"。 */
-  match: string;
-  /** 降切目标的词元串，如 "k3"（在可用模型列表里找命中者）。 */
-  to: string;
-}
-
 /** 会话标题生成方式：program = 截取首条消息前 24 字；ai = 调用
  *  OpenAI 兼容接口生成短标题（失败自动回退截取式）。 */
 export interface TitleGenSettings {
@@ -3348,11 +3338,6 @@ export interface AppSettings {
    *  仅记账），后续移除该引擎，此处不做特判。 */
   defaultPlanMode: boolean;
   sendKey: 'enter' | 'ctrl-enter';
-  /** 上下文占用达该百分比时，在回合边界自动压缩；0 = 关闭。默认 90。 */
-  autoCompactRatio: number;
-  /** 满窗降切规则表：达自动压缩阈值且当前模型命中 match 时，
-   *  不压缩而是热切到命中 to 的可用模型继续任务。默认内置 k3 256k → k3。 */
-  contextFallbackRules: ContextFallbackRule[];
   /** 并行定时任务的派发并发窗口（同时在途目标数，1–20，缺省 5）；绑定目标
    *  总数不设限（串行/并行均不限），性能由该窗口保护。 */
   cronParallelConcurrency?: number;

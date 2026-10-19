@@ -11,7 +11,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, Ch
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, HolidayCalendarStatus, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, HolidayCalendarStatus, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
@@ -94,11 +94,10 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   general: [
     'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu', 'settingsZoom',
     'settingsPanelWidth', 'settingsTreeMiniWidth', 'sendKey', 'engineTurnTimeout',
-    'errorRetry', 'codeCollapseThreshold', 'htmlPreviewEnabled', 'htmlPreviewExternalResources', 'autoCompact', 'contextFallback',
+    'errorRetry', 'codeCollapseThreshold', 'htmlPreviewEnabled', 'htmlPreviewExternalResources',
     'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
-    'autoCompactOff', 'contextFallbackMatch', 'contextFallbackTo', 'contextFallbackAdd',
     'motionPack', 'motionStandard', 'motionSnappy', 'motionCalm', 'motionOff',
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
@@ -743,9 +742,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setCollapseDraft(String(next));
     if (next !== collapseLines) commit({ codeCollapseThreshold: next });
   };
-  // 上下文管理：满窗降切规则
-  const rules = settings.contextFallbackRules ?? [];
-  const setRules = (contextFallbackRules: ContextFallbackRule[]): void => commit({ contextFallbackRules });
   // 右侧面板宽度：设置页与面板左缘拖拽把手共用此值；非法/空输入回退默认 800。
   const panelW = settings.panelDefaultWidth ?? 800;
   const [panelWDraft, setPanelWDraft] = useState(String(panelW));
@@ -1096,58 +1092,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('htmlPreviewExternalResourcesHint')}</p>
-      </Section>
-      <Section title={t('autoCompact')}>
-        <Segmented
-          value={String(settings.autoCompactRatio)}
-          options={[
-            { id: '0', label: t('autoCompactOff') },
-            { id: '50', label: '50%' },
-            { id: '60', label: '60%' },
-            { id: '70', label: '70%' },
-            { id: '80', label: '80%' },
-            { id: '90', label: '90%' },
-            { id: '95', label: '95%' },
-          ]}
-          onChange={(v) => commit({ autoCompactRatio: Number(v) })}
-        />
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('autoCompactHint')}</p>
-      </Section>
-      <Section title={t('contextFallback')}>
-        <div className="space-y-2">
-          {rules.map((r, i) => (
-            <div key={i} className="flex items-center gap-2">
-              <input
-                value={r.match}
-                placeholder={t('contextFallbackMatch')}
-                onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, match: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint"
-              />
-              <span className="text-ink-faint">→</span>
-              <input
-                value={r.to}
-                placeholder={t('contextFallbackTo')}
-                onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint"
-              />
-              <Tip content={t('remove')}>
-              <button
-                onClick={() => setRules(rules.filter((_, j) => j !== i))}
-                className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              >
-                <X size={13} />
-              </button>
-              </Tip>
-            </div>
-          ))}
-          <button
-            onClick={() => setRules([...rules, { match: '', to: '' }])}
-            className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            <Plus size={13} /> {t('contextFallbackAdd')}
-          </button>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('contextFallbackHint')}</p>
       </Section>
     </div>
   );

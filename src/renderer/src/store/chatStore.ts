@@ -25,7 +25,6 @@ import type {
   ChatSelection,
   CodexCatalogModel,
   CompatAuditSnapshot,
-  ContextFallbackRule,
   CronRailDecision,
   CronRun,
   CronTask,
@@ -1096,8 +1095,8 @@ let engineConfigsRefresh: Promise<EngineConfigsSnapshot> | null = null;
 const ENGINE_CONFIGS_LAZY_TTL = 60_000;
 let engineConfigsLazyAt = 0;
 
-/** 用户主动点过停止的会话 — 下一个 turn.ended 不再自动派发排队消息/
- *  自动压缩（引擎的 stopReason 不统一：opencode 中止后仍报 end_turn，
+/** 用户主动点过停止的会话 — 下一个 turn.ended 不再自动派发排队消息
+ *  （引擎的 stopReason 不统一：opencode 中止后仍报 end_turn，
  *  只看 stopReason 挡不住「点了停止任务还在跑」）。 */
 const stopRequested = new Set<string>();
 
@@ -1123,19 +1122,6 @@ const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 /** dispatchNextQueued 的空闲重试定时器（sessionId → timer）：队列已就绪但会话
  *  仍 sending/dispatching 时保留队首，等待这些瞬态结束再补发。 */
 const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
-/** 自动压缩冷却：触发后 usage 未见明显下降（压缩后水位回推缺失/解析失败的
- *  通道）时跳过接下来 N 个回合，防连环触发；下降即解除。 */
-const autoCompactGuard = new Map<string, { baselineUsed: number; skipTurns: number }>();
-/** 手动切模型宽限台账（sessionId → 目标模型+时刻）：满窗降切（tryContextFallback）
- *  在宽限期内不得把用户刚显式选定的模型顶回去——否则手机端/桌面切到小窗口模型
- *  后下一个 usage.update 就被自动化切回，表象是「切换不生效」。桌面在选择器
- *  成功路径登记；手机端切换经 models.update 差分登记（引擎确认帧）。
- *  宽限只挡自动降切，不挡自动压缩之外的任何用户操作；过期自动化恢复。 */
-const manualModelPicks = new Map<string, { modelId: string; at: number }>();
-/** 手动切模型后压制满窗降切的宽限时长（15 分钟；用户可在此期间压缩或继续，
- *  超时后长任务续跑自动化恢复兜底）。 */
-const MANUAL_PICK_FALLBACK_GRACE_MS = 15 * 60_000;
-
 /** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
  *  （background 自发回合的 local turnId 可能小于当前回合），避免旧收尾
  *  把新回合的活动行锁进终态。
@@ -3971,8 +3957,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 引擎确认后立刻同步上下文窗口大小——乐观更新只改了选择器文字，
       // 圆圈占比不该等到下个回合 usage.update 才刷新。
       syncUsageContextWindow(get, set, sessionId, modelId);
-      // 登记手动选择宽限：满窗降切在宽限期内不得把用户刚选的模型顶回去。
-      manualModelPicks.set(sessionId, { modelId, at: Date.now() });
     } catch (err) {
       // 失败回滚 — 仅当当前仍等于本次目标时回滚，避免快速连点 A→B 时
       // A 的失败把 B 的成功回滚掉。
@@ -4549,7 +4533,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   async deleteSession(id, opts) {
     rlog.info('chat', 'session delete requested', { sessionId: id, worktreeForce: !!opts?.worktreeForce });
-    manualModelPicks.delete(id);
     await window.cyberslots.sessionDelete(id, opts).catch(async (err) => {
       // worktree 防御兜底：脏工作区未走预检直删被主进程拦下 → 当作 dirty 处理，
       // 重新预检并打开确认框（由确认动作带 force 重试）；原错误照常上抛。
@@ -4611,7 +4594,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const queueTimer = queueDispatchTimers.get(id);
     if (queueTimer) clearTimeout(queueTimer);
     queueDispatchTimers.delete(id);
-    autoCompactGuard.delete(id);
     agyAutoSwitchSessionWins.delete(id);
     clearActivityThrottle(id);
     activityTerminalSessions.delete(id);
@@ -5636,13 +5618,6 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
         return;
 
     case 'models.update': {
-      // 手机端/引擎侧切模型登记宽限：桌面选择器与满窗降切都会先把 ui.current
-      // 乐观改成目标值，它们的引擎回声 current === 旧 ui 值、不会误登记；
-      // 只有「外部把模型改成了另一个值」才记（手机 RPC 切换即此路径）。
-      const prevCurrent = get().ui[sessionId]?.models.current;
-      if (prevCurrent && prevCurrent !== event.current) {
-        manualModelPicks.set(sessionId, { modelId: event.current, at: Date.now() });
-      }
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
         models: {
@@ -5656,7 +5631,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       set((s) => ({
         sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: event.current } : m)),
       }));
-      // 引擎回推当前模型（显式切换 / 满窗自动降切 / 恢复会话）→ 同步窗口大小。
+      // 引擎回推当前模型（显式切换 / 恢复会话）→ 同步窗口大小。
       syncUsageContextWindow(get, set, sessionId, event.current);
       return;
     }
@@ -5727,17 +5702,6 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       }));
       // 超窗状态解除（压缩完成 / 换回大窗口）→ 清关闭记忆，下次超窗重新提示。
       clearOverflowDismissIfResolved(set, get, sessionId, { used: event.used, size: event.size });
-      // 满窗降切的事件驱动判定：引擎内部压缩在回合中途触发（kimi KAP 实测
-      // ≈68% 窗口、omp ≈85%），等回合结束再判多半被引擎抢先 —— 一达阈值立即
-      // 热切；换模型不产生文本、不打断进行中回合（KAP setModel 对后续 prompt
-      // 生效）。回合边界的兜底判定见 turn.ended 分支。
-      // origin 非空（'model-switch' 窗口桥接帧 / 'resume-seed' 恢复会话种子帧）
-      // = 非实时读数：只刷占比，不参与降切判定——否则刚切到小窗口模型会被桥接帧
-      // 立刻顶回去（目录值未同步前 used/新窗口 极易瞬时越阈），陈旧种子也会误触发。
-      const ratio = get().settings?.autoCompactRatio ?? 0;
-      if (!event.origin && ratio > 0 && event.size > 0 && event.used / event.size >= ratio / 100) {
-        tryContextFallback(get, set, sessionId, { used: event.used, size: event.size });
-      }
       return;
     case 'goal.update': {
       const prev = get().goals[sessionId];
@@ -5926,12 +5890,11 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // 置闩锁（跨 turn.ended 存活）：本回合之后到达的自动派发路径一律扣留，
       // 直到新回合起跑或用户再次发送。turn.ended 内的早退只覆盖本事件。
       if (userStopped) userStopLatch.add(sessionId);
-      // 引擎自发回合结束：仍活跃的 goal 续跑不派发队列、不触自动压缩（引擎
-      // 紧接着自起下一轮）；backgroundKind 有值（compact / goal-idle）= 引擎
-      // 不会再自起 —— 期间排队的消息照常补发，否则滞留到下个回合（且用户再发
-      // 新消息会直接插队，顺序倒置）；但仍不触自动压缩：compact 后 usage 多是
-      // 压缩前旧值，重触=死循环。backgroundPending 为真（后台任务仍存活或
-      // 结果待接续）则引擎还会自起「接续回合」，补发留给它的收尾。
+      // 引擎自发回合结束：仍活跃的 goal 续跑不派发队列（引擎紧接着自起
+      // 下一轮）；backgroundKind 有值（compact / goal-idle）= 引擎不会再自起
+      // —— 期间排队的消息照常补发，否则滞留到下个回合（且用户再发新消息会
+      // 直接插队，顺序倒置）。backgroundPending 为真（后台任务仍存活或结果
+      // 待接续）则引擎还会自起「接续回合」，补发留给它的收尾。
       if (event.stopReason === 'background') {
         if (!event.backgroundKind || userStopped) return;
         if (event.backgroundPending !== true) dispatchNextQueued(get, set, sessionId);
@@ -5941,87 +5904,11 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       const queue = [...(get().queues[sessionId] ?? [])];
       if (userStopped) return; // 排队消息保留在队列里，由用户自行删除或下次回合后再续发
       // 引擎后台任务挂起（普通 stopReason 也可能带 backgroundPending）——
-      // 视同上方自发回合分支扣留：不派发队列（接续回合收尾后再正常补发）、
-      // 不触自动压缩/热切降切（完成语义延迟到 drain 统一实现）。
+      // 视同上方自发回合分支扣留：不派发队列（接续回合收尾后再正常补发，
+      // 完成语义延迟到 drain 统一实现）。
       if (event.backgroundPending === true) return;
       const nextIdx = queue.findIndex((q) => !q.steering);
-      if (nextIdx >= 0 && event.stopReason !== 'error') {
-        // 满窗 + 有排队：直接派发会把超窗上下文打给引擎（codex 等会直接
-        // 报 context 超长）。先热切降切（同步）；仍满或未降切 → 发起压缩，
-        // 压缩回合（background）结束后由上面的 background 分支自动补发排队
-        // 消息（codex/kimi/omp/claude 的 compact 回合都带 backgroundKind）。
-        const ratio = get().settings?.autoCompactRatio ?? 0;
-        const u = get().ui[sessionId]?.usage;
-        if (ratio > 0 && u && u.size > 0 && u.used / u.size >= ratio / 100) {
-          const isRaceRole = !!get().sessions.find((m) => m.id === sessionId)?.raceId;
-          // 冷却：上次触发后 usage 未见下降（压缩后水位回推缺失/解析失败的
-          // 通道）时跳过接下来 3 个回合，防连环压缩；下降即解除（与无队列路径同规则）。
-          const guard = autoCompactGuard.get(sessionId);
-          let guarded = false;
-          if (guard) {
-            if (u.used < guard.baselineUsed * 0.9) autoCompactGuard.delete(sessionId);
-            else if (guard.skipTurns-- > 0) guarded = true;
-            else autoCompactGuard.delete(sessionId);
-          }
-          if (!isRaceRole && !guarded) {
-            const switched = tryContextFallback(get, set, sessionId, u);
-            // 降切后新窗口是否已装下当前占用；装不下才需要压缩。
-            const after = get().ui[sessionId]?.usage;
-            const windowOk = !!after && after.size > 0 && after.used / after.size < 1;
-            // 引擎不支持压缩（能力快照）→ 跳过自动压缩，不再发必败 IPC。
-            const autoCompactCapable =
-              get().sessions.find((m) => m.id === sessionId)?.capabilities?.compact !== false;
-            if (!(switched && windowOk) && autoCompactCapable) {
-              autoCompactGuard.set(sessionId, { baselineUsed: u.used, skipTurns: 3 });
-              const lang = get().settings?.language ?? 'zh';
-              void window.cyberslots.sessionCompact(sessionId).catch(() => {
-                // 压缩失败显性化：队列保留，用户可手动压缩后重试，避免静默卡死。
-                announceSystem(
-                  sessionId,
-                  lang === 'zh'
-                    ? '⚠ 上下文已满且自动压缩失败，排队消息未发送，请手动压缩后重试。'
-                    : '⚠ Context is full and auto-compaction failed — queued message was not sent. Compact manually and retry.',
-                );
-              });
-              return; // 队列保留；压缩 background 回合结束后自动补发
-            }
-          }
-        }
-        dispatchNextQueued(get, set, sessionId);
-      } else if (event.stopReason !== 'error') {
-        // 自动压缩：无排队且占用达阈值 → 在回合边界（现在）触发一次；
-        // 仅回合结束处判定，绝不打断进行中的回合（0=关闭）。
-        const ratio = get().settings?.autoCompactRatio ?? 0;
-        const u = get().ui[sessionId]?.usage;
-        if (ratio > 0 && u && u.size > 0 && u.used / u.size >= ratio / 100) {
-          // 赛马角色会话不触应用层压缩：compact 回合的提示文本会污染角色
-          // transcript（编排器拿它交棒），交给引擎内部压缩兜底。模型降切
-          // 不产生任何文本、对 transcript 无害，赛马角色照常放行。
-          const isRaceRole = !!get().sessions.find((m) => m.id === sessionId)?.raceId;
-          // 冷却：上次触发后 usage 未见下降（压缩后水位回推缺失/解析失败的
-          // 通道）时跳过接下来 3 个回合，防连环触发；下降即解除。
-          const guard = autoCompactGuard.get(sessionId);
-          let guarded = false;
-          if (guard) {
-            if (u.used < guard.baselineUsed * 0.9) autoCompactGuard.delete(sessionId);
-            else if (guard.skipTurns-- > 0) guarded = true;
-            else autoCompactGuard.delete(sessionId);
-          }
-          // 满窗降切：当前模型命中规则表（如 k3 256k → k3，同能力仅窗口
-          // 不同）且列表里有目标模型 → 不压缩，直接热切继续跑，长任务
-          // 不被压缩打断；无命中才走自动压缩。赛马角色同样生效（热切不
-          // 污染 transcript），仅压缩对赛马排除。主判定已前移到 usage.update
-          // （事件驱动，见该分支），此处为回合边界兜底。
-          const switched = !guarded && tryContextFallback(get, set, sessionId, u);
-          // 引擎不支持压缩（能力快照）→ 跳过自动压缩（不再发必败 IPC）。
-          const fallbackCompactCapable =
-            get().sessions.find((m) => m.id === sessionId)?.capabilities?.compact !== false;
-          if (!switched && !isRaceRole && !guarded && fallbackCompactCapable) {
-            autoCompactGuard.set(sessionId, { baselineUsed: u.used, skipTurns: 3 });
-            void window.cyberslots.sessionCompact(sessionId).catch(() => undefined);
-          }
-        }
-      }
+      if (nextIdx >= 0 && event.stopReason !== 'error') dispatchNextQueued(get, set, sessionId);
       return;
     }
     case 'error': {
@@ -6198,86 +6085,6 @@ function noteActivity(set: SetFn, get: GetFn, sessionId: string, event: EngineEv
       set((s) => ({ lastActivity: { ...s.lastActivity, [sessionId]: latest } }));
     }, ACTIVITY_THROTTLE_MS),
   );
-}
-
-/** 模型 id 归一化：小写并剔除所有分隔符 — 兼容 "Kimi k3 256k" /
- *  "kimi-k3-256K" / "kimi_k3_256k" 等任意写法。 */
-function normalizeModelId(id: string): string {
-  return id.toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-/** 规则词元化："Kimi k3 256k" → ['k3','256k']（按非字母数字分词）。 */
-function ruleTokens(spec: string): string[] {
-  return spec.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-}
-
-/** 模型是否命中词元集：归一化后包含全部词元即命中。 */
-function matchesTokens(id: string, tokens: string[]): boolean {
-  if (tokens.length === 0) return false;
-  const n = normalizeModelId(id);
-  return tokens.every((tok) => n.includes(tok));
-}
-
-/** 满窗降切目标：按规则表顺序找第一条「命中当前模型且可用列表里有
- *  目标候选」的规则（候选 = 命中 to 且不命中 match，避免自切自）。
- *  同规则多候选时优先取「当前 id 去掉 match 独有词元后」归一化相等的
- *  那个，否则取第一个；全部未命中返回 null（走原有自动压缩）。 */
-function findContextFallback(
-  current: string | undefined,
-  available: string[] | undefined,
-  rules: ContextFallbackRule[] | undefined,
-): string | null {
-  if (!current || !rules?.length) return null;
-  for (const rule of rules) {
-    const matchToks = ruleTokens(rule.match);
-    const toToks = ruleTokens(rule.to);
-    if (toToks.length === 0 || !matchesTokens(current, matchToks)) continue;
-    const candidates = (available ?? []).filter((m) => matchesTokens(m, toToks) && !matchesTokens(m, matchToks));
-    if (candidates.length === 0) continue;
-    let stripped = normalizeModelId(current);
-    for (const tok of matchToks) if (!toToks.includes(tok)) stripped = stripped.split(tok).join('');
-    return candidates.find((m) => normalizeModelId(m) === stripped) ?? candidates[0]!;
-  }
-  return null;
-}
-
-/** 满窗降切执行：当前模型命中规则表（findContextFallback）→ 热切目标模型
- *  + 乐观更新 + 对话区系统公告，返回 true；未命中返回 false（调用方回退自动
- *  压缩）。热切不产生文本、对 transcript 无害，回合中途/赛马角色均可安全
- *  调用；候选「须不命中 match」的约束使切完规则对目标模型不再命中，天然
- *  防重复触发。
- *  乐观更新当前模型 — 引擎侧 models.update 未必回推，不更新会在下个
- *  usage.update/回合末重复触发切换/公告。 */
-function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used: number; size: number }): boolean {
-  const models = get().ui[sessionId]?.models;
-  const fallback = findContextFallback(models?.current, models?.available, get().settings?.contextFallbackRules);
-  if (!fallback) return false;
-  // 手动切模型宽限：用户刚显式选定的模型，自动化不得立刻顶回去（手机端切换
-  // 经 models.update 差分同样登记）。宽限期过后长任务续跑自动化恢复。
-  const pick = manualModelPicks.get(sessionId);
-  if (pick && pick.modelId === models!.current && Date.now() - pick.at < MANUAL_PICK_FALLBACK_GRACE_MS) return false;
-  const from = models!.current;
-  void window.cyberslots.sessionSetModel(sessionId, fallback);
-  mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: fallback } }));
-  set((s) => ({
-    sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: fallback } : m)),
-  }));
-  // 热切降切同样是换模型 —— 同步窗口大小，让 ContextRing 立即按新窗口显示
-  // 占比（不必等引擎 models.update / 下个回合 usage.update）。
-  // 主进程同帧也会按目录/习得值桥接一帧 origin:'model-switch' 的 usage.update，
-  // 双端口径一致。
-  syncUsageContextWindow(get, set, sessionId, fallback);
-  const lang = get().settings?.language ?? 'zh';
-  const pct = Math.round((u.used / u.size) * 100);
-  const text =
-    lang === 'zh'
-      ? `🔀 上下文已用 ${pct}%，已自动切换模型：${from} → ${fallback}（能力一致，任务继续）`
-      : `🔀 Context ${pct}% used — switched model automatically: ${from} → ${fallback} (same capability, task continues)`;
-  // 公告走主进程落库（announceSystem → sessionAppendNote，noteAppended 回声
-  // 同步桌面视图、手机端 invalidate 重拉），不再渲染层本地插条——此前手机端
-  // 看不到降切原因，只看到模型「自己变回去」。
-  announceSystem(sessionId, text);
-  return true;
 }
 
 /** 队列能否此刻出队：会话存在、不在 running/awaiting/starting，且没有其它

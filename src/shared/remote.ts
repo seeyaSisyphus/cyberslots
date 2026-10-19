@@ -20,7 +20,6 @@ import type {
   OmpModelFamily,
   OmpQuota,
   OmpQuotaWindow,
-  ContextFallbackRule,
   PermissionMode,
   PermissionOptionView as PermissionOptionViewFull,
   PlanEntry,
@@ -1455,7 +1454,6 @@ export interface PublicSettings {
   computerUse: boolean;
   computerUseMode: string;
   dshEnabled?: boolean;
-  autoCompactRatio: number;
     engineTurnTimeoutMin: number;
     /** 每引擎新会话默认（模型/思考深度/系统提示词/agent preset） 设置页引擎分类用。
      *  注意：这是**内联类型**（非引用 EngineDefaults）—— 加字段时两处都要改，
@@ -1496,8 +1494,6 @@ export interface PublicSettings {
   workspaceAutoTrust?: boolean;
   /** 终端滚动历史落盘（手机端终端面板重开可还原输出）。 */
   terminalScrollback?: boolean;
-  /** 满窗降切规则（长任务续跑：达压缩阈值且模型命中时热切目标模型）。 */
-  contextFallbackRules?: ContextFallbackRule[];
   /** 并行定时任务派发并发窗口（1–20，缺省 5；手机端在定时任务编辑表单就地调）。 */
   cronParallelConcurrency?: number;
   /** 模型展示管理黑名单（opencode / omp / omp-rpc）：手机端设置页据此渲染每行的隐藏态。

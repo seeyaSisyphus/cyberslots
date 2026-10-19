@@ -283,8 +283,8 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
 
     // ① used 取「in the messages」（不含 32k completion 预留），size 由本层补齐 ——
     //    不是文案里的 1048576：那是「这家上游怎么算」，与引擎/目录给的窗口不是一回事。
-    //    toContainEqual 是深比较 → 同时锁住「刻意不打 origin」（打了 origin 的帧会被
-    //    渲染层跳过满窗处置：降切/自动压缩，见 chatStore 的 usage.update 分支）。
+    //    toContainEqual 是深比较 → 同时锁住「刻意不打 origin」（origin 非空 = 非实时
+    //    读数，见 usage.update 的 origin 语义）。
     expect(frames).toContainEqual({ type: 'usage.update', used: 1_121_198, size: 1_000_000 });
     // ② 语言无关的不可重试码（中英文界面判定一致，不靠本地化文案正则）
     expect(turnErrorOf(sm).get('s1')).toMatchObject({

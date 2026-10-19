@@ -479,7 +479,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     }
     // 上下文 100%：先弹确认弹窗要求压缩，避免静默丢失早期内容。
     // busy 也弹——运行中发送会入队，压缩按钮禁用，但至少让用户知道这条
-    // 消息带着超窗上下文排队（回合结束后若仍满，自动压缩后再补发）。
+    // 消息带着超窗上下文排队（回合结束后照常补发）。
     if (ctxFull && !opts?.force) {
       setCtxFullOpen(true);
       return;

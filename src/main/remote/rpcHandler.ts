@@ -85,7 +85,6 @@ import {
   type RemoteScreencastUnlockResult,
 } from '@shared/remote';
 import { imageLimitForEngine, raceImageLimitForEngines, MOBILE_IMAGE_BASE64_MAX, RACE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
-import { sanitizeContextFallbackRules } from '@shared/contextFallback';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
@@ -419,11 +418,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
         patch.fullLoadRttMs = Math.max(50, Math.min(2000, Math.round(p.fullLoadRttMs)));
       }
     }
-  if (p.autoCompactRatio !== undefined) {
-    if (typeof p.autoCompactRatio === 'number' && Number.isFinite(p.autoCompactRatio)) {
-      patch.autoCompactRatio = Math.max(0, Math.min(100, Math.round(p.autoCompactRatio)));
-    }
-  }
   if (p.engineTurnTimeoutMin !== undefined) {
     if (typeof p.engineTurnTimeoutMin === 'number' && Number.isFinite(p.engineTurnTimeoutMin)) {
       patch.engineTurnTimeoutMin = Math.max(0, Math.min(720, Math.round(p.engineTurnTimeoutMin)));
@@ -504,9 +498,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
       }
       patch.errorRetry = next;
     }
-  }
-  if (p.contextFallbackRules !== undefined) {
-    patch.contextFallbackRules = sanitizeContextFallbackRules(p.contextFallbackRules);
   }
   if (p.engineDefaults !== undefined) {
     // 语义在 shared/engineDefaults 单点维护：未提供的字段保持原值，

@@ -69,7 +69,6 @@ function baseSettings(over: Record<string, unknown> = {}): never {
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
     dshEnabled: false,
-    autoCompactRatio: 80,
     engineTurnTimeoutMin: 0,
     engineDefaults: {},
     displayCurrency: 'cny',

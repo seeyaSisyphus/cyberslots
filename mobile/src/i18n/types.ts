@@ -550,10 +550,8 @@ export interface MobileTranslations {
   permSafe: string;
   permAsk: string;
   permAuto: string;
-  autoCompactRatio: string;
-  autoCompactRatioHint: string;
 
-  // 手机端跨端设置补齐（错误重试 / 费用显示 / 自动信任 / 代码折叠 / 满窗降切 / 终端回滚）
+  // 手机端跨端设置补齐（错误重试 / 费用显示 / 自动信任 / 代码折叠 / 终端回滚）
   errorRetryLabel: string;
   errorRetryHint: string;
   errorRetryAttempts: string;
@@ -569,12 +567,6 @@ export interface MobileTranslations {
   htmlPreviewEnabledHint: string;
   htmlPreviewExternalResources: string;
   htmlPreviewExternalResourcesHint: string;
-  contextFallbackTitle: string;
-  contextFallbackHint: string;
-  contextFallbackMatch: string;
-  contextFallbackTo: string;
-  contextFallbackAdd: string;
-  contextFallbackEmpty: string;
   terminalScrollbackLabel: string;
   terminalScrollbackHint: string;
   engineOrder: string;

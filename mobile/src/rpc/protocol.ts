@@ -1718,7 +1718,6 @@ export interface PublicSettings {
   computerUse: boolean;
   computerUseMode: string;
   dshEnabled?: boolean;
-  autoCompactRatio: number;
   engineTurnTimeoutMin: number;
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
@@ -1754,8 +1753,6 @@ export interface PublicSettings {
   workspaceAutoTrust?: boolean;
   /** 终端滚动历史落盘（终端面板重开还原）。 */
   terminalScrollback?: boolean;
-  /** 满窗降切规则（达压缩阈值且模型命中时热切目标模型续跑）。 */
-  contextFallbackRules?: ContextFallbackRule[];
   /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
   cronParallelConcurrency?: number;
   /** 模型展示管理黑名单（opencode / omp / omp-rpc）：设置页据此渲染每行的隐藏态。
@@ -1767,14 +1764,6 @@ export interface PublicSettings {
   ompHiddenModels?: string[];
   /** omp-rpc 的独立黑名单（与 `ompHiddenModels` 互不套用）。 */
   ompRpcHiddenModels?: string[];
-}
-
-/** 满窗降切规则（settings.contextFallbackRules）。 */
-export interface ContextFallbackRule {
-  /** 命中当前模型的词元串，如 "k3 256k"。 */
-  match: string;
-  /** 降切目标的词元串，如 "k3"（在可用模型列表里找命中者）。 */
-  to: string;
 }
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。

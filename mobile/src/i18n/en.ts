@@ -610,10 +610,8 @@ export const en: MobileTranslations = {
   permSafe: 'Safe',
   permAsk: 'Manual approval',
   permAuto: 'Auto',
-  autoCompactRatio: 'Auto-compact Ratio',
-  autoCompactRatioHint: 'Triggers context summary when reached',
 
-  // Mobile parity additions (error retry / cost display / auto-trust / code collapse / context fallback / terminal scrollback)
+  // Mobile parity additions (error retry / cost display / auto-trust / code collapse / terminal scrollback)
   errorRetryLabel: 'Auto-retry failed turns',
   errorRetryHint: 'Retry a failed turn automatically (recommended for unattended runs)',
   errorRetryAttempts: 'Retry attempts',
@@ -629,12 +627,6 @@ export const en: MobileTranslations = {
   htmlPreviewEnabledHint: 'Render HTML code blocks in a sandboxed preview, isolated from the app',
   htmlPreviewExternalResources: 'Allow external resources by default',
   htmlPreviewExternalResourcesHint: 'Let previews load https resources and go online (blocked by default; https only)',
-  contextFallbackTitle: 'Context fallback',
-  contextFallbackHint: 'When context hits the compact threshold and the model matches, hot-switch to the target model to keep the task running',
-  contextFallbackMatch: 'Match model',
-  contextFallbackTo: 'Fall back to',
-  contextFallbackAdd: 'Add rule',
-  contextFallbackEmpty: 'No fallback rules',
   terminalScrollbackLabel: 'Terminal scrollback',
   terminalScrollbackHint: 'Persist terminal output so reopening the panel restores it',
   engineOrder: 'Engine Priority',

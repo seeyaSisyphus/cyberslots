@@ -1140,8 +1140,7 @@ export class ClaudeAdapter implements EngineAdapter {
       }
 
       // /compact 命令回合（compact() 触发或用户手输）：标 background 收尾，
-      // 防 chatStore 拿旧 usage 重复触发自动压缩；引擎 auto-compact 在普通
-      // 回合内部发生，不走这里。
+      // 不按普通回合语义处理；引擎 auto-compact 在普通回合内部发生，不走这里。
       this.compactPromptActive = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
       this.compactStatusSeen = false;
       // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor）—— 此处不预取，
@@ -2107,7 +2106,7 @@ export class ClaudeAdapter implements EngineAdapter {
 
 
   /** 上下文压缩：走 Claude 原生 /compact 斜杠命令（stream-json 输入实测
-   *  2.1.220 识别并执行压缩；回合以 background 收尾，防自动压缩连环触发）。 */
+   *  2.1.220 识别并执行压缩；回合以 background 收尾）。 */
   async compact(): Promise<void> {
     this.compactTurnActive = true;
     try {
@@ -3458,7 +3457,7 @@ export class ClaudeAdapter implements EngineAdapter {
   private applyCompactTokens(post: number | undefined): void {
     const used = post != null && post >= 0 ? post : 0;
     // 缺失时归零：下一条 assistant message.usage 覆盖前绝不残留压缩前的
-    // 高位读数 —— 那是 Composer.ctxFull 与 tryContextFallback 误判的直接来源。
+    // 高位读数 —— 那是 Composer.ctxFull 误判的直接来源。
     this.lastApiInputTokens = used;
     // **无条件发**（含 size=0 的窗口未知情形）：这一条是压缩后占用的**唯一**可信
     // 读数，漏发就会「压缩卡片已显示释放，占用指示却停在压缩前的高位」。
@@ -4327,7 +4326,7 @@ export class ClaudeAdapter implements EngineAdapter {
       }
     }
     // 主线程 assistant 完整消息携带本次 API 调用的单次 usage：
-    // result.usage 是回合累计，不能用于 ContextRing/自动压缩的 used。
+    // result.usage 是回合累计，不能用于 ContextRing 的 used。
     if (role === 'assistant' && !subagentId) {
       const mu = (message.usage ?? {}) as Record<string, unknown>;
       const input = num(mu.input_tokens) ?? 0;
@@ -5500,7 +5499,7 @@ export class ClaudeAdapter implements EngineAdapter {
     const totalInput = (num(u.input_tokens) ?? 0) + cacheRead + (num(u.cache_creation_input_tokens) ?? 0);
     const output = num(u.output_tokens) ?? 0;
     // contextWindow 来自 result.modelUsage（2.1.x 实测携带）；缺失时沿用上次的值。
-    // 没有它 size=0 会让应用层自动压缩判定（used/size）与 ContextRing 永远失效。
+    // 没有它 size=0 会让 ContextRing 永远失效。
     const modelUsage = (ev.modelUsage ?? {}) as Record<string, Record<string, unknown> | undefined>;
     // 按实际模型 id 登记习得窗口表 —— 切模型时主进程用它即时同步 ContextRing
     // 窗口（含 1M beta 的真实生效值），不必等下个回合。

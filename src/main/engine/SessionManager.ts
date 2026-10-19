@@ -7081,7 +7081,7 @@ export class SessionManager {
     await this.messageStore.whenIdle(sessionId);
   }
 
-  /** 渲染层直发系统公告的 IPC 入口（满窗降切公告等）：统一走 appendSystemNote
+  /** 渲染层直发系统公告的 IPC 入口（自动切号等）：统一走 appendSystemNote
    *  落盘 + noteAppended 回声，手机端经 remoteService invalidate 重拉可见。 */
   async appendSystemText(sessionId: string, text: string): Promise<void> {
     const s = this.require(sessionId);
@@ -7093,8 +7093,8 @@ export class SessionManager {
    *  用量，重启后 lastUsageSnapshot 为空。用消息库种子（usageSeedFromMessages =
    *  最后一条 turn_end 的 contextUsed + 已落盘窗口）合成一帧 usage.update；
    *  引擎随后的补拉/实报帧后到覆盖。只在无在册快照时播种 —— 同进程热重启（idle
-   *  sweep 后重唤醒）快照仍在且更新鲜，不盖。origin:'resume-seed' 让渲染层跳过
-   *  满窗降切判定（种子是陈旧读数，不能触发自动切模型）。 */
+   *  sweep 后重唤醒）快照仍在且更新鲜，不盖。origin:'resume-seed' 标记为非实时
+   *  读数（种子可能陈旧，不代表引擎当前上报）。 */
   private seedUsageOnStart(s: LiveSession): void {
     if (this.lastUsageSnapshot.has(s.meta.id)) return;
     const seed = usageSeedFromMessages(this.getMessages(s.meta.id), s.meta.contextWindow, s.meta.branchSeedTokens);
@@ -7167,9 +7167,8 @@ export class SessionManager {
   }
 
   /** 切模型后把上下文窗口即时同步到双端：目录/习得值已知且与当前缓存不同
-   *  时，合成一帧带 origin:'model-switch' 的 usage.update（渲染层跳过满窗降切
-   *  判定，防「刚切小窗就被自动化立刻切回」）。窗口真值仍以引擎下个回合上报
-   *  为准，此处只是切换瞬间的桥接。
+   *  时，合成一帧带 origin:'model-switch' 的 usage.update（标记为桥接帧，
+   *  非引擎实时上报）。窗口真值仍以引擎下个回合上报为准，此处只是切换瞬间的桥接。
    *
    *  **超窗提示不在这里落消息**：`used > size` 是**派生状态**（随模型窗口/压缩
    *  实时翻转），双端由输入框上方行条按同一判据呈现（`@shared/contextWindowNotice`
@@ -10217,8 +10216,7 @@ export class SessionManager {
           // 不下发）—— 面窄（目录完全未知的自定义模型），代价是那一档仍显示旧读数。
           //
           // **刻意不打 origin**：这一帧是真实发生的拒收（不是切模型的窗口桥接帧），
-          // 应参与渲染层的满窗处置（先按规则表试降切、再自动压缩），故与其它
-          // 引擎上传的 usage 同待遇。
+          // 应与其它引擎上传的 usage 同待遇（参与 ContextRing 与超窗判定）。
           this.onEngineEvent(sessionId, { type: 'usage.update', used: overflow.used, size: 0 });
         }
         this.turnError.set(sessionId, {

@@ -1256,7 +1256,7 @@ export class RemoteService {
         }
         break;
       case 'session.noteAppended':
-        // 主进程直写磁盘的系统公告（切模型超窗警告/满窗降切/合流落账等）：
+        // 主进程直写磁盘的系统公告（自动切号/合流落账等）：
         // 触发手机端三段式 refetch 拉到新公告，不再只在桌面可见。
         if (meta && isRemoteEventVisible(meta)) this.push('session.invalidate', { sessionId: env.sessionId });
         break;

@@ -899,8 +899,8 @@ export class OmpAdapter implements EngineAdapter {
     // /compact 命令回合（compact() 触发或用户手输）：omp 的 ACP 内建命令路径
     // 执行压缩后不推 usage_update（实测 17.1.8：usage_update 仅 agent_end 发；
     // 压缩后水位由下方 COMPACT_RESULT_RE 文本解析回填），若按普通回合(end_turn)
-    // 收尾，chatStore 会拿着旧 usage 再次触发自动压缩
-    // → 死循环。标 background 复用「自发回合不再触压缩」的现有防护。
+    // 收尾，chatStore 会按普通回合语义处理（派发队列/展示统计）。标 background
+    // 复用「自发回合」的现有防护。
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
     this.compactPromptActive = compactTurn;
     // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor），此处不预取。

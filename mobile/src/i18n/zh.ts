@@ -610,10 +610,8 @@ export const zh: MobileTranslations = {
   permSafe: '安全模式',
   permAsk: '手动审批',
   permAuto: '全自动',
-  autoCompactRatio: '自动压缩阈值',
-  autoCompactRatioHint: '上下文占满该比例后自动发起压缩总结',
 
-  // 手机端跨端设置补齐（错误重试 / 费用显示 / 自动信任 / 代码折叠 / 满窗降切 / 终端回滚）
+  // 手机端跨端设置补齐（错误重试 / 费用显示 / 自动信任 / 代码折叠 / 终端回滚）
   errorRetryLabel: '错误自动重试',
   errorRetryHint: '回合失败后自动重试（无人值守跑任务推荐开启）',
   errorRetryAttempts: '重试次数',
@@ -629,12 +627,6 @@ export const zh: MobileTranslations = {
   htmlPreviewEnabledHint: 'AI 输出 HTML 代码块时渲染为沙箱预览，与系统隔离',
   htmlPreviewExternalResources: '预览默认允许外部资源',
   htmlPreviewExternalResourcesHint: '允许预览页加载 https 资源与联网（默认阻止，仅放行 https）',
-  contextFallbackTitle: '满窗降切',
-  contextFallbackHint: '上下文达压缩阈值且模型命中时，热切到目标模型继续任务',
-  contextFallbackMatch: '当前模型关键词',
-  contextFallbackTo: '降切到',
-  contextFallbackAdd: '添加规则',
-  contextFallbackEmpty: '暂无降切规则',
   terminalScrollbackLabel: '终端滚动历史',
   terminalScrollbackHint: '终端输出增量落盘，重开面板可还原',
   engineOrder: '引擎优先级',

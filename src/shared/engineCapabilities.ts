@@ -225,8 +225,8 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
   compact: {
     seam: 'adapter-method',
     normalized: 'compact() 触发压缩；进度/结果经 background 回合与 usage.update 回流',
-    consumers: ['桌面 Composer（ContextRing / CtxFullDialog）', '移动端 SessionToolbar', '编排层 SessionManager.compact / chatStore autoCompact'],
-    degradation: '无原生 compact：双端隐藏/禁用压缩入口，自动压缩跳过该会话并给明确文案（不再发必败 IPC）',
+    consumers: ['桌面 Composer（ContextRing / CtxFullDialog）', '移动端 SessionToolbar', '编排层 SessionManager.compact / chatStore.compactSession'],
+    degradation: '无原生 compact：双端隐藏/禁用压缩入口（不再发必败 IPC）',
     snapshotBit: 'compact',
   },
   swarm: {
@@ -402,8 +402,8 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
   usageMetering: {
     seam: 'event-family',
     normalized: 'usage.update（used/size/costUsd/origin）',
-    consumers: ['桌面 ContextRing', '移动端 占用环', '编排层 chatStore（满窗降切/自动压缩判定）'],
-    degradation: '不发射该族：占用环无数据（不显示），满窗降切与自动压缩不触发（不误判）',
+    consumers: ['桌面 ContextRing', '移动端 占用环', '编排层 chatStore（上下文占用展示）'],
+    degradation: '不发射该族：占用环无数据（不显示）',
   },
   goalState: {
     seam: 'event-family',
@@ -1050,7 +1050,7 @@ export const ENGINE_CAPABILITIES = {
     ),
     compact: U(
       'agy headless 无压缩面（每回合一进程，会话上下文由 CLI 自管），协议无 compaction 端点',
-      '桌面/移动端隐藏压缩入口；自动压缩跳过该会话并给明确文案',
+      '桌面/移动端隐藏压缩入口',
     ),
     swarm: U(
       'agy 无会话级 swarm 模式开关（无模式位）',
