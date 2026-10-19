@@ -65,3 +65,26 @@ export async function opencodeFetchWithTimeout(
     clearTimeout(timer);
   }
 }
+
+/**
+ * 与 `opencodeFetchWithTimeout` 同源，但**超时覆盖到 body 读取完成**。
+ *
+ * 为什么需要单独一个：`fetch` 在收到响应头就 resolve，原封装随即 clearTimeout；
+ * 若 server 发头后挂起 body，`res.text()` 会无限等待（Agent 的 bodyTimeout=0）。
+ * 目录/插件探测必须对「头 + body」整体限时，否则 settle deadline 形同虚设。
+ */
+export async function opencodeFetchWithTimeoutBody(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<{ res: Response; text: string }> {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    const res = await opencodeFetch(url, { ...(init ?? {}), signal: ac.signal });
+    const text = await res.text();
+    return { res, text };
+  } finally {
+    clearTimeout(timer);
+  }
+}

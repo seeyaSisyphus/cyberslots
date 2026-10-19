@@ -30,7 +30,7 @@ import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
-import { opencodeFetch, opencodeFetchWithTimeout } from './opencodeHttp';
+import { opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { OC_V2_ROUTES, looksLikeHtml } from './opencodeProtocol';
 
 const READY_TIMEOUT_MS = 30_000;
@@ -147,15 +147,30 @@ export class OpencodeServerHost {
     // 显式传自选空闲端口 —— 不用 `--port 0`（其语义是「优先抢 4096」，
     // 会与用户自跑的 opencode 抢默认端口）。
     const spec = resolveOpencodeCli(['serve', '--hostname', '127.0.0.1', '--port', String(port)]);
+    // Windows 环境变量名大小写不敏感：父环境可能已有 `OpenCode_Password` 等变体，
+    // 与显式大写键形成重复项（子进程环境块重复名解析未定义）。先按大写比较清掉
+    // 两个名字的所有变体，再写入本次生成的密码。
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    if (process.platform === 'win32') {
+      for (const key of Object.keys(env)) {
+        const upper = key.toUpperCase();
+        if (upper === 'OPENCODE_PASSWORD' || upper === 'OPENCODE_SERVER_PASSWORD') delete env[key];
+      }
+    }
     const child = spawn(spec.command, spec.args, {
       cwd: app.getPath('userData'),
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
-        ...process.env,
+        ...env,
         // v2 仍认 OPENCODE_SERVER_PASSWORD（实测 200），且**不再回打明文密码行**。
+        // **两个变量必须同时写**：CLI 的读取顺序是 `OPENCODE_PASSWORD` 优先
+        //（`packages/cli/src/env.ts`），只写 legacy 名时，父进程环境里若已有
+        // `OPENCODE_PASSWORD`（用户自跑过 service/pair），serve 会用**那个**密码启动，
+        // 本端所有 Basic 请求随即 401。双写 = 无论走哪个名字都是本次生成的密码。
         OPENCODE_SERVER_PASSWORD: this.password,
+        OPENCODE_PASSWORD: this.password,
         ...(this.subagentConfig?.content ? { OPENCODE_CONFIG_CONTENT: this.subagentConfig.content } : {}),
       },
     });
@@ -284,67 +299,144 @@ export class OpencodeServerHost {
   async getCatalog(force = false, refresh = false): Promise<OpencodeCatalog> {
     if (force && this.child) this.stop();
     await this.ensure();
+    // 代次锚点：循环期间 server 可能崩溃/被 stop（generation++）。缓存/节流必须按
+    // **启动本次拉取的代次**记账，否则会把旧代次的空结果写进新代次缓存（毒化新 server）。
+    const gen = this.generation;
     // 缓存短路**仅对已就绪目录生效**：未就绪（settled:false）的目录必须能被重拉，
     // 否则整个 server 代次锁死在残缺态（这正是本 bug 的原始形态）。
-    if (!force && !refresh && this.catalogCache && this.catalogCache.gen === this.generation) {
+    if (!force && !refresh && this.catalogCache && this.catalogCache.gen === gen) {
       const cached = this.catalogCache.catalog;
       if (cached.settled !== false) return cached;
       // 未就绪：按节流窗重拉（含失败也记账）——既自愈又不形成停顿风暴。
       const retry = this.catalogRetry;
-      if (retry && retry.gen === this.generation && Date.now() - retry.at < this.settleRetryMs) {
+      if (retry && retry.gen === gen && Date.now() - retry.at < this.settleRetryMs) {
         return cached;
       }
     }
 
     const deadline = Date.now() + this.settleDeadlineMs;
+    const remaining = (): number => deadline - Date.now();
     let lastCatalog: OpencodeCatalog | undefined;
     let prevProviders: string | undefined;
+    let lastError: string | undefined;
     let attempt = 0;
     for (;;) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, CATALOG_SETTLE_POLL_MS));
+      if (attempt > 0) {
+        if (remaining() <= 0) break;
+        await new Promise((r) => setTimeout(r, Math.min(CATALOG_SETTLE_POLL_MS, remaining())));
+      }
+      if (remaining() <= 0) break;
+      // server 换代：本次循环的 baseUrl 已失效，继续重试只会打空地址。
+      if (this.generation !== gen) break;
       attempt++;
 
+      let fetched: { res: Response; text: string };
+      try {
+        // 超时按剩余预算裁剪，且覆盖到 body 读完（防「发头后挂起 body」拖穿 deadline）。
+        fetched = await opencodeFetchWithTimeoutBody(
+          `${this.baseUrl}${OC_V2_ROUTES.models}`,
+          { headers: this.headers() },
+          Math.min(12_000, Math.max(250, remaining())),
+        );
+      } catch (err) {
+        // 网络层失败/超时（serve 重启中的瞬态）同样按可重试处理：预算内继续，
+        // 到点后如实返回 settled:false（调用方按节流窗自愈）。
+        lastError = err instanceof Error ? err.message : String(err);
+        continue;
+      }
+      const { res, text: raw } = fetched;
+
+      if (!res.ok) {
+        // **v2.0.27+ 的 `model.list` 先 `awaitPlugins`（最多 5s）**：插件尚未激活完
+        // 时回 503。这是瞬态，不能当硬失败 —— 否则冷启动首次调用直接拿到空目录，
+        // 用户看到「模型选择器空 / 思考深度消失」（2026-10 回归）。
+        // 其它非 2xx（401/404…）是协议/鉴权错配，立即如实上报。
+        if (res.status === 503) {
+          lastError = `GET ${OC_V2_ROUTES.models} → 503（插件尚未就绪）`;
+          continue;
+        }
+        return {
+          models: [],
+          defaults: {},
+          error: `GET ${OC_V2_ROUTES.models} → ${res.status}`,
+          settled: false,
+        };
+      }
+
+      // 200 = 本次请求成功：之前的瞬态失败不再代表最终状态。
+      lastError = undefined;
       let catalog: OpencodeCatalog;
       try {
-        const res = await opencodeFetchWithTimeout(`${this.baseUrl}${OC_V2_ROUTES.models}`, { headers: this.headers() }, 12_000);
-        if (!res.ok) throw new Error(`GET ${OC_V2_ROUTES.models} → ${res.status}`);
-        const raw = await res.text();
         // v2 对未知路径回 SPA HTML + 200 —— 必须显式挡，不能当空目录吞掉。
         if (looksLikeHtml(raw)) {
           throw new Error(`GET ${OC_V2_ROUTES.models} 返回 HTML（协议不符：需要 opencode v2 的 /api 面）`);
         }
         catalog = normalizeCatalog(JSON.parse(raw) as Json);
       } catch (err) {
-        // 硬失败（协议错配/HTTP 非 2xx）：如实上报，不缓存。
-        return { models: [], defaults: {}, error: err instanceof Error ? err.message : String(err) };
+        // 协议错配（HTML / 非 JSON）：硬失败，不重试。
+        return {
+          models: [],
+          defaults: {},
+          error: err instanceof Error ? err.message : String(err),
+          settled: false,
+        };
       }
 
       if (catalog.models.length > 0) {
         const providers = providersSignature(catalog);
-        const settled = await this.catalogSettled(providers, prevProviders);
+        // 截止前不再做 5s 插件探测：把剩余预算交给它，避免整段超过聚合 RPC 预算。
+        if (remaining() <= 0) {
+          catalog.settled = false;
+          lastCatalog = catalog;
+          break;
+        }
+        // server 在响应后崩溃/换代：不要拿新 server 的插件表去判旧目录 settled。
+        if (this.generation !== gen) {
+          catalog.settled = false;
+          lastCatalog = catalog;
+          break;
+        }
+        const settled = await this.catalogSettled(providers, prevProviders, remaining());
         prevProviders = providers;
         catalog.settled = settled;
         lastCatalog = catalog;
         if (settled) {
-          this.catalogCache = { gen: this.generation, catalog };
-          this.catalogRetry = undefined;
+          if (this.generation === gen) {
+            this.catalogCache = { gen, catalog };
+            this.catalogRetry = undefined;
+          }
           return catalog;
         }
       }
-
-      if (Date.now() >= deadline) break;
     }
 
     // 预算用尽仍不就绪：返回**当前最好结果**并如实标 `settled:false`（不缓存就绪性，
     // 下次调用按节流窗重拉自愈）。绝不谎报就绪。
-    const best = lastCatalog ?? { models: [], defaults: {} };
+    const best: OpencodeCatalog = lastCatalog ?? { models: [], defaults: {} };
     best.settled = false;
-    this.catalogCache = { gen: this.generation, catalog: best };
-    this.catalogRetry = { gen: this.generation, at: Date.now() };
+    // 有残缺目录时不贴 error（UI 仍可展示已有模型）；空目录才把最后一次失败原因透出。
+    if (!best.models.length && lastError) best.error = lastError;
+    // **不降级**：已就绪的旧缓存不能被本次 503/网络失败的空结果覆盖 —— 否则目录事件
+    // 触发的 refresh 会把 442 条打成空目录，并让后续 10s 全吃这份空错误。
+    const prev = this.catalogCache?.gen === gen ? this.catalogCache.catalog : undefined;
+    // 代次已变（server 崩溃/重启）：本次结果不属于新代次，不写缓存/节流；有旧目录则
+    // 返回旧目录（调用方仍可用），否则返回本次结果。
+    if (this.generation !== gen) return prev ?? best;
+    if (prev && (prev.settled !== false || prev.models.length > best.models.length)) {
+      log.warn('host.opencode', 'model catalog refresh failed — keeping previous catalog', {
+        url: this.baseUrl,
+        models: prev.models.length,
+        error: best.error,
+      });
+      return prev;
+    }
+    this.catalogCache = { gen, catalog: best };
+    this.catalogRetry = { gen, at: Date.now() };
     log.warn('host.opencode', 'model catalog not settled within budget — serving partial catalog', {
       url: this.baseUrl,
       models: best.models.length,
       providers: providersSignature(best),
+      error: best.error,
     });
     return best;
   }
@@ -357,23 +449,33 @@ export class OpencodeServerHost {
    *   · 空数组   → 明确未激活 → 本判据**不**通过（继续轮询）；
    *   · 请求失败/端点不可得（旧版/异常）→ **降级**为只看稳定性判据，不让整条目录失败。
    */
-  private async catalogSettled(providers: string, prevProviders: string | undefined): Promise<boolean> {
-    const plugins = await this.pluginRegistryNonEmpty();
+  private async catalogSettled(
+    providers: string,
+    prevProviders: string | undefined,
+    remainingMs: number,
+  ): Promise<boolean> {
+    // 首次采样（无前值）稳定性必然不通过；此时不必花预算探测插件表（插件端点
+    // 最坏 5s，叠在 503 重试上会把聚合 RPC 预算吃穿）。
+    if (prevProviders === undefined) return false;
+    const plugins = await this.pluginRegistryNonEmpty(Math.min(5_000, Math.max(250, remainingMs)));
     if (plugins === false) return false; // 明确未激活
     // plugins === true（已激活）或 undefined（端点不可得，降级）→ 再看稳定性。
     // 稳定性兜底覆盖「插件表因别的原因非空、但目录仍在长」的残余窗口。
-    return prevProviders !== undefined && prevProviders === providers;
+    return prevProviders === providers;
   }
 
   /**
    * `GET /api/plugin` 是否返回非空登记表。
    *   true = 非空；false = 明确为空；undefined = 不可得（端点缺失/请求失败/非 JSON）。
    */
-  private async pluginRegistryNonEmpty(): Promise<boolean | undefined> {
+  private async pluginRegistryNonEmpty(timeoutMs = 5_000): Promise<boolean | undefined> {
     try {
-      const res = await opencodeFetchWithTimeout(`${this.baseUrl}${OC_V2_ROUTES.plugins}`, { headers: this.headers() }, 5_000);
+      const { res, text: raw } = await opencodeFetchWithTimeoutBody(
+        `${this.baseUrl}${OC_V2_ROUTES.plugins}`,
+        { headers: this.headers() },
+        timeoutMs,
+      );
       if (!res.ok) return undefined;
-      const raw = await res.text();
       if (looksLikeHtml(raw)) return undefined;
       const body = JSON.parse(raw) as Json;
       const rows = Array.isArray(body.data) ? (body.data as unknown[]) : undefined;

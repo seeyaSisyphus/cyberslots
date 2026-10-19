@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { Agent } from 'undici';
 
-import { OPENCODE_AGENT, opencodeFetch, opencodeFetchWithTimeout } from './opencodeHttp';
+import { OPENCODE_AGENT, opencodeFetch, opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
 
 let server: Server;
 let url = '';
@@ -83,5 +83,34 @@ describe('opencodeFetchWithTimeout 有限超时', () => {
 
   it('慢响应 1.5s、超时 100ms → abort 拒绝', async () => {
     await expect(opencodeFetchWithTimeout(`${url}/slow`, {}, 100)).rejects.toThrow();
+  });
+});
+
+describe('opencodeFetchWithTimeoutBody 头+body 整体超时', () => {
+  let hangServer: Server;
+  let hangUrl = '';
+
+  beforeAll(async () => {
+    hangServer = await new Promise((resolve) => {
+      const srv = createServer((_req, res) => {
+        // 先发响应头和部分 body，然后**不 end**：复现「发头后挂起 body」。
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.write('partial');
+      });
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        hangUrl = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+        resolve(srv);
+      });
+    });
+  });
+
+  afterAll(() => {
+    hangServer?.closeAllConnections?.();
+    hangServer?.close();
+  });
+
+  it('★ 发头后挂起 body → 在超时内拒绝（原封装会无限等待）', async () => {
+    await expect(opencodeFetchWithTimeoutBody(`${hangUrl}/hang`, {}, 150)).rejects.toThrow();
   });
 });

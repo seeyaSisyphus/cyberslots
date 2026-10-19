@@ -29,6 +29,11 @@ vi.mock('./opencodeHttp', () => ({
   // 指向 hoisted 的 state（用例可覆写以模拟目录响应；**必须给 text()** ——
   // v2 的 api() 走 text + 首字节判 HTML 假成功，只给 json() 会被当空数据）。
   opencodeFetchWithTimeout: (...args: unknown[]) => state.fetchWithTimeout(...args),
+  // getCatalog 用「头 + body 整体限时」版本；mock 必须同源转调 state。
+  opencodeFetchWithTimeoutBody: async (...args: unknown[]) => {
+    const res = (await state.fetchWithTimeout(...args)) as { text: () => Promise<string> };
+    return { res, text: await res.text() };
+  },
 }));
 
 import { OpencodeServerHost } from './OpencodeServerHost';
@@ -120,6 +125,25 @@ describe('OpencodeServerHost 共享 server 配置语义', () => {
     await host.ensure({ content: 'EXPLICIT', key: 'k' });
 
     expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('EXPLICIT');
+  });
+
+  it('★ spawn 同时注入 OPENCODE_PASSWORD 与 OPENCODE_SERVER_PASSWORD（覆盖父环境同名值）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41237));
+    const host = new OpencodeServerHost();
+    const prev = process.env.OPENCODE_PASSWORD;
+    process.env.OPENCODE_PASSWORD = 'PARENT-VALUE';
+    try {
+      await host.ensure();
+
+      const env = spawnEnvOf(0);
+      expect(env.OPENCODE_PASSWORD).toBeTruthy();
+      // 父环境里的旧值必须被本次生成的密码压过（CLI 读取 OPENCODE_PASSWORD 优先）。
+      expect(env.OPENCODE_PASSWORD).not.toBe('PARENT-VALUE');
+      expect(env.OPENCODE_SERVER_PASSWORD).toBe(env.OPENCODE_PASSWORD);
+    } finally {
+      if (prev === undefined) delete process.env.OPENCODE_PASSWORD;
+      else process.env.OPENCODE_PASSWORD = prev;
+    }
   });
 });
 
@@ -323,6 +347,176 @@ describe('OpencodeServerHost 目录就绪判据（残缺集不得当就绪）', 
     const callsAfterFirst = state.fetchWithTimeout.mock.calls.length;
     await host.getCatalog();
     expect(state.fetchWithTimeout.mock.calls.length).toBe(callsAfterFirst);
+  });
+
+  it('★ /api/model 首次 503（awaitPlugins 超时）→ 预算内重试到 200，不把瞬态当硬失败', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41276));
+    let modelN = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      }
+      if (u.includes('/api/model')) {
+        modelN++;
+        if (modelN === 1) {
+          return { ok: false, status: 503, text: async () => '{"_tag":"ServiceUnavailableError"}' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ location: { directory: '.' }, data: [model('m1', 'p')] }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    // 首次 503 被重试掉；若当硬失败，这里会是空目录 + error。
+    expect(cat.models.map((m) => m.slug)).toEqual(['p/m1']);
+    expect(cat.settled).toBe(true);
+    expect(cat.error).toBeUndefined();
+  });
+
+  it('★ /api/model 持续 503 → 预算内多次重试，到点返回 settled:false + error（可重试，不谎报就绪）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41277));
+    let modelCalls = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      }
+      if (u.includes('/api/model')) {
+        modelCalls++;
+        return { ok: false, status: 503, text: async () => '{"_tag":"ServiceUnavailableError"}' };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    // 必须真的重试过（把 503 改成立即返回时这条会红）。
+    expect(modelCalls).toBeGreaterThan(1);
+    expect(cat.models).toEqual([]);
+    expect(cat.settled).toBe(false);
+    expect(cat.error).toContain('503');
+  });
+
+  it('★ 网络层异常（fetch reject）→ 预算内重试到 200', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41278));
+    let modelN = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      }
+      if (u.includes('/api/model')) {
+        modelN++;
+        if (modelN === 1) throw new Error('fetch failed');
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ location: { directory: '.' }, data: [model('m1', 'p')] }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    expect(cat.models.map((m) => m.slug)).toEqual(['p/m1']);
+    expect(cat.settled).toBe(true);
+  });
+
+  it('★ /api/model 401 → 立即硬失败（不重试、不缓存）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41279));
+    let modelCalls = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/model')) {
+        modelCalls++;
+        return { ok: false, status: 401, text: async () => 'unauthorized' };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const cat = await host.getCatalog();
+    expect(cat.error).toContain('401');
+    expect(cat.settled).toBe(false);
+    expect(modelCalls).toBe(1);
+  });
+
+  it('★ 已就绪目录 refresh 遇 503 风暴 → 保留旧目录，不被空错误覆盖', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41280));
+    let modelN = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      }
+      if (u.includes('/api/model')) {
+        modelN++;
+        if (modelN <= 2) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ location: { directory: '.' }, data: [model('m1', 'p')] }),
+          };
+        }
+        return { ok: false, status: 503, text: async () => '{"_tag":"ServiceUnavailableError"}' };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const first = await host.getCatalog();
+    expect(first.settled).toBe(true);
+
+    // refresh 期间插件重激活 → 持续 503：必须保留旧目录，而不是写空错误缓存。
+    const refreshed = await host.getCatalog(false, true);
+    expect(refreshed.models.map((m) => m.slug)).toEqual(['p/m1']);
+    expect(refreshed.settled).toBe(true);
+    expect(refreshed.error).toBeUndefined();
+
+    // 后续普通调用仍走旧目录缓存，不被 10s 节流挡成空错误。
+    const after = await host.getCatalog(false);
+    expect(after.models.map((m) => m.slug)).toEqual(['p/m1']);
+    expect(after.error).toBeUndefined();
+  });
+
+  it('★ 循环中 server 换代 → 不把旧代次空结果写进新代次缓存', async () => {
+    let firstChild: FakeChild | undefined;
+    state.spawn.mockImplementation(() => {
+      const child = fakeChild(41281 + state.spawn.mock.calls.length);
+      if (!firstChild) firstChild = child;
+      return child;
+    });
+    let modelN = 0;
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      const u = String(url);
+      if (u.includes('/api/plugin')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: PLUGINS_ON }) };
+      }
+      if (u.includes('/api/model')) {
+        modelN++;
+        if (modelN === 1) {
+          // 第一次请求返回 503 的同时 server 崩溃换代（generation++）。
+          firstChild!.emit('exit', 1);
+          return { ok: false, status: 503, text: async () => '{"_tag":"ServiceUnavailableError"}' };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ location: { directory: '.' }, data: [model('m1', 'p')] }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    const host = new OpencodeServerHost(...FAST);
+    const first = await host.getCatalog();
+    expect(first.models).toEqual([]);
+    // 新代次必须真的重新拉取，而不是被旧代次写入的空错误缓存 + 节流短路。
+    const callsBefore = modelN;
+    const second = await host.getCatalog();
+    expect(modelN).toBeGreaterThan(callsBefore);
+    expect(second.models.map((m) => m.slug)).toEqual(['p/m1']);
   });
 });
 
