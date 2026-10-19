@@ -122,7 +122,7 @@ describe('ServerSelectSheet 与 ConnIndicator 多服务器选择交互', () => {
     expect(activeItem?.hasAttribute('disabled')).toBe(true);
 
     // 非活跃项点击触发 switchRelay
-    const candidateItem = items.find((b) => b.textContent?.includes('203.0.113.10'));
+    const candidateItem = items.find((b) => b.textContent?.includes('relay-hk.example.com'));
     expect(candidateItem).toBeTruthy();
     expect(candidateItem?.hasAttribute('disabled')).toBe(false);
 
