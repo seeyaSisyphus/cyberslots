@@ -39,6 +39,7 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt, type CapturedTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandLabel } from '@shared/shellCommand';
+import { ensureZstdReady, zstdBackend, zstdDecompressFrame } from '../codec/zstdFrames';
 import { buildToolCard, buildToolContent } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -126,6 +127,19 @@ const DEFAULT_AGENT_ROLE = 'default';
 const SUBAGENT_ROLLOUT_READ_MAX_BYTES = 4 * 1024 * 1024;
 /** 单次 read 的分片大小（流式按行扫描，命中即提前返回）。 */
 const SUBAGENT_ROLLOUT_CHUNK_BYTES = 256 * 1024;
+/** 压缩 rollout（`.jsonl.zst`）单次读取的**压缩字节**上限 —— 与 plain 路径的 4 MiB
+ *  读取上限同量级：JSONL 文本压缩率约 5–8×，4 MiB 压缩对应 ~30 MiB 明文的头部取证
+ *  需求（实测 fork 型首条 NEW_TASK 最深深 1.59 MB 明文），同时防「超大文件整份解压
+ *  进内存」。超限静默降级（任务书回缺失，与 plain 路径超限同口径）。 */
+const SUBAGENT_ROLLOUT_ZSTD_MAX_BYTES = 4 * 1024 * 1024;
+
+/** codex ≥0.163 的**不完整响应**终态错误（codex-rs #53451）：`ResponseIncomplete`
+ *  不可重试、压缩不再回落模型；错误码面落 `codexErrorInfo: other`（无新枚举，
+ *  无判别力），唯一判别是引擎原文 `Incomplete response returned, reason: <reason>`
+ *  （codex-rs/protocol/src/error.rs）。在产出点显式声明 `transient: false` 压过文本表
+ *  —— 否则该文案含 "stream disconnected before completion"，命中 RETRYABLE_RE 的
+ *  `disconnected` → 客户端会拿「继续」重试一个必然失败的回合。 */
+const INCOMPLETE_RESPONSE_RE = /incomplete response returned/i;
 
 /** `thread/list` 元数据拉取的超时（子代理卡是**非关键路径**：超时即静默降级为今天的形态）。 */
 const SUBAGENT_META_TIMEOUT_MS = 8000;
@@ -346,6 +360,11 @@ export class CodexAdapter implements EngineAdapter {
    *  id 一到立即补发 turn/interrupt，否则那一下停止等于白点。 */
   private cancelRequested = false;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
+  /** Guardian 审查线程 id（`source.subAgent.other === "guardian"`）—— 引擎内部审批
+   *  回放线程，绝不渲染为子代理卡。learn 到即整线程忽略后续通知（与 codex 自身口径
+   *  一致：TUI 拒绝 resume 该类线程、state DB 的 recent 列表按同一 source 字面量排除，
+   *  state/src/runtime/threads.rs）。 */
+  private readonly guardianThreads = new Set<string>();
   /** request_user_input 提问流（uiId → flow）。 */
   private readonly questionFlows = new Map<string, PendingQuestionFlow>();
   /** 逐问出卡的步骤索引（`${uiId}#${idx}` → flow+idx）。 */
@@ -730,6 +749,7 @@ export class CodexAdapter implements EngineAdapter {
       card.stream.cancel();
     }
     this.subagentCards.clear();
+    this.guardianThreads.clear();
     for (const [id, pending] of this.pendingApprovals) {
       pending.resolve('cancel');
       this.pendingApprovals.delete(id);
@@ -1158,6 +1178,9 @@ export class CodexAdapter implements EngineAdapter {
     // this.threadId 尚未赋值（start 途中）时按父线程处理，与旧行为一致。
     const notifThread = String(params.threadId ?? '');
     if (notifThread && this.threadId && notifThread !== this.threadId) {
+      // Guardian 审查线程（已 learn 到）整体忽略：其 delta/turn 帧与子代理形态同构，
+      // 放行会开出幻影子代理卡（learn 点见 onSubagentNotification 的 thread/started）。
+      if (this.guardianThreads.has(notifThread)) return;
       this.onSubagentNotification(notifThread, method, params);
       return;
     }
@@ -1335,7 +1358,15 @@ export class CodexAdapter implements EngineAdapter {
         const status = String(turn?.status ?? 'completed');
         const err = turn?.error as Json | undefined;
         if (status === 'failed' && err) {
-          this.emit({ type: 'error', turnId, source: 'provider', message: String(err.message ?? 'turn failed') });
+          const failMessage = String(err.message ?? 'turn failed');
+          // 与 error 通知同口径：不完整响应（#53451）显式声明终态不可重试。
+          this.emit({
+            type: 'error',
+            turnId,
+            source: 'provider',
+            message: failMessage,
+            ...(INCOMPLETE_RESPONSE_RE.test(failMessage) ? { transient: false } : {}),
+          });
         }
         // 压缩卡兜底（2026-10-11 事故修复）：引擎可在普通 prompt 回合内**内联**
         // 自动压缩（上游 run_pre_sampling_compact）——该路径不进 endBackgroundTurn，
@@ -1370,7 +1401,15 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'error': {
         const err = params.error as Json | undefined;
-        this.emit({ type: 'error', turnId, source: 'provider', message: String(err?.message ?? L('未知引擎错误', 'Unknown engine error')) });
+        const message = String(err?.message ?? L('未知引擎错误', 'Unknown engine error'));
+        // 不完整响应 = 终态（#53451）：产出点显式声明不可重试，压过文本表（见常量注释）。
+        this.emit({
+          type: 'error',
+          turnId,
+          source: 'provider',
+          message,
+          ...(INCOMPLETE_RESPONSE_RE.test(message) ? { transient: false } : {}),
+        });
         return;
       }
       default:
@@ -1392,10 +1431,20 @@ export class CodexAdapter implements EngineAdapter {
   private onSubagentNotification(thread: string, method: string, params: Json): void {
     switch (method) {
       case 'thread/started': {
+        const info = params.thread as Json | undefined;
+        // Guardian 审查线程（`source.subAgent.other === "guardian"`，内部审批回放）
+        // 不成子代理卡：learn 到即整线程忽略（含后续全部通知）—— 其 preview/角色
+        // 形态与真子代理同构，放行会开出幻影卡。与 codex 自身口径一致（TUI 拒绝
+        // resume 该类线程、state DB 的 recent 列表按同一 source 字面量排除）。
+        const sourceJson = info?.source as Json | undefined;
+        const subAgentSource = sourceJson?.subAgent as Json | undefined;
+        if (String(subAgentSource?.other ?? '') === 'guardian') {
+          this.guardianThreads.add(thread);
+          return;
+        }
         // 子线程角色/昵称只在这条通知里（collabAgentToolCall 不带角色）：有角色
         // 才补类别徽标；无角色保持无徽标（codex 对 tool 级 spawn 本就没有类别）。
         // 昵称不渲染（随机的引擎侧称呼，与应用任务名无关）。
-        const info = params.thread as Json | undefined;
         const role = info?.agentRole;
         this.setSubagentRole(thread, role == null || role === '' ? undefined : String(role));
         // 任务书兜底①：子线程 preview（引擎按线程首条输入生成的摘要，**必然不完整**）。
@@ -1878,9 +1927,9 @@ export class CodexAdapter implements EngineAdapter {
     let text: string | undefined;
     if (path && isInsideCodexHome(path, codexHomeDir())) {
       try {
-        text = await readRolloutHead(path);
+        text = await readRolloutText(path);
       } catch {
-        text = undefined; // 读盘失败（文件还没落 / 被占用 / 权限）静默
+        text = undefined; // 读盘失败（文件还没落 / 被占用 / 权限 / 坏帧）静默
       }
     }
     if (this.disposed) return;
@@ -2029,7 +2078,15 @@ export class CodexAdapter implements EngineAdapter {
     const status = String(turn?.status ?? 'completed');
     const err = turn?.error as Json | undefined;
     if (status === 'failed' && err) {
-      this.emit({ type: 'error', turnId: localTurn, source: 'provider', message: String(err.message ?? 'turn failed') });
+      const bgFailMessage = String(err.message ?? 'turn failed');
+      // 与 error 通知 / prompt 收尾同口径：不完整响应（#53451）显式声明终态不可重试。
+      this.emit({
+        type: 'error',
+        turnId: localTurn,
+        source: 'provider',
+        message: bgFailMessage,
+        ...(INCOMPLETE_RESPONSE_RE.test(bgFailMessage) ? { transient: false } : {}),
+      });
     }
     // goal 续跑是用户要看/要复制的真实回答 → showStats 让渲染层照常出统计行
     // （复制 + token + 参与 Worked-for 回合折叠，与 kimi KAP 通道对齐）；
@@ -2447,18 +2504,21 @@ export class CodexAdapter implements EngineAdapter {
 
   // ------------------------------------------------------ server requests
 
+  /** 子代理线程的审批：标题标注来源代理，不再冒名父会话弹卡
+   *（答复仍按 JSON-RPC request id 回路，路由不受 threadId 影响）。 */
+  private subagentTagFor(params: Json): string {
+    const reqThread = String(params.threadId ?? '');
+    return reqThread && this.threadId && reqThread !== this.threadId
+      ? `[${agentDisplayName(this.subagentCards.get(reqThread)?.path ?? '')}] `
+      : '';
+  }
+
   private onServerRequest(method: string, params: Json): Promise<unknown> {
     this.turnWatchdog.feed();
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       const isExec = method.startsWith('item/commandExecution');
       const requestId = randomUUID();
-      // 子代理线程的审批：标题标注来源代理，不再冒名父会话弹卡
-      //（答复仍按 JSON-RPC request id 回路，路由不受 threadId 影响）。
-      const reqThread = String(params.threadId ?? '');
-      const agentTag =
-        reqThread && this.threadId && reqThread !== this.threadId
-          ? `[${agentDisplayName(this.subagentCards.get(reqThread)?.path ?? '')}] `
-          : '';
+      const agentTag = this.subagentTagFor(params);
       const title = isExec
         ? `${agentTag}${L('执行命令', 'Run command')}: ${String(params.command ?? L('(见工具卡片)', '(see tool card)'))}`
         : `${agentTag}${L('写入文件', 'Write file')}${params.reason ? `（${String(params.reason)}）` : ''}`;
@@ -2479,6 +2539,52 @@ export class CodexAdapter implements EngineAdapter {
           resolve: (decision) => {
             this.busyRemove(busyKey);
             resolve({ decision });
+          },
+        });
+        this.emit({
+          type: 'permission.request',
+          turnId: this.turnId,
+          requestId,
+          isQuestion: false,
+          title,
+          toolCallId: params.itemId ? String(params.itemId) : undefined,
+          options,
+        });
+        this.emit({ type: 'session.status', status: 'awaiting' });
+        this.turnWatchdog.pause();
+      });
+    }
+    // 额外权限申请（`request_permissions` 工具，feature `request_permissions_tool` 默认关；
+    // 工具一旦开启，该 ServerRequest 即会被发出）。此前落未知分支回 -32603（引擎侧工具
+    // 报协议错），现按正规审批卡处理：允许一次 → 回显请求档 + scope:'turn'；本会话总是
+    // 允许 → scope:'session'；拒绝 → 空档 `{permissions:{},scope:'turn'}`（与 TUI 的
+    // granted_permission_profile_from_request 回显口径一致；两字段均可省 → `{}`）。
+    // 无人值守（赛马角色会话）**不自动放开权限** —— 扩大沙箱面宁缺勿放，直接按拒绝回包。
+    if (method === 'item/permissions/requestApproval') {
+      const requestId = randomUUID();
+      const requested =
+        params.permissions && typeof params.permissions === 'object' && !Array.isArray(params.permissions)
+          ? (params.permissions as Json)
+          : {};
+      const reason = params.reason == null ? '' : String(params.reason);
+      const title = `${this.subagentTagFor(params)}${L('请求额外权限', 'Request additional permissions')}${reason ? `（${reason}）` : ''}`;
+      if (this.opts.unattended) {
+        log.debug('engine.codex', 'unattended permissions request declined', { method });
+        return Promise.resolve({ permissions: {}, scope: 'turn' });
+      }
+      const options: PermissionOptionView[] = [
+        { optionId: 'accept', name: L('允许一次', 'Allow once'), kind: 'allow_once' },
+        { optionId: 'acceptForSession', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
+        { optionId: 'decline', name: L('拒绝', 'Reject'), kind: 'reject_once' },
+      ];
+      const busyKey = `approval:${requestId}`;
+      this.busyAdd(busyKey);
+      return new Promise((resolve) => {
+        this.pendingApprovals.set(requestId, {
+          resolve: (decision) => {
+            this.busyRemove(busyKey);
+            const scope = decision === 'accept' ? 'turn' : decision === 'acceptForSession' ? 'session' : undefined;
+            resolve(scope ? { permissions: requested, scope } : { permissions: {}, scope: 'turn' });
           },
         });
         this.emit({
@@ -2824,6 +2930,69 @@ async function readRolloutHead(path: string): Promise<string | undefined> {
     if (carry) lines.push(carry);
     if (!lines.length) return undefined;
     return lines.join('');
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * 读 rollout 文本（plain 流式 / `.jsonl.zst` 解压两条路）。
+ *
+ * codex ≥0.163 会把**冷 rollout**（mtime > 7 天）在 app-server 启动期自动压缩成单帧
+ * zstd（feature `local_thread_store_compression`，默认关；也可经 `rollout/compress`
+ * RPC 触发，见 codex-rs/rollout/src/compression.rs），而 `thread/list` 返回的是
+ * **实际存在**的路径（rollout/src/state_db.rs `existing_rollout_path`）—— 压缩后即
+ * `.jsonl.zst`。另设一条竞态兜底：thread/list 回报 plain 路径后、本端读取前文件被
+ * 压缩任务改名 → ENOENT 时补读 `.jsonl.zst` 兄弟。
+ */
+async function readRolloutText(path: string): Promise<string | undefined> {
+  if (path.toLowerCase().endsWith('.zst')) return readRolloutZstd(path);
+  try {
+    return await readRolloutHead(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw err;
+    return readRolloutZstd(`${path}.zst`).catch(() => undefined);
+  }
+}
+
+/**
+ * 读压缩 rollout（`.jsonl.zst`）并解压为文本。
+ *
+ * 解压走共享接缝 `../codec/zstdFrames`（原生 node:zlib 优先 / wasm 兜底 / 无后端如实
+ * 抛错，不静默换档）。大小两道闸：压缩输入 ≤ {@link SUBAGENT_ROLLOUT_ZSTD_MAX_BYTES}
+ * （超限不读，防超大文件整份进内存）；解压文本按 `SUBAGENT_ROLLOUT_READ_MAX_BYTES`
+ * **截尾**（与 plain 路径读取上限同口径 —— 取证只需头部：fork 判定看首行、任务书在
+ * 头部重放之后；按字节截尾最多在尾部留一个替换字符，解析对残行本就跳过）。
+ */
+async function readRolloutZstd(path: string): Promise<string | undefined> {
+  if (zstdBackend() === 'none') {
+    log.debug('engine.codex', 'compressed rollout read skipped (no zstd backend)', { path });
+    return undefined;
+  }
+  // wasm 档（旧 Electron / Node < 22.15）的实例由 dshCodec 的启动期暖机装载 —— 本路径
+  // 不能假定暖机已完成/成功：显式等一次（原生档零成本即回），暖机失败如实留痕后降级，
+  // 避免「取证恒失败但无任何痕迹」（功能失效被静默吞）。
+  const ready = await ensureZstdReady().then(
+    () => true,
+    (err) => {
+      log.debug('engine.codex', 'zstd backend not ready for compressed rollout read', {
+        path,
+        reason: errorMessage(err),
+      });
+      return false;
+    },
+  );
+  if (!ready) return undefined;
+  const handle = await open(path, 'r');
+  try {
+    const { size } = await handle.stat();
+    if (size > SUBAGENT_ROLLOUT_ZSTD_MAX_BYTES) {
+      log.debug('engine.codex', 'compressed rollout over read cap (degraded)', { path, size });
+      return undefined;
+    }
+    const buf = await handle.readFile();
+    const plain = zstdDecompressFrame(buf); // 坏帧/半截帧 → 抛错，由调用方静默降级
+    return plain.toString('utf8', 0, Math.min(plain.length, SUBAGENT_ROLLOUT_READ_MAX_BYTES));
   } finally {
     await handle.close().catch(() => undefined);
   }

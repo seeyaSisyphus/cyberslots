@@ -220,6 +220,25 @@ describe('parseThreadListMeta：thread/list → 子代理元数据索引', () =>
     expect(parseThreadListMeta({ data: 'nope' })).toEqual([]);
     expect(parseThreadListMeta({ data: [null, 1, 'x'] })).toEqual([]);
   });
+
+  it('★ Guardian 审查线程（source.subAgent.other === "guardian"）被剔除（防幻影子代理元数据）', () => {
+    // codex ≥0.163 起 Guardian 审查线程会落库（state DB 的 recent 列表按同一 source
+    // 字面量排除，TUI 也拒绝 resume 它们）；它们挂在被审线程之下，会混进
+    // thread/list { parentThreadId } 的结果 —— 必须在此剔除。
+    const row = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+      id: '01a10567-1340',
+      parentThreadId: '01a10567-0000',
+      model: 'gpt-5',
+      path: 'C:\\Users\\me\\.codex\\sessions\\2026\\x.jsonl',
+      source: { subAgent: { thread_spawn: { agent_path: '/root/x' } } },
+      ...over,
+    });
+    const out = parseThreadListMeta({
+      data: [row(), row({ id: 'g-1', source: { subAgent: { other: 'guardian' } } })],
+    });
+    expect(out.map((m) => m.threadId)).toEqual(['01a10567-1340']);
+    expect(out[0]?.agentPath).toBe('/root/x');
+  });
 });
 
 describe('isForkedRolloutHead：fork 型派发判定（thread/list 判不出来，只能看 rollout 首行）', () => {
@@ -267,5 +286,17 @@ describe('isInsideCodexHome：rollout 读盘边界', () => {
 
   it('home 自身为空 → 一律拒（不把整个盘当允许面）', () => {
     expect(isInsideCodexHome('C:\\any\\x.jsonl', '')).toBe(false);
+  });
+
+  it('★ POSIX 绝对路径（Linux/macOS）：前导 `/` 必须保留（否则守卫恒 false → 取证整条死掉）', () => {
+    // 2026-10-16 于 Linux 实测钉出：折叠循环把前导空段丢掉 → `/home/u/...` 归一成
+    // `home/u/...`，与带前导斜杠的 home 永不相等 → 所有 rollout 读取被误拒。
+    const POSIX_HOME = '/home/me/.codex';
+    expect(isInsideCodexHome('/home/me/.codex/sessions/2026/x.jsonl', POSIX_HOME)).toBe(true);
+    expect(isInsideCodexHome(POSIX_HOME, POSIX_HOME)).toBe(true);
+    expect(isInsideCodexHome('/home/me/.codex-evil/x.jsonl', POSIX_HOME)).toBe(false);
+    expect(isInsideCodexHome('/tmp/elsewhere/x.jsonl', POSIX_HOME)).toBe(false);
+    expect(isInsideCodexHome('/home/me/.codex/../secret', POSIX_HOME)).toBe(false);
+    expect(isInsideCodexHome('/home/me/.codex/a/../../secret', POSIX_HOME)).toBe(false);
   });
 });

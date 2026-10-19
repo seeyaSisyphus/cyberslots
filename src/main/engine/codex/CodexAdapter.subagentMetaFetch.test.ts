@@ -12,7 +12,9 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ensureZstdReady, zstdCompressFrame } from '../codec/zstdFrames';
 
 const audit = vi.hoisted(() => ({ record: vi.fn() }));
 vi.mock('../compatAudit', () => ({
@@ -432,5 +434,66 @@ describe('CodexAdapter 子代理任务书取证：rollout 头部信封', () => {
     });
     await h.adapter.dispose();
     expect(lastTaskPrompt(h.events)).toBe('权威派发书');
+  });
+});
+
+describe('CodexAdapter 子代理任务书取证：压缩 rollout（.jsonl.zst，codex ≥0.163 冷压缩）', () => {
+  beforeAll(async () => {
+    // 前置：zstd 后端可用（原生优先 / wasm 兜底；两者皆无时本 describe 无意义，如实失败）。
+    await ensureZstdReady();
+  });
+
+  function writeRolloutZstd(file: string, agentPath: string, body: string): void {
+    mkdirSync(join(file, '..'), { recursive: true });
+    const line = JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'agent_message',
+        author: '/root',
+        recipient: agentPath,
+        content: [
+          {
+            type: 'input_text',
+            text: `Message Type: NEW_TASK\nTask name: ${agentPath}\nSender: /root\nPayload:\n${body}`,
+          },
+        ],
+      },
+    });
+    const plain = `${JSON.stringify({ type: 'session_meta', payload: { id: 'sub-1' } })}\n${line}\n`;
+    writeFileSync(file, zstdCompressFrame(Buffer.from(plain, 'utf8')));
+  }
+
+  it('★ thread/list 回报 .jsonl.zst（压缩后 existing_rollout_path）→ 解压取证任务书', async () => {
+    const zstPath = join(home!, 'sessions', '2026', '10', '04', 'rollout-z.jsonl.zst');
+    const h = makeHarness(() => ({ data: [threadRow({ path: zstPath })] }));
+    writeRolloutZstd(zstPath, '/root/review_x', '压缩后派发书');
+    activityStarted(h);
+    await vi.waitFor(() => expect(lastTaskPrompt(h.events)).toBe('压缩后派发书'));
+    await h.adapter.dispose();
+    expect(lastTaskPromptFrame(h.events)?.taskPromptMissing).toBe(false);
+  });
+
+  it('★ 压缩竞态：thread/list 回报 plain 路径但文件已被改名 → 补读 .jsonl.zst 兄弟', async () => {
+    const plainPath = join(home!, 'sessions', '2026', '10', '04', 'rollout-w.jsonl');
+    const h = makeHarness(() => ({ data: [threadRow({ path: plainPath })] }));
+    // 只写压缩兄弟（plain 不存在 —— 模拟 thread/list 与读取之间被启动期压缩任务改名）。
+    writeRolloutZstd(`${plainPath}.zst`, '/root/review_x', '竞态补读派发书');
+    activityStarted(h);
+    await vi.waitFor(() => expect(lastTaskPrompt(h.events)).toBe('竞态补读派发书'));
+    await h.adapter.dispose();
+  });
+
+  it('★ 坏帧（非法 zstd）→ 静默降级：不抛、不 emit error，任务书回缺失、模型回填不受影响', async () => {
+    const badPath = join(home!, 'sessions', '2026', '10', '04', 'rollout-bad.jsonl.zst');
+    mkdirSync(join(badPath, '..'), { recursive: true });
+    writeFileSync(badPath, Buffer.from('not a zstd frame'));
+    const h = makeHarness(() => ({ data: [threadRow({ path: badPath })] }));
+    activityStarted(h);
+    await new Promise((r) => setTimeout(r, 80));
+    await h.adapter.dispose();
+    expect(h.events.some((e) => e.type === 'error')).toBe(false);
+    expect(lastTaskPrompt(h.events)).toBeUndefined();
+    // 模型回填来自 thread/list 响应本身，不依赖读盘成败。
+    expect(lastSubagent(h.events)?.model).toBe('wb/g:deepseek-flash');
   });
 });

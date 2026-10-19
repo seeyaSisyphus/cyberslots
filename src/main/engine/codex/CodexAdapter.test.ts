@@ -1346,3 +1346,228 @@ describe('CodexAdapter 压缩卡生命周期（2026-10-11 事故回归）', () =
     void adapter.dispose();
   });
 });
+
+describe('CodexAdapter 压缩卡：一个回合内两对压缩（codex ≥0.163 async_compaction 采纳+回退时序）', () => {
+  it('★ 同回合两对（不同 id）：两张卡各自终态收尾，无进行态残卡', () => {
+    // 0.163 后台压缩接入 turn 生命周期后的引擎可见时序：采纳时一对**近瞬时**
+    // item/started+item/completed（无前置网络活动）；采纳后仍超预算会再跑一次前台
+    // 压缩 → 同回合第二对、新 item id。客户端不得假定「一回合一对」。
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'pt' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 'pt',
+      item: { type: 'contextCompaction', id: 'ca' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 'pt',
+      item: { type: 'contextCompaction', id: 'ca' },
+    });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 'pt',
+      item: { type: 'contextCompaction', id: 'cb' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 'pt',
+      item: { type: 'contextCompaction', id: 'cb' },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+
+    for (const id of ['ca', 'cb']) {
+      const cards = upserts(events).filter((e) => e.toolCallId === id);
+      expect(cards.length).toBeGreaterThan(0);
+      expect(cards[cards.length - 1]?.status).toBe('completed');
+    }
+    // 每张卡的末帧都必须是终态（无转圈残卡）。
+    const lastStatus = new Map<string, string>();
+    for (const e of upserts(events)) {
+      if (e.toolKind === 'compact') lastStatus.set(e.toolCallId, String(e.status));
+    }
+    for (const s of lastStatus.values()) expect(s).not.toBe('in_progress');
+    void adapter.dispose();
+  });
+
+  it('★ 第二对 started 不把第一对拉回进行态（先完成后开始，id 不串、终态不回退）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'pt' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 'pt',
+      item: { type: 'contextCompaction', id: 'ca2' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 'pt',
+      item: { type: 'contextCompaction', id: 'ca2' },
+    });
+    // 第二对 started 到达：第一张卡（ca2）已终态，后续帧只属于 cb2。
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 'pt',
+      item: { type: 'contextCompaction', id: 'cb2' },
+    });
+    const aCards = upserts(events).filter((e) => e.toolCallId === 'ca2');
+    expect(aCards[aCards.length - 1]?.status).toBe('completed');
+    const bCards = upserts(events).filter((e) => e.toolCallId === 'cb2');
+    expect(bCards[bCards.length - 1]?.status).toBe('in_progress');
+    // 完成帧缺失的第二对由回合收尾兜底（不因第一对 settled 让位）。
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+    const bFinal = upserts(events).filter((e) => e.toolCallId === 'cb2');
+    expect(bFinal[bFinal.length - 1]?.status).toBe('completed');
+    void adapter.dispose();
+  });
+});
+
+describe('CodexAdapter 错误分类声明：codex ≥0.163 不完整响应终态（#53451）', () => {
+  it('★ error 通知携带 Incomplete response 文案 → transient:false 显式声明（压过 "disconnected" 文本表）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('error', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      error: { message: 'stream disconnected before completion: Incomplete response returned, reason: max_output_tokens' },
+      willRetry: false,
+    });
+    const err = events.find((e) => e.type === 'error') as { message?: string; transient?: boolean } | undefined;
+    expect(err?.transient).toBe(false);
+    expect(err?.message).toContain('Incomplete response returned');
+    void adapter.dispose();
+  });
+
+  it('★ turn/completed(failed) 携带同一文案 → 双到达路径同口径声明终态', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => {}; // prompt 回合（无 turnDone 会被当引擎自发回合走 endBackgroundTurn）
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'pt' } });
+    as.onNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: {
+        id: 'pt',
+        status: 'failed',
+        error: { message: 'stream disconnected before completion: Incomplete response returned, reason: content_filter' },
+      },
+    });
+    const err = events.find((e) => e.type === 'error') as { transient?: boolean } | undefined;
+    expect(err?.transient).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('对照：普通断流文案（无 incomplete 签名）→ 不下 transient:false（保留文本表判定空间）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('error', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      error: { message: 'stream disconnected before completion: connection reset by peer' },
+    });
+    const err = events.find((e) => e.type === 'error') as { transient?: boolean } | undefined;
+    expect(err?.transient).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('★ 后台回合（引擎自发）收尾同口径：endBackgroundTurn 的 failed 文案同样声明终态', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 引擎自发回合（goal 续跑 / 压缩）：无 turnDone → turn/started 进 backgroundTurnActive，
+    // turn/completed 走 endBackgroundTurn —— 第三发射点独立于 prompt 收尾分支。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'bg' } });
+    as.onNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: {
+        id: 'bg',
+        status: 'failed',
+        error: { message: 'stream disconnected before completion: Incomplete response returned, reason: max_output_tokens' },
+      },
+    });
+    const err = events.find((e) => e.type === 'error') as { transient?: boolean } | undefined;
+    expect(err?.transient).toBe(false);
+    void adapter.dispose();
+  });
+});
+
+describe('CodexAdapter 额外权限申请：item/permissions/requestApproval（不再落 -32603 未知分支）', () => {
+  const PARAMS: Json = {
+    threadId: 'thread-parent',
+    turnId: 't1',
+    itemId: 'perm-1',
+    cwd: '/repo',
+    reason: '需要访问网络',
+    permissions: { network: { enabled: true }, fileSystem: null },
+  };
+
+  it('★ 出审批卡；拒绝 → 空档回包 {permissions:{},scope:turn}', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const pending = as.onServerRequest('item/permissions/requestApproval', PARAMS);
+    const req = events.find((e) => e.type === 'permission.request') as { requestId: string; title?: string } | undefined;
+    expect(req).toBeTruthy();
+    expect(req?.title).toContain('请求额外权限');
+    adapter.answerPermission(req!.requestId, 'decline');
+    await expect(pending).resolves.toEqual({ permissions: {}, scope: 'turn' });
+    void adapter.dispose();
+  });
+
+  it('★ 允许一次 → 回显请求档 + scope:turn；本会话总是允许 → scope:session', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const p1 = as.onServerRequest('item/permissions/requestApproval', PARAMS);
+    const r1 = events.find((e) => e.type === 'permission.request') as { requestId: string };
+    adapter.answerPermission(r1.requestId, 'accept');
+    await expect(p1).resolves.toEqual({ permissions: PARAMS.permissions, scope: 'turn' });
+
+    events.length = 0;
+    const p2 = as.onServerRequest('item/permissions/requestApproval', PARAMS);
+    const r2 = events.find((e) => e.type === 'permission.request') as { requestId: string };
+    adapter.answerPermission(r2.requestId, 'acceptForSession');
+    await expect(p2).resolves.toEqual({ permissions: PARAMS.permissions, scope: 'session' });
+    void adapter.dispose();
+  });
+
+  it('无人值守（赛马）→ 直接按拒绝回包（不自动放开权限）', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new CodexAdapter({ cwd: '.', unattended: true }, (e) => events.push(e));
+    const as = adapter as unknown as AdapterInternals;
+    as.threadId = 'thread-parent';
+    as.turnId = 1;
+    await expect(as.onServerRequest('item/permissions/requestApproval', PARAMS)).resolves.toEqual({
+      permissions: {},
+      scope: 'turn',
+    });
+    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
+    void adapter.dispose();
+  });
+});
+
+describe('CodexAdapter Guardian 审查线程过滤（source.subAgent.other === "guardian"）', () => {
+  it('★ Guardian 线程 thread/started 不成卡，其后续 delta / turn 帧被整线程忽略', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('thread/started', {
+      threadId: 'g-1',
+      thread: { id: 'g-1', preview: 'Approval review', source: { subAgent: { other: 'guardian' } } },
+    });
+    as.onNotification('item/agentMessage/delta', {
+      threadId: 'g-1',
+      turnId: 't1',
+      itemId: 'i1',
+      delta: '审批回放正文',
+    });
+    as.onNotification('turn/started', { threadId: 'g-1', turn: { id: 'gt' } });
+    expect(upserts(events).some((e) => e.toolCallId === 'subagent:g-1')).toBe(false);
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('对照：普通子线程（无 guardian source）thread/started 照常补 preview 兜底任务书', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'started', agentThreadId: 'sub-2', agentPath: '/root/audit_y' },
+    });
+    as.onNotification('thread/started', {
+      threadId: 'sub-2',
+      thread: { id: 'sub-2', agentRole: 'explorer', preview: '任务摘要' },
+    });
+    const frames = upserts(events).filter((e) => e.toolCallId === 'subagent:sub-2');
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames.some((f) => f.content?.taskPrompt === '任务摘要')).toBe(true);
+    void adapter.dispose();
+  });
+});

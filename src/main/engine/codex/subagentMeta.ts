@@ -87,9 +87,14 @@ export function parseThreadListMeta(result: unknown): CodexThreadMeta[] {
     const threadId = str(t.id);
     if (!threadId) continue;
     if (!str(t.parentThreadId)) continue;
+    // Guardian 审查线程（source.subAgent.other === "guardian"）剔除：内部审批回放，
+    // 不成卡也不取证（与 codex 自身口径一致 —— TUI 拒绝 resume 该类线程、state DB
+    // 的 recent 列表按同一 source 字面量排除，state/src/runtime/threads.rs）。
+    const subAgent = asJson(asJson(t.source)?.subAgent);
+    if (str(subAgent?.other) === 'guardian') continue;
     // agent_path 在 source.subAgent.thread_spawn.agent_path（snake_case 子对象，
     // 与协议里其余 camelCase 字段不同源 —— 实测 0.160.0）。
-    const spawn = asJson(asJson(asJson(t.source)?.subAgent)?.thread_spawn);
+    const spawn = asJson(subAgent?.thread_spawn);
     out.push({
       threadId,
       model: str(t.model),
@@ -187,6 +192,10 @@ export function isInsideCodexHome(candidate: string, codexHome: string): boolean
     }
     parts.push(seg);
   }
-  const resolved = parts.join('/');
+  // POSIX 绝对路径的**前导 `/` 必须保留**：折叠循环会把空段（前导斜杠）丢掉，若不复位，
+  // `/home/u/.codex/x` 会归一成 `home/u/.codex/x`，永远匹配不上带前导斜杠的 home ——
+  // Linux/macOS 下守卫恒 false，子代理任务书取证整条死掉（Windows 盘符形态无此问题，
+  // 既有用例全在盘符形态上，故长期未暴露；2026-10-16 于 Linux 实测钉出）。
+  const resolved = (target.startsWith('/') ? '/' : '') + parts.join('/');
   return resolved === home || resolved.startsWith(`${home}/`);
 }
