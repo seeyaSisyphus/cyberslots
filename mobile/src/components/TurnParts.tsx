@@ -562,6 +562,37 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
   // 说明揭示态：**瞬态 UI 用本地态**（与展开偏好相反 —— 那是跨卸载要保留的用户选择，故进
   // 共享 store；说明是「看一眼就关」的浮层，契约 306「瞬态 UI 反馈禁持久化」同精神）。
   const [descOpen, setDescOpen] = useState(false);
+  // 说明揭示条的「贴底同帧补偿」：展开动作发生在滚动容器内容中段，提交后内容
+  // 高度增加会把下方 job_output 顶出视口；父级 ResizeObserver 虽会贴底，但它的
+  // 回调晚于本次提交（部分 WebView 更会晚到下一帧），用户先看到 job_output 下坠、
+  // 再看到整页上移。这里在点击瞬间记下「当时是否贴底」，并由 useLayoutEffect 在
+  // DOM 提交后、绘制前同步补到新底部 —— 中间态不绘制（契约 201 同精神）。
+  const descScrollPinRef = useRef<HTMLElement | null>(null);
+  const rememberDescScrollPin = (trigger: HTMLElement): void => {
+    let scroller = trigger.closest<HTMLElement>('[data-chat-scroll], [data-session-scroll]');
+    if (!scroller) {
+      // 大窗/抽屉里的工作流卡不在主消息滚动区：继续向上找真正的 overflow 容器。
+      for (let p = trigger.parentElement; p; p = p.parentElement) {
+        const overflowY = getComputedStyle(p).overflowY;
+        if (overflowY === 'auto' || overflowY === 'scroll') {
+          scroller = p;
+          break;
+        }
+      }
+    }
+    // 与两端贴底跟随同一 80px 口径：只有用户本来就在底部时才需要补偿；离底阅读时
+    // 强行贴底会抢走视线。
+    descScrollPinRef.current =
+      scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 80
+        ? scroller
+        : null;
+  };
+  useLayoutEffect(() => {
+    const scroller = descScrollPinRef.current;
+    descScrollPinRef.current = null;
+    if (!scroller?.isConnected) return;
+    scroller.scrollTop = scroller.scrollHeight;
+  }, [descOpen]);
   const wf = msg.workflow;
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const phases = wf?.phases ?? [];
@@ -821,8 +852,9 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
             aria-label={t('workflowDescLabel')}
             aria-expanded={descOpen}
             aria-controls={wfDescId}
-            onClick={() => {
+            onClick={(e) => {
               haptics.impact('light');
+              rememberDescScrollPin(e.currentTarget);
               setDescOpen((v) => !v);
             }}
             className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl transition-colors active:opacity-70 ${descOpen ? 'text-accent' : 'text-ink-faint/70'}`}

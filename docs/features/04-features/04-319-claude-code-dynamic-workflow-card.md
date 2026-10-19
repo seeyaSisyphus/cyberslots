@@ -671,3 +671,55 @@ cd mobile && npm run dev
 2. 输入框上方 Rail：失败工作流为红色 ∞ + 红色计数 +「失败」，不转圈；历史分叉卡不再抢占选举；
 3. 移动端抽屉：失败徽标为「失败」红色，不再是「已完成」；
 4. 完成态卡：纯空白摘要不再出现空块；0 成员终态卡卡头不可点、无折叠箭头。
+
+---
+
+# 4.319.12 Workflow 卡说明展开贴底同帧补偿（ⓘ 揭示不再产生「job_output 下坠 → 整页上移」双跳 · 双端同构）
+
+## 1. 背景与诉求
+
+用户附手机端 Workflow 卡截图报障：「workflow 卡的 info 按钮，点击后会展开 info 段。但是展开的过程，会先把最底下的 job_output 顶到视窗下，然后页面再上移，job_output 回到原位。观感就是页面往下又往上，体验不好」。
+
+## 2. 判据结论
+
+属**功能设计遗漏补齐（交互体验收口）**：契约 387 只规划了说明按需揭示的内容显隐与渲染位置，未规划揭示条插入滚动内容后与「贴底跟随」的帧内协作。父级 `ResizeObserver` 在提交后补 `scrollTop`，部分 WebView / 帧时序下中间态会先被绘制，形成可见双跳。
+
+## 3. 落地细节
+
+### 3.1 点击瞬间采样贴底态
+- 双端 `WorkflowCard` 的 ⓘ 点击处理先调用 `rememberDescScrollPin(e.currentTarget)`，再翻转 `descOpen`。
+- 优先经 `[data-chat-scroll]` / `[data-session-scroll]` 定位消息滚动容器；大窗、抽屉等非主消息流场景回退向上查找 `overflow-y: auto | scroll` 的祖先。
+- 仅当 `scrollHeight - scrollTop - clientHeight <= 80` 时保存补偿目标，与两端贴底跟随的 near-bottom 口径一致；离底阅读时展开 / 收起说明均不写滚动位置。
+
+### 3.2 layout effect 在绘制前补到新底部
+- 新增 `useLayoutEffect([descOpen])`：消费点击时保存的滚动容器，在说明条 DOM 提交后、浏览器绘制前执行 `scrollTop = scrollHeight`。
+- 该补偿与父级 `ResizeObserver` 的后续贴底解耦，因此即使 RO 晚到下一帧，中间态也不会被绘制；下方 `job_output` 在说明条出现时保持原位。
+- 补偿一次性消费，不在流式更新或用户滚动时重复触发。
+
+### 3.3 双端容器标记
+- 桌面消息滚动容器既有 `data-chat-scroll` 直接复用。
+- 手机 `mobile/src/pages/SessionPage.tsx` 的消息滚动容器补 `data-session-scroll`，供卡片不依赖易漂移的样式类定位。
+- 滚动容器已断开时 `isConnected` 守卫跳过，避免切会话 / 卸载后写旧节点。
+
+## 4. 关键文件与改动
+
+| 文件 | 改动 |
+|---|---|
+| `src/renderer/src/components/MessageItem.tsx` | 桌面 `WorkflowCard`：ⓘ 点击采样贴底滚动容器 + `useLayoutEffect` 同帧补底 |
+| `mobile/src/components/TurnParts.tsx` | 手机 `WorkflowCard`：同构实现（含 overflow 祖先回退） |
+| `mobile/src/pages/SessionPage.tsx` | 消息滚动容器补 `data-session-scroll` 稳定标记 |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 新增贴底同帧补偿与离底不干预回归用例 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 手机端对偶回归用例 |
+
+## 5. 验证
+
+- `npx vitest run src/renderer/src/components/MessageItem.workflowCard.test.tsx mobile/src/components/TurnParts.workflowCard.test.tsx`：**2 套件 / 41 例全绿**。
+- `npm run typecheck:web`、`npm run typecheck:mobile` 通过。
+- 回归用例同时覆盖「贴底时展开后 `scrollTop` 同步到新底部」与「离底时点击不抢视线」。
+- 未跑全量测试（契约 417）。
+
+## 6. 待用户实测
+
+1. 手机端保持消息列表贴底，点击 Workflow 卡 ⓘ：说明条出现时下方 job_output 不应先被顶出视口再弹回。
+2. 上滑离开底部后点击 ⓘ：说明条只就地展开 / 收起，视口不被强制拽回底部。
+3. 桌面端与手机端行为一致；大窗内点击 ⓘ 不产生滚动跳动。

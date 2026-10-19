@@ -837,6 +837,65 @@ describe('桌面端动态工作流卡接线', () => {
     }
   });
 
+  it('★ 点 ⓘ 展开说明：贴底态同帧补到新底部，job_output 不再先下坠再被拽回', async () => {
+    // 用户实拍：说明条插在卡头与下方 job_output 之间，展开后父级 ResizeObserver 才贴底，
+    // 观感是「job_output 先被顶出视窗，整页再上移」。本用例用可缩放的滚动容器钉住：
+    // 点击瞬间贴底 → layout effect 在本次提交内把 scrollTop 补到新高度，不能等 RO。
+    const host = document.createElement('div');
+    host.setAttribute('data-chat-scroll', '');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    let scrollTop = 800;
+    Object.defineProperty(host, 'clientHeight', { configurable: true, value: 600 });
+    Object.defineProperty(host, 'scrollHeight', {
+      configurable: true,
+      get: () => ((host.textContent ?? '').includes('WF_DESC_SCROLL') ? 1500 : 1400),
+    });
+    Object.defineProperty(host, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = Math.max(0, Math.min(value, host.scrollHeight - host.clientHeight));
+      },
+    });
+    const msg: UnifiedMessage = {
+      id: 'm-wf-desc-scroll',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-desc-scroll',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'desc-scroll-test',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'desc-scroll-test',
+          description: 'WF_DESC_SCROLL 说明',
+          status: 'completed',
+          phases: [],
+          agentsTotal: 0,
+          agentsDone: 0,
+        },
+      },
+    };
+    try {
+      await act(async () => root.render(<MessageItem msg={msg} sessionId="s-desc-scroll" />));
+      expect(scrollTop, '初始必须贴底').toBe(800);
+      const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
+      await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(host.textContent).toContain('WF_DESC_SCROLL');
+      expect(scrollTop, '说明展开后必须同步贴到新底部').toBe(900);
+      // 离底阅读时不抢视线：同一张卡再收起，滚动位置不得被补偿逻辑拽到底。
+      scrollTop = 0;
+      await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+      expect(scrollTop, '离底态点 ⓘ 不得强行贴底').toBe(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it('★ 只有说明、零读数：不产出那条「只剩一个 ⓘ」的空统计行（用户 2026-10-12 报障）', async () => {
     // 报障原文：「workflow 第二行信息行为何是空的，只有后面一个信息图标」。成因：DSH 的 run
     // 用量只在 run-end 补读（`workflowViewAddUsage` 全零不产 `usage`），故**运行中**的卡

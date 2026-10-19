@@ -5551,6 +5551,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           )}
         <div
           ref={listRef}
+          data-session-scroll=""
           onScroll={onListScroll}
           onPointerDown={onListUserIntent}
           onWheel={onListWheel}
