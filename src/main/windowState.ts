@@ -12,6 +12,7 @@ import { app, BrowserWindow, screen, type Input } from 'electron';
 import type { WindowBounds } from '@shared/types';
 import type { SettingsStore } from './config/settings';
 import { log } from './log/logger';
+import { linuxAutostartEnabled, setLinuxAutostartEnabled } from './platform/linuxAutostart';
 import { TITLEBAR_HEIGHT } from './windowTheme';
 import { ensureTopStripVisible } from './windowPlacement';
 
@@ -193,16 +194,28 @@ function clearLegacyLoginItems(): void {
 }
 
 export function loginItemStatus(): LoginItemStatus {
-  const supported = app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin');
+  const isPackaged = app.isPackaged;
+  if (!isPackaged) return { supported: false, enabled: false, isPackaged, platform: process.platform };
+  // Linux 走 XDG Autostart（Electron 的 setLoginItemSettings 在 Linux 是 no-op，
+  // 恒返回 openAtLogin:false）—— 真源是 ~/.config/autostart/cyberslots.desktop。
+  if (process.platform === 'linux') {
+    return { supported: true, enabled: linuxAutostartEnabled(), isPackaged, platform: process.platform };
+  }
+  const supported = process.platform === 'win32' || process.platform === 'darwin';
   const enabled = !supported
     ? false
     : process.platform === 'win32'
       ? windowsLoginItemEnabled()
       : app.getLoginItemSettings().openAtLogin;
-  return { supported, enabled, isPackaged: app.isPackaged, platform: process.platform };
+  return { supported, enabled, isPackaged, platform: process.platform };
 }
 
 export function setLoginItemEnabled(enabled: boolean): LoginItemStatus {
+  if (process.platform === 'linux') {
+    // 开发模式不写系统自启动：条目会指向 electron-vite/electron 本体而非产品可执行文件。
+    if (app.isPackaged) setLinuxAutostartEnabled(enabled);
+    return loginItemStatus();
+  }
   const status = loginItemStatus();
   if (!status.supported) return status;
   app.setLoginItemSettings({ openAtLogin: enabled, name: LOGIN_ITEM_NAME });
