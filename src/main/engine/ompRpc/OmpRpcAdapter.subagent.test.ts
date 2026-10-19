@@ -42,6 +42,16 @@ const upserts = (events: EngineEvent[]) => events.filter((e) => e.type === 'tool
 const cardsFor = (events: EngineEvent[], id: string) =>
   upserts(events).filter((e) => e.toolCallId === id);
 
+/** 所有卡帧里的转录条目按 seq 合并（同 seq 取最新 = 渲染层整体替换口径）。 */
+type TranscriptProbeEntry = { seq: number; kind: string; text?: string; toolName?: string; toolKind?: string };
+function transcriptBySeq(events: EngineEvent[]): Map<number, TranscriptProbeEntry> {
+  const merged = new Map<number, TranscriptProbeEntry>();
+  for (const card of cardsFor(events, 'call_1')) {
+    for (const entry of card.content?.progress?.transcript ?? []) merged.set(entry.seq, entry);
+  }
+  return merged;
+}
+
 const SUB_FILE = '/tmp/omp-rpc-nonexistent/SubOk.jsonl';
 
 function lifecycle(status: string): Json {
@@ -137,6 +147,56 @@ describe('OmpRpcAdapter 子代理卡', () => {
     expect(events.some((e) => e.type === 'text.delta')).toBe(false);
     const withTranscript = cardsFor(events, 'call_1').find((c) => (c.content?.progress?.transcript?.length ?? 0) > 0);
     expect(withTranscript?.content?.progress?.transcript?.[0]?.text).toBe('Hello');
+    void adapter.dispose();
+  });
+
+  it('subagent_event 的 toolcall_delta（工具入参 JSON）不得当正文进 transcript', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    const subEvent = (assistantMessageEvent: Json) => ({
+      type: 'subagent_event',
+      payload: { id: 'SubOk', event: { type: 'message_update', assistantMessageEvent } },
+    });
+    as.handleFrame(subEvent({ type: 'text_delta', delta: 'Hello' }));
+    as.handleFrame(subEvent({ type: 'toolcall_delta', delta: '{"command":"ls -la"}' }));
+    // 工具开跑是结构事件，会先冲刷在途正文尾条 —— 泄漏的 JSON 正是在这一刻落进
+    // 转录的（用户截图里每两个工具行之间那段原始入参），故必须让 flush 真的发生。
+    as.handleFrame({
+      type: 'subagent_event',
+      payload: {
+        id: 'SubOk',
+        event: { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'ls -la' } },
+      },
+    });
+    const merged = transcriptBySeq(events);
+    const body = [...merged.values()]
+      .filter((e) => e.kind === 'text' || e.kind === 'think')
+      .map((e) => e.text ?? '')
+      .join('');
+    expect(body).toBe('Hello');
+    expect([...merged.values()].some((e) => e.kind === 'tool_call')).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('subagent_event 的工具调用：展示目标 / 原始工具名 / toolKind 分离（主对话同款卡面）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    const toolStart = (toolCallId: string, toolName: string, args: Json) => ({
+      type: 'subagent_event',
+      payload: { id: 'SubOk', event: { type: 'tool_execution_start', toolCallId, toolName, args } },
+    });
+    as.handleFrame(toolStart('t1', 'bash', { command: 'ls -la', cwd: '/repo' }));
+    as.handleFrame(toolStart('t2', 'read', { i: 'Reading a', path: 'src/a.ts' }));
+    as.handleFrame(
+      toolStart('t3', 'grep', { i: 'Finding TODO', path: 'src', pattern: 'TODO', case: false, gitignore: false, skip: 0 }),
+    );
+    const calls = [...transcriptBySeq(events).values()].filter((e) => e.kind === 'tool_call');
+    expect(calls).toHaveLength(3);
+    // 命令 → ShellCard（execute）；路径/pattern 作展示目标，工具名另行保留，渲染层
+    // 才能按 `bash`/`read`/`grep` 选对动词与卡片，而不是显示成一坨入参 JSON。
+    expect(calls[0]).toMatchObject({ text: 'ls -la', toolName: 'bash', toolKind: 'execute' });
+    expect(calls[1]).toMatchObject({ text: 'src/a.ts', toolName: 'read', toolKind: 'read' });
+    expect(calls[2]).toMatchObject({ text: 'TODO', toolName: 'grep', toolKind: 'search' });
     void adapter.dispose();
   });
 

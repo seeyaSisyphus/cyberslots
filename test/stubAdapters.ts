@@ -16,17 +16,23 @@ import { CodexAdapter } from '../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../src/main/engine/dsh/DshAdapter';
 import { KimiKapAdapter } from '../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../src/main/engine/omp/OmpAdapter';
+import { OmpRpcAdapter } from '../src/main/engine/ompRpc/OmpRpcAdapter';
 import { OpencodeAdapter } from '../src/main/engine/opencode/OpencodeAdapter';
 import type { EngineAdapter } from '../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
 
-/** 引擎 → 造一个「构造完成但未 start」的适配器。 */
+/**
+ * 引擎 → 造一个「构造完成但未 start」的适配器。
+ *
+ * 键集 = `EngineId`（`omp-rpc` 已是其成员，见 `@shared/engineCapabilities` 的同源说明）。
+ */
 export function buildStubAdapters(): Record<EngineId, () => EngineAdapter> {
   return {
     kimi: () => new KimiKapAdapter({ host: {} as never, cwd: '.' }, () => undefined),
     codex: () => new CodexAdapter({ cwd: '.' }, () => undefined),
     opencode: () => new OpencodeAdapter({ cwd: '.' }, {} as never, {} as never, () => undefined),
     omp: () => new OmpAdapter({ cwd: '.' }, () => undefined),
+    'omp-rpc': () => new OmpRpcAdapter({ cwd: '.' }, () => undefined),
     antigravity: () => new AntigravityAdapter({ cwd: process.cwd(), quietResumeFallback: true }, () => undefined),
     claude: () => new ClaudeAdapter({ cwd: '.' }, () => undefined),
     dsh: () =>

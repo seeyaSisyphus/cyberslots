@@ -50,6 +50,15 @@ const FIXTURE_SOURCES = [
   { fixture: 'omp.thinkingTier', file: 'src/main/engine/omp/OmpAdapter.test.ts', title: 'OmpAdapter thinking 值域的模型归属' },
   { fixture: 'opencode.backgroundLedger', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: 'task 工具 metadata.background=true → started 广播（含标题）；同 callID 重复快照去重' },
   { fixture: 'opencode.askUserForm', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: 'OpencodeAdapter question.asked 提问流' },
+  // omp-rpc（RPC 壳，2026-10 接入）：帧形状的**原始**出处是 P0 真机探针（原始帧存
+  // `.dev/omp-rpc-onboard/raw/`，仓外）；下列用例是同一批帧形在**仓内**的保鲜锚点 ——
+  // 源用例被删/改名即红，标志该 fixture 已失去保鲜、须照探针重录 conformance。
+  { fixture: 'ompRpc.usageUpdate', file: 'src/main/engine/ompRpc/pitfallAnchors.test.ts', title: '【元坑3】活动窗口（get_session_stats）只喂水位、不喂台账 —— 压缩重置不虚增/回退回合用量' },
+  { fixture: 'ompRpc.backgroundLedger', file: 'src/main/engine/ompRpc/OmpRpcAdapter.subagent.test.ts', title: 'agent_end{awaitingAsyncWork} 登记、session_settled 清账（只向少计容错）' },
+  { fixture: 'ompRpc.compact', file: 'src/main/engine/ompRpc/OmpRpcAdapter.test.ts', title: 'compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）' },
+  { fixture: 'ompRpc.askUserForm', file: 'src/main/engine/ompRpc/OmpRpcAdapter.ui.test.ts', title: 'ask 富帧两问：逐问出卡（(n/N) + canBack），收齐后**一次整单** answers[]' },
+  { fixture: 'ompRpc.thinkingTier', file: 'src/main/engine/ompRpc/OmpRpcAdapter.test.ts', title: 'thinking_level_changed → thinking.update（带档位值域；生效只认事件）' },
+  { fixture: 'ompRpc.planStream', file: 'src/main/engine/ompRpc/OmpRpcAdapter.test.ts', title: 'todo_reminder → plan.update（回合已开时按回合级投递，不全被吞成 DEFERRED）' },
   // 子代理卡字段级包（capability.subagentCard.test.ts）：帧形状来源。
   { fixture: 'kimi.subagentCardFields', file: 'src/main/engine/kimi/KimiKapAdapter.test.ts', title: '前台 Agent：spawned 升级父卡标题，终态摘要与 tool.result 全文落同一张卡' },
   { fixture: 'codex.subagentCardFields', file: 'src/main/engine/codex/CodexAdapter.subagentMeta.test.ts', title: '子线程 thread/started 的 agentRole 补类别徽标，且随帧带上已有模型元数据' },

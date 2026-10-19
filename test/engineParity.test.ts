@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   __setSource,
   collectDenyViolations,
+  collectEngineIdsFromText,
   collectRenderWindowViolations,
   collectReport,
   collectViolations,
@@ -56,6 +57,33 @@ describe('engineParity 门禁自检（合成样本）', () => {
     const src = "const T = { kimi: { codex: 1, dsh: 2 }, omp: 3 };";
     // 当前实现是扁平扫描（收全部 `x:` 形态）—— 记录该口径，避免误以为它是精确的顶层扫描。
     expect(extractObjectKeys(src, 'T')).toEqual(['kimi', 'codex', 'dsh', 'omp']);
+  });
+
+  it('★ 绑定名定位：更长标识符的子串与注释里的提及都不得抢走声明位', () => {
+    // ① 更长标识符的子串（`OMP_BUILTIN_SUBAGENT_ROLES` 里含 `BUILTIN_SUBAGENT_ROLES`）——
+    //    裸 indexOf 会定位到那个**数组**，于是「探针要对象」直接 PROBE_NOT_FOUND。
+    const src1 = [
+      'const OMP_BUILTIN_SUBAGENT_ROLES: R[] = [',
+      "  { slug: 'scout' },",
+      '];',
+      'export const BUILTIN_SUBAGENT_ROLES: Partial<Record<E, R[]>> = {',
+      '  omp: OMP_BUILTIN_SUBAGENT_ROLES,',
+      "  'omp-rpc': OMP_BUILTIN_SUBAGENT_ROLES,",
+      '};',
+    ].join('\n');
+    expect(extractObjectKeys(src1, 'BUILTIN_SUBAGENT_ROLES')).toEqual(['omp', 'omp-rpc']);
+    // ② 注释里先提到该名（声明在其后）—— 裸 indexOf 会命中注释那次，`=` 跑到下一行。
+    const src2 = [
+      '// 展示名三处（ENGINE_LABELS / ENGINE_SHORT_LABELS），改名只改这里。',
+      "export type EngineId = 'omp' | 'omp-rpc';",
+      'export const ENGINE_LABELS: Record<EngineId, string> = {',
+      "  omp: 'Oh My Pi',",
+      "  'omp-rpc': 'Oh My Pi RPC',",
+      '};',
+    ].join('\n');
+    expect(extractObjectKeys(src2, 'ENGINE_LABELS')).toEqual(['omp', 'omp-rpc']);
+    // 正例不退化：真不存在的绑定名（含前缀相同的更名）仍返回 undefined。
+    expect(extractObjectKeys(src2, 'ENGINE_LABELS_TYPO')).toBeUndefined();
   });
 
   it('数组 / Set 收项：只认带引号的项', () => {
@@ -304,6 +332,16 @@ describe('engineParity 门禁假阴性回归', () => {
   it('★ 具名分支在 → 零违例；把 codex 分支删掉 → 必须红（窗口不能再靠无关 JSX 顶包）', () => {
     expect(run(chain())).toEqual([]);
     expect(run(chain({ dropCodex: true }))).toContain('codex:FACE_UNREGISTERED');
+  });
+
+  it("★ `'omp-rpc'` 不再被判成「omp 在场」（第 ④ 条须带后缀 `(?!-)`）", () => {
+    // 2026-10 新增 RPC 引擎后，引擎 id 之间出现了前缀包含关系（`'omp'` ⊂ `'omp-rpc'`）。
+    // 没有后缀约束时，`engine === 'omp-rpc'` 会**同时**判成 omp 与 omp-rpc 在场 ——
+    // 于是 omp 的合法 waived 格被判 WAIVER_STALE（实测 fallback.raceReadOnlyMode · omp）。
+    expect(collectEngineIdsFromText("engine === 'omp-rpc'")).toEqual(['omp-rpc']);
+    // 反向必须仍然成立：真提 omp 时两家都在场（前导约束不能松）。
+    expect(collectEngineIdsFromText("engine === 'omp' && flag")).toEqual(['omp']);
+    expect(collectEngineIdsFromText("const isOmp = true; const x = engines.omp;")).toEqual(['omp']);
   });
 
   it('★ `renderComp(` 不再被判成「omp 在场」（第 ④ 条须带前导约束）', () => {

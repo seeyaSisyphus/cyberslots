@@ -20,14 +20,21 @@ export const RACE_IMAGE_BASE64_MAX = 5 * 1024 * 1024;
 /** 完整 JSON-RPC 帧的 UTF-8 字节安全线：relay/host 解压后硬闸 32 MiB，留 2 MiB 余量。 */
 export const MOBILE_FRAME_MAX_BYTES = 30 * 1024 * 1024;
 
-/** 单会话（普通消息）图片张数上限。 */
-export function imageLimitForEngine(engine: string | undefined): number {
-  return engine === 'omp' ? MOBILE_IMAGE_COUNT_OMP : MOBILE_IMAGE_COUNT_DEFAULT;
+/** 5 张收口适用的引擎：omp 家族（omp ACP 与 omp-rpc 是**同一二进制**的两条协议壳，
+ *  对未知 provider 的整请求图片预算同为 5 张，超出静默裁旧图）——单点判据，
+ *  两个消费函数共用，免「加引擎时漏改一处」。 */
+function isFiveImageEngine(engine: string | undefined): boolean {
+  return engine === 'omp' || engine === 'omp-rpc';
 }
 
-/** 赛马图片只随选手的规划回合下发；任一实际收图的选手为 omp 时按 5 张收口。 */
+/** 单会话（普通消息）图片张数上限。 */
+export function imageLimitForEngine(engine: string | undefined): number {
+  return isFiveImageEngine(engine) ? MOBILE_IMAGE_COUNT_OMP : MOBILE_IMAGE_COUNT_DEFAULT;
+}
+
+/** 赛马图片只随选手的规划回合下发；任一实际收图的选手为 omp 家族时按 5 张收口。 */
 export function raceImageLimitForEngines(engines: readonly (string | undefined)[]): number {
-  return engines.some((engine) => engine === 'omp') ? MOBILE_IMAGE_COUNT_OMP : RACE_IMAGE_LIMIT;
+  return engines.some(isFiveImageEngine) ? MOBILE_IMAGE_COUNT_OMP : RACE_IMAGE_LIMIT;
 }
 
 export type ImageDraftIssue = 'count' | 'processing' | 'bytes';

@@ -105,17 +105,51 @@ function firstLiteralOpen(src: string, from: number): number {
   return -1;
 }
 
+/** 该下标是否落在**注释行**里（启发式：所在行以 `//` 开头，或是块注释的续行 `*`）。
+ *  只服务于「绑定名定位」—— 注释里提前提到绑定名不得抢走声明位。 */
+function inCommentLine(text: string, at: number): boolean {
+  const lineStart = text.lastIndexOf('\n', Math.max(0, at - 1)) + 1;
+  const prefix = text.slice(lineStart, at);
+  if (/^\s*\/\//.test(prefix)) return true;
+  // 块注释续行：行首 `*`，且本行尚未出现收尾的 `*/`（`/** doc */ const X = …` 同行形态不算注释行）。
+  return /^\s*\*/.test(prefix) && !prefix.includes('*/');
+}
+
+/** 定位绑定名的**声明位**（返回标识符结束下标；找不到 -1）。
+ *
+ *  ⚠ 不能写成裸 `src.indexOf(binding)` —— 实测两类假阳性（2026-10 新增 RPC 引擎时
+ *  **同时**被打中，两处都报成 `PROBE_NOT_FOUND`，把「探针坏了」与「矩阵没登记」搅在一起）：
+ *   ① **更长标识符的子串**：`const OMP_BUILTIN_SUBAGENT_ROLES = [ … ]` 抢走
+ *      `BUILTIN_SUBAGENT_ROLES` 的定位（后者在其后声明）→ 探针要对象却拿到数组；
+ *   ② **注释里先提到该名**：文档注释写「展示名三处（ENGINE_LABELS / …）」，
+ *      `indexOf` 命中注释里那一次，随后找 `=` 会跑到下一行的 `export type EngineId = …`
+ *      → 定位失败。
+ *  故要求**声明关键字**（`const|let|var` + 空白）在场（① 「更长标识符」由它天然挡掉：
+ *  `OMP_BUILTIN_SUBAGENT_ROLES` 前面没有 `const `），且候选**不在注释行里**（②）。
+ *  已知残留局限：**行尾注释**里写「const X」仍可能被认作声明（启发式，本仓无此形态）。 */
+function findBindingEnd(src: string, binding: string): number {
+  const re = new RegExp(`(?:const|let|var)\\s+${binding}\\b`, 'g');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src))) {
+    if (!inCommentLine(src, m.index)) return m.index + m[0].length;
+  }
+  return -1;
+}
+
 /** 对象字面量的键（`{ kimi: …, 'codex': … }`）。 */
 export function extractObjectKeys(src: string, binding: string): string[] | undefined {
-  const at = src.indexOf(binding);
+  // 定位看**真源码**（剥注释会挪下标），键体再剥注释（注释里的引擎名不算「已登记」）。
+  const at = findBindingEnd(src, binding);
   if (at < 0) return undefined;
-  const open = firstLiteralOpen(src, at + binding.length);
+  const open = firstLiteralOpen(src, at);
   if (open < 0 || src[open] !== '{') return undefined;
   const close = matchBracket(src, open);
   if (close < 0) return undefined;
   const body = stripComments(src.slice(open + 1, close));
   const keys: string[] = [];
-  const re = /(?:^|[,{\s])(?:['"`]([A-Za-z_$][\w$]*)['"`]|([A-Za-z_$][\w$]*))\s*:/g;
+  // 引号分支必须允许 `-`：引擎 id 含连字符（`'omp-rpc'`）——旧式 `[A-Za-z_$][\w$]*`
+  // 会把这类键**整格漏收** → 表里明明登记了却报 FACE_UNREGISTERED（假红）。
+  const re = /(?:^|[,{\s])(?:['"`]([A-Za-z_$][\w$-]*)['"`]|([A-Za-z_$][\w$]*))\s*:/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(body))) keys.push(m[1] ?? m[2]!);
   return keys;
@@ -123,9 +157,9 @@ export function extractObjectKeys(src: string, binding: string): string[] | unde
 
 /** 数组 / `new Set([...])` 字面量的项（只收带引号的字符串项）。 */
 export function extractArrayItems(src: string, binding: string): string[] | undefined {
-  const at = src.indexOf(binding);
+  const at = findBindingEnd(src, binding);
   if (at < 0) return undefined;
-  const open = firstLiteralOpen(src, at + binding.length);
+  const open = firstLiteralOpen(src, at);
   if (open < 0 || src[open] !== '[') return undefined;
   const close = matchBracket(src, open);
   if (close < 0) return undefined;
@@ -174,6 +208,8 @@ export function extractWindowIds(src: string, anchor: string, window: number): s
     }
   }
   const body = lines.slice(Math.max(0, anchorLine - window), anchorLine + window + 1).join('\n');
+  // 先切后剥：切片可能从块注释中间开始（见 `stripComments` 的整行规则说明）——
+  // 那一条 `^\s*(\/\/|\*)` 正是为这种切片兜底的，别把它"优化"掉。
   return collectEngineIdsFromText(stripComments(body));
 }
 
@@ -187,7 +223,12 @@ export function extractWindowIds(src: string, anchor: string, window: number): s
  *     「源码里提到了它」（`fallback.defaultEffortsFor · antigravity` 实测）。
  *  行尾注释的 `//` 要求**前导空白**，顺带避开 `https://`（其 `//` 前是 `:`）；
  *  转义形态 `\/\/`（正则字面量里）也自然不命中。这是启发式，不解析字符串字面量 ——
- *  已知残留局限：字符串内含 ` // ` 时其后文本会被截掉。 */
+ *  已知残留局限：字符串内含 ` // ` 时其后文本会被截掉。
+ *  ⚠ 第 ① 条（`^\s*(\/\/|\*)` 整行）**还承担一个窗口专用职责**：`regex-window` 探针
+ *  的切片可能**从块注释中间开始**（锚点常在函数上方的文档注释之后，向前罩 8 行正好落进
+ *  注释体），此时切片里没有 `/*`，块注释规则无从生效 —— 全靠这条把注释续行抹掉。
+ *  实测（2026-10）：去掉它会让注释正文 `· claude / omp 走 --append-system-prompt`
+ *  被当源码读，`omp` / `claude` 两个合法 `waived` 格被判 WAIVER_STALE 假阳性。 */
 export function stripComments(text: string): string {
   return text
     .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -208,7 +249,14 @@ export function stripComments(text: string): string {
  *  裸式下 `renderComp(body)` 会被判成「omp 在场」（`Comp` 后缀命中 `omp\b`，带 `i` 标志），
  *  于是窗口探针里只要有任何无关的按引擎条件渲染，**把目标分派整段删掉门禁也照样绿**。
  *  现收紧为「前一个字符是非标识符字符，或恰好是 `is` 前缀」——`isOmp` ✓、
- *  `{engine === 'omp' && …}` ✓、`engines.omp` ✓，而 `renderComp` / `Comp` 不再命中。 */
+ *  `{engine === 'omp' && …}` ✓、`engines.omp` ✓，而 `renderComp` / `Comp` 不再命中。
+ *
+ *  ⚠ 第 ④ 条还要带**后缀 `(?!-)`**：引擎 id 之间出现了前缀包含关系
+ *  （`'omp'` ⊂ `'omp-rpc'`，2026-10 新增 RPC 引擎）。没有它时，源码里
+ *  `engine === 'omp-rpc'` 会被**同时**判成「omp 在场」与「omp-rpc 在场」——
+ *  于是 (a) `omp` 的合法 `waived` 格被判 `WAIVER_STALE` 假阳性
+ *  （实测 `fallback.raceReadOnlyMode · omp`），且 (b) 「只提 omp-rpc 不提 omp」
+ *  与「两个都提」在探针眼里无法区分。引擎 id 允许 `-`，故后缀继续符一律排除。 */
 export function collectEngineIdsFromText(text: string): string[] {
   const found: string[] = [];
   for (const id of PARITY_ENGINES) {
@@ -216,7 +264,7 @@ export function collectEngineIdsFromText(text: string): string[] {
       new RegExp(`['"\`]${id}['"\`]`).test(text) ||
       new RegExp(`\\b${id}\\s*[:?]`).test(text) ||
       new RegExp(`(===?|!==?)\\s*['"\`]${id}['"\`]`).test(text) ||
-      new RegExp(`(?:^|[^A-Za-z0-9_$]|is)${id}\\b`, 'i').test(text);
+      new RegExp(`(?:^|[^A-Za-z0-9_$]|is)${id}\\b(?!-)`, 'i').test(text);
     if (hit) found.push(id);
   }
   return found;
@@ -347,6 +395,8 @@ export function collectViolations(opts?: {
         // 「legacy 新引擎禁用」此前只有文档、没有机制：新引擎把 30 面**全部填 legacy**
         // 就能零硬违例合入（fixTask 写满 8 字即过 G1）。这里把它机制化 ——
         // 不在基线名单里的引擎出现 legacy 格 = 硬违例（存量 7 家仍然只警告）。
+        // ⚠ 基线名单是**冻结快照**：新引擎（含 `'omp-rpc'`）**不许**加进去，
+        // 否则本机制对它当场失效（名单本身是手写常量，见 matrix 的同名告示）。
         v.push({
           face: face.id,
           engine: e,

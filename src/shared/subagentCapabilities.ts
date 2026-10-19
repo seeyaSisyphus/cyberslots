@@ -28,6 +28,9 @@ export const SUBAGENT_CAPABILITIES: Partial<Record<EngineId, SubagentCapability>
   opencode: { level: 'per-role', scope: 'global', restartScope: 'server' },
   codex: { level: 'per-role', scope: 'session', restartScope: 'session' },
   omp: { level: 'per-role', scope: 'session', restartScope: 'process' },
+  // omp-rpc 与 omp 同口径：逐角色覆盖经 spawn 级 config overlay（`task.agentModelOverrides`
+  // 写成 `--config` 文件）下发，改动要挂起引擎进程（下次发送懒唤醒并原生续接）。
+  'omp-rpc': { level: 'per-role', scope: 'session', restartScope: 'process' },
   kimi: { level: 'unified', scope: 'global', restartScope: 'server' },
 };
 

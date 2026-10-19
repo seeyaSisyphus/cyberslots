@@ -69,6 +69,12 @@ export default defineConfig({
       // 加载失败，每次全量多出 2 个假失败并**阻断 pack:dir**。正式位置的对应测试
       // （src/renderer/src/components/QuestionPin.test.tsx 等）仍在跑，覆盖不受影响。
       '.dev/backup-question-jump/**',
+      // omp-rpc 引擎接入期的事实底座：`raw/src/` 下克隆了 4 个第三方 oh-my-pi 客户端
+      // 仓库（共 1959 个 *.test.*）。它们是被研究的**外来**产物，不是本仓测试 ——
+      // import 的 electron/main/index.ts、linux-tray.js 等相对路径在本目录里不存在，
+      // 未登记时会一次多出近两千个必然失败的假红，既淹没真失败也污染统计。
+      // 与上面两个克隆目录同因同解（`.dev/` 只放脚手架与克隆产物）。
+      '.dev/omp-protocol-research/**',
     ],
     // setup.ts：React act 标志（全局，node 环境无害）；
     // setup-dom.ts：jsdom 缺失 API 补丁（仅在 DOM 环境生效，node 环境自动跳过）。

@@ -21,8 +21,10 @@ import type {
   VisionSettings,
 } from './types';
 
-/** MCP 可投影引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP 通道）。 */
-export const MCP_ENGINE_IDS: McpEngineId[] = ['codex', 'kimi', 'omp', 'claude'];
+/** MCP 可投影引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP 通道）。
+ *  omp-rpc 经 **host tools 桥**（`set_host_tools`）注入，注入面成立故入集；
+ *  与 omp 各自独立开关位（两条协议壳可分别启用）。 */
+export const MCP_ENGINE_IDS: McpEngineId[] = ['codex', 'kimi', 'omp', 'omp-rpc', 'claude'];
 
 /** skill 投影目标（omp 暂不开放 —— 聚合引擎无本引擎目录，generic 通道待实测）。 */
 export const SKILL_TARGET_IDS: SkillTargetId[] = ['codex', 'kimi', 'claude', 'opencode', 'generic'];
@@ -228,12 +230,13 @@ export function sanitizeManagedSkillEntries(raw: unknown): SanitizeResult<Manage
 /** 内置 server 收编为注册表条目（仅数据与 UI 层）：只读展示、不参与投影计算
  *  （投影仍由 BrowserService/ComputerService/VisionService 原链路产生），
  *  browserUse/computerUse/vision.enabled flag 是启停的唯一事实源。现合成、
- *  永不落盘。engines 全量四引擎徽标仅作展示（实际注入面与 MCP_TOOL_SUPPORT
- *  一致；kimi 仅 ACP 通道）。 */
+ *  永不落盘。engines 全量五引擎徽标（codex/kimi/omp/omp-rpc/claude）仅作展示
+ *  （实际注入面与 MCP_TOOL_SUPPORT 一致；kimi 仅 ACP 通道，omp-rpc 走 host
+ *  tools 桥）。 */
 export function builtinMcpEntries(
   settings: { browserUse?: unknown; computerUse: boolean; vision: VisionSettings },
 ): McpServerEntry[] {
-  const engines: McpEngineFlags = { codex: true, kimi: true, omp: true, claude: true };
+  const engines: McpEngineFlags = { codex: true, kimi: true, omp: true, 'omp-rpc': true, claude: true };
   const mk = (kind: 'browser' | 'computer' | 'vision', name: string): McpServerEntry => ({
     id: `builtin-${kind}`,
     name,

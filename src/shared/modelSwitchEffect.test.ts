@@ -18,9 +18,11 @@ describe('modelSwitchEffect · 逐引擎生效方式', () => {
     expect(Object.keys(MODEL_SWITCH_EFFECT).sort()).toEqual([...ENGINES].sort());
   });
 
-  it('★ 热切引擎清单与适配器实现一致（claude / omp / kimi）', () => {
+  it('★ 热切引擎清单与适配器实现一致（claude / kimi / omp / omp-rpc）', () => {
+    // omp-rpc 的 `set_model` 是会话级 RPC 请求（有回执、立即刷新目录与上下文水位）
+    // → 与 omp 同列 hot（见 MODEL_SWITCH_EFFECT 的同款注释）。
     const hot = ENGINES.filter((e) => MODEL_SWITCH_EFFECT[e] === 'hot');
-    expect(hot.sort()).toEqual(['claude', 'kimi', 'omp']);
+    expect(hot.sort()).toEqual(['claude', 'kimi', 'omp', 'omp-rpc']);
   });
 
   it('★ dsh 保守登记 next-turn（有 selectModel 端点，但生效条件受限、失败不阻断）', () => {
