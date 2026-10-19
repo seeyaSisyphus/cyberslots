@@ -206,7 +206,8 @@ describe('engine.settingsCatalog — 分段预算 / 载荷契约 / 自愈作废'
     const rpc = await makeRpc({ opencodeHost: { getCatalog } });
 
     await rpc.handle('engine.settingsCatalog', {}, ctx);
-    expect(getCatalog).toHaveBeenLastCalledWith(false);
+    // refresh 透传给 opencode 段（跳过 host 的未就绪重拉节流）；force 恒 false。
+    expect(getCatalog).toHaveBeenLastCalledWith(false, false);
 
     // 新鲜窗口内不带 refresh → 命中缓存，不再拉段。
     const hit: Ctx = { connId: 'c1', deviceId: 'd1' };
@@ -214,10 +215,10 @@ describe('engine.settingsCatalog — 分段预算 / 载荷契约 / 自愈作废'
     expect(hit.diag?.cache).toBe('hit');
     expect(getCatalog).toHaveBeenCalledTimes(1);
 
-    // 带 refresh → 重建（绕缓存），但段收到的仍是 force=false。
+    // 带 refresh → 重建（绕缓存），段收到 refresh=true、force 仍为 false。
     await rpc.handle('engine.settingsCatalog', { refresh: true }, ctx);
     expect(getCatalog).toHaveBeenCalledTimes(2);
-    expect(getCatalog).toHaveBeenLastCalledWith(false);
+    expect(getCatalog).toHaveBeenLastCalledWith(false, true);
   });
 });
 

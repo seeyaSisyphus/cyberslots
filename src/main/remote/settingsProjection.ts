@@ -22,6 +22,7 @@ import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
 import type { RemoteSelectionRef } from '@shared/remote';
+import type { SkillProposalsView } from '@shared/skillProposal';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
 import { computerUseSessionSupported } from '../computer/platform';
 import { pathBaseName } from '@shared/remote';
@@ -33,6 +34,7 @@ import type {
   RemoteMessage,
   RemoteMessageBody,
   RemoteMonitorView,
+  RemoteSkillProposalsView,
   RemoteSubagentEvent,
   RemoteTaskCardView,
   RemoteWorkspaceEntry,
@@ -213,6 +215,32 @@ function tailLength(tail: readonly string[] | undefined): number {
   return n;
 }
 
+/** 技能提案投影：**元数据恒内联，`skillMd` 终态超阈值才按需下发**。
+ *
+ *  为什么不整条 defer：手机端列表行只依赖 name/kind/target/description/evidence，
+ *  把这些也挪到展开时会让「进会话看不到有哪些提案」——卡片的价值在列表。
+ *  `skillMd` 是完整 SKILL.md（契约 225：内容永不截断），defer 只改变传输时机；
+ *  消费端判据一律 `!!skillMd || !!skillMdDeferred`，永不感知阈值。 */
+function toRemoteSkillProposals(
+  view: SkillProposalsView | undefined,
+  status: string,
+): RemoteSkillProposalsView | undefined {
+  if (!view?.items.length) return undefined;
+  return {
+    items: view.items.map((p) => {
+      const defer = shouldDeferBody(p.skillMd, status);
+      return {
+        name: p.name,
+        kind: p.kind,
+        ...(p.target ? { target: p.target } : {}),
+        description: p.description,
+        ...(p.evidence?.length ? { evidence: p.evidence } : {}),
+        ...(defer ? { skillMdDeferred: true as const } : { skillMd: p.skillMd }),
+      };
+    }),
+  };
+}
+
 /** UnifiedMessage(tool_call) → 手机子代理任务卡视图（桌面 MessageItem.isTaskTool
  *  同口径判定）：仅 task 类调用携带；结果摘要不在此处 —— 复用既有 detail 字段
  *  （桌面 TaskCard 的 summary 与 ToolLine 的展开正文同源 c.text）。 */
@@ -252,6 +280,7 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
           output: e.output == null ? undefined : e.output,
           toolCallId: e.toolCallId,
           toolKind: e.toolKind,
+          toolName: e.toolName,
           ok: e.ok,
           ts: e.ts,
         }))
@@ -431,6 +460,8 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           // 代码评审结论（claude ReportFindings）：结构化条目原样透传，
           // 移动端 ReviewCard 据此渲染；引擎原文仍走 detail。
           findings: raw.content?.findings,
+          // 技能提案（claude ProposeSkills）：元数据内联、skillMd 终态超阈值按需取回。
+          skillProposals: toRemoteSkillProposals(raw.content?.skillProposals, raw.status),
           // 后台/派发回执标记：手机端 ShellCard 卡头据此显示 in background /
           // dispatched receipt（与桌面同构，见 04-45 §后台任务）。
           background: raw.content?.background,
@@ -585,6 +616,7 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
         output: e.output == null ? undefined : e.output,
         toolCallId: e.toolCallId,
         toolKind: e.toolKind,
+        toolName: e.toolName,
         ok: e.ok,
         ts: e.ts,
       }))
@@ -595,6 +627,8 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
     detail: c?.text,
     command: c?.command,
     ...(events || tail || transcript ? { progress: { events, tail, transcript } } : {}),
+    // 技能提案全文：投影层 defer 掉的 `skillMd` 在这里整份取回（含元数据，幂等）。
+    ...(c?.skillProposals?.items.length ? { skillProposals: c.skillProposals } : {}),
   };
 }
 

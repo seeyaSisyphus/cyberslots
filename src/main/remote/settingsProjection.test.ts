@@ -492,6 +492,24 @@ describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调�
     expect(rtx[149]?.text).toBe('tx-149');
   });
 
+  it('transcript 条目透传 toolName（手机端动词/卡片形态的独立判据，不得被投影丢弃）', () => {
+    const tx = [
+      {
+        seq: 0,
+        kind: 'tool_call' as const,
+        text: 'src/a.ts',
+        toolName: 'read',
+        toolKind: 'read',
+        ts: 0,
+      },
+    ];
+    const out = toRemoteMessages([toolMsg({ content: { progress: { line: 'L', transcript: tx } } })])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    const rtx = out.task?.progress?.transcript ?? [];
+    expect(rtx[0]?.toolName).toBe('read');
+    expect(rtx[0]?.text).toBe('src/a.ts');
+  });
+
   it('taskPromptMissing 投影：无任务书时如实透传；有任务书时不带该键', () => {
     const missing = toRemoteMessages([toolMsg({ content: { taskPromptMissing: true } })])[0];
     if (!missing || missing.kind !== 'tool_call') throw new Error('kind mismatch');

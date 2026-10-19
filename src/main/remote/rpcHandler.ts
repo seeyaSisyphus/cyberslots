@@ -14,8 +14,11 @@ import { statSync } from 'node:fs';
 
 import { app } from 'electron';
 
-import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
+import type { CronRailActResult, SearchHit, SkillProposalSaveFailureCode, SkillProposalSaveResult, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
+import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
+import { SKILL_TARGET_IDS } from '@shared/extensionRegistry';
+import { SkillService } from '../extension/skillService';
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SkillTargetId, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
   TurnUsageCostRequest,
   WorkflowAgentTranscript,
   TowerInboxView,
@@ -132,6 +135,15 @@ import { SCREENCAST_ERR } from './inputUnlock';
 import type { ScreencastHub } from './screencastHub';
 import { withTimeout } from '../util/async';
 const SCOPE = 'remote.rpc';
+
+/** 技能提案保存的结构化失败（手机端据 code 分流文案，不解析文案）。 */
+function skillSaveFailure(code: SkillProposalSaveFailureCode, error: string): SkillProposalSaveResult {
+  return { ok: false, code, error };
+}
+
+/** tool_result 正文的错误前缀判据（与桌面 `IPC.skillProposalSave` 同一防线）：
+ *  适配器已把 is_error 映射成 status=failed，这里再挡「status=completed 但正文是错误」
+ *  的历史/异形数据 —— 判据本体收口在 @shared/skillProposal（契约 202）。 */
 
 /** device.logs 单帧上限（有界：手机端已自限，这里是信任边界上的兜底）。
  *  注意三处循环都是**先过滤坏帧再计数** —— 先按下标截断会让坏帧占掉配额、
@@ -693,6 +705,9 @@ let engineCatalogGeneration = 0;
 /** 在途那次 build 所属的世代（与 `engineCatalogLoading` 同生命周期）。
  *  合流前必须比对：作废后仍合流会把过期目录当成本次结果交出去。 */
 let engineCatalogLoadingGen = -1;
+/** build 序号：refresh 会新开一次 build；旧 build 后落地时不得回写缓存（否则
+ *  用户显式重试拿到的新目录会被更早的旧结果覆盖）。 */
+let engineCatalogLoadSeq = 0;
 
 export function invalidateEngineSettingsCatalog(): void {
   engineCatalogGeneration += 1;
@@ -817,6 +832,10 @@ export class RpcHandler {
         hub?: ScreencastHub;
         /** 可选：公开设置变更后的通知（主进程 → 桌面渲染层跟手）。 */
         onSettingsChanged?: (settings: AppSettings) => void;
+        /** 可选：技能管理器（skill.proposalSave 与桌面 IPC 共用同一入口）。
+         *  缺省时按同一 settings 构造一个无状态门面（SkillService 只有 settings 一个依赖），
+         *  行为与注入实例一致 —— 桌面主进程正常路径应注入单例。 */
+        skillService?: SkillService;
     },
   ) {}
 
@@ -833,14 +852,15 @@ export class RpcHandler {
    *  重进设置页）必须秒回；force=true 才重探。
    *  refresh=true 只绕**本聚合缓存**（不向各段传播 force）—— 手机端「重试」按钮用：
    *  段级失败（如 dsh 启动失败）时若仍走缓存，60s 内重试永远得到同一份缺段目录。
-   *  刻意不传播 force：opencode 段的 force 语义是「杀掉 serve 进程再拉」，一个
+   *  refresh 会透传给 opencode 段（跳过 host 对未就绪目录的 10s 重拉节流），但
+   *  **不传播 force**：opencode 段的 force 语义是「杀掉 serve 进程再拉」，一个
    *  重试按钮不该顺手结束在途回合。 */
   async engineSettingsCatalog(force: boolean, ctx?: RpcCtx, refresh = false): Promise<RemoteEngineSettingsCatalog> {
     if (!force && !refresh && engineCatalogCache && Date.now() - engineCatalogCache.at < ENGINE_CATALOG_FRESH_MS) {
       if (ctx) ctx.diag = { cache: 'hit', ageMs: Date.now() - engineCatalogCache.at };
       return engineCatalogCache.data;
     }
-    if (!force && engineCatalogLoading && engineCatalogLoadingGen === engineCatalogGeneration) {
+    if (!force && !refresh && engineCatalogLoading && engineCatalogLoadingGen === engineCatalogGeneration) {
       // 与另一次加载合流：耗时含「等前一次」的时间，必须标明，否则会误判成本次加载慢。
       // **世代号必须比对**：作废后（隐藏黑名单变更）在途那份读的是旧 settings，
       // 合流等于把过期目录当作本次结果交给调用方 —— 手机端会看到「刚隐藏的模型还在」。
@@ -852,10 +872,13 @@ export class RpcHandler {
     // 世代号：作废（隐藏黑名单变更）可能发生在本次 build 的 await 期间。在途这份读的是
     // 作废前的 settings，落地时若只看「缓存为空」就会把旧目录重新装回去、白拿 60s TTL。
     const gen = engineCatalogGeneration;
-    const load = this.buildEngineSettingsCatalog(force).then(({ data, pending }) => {
+    const loadSeq = ++engineCatalogLoadSeq;
+    const load = this.buildEngineSettingsCatalog(force, refresh).then(({ data, pending }) => {
       // 作废竞态守卫：加载期间黑名单变过 → 这份目录已过期，不装缓存（下次调用重探）。
       // 仍把 data 返回给本次调用方（它已经等到了，给旧值好过给错误）。
       if (gen !== engineCatalogGeneration) return data;
+      // 被更新的 refresh/force build 超越：本次结果不写缓存（调用方仍拿到自己的 data）。
+      if (loadSeq !== engineCatalogLoadSeq) return data;
       engineCatalogCache = { at: Date.now(), data };
       // ── 自愈：被预算放弃的段在后台跑完后，若它**确实拿到了可用目录**，就作废
       //    本聚合缓存，让下一次调用即刻补上该段（不必等 60s 新鲜窗口过期）。
@@ -900,6 +923,7 @@ export class RpcHandler {
    *  无需改线协议）；真实空目录（无 error、models 为空）照常下发，如实表达「确实没有」。 */
   private async buildEngineSettingsCatalog(
     force: boolean,
+    refresh = false,
   ): Promise<{ data: RemoteEngineSettingsCatalog; pending: Promise<SegmentCatalog | null>[] }> {
     const snap = await loadEngineSnap(force, this.deps.settings);
     // 三段各自结算：opencode 段此前**没有** .catch，而其 getCatalog 首行 `await
@@ -909,7 +933,7 @@ export class RpcHandler {
     // 自愈回调必须挂在**原始段 promise**（不是 settle 包装后的那个）上：包装后的
     // promise 在预算到点时就已 settle 为 null，之后再 .then 只会立刻拿到 null，
     // 自愈永不触发。原始 promise 才携带「段最终到底拿到了什么」。
-    const ocRaw = this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force) : null;
+    const ocRaw = this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force, refresh) : null;
     const ompRaw = fetchOmpCatalogCached(force);
     const dshRaw = this.deps.dshCatalog ? this.deps.dshCatalog.get(force) : null;
     const ocP = ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null);
@@ -1135,6 +1159,8 @@ export class RpcHandler {
         return this.sessionLocate(params);
       case 'session.markPlanImplemented':
         return this.sessionMarkPlanImplemented(params);
+      case 'skill.proposalSave':
+        return this.skillProposalSave(params);
       case 'slash.list':
         return this.slashList(params);
       case 'engine.listAvailable':
@@ -2926,7 +2952,8 @@ export class RpcHandler {
 
   /** 引擎目录 → runtime 兜底表（RemoteService.buildRuntimeView 消费）：**思考档位**
    *  与**模型展示名**。codex 无 catalog 也补通用四档（桌面选择器同款兜底）；
-   *  kimi 命不中模型配置就保持隐藏；opencode/dsh 运行时目录无声明也保持隐藏。
+   *  kimi 取 KAP 目录、命不中再回落 config 别名表；opencode/dsh 运行时目录无声明
+   *  也保持隐藏。
    *
    *  展示名只有引擎目录里有（手机端不持有目录）—— 缺这份投影时手机端只能显示
    *  原始 slug（provider 前缀剥掉后的技术 id），用户在目录里改的名字两端不一致。
@@ -2945,17 +2972,43 @@ export class RpcHandler {
         defaultEffort = [snap.codex.reasoningEffort, entry?.defaultEffort, 'medium'].find((e) => e && efforts?.includes(e)) ?? efforts[efforts.length - 1];
         if (models) catalog = models;
       } else if (meta.engine === 'kimi') {
-        const entry = snap.kimi.providers.flatMap((p) => p.models).find((m) => m.model === meta.modelId || m.alias === meta.modelId);
-        efforts = entry?.efforts;
-        defaultEffort = entry?.defaultEffort;
+        // KAP 目录是引擎权威面（含未在 config.toml 声明过的模型）：展示名与思考
+        // 档位同源取一次（server 级共享缓存）。目录缺该 id（用户自建别名）时回落
+        // config 别名表 —— 别名即展示名，alias/model 两个键都命中。
+        const entries = await this.deps.sessions.kimiCatalog().catch(() => []);
+        const entry = entries.find((m) => m.model === meta.modelId);
+        const cfg = snap.kimi.providers
+          .flatMap((p) => p.models)
+          .find((m) => m.model === meta.modelId || m.alias === meta.modelId);
+        efforts = entry?.efforts ?? cfg?.efforts;
+        defaultEffort = entry?.defaultEffort ?? cfg?.defaultEffort;
+        // 空表 = 拉取失败或引擎确实没有模型（两者不可区分）→ 不动展示名表，
+        // 保留旧表防抖动（与 omp 分支同口径）。
+        // alias guard（与桌面 modelCatalogs kimi 分支同判据，契约 260 双端同构）：
+        // 引擎 display_name 语义是 `displayName ?? name ?? id`，用户没写
+        // display_name 的别名条目会回落到**上游模型 id**（实测：`Kimi K3` →
+        // `kimi-k3-1`、`GLM 5.3` → `glm-5.3`）—— 那是技术 id 不是用户起的名，
+        // 不得当展示名下发；命中即剔除该条目，手机端回落原始 slug（对 kimi
+        // 恒显示 id、不去前缀，与桌面兜底一致）。
+        if (entries.length) {
+          const cfgs = snap.kimi.providers.flatMap((p) => p.models);
+          catalog = entries
+            .map((m) => ({ slug: m.model, displayName: m.displayName }))
+            .filter((e) => {
+              if (!e.displayName) return true;
+              const cfg = cfgs.find((c) => c.alias === e.slug);
+              return cfg?.model !== e.displayName;
+            });
+        }
       } else if (meta.engine === 'claude') {
         efforts = CLAUDE_EFFORTS;
         defaultEffort = 'max';
-      } else if (meta.engine === 'omp') {
-        // ACP 启动后会推 thinking.update（runtime 事件优先）；启动/切模型前先按
-        // 模型目录水合 off/auto + 精细档（omp 的 thinking[] 随模型变化，见
-        // SessionManager.engineEffortsFor），否则切模型后手机端只剩基础两档。
-        const info = await this.deps.sessions.engineEffortsFor('omp', meta.modelId);
+      } else if (meta.engine === 'omp' || meta.engine === 'omp-rpc') {
+        // 启动后会推 thinking.update / thinking_level_changed（runtime 事件优先）；
+        // 启动/切模型前先按模型目录水合 off/auto + 精细档（omp 的 thinking[] 随模型
+        // 变化，见 SessionManager.engineEffortsFor），否则切模型后手机端只剩基础两档。
+        // omp-rpc 与 omp 同一目录源，engine 传实际引擎（账目归属不混记）。
+        const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
         efforts = info?.efforts;
         defaultEffort = info?.defaultEffort;
         // 同一次目录（进程级缓存，不额外 spawn）顺带取展示名。目录拉到了
@@ -4059,6 +4112,92 @@ export class RpcHandler {
       resolved: result.resolved,
     });
     return { ...result, session: toSessionSummary(fresh) };
+  }
+
+  /** skill.proposalSave — 手机端技能提案保存（与桌面 `IPC.skillProposalSave` 同一条
+   *  权威链路）。线上只传**定位**（sessionId / messageId / index / targets）：主进程按
+   *  `messageId` 从 SessionManager 回读权威消息与提案正文，渲染层传来的 name/skillMd
+   *  一律不信任（防视图层被篡改或用陈旧帧覆盖磁盘）。
+   *
+   *  只允许终态成功（completed 且正文不是错误）的提案写盘；赛马角色会话（无人值守泳道）
+   *  只读：明确返回结构化拒绝，不落盘、不投影（UI 侧同样隐藏保存按钮）。
+   *  日志只记定位/目标/结果，**绝不记 description / skillMd / evidence**。 */
+  private async skillProposalSave(params: Record<string, unknown>): Promise<SkillProposalSaveResult> {
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    const messageId = typeof params.messageId === 'string' ? params.messageId : '';
+    if (!sessionId || !messageId) return skillSaveFailure('invalid-request', 'missing sessionId / messageId');
+    const indexRaw = params.index;
+    if (typeof indexRaw !== 'number' || !Number.isInteger(indexRaw) || indexRaw < 0) {
+      return skillSaveFailure('invalid-request', 'invalid proposal index');
+    }
+    const index = indexRaw;
+    // 赛马角色会话带 raceId：先于会话守卫识别，给出可展示的结构化拒绝（而不是笼统 4004）。
+    const rawMeta = this.deps.sessions.list().find((s) => s.id === sessionId);
+    if (rawMeta?.raceId) {
+      log.info(SCOPE, 'skill proposal save rejected (race lane read-only)', { sessionId, messageId, index });
+      return skillSaveFailure('invalid-request', 'race lane is read-only');
+    }
+    let meta: SessionMeta;
+    try {
+      // 可见性守卫：archived / 不存在一律按不存在处理；sidechat 放行 —— 桌面 IPC
+      // 本来就允许从分支保存，手机端不应成为更窄的策略（双端同策）。
+      meta = requireRemoteSessionOrSidechat(this.deps.sessions, sessionId);
+    } catch {
+      return skillSaveFailure('message-not-found', 'session not found');
+    }
+    let messages: UnifiedMessage[];
+    try {
+      messages = this.deps.sessions.getMessages(meta.id);
+    } catch {
+      return skillSaveFailure('message-not-found', 'session messages are unreadable');
+    }
+    const msg = messages.find((m) => m.id === messageId);
+    if (!msg) return skillSaveFailure('message-not-found', 'proposal message not found');
+    if (msg.kind !== 'tool_call' || msg.toolKind !== 'skill_proposal') {
+      return skillSaveFailure('not-proposal', 'message is not a skill proposal');
+    }
+    if (msg.status !== 'completed') {
+      return skillSaveFailure('not-completed', 'proposal is not completed successfully');
+    }
+    if (isErrorToolResultText(msg.content?.text)) {
+      return skillSaveFailure('error-result', 'tool result is an error');
+    }
+    const items = msg.content?.skillProposals?.items ?? [];
+    if (index >= items.length) return skillSaveFailure('index-out-of-range', 'proposal index out of range');
+    const proposal = validateProposal(items[index]);
+    if (!proposal) return skillSaveFailure('invalid-proposal', 'proposal is invalid');
+    // targets 只认已知目标（未知值静默丢弃；空 = skillService 默认 claude）。
+    const rawTargets = Array.isArray(params.targets) ? params.targets : [];
+    const targets: SkillTargetId[] = SKILL_TARGET_IDS.filter((t) => rawTargets.includes(t));
+    const svc = this.deps.skillService ?? new SkillService(this.deps.settings);
+    let result: SkillProposalSaveResult;
+    try {
+      result = await svc.saveProposal({ sessionId: meta.id, messageId, index, targets, proposal });
+    } catch (e) {
+      const error = e instanceof Error ? e.message : String(e);
+      log.warn(SCOPE, 'skill proposal save threw', { sessionId: meta.id, messageId, index, error });
+      // 与桌面 IPC 同口径：写盘后抛错也可能已改 settings，广播是幂等重拉。
+      this.broadcastSettings(this.deps.settings.get());
+      return skillSaveFailure('io-error', error);
+    }
+    // 保存会写 settings.skills（注册表 + 投影状态）：只要落过盘就必须显式广播。
+    // 判据与桌面 IPC **完全一致**（`result.ok || targets !== undefined || io-error`）：
+    // 新技能登记成功但全部 target 冲突（projection-conflict）时 settings 同样已变，
+    // 只看「至少一个 target 投影成功」会让手机/桌面停在旧快照（跨端策略分叉）。
+    if (result.ok || result.targets !== undefined || result.code === 'io-error') {
+      this.broadcastSettings(this.deps.settings.get());
+    }
+    log.info(SCOPE, 'skill proposal saved via remote', {
+      sessionId: meta.id,
+      messageId,
+      index,
+      name: proposal.name,
+      kind: proposal.kind,
+      targets,
+      ok: result.ok,
+      ...(result.ok ? { alreadySaved: result.alreadySaved } : { code: result.code }),
+    });
+    return result;
   }
 
   /** slash.list — 手机端斜线命令候选（与桌面 IPC.slashList 同口径）。
