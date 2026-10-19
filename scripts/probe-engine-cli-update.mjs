@@ -87,7 +87,7 @@ const npmPrefixRaw = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm',
   windowsHide: true,
 });
 const npmPrefix = (npmPrefixRaw.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).pop() ?? '';
-const norm = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const norm = (p) => String(p ?? '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
 console.log('\n=== 本机 npm 布局 ===');
 console.log(`  npm prefix -g : ${npmPrefix}`);
@@ -136,10 +136,22 @@ for (const info of infos) {
 // 纳入管理的 5 个 + antigravity（原生，恒 unmanaged 占位）＝ 6 条；dsh 刻意不在其中。
 ok('条目数 = 6（5 个可管理 + antigravity 原生占位）', infos.length === 6, `got ${infos.length}`);
 ok('dsh **不在**计划表里（未发稳定版，跳过）', !infos.some((i) => i.engine === 'dsh'));
-ok('kimi 走 npm 渠道', infos.find((i) => i.engine === 'kimi')?.channel === 'npm');
-ok('codex 走 npm 渠道', infos.find((i) => i.engine === 'codex')?.channel === 'npm');
-ok('opencode 走 npm 渠道', infos.find((i) => i.engine === 'opencode')?.channel === 'npm');
-ok('claude 走 npm 渠道', infos.find((i) => i.engine === 'claude')?.channel === 'npm');
+for (const engine of ['kimi', 'codex', 'opencode', 'claude']) {
+  const info = infos.find((i) => i.engine === engine);
+  ok(
+    `${engine} 渠道已识别（npm / 原生 / PATH）`,
+    ['npm', 'npm-bun', 'native', 'path'].includes(info?.channel),
+    JSON.stringify(info),
+  );
+  // 有 npm 锚点时渠道必须是 npm 家族；否则说明锚定与渠道判定分叉。
+  if (info?.anchorRoot) {
+    ok(
+      `${engine} 有 npm 锚点时渠道为 npm 家族`,
+      info.channel === 'npm' || info.channel === 'npm-bun',
+      `channel=${info.channel} anchorRoot=${info.anchorRoot}`,
+    );
+  }
+}
 ok(
   'antigravity 判 unmanaged（原生安装，冻结不升级）',
   infos.find((i) => i.engine === 'antigravity')?.state === 'unmanaged',
@@ -170,23 +182,34 @@ const npmRegistryRaw = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm
 const npmRegistry = (npmRegistryRaw.stdout ?? '').trim().split(/\r?\n/).filter(Boolean).pop() ?? '';
 ok('探测到的 registry 与本机 npm 配置一致', norm(mod.npmRegistryForProbe()) === norm(npmRegistry), `${mod.npmRegistryForProbe()} vs ${npmRegistry}`);
 
-console.log('\n=== ④ 升级计划：--prefix 命中同一处 ===');
+console.log('\n=== ④ 升级计划：npm 锚定同一处 / self 委托更新器 ===');
 const withPlan = [];
 for (const engine of ['kimi', 'codex', 'opencode', 'omp', 'claude']) {
-  const { plan } = await mod.computeEngineCliPlan({
+  const { info, plan } = await mod.computeEngineCliPlan({
     engine,
     settings,
     currentVersion: localVersions[engine],
     force: true,
   });
-  if (plan) withPlan.push(plan);
+  if (plan) withPlan.push({ info, plan });
 }
-for (const plan of withPlan) {
-  console.log(`  ${plan.engine.padEnd(12)} ${plan.from ?? '?'} → ${plan.to}   prefix=${plan.prefix}`);
-  ok(`${plan.engine}: plan.prefix 即 npm 全局根`, norm(plan.prefix) === norm(npmPrefix), plan.prefix);
-  ok(`${plan.engine}: packageRoot 在 prefix 之下`, norm(plan.packageRoot).startsWith(norm(plan.prefix)));
-  ok(`${plan.engine}: 包根真实存在`, existsSync(plan.packageRoot), plan.packageRoot);
-  ok(`${plan.engine}: 展示命令带 --prefix`, plan.command.includes('--prefix'));
+for (const { info, plan } of withPlan) {
+  console.log(
+    `  ${plan.engine.padEnd(12)} method=${plan.method} ${plan.from ?? '?'} → ${plan.to ?? '(updater decides)'}   ` +
+      `prefix=${plan.prefix ?? '-'}`,
+  );
+  if (plan.method === 'self') {
+    ok(`${plan.engine}: self 计划带展示命令`, typeof plan.command === 'string' && plan.command.length > 0, plan.command);
+    ok(`${plan.engine}: self 计划不伪造 npm prefix`, plan.prefix === undefined, plan.prefix);
+    ok(`${plan.engine}: info.updateMethod 为 self`, info.updateMethod === 'self', info.updateMethod);
+    ok(`${plan.engine}: self 目标以更新器为准（不要求 registry latest）`, info.latest === plan.to || plan.to === undefined, `latest=${info.latest} to=${plan.to}`);
+  } else {
+    ok(`${plan.engine}: npm 计划带 prefix/packageRoot`, !!plan.prefix && !!plan.packageRoot, JSON.stringify(plan));
+    ok(`${plan.engine}: plan.prefix 即 npm 全局根`, norm(plan.prefix) === norm(npmPrefix), plan.prefix);
+    ok(`${plan.engine}: packageRoot 在 prefix 之下`, norm(plan.packageRoot).startsWith(norm(plan.prefix)));
+    ok(`${plan.engine}: 包根真实存在`, !!plan.packageRoot && existsSync(plan.packageRoot), plan.packageRoot);
+    ok(`${plan.engine}: 展示命令带 --prefix`, plan.command.includes('--prefix'));
+  }
 }
 console.log(`  （${withPlan.length} 个引擎当前可升级；未列出的表示已最新或不可升级）`);
 

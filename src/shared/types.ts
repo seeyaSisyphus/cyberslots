@@ -3093,7 +3093,9 @@ export interface EngineConfigsSnapshot {
  *  - `current` 已是最新；`ahead` 本机版本高于 registry latest（抢先/预发布通道，
  *    **绝不提示更新** —— 否则点完升级会得到「版本未变」的永久误报）；
  *  - `outdated` 落后且可升级；`not-installed` 未探到版本；
- *  - `unmanaged` 装在不归 npm 管的位置（pnpm/nvm/原生安装）或经 PATH 解析；
+ *  - `delegated` 原生/PATH 安装且自带更新器没有 check-only 能力，或 check 失败/
+ *    超时/不可解析 —— 不知道是否有新版，但用户可显式点击委托更新器检查并安装；
+ *  - `unmanaged` 装在不归本程序管的位置（pnpm/nvm 等）或无法定位升级目标；
  *  - `unknown` 探测失败 / 离线（latest 拿不到）。
  *
  *  注：本功能**不纳入 dsh**（尚未发布稳定版 + 常以源码树形态运行，见
@@ -3102,6 +3104,7 @@ export type EngineCliVersionState =
   | 'current'
   | 'ahead'
   | 'outdated'
+  | 'delegated'
   | 'not-installed'
   | 'unmanaged'
   | 'unknown';
@@ -3122,7 +3125,8 @@ export interface EngineCliVersionInfo {
   engine: EngineId;
   /** 本机当前版本（来自 engineConfigs 快照；undefined = 未探到/未安装）。 */
   current?: string;
-  /** registry 上的最新版本（离线/查询失败为 undefined）。 */
+  /** 最新/目标版本：npm 形态来自 registry，原生/PATH 形态来自引擎自带更新器
+   *  （离线/查询失败/更新器无 check 能力为 undefined）。 */
   latest?: string;
   state: EngineCliVersionState;
   channel: EngineCliChannel;
@@ -3134,19 +3138,26 @@ export interface EngineCliVersionInfo {
   anchorEntry?: string;
   /** 不可升级时的原因（i18n 文案，主进程已按当前语言生成）。 */
   reason?: string;
+  /** 升级执行方式：npm 全局安装 / 引擎自带更新器（原生/PATH 安装）。 */
+  updateMethod?: 'npm' | 'self';
+  /** 将执行的升级命令（仅展示；执行时主进程重新解析）。 */
+  updateCommand?: string;
 }
 
 /** 升级计划（确认弹窗展示用）。真正执行时主进程会重新解析一遍 ——
  *  **绝不信任渲染层回传的命令或包名**（防命令注入面扩大）。 */
 export interface EngineCliUpdatePlan {
   engine: EngineId;
-  package: string;
+  /** 执行方式：npm 全局安装 / 引擎自带更新器。 */
+  method: 'npm' | 'self';
+  package?: string;
   from?: string;
-  to: string;
-  /** npm `--prefix` 目标（= 锚定到的 npm 全局根）。 */
-  prefix: string;
-  /** 包根绝对路径（…/node_modules/<package>）。 */
-  packageRoot: string;
+  /** 目标版本；自带更新器没有 check 能力时为空（由更新器自行判断）。 */
+  to?: string;
+  /** npm `--prefix` 目标（= 锚定到的 npm 全局根）；self 形态为空。 */
+  prefix?: string;
+  /** 包根绝对路径（…/node_modules/<package>）；self 形态为空。 */
+  packageRoot?: string;
   /** 将执行的命令（仅展示）。 */
   command: string;
 }
@@ -3159,9 +3170,17 @@ export interface EngineCliUpdateResult {
   from?: string;
   to?: string;
   /** 失败类别：busy 忙闸拒绝 / not-upgradable 位置不可升级 / not-outdated 已最新 /
-   *  npm-failed 安装失败 / version-unchanged 命令成功但版本未变（被别处遮蔽）。 */
-  code?: 'busy' | 'not-upgradable' | 'not-outdated' | 'npm-failed' | 'version-unchanged';
-  /** 失败详情（npm 输出末尾若干行，或主进程已本地化的原因）。 */
+   *  npm-failed npm 安装失败 / updater-failed 自带更新器失败 / updater-manual
+   *  更新器要求手动升级 / version-unchanged 命令成功但版本未变（被别处遮蔽）。 */
+  code?:
+    | 'busy'
+    | 'not-upgradable'
+    | 'not-outdated'
+    | 'npm-failed'
+    | 'updater-failed'
+    | 'updater-manual'
+    | 'version-unchanged';
+  /** 失败详情（npm/更新器输出末尾若干行，或主进程已本地化的原因）。 */
   message?: string;
   /** 已入队等空闲（引擎忙）。UI 显示「N 个对话结束后自动升级」并给取消入口。 */
   queued?: boolean;

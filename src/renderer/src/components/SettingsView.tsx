@@ -141,7 +141,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'pricingInvalid', 'pricingTimezoneBeijing', 'pricingTimezoneUtc',
   ],
   about: ['settingsAbout', 'aboutText', 'onboardingReplay'],
-  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliStateOutdated', 'cliSectionHint'],
+  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliCheckAndUpdate', 'cliStateOutdated', 'cliStateDelegated', 'cliDialogUpdater', 'cliDialogSelfUpdater', 'cliDialogLatestByUpdater', 'cliSectionHint'],
   tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',

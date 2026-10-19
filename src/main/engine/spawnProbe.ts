@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { killEngineTree } from './killTree';
+import { awaitEngineTreeExit, killEngineTree } from './killTree';
 
 /**
  * 异步 CLI 探测 — 与 spawnSync 相同用途（跑 --version / auth status 等短命令），
@@ -30,6 +30,8 @@ export function spawnProbe(spec: SpawnProbeSpec, timeoutMs: number): Promise<Spa
       windowsHide: true,
       env: spec.env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      // POSIX：独立进程组，超时才能连同更新器再 spawn 的孙进程一起杀。
+      detached: process.platform !== 'win32',
     });
     let stdout = '';
     let stderr = '';
@@ -44,8 +46,11 @@ export function spawnProbe(spec: SpawnProbeSpec, timeoutMs: number): Promise<Spa
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killEngineTree(child);
-      finish({ status: null });
+      killEngineTree(child, { group: process.platform !== 'win32' });
+      // 超时不能「发完 kill 就 resolve」：更新器可能仍在写 CLI 文件，调用方一释放
+      // 锁就会重试/再起一个更新器。等进程真正退出（或 3s 硬上限）再结算。
+      // 给 SIGKILL 留出余量（killEngineTree 的宽限是 3s）。
+      void awaitEngineTreeExit(child, 4_000).then(() => finish({ status: null }));
     }, timeoutMs);
     timer.unref?.();
 

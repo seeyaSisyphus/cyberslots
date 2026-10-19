@@ -16,6 +16,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import { newestNpmPackage } from '../npmGlobal';
 import { resolveSystemNode } from '../systemNode';
 
@@ -25,6 +26,8 @@ export interface SpawnSpec {
   /** Human-readable description for logs/diagnostics. */
   label: string;
   shell?: boolean;
+  /** 安装形态（升级定位用，不参与 spawn）；各 resolver 统一产出。 */
+  installType?: CliInstallType;
 }
 
 export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): SpawnSpec {
@@ -33,7 +36,12 @@ export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): Spa
   const nodeRuntime = systemNode ?? process.execPath;
 
   if (explicit && existsSync(explicit)) {
-    return { command: nodeRuntime, args: [explicit, ...extraArgs], label: `node ${explicit}` };
+    return {
+      command: nodeRuntime,
+      args: [explicit, ...extraArgs],
+      label: `node ${explicit}`,
+      installType: classifyEntry(explicit),
+    };
   }
 
   // Pick the highest-version global npm install across every known npm root
@@ -41,10 +49,15 @@ export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): Spa
   const managed = newestNpmPackage('@moonshot-ai/kimi-code');
   const entry = managed ? join(managed.packageRoot, 'dist', 'main.mjs') : undefined;
   if (entry && existsSync(entry)) {
-    return { command: nodeRuntime, args: [entry, ...extraArgs], label: `node ${entry} (${managed!.version})` };
+    return {
+      command: nodeRuntime,
+      args: [entry, ...extraArgs],
+      label: `node ${entry} (${managed!.version})`,
+      installType: 'npm',
+    };
   }
   // Last resort — PATH shim via shell (works when npm bin dir is on PATH).
-  return { command: 'kimi', args: extraArgs, label: 'kimi (PATH)', shell: true };
+  return { command: 'kimi', args: extraArgs, label: 'kimi (PATH)', shell: true, installType: 'path' };
 }
 
 /** Env for spawned kimi processes:

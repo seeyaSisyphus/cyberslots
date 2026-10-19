@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { SpawnSpec } from '../kimi/resolveKimi';
+import { classifyEntry } from '../cliInstallType';
 import { newestNpmPackage } from '../npmGlobal';
 
 export interface CodexSpawnSpec extends SpawnSpec {
@@ -40,9 +41,20 @@ export function resolveCodexCli(extraArgs: string[], explicitEntry?: string): Co
   if (explicit && existsSync(explicit)) {
     const vendor = resolveVendorExe(explicit);
     if (vendor) {
-      return { command: vendor.exe, args: extraArgs, label: vendor.exe, managedRoot: vendor.managedRoot };
+      return {
+        command: vendor.exe,
+        args: extraArgs,
+        label: vendor.exe,
+        managedRoot: vendor.managedRoot,
+        installType: classifyEntry(vendor.exe),
+      };
     }
-    return { command: process.execPath, args: [explicit, ...extraArgs], label: `node ${explicit}` };
+    return {
+      command: process.execPath,
+      args: [explicit, ...extraArgs],
+      label: `node ${explicit}`,
+      installType: classifyEntry(explicit),
+    };
   }
 
   // Pick the highest-version global npm install across every known npm root.
@@ -56,11 +68,17 @@ export function resolveCodexCli(extraArgs: string[], explicitEntry?: string): Co
         args: extraArgs,
         label: `${vendor.exe} (${managed!.version})`,
         managedRoot: vendor.managedRoot,
+        installType: 'npm',
       };
     }
-    return { command: process.execPath, args: [entry, ...extraArgs], label: `node ${entry} (${managed!.version})` };
+    return {
+      command: process.execPath,
+      args: [entry, ...extraArgs],
+      label: `node ${entry} (${managed!.version})`,
+      installType: 'npm',
+    };
   }
-  return { command: 'codex', args: extraArgs, label: 'codex (PATH)', shell: true };
+  return { command: 'codex', args: extraArgs, label: 'codex (PATH)', shell: true, installType: 'path' };
 }
 
 /** Env for spawned codex processes: Electron-as-Node；不再覆盖

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
  * EngineCliVersionSection 渲染回归 —— 钉住三条呈现纪律：
- *  ① 只对 `outdated` 给升级按钮；`ahead`（抢先通道）**绝不**给（点了必然「版本未变」）；
+ *  ① 只对 `outdated` / `delegated` 给升级按钮；`ahead`（抢先通道）**绝不**给
+ *     （点了必然「版本未变」）；
  *  ② 不可升级的引擎（原生安装 / 非 npm 全局根 / 源码树）如实展示原因，不是把按钮藏起来；
  *  ③ 升级失败**就地**展示详情且不自动消失（配重试）。
  *
@@ -57,8 +58,8 @@ async function clickText(text: string): Promise<void> {
   });
 }
 
-/** 「升级」按钮是否存在 —— **按按钮判定而非文本**：区块提示语里本来就含「升级」二字，
- *  用 textContent 判会永远命中（写这个断言时实测踩到）。 */
+/** npm「升级」按钮是否存在 —— **按按钮判定而非文本**：区块提示语里本来就含「升级」
+ *  二字，用 textContent 判会永远命中。注意：delegated 行是「检查并更新」，不在此列。 */
 function hasUpdateButton(): boolean {
   return [...container.querySelectorAll('button')].some((b) => (b.textContent ?? '').trim() === '升级');
 }
@@ -69,7 +70,12 @@ beforeEach(() => {
   root = createRoot(container);
   updateMock = vi.fn(async () => ({ ok: true, engine: 'kimi' }));
   cancelMock = vi.fn(async () => true);
-  useChatStore.setState({ refreshEngineConfigs: (async () => ({})) as never, language: 'zh' } as never);
+  const state = useChatStore.getState();
+  useChatStore.setState({
+    ...state,
+    settings: { ...(state.settings ?? {}), language: 'zh' },
+    refreshEngineConfigs: (async () => ({})) as never,
+  } as never);
 });
 
 afterEach(() => {
@@ -138,6 +144,70 @@ describe('EngineCliVersionSection：状态呈现', () => {
     const text = await renderSection();
     expect(text).toContain('DeepSeek Harness');
     expect(hasUpdateButton()).toBe(false);
+  });
+
+  it('delegated（原生/PATH 自带更新器）→ 给「检查并更新」入口，弹窗如实说明由更新器决定', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'omp',
+          state: 'delegated',
+          channel: 'native',
+          current: '18.2.8',
+          updateMethod: 'self',
+          updateCommand: '"C:/Users/x/AppData/Local/omp/omp.exe" update',
+          anchorEntry: 'C:/Users/x/AppData/Local/omp/omp.exe',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect(text).toContain('可委托更新');
+    // 不是 npm 链路的「升级」按钮，而是显式的委托入口。
+    expect(hasUpdateButton()).toBe(false);
+    await clickText('检查并更新');
+    const dialogEl = container.querySelector('[role="dialog"]');
+    const dialog = dialogEl?.textContent ?? '';
+    expect(dialog).toContain('更新器');
+    expect(dialog).toContain('引擎自带更新器');
+    expect(dialog).toContain('由更新器决定');
+    expect(dialog).toContain('目标位置');
+    expect(dialog).toContain('C:/Users/x/AppData/Local/omp/omp.exe');
+    expect(dialog).toContain('将执行');
+    expect(dialog).toContain('update');
+    expect(dialog).toContain('运行引擎自带的更新器');
+    // 标签与值必须成对出现，避免「路径只是碰巧出现在命令行」的假绿。
+    const rowTexts = [...(dialogEl?.querySelectorAll('div') ?? [])].map((d) => d.textContent ?? '');
+    expect(rowTexts.some((t) => t.includes('更新器') && t.includes('引擎自带更新器'))).toBe(true);
+    expect(
+      rowTexts.some((t) => t.includes('目标位置') && t.includes('C:/Users/x/AppData/Local/omp/omp.exe')),
+    ).toBe(true);
+    // 未确认前不得调用（破坏性操作绝不误放行）。
+    expect(updateMock).not.toHaveBeenCalled();
+    await clickText('确认升级');
+    expect(updateMock).toHaveBeenCalledWith('omp');
+  });
+
+  it('delegated PATH 无锚点时，目标位置显示 PATH 解析说明（不是「—」）', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'omp',
+          state: 'delegated',
+          channel: 'path',
+          current: '18.2.8',
+          updateMethod: 'self',
+          updateCommand: 'omp update',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await clickText('检查并更新');
+    const dialog = container.querySelector('[role="dialog"]')?.textContent ?? '';
+    expect(dialog).toContain('PATH 解析（命令名）');
   });
 
   it('updating 中的引擎显示升级中且不可重复点', async () => {
@@ -251,8 +321,10 @@ describe('EngineCliVersionSection：升级交互', () => {
     expect(text).toContain('重试');
   });
 
-  it('忙 → 主进程回 queued，**不报错**（既非成功也非失败，重拉后显示排队中）', async () => {
-    updateMock.mockResolvedValueOnce({ ok: false, queued: true, engine: 'kimi', blockers: 2 });
+  it('失败卡「重试」先打开确认弹窗，不直接再跑更新器', async () => {
+    updateMock
+      .mockResolvedValueOnce({ ok: false, engine: 'kimi', code: 'npm-failed', message: 'npm ERR! EPERM' })
+      .mockResolvedValueOnce({ ok: true, engine: 'kimi' });
     installApi({
       versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0', package: 'p', anchorRoot: 'C:/g' })],
       updating: [],
@@ -261,8 +333,56 @@ describe('EngineCliVersionSection：升级交互', () => {
     await renderSection();
     await clickText('升级');
     await clickText('确认升级');
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    await clickText('重试');
+    // 只打开确认弹窗，不直接调用。
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(container.textContent ?? '').toContain('升级引擎 CLI');
+    await clickText('确认升级');
+    expect(updateMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('重算后发现已最新（not-outdated）→ 中性收口，不挂红色失败卡', async () => {
+    updateMock.mockResolvedValueOnce({
+      ok: false,
+      engine: 'omp',
+      code: 'not-outdated',
+      message: '该引擎已是最新版本',
+    });
+    installApi({
+      versions: [base({ engine: 'omp', state: 'delegated', channel: 'native', current: '18.2.8' })],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await clickText('检查并更新');
+    await clickText('确认升级');
+    expect(updateMock).toHaveBeenCalledWith('omp');
     const text = container.textContent ?? '';
-    // 入队不是失败：不得出现失败卡片。
     expect(text).not.toContain('升级失败');
+  });
+
+  it('忙 → 主进程回 queued，**不报错**，重拉后显示排队中', async () => {
+    updateMock.mockResolvedValueOnce({ ok: false, queued: true, engine: 'kimi', blockers: 2 });
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0', package: 'p', anchorRoot: 'C:/g' })],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    // 重拉后主进程会回 queued 快照；让第二次 engineCliVersionsGet 返回排队态。
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet =
+      vi.fn(async () => ({
+        versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0', package: 'p', anchorRoot: 'C:/g' })],
+        updating: [],
+        queued: ['kimi'],
+      }));
+    await clickText('升级');
+    await clickText('确认升级');
+    const text = container.textContent ?? '';
+    // 入队不是失败：不得出现失败卡片；重拉后必须显示排队中。
+    expect(text).not.toContain('升级失败');
+    expect(text).toContain('排队中');
+    expect(text).toContain('取消排队');
   });
 });

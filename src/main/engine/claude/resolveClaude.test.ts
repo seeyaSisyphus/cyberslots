@@ -1,10 +1,15 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { readClaudeAliasModelMap, resolveClaudeActualModelId, resolveClaudeCustomModelId } from './resolveClaude';
+import {
+  readClaudeAliasModelMap,
+  resolveClaudeActualModelId,
+  resolveClaudeCli,
+  resolveClaudeCustomModelId,
+} from './resolveClaude';
 
 // resolveClaude 读 ~/.claude/settings.json：单测必须注入临时 HOME，
 // 不能依赖开发机上的真实配置（会随用户映射漂移）。
@@ -117,5 +122,47 @@ describe('readClaudeAliasModelMap', () => {
     for (const alias of ['default', 'sonnet', 'opus', 'haiku', 'fable', 'custom']) {
       expect(resolveClaudeActualModelId(alias)).toBe(map[alias]?.actualId ?? alias);
     }
+  });
+});
+
+describe('resolveClaudeCli — 安装形态（升级定位用）', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cs-claude-install-'));
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('npm 包布局（node_modules/.../cli.js）→ installType npm', () => {
+    const entry = join(root, 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js');
+    mkdirSync(dirname(entry), { recursive: true });
+    writeFileSync(entry, '// stub');
+    const spec = resolveClaudeCli([], entry);
+    expect(spec.installType).toBe('npm');
+    expect(spec.command).toBe(process.execPath);
+  });
+
+  it('npm 2.x 包布局（node_modules/.../bin/claude.exe）→ installType npm', () => {
+    // 2.x 的 bin 文件名在所有平台都是 claude.exe（POSIX 下是 ELF）。
+    const exe = join(root, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    mkdirSync(dirname(exe), { recursive: true });
+    writeFileSync(exe, '');
+    const spec = resolveClaudeCli([], exe);
+    expect(spec.installType).toBe('npm');
+    expect(spec.command).toBe(exe);
+  });
+
+  it('原生 exe 路径（不在 node_modules 下）→ installType native', () => {
+    const exe = join(root, 'Programs', 'claude', 'claude.exe');
+    mkdirSync(dirname(exe), { recursive: true });
+    writeFileSync(exe, '');
+    const spec = resolveClaudeCli([], exe);
+    expect(spec.installType).toBe('native');
+    expect(spec.command).toBe(exe);
+  });
+
+  it('裸命令名（PATH 形态）→ installType path', () => {
+    const spec = resolveClaudeCli([], 'cc-not-a-real-file');
+    expect(spec.installType).toBe('path');
+    expect(spec.shell).toBe(true);
   });
 });

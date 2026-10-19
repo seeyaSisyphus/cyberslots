@@ -2,16 +2,18 @@
  * engineCliUpdate 单测 —— 锚定判定、状态机与升级执行的回归锚点。
  *
  * 分工：**真机形态**（本机 npm 布局、registry 镜像、真实包根）由
- * `scripts/probe-engine-cli-update.mjs` 覆盖（48 项断言）；本文件钉纯逻辑与
- * 状态机分支 —— 尤其是那些「真机上恰好不会同时出现」的形态（非 npm 全局根、
- * 原生安装、源码树、抢先通道、忙闸拒绝）。
+ * `scripts/probe-engine-cli-update.mjs` 覆盖；本文件钉纯逻辑与状态机分支 ——
+ * 尤其是那些「真机上恰好不会同时出现」的形态（非 npm 全局根、原生安装、
+ * 源码树、抢先通道、忙闸排队、omp/omp-rpc 共享二进制）。
  *
- * 重点钉住的三条契约：
+ * 重点钉住的契约：
  *  ① **只升级本程序实际在用的那一份**：锚定到非 npm 全局根时判 unmanaged 拒绝执行
- *    （退回裸 `npm i -g` 会另装一份，要么被遮蔽要么顶替）；
+ *    （退回裸 `npm i -g` 会另装一份，要么被遮蔽要么顶替）；原生/PATH 形态只运行
+ *    解析结果指向的那个 CLI 自带的更新器。
  *  ② **抢先通道不误报**：current > latest 判 ahead 且不给升级计划（否则点了升级
- *    得到「版本未变」的永久误报）；
- *  ③ **忙闸拒绝而非排队**：有在跑会话时直接拒绝，且**不得**触碰停进程/安装。
+ *    得到「版本未变」的永久误报）。
+ *  ③ **忙则排队**：有在跑会话时入队，且**不得**触碰停进程/更新器；omp 与 omp-rpc
+ *    共享同一二进制，任一家族成员在跑都不能动 exe。
  */
 
 import { describe, expect, it, vi, beforeEach } from 'vitest';
@@ -31,6 +33,7 @@ import {
   runEngineCliUpdate,
   setEngineCliUpdateOutcomeListener,
   packageFromShimText,
+  parseOmpUpdateCheck,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
 
@@ -148,6 +151,54 @@ describe('packageFromShimText — 从 npm shim 文本反查包名', () => {
   });
 });
 
+describe('parseOmpUpdateCheck — 原生频道的检查真源', () => {
+  it('有新版：当前/目标都从更新器输出取（不是 npm registry）', () => {
+    expect(parseOmpUpdateCheck('Current version: 18.8.7\nNew version available: 18.12.2\n')).toEqual({
+      current: '18.8.7',
+      latest: '18.12.2',
+      hasUpdate: true,
+    });
+  });
+
+  it('已最新：输出 Already up to date → hasUpdate false', () => {
+    expect(parseOmpUpdateCheck('Current version: 18.12.2\nAlready up to date.\n')).toEqual({
+      current: '18.12.2',
+      latest: '18.12.2',
+      hasUpdate: false,
+    });
+  });
+
+  it('剥掉 ANSI 颜色后再匹配', () => {
+    expect(
+      parseOmpUpdateCheck('\u001b[2mCurrent version: 1.0.0\u001b[0m\n\u001b[36mNew version available: 2.0.0\u001b[0m\n'),
+    ).toEqual({ current: '1.0.0', latest: '2.0.0', hasUpdate: true });
+  });
+
+  it('容忍 v 前缀（只保留裸版本号）', () => {
+    expect(parseOmpUpdateCheck('Current version: v1.0.0\nNew version available: v2.0.0')).toEqual({
+      current: '1.0.0',
+      latest: '2.0.0',
+      hasUpdate: true,
+    });
+  });
+
+  it('认不出返回 undefined（不编造目标）', () => {
+    expect(parseOmpUpdateCheck('GitHub API rate limited')).toBeUndefined();
+  });
+
+  it('否定句（Not up to date）不得误判成已最新', () => {
+    expect(parseOmpUpdateCheck('Not up to date')).toBeUndefined();
+  });
+
+  it('真机状态符号（✔ Already up to date）必须识别为已最新', () => {
+    expect(parseOmpUpdateCheck('Current version: 18.12.2\n✔ Already up to date\n')).toEqual({
+      current: '18.12.2',
+      latest: '18.12.2',
+      hasUpdate: false,
+    });
+  });
+});
+
 describe('computeEngineCliPlan — 状态判定', () => {
   it('落后 → outdated 且给出计划（from/to/prefix/packageRoot）', async () => {
     primeLatest('2.0.0');
@@ -217,38 +268,240 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toBeUndefined();
   });
 
-  it('PATH 形态且找不到 shim → unmanaged（说不清升级目标就不动）', async () => {
+  it('PATH 形态且找不到 npm shim → delegated（委托自带更新器，不再死胡同）', async () => {
     primeLatest('9.9.9');
-    resolveStub.omp = { command: 'omp', args: [], shell: true };
-    const { info, plan } = await computeEngineCliPlan({ engine: 'omp', settings, currentVersion: '1.0.0', force: true });
+    resolveStub.omp = { command: 'omp', args: [], shell: true, installType: 'path' };
+    const { info, plan, exec } = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('delegated');
+    expect(info.channel).toBe('path');
+    expect(info.updateMethod).toBe('self');
+    expect(info.updateCommand).toBe('omp update');
+    expect(plan).toMatchObject({ method: 'self', from: '1.0.0' });
+    // PATH 形态必须保留 resolver 的 shell 开关，否则 Windows 上裸命令名起不来。
+    expect(exec).toMatchObject({ method: 'self', command: 'omp', args: ['update'], shell: true });
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('PATH 形态且没有版本读数 → unmanaged（不谎报「未安装」，也不贸然升级）', async () => {
+    resolveStub.opencode = { command: 'opencode', args: [], shell: true, installType: 'path' };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'opencode',
+      settings,
+      currentVersion: undefined,
+      force: true,
+    });
     expect(info.state).toBe('unmanaged');
     expect(info.channel).toBe('path');
+    expect(info.reason).toBeTruthy();
     expect(plan).toBeUndefined();
   });
 
-  it('omp 原生 exe 安装 → unmanaged/native 且文案如实（不误报「经 PATH 解析」）', async () => {
+  it('自定义 JS 入口（源码检出）→ unmanaged，不把用户 checkout 交给它自己的 update', async () => {
+    resolveStub.claude = {
+      command: process.execPath,
+      args: ['/home/x/src/claude-code/cli.js'],
+      installType: 'native',
+    };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'claude',
+      settings,
+      currentVersion: '2.1.296',
+      force: true,
+    });
+    expect(info.state).toBe('unmanaged');
+    expect(info.reason).toContain('JS');
+    expect(plan).toBeUndefined();
+  });
+
+  it('绝对 .cmd shim（自定义 claudeCliPath）→ 反查 npm 全局根，仍走 npm 链路', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cli-shim-'));
+    try {
+      const prefix = join(tmp, 'npm-global');
+      const nodeModules = join(prefix, 'node_modules');
+      const pkgRoot = join(nodeModules, '@anthropic-ai', 'claude-code');
+      mkdirSync(join(pkgRoot, 'bin'), { recursive: true });
+      writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({ version: '2.1.296' }));
+      const shim = join(prefix, 'claude.cmd');
+      writeFileSync(
+        shim,
+        '"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.js" %*',
+      );
+      npmRoots.value = [nodeModules];
+      primeNpm(prefix);
+      primeLatest('2.2.0');
+      resolveStub.claude = { command: shim, args: [], installType: 'path' };
+      const { info, plan } = await computeEngineCliPlan({
+        engine: 'claude',
+        settings,
+        currentVersion: '2.1.296',
+        force: true,
+      });
+      expect(info.state).toBe('outdated');
+      expect(info.channel).toBe('npm');
+      expect(plan?.method).toBe('npm');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('omp 原生 exe 安装 → 以自带更新器 check 为准（目标不取 npm registry）', async () => {
     // 2026-10-14 事故：omp 官方 Windows 安装器落 %LOCALAPPDATA%\omp\omp.exe（原生分发，
-    // 走自带更新器），旧逻辑锚定失败后落「经 PATH 解析」的误导文案 —— 必须按原生安装如实报。
+    // 走自带更新器）。2026-10-19 起不再只报「手动」：check 输出决定是否有新版与目标版本，
+    // 且**绝不**用 npm registry 的 latest 当原生频道目标。
     primeLatest('9.9.9');
     resolveStub.omp = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       label: 'omp (native)',
-      installType: 'native-exe',
+      installType: 'native',
     };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'Current version: 18.2.8\nNew version available: 18.12.2\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const { info, plan, exec } = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: '18.2.8',
+      force: true,
+    });
+    expect(info.state).toBe('outdated');
+    expect(info.channel).toBe('native');
+    expect(info.latest).toBe('18.12.2');
+    expect(info.updateMethod).toBe('self');
+    expect(info.anchorEntry).toBe('C:/Users/x/AppData/Local/omp/omp.exe');
+    expect(plan).toMatchObject({ method: 'self', from: '18.2.8', to: '18.12.2' });
+    expect(exec).toMatchObject({
+      method: 'self',
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: ['update'],
+    });
+    // 关键：原生频道不查 npm registry（两条分发不一定同源）。
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('omp 原生安装 check 显示已最新 → current 且不给计划', async () => {
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'Current version: 18.12.2\nAlready up to date.\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: '18.12.2',
+      force: true,
+    });
+    expect(info.state).toBe('current');
+    expect(plan).toBeUndefined();
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('自带更新器 check 成功结果按 TTL 过期（不是永久缓存）', async () => {
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    spawnProbeStub.fn.mockResolvedValue({
+      status: 0,
+      stdout: 'Current version: 1.0.0\nNew version available: 2.0.0\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const input = { engine: 'omp' as const, settings, currentVersion: '1.0.0', force: false };
+    await computeEngineCliPlan(input);
+    await computeEngineCliPlan(input);
+    expect(spawnProbeStub.fn).toHaveBeenCalledTimes(1);
+    const now = Date.now();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
+    try {
+      await computeEngineCliPlan(input);
+      expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('omp 原生安装 check 失败 → delegated（仍可显式委托更新）', async () => {
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    spawnProbeStub.fn.mockResolvedValueOnce({ status: 1, stdout: '', stderr: 'rate limited', timedOut: false });
     const { info, plan } = await computeEngineCliPlan({
       engine: 'omp',
       settings,
       currentVersion: '18.2.8',
       force: true,
     });
-    expect(info.state).toBe('unmanaged');
+    expect(info.state).toBe('delegated');
+    expect(plan?.method).toBe('self');
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+    // 必须真的跑了 check（否则「跳过 check」也会得到 delegated，测试会假绿）。
+    expect(spawnProbeStub.fn).toHaveBeenCalledWith(
+      expect.objectContaining({ args: ['update', '--check'] }),
+      expect.any(Number),
+    );
+  });
+
+  it('claude 原生安装 → delegated/native 且执行 claude update（不再误报「经 PATH 解析」）', async () => {
+    resolveStub.claude = {
+      command: 'C:/Users/x/.local/bin/claude.exe',
+      args: [],
+      installType: 'native',
+    };
+    const { info, plan, exec } = await computeEngineCliPlan({
+      engine: 'claude',
+      settings,
+      currentVersion: '2.1.296',
+      force: true,
+    });
+    expect(info.state).toBe('delegated');
     expect(info.channel).toBe('native');
-    expect(plan).toBeUndefined();
-    // latest 仍照查 registry（同项目的 npm 分发版本）：用户能看到「有新版、需手动升」。
-    expect(info.latest).toBe('9.9.9');
-    expect(info.reason).toContain('原生安装');
-    expect(info.reason).not.toContain('PATH');
+    expect(info.reason).toBeUndefined();
+    expect(info.updateMethod).toBe('self');
+    expect(plan).toMatchObject({ method: 'self', from: '2.1.296' });
+    expect(exec).toMatchObject({ method: 'self', command: 'C:/Users/x/.local/bin/claude.exe', args: ['update'] });
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('opencode install script 原生/PATH 形态 → delegated 且执行 opencode upgrade', async () => {
+    resolveStub.opencode = { command: '/home/x/.opencode/bin/opencode', args: [], installType: 'native' };
+    const native = await computeEngineCliPlan({
+      engine: 'opencode',
+      settings,
+      currentVersion: '2.0.26',
+      force: true,
+    });
+    expect(native.info.state).toBe('delegated');
+    expect(native.info.channel).toBe('native');
+    expect(native.exec).toMatchObject({ command: '/home/x/.opencode/bin/opencode', args: ['upgrade'] });
+
+    resolveStub.opencode = { command: 'opencode', args: [], shell: true, installType: 'path' };
+    const path = await computeEngineCliPlan({
+      engine: 'opencode',
+      settings,
+      currentVersion: '2.0.26',
+      force: true,
+    });
+    expect(path.info.state).toBe('delegated');
+    expect(path.info.channel).toBe('path');
+    expect(path.plan?.method).toBe('self');
   });
 
   it('dsh 完全不参与本功能（未发稳定版 → 无 spec → 不给计划，也不打 registry）', async () => {
@@ -341,12 +594,32 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
   });
 
   it('不可升级位置 → not-upgradable', async () => {
-    primeLatest('9.9.9');
-    resolveStub.kimi = { command: 'kimi', args: [], shell: true };
+    // antigravity 是 nativeOnly（冻结、无自带更新器）：任何情况下都不给计划。
     const d = deps({ readCurrent: async () => '1.0.0' });
-    const res = await runEngineCliUpdate('kimi', settings, d);
+    const res = await runEngineCliUpdate('antigravity', settings, d);
     expect(res.ok).toBe(false);
     expect(res.code).toBe('not-upgradable');
+  });
+
+  it('unknown / not-installed 不得伪装成 not-outdated（否则 UI 会静默吞掉原因）', async () => {
+    // registry 失败 → unknown。
+    primeLatest(undefined, false);
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const unknown = await runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({ readCurrent: async () => '1.0.0' }),
+    );
+    expect(unknown.code).toBe('not-upgradable');
+
+    // PATH 形态且没有版本读数 → unmanaged。
+    resolveStub.opencode = { command: 'opencode', args: [], shell: true, installType: 'path' };
+    const notInstalled = await runEngineCliUpdate(
+      'opencode',
+      settings,
+      deps({ readCurrent: async () => undefined }),
+    );
+    expect(notInstalled.code).toBe('not-upgradable');
   });
 
   it('成功路径：停引擎 → npm 锚定安装 → 校验版本', async () => {
@@ -367,6 +640,180 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res).toMatchObject({ ok: true, engine: 'kimi', from: '1.0.0', to: '2.0.0' });
     // 停引擎必须发生在 npm 之前（Windows 文件锁：引擎持 exe 句柄时 npm 写不进去）。
     expect(order).toEqual(['stop', 'npm']);
+  });
+
+  it('委托更新成功路径：check → 停引擎 → 自带更新器 → 校验版本', async () => {
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    const order: string[] = [];
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      if (spec.args.includes('--check')) {
+        order.push('check');
+        return {
+          status: 0,
+          stdout: 'Current version: 1.0.0\nNew version available: 2.0.0\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
+      order.push('update');
+      return { status: 0, stdout: 'Updated', stderr: '', timedOut: false };
+    });
+    const stopEngine = vi.fn(async (e: string) => {
+      order.push(`stop:${e}`);
+    });
+    // 第一次读（算计划）是旧版本，第二次读（校验）是新版本。
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent });
+    const res = await runEngineCliUpdate('omp', settings, d);
+    expect(res).toMatchObject({ ok: true, engine: 'omp', from: '1.0.0', to: '2.0.0' });
+    // check 只读不安装，可以在停引擎之前；真正执行更新器必须在停引擎之后。
+    // omp 与 omp-rpc 共享 exe：两家都要停。
+    expect(order).toEqual(['check', 'stop:omp', 'stop:omp-rpc', 'update']);
+    expect(stopEngine).toHaveBeenCalledWith('omp');
+    expect(stopEngine).toHaveBeenCalledWith('omp-rpc');
+    const updateSpec = spawnProbeStub.fn.mock.calls.at(-1)![0] as {
+      command: string;
+      args: string[];
+      env: NodeJS.ProcessEnv;
+    };
+    expect(updateSpec.command).toBe('C:/Users/x/AppData/Local/omp/omp.exe');
+    expect(updateSpec.args).toEqual(['update']);
+    // omp update 按 PATH 反查自身二进制：必须把解析到的 exe 目录前置。
+    const pathKey = Object.keys(updateSpec.env).find((k) => k.toLowerCase() === 'path')!;
+    expect(updateSpec.env[pathKey]!.startsWith('C:/Users/x/AppData/Local/omp')).toBe(true);
+  });
+
+  it('omp-rpc 在跑也算 omp 忙（共享 exe）：入队且不停任何进程', async () => {
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({
+      gate: {
+        busySessions: (e) => (e === 'omp-rpc' ? 1 : 0),
+        stopEngine,
+      },
+      readCurrent: async () => '18.2.8',
+    });
+    const res = await runEngineCliUpdate('omp', settings, d);
+    expect(res.queued).toBe(true);
+    expect(res.blockers).toBe(1);
+    expect(stopEngine).not.toHaveBeenCalled();
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('没有 check 能力的原生安装：直接委托更新器，版本不变也算成功（它自己知道是否已最新）', async () => {
+    resolveStub.claude = {
+      command: 'C:/Users/x/.local/bin/claude.exe',
+      args: [],
+      installType: 'native',
+    };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'Claude Code is up to date',
+      stderr: '',
+      timedOut: false,
+    });
+    // 版本未变：没有 check 目标时不得误报 version-unchanged。
+    const readCurrent = vi.fn(async () => '2.1.296');
+    const res = await runEngineCliUpdate('claude', settings, deps({ readCurrent }));
+    expect(res).toMatchObject({ ok: true, engine: 'claude', from: '2.1.296', to: '2.1.296' });
+    const updateSpec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[] };
+    expect(updateSpec.command).toBe('C:/Users/x/.local/bin/claude.exe');
+    expect(updateSpec.args).toEqual(['update']);
+  });
+
+  it('没有 check 目标但更新器明确要求手动升级 → updater-manual（不谎报成功）', async () => {
+    resolveStub.kimi = { command: '/opt/homebrew/bin/kimi', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'To update manually, run: brew upgrade kimi\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '2.1.1' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('updater-manual');
+    expect(res.message).toContain('manually');
+  });
+
+  it('没有版本读数时，更新器明确要求手动升级仍报 updater-manual（不静默成功）', async () => {
+    resolveStub.claude = { command: 'C:/Users/x/.local/bin/claude.exe', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'Updates are disabled by your administrator. Please upgrade manually.\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const res = await runEngineCliUpdate(
+      'claude',
+      settings,
+      deps({ readCurrent: async () => undefined }),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('updater-manual');
+    expect(res.message).toContain('disabled');
+  });
+
+  it('启动失败（spawn ENOENT）→ 回传 res.error 而不是「退出码 null」', async () => {
+    resolveStub.kimi = { command: '/missing/kimi', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      error: 'spawn /missing/kimi ENOENT',
+    });
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '2.1.1' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('updater-failed');
+    expect(res.message).toContain('ENOENT');
+  });
+
+  it('自带更新器非 0 退出 → updater-failed 且回传输出尾部', async () => {
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    spawnProbeStub.fn
+      .mockResolvedValueOnce({
+        status: 0,
+        stdout: 'Current version: 1.0.0\nNew version available: 2.0.0\n',
+        stderr: '',
+        timedOut: false,
+      })
+      .mockResolvedValueOnce({ status: 1, stdout: '', stderr: 'download failed\nsha mismatch', timedOut: false });
+    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('updater-failed');
+    expect(res.message).toContain('sha mismatch');
+  });
+
+  it('自带更新器超时 → updater-failed（不悬挂）', async () => {
+    resolveStub.omp = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    spawnProbeStub.fn
+      .mockResolvedValueOnce({
+        status: 0,
+        stdout: 'Current version: 1.0.0\nNew version available: 2.0.0\n',
+        stderr: '',
+        timedOut: false,
+      })
+      .mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true });
+    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('updater-failed');
+    expect(res.message).toBeTruthy();
   });
 
   it('npm 非 0 退出 → npm-failed 且回传 stderr 末尾', async () => {
@@ -446,6 +893,62 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('计划阶段（registry/check 在途）并发 → 第二次直接 busy，不重复停进程', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    let releaseFetch!: () => void;
+    fetchStub.fn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFetch = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
+            });
+        }),
+    );
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '1.0.0' });
+    const first = runEngineCliUpdate('kimi', settings, d);
+    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    const second = await runEngineCliUpdate('kimi', settings, d);
+    expect(second.code).toBe('busy');
+    expect(stopEngine).not.toHaveBeenCalled();
+    releaseFetch();
+    await first;
+  });
+
+  it('计划期间新起回合 → 停引擎前复查忙闸，改为排队（不打断新回合）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    let busy = 0;
+    let releaseFetch!: () => void;
+    fetchStub.fn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFetch = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
+            });
+        }),
+    );
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({
+      gate: { busySessions: () => busy, stopEngine },
+      readCurrent: async () => '1.0.0',
+    });
+    const first = runEngineCliUpdate('kimi', settings, d);
+    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    busy = 1;
+    releaseFetch();
+    const res = await first;
+    expect(res.queued).toBe(true);
+    expect(stopEngine).not.toHaveBeenCalled();
   });
 
   it('同引擎并发 → 第二次直接 busy（不重复停进程/安装）', async () => {

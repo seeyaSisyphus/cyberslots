@@ -16,6 +16,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { OpencodeConfigSnapshot } from '@shared/types';
+import { classifyEntry, type CliInstallType } from '../cliInstallType';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from '../npmGlobal';
 import { isOpencodeV2 } from './opencodeProtocol';
 
@@ -24,9 +25,15 @@ export interface OpencodeSpawnSpec {
   args: string[];
   label: string;
   shell?: boolean;
+  /** 安装形态（升级定位用，不参与 spawn）。 */
+  installType?: CliInstallType;
 }
 
-const OPENCODE_BIN = process.platform === 'win32' ? 'opencode.exe' : 'opencode';
+/** npm 包的 bin 文件名在**所有平台**都是 `opencode.exe`（v2 包实测：
+ *  Linux/macOS 下也是这个名字，只是 ELF/Mach-O 本体）。 */
+const NPM_BIN = 'opencode.exe';
+/** install script 的原生二进制名：POSIX 无扩展名，Windows 带 .exe。 */
+const NATIVE_BIN = process.platform === 'win32' ? 'opencode.exe' : 'opencode';
 
 /**
  * npm 包名候选（v2 在前）——`newestNpmPackage` 每次只查一个包名，这里逐个查并取
@@ -40,10 +47,23 @@ function globalExeCandidates(): string[] {
   const out: string[] = [];
   for (const root of roots) {
     for (const pkg of OPENCODE_PACKAGES) {
-      out.push(join(root, ...pkg.split('/'), 'bin', OPENCODE_BIN));
+      out.push(join(root, ...pkg.split('/'), 'bin', NPM_BIN));
     }
   }
   return out;
+}
+
+/** install script 的原生落点（不在 npm 全局根里，旧实现完全不认）。
+ *  官方脚本在 POSIX 装 `~/.opencode/bin/opencode`，Windows 装
+ *  `%USERPROFILE%\.opencode\bin\opencode.exe`；另兼容 `~/.local/bin` 与
+ *  `%LOCALAPPDATA%\opencode\bin` 这类用户级布局。 */
+function nativeExeCandidates(): string[] {
+  const home = homedir();
+  return [
+    join(home, '.opencode', 'bin', NATIVE_BIN),
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'opencode', 'bin', NATIVE_BIN) : undefined,
+    join(home, '.local', 'bin', NATIVE_BIN),
+  ].filter((p): p is string => !!p);
 }
 
 /** 跨两个包名取版本最高的全局安装。 */
@@ -60,22 +80,28 @@ function bestManagedInstall(): { packageRoot: string; version: string } | undefi
 export function resolveOpencodeCli(extraArgs: string[], explicitEntry?: string): OpencodeSpawnSpec {
   const explicit = explicitEntry?.trim();
   if (explicit && existsSync(explicit)) {
-    return { command: explicit, args: extraArgs, label: explicit };
+    return { command: explicit, args: extraArgs, label: explicit, installType: classifyEntry(explicit) };
   }
 
   // Pick the highest-version global npm install across every known npm root.
   const managed = bestManagedInstall();
-  const exe = managed ? join(managed.packageRoot, 'bin', OPENCODE_BIN) : undefined;
+  const exe = managed ? join(managed.packageRoot, 'bin', NPM_BIN) : undefined;
   if (exe && existsSync(exe)) {
-    return { command: exe, args: extraArgs, label: `${exe} (${managed!.version})` };
+    return { command: exe, args: extraArgs, label: `${exe} (${managed!.version})`, installType: 'npm' };
+  }
+  // install script 的原生落点：不在 npm 全局根，旧实现会直接落到 PATH 兜底
+  // （Electron 未继承 PATH 时甚至显示「未安装」）。
+  for (const bin of nativeExeCandidates()) {
+    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native' };
   }
   // PATH 兜底（shell 解析 opencode / opencode.cmd）。
-  return { command: 'opencode', args: extraArgs, label: 'opencode (PATH)', shell: true };
+  return { command: 'opencode', args: extraArgs, label: 'opencode (PATH)', shell: true, installType: 'path' };
 }
 
 /** CLI 是否可定位（不 spawn，纯文件存在性 + PATH 探测缓存）。 */
 export function opencodeInstalled(): boolean {
   if (globalExeCandidates().some((p) => existsSync(p))) return true;
+  if (nativeExeCandidates().some((p) => existsSync(p))) return true;
   return probeOpencodeVersion() !== undefined;
 }
 
@@ -147,7 +173,10 @@ function buildOpencodeSnapshot(version: string | undefined): OpencodeConfigSnaps
     // 当「未安装」会出现自相矛盾的状态——设置页写「未安装」而用户照样能开会话跑起来
     //（会话路径 `resolveOpencodeCli` 只看 exe 存在性、`rejectNonV2(undefined)` 还放行）。
     // 版本缺失时 UI 只显示状态、不显示版本号（`setInstalled ${version ?? ''}` 本就容忍空版本）。
-    snap.installed = version !== undefined || globalExeCandidates().some((p) => existsSync(p));
+    snap.installed =
+      version !== undefined ||
+      globalExeCandidates().some((p) => existsSync(p)) ||
+      nativeExeCandidates().some((p) => existsSync(p));
     snap.version = version;
     snap.cliPath = spec.shell ? undefined : spec.command;
     // 全局 opencode.json（~/.config/opencode）— 仅展示，永不写入。

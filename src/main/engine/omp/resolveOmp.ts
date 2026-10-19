@@ -19,10 +19,11 @@ import { join } from 'node:path';
 import type { OmpCatalog, OmpConfigSnapshot, OmpModelEntry } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import type { CliInstallType } from '../cliInstallType';
 import type { SpawnSpec } from '../kimi/resolveKimi';
 
 /** omp 安装形态：原生 exe（走自带更新器）/ npm+bun shim / PATH shell —— 升级目标定位用。 */
-export type OmpInstallType = 'native-exe' | 'npm-bun' | 'path-shell';
+export type OmpInstallType = CliInstallType;
 
 /** resolveOmpCli 产物：SpawnSpec + 安装形态。 */
 export interface OmpSpawnSpec extends SpawnSpec {
@@ -30,13 +31,15 @@ export interface OmpSpawnSpec extends SpawnSpec {
 }
 
 export function resolveOmpCli(extraArgs: string[], explicitPath?: string): OmpSpawnSpec {
+  const userBin = join(homedir(), '.local', 'bin', process.platform === 'win32' ? 'omp.exe' : 'omp');
   const candidates = [
     explicitPath,
     process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'omp', 'omp.exe') : undefined,
-    process.env.HOME ? join(process.env.HOME, '.local', 'bin', 'omp') : undefined,
+    // 用 homedir() 而不是 HOME：Windows 上 HOME 常缺失（或来自 Git Bash 的 POSIX 路径）。
+    userBin,
   ].filter((p): p is string => !!p);
   for (const bin of candidates) {
-    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native-exe' };
+    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native' };
   }
   // npm 安装形态（本机实测）：omp.cmd 依赖 bun.exe，Electron 环境只解析到
   // bun.cmd/bun.ps1；直接用 npm bun.cmd 启动 package 的 cli.js。
@@ -45,10 +48,10 @@ export function resolveOmpCli(extraArgs: string[], explicitPath?: string): OmpSp
     const bunCmd = join(npmDir, 'bun.cmd');
     const cliJs = join(npmDir, 'node_modules', '@oh-my-pi', 'pi-coding-agent', 'dist', 'cli.js');
     if (existsSync(bunCmd) && existsSync(cliJs)) {
-      return { command: bunCmd, args: [cliJs, ...extraArgs], label: 'bun pi-coding-agent (npm)', shell: true, installType: 'npm-bun' };
+      return { command: bunCmd, args: [cliJs, ...extraArgs], label: 'bun pi-coding-agent (npm)', shell: true, installType: 'npm' };
     }
   }
-  return { command: 'omp', args: extraArgs, label: 'omp (PATH)', shell: true, installType: 'path-shell' };
+  return { command: 'omp', args: extraArgs, label: 'omp (PATH)', shell: true, installType: 'path' };
 }
 
 

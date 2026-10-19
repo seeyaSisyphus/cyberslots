@@ -7,12 +7,14 @@
  * 「当前 → 最新」，可升级的给一键升级。
  *
  * 三条呈现纪律：
- *  ① **只对 `outdated` 给升级按钮**。`ahead`（抢先通道）显示「领先 latest」而
- *     **绝不提示更新** —— 否则点完升级会拿到「版本未变」，提示永远消不掉。
+ *  ① **只对 `outdated` / `delegated` 给升级按钮**。`ahead`（抢先通道）显示
+ *     「领先 latest」而 **绝不提示更新** —— 否则点完升级会拿到「版本未变」，
+ *     提示永远消不掉。`delegated` = 原生/PATH 安装且更新器没有 check-only 能力，
+ *     或 check 失败/超时/不可解析：不谎报「有新版」，但给用户显式委托更新器的入口。
  *  ② **锚定路径必须可见**：升级只动「本程序实际在用的那一份」，用户有权看清是哪一份
  *     （多 npm 全局根是 Windows 常态，`npmGlobal.ts` 模块注释整段在讲这件事）。
- *  ③ **不可升级要如实说明原因**（原生安装 / 非 npm 全局根），而不是把按钮
- *     藏起来让人以为功能不存在。
+ *  ③ **不可升级要如实说明原因**（非 npm 全局根 / 未声明自带更新器），而不是把
+ *     按钮藏起来让人以为功能不存在。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -30,11 +32,23 @@ import { EngineCliUpdateDialog } from './EngineCliUpdateDialog';
 /** 状态 → 徽标样式与文案 key。SSOT：不要在 JSX 里再散写判据。 */
 const STATE_BADGE: Record<
   EngineCliVersionInfo['state'],
-  { cls: string; key: 'cliStateOutdated' | 'cliStateCurrent' | 'cliStateAhead' | 'cliStateUnknown' | 'cliStateUnmanaged' | 'cliStateNotInstalled' }
+  {
+    cls: string;
+    key:
+      | 'cliStateOutdated'
+      | 'cliStateCurrent'
+      | 'cliStateAhead'
+      | 'cliStateDelegated'
+      | 'cliStateUnknown'
+      | 'cliStateUnmanaged'
+      | 'cliStateNotInstalled';
+  }
 > = {
   outdated: { cls: 'bg-warn/10 text-warn', key: 'cliStateOutdated' },
   current: { cls: 'bg-ok/10 text-ok', key: 'cliStateCurrent' },
   ahead: { cls: 'bg-ok/10 text-ok', key: 'cliStateAhead' },
+  // 原生/PATH 安装且更新器没有 check-only 能力：不知道是否有新版，但可以委托。
+  delegated: { cls: 'bg-accent/10 text-accent', key: 'cliStateDelegated' },
   unknown: { cls: 'bg-bg-hover text-ink-faint', key: 'cliStateUnknown' },
   unmanaged: { cls: 'bg-bg-hover text-ink-faint', key: 'cliStateUnmanaged' },
   'not-installed': { cls: 'bg-bg-hover text-ink-faint', key: 'cliStateNotInstalled' },
@@ -111,8 +125,9 @@ export function EngineCliVersionSection(): JSX.Element {
       setFailures((f) => ({ ...f, [engine]: undefined }));
       try {
         const res = await window.cyberslots.engineCliUpdate(engine);
-        // queued = 引擎忙，已入队等回合收尾（既非成功也非失败，不报错）。
-        if (!res.ok && !res.queued && res.message) {
+        // queued = 引擎忙，已入队等回合收尾；not-outdated = 重算后发现已最新。
+        // 两者都既非失败也非成功，不挂红色失败卡。
+        if (!res.ok && !res.queued && res.code !== 'not-outdated' && res.message) {
           setFailures((f) => ({ ...f, [engine]: res.message }));
         }
       } catch (err) {
@@ -136,7 +151,7 @@ export function EngineCliVersionSection(): JSX.Element {
   // 排队升级的终态推送：用户点下按钮后可能已离开设置页，主进程执行完主动推。
   useEffect(() => {
     const off = window.cyberslots.onEngineCliUpdateDone?.((res) => {
-      if (!res.ok && res.message) {
+      if (!res.ok && res.code !== 'not-outdated' && res.message) {
         setFailures((f) => ({ ...f, [res.engine]: res.message }));
       }
       void afterUpdate();
@@ -172,7 +187,8 @@ export function EngineCliVersionSection(): JSX.Element {
             const isUpdating = updating.has(info.engine);
             const isQueued = queued.has(info.engine);
             const failure = failures[info.engine];
-            const canUpdate = info.state === 'outdated' && !isUpdating && !isQueued;
+            const canUpdate =
+              (info.state === 'outdated' || info.state === 'delegated') && !isUpdating && !isQueued;
             return (
               <div key={info.engine} className={i > 0 ? 'border-t border-line' : ''}>
                 <div className="flex items-center gap-3 px-4 py-2.5">
@@ -209,7 +225,7 @@ export function EngineCliVersionSection(): JSX.Element {
 
                   <span className={`shrink-0 rounded-md px-1.5 text-[10px] ${badge.cls}`}>{t(badge.key)}</span>
 
-                  <span className="flex w-[92px] shrink-0 justify-end">
+                  <span className="flex w-[112px] shrink-0 justify-end">
                     {isUpdating ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
                         <BrandSpinner size={12} color="var(--accent)" />
@@ -223,9 +239,9 @@ export function EngineCliVersionSection(): JSX.Element {
                     ) : canUpdate ? (
                       <button
                         onClick={() => setPending({ info, from: info.current })}
-                        className="rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] text-accent transition hover:bg-accent/20"
+                        className="whitespace-nowrap rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] text-accent transition hover:bg-accent/20"
                       >
-                        {t('cliUpdate')}
+                        {info.state === 'delegated' ? t('cliCheckAndUpdate') : t('cliUpdate')}
                       </button>
                     ) : (
                       <span className="text-[10.5px] text-ink-faint/70">
@@ -261,7 +277,7 @@ export function EngineCliVersionSection(): JSX.Element {
                       <span className="text-[11px] font-medium text-err">{t('cliUpdateFailed')}</span>
                       <span className="min-w-0 flex-1" />
                       <button
-                        onClick={() => void runUpdate(info.engine)}
+                        onClick={() => setPending({ info, from: info.current })}
                         className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover"
                       >
                         {t('cliRetry')}

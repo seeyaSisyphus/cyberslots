@@ -12,10 +12,28 @@
  * 「探测成功」（装了但探测抖动/超时也要如实显示为已安装）。
  */
 
-import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { isOpencodeV2, opencodeMajor } from './opencodeProtocol';
-import { parseOpencodeVersion, rejectNonV2 } from './resolveOpencode';
+import { parseOpencodeVersion, rejectNonV2, resolveOpencodeCli } from './resolveOpencode';
+
+// 安装形态测试要隔离开发机真实的 npm 全局根；版本解析测试不受影响。
+const npmStub = vi.hoisted(() => ({
+  roots: [] as string[],
+  newest: undefined as { packageRoot: string; version: string } | undefined,
+}));
+vi.mock('../npmGlobal', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../npmGlobal')>();
+  return {
+    ...actual,
+    npmNodeModulesRoots: () => npmStub.roots,
+    newestNpmPackage: () => npmStub.newest,
+  };
+});
 
 describe('opencode CLI 版本串解析（真实输出形态）', () => {
   it('★ v2 真实输出带 `opencode ` 前缀：必须解析出裸版本号', () => {
@@ -57,5 +75,70 @@ describe('opencode 版本门（解析结果的下游消费）', () => {
     const msg = rejectNonV2(v1);
     expect(msg).toContain('0.9.1');
     expect(msg).toContain('@opencode/cli');
+  });
+});
+
+describe('resolveOpencodeCli — 安装形态（升级定位用）', () => {
+  const originalHome = process.env.HOME;
+  const originalUserProfile = process.env.USERPROFILE;
+  const originalLocalAppData = process.env.LOCALAPPDATA;
+  let home = '';
+
+  /** Windows 的 homedir() 读 USERPROFILE，不是 HOME；三个都要隔离，否则
+   *  CI 的 windows-latest 会去真实用户目录找，测试必红。 */
+  const setHome = (dir: string): void => {
+    process.env.HOME = dir;
+    process.env.USERPROFILE = dir;
+    process.env.LOCALAPPDATA = join(dir, 'localappdata');
+  };
+
+  afterEach(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
+    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = originalLocalAppData;
+    if (home) rmSync(home, { recursive: true, force: true });
+    npmStub.roots = [];
+    npmStub.newest = undefined;
+  });
+
+  it('install script 落点（~/.opencode/bin/opencode）→ native，不再落到 PATH 兜底', () => {
+    home = mkdtempSync(join(tmpdir(), 'cs-opencode-home-'));
+    setHome(home);
+    const bin = join(home, '.opencode', 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
+    mkdirSync(dirname(bin), { recursive: true });
+    writeFileSync(bin, '');
+    const spec = resolveOpencodeCli([]);
+    expect(spec.command).toBe(bin);
+    expect(spec.installType).toBe('native');
+  });
+
+  it('npm 全局 exe 优先于 install script 落点 → npm', () => {
+    home = mkdtempSync(join(tmpdir(), 'cs-opencode-home-'));
+    setHome(home);
+    const nativeBin = join(home, '.opencode', 'bin', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
+    mkdirSync(dirname(nativeBin), { recursive: true });
+    writeFileSync(nativeBin, '');
+    const packageRoot = join(home, 'npm-global', 'node_modules', '@opencode', 'cli');
+    // npm 包的 bin 在所有平台都叫 opencode.exe（v2 包实测）。
+    const npmExe = join(packageRoot, 'bin', 'opencode.exe');
+    mkdirSync(dirname(npmExe), { recursive: true });
+    writeFileSync(npmExe, '');
+    npmStub.roots = [join(home, 'npm-global', 'node_modules')];
+    npmStub.newest = { packageRoot, version: '2.0.26' };
+    const spec = resolveOpencodeCli([]);
+    expect(spec.command).toBe(npmExe);
+    expect(spec.installType).toBe('npm');
+  });
+
+  it('显式原生路径 → native；裸命令名 → path', () => {
+    home = mkdtempSync(join(tmpdir(), 'cs-opencode-home-'));
+    const nativeBin = join(home, 'custom', process.platform === 'win32' ? 'opencode.exe' : 'opencode');
+    mkdirSync(dirname(nativeBin), { recursive: true });
+    writeFileSync(nativeBin, '');
+    expect(resolveOpencodeCli([], nativeBin).installType).toBe('native');
+    expect(resolveOpencodeCli([], 'opencode-custom').installType).toBe('path');
   });
 });

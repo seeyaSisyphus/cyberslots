@@ -9,12 +9,29 @@ import { spawn, type ChildProcess } from 'node:child_process';
 
 const KILL_GRACE_MS = 3_000;
 
-export function killEngineTree(child: ChildProcess): void {
+export function killEngineTree(child: ChildProcess, opts?: { group?: boolean }): void {
   if (child.exitCode !== null || child.killed) return;
   if (process.platform === 'win32' && child.pid) {
     // taskkill 是独立进程，即使本进程随后退出也会完成整棵树的清理。
     spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
       .on('error', () => child.kill());
+    return;
+  }
+  if (opts?.group && child.pid) {
+    // POSIX：调用方以 detached:true spawn，子进程是进程组 leader。杀整个组才能
+    // 覆盖更新器再 spawn 的 npm/curl 孙进程（只杀直接子进程会留下写文件的孤儿）。
+    const signalGroup = (sig: NodeJS.Signals): void => {
+      try {
+        process.kill(-child.pid!, sig);
+      } catch {
+        child.kill(sig);
+      }
+    };
+    signalGroup('SIGTERM');
+    const killer = setTimeout(() => {
+      if (child.exitCode === null) signalGroup('SIGKILL');
+    }, KILL_GRACE_MS);
+    killer.unref();
     return;
   }
   child.kill();

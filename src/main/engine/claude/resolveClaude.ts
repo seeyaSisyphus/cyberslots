@@ -24,6 +24,7 @@ import type { ClaudeConfigSnapshot } from '@shared/types';
 import type { SpawnSpec } from '../kimi/resolveKimi';
 import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
 import { stripModelVariantSuffix } from '@shared/modelName';
+import { classifyEntry } from '../cliInstallType';
 import { newestNpmPackage } from '../npmGlobal';
 
 /** 判定入口是否为 JS 脚本（需用 Node 直跑）。 */
@@ -38,16 +39,20 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
   if (custom) {
     // 1) 已存在的文件路径：JS 脚本走 Node，.cmd/.bat 走 shell，其余（.exe/native）直跑。
     if (existsSync(custom)) {
+      const isShim = /\.(cmd|bat|ps1)$/i.test(custom);
+      // `.cmd/.bat/.ps1` 是包管理器 shim，不是原生二进制：归 PATH 形态，升级时
+      // 先尝试按 shim 反查 npm 全局根，锚不到再委托更新器。
+      const installType = isShim ? 'path' : classifyEntry(custom);
       if (isJsEntry(custom)) {
-        return { command: process.execPath, args: [custom, ...extraArgs], label: `node ${custom}` };
+        return { command: process.execPath, args: [custom, ...extraArgs], label: `node ${custom}`, installType };
       }
       const needsShell = /\.(cmd|bat)$/i.test(custom);
-      return { command: custom, args: extraArgs, label: custom, shell: needsShell };
+      return { command: custom, args: extraArgs, label: custom, shell: needsShell, installType };
     }
     // 2) 非现有文件：当作 PATH 上的命令名（如 `cc`、`cc.cmd`），经 shell 解析。
     //    注：shell 别名（PowerShell Set-Alias / bash alias）不是可执行文件，
     //    spawn/cmd.exe 无法解析 — 需用真实可执行文件/shim 或完整路径。
-    return { command: custom, args: extraArgs, label: `${custom} (custom)`, shell: true };
+    return { command: custom, args: extraArgs, label: `${custom} (custom)`, shell: true, installType: 'path' };
   }
 
   // 在所有 npm 全局根中挑最高版本的 @anthropic-ai/claude-code。
@@ -56,27 +61,41 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
   if (managed) {
     const cliJs = join(managed.packageRoot, 'cli.js');
     if (existsSync(cliJs)) {
-      return { command: process.execPath, args: [cliJs, ...extraArgs], label: `node ${cliJs} (${managed.version})` };
+      return {
+        command: process.execPath,
+        args: [cliJs, ...extraArgs],
+        label: `node ${cliJs} (${managed.version})`,
+        installType: 'npm',
+      };
     }
-    const nativeExe =
-      process.platform === 'win32' ? join(managed.packageRoot, 'bin', 'claude.exe') : undefined;
-    if (nativeExe && existsSync(nativeExe)) {
-      return { command: nativeExe, args: extraArgs, label: `${nativeExe} (${managed.version})` };
+    // v2 包在**所有平台**的 bin 都是 `bin/claude.exe`（Linux/macOS 下是 ELF/Mach-O）。
+    // 旧实现只在 win32 探测，POSIX 上会把 npm 安装误判成 PATH/原生。
+    const nativeExe = join(managed.packageRoot, 'bin', 'claude.exe');
+    if (existsSync(nativeExe)) {
+      return {
+        command: nativeExe,
+        args: extraArgs,
+        label: `${nativeExe} (${managed.version})`,
+        installType: 'npm',
+      };
     }
   }
 
-  // native 安装的常见落点（用户级）。
+  // native 安装的常见落点（用户级）。Windows 新版 `claude install` 落在
+  // `%USERPROFILE%\.local\bin\claude.exe`（旧候选只写了无扩展名的 `claude`，
+  // 直接探测会漏，只能靠 PATH 兜底 → 被误报成「经 PATH 解析」）。
+  const nativeNames = process.platform === 'win32' ? ['claude.exe', 'claude'] : ['claude'];
   const nativeCandidates = [
+    // 新版 `claude install` 的官方落点优先（旧安装器才会落在 Programs\claude）。
+    ...nativeNames.map((name) => join(homedir(), '.local', 'bin', name)),
     process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Programs', 'claude', 'claude.exe') : undefined,
-    process.env.HOME ? join(process.env.HOME, '.local', 'bin', 'claude') : undefined,
-    join(homedir(), '.local', 'bin', 'claude'),
   ].filter((p): p is string => !!p);
   for (const bin of nativeCandidates) {
-    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin };
+    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin, installType: 'native' };
   }
 
   // 兑底：PATH shim（claude / claude.cmd）。shell=true 让 Windows 正确解析 .cmd。
-  return { command: 'claude', args: extraArgs, label: 'claude (PATH)', shell: true };
+  return { command: 'claude', args: extraArgs, label: 'claude (PATH)', shell: true, installType: 'path' };
 }
 
 /** ProposeSkills（技能提案）的受控环境开关。
