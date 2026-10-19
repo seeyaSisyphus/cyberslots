@@ -424,6 +424,26 @@ export class TurnUsageAccumulator {
     this.add(bucketsToBreakdown(raw), opts);
   }
 
+  /** 只读在途槽（**不含** `acc` / 挂起池）—— 给 ClaudeAdapter 的 resume
+   *  首帧基线修复取「本回合逐调用帧真实量」。累计帧到达时 `clearInFlight`
+   *  会同步清空，故调用点必须在 clear 之前取值。返回副本，调用方不得改写。 */
+  peekInFlight(): {
+    total: UsageBreakdown;
+    calls: number;
+    byModel: Array<{ model: string; breakdown: UsageBreakdown; calls: number }>;
+  } | undefined {
+    if (isZeroBreakdown(this.inFlight) && this.inFlightCalls === 0) return undefined;
+    return {
+      total: { ...(this.inFlight ?? ZERO_BREAKDOWN) },
+      calls: this.inFlightCalls,
+      byModel: [...this.inFlightModels].map(([model, v]) => ({
+        model,
+        breakdown: { ...v.b },
+        calls: v.calls,
+      })),
+    };
+  }
+
   /** **在途**记账：帧流里已确认发生、但引擎尚未用累计帧汇报的量。
    *
    *  调用方**必须自行去重**（同一批调用的多个帧只能喂一次）—— 累计器的契约是

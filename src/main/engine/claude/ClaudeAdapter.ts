@@ -427,10 +427,16 @@ export class ClaudeAdapter implements EngineAdapter {
    *  2.1.274：主线程 2 次调用 = 2 个 id 出现在 3 条帧里；子代理 3 次调用 = 3 个 id 出现在
    *  5 条帧里），按 id 去重即真实调用次数。清账与 `turnUsage` 同点（回合收尾 / dispose）。 */
   private readonly apiCallIdsByModel = new Map<string, Set<string>>();
-  /** 上一帧 result 的 `modelUsage` 快照（模型名 → 已归一三元组）—— 该字段是**进程累计**
+  /** 上一帧 result 的 `modelUsage` 快照（模型名 → 已归一三元组）—— 该字段是**会话累计**
    *  口径，见 `handleResult` 的差分注释；按帧差分即得逐回合增量。
-   *  随进程重建清空（`spawnProcess` 起跑置空）。 */
+   *  **跨进程重建保留**：`--resume` 下 CLI 会按历史播种累计值，旧快照正是差分基线；
+   *  真·零起跑的新代由 `diffCumulative` 的回退判据整份计入。 */
   private lastModelUsage = new Map<string, UsageBreakdown>();
+  /** resume 首帧基线是否已处理：新适配器/新进程的第一次 `result.modelUsage`
+   *  可能是**整段会话历史累计**。若没有内部命令先种基线，首个真回合必须只取
+   *  本回合逐调用帧的真实量，否则整段历史会被当成本回合账重复计入。
+   *  首个带 `modelUsage` 的 result 处理后置真；空 modelUsage 的终态帧不抢占。 */
+  private resumeBaselineConsumed = false;
   /** 已随前面的 result 报出去的逐模型调用数 —— 挂起期（后台子代理等待）一个回合会有
    *  **多条 result**，逐模型计数必须报**增量**：`apiCallIdsByModel` 是本回合累计集，
    *  每条 result 都报累计值的话，挂起池相加会把调用次数重复计（`apiCalls` 虚高）。 */
@@ -716,6 +722,7 @@ export class ClaudeAdapter implements EngineAdapter {
         this.emit({ type: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: true });
       }
 
+    if (!opts.resumeSessionId) this.resumeBaselineConsumed = true;
     if (opts.resumeSessionId) {
       this.sessionId = opts.resumeSessionId;
     } else if (opts.forkFromSessionId) {
@@ -881,9 +888,10 @@ export class ClaudeAdapter implements EngineAdapter {
     // 生效档 = 旗标钳位后的档（xhigh→high），记账同步 —— 防（重）spawn 后记账滞留旧值，导致
     // prompt() 漏发（respawn 丢运行时 /effort）或多发（setModel 重置后旗标已应用）。
     this.appliedEffort = claudeSpawnEffortLevel(this.effort);
-    // 新进程 = 新事件代际：`result.modelUsage` 的进程累计计数器随之从零起跑，
-    // 上一代留下的快照会让首帧差分误判成「重置」或凭空扣减 —— 就地清空。
-    this.lastModelUsage.clear();
+    // 新进程**不清差分基线**：CLI 在 `--resume` 下会把 `result.modelUsage`
+    // 按会话历史播种（实测 2.1.296 + 本机 relay），保留上一代快照才能正确差分；
+    // 若真是从零起跑的新进程，`diffCumulative` 的「input+output 同时回退」
+    // 重置判据会整份计入本代。首帧历史累计的兜底见 `handleResult`。
     // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
     // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
     this.resetBackgroundLedger();
@@ -5127,7 +5135,9 @@ export class ClaudeAdapter implements EngineAdapter {
     // 若某版本改走审批通道，也绝不能 park 成权限卡（用户看不到提案、回合卡死）——
     // 直接 allow 并留审计，审核动作交给卡内的保存入口。
     if (isSkillProposalTool(toolName)) {
-      compatAudit.record('claude', 'protocol-mismatch', 'can_use_tool:propose_skills', request);
+      // 审计只记摘要：request 里含 proposals[].skillMd / description / evidence 全文，
+      // 直接落 compat-audit.jsonl 会违反「日志不记正文」纪律。
+      compatAudit.record('claude', 'protocol-mismatch', 'can_use_tool:propose_skills', summarizeProposalInput(input));
       this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
       return;
     }
@@ -5210,7 +5220,17 @@ export class ClaudeAdapter implements EngineAdapter {
   private handleUserDialog(requestId: string, request: Record<string, unknown>): void {
     const kind = String(request.dialog_kind ?? '');
     if (kind !== 'goal_proposal') {
-      compatAudit.record('claude', 'unknown-event', `control_request:dialog:${kind || '?'}`, request);
+      // 未知 dialog 不能只记审计就 return —— CLI 会一直等 control_response，
+      // 回合永久挂起（与 can_use_tool 同级风险）。安全默认 = 明确拒绝；若载荷
+      // 形似技能提案，只记摘要（不带 skillMd/description/evidence 正文）。
+      const payload = request.payload as Record<string, unknown> | undefined;
+      compatAudit.record(
+        'claude',
+        'unknown-event',
+        `control_request:dialog:${kind || '?'}`,
+        payload && Array.isArray(payload.proposals) ? summarizeProposalInput(payload) : { dialogKind: kind },
+      );
+      this.respondUserDialog(requestId, { approved: false, explicit: true });
       return;
     }
     const payload = request.payload as Record<string, unknown> | undefined;
@@ -5473,10 +5493,6 @@ export class ClaudeAdapter implements EngineAdapter {
     // 判据与下游「usable」同口径：四元组有任一分量 > 0 才算真汇报。
     const resultHasUsage =
       (num(u.input_tokens) ?? 0) + (num(u.cache_read_input_tokens) ?? 0) + (num(u.cache_creation_input_tokens) ?? 0) + (num(u.output_tokens) ?? 0) > 0;
-    if (resultHasUsage) {
-      this.turnUsage.clearInFlight();
-      this.inFlightFrameIds.clear();
-    }
     // Anthropic 的 input_tokens 不含缓存（cache_read / cache_creation 单列）：
     // 三桶相加才是总上行，`cachedInputTokens` 子集只含 cache_read（creation 是写入
     // 不是命中）—— 归一与 `totalTokens` 重算都收敛在共享件里。
@@ -5517,6 +5533,19 @@ export class ClaudeAdapter implements EngineAdapter {
     // —— 本路径从不把 result.usage 与条目相加。条目为空（反向代理把 modelUsage 剥掉）
     // 才退回 `result.usage`（口径 = 仅主线程，即本次修复之前的行为）。
     const numTurns = num(ev.num_turns) || 0;
+    // resume 代际首个 result 的 `modelUsage` 是**会话历史累计**：若没有内部命令
+    // （/effort 等）先种基线，直接 diff 会把整段历史当本回合。此时用逐调用
+    // assistant 帧的在途槽作为本回合真实量，而把累计值只写回 baseline。
+    // 新会话（非 resume）的 `modelUsage` 本来就是本回合值，不启用该兜底。
+    const resumeBaselinePending = !this.resumeBaselineConsumed && this.lastModelUsage.size === 0;
+    // ⚠ 必须在清在途槽**之前**取：resume 首帧结算要以逐调用帧的真实量为权威，
+    // 清槽后再 peek 恒为 undefined，会静默退回 result.usage（仅主线程）并漏掉
+    // 子代理/次级模型。这个顺序是 token 账正确性的一部分，不是可选优化。
+    const resumeInFlight = resumeBaselinePending ? this.turnUsage.peekInFlight() : undefined;
+    if (resultHasUsage) {
+      this.turnUsage.clearInFlight();
+      this.inFlightFrameIds.clear();
+    }
     const entries: Array<{ model: string; breakdown: UsageBreakdown }> = [];
     // ⚠ `result.modelUsage` 是**进程累计**口径（2026-09-24 实测，2.1.274 + 本机 relay）：
     // 同一进程内连发两条 prompt，帧1 `modelUsage[deepseek-flash] = in:19136 out:92`、
@@ -5535,7 +5564,9 @@ export class ClaudeAdapter implements EngineAdapter {
         cacheWrite: num(mu?.cacheCreationInputTokens) ?? 0,
         output: num(mu?.outputTokens) ?? 0,
       });
-      const eb = diffCumulative(this.lastModelUsage.get(id), cur);
+      const eb = resumeBaselinePending
+        ? ZERO_BREAKDOWN
+        : diffCumulative(this.lastModelUsage.get(id), cur);
       this.lastModelUsage.set(id, cur);
       if (!isZeroBreakdown(eb)) entries.push({ model: id, breakdown: eb });
     }
@@ -5582,12 +5613,59 @@ export class ClaudeAdapter implements EngineAdapter {
     // 请求数取「num_turns 与帧去重增量」的**较大者**：两者都是真实信号，
     // 谁覆盖谁（CLI 版本差异）都不会重复计数，也不会因缺一路而少计。
     const apiCalls = Math.max(numTurns, callsDeltaTotal);
-    const usage: UsageInfo = entries.length
-      ? usageFromBreakdown(usageTotal, {
+    let usage: UsageInfo;
+    const hasCumulativeModelUsage = Object.keys(modelUsage).length > 0;
+    const frameTotal = resumeInFlight?.total;
+    const hasFrameUsage = !!frameTotal && !isZeroBreakdown(frameTotal);
+    if (resumeBaselinePending && (hasCumulativeModelUsage || hasFrameUsage)) {
+      // resume 代际首个 result：只要逐调用帧有真实量，就以帧流结算本回合。
+      // `modelUsage` 是否有值不影响这条：反向代理可能在首个 result 就剥掉它，
+      // 此时帧流仍是唯一能覆盖子代理/次级模型的来源；若此刻退 result.usage，
+      // 子代理那部分会整笔丢失。
+      //
+      // `lastModelUsage` 的基线只在拿到累计 `modelUsage` 时推进；只有帧流时保留
+      // pending 态，后续回合继续按帧流结算，直到某帧带来累计快照再切回差分。
+      if (hasCumulativeModelUsage) this.resumeBaselineConsumed = true;
+      log.info('engine.claude', 'resume first result: cumulative modelUsage converted to per-turn delta', {
+        turnId,
+        cumulativeModels: Object.keys(modelUsage).length,
+        frameCalls: resumeInFlight?.calls ?? 0,
+        frameInput: frameTotal?.inputTokens ?? 0,
+        frameOutput: frameTotal?.outputTokens ?? 0,
+        usedFrames: hasFrameUsage,
+      });
+      if (hasFrameUsage) {
+        const actualCalls = Math.max(apiCalls, resumeInFlight?.calls ?? 0);
+        usage = usageFromBreakdown(frameTotal!, {
+          apiCalls: actualCalls || undefined,
+          byModel: modelSegments(
+            (resumeInFlight?.byModel ?? []).map((s) => ({
+              model: s.model,
+              breakdown: s.breakdown,
+              calls: s.calls || undefined,
+            })),
+          ),
+        });
+      } else {
+        // 帧流也未上报可用 usage（反向代理剥离等）：退回 result.usage 的
+        // 逐回合主线程量；绝不回落到累计 `modelUsage`。只向少计方向容错。
+        const fallback = breakdownOf(totalInput, cacheRead, output);
+        const mainModel = this.resolvedModel || entries[0]?.model || this.modelId;
+        usage = usageFromBreakdown(fallback, {
           apiCalls: apiCalls || undefined,
-          byModel: modelSegments(segs),
-        })
-      : usageFromBreakdown(breakdownOf(totalInput, cacheRead, output), { apiCalls: numTurns || undefined });
+          byModel: !isZeroBreakdown(fallback)
+            ? modelSegments([{ model: mainModel, breakdown: fallback, calls: apiCalls || undefined }])
+            : undefined,
+        });
+      }
+    } else {
+      usage = entries.length
+        ? usageFromBreakdown(usageTotal, {
+            apiCalls: apiCalls || undefined,
+            byModel: modelSegments(segs),
+          })
+        : usageFromBreakdown(breakdownOf(totalInput, cacheRead, output), { apiCalls: numTurns || undefined });
+    }
     let fallbackCw = 0;
     let mainCw = 0;
     for (const [id, mu] of Object.entries(modelUsage)) {
@@ -6056,6 +6134,19 @@ function isReviewTool(name: string): boolean {
  *  （`ProposeSkillsTool` 形态一并认）。 */
 function isSkillProposalTool(name: string): boolean {
   return /^propose_?skills(?:tool)?$/i.test(name);
+}
+
+/** can_use_tool 审计摘要：只留条数/名称/类型，绝不带 skillMd/description/evidence。 */
+function summarizeProposalInput(input: unknown): Record<string, unknown> {
+  const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const list = Array.isArray(rec.proposals) ? rec.proposals.slice(0, 3) : [];
+  const pick = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' ? (v as Record<string, unknown>) : {});
+  return {
+    tool: 'propose_skills',
+    proposalCount: Array.isArray(rec.proposals) ? rec.proposals.length : 0,
+    names: list.map((p) => str(pick(p).name)).filter((v): v is string => !!v),
+    kinds: list.map((p) => str(pick(p).kind)).filter((v): v is string => !!v),
+  };
 }
 
 

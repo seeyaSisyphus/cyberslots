@@ -545,12 +545,16 @@ describe('ClaudeAdapter · request_user_dialog（ProposeGoal 的真实审批通�
     );
   });
 
-  it('未知 dialog_kind：不回包、只记稳定指纹（各 kind 的 schema 不同，不猜）', () => {
+  it('未知 dialog_kind：记稳定指纹并回安全拒绝（不能只审计后挂死回合）', () => {
     const { as, events, frames } = makeAdapter();
     as.handleLine(dialog({ url: 'https://x' }, 'elicitation_url_dialog'));
 
     expect(permissionRequests(events)).toHaveLength(0);
-    expect(frames().filter((f) => f.type === 'control_response')).toHaveLength(0);
+    // 各 kind 的结果 schema 不同，不能猜「批准」形状；但明确拒绝是安全默认，
+    // 且必须回 control_response —— 否则 CLI 会一直等，回合永久挂起。
+    expect(frames().find((f) => f.type === 'control_response')).toMatchObject({
+      response: { subtype: 'success', request_id: 'req-dlg', response: { approved: false, explicit: true } },
+    });
     expect(vi.mocked(compatAudit.record)).toHaveBeenCalledWith(
       'claude',
       'unknown-event',

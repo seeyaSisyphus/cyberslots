@@ -498,16 +498,101 @@ describe('dsh 子代理卡 · 结算后补明细（读子会话）', () => {
     expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(1);
   });
 
-  it('重复结算：第二次结算早退，不再发第二次 RPC（幂等闸在补明细之前）', async () => {
+  it('★ 子代理自耗用量并入父回合统计（此前只写卡面 stats、用量面板整笔漏计）', async () => {
+    const h = makeHydratingAdapter(CHILD_PROJ);
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-book', '计量子代理', 'x'));
+    h.feed(catalogFrame(3, CHILD_A, '计量子代理'));
+    h.feed(settledFrame(4, CHILD_A, 'subagent finished', 'done'));
+    await until(() => h.urls.length > 0);
+    await new Promise((r) => setTimeout(r, 30));
+    // 父回合仍在途 → 子代理自耗并入同一 `turn.ended` 行（不是只挂卡面）。
+    h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+    const ended = h.events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    // 四桶互斥归一：input 500 + cacheRead 100 = 600 总上行，output 23（reasoning 已折叠）。
+    expect(ended?.usage).toMatchObject({ inputTokens: 600, cachedInputTokens: 100, outputTokens: 23 });
+    // 已并入本回合 → 携带池必须为空，绝不双计。
+    expect(adapters.at(-1)?.takeBackgroundUsage?.()).toBeUndefined();
+  });
+
+  it('★ 父回合已收尾后才结算的子代理 → 自耗用量进携带池，不丢也不污染上一回合', async () => {
+    const h = makeHydratingAdapter(CHILD_PROJ);
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-bg-book', '后台计量子代理', 'x'));
+    h.feed(catalogFrame(3, CHILD_A, '后台计量子代理'));
+    h.feed(wire('turn/end', 4, { turn: 1, reason: 'completed' }));
+    h.feed(settledFrame(5, CHILD_A, 'subagent finished', 'done'));
+    await until(() => h.urls.length > 0);
+    await new Promise((r) => setTimeout(r, 30));
+    const ended = h.events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended?.usage).toBeUndefined();
+    const carried = adapters.at(-1)?.takeBackgroundUsage?.();
+    expect(carried).toMatchObject({ inputTokens: 600, cachedInputTokens: 100, outputTokens: 23 });
+    expect(adapters.at(-1)?.takeBackgroundUsage?.()).toBeUndefined();
+  });
+
+  it('★ continuable 子代理二次结算：按累计差补新增量，绝不整份重计/漏计', async () => {
+    const proj = JSON.parse(JSON.stringify(CHILD_PROJ)) as typeof CHILD_PROJ;
+    const h = makeHydratingAdapter(proj);
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-cont', '续跑子代理', 'first'));
+    h.feed(catalogFrame(3, CHILD_A, '续跑子代理'));
+    h.feed(settledFrame(4, CHILD_A, 'subagent finished', 'done'));
+    await until(() => h.urls.filter((u) => u.includes('session/projections')).length >= 1);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 子会话续跑后累计值增长：首轮 500/100/0/23，次轮 1000/200/50/77。
+    proj.values.tokenUsage = {
+      uncachedInputTokens: 1000,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 50,
+      outputTokens: 77,
+    };
+    h.feed(settledFrame(5, CHILD_A, 'subagent finished again', 'done2'));
+    await until(() => h.urls.filter((u) => u.includes('session/projections')).length >= 2);
+    await new Promise((r) => setTimeout(r, 30));
+
+    h.feed(wire('turn/end', 6, { turn: 1, reason: 'completed' }));
+    const ended = h.events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    // 只应有第二轮累计值 1250 上行 / 77 下行；不能是 623 + 1327（整份重计），
+    // 也不能只留首轮 623（漏掉续跑新增量）。
+    expect(ended?.usage).toMatchObject({ inputTokens: 1250, cachedInputTokens: 200, outputTokens: 77 });
+    expect(adapters.at(-1)?.takeBackgroundUsage?.()).toBeUndefined();
+  });
+
+  it('★ workflow 成员即使被误认领，也不会走普通子代理二次入账', () => {
+    const h = makeHydratingAdapter(CHILD_PROJ);
+    const adapter = adapters.at(-1)! as unknown as {
+      workflowChildIds: Set<string>;
+      bookSubagentUsage: (childId: string, detail: unknown) => void;
+      takeBackgroundUsage: () => unknown;
+    };
+    adapter.workflowChildIds.add(CHILD_A);
+    adapter.bookSubagentUsage(CHILD_A, {
+      usage: { input: 500, cacheRead: 100, cacheWrite: 0, output: 23 },
+    });
+    expect(adapter.takeBackgroundUsage?.()).toBeUndefined();
+    // 建一个 adapter 只为复用清理；不消费 h。
+    expect(h.urls).toHaveLength(0);
+  });
+
+  it('重复结算：不重发卡面，但补读累计用量；同一快照差为 0 不双计', async () => {
     const h = makeHydratingAdapter(CHILD_PROJ);
     h.feed(wire('turn/start', 1, { turn: 1 }));
     h.feed(dispatchFrame(2, 'call-dup', '重复结算', 'x'));
     h.feed(catalogFrame(3, CHILD_A, '重复结算'));
     h.feed(settledFrame(4, CHILD_A, 'subagent finished', 'done'));
     await until(() => h.urls.length > 0);
-    h.feed(settledFrame(5, CHILD_A, 'subagent finished again', 'done2'));
     await new Promise((r) => setTimeout(r, 30));
-    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(1);
+    const cardCount = upserts(h.events).length;
+    // 第二次结算必须再读一次累计投影（continuable 可能已增长），但不重发卡面。
+    h.feed(settledFrame(5, CHILD_A, 'subagent finished again', 'done2'));
+    await until(() => h.urls.filter((u) => u.includes('session/projections')).length >= 2);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(upserts(h.events)).toHaveLength(cardCount);
+    h.feed(wire('turn/end', 6, { turn: 1, reason: 'completed' }));
+    const ended = h.events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended?.usage).toMatchObject({ inputTokens: 600, cachedInputTokens: 100, outputTokens: 23 });
   });
 });
 

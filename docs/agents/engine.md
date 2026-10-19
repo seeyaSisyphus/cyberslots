@@ -169,3 +169,5 @@
 424. **引擎权威状态帧的缺键语义与本地清除意图契约（强制）**：引擎权威状态帧（如 claude `active_goal`）的**缺键 ≠ 空值** —— `value` 缺键是畸形帧，只能记 `parse-error`，不得按 null 收「达成」；权威面首帧到达即关闭本地静默推断，仅机制性故障（Stop hook 报错）保留兜底。本端主动清除后必须记录目标原文 tombstone：引擎确认 `null` 前同目标残响帧一律忽略，换目标 / 批准新提议 / reset / spawn 时清理，避免 GoalBar 闪回与随后的 null 被误报「已达成」。
 
 425. **引擎内部自动重试必须有用户可见信号契约（强制）**：凡适配器把引擎的自动重试事件归为静默（如 dsh `llm/retry`），重试等待期就没有任何 surface 帧，界面与真卡死同形（2026-10-18 真机事故：300s idle timeout 后进入 5 次重试链，20 分钟无提示）。必须以会话内公告（`system.notice`）投影失败原因与「第 n/m 次」，按重试链 id 去重；回合归属一律用**引擎轮次号**（`turn/start.turn`）而非适配器本地自增计数（resume 后两者不同步），回合外/重放迟到帧不得公告。
+
+426. **用量账真值口径契约（强制）**：引擎用量必须以原生**逐回合 / 逐调用增量**入账，会话累计快照（如 Claude `result.modelUsage`）只能作为差分基线，严禁把 resume / 重连首帧的历史累计当成本回合；独立子会话（DSH / OpenCode / OMP 子代理）的用量必须从 `session/projections(childId).tokenUsage` 等原生累计投影按 childId 差分补入，重复结算只补增量，workflow 成员不得再走普通子代理通道。历史账修复必须按 transcript 逐调用 / 逐回合 / 逐模型重算并打 `usageRepaired`，严禁用日级比例缩放只保总量。

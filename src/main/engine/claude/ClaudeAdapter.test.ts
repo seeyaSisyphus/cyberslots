@@ -3387,6 +3387,25 @@ type InternalCmdInternals = AdapterInternals & {
   sendInternalCommand(cmd: string): Promise<void>;
 };
 
+type ResumeFirstFrameInternals = AdapterInternals & {
+  promptActive: boolean;
+  turnDone: (() => void) | undefined;
+  turnId: number;
+};
+
+/** resume 首帧测试适配器：不 spawn 真进程，直接把手动回合置为 running。 */
+function makeResumeFirstFrameAdapter(): {
+  adapter: ClaudeAdapter; c: ResumeFirstFrameInternals; events: EngineEvent[];
+} {
+  const events: EngineEvent[] = [];
+  const adapter = new ClaudeAdapter({ cwd: '.', resumeSessionId: 'resume-old-session' }, (e) => events.push(e));
+  const c = adapter as unknown as ResumeFirstFrameInternals;
+  c.promptActive = true;
+  c.turnId = 1;
+  c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+  return { adapter, c, events };
+}
+
 /** mock stdin 的适配器：内部命令写出可断言，且**不**自动兑现（要模拟超时/迟到）。 */
 function makeInternalCmdAdapter(): {
   adapter: ClaudeAdapter; c: InternalCmdInternals; events: EngineEvent[]; written: string[];
@@ -3398,6 +3417,145 @@ function makeInternalCmdAdapter(): {
   c.child = { stdin: { write: (s: string) => { written.push(s); return true; } } };
   return { adapter, c, events, written };
 }
+
+describe('ClaudeAdapter resume 首帧累计基线（无内部命令兜底）', () => {
+  it('★ resume 首帧 modelUsage 是历史累计：只记逐调用帧的本回合量，不把历史当回合账', async () => {
+    const { adapter, c, events } = makeResumeFirstFrameAdapter();
+    // 本回合唯一一次真实 API 调用：逐调用帧带 1,000 上行 / 50 下行。
+    c.handleLine(line({
+      type: 'assistant',
+      message: {
+        id: 'msg-resume-1',
+        model: 'wb/g:deepseek-flash[1M]',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 1_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 },
+      },
+    }));
+    // 子代理/次级模型的逐调用帧也必须计入 resume 首回合；它们不在 result.usage
+    // 里，只能从在途帧取得。若 peek 发生在 clearInFlight 之后，这条会整笔丢失。
+    c.handleLine(line({
+      type: 'assistant',
+      parent_tool_use_id: 'task-1',
+      message: {
+        id: 'msg-resume-sub-1',
+        model: 'stealth/union-alpha',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'subagent ok' }],
+        usage: { input_tokens: 2_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 30 },
+      },
+    }));
+    // resume 真机形状：result.modelUsage 是会话历史累计（899M cached + 1M 新量）。
+    c.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 1_000,
+      usage: { input_tokens: 1_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 },
+      modelUsage: {
+        'wb/g:deepseek-flash[1M]': {
+          inputTokens: 900_000_000,
+          cacheReadInputTokens: 899_000_000,
+          cacheCreationInputTokens: 0,
+          outputTokens: 1_000_000,
+        },
+        'stealth/union-alpha': {
+          inputTokens: 2_000,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          outputTokens: 30,
+        },
+      },
+    }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    // 修复前：整份 900M 历史被当作本回合，用户看到 9 亿+ token。
+    // 主线程 1,000/50 + 子代理 2,000/30；resume 首帧只能从帧流取到这两笔。
+    expect(ended[0]!.usage?.inputTokens).toBe(3_000);
+    expect(ended[0]!.usage?.outputTokens).toBe(80);
+    expect(ended[0]!.usage?.totalTokens).toBe(3_080);
+    expect(ended[0]!.usage?.byModel?.some((m) => m.model === 'stealth/union-alpha')).toBe(true);
+
+    // 下一回合：CLI 继续报「上一代累计 + 本回合增量」，此时基线已在首帧种好，
+    // 必须只记 2,000 / 80，而不是再次把 900M 历史算进来（也不应把首帧算两遍）。
+    c.promptActive = true;
+    c.turnId = 2;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    c.handleLine(line({
+      type: 'assistant',
+      message: {
+        id: 'msg-resume-2',
+        model: 'wb/g:deepseek-flash[1M]',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'ok again' }],
+        usage: { input_tokens: 2_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 80 },
+      },
+    }));
+    c.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 1_000,
+      usage: { input_tokens: 2_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 80 },
+      modelUsage: {
+        'wb/g:deepseek-flash[1M]': {
+          inputTokens: 900_002_000,
+          cacheReadInputTokens: 899_000_000,
+          cacheCreationInputTokens: 0,
+          outputTokens: 1_000_080,
+        },
+      },
+    }));
+    const ended2 = turnEnded(events);
+    expect(ended2).toHaveLength(2);
+    expect(ended2[1]!.usage?.inputTokens).toBe(2_000);
+    expect(ended2[1]!.usage?.outputTokens).toBe(80);
+    expect(ended2[1]!.usage?.totalTokens).toBe(2_080);
+    await adapter.dispose();
+  });
+
+  it('★ resume 首帧即使 result.modelUsage 被剥掉，也必须用帧流覆盖子代理用量', async () => {
+    const { adapter, c, events } = makeResumeFirstFrameAdapter();
+    c.handleLine(line({
+      type: 'assistant',
+      message: {
+        id: 'msg-no-mu-main',
+        model: 'wb/g:deepseek-flash[1M]',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'ok' }],
+        usage: { input_tokens: 1_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 },
+      },
+    }));
+    c.handleLine(line({
+      type: 'assistant',
+      parent_tool_use_id: 'task-no-mu',
+      message: {
+        id: 'msg-no-mu-sub',
+        model: 'stealth/union-alpha',
+        role: 'assistant',
+        content: [{ type: 'text', text: 'subagent ok' }],
+        usage: { input_tokens: 2_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 30 },
+      },
+    }));
+    // 反向代理剥掉 modelUsage，只留 result.usage（仅主线程）。
+    c.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 1_000,
+      usage: { input_tokens: 1_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 50 },
+    }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.usage?.inputTokens).toBe(3_000);
+    expect(ended[0]!.usage?.outputTokens).toBe(80);
+    expect(ended[0]!.usage?.byModel?.some((m) => m.model === 'stealth/union-alpha')).toBe(true);
+    await adapter.dispose();
+  });
+});
 
 describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点）', () => {
   it('★ 兜底超时后迟到的本地命令 result 被吞掉：不产生无 usage 的假 turn_end', async () => {

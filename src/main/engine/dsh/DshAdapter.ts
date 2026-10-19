@@ -115,6 +115,7 @@ import {
   type DshModelSelection,
   type DshNormalizedEvent,
   type DshQuestion,
+  type DshSubagentDetail,
   type DshTokenUsage,
 } from './protocol';
 
@@ -332,9 +333,11 @@ export class DshAdapter implements EngineAdapter {
    *  —— dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数（见
    *  applyUsage）。 */
   private readonly turnUsage = new TurnUsageAccumulator();
-  /** 携带池：workflow 成员自耗用量（引擎不上父流，`enrichWorkflowUsage` 补读后
-   *  喂这里）—— 不属于任何在途回合，由 `takeBackgroundUsage()` 交 SessionManager
-   *  冲进兜底台账（与 opencode 后台子代理同一条通道）。 */
+  /** 携带池：不属于任何在途回合的子代理自耗用量 ——
+   *   · workflow 成员：引擎不上父流，`enrichWorkflowUsage` 补读后喂这里；
+   *   · 普通子代理：结算补明细时父回合已收尾，`bookSubagentUsage` 喂这里；
+   *  由 `takeBackgroundUsage()` 交 SessionManager 冲进兜底台账（与 opencode
+   *  后台子代理同一条通道）。 */
   private readonly backgroundUsage = new TurnUsageAccumulator();
   /** 携带池同行的 **run 墙钟时长**（ms）：workflow 成员 token 补读落池时，其 run 的
    *  墙钟（run-end.time − run-start.time）同批累计，`takeBackgroundUsage()` 一并
@@ -376,6 +379,23 @@ export class DshAdapter implements EngineAdapter {
   private readonly pendingSubagents: DshPendingSubagent[] = [];
   /** 子代理**子会话实时流**台账（childId → 流状态；认领即开、收卡即关，见 DshChildStreamState）。 */
   private readonly childStreams = new Map<string, DshChildStreamState>();
+  /** 普通子代理**已入账的累计用量**（childId → 四桶累计值）。
+   *
+   *  DSH 的普通子代理是**独立子会话**：父会话 `assistant/message.usage` 不含它，
+   *  `session/projections(childId).tokenUsage` 才是唯一真源。此前该值只写卡面
+   *  `content.subagent.stats`，从未进入 `turnUsage` / `backgroundUsage` —— 真机
+   *  实测 12 个普通子代理自耗 9006 万 token，全被用量统计漏掉。
+   *
+   *  存**累计值而不是布尔闸**：continuable 子代理可能在首次结算后继续跑；再次
+   *  结算时必须按累计差补新增量，否则第二轮整笔漏计。重复结算同一份快照则差为 0。
+   *  workflow 成员走 `enrichWorkflowUsage` 另一条路，本表不收它们。 */
+  private readonly subagentUsageTotals = new Map<
+    string,
+    { input: number; cacheRead: number; cacheWrite: number; output: number }
+  >();
+  /** 已见的 workflow 成员 childId（跨 run-end 保留）—— 防协议漂移/误认领时同一
+   *  子会话既走 workflow 补读、又走普通子代理补读形成双计。 */
+  private readonly workflowChildIds = new Set<string>();
   /** 动态工作流台账（runId → 聚合视图，key 为**发起它的 tool/call 的 callId**）。
    *
    *  DSH 的四条 `tool-workflow/*` 持久事件**都不带 callId**，而卡片必须落回那张
@@ -586,9 +606,9 @@ export class DshAdapter implements EngineAdapter {
       compatAudit.record(
         'dsh',
         'usage-dropped',
-        `workflow usage dropped at dispose: in=${leftoverBg.inputTokens} out=${leftoverBg.outputTokens} cached=${leftoverBg.cachedInputTokens}`,
+        `subagent/workflow usage dropped at dispose: in=${leftoverBg.inputTokens} out=${leftoverBg.outputTokens} cached=${leftoverBg.cachedInputTokens}`,
       );
-      log.warn('dsh', 'workflow background usage dropped at dispose (not flushed to ledger)', {
+      log.warn('dsh', 'subagent/workflow background usage dropped at dispose (not flushed to ledger)', {
         sessionId: this.sessionID,
         input: leftoverBg.inputTokens,
         output: leftoverBg.outputTokens,
@@ -598,6 +618,8 @@ export class DshAdapter implements EngineAdapter {
     // 子代理实时流全关（退订 + 停表；disposed 已置位，尾条冲刷会被 emit 闸拦下 ——
     // 这正是想要的：进程要走了，卡面不再需要补帧）。
     for (const childId of [...this.childStreams.keys()]) this.stopChildStream(childId);
+    this.subagentUsageTotals.clear();
+    this.workflowChildIds.clear();
     this.muxUnsub?.();
     this.muxUnsub = undefined;
     this.hostExitUnsub?.();
@@ -1504,6 +1526,7 @@ export class DshAdapter implements EngineAdapter {
       state: 'running',
     });
     this.workflowMemberIds.get(evt.runId)?.set(evt.memberSeq, evt.childId);
+    this.workflowChildIds.add(evt.childId);
     workflowViewRecount(view);
     this.emitWorkflow(callId);
   }
@@ -1791,7 +1814,53 @@ export class DshAdapter implements EngineAdapter {
    *
    * 失败整体静默：卡片维持「引擎未回报」的如实形态，绝不为一次补明细让收卡出错。
    */
-  private async hydrateSubagent(childId: string, callId: string, opts?: { skipProgress?: boolean }): Promise<void> {
+  /** 把**普通子代理**的自耗用量按累计差入账（来源：子会话 `tokenUsage` 投影）。
+   *
+   *  归属：父回合仍在跑且就是该子代理派发的那一回合 → 并入该回合账（与主线程
+   *  同一条 `turn.ended`）；否则（后台子代理在父回合结束后才结算、或子代理跨回合
+   *  存活）→ 进携带池，由 SessionManager 冲进兜底台账。两条路都复用
+   *  `TurnUsageAccumulator.addRaw`，分桶口径与父会话相同（input/cacheRead/cacheWrite
+   *  互斥相加，output 已含 reasoning）。
+   *
+   *  幂等由**累计差**保证：同一快照重放增量为 0；continuable 二次结算只补新增量。
+   *  workflow 成员不会走到这里 —— 它们没有被 `attachSubagentCatalog` 认领成普通
+   *  子代理，且 `workflowChildIds` 再挡一道，用量由 `enrichWorkflowUsage` 收。
+   */
+  private bookSubagentUsage(childId: string, detail: DshSubagentDetail): void {
+    if (!detail.usage || this.workflowChildIds.has(childId)) return;
+    const cur = {
+      input: detail.usage.input,
+      cacheRead: detail.usage.cacheRead,
+      cacheWrite: detail.usage.cacheWrite,
+      output: detail.usage.output,
+    };
+    const prev = this.subagentUsageTotals.get(childId);
+    // 会话级投影是累计值：每次只入账相对上次的增量。重复结算同一快照差为 0；
+    // continuable 子代理第二轮继续跑时，新增量照常补入。
+    // 理论上累计量单调；若上游重置导致回退，按“整份重新计”处理（与
+    // diffCumulative 同向容错），避免把回退后的合法新账夹成 0。
+    const curTotal = cur.input + cur.cacheRead + cur.cacheWrite + cur.output;
+    const prevTotal = prev ? prev.input + prev.cacheRead + prev.cacheWrite + prev.output : 0;
+    const reset = prev ? curTotal < prevTotal && cur.input < prev.input && cur.output < prev.output : false;
+    const delta = reset || !prev
+      ? cur
+      : {
+          input: Math.max(0, cur.input - prev.input),
+          cacheRead: Math.max(0, cur.cacheRead - prev.cacheRead),
+          cacheWrite: Math.max(0, cur.cacheWrite - prev.cacheWrite),
+          output: Math.max(0, cur.output - prev.output),
+        };
+    this.subagentUsageTotals.set(childId, cur);
+    if (delta.input + delta.cacheRead + delta.cacheWrite + delta.output <= 0) return;
+    const view = this.subagents.get(childId);
+    if (this.turnDone && view && view.turnId === this.turnId) {
+      this.turnUsage.addRaw(delta, { model: detail.model });
+      return;
+    }
+    this.backgroundUsage.addRaw(delta, { model: detail.model });
+  }
+
+  private async hydrateSubagent(childId: string, callId: string, opts?: { skipProgress?: boolean; usageOnly?: boolean }): Promise<void> {
     const conn = this.host.conn();
     if (!conn) return;
     const call = await dshRpc(
@@ -1803,6 +1872,9 @@ export class DshAdapter implements EngineAdapter {
     if (!call?.ok || this.disposed) return;
     const detail = parseSubagentDetail(call.value);
     if (!detail) return;
+    this.bookSubagentUsage(childId, detail);
+    // 续跑后的重复结算只需补用量，不再重发卡面进度/预览（旧快照可能比实时流旧）。
+    if (opts?.usageOnly) return;
     const transcript = detail.turns?.map((t, i) => ({
       seq: t.turn,
       kind: 'text' as const,
@@ -2077,7 +2149,15 @@ export class DshAdapter implements EngineAdapter {
    */
   private settleSubagentByCallId(callId: string, status: 'completed' | 'failed' | 'canceled', text: string): void {
     const view = this.viewByCallId(callId);
-    if (view?.settled) return;
+    if (view?.settled) {
+      // continuable 子代理可能二次结算：卡已收，但子会话 tokenUsage 是累计值，
+      // 必须再读一次按累计差补账。重复的同一结算帧差为 0，不会双计。
+      const childId = this.childIdOfCallId(callId);
+      if (childId) {
+        void this.hydrateSubagent(childId, callId, { skipProgress: true, usageOnly: true }).catch(() => undefined);
+      }
+      return;
+    }
     if (view) view.settled = true;
     else {
       // 尚未被 catalog 认领的派发（前台派发常见）：从待认领队列摘掉。
