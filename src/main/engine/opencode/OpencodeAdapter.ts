@@ -45,7 +45,9 @@
  * `<think>` 内联二次分流（`ThinkSplitter`）/ 附件装配 / 额外目录预放行 / 命令清单拦截。
  */
 
-import { basename, dirname } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type {
@@ -65,6 +67,7 @@ import { buildToolCard, buildToolContent, syntheticCardId, type ToolCardOpts } f
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
 import { L } from '../../i18n';
+import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import { inlineImageMime, isTextLikePath } from '../attachments';
 import { ThinkSplitter } from '../thinkSplitter';
 import { addBreakdown, breakdownOf, bucketsToBreakdown, snapshotFromBreakdown, TurnUsageAccumulator, type UsageBreakdown } from '../turnUsage';
@@ -74,7 +77,7 @@ import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
 import { OC_V2_ROUTES, looksLikeHtml, ocV2SessionRoute } from './opencodeProtocol';
-import { opencodeFetchWithTimeout } from './opencodeHttp';
+import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 import type { OpencodeV2InjectTransport } from '../codec/opencodeCodec';
 
@@ -225,7 +228,11 @@ const KNOWN_IGNORED_SSE = new Set([
   'credential.updated', 'credential.switched', 'lsp.updated',
   'mcp.status.changed', 'mcp.tools.changed', 'mcp.resources.changed',
   // 会话生命周期（本端不消费，属正常流量）
-  'session.moved', 'session.renamed', 'session.metadata.updated', 'session.viewed',
+  'session.renamed', 'session.metadata.updated', 'session.viewed',
+  // 正常流量：压缩增量是真实高频事件；`session.status` 在 ServerDefinitions 内
+  //（当前版本无发布点，留作前向兼容）。v1 的 usage.recorded/command.executed/
+  // session.error 不在 v2 公共流，无需登记。
+  'session.compaction.delta', 'session.status',
   'session.agent.selected', 'session.model.selected', 'session.permissions', 'session.diff',
   'session.instructions.updated', 'session.message.content.updated',
   'session.inbox.delivery.changed', 'session.skill.activated',
@@ -255,6 +262,39 @@ const KNOWN_IGNORED_SSE = new Set([
 /** 工具卡构造 opts：opencode 现状不做标题清洗（与 v1 口径一致，行为等价）。 */
 const TOOL_CARD_OPTS: ToolCardOpts = { cleanTitle: 'never' };
 
+/**
+ * 引擎内部目录的 `external_directory` 白名单（镜像 opencode
+ * `packages/util/src/global-roots.ts` 与 v2.0.26 前的 agent 默认权限）。
+ *
+ * v2.0.26 删除了这些 allow（因为当时默认就是 allow）。本应用为恢复「cwd 外先问」
+ * 的旧语义加了 `ask *`，若不同时放行内部目录，模型按引擎系统提示读写
+ * tool-output / tmp / config 时会弹权限卡（内置提示明确说 tmp 已获外部访问批准）。
+ * 顺序：`ask *` → 额外根 allow → 本组 allow（权限规则后匹配覆盖前匹配）。
+ */
+let internalDirRuleCache: Json[] | undefined;
+function internalDirRules(): Json[] {
+  if (internalDirRuleCache) return internalDirRuleCache;
+  const slash = (p: string): string => p.replaceAll('\\', '/');
+  const home = homedir();
+  const dataRoot = join(process.env.XDG_DATA_HOME || join(home, '.local', 'share'), 'opencode');
+  const configRoot =
+    process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(home, '.config'), 'opencode');
+  let tmpRoot: string;
+  try {
+    // Global 服务会把 tmp canonicalize（realpath）；镜像同一口径，避免 macOS /var 符号链接误判。
+    tmpRoot = join(realpathSync(tmpdir()), 'opencode');
+  } catch {
+    tmpRoot = join(tmpdir(), 'opencode');
+  }
+  internalDirRuleCache = [
+    { action: 'external_directory', resource: `${slash(dataRoot)}/shell/*/*`, effect: 'allow' },
+    { action: 'external_directory', resource: `${slash(dataRoot)}/tool-output/*`, effect: 'allow' },
+    { action: 'external_directory', resource: `${slash(tmpRoot)}/*`, effect: 'allow' },
+    { action: 'external_directory', resource: `${slash(configRoot)}/*`, effect: 'allow' },
+  ];
+  return internalDirRuleCache;
+}
+
 export class OpencodeAdapter implements EngineAdapter {
   /** v2 的 `capabilities.input` 是模态数组，PDF 以文档块进模型；
    *  Word/Excel 仍退化成路径附注，由客户端本地抽文本兜底。 */
@@ -273,6 +313,10 @@ export class OpencodeAdapter implements EngineAdapter {
   }
 
   private sessionID = '';
+  /** 当前工作目录 —— 引擎可通过 `session_move`/worktree 工具把会话搬到别的目录
+   *  （`session.moved`）。位置级 HTTP 端点（model/command/form）与新建会话必须跟它走，
+   *  不能钉死在构造时的 `opts.cwd`（否则搬走后目录/命令/表单仍打旧 location）。 */
+  private currentDirectory: string;
   private turnId = 0;
   private disposed = false;
   private modelId: string;
@@ -406,6 +450,7 @@ export class OpencodeAdapter implements EngineAdapter {
     private readonly hub: OpencodeEventHub,
     private readonly emit: EngineEventSink,
   ) {
+    this.currentDirectory = opts.cwd;
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
     this.plan = opts.planMode === true;
@@ -443,11 +488,18 @@ export class OpencodeAdapter implements EngineAdapter {
     // 恢复：opencode 会话服务端持久化，GET 验证存在即可续接。
     let sid = '';
     let resumed = false;
+    let resumedPermissions: unknown;
     if (this.opts.resumeSessionId) {
       const res = await this.api(ocV2SessionRoute(this.opts.resumeSessionId));
       if (res.ok) {
         sid = this.opts.resumeSessionId;
         resumed = true;
+        // 会话可能在上次运行中被引擎搬到了别的目录（session_move / worktree）：
+        // 以服务端 location 为准，避免续接后位置级请求仍打旧目录。
+        const data = (res.json as Json | undefined)?.data as Json | undefined;
+        resumedPermissions = data?.permissions;
+        const dir = firstString((data?.location as Json | undefined)?.directory);
+        if (dir) this.applyDirectoryMove(dir);
       } else if (!this.opts.quietResumeFallback) {
         this.emit({
           type: 'error',
@@ -458,7 +510,7 @@ export class OpencodeAdapter implements EngineAdapter {
     }
     if (!sid) sid = await this.createSession();
     this.sessionID = sid;
-    if (resumed) await this.grantExtraDirs(sid);
+    if (resumed) await this.grantExtraDirs(sid, resumedPermissions);
     this.subscribe();
 
     // 模型合法性兜底：合法 slug 必含 '/'（providerID/modelID）——跨引擎 fork
@@ -1732,7 +1784,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.pendingChildIds.delete(childSessionId);
     this.childUnsubs.set(
       childSessionId,
-      this.hub.subscribe(this.opts.cwd, childSessionId, (evt) => this.onChildSse(childSessionId, view, evt)),
+      this.hub.subscribe(this.currentDirectory, childSessionId, (evt) => this.onChildSse(childSessionId, view, evt)),
     );
     log.info('engine.opencode', 'subscribed child session for subagent transcript', { childSessionId, toolCallId });
   }
@@ -2066,12 +2118,49 @@ export class OpencodeAdapter implements EngineAdapter {
 
   private subscribe(): void {
     this.hubUnsub?.();
-    this.hubUnsub = this.hub.subscribe(this.opts.cwd, this.sessionID, (evt) => this.onSse(evt));
+    this.hubUnsub = this.hub.subscribe(this.currentDirectory, this.sessionID, (evt) => this.onSse(evt));
     // 目录级订阅：v2 的目录刷新事件（agent/command/skill/model …）**不带会话键**，
     // 走不了按会话派发 —— 不订阅就会丢掉命令清单与模型目录的刷新。
     this.dirUnsub?.();
-    this.dirUnsub = this.hub.subscribeDirectory(this.opts.cwd, (evt) => this.onDirEvent(evt));
+    this.dirUnsub = this.hub.subscribeDirectory(this.currentDirectory, (evt) => this.onDirEvent(evt));
     this.boundGen = this.host.gen;
+  }
+
+  /**
+   * 工作目录漂移统一入口（`session.moved` 与 resume/换代对账共用）。
+   *
+   * v2 的 `session_move` / worktree 工具会在回合安全边界把会话搬到别的目录。
+   * 搬走后 `/api/event` 仍是**跨全部 location 的全局流**（协议文档：across all
+   * server locations），既有 SSE 订阅不需要重连；但**位置级 HTTP 端点**
+   *（`/api/command`、`/api/form` 等）必须改用新目录头，否则仍打旧 location。
+   * 会话级端点由服务端按 session 路由，不受影响。`/api/model` 由 host 统一拉取
+   *（`OpencodeServerHost.getCatalog` 当前按 server 默认 location），不在本方法的覆盖面。
+   */
+  private applyDirectoryMove(next: string): void {
+    if (!next || isSameWorkspacePath(next, this.currentDirectory)) return;
+    const prev = this.currentDirectory;
+    this.currentDirectory = next;
+    // SessionManager 据此更新 meta.cwd/engineSessionCwd，并重置跨根的变更台账。
+    this.emit({ type: 'session.meta', patch: { cwd: next, engineSessionCwd: next } });
+    log.info('engine.opencode', 'session working directory changed', { sessionId: this.sessionID, prev, next });
+    // 命令清单按 location 解析；目录/表单读取都走 api()（已用 currentDirectory），无需另拉。
+    void this.refreshCommands().catch(() => undefined);
+  }
+
+  /** 廉价 location 对账：SSE 是**易失流**（协议明言断线期间事件会丢），断线重连
+   *  窗口可能错过 `session.moved`。每次发送前用 `GET /api/session/:id` 的 location
+   *  兜一次，防位置级请求一直打旧目录。失败静默（下次再试）。 */
+  private async reconcileDirectoryFromServer(): Promise<void> {
+    if (!this.sessionID) return;
+    try {
+      const res = await this.api(ocV2SessionRoute(this.sessionID));
+      if (!res.ok) return;
+      const data = (res.json as Json | undefined)?.data as Json | undefined;
+      const dir = firstString((data?.location as Json | undefined)?.directory);
+      if (dir) this.applyDirectoryMove(dir);
+    } catch {
+      /* 对账失败不阻断 prompt */
+    }
   }
 
   /**
@@ -2125,6 +2214,8 @@ export class OpencodeAdapter implements EngineAdapter {
     await this.host.ensure();
     if (this.host.gen === this.boundGen) {
       if (this.catalog.settled === false) await this.refreshCatalogIfSettled();
+      // SSE 易失：断线窗口可能错过 session.moved，发送前做一次廉价 location 对账。
+      await this.reconcileDirectoryFromServer();
       return;
     }
     this.catalog = await this.host.getCatalog();
@@ -2132,6 +2223,11 @@ export class OpencodeAdapter implements EngineAdapter {
     if (!res.ok) {
       this.sessionID = await this.createSession();
       this.emit({ type: 'session.meta', patch: { engineSessionId: this.sessionID } });
+    } else {
+      // 换代/断线期间可能错过 `session.moved` —— 以服务端 location 对账。
+      const data = (res.json as Json | undefined)?.data as Json | undefined;
+      const dir = firstString((data?.location as Json | undefined)?.directory);
+      if (dir) this.applyDirectoryMove(dir);
     }
     this.subscribe();
   }
@@ -2380,6 +2476,14 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       // -------------------------------------------- 会话生命周期
+      case 'session.moved': {
+        // 引擎在安全边界把会话搬到新目录（session_move / worktree 工具）。
+        // 事件本身经旧 location 的全局 SSE 流送达；后续位置级请求必须跟新目录走。
+        const loc = (d.location ?? {}) as Json;
+        const next = firstString(loc.directory);
+        if (next) this.applyDirectoryMove(next);
+        return;
+      }
       case 'session.created': {
         // 子代理的子会话在创建时 announce 其 parentID —— **权威**父子锚点
         //（v1 只能从工具 metadata 里猜）；同时带 agent 与 model。
@@ -2916,19 +3020,31 @@ export class OpencodeAdapter implements EngineAdapter {
    * `{permission, pattern, action}`）—— **字段名与枚举值都变了**：
    * `action` 现在是动作名（如 `external_directory`），`resource` 是作用资源，
    * `effect` ∈ `allow|deny|ask`。
+   *
+   * **必须显式加回 `ask *`**（2026-10 适配）：v2.0.26 起引擎默认删掉了
+   * `external_directory: ask`（默认 wildcard allow），cwd 外访问不再弹卡。
+   * cyberslots 的权限模式 UX 依赖「cwd 外先问」的旧语义，故这里显式恢复；
+   * 额外根的 allow 排在 ask **之后**（权限规则后匹配覆盖前匹配）。
    */
   private extraDirRules(): Json[] {
-    return (this.opts.extraDirs ?? []).map((dir) => ({
-      action: 'external_directory',
-      resource: `${dir.replaceAll('\\', '/').replace(/\/+$/, '')}/*`,
-      effect: 'allow',
-    }));
+    const rules: Json[] = [{ action: 'external_directory', resource: '*', effect: 'ask' }];
+    for (const dir of this.opts.extraDirs ?? []) {
+      rules.push({
+        action: 'external_directory',
+        resource: `${dir.replaceAll('\\', '/').replace(/\/+$/, '')}/*`,
+        effect: 'allow',
+      });
+    }
+    // 引擎内部目录（tool-output / tmp / config / shell 输出）必须放行，否则模型
+    // 按系统提示访问它们时会弹卡（见 internalDirRules 注释）。
+    rules.push(...internalDirRules());
+    return rules;
   }
 
   /**
    * 新建会话（v2 路径 `/api/session`，body 带 location + permissions 预放行）。
    *
-   * **必须显式带 `location.directory = opts.cwd`**（2026-10-03 真机实证）：服务端
+   * **必须显式带 `location.directory = currentDirectory`**（2026-10-03 真机实证）：服务端
    * `session.create` handler 用 `ctx.payload.location ?? { directory: process.cwd() }`
    *（`packages/server/src/handlers/session.ts`），而 serve 进程 cwd = userData
    *（`OpencodeServerHost` spawn `{ cwd: app.getPath('userData') }`）—— 不带 location
@@ -2936,18 +3052,21 @@ export class OpencodeAdapter implements EngineAdapter {
    * 即触发 `external_directory` 权限（本次事故的源头）。`x-opencode-directory` 头
    * 对该端点**无效**（handler 不读 Location.Service）。
    * 子会话由引擎侧建（`parentID` 分支不带 location）→ 自动继承父 location，无需另处理。
+   * `currentDirectory` 会跟随 `session.moved` 更新（引擎可把会话搬到 worktree）。
    */
   private async createSession(): Promise<string> {
     const rules = this.extraDirRules();
     const body = JSON.stringify({
-      location: { directory: this.opts.cwd },
+      location: { directory: this.currentDirectory },
       ...(rules.length ? { permissions: rules } : {}),
     });
     let res = await this.api(OC_V2_ROUTES.sessions, { method: 'POST', body });
-    if (!res.ok && rules.length) {
+    // 仅当服务端**明确拒绝 permissions 字段**（400/422）时才无权限重发。对 5xx/401
+    // 重发会重复建会话（服务端不传 id 时每次生成新 id → 孤儿会话）。
+    if (!res.ok && rules.length && (res.status === 400 || res.status === 422)) {
       res = await this.api(OC_V2_ROUTES.sessions, {
         method: 'POST',
-        body: JSON.stringify({ location: { directory: this.opts.cwd } }),
+        body: JSON.stringify({ location: { directory: this.currentDirectory } }),
       });
     }
     if (!res.ok) throw new Error(L(`opencode 建会话失败 (HTTP ${res.status})`, `opencode session creation failed (HTTP ${res.status})`));
@@ -2959,10 +3078,19 @@ export class OpencodeAdapter implements EngineAdapter {
   }
 
   /** 已存会话（resume）补预放行：PATCH `/api/session/{id}` 的 permissions 合并。 */
-  private async grantExtraDirs(sid: string): Promise<void> {
+  private async grantExtraDirs(sid: string, current?: unknown): Promise<void> {
     const rules = this.extraDirRules();
     if (!rules.length) return;
-    await this.api(ocV2SessionRoute(sid), { method: 'PATCH', body: JSON.stringify({ permissions: rules }) }).catch(() => undefined);
+    // 引擎 `setPermissions` 是**整表替换**：已是同一份规则时不重复 PATCH，
+    // 避免每次 resume 把插件/他端设置的 session 权限冲掉。
+    if (Array.isArray(current) && JSON.stringify(current) === JSON.stringify(rules)) return;
+    const res = await this.api(ocV2SessionRoute(sid), {
+      method: 'PATCH',
+      body: JSON.stringify({ permissions: rules }),
+    }).catch(() => undefined);
+    if (res && !res.ok) {
+      compatAudit.record('opencode', 'rejected-method', 'PATCH /api/session/:id permissions', `HTTP ${res.status}`);
+    }
   }
 
   /** 控制类短请求（统一超时 + **HTML 假成功防御**）。 */
@@ -2974,7 +3102,9 @@ export class OpencodeAdapter implements EngineAdapter {
      *  再发一次），而 prompt 那条路同超时无害（没有重发语义）。 */
     timeoutMs = OPENCODE_CONTROL_TIMEOUT_MS,
   ): Promise<{ ok: boolean; status: number; json: unknown }> {
-    const res = await opencodeFetchWithTimeout(
+    // 头 + body 整体限时：`fetch` 收到头就 resolve，若 body 挂起，原封装会无限等
+    // （Agent bodyTimeout=0）。控制面每个请求都必须有界，尤其新增的 per-prompt 对账 GET。
+    const { res, text } = await opencodeFetchWithTimeoutBody(
       `${this.host.url}${path}`,
       {
         method: init?.method ?? 'GET',
@@ -2982,12 +3112,11 @@ export class OpencodeAdapter implements EngineAdapter {
         headers: {
           Accept: 'application/json',
           ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-          ...this.host.headers(this.opts.cwd),
+          ...this.host.headers(this.currentDirectory),
         },
       },
       timeoutMs,
     );
-    const text = await res.text().catch(() => '');
     // v2 对未注册路径回 SPA HTML + 200 —— 当成「空数据」会静默吞掉协议错配
     //（红线 #1：绝不许把「协议写错」伪装成「引擎不支持」）。
     if (looksLikeHtml(text)) {
@@ -3061,7 +3190,7 @@ export class OpencodeAdapter implements EngineAdapter {
     init: { method?: string; body?: string } | undefined,
     timeoutMs: number,
   ): Promise<{ ok: boolean; status: number; text: string }> {
-    const res = await opencodeFetchWithTimeout(
+    const { res, text } = await opencodeFetchWithTimeoutBody(
       `${this.host.url}${path}`,
       {
         method: init?.method ?? 'GET',
@@ -3069,12 +3198,11 @@ export class OpencodeAdapter implements EngineAdapter {
         headers: {
           Accept: 'application/json',
           ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-          ...this.host.headers(this.opts.cwd),
+          ...this.host.headers(this.currentDirectory),
         },
       },
       timeoutMs,
     );
-    const text = await res.text().catch(() => '');
     // 同 api()：HTML 假成功必须显式挡（否则 200 + SPA 会被当成导入成功）。
     if (looksLikeHtml(text)) {
       compatAudit.record('opencode', 'protocol-mismatch', path, `HTTP ${res.status} text/html`);

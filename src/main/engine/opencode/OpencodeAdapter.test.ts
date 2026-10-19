@@ -269,6 +269,101 @@ describe('OpencodeAdapter v2 信封与事件路由', () => {
   });
 });
 
+describe('OpencodeAdapter 会话目录漂移（session.moved）', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function makeMoveAdapter(
+    cwd: string,
+    respond?: (path: string) => string,
+  ): {
+    adapter: OpencodeAdapter;
+    events: EngineEvent[];
+    headerDirs: Array<string | undefined>;
+  } {
+    const events: EngineEvent[] = [];
+    const headerDirs: Array<string | undefined> = [];
+    vi.stubGlobal('fetch', (url: string) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(respond?.(path) ?? '') });
+    });
+    const host = {
+      url: 'http://127.0.0.1:9',
+      headers: (dir?: string) => {
+        headerDirs.push(dir);
+        return {};
+      },
+      gen: 1,
+      ensure: () => Promise.resolve(''),
+      getCatalog: () => Promise.resolve({ models: [], defaults: {} }),
+    } as never;
+    const adapter = new OpencodeAdapter({ cwd }, host, hubStub, (e) => events.push(e));
+    return { adapter, events, headerDirs };
+  }
+
+  it('★ session.moved → currentDirectory/meta.cwd/engineSessionCwd 同步，后续位置级请求带新目录头', async () => {
+    const a = makeMoveAdapter('/tmp/old');
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    (a.adapter as unknown as { onSse: (e: OpencodeSseEvent) => void }).onSse(
+      sse('session.moved', withSid({ location: { directory: '/tmp/new' }, projectID: 'p' })),
+    );
+
+    expect((a.adapter as unknown as { currentDirectory: string }).currentDirectory).toBe('/tmp/new');
+    const meta = of(a.events, 'session.meta').at(-1);
+    expect(meta?.patch).toMatchObject({ cwd: '/tmp/new', engineSessionCwd: '/tmp/new' });
+
+    // 位置级端点（命令清单）必须改用新目录头；会话级端点由服务端按 session 路由。
+    const api = (a.adapter as unknown as { api: (p: string) => Promise<unknown> }).api;
+    await api.call(a.adapter, '/api/command');
+    expect(a.headerDirs.at(-1)).toBe('/tmp/new');
+    await a.adapter.dispose();
+  });
+
+  it('★ 同目录（尾斜杠/./ 差异）不误报移动', async () => {
+    const a = makeMoveAdapter('/tmp/repo');
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    (a.adapter as unknown as { onSse: (e: OpencodeSseEvent) => void }).onSse(
+      sse('session.moved', withSid({ location: { directory: '/tmp/./repo/' }, projectID: 'p' })),
+    );
+
+    expect((a.adapter as unknown as { currentDirectory: string }).currentDirectory).toBe('/tmp/repo');
+    expect(of(a.events, 'session.meta')).toHaveLength(0);
+    await a.adapter.dispose();
+  });
+
+  it('★ ensureLive 换代对账：GET session 的 location 与本地不同 → 同步目录', async () => {
+    const a = makeMoveAdapter('/tmp/old', (path) =>
+      path === '/api/session/ses_1'
+        ? JSON.stringify({ data: { id: 'ses_1', location: { directory: '/tmp/new' } } })
+        : '',
+    );
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    // host.gen=1，boundGen 置 0 → 走换代对账分支（真实场景：serve 崩溃重启）。
+    (a.adapter as unknown as { boundGen: number }).boundGen = 0;
+
+    await (a.adapter as unknown as { ensureLive: () => Promise<void> }).ensureLive();
+
+    expect((a.adapter as unknown as { currentDirectory: string }).currentDirectory).toBe('/tmp/new');
+    const meta = of(a.events, 'session.meta').at(-1);
+    expect(meta?.patch).toMatchObject({ cwd: '/tmp/new', engineSessionCwd: '/tmp/new' });
+    await a.adapter.dispose();
+  });
+
+  it('★ ensureLive 同代次也对账（防 SSE 断线窗口丢 session.moved）', async () => {
+    const a = makeMoveAdapter('/tmp/old', (path) =>
+      path === '/api/session/ses_1'
+        ? JSON.stringify({ data: { id: 'ses_1', location: { directory: '/tmp/new' } } })
+        : '',
+    );
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    (a.adapter as unknown as { boundGen: number }).boundGen = 1; // 与 host.gen 相同
+
+    await (a.adapter as unknown as { ensureLive: () => Promise<void> }).ensureLive();
+
+    expect((a.adapter as unknown as { currentDirectory: string }).currentDirectory).toBe('/tmp/new');
+    await a.adapter.dispose();
+  });
+});
+
 describe('OpencodeAdapter v2 权限面', () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -1926,9 +2021,29 @@ describe('OpencodeAdapter v2 端点接线', () => {
     const rules = (a.adapter as unknown as { extraDirRules: () => Json[] }).extraDirRules.call(
       Object.assign(a.adapter, { opts: { cwd: '.', extraDirs: ['D:\\other'] } }),
     );
-    expect(rules).toHaveLength(1);
-    expect(rules[0]).toMatchObject({ action: 'external_directory', effect: 'allow' });
-    expect(String(rules[0]!.resource)).toContain('D:/other');
+    // v2.0.26 起引擎默认不再对 cwd 外访问弹卡；这里显式加回 `ask *`，
+    // 额外根与引擎内部目录的 allow 必须排在其后（权限规则后匹配覆盖前匹配）。
+    expect(rules[0]).toMatchObject({ action: 'external_directory', resource: '*', effect: 'ask' });
+    expect(rules[1]).toMatchObject({ action: 'external_directory', effect: 'allow' });
+    expect(String(rules[1]!.resource)).toContain('D:/other');
+    // 引擎内部目录（tool-output / tmp / config / shell 输出）必须放行，否则模型
+    // 按系统提示访问它们时会弹卡。
+    const internal = rules.slice(2);
+    expect(internal).toHaveLength(4);
+    for (const rule of internal) expect(rule).toMatchObject({ action: 'external_directory', effect: 'allow' });
+    const resources = internal.map((r) => String(r.resource));
+    expect(resources.some((r) => r.endsWith('/opencode/shell/*/*'))).toBe(true);
+    expect(resources.some((r) => r.endsWith('/opencode/tool-output/*'))).toBe(true);
+    await a.adapter.dispose();
+  });
+
+  it('★ 无额外目录时仍带 `ask *` + 引擎内部目录 allow（恢复 v2.0.26 前的权限语义）', async () => {
+    const a = makeAdapter();
+    const rules = (a.adapter as unknown as { extraDirRules: () => Json[] }).extraDirRules.call(
+      Object.assign(a.adapter, { opts: { cwd: '.' } }),
+    );
+    expect(rules[0]).toEqual({ action: 'external_directory', resource: '*', effect: 'ask' });
+    expect(rules).toHaveLength(5);
     await a.adapter.dispose();
   });
 });
@@ -2374,6 +2489,48 @@ describe('OpencodeAdapter 子代理权限/表单路由与看门狗让位（2026-
     expect(call?.method).toBe('POST');
     expect((call?.body as Json | undefined)?.location).toEqual({ directory: 'D:\\ai-agent\\cyberslots' });
     expect(sid).toBe('ses_new');
+    await a.adapter.dispose();
+  });
+
+  it('★ createSession 5xx 不重发（防服务端已建会话留下孤儿）', async () => {
+    let posts = 0;
+    const a = makeAdapter({
+      respond: (path) => {
+        if (path !== '/api/session') return {};
+        posts++;
+        return posts === 1 ? { ok: false, status: 500, body: '' } : { body: JSON.stringify({ data: { id: 'ses_new' } }) };
+      },
+    });
+    await expect(a.as.createSession()).rejects.toThrow();
+    expect(posts).toBe(1);
+    await a.adapter.dispose();
+  });
+
+  it('★ createSession 400（permissions 被拒）→ 无权限重发', async () => {
+    let posts = 0;
+    const a = makeAdapter({
+      respond: (path) => {
+        if (path !== '/api/session') return {};
+        posts++;
+        return posts === 1 ? { ok: false, status: 400, body: '' } : { body: JSON.stringify({ data: { id: 'ses_new' } }) };
+      },
+    });
+    const sid = await a.as.createSession();
+    expect(sid).toBe('ses_new');
+    expect(posts).toBe(2);
+    const postCalls = a.calls.filter((c) => c.path === '/api/session');
+    expect((postCalls[1]!.body as Json | undefined)?.permissions).toBeUndefined();
+    await a.adapter.dispose();
+  });
+
+  it('★ grantExtraDirs 已是同一份规则 → 不重复 PATCH（setPermissions 是整表替换）', async () => {
+    const a = makeAdapter({ cwd: '/tmp/repo' });
+    const rules = (a.adapter as unknown as { extraDirRules: () => Json[] }).extraDirRules.call(a.adapter);
+    const grant = (a.adapter as unknown as { grantExtraDirs: (sid: string, current?: unknown) => Promise<void> }).grantExtraDirs;
+    await grant.call(a.adapter, S, rules);
+    expect(a.calls.filter((c) => c.method === 'PATCH')).toHaveLength(0);
+    await grant.call(a.adapter, S, []);
+    expect(a.calls.filter((c) => c.method === 'PATCH')).toHaveLength(1);
     await a.adapter.dispose();
   });
 });
