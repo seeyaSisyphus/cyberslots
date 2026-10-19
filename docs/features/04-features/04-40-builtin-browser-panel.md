@@ -356,14 +356,39 @@ SGVsbG8gd29ybGQ…
 
 **落地实现**：
 
-- **纯函数分流真源（`src/main/webbrowser/webContextMenu.ts`）**：`buildWebContextMenuEntries(input)` 接收 params 快照（linkURL / mediaType / srcURL / isEditable / hasSelection / editFlags / canGoBack / canGoForward），输出声明式条目数组（`{ action, zh, en, enabled }` 或 `'separator'`），零 Electron 依赖、可单测。五形态分流：
+- **纯函数分流真源（`src/main/webbrowser/webContextMenu.ts`）**：`buildWebContextMenuEntries(input)` 接收 params 快照（linkURL / mediaType / srcURL / hasImageContents / isEditable / hasSelection / editFlags / canGoBack / canGoForward / canOpenInTab），输出声明式条目数组（`{ action, zh, en, enabled }` 或 `'separator'`），零 Electron 依赖、可单测。五形态分流：
   - 链接组：在新页签打开链接 / 在系统浏览器打开 / 复制链接地址（打开类仅 http(s) 可用，复制不受协议限制）；
   - 媒体组：图片 / 视频 / 音频名词随类型切换（在新页签打开图片 / 图片另存为… / 复制图片 / 复制图片地址），blob: 等非 http(s) 源不出「新页签打开」，另存与复制保留；图链接时链接组与媒体组并存；
   - 可编辑组：撤销 / 重做 | 剪切 / 复制 / 粘贴 | 全选，按 `editFlags` 置灰不隐藏（位置稳定形成肌肉记忆）；
   - 选中文本组：复制 / 全选（仅非可编辑态，可编辑态由编辑组覆盖）；
   - 页面兜底组：后退 / 前进 / 重新加载（仅在什么都没命中时出现，按 `navigationHistory` 置灰），末尾恒定「检查」；导航措辞与渲染层工具栏同源（后退 / 前进 / 重新加载）。
-- **原生菜单接线（`src/main/webbrowser/WebBrowserService.ts`）**：`wireWebContents` 单点挂 `context-menu` —— 嵌入视图与弹出窗共用同一 `WebContentsView`，换宿主自动生效；`Menu.popup` 走原生菜单避开 WCV airspace（渲染层 HTML 菜单会被页面画面盖住，与 `devtoolsModeMenu` 同一约束），宿主窗口跟随 view 当前宿主。动作执行映射全部走显式 `wc.*` 方法（`cut/copy/paste/selectAll/undo/redo/copyImageAt/downloadURL/navigationHistory`），**不用 Menu role**（主窗 / 嵌入 view / 弹出窗多 webContents 并存，role 按焦点派发有歧义）；「另存为」自动进既有 `will-download → trackDownload` 下载管道；「检查」在 DevTools 未开时先 `openDevTools` 再等 `devtools-opened` 落点 `inspectElement`。链接 / 媒体地址可能携带 SSO token，日志只记动作摘要、不记 URL。
+- **原生菜单接线（`src/main/webbrowser/WebBrowserService.ts`）**：`wireWebContents` 单点挂 `context-menu` —— 嵌入视图与弹出窗共用同一 `WebContentsView`，换宿主自动生效；`Menu.popup` 走原生菜单避开 WCV airspace（渲染层 HTML 菜单会被页面画面盖住，与 `devtoolsModeMenu` 同一约束），宿主窗口跟随 view 当前宿主。动作执行映射全部走显式 `wc.*` 方法（`cut/copy/paste/selectAll/undo/redo/copyImageAt/downloadURL/navigationHistory`），**不用 Menu role**（主窗 / 嵌入 view / 弹出窗多 webContents 并存，role 按焦点派发有歧义）；「另存为」自动进既有 `will-download → trackDownload` 下载管道；「检查」在 DevTools 未开时先 `openDevTools` 再等 `devtools-opened` 落点 `inspectElement`。链接 / 媒体地址可能携带 SSO token，菜单日志只记动作摘要；导航链路的 URL 落盘脱敏见下节（2026-10-19 端到端收口）。
 
 **与既有模式的优先级（无需额外判据）**：页面 `preventDefault(contextmenu)` 时 Chromium 不上报 `context-menu` 事件 —— Google Docs 等网页自定义右键菜单天然优先；批注 / 元素拾取模式的注入层 `block`（`preventDefault`）同理压住原生菜单；录制模式按契约 151 不拦 `contextmenu`，原生菜单正常可用且不污染录制流。
 
 **契约与验证**：`docs/agents/browser-computer.md` 沉淀契约 415（`AGENTS.md` 索引经 `agents-md.mjs sync` 同步）；新增 `webContextMenu.test.ts` 12 例全绿（逐形态条目序列、enabled 映射、组间单分隔符、文案 zh/en 完备、图链接并存、blob 降级）；`src/main/webbrowser/` 套件 16 文件 288 例无回归；`npm run typecheck`（node / web / mobile + 全部门禁）通过；`npm run lint` 本文件零违规。**待用户实测**：嵌入视图与弹出窗分别右键链接 / 图片 / 输入框 / 选中文本 / 空白页，确认菜单形态与置灰状态；Google Docs 类网页右键仍出网页自定义菜单；批注模式右键无原生菜单。
+
+## 内置浏览器右键菜单端到端收口（2026-10-19 · 契约 415 修订）
+
+**背景与判据（功能设计遗漏补齐 + 工程质量收口）**：2026-10-18 右键菜单落地后，收尾审核发现两处「承诺只落在局部」的缺口：① 菜单自身只记动作摘要，但「在新页签打开」复用 `newTab → loadTabUrl → did-finish-load` 与 `window.open` 既有导航链，下游 `web.tab` / `web.nav` / `web.pop` 仍原样落完整 URL（可能携带 SSO token），契约 415 的「地址绝不进日志」并未端到端成立；② 动作执行是 17 个 case 的 `switch`，测试只能静态断言 `case 'X':` 存在，把 `paste` 写成 `wc.copy()`、`back` 写成 `goForward()` 时 20 例仍全绿，属「动作映射只规划了能跑通、未规划可失败验证」。
+
+**落地实现**：
+
+- **导航日志端到端脱敏（`src/main/webbrowser/WebBrowserService.ts`）**：9 处 URL 日志统一过数据出口真源 `redactUrlForTool`（`src/main/browser/policy.ts`）：敏感 query（token / auth / secret…）打码为 `***`、hash 剥除、非 http(s) 原样；覆盖 `group created` / `tab created` / `tab recreated after crash` / `loadURL` / `loadURL rejected` / `did-finish-load` / `window.open` 三分支。非敏感 query 保留，不牺牲导航可观测性。
+- **动作映射纯函数化与依赖注入（`src/main/webbrowser/webContextMenu.ts` / `WebBrowserService.ts`）**：17 动作收敛为 `Record<WebContextMenuAction, Handler>` 全量动作表 + `executeWebContextMenuAction(action, target, params, effects)`；target 为 webContents 鸭子类型、effects 为宿主副作用（新页签 / 系统浏览器 / 剪贴板 / DevTools 模式 / 状态标记 / 日志），模块保持零 Electron 依赖；service 侧只剩四条存活守卫（销毁 / 组注册表身份 / tab 归属 / view 指针）与 6 个 effects 闭包，旧 `switch` 整块删除，行为、实参、副作用顺序逐项对齐。
+- **可失败验证（`src/main/webbrowser/webContextMenu.test.ts`）**：20 → 49 例，覆盖 17 动作「通道 + 方法名 + 实参 + 顺序」完整矩阵、inspect 三专项、AST 正向守卫（listener 唯一调用 / click 5 实参 / params 投影 10 字段 / 执行注入唯一性 / 存活守卫 / effects 闭包 / 零 Electron 依赖）与导航日志脱敏守卫（简写 / 引号 / 计算属性名 / 元素访问归一化）。对抗审核确认并修复 4 条守卫缺口（引号键绕过、投影无守卫、listener 唯一性未断言、effects 文本比对折叠字面量空白）。
+
+**契约与验证**：`docs/agents/browser-computer.md` 契约 415 同步为「条目分流 + 动作执行映射双真源、service 只做快照 / 存活守卫 / effects 接线」并补端到端脱敏判据；`npx vitest run src/main/webbrowser/` 16 文件 325 例全绿；`npm run typecheck`（node / web / mobile + 全部门禁）exit 0；三文件 oxlint 0 违规；变异自检（动作错配 / 引号键裸透传 / 投影字段错接 / listener 多调）均按预期转红后逐字节还原。未跑全量（契约 417）。**待用户实测**：重启后右键各形态菜单行为不变；含 token 的链接经「在新页签打开」后，日志中该参数应为 `***`。
+
+## 地址栏手动输入裸本地路径（2026-10-19 · 契约 435）
+
+**背景与判据（功能设计遗漏补齐）**：用户问「内置浏览器现在不能打开本地 html 吗？直接输入文件路径，html 结尾的，为何 chrome 能开，内置浏览器不能开」。核对代码后确认**不是类型闸门问题**：地址栏导航统一走 `normalizeNavUrl`（`src/main/webbrowser/urlClassify.ts`），它只认 `http(s)://` / `file://` / localhost / 域名四类输入，裸本地绝对路径（POSIX 根 `/home/u/a.html`、Windows 盘符 `C:\work\a.html`、UNC `\\server\share\a.html`）一律返回 `null`，`loadTabUrl` 随即静默 `return` —— 连「仅支持网页 / SVG / XML / 图片」的类型闸门提示都走不到。显式 `file:///…` 本就能正常打开，属「地址栏只规划了 URL 形态、未规划本地路径形态」的功能设计遗漏（Chrome omnibox 的 URL fixup 心智）。
+
+**落地实现**：
+
+- **地址栏专用归一化（`src/main/webbrowser/urlClassify.ts`）**：新增 `normalizeAddressBarInput`，在标准归一化前额外接受三类裸本地绝对路径，转成 `file://` 后交给同一道类型闸门。边界：`//host` 不按 UNC 处理（协议相对写法保持原结果）；`#` / `?` 按 URL 后缀保留（与聊天本地链接一致）；粘贴的 `%20` 先解码再编码，防 `%` 二次转义；`\\?\C:\…` / `\\?\UNC\…` 扩展长度前缀先剥离（其中 `?` 不是 query 分隔符）；编码分隔符（`%2F` / `%5C`）不得把 POSIX 路径升级成 UNC host；`~/` 与相对路径不解析（纯函数拿不到工作区基准，猜错比不动更糟）。
+- **只放开地址栏（`src/main/webbrowser/WebBrowserService.ts`）**：`loadTabUrl` 新增 `manualInput` 标志（默认 false），只有地址栏入口 `navigate` 传 true；页面 `will-navigate` / `window.open` / 程序化 `webOpen`（聊天链接、终端、通知）继续走严格 `normalizeNavUrl`。`open()` 的既有组分支改走私有 `navigateExisting`（严格档），防止程序化打开因复用 `navigate` 而静默获得裸路径能力。组不存在时地址栏就地 `createGroup(..., manualInput=true)`（root 由主进程 `cwdOf` 权威派生），不再分流到程序化 `webOpen`。
+- **渲染层（`src/renderer/src/components/WebBrowserPanel.tsx`）**：地址栏 `openUrl` 不再按 `hasView` 分流到 `webOpenInPanel`，统一走 `webNavigate`（组由主进程建）；弹出窗地址栏（`src/renderer/src/popup/main.ts`）本就走同一通道，自动生效。
+- **类型闸门不变**：`fileNavGuard` 仍是唯一类型判定，`file:` 导航无论来源都先过 `isBlockedFileNavigation` —— md / txt / 代码 / json / pdf / 目录照旧拦截并给出占位提示。
+
+**验证**：新增 `src/main/webbrowser/urlClassify.test.ts` 16 例，锁死「严格档不收裸路径 / 地址栏档收裸路径」分界及 `//host`、编码、后缀、`\\?\`、UNC 升级等边界；`npx vitest run --dir src/main/webbrowser` **17 文件 / 341 例全绿**；`npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes / test-policy）exit 0；Opus + Sonnet 双路对抗审核 0 阻断 / 0 主要，按审核修复 `\\?\` 前缀误切与 `%2F` 升级两个边界后复审。未跑全量（契约 417）。**待用户实测**：面板 / 弹窗地址栏输入 `/abs/path/a.html`、含空格或中文的绝对路径、`C:\work\a.html`、`\\server\share\a.html` 应直接加载；输入 `.md` 仍出现类型拦截提示；页面内 `window.open` 不因本次放宽获得裸路径解析。
