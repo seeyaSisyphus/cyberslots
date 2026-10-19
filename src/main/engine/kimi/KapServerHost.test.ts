@@ -2,11 +2,12 @@
  * KapServerHost 单元测试（2026-09-16）。
  *
  * 桩掉外部世界（child_process / CLI 解析 / fetch），被测的是**真身** host。
- * 锁两件事：
- *   1) 有统一子代理模型时 spawn env 打开实验开关，并在 server 起好后 PATCH 下发；
- *   2) 改回「跟随主模型」时必须**显式关开关**（env='0'）且不再 PATCH —— KAP 的
- *      config 是 merge 语义，早期版本写进 config.toml 的 [secondary_model] 无法用
- *      空对象清除，只有这个 env 能压过它。
+ * 锁三件事：
+ *   1) 有统一子代理模型时在 server 起好后 PATCH 下发；
+ *   2) 改回「跟随主模型」时不再 PATCH 旧值（KAP 的 config 是 merge 语义，早期
+ *      版本写进 config.toml 的 [secondary_model] 清不掉，只能靠回读对账如实上报）；
+ *   3) spawn env **不再写** `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL` —— 该实验开关
+ *      已随 kimi-code 0.42.0 删除，写它是空操作（契约 334）。
  */
 
 import { EventEmitter } from 'node:events';
@@ -81,14 +82,16 @@ afterEach(() => {
 });
 
 describe('KapServerHost 统一子代理模型语义', () => {
-  it('有配置：env 开开关 + 起好 server 后 PATCH 下发', async () => {
+  it('有配置：起好 server 后 PATCH 下发；spawn env 不写已删除的实验开关', async () => {
     state.spawn.mockImplementation(() => fakeChild(58627, 'tok-a'));
     const host = new KapServerHost();
     host.setSecondaryModelProvider(() => ({ key: 'k1', payload: { default_model: 'kimi-k2', force: false } }));
 
     await host.ensure();
 
-    expect(envOf(0).KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL).toBe('1');
+    // 该 env 已随 kimi-code 0.42.0（PR #3634）删除，全包零读取点：写它既无效、
+    // 又会让人误以为「跟随主模型」有 env 通道可压过引擎残留（契约 334 明令禁止）。
+    expect(envOf(0)).not.toHaveProperty('KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL');
     const post = fetchMock.mock.calls.find((c) => String(c[0]).endsWith('/api/v1/config') && (c[1] as { method?: string })?.method === 'POST');
     expect(post).toBeDefined();
     const body = JSON.parse(String((post![1] as { body: string }).body)) as { secondary_model: unknown };
@@ -175,7 +178,7 @@ describe('KapServerHost 统一子代理模型语义', () => {
     expect(posts[1]).toEqual({ default_model: 'kimi-k2', force: false, models: { m3: '', 'kimi-k2': '' } });
   });
 
-  it('改回跟随主模型：换代后 env 显式关，且不再 PATCH 旧值', async () => {
+  it('改回跟随主模型：换代后不再 PATCH 旧值，且 spawn env 保持不写实验开关', async () => {
     state.spawn.mockImplementation(() => fakeChild(58628, 'tok-b'));
     const host = new KapServerHost();
     let cfg: { key: string; payload: Record<string, unknown> } | undefined = {
@@ -192,7 +195,7 @@ describe('KapServerHost 统一子代理模型语义', () => {
     host.stop();
     await host.ensure();
 
-    expect(envOf(1).KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL).toBe('0');
+    expect(envOf(1)).not.toHaveProperty('KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL');
     const postsAfterSecond = fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/config') && (c[1] as { method?: string })?.method === 'POST').length;
     expect(postsAfterSecond).toBe(1); // 没有第二次 PATCH：旧值不再被写回去
     expect(host.adoptedExternal).toBe(false);
@@ -285,5 +288,93 @@ describe('KapServerHost 统一子代理模型语义', () => {
     expect(info.origin).toBe('http://127.0.0.1:58630');
     expect(seen).toEqual([true]);
     expect(state.spawn).not.toHaveBeenCalled(); // 复用了外来实例，不再 spawn
+  });
+});
+
+/** 目录测试（`GET /api/v1/models` 的解析与缓存）：锁 wire 字段名 → 消费端形状的
+ *  映射，以及档位合成（`@shared/kimiEfforts`）在目录侧同样生效。字段名一旦漂移
+ *  （如 `display_name` 改名），这里必须先红 —— 否则桌面选择器会静默退回裸技术 id。 */
+describe('KapServerHost 模型目录（/models）', () => {
+  const catalogBody = {
+    code: 0,
+    data: {
+      items: [
+        {
+          provider: 'kimi',
+          model: 'kimi/k3',
+          display_name: 'Kimi K3',
+          max_context_size: 262144,
+          capabilities: ['thinking'],
+          support_efforts: ['low', 'high'],
+          default_effort: 'high',
+        },
+        {
+          provider: 'kimi',
+          model: 'kimi/k3-256k',
+          capabilities: ['always_thinking'],
+          support_efforts: ['low', 'high'],
+          upgrade: { model: 'kimi/k3', migration_markdown: '改用 k3', retirement_at: '2026-12-01' },
+        },
+        { provider: 'kimi', model: 'kimi/plain' },
+      ],
+    },
+  };
+
+  const withCatalog = (): void => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/models')) return { ok: true, status: 200, json: async () => catalogBody };
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+  };
+
+  it('解析 wire 字段并合成档位：非 always_thinking 前置 off、always_thinking 不前置', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58641, 'tok-c1'));
+    withCatalog();
+    const host = new KapServerHost();
+
+    const entries = await host.fetchModelCatalog();
+
+    expect(entries).toEqual([
+      {
+        model: 'kimi/k3',
+        displayName: 'Kimi K3',
+        maxContextSize: 262144,
+        efforts: ['off', 'low', 'high'],
+        defaultEffort: 'high',
+      },
+      {
+        model: 'kimi/k3-256k',
+        efforts: ['low', 'high'],
+        defaultEffort: 'high',
+        upgrade: { model: 'kimi/k3', migrationMarkdown: '改用 k3', retirementAt: '2026-12-01' },
+      },
+      // 无 capabilities/support_efforts → 无档位面；其余字段缺省即不出现（绝不猜值）。
+      { model: 'kimi/plain' },
+    ]);
+  });
+
+  it('二次调用命中缓存：不重复请求 /models', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58642, 'tok-c2'));
+    withCatalog();
+    const host = new KapServerHost();
+
+    await host.fetchModelCatalog();
+    await host.fetchModelCatalog();
+
+    const calls = fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/models'));
+    expect(calls).toHaveLength(1);
+  });
+
+  it('server 换代（reset）后缓存作废：新 CLI 的目录必须重新拉', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58643, 'tok-c3'));
+    withCatalog();
+    const host = new KapServerHost();
+
+    await host.fetchModelCatalog();
+    host.stop();
+    await host.fetchModelCatalog();
+
+    const calls = fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/models'));
+    expect(calls).toHaveLength(2);
   });
 });

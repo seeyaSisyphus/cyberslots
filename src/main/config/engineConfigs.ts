@@ -8,6 +8,7 @@ import { parse as tomlParse } from 'smol-toml';
 import { spawnSync } from 'node:child_process';
 
 import { spawnProbe } from '../engine/spawnProbe';
+import { kimiEffortDomain } from '@shared/kimiEfforts';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -192,23 +193,19 @@ export function readKimiConfigAsync(): Promise<KimiConfigSnapshot> {
   return probeCliVersionAsync('kimi').then(readKimiConfigCore);
 }
 
-/** 合成 kimi 模型的思考档位面板值域，对齐 CLI 0.30 buildThinkingOption：
- *  值域 = support_efforts，非 always_thinking 模型前置 off 行；无 capabilities
- *  thinking 声明 = 不支持思考 → 无档位；overrides 子块优先（托管刷新仅保留
- *  overrides，本体值会被服务端重写）。 */
+/** 合成 kimi 模型的思考档位面板值域 —— 规则与 KAP 目录侧共用
+ *  `@shared/kimiEfforts`（单一真源），此处只负责 config.toml 的取值口径：
+ *  `overrides` 子块优先（托管刷新仅保留 overrides，本体值会被服务端重写）。 */
 function kimiModelEfforts(m: Json): Pick<KimiConfigModel, 'efforts' | 'defaultEffort'> {
   const o = (m.overrides ?? {}) as Json;
-  const caps = (Array.isArray(m.capabilities) ? m.capabilities : []).map((c) => String(c).toLowerCase());
-  const always = caps.includes('always_thinking');
-  if (!always && !caps.includes('thinking')) return {};
-  const declared = (Array.isArray(o.support_efforts) ? o.support_efforts : Array.isArray(m.support_efforts) ? m.support_efforts : [])
-    .map((e) => String(e))
-    .filter(Boolean);
-  const efforts = always ? declared : ['off', ...declared];
-  if (efforts.length < 2) return {}; // 无可选档（纯 on/off 布尔模型也不值得出控件）
-  const rawDefault = str(o.default_effort) ?? str(m.default_effort);
-  const defaultEffort = rawDefault && declared.includes(rawDefault) ? rawDefault : declared[Math.floor(declared.length / 2)];
-  return { efforts, defaultEffort };
+  const domain = kimiEffortDomain({
+    capabilities: (Array.isArray(m.capabilities) ? m.capabilities : []).map((c) => String(c)),
+    supportEfforts: (Array.isArray(o.support_efforts) ? o.support_efforts : Array.isArray(m.support_efforts) ? m.support_efforts : []).map(
+      (e) => String(e),
+    ),
+    defaultEffort: str(o.default_effort) ?? str(m.default_effort),
+  });
+  return domain ?? {};
 }
 
 function readCodexConfigCore(version: string | undefined): CodexConfigSnapshot {

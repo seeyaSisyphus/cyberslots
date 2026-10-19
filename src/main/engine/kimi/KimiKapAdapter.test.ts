@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
+import { compatAudit } from '../compatAudit';
 import { KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
 import type { KapServerHost } from './KapServerHost';
 
@@ -1615,6 +1616,249 @@ describe('KimiKapAdapter 周期性对账（丢帧自愈）', () => {
 
     await reconcile(as);
     await expect(done).resolves.toBe('completed');
+    await adapter.dispose();
+  });
+});
+
+describe('NotifyUser 进度卡（引擎实验面，宿主无法拒收）', () => {
+  it('args{title,message} → 正名卡：title 作卡头、message 作正文，不落裸入参 JSON', () => {
+    const { as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-notify',
+      name: 'NotifyUser',
+      args: { title: '正在跑测试', message: '已改 3 个文件，正在跑 vitest' },
+    });
+
+    const card = upserts(events).find((e) => e.toolCallId === 'tc-notify');
+    expect(card).toMatchObject({
+      title: '正在跑测试',
+      toolName: 'NotifyUser',
+      status: 'in_progress',
+      content: { text: '已改 3 个文件，正在跑 vitest' },
+    });
+    // 裸卡形态的根因是入参 JSON 被当正文透传 —— 该键必须缺席（运行时键面断言，
+    // 与类型面无关：`ToolCallContent` 本就不声明 `input`，漏建键靠这条守住）。
+    expect(Object.keys(card?.content ?? {})).not.toContain('input');
+  });
+
+  it('缺 title → 卡头用「进度更新」兜底；message 全空白 → 不建 content（不渲染空正文）', () => {
+    const { as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-notify-bare',
+      name: 'NotifyUser',
+      args: { message: '   ' },
+    });
+
+    const card = upserts(events).find((e) => e.toolCallId === 'tc-notify-bare');
+    expect(card?.title).toBe('进度更新');
+    expect(card?.content).toBeUndefined();
+  });
+});
+
+describe('实测漂移集：不再落 unknown-event（compat-audit 对齐锚点）', () => {
+  /**
+   * 名字取自 2026-10-11→10-16 本机 `compat-audit.jsonl` 的 91 条 kimi unknown-event。
+   * 它们**不在** kap-server `events-zod` 的类型联合里，却真实到达（v1 broadcaster 把
+   * 核心域事件原样透传）—— 故处理集只能按**实测 wire** 收敛。本用例就是那条
+   * 「下次再漂移必须红」的锚点：往白名单里加名字而没有实测依据，或删掉名字，
+   * 都会在这里体现。
+   */
+  const OBSERVED_DRIFT = [
+    'context.spliced',
+    'prompt.started',
+    'prompt.queued',
+    'turn.steer',
+    'task.notified',
+    'agent.created',
+    'agent.disposed',
+    'permission.approval.requested',
+    'permission.approval.resolved',
+    'event.approval.resolved',
+    'event.question.answered',
+  ];
+
+  it.each(OBSERVED_DRIFT)('%s 不再进兼容审计', (type) => {
+    const spy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { as } = makeEventAdapter();
+      as.onEvent(type, {});
+      expect(spy.mock.calls.filter((c) => c[1] === 'unknown-event' && c[2] === `kap:${type}`)).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('交互推送通道（event.approval.requested / event.question.requested）', () => {
+  it('审批推送：载荷与 REST 列表项同形 → 直接出审批卡，不必再拉一次列表', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    // 拉取路径（api）必须一次都不走：推送的「快一拍」收益不能被回落吃掉。
+    const apiSpy = vi.fn(async () => ({}));
+    as.api = apiSpy;
+    as.onEvent('event.approval.requested', {
+      approval_id: 'ap-1',
+      tool_name: 'Bash',
+      action: 'run',
+      tool_call_id: 'tc-9',
+      tool_input_display: { kind: 'command', command: 'rm -rf /tmp/x' },
+    });
+
+    const req = events.find((e) => e.type === 'permission.request') as { requestId?: string; title?: string; toolCallId?: string };
+    expect(req?.requestId).toBe('ap-1');
+    expect(req?.toolCallId).toBe('tc-9');
+    expect(req?.title).toContain('Bash');
+    expect(apiSpy).not.toHaveBeenCalled();
+    await adapter.dispose();
+  });
+
+  it('提问推送：按 question_id 出逐问卡；重复推送幂等（不重复出卡）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    const payload = {
+      question_id: 'q-1',
+      questions: [{ id: 'q0', question: '选哪个？', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }],
+    };
+    as.onEvent('event.question.requested', payload);
+    as.onEvent('event.question.requested', payload);
+
+    const asks = events.filter((e) => e.type === 'permission.request' && (e as { isQuestion?: boolean }).isQuestion === true);
+    expect(asks).toHaveLength(1);
+    await adapter.dispose();
+  });
+});
+
+describe('子代理第三终态：subagent.cancelled', () => {
+  it('取消 → 卡收敛为 canceled（此前漏收会让卡永远停在 in_progress）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-c1',
+      subagentName: 'explore',
+      description: '调查 X',
+      runInBackground: true,
+    });
+    as.onEvent('subagent.cancelled', { subagentId: 'sa-c1' });
+
+    const card = upserts(events).filter((e) => e.toolCallId === 'subagent:sa-c1').at(-1);
+    expect(card?.status).toBe('canceled');
+    await adapter.dispose();
+  });
+});
+
+describe('agent.status.updated 的 awaiting_approval 相位', () => {
+  it('相位片段只当「有审批在等」的信号去拉全量列表 —— 不拿它出卡', async () => {
+    // phase.approval 只有 {approvalId, toolCallId}（引擎 legacyStatus.ts），
+    // 缺 tool_name/action/tool_input_display：直接出卡会得到一张空标题卡。
+    // 旧代码按 `approval_id` 判定并直接 surfaceApproval(phase.approval) —— 键名错
+    // （恒不命中）+ 形状错（命中即空卡），两个 bug 互相掩盖。
+    const { adapter, as, events } = makeEventAdapter();
+    const apiSpy = vi.fn(async () => ({ items: [] }));
+    as.api = apiSpy;
+
+    as.onEvent('agent.status.updated', {
+      phase: { kind: 'awaiting_approval', approval: { approvalId: 'ap-9', toolCallId: 'tc-9' } },
+    });
+
+    expect(apiSpy).toHaveBeenCalledWith('GET', expect.stringContaining('/approvals?status=pending'));
+    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(0);
+    await adapter.dispose();
+  });
+});
+
+describe('NotifyUser 结果帧：message 正文不被回执样板覆盖', () => {
+  it('tool.result 只收状态不写 content —— 开卡帧的 message 经浅合并原样保留', async () => {
+    // 引擎结果输出恒为固定样板（notifyUserTool.ts 的 NOTIFY_USER_DELIVERED_OUTPUT
+    // = 'Update shown to the user.'），不是内容；浅合并下写进 text 会把
+    // agent 真正播报的 message 顶掉并落盘（S2，双路审核独立命中）。
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-notify-2',
+      name: 'NotifyUser',
+      args: { title: '正在迁移', message: '已改 5 个文件，正在跑构建' },
+    });
+    as.onEvent('tool.result', {
+      toolCallId: 'tc-notify-2',
+      output: 'Update shown to the user.',
+      isError: false,
+    });
+
+    const cards = upserts(events).filter((e) => e.toolCallId === 'tc-notify-2');
+    expect(cards.at(-1)?.status).toBe('completed');
+    // 终态帧不得带 content（带 text 即覆盖）；开卡帧的正文保持在场。
+    expect(cards.at(-1)?.content).toBeUndefined();
+    expect(cards[0]?.content?.text).toBe('已改 5 个文件，正在跑构建');
+    await adapter.dispose();
+  });
+
+  it('结果帧 isError → 收 failed，同样不写 content', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-notify-3',
+      name: 'NotifyUser',
+      args: { title: '通知关闭时的形态', message: '被引擎拒绝投递' },
+    });
+    as.onEvent('tool.result', {
+      toolCallId: 'tc-notify-3',
+      output: 'Notifications are disabled; the update was not displayed.',
+      isError: true,
+    });
+
+    const cards = upserts(events).filter((e) => e.toolCallId === 'tc-notify-3');
+    expect(cards.at(-1)?.status).toBe('failed');
+    expect(cards.at(-1)?.content).toBeUndefined();
+    await adapter.dispose();
+  });
+});
+
+describe('实测漂移集：白名单接入的反向自检', () => {
+  it('未知事件必须落 unknown-event —— 审计通道被误接/失明时本条先红', () => {
+    // OBSERVED_DRIFT 只断言「名单内不进审计」，方向单一：若 default 审计分支
+    // 被删，spy 恒零调用、整组用例静默变绿（契约 203 要防的形态）。本条补上
+    // 反向锚点：全新名字（真实新漂移的最小形态）必须落审计。
+    const spy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { as } = makeEventAdapter();
+      as.onEvent('some.brand_new.event', {});
+      expect(
+        spy.mock.calls.some((c) => c[1] === 'unknown-event' && c[2] === 'kap:some.brand_new.event'),
+      ).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('交互推送的子代理来源：不被子代理流路由吞掉', () => {
+  it('信封 agentId = 子代理 id 的审批推送 → 仍出审批卡（先于流路由分派）', async () => {
+    // 上游 interactionAgentId 取发起交互的 agent id：子代理发起的审批其
+    // agentId 正是该子代理 —— 若先走子代理流路由（onSubagentStream 只认
+    // delta/tool/step 五类），推送会被静默吞掉，只剩 work_changed 轮询兜底。
+    const { adapter, as, events } = makeEventAdapter();
+    // 先让该子代理在册（spawned 开卡），再模拟带其 agentId 的审批推送。
+    as.onEvent('subagent.spawned', { subagentId: 'sa-ix', subagentName: 'explore', description: '查证' });
+    as.onEvent('event.approval.requested', {
+      agentId: 'sa-ix',
+      approval_id: 'ap-sub',
+      tool_name: 'Bash',
+      action: 'run',
+      tool_call_id: 'tc-sub-1',
+      tool_input_display: { kind: 'command', command: 'npm test' },
+    });
+
+    const req = events.find((e) => e.type === 'permission.request') as { requestId?: string };
+    expect(req?.requestId).toBe('ap-sub');
+    await adapter.dispose();
+  });
+
+  it('信封 agentId = 子代理 id 的提问推送 → 同样到达', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('subagent.spawned', { subagentId: 'sa-q', subagentName: 'explore', description: '查证' });
+    as.onEvent('event.question.requested', {
+      agentId: 'sa-q',
+      question_id: 'q-sub',
+      questions: [{ id: 'q0', question: '继续吗？', options: [{ id: 'y', label: '是' }] }],
+    });
+
+    const asks = events.filter((e) => e.type === 'permission.request' && (e as { isQuestion?: boolean }).isQuestion === true);
+    expect(asks).toHaveLength(1);
     await adapter.dispose();
   });
 });

@@ -28,10 +28,12 @@ import type {
   GoalControlAction,
   GoalInfo,
   PermissionMode,
+  ToolCallStatus,
   PermissionOptionView,
   PlanEntry,
   ToolCallContent,
   UsageInfo,
+  KimiCatalogModel,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
@@ -93,6 +95,9 @@ const SUBAGENT_LIFECYCLE_TYPES = new Set([
   'subagent.suspended',
   'subagent.completed',
   'subagent.failed',
+  // 引擎的**第三个终态**（events-zod 的 subagentCancelledEventSchema）：漏收会让
+  // 被取消的子代理卡永远停在 in_progress（实测已落 compatAudit unknown-event）。
+  'subagent.cancelled',
 ]);
 
 /** 已知且刻意不渲染的 KAP 事件 — 不进兼容审计（不是协议漂移）。 */
@@ -126,6 +131,25 @@ const KNOWN_IGNORED_EVENTS = new Set([
   'task.started',
   'task.terminated',
   'warning',
+  // 实测漂移集（2026-10-11→10-16 本机 compat-audit.jsonl 统计，共 91 条 unknown-event）：
+  // 这些名字**不在** kap-server 的 `events-zod` 类型联合里，但 v1 broadcaster 会把
+  // 核心域事件原样透传（`TRANSCRIPT_PROJECTED_EVENT_TYPES` 及其上游的 core 事件面），
+  // 故它们会真实到达 —— 处理集必须以**实测 wire** 收敛，不能只按类型联合推导。
+  // 逐条：均为「本程序无需渲染」的信息面（正文/进度/回执走各自既有通道）。
+  'context.spliced', // 上下文拼接点（工具卡与正文流已各自就位，无需额外渲染）
+  'prompt.started', // 提示开跑（回合起跑由 turn.started 表达）
+  'prompt.queued', // 引擎侧排队（本程序队列是唯一权威，见契约 283/284）
+  'turn.steer', // steer 回声（注入结果由回合继续表达）
+  'task.notified', // 后台任务通知（账本只计 background.task.*，见上「防双计」）
+  'agent.created', // agent 生命周期（子代理卡由 subagent.* 开/收）
+  'agent.disposed', // 同族（上游会发：sessionEventBroadcaster enqueueDurable；本机实测集未观测到，归并处理）
+  'permission.approval.requested', // 仅驱动引擎内部 phase 重算，无客户端载荷
+  'permission.approval.resolved',
+  // 交互**结算**侧：审批/提问的推送侧已处理（见 onEvent 的 event.approval.requested /
+  // event.question.requested），结算侧暂不接 —— 跨宿主（用户在 kimi web 里作答）
+  // 的卡片消解仍未接线，属既有缺口，非本次引入。
+  'event.approval.resolved',
+  'event.question.answered',
 ]);
 
 /** 单条工具入参 / 工具结果的截断上限（展开区可读即可，全量进消息会撑爆落盘）。 */
@@ -270,6 +294,8 @@ export class KimiKapAdapter implements EngineAdapter {
   private lastCtx: { used: number; size: number } | undefined;
   private curModel = '';
   private modelCatalog: string[] = [];
+  /** `/models` 的权威元数据（展示名/档位/窗口），与 `modelCatalog` 同帧下发。 */
+  private catalogEntries: KimiCatalogModel[] = [];
   /** 会话可用 skill 名（斜杠命令拦截用；/name 命中则走 :activate）。 */
   private skillNames = new Set<string>();
   private mainAgentId: string | undefined;
@@ -315,6 +341,10 @@ export class KimiKapAdapter implements EngineAdapter {
    *  其 tool.result 文本是「派发回执」（task_id/status: running/next_step…）
    *  而非执行结果，tool.result 分支改发 receipt 短文案卡。tool.result 到达即注销。 */
   private readonly bgReceiptToolCalls = new Set<string>();
+  /** NotifyUser 进度更新工具调用 id —— tool.result 是引擎固定回执样板
+   *  （'Update shown to the user.' 等），不是内容：收卡时带状态不带 content，
+   *  保住开卡帧写入的 message 正文（浅合并下 text 会被样板串替换）。 */
+  private readonly notifyToolCalls = new Set<string>();
   /** 后台任务 id → 可读名（回执 description 段，缺省回退发起卡标题/命令行）：
    *  后台 bash/agent 派发回执的 task_id 在此配对登记，「Waiting up to Ns for
    *  task <id>」等待卡据此把裸 id 换成可读名。 */
@@ -662,7 +692,7 @@ export class KimiKapAdapter implements EngineAdapter {
   async setModel(modelId: string): Promise<void> {
     await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: { model: modelId } });
     this.curModel = modelId;
-    this.emit({ type: 'models.update', current: modelId, available: this.modelCatalog });
+    this.emitModels(modelId);
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
@@ -1137,16 +1167,23 @@ export class KimiKapAdapter implements EngineAdapter {
     this.turnWatchdog.pause();
   }
 
+  /** 单个提问项 → 逐问出卡。REST 列表项与 `event.question.requested` 的载荷同形
+   *  （都出自 `toWireQuestion`），故两条通道共用本函数；已在册的 qid 直接跳过，
+   *  推送与轮询并发到达时幂等。 */
+  private adoptQuestion(item: Json): void {
+    const qid = String(item.question_id ?? '');
+    if (!qid || this.questionFlows.has(qid)) return;
+    const items = Array.isArray(item.questions) ? (item.questions as Json[]) : [];
+    if (items.length === 0) return;
+    const flow: QuestionFlow = { qid, items, answers: {} };
+    this.questionFlows.set(qid, flow);
+    this.surfaceQuestionStep(flow, 0);
+  }
+
   private async pullQuestions(): Promise<void> {
     const data = await this.api<Json>('GET', `/sessions/${this.sessionId}/questions?status=pending`);
     for (const item of (Array.isArray(data.items) ? data.items : []) as Json[]) {
-      const qid = String(item.question_id ?? '');
-      if (!qid || this.questionFlows.has(qid)) continue;
-      const items = Array.isArray(item.questions) ? (item.questions as Json[]) : [];
-      if (items.length === 0) continue;
-      const flow: QuestionFlow = { qid, items, answers: {} };
-      this.questionFlows.set(qid, flow);
-      this.surfaceQuestionStep(flow, 0);
+      this.adoptQuestion(item);
     }
   }
 
@@ -1416,6 +1453,16 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private onEvent(type: string, p: Json): void {
+    // 交互**推送**（审批/提问）必须**先于子代理流路由**：信封 agentId =
+    // interactionAgentId（发起交互的 agent），子代理发起的审批/提问其 agentId
+    // 正是该子代理 —— 命中 subagents 表就会被 onSubagentStream 静默吞掉（它只认
+    // delta/tool/step 五类），推送通道对子代理来源不可达（兜底仍靠 work_changed
+    // 轮询，只是丢掉快一拍）。生命周期事件同因先路由，见下方注释。
+    if (type === 'event.approval.requested' || type === 'event.question.requested') {
+      if (type === 'event.approval.requested') this.surfaceApproval(p);
+      else this.adoptQuestion(p);
+      return;
+    }
     // 后台任务挂起计数是会话级账本（子代理发起的后台任务也计入）—— 先于
     // 子代理流路由与 fromMain 门控处理。
     if (type === 'background.task.started' || type === 'background.task.terminated') {
@@ -1598,6 +1645,39 @@ export class KimiKapAdapter implements EngineAdapter {
         if (toolName !== undefined && /^Tower[A-Z]/.test(toolName)) {
           this.towerToolNames.set(toolCallId, toolName);
         }
+        // NotifyUser 进度更新（引擎实验面，默认关）：引擎只给 args{title?,message}，
+        // **没有** display 视图 —— 不特化就会退化成「标题 NotifyUser + 入参 JSON」裸卡。
+        // 这里按人读形态正名：title 作卡头、message 作正文（正文即引擎要求的
+        // 「标题之外别重复」的那段），标题走 never 清洗策略保持 agent 原文。
+        // 宿主无法拒绝该工具的投递（kap-server 硬编码声明 update_panel 能力），
+        // 故必须在这一层兜住用户自行开启 `[experimental] notify_user` 的形态。
+        if (toolName === 'NotifyUser') {
+          const rawArgs = p.args;
+          const notifyArgs =
+            rawArgs !== null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+              ? (rawArgs as Record<string, unknown>)
+              : undefined;
+          const notifyTitle = typeof notifyArgs?.title === 'string' ? notifyArgs.title.trim() : '';
+          const notifyMessage = typeof notifyArgs?.message === 'string' ? notifyArgs.message.trim() : '';
+          const notifyCard = buildToolCard(
+            {
+              turnId,
+              toolCallId,
+              title: notifyTitle || L('进度更新', 'Progress update'),
+              toolName,
+              status: 'in_progress',
+              content: notifyMessage ? { text: notifyMessage } : undefined,
+            },
+            { cwd: this.opts.cwd, cleanTitle: 'never' },
+          );
+          if (notifyCard) {
+            // 登记 tool.result 收卡守卫：结果帧只收状态、不写 content（见
+            // notifyToolCalls 注释），否则样板回执会顶掉 message 正文。
+            this.notifyToolCalls.add(toolCallId);
+            this.emit(notifyCard);
+          }
+          return;
+        }
         const card = buildToolCard(
           {
             turnId,
@@ -1633,6 +1713,19 @@ export class KimiKapAdapter implements EngineAdapter {
         const toolCallId = String(p.toolCallId ?? '');
         // TodoList 已投射为计划面板 — 结果不出孤儿工具卡。
         if (this.planToolCalls.delete(toolCallId)) return;
+        // NotifyUser 的结果帧：引擎输出恒为固定回执样板（'Update shown to the
+        // user.' 等，notifyUserTool.ts 的 NOTIFY_USER_DELIVERED_OUTPUT），不是
+        // 内容 —— 只收状态、不写 content，message 正文（开卡帧写入）经浅合并
+        // 原样保留。顺带注销登记，回合兜底不再特殊化它。
+        if (this.notifyToolCalls.delete(toolCallId)) {
+          const notifyCard = buildToolCard({
+            turnId,
+            toolCallId,
+            status: p.isError === true ? 'failed' : 'completed',
+          });
+          if (notifyCard) this.emit(notifyCard);
+          return;
+        }
         const wasAgentCall = this.agentToolCalls.has(toolCallId);
         const text = stringifyOutput(p.output);
         // 后台派发回执里的 task_id 配对可读名（回执 description 段优先，
@@ -1717,6 +1810,8 @@ export class KimiKapAdapter implements EngineAdapter {
         else if (pending === 'question') void this.pullQuestions().catch(() => undefined);
         return;
       }
+      // event.approval.requested / event.question.requested 在 onEvent 顶部
+      // 先于子代理流路由分派（见该处注释），不在此重复。
       case 'goal.updated': {
         this.emitGoal((p.snapshot ?? null) as Json | null);
         return;
@@ -1867,7 +1962,7 @@ export class KimiKapAdapter implements EngineAdapter {
     const model = p.model == null ? '' : String(p.model);
     if (model && model !== this.curModel) {
       this.curModel = model;
-      this.emit({ type: 'models.update', current: model, available: this.modelCatalog });
+      this.emitModels(model);
     }
     if (p.permission != null || p.planMode != null) {
       this.syncModeFromEngine({
@@ -1887,9 +1982,14 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     const phase = p.phase as Json | undefined;
     if (phase?.kind === 'awaiting_approval') {
-      const inline = phase.approval as Json | undefined;
-      if (inline?.approval_id != null) this.surfaceApproval(inline);
-      else void this.pullApprovals().catch(() => undefined);
+      // phase 里的 `approval` 只有 `{approvalId, toolCallId}`（引擎 legacyStatus.ts
+      // 核实，camelCase；0.36→HEAD 一贯）——**不含** tool_name/action/
+      // tool_input_display，出卡所需的字段一个都没有，故这里只把它当「有审批在等」
+      // 的信号去拉全量列表。真正的推送通道是 `event.approval.requested`
+      //（载荷 = toWireApproval 全量），见 onEvent 对应分支。
+      // 旧代码按 `approval_id` 判定并直接把 phase 片段当 REST 项用：键名错（恒不命中）
+      // + 形状错（即便命中也会出一张空标题卡），两个 bug 叠在一起正好互相掩盖。
+      void this.pullApprovals().catch(() => undefined);
     }
   }
 
@@ -2004,7 +2104,7 @@ export class KimiKapAdapter implements EngineAdapter {
       view.stream.setLine(`${L('已挂起：', 'Suspended: ')}${String(p.reason ?? '')}`, { force: true });
       return;
     }
-    // 终态：completed / failed — 先强制冲刷在途正文尾条（绝不丢最后一截），
+    // 终态：completed / failed / cancelled — 先强制冲刷在途正文尾条（绝不丢最后一截），
     // 再清进度行 / 转录节流定时器、收卡。共享件的 `close()` 就是这个次序。
     view.stream.close();
     this.subagents.delete(id);
@@ -2013,16 +2113,24 @@ export class KimiKapAdapter implements EngineAdapter {
       this.towerMembers.set(id, false);
       this.emitTowerMembers();
     }
-    const ok = type === 'subagent.completed';
+    // 三态终态映射：cancelled 的载荷只有 `subagentId`（无 error/resultSummary），
+    // 故它没有正文可落 —— 状态位本身就是全部信息（用户中止或引擎取消）。
+    const terminal: ToolCallStatus =
+      type === 'subagent.completed' ? 'completed' : type === 'subagent.failed' ? 'failed' : 'canceled';
     // 子代理的 token 消耗也是真实成本 — 并入当前回合统计。
     // 逐步 usage 已入账的（usageSteps>0）跳过终态 cumulative，防双计；
     // 终态 usage 不含调用次数，calls 无法回补，保持不增。
     if (!(view.usageSteps ?? 0)) this.addStepUsage(p.usage as Json | undefined, { model: view.model });
-    const summary = ok ? String(p.resultSummary ?? '') : String(p.error ?? '');
+    const summary =
+      type === 'subagent.completed'
+        ? String(p.resultSummary ?? '')
+        : type === 'subagent.failed'
+          ? String(p.error ?? '')
+          : '';
     const card = buildToolCard({
       turnId,
       toolCallId: view.toolCallId,
-      status: ok ? 'completed' : 'failed',
+      status: terminal,
       // 空摘要不建 content 键（buildToolContent 对「无任何有值入参」返回 undefined）。
       content: buildToolContent({
         text: summary ? (summary.length > 2000 ? `${summary.slice(0, 2000)}…` : summary) : undefined,
@@ -2194,9 +2302,16 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private async refreshCatalog(): Promise<void> {
-    const data = await this.api<Json | Json[]>('GET', '/models');
-    const items = Array.isArray(data) ? data : Array.isArray((data as Json).items) ? ((data as Json).items as Json[]) : [];
-    this.modelCatalog = items.map((m) => String(m.model ?? '')).filter(Boolean);
+    // 目录走宿主共享缓存（server 级、与会话无关；解析与档位合成也在宿主侧收口）：
+    // 远端目录水合读的是同一份，免每会话各拉一次。
+    this.catalogEntries = await this.opts.host.fetchModelCatalog();
+    this.modelCatalog = this.catalogEntries.map((e) => e.model);
+  }
+
+  /** `models.update` 的唯一出口 —— `catalog` 必须与 `available` 同帧下发：
+   *  三处调用点各自拼装的话，漏带目录的那条路径会让选择器退回裸技术 id。 */
+  private emitModels(current: string): void {
+    this.emit({ type: 'models.update', current, available: this.modelCatalog, catalog: this.catalogEntries });
   }
 
   /** skill 目录 → 斜杠菜单（commands.update，与 ACP available_commands 同位）
@@ -2230,7 +2345,7 @@ export class KimiKapAdapter implements EngineAdapter {
   private async refreshStatus(): Promise<void> {
     const s = await this.api<Json>('GET', `/sessions/${this.sessionId}/status`);
     this.curModel = s.model == null ? this.curModel : String(s.model);
-    this.emit({ type: 'models.update', current: this.curModel, available: this.modelCatalog });
+    this.emitModels(this.curModel);
     const reported = {
       perm: s.permission != null ? mapKapPerm(String(s.permission)) : undefined,
       plan: s.plan_mode != null ? s.plan_mode === true : undefined,

@@ -354,6 +354,10 @@ function TaskRow({
       ? modelDisplayLabel(task.engine, task.modelId, {
           codexCatalog: s.codexCatalog,
           ompCatalog: s.ompCatalog,
+          kimiModels: s.kimiModels,
+          // 已绑定单会话的任务：借用该会话的 KAP 目录投影（未绑定/已失绑则
+          // 缺席，回落 config 别名表，同 MessageItem 的降级链）。
+          kimiCatalog: boundSession ? s.ui[boundSession.id]?.models?.catalog : undefined,
           claudeLabels: s.claudeModelLabels,
           lang,
         })

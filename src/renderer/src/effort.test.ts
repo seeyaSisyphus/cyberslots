@@ -113,3 +113,41 @@ describe('resolveEffectiveEffort — omp 运行时 thinking 快照的模型作�
     expect(r).toBeUndefined();
   });
 });
+
+describe('resolveEffectiveEffort — kimi 目录（KAP /models）优先于 config 别名表', () => {
+  it('config 无该模型、目录有声明 → 用目录档位（未在 config.toml 声明过的模型也有档位面）', () => {
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        engine: 'kimi',
+        activeModel: 'kimi/k3',
+        kimiModels: [],
+        kimiCatalog: [{ model: 'kimi/k3', efforts: ['off', 'low', 'high'], defaultEffort: 'high' }],
+      }),
+    );
+    expect(r).toMatchObject({ value: 'high', options: ['off', 'low', 'high'], explicit: true });
+  });
+
+  it('目录与 config 都命中同一 id → 目录优先（引擎权威面）', () => {
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        engine: 'kimi',
+        activeModel: 'm3',
+        kimiModels: [{ alias: 'm3', model: 'm3', efforts: ['off', 'low'], defaultEffort: 'low' }],
+        kimiCatalog: [{ model: 'm3', efforts: ['off', 'high'], defaultEffort: 'high' }],
+      }),
+    );
+    expect(r).toMatchObject({ value: 'high', options: ['off', 'high'] });
+  });
+
+  it('目录缺该 id（用户自建别名）→ 回落 config 别名表', () => {
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        engine: 'kimi',
+        activeModel: 'GLM 5.3',
+        kimiModels: [{ alias: 'GLM 5.3', model: 'glm/5.3', efforts: ['off', 'low', 'high'], defaultEffort: 'low' }],
+        kimiCatalog: [{ model: 'glm/5.3', efforts: ['off', 'high'], defaultEffort: 'high' }],
+      }),
+    );
+    expect(r).toMatchObject({ value: 'low', options: ['off', 'low', 'high'] });
+  });
+});
