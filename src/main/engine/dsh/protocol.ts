@@ -473,6 +473,27 @@ export type DshNormalizedEvent =
   | { kind: 'workflowAgentStart'; sessionId: string; runId: string; memberSeq: number; label: string; phase?: string; childId: string; seq?: number; time?: number }
   | { kind: 'workflowAgentEnd'; sessionId: string; runId: string; memberSeq: number; outcome: string; seq?: number; time?: number }
   | { kind: 'workflowRunEnd'; sessionId: string; runId: string; stopReason: string; seq?: number; time?: number }
+  /** `llm/retry`：一次失败的模型请求已排定自动重试（durable、无 surface）。
+   *  这是**重试期间唯一可观测的信号** —— dsh 的 stream idle timeout 默认 5 分钟，
+   *  失败前的整段静默只有这条事件能解释；适配器据此投会话内公告（见
+   *  DshAdapter.announceRetry）。`retry` 从 1 起；`maxRetries` 仅 normal 模式有
+   *  （always 模式无界，缺键）。 */
+  | {
+      kind: 'retryScheduled';
+      sessionId: string;
+      retryId: string;
+      turn: number;
+      step: number;
+      provider: string;
+      mode: string;
+      retry: number;
+      maxRetries?: number;
+      delayMs?: number;
+      failureMessage?: string;
+      failureCode?: string;
+      seq?: number;
+      time?: number;
+    }
   /** 逻辑流自身的错误/终结帧（impl 中途崩溃、session-not-found 等）。 */
   | { kind: 'streamError'; sessionId?: string; message: string }
   /** 未知帧 / 未知会话事件 / 未知 chunk — 调用方记 compatAudit。 */
@@ -484,9 +505,16 @@ export type DshNormalizedEvent =
  * 失败/重试 settlement（实时帧已呈现部分输出，再出账会双计）；system/message 是
  * 系统提示词 surface 节点（v3 起每回合落一条，本客户端不自建镜像）；command/
  * permission/sandbox/approval 审计对（/permission 断言的状态回声与审批审计，
- * 适配器以瀑布/应答为准）；llm/retry 自动重试（无对应 UI 面）；end-seed、
+ * 适配器以瀑布/应答为准）；end-seed、
  * 收件箱、自动标题、模型选择落库（投影已读）、preset 选中回声、PTC 派发对
  * （minimal preset 不挂 code-mode 插件，防御性静默）。
+ *
+ * ⚠ `llm/retry` **不在**此列（2026-10-18 接线）：它曾因「无对应 UI 面」被静默，
+ * 但重试等待期**没有任何其它 surface 帧** —— stream idle timeout 默认 5 分钟，
+ * 用户只看到「Working…」，与真卡死同形（真机事故：直连上游 h2 流卡死，会话停在
+ * 重试链里 20 分钟无任何提示）。现归一为 `retryScheduled`，适配器按重试链投
+ * 一条 `system.notice`。`llm/retry-started` 仍静默：它只标记退避结束、无新增
+ * 用户可行动信息（同一链的首帧公告已覆盖）。
  *
  * ⚠ `todo/write` **不在**此列（2026-10-02 接线）：它曾因「协议无原生计划通道」
  * 的旧判断被静默，但 dsh 的 `tool-todo` 插件确实发这条全量快照，且载荷与
@@ -507,7 +535,7 @@ const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'step/start', 'step/end',
   'assistant/attempt',
   'system/message',
-  'llm/retry', 'llm/retry-started',
+  'llm/retry-started',
   'request/header', 'session/end-seed', 'command/run', 'command/done',
   'permission/preset', 'sandbox/mode', 'approval/policy', 'approval/asked', 'approval/decided',
   'agent/inbox/spliced',
@@ -781,6 +809,8 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       };
     case 'goal/change':
       return normalizeGoalChange(sessionId, data);
+    case 'llm/retry':
+      return normalizeRetryScheduled(sessionId, event, data);
     case 'todo/write':
       return normalizeTodoWrite(sessionId, event, data);
     // plan 态回流（{active} 全量替换；/plan 进、/plan off 出、exit_plan_mode
@@ -1108,6 +1138,46 @@ function normalizeTurnEnd(sessionId: string, data: Record<string, unknown>): Dsh
       ? kind
       : 'unknown';
   return { kind: 'turnEnd', sessionId, turn: numOr(data.turn) ?? 0, reason: mapped, errorMessage };
+}
+
+/**
+ * `llm/retry` → retryScheduled（载荷形状见 dsh-llm-retry 的 `LlmRetryEventData`）。
+ *
+ * 缺 `retryId`/`retry` 时降级 unknown（不静默）：这两个键是「同一重试链」与
+ * 「第几次」的唯一判据，猜一个值会让公告把不同链折叠成一条，或把第 2 次谎报成
+ * 首次。`maxRetries` 仅在 normal 模式存在（always 模式无界），缺键即按无界处理。
+ * 失败正文是给用户看的**原因**（如 `DeepSeek Messages stream idle timeout`），
+ * 适配器负责截断与展示；本层只如实透传。
+ */
+function normalizeRetryScheduled(
+  sessionId: string,
+  event: Record<string, unknown>,
+  data: Record<string, unknown>,
+): DshNormalizedEvent {
+  const retryId = strOr(data.retryId) ?? '';
+  const retry = numOr(data.retry);
+  if (!retryId || retry === undefined) {
+    return { kind: 'unknown', sessionId, frameType: 'event:llm/retry:bad-payload', raw: event };
+  }
+  const failure = isObj(data.failure) ? data.failure : {};
+  const maxRetries = numOr(data.maxRetries);
+  const delayMs = numOr(data.delayMs);
+  const failureMessage = strOr(failure.message);
+  const failureCode = strOr(failure.code);
+  return {
+    kind: 'retryScheduled',
+    sessionId,
+    retryId,
+    turn: numOr(data.turn) ?? 0,
+    step: numOr(data.step) ?? 0,
+    provider: strOr(data.provider) ?? '',
+    mode: strOr(data.mode) ?? '',
+    retry,
+    ...(maxRetries === undefined ? {} : { maxRetries }),
+    ...(delayMs === undefined ? {} : { delayMs }),
+    ...(failureMessage === undefined ? {} : { failureMessage }),
+    ...(failureCode === undefined ? {} : { failureCode }),
+  };
 }
 
 /** 实时 chunk（assistant-stream 帧内）→ 流式增量。usage 每条 = 一次真实 API 调用。 */

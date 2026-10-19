@@ -142,6 +142,16 @@
 - **验证**：新增 `dshTranscript.test.ts` **24 例**（含 v3/v4 两代 wire 形态归一后同形）+ `DshAdapter.subagent.test.ts` 补 1 例认领护栏锚点（**能红自检**：改回旧兜底 `pendingSubagents[at >= 0 ? at : 0]` 即转红）；聚焦套件 **17 文件 / 243 例全绿**；真机探针端到端重放 **104 个成员 → 104/104 出转录、104/104 有任务书、0 重复 seq**（28280 条条目，均 272 条/成员）。**待用户实测**：打开 dsh 会话里已跑完的 workflow 卡 → 点成员 ⤢「查看执行过程」→ 期望看到完整过程与任务书。
 - **遗留（如实登记）**：① `ts` 恒为 0（归一化事件不带时间，`normalizeWireEvent` 已丢弃会话事件的 `time`）⇒ 折叠行耗时与思考行「for Ns」显示不出来 —— **不伪造**（编出来的耗时是假事实），要修需在协议层保留事件时间；② 模态每 3s 重拉全量快照（实测中位约 1.9MB），更优设计是常驻订阅或游标增量，属架构改进，本次未做。
 
+## 模型请求自动重试的可见性（`llm/retry` → `system.notice`，2026-10-19，功能设计遗漏补齐）
+
+- **背景（用户报障「dsh 对话为何没响应了」）**：会话长时间停在 `Working…`，看起来像卡死。真机日志显示：首轮请求在 **300s** 后落 `assistant/attempt` 失败（`DeepSeek Messages stream idle timeout` / `TIMEOUT`），随后进入 5 次 `llm/retry` 自动重试链；而 `protocol.ts` 把 `llm/retry` 登记在 `KNOWN_IGNORED_SESSION_EVENTS`（理由写的是「无对应 UI 面」）—— 重试等待与重跑期间**没有任何其它 surface 帧**，界面与真卡死同形（该次事故中会话在重试链里挂了约 20 分钟无提示）。属**功能设计遗漏**：只规划了失败终态的错误卡，漏掉了「失败后仍在自动重试」这个中间态。
+- **① 协议归一（`src/main/engine/dsh/protocol.ts`）** —— 新增 `DshNormalizedEvent` 成员 `retryScheduled`，字段取自 `LlmRetryEventData`：`retryId` / `turn` / `step` / `provider` / `mode` / `retry` / `maxRetries`（仅 normal 模式有，always 无界）/ `delayMs` / `failureMessage` / `failureCode`。`llm/retry` 移出静默表；缺 `retryId` 或 `retry` 时降级 `unknown` 记账（这两个键是「同一链」与「第几次」的唯一判据，猜值会把不同链折叠或把第 2 次谎报成首次）。`llm/retry-started` **保持静默**：它只标记退避结束，没有新增可行动信息。
+- **② 适配器公告（`src/main/engine/dsh/DshAdapter.ts`）** —— 新增 `announceRetry`，投 `system.notice`（桌面/手机既有系统消息面，主进程折叠并落库）：
+  - **一条链一条公告**：按 `retryId` 去重，而不是只认 `retry === 1` —— 重连可能错过链首，首次看到的 `retry=2` 同样是用户第一次可见的失败信号，仍公告且带「第 2/5 次」。
+  - **回合归属用引擎轮次号**：`turn/start.turn` 回填 `engineTurn`，与 `llm/retry.turn` 比对。**严禁**用适配器本地自增 `turnId`：resume 既有会话时引擎轮次可远大于本地计数，直接比会永久静默。回合外 / 错回合迟到帧不公告（重连补档与历史回放不制造「此刻正在重试」的假现场）。
+  - **文案**：`上游请求失败（<原因>），正在自动重试（第 n/m 次）…`（原因压平空白并截 160 字符；英文同构）。失败原因取自 `failure.message`，不读 `assistant/attempt` 的 settlement 正文（后者仍是日志-only，避免双份呈现）。
+- **③ 验证** —— 新增 `DshAdapter.retryNotice.test.ts` **5 例**（链首公告 + 同链不重复 / 不同链各自公告 / resume 轮次号远大于本地计数仍公告 / 错过链首仍公告且按 retryId 去重 / 回合外与错回合迟到帧不公告），`protocol.wire.test.ts` **3 例**（真实帧全字段归一 / 缺键降级 unknown / `retry-started` 静默）；`npx vitest run src/main/engine/dsh` **21 文件 / 311 例全绿**；`npm run typecheck`（node / web / mobile + 门禁）通过；未跑全量（契约 417）。**待用户实测**：重启客户端后触发一次上游失败，消息流出现上述系统消息；同一重试链后续尝试不重复刷屏，回合结束后不再新增。
+
 ## ⏳ dsh 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，但受上游字段缺失所限留有降级；**每次 dsh 升级时必须逐条复核**，上游补齐即可摘除并改走真值。

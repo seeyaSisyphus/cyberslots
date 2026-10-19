@@ -174,6 +174,64 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     })).toBeNull();
   });
 
+  it('★ llm/retry → retryScheduled（失败原因/次数/上限全量归一；链首事件是唯一可见信号）', () => {
+    // 帧形取自 2026-10-18 真机会话（session-format v4）：直连上游 h2 流卡死，
+    // 首轮 300s idle timeout 后落这一条。此前它被当「无 UI 面」静默 → 用户只看到
+    // Working…；必须完整透传 retry/maxRetries/failure 才能公告「第几次、为什么」。
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'llm/retry',
+        seq: 23,
+        time: 1792326999634,
+        data: {
+          retryId: '7d3c67ed-8bbd-46ab-89ce-6c7a791ab0eb',
+          turn: 1,
+          step: 1,
+          provider: 'deepseek-official',
+          mode: 'normal',
+          policyKey: '["normal",5,["EMPTY_RESPONSE","RATE_LIMIT","SERVER","TIMEOUT","TRANSPORT"],500,10000,0.1]',
+          retry: 1,
+          maxRetries: 5,
+          delayMs: 468.35367182089163,
+          failure: { message: 'DeepSeek Messages stream idle timeout', code: 'TIMEOUT' },
+        },
+      },
+    })).toEqual({
+      kind: 'retryScheduled',
+      sessionId: 'ses1',
+      retryId: '7d3c67ed-8bbd-46ab-89ce-6c7a791ab0eb',
+      turn: 1,
+      step: 1,
+      provider: 'deepseek-official',
+      mode: 'normal',
+      retry: 1,
+      maxRetries: 5,
+      delayMs: 468.35367182089163,
+      failureMessage: 'DeepSeek Messages stream idle timeout',
+      failureCode: 'TIMEOUT',
+      seq: 23,
+      time: 1792326999634,
+    });
+  });
+
+  it('★ llm/retry 缺 retryId/retry = 协议漂移 → unknown 记账（不猜链号、不静默）', () => {
+    for (const data of [
+      { turn: 1, step: 1, retry: 1, failure: { message: 'x' } },
+      { retryId: 'r1', turn: 1, step: 1, failure: { message: 'x' } },
+    ]) {
+      expect(normalizeFollowItem('ses1', { type: 'event', event: { type: 'llm/retry', seq: 2, time: 1, data } }))
+        .toMatchObject({ kind: 'unknown', frameType: 'event:llm/retry:bad-payload' });
+    }
+  });
+
+  it('llm/retry-started 仍静默（只标记退避结束，无新增可行动信息）', () => {
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'llm/retry-started', seq: 24, time: 1, data: { retryId: 'r1', turn: 1, step: 1, retry: 1 } },
+    })).toBeNull();
+  });
+
   it('★ tool/result（v4 一等工具消息）：callId/正文/isError 全取自 message', () => {
     // 帧形取自 0.1.7-rc.2 真实会话抓取（session-format v4）：callId 在 message 上
     // 而非 content[0] 的 ToolResultBlock 里 —— 取不到就等于结果卡与调用卡对不上号，

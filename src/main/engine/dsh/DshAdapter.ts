@@ -241,6 +241,12 @@ export class DshAdapter implements EngineAdapter {
 
   private sessionID = '';
   private turnId = 0;
+  /** 当前回合的**引擎**轮次号（`turn/start.turn` 回填）。与本地 `turnId` 自增
+   *  计数**不是同一口径**：恢复既有会话时引擎轮次可以远大于适配器计数，故只能用
+   *  它来判「这条事件属于当前回合」。 */
+  private engineTurn: number | undefined;
+  /** 已公告过的重试链 id（`llm/retry.retryId`）：同一链只播报一次；回合边界清空。 */
+  private readonly retryAnnounced = new Set<string>();
   private disposed = false;
   private modelId: string;
   /** 用户显式选过模型（构造入参或 setModel）—— follow 快照的 modelSelection
@@ -928,6 +934,9 @@ export class DshAdapter implements EngineAdapter {
         // 无 prompt 在途的回合 = 引擎自发（队列里的 followup 起跑 / 他端驱动）
         // —— 合成回合包络，UI 不装死（opencode/kimi 同族处理）。
         if (!this.turnDone) this.openSpontaneousTurn();
+        // 引擎轮次号是「事件属于哪个回合」的唯一权威口径（见字段注释）。
+        // 必须在 openSpontaneousTurn 之后落定（该函数会清上一回合的公告台账）。
+        this.engineTurn = evt.turn;
         return;
       case 'turnEnd': {
         if (evt.errorMessage) {
@@ -942,6 +951,9 @@ export class DshAdapter implements EngineAdapter {
         this.finishTurn(this.stopReasonOf(evt));
         return;
       }
+      case 'retryScheduled':
+        this.announceRetry(evt);
+        return;
       case 'textDelta':
         if (!this.turnDone || this.cancelRequested) return;
         this.noteLiveDelta('text', evt.attemptId, evt.text);
@@ -2276,6 +2288,10 @@ export class DshAdapter implements EngineAdapter {
   private async runTurn(content: Array<Record<string, unknown>>): Promise<void> {
     if (this.spontaneous) this.finishTurn('background', 'task');
     const turnId = ++this.turnId;
+    // 新回合的引擎轮次号要等 turn/start 回填；旧值必须清掉，否则迟到重试帧可能
+    // 撞上上一回合的号而被误认成「本回合」。
+    this.engineTurn = undefined;
+    this.retryAnnounced.clear();
     this.turnHadError = false;
     this.cancelRequested = false;
     this.turnUsage.reset();
@@ -2359,6 +2375,51 @@ export class DshAdapter implements EngineAdapter {
     this.host.stop();
   }
 
+  /** 模型请求失败后的自动重试公告（每条重试链只报一次）。
+   *
+   *  为什么必须公告（2026-10-18 真机事故）：dsh 的 stream idle timeout 默认 5 分钟，
+   *  失败前的静默与重试等待都**没有其它 surface 帧**；`llm/retry` 此前被协议层当
+   *  「无 UI 面」静默，于是用户只看到 `Working…`，与真卡死同形（直连上游 h2 流卡死，
+   *  会话在重试链里挂了 20 分钟无任何提示）。
+   *
+   *  只在每条链的首次调度（`retry === 1`）公告：后续尝试只是同一故障的继续，
+   *  逐次刷 system 消息会把消息流淹掉且没有新增可行动信息。回合外/错回合的迟到帧
+   *  不公告 —— 重连补档与历史回放不得制造「此刻正在重试」的假现场。 */
+  private announceRetry(evt: Extract<DshNormalizedEvent, { kind: 'retryScheduled' }>): void {
+    log.warn('dsh', 'model request retry scheduled', {
+      turnId: this.turnId,
+      step: evt.step,
+      retryId: evt.retryId,
+      retry: evt.retry,
+      maxRetries: evt.maxRetries,
+      delayMs: evt.delayMs,
+      failureCode: evt.failureCode,
+    });
+    if (!this.turnDone) return;
+    // 用**引擎**轮次号判归属（本地 turnId 与引擎轮次在恢复会话后不同步）；号未回填
+    // 时只按「回合在跑」放行 —— 宁可多报一条，也不让重试再次静默。
+    if (this.engineTurn !== undefined && evt.turn !== this.engineTurn) return;
+    // 同一重试链只报一次（按 retryId，不按 retry===1：重连可能错过链首帧，
+    // 迟到看到的第 2 次尝试同样是用户第一次可见的失败信号）。
+    if (this.retryAnnounced.has(evt.retryId)) return;
+    this.retryAnnounced.add(evt.retryId);
+    const reason = (evt.failureMessage ?? '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    const budget = evt.maxRetries === undefined ? `${evt.retry}` : `${evt.retry}/${evt.maxRetries}`;
+    this.emit({
+      type: 'system.notice',
+      turnId: this.turnId,
+      text: reason
+        ? L(
+            `上游请求失败（${reason}），正在自动重试（第 ${budget} 次）…`,
+            `Upstream request failed (${reason}); retrying automatically (${budget})…`,
+          )
+        : L(
+            `上游请求失败，正在自动重试（第 ${budget} 次）…`,
+            `Upstream request failed; retrying automatically (${budget})…`,
+          ),
+    });
+  }
+
   /** 引擎自发回合（无 prompt 在途的 turn/start）：合成回合包络。 */
   private openSpontaneousTurn(): void {
     if (this.turnDone || this.disposed) return;
@@ -2371,6 +2432,8 @@ export class DshAdapter implements EngineAdapter {
     this.liveUsageSeen = false;
     this.spontaneous = true;
     const turnId = ++this.turnId;
+    this.engineTurn = undefined;
+    this.retryAnnounced.clear();
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
     this.turnWatchdog.arm();
@@ -2419,6 +2482,8 @@ export class DshAdapter implements EngineAdapter {
     if (!done) return;
     this.turnDone = undefined;
     this.spontaneous = false;
+    this.engineTurn = undefined;
+    this.retryAnnounced.clear();
     // DSH TokenUsage：input 三桶互斥（billed input = 三者之和），reasoning 已
     // 折进 output（deepseek completion_tokens ⊇ reasoning_tokens；pi-ai 同样
     // folded —— dsh 自身 token-meter 投影也只加四桶）——归一成 codex 语义：
