@@ -66,4 +66,20 @@
 
 **验证**：`npm run typecheck`（node + web + mobile + 三道守卫）全绿；`OpencodeAdapter.test.ts` 101 例 + `usageSeed.test.ts` 13 例 + `SessionManager.contextUsedHeal.test.ts` 8 例全绿；**11 条变异自检**（逐条改坏实现精准转红、还原复绿）；更广 116 文件 / 1662 例全绿。**待用户实测**：打开该会话看环读数（≈370k 而非 45.15M）、重启后不复活、压缩卡数字正确（before 有值、after 诚实为 `?`）。
 
+## 4quinquies. 追加：子代理模型徽标运行中即显（2026-10-19，功能设计遗漏补齐）
+
+- **用户报障**：手机端截图里 opencode 会话派 4 路子代理，运行中的 4 张卡只有 `general` 类别徽标，唯一已收终态的卡才显示模型 chip；用户追问「为何 subagent 结束后才显示模型名」。
+- **根因（功能设计遗漏）**：opencode v2 的子会话权威模型随 `session.created` 到达（引擎先 publish `SessionEvent.Created` 再 `context.progress`），适配器的目录通道也已写入 `childModels`；但运行期帧（`openChildCard` / `tool.called` / `emitChildProgress`）都不带 `subagent`，只有终态建卡（`tool.success/failed`、`releaseChild`、`synthetic`）才调 `subagentMetaFor`。渲染层只认 `content.subagent.model` / `modelsUsed`，于是模型 chip 必然等到终态帧才第一次出现。属「终态模型回填已规划、运行期增量下发漏了」。
+- **落地**（`src/main/engine/opencode/OpencodeAdapter.ts`）：
+  1. **`emitChildMeta()`** —— 复用 `subagentMetaFor` 打包 model/stats（契约 354：凡发 `subagent` 必须复挂既有 stats/model），发一帧**不带 status** 的 `tool.upsert`；折叠层 `status: event.status ?? prev.status` 保留原状态，不会把终态卡打回 `in_progress`。卡不存在（`openedChildCards` / `bgTaskCards` 均未命中）时不发，防孤儿卡；`disposed` 早退。
+  2. **主路径** —— `session.tool.progress` 带权威 `metadata.sessionID`；`openChildCard` + `subscribeChild` 后立刻补帧。引擎保证 `session.created` 先于 `progress` 到达（同一条 live SSE、目录监听先收），故 `childModels` 此时已有值。
+  3. **顺序兜底** —— 父侧 `session.created` 只对**本帧之前已存在**的精确订阅（`childSessions.get(childId)`）补发；绝不从 `bgTaskCards`「第一个未绑定卡」启发式里发——并行后台派发时该启发式会串卡（存量缺陷），提前发会把别人的 model 挂到错卡。
+  4. **回合钉住** —— 新增 `childCardTurn`（callId → 开卡 turnId），迟到 meta 帧沿用卡自己的回合号，避免用户取消后新回合的 `turnId` 污染 `outputDuration` / 远端分隔的 t/s 边界。
+  5. **评审收口** —— 4 路子代理对抗评审后，删除子会话 `session.model.selected` 的补发点：引擎只在 `switchModel` 发 `ModelSelected`，续跑子会话时它发生在 `context.progress` 之前，适配器尚未订阅（主路径收不到），属边角而非本 bug 的修复证据。
+- **测试**（`src/main/engine/opencode/OpencodeAdapter.test.ts`）：新增 5 例——运行中即有 model（success 前快照，断言 `in_progress` + model + agentType、无 stats）、progress→created 顺序兜底、后台回执卡运行中带 model 且回执标不被顶掉、无卡不发孤儿卡、迟到帧沿用开卡回合。
+- **验证**：`npx vitest run src/main/engine/opencode/OpencodeAdapter.test.ts test/conformance/capability.subagentCard.test.ts` **185 例全绿**（119 + 66）；变异自检：禁用 `emitChildMeta` 后主路径/后台回执 2 例精准转红，恢复复绿；`npm run typecheck`（node / web / mobile + 全部门禁）通过；`npm run scope:check` 通过（仅 2 文件在允许面）。未跑全量（契约 417）。
+- **已知缺口（未扩面）**：① 续跑子会话（`input.sessionID`）仍无运行中 model——引擎在 progress 前发 `model.selected`，需 called 时提前订阅（带已知 child 守卫）或 HTTP 补拉；② 并行后台的 `bgTaskCards` / `childIdFor` 绑定启发式仍是存量缺陷（本次已避免从该启发式发模型帧，转录串卡未修）；③ SSE 重连同时丢 `created` + `progress` 时仍无运行中 model；④ 桌面模型 chip 仍 `shrink-0` 无截断（既有终态口径）。
+
+**待用户实测**：本项目无法在此环境真机验收。最小复现：opencode 会话派多路子代理（如「派多路子代理对抗审核」）→ 运行中每张子代理卡应在 `general` 旁出现模型 chip，不再等结束；结束后 chip 保持、展开 stats 正常；手机端第二行元数据不空行/不跳行。
+
 > [← 返回总览](../index.md)

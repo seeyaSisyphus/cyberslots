@@ -391,6 +391,10 @@ export class OpencodeAdapter implements EngineAdapter {
   private readonly childUnsubs = new Map<string, () => void>();
   /** 已出卡的父 subagent callID（防重复开卡）。 */
   private readonly openedChildCards = new Set<string>();
+  /** 开卡时的回合号（callID → turnId）。迟到的 meta/progress 帧必须沿用**卡自己的**
+   *  回合号：`this.turnId` 在用户取消后已推进到新回合，用它会让 outputDuration /
+   *  远端分隔把旧子代理帧当新回合的首见工具卡（t/s 边界被污染）。 */
+  private readonly childCardTurn = new Map<string, number>();
   /** 后台卡台账（callID → 锚点）—— 收卡三处：终态事件 / 子会话终态 / server 进程更替。 */
   private readonly bgTaskCards = new Map<
     string,
@@ -615,6 +619,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.childUnsubs.clear();
     this.childSessions.clear();
     this.openedChildCards.clear();
+    this.childCardTurn.clear();
     this.bgTaskCards.clear();
     this.childModels.clear();
     this.childUsage.clear();
@@ -1757,6 +1762,7 @@ export class OpencodeAdapter implements EngineAdapter {
   private openChildCard(callId: string, toolName: string, description: string | undefined, input: Json): void {
     if (this.openedChildCards.has(callId)) return;
     this.openedChildCards.add(callId);
+    this.childCardTurn.set(callId, this.turnId);
     const opened = buildToolCard(
       {
         turnId: this.turnId,
@@ -2077,7 +2083,7 @@ export class OpencodeAdapter implements EngineAdapter {
     void childSessionId;
   }
 
-  /** 子代理卡的 `subagent` 元数据（**唯一构造点**；三处终态建卡共用，防口径分叉）。
+  /** 子代理卡的 `subagent` 元数据（**唯一构造点**；终态建卡与运行中 meta 帧共用，防口径分叉）。
    *
    *  · `model/modelSource`：v2 有权威值（子会话自己的 `model.selected` /
    *    `session.created` 的 model）—— 读 `childModels` 而非 childSessions：子会话
@@ -2098,6 +2104,34 @@ export class OpencodeAdapter implements EngineAdapter {
       ...(model ? { model, modelSource: 'engine' as const } : {}),
       ...(cu ? { stats: { totalTokens: cu.b.inputTokens + cu.b.outputTokens } } : {}),
     };
+  }
+
+  /** 子代理元数据（model/stats）单帧下发 —— 运行中就让卡面出现模型徽标。
+   *
+   *  为什么单独发一帧：`content.subagent` 在折叠层是**整对象浅合并**，而 model 过去
+   *  只在终态建卡时写入（tool.success/failed、releaseChild、synthetic），于是徽标要等
+   *  子代理结束才出现（2026-10-19 真机报障）。这里只更新 content、**不带 status**：
+   *  `tool.upsert` 缺 status 时折叠层保留原状态，绝不会把已终态卡打回 in_progress。
+   *
+   *  复用 `subagentMetaFor` 保证 model 与 stats 同源、不半发（契约 354：凡发
+   *  `subagent` 的出口必须复挂既有 stats/model，否则会被下一帧整对象覆盖掉）。
+   *
+   *  只在卡已存在时发：两个台账都没有该 callId 时，`tool.upsert` 会在消息流里新建
+   *  一张无标题孤儿卡。 */
+  private emitChildMeta(toolCallId: string, childId: string | undefined): void {
+    if (this.disposed || !childId) return;
+    if (!this.openedChildCards.has(toolCallId) && !this.bgTaskCards.has(toolCallId)) return;
+    const meta = this.subagentMetaFor(toolCallId, childId);
+    if (!Object.keys(meta).length) return;
+    const card = buildToolCard(
+      {
+        turnId: this.bgTaskCards.get(toolCallId)?.turnId ?? this.childCardTurn.get(toolCallId) ?? this.turnId,
+        toolCallId,
+        content: buildToolContent({ subagent: meta }),
+      },
+      TOOL_CARD_OPTS,
+    );
+    if (card) this.emit(card);
   }
 
   /** 子会话一段正文（text/think）→ 过程流。 */
@@ -2495,6 +2529,10 @@ export class OpencodeAdapter implements EngineAdapter {
         if (cpid && cmid) this.childModels.set(childId, `${cpid}/${cmid}`);
         if (childId && parentId && parentId === this.sessionID) {
           this.pendingChildIds.set(childId, firstString(d.agent) ?? '');
+          // 顺序兜底：只认**本帧之前已经存在**的订阅（progress 的 metadata.sessionID 是
+          // 权威配对）。绝不在下面的 bgTaskCards 循环里发模型帧 —— 「第一个未绑定卡」
+          // 在并行后台派发时会串卡，提前发会把别人的 model 挂到错卡上。
+          const existingView = this.childSessions.get(childId);
           // 已在跑的父卡：立刻接上订阅（不必等 tool.progress）。
           for (const [callId, meta] of this.bgTaskCards) {
             if (!meta.childId) {
@@ -2503,6 +2541,7 @@ export class OpencodeAdapter implements EngineAdapter {
               break;
             }
           }
+          if (existingView) this.emitChildMeta(existingView.toolCallId, childId);
         }
         return;
       }
@@ -2621,6 +2660,9 @@ export class OpencodeAdapter implements EngineAdapter {
         if (childId && name === SUBAGENT_TOOL) {
           this.openChildCard(callId, name, firstString(meta.description), {});
           this.subscribeChild(childId, callId, firstString(meta.agent));
+          // 子会话 announce 的 model 已由目录通道写入 childModels —— 运行中立刻补一帧，
+          // 不必等终态（模型未到则空转；父侧 session.created 的 existingView 兜底再补）。
+          this.emitChildMeta(callId, childId);
         }
         return;
       }

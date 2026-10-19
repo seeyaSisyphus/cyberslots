@@ -1207,6 +1207,37 @@ describe('OpencodeAdapter v2 子代理（subagent 工具 + 真子会话）', () 
   const CAll = 'call_sub1';
   const CHILD = 'ses_child1';
 
+  /** 建一个把子会话 listener 暴露出来的适配器（驱动 onChildSse / onDirEvent）。 */
+  function makeChildAdapter(): {
+    adapter: OpencodeAdapter;
+    as: AdapterInternals;
+    events: EngineEvent[];
+    child: (evt: OpencodeSseEvent) => void;
+  } {
+    const listeners = new Map<string, (e: OpencodeSseEvent) => void>();
+    const hub = {
+      subscribe: (_d: string, sid: string, fn: (e: OpencodeSseEvent) => void) => {
+        listeners.set(sid, fn);
+        return () => listeners.delete(sid);
+      },
+      subscribeDirectory: () => () => undefined,
+    } as never;
+    const events: EngineEvent[] = [];
+    const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'p1/m' }, hostStub, hub, (e) => events.push(e));
+    const as = adapter as unknown as AdapterInternals;
+    (adapter as unknown as { sessionID: string }).sessionID = S;
+    return {
+      adapter,
+      as,
+      events,
+      child: (evt) => {
+        const fn = listeners.get(CHILD);
+        if (!fn) throw new Error('child listener not established — openChild did not subscribe');
+        fn(evt);
+      },
+    };
+  }
+
   it('★ 三件套之一：subagent called → 出任务卡 + 捕获任务书（input.prompt）+ 类别徽标（input.agent）', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
@@ -1591,6 +1622,118 @@ describe('OpencodeAdapter v2 子代理（subagent 工具 + 真子会话）', () 
     // 携带池同时拿到这笔（卡面与账单互不影响）。
     expect(adapter.takeBackgroundUsage()?.inputTokens).toBe(600);
     await adapter.dispose();
+  });
+
+  it('★ 运行中即有模型：子会话 session.created 的 model 在 tool.success 之前落卡', async () => {
+    const t = makeChildAdapter();
+    t.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CAll, name: 'subagent' })));
+    t.as.onSse(
+      sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CAll, input: { description: 'D', agent: 'explore', prompt: 'P' } })),
+    );
+    // 真实 wire 形状：session.created 的 model 用 `id`（不是 modelID），且先于 progress。
+    t.as.onDirEvent(
+      sse('session.created', { sessionID: CHILD, parentID: S, agent: 'explore', model: { providerID: 'p1', id: 'm1' } }),
+    );
+    t.as.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CAll, metadata: { sessionID: CHILD, status: 'running' } })));
+
+    // **终态之前**取快照：只断言终态卡会被「终态本来就有 model」骗过。
+    let msgs: UnifiedMessage[] = [];
+    for (const e of t.events) msgs = foldMessages(msgs, e);
+    const running = msgs
+      .filter((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolKind === 'task')
+      .at(-1)!;
+    expect(running.status).toBe('in_progress');
+    expect(running.content?.subagent?.model).toBe('p1/m1');
+    expect(running.content?.subagent?.agentType).toBe('explore');
+    expect(running.content?.subagent?.stats).toBeUndefined();
+
+    // 终态仍带 model + stats（提前帧不得把后到的 stats 顶掉，agentType 由折叠层保活）。
+    t.child(sse('session.step.ended', { sessionID: CHILD, tokens: { input: 10, output: 2 } }));
+    t.as.onSse(
+      sse('session.tool.success', withSid({
+        assistantMessageID: 'm1',
+        id: CAll,
+        metadata: { sessionID: CHILD, status: 'completed' },
+        content: [{ type: 'text', text: 'done' }],
+      })),
+    );
+    msgs = [];
+    for (const e of t.events) msgs = foldMessages(msgs, e);
+    const done = msgs
+      .filter((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolKind === 'task')
+      .at(-1)!;
+    expect(done.status).toBe('completed');
+    expect(done.content?.subagent?.model).toBe('p1/m1');
+    expect(done.content?.subagent?.agentType).toBe('explore');
+    expect(done.content?.subagent?.stats?.totalTokens).toBe(12);
+    await t.adapter.dispose();
+  });
+
+  it('★ 顺序兜底：progress 先到、session.created 后到，模型仍能补上（此前不造空帧）', async () => {
+    const t = makeChildAdapter();
+    t.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CAll, name: 'subagent' })));
+    t.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CAll, input: { description: 'D', agent: 'explore' } })));
+    t.as.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CAll, metadata: { sessionID: CHILD, status: 'running' } })));
+    // 模型未到 → 不发空 subagent 帧。
+    expect(upserts(t.events).some((e) => e.toolCallId === CAll && e.content?.subagent?.model)).toBe(false);
+
+    t.as.onDirEvent(
+      sse('session.created', { sessionID: CHILD, parentID: S, agent: 'explore', model: { providerID: 'p1', id: 'm1' } }),
+    );
+    const last = upserts(t.events).filter((e) => e.toolCallId === CAll).at(-1)!;
+    expect(last.content?.subagent?.model).toBe('p1/m1');
+    await t.adapter.dispose();
+  });
+
+  it('★ 后台回执卡：session.created → progress 后运行中即带 model，回执标不被顶掉', async () => {
+    const t = makeChildAdapter();
+    t.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CAll, name: 'subagent' })));
+    t.as.onSse(
+      sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CAll, input: { description: 'D', agent: 'explore', background: true } })),
+    );
+    t.as.onDirEvent(
+      sse('session.created', { sessionID: CHILD, parentID: S, agent: 'explore', model: { providerID: 'p1', id: 'm1' } }),
+    );
+    t.as.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CAll, metadata: { sessionID: CHILD, status: 'running' } })));
+
+    let msgs: UnifiedMessage[] = [];
+    for (const e of t.events) msgs = foldMessages(msgs, e);
+    const card = msgs
+      .filter((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolKind === 'task')
+      .at(-1)!;
+    expect(card.status).toBe('in_progress');
+    expect(card.content?.receipt).toBe(true);
+    expect(card.content?.background).toBe(true);
+    expect(card.content?.subagent?.model).toBe('p1/m1');
+    await t.adapter.dispose();
+  });
+
+  it('★ 守卫：没有开卡帧时 meta 不得新建孤儿卡', async () => {
+    const t = makeChildAdapter();
+    // 先让 childModels 有值（否则 meta 为空，测不出守卫）。
+    t.as.onDirEvent(
+      sse('session.created', { sessionID: CHILD, parentID: S, model: { providerID: 'p1', id: 'm1' } }),
+    );
+    (t.as as unknown as { emitChildMeta: (c: string, ch: string | undefined) => void }).emitChildMeta('call_orphan', CHILD);
+    expect(upserts(t.events).some((e) => e.toolCallId === 'call_orphan')).toBe(false);
+    await t.adapter.dispose();
+  });
+
+  it('★ 迟到 meta 帧沿用**开卡回合**，不被新回合 turnId 污染', async () => {
+    const t = makeChildAdapter();
+    (t.adapter as unknown as { turnId: number }).turnId = 7;
+    t.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CAll, name: 'subagent' })));
+    t.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CAll, input: { description: 'D', agent: 'explore' } })));
+    t.as.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CAll, metadata: { sessionID: CHILD, status: 'running' } })));
+    // 用户已开新回合（turnId=8），旧子会话的 created 迟到：meta 必须仍记在 7。
+    (t.adapter as unknown as { turnId: number }).turnId = 8;
+    t.as.onDirEvent(
+      sse('session.created', { sessionID: CHILD, parentID: S, agent: 'explore', model: { providerID: 'p1', id: 'm1' } }),
+    );
+    const last = upserts(t.events).filter((e) => e.toolCallId === CAll).at(-1)!;
+    expect(last.turnId).toBe(7);
+    expect(last.content?.subagent?.model).toBe('p1/m1');
+    await t.adapter.dispose();
   });
 });
 
