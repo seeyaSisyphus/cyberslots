@@ -58,6 +58,32 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now relay
 
+# 第二台中继实例（第二台电脑专用；Caddy 经 /ws2 反代到 :9091）。
+# 与 relay.service 完全独立 —— 每台电脑的中继各自重启 / 换 secret 互不影响。
+if [ ! -f /etc/relay2.env ]; then
+  install -o root -g root -m 600 /etc/relay.env /etc/relay2.env
+fi
+cat > /etc/systemd/system/relay2.service <<'UNIT2'
+[Unit]
+Description=CyberSlots Relay (2nd instance, /ws2 -> 9091)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/node /opt/relay/relay.js
+WorkingDirectory=/opt/relay
+Restart=always
+RestartSec=3
+User=caddy-relay
+Group=caddy-relay
+Environment=RELAY_PORT=9091
+EnvironmentFile=/etc/relay2.env
+
+[Install]
+WantedBy=multi-user.target
+UNIT2
+systemctl daemon-reload
+systemctl enable --now relay2
+
 PUB_IP=$(curl -s4 --connect-timeout 3 ifconfig.me || curl -s4 --connect-timeout 3 icanhazip.com || echo "127.0.0.1")
 
 cat > /etc/caddy/Caddyfile <<CADDY
@@ -67,6 +93,11 @@ ${PUB_IP}.sslip.io {
 
     handle /ws {
         reverse_proxy localhost:9090
+    }
+
+    # 第二台中继实例（第二台电脑专用；独立进程 / 独立 secret，互不影响）：
+    handle /ws2 {
+        reverse_proxy localhost:9091
     }
 
     handle {
@@ -113,6 +144,48 @@ ${PUB_IP}.sslip.io {
 
     # 缺失产物与其它错误一律不可缓存：否则发版窗口期落下的 404 会被浏览器存住，
     # 等产物补齐后仍拿旧 404 顶替，白屏无法自愈。（须置于站点级，Caddy 不允许嵌套在 handle 内。）
+    handle_errors {
+        header Cache-Control "no-store"
+        respond "{err.status_code} {err.status_text}" {err.status_code}
+    }
+}
+
+# 第二台电脑专用域名（新 sslip.io 名）：独立入口 → 第二台中继实例（:9091），
+# 并托管同一份移动端站点 —— 手机可按此网址安装第二份 PWA，与旧网址完全互不影响。
+cs2.${PUB_IP}.sslip.io {
+    encode zstd gzip
+
+    handle /ws {
+        reverse_proxy localhost:9091
+    }
+
+    handle {
+        root * /opt/relay/mobile
+
+        # 带内容 hash 的构建产物：缺失必须真 404，绝不回落 index.html（与主站同策）。
+        handle /assets/* {
+            route {
+                try_files {path} =404
+                header Cache-Control "public, max-age=31536000, immutable"
+                file_server {
+                    precompressed br gzip
+                }
+            }
+        }
+
+        handle {
+            @entry path / /index.html /manifest.json /sw.js /version.json
+            header @entry Cache-Control "no-cache"
+            @icons path *.png
+            header @icons Cache-Control "public, max-age=604800"
+            header Strict-Transport-Security "max-age=31536000"
+            try_files {path} /index.html
+            file_server {
+                precompressed br gzip
+            }
+        }
+    }
+
     handle_errors {
         header Cache-Control "no-store"
         respond "{err.status_code} {err.status_text}" {err.status_code}
