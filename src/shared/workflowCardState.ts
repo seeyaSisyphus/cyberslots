@@ -5,9 +5,13 @@
  * 既有选择，新成员使用默认态。卡级折叠只收起 step 列表，阶段标题与 N/M 永远可见。
  *
  * 此模块不依赖 React / zustand；两端用 `useSyncExternalStore` 订阅同一份逻辑（规则 R2）。
- * **交互语义（阶段行点击 / 阶段可见性判据）也只在这里实现一次** —— 双端各写一份
- * `open ? 翻转 : 开卡` 正是「要点两下」那类分叉的温床。
+ * **交互语义（阶段行点击 / 卡头点击 / 阶段可见性判据）也只在这里实现一次** —— 双端各写
+ * 一份 `open ? 翻转 : 开卡` 正是「要点两下」那类分叉的温床；卡头点击若各写一份
+ * 「翻原因还是翻列表」的分支，箭头与 `aria-expanded` 迟早有一端对不上生效可见性。
  */
+
+import type { WorkflowHeaderIntent } from './workflowFailure';
+
 export interface WorkflowCardExpansion {
   /** true = 阶段下的 step 列表可见；阶段摘要行恒可见。 */
   open: boolean;
@@ -15,9 +19,15 @@ export interface WorkflowCardExpansion {
   phaseCollapsed: Record<string, boolean>;
   /** step 明细折叠表，键 = agent id；缺省为折叠。 */
   agentOpen: Record<string, boolean>;
+  /**
+   * 失败原因全文是否展开；缺省为 false（收起两行）。
+   * 与卡级 `open` 同语义放在这里：卡片随回合折叠会被卸载，本地 state 会把用户展开的
+   * 全文重置掉，与卡级开合的跨卸载生命周期不一致。
+   */
+  reasonOpen: boolean;
 }
 
-const EMPTY: WorkflowCardExpansion = { open: true, phaseCollapsed: {}, agentOpen: {} };
+const EMPTY: WorkflowCardExpansion = { open: true, phaseCollapsed: {}, agentOpen: {}, reasonOpen: false };
 /** 记录上限：展开态只在用户操作时写入，按 LRU 淘汰最久未动的卡，防长会话无界增长。 */
 const MAX_CARDS = 500;
 const state = new Map<string, WorkflowCardExpansion>();
@@ -66,6 +76,35 @@ export function setWorkflowCardOpen(key: string, open: boolean): void {
   if (previous.open === open) return;
   writeCard(key, { ...previous, open });
   notifyCard(key);
+}
+
+/**
+ * 卡头 / 行尾箭头点击的**唯一**状态迁移（双端共用）。
+ *
+ * 三态意图来自共享失败视图模型：`reason` 只翻失败原因全文，`card` 只翻 step 列表与底部
+ * 摘要，`none` 表示没有可兑现的内容 —— 此时不写、不通知，端内据此把卡头渲染成禁用态。
+ * 旧实现两个按钮都直接 `setWorkflowCardOpen`，于是 0 成员失败卡在没有摘要时点击零可见
+ * 变化（死操作），箭头也永远跟 `open` 而非「此刻真正生效的展开态」。
+ */
+export function toggleWorkflowCardHeader(key: string, intent: WorkflowHeaderIntent): void {
+  if (intent === 'none') return;
+  if (intent === 'card') {
+    setWorkflowCardOpen(key, !getWorkflowCardState(key).open);
+    return;
+  }
+  const previous = getWorkflowCardState(key);
+  writeCard(key, { ...previous, reasonOpen: !previous.reasonOpen });
+  notifyCard(key);
+}
+
+/** 「此刻真正生效的展开态」：`reason` 看原因全文，`card` 看 step 列表，`none` 恒收起。 */
+export function isWorkflowHeaderExpanded(
+  state: WorkflowCardExpansion,
+  intent: WorkflowHeaderIntent,
+): boolean {
+  if (intent === 'reason') return state.reasonOpen;
+  if (intent === 'card') return state.open;
+  return false;
 }
 
 /** 设置阶段折叠状态（按稳定标题寻址）。 */

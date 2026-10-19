@@ -4,12 +4,14 @@ import {
   clearWorkflowCardState,
   getWorkflowCardState,
   isWorkflowAgentOpen,
+  isWorkflowHeaderExpanded,
   isWorkflowPhaseOpen,
   isWorkflowPhaseVisible,
   setWorkflowAgentOpen,
   setWorkflowCardOpen,
   setWorkflowPhaseCollapsed,
   subscribeWorkflowCardState,
+  toggleWorkflowCardHeader,
   toggleWorkflowPhase,
   workflowCardKey,
 } from './workflowCardState';
@@ -147,5 +149,77 @@ describe('workflow phase 可见性与点击语义（双端唯一实现）', () =
     toggleWorkflowPhase(key, 'Fix');
     expect(getWorkflowCardState(key).open).toBe(true);
     expect(onKey, '状态确有变更必须通知').toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('卡头点击的唯一迁移（reason / card / none）', () => {
+  it('★ reason：只翻 reasonOpen，不动卡级 open，且通知本卡', () => {
+    // 能红点：把 reason 分支写成 setWorkflowCardOpen → open 变 false（断言红）；
+    // 不 notify → listener 次数断言红。
+    const key = workflowCardKey('session', 'msg');
+    const listener = vi.fn();
+    subscribeWorkflowCardState(key, listener);
+
+    const before = getWorkflowCardState(key);
+    expect(before.open, '默认展开').toBe(true);
+    expect(before.reasonOpen, '失败原因默认收起').toBe(false);
+
+    toggleWorkflowCardHeader(key, 'reason');
+    const afterFirst = getWorkflowCardState(key);
+    expect(afterFirst.reasonOpen).toBe(true);
+    expect(afterFirst.open, '原因展开不得连带收起 step 列表').toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    toggleWorkflowCardHeader(key, 'reason');
+    expect(getWorkflowCardState(key).reasonOpen).toBe(false);
+    expect(getWorkflowCardState(key).open).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  it('★ card：只翻卡级 open，不动 reasonOpen', () => {
+    // 能红点：走 reason 分支 → open 不变（断言红）；顺手清 reasonOpen → 第二段断言红。
+    const key = workflowCardKey('session', 'msg');
+    toggleWorkflowCardHeader(key, 'reason');
+    expect(getWorkflowCardState(key).reasonOpen).toBe(true);
+
+    toggleWorkflowCardHeader(key, 'card');
+    expect(getWorkflowCardState(key).open).toBe(false);
+    expect(getWorkflowCardState(key).reasonOpen, '翻列表不得改动原因展开偏好').toBe(true);
+
+    toggleWorkflowCardHeader(key, 'card');
+    expect(getWorkflowCardState(key).open).toBe(true);
+    expect(getWorkflowCardState(key).reasonOpen).toBe(true);
+  });
+
+  it('★ none：不写、不通知（卡头禁用的兜底语义）', () => {
+    // 能红点：未短路 → listener 被调、快照身份被换 → 两条断言都红。
+    const key = workflowCardKey('session', 'msg');
+    const listener = vi.fn();
+    subscribeWorkflowCardState(key, listener);
+    const snapshot = getWorkflowCardState(key);
+
+    toggleWorkflowCardHeader(key, 'none');
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(getWorkflowCardState(key), '不得写入新快照').toBe(snapshot);
+    expect(snapshot.open).toBe(true);
+    expect(snapshot.reasonOpen).toBe(false);
+  });
+
+  it('isWorkflowHeaderExpanded 返回「此刻真正生效」的展开态', () => {
+    // 能红点：实现恒返回 state.open → reason 用例红；'none' 未恒 false → 最后一条红。
+    const state = {
+      open: false,
+      reasonOpen: true,
+      phaseCollapsed: {},
+      agentOpen: {},
+    };
+    expect(isWorkflowHeaderExpanded(state, 'reason')).toBe(true);
+    expect(isWorkflowHeaderExpanded(state, 'card')).toBe(false);
+    expect(isWorkflowHeaderExpanded(state, 'none')).toBe(false);
+
+    // reason 收起时与 card 各自的偏好互不影响。
+    expect(isWorkflowHeaderExpanded({ ...state, reasonOpen: false }, 'reason')).toBe(false);
+    expect(isWorkflowHeaderExpanded({ ...state, open: true, reasonOpen: false }, 'card')).toBe(true);
   });
 });

@@ -596,3 +596,78 @@ cd mobile && npm run dev
 2. **观察次行与时间对齐**：已完赛子代理模型全称完整显示（不截断），耗时数字与首行放大按钮右缘严格垂直对齐；
 3. **观察卡头手柄**：卡头最右端为折叠手柄，`ⓘ` 位于其左侧；
 4. **观察展开防抖**：展开/折叠包含大量子代理的阶段时，右侧计数胶囊不发生任何横向位移。
+
+---
+
+# 4.319.11 失败卡原因可达与状态语义单一真源（P0/P1 + 三项遗留收口 · 契约 432–434）
+
+## 1. 背景与诉求
+
+用户先问「总看到空的 workflow 卡，是识别错误吗」，再要求「从用户交互与界面角度详说失败 workflow 卡」。核对本机消息库（51 张 workflow 卡 / 5 张失败）确认三类缺口：
+
+1. **失败原因不可达** —— 适配层把 `<tool_use_error>` 原文与内部兜底串写进 `WorkflowRunView.error`，主进程投影原样保留，但双端渲染层 `grep wf?.error` **0 处**；0 成员失败卡的卡体仍是「等待子代理…」；`workflowNoAgentsFailed` 双端 4 个字典齐备却零引用。
+2. **状态语义四处分叉** —— 桌面 `getRailTone` 无 `failed` 分支（落 default → 转圈 + 金色计数）；移动抽屉 `failed` 落 `workflowDone`（绿色「已完成」）；桌面大窗与清单落「已中断」；`proposed` 落「已完成」。
+3. **消息状态与聚合视图分叉** —— `turn.ended(aborted)` 只把 `msg.status` 收成 canceled，`content.workflow.status` 仍停在 `in_progress`；Rail 读视图状态，而 `in_progress` 在选举里优先级最高 → 旧卡永久抢占 Rail（真实会话的 `ctxmenu-review-v2` 停在 09:03，之后 20/20、11/11 两场完成都看不见）。
+
+判据：属**功能设计遗漏**（只规划了运行态卡面与单点状态判断，未规划失败态信息架构、状态语义单一真源与中止回合的视图收口）。
+
+## 2. 落地细节
+
+### 2.1 共享件（新增，纯 TS）
+
+| 文件 | 职责 |
+|---|---|
+| `src/shared/workflowStatus.ts` | `ToolCallStatus` → tone / 徽标键 / 空态键 / 在途判据；`satisfies Record<ToolCallStatus,…>` 六值编译期穷举；运行期对未知词（含原型链键）保守兜底 |
+| `src/shared/workflowFailure.ts` | 失败视图模型：清洗（`<tool_use_error>` 包裹与半截标签、CRLF、行尾空白、空行收敛，不截断）、内部兜底串归一、error→summary 回落、同文去重、卡头意图 `reason/card/none` |
+| `src/shared/workflowMembers.ts` | 成员总数与「实际渲染阶段数」归一：`agentsTotal` 与阶段和取大；0 成员时预建空阶段不计入阶段数 |
+| `src/shared/workflowCardState.ts`（扩展） | `reasonOpen` + `toggleWorkflowCardHeader` / `isWorkflowHeaderExpanded`：卡头点击的唯一迁移 |
+
+依赖方向：共享件只依赖 `src/shared/types.ts`；端内只做 tone→className 样式表、`t(共享键)` 与 JSX，不再写状态三元或清洗正则。
+
+### 2.2 双端卡面（P0）
+
+- 失败原因块位于卡头与内容区之间、在内容滚动容器之外，0 成员与有成员共用；默认 `line-clamp-2`，可展开全文（限高滚动）、可复制清洗后全文（桌面 `useCopyFeedback`、移动同源 + 触觉）。
+- 空态按生命周期分流：运行态「等待子代理…」；失败 `workflowNoAgentsFailed`；取消/完成中性句「本次未产生任何子代理。」。
+- 0 成员且无任何原因文本时卡头禁用、不渲染折叠箭头；有原因时卡头翻原因全文。箭头方向跟随「生效展开态」（契约 385）。
+
+### 2.3 Rail / 大窗 / 抽屉（P1）
+
+- 删除桌面本地 `getRailTone`；桌面行条 / 大窗顶栏 / 全部工作流清单与移动行条 / 抽屉 / 清单统一走 `workflowStatusTone` + `workflowStatusLabelKey`。
+- 失败态：红色 ∞、红色计数、徽标「失败」；不再转圈、不再「已完成」/「已中断」。
+- `proposed` 统一显示「排队中」；取消保持既有琥珀口径。
+
+### 2.4 三项遗留收口
+
+1. 失败空态句改中性「工作流未启动任何子代理。」，消除缺原因时「查看上方原因」与「引擎未提供失败原因」并存的自相矛盾。
+2. 摘要对**所有状态**统一清洗：纯空白摘要不再渲染「只有结果标题」的空块；非失败 0 成员且无摘要时卡头同样禁用。
+3. `messageFold.settleWorkflowViewOnAbort`：中止回合时同步把 `content.workflow.status` 与在途成员收口为 canceled，并重算 `agentsDone`；Rail 读侧兜底历史数据（消息已终态而视图仍 `in_progress` 时以消息状态为准），后台 run 不受影响（run 期间消息状态恒为在途）。
+
+## 3. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/workflowStatus.ts` / `.test.ts` | 新建：状态语义单一真源 |
+| `src/shared/workflowFailure.ts` / `.test.ts` | 新建：失败视图模型 |
+| `src/shared/workflowMembers.ts` / `.test.ts` | 新建：成员与阶段读数归一 |
+| `src/shared/workflowCardState.ts` / `.test.ts` | 卡头唯一迁移 + `reasonOpen` |
+| `src/shared/workflowRailState.ts` / `.test.ts` | 终态选举取最新 + 读侧兜底 |
+| `src/shared/messageFold.ts` / `.test.ts` | 中止回合视图同步收口 |
+| `src/renderer/src/components/MessageItem.tsx` | 失败原因块 / 空态分流 / 卡头意图 / tone 样式表 |
+| `mobile/src/components/TurnParts.tsx` | 同上（移动口径 + 触觉） |
+| `src/renderer/src/components/WorkflowRail.tsx` | 删除 `getRailTone`，tone / 徽标共享 |
+| `mobile/src/components/WorkflowRailPill.tsx` | 同上 |
+| 双端 i18n | 新增 4 键 + 失败空态句中性化 |
+
+## 4. 验证
+
+- 定向 11 文件 / **173 例全绿**（shared 6 个测试文件 + 双端卡片 + 双端 rail + `i18nParity`）；
+- `npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes / test-policy）**exit 0 / 0 error**；
+- 变异自检：把 tone/徽标/空态映射还原、摘要不清洗、折叠只改 `msg.status`、去掉 Rail 读侧兜底 → **6 条锚点必红**；
+- 未跑全量（契约 417）。
+
+## 5. 待用户实测
+
+1. 打开含失败工作流的会话：0 成员失败卡应显示「失败原因」块（含清洗后原文），不再出现「等待子代理…」；无原因时显示「引擎未提供失败原因」；
+2. 输入框上方 Rail：失败工作流为红色 ∞ + 红色计数 +「失败」，不转圈；历史分叉卡不再抢占选举；
+3. 移动端抽屉：失败徽标为「失败」红色，不再是「已完成」；
+4. 完成态卡：纯空白摘要不再出现空块；0 成员终态卡卡头不可点、无折叠箭头。

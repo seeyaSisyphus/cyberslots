@@ -147,6 +147,51 @@ function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
 }
 
+/**
+ * 回合被中止时，把**工作流聚合视图**与消息状态一起收口。
+ *
+ * 卡面读 `msg.status`、Rail 读 `content.workflow.status`（`computeWorkflowRailState`）。
+ * 只改前者会让 Rail 永远把这张卡当「运行中」：`in_progress` 在选举里优先级最高，
+ * 于是它永久抢占 Rail，后续完成的工作流永远顶不上来（真实事故：会话 ea02b5a0 的
+ * `ctxmenu-review-v2` 停在 09:03，之后 20/20、11/11 两场完成都看不见）。
+ *
+ * 仍在 running/queued 的成员按 run 终态收口为 cancelled —— 与 DSH `run-end` 的收尾
+ * 口径一致，否则卡已「已取消」而成员行永远转圈。若引擎侧其实仍在后台跑，迟到的
+ * workflow 帧是**整对象覆盖**（`mergeToolContent` 浅合并），状态会自愈。
+ */
+function settleWorkflowViewOnAbort(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): UnifiedMessage {
+  const wf = m.content?.workflow;
+  if (!wf || (wf.status !== 'in_progress' && wf.status !== 'pending')) return m;
+  let total = 0;
+  let done = 0;
+  const phases = wf.phases.map((phase) => ({
+    ...phase,
+    agents: phase.agents.map((agent) => {
+      total += 1;
+      const settled = agent.state === 'running' || agent.state === 'queued'
+        ? { ...agent, state: 'cancelled' as const }
+        : agent;
+      if (settled.state === 'done' || settled.state === 'failed' || settled.state === 'cancelled') done += 1;
+      return settled;
+    }),
+  }));
+  return {
+    ...m,
+    content: {
+      ...m.content,
+      workflow: {
+        ...wf,
+        status: 'canceled',
+        phases,
+        // 与 `workflowViewRecount` 同口径（done|failed|cancelled 都算已落地）；投影总计
+        // 可能大于阶段和（丢帧），取大者不吞成员。
+        agentsTotal: Math.max(wf.agentsTotal ?? 0, total),
+        agentsDone: done,
+      },
+    },
+  };
+}
+
 /** 子代理转录合并：适配层下发的条目按其 seq 定位（同 seq = 同一条目在更新），
  *  内容**整体替换** —— 适配层发的是该条目当前的完整正文（不是增量），因此丢帧
  *  不会损坏文本，且节流重发幂等。
@@ -616,7 +661,9 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         // 正常收尾时的残留进行态 = 引擎异步后台仍在跑/派发已完成。
         if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
           const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
-          if (ctx?.aborted) return { ...m, status: 'canceled' as const, durationMs: elapsed };
+          // 中止收口必须连聚合视图一起改：只改 msg.status 会让 Rail（读 workflow.status）
+          // 永远转圈并永久抢占选举（详见 settleWorkflowViewOnAbort）。
+          if (ctx?.aborted) return settleWorkflowViewOnAbort({ ...m, status: 'canceled' as const, durationMs: elapsed });
           // 后台任务豁免（content.background，跨引擎通用标记）：子代理与后台命令卡
           // 跨回合在引擎侧后台运行，真实终态由引擎后续事件驱动 —— 「派发即完成」
           // 收敛会把仍在跑的卡误标 Done。

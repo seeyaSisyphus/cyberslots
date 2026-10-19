@@ -222,6 +222,59 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(out[out.length - 1]).toMatchObject({ kind: 'turn_end', engine: 'claude', modelId: 'm' });
   });
 
+  it('★ turn.ended 中断：workflow 卡的消息状态与聚合视图一起收口（Rail 不再永久转圈）', () => {
+    // 能红点：只改 msg.status（旧实现）→ 视图仍是 in_progress，Rail 读视图状态，
+    // 于是失败卡永久显示「运行中」并以 running 优先级抢占选举。
+    const wfCard = tool('w', 1, 'c-wf', 'in_progress', {
+      toolKind: 'workflow',
+      toolName: 'workflow',
+      content: {
+        workflow: {
+          name: 'ctxmenu-review-v2',
+          status: 'in_progress',
+          phases: [{
+            title: 'Review',
+            agents: [
+              { id: 'a1', label: 'review-wiring', state: 'done' },
+              { id: 'a2', label: 'review-logic', state: 'done' },
+              { id: 'a3', label: 'review-compliance', state: 'failed' },
+              { id: 'a4', label: 'review-tests', state: 'running' },
+              { id: 'a5', label: 'review-compliance', state: 'running' },
+            ],
+          }],
+          agentsTotal: 5,
+          agentsDone: 3,
+        },
+      },
+    });
+
+    const out = fold([wfCard], { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
+    const card = out[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(card.status).toBe('canceled');
+    expect(card.content?.workflow?.status, 'Rail 读的是视图状态，必须一起收口').toBe('canceled');
+    expect(card.content?.workflow?.agentsDone).toBe(5);
+    expect(card.content?.workflow?.phases[0]?.agents.map((a) => a.state)).toEqual([
+      'done', 'done', 'failed', 'cancelled', 'cancelled',
+    ]);
+
+    // 正常收尾不动视图：后台工作流可能仍在跑，真实终态由引擎帧驱动。
+    const keep = fold([wfCard], { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, aborted: false });
+    expect((keep[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.workflow?.status).toBe('in_progress');
+
+    // 迟到的引擎帧整对象覆盖视图 → 状态自愈（中止收口不是终局断言）。
+    const wfCardContent = (wfCard as Extract<UnifiedMessage, { kind: 'tool_call' }>).content;
+    const revived = fold(out, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'c-wf',
+      status: 'in_progress',
+      content: { workflow: { ...wfCardContent!.workflow!, status: 'in_progress' } },
+    }, ctx);
+    const back = revived[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(back.status).toBe('in_progress');
+    expect(back.content?.workflow?.status).toBe('in_progress');
+  });
+
   it('turn.ended 兜底收敛留痕：task 卡带兜底标；background 卡不带；后续引擎帧擦掉该标', () => {
     const content = (m: UnifiedMessage) => (m as Extract<UnifiedMessage, { kind: 'tool_call' }>).content;
     const cards = [
