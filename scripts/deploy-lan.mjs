@@ -20,10 +20,10 @@ const MOBILE_DIST = path.join(ROOT, 'mobile', 'dist');
 const RELAY_MOBILE_SRC = path.join(ROOT, 'resources', 'relay-server', 'mobile');
 const RELAY_JS_SRC = path.join(ROOT, 'resources', 'relay-server', 'relay.js');
 
-const WIN_UNPACKED = path.join(ROOT, 'dist', 'win-unpacked');
-const WIN_RELAY_DIR = path.join(WIN_UNPACKED, 'resources', 'relay-server');
-const WIN_RELAY_MOBILE = path.join(WIN_RELAY_DIR, 'mobile');
-const WIN_RELAY_JS = path.join(WIN_RELAY_DIR, 'relay.js');
+const UNPACKED_DIRS = [
+  path.join(ROOT, 'dist', 'win-unpacked'),
+  path.join(ROOT, 'dist', 'linux-unpacked'),
+];
 
 console.log('== [1/5] 检查/构建移动端产物 ==');
 if (!existsSync(path.join(MOBILE_DIST, 'index.html')) || !existsSync(path.join(MOBILE_DIST, 'version.json'))) {
@@ -43,31 +43,44 @@ mkdirSync(RELAY_MOBILE_SRC, { recursive: true });
 cpSync(MOBILE_DIST, RELAY_MOBILE_SRC, { recursive: true });
 console.log('✓ 已同步至 resources/relay-server/mobile');
 
-// 同步到 dist/win-unpacked (若存在)
-if (existsSync(WIN_RELAY_DIR)) {
-  rmSync(WIN_RELAY_MOBILE, { recursive: true, force: true });
-  mkdirSync(WIN_RELAY_MOBILE, { recursive: true });
-  cpSync(MOBILE_DIST, WIN_RELAY_MOBILE, { recursive: true });
-  cpSync(RELAY_JS_SRC, WIN_RELAY_JS);
-  console.log('✓ 已同步至 dist/win-unpacked/resources/relay-server/');
+// 同步到各平台 unpacked 目录 (若存在)
+for (const unpacked of UNPACKED_DIRS) {
+  const relayDir = path.join(unpacked, 'resources', 'relay-server');
+  if (existsSync(relayDir)) {
+    const relayMobile = path.join(relayDir, 'mobile');
+    const relayJs = path.join(relayDir, 'relay.js');
+    rmSync(relayMobile, { recursive: true, force: true });
+    mkdirSync(relayMobile, { recursive: true });
+    cpSync(MOBILE_DIST, relayMobile, { recursive: true });
+    cpSync(RELAY_JS_SRC, relayJs);
+    console.log(`✓ 已同步至 ${path.relative(ROOT, relayDir)}/`);
+  }
 }
 
 console.log('\n== [3/5] 局域网静态资源即时生效检测 ==');
 const needRestart = process.argv.includes('--restart');
 if (needRestart) {
   try {
-    const output = execSync('wmic process where "Name=\'CyberSlots.exe\' or Name=\'node.exe\'" get ProcessId,CommandLine', {
-      encoding: 'utf8',
-    });
-    const lines = output.split('\n');
-    for (const line of lines) {
-      if (/relay(-server)?[\\/]relay\.js/i.test(line)) {
-        const match = line.trim().match(/(\d+)$/);
-        if (match) {
-          const pid = match[1];
-          console.log(`发现正在运行的局域网中继进程 (PID: ${pid})，正在终止重启...`);
-          try { process.kill(parseInt(pid, 10), 'SIGTERM'); } catch {}
+    if (process.platform === 'win32') {
+      const output = execSync('wmic process where "Name=\'CyberSlots.exe\' or Name=\'node.exe\'" get ProcessId,CommandLine', {
+        encoding: 'utf8',
+      });
+      const lines = output.split('\n');
+      for (const line of lines) {
+        if (/relay(-server)?[\\/]relay\.js/i.test(line)) {
+          const match = line.trim().match(/(\d+)$/);
+          if (match) {
+            const pid = match[1];
+            console.log(`发现正在运行的局域网中继进程 (PID: ${pid})，正在终止重启...`);
+            try { process.kill(parseInt(pid, 10), 'SIGTERM'); } catch {}
+          }
         }
+      }
+    } else {
+      const pids = execSync('pgrep -f "relay\\.js" || true', { encoding: 'utf8' }).trim().split(/\s+/).filter(Boolean);
+      for (const pid of pids) {
+        console.log(`发现正在运行的局域网中继进程 (PID: ${pid})，正在终止重启...`);
+        try { process.kill(parseInt(pid, 10), 'SIGTERM'); } catch {}
       }
     }
     console.log('等待局域网中继重新拉起...');
@@ -79,7 +92,8 @@ if (needRestart) {
   console.log('✓ 静态资源采用动态磁盘按需读取，已即时热生效（无需中断中继连接）。');
 }
 console.log('\n== [4/5] 验证本地局域网服务响应 ==');
-const certPath = path.join(process.env.APPDATA || '', 'CyberSlots', 'remote-lan', 'cert.pem');
+const configDir = process.env.APPDATA || (process.env.HOME ? path.join(process.env.HOME, '.config') : '');
+const certPath = path.join(configDir, 'CyberSlots', 'remote-lan', 'cert.pem');
 const ca = existsSync(certPath) ? readFileSync(certPath) : undefined;
 
 function testGet(urlStr) {
