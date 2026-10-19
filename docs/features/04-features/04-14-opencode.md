@@ -69,7 +69,7 @@
 ## 4quinquies. 追加：子代理模型徽标运行中即显（2026-10-19，功能设计遗漏补齐）
 
 - **用户报障**：手机端截图里 opencode 会话派 4 路子代理，运行中的 4 张卡只有 `general` 类别徽标，唯一已收终态的卡才显示模型 chip；用户追问「为何 subagent 结束后才显示模型名」。
-- **根因（功能设计遗漏）**：opencode v2 的子会话权威模型随 `session.created` 到达（引擎先 publish `SessionEvent.Created` 再 `context.progress`），适配器的目录通道也已写入 `childModels`；但运行期帧（`openChildCard` / `tool.called` / `emitChildProgress`）都不带 `subagent`，只有终态建卡（`tool.success/failed`、`releaseChild`、`synthetic`）才调 `subagentMetaFor`。渲染层只认 `content.subagent.model` / `modelsUsed`，于是模型 chip 必然等到终态帧才第一次出现。属「终态模型回填已规划、运行期增量下发漏了」。
+- **根因（功能设计遗漏）**：opencode v2 的子会话权威模型随 `session.created` 到达（引擎先 publish `SessionEvent.Created` 再 `context.progress`），适配器的目录通道也已写入 `childModels`；但运行期帧都不带 `subagent.model`（`tool.called` 只写 `agentType`，开卡/进度帧连 `subagent` 都没有），只有终态建卡（`tool.success/failed`、`releaseChild`、`synthetic`）才调 `subagentMetaFor`。渲染层只认 `content.subagent.model` / `modelsUsed`，于是模型 chip 必然等到终态帧才第一次出现。属「终态模型回填已规划、运行期增量下发漏了」。
 - **落地**（`src/main/engine/opencode/OpencodeAdapter.ts`）：
   1. **`emitChildMeta()`** —— 复用 `subagentMetaFor` 打包 model/stats（契约 354：凡发 `subagent` 必须复挂既有 stats/model），发一帧**不带 status** 的 `tool.upsert`；折叠层 `status: event.status ?? prev.status` 保留原状态，不会把终态卡打回 `in_progress`。卡不存在（`openedChildCards` / `bgTaskCards` 均未命中）时不发，防孤儿卡；`disposed` 早退。
   2. **主路径** —— `session.tool.progress` 带权威 `metadata.sessionID`；`openChildCard` + `subscribeChild` 后立刻补帧。引擎保证 `session.created` 先于 `progress` 到达（同一条 live SSE、目录监听先收），故 `childModels` 此时已有值。

@@ -1,6 +1,6 @@
 # 更新记录
 
-> 🆕 **2026-10-19 追加（opencode 子代理卡模型徽标运行中即显，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-14-opencode.md](04-features/04-14-opencode.md) 同日条目）**：运行中的 opencode 子代理卡只有 `general` 类别徽标，模型 chip 要等子代理结束才出现。根因：子会话权威模型随 `session.created` 已到达并写入 `childModels`，但适配器只在终态建卡时调 `subagentMetaFor`，运行期帧（开卡 / `tool.called` / `emitChildProgress`）不带 `subagent`；渲染层只认 `content.subagent.model`。属「终态模型回填已规划、运行期增量下发漏了」的功能设计遗漏。
+> 🆕 **2026-10-19 追加（opencode 子代理卡模型徽标运行中即显，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-14-opencode.md](04-features/04-14-opencode.md) 同日条目）**：运行中的 opencode 子代理卡只有 `general` 类别徽标，模型 chip 要等子代理结束才出现。根因：子会话权威模型随 `session.created` 已到达并写入 `childModels`，但适配器只在终态建卡时调 `subagentMetaFor`，运行期帧不带 `subagent.model`（`tool.called` 只写 `agentType`）；渲染层只认 `content.subagent.model`。属「终态模型回填已规划、运行期增量下发漏了」的功能设计遗漏。
 > - **运行中补帧** —— 新增 `emitChildMeta()`：`session.tool.progress`（权威 `metadata.sessionID`）订阅后发一帧不带 status 的 `tool.upsert`（`subagentMetaFor` 打包 model/stats，契约 354），折叠层保留原状态；卡不存在不发，防孤儿卡；`disposed` 早退。
 > - **精确兜底与回合钉住** —— 父侧 `session.created` 只对已存在的精确订阅补发，绝不走 `bgTaskCards` 首卡启发式（并行后台串卡）；`childCardTurn` 钉住开卡回合，迟到帧不污染新回合 t/s。
 > - **四路评审收口** —— 删除 `session.model.selected` 死路径（续跑子会话在 progress 前丢失），保留 `tool.progress` 单主路径。
