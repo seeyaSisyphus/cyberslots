@@ -1,5 +1,14 @@
 # 4.12 引擎层
 
+- **Claude Code 2.1.296 ProposeSkills 技能提案接入（2026-10-19，功能设计遗漏补齐，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **背景与根因（功能设计遗漏）**：2.1.296 的 `ProposeSkills` 在 headless 下走普通 `tool_use`，CLI 的 `call()` 只做只读校验并返回固定 `tool_result`（"Shown N skill proposal(s)… do not wait…"），**不写盘**；旧适配层只把它当普通工具，用户既看不到提案卡，也没有保存入口。工具默认被 `isEnabled()` 关闭，需显式 env 才出现在 `init.tools`。
+  - **① 识别与数据面（`src/main/engine/claude/ClaudeAdapter.ts`、`src/shared/types.ts`、`src/main/engine/toolCard.ts`）** —— 线网名 `propose_skills`（SDK 名 `ProposeSkills` / `ProposeSkillsTool` 一并认）→ `toolKind='skill_proposal'`；入参 `proposals[1..3]` 归一化为 `ToolCallContent.skillProposals`，`skillMd` 全文保留、不截断（契约 225）；`can_use_tool` 防御性放行并只记条数/名称/类型摘要（不落 `skillMd` / description / evidence）；`turnFold` 将提案卡排除出过程组与 Worked for，保存入口常驻。
+  - **② 共享契约（`src/shared/skillProposal.ts`）** —— 校验/归一化、frontmatter 拆分（兼容 UTF-8 BOM / CRLF）、canonical SKILL.md 重建、纯 JS FNV-1a `proposalKey`；shared 保持无 `node:*` / 三方依赖（check-reuse R2）。
+  - **③ 工具开关与 spawn env 透传（`src/main/engine/claude/resolveClaude.ts`）** —— 2.1.296 `isEnabled()` 要求 `CLAUDE_CODE_SKILL_PROPOSALS` + 非空 `CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE`，且不继承 `CLAUDECODE` / `CLAUDE_CODE_CHILD_SESSION`。探针实测：只把开关写在 `~/.claude/settings.json` 的 `env` 段时 `init.tools` 仍无 `propose_skills`（CLI 构建工具注册表早于 settings env 生效）；`resolveClaude` 只在用户显式开启时把开关与远端类型复制进 spawn env 并剥离继承标记，未开启时一个变量都不碰（不默认开启、不伪造远端身份）。
+  - **关键文件**：`src/main/engine/claude/ClaudeAdapter.ts`、`src/main/engine/claude/resolveClaude.ts`、`src/shared/skillProposal.ts`、`src/shared/types.ts`、`src/main/engine/toolCard.ts`、`src/shared/turnFold.ts`。
+  - **验证** —— 定向 `ClaudeAdapter.skillProposals.test.ts` / `resolveClaude.skillProposal.test.ts` / `skillProposal.test.ts` / `turnFold.skillProposal.test.ts` 全绿；`npm run typecheck`（node / web / mobile + 全部门禁）通过；未跑全量（契约 417）。**待用户实测**：受控 env 下 `system/init.tools` 含 `propose_skills`，触发提案后消息流出现专属卡。
+  - **行为口诀**：**「CLI 只给回执，宿主负责审核与写盘」**；**「工具开关必须进 spawn env，settings 的 env 段赶不上工具注册表」**。
+
 - **Claude Code 2.1.296 Goal 权威状态与暂停/清除状态机（2026-10-18，功能设计遗漏补齐 + 设计收口，契约 423 / 424，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
   - **背景与根因（功能设计遗漏）**：2.1.296 把 Goal 运行时升级为引擎侧权威面（顶层 `active_goal` + 模型工具 `ProposeGoal`），适配层仍只有本地推断 —— 干净收尾后 30s 无新 init 就猜完成、Stop hook 报错就猜 blocked；模型提议的目标既没有审批卡（真实通道是 `request_user_dialog`，不是 `can_use_tool`），又会在 auto/yolo 下被静默放行。另有两个状态机死路：暂停后的续跑 init 因「只认 active」永远进不到 interrupt 分支；手动清除后、`/goal clear` 落笔前，旧目标的续跑帧会把 GoalBar 重新点亮，随后 null 被误报「已达成」。
   - **① 权威状态（`src/main/engine/claude/ClaudeAdapter.ts` / `src/shared/types.ts`）** —— `active_goal` 顶层帧（兼容 `system/active_goal` 信封）：`value` 非空建立/更新 goal（`condition`、`iterations → roundsStarted`、`last_reason → lastReason`），`null` 收 `complete`；**缺 `value` 键 ≠ null**（畸形帧只记 `parse-error`）；首帧到达置 `goalAuthority` 并关闭 30s 推断，仅 Stop hook 故障保留 blocked 兜底；换目标构造全新快照，同目标续跑缺 `iterations` 沿用上一帧；blocked 被续跑帧救回时恢复 active 并重启计时。

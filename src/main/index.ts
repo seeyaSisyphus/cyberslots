@@ -800,6 +800,11 @@ function startApp(): void {
       terminal,
       browser,
       computer,
+      // 技能提案保存（skill.proposalSave）与桌面 IPC 共用同一个 SkillService 单例：
+      // 两端的「回读权威消息 → 校验 → 落盘 → 投影 → 广播」必须只有一条链路，
+      // 否则注册表单例/投影状态会出现两份视图。rpcHandler 在缺省时虽能按同一
+      // settings 自建门面，但那只是容错兜底，正常运行一律走这里注入的实例。
+      skillService,
       getMainWindow: () => mainWindow,
       // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
       //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。

@@ -79,6 +79,54 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
   return { command: 'claude', args: extraArgs, label: 'claude (PATH)', shell: true };
 }
 
+/** ProposeSkills（技能提案）的受控环境开关。
+ *
+ *  Claude Code 2.1.296 的 `ProposeSkillsTool.isEnabled()` 要求：
+ *   ① `CLAUDE_CODE_SKILL_PROPOSALS` 显式开启；
+ *   ② `CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE` 非空；
+ *   ③ **不继承** `CLAUDECODE` / `CLAUDE_CODE_CHILD_SESSION`（检测到这两个继承标记
+ *      就视为「本进程是别人的子会话」，工具关闭）。
+ *
+ *  v1 **不默认开启**（不替用户写 ①② 任何一个变量）——只在用户显式设置 ① 时做
+ *  受控透传：把 ① / ② 的值复制进 spawn env（CLI 构建工具注册表时读的是进程 env，
+ *  settings.json 的 env 段此时尚未生效，2.1.296 探针实测），并把 ③ 的两个继承
+ *  标记从 spawn env 剥掉。② 仍须用户自行配置（本应用绝不伪造远端环境身份）。
+ *  能力是否真的出现，必须经受控探针确认（观察 `system/init.tools` 是否含
+ *  `ProposeSkills`），不得默认外推。 */
+const SKILL_PROPOSALS_ENV = 'CLAUDE_CODE_SKILL_PROPOSALS';
+const REMOTE_ENV_TYPE_ENV = 'CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE';
+const INHERITED_CLAUDE_MARKERS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION'] as const;
+
+/** 环境开关的真值判定（空串 / 0 / false / off / no = 关闭；其余非空 = 开启）。 */
+function envSwitchOn(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const v = value.trim().toLowerCase();
+  return v !== '' && v !== '0' && v !== 'false' && v !== 'off' && v !== 'no';
+}
+
+/** 受控透传（纯函数，便于单测）：`effectiveEnv` 是「进程 env ∪ ~/.claude/settings.json
+ *  的 env 段」（与 CLI 的生效顺序同源）。仅在用户显式开启开关时，把 ① / ② 的值
+ *  复制进 `spawnEnv` 并剥掉继承标记；未开启时**一个变量都不碰**。
+ *
+ *  为什么必须复制而不是只依赖 settings.json：2.1.296 探针实测，只把
+ *  `CLAUDE_CODE_SKILL_PROPOSALS=1` 写在 settings.json 的 env 段时，`init.tools`
+ *  仍没有 `propose_skills`；把两个变量放进**进程 env** 后才出现。CLI 构建工具
+ *  注册表早于 settings env 生效，所以这里做一次显式透传。
+ *
+ *  返回同一个对象（就地修改）——调用方只在 spawn env 副本上操作。 */
+export function applyClaudeSkillProposalPassthrough(
+  spawnEnv: NodeJS.ProcessEnv,
+  effectiveEnv: Record<string, string | undefined>,
+): NodeJS.ProcessEnv {
+  const proposalSwitch = pickEnv(effectiveEnv, SKILL_PROPOSALS_ENV);
+  if (proposalSwitch === undefined || !envSwitchOn(proposalSwitch)) return spawnEnv;
+  spawnEnv[SKILL_PROPOSALS_ENV] = proposalSwitch;
+  const remoteType = pickEnv(effectiveEnv, REMOTE_ENV_TYPE_ENV);
+  if (remoteType && remoteType.trim()) spawnEnv[REMOTE_ENV_TYPE_ENV] = remoteType;
+  for (const key of INHERITED_CLAUDE_MARKERS) delete spawnEnv[key];
+  return spawnEnv;
+}
+
 /** Env for spawned claude processes.
  *  用自带 Node 跑 cli.js 时需 ELECTRON_RUN_AS_NODE=1；PATH shim/native 模式
  *  跑的是独立进程（系统 Node / 原生二进制），不设该变量以免污染其子进程环境。 */
@@ -86,6 +134,9 @@ export function claudeSpawnEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (spec.command === process.execPath) env.ELECTRON_RUN_AS_NODE = '1';
   else delete env.ELECTRON_RUN_AS_NODE;
+  // ProposeSkills 受控透传（见上方常量注释）：只在用户显式开启时剥继承标记。
+  // readClaudeEnv() 合并 settings.json 的 env 段 —— 用户把开关写在那里也算显式设置。
+  applyClaudeSkillProposalPassthrough(env, readClaudeEnv());
   // 2.1.233 起 TaskCreate/Update/Get/List（+TodoWrite）在 Opus 4.8 / Sonnet 5 /
   // Fable 5 及更新模型上被官方移除（2.1.251 本机实测 init.tools 已无此族）——
   // 移除后 ClaudeAdapter 的 Task* → 计划面板投射在这些模型上静默失效。

@@ -14,6 +14,7 @@ import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
 import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 import type { SubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskSnapshot, BackgroundTaskStatus, BackgroundTaskView } from './backgroundTask';
+import type { SkillProposalsView } from './skillProposal';
 
 // ---------------------------------------------------------------- engines
 
@@ -678,6 +679,10 @@ export interface ToolCallContent {
   /** 代码评审结论（claude `ReportFindings`）：结构化条目供专属评审卡渲染；
    *  引擎原文仍保留在 `text`（tool_result 全文）作为兜底。 */
   findings?: ReviewFindings;
+  /** 技能提案（claude `ProposeSkills`）：结构化条目供专属审核卡渲染；
+   *  `skillMd` 全文保留、**不截断**（契约 225），保存链路据此产出 canonical SKILL.md。
+   *  引擎原文仍保留在 `text`（CLI 自产 tool_result 的固定文本）。 */
+  skillProposals?: SkillProposalsView;
   /** Claude Code Workflow / 动态工作流聚合视图。 */
   workflow?: WorkflowRunView;
   /** Claude Code Monitor 工具的监控任务视图（命令/WS 长驻观察）。 */
@@ -1107,7 +1112,7 @@ export type UnifiedMessage =
       turnId: number;
       toolCallId: string;
       title: string;
-      toolKind: string; // read | edit | search | execute | fetch | think | other (ACP tool kinds)
+      toolKind: string; // read | edit | search | execute | fetch | think | skill_proposal | other (ACP tool kinds)
       /** 引擎原始工具名（read/grep/glob/bash…），用于 Explored 明细行动词。 */
       toolName?: string;
       status: ToolCallStatus;

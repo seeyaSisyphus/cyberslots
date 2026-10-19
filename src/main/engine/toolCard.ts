@@ -99,6 +99,8 @@ export interface ToolCardContentInput {
   monitor?: ToolCallContent['monitor'];
   /** 代码评审结论（见 `ToolCallContent.findings`）。 */
   findings?: ToolCallContent['findings'];
+  /** 技能提案（见 `ToolCallContent.skillProposals`）。 */
+  skillProposals?: ToolCallContent['skillProposals'];
 }
 
 /**
@@ -140,6 +142,7 @@ export function buildToolContent(input: ToolCardContentInput): ToolCallContent |
   put('workflow', input.workflow);
   put('monitor', input.monitor);
   put('findings', input.findings);
+  put('skillProposals', input.skillProposals);
 
   // diff 的嵌套字段同样「有值才建键」（claude / omp / KAP 都有嵌套 undefined 的历史）。
   // `path` 是全形态**必填**（`ToolCallContent['diff'].path: string`），故这里必有键；

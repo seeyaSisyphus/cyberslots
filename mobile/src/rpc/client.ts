@@ -68,6 +68,9 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.send': 15_000,
   // 删除会话会级联清理定时任务/赛马/消息文件，给足磁盘与引擎清理时间。
   'session.delete': 120_000,
+  // 技能提案保存要写 SKILL.md、登记注册表并逐目标投影（多次磁盘 IO + 目录复制）；
+  // 慢链路/机械盘上别让 20s 默认值把已完成写盘误报成超时（幂等，重试安全）。
+  'skill.proposalSave': 120_000,
   'session.steerQueued': 120_000,
   'session.fork': 120_000,
   'session.forkToEngine': 120_000,

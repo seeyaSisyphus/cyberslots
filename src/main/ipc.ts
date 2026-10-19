@@ -9,8 +9,9 @@ import { join } from 'node:path';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
+import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
@@ -136,6 +137,16 @@ function readEngineConfigsCached(
     }
   });
 }
+
+/** 技能提案保存的结构化失败（主进程不向 IPC 抛异常）。 */
+function saveProposalFailure(code: SkillProposalSaveFailureCode, error: string): SkillProposalSaveResult {
+  return { ok: false, code, error };
+}
+
+/** tool_result 正文的错误前缀判据（防御性兜底）。
+ *  Claude 的 tool_result 已由适配器按 `is_error` 映射成 `status: failed`，
+ *  这里再挡一层「status 仍是 completed 但正文明显是错误」的历史/异形数据；
+ *  判据本体收口在 @shared/skillProposal（与远程 RPC 共用，契约 202）。 */
 
 export function registerIpc(
   sessions: SessionManager,
@@ -865,6 +876,63 @@ export function registerIpc(
   handle(IPC.skillAdopt, (_e, path: string) => skillService.adopt(path));
   handle(IPC.skillReproject, (_e, id: string, target?: SkillTargetId) => skillService.reproject(id, target));
   handle(IPC.skillCleanupAll, () => skillService.cleanupAll());
+
+  // 技能提案（Claude ProposeSkills）保存：**渲染层只传定位信息**。
+  // 主进程按 messageId 从 SessionManager 回读权威消息，校验卡终态后取提案正文；
+  // 渲染层传来的 name/skillMd 一律不参与保存（防陈旧帧/篡改覆盖磁盘）。
+  handle(IPC.skillProposalSave, async (_e, req: SkillProposalSaveRequest): Promise<SkillProposalSaveResult> => {
+    if (!req || typeof req.sessionId !== 'string' || !req.sessionId || typeof req.messageId !== 'string' || !req.messageId) {
+      return saveProposalFailure('invalid-request', '缺少 sessionId / messageId');
+    }
+    if (!Number.isInteger(req.index) || req.index < 0) {
+      return saveProposalFailure('invalid-request', '提案下标非法');
+    }
+    // 赛马角色会话（无人值守泳道）只读：与远程 RPC 同口径，先于消息回读拒绝。
+    // 桌面 RaceLane 复用 MessageList 渲染审核卡，UI 只读态之外这里必须再挡一层，
+    // 否则桌面入口会成为远程只读策略的绕过路径。
+    if (sessions.list().find((s) => s.id === req.sessionId)?.raceId) {
+      return saveProposalFailure('invalid-request', '赛马泳道只读，不能保存技能提案');
+    }
+    let messages;
+    try {
+      messages = sessions.getMessages(req.sessionId);
+    } catch {
+      return saveProposalFailure('message-not-found', '会话不存在或消息库不可读');
+    }
+    const msg = messages.find((m) => m.id === req.messageId);
+    if (!msg) return saveProposalFailure('message-not-found', '找不到该技能提案消息');
+    if (msg.kind !== 'tool_call' || msg.toolKind !== 'skill_proposal') {
+      return saveProposalFailure('not-proposal', '该消息不是技能提案');
+    }
+    if (msg.status !== 'completed') {
+      return saveProposalFailure('not-completed', '提案尚未完成或已失败，不能保存');
+    }
+    if (isErrorToolResultText(msg.content?.text)) {
+      return saveProposalFailure('error-result', '工具结果为错误，不能保存');
+    }
+    const items = msg.content?.skillProposals?.items ?? [];
+    if (req.index >= items.length) {
+      return saveProposalFailure('index-out-of-range', '提案下标越界');
+    }
+    const proposal = validateProposal(items[req.index]);
+    if (!proposal) return saveProposalFailure('invalid-proposal', '提案内容不合法，无法保存');
+    const result = await skillService.saveProposal({
+      sessionId: req.sessionId,
+      messageId: req.messageId,
+      index: req.index,
+      targets: Array.isArray(req.targets) ? req.targets : [],
+      proposal,
+    });
+    // 保存会写 settings.skills（注册表 + 投影状态）：只要落过盘就必须显式广播，
+    // 桌面设置页与在线手机端据此重载，而不是等下次启动。判据不能只看
+    // 「至少一个 target 投影成功」——新技能登记成功但全部 target 冲突时
+    // settings 同样已变；`io-error` 也可能在写盘之后才抛（磁盘已变、注册表
+    // 未必），广播是幂等重拉，宁可多推一次也不能让设置页停在旧快照。
+    if (result.ok || result.targets !== undefined || result.code === 'io-error') {
+      broadcastSettings?.(settings.get());
+    }
+    return result;
+  });
 
   // 受管浏览器（browser use 工具服务）：状态查询 / 懒启动 / 停止；
   // 工具调用本体不走 IPC —— 引擎经 MCP → loopback HTTP 出口进 BrowserService。

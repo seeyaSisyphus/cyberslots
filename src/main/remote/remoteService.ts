@@ -56,6 +56,7 @@ import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import type { RaceManager } from '../race/RaceManager';
+import type { SkillService } from '../extension/skillService';
 import { getDeviceMonitor } from '../system/deviceMonitor';
 import { log } from '../log/logger';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
@@ -244,6 +245,9 @@ export interface RemoteServiceDeps {
     computer?: ComputerService;
     /** 可选：手机端修改公开设置后的通知（桌面渲染层 settings 跟手，防旧快照整表写回）。 */
     onSettingsChanged?: (settings: AppSettings) => void;
+    /** 可选：技能管理器单例（skill.proposalSave 与桌面 IPC 共用同一入口；
+     *  缺省时 RpcHandler 按同一 settings 构造无状态门面，行为一致）。 */
+    skillService?: SkillService;
 }
 
 export class RemoteService {
@@ -366,6 +370,7 @@ export class RemoteService {
       ...(deps.opencodeHost ? { opencodeHost: deps.opencodeHost } : {}),
       ...(deps.dshCatalog ? { dshCatalog: deps.dshCatalog } : {}),
       ...(deps.onSettingsChanged ? { onSettingsChanged: deps.onSettingsChanged } : {}),
+      ...(deps.skillService ? { skillService: deps.skillService } : {}),
       hub: this.hub,
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按

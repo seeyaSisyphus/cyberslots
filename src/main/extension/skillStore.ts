@@ -10,11 +10,12 @@
  * 不计入内容 hash（否则 copy 投影副本的 hash 恒不等于托管目录）。
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
-import { basename, join, relative, sep } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 
 import { isValidSkillName } from '@shared/extensionRegistry';
+import { splitSkillFrontmatter } from '@shared/skillProposal';
 
 /** copy 投影写进目标目录的自证标记文件名（内容 hash 与拷贝均排除）。 */
 export const ORIGIN_MARKER = '.cyberslots-origin.json';
@@ -67,8 +68,28 @@ async function findSkillMd(dir: string): Promise<string | undefined> {
   }
 }
 
+/** SKILL.md 文件内容 SHA-256（缺失/不可读 → undefined）。
+ *  「提案是否已保存」只认这份文件 hash —— 目录 hash 含附件，别处改一个附件
+ *  就会把同一份 SKILL.md 误判成未保存。 */
+export async function hashSkillMd(dir: string): Promise<string | undefined> {
+  const file = await findSkillMd(dir);
+  if (!file) return undefined;
+  try {
+    return createHash('sha256').update(await fs.readFile(join(dir, file))).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
+/** 字符串内容的 SHA-256（与 `hashSkillMd` 同口径，供 canonical SKILL.md 比较）。 */
+export function hashSkillMdText(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 /** 解析 SKILL.md frontmatter（`---\nkey: value\n---`）的 name/description：
- *  值去引号、压一行；容忍 UTF-8 BOM 与 CRLF。读不到文件返回 { description: '' }。 */
+ *  值去引号、压一行。拆分统一走 shared `splitSkillFrontmatter`（BOM / CRLF /
+ *  闭合分隔符容错与适配层同源，避免两套 regex 漂移）。
+ *  读不到文件/无 frontmatter 返回 { description: '' }。 */
 export async function readSkillMeta(dir: string): Promise<{ name?: string; description: string }> {
   const file = await findSkillMd(dir);
   if (!file) return { description: '' };
@@ -78,12 +99,11 @@ export async function readSkillMeta(dir: string): Promise<{ name?: string; descr
   } catch {
     return { description: '' };
   }
-  text = text.replace(/^\uFEFF/, '');
-  const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
-  if (!fm || fm[1] === undefined) return { description: '' };
+  const { frontmatter } = splitSkillFrontmatter(text);
+  if (frontmatter === undefined) return { description: '' };
   let name: string | undefined;
   let description = '';
-  for (const line of fm[1].split(/\r?\n/)) {
+  for (const line of frontmatter.split(/\r?\n/)) {
     const kv = /^([A-Za-z][\w-]*)\s*:\s*(.*)$/.exec(line);
     if (!kv || kv[1] === undefined || kv[2] === undefined) continue;
     let value = kv[2].trim();
@@ -140,6 +160,103 @@ export async function installFromDir(
   await copyDirFiltered(srcDir, dir);
   const contentHash = await computeContentHash(dir);
   return { name, description: meta.description, contentHash, dir };
+}
+
+/** staging 目录前缀（与托管目录同盘，保证 rename 原子）。 */
+const STAGING_PREFIX = '.staging-';
+
+/**
+ * 清理遗留 staging 目录（进程在写入/rename 之间崩溃留下的孤儿）。
+ *
+ * 只删超过 `minAgeMs` 的项：并发的保存链路可能正在写自己的 staging，
+ * 新目录必须留着。失败一律吞掉（清理是尽力而为，不能阻断安装）。
+ */
+export async function cleanupStagingOrphans(
+  userDataDir: string,
+  opts?: { minAgeMs?: number; now?: number },
+): Promise<number> {
+  const root = managedSkillsRoot(userDataDir);
+  const minAgeMs = opts?.minAgeMs ?? 60 * 60 * 1000;
+  const now = opts?.now ?? Date.now();
+  let names: string[];
+  try {
+    names = await fs.readdir(root);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!name.startsWith(STAGING_PREFIX)) continue;
+    const abs = join(root, name);
+    try {
+      const st = await fs.lstat(abs);
+      if (!st.isDirectory() || now - st.mtimeMs < minAgeMs) continue;
+      await fs.rm(abs, { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      /* 并发删除 / 权限问题：跳过 */
+    }
+  }
+  return removed;
+}
+
+/**
+ * 原子安装一份 canonical SKILL.md 为托管 skill。
+ *
+ * 同盘 staging 目录写完 → `rename` 到最终名（同一文件系统内 rename 原子），
+ * 不会出现「目录已存在但 SKILL.md 只写了一半」的中间态。重名抛错。
+ * `description` 由调用方从 canonical 输入直接取，避免再解析一遍 frontmatter。
+ */
+export async function installSkillFromContent(
+  userDataDir: string,
+  name: string,
+  skillMd: string,
+): Promise<{ name: string; contentHash: string; dir: string }> {
+  if (!isValidSkillName(name)) {
+    throw new Error(`非法 skill 名（须为安全目录名）：${name}`);
+  }
+  const root = managedSkillsRoot(userDataDir);
+  await fs.mkdir(root, { recursive: true });
+  await cleanupStagingOrphans(userDataDir);
+  const dir = join(root, name);
+  const occupied = await fs.lstat(dir).then(
+    () => true,
+    () => false,
+  );
+  if (occupied) throw new Error(`skill 已存在：${name}`);
+  const staging = join(root, `${STAGING_PREFIX}${randomUUID()}`);
+  await fs.mkdir(staging, { recursive: true });
+  try {
+    await fs.writeFile(join(staging, 'SKILL.md'), skillMd, 'utf8');
+    await fs.rename(staging, dir);
+  } catch (err) {
+    await fs.rm(staging, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+  return { name, contentHash: await computeContentHash(dir), dir };
+}
+
+/**
+ * 原子替换托管目录内 SKILL.md（improvement 保存）：同盘临时目录 + rename。
+ *
+ * 临时文件**不放在技能目录内部**：那里若碰巧在 write 与 rename 之间崩溃，残留的
+ * `.SKILL.md.*.tmp` 会被 `computeContentHash` 计入、被 copy 投影复制到引擎目录，
+ * 且 `cleanupStagingOrphans` 只扫托管根顶层 `.staging-*`，永远清不到它。
+ * 因此用托管根下的标准 staging 目录，rename 同盘原子且可被孤儿清扫覆盖。
+ * 目录内其它文件（附件/脚本）原样保留；SKILL.md 缺失时报错。
+ */
+export async function replaceSkillMdAtomic(dir: string, skillMd: string): Promise<void> {
+  const file = await findSkillMd(dir);
+  if (!file) throw new Error(`托管目录缺少 SKILL.md：${dir}`);
+  const staging = join(dirname(dir), `${STAGING_PREFIX}${randomUUID()}`);
+  await fs.mkdir(staging, { recursive: true });
+  const tmp = join(staging, 'SKILL.md');
+  try {
+    await fs.writeFile(tmp, skillMd, 'utf8');
+    await fs.rename(tmp, join(dir, file));
+  } finally {
+    await fs.rm(staging, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /** 删除托管目录（幂等：不存在也成功）。name 校验防路径穿越。 */

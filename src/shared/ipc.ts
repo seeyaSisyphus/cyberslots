@@ -51,6 +51,7 @@ import type {
   McpServerEntry,
   McpTestResult,
   NotificationCenterItem,
+  SkillProjectionMethod,
   SkillTargetId,
   UsageStatsQuery,
   UsageStatsResult,
@@ -297,6 +298,8 @@ export const IPC = {
   skillAdopt: 'extension:skill-adopt',
   skillReproject: 'extension:skill-reproject',
   skillCleanupAll: 'extension:skill-cleanup-all',
+  /** 技能提案（Claude `ProposeSkills`）审核卡保存：主进程回读权威消息后落盘。 */
+  skillProposalSave: 'extension:skill-proposal-save',
   // 面板内嵌终端
   terminalCreate: 'terminal:create',
   terminalInput: 'terminal:input',
@@ -1154,6 +1157,65 @@ export interface SkillInstallResult {
   error?: string;
 }
 
+/**
+ * 技能提案保存请求（Claude `ProposeSkills` 审核卡）。
+ *
+ * **只传定位信息，不传提案正文**：主进程按 `sessionId + messageId` 从
+ * SessionManager 回读权威消息，再按 `index` 取 `content.skillProposals.items`——
+ * 渲染层传来的 name/skillMd 一律不可信（防视图层被篡改或陈旧帧覆盖磁盘）。
+ *
+ * `messageId` 是 `UnifiedMessage.id`（消息库主键），**不是** `toolCallId`。
+ */
+export interface SkillProposalSaveRequest {
+  sessionId: string;
+  messageId: string;
+  /** 该提案在工具消息 `content.skillProposals.items` 中的下标。 */
+  index: number;
+  /** 要投影到的目标；空数组 = 默认 claude。 */
+  targets: SkillTargetId[];
+}
+
+/** 单目标投影结果：partial 时逐目标如实回报，绝不把部分成功当成功。 */
+export type SkillProposalTargetOutcome =
+  | { target: SkillTargetId; status: 'projected'; method?: SkillProjectionMethod }
+  | { target: SkillTargetId; status: 'conflict'; path: string }
+  | { target: SkillTargetId; status: 'error'; error: string };
+
+/** 保存失败的稳定判据（渲染层据此分流文案；主进程不向 IPC 抛异常）。 */
+export type SkillProposalSaveFailureCode =
+  | 'invalid-request'
+  | 'manager-off'
+  | 'message-not-found'
+  | 'not-proposal'
+  | 'not-completed'
+  | 'error-result'
+  | 'index-out-of-range'
+  | 'invalid-proposal'
+  | 'conflict-name'
+  | 'improvement-name-mismatch'
+  | 'not-managed'
+  | 'projection-conflict'
+  | 'projection-partial'
+  | 'projection-error'
+  | 'io-error';
+
+export type SkillProposalSaveResult =
+  | {
+      ok: true;
+      entry: ManagedSkillEntry;
+      /** 逐目标投影结果（全部 projected 才会 ok=true）。 */
+      targets: SkillProposalTargetOutcome[];
+      /** true = 磁盘上已是同一份 canonical SKILL.md，本次未重写正文。 */
+      alreadySaved: boolean;
+    }
+  | {
+      ok: false;
+      code: SkillProposalSaveFailureCode;
+      error: string;
+      /** 投影阶段失败时携带逐目标结果（conflict / partial / error）。 */
+      targets?: SkillProposalTargetOutcome[];
+    };
+
 export interface SlashListRequest {
   /** 会话工作目录（'' = 纯聊天模式，仅扫全局目录）。 */
   cwd: string;
@@ -1799,6 +1861,9 @@ export interface CyberSlotsApi {
   skillReproject(id: string, target?: SkillTargetId): Promise<SkillOpResult>;
   /** 清理全部投影：按 projections 清单逐一 origin 校验后删除；幂等可重建。 */
   skillCleanupAll(): Promise<{ ok: boolean; removed: number; error?: string }>;
+  /** 保存 Claude `ProposeSkills` 提案：主进程按 messageId 回读权威消息并落盘，
+   *  渲染层传入的提案正文不被信任。 */
+  skillProposalSave(req: SkillProposalSaveRequest): Promise<SkillProposalSaveResult>;
   /** 面板内嵌终端：确保会话 shell 存在（cwd = 会话目录）；
    *  返回回放缓存（原始输出截尾），供重建 xterm 滚动历史。
    *  owner = 所属会话 id（登记归属，手机端只读查看桌面终端按它分组）。 */
