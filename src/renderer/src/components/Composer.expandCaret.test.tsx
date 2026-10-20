@@ -71,6 +71,17 @@ function setCaret(node: Node, offset: number): void {
   sel.addRange(range);
 }
 
+/** 在受控 textarea 上模拟一次真实键入（原生 setter + input 触发 React onChange）。 */
+function typeInto(ta: HTMLTextAreaElement, next: string, caret: number): void {
+  const proto = Object.getPrototypeOf(ta) as object;
+  const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!;
+  act(() => {
+    setter.call(ta, next);
+    ta.setSelectionRange(caret, caret);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
 describe('Composer · 展开为大输入框的光标落点', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
@@ -172,6 +183,28 @@ describe('Composer · 展开为大输入框的光标落点', () => {
     expect(ta.value).toBe(DRAFT);
     expect(ta.selectionStart).toBe(DRAFT.length);
     expect(ta.selectionEnd).toBe(DRAFT.length);
+
+    act(() => h.root.unmount());
+  });
+
+  it('放大框内打字：文档选区不得落回原输入框（否则下一次按键会把焦点抢回去）', () => {
+    const h = mountComposer();
+    const el = inputEl(h.container);
+    const ta = openExpand(h.container);
+    expect(document.activeElement).toBe(ta);
+
+    // 在正文中段插入一个字符（模拟用户在放大框里回头补字）。
+    const next = `${DRAFT.slice(0, 5)}X${DRAFT.slice(5)}`;
+    typeInto(ta, next, 6);
+
+    // 原输入框正文仍跟随（值同步不能被这次修复破坏）。
+    expect(el.textContent).toBe(next);
+    // 关键：文档选区绝不能落在未聚焦的原输入框里 —— Chromium 会把选区
+    // 所在的编辑宿主当成按键目标，下一次按键就把焦点抢回 contenteditable
+    //（用户可见症状：光标从放大框跳到原输入框末尾，补的字跑到底部）。
+    const sel = window.getSelection()!;
+    expect(sel.anchorNode === null || !el.contains(sel.anchorNode)).toBe(true);
+    expect(document.activeElement).toBe(ta);
 
     act(() => h.root.unmount());
   });

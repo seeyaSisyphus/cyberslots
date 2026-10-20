@@ -370,12 +370,26 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       }
       syncEmpty();
       captureDraft();
+      // 光标归位只在「输入框自己（或当前没有别的可编辑控件）持有焦点」时做。
+      // 放大输入框（ExpandDialog）正在编辑时，绝不能把文档选区塞进这个
+      // contenteditable：Chromium 会把选区所在的编辑宿主当作按键目标，下一次
+      // 按键就把焦点抢回来（表现为放大框里打字、光标却跳到原输入框末尾）。
+      // 旧选区若还留在框内也要清掉，否则同样会被当成按键目标。
       const sel = window.getSelection();
-      const range = document.createRange();
-      range.selectNodeContents(el);
-      range.collapse(false);
-      sel?.removeAllRanges();
-      sel?.addRange(range);
+      const active = document.activeElement;
+      const otherEditableFocused =
+        active instanceof HTMLElement &&
+        active !== el &&
+        (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable);
+      if (otherEditableFocused) {
+        if (sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)) sel.removeAllRanges();
+      } else {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        range.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      }
     }
   }, [value]);
 
