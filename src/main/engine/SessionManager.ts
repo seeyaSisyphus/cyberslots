@@ -49,6 +49,7 @@ import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
+import { SteerEchoTracker } from './session/steerEchoTracker';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
@@ -500,12 +501,7 @@ export class SessionManager {
    *  drain 统一实现（路径 A = 无挂起回合收尾；路径 B = background.status
    *  alive/pending 双归零且无活跃回合）。随会话删除清理。 */
   private readonly deferredCompletion = new Set<string>();
-  /** codex 等「steer 可确认」引擎的待回显登记：RPC 已接受、引擎尚未真正
-   *  消费（drain pending input）的 steer。确认或超时后补发 user.echo。 */
-  private readonly pendingSteerEcho = new Map<string, Map<string, { text: string; attachments?: string[]; timer: ReturnType<typeof setTimeout> }>>();
-  /** steer 确认兜底：引擎接受后迟迟没有 userMessage item（回合中断/连接
-   *  异常）时按已送达回显，避免队列项和气泡永久卡在「引导中」。 */
-  private readonly STEER_CONFIRM_TIMEOUT_MS = 60_000;
+  private readonly steerEcho: SteerEchoTracker;
 
   /** 提问 mark 快照的等待上限：影子 git 在同 root 多会话争用时可能排队
    *  数秒到数分钟，而 mark 只是「回退到此提问」的还原点、不是消息投递的
@@ -734,7 +730,7 @@ export class SessionManager {
     if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting') return true;
     if (this.dispatchingCount.has(sessionId)) return true;
     if (this.pendingDispatchAborts.has(sessionId)) return true;
-    if (this.pendingSteerEcho.has(sessionId)) return true;
+    if (this.steerEcho.hasPending(sessionId)) return true;
     if (this.historyVisionSkips.has(sessionId)) return true;
     if (this.undoingSessions.has(sessionId)) return true;
     if (this.turnOpen.has(sessionId)) return true;
@@ -833,6 +829,14 @@ export class SessionManager {
     this.remoteQueueAck = new RemoteQueueAckTracker({
       isTargetUsable: () => !!this.target && !this.target.isDestroyed(),
       send: (sessionId, event) => this.forward(sessionId, event),
+    });
+    // steer 待回显台账的 host 全部晚绑定：sessions 表在构造后填充，forward 也
+    // 会被测试替换；审计走注入回调，模块不持有 compatAudit 单例。
+    this.steerEcho = new SteerEchoTracker({
+      hasSession: (sessionId) => this.sessions.has(sessionId),
+      engineOf: (sessionId) => this.sessions.get(sessionId)?.meta.engine,
+      forward: (sessionId, event) => this.forward(sessionId, event),
+      recordAudit: (engine, kind, detail, raw) => compatAudit.record(engine, kind, detail, raw),
     });
     this.usageLedger = new UsageLedger(join(this.userDataDir, 'usage-ledger.json'));
     this.usageRollbackLedger = new UsageLedger(join(this.userDataDir, 'usage-rollback-ledger.json'));
@@ -2998,7 +3002,7 @@ export class SessionManager {
     if (s.meta.raceId || s.meta.sidechat) return false;
     if (this.dispatchingCount.has(id)) return false;
     if (this.pendingDispatchAborts.has(id)) return false;
-    if (this.pendingSteerEcho.has(id)) return false;
+    if (this.steerEcho.hasPending(id)) return false;
     if (this.historyVisionSkips.has(id)) return false;
     if (this.undoingSessions.has(id)) return false;
     if (this.turnOpen.has(id)) return false;
@@ -5182,75 +5186,29 @@ export class SessionManager {
     return true;
   }
 
-  /** 登记待确认的 steer 回显；确认到达或超时后统一补发 user.echo。 */
+  /** 登记待确认的 steer 回显（实现与超时兜底语义见
+   *  session/steerEchoTracker.ts）。 */
   private trackPendingSteerEcho(
     sessionId: string,
     messageId: string,
     text: string,
     attachments?: string[],
   ): void {
-    this.cancelPendingSteerEcho(sessionId, messageId);
-    const timer = setTimeout(
-      () => this.flushPendingSteerEcho(sessionId, messageId),
-      this.STEER_CONFIRM_TIMEOUT_MS,
-    );
-    let byMessage = this.pendingSteerEcho.get(sessionId);
-    if (!byMessage) {
-      byMessage = new Map();
-      this.pendingSteerEcho.set(sessionId, byMessage);
-    }
-    byMessage.set(messageId, { text, attachments, timer });
+    this.steerEcho.track(sessionId, messageId, text, attachments);
   }
 
   /** 取消登记（注入被拒/会话关闭）：不回显、只清定时器。 */
   private cancelPendingSteerEcho(sessionId: string, messageId: string): void {
-    const byMessage = this.pendingSteerEcho.get(sessionId);
-    const entry = byMessage?.get(messageId);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    byMessage!.delete(messageId);
-    if (byMessage!.size === 0) this.pendingSteerEcho.delete(sessionId);
+    this.steerEcho.cancel(sessionId, messageId);
   }
 
-  /** 确认/超时路径统一出口：补发 user.echo 并清理登记。
-   *
-   *  `confirmed` 区分两条来路：引擎真确认（`steer.confirmed`）vs **60s 超时兜底**。
-   *  两者都发 `user.echo`（渲染层据此把队列项移出「引导中」，否则会永久卡住），但
-   *  超时那条**并不知道模型有没有看到** —— 旧实现让它静默冒充「已送达」。现在如实
-   *  记一条协议审计 + 告警：用户侧的观感与旧行为一致（气泡照常落地），但
-   *  「这条引导其实没被引擎确认」在兼容性诊断里查得到，不再无声无息。 */
+  /** 确认/超时路径统一出口（审计与回显语义见 session/steerEchoTracker.ts）。 */
   private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0, confirmed = false): void {
-    const byMessage = this.pendingSteerEcho.get(sessionId);
-    const entry = byMessage?.get(messageId);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    byMessage!.delete(messageId);
-    if (byMessage!.size === 0) this.pendingSteerEcho.delete(sessionId);
-    if (!this.sessions.has(sessionId)) return; // 会话已关闭/删除：不再回显
-    if (!confirmed) {
-      const engine = this.sessions.get(sessionId)?.meta.engine ?? 'opencode';
-      compatAudit.record(
-        engine,
-        'steer-unconfirmed',
-        'steer',
-        `超过 ${Math.round(this.STEER_CONFIRM_TIMEOUT_MS / 1000)}s 未收到引擎确认，已按「已送达」回显（模型可能并未看到这条输入）`,
-      );
-      log.warn('session', 'steer unconfirmed — echoed by timeout fallback', { sessionId, messageId, engine });
-    }
-    this.forward(sessionId, {
-      type: 'user.echo',
-      turnId,
-      text: entry.text,
-      attachments: entry.attachments,
-      messageId,
-    });
+    this.steerEcho.flush(sessionId, messageId, turnId, confirmed);
   }
 
   private clearPendingSteerEcho(sessionId: string): void {
-    const byMessage = this.pendingSteerEcho.get(sessionId);
-    if (!byMessage) return;
-    for (const entry of byMessage.values()) clearTimeout(entry.timer);
-    this.pendingSteerEcho.delete(sessionId);
+    this.steerEcho.clear(sessionId);
   }
 
   /** Engine-native goal (codex thread/goal 或 kimi KAP goal_objective)。
