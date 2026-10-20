@@ -1995,7 +1995,15 @@ export class OmpAdapter implements EngineAdapter {
     // stopReason='background'：赛马 onTurnEnded 过滤、通知抑制均据此对齐 codex。
     // backgroundKind='task'：一次性自发工作、没有「下一轮」→ 渲染层补发排队消息。
     //（若紧接的 prompt() 已在开新回合，补发的消息会因 busy 重入队，无副作用。）
-    this.emit({ type: 'turn.ended', turnId, stopReason: 'background', backgroundKind: 'task', backgroundPending: this.bgAlive > 0 });
+    this.emit({
+      type: 'turn.ended',
+      turnId,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      // 自发回合是用户可见的阶段回答；补统计行才产 turn_end 边界。
+      showStats: true,
+      backgroundPending: this.bgAlive > 0,
+    });
   }
 
   /** 后台派发嗅探（omp 17.1.8 exe 内嵌源码实证）：工具结果

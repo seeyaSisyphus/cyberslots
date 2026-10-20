@@ -190,17 +190,28 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 	return promise;
 }
 
+
 /** 进程级目录缓存 —— IPC（桌面设置页）与远程 RPC（手机端设置页）共用同一份：
- *  避免每次请求都 spawn omp models --json。失败结果不缓存（下次调用可重探）；
- *  并发调用单飞；force = 显式重拉。 */
-let ompCatalogCache: OmpCatalog | undefined;
+ *  避免每次请求都 spawn omp models --json。失败/空结果不缓存（下次调用可重探）；
+ *  并发调用单飞；force = 显式重拉；TTL 过期自动失效（默认 60s）。 */
+let ompCatalogCache: { at: number; data: OmpCatalog } | undefined;
 let ompCatalogInflight: Promise<OmpCatalog> | undefined;
+const OMP_CATALOG_TTL_MS = 60_000; // 60 秒新鲜窗口，运行期间新增模型可见
 
 export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
-  if (!force && ompCatalogCache && !ompCatalogCache.error) return Promise.resolve(ompCatalogCache);
+  // 失败/空结果不命中：允许后续重试（引擎刚启动/登录中/首次配置）。
+  if (!force && ompCatalogCache && !ompCatalogCache.data.error && ompCatalogCache.data.models.length > 0) {
+    const age = Date.now() - ompCatalogCache.at;
+    if (age < OMP_CATALOG_TTL_MS) {
+      return Promise.resolve(ompCatalogCache.data);
+    }
+  }
   if (!force && ompCatalogInflight) return ompCatalogInflight;
   const load = fetchOmpCatalog().then((catalog) => {
-    ompCatalogCache = catalog;
+    // 成功且有数据才缓存
+    if (!catalog.error && catalog.models.length > 0) {
+      ompCatalogCache = { at: Date.now(), data: catalog };
+    }
     return catalog;
   });
   let tracked: Promise<OmpCatalog>;
