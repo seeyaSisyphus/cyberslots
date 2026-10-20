@@ -194,6 +194,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 438. 子代理转录条目的工具名与展示目标分离契约
 440. 子代理过程流「完整历史 / 实时增量 / 系统行 / 前台取消」契约
 442. 工具卡呈现分类的 progress 判据契约
+446. steer 引导中撤回契约
 
 ### 会话 / 消息库 / 用量与费用 → [`docs/agents/session.md`](docs/agents/session.md)
 16. 微型辅助状态指示与垂直留白压缩
@@ -437,6 +438,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 431. 工具结果归属分层契约
 441. 输入框上方行条（TopRails）右侧槽位贯通与悬停关闭及展开项右对齐守卫契约
 444. 固定锚点下拉 / 浮层滚动关闭判据契约
+445. 桌面浮层 airspace 统一契约
 
 ### 工程流程 / 门禁 / 测试 → [`docs/agents/process.md`](docs/agents/process.md)
 4. 滚动守卫与等高骨架
