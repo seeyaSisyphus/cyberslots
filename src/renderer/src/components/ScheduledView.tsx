@@ -86,23 +86,10 @@ export default function ScheduledView(): JSX.Element | null {
     const st = useChatStore.getState();
     // 优先：编辑既有任务；次选：从对话菜单「添加定时任务」— 预填绑定该会话的新建草稿。
     const editTask = st.cronEditTask;
-    const prefill = st.cronPrefill;
     const attachId = st.cronAttachSessionId;
     if (editTask) {
       useChatStore.setState({ cronEditTask: null, cronListSessionId: null });
       setEditing({ ...editTask });
-    } else if (prefill) {
-      // 侧栏组头「批量任务」：预填多目标绑定会话的新建草稿（写 sessionIds，
-      // 提交时统一走多目标字段；首个目标的引擎/目录作为表单初值）。
-      useChatStore.setState({ cronPrefill: null, cronListSessionId: null });
-      const first = st.sessions.find((m) => m.id === prefill.sessionIds[0]);
-      setEditing({
-        ...EMPTY,
-        sessionIds: prefill.sessionIds,
-        engine: first?.engine ?? 'codex',
-        cwd: first?.cwd ?? '',
-        workspaceId: first?.workspaceId,
-      });
     } else if (attachId) {
       useChatStore.setState({ cronAttachSessionId: null, cronListSessionId: null });
       const sess = st.sessions.find((m) => m.id === attachId);
@@ -140,7 +127,6 @@ export default function ScheduledView(): JSX.Element | null {
       cronAttachSessionId: null,
       cronListSessionId: null,
       cronEditTask: null,
-      cronPrefill: null,
     });
   };
 

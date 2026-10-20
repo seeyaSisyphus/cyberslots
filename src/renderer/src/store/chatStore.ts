@@ -217,9 +217,6 @@ interface ChatState {
   cronListSessionId: string | null;
   /** 「从面板『编辑既有任务』」时暂存的草稿；打开面板后清空。 */
   cronEditTask: CronTask | null;
-  /** 侧栏组头「批量任务」入口：打开定时任务面板并把新建表单预填为多目标
-   *  绑定这批会话；打开面板后清空。 */
-  cronPrefill: { sessionIds: string[] } | null;
   /** worktree 会话删除确认框（非空即显示）：precheck 命中脏工作区（丢弃确认 +
    *  force 重试）或分支有新增提交（保留提示）；删除完成后清空。 */
   worktreeDeleteConfirm: { sessionId: string; precheck: WorktreeDeletePrecheck } | null;
@@ -797,8 +794,6 @@ interface ChatState {
   cancelCronRun(runId: string): Promise<void>;
   /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
   openCronForSession(sessionId: string): void;
-  /** 侧栏组头「批量任务」进入：打开定时任务面板并预填多目标绑定会话（新建态）。 */
-  openCronBatch(sessionIds: string[]): void;
   /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表（无任务也弹窗，空态告知）。 */
   openCronListForSession(sessionId: string): void;
   /** 从面板编辑态进入：打开定时任务面板并载入该任务（编辑态）。 */
@@ -1538,7 +1533,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cronAttachSessionId: null,
   cronListSessionId: null,
   cronEditTask: null,
-  cronPrefill: null,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
   worktreeMergeActionError: {},
@@ -2686,7 +2680,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       cronAttachSessionId: null,
       cronListSessionId: null,
       cronEditTask: null,
-      cronPrefill: null,
       // worktree 合流面板自带「切会话即收」语义，但只在 activeSessionId 变化时触发；
       // 停在落地页/看板（已经 null）时导航不会触发，必须由导航出口显式收起。
       worktreeMergeSessionId: null,
@@ -4724,19 +4717,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 已归档会话只读：不允许新建定时任务；查看已有任务仍走 openCronListForSession。
     if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
     set({ cronAttachSessionId: sessionId, cronListSessionId: null, cronOpen: true });
-  },
-
-  /** 侧栏组头「批量任务」进入：预填多目标绑定会话（不做 busy/归档过滤 ——
-   *  busy 会话主进程会排队；调用方已按作用域收集未归档会话）。 */
-  openCronBatch(sessionIds) {
-    if (!sessionIds.length) return;
-    set({
-      cronPrefill: { sessionIds },
-      cronAttachSessionId: null,
-      cronListSessionId: null,
-      cronEditTask: null,
-      cronOpen: true,
-    });
   },
 
   /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表。 */

@@ -118,7 +118,6 @@ beforeEach(() => {
     cronTasks: [],
     cronRuns: [],
     cronEditTask: null,
-    cronPrefill: null,
     cronAttachSessionId: null,
     cronListSessionId: null,
     sessions: [session('s1')] as never,

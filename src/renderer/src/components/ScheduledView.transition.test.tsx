@@ -97,7 +97,6 @@ beforeEach(() => {
     cronListSessionId: null,
     cronAttachSessionId: null,
     cronEditTask: null,
-    cronPrefill: null,
     sessions: [],
   });
 });

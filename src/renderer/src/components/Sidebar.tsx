@@ -81,14 +81,14 @@ function archiveBlocked(meta: SessionMeta): boolean {
 
 /** 侧栏成员谓词（唯一来源）：赛马角色会话（raceId）与 sidechat 临时分支永远不进
  *  侧栏 —— 赛马寄生于宿主对话（🏇 入口查看），sidechat 只活在右侧 SideChatPanel。
- *  分组管理（成员判定 / 批量归档 / 批量任务 / 移除守卫 / 空项目组常驻）必须与展示
+ *  分组管理（成员判定 / 批量归档 / 移除守卫 / 空项目组常驻）必须与展示
  *  口径同源：这些会话用户既看不见也归档不了，若被算作组内成员，工作区/项目会被
  *  永久卡在「组内还有对话」而不能从侧栏移除。 */
 export function isSidebarMember(meta: SessionMeta): boolean {
   return !meta.raceId && !meta.sidechat;
 }
 
-/** Workspace 组的「未归档侧栏成员」谓词：移除守卫与批量作用域同源。 */
+/** Workspace 组的「未归档侧栏成员」谓词：移除守卫与批量归档作用域同源。 */
 export function isLiveWorkspaceMember(meta: SessionMeta, workspaceId: string): boolean {
   return isSidebarMember(meta) && !meta.archived && meta.workspaceId === workspaceId;
 }
@@ -1342,22 +1342,6 @@ function WorkspaceGroup({
               onClick: () => void archiveAll.run(),
             },
             {
-              // 批量任务：与归档全部同作用域收集，但不做 archiveBlocked 过滤 ——
-              // busy 会话主进程会排队。预填进定时任务新建表单的多目标绑定。
-              icon: <CalendarClock size={13} />,
-              label: t('cronBatchTasks'),
-              disabled: !hasSessions,
-              onClick: () =>
-                useChatStore
-                  .getState()
-                  .openCronBatch(
-                    useChatStore
-                      .getState()
-                      .sessions.filter((x) => isLiveWorkspaceMember(x, workspace.id))
-                      .map((x) => x.id),
-                  ),
-            },
-            {
               icon: <Trash2 size={13} />,
               label: t('removeWorkspace'),
               danger: true,
@@ -1530,24 +1514,6 @@ function ProjectGroup({
               disabled: archiveAll.busy || !hasLiveSessions,
               title: archiveAll.busy ? t('archiveAllBusy') : undefined,
               onClick: () => void archiveAll.run(),
-            },
-            {
-              // 批量任务：与归档全部同 collect（inProject + 非孤儿工作区过滤），
-              // 不做 archiveBlocked 过滤 —— busy 会话主进程会排队。
-              icon: <CalendarClock size={13} />,
-              label: t('cronBatchTasks'),
-              disabled: !hasLiveSessions,
-              onClick: () => {
-                const { sessions, settings } = useChatStore.getState();
-                const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
-                useChatStore
-                  .getState()
-                  .openCronBatch(
-                    sessions
-                      .filter((x) => isLiveProjectMember(x, cwd, wsIds))
-                      .map((x) => x.id),
-                  );
-              },
             },
             {
               icon: <Trash2 size={13} />,

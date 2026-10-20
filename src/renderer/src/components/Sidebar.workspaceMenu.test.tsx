@@ -97,7 +97,8 @@ describe('Sidebar Workspace 操作菜单契约', () => {
     // 确认菜单包含基础工作区管理命令
     expect(menu!.textContent).toContain('重命名工作区');
     expect(menu!.textContent).toContain('归档全部对话');
-    expect(menu!.textContent).toContain('批量任务');
+    // 批量任务入口已收归「自动任务」面板，侧栏菜单不再提供该项。
+    expect(menu!.textContent).not.toContain('批量任务');
     expect(menu!.textContent).toContain('从侧栏移除');
 
     // 核心断言：工作区菜单绝对不应展示「用外部程序打开」标题以及子文件夹列表

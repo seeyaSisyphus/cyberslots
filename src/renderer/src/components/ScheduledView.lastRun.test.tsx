@@ -70,7 +70,6 @@ beforeEach(() => {
     cronTasks: [],
     cronRuns: [],
     cronEditTask: null,
-    cronPrefill: null,
     cronAttachSessionId: null,
     cronListSessionId: null,
     sessions: [],

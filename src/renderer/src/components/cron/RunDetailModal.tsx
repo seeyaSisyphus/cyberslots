@@ -115,7 +115,7 @@ export function RunDetailModal({
     item.sessionId.slice(0, 8);
   const openSession = (sessionId: string): void => {
     onClose();
-    useChatStore.setState({ cronOpen: false, cronAttachSessionId: null, cronListSessionId: null, cronEditTask: null, cronPrefill: null });
+    useChatStore.setState({ cronOpen: false, cronAttachSessionId: null, cronListSessionId: null, cronEditTask: null });
     const st = useChatStore.getState();
     st.selectSession(sessionId, { restoreRace: false });
     st.requestSidebarReveal(sessionId);

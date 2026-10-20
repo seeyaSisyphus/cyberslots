@@ -50,7 +50,6 @@ beforeEach(() => {
     cronAttachSessionId: 's-cron',
     cronListSessionId: 's-cron',
     cronEditTask: null,
-    cronPrefill: { sessionIds: ['s-cron'] },
     sidebarSearchOpen: true,
     worktreeMergeSessionId: 's-wt',
     agySwitchFor: 's-active',
@@ -71,7 +70,6 @@ const expectOverlaysCleared = (): void => {
   expect(s.cronAttachSessionId).toBeNull();
   expect(s.cronListSessionId).toBeNull();
   expect(s.cronEditTask).toBeNull();
-  expect(s.cronPrefill).toBeNull();
   // 会话作用域的合流面板：停在落地页/看板（activeSessionId 已 null）时导航
   // 不触发它的「切会话即收」边沿检测，必须由导航出口显式收起。
   expect(s.worktreeMergeSessionId).toBeNull();
