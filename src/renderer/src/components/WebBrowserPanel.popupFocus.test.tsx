@@ -157,6 +157,45 @@ describe('WebBrowserPanel 弹出态「激活窗口」', () => {
   });
 });
 
+describe('WebBrowserPanel 地址栏跟随活动 tab', () => {
+  it('地址栏聚焦时切到新建空白 tab，仍清空上一个 tab 的 URL', async () => {
+    await mount(false);
+    const input = document.querySelector<HTMLInputElement>(
+      `input[placeholder="${translate('webAddressPlaceholder')}"]`,
+    );
+    expect(input).toBeTruthy();
+    expect(input?.value).toBe('http://127.0.0.1:5173/');
+
+    await act(async () => {
+      input?.focus();
+    });
+    expect(document.activeElement).toBe(input);
+
+    // 「+」先聚焦地址栏，随后主进程才推送新活动 tab；这里模拟推送落地这一拍。
+    await act(async () => {
+      const prev = useChatStore.getState().webViews[SID]!;
+      useChatStore.setState({
+        webViews: {
+          [SID]: {
+            ...prev,
+            url: '',
+            title: '',
+            activeTabId: 'tab-2',
+            tabs: [
+              ...prev.tabs,
+              { id: 'tab-2', title: '', url: '', frozen: false, keepAlive: true, owner: 'user', sessionId: SID },
+            ],
+          },
+        },
+      });
+    });
+
+    expect(document.querySelector<HTMLInputElement>(
+      `input[placeholder="${translate('webAddressPlaceholder')}"]`,
+    )?.value).toBe('');
+  });
+});
+
 describe('WebBrowserPanel 空状态推荐 URL 列表', () => {
   it('空状态下 URL 容器具备 max-w-[640px] 宽幅与 w-full 按钮', async () => {
     const sampleUrls: WebUrlPoolEntry[] = [

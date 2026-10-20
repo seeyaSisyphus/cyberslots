@@ -70,6 +70,25 @@ async function clickDetailTab(label: string): Promise<void> {
   });
 }
 
+/** 挂载抽屉到默认 Console tab（不切 tab），用于头部布局类断言。 */
+async function mountDrawer(): Promise<HTMLElement> {
+  mockSnapshot.mockResolvedValue({ console: [], network: [] });
+  await act(async () => {
+    useChatStore.setState({
+      settings: { language: 'zh', browser: {} } as unknown as AppSettings,
+      webViews: { [SID]: { url: PAGE_URL, ownership: 'local', activeTabId: 't1' } } as never,
+    });
+  });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  await act(async () => {
+    root.render(<WebDebugDrawer sessionId={SID} />);
+  });
+  return host;
+}
+
 /** 挂载抽屉 → 快照换源 → 切到网络 tab；返回宿主与当时的列表文本。 */
 async function mountNetwork(
   entries: WebNetworkEntry[],
@@ -130,6 +149,29 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   useChatStore.setState({ webViews: {} });
+});
+
+describe('WebDebugDrawer 筛选下拉抗外部滚动', () => {
+  it('正文流式输出触发的无关容器滚动，不会收起「全部」筛选下拉', async () => {
+    const host = await mountDrawer();
+
+    const level = [...host.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')]
+      .find((b) => b.textContent?.includes(translate('dbgLevelAll')));
+    expect(level).toBeTruthy();
+    await act(async () => {
+      level?.click();
+    });
+    expect(level?.getAttribute('aria-expanded')).toBe('true');
+
+    // 正文流式输出的自动滚动发生在聊天滚动容器里，与调试抽屉下拉锚点无关。
+    const streamScroller = document.createElement('div');
+    document.body.appendChild(streamScroller);
+    await act(async () => {
+      streamScroller.dispatchEvent(new Event('scroll'));
+    });
+
+    expect(level?.getAttribute('aria-expanded')).toBe('true');
+  });
 });
 
 describe('WebDebugDrawer 网络行接口名', () => {
@@ -355,6 +397,33 @@ async function waitMenuGone(): Promise<void> {
   });
 }
 
+describe('WebDebugDrawer 头部两行布局', () => {
+  it('顺序为：控制台/网络/存储/清空/筛选；全部/保留日志/全选/发送', async () => {
+    const host = await mountDrawer();
+    const button = (label: string): HTMLButtonElement | undefined =>
+      [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes(label));
+    const search = host.querySelector<HTMLInputElement>(`input[placeholder="${translate('dbgSearch')}"]`);
+    const level = host.querySelector<HTMLButtonElement>('button[role="combobox"]');
+    const clear = button(translate('dbgClear'));
+    const preserve = button(translate('dbgPreserve'));
+    const selectAll = button(translate('dbgSelectAll'));
+    const send = host.querySelector<HTMLButtonElement>('button.bg-accent');
+    expect({ search: !!search, clear: !!clear, level: !!level, preserve: !!preserve, selectAll: !!selectAll, send: !!send }).toEqual({
+      search: true, clear: true, level: true, preserve: true, selectAll: true, send: true,
+    });
+
+    const follows = (a: Node, b: Node): boolean =>
+      (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    // 第一行：tabs → 清空 → 筛选输入框；第二行：全部 → 保留日志 → 全选 → 发送。
+    expect(follows(button(translate('dbgStorage'))!, clear!)).toBe(true);
+    expect(follows(clear!, search!)).toBe(true);
+    expect(follows(search!, level!)).toBe(true);
+    expect(follows(level!, preserve!)).toBe(true);
+    expect(follows(preserve!, selectAll!)).toBe(true);
+    expect(follows(selectAll!, send!)).toBe(true);
+  });
+});
+
 describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => {
   const entries = (): WebNetworkEntry[] => [
     net({ id: 'n1', url: 'http://localhost:4511/api/orders', type: 'XHR' }),
@@ -397,14 +466,17 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
     expect(localStorage.getItem('cs.webDebugTypes')).toBe(JSON.stringify(['img'])); // 挂载不被清空
   });
 
-  it('仅失败 / 全选收进「更多」面板：默认不占头部行，展开即生效', async () => {
+  it('保留日志 / 全选常驻第二行；仅失败 / 隐藏预检收进「更多」且展开即生效', async () => {
     const { host } = await mountNetwork([...entries(), net({ id: 'nf', url: 'http://localhost:4511/api/boom', type: 'XHR', status: 500 })]);
+    expect(host.textContent).toContain(translate('dbgPreserve'));
+    expect(host.textContent).toContain(translate('dbgSelectAll'));
     expect(host.textContent).not.toContain(translate('dbgOnlyFailed'));
+    expect(host.textContent).not.toContain(translate('dbgHidePreflight'));
     await act(async () => {
       moreButton()?.click();
     });
     expect(host.textContent).toContain(translate('dbgOnlyFailed'));
-    expect(host.textContent).toContain(translate('dbgPreserve'));
+    expect(host.textContent).toContain(translate('dbgHidePreflight'));
     await act(async () => {
       checkboxByLabel(translate('dbgOnlyFailed'))?.click();
     });
@@ -480,12 +552,12 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
     await act(async () => {
       moreButton()?.click();
     });
-    expect(host.textContent).toContain(translate('dbgPreserve'));
+    expect(host.textContent).toContain(translate('dbgHidePreflight'));
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     await waitMenuGone(); // 菜单走 pop-out 离场动画，播完才卸载
-    expect(host.textContent).not.toContain(translate('dbgPreserve'));
+    expect(host.textContent).not.toContain(translate('dbgHidePreflight'));
 
     // 弹窗（发送提示词）开着时 Esc 不该关掉底下那层菜单
     await act(async () => {
@@ -499,7 +571,7 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
-    expect(host.textContent).toContain(translate('dbgPreserve')); // 菜单仍在
+    expect(host.textContent).toContain(translate('dbgHidePreflight')); // 菜单仍在
   });
 
   it('「更多」菜单不占任何列表高度（浮层而非布局行 —— 列表滚不到底的根因）', async () => {
@@ -533,7 +605,7 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
       backdrop?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     await waitMenuGone();
-    expect(host.textContent).not.toContain(translate('dbgPreserve'));
+    expect(host.textContent).not.toContain(translate('dbgHidePreflight'));
   });
 
   it('黄点覆盖菜单内全部生效过滤（仅失败 / 隐藏预检 / 类型多选），非网络 tab 熄灭', async () => {

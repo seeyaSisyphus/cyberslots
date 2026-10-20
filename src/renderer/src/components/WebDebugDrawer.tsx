@@ -10,7 +10,7 @@
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Send, Square } from 'lucide-react';
+import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Search, Send, Square } from 'lucide-react';
 
 import type { WebConsoleEntry, WebDomPickResult, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
@@ -67,7 +67,7 @@ const BUCKET_I18N: Record<NetBucket, 'dbgTypeXhr' | 'dbgTypeDoc' | 'dbgTypeCss' 
 const TYPES_KEY = 'cs.webDebugTypes';
 /** 「隐藏 CORS 预检」记忆（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
 const HIDE_PREFLIGHT_KEY = 'cs.webDebugHidePreflight';
-/** 头部行窄于该宽度时把发送按钮收成图标+数字，给搜索框让出宽度。 */
+/** 抽屉窄于该宽度时把发送按钮收成图标+数字，给第二行动作组留出宽度。 */
 const NARROW_ROW_PX = 460;
 
 /** 读出记忆的类型选择：只认已知桶（旧版本残留值 / 手改值都不炸）。 */
@@ -510,12 +510,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const [onlyFailed, setOnlyFailed] = useState(false);
   /** 隐藏 CORS 预检（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
   const [hidePreflight, setHidePreflight] = useState<boolean>(() => localStorage.getItem(HIDE_PREFLIGHT_KEY) === '1');
-  // 低频开关（仅失败 / 隐藏 CORS 预检 / 保留日志 / 全选）收进「更多」**浮层**菜单：常驻宽度
-  // 让给搜索框，且不占列表高度（行内布局行会直接从固定高的抽屉里挖走列表可视区）。
+  // 网络专属低频开关（仅失败 / 隐藏 CORS 预检）收进「更多」**浮层**菜单：
+  // 不占列表高度（行内布局行会直接从固定高的抽屉里挖走列表可视区）。
   const [moreOpen, setMoreOpen] = useState(false);
-  /** 浮层尺寸：开菜单时按抽屉实时矩形量一次（宽度夹到抽屉内，高度按剩余空间封顶）。 */
-  const [menuBox, setMenuBox] = useState({ width: 224, maxHeight: 200 });
-  // 头部行窄态：发送按钮收成图标 + 数字，避免 400px 级右面板把搜索框挤没。
+  /** 浮层位置/尺寸：开菜单时按抽屉实时矩形量一次（宽度夹到抽屉内，高度按剩余空间封顶）。 */
+  const [menuBox, setMenuBox] = useState({ width: 224, maxHeight: 200, top: 32 });
+  // 抽屉窄态：发送按钮收成图标 + 数字，避免 400px 级右面板把动作组挤爆。
   const [narrow, setNarrow] = useState(false);
   const headRowRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -547,7 +547,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     return Math.max(DRAWER_H_MIN, Math.min(max, Math.round(h)));
   }, []);
 
-  // 头部行窄态跟踪（jsdom 无 ResizeObserver 时保持宽态，测试行为确定）。
+  // 抽屉窄态跟踪（jsdom 无 ResizeObserver 时保持宽态，测试行为确定）。
   useEffect(() => {
     const el = headRowRef.current;
     if (!el || typeof ResizeObserver !== 'function') return;
@@ -566,15 +566,19 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const maxAvailH = useDrawerMaxHeight(rootRef);
   const renderHeight = maxAvailH === null ? drawerHeight : Math.max(0, Math.min(drawerHeight, maxAvailH));
 
-  // 浮层菜单尺寸：开菜单那一刻按抽屉实时矩形量一次（宽度不超出抽屉，高度按剩余空间封顶）。
+  // 浮层菜单位置/尺寸：开菜单那一刻按抽屉实时矩形量一次（宽度不超出抽屉，高度按剩余空间封顶）。
+  // 两行头部会随字体/语言变化，故 top 不写死，按头部实际高度下移。
   useLayoutEffect(() => {
     if (!moreOpen) return;
     const el = rootRef.current;
     const r = el?.getBoundingClientRect();
     if (!r) return;
+    const headH = Math.round(headRowRef.current?.getBoundingClientRect().height ?? 32);
+    const top = headH + 4;
     setMenuBox({
       width: Math.max(180, Math.min(240, Math.round(r.width) - 16)),
-      maxHeight: Math.max(120, Math.round(r.height) - 44),
+      maxHeight: Math.max(120, Math.round(r.height) - top - 8),
+      top,
     });
   }, [moreOpen]);
 
@@ -889,95 +893,124 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         onPointerUp={() => { drawerDrag.current = null; }}
         onPointerCancel={() => { drawerDrag.current = null; }}
       />
-      {/* 头部行：tab pill + 搜索 + 更多（低频开关与批量）+ DOM 拾取 + 发送。
-          只留高频控件 —— 仅失败 / 保留日志 / 全选已收进「更多」面板，把常驻宽度让给搜索框。 */}
-      <div ref={headRowRef} className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
-        {TABS.map((tb) => (
-          <button
-            key={tb.id}
-            className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] transition ${tab === tb.id ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            onClick={() => setTab(tb.id)}
-          >
-            {t(tb.labelKey)}
-            {/* 网络 tab 带失败计数（如「网络 3」；与「仅失败」过滤同一判定口径） */}
-            {tb.id === 'network' && netFailCount > 0 && (
-              <span className="ml-0.5 font-medium text-err">{netFailCount}</span>
-            )}
-          </button>
-        ))}
-        <Tip content={t('dbgClearHint')}>
-          <button
-            className="flex shrink-0 items-center justify-center h-5 w-5 rounded text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-            disabled={!hasDebugData}
-            onClick={clearDebug}
-          >
-            <Ban size={12} />
-          </button>
-        </Tip>
-        <input
-          value={search}
-          placeholder={t('dbgSearch')}
-          spellCheck={false}
-          className="min-w-0 flex-1 rounded-md border border-line bg-bg px-1.5 py-0.5 text-[11px] text-ink outline-none focus:border-accent"
-          onChange={(e) => setSearch(e.target.value)}
-        />
-        <Tip content={t('dbgMore')}>
-          <button
-            className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded transition ${moreOpen ? 'bg-bg-hover text-ink' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            aria-expanded={moreOpen}
-            onClick={() => setMoreOpen((v) => !v)}
-          >
-            <MoreHorizontal size={13} />
-            {/* 菜单内有过滤生效（网络列表被静默筛掉）时亮一点提示，免得用户去找不存在的行。
-                只标**藏在菜单里**的开关（仅失败 / 隐藏预检）—— 类型 chip 行常驻可见、自带高亮，
-                不必再用点复述；且这些开关不作用于 console/storage，别的 tab 亮着既误导又无处可关。 */}
-            {tab === 'network' && (onlyFailed || hidePreflight) && (
-              <span className="absolute right-0 top-0 h-1 w-1 rounded-full bg-warn" />
-            )}
-          </button>
-        </Tip>
-        {tab === 'console' && (
-          <Select
-            className="shrink-0 rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
-            value={level}
-            onChange={(v) => setLevel(v as LevelFilter)}
-          >
-            <option value="all">{t('dbgLevelAll')}</option>
-            <option value="error">{t('dbgLevelError')}</option>
-            <option value="warn">{t('dbgLevelWarn')}</option>
-            <option value="log">{t('dbgLevelLog')}</option>
-          </Select>
-        )}
-        {tab === 'storage' && (
-          <Tip content={t('dbgRefresh')}>
+      {/* 头部两行：第一行是导航 / 清空 / 筛选；第二行是当前 tab 筛选 + 常用动作 + 发送。
+          搜索框独占第一行的弹性宽度，400px 级右栏也不会被动作按钮挤没。 */}
+      <div ref={headRowRef} className="shrink-0 border-b border-line px-2 py-1">
+        <div className="flex items-center gap-1">
+          {TABS.map((tb) => (
             <button
-              className="flex shrink-0 items-center justify-center h-5 w-5 rounded text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-              onClick={loadStorage}
+              key={tb.id}
+              className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] transition ${tab === tb.id ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+              onClick={() => {
+                setTab(tb.id);
+                setMoreOpen(false);
+              }}
             >
-              <RotateCw size={12} />
+              {t(tb.labelKey)}
+              {/* 网络 tab 带失败计数（如「网络 3」；与「仅失败」过滤同一判定口径） */}
+              {tb.id === 'network' && netFailCount > 0 && (
+                <span className="ml-0.5 font-medium text-err">{netFailCount}</span>
+              )}
+            </button>
+          ))}
+          <Tip content={t('dbgClearHint')}>
+            <button
+              className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+              disabled={!hasDebugData}
+              onClick={clearDebug}
+            >
+              <span>{t('dbgClear')}</span>
+              <Ban size={12} />
             </button>
           </Tip>
-        )}
-        <Tip content={external ? t('dbgExternalDisabled') : t('dbgPickDom')}>
+          <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-line bg-bg px-1.5 py-0.5 focus-within:border-accent">
+            <Search size={12} className="shrink-0 text-ink-faint" />
+            <input
+              value={search}
+              placeholder={t('dbgSearch')}
+              spellCheck={false}
+              className="min-w-0 flex-1 bg-transparent text-[11px] text-ink outline-none placeholder:text-ink-faint"
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+        </div>
+        <div className="mt-1 flex items-center gap-1">
+          {tab === 'console' && (
+            <Select
+              className="shrink-0 rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
+              value={level}
+              onChange={(v) => setLevel(v as LevelFilter)}
+            >
+              <option value="all">{t('dbgLevelAll')}</option>
+              <option value="error">{t('dbgLevelError')}</option>
+              <option value="warn">{t('dbgLevelWarn')}</option>
+              <option value="log">{t('dbgLevelLog')}</option>
+            </Select>
+          )}
+          {tab === 'storage' && (
+            <Tip content={t('dbgRefresh')}>
+              <button
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+                onClick={loadStorage}
+              >
+                <RotateCw size={12} />
+              </button>
+            </Tip>
+          )}
+          {tab === 'network' && (
+            <Tip content={t('dbgMore')}>
+              <button
+                className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded transition ${moreOpen ? 'bg-bg-hover text-ink' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+                aria-expanded={moreOpen}
+                onClick={() => setMoreOpen((v) => !v)}
+              >
+                <MoreHorizontal size={13} />
+                {/* 菜单内有过滤生效（网络列表被静默筛掉）时亮一点提示，免得用户去找不存在的行。 */}
+                {(onlyFailed || hidePreflight) && (
+                  <span className="absolute right-0 top-0 h-1 w-1 rounded-full bg-warn" />
+                )}
+              </button>
+            </Tip>
+          )}
+          <Tip content={t('dbgPreserveHint')}>
+            <button
+              className={`flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] transition ${preserve ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+              aria-pressed={preserve}
+              onClick={() => togglePreserve(!preserve)}
+            >
+              {t('dbgPreserve')}
+            </button>
+          </Tip>
           <button
-            className={`flex shrink-0 items-center justify-center h-5 w-5 rounded transition disabled:opacity-40 ${picking ? 'animate-pulse text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={picking || external}
-            onClick={onPickDom}
+            className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            aria-pressed={allFilteredSelected}
+            onClick={toggleSelectAll}
           >
-            <Crosshair size={12} />
+            <span>{t('dbgSelectAll')}</span>
+            {allFilteredSelected ? <CheckSquare size={12} /> : <Square size={12} />}
           </button>
-        </Tip>
-        <button
-          className="flex shrink-0 items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-[11px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
-          disabled={n === 0 && selectedAnyCount === 0}
-          onClick={onSend}
-        >
-          <Send size={11} />
-          {/* 窄行只留数字（文案放不下就会把搜索框挤没）；宽行给完整「发送全部（n）」 */}
-          {narrow
-            ? <span className="font-mono text-[10px]">{selectedAnyCount > 0 ? selectedAnyCount : n}</span>
-            : selectedAnyCount > 0 ? t('dbgSendSelected', { n: selectedAnyCount }) : t('dbgSendAll', { n })}
-        </button>
+          <span className="flex-1" />
+          <Tip content={external ? t('dbgExternalDisabled') : t('dbgPickDom')}>
+            <button
+              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded transition disabled:opacity-40 ${picking ? 'animate-pulse text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+              disabled={picking || external}
+              onClick={onPickDom}
+            >
+              <Crosshair size={12} />
+            </button>
+          </Tip>
+          <button
+            className="flex shrink-0 items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-[11px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+            disabled={n === 0 && selectedAnyCount === 0}
+            onClick={onSend}
+          >
+            {/* 窄抽屉只留数字；宽抽屉给完整「发送全部（n）」。 */}
+            {narrow
+              ? <span className="font-mono text-[10px]">{selectedAnyCount > 0 ? selectedAnyCount : n}</span>
+              : selectedAnyCount > 0 ? t('dbgSendSelected', { n: selectedAnyCount }) : t('dbgSendAll', { n })}
+            <Send size={11} />
+          </button>
+        </div>
       </div>
 
       {/* 网络类型行（Chrome 同款类型筛选，独占一行：横向是唯一的稀缺轴，纵向不稀缺）：
@@ -1016,12 +1049,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         </FadeScroll>
       )}
 
-      {/* 「更多」浮层菜单：低频开关与批量动作。
+      {/* 「更多」浮层菜单：网络专属低频筛选。
           行内布局行的代价是**直接吃掉列表高度**（抽屉总高固定，多一行 = 少一行数据），
-          而这几个开关一开就长期常驻；改成浮层后列表高度恒定、开菜单不引起任何布局位移。
+          改成浮层后列表高度恒定、开菜单不引起任何布局位移。
           菜单恒定留在抽屉矩形内部，既不越过原生 WebContentsView（airspace 覆盖问题），
           也不需要盖住网页区的全屏遮罩。 */}
-      {menuOpen && (
+      {menuOpen && tab === 'network' && (
         <>
           {/* 抽屉内点击关闭（不覆盖网页区：那里的点击归原生 view，菜单在那里本就点不到） */}
           <div
@@ -1029,10 +1062,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             onClick={() => setMoreOpen(false)}
           />
           <div
-            className={`absolute right-2 top-8 z-30 flex flex-col overflow-hidden rounded-lg border border-line bg-bg-panel py-1 shadow-xl ${
+            className={`absolute right-2 z-30 flex flex-col overflow-hidden rounded-lg border border-line bg-bg-panel py-1 shadow-xl ${
               leaving ? 'pop-out pointer-events-none' : 'pop-in'
             }`}
-            style={{ width: menuBox.width, maxHeight: menuBox.maxHeight }}
+            style={{ width: menuBox.width, maxHeight: menuBox.maxHeight, top: menuBox.top }}
           >
             <div className="min-h-0 flex-1 overflow-y-auto">
               {tab === 'network' && (
@@ -1054,23 +1087,6 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                   <span className="min-w-0 flex-1 truncate">{t('dbgHidePreflight')}</span>
                 </label>
               )}
-              <Tip content={t('dbgPreserveHint')} side="left">
-                <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink">
-                  <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
-                  <span className="min-w-0 flex-1 truncate">{t('dbgPreserve')}</span>
-                </label>
-              </Tip>
-              <div className="my-1 border-t border-line/50" />
-              <button
-                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                onClick={() => {
-                  toggleSelectAll();
-                  setMoreOpen(false);
-                }}
-              >
-                {allFilteredSelected ? <CheckSquare size={12} className="shrink-0" /> : <Square size={12} className="shrink-0" />}
-                <span className="min-w-0 flex-1 truncate">{t('dbgSelectAll')}</span>
-              </button>
             </div>
           </div>
         </>

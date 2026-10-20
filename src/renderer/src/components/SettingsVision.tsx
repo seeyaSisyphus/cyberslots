@@ -7,7 +7,7 @@
  * （useRoleCatalogs 目录数据源，赛马配置同款），运行时精确匹配。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Eye, EyeOff, Plus, Search, Trash2, Zap } from 'lucide-react';
@@ -17,6 +17,7 @@ import { ENGINE_LABELS } from '@shared/types';
 import { DEFAULT_VISION_PROMPT } from '@shared/vision';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { useT } from '../i18n';
+import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
@@ -396,18 +397,13 @@ function VisionModelPicker({
   useEscClose(open, () => setOpen(false));
   const [query, setQuery] = useState('');
 
-  // 打开时重置过滤；设置页可滚动 —— 捕获阶段监听滚动即关，防 fixed 浮层错位悬挂。
-  // 弹层内部列表自身的滚动不关（滚列表的 scroll 同样走 window 捕获阶段）。
+  // 打开时重置过滤；只有触发钮祖先滚动才关闭（fixed 浮层会与锚点脱节）。
+  // 弹层内部列表 / 无关容器（正文流式输出自动滚动）不关。
+  const closeMenu = useCallback((): void => setOpen(false), []);
   useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    const close = (e: Event): void => {
-      if (popRef.current && e.target instanceof Node && popRef.current.contains(e.target)) return;
-      setOpen(false);
-    };
-    window.addEventListener('scroll', close, true);
-    return () => window.removeEventListener('scroll', close, true);
+    if (open) setQuery('');
   }, [open]);
+  useDismissOnAncestorScroll(open, btnRef, popRef, closeMenu);
 
   const q = query.trim().toLowerCase();
   const shownOptions = q

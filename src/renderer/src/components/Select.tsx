@@ -27,7 +27,6 @@ import {
   Fragment,
   isValidElement,
   useCallback,
-  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -39,6 +38,7 @@ import {
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 
+import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 
 export interface SelectProps {
@@ -168,16 +168,10 @@ export function Select({
     else if (itemRect.bottom > popRect.bottom) pop.scrollTop += itemRect.bottom - popRect.bottom;
   }, [menuOpen, active]);
 
-  // 设置页 / 弹窗容器滚动时浮层会与锚点脱节：外部滚动即关（浮层内部滚动不关）。
-  useEffect(() => {
-    if (!open) return;
-    const onScroll = (e: Event): void => {
-      if (popRef.current && e.target instanceof Node && popRef.current.contains(e.target)) return;
-      setOpen(false);
-    };
-    window.addEventListener('scroll', onScroll, true);
-    return () => window.removeEventListener('scroll', onScroll, true);
-  }, [open]);
+  // 设置页 / 弹窗容器滚动时浮层会与锚点脱节：仅触发钮祖先滚动才关。
+  // 正文流式输出等无关容器滚动不得打断已打开的下拉。
+  const closeMenu = useCallback((): void => setOpen(false), []);
+  useDismissOnAncestorScroll(open, btnRef, popRef, closeMenu);
 
   const openMenu = useCallback((): void => {
     const at = options.findIndex((o) => o.value === value && !o.disabled);

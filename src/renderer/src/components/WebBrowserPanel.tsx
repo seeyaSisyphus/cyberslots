@@ -455,9 +455,14 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   }, [popped, dockFocus, toggleDockFocus, sessionId, meta.title, meta.cwd]);
 
   // 地址栏跟随活动 tab 的页面导航（非编辑中时；空白 tab 清空）。
+  // 切 tab 必须无条件换源：新建 tab 的「+」会在 IPC 返回前先把焦点移入地址栏，
+  // 若仍按「编辑中不回写」跳过，新空白 tab 会残留上一个 tab 的 URL。
+  const addressTabIdRef = useRef(activeTabId);
   useEffect(() => {
-    if (!addrFocused) setAddress(view?.url ?? '');
-  }, [view?.url, addrFocused]);
+    const tabChanged = addressTabIdRef.current !== activeTabId;
+    addressTabIdRef.current = activeTabId;
+    if (tabChanged || !addrFocused) setAddress(view?.url ?? '');
+  }, [view?.url, activeTabId, addrFocused]);
 
   const annotating = view?.annotating ?? false;
   const recState = view?.recording;

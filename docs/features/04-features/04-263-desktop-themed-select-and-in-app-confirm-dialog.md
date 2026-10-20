@@ -98,3 +98,15 @@
 
 - **主进程的原生对话框**不在本次范围：`fsService.ts` 的「未检测到外部程序」提示（主进程无渲染树可用）与 `WebBrowserService.confirmPermission` 的**组外窗口罕见竞态兜底**（权限自绘闸需要主进程→渲染层闸口 IPC 才能覆盖，属独立改动）。
 - **`<input type="file">`** 保留原生（无主题化替代，OS 文件对话框本就是用户预期的系统交互）。
+
+## 6. 后续演进：固定锚点下拉的滚动关闭判据（2026-10-20 · 契约 444）
+
+**背景与判据（功能设计遗漏收口）**：`Select` 初版为避免 fixed 弹层与锚点脱节，在 window 捕获阶段监听 `scroll` 后一律关闭。该判据没有区分「滚动发生在触发钮祖先链上」与「页面其它独立滚动容器在滚动」——正文流式输出持续滚动聊天容器时，调试抽屉的「全部」筛选等无关下拉被误关；`SettingsVision` 的视觉模型多选弹层也存在同一实现。
+
+**落地实现**：
+
+- 新增共享 hook `src/renderer/src/hooks/useDismissOnAncestorScroll.ts`：仅在滚动目标包含触发钮（祖先容器 / 文档）或触发钮已卸载时关闭；弹层内部与无关容器滚动忽略。
+- `Select.tsx` 与 `SettingsVision.tsx` 接入同一 hook，禁止各弹层再写「见 scroll 即关」的第二份判据。
+- 回归测试锁两条边界：无关容器滚动保持打开；触发钮所在祖先容器滚动仍关闭。
+
+**验证**：`Select.test.tsx` 9 例 + `WebDebugDrawer.test.tsx` 33 例全绿；与 `WebBrowserPanel.popupFocus.test.tsx` 合并定向 48 例全绿。

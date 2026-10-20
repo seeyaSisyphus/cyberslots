@@ -205,6 +205,41 @@ describe('Select 主题化下拉', () => {
     expect(onChange).toHaveBeenCalledWith('a');
   });
 
+  it('无关容器滚动不关闭（正文流式输出自动滚动不得打断下拉）', async () => {
+    const host = await mount(
+      <Select value="a" onChange={() => {}}>
+        {OPTIONS}
+      </Select>,
+    );
+    await fire(combobox(host), 'click');
+    expect(combobox(host).getAttribute('aria-expanded')).toBe('true');
+
+    const chatScroller = document.createElement('div');
+    document.body.appendChild(chatScroller);
+    await act(async () => {
+      chatScroller.dispatchEvent(new Event('scroll'));
+    });
+
+    expect(combobox(host).getAttribute('aria-expanded')).toBe('true');
+    expect(snapshot(host).menu).not.toBeNull();
+  });
+
+  it('触发钮所在祖先容器滚动时仍关闭（锚点会随滚动移出原位）', async () => {
+    const host = await mount(
+      <Select value="a" onChange={() => {}}>
+        {OPTIONS}
+      </Select>,
+    );
+    await fire(combobox(host), 'click');
+    expect(combobox(host).getAttribute('aria-expanded')).toBe('true');
+
+    await act(async () => {
+      host.dispatchEvent(new Event('scroll'));
+    });
+    await settleMenu();
+    expect(snapshot(host).menu).toBeNull();
+  });
+
   it('片段与 IIFE 返回的条件选项都会被收集（设置页大量使用）', async () => {
     const host = await mount(
       <Select value="inherit" onChange={() => {}}>

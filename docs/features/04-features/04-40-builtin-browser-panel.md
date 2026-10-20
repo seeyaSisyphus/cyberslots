@@ -392,3 +392,15 @@ SGVsbG8gd29ybGQ…
 - **类型闸门不变**：`fileNavGuard` 仍是唯一类型判定，`file:` 导航无论来源都先过 `isBlockedFileNavigation` —— md / txt / 代码 / json / pdf / 目录照旧拦截并给出占位提示。
 
 **验证**：新增 `src/main/webbrowser/urlClassify.test.ts` 16 例，锁死「严格档不收裸路径 / 地址栏档收裸路径」分界及 `//host`、编码、后缀、`\\?\`、UNC 升级等边界；`npx vitest run --dir src/main/webbrowser` **17 文件 / 341 例全绿**；`npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes / test-policy）exit 0；Opus + Sonnet 双路对抗审核 0 阻断 / 0 主要，按审核修复 `\\?\` 前缀误切与 `%2F` 升级两个边界后复审。未跑全量（契约 417）。**待用户实测**：面板 / 弹窗地址栏输入 `/abs/path/a.html`、含空格或中文的绝对路径、`C:\work\a.html`、`\\server\share\a.html` 应直接加载；输入 `.md` 仍出现类型拦截提示；页面内 `window.open` 不因本次放宽获得裸路径解析。
+
+## 调试抽屉两行操作栏与下拉抗无关滚动（2026-10-20 · 契约 444）
+
+**背景与判据（功能优化 + 功能设计遗漏收口）**：用户反馈正文流式输出会让调试数据栏的「全部」筛选下拉自动收起，并要求检查同类竞态；随后给出目标线框，要求调试抽屉操作区改为两行。根因是固定锚点浮层把「任何 scroll」都当成锚点位移，以及调试抽屉单行操作区在窄面板下长期挤压搜索框。
+
+**落地实现**：
+
+- **共享滚动关闭判据（`src/renderer/src/hooks/useDismissOnAncestorScroll.ts`，新增）**：只有滚动目标为触发钮祖先容器 / 文档，或触发钮已卸载时才关闭；弹层内部滚动与无关容器滚动（聊天正文流式自动滚动等）一律忽略。`Select.tsx` 与 `SettingsVision.tsx` 的视觉模型多选弹层接入，所有主题化下拉共享同一判据。
+- **两行操作栏（`src/renderer/src/components/WebDebugDrawer.tsx`）**：第一行 `控制台 / 网络 / 存储 → 清空 → 筛选输入框`，第二行 `当前 Tab 筛选 → 保留日志 → 全选 → DOM 拾取 → 发送`；保留日志与全选从「更多」上移为常驻，网络专属「仅失败 / 隐藏预检」继续留在「更多」；「更多」浮层 top 按头部实际高度计算。
+- **附带纯 bug（不单列功能点）**：`WebBrowserPanel.tsx` 新建空白 tab 时，地址栏按 `activeTabId` 变化强制换源并清空，不再被「+」的聚焦时序卡住。
+
+**验证**：`WebBrowserPanel.popupFocus.test.tsx` + `Select.test.tsx` + `WebDebugDrawer.test.tsx` 定向 **48 例全绿**；新增与改动代码 oxlint 无新增诊断；未跑全量（契约 417）。**待用户实测**：流式输出期间「全部」下拉保持展开；调试抽屉两行顺序与常驻操作符合线框。
