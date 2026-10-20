@@ -47,6 +47,7 @@ import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
+import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
@@ -829,6 +830,12 @@ export class SessionManager {
     private readonly directUsage: DirectUsageRecorder,
   ) {
     this.userDataDir = app.getPath('userData');
+    // 回执台账的 host 全部晚绑定：attach() 在构造之后才设置 target，forward 也
+    // 会被测试替换（usageSeed/modelHeal/turnRetry 共 6 处 spy）。
+    this.remoteQueueAck = new RemoteQueueAckTracker({
+      isTargetUsable: () => !!this.target && !this.target.isDestroyed(),
+      send: (sessionId, event) => this.forward(sessionId, event),
+    });
     this.usageLedger = new UsageLedger(join(this.userDataDir, 'usage-ledger.json'));
     this.usageRollbackLedger = new UsageLedger(join(this.userDataDir, 'usage-rollback-ledger.json'));
     this.usageCheckpointLedger = new UsageLedger(join(this.userDataDir, 'usage-checkpoint-ledger.json'));
@@ -5974,60 +5981,25 @@ export class SessionManager {
     this.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
   }
 
-  /** 远程队列操作（enqueue/remove/move/steer）的渲染层回执台账：opId → 待命
-   *  Promise。ack 语义红线：session.enqueue 等 RPC 的 ok 必须代表「渲染层已实际
-   *  应用」（桌面队列是唯一权威：可见/outbox 落盘/回合结束派发），而非「事件已
-   *  转发」——16ms 合批窗口内渲染帧销毁会让 fire-and-forget 静默丢单，手机端
-   *  乐观 synced 镜像永远得不到纠正（用户消息无声丢失，与 undo 假成功同构）。 */
-  private remoteQueueOps = new Map<string, { settle: (ok: boolean) => void; timer: NodeJS.Timeout }>();
+  /** 远程队列回执台账（opId → 待命 Promise；ack 语义红线见 session/remoteQueueAckTracker）。 */
+  private readonly remoteQueueAck: RemoteQueueAckTracker;
 
-  /** 渲染层回执入口（remote:queue-op-ack IPC）：应用结果落定 RPC 应答。 */
+  /** 渲染层回执入口（remote:queue-op-ack IPC）→ RemoteQueueAckTracker.ack。 */
   ackRemoteQueueOp(opId: string, ok: boolean): void {
-    const pending = this.remoteQueueOps.get(opId);
-    if (!pending) return;
-    this.remoteQueueOps.delete(opId);
-    clearTimeout(pending.timer);
-    pending.settle(ok);
+    this.remoteQueueAck.ack(opId, ok);
   }
 
-  /** 转发远程队列指令并等待渲染层应用回执；渲染帧不可用/超时/应用失败均
-   *  reject，由 RPC 层转成错误码让手机端走本机兜底/对账（绝不假成功）。 */
+  /** 转发远程队列指令并等待渲染层应用回执（语义见 session/remoteQueueAckTracker）。 */
   private forwardRemoteQueueOp(
     sessionId: string,
     event: Extract<EngineEvent, { type: 'remote.enqueue' | 'remote.steer' | 'remote.remove' | 'remote.move' }>,
   ): Promise<boolean> {
-    return new Promise<boolean>((resolve, reject) => {
-      if (!this.target || this.target.isDestroyed()) {
-        reject(new Error('renderer unavailable'));
-        return;
-      }
-      const opId = randomUUID();
-      const timer = setTimeout(() => {
-        this.remoteQueueOps.delete(opId);
-        reject(new Error('renderer ack timeout'));
-      }, 5_000);
-      this.remoteQueueOps.set(opId, {
-        timer,
-        settle: (ok) => (ok ? resolve(true) : reject(new Error('renderer rejected'))),
-      });
-      this.forward(sessionId, { ...event, opId });
-    });
+    return this.remoteQueueAck.forward(sessionId, event);
   }
 
-  /** 合批被丢弃（渲染帧销毁/发送抛错）时立即失败其中的远程队列操作，
-   *  让 RPC 快速返回错误走手机端兜底，而不是干等 5s 超时。 */
+  /** 合批被丢弃时立即失败其中的远程队列操作（语义见 session/remoteQueueAckTracker）。 */
   private failDroppedRemoteOps(batch: EngineEventEnvelope[]): void {
-    for (const env of batch) {
-      const ev = env.event;
-      if ((ev.type === 'remote.enqueue' || ev.type === 'remote.steer' || ev.type === 'remote.remove' || ev.type === 'remote.move') && ev.opId) {
-        const pending = this.remoteQueueOps.get(ev.opId);
-        if (pending) {
-          this.remoteQueueOps.delete(ev.opId);
-          clearTimeout(pending.timer);
-          pending.settle(false);
-        }
-      }
-    }
+    this.remoteQueueAck.failDropped(batch);
   }
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO
