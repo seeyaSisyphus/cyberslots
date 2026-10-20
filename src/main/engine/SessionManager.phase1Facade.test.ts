@@ -11,6 +11,8 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { SessionMeta, ShadowRefusal } from '@shared/types';
+
 import { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -99,5 +101,46 @@ describe('Phase 1 门面 parity', () => {
     const sm = makeSM();
     expect(sm.turnElapsedFor('nope')).toBeUndefined();
     expect(sm.shadowRefusalFor('nope')).toBeNull();
+  });
+
+  it('已知会话：shadowRefusalFor 按 sessionId → cwd 解析并返回判拒；空 cwd 返回 null', () => {
+    const sm = makeSM();
+    const internals = sm as unknown as {
+      sessions: Map<
+        string,
+        { meta: SessionMeta; adapter: unknown; adapterLastUsedAt: number; bgAlive: number; bgPending: number }
+      >;
+      changes: { onShadowRefused?: (root: string, refusal: ShadowRefusal) => void };
+    };
+    const inject = (id: string, cwd: string): void => {
+      const meta = {
+        id,
+        engine: 'claude',
+        title: id,
+        cwd,
+        chatMode: 'chat',
+        modelId: 'deepseek-chat',
+        permissionMode: 'default',
+        planMode: false,
+        status: 'idle',
+        createdAt: 1,
+        updatedAt: 1,
+        pinned: false,
+      } as SessionMeta;
+      internals.sessions.set(id, {
+        meta,
+        adapter: { dispose: async () => undefined },
+        adapterLastUsedAt: Date.now(),
+        bgAlive: 0,
+        bgPending: 0,
+      });
+    };
+    inject('known', '/root-x');
+    inject('empty', '');
+    const refusal: ShadowRefusal = { reason: 'too-large', files: 1, bytes: 2 };
+    internals.changes.onShadowRefused!('/root-x', refusal);
+
+    expect(sm.shadowRefusalFor('known')).toEqual(refusal);
+    expect(sm.shadowRefusalFor('empty')).toBeNull();
   });
 });
