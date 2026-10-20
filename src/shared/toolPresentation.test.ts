@@ -62,14 +62,35 @@ describe('toolPresentationOf：固定分派顺序（顺序即优先级）', () =
     expect(toolPresentationOf(tool({ toolKind: 'other', title: '已压缩上下文：932k (93.2%) → 10.4k (1.0%)' }))).toBe('compact');
   });
 
-  it('task：kind / 工具名 / content.progress / 顶层 progress / 手机顶层 task', () => {
-    // 删掉任一侧（kind、name、content.progress、顶层 progress、task）→ 对应形态红。
+  it('task：kind / 工具名 / 结构化 progress / 手机顶层 task / bgWait', () => {
+    // 删掉任一侧（kind、name、结构化 progress、顶层 progress、task、bgWait）→ 对应形态红。
     expect(toolPresentationOf(tool({ toolKind: 'task' }))).toBe('task');
     expect(toolPresentationOf(tool({ toolKind: 'other', toolName: 'Task' }))).toBe('task');
-    expect(toolPresentationOf(tool({ content: { progress: {} } }))).toBe('task');
+    expect(toolPresentationOf(tool({ content: { progress: { transcript: [{}] } } }))).toBe('task');
     // 双载体之一：手机投影若把 progress 平铺在顶层（与 monitor/task 同款）。
-    expect(toolPresentationOf(tool({ toolKind: 'other', progress: {} }))).toBe('task');
+    expect(toolPresentationOf(tool({ toolKind: 'other', progress: { tail: ['x'] } }))).toBe('task');
     expect(toolPresentationOf(tool({ toolKind: 'other', task: {} }))).toBe('task');
+    // 后台任务等待卡（kimi TaskOutput）：无 toolKind，靠 content.bgWait 认 task 形态。
+    expect(toolPresentationOf(tool({ toolKind: undefined, toolName: 'TaskOutput', content: { bgWait: true } }))).toBe('task');
+  });
+
+  it('★ 裸 progress.line 不算 task（命令卡不得被流式进度行升级成任务卡）', () => {
+    // 还原「携带 progress 即 task」的旧判据（`!!msg.progress || !!msg.content?.progress`）
+    // → 以下断言全红。真实落库形态（2026-10-20 kimi 会话实测 17/17 张 Bash 卡）：
+    // 输出以 \n 结尾 ⇒ 末行提取恒为 ''；空数组 tail 同样不得算结构化。
+    expect(
+      toolPresentationOf(tool({ toolKind: 'execute', toolName: 'Bash', content: { command: 'ps -eo pid | grep x', progress: { line: '' } } })),
+    ).toBe('shell');
+    expect(
+      toolPresentationOf(tool({ toolKind: 'execute', toolName: 'Bash', content: { progress: { line: '', tail: [] } } })),
+    ).toBe('shell');
+    expect(toolPresentationOf(tool({ toolKind: 'execute', content: { progress: { line: '{"ok":true}' } } }))).toBe('shell');
+    // 顶层平铺载体同口径（空 line / 空对象都不算）。
+    expect(toolPresentationOf(tool({ toolKind: 'execute', progress: { line: '' } }))).toBe('shell');
+    expect(toolPresentationOf(tool({ toolKind: 'other', progress: {} }))).toBe('line');
+    // 空数组 / 空 transcript 不算；activity 在场才算结构化。
+    expect(toolPresentationOf(tool({ toolKind: 'other', content: { progress: { events: [], transcript: [] } } }))).toBe('line');
+    expect(toolPresentationOf(tool({ toolKind: 'other', content: { progress: { activity: { at: 1 } } } }))).toBe('task');
   });
 
   it('edit / shell / line 收尾', () => {

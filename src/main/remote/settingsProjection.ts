@@ -19,6 +19,7 @@ import type {
 } from '@shared/types';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
+import { toolPresentationOf } from '@shared/toolPresentation';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
 import type { RemoteSelectionRef } from '@shared/remote';
@@ -241,13 +242,14 @@ function toRemoteSkillProposals(
   };
 }
 
-/** UnifiedMessage(tool_call) → 手机子代理任务卡视图（桌面 MessageItem.isTaskTool
- *  同口径判定）：仅 task 类调用携带；结果摘要不在此处 —— 复用既有 detail 字段
- *  （桌面 TaskCard 的 summary 与 ToolLine 的展开正文同源 c.text）。 */
+/** UnifiedMessage(tool_call) → 手机子代理任务卡视图：仅 task 类调用携带，判定复用
+ *  `@shared/toolPresentation.toolPresentationOf`（双端 dispatch 同一份真源，本地不再
+ *  重复实现 —— 历史本地判据「携带 progress 即 task」过宽，kimi 给命令卡写的流式
+ *  `progress.line` 会把 Bash 卡误判成任务卡）；结果摘要不在此处 —— 复用既有 detail
+ *  字段（桌面 TaskCard 的 summary 与 ToolLine 的展开正文同源 c.text）。 */
 function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): RemoteTaskCardView | undefined {
   const c = raw.content;
-  const isTask = (raw.toolName ?? '').toLowerCase() === 'task' || raw.toolKind === 'task' || !!c?.progress;
-  if (!isTask) return undefined;
+  if (toolPresentationOf(raw) !== 'task') return undefined;
   // 三个大数组（events / tail / transcript）**终态且超阈值**时改按需下发（2026-09-26）：
   // 实测子代理密集会话（2986 条 / 28.83MB）的 `progress.transcript` 单项 18.49MB ——
   // 是独立于工具 detail 的第二大贡献项，只修 detail 会让这类会话依旧慢。

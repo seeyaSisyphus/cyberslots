@@ -59,10 +59,28 @@ export interface ToolPresentationView {
     skillProposals?: { items?: readonly unknown[] };
     images?: string[];
     background?: boolean;
+    /** 后台任务等待卡标记（kimi TaskOutput）：无 toolKind，靠它认 task 形态。 */
+    bgWait?: boolean;
   };
 }
 
 const itemsLength = (v: { items?: readonly unknown[] } | undefined): number => v?.items?.length ?? 0;
+
+/** 结构化过程判定：`transcript / events / tail` 任一非空数组、或 `activity` 在场。
+ *  裸 `line` 不算 —— kimi `tool.progress` 会给普通命令卡写流式末行（输出以 \n
+ *  结尾时落库恒为 `{line: ''}`），若认 line 为 task 依据，命令卡会被误判成
+ *  子代理任务卡（双端大卡，2026-10-20 用户报障实测：某 kimi 会话 17/17 张
+ *  Bash 卡全中招）。空数组同样不算（真实落库存在 `{line:'', tail:[]}`）。 */
+function hasStructuredProgress(p: unknown): boolean {
+  if (!p || typeof p !== 'object') return false;
+  const v = p as { transcript?: unknown; events?: unknown; tail?: unknown; activity?: unknown };
+  return (
+    (Array.isArray(v.transcript) && v.transcript.length > 0) ||
+    (Array.isArray(v.events) && v.events.length > 0) ||
+    (Array.isArray(v.tail) && v.tail.length > 0) ||
+    v.activity != null
+  );
+}
 
 /**
  * 呈现分派（**固定顺序即优先级**，同时命中多类时取第一个）：
@@ -89,9 +107,12 @@ export function toolPresentationOf(msg: ToolPresentationView): ToolPresentation 
   if (
     msg.toolKind === 'task' ||
     name === 'task' ||
+    // 等待卡无 toolKind、靠标记认 task 形态（kimi TaskOutput，content.bgWait）。
+    !!msg.content?.bgWait ||
+    // 结构化过程才算 task；裸 progress.line 不算（见 hasStructuredProgress 注释）。
     // 双载体：桌面在 content.progress，手机投影可能平铺在顶层（与 monitor/task 同款）。
-    !!msg.progress ||
-    !!msg.content?.progress ||
+    hasStructuredProgress(msg.progress) ||
+    hasStructuredProgress(msg.content?.progress) ||
     !!msg.task
   ) {
     return 'task';

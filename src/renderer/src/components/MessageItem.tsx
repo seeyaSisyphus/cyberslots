@@ -2037,9 +2037,10 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 不是结论，被抑制会让用户看不到「已派发」。
   const summaryRedundant = !c?.receipt && isSummaryRedundantByTranscript(summary, transcript);
   const sub = c?.subagent;
-  // 后台任务等待卡：引擎「等后台任务」调用因带 progress 行而套用本卡外观
-  // （见 @shared/toolPresentation 的 task 判定 —— 携带 progress 即 task），但它不是
-  // 子代理 —— 卡头换沙漏且不显子代理星环（源 content.bgWait）。
+  // 后台任务等待卡：引擎「等后台任务」调用靠 `content.bgWait` 标记套用本卡外观
+  // （见 @shared/toolPresentation 的 task 判定 —— 裸 progress.line 不算 task，
+  // 否则命令卡的流式进度行会把它误升级成任务卡），但它不是子代理 —— 卡头换沙漏
+  // 且不显子代理星环。
   const wait = c?.bgWait === true;
   // 执行态微标（唯一判据在 @shared/taskExecBadge，与手机端共用同一份源码）：运行中才有标；
   // 结束一律清标、不留痕（用户裁定 2026-09-22）；detached = 引擎无逐任务终态事件。

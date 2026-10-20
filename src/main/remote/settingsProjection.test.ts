@@ -422,6 +422,41 @@ describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调�
     expect(plain.task?.wait).toBeUndefined();
   });
 
+  it('★ 裸 progress.line 不挂 task 视图（命令卡的流式末行不得升级成任务卡）', () => {
+    // 还原旧的本地判据 `!!c?.progress`（或任何与共享分类不同源、认 line 的判据）
+    // → 首条断言红。真实落库形态（2026-10-20 kimi 会话实测）：Bash 卡恒带
+    // `progress: { line: '' }`（输出以 \n 结尾 ⇒ 末行提取为空串）。
+    const bash = toRemoteMessages([
+      toolMsg({
+        toolKind: 'execute',
+        toolName: 'Bash',
+        title: 'ps -eo pid,ppid,lstart,cmd | grep -i qoder',
+        content: { command: 'ps -eo pid,ppid,lstart,cmd | grep -i qoder', text: '1363 1318 …', progress: { line: '' } },
+      }),
+    ])[0];
+    if (!bash || bash.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(bash.task).toBeUndefined();
+    // 空数组同样不算结构化过程。
+    const emptyTail = toRemoteMessages([
+      toolMsg({ toolKind: 'execute', content: { progress: { line: '', tail: [] } } }),
+    ])[0];
+    if (!emptyTail || emptyTail.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(emptyTail.task).toBeUndefined();
+    // 结构化过程（transcript 非空）仍挂 task 视图 —— 防把门收死（能红自检：
+    // 把 isTask 改成恒 false → 本断言红）。
+    const sub = toRemoteMessages([
+      toolMsg({ toolKind: 'execute', content: { progress: { transcript: [{ seq: 0, kind: 'text' as const, text: 'x', ts: 0 }] } } }),
+    ])[0];
+    if (!sub || sub.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(sub.task).toBeDefined();
+    // 等待卡（bgWait）无 toolKind 也挂 task 视图。
+    const wait = toRemoteMessages([
+      toolMsg({ toolKind: undefined, toolName: 'TaskOutput', content: { bgWait: true } }),
+    ])[0];
+    if (!wait || wait.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(wait.task?.wait).toBe(true);
+  });
+
   it('事件全量下发（旧 slice(-50) 已删）且标题/详情逐字全文', () => {
     // 旧口径：只留尾部 50 条（ev-10 起），title/detail 各截 200 字加 `…`。
     // 手机端没有向前翻页能力 ⇒ 被砍的 50 条之外永远拿不回来，故条数与内容都不再砍。
