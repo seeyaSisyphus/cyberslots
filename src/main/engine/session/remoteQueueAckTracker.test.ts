@@ -61,10 +61,11 @@ describe('RemoteQueueAckTracker', () => {
     let seq = 0;
     const tracker = new RemoteQueueAckTracker({ isTargetUsable: () => true, send, newId: () => `op-${++seq}` });
 
-    tracker.forward('s1', { type: 'remote.enqueue', text: 'a', clientId: 'c1' });
-    tracker.forward('s2', { type: 'remote.steer', id: 'q1', text: 'b' });
-    tracker.forward('s3', { type: 'remote.remove', id: 'q2' });
-    tracker.forward('s4', { type: 'remote.move', id: 'q3', to: 2 });
+    // 本用例只验证事件原样转发；Promise 由后续 ack/超时路径结算，这里显式丢弃。
+    void tracker.forward('s1', { type: 'remote.enqueue', text: 'a', clientId: 'c1' });
+    void tracker.forward('s2', { type: 'remote.steer', id: 'q1', text: 'b' });
+    void tracker.forward('s3', { type: 'remote.remove', id: 'q2' });
+    void tracker.forward('s4', { type: 'remote.move', id: 'q3', to: 2 });
 
     expect(send.mock.calls).toEqual([
       ['s1', { type: 'remote.enqueue', text: 'a', clientId: 'c1', opId: 'op-1' }],
