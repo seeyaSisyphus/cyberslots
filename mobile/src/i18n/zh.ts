@@ -331,6 +331,7 @@ export const zh: MobileTranslations = {
   workflowProcessMissing: '执行过程记录已被清理。',
   workflowProcessUnavailable: '本次未获得执行过程记录。',
   workflowProcessTooLarge: '执行过程记录过大，仅展示尾部最近内容。',
+  subagentFullHistoryUnavailableLive: '完整历史暂不可用，显示最近过程。',
   workflowCached: '复用结果',
   workflowDescLabel: '工作流说明',
   toolBodyUnavailable: '正文取回失败，点按重试',
@@ -1435,4 +1436,5 @@ export const zh: MobileTranslations = {
   bgRailExpand: '展开后台任务',
   bgRailCollapse: '收起后台任务',
   bgRailDismissToast: '后台任务已隐藏，有变化时会自动出现',
+  bgRailDismissHint: '隐藏这条后台任务栏（任务有变化后自动恢复）',
 };

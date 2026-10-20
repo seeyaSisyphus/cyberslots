@@ -1,0 +1,196 @@
+// @vitest-environment jsdom
+/**
+ * BackgroundRail 组件测试：图标对齐、隐藏悬浮与 Tip、右侧对齐守卫与折叠展开。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type { BackgroundTaskView } from '@shared/backgroundTask';
+import { BackgroundRail, type BackgroundRailData } from './BackgroundRail';
+import { useChatStore } from '../store/chatStore';
+
+if (typeof window !== 'undefined' && !window.matchMedia) {
+  window.matchMedia = (query: string): MediaQueryList =>
+    ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }) as MediaQueryList;
+}
+
+const SID = 's-bg-rail-test';
+
+const sampleTasks: BackgroundTaskView[] = [
+  {
+    id: 'task-1',
+    engine: 'claude',
+    kind: 'subagent',
+    status: 'running',
+    title: 'subagent working on tests',
+    startedAt: Date.now() - 5000,
+    updatedAt: Date.now(),
+    elapsedMs: 5000,
+    eventCount: 4,
+    cancellable: false,
+    tracking: 'detached',
+    source: 'engine',
+    link: { messageId: 'msg-1' },
+  },
+  {
+    id: 'task-2',
+    engine: 'claude',
+    kind: 'terminal',
+    status: 'running',
+    title: 'npm run build',
+    startedAt: Date.now() - 10000,
+    updatedAt: Date.now(),
+    elapsedMs: 10000,
+    eventCount: 8,
+    cancellable: false,
+    tracking: 'detached',
+    source: 'engine',
+    progressText: 'building...',
+  },
+];
+
+const railData: BackgroundRailData = {
+  tasks: sampleTasks,
+  signature: 'sig-test-1',
+  source: 'native',
+};
+describe('BackgroundRail 对齐、隐藏与展开测试', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    useChatStore.setState({
+      settings: { language: 'zh' } as never,
+      sessions: [{ id: SID, status: 'running', title: 't', cwd: '/workspace', engine: 'claude' } as never],
+      ui: { [SID]: { backgroundTasks: { generation: 1, tasks: sampleTasks } } } as never,
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('外层带有 group，且主行和展开行右侧均具有 pr-8 对齐守卫', async () => {
+    await act(async () => {
+      root.render(<BackgroundRail sessionId={SID} data={railData} />);
+    });
+
+    const outer = host.firstElementChild as HTMLElement;
+    expect(outer.className).toContain('group');
+
+    // 主行
+    const mainRow = outer.querySelector('.relative') as HTMLElement;
+    expect(mainRow).not.toBeNull();
+    expect(mainRow.className).toContain('pr-8');
+
+    // 点击展开
+    const expandBtn = mainRow.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
+    expect(expandBtn).not.toBeNull();
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    // 展开行也有 pr-8
+    const taskButtons = outer.querySelectorAll('button.text-left');
+    expect(taskButtons.length).toBeGreaterThan(1);
+    const subRowBtn = taskButtons[1] as HTMLElement;
+    expect(subRowBtn.className).toContain('pr-8');
+  });
+
+  it('主行图标与展开行的子代理图标槽均具备 h-4 w-4 居中对齐结构', async () => {
+    await act(async () => {
+      root.render(<BackgroundRail sessionId={SID} data={railData} />);
+    });
+
+    const expandBtn = host.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    // 主行图标槽
+    const mainIconSpan = host.querySelector('.relative button span.shrink-0') as HTMLElement;
+    expect(mainIconSpan.className).toContain('h-4');
+    expect(mainIconSpan.className).toContain('w-4');
+    expect(mainIconSpan.className).toContain('items-center');
+    expect(mainIconSpan.className).toContain('justify-center');
+
+    // 展开行任务图标槽（各子任务第一项图标）
+    const subtaskIconSpans = host.querySelectorAll('button.text-left span.h-4.w-4');
+    expect(subtaskIconSpans.length).toBe(3); // 1 个主行 + 2 个展开行
+    for (const span of subtaskIconSpans) {
+      expect(span.className).toContain('h-4');
+      expect(span.className).toContain('w-4');
+      expect(span.className).toContain('items-center');
+      expect(span.className).toContain('justify-center');
+    }
+  });
+
+  it('隐藏按钮具备绝对定位与悬浮 opacity-0 样式，并配置 Tip 提示', async () => {
+    await act(async () => {
+      root.render(<BackgroundRail sessionId={SID} data={railData} />);
+    });
+
+    const dismissBtn = host.querySelector('button[aria-label="隐藏这条后台任务栏（任务有变化后自动恢复）"]') as HTMLButtonElement;
+    expect(dismissBtn).not.toBeNull();
+    expect(dismissBtn.className).toContain('absolute');
+    expect(dismissBtn.className).toContain('right-1');
+    expect(dismissBtn.className).toContain('opacity-0');
+    expect(dismissBtn.className).toContain('group-hover:opacity-100');
+
+    // 点击隐藏触发 store 更新
+    await act(async () => {
+      dismissBtn.click();
+    });
+
+    const state = useChatStore.getState();
+    expect(state.ui[SID]?.backgroundRailDismissed).toBe('sig-test-1');
+  });
+
+  it('主行和展开行的数据排布顺序均为：事件数在耗时之前，最后是 Chevron', async () => {
+    await act(async () => {
+      root.render(<BackgroundRail sessionId={SID} data={railData} />);
+    });
+
+    const expandBtn = host.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    // 主行按钮各子项顺序：标题 -> 8 事件 -> 耗时 -> Chevron
+    const mainChildren = Array.from(expandBtn.children);
+    const mainEventIdx = mainChildren.findIndex((el) => el.textContent?.includes('8 事件'));
+    const mainElapsedIdx = mainChildren.findIndex((el) => /\d+(\.\d+)?s/.test(el.textContent ?? ''));
+    expect(mainEventIdx).toBeGreaterThan(-1);
+    expect(mainElapsedIdx).toBeGreaterThan(-1);
+    expect(mainEventIdx).toBeLessThan(mainElapsedIdx);
+
+    // 展开行的子任务 1 顺序：类别徽标 -> 标题 -> 4 事件 -> 耗时 -> ChevronRight
+    const subBtn = host.querySelectorAll('button.text-left')[1] as HTMLButtonElement;
+    const subChildren = Array.from(subBtn.children);
+    const subEventIdx = subChildren.findIndex((el) => el.textContent?.includes('4 事件'));
+    const subElapsedIdx = subChildren.findIndex((el) => /\d+(\.\d+)?s/.test(el.textContent ?? ''));
+    expect(subEventIdx).toBeGreaterThan(-1);
+    expect(subElapsedIdx).toBeGreaterThan(-1);
+    expect(subEventIdx).toBeLessThan(subElapsedIdx);
+
+    // 展开行的 ChevronRight 图标存在且尺寸为 12
+    const chevronRights = host.querySelectorAll('svg.lucide-chevron-right');
+    expect(chevronRights.length).toBe(2);
+  });
+});

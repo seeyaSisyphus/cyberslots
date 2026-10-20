@@ -27,6 +27,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { Tip } from './Tip';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
 const EMPTY_TASKS: BackgroundTaskView[] = [];
@@ -161,8 +162,10 @@ export function BackgroundRail({
   };
 
   return (
-    <div className="border-b border-line bg-bg-panel">
-      <div className="flex items-center gap-2 px-3 py-1.5">
+    <div className="group border-b border-line bg-bg-panel">
+      {/* pr-8 (32px) 为右侧 EyeOff 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
+          各类行条右侧对齐贯通，勿改）。 */}
+      <div className="relative flex items-center py-1.5 pl-3 pr-8 text-[12px]">
         <button
           onClick={() => setOpen((v) => !v)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
@@ -178,14 +181,14 @@ export function BackgroundRail({
             </span>
           )}
           <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-faint">{current.title}</span>
-          {currentElapsed != null && (
-            <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
-              {fmtDurationShort(currentElapsed)}
-            </span>
-          )}
           {current.eventCount != null && (
             <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
               {t('bgRailEvents', { n: current.eventCount })}
+            </span>
+          )}
+          {currentElapsed != null && (
+            <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
+              {fmtDurationShort(currentElapsed)}
             </span>
           )}
           <ChevronDown
@@ -193,17 +196,19 @@ export function BackgroundRail({
             className={`shrink-0 self-center text-ink-faint transition-transform ${open ? 'rotate-180' : ''}`}
           />
         </button>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            dismissBackgroundRail(sessionId, data.signature);
-          }}
-          aria-label={t('bgRailHide')}
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint transition hover:bg-bg-hover/60 hover:text-ink"
-        >
-          <EyeOff size={12} />
-        </button>
+        <Tip content={t('bgRailDismissHint')}>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              dismissBackgroundRail(sessionId, data.signature);
+            }}
+            aria-label={t('bgRailDismissHint')}
+            className="absolute right-1 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
+          >
+            <EyeOff size={12} />
+          </button>
+        </Tip>
       </div>
 
       <CollapsibleGroup expanded={open}>
@@ -223,9 +228,11 @@ export function BackgroundRail({
                     }
                     setDetailId((prev) => (prev === task.id ? null : task.id));
                   }}
-                  className="flex w-full items-center gap-2 px-3 py-0.5 text-left transition hover:bg-bg-hover/50"
+                  className="flex w-full items-center gap-2 py-0.5 pl-3 pr-8 text-left transition hover:bg-bg-hover/50"
                 >
-                  <span className="flex w-3 shrink-0 justify-center text-accent/80">{kindIcon(task.kind)}</span>
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center text-accent/80">
+                    {kindIcon(task.kind)}
+                  </span>
                   <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10px] leading-[15px] text-ink-faint">
                     {kindLabel(task.kind, t)}
                   </span>
@@ -241,14 +248,14 @@ export function BackgroundRail({
                     </span>
                   )}
                   <ChevronRight
-                    size={11}
+                    size={12}
                     className={`shrink-0 text-ink-faint transition-transform ${
                       !messageId && hasDetail && detailOpen ? 'rotate-90' : ''
                     }`}
                   />
                 </button>
                 {!messageId && detailOpen && hasDetail && (
-                  <div className="space-y-0.5 px-3 pb-1 pl-[3.25rem] text-[11px] leading-[16px] text-ink-faint">
+                  <div className="space-y-0.5 pb-1 pl-[3.25rem] pr-8 text-[11px] leading-[16px] text-ink-faint">
                     {task.progressText != null && <div className="break-words">{task.progressText}</div>}
                     {task.lastEvent != null && (
                       <div className="break-words font-mono text-[10.5px]">{task.lastEvent}</div>

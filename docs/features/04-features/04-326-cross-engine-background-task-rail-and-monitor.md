@@ -81,3 +81,15 @@
 - **事件与回执（`ClaudeAdapter.ts`）** —— 监控事件 upsert **不带 `status:'in_progress'`**（重复 in_progress 会被 SessionManager 当成新工具开始、清空回合正文累计），并带 `background:true` 让 outputDuration 不把事件帧当 LLM 调用边界；终态/取消卡显式 `background:false` 翻回。终态可能早于派发回执：登记 `bgReceiptTombstones`，迟到回执不把 canceled/failed 翻成 completed。「唯一在跑」兜底**仅当 wire 完全不带 id** 时生效（带 id 但映射已删时不得把 A 的事件挂到 B）。
 - **跨端投影（`settingsProjection.ts` / `shared/remote.ts` / `mobile/.../TurnParts.tsx`）** —— 远端 `RemoteMonitorView` 只下发主进程算好的 `elapsedMs`（运行中按主进程时钟外推，终态由适配器定格），**`startedAt` 从类型与投影移除**（契约 347，禁止手机时钟减主进程时间戳）；事件尾部原样下发适配器已有界的 50 条，不再裁成 20 条/2k 字符（数据层不截断）；手机端 Monitor 复制按钮补齐 `h-7 w-7` 触控目标。
 - **验证** —— `ClaudeAdapter.monitor.test.ts` 21 例、`ClaudeAdapter.toolProgress.test.ts` 17 例、`backgroundLedger.test.ts` 全绿；`settingsProjection.test.ts` 新增「startedAt 不下发 / 终态定格 / 事件原样」3 例；`npm run typecheck` 三配置通过。**已知限制**：Monitor 若始终没有 `task_notification`，账本 `alive` 会保留到进程重建（回合完成/队列已不受影响，但空闲回收不会回收该引擎）；未加本地过期定时器，因为 `persistent` 型监控可能合法地跑过 `timeout_ms`，误杀风险更高。
+
+## 十、桌面端 UI 对齐与悬浮隐藏规范收口（2026-10-20，契约 441）
+
+针对真机实测发现的后台任务横条（`BackgroundRail`）三处视觉排版与交互遗漏进行收口：
+
+1. **左侧图标同轴居中对齐**：总行 Loading 图标槽为 `w-4 h-4`（16px 居中），在 `pl-3`（12px）下图标中心 X 轴为 20px；展开行子任务图标原为 `w-3`（12px）且缺居中容器，图标中心在 18px，不仅左偏 2px 且 13px SVG 发生溢出。收口后展开行子任务图标外层统一升级为 `flex h-4 w-4 shrink-0 items-center justify-center`，两层图标中心严格垂直同轴重合在 20px 轴线上。
+2. **隐藏按钮悬浮显现与 Tip 提示**：原隐藏按钮（`EyeOff`）直接常驻文档流末尾。按 TopRails 全仓统一范式（契约 441）重构：外层容器增加 `group`，主行右侧预留 `pr-8`（32px）绝对定位槽，按钮改为 `absolute right-1 top-1/2 -translate-y-1/2 grid h-6 w-6 place-items-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100`；接入 `<Tip content={t('bgRailDismissHint')}>`，i18n 新增 `bgRailDismissHint`（桌面与手机四处齐备，契约 206），向用户明确说明「隐藏这条后台任务栏（任务有变化后自动恢复）」。
+3. **展开行右侧对齐守卫与视觉留白设计**：
+   - 展开行右侧同样预留 `pr-8`（32px）对齐守卫，展开项下钻箭头（`ChevronRight`）与总行折叠箭头（`ChevronDown`）在右侧第 32px 网格线上垂直同列贯通，彻底消灭右边缘参差不齐。
+   - 展开行内容避开右上角 32px 区域，鼠标悬停整个 Rail 浮显 `EyeOff` 按钮时不会发生遮挡冲突。
+   - 数据排布次序归一：修正原先总行（耗时在事件数前）与展开行（事件数在耗时前）的顺序颠倒，两行统一为 `[标题 / flex-1]` → `[事件数]` → `[耗时时间]` → `[Chevron 箭头]`。
+4. **验证**：新增 `BackgroundRail.test.tsx` 4 个用例全绿；`npm run typecheck:mobile` 通过，web 端相关改动无类型错误。

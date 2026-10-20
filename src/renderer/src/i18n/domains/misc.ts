@@ -176,6 +176,7 @@ export const zh = {
   workflowProcessMissing: "执行过程记录已被清理（引擎侧转录文件不存在）。",
   workflowProcessUnavailable: "本次未获得执行过程记录（引擎侧记录读取失败）。",
   workflowProcessTooLarge: "执行过程记录过大，仅展示尾部最近内容。",
+  subagentFullHistoryUnavailableLive: "完整历史暂不可用，显示最近过程。",
   workflowCached: "复用结果",
   workflowCachedTip: "本次未重新执行，直接复用已保存的结果（不消耗 token）",
   workflowDescLabel: "工作流说明",
@@ -354,6 +355,7 @@ export const zh = {
   bgRailExpand: "展开后台任务",
   bgRailCollapse: "收起后台任务",
   bgRailHide: "隐藏后台任务",
+  bgRailDismissHint: "隐藏这条后台任务栏（任务有变化后自动恢复）",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -529,6 +531,7 @@ export const en: Record<keyof typeof zh, string> = {
   workflowProcessMissing: "Process log was cleaned up (engine transcript file not found).",
   workflowProcessUnavailable: "No process log available (engine log could not be read).",
   workflowProcessTooLarge: "Process log is very large; showing only the most recent tail.",
+  subagentFullHistoryUnavailableLive: "Full history is unavailable; showing recent activity.",
   workflowCached: "reused",
   workflowCachedTip: "Not re-run this time; reusing a saved result (no tokens spent)",
   workflowDescLabel: "Workflow description",
@@ -707,4 +710,5 @@ export const en: Record<keyof typeof zh, string> = {
   bgRailExpand: "Expand background tasks",
   bgRailCollapse: "Collapse background tasks",
   bgRailHide: "Hide background tasks",
+  bgRailDismissHint: "Hide this background task bar (reappears when tasks change)",
 };

@@ -342,6 +342,7 @@ export interface MobileTranslations {
   workflowProcessMissing: string;
   workflowProcessUnavailable: string;
   workflowProcessTooLarge: string;
+  subagentFullHistoryUnavailableLive: string;
   workflowCached: string;
   workflowDescLabel: string;
   /** 工具正文按需取回失败（detailDeferred）时的行尾占位；点按重试。 */
@@ -1456,6 +1457,7 @@ export interface MobileTranslations {
   bgRailExpand: string;
   bgRailCollapse: string;
   bgRailDismissToast: string;
+  bgRailDismissHint: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

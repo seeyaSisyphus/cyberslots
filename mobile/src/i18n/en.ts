@@ -331,6 +331,7 @@ export const en: MobileTranslations = {
   workflowProcessMissing: 'Process log was cleaned up.',
   workflowProcessUnavailable: 'No process log available.',
   workflowProcessTooLarge: 'Process log is very large; showing only the most recent tail.',
+  subagentFullHistoryUnavailableLive: 'Full history is unavailable; showing recent activity.',
   workflowCached: 'reused',
   workflowDescLabel: 'Workflow description',
   toolBodyUnavailable: 'Body unavailable — tap to retry',
@@ -1432,4 +1433,5 @@ export const en: MobileTranslations = {
   bgRailExpand: 'Expand background tasks',
   bgRailCollapse: 'Collapse background tasks',
   bgRailDismissToast: 'Background tasks hidden; they reappear when something changes',
+  bgRailDismissHint: 'Hide this background task bar (reappears when tasks change)',
 };
