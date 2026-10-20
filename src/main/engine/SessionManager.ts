@@ -37,7 +37,7 @@ import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
 import { isImplausibleContextUsed, usageSeedFromMessages } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -50,6 +50,7 @@ import { ChangeTracker } from './changeTracker';
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
+import { ShadowGitGuard } from './session/shadowGitGuard';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
@@ -130,9 +131,6 @@ import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBi
 import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
 import { buildDshTranscript } from './dsh/dshTranscript';
-
-/** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
-const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** dsh 子代理转录的快照消息窗口。服务端缺省 50 条，实测会让 55/104 个 workflow 成员
  *  丢掉派发任务书（任务书在子会话首条，窗口只截尾部）；500 条实测 104/104 取全。
@@ -862,11 +860,20 @@ export class SessionManager {
       confirm: (cwd) => this.kimiTrustConfirm(cwd),
     });
     this.sweepWorktreeWorkspaceEntities();
+    // 影子 git 判拒/维护的 host 全部晚绑定：sessions 表在构造后填充，forward 也会
+    // 被测试替换；userDataDir 现取，与旧实现 marker 路径语义一致。
+    this.shadowGuard = new ShadowGitGuard({
+      listSessions: () => [...this.sessions.values()].map((s) => ({ id: s.meta.id, cwd: s.meta.cwd })),
+      forward: (sessionId, event) => this.forward(sessionId, event),
+      sweepShadow: (liveRoots) => this.changes.sweepShadow(liveRoots),
+      gcShadow: (root, keepSessionIds) => this.changes.gcShadow(root, keepSessionIds),
+      userDataDir: () => app.getPath('userData'),
+    });
     // 影子 git 容量闸门：阈值同步 + 判拒会话公告（防整盘 cwd 把 userData 所在盘塞满）。
     // settings 无订阅机制，阈值运行期改动最迟下次启动生效。
     this.changes.setLimits(this.settings.get().shadowGit);
-    this.changes.onShadowRefused = (root, refusal) => this.publishShadowRefusal(root, refusal);
-    this.changes.onShadowRecovered = (root) => this.clearShadowRefusal(root);
+    this.changes.onShadowRefused = (root, refusal) => this.shadowGuard.publishRefusal(root, refusal);
+    this.changes.onShadowRecovered = (root) => this.shadowGuard.clearRefusal(root);
   }
 
   /** 共享 server 引擎的全局子代理配置接线（组合根调用一次，早于任何 spawn）。
@@ -7113,111 +7120,21 @@ export class SessionManager {
 
   // ------------------------------------------------------- shadow-git 维护
 
-  /** root → 已广播的判拒（进程内；判拒本身由 ShadowGit 记忆，这里只做
-   *  「状态变化才广播」的去重，避免每次 ensure 命中都刷事件）。 */
-  private readonly shadowRefusalByRoot = new Map<string, ShadowRefusal>();
-
-  /** 影子 git 容量闸门判拒：**工作区级能力状态**，不是对话事件 —— 广播瞬态
-   *  事件（渲染层行条）+ 供远程 runtime 投影/渲染层重连后补拉，绝不写进
-   *  消息流。旧实现往每个同 root 会话的消息流里塞系统公告，去重集合是进程内
-   *  Set，于是每次启动都重刷一遍同一段话（本机实测单会话最多堆 4 条、14 个
-   *  会话受影响，观感即「每条回答下面都跟一段影子 git 警告」）。 */
-  private publishShadowRefusal(root: string, refusal: ShadowRefusal): void {
-    const prev = this.shadowRefusalByRoot.get(root);
-    const same =
-      prev?.reason === refusal.reason && prev?.files === refusal.files && prev?.bytes === refusal.bytes;
-    this.shadowRefusalByRoot.set(root, refusal);
-    if (same) return;
-    for (const s of this.sessions.values()) {
-      if (s.meta.cwd !== root) continue;
-      this.forward(s.meta.id, { type: 'session.shadowRefusal', refusal });
-    }
-  }
+  /** 影子 git 判拒状态 + 容量维护（判拒去重、单飞、7 天 gc 节流与 marker 语义
+   *  见 session/shadowGitGuard.ts）。判拒是**工作区级能力状态**，不是对话事件 ——
+   *  只广播瞬态事件，绝不写进消息流。 */
+  private readonly shadowGuard: ShadowGitGuard;
 
   /** 会话所属工作区的判拒状态（null = 未拒用 / 尚未探测）。渲染层行条与手机端
    *  runtime 投影的同一真源：进程内记忆，重启后首次快照探测时重新学习。 */
   shadowRefusalFor(sessionId: string): ShadowRefusal | null {
     const cwd = this.sessions.get(sessionId)?.meta.cwd;
     if (!cwd) return null;
-    return this.shadowRefusalByRoot.get(cwd) ?? null;
+    return this.shadowGuard.refusalForCwd(cwd);
   }
-
-  /** 瞬时判拒（scan-timeout）已恢复：**清记忆并广播**，否则行条与手机 pill 会
-   *  永久停在「稍后自动恢复」这句不再为真的话上（2026-09-29 审核 A1/B3 独立指出）。
-   *  与 publishShadowRefusal 对称：只动工作区级状态，绝不写消息流。 */
-  private clearShadowRefusal(root: string): void {
-    if (!this.shadowRefusalByRoot.delete(root)) return; // 本来就没记 → 无需广播
-    for (const s of this.sessions.values()) {
-      if (s.meta.cwd !== root) continue;
-      this.forward(s.meta.id, { type: 'session.shadowRefusal', refusal: null });
-    }
-  }
-
-  /** 单飞句柄：启动延迟任务与设置页手动按钮共用，防并发重入。 */
-  private shadowMaintInFlight: Promise<ShadowMaintResult> | null = null;
 
   shadowMaintenance(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
-    if (this.shadowMaintInFlight) return this.shadowMaintInFlight;
-    const p = this.runShadowMaintenance(mode).finally(() => {
-      this.shadowMaintInFlight = null;
-    });
-    this.shadowMaintInFlight = p;
-    return p;
-  }
-
-  /**
-   * shadow-git 维护：孤儿仓库 + 陈旧 tmp_pack 垃圾清扫（每次都做）；安全 gc
-   * 按模式触发（'gc' 强制 / 'startup' 距上次 >7 天；'clean' 不做）。活引用
-   * = 现存全部会话 meta 的 cwd（含归档/赛马角色会话；chat 模式 cwd='' 不算）。
-   */
-  private async runShadowMaintenance(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
-    const byRoot = new Map<string, string[]>();
-    for (const s of this.sessions.values()) {
-      const cwd = s.meta.cwd;
-      if (!cwd) continue;
-      const ids = byRoot.get(cwd) ?? [];
-      ids.push(s.meta.id);
-      byRoot.set(cwd, ids);
-    }
-    const clean = await this.changes.sweepShadow(new Set(byRoot.keys()));
-    let gc: ShadowGcResult | null = null;
-    const due = Date.now() - this.readShadowGcMarker() > SHADOW_GC_INTERVAL_MS;
-    if (mode === 'gc' || (mode === 'startup' && due)) {
-      gc = { repos: 0, beforeBytes: 0, afterBytes: 0 };
-      for (const [root, ids] of byRoot) {
-        const r = await this.changes.gcShadow(root, ids);
-        if (r) {
-          gc.repos++;
-          gc.beforeBytes += r.beforeBytes;
-          gc.afterBytes += r.afterBytes;
-        }
-      }
-      this.writeShadowGcMarker();
-      log.info('session', 'shadow-git gc finished', { mode, repos: gc.repos, beforeBytes: gc.beforeBytes, afterBytes: gc.afterBytes });
-    }
-    return { clean, gc };
-  }
-
-  private shadowGcMarkerFile(): string {
-    return join(app.getPath('userData'), 'shadow-git', 'maintenance.json');
-  }
-
-  private readShadowGcMarker(): number {
-    try {
-      const j = JSON.parse(readFileSync(this.shadowGcMarkerFile(), 'utf8')) as { lastGc?: unknown };
-      return typeof j.lastGc === 'number' ? j.lastGc : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  private writeShadowGcMarker(): void {
-    try {
-      mkdirSync(join(app.getPath('userData'), 'shadow-git'), { recursive: true });
-      writeJsonAtomicSync(this.shadowGcMarkerFile(), { lastGc: Date.now() });
-    } catch {
-      /* best effort */
-    }
+    return this.shadowGuard.maintenance(mode);
   }
 
   // -------------------------------------------------- message persistence
