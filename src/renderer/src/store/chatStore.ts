@@ -5793,7 +5793,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
             attempt: event.attempts,
             maxAttempts,
             phase: 'exhausted',
-            message: event.message,
+            message: event.message ?? '',
           },
         },
       }));
