@@ -171,3 +171,96 @@ const towerBusy = useChatStore(A) || (useChatStore(B) > 0);
 2. 桌面与手机端展开行条 → 三分组、计数胶囊、任务进度、新鲜度齐备；行内 `M1` / `0/6` 与标题、状态落在**同一条水平线**；行数超限触发纵向滚动时，右侧状态文字与滚动条之间具备 8px+ 留白间距，不再挨上贴边。
 3. 手机端 ＋ 菜单出现「塔」开关行 → 点开应弹确认框（**确认前不发请求**）；行条「收尾」弹危险色确认框；有成员在跑时收尾置灰并提示原因；点「意外死亡」弹解释。
 4. 点「收件箱 N 条消息」→ 弹出以 88vh 贴底的高抽屉（`dock high`），顶部吸顶毛玻璃 Header 显示「🗼 塔收件箱」与右上角 ✕ 关闭圆钮；长正文消息完全容纳在抽屉内部且能在视口内上下顺畅静默滚动阅读，不再冲出手机屏幕截断；点击 ✕ 或外部蒙层平滑收起。
+
+---
+
+## 十一、底栏单行化与看板限高（2026-10-20，功能设计遗漏补齐 / 收口）
+
+### 11.1 用户诉求与判据
+
+用户附手机端塔行条展开截图连提三问：
+
+1. 「数据截止 xx 秒前，展开即刷新 / 塔在跑暂不可收尾，这两行很占空间怎么设计」；
+2. 「A 的 4s 前也有理解歧义，怎么设计」；
+3. 「最后同步，可以。并且加上刷新按钮」；
+4. 随后报「tower rail 怎么限制展开后的高度？现在都快到屏幕顶端了」。
+
+判据结论：**三条均属功能设计遗漏 / 收口，非纯代码 bug** ——
+
+| 现象 | 判据 |
+| --- | --- |
+| 底栏三行（新鲜度 / 动作 / 忙碌提示）各占一整行 | 信息层级未规划：面板属性与「按钮禁用原因」被当成正文常驻 |
+| 「数据截至 {age} 前」 | 文案只有时间没有主语，用户会读成「任务跑了 4s」 |
+| 「展开即刷新」 | 用户已经在展开区里，提示自相矛盾，且真正的刷新出口不存在 |
+| 展开区无高度上限 | 代码注释写着「展开区本身可滚动」，实现里没有任何滚动容器 —— 设计有、落地缺 |
+
+### 11.2 底栏三行并一行（双端同构）
+
+- **移动端 `mobile/src/components/TowerPill.tsx`** —— 原结构为三个兄弟块：「新鲜度行」「动作行」「`towerBusy && 塔在跑提示`行」，各带独立行高与间距。合并为**单行**：左「最后同步 X 前 + ↻」，右「汇报 / 收尾」，只保留一条顶部分割线。
+- **桌面 `src/renderer/src/components/TowerRail.tsx`** —— 原为「新鲜度行（`border-t`）+ 动作行（`border-t`）」两行、两条分割线，纵向多吃 ~34px；合并为一行，「塔在跑」提示改为同行内联（`BrandSpinner` + 文案），动作仍靠 `flex-1` 撑开器右对齐。
+- 双端判据 / 计数 / 文案映射仍全部来自 `@shared/towerRail`（契约 24），不各写一份。
+
+### 11.3 文案改「最后同步 {age} 前」+ 删除死提示
+
+| 键 | 旧 | 新 |
+| --- | --- | --- |
+| `towerSnapshotAge` | `数据截至 {age} 前` / `Data as of {age} ago` | `最后同步 {age} 前` / `Last synced {age} ago` |
+| `towerSnapshotHint` | `展开即刷新` / `Expand to refresh` | **删除**（键与调用点一并移除） |
+| `towerSnapshotRefresh` | — | 新增：`刷新塔看板` / `Refresh tower board`（按钮 `aria-label` + 桌面 `Tip`） |
+
+「最后同步」带上动词后即刻无歧义：明确是**这一版面板数据的读取时刻**，而不是「任务运行了多久」。`@shared/towerRail.ts` 的 `towerSnapshotAgeMs` 头注同步写明「文案必须是动词 + 时间」。
+
+### 11.4 手动刷新出口与「无变化也要推帧」
+
+刷新链路有三处必须同时成立，缺一个就是「点了没反应」：
+
+1. **远程 RPC `session.towerSnapshot`**（`src/main/remote/rpcHandler.ts`）—— 只读，与 `session.towerInbox` 同一条边界（不写盘、不动引擎状态），复用 `SessionManager.refreshTowerSnapshot`；会话在读盘期间被删则如实报 `4004`，绝不回编造的空快照。手机端 `mobile/src/rpc/client.ts` 补 30s 超时档（与收件箱同档）。
+2. **`refreshTowerSnapshot(sessionId, { force })`**（`src/main/engine/SessionManager.ts`）—— 主进程的推送去重刻意**不含 `readAt`**（否则每次重读都弹一帧）。远端没有「IPC 返回值就地回写」那种本地通道，不 force 就等于「主进程读过了，但谁也没收到新 readAt」，年龄不动、看板不响。手动刷新是用户主动动作，推一帧不构成噪声。
+3. **在途合并仍要兑现推帧** —— 「手动刷新」登记（`towerSnapshotForce` 台账）发生在**单飞判断之前**：用户点刷新那一刻若恰好有自动重读在飞，单飞会把它合并成一次读盘，若登记晚于判断，这次意图就被吞掉、推送又被去重吃掉。台账在 `.then` 里取走并清除，`dropTowerSnapshot` 一并清理。
+
+消费侧：桌面走既有 `chatStore.refreshTower`（IPC 返回值就地回写 store），手机端用 RPC 返回值就地回写 `runtime.towerSnapshot`（`SessionPage` 的 `onRefresh` 注入，`TowerPill` 不直接依赖 RPC 客户端）。按钮在途转圈，失败 toast 出声。
+
+### 11.5 展开区限高滚动（移动端）
+
+看板内容包进限高滚动容器，**底栏留在滚动区之外**：
+
+```
+max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollbar-stable
+```
+
+- **为什么必须限高** —— 塔的看板是不设上限的列表（任务 / 成员 / 评审闸门都不截断，契约 346）。行条贴在输入框上方，跟着内容长高就是**一路顶到屏幕顶端**，消息流被挤成 0。
+- **为什么是 `min(46dvh,400px)`** —— 矮屏按比例收（844px 高的手机 ≈ 388px），大屏封顶 400px（与桌面 `max-h-[440px]` 同档）；用 `dvh` 而非 `vh` —— 浏览器工具栏展开/收起时可视高度会变，`dvh` 跟随，`vh` 恒取「工具栏收起」的大视口，矮态下算出的上限会顶出屏幕。
+- **为什么底栏不滚** —— 刷新 / 汇报 / 收尾不能被滚走，否则要滑到底才能点「收尾」。
+- **契约 357 / 96** —— `.scroll-quiet` 是触屏口径的「静默」选边（内嵌滚动容器必须显式选边，严禁依赖全局默认）；`.scrollbar-stable` 让槽位恒定，内容跨过限高线时宽度不跳。
+
+### 11.6 忙碌提示交互化（移动端）
+
+「塔在跑，暂不可收尾」不再常驻：顶栏摘要已经显示「N 在跑」，重复说明纯属噪声。收尾按钮改 **`aria-disabled` + `opacity-40`**（不再用 `disabled`），点按 toast 出原因并**不弹确认框** —— 触屏没有 hover，真 `disabled` 会让「为什么点不动」彻底失去出口（契约 346）；桌面保留 `Tip`（有 hover）与同行内联提示。
+
+### 11.7 关键文件
+
+| 层 | 文件 | 改动 |
+| --- | --- | --- |
+| 共享 | `src/shared/towerRail.ts` | 新鲜度头注改「最后同步」并写明文案纪律（双端单一真源不变） |
+| 桌面 | `src/renderer/src/components/TowerRail.tsx` | 底栏合并单行 + `RefreshCw` 按钮 + `refreshing` 在途态 + `manualRefresh` |
+| 桌面 | `src/renderer/src/i18n/domains/misc.ts` | 中英各改 1 键、删 `towerSnapshotHint`、加 `towerSnapshotRefresh` |
+| 手机 | `mobile/src/components/TowerPill.tsx` | 底栏三行并一行 + 刷新按钮 + `onRefresh` 注入 + 看板限高滚动 + 收尾 `aria-disabled` 点按 toast |
+| 手机 | `mobile/src/pages/SessionPage.tsx` | `onRefresh` 接线（RPC + 就地回写 `runtime.towerSnapshot`） |
+| 手机 | `mobile/src/i18n/{zh,en,types}.ts` | 同桌面三处键调整 |
+| 手机 | `mobile/src/rpc/client.ts` | `session.towerSnapshot` 30s 超时档 |
+| 主进程 | `src/main/remote/rpcHandler.ts` | 新增 `session.towerSnapshot`（只读 + `force: true`） |
+| 主进程 | `src/main/engine/SessionManager.ts` | `refreshTowerSnapshot` 增 `{ force }` + `towerSnapshotForce` 在途台账 |
+
+### 11.8 验证
+
+- `npm run typecheck`（node / web / mobile + `hooks-guard` / `check-reuse` / `ui-guard` / `agents-md` / `notes-guard` / `test-policy-guard`）exit 0。
+- 定向 **7 文件 / 86 例全绿**：`SessionManager.towerSnapshot.test.ts`（新增 4 例）、`remoteService.tower.test.ts`、`towerSnapshot.test.ts`、`TowerPill.test.tsx`（18）、`TowerRail.test.tsx`（10）、`SessionToolbar.towerSwitch.test.tsx`、`shared/towerRail.test.ts`。
+- **契约 203 能红自检**：删掉 `.then` 里的 `force ||` → 新增用例 ②（force 推帧）与 ④（在途合并）精准变红（2 failed / 2 passed），恢复即转绿。
+- **Tailwind 实编译**：用 mobile 配置编译探针，确认 `max-h-[min(46dvh,400px)]` 产出 `.max-h-\[min\(46dvh\2c 400px\)\] { max-height: min(46dvh,400px) }` —— 排除「写了个无效 arbitrary value、限高根本没生效」。
+- **真实 DOM 探针**（jsdom，跑完即删）：底栏为单个容器（`最后同步 4.1s 前` + ↻ + 汇报 + 收尾…）；忙碌时收尾 `aria-disabled=true / disabled=false / opacity-40`，点按 toast = `塔在跑，暂不可收尾`。
+- `scope:check`：14 个改动文件全部在允许面内。
+- 未跑全量测试（契约 417）。
+
+### 11.9 待用户实测
+
+两端需重新构建。验收：展开塔行条 → 底栏只有一行（左「最后同步 Ns 前 + ↻」，右「汇报 / 收尾」）；点 ↻ 图标转动后时间归零、看板重读；看板最高约 388px（大屏 400px）即停住并**内部滚动**，底栏恒定可见，滚到底不带动消息流；有成员在跑时点「收尾」→ 置灰但可点，弹 toast 说明原因、不弹确认框。
