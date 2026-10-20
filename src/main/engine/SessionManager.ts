@@ -48,6 +48,7 @@ import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
+import { TurnClock } from './session/turnClock';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
@@ -432,20 +433,8 @@ export class SessionManager {
    *  complete 那一刻算一次，若那时才起表就拿不到「此前暂停了多久」，故全程维护。
    *  goal 清空/会话关闭时删除（见 clearGoalTracking）。 */
   private readonly goalClocks = new Map<string, GoalClock>();
-  /** 各会话**本轮执行起点**（wall clock 毫秒）——手机端顶栏「执行中」胶囊的
-   *  时长基准（经 `turnElapsedFor` 投影为 `SessionSummary.turnElapsedMs` 已流逝
-   *  毫秒；跨端绝不裸减对方时钟，契约 44）。
-   *
-   *  语义 = 桌面渲染层 `chatStore.ui[sessionId].turnStartedAt` 的主进程孪生：
-   *  空闲→忙碌跳变盖章、回合收尾（turn.ended / 状态回落非运行态）收表。
-   *  为什么不复用 `inFlightTurn`（兜底记账在途回合）：它按 turnId>0 过滤，
-   *  「无回合」哨兵与 dispatching 窗口都不在册，而胶囊在那些窗口同样在显示。
-   *  为什么不落盘：回合是进程内概念，重启后没有在跑的回合，落盘只会留下
-   *  陈旧起点（旧值 + 新时钟 = 越界时长）。 */
-  private readonly turnClockStartedAt = new Map<string, { startedAt: number; id: string }>();
-  /** 同回合「已上屏时长」单调台账（**每会话一条**，随回合开表重置）：
-   *  跨端链路乱序可达，旧帧补投时不得让已跑很久的计时倒退（见 turnElapsedFor）。 */
-  private readonly turnClockShownMs = new Map<string, { id: string; ms: number }>();
+  /** 本轮计时台账（跨端乱序/单调性语义见 session/turnClock.ts）。 */
+  private readonly turnClock: TurnClock;
   private readonly goalDispatchInFlight = new Set<string>();
   /** Goal 完成公告暂存（回合在跑时挂起，turn.ended 后补插 —— 公告排在最终输出
    *  之后；与旧渲染层 pendingGoalDone 同语义，权威迁移后由主进程承载）。 */
@@ -830,6 +819,15 @@ export class SessionManager {
     private readonly directUsage: DirectUsageRecorder,
   ) {
     this.userDataDir = app.getPath('userData');
+    // 本轮计时的活跃态判定必须晚绑定：sessions 表与 dispatching 状态都在构造后填充。
+    this.turnClock = new TurnClock({
+      isActiveTurn: (sessionId) => {
+        const s = this.sessions.get(sessionId);
+        return !!s && (s.meta.status === 'running' || s.meta.status === 'awaiting' || this.isDispatching(sessionId));
+      },
+      now: () => Date.now(),
+      newId: () => randomUUID(),
+    });
     // 回执台账的 host 全部晚绑定：attach() 在构造之后才设置 target，forward 也
     // 会被测试替换（usageSeed/modelHeal/turnRetry 共 6 处 spy）。
     this.remoteQueueAck = new RemoteQueueAckTracker({
@@ -5405,46 +5403,20 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- 本轮计时
 
-  /** 本轮执行已流逝毫秒 + **回合身份**（手机端顶栏「执行中」胶囊的时长基准）。
-   *  无活跃回合返回 undefined = 消费侧回落「执行中」文字，绝不显示可能失真的数字。
-   *
-   *  为什么必须带身份 id（2026-10-06 真机报障「连上后时间跳变」）：跨端链路是
-   *  **乱序可达**的 —— 断线窗口里排队的旧帧会在重连后补投，而手机端的显示值是
-   *  「锚点 + 本地外推」，一个**更早**的锚点（起点更晚盖、或上一回合的残帧）落到
-   *  已跑很久的画面上就是**时间倒流**。消费侧靠 id 判定「同一回合只前进不后退」，
-   *  跨回合则按新起点重新起表（id 变化 = 换回合，允许回表到小值）。
-   *
-   *  单调性由此表自身兜底（`turnClockShownMs`）：同一回合内后取的值永不小于先取的
-   *  ——即使某条路径漏了 clear 导致起点被重盖，已上屏的时长也不会倒退。 */
+  /** 本轮执行已流逝毫秒 + 回合身份（实现与跨端乱序/单调性语义见
+   *  session/turnClock.ts）。无活跃回合返回 undefined。 */
   turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined {
-    const cur = this.turnClockStartedAt.get(sessionId);
-    if (!cur) return undefined;
-    const ms = Math.max(0, Date.now() - cur.startedAt);
-    const shown = this.turnClockShownMs.get(sessionId);
-    if (shown !== undefined && shown.id === cur.id && ms < shown.ms) return shown;
-    const next = { id: cur.id, ms };
-    this.turnClockShownMs.set(sessionId, next);
-    return next;
+    return this.turnClock.elapsed(sessionId);
   }
 
-  /** 空闲→忙碌跳变盖章（同桌面渲染层 chatStore.stampTurnStart：已忙碌不重盖，
-   *  否则 steer / 排队续发 / 后台续跑会把本轮起点越推越晚，时长永远从 0 起）。
-   *  刻意用**本地判定**（status/dispatching）而不看引擎的 turn.started：
-   *  后者对同一会话会重发（工具续跑等），一重盖时长就倒退。 */
+  /** 空闲→忙碌跳变盖章（已忙碌不重盖，语义见 session/turnClock.ts）。 */
   private stampTurnClock(sessionId: string): void {
-    if (this.turnClockStartedAt.has(sessionId)) return;
-    const s = this.sessions.get(sessionId);
-    if (!s) return;
-    if (s.meta.status !== 'running' && s.meta.status !== 'awaiting' && !this.isDispatching(sessionId)) return;
-    this.turnClockStartedAt.set(sessionId, { startedAt: Date.now(), id: randomUUID() });
+    this.turnClock.stamp(sessionId);
   }
 
-  /** 回表（非运行态 / 回合收尾）：删表而非保留 —— 下一次空闲→忙碌跳变会重新
-   *  盖章，陈旧起点只会造出越界时长。单调台账一并清（下一次盖章是**新**回合，
-   *  允许显示值回落到小值）。 */
+  /** 回表（非运行态 / 回合收尾，语义见 session/turnClock.ts）。 */
   private clearTurnClock(sessionId: string): void {
-    this.turnClockStartedAt.delete(sessionId);
-    this.turnClockShownMs.delete(sessionId);
+    this.turnClock.clear(sessionId);
   }
 
   // ---------------------------------------------------------------- 塔（Tower）
@@ -6502,7 +6474,7 @@ export class SessionManager {
     const modelId = deletedMeta.modelId;
     await this.close(sessionId);
     this.sessions.delete(sessionId);
-    this.turnClockStartedAt.delete(sessionId);
+    this.turnClock.forgetSession(sessionId);
     this.goalStatus.delete(sessionId);
     this.goalClocks.delete(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
@@ -8880,7 +8852,7 @@ export class SessionManager {
       s.bgTasks?.dispose();
       s.bgTasks = undefined;
     }
-    this.turnClockStartedAt.clear();
+    this.turnClock.clearAll();
     // 合批队列尾部事件直接冲刷；防抖元数据改为强制落盘。
     this.flushBatch();
     if (this.persistMetasTimer) {
