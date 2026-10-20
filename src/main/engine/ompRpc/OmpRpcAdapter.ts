@@ -39,6 +39,7 @@ import type {
   ToolCallContent,
   ToolCallStatus,
   UsageInfo,
+  WorkflowAgentTranscript,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { BackgroundTaskKind, BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
@@ -89,6 +90,7 @@ import {
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { OMP_RPC_ENGINE_ID, fetchOmpCatalogCached, ompRpcAudit, ompSpawnEnv, resolveOmpCli } from './resolveOmpRpc';
 import { OmpRpcSubagentUsage } from './subagentUsage';
+import { parseOmpSubagentEntries } from './subagentTranscript';
 import { OMP_RPC_NO_TIMEOUT, OmpRpcTransport, type OmpRpcExit, type OmpRpcFrame } from './rpcTransport';
 
 /** 权限轴档位全集（与旧 omp 同构）：plan 已拆为独立开关、不进此列。 */
@@ -821,6 +823,10 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   /** 子代理视图（subagentId → 卡状态 + 过程流）。键 = RPC 帧的 `id`。 */
   private readonly subagents = new Map<string, SubagentView>();
+  /** 批量派发的一张卡内，成员 seq 段分配器（**只增不回收**）。
+   *  同 id 终态后被新派发复用时，若按「当前成员数」重算会与存活兄弟撞 seq；这里
+   *  按卡单调递增，删除视图不影响后续分配。 */
+  private readonly cardMemberSeq = new Map<string, number>();
   /** 已上报后台任务 rail 的**子代理**任务（taskId → 进度字段签名）。
    *  签名用于「只在字段变化时 emit」；终态结算时移除（幂等 + 迟到帧不复活）。 */
   private readonly bgTaskSigs = new Map<string, string>();
@@ -1276,6 +1282,64 @@ export class OmpRpcAdapter implements EngineAdapter {
     }
     const data = isRecord(res.data) ? res.data : undefined;
     return data?.cancelled === true;
+  }
+
+  /**
+   * 读取一个子代理的完整转录（RPC `get_subagent_messages`）。这是**文件不可读时的
+   * 一次性兜底**：引擎按 `fromByte` 读到 EOF，调用方不应把它放进 3s 轮询；常规完整
+   * 历史走主进程直接读文件（可增量、4MB 有界，见 `./subagentTranscript`）。
+   */
+  async readSubagentTranscript(
+    ref: { subagentId?: string; sessionFile?: string },
+    fromByte = 0,
+  ): Promise<WorkflowAgentTranscript> {
+    const transport = this.requireTransport();
+    const res = await transport.request(
+      {
+        type: 'get_subagent_messages',
+        ...(ref.subagentId !== undefined ? { subagentId: ref.subagentId } : {}),
+        ...(ref.sessionFile !== undefined ? { sessionFile: ref.sessionFile } : {}),
+        ...(fromByte > 0 ? { fromByte } : {}),
+      },
+      { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS },
+    );
+    if (res.success !== true) return { entries: [], unavailable: true, source: 'rpc-fallback' };
+    const data = isRecord(res.data) ? res.data : undefined;
+    const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
+    const parsed = parseOmpSubagentEntries(rawEntries, { cwd: this.opts.cwd });
+    const nextByte = num(data?.nextByte);
+    return {
+      entries: parsed.entries,
+      ...(parsed.taskPrompt !== undefined ? { taskPrompt: parsed.taskPrompt } : {}),
+      ...(nextByte !== undefined ? { nextByte } : {}),
+      nextSeq: parsed.nextSeq,
+      ...(parsed.truncated ? { tooLarge: true } : {}),
+      source: 'rpc-fallback',
+    };
+  }
+
+  /** 运行中子代理快照（RPC `get_subagents`）。仅用于卡上没有 `transcriptIds` 时
+   *  解析「这张卡当前对应哪个运行中成员」；已终态成员不在快照里。 */
+  async listSubagents(): Promise<Array<{ id: string; parentToolCallId?: string; sessionFile?: string }>> {
+    const transport = this.requireTransport();
+    const res = await transport.request({ type: 'get_subagents' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
+    if (res.success !== true) return [];
+    const data = isRecord(res.data) ? res.data : undefined;
+    const list = Array.isArray(data?.subagents) ? data.subagents : [];
+    const out: Array<{ id: string; parentToolCallId?: string; sessionFile?: string }> = [];
+    for (const item of list) {
+      if (!isRecord(item)) continue;
+      const id = str(item.id);
+      if (id === undefined) continue;
+      const parentToolCallId = str(item.parentToolCallId);
+      const sessionFile = str(item.sessionFile);
+      out.push({
+        id,
+        ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
+        ...(sessionFile !== undefined ? { sessionFile } : {}),
+      });
+    }
+    return out;
   }
 
   /**
@@ -2190,13 +2254,21 @@ export class OmpRpcAdapter implements EngineAdapter {
       return existing;
     }
     const turnId = this.activeTurn ? this.activeTurn.id : this.turnId;
-    const stream = new SubagentStream({ emit: (f) => this.onSubagentStream(id, f) });
+    const cardId = parentToolCallId ?? `subagent:${id}`;
+    // 批量派发一张卡聚合多个成员：给每个成员一段互不重叠的 seq（合并侧只认 seq 唯一）。
+    // 分配器只增不回收 —— 同 id 终态后被新派发复用时也不会与存活兄弟撞段。
+    const ordinal = this.cardMemberSeq.get(cardId) ?? 0;
+    this.cardMemberSeq.set(cardId, ordinal + 1);
+    const stream = new SubagentStream(
+      { emit: (f) => this.onSubagentStream(id, f) },
+      { seqBase: ordinal * 1_000_000 },
+    );
     const captured =
       captureTaskPrompt(payload.assignment) ?? captureTaskPrompt(payload.task);
     const title = subagentBackgroundTitle(payload);
     const view: SubagentView = {
       id,
-      cardId: parentToolCallId ?? `subagent:${id}`,
+      cardId,
       ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
       turnId,
       ...(str(payload.agent) !== undefined ? { agentType: str(payload.agent)! } : {}),
@@ -2331,6 +2403,48 @@ export class OmpRpcAdapter implements EngineAdapter {
           ...(text !== undefined ? { output: text } : {}),
           ok: event.isError !== true,
         });
+        return;
+      }
+      case 'tool_execution_update': {
+        // 子代理执行中的工具增量输出（长测试/构建）。主对话同一事件走 `onToolUpdate`
+        // 增量回填；子代理此前落到 default 被丢弃，卡内只剩「运行中」。
+        const toolCallId = str(event.toolCallId);
+        const text = resultText(event.partialResult);
+        if (toolCallId !== undefined && text !== undefined) {
+          view.stream.patchTool(toolCallId, { output: text, streaming: true });
+        }
+        return;
+      }
+      case 'auto_compaction_start': {
+        const text = 'Compacting context…';
+        view.stream.setLine(text, { force: true });
+        view.stream.pushNotice(text, 'info');
+        return;
+      }
+      case 'auto_compaction_end': {
+        const error = str(event.errorMessage);
+        const text =
+          event.skipped === true
+            ? 'Context compaction skipped'
+            : event.aborted === true
+              ? 'Context compaction aborted'
+              : error !== undefined
+                ? `Context compaction failed: ${error}`
+                : 'Context compacted';
+        const level = event.skipped === true ? 'info' : event.aborted === true || error !== undefined ? 'warning' : 'info';
+        view.stream.setLine(text, { force: true });
+        view.stream.pushNotice(text, level);
+        return;
+      }
+      case 'notice': {
+        const message = str(event.message);
+        if (message !== undefined) {
+          const level = str(event.level);
+          view.stream.pushNotice(
+            message,
+            level === 'error' ? 'error' : level === 'warning' ? 'warning' : 'info',
+          );
+        }
         return;
       }
       case 'agent_end': {
@@ -2590,9 +2704,17 @@ export class OmpRpcAdapter implements EngineAdapter {
     const runningIds = [...this.subagents.entries()]
       .filter(([, v]) => v.cardId === view.cardId && !v.terminated)
       .map(([id]) => id);
+    // 完整历史寻址：该卡全部成员（含已终态）按创建顺序；`sessionFile` 只取
+    // `transcriptIds[0]` 对应成员 —— 两者必须同源，否则重启后直接读文件会
+    // 「标题是成员 A、内容是成员 B」。
+    const cardViews = [...this.subagents.values()].filter((v) => v.cardId === view.cardId);
+    const transcriptIds = cardViews.map((v) => v.id);
+    const primarySessionFile = cardViews[0]?.sessionFile;
     const subagent: NonNullable<ToolCallContent['subagent']> = {
       ...(view.agentType !== undefined ? { agentType: view.agentType } : {}),
       ...(runningIds.length > 0 ? { ids: runningIds } : {}),
+      ...(transcriptIds.length > 0 ? { transcriptIds } : {}),
+      ...(primarySessionFile !== undefined ? { sessionFile: primarySessionFile } : {}),
       ...(view.model !== undefined ? { model: view.model, modelSource: 'engine' as const } : {}),
       ...(stats
         ? {
