@@ -4108,7 +4108,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     showChangesPill ||
     showTowerPill ||
     showShadowRefusalPill ||
-    showCtxOverflowPill;
+    showCtxOverflowPill ||
+    !!runtime?.retry;
   const railsVis = useEnterLeave(railsActive, 200);
   // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
   // 徽标色调唯一数据源 = remoteStore.pendingMerge 共享快照（同桌面 Sidebar
@@ -5698,7 +5699,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 永远在最顶上；下方还有行条时补分隔线（桌面 TopRails 同款）。
                 图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
             {mergeBar && (
-              <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill || showShadowRefusalPill) ? '1px solid var(--line)' : undefined }}>
+              <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill || showShadowRefusalPill) ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined }}>
                 <button
                   onClick={() => {
                     haptics.impact('light');
@@ -5743,8 +5744,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <div
                 className={queueVis.leaving ? 'rail-row-out' : ''}
                 style={{
-                  borderTop: (mergeBar || cronRail) ? '1px solid var(--line)' : undefined,
-                  borderBottom: showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill ? '1px solid var(--line)' : undefined,
+                  borderTop: (mergeBar || cronRail) ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined,
+                  borderBottom: showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -5860,7 +5861,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 messages={messages}
                 running={sessionRunning}
-                separatorBottom={hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted}
               />
             )}
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} onOpenFile={canOpenFileRef} />}
@@ -5869,7 +5870,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId} 
                 messages={msgWindow.items}
                 separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace}
-                separatorBottom={backgroundHasTasks || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill || showChangesPill}
                 onLocate={(msgId) => {
                   // 走定位事务机（含让位闸门/闪烁高亮/贴底打断），与提问跳转同通道；
                   // 旧实现查的 data-message-id 属性在本端 DOM 上不存在，恒 no-op。

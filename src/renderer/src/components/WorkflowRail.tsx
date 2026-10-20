@@ -160,7 +160,6 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
             <span className={TONE_TEXT_CLASS[railTone]}>
               {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
             </span>
-            {railTone === 'running' && <BrandSpinner size={11} />}
           </div>
         </button>
       </div>

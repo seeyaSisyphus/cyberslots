@@ -113,6 +113,28 @@ describe('WorkflowRailPill', () => {
     expect(drawer?.querySelector('button[aria-label="定位到对话中的卡片"]')).toBeNull();
     expect(host.querySelector('button[aria-label="定位到卡片"]')).toBeNull();
   });
+  it('运行中状态：左侧呈现 BrandSpinner，右侧计数区严禁重复渲染第二个 loading（单一 loading 约束）', () => {
+    const live = makeWorkflowMsg('msg-live', 'live-workflow', 'in_progress', 3, 7);
+    act(() => {
+      root.render(React.createElement(WorkflowRailPill, {
+        sessionId: 's1',
+        messages: [live],
+        onLocate: () => undefined,
+      }));
+    });
+
+    // 左侧图标位必须呈现 BrandSpinner（带 .brand-sparkle）
+    const iconSlot = host.querySelector('[data-workflow-rail-icon]');
+    expect(iconSlot, '左侧图标槽必须存在').not.toBeNull();
+    expect(iconSlot?.querySelector('.brand-sparkle'), '左侧主状态位必须呈现 BrandSpinner 转圈').not.toBeNull();
+
+    // 右侧计数区：仅展示 3/7 进度文本，严禁重复渲染第二个 BrandSpinner（契约 273）
+    const countArea = host.querySelector('[data-workflow-rail-count]');
+    expect(countArea, '右侧计数区必须存在').not.toBeNull();
+    expect(countArea?.textContent).toContain('3/7');
+    expect(countArea?.querySelector('.brand-sparkle'), '右侧计数区严禁再塞第二个 BrandSpinner').toBeNull();
+  });
+
 
   it('多工作流场景：点击唤起移动端半屏抽屉（Sheet）内嵌 WorkflowCard，支持顶栏切换与定位', () => {
     const onLocate = vi.fn();
@@ -212,7 +234,6 @@ describe('WorkflowRailPill', () => {
     const badge = document.body.querySelector('[data-workflow-status-badge="current"]');
     expect(badge?.textContent).toBe('失败');
     expect(badge?.className).toContain('text-err');
-    expect(badge?.className).toContain('bg-err/10');
     expect(badge?.textContent).not.toContain('已完成');
   });
 

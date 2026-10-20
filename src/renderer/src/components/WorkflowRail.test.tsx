@@ -138,6 +138,31 @@ describe('WorkflowRail 桌面端', () => {
     });
     expect(document.body.querySelector('.fixed.inset-0.z-40')).toBeNull();
   });
+  it('运行中状态：左侧呈现 BrandSpinner，右侧计数区严禁重复渲染第二个 loading（单一 loading 约束）', () => {
+    const live = makeDesktopWorkflowMsg('wf-live', 'running-workflow', 'in_progress', 2, 5);
+    useChatStore.setState((s) => ({
+      ui: {
+        ...s.ui,
+        [sessionId]: makeSessionUi([live]),
+      },
+    }));
+
+    act(() => {
+      root.render(React.createElement(WorkflowRail, { sessionId }));
+    });
+
+    // 左侧图标位必须呈现 BrandSpinner（带 .brand-sparkle）
+    const iconSlot = host.querySelector('[data-workflow-rail-icon]');
+    expect(iconSlot, '左侧图标槽必须存在').not.toBeNull();
+    expect(iconSlot?.querySelector('.brand-sparkle'), '左侧主状态位必须呈现 BrandSpinner 转圈').not.toBeNull();
+
+    // 右侧计数区：仅展示 2/5 进度文本，严禁重复渲染第二个 BrandSpinner（契约 273）
+    const countArea = host.querySelector('[data-workflow-rail-count]');
+    expect(countArea, '右侧计数区必须存在').not.toBeNull();
+    expect(countArea?.textContent).toContain('2/5');
+    expect(countArea?.querySelector('.brand-sparkle'), '右侧计数区严禁再塞第二个 BrandSpinner').toBeNull();
+  });
+
 
   it('多工作流：顶栏无缝单步切换与展开全量总览清单，无多余跳转按钮', () => {
     const w1 = makeDesktopWorkflowMsg('wf-1', 'alpha-workflow', 'completed', 4, 4);

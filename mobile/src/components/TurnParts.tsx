@@ -542,7 +542,15 @@ const CARD_STATUS_CLASS: Record<WorkflowStatusTone, string> = {
 /** 动态工作流聚合卡（桌面 WorkflowCard 手机口径）：一次 Workflow 工具调用下的大量子代理
  *  按 phase 分组展示，不拆成几十张 TaskCard。数据经主进程 toRemoteWorkflowView 投影
  *  （契约 76：投影不得剥离，否则手机端把工作流降级成一行普通工具明细）。 */
-export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallMsg; sessionId?: string }): JSX.Element {
+export function WorkflowCard({
+  msg,
+  sessionId: propSessionId,
+  collapsible = true,
+}: {
+  msg: ToolCallMsg;
+  sessionId?: string;
+  collapsible?: boolean;
+}): JSX.Element {
   const t = useT();
   const ctxSessionId = useSessionId();
   const sessionId = propSessionId || ctxSessionId;
@@ -564,7 +572,7 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
   // 卡级折叠只收起 step 列表，阶段摘要行恒可见（阶段标题与计数永远在屏上）。
   // 阶段开合与可见性一律经共享谓词读取（`isWorkflowPhaseVisible` / `toggleWorkflowPhase`），
   // 端内不再自己拼 `open && !phaseCollapsed[...]` —— 双端各拼一份正是「要点两下」那类分叉的温床。
-  const open = cardState.open;
+  const open = collapsible ? cardState.open : true;
   const agentOpen = cardState.agentOpen;
   // 说明揭示态：**瞬态 UI 用本地态**（与展开偏好相反 —— 那是跨卸载要保留的用户选择，故进
   // 共享 store；说明是「看一眼就关」的浮层，契约 306「瞬态 UI 反馈禁持久化」同精神）。
@@ -788,14 +796,14 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
         <button
           type="button"
           data-workflow-header="1"
-          disabled={failure.headerIntent === 'none'}
+          disabled={!collapsible || failure.headerIntent === 'none'}
           onClick={() => {
             // 禁用的卡头不再发触觉：没有可兑现的意图却震动一下，等于告诉用户「有反应」。
-            if (failure.headerIntent === 'none') return;
+            if (!collapsible || failure.headerIntent === 'none') return;
             haptics.impact('light');
             toggleWorkflowCardHeader(cardKey, failure.headerIntent);
           }}
-          aria-expanded={failure.headerIntent === 'none' ? undefined : headerExpanded}
+          aria-expanded={!collapsible || failure.headerIntent === 'none' ? undefined : headerExpanded}
           className="flex min-w-0 flex-1 items-center gap-2.5 px-1 py-2.5 text-left disabled:cursor-default"
         >
           {/* 左侧 24px 复合圆片 + 金色引力星轨与公转星芒（与 TaskCard 100% 同构，契约 29） */}
@@ -863,7 +871,7 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
           {/* 终态状态文字。运行态不挂文字：左侧 24px 圆片已有金色引力星轨 + 公转星芒（契约 29），
               卡框金描边与底缘扫描线（契约 300）同为其在跑信号。终态无星轨，文字是唯一出口。 */}
           {!active && (
-            <span className={`shrink-0 text-[11.5px] ${CARD_STATUS_CLASS[statusTone]}`}>{statusText}</span>
+            <span data-workflow-status-badge="current" className={`shrink-0 text-[11.5px] ${CARD_STATUS_CLASS[statusTone]}`}>{statusText}</span>
           )}
         </button>
 
@@ -888,9 +896,8 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
 
         {/* 展开/折叠箭头（行尾终极操作，置于最右端）：与卡头共用同一意图迁移。
             箭头方向取「此刻真正生效的展开态」；没有可兑现意图（`headerIntent === 'none'`）
-            时不渲染箭头 —— 画一个点了不动的手柄比没有手柄更糟。
-            主卡头已暴露完整可访问性（aria-expanded 与手势响应），此处标 aria-hidden 避免重复报读 */}
-        {failure.headerIntent !== 'none' && (
+            时不渲染箭头 —— 画一个点了不动的手柄比没有手柄更糟。 */}
+        {collapsible && failure.headerIntent !== 'none' && (
           <button
             type="button"
             data-workflow-header-arrow="1"

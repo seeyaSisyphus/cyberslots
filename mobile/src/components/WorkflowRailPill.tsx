@@ -17,7 +17,7 @@ import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 import type { WorkflowRailState } from '@shared/workflowRailState';
 import { computeWorkflowRailState } from '@shared/workflowRailState';
-import { workflowStatusLabelKey, workflowStatusTone, type WorkflowStatusTone } from '@shared/workflowStatus';
+import { workflowStatusTone, type WorkflowStatusTone } from '@shared/workflowStatus';
 import { Sheet } from './Sheet';
 import { haptics } from '../services/haptics';
 import { WorkflowCard, type ToolCallMsg } from './TurnParts';
@@ -41,19 +41,10 @@ const TONE_TEXT_CLASS: Record<WorkflowStatusTone, string> = {
   neutral: 'text-ink-faint',
 };
 
-const TONE_BADGE_CLASS: Record<WorkflowStatusTone, string> = {
-  running: 'bg-accent/10 text-accent',
-  attention: 'bg-warning/10 text-warning',
-  done: 'bg-success/10 text-success',
-  failed: 'bg-err/10 text-err',
-  neutral: 'bg-bg-input text-ink-faint',
-};
-
 export interface WorkflowRailPillProps {
   sessionId: string;
   messages?: readonly unknown[];
   separator?: boolean;
-  separatorBottom?: boolean;
   /** 可选定位出口（向后兼容保留参数，默认在抽屉内完整审阅，无需跳到被折叠的消息流） */
   onLocate?: (msgId: string) => void;
 }
@@ -62,7 +53,6 @@ export default function WorkflowRailPill({
   sessionId,
   messages,
   separator = false,
-  separatorBottom = false,
   onLocate: _onLocate,
 }: WorkflowRailPillProps): JSX.Element | null {
   const t = useT();
@@ -126,10 +116,7 @@ export default function WorkflowRailPill({
     <>
       <div
         className="bg-bg-panel"
-        style={{
-          ...(separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : {}),
-          ...(separatorBottom ? { borderBottom: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : {}),
-        }}
+        style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
       >
         <button
           type="button"
@@ -176,7 +163,6 @@ export default function WorkflowRailPill({
             <span className={TONE_TEXT_CLASS[tone]}>
               {current.agentsDone}/{current.agentsTotal}
             </span>
-            {running && <BrandSpinner size={10} color="var(--accent)" />}
           </div>
 
           {/* 统一的方向指示符：整行点按呼起全景抽屉 */}
@@ -197,25 +183,11 @@ export default function WorkflowRailPill({
         portal
       >
         <div className="flex flex-col max-h-[85vh] pb-safe">
-          {/* 吸顶 Header：标题 + 多工作流切换分段器（支持单步翻阅与一键展开总览清单） + 关闭按钮 */}
-          <div className="flex items-center justify-between px-3.5 pt-3 pb-2.5 border-b border-line/40">
-            <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
-              <span className={`flex h-5 w-5 shrink-0 items-center justify-center ${TONE_ICON_CLASS[tone]}`}>
-                {running ? <BrandSpinner size={13} color="var(--accent)" /> : <Infinity size={15} strokeWidth={2.2} />}
-              </span>
-              <span className="truncate text-[13.5px] font-semibold text-ink">
-                {showListOverview ? `${t('workflowTask')} (${state.allWorkflows.length})` : current.name}
-              </span>
-              {!showListOverview && (
-                <span
-                  data-workflow-status-badge="current"
-                  className={`shrink-0 text-[11px] font-medium px-1.5 py-0.5 rounded ${TONE_BADGE_CLASS[tone]}`}
-                >
-                  {t(workflowStatusLabelKey(current.status))}
-                </span>
-              )}
-            </div>
-
+          {/* 吸顶 Header：类别名 + 多工作流切换分段器 + 关闭按钮（去硬线、去重复标题与状态） */}
+          <div className="flex items-center justify-between px-3.5 pt-3 pb-2">
+            <span className="truncate text-[14px] font-semibold text-ink">
+              {showListOverview ? `${t('workflowTask')} (${state.allWorkflows.length})` : t('workflowTask')}
+            </span>
             <div className="flex items-center gap-1.5 shrink-0">
               {/* 多工作流切换控制台：< 1/7 ▾ >，点击中间一键开关全量工作流总览清单 */}
               {state.allWorkflows.length > 1 && (
@@ -330,7 +302,7 @@ export default function WorkflowRailPill({
           ) : (
             <div className="overflow-y-auto px-2 py-2.5">
               {currentMsg ? (
-                <WorkflowCard msg={currentMsg} sessionId={sessionId} />
+                <WorkflowCard msg={currentMsg} sessionId={sessionId} collapsible={false} />
               ) : (
                 <div className="py-8 text-center text-xs text-ink-faint">
                   {current.name} ({current.agentsDone}/{current.agentsTotal})

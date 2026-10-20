@@ -216,7 +216,7 @@ export function SwipeRail({
         // 「清空该长属性」，把调用方 style 里传入的整体 border 一并抹掉
         //（首页赛马金卡就是这样丢描边的）。
         ...(separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : null),
-        ...(separatorBottom && !dismissing ? { borderBottom: '1px solid var(--line)' } : null),
+        ...(separatorBottom && !dismissing ? { borderBottom: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : null),
       }}
     >
       {/* 底层动作区：右侧吸附展示的「隐藏」按钮 */}
