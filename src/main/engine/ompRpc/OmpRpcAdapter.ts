@@ -803,6 +803,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   private currentModelId: string | undefined;
   private modelValues: string[] = [];
   private modelEfforts: string[] | undefined;
+  private currentThinkingLevel: string = ''; // 用于 setModel 后补发 thinking.update
   private engineContextWindow = 0;
   private fallbackContextWindow = 0;
   private lastUsage: { used: number; size: number } | undefined;
@@ -1235,6 +1236,15 @@ export class OmpRpcAdapter implements EngineAdapter {
     // 把用户的选择静默改回去（2026-10-17 对抗审核）。
     this.overrideModelId = modelId;
     this.applyModelInfo(isRecord(res.data) ? res.data : undefined);
+    // Bug 2 修复：setModel 后必须补发 thinking.update，否则手机端模型切换后思考档位停留在旧值
+    //（omp 只在 thinking_level_changed 和 config_update 时发该事件，而它们发生在 set_model 响应之前）；
+    // buildRuntimeView 会按 thinking.model !== models.current 丢弃旧模型的 thinking 帧。
+    this.emit({
+      type: 'thinking.update',
+      current: this.currentThinkingLevel,
+      available: this.modelEfforts ?? [],
+      ...(this.currentModelId ? { model: this.currentModelId } : {}),
+    });
     this.emit({ type: 'models.update', current: modelId, available: this.modelValues });
     void this.refreshModelCatalog();
     void this.refreshContextUsage('model-switch');
@@ -3360,6 +3370,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   private onThinkingLevelChanged(frame: OmpRpcFrame): void {
     const level = str(frame.thinkingLevel);
     if (!level) return;
+    this.currentThinkingLevel = level;
     this.emit({
       type: 'thinking.update',
       current: level,

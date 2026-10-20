@@ -283,6 +283,8 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
           toolCallId: e.toolCallId,
           toolKind: e.toolKind,
           toolName: e.toolName,
+          streaming: e.streaming,
+          noticeLevel: e.noticeLevel,
           ok: e.ok,
           ts: e.ts,
         }))
@@ -337,6 +339,8 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
           agentType: sub.agentType,
           // 取消通道的寻址键：手机端大窗「停止」按它下发（缺了就只剩桌面能停）。
           ids: sub.ids,
+          // 完整历史寻址键（含已终态成员；只出 id，绝不投影内部 sessionFile 路径）。
+          transcriptIds: sub.transcriptIds,
           stats: sub.stats,
         }
       : undefined,
@@ -619,6 +623,8 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
         toolCallId: e.toolCallId,
         toolKind: e.toolKind,
         toolName: e.toolName,
+        streaming: e.streaming,
+        noticeLevel: e.noticeLevel,
         ok: e.ok,
         ts: e.ts,
       }))

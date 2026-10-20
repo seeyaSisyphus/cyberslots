@@ -251,8 +251,21 @@ function mergeToolContent(
   // 其余字段维持原有覆盖契约，绝不构造只含 agentType 的对象反噬 model/stats。
   if (next.subagent === undefined) {
     if (prev?.subagent) next = { ...next, subagent: prev.subagent };
-  } else if (next.subagent.agentType === undefined && prev?.subagent?.agentType !== undefined) {
-    next = { ...next, subagent: { ...next.subagent, agentType: prev.subagent.agentType } };
+  } else {
+    // 本帧带 subagent 时只补缺的寻址键；其余字段维持覆盖契约。`transcriptIds` /
+    // `sessionFile` 与 `agentType` 同款保活 —— 转录增量帧只带 progress，不能把
+    // 派发帧写入的完整历史寻址键顶掉。
+    const mergedSub = { ...next.subagent };
+    if (mergedSub.agentType === undefined && prev?.subagent?.agentType !== undefined) {
+      mergedSub.agentType = prev.subagent.agentType;
+    }
+    if (mergedSub.transcriptIds === undefined && prev?.subagent?.transcriptIds !== undefined) {
+      mergedSub.transcriptIds = prev.subagent.transcriptIds;
+    }
+    if (mergedSub.sessionFile === undefined && prev?.subagent?.sessionFile !== undefined) {
+      mergedSub.sessionFile = prev.subagent.sessionFile;
+    }
+    next = { ...next, subagent: mergedSub };
   }
   if (!taskLike || !next.progress) {
     return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };

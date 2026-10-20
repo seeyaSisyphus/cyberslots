@@ -100,6 +100,9 @@ export interface SubagentStreamOpts {
   max?: number;
   /** 尾沿节流窗口（ms）。 */
   windowMs?: number;
+  /** 本流条目 seq 的起始偏移（默认 0）。批量派发的一张卡内，多个成员共用同一个
+   *  合并侧（按 seq 唯一），适配器按成员序号分配互不重叠的段（如 ordinal*1_000_000）。 */
+  seqBase?: number;
 }
 
 /** 缓冲区末尾的最后一行非空文本（进度行来源）。 */
@@ -119,7 +122,7 @@ export class SubagentStream {
   /** 环形窗口内的条目（seq 单调递增）。 */
   private entries: SubagentTranscriptEntry[] = [];
   /** 下一条目的 seq。 */
-  private nextSeq = 0;
+  private nextSeq: number;
   /** 进行中的 text/think 条目**身份**（不是下标 —— 窗口移位后下标会失效）。 */
   private openSeq: number | undefined;
   /** 正文尾缓冲（取末行作进度行）。 */
@@ -142,6 +145,7 @@ export class SubagentStream {
     // 窗口传 **getter**：节流仍由 coalescer 单点负责（不叠第二层门，否则两套脏位
     // 会互相掩盖），只是窗口随当前正文长度自适应 —— 见 effectiveTailGapMs。
     this.coalescer = createTailCoalescer(() => this.effectiveTailGapMs(), () => this.emitTail());
+    this.nextSeq = this.opts.seqBase ?? 0;
   }
 
   private get windowMs(): number {
@@ -287,17 +291,31 @@ export class SubagentStream {
    * （codex/opencode 曾各写一份同款的「下标平移」补丁）。
    * 返回是否命中。
    */
-  patchTool(toolCallId: string, patch: { ok?: boolean; output?: string; text?: string }): boolean {
+  patchTool(toolCallId: string, patch: { ok?: boolean; output?: string; text?: string; streaming?: boolean }): boolean {
     const idx = this.entries.findIndex((e) => e.toolCallId === toolCallId);
     if (idx < 0) return false;
     const patched: SubagentTranscriptEntry = { ...this.entries[idx]! };
     if (patch.ok !== undefined) patched.ok = patch.ok;
     if (patch.output !== undefined) patched.output = patch.output; // 全文（调用方亦不再截断）
     if (patch.text !== undefined) patched.text = patch.text;
+    if (patch.streaming !== undefined) patched.streaming = patch.streaming;
     this.entries[idx] = patched; // 写时复制（同上：不得追溯改写已下发的帧）
     // 修补的是历史条目（非 open 段）→ 立发，不等尾沿窗口。
     this.host.emit({ line: this.lineText, transcript: [patched] });
     return true;
+  }
+
+  /**
+   * 追加一条系统行（子代理自身压缩/告警）。`notice` 不参与正文续写：它前后都是
+   * 独立条目，渲染层按系统行呈现，绝不并入相邻模型正文。
+   */
+  pushNotice(text: string, level?: 'info' | 'warning' | 'error'): void {
+    if (!text.trim()) return;
+    this.append({
+      kind: 'notice',
+      text,
+      ...(level !== undefined ? { noticeLevel: level } : {}),
+    });
   }
 
   /** 进度行（窗口内只留最新一条，尾沿必发）。 */

@@ -740,7 +740,7 @@ export interface RemoteSubagentEvent {
  *  进程流的唯一条数上限在上游的环形窗口（`subagentStream.SUBAGENT_TRANSCRIPT_MAX`）。 */
 export interface RemoteTranscriptEntry {
   seq: number;
-  kind: string;
+  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice';
   text?: string;
   input?: string;
   output?: string;
@@ -748,6 +748,10 @@ export interface RemoteTranscriptEntry {
   toolKind?: string;
   /** 引擎原始工具名（与展示目标 `text` 分离；旧数据缺省时按 `text` 兜底）。 */
   toolName?: string;
+  /** 工具执行中增量输出标记：true 时即使已有 output 仍为 in_progress。 */
+  streaming?: boolean;
+  /** notice 条目的严重级别。 */
+  noticeLevel?: 'info' | 'warning' | 'error';
   ok?: boolean;
   ts: number;
 }
@@ -862,6 +866,8 @@ export interface RemoteTaskCardView {
     agentType?: string;
     /** 引擎侧子代理 id（单独取消的寻址键；不是展示字段）。批量派发一张卡多个 id。 */
     ids?: string[];
+    /** 该卡全部成员 id（含已终态；完整历史按 [0] 寻址）。 */
+    transcriptIds?: string[];
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }

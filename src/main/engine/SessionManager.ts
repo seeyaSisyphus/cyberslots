@@ -17,6 +17,8 @@ import type { WebContents } from 'electron';
 
 import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, KimiCatalogModel, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo,
   WorkflowAgentTranscript,
+  SubagentTranscriptEntry,
+  ToolCallContent,
   TowerSnapshot,
   TowerBranchList,
   TowerInboxView,
@@ -126,6 +128,7 @@ import { SEED_ABSOLUTE_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimate
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
+import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from './ompRpc/subagentTranscript';
 import { buildDshTranscript } from './dsh/dshTranscript';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
@@ -413,8 +416,30 @@ async function assertSpawnCwd(cwd: string): Promise<void> {
   if (!st.isDirectory()) throw new WorkspaceMissingError(cwd, 'file');
 }
 
+/** task 卡子代理完整历史的增量缓存条目。`nextSeq` 是累计解析条目数（不是保留数组
+ *  长度）——尾部修剪后新条目的 seq 仍不会与保留条目撞号。 */
+interface SubagentTranscriptCacheEntry {
+  fromByte: number;
+  nextSeq: number;
+  entries: SubagentTranscriptEntry[];
+  taskPrompt?: string;
+  nextByte?: number;
+  source: 'file' | 'rpc-fallback';
+  /** 本缓存实际读取的转写文件（后续增量续读同一文件）。 */
+  sessionFile?: string;
+}
+
+/** 完整历史缓存的目标上限（只服务当前打开的大窗/抽屉）。 */
+const SUBAGENT_TRANSCRIPT_CACHE_MAX = 8;
+
 export class SessionManager {
   private readonly sessions = new Map<string, LiveSession>();
+  /** task 卡子代理完整历史缓存（键 = sessionId|messageId|agentId；最多 8 个目标）。
+   *  直接读文件为主：保存增量游标与累计条目；会话关闭即清。 */
+  private readonly subagentTranscriptCache = new Map<string, SubagentTranscriptCacheEntry>();
+  /** 同一目标的并发读取串行化：桌面 IPC 与手机 RPC 可能同时打开同一张卡，
+   *  「读 → await IO → 追加」必须串行，否则两个并发轮询会把同一段新增字节各追加一次。 */
+  private readonly subagentTranscriptChain = new Map<string, Promise<unknown>>();
   /** forkToEngine 同键在途 promise —— 双击/超时重试只汇合到同一次切换，
    *  不会为每个重复请求各自创建一个新引擎分支。 */
   private readonly forkEngineInflight = new Map<string, Promise<SessionMeta>>();
@@ -6454,6 +6479,7 @@ export class SessionManager {
     this.cancelTurnRetry(sessionId, 'closed', false);
     // 关闭/删除/回退重开会话时，投递在途的 prompt 也不能再落到旧 adapter。
     this.abortPendingDispatches(sessionId);
+    this.clearSubagentTranscriptCache(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
     const hadAdapter = !!s.adapter;
     // Detach BEFORE dispose: an in-flight startRuntime checks this reference
@@ -7364,7 +7390,192 @@ export class SessionManager {
       .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
     const dir = card?.content?.workflow?.transcriptDir;
     if (dir) return readWorkflowAgentTranscript(dir, agentId);
+    const sub = card?.content?.subagent;
+    // task 卡即使暂时没有 transcriptIds/sessionFile（老卡或刚恢复），也要走 task 分支：
+    // 用 get_subagents 解析当前运行中成员。空 subagent 对象仍可能对应一张 task 卡。
+    if (card && sub) {
+      return this.taskSubagentTranscript(sessionId, messageId, card, agentId, sub);
+    }
     return this.dshWorkflowAgentTranscript(sessionId, agentId);
+  }
+
+  /**
+   * task 卡子代理完整历史：**直接读转写文件为主**（增量、4MB/20000 条有界），
+   * 文件不可读时用引擎 `get_subagent_messages` 做一次性兜底（结果进缓存，不重复打 RPC）。
+   *
+   * 并发：桌面 IPC 与手机 RPC 可能同时打开同一张卡；同一 key 的「读 → await IO →
+   * 追加」通过 per-key promise 链串行化，缓存写入一律**构造新数组整体替换**，绝不
+   * 原地 push（否则两个并发轮询会把同一段新增字节各追加一次）。
+   */
+  private async taskSubagentTranscript(
+    sessionId: string,
+    messageId: string,
+    card: Extract<UnifiedMessage, { kind: 'tool_call' }>,
+    requestedAgentId: string,
+    sub: NonNullable<ToolCallContent['subagent']>,
+  ): Promise<WorkflowAgentTranscript> {
+    const ids = sub.transcriptIds ?? [];
+    const primaryId = ids[0];
+    let agentId: string | undefined = ids.includes(requestedAgentId) ? requestedAgentId : primaryId;
+    // sessionFile 只与 transcriptIds[0] 同源；请求非主成员时宁可不给文件路径，
+    // 让 RPC 按 id 解析，避免「标题是 A、内容是 B」。
+    let sessionFile: string | undefined = agentId !== undefined && agentId === primaryId ? sub.sessionFile : undefined;
+    if (agentId === undefined && sessionFile === undefined) {
+      const s = this.sessions.get(sessionId);
+      const adapter = s?.adapter;
+      if (adapter?.listSubagents) {
+        const list = await adapter.listSubagents().catch(() => []);
+        const match = list.find((item) => item.parentToolCallId === card.toolCallId);
+        if (match) {
+          agentId = match.id;
+          sessionFile = match.sessionFile;
+        }
+      }
+    }
+    if (agentId === undefined && sessionFile === undefined) {
+      return { entries: [], unavailable: true, source: 'file' };
+    }
+    const key = `${sessionId}|${messageId}|${agentId ?? 'session-file'}`;
+    const prev = this.subagentTranscriptChain.get(key) ?? Promise.resolve();
+    const task = prev
+      .catch(() => undefined)
+      .then(() => this.readTaskSubagentTranscriptInner(sessionId, card, key, agentId, sessionFile));
+    this.subagentTranscriptChain.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.subagentTranscriptChain.get(key) === task) this.subagentTranscriptChain.delete(key);
+    }
+  }
+
+  private async readTaskSubagentTranscriptInner(
+    sessionId: string,
+    card: Extract<UnifiedMessage, { kind: 'tool_call' }>,
+    key: string,
+    agentId: string | undefined,
+    sessionFile: string | undefined,
+  ): Promise<WorkflowAgentTranscript> {
+    const s = this.sessions.get(sessionId);
+    const parentSessionFile = s?.meta.engineSessionId;
+    const cwd = s?.meta.cwd;
+    const cached = this.subagentTranscriptCache.get(key);
+    const fileToRead = sessionFile ?? cached?.sessionFile;
+
+    if (fileToRead !== undefined && parentSessionFile !== undefined) {
+      const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
+      const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
+      const fileRead = await readOmpSubagentTranscriptFile(fileToRead, {
+        parentSessionFile,
+        ...(cwd !== undefined ? { cwd } : {}),
+        fromByte,
+        seqBase,
+      });
+      if (!fileRead.unavailable && !fileRead.missing) {
+        // 写时复制：绝不原地 push 缓存数组（并发轮询会重复追加）。
+        const base = fileRead.reset || cached?.source !== 'file' ? [] : cached.entries;
+        const merged = base.concat(fileRead.entries);
+        const entries =
+          merged.length > OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES
+            ? merged.slice(merged.length - OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES)
+            : merged;
+        const nextSeq =
+          fileRead.nextSeq ?? (fileRead.entries.at(-1)?.seq ?? (cached?.nextSeq ?? 0) - 1) + 1;
+        const taskPrompt = card.content?.taskPrompt ?? fileRead.taskPrompt ?? cached?.taskPrompt;
+        this.cacheSubagentTranscript(key, {
+          fromByte: fileRead.nextByte ?? fromByte,
+          nextSeq,
+          entries,
+          ...(taskPrompt !== undefined ? { taskPrompt } : {}),
+          ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
+          source: 'file',
+          sessionFile: fileToRead,
+        });
+        return {
+          entries,
+          ...(taskPrompt !== undefined ? { taskPrompt } : {}),
+          ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
+          ...(fileRead.reset ? { reset: true } : {}),
+          ...(fileRead.tooLarge || entries.length < merged.length ? { tooLarge: true } : {}),
+          source: 'file',
+        };
+      }
+      if (fileRead.missing && cached) {
+        return {
+          entries: cached.entries,
+          ...(cached.taskPrompt !== undefined ? { taskPrompt: cached.taskPrompt } : {}),
+          missing: true,
+          source: cached.source,
+        };
+      }
+    }
+
+    // 文件不可读：RPC 兜底只打一次。已有兜底缓存时直接返回，避免 3s 轮询反复
+    // 触发 from-0 全量读（修订 N2）。
+    if (cached?.source === 'rpc-fallback') {
+      return {
+        entries: cached.entries,
+        ...(cached.taskPrompt !== undefined ? { taskPrompt: cached.taskPrompt } : {}),
+        ...(cached.nextByte !== undefined ? { nextByte: cached.nextByte } : {}),
+        source: 'rpc-fallback',
+      };
+    }
+    const adapter = s?.adapter;
+    if (adapter?.readSubagentTranscript) {
+      const rpc = await adapter
+        .readSubagentTranscript({
+          ...(agentId !== undefined ? { subagentId: agentId } : {}),
+          ...(fileToRead !== undefined ? { sessionFile: fileToRead } : {}),
+        })
+        .catch(() => undefined);
+      if (rpc && !rpc.unavailable) {
+        const nextSeq = rpc.nextSeq ?? (rpc.entries.at(-1)?.seq ?? -1) + 1;
+        const taskPrompt = card.content?.taskPrompt ?? rpc.taskPrompt;
+        this.cacheSubagentTranscript(key, {
+          fromByte: 0,
+          nextSeq,
+          entries: rpc.entries,
+          ...(taskPrompt !== undefined ? { taskPrompt } : {}),
+          ...(rpc.nextByte !== undefined ? { nextByte: rpc.nextByte } : {}),
+          source: 'rpc-fallback',
+          sessionFile: fileToRead,
+        });
+        return {
+          ...rpc,
+          ...(taskPrompt !== undefined ? { taskPrompt } : {}),
+          source: 'rpc-fallback',
+        };
+      }
+    }
+    if (cached) {
+      return {
+        entries: cached.entries,
+        ...(cached.taskPrompt !== undefined ? { taskPrompt: cached.taskPrompt } : {}),
+        unavailable: true,
+        source: cached.source,
+      };
+    }
+    return { entries: [], unavailable: true, source: 'file' };
+  }
+
+  private cacheSubagentTranscript(key: string, entry: SubagentTranscriptCacheEntry): void {
+    // 重新插入到 Map 末尾（LRU 语义）。
+    this.subagentTranscriptCache.delete(key);
+    this.subagentTranscriptCache.set(key, entry);
+    while (this.subagentTranscriptCache.size > SUBAGENT_TRANSCRIPT_CACHE_MAX) {
+      const oldest = this.subagentTranscriptCache.keys().next();
+      if (oldest.done) break;
+      this.subagentTranscriptCache.delete(oldest.value);
+    }
+  }
+
+  private clearSubagentTranscriptCache(sessionId: string): void {
+    const prefix = `${sessionId}|`;
+    for (const key of [...this.subagentTranscriptCache.keys()]) {
+      if (key.startsWith(prefix)) this.subagentTranscriptCache.delete(key);
+    }
+    for (const key of [...this.subagentTranscriptChain.keys()]) {
+      if (key.startsWith(prefix)) this.subagentTranscriptChain.delete(key);
+    }
   }
 
   /**

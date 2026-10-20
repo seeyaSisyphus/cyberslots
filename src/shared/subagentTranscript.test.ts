@@ -288,3 +288,31 @@ describe('stripToolCallArgEcho 非工具 JSON 的保留与线性扫描', () => {
     expect(stripToolCallArgEcho(big)).toBe(big);
   });
 });
+
+/**
+ * 子代理 notice / streaming（2026-10-19 OMP 子代理体验修复）：
+ *   · streaming=true 的 partial output 不得被提前判 completed（否则工具还在跑就显示完成）；
+ *   · closed=true 时忽略 streaming，按 output 在场判终态（终帧丢失也不会永久转圈）；
+ *   · notice 独立成条，绝不并入相邻模型正文。
+ */
+describe('buildTranscriptMessages 子代理 notice / streaming', () => {
+  it('streaming=true 且有 output 仍为 in_progress；closed=true 时按 output 判 completed', () => {
+    const entries = [
+      { seq: 1, kind: 'tool_call' as const, toolCallId: 't1', toolName: 'bash', output: 'partial output', streaming: true, ts: 1 },
+    ];
+    const live = buildTranscriptMessages(entries);
+    expect(live[0]).toMatchObject({ kind: 'tool_call', status: 'in_progress', content: { text: 'partial output' } });
+    const closed = buildTranscriptMessages(entries, { closed: true });
+    expect(closed[0]).toMatchObject({ kind: 'tool_call', status: 'completed' });
+  });
+
+  it('notice 独立成条，不并入相邻正文（前后 text 各自成气泡）', () => {
+    const msgs = buildTranscriptMessages([
+      { seq: 1, kind: 'text', text: 'before', ts: 1 },
+      { seq: 2, kind: 'notice', text: 'Compacting context…', noticeLevel: 'warning', ts: 2 },
+      { seq: 3, kind: 'text', text: 'after', ts: 3 },
+    ]);
+    expect(msgs.map((m) => m.kind)).toEqual(['text', 'notice', 'text']);
+    expect(msgs[1]).toMatchObject({ kind: 'notice', text: 'Compacting context…', noticeLevel: 'warning' });
+  });
+});

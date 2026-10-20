@@ -260,6 +260,23 @@ function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'work
 
 /** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
  *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
+/** 子代理系统行（压缩/告警）：弱色小字，不伪装成模型正文。 */
+function NoticeLine({
+  text,
+  level,
+}: {
+  text: string;
+  level?: 'info' | 'warning' | 'error';
+}): JSX.Element {
+  const tone = level === 'error' ? 'text-danger' : level === 'warning' ? 'text-warn' : 'text-ink-faint';
+  return (
+    <div className={`flex items-start gap-2 px-1 py-1 text-[11.5px] leading-5 ${tone}`} data-subagent-notice={level ?? 'info'}>
+      <span className="mt-[2px] shrink-0">•</span>
+      <span className="min-w-0 whitespace-pre-wrap break-words">{text}</span>
+    </div>
+  );
+}
+
 function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: string }): JSX.Element {
   const [open, setOpen] = useState(false);
   // 摘要 / 快照折叠只随流项引用变化重算（ActivityWindow 那种每秒计时器不在这里，
@@ -320,6 +337,7 @@ function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: strin
     );
   }
   if (m.kind === 'thinking') return <ThinkingBlock text={m.text ?? ''} streaming={m.streaming === true} createdAt={m.createdAt} />;
+  if (m.kind === 'notice') return <NoticeLine text={m.text ?? ''} level={m.noticeLevel} />;
   if (m.kind === 'tool_call') return <EntryLine entry={m} />;
   // turn_end 只是折叠边界（转录合成），不渲染为内容行。
   if (m.kind === 'turn_end') return <></>;

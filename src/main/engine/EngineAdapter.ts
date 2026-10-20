@@ -6,7 +6,7 @@
  * app-server JSON-RPC. Both translate into `EngineEvent`s.
  */
 
-import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, UsageInfo, UsageModelSegment } from '@shared/types';
+import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
 
 /** 在途回合用量快照的返回形状(codex 语义:inputTokens 含 cachedInputTokens 子集)。 */
 export interface InFlightUsageSnapshot {
@@ -225,6 +225,15 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    *  调用方提示「已结束」而不是报错）。入参是引擎侧子代理 id —— 卡上
    *  `content.subagent.ids` 的来源；**不参与能力快照**（显式键表，不会造 UI 能力位）。 */
   cancelSubagent?(subagentId: string): Promise<boolean>;
+  /** 读取一个子代理的完整转录（可选；缺席 = 该引擎没有按需回看通道）。
+   *  主进程只在「直接读转写文件失败」时调用它作为一次性兜底；实现方返回
+   *  `source:'rpc-fallback'`，调用方不得把它放进轮询。 */
+  readSubagentTranscript?(
+    ref: { subagentId?: string; sessionFile?: string },
+    fromByte?: number,
+  ): Promise<WorkflowAgentTranscript>;
+  /** 运行中子代理快照（可选；用于卡上没有 transcriptIds 时解析当前成员）。 */
+  listSubagents?(): Promise<Array<{ id: string; parentToolCallId?: string; sessionFile?: string }>>;
   /** Kill the engine process and release resources. */
   dispose(): Promise<void>;
 

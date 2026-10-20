@@ -423,7 +423,7 @@ describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调�
   });
 
   it('★ 裸 progress.line 不挂 task 视图（命令卡的流式末行不得升级成任务卡）', () => {
-    // 还原旧的本地判据 `!!c?.progress`（或任何与共享分类不同源、认 line 的判据）
+    // 还原旧的本地判据 `!!c?.progress`（或任何与共享分类不同源的「认 line」判据）
     // → 首条断言红。真实落库形态（2026-10-20 kimi 会话实测）：Bash 卡恒带
     // `progress: { line: '' }`（输出以 \n 结尾 ⇒ 末行提取为空串）。
     const bash = toRemoteMessages([
@@ -1026,5 +1026,36 @@ describe('toRemoteMessages Monitor 卡投影', () => {
     if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(out.monitor?.events).toHaveLength(31);
     expect(out.monitor?.events?.at(-1)).toBe(long);
+  });
+});
+
+/**
+ * 子代理转录投影 parity（2026-10-19 OMP 子代理体验修复）：
+ * 手机端 live 过程流与完整历史共用 RemoteTranscriptEntry；notice/streaming 字段
+ * 必须在白名单里显式拷贝（手写拷贝无 parity 守卫，漏了 typecheck 也抓不到）。
+ * `sessionFile` 是主进程内部绝对路径，绝不允许投影到手机。
+ */
+describe('toRemoteMessageBody — 子代理转录 parity', () => {
+  it('transcriptIds / streaming / noticeLevel 同帧投影；sessionFile 不外泄', () => {
+    const out = toRemoteMessages([
+      toolMsg({
+        toolKind: 'task',
+        toolName: 'task',
+        content: {
+          subagent: { ids: ['A'], transcriptIds: ['A'], sessionFile: '/secret/Sub.jsonl' },
+          progress: {
+            transcript: [
+              { seq: 1, kind: 'tool_call', toolCallId: 't1', output: 'partial', streaming: true, ts: 1 },
+              { seq: 2, kind: 'notice', text: 'Compacting', noticeLevel: 'warning', ts: 2 },
+            ],
+          },
+        },
+      }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.task?.subagent?.transcriptIds).toEqual(['A']);
+    expect((out.task?.subagent as Record<string, unknown> | undefined)?.sessionFile).toBeUndefined();
+    expect(out.task?.progress?.transcript?.[0]).toMatchObject({ kind: 'tool_call', streaming: true, output: 'partial' });
+    expect(out.task?.progress?.transcript?.[1]).toMatchObject({ kind: 'notice', noticeLevel: 'warning', text: 'Compacting' });
   });
 });

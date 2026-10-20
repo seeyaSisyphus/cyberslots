@@ -557,7 +557,7 @@ export interface SubagentApplyStatus {
 /** 子代理过程流条目（桌面 SubagentTranscriptEntry 同构投影，字段已按远端上限截断）。 */
 export interface RemoteTranscriptEntry {
   seq: number;
-  kind: string;
+  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice';
   text?: string;
   input?: string;
   output?: string;
@@ -565,6 +565,10 @@ export interface RemoteTranscriptEntry {
   toolKind?: string;
   /** 引擎原始工具名（与展示目标 `text` 分离；旧数据缺省时按 `text` 兜底）。 */
   toolName?: string;
+  /** 工具执行中增量输出标记：true 时即使已有 output 仍为 in_progress。 */
+  streaming?: boolean;
+  /** notice 条目的严重级别。 */
+  noticeLevel?: 'info' | 'warning' | 'error';
   ok?: boolean;
   ts: number;
 }
@@ -578,6 +582,14 @@ export interface RemoteWorkflowAgentTranscript {
   missing?: boolean;
   unavailable?: boolean;
   tooLarge?: boolean;
+  /** 下一次增量读取的绝对文件偏移。 */
+  nextByte?: number;
+  /** 累计解析条目数（下一次增量读取的 seqBase）。 */
+  nextSeq?: number;
+  /** 文件被重写，调用方需清空累计后重读。 */
+  reset?: boolean;
+  /** file = 直接读文件（可增量轮询）；rpc-fallback = 一次性引擎兜底。 */
+  source?: 'file' | 'rpc-fallback';
 }
 
 /** 动态工作流卡的子代理成员（桌面 WorkflowAgentView 同构，源 @shared/types）。 */
@@ -680,6 +692,8 @@ export interface RemoteTaskCardView {
     agentType?: string;
     /** 引擎侧子代理 id（单独取消的寻址键；不是展示字段）。批量派发一张卡多个 id。 */
     ids?: string[];
+    /** 该卡全部成员 id（含已终态；完整历史按 [0] 寻址）。 */
+    transcriptIds?: string[];
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }

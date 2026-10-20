@@ -12,10 +12,15 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const rpcState = vi.hoisted(() => ({ transcript: null as unknown }));
+
 vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
-    call: (method: string) =>
-      method === 'session.cancelSubagents' ? { cancelled: 2, noop: 0, failed: 0 } : {},
+    call: (method: string) => {
+      if (method === 'session.cancelSubagents') return { cancelled: 2, noop: 0, failed: 0 };
+      if (method === 'session.workflowTranscript') return rpcState.transcript ?? {};
+      return {};
+    },
   }),
 );
 
@@ -42,7 +47,7 @@ const BACKGROUND: ToolCallMsg = {
   status: 'in_progress',
   task: {
     background: true,
-    subagent: { agentType: 'reviewer', ids: ['A', 'B'] },
+    subagent: { agentType: 'reviewer', ids: ['A', 'B'], transcriptIds: ['A', 'B'] },
     progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: 'BODY', ts: 1 }] },
   },
 } as ToolCallMsg;
@@ -83,6 +88,7 @@ const stopButton = (): HTMLButtonElement | undefined =>
 
 beforeEach(() => {
   useI18nStore.setState({ locale: 'zh' });
+  rpcState.transcript = null;
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -118,10 +124,39 @@ describe('手机端后台子代理单独停止', () => {
     expect(stopButton()?.getAttribute('aria-label')).toBe('停止中…');
   });
 
-  it('前台卡不显示停止（跟回合停）', async () => {
+  it('前台运行中同样显示停止（OMP cancel_subagent 支持任意运行中成员，不停主回合）', async () => {
     await render(FOREGROUND);
     await openSheet();
-    expect(stopButton()).toBeUndefined();
+    const btn = stopButton();
+    expect(btn, '前台运行卡没有停止按钮').toBeTruthy();
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(client.call).toHaveBeenCalledWith(
+      'session.cancelSubagents',
+      { sessionId: 's1', subagentIds: ['A', 'B'] },
+      65_000,
+    );
+  });
+
+  it('抽屉打开时按 transcriptIds[0] 拉取完整历史并覆盖 live', async () => {
+    rpcState.transcript = {
+      entries: [{ seq: 1, kind: 'text', text: 'FULL_HISTORY', ts: 1 }],
+      nextByte: 10,
+      source: 'file',
+    };
+    await render(BACKGROUND);
+    await openSheet();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(client.call).toHaveBeenCalledWith(
+      'session.workflowTranscript',
+      { sessionId: 's1', messageId: 'm1', agentId: 'A' },
+      30_000,
+    );
+    expect(document.body.textContent).toContain('FULL_HISTORY');
   });
 
   it('终态卡不显示停止（无可取消）', async () => {

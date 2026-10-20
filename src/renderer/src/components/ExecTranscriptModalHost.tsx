@@ -85,6 +85,10 @@ export default function ExecTranscriptModalHost({
   );
   const state = agent?.state;
   const cardActive = msg?.status === 'in_progress' || msg?.status === 'pending';
+  // task 卡的完整历史寻址键（首个成员；与卡上 sessionFile 同源）。workflow 卡沿用
+  // store 里的 agentId。必须是原始字符串，不能把 msg 对象放进轮询 deps。
+  const firstTranscriptId = msg?.content?.subagent?.transcriptIds?.[0];
+  const transcriptAgentId = kind === 'task' ? firstTranscriptId : agentId;
   // workflow 卡：有 agent 快照就以「该子代理自己的状态 ∧ 卡（run）未终态」为准 —— 卡还
   // 开着但这条已经跑完 → 该折就折；反向成员状态卡在 running（agent-end 丢失）时，run
   // 终态（run-end 兜底收口）也能停表，杜绝无上界轮询。快照里找不到（老 run / 引擎未
@@ -92,10 +96,11 @@ export default function ExecTranscriptModalHost({
   // task 卡：没有逐成员快照，卡级状态就是它的状态。
   const live = kind === 'workflow' && agent ? isLive(state) && cardActive : cardActive;
 
-  // 后台子代理的单独停止：能力由**数据在场**判定（卡上有引擎侧 ids + background），
-  // 不按引擎名硬编码；前台子代理跟回合停，不显示。批量派发一张卡聚合多个 id → 一次全停。
+  // 运行中子代理的单独停止：能力由**数据在场**判定（卡上有引擎侧 ids），不按引擎名
+  // 硬编码；前台/后台都显示（OMP 的 cancel_subagent 支持任意运行中成员，且不打断
+  // 主回合）。批量派发一张卡聚合多个 id → 一次全停。
   const subagentIds = useMemo(() => msg?.content?.subagent?.ids ?? [], [msg]);
-  const canCancel = kind === 'task' && cardActive && msg?.content?.background === true && subagentIds.length > 0;
+  const canCancel = kind === 'task' && cardActive && subagentIds.length > 0;
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelRequested, setCancelRequested] = useState(false);
 
@@ -139,17 +144,16 @@ export default function ExecTranscriptModalHost({
     return () => clearTimeout(timer);
   }, [cancelRequested, t]);
 
-  // workflow 卡：读盘转录（**运行中**每 3s 轮询刷新，转录文件流式追加；终态/缺失停表）。
-  // task 卡的转录随消息帧到达，不需要这条通道。
+  // workflow/task 卡：按需读盘转录（运行中轮询刷新，转录文件流式追加；终态/缺失停表）。
+  // task 卡优先用完整历史；文件不可读时由主进程返回一次性 RPC 兜底（source 标记）。
   useEffect(() => {
-    if (kind !== 'workflow' || !msgId || !agentId) return;
+    if (!msgId || !transcriptAgentId) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    // 零推进退避（阶梯在 @shared/subagentTranscript，双端同构）：指纹 = 尾条 seq。卡与
-    // 成员状态都卡在运行态（后台 run 期间 server 崩溃，无 turn.ended / run-end 收口）
-    // 时终态判据永不满足，恒 unavailable 的零推进轮询在阶梯放慢后停表，杜绝无上界；
-    // 重开大窗即重试（与拉取异常不续排同款出口）。
-    let lastSeq: number | undefined;
+    // 零推进退避（阶梯在 @shared/subagentTranscript，双端同构）：指纹优先用
+    // nextByte（文件绝对偏移）—— 条目尾部窗口打满后尾 seq 不再前进，但文件仍在增长。
+    // 卡与成员状态都卡在运行态时终态判据永不满足，零推进轮询在阶梯放慢后停表。
+    let lastAdvance: number | undefined;
     let stall = 0;
     // 换目标先清空：否则新目标的首帧会显示上一个子代理的转录（读盘有往返）。
     setData(null);
@@ -157,14 +161,12 @@ export default function ExecTranscriptModalHost({
       let failed = false;
       let advanced = false;
       try {
-        const r = await window.cyberslots.sessionWorkflowTranscript(sessionId, msgId, agentId);
+        const r = await window.cyberslots.sessionWorkflowTranscript(sessionId, msgId, transcriptAgentId);
         if (!cancelled) {
           setData(r);
-          const tail = r.entries.at(-1)?.seq;
-          // 推进只认「尾 seq 前进」：unavailable/missing 的空 entries（tail=undefined）
-          // 不算推进；内容从有到无（引擎侧异常）同样不算。
-          advanced = tail !== undefined && tail !== lastSeq;
-          lastSeq = tail;
+          const fingerprint = r.nextByte ?? r.entries.at(-1)?.seq;
+          advanced = fingerprint !== undefined && fingerprint !== lastAdvance;
+          lastAdvance = fingerprint;
         }
       } catch {
         failed = true;
@@ -186,7 +188,7 @@ export default function ExecTranscriptModalHost({
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [sessionId, msgId, agentId, kind]);
+  }, [sessionId, msgId, transcriptAgentId]);
 
   // 关窗动画（modal-scale-out）需要组件在 open=false 后仍挂一拍：目标一清就 return null
   // 会硬切。故渲染入参留一份「最后一次展示」的快照，离场期间照旧显示原内容。
@@ -194,16 +196,34 @@ export default function ExecTranscriptModalHost({
     if (!msg || !mine) return null;
     const summary = msg.content?.text;
     if (kind === 'task') {
+      const liveEntries = (msg.content?.progress?.transcript ?? []) as readonly SubagentTranscriptEntry[];
+      // 完整历史非空才覆盖 live；拉取失败时不能把仍在更新的 live 窗口换成空白。
+      // 没有 transcriptAgentId 时 `data` 可能是上一个目标的残留，必须忽略。
+      const full = transcriptAgentId !== undefined && data?.entries?.length ? data.entries : undefined;
+      const notice =
+        transcriptAgentId !== undefined
+          ? full
+            ? data?.missing
+              ? t('workflowProcessMissing')
+              : data?.unavailable
+                ? t('workflowProcessUnavailable')
+                : data?.tooLarge
+                  ? t('workflowProcessTooLarge')
+                  : undefined
+            : (data?.unavailable || data?.missing) && liveEntries.length > 0
+              ? t('subagentFullHistoryUnavailableLive')
+              : undefined
+          : undefined;
       return {
         title: label,
         // task 卡没有逐成员快照，但卡自身状态就是它的执行状态（同一套词汇）。
         status: cardState(msg.status),
         closed: !live,
-        entries: (msg.content?.progress?.transcript ?? []) as readonly SubagentTranscriptEntry[],
-        taskPrompt: msg.content?.taskPrompt,
+        entries: full ?? liveEntries,
+        taskPrompt: data?.taskPrompt ?? msg.content?.taskPrompt,
         summary,
         receipt: msg.content?.receipt,
-        notice: undefined,
+        notice,
       };
     }
     return {

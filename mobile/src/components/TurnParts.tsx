@@ -1023,19 +1023,16 @@ export function WorkflowCard({ msg, sessionId: propSessionId }: { msg: ToolCallM
         {phaseCount > 0 && phases.map((phase, phaseIdx) => {
           // 阶段多状态细分判据：
           // - isPhaseRunning：活跃卡中存在 running 子代理，折叠态与展开态均由金边/微背景/BrandSpinner 强显
-          // - isPhaseQueued：活跃卡中无 running 但有 queued 子代理在候命
           // - isPhaseFailed：存在失败子代理且无重跑中成员（终态或阻断态）
           // - isPhaseDone：全部子代理完成且无失败（契约 374：图形信号由 CircleCheck 承担）
           // - isPhaseEmpty：预置步骤但尚未注入任何子代理（如 0/0 阶段）
           const totalAgents = phase.agents.length;
           const runningAgents = phase.agents.filter((a) => a.state === 'running').length;
-          const queuedAgents = phase.agents.filter((a) => a.state === 'queued').length;
           const doneAgents = phase.agents.filter((a) => a.state === 'done').length;
           const failedAgents = phase.agents.filter((a) => a.state === 'failed').length;
           const cancelledAgents = phase.agents.filter((a) => a.state === 'cancelled').length;
 
           const isPhaseRunning = active && runningAgents > 0;
-          const isPhaseQueued = active && !isPhaseRunning && queuedAgents > 0;
           const isPhaseFailed = failedAgents > 0 && !isPhaseRunning;
           const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAgents) && failedAgents === 0;
           const isPhaseEmpty = totalAgents === 0;
@@ -1658,10 +1655,11 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const failed = msg.status === 'failed';
   const taskView = msg.task;
   const sub = taskView?.subagent;
-  // 后台子代理的单独停止：能力由数据在场判定（卡上有引擎侧 ids + background），
-  // 不按引擎名硬编码；前台跟回合停，不显示。批量卡聚合多个 id → 一次全停。
+  // 运行中子代理的单独停止：能力由数据在场判定（卡上有引擎侧 ids），不按引擎名
+  // 硬编码；前台/后台都显示（OMP 的 cancel_subagent 支持任意运行中成员，且不打断
+  // 主回合）。批量卡聚合多个 id → 一次全停。
   const subagentIds = sub?.ids ?? [];
-  const canCancel = active && taskView?.background === true && subagentIds.length > 0;
+  const canCancel = active && subagentIds.length > 0;
   const [cancelBusy, setCancelBusy] = useState(false);
   const [cancelRequested, setCancelRequested] = useState(false);
   useEffect(() => {
@@ -1742,6 +1740,71 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const transcript = taskView?.progress?.transcript ?? body?.progress?.transcript ?? [];
   const tail = taskView?.progress?.tail ?? body?.progress?.tail;
   const summary = msg.detail;
+  // 完整历史：抽屉打开时按需拉取（直接读文件为主、引擎 RPC 一次性兜底）。
+  // 运行中按同一零推进退避轮询；泳道（赛马角色会话）经 useWorkflowTranscriptFetcher
+  // 覆盖走 race.workflowTranscript，与 WorkflowCard 同款。
+  const laneWfFetch = useWorkflowTranscriptFetcher();
+  const taskTranscriptId = sub?.transcriptIds?.[0];
+  const [taskExec, setTaskExec] = useState<{ forId: string; data: RemoteWorkflowAgentTranscript } | null>(null);
+  useEffect(() => {
+    if (!sheet || !taskTranscriptId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let lastAdvance: number | undefined;
+    let stall = 0;
+    const pull = async (): Promise<void> => {
+      let failed = false;
+      let advanced = false;
+      try {
+        const r = laneWfFetch
+          ? await laneWfFetch(msg.id, taskTranscriptId)
+          : await client.call<RemoteWorkflowAgentTranscript>(
+              'session.workflowTranscript',
+              { sessionId, messageId: msg.id, agentId: taskTranscriptId },
+              30_000,
+            );
+        if (!cancelled) {
+          setTaskExec({ forId: taskTranscriptId, data: r });
+          const fingerprint = r.nextByte ?? r.entries.at(-1)?.seq;
+          advanced = fingerprint !== undefined && fingerprint !== lastAdvance;
+          lastAdvance = fingerprint;
+        }
+      } catch {
+        failed = true;
+        if (!cancelled) {
+          setTaskExec({ forId: taskTranscriptId, data: { entries: [], unavailable: true } });
+        }
+      } finally {
+        if (!cancelled && !failed && active) {
+          stall = advanced ? 0 : stall + 1;
+          if (stall < TRANSCRIPT_STALL_LIMIT) {
+            timer = setTimeout(() => void pull(), transcriptPollDelayMs(stall));
+          }
+        }
+      }
+    };
+    void pull();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [sheet, taskTranscriptId, msg.id, sessionId, laneWfFetch, active]);
+  const taskExecView = taskExec && taskExec.forId === taskTranscriptId ? taskExec.data : null;
+  // 完整历史非空才覆盖 live；拉取失败时不能把仍在更新的 live 窗口换成空白。
+  const fullTaskEntries = taskExecView?.entries?.length ? taskExecView.entries : undefined;
+  const taskNotice = taskTranscriptId
+    ? fullTaskEntries
+      ? taskExecView?.missing
+        ? t('workflowProcessMissing')
+        : taskExecView?.unavailable
+          ? t('workflowProcessUnavailable')
+          : taskExecView?.tooLarge
+            ? t('workflowProcessTooLarge')
+            : undefined
+      : (taskExecView?.unavailable || taskExecView?.missing) && transcript.length > 0
+        ? t('subagentFullHistoryUnavailableLive')
+        : undefined
+    : undefined;
   // 任务书与卡内文本的关系（决定「任务」栏要不要、放哪）：
   //  ① 有派发任务书 → 它已以提问气泡呈现在流首，卡内同文本再渲染一遍纯属重复（KAP 的
   //     agent_call 就是这样：content.text = display.prompt）→ 不再要「任务」栏；
@@ -2122,9 +2185,9 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       <SubagentTranscriptSheet
         open={sheet}
         title={msg.title || t('subagentTask')}
-        entries={transcript}
+        entries={fullTaskEntries ?? transcript}
         taskId={msg.id}
-        taskPrompt={taskView?.taskPrompt}
+        taskPrompt={taskExecView?.taskPrompt ?? taskView?.taskPrompt}
         taskPromptTruncated={taskView?.taskPromptTruncated}
         summary={summary}
         receipt={taskView?.receipt}
@@ -2133,6 +2196,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         cancelBusy={cancelBusy || cancelRequested}
         onCancel={() => void handleCancel()}
         onClose={() => setSheet(false)}
+        notice={taskNotice}
       />
     </div>
   );

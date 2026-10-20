@@ -38,6 +38,10 @@ function toRemote(m: TranscriptMessage): RemoteMessage {
   if (m.kind === 'thinking') {
     return { kind: 'thinking', id: m.id, turnId: m.turnId, text: m.text ?? '', streaming: false, createdAt: m.createdAt };
   }
+  if (m.kind === 'notice') {
+    // 子代理系统行（压缩/告警）：走既有 system 消息通道，不伪装成模型正文。
+    return { kind: 'system', id: m.id, turnId: m.turnId, text: m.text ?? '', createdAt: m.createdAt };
+  }
   return {
     kind: 'tool_call',
     id: m.id,
@@ -52,7 +56,7 @@ function toRemote(m: TranscriptMessage): RemoteMessage {
 }
 
 export function buildMobileTranscriptItems(entries: readonly RemoteTranscriptEntry[], closed: boolean, taskPrompt?: string) {
-  const messages = buildTranscriptMessages(entries as never, { closed }).map(toRemote);
+  const messages = buildTranscriptMessages(entries, { closed }).map(toRemote);
   if (taskPrompt?.trim()) messages.unshift({ kind: 'user', id: SUBAGENT_PROMPT_ID, turnId: 0, text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
   return buildRenderItems(messages, { hideTurnStats: true });
 }

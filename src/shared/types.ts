@@ -80,9 +80,11 @@ export interface SubagentApplyStatus {
  *  累加/更新），渲染层 foldMessage 按 seq 合并去重 —— 避免每次全量重发整个
  *  转录（那是 O(n²) 的 IPC 与落盘开销）。 */
 export interface SubagentTranscriptEntry {
-  /** 单调递增序号，同一段的更新复用同一 seq。 */
+  /** 单调递增序号，同一段的更新复用同一 seq。批量派发的一张卡内，各成员用互不重叠
+   *  的 seq 段（适配器按成员序号分配 `seqBase`），合并侧只认 seq 唯一性。 */
   seq: number;
-  kind: 'text' | 'think' | 'tool_call' | 'tool_result';
+  /** `notice` = 子代理自身压缩/告警等系统行（不是模型正文，渲染层不得并入相邻气泡）。 */
+  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice';
   /** text/think = 正文全文（适配层每次发该条目**当前完整正文**，非 delta ——
    *  渲染层整体替换，丢帧不会永久损坏文本）；tool_call = **展示目标**（命令原文 /
    *  文件路径 / 搜索 pattern；缺省退到工具名，见 `subagentTranscript.titleOf`）。 */
@@ -99,6 +101,11 @@ export interface SubagentTranscriptEntry {
    *  卡片形态；`text` 承载展示目标（命令 / 路径），两者不可互相顶替。
    *  旧数据无此字段时由 `text` 兜底（历史 omp-rpc 曾把二者混用）。 */
   toolName?: string;
+  /** tool_call 的执行中增量输出标记：true 时即使已有 `output` 也仍是进行中；
+   *  终态 `tool_result` 到达或转录关闭（`closed`）后按结果判 completed/failed。 */
+  streaming?: boolean;
+  /** `notice` 条目的严重级别（渲染层用于着色/图标；缺省 info）。 */
+  noticeLevel?: 'info' | 'warning' | 'error';
   ok?: boolean;
   ts: number;
 }
@@ -633,6 +640,12 @@ export interface ToolCallContent {
      *  只有提供取消通道的适配器才写（omp-rpc 写 job/subagent id），其余引擎缺省
      *  → 大窗不显示停止按钮（能力由数据在场判定，不按引擎名硬编码）。 */
     ids?: string[];
+    /** 该卡聚合的全部子代理引擎 id（含已终态成员；按成员创建顺序）。完整历史按
+     *  `transcriptIds[0]` 寻址；与 `ids`（仅运行中、供取消）分离。 */
+    transcriptIds?: string[];
+    /** 主成员（`transcriptIds[0]`）的转写文件绝对路径。**内部字段**：只供主进程
+     *  直接读文件兜底，投影层（`toRemoteMessageBody`）必须剥除，绝不进 RPC。 */
+    sessionFile?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
   /** 子代理免审批标记（仅 omp headless 子代理强制 yolo 时置位）——
@@ -761,7 +774,8 @@ export interface WorkflowRunView {
 }
 
 /** 子代理转录读取结果（主进程 `workflowTranscript` 产出，经 IPC/RPC 下发）。
- *  数据层不截断（契约 225）；`entries` 已按尾部窗口收缩（显示层口径，非内容刀口）。 */
+ *  数据层不截断（契约 225）；`entries` 已按尾部窗口收缩（显示层口径，非内容刀口）。
+ *  task 卡复用同一形状：直接读文件为主、引擎 `get_subagent_messages` 为一次性兜底。 */
 export interface WorkflowAgentTranscript {
   entries: SubagentTranscriptEntry[];
   /** 派发任务书原文（首条 user 文本）。 */
@@ -770,8 +784,17 @@ export interface WorkflowAgentTranscript {
   missing?: boolean;
   /** 无可读转录目录（回执未带 transcriptDir / agentId 非法）。 */
   unavailable?: boolean;
-  /** 超字节上限，只回了尾部窗口。 */
+  /** 超字节/条目上限，只回了尾部窗口。 */
   tooLarge?: boolean;
+  /** 下一次增量读取的**绝对文件偏移**（直接读文件通道；缺省 = 不可增量/已到末尾）。 */
+  nextByte?: number;
+  /** 累计解析条目数（下一次增量读取的 seqBase；不是当前返回数组长度）。 */
+  nextSeq?: number;
+  /** 文件被重写（压缩等）导致 `fromByte > size`：调用方必须清空本地累计后重读。 */
+  reset?: boolean;
+  /** 本次结果的来源：file = 主进程直接读转写文件（可增量轮询）；
+   *  rpc-fallback = 文件不可读时的一次性引擎兜底（不应被反复轮询）。 */
+  source?: 'file' | 'rpc-fallback';
 }
 
 // ---------------------------------------------------------------- kimi 塔（Tower）
@@ -2171,8 +2194,10 @@ export type EngineEvent =
   | { type: 'remote.remove'; id: string; opId?: string }
   /** 手机端拖拽排序（session.moveQueued RPC 转发）——按 id 移到同序位。 */
   | { type: 'remote.move'; id: string; to: number; opId?: string }
-  | { type: 'text.delta'; turnId: number; text: string }
-  | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number }
+  | { type: 'text.delta'; turnId: number; text: string; messageId?: string }
+  | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number; messageId?: string }
+  | { type: 'text.segment.start'; turnId: number; messageId: string }
+  | { type: 'text.segment.end'; turnId: number; messageId: string }
   | {
       type: 'tool.upsert';
       turnId: number;
@@ -2349,9 +2374,9 @@ export type EngineEvent =
         nextAt: number;
         message: string;
       }
-    | { type: 'turn.retry.started'; turnId: number; retryId: string; attempt: number }
-    | { type: 'turn.retry.recovered'; turnId: number; retryId: string; attempts: number }
-    | { type: 'turn.retry.exhausted'; turnId: number; retryId: string; attempts: number; message: string }
+    | { type: 'turn.retry.started'; turnId: number; retryId: string; attempt: number; maxAttempts?: number; phase?: 'waiting' | 'running'; message?: string; source?: 'client' | 'engine' | 'provider' }
+    | { type: 'turn.retry.recovered'; turnId: number; retryId: string; attempts?: number; source?: 'client' | 'engine' | 'provider' }
+    | { type: 'turn.retry.exhausted'; turnId: number; retryId: string; attempts: number; message?: string; source?: 'client' | 'engine' | 'provider' }
     | { type: 'turn.retry.cancelled'; turnId: number; retryId: string }
   | { type: 'error'; turnId?: number; message: string; source: 'client' | 'engine' | 'provider'; quotaExhausted?: boolean;
       /** **语言无关**的英文原文或引擎错误码。自动重试分类只看它，`message` 降级为兜底。

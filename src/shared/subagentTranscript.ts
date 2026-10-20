@@ -42,7 +42,7 @@ export const SUBAGENT_PROMPT_ID = 'st-prompt';
 export interface TranscriptMessage {
   id: string;
   turnId: number;
-  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end' | 'user';
+  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end' | 'user' | 'notice';
   text?: string;
   streaming?: boolean;
   createdAt: number;
@@ -53,6 +53,8 @@ export interface TranscriptMessage {
   toolKind?: string;
   status?: string;
   content?: { text?: string };
+  /** kind='notice'：子代理自身压缩/告警的系统行级别（渲染层着色；缺省 info）。 */
+  noticeLevel?: 'info' | 'warning' | 'error';
 }
 
 /** `buildTranscriptMessages` 的产物：「转录条目能还原出的 kind」子集（**不含 user**）。
@@ -60,7 +62,7 @@ export interface TranscriptMessage {
  *  但条目转换本身永远不产出 user —— 移动端 `toRemote` 的 else 分支按 tool_call
  *  构造，若返回类型放任 user 会给下游留下静默走错分支的雷。 */
 export type TranscriptEntryMessage = TranscriptMessage & {
-  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end';
+  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end' | 'notice';
 };
 
 /** 工具卡标题显示上限（对象位，超长入参不进标题）。**显示层**刀口，不在数据层。 */
@@ -616,6 +618,10 @@ export function buildTranscriptMessages(
         // 旧 omp-rpc 条目没有 toolName/toolKind：从 `input` 的入参 JSON 无损还原，
         // 历史卡也能出命令/路径/pattern 与正确动词（见 legacyOmpToolCall）。
         const legacy = legacyOmpToolCall(e);
+        // 执行中增量输出（streaming）不等于终态：引擎先推 partial output，终态由
+        // 随后的 tool_result 或转录关闭（closed）裁定 —— 否则手机/桌面会在工具还在
+        // 跑时提前显示「已完成」。
+        const streaming = e.streaming === true && opts?.closed !== true;
         out.push({
           id,
           turnId: 0,
@@ -628,11 +634,25 @@ export function buildTranscriptMessages(
           toolKind: e.toolKind ?? legacy?.toolKind ?? 'other',
           // 自足工具条目（引擎把结果写回同一条目）：output 即终态。分离式
           // （kimi/claude 另发 tool_result）由下方配对分支回填。
-          status: e.ok === false ? 'failed' : e.output != null ? 'completed' : 'in_progress',
+          status: e.ok === false ? 'failed' : e.output != null && !streaming ? 'completed' : 'in_progress',
           content: { text: e.output ?? e.input },
           createdAt: e.ts,
         });
         // 工具卡打断正文气泡的续写（后续 text 要另起一条）。
+        openKind = undefined;
+        openAt = -1;
+        continue;
+      }
+      case 'notice': {
+        // 系统行：独立成条，绝不并入相邻正文气泡（openKind 清空）。
+        out.push({
+          id: `st-${e.seq}`,
+          turnId: 0,
+          kind: 'notice',
+          text: e.text ?? '',
+          createdAt: e.ts,
+          ...(e.noticeLevel !== undefined ? { noticeLevel: e.noticeLevel } : {}),
+        });
         openKind = undefined;
         openAt = -1;
         continue;

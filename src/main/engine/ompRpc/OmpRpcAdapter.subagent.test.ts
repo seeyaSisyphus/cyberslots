@@ -20,7 +20,8 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import type { EngineEvent } from '@shared/types';
+import type { EngineEvent, SubagentTranscriptEntry } from '@shared/types';
+import { buildTranscriptMessages } from '@shared/subagentTranscript';
 import { OmpRpcAdapter, OMP_RPC_GOAL_OVERLAY_YAML, buildOmpRpcArgs, parseTaskResultEnvelopes } from './OmpRpcAdapter';
 
 type Json = Record<string, unknown>;
@@ -43,7 +44,7 @@ const cardsFor = (events: EngineEvent[], id: string) =>
   upserts(events).filter((e) => e.toolCallId === id);
 
 /** 所有卡帧里的转录条目按 seq 合并（同 seq 取最新 = 渲染层整体替换口径）。 */
-type TranscriptProbeEntry = { seq: number; kind: string; text?: string; toolName?: string; toolKind?: string };
+type TranscriptProbeEntry = SubagentTranscriptEntry;
 function transcriptBySeq(events: EngineEvent[]): Map<number, TranscriptProbeEntry> {
   const merged = new Map<number, TranscriptProbeEntry>();
   for (const card of cardsFor(events, 'call_1')) {
@@ -382,5 +383,146 @@ describe('OmpRpcAdapter goal / 命令 / steer', () => {
     expect(out[0]!.output).toBe('OK');
     expect(out[1]!.status).toBe('cancelled');
     expect(out[1]!.abortReason).toBe('Cancelled by caller');
+  });
+});
+
+// ---------------------------------------------------------------- 子代理体验修复
+
+function lifecycleFor(
+  id: string,
+  status: string,
+  opts: { parentToolCallId?: string; sessionFile?: string; index?: number } = {},
+): Json {
+  return {
+    type: 'subagent_lifecycle',
+    payload: {
+      id,
+      agent: 'task',
+      parentToolCallId: opts.parentToolCallId ?? 'call_1',
+      agentSource: 'bundled',
+      status,
+      ...(opts.sessionFile !== undefined ? { sessionFile: opts.sessionFile } : {}),
+      index: opts.index ?? 0,
+    },
+  };
+}
+
+function subEvent(id: string, event: Json): Json {
+  return { type: 'subagent_event', payload: { id, event } };
+}
+
+describe('OmpRpcAdapter 子代理体验修复', () => {
+  it('tool_execution_update 增量回填输出，且 streaming 保持 in_progress', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycleFor('SubOk', 'started', { sessionFile: SUB_FILE }));
+    as.handleFrame(subEvent('SubOk', { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'npm test' } }));
+    as.handleFrame(
+      subEvent('SubOk', {
+        type: 'tool_execution_update',
+        toolCallId: 't1',
+        toolName: 'bash',
+        partialResult: { content: [{ type: 'text', text: 'PASS 1' }] },
+      }),
+    );
+    const entries = [...transcriptBySeq(events).values()];
+    const tool = entries.find((e) => e.kind === 'tool_call' && e.toolCallId === 't1')!;
+    expect(tool.output).toBe('PASS 1');
+    expect(tool.streaming).toBe(true);
+    // 渲染层：执行中仍是 in_progress；转录关闭后按 output 判 completed。
+    expect(buildTranscriptMessages([tool])[0]).toMatchObject({ status: 'in_progress' });
+    expect(buildTranscriptMessages([tool], { closed: true })[0]).toMatchObject({ status: 'completed' });
+    void adapter.dispose();
+  });
+
+  it('auto_compaction / notice → 可见 notice 条目（含级别）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycleFor('SubOk', 'started', { sessionFile: SUB_FILE }));
+    as.handleFrame(subEvent('SubOk', { type: 'auto_compaction_start', reason: 'threshold', action: 'context-full' }));
+    as.handleFrame(subEvent('SubOk', { type: 'auto_compaction_end', action: 'context-full', aborted: false, willRetry: false }));
+    as.handleFrame(subEvent('SubOk', { type: 'auto_compaction_end', action: 'context-full', aborted: false, willRetry: false, errorMessage: 'boom' }));
+    as.handleFrame(subEvent('SubOk', { type: 'notice', level: 'warning', message: 'Careful' }));
+    const notices = [...transcriptBySeq(events).values()].filter((e) => e.kind === 'notice');
+    expect(notices.map((n) => n.text)).toEqual([
+      'Compacting context…',
+      'Context compacted',
+      'Context compaction failed: boom',
+      'Careful',
+    ]);
+    expect(notices[2]!.noticeLevel).toBe('warning');
+    expect(notices[3]!.noticeLevel).toBe('warning');
+    void adapter.dispose();
+  });
+
+  it('卡上 transcriptIds 与主成员 sessionFile 同源；主成员无 sessionFile 时不借用兄弟的', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycleFor('SubA', 'started', { sessionFile: '/tmp/a.jsonl', index: 0 }));
+    as.handleFrame(lifecycleFor('SubB', 'started', { sessionFile: '/tmp/b.jsonl', index: 1 }));
+    const card = cardsFor(events, 'call_1').at(-1)!;
+    expect(card.content?.subagent?.transcriptIds).toEqual(['SubA', 'SubB']);
+    expect(card.content?.subagent?.sessionFile).toBe('/tmp/a.jsonl');
+
+    const second = makeAdapter();
+    second.as.handleFrame(lifecycleFor('SubA', 'started', { index: 0 }));
+    second.as.handleFrame(lifecycleFor('SubB', 'started', { sessionFile: '/tmp/b.jsonl', index: 1 }));
+    const card2 = cardsFor(second.events, 'call_1').at(-1)!;
+    expect(card2.content?.subagent?.transcriptIds).toEqual(['SubA', 'SubB']);
+    expect(card2.content?.subagent?.sessionFile).toBeUndefined();
+    void adapter.dispose();
+    void second.adapter.dispose();
+  });
+
+  it('批量成员 seq 段隔离；同 id 终态复用后仍不与存活兄弟撞号', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycleFor('SubA', 'started', { sessionFile: '/tmp/a.jsonl', index: 0 }));
+    as.handleFrame(subEvent('SubA', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'A1' } }));
+    as.handleFrame(lifecycleFor('SubA', 'completed', { index: 0 }));
+    as.handleFrame(lifecycleFor('SubB', 'started', { sessionFile: '/tmp/b.jsonl', index: 1 }));
+    as.handleFrame(subEvent('SubB', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'B1' } }));
+    // 同 id 复用：SubA 已终态 → 新 started 删除旧视图并按下一个 ordinal 重建。
+    as.handleFrame(lifecycleFor('SubA', 'started', { sessionFile: '/tmp/a2.jsonl', index: 2 }));
+    as.handleFrame(subEvent('SubA', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'A2' } }));
+    const all = cardsFor(events, 'call_1').flatMap((c) => c.content?.progress?.transcript ?? []);
+    const seqOf = (text: string): number | undefined => all.find((e) => e.text === text)?.seq;
+    const a1 = seqOf('A1')!;
+    const b1 = seqOf('B1')!;
+    const a2 = seqOf('A2')!;
+    expect(new Set([a1, b1, a2]).size).toBe(3);
+    expect(a1).toBeLessThan(1_000_000);
+    expect(b1).toBeGreaterThanOrEqual(1_000_000);
+    expect(a2).toBeGreaterThanOrEqual(2_000_000);
+    void adapter.dispose();
+  });
+
+  it('readSubagentTranscript 走 get_subagent_messages 并解析 entries', async () => {
+    const { adapter } = makeAdapter();
+    const requests: Json[] = [];
+    const entry = {
+      type: 'message',
+      id: 'e1',
+      parentId: null,
+      timestamp: new Date(1000).toISOString(),
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'text', text: 'hello' },
+          { type: 'toolCall', id: 't1', name: 'bash', arguments: { command: 'ls -la' } },
+        ],
+      },
+    };
+    (adapter as unknown as { transport: unknown }).transport = {
+      request: async (req: Json) => {
+        requests.push(req);
+        return { success: true, data: { entries: [entry], nextByte: 42 } };
+      },
+      dispose: async () => undefined,
+    };
+    const r = await adapter.readSubagentTranscript({ subagentId: 'SubOk' });
+    expect(requests[0]).toMatchObject({ type: 'get_subagent_messages', subagentId: 'SubOk' });
+    expect(r.source).toBe('rpc-fallback');
+    expect(r.entries.map((e) => e.kind)).toEqual(['text', 'tool_call']);
+    expect(r.entries[1]).toMatchObject({ toolName: 'bash', toolKind: 'execute', text: 'ls -la' });
+    expect(r.nextByte).toBe(42);
+    expect(r.nextSeq).toBe(2);
+    void adapter.dispose();
   });
 });

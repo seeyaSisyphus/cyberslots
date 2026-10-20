@@ -501,12 +501,18 @@ describe('子代理执行过程大窗：后台子代理单独停止', () => {
     expect(stopButton(container)?.getAttribute('aria-label')).toBe('停止中…');
   });
 
-  it('前台卡不显示停止（跟回合停）', async () => {
+  it('前台运行中同样显示停止（OMP cancel_subagent 支持任意运行中成员，不停主回合）', async () => {
     const { container } = await mount(
       <MessageList sessionId="s1" messages={[user('u1', 1), cancelableTask('in_progress', false)]} />,
     );
     await openTaskModal(container);
-    expect(stopButton(container)).toBeUndefined();
+    const btn = stopButton(container);
+    expect(btn, '前台运行卡没有停止按钮').toBeTruthy();
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(cancelSpy()).toHaveBeenCalledWith('s1', ['A', 'B']);
   });
 
   it('终态卡不显示停止（无可取消）', async () => {
@@ -542,5 +548,73 @@ describe('子代理执行过程大窗：后台子代理单独停止', () => {
     });
     await flush();
     expect(useToastStore.getState().active?.message).toContain('1 个子代理取消失败');
+  });
+});
+
+/**
+ * TaskCard 完整历史（2026-10-19 OMP 子代理体验修复）：
+ *  · 卡上有 transcriptIds 时，大窗优先用按需读到的完整历史覆盖 live 2000 条窗口；
+ *  · 完整历史不可用时回退 live，并显示降级提示（不能把仍在更新的内容换成空白）。
+ */
+describe('子代理执行过程大窗：TaskCard 完整历史', () => {
+  function taskWithTranscript(liveText: string): UnifiedMessage {
+    return {
+      kind: 'tool_call',
+      id: 'm-task',
+      turnId: 1,
+      toolCallId: 'tc-task',
+      toolKind: 'task',
+      toolName: 'task',
+      title: '审计代码',
+      status: 'in_progress',
+      createdAt: 1000,
+      content: {
+        text: 'SUMMARY_TEXT',
+        subagent: { transcriptIds: ['SubA'], ids: ['SubA'] },
+        progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: liveText, ts: 1 }] },
+      },
+    } as unknown as UnifiedMessage;
+  }
+
+  const transcriptSpy = (): ReturnType<typeof vi.fn> =>
+    (window as unknown as { cyberslots: { sessionWorkflowTranscript: ReturnType<typeof vi.fn> } }).cyberslots
+      .sessionWorkflowTranscript;
+
+  async function openTaskModal(container: HTMLElement): Promise<void> {
+    const btn = [...container.querySelectorAll('[role="button"]')].find(
+      (b) => b.getAttribute('aria-label') === '放大查看执行过程',
+    );
+    expect(btn, '找不到 TaskCard 的 ⤢').toBeTruthy();
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+  }
+
+  it('完整历史非空时覆盖 live（2500 条仍能取到尾部最新条目）', async () => {
+    const full = Array.from({ length: 2500 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'text' as const,
+      text: `FULL_${i}`,
+      ts: i + 1,
+    }));
+    transcriptSpy().mockResolvedValueOnce({ entries: full, nextByte: 12345, source: 'file' });
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), taskWithTranscript('LIVE_ONLY')]} />,
+    );
+    await openTaskModal(container);
+    expect(transcriptSpy()).toHaveBeenCalledWith('s1', 'm-task', 'SubA');
+    expect(container.textContent).toContain('FULL_2499');
+    expect(container.textContent).not.toContain('LIVE_ONLY');
+  });
+
+  it('完整历史不可用时回退 live 并提示降级', async () => {
+    transcriptSpy().mockResolvedValueOnce({ entries: [], unavailable: true });
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), taskWithTranscript('LIVE_ONLY')]} />,
+    );
+    await openTaskModal(container);
+    expect(container.textContent).toContain('LIVE_ONLY');
+    expect(container.textContent).toContain('完整历史暂不可用');
   });
 });

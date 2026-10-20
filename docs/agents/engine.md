@@ -178,4 +178,6 @@
 
 438. **子代理转录条目的工具名与展示目标分离契约（强制）**：转录工具条目必须同时给出 `toolName`（判据：动词表 / 卡片分派）与 `text`（展示目标：命令 / 路径 / pattern），映射走双端唯一真源 `src/shared/ompTool.ts`；**严禁**互相顶替 —— 拿展示目标当工具名会被动词表按路径子串误判，只有工具名则过程流退化成裸 `bash` / `read`。转录增量的 `assistantMessageEvent` 只认 `text_delta` / `thinking_delta`，`toolcall_delta`（工具入参 JSON 分片）绝不进正文或进度行；已落库的历史污染由显示层自愈（`stripToolCallArgEcho` / `legacyOmpToolCall`），数据层原文与 journal 不动。
 
+440. **子代理过程流「完整历史 / 实时增量 / 系统行 / 前台取消」契约（强制）**：子代理卡内的 live 过程流仍受 2000 条环形窗口约束；用户按需查看完整历史时必须走「直接读转写文件为主（增量、4MB / 20000 条有界、父会话目录或 artifacts 目录双锚 + realpath 校验），引擎 `get_subagent_messages` 仅作一次性兜底（结果缓存并带 `source` 标记，不得每轮轮询重打）」；`tool_execution_update` 必须增量回填且保持 in_progress，终态由 `tool_result` 或转录关闭裁定；子代理自身的压缩 / notice 必须以独立 notice 系统行呈现，不得并入模型正文；同一 task 卡批量派发的各成员必须使用互不重叠的 seq 段；运行中的前台 / 后台子代理都允许单独停止，且不得打断主回合。
+
 442. **工具卡呈现分类的 progress 判据契约（强制）**：`task` 呈现只认权威结构证据 —— `toolKind:'task'` / 工具名 `task` / `content.bgWait`（kimi TaskOutput 等待卡）/ 非空的 `progress.transcript|events|tail` / `progress.activity` / 手机投影 `task` 视图；**裸 `progress.line`（含空串）与空数组一律不算** —— kimi `tool.progress` 会给普通命令卡写流式末行（输出以 `\n` 结尾时恒为 `''`），认 line 会把命令卡误判成子代理任务卡（双端大卡，2026-10-20 真机会话 17/17 张 Bash 卡实测）。该判据双端唯一真源为 `src/shared/toolPresentation.ts` 的 `toolPresentationOf`，手机投影 `settingsProjection.toRemoteTaskView` 必须直接复用、严禁本地另写一份；收窄此类判据前必须排查全部消费点。
