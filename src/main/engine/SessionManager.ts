@@ -39,7 +39,7 @@ import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
 import { isImplausibleContextUsed, usageSeedFromMessages } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -49,6 +49,10 @@ import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
+import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
+import { TurnClock } from './session/turnClock';
+import { SteerEchoTracker } from './session/steerEchoTracker';
+import { ShadowGitGuard } from './session/shadowGitGuard';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
@@ -130,9 +134,6 @@ import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecSt
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
 import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from './ompRpc/subagentTranscript';
 import { buildDshTranscript } from './dsh/dshTranscript';
-
-/** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
-const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** dsh 子代理转录的快照消息窗口。服务端缺省 50 条，实测会让 55/104 个 workflow 成员
  *  丢掉派发任务书（任务书在子会话首条，窗口只截尾部）；500 条实测 104/104 取全。
@@ -456,20 +457,8 @@ export class SessionManager {
    *  complete 那一刻算一次，若那时才起表就拿不到「此前暂停了多久」，故全程维护。
    *  goal 清空/会话关闭时删除（见 clearGoalTracking）。 */
   private readonly goalClocks = new Map<string, GoalClock>();
-  /** 各会话**本轮执行起点**（wall clock 毫秒）——手机端顶栏「执行中」胶囊的
-   *  时长基准（经 `turnElapsedFor` 投影为 `SessionSummary.turnElapsedMs` 已流逝
-   *  毫秒；跨端绝不裸减对方时钟，契约 44）。
-   *
-   *  语义 = 桌面渲染层 `chatStore.ui[sessionId].turnStartedAt` 的主进程孪生：
-   *  空闲→忙碌跳变盖章、回合收尾（turn.ended / 状态回落非运行态）收表。
-   *  为什么不复用 `inFlightTurn`（兜底记账在途回合）：它按 turnId>0 过滤，
-   *  「无回合」哨兵与 dispatching 窗口都不在册，而胶囊在那些窗口同样在显示。
-   *  为什么不落盘：回合是进程内概念，重启后没有在跑的回合，落盘只会留下
-   *  陈旧起点（旧值 + 新时钟 = 越界时长）。 */
-  private readonly turnClockStartedAt = new Map<string, { startedAt: number; id: string }>();
-  /** 同回合「已上屏时长」单调台账（**每会话一条**，随回合开表重置）：
-   *  跨端链路乱序可达，旧帧补投时不得让已跑很久的计时倒退（见 turnElapsedFor）。 */
-  private readonly turnClockShownMs = new Map<string, { id: string; ms: number }>();
+  /** 本轮计时台账（跨端乱序/单调性语义见 session/turnClock.ts）。 */
+  private readonly turnClock: TurnClock;
   private readonly goalDispatchInFlight = new Set<string>();
   /** Goal 完成公告暂存（回合在跑时挂起，turn.ended 后补插 —— 公告排在最终输出
    *  之后；与旧渲染层 pendingGoalDone 同语义，权威迁移后由主进程承载）。 */
@@ -535,12 +524,7 @@ export class SessionManager {
    *  drain 统一实现（路径 A = 无挂起回合收尾；路径 B = background.status
    *  alive/pending 双归零且无活跃回合）。随会话删除清理。 */
   private readonly deferredCompletion = new Set<string>();
-  /** codex 等「steer 可确认」引擎的待回显登记：RPC 已接受、引擎尚未真正
-   *  消费（drain pending input）的 steer。确认或超时后补发 user.echo。 */
-  private readonly pendingSteerEcho = new Map<string, Map<string, { text: string; attachments?: string[]; timer: ReturnType<typeof setTimeout> }>>();
-  /** steer 确认兜底：引擎接受后迟迟没有 userMessage item（回合中断/连接
-   *  异常）时按已送达回显，避免队列项和气泡永久卡在「引导中」。 */
-  private readonly STEER_CONFIRM_TIMEOUT_MS = 60_000;
+  private readonly steerEcho: SteerEchoTracker;
 
   /** 提问 mark 快照的等待上限：影子 git 在同 root 多会话争用时可能排队
    *  数秒到数分钟，而 mark 只是「回退到此提问」的还原点、不是消息投递的
@@ -769,7 +753,7 @@ export class SessionManager {
     if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting') return true;
     if (this.dispatchingCount.has(sessionId)) return true;
     if (this.pendingDispatchAborts.has(sessionId)) return true;
-    if (this.pendingSteerEcho.has(sessionId)) return true;
+    if (this.steerEcho.hasPending(sessionId)) return true;
     if (this.historyVisionSkips.has(sessionId)) return true;
     if (this.undoingSessions.has(sessionId)) return true;
     if (this.turnOpen.has(sessionId)) return true;
@@ -854,6 +838,29 @@ export class SessionManager {
     private readonly directUsage: DirectUsageRecorder,
   ) {
     this.userDataDir = app.getPath('userData');
+    // 本轮计时的活跃态判定必须晚绑定：sessions 表与 dispatching 状态都在构造后填充。
+    this.turnClock = new TurnClock({
+      isActiveTurn: (sessionId) => {
+        const s = this.sessions.get(sessionId);
+        return !!s && (s.meta.status === 'running' || s.meta.status === 'awaiting' || this.isDispatching(sessionId));
+      },
+      now: () => Date.now(),
+      newId: () => randomUUID(),
+    });
+    // 回执台账的 host 全部晚绑定：attach() 在构造之后才设置 target，forward 也
+    // 会被测试替换（usageSeed/modelHeal/turnRetry 共 6 处 spy）。
+    this.remoteQueueAck = new RemoteQueueAckTracker({
+      isTargetUsable: () => !!this.target && !this.target.isDestroyed(),
+      send: (sessionId, event) => this.forward(sessionId, event),
+    });
+    // steer 待回显台账的 host 全部晚绑定：sessions 表在构造后填充，forward 也
+    // 会被测试替换；审计走注入回调，模块不持有 compatAudit 单例。
+    this.steerEcho = new SteerEchoTracker({
+      hasSession: (sessionId) => this.sessions.has(sessionId),
+      engineOf: (sessionId) => this.sessions.get(sessionId)?.meta.engine,
+      forward: (sessionId, event) => this.forward(sessionId, event),
+      recordAudit: (engine, kind, detail, raw) => compatAudit.record(engine, kind, detail, raw),
+    });
     this.usageLedger = new UsageLedger(join(this.userDataDir, 'usage-ledger.json'));
     this.usageRollbackLedger = new UsageLedger(join(this.userDataDir, 'usage-rollback-ledger.json'));
     this.usageCheckpointLedger = new UsageLedger(join(this.userDataDir, 'usage-checkpoint-ledger.json'));
@@ -878,11 +885,20 @@ export class SessionManager {
       confirm: (cwd) => this.kimiTrustConfirm(cwd),
     });
     this.sweepWorktreeWorkspaceEntities();
+    // 影子 git 判拒/维护的 host 全部晚绑定：sessions 表在构造后填充，forward 也会
+    // 被测试替换；userDataDir 现取，与旧实现 marker 路径语义一致。
+    this.shadowGuard = new ShadowGitGuard({
+      listSessions: () => [...this.sessions.values()].map((s) => ({ id: s.meta.id, cwd: s.meta.cwd })),
+      forward: (sessionId, event) => this.forward(sessionId, event),
+      sweepShadow: (liveRoots) => this.changes.sweepShadow(liveRoots),
+      gcShadow: (root, keepSessionIds) => this.changes.gcShadow(root, keepSessionIds),
+      userDataDir: () => app.getPath('userData'),
+    });
     // 影子 git 容量闸门：阈值同步 + 判拒会话公告（防整盘 cwd 把 userData 所在盘塞满）。
     // settings 无订阅机制，阈值运行期改动最迟下次启动生效。
     this.changes.setLimits(this.settings.get().shadowGit);
-    this.changes.onShadowRefused = (root, refusal) => this.publishShadowRefusal(root, refusal);
-    this.changes.onShadowRecovered = (root) => this.clearShadowRefusal(root);
+    this.changes.onShadowRefused = (root, refusal) => this.shadowGuard.publishRefusal(root, refusal);
+    this.changes.onShadowRecovered = (root) => this.shadowGuard.clearRefusal(root);
   }
 
   /** 共享 server 引擎的全局子代理配置接线（组合根调用一次，早于任何 spawn）。
@@ -3018,7 +3034,7 @@ export class SessionManager {
     if (s.meta.raceId || s.meta.sidechat) return false;
     if (this.dispatchingCount.has(id)) return false;
     if (this.pendingDispatchAborts.has(id)) return false;
-    if (this.pendingSteerEcho.has(id)) return false;
+    if (this.steerEcho.hasPending(id)) return false;
     if (this.historyVisionSkips.has(id)) return false;
     if (this.undoingSessions.has(id)) return false;
     if (this.turnOpen.has(id)) return false;
@@ -5202,75 +5218,29 @@ export class SessionManager {
     return true;
   }
 
-  /** 登记待确认的 steer 回显；确认到达或超时后统一补发 user.echo。 */
+  /** 登记待确认的 steer 回显（实现与超时兜底语义见
+   *  session/steerEchoTracker.ts）。 */
   private trackPendingSteerEcho(
     sessionId: string,
     messageId: string,
     text: string,
     attachments?: string[],
   ): void {
-    this.cancelPendingSteerEcho(sessionId, messageId);
-    const timer = setTimeout(
-      () => this.flushPendingSteerEcho(sessionId, messageId),
-      this.STEER_CONFIRM_TIMEOUT_MS,
-    );
-    let byMessage = this.pendingSteerEcho.get(sessionId);
-    if (!byMessage) {
-      byMessage = new Map();
-      this.pendingSteerEcho.set(sessionId, byMessage);
-    }
-    byMessage.set(messageId, { text, attachments, timer });
+    this.steerEcho.track(sessionId, messageId, text, attachments);
   }
 
   /** 取消登记（注入被拒/会话关闭）：不回显、只清定时器。 */
   private cancelPendingSteerEcho(sessionId: string, messageId: string): void {
-    const byMessage = this.pendingSteerEcho.get(sessionId);
-    const entry = byMessage?.get(messageId);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    byMessage!.delete(messageId);
-    if (byMessage!.size === 0) this.pendingSteerEcho.delete(sessionId);
+    this.steerEcho.cancel(sessionId, messageId);
   }
 
-  /** 确认/超时路径统一出口：补发 user.echo 并清理登记。
-   *
-   *  `confirmed` 区分两条来路：引擎真确认（`steer.confirmed`）vs **60s 超时兜底**。
-   *  两者都发 `user.echo`（渲染层据此把队列项移出「引导中」，否则会永久卡住），但
-   *  超时那条**并不知道模型有没有看到** —— 旧实现让它静默冒充「已送达」。现在如实
-   *  记一条协议审计 + 告警：用户侧的观感与旧行为一致（气泡照常落地），但
-   *  「这条引导其实没被引擎确认」在兼容性诊断里查得到，不再无声无息。 */
+  /** 确认/超时路径统一出口（审计与回显语义见 session/steerEchoTracker.ts）。 */
   private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0, confirmed = false): void {
-    const byMessage = this.pendingSteerEcho.get(sessionId);
-    const entry = byMessage?.get(messageId);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    byMessage!.delete(messageId);
-    if (byMessage!.size === 0) this.pendingSteerEcho.delete(sessionId);
-    if (!this.sessions.has(sessionId)) return; // 会话已关闭/删除：不再回显
-    if (!confirmed) {
-      const engine = this.sessions.get(sessionId)?.meta.engine ?? 'opencode';
-      compatAudit.record(
-        engine,
-        'steer-unconfirmed',
-        'steer',
-        `超过 ${Math.round(this.STEER_CONFIRM_TIMEOUT_MS / 1000)}s 未收到引擎确认，已按「已送达」回显（模型可能并未看到这条输入）`,
-      );
-      log.warn('session', 'steer unconfirmed — echoed by timeout fallback', { sessionId, messageId, engine });
-    }
-    this.forward(sessionId, {
-      type: 'user.echo',
-      turnId,
-      text: entry.text,
-      attachments: entry.attachments,
-      messageId,
-    });
+    this.steerEcho.flush(sessionId, messageId, turnId, confirmed);
   }
 
   private clearPendingSteerEcho(sessionId: string): void {
-    const byMessage = this.pendingSteerEcho.get(sessionId);
-    if (!byMessage) return;
-    for (const entry of byMessage.values()) clearTimeout(entry.timer);
-    this.pendingSteerEcho.delete(sessionId);
+    this.steerEcho.clear(sessionId);
   }
 
   /** Engine-native goal (codex thread/goal 或 kimi KAP goal_objective)。
@@ -5423,46 +5393,20 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- 本轮计时
 
-  /** 本轮执行已流逝毫秒 + **回合身份**（手机端顶栏「执行中」胶囊的时长基准）。
-   *  无活跃回合返回 undefined = 消费侧回落「执行中」文字，绝不显示可能失真的数字。
-   *
-   *  为什么必须带身份 id（2026-10-06 真机报障「连上后时间跳变」）：跨端链路是
-   *  **乱序可达**的 —— 断线窗口里排队的旧帧会在重连后补投，而手机端的显示值是
-   *  「锚点 + 本地外推」，一个**更早**的锚点（起点更晚盖、或上一回合的残帧）落到
-   *  已跑很久的画面上就是**时间倒流**。消费侧靠 id 判定「同一回合只前进不后退」，
-   *  跨回合则按新起点重新起表（id 变化 = 换回合，允许回表到小值）。
-   *
-   *  单调性由此表自身兜底（`turnClockShownMs`）：同一回合内后取的值永不小于先取的
-   *  ——即使某条路径漏了 clear 导致起点被重盖，已上屏的时长也不会倒退。 */
+  /** 本轮执行已流逝毫秒 + 回合身份（实现与跨端乱序/单调性语义见
+   *  session/turnClock.ts）。无活跃回合返回 undefined。 */
   turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined {
-    const cur = this.turnClockStartedAt.get(sessionId);
-    if (!cur) return undefined;
-    const ms = Math.max(0, Date.now() - cur.startedAt);
-    const shown = this.turnClockShownMs.get(sessionId);
-    if (shown !== undefined && shown.id === cur.id && ms < shown.ms) return shown;
-    const next = { id: cur.id, ms };
-    this.turnClockShownMs.set(sessionId, next);
-    return next;
+    return this.turnClock.elapsed(sessionId);
   }
 
-  /** 空闲→忙碌跳变盖章（同桌面渲染层 chatStore.stampTurnStart：已忙碌不重盖，
-   *  否则 steer / 排队续发 / 后台续跑会把本轮起点越推越晚，时长永远从 0 起）。
-   *  刻意用**本地判定**（status/dispatching）而不看引擎的 turn.started：
-   *  后者对同一会话会重发（工具续跑等），一重盖时长就倒退。 */
+  /** 空闲→忙碌跳变盖章（已忙碌不重盖，语义见 session/turnClock.ts）。 */
   private stampTurnClock(sessionId: string): void {
-    if (this.turnClockStartedAt.has(sessionId)) return;
-    const s = this.sessions.get(sessionId);
-    if (!s) return;
-    if (s.meta.status !== 'running' && s.meta.status !== 'awaiting' && !this.isDispatching(sessionId)) return;
-    this.turnClockStartedAt.set(sessionId, { startedAt: Date.now(), id: randomUUID() });
+    this.turnClock.stamp(sessionId);
   }
 
-  /** 回表（非运行态 / 回合收尾）：删表而非保留 —— 下一次空闲→忙碌跳变会重新
-   *  盖章，陈旧起点只会造出越界时长。单调台账一并清（下一次盖章是**新**回合，
-   *  允许显示值回落到小值）。 */
+  /** 回表（非运行态 / 回合收尾，语义见 session/turnClock.ts）。 */
   private clearTurnClock(sessionId: string): void {
-    this.turnClockStartedAt.delete(sessionId);
-    this.turnClockShownMs.delete(sessionId);
+    this.turnClock.clear(sessionId);
   }
 
   // ---------------------------------------------------------------- 塔（Tower）
@@ -5999,60 +5943,25 @@ export class SessionManager {
     this.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
   }
 
-  /** 远程队列操作（enqueue/remove/move/steer）的渲染层回执台账：opId → 待命
-   *  Promise。ack 语义红线：session.enqueue 等 RPC 的 ok 必须代表「渲染层已实际
-   *  应用」（桌面队列是唯一权威：可见/outbox 落盘/回合结束派发），而非「事件已
-   *  转发」——16ms 合批窗口内渲染帧销毁会让 fire-and-forget 静默丢单，手机端
-   *  乐观 synced 镜像永远得不到纠正（用户消息无声丢失，与 undo 假成功同构）。 */
-  private remoteQueueOps = new Map<string, { settle: (ok: boolean) => void; timer: NodeJS.Timeout }>();
+  /** 远程队列回执台账（opId → 待命 Promise；ack 语义红线见 session/remoteQueueAckTracker）。 */
+  private readonly remoteQueueAck: RemoteQueueAckTracker;
 
-  /** 渲染层回执入口（remote:queue-op-ack IPC）：应用结果落定 RPC 应答。 */
+  /** 渲染层回执入口（remote:queue-op-ack IPC）→ RemoteQueueAckTracker.ack。 */
   ackRemoteQueueOp(opId: string, ok: boolean): void {
-    const pending = this.remoteQueueOps.get(opId);
-    if (!pending) return;
-    this.remoteQueueOps.delete(opId);
-    clearTimeout(pending.timer);
-    pending.settle(ok);
+    this.remoteQueueAck.ack(opId, ok);
   }
 
-  /** 转发远程队列指令并等待渲染层应用回执；渲染帧不可用/超时/应用失败均
-   *  reject，由 RPC 层转成错误码让手机端走本机兜底/对账（绝不假成功）。 */
+  /** 转发远程队列指令并等待渲染层应用回执（语义见 session/remoteQueueAckTracker）。 */
   private forwardRemoteQueueOp(
     sessionId: string,
     event: Extract<EngineEvent, { type: 'remote.enqueue' | 'remote.steer' | 'remote.remove' | 'remote.move' }>,
   ): Promise<boolean> {
-    return new Promise<boolean>((resolve, reject) => {
-      if (!this.target || this.target.isDestroyed()) {
-        reject(new Error('renderer unavailable'));
-        return;
-      }
-      const opId = randomUUID();
-      const timer = setTimeout(() => {
-        this.remoteQueueOps.delete(opId);
-        reject(new Error('renderer ack timeout'));
-      }, 5_000);
-      this.remoteQueueOps.set(opId, {
-        timer,
-        settle: (ok) => (ok ? resolve(true) : reject(new Error('renderer rejected'))),
-      });
-      this.forward(sessionId, { ...event, opId });
-    });
+    return this.remoteQueueAck.forward(sessionId, event);
   }
 
-  /** 合批被丢弃（渲染帧销毁/发送抛错）时立即失败其中的远程队列操作，
-   *  让 RPC 快速返回错误走手机端兜底，而不是干等 5s 超时。 */
+  /** 合批被丢弃时立即失败其中的远程队列操作（语义见 session/remoteQueueAckTracker）。 */
   private failDroppedRemoteOps(batch: EngineEventEnvelope[]): void {
-    for (const env of batch) {
-      const ev = env.event;
-      if ((ev.type === 'remote.enqueue' || ev.type === 'remote.steer' || ev.type === 'remote.remove' || ev.type === 'remote.move') && ev.opId) {
-        const pending = this.remoteQueueOps.get(ev.opId);
-        if (pending) {
-          this.remoteQueueOps.delete(ev.opId);
-          clearTimeout(pending.timer);
-          pending.settle(false);
-        }
-      }
-    }
+    this.remoteQueueAck.failDropped(batch);
   }
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO
@@ -6556,7 +6465,7 @@ export class SessionManager {
     const modelId = deletedMeta.modelId;
     await this.close(sessionId);
     this.sessions.delete(sessionId);
-    this.turnClockStartedAt.delete(sessionId);
+    this.turnClock.forgetSession(sessionId);
     this.goalStatus.delete(sessionId);
     this.goalClocks.delete(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
@@ -7237,111 +7146,21 @@ export class SessionManager {
 
   // ------------------------------------------------------- shadow-git 维护
 
-  /** root → 已广播的判拒（进程内；判拒本身由 ShadowGit 记忆，这里只做
-   *  「状态变化才广播」的去重，避免每次 ensure 命中都刷事件）。 */
-  private readonly shadowRefusalByRoot = new Map<string, ShadowRefusal>();
-
-  /** 影子 git 容量闸门判拒：**工作区级能力状态**，不是对话事件 —— 广播瞬态
-   *  事件（渲染层行条）+ 供远程 runtime 投影/渲染层重连后补拉，绝不写进
-   *  消息流。旧实现往每个同 root 会话的消息流里塞系统公告，去重集合是进程内
-   *  Set，于是每次启动都重刷一遍同一段话（本机实测单会话最多堆 4 条、14 个
-   *  会话受影响，观感即「每条回答下面都跟一段影子 git 警告」）。 */
-  private publishShadowRefusal(root: string, refusal: ShadowRefusal): void {
-    const prev = this.shadowRefusalByRoot.get(root);
-    const same =
-      prev?.reason === refusal.reason && prev?.files === refusal.files && prev?.bytes === refusal.bytes;
-    this.shadowRefusalByRoot.set(root, refusal);
-    if (same) return;
-    for (const s of this.sessions.values()) {
-      if (s.meta.cwd !== root) continue;
-      this.forward(s.meta.id, { type: 'session.shadowRefusal', refusal });
-    }
-  }
+  /** 影子 git 判拒状态 + 容量维护（判拒去重、单飞、7 天 gc 节流与 marker 语义
+   *  见 session/shadowGitGuard.ts）。判拒是**工作区级能力状态**，不是对话事件 ——
+   *  只广播瞬态事件，绝不写进消息流。 */
+  private readonly shadowGuard: ShadowGitGuard;
 
   /** 会话所属工作区的判拒状态（null = 未拒用 / 尚未探测）。渲染层行条与手机端
    *  runtime 投影的同一真源：进程内记忆，重启后首次快照探测时重新学习。 */
   shadowRefusalFor(sessionId: string): ShadowRefusal | null {
     const cwd = this.sessions.get(sessionId)?.meta.cwd;
     if (!cwd) return null;
-    return this.shadowRefusalByRoot.get(cwd) ?? null;
+    return this.shadowGuard.refusalForCwd(cwd);
   }
-
-  /** 瞬时判拒（scan-timeout）已恢复：**清记忆并广播**，否则行条与手机 pill 会
-   *  永久停在「稍后自动恢复」这句不再为真的话上（2026-09-29 审核 A1/B3 独立指出）。
-   *  与 publishShadowRefusal 对称：只动工作区级状态，绝不写消息流。 */
-  private clearShadowRefusal(root: string): void {
-    if (!this.shadowRefusalByRoot.delete(root)) return; // 本来就没记 → 无需广播
-    for (const s of this.sessions.values()) {
-      if (s.meta.cwd !== root) continue;
-      this.forward(s.meta.id, { type: 'session.shadowRefusal', refusal: null });
-    }
-  }
-
-  /** 单飞句柄：启动延迟任务与设置页手动按钮共用，防并发重入。 */
-  private shadowMaintInFlight: Promise<ShadowMaintResult> | null = null;
 
   shadowMaintenance(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
-    if (this.shadowMaintInFlight) return this.shadowMaintInFlight;
-    const p = this.runShadowMaintenance(mode).finally(() => {
-      this.shadowMaintInFlight = null;
-    });
-    this.shadowMaintInFlight = p;
-    return p;
-  }
-
-  /**
-   * shadow-git 维护：孤儿仓库 + 陈旧 tmp_pack 垃圾清扫（每次都做）；安全 gc
-   * 按模式触发（'gc' 强制 / 'startup' 距上次 >7 天；'clean' 不做）。活引用
-   * = 现存全部会话 meta 的 cwd（含归档/赛马角色会话；chat 模式 cwd='' 不算）。
-   */
-  private async runShadowMaintenance(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
-    const byRoot = new Map<string, string[]>();
-    for (const s of this.sessions.values()) {
-      const cwd = s.meta.cwd;
-      if (!cwd) continue;
-      const ids = byRoot.get(cwd) ?? [];
-      ids.push(s.meta.id);
-      byRoot.set(cwd, ids);
-    }
-    const clean = await this.changes.sweepShadow(new Set(byRoot.keys()));
-    let gc: ShadowGcResult | null = null;
-    const due = Date.now() - this.readShadowGcMarker() > SHADOW_GC_INTERVAL_MS;
-    if (mode === 'gc' || (mode === 'startup' && due)) {
-      gc = { repos: 0, beforeBytes: 0, afterBytes: 0 };
-      for (const [root, ids] of byRoot) {
-        const r = await this.changes.gcShadow(root, ids);
-        if (r) {
-          gc.repos++;
-          gc.beforeBytes += r.beforeBytes;
-          gc.afterBytes += r.afterBytes;
-        }
-      }
-      this.writeShadowGcMarker();
-      log.info('session', 'shadow-git gc finished', { mode, repos: gc.repos, beforeBytes: gc.beforeBytes, afterBytes: gc.afterBytes });
-    }
-    return { clean, gc };
-  }
-
-  private shadowGcMarkerFile(): string {
-    return join(app.getPath('userData'), 'shadow-git', 'maintenance.json');
-  }
-
-  private readShadowGcMarker(): number {
-    try {
-      const j = JSON.parse(readFileSync(this.shadowGcMarkerFile(), 'utf8')) as { lastGc?: unknown };
-      return typeof j.lastGc === 'number' ? j.lastGc : 0;
-    } catch {
-      return 0;
-    }
-  }
-
-  private writeShadowGcMarker(): void {
-    try {
-      mkdirSync(join(app.getPath('userData'), 'shadow-git'), { recursive: true });
-      writeJsonAtomicSync(this.shadowGcMarkerFile(), { lastGc: Date.now() });
-    } catch {
-      /* best effort */
-    }
+    return this.shadowGuard.maintenance(mode);
   }
 
   // -------------------------------------------------- message persistence
@@ -9119,7 +8938,7 @@ export class SessionManager {
       s.bgTasks?.dispose();
       s.bgTasks = undefined;
     }
-    this.turnClockStartedAt.clear();
+    this.turnClock.clearAll();
     // 合批队列尾部事件直接冲刷；防抖元数据改为强制落盘。
     this.flushBatch();
     if (this.persistMetasTimer) {
