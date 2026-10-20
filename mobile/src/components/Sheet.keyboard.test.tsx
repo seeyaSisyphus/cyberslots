@@ -162,4 +162,23 @@ describe('Sheet 键盘避让', () => {
     expect(card.style.height).toBe('calc(88vh - 300px)');
     expect(card.style.maxHeight).toBe('calc(88vh - 300px)');
   });
+
+  it('high 仅传 high 未显式传 dock 时（契约 91 规范）：自动防御性推导为 dock 高抽屉', async () => {
+    mockBodyBottom = FULL_HEIGHT;
+    await act(async () => {
+      root.render(
+        <Sheet open onClose={() => {}} high>
+          <div>内容</div>
+        </Sheet>,
+      );
+    });
+    const overlay = host.querySelector('.sheet-overlay-in') as HTMLElement;
+    const card = host.querySelector('.sheet-dock-in') as HTMLElement;
+    expect(card).toBeTruthy();
+    expect(overlay.className).toContain('z-50');
+    expect(card.className).toContain('overflow-hidden');
+    expect(card.className).toContain('rounded-t-sheet');
+    expect(card.style.height).toBe('88vh');
+    expect(card.style.maxHeight).toBe('88vh');
+  });
 });

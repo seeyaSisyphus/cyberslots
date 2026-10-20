@@ -347,6 +347,28 @@ describe('TowerPill · 收件箱查看器', () => {
     expect(sheet.textContent).toContain('tower');
     expect(sheet.textContent).toContain('fix-ustf');
     expect(sheet.textContent).toContain('追加申请已批。');
+    // 契约 91 / 66 / 234 / 357 规范断言
+    const card = document.body.querySelector('.sheet-dock-in') as HTMLElement;
+    expect(card).toBeTruthy();
+    expect(card.className).toContain('h-[88vh]');
+    expect(card.className).toContain('overflow-hidden');
+    expect(card.className).toContain('flex-col');
+
+    const scrollBox = card.querySelector('.overflow-y-auto') as HTMLElement;
+    expect(scrollBox).toBeTruthy();
+    expect(scrollBox.className).toContain('min-h-0');
+    expect(scrollBox.className).toContain('flex-1');
+    expect(scrollBox.className).toContain('scroll-quiet');
+
+    const closeBtn = card.querySelector('button[aria-label="关闭"]') as HTMLButtonElement;
+    expect(closeBtn).toBeTruthy();
+    expect(closeBtn.className).toContain('rounded-full');
+
+    // 点击关闭按钮可正常关闭收件箱抽屉
+    await act(async () => {
+      closeBtn.click();
+    });
+    expect(document.body.querySelector('.sheet-dock-in')).toBeNull();
   });
 
   it('★ 截断如实标注：omitted > 0 时给出「另有 N 条未显示」', async () => {

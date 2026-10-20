@@ -56,8 +56,10 @@ export function Sheet({
 
   if (!mounted) return null;
 
+  const isDock = dock || high || fullHeight;
+
   const onTouchStart = (e: TouchEvent<HTMLDivElement>): void => {
-    if (!dock || !dismissable || !dragToDismiss || fullHeight) return;
+    if (!isDock || !dismissable || !dragToDismiss || fullHeight) return;
     const t = e.touches[0];
     if (!t) return;
     startYRef.current = t.clientY;
@@ -98,13 +100,13 @@ export function Sheet({
 
   const overlayCls = high
     ? 'fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm'
-    : dock
+    : isDock
       ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm'
       : 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm px-6 pb-10';
   const hasCustomRounded = cardClassName.includes('rounded-');
   const roundedCls = hasCustomRounded ? '' : 'rounded-t-sheet';
   // edge-to-edge（Android 15+ / iOS 刘海）：贴底抽屉给手势条留高、顶格通栏抽屉给状态栏留高
-  const cardCls = dock
+  const cardCls = isDock
     ? fullHeight
       ? `flex h-[100dvh] max-h-[100dvh] w-full max-w-md flex-col shadow-2xl safe-top-inset safe-bottom-spacer ${cardClassName}`
       : high
@@ -116,13 +118,13 @@ export function Sheet({
       className={`${overlayCls} ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
       style={
         leaving
-          ? { pointerEvents: 'none', paddingBottom: dock ? undefined : 'calc(40px + env(safe-area-inset-bottom, 0px))' }
-          : { paddingBottom: dock ? undefined : 'calc(40px + env(safe-area-inset-bottom, 0px))' }
+          ? { pointerEvents: 'none', paddingBottom: isDock ? undefined : 'calc(40px + env(safe-area-inset-bottom, 0px))' }
+          : { paddingBottom: isDock ? undefined : 'calc(40px + env(safe-area-inset-bottom, 0px))' }
       }
       onClick={dismissable ? onClose : undefined}
     >
       <div
-        className={`${cardCls} ${leaving ? (dock ? 'sheet-dock-out' : 'sheet-card-out') : dock ? 'sheet-dock-in' : 'sheet-card-in'}`}
+        className={`${cardCls} ${leaving ? (isDock ? 'sheet-dock-out' : 'sheet-card-out') : isDock ? 'sheet-dock-in' : 'sheet-card-in'}`}
         style={{
           background: 'var(--bg)',
           // 键盘避让：贴底抽屉整体抬到键盘上方（resizes-visual / meta 未生效的内核）。
@@ -136,7 +138,7 @@ export function Sheet({
               ? `calc(100dvh - ${kbInset}px)`
               : high
                 ? `calc(88vh - ${kbInset}px)`
-                : dock
+                : isDock
                   ? `calc(82vh - ${kbInset}px)`
                   : undefined
             : high

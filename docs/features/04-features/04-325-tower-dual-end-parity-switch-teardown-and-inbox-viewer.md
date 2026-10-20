@@ -122,11 +122,38 @@ const towerBusy = useChatStore(A) || (useChatStore(B) > 0);
 
 ---
 
-## 八、验证
+## 八、移动端塔收件箱 dock high 贴底抽屉与长正文静默滚动收口（功能设计遗漏收口）
 
-- `npm run typecheck` 三配置（node / web / mobile）零错误；`typecheck:web` 链上的 `hooks-guard` / `check-reuse`（含 R3 双端类型 parity）/ `ui-guard` / `agents-md` / `notes-guard` 全绿。
-- 定点单测：`TowerRail.test.tsx` 7 组 37 例全绿（含新增的 `-mr-3 pr-3` 与契约 357 选边断言）、`TowerPill.test.tsx` 15 例、`SessionToolbar.towerSwitch.test.tsx` 5 例、`towerInbox.test.ts` 6 例。
+用户附手机端截图报障反馈：「kimi塔收件箱内容超出了」。
+
+### 8.1 根因分析
+1. **`Sheet` 遗漏 `dock` 贴底抽屉声明**：`TowerPill.tsx` 中的收件箱 `<Sheet open={inboxOpen} onClose={...} portal high>` 传了 `high` 却遗漏了 `dock`。底层 `Sheet.tsx` 将其判定为 float 悬浮卡片模式，在未声明 `flex-col` 与 `overflow-hidden` 的情况下强设了内联 `height: 88vh` / `maxHeight: 88vh`，卡片自身被限高但内容未被裁剪，导致消息列表从卡片底部物理溢出，冲到手机视口之外。
+2. **缺乏内嵌弹性滚动容器与静默滚动条（契约 66 / 契约 357）**：收件箱查看器原先直接使用普通 `div.space-y-2` 承载消息列表，缺少 `min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet`。当收件箱包含长邮件/跨仓库调研摘要等长篇 Markdown 报告时，文字被直接截断且无法滚动查看。
+3. **顶栏缺少正圆关闭按钮（契约 42 / 契约 234）**：原顶栏仅渲染塔图标与标题文本，未配备显式 1:1 正圆关闭按钮；当长正文占满全屏遮挡底层背景蒙层时，用户无法点击关闭退出。
+4. **底层 `Sheet.tsx` 缺少高抽屉防御性推导**：`high`（契约 91 二级高抽屉）与 `fullHeight`（契约 54 全屏沉浸抽屉）在设计语义上均属于贴底抽屉（dock）模式；此前 `Sheet.tsx` 依赖调用方显式传 `dock`，若调用方仅传 `high`，会导致 `overlayCls` 走了贴底遮罩而 `cardCls` 走回 float 悬浮卡片分支产生半残破态。
+
+### 8.2 改法
+1. **`Sheet.tsx` 自动防御性推导抽屉模式**：
+   - 提取 `const isDock = dock || high || fullHeight;`；
+   - 凡指定 `high` 或 `fullHeight` 时，自动获得贴底抽屉规范（`flex h-[88vh] max-h-[88vh] flex-col overflow-hidden rounded-t-sheet safe-bottom-spacer`），彻底杜绝调用方漏传 `dock` 导致的溢出破损。
+2. **`TowerPill.tsx` 收件箱查看器重构（贴底高抽屉）**：
+   - `<Sheet>` 显式声明 `dock high portal cardClassName="flex flex-col"`；
+   - 顶部 Header 升级为吸顶毛玻璃顶栏（`rounded-t-sheet` 双重同心圆角保护），右置 1:1 正圆关闭按钮（`flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-95 active:bg-bg-hover active:text-ink`，配齐 `aria-label={t('close')}`）；
+   - 消息列表外层包裹 `min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain px-4 pb-4 scroll-quiet`，确保长消息正文在 88vh 视口内顺畅静默滚动，空态与加载态在列表中部舒适居中呈现。
+
+---
+
+## 九、验证
+
+- `npm run typecheck` 三配置（node / web / mobile）零错误；`typecheck:web` 链上的 `hooks-guard` / `check-reuse`（含 R3 双端类型 parity）/ `ui-guard` / `agents-md` / `notes-guard` / `test-policy-guard` 全绿。
+- 定点单测：
+  - `TowerPill.test.tsx` 15 例全绿（扩充断言收件箱抽屉尺寸 `h-[88vh]`、`overflow-hidden`、`flex-col`、滚动区选边 `scroll-quiet`、`overflow-y-auto` 及正圆关闭按钮交互）；
+  - `Sheet.keyboard.test.tsx` 5 例全绿（新增仅传 `high` 未显式传 `dock` 时的防御性断言）；
+  - `TowerRail.test.tsx` 7 组 37 例全绿（桌面端保持同构零回归）；
+  - `SessionToolbar.towerSwitch.test.tsx` 5 例、`towerInbox.test.ts` 6 例全绿。
 - **契约 203 能红自检（逐条）**：
+  - 临时回退 `TowerPill.tsx` 滚动区中的 `scroll-quiet` → 精准失败于 `AssertionError: expected '...' to contain 'scroll-quiet'`；
+  - 临时回退 `Sheet.tsx` 中的 `isDock` 抽屉推导 → 精准失败于 `AssertionError: expected null to be truthy`（`.sheet-dock-in` 未生成）；
   - 临时回退 `-mr-3` → 精准失败于 `AssertionError: 看板滚动容器必须挂载 -mr-3 将滚动条推到卡片右边缘`；
   - 把 `items-baseline` 改回 `items-center` → 对齐 2 例转红；
   - 绕过二次确认直接调 `onSetTower` → 3 例转红（含「确认前不得发写请求」）；
@@ -134,11 +161,13 @@ const towerBusy = useChatStore(A) || (useChatStore(B) > 0);
   - 还原旧 `TowerPill` → 同构 6 例转红。
 - **真实数据实测**：对本机真实塔收件箱跑读取器 —— `ok=true`、17 条、`omitted=0`，顺序与 frontmatter 解析均正确。
 
-## 九、待用户实测
+---
+
+## 十、待用户实测
 
 两端均需重新构建部署（桌面重新打包 / 手机端 `npm run build:mobile` 或双端发布）。验收：
 
 1. 塔会话点行条「汇报」→ 行条保持正常（不再出现渲染错误卡）。
 2. 桌面与手机端展开行条 → 三分组、计数胶囊、任务进度、新鲜度齐备；行内 `M1` / `0/6` 与标题、状态落在**同一条水平线**；行数超限触发纵向滚动时，右侧状态文字与滚动条之间具备 8px+ 留白间距，不再挨上贴边。
 3. 手机端 ＋ 菜单出现「塔」开关行 → 点开应弹确认框（**确认前不发请求**）；行条「收尾」弹危险色确认框；有成员在跑时收尾置灰并提示原因；点「意外死亡」弹解释。
-4. 点「收件箱 N 条消息」→ 弹出消息列表并可读到正文（如「scope-approved M3」那条）。
+4. 点「收件箱 N 条消息」→ 弹出以 88vh 贴底的高抽屉（`dock high`），顶部吸顶毛玻璃 Header 显示「🗼 塔收件箱」与右上角 ✕ 关闭圆钮；长正文消息完全容纳在抽屉内部且能在视口内上下顺畅静默滚动阅读，不再冲出手机屏幕截断；点击 ✕ 或外部蒙层平滑收起。

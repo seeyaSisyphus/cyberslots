@@ -38,7 +38,7 @@
  */
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { ChevronRight, X } from 'lucide-react';
 
 import {
   buildTowerRailView,
@@ -456,28 +456,55 @@ export function TowerPill({
 
       {/* 收件箱查看器（**只读**）：读 `.tower/comms/inbox/*.md` 的正文。
           在此之前只有条数、**没有任何读取入口**（2026-10-10 用户实问「收到消息我能
-          查看吗？怎么查看？」）。用半屏 Sheet 而不是 ConfirmDialog：这是**列表**，
-          要能滚动读长正文。`portal` 到顶层（契约 55：行条处在叠层/裁剪容器里）。 */}
-      <Sheet open={inboxOpen} onClose={() => setInboxOpen(false)} portal high>
-        <div className="flex items-center gap-2 px-1 pb-2">
-          <span className="shrink-0" style={{ color: 'var(--accent)' }}>
-            <TowerGlyph size={14} />
-          </span>
-          <span className="text-[15px] font-semibold" style={{ color: 'var(--ink)' }}>
-            {t('towerInboxTitle')}
-          </span>
+          查看吗？怎么查看？」）。用贴底通栏大抽屉（Sheet dock high）：这是**列表**，
+          要能滚动读长正文（契约 42、66、91、234、357）。`portal` 到顶层（契约 55）。 */}
+      <Sheet
+        open={inboxOpen}
+        onClose={() => setInboxOpen(false)}
+        dock
+        high
+        portal
+        cardClassName="flex flex-col"
+      >
+        {/* 顶部 Header：塔图标 + 标题 + 1:1 正圆关闭按钮（契约 234、契约 42、契约 91） */}
+        <div
+          className="flex shrink-0 items-center justify-between gap-2 px-4 py-3 select-none z-10 rounded-t-sheet"
+          style={{
+            background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+            backdropFilter: 'blur(20px)',
+            WebkitBackdropFilter: 'blur(20px)',
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <span className="shrink-0" style={{ color: 'var(--accent)' }}>
+              <TowerGlyph size={14} />
+            </span>
+            <span className="text-[15px] font-semibold" style={{ color: 'var(--ink)' }}>
+              {t('towerInboxTitle')}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setInboxOpen(false)}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-95 active:bg-bg-hover active:text-ink"
+            aria-label={t('close')}
+          >
+            <X size={16} />
+          </button>
         </div>
-        <div className="space-y-2 px-1 pb-4">
+
+        {/* 消息滚动列表（契约 357、66：min-h-0 flex-1 overflow-y-auto scroll-quiet） */}
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain px-4 pb-4 scroll-quiet">
           {inbox === null ? (
-            <div className="text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
+            <div className="py-8 text-center text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
               {t('towerInboxLoading')}
             </div>
           ) : !inbox.ok ? (
-            <div className="text-[12.5px] leading-5" style={{ color: 'var(--ink-faint)' }}>
+            <div className="py-8 text-center text-[12.5px] leading-5" style={{ color: 'var(--ink-faint)' }}>
               {t(inbox.reason === 'not-initialized' ? 'towerInboxNotInit' : 'towerInboxUnreadable')}
             </div>
           ) : inbox.messages.length === 0 ? (
-            <div className="text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
+            <div className="py-8 text-center text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
               {t('towerInboxEmpty')}
             </div>
           ) : (
@@ -485,7 +512,7 @@ export function TowerPill({
               {inbox.messages.map((m) => (
                 <div
                   key={m.file}
-                  className="rounded-xl px-3 py-2"
+                  className="rounded-xl px-3 py-2.5"
                   style={{ background: 'var(--bg-panel)' }}
                 >
                   <div
@@ -502,12 +529,12 @@ export function TowerPill({
                     <span className="flex-1" />
                     <span className="tabular-nums">{fmtInboxTime(m.sentAt)}</span>
                   </div>
-                  <div className="mt-0.5 text-[13px] font-medium leading-5" style={{ color: 'var(--ink)' }}>
+                  <div className="mt-1 text-[13px] font-medium leading-5" style={{ color: 'var(--ink)' }}>
                     {m.subject}
                   </div>
                   {m.body && (
                     <pre
-                      className="mt-1 whitespace-pre-wrap break-words font-sans text-[12px] leading-5"
+                      className="mt-1.5 whitespace-pre-wrap break-words font-sans text-[12px] leading-5"
                       style={{ color: 'var(--ink-soft)' }}
                     >
                       {m.body}
@@ -517,7 +544,7 @@ export function TowerPill({
               ))}
               {/* 截断**如实标注**（契约 345）：绝不静默少给几条。 */}
               {inbox.omitted > 0 && (
-                <div className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+                <div className="pt-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
                   {t('towerInboxOmitted', { n: inbox.omitted })}
                 </div>
               )}
