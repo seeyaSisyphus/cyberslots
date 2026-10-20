@@ -16,6 +16,7 @@ import {
   buildMermaidRepairCandidates,
   escapeMermaidText,
   findParseableMermaidSource,
+  normalizeGantt,
   normalizeSubgraphs,
   quoteSquareNodeLabels,
 } from './mermaidRepair';
@@ -179,7 +180,7 @@ const GOLDEN: GoldenCase[] = [
     input: "graph TD\n  A[foo (bar)] --> B\n  subgraph Level 1\n    C[no (quote)] --> D\n  end\n  DS --> Level 1",
     quoted: "graph TD\n  A[\"foo (bar)\"] --> B\n  subgraph Level 1\n    C[\"no (quote)\"] --> D\n  end\n  DS --> Level 1",
     normalized: "graph TD\n  A[foo (bar)] --> B\n  subgraph mmd_sg_2[\"Level 1\"]\n    C[no (quote)] --> D\n  end\n  DS --> mmd_sg_2",
-    candidates: ["graph TD\n  A[\"foo (bar)\"] --> B\n  subgraph Level 1\n    C[\"no (quote)\"] --> D\n  end\n  DS --> Level 1", "graph TD\n  A[foo (bar)] --> B\n  subgraph mmd_sg_2[\"Level 1\"]\n    C[no (quote)] --> D\n  end\n  DS --> mmd_sg_2", "graph TD\n  A[\"foo (bar)\"] --> B\n  subgraph mmd_sg_2[\"Level 1\"]\n    C[\"no (quote)\"] --> D\n  end\n  DS --> mmd_sg_2"],
+    candidates: ["graph TD\n  A[\"foo (bar)\"] --> B\n  subgraph Level 1\n    C[\"no (quote)\"] --> D\n  end\n  DS --> Level 1", "graph TD\n  A[foo (bar)] --> B\n  subgraph mmd_sg_2[\"Level 1\"]\n    C[no (quote)] --> D\n  end\n  DS --> mmd_sg_2", "graph TD\n  A[foo (bar)] --> B\n  subgraph Level 1\n    C[no (quote)] --> D\n  end\n  DS --> Level 1", "graph TD\n  A[\"foo (bar)\"] --> B\n  subgraph mmd_sg_2[\"Level 1\"]\n    C[\"no (quote)\"] --> D\n  end\n  DS --> mmd_sg_2"],
   },
   {
     name: "全候选失败源码",
@@ -383,7 +384,7 @@ describe('边界补充', () => {
     expect(escapeMermaidText(String.raw`a\"b`)).toBe(String.raw`a\\\"b`);
   });
 
-  it('buildMermaidRepairCandidates 去重且顺序固定（节点引号 → subgraph 显式 id → 二者叠加）', () => {
+  it('buildMermaidRepairCandidates 去重且顺序固定（节点引号 → subgraph 显式 id → gantt → 二者叠加）', () => {
     const safe = 'graph TD\n  A --> B';
     expect(buildMermaidRepairCandidates(safe)).toEqual([safe]);
     const mixed = [
@@ -395,14 +396,16 @@ describe('边界补充', () => {
       '  DS --> Level 1',
     ].join('\n');
     const candidates = buildMermaidRepairCandidates(mixed);
-    expect(candidates).toHaveLength(3);
+    expect(candidates).toHaveLength(4);
     expect(new Set(candidates).size).toBe(candidates.length);
     expect(candidates[0]).toContain('A["foo (bar)"]');
     expect(candidates[0]).not.toContain('mmd_sg_');
     expect(candidates[1]).toContain('subgraph mmd_sg_2["Level 1"]');
     expect(candidates[1]).not.toContain('A["foo (bar)"]');
-    expect(candidates[2]).toContain('A["foo (bar)"]');
-    expect(candidates[2]).toContain('subgraph mmd_sg_2["Level 1"]');
+    expect(candidates[2]).toContain('A[foo (bar)]'); // gantt 归一化对 flowchart 无效果
+    expect(candidates[2]).not.toContain('mmd_sg_');
+    expect(candidates[3]).toContain('A["foo (bar)"]');
+    expect(candidates[3]).toContain('subgraph mmd_sg_2["Level 1"]');
   });
 
   it('findParseableMermaidSource：空串原图可解析时直接返回原文', async () => {
@@ -449,5 +452,33 @@ describe('边界补充', () => {
     });
     const result = await findParseableMermaidSource({ parse }, source);
     expect(result).toEqual({ source: candidates[0], repaired: true });
+  });
+});
+
+describe('normalizeGantt', () => {
+  it('非 gantt 图原样返回（恒等）', () => {
+    const flowchart = 'graph TD\n  A[foo (bar)] --> B';
+    expect(normalizeGantt(flowchart)).toBe(flowchart);
+  });
+
+  it('dateFormat 多空格归一化为单空格', () => {
+    const input = 'gantt\n  dateFormat  YYYY-MM-DD\n  title test';
+    expect(normalizeGantt(input)).toBe('gantt\n  dateFormat YYYY-MM-DD\n  title test');
+  });
+
+  it('gantt 任务定义中的中文逗号转英文逗号', () => {
+    const input = 'gantt\n  dateFormat YYYY-MM-DD\n  section 准备期\n  Scope guard 初始化\n  :2026-10-20，2d';
+    expect(normalizeGantt(input)).toBe('gantt\n  dateFormat YYYY-MM-DD\n  section 准备期\n  Scope guard 初始化 :2026-10-20,2d');
+  });
+
+  it('gantt 任务名含冒号时也能合并日期行', () => {
+    const input = 'gantt\n  dateFormat YYYY-MM-DD\n  section Phase 1\n  Week 1: Lifecycle Manager\n  :2026-10-25，7d';
+    expect(normalizeGantt(input)).toBe('gantt\n  dateFormat YYYY-MM-DD\n  section Phase 1\n  Week 1: Lifecycle Manager :2026-10-25,7d');
+  });
+
+  it('gantt 图整体修复：dateFormat + 中文逗号 + 任务名日期合并', () => {
+    const input = 'gantt\n  title CyberSlots 架构重构时间表\n  dateFormat  YYYY-MM-DD\n  section 准备期\n  Scope guard 初始化\n  :2026-10-20，2d\n  RFC 编写与评审\n  :2026-10-22，3d';
+    const expected = 'gantt\n  title CyberSlots 架构重构时间表\n  dateFormat YYYY-MM-DD\n  section 准备期\n  Scope guard 初始化 :2026-10-20,2d\n  RFC 编写与评审 :2026-10-22,3d';
+    expect(normalizeGantt(input)).toBe(expected);
   });
 });

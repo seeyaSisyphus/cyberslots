@@ -292,7 +292,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 65. **双端 Markdown 表格容器防溢出与单元格元素列宽契约（强制）**：所有 Markdown 表格（`.md-body table`）必须声明 `display: block; width: max-content; max-width: 100%; overflow-x: auto;`，严格死守父级包含块（桌面 `max-w-3xl` / 移动全宽）边界，小表格紧凑自适应、超宽表格内部平滑横向滚动，严禁无界撑破外层布局；表格内可交互胶囊（如 `.file-chip`）必须声明独立最大宽度约束（桌面定标 `max-width: 18rem`、移动端窄屏收敛为 `max-width: 20ch` 字符级封顶，由 `mdTableFileChipGuard.test.ts` 双端静态守卫），严禁依靠 `max-w-full` 在 auto-layout 表格计算中凭单行长路径独占列宽挤压邻列导致正文列折行上千行或移出视口；表头单元格一律声明 `white-space: nowrap` 搭配轻量背景衬托，杜绝表头汉字被挤碎为单字竖排。
 
-68. **双端 Mermaid 语法容错自愈与沙盒校验契约（强制）**：双端 Markdown 中的 Mermaid 流程图渲染（`MdMermaid`）必须接入 `mermaidRepair` 统一容错管线，坚持「原始源码优先」原则（原图合法绝不篡改）；初次 `mermaid.parse` 失败后由管线按序生成修复候选（方括号节点文本安全补引号并放行嵌套中括号与特殊形状、带空格/冒号/括号的 `subgraph` 标题分配安全显式 ID 并同步改写后续边引用、二者叠加）；所有修复候选必须在沙盒中再次经 `mermaid.parse` 校验通过方可送入渲染引擎，严禁向 `mermaid.render` 灌入未经校验的源码；全量候选校验失败后安全回退展示 `<pre><code>` 源码并保留一键复制，严禁在渲染组件内部散落硬编码正则临时补丁。
+68. **双端 Mermaid 语法容错自愈与沙盒校验契约（强制）**：双端 Markdown 中的 Mermaid 图表渲染（`MdMermaid`，流程图 / 甘特图等）必须接入 `mermaidRepair` 统一容错管线，坚持「原始源码优先」原则（原图合法绝不篡改）；初次 `mermaid.parse` 失败后由管线按序生成修复候选（方括号节点文本安全补引号并放行嵌套中括号与特殊形状、带空格/冒号/括号的 `subgraph` 标题分配安全显式 ID 并同步改写后续边引用、`gantt` 甘特图的任务名与 `:日期, 时长` 分行合并 + 全角逗号 / `dateFormat` 空格归一（仅 `gantt` 图生效、其它图恒等）、规则叠加）；所有修复候选必须在沙盒中再次经 `mermaid.parse` 校验通过方可送入渲染引擎，严禁向 `mermaid.render` 灌入未经校验的源码；全量候选校验失败后安全回退展示 `<pre><code>` 源码并保留一键复制，严禁在渲染组件内部散落硬编码正则临时补丁。
 
 81. **双端工具与任务卡片失败态去红框与中性边框收敛契约（强制）**：文件编辑卡（`EditCard`）、子代理任务卡（`TaskCard`）与工作流卡（`WorkflowCard`）等卡片容器在终态失败时（`status === 'failed'`）外层一律使用中性纤细边框（`border-line`），严禁使用带色的红色边框（`border-err` / `border-err/30`）造成刺眼视觉重心与版面割裂；失败语义完全由右侧显式标红的 `Failed` 状态文字（`text-err`）承担，卡片外框双端恒定保持纯净克制。
 

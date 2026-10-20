@@ -122,12 +122,62 @@ export function normalizeSubgraphs(code: string): string {
   return out;
 }
 
-/** 生成去重后的修复候选：先节点引号，再 subgraph 显式 id，最后二者叠加。 */
+/** gantt 图语法归一化：dateFormat 多空格、中文逗号/冒号、任务名与日期分行合并。 */
+export function normalizeGantt(code: string): string {
+  // 只在检测到 gantt 关键字时才处理，避免对 flowchart 等图产生多余候选
+  if (!/^\s*gantt\s*$/m.test(code)) return code;
+  const lines = code.split('\n');
+  const result: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    // dateFormat 后只允许一个空格
+    if (/^\s*dateFormat\s+/.test(line)) {
+      result.push(line.replace(/^(\s*dateFormat\s+)\s+/, '$1'));
+      continue;
+    }
+    // 中文逗号 → 英文逗号（gantt 任务定义中）
+    if (/^\s*:/.test(line) || /^\s*[^:：\n]+:\s*\d{4}-\d{2}-\d{2}/.test(line)) {
+      result.push(line.replace(/，/g, ','));
+      continue;
+    }
+    // 任务名与日期分行合并：当前行不是日期/section/空行，下一行是 :date, duration
+    if (i + 1 < lines.length) {
+      const next = lines[i + 1]!;
+      const isNotDateLine = !/^\s*:/.test(line);
+      const isNotSection = !/^\s*section\b/.test(line);
+      const isNotEmpty = line.trim().length > 0;
+      const nextIsDateLine = /^\s*:\s*\d{4}-\d{2}-\d{2}/.test(next);
+      if (isNotDateLine && isNotSection && isNotEmpty && nextIsDateLine) {
+        // 合并为一行：任务名 :date, duration
+        const merged = line.trimEnd() + ' ' + next.trim();
+        result.push(merged.replace(/，/g, ','));
+        i++; // 跳过下一行
+        continue;
+      }
+    }
+    result.push(line);
+  }
+  return result.join('\n');
+}
+
+/** 生成去重后的修复候选：先节点引号，再 subgraph 显式 id，再 gantt 归一化，最后叠加。 */
 export function buildMermaidRepairCandidates(code: string): string[] {
   const squareQuoted = quoteSquareNodeLabels(code);
   const subgraphsNormalized = normalizeSubgraphs(code);
+  const ganttNormalized = normalizeGantt(code);
   const both = normalizeSubgraphs(squareQuoted);
-  return [...new Set([squareQuoted, subgraphsNormalized, both])];
+  const ganttSquare = normalizeGantt(squareQuoted);
+  const ganttSubgraph = normalizeGantt(subgraphsNormalized);
+  const all = normalizeGantt(both);
+  const candidates = [squareQuoted, subgraphsNormalized, ganttNormalized, both, ganttSquare, ganttSubgraph, all];
+  const seen: Record<string, true> = {};
+  const result: string[] = [];
+  for (const candidate of candidates) {
+    if (seen[candidate]) continue;
+    seen[candidate] = true;
+    result.push(candidate);
+  }
+  return result;
 }
 
 /** 原始源码优先；失败后逐个候选 parse，返回第一个可解析的源码。 */
