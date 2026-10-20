@@ -36,6 +36,23 @@
 - **稳定性提醒**：kap-server 是 private 包、版本 0.1.0、WS 协议刚经 v2 breaking change，**无对外稳定承诺**——kimi CLI 升级可能破协议，靠 ACP 兜底 + 兼容审计监控；全部字段按 kimi-code 源码逐项核实，**尚未在真实 `kimi web` 上联调**
 - 实现：`src/main/engine/kimi/KapServerHost.ts`（server 生命周期 + detectKap）/ `KimiKapAdapter.ts`（REST+WS+事件映射）；`SessionManager.ts`（工厂选路 + capabilities 快照 + setSwarm）；`shared/types.ts`（SessionCapabilities/kimiChannel/KapDetection/swarm.update 事件/permission body/AppSettings.kimiPreferKap）；`engineConfigs.ts`（kimi 快照 kap 字段）；`index.ts`（启动检测 + 停机）；IPC `session:set-swarm`；渲染层 `chatStore`（setSwarm/swarm.update/能力门控）/ `Composer`（SwarmToggle 分流 + goal 能力门控）/ `PermissionSheet`（富正文区）/ `MessageItem`（token 展示门控）；新增依赖 `ws`（Electron 主进程无全局 WebSocket）；i18n `goalUnsupported`/`swarmNativeTag`
 
+## 2026-10-20 对接收口（KAP 目录元数据 / 等待态自动注入 / 实测事件漂移）
+
+> 上游 kimi-code 2.2.0（2026-10-14）与 main HEAD 对账后，CyberSlots 侧按「引擎已把能力递到手上」补齐。协议面本身无破坏点（kap-server 路由表快照与事件字面量集合在 2.0.0→HEAD 零变化），改动集中在消费面；处理集以**实测 wire** 为准，不按 `events-zod` 类型联合推导。
+
+- **`GET /api/v1/models` 结构化目录（功能设计遗漏补齐）**：此前只取 `items[].model` 一个字段，展示名 / 思考档位 / 上下文窗口全丢。现由 `KapServerHost.fetchModelCatalog()` 统一拉取并解析 `display_name` / `max_context_size` / `capabilities` / `support_efforts` / `default_effort` / `upgrade`（snake_case → camelCase），server 级缓存 60s、换代（`reset`）作废、响应代次守卫（在途响应不得写进新代次缓存）。`@shared/kimiEfforts.ts` 成为档位值域唯一合成口径（`always_thinking` 无 `off` 行、合成不足两档不出控件、默认档不在值域取中位），config.toml 与 KAP 目录共用，杜绝两侧值域分叉。
+- **桌面消费**：`models.update` 新增 `catalog` 载荷（适配器唯一出口 `emitModels`，`available` 与 `catalog` 同帧下发；空表视为无更新以保留旧表）；`chatStore` 落 `ui[sessionId].models.catalog`；`resolveEffectiveEffort` 目录优先、config 别名表回落（含真正决定下发值的 `sendPromptTo` 与切模型重校验）；`contextWindowForModel` 与 `modelDisplayLabel` 接入。**展示名语义**：引擎 `display_name` 是 `displayName ?? name ?? id` —— 用户写了 `display_name` 的别名直接用；用户没写时引擎回落到上游模型 id，此时保留用户别名（否则「Kimi K3」会显示成「kimi-k3-1」），判据 = 展示名是否等于该别名的 `model` 键。
+- **移动端同构（契约 260）**：`SessionManager.kimiCatalog()` 复用同一份 server 缓存，`rpcHandler` 水合时一次调用同时取展示名与档位；labels 投影套用与桌面同一条 alias guard，避免双端同 id 不同名。
+- **`upgrade` 迁移元数据**：已解析进 `KimiCatalogModel.upgrade`，但当前仅存在于上游未发布 HEAD（2.2.0 及之前无该字段），**不出 UI**，待 npm 发布后接线。
+- **等待态 / 塔会话自动注入（功能设计遗漏补齐）**：对齐上游 TUI `canSteerQueueIntoRunningTurn` —— 引擎确在跑（`running` / `awaiting`）、会话能力面 `steer === true`、非投递在途 / 回退 / `sending`、本会话队列为空，且「后台任务存活 `bgPending.alive > 0`（主 agent 可能卡在 `WaitFor`，单次上限 90s）」或「塔模式开启」时，输入直接 `steer` 进当前回合而不是排队。按钮同位切换为折返箭头 +「注入当前回合」文案；引擎拒绝或异常时降级入队并如实提示。
+- **注入内容保真**：`steerLive` 空闲降级分支与 `steerQueued` 同口径直发附件与选区；注入请求携带 `displayText`（选区信封只随请求下发，不得落成用户气泡与权威消息库正文）；降级入队同样带全附件与选区。
+- **NotifyUser 兜底（不开启实验面）**：上游 `NotifyUser` 中途进度默认关，但 `kimi web` 的 kap-server 硬编码声明 `update_panel` 能力，嵌入宿主无法拒收。适配器把该工具卡正名为「`title` 作卡头、`message` 作正文」的进度卡（不落裸入参 JSON），并用 `notifyToolCalls` 守卫结果帧（引擎输出恒为固定回执样板，不得覆盖正文）。**不建专门进度面板 UI**，flag 保持关闭。
+- **实测事件漂移收口**：以本机 `compat-audit.jsonl`（10-11→10-16，91 条 unknown-event）为真源 —— 11 个实测名字进白名单（`context.spliced` / `prompt.started` / `prompt.queued` / `turn.steer` / `task.notified` / `agent.created` / `agent.disposed` / `permission.approval.*` / `event.approval.resolved` / `event.question.answered`），并补反向自检用例（未知事件必须落审计）。`subagent.cancelled` 纳入生命周期终态（映射 `canceled`；此前漏收会让卡永远 `in_progress`）。
+- **交互推送直达**：`event.approval.requested` / `event.question.requested` 载荷与 REST 列表项同形，直接出卡（提问复用 `adoptQuestion` 幂等去重），比「`work_changed` → 拉列表」快一拍；分派必须先于子代理流路由，否则子代理发起的审批 / 提问会被 `onSubagentStream` 静默吞掉。`agent.status.updated.phase.approval` 只有 `{approvalId, toolCallId}`，仅作「有审批在等」的信号触发全量拉取，不拿它出卡。
+- **失效开关清理**：`KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL` 已随上游 0.42.0 删除（全包零读取点），spawn env 不再写入；「跟随主模型」只靠最小合法形态 PATCH + 回读对账（`degradedReason`）如实上报残留（契约 334）。
+- **验证**：定向 8 套件 **144 例全绿**（`src/main/engine/kimi` + `kimiEfforts` + `effort` + `steerLive` + `steerOnWait` + `modelCatalogs`）；`npm run typecheck`（node / web / mobile + 全门禁）通过；真机探针（本机 kimi CLI 2.1.1）实拉 `/api/v1/models` 得 9 条目录，`display_name` / 档位 / 窗口解析与 wire 一致；契约 203 变异自检逐项验证可红；未跑全量（契约 417）。
+- **未做 / 边界**：`event.approval.resolved` / `event.question.answered` 仅白名单不渲染（跨宿主作答的卡片消解仍未接线，属既有缺口）；`retired_default` 未发布；`WaitFor` 上限 90s 与塔打断语义以引擎为准，本端只做输入分流。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。
@@ -48,5 +65,8 @@
   - **反直觉点（如实向用户解释）**：kimi 引擎里 **auto 档比 yolo 档更宽松** —— auto 被视作「无人可问」而整条跳过守卫（连 `rm -rf` 也放行，代价是 `AskUserQuestion` 被引擎禁用）；yolo 反而保留危险命令确认。选 YOLO 仍见审批卡属引擎语义，不是档位没生效。
   - **用户可选应对（均已核实；本端零代码改动）**：① `~/.kimi-code/config.toml` 加 `[permission]` `dangerous_command_guard = false` 后重启 kimi 服务 —— yolo 下不再弹（代价：危险命令再无引擎侧确认）；② 会话档位切「全自动（auto）」—— 守卫整条跳过（代价：模型不能再向用户提问）；③ 保持现状，把弹卡当 `rm -rf` 的最后一道保险。
   - **升级后怎么做**：① 在新版包内搜符号 `DangerousCommandAskPermissionPolicyService` / `dangerous-command-ask`，核验 `evaluate` 的 yolo 分支是否仍对 `dangerous` 返回 ask、auto 是否仍整条跳过；② 核验策略链顺序（`dangerous-command-ask` 与 `yolo-mode-approve` / `session-approval-history` 的相对位置）；③ 核验 `permission.dangerousCommandGuard` 配置键与 `KIMI_CODE_DANGEROUS_COMMAND_GUARD` env 是否仍存在、豁免面（`RM_SAFE_TEMP_ROOTS`）是否扩大；④ 上游若改为「yolo 跳过 dangerous」或「会话允许可覆盖 dangerous」——本端**零代码改动**即自动生效（卡不再弹），届时摘除本条挂账并把「auto 比 yolo 宽松」段从本文件 / `index.md` 删掉（**不留已不存在行为的描述**）；⑤ 上游若新增按项目/目录的豁免面，再评估是否在设置页暴露开关。
+
+- **[ ] 2. NotifyUser 实验面与 `/models` 未发布字段（`upgrade` / `retired_default`）**（2026-10-20 挂账） —— 当前 `notify_user` 默认关、kap-server 硬编码声明 `update_panel` 能力（嵌入宿主无法拒收），本端只在工具卡层兜底；`upgrade{model,migration_markdown,retirement_at}` 与 `event.model_catalog.changed.retired_default` 仅存在于上游未发布 HEAD，本端已解析但不展示。
+  - **升级后怎么做**：① 核验 `notify_user` flag/env 与宿主能力闸口是否新增可拒绝通道（若可拒绝，在 `KapServerHost` 声明能力面并在 UI 暴露开关）；② 核验 `/models` 是否正式下发 `upgrade`（发布后接线迁移提示与目录刷新）；③ 核验结果帧输出样板是否变化（`notifyUserTool.ts` 的固定回执串），变了要同步 `notifyToolCalls` 守卫的假设。
 
 > [← 返回总览](../index.md)
