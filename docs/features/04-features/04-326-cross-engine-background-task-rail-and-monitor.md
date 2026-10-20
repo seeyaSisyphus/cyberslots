@@ -46,7 +46,7 @@
 
 - **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；展开列出全部任务，有 `link.messageId` 的点击定位正文（同时查 `data-msg-id` 与 `data-message-ids`，工具组内非首条也能命中），无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
 - **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/kimi/opencode/dsh）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow 与 `bgWait` 等待卡排除）。
-- **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按打开贴底 Sheet 查看全部任务，点击有锚点的任务定位并关闭 Sheet。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。Sheet 滚动区挂 `min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet`（契约 357）。
+- **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按在输入框上方原地手风琴折叠展开（`.collapsible`，契约 49/80），消灭全屏模态遮罩与底部抽屉对输入框和正文的视口破坏；任务行第一行微胶囊化类别并展示标题与耗时，第二行常态外露 `progressText` 实时进度，点击有正文锚点的任务平滑定位并收起折叠面板。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。滚动区挂 `max-h-48 overflow-y-auto overscroll-contain scroll-quiet`（契约 357）。
 - **重现语义**：桌面与手机同口径 —— 签名只计活跃任务的 `key:kind:status`；进度/耗时变化不重现，任务新增/状态跃迁重现；终态退场不算变化。
 
 ## 六、验证与对抗审核
@@ -93,3 +93,18 @@
    - 展开行内容避开右上角 32px 区域，鼠标悬停整个 Rail 浮显 `EyeOff` 按钮时不会发生遮挡冲突。
    - 数据排布次序归一：修正原先总行（耗时在事件数前）与展开行（事件数在耗时前）的顺序颠倒，两行统一为 `[标题 / flex-1]` → `[事件数]` → `[耗时时间]` → `[Chevron 箭头]`。
 4. **验证**：新增 `BackgroundRail.test.tsx` 4 个用例全绿；`npm run typecheck:mobile` 通过，web 端相关改动无类型错误。
+
+## 十一、移动端后台任务行条改底部抽屉为原地折叠展开（2026-10-20，契约 49/80 收口）
+
+用户附手机端截图反馈「后台任务rail展开从屏幕下方弹出不合适吧，怎么设计优化交互与界面」——原实现点击后台任务行条（`BackgroundRailPill`）时弹出半屏底部抽屉（`<Sheet>`）并伴随全屏黑色模糊蒙层，导致操作触碰点（输入框上方）与反馈点（屏幕底部）空间割裂，遮蔽了主消息流正文并阻断了输入框打字。属功能设计遗漏收口。
+
+1. **彻底下架模态抽屉（`<Sheet>`）**：
+   - 移除原先弹出的底部抽屉与全屏遮罩；改用移动端既有的 `.collapsible`（`grid-template-rows` 物理动画过渡），在输入框上方原地向下平滑展开/收起，保持主消息阅读与打字输入的连续性，杜绝视口破坏。
+2. **状态指示与折叠箭头对齐**：
+   - 右侧折叠指示符采用 `ChevronDown` 箭头，展开时平滑旋转 180°（`rotate-180`），与桌面端 `BackgroundRail` 保持完全一致的交互心智；保持 `aria-expanded` 与 `aria-label` 状态同步。
+3. **任务列表信息层级优化**：
+   - **图标严格同轴（契约 441 & 49）**：展开列表项图标槽与主行严格对齐（`px-3` 外边距 + `h-5 w-5` 定宽插槽，垂直残差 0px）；
+   - **信息清晰分层**：首行紧凑展示 `[类别微胶囊: 监控/子代理/命令/任务]` + `[任务标题]` + `[事件数]` + `[耗时]`；第二行常态直出 `progressText` 实时进度（如 `compiling...`），无需逐项点击即可感知各任务正在推进的具体动作。
+4. **交互闭环与定位**：
+   - 有正文锚点（`messageId`）的任务项右侧显示 `ChevronRight`，点击触发轻触反馈并平滑滚动定位到对应消息卡且自动收起折叠区；无锚点任务点击触发轻触反馈；外层保留 `SwipeRail` 左滑隐藏手势与任务变化自动重现逻辑。
+5. **验证**：定向单测 `mobile/src/components/BackgroundRailPill.test.tsx` 18 例全绿（覆盖折叠展开切换、统一字段展示、锚点跳转收起、左滑隐藏与撤销等）；桌面 `BackgroundRail.test.tsx` 4 例、`SwipeRail.test.tsx` 6 例全绿；`npm run typecheck:mobile` 通过，零类型错误。

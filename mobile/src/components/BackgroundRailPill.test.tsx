@@ -4,7 +4,7 @@
  * BackgroundRailPill 规格单测（移动端输入框上方「后台任务」行条）：
  * 1. 无任务（原生台账与消息派生皆空）→ 不渲染；
  * 2. 原生台账优先：`tasks` 非空时不再展示消息派生的后台卡；
- * 3. 统一任务字段：标题 / 进度 / 事件数 / 耗时 / kind / status 双处（行条 + 抽屉）一致；
+ * 3. 统一任务字段：标题 / 进度 / 事件数 / 耗时 / kind / status 双处（行条 + 展开区）一致；
  * 4. 终态任务保留窗口：窗口内可见，超时后随 rails 容器一起退场；
  * 5. 左滑隐藏记录任务集合签名，任务变化（状态跃迁）后自动重新出现；
  * 6. 撤销隐藏清签名；
@@ -82,7 +82,7 @@ function swipeDismiss(): void {
   });
 }
 
-function openSheet(): void {
+function toggleExpand(): void {
   // 行条主体带 aria-expanded；SwipeRail 底层的「隐藏」按钮没有（且 DOM 序更前）。
   const row = host.querySelector('button[aria-expanded]') as HTMLButtonElement | null;
   expect(row).not.toBeNull();
@@ -122,7 +122,7 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(host.textContent).not.toContain('watch server');
   });
 
-  it('★ 统一任务字段：行条展示标题/事件数/耗时，抽屉展示进度正文', () => {
+  it('★ 统一任务字段：行条展示标题/事件数/耗时，原地展开面板展示进度正文', () => {
     render({
       sessionId: 's1',
       tasks: [makeTask({ eventCount: 3, elapsedMs: 5000, progressText: 'compiling...' })],
@@ -133,12 +133,36 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(host.textContent).toContain('3 事件');
     expect(host.textContent).toContain('5s');
 
-    openSheet();
-    const drawer = document.body.querySelector('.pb-safe');
-    expect(drawer).not.toBeNull();
-    expect(drawer?.textContent).toContain('npm run build');
-    expect(drawer?.textContent).toContain('compiling...');
-    expect(drawer?.textContent).toContain('3 事件');
+    toggleExpand();
+    const collapsible = host.querySelector('.collapsible') as HTMLElement;
+    expect(collapsible).not.toBeNull();
+    expect(collapsible.classList.contains('open')).toBe(true);
+    expect(collapsible.textContent).toContain('npm run build');
+    expect(collapsible.textContent).toContain('compiling...');
+    expect(collapsible.textContent).toContain('3 事件');
+  });
+  it('★ 点击行条切换原地折叠展开状态与 aria-expanded', () => {
+    render({
+      sessionId: 's1',
+      tasks: [makeTask({ id: 't1', title: 'task 1' }), makeTask({ id: 't2', title: 'task 2' })],
+    });
+
+    const row = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
+    const collapsible = host.querySelector('.collapsible') as HTMLElement;
+    expect(row.getAttribute('aria-expanded')).toBe('false');
+    expect(collapsible.classList.contains('open')).toBe(false);
+
+    // 展开
+    toggleExpand();
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(collapsible.classList.contains('open')).toBe(true);
+    expect(collapsible.textContent).toContain('task 1');
+    expect(collapsible.textContent).toContain('task 2');
+
+    // 收起
+    toggleExpand();
+    expect(row.getAttribute('aria-expanded')).toBe('false');
+    expect(collapsible.classList.contains('open')).toBe(false);
   });
 
   it('无原生台账时回落消息派生（Monitor 卡）', () => {
@@ -208,36 +232,39 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(useRemoteStore.getState().backgroundRailDismissed['s1']).toBeUndefined();
   });
 
-  it('★ 抽屉定位只认 link.messageId：有锚点跳转，无锚点只展开详情', () => {
+  it('★ 原地展开定位只认 link.messageId：有锚点跳转且收起，无锚点不跳转', () => {
     const onLocate = vi.fn();
     render({
       sessionId: 's1',
       tasks: [
         makeTask({ id: 'linked', title: 'linked-task', messageId: 'msg-1' }),
-        makeTask({ id: 'plain', title: 'plain-task' }),
+        makeTask({ id: 'plain', title: 'plain-task', progressText: 'step 1/2' }),
       ],
       onLocate,
     });
 
-    openSheet();
-    const drawer = document.body.querySelector('.pb-safe') as HTMLElement;
-    expect(drawer).not.toBeNull();
+    toggleExpand();
+    const collapsible = host.querySelector('.collapsible') as HTMLElement;
+    expect(collapsible).not.toBeNull();
+    expect(collapsible.classList.contains('open')).toBe(true);
 
-    const plainBtn = Array.from(drawer.querySelectorAll('button')).find((b) =>
+    const plainBtn = Array.from(collapsible.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('plain-task'),
     ) as HTMLButtonElement;
     act(() => {
       plainBtn.click();
     });
     expect(onLocate).not.toHaveBeenCalled();
+    expect(collapsible.textContent).toContain('step 1/2');
 
-    const linkedBtn = Array.from(drawer.querySelectorAll('button')).find((b) =>
+    const linkedBtn = Array.from(collapsible.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('linked-task'),
     ) as HTMLButtonElement;
     act(() => {
       linkedBtn.click();
     });
     expect(onLocate).toHaveBeenCalledWith('msg-1');
+    expect(collapsible.classList.contains('open')).toBe(false);
   });
 });
 

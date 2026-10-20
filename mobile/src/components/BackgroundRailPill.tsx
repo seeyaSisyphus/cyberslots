@@ -3,9 +3,8 @@
  *
  * 覆盖非 Workflow 的长驻后台工作：Monitor（命令/WS 观察）、后台 Bash、异步子代理。
  * Workflow 仍由 WorkflowRailPill 专门承载。样式遵循 rails 行条范式：
- * 20px 定宽图标槽、单行摘要、右侧轻量态势；点按整行打开贴底抽屉看全部任务，
- * 点某条定位到正文对应工具卡。零嵌套框、零视口破坏。
- *
+ * 20px 定宽图标槽、单行摘要、右侧轻量态势；点按整行在输入框上方原地折叠展开
+ *（.collapsible），点某条定位到正文对应工具卡。零嵌套框、零视口破坏。
  * 数据源双轨（同一套统一任务形状）：
  *   ① 原生台账 `tasks`（runtime.backgroundTasks，跨引擎 BackgroundTaskRegistry
  *      的远程投影）—— 非空时优先；
@@ -14,7 +13,7 @@
  * 自动重新出现；纯内存记忆，不跨重启。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, ChevronRight, Radar, TerminalSquare, X } from 'lucide-react';
+import { Activity, Bot, ChevronDown, ChevronRight, Radar, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import {
@@ -29,10 +28,9 @@ import {
   type BackgroundRailTask as DerivedBackgroundRailTask,
 } from '@shared/backgroundRailState';
 import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
-import { useT } from '../i18n';
+import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
-import { Sheet } from './Sheet';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -113,6 +111,21 @@ function kindIcon(kind: BackgroundRailKind): JSX.Element {
       return <TerminalSquare size={13} strokeWidth={2} />;
     default:
       return <Activity size={13} strokeWidth={2} />;
+  }
+}
+
+function kindLabel(kind: BackgroundRailKind, t: (key: MobileMsgKey) => string): string {
+  switch (kind) {
+    case 'monitor':
+      return t('bgRailMonitor');
+    case 'subagent':
+      return t('bgRailSubagent');
+    case 'command':
+    case 'shell':
+    case 'terminal':
+      return t('bgRailCommand');
+    default:
+      return t('bgRailOther');
   }
 }
 
@@ -212,7 +225,7 @@ export default function BackgroundRailPill({
   const t = useT();
   const dismissed = useRemoteStore((s) => s.backgroundRailDismissed[sessionId]);
   const dismiss = useRemoteStore((s) => s.dismissBackgroundRail);
-  const [showSheet, setShowSheet] = useState(false);
+  const [open, setOpen] = useState(false);
   const [dismissingSig, setDismissingSig] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   // 收帧锚点表：跨渲染保持（源年龄只在前进时重锚，迟到/重复帧不回拨）。
@@ -251,7 +264,7 @@ export default function BackgroundRailPill({
 
   const locate = (messageId: string): void => {
     haptics.impact('light');
-    setShowSheet(false);
+    setOpen(false);
     onLocate?.(messageId);
   };
 
@@ -259,7 +272,7 @@ export default function BackgroundRailPill({
     if (dismissing) return;
     const clickedSig = signature;
     setDismissingSig(clickedSig);
-    setShowSheet(false);
+    setOpen(false);
     if (dismissTimerRef.current !== null) window.clearTimeout(dismissTimerRef.current);
     dismissTimerRef.current = window.setTimeout(() => {
       dismissTimerRef.current = null;
@@ -278,120 +291,121 @@ export default function BackgroundRailPill({
   };
 
   return (
-    <>
-      <SwipeRail
-        onDismiss={handleDismiss}
-        onUndoDismiss={handleUndoDismiss}
-        dismissToastText={t('bgRailDismissToast')}
-        dismissing={dismissing}
-        separator={separator}
-        separatorBottom={separatorBottom}
+    <SwipeRail
+      onDismiss={handleDismiss}
+      onUndoDismiss={handleUndoDismiss}
+      dismissToastText={t('bgRailDismissToast')}
+      dismissing={dismissing}
+      separator={separator}
+      separatorBottom={separatorBottom}
+    >
+      <button
+        type="button"
+        onClick={() => {
+          haptics.impact('light');
+          setOpen((v) => !v);
+        }}
+        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:opacity-70"
+        style={{ color: 'var(--ink-faint)' }}
+        aria-expanded={open}
+        aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
       >
-        <button
-          type="button"
-          onClick={() => {
-            haptics.impact('light');
-            setShowSheet(true);
-          }}
-          className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:opacity-70"
-          style={{ color: 'var(--ink-faint)' }}
-          aria-expanded={showSheet}
-          aria-label={showSheet ? t('bgRailCollapse') : t('bgRailExpand')}
-        >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
-            {activeCount > 0 ? (
-              <BrandSpinner size={12} color="var(--accent)" />
-            ) : (
-              <Activity size={12} strokeWidth={2} />
-            )}
-          </span>
-          <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            {t('bgRailTitle')}
-          </span>
-          {activeCount > 1 && (
-            <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
-              ({activeCount})
-            </span>
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
+          {activeCount > 0 ? (
+            <BrandSpinner size={12} color="var(--accent)" />
+          ) : (
+            <Activity size={12} strokeWidth={2} />
           )}
-          <span className="min-w-0 flex-1 truncate">{current.title}</span>
-          {current.eventCount != null && (
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-              {t('bgRailEvents', { n: current.eventCount })}
-            </span>
-          )}
-          {current.elapsedMs != null && (
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-              {fmtDurationShort(current.elapsedMs)}
-            </span>
-          )}
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-            <ChevronRight size={12} />
+        </span>
+        <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
+          {t('bgRailTitle')}
+        </span>
+        {activeCount > 1 && (
+          <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
+            ({activeCount})
           </span>
-        </button>
-      </SwipeRail>
+        )}
+        <span className="min-w-0 flex-1 truncate">{current.title}</span>
+        {current.eventCount != null && (
+          <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+            {t('bgRailEvents', { n: current.eventCount })}
+          </span>
+        )}
+        {current.elapsedMs != null && (
+          <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+            {fmtDurationShort(current.elapsedMs)}
+          </span>
+        )}
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+          <ChevronDown
+            size={12}
+            className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
+          />
+        </span>
+      </button>
 
-      <Sheet open={showSheet} onClose={() => setShowSheet(false)} dock portal>
-        <div className="flex min-h-0 flex-1 flex-col pb-safe">
-          <div className="flex items-center justify-between border-b border-line/40 px-3.5 pb-2.5 pt-3">
-            <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
-                {activeCount > 0 ? (
-                  <BrandSpinner size={13} color="var(--accent)" />
-                ) : (
-                  <Activity size={13} strokeWidth={2} />
-                )}
-              </span>
-              <span className="truncate text-[13.5px] font-semibold text-ink">
-                {t('bgRailTitle')} ({items.length})
-              </span>
-            </div>
-            <button
-              onClick={() => setShowSheet(false)}
-              className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-ink-faint transition active:bg-bg-hover"
-              aria-label={t('bgRailCollapse')}
-            >
-              <X size={15} />
-            </button>
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet px-2 py-1.5">
+      {/* 原地展开：使用 .collapsible 实现平滑手风琴折叠展开，零视口破坏 */}
+      <div className={`collapsible ${open ? 'open' : ''}`}>
+        <div>
+          <div
+            className="border-t max-h-48 overflow-y-auto overscroll-contain scroll-quiet py-0.5"
+            style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}
+          >
             {items.map((item) => (
-              <button
-                key={item.key}
-                onClick={() => {
-                  // 无正文锚点 = 只展开详情（抽屉本身），不做无意义跳转。
-                  if (item.messageId) locate(item.messageId);
-                  else haptics.impact('light');
-                }}
-                className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition active:bg-bg-hover"
-              >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent/80">
-                  {kindIcon(item.kind)}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[12.5px] font-medium text-ink">{item.title}</span>
-                  {item.progressText && (
-                    <span className="mt-0.5 block truncate font-mono text-[10.5px] text-ink-faint">
-                      {item.progressText}
-                    </span>
-                  )}
-                </span>
-                {item.eventCount != null && (
-                  <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-                    {t('bgRailEvents', { n: item.eventCount })}
+              <div key={item.key}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (item.messageId) {
+                      locate(item.messageId);
+                    } else {
+                      haptics.impact('light');
+                    }
+                  }}
+                  className="flex w-full items-start gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-bg-hover"
+                  style={{ color: 'var(--ink)' }}
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent/80">
+                    {kindIcon(item.kind)}
                   </span>
-                )}
-                {item.elapsedMs != null && (
-                  <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-                    {fmtDurationShort(item.elapsedMs)}
-                  </span>
-                )}
-                {item.messageId && <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
-              </button>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 leading-5">
+                      <span className="shrink-0 rounded-full bg-bg-active px-1.5 py-0.5 text-[9.5px] leading-none text-ink-faint">
+                        {kindLabel(item.kind, t)}
+                      </span>
+                      <span className="truncate font-medium text-ink">
+                        {item.title}
+                      </span>
+                    </div>
+                    {item.progressText && (
+                      <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">
+                        {item.progressText}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5 self-center">
+                    {item.eventCount != null && (
+                      <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                        {t('bgRailEvents', { n: item.eventCount })}
+                      </span>
+                    )}
+                    {item.elapsedMs != null && (
+                      <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+                        {fmtDurationShort(item.elapsedMs)}
+                      </span>
+                    )}
+                    {item.messageId && (
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+                        <ChevronRight size={12} className="shrink-0" />
+                      </span>
+                    )}
+                  </div>
+                </button>
+              </div>
             ))}
           </div>
         </div>
-      </Sheet>
-    </>
+      </div>
+    </SwipeRail>
   );
 }
