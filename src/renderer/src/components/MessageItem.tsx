@@ -2383,32 +2383,6 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   // 回调晚于本次提交（部分 WebView 更会晚到下一帧），用户先看到 job_output 下坠、
   // 再看到整页上移。这里在点击瞬间记下「当时是否贴底」，并由 useLayoutEffect 在
   // DOM 提交后、绘制前同步补到新底部 —— 中间态不绘制（契约 201 同精神）。
-  const descScrollPinRef = useRef<HTMLElement | null>(null);
-  const rememberDescScrollPin = (trigger: HTMLElement): void => {
-    let scroller = trigger.closest<HTMLElement>('[data-chat-scroll], [data-session-scroll]');
-    if (!scroller) {
-      // 大窗/抽屉里的工作流卡不在主消息滚动区：继续向上找真正的 overflow 容器。
-      for (let p = trigger.parentElement; p; p = p.parentElement) {
-        const overflowY = getComputedStyle(p).overflowY;
-        if (overflowY === 'auto' || overflowY === 'scroll') {
-          scroller = p;
-          break;
-        }
-      }
-    }
-    // 与两端贴底跟随同一 80px 口径：只有用户本来就在底部时才需要补偿；离底阅读时
-    // 强行贴底会抢走视线。
-    descScrollPinRef.current =
-      scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 80
-        ? scroller
-        : null;
-  };
-  useLayoutEffect(() => {
-    const scroller = descScrollPinRef.current;
-    descScrollPinRef.current = null;
-    if (!scroller?.isConnected) return;
-    scroller.scrollTop = scroller.scrollHeight;
-  }, [descOpen]);
   const wf = msg.content?.workflow;
   const active = isWorkflowStatusActive(msg.status);
   const phases = wf?.phases ?? [];
@@ -2625,8 +2599,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
               aria-label={t('workflowDescLabel')}
               aria-expanded={descOpen}
               aria-controls={wfDescId}
-              onClick={(e) => {
-                rememberDescScrollPin(e.currentTarget);
+              onClick={() => {
                 setDescOpen((v) => !v);
               }}
               className={`flex h-6 w-6 shrink-0 items-center justify-center rounded transition-colors hover:bg-bg-hover hover:text-ink ${descOpen ? 'text-accent' : 'text-ink-faint/70'}`}

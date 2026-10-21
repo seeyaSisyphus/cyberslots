@@ -582,10 +582,9 @@ describe('手机端动态工作流卡接线', () => {
     expect(host.textContent, '再点必须收起').not.toContain('WF_DESC_TEXT');
   });
 
-  it('★ 点 ⓘ 展开说明：贴底态同帧补到新底部，job_output 不再先下坠再被拽回', async () => {
-    // 用户附手机端截图报障：说明条插在卡头与下方 job_output 之间，展开后父级
-    // ResizeObserver 才贴底，观感是「job_output 先被顶出视窗，整页再上移」。
-    // 这里用可缩放的滚动容器钉住：点击瞬间贴底 → layout effect 在本次提交内补到新底部。
+  it('★ 点 ⓘ 展开说明：原地下推展开说明条，滚动位置保持原位不强行跳底', async () => {
+    // 用户真机报障：点击 ⓘ 图标时滚动位置被往下拉到底部，期望原地下推展开说明行。
+    // 钉住：展开说明后 scrollTop 必须保持在原位，绝不强行将视口拖到底部。
     host.setAttribute('data-session-scroll', '');
     let scrollTop = 800;
     Object.defineProperty(host, 'clientHeight', { configurable: true, value: 600 });
@@ -611,15 +610,14 @@ describe('手机端动态工作流卡接线', () => {
     };
     root = createRoot(host);
     await act(async () => root.render(<ToolStandalone msg={msg} />));
-    expect(scrollTop, '初始必须贴底').toBe(800);
+    expect(scrollTop, '初始位置').toBe(800);
     const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
     await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(host.textContent).toContain('WF_DESC_SCROLL');
-    expect(scrollTop, '说明展开后必须同步贴到新底部').toBe(900);
-    // 离底阅读时不抢视线：同一张卡再收起，滚动位置不得被补偿逻辑拽到底。
-    scrollTop = 0;
+    expect(scrollTop, '说明展开后必须原地下推，滚动位置保持原位不强行跳底').toBe(800);
+    // 再次点击收起，滚动位置同样保持原位
     await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(scrollTop, '离底态点 ⓘ 不得强行贴底').toBe(0);
+    expect(scrollTop, '说明收起后滚动位置保持原位').toBe(800);
   });
 
   it('★ 只有说明、零读数：不产出那条「只剩一个 ⓘ」的空统计行（用户 2026-10-12 报障 · 桌面同构）', async () => {
@@ -886,19 +884,19 @@ describe('手机端动态工作流卡接线', () => {
     const doneLeft = doneMeta.children[0] as HTMLElement;
     const doneRight = doneMeta.children[1] as HTMLElement;
     expect(doneLeft.firstElementChild?.textContent, '已完成项左侧首元素必须是模型名').toContain('deepseek-flash');
-    expect(doneLeft.firstElementChild?.className, '已完成项模型名应拥有宽裕空间 max-w-[190px]（无在途命令挤占）').toContain('max-w-[190px]');
+    expect(doneLeft.firstElementChild?.className, '模型名享有充裕弹性空间 flex-1 truncate').toContain('flex-1');
     expect(doneRight.textContent).toContain('514k');
     expect(doneRight.textContent).toContain('45m 47s');
     expect(doneRight.className).toContain('shrink-0');
     expect(doneRight.className).toContain('tabular-nums');
 
-    // 3. 运行中项（06l）：左侧首项同样必须是模型名（与已完成项垂直对齐！），随后才是在途工具命令
+    // 3. 运行中项（06l）：模型名同样享有充裕空间（与已完成项垂直对齐！），手机端严禁塞入截断残片在途命令（由 ⤢ 抽屉承载）
     const runningMeta = metaRows[1]!;
     const runningLeft = runningMeta.children[0] as HTMLElement;
     const runningRight = runningMeta.children[1] as HTMLElement;
     expect(runningLeft.firstElementChild?.textContent, '运行中项左侧首元素同样必须是模型名（消除跨行错位）').toContain('deepseek-flash');
-    expect(runningLeft.firstElementChild?.className, '在途项模型名受控于 max-w-[110px] 给在途工具命令留出空间').toContain('max-w-[110px]');
-    expect(runningLeft.children[1]?.textContent, '在途工具紧跟模型名之后呈现').toContain('cd /home/user/ai-agent');
+    expect(runningLeft.firstElementChild?.className, '运行中模型名同样享有充裕空间 flex-1 truncate（不被残片在途命令挤占）').toContain('flex-1');
+    expect(runningLeft.textContent, '手机端次行严禁塞入破碎截断的在途工具命令（空间归还模型，过程由 ⤢ 抽屉承载）').not.toContain('cd /home/user/ai-agent');
     expect(runningRight.textContent).toMatch(/46m \d+s/);
     expect(runningRight.className).toContain('shrink-0');
     expect(runningRight.className).toContain('tabular-nums');

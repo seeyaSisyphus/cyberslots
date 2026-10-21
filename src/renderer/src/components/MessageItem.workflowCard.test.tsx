@@ -837,10 +837,8 @@ describe('桌面端动态工作流卡接线', () => {
     }
   });
 
-  it('★ 点 ⓘ 展开说明：贴底态同帧补到新底部，job_output 不再先下坠再被拽回', async () => {
-    // 用户实拍：说明条插在卡头与下方 job_output 之间，展开后父级 ResizeObserver 才贴底，
-    // 观感是「job_output 先被顶出视窗，整页再上移」。本用例用可缩放的滚动容器钉住：
-    // 点击瞬间贴底 → layout effect 在本次提交内把 scrollTop 补到新高度，不能等 RO。
+  it('★ 点 ⓘ 展开说明：原地下推展开说明条，滚动位置保持原位不强行跳底', async () => {
+    // 钉住：点击 ⓘ 图标时原地下推展开说明行，滚动位置保持原位，绝不强行将视口拖到底部。
     const host = document.createElement('div');
     host.setAttribute('data-chat-scroll', '');
     document.body.appendChild(host);
@@ -881,15 +879,14 @@ describe('桌面端动态工作流卡接线', () => {
     };
     try {
       await act(async () => root.render(<MessageItem msg={msg} sessionId="s-desc-scroll" />));
-      expect(scrollTop, '初始必须贴底').toBe(800);
+      expect(scrollTop, '初始位置').toBe(800);
       const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
       await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
       expect(host.textContent).toContain('WF_DESC_SCROLL');
-      expect(scrollTop, '说明展开后必须同步贴到新底部').toBe(900);
-      // 离底阅读时不抢视线：同一张卡再收起，滚动位置不得被补偿逻辑拽到底。
-      scrollTop = 0;
+      expect(scrollTop, '说明展开后必须原地下推，滚动位置保持原位不强行跳底').toBe(800);
+      // 再次点击收起，滚动位置同样保持原位
       await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-      expect(scrollTop, '离底态点 ⓘ 不得强行贴底').toBe(0);
+      expect(scrollTop, '说明收起后滚动位置保持原位').toBe(800);
     } finally {
       await act(async () => root.unmount());
       host.remove();

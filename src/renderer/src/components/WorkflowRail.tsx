@@ -20,6 +20,7 @@ import { BrandSpinner } from './brand';
 import OverlaySurface from './OverlaySurface';
 import { useT } from '../i18n';
 import { fmtElapsed } from '@shared/format';
+import { orbitStarPath } from '@shared/starGlyphs';
 import type { WorkflowRailState } from '@shared/workflowRailState';
 import type { UnifiedMessage } from '@shared/types';
 import { computeWorkflowRailState } from '@shared/workflowRailState';
@@ -289,11 +290,56 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                         }`}
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-bg-input">
-                            {wtone === 'running' ? (
-                              <BrandSpinner size={13} />
-                            ) : (
-                              <Infinity size={14} strokeWidth={2.2} className={TONE_ICON_CLASS[wtone]} />
+                          <span
+                            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                              wtone === 'running'
+                                ? 'ring-1 ring-accent/35 bg-accent/10'
+                                : wtone === 'failed'
+                                  ? 'bg-err/10 text-err'
+                                  : 'bg-bg-input text-ink-faint'
+                            }`}
+                            aria-hidden
+                          >
+                            <Infinity size={14} strokeWidth={2.2} className={TONE_ICON_CLASS[wtone]} />
+                            {wtone === 'running' && (
+                              <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+                                <svg width="36" height="36" viewBox="0 0 36 36" fill="none" className="overflow-visible">
+                                  {/* 金色引力星轨 */}
+                                  <circle
+                                    cx="18"
+                                    cy="18"
+                                    r="16"
+                                    stroke="var(--accent)"
+                                    strokeWidth="0.75"
+                                    strokeDasharray="1.5 2.5"
+                                    opacity="0.35"
+                                  />
+                                  {/* 顺时针公转星芒群 */}
+                                  <g className="engine-orbit-ring" style={{ transformOrigin: '18px 18px' }}>
+                                    {/* 主星芒 (12点) */}
+                                    <path
+                                      className="brand-sparkle"
+                                      style={{ animationDelay: '0s' }}
+                                      d={orbitStarPath(18, 2, 2.8)}
+                                      fill="var(--brand-star)"
+                                    />
+                                    {/* 次星芒 (4点) */}
+                                    <path
+                                      className="brand-sparkle"
+                                      style={{ animationDelay: '-0.8s' }}
+                                      d={orbitStarPath(31.86, 26, 2.2)}
+                                      fill="var(--brand-star)"
+                                    />
+                                    {/* 伴星芒 (8点) */}
+                                    <path
+                                      className="brand-sparkle"
+                                      style={{ animationDelay: '-0.4s' }}
+                                      d={orbitStarPath(4.14, 26, 1.8)}
+                                      fill="var(--brand-star)"
+                                    />
+                                  </g>
+                                </svg>
+                              </div>
                             )}
                           </span>
                           <div className="flex flex-col min-w-0">
