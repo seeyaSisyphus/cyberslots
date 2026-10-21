@@ -296,6 +296,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 380. 模型列表「暂定兜底」必须由主进程投影、消费端严禁本地判定
 406. 跨端画面观测的 computer 源平台门禁必须与 computer use 平台能力单一真源同源契约
 410. 文件夹选择器「起始位置」单一真源与平台默认契约
+449. 远程子系统装配失败不得阻断桌面启动契约
 
 ### 工作区 / Worktree / Git → [`docs/agents/worktree.md`](docs/agents/worktree.md)
 47. 普通对话与工作区会话元信息分流与防内部临时路径暴露

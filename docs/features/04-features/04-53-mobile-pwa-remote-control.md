@@ -1368,3 +1368,39 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 **验证**：相关测试 **75 例全绿**（mobile/src/log + shared/bootTrace + rpcHandler.deviceLogs），typecheck 零错误，`scope:check` 通过。
 
 **待用户部署实测** —— 部署后预期 `mobile boot verdict` 数量**大幅下降**（真实闪退率远低于此前的 21 条/天）；若仍有上报，其 `heartbeatAt` 应显著短于此前那些 2 分钟~3 小时的伪样本。
+
+## 46. 远程子系统容错启动与降级 IPC（2026-10-21，P2 收尾）
+
+### 1. 背景与判据
+
+用户要求按架构方案实施 P2（跨端投影逻辑剥离），强调高内聚低耦合、后续 AI 开发不互相踩坏。实地探测证伪原方案三项断言：
+
+- 移动端 queues/drafts 持久化是契约 20/308 的硬要求（独立 PWA 杀后台三层冗余 + 超长草稿只决定存不存），不能删；
+- `remoteStore.ts` 实测 2,362 行，压到 <800 必须拆 action 族，破坏 110 个直接 `setState/getState` 的测试；
+- 通用 RPC 门面会吞掉 ack / null 保真 / -32601 回退 / 自定义超时等异质失败语义。
+
+故本轮改为「职责解耦、行为零变化」的裁剪版，并补上桌面远程装配失败的容错缺口。属**功能设计遗漏补齐**：原启动链把远程装配当成必成功步骤，一次同步异常就会中断 `whenReady` 回调，导致应用进程活着但没有窗口。
+
+### 2. 桌面容错启动（`src/main/remote/index.ts` / `src/main/index.ts`）
+
+- 新增 `initRemoteSafely(deps, onError)`：`RemoteService` 构造 / `LanRelayService` 构造 / `setLanRelay` / `lanRelay.sync()` 任一阶段失败都不向启动链抛出，失败返回 `undefined`。
+- LanRelay 阶段失败先 `dispose()` 已构造的 service；`RemoteService` 构造中途失败没有实例可 dispose，幂等清 `terminal tap`，其余 cron/deviceMonitor/powerMonitor/hub 订阅为有界泄漏（注释如实声明，不宣称干净隔离）。
+- `onError` 自身抛错被吞掉并记录；`initRemoteService` 保留「失败即抛」的严格语义。
+- `src/main/index.ts` 改用 `initRemoteSafely`：失败只 `log.error('remote.init')`，仅在 `settings.remote.enabled` 时向通知中心发一条 error；两处 `remote!` 改 `remote?.`；`registerRemoteIpc` 与 `remote.start()` 各自 try/catch；窗口/托盘/核心 IPC/定时任务无条件继续。
+
+### 3. 降级 IPC（`src/main/remote/remoteIpc.ts`）
+
+- `registerRemoteIpc(service: RemoteService | undefined)`：13 个通道全部注册，避免设置页出现 `No handler registered` / 永久 BrandSpinner。
+- service 缺失时读通道返回形状合法的 `RemoteStatusView`：`enabled:false`、`connected:false`、`relays:[]`、`lastError:'remote unavailable'`；`screencastInput` 从 settings 同源派生但 `enabled` 强制 false（防口令控件假保存）。
+- 8 个写通道明确抛 `remote unavailable`；2 个 send 通道 no-op；`remotePushList` 返回 `[]`。
+
+### 4. 移动端纯件下沉（行为等价，无用户可见变化）
+
+- `mobile/src/store/remotePersist.ts`：`PERSIST_KEY`、`DRAFT_PERSIST_MAX_CHARS=200_000`、`PersistedState`、`partializePersistedState`；10 键逐字保留，queues 剥 `imageDatas`、`imageCount=imageDatas?.length||imageCount`、drafts 200000/200001 整条跳过、delete+reinsert 键序、`slice(-10)`、draftFiles/locallyRead 全部不变。
+- `mobile/src/services/remoteRpc.ts`：只读分页 helper（锚点校验 / total 严格相等 / -32601 回退 / 动态 `client.call`）；`client` 单例仍只在 `remoteStore.ts`。
+- `remoteStore.ts` 删除旧实现并 re-export，公开导出名/签名不变；`handleEvent`、wiring、全部 action 与模块级守卫原址保留。
+
+### 5. 验证与待实测
+
+- `npm run typecheck` exit 0（node/web/mobile + 全门禁）；定向 17 文件 / 137 例全绿，修复后 4 文件 / 45 例全绿；契约 203 能红自检（去 `imageDatas` 剥离 / 去 `screencastInput.enabled:false` / `initRemoteSafely` 上抛均精准转红）；`scope:check` 本会话 10 文件零越界（108 项为其他会话在途改动）；opus 总审核 pass（0 blocker / 0 major / 0 minor，2 条建议）；按契约 417 未跑全量。
+- **待用户实测**：模拟远程装配失败（损坏 hostSecret / 证书目录）后桌面正常出窗、通知中心一条 error、设置页显示「远程不可用」且无假成功；PWA 杀后台 / F5 后 queues/drafts/draftFiles/locallyRead 水合无回归；旧桌面 + 新手机长会话「加载更早消息」-32601 回退正常。
