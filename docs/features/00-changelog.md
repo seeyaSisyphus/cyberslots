@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-10-21 追加（SessionManager 叶子模块抽取 Phase 1 —— RemoteQueueAckTracker / TurnClock / SteerEchoTracker / ShadowGitGuard 四模块抽离 · 公共门面与 7 参构造签名不变 · 状态所有权与清理路径显式接线 · 纯重构无用户可见行为变化，新增契约 448（[process.md](../agents/process.md)）；另修复 main 既有 `turn.retry.exhausted.message` 可选类型错误）**：用户要求按架构方案实施 P1，强调高内聚低耦合、后续 AI 开发不互相踩坏。实地探测证伪原方案三项断言：消息折叠真源已在 `@shared/messageFold` / `messageOps` / `messageStore`（不新建 MessageFoldManager）；`SessionLifecycleManager` 的 delete 扇出 30+ 状态表、3 份用量台账、MessageStore、worktree 与 ChangeTracker（本轮不动）；`EngineSessionFactory/Controller` 含 antigravity 冻结分支且 6 个测试 monkey-patch `buildAdapter`（本轮不动）。改为抽取 4 个真正自包含的叶子模块：
+> - **① `RemoteQueueAckTracker`（85 行）** —— 远程队列回执台账（5s 超时、合批丢弃快速失败）；`ack/forward/failDropped` 逐字迁移，`isTargetUsable/send` 晚绑定注入。
+> - **② `TurnClock`（97 行）** —— 本轮计时（单调台账、已忙碌不重盖）；`delete → forgetSession`（只删起点、保留已上屏台账）、`disposeAll → clearAll` 逐字复刻。
+> - **③ `SteerEchoTracker`（108 行）** —— steer 待回显台账（60s 超时审计兜底）；`hasPending` 替代两处直接 Map 读取。
+> - **④ `ShadowGitGuard`（147 行）** —— 影子 git 判拒去重广播 + 维护单飞/7 天 GC 节流；真实 `changes.onShadowRefused/onShadowRecovered` 接线由集成测试覆盖。
+> - **门面与状态所有权** —— `SessionManager` 公共 API、7 参构造函数与 `fn.length` 不变；四个旧字段/旧 Map 零残留、无双写；新模块只通过 host 接口接收晚绑定依赖，不 import 宿主/electron/适配器/全局单例。
+> - **纯 bug 修复（非功能）** —— `chatStore.ts` 的 `turn.retry.exhausted` 写入改为 `message: event.message ?? ''`，修复 main 上 `ca2d7cb9` 把事件字段改为可选后与 `TurnRetryViewState.message: string` 的类型冲突；仅恢复 typecheck，不改变 UI 语义。
+> - **验证** —— `npm run typecheck` exit 0（node/web/mobile + 门禁链）；定向 17 文件 / 267 passed / 1 skipped（连续 3 轮）；`scope-guard` 0 越界；opus 总审 approve（0 blocker / 0 major）；合并前隔离 worktree 预演确认 `SessionManager.ts` 无冲突。按契约 417 **未跑全量**；纯主进程重构 + 一行兜底，**待用户实测**（手机端 enqueue/steer/remove/move、删除会话、影子 git 清理/压缩、回合重试耗尽卡）。
+> 最后更新：2026-10-21（**SessionManager 叶子模块抽取 Phase 1** —— 四模块抽离 / 门面与 7 参签名不变 / 状态所有权与清理接线 / 纯重构无用户可见行为变化；另修复 `turn.retry.exhausted.message` 类型兜底，新增契约 448）
+
 > 🆕 **2026-10-21 追加（omp 引擎 ACP 退役 —— 移除 omp ACP 适配器与专属模块，omp-rpc 成为 oh-my-pi 唯一接入形态；共享件收口 `ompShared` · `EngineId 'omp'` 全量移除 · 存量数据幂等迁移与三入口单一归一 · 双端能力面/门禁同步，功能设计收口 / 引擎退役，新增契约 447，详见 [04-features/04-327-omp-acp-retirement-and-rpc-consolidation.md](04-features/04-327-omp-acp-retirement-and-rpc-consolidation.md) 与 [index.md](index.md) 同日条目）**：用户要求「把 omp 的 acp 代码去掉」。omp 与 omp-rpc 是同一二进制的两条协议壳：32 个能力面中 omp-rpc 已覆盖 30 面（goal / steer / commandCatalog / contextWindowPush / 子代理过程流与统计等更强），剩余差异仅 `fork`（降为历史种子重放）与 `contextLostSignal`（降为通用 error 卡）——两条壳只是双份维护成本，属**引擎接入形态的设计收口**。
 > - **① 删除 ACP 专属（12 文件）** —— `OmpAdapter.ts` 与 7 个测试、`subagentTail.ts/test`、`resumeUsage.ts/test` 删除；全部导出无反向依赖。
 > - **② 共享件收口 `src/main/engine/ompShared/`** —— `ompHome` / `resolveOmp` / `subagentUsage`（解析原语）/ `textToolTranscriptGuard` 连同 3 个测试 `git mv` 迁移，omp-rpc / codec / 主进程 import 与 `vi.mock` / 脚本路径全部改指新目录。
