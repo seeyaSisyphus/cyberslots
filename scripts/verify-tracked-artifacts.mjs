@@ -77,6 +77,14 @@ const RULES = [
     test: (file) => /^scripts\/tmp-/.test(file),
     why: '临时脚本 / 临时输出（`tmp-` 前缀即用完即弃）',
   },
+  {
+    id: 'root-build-bundle',
+    // 只认**仓库根**的 index.js：真实入口是 `out/main/index.js`（package.json main），
+    // 根目录同名文件必是打包残留（electron-vite / esbuild 输出被 `outDir` 写错或多跑一次
+    // 落在了 cwd）。子目录里的 `index.js`（out/、源码 barrel、第三方包）不受影响。
+    test: (file) => file === 'index.js',
+    why: '仓库根的打包 bundle 残留（真实入口在 out/main/index.js），根目录不应有产物入口',
+  },
 ];
 
 // ------------------------------------------------------------------ core
@@ -228,6 +236,8 @@ function cmdSelftest() {
     // 探针判据的回归测试是长期资产，必须放行（vitest 会跑到它）。
     { rule: 'oneshot-probe', hit: 'scripts/probe-fp-fold-json.cjs', miss: 'scripts/probe-relay-health.test.ts' },
     { rule: 'tmp-script', hit: 'scripts/tmp-screen.png', miss: 'scripts/ci-guard.mjs' },
+    // 根目录打包 bundle 拦截；`out/main/index.js` 才是真实入口，必须放行（不能被 base 名误伤）。
+    { rule: 'root-build-bundle', hit: 'index.js', miss: 'out/main/index.js' },
   ];
   for (const c of cases) {
     const got = classify(c.hit)?.id ?? null;
@@ -248,6 +258,7 @@ function cmdSelftest() {
       '.tmp-shot.png',
       'scripts/probe-synthetic.mjs',
       'scripts/tmp-out.txt',
+      'index.js',
     ];
     const legit = 'src/main/index.ts';
     for (const f of [...synthetic, legit]) {
