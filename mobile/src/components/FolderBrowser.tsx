@@ -201,7 +201,7 @@ export function FolderBrowser({
       onClick={onClose}
     >
       <div
-        className={`relative flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col rounded-t-sheet shadow-2xl border-t border-white/10 ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        className={`relative flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col rounded-t-sheet shadow-2xl border-t border-white/10 sheet-layer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
         style={{
           background: 'var(--bg)',
           marginBottom: kbInset || undefined,

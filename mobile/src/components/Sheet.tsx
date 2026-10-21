@@ -167,7 +167,11 @@ export function Sheet({
       onClick={dismissable ? onClose : undefined}
     >
       <div
-        className={`${cardCls} ${enterAnimCls}${dragging ? ' sheet-dragging' : ''}`}
+        // sheet-layer：常驻合成层保活（样式见 styles/index.css 的触屏高 dpr 媒体块）。
+        // 进场动画结束时 Chromium 会销毁卡片合成层并重新光栅化（dpr3 约 240–300 万像素），
+        // 弱机上就是「弹窗上浮到顶闪一下」；animationend 摘进场类只是同一时刻的伴随
+        // 动作（为拖拽让位），不是退阶主因。
+        className={`${cardCls} sheet-layer ${enterAnimCls}${dragging ? ' sheet-dragging' : ''}`}
         style={{
           background: 'var(--bg)',
           // 键盘避让：贴底抽屉整体抬到键盘上方（resizes-visual / meta 未生效的内核）。

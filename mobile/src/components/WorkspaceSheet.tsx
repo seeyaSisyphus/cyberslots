@@ -164,7 +164,7 @@ export function WorkspaceSheet({
       onClick={close}
     >
       <div
-        className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-sheet ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-sheet sheet-layer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
         style={{
           background: 'var(--bg)',
           marginBottom: kbInset || undefined,

@@ -76,6 +76,13 @@ describe('WorkspaceSheet 工作区抽屉', () => {
     await act(async () => {});
   }
 
+  it('抽屉卡片常驻 sheet-layer（进场动画结束图层不退阶，与 Sheet 同源）', async () => {
+    await mount(makeMeta());
+    const card = host.querySelector('.sheet-layer') as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(card!.classList.contains('sheet-dock-in')).toBe(true);
+  });
+
   it('隔离会话：条目显示源项目名与源路径，不暴露检出目录名', async () => {
     await mount(
       makeMeta({
