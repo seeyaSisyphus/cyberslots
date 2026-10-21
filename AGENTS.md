@@ -468,6 +468,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 392. Linux 桌面端开机自启走 XDG Autostart 与 Exec 路径自愈契约
 417. 代理默认只跑定向单测、全量按需升级
 448. 大对象叶子模块抽取契约
+452. 架构体量棘轮契约
 <!-- agents-index:end -->
 
 ## 常用命令

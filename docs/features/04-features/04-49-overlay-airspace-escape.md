@@ -239,4 +239,26 @@ return (
 - 相关套件 `DialogFrame` / `GlobalSearchDialog` / `ColumnOverlay` / `NewSessionView` / `shortcuts` / `chatStore.newSessionNavigation` 共 45 例全绿；`src/renderer/src/store` 全量 112 例全绿。
 - `npx tsc --noEmit -p tsconfig.web.json` 与 `tsconfig.node.json` 零错误；`hooks-guard` / `check-reuse` / `ui-guard` 三道守卫 OK。
 
+## 后续补充：统一浮层 airspace 契约（airspaceStore + OverlaySurface/PopoverSurface + 静态守卫，2026-10-21）
+
+用户报障「展开子代理过程，被内置浏览器挡住」，并指出每新增一个弹窗都要手工处理 airspace，要求根治。根因是 dock「网页」tab 的原生 `WebContentsView` 恒在 HTML 之上；历史实现靠 `WebBrowserPanel` 里 12 项逐信号隐藏链 + `ColumnOverlay` 手工 portal，漏一处就会被网页盖住（本轮实测漏了网页权限确认、选区快照、工作流大窗、工作区、文件夹选择器，以及弹出窗权限层）。
+
+### 统一契约
+
+- **单一真源 `airspaceStore`**（`src/renderer/src/store/airspaceStore.ts`）：overlay / popover / view 三类 reason，引用计数；`useAirspaceHidden()` 任一存在即让原生 view 让位；`useNativeDockPresent()` 只读 `activeSessionId` / `rightPanels` / `activeTab` / `webViews.status` / `popped`。**严禁**用 `WebViewState.visible` 做判据（隐藏会把 visible 置 false，形成「隐藏 → 判无 dock → 改 window → 再隐藏」反馈环）。
+- **全屏浮层 `OverlaySurface`**（`src/renderer/src/components/OverlaySurface.tsx`）：显式 `mode="window"` 自动登记 overlay reason，并在右下角渲染「网页已暂时隐藏 · 关闭后恢复」提示（仅 `useNativeDockPresent()` 为真时）；显式 `mode="column"` portal 进会话列、网页保持可见可交互，无宿主时就地 fixed（无 ChatView 即无 dock）。刻意没有 `auto`，避免 dock 开合时重挂子树丢表单状态。
+- **锚定菜单 `PopoverSurface`**（`src/renderer/src/components/PopoverSurface.tsx`）：fixed portal + 锚点跟随；只有菜单矩形与 `[data-web-dock-placeholder]` 真实相交才登记 popover reason；250ms 布局轮询 + `transitionend/animationend` 兜住侧栏/dock 的 300ms 纯位移动画。
+- **隐藏链收口**（`WebBrowserPanel.tsx`）：12 项 OR → `useAirspaceHidden() || blocking`；`useAirspaceMenu` / `dockMenuCount` 删除；地址栏下拉与「⋯」菜单迁 `PopoverSurface`；新增浮层不再改面板。
+- **迁移面**：5 个漏网弹窗（网页权限确认、选区快照、工作流沉浸大窗、工作区、文件夹选择器）、App 级浮层（sendGate / passwordAsk / acceptCompare / extAnnotate）、视图级 reason（设置 / 用量 / 定时 / 归档 / 赛马 / agySwitch）、弹出窗权限层（主进程 `popupOverlayOpen` 隐藏 popup 页面 view，settle 后恢复并重放 viewport）。顶栏通知中心与设备负载面板也迁 `PopoverSurface`。
+- **防回归门禁**：`scripts/airspace-guard.mjs` 以 TypeScript AST 拦截裸 `fixed inset-0` 与 `createPortal(..., document.body)`；棘轮基线 `scripts/airspace-baseline.json` + `--selftest`（15 项正反例）+ `--check-allowlist`；挂 `typecheck:web` 与 CI static lane；DEV 端 `useAirspaceAudit` MutationObserver 兜运行期动态浮层。基线从 29 条收紧到 26 条。
+- **研发规则**：新增契约 445（`docs/agents/ui.md`），明确一切模态 / 灯箱 / 全屏视图 / 锚定菜单必须复用 `OverlaySurface` / `DialogFrame` / `PopoverSurface`，严禁裸 fixed / body portal；`AGENTS.md` 索引已 sync。
+
+### 验证
+
+- `npm run typecheck` exit 0（node + web + mobile + 门禁链；airspace-guard 扫描 152 个 tsx，基线 26 条 / 当前 30 处，新增 0、失效 0）。
+- 定向 **22 文件 / 172 用例全绿**（airspaceStore / useAirspaceIntersection / useAirspaceAudit / useAppAirspaceViewReasons / OverlaySurface / PopoverSurface / ColumnOverlay / DialogFrame / WebBrowserPanel.airspace / AirspaceMigration / DockMenus.airspace / SubagentTranscript.airspace / WorkflowCard.execModal / DeviceOverloadBadge / popupOverlay / airspace-guard 等）。
+- `node scripts/airspace-guard.mjs --selftest` 15 项通过；`node scripts/airspace-guard.mjs` OK。
+- 按契约 417 **未跑全量**。
+- **待用户实测**：网页 dock 在屏时打开权限确认 / 通知中心 / 设备负载 / rail 菜单 / 全屏弹窗均不再被盖；window 弹窗右下角出现隐藏提示；侧栏收展时菜单跟手；弹出窗权限确认时页面隐藏、作答后恢复。
+
 > [← 返回总览](../index.md)
