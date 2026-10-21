@@ -1,0 +1,547 @@
+{
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-10-21.",
+  "policy": {
+    "maxBranches": 400,
+    "maxStatements": 2000,
+    "maxBytes": 200000,
+    "metricVersion": "ts-ast-cf-bytes-v1",
+    "parserVersion": "5.7.2"
+  },
+  "initialPolicy": {
+    "maxBranches": 400,
+    "maxStatements": 2000,
+    "maxBytes": 200000,
+    "metricVersion": "ts-ast-cf-bytes-v1",
+    "parserVersion": "5.7.2"
+  },
+  "grandfathered": {
+    "mobile/src/components/TurnParts.tsx": {
+      "branches": 740,
+      "statements": 813,
+      "bytes": 178436
+    },
+    "mobile/src/pages/HomePage.tsx": {
+      "branches": 506,
+      "statements": 957,
+      "bytes": 137648
+    },
+    "mobile/src/pages/SessionPage.tsx": {
+      "branches": 1615,
+      "statements": 3662,
+      "bytes": 399113
+    },
+    "src/main/browser/BrowserService.ts": {
+      "branches": 723,
+      "statements": 1836,
+      "bytes": 169059
+    },
+    "src/main/config/settings.ts": {
+      "branches": 578,
+      "statements": 695,
+      "bytes": 71197
+    },
+    "src/main/engine/SessionManager.ts": {
+      "branches": 2213,
+      "statements": 5020,
+      "bytes": 667833
+    },
+    "src/main/engine/changeTracker.ts": {
+      "branches": 842,
+      "statements": 1997,
+      "bytes": 183735
+    },
+    "src/main/engine/claude/ClaudeAdapter.ts": {
+      "branches": 1482,
+      "statements": 3269,
+      "bytes": 390359
+    },
+    "src/main/engine/codex/CodexAdapter.ts": {
+      "branches": 604,
+      "statements": 1329,
+      "bytes": 162861
+    },
+    "src/main/engine/dsh/DshAdapter.ts": {
+      "branches": 618,
+      "statements": 1568,
+      "bytes": 200404
+    },
+    "src/main/engine/dsh/protocol.ts": {
+      "branches": 472,
+      "statements": 761,
+      "bytes": 110339
+    },
+    "src/main/engine/kimi/KimiKapAdapter.ts": {
+      "branches": 649,
+      "statements": 1284,
+      "bytes": 147380
+    },
+    "src/main/engine/ompRpc/OmpRpcAdapter.ts": {
+      "branches": 937,
+      "statements": 1901,
+      "bytes": 191973
+    },
+    "src/main/engine/opencode/OpencodeAdapter.ts": {
+      "branches": 715,
+      "statements": 1638,
+      "bytes": 183190
+    },
+    "src/main/race/RaceOrchestrator.ts": {
+      "branches": 412,
+      "statements": 930,
+      "bytes": 98241
+    },
+    "src/main/remote/remoteService.ts": {
+      "branches": 477,
+      "statements": 1018,
+      "bytes": 95634
+    },
+    "src/main/remote/rpcHandler.ts": {
+      "branches": 1333,
+      "statements": 2455,
+      "bytes": 260670
+    },
+    "src/main/webbrowser/WebBrowserService.ts": {
+      "branches": 1131,
+      "statements": 2725,
+      "bytes": 238434
+    },
+    "src/main/worktree/WorktreeService.ts": {
+      "branches": 440,
+      "statements": 1141,
+      "bytes": 109078
+    },
+    "src/renderer/src/components/Composer.tsx": {
+      "branches": 961,
+      "statements": 1658,
+      "bytes": 229566
+    },
+    "src/renderer/src/components/MessageItem.tsx": {
+      "branches": 680,
+      "statements": 776,
+      "bytes": 181746
+    },
+    "src/renderer/src/components/SettingsView.tsx": {
+      "branches": 795,
+      "statements": 1396,
+      "bytes": 268012
+    },
+    "src/renderer/src/components/workspace/FilePreview.tsx": {
+      "branches": 643,
+      "statements": 1685,
+      "bytes": 150352
+    },
+    "src/renderer/src/store/chatStore.ts": {
+      "branches": 1192,
+      "statements": 2676,
+      "bytes": 331803
+    },
+    "src/shared/types.ts": {
+      "branches": 5,
+      "statements": 216,
+      "bytes": 210545
+    }
+  },
+  "history": [
+    {
+      "date": "2026-10-21",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 740,
+        "statements": 813,
+        "bytes": 178436
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "mobile/src/pages/HomePage.tsx",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 506,
+        "statements": 957,
+        "bytes": 137648
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 1615,
+        "statements": 3662,
+        "bytes": 399113
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 723,
+        "statements": 1836,
+        "bytes": 169059
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/config/settings.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 578,
+        "statements": 695,
+        "bytes": 71197
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 842,
+        "statements": 1997,
+        "bytes": 183735
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 1482,
+        "statements": 3269,
+        "bytes": 390359
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 604,
+        "statements": 1329,
+        "bytes": 162861
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 618,
+        "statements": 1568,
+        "bytes": 200404
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/dsh/protocol.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 472,
+        "statements": 761,
+        "bytes": 110339
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 649,
+        "statements": 1284,
+        "bytes": 147380
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/ompRpc/OmpRpcAdapter.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 937,
+        "statements": 1901,
+        "bytes": 191973
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 715,
+        "statements": 1638,
+        "bytes": 183190
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 2213,
+        "statements": 5020,
+        "bytes": 667833
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/race/RaceOrchestrator.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 412,
+        "statements": 930,
+        "bytes": 98241
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 477,
+        "statements": 1018,
+        "bytes": 95634
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 1333,
+        "statements": 2455,
+        "bytes": 260670
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 1131,
+        "statements": 2725,
+        "bytes": 238434
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/main/worktree/WorktreeService.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 440,
+        "statements": 1141,
+        "bytes": 109078
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 961,
+        "statements": 1658,
+        "bytes": 229566
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/renderer/src/components/MessageItem.tsx",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 680,
+        "statements": 776,
+        "bytes": 181746
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 795,
+        "statements": 1396,
+        "bytes": 268012
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 643,
+        "statements": 1685,
+        "bytes": 150352
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 1192,
+        "statements": 2676,
+        "bytes": 331803
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    },
+    {
+      "date": "2026-10-21",
+      "path": "src/shared/types.ts",
+      "action": "seed",
+      "from": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "to": {
+        "branches": 5,
+        "statements": 216,
+        "bytes": 210545
+      },
+      "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
+    }
+  ],
+  "policyHistory": []
+}

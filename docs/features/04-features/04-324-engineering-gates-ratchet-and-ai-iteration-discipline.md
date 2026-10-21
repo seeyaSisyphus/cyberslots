@@ -206,3 +206,21 @@ DAG 模型（移植 dsh 的 run-gates）：
 - `typecheck:web` 同时跑真实校验与 selftest；`run-gates` 的 `ci-static` 新增 `test-policy`（真实校验）与 `test-policy:selftest`。
 
 **验证**：`node scripts/test-policy-guard.mjs --selftest` 10 组通过；真实校验通过；`node scripts/run-gates.mjs --selftest` 5 聚合 / 17 门禁通过；`npm run typecheck` 通过；`npm run test:full -- test/packGate.smoke.test.ts` 3 例通过。**未跑全量**（advisory 设计）。Opus 两轮对抗审核：0 阻断 / 0 主要。
+
+---
+
+## 十一、架构体量棘轮：`scripts/arch-budget-guard.mjs`（2026-10-21 追加，契约 452）
+
+**背景与判据（功能设计遗漏收口）**：P5 原方案拟从零建 capability / UI 一致性门禁，实地探测证伪其前提 —— 仓库已有 `src/shared/engineCapabilities.ts` 三态穷举 + conformance/parity 门禁、`src/shared-ui` + `scripts/shared-ui-registry.json` + `check-reuse` R7、CI 三 lane、`coverage-guard`、`install-hooks`、`test-policy-guard`；真实缺口是**没有全仓通用的单文件体量棘轮**，AI 可以继续往 `SessionManager.ts`（2210 分支 / 5011 语句 / 667KB）等上帝对象里塞代码而不被拦。按契约 205「一条约定 = 一个可执行门禁」，补这一条而不是重复造门禁。
+
+**指标与政策**：TypeScript AST 统计 `branches`（`IfStatement` / `ConditionalExpression` / `SwitchStatement` / `CaseClause` / 循环 / `CatchClause` / `&&` / `||` / `??`）、`statements`（`ts.isStatement`，`setParentNodes=true`）、`bytes`（UTF-8）。扫描 `src/**/*.{ts,tsx,mts,cts}` + `mobile/src/**/*.{ts,tsx,mts,cts}`，排除 `*.test.*` / `*.spec.*` / `*.d.ts` / `*.d.mts` / `*.d.cts` / `__fixtures__/` / `fixtures/` / `node_modules|dist|out|.git`，symlink 跳过。政策 **400 / 2000 / 200000**；实测 756 个产品文件全扫约 2.6s，25 个越界（3.3%）。200KB 这一层专门兜住 `src/shared/types.ts` 这类「分支极少、体积巨大」的类型 god-file。
+
+**棘轮与账本**：存量 25 条进 `scripts/arch-budget-baseline.json` 祖父基线（从冻结 HEAD `74b33f7f` seed，**绝不从共享脏工作树 seed**）；`history` 是唯一权威，`grandfathered` 是它的投影，加载时按路径重放并逐条逐指标比对，手改数字不追加记录即红（契约 205④）；下调/剪除自动追加带日期的 `lower` / `prune` 行，上涨/新增债必须 `--accept-regression <path> --reason "<理由>"` 追加 `accept` 行。
+
+**fail-closed 与写读同口径**：基线缺失/损坏/policy 或 parser 版本不一致/parse error/空扫描根/非法路径/超长理由/并发改写一律拒绝且零写入。`seedBaseline` 与 `planBaselineUpdate` 写入前逐路径调用 `isValidBaselineKey`（`src/` 或 `mobile/src/` 前缀、POSIX 规范化、拒绝整键 `__proto__`/`constructor`/`prototype`），与 `parseBaseline` 共用同一套判据；`grandfathered` 用 null-prototype，成员判定一律 `Object.hasOwn`，`hasOwnProperty` / `toString` 等原型名不能伪装成祖父条目。`writeBaselineAtomic` 用 pid + 自增序号唯一 tmp、加载后改写检测、EPERM/EACCES/EBUSY 有界退避（与应用侧 `atomicFile` 同预算），清理失败不覆盖原始错误。
+
+**接线**：`package.json` 的 `typecheck:web` 在 `ui-guard` 之后、`agents-md` 之前执行 check；新增 `arch:report` 只读清单；`scripts/run-gates.mjs` 新增 `arch-budget:selftest` 并加入 `ci-static`（5 聚合 / 21 门禁）。接线用例硬断言「该段精确等于 `node scripts/arch-budget-guard.mjs`」（追加 `--report` / `--selftest` 会静默降级门禁）、出现次数为 1、label 含 arch-budget。
+
+**验证**：`node scripts/arch-budget-guard.mjs --selftest` **257 项**通过；`npx vitest run scripts/arch-budget-guard.test.ts` **122/122** 通过；冻结 HEAD 树 check 与 `--update-baseline` 均 exit 0 且基线 byte-identical；`node scripts/run-gates.mjs --selftest` 5 聚合 / 21 门禁通过；`oxlint --type-aware` 0 诊断；契约 203 变异自检（删新增越界检测 / 删祖父增长检测 / 删写路径校验 / 删 `Object.hasOwn` / 删原型键校验均精准转红）。按契约 417 **未跑全量**。
+
+**运维边界（如实声明）**：当前共享脏工作树有 15 条其他会话的在途增长/改名，`npm run typecheck` 会红；对应会话需重构降回基线，或确认合理后 `--update-baseline --accept-regression <path> --reason "<理由>"` 留痕。本变更未回退、未吸收他人在途改动（契约 359/368）。三个新文件（guard / test / baseline）必须与 `package.json`、`run-gates.mjs` 一起入库，否则 `typecheck:web` 会以「基线缺失」失败。

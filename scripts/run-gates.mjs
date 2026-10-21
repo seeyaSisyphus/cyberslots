@@ -49,7 +49,7 @@ const GATES = {
     args: ['node_modules/typescript/bin/tsc', '--noEmit', '-p', 'tsconfig.node.json', '--composite', 'false'],
   },
   'typecheck:web': {
-    label: '类型检查 web + hooks/airspace/reuse/ui/agents-md/notes 守卫',
+    label: '类型检查 web + hooks/airspace/reuse/ui/arch-budget/agents-md/notes 守卫',
     cmd: 'npm',
     args: ['run', 'typecheck:web'],
     needs: ['typecheck'],
@@ -93,6 +93,11 @@ const GATES = {
     label: '跨端复用门禁自检（R1-R7）',
     cmd: process.execPath,
     args: ['scripts/check-reuse.mjs', '--selftest'],
+  },
+  'arch-budget:selftest': {
+    label: '架构体量棘轮自检（分支/语句/字节预算 · 历史账本只减不增 · 路径归一 · 空扫描拒绝）',
+    cmd: process.execPath,
+    args: ['scripts/arch-budget-guard.mjs', '--selftest'],
   },
   'airspace:selftest': {
     label: 'airspace 静态守卫自检（fixed inset-0 / body portal / 棘轮 / allowlist / 空扫描面）',
@@ -168,6 +173,7 @@ const AGGREGATES = {
     'notes:selftest',
     'hooks:selftest',
     'reuse:selftest',
+    'arch-budget:selftest',
     'airspace:selftest',
     'airspace:allowlist',
     'scope:selftest',
