@@ -31,7 +31,8 @@
  *      `SESSION_FORMAT_VERSION ≥ 3` 的引擎（0.1.5-alpha.1 起）写原生档；对 0.1.7+
  *      依赖引擎的 **v3→v4 迁入边**（`session-format-v3-to-v4`：把 tool/result 从
  *      `role:'user'` 的 `tool-result` 包装抬升为一级 `role:'tool'`，本文件写的正是
- *      该迁移边唯一接受的规范形态）。0.1.3 / 0.1.4 只认 v2，写 v3 会被**硬拒**且该
+ *      该迁移边唯一接受的规范形态，含 turn1/step1 那条受保护的空 system 头）。
+ *      0.1.3 / 0.1.4 只认 v2，写 v3 会被**硬拒**且该
  *      会话在 `session/list` 里整体不可见 —— 故闸门按**存储下限**（比协议下限严）
  *      拒绝，见 `resolveDsh` 的 `MIN_DSH_VERSION_FOR_NATIVE_HANDOVER`。
  *      要直出 v4 必须先做**按版本分支**（探测引擎的 `SESSION_FORMAT_VERSION` 再选
@@ -62,36 +63,33 @@
  *   8. 回合骨架不变量（`invariant.ts`）：`turn` 从 1 连续、`step` 每回合从 1 连续、
  *      `turn/end` 时不得有未闭合 step；`assistant/message`/`tool/call`/`tool/result`/
  *      `system/message` 都**要求 step 已开**；
- *   9. **`system/message` 在本引擎上不可用（故本 codec 一条都不写）** —— 两条独立的
- *      死路，缺一论证都不足以定案：
- *      · **形态**：released 校验器要求「整份日志的第一个面事件必须是 `system/message`」
- *        才能让后续任何 `system/message` 合法（`session-format-v2-to-v3/src/validation.ts:37-45`：
- *        `hasSurface && head === undefined` → `system/message requires a protected first
- *        surface head`；`head` 只在首个面事件恰为 `system/message` 时置位）。真实样本
- *        逐条吻合：本机 25 份会话里有面事件的 20 份**全部**以 `system/message`（引擎自己
- *        的系统提示头）打头，落在 turn 1 / step 1 内、紧跟 `step/start` 而早于
- *        `user/message`。
- *      · **投递**（更硬）：引擎把历史里的 system 消息按 system update 送上游，只允许它
- *        出现在 user / tool-result **之后**（`llm/llm-deepseek/src/protocols/messages/
- *        serialize.ts:74-80`：注记先入缓冲，遇到 assistant 才冲刷，此时
- *        `messages.at(-1)?.role !== 'user'` 即 `unsupported(...)`）。注记天然落在
- *        「某个助手动作之后、下一条用户发言之前」→ 即使补一条面 head 满足了形态，
- *        **请求仍会被判死**：真机实测（隔离 DSH_HOME，我们的合成历史 + 一次
- *        `session/prompt`）拿到 `turn/end reason=error`
+ *   9. **`system/message` 只在受保护头位置可用** —— 必须写**恰好一条空头**，注记仍不得
+ *      走它（两条独立论证，缺一不可）：
+ *      · **形态（必须写头）**：released 校验器只在「surface 为空」或「首个面事件恰为
+ *        `system/message`」时准入任何 `system/message`（`session-format-v2-to-v3/src/
+ *        validation.ts:43-46`、`session-format-v3-to-v4/src/relationships.ts:124-130`）。
+ *        没有头的日志本身能读，但引擎恢复后的首个 live step 会**追加它自己的**系统提示
+ *        （`core/agent-loop/src/runtime-context.ts` 的 `SystemPromptProjection.project`）——
+ *        那条 append 落在已非空 surface 上，校验器判非法 → 日志从此永久 corrupt：冷读
+ *        （`sessionQuery` → `assertReleasedV4Relationships`）报 `system/message requires a
+ *        protected first surface head`，`session/projections` 返回 `gateway/internal`，
+ *        会话再也起不来（2026-10-21 实机事故）。故本 codec 在 turn 1 / step 1 的
+ *        `step/start` 之后写一条**空 content** 的头，形态与引擎自己 v2→v3 迁移写出的
+ *        完全一致：source 为 `{kind:'plugin', plugin:'@deepseek-ai/dsh-system-prompt'}`，
+ *        v3→v4 再改写成 `{kind:'system-prompt'}`。有了头，引擎的 append 转为合法的
+ *        in-history 追加（真实提示词仍由引擎决定，本 codec 不编造文案）。
+ *      · **投递（注记不得用 system/message）**：引擎把历史里的 system 消息按 system
+ *        update 送上游，只允许它出现在 user / tool-result **之后**（`llm/llm-deepseek/src/
+ *        protocols/messages/serialize.ts:74-80`：注记先入缓冲，遇到 assistant 才冲刷，
+ *        此时 `messages.at(-1)?.role !== 'user'` 即 `unsupported(...)`）。注记天然落在
+ *        「某个助手动作之后、下一条用户发言之前」→ 请求被判死：真机实测（隔离 DSH_HOME +
+ *        合成历史 + 一次 `session/prompt`）拿到 `turn/end reason=error`
  *        `DeepSeek Messages cannot represent system update without a preceding user or
  *        tool-result turn`，把注记改走 `user/message` 后同一条历史正常回复 `OK`。
- *      ⇒ 结论：注记搭 `user/message` 的车（正文前缀 `【计划】/【权限】/【AI 提问】/【错误】`，
- *      与文本种子同口径），**事件类型如实标注来源这条路在本引擎上不通**。
- *      为什么旧的 system/message 写法一直没暴雷：resume 读盘走 `validation:'transformed'`
- *      （现存文件只做物理校验、不重跑迁移校验）、`session/list` 也不解析事件，而**真机
- *      验收此前从不喂注记** → 这条死路从未被走到。
- *      **顺带坐实的边角事实**（不是我们的 bug，但排障要知道）：引擎在下一条用户回合会往
- *      日志里**追加它自己的** `system/message` head（append）—— 那条追加在 released 校验器
- *      口径下本身就非法（此时 `hasSurface` 已为真而 `head` 未置位）。这是引擎对**任何**
- *      历史里没有 system/message 的会话的一致行为（含本 codec 之前的实现），我们**无法**
- *      在「保持请求可投递」的前提下消除它（补一条 head 只会让请求发不出去，见上）。实测
- *      证据：`.dev/_dsh-validate-v3.mjs` 指向**引擎改过**的日志会报 FAIL 且失败点是引擎那条；
- *      指向我们的合成产物则全 PASS；而引擎读盘不跑该校验（二次冷启动 resume + 回忆 PASS）。
+ *      ⇒ 结论：**头 = 恰好一条空 `system/message`；注记搭 `user/message` 的车**（正文前缀
+ *      `【计划】/【权限】/【AI 提问】/【错误】/【子代理】`）。空系统节点投影为 null
+ *      （`core/session/src/surface.ts#deriveEventMessage`），不进上游 wire，因此不触发
+ *      上面那条投递限制。
  *   10. 恢复通路 = 冷启动 `session/create {request:{sessionId, cwd}}`：显式 id →
  *      `checkPersistedIdentity=true` → 读盘恢复（适配器侧 `resumeSessionId` 优先，
  *      见 `DshAdapter.start`）。**协议级注入面不存在**（`seed/import/replay/append`
@@ -195,23 +193,26 @@ export const DSH_MAX_IMAGE_PIXELS = 2048 * 2048;
 export const DSH_MAX_IMAGE_DIMENSION = 8192;
 export const DSH_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
-// 本 codec **一条 `system/message` 都不写**（写侧没有这个字形）—— 两条独立理由，缺一
-// 不可（真实样本 + dsh 源码 + 真机实验都指向同一结论）：
-//   ① released 校验器要求「第一个面事件必须是 `system/message`」才能让后续任何
-//      `system/message` 合法（`session-format-v2-to-v3/src/validation.ts:43-45`）；而
-//   ② **更硬的一条**：引擎把历史里的 system 消息按「system update」送上游，且只允许它
-//      出现在 user / tool-result 之后 —— 缓冲的注记在**遇到 assistant 时**才冲刷，
-//      此时若前一条 wire 消息是 assistant 就直接判死
+// 本 codec **写恰好一条空的 `system/message` 头**（turn 1 / step 1，紧跟首个
+// `step/start`、早于首个面事件），注记仍走 `user/message`。两条独立理由，缺一不可
+//（真实样本 + dsh 源码 + 真机实验都指向同一结论）：
+//   ① 形态：released 校验器只在 surface 为空或已有受保护 system 头时准入 system 节点
+//      （`session-format-v2-to-v3/src/validation.ts:43-45`）。没有头的日志在引擎恢复后
+//      会被它自己的系统提示 append 写坏（非法 → 冷读判 corrupt，会话永久起不来），
+//      所以头**必须由我们写**；空 content 的头与引擎 v2→v3 迁移产物同形。
+//   ② 投递（针对**注记**）：引擎把历史里的 system 消息按「system update」送上游，且
+//      只允许它出现在 user / tool-result 之后 —— 缓冲的注记在**遇到 assistant 时**才
+//      冲刷，此时若前一条 wire 消息是 assistant 就直接判死
 //      （`llm/llm-deepseek/src/protocols/messages/serialize.ts:74-80`
 //      `flushSystemUpdates`：`messages.at(-1)?.role !== 'user'` →
 //      `system update without a preceding user or tool-result turn`）。
-//      而我们的注记天然落在「某个助手动作之后、下一条用户发言之前」——**必死**。
+//      我们的注记天然落在「某个助手动作之后、下一条用户发言之前」——**必死**。
 //      真机实测（隔离 DSH_HOME + 我们的合成历史 + 一次 session/prompt）：注记
 //      system/message 的历史 → `turn/end reason=error`（上面那条消息），
 //      注记改走 user/message 的历史 → 正常回复 `OK`。
-// 结论：注记只能搭 `user/message` 的车（正文前缀 `【计划】/【权限】/【AI 提问】/【错误】`
-// /`【子代理】`，与文本种子的口径**一致**），如实标注来源靠前缀，不靠事件类型 —— 事件类型
-// 这条路在本引擎上不通。
+// 结论：头 = 恰好一条空 system/message（不携带提示词文本，空节点投影为 null，不进
+// wire）；注记只能搭 `user/message` 的车（正文前缀 `【计划】/【权限】/【AI 提问】/【错误】`
+// /`【子代理】`，与文本种子的口径**一致**），如实标注来源靠前缀，不靠事件类型。
 
 /** 物理 header 的格式代次（`DSH_SESSION_FORMAT_VERSION`，真实样本恒为 3）。
  *
@@ -832,6 +833,8 @@ interface DshWireEvent {
  * ```
  * turn/start {turn:N}
  * step/start {turn:N, step:1}
+ *   system/message …                                ← **仅 turn1/step1**：受保护的空系统头
+ *                                                     （content:[]，理由见第 9 条；整份日志恰好一条）
  *   user/message …                                  ← 该回合的用户回合（surfaceOp append）
  *   [user/message …]                                ← 计划/权限/提问/错误注记（本条子句：
  *                                                     正文以 【…】 标明来源，理由见第 9 条）
@@ -893,6 +896,10 @@ export function encodeDshSessionLog(
    *  → `assistant/message` → `tool/call` → `tool/result` → `step/end`），其后每个
    *  助手动作才各占一个新 step —— 本字段就是为复刻这条粒度。 */
   let turnHasModelOutput = false;
+  /** 受保护的系统提示头是否已写（见文件头第 9 条：整份日志**恰好一条**、且在首个
+   *  面事件位置）。惰性发出：没有面事件的历史（空历史 / 全被跳过）不产头，产物仍是
+   *  空串 → 调用方按「无内容」回落文本种子。 */
+  let systemHeadWritten = false;
 
   const openTurn = (): void => {
     turn += 1;
@@ -905,6 +912,34 @@ export function encodeDshSessionLog(
     step += 1;
     stepOpen = true;
     emit('step/start', { turn, step });
+    // 首个 step/start 之后、首个面事件之前落一条**空** system/message 头：
+    //  · 形态：v3 只认 `source.kind:'plugin'`（payload.ts `assertSystem`），v3→v4
+    //    按 `@deepseek-ai/dsh-system-prompt` + role:'system' 改写成 `system-prompt`；
+    //    这是引擎自己 v2→v3 迁移写出的同形空头（`content: []`）。
+    //  · 为什么必须有：引擎恢复后在首个 live step 会往日志里追加它自己的系统提示
+    //    （`SystemPromptProjection.project`）；没有受保护头时那条 append 在 released
+    //    校验器下非法 → 日志永久 corrupt（`system/message requires a protected first
+    //    surface head`），此后每次冷读 `session/projections` 都失败。
+    //  · 为什么不写真实提示词：空 content 的 system 节点投影为 null（不进上游 wire），
+    //    引擎随后按自己的能力把真实提示词替换到该头或追加在缓存历史之后 —— 文案由
+    //    引擎决定，不归本 codec 编造。
+    if (!systemHeadWritten) {
+      systemHeadWritten = true;
+      emit(
+        'system/message',
+        {
+          turn,
+          step,
+          message: {
+            id: randomUUID(),
+            role: 'system',
+            source: { kind: 'plugin', plugin: '@deepseek-ai/dsh-system-prompt' },
+            content: [],
+          },
+        },
+        'append',
+      );
+    }
   };
   const closeStep = (): void => {
     if (!stepOpen) return;
@@ -1020,10 +1055,11 @@ export function encodeDshSessionLog(
    * 机器侧注记（计划/权限/提问/错误）：**搭 `user/message` 的车**，正文以
    * `【计划】/【权限】/【AI 提问】/【错误】` 前缀标明来源（与文本种子的口径一致）。
    *
-   * 为什么不用「更对」的 `system/message`（文件头有完整论证，这里给结论）：本引擎把
+   * 为什么注记不用「更对」的 `system/message`（文件头有完整论证，这里给结论）：本引擎把
    * 历史里的 system 消息按 system update 送上游，只允许它出现在 user / tool-result
    * 之后；注记天然落在「助手动作之后」→ 该请求必被判死（真机实测复现）。故事件类型这
-   * 条路在本引擎上**不通**，只能靠正文前缀如实标注来源。
+   * 条路对**注记**不通，只能靠正文前缀如实标注来源。（受保护的空系统头是另一件事：
+   * 它不携带文本、投影为 null，由 `openStep` 写恰好一条，见第 9 条。）
    *
    * 形状与真实 `user/message` 完全同款（`role`/`content`/`source.kind='user'`/非空 `id`，
    * 见文件头第 6 条）：`source.rpcId` 用新 UUID 占位（历史注记没有真实 rpc，这是身份
@@ -1364,8 +1400,8 @@ function dshSessionFormatNote(version: string | undefined): string {
  * `session.v3.jsonl.zstd`）；**真工具回合**（`tool/call` + `tool/result` +
  * assistant 的 tool-call 内容块，形状全部来自真实会话日志实测）；**子代理降级形态**
  * （无子代理工具 → 【子代理】注记 + 打印任务书的 shell 命令 + 结果回执，见
- * `dshSubagentCommand` / `dshSubagentNoteText`）；**不写任何
- * `system/message`**（形态与投递双重不可用，注记改搭 `user/message`，见文件头第 9 条）；
+ * `dshSubagentCommand` / `dshSubagentNoteText`）；**写恰好一条空的受保护
+ * `system/message` 头**（turn1/step1；注记仍搭 `user/message`，见文件头第 9 条）；
  * **图片内联**（内容寻址附件实体 + `user/message` 里的引用块，探针实证；超预算的图
  * 退化为路径文本并如实计数）；thinking / turn_end / system(chrome) 不写；不写
  * request/header 与 model/selection。
@@ -1380,7 +1416,7 @@ export const dshNativeCodec: NativeCodec = {
     // 查无实据（encode 那条路根本不会被执行）。getter 而非静态串：版本探测是异步的，
     // 模块初始化那一刻还没探到，静态串会永久冻结成「未探测」。
     get note(): string {
-      return `文件级（<DSH_HOME>/sessions/<projectKey>/<sessionId>/session.v${DSH_SESSION_FORMAT_VERSION}.jsonl.zstd，一串独立 zstd 帧）；真 tool/call + tool/result + assistant 的 tool-call 内容块（形状取自真实会话日志）；**子代理目标+结果全文随行、内部过程不带；dsh 侧子代理降级为命令文本**（minimal preset 无子代理工具 → 【子代理】注记（目标）+ 一条打印任务书的 shell 命令 + 配对的结果回执；绝不编造 task 工具名；extra 报 subagentCardsAsShellText）；不写任何 system/message（形态与投递双重不可用 → 计划/权限/提问/错误/子代理注记搭 user/message 正文，前缀 【…】）；图片内联（内容寻址附件实体 <DSH_HOME>/attachments/v1/objects/<sha[:2]>/<sha> + user/message 的 image 引用块，探针实证；引用里的 bytes/width/height 与实体逐项同源，超归一路径预算 2048²/4MiB 的图退化为路径文本并计数）；thinking/turn_end/system 不写；不写 request/header 与 model/selection；${zstdBackendNote()}；${dshSessionFormatNote(peekDshVersion())}`;
+      return `文件级（<DSH_HOME>/sessions/<projectKey>/<sessionId>/session.v${DSH_SESSION_FORMAT_VERSION}.jsonl.zstd，一串独立 zstd 帧）；真 tool/call + tool/result + assistant 的 tool-call 内容块（形状取自真实会话日志）；**子代理目标+结果全文随行、内部过程不带；dsh 侧子代理降级为命令文本**（minimal preset 无子代理工具 → 【子代理】注记（目标）+ 一条打印任务书的 shell 命令 + 配对的结果回执；绝不编造 task 工具名；extra 报 subagentCardsAsShellText）；写恰好一条空的受保护 system 头（turn1/step1；注记仍走 user/message 正文，前缀 【…】）；图片内联（内容寻址附件实体 <DSH_HOME>/attachments/v1/objects/<sha[:2]>/<sha> + user/message 的 image 引用块，探针实证；引用里的 bytes/width/height 与实体逐项同源，超归一路径预算 2048²/4MiB 的图退化为路径文本并计数）；thinking/turn_end/system 不写；不写 request/header 与 model/selection；${zstdBackendNote()}；${dshSessionFormatNote(peekDshVersion())}`;
     },
   },
   // 可用性闸门：**两道版本闸门**（协议 ≥0.1.3-alpha.1 **且** 存储 ≥0.1.5-alpha.1，

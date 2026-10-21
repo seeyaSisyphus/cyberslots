@@ -257,7 +257,7 @@ describe('encodeDshSessionLog：header / 帧 / 事件', () => {
   });
 });
 
-describe('M1：一条 system/message 都不写（注记搭 user/message）', () => {
+describe('M1：恰好一条空 system/message 头（注记仍搭 user/message）', () => {
   /** 四种面事件（与源码 `payload.ts#SURFACE_TYPES` 同集）。 */
   const SURFACE = new Set(['system/message', 'user/message', 'assistant/message', 'tool/result']);
 
@@ -266,30 +266,45 @@ describe('M1：一条 system/message 都不写（注记搭 user/message）', () 
    *
    * ① **形态**（released 校验器 `session-format-v2-to-v3/src/validation.ts:37-45`）：
    *    `hasSurface && head === undefined` 时任何 `system/message` 都被拒
-   *    （`system/message requires a protected first surface head`）。
+   *    （`system/message requires a protected first surface head`）—— 故日志**必须**以
+   *    恰好一条 `system/message` 头打头；没有头时引擎恢复后的首个 live step 会追加它
+   *    自己的系统提示，那条 append 非法 → 日志永久 corrupt（2026-10-21 实机事故）。
    * ② **投递**（DeepSeek 序列化 `llm/llm-deepseek/src/protocols/messages/serialize.ts:74-80`）：
    *    历史里的 system 消息按 system update 缓冲、**遇到 assistant 时**才冲刷，且要求
    *    此时前一条 wire 消息是 user / tool-result —— 即「assistant 之后的 system/message」
    *    必被判死（真机实测复现：`DeepSeek Messages cannot represent system update without
-   *    a preceding user or tool-result turn`）。
+   *    a preceding user or tool-result turn`）。空头投影为 null（不进 wire），故只有
+   *    注记仍不得使用 system/message。
    *
-   * 我们的写法同时躲开两层：**一条 system/message 都不写**（下面的断言就是这条不变量的
-   * 闸门 —— 谁把注记改回 system/message，这里立刻红）。
+   * 下面的断言就是这两条不变量的闸门：头恰好一条且形态/位置固定，其余事件里不许再出现
+   * system/message（谁把注记改回 system/message，这里立刻红）。
    */
-  function assertNoSystemMessage(events: any[]): void {
-    for (const e of events) {
-      expect(e.type).not.toBe('system/message');
-    }
-    // ② 的等价判据（若将来真写了 system/message，这条会指出它落在哪些致命位置）：
-    let lastMessageRole: string | null = null;
-    for (const e of events) {
-      if (e.type === 'system/message') expect(lastMessageRole).not.toBe('assistant');
-      if (e.type === 'user/message' || e.type === 'tool/result') lastMessageRole = 'user';
-      else if (e.type === 'assistant/message') lastMessageRole = 'assistant';
-    }
+  function assertSystemHead(events: any[]): void {
+    const heads = events.filter((e) => e.type === 'system/message');
+    expect(heads).toHaveLength(1);
+    const head = heads[0];
+    // 头必须是**首个面事件**，紧跟首个 step/start（turn1 / step1）。
+    expect(events.find((e) => SURFACE.has(e.type))).toBe(head);
+    const headIdx = events.indexOf(head);
+    const firstStep = events.findIndex((e) => e.type === 'step/start');
+    expect(firstStep).toBeGreaterThanOrEqual(0);
+    expect(headIdx).toBe(firstStep + 1);
+    expect(head.surfaceOp).toBe('append');
+    expect(head.data.turn).toBe(1);
+    expect(head.data.step).toBe(1);
+    expect(Object.keys(head.data.message).sort()).toEqual(['content', 'id', 'role', 'source']);
+    expect(head.data.message.role).toBe('system');
+    expect(head.data.message.content).toEqual([]);
+    expect(head.data.message.source).toEqual({
+      kind: 'plugin',
+      plugin: '@deepseek-ai/dsh-system-prompt',
+    });
+    expect(head.data.message.id.length).toBeGreaterThan(0);
+    // ② 的等价判据（除头之外不得再有 system/message）。
+    expect(events.filter((e) => e.type === 'system/message')).toHaveLength(1);
   }
 
-  it('★ 各种历史形状下都不产 system/message；注记一律是带 【…】 前缀的 user/message', async () => {
+  it('★ 各种历史形状下都恰好一条空 system 头；注记一律是带 【…】 前缀的 user/message', async () => {
     const cases: UnifiedMessage[][] = [
       [userMsg('q'), textMsg('a')],
       [userMsg('q'), textMsg('a'), userMsg('q2'), textMsg('a2')],
@@ -310,11 +325,10 @@ describe('M1：一条 system/message 都不写（注记搭 user/message）', () 
     ];
     for (const msgs of cases) {
       const { events } = await eventsOf(msgs);
-      assertNoSystemMessage(events);
-      // 首个面事件只能是 user/assistant 消息（历史以助手内容打头的用例就是 assistant）
-      // —— 关键是**永远不需要**再凑一条 system/message 头。
+      assertSystemHead(events);
+      // 头之后才轮到 user/assistant 面事件（历史以助手内容打头时也一样）。
       const first = events.find((e) => SURFACE.has(e.type));
-      expect(['user/message', 'assistant/message']).toContain(first.type);
+      expect(first.type).toBe('system/message');
       expect(first.surfaceOp).toBe('append');
     }
   });
@@ -342,9 +356,9 @@ describe('M1：一条 system/message 都不写（注记搭 user/message）', () 
       { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 } as never,
       textMsg('a'),
     ]);
-    // 事件次序：turn/start → step/start → user/message → user/message(注记) → …
-    expect(events.slice(0, 4).map((e) => e.type)).toEqual(['turn/start', 'step/start', 'user/message', 'user/message']);
-    const noteIdx = 3;
+    // 事件次序：turn/start → step/start → system/message(头) → user/message → user/message(注记) → …
+    expect(events.slice(0, 5).map((e) => e.type)).toEqual(['turn/start', 'step/start', 'system/message', 'user/message', 'user/message']);
+    const noteIdx = 4;
     expect(events.slice(0, noteIdx).filter((e) => e.type === 'step/start')).toHaveLength(1);
     expect(events.slice(noteIdx).some((e) => e.type === 'step/end')).toBe(true);
   });
@@ -520,8 +534,8 @@ describe('跳过计数与如实披露', () => {
       { kind: 'error', id: 'e1', turnId: 1, message: 'boom', createdAt: 1 } as never,
       textMsg('a'),
     ]);
-    // 3 条 user/message = 1 条真用户回合 + 2 条注记（**没有** system/message 可用，
-    // 见 dshCodec 文件头第 9 条）；`extra.notes` 数注记条数。
+    // 3 条 user/message = 1 条真用户回合 + 2 条注记（注记不用 system/message，
+    // 见 dshCodec 文件头第 9 条；头是另一条空 system/message，不携带文本）。
     const users = events.filter((e) => e.type === 'user/message');
     expect(users).toHaveLength(3);
     expect(users[0].data.content[0].text).toBe('q');
@@ -529,7 +543,8 @@ describe('跳过计数与如实披露', () => {
     expect(users[2].data.content[0].text).toContain('【错误】boom');
     // 注记与其承载事件类型同款（身份字段齐备），不是「伪造成另一种事件」。
     for (const n of users.slice(1)) expect(n.data.source.kind).toBe('user');
-    expect(events.some((e) => e.type === 'system/message')).toBe(false);
+    // 整份日志只有那条空系统头（注记不占用 system/message）。
+    expect(events.filter((e) => e.type === 'system/message')).toHaveLength(1);
     expect(stats.extra?.notes).toBe(2);
   });
 
