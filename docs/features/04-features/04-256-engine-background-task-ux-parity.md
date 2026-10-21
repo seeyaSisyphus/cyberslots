@@ -344,3 +344,32 @@
 
 - **未将「已派发 · 不再跟踪」缩短为「已派发」**：「不再跟踪」属于核心能力缺失声明（引擎无逐任务终态事件），不是状态复读；若缩短为「已派发」会丢失"本应用不会自动接续"的关键知情权，故刻意保留。
 - **桌面端未做 DOM 改动**：桌面端 `MessageItem.tsx` 卡头本就是单行 `flex w-full items-center gap-2`（标题自适应截断），原本就不存在换行第二行的问题，已具备同构表现。
+
+## 十一、2026-10-21 追加：子代理内部 `task_started` 认领闸门与占位卡可读标题
+
+### 11.1 问题事实
+
+2026-10-20 真机会话：workflow 的 source-study 子代理用 `run_in_background: true` 跑两条 `git clone`（beaker / DeepChat）。父会话收到子代理内部工具的 `system/task_started`（`tool_use_id` 是子代理的 Bash call id，`is_backgrounded: true`，`task_type: local_bash`），旧实现把它当成主会话后台任务：① 记进 `asyncTaskIds` / `bgTaskToolUses`；② 发一张只有 call ID、`content:{background:true}`、`status:pending` 的占位卡；③ 终态 `task_notification` 只投递给子代理，父会话永远等不到 → 消息库留下永久 pending 的僵尸卡；移动端 `BackgroundRail` 从消息流派生后台任务（`@shared/backgroundRailState` 只收 pending/in_progress 且 `content.background===true`），于是永久显示「后台任务 (2)」。
+
+### 11.2 设计
+
+- **父会话认领闸门**：`task_started` 分支最顶部统一拦截（workflow / monitor / 普通后台三条路径之前）。判据：引擎自陈的 `parent_task_id` 在场，或 `tool_use_id` 命中 `subagentToolUseIds`（子代理转发 tool_use 台账）。
+- **为什么需要台账**：CLI 2.1.296 schema 明确 `parent_task_id` 在 launcher 是 workflow 内部 agent / teammate 时缺席；不能用「主线程 tool_use 未发卡」的负向判据，否则会误杀缺 tool_use 帧的旧形态（`ClaudeAdapter.usageSplit.test.ts` 的容错用例）。
+- **台账生命周期**：`emitToolUse` 在 `parent_tool_use_id` 非空时登记，有界 FIFO 512；spawn / dispose / conversation_reset 清空，与 `emittedToolIds` 同代际。
+- **可读标题**：自动后台化占位卡在**主会话尚无该工具卡**（`!emittedToolIds.has`）时，用 `task_started.description` 作标题；`@shared/text.truncateOneLine(description, 60)` 单行化 + 60 字截断；已有工具卡时帧不带 `title`，保持命令展示标签（契约 199）。
+
+### 11.3 落地
+
+| 层 | 文件 | 要点 |
+|---|---|---|
+| 闸门/台账 | `src/main/engine/claude/ClaudeAdapter.ts` | `subagentToolUseIds` + `task_started` 顶部闸门；`emitToolUse` 登记；三处清空 |
+| 标题 | 同上 | `truncateOneLine(str(ev.description), 60)`，仅无工具卡时 |
+| 回归 | `src/main/engine/claude/ClaudeAdapter.test.ts` | 两种 `parent_task_id` 形态、子代理 workflow、主线程对照、可读标题、不覆盖、单行截断 |
+
+### 11.4 验证与边界
+
+- `src/main/engine/claude/` **20 files / 428 tests 全绿**；`check-reuse` OK；`tsc -p tsconfig.node.json` 通过；按契约 417 **未跑全量**。
+- 可失败性自检：注释掉闸门/标题回退/清洗，对应用例均变红；`parent_task_id` 与台账两个半支已隔离，删任一半支都有用例变红。
+- 三路对抗审核（正确性 / 最小化 / 契约与可见效果）均 0 阻断 / 0 主要；按审核删掉推测性 `emitToolResult` 登记、复用 `truncateOneLine`、修正测试断言与注释。
+- **明确不做**：不为两张历史僵尸卡加 `reconcilePersistedMessages` 迁移（重载后 rail 自动清，时间线留 canceled 卡）；不改多 block 转发消息里 `return`→`continue`（既有控制流，另开任务）；不给 teammate 形态加特判（缺真机 wire 证据）；不跨引擎泛化（claude 私有协议）。
+- **待用户实测**：重启应用后跑一次含 workflow 子代理 `run_in_background` Bash 的任务；期望父会话不再新增占位卡、输入框上方无「后台任务 (N)」、旧两张卡消失；若仍出现，最可能断点是「workflow 内部 agent 的转发 tool_use 是否恒先于 task_started」。
