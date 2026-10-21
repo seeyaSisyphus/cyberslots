@@ -21,8 +21,8 @@
  *     （transcript 帧另取自 `CodexAdapter.subagentTranscript.test.ts`「转录事件携带真实进度行…」）
  *   · opencode → `OpencodeAdapter.test.ts`「后台 task 无 state.title / input.description → 回执文案省略破折号段」
  *     （transcript 帧另取自同文件「子会话 message.updated 登记角色 → text part 还原成转录条目下发到父卡（P1 回归）」）
- *   · omp → `OmpAdapter.test.ts`「单发 task（rawInput.agent + task）识别为 task 卡并标免审批」
- *     （model 帧另取自同文件「单发 task：details.progress[0].resolvedModel → subagent.model」）
+ *   · omp-rpc → `ompRpc/OmpRpcAdapter.subagent.test.ts`「lifecycle + progress 归并到父 task 工具卡，8 字段逐格落位」
+ *     （model/stats 同帧取自该用例）
  *   · claude → `ClaudeAdapter.subagents.test.ts`「顶层 tool_use_result 结构化报告写入卡片 model/stats」
  *     （background 帧另取自 `ClaudeAdapter.test.ts`「异步派发分支投 background 标记 upsert…」）
  *   · antigravity → `AntigravityAdapter.subagentStep.test.ts`「派发帧带 bgTracking=detached；不带 background」
@@ -52,7 +52,6 @@ import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { normalizeFollowItem } from '../../src/main/engine/dsh/protocol';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
-import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import { OmpRpcAdapter } from '../../src/main/engine/ompRpc/OmpRpcAdapter';
 import {
   asyncResultEnvelope,
@@ -74,7 +73,10 @@ type Json = Record<string, unknown>;
  *  见 `@shared/engineCapabilities` 的 `CapabilityEngineId`）。 */
 type CapabilityEngine = EngineId;
 
-const ENGINES: readonly CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
+/**
+ * 引擎键集 = `EngineId`（`omp-rpc` 是 oh-my-pi 的唯一接入形态；旧 ACP 壳已移除）。
+ */
+const ENGINES: readonly CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
 
 /** 子会话**实时流**桩：childId → 监听器（宿主 `subscribeSubagent` 的测试替身）。 */
 const childStreamListeners = new Map<string, (evt: unknown) => void>();
@@ -353,16 +355,6 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
   };
 }
 
-/** omp：onSessionUpdate 私有入口（需活跃回合态）。 */
-function makeOmp(): Probe {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
-  const as = adapter as unknown as { promptActive: boolean; turnId: number; onSessionUpdate: (n: unknown) => void };
-  as.promptActive = true;
-  as.turnId = 1;
-  return { events, feed: (frame) => as.onSessionUpdate({ update: frame }), dispose: () => adapter.dispose() };
-}
-
 /** omp-rpc（RPC 壳）：handleFrame 私有入口（帧流 + 记录出站帧的假 transport）。 */
 function makeOmpRpc(): Probe {
   const events: EngineEvent[] = [];
@@ -453,12 +445,6 @@ async function drive(engine: CapabilityEngine): Promise<Probe> {
       // `tool/result`（回执）→ `user/message`（结算通知，驱动收卡 + 补明细）。
       return driveHydratingDsh();
     }
-    case 'omp': {
-      const p = makeOmp();
-      // task 工具调用（rawInput.agent + task → toolName 改写为 'task'）。
-      p.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: '审计模块', kind: 'other', status: 'in_progress', rawInput: { agent: 'task', task: '审计一下模块', effort: 'high' } });
-      return p;
-    }
     case 'claude': {
       const p = makeClaude();
       // Task tool_use 开卡（任务书 + subagent_type）；子代理转发帧出 transcript。
@@ -514,15 +500,6 @@ describe('conformance · 子代理卡字段（taskPrompt）', () => {
     await p.dispose();
   });
 
-  it('omp：任务书 = rawInput.task 全文', async () => {
-    const p = await drive('omp');
-    const c = cardContent(p.events);
-    expect(c?.taskPrompt).toBe('审计一下模块');
-    expect(c?.taskPromptTruncated).toBe(false);
-    cover('omp.taskPrompt');
-    await p.dispose();
-  });
-
   it('claude：任务书 = Task input.prompt 全文', async () => {
     const p = await drive('claude');
     expect(cardContent(p.events)?.taskPrompt).toBe('审一审');
@@ -557,7 +534,7 @@ describe('conformance · 子代理卡字段（taskPrompt）', () => {
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'claude', 'dsh'];
+    const covered: CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh'];
     const missing = nativesOf('taskPrompt').filter((e) => !covered.includes(e));
     expect(missing, `taskPrompt 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -672,14 +649,6 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
     await p.dispose();
   });
 
-  it('★ omp 如实不产 progress.transcript（ACP 面无子代理过程流事件）', async () => {
-    const p = await drive('omp');
-    const c = cardContent(p.events);
-    const progress = c?.progress as Json | undefined;
-    expect(progress?.transcript).toBeUndefined();
-    await p.dispose();
-  });
-
   it('★ agy 如实不产 progress.transcript（headless 不回传内部活动流）', async () => {
     const p = await drive('antigravity');
     const progress = cardContent(p.events)?.progress as Json | undefined;
@@ -752,21 +721,6 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
     await oc.dispose();
   });
 
-  it('omp：收卡 <task-result> 内文（去 XML 壳）落 content.text', async () => {
-    const om = makeOmp();
-    // 帧形状取自 `OmpAdapter.test.ts:269`「收卡 <task-result> 摘要提取内文（去 XML 壳）」。
-    om.feed({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'tc-12',
-      status: 'completed',
-      rawInput: { agent: 'task', task: '跑审计' },
-      content: [{ type: 'content', content: { type: 'text', text: '<task-result id="job1" status="completed">\n审计结论：无重大问题\n</task-result>' } }],
-    });
-    expect(cardContent(om.events)?.text).toBe('审计结论：无重大问题');
-    cover('omp.resultText');
-    await om.dispose();
-  });
-
   it('claude：终态 tool_result 正文落 content.text', async () => {
     const cl = makeClaude();
     // 开卡 → 子代理正文 → 主线程 tool_result（结果落点；帧形状取自
@@ -792,8 +746,8 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    // resultText 的 native 引擎 = 八家产卡者（本包已覆盖 kimi/agy/claude/codex/opencode/omp/omp-rpc/dsh）。
-    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'antigravity', 'claude', 'dsh']);
+    // resultText 的 native 引擎 = 七家产卡者（本包已覆盖 kimi/agy/claude/codex/opencode/omp-rpc/dsh）。
+    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh']);
   });
 
   it('★ 变异自检：结果为空串却当作有结果必须判红', () => {
@@ -882,8 +836,8 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     expect(nativesOf('stats')).toEqual(['opencode', 'omp-rpc', 'claude', 'dsh']);
   });
 
-  it('★ 如实断言：codex / omp / kimi 不产 subagent.stats', async () => {
-    for (const engine of ['codex', 'omp', 'kimi'] as const) {
+  it('★ 如实断言：codex / kimi 不产 subagent.stats', async () => {
+    for (const engine of ['codex', 'kimi'] as const) {
       const p = await drive(engine);
       const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats;
       expect(stats, `${engine} 声明不产 stats 却产了`).toBeUndefined();
@@ -914,20 +868,13 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     await p.dispose();
   });
 
-  it('codex / omp / claude：后台派发打 background', async () => {
+  it('codex / claude：后台派发打 background', async () => {
     // codex：spawn_agent 开卡帧即带 background（`CodexAdapter.ts:1395`）。
     const cx = makeCodex();
     cx.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点' } } });
     expect(cardContent(cx.events)?.background).toBe(true);
     cover('codex.background');
     await cx.dispose();
-
-    // omp：task fan-out 成员卡开卡即带 background（`OmpAdapter.ts:1867`）。
-    const om = makeOmp();
-    om.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-fan', title: '并行调研', kind: 'other', status: 'in_progress', rawInput: { tasks: [{ task: '甲' }, { task: '乙' }] } });
-    expect(cardContent(om.events)?.background).toBe(true);
-    cover('omp.background');
-    await om.dispose();
 
     // claude：**异步派发**的卡才带 background —— 开卡 → `task_started` 登记 →
     // 派发回执（`Async agent launched successfully`）触发 background 标记 upsert。
@@ -971,7 +918,7 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     // dsh 的 `mode:'unknown'` 子代理无已知终态通道 → 如实标 detached（本包 dsh 锚点已覆盖）。
     // omp-rpc 有真终态通道 → 缺省即 live（**不打** detached 标），故不进 bgTracking 名单。
     expect(nativesOf('bgTracking')).toEqual(['antigravity', 'dsh']);
-    expect(nativesOf('background')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'claude', 'dsh']);
+    expect(nativesOf('background')).toEqual(['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh']);
   });
 
   it('★ 变异自检：给无终态通道的卡打 background 必须判红', () => {
@@ -1047,39 +994,6 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
     await p.dispose();
   });
 
-  it('omp：agentType = rawInput.agent，model = 槽位自报模型', async () => {
-    const p = makeOmp();
-    // fan-out 成员卡带槽位模型（`OmpAdapter.ts:1986` 的 `subagent: { model }`）。
-    p.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-fan', title: '并行调研', kind: 'other', status: 'in_progress', rawInput: { tasks: [{ task: '甲' }] } });
-    const sub = cardContent(p.events)?.subagent as Json | undefined;
-    expect(sub?.agentType ?? 'task').toBe('task');
-    // 单发 task 的 agentType 断言（`rawInput.agent`）。
-    const q = makeOmp();
-    q.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: '审计模块', kind: 'other', status: 'in_progress', rawInput: { agent: 'task', task: '审计一下模块', effort: 'high' } });
-    expect((cardContent(q.events)?.subagent as Json | undefined)?.agentType).toBe('task');
-    cover('omp.agentType');
-    // 模型徽标：`tool_call_update` 的 `rawOutput.details.progress[].resolvedModel`
-    // （帧形状取自 `OmpAdapter.test.ts:780`「单发 task：details.progress[0].resolvedModel
-    // → subagent.model」）。
-    const r = makeOmp();
-    r.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-m1', title: 'task', kind: 'other', status: 'in_progress', rawInput: { agent: 'explore', task: '摸底' } });
-    r.feed({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'tc-m1',
-      status: 'in_progress',
-      rawInput: { agent: 'explore', task: '摸底' },
-      content: [{ type: 'content', content: { type: 'text', text: 'Running background task BraveFox...' } }],
-      rawOutput: { details: { progress: [{ index: 0, id: 'BraveFox', agent: 'explore', resolvedModel: 'openai/gpt-5-mini' }] } },
-    });
-    const rSub = cardContent(r.events)?.subagent as Json | undefined;
-    expect(rSub?.model).toBe('openai/gpt-5-mini');
-    expect(rSub?.agentType).toBe('explore');
-    cover('omp.model');
-    await r.dispose();
-    await q.dispose();
-    await p.dispose();
-  });
-
   it('claude：agentType = subagent_type', async () => {
     const p = await drive('claude');
     expect((cardContent(p.events)?.subagent as Json | undefined)?.agentType).toBe('coder');
@@ -1147,8 +1061,8 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // dsh 只有 model 一列 native：agentType 全链无此概念（子会话的 `subagent` 投影
     // 也只承载 mode/label），故不进 agentType 的名单。
-    expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'claude']);
-    expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'claude', 'dsh']);
+    expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp-rpc', 'claude']);
+    expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh']);
   });
 
   it('★ 变异自检：把推断模型标成 engine（冒充实测）必须判红', () => {
@@ -1225,18 +1139,6 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     expect(after.model).toBe('p1/gpt-x');
     // 总上行 600（含缓存 100）+ 输出 23 —— 与父路 `inputTokens 含 cached` 同口径。
     expect((after.stats as Json).totalTokens).toBe(623);
-    await p.dispose();
-  });
-
-  it('omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）', async () => {
-    const p = await drive('omp');
-    const c = cardContent(p.events)!;
-    const sub = c.subagent as Json;
-    expect(c.taskPrompt).toBe('审计一下模块');
-    expect(sub.agentType).toBe('task');
-    // ACP 面无子代理过程流事件。
-    expect((c.progress as Json | undefined)?.transcript).toBeUndefined();
-    expect(sub.stats).toBeUndefined();
     await p.dispose();
   });
 

@@ -103,7 +103,15 @@ export function toolPresentationOf(msg: ToolPresentationView): ToolPresentation 
   ) {
     return 'skillProposal';
   }
-  if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) return 'compact';
+  // 压缩标题启发式**只对无类型/兜底类生效**：`toolKind` 在场时它是权威分类，
+  // 搜索 pattern / 命令原文以压缩标记开头（如 grep `正在压缩上下文`）不得把工具卡
+  // 误判成压缩卡（会从活动组消失并伪造「已压缩」状态）。
+  if (
+    msg.toolKind === 'compact' ||
+    ((msg.toolKind === undefined || msg.toolKind === 'other') && isCompactionTitle(msg.title))
+  ) {
+    return 'compact';
+  }
   if (
     msg.toolKind === 'task' ||
     name === 'task' ||
@@ -156,6 +164,9 @@ export type ActivityCategory = 'command' | 'read' | 'search' | 'fetch' | 'agent'
 /** 活动组条目（turnFold 的组条目带 `kind`）。 */
 export interface ActivityEntryView extends ToolPresentationView {
   kind: string;
+  /** 文件类工具的路径（桌面/手机同字段）；read 去重与标签共用。 */
+  locations?: readonly string[];
+  diff?: { path?: string };
 }
 
 /**
@@ -191,6 +202,69 @@ export interface ActivityCounts {
   failed: number;
 }
 
+/** read 路径内联选择器的一段（omp read 工具语法）：
+ *  `N` / `N-M` / `N-` / `N+K` / `-N` / `1-10,20-30` / `raw` / `conflicts` / `img` /
+ *  `L` 前缀与 `..` 别名 / 视频时间戳 `1h5m42s`。复合选择器由多段 `:` 拼接。 */
+const READ_SELECTOR_SEGMENT =
+  /^(?:raw|conflicts|img|-?L?\d+(?:(?:\.\.|[-+])L?\d*)?(?:\s*,\s*-?L?\d+(?:(?:\.\.|[-+])L?\d*)?)*|\d+(?:h\d+m?(?:\d+s)?|m\d+s|s))$/i;
+
+/** 拆出 read 路径尾部的内联选择器：返回 `{ path, selector? }`（selector 不含前导 `:`）。
+ *  仅 `artifact://` 内部 URL 参与剥离；`http(s)://` 等 URL 的 `:port` 原样保留。 */
+export function splitReadSelector(path: string): { path: string; selector?: string } {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path) && !/^artifact:\/\//i.test(path)) return { path };
+  const segments: string[] = [];
+  let out = path;
+  for (;;) {
+    const at = out.lastIndexOf(':');
+    if (at <= 0) break;
+    const seg = out.slice(at + 1);
+    if (!READ_SELECTOR_SEGMENT.test(seg)) break;
+    segments.unshift(seg);
+    out = out.slice(0, at);
+  }
+  return segments.length ? { path: out, selector: segments.join(':') } : { path };
+}
+
+/** 剥掉 read 结果首行的 `[path#hash]` 信封：`#` 后是内容指纹，不是文件身份。
+ *  指纹按**最后一个** `#` 切分（路径本身可含 `#`，如 `docs/C#.md`）。 */
+export function unwrapReadTitle(raw: string): string {
+  const trimmed = raw.trim();
+  const inner = /^\[(.+)\]$/.exec(trimmed)?.[1];
+  if (inner === undefined) return trimmed;
+  const at = inner.lastIndexOf('#');
+  if (at > 0 && /^#[0-9A-Fa-f]{3,}$/.test(inner.slice(at))) return inner.slice(0, at);
+  return inner;
+}
+
+/** read 文件身份：剥信封 + 剥选择器 + 路径归一（分隔符 / `./` / 盘符大小写）。
+ *  只认**路径形状**的标题；intent 短语与裸工具名返回 undefined（按调用计，
+ *  绝不把不同文件误并）。 */
+export function readPathIdentity(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const unwrapped = unwrapReadTitle(trimmed);
+  const candidate = splitReadSelector(unwrapped).path.trim();
+  if (!candidate) return undefined;
+  const pathLike =
+    /^\[/.test(trimmed) ||
+    /[\\/]/.test(candidate) ||
+    /^[A-Za-z]:/.test(candidate) ||
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(candidate) ||
+    /^[^\s]+\.[A-Za-z0-9]{1,8}$/.test(candidate);
+  if (!pathLike) return undefined;
+  // 分隔符归一 + 折叠重复斜杠（保留 `://`）+ 剥 `./`；盘符路径按小写比较（Windows 大小写不敏感）。
+  let out = candidate.replace(/\\/g, '/').replace(/([^:/])\/{2,}/g, '$1/').replace(/^\.\//, '');
+  if (/^[A-Za-z]:\//.test(out)) out = out.toLowerCase();
+  return out || undefined;
+}
+
+/** read 的文件身份：同一文件被读多次（全文 + 行区间）在摘要里只算一个文件。
+ *  身份来源优先级：`locations[0]` → diff 路径 → title。 */
+function readFileKey(e: ActivityEntryView): string | undefined {
+  return readPathIdentity(e.locations?.[0] ?? e.diff?.path ?? e.title);
+}
+
 /** 只统计 `kind === 'tool_call'`：thinking 行不计入任何类别（否则会被算进 others）。 */
 export function summarizeActivity(entries: readonly ActivityEntryView[]): ActivityCounts {
   const counts: ActivityCounts = {
@@ -203,6 +277,8 @@ export function summarizeActivity(entries: readonly ActivityEntryView[]): Activi
     total: 0,
     failed: 0,
   };
+  // read 按**唯一文件**计数（同一文件全文 + 行区间读两次 = 1 个文件）；其余类别按调用计。
+  const readFiles = new Set<string>();
   for (const e of entries) {
     if (e.kind !== 'tool_call') continue;
     counts.total += 1;
@@ -211,9 +287,13 @@ export function summarizeActivity(entries: readonly ActivityEntryView[]): Activi
       case 'command':
         counts.commands += 1;
         break;
-      case 'read':
+      case 'read': {
+        const key = readFileKey(e);
+        if (key && readFiles.has(key)) break;
+        if (key) readFiles.add(key);
         counts.reads += 1;
         break;
+      }
       case 'search':
         counts.searches += 1;
         break;

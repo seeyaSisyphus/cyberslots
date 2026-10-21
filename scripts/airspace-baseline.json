@@ -1,0 +1,295 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "signature": "src/renderer/src/components/AntigravityAccountDialog.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30",
+      "file": "src/renderer/src/components/AntigravityAccountDialog.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className=\"fixed inset-0 z-40 flex items-center justify-center bg-black/30\" onClick={close}>",
+      "reason": "Antigravity 账号弹窗（引擎冻结文件，禁止改动）；airspace 由 useAppAirspaceViewReasons 的 view.agySwitch 登记，fixed 根仅保留兼容底线。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30",
+      "file": "src/renderer/src/components/Composer.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} />",
+      "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in",
+      "file": "src/renderer/src/components/Composer.tsx",
+      "rule": "A",
+      "count": 5,
+      "snippet": "<div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
+      "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface；新增：seed correction: Composer.tsx 的 fixed inset-0 z-30 overlay 透明遮罩实际 5 处（集合式基线漏计 4 处），均为既有债务，非本次新增",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Composer.tsx|B|<> <div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} /> <div style={popupStyle()} className=\"z-40 w-72 #d5fa81642b",
+      "file": "src/renderer/src/components/Composer.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <> <div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} /> <div style={popupStyle()} className=\"z-40 w-72 rounded-2xl border border-line bg-bg-input p-4…",
+      "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Composer.tsx|B|body#230d8358dc",
+      "file": "src/renderer/src/components/Composer.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal(body, document.body)",
+      "reason": "输入框 effort/model/context/Dropdown 弹层的透明 fixed 遮罩与 body portal；位于会话列内，菜单本体够不到 dock 原生 view。触碰该文件时优先迁移 PopoverSurface。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/DotMenu.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
+      "file": "src/renderer/src/components/DotMenu.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} />",
+      "reason": "侧栏点菜单（透明遮罩 + body portal）；位于左栏，够不到右侧 dock。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/DotMenu.tsx|B|<> <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} /> {/* 宽度自适应最长项（min-w#2a1723c7d7",
+      "file": "src/renderer/src/components/DotMenu.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <> <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} /> {/* 宽度自适应最长项（min-w 保 44 下限，max-w 兜底防超长项）： 项文字 nowrap，避免「添加文件夹转为工…",
+      "reason": "侧栏点菜单（透明遮罩 + body portal）；位于左栏，够不到右侧 dock。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/HtmlPreviewZoom.tsx|B|overlay#b4b33d2441",
+      "file": "src/renderer/src/components/HtmlPreviewZoom.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal(overlay, host ?? document.body)",
+      "reason": "HTML 预览灯箱 portal（有 host 时 absolute 进 host，仅无 host 才落 body）。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Select.tsx|A|fixed inset-0 z-[60] overlay-out overlay-in",
+      "file": "src/renderer/src/components/Select.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
+      "reason": "通用 Select 下拉的透明 fixed 遮罩 + body portal；弹层位置随调用点变化。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Select.tsx|B|<> <div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <#6a95f6b8f5",
+      "file": "src/renderer/src/components/Select.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <> <div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <div ref={popRef} id={listId} role=\"listbox\" st…",
+      "reason": "通用 Select 下拉的透明 fixed 遮罩 + body portal；弹层位置随调用点变化。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/SelectionChip.tsx|A|fixed inset-0 z-30 cursor-default",
+      "file": "src/renderer/src/components/SelectionChip.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className=\"fixed inset-0 z-30 cursor-default\" onClick={onClose} />",
+      "reason": "输入框选区 chip 菜单的透明 fixed 遮罩；位于会话列内。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/SessionUsageChip.tsx|B|<div ref={panelRef} className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'p#4534a7793b",
+      "file": "src/renderer/src/components/SessionUsageChip.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <div ref={panelRef} className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`} styl…",
+      "reason": "用量明细浮卡 portal；卡片位于会话列内。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10",
+      "file": "src/renderer/src/components/Sidebar.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} />",
+      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
+      "file": "src/renderer/src/components/Sidebar.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
+      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-40 overlay-out overlay-in",
+      "file": "src/renderer/src/components/Sidebar.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
+      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Sidebar.tsx|B|<> <div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`z-20 max-h#a603d0eac7",
+      "file": "src/renderer/src/components/Sidebar.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <> <div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-…",
+      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Sidebar.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <di#11987e8e36",
+      "file": "src/renderer/src/components/Sidebar.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`w-52 max-h-[…",
+      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/Tip.tsx|B|<div ref={tipRef} role=\"tooltip\" className={leaving ? 'tip-out' : 'tip-in'} {...(interactive ? { onPointerEnter: () => {#3750a5f1bc",
+      "file": "src/renderer/src/components/Tip.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <div ref={tipRef} role=\"tooltip\" className={leaving ? 'tip-out' : 'tip-in'} {...(interactive ? { onPointerEnter: () => { panelHoveredRef.current = true; clearTimeout(…",
+      "reason": "全局 tooltip 的 body portal；pointer-events-none 且瞬态。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-10",
+      "file": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} />",
+      "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in",
+      "file": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onCancel} >",
+      "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FilePreview.tsx|B|<button style={{ position: 'fixed', top: editSelBtn.top, left: editSelBtn.left, zIndex: 9999 }} onMouseDown={(e) => e.pr#82812b714d",
+      "file": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <button style={{ position: 'fixed', top: editSelBtn.top, left: editSelBtn.left, zIndex: 9999 }} onMouseDown={(e) => e.preventDefault()} onClick={() => { addSelection(…",
+      "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FilePreview.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#eea42b76e4",
+      "file": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onCancel} …",
+      "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FileTree.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in",
+      "file": "src/renderer/src/components/workspace/FileTree.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={handleClose} >",
+      "reason": "工作区文件树菜单遮罩/弹窗 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FileTree.tsx|A|fixed inset-0 z-50 overlay-out overlay-in",
+      "file": "src/renderer/src/components/workspace/FileTree.tsx",
+      "rule": "A",
+      "count": 1,
+      "snippet": "<div className={`fixed inset-0 z-50 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={closeMenu} onContextMenu={(e) => { e.preventDefault(); closeMenu(); }} />",
+      "reason": "工作区文件树菜单遮罩/弹窗 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FileTree.tsx|B|<> <div className={`fixed inset-0 z-50 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={closeMenu} onContextMenu={(e#4e818680c0",
+      "file": "src/renderer/src/components/workspace/FileTree.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <> <div className={`fixed inset-0 z-50 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={closeMenu} onContextMenu={(e) => { e.preventDefault(); closeMenu(); }} /> …",
+      "reason": "工作区文件树菜单遮罩/弹窗 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    },
+    {
+      "signature": "src/renderer/src/components/workspace/FileTree.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#4ecaddecfc",
+      "file": "src/renderer/src/components/workspace/FileTree.tsx",
+      "rule": "B",
+      "count": 1,
+      "snippet": "createPortal( <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={handleClos…",
+      "reason": "工作区文件树菜单遮罩/弹窗 portal；工作区面板与网页 tab 互斥。",
+      "reviewBy": "2026-11-20"
+    }
+  ],
+  "history": [
+    {
+      "date": "2026-10-20",
+      "action": "seed",
+      "signatures": [
+        "src/renderer/src/components/AntigravityAccountDialog.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30",
+        "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in",
+        "src/renderer/src/components/Composer.tsx|B|<> <div className=\"fixed inset-0 z-30\" onClick={() => setOpen(false)} /> <div style={popupStyle()} className=\"z-40 w-72 #d5fa81642b",
+        "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30",
+        "src/renderer/src/components/Composer.tsx|B|body#230d8358dc",
+        "src/renderer/src/components/DeviceOverloadBadge.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out pointer-events-none' : 'overlay-in'}`} onClick={() => se#c84d5167aa",
+        "src/renderer/src/components/DeviceOverloadBadge.tsx|A|fixed inset-0 z-40 overlay-out pointer-events-none overlay-in",
+        "src/renderer/src/components/DotMenu.tsx|B|<> <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} /> {/* 宽度自适应最长项（min-w#2a1723c7d7",
+        "src/renderer/src/components/DotMenu.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
+        "src/renderer/src/components/HtmlPreviewZoom.tsx|B|overlay#b4b33d2441",
+        "src/renderer/src/components/NotificationCenterButton.tsx|A|no-drag fixed inset-0 z-10",
+        "src/renderer/src/components/Select.tsx|B|<> <div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <#6a95f6b8f5",
+        "src/renderer/src/components/Select.tsx|A|fixed inset-0 z-[60] overlay-out overlay-in",
+        "src/renderer/src/components/SelectionChip.tsx|A|fixed inset-0 z-30 cursor-default",
+        "src/renderer/src/components/SessionUsageChip.tsx|B|<div ref={panelRef} className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'p#4534a7793b",
+        "src/renderer/src/components/Sidebar.tsx|B|<> <div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`z-20 max-h#a603d0eac7",
+        "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10",
+        "src/renderer/src/components/Sidebar.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <di#11987e8e36",
+        "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-40 overlay-out overlay-in",
+        "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
+        "src/renderer/src/components/Tip.tsx|B|<div ref={tipRef} role=\"tooltip\" className={leaving ? 'tip-out' : 'tip-in'} {...(interactive ? { onPointerEnter: () => {#3750a5f1bc",
+        "src/renderer/src/components/workspace/FilePreview.tsx|B|<button style={{ position: 'fixed', top: editSelBtn.top, left: editSelBtn.left, zIndex: 9999 }} onMouseDown={(e) => e.pr#82812b714d",
+        "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-10",
+        "src/renderer/src/components/workspace/FilePreview.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#eea42b76e4",
+        "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in",
+        "src/renderer/src/components/workspace/FileTree.tsx|B|<> <div className={`fixed inset-0 z-50 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={closeMenu} onContextMenu={(e#4e818680c0",
+        "src/renderer/src/components/workspace/FileTree.tsx|A|fixed inset-0 z-50 overlay-out overlay-in",
+        "src/renderer/src/components/workspace/FileTree.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#4ecaddecfc",
+        "src/renderer/src/components/workspace/FileTree.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in"
+      ],
+      "reason": "initial baseline of existing debt (contract 445 Phase 3 seed)"
+    },
+    {
+      "date": "2026-10-20",
+      "action": "add",
+      "signatures": [
+        "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in"
+      ],
+      "reason": "seed correction: Composer.tsx 的 fixed inset-0 z-30 overlay 透明遮罩实际 5 处（集合式基线漏计 4 处），均为既有债务，非本次新增"
+    },
+    {
+      "date": "2026-10-20",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/DeviceOverloadBadge.tsx|A|fixed inset-0 z-40 overlay-out pointer-events-none overlay-in",
+        "src/renderer/src/components/DeviceOverloadBadge.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out pointer-events-none' : 'overlay-in'}`} onClick={() => se#c84d5167aa",
+        "src/renderer/src/components/NotificationCenterButton.tsx|A|no-drag fixed inset-0 z-10"
+      ],
+      "reason": "prune stale baseline entries"
+    }
+  ]
+}

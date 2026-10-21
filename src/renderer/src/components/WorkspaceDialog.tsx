@@ -5,10 +5,10 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { Folder, FolderPlus, X } from 'lucide-react';
 import { Tip } from './Tip';
 import { FolderBrowserModal } from './FolderBrowserModal';
+import OverlaySurface from './OverlaySurface';
 
 import type { WorkspaceInfo } from '@shared/types';
 import { workspaceDisplayName } from '@shared/workspaceName';
@@ -154,13 +154,19 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
     }
   };
 
-  // Portal 到 body — 侧栏外层带 transform（折叠动画），会把 fixed 定位困在侧栏内
+  // 会话列内浮层（column）：宿主存在时只覆盖会话列、网页保持可见；无宿主
+  // （总控台/设置页）时就地渲染 fixed 全屏（无 ChatView 即无 dock，不登记 reason）。
   // 编辑类弹窗：点击空白处不关闭（防误触丢失填了一半的名称/文件夹）
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
 
-  const dialogPortal = createPortal(
-    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${backdropCls}`}>
+  const dialogPortal = (
+    <OverlaySurface
+      mode="column"
+      z="z-40"
+      source="workspace.dialog"
+      className={`flex items-center justify-center bg-black/30 ${backdropCls}`}
+    >
       <div
         onClick={(e) => e.stopPropagation()}
         className={`flex w-[520px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
@@ -307,8 +313,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
           </div>
         </div>
       </div>
-    </div>,
-    document.body,
+    </OverlaySurface>
   );
 
   return (

@@ -109,6 +109,8 @@ const api: CyberSlotsApi = {
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
   sessionSteer: (sessionId, text, attachments, messageId, displayText) =>
     ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText),
+  sessionCancelSteer: (sessionId, messageId) =>
+    ipcRenderer.invoke(IPC.sessionCancelSteer, sessionId, messageId),
   sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
   sessionGoalControl: (sessionId, action) => ipcRenderer.invoke(IPC.sessionGoalControl, sessionId, action),
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
@@ -254,7 +256,7 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.fsFileChanged, wrapped);
     return () => ipcRenderer.removeListener(IPC.fsFileChanged, wrapped);
   },
-  fsResolve: (root, rawPath) => ipcRenderer.invoke(IPC.fsResolve, root, rawPath),
+  fsResolve: (sessionId, rawPath) => ipcRenderer.invoke(IPC.fsResolve, sessionId, rawPath),
   fsRename: (root, oldPath, newName) => ipcRenderer.invoke(IPC.fsRename, root, oldPath, newName),
   fsMove: (root, oldPath, destDir) => ipcRenderer.invoke(IPC.fsMove, root, oldPath, destDir),
   fsCopy: (root, oldPath, destDir) => ipcRenderer.invoke(IPC.fsCopy, root, oldPath, destDir),

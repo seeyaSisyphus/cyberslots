@@ -4,7 +4,7 @@
  * （SKILL.md 必需 / name 优先级 / 重名拒绝 / symlink 条目跳过）与
  * 托管目录删除、重命名。每用例独立 tmp 目录。
  */
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -17,6 +17,7 @@ import {
   readSkillMeta,
   removeManagedDir,
   renameManagedDir,
+  replaceFileAtomic,
 } from './skillStore';
 
 let dir: string;
@@ -174,5 +175,16 @@ describe('removeManagedDir / renameManagedDir', () => {
     expect(existsSync(join(managedSkillsRoot(userData), 'old'))).toBe(false);
     expect(lstatSync(join(managedSkillsRoot(userData), 'new')).isDirectory()).toBe(true);
     await expect(renameManagedDir(userData, 'new', 'bad name!')).rejects.toThrow(/非法/);
+  });
+});
+
+describe('replaceFileAtomic', () => {
+  it.skipIf(process.platform === 'win32')('保留原权限位、原子替换且不留 tmp', async () => {
+    const file = join(dir, 'skill.md');
+    writeFileSync(file, 'old', { mode: 0o600 });
+    await replaceFileAtomic(file, 'new', statSync(file).mode);
+    expect(readFileSync(file, 'utf8')).toBe('new');
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dir).filter((n) => n.includes('.tmp-'))).toEqual([]);
   });
 });

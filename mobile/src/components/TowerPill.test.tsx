@@ -68,6 +68,7 @@ interface RenderOpts {
   onTeardown?: () => void;
   runningMembers?: number;
   onLoadInbox?: () => Promise<RemoteTowerInboxView>;
+  onRefresh?: () => Promise<void>;
 }
 
 async function render(
@@ -89,6 +90,7 @@ async function render(
         onReport={onReport}
         onTeardown={opts.onTeardown}
         onLoadInbox={opts.onLoadInbox}
+        onRefresh={opts.onRefresh}
       />,
     );
   });
@@ -154,10 +156,52 @@ describe('TowerPill · 与桌面 TowerRail 的同构面', () => {
     expect(host.textContent).toContain('M2');
   });
 
-  it('★ 底部有快照新鲜度标注（快照层只在塔动作时变，不得当实时）', async () => {
-    const host = await render();
-    expect(host.textContent).toContain('数据截至');
-    expect(host.textContent).toContain('展开即刷新');
+  it('★ 底栏单行承载快照新鲜度：「最后同步」+ 可点的刷新按钮', async () => {
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const host = await render(vi.fn(), snap(), { onRefresh });
+    // 文案必须带动词：裸「4s 前」没有主语，会被读成「任务跑了 4s」。
+    expect(host.textContent).toContain('最后同步');
+    expect(host.textContent).not.toContain('数据截至');
+    // 值是**精确时间点**（HH:MM），不是相对年龄 —— 相对时间仍无主语且每秒重渲染。
+    expect(host.textContent).toMatch(/最后同步 \d{2}:\d{2}/);
+    expect(host.textContent).not.toMatch(/最后同步 \S+ 前/);
+    // 旧提示「展开即刷新」已删除 —— 用户已经在展开区里，那句话自相矛盾。
+    expect(host.textContent).not.toContain('展开即刷新');
+    // 真正的出口：刷新按钮（未注入 onRefresh 时不渲染 —— 不摆点了没反应的死按钮）。
+    const refresh = host.querySelector('button[aria-label="刷新塔看板"]') as HTMLButtonElement | null;
+    expect(refresh, '底栏必须有一颗刷新按钮').toBeTruthy();
+
+    await act(async () => {
+      refresh!.click();
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('★ 看板限高滚动：滚动容器选边 .scroll-quiet 且底栏留在滚动区外（契约 357）', async () => {
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const host = await render(vi.fn(), snap(), { onRefresh, onTeardown: vi.fn() });
+    // 展开
+    await act(async () => {
+      (host.querySelector('button') as HTMLButtonElement).click();
+    });
+
+    const scroller = [...host.querySelectorAll('div')].find((d) =>
+      (d.className ?? '').includes('max-h-[min(46dvh,400px)]'),
+    );
+    expect(scroller, '看板必须有限高滚动容器（旧实现跟着内容长高，一路顶到屏幕顶端）').toBeTruthy();
+    const cls = scroller!.className;
+    expect(cls, '必须限高（视口相对，矮屏按比例收）').toContain('max-h-[min(46dvh,400px)]');
+    expect(cls, '必须自身滚动').toContain('overflow-y-auto');
+    expect(cls, '滚动链不得穿透到消息流').toContain('overscroll-contain');
+    // 契约 357：内嵌滚动容器必须显式选边（触屏无 hover，默认滚动条会常驻显形）
+    expect(cls, '内嵌滚动容器必须挂 .scroll-quiet（契约 357）').toContain('scroll-quiet');
+    // 契约 96：槽位恒定，内容跨过限高线时不横向抖动
+    expect(cls, '长列表滚动槽位必须恒定（契约 96）').toContain('scrollbar-stable');
+
+    // 底栏（刷新 / 汇报 / 收尾）**必须在滚动区之外** —— 否则要滚到底才能点收尾。
+    const refresh = host.querySelector('button[aria-label="刷新塔看板"]');
+    expect(refresh).toBeTruthy();
+    expect(scroller!.contains(refresh!)).toBe(false);
   });
 
   it('★ blocker 如实显示（塔自己解不开才记它，看板要答「我该做什么」）', async () => {
@@ -177,14 +221,19 @@ describe('TowerPill · 与桌面 TowerRail 的同构面', () => {
     expect(host.textContent).toContain('等待人工确认基准分支');
   });
 
-  it('★「汇报」为中性色（非 accent 金色）且右对齐 —— 与桌面同构', async () => {
-    const host = await render();
+  it('★「汇报」为中性色（非 accent 金色）且与新鲜度同处一行、动作右对齐 —— 与桌面同构', async () => {
+    const host = await render(vi.fn(), snap(), { onTeardown: vi.fn() });
     const btn = reportButton(host);
     // 中性色：旧实现是 var(--accent)（金色），且带一圈描边
     expect(btn.style.color).toBe('var(--ink-soft)');
     expect(btn.style.color).not.toContain('accent');
-    // 右对齐：动作行容器必须 justify-end（旧实现把按钮塞在任务列表左缘）
-    expect(btn.parentElement?.className).toContain('justify-end');
+    // **单行底栏**（2026-10-20 用户报障「这两行很占空间」）：新鲜度与动作必须在
+    // 同一个容器里 —— 旧实现是「新鲜度行 + 动作行 + 忙碌提示行」三行各占高度。
+    const row = btn.parentElement!;
+    expect(row.textContent).toContain('最后同步');
+    expect(row.textContent).toContain('收尾…');
+    // 右对齐：靠 flex-1 撑开器把动作推到右缘（与桌面同一手法）
+    expect([...row.children].some((el) => el.className.includes('flex-1'))).toBe(true);
   });
 
   it('★ 点「汇报」回调仍被触发（同构改造不得打断既有出口）', async () => {
@@ -210,7 +259,7 @@ describe('TowerPill · 与桌面 TowerRail 的同构面', () => {
 describe('TowerPill · 写动作与二次确认', () => {
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-    useRemoteStore.setState({ towerDismissed: {} });
+    useRemoteStore.setState({ towerDismissed: {}, toast: null });
   });
 
   afterEach(() => {
@@ -243,13 +292,25 @@ describe('TowerPill · 写动作与二次确认', () => {
     expect(host.textContent).not.toContain('还有');
   });
 
-  it('★ 塔忙（有成员在跑）时收尾禁用，并给出原因', async () => {
+  it('★ 塔忙（有成员在跑）时收尾置灰但**仍可点**，点按如实解释原因', async () => {
     const onTeardown = vi.fn();
     const host = await render(vi.fn(), snap(), { onTeardown, runningMembers: 2 });
-    const btn = buttonByText(host, '收尾…');
-    expect(btn).toBeTruthy();
-    expect(btn!.disabled).toBe(true);
-    expect(host.textContent).toContain('塔在跑，暂不可收尾');
+    const btn = buttonByText(host, '收尾…')!;
+    // `aria-disabled` 而非 `disabled`：触屏没有 hover，真 disabled 会让「为什么
+    // 点不动」彻底失去出口；而常驻一行解释又太占纵向空间（用户报障原话）。
+    expect(btn.getAttribute('aria-disabled')).toBe('true');
+    expect(btn.disabled).toBe(false);
+    expect(btn.className).toContain('opacity-40');
+    // 解释不再常驻（顶栏摘要已有「N 在跑」），但也不许消失。
+    expect(host.textContent).not.toContain('塔在跑，暂不可收尾');
+
+    await act(async () => {
+      btn.click();
+    });
+    expect(onTeardown).not.toHaveBeenCalled();
+    // 不弹确认框（弹了也没用），只 toast 出原因。
+    expect(document.body.textContent).not.toContain('收尾（拆除塔）？');
+    expect(useRemoteStore.getState().toast?.message).toBe('塔在跑，暂不可收尾');
   });
 
   it('★ 空闲时收尾可点，且同样要过二次确认', async () => {
@@ -395,5 +456,63 @@ describe('TowerPill · 收件箱查看器', () => {
     const host = await render(vi.fn(), snap({ inboxCount: 5 }));
     expect(buttonByText(host, '收件箱 5 条消息')).toBeUndefined();
     expect(host.textContent).toContain('收件箱 5 条消息');
+  });
+});
+
+describe('TowerPill · 任务状态与角色国际化（契约 24/206）', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ towerDismissed: {} });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) {
+      act(() => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('★ 中文下任务状态与成员角色完成本地化映射', async () => {
+    const s = snap({
+      missions: [
+        {
+          id: 'M1', title: 'task 1', kind: 'build', status: 'merged',
+          branch: 'b1', worktree: 'wt-1', deps: [], tasksDone: 5, tasksTotal: 5, tasksDropped: 0, blockerCount: 0,
+        },
+        {
+          id: 'M2', title: 'task 2', kind: 'build', status: 'completed',
+          branch: 'b2', worktree: 'wt-2', deps: [], tasksDone: 18, tasksTotal: 18, tasksDropped: 0, blockerCount: 0,
+        },
+      ],
+      roster: [
+        { name: 'worker-1', kind: 'worker', missionId: 'M1', died: false, stoppedByUser: false },
+        { name: 'reviewer-1', kind: 'reviewer', missionId: 'M2', died: false, stoppedByUser: false },
+      ],
+    });
+    const host = await render(vi.fn(), s);
+    expect(host.textContent).toContain('已合并');
+    expect(host.textContent).toContain('已完成');
+    expect(host.textContent).toContain('执行者');
+    expect(host.textContent).toContain('评审者');
+  });
+
+  it('★ 英文下渲染为英文原语', async () => {
+    useI18nStore.setState({ locale: 'en' });
+    const s = snap({
+      missions: [
+        {
+          id: 'M1', title: 'task 1', kind: 'build', status: 'merged',
+          branch: 'b1', worktree: 'wt-1', deps: [], tasksDone: 5, tasksTotal: 5, tasksDropped: 0, blockerCount: 0,
+        },
+      ],
+      roster: [
+        { name: 'worker-1', kind: 'worker', missionId: 'M1', died: false, stoppedByUser: false },
+      ],
+    });
+    const host = await render(vi.fn(), s);
+    expect(host.textContent).toContain('merged');
+    expect(host.textContent).toContain('worker');
   });
 });

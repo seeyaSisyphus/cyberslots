@@ -122,7 +122,7 @@ export function RunDetailModal({
   };
 
   return (
-    <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <div data-airspace-safe="scheduled-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         ref={dialogRef}
         className={`flex max-h-[82vh] w-[560px] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}

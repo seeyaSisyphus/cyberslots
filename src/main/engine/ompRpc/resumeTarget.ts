@@ -25,7 +25,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { ompSessionFileName, ompSessionSlug, uuidv7Timestamp } from '../codec/ompCodec';
-import { ompSessionStorage } from '../omp/ompHome';
+import { ompSessionStorage } from '../ompShared/ompHome';
 
 /**
  * 把 `resumeSessionId` 解析成适配器可用的**会话文件路径**：

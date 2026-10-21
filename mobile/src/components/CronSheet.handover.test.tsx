@@ -65,7 +65,7 @@ const baseTask: RemoteCronTask = {
   enabled: true,
   createdAt: 1,
   sessionIds: ['s1', 's2'],
-  switchEngine: 'omp',
+  switchEngine: 'omp-rpc',
 };
 
 /** 进入编辑态：点任务行的「编辑」按钮。 */
@@ -150,7 +150,7 @@ describe('CronSheet 切引擎交接策略', () => {
     await openEditor(host);
 
     const payload = await saveAndGetTask(host);
-    expect(payload.switchEngine).toBe('omp');
+    expect(payload.switchEngine).toBe('omp-rpc');
     expect(payload.handover).toBeUndefined();
   });
 

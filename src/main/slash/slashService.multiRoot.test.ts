@@ -74,7 +74,7 @@ describe('slashService 多根工作区', () => {
       ['codex', 'extraSkill'],
       ['kimi', 'extraKimi'],
       ['opencode', 'extraSkill'],
-      ['omp', 'extraSkill'],
+      ['omp-rpc', 'extraSkill'],
       ['dsh', 'extraSkill'],
       ['antigravity', 'extraSkill'],
     ];

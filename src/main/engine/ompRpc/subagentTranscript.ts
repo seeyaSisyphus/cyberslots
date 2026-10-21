@@ -4,7 +4,7 @@
  * ## 数据源
  * OMP 的子代理跑在独立会话里，转写是标准 session JSONL：`{type:"message", timestamp,
  * message:{role,content,...}}`。assistant 的 content 块是 `text` / `thinking` / `toolCall`；
- * 工具结果是独立的 `role:"toolResult"` 消息。与 `omp/subagentTail.ts` 的增量采集同一格式，
+ * 工具结果是独立的 `role:"toolResult"` 消息。与增量采集（`OmpRpcSubagentUsage`）同一格式，
  * 但这里面向「按需回看完整历史」，不设 2000 条 live 环形窗口。
  *
  * ## 有界
@@ -24,7 +24,7 @@ import * as path from 'node:path';
 import { ompToolKind, ompToolTarget } from '@shared/ompTool';
 import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
 
-import { readRange, statSafe } from '../omp/subagentUsage';
+import { readRange, statSafe } from '../ompShared/subagentUsage';
 
 /** 首次读取的尾部字节窗口。 */
 export const OMP_SUBAGENT_TRANSCRIPT_MAX_BYTES = 4 * 1024 * 1024;

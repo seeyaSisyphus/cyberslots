@@ -4,7 +4,7 @@
  * ## 为什么需要它
  *
  * 桌面 `SettingEffectToast` 的模型项文案此前在渲染层**就地硬编码引擎名列表**
- * （`engine === 'claude' || engine === 'omp' || engine === 'kimi'`）—— 正是契约 311
+ * （`engine === 'claude' || engine === 'kimi'`）—— 正是契约 311
  * 点名的形态：漏改不报错，只静默套用别家语义。手机端要显示「同款生效说明」时若各自
  * 再抄一份列表，两端必然各自漂移（一端说「已热切」、另一端说「下次提问生效」）。
  *
@@ -20,8 +20,6 @@
  *
  *   · `claude` —— 进程存活时发 `control_request{ subtype: 'set_model' }`（运行中热切；
  *     未起进程则下次 spawn 生效）。
- *   · `omp`    —— `unstable_setSessionModel`，失败两段式降级到
- *     `setSessionConfigOption(configId|optionId)`（会话级热切换）。
  *   · `kimi`   —— `POST /sessions/{id}/profile` 写 `agent_config.model`（服务端会话级热切）。
  *   · `codex`  —— 适配器自陈「Applied on the next turn/start; codex has no hot-switch RPC」。
  *   · `opencode` —— 适配器自陈「下一次 prompt 生效（会话级切换在 syncSessionSelection 统一做）」。
@@ -43,9 +41,8 @@ export const MODEL_SWITCH_EFFECT: Record<EngineId, ModelSwitchEffect> = {
   kimi: 'hot',
   codex: 'next-turn',
   opencode: 'next-turn',
-  omp: 'hot',
   // omp-rpc 的 `set_model` 是会话级 RPC 请求（有 data 回执，立即刷新目录/上下文水位）
-  // —— 下一次模型调用即用新模型，与 ACP 面同口径『hot』。
+  // —— 下一次模型调用即用新模型，故『hot』。
   'omp-rpc': 'hot',
   antigravity: 'next-turn',
   claude: 'hot',

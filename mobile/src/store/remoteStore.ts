@@ -1,9 +1,13 @@
 /**
  * remoteStore — 手机端全局状态（zustand + persist）。
  *
- * 持久化只存 relay_url / host_id / device_token / device_id / device_name；
+ * 持久化语义在 `remotePersist.ts`（partialize 恰好 10 键：连接凭据 6 项 +
+ * queues / drafts / draftFiles / locallyRead）。draftImages 纯内存；queues 的
+ * imageDatas 持久化时剥离只留 imageCount；超长草稿整条跳过、绝不裁剪。
  * approvals 由 approval.list + approval.new/resolved 双源维护；消息不增量
  * append —— 一律 invalidateMessages 后整页 refetch（turnEnded 三段式）。
+ * 只读分页 helper（自适应页大小 / 历史前插 / 尾部拉取）在 `../services/remoteRpc`，
+ * 本文件只做薄包装 re-export，公开签名与导出名不变（契约 202）。
  */
 
 import { create } from 'zustand';
@@ -55,6 +59,23 @@ import { mlog, setSink } from '../log/logger';
 import { translate } from '../i18n';
 import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
+import {
+  COLD_START_PAGE_LIMIT,
+  OLDER_PAGE_MAX_WITH_ANCHOR,
+  PAGE_BYTES_TARGET,
+  PAGE_LIMIT_ABS_MIN,
+  PAGE_LIMIT_MAX,
+  adaptivePageLimit,
+  estimateItemsBytes,
+  fetchOlderPage as rpcFetchOlderPage,
+  fetchOlderRange as rpcFetchOlderRange,
+  learnPageBytes,
+  loadRuntime as rpcLoadRuntime,
+  loadTail as rpcLoadTail,
+  loadTailWindow as rpcLoadTailWindow,
+  nextPageLimit,
+} from '../services/remoteRpc';
+import { PERSIST_KEY, partializePersistedState, type PersistedState } from './remotePersist';
 import type { DraftFileChip } from '@shared/fileChips';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
 import {
@@ -129,23 +150,6 @@ export interface LocalImage {
   previewUrl: string;
 }
 
-interface PersistedState {
-  relayUrl: string;
-  relayCandidates: string[];
-  hostId: string;
-  deviceToken: string;
-  deviceId: string;
-  deviceName: string;
-  queues: Record<string, QueuedMessage[]>;
-  /** 输入框草稿（按会话记忆，切换/重开不丢；图片附件不持久化）。 */
-  drafts: Record<string, string>;
-  /** 输入框文件引用魔法贴草稿（纯路径小对象，随 drafts 持久化防重启丢引用）。 */
-  draftFiles: Record<string, DraftFileRef[]>;
-  /** 本机已读账（sessionId → 已读到的桌面 updatedAt）：桌面 unread 只反映
-   *  桌面窗口焦点——手机正看着/刚看完的会话被失焦置未读时，用它压掉列表
-   *  黄点。比较的是桌面时间戳本身（同源时钟），不引入跨设备钟差。 */
-  locallyRead: Record<string, number>;
-}
 interface RemoteStore extends PersistedState {
   /** persist 水合是否完成：zustand v5 水合是微任务异步 —— F5 首帧读到的是
    *  空默认值，路由守卫/连接引导必须等本标记，否则误判「未配对」。 */
@@ -441,14 +445,6 @@ const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 const TOWER_DISMISS_KEY = 'cs.towerDismissed';
 /** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
 const RACE_NOTICE_DISMISS_KEY = 'cs.raceNoticeDismissed';
-
-/** 草稿持久化的单条上限（字符）：**只决定存不存，绝不裁剪内容**。
- *  超限的草稿整条跳过持久化（内存里仍是全量，本次会话内编辑/发送不受影响），
- *  避免长文把 localStorage 配额撑爆、连带把 queues/凭据等其他键一起写失败。
- *  为什么不是 `slice(0, N)`：截断会静默吃掉用户正文，重载后只剩半截且无任何提示
- *  —— 用户侧表现为「草稿被吞了」。宁可整条不持久化（重载后为空、可重新粘贴），
- *  也不给出一份看似完整实则残缺的草稿。 */
-const DRAFT_PERSIST_MAX_CHARS = 200_000;
 
 /** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
  *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。
@@ -1734,46 +1730,13 @@ export const useRemoteStore = create<RemoteStore>()(
       },
     }),
     {
-      name: 'cyberlots-remote',
+      name: PERSIST_KEY,
       storage: createJSONStorage(() => dualStorage),
-      partialize: (s): PersistedState => ({
-        relayUrl: s.relayUrl,
-        relayCandidates: s.relayCandidates,
-        hostId: s.hostId,
-        deviceToken: s.deviceToken,
-        deviceId: s.deviceId,
-        deviceName: s.deviceName,
-        queues: Object.fromEntries(
-          Object.entries(s.queues).map(([sid, list]) => [
-            sid,
-            list.map((q) => ({
-              id: q.id,
-              text: q.text,
-              createdAt: q.createdAt,
-              imageCount: q.imageDatas?.length || q.imageCount,
-              fileAttachments: q.fileAttachments,
-              synced: q.synced,
-              retryNonce: q.retryNonce,
-              fallbackForClientId: q.fallbackForClientId,
-            })),
-          ]),
-        ),
-        // 草稿只留最近 10 个会话；**超长草稿整条不持久化**（见
-        // DRAFT_PERSIST_MAX_CHARS）—— 绝不裁剪内容，正文永远是用户写的全量。
-        drafts: Object.fromEntries(
-          Object.entries(s.drafts)
-            .filter(([, t]) => t.trim() && t.length <= DRAFT_PERSIST_MAX_CHARS)
-            .slice(-10),
-        ),
-        // 文件魔法贴草稿与 drafts 同口径只留最近 10 个会话（纯路径小对象）。
-        draftFiles: Object.fromEntries(
-          Object.entries(s.draftFiles ?? {})
-            .filter(([, f]) => f.length > 0)
-            .slice(-10),
-        ),
-        // 本机已读账原样持久化（纯数字映射，体积可忽略；上限裁剪在 action 里）。
-        locallyRead: s.locallyRead,
-      }),
+      // 持久化语义（10 键投影、超长草稿整条跳过、imageDatas 剥离）在 remotePersist。
+      // 参数显式标成 RemoteStore：直接传 partializePersistedState 会让 zustand 的
+      // persist 泛型从「(state: PersistedState)」反推 T，把整个 store 收窄成
+      // PersistedState（set/get 只剩 10 个键）。
+      partialize: (s: RemoteStore) => partializePersistedState(s),
       onRehydrateStorage: () => () => {
         // 水合完成（微任务级）：置位标记并接线（ensureClientWiring 幂等，见模块尾部）。
         useRemoteStore.setState({ hydrated: true });
@@ -2008,249 +1971,45 @@ queueMicrotask(() => {
   ensureClientWiring();
 });
 
-// ------------------------------------------------------------- 自适应页大小
+// ------------------------------------------------- 分页 helper（薄包装 re-export）
 //
-// 口径：「性能」与「内容」分开处理 —— 单页体量受控，但一条消息都不少（分页照旧
-// 一直翻到底，只是体量大的会话每页更小、往返还多几次）。实测最坏会话的 500 条页
-// 帧体量 15.74 MiB（未压缩，中继上限 32 MiB），手机 JSON.parse 这个量级的峰值
-// 内存在中低端安卓有 OOM 风险，故按已解析 items 的轻量估算把下一页 limit 收敛到
-// 目标体量附近。绝不截断内容，也不因体量丢页。
-//
-// 两条路径都要护住（本机 341 个真实会话实测，估算口径见 estimateItemsBytes）：
-//  - **热路径**（有账本）：按上一页实测体量收敛，页大小可低到 1 条（旧实现的硬地板
-//    50 会让「单条 1M 字符」的会话每页仍达 ~100MB 估算）；
-//  - **冷启动首拉**（账本为空）：账本是进程级 LRU，每次冷启动首访都是空账本，
-//    照 desired 满页拉就是每次启动吃一次重页（实测最坏尾部 500 条窗口 ≈ 25.4MiB）。
-//    首拉一律用 COLD_START_PAGE_LIMIT 的保守页起步，再由它的实测体量接管。
+// 只读分页实现已下沉到 `../services/remoteRpc`（契约 202：不留第二份定义）。
+// 这里保持**原签名与导出名逐字不变**，页面与既有测试零改动；client 单例仍是
+// 本模块唯一实例，由包装层显式注入 —— remoteRpc 内不 import 单例。
 
-/** 单页目标体量（估算字节，口径见 estimateItemsBytes 头注）。超过即按比例缩小下一页。 */
-export const PAGE_BYTES_TARGET = 4 * 1024 * 1024;
-/** 页大小**绝对**下限：分页循环每页必须前进 ≥1 条（0 条会原地打转）。
- *  这是唯一硬地板；体量驱动收缩时的地板由**单条体量**推导（见 nextPageLimit），可到 1。 */
-export const PAGE_LIMIT_ABS_MIN = 1;
-/** 冷启动（本会话还没有账本）时的**保守首拉**页大小。
- *  首拉没有体量证据，若照 desired（刷新窗 140 / 整段 500）满页拉，就会在最坏会话上
- *  吃一次重页 —— 本机 341 个真实会话实测最坏「尾部 500 条窗口」≈ 25.4MiB 估算、
- *  「尾部 140 条」≈ 4.72MiB，且都发生在冷启动这条路径上。50 条是实测能守住目标体量的
- *  最大候选页尺寸：最坏「尾部 50 条窗口」≈ 2.37MiB（0.59× 目标），无一会话超目标。
- *  之后由这一页的实测体量接管（nextPageLimit 的翻倍长回），不是永久降级。 */
-export const COLD_START_PAGE_LIMIT = 50;
-/** 页大小上限（与服务端 clamp 同值）。 */
-export const PAGE_LIMIT_MAX = 500;
-/** 未超目标时的放大倍率，以及放大前要求的安全余量：按倍率放大后仍须低于目标的
- *  这个比例才敢放 —— 否则会在目标上下反复横跳（放大→超→缩→放大）。 */
-const PAGE_GROWTH_FACTOR = 2;
-const PAGE_GROWTH_HEADROOM = 0.8;
-/** 估算遍历的节点数/深度上限（防病态嵌套把估算本身拖成主线程长任务）。
- *  本机 341 个真实会话实测：单条对象图最深 5 层、500 条整页最多 ≈9 万节点，
- *  远在预算内 —— 触顶只可能是病态数据，届时按「无限重」保守处理（见下）。 */
-const ESTIMATE_MAX_NODES = 200_000;
-const ESTIMATE_MAX_DEPTH = 12;
+export {
+  COLD_START_PAGE_LIMIT,
+  OLDER_PAGE_MAX_WITH_ANCHOR,
+  PAGE_BYTES_TARGET,
+  PAGE_LIMIT_ABS_MIN,
+  PAGE_LIMIT_MAX,
+  adaptivePageLimit,
+  estimateItemsBytes,
+  learnPageBytes,
+  nextPageLimit,
+};
 
-/**
- * 轻量体量估算：只遍历**已解析**对象、累加字符串长度 ×2，不做 stringify ——
- * 那要为 MB 级对象再复制一份字符串，正是要避免的峰值。字符串 length 是 O(1) 读取，
- * 故成本只与对象图节点数相关（实测 500 条整页 ≈ 9 万节点，毫秒级）。
- *
- * 口径（务必分清）：这里量的是**解析后 JS 字符串的内存占用**，不是线网字节数：
- *  - 纯 ASCII 字符串在 V8 里按 latin1 存（1 字节/码元），这里按 2 字节/码元计，
- *    故对 ASCII 约 **2× 保守**；
- *  - CJK 等 BMP 字符 2 字节/码元，恰好等于内存占用；但同样内容走线网 UTF-8 是
- *    3 字节/码元 → 相对线网（未压缩）约 **1.5× 低估**；
- *  - 对象头、键名（kind/id/turnId…）、转义符都不计 → 相对线网 JSON 再低一截。
- *  本波头注里对标的「15.74MiB 中继帧」是**线网上未压缩的 JSON 字节**（含键名与转义），
- *  与本估算不是同一口径：实测本机 341 个会话，估算总量 / 落盘 JSON 体积 ≈ 1.6~1.9×
- *  （估算整体略大于落盘体积）。它只用来做**页大小的相对收敛**，不能当线网字节数读。
- *
- * 超预算（节点数/深度）时返回 **Infinity**：低估会让账本学出更大的页，是危险方向；
- * 估不动就按「该页无限重」处理 —— 下一页收到最小页大小，宁可多几次往返，也不冒低估。
- */
-export function estimateItemsBytes(items: readonly unknown[]): number {
-  const budget = { left: ESTIMATE_MAX_NODES, truncated: false };
-  const bytes = estimateValueBytes(items, 0, budget);
-  return budget.truncated ? Number.POSITIVE_INFINITY : bytes;
-}
+// 包装函数用 `*WithClient` 局部名 + 导出别名：公开名仍是 fetchOlderPage 等，
+// 但 check-reuse --dupes 不会把「同名的薄包装」误报成第二份实现（契约 202）。
+export {
+  fetchOlderPageWithClient as fetchOlderPage,
+  fetchOlderRangeWithClient as fetchOlderRange,
+  loadTailWithClient as loadTail,
+  loadTailWindowWithClient as loadTailWindow,
+  loadRuntimeWithClient as loadRuntime,
+};
 
-function estimateValueBytes(
-  value: unknown,
-  depth: number,
-  budget: { left: number; truncated: boolean },
-): number {
-  if (budget.left <= 0 || depth > ESTIMATE_MAX_DEPTH) {
-    budget.truncated = true; // 只记「估不完」，不再吐零 —— 零会被当成「这页很轻」
-    return 0;
-  }
-  budget.left -= 1;
-  if (typeof value === 'string') return value.length * 2;
-  if (value == null || typeof value === 'boolean') return 0;
-  if (typeof value === 'number') return 8;
-  if (Array.isArray(value)) {
-    let sum = 0;
-    for (const v of value) {
-      // 预算见底时**必须先置截断标志再退出**：否则「刚好用尽预算」的页会返回一个
-      // 偏小的有限值，被当成「这页很轻」→ 低估（正是要避免的方向）。
-      if (budget.left <= 0) {
-        budget.truncated = true;
-        break;
-      }
-      sum += estimateValueBytes(v, depth + 1, budget);
-    }
-    return sum;
-  }
-  if (typeof value === 'object') {
-    let sum = 0;
-    for (const v of Object.values(value as Record<string, unknown>)) {
-      if (budget.left <= 0) {
-        budget.truncated = true;
-        break;
-      }
-      sum += estimateValueBytes(v, depth + 1, budget);
-    }
-    return sum;
-  }
-  return 0;
-}
-
-/**
- * 由上一页的 limit 与实测体量推算下一页 limit：
- *  - 超目标 → 按 target/bytes 比例缩小（不设阻尼，尽快脱离危险区）。该比例值恒等于
- *    「按单条体量推导的地板」＝ floor(target ÷ 单条平均体量)，所以页大小**可以小到 1**：
- *    旧实现把结果硬夹在 ≥ 50，遇到「一条 1M 字符（≈2MB 估算）」的正文时算出 2 却被
- *    夹成 50 → 一页仍 ≈100MB 估算，按体量收敛直接被击穿。宁可往返多几次，不丢内容。
- *    实测体量为 Infinity（估算超预算）时同样收敛到最小页。
- *  - 未超 → 仅当「倍率放大后仍在安全余量内」才翻倍长回去，否则维持（避免横跳）；
- *  - 一律 ≤ PAGE_LIMIT_MAX 且 ≥ PAGE_LIMIT_ABS_MIN（永不为 0）。
- *  残留风险（已知、实测有界）：页大小只按**上一页**密度外推，若下一页落进明显更密的
- *  区域仍会超（本机 341 个真实会话最坏 ≈4.1× 目标）。要压到严格一倍以内需要按 offset
- *  分桶记密度，超出本波范围。
- */
-export function nextPageLimit(prevLimit: number, prevBytes: number): number {
-  // 输入只做有效值清理（≥1、≤上限）：账本里学到的 2 条页必须原样保留，
-  // 若在这里套名义地板，页大小会被顶回 50，等于自适应失效。
-  const prev = clampPageLimit(prevLimit, PAGE_LIMIT_ABS_MIN);
-  if (!(prevBytes > 0)) return prev;
-  if (prevBytes > PAGE_BYTES_TARGET) {
-    return clampPageLimit(Math.floor(prev * (PAGE_BYTES_TARGET / prevBytes)), perItemFloor(prev, prevBytes));
-  }
-  const scaled =
-    prevBytes * PAGE_GROWTH_FACTOR <= PAGE_BYTES_TARGET * PAGE_GROWTH_HEADROOM
-      ? prev * PAGE_GROWTH_FACTOR
-      : prev;
-  return clampPageLimit(scaled, PAGE_LIMIT_ABS_MIN);
-}
-
-/** 体量驱动收缩时的地板：目标体量 ÷ 本页实测**单条平均**体量 = 一页最多放几条才不超
- *  目标（允许低到 PAGE_LIMIT_ABS_MIN）。它与上面的比例值同源，显式写出来是为了让
- *  「地板按单条体量推导」这条口径在代码里可读，并在数值退化（0 / NaN / Infinity）时兜底。 */
-function perItemFloor(prevLimit: number, prevBytes: number): number {
-  const perItem = prevBytes / Math.max(PAGE_LIMIT_ABS_MIN, prevLimit);
-  if (!Number.isFinite(perItem) || perItem <= 0) return PAGE_LIMIT_ABS_MIN;
-  return Math.max(PAGE_LIMIT_ABS_MIN, Math.min(PAGE_LIMIT_MAX, Math.floor(PAGE_BYTES_TARGET / perItem)));
-}
-
-function clampPageLimit(n: number, floor: number = PAGE_LIMIT_ABS_MIN): number {
-  if (!Number.isFinite(n)) return PAGE_LIMIT_MAX;
-  const min = Math.max(PAGE_LIMIT_ABS_MIN, Math.min(PAGE_LIMIT_MAX, floor));
-  return Math.max(min, Math.min(PAGE_LIMIT_MAX, Math.floor(n)));
-}
-
-/** 会话级页大小账本（LRU 上限 50，与滚动位置缓存同量级；只存 number）。 */
-const PAGE_LIMIT_CACHE_MAX = 50;
-const pageLimitBySession = new Map<string, number>();
-
-/** 取本会话当前的自适应页大小：desired 是本次调用的语义上限（刷新窗 / 前插块 /
- *  整段加载各自不同），学习值只在其之下收敛。
- *  **账本为空（冷启动首访）时以 COLD_START_PAGE_LIMIT 为上限**：首拉没有体量证据，
- *  满页拉就是在最坏会话上吃一次重页（本机实测最坏尾部 500 条窗口 ≈ 25.4MiB），
- *  先拉保守的一页、由这一页的实测体量决定后续页大小。 */
-export function adaptivePageLimit(sessionId: string, desired: number): number {
-  const want = Math.max(PAGE_LIMIT_ABS_MIN, Math.floor(desired));
-  const learned = pageLimitBySession.get(sessionId);
-  const cap = learned == null ? COLD_START_PAGE_LIMIT : learned;
-  return Math.max(PAGE_LIMIT_ABS_MIN, Math.min(PAGE_LIMIT_MAX, want, cap));
-}
-
-/** 记录一页实测体量并更新本会话的页大小账本；返回估算体量（供测试与体量报告）。
- *  这一句同时是**冷启动的出口**：首拉（保守页）跑完后账本就有了值，
- *  后续页大小由实测体量接管（nextPageLimit 的翻倍长回）。 */
-export function learnPageBytes(sessionId: string, limitUsed: number, items: readonly unknown[]): number {
-  const bytes = estimateItemsBytes(items);
-  const next = nextPageLimit(limitUsed, bytes);
-  pageLimitBySession.delete(sessionId); // 重插以刷新 LRU
-  pageLimitBySession.set(sessionId, next);
-  if (pageLimitBySession.size > PAGE_LIMIT_CACHE_MAX) {
-    pageLimitBySession.delete(pageLimitBySession.keys().next().value!);
-  }
-  return bytes;
-}
-
-/**
- * 整段加载 / 历史前插共用的分页循环：从 missingStart 起按**自适应页大小**向前
- * 拉齐 [0, missingStart)，返回 oldest → newest 的完整前缀。
- *  - 页大小上限 pageCap（整段加载 = FULL_LOAD_PAGE）：体量大则每页更小，冷启动首拉
- *    则按 COLD_START_PAGE_LIMIT 保守起步 —— 往返次数变多，但一条不少，且
- *    「全部到齐才上屏」的语义不变（只是多几次往返）；
- *  - 任一页 total 与会话当前 total 不符（流式落盘 / undo）或返回空页 → 放弃本次快照
- *    返回 null，交给调用方按既有语义收口（尾部刷新的缺口回填会补上）；
- *  - shouldAbort 在每页前后各查一次（会话切换 / 卸载时立刻停手）。
- */
-/** 服务端 `session.getMessages` 的 limit 上限：**超出是 invalid_params 报错，不是 clamp**
- *  （见 rpcHandler 的 sessionGetMessages），所以「多取一条做锚点」必须自己守住 500。 */
-const GET_MESSAGES_LIMIT_MAX = 500;
-
-/** 带锚点校验的单页上限：锚点那条必须与页数据在**同一次**请求里取回（位置固定在
- *  `start + count`，分两次取会让锚点位置对不上），所以有锚点时单页给锚点留一条余量。
- *  凡是要走锚点校验的取数点，都必须用这个上限压自己的页长。 */
-export const OLDER_PAGE_MAX_WITH_ANCHOR = GET_MESSAGES_LIMIT_MAX - 1;
-
-/** 取「紧邻已知窗口上方的一页」，并用**锚点**校验它没有被前插顶偏。
- *
- *  为什么必须校验：`getMessages` 的 offset 从数组头算，只有**尾部追加**才不移位。
- *  而 `messageFold` 在活跃回合里会把迟到正文 `splice` 到未应答提问卡之前、把计划卡
- *  重挂到尾部 —— 那些路径让更早的下标整体右移，**同时 total 变大**，所以「只看 total
- *  单调（甚至只看变小）」会静默接受一批错位数据。旧口径 `total !== snap.total` 恰好
- *  能挡住它们，不能因为要治重试风暴就把这层保护一起丢掉。
- *
- *  锚点法**不增加往返**：本页多取一条，那一条必须恰好是紧随本页之后的已知消息。
- *
- *  @param start 本页起始全局下标
- *  @param count 本页条数
- *  @param anchorId 紧随本页之后那条消息的 id（= 全局面下标 `start + count`）；传
- *         undefined 表示调用方没有已知锚点（整段加载的首拉），此时退回严格口径
- *         「服务端 total 必须等于 expectTotal」——更保守但安全。
- *  @param expectTotal 严格口径下要求的服务端 total。
- */
-export async function fetchOlderPage(
+async function fetchOlderPageWithClient(
   sessionId: string,
   start: number,
   count: number,
   anchorId: string | undefined,
   expectTotal: number,
 ): Promise<{ items: RemoteMessage[]; total: number } | null> {
-  if (count < 1) return null;
-  const fetchPage = (offset: number, limit: number): Promise<{ total: number; items: RemoteMessage[] }> =>
-    client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset, limit }, 30_000);
-
-  // 锚点位置固定在 start + count，所以有锚点时 count 必须 ≤ OLDER_PAGE_MAX_WITH_ANCHOR。
-  // 调用方漏压就**显式拒绝**（返回 null，宁可见的失败）——**不要**静默退回严格口径：
-  // 那条口径在活跃回合里 total 每条消息都变，会退化成「恒失败 + 900ms 空转」，
-  // 正是本次修复要消灭的形态，而且不报错、只在长会话里表现为「加载更早消息」永不成功。
-  if (anchorId !== undefined) {
-    if (count > OLDER_PAGE_MAX_WITH_ANCHOR) return null;
-    const r = await fetchPage(start, count + 1); // 多取的最后一条就是锚点
-    const items = Array.isArray(r?.items) ? r.items : [];
-    if (items.length < count + 1 || items[count]!.id !== anchorId) return null;
-    return { items: items.slice(0, count), total: r.total };
-  }
-  // 无锚点（整段加载首拉）：严格口径 —— 只有 total 未变才认这批（含 undo 截断）。
-  const page = Math.min(count, GET_MESSAGES_LIMIT_MAX);
-  const r = await fetchPage(start, page);
-  const items = Array.isArray(r?.items) ? r.items : [];
-  if (items.length < page || r?.total !== expectTotal) return null;
-  return { items, total: r.total };
+  return rpcFetchOlderPage(client, sessionId, start, count, anchorId, expectTotal);
 }
 
-export async function fetchOlderRange(
+async function fetchOlderRangeWithClient(
   sessionId: string,
   missingStart: number,
   expectedTotal: number,
@@ -2258,105 +2017,23 @@ export async function fetchOlderRange(
   shouldAbort?: () => boolean,
   anchorId?: string,
 ): Promise<{ items: RemoteMessage[]; requests: number } | null> {
-  const prefix: RemoteMessage[] = [];
-  let cursor = Math.max(0, Math.floor(missingStart));
-  // 锚点沿页链传递：本页首条 = 上一页（更晚那段）的锚点。
-  let anchor = anchorId;
-  let requests = 0;
-  while (cursor > 0) {
-    if (shouldAbort?.()) return null;
-    // 单页上限按「有锚点」压（见 OLDER_PAGE_MAX_WITH_ANCHOR）：锚点要占同一请求里的
-    // 一个位置，且它在请求里的下标必须恰好等于 count，所以页长不能自己撑到 500。
-    const cap = Math.min(adaptivePageLimit(sessionId, pageCap), OLDER_PAGE_MAX_WITH_ANCHOR);
-    const offset = Math.max(0, cursor - cap);
-    const count = cursor - offset;
-    const page = await fetchOlderPage(sessionId, offset, count, anchor, expectedTotal);
-    if (shouldAbort?.()) return null;
-    requests += 1;
-    if (!page) return null; // 短页 / 锚点对不上（被前插顶偏）/ 无锚点时的 total 不符
-    // 按**实际返回条数**记账（不是请求数）：空页不记账（无从谈密度）。
-    learnPageBytes(sessionId, page.items.length, page.items);
-    prefix.splice(0, 0, ...page.items);
-    anchor = page.items[0]!.id;
-    // 按**实际收到**的条数推进游标（有锚点时为塞下锚点会少要一条）：若按请求的
-    // count 推进，被省掉的那一条就会成为永不回填的空洞。
-    cursor -= page.items.length;
-  }
-  return { items: prefix, requests };
+  return rpcFetchOlderRange(client, sessionId, missingStart, expectedTotal, pageCap, shouldAbort, anchorId);
 }
 
-// ------------------------------------------------------------- 页面级 RPC 辅助
-
-/** 尾部消息拉取：一次拉尾部 ≤400 条（服务端 clamp 500；total 更小则全量，
- *  绝大多数会话初次即拉全，无需翻页）。 */
-export async function loadTail(sessionId: string): Promise<{ total: number; items: RemoteMessage[] }> {
-  const TAIL = 400;
-  const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 1 }, 30_000);
-  const total = head.total;
-  if (total <= 0) return { total: 0, items: [] };
-  const tailCount = Math.min(TAIL, total);
-  const tail = await client.call<{ total: number; items: RemoteMessage[] }>(
-    'session.getMessages',
-    { sessionId, offset: total - tailCount, limit: tailCount },
-    30_000,
-  );
-  return { total, items: tail.items };
+async function loadTailWithClient(
+  sessionId: string,
+): Promise<{ total: number; items: RemoteMessage[] }> {
+  return rpcLoadTail(client, sessionId);
 }
 
-/** 尾部窗口拉取（渐进式首屏 / 刷新尾部共用）：新桌面用 session.getMessagesTail
- *  一次往返返回 total + 尾部；旧桌面（-32601）回退到两次 getMessages 拼装。
- *  limit 会被服务端 clamp 到 1..500。
- *  `adaptive` 开启时：本会话若已学到「一页多少条才不超目标体量」，本次 limit 会在
- *  其之下收敛，并按本页实测体量更新账本；**账本为空（冷启动首访）时首拉用保守页
- *  COLD_START_PAGE_LIMIT 起步**，不吃满页重页。首屏的 80 条（本来就小、求快）
- *  刻意不开（默认关），只在刷新窗 / 整段加载这类大页路径上开 —— 实测最坏尾部 80 条
- *  窗口 ≈3.09MiB（< 4MiB 目标），它是这里唯一不设防的路径，取舍见 SessionPage。 */
-export async function loadTailWindow(
+async function loadTailWindowWithClient(
   sessionId: string,
   limit: number,
   opts: { adaptive?: boolean } = {},
 ): Promise<{ total: number; items: RemoteMessage[] }> {
-  const adaptive = opts.adaptive === true;
-  const used = adaptive ? adaptivePageLimit(sessionId, limit) : Math.max(1, Math.min(500, Math.floor(limit)));
-  try {
-    const res = await client.call<{ total: number; items: RemoteMessage[] }>(
-      'session.getMessagesTail',
-      { sessionId, limit: used },
-      30_000,
-    );
-    const items = Array.isArray(res?.items) ? res.items : [];
-    const total = typeof res?.total === 'number' ? res.total : items.length;
-    if (adaptive) learnPageBytes(sessionId, items.length > 0 ? items.length : used, items);
-    return { total, items };
-  } catch (err) {
-    if (!(err instanceof RpcError) || err.code !== -32601) throw err;
-    const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 1 }, 30_000);
-    const total = head?.total ?? 0;
-    if (total <= 0) return { total: 0, items: [] };
-    const count = Math.min(used, total);
-    const tail = await client.call<{ total: number; items: RemoteMessage[] }>(
-      'session.getMessages',
-      { sessionId, offset: total - count, limit: count },
-      30_000,
-    );
-    const tailItems = Array.isArray(tail?.items) ? tail.items : [];
-    const tailTotal = typeof tail?.total === 'number' ? tail.total : tailItems.length;
-    if (tailTotal <= 0) return { total: 0, items: [] };
-    if (adaptive) learnPageBytes(sessionId, tailItems.length > 0 ? tailItems.length : count, tailItems);
-    if (tailTotal === total) return { total, items: tailItems };
-    // 两次 getMessages 之间会话又落了新消息：按 tail.total 重取一次真正尾部。
-    const count2 = Math.min(used, tail.total);
-    const tail2 = await client.call<{ total: number; items: RemoteMessage[] }>(
-      'session.getMessages',
-      { sessionId, offset: tail.total - count2, limit: count2 },
-      30_000,
-    );
-    const tail2Items = Array.isArray(tail2?.items) ? tail2.items : [];
-    const tail2Total = typeof tail2?.total === 'number' ? tail2.total : tail2Items.length;
-    return { total: tail2Total, items: tail2Items };
-  }
+  return rpcLoadTailWindow(client, sessionId, limit, opts);
 }
 
-export async function loadRuntime(sessionId: string): Promise<SessionRuntimeView> {
-  return client.call<SessionRuntimeView>('session.getRuntime', { sessionId }, 60_000);
+async function loadRuntimeWithClient(sessionId: string): Promise<SessionRuntimeView> {
+  return rpcLoadRuntime(client, sessionId);
 }

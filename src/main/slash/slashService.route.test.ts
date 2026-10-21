@@ -11,7 +11,7 @@
  * 兜底通道 —— 本文件同时给出「不支持者不得路由」的反例。
  */
 
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -83,8 +83,10 @@ describe('routeSlashPrompt · dsh 走命令注册表（不再当文本发）', (
     expect(route).toEqual({ type: 'command', name: 'u1feedback', args: 'hi' });
   });
 
-  it('引擎自解析斜杠的通道（claude/kimi/omp）仍原样透传，不受注册表影响', async () => {
-    for (const engine of ['claude', 'kimi', 'omp'] as const) {
+  it('引擎自解析斜杠的通道（claude/kimi/omp-rpc）仍原样透传，不受注册表影响', async () => {
+    // omp-rpc 与 omp 同一二进制同一解析器（available_commands_update 即自解析证据）——
+    // 若有人只按「老三家」写死透传名单，本循环对 omp-rpc 先红。
+    for (const engine of ['claude', 'kimi', 'omp-rpc'] as const) {
       expect(await routeSlashPrompt(join(FX, 'cwd'), engine, '/u1feedback hi', [FEEDBACK]), engine).toBeNull();
     }
   });
@@ -234,9 +236,91 @@ describe('routeSlashPrompt · 本地文件型命令优先于同名注册表项�
     });
   });
 
-  it('★ claude/kimi/omp：自解析引擎的命令仍原样透传（本地文件存在也不路由）', async () => {
-    for (const engine of ['claude', 'kimi', 'omp'] as const) {
+  it('★ claude/kimi/omp-rpc：自解析引擎的命令仍原样透传（本地文件存在也不路由）', async () => {
+    for (const engine of ['claude', 'kimi', 'omp-rpc'] as const) {
       expect(await routeSlashPrompt(join(FX, 'cwd-oc-local'), engine, `/${NAME} hi`, entry()), engine).toBeNull();
     }
+  });
+});
+
+/**
+ * 能力面路由的逐引擎行为钉死（`:516/:521` 换面判定后的长期守卫）。
+ *
+ * 判据全部走 `capabilityOf(engine, 'nativeSlashCommand' | 'nativeSkillPrompt')`
+ * 单一真源（契约 311）；本组把每个引擎的**实际出口**逐条钉死，防未来某引擎
+ * 声明面变化时静默改路由。
+ */
+describe('routeSlashPrompt · 能力面逐引擎行为钉死', () => {
+  /** 本组自建的同名样本（不依赖其它 describe 的 fixture，避免执行顺序耦合）。 */
+  const OC_LOCAL = 'u1ocface';
+  let prevCodexHome: string | undefined;
+
+  beforeAll(() => {
+    // ① opencode 本地文件型命令（项目级 `.opencode/commands/<name>.md`）。
+    const ocCwd = join(FX, 'cwd-oc-face');
+    mkdirSync(join(ocCwd, '.git'), { recursive: true });
+    mkdirSync(join(ocCwd, '.opencode', 'commands'), { recursive: true });
+    writeFileSync(
+      join(ocCwd, '.opencode', 'commands', `${OC_LOCAL}.md`),
+      '---\ndescription: local opencode command\n---\nLOCAL $ARGUMENTS\n',
+      'utf8',
+    );
+    // ② codex 的全局技能根 = `$CODEX_HOME/skills`（缺省 ~/.codex）；钉到 fixture 家目录，
+    // 防真实家目录里的同名技能让用例因果不可证。
+    prevCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = join(home.dir, '.codex');
+    mkdirSync(join(home.dir, '.codex', 'skills', 'u1codeskill'), { recursive: true });
+    writeFileSync(
+      join(home.dir, '.codex', 'skills', 'u1codeskill', 'SKILL.md'),
+      '---\nname: u1codeskill\ndescription: codex native skill\n---\nbody\n',
+      'utf8',
+    );
+  });
+
+  afterAll(() => {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+  });
+
+  it('★ opencode：本地文件型命令无注册表项时仍走 nativeSlashCommand 面派发（带 path）', async () => {
+    // 注册表为空 → 排除「注册表抢占」这条通道；命中只能来自本地命令分支的
+    // `nativeSlashCommand: native` 判定（声明 unsupported 的 codex 在下方走文本路由）。
+    const route = await routeSlashPrompt(join(FX, 'cwd-oc-face'), 'opencode', `/${OC_LOCAL} hi`, []);
+    expect(route).toMatchObject({ type: 'command', name: OC_LOCAL, args: 'hi' });
+    expect((route as { path?: string }).path).toBe(join(FX, 'cwd-oc-face', '.opencode', 'commands', `${OC_LOCAL}.md`));
+  });
+
+  it('★ codex：技能经 nativeSkillPrompt 面走原生注入（{type:"skill"}，不是读文件文本）', async () => {
+    const cwd = join(FX, 'cwd-codex-skill');
+    mkdirSync(join(cwd, '.git'), { recursive: true });
+    // must-hit：技能确实被扫到（否则 return null 可能只因扫描为空而恒真）。
+    expect((await listSlashItems(cwd, 'codex')).map((i) => `${i.kind}:${i.name}`)).toContain('skill:u1codeskill');
+    expect(await routeSlashPrompt(cwd, 'codex', '/u1codeskill hi')).toEqual({
+      type: 'skill',
+      name: 'u1codeskill',
+      path: join(home.dir, '.codex', 'skills', 'u1codeskill', 'SKILL.md'),
+      args: 'hi',
+    });
+  });
+
+  it('★ dsh：注册表命中路径不变（无本地扫描根时只认 commands/list）', async () => {
+    expect(await listSlashItems(join(FX, 'cwd'), 'dsh')).toEqual([]);
+    expect(await routeSlashPrompt(join(FX, 'cwd'), 'dsh', '/u1feedback hi', [FEEDBACK])).toEqual({
+      type: 'command',
+      name: 'u1feedback',
+      args: 'hi',
+    });
+  });
+
+  it('★ 源码断言：两处判据必须走 capabilityOf 面（退回硬编码引擎名即红）', () => {
+    const src = readFileSync(join(process.cwd(), 'src/main/slash/slashService.ts'), 'utf8');
+    expect(src, 'nativeSlashCommand 面调用缺失').toContain("capabilityOf(engine, 'nativeSlashCommand')");
+    expect(src, 'nativeSkillPrompt 面调用缺失').toContain("capabilityOf(engine, 'nativeSkillPrompt')");
+    // 可失败性自检：把面调用换成硬编码形态后，同一判据必须不再命中。
+    const regressed = src
+      .replaceAll("capabilityOf(engine, 'nativeSlashCommand')", "engine === 'dsh'")
+      .replaceAll("capabilityOf(engine, 'nativeSkillPrompt')", "engine === 'codex'");
+    expect(regressed, '可失败性自检失效').not.toContain("capabilityOf(engine, 'nativeSlashCommand')");
+    expect(regressed, '可失败性自检失效').not.toContain("capabilityOf(engine, 'nativeSkillPrompt')");
   });
 });

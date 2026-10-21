@@ -6,7 +6,7 @@
  */
 import { spawn } from 'node:child_process';
 import type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow } from '@shared/types';
-import { resolveOmpCli } from '../engine/omp/resolveOmp';
+import { resolveOmpCli } from '../engine/ompShared/resolveOmp';
 import { log } from '../log/logger';
 
 const TTL_MS = 5 * 60_000;

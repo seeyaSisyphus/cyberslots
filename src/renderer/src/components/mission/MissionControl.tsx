@@ -386,6 +386,7 @@ export default function MissionControl(): JSX.Element {
       </div>
       {confirmStopAll && (
         <div
+          data-airspace-safe="mission-control-overlay"
           className="fixed inset-0 z-40 flex items-center justify-center bg-black/30"
           onClick={() => setConfirmStopAll(false)}
         >

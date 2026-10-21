@@ -1136,9 +1136,71 @@ function stripMisplacedOuterFence(text: string): string {
 }
 
 /**
+ * 形态 E：**粘在正文行尾的开栏**（`Let's verify git status after commit:```cmd`）。
+ *
+ * 事故原文（2026-10-18 会话 `5a704743…`，omp + gemini-3.8-flash，手机端截图
+ * 「历史对话的显示」）：模型把 16 处开栏粘在叙述行尾。CommonMark 不认这种
+ * 开栏 —— 紧随其后的裸闭栏被当成**新开栏**，全文围栏配对整体错位一格，
+ * 最终把「提交报告」整段吞进代码块（`analyzeFences` 显示 1095–1157 成一个块）。
+ * `hasUnclosedFence=false`、`repairStrayFence=UNCHANGED`，既有四支全部够不着。
+ *
+ * 修法：把「非空白正文 + 3+ 反引号/波浪线 + 合法语言标识」的粘尾行拆成两行
+ * （正文行 + 开栏行）。只插入换行，**不改任何字符内容、不动行内其余文本**。
+ * 生效闸门：拆分后必须**确实多配平一对**且未制造新的未闭合围栏 —— 行内提及
+ * （`use ```ts`，标记前有空白）与孤立示例保持原样。渲染期修复，不落库。
+ */
+const GLUED_OPENER_LINE_RE = /^(.*?)(`{3,}|~{3,})([A-Za-z0-9#+._-]{1,24})[ \t]*\r?$/;
+
+export function splitGluedFenceOpeners(text: string): string {
+  if (!text.includes('`') && !text.includes('~')) return text;
+  // 快速预筛：没有任何「正文 + 3+ 围栏 + 语言标识」行时零成本早退。
+  if (!/^.*?(`{3,}|~{3,})[A-Za-z0-9#+._-]{1,24}[ \t]*\r?$/m.test(text)) return text;
+  const before = analyzeFences(text);
+  let current = text;
+  let changed = 0;
+  // 逐次拆分并重扫：粘尾开栏会让紧随的围栏配对整体错位，后续粘尾行可能因此
+  // 落进「代码块内」而被误跳过；每拆一处就重算一次配对，才能逐个扶正。
+  for (let round = 0; round < 64; round++) {
+    const analysis = analyzeFences(current);
+    const lines = current.split('\n');
+    let found = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (analysis.codeLines.has(i)) continue;
+      const line = lines[i]!;
+      if (FENCE_LINE_RE.test(line)) continue;
+      const m = GLUED_OPENER_LINE_RE.exec(line);
+      if (!m) continue;
+      const prefix = m[1] ?? '';
+      // 标记前必须是紧贴的非空白正文（行内提及通常带空格）；info 必须是合法语言标识。
+      if (!prefix || /\s$/.test(prefix)) continue;
+      if (!LANG_TAG_RE.test(m[3]!)) continue;
+      found = i;
+      break;
+    }
+    if (found < 0) break;
+    const line = lines[found]!;
+    const cr = line.endsWith('\r') ? '\r' : '';
+    const body = cr ? line.slice(0, -1) : line;
+    const m = GLUED_OPENER_LINE_RE.exec(body)!;
+    lines[found] = `${m[1]}${cr}\n${m[2]}${m[3]}${cr}`;
+    current = lines.join('\n');
+    changed += 1;
+  }
+  if (changed === 0) return text;
+  const after = analyzeFences(current);
+  // 只在「确实多配平一对」且未制造新未闭合围栏时生效：行内提及/孤立示例保持原文。
+  if (after.pairs.length <= before.pairs.length) return text;
+  if (after.unpaired.length > before.unpaired.length) return text;
+  return current;
+}
+
+/**
  * 渲染输入归一（**唯一入口**，双端渲染壳消费）。
  *
- * 四支合流（顺序不可换）：
+ * 五支合流（顺序不可换）：
+ *  - **支⓪⁰ 粘尾开栏（形态 E）**：`splitGluedFenceOpeners` —— 正文行尾粘着的
+ *    ```` ```cmd ```` 先拆成独立开栏行；不先做这一步，后续 `analyzeFences`
+ *    会把紧随的裸闭栏误当开栏，整段报告被吞进代码块（2026-10-18 手机端事故）。
  *  - **支⓪ 工具调用回执围栏（形态 C）**：`stripToolCallEchoFences` —— info 命中
  *    `call:<api>{` 签名且存在收尾令牌 → 摘围栏、块体归位正文。**必须排在支① 之前**：
  *    该形态的开栏常未配对/闭栏双写，旧口径对它要么不动手（bogusInfo 分支的 ③ 要求
@@ -1177,12 +1239,20 @@ export function normalizeMarkdownForRender(text: string, ctx?: MdFenceContext): 
     ...base,
   });
 
+  // 支⓪⁰ 粘尾开栏（形态 E）：必须最先做 —— CommonMark 不认「正文```cmd」，
+  // 不先拆开，紧随的裸闭栏会被当成新开栏，后续全部配对整体错位一格。
+  const gluedFixed = splitGluedFenceOpeners(text);
+  let changed = gluedFixed !== text;
+  if (changed) emitFenceEvent(ev('normalize', 0, 0, 'glued-opener'));
+
   // 支⓪ 工具调用回执围栏（形态 C）：info 命中 `call:<api>{` 签名 → 摘围栏、块体归位
   // 正文。必须在支① 之前 —— 该形态的闭栏常粘在块体末行尾部（双写），旧口径的
   // bogusInfo 分支要求「尾部有 ATX/表格」才动手，diff 回执形态两条都不满足。
-  const stripped = stripToolCallEchoFences(text);
-  let changed = stripped !== text;
-  if (changed) emitFenceEvent(ev('normalize', 0, text.length - stripped.length, 'call-echo'));
+  const stripped = stripToolCallEchoFences(gluedFixed);
+  if (stripped !== gluedFixed) {
+    changed = true;
+    emitFenceEvent(ev('normalize', 0, gluedFixed.length - stripped.length, 'call-echo'));
+  }
 
   // 支⓪′ 错位外层围栏（形态 D）：必须在支① 之前 —— 支① 会先摘掉尾部未配对围栏、
   // 破坏内层重配（本形态依赖「一个都不许先摘」）。只摘那一个 bogus 开栏。

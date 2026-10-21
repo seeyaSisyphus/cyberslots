@@ -54,7 +54,7 @@ function seedSession(status: SessionSummary['status']): void {
     sessions: [
       {
         id: SID,
-        engine: 'omp',
+        engine: 'omp-rpc',
         title: 'Working 尾行测试',
         status,
         updatedAt: Date.now(),

@@ -19,6 +19,7 @@ import { useT } from '../i18n';
 import { useWebPermissionStore } from '../store/webPermissionStore';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
+import OverlaySurface from './OverlaySurface';
 
 type PermIcon = ComponentType<{ size?: number | string; className?: string }>;
 
@@ -55,8 +56,11 @@ export default function WebPermissionDialog(): JSX.Element | null {
   const knownTitles = ['openExternal', 'geolocation', 'notifications', 'media', 'pointerLock', 'fullscreen'];
 
   return (
-    <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      source="web.permission"
+      className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       onClick={close}
     >
       <div
@@ -141,6 +145,6 @@ export default function WebPermissionDialog(): JSX.Element | null {
           </button>
         </div>
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

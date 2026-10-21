@@ -13,6 +13,7 @@ import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, Messag
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
+import { useAirspaceLayer } from '../store/airspaceStore';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
@@ -140,6 +141,8 @@ export default function ScheduledView(): JSX.Element | null {
     }
   });
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  // airspace：整页定时任务管理弹窗；view 类 reason 不渲染提示。
+  useAirspaceLayer(mounted, 'view', 'view.scheduled');
 
   if (!mounted) return null;
   // 「查看本会话定时任务」：列表只显示绑定到该会话的任务（无任务也弹窗，空态告知）。
@@ -199,6 +202,7 @@ export default function ScheduledView(): JSX.Element | null {
 
   return (
     <div
+      data-airspace-safe="scheduled-view-overlay"
       className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       /* 新建/编辑表单打开时点击空白处不关闭 — 防止误触丢失填了一半的内容（列表态无内容损失，保留点空白关闭） */
       onClick={editing ? undefined : close}

@@ -30,7 +30,7 @@ import { join, relative } from 'node:path';
 import ts from 'typescript';
 
 const PKG_ROOT = join(import.meta.dirname, '..');
-const SCAN_ROOTS = ['src/renderer/src'];
+const SCAN_ROOTS = ['src/renderer/src', 'src/shared-ui'];
 const FILE_RE = /\.tsx$/;
 /** 不计入的标签：title 承担无障碍名称而非悬浮提示。 */
 const A11Y_TITLE_TAGS = new Set(['iframe', 'input', 'textarea', 'select']);
@@ -131,7 +131,7 @@ const NATIVE_PICKER_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 
 const NATIVE_DIALOG_MEMBERS = new Set(['confirm', 'alert', 'prompt']);
 
 /** U3 扫描面：与 U2 同（渲染层 + 手机端）。 */
-const U3_SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];
+const U3_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];
 
 /**
  * 扫 `window.confirm/alert/prompt` 调用（含裸 `confirm(...)` 简写 —— 渲染层里裸调
@@ -175,7 +175,7 @@ function loadU3Sources() {
 }
 
 /** U2 扫描面：渲染层 + 手机端（U1 的 title 规则刻意不含手机端，故单独一份）。 */
-const U2_SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];
+const U2_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];
 
 export function findNativeControls(sources) {
   const hits = [];
@@ -234,7 +234,7 @@ function loadU2Sources() {
  *   去掉 leading-none，改用 leading-[1.2] / leading-tight / 自然行高；
  *   垂直居中一律由外层 flex items-center 承担，严禁用 leading-none 调对齐。
  */
-const U4_SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];
+const U4_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];
 
 export function findDescenderClips(sources) {
   const hits = [];

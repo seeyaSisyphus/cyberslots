@@ -31,7 +31,7 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
       racerB: { engine: 'kimi', modelId: 'k3' },
       judge: { engine: 'codex', modelId: 'gpt-5' },
       builder: { engine: 'codex', modelId: 'gpt-5' },
-      auditor: { engine: 'omp', modelId: 'deepseek' },
+      auditor: { engine: 'omp-rpc', modelId: 'deepseek' },
     },
     stage: 'planning',
     sessions: { racerA: 'sA', racerB: 'sB' },

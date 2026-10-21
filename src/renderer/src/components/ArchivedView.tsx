@@ -39,6 +39,7 @@ import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { timeAgo } from '@shared/format';
 import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
 import { useChatStore } from '../store/chatStore';
+import { useAirspaceLayer } from '../store/airspaceStore';
 import { useT } from '../i18n';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ENGINE_SHORT_LABELS } from './EngineIcon';
@@ -470,6 +471,8 @@ export default function ArchivedView(): JSX.Element | null {
   const confirmTransition = useOverlayTransition(confirmOpen, MOTION_MODAL);
   const clearAllConfirmTransition = useOverlayTransition(clearAllConfirmOpen, MOTION_MODAL);
   const batchConfirmTransition = useOverlayTransition(batchDeleteConfirmOpen, MOTION_MODAL);
+  // airspace：归档管理整页弹窗（含其确认层）；view 类 reason 不渲染提示。
+  useAirspaceLayer(mounted, 'view', 'view.archived');
 
   if (!mounted) return null;
 
@@ -566,7 +569,7 @@ export default function ArchivedView(): JSX.Element | null {
   return (
     <>
       {createPortal(
-        <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+        <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
           {/* 固定 80vh 高（不用 max-h）——搜索/过滤时结果数变化不再引起弹窗高度跳动；
               列表区 flex-1 吸收剩余空间自行滚动。
               编辑/输入类弹窗：遮罩不挂 click-outside，只有关闭按钮 / Esc 可关。 */}
@@ -1046,7 +1049,7 @@ export default function ArchivedView(): JSX.Element | null {
       )}
       {clearAllConfirmTransition.mounted &&
         createPortal(
-          <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${clearAllConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${clearAllConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
               className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${clearAllConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
@@ -1088,7 +1091,7 @@ export default function ArchivedView(): JSX.Element | null {
         )}
       {confirmTransition.mounted &&
         createPortal(
-          <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
               className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
@@ -1154,7 +1157,7 @@ export default function ArchivedView(): JSX.Element | null {
         )}
       {batchConfirmTransition.mounted &&
         createPortal(
-          <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${batchConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${batchConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
               className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${batchConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >

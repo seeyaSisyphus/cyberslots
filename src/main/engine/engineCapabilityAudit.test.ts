@@ -5,7 +5,7 @@
  *
  * `nativeSlashCommand` 问的是「能不能把命令**派发**进引擎」（`adapter.command` 方法存在性），
  * 本面问的是「能不能**读到引擎的命令目录**」（注册表/目录可读性）—— 两者正交：dsh/opencode
- * 两个都 native；omp/claude/kimi 有目录但没有 `command()` 派发面；codex/agy 两者都无。
+ * 两个都 native；omp-rpc/claude/kimi 有目录但没有 `command()` 派发面；codex/agy 两者都无。
  * 本面存在的理由正是契约 282：「引擎无此能力」的结论必须靠**探针**区分「协议没有」与
  * 「本端没读」——`refreshCommands` 缺失可能是引擎不提供目录，也可能是本端漏接线，
  * 二者都必须落到可执行锚点上，而不是靠注释或引擎名分支（契约 311）。
@@ -14,7 +14,7 @@
  *
  *   ① **审计接缝**：`FACE_ADAPTER_MEMBER.commandCatalog = 'refreshCommands'` —— 声明 native
  *      的引擎实例必须真有目录读取方法（缺失即 `DECLARED_NATIVE_WITHOUT_IMPL`）；
- *   ② **探针锚点**：native/emulated 各格的 anchor 逐条落在本文件（omp/claude/kimi 的推送/
+ *   ② **探针锚点**：native/emulated 各格的 anchor 逐条落在本文件（omp-rpc/claude/kimi 的推送/
  *      合成路径用真适配器 + 帧喂入证明「目录确实产出同一归一化结果」；负锚点证明它们**没有**
  *      原生拉取方法）；
  *   ③ **能红**：面未登记（`undefined`）/ 声明被改回 unsupported（实现仍在）/ 实现被摘掉，
@@ -36,7 +36,6 @@ import { DshAdapter } from './dsh/DshAdapter';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import type { EngineAdapter } from './EngineAdapter';
 import { KimiKapAdapter } from './kimi/KimiKapAdapter';
-import { OmpAdapter } from './omp/OmpAdapter';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 
 // compatAudit / logger 顶层 import electron 的 `app`（审计与日志的落盘根）。本文件不验落盘，
@@ -52,7 +51,7 @@ afterAll(() => {
 });
 
 const FACE = 'commandCatalog' as const;
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
 
 /** `commands.update` 的载荷（本面对外归一形状 = `SlashCommandInfo[]`）。 */
 const catalogsOf = (events: EngineEvent[]): SlashCommandInfo[][] =>
@@ -85,10 +84,6 @@ function makeDsh(): DshAdapter {
 
 function makeOpencode(events: EngineEvent[]): OpencodeAdapter {
   return new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, {} as never, {} as never, (e) => events.push(e));
-}
-
-function makeOmp(events: EngineEvent[]): OmpAdapter {
-  return new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
 }
 
 function makeClaude(events: EngineEvent[]): ClaudeAdapter {
@@ -249,20 +244,6 @@ describe('commandCatalog · native 探针（引擎协议有目录读取端点）
 // ---------------------------------------------------------------- ③ emulated 路径 + 负锚点
 
 describe('commandCatalog · emulated 路径锚点（推送 / 合成，产物同一归一形状）', () => {
-  it('★ omp 命令目录路径：available_commands_update → commands.update', () => {
-    const events: EngineEvent[] = [];
-    const omp = makeOmp(events);
-    (omp as unknown as { onSessionUpdate: (n: unknown) => void }).onSessionUpdate({
-      update: {
-        sessionUpdate: 'available_commands_update',
-        availableCommands: [{ name: 'demo', description: 'd', input: { hint: 'h' } }],
-      },
-    });
-    const catalogs = catalogsOf(events);
-    expect(catalogs).toHaveLength(1);
-    expect(catalogs[0]!.map((c) => c.name)).toEqual(['demo']);
-  });
-
   it('★ claude 命令目录路径：init.slash_commands → commands.update', () => {
     const events: EngineEvent[] = [];
     const claude = makeClaude(events);
@@ -307,11 +288,6 @@ describe('commandCatalog · 负锚点（emulated 引擎不得有原生拉取方�
   it('★ kimi 负锚点：不实现 refreshCommands（目录由会话技能端点 + 本端合成）', () => {
     expect(capabilityOf('kimi', FACE)?.state).toBe('emulated');
     expect(hasPullMethod(makeKimi([]))).toBe(false);
-  });
-
-  it('★ omp 负锚点：不实现 refreshCommands（目录由服务端 available_commands_update 推送）', () => {
-    expect(capabilityOf('omp', FACE)?.state).toBe('emulated');
-    expect(hasPullMethod(makeOmp([]))).toBe(false);
   });
 
   it('★ claude 负锚点：不实现 refreshCommands（目录随 init 的 slash_commands 携带）', () => {

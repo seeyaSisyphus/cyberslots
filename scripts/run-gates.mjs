@@ -49,7 +49,7 @@ const GATES = {
     args: ['node_modules/typescript/bin/tsc', '--noEmit', '-p', 'tsconfig.node.json', '--composite', 'false'],
   },
   'typecheck:web': {
-    label: '类型检查 web + hooks/reuse/ui/agents-md/notes 守卫',
+    label: '类型检查 web + hooks/airspace/reuse/ui/agents-md/notes 守卫',
     cmd: 'npm',
     args: ['run', 'typecheck:web'],
     needs: ['typecheck'],
@@ -88,6 +88,21 @@ const GATES = {
     label: '条件 hook 守卫自检（return 之后 / 条件块 / 短路与三元表达式）',
     cmd: process.execPath,
     args: ['scripts/hooks-guard.mjs', '--selftest'],
+  },
+  'reuse:selftest': {
+    label: '跨端复用门禁自检（R1-R7）',
+    cmd: process.execPath,
+    args: ['scripts/check-reuse.mjs', '--selftest'],
+  },
+  'airspace:selftest': {
+    label: 'airspace 静态守卫自检（fixed inset-0 / body portal / 棘轮 / allowlist / 空扫描面）',
+    cmd: process.execPath,
+    args: ['scripts/airspace-guard.mjs', '--selftest'],
+  },
+  'airspace:allowlist': {
+    label: 'airspace allowlist 失效检查（声明规则一条都没命中即红）',
+    cmd: process.execPath,
+    args: ['scripts/airspace-guard.mjs', '--check-allowlist'],
   },
   'scope:selftest': {
     label: '改动面声明门禁自检（会话隔离 / 匹配器 / 基线过滤）',
@@ -152,6 +167,9 @@ const AGGREGATES = {
     'artifacts:selftest',
     'notes:selftest',
     'hooks:selftest',
+    'reuse:selftest',
+    'airspace:selftest',
+    'airspace:allowlist',
     'scope:selftest',
     'test-policy',
     'test-policy:selftest',

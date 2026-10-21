@@ -12,6 +12,7 @@ import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
+import { log } from '../log/logger';
 import { RemoteService, type RemoteServiceDeps } from './remoteService';
 import { LanRelayService } from './lanRelay';
 
@@ -19,19 +20,83 @@ export { registerRemoteIpc } from './remoteIpc';
 export { isSecretStorageAvailable } from './secretStore';
 export type { RemoteService };
 
-export function initRemoteService(
-  deps: RemoteServiceDeps & {
-    settings: SettingsStore;
-    sessions: SessionManager;
-    notifications: NotificationCenter;
-    cron: CronService;
-    getMainWindow: () => BrowserWindow | undefined;
-  },
-): RemoteService {
+const SCOPE = 'remote.init';
+
+type RemoteInitDeps = RemoteServiceDeps & {
+  settings: SettingsStore;
+  sessions: SessionManager;
+  notifications: NotificationCenter;
+  cron: CronService;
+  getMainWindow: () => BrowserWindow | undefined;
+};
+
+/** LanRelay 的异步失败链会走 onStateChange -> syncLegs；异常若逃逸到异步回调，
+ *  initRemoteSafely 的同步 try/catch 捕获不到，会变成 unhandledRejection。 */
+function safeSyncLegs(svc: RemoteService): () => void {
+  return () => {
+    try {
+      svc.syncLegs();
+    } catch (err) {
+      log.warn(SCOPE, 'lan relay state change failed', undefined, err);
+    }
+  };
+}
+
+export function initRemoteService(deps: RemoteInitDeps): RemoteService {
   const service = new RemoteService(deps, deps.getMainWindow);
   // 内置局域网中继（多归本机腿）：状态变化直接驱动腿对账（syncLegs 内含 pushStatus）。
-  const lanRelay = new LanRelayService({ settings: deps.settings, onStateChange: () => service.syncLegs() });
+  const lanRelay = new LanRelayService({ settings: deps.settings, onStateChange: safeSyncLegs(service) });
   service.setLanRelay(lanRelay);
   lanRelay.sync();
   return service;
+}
+
+/**
+ * 容错版远程子系统组装：任何阶段失败都不向启动链抛出，失败时返回 undefined。
+ *
+ * 与 initRemoteService 的区别只在失败语义：后者保留「失败即抛」的严格契约
+ * （供需要显式感知失败的调用方/既有测试使用），本函数供桌面入口使用 ——
+ * 远程只是可选能力，它挂掉不能拖垮窗口、IPC 注册、定时任务与托盘。
+ *
+ * 失败处理：
+ *  - RemoteService 构造成功后、LanRelay 阶段失败：先 dispose 已构造的 service
+ *    （摘除 terminal tap / cron 订阅 / deviceMonitor / powerMonitor / hub 定时器），
+ *    再记录并回调；dispose 自身抛错只留痕。
+ *  - RemoteService 构造中途抛错：没有可 dispose 的实例；构造期已注册的 terminal tap
+ *    可幂等清掉（`deps.terminal?.setRemoteTap(undefined)`），cron / deviceMonitor /
+ *    powerMonitor / hub 订阅仍无法回收，属有界泄漏 —— 如实记录，不宣称「干净隔离」。
+ *  - onError 自身抛错被吞掉并记录，绝不影响返回值与启动链。
+ */
+export function initRemoteSafely(deps: RemoteInitDeps, onError: (err: unknown) => void): RemoteService | undefined {
+  let service: RemoteService | undefined;
+  try {
+    const svc = new RemoteService(deps, deps.getMainWindow);
+    service = svc;
+    const lanRelay = new LanRelayService({ settings: deps.settings, onStateChange: safeSyncLegs(svc) });
+    svc.setLanRelay(lanRelay);
+    lanRelay.sync();
+    return svc;
+  } catch (err) {
+    if (service) {
+      try {
+        service.dispose();
+      } catch (disposeErr) {
+        log.warn(SCOPE, 'dispose after failed remote init threw', undefined, disposeErr);
+      }
+    } else {
+      // 构造中途抛错：terminal tap 可能已注册，幂等清掉；其余订阅无法回收。
+      try {
+        deps.terminal?.setRemoteTap(undefined);
+      } catch (tapErr) {
+        log.warn(SCOPE, 'clear terminal tap after failed remote init threw', undefined, tapErr);
+      }
+    }
+    log.warn(SCOPE, 'remote init failed; continuing without remote', undefined, err);
+    try {
+      onError(err);
+    } catch (cbErr) {
+      log.warn(SCOPE, 'remote init onError callback threw', undefined, cbErr);
+    }
+    return undefined;
+  }
 }

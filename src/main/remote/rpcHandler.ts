@@ -22,8 +22,10 @@ import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapsh
   TurnUsageCostRequest,
   WorkflowAgentTranscript,
   TowerInboxView,
+  TowerSnapshot,
 } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import { extractFileChips } from '@shared/fileChips';
@@ -90,10 +92,10 @@ import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
-import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
+import { SIDECHAT_GUARD, sidechatIsolation, sidechatNeedsGuard } from '@shared/sidechat';
 import { sanitizeKimiSubagentModel, type SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
-import { fetchOmpCatalogCached } from '../engine/omp/resolveOmp';
+import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import { assertFsEditAllowed } from '../fs/guard';
@@ -115,7 +117,7 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
 import type { WebPushService } from './webPushService';
 import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
-import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, writeFileChecked } from '../fs/fsService';
+import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, resolveWorkspaceFileInRoots, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots, listStart } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, remoteFsKey, resolveSessionFs, sessionRootsOf } from './remoteFs';
@@ -550,7 +552,7 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   // **不在这里合并** —— 合并真源是 @shared/remote 的 `resolveHiddenModelsDeltaPatch`
   //（与桌面 IPC.settingsSet 同一份实现），由调用方对**权威当前值**应用；
   // sanitize 里看不到「合并基准」，预合并一次会让两处实现分叉。
-  for (const key of ['opencodeHiddenModelsDelta', 'ompHiddenModelsDelta', 'ompRpcHiddenModelsDelta'] as const) {
+  for (const key of ['opencodeHiddenModelsDelta', 'ompRpcHiddenModelsDelta'] as const) {
     const raw = p[key];
     if (raw === undefined) continue;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -646,8 +648,7 @@ const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
   kimi: false,
   codex: true,
   opencode: true,
-  omp: true,
-  // omp-rpc 与 omp 同一模型目录（`fetchOmpCatalogCached`）→ 展示名同源可得。
+  // omp-rpc 的模型目录来自 `fetchOmpCatalogCached` → 展示名同源可得。
   'omp-rpc': true,
   antigravity: false,
   claude: false,
@@ -749,7 +750,7 @@ function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promi
 function defaultEffortsFor(engine: EngineId): string[] {
   if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
   if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
-  if (engine === 'omp' || engine === 'omp-rpc') return ['off', 'auto'];
+  if (engine === 'omp-rpc') return ['off', 'auto'];
   return [];
 }
 
@@ -760,8 +761,6 @@ function availabilityFromSnap(settings: SettingsStore, snap: EngineConfigsSnapsh
     kimi: snap.kimi.exists,
     codex: snap.codex.exists,
     opencode: snap.opencode.installed,
-    omp: snap.omp.installed,
-    // 与 omp 同一二进制同一安装读数（见 EngineConfigsSnapshot 的同源说明）。
     'omp-rpc': snap['omp-rpc'].installed,
     antigravity: snap.antigravity.installed,
     claude: snap.claude.installed,
@@ -928,7 +927,7 @@ export class RpcHandler {
     const ompRaw = fetchOmpCatalogCached(force);
     const dshRaw = this.deps.dshCatalog ? this.deps.dshCatalog.get(force) : null;
     const ocP = ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null);
-    const ompP = settleSegment(ompRaw, 0, 'omp');
+    const ompP = settleSegment(ompRaw, 0, 'omp-rpc');
     const dshP = dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null);
     const [ocCatalog, ompCatalog, dshCatalog] = await Promise.all([ocP, ompP, dshP]);
     // 被放弃的段：结果非 null 说明它是**自己**落地的（含失败值），无需自愈回调；
@@ -945,15 +944,13 @@ export class RpcHandler {
     //  - 真实空目录（无 error、models 为空）→ 可用，如实表达「确实没有」。
     const segUsable = (engine: EngineId): boolean => {
       if (engine === 'opencode') return !!ocCatalog && !ocCatalog.error;
-      // omp-rpc 与 omp 共用同一目录段（同一次拉取的 ompCatalog）。
-      if (engine === 'omp' || engine === 'omp-rpc') return !!ompCatalog && !ompCatalog.error;
+      // omp-rpc 的目录段（同一次拉取的 ompCatalog）。
+      if (engine === 'omp-rpc') return !!ompCatalog && !ompCatalog.error;
       if (engine === 'dsh') return !!dshCatalog && (!dshCatalog.error || (dshCatalog.presets?.length ?? 0) > 0);
       return true;
     };
       const settings = this.deps.settings.get();
       const hidden = new Set(settings.opencodeHiddenModels ?? []);
-      const ompHidden = new Set(settings.ompHiddenModels ?? []);
-      // omp-rpc 的黑名单**独立于** omp（两栏各管各的）：同一条目录、两份黑名单。
       const ompRpcHidden = new Set(settings.ompRpcHiddenModels ?? []);
       const agyHidden = new Set(settings.antigravityHiddenModels ?? []);
       const out: RemoteEngineSettingsCatalog = {};
@@ -978,14 +975,8 @@ export class RpcHandler {
         models = (ocCatalog?.models ?? [])
           .filter((m) => !hidden.has(m.slug))
           .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? []));
-      } else if (engine === 'omp') {
-        models = (ompCatalog?.models ?? [])
-          .filter((m) => !ompHidden.has(m.slug))
-          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto']));
       } else if (engine === 'omp-rpc') {
-        // 同一份 omp 目录（同二进制、同 `omp models --json`），但黑名单是**自己那一栏**
-        // 的 `ompRpcHiddenModels` —— 与 omp 的 `ompHiddenModels` 互不套用（跨引擎套用属
-        // 沉默耦合：用户以为只在 A 隐藏，B 也跟着变了；见 filterHiddenModels 同款说明）。
+        // 目录来自 `omp models --json`，黑名单是 `ompRpcHiddenModels`。
         models = (ompCatalog?.models ?? [])
           .filter((m) => !ompRpcHidden.has(m.slug))
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto']));
@@ -1037,7 +1028,7 @@ export class RpcHandler {
               },
             }
           : {}),
-        ...(engine === 'omp' || engine === 'omp-rpc'
+        ...(engine === 'omp-rpc'
           ? {
               visibility: {
                 rows: (ompCatalog?.models ?? []).map((m) => ({
@@ -1299,6 +1290,8 @@ export class RpcHandler {
         return this.sessionCancel(params);
       case 'session.cancelSubagents':
         return this.sessionCancelSubagents(params);
+      case 'session.retryCancel':
+        return this.sessionRetryCancel(params);
       case 'session.compact':
         return this.sessionCompact(params);
       case 'session.warmUp':
@@ -1329,6 +1322,8 @@ export class RpcHandler {
         return this.sessionSetTower(params);
       case 'session.towerInbox':
         return this.sessionTowerInbox(params);
+      case 'session.towerSnapshot':
+        return this.sessionTowerSnapshot(params);
       case 'session.fork':
         return this.sessionFork(params);
       case 'session.forkToEngine':
@@ -2576,7 +2571,7 @@ export class RpcHandler {
     // 中途替换能力（goalLiveEdit，codex 线程级元数据与回合正交）：busy 也放行
     // 直发 —— 这是「替换原 goal 继续任务」而非排队等新 goal。不支持的引擎维持
     // 4009（手机转排队，回合结束后按 goal 补发）。投递在途/回退中仍一律拦截。
-    const liveEdit = meta.capabilities?.goalLiveEdit ?? meta.engine === 'codex';
+    const liveEdit = meta.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta.engine);
     if (!liveEdit && (meta.status === 'running' || meta.status === 'awaiting')) {
       throw new RemoteError(4009, 'busy');
     }
@@ -2893,6 +2888,17 @@ export class RpcHandler {
     return sessions.cancelSubagents(meta.id, raw as string[]);
   }
 
+  /** session.retryCancel — 取消回合级自动重试（客户端链或 omp-rpc 引擎内重试）。
+   *  与桌面取消按钮同一条主进程链路（SessionManager.cancelAutoRetry）；无在途
+   *  重试时 no-op。幂等：引擎侧已结束的重试由适配器 no-op 承接。 */
+  private async sessionRetryCancel(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    assertNotUndoing(sessions, meta);
+    sessions.cancelAutoRetry(meta.id);
+    return {};
+  }
+
   /** session.compact — 手机端主动触发上下文压缩（桌面 ContextRing 同款动作）。
    *  压缩是独立回合：running/awaiting 或投递在途时拒绝（与桌面按钮 busy 同口径）；
    *  starting 放行 —— SessionManager.compact 会等引擎启动完成后再执行 /compact。 */
@@ -2994,11 +3000,10 @@ export class RpcHandler {
       } else if (meta.engine === 'claude') {
         efforts = CLAUDE_EFFORTS;
         defaultEffort = 'max';
-      } else if (meta.engine === 'omp' || meta.engine === 'omp-rpc') {
+      } else if (meta.engine === 'omp-rpc') {
         // 启动后会推 thinking.update / thinking_level_changed（runtime 事件优先）；
-        // 启动/切模型前先按模型目录水合 off/auto + 精细档（omp 的 thinking[] 随模型
-        // 变化，见 SessionManager.engineEffortsFor），否则切模型后手机端只剩基础两档。
-        // omp-rpc 与 omp 同一目录源，engine 传实际引擎（账目归属不混记）。
+        // 启动/切模型前先按模型目录水合 off/auto + 精细档（thinking[] 随模型变化，
+        // 见 SessionManager.engineEffortsFor），否则切模型后手机端只剩基础两档。
         const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
         efforts = info?.efforts;
         defaultEffort = info?.defaultEffort;
@@ -3339,12 +3344,12 @@ export class RpcHandler {
   /**
    * 会话作用域的**相对路径解析**（只读入口专用）：AI 正文按工作区相对口径书写引用
    * （`tmp/a.html`），桌面端由 chatStore.resolveSessionFile → fs:resolve →
-   * resolveWorkspaceFile 解析成绝对路径后才进预览；手机端此前整段缺失，相对串直接
-   * 落到 fs.* 的绝对路径闸口（resolveSessionFs）→ 一律 path_not_absolute。
+   * resolveWorkspaceFileInRoots 解析成绝对路径后才进预览；手机端此前整段缺失，相对串
+   * 直接落到 fs.* 的绝对路径闸口（resolveSessionFs）→ 一律 path_not_absolute。
    *
-   * 解析语义**复用桌面唯一真源** `resolveWorkspaceFile`（相对先按 root 直拼、不中再
-   * 全树模糊定位），严禁在此另写第二套匹配逻辑；结果再过一次 resolveSessionFs 做
-   * 词法边界判定，保证「模糊命中」也绝不越出会话工作区。
+   * 解析语义**复用主进程唯一真源** `resolveWorkspaceFileInRoots`（全部会话根 +
+   * 根基名亲和 + 后缀/同名兜底），严禁在此另写第二套匹配逻辑；结果再过一次
+   * resolveSessionFs 做词法边界判定，保证「模糊命中」也绝不越出会话工作区。
    *
    * 只给**只读**入口用：写路径（fs.write）不做模糊解析 —— 启发式匹配出的目标不可
    * 作为写入对象（可能覆盖同名文件），保持「写必须由调用方给出确定绝对路径」。
@@ -3380,11 +3385,11 @@ export class RpcHandler {
     if (raw.includes('\0')) throw new RemoteError(-32602, 'invalid_params: path');
     const roots = sessionRootsOf(meta);
     if (roots.length === 0) throw new RemoteError(-32602, 'no_workspace');
-    for (const root of roots) {
-      const found = await resolveWorkspaceFile(root, raw);
-      // 命中即再走一次边界闸口（resolveWorkspaceFile 已限根内，这里是纵深防御）。
-      if (found) return resolveSessionFs(meta, found);
-    }
+    // 与桌面 fs:resolve 共用同一多根解析（含根基名亲和与同名歧义收敛），
+    // 严禁在此再写一套逐根循环 + 自己的兜底口径。
+    const hit = await resolveWorkspaceFileInRoots(roots, raw);
+    // 命中即再走一次边界闸口（解析器已限根内，这里是纵深防御）。
+    if (hit) return resolveSessionFs(meta, hit.path);
     // 失败必须带上**原始引用**：手机端此前只看到一句「在工作区内找不到该文件」，
     // 无从判断是「引用写错了 / 文件被删了」还是「解析功能又坏了」（实测困惑点）。
     // data 只放路径摘要（引用本身就是要展示给用户的那串，非正文/非 payload）。
@@ -3891,6 +3896,27 @@ export class RpcHandler {
     return sessions.towerInboxFor(meta.id);
   }
 
+  /**
+   * session.towerSnapshot — 手机端手动刷新塔看板（重读 `.tower/comms/state.json`）。
+   *
+   * **只读**：与 `session.towerInbox` 同一条边界 —— 不写盘、不动引擎状态。
+   * 与桌面 `session:tower-snapshot` IPC 复用同一个 `refreshTowerSnapshot`。
+   *
+   * `force` 是必需的：主进程只在**实质变化**时推 `tower.snapshot` 事件
+   * （`readAt` 刻意不进比较）。远端没有「IPC 返回值就地回写」那种本地通道 ——
+   * 手机端只靠推送更新 runtime，不 force 就等于「用户点了刷新，主进程读过了，
+   * 但谁也没收到新 readAt」，年龄不动、看板不响（假死）。
+   * 手动刷新是**用户主动动作**，推一帧不构成噪声（自动触发点才需要去重）。
+   */
+  private async sessionTowerSnapshot(params: Record<string, unknown>): Promise<TowerSnapshot> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    const snap = await sessions.refreshTowerSnapshot(meta.id, { force: true });
+    // 会话在读盘期间被删：如实报错，绝不回一个编造的空快照。
+    if (!snap) throw new RemoteError(4004, 'session not found');
+    return snap;
+  }
+
   /** sidechat.open — 手机端打开（或复用）某会话的只读分支。幂等：同父已有活
    *  分支直接返回（每会话一个分支，移动端语义）；否则 fork 新分支并套用桌面
    *  同款规则（codex → plan 模式硬隔离；引擎默认 effort 优先于 fork 继承值，
@@ -3901,7 +3927,7 @@ export class RpcHandler {
     let meta = sessions.list().find((s) => s.sidechat && s.parentId === parent.id);
     if (!meta) {
       meta = await sessions.fork(parent.id, { sidechat: true });
-      if (meta.engine === 'codex') await sessions.setPlanMode(meta.id, true);
+      if (sidechatIsolation(meta.engine) === 'plan') await sessions.setPlanMode(meta.id, true);
       const engineDef = this.deps.settings.get().engineDefaults?.[meta.engine];
       if (engineDef?.effort) sessions.setEffort(meta.id, engineDef.effort);
       log.info(SCOPE, 'sidechat opened via remote', { sessionId: meta.id, parentId: parent.id });
@@ -4163,7 +4189,17 @@ export class RpcHandler {
     const svc = this.deps.skillService ?? new SkillService(this.deps.settings);
     let result: SkillProposalSaveResult;
     try {
-      result = await svc.saveProposal({ sessionId: meta.id, messageId, index, targets, proposal });
+      result = await svc.saveProposal({
+        sessionId: meta.id,
+        messageId,
+        index,
+        targets,
+        proposal,
+        // 发现技能就地改进：与 slash.list 同源的会话 cwd / engine / 额外根。
+        cwd: meta.cwd ?? '',
+        engine: meta.engine,
+        extraRoots: this.deps.sessions.extraRootsOf(meta.id),
+      });
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
       log.warn(SCOPE, 'skill proposal save threw', { sessionId: meta.id, messageId, index, error });

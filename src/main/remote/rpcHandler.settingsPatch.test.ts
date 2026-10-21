@@ -23,9 +23,8 @@ function settings(extra: Record<string, unknown> = {}): AppSettings {
     browserUse: { enabled: false, mode: 'managed' },
     errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },
     remote: { enabled: false, relayUrl: 'wss://relay.example', hostId: 'host', hostSecretEncrypted: 'x'.repeat(64), devices: [] },
-    // 三栏黑名单各自独立（opencode / omp / omp-rpc）：夹具给全三栏，「互不串写」类断言才有真实基准。
+    // 两栏黑名单各自独立（opencode / omp-rpc）：夹具给全两栏，「互不串写」类断言才有真实基准。
     opencodeHiddenModels: [],
-    ompHiddenModels: [],
     ompRpcHiddenModels: [],
     ...extra,
   } as unknown as AppSettings;
@@ -311,13 +310,6 @@ describe('settings.update — 模型展示黑名单增量写', () => {
     expect(current().opencodeHiddenModels).not.toBeUndefined();
   });
 
-  it('omp 与 opencode 各自独立，互不串写', async () => {
-    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['oc/x'] }));
-    await rpc.handle('settings.update', { ompHiddenModelsDelta: { add: ['omp/y'] } }, ctx);
-    expect(current().ompHiddenModels).toEqual(['omp/y']);
-    expect(current().opencodeHiddenModels).toEqual(['oc/x']);
-  });
-
   it('形状非法 → 整包拒绝（-32602）且不落库，不产生半截写入', async () => {
     for (const bad of ['a/x', ['a/x'], { add: 'a/x' }, { add: [42] }, { remove: [null] }]) {
       const { rpc, current } = harness(settings({ opencodeHiddenModels: ['keep/me'] }));
@@ -407,12 +399,11 @@ describe('settings.update — 模型展示黑名单增量写', () => {
     expect(current().ompRpcHiddenModels).not.toBeUndefined();
   });
 
-  it('★ 三栏互不串写：现改 omp-rpc 不动 opencode / omp 两栏（本设计的核心语义）', async () => {
-    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['omp/y'] }));
+  it('★ 两栏互不串写：改 omp-rpc 不动 opencode（本设计的核心语义）', async () => {
+    const { rpc, current } = harness(settings({ opencodeHiddenModels: ['oc/x'] }));
     await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['rpc/z'] } }, ctx);
     expect(current().ompRpcHiddenModels).toEqual(['rpc/z']);
     expect(current().opencodeHiddenModels, 'opencode 栏不得被 omp-rpc 的写牵连').toEqual(['oc/x']);
-    expect(current().ompHiddenModels, 'omp 栏不得被 omp-rpc 的写牵连').toEqual(['omp/y']);
   });
 
   it('★ omp-rpc delta 形状非法 → 整包拒绝（-32602）且不落库', async () => {

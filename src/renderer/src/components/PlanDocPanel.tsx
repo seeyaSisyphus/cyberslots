@@ -25,6 +25,7 @@ import {
   buildAnnotationList,
   clampedQuote,
   findTextRange,
+  planReviewCarriesNote,
   type PlanAnnotation,
   type PlanAnnotationHighlight as HighlightInfo,
   type PlanAnnotationPopup as PopupState,
@@ -278,7 +279,7 @@ export default function PlanDocPanel({
     //   claude → deny message；kimi → KAP approvals 的 feedback（引擎侧实测：feedback
     //   非空则不 stopTurn，把「User rejected the plan. Feedback: …」喂回同一回合继续修订）；
     //   dsh/opencode → 提问卡 custom / reject message。
-    const noteCarrier = engine === 'claude' || engine === 'kimi' || engine === 'dsh' || engine === 'opencode';
+    const noteCarrier = planReviewCarriesNote(engine);
     // 批注重审 = 否决当前计划稿（留在 plan 模式）+ 发批注。挂着的计划审批卡
     // 必须随作答结束 —— 不作答会一直占着待批弹层首位，新一轮审批卡到了也
     // 先展旧计划。卡与本面板同源（permission.request 的 body 即面板全文），
@@ -303,24 +304,6 @@ export default function PlanDocPanel({
           return;
         }
         await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId);
-        // omp 的 reject（Refine plan）= 同一回合继续修订，不会收尾 —— 必须显式中断，
-        // 否则补发 prompt 会与在途回合的适配器记账交叉（引擎侧会取消旧回合再起新的）。
-        if (engine === 'omp') {
-          try {
-            await window.cyberslots.sessionCancel(sessionId);
-          } catch {
-            /* 中断失败仍继续：引擎若已自行收尾，下面的等待会立即通过 */
-          }
-          // 等回合真正收尾（状态回落）再投递：cancel 是异步派单，立即 send 会与
-          // 旧回合的 finally 交叉（promptActive 记账被覆盖）。
-          const deadline = Date.now() + 20_000;
-          for (;;) {
-            const st = useChatStore.getState().sessions.find((m) => m.id === sessionId)?.status;
-            if (st !== 'running' && st !== 'awaiting' && st !== 'starting') break;
-            if (Date.now() > deadline) break;
-            await new Promise((r) => setTimeout(r, 300));
-          }
-        }
       }
       await store.sendPromptTo(sessionId, prompt);
       setAnnotations([]);

@@ -21,7 +21,6 @@ vi.mock('../config/engineConfigs', () => ({
     kimi: { providers: [] },
     codex: { catalogModels: [] },
     opencode: {},
-    omp: {},
     // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp-rpc': {},
     antigravity: {},
@@ -29,11 +28,11 @@ vi.mock('../config/engineConfigs', () => ({
     dsh: {},
   }),
 }));
-// omp 段桩（默认空）：omp 与 omp-rpc **共用同一次拉取**的这一份目录，
-// 两个引擎的「单向门 + 互不套用」用例都按需改写 `ompModels`。
+// omp-rpc 段桩（默认空）：oh-my-pi 的唯一接入形态（旧 ACP 壳已移除），
+// 「单向门 + 黑名单互不套用」用例都按需改写 `ompModels`。
 // 工厂只捕获 `ompModels` 的绑定（读发生在 async 调用时），故模块级 `let` 声明在其后也安全
 //（与同文件 `ocModels`、以及 rpcHandler.modelLabels.test.ts 的 `ompCatalog` 同一手法）。
-vi.mock('../engine/omp/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
+vi.mock('../engine/ompShared/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
 
 import type { RemoteEngineSettingsCatalog } from '@shared/remote';
 import type { AppSettings } from '@shared/types';
@@ -132,21 +131,20 @@ describe('engine.settingsCatalog — 模型展示管理面', () => {
 });
 
 /**
- * omp-rpc 的模型展示面 —— **与 omp 共用同一条目录，但黑名单各管各的**。
+ * omp-rpc 的模型展示面 —— 选择面/管理面都从 `ompCatalog` 派生。
  *
- * 两个引擎读的是同一份 `omp models --json`（同二进制），故选择面/管理面都从
- * `ompCatalog` 派生。但两栏黑名单**刻意不互相套用**：若把 omp-rpc 的过滤读成
- * `ompHiddenModels`（或少给一个 visibility 分支），就会出现「在 omp 隐藏、omp-rpc
- * 也跟着消失」的沉默耦合 —— 用户以为两栏独立，实际是同一个开关。下面三个用例
- * 分别钉死「单向门」「互不套用」「管理面裸展示名」这三条性质。
+ * 黑名单只认 `ompRpcHiddenModels`：若把过滤读成已移除的旧 ACP 键
+ * `ompHiddenModels`（或少给一个 visibility 分支），隐藏项就会在管理面消失
+ * （单向门）或与 opencode 栏串写。下面三个用例分别钉死「单向门」「与
+ * opencode 互不套用」「管理面裸展示名」这三条性质。
  */
-describe('engine.settingsCatalog — omp-rpc 模型展示面（与 omp 共用目录、黑名单独立）', () => {
+describe('engine.settingsCatalog — omp-rpc 模型展示面', () => {
   const two = () => [
     { slug: 'prov/x', provider: 'prov', providerName: 'Prov', modelID: 'x', displayName: 'Model X' },
     { slug: 'prov/y', provider: 'prov', providerName: 'Prov', modelID: 'y', displayName: 'Model Y' },
   ];
 
-  it('★ 被隐藏的模型：omp-rpc 选择面滤掉、管理面仍在（与 omp 同款单向门）', async () => {
+  it('★ 被隐藏的模型：omp-rpc 选择面滤掉、管理面仍在（单向门）', async () => {
     ompModels = two();
     const catalog = (await makeRpc({ ompRpcHiddenModels: ['prov/x'] } as never)
       .handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
@@ -155,26 +153,6 @@ describe('engine.settingsCatalog — omp-rpc 模型展示面（与 omp 共用目
     expect(catalog['omp-rpc']?.models.map((m) => m.value)).toEqual(['prov/y']);
     // 管理面：隐藏项**必须在**（否则一次隐藏就是单向门，再也点不回来）。
     expect(catalog['omp-rpc']?.visibility?.rows.map((r) => r.slug)).toEqual(['prov/x', 'prov/y']);
-  });
-
-  it('★ omp 与 omp-rpc 黑名单互相独立：隐藏一栏不牵动另一栏（两个方向都钉）', async () => {
-    ompModels = two();
-
-    // 方向一：隐藏 omp 的 prov/x → omp-rpc 的 models / visibility.rows **逐字不变**。
-    const hideOmp = (await makeRpc({ ompHiddenModels: ['prov/x'] } as never)
-      .handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
-    expect(hideOmp.omp?.models.map((m) => m.value), 'omp 侧按自己的黑名单过滤').toEqual(['prov/y']);
-    expect(hideOmp['omp-rpc']?.models.map((m) => m.value), 'omp-rpc 不得被 omp 的黑名单牵连').toEqual(['prov/x', 'prov/y']);
-    expect(hideOmp['omp-rpc']?.visibility?.rows.map((r) => r.slug)).toEqual(['prov/x', 'prov/y']);
-
-    // 方向二（反之亦然）：隐藏 omp-rpc 的 prov/x → omp 两侧逐字不变。
-    ompModels = two();
-    invalidateEngineSettingsCatalog();
-    const hideRpc = (await makeRpc({ ompRpcHiddenModels: ['prov/x'] } as never)
-      .handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
-    expect(hideRpc['omp-rpc']?.models.map((m) => m.value), 'omp-rpc 侧按自己的黑名单过滤').toEqual(['prov/y']);
-    expect(hideRpc.omp?.models.map((m) => m.value), 'omp 不得被 omp-rpc 的黑名单牵连').toEqual(['prov/x', 'prov/y']);
-    expect(hideRpc.omp?.visibility?.rows.map((r) => r.slug)).toEqual(['prov/x', 'prov/y']);
   });
 
   it('omp-rpc 管理面行是裸展示名与 provider 分组字段（不是选择面的预拼串）', async () => {

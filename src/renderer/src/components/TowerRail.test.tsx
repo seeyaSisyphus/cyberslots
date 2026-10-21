@@ -58,9 +58,10 @@ function mount(): { container: HTMLDivElement; root: Root } {
 }
 
 /** 置会话状态 + 开塔。`tower: true` 是行条可见的前提（`buildTowerRailView`）。 */
-function setSession(status: SessionStatus, extraUi: Record<string, unknown> = {}): void {
+function setSession(status: SessionStatus, extraUi: Record<string, unknown> = {}, lang?: 'zh' | 'en'): void {
+  const language = lang ?? useChatStore.getState().settings?.language ?? 'zh';
   useChatStore.setState({
-    settings: { language: 'zh' } as never,
+    settings: { language } as never,
     sessions: [{ id: SID, status } as never],
     ui: { [SID]: { tower: true, ...extraUi } } as never,
     dismissedTower: {},
@@ -263,5 +264,99 @@ describe('TowerRail · 看板滚动容器与滚动条间距（契约 357 与防�
     // 3. 溢出与防穿透控制
     expect(cls, '看板滚动容器必须使用 overflow-y-auto 单向纵向滚动').toContain('overflow-y-auto');
     expect(cls, '看板滚动容器必须使用 overscroll-contain 杜绝穿透到对话流').toContain('overscroll-contain');
+  });
+});
+
+describe('TowerRail · 底栏单行（新鲜度 + 刷新 + 动作）', () => {
+  beforeEach(() => {
+    SID = `s-tower-rail-footer-${++sidSeq}`;
+    useChatStore.setState({ settings: { language: 'zh' } as never, sessions: [], ui: {}, dismissedTower: {} });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) root.unmount();
+    document.body.innerHTML = '';
+  });
+
+  it('★ 新鲜度与动作同处一行，且「展开即刷新」已被可点的刷新按钮取代', () => {
+    setSession('idle', { towerSnapshot: snap() });
+    const { container } = mount();
+    act(() => {
+      container.querySelector('button')!.click();
+    });
+
+    // 文案必须带动词：裸「4s 前」没有主语，会被读成「任务跑了 4s」。
+    expect(container.textContent).toContain('最后同步');
+    expect(container.textContent).not.toContain('数据截至');
+    // 值是**精确时间点**（HH:MM），不是相对年龄。
+    expect(container.textContent).toMatch(/最后同步 \d{2}:\d{2}/);
+    expect(container.textContent).not.toMatch(/最后同步 \S+ 前/);
+    expect(container.textContent).not.toContain('展开即刷新');
+
+    const refresh = container.querySelector('button[aria-label="刷新塔看板"]');
+    expect(refresh, '底栏必须有一颗刷新按钮（旧实现只有一句「展开即刷新」的死文案）').not.toBeNull();
+
+    // **单行**：新鲜度 + 刷新 + 汇报 + 收尾 必须是同一个容器的子节点
+    //（旧实现是两行、两条分割线，纵向多吃 ~34px —— 用户报障「很占空间」）。
+    const row = refresh!.parentElement!;
+    expect(row.textContent).toContain('最后同步');
+    expect(row.textContent).toContain('汇报');
+    expect(row.textContent).toContain('收尾');
+    expect([...row.children].some((el) => el.className.includes('flex-1'))).toBe(true);
+  });
+});
+
+describe('TowerRail · 任务状态与角色国际化（契约 24/206）', () => {
+  it('★ 中文下任务状态与成员角色完成本地化映射', () => {
+    const s: TowerSnapshot = {
+      ...snap(),
+      missions: [
+        {
+          id: 'M1', title: 'task 1', kind: 'build', status: 'merged',
+          branch: 'b1', worktree: 'wt-1', deps: [], tasksDone: 5, tasksTotal: 5, tasksDropped: 0, blockerCount: 0,
+        },
+        {
+          id: 'M2', title: 'task 2', kind: 'build', status: 'completed',
+          branch: 'b2', worktree: 'wt-2', deps: [], tasksDone: 18, tasksTotal: 18, tasksDropped: 0, blockerCount: 0,
+        },
+      ],
+      roster: [
+        { name: 'worker-1', kind: 'worker', missionId: 'M1', died: false, stoppedByUser: false },
+        { name: 'reviewer-1', kind: 'reviewer', missionId: 'M2', died: false, stoppedByUser: false },
+      ],
+    };
+    setSession('idle', { towerSnapshot: s });
+    const { container } = mount();
+    const toggle = container.querySelector('button');
+    act(() => {
+      toggle!.click();
+    });
+    expect(container.textContent).toContain('已合并');
+    expect(container.textContent).toContain('已完成');
+    expect(container.textContent).toContain('执行者');
+    expect(container.textContent).toContain('评审者');
+  });
+
+  it('★ 英文下渲染为英文原语', () => {
+    const s: TowerSnapshot = {
+      ...snap(),
+      missions: [
+        {
+          id: 'M1', title: 'task 1', kind: 'build', status: 'merged',
+          branch: 'b1', worktree: 'wt-1', deps: [], tasksDone: 5, tasksTotal: 5, tasksDropped: 0, blockerCount: 0,
+        },
+      ],
+      roster: [
+        { name: 'worker-1', kind: 'worker', missionId: 'M1', died: false, stoppedByUser: false },
+      ],
+    };
+    setSession('idle', { towerSnapshot: s }, 'en');
+    const { container } = mount();
+    const toggle = container.querySelector('button');
+    act(() => {
+      toggle!.click();
+    });
+    expect(container.textContent).toContain('merged');
+    expect(container.textContent).toContain('worker');
   });
 });

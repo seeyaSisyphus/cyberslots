@@ -25,6 +25,10 @@
  *     空目录会隔离出「无默认模型」），探针结束删除该临时目录；omp 起不来时退出码 1，
  *     其余情况退出码 0（纯证据收集）。
  */
+ *
+ * ⚠ 历史探针（ACP 考古）：omp 的 ACP 适配器已从本程序移除，本脚本仅保留
+ *   上游协议事实的复现步骤作见；其 import/路径已指向共享件 ompShared，
+ *   运行前请自行核对当前代码结构。
 import { spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';

@@ -53,6 +53,9 @@ export interface SessionCapabilities {
   /** 引擎原生塔模式开关（kimi KAP tower_mode）；无原生面的引擎不渲染。
    *  手机端只读展示（塔的开关与看板在桌面操作）。 */
   tower?: boolean;
+  /** 「引导中可撤回」：桌面端 claude/opencode/dsh 提供撤回通道；手机端只读投影，
+   *  旧快照缺此字段 = 不支持。 */
+  steerCancel?: boolean;
 }
 
 /** 桌面排队队列投影（session.queued 推送 / session.getQueued 拉取；桌面
@@ -646,7 +649,7 @@ export interface RemoteTaskCardView {
   taskPromptTruncated?: boolean;
   /** 引擎未下发任务书（中性占位；与 taskPrompt 互斥）。 */
   taskPromptMissing?: boolean;
-  /** omp headless 子代理强制免审批标（原样透传）。 */
+  /** oh-my-pi headless 子代理强制免审批标（原样透传）。 */
   autoApproved?: boolean;
   /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
   receipt?: boolean;
@@ -761,7 +764,9 @@ export type RemoteSkillProposalTargetOutcome =
   | { target: SkillTargetId; status: 'conflict'; path: string }
   | { target: SkillTargetId; status: 'error'; error: string };
 
-/** skill.proposalSave 结果（与桌面 SkillProposalSaveResult 同构；`entry` 手机端不消费）。 */
+/** skill.proposalSave 结果（桌面 SkillProposalSaveResult 的手机端投影）：
+ *  手机端只消费 `ok / code / error / targets`；`entry` 与 `inPlace` 不消费
+ *  （后者是主进程就地改进项目/全局发现技能时返回的落盘信息）。 */
 export type RemoteSkillProposalSaveResult =
   | {
       ok: true;
@@ -952,6 +957,13 @@ export type RemoteMessage =
       id: string;
       turnId: number;
       stopReason: string;
+      /** 回合收尾时是否仍有后台工作未消停（与桌面同义；旧消息缺省）。 */
+      backgroundPending?: boolean;
+      /** background 回合细分：'task' / 'goal-idle' 表示引擎不会再自起下一轮；
+       *  'compact' 为压缩回合；缺省 = goal 活跃续跑。 */
+      backgroundKind?: 'compact' | 'goal-idle' | 'task';
+      /** 主进程权威用户停止盖章（与桌面同义；旧消息缺省）。 */
+      userStopped?: boolean;
       durationMs?: number;
       apiDurationMs?: number;
       outputDurationMs?: number;
@@ -964,7 +976,7 @@ export type RemoteMessage =
         cachedInputTokens?: number;
         contextUsed?: number;
         apiCalls?: number;
-        /** true = apiCalls 是工具循环估算值（omp ACP 无逐 API 调用信号），UI 据此显示 ≈。 */
+        /** true = apiCalls 是工具循环估算值（omp-rpc 无逐 API 调用信号），UI 据此显示 ≈。 */
         apiCallsEstimated?: boolean;
         approx?: boolean;
       };
@@ -1101,7 +1113,7 @@ export interface RemoteBackgroundTask {
 
 export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
-   *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
+   *  友好别名，不猜版本）；目录型引擎（codex/omp-rpc/opencode/dsh）为引擎目录的
    *  displayName —— 展示名只在目录里，不投影则客户端只能显示原始 slug。
    *  选择/下发真值恒为 current/available，labels 只影响显示。
    *  pending：`available` 是启动期暂定兜底（引擎握手未完成，主进程只能拿
@@ -1135,13 +1147,24 @@ export interface SessionRuntimeView {
   towerSnapshot?: RemoteTowerSnapshot;
   /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
   towerRunning?: number;
-  /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
+  /** 思考档位值域；model = 值域所属模型（omp-rpc 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   capabilities?: SessionCapabilities;
   usage?: { used: number; size: number };
   /** 引擎原生 Goal 状态投影（null/缺省 = 无活跃 goal）。 */
   goal?: RemoteGoalView | null;
+  /** 回合级自动重试状态（客户端 turnRetry 与 omp-rpc 引擎内重试统一投影）。
+   *  缺省 = 无在途重试。`nextAt` 为「重试将发生」的 epoch ms（消费端以收帧时刻
+   *  为锚点本地外推倒计时，不裸减对方时钟——同 turnElapsedMs 口径，契约 44）。
+   *  `phase:'exhausted'` 为终态展示（重试链已耗尽）。 */
+  retry?: {
+    attempt: number;
+    maxAttempts: number;
+    phase: 'waiting' | 'running' | 'exhausted';
+    message?: string;
+    nextAt?: number;
+  };
   /** 本会话子代理模型（会话级覆盖 ⊕ 全局角色表，inherit 已折叠为 model 缺省）。 */
   subagents?: {
     rows: Array<{ slug: string; displayName: string; icon?: string; description?: string; model?: string }>;
@@ -1621,7 +1644,7 @@ export type RemoteEngineSettingsCatalog = Partial<
     EngineId,
     {
       models: RemoteEngineModelOption[];
-      /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
+      /** 未选具体模型时的引擎级兜底思考档位（codex/omp-rpc/claude 有；
        *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
       defaultEfforts?: string[];
       /** 别名槽位 → 展示名（claude：ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME 或实际模型 id）。
@@ -1769,24 +1792,23 @@ export interface PublicSettings {
   terminalScrollback?: boolean;
   /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
   cronParallelConcurrency?: number;
-  /** 模型展示管理黑名单（opencode / omp / omp-rpc）：设置页据此渲染每行的隐藏态。
+  /** 模型展示管理黑名单（opencode / omp-rpc）：设置页据此渲染每行的隐藏态。
    *
    *  **恒下发数组**（未设置 = `[]`）：手机端靠 `undefined` 与 `[]` 区分
    *  「桌面版本较旧、没这个功能」（只读态）与「有功能、当前一个都没隐藏」（可写）。
    *  写入 = **增量** `{add,remove}`（见下方 `*HiddenModelsDelta`）。 */
   opencodeHiddenModels?: string[];
-  ompHiddenModels?: string[];
-  /** omp-rpc 的独立黑名单（与 `ompHiddenModels` 互不套用）。 */
+  /** omp-rpc 的隐藏模型黑名单。 */
   ompRpcHiddenModels?: string[];
 }
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。
  *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
  *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。
- *  `opencodeHiddenModels` / `ompHiddenModels` / `ompRpcHiddenModels`（读投影，整表）
+ *  `opencodeHiddenModels` / `ompRpcHiddenModels`（读投影，整表）
  *  同样排除：写入走 `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'ompRpcHiddenModels'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompRpcHiddenModels'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1799,7 +1821,6 @@ export type PublicSettingsPatch = Partial<
   /** 模型展示黑名单：**增量**写（`{add,remove}`），主进程对权威当前值合并。
    *  不是整表 —— 整表会替用户没看过的 slug 做断言并静默抹掉另一端的改动。 */
   opencodeHiddenModelsDelta?: HiddenModelsDelta;
-  ompHiddenModelsDelta?: HiddenModelsDelta;
   ompRpcHiddenModelsDelta?: HiddenModelsDelta;
 };
 
@@ -1974,7 +1995,8 @@ export interface SessionUsageCost {
   /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
    *  会话消耗合计；costUsd 已并入总额与 byModel。genMs = 角色会话同口径生成时长。 */
   race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };
-  /** 存量回算的派生流生成时长（omp 历史会话只读回算；只进速率分母不进分子）。 */
+  /** 存量回算的派生流生成时长（历史字段：ACP 时代 omp 会话只读回算；当前主进程
+   *  不再产出，仅旧快照可能携带；只进速率分母不进分子）。 */
   backfillGenMs?: number;
 }
 

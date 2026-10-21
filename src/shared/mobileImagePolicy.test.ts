@@ -10,24 +10,24 @@ import {
 } from './mobileImagePolicy';
 
 describe('手机端图片配额：跨端单一真源', () => {
-  it('omp 守 5 张（未知 provider 整请求预算）；其他引擎 10 张', () => {
-    expect(imageLimitForEngine('omp')).toBe(5);
+  it('omp-rpc 守 5 张（未知 provider 整请求预算）；其他引擎 10 张', () => {
+    expect(imageLimitForEngine('omp-rpc')).toBe(5);
     for (const engine of ['codex', 'kimi', 'opencode', 'claude', 'dsh'] as const) {
       expect(imageLimitForEngine(engine)).toBe(10);
     }
     expect(imageLimitForEngine(undefined)).toBe(10);
   });
 
-  it('赛马：无 omp 选手保持 6 张；任一收图选手是 omp 时收口到 5 张', () => {
+  it('赛马：无 omp-rpc 选手保持 6 张；任一收图选手是 omp-rpc 时收口到 5 张', () => {
     expect(raceImageLimitForEngines(['codex', 'kimi', 'claude'])).toBe(6);
-    expect(raceImageLimitForEngines(['codex', 'omp'])).toBe(5);
-    expect(raceImageLimitForEngines(['omp'])).toBe(5);
+    expect(raceImageLimitForEngines(['codex', 'omp-rpc'])).toBe(5);
+    expect(raceImageLimitForEngines(['omp-rpc'])).toBe(5);
     expect(raceImageLimitForEngines([])).toBe(6);
   });
 
   it('张数、处理中、体积三态互斥且优先报张数', () => {
     const six = Array.from({ length: 6 }, () => ({ dataBase64: 'a' }));
-    expect(imageDraftIssue(six, 'omp')).toBe('count');
+    expect(imageDraftIssue(six, 'omp-rpc')).toBe('count');
     expect(imageDraftIssue(six, 'codex')).toBeUndefined();
     expect(imageDraftIssue([{ dataBase64: '' }], 'codex')).toBe('processing');
     expect(imageDraftIssue([{ dataBase64: 'a'.repeat(MOBILE_IMAGE_BASE64_MAX + 1) }], 'codex')).toBe('bytes');

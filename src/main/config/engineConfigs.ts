@@ -26,7 +26,7 @@ import { normalizeCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { readOpencodeSnapshotAsync } from '../engine/opencode/resolveOpencode';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { readOmpSnapshotAsync } from '../engine/omp/resolveOmp';
+import { readOmpSnapshotAsync } from '../engine/ompShared/resolveOmp';
 import { readAntigravitySnapshotAsync } from '../engine/antigravity/resolveAntigravity';
 import { readClaudeSnapshotAsync } from '../engine/claude/resolveClaude';
 import { readDshSnapshotAsync } from '../engine/dsh/resolveDsh';
@@ -350,9 +350,8 @@ export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliP
     kimi,
     codex,
     opencode,
-    omp,
-    // omp-rpc 与 omp **共享同一份快照**：同一二进制、同一 ~/.omp 配置/凭据 ——
-    // 版本/登录/目录读数逐字相同，重复探测（各 spawn 一次 CLI）纯浪费。
+    // oh-my-pi 的唯一接入形态（omp-rpc）：版本/登录/模型目录读数均来自同一份
+    // `~/.omp` 快照。
     'omp-rpc': omp,
     antigravity,
     claude,

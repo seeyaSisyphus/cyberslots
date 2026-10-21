@@ -49,14 +49,15 @@ describe('DialogFrame contract', () => {
   it('moves focus to data-autofocus and confirms on Enter', async () => {
     const onClose = vi.fn();
     const onEnter = vi.fn();
-    const { container } = await mount(
+    await mount(
       <DialogFrame open onClose={onClose} onEnter={onEnter}>
         <button data-autofocus>ok</button>
         <button>cancel</button>
       </DialogFrame>,
     );
-    const ok = container.querySelector<HTMLButtonElement>('[data-autofocus]')!;
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    // DialogFrame 经 OverlaySurface 渲染：window 模式 portal 到 document.body。
+    const ok = document.querySelector<HTMLButtonElement>('[data-autofocus]')!;
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
     await act(async () => {});
     expect(document.activeElement).toBe(ok);
 
@@ -67,7 +68,7 @@ describe('DialogFrame contract', () => {
   it('captures Escape on document capture phase and keeps DOM during exit', async () => {
     const onClose = vi.fn();
     const onEnter = vi.fn();
-    const { container, root } = await mount(
+    const { root } = await mount(
       <DialogFrame open onClose={onClose} onEnter={onEnter}>
         <button data-autofocus>ok</button>
         <button>cancel</button>
@@ -87,25 +88,25 @@ describe('DialogFrame contract', () => {
         </DialogFrame>,
       );
     });
-    const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog!.className).toContain('modal-scale-out');
     await act(async () => {
       vi.advanceTimersByTime(200);
     });
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it('keeps Tab inside the dialog', async () => {
     const onClose = vi.fn();
-    const { container } = await mount(
+    await mount(
       <DialogFrame open onClose={onClose}>
         <button data-autofocus>ok</button>
         <button>cancel</button>
       </DialogFrame>,
     );
-    const ok = container.querySelector<HTMLButtonElement>('[data-autofocus]')!;
-    const cancel = container.querySelectorAll<HTMLButtonElement>('button')[1]!;
+    const ok = document.querySelector<HTMLButtonElement>('[data-autofocus]')!;
+    const cancel = document.querySelectorAll<HTMLButtonElement>('button')[1]!;
     await act(async () => {});
     ok.focus();
     const ev = key('keydown', { key: 'Tab', shiftKey: true });

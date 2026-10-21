@@ -8,7 +8,8 @@
 #      （占用闸口 → typecheck + 测试基建自检 → electron-vite build → Electron 运行时补齐 /
 #        移动端新鲜度 / 侧车预编译 / 中继依赖 → electron-builder --linux --dir → 产物完整性校验）；
 #   2) 启动：setsid 脱离本终端运行 dist/linux-unpacked/cyberslots
-#      （否则关窗时 SIGHUP 会把应用一起带走）；
+#      （否则关窗时 SIGHUP 会把应用一起带走）；默认附加 --proxy-server 指向本机 FlClash
+#      混合端口（XFCE 下 Electron 不读系统代理），CS_PROXY_SERVER 可覆盖、空串则禁用；
 #   3) 收尾：启动成功脚本即退出 → 终端窗口自动关闭；任一步失败则留窗显示原因。
 #
 # 边界说明：
@@ -112,7 +113,11 @@ say ""
 say "▶ 启动：$APP_BIN"
 mkdir -p "$(dirname "$LAUNCH_LOG")"
 : > "$LAUNCH_LOG"
-setsid "$APP_BIN" --no-sandbox >>"$LAUNCH_LOG" 2>&1 </dev/null &
+# Chromium 网络栈代理：默认本机 FlClash 混合端口。CS_PROXY_SERVER 可覆盖，空串则禁用。
+PROXY_SERVER="${CS_PROXY_SERVER-http://127.0.0.1:7890}"
+launch_args=(--no-sandbox)
+[ -n "$PROXY_SERVER" ] && launch_args+=("--proxy-server=$PROXY_SERVER")
+setsid "$APP_BIN" "${launch_args[@]}" >>"$LAUNCH_LOG" 2>&1 </dev/null &
 disown 2>/dev/null || true
 sleep 4
 

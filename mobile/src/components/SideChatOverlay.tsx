@@ -917,10 +917,17 @@ export default function SideChatOverlay({
     if (missingUserImageIds.length === 0) return;
     void loadUserImages(missingUserImageIds);
   }, [missingUserImageIds, loadUserImages]);
+  const taskRunSettled = !!branch && !running && !(runtime?.bg && runtime.bg.alive + runtime.bg.pending > 0);
   const items = useMemo(
-    () => foldFinishedTurns(buildStream(shown), shown),
+    () =>
+      foldFinishedTurns(buildStream(shown), shown, {
+        taskRunSettled,
+        goalActive: runtime?.goal?.status === 'active',
+        retryPending: !!runtime?.retry && runtime.retry.phase !== 'exhausted',
+        allowTaskRunFold: !msgWindow.gap,
+      }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shown],
+    [shown, taskRunSettled, runtime?.goal?.status, runtime?.retry, msgWindow.gap],
   );
   const turnTexts = useTurnTexts(messages);
   // 单回合过程指标与费用（与 SessionPage 共用同一实现）：分支 sessionId 就绪后才发 RPC。
@@ -1010,7 +1017,8 @@ export default function SideChatOverlay({
 
   const renderItemNode = (it: RenderItem): JSX.Element => {
     if (it.type === 'worked') {
-      return <WorkedForRow durationMs={it.durationMs} items={it.items} renderItem={renderItem} />;
+      // 递归：终态任务链外层展开后仍是各阶段自己的 Worked for。
+      return <WorkedForRow durationMs={it.durationMs} items={it.items} renderItem={renderItemNode} />;
     }
     return renderItem(it);
   };

@@ -87,33 +87,33 @@ const defsOf = (sm: SessionManager, meta: SessionMeta): Array<{ slug: string; mo
 describe('会话级子代理模型：内置角色准入', () => {
   it('未存过的内置角色可写（UI 列出的行必须都可点）', async () => {
     const { sm } = makeSM({});
-    const meta = metaOf('a', 'omp');
+    const meta = metaOf('a', 'omp-rpc');
     inject(sm, meta);
 
-    await expect(sm.setSubagentModel('a', 'omp', 'scout', 'deepseek-v4.1')).resolves.toBeUndefined();
+    await expect(sm.setSubagentModel('a', 'omp-rpc', 'scout', 'deepseek-v4.1')).resolves.toBeUndefined();
 
     // 覆盖落进 meta 并体现在下发 defs（内置角色此前完全不在 defs 里）
-    expect(meta.subagentOverrides?.omp?.scout).toBe('deepseek-v4.1');
+    expect(meta.subagentOverrides?.['omp-rpc']?.scout).toBe('deepseek-v4.1');
     expect(defsOf(sm, meta).find((d) => d.slug === 'scout')?.model).toBe('deepseek-v4.1');
   });
 
   it('真正不存在的 slug 仍须拒绝（不写脏 meta）', async () => {
     const { sm } = makeSM({});
-    const meta = metaOf('a', 'omp');
+    const meta = metaOf('a', 'omp-rpc');
     inject(sm, meta);
 
-    await expect(sm.setSubagentModel('a', 'omp', 'no-such-role', 'm')).rejects.toThrow();
-    expect(meta.subagentOverrides?.omp?.noSuchRole).toBeUndefined();
-    expect(meta.subagentOverrides?.omp?.['no-such-role']).toBeUndefined();
+    await expect(sm.setSubagentModel('a', 'omp-rpc', 'no-such-role', 'm')).rejects.toThrow();
+    expect(meta.subagentOverrides?.['omp-rpc']?.noSuchRole).toBeUndefined();
+    expect(meta.subagentOverrides?.['omp-rpc']?.['no-such-role']).toBeUndefined();
   });
 
   it('已存自定义角色照常可写', async () => {
-    const { sm } = makeSM({ omp: [{ slug: 'mine', displayName: 'Mine', description: '', prompt: '', model: 'inherit' }] });
-    const meta = metaOf('a', 'omp');
+    const { sm } = makeSM({ 'omp-rpc': [{ slug: 'mine', displayName: 'Mine', description: '', prompt: '', model: 'inherit' }] });
+    const meta = metaOf('a', 'omp-rpc');
     inject(sm, meta);
 
-    await expect(sm.setSubagentModel('a', 'omp', 'mine', 'gpt-5')).resolves.toBeUndefined();
-    expect(meta.subagentOverrides?.omp?.mine).toBe('gpt-5');
+    await expect(sm.setSubagentModel('a', 'omp-rpc', 'mine', 'gpt-5')).resolves.toBeUndefined();
+    expect(meta.subagentOverrides?.['omp-rpc']?.mine).toBe('gpt-5');
   });
 
   it('全局作用域引擎（opencode）仍拒绝会话级覆盖', async () => {

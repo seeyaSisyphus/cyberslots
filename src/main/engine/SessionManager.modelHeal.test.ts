@@ -28,7 +28,7 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 // 窗口真源整模块替换（同 engineSwitch 套件：避免目录解析拖进真实 FS/CLI）。
 vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 1_000_000 }));
 // 目录拉取唯一入口：本文件所有用例都走这里，禁止真实 spawn omp CLI。
-vi.mock('./omp/resolveOmp', () => ({
+vi.mock('./ompShared/resolveOmp', () => ({
   fetchOmpCatalogCached: (force?: boolean) => {
     state.forceArgs.push(!!force);
     return state.fetchImpl(force);
@@ -172,8 +172,8 @@ const eventsOf = (sm: SessionManager): EngineEvent[] => {
 describe('启动链的模型失效自愈', () => {
   it('★ 引擎原文命中 → 改写 meta 并重试一次，成功后 idle（强制重拉目录）', async () => {
     state.fetchImpl = async () => ({ models: [{ slug: 'wb/g:deepseek-flash' }, { slug: 'wb/glm-5.3' }] });
-    const sm = makeSM({ omp: { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/global:deepseek-v4.1-flash' }));
+    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/global:deepseek-v4.1-flash' }));
     const events = eventsOf(sm);
     const built = setBuildAdapter(sm, async () => {
       if (built.calls === 1) throw NOT_FOUND('wb/global:deepseek-v4.1-flash');
@@ -193,8 +193,8 @@ describe('启动链的模型失效自愈', () => {
   });
 
   it('非模型错误 → 不自愈，照常失败上报（不猜）', async () => {
-    const sm = makeSM({ omp: { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
     const events = eventsOf(sm);
     const built = setBuildAdapter(sm, async () => {
       throw new Error('ACP connection closed');
@@ -210,8 +210,8 @@ describe('启动链的模型失效自愈', () => {
 
   it('目录为空 → 不自愈（绝不编造模型）', async () => {
     state.fetchImpl = async () => ({ models: [] });
-    const sm = makeSM({ omp: { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
     const built = setBuildAdapter(sm, async () => {
       throw NOT_FOUND('wb/old');
     });
@@ -224,8 +224,8 @@ describe('启动链的模型失效自愈', () => {
 
   it('替代模型也失效 → 只重试一次就收手（不循环）', async () => {
     state.fetchImpl = async () => ({ models: [{ slug: 'wb/g:deepseek-flash' }, { slug: 'wb/glm-5.3' }] });
-    const sm = makeSM({ omp: { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
     const built = setBuildAdapter(sm, async () => {
       throw NOT_FOUND('wb/whatever');
     });
@@ -239,8 +239,8 @@ describe('启动链的模型失效自愈', () => {
   it('★ 目录拉取在途时 close → 不重试、不写 error（世代号闸口）', async () => {
     let release!: (v: { models: { slug: string }[] }) => void;
     state.fetchImpl = () => new Promise((resolve) => (release = resolve));
-    const sm = makeSM({ omp: { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
     const events = eventsOf(sm);
     const built = setBuildAdapter(sm, async () => {
       throw NOT_FOUND('wb/old');

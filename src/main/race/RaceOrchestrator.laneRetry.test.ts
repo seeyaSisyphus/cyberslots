@@ -20,7 +20,7 @@ vi.mock('../log/logger', () => ({
 const ROLES: RaceRoleConfigs = {
   racerA: { engine: 'codex', modelId: 'a' },
   racerB: { engine: 'codex', modelId: 'b' },
-  racerC: { engine: 'omp', modelId: 'c' },
+  racerC: { engine: 'omp-rpc', modelId: 'c' },
   judge: { engine: 'codex', modelId: 'j' },
   builder: { engine: 'codex', modelId: 'm' },
   auditor: { engine: 'codex', modelId: 'm' },

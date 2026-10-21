@@ -15,6 +15,7 @@ import { useChatStore } from '../store/chatStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { IconButton } from './IconButton';
+import PopoverSurface from './PopoverSurface';
 
 type TFunc = ReturnType<typeof useT>;
 
@@ -38,12 +39,6 @@ export default function NotificationCenterButton(): JSX.Element {
 
   const onToggle = (): void => setOpen((v) => !v);
 
-  const dropStyle = (): React.CSSProperties => {
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    return { position: 'fixed', top: r.bottom + 4, right: Math.max(8, window.innerWidth - r.right + 4) };
-  };
-
   const onPick = (item: NotificationCenterItem): void => {
     if (!item.read) void useNotificationStore.getState().markRead(item.id);
     if (item.sessionId) void useChatStore.getState().activateSessionFromNotification(item.sessionId);
@@ -66,19 +61,20 @@ export default function NotificationCenterButton(): JSX.Element {
         )}
       </button>
 
-        {open && (
-        <>
-          {/* no-drag 必需：Chromium 152（Electron 44）起 -webkit-app-region 变为**可继承**
-              属性，而本面板是标题条 .drag 子树内**内联渲染**的 position:fixed 浮层（不是
-              createPortal 到 body 的那种，故 styles/index.css 的 `body > :not(#root)` 豁免
-              规则覆盖不到它）。不显式声明 no-drag 就会继承 drag，拖拽命中区从 40px 标题条
-              膨胀成整个窗口（2026-10-02 实测：Electron 44 命中区 = 0,0 900x600），正文区
-              指针事件被拖窗口吃掉。详见 scripts/probe-app-region-inherit.mjs。 */}
-          <div className="no-drag fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div
-            style={dropStyle()}
-            className="no-drag z-20 flex max-h-[70vh] w-80 flex-col overflow-hidden rounded-lg border border-line bg-bg-input shadow-lg"
-          >
+      <PopoverSurface
+        open={open}
+        anchorRef={btnRef}
+        align="bottom-end"
+        gap={4}
+        z="z-50"
+        backdropZ="z-40"
+        animated={false}
+        onDismiss={() => setOpen(false)}
+        source="header.notification"
+      >
+        {/* no-drag 兜底：面板经 PopoverSurface portal 到 body，已脱离标题条 .drag
+            子树；保留声明防止未来改回内联渲染时继承拖拽命中区。 */}
+        <div className="no-drag flex max-h-[70vh] w-80 flex-col overflow-hidden rounded-lg border border-line bg-bg-input shadow-lg">
             <div className="flex items-center justify-between border-b border-line px-3 py-2">
               <span className="text-[12px] font-semibold text-ink">{t('notifCenterTitle')}</span>
               <span className="flex items-center gap-1">
@@ -138,9 +134,8 @@ export default function NotificationCenterButton(): JSX.Element {
                 ))
               )}
             </div>
-          </div>
-        </>
-      )}
+        </div>
+      </PopoverSurface>
     </div>
   );
 }

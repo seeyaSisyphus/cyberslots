@@ -588,21 +588,6 @@
       "count": 6
     },
     {
-      "path": "src/main/engine/omp/OmpAdapter.askElicitation.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "src/main/engine/omp/OmpAdapter.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 2
-    },
-    {
-      "path": "src/main/engine/omp/OmpAdapter.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/main/engine/opencode/OpencodeAdapter.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 2

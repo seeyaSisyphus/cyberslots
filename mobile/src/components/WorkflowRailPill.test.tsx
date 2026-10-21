@@ -46,18 +46,26 @@ function makeWorkflowMsg(
 }
 
 describe('WorkflowRailPill', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     useI18nStore.getState().setLocale('zh');
+    // jsdom 下 history.back 不派发真实 popstate，此处把可能残留的 suppressPopCount 冲刷归零
+    for (let i = 0; i < 20; i++) window.dispatchEvent(new PopStateEvent('popstate'));
+    await Promise.resolve();
+    await Promise.resolve();
     host = document.createElement('div');
     document.body.appendChild(host);
     root = createRoot(host);
   });
 
-  afterEach(() => {
-    act(() => {
+  afterEach(async () => {
+    await act(async () => {
       root.unmount();
+      await Promise.resolve();
+      await Promise.resolve();
     });
     host.remove();
+    document.body.innerHTML = '';
+    for (let i = 0; i < 20; i++) window.dispatchEvent(new PopStateEvent('popstate'));
   });
 
   it('无 workflow 消息时不渲染（返回 null）', () => {
@@ -281,5 +289,46 @@ describe('WorkflowRailPill', () => {
 
     const rowIcon = document.body.querySelector('[data-workflow-list-row="msg-b"] svg');
     expect(rowIcon?.getAttribute('class')).toContain('text-err');
+  });
+  it('契约 59：按手机系统返回键，先收起工作流清单，再按关闭整个抽屉（绝不离开会话）', async () => {
+    const w1 = makeWorkflowMsg('msg-a', 'workflow-a', 'completed', 2, 2);
+    const w2 = makeWorkflowMsg('msg-b', 'workflow-b', 'failed', 0, 2);
+    await act(async () => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [w1, w2] }));
+    });
+    // 1. 打开全景抽屉
+    await act(async () => {
+      host.querySelector('button[aria-label="查看工作流全景"]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector('.pb-safe')).not.toBeNull();
+
+    // 2. 展开全部工作流清单
+    await act(async () => {
+      document.body.querySelector('button[aria-label="查看全部工作流列表"]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('全部工作流清单');
+    // 3. 第一次系统返回：收起清单，退回卡片详情
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).not.toContain('全部工作流清单');
+    expect(document.body.querySelector('.pb-safe'), '工作流抽屉依然保持打开').not.toBeNull();
+
+    // 4. 第二次系统返回：关闭整个抽屉，停留在会话页
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector('.sheet-dock-out'), '抽屉必须进入离场退出状态').not.toBeNull();
   });
 });

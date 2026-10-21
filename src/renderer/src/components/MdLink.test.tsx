@@ -129,9 +129,42 @@ describe('MdLink component', () => {
     const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
     await act(async () => a.dispatchEvent(ev));
     expect(ev.defaultPrevented).toBe(true);
-    expect(b.fsResolve).toHaveBeenCalledWith('D:/work', 'D:/work/a.ts');
+    expect(b.fsResolve).toHaveBeenCalledWith('s-test', 'D:/work/a.ts');
     await act(async () => { await Promise.resolve(); });
     expect(useChatStore.getState().pendingFilePreview['s-test']?.path).toBe('D:/work/a.ts');
+    await act(async () => root.unmount());
+  });
+
+  it('多根工作区：非 active 根的绝对路径仍走预览，不再误走 explorer 兜底', async () => {
+    useChatStore.setState({
+      activeSessionId: 's-test',
+      sessions: [{ id: 's-test', chatMode: 'work', cwd: 'D:/work/a', workspaceRoots: ['D:/work/a', 'D:/work/b'] } as never],
+      settings: undefined,
+    } as never);
+    const b = installBridge({ fsResolve: vi.fn().mockResolvedValue('D:/work/b/notes.md') });
+    const { root, a } = await mountLink('D:/work/b/notes.md', 's-test');
+    const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => a.dispatchEvent(ev));
+    await act(async () => { await Promise.resolve(); });
+    expect(b.openIn).not.toHaveBeenCalled();
+    expect(b.fsResolve).toHaveBeenCalledWith('s-test', 'D:/work/b/notes.md');
+    expect(useChatStore.getState().pendingFilePreview['s-test']?.path).toBe('D:/work/b/notes.md');
+    await act(async () => root.unmount());
+  });
+
+  it('多根工作区：相对引用交给主进程按会话全部根解析（wire 不再只传 cwd）', async () => {
+    useChatStore.setState({
+      activeSessionId: 's-test',
+      sessions: [{ id: 's-test', chatMode: 'work', cwd: 'D:/work/a', workspaceRoots: ['D:/work/a', 'D:/work/b'] } as never],
+      settings: undefined,
+    } as never);
+    const b = installBridge({ fsResolve: vi.fn().mockResolvedValue('D:/work/b/config/config.uat.json') });
+    const { root, a } = await mountLink('app-api/config/config.uat.json', 's-test');
+    const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => a.dispatchEvent(ev));
+    await act(async () => { await Promise.resolve(); });
+    expect(b.fsResolve).toHaveBeenCalledWith('s-test', 'app-api/config/config.uat.json');
+    expect(useChatStore.getState().pendingFilePreview['s-test']?.path).toBe('D:/work/b/config/config.uat.json');
     await act(async () => root.unmount());
   });
 
@@ -164,7 +197,7 @@ describe('MdLink component', () => {
     }
     expect(webOpenInPanel).not.toHaveBeenCalled();
     expect(b.openIn).not.toHaveBeenCalledWith('browser', 'D:/work/notes.md');
-    expect(b.fsResolve).toHaveBeenLastCalledWith('D:/work', 'D:/work/notes.md');
+    expect(b.fsResolve).toHaveBeenLastCalledWith('s-test', 'D:/work/notes.md');
     expect(useChatStore.getState().pendingFilePreview['s-test']?.path).toBe('D:/work/notes.md');
     await act(async () => root.unmount());
   });

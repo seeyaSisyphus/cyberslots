@@ -46,6 +46,21 @@ export function sameDay(a: number, b: number): boolean {
   return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
 }
 
+/**
+ * 精确时间点标签：当日 `HH:MM`，跨日 `MM-DD HH:MM`（本地时区）。
+ *
+ * 用于「最后同步 / 消息发出时刻」这类**读数是何时产生的**标注。刻意不用相对时间
+ * （`10m 30s 前`）：相对时间没有主语，用户会读成「任务跑了 10 分钟」；而且它每秒
+ * 都在变，会把整块面板拖着每秒重渲染。时间点只表达事实，且跨日才换形态。
+ *
+ * `now` 可注入（测试用）；生产默认取当前时刻，跨过零点后下一次重渲染自动切形态。
+ */
+export function stampLabel(ts: number, now = Date.now()): string {
+  const d = new Date(ts);
+  const hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
+  return sameDay(ts, now) ? hm : `${two(d.getMonth() + 1)}-${two(d.getDate())} ${hm}`;
+}
+
 /** 一次性任务的默认执行时间：当前 +1 小时，秒 / 毫秒归零对齐整分。 */
 export function defaultOnceAt(now = Date.now()): number {
   const d = new Date(now + 3_600_000);

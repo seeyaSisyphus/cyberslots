@@ -14,7 +14,7 @@ import type { EngineId } from '@shared/types';
 import { codecFor } from './index';
 
 /** 已有探针实证的**文件级**引擎（有 encode + materialize：fork 时合成产物）。 */
-const FILE_LEVEL: EngineId[] = ['claude', 'codex', 'omp', 'dsh'];
+const FILE_LEVEL: EngineId[] = ['claude', 'codex', 'omp-rpc', 'dsh'];
 /** 已有探针实证的**协议级**引擎（只有 inject：注入一个已存在的引擎会话）。 */
 const PROTOCOL_LEVEL: EngineId[] = ['opencode'];
 /** 已有探针实证的引擎（登记在册）。 */
@@ -69,12 +69,12 @@ describe('codecFor：原生交接能力矩阵', () => {
     }
   });
 
-  it('★ 能力声明如实：omp 的图片能力为 true（blob 实体已探针实证），note 写明实体位置', () => {
+  it('★ 能力声明如实：omp-rpc 的图片能力为 true（blob 实体已探针实证），note 写明实体位置', () => {
     // 2026-09-23 起为 true：`.dev/probe-omp-image.mjs` 六臂 PASS + `.dev/_omp-image-verdict.log`
     // （blob:sha256 块 + <agentdir>/blobs 实体，真模型读出像素里的暗号；反例三臂证明
     // mimeType 必须与字节一致）。改这里必须附新探针证据。
-    expect(codecFor('omp')!.capability.images).toBe(true);
-    expect(codecFor('omp')!.capability.note).toContain('blobs');
+    expect(codecFor('omp-rpc')!.capability.images).toBe(true);
+    expect(codecFor('omp-rpc')!.capability.note).toContain('blobs');
     // 另两个引擎同样是实测支持图片内联的，不得因为某一个而一起收窄。
     expect(codecFor('claude')!.capability.images).toBe(true);
     expect(codecFor('codex')!.capability.images).toBe(true);

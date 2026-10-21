@@ -49,9 +49,9 @@ describe('手机端 subagent.applyStatus 实时事件', () => {
 
   it('只动来事件的那个引擎（跨引擎互不干扰）', () => {
     push({ engine: 'codex', pending: 1 });
-    push({ engine: 'omp', pending: 2 });
+    push({ engine: 'omp-rpc', pending: 2 });
     push({ engine: 'codex', pending: 0 });
-    expect(Object.keys(useRemoteStore.getState().subagentApply)).toEqual(['omp']);
+    expect(Object.keys(useRemoteStore.getState().subagentApply)).toEqual(['omp-rpc']);
   });
 
   it('非法载荷忽略，不清掉已有状态', () => {
@@ -79,13 +79,13 @@ describe('手机端 subagent.applyStatus 实时事件', () => {
 
 describe('手机端 subagent.getApplyStatus 快照补齐', () => {
   it('整表替换：快照里 pending=0 的引擎把本地旧状态清掉', async () => {
-    useRemoteStore.setState({ subagentApply: { kimi: { engine: 'kimi', pending: 4 }, omp: { engine: 'omp', pending: 1 } } });
+    useRemoteStore.setState({ subagentApply: { kimi: { engine: 'kimi', pending: 4 }, 'omp-rpc': { engine: 'omp-rpc', pending: 1 } } });
     const call = vi.spyOn(client, 'call').mockResolvedValue({
       statuses: [
         { engine: 'claude', pending: 0, degraded: false },
         { engine: 'codex', pending: 2, degraded: false },
         { engine: 'kimi', pending: 0, degraded: false },
-        { engine: 'omp', pending: 0, degraded: false },
+        { engine: 'omp-rpc', pending: 0, degraded: false },
       ],
     } as never);
     await useRemoteStore.getState().refreshSubagentApplyStatus();
@@ -96,7 +96,7 @@ describe('手机端 subagent.getApplyStatus 快照补齐', () => {
 
   it('快照里的脏条目逐条丢弃（其余照常生效）', async () => {
     const call = vi.spyOn(client, 'call').mockResolvedValue({
-      statuses: [{ engine: 'codex', pending: 1 }, { engine: 'omp' }, null, { engine: 'kimi', pending: 2, degraded: true }],
+      statuses: [{ engine: 'codex', pending: 1 }, { engine: 'omp-rpc' }, null, { engine: 'kimi', pending: 2, degraded: true }],
     } as never);
     await useRemoteStore.getState().refreshSubagentApplyStatus();
     expect(useRemoteStore.getState().subagentApply).toEqual({
@@ -107,7 +107,7 @@ describe('手机端 subagent.getApplyStatus 快照补齐', () => {
   });
 
   it('旧桌面无此方法（-32601）→ 清空本地，不留永不收敛的假排队', async () => {
-    useRemoteStore.setState({ subagentApply: { omp: { engine: 'omp', pending: 3 } } });
+    useRemoteStore.setState({ subagentApply: { 'omp-rpc': { engine: 'omp-rpc', pending: 3 } } });
     const call = vi.spyOn(client, 'call').mockRejectedValue(new RpcError(-32601, 'method not found'));
     await useRemoteStore.getState().refreshSubagentApplyStatus();
     expect(useRemoteStore.getState().subagentApply).toEqual({});
@@ -122,18 +122,18 @@ describe('手机端 subagent.getApplyStatus 快照补齐', () => {
     const inflight = useRemoteStore.getState().refreshSubagentApplyStatus();
 
     // 快照还在路上时，该引擎真的进了排队（RPC 是往返、事件是单程：事件先到是常态）
-    push({ engine: 'omp', pending: 3 });
+    push({ engine: 'omp-rpc', pending: 3 });
 
     resolveCall({
       statuses: [
-        { engine: 'omp', pending: 0, degraded: false },
+        { engine: 'omp-rpc', pending: 0, degraded: false },
         { engine: 'codex', pending: 1, degraded: false },
       ],
     });
     await inflight;
-    // omp 保留事件值（快照是更早算的），其余引擎照常吃快照
+    // omp-rpc 保留事件值（快照是更早算的），其余引擎照常吃快照
     expect(useRemoteStore.getState().subagentApply).toEqual({
-      omp: { engine: 'omp', pending: 3 },
+      'omp-rpc': { engine: 'omp-rpc', pending: 3 },
       codex: { engine: 'codex', pending: 1 },
     });
     call.mockRestore();
@@ -145,8 +145,8 @@ describe('手机端 subagent.getApplyStatus 快照补齐', () => {
       () => new Promise((resolve) => { resolveCall = resolve; }),
     );
     const inflight = useRemoteStore.getState().refreshSubagentApplyStatus();
-    push({ engine: 'omp', pending: 0 }); // 已落地
-    resolveCall({ statuses: [{ engine: 'omp', pending: 5, degraded: false }] });
+    push({ engine: 'omp-rpc', pending: 0 }); // 已落地
+    resolveCall({ statuses: [{ engine: 'omp-rpc', pending: 5, degraded: false }] });
     await inflight;
     expect(useRemoteStore.getState().subagentApply).toEqual({});
     call.mockRestore();
@@ -159,19 +159,19 @@ describe('手机端 subagent.getApplyStatus 快照补齐', () => {
     );
     const first = useRemoteStore.getState().refreshSubagentApplyStatus();
     const second = useRemoteStore.getState().refreshSubagentApplyStatus();
-    resolvers[1]!({ statuses: [{ engine: 'omp', pending: 2, degraded: false }] }); // 后发的先回
+    resolvers[1]!({ statuses: [{ engine: 'omp-rpc', pending: 2, degraded: false }] }); // 后发的先回
     await second;
-    resolvers[0]!({ statuses: [{ engine: 'omp', pending: 9, degraded: false }] }); // 先发的后回
+    resolvers[0]!({ statuses: [{ engine: 'omp-rpc', pending: 9, degraded: false }] }); // 先发的后回
     await first;
-    expect(useRemoteStore.getState().subagentApply.omp?.pending).toBe(2);
+    expect(useRemoteStore.getState().subagentApply['omp-rpc']?.pending).toBe(2);
     call.mockRestore();
   });
 
   it('超时/断连不误清：保留现状，等下一次事件或刷新纠正', async () => {
-    useRemoteStore.setState({ subagentApply: { omp: { engine: 'omp', pending: 3 } } });
+    useRemoteStore.setState({ subagentApply: { 'omp-rpc': { engine: 'omp-rpc', pending: 3 } } });
     const call = vi.spyOn(client, 'call').mockRejectedValue(new RpcError(-32000, 'timeout'));
     await useRemoteStore.getState().refreshSubagentApplyStatus();
-    expect(useRemoteStore.getState().subagentApply).toEqual({ omp: { engine: 'omp', pending: 3 } });
+    expect(useRemoteStore.getState().subagentApply).toEqual({ 'omp-rpc': { engine: 'omp-rpc', pending: 3 } });
     call.mockRestore();
   });
 });

@@ -1,0 +1,211 @@
+// @vitest-environment jsdom
+// 需要 jsdom：chatStore 依赖链（logger.ts 等）模块级访问 window。
+
+/**
+ * `cancelSteer` 的保真契约（「引导中可撤回」渲染层）。
+ *
+ * 用户要求：
+ *   · 撤回成功 → **只清 `steering` 标记**，队列项留在原位置、不删除、不回填输入框；
+ *     之后按普通排队项在本回合结束后派发；
+ *   · 撤回失败/已被消费 → 保持 `steering`（等 user.echo / steer.confirmed 移除），
+ *     不静默删除、不假装成功；
+ *   · 引擎自行撤销（`steer.cancelled` reason='engine'）→ 同样只清标记、保留队列项。
+ *
+ * 这里的断言刻意盯「数组身份与位置」：用 filter 实现（删除）或把项挪到队首都会红。
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+
+import type { SessionMeta } from '@shared/types';
+
+import { applyEnvelope, useChatStore } from './chatStore';
+
+const SID = 's-cancel-steer';
+
+const session = (over: Partial<SessionMeta> = {}): SessionMeta => ({
+  id: SID,
+  engine: 'claude',
+  title: SID,
+  cwd: '/ws',
+  chatMode: 'work',
+  modelId: 'claude/sonnet',
+  permissionMode: 'default',
+  planMode: false,
+  status: 'running',
+  capabilities: { goal: false, steer: true, steerCancel: true, fork: false, compact: false },
+  createdAt: 0,
+  updatedAt: 0,
+  pinned: false,
+  ...over,
+});
+
+let cancelMock: Mock;
+let outboxSave: Mock;
+let queueSync: Mock;
+
+beforeEach(() => {
+  cancelMock = vi.fn().mockResolvedValue('cancelled');
+  outboxSave = vi.fn().mockResolvedValue(undefined);
+  queueSync = vi.fn();
+  window.cyberslots = {
+    sessionCancelSteer: cancelMock,
+    outboxSave,
+    remoteQueueSync: queueSync,
+  } as never;
+  useChatStore.setState({
+    sessions: [session()],
+    ui: {},
+    queues: {
+      [SID]: [
+        { id: 'q1', text: '第一条' },
+        { id: 'q2', text: '引导中的一条', steering: true },
+        { id: 'q3', text: '第三条' },
+      ],
+    },
+    activeSessionId: SID,
+    settings: { language: 'zh' } as never,
+  } as never);
+});
+
+afterEach(() => {
+  vi.clearAllMocks();
+});
+
+const queueIds = (): string[] => (useChatStore.getState().queues[SID] ?? []).map((q) => q.id);
+const queueItem = (id: string) => (useChatStore.getState().queues[SID] ?? []).find((q) => q.id === id);
+
+describe('chatStore.cancelSteer · 只清标记、保留队列项', () => {
+  it('★ cancelled：清 steering、数组身份与位置不变（不删除、不插队）', async () => {
+    const r = await useChatStore.getState().cancelSteer(SID, 'q2');
+
+    expect(r).toBe('cancelled');
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(cancelMock).toHaveBeenCalledWith(SID, 'q2');
+    // 队列项一个不少、顺序完全不变 —— 撤回不是删除。
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(queueItem('q2')).toMatchObject({ text: '引导中的一条', steering: false });
+    // 相邻项的 steering 状态不受牵连。
+    expect(queueItem('q1')?.steering).toBeFalsy();
+    expect(queueItem('q3')?.steering).toBeFalsy();
+  });
+
+  it('★ consumed：保持 steering=true（等 user.echo / steer.confirmed 移除），不静默删除', async () => {
+    cancelMock.mockResolvedValue('consumed');
+
+    const r = await useChatStore.getState().cancelSteer(SID, 'q2');
+
+    expect(r).toBe('consumed');
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(queueItem('q2')?.steering).toBe(true);
+  });
+
+  it('unsupported / unknown：同样保持 steering=true（不假装成功）', async () => {
+    cancelMock.mockResolvedValueOnce('unsupported').mockResolvedValueOnce('unknown');
+
+    await expect(useChatStore.getState().cancelSteer(SID, 'q2')).resolves.toBe('unsupported');
+    expect(queueItem('q2')?.steering).toBe(true);
+
+    await expect(useChatStore.getState().cancelSteer(SID, 'q2')).resolves.toBe('unknown');
+    expect(queueItem('q2')?.steering).toBe(true);
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+  });
+
+  it('IPC 抛错：返回 unknown、保持 steering（不删项）', async () => {
+    cancelMock.mockRejectedValue(new Error('ipc down'));
+
+    const r = await useChatStore.getState().cancelSteer(SID, 'q2');
+
+    expect(r).toBe('unknown');
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(queueItem('q2')?.steering).toBe(true);
+  });
+
+  it('队列项已不存在：返回 none，且不打扰引擎', async () => {
+    const r = await useChatStore.getState().cancelSteer(SID, 'missing');
+
+    expect(r).toBe('none');
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+  });
+
+  it('★ 撤回成功且回合已结束：恢复普通排队项并补一次派发（不永久滞留）', async () => {
+    vi.useFakeTimers();
+    try {
+      // turn.ended 先于撤回回执：会话已 idle，之后不会再有事件来踢队列。
+      useChatStore.setState({ sessions: [session({ status: 'idle' })] });
+
+      await expect(useChatStore.getState().cancelSteer(SID, 'q2')).resolves.toBe('cancelled');
+
+      // dispatchNextQueued 摘走了队首普通项 q1；q2 已恢复普通排队项、留在原位。
+      expect(queueIds()).toEqual(['q2', 'q3']);
+      expect(queueItem('q2')).toMatchObject({ text: '引导中的一条', steering: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('chatStore.steerQueued · steerAcked（受理后才允许撤回）', () => {
+  it('IPC 在途 steerAcked=false；受理成功置 true', async () => {
+    let resolveSteer!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((res) => {
+      resolveSteer = res;
+    });
+    (window.cyberslots as unknown as { sessionSteer: Mock }).sessionSteer = vi.fn(() => pending);
+
+    const run = useChatStore.getState().steerQueued(SID, 'q2');
+    await Promise.resolve();
+    // 乐观置位 steering 但尚未受理：UI 据此只显示 spinner（不出现撤回 X）。
+    expect(queueItem('q2')).toMatchObject({ steering: true, steerAcked: false });
+
+    resolveSteer(true);
+    await expect(run).resolves.toBe('steering');
+    expect(queueItem('q2')).toMatchObject({ steering: true, steerAcked: true });
+  });
+});
+
+describe('chatStore.applyEnvelope · steer.cancelled', () => {
+  const push = (messageId: string, reason: 'user' | 'engine'): void => {
+    applyEnvelope(useChatStore.setState as never, useChatStore.getState as never, {
+      sessionId: SID,
+      event: { type: 'steer.cancelled', messageId, reason },
+      ts: Date.now(),
+    } as never);
+  };
+
+  it('★ 事件清 steering、保留队列项在原位置（不删除）', () => {
+    push('q2', 'engine');
+
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(queueItem('q2')).toMatchObject({ text: '引导中的一条', steering: false });
+  });
+
+  it('user 撤回事件同样幂等（与 cancelSteer 返回值路径可能重复到达）', () => {
+    push('q2', 'user');
+    push('q2', 'user');
+
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(queueItem('q2')?.steering).toBe(false);
+  });
+
+  it('未知 messageId 不影响任何队列项', () => {
+    push('nope', 'engine');
+
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(queueItem('q2')?.steering).toBe(true);
+  });
+
+  it('★ 事件撤回且回合已结束：同样补一次派发（不永久滞留）', () => {
+    vi.useFakeTimers();
+    try {
+      useChatStore.setState({ sessions: [session({ status: 'idle' })] });
+      push('q2', 'engine');
+
+      // q2 恢复普通排队项；队首 q1 被 dispatchNextQueued 摘走。
+      expect(queueIds()).toEqual(['q2', 'q3']);
+      expect(queueItem('q2')).toMatchObject({ text: '引导中的一条', steering: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

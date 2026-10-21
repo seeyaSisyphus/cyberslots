@@ -1,22 +1,21 @@
 /**
- * ColumnOverlay — 全屏浮层底座（模态遮罩 / 灯箱通用）。
+ * ColumnOverlay — 会话列浮层的兼容壳（airspace 统一契约）。
  *
- * 优先 portal 进会话列宿主（overlayHostStore，ChatView 中间列）：浮层相对
- * 会话列 absolute inset-0，物理上避开 dock「网页」tab 的 WebContentsView
- * airspace（原生 view 恒在 HTML 之上，fixed 全屏浮层伸进 dock 区会被盖住、
- * 看不到也点不到）。遮罩只覆盖会话列，dock 区不遮——网页保持可见可交互。
+ * 语义已收敛到 OverlaySurface mode="column"：优先 portal 进会话列宿主
+ * （overlayHostStore，ChatView 中间列），浮层相对会话列 absolute inset-0，
+ * 物理上避开 dock「网页」tab 的 WebContentsView airspace（原生 view 恒在
+ * HTML 之上，fixed 全屏浮层伸进 dock 区会被盖住、看不到也点不到）。
+ * 遮罩只覆盖会话列，dock 区不遮——网页保持可见可交互。
  *
- * 无宿主时退化为 fixed 全屏（总控台等无 dock 场景，行为同改造前）。
+ * 无宿主时就地渲染 fixed 全屏（与改造前一致），不 portal、不登记 reason ——
+ * 无 ChatView 即无 dock，不存在原生 view 遮挡。
  *
- * 用法：把原来最外层 `fixed inset-0 z-N ...` 的遮罩 div 换成 ColumnOverlay，
- * 动画/颜色类经 className 透传，遮罩关闭事件经 onClick/onMouseDown 透传；
- * 弹窗本体作为 children，宽度类需自带 max-w-full 兜底窄会话列。
+ * 新代码请直接用 OverlaySurface / DialogFrame；本文件只为既有调用点保留。
  */
 
-import { useEffect, type MouseEventHandler, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
+import type { MouseEventHandler, ReactNode } from 'react';
 
-import { useOverlayHostStore } from '../store/overlayHostStore';
+import OverlaySurface from './OverlaySurface';
 
 export default function ColumnOverlay({
   z = 'z-40',
@@ -31,21 +30,16 @@ export default function ColumnOverlay({
   onMouseDown?: MouseEventHandler<HTMLDivElement>;
   children: ReactNode;
 }): JSX.Element {
-  const host = useOverlayHostStore((s) => s.el);
-
-  useEffect(() => {
-    useOverlayHostStore.getState().incrementOverlay();
-    return () => useOverlayHostStore.getState().decrementOverlay();
-  }, []);
-
-  const node = (
-    <div
-      className={`${host ? 'absolute' : 'fixed'} inset-0 ${z} ${className}`}
+  return (
+    <OverlaySurface
+      mode="column"
+      z={z}
+      className={className}
       onClick={onClick}
       onMouseDown={onMouseDown}
+      source="column.overlay"
     >
       {children}
-    </div>
+    </OverlaySurface>
   );
-  return host ? createPortal(node, host) : node;
 }

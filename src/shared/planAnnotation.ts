@@ -150,7 +150,7 @@ export function buildAnnotationList(annotations: PlanAnnotation[]): string {
 /** 忙拒（4009 session_busy）退避重投的默认节奏：累计约 37s。
  *
  *  用途：计划批注重审时先把挂起的计划审批卡答掉/中断旧回合，再把批注 prompt
- *  送进引擎 —— 回合收尾是异步的（omp 的 cancel 只是转发中断、turn.ended 后
+ *  送进引擎 —— 回合收尾是异步的（cancel 只是转发中断、turn.ended 后
  *  status 才回落），此窗口内 session.send 必被 4009 拒。两端同源：判定「忙」
  *  由调用方注入（各端 RpcError 类不同），本函数只负责退避与放弃时机。 */
 export const BUSY_RETRY_DELAYS_MS = [600, 1200, 2000, 3000, 4000, 5000, 5000, 5000, 5000, 5000];
@@ -184,7 +184,7 @@ export async function retryWhileBusy<T>(
 /** 「计划评审面」判据（两端唯一真源）——决定是否挂批注 UI / 升格大抽屉。
  *
  *  三种承载形态（全引擎穷举，见 AGENTS 与 engineCapabilities）：
- *  1. `planReview`：claude / kimi / omp 的审批卡（引擎原生 ExitPlanMode 类）；
+ *  1. `planReview`：claude / kimi 的审批卡（引擎原生 ExitPlanMode 类）；
  *  2. `planDocument`：opencode plan_exit 合成卡（**当前为死路径**，保留兜底）；
  *  3. `planReviewIntent`：dsh 的计划评审提问卡 —— dsh 刻意不置 planReview
  *     （避免 planDoc 合成造出假实施按钮），由适配器按引擎的
@@ -200,3 +200,13 @@ export function isPlanReviewSurface(card: {
 }): boolean {
   return Boolean(card.planReview || card.planDocument || card.planReviewIntent);
 }
+
+/** 「计划重审可携带批注/附言」的引擎集合（双端唯一真源，**逐字冻结**）。
+ *
+ *  ⚠ 不得复用 `engineSupportsAskUserFreeText`：其 native 集另含 codex / omp-rpc，
+ *  误用会把 omp-rpc 拉进 reject+note 通道。
+ *  - dsh 在移动端走 note-only（optionId=null）纯 custom，传输差异留在端内，不进谓词。 */
+export function planReviewCarriesNote(engine: string | undefined): boolean {
+  return engine === 'claude' || engine === 'kimi' || engine === 'dsh' || engine === 'opencode';
+}
+

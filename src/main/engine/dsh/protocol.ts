@@ -407,6 +407,19 @@ export type DshNormalizedEvent =
    *  `sourceKind`/`sourceSummary`/`senderSessionId` 是**归因**（宿主后台任务结算
    *  通知 `tool-jobs` 等）：消息本身照常按用户消息渲染，适配器另据它收子代理卡。 */
   | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; goalRound?: number; sourceKind?: string; sourceSummary?: string; senderSessionId?: string; text?: string; seq?: number; time?: number }
+  /** `agent/inbox/spliced`：引擎待处理收件箱（next-turn / next-step）的一次变更。
+   *
+   *  steer 撤回的**唯一坐标来源**：`session/prompt{mode:'steer'}` 被引擎受理后，
+   *  `agent.steer(message)` 把消息插入 next-step，落一条
+   *  `{target:'next-step', start, inserted:[UserMessage]}`；`inserted[].id` 是引擎
+   *  收件箱项 id（`session/updateQueue` 的 itemId），`inserted[].source.rpcId` 是
+   *  prompt 的 requestId（对上本端在途 steer）。撤回 = 按该 itemId 发
+   *  `session/updateQueue{action:{kind:'remove'}}`。
+   *
+   *  `outcome:'canceled'` 出现在引擎**丢弃**待处理项时（取消回合会清空 next-step /
+   *  next-turn），此时 `removedCount` 有值、`inserted` 为空 —— 载荷不携被移除项的
+   *  身份，只能做 best-effort 归因（见 DshAdapter.applyInboxSpliced）。 */
+  | { kind: 'inboxSpliced'; sessionId: string; target: string; inserted: Array<{ id: string; rpcId?: string }>; removedCount?: number; outcome?: string; seq?: number; time?: number }
   /** 模型请求一次工具调用（参数已拼装为完整 JSON 串；0.1.2 起无 view 槽）。 */
   | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number; time?: number }
   /** meta = 工具自报 presentationMeta（minimal preset 的持久 shell 未声明，防御性透传）。
@@ -506,8 +519,14 @@ export type DshNormalizedEvent =
  * 系统提示词 surface 节点（v3 起每回合落一条，本客户端不自建镜像）；command/
  * permission/sandbox/approval 审计对（/permission 断言的状态回声与审批审计，
  * 适配器以瀑布/应答为准）；end-seed、
- * 收件箱、自动标题、模型选择落库（投影已读）、preset 选中回声、PTC 派发对
+ * 自动标题、模型选择落库（投影已读）、preset 选中回声、PTC 派发对
  * （minimal preset 不挂 code-mode 插件，防御性静默）。
+ *
+ * ⚠ `agent/inbox/spliced` **不在**此列（2026-10-20 接线）：它曾因「收件箱无 UI 面」
+ * 被静默，但 steer 撤回必须知道引擎收件箱项的 `id`（`session/updateQueue` 的
+ * itemId），而 `inserted[].source.rpcId` 是唯一能把在途 steer 与引擎项对上号的
+ * 凭据 —— 静默会让「引导中」永远拿不到撤回坐标（只能落到 unknown）。现归一为
+ * `inboxSpliced` → 适配器登记 engineItemId / 处理 `outcome:'canceled'`。
  *
  * ⚠ `llm/retry` **不在**此列（2026-10-18 接线）：它曾因「无对应 UI 面」被静默，
  * 但重试等待期**没有任何其它 surface 帧** —— stream idle timeout 默认 5 分钟，
@@ -538,7 +557,6 @@ const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'llm/retry-started',
   'request/header', 'session/end-seed', 'command/run', 'command/done',
   'permission/preset', 'sandbox/mode', 'approval/policy', 'approval/asked', 'approval/decided',
-  'agent/inbox/spliced',
   'session/title', 'session/title-llm-request',
   'model/selection', 'agent-preset/selected',
   'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
@@ -790,6 +808,9 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
         ...(strOr(source.senderSessionId) === undefined ? {} : { senderSessionId: strOr(source.senderSessionId) }),
       };
     }
+    // 收件箱变更（steer 撤回的坐标来源，见 inboxSpliced 类型注释）。
+    case 'agent/inbox/spliced':
+      return normalizeInboxSpliced(sessionId, event, data);
     case 'subagent/catalog':
       return normalizeSubagentCatalog(sessionId, data);
     case 'tool/call':
@@ -862,6 +883,45 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       if (KNOWN_IGNORED_SESSION_EVENTS.has(type)) return null;
       return { kind: 'unknown', sessionId, frameType: `event:${type}`, raw: event };
   }
+}
+
+/**
+ * `agent/inbox/spliced` → 归一化收件箱变更。
+ *
+ * wire 载荷（`@deepseek-ai/dsh-agent` 的 SessionEventMap 原文）：
+ * `{ target: 'next-turn'|'next-step', start, removedCount?, inserted: UserMessage[],
+ *    outcome?: 'canceled' }`。`UserMessage = { id, role:'user', content, source }`，
+ * `source.kind='user'` 时携 `rpcId`（= session/prompt 的 requestId）。
+ *
+ * 只取撤回需要的两列：`inserted[].id`（引擎收件箱项 id）与 `source.rpcId`。
+ * `id` 缺失的条目丢弃（没有 itemId 就无法撤回）；整个载荷畸形（target 缺失 /
+ * inserted 非数组）归一为 unknown 记账 —— 协议漂移不得静默，否则「撤回永远
+ * unknown」在日志里毫无痕迹。
+ */
+function normalizeInboxSpliced(sessionId: string, event: Record<string, unknown>, data: Record<string, unknown>): DshNormalizedEvent {
+  const target = strOr(data.target);
+  if (!target || !Array.isArray(data.inserted)) {
+    return { kind: 'unknown', sessionId, frameType: 'event:agent/inbox/spliced:bad-payload', raw: event };
+  }
+  const inserted: Array<{ id: string; rpcId?: string }> = [];
+  for (const item of data.inserted) {
+    if (!isObj(item)) continue;
+    const id = strOr(item.id);
+    if (!id) continue;
+    const source = isObj(item.source) ? item.source : {};
+    const rpcId = strOr(source.rpcId);
+    inserted.push({ id, ...(rpcId === undefined ? {} : { rpcId }) });
+  }
+  const removedCount = numOr(data.removedCount);
+  const outcome = strOr(data.outcome);
+  return {
+    kind: 'inboxSpliced',
+    sessionId,
+    target,
+    inserted,
+    ...(removedCount === undefined ? {} : { removedCount }),
+    ...(outcome === undefined ? {} : { outcome }),
+  };
 }
 
 /**
@@ -1407,6 +1467,24 @@ export function sessionCreateArgs(opts: { cwd?: string; sessionId?: string; agen
  */
 export function sessionPromptArgs(requestId: string, sessionId: string, mode: 'queue' | 'steer', content: Array<Record<string, unknown>>): Record<string, unknown> {
   return { request: { requestId, sessionId, mode, content } };
+}
+
+/** `session/updateQueue` 的 action（wire 三态；本端只用 `remove` 撤回引导）。
+ *  `edit.content` 只接受 text 块（服务端 `session/attachment-invalid` 拒非文本）。 */
+export type DshQueueAction =
+  | { readonly kind: 'edit'; readonly content: Array<{ type: 'text'; text: string }> }
+  | { readonly kind: 'remove' }
+  | { readonly kind: 'steer' };
+
+/**
+ * `session/updateQueue` 的 args（session/* 恒为单个 request 参数）。
+ *
+ * `itemId` 是**引擎收件箱项 id**（`agent/inbox/spliced.inserted[].id`，即
+ * user/message 的 message id），**不是** prompt 的 requestId —— 拿 requestId 当
+ * itemId 会稳定落 `session/queue-item-not-found`（撤回被误判成「已被消费」）。
+ */
+export function sessionUpdateQueueArgs(sessionId: string, itemId: string, action: DshQueueAction): Record<string, unknown> {
+  return { request: { sessionId, itemId, action } };
 }
 
 export function sessionCancelArgs(sessionId: string): Record<string, unknown> {

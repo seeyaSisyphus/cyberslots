@@ -1,10 +1,11 @@
 /**
  * changeStats — 变更清单「+N / −N」统计块的**列宽计算**（纯函数，双端共用）。
  *
- * 为什么只下沉这一半：`DiffStat` 组件（inline-grid 双列 + U+2212 真减号 +
- * `invisible` 保列位）两端逐字相同，但它是 React 组件、受 R2 约束进不了 shared，
- * 故各端各留一份壳；列宽算法（`changeStatCh`）是「+N/−N 列宽对齐」的唯一口径，
- * 必须单源 —— 它决定 `gridTemplateColumns` 的 ch 值，两端算错一处就会出现
+ * 为什么这里只有列宽算法：`DiffStat` 组件本身（inline-grid 双列 + U+2212 真减号 +
+ * `invisible` 保列位）的实现已上收到 `src/shared-ui/components/DiffStat.tsx`
+ * （跨端共享表现层；R2 仍只管 `src/shared` 的纯逻辑），两端 `changeStats.tsx`
+ * 只留 re-export barrel；列宽算法（`changeStatCh`）仍是「+N/−N 列宽对齐」的唯一
+ * 口径，必须单源 —— 它决定 `gridTemplateColumns` 的 ch 值，两端算错一处就会出现
  * 「单数幽灵空格膨胀 / 三位数挤推列错位」（AGENTS.md 第 12/37 条实测收口过的坑）。
  *
  * 【严禁随意修改】本对齐口径（含 minCh 保底与符号位计入宽度）历经多次回归反复

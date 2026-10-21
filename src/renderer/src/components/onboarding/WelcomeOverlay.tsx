@@ -48,6 +48,7 @@ export default function WelcomeOverlay(): JSX.Element | null {
 
   return (
     <div
+      data-airspace-safe="welcome-overlay"
       className={`fixed inset-0 z-[95] flex items-center justify-center overflow-y-auto bg-bg-canvas px-6 ${
         stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'
       }`}

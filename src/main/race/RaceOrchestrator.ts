@@ -15,7 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS } from '@shared/types';
 import type { EngineId, PermissionMode, UsageInfo } from '@shared/types';
 import type {
   RaceAdoptStrategy,
@@ -29,11 +29,12 @@ import type {
   RaceRepairRound,
   RaceRole,
   RaceRoleConfig,
+  RaceRoleConfigs,
   RaceStage,
   RaceWorkStage,
   RacerRole,
 } from '@shared/race';
-import { RACE_ROLES, RACER_ROLES, raceOutcome, resolveRoleMode } from '@shared/race';
+import { RACE_ROLES, RACER_ROLES, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../engine/automatedPromptGuard';
 import {
@@ -185,6 +186,36 @@ export class RaceOrchestrator {
     return this.groups.get(raceId);
   }
 
+  /** 新赛马角色引擎闸口：旧 ACP `omp` 归一为 `omp-rpc`（存量客户端/手编载荷），
+   *  其余未知引擎在建场前显式拒绝 —— 否则要等到 spawnRole →
+   *  SessionManager.buildAdapter 才抛错，此时赛马记录已落库、阶段链已开跑。 */
+  private normalizeCreateRoles(roles: RaceRoleConfigs): RaceRoleConfigs {
+    const out = { ...roles };
+    const index = out as unknown as Record<string, RaceRoleConfig | undefined>;
+    for (const role of [...RACE_ROLES, 'preJudge'] as RaceRole[]) {
+      const cfg = index[role];
+      if (!cfg) continue;
+      index[role] = this.normalizeRoleConfig(role, cfg);
+    }
+    return out;
+  }
+
+  /** 单角色引擎归一/校验 —— 建场 / 载入 / 更新三条入口的**单一真源**：
+   *  已移除的 ACP `omp` 归一为 `omp-rpc`；其余未知引擎显式拒绝（绝不猜、不静默跑错引擎）。 */
+  private normalizeRoleConfig(role: RaceRole, cfg: RaceRoleConfig): RaceRoleConfig {
+    const engine = (cfg as { engine?: unknown }).engine;
+    if (engine === 'omp') {
+      log.warn('race', 'legacy omp engine normalized to omp-rpc', { role });
+      return { ...cfg, engine: 'omp-rpc' };
+    }
+    if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
+      throw new Error(
+        L(`未知引擎: ${String(engine)}（角色 ${role}）`, `Unknown engine: ${String(engine)} (role ${role})`),
+      );
+    }
+    return cfg;
+  }
+
   /** Start a new race: create the record and kick off planning. */
   create(req: RaceCreateRequest): RaceGroup {
     const now = Date.now();
@@ -193,7 +224,7 @@ export class RaceOrchestrator {
       prompt: req.prompt,
       attachments: req.attachments?.length ? req.attachments : undefined,
       cwd: req.cwd,
-      roles: req.roles,
+      roles: this.normalizeCreateRoles(req.roles),
       stage: 'planning',
       sessions: {},
       finalPlanVersion: 1,
@@ -408,6 +439,11 @@ export class RaceOrchestrator {
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
     const g = this.groups.get(raceId);
     if (!g || g.stage === 'done') return;
+    // 与建场（normalizeCreateRoles）/载入（normalizePersistedRoles）同一口径：
+    // 旧手机包缓存里仍有已移除的 ACP 引擎名，或手编载荷可能提交 'omp'/未知 id。
+    // 不在这里归一/拒绝，要等到 spawnRole → buildAdapter 才炸 —— 此时赛马已落库、
+    // 阶段链已开跑，用户只能看着一次注定失败的赛马跑完。
+    cfg = this.normalizeRoleConfig(role, cfg);
     if (role === 'judge') return this.updateJudge(g, cfg);
     if (role === 'builder') return this.updateBuilder(g, cfg);
     if (role === 'auditor') return this.updateAuditor(g, cfg);
@@ -1557,15 +1593,10 @@ export class RaceOrchestrator {
    *  虽只剩受沙箱约束的持久 shell，但赛马泳道没有审批操作区、以 auto 自动批准
    *  跑，靠 READONLY_GUARD 兑底）。注意 dsh 的只读角色自 2026-09-30 起**已放开可选**
    *  （不再有 UI 层 Builder-only 前置闸），护栏是它们唯一的只读约束来源。 */
-  /** 只读角色靠**提示词护栏**兜底的引擎（引擎侧无真只读沙箱/不进 plan）——
-   *  名单必须与 `@shared/race` 的 `readOnlyMode` 同口径：**漏一处 = 只读角色既不进
-   *  plan 也不挂护栏（无任何只读约束）**。omp-rpc 与 kimi 同组（无 plan 模式，
-   *  readOnlyMode 给 `{auto, planMode:false}`），故在此具名。 */
+  /** 判据单一真源即 `readOnlyMode`：不进 plan 的引擎（kimi/agy/dsh/omp-rpc）
+   *  必须挂提示词护栏 —— 漏一处 = 只读角色既不进 plan 也不挂护栏（无任何只读约束）。 */
   private needsGuard(role: RaceRole, cfg: RaceRoleConfig): boolean {
-    return (
-      role !== 'builder' &&
-      (cfg.engine === 'kimi' || cfg.engine === 'antigravity' || cfg.engine === 'dsh' || cfg.engine === 'omp-rpc')
-    );
+    return role !== 'builder' && readOnlyMode(cfg.engine).planMode === false;
   }
 
   private setStage(g: RaceGroup, stage: RaceStage): void {

@@ -2035,6 +2035,100 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     await adapter.dispose();
   });
 
+  it('★ 子代理内部后台命令的 task_started 不得在主会话建占位卡/入账（僵尸后台卡回归）', async () => {
+    // 2026-10-20 真机事故：workflow 子代理用 run_in_background 跑 git clone，
+    // task_started 被转发到父流 → 旧实现建了一张只有 call ID 的 {background:true}
+    // pending 卡；终态 task_notification 只投递给子代理，父会话永远等不到 →
+    // 移动端 BackgroundRail 从消息流派生，永久显示「后台任务 (2)」。
+    const { adapter, as, events } = makeAdapter();
+    // 子代理转发的 tool_use：只进子代理转录，不进主时间线；其 id 会被 subagentToolUseIds 登记。
+    const forwarded = (id: string) => line({
+      type: 'assistant',
+      parent_tool_use_id: 'agent-1',
+      message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'git clone --depth 1 …', description: 'Sparse clone beaker', run_in_background: true } }] },
+    });
+    as.handleLine(forwarded('sub-bash-2'));
+    // 形态一：只发带 parent_task_id 的 task_started（**不先发** forwarded tool_use），
+    // 单独验证 parent_task_id 半支；否则两个判据冗余、删掉任一半支测试仍绿。
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'sub-task-1', tool_use_id: 'sub-bash-1', task_type: 'local_bash', is_backgrounded: true, parent_task_id: 'agent-task-1' }));
+    // 形态二：workflow 内部 agent 发起的任务不带 parent_task_id —— 由 subagentToolUseIds 兜底识别。
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'sub-task-2', tool_use_id: 'sub-bash-2', task_type: 'local_bash', is_backgrounded: true }));
+    // 父会话不得为子代理内部工具发任何卡（尤其不得发占位背景卡）。
+    expect(upserts(events).some((e) => e.toolCallId === 'sub-bash-1' || e.toolCallId === 'sub-bash-2')).toBe(false);
+    // 不得动共享后台账本（没有 started 快照）。
+    expect(bgStatus(events)).toHaveLength(0);
+    // 不得进回合挂起/后台登记集合。
+    const t = adapter as unknown as { asyncTaskIds: Set<string>; bgTaskToolUses: Set<string> };
+    expect(t.asyncTaskIds.has('sub-bash-1')).toBe(false);
+    expect(t.asyncTaskIds.has('sub-bash-2')).toBe(false);
+    expect(t.bgTaskToolUses.has('sub-bash-1')).toBe(false);
+    expect(t.bgTaskToolUses.has('sub-bash-2')).toBe(false);
+    // 迟到终态同样不得凭空造卡/报喜。
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 'sub-task-1', tool_use_id: 'sub-bash-1', status: 'completed', summary: 'done' }));
+    expect(upserts(events).some((e) => e.toolCallId === 'sub-bash-1')).toBe(false);
+    expect(bgStatus(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('子代理内部的 workflow task_started 同样不得在主会话开 workflow 卡', async () => {
+    // 同源闸门：workflow 分支在主会话里同样只认领主线程发起的 Workflow 工具。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      parent_tool_use_id: 'agent-1',
+      message: { content: [{ type: 'tool_use', id: 'sub-wf-1', name: 'Workflow', input: { script: 'export const meta = { name: "nested" }' } }] },
+    }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'sub-wf-task-1', tool_use_id: 'sub-wf-1', task_type: 'local_workflow', workflow_name: 'nested' }));
+    expect(upserts(events).some((e) => e.toolCallId === 'sub-wf-1')).toBe(false);
+    expect(bgStatus(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('对照：主线程自动后台化的 local_bash 仍建背景卡并入账', async () => {
+    // 防过度收窄：主线程工具（不会进 subagentToolUseIds）的 task_started 必须照旧。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'main-bash-1', name: 'Bash', input: { command: 'npm run dev' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 'main-task-1', tool_use_id: 'main-bash-1', task_type: 'local_bash', is_backgrounded: true }));
+    const frames = upserts(events).filter((e) => e.toolCallId === 'main-bash-1');
+    expect(frames.some((e) => e.content?.background === true)).toBe(true);
+    const t = adapter as unknown as { asyncTaskIds: Set<string>; bgTaskToolUses: Set<string> };
+    expect(t.asyncTaskIds.has('main-bash-1')).toBe(true);
+    expect(t.bgTaskToolUses.has('main-bash-1')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('自动后台化占位卡用 task_started.description 作可读标题（无主线程工具卡时）', async () => {
+    // 用户可见名不能是 call_00_…：无工具卡时旧实现由 messageFold 回落到 toolCallId。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-desc', tool_use_id: 'bash-desc', task_type: 'local_bash', is_backgrounded: true, description: 'Sparse clone beaker' }));
+    const mark = upserts(events).find((e) => e.toolCallId === 'bash-desc' && e.content?.background === true);
+    expect(mark?.title).toBe('Sparse clone beaker');
+    await adapter.dispose();
+  });
+
+  it('主线程已有工具卡时，占位帧不覆盖卡面命令标题', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-title', name: 'Bash', input: { command: 'npm run dev', description: '启动开发服务器' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-title', tool_use_id: 'bash-title', task_type: 'local_bash', is_backgrounded: true, description: '启动开发服务器' }));
+    const frames = upserts(events).filter((e) => e.toolCallId === 'bash-title');
+    // 断言「有效标题」而非「末帧没有 title 键」：实现若带相同标题的帧也应等价通过。
+    const effective = frames.at(-1)?.title ?? frames[0]?.title;
+    expect(effective).toBe('npm run dev');
+    await adapter.dispose();
+  });
+
+  it('占位卡标题单行化并截 60 字（防多行/超长 description 破坏卡面）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const raw = 'Sparse clone beaker\nwith a very long description that exceeds sixty characters for sure';
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-long', tool_use_id: 'bash-long', task_type: 'local_bash', is_backgrounded: true, description: raw }));
+    const mark = upserts(events).find((e) => e.toolCallId === 'bash-long' && e.content?.background === true);
+    const title = mark?.title ?? '';
+    expect(title).not.toContain('\n');
+    expect(title.startsWith('Sparse clone beaker ')).toBe(true);
+    expect(title.length).toBeLessThanOrEqual(61);
+    await adapter.dispose();
+  });
+
   it('后台派发立即失败回滚时登记一并清掉：迟到通知不再重复入账', async () => {
     // 回滚路径（is_error 的 tool_result）要同时回收 bgTaskToolUses 里的登记 ——
     // 否则这条 id 会在账本里滞留，后续（不该来的）终态通知照旧入账，凭空多出

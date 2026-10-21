@@ -22,7 +22,6 @@ vi.mock('../config/engineConfigs', () => ({
     kimi: { exists: true, providers: [] },
     codex: { exists: true, catalogModels: [] },
     opencode: { installed: true },
-    omp: { installed: true },
     // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp-rpc': { installed: true },
     antigravity: { installed: true },
@@ -30,7 +29,7 @@ vi.mock('../config/engineConfigs', () => ({
     dsh: { installed: false },
   }),
 }));
-vi.mock('../engine/omp/resolveOmp', () => ({ fetchOmpCatalogCached: async () => null }));
+vi.mock('../engine/ompShared/resolveOmp', () => ({ fetchOmpCatalogCached: async () => null }));
 
 import type { AppSettings, CronTask, SessionMeta } from '@shared/types';
 import { RpcHandler, type RpcCtx } from './rpcHandler';

@@ -49,7 +49,7 @@
  */
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join, posix, relative } from 'node:path';
 import ts from 'typescript';
 
 const PKG_ROOT = join(import.meta.dirname, '..');
@@ -389,6 +389,338 @@ const R4_EXEMPTIONS = [
 
 
 
+/**
+ * 规则 R7：跨端共享表现层 `src/shared-ui`（与 `src/shared` 平级）。
+ *
+ * 背景（契约 202）：双端有若干「逐字同构」的纯表现组件。把它们下沉到唯一真源
+ * 后，包装器必须只剩「取共享实现 + 注入端内差异」的薄壳 —— 否则会出现
+ * 「共享件在、旧实现也在」的半迁移，下一次调参又只改一端。
+ *
+ * R7-P 纯净性（`src/shared-ui/**` 非测试文件）：
+ *   · 裸模块只允许 react / react/jsx-runtime / lucide-react / @shared/*；
+ *   · 相对 import 必须解析在 src/shared-ui 内；
+ *   · 禁止副作用 import、electron、node 内置、zustand、@/、@test/、@shared-ui 自别名；
+ *   · 模块顶层不得有加载期副作用调用（setInterval / fetch / new Audio …）；class
+ *     表达式的 static 初始化、extends、装饰器、enum 成员初始化、namespace 体同样
+ *     在 import 时求值，一并扫描（函数/方法体不扫）；
+ *   · 禁止 DOM 全局（复用 R2 的 FORBIDDEN_GLOBALS）、useT() 调用、fixed+inset-0、
+ *     antigravity 字符串、原生 title=。全局禁令只判**值位置**：类型注解、
+ *     `forwardRef<HTMLDivElement>`、`typeof process` 在运行时被擦除，不误报。
+ *     `globalThis.x` / `globalThis['x']` 与 `const { document } = globalThis`
+ *     （含 `const g = globalThis; const { document } = g` 一层别名）同样判红 ——
+ *     解构简写的绑定名会被「声明位置」跳过，必须单独识别。
+ *   动机：shared-ui 同时被 Electron 渲染层与移动端打包，一旦引入平台依赖/状态库/
+ *   端内 i18n，就会把双实例或构建失败泄漏给另一端。
+ *
+ * R7-D 方向：`src/shared`、`src/main`、`src/preload` 不得 import `@shared-ui`。
+ *   依赖方向只能是 renderer/mobile → shared-ui → shared，反向即架构倒置
+ *   （主进程没有 React，shared 必须保持非交互）。
+ *
+ * R7-W 包装器 parity（读取 scripts/shared-ui-registry.json）：
+ *   · 每个条目：shared 必须位于 `src/shared-ui/components/` 下、desktop 必须位于
+ *     `src/renderer/` 下、mobile 必须位于 `mobile/src/` 下（分层 fail-closed：
+ *     否则「注册表说共享件在旧实现文件」就能同时绕过 R7-P 纯净性与半迁移判据）；
+ *     三端路径先 posix.normalize，`..` 穿越与测试文件（*.test.* / *.spec.*）一律拒绝；
+ *   · 共享文件存在、导出命名导出，桌面/移动包装器存在，且**导出的绑定真的来自
+ *     共享模块**（type-only、import 了却导出端内旧实现、namespace 只在注释里出现
+ *     都不算）；
+ *   · 包装器的**公开导出面**必须单独登记并逐个解析到共享绑定：`publicExports`
+ *     把公开别名映射到共享导出名（如 CompactionCard → CompactionCardView），
+ *     `defaultExport` 声明 default 指向哪个共享导出。消费点实际 import 的是公开名
+ *     与 default；只校验共享导出名时，「共享壳在 + `export const 公开名 = 旧实现`」
+ *     或「共享壳在 + `export default 旧实现`」仍能落在预算内静默通过（评审 major）。
+ *     公开名/default 一律走 explicitBindings → resolveOrigin，adapter 端允许解析到
+ *     真实引用共享值的本地壳；`export *` 既不提供重命名别名也不提供 default，
+ *     因此不参与这两类放行；
+ *   · `extraExports`（合法转发的纯逻辑符号，如 changeStatCh / orbitStarPath）
+ *     不只校验导出名，还校验**绑定来源**：必须是 `@shared/*` 或注册共享文件的
+ *     值 import/re-export（允许一层本地纯别名）；同名端内实现一律报红 ——
+ *     否则「共享件在 + 端内旧实现」可以直接藏在白名单里（评审 major，契约 202）；
+ *   · 包装器自有行/语句/token 不超过预算（默认 40 行/8 语句/260 token，
+ *     硬上限 60/12/400，注释与 type-only/declare 语句不计）—— 超预算说明端内还在
+ *     维护第二份实现；
+ *   · R7-D 反抄：共享组件与包装器的最长公共 token run 超过 copyRunTokens
+ *     （默认 40，**条目覆盖值硬上限 60**）即报「包装器内联旧实现」；
+ *     覆盖值超硬上限本身即违规，不允许用注册表关掉反抄判据；
+ *   · `src/shared-ui/components` 下未登记的 .tsx 报错（提取即登记，禁止裸奔）。
+ *
+ * R7-C 接线：alias / dedupe / tailwind content / tsconfig paths+include /
+ *   各守卫扫描根必须真的接上 shared-ui。alias 按 resolve/join/URL 组合求值后
+ *   **精确**比较；tailwind/tsconfig 目标规范化后拒绝 `..` 近似路径；package.json
+ *   的 check-reuse 必须是真实模式且整条命令的退出码可传播；run-gates 的 cmd/args
+ *   必须精确。结构判据只认**顶层**声明（函数内诱饵数组不算）、重复键一律
+ *   fail-closed、coverage 分区 test 必须是单表达式/单 return 的 startsWith 判据。
+ *   配置解析失败一律 fail-closed（报错而不是静默通过）—— 否则「接线漏了」会
+ *   伪装成「门禁绿了」。
+ *
+ * v1 已知边界（有意为之，勿"顺手补全"）：R7-W 反抄只做「共享组件 ⇄ 两个包装器」
+ * 的成对最长公共 token run，**不做全仓第三文件 K-gram 扫描** —— 后者在 40 万行
+ * 存量上既慢又需要一套基线，留待后续梯队。
+ *
+ * 【规模与拆分】R7 的静态分析 + 自检矩阵刻意做到 fail-closed（每一轮对抗评审都
+ * 实证过可绕过形态），代价是本文件从 ~1.1k 行增长到 ~6.1k 行。当前它仍挂在
+ * `typecheck:web` 链路上且运行约 3.5s，可接受；但**这不是鼓励继续在单文件里堆规则**：
+ * 若 R7 再新增一类判据，或组件数超过 ~10 个，应把 R7-P/D/W/C 与配置求值 helper
+ * 拆到 `scripts/shared-ui-guard.mjs`（独立 `--selftest`），check-reuse.mjs 只保留
+ * 编排与 R1-R6。拆分时按模块搬迁，不要重写判据。
+ */
+const SHARED_UI_DIR = 'src/shared-ui';
+const SHARED_UI_REGISTRY = 'scripts/shared-ui-registry.json';
+const SHARED_UI_ALIAS = '@shared-ui';
+const SHARED_UI_ALLOWED_BARE = new Set(['react', 'react/jsx-runtime', 'lucide-react']);
+const SHARED_UI_DIRECTION_ROOTS = ['src/shared', 'src/main', 'src/preload'];
+const NODE_BUILTINS = new Set([
+  'assert', 'buffer', 'child_process', 'cluster', 'console', 'constants', 'crypto',
+  'dgram', 'diagnostics_channel', 'dns', 'domain', 'events', 'fs', 'http', 'http2',
+  'https', 'inspector', 'module', 'net', 'os', 'path', 'perf_hooks', 'process',
+  'punycode', 'querystring', 'readline', 'repl', 'stream', 'string_decoder', 'sys',
+  'timers', 'tls', 'trace_events', 'tty', 'url', 'util', 'v8', 'vm', 'wasi',
+  'worker_threads', 'zlib',
+]);
+const SHARED_UI_WRAPPER_BUDGET = { lines: 40, statements: 8, tokens: 260 };
+const SHARED_UI_WRAPPER_BUDGET_HARD = { lines: 60, statements: 12, tokens: 400 };
+const SHARED_UI_COPY_RUN_DEFAULT = 40;
+/** 反抄阈值的条目覆盖上限：注册表不得把判据调成「形同虚设」。 */
+const SHARED_UI_COPY_RUN_HARD_MAX = 60;
+/**
+ * 注册表严格 schema：注册表是门禁输入，未知键必须报错。
+ * 早前条目出现 `wrapperBudgets`（拼错）或 `adapter`（死字段）都被静默忽略，
+ * 预算随即回落到宽松默认 —— 薄包装器判据被悄悄关掉（评审 major）。
+ */
+const SHARED_UI_REGISTRY_KEYS = new Set(['version', 'root', 'alias', 'components']);
+const SHARED_UI_REGISTRY_ENTRY_KEYS = new Set([
+  'name',
+  'shared',
+  'desktop',
+  'mobile',
+  'exports',
+  // adapter：显式声明某一端是「适配器包装器」（如移动端 PlanetOrbit 的 memo 适配器）。
+  // 适配器端仍需值导入并真实引用共享组件，只是允许导出本地 memo 壳；预算与反抄判据
+  // 照常生效（见 wrapperReferenceProblems 的 adapterSide 分支）。
+  'adapter',
+  'wrapperBudget',
+  'copyRunTokens',
+  // 公开导出面：消费点 import 的名字未必等于共享导出名（CompactionCard →
+  // CompactionCardView），default 也完全不由 exports 覆盖。两者必须显式登记，
+  // 否则「共享壳在 + 公开名/default 仍是端内旧实现」的半迁移不会被任何判据看到。
+  'publicExports',
+  'defaultExport',
+  // 包装器除了注册组件外还会合法转发少量纯逻辑符号（changeStatCh、
+  // orbitStarPath 一类）。必须显式登记，否则「共享件在 + 额外导出端内旧实现」
+  // 不会出现在任何判据里（评审 major：R7-W 只枚举 registry 登记名）。
+  'extraExports',
+]);
+/** adapter 只允许这两端；键值是该端适配器职责的中文说明（注册表自解释）。 */
+const SHARED_UI_ADAPTER_SIDES = new Set(['desktop', 'mobile']);
+const SHARED_UI_WRAPPER_BUDGET_KEYS = ['lines', 'statements', 'tokens'];
+/** R7-W 分层：shared / desktop / mobile 三端各自必须落在的目录前缀。 */
+const SHARED_UI_SHARED_PREFIX = `${SHARED_UI_DIR}/components/`;
+const SHARED_UI_DESKTOP_PREFIX = 'src/renderer/';
+const SHARED_UI_MOBILE_PREFIX = 'mobile/src/';
+
+/**
+ * R7-P：shared-ui 里禁止的 Node 全局。共享表现层同时进移动端打包，
+ * process.env / Buffer / __dirname / global / require 一旦在模块顶层或组件里
+ * 被求值，移动端（浏览器）会直接抛 ReferenceError。
+ */
+const SHARED_UI_FORBIDDEN_NODE_GLOBALS = new Set([
+  'process',
+  'Buffer',
+  '__dirname',
+  '__filename',
+  'global',
+  'require',
+  // `module.require('electron')` 与 `eval('require')('electron')` 是 require 的等价取模块
+  // 形态（评审 minor 实证可绕过）；两者在跨端共享层都没有合法用途。
+  'module',
+  'eval',
+]);
+
+/**
+ * R7-P：模块顶层**允许**的纯初始化调用白名单。
+ *
+ * 只放「入参是常量、无外部可观察副作用」的构造/纯函数：React 的
+ * memo/forwardRef/createContext、Object/Array/Math/Number/String/JSON/Intl 一族、
+ * 以及 Map/Set/RegExp 等纯容器。setInterval / fetch / new Audio() / addEventListener
+ * 这类一律不在名单内 —— 顶层副作用在模块被 import 的瞬间执行，移动端与桌面端
+ * 都会各跑一遍，是双实例泄漏与构建期崩溃的常见来源。
+ */
+const SHARED_UI_PURE_TOPLEVEL_CALLS = new Set([
+  'memo',
+  'forwardRef',
+  'createContext',
+  'Object.create',
+  'Object.keys',
+  'Object.values',
+  'Object.entries',
+  'Object.fromEntries',
+  'Object.getOwnPropertyNames',
+  'Object.getOwnPropertyDescriptor',
+  'Array.from',
+  'Array.isArray',
+  'Array.of',
+  'String.raw',
+  'JSON.parse',
+  'JSON.stringify',
+  'Symbol',
+  'Symbol.for',
+  'Symbol.iterator',
+  'RegExp',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Intl.NumberFormat',
+  'Intl.DateTimeFormat',
+  'Intl.Collator',
+  'Intl.ListFormat',
+  'Intl.RelativeTimeFormat',
+  'Intl.PluralRules',
+  'Number',
+  'String',
+  'Boolean',
+  'BigInt',
+  'parseInt',
+  'parseFloat',
+  'isNaN',
+  'isFinite',
+]);
+/** 这些对象上的方法默认视为纯函数（Math.max / Number.isFinite / Object.freeze …）。 */
+const SHARED_UI_PURE_TOPLEVEL_OBJECTS = new Set([
+  'Object',
+  'Array',
+  'Math',
+  'Number',
+  'String',
+  'JSON',
+  'Reflect',
+  'Intl',
+]);
+
+/**
+ * 这些静态方法会**改写接收者**（甚至全局对象）。只允许接收者是新建字面量
+ * （`Object.freeze({...})` / `Object.assign({}, {...})`）；`Object.freeze(globalThis)`、
+ * `Object.defineProperty(globalThis, ...)`、`Reflect.set(globalThis, ...)` 必须在
+ * 门禁里报红 —— 它们在模块加载期执行，且会污染双端运行时。
+ */
+const SHARED_UI_MUTATING_STATIC_METHODS = new Set([
+  'Object.freeze',
+  'Object.seal',
+  'Object.preventExtensions',
+  'Object.defineProperty',
+  'Object.defineProperties',
+  'Object.assign',
+  'Object.setPrototypeOf',
+  'Reflect.set',
+  'Reflect.defineProperty',
+  'Reflect.deleteProperty',
+  'Reflect.setPrototypeOf',
+  'Reflect.apply',
+  'Reflect.construct',
+]);
+
+/**
+ * R7-P：顶层**纯方法链**白名单（Array.prototype / String.prototype 的无副作用方法）。
+ *
+ * 评审实证：`export const OPTIONS = BASE_OPTIONS.map(...)`、`[...BASE].sort()`、
+ * `XS.filter(Boolean)` 都被判成「模块顶层副作用」——它们只是对字面量/纯常量的
+ * 派生计算，模块加载时不会触碰外部世界。接收者仍必须是**字面量或顶层字面量常量**
+ * （或另一个已放行的纯调用），导入的未知对象不在此列（fail-closed）。
+ */
+const SHARED_UI_PURE_METHODS = new Set([
+  'map',
+  'filter',
+  'flatMap',
+  'reduce',
+  'reduceRight',
+  'forEach',
+  'some',
+  'every',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'slice',
+  'concat',
+  'flat',
+  'join',
+  'includes',
+  'indexOf',
+  'lastIndexOf',
+  'at',
+  'keys',
+  'values',
+  'entries',
+  'toSorted',
+  'toReversed',
+  'toSpliced',
+  'with',
+  'trim',
+  'trimStart',
+  'trimEnd',
+  'toLowerCase',
+  'toUpperCase',
+  'startsWith',
+  'endsWith',
+  'split',
+  'replace',
+  'replaceAll',
+  'padStart',
+  'padEnd',
+  'repeat',
+  'charAt',
+  'charCodeAt',
+  'codePointAt',
+  'normalize',
+  'toString',
+  'toLocaleString',
+  'valueOf',
+]);
+/** 会修改接收者的方法：只允许作用在**新字面量**上（`[...BASE].sort()` 合法）。 */
+const SHARED_UI_PURE_MUTATING_METHODS = new Set(['sort', 'reverse', 'fill', 'copyWithin', 'splice']);
+/** 会立即调用回调的方法：回调体在模块加载时执行，必须继续扫描。 */
+const SHARED_UI_CALLBACK_METHODS = new Set([
+  'map',
+  'filter',
+  'flatMap',
+  'reduce',
+  'reduceRight',
+  'forEach',
+  'some',
+  'every',
+  'find',
+  'findIndex',
+  'findLast',
+  'findLastIndex',
+  'sort',
+  'toSorted',
+]);
+/** 可作为纯回调直接传入的全局函数（`filter(Boolean)`）。 */
+const SHARED_UI_PURE_CALLBACKS = new Set(['Boolean', 'Number', 'String']);
+
+/** R7-C 必须接线的文件（相对仓库根）。缺文件即 fail-closed。 */
+const SHARED_UI_WIRING_FILES = [
+  'electron.vite.config.ts',
+  'mobile/vite.config.ts',
+  'vitest.config.ts',
+  'tailwind.config.js',
+  'mobile/tailwind.config.ts',
+  'tsconfig.web.json',
+  'mobile/tsconfig.json',
+  'scripts/hooks-guard.mjs',
+  'scripts/ui-guard.mjs',
+  'scripts/coverage-guard.mjs',
+  'scripts/mobile-guard.mjs',
+  'test/fadeMasks.parity.test.ts',
+  // 门禁自身的接线：把 check-reuse 从 typecheck:web 摘掉 / 把 reuse:selftest 从
+  // ci-static 摘掉，都会让「真实门禁」或「门禁自检」静默消失而其余检查全绿。
+  'package.json',
+  'scripts/run-gates.mjs',
+  // 门禁自身的扫描根：把 SCAN_ROOTS 收窄到只扫 renderer/mobile，R7-P 就不再
+  // 扫描 src/shared-ui，而其余接线/注册表检查仍全绿（评审 major）。
+  'scripts/check-reuse.mjs',
+];
+
 const FILE_RE = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 
 function walk(dir, acc) {
@@ -450,9 +782,13 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
     );
     const at = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
     const inShared = relPath === SHARED_DIR || relPath.startsWith(`${SHARED_DIR}/`);
+    const inSharedUi = relPath === SHARED_UI_DIR || relPath.startsWith(`${SHARED_UI_DIR}/`);
+    const inSharedUiDirectionRoot = SHARED_UI_DIRECTION_ROOTS.some(
+      (root) => relPath === root || relPath.startsWith(`${root}/`),
+    );
     const inSingleSource = SINGLE_SOURCE_ROOTS.some((root) => relPath === root || relPath.startsWith(`${root}/`));
     // 测试文件不参与 R1：用例里写个本地 sleep/stub 不会造成生产侧漂移。
-    const isTest = /\.test\.[cm]?[jt]sx?$/.test(relPath);
+    const isTest = /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(relPath);
     const rootsHint = SINGLE_SOURCE_ROOTS.join(' / ');
 
     // ---- R4 markdown 渲染唯一壳（两端渲染层，排除测试与壳定义处）
@@ -623,6 +959,118 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
     }
 
     const visit = (node) => {
+      // ---- R7-P shared-ui 纯净性（非测试文件；fixtures 也算，必须同样纯）
+      if (inSharedUi && !isTest) {
+        const mod = moduleSpecifierOf(node);
+        if (mod) {
+          if (mod.sideEffect) {
+            violations.push(
+              `${relPath}:${at(node)}: R7-P shared-ui 禁止副作用 import \`${mod.spec}\`（只允许显式命名/默认导入）`,
+            );
+          }
+          const bare = !mod.spec.startsWith('.');
+          if (bare) {
+            if (!sharedUiBareAllowed(mod.spec)) {
+              violations.push(
+                `${relPath}:${at(node)}: R7-P shared-ui 禁止依赖 \`${mod.spec}\`（${sharedUiBareReason(mod.spec)}）`,
+              );
+            }
+          } else {
+            const target = resolveModuleTarget(relPath, mod.spec);
+            if (!target || !(target === SHARED_UI_DIR || target.startsWith(`${SHARED_UI_DIR}/`))) {
+              violations.push(
+                `${relPath}:${at(node)}: R7-P shared-ui 相对导入 \`${mod.spec}\` 解析到 ${target ?? '(越出仓库根)'}，必须留在 ${SHARED_UI_DIR}/ 内`,
+              );
+            } else if (
+              /(?:^|\/)__fixtures__(?:\/|$)/u.test(target) ||
+              /(?:^|\/)[^/]*\.(?:test|spec)(?:\.[cm]?[jt]sx?)?$/u.test(target)
+            ) {
+              // 非测试文件不得相对导入测试/夹具：测试文件被 R7-P 整体豁免纯净性扫描，
+              // 一旦被生产组件传递导入，electron/node 依赖就会随移动端产物一起打包。
+              violations.push(
+                `${relPath}:${at(node)}: R7-P shared-ui 非测试文件禁止相对导入测试/夹具 \`${mod.spec}\`（${target}；测试文件不参与纯净性扫描）`,
+              );
+            }
+          }
+        }
+        if (ts.isIdentifier(node) && FORBIDDEN_GLOBALS.has(node.text) && !isTypePosition(node)) {
+          if (!isDeclarationOrBindingName(node) && !isShadowedByLocalBinding(node, node.text)) {
+            violations.push(`${relPath}:${at(node)}: R7-P shared-ui 禁止直接使用平台全局 \`${node.text}\``);
+          }
+        }
+        // Node 全局：共享表现层同时进移动端浏览器打包，process.env / Buffer /
+        // __dirname / global / require 一旦被求值就是 ReferenceError。
+        if (ts.isIdentifier(node) && SHARED_UI_FORBIDDEN_NODE_GLOBALS.has(node.text) && !isTypePosition(node)) {
+          if (!isDeclarationOrBindingName(node) && !isShadowedByLocalBinding(node, node.text)) {
+            violations.push(
+              `${relPath}:${at(node)}: R7-P shared-ui 禁止使用 Node 全局 \`${node.text}\`（移动端无此全局）`,
+            );
+          }
+        }
+        // `globalThis` 本身一律禁止（值位置）：属性/方括号/别名/解构/rest/spread
+        // 任何形态都从同一个全局对象出发，逐形态识别永远补不完（评审多轮实证：
+        // `const g = globalThis; g.document`、`const g = {...globalThis}`、
+        // `const { ...g } = globalThis` 都能绕过）。类型位置（`typeof globalThis`）
+        // 在运行时被擦除，豁免。
+        if (
+          ts.isIdentifier(node) &&
+          node.text === 'globalThis' &&
+          !isTypePosition(node) &&
+          !isDeclarationOrBindingName(node)
+        ) {
+          violations.push(
+            `${relPath}:${at(node)}: R7-P shared-ui 禁止使用 \`globalThis\`（跨端共享层不得触碰平台/Node 全局）`,
+          );
+        }
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'useT') {
+          violations.push(
+            `${relPath}:${at(node)}: R7-P shared-ui 禁止 useT()（i18n 文案必须由包装器以 labels/props 注入）`,
+          );
+        }
+        if (
+          ts.isStringLiteral(node) ||
+          ts.isNoSubstitutionTemplateLiteral(node) ||
+          ts.isTemplateHead(node) ||
+          ts.isTemplateMiddle(node) ||
+          ts.isTemplateTail(node)
+        ) {
+          const text = node.text;
+          if (/\bfixed\b/.test(text) && /\binset-0\b/.test(text)) {
+            violations.push(
+              `${relPath}:${at(node)}: R7-P shared-ui 禁止 fixed + inset-0（共享组件不得自持视口级遮罩，交给调用端 Portal）`,
+            );
+          }
+          if (/antigravity/i.test(text)) {
+            violations.push(`${relPath}:${at(node)}: R7-P shared-ui 禁止 antigravity 字符串（该引擎已冻结）`);
+          }
+        }
+        if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+          for (const attr of node.attributes.properties) {
+            if (ts.isJsxAttribute(attr) && attr.name.getText(sf) === 'title') {
+              violations.push(
+                `${relPath}:${at(attr)}: R7-P shared-ui 禁止原生 title=（悬浮提示由调用端用端内 Tip 包裹）`,
+              );
+            }
+          }
+        }
+      }
+
+      // ---- R7-D 依赖方向：shared / main / preload 不得反向依赖 shared-ui
+      // 不能只看 `@shared-ui` 前缀：相对路径 `../shared-ui/...` 与
+      // `@shared/../shared-ui/...` 都能解析回共享层。统一解析 + 规范化后再判目标。
+      if (inSharedUiDirectionRoot) {
+        const mod = moduleSpecifierOf(node);
+        if (mod) {
+          const target = resolveModuleTarget(relPath, mod.spec);
+          const pointsAtSharedUi = !!target && (target === SHARED_UI_DIR || target.startsWith(`${SHARED_UI_DIR}/`));
+          if (pointsAtSharedUi) {
+            violations.push(
+              `${relPath}:${at(node)}: R7-D 依赖方向倒置 — ${relPath} 不得 import \`${mod.spec}\`（只能是 renderer/mobile → shared-ui → shared）`,
+            );
+          }
+        }
+      }
+
       // ---- R1 重复定义
       if (!inSingleSource && !isTest) {
         if (ts.isFunctionDeclaration(node) && node.name && REPEAT_DENYLIST.includes(node.name.text)) {
@@ -681,6 +1129,8 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
       ts.forEachChild(node, visit);
     };
     visit(sf);
+    // R7-P 顶层副作用（按文件扫一次，不能放进逐节点 visit：否则每个节点都会重扫）。
+    if (inSharedUi && !isTest) violations.push(...sharedUiTopLevelEffectViolations(relPath, sf));
   }
   // ---- R3 协议投影 parity（canonical 与移端投影的对应声明必须一致）
   parityStats = { compared: 0, groups: [] };
@@ -772,6 +1222,3204 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
   }
 
   return violations;
+}
+
+// ---------------------------------------------------------------- R7 helpers
+
+/**
+ * 取 import/export/动态 import/`import x = require(...)`/`require(...)` 的模块说明符；
+ * 副作用 import 单独标记。
+ *
+ * 为什么要覆盖 require 形态：`const e = require('electron')` 与
+ * `import z = require('zustand')` 在语法上不是 ImportDeclaration，早前版本对它们
+ * 完全失明 —— 共享表现层照样能把 electron / zustand 拖进移动端产物。
+ */
+function moduleSpecifierOf(node) {
+  if (ts.isImportDeclaration(node)) {
+    const s = node.moduleSpecifier;
+    if (ts.isStringLiteral(s)) return { spec: s.text, sideEffect: !node.importClause };
+    return null;
+  }
+  if (ts.isExportDeclaration(node)) {
+    const s = node.moduleSpecifier;
+    if (s && ts.isStringLiteral(s)) return { spec: s.text, sideEffect: false };
+    return null;
+  }
+  // `import z = require('zustand')`
+  if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+    const expr = node.moduleReference.expression;
+    if (ts.isStringLiteral(expr)) return { spec: expr.text, sideEffect: false };
+    return null;
+  }
+  if (ts.isCallExpression(node)) {
+    if (
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length === 1 &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      return { spec: node.arguments[0].text, sideEffect: false };
+    }
+    // `require('electron')` / `require.resolve('electron')` / `module.require('electron')`
+    // / `module.require.resolve('electron')`：CommonJS 的几种等价取模块形态都要认，
+    // 否则共享表现层写 `module.require('electron')` 就能绕过依赖禁令（评审 minor）。
+    const callee = node.expression;
+    const isRequire = ts.isIdentifier(callee) && callee.text === 'require';
+    const isRequireResolve =
+      ts.isPropertyAccessExpression(callee) &&
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === 'require' &&
+      callee.name.text === 'resolve';
+    const isModuleRequire =
+      ts.isPropertyAccessExpression(callee) &&
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === 'module' &&
+      callee.name.text === 'require';
+    const isModuleRequireResolve =
+      ts.isPropertyAccessExpression(callee) &&
+      ts.isPropertyAccessExpression(callee.expression) &&
+      ts.isIdentifier(callee.expression.expression) &&
+      callee.expression.expression.text === 'module' &&
+      callee.expression.name.text === 'require' &&
+      callee.name.text === 'resolve';
+    if (
+      (isRequire || isRequireResolve || isModuleRequire || isModuleRequireResolve) &&
+      node.arguments.length === 1 &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      return { spec: node.arguments[0].text, sideEffect: false };
+    }
+  }
+  return null;
+}
+
+/** R7-P 违规原因（按说明符分类，便于报告直接给出修复方向）。 */
+function sharedUiBareReason(spec) {
+  if (spec === 'electron' || spec.startsWith('electron/')) {
+    return '共享表现层同时被移动端打包，不能依赖 electron';
+  }
+  if (spec.startsWith('node:') || NODE_BUILTINS.has(spec) || NODE_BUILTINS.has(spec.split('/')[0])) {
+    return '共享表现层同时被移动端打包，不能依赖 node 内置';
+  }
+  if (spec === 'zustand' || spec.startsWith('zustand/')) {
+    return '共享组件必须纯表现，状态由调用端注入';
+  }
+  if (spec === SHARED_UI_ALIAS || spec.startsWith(`${SHARED_UI_ALIAS}/`)) {
+    return '内部一律相对导入，禁止自别名';
+  }
+  if (spec === '@shared' || spec.startsWith('@shared/')) {
+    return `@shared/* 必须解析在 ${SHARED_DIR}/ 内（禁止 ../ 穿越到端内或 node_modules）`;
+  }
+  if (spec === '@' || spec.startsWith('@/')) return '不能依赖桌面私有别名 @/';
+  if (spec === '@test' || spec.startsWith('@test/')) return '不能依赖测试别名 @test/';
+  return '只允许 react / react/jsx-runtime / lucide-react / @shared/*';
+}
+
+/**
+ * R7-P：裸说明符是否被允许。
+ *
+ * `@shared/*` **不能**只看前缀：`@shared/../renderer/src/Old` 会被打包器解析回
+ * 端内旧实现、`@shared/../../node_modules/zustand` 会绕过 zustand 禁令。这里把
+ * 别名展开成仓库根相对路径并规范化，要求结果仍在 `src/shared/` 内。
+ */
+function sharedUiBareAllowed(spec) {
+  if (SHARED_UI_ALLOWED_BARE.has(spec)) return true;
+  if (spec === '@shared') return true;
+  if (!spec.startsWith('@shared/')) return false;
+  // 明确拒绝含 `..` 段的说明符：即使规范化后仍落在 src/shared/ 内也不接受
+  // （`@shared/components/../types` 这类写法只会让依赖面难以审计）。
+  if (spec.split('/').includes('..')) return false;
+  const target = normalizeRepoPath(`${SHARED_DIR}/${spec.slice('@shared/'.length)}`);
+  return !!target && (target === SHARED_DIR || target.startsWith(`${SHARED_DIR}/`));
+}
+
+/**
+ * 仓库根相对路径规范化（R7 统一入口）。
+ *
+ * 返回 null 表示「不可信路径」：空串、绝对路径、盘符路径、规范化后仍含 `..`
+ * （越出仓库根）。所有注册表路径、别名目标、相对 import 目标都必须过这一层 ——
+ * 早前只用 `startsWith` 做前缀判定，`src/shared-ui/components/../renderer/src/X`
+ * 能同时骗过 R7-W 分层与「包装器 import 共享模块」检查。
+ */
+function normalizeRepoPath(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const slashed = raw.replace(/\\/gu, '/');
+  if (slashed.startsWith('/') || /^[A-Za-z]:\//u.test(slashed)) return null;
+  const norm = posix.normalize(slashed).replace(/^\.\//u, '');
+  if (!norm || norm === '.' || norm === '..' || norm.startsWith('../')) return null;
+  if (norm.split('/').includes('..')) return null;
+  return norm;
+}
+
+/**
+ * 节点是否处于**类型上下文**（类型注解 / 类型实参 / `typeof X` 查询 / `as` / `satisfies`）。
+ *
+ * 类型在运行时被擦除：`forwardRef<HTMLDivElement>`、`{ el: HTMLElement }`、
+ * `type X = typeof process` 不会造成移动端 ReferenceError。R7-P 的全局禁令只应对
+ * **值位置**报错，否则首批组件提取会被 DOM 类型直接误伤（评审实测）。
+ */
+/**
+ * heritage 子句所属的声明（class / class 表达式 / interface）。
+ * `ExpressionWithTypeArguments` 既出现在 interface 的类型继承里，也出现在
+ * class 的 `extends` 里 —— 前者擦除、后者在模块加载时求值，判据必须分开。
+ */
+function heritageOwnerNode(node) {
+  let cur = node;
+  while (cur && !ts.isSourceFile(cur)) {
+    // 顺序很重要：InterfaceDeclaration / ClassDeclaration 自身就是 Statement，
+    // 先判 statement 会让本函数对 interface/class **永远返回 null**，于是
+    // `interface I extends HTMLElement {}` 被当成值位置误报（评审实证）。
+    if (
+      ts.isClassDeclaration(cur) ||
+      ts.isClassExpression(cur) ||
+      ts.isInterfaceDeclaration(cur) ||
+      ts.isTypeAliasDeclaration(cur)
+    ) {
+      return cur;
+    }
+    if (ts.isStatement(cur)) return null;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/**
+ * heritage 子句是否**只在类型层**存在。
+ *
+ * - `interface X extends Window {}` → 类型位置（运行时擦除）；
+ * - `class A implements Foo {}` → `implements` 子句是纯类型；
+ * - `class A extends HTMLElement {}` / `extends window.HTMLElement` / `extends Buffer`
+ *   → **值位置**：`extends` 的表达式在类定义时求值，移动端会直接 ReferenceError。
+ *   早前把所有 HeritageClause 一律当类型位置，这三类全局引用零违例（评审阻断）。
+ */
+function heritageClauseIsTypeOnly(clause) {
+  if (clause.token === ts.SyntaxKind.ImplementsKeyword) return true;
+  const owner = heritageOwnerNode(clause);
+  return !!owner && (ts.isInterfaceDeclaration(owner) || ts.isTypeAliasDeclaration(owner));
+}
+
+function isTypePosition(node) {
+  let cur = node;
+  while (cur && cur.parent) {
+    const p = cur.parent;
+    // 注意顺序：`ExpressionWithTypeArguments` 自身也是 TypeNode，必须先按所属
+    // heritage（class = 值位置 / interface = 类型位置）分流，否则会被下一行
+    // 无条件当成类型位置（评审实证：class extends HTMLElement 零违例）。
+    if (ts.isExpressionWithTypeArguments(p)) {
+      const clause = p.parent && ts.isHeritageClause(p.parent) ? p.parent : null;
+      return !!clause && heritageClauseIsTypeOnly(clause);
+    }
+    if (ts.isHeritageClause(p)) return heritageClauseIsTypeOnly(p);
+    if (ts.isTypeNode(p)) return true;
+    if (ts.isStatement(p) || ts.isSourceFile(p)) return false;
+    cur = p;
+  }
+  return false;
+}
+
+/** 函数/方法/构造器/访问器（用于「函数体边界」与参数作用域判定）。 */
+function isFunctionLikeNode(node) {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+/** 解构/绑定模式里声明的全部名字（`const { process } = x` / `([a, b]) => …`）。 */
+function collectBindingNames(nameNode, out) {
+  if (!nameNode) return;
+  if (ts.isIdentifier(nameNode)) {
+    out.add(nameNode.text);
+    return;
+  }
+  if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
+    }
+  }
+}
+
+/**
+ * 标识符本身是否处于**声明/绑定位置**（名字，而不是对值的求值）。
+ *
+ * 评审实证：早前只排除属性访问/赋值/签名名，`function f(process){}`、
+ * `class A { process = 1 }`、`catch (process)`、`enum E { process }` 全部被当成
+ * 「使用 Node 全局」误报。声明位置不产生运行时引用，必须跳过。
+ */
+function isDeclarationOrBindingName(node) {
+  const p = node.parent;
+  if (!p) return false;
+  // 属性访问 / 对象字面量键 / 类型成员 / class 成员名
+  if (ts.isPropertyAccessExpression(p) && p.name === node) return true;
+  if (ts.isPropertyAssignment(p) && p.name === node) return true;
+  if (ts.isPropertySignature(p) && p.name === node) return true;
+  if (ts.isPropertyDeclaration(p) && p.name === node) return true;
+  if (ts.isMethodSignature(p) && p.name === node) return true;
+  if (ts.isMethodDeclaration(p) && p.name === node) return true;
+  if (ts.isGetAccessorDeclaration(p) && p.name === node) return true;
+  if (ts.isSetAccessorDeclaration(p) && p.name === node) return true;
+  if (ts.isEnumMember(p) && p.name === node) return true;
+  if (ts.isJsxAttribute(p) && p.name === node) return true;
+  // 标签不是值引用：`process: for (;;) { break process; }` 的 label 位置
+  // 既不读取全局、也不产生运行时引用（评审实证：此前同一行误报两次）。
+  if (ts.isLabeledStatement(p) && p.label === node) return true;
+  if ((ts.isBreakStatement(p) || ts.isContinueStatement(p)) && p.label === node) return true;
+  // 绑定 / 声明位置
+  if (ts.isParameter(p) && p.name === node) return true;
+  if (ts.isVariableDeclaration(p) && p.name === node) return true;
+  if (ts.isBindingElement(p) && p.name === node) return true;
+  if (ts.isFunctionDeclaration(p) && p.name === node) return true;
+  if (ts.isFunctionExpression(p) && p.name === node) return true;
+  if (ts.isClassDeclaration(p) && p.name === node) return true;
+  if (ts.isClassExpression(p) && p.name === node) return true;
+  if (ts.isTypeParameterDeclaration(p) && p.name === node) return true;
+  if (ts.isTypeAliasDeclaration(p) && p.name === node) return true;
+  if (ts.isInterfaceDeclaration(p) && p.name === node) return true;
+  if (ts.isEnumDeclaration(p) && p.name === node) return true;
+  if (ts.isModuleDeclaration(p) && p.name === node) return true;
+  if (ts.isImportClause(p) && p.name === node) return true;
+  if (ts.isImportSpecifier(p) && p.name === node) return true;
+  if (ts.isNamespaceImport(p) && p.name === node) return true;
+  if (ts.isImportEqualsDeclaration(p) && p.name === node) return true;
+  return false;
+}
+
+/** 某个作用域节点**直接**声明的名字（不递归进嵌套作用域）。 */
+function scopeDeclaredNames(scope) {
+  const names = new Set();
+  if (isFunctionLikeNode(scope)) {
+    for (const param of scope.parameters ?? []) collectBindingNames(param.name, names);
+    for (const tp of scope.typeParameters ?? []) if (tp.name) names.add(tp.name.text);
+  }
+  if (ts.isCatchClause(scope) && scope.variableDeclaration) {
+    collectBindingNames(scope.variableDeclaration.name, names);
+  }
+  if (ts.isForStatement(scope) || ts.isForOfStatement(scope) || ts.isForInStatement(scope)) {
+    const init = scope.initializer;
+    if (init && ts.isVariableDeclarationList(init)) {
+      for (const d of init.declarations) collectBindingNames(d.name, names);
+    }
+  }
+  const statements = ts.isSourceFile(scope) || ts.isBlock(scope) || ts.isModuleBlock(scope)
+    ? scope.statements
+    : ts.isCaseBlock(scope)
+      ? scope.clauses.flatMap((clause) => clause.statements)
+      : [];
+  for (const st of statements) {
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) collectBindingNames(d.name, names);
+    } else if (
+      ts.isFunctionDeclaration(st) ||
+      ts.isClassDeclaration(st) ||
+      ts.isEnumDeclaration(st) ||
+      ts.isModuleDeclaration(st)
+    ) {
+      if (st.name && ts.isIdentifier(st.name)) names.add(st.name.text);
+    } else if (ts.isImportDeclaration(st)) {
+      const clause = st.importClause;
+      if (!clause) continue;
+      if (clause.name) names.add(clause.name.text);
+      const bindings = clause.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) names.add(el.name.text);
+      } else if (bindings && ts.isNamespaceImport(bindings)) {
+        names.add(bindings.name.text);
+      }
+    } else if (ts.isImportEqualsDeclaration(st)) {
+      names.add(st.name.text);
+    }
+  }
+  return names;
+}
+
+/**
+ * 值引用是否被**同名的局部绑定**遮蔽（参数 / 变量 / catch / import / 类/函数表达式名）。
+ *
+ * `(process: string) => process` 里的第二个 `process` 是参数引用，不是 Node 全局；
+ * 只跳过声明位置不够，必须沿祖先作用域做绑定解析（评审实证误报）。
+ */
+function isShadowedByLocalBinding(node, name) {
+  let cur = node.parent;
+  while (cur) {
+    if ((ts.isFunctionExpression(cur) || ts.isClassExpression(cur)) && cur.name && cur.name.text === name) {
+      return true;
+    }
+    if (
+      ts.isSourceFile(cur) ||
+      ts.isBlock(cur) ||
+      ts.isModuleBlock(cur) ||
+      ts.isCaseBlock(cur) ||
+      isFunctionLikeNode(cur) ||
+      ts.isCatchClause(cur) ||
+      ts.isForStatement(cur) ||
+      ts.isForOfStatement(cur) ||
+      ts.isForInStatement(cur)
+    ) {
+      if (scopeDeclaredNames(cur).has(name)) return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+
+
+/** 顶层纯初始化调用的点分名字（`Object.freeze` / `memo` / `React.memo`）。 */
+function dottedCalleeName(expr) {
+  if (ts.isIdentifier(expr)) return expr.text;
+  if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)) {
+    return `${expr.expression.text}.${expr.name.text}`;
+  }
+  return null;
+}
+
+/**
+ * 接收者是否是**字面量或顶层字面量常量**（可安全派生）。
+ * 支持 `[...BASE]`（数组字面量）、`{...x}`、字符串/数字/模板字面量、括号与断言，
+ * 以及 `const BASE = [...]` / `const BASE = [...] as const` 这类顶层唯一声明。
+ *
+ * `literalNames`：当前正在扫描的**回调参数**名字集合（如 `XS.map((s) => s.trim())`
+ * 的 `s`）。回调参数来自调用方传入的数据，对它们调用 SHARED_UI_PURE_METHODS
+ * 白名单方法不产生外部副作用；非白名单方法仍按普通调用 fail-closed。
+ */
+function isLiteralLikeReceiver(expr, sf, depth = 0, literalNames = null) {
+  if (!expr || depth > 6) return false;
+  const node = unwrapExpression(expr);
+  if (
+    ts.isArrayLiteralExpression(node) ||
+    ts.isObjectLiteralExpression(node) ||
+    ts.isStringLiteral(node) ||
+    ts.isNoSubstitutionTemplateLiteral(node) ||
+    ts.isTemplateExpression(node) ||
+    ts.isNumericLiteral(node) ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  ) {
+    return true;
+  }
+  if (ts.isCallExpression(node)) return isAllowedPureTopLevelCall(node, sf, depth + 1, literalNames);
+  if (ts.isIdentifier(node)) {
+    if (literalNames && literalNames.has(node.text)) return true;
+    const init = topLevelInitializer(sf, node.text);
+    return !!init && isLiteralLikeReceiver(init, sf, depth + 1, literalNames);
+  }
+  return false;
+}
+
+/** 新字面量（可安全就地修改，如 `[...BASE].sort()`）。 */
+function isFreshLiteralReceiver(expr) {
+  const node = unwrapExpression(expr);
+  return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node);
+}
+
+/**
+ * 回调标识符 → 本地函数声明 / const 箭头（顶层或同作用域）。
+ *
+ * `XS.reduce(reducer, 0)` / `XS.map(double)` / `XS.filter(isEven)` 里的标识符不是
+ * 「未知全局」：只要能在当前作用域链上**唯一**解析到一个本地函数，就按该函数体
+ * 继续判定。解析不到（import / 未知全局 / 被参数遮蔽 / 同作用域重复声明）返回
+ * null → 调用方 fail-closed（`XS.map(fetch)` 仍然报红）。
+ */
+function resolveLocalCallbackFunction(ident) {
+  const name = ident.text;
+  let cur = ident.parent;
+  while (cur) {
+    if (isFunctionLikeNode(cur)) {
+      // 参数 / 函数表达式自身名字会遮蔽外层声明；无法证明是本地函数 → 放弃。
+      const paramNames = new Set();
+      for (const param of cur.parameters ?? []) collectBindingNames(param.name, paramNames);
+      if (paramNames.has(name)) return null;
+      if (
+        (ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur)) &&
+        cur.name &&
+        cur.name.text === name
+      ) {
+        return cur;
+      }
+    }
+    if (ts.isSourceFile(cur) || ts.isBlock(cur) || ts.isModuleBlock(cur) || ts.isCaseBlock(cur)) {
+      const found = localFunctionInScope(cur, name);
+      if (found !== undefined) return found;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/**
+ * 某个作用域**直接**声明的 `name` 对应的函数节点。
+ * - undefined：该作用域没有声明这个名字，继续向外层作用域找；
+ * - null：声明了但不是可解析的本地函数（import / 非函数初值 / 重复声明）→ fail-closed。
+ */
+function localFunctionInScope(scope, name) {
+  const statements =
+    ts.isSourceFile(scope) || ts.isBlock(scope) || ts.isModuleBlock(scope)
+      ? scope.statements
+      : ts.isCaseBlock(scope)
+        ? scope.clauses.flatMap((clause) => clause.statements)
+        : [];
+  let seen = 0;
+  let found = null;
+  for (const st of statements) {
+    if (ts.isFunctionDeclaration(st) && st.name && st.name.text === name) {
+      seen += 1;
+      found = st;
+      continue;
+    }
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name) || d.name.text !== name) continue;
+        seen += 1;
+        const init = d.initializer ? unwrapExpression(d.initializer) : null;
+        found = init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) ? init : null;
+      }
+      continue;
+    }
+    if (ts.isImportDeclaration(st)) {
+      const clause = st.importClause;
+      if (!clause) continue;
+      let declares = !!clause.name && clause.name.text === name;
+      const bindings = clause.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) if (el.name.text === name) declares = true;
+      } else if (bindings && ts.isNamespaceImport(bindings)) {
+        if (bindings.name.text === name) declares = true;
+      }
+      if (declares) {
+        seen += 1;
+        found = null;
+      }
+      continue;
+    }
+    if (ts.isImportEqualsDeclaration(st) && st.name.text === name) {
+      seen += 1;
+      found = null;
+      continue;
+    }
+    if (
+      (ts.isClassDeclaration(st) || ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st)) &&
+      st.name &&
+      st.name.text === name
+    ) {
+      seen += 1;
+      found = null;
+    }
+  }
+  if (!seen) return undefined;
+  return seen === 1 ? found : null;
+}
+
+/**
+ * 回调位上的**可证明纯字面量**：`undefined` / `null` / `void 0` / 字面量数组或对象，
+ * 以及字符串/数字/布尔/模板字面量。
+ *
+ * 这些实参根本不是回调：`JSON.stringify(v, undefined, 2)` 的 replacer、
+ * `JSON.stringify(v, ['a'])` 的字段白名单、`"a".replace(/a/, "b")` 的替换串在
+ * 调用点都不产生副作用。属性访问 / 条件表达式 / 序列表达式 / 非空断言等形态
+ * **无法静态证明纯**，由调用方 fail-closed。
+ *
+ * 数组/对象字面量内部若含副作用调用（`[fetch()]`），外层 walk 仍会照常扫到 ——
+ * 这里只回答「实参本身是不是纯字面量」，不承担子树扫描。
+ */
+function isLiteralLikeCallbackArgument(expr) {
+  const value = unwrapExpression(expr);
+  if (!value) return false;
+  if (ts.isIdentifier(value)) {
+    // 裸 undefined 只在没有被本地同名绑定遮蔽时才算「可证明纯」。
+    // 允许 `const undefined = fetch; JSON.stringify({}, undefined)` 会绕过同步回调
+    // 副作用判据（undefined 在 ES module 里可被合法遮蔽，且 JSON.stringify 会在
+    // 加载期同步调用它）—— 见 round-7 评审。
+    return value.text === 'undefined' && !isShadowedByLocalBinding(value, 'undefined');
+  }
+  if (ts.isVoidExpression(value)) {
+    return ts.isNumericLiteral(value.expression) && value.expression.text === '0';
+  }
+  return (
+    ts.isArrayLiteralExpression(value) ||
+    ts.isObjectLiteralExpression(value) ||
+    ts.isStringLiteral(value) ||
+    ts.isNoSubstitutionTemplateLiteral(value) ||
+    ts.isTemplateExpression(value) ||
+    ts.isNumericLiteral(value) ||
+    value.kind === ts.SyntaxKind.TrueKeyword ||
+    value.kind === ts.SyntaxKind.FalseKeyword ||
+    value.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
+/**
+ * 纯方法链的回调实参必须是可证明纯的：函数表达式（其函数体由调用方继续扫描）、
+ * Boolean/Number/String、**可唯一解析到本地函数**的标识符（其函数体同样由
+ * scanImmediateCallbacks 继续扫描），或可证明纯的字面量（裸 `undefined` /
+ * `null` / `void 0` / 字面量数组或对象 / 本地字面量常量）。`XS.map(fetch)` 这类
+ * 「传一个会产生副作用的未知函数」无法证明纯，一律 fail-closed。
+ *
+ * 只校验**回调位**（第 0 个实参）：`reduce(fn, 0)` 的初始值是普通表达式，
+ * 其中的副作用调用由外层 walk 照常扫描，不能因为「不是函数」就误杀。
+ */
+function callbackArgumentsArePure(node, sf, literalNames = null) {
+  const method = node.expression.name.text;
+  if (!SHARED_UI_CALLBACK_METHODS.has(method)) return true;
+  const callback = node.arguments[0];
+  if (!callback) return true;
+  const value = unwrapExpression(callback);
+  if (isFunctionLikeNode(value)) return true;
+  if (ts.isIdentifier(value)) {
+    if (SHARED_UI_PURE_CALLBACKS.has(value.text)) return true;
+    if (resolveLocalCallbackFunction(value)) return true;
+    // 本地解析之后再放行：裸 undefined 与本地字面量常量（`const KEYS = [...]`）
+    // 不是回调，不会在调用点产生副作用。
+    return isLiteralLikeCallbackArgument(value) || isLiteralLikeReceiver(value, sf, 0, literalNames);
+  }
+  return isLiteralLikeCallbackArgument(value);
+}
+
+function isAllowedPureTopLevelCall(node, sf, depth = 0, literalNames = null) {
+  if (!node || depth > 6) return false;
+  const name = dottedCalleeName(node.expression);
+  if (name) {
+    // 变更型静态方法：只有接收者是新建字面量时才允许（且回调实参仍要扫描）。
+    // 必须在「Object/Reflect 任意方法放行」之前判定，否则
+    // `Object.freeze(globalThis)` / `Reflect.set(globalThis, ...)` 会被整体放行。
+    if (SHARED_UI_MUTATING_STATIC_METHODS.has(name)) {
+      const first = node.arguments[0];
+      return !!first && isFreshLiteralReceiver(first) && callbackArgumentsArePure(node, sf, literalNames);
+    }
+    if (SHARED_UI_PURE_TOPLEVEL_CALLS.has(name)) return true;
+    const dot = name.indexOf('.');
+    if (dot !== -1) {
+      const obj = name.slice(0, dot);
+      const prop = name.slice(dot + 1);
+      if (SHARED_UI_PURE_TOPLEVEL_OBJECTS.has(obj)) return true;
+      if ((obj === 'React' || obj === 'Symbol') && SHARED_UI_PURE_TOPLEVEL_CALLS.has(prop)) return true;
+    }
+  }
+  // 方法链：<字面量/纯常量/回调参数>.<纯方法>(...)
+  if (ts.isPropertyAccessExpression(node.expression)) {
+    const method = node.expression.name.text;
+    const receiver = node.expression.expression;
+    if (SHARED_UI_PURE_METHODS.has(method) && isLiteralLikeReceiver(receiver, sf, depth + 1, literalNames)) {
+      return callbackArgumentsArePure(node, sf, literalNames);
+    }
+    if (SHARED_UI_PURE_MUTATING_METHODS.has(method) && isFreshLiteralReceiver(receiver)) {
+      return callbackArgumentsArePure(node, sf, literalNames);
+    }
+  }
+  return false;
+}
+
+/**
+ * 该调用是否已被更专门的判据覆盖（require / useT / DOM 全局 / Node 全局）。
+ * 已覆盖的不再重复报「顶层副作用」—— 同一行两条同源报错只会稀释信号。
+ */
+function isCallCoveredElsewhere(expr) {
+  if (ts.isIdentifier(expr)) {
+    return (
+      expr.text === 'require' ||
+      expr.text === 'useT' ||
+      FORBIDDEN_GLOBALS.has(expr.text) ||
+      SHARED_UI_FORBIDDEN_NODE_GLOBALS.has(expr.text)
+    );
+  }
+  if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)) {
+    return (
+      expr.expression.text === 'require' ||
+      FORBIDDEN_GLOBALS.has(expr.expression.text) ||
+      SHARED_UI_FORBIDDEN_NODE_GLOBALS.has(expr.expression.text)
+    );
+  }
+  return false;
+}
+
+/**
+ * R7-P：模块顶层副作用。
+ *
+ * 只扫**模块加载时求值**的表达式面：变量初始化、表达式语句、export 赋值、
+ * class 的 static 初始化/static block/继承表达式/装饰器、enum 成员初始化、
+ * namespace 体。函数/箭头/方法体不进去 —— 它们只在调用时执行，不属于
+ * 「import 即执行」的顶层副作用。任何不在纯初始化白名单里的 CallExpression /
+ * NewExpression 都报红（setInterval / fetch / new Audio / addEventListener …）。
+ *
+ * 评审实证的漏网形态（必须继续覆盖）：
+ *   `export const A = class { static x = fetch() }`（class 表达式）
+ *   `export const A = class { static { fetch() } }`
+ *   `export class A extends fetch() {}`（heritage）
+ *   `@dec(fetch()) export class A {}`（装饰器）
+ *   `export enum E { A = fetch() }` / `export namespace N { fetch() }`
+ *
+ * 已知边界（有意为之，勿"顺手补全"）：静态 AST 门禁不做类型/数据流推断，
+ * 下列形态**不覆盖或按 fail-closed 误报**，需要时由评审人工判读，
+ * 而不是把判据放宽成猜测：
+ *   - `(globalThis as any).process` 这类**断言包裹**后的全局取用；
+ *   - `Reflect.apply(...)` / `Object.assign(...)` 作为顶层调用的副作用面；
+ *   - tagged template（`` tag`...` ``）的调用形态；
+ *   - 系统重命名复制（解构/别名把全局或副作用函数改个名字再引用）；
+ *   - 续行反斜杠等文本级拼接规避；
+ *   - 本地同名 `memo` / `forwardRef` 遮蔽：`const memo = (f) => f(); memo(() => fetch())`
+ *     会按白名单调用名放行 —— 门禁不解析本地绑定是否立即执行回调；
+ *   - 嵌套本地纯 helper 链：`XS.map(double)` 里 `double` 再调用本地 helper 时，
+ *     helper 调用不在白名单，仍会报红（fail-closed 的已知误报面）；
+ *   - 回调块内局部字面量常量：`XS.map(() => { const S = "a"; return S.trim(); })`
+ *     里的 `S` 不是顶层声明，topLevelInitializer 解析不到 → 仍按 fail-closed 报红
+ *     （回调块内请直接写字面量，或改用回调参数）；
+ *   - 禁用全局直接作为回调：`Array.from(xs, Buffer)` 既命中回调位「无法证明纯」，
+ *     也命中 Node 全局名单 → 同一处两条同源报错（暂不做跨规则去重）；
+ *   - `declare class X extends Buffer {}`：class heritage 一律按值位置判定，
+ *     门禁不建模 `declare` 的类型擦除 → 仍会报 Node 全局 Buffer（已知误报面）。
+ */
+function sharedUiTopLevelEffectViolations(relPath, sf) {
+  const out = [];
+  const at = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+  const isFunctionLike = (node) =>
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node);
+  const decoratorsOf = (node) => (ts.canHaveDecorators(node) ? (ts.getDecorators(node) ?? []) : []);
+  const hasModifier = (node, kind) =>
+    (ts.canHaveModifiers(node) ? (ts.getModifiers(node) ?? []) : []).some((m) => m.kind === kind);
+
+  function scanClass(node, literalNames = null) {
+    // 装饰器在类定义时求值；`extends <expr>` 同样在定义时求值。
+    for (const dec of decoratorsOf(node)) scanExpression(dec.expression, literalNames);
+    for (const clause of node.heritageClauses ?? []) {
+      for (const type of clause.types) scanExpression(type.expression, literalNames);
+    }
+    for (const member of node.members) {
+      for (const dec of decoratorsOf(member)) scanExpression(dec.expression, literalNames);
+      // 参数装饰器（constructor / method）也在类定义时求值。
+      for (const param of member.parameters ?? []) {
+        for (const dec of decoratorsOf(param)) scanExpression(dec.expression, literalNames);
+      }
+      // 计算属性名 `[fetch()]` 在类定义时求值。
+      if (member.name && ts.isComputedPropertyName(member.name)) {
+        scanExpression(member.name.expression, literalNames);
+      }
+      if (ts.isClassStaticBlockDeclaration(member)) {
+        scanExpression(member.body, literalNames);
+        continue;
+      }
+      // `static x = fetch()` 在类定义时求值；实例字段只在 new 时求值，不扫。
+      if (ts.isPropertyDeclaration(member) && member.initializer && hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
+        scanExpression(member.initializer, literalNames);
+      }
+    }
+  }
+
+  function scanEnum(node, literalNames = null) {
+    // enum 成员初始化在模块加载时求值（`enum E { A = fetch() }`）。
+    for (const member of node.members) {
+      if (member.initializer) scanExpression(member.initializer, literalNames);
+    }
+  }
+
+  function scanModule(node, literalNames = null) {
+    // namespace 体在模块加载时执行（`namespace N { fetch() }`）。
+    const body = node.body;
+    if (!body) return;
+    if (ts.isModuleBlock(body)) {
+      for (const st of body.statements) scanStatement(st, literalNames);
+      return;
+    }
+    if (ts.isModuleDeclaration(body)) scanModule(body, literalNames);
+  }
+
+  /**
+   * 只有**同步调用回调**的被调方才继续扫描函数实参。
+   *
+   * - 数组方法链（map/filter/reduce/sort…）在调用点立即执行第 0 个实参；
+   * - `Array.from(x, mapFn)` / `Array.fromAsync(x, mapFn)` 的 mapFn、
+   *   `replace(re, fn)` 的 fn、`JSON.parse(text, reviver)` 的 reviver、
+   *   `JSON.stringify(value, replacer)` 的 replacer、`Object.groupBy(items, fn)`
+   *   的 fn 同样在调用点同步执行；
+   * - `memo(function PlanetOrbit(){…})` / `forwardRef((p) => …)` / `createContext`
+   *   只是**保存回调**，回调在组件渲染时才执行。按加载期扫描会把真实候选组件
+   *   （PlanetOrbit 的 angles.map / stars.map）误判成顶层副作用（评审实证）。
+   *
+   * 注意 `JSON.parse` / `JSON.stringify` / `Array.fromAsync` / `Object.groupBy`
+   * 同时命中顶层纯调用白名单（`JSON` 在 PURE_TOPLEVEL_CALLS，`Array` / `Object`
+   * 在 PURE_TOPLEVEL_OBJECTS），白名单只说明「调用本身可接受」，**不会**豁免
+   * 回调实参 —— 回调位必须在 `scanImmediateCallbacks` 里继续扫描。
+   */
+  function callbackScanArguments(call) {
+    const expr = call.expression;
+    if (!ts.isPropertyAccessExpression(expr)) return [];
+    const callee = dottedCalleeName(expr);
+    // 标准库里「接收数据 + 同步回调」的入口，回调实参统一在第 1 参。
+    if (
+      callee === 'Array.from' ||
+      callee === 'Array.fromAsync' ||
+      callee === 'JSON.parse' ||
+      callee === 'JSON.stringify' ||
+      callee === 'Object.groupBy'
+    ) {
+      return call.arguments.slice(1, 2);
+    }
+    const method = expr.name.text;
+    if (SHARED_UI_CALLBACK_METHODS.has(method)) return call.arguments.slice(0, 1);
+    // 字符串替换回调同样在调用点同步执行（保留既有敏感度）。
+    if (method === 'replace' || method === 'replaceAll') return call.arguments.slice(1, 2);
+    return [];
+  }
+
+  /** 正在扫描的回调函数：`const f = () => XS.map(f)` 不能无限递归。 */
+  const activeCallbacks = new Set();
+
+  /**
+   * 把回调函数体按「模块加载时立即执行」继续扫描。
+   * 回调参数视为 literal-like（`XS.map((s) => s.trim())`），随扫描上下文下传。
+   */
+  function scanFunctionBody(fn, literalNames) {
+    if (!fn.body || activeCallbacks.has(fn)) return;
+    const innerNames = new Set(literalNames ?? []);
+    for (const param of fn.parameters ?? []) collectBindingNames(param.name, innerNames);
+    activeCallbacks.add(fn);
+    try {
+      if (ts.isBlock(fn.body)) {
+        for (const st of fn.body.statements) scanStatement(st, innerNames);
+      } else {
+        scanExpression(fn.body, innerNames);
+      }
+    } finally {
+      activeCallbacks.delete(fn);
+    }
+  }
+
+  function scanImmediateCallbacks(call, literalNames = null) {
+    for (const arg of callbackScanArguments(call)) {
+      const value = unwrapExpression(arg);
+      if (isFunctionLikeNode(value)) {
+        scanFunctionBody(value, literalNames);
+        continue;
+      }
+      if (ts.isIdentifier(value)) {
+        // 回调标识符与 callbackArgumentsArePure 同一 fail-closed 口径：
+        // 白名单全局（Boolean/Number/String）与可唯一解析的本地函数放行，
+        // 导入 / 未知全局 / 被遮蔽的标识符一律报红 —— 否则
+        // `Array.from(xs, fetch)` / `"a".replace(/a/, fetch)` 会静默漏扫。
+        if (SHARED_UI_PURE_CALLBACKS.has(value.text)) continue;
+        const fn = resolveLocalCallbackFunction(value);
+        if (fn) {
+          // 本地函数回调：函数体在调用点同步执行，必须按同一判据继续扫描。
+          scanFunctionBody(fn, literalNames);
+          continue;
+        }
+        // 本地解析之后再放行可证明纯的实参：裸 `undefined`
+        // （`JSON.stringify(v, undefined)`）与本地字面量数组/对象常量
+        // （`const KEYS = [...]`）不是回调，不会在调用点产生副作用。
+        if (isLiteralLikeCallbackArgument(value) || isLiteralLikeReceiver(value, sf, 0, literalNames)) {
+          continue;
+        }
+        out.push(
+          `${relPath}:${at(call)}: R7-P shared-ui 模块顶层同步回调实参 \`${value.text}\` 无法证明纯` +
+            `（导入/未知标识符；共享组件必须纯声明，回调副作用交给调用端）`,
+        );
+        continue;
+      }
+      // 非函数、非标识符的回调表达式同样 fail-closed：仅放行可证明纯的字面量形态。
+      // 属性访问（`h.mapFn`）/ 条件（`cond ? fetch : String`）/ 序列 / 非空断言
+      // 一律无法静态证明纯，必须报出来 —— 否则
+      // `Array.from([1], [fetch][0])` / `JSON.parse("{}", cond ? fetch : String)`
+      // 会静默漏扫（与 `[1].map([fetch][0])` 已报红的口径对齐）。
+      if (isLiteralLikeCallbackArgument(value)) continue;
+      const text = value.getText(sf).split('\n')[0];
+      out.push(
+        `${relPath}:${at(call)}: R7-P shared-ui 模块顶层同步回调实参 \`${text}\` 无法证明纯` +
+          `（非字面量表达式；共享组件必须纯声明，回调副作用交给调用端）`,
+      );
+    }
+  }
+
+  function scanExpression(root, literalNames = null) {
+    const walk = (node) => {
+      if (isFunctionLike(node)) return;
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        scanClass(node, literalNames);
+        return;
+      }
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const covered = isCallCoveredElsewhere(node.expression);
+        if (!covered && !isAllowedPureTopLevelCall(node, sf, 0, literalNames)) {
+          const callee = node.expression.getText(sf).split('\n')[0];
+          out.push(
+            `${relPath}:${at(node)}: R7-P shared-ui 模块顶层副作用调用 \`${callee}(...)\`（共享组件必须纯声明；` +
+              `副作用交给调用端，否则桌面与移动端各执行一遍）`,
+          );
+          return;
+        }
+        if (!covered && ts.isCallExpression(node)) scanImmediateCallbacks(node, literalNames);
+      }
+      ts.forEachChild(node, walk);
+    };
+    walk(root);
+  }
+
+  function scanStatement(st, literalNames = null) {
+    if (
+      ts.isImportDeclaration(st) ||
+      ts.isImportEqualsDeclaration(st) ||
+      ts.isExportDeclaration(st) ||
+      ts.isInterfaceDeclaration(st) ||
+      ts.isTypeAliasDeclaration(st)
+    ) {
+      return;
+    }
+    // `declare` 声明没有运行时求值面。
+    if (hasModifier(st, ts.SyntaxKind.DeclareKeyword)) return;
+    if (ts.isFunctionDeclaration(st)) return;
+    if (ts.isClassDeclaration(st)) {
+      scanClass(st, literalNames);
+      return;
+    }
+    if (ts.isEnumDeclaration(st)) {
+      scanEnum(st, literalNames);
+      return;
+    }
+    if (ts.isModuleDeclaration(st)) {
+      scanModule(st, literalNames);
+      return;
+    }
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (d.initializer) scanExpression(d.initializer, literalNames);
+      }
+      return;
+    }
+    if (ts.isExpressionStatement(st)) {
+      scanExpression(st.expression, literalNames);
+      return;
+    }
+    if (ts.isExportAssignment(st)) {
+      scanExpression(st.expression, literalNames);
+      return;
+    }
+    // 其余语句（if / for / try / switch / block / 顶层 await …）在模块加载时
+    // 同样会执行：统一扫描其表达式面，函数体由 walk 的 function-like 边界挡住。
+    scanExpression(st, literalNames);
+  }
+
+  for (const st of sf.statements) scanStatement(st);
+  return out;
+}
+
+/** 解析一段 TS 源码里的具名导出（含 `export { X } from` 与 `export default`）。 */
+function parseExportedNames(text, relPath) {
+  const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, scriptKindOf(relPath));
+  const names = new Set();
+  for (const st of sf.statements) {
+    const mods = ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined;
+    const exported = !!mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    const isDefault = !!mods?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+    if (exported && isDefault) {
+      // `export default function W(){}` / `export default class W {}` 运行时**只导出
+      // default**：局部名 W 不是具名导出。早前把它记成 W、不记 default，导致
+      // 注册表 exports:["W"] + 包装器 `export { W } from shared`（运行时不存在）
+      // 被放行，而正确的 exports:["default"] 反而报错（评审阻断）。
+      // `export default interface I {}` 是纯类型，运行时没有任何值导出。
+      if (!ts.isInterfaceDeclaration(st) && !ts.isTypeAliasDeclaration(st)) {
+        names.add('default');
+      }
+    } else if (exported) {
+      // 只记**值**导出：interface / type alias 在运行时被擦除，不能算组件导出。
+      if (
+        (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) &&
+        st.name
+      ) {
+        names.add(st.name.text);
+      }
+      if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name)) names.add(d.name.text);
+        }
+      }
+    }
+    if (ts.isExportDeclaration(st) && st.exportClause && ts.isNamedExports(st.exportClause)) {
+      // `export type { X }` / `export { type X }` 都是纯类型，运行时不存在。
+      if (!st.isTypeOnly) {
+        // `export { X as default }` 的导出名是 default；`export { default as X }` 的导出名是 X。
+        for (const el of st.exportClause.elements) {
+          if (!el.isTypeOnly) names.add(el.name.text);
+        }
+      }
+    }
+    if (ts.isExportAssignment(st)) names.add('default');
+  }
+  return names;
+}
+
+/**
+ * 把包装器的模块说明符解析成仓库根相对路径（posix，已规范化）。
+ *
+ * 支持：`@shared-ui/*`、`@shared/*`、相对路径。无法解析（裸模块）或规范化后
+ * 越出仓库根（`..` 穿越）一律返回 null —— 调用方据此判「不是共享模块引用」。
+ */
+function resolveModuleTarget(fromPath, spec) {
+  if (spec === SHARED_UI_ALIAS) return SHARED_UI_DIR;
+  if (spec.startsWith(`${SHARED_UI_ALIAS}/`)) {
+    return normalizeRepoPath(`${SHARED_UI_DIR}/${spec.slice(SHARED_UI_ALIAS.length + 1)}`);
+  }
+  if (spec === '@shared') return SHARED_DIR;
+  if (spec.startsWith('@shared/')) {
+    return normalizeRepoPath(`${SHARED_DIR}/${spec.slice('@shared/'.length)}`);
+  }
+  if (spec.startsWith('.')) return normalizeRepoPath(posix.join(posix.dirname(fromPath), spec));
+  return null;
+}
+
+function stripModuleExt(p) {
+  return p.replace(/\.(tsx?|jsx?|mjs|cjs)$/u, '');
+}
+
+/**
+ * R7-W 包装器对共享模块的引用质量（取代早前「说明符出现过就算过」）。
+ *
+ * 判据从「名字出现过」收紧到「导出的绑定真的来自共享模块」：
+ *  ① 必须是**值**导入 / 值 re-export —— `import type { W }`、`export type { W }`、
+ *     `{ type W }` 都不算：类型在运行时不存在，包装器里仍是端内旧实现；
+ *  ② 注册组件名必须解析到共享模块的**导入绑定**：直接导出、`export { L as W }`
+ *     薄别名、`const W = L` / `const W = NS.W` 一层纯别名；
+ *     `import { W }` 却导出端内本地实现（哪怕名字相同）一律报红 —— 早前按
+ *     「导入名 ∩ 导出名」判交，`import { W as S }; export const W = () => null`
+ *     与 `const Impl = ...; export { Impl as W }` 都能蒙混（评审阻断 4）；
+ *  ③ namespace 使用必须是**真实表达式节点** `NS.W`（注释里的 `NS.W` 不算）；
+ *  ④ 说明符必须解析到注册表登记的共享文件（`@shared-ui/../renderer/...` 这类
+ *     穿越路径规范化后不相等，自然不算）；
+ *  ⑤ 公开别名（`publicExports`）与 default（`defaultExport`）同样要逐个解析到
+ *     **指定的**共享导出：消费点 import 的是公开名，只校验共享导出名会漏掉
+ *     `export const 公开名 = 旧实现` / `export default 旧实现`（评审 major）。
+ *     `export *` 不提供重命名别名与 default，因此不参与这两类放行。
+ */
+function wrapperReferenceProblems(
+  fromPath,
+  text,
+  sharedPath,
+  expectedExports,
+  adapterSide = false,
+  publicBindings = [],
+  defaultSharedExport = null,
+) {
+  const sf = ts.createSourceFile(fromPath, text, ts.ScriptTarget.Latest, true, scriptKindOf(fromPath));
+  const want = stripModuleExt(sharedPath);
+  /** local 绑定名 → { kind: 'value' | 'type', imported } */
+  const bindingOrigins = new Map();
+  /** local namespace 名（仅值 namespace 导入） */
+  const namespaceLocals = new Set();
+  /** 共享模块里的 type-only 名字（导入或导出） */
+  const typeOnlyNames = new Set();
+  /** 顶层本地别名候选：local 名 → 初始化表达式（一层纯别名解析） */
+  const aliasInits = new Map();
+  /** 本地 function/class/enum 声明名：同名导入不得遮蔽本地声明（运行时导出的是本地实现）。 */
+  const localValueDeclarations = new Set();
+  /** 本地值声明名 → 声明节点（adapter 判据：导出的本地壳必须真的在值位置引用共享导入）。 */
+  const localDeclarationNodes = new Map();
+  /**
+   * 显式导出名 → 绑定来源数组。ESM 语义里**显式导出优先于 `export *`**：
+   * `export * from 共享; export const W = 本地旧实现` 运行时导出的是本地实现，
+   * 早前先看 starReexport 会让这三种形态全部放行（评审阻断）。
+   * kind: 'shared'（共享值 re-export）/ 'type' / 'local' / 'foreign'（从别的模块 re-export）/ 'namespace'
+   */
+  const explicitBindings = new Map();
+  let starReexport = false;
+  let foreignStarReexport = false;
+
+  const addExplicit = (name, binding) => {
+    if (!explicitBindings.has(name)) explicitBindings.set(name, []);
+    explicitBindings.get(name).push(binding);
+  };
+
+  const exportedModifier = (st) => {
+    const mods = ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined;
+    return !!mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  };
+
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st)) {
+      if (!ts.isStringLiteral(st.moduleSpecifier)) continue;
+      const clause = st.importClause;
+      if (!clause) continue;
+      const target = resolveModuleTarget(fromPath, st.moduleSpecifier.text);
+      const fromShared = !!target && stripModuleExt(target) === want;
+      if (clause.name) {
+        if (fromShared) {
+          const kind = clause.isTypeOnly ? 'type' : 'value';
+          bindingOrigins.set(clause.name.text, { kind, imported: 'default' });
+          if (kind === 'type') typeOnlyNames.add('default');
+        }
+      }
+      const bindings = clause.namedBindings;
+      if (bindings && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          const imported = (el.propertyName ?? el.name).text;
+          const local = el.name.text;
+          if (!fromShared) continue;
+          const typeOnly = clause.isTypeOnly || el.isTypeOnly;
+          bindingOrigins.set(local, { kind: typeOnly ? 'type' : 'value', imported });
+          if (typeOnly) typeOnlyNames.add(imported);
+        }
+      } else if (bindings && ts.isNamespaceImport(bindings)) {
+        if (fromShared && !clause.isTypeOnly) namespaceLocals.add(bindings.name.text);
+      }
+      continue;
+    }
+    if (ts.isExportDeclaration(st)) {
+      const spec = st.moduleSpecifier;
+      if (spec && ts.isStringLiteral(spec)) {
+        const target = resolveModuleTarget(fromPath, spec.text);
+        const fromShared = !!target && stripModuleExt(target) === want;
+        if (!fromShared) {
+          // 从**别的模块**显式 re-export：它同样压过 `export *`，必须参与绑定身份判定。
+          if (st.isTypeOnly) {
+            if (st.exportClause && ts.isNamedExports(st.exportClause)) {
+              for (const el of st.exportClause.elements) {
+                typeOnlyNames.add(el.name.text);
+                addExplicit(el.name.text, { kind: 'type' });
+              }
+            }
+            continue;
+          }
+          if (!st.exportClause) {
+            foreignStarReexport = true;
+            continue;
+          }
+          if (ts.isNamespaceExport(st.exportClause)) {
+            addExplicit(st.exportClause.name.text, { kind: 'foreign' });
+            continue;
+          }
+          if (ts.isNamedExports(st.exportClause)) {
+            for (const el of st.exportClause.elements) {
+              const exported = el.name.text;
+              if (el.isTypeOnly) {
+                typeOnlyNames.add(exported);
+                addExplicit(exported, { kind: 'type' });
+              } else {
+                addExplicit(exported, { kind: 'foreign' });
+              }
+            }
+          }
+          continue;
+        }
+        if (st.isTypeOnly) {
+          if (st.exportClause && ts.isNamedExports(st.exportClause)) {
+            for (const el of st.exportClause.elements) {
+              typeOnlyNames.add(el.name.text);
+              addExplicit(el.name.text, { kind: 'type' });
+            }
+          }
+          continue;
+        }
+        if (!st.exportClause) {
+          starReexport = true;
+          continue;
+        }
+        // `export * as NS from '...'` 导出的是命名空间对象，不是注册组件名。
+        if (ts.isNamespaceExport(st.exportClause)) {
+          addExplicit(st.exportClause.name.text, { kind: 'namespace' });
+          continue;
+        }
+        if (ts.isNamedExports(st.exportClause)) {
+          for (const el of st.exportClause.elements) {
+            const exported = el.name.text;
+            const imported = (el.propertyName ?? el.name).text;
+            if (el.isTypeOnly) {
+              typeOnlyNames.add(exported);
+              addExplicit(exported, { kind: 'type' });
+            } else {
+              addExplicit(exported, { kind: 'shared', imported });
+            }
+          }
+        }
+        continue;
+      }
+      // 本地导出 `export { A as B }`（无 moduleSpecifier）
+      if (!st.exportClause || !ts.isNamedExports(st.exportClause)) continue;
+      for (const el of st.exportClause.elements) {
+        const exported = el.name.text;
+        const local = (el.propertyName ?? el.name).text;
+        if (el.isTypeOnly) {
+          typeOnlyNames.add(exported);
+          addExplicit(exported, { kind: 'type' });
+          continue;
+        }
+        addExplicit(exported, { kind: 'local', local });
+      }
+      continue;
+    }
+    if (ts.isVariableStatement(st)) {
+      const exported = exportedModifier(st);
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name)) {
+          if (d.initializer) aliasInits.set(d.name.text, d.initializer);
+          if (exported) {
+            addExplicit(d.name.text, { kind: 'local', local: d.name.text });
+          }
+          continue;
+        }
+        // `const { W } = NS` / `const { W: L } = NS`：namespace 解构，绑定到 NS.W。
+        if (
+          ts.isObjectBindingPattern(d.name) &&
+          d.initializer &&
+          ts.isIdentifier(d.initializer) &&
+          namespaceLocals.has(d.initializer.text)
+        ) {
+          for (const el of d.name.elements) {
+            if (el.dotDotDotToken || !el.name || !ts.isIdentifier(el.name)) continue;
+            const member = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+            bindingOrigins.set(el.name.text, { kind: 'value', imported: member });
+            if (exported) {
+              addExplicit(el.name.text, { kind: 'local', local: el.name.text });
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) && st.name) {
+      if (exportedModifier(st)) {
+        localValueDeclarations.add(st.name.text);
+        localDeclarationNodes.set(st.name.text, st);
+        addExplicit(st.name.text, { kind: 'local', local: st.name.text });
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(st) && !st.isExportEquals && ts.isIdentifier(st.expression)) {
+      addExplicit('default', { kind: 'local', local: st.expression.text });
+    }
+  }
+
+  /** 把一个本地名解析到共享模块绑定（允许一层 `const X = L` / `const X = NS.W` 别名）。 */
+  const resolveOrigin = (local, depth = 0) => {
+    if (depth > 8) return { kind: 'local', imported: null };
+    // 本地声明优先于同名导入：`import { W }` + `export function W(){}` 运行时导出的是
+    // 本地实现（TS 会报重复声明，但门禁必须按运行时语义 fail-closed）。
+    // 注意 const 别名不在此列 —— `const W = SharedW` 必须继续解析到共享绑定。
+    if (localValueDeclarations.has(local)) return { kind: 'local', imported: null };
+    const init = aliasInits.get(local);
+    if (init) {
+      if (ts.isIdentifier(init)) return resolveOrigin(init.text, depth + 1);
+      if (
+        ts.isPropertyAccessExpression(init) &&
+        ts.isIdentifier(init.expression) &&
+        namespaceLocals.has(init.expression.text)
+      ) {
+        return { kind: 'value', imported: init.name.text };
+      }
+      if (
+        ts.isElementAccessExpression(init) &&
+        ts.isIdentifier(init.expression) &&
+        namespaceLocals.has(init.expression.text) &&
+        init.argumentExpression &&
+        (ts.isStringLiteral(init.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(init.argumentExpression))
+      ) {
+        return { kind: 'value', imported: init.argumentExpression.text };
+      }
+      // `const W = () => ...` / `const W = someFactory()` 等非纯别名：本地实现。
+      return { kind: 'local', imported: null };
+    }
+    const direct = bindingOrigins.get(local);
+    if (direct) return direct;
+    return { kind: 'local', imported: null };
+  };
+
+  const valueImportedNames = new Set();
+  for (const origin of bindingOrigins.values()) {
+    if (origin.kind === 'value') valueImportedNames.add(origin.imported);
+  }
+  const hasExpectedValueImport = () => expectedExports.some((n) => valueImportedNames.has(n));
+
+  /**
+   * adapter 端：本地导出的 memo 壳必须真的**在值位置**引用共享导入的值绑定。
+   * 只看本地声明/初始化表达式 —— import 语句本身不算引用，
+   * 因此「import 了但继续用端内旧实现」仍会报红（反抄判据另行兜底）。
+   *
+   * 评审阻断：早前按整段声明文本的 token 判定，类型节点同样算数，
+   * `ReturnType<typeof S>` / `: typeof S | null` / `null as unknown as typeof S`
+   * 只在类型位置提一句共享绑定就能放行（适配器内仍是本地实现，R7-W 被绕过）。
+   * 现在走 AST 值位置判定：TypeNode 整棵子树跳过，只认真正参与运行的引用。
+   */
+  const sharedValueLocals = new Set([
+    ...[...bindingOrigins.entries()].filter(([, origin]) => origin.kind === 'value').map(([local]) => local),
+    ...namespaceLocals,
+  ]);
+  /** 标识符是否是「名字」而非值引用（声明名 / 属性名 / JSX 属性名 / 类型参数名 ...）。 */
+  const isNonReferenceIdentifier = (node) => {
+    const parent = node.parent;
+    if (!parent) return true;
+    if (ts.isPropertyAccessExpression(parent) && parent.name === node) return true;
+    if (ts.isPropertyAssignment(parent) && parent.name === node) return true;
+    if (ts.isPropertyDeclaration(parent) && parent.name === node) return true;
+    if ((ts.isMethodDeclaration(parent) || ts.isPropertySignature(parent)) && parent.name === node) return true;
+    if (ts.isVariableDeclaration(parent) && parent.name === node) return true;
+    if (ts.isParameter(parent) && parent.name === node) return true;
+    if (ts.isBindingElement(parent) && (parent.name === node || parent.propertyName === node)) return true;
+    if (ts.isTypeParameterDeclaration(parent) && parent.name === node) return true;
+    if (
+      (ts.isFunctionDeclaration(parent) ||
+        ts.isFunctionExpression(parent) ||
+        ts.isClassDeclaration(parent) ||
+        ts.isClassExpression(parent)) &&
+      parent.name === node
+    ) {
+      return true;
+    }
+    if (ts.isJsxAttribute(parent) && parent.name === node) return true;
+    return false;
+  };
+  /** 在一个表达式/声明里找共享值绑定，只认值位置（类型注解/断言/泛型实参不算）。 */
+  const containsSharedValue = (root, requiredImported) => {
+    let found = false;
+    const visit = (node) => {
+      if (found) return;
+      // 类型位置一律跳过：类型注解、`ReturnType<typeof S>`、`as S` / `satisfies S`
+      // 的类型侧、泛型实参都不产生运行时代码。
+      if (ts.isTypeNode(node)) return;
+      // `implements S` 是类型侧（与 `extends` 不同），同样不算值引用。
+      if (ts.isHeritageClause(node) && node.token === ts.SyntaxKind.ImplementsKeyword) return;
+      if (ts.isIdentifier(node) && sharedValueLocals.has(node.text) && !isNonReferenceIdentifier(node)) {
+        if (!requiredImported) {
+          found = true;
+          return;
+        }
+        const origin = bindingOrigins.get(node.text);
+        if (origin && origin.kind === 'value' && origin.imported === requiredImported) {
+          found = true;
+          return;
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(root);
+    return found;
+  };
+
+  const adapterUsesShared = (local, requiredImported) => {
+    if (!sharedValueLocals.size) return false;
+    const root = aliasInits.get(local) ?? localDeclarationNodes.get(local);
+    if (!root) return false;
+
+    // 找到适配器函数：memo/forwardRef 的函数实参，或直接的函数声明/表达式。
+    const findAdapterFunction = (node) => {
+      if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) return node;
+      if (ts.isCallExpression(node)) {
+        for (const arg of node.arguments) {
+          if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) return arg;
+        }
+      }
+      return null;
+    };
+    const fn = findAdapterFunction(root);
+    if (!fn) return containsSharedValue(root, requiredImported);
+
+    // 只收集适配器函数**自身**的返回表达式（不进入嵌套函数）。
+    // thin adapter 契约：除 null/基本类型空态外，只允许**一个**渲染返回，
+    // 且它的根节点必须是共享组件。这样早退/三元/嵌套分支里的端内旧实现
+    // （`if (c) return <div>old</div>` / `c ? <Base/> : <div>old</div>` /
+    // `<div>{c ? <Base/> : <div>old</div>}</div>`）都会被抓住。
+    const isNullishOrPrimitive = (expr) => {
+      const e = unwrapExpression(expr);
+      if (!e) return true;
+      if (ts.isIdentifier(e) && (e.text === 'undefined' || e.text === 'null')) return true;
+      if (ts.isVoidExpression(e)) return true;
+      return (
+        ts.isStringLiteral(e) ||
+        ts.isNoSubstitutionTemplateLiteral(e) ||
+        ts.isNumericLiteral(e) ||
+        e.kind === ts.SyntaxKind.TrueKeyword ||
+        e.kind === ts.SyntaxKind.FalseKeyword ||
+        e.kind === ts.SyntaxKind.NullKeyword
+      );
+    };
+    const isSharedValueRef = (expr, requiredImported) => {
+      const e = unwrapExpression(expr);
+      if (!e) return false;
+      if (ts.isIdentifier(e)) {
+        // 不套 isShadowedByLocalBinding：它会沿祖先作用域把顶层 import 本身
+        // 也当成「本地声明」，导致合法的 `<SharedWidget/>` 被误判。
+        if (!sharedValueLocals.has(e.text) || isNonReferenceIdentifier(e)) return false;
+        if (!requiredImported) return true;
+        // 公开别名/default 必须精确渲染**登记的**共享导出，不能拿同文件另一个
+        // 导出顶替（评审阻断：import {A,B}; export {A}; 壳里渲染 <B/>）。
+        const origin = bindingOrigins.get(e.text);
+        return !!origin && origin.kind === 'value' && origin.imported === requiredImported;
+      }
+      // namespace 访问：`import * as UI` + `UI.SharedWidget`
+      if (
+        ts.isPropertyAccessExpression(e) &&
+        ts.isIdentifier(e.expression) &&
+        namespaceLocals.has(e.expression.text)
+      ) {
+        return requiredImported
+          ? e.name.text === requiredImported
+          : expectedExports.includes(e.name.text);
+      }
+      return false;
+    };
+    const collectReturns = (node) => {
+      if (ts.isFunctionLike(node) && node !== fn) return;
+      if (ts.isReturnStatement(node) && node.expression) returns.push(node.expression);
+      ts.forEachChild(node, collectReturns);
+    };
+    const returns = [];
+    let renderExprs;
+    if (fn.body && !ts.isBlock(fn.body)) {
+      renderExprs = [fn.body];
+    } else {
+      if (fn.body) collectReturns(fn.body);
+      renderExprs = returns.filter((e) => !isNullishOrPrimitive(e));
+    }
+    if (renderExprs.length !== 1) return false;
+    const expr = unwrapExpression(renderExprs[0]);
+    if (!expr) return false;
+    if (ts.isJsxElement(expr)) return isSharedValueRef(expr.openingElement.tagName, requiredImported);
+    if (ts.isJsxSelfClosingElement(expr)) return isSharedValueRef(expr.tagName, requiredImported);
+    if (ts.isCallExpression(expr)) {
+      // createElement(Shared, ...) 或 Shared(props)
+      if (
+        ts.isPropertyAccessExpression(expr.expression) &&
+        expr.expression.name.text === 'createElement'
+      ) {
+        return !!expr.arguments[0] && isSharedValueRef(expr.arguments[0], requiredImported);
+      }
+      return isSharedValueRef(expr.expression, requiredImported);
+    }
+    return false;
+  };
+
+  /**
+   * 公开导出名 → **指定**共享导出名的绑定身份解析。
+   *
+   * 与上面 `expectedExports` 循环的区别：这里要求解析结果的 `imported` 精确等于
+   * `requiredImported`（公开别名如 CompactionCard 必须来自 CompactionCardView，
+   * 不能拿同一个共享文件里别的导出顶替），且**不接受 `export *`**：
+   * star 既不产生重命名别名，也不导出 default（ESM 语义）。adapter 端仍允许
+   * 解析到真实引用共享值的本地 memo 壳（与 ③/④ 同一口径）。
+   */
+  const resolvesToSharedExport = (exportedName, requiredImported) => {
+    const explicit = explicitBindings.get(exportedName) ?? [];
+    const valueBindings = explicit.filter((b) => b.kind !== 'type');
+    const resolvedBindings = valueBindings.map((b) => {
+      if (b.kind !== 'local') return b;
+      const origin = resolveOrigin(b.local);
+      return origin.kind === 'value' ? { kind: 'shared', imported: origin.imported } : { kind: 'local' };
+    });
+    if (resolvedBindings.length) {
+      // 同名多个显式值导出在 ESM 里是重复导出/编译错误，运行时绑定不可信 ——
+      // fail-closed（评审探针：保留共享壳的同时再 `export const 公开名 = 旧实现`，
+      // 用 `some` 只要求其中一个命中共享就会静默放行）。
+      if (resolvedBindings.length !== 1) return false;
+      const only = resolvedBindings[0];
+      if (only.kind === 'shared' && only.imported === requiredImported) return true;
+      // 本地 memo 壳（adapter 端）解析出来是 `{ kind: 'local' }`：只有它**唯一**
+      // 且真实引用共享值时放行（与 exports 循环的口径一致）。
+      return (
+        adapterSide &&
+        explicit.length === 1 &&
+        explicit[0].kind === 'local' &&
+        adapterUsesShared(explicit[0].local, requiredImported)
+      );
+    }
+    // 没有任何显式值导出：adapter 端仍允许靠本地壳（若存在）；其余一律不放行。
+    if (adapterSide) {
+      return explicit.some((b) => b.kind === 'local' && adapterUsesShared(b.local, requiredImported));
+    }
+    return false;
+  };
+
+  const problems = [];
+  // 已通过 publicExports / defaultExport 映射的共享导出名，不再要求包装器以
+  // **共享内部名**导出：否则门禁会逼着产品 API 新增 `CompactionCardView` 这类
+  // 内部符号（评审 major：门禁驱使 API 膨胀）。共享文件本身仍由 exports 校验。
+  const mappedSharedNames = new Set([
+    ...publicBindings.map((b) => b.sharedName),
+    ...(defaultSharedExport ? [defaultSharedExport] : []),
+  ]);
+  for (const name of expectedExports) {
+    if (mappedSharedNames.has(name)) continue;
+    const explicit = explicitBindings.get(name) ?? [];
+    const valueBindings = explicit.filter((b) => b.kind !== 'type');
+    // 本地显式导出要通过 resolveOrigin 回溯：`import { W }; export { W }` 导出的是
+    // 共享绑定（合法），`export const W = () => null` 导出的是本地实现（半迁移）。
+    const resolvedBindings = valueBindings.map((b) => {
+      if (b.kind !== 'local') return b;
+      const origin = resolveOrigin(b.local);
+      return origin.kind === 'value' ? { kind: 'shared', imported: origin.imported } : { kind: 'local' };
+    });
+    let resolved = false;
+    if (resolvedBindings.length) {
+      // 显式**值**导出优先于 `export *`：每一条显式值导出都必须真的指向共享值绑定。
+      // 同名多源显式导出在运行时是歧义/编译错误，这里一律 fail-closed。
+      resolved =
+        resolvedBindings.length === 1 &&
+        resolvedBindings.every((b) => b.kind === 'shared' && expectedExports.includes(b.imported));
+    } else if (starReexport && !foreignStarReexport) {
+      // 只有 type-only 显式导出时 `export *` 仍然生效：`export type { W }` 在运行时
+      // 被擦除，不会遮蔽 star 导出的值 W（与 value 显式导出的语义不同）。
+      resolved = true;
+    } else if (explicit.length) {
+      // 只有 type-only 显式导出且没有值 star：类型在运行时被擦除，不能算导出组件。
+      resolved = false;
+    }
+    // adapter 端：允许导出本地 memo 壳，但壳的声明必须真实引用**该名字登记的**
+    // 共享导入（值位置）；不能拿同文件另一个共享导出顶替。
+    if (!resolved && adapterSide) {
+      resolved = explicit.some((b) => b.kind === 'local' && adapterUsesShared(b.local, name));
+    }
+    if (resolved) continue;
+    const hasSharedReference =
+      valueImportedNames.size > 0 ||
+      namespaceLocals.size > 0 ||
+      starReexport ||
+      explicit.some((b) => b.kind === 'shared');
+    if (typeOnlyNames.has(name)) {
+      problems.push(`仅以 type-only 方式引用 ${name}（必须值导入 / 值 re-export，类型在运行时不存在）`);
+    } else if (adapterSide && sharedValueLocals.size > 0 && explicit.some((b) => b.kind === 'local')) {
+      problems.push(
+        `适配器未使用共享组件 ${name}（adapter 包装器必须引用 ${sharedPath} 的共享值导入；旧实现仍在端内）`,
+      );
+    } else if (explicit.some((b) => b.kind === 'local' || b.kind === 'foreign' || b.kind === 'namespace')) {
+      if (hasSharedReference) {
+        problems.push(`未导出注册组件 ${name}（显式导出的不是共享绑定 = 半迁移）`);
+      } else {
+        problems.push(`未 import/re-export 共享模块 ${sharedPath}（半迁移：旧实现还在端内）`);
+      }
+    } else if (hasExpectedValueImport()) {
+      problems.push(`未导出注册组件 ${name}（值导入但导出的不是该共享绑定 = 半迁移）`);
+    } else {
+      problems.push(`未 import/re-export 共享模块 ${sharedPath}（半迁移：旧实现还在端内）`);
+    }
+  }
+
+  // ⑤ 公开导出面：消费点实际拿到的绑定。逐个公开别名/default 单独解析，
+  // 避免「共享壳在 + 公开名仍指向旧实现」被 exports 循环的绿灯掩盖。
+  for (const { publicName, sharedName } of publicBindings) {
+    if (resolvesToSharedExport(publicName, sharedName)) continue;
+    problems.push(
+      `未导出公开别名 ${publicName}（应解析到共享导出 ${sharedName} 的值绑定；端内本地实现 = 半迁移）`,
+    );
+  }
+  if (defaultSharedExport) {
+    if (!resolvesToSharedExport('default', defaultSharedExport)) {
+      problems.push(
+        `未导出 default 公开导出（应解析到共享导出 ${defaultSharedExport} 的值绑定；端内本地实现 = 半迁移）`,
+      );
+    }
+  }
+  return problems;
+}
+
+/**
+ * 语句在运行时是否被完全擦除（type-only / declare）。
+ *
+ * 包装器预算衡量的是「端内还维护多少第二份实现」：类型别名、interface、
+ * `declare`、`export type { T }`、`import type` 都不产生运行时代码，不能计入
+ * 预算。评审实证：薄壳只做值 re-export + 10 条类型 re-export 会被误判成
+ * `statements=11 超预算`，把合法的类型转发挡在门外。
+ */
+function isTypeOnlyStatement(st) {
+  if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) return true;
+  if (
+    ts.canHaveModifiers(st) &&
+    (ts.getModifiers(st) ?? []).some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)
+  ) {
+    return true;
+  }
+  if (ts.isImportDeclaration(st)) {
+    const clause = st.importClause;
+    // 副作用 import 不是 type-only（R7-P 对它有独立判据）。
+    if (!clause) return false;
+    if (clause.isTypeOnly) return true;
+    if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+      const els = clause.namedBindings.elements;
+      return els.length > 0 && els.every((el) => el.isTypeOnly);
+    }
+    return false;
+  }
+  if (ts.isExportDeclaration(st)) {
+    if (st.isTypeOnly) return true;
+    if (st.exportClause && ts.isNamedExports(st.exportClause)) {
+      const els = st.exportClause.elements;
+      return els.length > 0 && els.every((el) => el.isTypeOnly);
+    }
+    return false;
+  }
+  return false;
+}
+
+/** 包装器「自有」体量：非空非注释行 / 非 import 值语句 / 标识符 token。 */
+function wrapperStats(text, relPath) {
+  const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, scriptKindOf(relPath));
+  // 行/ token 预算都只算**值代码**：块注释（哪怕多行且不以 * 开头）与整行 //
+  // 注释先整体剥掉再计数，否则薄包装器写一段说明性长注释就会被当成「端内第二份
+  // 实现」；type-only / declare 语句同样被擦除，不占预算。
+  const valueStatements = sf.statements.filter((st) => !isTypeOnlyStatement(st));
+  const statements = valueStatements.filter((st) => !ts.isImportDeclaration(st)).length;
+  const codeText = valueStatements.map((st) => stripCommentsForTokens(st.getText(sf))).join('\n');
+  const lines = codeText.split(/\r?\n/u).filter((line) => line.trim()).length;
+  const tokens = tokenizeForCopy(codeText).length;
+  return { lines, statements, tokens };
+}
+
+/**
+ * R7-W：严格校验 `wrapperBudget`（注册表是门禁输入，必须 fail-closed）。
+ *
+ * 早前对缺失/拼错的键静默回落到全局宽松默认（40 行 / 8 语句 / 260 token）：
+ * 把 `lines` 写成 `line`、或把 `wrapperBudget` 写成 `wrapperBudgets`，薄包装器
+ * 判据就被悄悄关掉（评审 major）。现在只有**整个字段缺省**才允许使用默认预算；
+ * 字段一旦出现，就必须恰好包含三个正数键。
+ */
+function validateWrapperBudget(raw, label) {
+  if (raw == null) return { budget: { ...SHARED_UI_WRAPPER_BUDGET }, violations: [] };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      budget: { ...SHARED_UI_WRAPPER_BUDGET },
+      violations: [`R7-W ${label}: wrapperBudget 必须是对象 {...}`],
+    };
+  }
+  const unknown = Object.keys(raw).filter((key) => !SHARED_UI_WRAPPER_BUDGET_KEYS.includes(key));
+  const missing = SHARED_UI_WRAPPER_BUDGET_KEYS.filter(
+    (key) => !Object.prototype.hasOwnProperty.call(raw, key),
+  );
+  const invalid = SHARED_UI_WRAPPER_BUDGET_KEYS.filter(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(raw, key) &&
+      (!Number.isFinite(raw[key]) || raw[key] <= 0),
+  );
+  if (unknown.length || missing.length || invalid.length) {
+    const detail = [];
+    if (unknown.length) detail.push(`未知键 ${unknown.join('/')}`);
+    if (missing.length) detail.push(`缺键 ${missing.join('/')}`);
+    if (invalid.length) detail.push(`非正数 ${invalid.join('/')}`);
+    return {
+      budget: { ...SHARED_UI_WRAPPER_BUDGET },
+      violations: [
+        `R7-W ${label}: wrapperBudget 必须恰好包含 lines/statements/tokens 三个正数（${detail.join('；')}；只有整个字段缺省才使用默认预算）`,
+      ],
+    };
+  }
+  return { budget: { lines: raw.lines, statements: raw.statements, tokens: raw.tokens }, violations: [] };
+}
+
+/**
+ * 反抄 token 流：用 TypeScript scanner（skipTrivia=true）而不是正则。
+ *
+ * 正则版对行内 `//` 注释失明：包装器把共享实现逐 token 夹注释切碎
+ * （`export // a\nfunction // b\nBadge(...)`）就能把最长公共 run 切到阈值以下
+ * （评审实证）。scanner 天然跳过注释/空白，只产出标识符与数字字面量。
+ */
+function tokenizeForCopy(text) {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+  const out = [];
+  for (let kind = scanner.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scanner.scan()) {
+    const tokenText = scanner.getTokenText();
+    // 保留原正则口径：标识符**与关键字**（export/const/number/function…）都算 token，
+    // 否则 `number` 这类类型关键字会从 token 流里消失，整份复制的公共 run 被低估。
+    if (/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(tokenText)) out.push(tokenText);
+    else if (kind === ts.SyntaxKind.NumericLiteral || kind === ts.SyntaxKind.BigIntLiteral) out.push(tokenText);
+  }
+  return out;
+}
+
+/**
+ * 反抄阈值只看**代码规模**：块注释与整行 `//` 注释不参与 token 计数。
+ * 否则给共享件垫一段长注释就能把 `max(4, floor(sharedTokens/2))` 抬回默认 40，
+ * 小件整份复制再次蒙混过关。行内 `//` 不剥（避免把字符串里的 URL 当注释）。
+ */
+function stripCommentsForTokens(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//gu, ' ')
+    .split(/\r?\n/u)
+    .map((line) => (line.trimStart().startsWith('//') ? '' : line))
+    .join('\n');
+}
+
+/** 最长公共连续 token run（滚动数组，O(n·m) 时间 / O(m) 内存）。 */
+function longestCommonTokenRun(aText, bText) {
+  const a = tokenizeForCopy(aText);
+  const b = tokenizeForCopy(bText);
+  if (!a.length || !b.length) return 0;
+  let prev = new Uint32Array(b.length + 1);
+  let cur = new Uint32Array(b.length + 1);
+  let best = 0;
+  for (let i = 1; i <= a.length; i += 1) {
+    for (let j = 1; j <= b.length; j += 1) {
+      if (a[i - 1] === b[j - 1]) {
+        cur[j] = prev[j - 1] + 1;
+        if (cur[j] > best) best = cur[j];
+      } else {
+        cur[j] = 0;
+      }
+    }
+    const swap = prev;
+    prev = cur;
+    cur = swap;
+    cur.fill(0);
+  }
+  return best;
+}
+
+/**
+ * R7-W：extraExports 的**绑定来源**校验（评审 major）。
+ *
+ * extraExports 早前只是「导出名白名单」：把 `export { changeStatCh } from
+ * '@shared/changeStats'` 换成同名端内实现照样通过 —— 这正是契约 202 要拦的
+ * 「共享件在 + 端内旧实现」半迁移，而且恰好发生在本轮提取的转发符号上。
+ *
+ * 允许的来源（值位置）：
+ *   - `@shared/*`（相对路径解析到 src/shared 下同样算）的具名 import / re-export；
+ *   - 注册共享文件的值 import / re-export（共享文件自身再转发也走这条）；
+ *   - 上述绑定的一层本地纯别名（`const X = SharedX` / `const X = NS.X`）。
+ * 本地 function/class/const 实现一律报红。**未导出该名不算违规**（白名单语义：
+ * 登记了但某个端没有转发，并不制造第二份实现）；只有「确实导出了、来源却不是
+ * 共享层值绑定」才报。
+ */
+function wrapperExtraExportProblems(fromPath, text, extraExports, sharedPath) {
+  if (!extraExports || !extraExports.length) return [];
+  const sf = ts.createSourceFile(fromPath, text, ts.ScriptTarget.Latest, true, scriptKindOf(fromPath));
+  const want = stripModuleExt(sharedPath);
+  const allowedSpec = (spec) => {
+    if (!spec) return false;
+    const target = resolveModuleTarget(fromPath, spec);
+    return !!target && (target === want || target === SHARED_DIR || target.startsWith(`${SHARED_DIR}/`));
+  };
+  /** local → 导入的共享层名（仅值导入，且来源必须 allowed） */
+  const allowedImports = new Map();
+  const namespaceLocals = new Set();
+  const aliasInits = new Map();
+  const localValueDeclarations = new Set();
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st)) {
+      if (!ts.isStringLiteral(st.moduleSpecifier)) continue;
+      const clause = st.importClause;
+      if (!clause || clause.isTypeOnly || !allowedSpec(st.moduleSpecifier.text)) continue;
+      if (clause.name) allowedImports.set(clause.name.text, 'default');
+      const nb = clause.namedBindings;
+      if (nb && ts.isNamedImports(nb)) {
+        for (const el of nb.elements) {
+          if (el.isTypeOnly) continue;
+          allowedImports.set(el.name.text, (el.propertyName ?? el.name).text);
+        }
+      } else if (nb && ts.isNamespaceImport(nb)) {
+        namespaceLocals.add(nb.name.text);
+      }
+      continue;
+    }
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer) aliasInits.set(d.name.text, d.initializer);
+      }
+      continue;
+    }
+    if (
+      (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) &&
+      st.name
+    ) {
+      // 同名本地声明优先于 import：运行时导出的是本地实现（TS 会报重复声明，
+      // 但门禁必须按运行时语义 fail-closed）。
+      localValueDeclarations.add(st.name.text);
+    }
+  }
+  const resolveAllowed = (local, depth = 0) => {
+    if (depth > 4 || localValueDeclarations.has(local)) return false;
+    if (allowedImports.has(local)) return true;
+    const init = aliasInits.get(local);
+    if (!init) return false;
+    if (ts.isIdentifier(init)) return resolveAllowed(init.text, depth + 1);
+    if (
+      ts.isPropertyAccessExpression(init) &&
+      ts.isIdentifier(init.expression) &&
+      namespaceLocals.has(init.expression.text)
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const problems = new Set();
+  const flag = (name) => {
+    problems.add(
+      `额外导出 ${name} 不是从共享层转发的值绑定（必须来自 @shared/* 或 ${sharedPath} 的值 import/re-export；端内本地实现 = 半迁移）`,
+    );
+  };
+  const exportedModifier = (st) => {
+    const mods = ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined;
+    return !!mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+  };
+  for (const st of sf.statements) {
+    if (ts.isExportDeclaration(st)) {
+      if (st.isTypeOnly || !st.exportClause || !ts.isNamedExports(st.exportClause)) continue;
+      for (const el of st.exportClause.elements) {
+        if (el.isTypeOnly || !extraExports.includes(el.name.text)) continue;
+        const name = el.name.text;
+        const spec = st.moduleSpecifier && ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : null;
+        if (spec) {
+          if (!allowedSpec(spec)) flag(name);
+        } else {
+          const local = (el.propertyName ?? el.name).text;
+          if (!resolveAllowed(local)) flag(name);
+        }
+      }
+      continue;
+    }
+    if (!exportedModifier(st)) continue;
+    if (ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && extraExports.includes(d.name.text)) {
+          const init = d.initializer && unwrapExpression(d.initializer);
+          if (!init || !ts.isIdentifier(init) || !resolveAllowed(init.text)) flag(d.name.text);
+          continue;
+        }
+        if (ts.isObjectBindingPattern(d.name) && d.initializer && ts.isIdentifier(d.initializer) && namespaceLocals.has(d.initializer.text)) {
+          continue;
+        }
+        if (ts.isObjectBindingPattern(d.name)) {
+          for (const el of d.name.elements) {
+            if (!ts.isBindingElement(el) || !ts.isIdentifier(el.name)) continue;
+            if (extraExports.includes(el.name.text)) flag(el.name.text);
+          }
+        }
+      }
+      continue;
+    }
+    if (
+      (ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st)) &&
+      st.name &&
+      extraExports.includes(st.name.text)
+    ) {
+      flag(st.name.text);
+    }
+  }
+  return [...problems];
+}
+
+/**
+ * R7-W：包装器 parity（纯函数，供 CLI 与 --selftest 共用）。
+ * `files`：仓库根相对 posix 路径 → 文本（null = 不存在）。
+ */
+export function checkSharedUiWrappers(registry, files) {
+  const violations = [];
+  const registryKeys =
+    registry && typeof registry === 'object' && !Array.isArray(registry) ? Object.keys(registry) : [];
+  const unknownRegistryKeys = registryKeys.filter((key) => !SHARED_UI_REGISTRY_KEYS.has(key));
+  if (
+    !registry ||
+    typeof registry !== 'object' ||
+    Array.isArray(registry) ||
+    registry.version !== 1 ||
+    registry.root !== SHARED_UI_DIR ||
+    registry.alias !== SHARED_UI_ALIAS ||
+    !Array.isArray(registry.components) ||
+    unknownRegistryKeys.length
+  ) {
+    violations.push(
+      `R7-W ${SHARED_UI_REGISTRY} 结构非法：应为 {version:1, root:"${SHARED_UI_DIR}", alias:"${SHARED_UI_ALIAS}", components:[]}` +
+        (unknownRegistryKeys.length
+          ? `，且只允许这四个顶层键（未知键 ${unknownRegistryKeys.join('/')}；schema 必须 fail-closed）`
+          : ''),
+    );
+    return violations;
+  }
+
+  const registered = new Set();
+  const seenNames = new Set();
+  const seenShared = new Set();
+  for (const entry of registry.components) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      violations.push(`R7-W ${SHARED_UI_REGISTRY} 条目必须是对象（实际 ${JSON.stringify(entry)}）`);
+      continue;
+    }
+    const label = typeof entry.name === 'string' && entry.name ? entry.name : '(unnamed)';
+    const unknownEntryKeys = Object.keys(entry).filter((key) => !SHARED_UI_REGISTRY_ENTRY_KEYS.has(key));
+    if (unknownEntryKeys.length) {
+      violations.push(
+        `R7-W ${label}: 注册表条目含未声明字段 ${unknownEntryKeys.join('/')}（schema fail-closed；只允许 name/shared/desktop/mobile/exports/publicExports/defaultExport/adapter/wrapperBudget/copyRunTokens）`,
+      );
+    }
+    // adapter：可选的「哪一端是适配器」声明。键必须落在 desktop/mobile，值必须是非空
+    // 说明字符串 —— 注册表要自解释为什么这一端不是纯 re-export。
+    const adapterSides = new Set();
+    if (entry.adapter != null) {
+      if (typeof entry.adapter !== 'object' || Array.isArray(entry.adapter)) {
+        violations.push(`R7-W ${label}: adapter 必须是以 desktop/mobile 为键的说明对象`);
+      } else {
+        for (const [side, note] of Object.entries(entry.adapter)) {
+          if (!SHARED_UI_ADAPTER_SIDES.has(side)) {
+            violations.push(`R7-W ${label}: adapter 只允许 desktop/mobile（未知 ${side}）`);
+          } else if (typeof note !== 'string' || !note.trim()) {
+            violations.push(`R7-W ${label}: adapter.${side} 必须是非空说明字符串`);
+          } else {
+            adapterSides.add(side);
+          }
+        }
+      }
+    }
+    for (const key of ['name', 'shared', 'desktop', 'mobile']) {
+      if (typeof entry?.[key] !== 'string' || !entry[key]) {
+        violations.push(`R7-W 注册表条目 ${label} 缺字段 ${key}`);
+      }
+    }
+    if (typeof entry?.shared !== 'string' || typeof entry?.desktop !== 'string' || typeof entry?.mobile !== 'string') {
+      continue;
+    }
+    // 重复登记：同一个 name 或同一个共享文件出现两次，后一条会覆盖前一条的语义
+    // （JS 对象/集合都按最后一条生效），门禁读到的与运行时可能不一致。
+    if (typeof entry.name === 'string' && entry.name) {
+      if (seenNames.has(entry.name)) {
+        violations.push(`R7-W ${label}: 注册表重复 name（同一组件重复登记）`);
+      } else {
+        seenNames.add(entry.name);
+      }
+    }
+    // 三端路径一律先规范化再判前缀：`src/shared-ui/components/../renderer/src/Old.tsx`
+    // 在字符串前缀判据下会「看起来在共享层」，实际指向端内旧实现 —— R7-P 不扫它、
+    // 包装器 import 它还能通过 parity，半迁移就此静默。
+    const sharedPath = normalizeRepoPath(entry.shared);
+    const desktopPath = normalizeRepoPath(entry.desktop);
+    const mobilePath = normalizeRepoPath(entry.mobile);
+    if (!sharedPath) {
+      violations.push(
+        `R7-W ${label}: shared 路径非法（空 / 绝对路径 / .. 穿越）：${entry.shared}；共享实现必须在 ${SHARED_UI_SHARED_PREFIX} 下`,
+      );
+      continue;
+    }
+    if (seenShared.has(sharedPath)) {
+      violations.push(
+        `R7-W ${label}: 注册表重复 shared 路径 ${sharedPath}（同一共享文件重复登记，包装器语义会被最后一条覆盖）`,
+      );
+    } else {
+      seenShared.add(sharedPath);
+    }
+    // 分层 fail-closed：注册表本身是门禁的输入，若允许 shared 指向端内旧实现，
+    // R7-P（只扫 src/shared-ui）与「包装器必须 import 共享模块」会同时失效。
+    const sharedLayerOk = sharedPath.startsWith(SHARED_UI_SHARED_PREFIX);
+    if (!sharedLayerOk) {
+      violations.push(
+        `R7-W ${label}: shared 必须在 ${SHARED_UI_SHARED_PREFIX} 下（实际 ${sharedPath}；共享实现不得留在端内）`,
+      );
+    }
+    // 测试文件不得成为注册表目标：R7-P 对 *.test.* 整体豁免（用例里的桩无害），
+    // 若注册表能把 shared 指向测试文件，包装器 import 它就能带着 electron/node
+    // 依赖通过 parity —— 测试豁免与注册表叠加成完整绕过链（评审 probe6）。
+    const isTestFile = (p) => /\.(?:test|spec)\.[cm]?[jt]sx?$/u.test(p);
+    if (isTestFile(sharedPath)) {
+      violations.push(
+        `R7-W ${label}: shared 不得指向测试文件 ${sharedPath}（R7-P 对测试文件豁免，注册表指向它会绕过纯净性扫描）`,
+      );
+      continue;
+    }
+    const sideInfo = {
+      desktop: { raw: entry.desktop, path: desktopPath, prefix: SHARED_UI_DESKTOP_PREFIX, isTest: false },
+      mobile: { raw: entry.mobile, path: mobilePath, prefix: SHARED_UI_MOBILE_PREFIX, isTest: false },
+    };
+    for (const side of ['desktop', 'mobile']) {
+      const info = sideInfo[side];
+      if (!info.path) {
+        violations.push(
+          `R7-W ${label}: ${side} 包装器路径非法（空 / 绝对路径 / .. 穿越）：${info.raw}`,
+        );
+      } else if (!info.path.startsWith(info.prefix)) {
+        violations.push(
+          `R7-W ${label}: ${side} 包装器必须在 ${info.prefix} 下（实际 ${info.path}）`,
+        );
+      } else if (isTestFile(info.path)) {
+        info.isTest = true;
+        violations.push(
+          `R7-W ${label}: ${side} 包装器不得指向测试文件 ${info.path}（测试豁免会绕过 R7-P 纯净性）`,
+        );
+      }
+    }
+    // shared 越层时后续检查没有可信目标，直接跳过；desktop/mobile 越层只跳过该端
+    // （共享文件仍需登记，否则会额外误报「未登记组件」）。
+    if (!sharedLayerOk) continue;
+    registered.add(sharedPath);
+    const sharedText = files[sharedPath];
+    if (typeof sharedText !== 'string') {
+      violations.push(`R7-W ${label}: 共享文件不存在 ${sharedPath}`);
+      continue;
+    }
+    const exports = parseExportedNames(sharedText, sharedPath);
+    // exports 是门禁的输入：非法/空数组不能变成「跳过名字校验」的后门。
+    let expectedExports = [entry.name];
+    if (entry.exports != null) {
+      if (
+        !Array.isArray(entry.exports) ||
+        !entry.exports.length ||
+        !entry.exports.every((n) => typeof n === 'string' && n)
+      ) {
+        violations.push(`R7-W ${label}: exports 必须是非空字符串数组（实际 ${JSON.stringify(entry.exports)}）`);
+      } else {
+        expectedExports = entry.exports;
+      }
+    }
+    for (const name of expectedExports) {
+      if (!exports.has(name)) {
+        violations.push(`R7-W ${label}: 共享文件未导出命名导出 ${name}（${sharedPath}）`);
+      }
+    }
+
+    // 公开导出面（评审 major）：只校验 exports（共享导出名）会漏掉消费点真正
+    // import 的名字。publicExports 把公开别名映射到共享导出名；defaultExport 单独
+    // 登记 default 指向哪个共享导出。两者都是门禁输入，非法值一律 fail-closed。
+    const publicBindings = [];
+    const declaredPublicNames = new Set();
+    let defaultSharedExport = null;
+    if (entry.publicExports != null) {
+      if (typeof entry.publicExports !== 'object' || Array.isArray(entry.publicExports)) {
+        violations.push(
+          `R7-W ${label}: publicExports 必须是 { 公开导出名: 共享导出名 } 对象（实际 ${JSON.stringify(entry.publicExports)}）`,
+        );
+      } else {
+        for (const [publicName, sharedName] of Object.entries(entry.publicExports)) {
+          // 即使映射目标非法，公开名本身已声明：不要让它再触发一条
+          // 「未登记的额外导出」级联噪音，真实问题由下面的映射校验报出。
+          if (publicName && publicName !== 'default') declaredPublicNames.add(publicName);
+          if (!publicName || typeof sharedName !== 'string' || !sharedName) {
+            violations.push(`R7-W ${label}: publicExports.${publicName || '(empty)'} 必须是非空共享导出名`);
+          } else if (publicName === 'default') {
+            violations.push(`R7-W ${label}: publicExports 不得声明 default（default 必须用 defaultExport 单独登记）`);
+          } else if (!expectedExports.includes(sharedName)) {
+            violations.push(
+              `R7-W ${label}: publicExports.${publicName} 指向未登记的共享导出 ${sharedName}（必须落在 exports 内）`,
+            );
+          } else if (publicName !== sharedName) {
+            // 同名公开名已由上面的 exports 循环覆盖，避免同一问题重复报两遍。
+            publicBindings.push({ publicName, sharedName });
+          }
+        }
+      }
+    }
+    if (entry.defaultExport != null) {
+      if (typeof entry.defaultExport !== 'string' || !entry.defaultExport) {
+        violations.push(
+          `R7-W ${label}: defaultExport 必须是非空共享导出名（实际 ${JSON.stringify(entry.defaultExport)}）`,
+        );
+      } else if (!expectedExports.includes(entry.defaultExport)) {
+        violations.push(
+          `R7-W ${label}: defaultExport=${entry.defaultExport} 未在 exports 中登记（default 只能映射到已登记的共享导出）`,
+        );
+      } else {
+        defaultSharedExport = entry.defaultExport;
+      }
+    }
+
+    // 额外导出（合法转发的纯逻辑符号，如 changeStatCh / orbitStarPath）：
+    // 必须显式登记，且不得与 exports/publicExports/default 重叠。
+    const extraExports = new Set();
+    if (entry.extraExports != null) {
+      if (
+        !Array.isArray(entry.extraExports) ||
+        !entry.extraExports.every((n) => typeof n === 'string' && n)
+      ) {
+        violations.push(`R7-W ${label}: extraExports 必须是字符串数组（实际 ${JSON.stringify(entry.extraExports)}）`);
+      } else {
+        for (const name of entry.extraExports) {
+          if (
+            expectedExports.includes(name) ||
+            publicBindings.some((b) => b.publicName === name) ||
+            name === 'default'
+          ) {
+            violations.push(`R7-W ${label}: extraExports.${name} 与 exports/publicExports/default 重复`);
+          } else {
+            extraExports.add(name);
+          }
+        }
+      }
+    }
+
+    // 预算 schema 严格校验：缺键/拼错键不得静默回落到宽松默认（评审 major）。
+    const budgetCheck = validateWrapperBudget(entry.wrapperBudget, label);
+    violations.push(...budgetCheck.violations);
+    const budget = budgetCheck.budget;
+    for (const key of SHARED_UI_WRAPPER_BUDGET_KEYS) {
+      if (budget[key] > SHARED_UI_WRAPPER_BUDGET_HARD[key]) {
+        violations.push(
+          `R7-W ${label}: wrapperBudget.${key}=${budget[key]} 超过硬上限 ${SHARED_UI_WRAPPER_BUDGET_HARD[key]}（包装器只能是薄壳）`,
+        );
+      }
+    }
+    // copyRunTokens 允许按条目微调（不同组件的 token 密度不同），但绝不允许把
+    // 反抄判据调到「抄整份实现也不报」。超硬上限 = 违规，且按硬上限执行。
+    let copyRunLimit = SHARED_UI_COPY_RUN_DEFAULT;
+    if (entry.copyRunTokens != null) {
+      if (!Number.isFinite(entry.copyRunTokens) || entry.copyRunTokens <= 0) {
+        violations.push(`R7-W ${label}: copyRunTokens=${entry.copyRunTokens} 非法（必须是正数）`);
+      } else if (entry.copyRunTokens > SHARED_UI_COPY_RUN_HARD_MAX) {
+        violations.push(
+          `R7-W ${label}: copyRunTokens=${entry.copyRunTokens} 超过硬上限 ${SHARED_UI_COPY_RUN_HARD_MAX}（注册表不得关掉反抄判据）`,
+        );
+        copyRunLimit = SHARED_UI_COPY_RUN_HARD_MAX;
+      } else {
+        copyRunLimit = entry.copyRunTokens;
+      }
+    }
+    // 反抄阈值必须随共享件规模收缩：固定的 40 token 对小共享件（RaceHorse /
+    // DiffStat 一类）形同虚设 —— 整份实现抄进包装器后公共 run 仍 < 40，预算也够。
+    // 取 min(配置值, max(4, floor(共享 token 数 / 2)))：抄一半以上必然报红。
+    const sharedTokens = tokenizeForCopy(stripCommentsForTokens(sharedText)).length;
+    const derivedCopyLimit = Math.max(4, Math.floor(sharedTokens / 2));
+    const effectiveCopyLimit = Math.min(copyRunLimit, derivedCopyLimit);
+
+    for (const side of ['desktop', 'mobile']) {
+      const info = sideInfo[side];
+      // 越层/非法/测试路径已在上面报过；这里不再用错误路径做 import/预算检查，避免重复噪音。
+      if (!info.path || !info.path.startsWith(info.prefix) || info.isTest) continue;
+      const wrapperPath = info.path;
+      const text = files[wrapperPath];
+      if (typeof text !== 'string') {
+        violations.push(`R7-W ${label}: ${side} 包装器不存在 ${wrapperPath}`);
+        continue;
+      }
+      const refProblems = wrapperReferenceProblems(
+        wrapperPath,
+        text,
+        sharedPath,
+        expectedExports,
+        adapterSides.has(side),
+        publicBindings,
+        defaultSharedExport,
+      );
+      for (const problem of refProblems) {
+        violations.push(`R7-W ${label}: ${side} 包装器${problem}`);
+      }
+      // extraExports 只登记导出名是不够的：必须校验它确实从共享层转发
+      // （评审 major：同名端内实现藏在白名单里 = 契约 202 的半迁移）。
+      for (const problem of wrapperExtraExportProblems(wrapperPath, text, [...extraExports], sharedPath)) {
+        violations.push(`R7-W ${label}: ${side} 包装器${problem}`);
+      }
+      const stats = wrapperStats(text, wrapperPath);
+      let budgetExceeded = false;
+      for (const key of Object.keys(budget)) {
+        if (stats[key] > budget[key]) {
+          budgetExceeded = true;
+          violations.push(
+            `R7-W ${label}: ${side} 包装器 ${key}=${stats[key]} 超预算 ${budget[key]}（${wrapperPath}；超出即端内仍维护第二份实现）`,
+          );
+        }
+      }
+      // 枚举包装器实际的值导出：任何未登记的额外导出都可能是「共享件在 + 端内
+      // 旧实现」。合法转发（changeStatCh / orbitStarPath）走 extraExports 登记。
+      // 仅在该包装器没有更根本的问题时枚举：已被判「未 import/半迁移/超预算」时
+      // 再逐条报额外导出只会稀释信号（且会让既有反例的期望计数失真）。
+      if (refProblems.length === 0 && !budgetExceeded) {
+        const wrapperValueExports = parseExportedNames(text, wrapperPath);
+        const allowedValueExports = new Set([
+          ...expectedExports,
+          ...declaredPublicNames,
+          ...publicBindings.map((b) => b.publicName),
+          ...(defaultSharedExport ? ['default'] : []),
+          ...extraExports,
+        ]);
+        for (const exportedName of wrapperValueExports) {
+          if (!allowedValueExports.has(exportedName)) {
+            violations.push(
+              `R7-W ${label}: ${side} 包装器存在未登记的额外导出 ${exportedName}（${wrapperPath}；新增导出必须登记到 exports/publicExports/extraExports）`,
+            );
+          }
+        }
+      }
+      // 反抄比对同样剥注释：共享件里的注释位置不能把连续代码 run 切断
+      // （否则「注释插在参数列表中间」就成了整份复制的免检通道）。
+      const run = longestCommonTokenRun(stripCommentsForTokens(sharedText), stripCommentsForTokens(text));
+      if (run > effectiveCopyLimit) {
+        violations.push(
+          `R7-D 反抄 ${label}: ${side} 包装器内联旧实现（与共享组件最长公共 token run ${run} > ${effectiveCopyLimit}；${wrapperPath}）`,
+        );
+      }
+    }
+  }
+
+  // 未登记组件：提取即登记，禁止「共享件在、注册表不知道」。
+  for (const relPath of Object.keys(files)) {
+    if (!relPath.startsWith(`${SHARED_UI_DIR}/components/`)) continue;
+    if (!relPath.endsWith('.tsx') || /\.(?:test|spec)\.tsx$/u.test(relPath)) continue;
+    if (!registered.has(relPath)) {
+      violations.push(`R7-W ${relPath}: 未在 ${SHARED_UI_REGISTRY} 登记（提取组件必须同时登记共享/桌面/移动三处）`);
+    }
+  }
+  return violations;
+}
+
+// ---------------------------------------------------------------- R7-C helpers
+
+/**
+ * 取对象字面量的属性初始化表达式（**JS 语义：重复键取最后一条**）。
+ *
+ * 早前返回第一条：`alias: { '@shared-ui': resolve('src/shared-ui'),
+ * '@shared-ui': resolve('src/shared-ui-old') }` 实际解析到 old，门禁却读第一条
+ * 判「正确」（评审阻断）。同理 `renderer: {...}, renderer: {}` 会被后者覆盖。
+ */
+function objectProperty(objNode, name) {
+  if (!objNode || !ts.isObjectLiteralExpression(objNode)) return null;
+  let found = null;
+  for (const prop of objNode.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const n = prop.name;
+    const key =
+      ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) ? n.text : null;
+    if (key === name) found = prop.initializer;
+  }
+  return found;
+}
+
+/** 对象字面量里重复出现的属性键（重复键 = 配置歧义，R7-C 一律 fail-closed）。 */
+function duplicatePropertyNames(objNode) {
+  if (!objNode || !ts.isObjectLiteralExpression(objNode)) return [];
+  const seen = new Set();
+  const dup = new Set();
+  for (const prop of objNode.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue;
+    const n = prop.name;
+    const key =
+      ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) ? n.text : null;
+    if (!key) continue;
+    if (seen.has(key)) dup.add(key);
+    seen.add(key);
+  }
+  return [...dup];
+}
+
+/** 重复键问题描述（供各配置判据统一使用）。 */
+function duplicateKeysProblem(objNode, label) {
+  const dups = duplicatePropertyNames(objNode);
+  return dups.length ? `${label} 存在重复键 ${dups.join(' / ')}（JS 取最后一条，配置歧义必须消除）` : null;
+}
+
+/**
+ * 只在**顶层**变量声明里找指定名字的初始化表达式。
+ *
+ * 早前递归全 AST：在文件前部某个**未被调用的函数**里放一份
+ * `const ROOTS = [join(PKG_ROOT, 'src', 'shared-ui')]` 诱饵，就能满足结构判据，
+ * 而真正生效的顶层 ROOTS 里没有 shared-ui（评审阻断）。同名顶层声明出现多次
+ * 同样 fail-closed（返回 null）。
+ */
+function topLevelInitializer(sf, name) {
+  const inits = [];
+  for (const st of sf.statements) {
+    if (!ts.isVariableStatement(st)) continue;
+    for (const d of st.declarationList.declarations) {
+      if (ts.isIdentifier(d.name) && d.name.text === name && d.initializer) inits.push(d.initializer);
+    }
+  }
+  return inits.length === 1 ? inits[0] : null;
+}
+
+/** 剥掉 `as const` / `satisfies` / 括号 / 类型断言，拿到实际初始化表达式。 */
+function unwrapExpression(node) {
+  let cur = node;
+  while (
+    cur &&
+    (ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isParenthesizedExpression(cur) ||
+      ts.isTypeAssertionExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+/**
+ * 仓库根相对路径求值，**允许结果就是仓库根 `''`**。
+ *
+ * `resolveConfigPath` 把「仓库根」当作非法（配置里的相对路径不该指向根），
+ * 但 `const PKG_ROOT = join(import.meta.dirname, '..')` 的求值结果恰恰是根。
+ * 这里单独实现：相对路径只允许「配置目录本身需要的」前导 `..`，其余位置出现
+ * `..` 一律拒绝（与 resolveConfigPath 同口径，防 `src/shared-ui/../old` 绕回）。
+ */
+function resolveRepoPathAllowRoot(raw, baseDir) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const slashed = raw.replace(/\\/gu, '/');
+  if (slashed.startsWith('/') || /^[A-Za-z]:\//u.test(slashed)) {
+    const root = posix.normalize(PKG_ROOT.replace(/\\/gu, '/').replace(/\/+$/u, ''));
+    if (slashed.split('/').includes('..')) return null;
+    const abs = posix.normalize(slashed);
+    if (abs === root) return '';
+    if (abs.startsWith(`${root}/`)) return abs.slice(root.length + 1);
+    return abs; // 仓库外：保留原样，调用方的精确比较必然失败
+  }
+  const rawSegs = slashed.replace(/^\.\//u, '').split('/').filter((s) => s && s !== '.');
+  let leading = 0;
+  while (rawSegs[leading] === '..') leading += 1;
+  const allowedClimbs = baseDir ? baseDir.split('/').filter(Boolean).length : 0;
+  if (leading > allowedClimbs) return null;
+  if (rawSegs.slice(leading).includes('..')) return null;
+  const resolved = posix.normalize(posix.join(baseDir, slashed));
+  if (resolved === '.') return '';
+  if (!resolved || resolved === '..' || resolved.startsWith('../') || resolved.split('/').includes('..')) return null;
+  return resolved;
+}
+
+/** 把若干字符串片段依次拼到已知仓库相对路径上（`..` 只能回退、不能越出根）。 */
+function joinRepoFragments(base, fragments) {
+  const segs = base ? base.split('/').filter(Boolean) : [];
+  for (const fragment of fragments) {
+    if (!ts.isStringLiteral(fragment) && !ts.isNoSubstitutionTemplateLiteral(fragment)) return null;
+    for (const seg of fragment.text.replace(/\\/gu, '/').split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (!segs.length) return null;
+        segs.pop();
+        continue;
+      }
+      segs.push(seg);
+    }
+  }
+  return segs.join('/');
+}
+
+/**
+ * 把「仓库根常量」的初始化表达式静态求值成仓库根相对路径（`''` = 仓库根）。
+ *
+ * 支持本仓真实写法：
+ *   · `const PKG_ROOT = join(import.meta.dirname, '..')`（scripts/*）
+ *   · `const ROOT = join(__dirname, '..')`（test/*）
+ *   · `const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)))`
+ *   · `const PKG_ROOT = '/abs/path/to/repo'`（绝对路径按仓库根比较）
+ * 任何无法求值 / 求值越出仓库根 → null（fail-closed）。
+ */
+function staticRepoRootPath(node, sf, fileDir, depth = 0) {
+  if (!node || depth > 6) return null;
+  const value = unwrapExpression(node);
+  if (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value)) {
+    return resolveRepoPathAllowRoot(value.text, fileDir);
+  }
+  if (ts.isIdentifier(value)) {
+    if (value.text === '__dirname') return fileDir;
+    const init = topLevelInitializer(sf, value.text);
+    return init ? staticRepoRootPath(init, sf, fileDir, depth + 1) : null;
+  }
+  if (ts.isPropertyAccessExpression(value) && value.getText(sf) === 'import.meta.dirname') {
+    return fileDir;
+  }
+  if (ts.isCallExpression(value)) {
+    const callee = dottedCalleeName(value.expression);
+    if (callee === 'join' || callee === 'path.join' || callee === 'resolve' || callee === 'path.resolve') {
+      if (!value.arguments.length) return null;
+      const base = staticRepoRootPath(value.arguments[0], sf, fileDir, depth + 1);
+      if (base === null) return null;
+      return joinRepoFragments(base, value.arguments.slice(1));
+    }
+    if (callee === 'fileURLToPath' && value.arguments[0]) {
+      return staticRepoRootPath(value.arguments[0], sf, fileDir, depth + 1);
+    }
+    return null;
+  }
+  if (ts.isNewExpression(value) && ts.isIdentifier(value.expression) && value.expression.text === 'URL') {
+    const args = value.arguments ?? [];
+    if (args.length < 2) return null;
+    const base = args[1];
+    if (!(ts.isPropertyAccessExpression(base) && base.getText(sf) === 'import.meta.url')) return null;
+    const first = args[0];
+    if (!ts.isStringLiteral(first) && !ts.isNoSubstitutionTemplateLiteral(first)) return null;
+    return resolveRepoPathAllowRoot(first.text, fileDir);
+  }
+  return null;
+}
+
+/**
+ * 标识符是否**静态求值为仓库根**（PKG_ROOT / ROOT 的唯一放行口径）。
+ *
+ * 评审阻断：早前按名字直接放行 —— `const ROOT = '/nonexistent'`、
+ * `const PKG_ROOT = '/somewhere-else'`、函数内诱饵声明全部判绿，真实扫描的
+ * 却是别的目录。现在必须回溯**唯一顶层初始化表达式**并求值到仓库根。
+ */
+function identifierResolvesToRepoRoot(sf, name, fileDir) {
+  const init = topLevelInitializer(sf, name);
+  if (!init) return false;
+  return staticRepoRootPath(init, sf, fileDir) === '';
+}
+
+/** 按变量名找**顶层** `const NAME = [...]` 的数组字面量（找不到/重复声明返回 null）。 */
+function arrayLiteralByName(sf, name) {
+  const init = unwrapExpression(topLevelInitializer(sf, name));
+  return init && ts.isArrayLiteralExpression(init) ? init : null;
+}
+
+function stringLiteralElements(arrayNode) {
+  return arrayNode.elements.filter((el) => ts.isStringLiteral(el)).map((el) => el.text);
+}
+
+/** 按变量名找**顶层** `const NAME = {...}` 的对象字面量（找不到/重复声明返回 null）。 */
+function objectLiteralByName(sf, name) {
+  const init = unwrapExpression(topLevelInitializer(sf, name));
+  return init && ts.isObjectLiteralExpression(init) ? init : null;
+}
+
+/**
+ * 把扫描根数组里的一个元素解析成仓库根相对路径。
+ *
+ * 支持 `'src/shared-ui'` 与 `join(PKG_ROOT, 'src', 'shared-ui')` 两种真实写法：
+ * hooks-guard 用的是后者，只认字符串字面量会把「真的接了线」误报成没接。
+ *
+ * CallExpression 分支必须复用 `resolvePathExpression` 的**首参校验**：
+ * 早前直接 `arguments.slice(1)` 拼接、完全不看首参，`join('/nonexistent',
+ * 'src', 'shared-ui')` 或 `join(SOME_VAR, ...)` 会被判成「已接 shared-ui」，
+ * 而真实守卫扫描的是不存在的目录（评审阻断）。首参只认
+ * **可静态求值到仓库根的 PKG_ROOT / ROOT** / __dirname / 字符串字面量，
+ * 其余一律 null（fail-closed）。名字本身不再放行 —— `const ROOT = '/nonexistent'`
+ * 曾按名直接判绿（评审阻断）。
+ */
+function pathExprToRepoPath(node, sf, fileDir = '') {
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    // 扫描根数组里的字符串一律按仓库根相对路径解释。
+    return resolveConfigPath(node.text, '');
+  }
+  if (ts.isCallExpression(node)) {
+    const first = node.arguments[0];
+    let callBase = '';
+    if (ts.isIdentifier(first) && first.text === '__dirname') {
+      callBase = fileDir;
+    } else if (
+      ts.isIdentifier(first) &&
+      (first.text === 'PKG_ROOT' || first.text === 'ROOT')
+    ) {
+      // 必须真的求值到仓库根：初始化表达式缺失 / 指向别处 / 同名多声明一律拒绝。
+      if (!identifierResolvesToRepoRoot(sf, first.text, fileDir)) return null;
+      callBase = '';
+    } else if (ts.isStringLiteral(first) || ts.isNoSubstitutionTemplateLiteral(first)) {
+      callBase = '';
+    } else {
+      return null;
+    }
+    const targets = resolvePathExpression(node, sf, callBase, 0, fileDir);
+    return targets.length === 1 ? targets[0] : null;
+  }
+  return null;
+}
+
+/** R7-C：某个扫描根数组必须结构上包含 `src/shared-ui`（非文本计数）。 */
+function arrayRootsProblem(text, fileName, arrayName, label) {
+  const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKindOf(fileName));
+  const arr = arrayLiteralByName(sf, arrayName);
+  if (!arr) return `${label} 缺少/重复声明 ${arrayName} 数组（结构变化，fail-closed）`;
+  const fileDir = posix.dirname(fileName);
+  const found = arr.elements.map((el) => pathExprToRepoPath(el, sf, fileDir)).filter(Boolean);
+  return found.includes(SHARED_UI_DIR) ? null : `${label} 的 ${arrayName} 未包含 '${SHARED_UI_DIR}'`;
+}
+
+/** R7 自身的扫描根必须覆盖 `src`（或显式 `src/shared-ui`），否则 R7-P 空转。 */
+function selfScanRootsProblem(text, fileName = 'scripts/check-reuse.mjs') {
+  const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKindOf(fileName));
+  const arr = arrayLiteralByName(sf, 'SCAN_ROOTS');
+  if (!arr) return '缺少/重复声明 SCAN_ROOTS 数组（结构变化，fail-closed）';
+  const found = arr.elements
+    .map((el) => pathExprToRepoPath(el, sf, posix.dirname(fileName)))
+    .filter(Boolean);
+  return found.includes('src') || found.includes(SHARED_UI_DIR)
+    ? null
+    : "SCAN_ROOTS 必须包含 'src'（或 'src/shared-ui'），否则 R7-P 不再扫描共享层";
+}
+
+/**
+ * R7-C：coverage-guard 的分区接线必须**结构上**真的存在。
+ *
+ * 早前按 `src/shared-ui` 文本出现次数判定：删掉真正的 PARTITIONS 条目、只留
+ * 注释或自检样例，计数仍然满足 → 分区静默消失而门禁全绿。这里解析 AST，
+ * 要求存在 `{ key: 'src/shared-ui', test: (f) => f.startsWith('src/shared-ui/') }`。
+ */
+/**
+ * test 函数是否**结构上**等价于 `f.startsWith('src/shared-ui/')`（或由若干
+ * `f.startsWith(...)` 组成的 `||` 链，其中至少一条是 shared-ui）。
+ *
+ * 只做 `getText().includes(...)` 会被注释满足；递归找 `startsWith` 调用又会被
+ * `if (false) return f.startsWith('src/shared-ui/'); return false;` 满足
+ * （评审实证：分区实际永不命中）。这里要求：
+ *   · 恰好一个普通参数，且接收者必须是该参数；
+ *   · 函数体是单个表达式，或块内**唯一一条** `return <表达式>`；
+ *   · 表达式只允许 startsWith 调用与 `||` 组合（`&&` / 条件分支一律拒绝）。
+ */
+function isSharedUiTestFunction(expr) {
+  if (!ts.isArrowFunction(expr) && !ts.isFunctionExpression(expr)) return false;
+  const mods = ts.canHaveModifiers(expr) ? (ts.getModifiers(expr) ?? []) : [];
+  if (mods.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
+  if (expr.asteriskToken) return false;
+  if (expr.parameters.length !== 1) return false;
+  const param = expr.parameters[0];
+  if (param.dotDotDotToken || !ts.isIdentifier(param.name)) return false;
+  const paramName = param.name.text;
+
+  const evaluate = (node) => {
+    if (ts.isParenthesizedExpression(node)) return evaluate(node.expression);
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === paramName &&
+      node.expression.name.text === 'startsWith' &&
+      node.arguments.length === 1 &&
+      (ts.isStringLiteral(node.arguments[0]) || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
+    ) {
+      return { valid: true, shared: node.arguments[0].text === `${SHARED_UI_DIR}/` };
+    }
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.BarBarToken) {
+      const left = evaluate(node.left);
+      const right = evaluate(node.right);
+      return { valid: left.valid && right.valid, shared: left.shared || right.shared };
+    }
+    return { valid: false, shared: false };
+  };
+
+  let bodyExpr = null;
+  if (ts.isBlock(expr.body)) {
+    if (expr.body.statements.length !== 1) return false;
+    const only = expr.body.statements[0];
+    if (!ts.isReturnStatement(only) || !only.expression) return false;
+    bodyExpr = only.expression;
+  } else {
+    bodyExpr = expr.body;
+  }
+  const result = evaluate(bodyExpr);
+  return result.valid && result.shared;
+}
+
+function coveragePartitionProblem(text, label) {
+  const sf = ts.createSourceFile('scripts/coverage-guard.mjs', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const partitions = arrayLiteralByName(sf, 'PARTITIONS');
+  if (!partitions) return `${label} 无法解析 PARTITIONS 数组（结构变化，fail-closed）`;
+  const keyOf = (entry) => {
+    const key = objectProperty(entry, 'key');
+    return key && (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) ? key.text : null;
+  };
+  const entries = partitions.elements.filter(
+    (el) => ts.isObjectLiteralExpression(el) && keyOf(el) === SHARED_UI_DIR,
+  );
+  if (!entries.length) return `${label} 的 PARTITIONS 缺少 key === '${SHARED_UI_DIR}' 的分区条目`;
+  // PARTITIONS.find 取第一条：同名分区出现多次时，后面的条目永远不生效。
+  if (entries.length > 1) return `${label} 的 PARTITIONS 存在 ${entries.length} 条 key === '${SHARED_UI_DIR}' 的分区（find 只取第一条，重复即歧义）`;
+  const entry = entries[0];
+  const dup = duplicateKeysProblem(entry, `${label} 的 ${SHARED_UI_DIR} 分区`);
+  if (dup) return dup;
+  const test = objectProperty(entry, 'test');
+  if (!test || !isSharedUiTestFunction(test)) {
+    return `${label} 的 ${SHARED_UI_DIR} 分区缺少结构化的 startsWith('${SHARED_UI_DIR}/') 判据（注释 / 条件分支 / 注释里的字符串都不算）`;
+  }
+  return null;
+}
+
+/** R7-C：ui-guard 的四个扫描根数组必须各自包含 'src/shared-ui'（结构判定，非文本计数）。 */
+const UI_GUARD_ROOT_ARRAYS = ['SCAN_ROOTS', 'U2_SCAN_ROOTS', 'U3_SCAN_ROOTS', 'U4_SCAN_ROOTS'];
+function uiGuardRootsProblem(text, label) {
+  const sf = ts.createSourceFile('scripts/ui-guard.mjs', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const missing = [];
+  for (const name of UI_GUARD_ROOT_ARRAYS) {
+    const arr = arrayLiteralByName(sf, name);
+    if (!arr) {
+      missing.push(`${name}（缺数组）`);
+      continue;
+    }
+    // 与 hooks-guard 同口径：既认字符串字面量，也认 join(PKG_ROOT, ...) 结构；
+    // 首参必须能证明是仓库根（bogus 首参 fail-closed）。
+    const fileDir = posix.dirname('scripts/ui-guard.mjs');
+    const roots = arr.elements.map((el) => pathExprToRepoPath(el, sf, fileDir)).filter(Boolean);
+    if (!roots.includes(SHARED_UI_DIR)) missing.push(name);
+  }
+  return missing.length ? `${label} 扫描根 ${missing.join(' / ')} 未包含 '${SHARED_UI_DIR}'` : null;
+}
+
+function findDefineConfigObject(sf) {
+  // 只认顶层 `export default defineConfig({...})`：递归全 AST 会被文件前部未调用
+  // 函数里的诱饵 `defineConfig({ renderer: { alias: { '@shared-ui': 正确路径 } } })`
+  // 满足，而真正生效的导出对象里没有接线（与 ROOTS 诱饵同类，评审阻断）。
+  for (const st of sf.statements) {
+    if (!ts.isExportAssignment(st) || st.isExportEquals) continue;
+    const expr = st.expression;
+    if (
+      ts.isCallExpression(expr) &&
+      ts.isIdentifier(expr.expression) &&
+      expr.expression.text === 'defineConfig' &&
+      expr.arguments.length &&
+      ts.isObjectLiteralExpression(expr.arguments[0])
+    ) {
+      return expr.arguments[0];
+    }
+  }
+  return null;
+}
+
+function findDefaultExportObject(sf) {
+  for (const st of sf.statements) {
+    if (ts.isExportAssignment(st) && ts.isObjectLiteralExpression(st.expression)) return st.expression;
+  }
+  return null;
+}
+
+function parseDefineConfig(relPath, text) {
+  const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, scriptKindOf(relPath));
+  const root = findDefineConfigObject(sf);
+  if (!root) return { error: `${relPath} 无法解析出 defineConfig({...})（配置结构变化或文件损坏）` };
+  return { sf, root };
+}
+
+function parseDefaultExportObject(relPath, text) {
+  const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, scriptKindOf(relPath));
+  const root = findDefaultExportObject(sf);
+  if (!root) return { error: `${relPath} 无法解析出 export default {...}（配置结构变化或文件损坏）` };
+  return { sf, root };
+}
+
+function parseJsonc(relPath, text) {
+  const parsed = ts.parseConfigFileTextToJson(relPath, text);
+  if (parsed.error) {
+    return { error: `${relPath} 不是合法 JSON(C)：${ts.flattenDiagnosticMessageText(parsed.error.messageText, ' ')}` };
+  }
+  return { json: parsed.config ?? {} };
+}
+
+/**
+ * 把配置里的目标路径解析成**仓库根相对** posix 路径（组合求值 + 规范化）。
+ *
+ * `baseDir` 是配置文件相对仓库根的目录（根配置 ''，mobile/* 配置 'mobile'）。
+ * 返回 null 表示不可信：爬出仓库根、或规范化路径里还夹着 `..`
+ * （`src/shared-ui/../shared-ui-old` 这类近似路径必须当场拒绝，不能靠子串蒙混）。
+ */
+function resolveConfigPath(raw, baseDir) {
+  if (typeof raw !== 'string' || !raw) return null;
+  const slashed = raw.replace(/\\/gu, '/');
+  const root = posix.normalize(PKG_ROOT.replace(/\\/gu, '/').replace(/\/+$/u, ''));
+  // 绝对路径：只按仓库根比较（早前 `endsWith('/src/shared-ui')` 会接受仓库外的
+  // `/x/src/shared-ui`，实际解析到别处）。
+  if (slashed.startsWith('/') || /^[A-Za-z]:\//u.test(slashed)) {
+    if (slashed.split('/').includes('..')) return null;
+    const abs = posix.normalize(slashed);
+    if (abs === root) return '';
+    if (abs.startsWith(`${root}/`)) return abs.slice(root.length + 1);
+    return abs; // 仓库外：保留原样，调用方的精确比较必然失败
+  }
+  const norm = posix.normalize(slashed).replace(/^\.\//u, '').replace(/\/+$/u, '');
+  if (!norm || norm === '.') return null;
+  const allowedClimbs = baseDir ? baseDir.split('/').filter(Boolean).length : 0;
+  // 先在**规范化之前**检查原始段：posix.normalize 会把 `src/shared-ui/../shared-ui`
+  // 直接折叠回 `src/shared-ui`，事后再查 `..` 永远查不到。只允许配置目录本身需要
+  // 的前导 `..`（根配置 0 个、mobile/* 1 个），其余位置出现 `..` 一律拒绝。
+  const rawSegs = slashed.replace(/^\.\//u, '').split('/').filter((s) => s && s !== '.');
+  let leading = 0;
+  while (rawSegs[leading] === '..') leading += 1;
+  if (leading > allowedClimbs) return null;
+  if (rawSegs.slice(leading).includes('..')) return null;
+  const resolved = posix.normalize(posix.join(baseDir, norm));
+  if (!resolved || resolved === '.' || resolved === '..' || resolved.startsWith('../') || resolved.split('/').includes('..')) {
+    return null;
+  }
+  return resolved;
+}
+
+/** tailwind content 必须精确覆盖 `src/shared-ui` 目录下的文件（含 glob），
+ *  且必须覆盖 `.tsx` —— `./src/shared-ui/** /*.md` 之类的 glob 虽然路径正确、
+ *  也含 `**`，但组件类名不会被 Tailwind 收集（构建不报错、样式静默缺失）。 */
+function isSharedUiContentGlob(raw, baseDir) {
+  const p = resolveConfigPath(raw, baseDir);
+  if (!p || !p.startsWith(`${SHARED_UI_DIR}/`) || !p.includes('**')) return false;
+  const tail = p.slice(p.indexOf('**'));
+  // `** / *`（全文件）、`** / *.tsx`、`** / *.{ts,tsx}` 覆盖组件；`** / *.md` 不覆盖。
+  if (/^\*\*\/\*$/u.test(tail)) return true;
+  if (/\{ts,tsx\}/u.test(tail)) return true;
+  if (/\.tsx$/u.test(tail)) return true;
+  return false;
+}
+
+/** tsconfig paths 映射必须精确是 `src/shared-ui/*`（按配置目录解析后比较）。 */
+function isSharedUiPathMapping(raw, baseDir) {
+  return resolveConfigPath(raw, baseDir) === `${SHARED_UI_DIR}/*`;
+}
+
+/** tsconfig include 必须精确覆盖 `src/shared-ui` 的组件源文件（不接受
+ *  shared-ui-old 之类近似名，也不接受 `src/shared-ui/foo` 这种只覆盖子路径、
+ *  把 `.tsx` 组件排除在 tsc program 之外的写法）。 */
+function isSharedUiInclude(raw, baseDir) {
+  const p = resolveConfigPath(raw, baseDir);
+  if (!p) return false;
+  if (p === SHARED_UI_DIR || p === `${SHARED_UI_DIR}/**` || p === `${SHARED_UI_DIR}/**/*`) return true;
+  if (p.startsWith(`${SHARED_UI_DIR}/components/`) && (p.includes('**/*') || p.endsWith('/*.tsx'))) return true;
+  return false;
+}
+
+/**
+ * 把 alias 值表达式解析成候选仓库根相对路径（组合求值，不做子串匹配）。
+ *
+ * 覆盖真实写法：
+ *   · `resolve('src/shared-ui')` / `resolve('src', 'shared-ui')`（cwd = 仓库根）
+ *   · `resolve(__dirname, '../src/shared-ui')`（配置文件目录基准）
+ *   · `join(PKG_ROOT, 'src', 'shared-ui')`（PKG_ROOT 必须静态求值到仓库根）
+ *   · `fileURLToPath(new URL('../src/shared-ui', import.meta.url))`（mobile/vite 写法）
+ *   · 模块级常量 `const SHARED_UI_DIR = ...`（**唯一顶层**声明回溯）
+ *
+ * `fileDir` 是源文件所在目录（用于求值 `import.meta.dirname` / `__dirname` /
+ * `PKG_ROOT` 的初始化表达式）；配置类调用与 baseDir 相同，扫描根数组则显式传入。
+ *
+ * 任何无法静态求值的实参（变量拼接、动态 import.meta、同名多声明）一律返回 [] ——
+ * fail-closed，不允许「看不懂就放行」。
+ */
+function resolvePathExpression(node, sf, baseDir, depth = 0, fileDir = baseDir) {
+  if (!node || depth > 6) return [];
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    const p = resolveConfigPath(node.text, baseDir);
+    return p == null ? [] : [p];
+  }
+  if (ts.isIdentifier(node)) {
+    if (node.text === '__dirname') return [baseDir];
+    // 仓库根常量：不再按名字放行，必须回溯唯一顶层初始化并求值到仓库根。
+    if (node.text === 'PKG_ROOT' || node.text === 'ROOT') {
+      return identifierResolvesToRepoRoot(sf, node.text, fileDir) ? [''] : [];
+    }
+    const init = topLevelInitializer(sf, node.text);
+    return init ? resolvePathExpression(init, sf, baseDir, depth + 1, fileDir) : [];
+  }
+  if (ts.isCallExpression(node)) {
+    const callee = dottedCalleeName(node.expression);
+    if (callee === 'resolve' || callee === 'path.resolve' || callee === 'join' || callee === 'path.join') {
+      const args = node.arguments;
+      if (!args.length) return [];
+      let base = '';
+      let rest = args;
+      const first = args[0];
+      if (ts.isIdentifier(first) && first.text === '__dirname') {
+        base = baseDir;
+        rest = args.slice(1);
+      } else if (ts.isIdentifier(first) && (first.text === 'PKG_ROOT' || first.text === 'ROOT')) {
+        if (!identifierResolvesToRepoRoot(sf, first.text, fileDir)) return [];
+        base = '';
+        rest = args.slice(1);
+      } else if (!ts.isStringLiteral(first) && !ts.isNoSubstitutionTemplateLiteral(first)) {
+        return [];
+      }
+      const parts = [];
+      for (const a of rest) {
+        if (!ts.isStringLiteral(a) && !ts.isNoSubstitutionTemplateLiteral(a)) return [];
+        parts.push(a.text);
+      }
+      const p = resolveConfigPath(parts.join('/'), base);
+      return p == null ? [] : [p];
+    }
+    if (callee === 'fileURLToPath' && node.arguments[0]) {
+      return resolveUrlExpression(node.arguments[0], baseDir, depth + 1);
+    }
+    return [];
+  }
+  if (ts.isNewExpression(node)) return resolveUrlExpression(node, baseDir, depth);
+  return [];
+}
+
+/** `new URL('<相对路径>', import.meta.url)`：以配置文件所在目录为基准解析。 */
+function resolveUrlExpression(node, baseDir, depth) {
+  if (depth > 6) return [];
+  if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'URL') {
+    const args = node.arguments ?? [];
+    if (!args.length) return [];
+    const first = args[0];
+    if (!ts.isStringLiteral(first) && !ts.isNoSubstitutionTemplateLiteral(first)) return [];
+    const p = resolveConfigPath(first.text, baseDir);
+    return p == null ? [] : [p];
+  }
+  return [];
+}
+
+function aliasEntryProblem(sf, root, scopeKeys, alias, label, baseDir) {
+  let node = root;
+  const walked = [];
+  for (const key of scopeKeys) {
+    // 每层对象都先查重复键：`renderer: {...}, renderer: {}` 在 JS 里取最后一条，
+    // 只读第一/最后一条都可能与运行时不一致，配置歧义必须当场报红（评审阻断）。
+    const dup = duplicateKeysProblem(node, `${label} 的 ${walked.join('.') || '(顶层)'}`);
+    if (dup) return dup;
+    walked.push(key);
+    node = objectProperty(node, key);
+    if (!node) return `${label} 缺少 ${walked.join('.')}`;
+  }
+  const dup = duplicateKeysProblem(node, `${label} 的 ${walked.join('.')}`);
+  if (dup) return dup;
+  const value = objectProperty(node, alias);
+  if (!value) return `${label} 缺少 alias ${alias}`;
+  // 组合求值（resolve/join/URL/常量回溯）后必须精确等于仓库根的 src/shared-ui：
+  // `resolve('src/shared-ui', '../shared-ui-old')` 实际得到 shared-ui-old，必须报红。
+  const targets = resolvePathExpression(value, sf, baseDir);
+  if (!targets.includes(SHARED_UI_DIR)) {
+    return `${label} 的 alias ${alias} 未精确指向 ${SHARED_UI_DIR}（实际 ${targets.join(' / ') || '(无法静态求值)'}）`;
+  }
+  return null;
+}
+
+function dedupeProblem(sf, root, label) {
+  const rootDup = duplicateKeysProblem(root, label);
+  if (rootDup) return rootDup;
+  const resolveNode = objectProperty(root, 'resolve');
+  if (!resolveNode) return `${label} 缺少 resolve`;
+  const resolveDup = duplicateKeysProblem(resolveNode, `${label} 的 resolve`);
+  if (resolveDup) return resolveDup;
+  const dedupe = objectProperty(resolveNode, 'dedupe');
+  if (!dedupe) return `${label} 缺少 resolve.dedupe`;
+  if (!ts.isArrayLiteralExpression(dedupe)) return `${label} 的 resolve.dedupe 不是数组字面量`;
+  const values = dedupe.elements.map((el) => (ts.isStringLiteral(el) ? el.text : null));
+  const missing = ['react', 'react-dom', 'lucide-react'].filter((name) => !values.includes(name));
+  return missing.length ? `${label} 的 resolve.dedupe 缺 ${missing.join(' / ')}` : null;
+}
+
+function tailwindContentProblem(sf, root, label, baseDir) {
+  const dup = duplicateKeysProblem(root, label);
+  if (dup) return dup;
+  const content = objectProperty(root, 'content');
+  if (!content || !ts.isArrayLiteralExpression(content)) return `${label} 缺少 content 数组`;
+  const hit = content.elements.some(
+    (el) =>
+      (ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el)) &&
+      isSharedUiContentGlob(el.text, baseDir),
+  );
+  return hit ? null : `${label} 的 content 未精确包含 ${SHARED_UI_DIR}/**/*（shared-ui-old / shared-ui/../old 之类近似路径不算）`;
+}
+
+/** 把 shell 命令切成「段 + 段后运算符」（`&&` / `||` / `;` / `|` / `&`）。 */
+function shellSegments(cmd) {
+  // 换行在 sh 语义里是**顺序执行**（等价 `;`），退出码取最后一条：
+  // `node scripts/check-reuse.mjs\ntrue` 实际 exit 0。早前把换行 join 成空格，
+  // 整条命令被当成一条 `node … true`（`true` 只是多余实参）→ 门禁失败被吞掉仍判绿
+  // （评审实证）。这里保留换行边界，按 `;` 切段。
+  const cleaned = cmd
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/#.*$/u, ''))
+    .join(';');
+  // `&` 只作为后台运算符；`2>&1` 这类重定向里的 & 不切段（lookbehind 排除 `>` 后）。
+  const parts = cleaned.split(/(&&|\|\||;|\||(?<!>)&)/u);
+  const segments = [];
+  for (const part of parts) {
+    if (part === '&&' || part === '||' || part === ';' || part === '|' || part === '&') {
+      if (segments.length) segments[segments.length - 1].op = part;
+      continue;
+    }
+    const tokens = part.trim().split(/\s+/u).filter(Boolean);
+    if (tokens.length) segments.push({ tokens, op: null });
+  }
+  return segments;
+}
+
+/** R7-C：package.json 的 typecheck:web 必须真的运行 check-reuse（否则真实门禁静默消失）。 */
+function packageTypecheckWiringProblem(text) {
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch (err) {
+    return `package.json 解析失败（fail-closed）：${err?.message ?? err}`;
+  }
+  const cmd = json?.scripts?.['typecheck:web'];
+  if (typeof cmd !== 'string') return 'package.json 缺少 scripts["typecheck:web"]';
+  // 逐段解析 shell 命令：必须有一段**真的以 node 启动**并把 check-reuse.mjs 作为参数；
+  // 只写在注释 / echo 文本里的路径不算接线（`#` 之后一律忽略）。
+  // 还要保证它是「真实模式 + 退出码可传播」：--selftest/--dupes/--parity 只是自检或
+  // 只报不拦；后接 || / ; / | / & 会把失败吞掉（评审实证这些改法全部静默变绿）。
+  let realFound = false;
+  let modeFound = false;
+  let swallowed = false;
+  const segments = shellSegments(cmd);
+  const realIndices = [];
+  segments.forEach(({ tokens }, index) => {
+    const first = tokens[0];
+    const isNode = first === 'node' || first === 'node.exe' || /\/node$/u.test(first);
+    const scriptAt = tokens.findIndex((t) => t === 'scripts/check-reuse.mjs' || t.endsWith('/check-reuse.mjs'));
+    if (!isNode || scriptAt <= 0) return;
+    const hasMode = tokens.slice(scriptAt + 1).some((t) => t === '--selftest' || t === '--dupes' || t === '--parity');
+    if (hasMode) {
+      modeFound = true;
+      return;
+    }
+    realFound = true;
+    realIndices.push(index);
+  });
+  // 退出码可传播性按**整条命令**判定，而不是只看 check-reuse 段后紧跟的那一个运算符：
+  // `A && B || true` 的 `||` 挂在 B 之后的段上，只检查 B.op 会漏（评审实证：
+  // `false && B || true` 实际 exit 0）。任何位置的 || / | / & 都可能让最终退出码
+  // 不再由 check-reuse 决定，一律拒绝；`;` 只在其后还有命令时吞掉退出码。
+  if (segments.some(({ op }) => op === '||' || op === '|' || op === '&')) swallowed = true;
+  for (const index of realIndices) {
+    for (let i = index; i < segments.length - 1; i += 1) {
+      if (segments[i].op === ';') swallowed = true;
+    }
+  }
+  if (!realFound) {
+    if (modeFound) {
+      return 'package.json scripts["typecheck:web"] 以 --selftest/--dupes/--parity 模式运行 check-reuse（真实门禁不会运行）';
+    }
+    return 'package.json scripts["typecheck:web"] 未接入 scripts/check-reuse.mjs（真实门禁不会运行）';
+  }
+  if (swallowed) {
+    return 'package.json scripts["typecheck:web"] 的 check-reuse 段退出码不传播（整条命令含 || / | / &，或 check-reuse 之后还有 ; 串联；门禁失败会被吞掉）';
+  }
+  return null;
+}
+
+/** R7-C：run-gates 的 GATES 与 ci-static 必须保留 reuse:selftest（否则自检静默消失）。 */
+function runGatesReuseWiringProblem(text) {
+  const sf = ts.createSourceFile('scripts/run-gates.mjs', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const gates = objectLiteralByName(sf, 'GATES');
+  if (!gates) return 'scripts/run-gates.mjs 无法解析 GATES（结构变化，fail-closed）';
+  const gatesDup = duplicateKeysProblem(gates, 'GATES');
+  if (gatesDup) return gatesDup;
+  const entry = objectProperty(gates, 'reuse:selftest');
+  if (!entry || !ts.isObjectLiteralExpression(entry)) return 'GATES 缺少 reuse:selftest 条目';
+  const entryDup = duplicateKeysProblem(entry, 'GATES["reuse:selftest"]');
+  if (entryDup) return entryDup;
+  // cmd 必须是真正的 Node 可执行入口：改成 /bin/true 时 args 还在、条目也在，
+  // 早前只看 args 会静默放行（评审实证）。
+  const cmd = objectProperty(entry, 'cmd');
+  const cmdOk =
+    !!cmd &&
+    ((ts.isPropertyAccessExpression(cmd) && cmd.getText(sf) === 'process.execPath') ||
+      (ts.isIdentifier(cmd) && cmd.text === 'node'));
+  if (!cmdOk) {
+    return 'GATES["reuse:selftest"] 的 cmd 必须是 process.execPath / node（否则自检不会真的执行）';
+  }
+  const args = objectProperty(entry, 'args');
+  if (!args || !ts.isArrayLiteralExpression(args)) return 'GATES["reuse:selftest"] 缺少 args 数组';
+  const values = stringLiteralElements(args);
+  // args 必须精确是 `scripts/check-reuse.mjs --selftest`：混入 --dupes/--parity
+  // 会让自检退化成只报不拦，等于没有自检。
+  if (values.length !== 2 || values[0] !== 'scripts/check-reuse.mjs' || values[1] !== '--selftest') {
+    return 'GATES["reuse:selftest"] 的 args 必须精确为 ["scripts/check-reuse.mjs", "--selftest"]';
+  }
+  const aggregates = objectLiteralByName(sf, 'AGGREGATES');
+  if (!aggregates) return 'scripts/run-gates.mjs 无法解析 AGGREGATES（结构变化，fail-closed）';
+  const aggregatesDup = duplicateKeysProblem(aggregates, 'AGGREGATES');
+  if (aggregatesDup) return aggregatesDup;
+  const ciStatic = objectProperty(aggregates, 'ci-static');
+  if (!ciStatic || !ts.isArrayLiteralExpression(ciStatic)) return 'AGGREGATES 缺少 ci-static 数组';
+  if (!stringLiteralElements(ciStatic).includes('reuse:selftest')) {
+    return 'AGGREGATES["ci-static"] 未包含 reuse:selftest（门禁自检不会在 CI 运行）';
+  }
+  return null;
+}
+
+/** R7 基础设施存在性：整个 shared-ui 目录被删掉时门禁不能「没有未登记组件」地全绿。 */
+export function checkSharedUiPresence({ sharedUiDir, componentsDir }) {
+  const violations = [];
+  if (!sharedUiDir) violations.push(`R7-P ${SHARED_UI_DIR}/ 目录不存在（共享表现层基础设施缺失或被删除）`);
+  if (!componentsDir) violations.push(`R7-W ${SHARED_UI_DIR}/components/ 目录不存在（共享组件目录缺失）`);
+  return violations;
+}
+
+/**
+ * R7-C 自检：主入口必须真的聚合全部 R7 子判据。
+ *
+ * `--selftest` 早前只跑合成样本：把主入口里的
+ * `violations.push(...checkSharedUiWrappers(...))` / `...checkSharedUiWiring(...)`
+ * / presence 块整段删掉，selftest 仍然全绿（评审阻断）。这里对**真实源码**做
+ * 结构断言：`if (isMain)` 块内必须出现这些调用；配合 selftest 里对真实接线
+ * 文件的校验，摘掉真实门禁或自检都会当场变红。
+ *
+ * 判据收紧（评审 minor）：只看「调用名出现过」会被 `void checkSharedUiWiring(...)`
+ * 或裸 `checkSharedUiWiring(...);` 满足 —— 返回值被丢弃，违例根本没进 violations。
+ * 返回违规数组的三个聚合调用必须出现在 `violations.push(...)` 的实参（含嵌套/
+ * spread）里；其余调用必须把返回值用在表达式里（不能是裸语句 / void）。
+ */
+function mainAggregationProblems(text) {
+  const sf = ts.createSourceFile('scripts/check-reuse.mjs', text, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  let mainBlock = null;
+  for (const st of sf.statements) {
+    if (
+      ts.isIfStatement(st) &&
+      ts.isIdentifier(st.expression) &&
+      st.expression.text === 'isMain' &&
+      ts.isBlock(st.thenStatement)
+    ) {
+      mainBlock = st.thenStatement;
+      break;
+    }
+  }
+  if (!mainBlock) return ['无法定位 if (isMain) 主入口块（门禁聚合结构变化，fail-closed）'];
+  const calls = new Set();
+  /** 出现在 `violations.push(...)` 实参里的调用（含嵌套调用与 spread 元素）。 */
+  const aggregated = new Set();
+  const isViolationsPush = (node) =>
+    ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === 'violations' &&
+    node.expression.name.text === 'push';
+  const walk = (node) => {
+    if (ts.isCallExpression(node)) {
+      const name = ts.isIdentifier(node.expression)
+        ? node.expression.text
+        : ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.name)
+          ? node.expression.name.text
+          : null;
+      if (name) {
+        const parent = node.parent;
+        const discarded =
+          ts.isExpressionStatement(parent) || parent.kind === ts.SyntaxKind.VoidExpression;
+        if (!discarded) calls.add(name);
+      }
+    }
+    if (isViolationsPush(node)) {
+      const collect = (n) => {
+        if (ts.isCallExpression(n) && ts.isIdentifier(n.expression)) aggregated.add(n.expression.text);
+        ts.forEachChild(n, collect);
+      };
+      for (const arg of node.arguments) collect(arg);
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(mainBlock);
+  const required = [
+    'checkSources',
+    'checkSharedUiPresence',
+    'loadSharedUiRegistry',
+    'checkSharedUiWrappers',
+    'loadSharedUiFiles',
+    'loadWiringFiles',
+    'checkSharedUiWiring',
+  ];
+  /** 这三个返回违规数组：结果必须真的并入 violations。 */
+  const mustAggregate = ['checkSharedUiPresence', 'checkSharedUiWrappers', 'checkSharedUiWiring'];
+  const problems = [];
+  for (const name of required) {
+    if (!calls.has(name)) problems.push(`主入口未调用 ${name}（该子门禁被摘掉后真实模式仍会全绿）`);
+  }
+  for (const name of mustAggregate) {
+    if (!aggregated.has(name)) {
+      problems.push(
+        `主入口未把 ${name} 的返回值并入 violations（裸调用 / void 调用会丢弃违例，门禁等于被摘掉）`,
+      );
+    }
+  }
+  return problems;
+}
+
+/**
+ * R7-C：接线校验（纯函数，供 CLI 与 --selftest 共用）。
+ * `files`：仓库根相对 posix 路径 → 文本（null = 不存在）。任何读不到/解析不了都
+ * 报错（fail-closed），不得静默通过。
+ */
+export function checkSharedUiWiring(files) {
+  const violations = [];
+  const need = (relPath) => {
+    const text = files[relPath];
+    if (typeof text !== 'string') {
+      violations.push(`R7-C 无法读取 ${relPath}（接线校验 fail-closed，不允许静默通过）`);
+      return null;
+    }
+    return text;
+  };
+
+  // electron.vite：仅 renderer 需要 @shared-ui（main/preload 不接）
+  const electronText = need('electron.vite.config.ts');
+  if (electronText != null) {
+    const parsed = parseDefineConfig('electron.vite.config.ts', electronText);
+    if (parsed.error) violations.push(`R7-C ${parsed.error}`);
+    else {
+      // 顶层重复键（`renderer: {...}, renderer: {}`）必须当场报红：JS 取最后一条，
+      // 只对 objectProperty 取到的对象做检查会与运行时语义不一致。
+      const rootDup = duplicateKeysProblem(parsed.root, 'electron.vite.config.ts 顶层');
+      if (rootDup) violations.push(`R7-C ${rootDup}`);
+      else {
+        const renderer = objectProperty(parsed.root, 'renderer');
+        if (!renderer) violations.push('R7-C electron.vite.config.ts 缺少 renderer 段');
+        else {
+          const problem = aliasEntryProblem(
+            parsed.sf,
+            renderer,
+            ['resolve', 'alias'],
+            SHARED_UI_ALIAS,
+            'electron.vite renderer',
+            '',
+          );
+          if (problem) violations.push(`R7-C ${problem}`);
+        }
+      }
+    }
+  }
+
+  // mobile vite：alias + dedupe
+  const mobileViteText = need('mobile/vite.config.ts');
+  if (mobileViteText != null) {
+    const parsed = parseDefineConfig('mobile/vite.config.ts', mobileViteText);
+    if (parsed.error) violations.push(`R7-C ${parsed.error}`);
+    else {
+      const problem = aliasEntryProblem(parsed.sf, parsed.root, ['resolve', 'alias'], SHARED_UI_ALIAS, 'mobile vite', 'mobile');
+      if (problem) violations.push(`R7-C ${problem}`);
+      const dedupe = dedupeProblem(parsed.sf, parsed.root, 'mobile vite');
+      if (dedupe) violations.push(`R7-C ${dedupe}`);
+    }
+  }
+
+  // vitest：alias + dedupe
+  const vitestText = need('vitest.config.ts');
+  if (vitestText != null) {
+    const parsed = parseDefineConfig('vitest.config.ts', vitestText);
+    if (parsed.error) violations.push(`R7-C ${parsed.error}`);
+    else {
+      const problem = aliasEntryProblem(parsed.sf, parsed.root, ['resolve', 'alias'], SHARED_UI_ALIAS, 'vitest', '');
+      if (problem) violations.push(`R7-C ${problem}`);
+      const dedupe = dedupeProblem(parsed.sf, parsed.root, 'vitest');
+      if (dedupe) violations.push(`R7-C ${dedupe}`);
+    }
+  }
+
+  // 两处 tailwind content（目标按各自配置目录解析：根配置 ''、mobile 配置 'mobile'）
+  for (const relPath of ['tailwind.config.js', 'mobile/tailwind.config.ts']) {
+    const text = need(relPath);
+    if (text == null) continue;
+    const parsed = parseDefaultExportObject(relPath, text);
+    if (parsed.error) violations.push(`R7-C ${parsed.error}`);
+    else {
+      const problem = tailwindContentProblem(parsed.sf, parsed.root, relPath, relPath.startsWith('mobile/') ? 'mobile' : '');
+      if (problem) violations.push(`R7-C ${problem}`);
+    }
+  }
+
+  // tsconfig.web：paths + include
+  const webTsconfigText = need('tsconfig.web.json');
+  if (webTsconfigText != null) {
+    const parsed = parseJsonc('tsconfig.web.json', webTsconfigText);
+    if (parsed.error) violations.push(`R7-C ${parsed.error}`);
+    else {
+      const paths = parsed.json?.compilerOptions?.paths ?? {};
+      const aliasPaths = paths['@shared-ui/*'];
+      // TS 按数组顺序取第一条匹配：只要求「存在一条正确的」会被
+      // `['./src/shared-ui-old/*', './src/shared-ui/*']` 蒙混（实际解析到 old）。
+      // 因此要求**每一条**映射都精确指向 src/shared-ui/*。
+      const pathsOk =
+        Array.isArray(aliasPaths) &&
+        aliasPaths.length > 0 &&
+        aliasPaths.every((p) => typeof p === 'string' && isSharedUiPathMapping(p, ''));
+      if (!pathsOk) {
+        violations.push(`R7-C tsconfig.web.json 缺 paths["@shared-ui/*"] → ${SHARED_UI_DIR}/*（每一条都必须精确匹配）`);
+      }
+      const include = parsed.json?.include;
+      if (!Array.isArray(include) || !include.some((p) => typeof p === 'string' && isSharedUiInclude(p, ''))) {
+        violations.push(`R7-C tsconfig.web.json 的 include 未精确包含 ${SHARED_UI_DIR}`);
+      }
+    }
+  }
+
+  // mobile tsconfig：paths（include 保持 ["src"] 不动）
+  const mobileTsconfigText = need('mobile/tsconfig.json');
+  if (mobileTsconfigText != null) {
+    const parsed = parseJsonc('mobile/tsconfig.json', mobileTsconfigText);
+    if (parsed.error) violations.push(`R7-C ${parsed.error}`);
+    else {
+      const paths = parsed.json?.compilerOptions?.paths ?? {};
+      const aliasPaths = paths['@shared-ui/*'];
+      const pathsOk =
+        Array.isArray(aliasPaths) &&
+        aliasPaths.length > 0 &&
+        aliasPaths.every((p) => typeof p === 'string' && isSharedUiPathMapping(p, 'mobile'));
+      if (!pathsOk) {
+        violations.push(`R7-C mobile/tsconfig.json 缺 paths["@shared-ui/*"] → ../${SHARED_UI_DIR}/*（每一条都必须精确匹配）`);
+      }
+    }
+  }
+
+  // 各守卫扫描根接线（按文件分别校验，缺一处即红）。
+  // 全部走 AST 结构判定：纯文本计数会被注释或自检样例满足，真正的接线被删掉
+  // 也照样绿（评审实证：删掉 ROOTS/MOBILE_INPUT_DIRS/SCAN_ROOTS 条目只留注释仍返回 0）。
+  const guardChecks = [
+    {
+      file: 'scripts/hooks-guard.mjs',
+      label: 'hooks-guard 扫描根',
+      problem: (text) => arrayRootsProblem(text, 'scripts/hooks-guard.mjs', 'ROOTS', 'hooks-guard'),
+    },
+    {
+      file: 'scripts/ui-guard.mjs',
+      label: 'ui-guard U1/U2/U3/U4 扫描根',
+      problem: (text) => uiGuardRootsProblem(text, 'ui-guard'),
+    },
+    {
+      file: 'scripts/coverage-guard.mjs',
+      label: 'coverage-guard 分区',
+      problem: (text) => coveragePartitionProblem(text, 'coverage-guard'),
+    },
+    {
+      file: 'scripts/mobile-guard.mjs',
+      label: 'mobile-guard 输入目录',
+      problem: (text) => arrayRootsProblem(text, 'scripts/mobile-guard.mjs', 'MOBILE_INPUT_DIRS', 'mobile-guard'),
+    },
+    {
+      file: 'test/fadeMasks.parity.test.ts',
+      label: 'fadeMasks parity 扫描根',
+      problem: (text) => arrayRootsProblem(text, 'test/fadeMasks.parity.test.ts', 'SCAN_ROOTS', 'fadeMasks parity'),
+    },
+    {
+      file: 'scripts/check-reuse.mjs',
+      label: 'check-reuse 自身扫描根',
+      problem: (text) => selfScanRootsProblem(text),
+    },
+  ];
+  for (const { file, label, problem } of guardChecks) {
+    const text = need(file);
+    if (text == null) continue;
+    const detail = problem(text);
+    if (detail) violations.push(`R7-C ${label}未接 shared-ui（${file}）：${detail}`);
+  }
+
+  // 门禁自身接线：typecheck:web 真的跑 check-reuse；ci-static 真的跑 reuse:selftest。
+  const packageText = need('package.json');
+  if (packageText != null) {
+    const problem = packageTypecheckWiringProblem(packageText);
+    if (problem) violations.push(`R7-C ${problem}`);
+  }
+  const runGatesText = need('scripts/run-gates.mjs');
+  if (runGatesText != null) {
+    const problem = runGatesReuseWiringProblem(runGatesText);
+    if (problem) violations.push(`R7-C ${problem}`);
+  }
+
+  return violations;
+}
+
+function loadSharedUiRegistry() {
+  try {
+    const registry = JSON.parse(readFileSync(join(PKG_ROOT, SHARED_UI_REGISTRY), 'utf8'));
+    return { registry, error: null };
+  } catch (err) {
+    return { registry: null, error: `R7-W 无法读取/解析 ${SHARED_UI_REGISTRY}：${err?.message ?? err}` };
+  }
+}
+
+function loadSharedUiFiles(registry) {
+  const files = {};
+  const add = (rel) => {
+    // 与 checkSharedUiWrappers 用同一套规范化：注册表里的 `..` 穿越路径
+    // 不能既骗过前缀判据、又在 files 里留下一个「另一条」键。
+    const relPath = normalizeRepoPath(rel);
+    if (!relPath) return;
+    if (files[relPath] !== undefined) return;
+    try {
+      files[relPath] = readFileSync(join(PKG_ROOT, relPath), 'utf8');
+    } catch {
+      files[relPath] = null;
+    }
+  };
+  if (registry && Array.isArray(registry.components)) {
+    for (const entry of registry.components) {
+      add(entry?.shared);
+      add(entry?.desktop);
+      add(entry?.mobile);
+    }
+  }
+  const componentsDir = join(PKG_ROOT, SHARED_UI_DIR, 'components');
+  try {
+    for (const full of walk(componentsDir, [])) {
+      if (!full.endsWith('.tsx') || /\.(?:test|spec)\.tsx$/u.test(full)) continue;
+      add(relative(PKG_ROOT, full).replace(/\\/gu, '/'));
+    }
+  } catch {
+    /* 目录不存在：没有未登记组件 */
+  }
+  return files;
+}
+
+function loadWiringFiles() {
+  const files = {};
+  for (const relPath of SHARED_UI_WIRING_FILES) {
+    try {
+      files[relPath] = readFileSync(join(PKG_ROOT, relPath), 'utf8');
+    } catch {
+      files[relPath] = null;
+    }
+  }
+  return files;
 }
 
 function loadSources() {
@@ -1093,13 +4741,2018 @@ function selftest() {
   if (parityStats.compared !== 1) {
     failures.push(`R3 覆盖面对账：前缀配对正例应记「已比对 1 条」，实际 ${parityStats.compared} 条`);
   }
+
+  // ---- R7-P shared-ui 纯净性（逐条反例单独断言；总数相等但漏项也算失败）
+  let r7pChecked = 0;
+  let r7pGoodChecked = 0;
+  {
+    const p = (name, text) => ({ path: `src/shared-ui/components/${name}.tsx`, text });
+    // [标签, 源码, 期望违例数]
+    const cases = [
+      ['zustand 裸依赖', "import { create } from 'zustand';\nexport const a = 1;\n", 1],
+      ['DOM 全局', 'export const b = () => document.title;\n', 1],
+      ['useT 调用', "export const c = () => useT('x');\n", 1],
+      ['相对导入逃逸', "import { X } from '../../renderer/src/Old';\nexport const a = X;\n", 1],
+      // 非测试文件相对导入测试/夹具：测试文件被 R7-P 整体豁免，会把 electron/node
+      // 依赖随生产组件带进移动端产物。
+      ['非测试文件导入测试文件', "import { X } from '../helpers.test';\nexport const a = X;\n", 1],
+      ['@shared 别名穿越到端内', "import { X } from '@shared/../renderer/src/Old';\nexport const a = X;\n", 1],
+      ['@shared 别名穿越到 node_modules', "import { X } from '@shared/../../node_modules/zustand';\nexport const a = X;\n", 1],
+      ['@shared 含 .. 段（即使仍在 shared 内）', "import { X } from '@shared/components/../types';\nexport const a = X;\n", 1],
+      ['const require(electron)', "const e = require('electron');\nexport const a = e;\n", 2], // 说明符 + Node 全局 require
+      ['import x = require(zustand)', "import z = require('zustand');\nexport const a = z;\n", 1],
+      ['require.resolve', "const r = require.resolve('react');\nexport const a = r;\n", 1],
+      ['Node 全局 process', 'export const p = () => process.env.X;\n', 1],
+      ['Node 全局 Buffer', "export const b = () => Buffer.from('x');\n", 1],
+      ['Node 全局 __dirname', 'export const d = __dirname;\n', 1],
+      ['Node 全局 __filename', 'export const f = __filename;\n', 1],
+      ['Node 全局 global', 'export const g = global.x;\n', 1],
+      ['globalThis.document', 'export const d = globalThis.document;\n', 1],
+      ['globalThis.process', 'export const p = globalThis.process;\n', 1],
+      ['globalThis["process"] 方括号', "export const p = globalThis['process'];\n", 1],
+      // 解构简写：绑定名会被当作「声明位置」跳过，必须单独判（评审 major 实测绕过）。
+      ['globalThis 解构 document 简写', 'const { document } = globalThis;\nexport const d = document.title;\n', 1],
+      ['globalThis 解构 process 简写', 'const { process } = globalThis;\nexport const p = process.env.X;\n', 1],
+      ['globalThis 一层别名后解构', 'const g = globalThis;\nconst { document } = g;\nexport const d = document.title;\n', 1],
+      ['顶层 setInterval', 'setInterval(() => {}, 10);\nexport const a = 1;\n', 1],
+      ['顶层 if 内 fetch', "if (true) { fetch('/x'); }\nexport const a = 1;\n", 1],
+      ['顶层 try 内 setInterval', 'try { setInterval(() => {}, 10); } catch {}\nexport const a = 1;\n', 1],
+      ['顶层 class static 初始化副作用', "class A { static x = fetch('/x'); }\nexport { A };\n", 1],
+      ['顶层 class static block 副作用', "class A { static { fetch('/x'); } }\nexport { A };\n", 1],
+      // class 表达式 / heritage / 装饰器 / enum / namespace 同样在模块加载时求值
+      // （评审实证早前整棵子树被跳过）。
+      ['顶层 class 表达式 static 初始化副作用', "export const A = class { static x = fetch('/x'); };\n", 1],
+      ['顶层 class 表达式 static block 副作用', "export const A = class { static { fetch('/x'); } };\n", 1],
+      ['顶层 class extends 表达式副作用', "export class A extends fetch('/x') {}\n", 1],
+      ['顶层 class 装饰器副作用', "@dec(fetch('/x')) export class A {}\n", 1],
+      ['顶层 enum 成员初始化副作用', "export enum E { A = fetch('/x') }\n", 1],
+      ['顶层 namespace 体副作用', "export namespace N { fetch('/x'); }\n", 1],
+      // require 的等价取模块形态：module.require / eval('require')
+      ['module.require(electron)', "const e = module.require('electron');\nexport const a = e;\n", 2],
+      ['eval(require)(electron)', "const e = eval('require')('electron');\nexport const a = e;\n", 2],
+      ['顶层 export default 副作用', "export default fetch('/x');\n", 1],
+      ['顶层 fetch', "fetch('/x');\nexport const a = 1;\n", 1],
+      ['顶层 new Audio', 'const a = new Audio();\nexport { a };\n', 1],
+      ['顶层 new Worker', "const w = new Worker('x.js');\nexport { w };\n", 1],
+      // 变更型静态方法只在接收者是新建字面量时放行；冻结/改写全局对象必须报红
+      // （评审实证：Object/Reflect 任意方法曾被整体放行）。
+      // 裸 globalThis 判据 + 变更型静态方法判据各报一条 → 期望 2。
+      ['Object.freeze(globalThis)', 'Object.freeze(globalThis);\nexport const a = 1;\n', 2],
+      ['Object.defineProperty(globalThis)', 'Object.defineProperty(globalThis, "process", { value: {} });\nexport const a = 1;\n', 2],
+      ['Reflect.set(globalThis)', 'Reflect.set(globalThis, "process", {});\nexport const a = 1;\n', 2],
+      ['Object.assign(globalThis)', 'Object.assign(globalThis, { document: {} });\nexport const a = 1;\n', 2],
+      // 别名 / rest / spread：逐形态识别补不完，裸 globalThis 判据一次封死。
+      ['globalThis 别名属性访问', 'const g = globalThis; export const d = g.document;\n', 1],
+      ['globalThis rest 解构', 'const { ...g } = globalThis; export const d = g.document;\n', 1],
+      ['globalThis spread 别名', 'const g = { ...globalThis }; export const d = g.document;\n', 1],
+      ['顶层 addEventListener', "globalThis.addEventListener('x', () => {});\nexport const a = 1;\n", 2],
+      // class heritage 是**加载期值位置**（评审实证：早前整类被当类型位置 → 零违例）。
+      // interface heritage / implements 仍是纯类型，见下方正例。
+      ['class extends HTMLElement（加载期求值）', 'export class A extends HTMLElement {}\n', 1],
+      ['class extends window.HTMLElement', 'export class B extends window.HTMLElement {}\n', 1],
+      ['class extends Buffer', 'export class C extends Buffer {}\n', 1],
+      // 纯方法链的回调体会在模块加载时立即执行，不能借白名单绕过。
+      ['纯方法链回调体副作用', "export const X = [1].map(() => fetch('/x'));\n", 1],
+      ['纯方法链传入副作用回调', 'const XS = [1];\nexport const Y = XS.map(fetch);\n', 1],
+      // 本地函数回调会被解析并继续扫描函数体（不能把「本地函数」当免检通行证）。
+      ['本地函数回调体内副作用', "function bad(x: number) { return fetch('/x'); }\nconst XS = [1];\nexport const Y = XS.map(bad);\n", 1],
+      // Array.from 的 mapFn 在调用点同步执行，同样不能漏扫。
+      ['Array.from mapFn 副作用', "export const A = Array.from([1], () => fetch('/x'));\n", 1],
+      // 其它「接收数据 + 同步回调」的标准库入口：白名单放行调用本身，但回调实参
+      // 必须继续扫描（评审实证早前四类全部 0 违例）。
+      ['JSON.parse reviver 副作用', 'export const A = JSON.parse("{}", () => fetch("/x"));\n', 1],
+      ['JSON.stringify replacer 副作用', 'export const A = JSON.stringify({}, () => fetch("/x"));\n', 1],
+      ['Object.groupBy 回调副作用', 'export const A = Object.groupBy([1], () => fetch("/x"));\n', 1],
+      ['Array.fromAsync mapFn 副作用', 'export const A = Array.fromAsync([1], () => fetch("/x"));\n', 1],
+      // 回调位传标识符时同样 fail-closed：无法解析到本地函数/白名单即报红。
+      ['Array.from 传入未知回调标识符', 'export const A = Array.from([1], fetch);\n', 1],
+      ['replace 传入未知回调标识符', 'export const A = "a".replace(/a/, fetch);\n', 1],
+      // 回调位非函数/非标识符表达式同样 fail-closed：仅字面量形态可证明纯，
+      // 属性访问 / 条件 / 序列 / 非空断言一律报「无法证明纯」
+      // （评审实证早前这些形态全部 0 违例，等价于 `[1].map([fetch][0])` 已报红）。
+      ['JSON.parse reviver 属性访问', 'export const A = JSON.parse("{}", h.rev);\n', 1],
+      ['Array.from mapFn 属性访问', 'export const A = Array.from([1], h.mapFn);\n', 1],
+      // 裸 undefined 只有在未被本地同名绑定遮蔽时才算「可证明纯」；ES module 允许
+      // 遮蔽 undefined，且 JSON.stringify 会在加载期同步调用它。
+      ['undefined 被本地遮蔽', 'const undefined = fetch;\nexport const A = JSON.stringify({}, undefined);\n', 1],
+      // 回调参数只放行白名单纯方法；其它调用仍按副作用处理。
+      ['回调参数上的非白名单方法', 'const XS = ["a"];\nexport const S = XS.map((s) => s.unknownSideEffect());\n', 1],
+      ['回调参数上的副作用调用', 'const XS = ["a"];\nexport const S = XS.map((s) => fetch(s));\n', 1],
+      ['副作用 import', "import 'react';\nexport const a = 1;\n", 1],
+      ['electron 裸依赖', "import e from 'electron';\nexport const a = e;\n", 1],
+      ['node 内置', "import fs from 'node:fs';\nexport const a = fs;\n", 1],
+      ['桌面私有别名 @/', "import { X } from '@/x';\nexport const a = X;\n", 1],
+      ['测试别名 @test/', "import { X } from '@test/x';\nexport const a = X;\n", 1],
+      ['shared-ui 自别名', "import { X } from '@shared-ui/components/X';\nexport const a = X;\n", 1],
+      ['fixed + inset-0', 'export const a = () => <div className="fixed inset-0" />;\n', 1],
+      ['antigravity 字符串', "export const a = 'antigravity';\n", 1],
+      ['原生 title=', 'export const a = () => <div title="x" />;\n', 1],
+    ];
+    for (const [label, text, expected] of cases) {
+      const actual = checkSources([p(label.replace(/[^\w一-龥]+/gu, '_'), text)]);
+      r7pChecked += 1;
+      if (actual.length !== expected) {
+        failures.push(`R7-P ${label} 应命中 ${expected} 条，实际 ${actual.length} 条：\n${actual.join('\n')}`);
+      }
+    }
+    const good = [
+      {
+        path: 'src/shared-ui/components/Good.tsx',
+        text: "import { useState } from 'react';\nimport type { X } from '@shared/types';\nexport const d = () => useState(0);\n",
+      },
+      {
+        // 顶层纯初始化白名单：memo / Object.freeze / new Map / createContext / Math
+        path: 'src/shared-ui/components/GoodPure.tsx',
+        text:
+          "import { memo, createContext } from 'react';\n" +
+          'export const A = memo(() => null);\n' +
+          'export const B = Object.freeze({ a: 1 });\n' +
+          'export const C = new Map();\n' +
+          'export const D = createContext(null);\n' +
+          'export const E = Math.max(1, 2);\n',
+      },
+      {
+        // 类型位置不是运行时引用：DOM / Node 类型在移动端会被擦除，不得误报。
+        path: 'src/shared-ui/components/GoodTypes.tsx',
+        text:
+          "import { forwardRef } from 'react';\n" +
+          'export const A = forwardRef<HTMLDivElement, { el: HTMLElement }>((p, r) => null);\n' +
+          'export type X = typeof process;\n',
+      },
+      {
+        // shared-ui 内的合法相对导入：必须解析在 src/shared-ui 内。
+        path: 'src/shared-ui/components/GoodRelative.tsx',
+        text: "import { X } from './Other';\nexport const a = X;\n",
+      },
+      {
+        // 局部同名绑定：参数 / 变量 / class 字段与方法 / catch / enum 成员都不是
+        // 对 Node 全局的求值（评审实证早前全部误报）。
+        path: 'src/shared-ui/components/GoodShadow.tsx',
+        text:
+          'export const f = (process: string) => process;\n' +
+          'export function g(process: string): string { return process; }\n' +
+          'export class A { process = 1; }\n' +
+          'export class B { process() { return 1; } }\n' +
+          'export function h() { try { return 1; } catch (process) { return process; } }\n' +
+          'export enum E { process }\n' +
+          'const Buffer = 1;\n' +
+          'export const x = Buffer;\n',
+      },
+      {
+        // 顶层纯方法链：字面量/顶层字面量常量上的 Array/String 方法不产生外部副作用。
+        path: 'src/shared-ui/components/GoodMethods.tsx',
+        text:
+          'const BASE_OPTIONS = [{ a: 1 }];\n' +
+          'export const OPTIONS = BASE_OPTIONS.map((x) => ({ ...x, b: 2 }));\n' +
+          'const BASE = [3, 1, 2];\n' +
+          'export const SORTED = [...BASE].sort((a, b) => a - b);\n' +
+          'const XS = [1, 0, 2];\n' +
+          'export const EVEN = XS.filter(Boolean);\n' +
+          'export const SUM = XS.reduce((a, b) => a + b, 0);\n',
+      },
+      {
+        // interface heritage / implements 是纯类型位置（运行时擦除），不得误报。
+        // 注意用 HTMLElement / HTMLDivElement / Buffer 这些**真实在禁报名单里**的
+        // 全局：早前用 `extends Window`（不在名单）是假绿正例，测不出 heritageOwnerNode
+        // 对 interface 永远返回 null 的缺陷。
+        path: 'src/shared-ui/components/GoodHeritage.tsx',
+        text:
+          'export interface I extends HTMLElement { a: string; }\n' +
+          'export interface J extends HTMLDivElement { readonly tagName: "div"; }\n' +
+          'export interface K extends Buffer { readonly length: number; }\n' +
+          'export class D implements HTMLDivElement { readonly tagName = "div"; }\n',
+      },
+      {
+        // memo / forwardRef 只是**保存回调**，回调体在渲染时执行，不是模块加载期
+        // 副作用；PlanetOrbit（memo(function PlanetOrbit(){ angles.map… })）实测误报。
+        path: 'src/shared-ui/components/GoodMemoCallbacks.tsx',
+        text:
+          "import { memo, forwardRef, useRef, useState } from 'react';\n" +
+          'export const A = memo(function A() { const [n] = useState(0); return n; });\n' +
+          'export const B = memo(function B() { const angles = [1]; return angles.map((a) => a); });\n' +
+          'export const C = forwardRef((p, r) => { const x = useRef(0); return x; });\n',
+      },
+      {
+        // 本地函数 / const 箭头作为回调：能唯一解析到本地函数体，按纯函数继续判定。
+        path: 'src/shared-ui/components/GoodCallbacks.tsx',
+        text:
+          'const reducer = (a: number, b: number) => a + b;\n' +
+          'function double(x: number) { return x * 2; }\n' +
+          'const isEven = (x: number) => x % 2 === 0;\n' +
+          'const XS = [1, 2, 3];\n' +
+          'export const SUM = XS.reduce(reducer, 0);\n' +
+          'export const DOUBLED = XS.map(double);\n' +
+          'export const EVENS = XS.filter(isEven);\n',
+      },
+      {
+        // 回调参数上调用白名单纯方法（trim/toUpperCase）不产生外部副作用。
+        path: 'src/shared-ui/components/GoodCallbackParams.tsx',
+        text:
+          'const XS = [" a ", "b"];\n' +
+          'export const TRIMMED = XS.map((s) => s.trim());\n' +
+          'export const UPPER = XS.map((s) => s.trim().toUpperCase());\n',
+      },
+      {
+        // 标准库同步回调位放行白名单全局函数（Array.from 的 mapFn = String）。
+        path: 'src/shared-ui/components/GoodStdlibCallback.tsx',
+        text: 'const XS = [1, 2];\nexport const A = Array.from(XS, String);\n',
+      },
+      {
+        // 标准库同步回调位放行可唯一解析的本地纯函数（Array.from 的 mapFn = double）。
+        path: 'src/shared-ui/components/GoodLocalMapFn.tsx',
+        text: 'function double(x: number) { return x * 2; }\nexport const A = Array.from([1], double);\n',
+      },
+      {
+        // 回调位的裸 `undefined` 不是回调（评审实证早前误报 1 条）。
+        path: 'src/shared-ui/components/GoodUndefinedReplacer.tsx',
+        text: 'export const A = JSON.stringify({ a: 1 }, undefined, 2);\n',
+      },
+      {
+        // 回调位的本地字面量常量数组不是回调（评审实证早前误报 1 条）。
+        path: 'src/shared-ui/components/GoodLocalReplacerKeys.tsx',
+        text: 'const KEYS = ["a", "b"];\nexport const B = JSON.stringify({ a: 1, b: 2 }, KEYS);\n',
+      },
+      {
+        // 变更型静态方法的接收者是新建字面量：纯初始化，不触碰外部世界。
+        path: 'src/shared-ui/components/GoodMutatingLiteral.tsx',
+        text:
+          'export const A = Object.freeze({ a: 1 });\n' +
+          'export const B = Object.assign({}, { a: 1 });\n',
+      },
+      {
+        // 标签不是值引用：label / break label 不得当作 Node 全局（此前同一行报两次）。
+        path: 'src/shared-ui/components/GoodLabels.tsx',
+        text:
+          'process: for (;;) { break process; }\n' +
+          'outer: for (;;) { continue outer; }\n' +
+          'export const a = 1;\n',
+      },
+      {
+        // 解构普通本地对象不是取平台全局：不得被 globalThis 解构判据误伤。
+        path: 'src/shared-ui/components/GoodLocalDestructure.tsx',
+        text:
+          'const cfg = { document: 1, process: 2 };\n' +
+          'const { document, process } = cfg;\n' +
+          'export const a = document + process;\n',
+      },
+    ];
+    for (const sample of good) {
+      const actual = checkSources([sample]);
+      r7pGoodChecked += 1;
+      if (actual.length) failures.push(`R7-P 合成正例不应报错（${sample.path}）：\n${actual.join('\n')}`);
+    }
+  }
+
+  // ---- R7-D 依赖方向（逐条反例：别名 / 相对路径 / @shared 穿越 / require / preload / shared）
+  let r7dChecked = 0;
+  let r7dGoodChecked = 0;
+  {
+    const cases = [
+      ['@shared-ui 别名', 'src/main/fake-shared-ui.ts', "import { X } from '@shared-ui/components/X';\nexport const a = X;\n", 1],
+      ['相对路径', 'src/main/fake-rel.ts', "import { X } from '../shared-ui/components/X';\nexport const a = X;\n", 1],
+      ['@shared 穿越', 'src/main/fake-alias.ts', "import { X } from '@shared/../shared-ui/components/X';\nexport const a = X;\n", 1],
+      ['require 形式', 'src/main/fake-require.ts', "const X = require('@shared-ui/components/X');\nexport const a = X;\n", 1],
+      ['preload 反向依赖', 'src/preload/fake.ts', "import { X } from '@shared-ui/components/X';\nexport const a = X;\n", 1],
+      ['src/shared 相对反向依赖', 'src/shared/fake.ts', "import { X } from '../shared-ui/components/X';\nexport const a = X;\n", 1],
+    ];
+    for (const [label, path, text, expected] of cases) {
+      const actual = checkSources([{ path, text }]);
+      r7dChecked += 1;
+      if (actual.length !== expected) {
+        failures.push(`R7-D ${label} 应命中 ${expected} 条，实际 ${actual.length} 条：\n${actual.join('\n')}`);
+      }
+    }
+    const good = [
+      { path: 'src/shared/fake-plain.ts', text: "import { X } from './x';\nexport const a = X;\n" },
+      { path: 'src/main/fake-shared.ts', text: "import { X } from '@shared/types';\nexport const a = X;\n" },
+      // renderer 是允许方向：不应误报
+      { path: 'src/renderer/src/fake.ts', text: "import { X } from '@shared-ui/components/X';\nexport const a = X;\n" },
+    ];
+    for (const sample of good) {
+      const actual = checkSources([sample]);
+      r7dGoodChecked += 1;
+      if (actual.length) failures.push(`R7-D 合成正例不应报错（${sample.path}）：\n${actual.join('\n')}`);
+    }
+  }
+
+  // ---- R7-W 包装器 parity（逐条反例；每条单独断言，漏项不会被总数掩盖）
+  let r7wChecked = 0;
+  {
+    const shared = 'src/shared-ui/components/FakeWidget.tsx';
+    const desktop = 'src/renderer/src/components/FakeWidget.tsx';
+    const mobile = 'mobile/src/components/FakeWidget.tsx';
+    const sharedText = 'export function FakeWidget() { return null; }\n';
+    const goodWrapper = "export { FakeWidget } from '@shared-ui/components/FakeWidget';\n";
+    const registry = {
+      version: 1,
+      root: SHARED_UI_DIR,
+      alias: SHARED_UI_ALIAS,
+      components: [{ name: 'FakeWidget', shared, desktop, mobile, exports: ['FakeWidget'] }],
+    };
+    const expectW = (label, violations, expected, needle) => {
+      r7wChecked += 1;
+      const okCount = violations.length === expected;
+      const okNeedle = !needle || violations.some((v) => v.includes(needle));
+      if (!okCount || !okNeedle) {
+        failures.push(
+          `R7-W ${label} 应命中 ${expected} 条${needle ? `（含「${needle}」）` : ''}，实际 ${violations.length} 条：\n${violations.join('\n')}`,
+        );
+      }
+    };
+
+    expectW(
+      '合成正例',
+      checkSharedUiWrappers(registry, { [shared]: sharedText, [desktop]: goodWrapper, [mobile]: goodWrapper }),
+      0,
+    );
+
+    // ---- adapter 端（移动端 PlanetOrbit 一类 memo 适配器）：允许本地 memo 壳，
+    // 但壳必须真实引用共享导入；预算与反抄判据照常生效。
+    const adapterRegistry = {
+      ...registry,
+      components: [{ ...registry.components[0], adapter: { mobile: 'memo 适配器：覆盖移动端视觉分叉' } }],
+    };
+    expectW(
+      'adapter 正例（memo 壳引用共享组件）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget() { return <Base />; });\n",
+      }),
+      0,
+    );
+    expectW(
+      'adapter 反例（import 了但壳未引用共享组件）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget() { return null; });\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+    expectW(
+      'adapter 反例（未 import 共享模块）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nexport const FakeWidget = memo(function FakeWidget() { return null; });\n",
+      }),
+      1,
+      '未 import',
+    );
+    // 评审阻断回归：共享绑定只出现在**类型位置**不算「真实引用」。
+    expectW(
+      'adapter 反例（仅返回类型提及共享绑定）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget(p: unknown): ReturnType<typeof Base> { return null as never; });\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+    expectW(
+      'adapter 反例（仅类型断言提及共享绑定）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget() { return null as unknown as typeof Base; });\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+    expectW(
+      'adapter 反例（函数声明仅返回类型提及共享绑定）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport function FakeWidget(): typeof Base | null { return null; }\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+    // 评审主要：只在死分支里「碰一下」共享绑定、实际返回端内旧实现，仍属半迁移。
+    expectW(
+      'adapter 反例（死分支引用共享组件、实际返回旧实现）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget() { if (false) return <Base />; return <div>old implementation</div>; });\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+    // 早退的 loading/空态不影响判定：最终返回共享组件即可。
+    expectW(
+      'adapter 正例（早退空态 + 最终返回共享组件）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget({ ready }: { ready: boolean }) { if (!ready) return null; return <Base />; });\n",
+      }),
+      0,
+    );
+    // 早退 / 三元 / 嵌套分支里的端内旧实现，同样属半迁移。
+    expectW(
+      'adapter 反例（早退分支返回旧实现）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget({ c }: { c: boolean }) { if (c) return <div>old</div>; return <Base />; });\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+    expectW(
+      'adapter 反例（三元分支返回旧实现）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget({ c }: { c: boolean }) { return c ? <Base /> : <div>old</div>; });\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+    expectW(
+      'adapter 反例（嵌套三元返回旧实现）',
+      checkSharedUiWrappers(adapterRegistry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\nimport { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = memo(function FakeWidget({ c }: { c: boolean }) { return <div>{c ? <Base /> : <div>old</div>}</div>; });\n",
+      }),
+      1,
+      '适配器未使用共享组件',
+    );
+
+    expectW(
+      '未 import 共享模块',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: 'export const FakeWidget = () => null;\n',
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未 import',
+    );
+
+    expectW(
+      'type-only 引用',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: "import type { FakeWidget } from '@shared-ui/components/FakeWidget';\nexport type { FakeWidget };\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      'type-only',
+    );
+
+    // 更强的绕过形态：type-only 导入 + 端内本地实现（导出名对得上，运行时却是旧实现）。
+    expectW(
+      'type-only 引用 + 端内本地实现',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "import type { FakeWidget } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = () => null;\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      'type-only',
+    );
+
+    expectW(
+      '值导入但未导出（未使用）',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: "import { FakeWidget } from '@shared-ui/components/FakeWidget';\nexport const other = 1;\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出',
+    );
+
+    // 绑定身份：导入名与导出名相同 ≠ 导出的是共享绑定。以下三种半迁移必须报红。
+    expectW(
+      'import 别名 + 导出本地旧实现',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "import { FakeWidget as SharedWidget } from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = () => null;\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出',
+    );
+    expectW(
+      '本地实现经 export { Impl as FakeWidget } 冒充',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "import { FakeWidget } from '@shared-ui/components/FakeWidget';\nconst Impl = () => null;\nexport { Impl as FakeWidget };\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出',
+    );
+    expectW(
+      'namespace 只在注释里出现 + 本地旧实现',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "import * as UI from '@shared-ui/components/FakeWidget';\nconst Local = () => null;\nexport { Local as FakeWidget }; // UI.FakeWidget\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出',
+    );
+    // `export *` 不得压过显式导出：ESM 运行时显式导出优先，包装器可以借此在
+    // 共享 star 的掩护下继续导出端内旧实现（评审阻断）。
+    expectW(
+      'export * + 同名本地实现',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "export * from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = () => null;\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出',
+    );
+    expectW(
+      'export * + 本地别名冒充',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "export * from '@shared-ui/components/FakeWidget';\nconst Local = () => null;\nexport { Local as FakeWidget };\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出',
+    );
+    expectW(
+      'export * + 外部模块 re-export 冒充',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "export * from '@shared-ui/components/FakeWidget';\nexport { FakeWidget } from './local';\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出',
+    );
+    expectW(
+      '仅 export * 正例',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: "export * from '@shared-ui/components/FakeWidget';\n",
+        [mobile]: goodWrapper,
+      }),
+      0,
+    );
+    // type-only 显式导出在运行时被擦除，不会遮蔽 `export *` 的值导出。
+    expectW(
+      'export * + 同名 type-only re-export 正例',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "export * from '@shared-ui/components/FakeWidget';\nexport type { FakeWidget } from '@shared-ui/components/FakeWidget';\n",
+        [mobile]: goodWrapper,
+      }),
+      0,
+    );
+    // 类型转发在运行时被擦除，不构成端内第二份实现，不得计入包装器预算。
+    expectW(
+      '类型转发不计入包装器预算',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "export { FakeWidget } from '@shared-ui/components/FakeWidget';\n" +
+          Array.from({ length: 10 }, (_, i) => `export type { T${i} } from '@shared-ui/components/FakeWidget';`).join(
+            '\n',
+          ) +
+          '\n',
+        [mobile]: goodWrapper,
+      }),
+      0,
+    );
+    // 合法薄别名：`export { L as W }` / `const W = NS.W` / namespace 解构都必须放行。
+    expectW(
+      '合法薄别名导出共享绑定',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "import { FakeWidget as SharedWidget } from '@shared-ui/components/FakeWidget';\nexport { SharedWidget as FakeWidget };\n",
+        [mobile]: goodWrapper,
+      }),
+      0,
+    );
+    expectW(
+      '合法 namespace 属性薄别名',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "import * as UI from '@shared-ui/components/FakeWidget';\nexport const FakeWidget = UI.FakeWidget;\n",
+        [mobile]: goodWrapper,
+      }),
+      0,
+    );
+    expectW(
+      '合法 namespace 解构',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]:
+          "import * as UI from '@shared-ui/components/FakeWidget';\nconst { FakeWidget } = UI;\nexport { FakeWidget };\n",
+        [mobile]: goodWrapper,
+      }),
+      0,
+    );
+
+    // 注册表自带的预算硬上限 / 缺字段不能变成跳过检查的后门。
+    expectW(
+      'wrapperBudget 超硬上限',
+      checkSharedUiWrappers(
+        { ...registry, components: [{ ...registry.components[0], wrapperBudget: { lines: 1000 } }] },
+        { [shared]: sharedText, [desktop]: goodWrapper, [mobile]: goodWrapper },
+      ),
+      1,
+      'wrapperBudget',
+    );
+    expectW(
+      '注册表条目缺 shared 字段',
+      checkSharedUiWrappers(
+        { ...registry, components: [{ name: 'FakeWidget', desktop, mobile }] },
+        { [desktop]: goodWrapper, [mobile]: goodWrapper },
+      ),
+      1,
+      '缺字段 shared',
+    );
+    // 薄包装器 + 大段说明注释：行/ token 预算只算代码，不能被注释顶爆。
+    expectW(
+      '长注释薄包装器（预算只算代码）',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: `/*\n${Array.from({ length: 80 }, () => 'lorem ipsum dolor sit amet').join('\n')}\n*/\n${goodWrapper}`,
+        [mobile]: goodWrapper,
+      }),
+      0,
+    );
+
+    expectW(
+      '超预算',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]:
+          "import { FakeWidget } from '@shared-ui/components/FakeWidget';\n" +
+          'export { FakeWidget };\n' +
+          Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`).join('\n') +
+          '\n',
+      }),
+      1,
+      '预算',
+    );
+
+    // R7-D 反抄：包装器把共享实现的 token 串整段抄回端内（预算内也要拦）。
+    const copyRegistry = { ...registry, components: [{ ...registry.components[0], copyRunTokens: 4 }] };
+    expectW(
+      '反抄（copyRunTokens=4）',
+      checkSharedUiWrappers(copyRegistry, {
+        [shared]:
+          'export function FakeWidget(a: number, b: number, c: number, d: number, e: number, f: number) { return a + b + c + d + e + f; }\n',
+        [desktop]:
+          "import { FakeWidget } from '@shared-ui/components/FakeWidget';\nexport { FakeWidget };\n" +
+          'const copied = (a: number, b: number, c: number, d: number, e: number, f: number) => a + b + c + d + e + f;\n',
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '内联旧实现',
+    );
+
+    // 小共享件（RaceHorse / DiffStat 一类）：固定阈值 40 形同虚设 ——
+    // 整份实现抄进包装器后公共 run 仍 < 40、预算也够。阈值必须随共享件规模收缩。
+    const smallShared = 'src/shared-ui/components/DiffStat.tsx';
+    const smallRegistry = {
+      version: 1,
+      root: SHARED_UI_DIR,
+      alias: SHARED_UI_ALIAS,
+      components: [
+        {
+          name: 'DiffStat',
+          shared: smallShared,
+          desktop: 'src/renderer/src/components/DiffStat.tsx',
+          mobile: 'mobile/src/components/DiffStat.tsx',
+          exports: ['DiffStat'],
+        },
+      ],
+    };
+    expectW(
+      '小共享件整份复制（默认阈值）',
+      checkSharedUiWrappers(smallRegistry, {
+        [smallShared]: 'export const DiffStat = (a: number, b: number) => a + b;\n',
+        'src/renderer/src/components/DiffStat.tsx':
+          "import { DiffStat } from '@shared-ui/components/DiffStat';\nexport { DiffStat };\nconst DiffStatCopy = (a: number, b: number) => a + b;\n",
+        'mobile/src/components/DiffStat.tsx': "export { DiffStat } from '@shared-ui/components/DiffStat';\n",
+      }),
+      1,
+      '内联旧实现',
+    );
+
+    // 注释垫高绕过：给共享件写一长段注释不能把派生阈值抬回默认 40。
+    expectW(
+      '小共享件 + 注释垫高阈值',
+      checkSharedUiWrappers(smallRegistry, {
+        [smallShared]:
+          '// ' + 'padding '.repeat(200) + '\nexport const DiffStat = (a: number, b: number) => a + b;\n',
+        'src/renderer/src/components/DiffStat.tsx':
+          "import { DiffStat } from '@shared-ui/components/DiffStat';\nexport { DiffStat };\nconst DiffStatCopy = (a: number, b: number) => a + b;\n",
+        'mobile/src/components/DiffStat.tsx': "export { DiffStat } from '@shared-ui/components/DiffStat';\n",
+      }),
+      1,
+      '内联旧实现',
+    );
+
+    // 注释切断 run：共享件注释插在参数列表中间不能把整份复制拆成两段短 run。
+    expectW(
+      '小共享件 + 注释切断 run',
+      checkSharedUiWrappers(smallRegistry, {
+        [smallShared]: 'export const DiffStat = (a: number, /*x*/ b: number) => a + b;\n',
+        'src/renderer/src/components/DiffStat.tsx':
+          "import { DiffStat } from '@shared-ui/components/DiffStat';\nexport { DiffStat };\nconst DiffStatCopy = (a: number, b: number) => a + b;\n",
+        'mobile/src/components/DiffStat.tsx': "export { DiffStat } from '@shared-ui/components/DiffStat';\n",
+      }),
+      1,
+      '内联旧实现',
+    );
+
+    // 行内 // 注释切碎：早前 stripCommentsForTokens 只剥整行注释，注释词进入
+    // token 流把公共 run 切到阈值以下（评审实证）。scanner 必须天然跳过注释。
+    expectW(
+      '小共享件 + 行内注释切碎复制',
+      checkSharedUiWrappers(smallRegistry, {
+        [smallShared]: 'export const DiffStat = (a: number, b: number) => a + b;\n',
+        'src/renderer/src/components/DiffStat.tsx':
+          "import { DiffStat } from '@shared-ui/components/DiffStat';\nexport { DiffStat };\n" +
+          'const DiffStatCopy = (a: number, // x\n b: number) => a + b;\n',
+        'mobile/src/components/DiffStat.tsx': "export { DiffStat } from '@shared-ui/components/DiffStat';\n",
+      }),
+      1,
+      '内联旧实现',
+    );
+    expectW(
+      'copyRunTokens 超硬上限',
+      checkSharedUiWrappers(
+        { ...registry, components: [{ ...registry.components[0], copyRunTokens: 100000 }] },
+        { [shared]: sharedText, [desktop]: goodWrapper, [mobile]: goodWrapper },
+      ),
+      1,
+      'copyRunTokens',
+    );
+
+    // 分层 fail-closed：注册表路径先规范化再判前缀，`..` 穿越必须当场报红。
+    expectW(
+      'shared 路径 .. 穿越',
+      checkSharedUiWrappers(
+        {
+          ...registry,
+          components: [
+            { ...registry.components[0], shared: 'src/shared-ui/components/../renderer/src/OldFakeWidget.tsx' },
+          ],
+        },
+        { [desktop]: goodWrapper, [mobile]: goodWrapper },
+      ),
+      1,
+      'shared 必须在',
+    );
+    expectW(
+      'desktop 路径 .. 穿越',
+      checkSharedUiWrappers(
+        { ...registry, components: [{ ...registry.components[0], desktop: 'src/renderer/../mobile/src/FakeWidget.tsx' }] },
+        { [shared]: sharedText, [mobile]: goodWrapper },
+      ),
+      1,
+      'desktop 包装器必须在',
+    );
+    expectW(
+      'mobile 路径 .. 穿越',
+      checkSharedUiWrappers(
+        {
+          ...registry,
+          components: [{ ...registry.components[0], mobile: 'mobile/src/../../src/renderer/src/FakeWidget.tsx' }],
+        },
+        { [shared]: sharedText, [desktop]: goodWrapper },
+      ),
+      1,
+      'mobile 包装器必须在',
+    );
+    expectW(
+      'shared 绝对路径',
+      checkSharedUiWrappers(
+        {
+          ...registry,
+          components: [{ ...registry.components[0], shared: '/repo/src/shared-ui/components/FakeWidget.tsx' }],
+        },
+        { [desktop]: goodWrapper, [mobile]: goodWrapper },
+      ),
+      1,
+      '路径非法',
+    );
+    // 注册表指向测试文件：R7-P 对 *.test.* 整体豁免，若允许注册就会带着
+    // electron/node 依赖通过 parity（评审 probe6）。
+    expectW(
+      'shared 指向测试文件',
+      checkSharedUiWrappers(
+        {
+          ...registry,
+          components: [{ ...registry.components[0], shared: 'src/shared-ui/components/FakeWidget.test.tsx' }],
+        },
+        { [desktop]: goodWrapper, [mobile]: goodWrapper },
+      ),
+      1,
+      '测试文件',
+    );
+    expectW(
+      'desktop 包装器指向测试文件',
+      checkSharedUiWrappers(
+        {
+          ...registry,
+          components: [{ ...registry.components[0], desktop: 'src/renderer/src/components/FakeWidget.test.tsx' }],
+        },
+        { [shared]: sharedText, [mobile]: goodWrapper },
+      ),
+      1,
+      '测试文件',
+    );
+    expectW(
+      'mobile 包装器指向测试文件',
+      checkSharedUiWrappers(
+        {
+          ...registry,
+          components: [{ ...registry.components[0], mobile: 'mobile/src/components/FakeWidget.test.tsx' }],
+        },
+        { [shared]: sharedText, [desktop]: goodWrapper },
+      ),
+      1,
+      '测试文件',
+    );
+
+    expectW(
+      '共享文件缺失',
+      checkSharedUiWrappers(registry, { [desktop]: goodWrapper, [mobile]: goodWrapper }),
+      1,
+      '共享文件不存在',
+    );
+    expectW(
+      '包装器文件缺失',
+      checkSharedUiWrappers(registry, { [shared]: sharedText, [desktop]: goodWrapper }),
+      1,
+      '包装器不存在',
+    );
+    expectW(
+      '共享文件未导出注册名',
+      checkSharedUiWrappers(registry, {
+        [shared]: 'export const Other = 1;\n',
+        [desktop]: goodWrapper,
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出命名导出',
+    );
+    // default 导出语义：`export default function W(){}` 运行时只导出 default，
+    // 局部名 W **不是**具名导出（评审实证：exports:["W"] + 包装器 export { W }
+    // 被放行，而 exports:["default"] 反而报错）。
+    const defaultRegistry = { ...registry, components: [{ ...registry.components[0], exports: ['default'] }] };
+    const defaultWrapper = "export { default } from '@shared-ui/components/FakeWidget';\n";
+    expectW(
+      'default 导出被当成具名导出（运行时不存在）',
+      checkSharedUiWrappers(registry, {
+        [shared]: 'export default function FakeWidget() { return null; }\n',
+        [desktop]: "export { FakeWidget } from '@shared-ui/components/FakeWidget';\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出命名导出',
+    );
+    expectW(
+      'export default function + exports:["default"] 正例',
+      checkSharedUiWrappers(defaultRegistry, {
+        [shared]: 'export default function FakeWidget() { return null; }\n',
+        [desktop]: defaultWrapper,
+        [mobile]: defaultWrapper,
+      }),
+      0,
+    );
+    expectW(
+      '匿名 export default function + exports:["default"] 正例',
+      checkSharedUiWrappers(defaultRegistry, {
+        [shared]: 'export default function () { return null; }\n',
+        [desktop]: defaultWrapper,
+        [mobile]: defaultWrapper,
+      }),
+      0,
+    );
+    expectW(
+      'export default class + exports:["default"] 正例',
+      checkSharedUiWrappers(defaultRegistry, {
+        [shared]: 'export default class FakeWidget { render() { return null; } }\n',
+        [desktop]: defaultWrapper,
+        [mobile]: defaultWrapper,
+      }),
+      0,
+    );
+    expectW(
+      '包装器 export default function 不算导出注册名',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: 'export default function FakeWidget() { return null; }\n',
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未',
+    );
+    expectW(
+      'exports 非法（空数组不能跳过校验）',
+      checkSharedUiWrappers(
+        { ...registry, components: [{ ...registry.components[0], exports: [] }] },
+        { [shared]: sharedText, [desktop]: goodWrapper, [mobile]: goodWrapper },
+      ),
+      1,
+      'exports',
+    );
+    expectW(
+      '未登记共享组件',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: goodWrapper,
+        [mobile]: goodWrapper,
+        'src/shared-ui/components/Unregistered.tsx': 'export const X = 1;\n',
+      }),
+      1,
+      '未在',
+    );
+    expectW('注册表结构非法', checkSharedUiWrappers({ version: 2 }, {}), 1, '结构非法');
+
+    // 包装器 import 目标穿越：规范化后不等于登记的共享文件 → 视为未 import。
+    expectW(
+      '包装器 import 目标 @shared-ui/.. 穿越',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: "import { FakeWidget } from '@shared-ui/../renderer/src/Old';\nexport { FakeWidget };\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未 import',
+    );
+
+    // ---- 公开导出面（评审 major）：exports 只覆盖共享导出名，而消费点实际 import
+    // 的是公开别名与 default。以下四条分别验证「公开名/default 解析到共享壳」与
+    // 「共享壳在、公开名/default 仍是端内旧实现」。
+    const publicRegistry = {
+      ...registry,
+      components: [
+        {
+          ...registry.components[0],
+          publicExports: { PublicWidget: 'FakeWidget' },
+          defaultExport: 'FakeWidget',
+          adapter: { desktop: 'memo 适配器', mobile: 'memo 适配器' },
+        },
+      ],
+    };
+    const publicGoodWrapper =
+      "import { memo } from 'react';\n" +
+      "import { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\n" +
+      'export const FakeWidget = memo(function FakeWidget() { return <Base />; });\n' +
+      'export const PublicWidget = memo(function PublicWidget() { return <Base />; });\n' +
+      'export default FakeWidget;\n';
+    expectW(
+      '公开别名 + default 解析到共享壳 正例',
+      checkSharedUiWrappers(publicRegistry, {
+        [shared]: sharedText,
+        [desktop]: publicGoodWrapper,
+        [mobile]: publicGoodWrapper,
+      }),
+      0,
+    );
+    expectW(
+      '公开别名内联端内旧实现',
+      checkSharedUiWrappers(publicRegistry, {
+        [shared]: sharedText,
+        [desktop]: publicGoodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\n" +
+          "import { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\n" +
+          'export const FakeWidget = memo(function FakeWidget() { return <Base />; });\n' +
+          'export const PublicWidget = () => <span>legacy</span>;\n' +
+          'export default FakeWidget;\n',
+      }),
+      1,
+      '未导出公开别名',
+    );
+    expectW(
+      'default 内联端内旧实现',
+      checkSharedUiWrappers(publicRegistry, {
+        [shared]: sharedText,
+        [desktop]: publicGoodWrapper,
+        [mobile]:
+          "import { memo } from 'react';\n" +
+          "import { FakeWidget as Base } from '@shared-ui/components/FakeWidget';\n" +
+          'export const FakeWidget = memo(function FakeWidget() { return <Base />; });\n' +
+          'export const PublicWidget = memo(function PublicWidget() { return <Base />; });\n' +
+          'const Legacy = () => <span>legacy</span>;\n' +
+          'export default Legacy;\n',
+      }),
+      1,
+      '未导出 default',
+    );
+    expectW(
+      'publicExports 指向未登记共享导出',
+      checkSharedUiWrappers(
+        {
+          ...registry,
+          components: [
+            {
+              ...registry.components[0],
+              publicExports: { PublicWidget: 'Missing' },
+              // default 合法登记，避免「未登记的额外导出 default」级联噪音；
+              // 本用例只验证 publicExports 指向未登记共享导出。
+              defaultExport: 'FakeWidget',
+              adapter: { desktop: 'memo 适配器', mobile: 'memo 适配器' },
+            },
+          ],
+        },
+        { [shared]: sharedText, [desktop]: publicGoodWrapper, [mobile]: publicGoodWrapper },
+      ),
+      1,
+      '指向未登记的共享导出',
+    );
+
+    // 公开别名/default 必须渲染**登记的那个**共享导出，不能拿同文件另一个导出顶替。
+    {
+      const twoExportShared = 'export function A() { return null; }\nexport function B() { return null; }\n';
+      const twoRegistry = {
+        ...registry,
+        components: [
+          {
+            ...registry.components[0],
+            name: 'A',
+            exports: ['A'],
+            publicExports: { PublicA: 'A' },
+            defaultExport: 'A',
+            adapter: { desktop: 'memo 适配器', mobile: 'memo 适配器' },
+          },
+        ],
+      };
+      const wrongSharedRef =
+        "import { memo } from 'react';\n" +
+        "import { A, B } from '@shared-ui/components/FakeWidget';\n" +
+        'export { A };\n' +
+        'export const PublicA = memo(function PublicA() { return <B />; });\n' +
+        'export default PublicA;\n';
+      expectW(
+        '公开别名渲染另一个共享导出',
+        checkSharedUiWrappers(twoRegistry, {
+          [shared]: twoExportShared,
+          [desktop]: wrongSharedRef,
+          [mobile]: wrongSharedRef,
+        }),
+        4,
+        '未导出公开别名',
+      );
+    }
+    // 共享文件只有 type-only 导出：运行时没有组件，registry 不得把它当值导出。
+    expectW(
+      '共享文件只有 type-only 导出',
+      checkSharedUiWrappers(registry, {
+        [shared]: 'export interface FakeWidget { a: string }\n',
+        [desktop]: goodWrapper,
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未导出命名导出',
+    );
+    // 包装器额外导出未登记的值：可能是「共享件在 + 端内旧实现」。
+    expectW(
+      '包装器存在未登记的额外导出',
+      checkSharedUiWrappers(registry, {
+        [shared]: sharedText,
+        [desktop]: "export { FakeWidget } from '@shared-ui/components/FakeWidget';\nexport const Legacy = () => null;\n",
+        [mobile]: goodWrapper,
+      }),
+      1,
+      '未登记的额外导出',
+    );
+    // extraExports 不是「导出名白名单」：同名端内实现必须红，从共享层转发必须绿
+    // （评审 major：契约 202 的半迁移藏在 extraExports 里）。
+    {
+      const extraRegistry = {
+        ...registry,
+        components: [{ ...registry.components[0], extraExports: ['changeStatCh'] }],
+      };
+      expectW(
+        'extraExports 反例（同名端内本地实现）',
+        checkSharedUiWrappers(extraRegistry, {
+          [shared]: sharedText,
+          [desktop]:
+            "export { FakeWidget } from '@shared-ui/components/FakeWidget';\nexport const changeStatCh = () => 1;\n",
+          [mobile]: goodWrapper,
+        }),
+        1,
+        '不是从共享层转发的值绑定',
+      );
+      expectW(
+        'extraExports 正例（从 @shared 转发）',
+        checkSharedUiWrappers(extraRegistry, {
+          [shared]: sharedText,
+          [desktop]:
+            "export { FakeWidget } from '@shared-ui/components/FakeWidget';\nexport { changeStatCh } from '@shared/changeStats';\n",
+          [mobile]: goodWrapper,
+        }),
+        0,
+      );
+    }
+
+    // 目录存在性：整个 shared-ui 被删掉时不能伪装成「没有未登记组件」而全绿。
+    expectW('shared-ui 目录缺失', checkSharedUiPresence({ sharedUiDir: false, componentsDir: false }), 2);
+    expectW('shared-ui 目录存在', checkSharedUiPresence({ sharedUiDir: true, componentsDir: true }), 0);
+  }
+
+  // ---- R7-C 接线（逐条反例；每条单独断言，覆盖全部接线点）
+  let r7cChecked = 0;
+  let r7cGoodChecked = 0;
+  {
+    const base = {
+      'electron.vite.config.ts':
+        "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+        "export default defineConfig({\n  renderer: { resolve: { alias: { '@shared-ui': resolve('src/shared-ui') } } },\n});\n",
+      'mobile/vite.config.ts':
+        "import { defineConfig } from 'vite';\nimport { fileURLToPath, URL } from 'node:url';\n" +
+        "const SHARED_UI_DIR = fileURLToPath(new URL('../src/shared-ui', import.meta.url));\n" +
+        "export default defineConfig({\n" +
+        "  resolve: { alias: { '@shared-ui': SHARED_UI_DIR }, dedupe: ['react', 'react-dom', 'lucide-react'] },\n});\n",
+      'vitest.config.ts':
+        "import { resolve } from 'node:path';\nimport { defineConfig } from 'vitest/config';\n" +
+        "export default defineConfig({\n" +
+        "  resolve: { alias: { '@shared-ui': resolve('src/shared-ui') }, dedupe: ['react', 'react-dom', 'lucide-react'] },\n});\n",
+      'tailwind.config.js':
+        "export default { content: ['./src/renderer/src/**/*.{ts,tsx}', './src/shared-ui/**/*.{ts,tsx}'] };\n",
+      'mobile/tailwind.config.ts':
+        "export default { content: ['./src/**/*.{ts,tsx}', '../src/shared-ui/**/*.{ts,tsx}'] };\n",
+      'tsconfig.web.json': JSON.stringify({
+        compilerOptions: { paths: { '@shared-ui/*': ['./src/shared-ui/*'] } },
+        include: ['src/renderer/src/**/*', 'src/shared-ui/**/*'],
+      }),
+      'mobile/tsconfig.json': JSON.stringify({
+        compilerOptions: { paths: { '@shared-ui/*': ['../src/shared-ui/*'] } },
+        include: ['src'],
+      }),
+      // hooks-guard 的真实写法是 join(PKG_ROOT, 'src', 'shared-ui')，必须能被结构化解析。
+      // PKG_ROOT 的真实初始化 `join(import.meta.dirname, '..')` 必须能静态求值到仓库根
+      // （scripts/ 的上一级）；名字本身不再放行。
+      'scripts/hooks-guard.mjs':
+        "const PKG_ROOT = join(import.meta.dirname, '..');\n" +
+        "const ROOTS = [\n  join(PKG_ROOT, 'src', 'renderer', 'src'),\n  join(PKG_ROOT, 'mobile', 'src'),\n  join(PKG_ROOT, 'src', 'shared-ui'),\n];\n",
+      'scripts/ui-guard.mjs':
+        "const SCAN_ROOTS = ['src/renderer/src', 'src/shared-ui'];\n" +
+        "const U2_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];\n" +
+        "const U3_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];\n" +
+        "const U4_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];\n",
+      'scripts/coverage-guard.mjs':
+        "const PARTITIONS = [\n" +
+        "  { key: 'src/main', test: (f) => f.startsWith('src/main/') },\n" +
+        "  { key: 'src/shared-ui', test: (f) => f.startsWith('src/shared-ui/') },\n" +
+        "];\n",
+      'scripts/mobile-guard.mjs': "export const MOBILE_INPUT_DIRS = ['mobile/src', 'src/shared', 'src/shared-ui'];\n",
+      'test/fadeMasks.parity.test.ts': "const SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared', 'src/shared-ui'];\n",
+      // R7 自身扫描根：真实值是 ['src','mobile/src']，src 覆盖 src/shared-ui。
+      'scripts/check-reuse.mjs': "const SCAN_ROOTS = ['src', 'mobile/src'];\n",
+      'package.json': JSON.stringify({
+        scripts: {
+          'typecheck:web':
+            'tsc --noEmit -p tsconfig.web.json && node scripts/hooks-guard.mjs && node scripts/check-reuse.mjs && node scripts/ui-guard.mjs',
+        },
+      }),
+      'scripts/run-gates.mjs':
+        "const GATES = {\n" +
+        "  'reuse:selftest': { label: 'x', cmd: process.execPath, args: ['scripts/check-reuse.mjs', '--selftest'] },\n" +
+        "};\n" +
+        "const AGGREGATES = {\n" +
+        "  'ci-static': ['typecheck', 'reuse:selftest'],\n" +
+        "};\n",
+    };
+    const expectC = (label, violations, needle) => {
+      r7cChecked += 1;
+      if (violations.length !== 1 || !violations[0].includes(needle)) {
+        failures.push(
+          `R7-C ${label} 应命中 1 条（含「${needle}」），实际 ${violations.length} 条：\n${violations.join('\n')}`,
+        );
+      }
+    };
+    const wiringGood = checkSharedUiWiring(base);
+    r7cChecked += 1;
+    r7cGoodChecked += 1;
+    if (wiringGood.length) failures.push(`R7-C 合成正例不应报错：\n${wiringGood.join('\n')}`);
+
+    // electron.vite：alias 缺失 / 指向近似路径 shared-ui-old
+    expectC(
+      'electron 缺 alias',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { defineConfig } from 'electron-vite';\nexport default defineConfig({\n  renderer: {},\n});\n",
+      }),
+      'electron.vite',
+    );
+    expectC(
+      'electron alias 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+          "export default defineConfig({\n  renderer: { resolve: { alias: { '@shared-ui': resolve('src/shared-ui-old') } } },\n});\n",
+      }),
+      '未精确指向',
+    );
+    expectC(
+      'electron 缺 renderer 段',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { defineConfig } from 'electron-vite';\nexport default defineConfig({ main: {} });\n",
+      }),
+      '缺少 renderer',
+    );
+    // alias 组合求值：resolve('src/shared-ui', '../shared-ui-old') 实际得到 old，
+    // 只看「出现过精确字面量」会放行（评审实证）。
+    expectC(
+      'electron alias resolve 组合穿越',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+          "export default defineConfig({ renderer: { resolve: { alias: { '@shared-ui': resolve('src/shared-ui', '../shared-ui-old') } } } });\n",
+      }),
+      '未精确指向',
+    );
+    // 规范化后绕回 shared-ui：最终路径看似正确，但路径里夹着 `..`，审计不可信。
+    expectC(
+      'electron alias resolve 经 .. 绕回 shared-ui',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { resolve } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+          "export default defineConfig({ renderer: { resolve: { alias: { '@shared-ui': resolve('src/shared-ui', '..', 'shared-ui') } } } });\n",
+      }),
+      '未精确指向',
+    );
+
+    // mobile vite：alias 缺失 / 近似路径；dedupe 缺失
+    expectC(
+      'mobile vite 缺 alias',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/vite.config.ts':
+          "import { defineConfig } from 'vite';\nexport default defineConfig({ resolve: { dedupe: ['react', 'react-dom', 'lucide-react'] } });\n",
+      }),
+      'mobile vite',
+    );
+    expectC(
+      'mobile vite alias 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/vite.config.ts':
+          "import { defineConfig } from 'vite';\nexport default defineConfig({ resolve: { alias: { '@shared-ui': '/repo/src/shared-ui-old' }, dedupe: ['react', 'react-dom', 'lucide-react'] } });\n",
+      }),
+      '未精确指向',
+    );
+    expectC(
+      'mobile vite alias URL 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/vite.config.ts':
+          "import { defineConfig } from 'vite';\nimport { fileURLToPath, URL } from 'node:url';\n" +
+          "const SHARED_UI_DIR = fileURLToPath(new URL('../src/shared-ui-old', import.meta.url));\n" +
+          "export default defineConfig({ resolve: { alias: { '@shared-ui': SHARED_UI_DIR }, dedupe: ['react', 'react-dom', 'lucide-react'] } });\n",
+      }),
+      '未精确指向',
+    );
+    expectC(
+      'mobile vite 缺 dedupe',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/vite.config.ts':
+          "import { resolve } from 'node:path';\nimport { defineConfig } from 'vite';\nexport default defineConfig({ resolve: { alias: { '@shared-ui': resolve('src/shared-ui') } } });\n",
+      }),
+      'dedupe',
+    );
+
+    // vitest：alias 缺失 / 近似路径；dedupe 缺失
+    expectC(
+      'vitest 缺 alias',
+      checkSharedUiWiring({
+        ...base,
+        'vitest.config.ts':
+          "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ resolve: { dedupe: ['react', 'react-dom', 'lucide-react'] } });\n",
+      }),
+      'vitest',
+    );
+    expectC(
+      'vitest alias 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'vitest.config.ts':
+          "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ resolve: { alias: { '@shared-ui': '/repo/src/shared-ui-old' }, dedupe: ['react', 'react-dom', 'lucide-react'] } });\n",
+      }),
+      '未精确指向',
+    );
+    expectC(
+      'vitest 缺 dedupe',
+      checkSharedUiWiring({
+        ...base,
+        'vitest.config.ts':
+          "import { resolve } from 'node:path';\nimport { defineConfig } from 'vitest/config';\nexport default defineConfig({ resolve: { alias: { '@shared-ui': resolve('src/shared-ui') } } });\n",
+      }),
+      'dedupe',
+    );
+
+    // tailwind：桌面缺 content / 桌面近似路径 / 手机近似路径
+    expectC(
+      '桌面 tailwind 缺 content',
+      checkSharedUiWiring({
+        ...base,
+        'tailwind.config.js': "export default { content: ['./src/renderer/src/**/*.{ts,tsx}'] };\n",
+      }),
+      'content',
+    );
+    expectC(
+      '桌面 tailwind content 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'tailwind.config.js':
+          "export default { content: ['./src/renderer/src/**/*.{ts,tsx}', './src/shared-ui-old/**/*.{ts,tsx}'] };\n",
+      }),
+      'content',
+    );
+    expectC(
+      '手机 tailwind content 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/tailwind.config.ts':
+          "export default { content: ['./src/**/*.{ts,tsx}', '../src/shared-ui-old/**/*.{ts,tsx}'] };\n",
+      }),
+      'content',
+    );
+    // 近似路径的另一种写法：前缀看似正确，实际经 `..` 跳到别处。
+    expectC(
+      '桌面 tailwind content 经 .. 跳到 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'tailwind.config.js':
+          "export default { content: ['./src/renderer/src/**/*.{ts,tsx}', './src/shared-ui/../shared-ui-old/**/*.{ts,tsx}'] };\n",
+      }),
+      'content',
+    );
+    expectC(
+      '手机 tailwind content 经 .. 跳到 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/tailwind.config.ts':
+          "export default { content: ['./src/**/*.{ts,tsx}', '../src/shared-ui/../shared-ui-old/**/*.{ts,tsx}'] };\n",
+      }),
+      'content',
+    );
+    // 规范化后绕回 shared-ui：最终路径正确，但 `..` 必须当场拒绝（否则
+    // 「删掉路径里的 .. 判据」这个变异在自检里看不出来）。
+    expectC(
+      '桌面 tailwind content 经 .. 绕回 shared-ui',
+      checkSharedUiWiring({
+        ...base,
+        'tailwind.config.js':
+          "export default { content: ['./src/renderer/src/**/*.{ts,tsx}', './src/shared-ui/../shared-ui/**/*.{ts,tsx}'] };\n",
+      }),
+      'content',
+    );
+    // 路径正确、也含 `**`，但扩展名不覆盖 `.tsx`：组件类名不会被 Tailwind 收集。
+    expectC(
+      '桌面 tailwind content 只扫 md',
+      checkSharedUiWiring({
+        ...base,
+        'tailwind.config.js':
+          "export default { content: ['./src/renderer/src/**/*.{ts,tsx}', './src/shared-ui/**/*.md'] };\n",
+      }),
+      'content',
+    );
+
+    // tsconfig：paths 缺失 / 近似路径 / include 缺失 / 非法 JSON
+    expectC(
+      'tsconfig.web 缺 paths',
+      checkSharedUiWiring({
+        ...base,
+        'tsconfig.web.json': JSON.stringify({
+          compilerOptions: { paths: {} },
+          include: ['src/renderer/src/**/*', 'src/shared-ui/**/*'],
+        }),
+      }),
+      'tsconfig.web.json',
+    );
+    expectC(
+      'tsconfig.web paths 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'tsconfig.web.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['./src/shared-ui-old/*'] } },
+          include: ['src/renderer/src/**/*', 'src/shared-ui/**/*'],
+        }),
+      }),
+      'tsconfig.web.json',
+    );
+    expectC(
+      'tsconfig.web include 缺失',
+      checkSharedUiWiring({
+        ...base,
+        'tsconfig.web.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['./src/shared-ui/*'] } },
+          include: ['src/renderer/src/**/*'],
+        }),
+      }),
+      'include',
+    );
+    expectC(
+      'tsconfig.web include 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'tsconfig.web.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['./src/shared-ui/*'] } },
+          include: ['src/renderer/src/**/*', 'src/shared-ui-old/**/*'],
+        }),
+      }),
+      'include',
+    );
+    expectC(
+      'tsconfig.web include 经 .. 跳到 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'tsconfig.web.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['./src/shared-ui/*'] } },
+          include: ['src/renderer/src/**/*', 'src/shared-ui/../shared-ui-old/**/*'],
+        }),
+      }),
+      'include',
+    );
+    // 只覆盖子路径：`.tsx` 组件不在 tsc program 内（构建期可能靠 import 侥幸通过，
+    // 但未被 import 的共享文件完全漏检）。
+    expectC(
+      'tsconfig.web include 只覆盖子路径',
+      checkSharedUiWiring({
+        ...base,
+        'tsconfig.web.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['./src/shared-ui/*'] } },
+          include: ['src/renderer/src/**/*', 'src/shared-ui/foo'],
+        }),
+      }),
+      'include',
+    );
+    // TS 按数组顺序取第一条映射：第一条指向 old 时，后面再写正确的也没用。
+    expectC(
+      'tsconfig.web paths 首条指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'tsconfig.web.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['./src/shared-ui-old/*', './src/shared-ui/*'] } },
+          include: ['src/renderer/src/**/*', 'src/shared-ui/**/*'],
+        }),
+      }),
+      'tsconfig.web.json',
+    );
+    expectC(
+      'mobile tsconfig paths 首条指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/tsconfig.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['../src/shared-ui-old/*', '../src/shared-ui/*'] } },
+          include: ['src'],
+        }),
+      }),
+      'mobile/tsconfig.json',
+    );
+    expectC(
+      'tsconfig.web 非法 JSON',
+      checkSharedUiWiring({ ...base, 'tsconfig.web.json': '{' }),
+      '不是合法 JSON',
+    );
+    expectC(
+      'mobile tsconfig paths 指向 shared-ui-old',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/tsconfig.json': JSON.stringify({
+          compilerOptions: { paths: { '@shared-ui/*': ['../src/shared-ui-old/*'] } },
+          include: ['src'],
+        }),
+      }),
+      'mobile/tsconfig.json',
+    );
+    expectC(
+      'mobile tsconfig 缺 paths',
+      checkSharedUiWiring({
+        ...base,
+        'mobile/tsconfig.json': JSON.stringify({ compilerOptions: { paths: {} }, include: ['src'] }),
+      }),
+      'mobile/tsconfig.json',
+    );
+
+    // 各守卫扫描根：删掉接线、只留注释也必须报红（AST 结构判定）。
+    expectC(
+      'hooks-guard ROOTS 缺 shared-ui',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/hooks-guard.mjs':
+          "// 注释里的 src/shared-ui 不算接线\nconst ROOTS = [join(PKG_ROOT, 'src', 'renderer', 'src'), join(PKG_ROOT, 'mobile', 'src')];\n",
+      }),
+      'hooks-guard',
+    );
+    expectC(
+      'ui-guard 少接 U3 扫描根',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/ui-guard.mjs':
+          "const SCAN_ROOTS = ['src/renderer/src', 'src/shared-ui'];\n" +
+          "const U2_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];\n" +
+          "const U3_SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];\n" +
+          "const U4_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];\n",
+      }),
+      'U3_SCAN_ROOTS',
+    );
+    expectC(
+      'coverage-guard 缺 shared-ui 分区',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/coverage-guard.mjs':
+          "// 注释里提到 src/shared-ui 不应被当成接线（src/shared-ui/ 也不行）\n" +
+          "const PARTITIONS = [\n" +
+          "  { key: 'src/main', test: (f) => f.startsWith('src/main/') },\n" +
+          "];\n",
+      }),
+      'coverage-guard',
+    );
+    // 分区条目在、key 也对，但 test 里的 `src/shared-ui/` 只出现在注释中：
+    // 子串判据会放行，结构化判据必须报红。
+    expectC(
+      'coverage-guard 分区 test 仅注释含前缀',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/coverage-guard.mjs':
+          "const PARTITIONS = [\n" +
+          "  { key: 'src/shared-ui', test: (f) => { /* src/shared-ui/ */ return false; } },\n" +
+          "];\n",
+      }),
+      'startsWith',
+    );
+    expectC(
+      'mobile-guard 输入目录缺 shared-ui',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/mobile-guard.mjs':
+          "// src/shared-ui 注释不算接线\nexport const MOBILE_INPUT_DIRS = ['mobile/src', 'src/shared'];\n",
+      }),
+      'mobile-guard',
+    );
+    expectC(
+      'fadeMasks 扫描根缺 shared-ui',
+      checkSharedUiWiring({
+        ...base,
+        'test/fadeMasks.parity.test.ts':
+          "// src/shared-ui 注释不算接线\nconst SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared'];\n",
+      }),
+      'fadeMasks',
+    );
+    // R7 自身的扫描根被收窄时，R7-P 会静默不再扫描 shared-ui，其余检查仍绿。
+    expectC(
+      'check-reuse 自身 SCAN_ROOTS 收窄',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/check-reuse.mjs': "const SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];\n",
+      }),
+      'SCAN_ROOTS',
+    );
+
+    // 结构诱饵（评审阻断）：重复键取最后一条、函数内诱饵数组、不可达 test、bogus join 首参。
+    expectC(
+      'electron alias 重复键（最后一条指向 shared-ui-old）',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { defineConfig } from 'electron-vite';\n" +
+          "export default defineConfig({ renderer: { resolve: { alias: { '@shared-ui': resolve('src/shared-ui'), '@shared-ui': resolve('src/shared-ui-old') } } } });\n",
+      }),
+      '重复键',
+    );
+    expectC(
+      'electron renderer 重复键（最后一条为空）',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { defineConfig } from 'electron-vite';\n" +
+          "export default defineConfig({ renderer: { resolve: { alias: { '@shared-ui': resolve('src/shared-ui') } } }, renderer: {} });\n",
+      }),
+      '重复键',
+    );
+    expectC(
+      'hooks-guard 函数内诱饵 ROOTS',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/hooks-guard.mjs':
+          "const PKG_ROOT = join(import.meta.dirname, '..');\n" +
+          "function unused() { const ROOTS = [join(PKG_ROOT, 'src', 'shared-ui')]; }\nconst ROOTS = ['src/renderer/src'];\n",
+      }),
+      'hooks-guard',
+    );
+    expectC(
+      'hooks-guard join 首参不是仓库根',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/hooks-guard.mjs': "const ROOTS = [join('/nonexistent', 'src', 'shared-ui')];\n",
+      }),
+      'hooks-guard',
+    );
+    expectC(
+      'hooks-guard join 首参为变量',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/hooks-guard.mjs': "const ROOTS = [join(SOME_VAR, 'src', 'shared-ui')];\n",
+      }),
+      'hooks-guard',
+    );
+    // PKG_ROOT / ROOT 不再按名字放行：必须回溯**唯一顶层**初始化表达式并静态求值到
+    // 仓库根。以下三种绕过在早前判据下全部判绿（评审阻断）。
+    expectC(
+      'hooks-guard ROOT 初始化为 /nonexistent',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/hooks-guard.mjs':
+          "const ROOT = '/nonexistent';\nconst ROOTS = [join(ROOT, 'src', 'shared-ui')];\n",
+      }),
+      'hooks-guard',
+    );
+    expectC(
+      'hooks-guard PKG_ROOT 指向仓库外',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/hooks-guard.mjs':
+          "const PKG_ROOT = '/somewhere-else';\nconst ROOTS = [join(PKG_ROOT, 'src', 'shared-ui')];\n",
+      }),
+      'hooks-guard',
+    );
+    expectC(
+      'electron alias join(ROOT) 且 ROOT 求值越出仓库根',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { join } from 'node:path';\nimport { defineConfig } from 'electron-vite';\n" +
+          "const ROOT = join(import.meta.dirname, '..', '..');\n" +
+          "export default defineConfig({ renderer: { resolve: { alias: { '@shared-ui': join(ROOT, 'src', 'shared-ui') } } } });\n",
+      }),
+      '未精确指向',
+    );
+    // 等价真实写法必须放行（`path.resolve(fileURLToPath(new URL('..', import.meta.url)))`
+    // 见 scripts/coverage-guard.mjs；`join(__dirname, '..')` 见 test/*.test.ts）。
+    for (const [label, rootDecl] of [
+      ['path.resolve + fileURLToPath + URL', "const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));\n"],
+      ['join(__dirname, ..)', "const ROOT = join(__dirname, '..');\n"],
+    ]) {
+      r7cGoodChecked += 1;
+      const rootFormGood = checkSharedUiWiring({
+        ...base,
+        'scripts/hooks-guard.mjs':
+          rootDecl + "const ROOTS = [join(ROOT, 'src', 'renderer', 'src'), join(ROOT, 'src', 'shared-ui')];\n",
+      });
+      if (rootFormGood.length) {
+        failures.push(`R7-C 仓库根等价写法正例不应报错（${label}）：\n${rootFormGood.join('\n')}`);
+      }
+    }
+    // 常量诱饵：函数内同名声明不得满足结构判据；同名多声明 fail-closed。
+    expectC(
+      'electron alias 常量诱饵（函数内同名声明）',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { defineConfig } from 'electron-vite';\n" +
+          "function unused() { const SHARED_UI_DIR = 'src/shared-ui'; }\n" +
+          "const SHARED_UI_DIR = 'src/shared-ui-old';\n" +
+          "export default defineConfig({ renderer: { resolve: { alias: { '@shared-ui': SHARED_UI_DIR } } } });\n",
+      }),
+      '未精确指向',
+    );
+    expectC(
+      'electron alias 常量同名多声明（fail-closed）',
+      checkSharedUiWiring({
+        ...base,
+        'electron.vite.config.ts':
+          "import { defineConfig } from 'electron-vite';\n" +
+          "const SHARED_UI_DIR = 'src/shared-ui';\n" +
+          "const SHARED_UI_DIR = 'src/shared-ui-old';\n" +
+          "export default defineConfig({ renderer: { resolve: { alias: { '@shared-ui': SHARED_UI_DIR } } } });\n",
+      }),
+      '未精确指向',
+    );
+    expectC(
+      'coverage-guard test 条件分支不可达',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/coverage-guard.mjs':
+          "const PARTITIONS = [\n  { key: 'src/shared-ui', test: (f) => { if (false) return f.startsWith('src/shared-ui/'); return false; } },\n];\n",
+      }),
+      'startsWith',
+    );
+    expectC(
+      'coverage-guard 重复 shared-ui 分区',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/coverage-guard.mjs':
+          "const PARTITIONS = [\n" +
+          "  { key: 'src/shared-ui', test: (f) => f.startsWith('src/shared-ui/') },\n" +
+          "  { key: 'src/shared-ui', test: (f) => f.startsWith('src/shared-ui/') },\n];\n",
+      }),
+      '重复',
+    );
+
+    // 门禁自身接线：typecheck:web / run-gates。
+    expectC(
+      'package.json typecheck:web 摘掉 check-reuse',
+      checkSharedUiWiring({
+        ...base,
+        'package.json': JSON.stringify({ scripts: { 'typecheck:web': 'tsc --noEmit && node scripts/ui-guard.mjs' } }),
+      }),
+      'package.json',
+    );
+    expectC(
+      'package.json 仅在注释里提到 check-reuse',
+      checkSharedUiWiring({
+        ...base,
+        'package.json': JSON.stringify({
+          scripts: { 'typecheck:web': 'tsc --noEmit && node scripts/ui-guard.mjs # scripts/check-reuse.mjs' },
+        }),
+      }),
+      'package.json',
+    );
+    expectC(
+      'package.json 缺 typecheck:web',
+      checkSharedUiWiring({ ...base, 'package.json': JSON.stringify({ scripts: {} }) }),
+      'package.json',
+    );
+    expectC(
+      'package.json 非法 JSON',
+      checkSharedUiWiring({ ...base, 'package.json': '{' }),
+      'package.json',
+    );
+    // 接线存在但运行模式不对：自检 / 只报不拦都不算「真实门禁」。
+    for (const [label, flag] of [
+      ['--selftest', '--selftest'],
+      ['--dupes', '--dupes'],
+      ['--parity', '--parity'],
+    ]) {
+      expectC(
+        `package.json typecheck:web 以 ${label} 运行 check-reuse`,
+        checkSharedUiWiring({
+          ...base,
+          'package.json': JSON.stringify({
+            scripts: { 'typecheck:web': `tsc --noEmit && node scripts/check-reuse.mjs ${flag}` },
+          }),
+        }),
+        '模式运行',
+      );
+    }
+    // 退出码被吞：`|| true` / `; true` / `| tee` 都会让门禁失败不再阻断编译。
+    for (const [label, tail] of [
+      ['|| true', ' || true'],
+      ['; true', '; true'],
+      ['| tee', ' | tee /tmp/x.log'],
+    ]) {
+      expectC(
+        `package.json typecheck:web 的 check-reuse 后接 ${label}`,
+        checkSharedUiWiring({
+          ...base,
+          'package.json': JSON.stringify({
+            scripts: { 'typecheck:web': `tsc --noEmit && node scripts/check-reuse.mjs${tail}` },
+          }),
+        }),
+        '退出码不传播',
+      );
+    }
+    // 运算符挪位：`A && B || true` 的 `||` 挂在 B 之后的段上，只检查 B 的后继运算符
+    // 会漏（评审实证 `false && B || true` 实际 exit 0）。按整条命令判定必须变红。
+    for (const [label, cmd] of [
+      [
+        'A && B || true',
+        'tsc --noEmit && node scripts/check-reuse.mjs && node scripts/ui-guard.mjs || true',
+      ],
+      ['A && B ; true', 'tsc --noEmit && node scripts/check-reuse.mjs ; true'],
+      [
+        'A && B && C || echo x',
+        'tsc --noEmit && node scripts/check-reuse.mjs && node scripts/ui-guard.mjs || echo x',
+      ],
+      // 换行在 sh 语义里是顺序执行（等价 `;`），退出码取最后一条：
+      // `node scripts/check-reuse.mjs\ntrue` 实际 exit 0（评审实证早前判绿）。
+      ['B\\ntrue（换行顺序执行）', 'node scripts/check-reuse.mjs\ntrue'],
+      ['A && B\\ntrue（换行顺序执行）', 'tsc --noEmit && node scripts/check-reuse.mjs\ntrue'],
+    ]) {
+      expectC(
+        `package.json typecheck:web 吞掉退出码（${label}）`,
+        checkSharedUiWiring({
+          ...base,
+          'package.json': JSON.stringify({ scripts: { 'typecheck:web': cmd } }),
+        }),
+        '退出码不传播',
+      );
+    }
+    // 多行脚本里 check-reuse 是**最后一条**命令 → 退出码可传播，不得误报。
+    r7cGoodChecked += 1;
+    const multilineGood = checkSharedUiWiring({
+      ...base,
+      'package.json': JSON.stringify({
+        scripts: { 'typecheck:web': 'tsc --noEmit\nnode scripts/check-reuse.mjs' },
+      }),
+    });
+    if (multilineGood.length) {
+      failures.push(`R7-C 多行脚本正例不应报错（check-reuse 为最后一条命令）：\n${multilineGood.join('\n')}`);
+    }
+    expectC(
+      'run-gates 缺 reuse:selftest 条目',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/run-gates.mjs':
+          "const GATES = {};\nconst AGGREGATES = { 'ci-static': ['typecheck', 'reuse:selftest'] };\n",
+      }),
+      'reuse:selftest',
+    );
+    expectC(
+      'run-gates ci-static 摘掉 reuse:selftest',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/run-gates.mjs':
+          "const GATES = {\n  'reuse:selftest': { cmd: process.execPath, args: ['scripts/check-reuse.mjs', '--selftest'] },\n};\n" +
+          "const AGGREGATES = { 'ci-static': ['typecheck'] };\n",
+      }),
+      'ci-static',
+    );
+    expectC(
+      'run-gates reuse:selftest 缺 --selftest',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/run-gates.mjs':
+          "const GATES = {\n  'reuse:selftest': { args: ['scripts/check-reuse.mjs'] },\n};\n" +
+          "const AGGREGATES = { 'ci-static': ['typecheck', 'reuse:selftest'] };\n",
+      }),
+      'reuse:selftest',
+    );
+    // cmd 被换成 /bin/true：条目与 args 都在，早前只看 args 会静默放行。
+    expectC(
+      'run-gates reuse:selftest cmd 不是 node',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/run-gates.mjs':
+          "const GATES = {\n  'reuse:selftest': { cmd: '/bin/true', args: ['scripts/check-reuse.mjs', '--selftest'] },\n};\n" +
+          "const AGGREGATES = { 'ci-static': ['typecheck', 'reuse:selftest'] };\n",
+      }),
+      'cmd',
+    );
+    // args 混入只报不拦的模式：自检退化成空转。
+    expectC(
+      'run-gates reuse:selftest args 混入 --parity',
+      checkSharedUiWiring({
+        ...base,
+        'scripts/run-gates.mjs':
+          "const GATES = {\n  'reuse:selftest': { cmd: process.execPath, args: ['scripts/check-reuse.mjs', '--selftest', '--parity'] },\n};\n" +
+          "const AGGREGATES = { 'ci-static': ['typecheck', 'reuse:selftest'] };\n",
+      }),
+      'args',
+    );
+
+    // 接线文件读不到 / 配置解析失败：fail-closed，不允许静默通过。
+    expectC(
+      '接线文件缺失（mobile-guard）',
+      checkSharedUiWiring({ ...base, 'scripts/mobile-guard.mjs': null }),
+      '无法读取',
+    );
+    expectC(
+      'electron.vite 无法解析 defineConfig',
+      checkSharedUiWiring({ ...base, 'electron.vite.config.ts': 'export default 1;\n' }),
+      '无法解析出 defineConfig',
+    );
+  }
+
+  // ---- R7 真实仓库接线 / 基础设施 / 主入口聚合
+  // 评审阻断：合成自检只喂样本，真实仓库里把 check-reuse 从 package.json 的
+  // typecheck:web 摘掉、或把 reuse:selftest 从 run-gates ci-static 摘掉，自检仍绿。
+  // 这里直接对真实文件跑一遍接线校验，并对主入口做结构断言。
+  let r7realChecked = 0;
+  {
+    const realWiring = checkSharedUiWiring(loadWiringFiles());
+    r7realChecked += 1;
+    if (realWiring.length) failures.push(`R7-C 真实仓库接线校验不应报错：\n${realWiring.join('\n')}`);
+
+    const dirExists = (rel) => {
+      try {
+        return statSync(join(PKG_ROOT, rel)).isDirectory();
+      } catch {
+        return false;
+      }
+    };
+    const realPresence = checkSharedUiPresence({
+      sharedUiDir: dirExists(SHARED_UI_DIR),
+      componentsDir: dirExists(`${SHARED_UI_DIR}/components`),
+    });
+    r7realChecked += 1;
+    if (realPresence.length) failures.push(`R7 真实仓库基础设施缺失：\n${realPresence.join('\n')}`);
+
+    const realRegistry = loadSharedUiRegistry();
+    r7realChecked += 1;
+    if (realRegistry.error) {
+      failures.push(`R7-W 真实仓库注册表不可用：${realRegistry.error}`);
+    } else {
+      const realWrappers = checkSharedUiWrappers(realRegistry.registry, loadSharedUiFiles(realRegistry.registry));
+      r7realChecked += 1;
+      if (realWrappers.length) failures.push(`R7-W 真实仓库包装器校验不应报错：\n${realWrappers.join('\n')}`);
+    }
+
+    // 主入口必须真的调用每一个子门禁：删掉任何一条聚合调用都要当场变红。
+    r7realChecked += 1;
+    try {
+      const selfText = readFileSync(join(PKG_ROOT, 'scripts/check-reuse.mjs'), 'utf8');
+      const mainProblems = mainAggregationProblems(selfText);
+      if (mainProblems.length) failures.push(`R7-C 主入口聚合不完整：\n${mainProblems.join('\n')}`);
+    } catch (err) {
+      failures.push(`R7-C 无法读取门禁自身源码做聚合校验：${err?.message ?? err}`);
+    }
+
+    // 聚合判据本身的可失败性自检：`void checkSharedUiWiring(...)` / 裸调用（丢弃
+    // 返回值）必须变红；正确 `violations.push(...)` 的正例必须全绿。
+    const mainSample = (tail) =>
+      'const isMain = true;\nif (isMain) {\n' +
+      '  const sources = loadSources();\n' +
+      '  const violations = checkSources(sources);\n' +
+      '  violations.push(...checkSharedUiPresence({}));\n' +
+      '  const { registry, error } = loadSharedUiRegistry();\n' +
+      '  if (error) violations.push(error);\n' +
+      '  else violations.push(...checkSharedUiWrappers(registry, loadSharedUiFiles(registry)));\n' +
+      `${tail}\n}\n`;
+    r7realChecked += 1;
+    const goodAggregation = mainAggregationProblems(
+      mainSample('  violations.push(...checkSharedUiWiring(loadWiringFiles()));'),
+    );
+    if (goodAggregation.length) {
+      failures.push(`R7-C 主入口聚合正例不应报错：\n${goodAggregation.join('\n')}`);
+    }
+    r7realChecked += 1;
+    const voidAggregation = mainAggregationProblems(mainSample('  void checkSharedUiWiring(loadWiringFiles());'));
+    if (!voidAggregation.some((p) => p.includes('checkSharedUiWiring'))) {
+      failures.push('R7-C 主入口聚合：void 调用（丢弃返回值）应被判为未并入 violations');
+    }
+    r7realChecked += 1;
+    const bareAggregation = mainAggregationProblems(mainSample('  checkSharedUiWiring(loadWiringFiles());'));
+    if (!bareAggregation.some((p) => p.includes('checkSharedUiWiring'))) {
+      failures.push('R7-C 主入口聚合：裸调用（丢弃返回值）应被判为未并入 violations');
+    }
+  }
+
+  // 自检用例数量下限：只打印计数而不校验，删掉整条反例仍然全绿（评审 minor）。
+  // 允许新增用例（>= 基线），不允许静默删减。反例与正例都必须有下限。
+  // 基线必须跟随**当前实际计数**上调（R7-P 74 / 正例 17 / R7-W 68 / R7-C 72 /
+  // 真实仓库 8）：留出余量等于给「删掉本轮新增锚点」开静默通道。
+  for (const [label, actual, minimum] of [
+    ['R7-P', r7pChecked, 74],
+    ['R7-P 正例', r7pGoodChecked, 17],
+    ['R7-D', r7dChecked, 6],
+    ['R7-D 正例', r7dGoodChecked, 3],
+    ['R7-W', r7wChecked, 68],
+    ['R7-C', r7cChecked, 72],
+    ['R7-C 正例', r7cGoodChecked, 4],
+    ['R7 真实仓库', r7realChecked, 8],
+  ]) {
+    if (actual < minimum) {
+      failures.push(`${label} 自检用例数量 ${actual} < 基线 ${minimum}（反例被删减，门禁可能已失去敏感度）`);
+    }
+  }
+
   if (failures.length) {
     console.error('check-reuse --selftest: FAIL');
     for (const f of failures) console.error(`  ${f}`);
     process.exit(1);
   }
   console.log(
-    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / R4 ${r4BadViolations.length} 条裸渲染命中 + 在册豁免缺注释 ${r4ExemptUnmarked.length} 条 / R5 ${r5BadViolations.length} 条手写回底胶囊命中 / R6 5 条合成 toolCallId 违例命中 / 正例 ${good.length + parityGood.length + 1 + r4Good.length + r5Good.length + 3} 条无误报）`,
+    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / R4 ${r4BadViolations.length} 条裸渲染命中 + 在册豁免缺注释 ${r4ExemptUnmarked.length} 条 / R5 ${r5BadViolations.length} 条手写回底胶囊命中 / R6 5 条合成 toolCallId 违例命中 / ` +
+      `R7-P ${r7pChecked} 条反例命中（相对逃逸 / @shared 穿越 / require·module.require·eval / Node 全局 __dirname·__filename·process·Buffer·global / globalThis 点·方括号 / 顶层副作用 setInterval·fetch·new Audio·static block·class 表达式·class heritage 值位置·纯方法链回调体·标准库同步回调位（JSON.parse·JSON.stringify·Object.groupBy·Array.fromAsync）与未知回调标识符·装饰器·enum·namespace·export default / electron / node 内置 / fixed / antigravity / title）+ ${r7pGoodChecked} 条正例无误报（含类型位置、interface heritage、局部同名绑定、纯方法链与合法相对导入、标准库回调白名单/本地纯函数）/ ` +
+      `R7-D ${r7dChecked} 条方向倒置命中（相对路径 / @shared 穿越 / require / preload / shared）+ ${r7dGoodChecked} 条正例无误报 / ` +
+      `R7-W ${r7wChecked} 项包装器判据（反例命中 + 公开别名/default 绑定身份 + default 导出语义 + 合法薄别名/star-only/类型转发正例：绑定身份 type-only·别名·本地旧实现·namespace 注释·export * 遮蔽 / 未导出 / 小件整份复制 / 预算硬上限 / 缺字段 / 三端 .. 穿越 / 目录缺失）/ ` +
+      `R7-C ${r7cChecked} 项接线判据（electron/mobile/vitest alias 组合求值、两处 tailwind 与两处 tsconfig 的 .. 穿越/首条映射、hooks/mobile/fadeMasks/coverage/ui 结构判定与重复键/诱饵数组/不可达 test/bogus join 首参、PKG_ROOT·ROOT 求值到仓库根、package.json 换行顺序执行与整条命令退出码传播、run-gates cmd/args、fail-closed）+ 真实仓库 ${r7realChecked} 项（接线/目录/注册表/主入口聚合与可失败性自检）/ R1-R6 正例 ${good.length + parityGood.length + 1 + r4Good.length + r5Good.length + r7pGoodChecked + r7dGoodChecked} 条无误报（R7 正例已计入各分项））`,
   );
 }
 
@@ -1115,6 +6768,27 @@ if (isMain) {
   } else {
     const sources = loadSources();
     const violations = checkSources(sources, { requireParityPairs: true });
+
+    // R7-W / R7-C：共享表现层包装器 parity 与接线。读不到注册表/配置即 fail-closed。
+    const dirExists = (rel) => {
+      try {
+        return statSync(join(PKG_ROOT, rel)).isDirectory();
+      } catch {
+        return false;
+      }
+    };
+    // 整个 shared-ui 目录被删掉时，loadSharedUiFiles 的「没有未登记组件」会伪装成全绿。
+    violations.push(
+      ...checkSharedUiPresence({
+        sharedUiDir: dirExists(SHARED_UI_DIR),
+        componentsDir: dirExists(`${SHARED_UI_DIR}/components`),
+      }),
+    );
+    const { registry, error: registryError } = loadSharedUiRegistry();
+    if (registryError) violations.push(registryError);
+    else violations.push(...checkSharedUiWrappers(registry, loadSharedUiFiles(registry)));
+    violations.push(...checkSharedUiWiring(loadWiringFiles()));
+
     if (violations.length) {
       console.error(`check-reuse: 发现 ${violations.length} 处复用违规：`);
       for (const v of violations) console.error(`  ${v}`);
@@ -1124,7 +6798,7 @@ if (isMain) {
     // 覆盖面进摘要：只写「已登记 N 条分叉」会讓人以为 R3 管着全部声明。
     const skipped = parityStats.groups.reduce((n, g) => n + g.projOnly.length + g.canonOnly.length, 0);
     console.log(
-      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ R4 markdown 唯一渲染壳：在册豁免 ${R4_EXEMPTIONS.length} 处 / R5 回底胶囊唯一实现：${R5_UNIQUE_IMPL.size} 处在册 / R6 合成 toolCallId 唯一性 / 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
+      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ R4 markdown 唯一渲染壳：在册豁免 ${R4_EXEMPTIONS.length} 处 / R5 回底胶囊唯一实现：${R5_UNIQUE_IMPL.size} 处在册 / R6 合成 toolCallId 唯一性 / R7 shared-ui 纯净性+方向+包装器 ${registry?.components?.length ?? 0} 个在册+接线 / 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
     );
   }
 }

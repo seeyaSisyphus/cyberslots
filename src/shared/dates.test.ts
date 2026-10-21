@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { defaultOnceAt, formatTrendTickLabel, hourLabel, rangeMinTs, sameDay, startOfDay, two, WEEKDAY_EN_SHORT, WEEKDAY_ZH_SHORT } from './dates';
+import { defaultOnceAt, formatTrendTickLabel, hourLabel, rangeMinTs, sameDay, stampLabel, startOfDay, two, WEEKDAY_EN_SHORT, WEEKDAY_ZH_SHORT } from './dates';
 
 describe('two — 两位补零', () => {
   it('个位补零、两位原样、跨两位不截断', () => {
@@ -58,6 +58,24 @@ describe('startOfDay / sameDay — 本地时区自然日', () => {
     expect(sameDay(b, c)).toBe(false);
     // 与 startOfDay 口径一致
     expect(sameDay(a, b)).toBe(startOfDay(a) === startOfDay(b));
+  });
+});
+
+describe('stampLabel — 精确时间点（最后同步 / 消息时刻）', () => {
+  it('当日只出 HH:MM，跨自然日补 MM-DD（本地时区，秒不进表）', () => {
+    const now = new Date(2026, 9, 20, 11, 30, 45).getTime();
+    // 当日：11:09:59 也是 11:09（不四舍五入、不带秒）
+    expect(stampLabel(new Date(2026, 9, 20, 11, 9, 59).getTime(), now)).toBe('11:09');
+    expect(stampLabel(new Date(2026, 9, 20, 0, 5, 0).getTime(), now)).toBe('00:05');
+    // 跨日：补 MM-DD，仍不带年份（面板只需区分「今天 / 不是今天」）
+    expect(stampLabel(new Date(2026, 9, 19, 23, 59, 0).getTime(), now)).toBe('10-19 23:59');
+    expect(stampLabel(new Date(2025, 0, 2, 8, 7, 0).getTime(), now)).toBe('01-02 08:07');
+  });
+
+  it('与 sameDay 同源：同一时刻换 now 只影响是否补日期', () => {
+    const ts = new Date(2026, 9, 20, 11, 9).getTime();
+    expect(stampLabel(ts, new Date(2026, 9, 20, 23, 59).getTime())).toBe('11:09');
+    expect(stampLabel(ts, new Date(2026, 9, 21, 0, 1).getTime())).toBe('10-20 11:09');
   });
 });
 

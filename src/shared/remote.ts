@@ -176,7 +176,6 @@ export function hiddenModelsChanged(
   after: HiddenModelsCarrier,
 ): boolean {
   return !sameStringSet(before.opencodeHiddenModels, after.opencodeHiddenModels)
-    || !sameStringSet(before.ompHiddenModels, after.ompHiddenModels)
     || !sameStringSet(before.ompRpcHiddenModels, after.ompRpcHiddenModels);
 }
 
@@ -184,7 +183,6 @@ export function hiddenModelsChanged(
  *  见文件头注），故这里只声明用得到的三个字段。 */
 export interface HiddenModelsCarrier {
   opencodeHiddenModels?: string[];
-  ompHiddenModels?: string[];
   ompRpcHiddenModels?: string[];
 }
 
@@ -245,11 +243,12 @@ export function hiddenModelsDeltaForToggle(slug: string, hidden: boolean): Hidde
 
 /** 模型展示黑名单的**增量命令字段**（写形态，绝不落盘）。
  *
- *  与 `PublicSettings` 上的 `opencodeHiddenModels` / `ompHiddenModels` /
- *  `ompRpcHiddenModels`（读投影，整表）刻意分开：读是「当前全量」，写是「我这次
+ *  与 `PublicSettings` 上的 `opencodeHiddenModels` / `ompRpcHiddenModels`
+ *  （读投影，整表）刻意分开：读是「当前全量」，写是「我这次
  *  改了什么」。混用会让写者被迫对他没看过的 slug 做断言 —— 那正是丢更新的根因。 */
 export interface HiddenModelsDeltaPatch {
   opencodeHiddenModelsDelta?: HiddenModelsDelta;
+  /** 旧 ACP omp 的 delta 键：引擎已移除，保留仅为**剥离**旧客户端的残留键。 */
   ompHiddenModelsDelta?: HiddenModelsDelta;
   ompRpcHiddenModelsDelta?: HiddenModelsDelta;
 }
@@ -277,12 +276,11 @@ export function resolveHiddenModelsDeltaPatch<P extends object>(
   rawPatch: P & HiddenModelsDeltaPatch,
 ): Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier {
   const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ompRpcHiddenModelsDelta, ...rest } = rawPatch;
+  // 旧 ACP omp 的 delta 键只剥离、绝不落盘（防旧客户端把命令键漏进 settings.json）。
+  void ompHiddenModelsDelta;
   const out = rest as unknown as Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier;
   if (opencodeHiddenModelsDelta !== undefined) {
     out.opencodeHiddenModels = mergeHiddenModelsDelta(before.opencodeHiddenModels, opencodeHiddenModelsDelta);
-  }
-  if (ompHiddenModelsDelta !== undefined) {
-    out.ompHiddenModels = mergeHiddenModelsDelta(before.ompHiddenModels, ompHiddenModelsDelta);
   }
   if (ompRpcHiddenModelsDelta !== undefined) {
     out.ompRpcHiddenModels = mergeHiddenModelsDelta(before.ompRpcHiddenModels, ompRpcHiddenModelsDelta);
@@ -1028,6 +1026,13 @@ export type RemoteMessage =
       id: string;
       turnId: number;
       stopReason: string;
+      /** 回合收尾时是否仍有后台工作未消停（与桌面同义；旧消息缺省）。 */
+      backgroundPending?: boolean;
+      /** background 回合细分：'task' / 'goal-idle' 表示引擎不会再自起下一轮；
+       *  'compact' 为压缩回合；缺省 = goal 活跃续跑。 */
+      backgroundKind?: 'compact' | 'goal-idle' | 'task';
+      /** 主进程权威用户停止盖章（与桌面同义；旧消息缺省）。 */
+      userStopped?: boolean;
       durationMs?: number;
       apiDurationMs?: number;
       outputDurationMs?: number;
@@ -1172,6 +1177,17 @@ export interface SessionRuntimeView {
    *  恒携带（null = 无活跃 goal），手机端 GoalStatusPill 数据源；事件未到达前
    *  （远程服务重启/开关重开窗口）退化为 null，与桌面渲染层同口径。 */
   goal?: GoalInfo | null;
+  /** 回合级自动重试状态（客户端 turnRetry 与 omp-rpc 引擎内重试统一投影）。
+   *  缺省 = 无在途重试。`nextAt` 为「重试将发生」的 epoch ms（消费端以收帧时刻
+   *  为锚点本地外推倒计时，不裸减对方时钟——同 turnElapsedMs 口径，契约 44）。
+   *  `phase:'exhausted'` 为终态展示（重试链已耗尽）。 */
+  retry?: {
+    attempt: number;
+    maxAttempts: number;
+    phase: 'waiting' | 'running' | 'exhausted';
+    message?: string;
+    nextAt?: number;
+  };
   /** 本会话的子代理模型（会话级覆盖 ⊕ 全局角色表，已折叠 inherit）；
    *  appliesOnSuspend=true 表示改动要等引擎挂起才生效（codex/omp）。
    *  引擎无逐角色能力 / 无角色时缺省。 */
@@ -1513,8 +1529,7 @@ export interface PublicSettings {
    *  从而静默抹掉另一端的改动（见 `HiddenModelsDelta` 的长注释）。主进程对权威当前值
    *  合并（`resolveHiddenModelsDeltaPatch`），写者绝不触碰自己没点过的 slug。 */
   opencodeHiddenModels?: string[];
-  ompHiddenModels?: string[];
-  /** omp-rpc 的独立黑名单（与 `ompHiddenModels` 互不套用，两个引擎各管各的）。 */
+  /** omp-rpc 的隐藏模型黑名单（slug 与 oh-my-pi 模型目录同源）。 */
   ompRpcHiddenModels?: string[];
 }
 

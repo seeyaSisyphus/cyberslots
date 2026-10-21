@@ -1,9 +1,9 @@
 /**
- * SessionManager cwd 绑死引擎（dsh/omp）rehome 兜底回归测试 —— worktree 合流
+ * SessionManager cwd 绑死引擎（dsh）rehome 兜底回归测试 —— worktree 合流
  * 回源/迁移把会话 cwd 换到新目录后：
- *  1. buildAdapter 接线：engineSessionCwd 锚点与 cwd 失配 → dsh/omp 分支拿到的
- *     resumeSessionId 被抹掉（resume 必败：dsh session/conflict 永久卡死、omp
- *     按 cwd 分目录找不到弹红横幅）；锚点一致 → resume 照常下传。
+ *  1. buildAdapter 接线：engineSessionCwd 锚点与 cwd 失配 → dsh 分支拿到的
+ *     resumeSessionId 被抹掉（resume 必败：dsh session/conflict 永久卡死）；
+ *     锚点一致 → resume 照常下传。
  *  2. startRuntimeInner：降级成全新 engineSessionId 时，本地历史序列化前置进
  *     contextSeed（合流一句话注记保留在尾部），模型不失忆；已是全量历史种子
  *     不重复灌；cwd 锚点随成功建链刷新（仅 cwd 绑死引擎）。
@@ -133,12 +133,6 @@ describe('buildAdapter 接线：cwd 绑死引擎锚点失配抹掉 resumeSession
     await expect(buildResumePass(sm, match, 'old')).resolves.toBe('old');
   });
 
-  it('omp：锚点 ≠ cwd → resumeSessionId 同样被抹掉', async () => {
-    const sm = makeSM();
-    const meta = metaOf('w3', 'omp', { cwd: SRC(), engineSessionId: 'old', engineSessionCwd: WT() });
-    await expect(buildResumePass(sm, meta, 'old')).resolves.toBeUndefined();
-  });
-
   it('opencode：锚点 ≠ cwd → resumeSessionId 同样被抹掉（directory 级会话存储）', async () => {
     const sm = makeSM();
     const meta = metaOf('w4', 'opencode', { cwd: SRC(), engineSessionId: 'old', engineSessionCwd: WT() });
@@ -175,7 +169,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     const src = SRC();
     const msgs = [userMsg('u1', 1), textMsg('a1', 1)];
     const existing = `${serializeHistory(msgs)}\n\n隔离注记`;
-    const meta = metaOf('s2', 'omp', {
+    const meta = metaOf('s2', 'omp-rpc', {
       cwd: src,
       engineSessionId: 'old-omp-id',
       engineSessionCwd: WT(),

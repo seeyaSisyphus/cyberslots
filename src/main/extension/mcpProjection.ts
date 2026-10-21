@@ -2,7 +2,7 @@
  * MCP 注册表投影层（统一扩展管理 Phase 1 核心，纯函数：无 Electron/node 依赖、不打日志）。
  *
  * 把 settings.mcpServers 注册表投影成各引擎的每会话 MCP 注入规格：
- *  - kimi/omp（ACP）→ McpServer[]（session/new 注入）
+ *  - kimi（ACP）→ McpServer[]（session/new 注入）
  *  - codex → `-c mcp_servers.*` 配置覆盖参数（TOML 值，长度硬预算防爆命令行）
  *  - claude → `--mcp-config` JSON 的 mcpServers map
  * 覆盖值序列化优先 TOML literal string、回落 smol-toml basic string（见 tomlScalar），
@@ -74,11 +74,11 @@ function toNameValuePairs(dict: Record<string, string>): Array<{ name: string; v
  *  仅投影 engines[engine] === true 且非 builtin 的条目。
  *
  *  消费面两处（形状同源，直接复用同一投影，禁各写一份）：
- *   · ACP 引擎（kimi/omp）：`newSession.mcpServers` 字段；
+ *   · ACP 引擎（kimi）：`newSession.mcpServers` 字段；
  *   · omp-rpc：**host tools 桥**（`set_host_tools`）—— RPC 面没有 mcpServers 字段，
  *     但 server 规格形状逐字相同（stdio: name/command/args/env[{name,value}]，
  *     http/sse: name/url/headers[{name,value}]），故同一函数投影后交给桥。 */
-export function registryAcpServers(entries: McpServerEntry[], engine: 'kimi' | 'omp' | 'omp-rpc'): McpServer[] {
+export function registryAcpServers(entries: McpServerEntry[], engine: 'kimi' | 'omp-rpc'): McpServer[] {
   const out: McpServer[] = [];
   for (const entry of entries) {
     if (entry.builtin || entry.engines[engine] !== true) continue;

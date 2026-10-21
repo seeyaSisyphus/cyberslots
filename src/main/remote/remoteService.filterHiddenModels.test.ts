@@ -117,35 +117,9 @@ describe('RemoteService filterHiddenModels — omp-rpc 黑名单过滤（buildRu
   });
 });
 
-describe('RemoteService filterHiddenModels — 三栏互不套用（跨引擎交叉验证）', () => {
-  const CATALOG = ['x/a', 'x/b'];
-
-  it('★ omp 的黑名单不影响 omp-rpc 会话；omp-rpc 的黑名单也不影响 omp 会话', () => {
-    // 故障模式：omp-rpc 支误读 `ompHiddenModels`（跨引擎套用）——用户以为只在 omp 隐藏，
-    // omp-rpc 也莫名跟着变。两条断言分别钉住两个方向。
-    const rpcMeta = metaOf('omp-rpc', 'x/a');
-    expect(availableAfter(rpcMeta, { ompHiddenModels: ['x/b'] }, CATALOG)).toEqual(['x/a', 'x/b']);
-    expect(availableAfter(rpcMeta, { ompRpcHiddenModels: ['x/b'] }, CATALOG)).toEqual(['x/a']);
-
-    const ompMeta = metaOf('omp', 'x/a');
-    expect(availableAfter(ompMeta, { ompRpcHiddenModels: ['x/b'] }, CATALOG)).toEqual(['x/a', 'x/b']);
-    expect(availableAfter(ompMeta, { ompHiddenModels: ['x/b'] }, CATALOG)).toEqual(['x/a']);
-  });
-
-  it('两栏同时非空且各自隐藏「对方那一栏会隐藏的项」：只吃自己那一栏（不合并、不交叉）', () => {
-    // 两栏各自藏一个**对方**名下的 slug —— 谁误读对方的键就会被本断言抓住。
-    const both = { ompRpcHiddenModels: ['x/b'], ompHiddenModels: ['x/a'] };
-    const rpcMeta = metaOf('omp-rpc', 'x/a'); // 读自己那栏 ['x/b'] → 滤掉 x/b，x/a 留
-    expect(availableAfter(rpcMeta, both, CATALOG)).toEqual(['x/a']);
-    const ompMeta = metaOf('omp', 'x/b'); // 读自己那栏 ['x/a'] → 滤掉 x/a，x/b 留
-    expect(availableAfter(ompMeta, both, CATALOG)).toEqual(['x/b']);
-  });
-});
-
-describe('RemoteService filterHiddenModels — 三引擎各取各自的黑名单（参数化）', () => {
+describe('RemoteService filterHiddenModels — 两引擎各取各自的黑名单（参数化）', () => {
   const CASES: Array<{ engine: EngineId; key: string }> = [
     { engine: 'opencode', key: 'opencodeHiddenModels' },
-    { engine: 'omp', key: 'ompHiddenModels' },
     { engine: 'omp-rpc', key: 'ompRpcHiddenModels' },
   ];
 

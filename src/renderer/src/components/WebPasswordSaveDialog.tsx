@@ -12,6 +12,7 @@ import { useEffect, useRef } from 'react';
 
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
+import { useAirspaceLayer } from '../store/airspaceStore';
 import { useWebPasswordStore } from '../store/webPasswordStore';
 import { IconButton } from './IconButton';
 
@@ -22,6 +23,10 @@ export default function WebPasswordSaveDialog({ anchor = 'viewport' }: { anchor?
   const boxRef = useRef<HTMLDivElement | null>(null);
   const close = (): void => answer('cancel');
   useEscClose(!!pending, close);
+  // airspace：只有面板内（viewport 锚点）的气泡会盖住 dock 原生 view，需登记
+  // overlay reason；App 根部的 global 挂载（弹出态）没有 dock，登记反而会误藏
+  // 其它会话的网页。气泡是锚定浮层而非全屏模态，不渲染隐藏提示。
+  useAirspaceLayer(anchor !== 'global' && !!pending, 'overlay', 'web.passwordAsk');
 
   // 气泡外点击 = 取消（不遮全屏，也不阻塞主界面其余区域）。
   useEffect(() => {

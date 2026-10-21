@@ -58,7 +58,7 @@ beforeEach(() => {
       engineOrder: ['codex', 'kimi'],
       language: 'zh',
     } as unknown as AppSettings,
-    engineAvailability: { codex: true, kimi: true, opencode: true, omp: true } as Record<EngineId, boolean>,
+    engineAvailability: { codex: true, kimi: true, opencode: true, 'omp-rpc': true, antigravity: true, claude: true, dsh: true } as Record<EngineId, boolean>,
     creating: false,
     creatingEngine: null,
     creatingWorktree: false,

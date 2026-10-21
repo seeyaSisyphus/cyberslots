@@ -31,6 +31,10 @@ import {
   MD_FENCE_OUTER_INCIDENT_SHAPE_SEQ,
   MD_FENCE_OUTER_INCIDENT_TEXT,
 } from '../../../src/shared/mdFenceOuterIncident';
+import {
+  MD_FENCE_GLUED_INCIDENT_REPORT_LINE,
+  MD_FENCE_GLUED_INCIDENT_TEXT,
+} from '../../../src/shared/mdFenceGluedIncident';
 
 type IOCallback = IntersectionObserverCallback;
 class MockIntersectionObserver {
@@ -192,5 +196,37 @@ describe('形态 D 事故固件（手机端）：错位外层围栏修复', () =
     }
     expect(shape).toEqual([...MD_FENCE_OUTER_INCIDENT_SHAPE_SEQ]);
     expect(shape.join('\n')).not.toContain('```');
+  });
+});
+
+describe('形态 E 事故固件（手机端）：粘在正文行尾的开栏', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+    useRemoteStore.setState({ settings: { codeCollapseThreshold: 20 } as unknown as PublicSettings });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it('拆分粘尾开栏后：报告回到正文，列表内代码块仍是 pre', async () => {
+    await renderMd(MD_FENCE_GLUED_INCIDENT_TEXT);
+
+    // 报告标题与首行必须在正文节点里，而不是被吞进代码卡。
+    const h3s = [...host.querySelectorAll('h3')];
+    expect(h3s.some((h) => h.textContent?.includes('文档维护与规范沉淀'))).toBe(true);
+    const outside = [...host.querySelectorAll('p, li, h3, h4')].map((el) => el.textContent ?? '').join('\n');
+    expect(outside).toContain(MD_FENCE_GLUED_INCIDENT_REPORT_LINE);
+
+    // 列表内的 ```text 文件清单仍渲染为代码块；任何代码块都不得吞掉报告正文。
+    const pres = [...host.querySelectorAll('pre')];
+    expect(pres.length).toBeGreaterThanOrEqual(1);
+    expect(pres.some((p) => (p.textContent ?? '').includes('AGENTS.md'))).toBe(true);
+    for (const p of pres) expect(p.textContent ?? '').not.toContain(MD_FENCE_GLUED_INCIDENT_REPORT_LINE);
   });
 });

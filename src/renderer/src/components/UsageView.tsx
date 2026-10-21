@@ -39,6 +39,7 @@ import { windowToDisplay } from '@shared/offpeakWindow';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { useChatStore } from '../store/chatStore';
+import { useAirspaceLayer } from '../store/airspaceStore';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT, type MsgKey } from '../i18n';
@@ -163,6 +164,8 @@ export default function UsageView(): JSX.Element | null {
 
   useEscClose(open, () => useChatStore.setState({ usageOpen: false }));
   const { mounted, stage } = useOverlayTransition(open);
+  // airspace：用量视图覆盖主区并伸进 dock 区；view 类 reason 不渲染提示。
+  useAirspaceLayer(mounted, 'view', 'view.usage');
 
   if (!mounted) return null;
 
@@ -1025,7 +1028,7 @@ function RangePicker({ sel, label, onApply }: { sel: RangeSel; label: string; on
       </Tip>
       {open && (
         <>
-          <div className="fixed inset-0 z-10" />
+          <div data-airspace-safe="usage-view-overlay" className="fixed inset-0 z-10" />
           <div className="absolute right-0 top-full z-20 mt-1.5 w-[540px] rounded-xl border border-line bg-bg-input p-3.5 shadow-lg">
             {/* 预设快捷键 */}
             <div className="flex flex-wrap gap-1.5 border-b border-line pb-2.5">

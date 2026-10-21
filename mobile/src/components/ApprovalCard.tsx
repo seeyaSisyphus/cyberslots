@@ -14,6 +14,7 @@ import {
   buildAnnotationList,
   clampedQuote,
   isPlanReviewSurface,
+  planReviewCarriesNote,
   retryWhileBusy,
   type PlanAnnotation,
 } from '@shared/planAnnotation';
@@ -114,7 +115,7 @@ export function ApprovalCard({
   /** 根据批注重审方案（与桌面 PlanDocPanel 同构）：
    *  - claude / kimi / dsh / opencode 等：批注原文随「拒绝」一次喂回模型（deny message /
    *    KAP 原生 feedback / 提问卡 custom），回合内直接修订，无需二次投递；
-   *  - 其余（omp 等无 feedback 通道的引擎）：先答掉挂起卡结束旧回合，再补发批注 prompt。
+   *  - 其余（无 feedback 通道的引擎）：先答掉挂起卡结束旧回合，再补发批注 prompt。
    *    补发走 **session.send 的忙拒退避重投**（旧回合收尾是异步的，直接发必撞 4009），
    *    失败不静默：恢复输入内容 + Toast 如实告知，绝不把用户批注丢掉。
    *  kimi 引擎侧实测（@moonshot-ai/kimi-code）：approvals 的 `feedback` 字段会作为
@@ -138,8 +139,9 @@ export function ApprovalCard({
     // （plan-mode 的 plan-review 分支：`custom !== undefined` 即 keep-planning + feedback），
     // 故必须发 note-only（optionId=null）——带 label 会同时提交 selected，语义不纯。
     const isDshPlanReview = engine === 'dsh';
-    const noteCarrier = engine === 'claude' || engine === 'kimi' || engine === 'opencode';
-    if (isDshPlanReview || noteCarrier) {
+    // note 载体集合走 @shared/planAnnotation 单一真源（{claude,kimi,dsh,opencode} 并集）；
+    // dsh 的 note-only（optionId=null）形态保留端内实现。
+    if (planReviewCarriesNote(engine)) {
       // dsh：纯 custom（null optionId）；claude/kimi/opencode：reject + note。
       const ok = await respond(isDshPlanReview ? null : (rejectOpt?.optionId ?? (card.isQuestion ? null : 'reject')), prompt);
       if (!ok) {
@@ -153,11 +155,11 @@ export function ApprovalCard({
       return;
     }
     // 其余引擎：先结束挂起卡（不带 note），再补发批注 prompt。
-    // 补发用忙拒退避（4009）：omp 的 Refine plan 是「同回合继续」，answerPermission
+    // 补发用忙拒退避（4009）：部分引擎的 Refine plan 是「同回合继续」，answerPermission
     // 同步把 status 置回 running，紧随其后的 send 必被 busy 拒 —— 但引擎随后会因
     // 用户拒绝而收尾（或 cancel 已转发中断），退避重投即可送达。
     if (card.isQuestion) {
-      // 提问卡：note-only 即「自定义回答」，天然一次送达（dsh 等已在上方 noteCarrier）。
+      // 提问卡：note-only 即「自定义回答」，天然一次送达（dsh 等已在上方 planReviewCarriesNote 分支）。
       const ok = await respond(null, prompt);
       if (!ok) {
         showToast(t('planReviewFailed'));
@@ -182,17 +184,6 @@ export function ApprovalCard({
     setAnnotations([]);
     setFootInput('');
     try {
-      // omp 的 reject（Refine plan）= 同一回合继续修订，不会收尾 —— 必须显式中断，
-      // 否则补发永远撞忙（4009）。plan 模式保留，批注作为新回合注入后模型照旧重提计划。
-      // **omp-rpc 不入此分支**：它 PLAN_MODE_SUPPORT=false（无 plan 轴）→ 不会出
-      // planDocument 卡，这段「计划批注重审」路径对它不可达；不需要额外中断语义。
-      if (engine === 'omp') {
-        try {
-          await client.call('session.cancel', { sessionId: card.sessionId }, 30_000);
-        } catch {
-          /* 中断失败也继续走忙拒退避：引擎若已自行收尾，退避首轮即可送达 */
-        }
-      }
       await retryWhileBusy(
         () => client.call('session.send', { sessionId: card.sessionId, text: prompt, nonce: crypto.randomUUID() }, 60_000),
         (err) => err instanceof RpcError && err.code === 4009,
@@ -653,6 +644,8 @@ export function ApprovalCard({
           )}
 
           {/* 底部输入框与操作按钮（发送 / 跳过 / 多选确认） */}
+          {/* 移动端当前无 engineSupportsAskUserFreeText 门控（桌面 PermissionSheet.tsx:177 有），
+              对齐与否是产品裁决项，裁决前不改行为。 */}
           <div className="mt-2.5 flex items-center gap-2">
             <input
               value={note}

@@ -21,7 +21,6 @@ vi.mock('../store/chatStore', () => ({
     sel({
       settings: {
         opencodeHiddenModels: [],
-        ompHiddenModels: [],
         language: 'zh',
       },
       saveSettings: vi.fn(),

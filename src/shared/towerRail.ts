@@ -225,13 +225,6 @@ export function towerDegradeKey(reason: TowerDegradeReason): `towerDegrade_${Tow
   return `towerDegrade_${reason}`;
 }
 
-/** 快照层新鲜度（供 UI 标注「数据截至 X 前」）。 */
-export function towerSnapshotAgeMs(snapshot: TowerSnapshot | undefined, now: number): number | null {
-  if (!snapshot || snapshot.status !== 'ok') return null;
-  const age = now - snapshot.readAt;
-  return age < 0 ? 0 : age;
-}
-
 /** 评审闸门是否「干净可合并」（供 UI 给绿灯；未知 status 一律不给绿灯）。 */
 export function reviewGateClean(status: string): boolean {
   return status === 'clean';
@@ -245,4 +238,73 @@ export function missionTerminal(status: string): boolean {
 /** 名册条目是否「意外死亡」（需要先诊断，而非一键复活）。 */
 export function rosterUnexpectedDeath(entry: { died: boolean; stoppedByUser: boolean }): boolean {
   return entry.died && !entry.stoppedByUser;
+}
+
+/** 任务状态枚举。 */
+export type TowerMissionStatus =
+  | 'planned'
+  | 'active'
+  | 'completed'
+  | 'blocked'
+  | 'paused'
+  | 'merged'
+  | 'abandoned';
+
+/**
+ * 任务状态的 i18n key。**单一真源**（双端共用，契约 24）。
+ * 未知状态返回 null，调用方以原字符串兜底展示（不报错、不丢失新状态）。
+ */
+export function towerMissionStatusKey(status: string): `towerMissionStatus_${TowerMissionStatus}` | null {
+  switch (status) {
+    case 'planned':
+    case 'active':
+    case 'completed':
+    case 'blocked':
+    case 'paused':
+    case 'merged':
+    case 'abandoned':
+      return `towerMissionStatus_${status}`;
+    default:
+      return null;
+  }
+}
+
+/** 名册角色枚举。 */
+export type TowerRosterKind = 'worker' | 'reviewer';
+
+/**
+ * 名册角色的 i18n key。**单一真源**（双端共用，契约 24）。
+ * 未知角色返回 null，调用方以原字符串兜底展示。
+ */
+export function towerRosterKindKey(kind: string): `towerRosterKind_${TowerRosterKind}` | null {
+  switch (kind) {
+    case 'worker':
+    case 'reviewer':
+      return `towerRosterKind_${kind}`;
+    default:
+      return null;
+  }
+}
+
+/** 评审闸门合并建议枚举。 */
+export type TowerReviewMerge = 'merge' | 'fix-then-merge' | 'hold';
+
+/** 评审闸门合并建议的 i18n key。未知建议返回 null。 */
+export function towerReviewMergeKey(merge: string): `towerReviewMerge_${'merge' | 'fix_then_merge' | 'hold'}` | null {
+  switch (merge) {
+    case 'merge':
+      return 'towerReviewMerge_merge';
+    case 'fix-then-merge':
+      return 'towerReviewMerge_fix_then_merge';
+    case 'hold':
+      return 'towerReviewMerge_hold';
+    default:
+      return null;
+  }
+}
+
+/** 评审闸门状态的 i18n key。clean 状态返回 key，非 clean（如 p1-1items 动态串）返回 null 兜底。 */
+export function towerReviewStatusKey(status: string): 'towerReviewStatus_clean' | null {
+  if (status === 'clean') return 'towerReviewStatus_clean';
+  return null;
 }

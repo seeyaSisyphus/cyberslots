@@ -2,11 +2,11 @@
  * useRoleCatalogs — 赛马角色配置共用的「引擎→模型/思考档」目录数据源，
  * RaceSetup（发起面板）与 RoleTuneDialog（重试前调参）共用：
  * codex ← catalog + config.toml 默认；kimi ← providers 别名 + default_model；
- * opencode ← catalog + defaults；omp ← `omp models --json` 目录（无凭据时
+ * opencode ← catalog + defaults；omp-rpc ← `omp models --json` 目录（无凭据时
  * 空目录 → 引擎默认，思考档固定 off/auto — probe-omp-findings §3/§4）；
  * dsh ← host 配置归一化目录（思考档取 DshModelEntry.efforts 声明）。
  * 激活时经 chatStore.refreshEngineConfigs 重读快照（一次 IPC 两处受益）
- * + 懒加载 opencode/omp/dsh 目录。
+ * + 懒加载 opencode/omp-rpc/dsh 目录。
  */
 
 import { useEffect, useState } from 'react';
@@ -50,10 +50,10 @@ export const ANTIGRAVITY_LABELS: Record<string, string> = {
   'gemini-3.5-flash-medium': 'Gemini 3.5 Flash (Medium)',
 };
 
-/** omp provider id → 选择器分组标题友好名（normalizeCatalog 的 providerName 在
+/** omp-rpc provider id → 选择器分组标题友好名（normalizeCatalog 的 providerName 在
  *  omp 实测数据里恒为空，provider 是技术 id 如 'google-antigravity'/'ai-server'）。
  *  未命中回落 providerName ?? provider（新增 provider 无需改这里）。同时被
- *  Composer（分组标题）与 useRoleCatalogs（omp 选择器行 label 前缀）共用
+ *  Composer（分组标题）与 useRoleCatalogs（omp-rpc 选择器行 label 前缀）共用
  *  ——「同一 provider 同一展示名」是全局一致约束。 */
 export const OMP_PROVIDER_LABELS: Record<string, string> = {
   'google-antigravity': 'Antigravity',
@@ -65,7 +65,7 @@ export const OMP_PROVIDER_LABELS: Record<string, string> = {
   codebuddy: 'CodeBuddy',
 };
 
-/** omp 模型选择器行 label — provider 友好名 / 展示名。
+/** omp-rpc 模型选择器行 label — provider 友好名 / 展示名。
  *  选器是平铺列表（无 grouping），重名模型必须靠前缀区分；与 Composer
  *  ompGroupLabel 的 provider 名解析保持一致。 */
 const ompModelLabel = (m: { provider: string; providerName?: string; displayName?: string; modelID: string }): string => {
@@ -75,8 +75,8 @@ const ompModelLabel = (m: { provider: string; providerName?: string; displayName
 };
 
 /** opencode 选择器行 label — provider 展示名 / 展示名。同样是平铺 <select>，
- *  与 omp 同问题：重名模型无前缀不可区分。opencode catalog providerName
- *  始终存在（与 omp 不同），直接用；缺失时退回 providerID（技术 id）。 */
+ *  与 omp-rpc 同问题：重名模型无前缀不可区分。opencode catalog providerName
+ *  始终存在（与 omp-rpc 不同），直接用；缺失时退回 providerID（技术 id）。 */
 const opencodeModelLabel = (m: { providerName?: string; providerID: string; displayName?: string; modelID: string }): string => {
   const provider = m.providerName ?? m.providerID;
   const name = m.displayName ?? m.modelID;
@@ -89,7 +89,7 @@ const dshModelLabel = (m: { provider: string; displayName?: string; model: strin
 };
 
 /** 模型 slug → 展示名的统一解析链（Composer 选择器与回答信息 tooltip 共用）：
- *  claude 自定义映射（第三方网关 env）→ codex 目录 displayName → omp 目录
+ *  claude 自定义映射（第三方网关 env）→ codex 目录 displayName → omp-rpc 目录
  *  displayName → antigravity/claude 静态表 → 原始 slug。 */
 export function modelDisplayLabel(
   engine: EngineId | undefined,
@@ -112,7 +112,7 @@ export function modelDisplayLabel(
 	if (engine === 'claude') return claudeModelLabel(id, ctx.claudeLabels?.[id], ctx.lang, { short: ctx.short });
 	const codexName = ctx.codexCatalog?.find((c) => c.slug === id)?.displayName;
 	if (codexName) return codexName;
-	if (engine === 'omp' || engine === 'omp-rpc') {
+	if (engine === 'omp-rpc') {
 		const ompName = ctx.ompCatalog?.models.find((m) => m.slug === id)?.displayName;
 		if (ompName) return ompName;
 		// 目录缺条目（如扩展模型超时未拉全）→ 去掉 provider/ 前缀显示裸模型 id，
@@ -123,14 +123,14 @@ export function modelDisplayLabel(
 	if (engine === 'opencode') {
 		const ocName = ctx.opencodeCatalog?.models.find((m) => m.slug === id)?.displayName;
 		if (ocName) return ocName;
-		// 目录缺条目 → 去掉 provider/ 前缀显示裸模型 id（omp 同款兜底）。
+		// 目录缺条目 → 去掉 provider/ 前缀显示裸模型 id（omp-rpc 同款兜底）。
 		const slash = id.indexOf('/');
 		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
 	}
 	if (engine === 'dsh') {
 		const dshName = ctx.dshCatalog?.models.find((m) => m.slug === id)?.displayName;
 		if (dshName) return dshName;
-		// 目录缺条目 → 去 provider/ 前缀显示裸模型 id（omp 同款兜底）。
+		// 目录缺条目 → 去 provider/ 前缀显示裸模型 id（omp-rpc 同款兜底）。
 		const slash = id.indexOf('/');
 		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
 	}
@@ -162,7 +162,7 @@ export function useRoleModelLabel(): (engine: EngineId | undefined, modelId: str
   return (engine, modelId) => engineRoleModelLabel(engine, modelId, claudeLabels, lang, { short: true });
 }
 
-/** omp 的 ACP 思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
+/** omp-rpc 的思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
 const OMP_BASE_EFFORTS = ['off', 'auto'];
 
 /** 需求约定：思考深度默认取最大档（档位列表按 catalog 声明从低到高）。 */
@@ -190,7 +190,6 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   const hiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
-  const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const ompRpcHiddenList = useChatStore((s) => s.settings?.ompRpcHiddenModels);
   const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
@@ -203,14 +202,10 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     void loadDshCatalog();
   }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, refreshEngineConfigs]);
 
-  // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp/omp-rpc/antigravity 模型。
+  // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp-rpc/antigravity 模型。
   const hidden = new Set(hiddenList ?? []);
   const ocVisible = (ocCatalog?.models ?? []).filter((m) => !hidden.has(m.slug));
-  const ompHidden = new Set(ompHiddenList ?? []);
   const ompCatalogModels = ompCatalog?.models ?? [];
-  const ompVisible = ompCatalogModels.filter((m) => !ompHidden.has(m.slug));
-  // omp-rpc 有**自己那一栏**的黑名单（`ompRpcHiddenModels`），与 omp 的互不套用：
-  // 同一份目录、两份可见集。
   const ompRpcHidden = new Set(ompRpcHiddenList ?? []);
   const ompRpcVisible = ompCatalogModels.filter((m) => !ompRpcHidden.has(m.slug));
   const agyHidden = new Set(agyHiddenList ?? []);
@@ -223,14 +218,11 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       const aliases = (snap?.kimi.providers ?? []).flatMap((p) => p.models.map((m) => m.alias));
       return [...new Set(aliases)].map((a) => ({ value: a, label: a }));
     }
-    if (engine === 'omp') {
-      // 平铺 <select> 无 grouping，重名模型必须靠前缀区分；与 Composer ompGroupLabel 同解析链。
-      return ompVisible.map((m) => ({ value: m.slug, label: ompModelLabel(m) }));
-    }
     if (engine === 'omp-rpc') {
-      // omp-rpc 与 omp 同目录 → 同款前缀标签，**绝不落下方 opencode fallthrough**（那会出别家模型）。
-      // 黑名单取**自己那一栏**的 `ompRpcHiddenModels`（与 omp 互不套用），与桌面 Composer、
-      // 主进程 rpcHandler 目录分支 / remoteService.filterHiddenModels、手机端同口径。
+      // 平铺 <select> 无 grouping，重名模型必须靠前缀区分；**绝不落下方 opencode
+      // fallthrough**（那会出别家模型）。黑名单取 `ompRpcHiddenModels`，与桌面
+      // Composer、主进程 rpcHandler 目录分支 / remoteService.filterHiddenModels、
+      // 手机端同口径。
       return ompRpcVisible.map((m) => ({ value: m.slug, label: ompModelLabel(m) }));
     }
     if (engine === 'antigravity') {
@@ -244,7 +236,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       return opts;
     }
     if (engine === 'dsh') {
-      // 同 opencode/omp 平铺 <select>：provider 前缀防重名混淆。
+      // 同 opencode/omp-rpc 平铺 <select>：provider 前缀防重名混淆。
       return (dshCatalog?.models ?? []).map((m) => ({ value: m.slug, label: dshModelLabel(m) }));
     }
     // 默认 fallthrough = opencode：同上，加 provider 前缀防重名混淆。
@@ -254,9 +246,6 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const defaultModel = (engine: EngineId): string => {
     if (engine === 'codex') return snap?.codex.model ?? snap?.codex.catalogModels?.[0]?.slug ?? '';
     if (engine === 'kimi') return snap?.kimi.defaultModel ?? modelOptions('kimi')[0]?.value ?? '';
-    // 默认模型各取**自己那一栏**的可见集首项：合并成一支会让 omp-rpc 的默认模型吃
-    // omp 的黑名单（2026-10-17 修正的既有不一致）。
-    if (engine === 'omp') return ompVisible[0]?.slug ?? '';
     if (engine === 'omp-rpc') return ompRpcVisible[0]?.slug ?? '';
     if (engine === 'antigravity') return 'claude-sonnet-4-6';
     if (engine === 'claude') return 'default';
@@ -288,7 +277,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       // 无声明的模型禁用控件。
       return dshCatalog?.models.find((m) => m.slug === modelId)?.efforts ?? [];
     }
-    if (engine === 'omp' || engine === 'omp-rpc') {
+    if (engine === 'omp-rpc') {
       // 值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型禁用控件。omp-rpc 同目录。
       const entry = ompCatalog?.models.find((m) => m.slug === modelId);
       if (entry && entry.reasoning === false) return [];

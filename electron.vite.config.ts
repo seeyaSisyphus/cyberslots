@@ -82,6 +82,8 @@ export default defineConfig({
       alias: {
         '@': resolve('src/renderer/src'),
         '@shared': resolve('src/shared'),
+        // 跨端共享表现层（与 src/shared 平级；仅渲染层接线，main/preload 不接）
+        '@shared-ui': resolve('src/shared-ui'),
       },
     },
     plugins: [react(), watcherErrorGuard],

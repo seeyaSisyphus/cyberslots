@@ -5,7 +5,7 @@
  * 断言链条：@shared/fileBrandLogos + @shared/engineGlyphs 的**唯一真源**字节由
  * src/shared/*.test.ts 的迁移前指纹钉死；本文件钉死「移动端壳只消费同一份数据、
  * 渲染出的 SVG 逐项等于真源」，两侧合起来等价覆盖「同一输入 → 同一 SVG 输出」。
- * 迁移前后的完整渲染串取证（35 个文件名取样 + 7 个引擎 id）已逐字节一致。
+ * 迁移前后的完整渲染串取证（35 个文件名取样 + 6 个引擎 id）已逐字节一致。
  */
 
 import { act, createElement, type ReactElement } from 'react';
@@ -18,7 +18,7 @@ import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename a
 import { EngineIcon } from './EngineIcon';
 import { BrandLogoGlyph, FileTypeIcon, brandSpecFor, brandSpecForFilename, type BrandSpec } from './fileBrandLogos';
 
-const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'] as const;
+const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh'] as const;
 
 /** 挂载组件并返回渲染出的根元素（jsdom 环境）。 */
 function mount(node: ReactElement): { el: Element; unmount: () => void } {
@@ -91,7 +91,7 @@ describe('品牌字形壳 → @shared/fileBrandLogos（唯一真源贯通）', (
 
 
 describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () => {
-  it('7 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
+  it('6 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
     for (const id of ENGINE_IDS) {
       const { el, unmount } = mount(createElement(EngineIcon, { engine: id }));
       expect(el.tagName.toLowerCase()).toBe('svg');
@@ -111,7 +111,7 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
         if (id === 'opencode') {
           expect(el.getAttribute('fill')).toBe(`url(#${el.querySelector('linearGradient')?.id})`);
           expect(stopPairs(el)).toEqual(METAL_STOPS.map(([offset, color]) => [offset, color]));
-        } else if (id === 'omp') {
+        } else if (id === 'omp-rpc') {
           expect(el.getAttribute('fill')).toBe(`url(#${el.querySelector('linearGradient')?.id})`);
           expect(stopPairs(el)).toEqual(OMP_STOPS.map(([offset, color]) => [offset, color]));
         } else {

@@ -266,3 +266,21 @@ describe('DshAdapter goal 投影恢复（重启后不依赖 records 窗口）', 
     expect(goalsOf(events).at(-1)).toMatchObject({ status: 'active', roundsStarted: 1 });
   });
 });
+
+describe('DshAdapter goal 自发回合的 backgroundKind', () => {
+  it('goal active 时自发回合不得标 task（否则多阶段折叠会在每轮之间误收口）', () => {
+    const { adapter, events } = makeAdapter();
+    feed(adapter, {
+      kind: 'goalChange', sessionId: 'ses1', operation: 'create',
+      goal: { objective: OBJECTIVE, status: 'active', tokensUsed: 0, timeUsedSeconds: 0, roundsStarted: 0, maxGoalRounds: 256 },
+    });
+    feed(adapter, { kind: 'turnStart', sessionId: 'ses1', turn: 1 } as never);
+    feed(adapter, { kind: 'turnEnd', sessionId: 'ses1', turn: 1, reason: 'completed' } as never);
+    const ended = events.filter((e) => e.type === 'turn.ended').at(-1) as
+      | { stopReason?: string; backgroundKind?: string; showStats?: boolean }
+      | undefined;
+    expect(ended?.stopReason).toBe('background');
+    expect(ended?.backgroundKind).toBeUndefined();
+    expect(ended?.showStats).toBe(true);
+  });
+});

@@ -133,6 +133,7 @@ export type CapabilityFaceId =
   | 'goal'
   | 'goalLiveEdit'
   | 'steer'
+  | 'steerCancel'
   | 'fork'
   | 'compact'
   | 'swarm'
@@ -176,10 +177,12 @@ export interface CapabilityFaceMeta {
   snapshotBit?: keyof CapabilitySnapshotBits;
 }
 
-/** 现有 `SessionCapabilities` 的七个布尔位（投影形态保持不变）。 */
+/** 现有 `SessionCapabilities` 的八个布尔位（投影形态保持不变）。 */
 export interface CapabilitySnapshotBits {
   goal: boolean;
   steer: boolean;
+  /** 「引导中可撤回」：实例确有 `cancelSteer`（声明 native 时）。 */
+  steerCancel: boolean;
   fork: boolean;
   compact: boolean;
   swarm: boolean;
@@ -214,6 +217,24 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     consumers: ['桌面 Composer（引导中态/steerQueued）', '移动端 SessionPage（steerCapable 门控）', '编排层 SessionManager.steer/steerInner'],
     degradation: '无原生 steer：客户端降级为 FIFO 排队投递（回显在回合结束后派发），UI 如实提示「已在队首」',
     snapshotBit: 'steer',
+  },
+  steerCancel: {
+    // 与 `steer` **正交的第二问**：steer 问「能不能往在途回合注入」，本面问
+    // 「注入被受理后、引擎真正消费前，能不能按 messageId 把它撤回」。
+    // 只有「可确认消费」的引擎才谈得上撤回窗口：claude（command_lifecycle /
+    // cancel_async_message）、opencode（inbox DELETE）、dsh（updateQueue remove）。
+    // 其余引擎的 steer 受理即不可撤销（或根本没有原生 steer 通道），标 unsupported。
+    seam: 'adapter-method',
+    normalized:
+      'cancelSteer(messageId) → SteerCancelResult（cancelled/consumed/unsupported/unknown）；成功路径发 steer.cancelled（reason:user|engine）',
+    consumers: [
+      '桌面 Composer（引导中行的撤回图标 / 撤回失败提示）',
+      '渲染层 chatStore.cancelSteer（清 steering、保留队列项在原位置）',
+      '编排层 SessionManager.cancelSteer（清 SteerEchoTracker 登记并 forward）',
+    ],
+    degradation:
+      '无撤回通道：引导中行只显示引导中态（spinner），不显示撤回图标；用户只能在回合结束后编辑/删除该排队项（不伪造撤回成功）',
+    snapshotBit: 'steerCancel',
   },
   fork: {
     seam: 'adapter-method',
@@ -278,7 +299,7 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     //   · native      —— 引擎协议有**命令注册表拉取端点**（拉回来的就是注册表清单）、
     //                     本端已接线（dsh `commands/list`、opencode `GET /api/command`）；
     //   · emulated    —— 目录**可用**但不经过「命令注册表拉取端点」：服务端**推送**
-    //                     （omp `available_commands_update` / claude `init.slash_commands`），
+    //                     （claude `init.slash_commands`），
     //                     或本端从**非命令注册表**的清单合成（kimi 会话技能端点
     //                     `GET /sessions/{id}/skills` + 本端补 compact 内置项 —— 拉的是
     //                     技能清单，不是命令注册表，故不因「同为本端主动拉取」判 native）
@@ -368,13 +389,13 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     // 为什么必须单独立面：桌面 `PermissionSheet` 的提问卡底部有一个「自定义回答」
     // 输入行，它在**引擎不支持**时走的是「取消提问 + 原文排进发送队列」的降级 ——
     // 这是一条**有损**路径（用户以为答了，实际是取消 + 下一回合另起一问）。此前该
-    // 判定是渲染层一处硬编码引擎白名单（kimi/claude/codex/opencode/omp），dsh 接入
+    // 判定是渲染层一处硬编码引擎白名单（kimi/claude/codex/opencode），dsh 接入
     // 时漏项 → 用户在 dsh 会话敲自定义回答被降级成「已跳过」，而 dsh 适配器
     // (`DshAdapter.answerQuestionStep`) 其实**完整消费** `custom` 字段。
     // 漏项无人拦得住，正是因为这条语义**没有建档**（2026-10-01 实测事故）。
     seam: 'adapter-param',
     normalized:
-      'answerPermission(requestId, optionId?, note?) 的 note 参数被消费：note 非空时作为「自由文本答案」随作答回喂引擎（kimi kind:other / codex answers[] / claude answers{} / opencode form value / omp otherKey / dsh custom），且 permission.resolved 带 note 供双端定格为 Other: 原文。**note 独占答案**：note 与 optionId 同时非空时，六家适配器一律以 note 为准、丢弃 optionId（kimi `noteText ? other : …`、claude `noteText ?? …`、opencode `noteText ?? …`、omp `if (noteText) … else if`、codex `noteText ? [noteText] : …`、dsh `selected: noteText ? [] : …`）—— 这是跨引擎既有统一语义（「Other: 原文」即覆盖所选），本面如实登记，不引入分叉',
+      'answerPermission(requestId, optionId?, note?) 的 note 参数被消费：note 非空时作为「自由文本答案」随作答回喂引擎（kimi kind:other / codex answers[] / claude answers{} / opencode form value / dsh custom），且 permission.resolved 带 note 供双端定格为 Other: 原文。**note 独占答案**：note 与 optionId 同时非空时，五家适配器一律以 note 为准、丢弃 optionId（kimi `noteText ? other : …`、claude `noteText ?? …`、opencode `noteText ?? …`、codex `noteText ? [noteText] : …`、dsh `selected: noteText ? [] : …`）—— 这是跨引擎既有统一语义（「Other: 原文」即覆盖所选），本面如实登记，不引入分叉',
     consumers: [
       '桌面 PermissionSheet.tsx（QuestionCard 的自定义回答输入行：原生通道 vs 取消+入队降级）',
       '移动端 ApprovalCard.tsx（提问卡自定义回答行：**无引擎门控**，一律把 note 透传给 approval.respond）',
@@ -389,9 +410,8 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     consumers: ['桌面 ChatView 计划卡', '移动端计划卡', '编排层 SessionManager（计划文档通道/计划落账）'],
     degradation: '不发射该族：UI 不出现计划卡；计划以普通正文流产出（planStreamsAsText 兜底口径）',
     // 判据 = 「**任一**原生计划通道存在」（plan.update **或** plan.document），
-    // 不要求两者齐全 —— omp 只有 plan.update（ACP plan 快照，无 ExitPlanMode 式
+    // 不要求两者齐全 —— dsh 只有 plan.update（todo/write 归一，无 ExitPlanMode 式
     // 计划全文）却与 kimi/claude/codex 同为 native，即此口径的既有实例。
-    // dsh 2026-10-02 接线 todo/write → plan.update 后与 omp 同处境，故同样 native。
   },
   backgroundLedger: {
     seam: 'event-family',
@@ -497,6 +517,10 @@ export const ENGINE_CAPABILITIES = {
       '桌面/移动端 busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
     ),
     steer: N('test/conformance/capability.anchors.test.ts', 'kimi.steer：活跃回合内注入 prompts:steer（返回 true）'),
+    steerCancel: U(
+      'KAP 的 steer 只有注入面，协议没有按消息 id 撤销已受理输入的端点或事件，受理后即无法撤回',
+      '引导中行不显示撤回图标（只显示 spinner）；回合结束后可编辑/删除该排队项',
+    ),
     fork: N('test/conformance/capability.anchors.test.ts', 'kimi.fork：POST /sessions/{id}:fork 取新会话 id'),
     compact: N('test/conformance/capability.anchors.test.ts', 'kimi.compact：POST /sessions/{id}:compact（一等 API）'),
     swarm: N('test/conformance/capability.anchors.test.ts', 'kimi.swarm：setSwarm 写 agent_config.swarm_mode 并回声 swarm.update'),
@@ -584,6 +608,10 @@ export const ENGINE_CAPABILITIES = {
     goal: N('test/conformance/capability.anchors.test.ts', 'codex.goal：thread/goal/set 建目标并归一为 goal.update'),
     goalLiveEdit: N('test/conformance/capability.anchors.test.ts', 'codex.goalLiveEdit：supportsLiveGoalEdit 为真（线程级元数据，busy 不打断）'),
     steer: N('test/conformance/capability.anchors.test.ts', 'codex.steer：活跃回合内 turn/steer 注入（返回 true）'),
+    steerCancel: U(
+      'codex app-server 的 turn/steer 无按 client_user_message_id 撤销的 RPC，受理后的 pending input 只能等 drain 或回合中断',
+      '引导中行不显示撤回图标（只显示 spinner）；撤回入口仅对 steerCancel=true 的会话渲染',
+    ),
     fork: E(
       'SessionManager.fork：codex 走**惰性分叉** —— 父进程只采集源线程 id 与回合锚点（CodexAdapter.forkSource），thread/fork 由分支自己的进程首启执行（writer 归属；见该处注释），非 adapter.fork 通道',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'codex 负锚点：不实现 adapter.fork（走惰性分叉通道）' },
@@ -689,6 +717,7 @@ export const ENGINE_CAPABILITIES = {
     // 投递 +7.3s、`session.inbox.delivered` +22.0s、`turn.ended` +49.0s 且只一次，
     // 即该输入在**当前回合的步边界**被消费（同回合插话，不是排到下一轮）。
     steer: N('test/conformance/capability.anchors.test.ts', 'opencode.steer：prompt 带 delivery:"steer" 注入在途回合（200 + Inbox 回执 → true）'),
+    steerCancel: N('src/main/engine/opencode/OpencodeAdapter.test.ts', 'cancelSteer：DELETE inbox 后由 session.inbox.cancelled 确认'),
     fork: N('test/conformance/capability.anchors.test.ts', 'opencode.fork：POST /api/session/{id}/fork 服务端复制历史'),
     compact: N('test/conformance/capability.anchors.test.ts', 'opencode.compact：POST /api/session/{id}/compact（v2 无参；v1 是 /summarize）'),
     swarm: U(
@@ -790,116 +819,9 @@ export const ENGINE_CAPABILITIES = {
     ),
   },
 
-  // ---------------------------------------------------------------- omp（ACP）
-  omp: {
-    goal: U(
-      'omp ACP 协议无 goal 面（无目标驱动/续跑语义），无法原生建 goal',
-      '桌面/移动端隐藏 goal 入口，goal 提交退回普通 prompt 回合',
-    ),
-    goalLiveEdit: U(
-      'omp 无 goal 面，故无「中途替换」语义',
-      'busy 时无 goal 编辑入口可显隐（goal 面同为 unsupported）',
-    ),
-    steer: E(
-      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不实现 steer（走 FIFO 排队降级）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
-    ),
-    fork: N('test/conformance/capability.anchors.test.ts', 'omp.fork：ACP session/fork 取新会话 id'),
-    compact: N('test/conformance/capability.anchors.test.ts', 'omp.compact：/compact 回合经 prompt 通道发起'),
-    swarm: U(
-      'omp 无会话级 swarm 模式开关（task 工具按需派发，无模式位）',
-      '桌面不渲染 ⚡ Swarm 控件',
-    ),
-    tower: U(
-      'omp 无原生塔模式：task 工具按需派发子代理，不存在「控制塔 + mission + worktree」协议位与磁盘协议',
-      '桌面不渲染 🗼 塔 控件与塔行条',
-    ),
-    subagentRoles: E(
-      'SessionManager.buildAdapter：omp 的角色模型经 spawn 级 task.agentModelOverrides 下发（非 adapter 方法）',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）' },
-      // omp 的角色模型经 **spawn 级配置**下发（`task.agentModelOverrides`），
-      // 生效靠「挂起引擎 → 下次发送读新配置」这条**通用**路径 —— 仓内无 omp 专属
-      // 用例，故指向该通用路径的行为锚点（诚实标注：它证的是机制，不是 omp 专属）。
-      { file: 'src/main/engine/SessionManager.subagentApply.test.ts', title: '空闲会话：立即挂起（改动即刻生效，下次发送读新配置）' },
-    ),
-    builtinAgentSwitches: U(
-      'omp 的内置角色经 task.agentModelOverrides 逐角色可覆盖，无进程级 env 开关面',
-      '设置页不渲染内置代理开关区',
-    ),
-    builtinAgentTakeovers: U(
-      'omp 的内置角色经 task.agentModelOverrides 逐角色可覆盖，无硬编码不可改项需顶替',
-      '设置页不渲染同名接管区',
-    ),
-    nativeSlashCommand: U(
-      'omp 的斜杠命令由引擎自解析（NATIVE_SLASH_ENGINES 名单），不走 command() 通道',
-      '斜杠路由按「引擎自解析」处理，不调 command()',
-    ),
-    // 命令目录：ACP 无拉取端点，目录由服务端 `available_commands_update` **推送**
-    //（适配器归一为 commands.update，含引擎侧黑名单过滤），故 emulated（client-path）。
-    commandCatalog: E(
-      'OmpAdapter.onSessionUpdate：服务端 available_commands_update → commands.update（ACP 无目录拉取端点）',
-      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ omp 负锚点：不实现 refreshCommands（目录由服务端 available_commands_update 推送）' },
-      { file: 'src/main/engine/engineCapabilityAudit.test.ts', title: '★ omp 命令目录路径：available_commands_update → commands.update' },
-    ),
-    nativeSkillPrompt: U(
-      'omp 无 skill 输入项（技能经斜杠自解析 + 文件展开），无独立 promptSkill 通道',
-      '技能路由退回文本展开路径',
-    ),
-    nativeInject: U(
-      'omp ACP 无协议级历史注入面，交接只能走文本种子重放',
-      '交接回落 historySeed 文本重放',
-    ),
-    nativeDocumentAttach: U(
-      'omp 未声明 nativeDocumentExtensions，文档只能本地提取后注入',
-      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
-    ),
-    modelDocDetection: U(
-      'omp ACP 无「当前模型文档输入能力」元数据面，无法自动识别',
-      '按「信任原生发送」的保守口径处理，不阻断发送',
-    ),
-    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'omp.inFlightUsage：在途快照先收子代理增量再返回'),
-    contextWindowPush: U(
-      'omp 的窗口由 ACP 会话配置自报，无 setContextWindow 接缝',
-      '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
-    ),
-    askUserForm: N('test/conformance/capability.anchors.test.ts', 'omp.askUserForm：elicitation 表单出 permission.request 卡'),
-    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'omp.askUserFreeText：note 原文进 otherKey 字段'),
-    planStream: N('test/conformance/capability.anchors.test.ts', 'omp.planStream：plan 通道归一为 plan.update'),
-    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'omp.backgroundLedger：异步作业回执广播 background.status started'),
-    usageMetering: N('test/conformance/capability.anchors.test.ts', 'omp.usageMetering：usage_update 快照归一为 usage.update'),
-    goalState: U(
-      'omp 无 goal 概念，不存在 goal.update 事件源',
-      'GoalBar 不出现（与 goal 面同为 unsupported）',
-    ),
-    swarmState: U(
-      'omp 无 swarm 模式位，不存在 swarm.update 事件源',
-      '不渲染 swarm 回声控件',
-    ),
-    towerState: U(
-      'omp 无塔模式位，不存在 tower.update 事件源',
-      '不渲染塔回声控件（与 tower 面同为 unsupported）',
-    ),
-    // omp 不产 `subagents.update`（角色配置回执族），但产**子代理卡**（tool.upsert）。
-    subagentCards: N('test/conformance/capability.anchors.test.ts', 'omp.subagentCards：task 工具调用识别为子代理卡'),
-    // 字段级细化：omp 产 taskPrompt/resultText/agentType/model，**不产
-    // `progress.transcript`**（omp ACP 面无子代理过程流事件，OmpAdapter.ts:2934 注释
-    // 明写「从不发送」，进度行由 taskContent() 从回执文本提取）与 stats/bgTracking。
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
-    thinkingTier: N('test/conformance/capability.anchors.test.ts', 'omp.thinkingTier：config_option_update 归一为 thinking.update（带 model 归属）'),
-    steerAck: E(
-      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不产 steer.confirmed（引擎无该事件）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
-    ),
-    contextLostSignal: N('test/conformance/capability.anchors.test.ts', 'omp.contextLostSignal：上游会话冲突签名 → session.contextLost'),
-  },
-
-  // ---------------------------------------------------------------- omp-rpc（RPC 协议的 oh-my-pi；与 omp(ACP) 并行）
+  // ---------------------------------------------------------------- omp-rpc（RPC 协议的 oh-my-pi）
   //
-  // 与 `omp` 的关系：**同一个二进制**（`resolveOmpCli` 等共享件直用），只换协议壳
-  // （`--mode rpc-ui` vs ACP）。故「同一件事两家写法不同」处一律**如实分别表态**，
-  // 不做沉默统一（差异三分类的第三类：刻意分叉必须登记）。
+  // oh-my-pi 的唯一接入形态（RPC 协议壳 `omp --mode rpc-ui`；旧 ACP 壳已移除）。
   // 事实底座 = `.dev/omp-protocol-research/32-RPC-DATA-SUPPORT-REPORT.md`（真机帧级支撑度：
   // 充足 10 / 部分 4 / 不足 1=审批）+ `src/main/engine/ompRpc/` 实现。
   'omp-rpc': {
@@ -916,6 +838,10 @@ export const ENGINE_CAPABILITIES = {
       'test/conformance/capability.anchors.test.ts',
       'omp-rpc.steer：steer 帧注入在途回合（受理即回返回 true）',
       '`{type:"steer", message, images?}` ack 1–8ms 受理即回（raw/24/s1、s6）；投递点在工具批边界，且在途可中断工具会被立刻切断（raw/23/control 实测）。',
+    ),
+    steerCancel: U(
+      'omp RPC 的 steer 帧受理即入队，协议没有撤回/取消帧，也无法按消息 id 定位已受理输入',
+      '引导中行不显示撤回图标（只显示 spinner）；回合结束后可编辑/删除该排队项',
     ),
     fork: E(
       'SessionManager.forkSession：omp-rpc 不实现 adapter.fork，走历史种子重放（serializeHistory 注入新会话）',
@@ -954,7 +880,7 @@ export const ENGINE_CAPABILITIES = {
     ),
     // 命令目录（本面）：RPC 有**注册表拉取端点** `get_available_commands`（pull 与推送
     // `available_commands_update` 实测逐字节一致，raw/2a/a-catalog-skill.jsonl），本端已接线
-    // （`refreshCommands`）→ 判 native。这与 omp/claude/kimi 的「只有服务端推送」不同：
+    // （`refreshCommands`）→ 判 native。这与 claude/kimi 的「只有服务端推送」不同：
     // 那三家靠推送合成（emulated + client-path via），本家有真拉取端点。
     commandCatalog: N(
       'test/conformance/capability.anchors.test.ts',
@@ -980,7 +906,7 @@ export const ENGINE_CAPABILITIES = {
     inFlightUsage: N(
       'test/conformance/capability.anchors.test.ts',
       'omp-rpc.inFlightUsage：在途快照先收子代理增量再返回',
-      '逐消息 `usage` 是**逐 API 调用增量**（禁差分；raw/22 三样本之和逐位等于 stats.total），故中途累计可靠 —— 与旧 omp(ACP) 该面缺席相反。',
+      '逐消息 `usage` 是**逐 API 调用增量**（禁差分；raw/22 三样本之和逐位等于 stats.total），故中途累计可靠（旧 ACP 壳该面缺席）。',
     ),
     contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'omp-rpc.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
     askUserForm: N(
@@ -992,7 +918,7 @@ export const ENGINE_CAPABILITIES = {
     planStream: N(
       'test/conformance/capability.anchors.test.ts',
       'omp-rpc.planStream：todo_reminder 归一为 plan.update（计划轴走 todo）',
-      'RPC **完全不可达 plan**（负验证三连：47 命令无 plan/goal、25 键无 plan 字段、`/plan` 落回普通 prompt，raw/26/todo-plan.jsonl）→ 计划轴由 **todo 轴**承载：`todo_reminder{todos[]}`（raw/26）+ `get_state.todoPhases` 恢复快照 → plan.update。引擎**无 plan 模式**（PLAN_MODE_SUPPORT=false）；观感与 omp ACP 的待办行条同构，机制不同。',
+      'RPC **完全不可达 plan**（负验证三连：47 命令无 plan/goal、25 键无 plan 字段、`/plan` 落回普通 prompt，raw/26/todo-plan.jsonl）→ 计划轴由 **todo 轴**承载：`todo_reminder{todos[]}`（raw/26）+ `get_state.todoPhases` 恢复快照 → plan.update。引擎**无 plan 模式**（PLAN_MODE_SUPPORT=false）；观感与待办行条同构，机制不同。',
     ),
     backgroundLedger: N(
       'test/conformance/capability.anchors.test.ts',
@@ -1042,6 +968,10 @@ export const ENGINE_CAPABILITIES = {
       'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 steer（走 FIFO 排队降级）' },
       { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    steerCancel: U(
+      'agy headless 没有 steer 通道（steer 面走客户端 FIFO 排队降级），不存在可撤回的引擎侧受理',
+      '引导中行不显示撤回图标（该引擎本就无引导中态）；排队项在回合结束后派发',
     ),
     fork: E(
       'SessionManager.forkSession：无 adapter.fork 时走历史种子重放（serializeHistory 注入新会话）',
@@ -1175,6 +1105,7 @@ export const ENGINE_CAPABILITIES = {
       'claude.steer：带 uuid 的 user 消息写进 stream-json stdin 注入在途回合（返回 true）',
       '本机探针 scripts/probe-claude-steer.mjs（CLI 2.1.287）实测：工具执行中写入 → command_lifecycle{queued} → {started}（工具边界）→ 单条 result ⇒ 同回合插话。协议能力位 msg_lifecycle_v1 为必要条件（无命运帧则无法确认消费，steer() 直接返回 false 走 FIFO 降级）。',
     ),
+    steerCancel: N('src/main/engine/claude/ClaudeAdapter.steer.test.ts', 'cancelSteer：cancel_async_message 按 uuid 撤回'),
     fork: E(
       'SessionManager.forkSession：claude 走 forkClaudeTranscript 复制转录 + --fork-session（引擎侧真分支，但非 adapter.fork 通道）',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'claude 负锚点：不实现 adapter.fork（走转录复制通道）' },
@@ -1265,6 +1196,7 @@ export const ENGINE_CAPABILITIES = {
       'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
     ),
     steer: N('test/conformance/capability.anchors.test.ts', 'dsh.steer：无在途回合时返回 false（客户端走排队降级）'),
+    steerCancel: N('src/main/engine/dsh/DshAdapter.cancelSteer.test.ts', 'cancelSteer：updateQueue remove 按 itemId 撤回'),
     fork: N('test/conformance/capability.anchors.test.ts', 'dsh.fork：无连接时返回 null（客户端走种子重放降级）'),
     compact: N(
       'test/conformance/capability.anchors.test.ts',
@@ -1327,7 +1259,7 @@ export const ENGINE_CAPABILITIES = {
     planStream: N(
       'test/conformance/capability.anchors.test.ts',
       'dsh.planStream：todo/write 归一为 plan.update（待办行条）',
-      'todo/write 全量快照（tool-todo 插件，standard/ptc/cordis 挂载）→ plan.update；dsh 无 ExitPlanMode 式计划全文（与 omp 同为「只有 plan.update」的 native 实例）',
+      'todo/write 全量快照（tool-todo 插件，standard/ptc/cordis 挂载）→ plan.update；dsh 无 ExitPlanMode 式计划全文（「只有 plan.update」的 native 实例）',
     ),
     backgroundLedger: N(
       'test/conformance/capability.anchors.test.ts',
@@ -1479,35 +1411,13 @@ export const SUBAGENT_CARD_FIELDS = {
     model: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
   },
 
-  // ---------------------------------------------------------------- omp
-  omp: {
-    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
-    transcript: U(
-      'omp ACP 面无子代理过程流事件（OmpAdapter.ts:2934 注释明写「从不发送」），进度行由 taskContent() 从回执文本提取',
-      '卡内过程区退化为进度行 + tail 摘要（旧口径），不出现按主对话管线渲染的转录视图',
-    ),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
-    stats: U(
-      'omp 无逐子代理用量通道（子代理用量进会话快照按模型分账），卡上无 stats 字段可映射',
-      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
-    ),
-    background: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
-    bgTracking: U(
-      'omp 有逐 agent 回执（异步作业终态）逐任务终态通道，缺省即 live —— detached 仅无终态通道的引擎需要',
-      '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
-    ),
-    agentType: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
-    model: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
-  },
-
   // ---------------------------------------------------------------- omp-rpc（RPC 壳）
   //
-  // 与 `omp` 的关键差别在**过程流**：RPC 三档子代理帧（`subagent_lifecycle` /
-  // `subagent_progress` / `subagent_event`）在 `set_subagent_subscription("events")`
-  // 之后（**默认 off，必须显式开**）给出完整过程流，故 transcript 由 unsupported 翻为
-  // **native**（`SubagentStream` 共享件接线）；`stats` 同样由「协议无逐代理用量」翻为
-  // native（`progress.tokens|durationMs|toolCount`，注意 tokens **不含 cacheRead**，
-  // 故卡面统计与回合入账（走子代理转写全桶）是**两条通道**，不可互替）。
+  // 过程流：RPC 三档子代理帧（`subagent_lifecycle` / `subagent_progress` /
+  // `subagent_event`）在 `set_subagent_subscription("events")` 之后（**默认 off，必须
+  // 显式开**）给出完整过程流，故 transcript 为 **native**（`SubagentStream` 共享件接线）；
+  // `stats` 同样为 native（`progress.tokens|durationMs|toolCount`，注意 tokens
+  // **不含 cacheRead**，故卡面统计与回合入账（走子代理转写全桶）是**两条通道**，不可互替）。
   'omp-rpc': {
     taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
     transcript: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
@@ -1603,10 +1513,11 @@ export const SUBAGENT_CARD_FIELDS = {
 /** 全部面 id（顺序稳定，供遍历/报告）。 */
 export const CAPABILITY_FACE_IDS = Object.keys(CAPABILITY_FACE_META) as CapabilityFaceId[];
 
-/** `SessionCapabilities` 的七个位 → 承载它的面。 */
+/** `SessionCapabilities` 的八个位 → 承载它的面。 */
 export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityFaceId> = {
   goal: 'goal',
   steer: 'steer',
+  steerCancel: 'steerCancel',
   fork: 'fork',
   compact: 'compact',
   swarm: 'swarm',
@@ -1639,6 +1550,20 @@ export function engineSupportsAskUserFreeText(engine: string | undefined): boole
 }
 
 /**
+ * 该引擎是否支持**运行中编辑 Goal**（`goalLiveEdit` 面 `state === 'native'`）。
+ *
+ * 为什么需要具名谓词：Composer / 移动端 SessionPage / GoalStatusPill 等消费点在
+ * **会话未启动或能力快照缺失**时需要静态兜底；此前每处各写一遍
+ * `?? meta?.engine === 'codex'`（五处），新增 native 引擎时漏改一处就漂移。
+ *
+ * ⚠ 快照在时消费端必须优先用 `meta.capabilities.goalLiveEdit`（实例实况 ⊆ 声明），
+ * 本谓词只作静态兜底。
+ */
+export function engineSupportsGoalLiveEdit(engine: string | undefined): boolean {
+  return capabilityOf(engine, 'goalLiveEdit')?.state === 'native';
+}
+
+/**
  * 面 → `EngineAdapter` 上的实现标识（**adapter-method** 接缝才有）。
  * 快照投影用它做「实例实况 ⊆ 声明」的向下修正：方法缺失 → 该位必为 false。
  */
@@ -1646,6 +1571,7 @@ export const FACE_ADAPTER_MEMBER: Partial<Record<CapabilityFaceId, string>> = {
   goal: 'setGoal',
   goalLiveEdit: 'supportsLiveGoalEdit',
   steer: 'steer',
+  steerCancel: 'cancelSteer',
   fork: 'fork',
   compact: 'compact',
   swarm: 'setSwarm',
@@ -1658,7 +1584,7 @@ export const FACE_ADAPTER_MEMBER: Partial<Record<CapabilityFaceId, string>> = {
   // 接口上 —— 接口上没有「读目录」这一可选方法，且新增接口方法会牵连全部引擎适配器）。
   // 它仍完全满足本映射的用途：存在性可机械核对（审计 `has()` / 快照对账 / 源码漂移规则
   // 都按成员名核对），且「方法缺失 ⇒ 本端没读目录」正是本面要探的事实（契约 282）。
-  // emulated 的引擎（omp/claude/kimi）运行时走推送/合成路径（本面 meta.seam 仍为
+  // emulated 的引擎（claude/kimi）运行时走推送/合成路径（本面 meta.seam 仍为
   // adapter-method，用于成员存在性核对），**不得**有该方法 —— 负锚点即此举证。
   commandCatalog: 'refreshCommands',
   nativeSkillPrompt: 'promptSkill',
@@ -1677,7 +1603,7 @@ export function capabilityOf(engine: string | undefined, face: CapabilityFaceId)
 }
 
 /**
- * 快照投影：`SessionCapabilities` 的六个位。
+ * 快照投影：`SessionCapabilities` 的八个位。
  *
  * 语义 = **「声明可用」∧「实例实况」**：
  *   · 声明可用 = `state !== 'unsupported'`（native 或 emulated —— emulated 有客户端
@@ -1704,6 +1630,7 @@ export function projectSessionCapabilities(
   return {
     goal: bit('goal'),
     steer: bit('steer'),
+    steerCancel: bit('steerCancel'),
     fork: bit('fork'),
     compact: bit('compact'),
     swarm: bit('swarm'),

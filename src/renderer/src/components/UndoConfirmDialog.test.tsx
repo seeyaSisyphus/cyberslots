@@ -34,7 +34,9 @@ async function mountDialog(ui: React.ReactElement): Promise<{ container: HTMLDiv
   await act(async () => {
     root.render(ui);
   });
-  return { container, root };
+  // 确认弹窗经 ColumnOverlay → OverlaySurface window 模式 portal 到 body；
+  // 返回 body 作为查询根（确认后的进度角标仍是行内渲染，同样在 body 内）。
+  return { container: document.body as unknown as HTMLDivElement, root };
 }
 
 function button(container: HTMLElement, text: string): HTMLButtonElement {
@@ -78,7 +80,6 @@ describe('UndoConfirmDialog 非阻塞执行', () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
   });
 
   it('执行失败时进度角标展示错误，可手动关闭', async () => {
@@ -108,7 +109,6 @@ describe('UndoConfirmDialog 非阻塞执行', () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
   });
 
   it('确认前仍是模态弹窗，取消可关闭', async () => {
@@ -126,7 +126,6 @@ describe('UndoConfirmDialog 非阻塞执行', () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
   });
 
   it('挂载确认弹窗时遮罩层为纯透明（bg-transparent），无 modal-backdrop 混浊色块', async () => {
@@ -140,7 +139,6 @@ describe('UndoConfirmDialog 非阻塞执行', () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
   });
 });
 
@@ -175,7 +173,6 @@ describe('UndoConfirmDialog 回退信任信息', () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
   });
 
   it('★ files 为空但 skipped 非空时仍需渲染跳过原因', async () => {
@@ -215,7 +212,6 @@ describe('UndoConfirmDialog 回退信任信息', () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
   });
 
   it('★ 30 条 skipped 位于滚动容器内，确认按钮在滚动容器外且可点', async () => {
@@ -237,6 +233,5 @@ describe('UndoConfirmDialog 回退信任信息', () => {
     await act(async () => {
       root.unmount();
     });
-    container.remove();
   });
 });

@@ -14,8 +14,8 @@
  *
  * · **实时层**（永远准）：塔开关、在跑成员数 —— 协议事件驱动。
  * · **快照层**（只在塔动作时变）：base / mission 表 / roster / 评审闸门 —— 只读
- *   `.tower/comms/state.json`。展开区底部标注「数据截至 X 前」，**绝不把快照
- *   当实时**（那正是本仓库反复踩过的「假实时」坑）。
+ *   `.tower/comms/state.json`。展开区底部标注「最后同步 HH:MM」（精确时间点），
+ *   **绝不把快照当实时**（那正是本仓库反复踩过的「假实时」坑）。
  *
  * ## 可见性与关闭记忆
  *
@@ -25,7 +25,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { ChevronRight, X } from 'lucide-react';
+import { ChevronRight, RefreshCw, X } from 'lucide-react';
 
 import {
   buildTowerRailView,
@@ -33,13 +33,15 @@ import {
   rosterUnexpectedDeath,
   towerDegradeKey,
   towerDegradeReason,
-  towerSnapshotAgeMs,
+  towerMissionStatusKey,
+  towerReviewMergeKey,
+  towerReviewStatusKey,
+  towerRosterKindKey,
   towerStatusEmoji,
   towerStatusSegments,
   type TowerRailView,
 } from '@shared/towerRail';
-import { fmtDurationShort } from '@shared/format';
-import { sameDay, two } from '@shared/dates';
+import { stampLabel } from '@shared/dates';
 import type { TowerInboxView } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
@@ -90,22 +92,12 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   });
   const membersRunning = useChatStore((s) => s.ui[sessionId]?.towerRunning ?? 0);
   const towerBusy = sessionBusy || membersRunning > 0;
-  // 1s 走针（与 GoalBar / RaceStatusPill 等全仓 11 处相对时间读数同口径）：
-  // 「数据截至 X 前」**必须自己走针**，否则渲染期取一次 Date.now() 就永久冻结
-  //（下次无关重渲染才诈尸跳变）—— 那是「把快照当实时」的假读数，正是本组件头
-  // 注释声明的禁忌。**仅在有快照时挂定时器**（无快照不显示年龄，不必空跑），
-  // 卸载清理。Hook 无条件顶层执行（hooks-guard 硬性守卫），绝不放进条件分支。
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  // 手动刷新在途（按钮转圈）。**必须顶层无条件执行**（hooks-guard 硬拦）。
+  const [refreshing, setRefreshing] = useState(false);
   // 收件箱查看器：条数可点开（在此之前只有条数、没有任何读取入口 —— 那个数字是死路）。
   // **只读**：不推进引擎的已读水位线（见 shared/types 的 TowerInboxMessage 红线）。
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inbox, setInbox] = useState<TowerInboxView | null>(null);
-  const hasAge = snapshot?.status === 'ok';
-  useEffect(() => {
-    if (!hasAge) return;
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [hasAge]);
   // 展开时强制重拉一次快照（用户主动看 = 要最新）。
   useEffect(() => {
     if (open) void refreshTower(sessionId);
@@ -116,10 +108,21 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   // 不再自己调一次 towerRailSignature，避免两处判据分叉。
   const signature = view.signature;
   const degrade = towerDegradeReason(snapshot);
-  // 年龄用走针读数（不是渲染期一次性 Date.now()）。
-  const ageMs = towerSnapshotAgeMs(snapshot, nowTick);
+  // 精确时间点（不是相对年龄）：相对时间没有主语，用户会读成「任务跑了 10 分钟」，
+  // 且每秒变化会把整块看板拖着每秒重渲染。跨日自动补 `MM-DD`。
+  const stamp = snapshot?.status === 'ok' ? stampLabel(snapshot.readAt) : null;
   const counts = view.counts;
   const segments = towerStatusSegments(counts);
+
+  /** 手动刷新（底栏按钮）：重读 `.tower/comms/state.json` 并把新快照落 store。
+   *  **用户主动点 = 要最新**，故即使内容无实质变化也要把 `readAt` 归零 ——
+   *  `refreshTower` 用 IPC 返回值就地回写（主进程只在实质变化时推事件），
+   *  否则按钮点了毫无反馈、时间点也不前移（「点了没反应」正是本仓库反复收口的坑）。 */
+  const manualRefresh = (): void => {
+    if (refreshing) return;
+    setRefreshing(true);
+    void refreshTower(sessionId).finally(() => setRefreshing(false));
+  };
 
   /** 打开收件箱查看器（**只读**）。失败也把弹层打开并如实说明原因 ——
    *  静默不弹会让用户以为「点了没反应」。 */
@@ -214,8 +217,11 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                   杜绝内容与滚动条贴合挨上；契约 357：内嵌滚动容器必须选边 .scroll-quiet。 */}
               {/* ---- 任务 ---- */}
               <TowerSection title={t('towerSectionMissions')} n={counts.total}>
-                {snapshot?.missions.map((m) => (
-                  <div key={m.id}>
+                {snapshot?.missions.map((m) => {
+                  const statusKey = towerMissionStatusKey(m.status);
+                  const statusText = statusKey ? t(statusKey) : m.status;
+                  return (
+                    <div key={m.id}>
                     {/* ⚠ 行内对齐用 `items-baseline`（**不是** `items-center`）：本行混了
                         等宽（id / 进度）与无衬线（标题 / 状态）两种字体，二者 ascent/descent
                         比例不同 —— 固定 `leading-[18px]` + `items-center` 只把**行盒**居中，
@@ -239,7 +245,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                         </span>
                       )}
                       <span className="w-[74px] shrink-0 truncate text-right text-[11px] leading-[18px] text-ink-faint">
-                        {m.status}
+                        {statusText}
                       </span>
                     </div>
                     {/* blocker 是**唯一需要人介入**的信号（塔自己解不开才会记它），
@@ -258,14 +264,16 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </TowerSection>
-
               {/* ---- 成员 ---- */}
               {view.snapshot && view.snapshot.roster.length > 0 && (
                 <TowerSection title={t('towerSectionRoster')} n={view.snapshot.roster.length}>
                   {view.snapshot.roster.map((r) => {
                     const unexpected = rosterUnexpectedDeath(r);
+                    const kindKey = towerRosterKindKey(r.kind);
+                    const kindText = kindKey ? t(kindKey) : r.kind;
                     // 同任务行：等宽 + 无衬线混排必须走基线对齐（见上方长注释）。
                     return (
                       <div key={r.name} className="flex items-baseline gap-2 py-0.5">
@@ -277,7 +285,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                             {r.name}
                           </span>
                         </Tip>
-                        <span className="w-[54px] shrink-0 text-[10.5px] leading-[18px] text-ink-faint">{r.kind}</span>
+                        <span className="w-[54px] shrink-0 text-[10.5px] leading-[18px] text-ink-faint">{kindText}</span>
                         <Tip content={r.missionId ?? r.reviewTarget ?? '—'} onlyOverflow>
                           <span className="min-w-0 flex-1 truncate text-right text-[11px] leading-[18px] text-ink-faint">
                             {r.missionId ?? r.reviewTarget ?? '—'}
@@ -306,30 +314,36 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
               {/* ---- 评审闸门 ---- */}
               {view.snapshot && view.snapshot.reviewGate.length > 0 && (
                 <TowerSection title={t('towerSectionReview')} n={view.snapshot.reviewGate.length}>
-                  {view.snapshot.reviewGate.map((g) => (
+                  {view.snapshot.reviewGate.map((g) => {
+                    const statusKey = towerReviewStatusKey(g.status);
+                    const statusText = statusKey ? t(statusKey) : g.status;
+                    const mergeKey = towerReviewMergeKey(g.merge);
+                    const mergeText = mergeKey ? t(mergeKey) : g.merge;
+                    const gateSummary = `${statusText} · ${mergeText}`;
                     // 同任务行：等宽 + 无衬线混排必须走基线对齐（见上方长注释）。
-                    <div key={g.target} className="flex items-baseline gap-2 py-0.5">
-                      <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
-                        {reviewGateClean(g.status) ? '✓' : '!'}
-                      </span>
-                      <Tip content={g.target} onlyOverflow>
-                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-[18px] text-ink">
-                          {g.target}
+                    return (
+                      <div key={g.target} className="flex items-baseline gap-2 py-0.5">
+                        <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
+                          {reviewGateClean(g.status) ? '✓' : '!'}
                         </span>
-                      </Tip>
-                      <span className="shrink-0 font-mono text-[10.5px] leading-[18px] tabular-nums text-ink-faint">
-                        r{g.round}
-                      </span>
-                      <Tip content={`${g.status} · ${g.merge}`} onlyOverflow>
-                        <span className="w-[92px] shrink-0 truncate text-right text-[11px] leading-[18px] text-ink-faint">
-                          {g.status} · {g.merge}
+                        <Tip content={g.target} onlyOverflow>
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-[18px] text-ink">
+                            {g.target}
+                          </span>
+                        </Tip>
+                        <span className="shrink-0 font-mono text-[10.5px] leading-[18px] tabular-nums text-ink-faint">
+                          r{g.round}
                         </span>
-                      </Tip>
-                    </div>
-                  ))}
+                        <Tip content={gateSummary} onlyOverflow>
+                          <span className="w-[92px] shrink-0 truncate text-right text-[11px] leading-[18px] text-ink-faint">
+                            {gateSummary}
+                          </span>
+                        </Tip>
+                      </div>
+                    );
+                  })}
                 </TowerSection>
               )}
-
               {/* ---- 收件箱 / 发现 ---- */}
               {view.snapshot && (view.snapshot.inboxCount > 0 || view.snapshot.findingsCount > 0) && (
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line/60 pt-1.5 text-[11px] leading-[18px] text-ink-faint">
@@ -354,25 +368,37 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
             </div>
           )}
 
-          {/* 新鲜度标注：快照层只在塔动作时更新，必须如实告诉用户「这是多久前的」。 */}
-          <div className="mt-1.5 flex items-center gap-2 border-t border-line/60 pt-1.5 text-[10.5px] leading-[16px] text-ink-faint">
-            {ageMs !== null && <span>{t('towerSnapshotAge', { age: fmtDurationShort(ageMs) })}</span>}
+          {/* 底栏**单行**：左「最后同步 + 刷新」，右「塔在跑提示 + 汇报 / 收尾」。
+              旧版是两行（新鲜度行 + 动作行），各带一条分割线，纵向吃掉 ~34px ——
+              用户实拍报障「这两行很占空间」。合并后只留一条顶部分割线。
+
+              文案用「最后同步」而不是「数据截至」：后者没有主语，用户会读成
+              「任务跑了 4s」「上个任务 4s 前结束」。带上动词即刻无歧义。
+              值是**精确时间点**（`stampLabel`：当日 `HH:MM`、跨日 `MM-DD HH:MM`）
+              而非相对年龄 —— 相对时间仍无主语（「10m 30s 前」是任务跑了多久还是
+              数据多久没更新？），且每秒都变会把整块看板拖着每秒重渲染。
+
+              「展开即刷新」已删除 —— 用户已经在展开区里，那句话既自相矛盾
+              （展开才刷新，可你已经展开了），又把真正的出口藏了起来。改为
+              **可点的刷新按钮**：点了就地重读并让时间点前移。 */}
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-line/60 pt-1.5 text-[10.5px] leading-[16px] text-ink-faint">
+            {stamp !== null && <span className="shrink-0">{t('towerSnapshotAt', { time: stamp })}</span>}
+            <Tip content={t('towerSnapshotRefresh')}>
+              <button
+                onClick={manualRefresh}
+                aria-label={t('towerSnapshotRefresh')}
+                className="grid h-5 w-5 shrink-0 place-items-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <RefreshCw size={11} className={refreshing ? 'animate-spin' : ''} />
+              </button>
+            </Tip>
             <span className="flex-1" />
-            <span>{t('towerSnapshotHint')}</span>
-          </div>
-          {/* 操作行：汇报（只读语义，恒可用）/ 收尾（写语义，塔忙时禁用）。
-              收尾缺失会让用户以为「关塔 = 收尾」—— 实际 setTower(false) 只退出塔模式，
-              不拆 worktree、不删分支（引擎的 TowerTeardown 才做，且它在塔**自己的回合**
-              里执行）。故这里给出口，且**塔忙时禁用**：新语义下投递 = steer 进当前回合，
-              会与塔正在做的事打架。 */}
-          <div className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 border-t border-line/60 pt-1.5">
             {towerBusy && (
-              <span className="mr-auto flex items-center gap-1 text-[10.5px] leading-[16px] text-ink-faint">
+              <span className="flex items-center gap-1">
                 <BrandSpinner size={11} color="var(--ink-faint)" />
                 {t('towerBusyHint')}
               </span>
             )}
-            {!towerBusy && <span className="mr-auto" />}
             <button
               onClick={report}
               disabled={archived}
@@ -463,13 +489,10 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
 }
 
 /** 收件箱消息时间：今天只出 `HH:mm`，跨天补 `MM-DD`；解析失败原样透出
- *  （**不编造时间** —— 读不到就说读不到）。 */
+ *  （**不编造时间** —— 读不到就说读不到）。与底栏「最后同步」共用 `stampLabel`。 */
 function fmtInboxTime(iso: string): string {
-  const d = new Date(iso);
-  const ts = d.getTime();
-  if (Number.isNaN(ts)) return iso || '—';
-  const hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
-  return sameDay(ts, Date.now()) ? hm : `${two(d.getMonth() + 1)}-${two(d.getDate())} ${hm}`;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? stampLabel(ts) : iso || '—';
 }
 
 /** 分组标题行 + 计数胶囊 + 刚性列内容（照 TeamRosterCard 的排版手法）。

@@ -49,10 +49,27 @@ export function Sheet({
   const { mounted, leaving } = useEnterLeave(open, 240);
   const kbInset = useKeyboardInset();
   const [dragY, setDragY] = useState(0);
+  /** 拖拽期：进场动画必须让位（CSS 动画的声明值优先级高于内联 transform，
+   *  动画未结束时会压住 translateY(dragY)，手势不跟手）。 */
+  const [dragging, setDragging] = useState(false);
+  /** 进场动画已结束（或已被拖拽打断）：不再回挂进场类，防松手/松指后动画重播。 */
+  const [entered, setEntered] = useState(false);
   const startYRef = useRef(0);
   const currentYRef = useRef(0);
   const draggingRef = useRef(false);
   const armedRef = useRef(false);
+  // 重新打开时重置进场动画状态（组件在 mounted=false 期间不卸载，状态会留存）。
+  // 用「上一次渲染的 open」派生状态（React 官方 setState-during-render 模式），
+  // 避免 effect 晚一帧导致进场动画首帧从终态闪一下。
+  const [prevOpen, setPrevOpen] = useState(open);
+  if (prevOpen !== open) {
+    setPrevOpen(open);
+    if (open) {
+      setEntered(false);
+      setDragging(false);
+      setDragY(0);
+    }
+  }
 
   if (!mounted) return null;
 
@@ -66,6 +83,10 @@ export function Sheet({
     currentYRef.current = t.clientY;
     draggingRef.current = true;
     armedRef.current = false;
+    // 拖拽一开始就摘掉进场动画（含进场动画仍在播放的窗口期），并标记已进场，
+    // 保证松手后不会把进场动画重新播一遍。
+    setDragging(true);
+    setEntered(true);
   };
 
   const onTouchMove = (e: TouchEvent<HTMLDivElement>): void => {
@@ -94,6 +115,17 @@ export function Sheet({
       haptics.impact('medium');
       onClose();
     }
+    // 先退出拖拽态再归零 dragY：内联 transition 恢复 260ms，回弹才有动画。
+    setDragging(false);
+    setDragY(0);
+    armedRef.current = false;
+  };
+
+  /** 触摸被系统打断（来电/手势接管）：回弹但不触发关闭。 */
+  const onTouchCancel = (): void => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    setDragging(false);
     setDragY(0);
     armedRef.current = false;
   };
@@ -113,6 +145,17 @@ export function Sheet({
         ? `flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
         : `flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
     : `w-full max-w-md ${hasCustomRounded ? '' : 'rounded-sheet'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
+  // 进场动画类只在「进场尚未完成且未在拖拽」时挂载：动画结束（animationend）后
+  // 摘掉，避免拖拽打断动画后松手把进场动画重播一遍；离场类仍由 leaving 独占。
+  const enterAnimCls = leaving
+    ? isDock
+      ? 'sheet-dock-out'
+      : 'sheet-card-out'
+    : entered || dragging
+      ? ''
+      : isDock
+        ? 'sheet-dock-in'
+        : 'sheet-card-in';
   const content = (
     <div
       className={`${overlayCls} ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
@@ -124,7 +167,7 @@ export function Sheet({
       onClick={dismissable ? onClose : undefined}
     >
       <div
-        className={`${cardCls} ${leaving ? (isDock ? 'sheet-dock-out' : 'sheet-card-out') : isDock ? 'sheet-dock-in' : 'sheet-card-in'}`}
+        className={`${cardCls} ${enterAnimCls}${dragging ? ' sheet-dragging' : ''}`}
         style={{
           background: 'var(--bg)',
           // 键盘避让：贴底抽屉整体抬到键盘上方（resizes-visual / meta 未生效的内核）。
@@ -145,13 +188,20 @@ export function Sheet({
               ? '88vh'
               : undefined,
           transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
-          transition: draggingRef.current ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
+          // 拖拽中禁用过渡（跟手）；松手（dragging=false）时保留 260ms，dragY
+          // 归零才会平滑回弹 —— 不能在 dragY=0 时把 transition 一起丢掉。
+          transition: dragging ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
           pointerEvents: 'auto',
         }}
         onClick={(e) => e.stopPropagation()}
+        onAnimationEnd={(e) => {
+          // 只认卡片自身的进场/离场动画（子元素动画会冒泡）；进场结束后摘掉动画类。
+          if (!leaving && e.target === e.currentTarget) setEntered(true);
+        }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchCancel}
       >
         {children}
       </div>

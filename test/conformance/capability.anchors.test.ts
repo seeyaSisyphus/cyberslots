@@ -18,7 +18,6 @@ import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
-import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import { OmpRpcAdapter } from '../../src/main/engine/ompRpc/OmpRpcAdapter';
 import {
   assistantMessageEnd,
@@ -656,153 +655,16 @@ describe('锚点 · opencode', () => {
   });
 });
 
-// ---------------------------------------------------------------- omp
+// ---------------------------------------------------------------- omp（ACP 壳已移除）
 
-function omp(): {
-  adapter: OmpAdapter;
-  as: { promptActive: boolean; turnId: number; lastUsage?: { used: number; size: number }; onSessionUpdate: (n: unknown) => void; client: unknown };
-  events: EngineEvent[];
-} {
-  const events: EngineEvent[] = [];
-  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
-  const as = adapter as unknown as {
-    promptActive: boolean;
-    turnId: number;
-    lastUsage?: { used: number; size: number };
-    onSessionUpdate: (n: unknown) => void;
-    client: unknown;
-  };
-  as.promptActive = true;
-  as.turnId = 1;
-  return { adapter, as, events };
-}
-
-describe('锚点 · omp', () => {
-  it('omp.fork：ACP session/fork 取新会话 id', async () => {
-    const { adapter, as } = omp();
-    as.client = { unstable_forkSession: async () => ({ sessionId: 'forked-1' }) };
-    const res = await adapter.fork();
-    expect(res).toEqual({ engineSessionId: 'forked-1' });
-    await adapter.dispose();
-  });
-
-  it('omp.compact：/compact 回合经 prompt 通道发起', async () => {
-    const { adapter, as, events } = omp();
-    as.client = { prompt: async () => ({ stopReason: 'end_turn' }) };
-    await adapter.compact();
-    expect(of(events, 'turn.ended').some((e) => e.backgroundKind === 'compact')).toBe(true);
-    await adapter.dispose();
-  });
-
-  it('omp.inFlightUsage：在途快照先收子代理增量再返回', async () => {
-    const { adapter, as } = omp();
-    // 在途快照来自 turnUsage 累计；建账需**活跃回合内**的用量帧。
-    as.client = {
-      prompt: async () => {
-        as.onSessionUpdate({
-          update: { sessionUpdate: 'usage_update', used: 100, size: 200, cost: { amount: 0 } },
-        });
-        return { stopReason: 'end_turn' };
-      },
-    };
-    void adapter.prompt('继续');
-    await new Promise((r) => setTimeout(r, 10));
-    expect(adapter.snapshotInFlightUsage()).not.toBeNull();
-    await adapter.dispose();
-  });
-
-  it('omp.askUserForm：elicitation 表单出 permission.request 卡', async () => {
-    const { adapter, as, events } = omp();
-    const client = (adapter as unknown as { buildClient: () => { unstable_createElicitation?: (p: Json) => Promise<unknown> } }).buildClient();
-    void client.unstable_createElicitation?.({
-      mode: 'form',
-      sessionId: 'sess-1',
-      message: '请选择',
-      requestedSchema: { type: 'object', properties: { q0: { type: 'string', title: '方案', oneOf: [{ const: 'A', title: 'A' }] } } },
-    });
-    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
-    await adapter.dispose();
-  });
-
-  it('omp.planStream：plan 通道归一为 plan.update', async () => {
-    const { adapter, as, events } = omp();
-    as.onSessionUpdate({ update: { sessionUpdate: 'plan', entries: [{ content: '步骤一', status: 'pending', priority: 'high' }] } });
-    expect(of(events, 'plan.update').length).toBeGreaterThan(0);
-    await adapter.dispose();
-  });
-
-  it('omp.backgroundLedger：异步作业回执广播 background.status started', async () => {
-    const { adapter, as, events } = omp();
-    as.onSessionUpdate({
-      update: {
-        sessionUpdate: 'tool_call_update',
-        toolCallId: 'tc-bg1',
-        status: 'completed',
-        rawOutput: { content: [{ type: 'text', text: 'Backgrounded as job j1; result will be delivered automatically.' }], details: { async: { state: 'running', jobId: 'j1', type: 'bash' } } },
-      },
-    });
-    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
-    await adapter.dispose();
-  });
-
-  it('omp.usageMetering：usage_update 快照归一为 usage.update', async () => {
-    const { adapter, as, events } = omp();
-    as.onSessionUpdate({ update: { sessionUpdate: 'usage_update', used: 512, size: 1024 } });
-    expect(of(events, 'usage.update').map((e) => [e.used, e.size])).toEqual([[512, 1024]]);
-    await adapter.dispose();
-  });
-
-  it('omp.subagentCards：task 工具调用识别为子代理卡', async () => {
-    const { adapter, as, events } = omp();
-    // 真实识别形状（OmpAdapter.test.ts:141 同款）：rawInput.agent + task →
-    // 实现把 toolName 改写为 'task'（渲染层 isTaskTool 的锚点）。
-    as.onSessionUpdate({
-      update: {
-        sessionUpdate: 'tool_call',
-        toolCallId: 'tc-task',
-        title: '审计模块',
-        kind: 'other',
-        status: 'in_progress',
-        rawInput: { agent: 'task', task: '审计一下模块', effort: 'high' },
-      },
-    });
-    expect(of(events, 'tool.upsert').some((u) => u.toolName === 'task')).toBe(true);
-    await adapter.dispose();
-  });
-
-  it('omp.thinkingTier：config_option_update 归一为 thinking.update（带 model 归属）', async () => {
-    const { adapter, as, events } = omp();
-    as.currentModelId = 'old/model';
-    as.onSessionUpdate({
-      update: {
-        sessionUpdate: 'config_option_update',
-        configOptions: [
-          { id: 'model', currentValue: 'new/model', options: [{ value: 'old/model' }, { value: 'new/model' }] },
-          { id: 'thinking', currentValue: 'high', options: [{ value: 'off' }, { value: 'high' }] },
-        ],
-      },
-    });
-    expect(of(events, 'thinking.update').map((e) => [e.current, e.model])).toEqual([['high', 'new/model']]);
-    await adapter.dispose();
-  });
-
-  it('omp.contextLostSignal：上游会话冲突签名 → session.contextLost', async () => {
-    const { adapter, as, events } = omp();
-    // 真实签名路径（OmpAdapter.test.ts「签名 + 极短 + 无工具 + 快速回合」同款）：
-    // 回放 `session <id> is already in use` 文本，实现做文本后置识别。
-    as.client = {
-      prompt: async () => {
-        as.onSessionUpdate({
-          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'session abc is already in use' } },
-        });
-        return { stopReason: 'end_turn' };
-      },
-    };
-    await adapter.prompt('kimi你的意见');
-    expect(of(events, 'session.contextLost').length).toBeGreaterThan(0);
-    await adapter.dispose();
-  });
-});
+// 旧 ACP 壳 `omp` 的锚点随适配器一并删除；oh-my-pi 现由下方 `omp-rpc` 承载。
+// 删除时接受的**能力降级**（已在 `@shared/engineCapabilities` 如实登记）：
+//   · fork：native（ACP `session/fork`）→ emulated（历史种子重放；负锚点见
+//     「omp-rpc 负锚点：不实现 adapter.fork」）；
+//   · contextLostSignal：native（ACP 会话冲突文本签名 → session.contextLost）→
+//     unsupported（RPC 无专用事件，上下文丢失由通用 error 卡承载）。
+// 其余面（usage / background / compact / ask / thinking / plan / subagent）由
+// `omp-rpc` 探针继续覆盖，不因本次移除产生免检格。
 
 // ---------------------------------------------------------------- antigravity
 
@@ -1125,7 +987,10 @@ describe('锚点 · dsh', () => {
   it('dsh.steerAck：user/message 的 rpcId 回显发 steer.confirmed', async () => {
     const { adapter, as, events } = dsh();
     // 先登记 pendingSteer（steer 需在途回合；这里直接注入登记态以锚定确认链路）。
-    (adapter as unknown as { pendingSteer: unknown }).pendingSteer = { requestId: 'r1', messageId: 'msg-1', turnId: 1 };
+    // 登记表为 Map<requestId, {messageId,turnId}>（多 steer 在途，按 rpcId 反查）。
+    (adapter as unknown as { pendingSteer: Map<string, unknown> }).pendingSteer = new Map([
+      ['r1', { messageId: 'msg-1', turnId: 1 }],
+    ]);
     as.onEvent({ kind: 'userMessage', sessionId: 'ses1', messageId: 'm1', rpcId: 'r1' });
     expect(of(events, 'steer.confirmed').length).toBeGreaterThan(0);
     await adapter.dispose();
@@ -1226,27 +1091,6 @@ describe('锚点 · askUserFreeText（自由文本回答回喂引擎）', () => 
     expect(JSON.parse(reply?.body ?? '{}')).toEqual({ answer: { q0: '我的自定义回答' } });
     // 自由文本走 reply 而非 DELETE（取消判据只认「既无 note 也无选项」）。
     expect(calls.some((c) => c.body === undefined && c.path.includes('/form/frm_1?'))).toBe(false);
-    await adapter.dispose();
-  });
-
-  it('omp.askUserFreeText：note 原文进 otherKey 字段', async () => {
-    const { adapter, as, events } = omp();
-    const client = (adapter as unknown as { buildClient: () => { unstable_createElicitation?: (p: Json) => Promise<unknown> } }).buildClient();
-    const pending = client.unstable_createElicitation?.({
-      mode: 'form',
-      sessionId: 'sess-1',
-      message: '请选择',
-      requestedSchema: {
-        type: 'object',
-        properties: {
-          q0: { type: 'string', title: '选哪个？', oneOf: [{ const: 'A', title: 'A' }] },
-          q0__other: { type: 'string', title: 'Other (type your own)' },
-        },
-      },
-    });
-    const card = of(events, 'permission.request')[0]!;
-    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
-    await expect(pending).resolves.toEqual({ action: 'accept', content: { q0__other: '我的自定义回答' } });
     await adapter.dispose();
   });
 
@@ -1382,24 +1226,6 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
   it('opencode 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）', () => {
     const { adapter } = opencode();
     expect(adapter.setSubagentModels).toBeUndefined();
-    void adapter.dispose();
-  });
-
-  it('omp 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
-    const { adapter } = omp();
-    expect(adapter.steer).toBeUndefined();
-    void adapter.dispose();
-  });
-
-  it('omp 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）', () => {
-    const { adapter } = omp();
-    expect(adapter.setSubagentModels).toBeUndefined();
-    void adapter.dispose();
-  });
-
-  it('omp 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
-    const { adapter } = omp();
-    expect(adapter.steerConfirmable).toBeUndefined();
     void adapter.dispose();
   });
 
@@ -1547,7 +1373,7 @@ function ompRpc(): {
   return { adapter, as, events, sent, requests };
 }
 
-describe('锚点 · omp-rpc（RPC 壳 --mode rpc-ui，与 omp(ACP) 并行）', () => {
+describe('锚点 · omp-rpc（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）', () => {
   it('omp-rpc.goal：goal 命令建目标并归一为 goal.update', async () => {
     const { adapter, as, events, requests } = ompRpc();
     as.transport.request = async (command: Json) => {

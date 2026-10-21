@@ -8,8 +8,9 @@
     "useDefineForClassFields": true,
     "paths": {
       "@/*": ["./src/renderer/src/*"],
-      "@shared/*": ["./src/shared/*"]
+      "@shared/*": ["./src/shared/*"],
+      "@shared-ui/*": ["./src/shared-ui/*"]
     }
   },
-  "include": ["src/renderer/src/**/*", "src/shared/**/*.ts", "src/preload/index.d.ts"]
+  "include": ["src/renderer/src/**/*", "src/shared/**/*.ts", "src/shared-ui/**/*", "src/preload/index.d.ts"]
 }

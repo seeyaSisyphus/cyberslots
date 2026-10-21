@@ -120,13 +120,11 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
     // 写成条件展开（空则省略）会让新手机端配旧桌面时**永久只读**。
     const pub = toPublicSettings(legacySettings());
     expect(pub.opencodeHiddenModels).toEqual([]);
-    expect(pub.ompHiddenModels).toEqual([]);
     expect(pub.opencodeHiddenModels).not.toBeUndefined();
-    expect(pub.ompHiddenModels).not.toBeUndefined();
   });
 
   it('★ omp-rpc 第三栏缺省也**恒下发 []**（不是省略键）—— 删掉投影行即红', () => {
-    // 与 opencode/omp 同口径：`undefined` = 桌面无此功能（手机端整块只读），
+    // 与 opencode 同口径：`undefined` = 桌面无此功能（手机端整块只读），
     // `[]` = 有功能、当前全显示。写成条件展开（空则省略）会让新手机端配旧桌面退化成永久只读。
     const pub = toPublicSettings(legacySettings());
     expect(pub.ompRpcHiddenModels).toEqual([]);
@@ -136,23 +134,20 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
   });
 
   it('显式值原样下发；显式空数组也是 []', () => {
-    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: ['rpc/z'] })))
-      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: ['rpc/z'] });
+    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompRpcHiddenModels: ['rpc/z'] })))
+      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompRpcHiddenModels: ['rpc/z'] });
     expect(toPublicSettings(legacySettings({ opencodeHiddenModels: [] })).opencodeHiddenModels).toEqual([]);
     expect(toPublicSettings(legacySettings({ ompRpcHiddenModels: [] })).ompRpcHiddenModels).toEqual([]);
   });
 
-  it('★ 三栏各自独立、互不套用：只改一栏时另两栏投影不受影响', () => {
+  it('★ 两栏各自独立、互不套用：只改一栏时另一栏投影不受影响', () => {
     // 跨引擎套用是静默耦合（用户以为只在 omp 隐藏，omp-rpc 也跟着变）——两份黑名单
     // 必须各读各的键。改错键名（如 omp-rpc 支读 ompHiddenModels）会让本用例转红。
     const onlyOc = toPublicSettings(legacySettings({ opencodeHiddenModels: ['oc/x'] }));
-    expect(onlyOc).toMatchObject({ opencodeHiddenModels: ['oc/x'], ompHiddenModels: [], ompRpcHiddenModels: [] });
-
-    const onlyOmp = toPublicSettings(legacySettings({ ompHiddenModels: ['omp/y'] }));
-    expect(onlyOmp).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: [] });
+    expect(onlyOc).toMatchObject({ opencodeHiddenModels: ['oc/x'], ompRpcHiddenModels: [] });
 
     const onlyRpc = toPublicSettings(legacySettings({ ompRpcHiddenModels: ['rpc/z'] }));
-    expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: [], ompRpcHiddenModels: ['rpc/z'] });
+    expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompRpcHiddenModels: ['rpc/z'] });
   });
 
   it('antigravity 黑名单不下发（冻结期：不新增任何 agy 跨端面）', () => {
@@ -256,7 +251,7 @@ describe('toRemoteMessages turn_end usage 投影', () => {
         apiCallsEstimated: true,
         approx: false,
       },
-      engine: 'omp',
+      engine: 'omp-rpc',
       modelId: 'gpt-x',
       effort: 'high',
     } as unknown as UnifiedMessage;
@@ -272,7 +267,7 @@ describe('toRemoteMessages turn_end usage 投影', () => {
       approx: false,
     });
     // 回答信息卡快照字段同样下发（手机端据此渲染引擎/模型/思考档）。
-    expect(out.engine).toBe('omp');
+    expect(out.engine).toBe('omp-rpc');
     expect(out.modelId).toBe('gpt-x');
     expect(out.effort).toBe('high');
   });
@@ -1057,5 +1052,38 @@ describe('toRemoteMessageBody — 子代理转录 parity', () => {
     expect((out.task?.subagent as Record<string, unknown> | undefined)?.sessionFile).toBeUndefined();
     expect(out.task?.progress?.transcript?.[0]).toMatchObject({ kind: 'tool_call', streaming: true, output: 'partial' });
     expect(out.task?.progress?.transcript?.[1]).toMatchObject({ kind: 'notice', noticeLevel: 'warning', text: 'Compacting' });
+  });
+});
+
+describe('toRemoteMessages turn_end 后台任务链终态判据投影', () => {
+  it('★ backgroundPending / backgroundKind 必须透传（否则手机端无法收口多阶段任务）', () => {
+    const msg = {
+      kind: 'turn_end',
+      id: 'te-bg-run',
+      turnId: 1,
+      stopReason: 'background',
+      backgroundKind: 'goal-idle',
+      backgroundPending: false,
+      createdAt: 1,
+    } as unknown as UnifiedMessage;
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'turn_end') throw new Error('kind mismatch');
+    expect(out.backgroundKind).toBe('goal-idle');
+    expect(out.backgroundPending).toBe(false);
+    expect(out.userStopped).toBeUndefined();
+  });
+
+  it('userStopped 必须透传（手机端与桌面共用折叠判据）', () => {
+    const msg = {
+      kind: 'turn_end',
+      id: 'te-user-stop',
+      turnId: 1,
+      stopReason: 'end_turn',
+      userStopped: true,
+      createdAt: 1,
+    } as unknown as UnifiedMessage;
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'turn_end') throw new Error('kind mismatch');
+    expect(out.userStopped).toBe(true);
   });
 });

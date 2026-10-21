@@ -44,7 +44,7 @@ import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
-import type { EngineAdapter } from './EngineAdapter';import { KimiKapAdapter } from './kimi/KimiKapAdapter';
+import type { EngineAdapter, SteerCancelResult } from './EngineAdapter';import { KimiKapAdapter } from './kimi/KimiKapAdapter';
 import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
@@ -57,7 +57,6 @@ import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
-import { ompSubagentRoot, subagentFilesFingerprint, subagentGenMsFromFiles } from './omp/subagentUsage';
 import { compatAudit } from './compatAudit';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
@@ -74,8 +73,7 @@ import { UsageLedger, usageRowFpVariants, type LedgerEngineId, type UsageRow } f
 import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../usage/phantomCheckpointRows';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
-import { OmpAdapter } from './omp/OmpAdapter';
-import { fetchOmpCatalogCached } from './omp/resolveOmp';
+import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 import { isModelNotFoundError, pickReplacementModel } from './modelHeal';
 import { OmpRpcAdapter, OMP_RPC_GOAL_OVERLAY_YAML } from './ompRpc/OmpRpcAdapter';
 import { resolveOmpRpcResumeTarget, sameOmpRpcSessionRef } from './ompRpc/resumeTarget';
@@ -111,6 +109,7 @@ import {
   workspacePathKey,
 } from '../workspace/workspacePaths';
 import { resolveWorkspaceName } from '@shared/workspaceName';
+import { isPathInsideAnyRoot } from '@shared/localLinks';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from './automatedPromptGuard';
 import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
 import { inlineImageMime } from './attachments';
@@ -516,15 +515,18 @@ export class SessionManager {
    *  冲账行刻意不带 turnId（见 `flushBackgroundUsage`），其台账 merge 键退化为
    *  `legacy:${ts}|…` —— 同毫秒两次冲账会互相覆盖，故保证 ts 严格递增。 */
   private readonly bgFlushTs = new Map<string, number>();
-  /** omp 存量回算的进程内缓存（sessionId → 目录指纹 + 全量时长）：指纹不变即
-   *  复用，面板反复打开零重读；内存表随进程消亡，天然不跨进程代际。 */
-  private readonly ompBackfillCache = new Map<string, { fp: string; totalMs: number }>();
   /** 完成语义延迟登记：turn.ended 时 backgroundPending=true（引擎后台任务
    *  存活或待接续）的会话未「消停」——不盖 completedAt、不发完成通知，等
    *  drain 统一实现（路径 A = 无挂起回合收尾；路径 B = background.status
    *  alive/pending 双归零且无活跃回合）。随会话删除清理。 */
   private readonly deferredCompletion = new Set<string>();
   private readonly steerEcho: SteerEchoTracker;
+  /** 显式 `cancelSteer` 在途的 (sessionId\0messageId) → 是否已由 adapter 自发
+   *  emit 并下发过 `steer.cancelled`。adapter 成功路径会在 Promise 兑现前同步
+   *  emit 一帧，cancelSteer 又会按返回值 forward 一帧（契约要求 reason:'user'）；
+   *  两者只能出一帧：事件先到就以事件为准，否则由显式路径补发。用「在途集合」
+   *  而非时间窗去重：同一队列项撤回后可以再次 steer/再次撤回，时间窗会误吞后续帧。 */
+  private readonly steerCancelInFlight = new Map<string, { forwarded: boolean }>();
 
   /** 提问 mark 快照的等待上限：影子 git 在同 root 多会话争用时可能排队
    *  数秒到数分钟，而 mark 只是「回退到此提问」的还原点、不是消息投递的
@@ -640,10 +642,10 @@ export class SessionManager {
   async engineEffortsFor(engine: EngineId, modelId: string): Promise<{ efforts: string[]; defaultEffort?: string } | undefined> {
     if (!modelId) return undefined;
     try {
-      if (engine === 'omp' || engine === 'omp-rpc') {
-        // omp 家族（ACP 与 RPC 同一二进制、同一模型目录）的 thinking[] 是模型相关的：
-        // 切模型后必须按新模型水合，否则手机端只剩基础两档且下发 auto（引擎侧精细档
-        // 丢失，与桌面所见即所得脱节）。
+      if (engine === 'omp-rpc') {
+        // omp-rpc（oh-my-pi RPC 壳）的 thinking[] 是模型相关的：切模型后必须按新模型
+        // 水合，否则手机端只剩基础两档且下发 auto（引擎侧精细档丢失，与桌面所见即
+        // 所得脱节）。
         const entry = (await fetchOmpCatalogCached()).models.find((m) => m.slug === modelId);
         if (entry?.reasoning === false) return undefined; // 非思考模型无档位面
         const efforts = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : [...OMP_BASE_EFFORTS];
@@ -1767,7 +1769,17 @@ export class SessionManager {
   /** 渲染层「取消自动重试」按钮：waiting 只清定时器；running 顺带中断当前重试回合。 */
   cancelAutoRetry(sessionId: string): void {
     const retry = this.turnRetries.get(sessionId);
-    if (!retry) return;
+    if (!retry) {
+      // 无客户端重试链：可能是引擎在自己 agent loop 内跑自动重试（omp-rpc），
+      // 取消须走引擎通道（`abort_retry`）；无该能力或无在途重试时天然 no-op。
+      const adapter = this.sessions.get(sessionId)?.adapter;
+      if (adapter?.cancelEngineRetry) {
+        void adapter.cancelEngineRetry().catch((err) => {
+          log.warn('session', 'cancel engine auto-retry failed', { sessionId }, err);
+        });
+      }
+      return;
+    }
     const interruptRunning = retry.phase === 'running';
     this.cancelTurnRetry(sessionId, 'user-cancel');
     if (interruptRunning) {
@@ -2949,7 +2961,7 @@ export class SessionManager {
    */
   private async healUnavailableModel(s: LiveSession, err: unknown, genAtStart: number): Promise<boolean> {
     const engine = s.meta.engine;
-    if (engine !== 'omp' && engine !== 'omp-rpc') return false;
+    if (engine !== 'omp-rpc') return false;
     // 用户 setModel 在途（desiredModel）：显式选择优先，别和用户抢。启动失败若正是
     // 他刚选的模型，等这条链失败收尾后由下一次启动带新预算再自愈。
     if (s.desiredModel) return false;
@@ -3678,12 +3690,7 @@ export class SessionManager {
   ): { engineChanged: boolean; targetModel: string; targetEffort: string | undefined; targetPreset: string | undefined } {
     const engineChanged = engine !== src.meta.engine;
     const defaults = this.settings.get().engineDefaults?.[engine];
-    /** omp 家族：ACP 壳与 RPC 壳共用同一二进制/目录/slug。 */
-    const ompFamily = (e: SessionMeta['engine']): boolean => e === 'omp' || e === 'omp-rpc';
-    // 同族但跨引擎（omp ↔ omp-rpc）且目标未配默认 → 沿用源会话模型（slug 通用）。
-    const familyModel =
-      engineChanged && ompFamily(engine) && ompFamily(src.meta.engine) ? (src.meta.modelId ?? '') : '';
-    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '') || familyModel;
+    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
     const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
     // preset 仅 dsh 有概念：非 dsh 目标恒 undefined —— 否则 dsh→claude 会把
     // agentPreset 残带进 claude 的 meta 并随投影外泄。同引擎腿沿源会话值
@@ -4479,7 +4486,7 @@ export class SessionManager {
     // 交接口径：全量（缺省，信息无损）或 keep-prose（装不下时，正文全留 + 子代理结论全留）。
     // ★ 原生交接（有 codec 的目标引擎 + 全量档 + 装得下）：历史不再压成一段纯
     // 文本种子，而是合成为该引擎自己的会话文件 —— 两个前提缺一不可：
-    //   · 目标引擎在 codec 注册表里（`codecFor`；目前**文件级** claude / codex / omp / dsh
+    //   · 目标引擎在 codec 注册表里（`codecFor`；目前**文件级** claude / codex / omp-rpc / dsh
     //     + **协议级** opencode —— 其余引擎没有 codec，行为**完全不变**，仍走文本
     //     种子，不为它们写占位 codec）；
     //   · 全量档（有损档 keep-prose 没有「保留真结构」的诉求：它只裁**工具输出的原文**，
@@ -4836,6 +4843,15 @@ export class SessionManager {
   /** 压缩在途的会话集（主进程权威，跨渲染层重挂载存活）。 */
   private readonly compactingSessions = new Set<string>();
 
+  /** 变更面板的路径闸口：diff/回退只接受会话工作区根内的绝对路径。
+   *  changeTracker 的读盘（existsSync/safeRead）本身不做边界校验，越界路径
+   *  会直接读到工作区外（契约 362 的只读边界）。 */
+  private changePathInsideSession(meta: SessionMeta, path: string): boolean {
+    if (!path) return false;
+    const roots = this.effectiveWorkspaceRoots(meta);
+    return roots.length > 0 && isPathInsideAnyRoot(path, roots);
+  }
+
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。
    *  主对话会同时归并已挂接的赛马 Builder 会话变更（见 linkChanges）。 */
   changesList(sessionId: string): Promise<SessionChangeEntry[]> {
@@ -4846,7 +4862,10 @@ export class SessionManager {
   /** 单文件编辑前/后内容（diff 视图）。主对话入口会解析到实际归属会话。 */
   changesDiff(sessionId: string, path: string): Promise<SessionChangeDiff> {
     const s = this.sessions.get(sessionId);
-    return s ? this.changes.diffMerged(sessionId, s.meta.cwd, path) : Promise.resolve({ path, before: null, after: null });
+    if (!s || !this.changePathInsideSession(s.meta, path)) {
+      return Promise.resolve({ path, before: null, after: null });
+    }
+    return this.changes.diffMerged(sessionId, s.meta.cwd, path);
   }
 
   /** 回退（默认只撤销实际归属会话的改动；force = 整文件恢复到基线）；path 省略 = 全部。
@@ -4856,13 +4875,18 @@ export class SessionManager {
     if (s?.meta.archived) {
       return Promise.reject(new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes')));
     }
-    return s ? this.changes.revertMerged(sessionId, s.meta.cwd, path, force) : Promise.resolve({ reverted: [], conflicts: [] });
+    if (!s || (path && !this.changePathInsideSession(s.meta, path))) {
+      return Promise.resolve({ reverted: [], conflicts: [] });
+    }
+    return this.changes.revertMerged(sessionId, s.meta.cwd, path, force);
   }
 
   /** 接受（保留改动、标记已接受）；path 省略 = 全部。主对话入口会落到实际归属会话。 */
   async changesAccept(sessionId: string, path?: string): Promise<void> {
     const s = this.sessions.get(sessionId);
-    if (s) await this.changes.acceptMerged(sessionId, s.meta.cwd, path);
+    if (!s) return;
+    if (path && !this.changePathInsideSession(s.meta, path)) return;
+    await this.changes.acceptMerged(sessionId, s.meta.cwd, path);
   }
 
   /** 变更面板「撤销回退」入口的可用性（上次回退的反悔快照文件清单）。 */
@@ -5113,6 +5137,48 @@ export class SessionManager {
     } finally {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     }
+  }
+
+  /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。
+   *
+   * 契约（与渲染层 chatStore.cancelSteer 对齐）：
+   *   · 无 `adapter.cancelSteer` → `'unsupported'`（能力面 steerCancel 的 unsupported 引擎）；
+   *   · adapter 返回 `'cancelled'` → 清 SteerEchoTracker 待回显登记（不再补发
+   *     user.echo）+ forward `steer.cancelled`（reason:'user'）+ 返回 `'cancelled'`；
+   *   · adapter 返回 `'consumed'` → **不清登记**（等 steer.confirmed / 60s 兜底），
+   *     返回 `'consumed'`；渲染层保持 steering 等确认事件移除，并提示「已进入当前回合」；
+   *   · adapter 自行 emit `steer.cancelled`（reason:'engine'）→ 由 onEngineEvent
+   *     清登记并 forward；若显式 cancelSteer 在途，则以先到的事件帧为准，
+   *     本方法不再重复 forward（同一撤回只出一帧）。
+   */
+  async cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult> {
+    const s = this.require(sessionId);
+    const adapter = s.adapter;
+    if (!adapter?.cancelSteer) return 'unsupported';
+    let result: SteerCancelResult;
+    // 在途标记必须先于 adapter 调用：adapter 可能在 Promise 兑现前同步 emit
+    // `steer.cancelled`，forward 据此记录「事件已下发」，避免下面重复 forward。
+    const inFlightKey = this.steerCancelKey(sessionId, messageId);
+    const marker = { forwarded: false };
+    this.steerCancelInFlight.set(inFlightKey, marker);
+    try {
+      result = await adapter.cancelSteer(messageId);
+    } catch (err) {
+      log.warn('session', 'cancelSteer failed', { sessionId, messageId }, err);
+      return 'unknown';
+    } finally {
+      this.steerCancelInFlight.delete(inFlightKey);
+    }
+    if (result === 'cancelled') {
+      // 已撤销：清待回显登记（该 steer 不会再有 user.echo），并如实通知渲染层
+      // 清 steering 标记、**保留队列项在原位置**（之后按普通排队项派发）。
+      // adapter 已自行 emit 并下发过同一撤回时不再重复（同一撤回只出一帧）。
+      this.cancelPendingSteerEcho(sessionId, messageId);
+      if (!marker.forwarded) this.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'user' });
+    }
+    // 'consumed'：保留待回显登记 —— 由 steer.confirmed 或 60s 兜底收口
+    // （契约要求不静默删除、不假装成功；渲染层据返回值提示「已进入当前回合」）。
+    return result;
   }
 
   private async steerInner(
@@ -5417,6 +5483,10 @@ export class SessionManager {
   private readonly towerSnapshots = new Map<string, TowerSnapshot>();
   /** 在途重读（单飞：塔一次动作可能连发多个 Tower* 结果，避免并发读盘风暴）。 */
   private readonly towerSnapshotInFlight = new Map<string, Promise<TowerSnapshot>>();
+  /** 在途重读期间到达过「手动刷新」请求 —— 合并到那一次读盘上，但仍要推帧。
+   *  不这样做的话：用户点刷新的那一刻恰好有自动重读在飞（单飞把它吞掉），
+   *  推送就被去重逻辑吃掉，远端年龄不动（「点了没反应」）。 */
+  private readonly towerSnapshotForce = new Set<string>();
 
   /** 会话所属仓库的塔快照（null = 从未读过 / 会话不存在）。渲染层行条与手机端
    *  runtime 投影的同一真源。 */
@@ -5476,10 +5546,20 @@ export class SessionManager {
    *   · `tower.update` 变 true
    *   · **任意 `Tower*` 工具结果到达**（塔每次动作都会重写 state.json，而那个
    *     调用我们已经看得见 —— 这就是免费的失效信号，不需要文件监听）
+   *   · 用户手动刷新（远端 `session.towerSnapshot`，见 `force`）
+   *
+   * `force` = 即使内容无实质变化也推一帧。**只有手动刷新该用它**：
+   * 自动触发点靠去重降噪，而手动刷新必须让消费端拿到新 `readAt` —— 远端没有
+   * IPC 返回值那种本地回写通道，不推帧就等于「用户点了刷新，年龄却不动」。
    */
-  async refreshTowerSnapshot(sessionId: string): Promise<TowerSnapshot | null> {
+  async refreshTowerSnapshot(
+    sessionId: string,
+    opts?: { force?: boolean },
+  ): Promise<TowerSnapshot | null> {
     const s = this.sessions.get(sessionId);
     if (!s) return null;
+    // 先登记再判单飞：在途期间到达的手动刷新也要兑现「必须推帧」。
+    if (opts?.force) this.towerSnapshotForce.add(sessionId);
     const existing = this.towerSnapshotInFlight.get(sessionId);
     if (existing) return existing;
     // ⚠ 归属校验必须拿**引擎会话 id**（`session_<uuid>`），不是应用会话 id。
@@ -5507,12 +5587,15 @@ export class SessionManager {
       })
       .then((snap) => {
         this.towerSnapshotInFlight.delete(sessionId);
+        // 取走并清除「手动刷新」登记（一次读盘只兑现一次）。
+        const force = this.towerSnapshotForce.delete(sessionId);
         // 会话可能在读盘期间被删 —— 丢弃结果，不往已消失的会话推事件。
         if (!this.sessions.has(sessionId)) return snap;
         const prev = this.towerSnapshots.get(sessionId);
         this.towerSnapshots.set(sessionId, snap);
-        // 只在**实质变化**时推送（readAt 每次都变，不能进比较）。
-        if (!prev || towerSnapshotChanged(prev, snap)) {
+        // 只在**实质变化**时推送（readAt 每次都变，不能进比较）；
+        // 手动刷新例外 —— 它要的就是新 readAt（见方法的 `force` 说明）。
+        if (force || !prev || towerSnapshotChanged(prev, snap)) {
           this.forward(sessionId, { type: 'tower.snapshot', snapshot: snap });
         }
         return snap;
@@ -5525,6 +5608,7 @@ export class SessionManager {
   private dropTowerSnapshot(sessionId: string): void {
     this.towerSnapshots.delete(sessionId);
     this.towerSnapshotInFlight.delete(sessionId);
+    this.towerSnapshotForce.delete(sessionId);
   }
 
   async setModel(sessionId: string, modelId: string): Promise<void> {
@@ -8027,7 +8111,6 @@ export class SessionManager {
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
-    let liveGenMs = 0;
     const modelMap = new Map<string, { model: string; costUsd: number; input: number; output: number; cached: number; priced: boolean }>();
     const liveRows = this.usageRows(sessionId, meta.modelId, meta.engine);
     const pricingTbl = pricingTable();
@@ -8060,8 +8143,6 @@ export class SessionManager {
       rows.input += r.input;
       rows.output += r.output;
       rows.cached += r.cached;
-      // 消息行的派生流时长（= turn_end.subagentDurationMs）：存量回算的 accounted 一臂。
-      liveGenMs += r.genMs ?? 0;
       accumRow(r);
     }
     // 台账兜底行：回退（已截断回合）+ 检查点（中断/在途）。同 turnId 的
@@ -8133,39 +8214,7 @@ export class SessionManager {
     } catch {
       summaryGenMs = 0;
     }
-    // omp 存量回算（只读）：现存子代理转写按同一把尺求全量，减去已被消息/台账
-    // 覆盖的 accounted —— 差值即「转写还在、但时长从未入账」的存量缺口。
-    // **omp-rpc 刻意不列**：本回算是给 omp (ACP) 的**历史存量**（适配器接子代理
-    // 时长入账之前落下的行）兜底；omp-rpc 是新增引擎、全程按 `sessionFile` 采集
-    // （见 `ompRpc/subagentUsage`），不存在未入账存量 —— 且它的 engineSessionId 是
-    // **文件路径**，套用 `ompSubagentRoot`（按 `_<id>` 后缀找目录）会恒不命中。
-    if (meta.engine === 'omp') {
-      const backfill = this.ompBackfillGenMs(sessionId, meta, liveGenMs + out.ledger.genMs);
-      if (backfill !== undefined && backfill > 0) out.backfillGenMs = backfill;
-    }
-    return { cost: out, rows, genMs: summaryGenMs + out.ledger.genMs + (out.backfillGenMs ?? 0) };
-  }
-
-  /** omp 存量回算（只读、按需、进程内缓存）：`sessionId + engineSessionCwd/cwd`
-   *  定位 artifacts 目录，`subagentGenMsFromFiles`（与发射端同一把
-   *  `SubagentGenClock` 钳制口径）求现存转写的全量生成活跃时长，减去
-   *  `accountedGenMs`（消息行 + 台账已覆盖的派生流时长）后返回非负差值。
-   *  目录不存在 / 无文件 / 无时间戳 = undefined（不向面板加任何数，不造假）。
-   *  缓存键 = 目录指纹（全部 `*.jsonl` 的 size+mtimeMs 汇总串）：内容未变直接
-   *  命中，进程重启自然失效（内存表随进程消亡）。 */
-  private ompBackfillGenMs(sessionId: string, meta: SessionMeta, accountedGenMs: number): number | undefined {
-    const engSession = meta.engineSessionId;
-    if (!engSession) return undefined;
-    const root = ompSubagentRoot(meta.engineSessionCwd ?? meta.cwd, engSession);
-    if (!root) return undefined;
-    const fp = subagentFilesFingerprint(root);
-    if (fp === undefined) return undefined;
-    // 指纹不变 = 现存转写全量不变：在线采集新落的 turn_end/台账只会让 accounted
-    // 增长，直接拿缓存全量减**当前** accounted 即得存量缺口（负值夹 0，只向少计收敛）。
-    const hit = this.ompBackfillCache.get(sessionId);
-    const totalMs = hit && hit.fp === fp ? hit.totalMs : subagentGenMsFromFiles(root);
-    if (!hit || hit.fp !== fp) this.ompBackfillCache.set(sessionId, { fp, totalMs });
-    return Math.max(0, totalMs - accountedGenMs);
+    return { cost: out, rows, genMs: summaryGenMs + out.ledger.genMs };
   }
 
   /** 单条回答（turn_end 统计行）费用估算：渲染层传当前消息快照批量计算，
@@ -9176,49 +9225,13 @@ export class SessionManager {
         this.dshCatalog,
       );
     }
-    if (meta.engine === 'omp') {
-      const ompMcpServers: McpServer[] = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'omp')];
-      // 每会话一个 `omp acp` 子进程（ACP，同 kimi 基建）。approval 与
-      // 精细思考档走 spawn flag（probe-omp-findings §3）；模型/凭据完全
-      // 委托 omp 自身（~/.omp）。
-      // ACP 通道真实注入 browser/computer MCP → 会话 system prompt 注入
-      // 工具使用提示（omp acp --append-system-prompt，进程级即会话级）。
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-        vision: !!visionTools,
-      });
-      browserTools?.prewarm?.();
-      return new OmpAdapter(
-        {
-          cwd: meta.cwd,
-          modelId: meta.modelId,
-          permissionMode: meta.permissionMode,
-          planMode: meta.planMode,
-          resumeSessionId: effectiveResumeSessionId,
-          quietResumeFallback,
-          // 赛马角色会话无人值守（对齐 claude unattended）。
-          unattended: !!meta.raceId,
-          // 其余根目录走 omp 原生 multi-root（spawn 级 --add-dir）。
-          extraDirs: extraRoots,
-          mcpServers: ompMcpServers.length ? ompMcpServers : undefined,
-            // 子代理模型覆盖 overlay（task.agentModelOverrides，进程启动读入）。
-            configFiles: (() => { const p = this.ompSubagentConfigFile(meta); return p ? [p] : undefined; })(),
-
-          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
-          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
-          turnTimeoutMin: settings.engineTurnTimeoutMin,
-        },
-        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
-      );
-    }
     if (meta.engine === 'omp-rpc') {
-      // 「Oh My Pi RPC」= **同一二进制**的另一条协议壳（`omp --mode rpc-ui`），与上面的
-      // omp（ACP）分支完全独立：各自进程、各自会话（CS 消息库按 sessionId 键控）。
-      // MCP 不走 ACP 的 `mcpServers` 字段（RPC 面没有它）→ 走 **host tools 桥**：
-      // 用**同一份** server 规格来源（内置 browser/computer/vision 的 acpMcpServers +
-      // 注册表 registryAcpServers）交给适配器，由它在进程内 listTools → `set_host_tools`
-      // 注册 → `host_tool_call/update/result/cancel` 直连（旧 omp 的 ACP 注入不动）。
+      // 「Oh My Pi RPC」= oh-my-pi 的唯一接入形态（`omp --mode rpc-ui`）：独立进程、
+      // 独立会话（CS 消息库按 sessionId 键控）。MCP 不走 ACP 的 `mcpServers` 字段
+      //（RPC 面没有它）→ 走 **host tools 桥**：用**同一份** server 规格来源（内置
+      // browser/computer/vision 的 acpMcpServers + 注册表 registryAcpServers）交给
+      // 适配器，由它在进程内 listTools → `set_host_tools` 注册 →
+      // `host_tool_call/update/result/cancel` 直连。
       const hostMcpServers: HostMcpServerSpec[] = [
         ...acpMcpServers,
         ...registryAcpServers(mcpEntries, 'omp-rpc'),
@@ -9419,7 +9432,7 @@ export class SessionManager {
   /** 注册表条目在无注入面通道（kimi-KAP）的降级记录 —— 与内置 provider 的
    *  logDegraded 同一语义：降级不是报错，只留痕。 */
   private logRegistryDegraded(engine: EngineId, entries: McpServerEntry[]): void {
-    const count = entries.filter((e) => (engine === 'kimi' ? e.engines.kimi : e.engines.omp)).length;
+    const count = entries.filter((e) => e.engines.kimi).length;
     if (count > 0) {
       log.info('extension.mcp', 'engine MCP surface not wired on this channel, registry MCP servers degraded off', { engine, count });
     }
@@ -10121,6 +10134,12 @@ export class SessionManager {
         // `confirmed = true`：这是真确认，不走超时兜底的审计。
         this.flushPendingSteerEcho(sessionId, event.messageId, event.turnId, true);
         return;
+      } else if (event.type === 'steer.cancelled') {
+        // 引擎自行撤销（claude 的 command_lifecycle cancelled/discarded/refused、
+        // opencode 的 session.inbox.cancelled 等）：清待回显登记（不再补发 user.echo）。
+        // 事件**照常下发渲染层**（清 steering 标记、保留队列项），故不 return ——
+        // 走函数末尾的统一 forward。与 cancelSteer 返回 'cancelled' 的显式转发幂等。
+        this.cancelPendingSteerEcho(sessionId, event.messageId);
       } else if (event.type === 'tool.upsert') {
         // 只有可能写文件的 shell/execute 工具才打开「无事件归因」窗口；编辑类
         // 工具走 noteEdit 的路径直报（E2），子代理任务由子会话台账归因 ——
@@ -10386,7 +10405,19 @@ export class SessionManager {
     };
   }
 
+  /** 显式撤回在途时的 `steer.cancelled` 跟踪键。 */
+  private steerCancelKey(sessionId: string, messageId: string): string {
+    return `${sessionId}\u0000${messageId}`;
+  }
+
   private forward(sessionId: string, event: EngineEvent): void {
+    // 显式 cancelSteer 在途：adapter 成功路径同步 emit 的帧先到这里并照常下发，
+    // 同时记下「已下发」——cancelSteer 拿到 'cancelled' 后不再重复 forward，
+    // 保证同一撤回只出一帧（事件先到以事件为准，含 reason）。
+    if (event.type === 'steer.cancelled') {
+      const marker = this.steerCancelInFlight.get(this.steerCancelKey(sessionId, event.messageId));
+      if (marker) marker.forwarded = true;
+    }
     // 塔的失效信号：**任意 Tower* 工具调用到达即重读快照**（塔每次动作都会重写
     // `.tower/comms/`，而那个调用我们已经看得见 —— 免费的失效信号，无需文件监听）。
     // 刻意在折叠**之前**触发且不阻塞：读盘是异步的，事件流照常走。
@@ -10870,7 +10901,43 @@ export class SessionManager {
     try {
       if (!existsSync(this.metaFile)) return;
       const metas = JSON.parse(readFileSync(this.metaFile, 'utf8')) as SessionMeta[];
+      let engineMigrated = false;
       for (const meta of metas) {
+        // 引擎移除迁移（幂等）：旧 ACP omp → RPC omp-rpc。
+        // 必须先于 planModeSupported：omp-rpc 无 plan 轴（PLAN_MODE_SUPPORT=false）。
+        // **保留 engineSessionId**：ACP 与 RPC 是同一二进制的两条协议壳，ACP 的
+        // engineSessionId 就是 omp 会话 id（旧 ompSessionFileFor 按 `_<id>.jsonl`
+        // 定位，与 ompCodec 同源）。omp-rpc 的 buildAdapter 会经
+        // `resolveOmpRpcResumeTarget` 把它解回会话文件续接；解不出（布局未证实/
+        // 文件已删/cwd 失配）时 wasResume 仍为真，startRuntimeInner 的「resume 静默
+        // 降级」分支把本地历史写进 contextSeed —— 两条路都不会无声失忆。
+        // 若在这里删掉，wasResume/priorEngineSessionId 双双为空，降级补种永不触发：
+        // 升级后首启是空白引擎会话、历史不重播（UI 却仍显示历史）→ 模型静默失忆。
+        if ((meta.engine as string) === 'omp') {
+          meta.engine = 'omp-rpc';
+          // 会话级子代理模型覆盖按引擎键存放（读取端一律取
+          // subagentOverrides[meta.engine]，见本文件 5881 / remoteService 1469）。
+          // 只改 engine 不搬键 = 升级后静默回落 inherit，用户配置丢失。
+          // 合并口径与 settings.migrate 的 subagentRoles 一致：目标已有值优先，
+          // omp-only 的 slug 原样保留。
+          const overrides = meta.subagentOverrides as unknown as
+            | Record<string, Record<string, string> | undefined>
+            | undefined;
+          const legacyOverrides = overrides?.omp;
+          if (overrides && legacyOverrides && typeof legacyOverrides === 'object') {
+            const targetOverrides = overrides['omp-rpc'];
+            overrides['omp-rpc'] = {
+              ...legacyOverrides,
+              ...(targetOverrides && typeof targetOverrides === 'object' ? targetOverrides : {}),
+            };
+            delete overrides.omp;
+          }
+          // 旧 ACP 能力快照（fork native / contextLostSignal native 等位）对 RPC
+          // 壳不成立。留着会让广播 UI 在首启刷新前显示陈旧能力；清掉后回落引擎
+          // 能力表（capabilities 只在 startRuntimeInner 首次启动时重算）。
+          delete meta.capabilities;
+          engineMigrated = true;
+        }
         // 旧数据迁移：单枚举时代的 permissionMode:'plan' → default 权限 + planMode:true。
         if ((meta.permissionMode as string) === 'plan') {
           meta.permissionMode = 'default';
@@ -10916,6 +10983,7 @@ export class SessionManager {
           bgPending: 0,
         });
       }
+      if (engineMigrated) this.persistMetas();
       log.info('session', 'persisted sessions restored', { count: this.sessions.size });
     } catch (err) {
       log.error('session', 'load sessions.json failed', undefined, err);
@@ -11183,7 +11251,8 @@ function stripUserDisplayPrefix(text: string, selections?: ChatSelection[]): str
  *
  *  成因：omp 的 ACP mapper 把「回显段 + 真实结果」两段合进 `content`，适配器旧版
  *  原样拼进 `content.text` —— 展开区因此把命令行排了三遍（卡面 title、COMMAND 段、
- *  输出头部）。适配器已在新数据入口剥掉（OmpAdapter.mapToolContent），但**已落盘的
+ *  输出头部）。适配器已在新数据入口剥掉（ACP 时代为 `OmpAdapter.mapToolContent`；omp-rpc 面走共享的
+ *  `stripEchoedCommand`），但**已落盘的
  *  历史行**只有走这条加载期收敛才会消失：消息库是权威真源，渲染层不做视图层改判
  *  （契约 210）。本机实测 14612 行（逐字节无损、0 残留空正文、0 非幂等；omp 独占，
  *  claude/codex/kimi/dsh/opencode 零命中）。

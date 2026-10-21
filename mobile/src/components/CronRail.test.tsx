@@ -27,7 +27,7 @@ let root: Root;
 
 const session = (over: Partial<SessionSummary>): SessionSummary => ({
   id: 's-child',
-  engine: 'omp',
+  engine: 'omp-rpc',
   title: '切引擎后的会话',
   cwd: 'C:/repo',
   status: 'idle',

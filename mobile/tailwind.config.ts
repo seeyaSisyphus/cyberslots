@@ -6,7 +6,12 @@ const withAlpha = (variable: string) => ({ opacityValue }: { opacityValue?: stri
 };
 
 export default {
-  content: ['./index.html', './src/**/*.{ts,tsx}'],
+  content: [
+    './index.html',
+    './src/**/*.{ts,tsx}',
+    // 跨端共享表现层（类名在仓库根 src/shared-ui，Tailwind 必须扫到才会生成）
+    '../src/shared-ui/**/*.{ts,tsx}',
+  ],
   darkMode: ['class', '[data-mode="dark"]'],
   theme: {
     extend: {

@@ -68,7 +68,7 @@ describe('hiddenModelsDeltaForToggle — 单行开关的增量拼装', () => {
 describe('hiddenModelsChanged — 副作用触发判定', () => {
   it('内容真的变了 → true', () => {
     expect(hiddenModelsChanged({ opencodeHiddenModels: ['a'] }, { opencodeHiddenModels: ['a', 'b'] })).toBe(true);
-    expect(hiddenModelsChanged({ ompHiddenModels: ['a'] }, { ompHiddenModels: [] })).toBe(true);
+    expect(hiddenModelsChanged({ ompRpcHiddenModels: ['a'] }, { ompRpcHiddenModels: [] })).toBe(true);
   });
 
   it('同一集合但顺序不同 → false（顺序无意义，不该触发几十个会话的整份 runtime 重推）', () => {
@@ -79,10 +79,6 @@ describe('hiddenModelsChanged — 副作用触发判定', () => {
     // migrate() 会把旧存档回填成 []，而内存态可能是 undefined；
     // 二者语义相同，按「不等」处理会每次写设置都白推一轮。
     expect(hiddenModelsChanged({ opencodeHiddenModels: undefined }, { opencodeHiddenModels: [] })).toBe(false);
-  });
-
-  it('只改 omp 也判为变（两个引擎各自独立）', () => {
-    expect(hiddenModelsChanged({ opencodeHiddenModels: ['a'] }, { opencodeHiddenModels: ['a'], ompHiddenModels: ['b'] })).toBe(true);
   });
 
   it('无变化 → false', () => {
@@ -127,12 +123,13 @@ describe('resolveHiddenModelsDeltaPatch — 命令字段落盘收口', () => {
     expect(out.themeMode).toBe('light');
   });
 
-  it('omp 与 opencode 互不干扰', () => {
+  it('旧 ACP omp 的 delta 键只剥离、不落盘（引擎已移除）', () => {
     const out = resolveHiddenModelsDeltaPatch(
-      { opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['omp/y'] },
-      { ompHiddenModelsDelta: { add: ['omp/z'] } },
+      { opencodeHiddenModels: ['oc/x'] },
+      { ompHiddenModelsDelta: { add: ['legacy/z'] } },
     );
-    expect(out.ompHiddenModels).toEqual(['omp/y', 'omp/z']);
+    expect('ompHiddenModelsDelta' in out).toBe(false);
+    expect('ompHiddenModels' in out).toBe(false);
     expect('opencodeHiddenModels' in out).toBe(false);
   });
 
@@ -146,13 +143,11 @@ describe('resolveHiddenModelsDeltaPatch — 命令字段落盘收口', () => {
   });
 });
 
-/** omp-rpc 的第三栏（2026-10-17）：与 omp **各自独立、互不套用**的黑名单。
- *
- *  同一根 `ompRpcHiddenModelsDelta` 穿过 `hiddenModelsChanged` /
+/** omp-rpc 黑名单：同一根 `ompRpcHiddenModelsDelta` 穿过 `hiddenModelsChanged` /
  *  `HiddenModelsDeltaPatch` / `resolveHiddenModelsDeltaPatch` 三处硬编码 ——
  *  漏一处的失败模式是静默的：要么目录缓存不失效/不重推（点了没反应），
  *  要么命令键残留落进 settings.json（污染持久化）。 */
-describe('omp-rpc 黑名单（第三栏，与 omp 互不套用）', () => {
+describe('omp-rpc 黑名单', () => {
   it('hiddenModelsChanged 认第三键：只改 omp-rpc 也算变（否则缓存不失效、runtime 不重推）', () => {
     expect(hiddenModelsChanged({ ompRpcHiddenModels: [] }, { ompRpcHiddenModels: ['p/x'] })).toBe(true);
     expect(hiddenModelsChanged({ ompRpcHiddenModels: ['p/x'] }, { ompRpcHiddenModels: ['p/x'] })).toBe(false);
@@ -172,15 +167,14 @@ describe('omp-rpc 黑名单（第三栏，与 omp 互不套用）', () => {
     expect(out.themeMode).toBe('dark');
   });
 
-  it('★ 三引擎互不干扰：改 omp-rpc 不碰 omp / opencode 两栏', () => {
+  it('★ 两栏互不干扰：改 omp-rpc 不碰 opencode', () => {
     const out = resolveHiddenModelsDeltaPatch(
-      { opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['omp/y'], ompRpcHiddenModels: ['rpc/z'] },
+      { opencodeHiddenModels: ['oc/x'], ompRpcHiddenModels: ['rpc/z'] },
       { ompRpcHiddenModelsDelta: { remove: ['rpc/z'] } },
     );
     // 删空如实落 `[]`（两态语义）。
     expect(out.ompRpcHiddenModels).toEqual([]);
-    // 另两栏**不出现在结果里**（未提供 = 保留旧值），一个字节都没被碰。
-    expect('ompHiddenModels' in out).toBe(false);
+    // opencode 栏**不出现在结果里**（未提供 = 保留旧值），一个字节都没被碰。
     expect('opencodeHiddenModels' in out).toBe(false);
   });
 });

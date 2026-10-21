@@ -79,7 +79,7 @@ export function TimePanel({
 
   return (
     <>
-      <div className="fixed inset-0 z-10" onClick={onClose} />
+      <div data-airspace-safe="scheduled-view-overlay" className="fixed inset-0 z-10" onClick={onClose} />
       <div className={`${panelClassName} rounded-xl border border-line bg-bg-panel shadow-lg`}>
         <div className="flex items-center gap-1 p-2">
           <Column current={h} count={24} onSet={setH} />

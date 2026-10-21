@@ -3,7 +3,7 @@
  * 端内 `components/EngineIcon.tsx` 只保留 React 渲染壳（Tip / i18n / store 接线都在端内），
  * 从本模块取数据；改动此处即两端同时生效。
  *
- * 字形出处 simple-icons（CC0）；omp / opencode / antigravity 的品牌渐变各自保留
+ * 字形出处 simple-icons（CC0）；omp-rpc / opencode / antigravity 的品牌渐变各自保留
  * 官方取色，其余引擎 fill="currentColor" 随主题墨色自适应。
  */
 
@@ -20,11 +20,9 @@ export const ENGINE_GLYPH_PATHS = {
   // 竖条字形天生光学面积小，故铺满视窗高度以对齐 codex/kimi 的视觉体量。
   opencode:
     'M5.5.5h13A1.5 1.5 0 0 1 20 2v20a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 22V2A1.5 1.5 0 0 1 5.5.5zM8 4.5v15h8v-15z',
-  // omp 品牌标识：π/TT 字形（oh-my-pi favicon mark，64×64 等比缩至 24×24）。
-  // 不随 currentColor，走粉→紫品牌对角渐变（与 omp.sh 视觉 identity 一致）。
-  omp: 'M5.25 6h13.5v3H15v12h-3V9h-2.25v8.25h-3V9h-1.5z',
-  // omp-rpc（「Oh My Pi RPC」）：与旧 omp **同一品牌二进制**（不同协议壳），
-  // 用户裁决复用 omp 字形 —— 两者靠展示名区分，不造第二个 mark。
+  // omp-rpc（「Oh My Pi RPC」）品牌标识：π/TT 字形（oh-my-pi favicon mark，
+  // 64×64 等比缩至 24×24）。不随 currentColor，走粉→紫品牌对角渐变
+  // （与 omp.sh 视觉 identity 一致）。
   'omp-rpc': 'M5.25 6h13.5v3H15v12h-3V9h-2.25v8.25h-3V9h-1.5z',
   // claude 品牌标识：Anthropic 旭日放射星形（simple-icons: claude 完整路径）。
   // 不跟 currentColor，而是用品牌珊瑚橙 var(--claude-brand)（浅/深色各一档，

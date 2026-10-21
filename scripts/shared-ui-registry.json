@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "root": "src/shared-ui",
+  "alias": "@shared-ui",
+  "components": [
+    {
+      "name": "DiffStat",
+      "shared": "src/shared-ui/components/DiffStat.tsx",
+      "desktop": "src/renderer/src/components/changeStats.tsx",
+      "mobile": "mobile/src/components/changeStats.tsx",
+      "exports": ["DiffStat"],
+      "extraExports": ["changeStatCh"],
+      "wrapperBudget": { "lines": 8, "statements": 3, "tokens": 60 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "RaceHorse",
+      "shared": "src/shared-ui/components/RaceHorse.tsx",
+      "desktop": "src/renderer/src/components/RaceHorse.tsx",
+      "mobile": "mobile/src/components/RaceHorse.tsx",
+      "exports": ["RaceHorse"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "PlanetOrbit",
+      "shared": "src/shared-ui/components/PlanetOrbit.tsx",
+      "desktop": "src/renderer/src/components/PlanetOrbit.tsx",
+      "mobile": "mobile/src/components/PlanetOrbit.tsx",
+      "exports": ["PlanetOrbit"],
+      "extraExports": ["orbitStarPath"],
+      "defaultExport": "PlanetOrbit",
+      "adapter": {
+        "mobile": "memo 适配器：仅覆盖 starSizes [2.8,2.2,1.8] / strokeWidth 0.8 / fallbackStarRadius 2.0；桌面为纯 re-export"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "CompactionCard",
+      "shared": "src/shared-ui/components/CompactionCardView.tsx",
+      "desktop": "src/renderer/src/components/CompactionCard.tsx",
+      "mobile": "mobile/src/components/CompactionCard.tsx",
+      "exports": ["CompactionCardView"],
+      "publicExports": { "CompactionCard": "CompactionCardView" },
+      "defaultExport": "CompactionCardView",
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入 6 条 labels + BrandSpinner（./brand），wrapMetrics=false",
+        "mobile": "memo 适配器：useT 注入 6 条 labels + BrandSpinner（./BrandSpinner），wrapMetrics=true（指标行 flex-wrap）"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 120 },
+      "copyRunTokens": 40
+    }
+  ]
+}

@@ -28,12 +28,12 @@ export { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel };
 
 // 新增引擎一律**追加到末尾**（与 dsh 当时一致）：`useEngineOrder` 对已有用户把
 // settings.engineOrder 里缺失的引擎补到末尾，中插会与真实展示序不符。
-// omp-rpc（「Oh My Pi RPC」）与旧 omp 是同二进制不同协议壳，但引擎槽独立可并行。
-export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh', 'omp-rpc'];
+// omp-rpc（「Oh My Pi RPC」）是 oh-my-pi 的唯一接入形态。
+export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp-rpc'];
 
 /** 「非原生工作区」琥珀警示小图标 — 多目录工作区选引擎处标注无原生多根的引擎，
  *  悬浮显「非原生工作区 — 完整说明」；不用文字徽标以免撑宽/截断引擎名。
- *  真多根引擎（codex/claude/omp）返回 null 不占位。 */
+ *  真多根引擎（codex/claude/omp-rpc）返回 null 不占位。 */
 export function PseudoWorkspaceBadge({ engine }: { engine: EngineId }): JSX.Element | null {
   const t = useT();
   const hintKey = enginePseudoWsKey(engine);
@@ -86,9 +86,8 @@ export function EngineIcon({
       </svg>
     );
   }
-  // omp / omp-rpc：π/TT 字形，粉→紫品牌对角渐变，不随主题。两者是**同一品牌
-  // 二进制**（不同协议壳），字形完全一致（`ENGINE_GLYPH_PATHS` 里两条同值）。
-  if (engine === 'omp' || engine === 'omp-rpc') {
+  // omp-rpc：π/TT 字形，粉→紫品牌对角渐变，不随主题。
+  if (engine === 'omp-rpc') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill={`url(#${gradId})`} aria-hidden="true" className={className}>
         <defs>
@@ -98,7 +97,7 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={ENGINE_PATHS.omp} />
+        <path d={ENGINE_PATHS['omp-rpc']} />
       </svg>
     );
   }

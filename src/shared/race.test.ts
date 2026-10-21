@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
+import type { EngineId } from './types';
 import type { RaceRoleConfig } from './race';
 import { isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode, stageAccumulatedMs, tuneableRolesForStage } from './race';
 
@@ -13,8 +14,8 @@ function cfg(engine: RaceRoleConfig['engine'], extra?: Partial<RaceRoleConfig>):
 }
 
 describe('readOnlyMode（只读角色两轴）', () => {
-  it('codex/claude/omp/opencode = plan:true + default 权限（引擎级真只读）', () => {
-    for (const engine of ['codex', 'claude', 'omp', 'opencode'] as const) {
+  it('codex/claude/opencode = plan:true + default 权限（引擎级真只读）', () => {
+    for (const engine of ['codex', 'claude', 'opencode'] as const) {
       expect(readOnlyMode(engine)).toEqual({ permissionMode: 'default', planMode: true });
     }
   });
@@ -22,6 +23,28 @@ describe('readOnlyMode（只读角色两轴）', () => {
   it('kimi/antigravity = auto + 不进 plan（无人值守防审批死锁，只读靠提示词护栏）', () => {
     expect(readOnlyMode('kimi')).toEqual({ permissionMode: 'auto', planMode: false });
     expect(readOnlyMode('antigravity')).toEqual({ permissionMode: 'auto', planMode: false });
+  });
+
+  it('★ 集合钉死：七引擎逐家两轴（needsGuard 传递性口径 = planMode:false 四家）', () => {
+    // RaceOrchestrator.needsGuard 已改为直接调用 readOnlyMode(...).planMode === false，
+    // 故钉住本集合即传递性钉住「哪些引擎的只读角色必须挂 READONLY_GUARD 提示词护栏」。
+    // auto + 不进 plan 四家：kimi / antigravity / dsh / omp-rpc（无引擎级只读沙箱，
+    // 或 plan 通道不可用/退出依赖无人可点的审批）。
+    const autoNoPlan: EngineId[] = ['kimi', 'antigravity', 'dsh', 'omp-rpc'];
+    // default + 进 plan 三家：codex / opencode / claude（引擎级真只读）。
+    const defaultPlan: EngineId[] = ['codex', 'opencode', 'claude'];
+    for (const engine of autoNoPlan) {
+      expect(readOnlyMode(engine), engine).toEqual({ permissionMode: 'auto', planMode: false });
+    }
+    for (const engine of defaultPlan) {
+      expect(readOnlyMode(engine), engine).toEqual({ permissionMode: 'default', planMode: true });
+    }
+    // 分区穷举：两组互斥且并集恰为全部引擎（新增引擎未表态时本断言先红）。
+    const all: EngineId[] = [
+      'kimi', 'codex', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh',
+    ];
+    expect(new Set([...autoNoPlan, ...defaultPlan]).size).toBe(all.length);
+    expect([...autoNoPlan, ...defaultPlan].sort()).toEqual([...all].sort());
   });
 });
 

@@ -1,0 +1,216 @@
+// @vitest-environment jsdom
+/**
+ * WebBrowserPanel airspace 契约：
+ * 1. 隐藏链只剩 `useAirspaceHidden() || blocking`（源码形状锚点，防回退成逐信号 OR）；
+ * 2. 任意 airspace reason 登记 → webSetBounds(null)，注销 → 恢复上报矩形；
+ * 3. blocking（崩溃/卡死/加载错误）仍归零；
+ * 4. 弹出态不参与 dock 布局同步；
+ * 5. 地址栏下拉只在矩形真实伸进 dock 占位时登记 popover reason（短列表不隐藏网页）。
+ */
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { AppSettings, SessionMeta } from '@shared/types';
+import type { WebViewState } from '@shared/webBrowser';
+import { translate } from '../i18n';
+import { useAirspaceStore } from '../store/airspaceStore';
+import { useChatStore } from '../store/chatStore';
+import WebBrowserPanel from './WebBrowserPanel';
+
+class FakeResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+const SID = 's-airspace';
+const meta: SessionMeta = {
+  id: SID,
+  engine: 'kimi',
+  title: '网页会话',
+  cwd: 'C:\\proj',
+  chatMode: 'work',
+  modelId: 'default',
+  permissionMode: 'default',
+  planMode: false,
+  status: 'idle',
+  createdAt: 0,
+  updatedAt: 0,
+  pinned: false,
+};
+
+function view(overrides: Partial<WebViewState> = {}): WebViewState {
+  return {
+    sessionId: SID,
+    status: 'ready',
+    url: 'http://127.0.0.1:5173/',
+    title: 'dev',
+    canBack: false,
+    canForward: false,
+    annotating: false,
+    recording: { active: false, paused: false, stepCount: 0 },
+    consoleErrorCount: 0,
+    netErrorCount: 0,
+    downloadActive: 0,
+    downloadUnread: 0,
+    downloadFailed: 0,
+    narrowViewport: false,
+    viewportPreset: 'adaptive',
+    visible: false,
+    popped: false,
+    ownership: 'local',
+    annotateSupported: true,
+    devtoolsOpen: false,
+    devtoolsMode: 'detach',
+    tabs: [{ id: 'tab-1', title: 'dev', url: 'http://127.0.0.1:5173/', frozen: false, keepAlive: true, owner: 'user', sessionId: SID }],
+    activeTabId: 'tab-1',
+    tabLimit: 8,
+    ...overrides,
+  };
+}
+
+const roots: Root[] = [];
+const setBounds = vi.fn(async (_sessionId: string, _rect: unknown): Promise<void> => undefined);
+
+async function mount(overrides: Partial<WebViewState> = {}): Promise<void> {
+  await act(async () => {
+    useChatStore.setState({
+      settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,
+      activeSessionId: SID,
+      webViews: { [SID]: view(overrides) },
+      rightPanels: { [SID]: { open: true, activeTab: 'web' } },
+    });
+  });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  await act(async () => {
+    root.render(<WebBrowserPanel sessionId={SID} meta={meta} width={420} />);
+  });
+  // 让 rAF 逐帧上报跑一拍。
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 30));
+  });
+}
+
+function lastBoundsArg(): unknown {
+  const calls = setBounds.mock.calls;
+  return calls.length ? calls[calls.length - 1]![1] : undefined;
+}
+
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  setBounds.mockClear();
+  window.cyberslots = {
+    ...window.cyberslots,
+    webSetBounds: setBounds,
+    webRecordSnapshot: vi.fn(async () => ({ sessionId: SID, tabId: 'tab-1', steps: [], active: false, paused: false, startedAt: 0 })),
+    webChromeHistory: vi.fn(async () => []),
+    webBookmarkList: vi.fn(async () => []),
+    webUrlPool: vi.fn(async () => []),
+    webDebugWatch: vi.fn(async () => undefined),
+  } as unknown as typeof window.cyberslots;
+});
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  document.body.innerHTML = '';
+  act(() => useAirspaceStore.getState().clear());
+  setBounds.mockClear();
+  vi.unstubAllGlobals();
+  useChatStore.setState({ activeSessionId: null, webViews: {}, rightPanels: {} });
+});
+
+describe('WebBrowserPanel airspace 隐藏链', () => {
+  it('登记任意 reason → 隐藏 view；注销 → 恢复上报', async () => {
+    await mount();
+    expect(lastBoundsArg()).toMatchObject({ width: expect.any(Number) });
+
+    let release: () => void = () => undefined;
+    await act(async () => {
+      release = useAirspaceStore.getState().register({ kind: 'view', source: 'test.view' });
+    });
+    expect(lastBoundsArg()).toBeNull();
+
+    await act(async () => {
+      release();
+    });
+    // rAF 逐帧上报在 act 作用域外才推进；用 waitFor 等它恢复。
+    await vi.waitFor(
+      () => expect(lastBoundsArg()).toMatchObject({ width: expect.any(Number) }),
+      { timeout: 2000, interval: 20 },
+    );
+    expect(lastBoundsArg()).toMatchObject({ width: expect.any(Number) });
+  });
+
+  it('blocking（崩溃）仍然归零', async () => {
+    await mount({ status: 'crashed' });
+    expect(lastBoundsArg()).toBeNull();
+  });
+
+  it('弹出态不参与 dock 布局同步（无矩形上报）', async () => {
+    await mount({ popped: true });
+    expect(lastBoundsArg()).toBeUndefined();
+  });
+
+  it('地址栏短列表不隐藏网页；下拉伸进 dock 占位才登记 popover reason', async () => {
+    window.cyberslots.webUrlPool = vi.fn(async () => [
+      { url: 'https://a.example/1', sessionId: SID, lastSeen: 1 },
+    ]);
+    await mount();
+    const input = document.querySelector<HTMLInputElement>(
+      `input[placeholder="${translate('webAddressPlaceholder')}"]`,
+    )!;
+    await act(async () => {
+      input.focus();
+      await Promise.resolve();
+    });
+    expect(useAirspaceStore.getState().reasons.size).toBe(0);
+
+    // 长列表 + 让下拉与 dock 占位相交。
+    window.cyberslots.webUrlPool = vi.fn(async () =>
+      Array.from({ length: 12 }, (_, i) => ({ url: `https://b.example/${i}`, sessionId: SID, lastSeen: i })),
+    );
+    await act(async () => {
+      input.blur();
+      input.focus();
+      await Promise.resolve();
+    });
+    const placeholder = document.querySelector<HTMLElement>('[data-web-dock-placeholder]')!;
+    placeholder.getBoundingClientRect = () =>
+      ({ left: 100, top: 200, right: 400, bottom: 600, width: 300, height: 400, x: 100, y: 200, toJSON: () => ({}) }) as DOMRect;
+    const dropdown = document.querySelector<HTMLElement>('div.left-0.right-0.top-full')!;
+    expect(dropdown).toBeTruthy();
+    dropdown.getBoundingClientRect = () =>
+      ({ left: 120, top: 250, right: 380, bottom: 500, width: 260, height: 250, x: 120, y: 250, toJSON: () => ({}) }) as DOMRect;
+    // 布局唤起（resize）触发重测：此时矩形真实相交 → 登记 popover reason。
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const reasons = [...useAirspaceStore.getState().reasons.values()];
+    expect(reasons.some((r) => r.kind === 'popover' && r.source === 'web.addressDropdown')).toBe(true);
+  });
+
+  it('源码形状：hidden 只允许 airspaceHidden || blocking，旧逐信号接线不得回归', () => {
+    const src = readFileSync(
+      join(process.cwd(), 'src/renderer/src/components/WebBrowserPanel.tsx'),
+      'utf8',
+    );
+    expect(src).toContain('const hidden = airspaceHidden || blocking;');
+    expect(src).not.toContain('legacyHiddenChain');
+    expect(src).not.toContain('dockMenusOpen');
+    expect(src).not.toContain('acceptCompareOpen');
+  });
+});

@@ -534,6 +534,11 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           id: raw.id,
           turnId: raw.turnId,
           stopReason: raw.stopReason,
+          // 后台任务链终态判据：手机端折叠层与桌面共用 turnFold，缺这两项
+          // 会在手机上永远无法把多阶段任务收进外层 Worked for。
+          ...(raw.backgroundPending !== undefined ? { backgroundPending: raw.backgroundPending } : {}),
+          ...(raw.backgroundKind ? { backgroundKind: raw.backgroundKind } : {}),
+          ...(raw.userStopped ? { userStopped: true } : {}),
           durationMs: raw.durationMs,
           apiDurationMs: raw.apiDurationMs,
           outputDurationMs: raw.outputDurationMs,
@@ -809,7 +814,6 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 「桌面版本较旧、无此功能」（只读态），用 `[]` 判定「有功能、当前全显示」。
     // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
     opencodeHiddenModels: s.opencodeHiddenModels ?? [],
-    ompHiddenModels: s.ompHiddenModels ?? [],
     ompRpcHiddenModels: s.ompRpcHiddenModels ?? [],
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。

@@ -42,6 +42,34 @@ const PARALLEL_CONCURRENCY_DEFAULT = 5;
 const PARALLEL_CONCURRENCY_MIN = 1;
 const PARALLEL_CONCURRENCY_MAX = 20;
 
+/** 引擎字段迁移（幂等）：旧 ACP `omp` → RPC `omp-rpc`。
+ *  存量 tasks.json 里的 engine/switchEngine 可能仍是 'omp'：不迁移则独立任务
+ *  触发时 `sessions.create` 抛「未知引擎: omp」，switchEngine 任务在
+ *  `forkToEngine('omp')` 同样失败（任务直接 error，用户只能手改配置）。
+ *  非法值返回 undefined 并留痕，由调用方决定回落（load）或拒绝（upsert）。 */
+function normalizeCronEngine(
+  value: unknown,
+  field: 'engine' | 'switchEngine',
+  task: Pick<CronTask, 'id' | 'name'>,
+  phase: 'load' | 'upsert',
+): EngineId | undefined {
+  if (value === 'omp') {
+    log.info('cron', 'legacy omp engine migrated to omp-rpc', { taskId: task.id, name: task.name, field, phase });
+    return 'omp-rpc';
+  }
+  if (typeof value === 'string' && Object.hasOwn(ENGINE_LABELS, value)) return value as EngineId;
+  if (value !== undefined && value !== null && value !== '') {
+    log.warn('cron', 'invalid engine value dropped', {
+      taskId: task.id,
+      name: task.name,
+      field,
+      value: typeof value === 'string' ? value : typeof value,
+      phase,
+    });
+  }
+  return undefined;
+}
+
 /** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
  *  在加载时按中断 reconciled）。 */
 interface RunController {
@@ -225,7 +253,16 @@ export class CronService {
       onceAfter: task.onceAfter === 'delete' || task.onceAfter === 'disable' ? task.onceAfter : isOnce ? 'disable' : undefined,
       serial: task.serial === true ? true : undefined,
       stopOnError: task.stopOnError === true ? true : undefined,
-      switchEngine: task.switchEngine && task.switchEngine in ENGINE_LABELS ? task.switchEngine : undefined,
+      // 写入侧引擎闸口：'omp' 归一为 omp-rpc（旧客户端/存量对象），其余非法值
+      // 显式拒绝并留痕 —— 静默回落会让任务悄悄跑到别的引擎上。
+      engine: (() => {
+        const engine = normalizeCronEngine(task.engine, 'engine', task, 'upsert');
+        if (!engine) {
+          throw new Error(L(`未知引擎: ${String(task.engine)}`, `Unknown engine: ${String(task.engine)}`));
+        }
+        return engine;
+      })(),
+      switchEngine: normalizeCronEngine(task.switchEngine, 'switchEngine', task, 'upsert'),
       // 交接口径归一化走唯一真源（rpcHandler 信任边界共用同一份）：桌面 IPC
       // 是直通路径、没有白名单，脏值（如手改 json 的 recent:1e9）必须在这里
       // 夹住，否则会落库再流转到手机端。
@@ -1273,10 +1310,7 @@ export class CronService {
           return snap.codex.exists;
         case 'opencode':
           return snap.opencode.installed;
-        case 'omp':
-          return snap.omp.installed;
         case 'omp-rpc':
-          // 与 omp 同一二进制同一安装读数（无 `dshEnabled` 那种总开关）。
           return snap['omp-rpc'].installed;
         case 'antigravity':
           return snap.antigravity.installed;
@@ -1586,6 +1620,7 @@ export class CronService {
       // 旧任务文件里的 `{recent:N}` 是已删除的档位，一律按 auto 处理。**读时也要留痕** ——
       // 那批「磁盘上有旧值、但用户此后再没编辑过」的任务，恰恰是「行为悄悄变了却无从
       // 归因」的那批，而 save 路径的留痕永远覆盖不到它们（见方案 §7 主要-4）。
+      let engineMigrated = false;
       this.tasks = parsed.map((t) => {
         const n = normalizeCronHandover(t.handover);
         if (n.legacyRecent) {
@@ -1596,6 +1631,21 @@ export class CronService {
             phase: 'load',
           });
         }
+        // 引擎字段读时归一（与 save 同一真源）：旧 ACP omp → RPC omp-rpc。
+        // engine 非法/缺失回落 codex 并留痕（否则独立任务触发时 buildAdapter 抛错）；
+        // switchEngine 非法直接丢弃（该任务退化为「跟随各对话」）。
+        const normalizedEngine = normalizeCronEngine(t.engine, 'engine', t, 'load');
+        const engine = normalizedEngine ?? 'codex';
+        if (!normalizedEngine) {
+          log.warn('cron', 'cron task engine missing/invalid, falling back to codex', {
+            taskId: t.id,
+            name: t.name,
+            engine: t.engine,
+            phase: 'load',
+          });
+        }
+        const switchEngine = normalizeCronEngine(t.switchEngine, 'switchEngine', t, 'load');
+        if (engine !== t.engine || switchEngine !== t.switchEngine) engineMigrated = true;
         // id 形态**读时也收敛**（与 save 同策略）：历史落库值可能早于写入侧闸口
         // （手改 json / 旧版本），脏 id 会让 `attachDirFor` 拼出坍缩到托管根的路径。
         // 同 save：**不安全则换新 UUID** 而非 sanitize —— 两个不同脏 id（如 `.` 与
@@ -1613,10 +1663,13 @@ export class CronService {
             this.legacyAttachDirsToSweep.add(this.attachDirFor(t.id));
           }
           const rewritten = (t.attachments ?? []).map((p) => (typeof p === 'string' ? this.rebaseAttachPath(p, t.id, safeId) : p));
-          return { ...t, id: safeId, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
+          return { ...t, id: safeId, engine, switchEngine, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
         }
-        return { ...t, id: safeId, handover: n.value };
+        return { ...t, id: safeId, engine, switchEngine, handover: n.value };
       });
+      // 引擎迁移立即落盘（幂等）：否则每次启动都重复归一 + 留痕，且磁盘上永远
+      // 留着已移除的引擎名。落盘失败由 persist 内部 reportPersistError 兜底。
+      if (engineMigrated) this.persist();
     } catch (err) {
       log.error('cron', 'load failed', { file: this.file }, err);
     }

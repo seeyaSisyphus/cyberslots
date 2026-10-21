@@ -19,18 +19,23 @@
 import { describe, expect, it } from 'vitest';
 
 import { auditAdapterCapabilities, VERSION_GATED } from '../src/main/engine/engineCapabilityAudit';
+import { ENGINE_CAPABILITIES } from '../src/shared/engineCapabilities';
 import { buildStubAdapters } from './stubAdapters';
 import type { EngineId } from '@shared/types';
 
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
+/** 引擎清单**从声明表派生**（防手写清单漏引擎时本文件静默跳过它 —— `test/` 不在
+ *  任何 tsconfig include，编译期穷举在测试面不触发）。
+ *
+ */
+const ENGINES = Object.keys(ENGINE_CAPABILITIES) as EngineId[];
 
 describe('验收 7 · compat-audit 指纹零增量（可自动验证半边）', () => {
-  it('★ 8 引擎实例跑能力审计 → 零违规（即不写任何 capability-decl-drift 指纹）', () => {
+  it('★ 7 引擎实例跑能力审计 → 零违规（即不写任何 capability-decl-drift 指纹）', () => {
     const stubs = buildStubAdapters();
     const recorded: string[] = [];
     const notified: string[] = [];
     for (const engine of ENGINES) {
-      auditAdapterCapabilities(engine, stubs[engine](), {
+      auditAdapterCapabilities(engine, stubs[engine]!(), {
         record: (e, kind, detail) => recorded.push(`${e}|${kind}|${detail}`),
         notify: (title) => notified.push(title),
         seen: () => false, // 关掉去重，确保「本该报的」不会被掩盖

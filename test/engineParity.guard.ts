@@ -251,15 +251,19 @@ export function stripComments(text: string): string {
  *  现收紧为「前一个字符是非标识符字符，或恰好是 `is` 前缀」——`isOmp` ✓、
  *  `{engine === 'omp' && …}` ✓、`engines.omp` ✓，而 `renderComp` / `Comp` 不再命中。
  *
- *  ⚠ 第 ④ 条还要带**后缀 `(?!-)`**：引擎 id 之间出现了前缀包含关系
- *  （`'omp'` ⊂ `'omp-rpc'`，2026-10 新增 RPC 引擎）。没有它时，源码里
- *  `engine === 'omp-rpc'` 会被**同时**判成「omp 在场」与「omp-rpc 在场」——
- *  于是 (a) `omp` 的合法 `waived` 格被判 `WAIVER_STALE` 假阳性
- *  （实测 `fallback.raceReadOnlyMode · omp`），且 (b) 「只提 omp-rpc 不提 omp」
- *  与「两个都提」在探针眼里无法区分。引擎 id 允许 `-`，故后缀继续符一律排除。 */
-export function collectEngineIdsFromText(text: string): string[] {
+ *  ⚠ 第 ④ 条还要带**后缀 `(?!-)`**：引擎 id 之间可能出现前缀包含关系
+ *  （历史实例：`'omp'` ⊂ `'omp-rpc'`；旧 ACP 引擎已移除，但机制保留 —— 将来
+ *  再出现 `x` ⊂ `x-y` 时仍必须成立）。没有它时，源码里 `engine === 'omp-rpc'`
+ *  会被**同时**判成「omp 在场」与「omp-rpc 在场」—— 于是 (a) 短 id 的合法
+ *  `waived` 格被判 `WAIVER_STALE` 假阳性（实测 `fallback.raceReadOnlyMode · omp`），
+ *  且 (b)「只提 omp-rpc 不提 omp」与「两个都提」在探针眼里无法区分。引擎 id
+ *  允许 `-`，故后缀继续符一律排除。
+ *
+ *  `engines` 默认取 `PARITY_ENGINES`；测试可注入合成引擎集，让前缀对
+ *  （`['omp', 'omp-rpc']`）的回归不随引擎移除而失效。 */
+export function collectEngineIdsFromText(text: string, engines: readonly string[] = PARITY_ENGINES): string[] {
   const found: string[] = [];
-  for (const id of PARITY_ENGINES) {
+  for (const id of engines) {
     const hit =
       new RegExp(`['"\`]${id}['"\`]`).test(text) ||
       new RegExp(`\\b${id}\\s*[:?]`).test(text) ||

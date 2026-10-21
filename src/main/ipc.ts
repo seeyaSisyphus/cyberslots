@@ -43,13 +43,13 @@ import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImag
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { resolveHiddenModelsDeltaPatch, type SettingsWritePatch } from '@shared/remote';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
-import { fetchOmpCatalogCached } from './engine/omp/resolveOmp';
+import { fetchOmpCatalogCached } from './engine/ompShared/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
 import { contextMenuLabel, disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
-import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, searchWorkspaceText, writeFileChecked } from './fs/fsService';
+import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveSessionWorkspaceFile, saveTempAttachment, searchWorkspaceText, writeFileChecked } from './fs/fsService';
 import { clearWatcher, initFileWatcher, setWatchedFiles } from './fs/fileWatcher';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl, inlineImageMime } from './engine/attachments';
@@ -89,10 +89,7 @@ function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId
       return snap.codex.version;
     case 'opencode':
       return snap.opencode.version;
-    case 'omp':
-      return snap.omp.version;
     case 'omp-rpc':
-      // 与 omp 同一二进制同一版本读数（见 EngineConfigsSnapshot 的同源说明）。
       return snap['omp-rpc'].version;
     case 'claude':
       return snap.claude.version;
@@ -339,6 +336,11 @@ export function registerIpc(
   );
   handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string) =>
     sessions.steer(sessionId, text, attachments, messageId, displayText),
+  );
+  // 引导中撤回：只撤「已受理、尚未消费」的 steer；'consumed' 如实返回给渲染层
+  // 提示「已进入当前回合，无法撤回」（不静默删除队列项）。
+  handle(IPC.sessionCancelSteer, (_e, sessionId: string, messageId: string) =>
+    sessions.cancelSteer(sessionId, messageId),
   );
   handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[], userMessageId?: string) =>
     sessions.setGoal(sessionId, objective, attachments, userMessageId),
@@ -604,7 +606,6 @@ export function registerIpc(
         kimi: snap.kimi.version,
         codex: snap.codex.version,
         opencode: snap.opencode.version,
-        omp: snap.omp.version,
         'omp-rpc': snap['omp-rpc'].version,
         claude: snap.claude.version,
         dsh: snap.dsh?.version,
@@ -798,7 +799,12 @@ export function registerIpc(
     }
     setWatchedFiles(id, paths);
   });
-  handle(IPC.fsResolve, (_e, root: string, rawPath: string) => resolveWorkspaceFile(root, rawPath));
+  // 文件魔法贴解析：按会话全部工作区根解析（不是只认 active cwd）。核心逻辑
+  // 收口在 resolveSessionWorkspaceFile（可单测），handler 只做会话查找。
+  handle(IPC.fsResolve, (_e, sessionId: string, rawPath: string) => {
+    const meta = sessions.list().find((m) => m.id === sessionId);
+    return meta && typeof rawPath === 'string' ? resolveSessionWorkspaceFile(meta, rawPath) : null;
+  });
   handle(IPC.fsRename, (_e, root: string, oldPath: string, newName: string) => renameEntry(root, oldPath, newName));
   handle(IPC.fsMove, (_e, root: string, oldPath: string, destDir: string) => moveEntry(root, oldPath, destDir));
   handle(IPC.fsCopy, (_e, root: string, oldPath: string, destDir: string) => copyEntry(root, oldPath, destDir));
@@ -890,7 +896,8 @@ export function registerIpc(
     // 赛马角色会话（无人值守泳道）只读：与远程 RPC 同口径，先于消息回读拒绝。
     // 桌面 RaceLane 复用 MessageList 渲染审核卡，UI 只读态之外这里必须再挡一层，
     // 否则桌面入口会成为远程只读策略的绕过路径。
-    if (sessions.list().find((s) => s.id === req.sessionId)?.raceId) {
+    const meta = sessions.list().find((s) => s.id === req.sessionId);
+    if (meta?.raceId) {
       return saveProposalFailure('invalid-request', '赛马泳道只读，不能保存技能提案');
     }
     let messages;
@@ -922,6 +929,11 @@ export function registerIpc(
       index: req.index,
       targets: Array.isArray(req.targets) ? req.targets : [],
       proposal,
+      // 发现技能就地改进需要与斜线菜单同源的 cwd / engine / 额外根；
+      // 渲染层不传路径，主进程按会话元信息解析。
+      cwd: meta?.cwd ?? '',
+      engine: meta?.engine,
+      extraRoots: sessions.extraRootsOf(req.sessionId),
     });
     // 保存会写 settings.skills（注册表 + 投影状态）：只要落过盘就必须显式广播，
     // 桌面设置页与在线手机端据此重载，而不是等下次启动。判据不能只看

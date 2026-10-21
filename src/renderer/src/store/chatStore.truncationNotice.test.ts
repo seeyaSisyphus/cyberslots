@@ -26,7 +26,7 @@ const SID = 's-trunc';
 const meta = (): SessionMeta =>
   ({
     id: SID,
-    engine: 'omp',
+    engine: 'omp-rpc',
     title: 't',
     cwd: '',
     chatMode: 'chat',

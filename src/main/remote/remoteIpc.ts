@@ -13,7 +13,7 @@ import { writeFileSync } from 'node:fs';
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 
-import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
+import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, REMOTE_PROTOCOL_VERSION, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult, RemoteScreencastInputConfigureRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { RemoteSettings, RemoteScreencastInputSettings } from '@shared/types';
@@ -21,7 +21,7 @@ import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { handleIpc, type IpcHandler } from '../util/ipcHandle';
 import { decryptSecret, encryptSecret, generateHostSecret, isSecretStorageAvailable } from './secretStore';
-import { generatePinSalt } from './inputUnlock';
+import { generatePinSalt, InputUnlockManager } from './inputUnlock';
 import type { RemoteService } from './remoteService';
 
 const SCOPE = 'remote.ipc';
@@ -45,10 +45,56 @@ function emptyRemote(): RemoteSettings {
   return { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: sanitizeDeviceTrustHours(undefined) };
 }
 
-export function registerRemoteIpc(service: RemoteService, settings: SettingsStore): void {
-  handle(IPC.remoteGetStatus, (): RemoteStatusView => service.statusView());
+/**
+ * 降级状态视图（远程服务初始化失败、service 缺失时）：
+ * 必须返回形状合法的 RemoteStatusView，让设置页显示「远程不可用」而不是
+ * 永久 BrandSpinner / 「No handler registered」。
+ *
+ * enabled 固定 false —— 即使配置里 enabled=true，本进程没有可用的远程服务，
+ * 谎报 true 会让设置页继续等一条永远不会来的连接。screencastInput 用与
+ * InputUnlockManager.view() 同一实现派生（不复制一份 sanitizer），
+ * unlockedCount 恒 0（本进程没有任何放行记录）。
+ *
+ * screencastInput.enabled 同样强制 false：本进程没有 service，
+ * remoteScreencastInputConfigure / Revoke 一律拒绝；若如实报 true，设置页会渲染
+ * 口令编辑控件，而渲染层 configureCast 吞掉 rejection 后无条件显示「已保存/已清除」
+ * 假成功（settings 未落盘），安全语义被误导。其余字段仍从 settings 派生。
+ */
+function degradedStatusView(settings: SettingsStore): RemoteStatusView {
+  const cfg = settings.get().remote;
+  return {
+    enabled: false,
+    connected: false,
+    relayUrl: cfg?.relayUrl ?? '',
+    relayExtraUrls: Array.isArray(cfg?.relayExtraUrls) ? cfg.relayExtraUrls.filter((u): u is string => typeof u === 'string' && !!u) : [],
+    relays: [],
+    lanRelay: { enabled: false, running: false, url: null },
+    hostId: cfg?.hostId ?? '',
+    hostSecretPresent: !!cfg?.hostSecretEncrypted,
+    devices: [],
+    deviceTrustHours: sanitizeDeviceTrustHours(cfg?.deviceTrustHours),
+    mobileTheme: cfg?.mobileTheme ?? 'dark',
+    mobileLanguage: cfg?.mobileLanguage ?? 'zh',
+    lastError: 'remote unavailable',
+    protocolVersion: REMOTE_PROTOCOL_VERSION,
+    reconnectAttempt: 0,
+    safeStorageAvailable: isSecretStorageAvailable(),
+    screencastInput: { ...new InputUnlockManager(settings).view(), enabled: false },
+  };
+}
+
+export function registerRemoteIpc(service: RemoteService | undefined, settings: SettingsStore): void {
+  /** 写通道在降级态的明确拒绝：错误信息点名原因，渲染层据此展示而非静默失败。 */
+  const requireService = (): RemoteService => {
+    if (!service) throw new Error('remote unavailable');
+    return service;
+  };
+  const statusView = (): RemoteStatusView => (service ? service.statusView() : degradedStatusView(settings));
+
+  handle(IPC.remoteGetStatus, () => statusView());
 
   handle(IPC.remoteConfigure, (_e, req: RemoteConfigureRequest): RemoteStatusView => {
+    const svc = requireService();
     if (!req || typeof req.enabled !== 'boolean') throw new Error('invalid request');
     const cur = settings.get().remote;
     // safeStorage 不可用：拒绝启用（fail closed），绝不回退明文。
@@ -97,29 +143,32 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
     }
     next = { ...next, enabled: req.enabled };
     settings.set({ remote: next });
-    if (!req.enabled) service.pairing.invalidate(); // 停用时作废未消费的邀请码
-    service.updateConfig();
+    if (!req.enabled) svc.pairing.invalidate(); // 停用时作废未消费的邀请码
+    svc.updateConfig();
     log.info(SCOPE, 'configured', { enabled: req.enabled, relayUrlChanged: req.relayUrl !== undefined });
-    return service.statusView();
+    return svc.statusView();
   });
 
   handle(IPC.remoteGetHostSecret, (): string => {
+    requireService();
     const cfg = settings.get().remote;
     if (!cfg?.hostSecretEncrypted) throw new Error('remote not configured');
     return decryptSecret(cfg.hostSecretEncrypted); // 失败向上抛（提示重新生成）
   });
 
   handle(IPC.remoteGeneratePairing, (): RemotePairingResult => {
+    const svc = requireService();
     const cfg = settings.get().remote;
     if (!cfg?.enabled) throw new Error('remote disabled');
     if (!sanitizeRelayUrl(cfg.relayUrl)) throw new Error('relayUrl invalid');
-    const { pairingCode, expiresAt } = service.pairing.generateInvite(); // 新码作废旧码
+    const { pairingCode, expiresAt } = svc.pairing.generateInvite(); // 新码作废旧码
     return { pairingCode, expiresAt };
   });
 
   /** 导出内置局域网中继证书（手机安装用）：保存对话框落盘 cert.pem；取消返回 null。 */
   handle(IPC.remoteExportLanCert, async (e): Promise<string | null> => {
-    const pem = service.exportLanCert(); // 未启用/未生成时向上抛
+    const svc = requireService();
+    const pem = svc.exportLanCert(); // 未启用/未生成时向上抛
     const win = BrowserWindow.fromWebContents(e.sender);
     const res = await dialog.showSaveDialog(win ?? BrowserWindow.getAllWindows()[0]!, {
       title: 'CyberSlots LAN Relay Certificate',
@@ -136,31 +185,35 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
   });
 
   handle(IPC.remoteRevokeDevice, (_e, deviceId: unknown): RemoteStatusView => {
+    const svc = requireService();
     if (typeof deviceId !== 'string') throw new Error('invalid deviceId');
-    service.registry.revoke(deviceId);
-    service.notifyRevoked(deviceId); // 在线则立即单播 device.revoked 并关闭该 conn
+    svc.registry.revoke(deviceId);
+    svc.notifyRevoked(deviceId); // 在线则立即单播 device.revoked 并关闭该 conn
     log.info(SCOPE, 'device revoked via ipc', {});
-    return service.statusView();
+    return svc.statusView();
   });
 
   handle(IPC.remotePushList, (): RemotePushDeviceView[] => {
+    if (!service) return []; // 降级态：没有可列出的推送订阅
     const devices = new Map(service.registry.list().map((d) => [d.deviceId, d]));
     return service.webPush.list(devices);
   });
 
   handle(IPC.remotePushRemove, (_e, deviceId: unknown): RemotePushDeviceView[] => {
+    const svc = requireService();
     if (typeof deviceId !== 'string') throw new Error('invalid deviceId');
-    service.webPush.unregister(deviceId);
+    svc.webPush.unregister(deviceId);
     log.info(SCOPE, 'push subscription removed via ipc', { deviceId });
-    const devices = new Map(service.registry.list().map((d) => [d.deviceId, d]));
-    return service.webPush.list(devices);
+    const devices = new Map(svc.registry.list().map((d) => [d.deviceId, d]));
+    return svc.webPush.list(devices);
   });
 
   // -------------------------------------------------- 画面观测接管配置（桌面信任根独占）
 
-  handle(IPC.remoteScreencastInputGet, (): RemoteStatusView => service.statusView());
+  handle(IPC.remoteScreencastInputGet, (): RemoteStatusView => statusView());
 
   handle(IPC.remoteScreencastInputConfigure, (_e, req: RemoteScreencastInputConfigureRequest): RemoteStatusView => {
+    const svc = requireService();
     if (!req || typeof req !== 'object') throw new Error('invalid request');
     const cur = settings.get().remote;
     const next: RemoteSettings = cur ?? emptyRemote();
@@ -196,23 +249,24 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
       log.info(SCOPE, 'screencast input pin cleared');
     }
     settings.set({ remote: { ...next, screencastInput: si } });
-    if (invalidate) service.inputUnlock.clearAll('pin/ttl changed');
-    return service.statusView();
+    if (invalidate) svc.inputUnlock.clearAll('pin/ttl changed');
+    return svc.statusView();
   });
 
   /** 吊销全部放行（紧急止血按钮）：不影响口令本身。 */
   handle(IPC.remoteScreencastInputRevoke, (): RemoteStatusView => {
-    service.inputUnlock.clearAll('manual revoke');
-    return service.statusView();
+    const svc = requireService();
+    svc.inputUnlock.clearAll('manual revoke');
+    return svc.statusView();
   });
 
   // 渲染层队列快照推送（send/on 无应答）：转发手机 session.queued + 维护镜像。
   ipcMain.on(IPC.remoteQueueSync, (_e, entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>) => {
-    service.handleQueuesSync(entries);
+    service?.handleQueuesSync(entries);
   });
 
   // 渲染层队列项派发消费通知（send/on 无应答）：转发手机 session.queueConsumed。
   ipcMain.on(IPC.remoteQueueConsumed, (_e, entry: { sessionId: string; item: RemoteQueueConsumedItem }) => {
-    service.handleQueueConsumed(entry);
+    service?.handleQueueConsumed(entry);
   });
 }

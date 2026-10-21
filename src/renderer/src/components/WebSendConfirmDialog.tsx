@@ -11,6 +11,7 @@ import { ShieldAlert } from 'lucide-react';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT, type MsgKey } from '../i18n';
 import { useWebSendGateStore, type WebSendKind } from '../store/webSendGateStore';
+import OverlaySurface from './OverlaySurface';
 
 /** 各类别的摘要文案 key（n = 主计数，m = 次计数，用不到的类别模板里不出现 {m}）。 */
 const KIND_LABEL: Record<WebSendKind, MsgKey> = {
@@ -32,7 +33,13 @@ export default function WebSendConfirmDialog(): JSX.Element | null {
   useEscClose(!!pending, close);
   if (!pending) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={close}>
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      source="web.sendGate"
+      className="flex items-center justify-center bg-black/30"
+      onClick={close}
+    >
       <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center gap-2">
           <ShieldAlert size={17} className="shrink-0 text-warn" />
@@ -74,6 +81,6 @@ export default function WebSendConfirmDialog(): JSX.Element | null {
           </button>
         </div>
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

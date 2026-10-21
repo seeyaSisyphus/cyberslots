@@ -235,9 +235,9 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
     dirs.push(fakeAgentDir);
     prevAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = fakeAgentDir;
-    const { ompAgentDir } = await import('./omp/ompHome');
-    if (ompAgentDir() !== fakeAgentDir) {
-      throw new Error(`PI_CODING_AGENT_DIR 未被指向临时目录（拿到 ${ompAgentDir()}）—— 拒绝在真实 ~/.omp 上跑写盘测试`);
+    const { ompSessionStorage } = await import('./ompShared/ompHome');
+    if (ompSessionStorage().agentDir !== fakeAgentDir) {
+      throw new Error(`PI_CODING_AGENT_DIR 未被指向临时目录（拿到 ${ompSessionStorage().agentDir}）—— 拒绝在真实 ~/.omp 上跑写盘测试`);
     }
     const { compatAudit } = await import('./compatAudit');
     auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
@@ -250,11 +250,11 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
   });
 
   it('★ omp 目标 + 全量档：预置引擎侧 id（UUIDv7）、不注入 contextSeed、无待注入标记', async () => {
-    const sm = makeSM({ omp: { modelId: 'openrouter/google/gemini-2.5-flash-lite' } });
+    const sm = makeSM({ 'omp-rpc': { modelId: 'openrouter/google/gemini-2.5-flash-lite' } });
     injectSession(sm, metaOf('s1', 'claude'));
     seedMessages(sm, 's1', history(2, 25_000));
 
-    const created = await sm.forkToEngine('s1', 'omp');
+    const created = await sm.forkToEngine('s1', 'omp-rpc');
     // 引擎侧 id 由 codec 仲裁（omp 实测是 UUIDv7 形状 —— 文件级档在这里就定死）
     expect(created.engineSessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(created.contextSeed).toBeUndefined();
@@ -294,14 +294,14 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
     // 附件是个**不存在的路径**（D:/repo/shot.png）：读盘失败 ⇒ 走「该内联却没内联」一档
     // —— 图片退化为路径文本进历史（信息不丢），但分割线必须如实报出这一张没进来。
     // images:true 的引擎两个数字都要出现（N 张图片 [+ M 张未内联]），不能只报一个。
-    const sm = makeSM({ omp: { modelId: 'm' } });
+    const sm = makeSM({ 'omp-rpc': { modelId: 'm' } });
     injectSession(sm, metaOf('s1', 'claude'));
     seedMessages(sm, 's1', [
       { kind: 'user', id: 'u1', turnId: 1, text: '看这张图', attachments: ['D:/repo/shot.png'], createdAt: 1 },
       { kind: 'text', id: 'a1', turnId: 1, text: '看到了', streaming: false, createdAt: 2 },
     ] as never);
 
-    const created = await sm.forkToEngine('s1', 'omp');
+    const created = await sm.forkToEngine('s1', 'omp-rpc');
     const divider = systemTexts(sm, created.id).find((t) => t.startsWith('⇄ '))!;
     expect(divider).toContain('原生交接');
     const detail = systemDetails(sm, created.id).find((d) => d.includes('原生会话'))!;
@@ -313,10 +313,10 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
   });
 
   it('★ K=0 时不拼「未内联」子句（没丢东西就别吓人）', async () => {
-    const sm = makeSM({ omp: { modelId: 'm' } });
+    const sm = makeSM({ 'omp-rpc': { modelId: 'm' } });
     injectSession(sm, metaOf('s1', 'claude'));
     seedMessages(sm, 's1', [userMsg(1), textMsg(1)] as never); // 无附件、无工具
-    const created = await sm.forkToEngine('s1', 'omp');
+    const created = await sm.forkToEngine('s1', 'omp-rpc');
     const divider = systemTexts(sm, created.id).find((t) => t.startsWith('⇄ '))!;
     expect(divider).toContain('原生交接');
     const detail = systemDetails(sm, created.id).find((d) => d.includes('原生会话'))!;
@@ -325,18 +325,18 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
   });
 
   it('写盘失败 → 回落文本种子，且 compatAudit + log 留痕（不静默降级）', async () => {
-    const sm = makeSM({ omp: { modelId: 'm' } });
+    const sm = makeSM({ 'omp-rpc': { modelId: 'm' } });
     injectSession(sm, metaOf('s2', 'claude'));
     seedMessages(sm, 's2', history(3));
     // 让 materialize 必失败：把 <agentdir>/sessions 占成一个普通文件 → mkdir 抛错
     writeFileSync(join(fakeAgentDir, 'sessions'), 'blocked');
 
-    const created = await sm.forkToEngine('s2', 'omp');
+    const created = await sm.forkToEngine('s2', 'omp-rpc');
     expect(created.engineSessionId).toBeUndefined(); // 没预置 = 没走成原生档
     expect(created.contextSeed).toContain('【助手】回答 3 的内容'); // 回落：文本种子照旧注入
     expect(systemTexts(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('全量交接');
     expect(systemDetails(sm, created.id).find((d) => d.includes('全量交接'))!).toContain('完整交接 3 轮');
-    expect(auditSpy).toHaveBeenCalledWith('omp', 'parse-error', expect.stringContaining('native handover failed'));
+    expect(auditSpy).toHaveBeenCalledWith('omp-rpc', 'parse-error', expect.stringContaining('native handover failed'));
   });
 });
 

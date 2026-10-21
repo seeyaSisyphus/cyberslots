@@ -2,7 +2,7 @@
  * engineCliUpdate — 引擎 CLI「版本检测 + 一键升级已装引擎」的主进程唯一实现。
  *
  * ## 覆盖范围（重要）
- * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp / claude。按安装形态分流：
+ * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp-rpc / claude。按安装形态分流：
  *   · npm 全局根 → 本程序锚定后执行 npm 安装；
  *   · 原生安装 / 只能经 PATH 解析 → **委托引擎自带更新器**（omp `update`、
  *     claude `update`、opencode `upgrade`、codex `update`、kimi `upgrade --yes`）。
@@ -73,7 +73,7 @@ import { resolveSystemNode } from './systemNode';
 import { resolveClaudeCli } from './claude/resolveClaude';
 import { resolveCodexCli } from './codex/resolveCodex';
 import { resolveKimiCli } from './kimi/resolveKimi';
-import { resolveOmpCli } from './omp/resolveOmp';
+import { resolveOmpCli } from './ompShared/resolveOmp';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
 
 // --------------------------------------------------------------- 引擎声明表
@@ -200,9 +200,9 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
       manualPattern: /please upgrade manually|update manually/i,
     },
   },
-  omp: {
+  'omp-rpc': {
     npmPackage: '@oh-my-pi/pi-coding-agent',
-    // omp 的解析器接受显式路径参数，但 settings 里**没有** ompCliPath 字段
+    // oh-my-pi 的解析器接受显式路径参数，但 settings 里**没有** ompCliPath 字段
     // （只有 claude / dsh 有路径覆盖）—— 故这里不传，与 SessionManager 的
     // spawn 路径逐字一致（`resolveOmpCli(args, this.opts.cliPath)`，opts 恒空）。
     resolve: () => resolveOmpCli([]),
@@ -1032,21 +1032,8 @@ export interface EngineCliUpdateDeps {
 /** 升级执行期的引擎占用集（并发保护 + UI「进行中」态）。 */
 const running = new Set<EngineId>();
 
-/**
- * 共享同一 CLI 二进制的引擎家族。omp 与 omp-rpc 是同一个 `omp.exe`/同一份
- * `~/.omp`：升级 omp 必须把 omp-rpc 的会话也算进忙闸并一起停掉，否则 Windows
- * 上 exe 句柄会让更新失败，或更新替换掉仍在运行的二进制。
- */
-const ENGINE_CLI_FAMILY: Partial<Record<EngineId, EngineId[]>> = {
-  omp: ['omp', 'omp-rpc'],
-};
-
+/** 共享同一 CLI 二进制的引擎家族 —— 目前没有多壳引擎，家族退化为单成员。 */
 function engineFamily(engine: EngineId): EngineId[] {
-  // 双向查找：omp 与 omp-rpc 任一成员触发 idle 钩子时，都要能把另一个成员的
-  // 排队项收口（否则 omp-rpc 先空闲时 omp 队列要等 30s 兜底 sweep）。
-  for (const members of Object.values(ENGINE_CLI_FAMILY)) {
-    if (members?.includes(engine)) return members;
-  }
   return [engine];
 }
 
@@ -1368,7 +1355,7 @@ export async function runEngineCliUpdate(
 
     // ⑤ 校验：重探版本。**必须先作废缓存**，否则读到的是升级前那份永久缓存
     // —— 会把一次成功的升级误报成 `version-unchanged`。
-    // 两条缓存都要清：`cliVersionProbe`（claude/omp/opencode/dsh）与
+    // 两条缓存都要清：`cliVersionProbe`（claude/omp-rpc/opencode/dsh）与
     // `engineConfigs` 的 versionCache（codex/kimi 不走前者）。
     invalidateAllCliVersionProbes();
     invalidateEngineConfigVersionCache();

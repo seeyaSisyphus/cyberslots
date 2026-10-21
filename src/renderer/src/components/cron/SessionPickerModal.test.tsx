@@ -29,7 +29,7 @@ describe('SessionPickerModal · arrangeModalSessions 树形编排算法', () => 
   const A = meta('A', { engine: 'codex' });
   const B = meta('B', { parentId: 'A', engine: 'kimi' }); // 切引擎分支
   const C = meta('C', { parentId: 'B', engine: 'kimi' }); // 同引擎分支
-  const D = meta('D', { parentId: 'C', engine: 'omp' });
+  const D = meta('D', { parentId: 'C', engine: 'omp-rpc' });
   const E = meta('E', { parentId: 'D', engine: 'claude' }); // 超过 3 层
 
   it('正确编排层级深度与切引擎标记，且深度硬封顶为 3', () => {

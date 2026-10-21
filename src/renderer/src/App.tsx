@@ -39,6 +39,8 @@ import Toast from './components/Toast';
 import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
+import { useAppAirspaceViewReasons } from './hooks/useAppAirspaceViewReasons';
+import { useAirspaceAudit } from './hooks/useAirspaceAudit';
 import { MOTION_OVERLAY, resolveMotionMs } from './lib/motionTokens';
 import { IconButton } from './components/IconButton';
 import ConfirmActionDialog from './components/ConfirmActionDialog';
@@ -89,6 +91,12 @@ function useTaskbarBadge(): void {
 
 export default function App(): JSX.Element {
   const t = useT();
+  // App 级视图 airspace（agySwitch / 赛马主视图）——状态住在 store / 冻结组件里，
+  // 只能在 App 顶层登记；view 类 reason 不渲染「网页已隐藏」提示。
+  useAppAirspaceViewReasons();
+  // DEV 现场审计：运行期拼出来的 fixed 层若压到 dock 原生 view，静态守卫看不见，
+  // 这里用 MutationObserver + 300ms throttle 兜底告警；生产构建零成本。
+  useAirspaceAudit();
   const init = useChatStore((s) => s.init);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const dashboardOpen = useChatStore((s) => s.dashboardOpen);
@@ -401,6 +409,7 @@ export default function App(): JSX.Element {
       {bootPhase !== 'done' && (
         <div
           aria-hidden={bootPhase === 'leaving'}
+          data-airspace-safe="boot-overlay"
           className={`fixed inset-0 z-[100] flex flex-col items-center justify-center gap-4 bg-bg-canvas transition-opacity duration-[var(--motion-overlay)] ${
             bootPhase === 'leaving' ? 'no-drag pointer-events-none opacity-0' : 'drag opacity-100'
           }`}

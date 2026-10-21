@@ -118,10 +118,10 @@ describe('子代理配置生效分流', () => {
   it('空闲会话：立即挂起（改动即刻生效，下次发送读新配置）', async () => {
     const sm = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed);
-    injectPending(sm, 'omp', ['a']);
+    injectAlive(sm, metaOf('a', 'omp-rpc', 'idle'), disposed);
+    injectPending(sm, 'omp-rpc', ['a']);
 
-    (sm as unknown as { flushSubagentApplyPending: (e: EngineId) => void }).flushSubagentApplyPending('omp');
+    (sm as unknown as { flushSubagentApplyPending: (e: EngineId) => void }).flushSubagentApplyPending('omp-rpc');
     await flush();
 
     expect(disposed).toEqual(['a']);
@@ -133,10 +133,10 @@ describe('子代理配置生效分流', () => {
   it('执行中的会话：绝不挂起（红线），留待空闲', async () => {
     const sm = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp', 'running'), disposed);
-    injectPending(sm, 'omp', ['a']);
+    injectAlive(sm, metaOf('a', 'omp-rpc', 'running'), disposed);
+    injectPending(sm, 'omp-rpc', ['a']);
 
-    (sm as unknown as { flushSubagentApplyPending: (e: EngineId) => void }).flushSubagentApplyPending('omp');
+    (sm as unknown as { flushSubagentApplyPending: (e: EngineId) => void }).flushSubagentApplyPending('omp-rpc');
     await flush();
 
     expect(disposed).toEqual([]); // 正在跑的回合不被打断
@@ -160,15 +160,15 @@ describe('子代理配置生效分流', () => {
   it('回合收尾（idle 事件）后补挂起：排队的那批自动落地', async () => {
     const sm = makeSM();
     const disposed: string[] = [];
-    const live = injectAlive(sm, metaOf('a', 'omp', 'running'), disposed);
-    injectPending(sm, 'omp', ['a']);
+    const live = injectAlive(sm, metaOf('a', 'omp-rpc', 'running'), disposed);
+    injectPending(sm, 'omp-rpc', ['a']);
 
     const flushEngine = (sm as unknown as { flushEngineSubagentApply: (e: EngineId) => void }).flushEngineSubagentApply.bind(sm);
-    flushEngine('omp');
+    flushEngine('omp-rpc');
     expect(disposed).toEqual([]); // 仍在跑
 
     live.meta.status = 'idle'; // 回合结束
-    flushEngine('omp');
+    flushEngine('omp-rpc');
     await flush();
     expect(disposed).toEqual(['a']);
   });
@@ -242,7 +242,7 @@ describe('子代理配置生效分流', () => {
     const sm = makeSM();
     const disposed: string[] = [];
     injectAlive(sm, metaOf('c', 'codex', 'idle'), disposed);
-    injectAlive(sm, metaOf('o', 'omp', 'idle'), disposed);
+    injectAlive(sm, metaOf('o', 'omp-rpc', 'idle'), disposed);
     const sessions = (sm as unknown as { sessions: Map<string, Live> }).sessions;
 
     (sm as unknown as { refreshSubagentRoles: (e?: EngineId[]) => void }).refreshSubagentRoles(['codex']);
@@ -261,9 +261,9 @@ describe('子代理配置生效分流', () => {
     const snap = sm.subagentApplyStatusSnapshot();
     // 快照是**整表**语义：手机端靠它清掉断线期间的旧状态，所以零值项也必须在场
     //（只回放非零项的 pushSubagentApplyStatus 满足不了这个用途）。
-    // omp-rpc 也在册（与 omp 同能力：per-role / session / process 重启面）—— 快照整表
-    // 语义要求有能力的引擎都在场。
-    expect(snap.map((s) => s.engine).sort()).toEqual(['claude', 'codex', 'kimi', 'omp', 'omp-rpc', 'opencode']);
+    // omp-rpc 也在册（per-role / session / process 重启面）—— 快照整表语义要求
+    // 有能力的引擎都在场。
+    expect(snap.map((s) => s.engine).sort()).toEqual(['claude', 'codex', 'kimi', 'omp-rpc', 'opencode']);
     expect(snap.find((s) => s.engine === 'opencode')).toEqual({ engine: 'opencode', pending: 1, degraded: false });
     // 与推送同源：同一时刻两处报的值必须一致，否则手机端与桌面会显示两种状态。
     const pushed: SubagentApplyStatus[] = [];
@@ -331,12 +331,12 @@ describe('子代理配置生效分流', () => {
   it('会话关闭：待生效集合摘除，pending 不残留虚高', async () => {
     const sm = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed);
-    injectPending(sm, 'omp', ['a', 'ghost']);
+    injectAlive(sm, metaOf('a', 'omp-rpc', 'idle'), disposed);
+    injectPending(sm, 'omp-rpc', ['a', 'ghost']);
     const map = (sm as unknown as { subagentApplyPending: Map<EngineId, Set<string>> }).subagentApplyPending;
 
     await (sm as unknown as { close: (id: string) => Promise<void> }).close('a');
 
-    expect(map.get('omp')?.has('a')).toBe(false);
+    expect(map.get('omp-rpc')?.has('a')).toBe(false);
   });
 });

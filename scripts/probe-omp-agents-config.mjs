@@ -4,6 +4,10 @@
  * 解析错误且进程正常退出（ACP 无 stdin 即退出 0 = CLI 已消费全部参数）。
  * 不发送模型请求。
  */
+ *
+ * ⚠ 历史探针（ACP 考古）：omp 的 ACP 适配器已从本程序移除，本脚本仅保留
+ *   上游协议事实的复现步骤作见；其 import/路径已指向共享件 ompShared，
+ *   运行前请自行核对当前代码结构。
 import { spawn } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

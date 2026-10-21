@@ -39,6 +39,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { IconButton } from '../IconButton';
 import { Select } from '../Select';
+import OverlaySurface from '../OverlaySurface';
 
 interface RoleDraft {
   engine: EngineId;
@@ -309,7 +310,12 @@ export default function RaceSetup(): JSX.Element | null {
 
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失填了一半的发令配置） */
-    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <OverlaySurface
+      mode="window"
+      z="z-40"
+      source="race.setup"
+      className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+    >
       <div
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[86vh] w-[720px] flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
@@ -659,6 +665,6 @@ export default function RaceSetup(): JSX.Element | null {
           onClose={() => setLightbox(null)}
         />
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

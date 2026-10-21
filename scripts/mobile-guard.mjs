@@ -23,6 +23,9 @@ import { join, resolve } from 'node:path';
 export const MOBILE_INPUT_DIRS = [
   'mobile/src',
   'src/shared',
+  // 跨端共享表现层：共享组件的任何改动都会进移动端产物（vite 打包），漏登记等于
+  // 「改了 shared-ui 却静默打出旧手机端」。
+  'src/shared-ui',
   // vite 把 public/ 原样拷进 dist（manifest.json、sw.js、全部 icon/splash）。
   // 这是移动端最高频的编辑面之一，漏掉它等于「改了图标/SW 却静默打出旧产物」。
   'mobile/public',

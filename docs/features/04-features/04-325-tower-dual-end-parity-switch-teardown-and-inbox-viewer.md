@@ -196,26 +196,33 @@ const towerBusy = useChatStore(A) || (useChatStore(B) > 0);
 
 ### 11.2 底栏三行并一行（双端同构）
 
-- **移动端 `mobile/src/components/TowerPill.tsx`** —— 原结构为三个兄弟块：「新鲜度行」「动作行」「`towerBusy && 塔在跑提示`行」，各带独立行高与间距。合并为**单行**：左「最后同步 X 前 + ↻」，右「汇报 / 收尾」，只保留一条顶部分割线。
+- **移动端 `mobile/src/components/TowerPill.tsx`** —— 原结构为三个兄弟块：「新鲜度行」「动作行」「`towerBusy && 塔在跑提示`行」，各带独立行高与间距。合并为**单行**：左「最后同步 HH:MM + ↻」，右「汇报 / 收尾」，只保留一条顶部分割线。
 - **桌面 `src/renderer/src/components/TowerRail.tsx`** —— 原为「新鲜度行（`border-t`）+ 动作行（`border-t`）」两行、两条分割线，纵向多吃 ~34px；合并为一行，「塔在跑」提示改为同行内联（`BrandSpinner` + 文案），动作仍靠 `flex-1` 撑开器右对齐。
 - 双端判据 / 计数 / 文案映射仍全部来自 `@shared/towerRail`（契约 24），不各写一份。
 
-### 11.3 文案改「最后同步 {age} 前」+ 删除死提示
+### 11.3 文案改「最后同步 {time}」+ 值改精确时间点 + 删除死提示
 
 | 键 | 旧 | 新 |
 | --- | --- | --- |
-| `towerSnapshotAge` | `数据截至 {age} 前` / `Data as of {age} ago` | `最后同步 {age} 前` / `Last synced {age} ago` |
+| `towerSnapshotAge` → `towerSnapshotAt` | `数据截至 {age} 前` / `Data as of {age} ago` | `最后同步 {time}` / `Last synced {time}` |
 | `towerSnapshotHint` | `展开即刷新` / `Expand to refresh` | **删除**（键与调用点一并移除） |
 | `towerSnapshotRefresh` | — | 新增：`刷新塔看板` / `Refresh tower board`（按钮 `aria-label` + 桌面 `Tip`） |
 
-「最后同步」带上动词后即刻无歧义：明确是**这一版面板数据的读取时刻**，而不是「任务运行了多久」。`@shared/towerRail.ts` 的 `towerSnapshotAgeMs` 头注同步写明「文案必须是动词 + 时间」。
+两处歧义依次收口：
+
+1. **主语缺失** ——「数据截至」换「最后同步」，明确是**这一版面板数据的读取时刻**，而不是「任务运行了多久」。
+2. **相对时间仍无主语** —— 用户追问「A 的 4s 前也有理解歧义」，裁定「最后同步，可以」。最终值是**精确时间点**而非相对年龄：`10m 30s 前` 依然答不出「是任务跑了 10 分钟，还是数据 10 分钟没更新」。
+
+时间点表款由 `@shared/dates.ts` 的 `stampLabel(ts, now?)` 提供（双端单一真源）：**当日 `HH:MM`、跨日 `MM-DD HH:MM`**，秒不进表。收件箱消息时刻（`fmtInboxTime`）本就这套形态，一并改为复用 `stampLabel`，杜绝两份拷贝。
+
+**顺带删掉每秒重渲染**：相对年龄必须挂 1s 走针（否则渲染期取一次 `Date.now()` 就永久冻结），而走针会把整块看板（任务 + 名册 + 评审闸门）拖着每秒重渲染（契约 315 的每拍成本）。改时间点后 `nowTick` / `setInterval` / `towerSnapshotAgeMs` 全部删除，面板只在真实状态变化时重渲染；跨零点后下一次重渲染自动补上 `MM-DD`。
 
 ### 11.4 手动刷新出口与「无变化也要推帧」
 
 刷新链路有三处必须同时成立，缺一个就是「点了没反应」：
 
 1. **远程 RPC `session.towerSnapshot`**（`src/main/remote/rpcHandler.ts`）—— 只读，与 `session.towerInbox` 同一条边界（不写盘、不动引擎状态），复用 `SessionManager.refreshTowerSnapshot`；会话在读盘期间被删则如实报 `4004`，绝不回编造的空快照。手机端 `mobile/src/rpc/client.ts` 补 30s 超时档（与收件箱同档）。
-2. **`refreshTowerSnapshot(sessionId, { force })`**（`src/main/engine/SessionManager.ts`）—— 主进程的推送去重刻意**不含 `readAt`**（否则每次重读都弹一帧）。远端没有「IPC 返回值就地回写」那种本地通道，不 force 就等于「主进程读过了，但谁也没收到新 readAt」，年龄不动、看板不响。手动刷新是用户主动动作，推一帧不构成噪声。
+2. **`refreshTowerSnapshot(sessionId, { force })`**（`src/main/engine/SessionManager.ts`）—— 主进程的推送去重刻意**不含 `readAt`**（否则每次重读都弹一帧）。远端没有「IPC 返回值就地回写」那种本地通道，不 force 就等于「主进程读过了，但谁也没收到新 readAt」，时间点不动、看板不响。手动刷新是用户主动动作，推一帧不构成噪声。
 3. **在途合并仍要兑现推帧** —— 「手动刷新」登记（`towerSnapshotForce` 台账）发生在**单飞判断之前**：用户点刷新那一刻若恰好有自动重读在飞，单飞会把它合并成一次读盘，若登记晚于判断，这次意图就被吞掉、推送又被去重吃掉。台账在 `.then` 里取走并清除，`dropTowerSnapshot` 一并清理。
 
 消费侧：桌面走既有 `chatStore.refreshTower`（IPC 返回值就地回写 store），手机端用 RPC 返回值就地回写 `runtime.towerSnapshot`（`SessionPage` 的 `onRefresh` 注入，`TowerPill` 不直接依赖 RPC 客户端）。按钮在途转圈，失败 toast 出声。
@@ -241,10 +248,11 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 
 | 层 | 文件 | 改动 |
 | --- | --- | --- |
-| 共享 | `src/shared/towerRail.ts` | 新鲜度头注改「最后同步」并写明文案纪律（双端单一真源不变） |
-| 桌面 | `src/renderer/src/components/TowerRail.tsx` | 底栏合并单行 + `RefreshCw` 按钮 + `refreshing` 在途态 + `manualRefresh` |
-| 桌面 | `src/renderer/src/i18n/domains/misc.ts` | 中英各改 1 键、删 `towerSnapshotHint`、加 `towerSnapshotRefresh` |
-| 手机 | `mobile/src/components/TowerPill.tsx` | 底栏三行并一行 + 刷新按钮 + `onRefresh` 注入 + 看板限高滚动 + 收尾 `aria-disabled` 点按 toast |
+| 共享 | `src/shared/dates.ts` | 新增 `stampLabel(ts, now?)`：精确时间点表款（当日 `HH:MM` / 跨日 `MM-DD HH:MM`），双端唯一真源 |
+| 共享 | `src/shared/towerRail.ts` | 删除 `towerSnapshotAgeMs`（相对年龄已无消费方） |
+| 桌面 | `src/renderer/src/components/TowerRail.tsx` | 底栏合并单行 + `RefreshCw` 按钮 + `refreshing` 在途态 + `manualRefresh`；删 1s 走针改 `stampLabel`；收件箱时刻复用 `stampLabel` |
+| 桌面 | `src/renderer/src/i18n/domains/misc.ts` | 中英各改 1 键（`towerSnapshotAge`→`towerSnapshotAt`）、删 `towerSnapshotHint`、加 `towerSnapshotRefresh` |
+| 手机 | `mobile/src/components/TowerPill.tsx` | 底栏三行并一行 + 刷新按钮 + `onRefresh` 注入 + 看板限高滚动 + 收尾 `aria-disabled` 点按 toast；删 1s 走针改 `stampLabel`；收件箱时刻复用 `stampLabel` |
 | 手机 | `mobile/src/pages/SessionPage.tsx` | `onRefresh` 接线（RPC + 就地回写 `runtime.towerSnapshot`） |
 | 手机 | `mobile/src/i18n/{zh,en,types}.ts` | 同桌面三处键调整 |
 | 手机 | `mobile/src/rpc/client.ts` | `session.towerSnapshot` 30s 超时档 |
@@ -254,13 +262,15 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 ### 11.8 验证
 
 - `npm run typecheck`（node / web / mobile + `hooks-guard` / `check-reuse` / `ui-guard` / `agents-md` / `notes-guard` / `test-policy-guard`）exit 0。
-- 定向 **7 文件 / 86 例全绿**：`SessionManager.towerSnapshot.test.ts`（新增 4 例）、`remoteService.tower.test.ts`、`towerSnapshot.test.ts`、`TowerPill.test.tsx`（18）、`TowerRail.test.tsx`（10）、`SessionToolbar.towerSwitch.test.tsx`、`shared/towerRail.test.ts`。
+- 定向 **4 文件 / 57 例全绿**（改时间点后复跑）：`shared/dates.test.ts`（新增 `stampLabel` 2 例：当日不补日期、跨日补 `MM-DD`、秒不进表）、`shared/towerRail.test.ts`、`TowerPill.test.tsx`（18）、`TowerRail.test.tsx`（10）。前一轮 7 文件 / 86 例（含 `SessionManager.towerSnapshot.test.ts` 4 例、`remoteService.tower`、`towerSnapshot`、`SessionToolbar.towerSwitch`）同样全绿。
+- 底栏断言已升级为 `toMatch(/最后同步 \d{2}:\d{2}/)` + `not.toMatch(/最后同步 \S+ 前/)` —— 改回相对年龄即转红。
 - **契约 203 能红自检**：删掉 `.then` 里的 `force ||` → 新增用例 ②（force 推帧）与 ④（在途合并）精准变红（2 failed / 2 passed），恢复即转绿。
 - **Tailwind 实编译**：用 mobile 配置编译探针，确认 `max-h-[min(46dvh,400px)]` 产出 `.max-h-\[min\(46dvh\2c 400px\)\] { max-height: min(46dvh,400px) }` —— 排除「写了个无效 arbitrary value、限高根本没生效」。
-- **真实 DOM 探针**（jsdom，跑完即删）：底栏为单个容器（`最后同步 4.1s 前` + ↻ + 汇报 + 收尾…）；忙碌时收尾 `aria-disabled=true / disabled=false / opacity-40`，点按 toast = `塔在跑，暂不可收尾`。
-- `scope:check`：14 个改动文件全部在允许面内。
+- **真实 DOM 探针**（jsdom，跑完即删）：底栏为单个容器（`最后同步 HH:MM` + ↻ + 汇报 + 收尾…）；忙碌时收尾 `aria-disabled=true / disabled=false / opacity-40`，点按 toast = `塔在跑，暂不可收尾`。
+- 注：定向跑测时需 `--exclude '.tower/**'` —— 塔自己的工作树（`.tower/worktrees/wt-1`）里有一份源码快照，文件名相同会被 vitest 的过滤串匹配到。
+- `scope:check`：改动文件全部在允许面内。
 - 未跑全量测试（契约 417）。
 
 ### 11.9 待用户实测
 
-两端需重新构建。验收：展开塔行条 → 底栏只有一行（左「最后同步 Ns 前 + ↻」，右「汇报 / 收尾」）；点 ↻ 图标转动后时间归零、看板重读；看板最高约 388px（大屏 400px）即停住并**内部滚动**，底栏恒定可见，滚到底不带动消息流；有成员在跑时点「收尾」→ 置灰但可点，弹 toast 说明原因、不弹确认框。
+两端需重新构建。验收：展开塔行条 → 底栏只有一行（左「最后同步 HH:MM + ↻」，右「汇报 / 收尾」）；点 ↻ 图标转动后时间点前移、看板重读；看板最高约 388px（大屏 400px）即停住并**内部滚动**，底栏恒定可见，滚到底不带动消息流；有成员在跑时点「收尾」→ 置灰但可点，弹 toast 说明原因、不弹确认框。

@@ -11,14 +11,14 @@
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { assert, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
-import type { EngineEvent, EngineId, SessionMeta, UsageInfo, UsageStatsQuery } from '@shared/types';
+import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage, UsageInfo, UsageStatsQuery } from '@shared/types';
 import { estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
-import { ompSessionSlug } from './codec/ompCodec';
+import { serializeHistory } from './historySeed';
 import { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
@@ -28,7 +28,8 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 const dirs: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  // 防抖写盘与清理可能竞争：给 rm 少量重试，避免 ENOTEMPTY 假红。
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 });
 beforeEach(() => {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-checkpoint-'));
@@ -330,7 +331,7 @@ describe('SessionManager 在途兜底记账', () => {
   it('backgroundPending 两段式：先 background 写行，真完成 end_turn 后移除', async () => {
     const holder = { value: { inputTokens: 60, outputTokens: 0, cachedInputTokens: 0, apiCalls: 1 } as InFlightUsageSnapshot | null };
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter(holder));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter(holder));
     track(sm, 's1', { type: 'turn.started', turnId: 5 });
     track(sm, 's1', { type: 'turn.ended', turnId: 5, stopReason: 'background', backgroundPending: true });
     await flushLedger(sm);
@@ -502,7 +503,7 @@ describe('SessionManager 在途兜底记账', () => {
   it('会话切换引擎后：各回合按 turn_end.engine 精准归属原引擎，不随会话当前 engine 漂移', () => {
     const sm = makeSM();
     // 会话当前已切到 omp
-    injectSession(sm, 's1', 'omp');
+    injectSession(sm, 's1', 'omp-rpc');
     const msgDir = join(state.dir, 'messages');
     mkdirSync(msgDir, { recursive: true });
     const now = Date.now();
@@ -513,7 +514,7 @@ describe('SessionManager 在途兜底记账', () => {
         { kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: now - 2000 },
         { kind: 'turn_end', id: 'te1', turnId: 1, stopReason: 'end_turn', engine: 'dsh', modelId: 'deepseek-v4-pro', usage: { inputTokens: 100, outputTokens: 20, cachedInputTokens: 80, apiCalls: 1 }, createdAt: now - 1500 },
         { kind: 'user', id: 'u2', turnId: 2, text: 'next', createdAt: now - 1000 },
-        { kind: 'turn_end', id: 'te2', turnId: 2, stopReason: 'end_turn', engine: 'omp', modelId: 'gemini-3.8-flash', usage: { inputTokens: 200, outputTokens: 40, cachedInputTokens: 0, apiCalls: 1 }, createdAt: now - 500 },
+        { kind: 'turn_end', id: 'te2', turnId: 2, stopReason: 'end_turn', engine: 'omp-rpc', modelId: 'gemini-3.8-flash', usage: { inputTokens: 200, outputTokens: 40, cachedInputTokens: 0, apiCalls: 1 }, createdAt: now - 500 },
       ]),
       'utf8',
     );
@@ -526,11 +527,11 @@ describe('SessionManager 在途兜底记账', () => {
     expect(dshStats.byEngine.map((e) => e.engine)).toEqual(['dsh']);
 
     // 查 OMP：精确只出回合 2，不误吞历史 DSH 回合
-    const ompStats = statsOf(sm, { engine: 'omp' });
+    const ompStats = statsOf(sm, { engine: 'omp-rpc' });
     expect(ompStats.totals.requests).toBe(1);
     expect(ompStats.totals.inputTokens).toBe(200);
     expect(ompStats.byModel.map((m) => m.model)).toEqual(['gemini-3.8-flash']);
-    expect(ompStats.byEngine.map((e) => e.engine)).toEqual(['omp']);
+    expect(ompStats.byEngine.map((e) => e.engine)).toEqual(['omp-rpc']);
 
     // 查 全部：回合 1 + 2 同时在账
     const allStats = statsOf(sm);
@@ -988,19 +989,19 @@ describe('SessionManager 分账修复回归（评审 M1/M2/S1）', () => {
     // （没费用，费率查不到）。真实数据里这类行 14 条 / 432 次调用（claude 网关
     // 混排前缀：帧自报裸名、modelUsage 键带 `wb/g:` 分段，段不带 calls）。
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter({ value: null }));
     const t0 = Date.now() - 60_000;
     // 台账是私有字段：测试经窄化视图访问（与文件内既有 helper 同法，先落命名常量）。
     const internals = sm as unknown as {
       usageCheckpointLedger: {
-        append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>;
+        append(s: string, e: 'omp-rpc', r: unknown[], o?: { merge?: boolean }): Promise<void>;
         flush(): Promise<void>;
       };
     };
     const cp = internals.usageCheckpointLedger;
     await cp.append(
       's1',
-      'omp',
+      'omp-rpc',
       [
         {
           ts: t0,
@@ -1228,14 +1229,14 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
 
   function cpAppend(sm: SessionManager, id: string, rows: unknown[]): Promise<void> {
     const cp = (sm as unknown as {
-      usageCheckpointLedger: { append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
+      usageCheckpointLedger: { append(s: string, e: 'omp-rpc', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
     }).usageCheckpointLedger;
-    return cp.append(id, 'omp', rows, { merge: true }).then(() => cp.flush());
+    return cp.append(id, 'omp-rpc', rows, { merge: true }).then(() => cp.flush());
   }
 
   it('幻影检查点行被排除：值等于更早真实回合的副本只计一次', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter({ value: null }));
     const t0 = Date.now() - 600_000;
     // 真实回合 t27（权威来源）：input 33,660,844 / output 43,218 / calls 60 / ctx 587,739
     const real = { turnId: 27, ts: t0, input: 33_660_844, output: 43_218, cached: 31_667_584, calls: 60, contextUsed: 587_739 };
@@ -1256,7 +1257,7 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
 
   it('合法 lossy 行不误杀：值无源的孤儿终账照常计入', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter({ value: null }));
     const t0 = Date.now() - 600_000;
     writeTurnEnd(sm, 's1', [{ turnId: 3, ts: t0, input: 8_759_962, output: 90_000, cached: 0, calls: 40, contextUsed: 123_456 }]);
     // lossy 终账（t1）：渲染层不出统计行 → 消息文件里没有 t1，且值与 t3 不同源
@@ -1270,16 +1271,16 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
 
   it('源回合已被 undo（真实行只在回退台账）→ 幻影仍被排除', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter({ value: null }));
     const t0 = Date.now() - 600_000;
     // 消息文件里**没有** t27（已被 undo 截断）；真实值只存在于回退台账。
     writeTurnEnd(sm, 's1', [{ turnId: 5, ts: t0, input: 1_000, output: 100, cached: 0, calls: 1 }]);
     const rb = (sm as unknown as {
-      usageRollbackLedger: { append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
+      usageRollbackLedger: { append(s: string, e: 'omp-rpc', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
     }).usageRollbackLedger;
     await rb.append(
       's1',
-      'omp',
+      'omp-rpc',
       [{ ts: t0 + 500, turnId: 27, calls: 60, input: 33_660_844, output: 43_218, cached: 31_667_584, contextUsed: 587_739, model: 'deepseek-chat', questions: 0 }],
       { merge: true },
     );
@@ -1296,7 +1297,7 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
 
   it('幻影行在 sessionUsageCost（会话费用条）同样被排除 —— 两个消费点同源', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter({ value: null }));
     const t0 = Date.now() - 600_000;
     // 真实回合 t27：值取自实测幻影样本（五元组与副本全等）
     const real = { turnId: 27, ts: t0, input: 33_660_844, output: 43_218, cached: 31_667_584, calls: 60, contextUsed: 587_739 };
@@ -1320,16 +1321,16 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
 
   it('回退台账自身的行绝不排除：它是已截断回合的唯一存证', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter({ value: null }));
     const t0 = Date.now() - 600_000;
     writeTurnEnd(sm, 's1', [{ turnId: 9, ts: t0, input: 500, output: 50, cached: 0, calls: 1 }]);
     const rb = (sm as unknown as {
-      usageRollbackLedger: { append(s: string, e: 'omp', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
+      usageRollbackLedger: { append(s: string, e: 'omp-rpc', r: unknown[], o?: { merge?: boolean }): Promise<void>; flush(): Promise<void> };
     }).usageRollbackLedger;
     // 两条回退行五元组全等（模拟连续两个真实回合恰好同值）：都须保留
     await rb.append(
       's1',
-      'omp',
+      'omp-rpc',
       [
         { ts: t0 + 100, turnId: 2, calls: 7, input: 3_000, output: 300, cached: 0, contextUsed: 11, model: 'deepseek-chat', questions: 0 },
         { ts: t0 + 200, turnId: 4, calls: 7, input: 3_000, output: 300, cached: 0, contextUsed: 11, model: 'deepseek-chat', questions: 0 },
@@ -1623,7 +1624,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
 describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-10-16）', () => {
   it('lossy 终账：turn.ended.usage.durationMs 随 token 同批落台账，并计入 ledger.genMs 聚合', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter({ value: null }));
     track(sm, 's1', { type: 'turn.started', turnId: 5 });
     track(sm, 's1', {
       type: 'turn.ended',
@@ -1642,7 +1643,7 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     const holder = {
       value: { inputTokens: 70, outputTokens: 80, cachedInputTokens: 0, apiCalls: 2, durationMs: 8_000 } as InFlightUsageSnapshot,
     };
-    injectSession(sm, 's1', 'omp', stubAdapter(holder));
+    injectSession(sm, 's1', 'omp-rpc', stubAdapter(holder));
     track(sm, 's1', { type: 'turn.started', turnId: 6 });
     track(sm, 's1', { type: 'turn.ended', turnId: 6, stopReason: 'error' });
     await flushLedger(sm);
@@ -1713,77 +1714,96 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     expect(cost.backfillGenMs).toBeUndefined();
   });
 
-  it('omp 存量回算：转写全量（同一把尺）− 已入账 accounted = backfillGenMs；文件缺 = 不加', async () => {
-    const agentDir = mkdtempSync(join(tmpdir(), 'omp-backfill-'));
-    dirs.push(agentDir);
-    const prevEnv = process.env.PI_CODING_AGENT_DIR;
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    try {
-      // cwd 用真实存在的目录（slug 计算经 realpath，平台无关）；目录布局与生产同源：
-      // <agentDir>/sessions/<slug>/<stamp>_<engineSessionId>/*.jsonl
-      const cwd = mkdtempSync(join(tmpdir(), 'omp-backfill-cwd-'));
-      dirs.push(cwd);
-      const engSession = 'sess-x';
-      const artDir = join(agentDir, 'sessions', ompSessionSlug(cwd, homedir(), tmpdir()), `2026-10-16T01-00-00-000Z_${engSession}`);
-      mkdirSync(artDir, { recursive: true });
-      const T0 = Date.parse('2026-10-16T03:00:00.000Z');
-      const line = (ms: number, tokens: number): string =>
-        `${JSON.stringify({
-          type: 'message',
-          id: 'x',
-          parentId: 'y',
-          timestamp: new Date(T0 + ms).toISOString(),
-          message: {
-            role: 'assistant',
-            content: [{ type: 'text', text: 'hi' }],
-            model: 'deepseek-v4.1-flash',
-            usage: { input: tokens, output: tokens, cacheRead: 0, cacheWrite: 0, totalTokens: tokens * 2 },
-          },
-        })}\n`;
-      // a.jsonl：相邻区间 5s（计入）；b.jsonl：相邻区间 3s（计入）→ 全量 8s。
-      writeFileSync(join(artDir, 'a.jsonl'), line(0, 10) + line(5_000, 10));
-      writeFileSync(join(artDir, 'b.jsonl'), line(0, 10) + line(3_000, 10));
+});
 
-      const sm = makeSM();
-      injectSession(sm, 's1', 'omp', undefined, { engineSessionId: engSession, engineSessionCwd: cwd, cwd });
-      // 无任何已入账：回算补全量 8s。连调两次：第二次命中指纹缓存（文件未变 → 复用全量值）。
-      expect(sm.sessionUsageCost('s1').backfillGenMs).toBe(8_000);
-      expect(sm.sessionUsageCost('s1').backfillGenMs).toBe(8_000);
-      // s4 指向**同一** artifacts 目录，但消息行已入账 3s 派生流时长
-      // （subagentDurationMs）→ 回算只补差值（双通道不双计）。
-      // 消息文件必须在首次 sessionUsageCost 之前落盘：usageRowCache 驻留后
-      // 绕后写盘不会被感知（读路径零重活契约）。
-      const msgDir = join(state.dir, 'messages');
-      mkdirSync(msgDir, { recursive: true });
-      const now = Date.now();
-      writeFileSync(
-        join(msgDir, 's4.json'),
-        JSON.stringify([
-          { kind: 'user', id: 'q1', turnId: 1, text: 'hi', createdAt: now - 1_000 },
-          {
-            kind: 'turn_end',
-            id: 't1',
-            turnId: 1,
-            stopReason: 'end_turn',
-            createdAt: now,
-            usage: { inputTokens: 10, outputTokens: 5 },
-            modelId: 'deepseek-chat',
-            apiDurationMs: 2_000,
-            subagentDurationMs: 3_000,
-          },
-        ]),
-        'utf8',
-      );
-      injectSession(sm, 's4', 'omp', undefined, { engineSessionId: engSession, engineSessionCwd: cwd, cwd });
-      expect(sm.sessionUsageCost('s4').backfillGenMs).toBe(5_000);
-      // 非 omp 会话（同一 engineSessionId 也不回算）与「目录不存在」均不向面板加数。
-      injectSession(sm, 's2', 'codex', undefined, { engineSessionId: engSession, engineSessionCwd: cwd, cwd });
-      expect(sm.sessionUsageCost('s2').backfillGenMs).toBeUndefined();
-      injectSession(sm, 's3', 'omp', undefined, { engineSessionId: 'ghost', engineSessionCwd: cwd, cwd });
-      expect(sm.sessionUsageCost('s3').backfillGenMs).toBeUndefined();
-    } finally {
-      if (prevEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
-      else process.env.PI_CODING_AGENT_DIR = prevEnv;
-    }
+describe('SessionManager 引擎移除迁移（omp ACP → omp-rpc）', () => {
+  it('载入时改写引擎、保留 ACP session id 作为续接锚点，并随防抖持久化落盘；重复载入幂等', async () => {
+    const legacy = metaOf('legacy', 'omp' as EngineId);
+    (legacy as unknown as Record<string, unknown>).engineSessionId = 'acp-session-id';
+    (legacy as unknown as Record<string, unknown>).planMode = true;
+    writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([legacy]), 'utf8');
+
+    const sm = makeSM();
+    const restored = sm.list().find((m) => m.id === 'legacy')!;
+    expect(restored.engine).toBe('omp-rpc');
+    // ACP id 就是 omp 会话 id：保留它，omp-rpc 才能经 resolveOmpRpcResumeTarget
+    // 续接（解不出时也靠 wasResume=true 触发降级补种）。删掉 = 首启空白 + 历史不重播。
+    expect(restored.engineSessionId).toBe('acp-session-id');
+    // omp-rpc 无 plan 轴：迁移后必须按新引擎重新判定。
+    expect(restored.planMode).toBe(false);
+
+    // persistMetas 是 200ms 防抖：等它落盘后从磁盘复核（证明迁移不是只改内存）。
+    await new Promise((r) => setTimeout(r, 350));
+    // 等异步写链真正收尾，避免 afterEach 删目录时与 rename 竞争（ENOTEMPTY）。
+    await (sm as unknown as { metaWriteChain: Promise<void> }).metaWriteChain;
+    const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
+    expect(onDisk.find((m) => m.id === 'legacy')?.engine).toBe('omp-rpc');
+    expect(onDisk.find((m) => m.id === 'legacy')?.engineSessionId).toBe('acp-session-id');
+
+    // 幂等：第二次载入不再命中迁移分支，结果逐字不变。
+    const again = makeSM().list().find((m) => m.id === 'legacy')!;
+    expect(again.engine).toBe('omp-rpc');
+    expect(again.engineSessionId).toBe('acp-session-id');
+  });
+
+  it('保留的 ACP id 无法被 omp-rpc 续接时触发降级补种（历史重播，不静默失忆）', async () => {
+    // 迁移后首启：resolveOmpRpcResumeTarget 解不出该 id（非 UUIDv7 / 文件不存在）
+    // → 适配器新建会话并回报全新 id。此时 wasResume 仍为真，必须把本地历史写进
+    // contextSeed；若迁移把 id 删了，这条分支永远不触发 → 引擎白纸、UI 却显示历史。
+    const legacy = metaOf('legacy-seed', 'omp' as EngineId);
+    (legacy as unknown as Record<string, unknown>).engineSessionId = 'acp-session-id';
+    // 已知窗口 → 补种预算不触发目录解析（单测不依赖本机 omp CLI）。
+    (legacy as unknown as Record<string, unknown>).contextWindow = 200_000;
+    writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([legacy]), 'utf8');
+    const msgs: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一问', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '第一答', streaming: false, createdAt: 2 },
+    ];
+    mkdirSync(join(state.dir, 'messages'), { recursive: true });
+    writeFileSync(join(state.dir, 'messages', 'legacy-seed.json'), JSON.stringify(msgs), 'utf8');
+
+    const sm = makeSM();
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('legacy-seed')!;
+    expect(live.meta.engineSessionId).toBe('acp-session-id'); // 迁移保留了锚点
+    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
+      start: vi.fn(async () => ({ engineSessionId: 'fresh-omp-rpc-id' })),
+      dispose: vi.fn(async () => undefined),
+    }));
+
+    await (sm as unknown as { startRuntime: (s: unknown) => Promise<void> }).startRuntime(live);
+
+    expect(live.meta.engineSessionId).toBe('fresh-omp-rpc-id');
+    expect(live.meta.contextSeed).toBe(serializeHistory(msgs));
+  });
+
+  it('会话级子代理覆盖并入 omp-rpc（目标优先），并清掉旧 ACP 能力快照', async () => {
+    const legacy = metaOf('legacy-overrides', 'omp' as EngineId);
+    // 旧键 omp 与目标键 omp-rpc 同时存在：同 slug 以目标已有值为准，
+    // omp-only 的 slug 必须原样保留（与 settings.migrate 的 subagentRoles 同口径）。
+    legacy.subagentOverrides = {
+      omp: { coder: 'omp/legacy-coder', reviewer: 'omp/legacy-reviewer' },
+      'omp-rpc': { coder: 'omp-rpc/existing-coder' },
+    } as unknown as SessionMeta['subagentOverrides'];
+    // 旧 ACP 能力快照：迁移后必须清空，首启前 UI 回落引擎能力表。
+    legacy.capabilities = { fork: 'native', contextLostSignal: 'native' } as unknown as SessionMeta['capabilities'];
+    writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([legacy]), 'utf8');
+
+    const sm = makeSM();
+    const restored = sm.list().find((m) => m.id === 'legacy-overrides')!;
+    expect(restored.engine).toBe('omp-rpc');
+    expect(restored.subagentOverrides).toEqual({
+      'omp-rpc': { coder: 'omp-rpc/existing-coder', reviewer: 'omp/legacy-reviewer' },
+    });
+    expect(restored.capabilities).toBeUndefined();
+
+    // 迁移随防抖落盘：磁盘上也不得残留旧引擎键与陈旧能力位。
+    await new Promise((r) => setTimeout(r, 350));
+    await (sm as unknown as { metaWriteChain: Promise<void> }).metaWriteChain;
+    const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
+    const diskMeta = onDisk.find((m) => m.id === 'legacy-overrides')!;
+    expect(diskMeta.subagentOverrides).toEqual({
+      'omp-rpc': { coder: 'omp-rpc/existing-coder', reviewer: 'omp/legacy-reviewer' },
+    });
+    expect(diskMeta.capabilities).toBeUndefined();
   });
 });

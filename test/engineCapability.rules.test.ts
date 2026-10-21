@@ -1,9 +1,12 @@
 /**
  * engineCapability.rules 的**自检**（Phase 3，方案 §约束 12：每条门禁规则必须带
- * 合成反例证明真会拦）。这里用合成样本逐一证明五条规则「真会红」，并断言正例零误报。
+ * 合成反例证明真会拦）。这里用合成样本逐一证明六条规则「真会红」，并断言正例零误报。
  *
  * 另有**假引擎演练**（方案 §验收 1）：证明编译期穷举的缺失面数 = 面总数。
  */
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
@@ -12,6 +15,7 @@ import {
   CAPABILITY_CONSUMER_FILES,
   SILENT_STUB_EXEMPT,
   VERSION_GATED_ENGINES,
+  collectAdapterSourceCoverage,
   collectCapabilityAnchorViolations,
   collectCapabilityConsumed,
   collectCapabilitySourceDrift,
@@ -20,7 +24,11 @@ import {
   methodBody,
   stripCommentsForStub,
 } from './engineCapability.rules';
-import { CAPABILITY_FACE_IDS, CAPABILITY_FACE_META } from '../src/shared/engineCapabilities';
+import {
+  CAPABILITY_FACE_IDS,
+  CAPABILITY_FACE_META,
+  ENGINE_CAPABILITIES,
+} from '../src/shared/engineCapabilities';
 
 /** 换行常量：避免在源码里写 `'
 '` 被工具链转义处理干扰（历史踩坑）。 */
@@ -156,10 +164,73 @@ expect(v.some((x) => x.code === 'CAPABILITY_CONSUMED_MISSING' && x.face.endsWith
 });
 
 it('★ 正例零误报：引用齐全时不判红', () => {
-const text = ['goal', 'steer', 'fork', 'compact', 'swarm', 'goalLiveEdit', 'tower']
+const text = ['goal', 'steer', 'steerCancel', 'fork', 'compact', 'swarm', 'goalLiveEdit', 'tower']
 .map((b) => `const ${b} = caps.capabilities?.${b};`)
 .join('\n');
 expect(collectCapabilityConsumed(() => text, CAPABILITY_CONSUMER_FILES)).toEqual([]);
+});
+
+it('★ 负样本：注释里的 capabilities.<bit> 不算消费（剥注释生效证据）', () => {
+// 旧实现直接对含注释文本跑正则 —— 把「计划中的消费点」误判成已消费，死字段门禁假绿。
+const commentOnly = [
+'// capabilities.goal 待接入',
+'/* capabilities.steer 同理 */',
+'const x = 1;',
+].join(NL);
+const faces = collectCapabilityConsumed(() => commentOnly, CAPABILITY_CONSUMER_FILES, new Set())
+.map((v) => v.face);
+expect(faces, '注释里的 goal 不得算消费').toContain('capability.consumed:goal');
+expect(faces, '注释里的 steer 不得算消费').toContain('capability.consumed:steer');
+// 正对照：同一位置去掉注释符就必须算消费（证明上面红的是剥注释，不是整段失效）。
+const real = ['const g = caps.capabilities?.goal;', 'const s = caps.capabilities?.steer;'].join(NL);
+const realFaces = collectCapabilityConsumed(() => real, CAPABILITY_CONSUMER_FILES, new Set())
+.map((v) => v.face);
+expect(realFaces).not.toContain('capability.consumed:goal');
+expect(realFaces).not.toContain('capability.consumed:steer');
+});
+});
+
+describe('engineCapability.rules 自检 · VERSION_GATED 单一真源', () => {
+const ROOT = process.cwd();
+
+/** 从指定源码里抽「版本门引擎名单」的引号项（排序）。 */
+function versionGatedFrom(rel: string, re: RegExp): string[] {
+const src = readFileSync(join(ROOT, rel), 'utf8');
+const m = re.exec(src);
+expect(m, `${rel} 未匹配到版本门声明 —— 声明形态变了，请同步本断言`).toBeTruthy();
+return [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!).sort();
+}
+
+it('★ 两处源码集合同源（含 claude/antigravity，语义逐字）', () => {
+// 为什么读源码而不是 import：`engineCapability.rules.ts` 被 parity-report.mjs 用
+// esbuild 打包（无 @shared 别名），import 主进程 audit 会让打包直接失败（实测）。
+// 故用「两处源码集合相等」看守漂移；任何一边改名单而另一边漏改即红。
+const audit = versionGatedFrom(
+'src/main/engine/engineCapabilityAudit.ts',
+/export const VERSION_GATED: ReadonlySet<EngineId> = new Set<EngineId>\(\[([^\]]*)\]\)/,
+);
+const rules = versionGatedFrom(
+'test/engineCapability.rules.ts',
+/export const VERSION_GATED_ENGINES: readonly EngineId\[\] = \[([^\]]*)\]/,
+);
+expect(rules).toEqual(audit);
+expect(rules).toContain('claude');
+expect(rules).toContain('antigravity');
+// 运行时导出与源码声明一致（防导出被改成别的表达式）。
+expect([...VERSION_GATED_ENGINES].sort()).toEqual(audit);
+});
+});
+
+describe('engineCapability.rules 自检 · ADAPTER_SOURCE_MISSING', () => {
+it('★ 正例：真仓库 ADAPTER_SOURCE 覆盖声明表全集 → 零违例', () => {
+expect(collectAdapterSourceCoverage()).toEqual([]);
+});
+
+it('★ 负样本：注入缺引擎副本 → 恰好报该引擎一条 ADAPTER_SOURCE_MISSING', () => {
+// 缺 dsh 时，规则 ②/④ 会对 dsh 静默跳过（假绿通道）—— 必须由本规则报出来。
+const { dsh: _omit, ...missingDsh } = ADAPTER_SOURCE;
+const v = collectAdapterSourceCoverage(missingDsh, Object.keys(ENGINE_CAPABILITIES));
+expect(v.map((x) => `${x.code}:${x.engine}`)).toEqual(['ADAPTER_SOURCE_MISSING:dsh']);
 });
 });
 

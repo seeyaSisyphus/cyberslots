@@ -32,6 +32,14 @@ type AdapterInternals = {
   turnWatchdog: { inFlightCount: () => number; holdTool: (id: string) => void; releaseTool: (id: string) => void };
   /** 新建会话（断言 body 形状）。 */
   createSession: () => Promise<string>;
+  /** 当前引擎会话 id（工具事件路由用）。 */
+  sessionID: string;
+  /** 回合完成回调（工具事件测试需避免真实回合收尾）。 */
+  turnDone?: () => void;
+  /** 工具卡主体缓存（生命周期断言）。 */
+  toolTitles: Map<string, string>;
+  /** 回合收尾（清账断言；需先设置 turnDone）。 */
+  finishTurn: (stopReason: string) => void;
 };
 
 const hostStub = {
@@ -56,8 +64,8 @@ function makeAdapter(opts?: {
   permissionMode?: 'default' | 'auto' | 'yolo';
   planMode?: boolean;
   cwd?: string;
-  /** 响应体（默认空 200）。 */
-  respond?: (path: string) => { ok?: boolean; status?: number; body?: string };
+  /** 响应体（默认空 200）。第二个参数是已解析的请求体（需要按请求回显 id 的用例用）。 */
+  respond?: (path: string, body?: Json) => { ok?: boolean; status?: number; body?: string };
 }): {
   adapter: OpencodeAdapter;
   as: AdapterInternals;
@@ -68,8 +76,9 @@ function makeAdapter(opts?: {
   const calls: Array<{ path: string; method: string; body: unknown }> = [];
   vi.stubGlobal('fetch', (url: string, init?: { method?: string; body?: string }) => {
     const path = String(url).replace('http://127.0.0.1:9', '');
-    calls.push({ path, method: init?.method ?? 'GET', body: init?.body ? JSON.parse(init.body) : undefined });
-    const r = opts?.respond?.(path) ?? {};
+    const reqBody = init?.body ? JSON.parse(init.body) : undefined;
+    calls.push({ path, method: init?.method ?? 'GET', body: reqBody });
+    const r = opts?.respond?.(path, reqBody) ?? {};
     const body = r.body ?? '';
     return Promise.resolve({
       ok: r.ok ?? true,
@@ -1311,6 +1320,8 @@ describe('OpencodeAdapter v2 子代理（subagent 工具 + 真子会话）', () 
     );
     const last = upserts(a.events).filter((e) => e.toolCallId === CAll).at(-1)!;
     expect(last.status).toBe('completed');
+    // 终态帧不得把子代理标题打回裸工具名（called 的 description 是唯一主体来源）。
+    expect(last.title).toBe('find name');
     // 信封被剥掉，只剩结果正文。
     expect(last.content?.text).toBe('cyberslots');
     await a.adapter.dispose();
@@ -2096,6 +2107,82 @@ describe('OpencodeAdapter v2 原生 steer（delivery:"steer" + inbox.delivered �
     auditSpy.mockRestore();
     await a.adapter.dispose();
   });
+
+  it('cancelSteer：DELETE inbox 后由 session.inbox.cancelled 确认', async () => {
+    // 引擎回执精确回显我们自带的 id（与 steer() 的锚点前置契约一致）。
+    const a = makeAdapter({
+      respond: (path, body) =>
+        path.includes('/prompt') ? { body: JSON.stringify({ data: { id: String(body?.id ?? 'msg_run') } }) } : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    // ① 撤销成功路径：DELETE 精确指向该 inbox 条目；2xx（尤其 204）本身**不作数**
+    //    —— 服务端删除 handler 会吞 InboxConflictError，必须等 cancelled 事件裁决。
+    await expect(a.adapter.steer('补一句', undefined, 'q-cancel')).resolves.toBe(true);
+    const cancelling = a.adapter.cancelSteer('q-cancel');
+    // **204 不作数**：DELETE 已发出并返回（空 200/204），事件未到前绝不能判成功。
+    let settled = false;
+    void cancelling.then(() => (settled = true));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(settled, '事件到达前不得判撤销成功').toBe(false);
+    const del = a.calls.find((c) => c.method === 'DELETE');
+    expect(del?.path).toBe('/api/session/ses_1/inbox/msg_q-cancel');
+    a.as.onSse(sse('session.inbox.cancelled', withSid({ inboxID: 'msg_q-cancel' })));
+    await expect(cancelling).resolves.toBe('cancelled');
+    // 引擎事件照常下发；撤回 waiter 在途 = 用户主动撤回，reason 如实标 'user'
+    //（引擎自行丢弃才是 'engine'）。SessionManager 侧按 messageId 去重。
+    const cancelled = of(a.events, 'steer.cancelled');
+    expect(cancelled).toHaveLength(1);
+    expect(cancelled[0]!.messageId).toBe('q-cancel');
+    expect(cancelled[0]!.reason).toBe('user');
+
+    // ② delivered 事件：DELETE 之后引擎仍消费了该输入 → 'consumed'（绝不假报撤销），
+    //    且确认照旧（steer.confirmed 由 SessionManager 收口回显）。
+    await expect(a.adapter.steer('再补一句', undefined, 'q-delivered')).resolves.toBe(true);
+    const consumed = a.adapter.cancelSteer('q-delivered');
+    a.as.onSse(sse('session.inbox.delivered', withSid({ inboxID: 'msg_q-delivered' })));
+    await expect(consumed).resolves.toBe('consumed');
+    expect(of(a.events, 'steer.confirmed').map((e) => e.messageId)).toEqual(['q-delivered']);
+
+    // ③ 无待确认登记（已 delivered 消账 / 从未投过）→ 'consumed'，且不再发 DELETE。
+    const before = a.calls.length;
+    await expect(a.adapter.cancelSteer('q-never')).resolves.toBe('consumed');
+    expect(a.calls.slice(before).some((c) => c.method === 'DELETE')).toBe(false);
+    // 没有任何一条 steer 被误报成撤销。
+    expect(of(a.events, 'steer.cancelled')).toHaveLength(1);
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+
+  it('cancelSteer：并发两次撤回复用同一在途裁决，只发一次 DELETE', async () => {
+    const a = makeAdapter({
+      respond: (path, body) =>
+        path.includes('/prompt') ? { body: JSON.stringify({ data: { id: String(body?.id ?? 'msg_run') } }) } : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    await expect(a.adapter.steer('补一句', undefined, 'q-dup')).resolves.toBe(true);
+
+    // 双击/双端并发：第二次调用直接复用第一次的 waiter，绝不把先到的调用方
+    // 以假 'unknown' 结算（旧实现正是这样制造「一败一成」两条相反回执）。
+    const first = a.adapter.cancelSteer('q-dup');
+    const second = a.adapter.cancelSteer('q-dup');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(a.calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
+
+    a.as.onSse(sse('session.inbox.cancelled', withSid({ inboxID: 'msg_q-dup' })));
+    await expect(first).resolves.toBe('cancelled');
+    await expect(second).resolves.toBe('cancelled');
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
 });
 
 describe('OpencodeAdapter v2 端点接线', () => {
@@ -2214,6 +2301,52 @@ describe('OpencodeAdapter 工具卡（v2 事件族）', () => {
     expect(cards.at(-1)!.status).toBe('completed');
     // 数据层不截断（用户 2026-09-23 明确要求）：全文落卡。
     expect(cards.at(-1)!.content?.text).toHaveLength(40_000);
+    await a.adapter.dispose();
+  });
+
+  it('★ 终态帧不覆盖 called 主体：glob/grep/shell 保留 pattern/command（真机 `Grepped grep` 回归）', async () => {
+    const a = makeAdapter();
+    a.as.sessionID = S;
+    a.as.turnDone = () => undefined;
+    const feed = (id: string, name: string, input: Json, failed = false): void => {
+      a.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id, name })));
+      a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id, input })));
+      a.as.onSse(
+        sse(failed ? 'session.tool.failed' : 'session.tool.success', withSid({
+          assistantMessageID: 'm1',
+          id,
+          ...(failed ? { error: { message: 'boom' } } : { content: [{ type: 'text', text: 'ok' }] }),
+          metadata: {},
+        })),
+      );
+    };
+    feed('call_g1', 'glob', { pattern: '**/*.ts' });
+    feed('call_g2', 'grep', { pattern: 'omp update' });
+    feed('call_g3', 'shell', { command: 'npm prefix -g' });
+    feed('call_g4', 'grep', { pattern: 'failed pattern' }, true);
+    const lastOf = (id: string): { title?: string; status?: string } | undefined =>
+      upserts(a.events).filter((e) => e.toolCallId === id).at(-1);
+    // 断言**终态帧**（只断言最后一帧标题会被「终态帧整帧丢失」骗过）。
+    expect(lastOf('call_g1')).toMatchObject({ title: '**/*.ts', status: 'completed' });
+    expect(lastOf('call_g2')).toMatchObject({ title: 'omp update', status: 'completed' });
+    expect(lastOf('call_g3')).toMatchObject({ title: 'npm prefix -g', status: 'completed' });
+    expect(lastOf('call_g4')).toMatchObject({ title: 'failed pattern', status: 'failed' });
+
+    // called 先于 input.started（乱序）：started 回读缓存，不得把标题打回工具名。
+    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_g5', input: { pattern: 'late start' } })));
+    a.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: 'call_g5', name: 'grep' })));
+    expect(lastOf('call_g5')?.title).toBe('late start');
+    await a.adapter.dispose();
+  });
+
+  it('★ 回合收尾清空主体缓存（防跨回合 callId 复用串标题）', async () => {
+    const a = makeAdapter();
+    a.as.sessionID = S;
+    a.as.turnDone = () => undefined;
+    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_c1', input: { pattern: '**/*.ts' } })));
+    expect(a.as.toolTitles.get('call_c1')).toBe('**/*.ts');
+    a.as.finishTurn('end_turn');
+    expect(a.as.toolTitles.size).toBe(0);
     await a.adapter.dispose();
   });
 

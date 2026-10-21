@@ -57,7 +57,7 @@ import type { UnifiedMessage } from '@shared/types';
  *  （input 已含缓存），不存在历史坏行；且即便列入也永不命中（归一行满足
  *  total = input + output，而 A 类恒等式 total = input + cached + output 在 cached > 0
  *  时不成立）。列入只会让「哪家的出口曾漏归一」这段史实变模糊。 */
-const RAW_INPUT_ENGINE = 'omp';
+const RAW_INPUT_ENGINE = 'omp' as string;
 /** B 类判据的引擎限定：只有 claude 的读侧修复行是「total 陈旧」。 */
 const STALE_TOTAL_ENGINE = 'claude';
 

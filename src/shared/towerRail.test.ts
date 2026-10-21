@@ -26,7 +26,10 @@ import {
   towerDegradeReason,
   towerRailSignature,
   towerRailVisible,
-  towerSnapshotAgeMs,
+  towerMissionStatusKey,
+  towerReviewMergeKey,
+  towerReviewStatusKey,
+  towerRosterKindKey,
   towerStatusEmoji,
   towerStatusSegments,
   type TowerDegradeReason,
@@ -171,14 +174,6 @@ describe('towerRail · 降级文案', () => {
     expect(towerDegradeReason(snap())).toBeNull();
     expect(towerDegradeReason(undefined)).toBeNull();
   });
-
-  it('⑩ 降级态不显示快照年龄（没有可信快照就没有「截至」）', () => {
-    expect(towerSnapshotAgeMs(snap(), 1_500_000)).toBe(500_000);
-    expect(towerSnapshotAgeMs(snap({ status: 'malformed' }), 1_500_000)).toBeNull();
-    expect(towerSnapshotAgeMs(undefined, 1_500_000)).toBeNull();
-    // 时钟回拨不产出负数（显示「-3 秒前」是明显的 bug）。
-    expect(towerSnapshotAgeMs(snap({ readAt: 2_000_000 }), 1_500_000)).toBe(0);
-  });
 });
 
 describe('towerRail · 状态判据（单一真源，UI 不得内联）', () => {
@@ -208,5 +203,32 @@ describe('towerRail · 状态判据（单一真源，UI 不得内联）', () => 
       buildTowerRailView({ active: true, snapshot: snap({ status: 'malformed', missions: [mission('M1', 'active')] }), runningMembers: 0 })
         ?.hasBoard,
     ).toBe(false);
+  });
+});
+
+describe('towerRail · 状态与角色 i18n key 映射（契约 24 单一真源）', () => {
+  it('⑭ 任务 7 个已知状态均有对应 key，未知状态返回 null', () => {
+    const known = ['planned', 'active', 'completed', 'blocked', 'paused', 'merged', 'abandoned'] as const;
+    for (const st of known) {
+      expect(towerMissionStatusKey(st)).toBe(`towerMissionStatus_${st}`);
+    }
+    expect(towerMissionStatusKey('unknown_status')).toBeNull();
+    expect(towerMissionStatusKey('')).toBeNull();
+  });
+
+  it('⑮ 成员角色 worker 与 reviewer 有对应 key，未知角色返回 null', () => {
+    expect(towerRosterKindKey('worker')).toBe('towerRosterKind_worker');
+    expect(towerRosterKindKey('reviewer')).toBe('towerRosterKind_reviewer');
+    expect(towerRosterKindKey('lead')).toBeNull();
+  });
+
+  it('⑯ 评审闸门 merge 建议与 clean 状态映射准确，未知返回 null', () => {
+    expect(towerReviewMergeKey('merge')).toBe('towerReviewMerge_merge');
+    expect(towerReviewMergeKey('fix-then-merge')).toBe('towerReviewMerge_fix_then_merge');
+    expect(towerReviewMergeKey('hold')).toBe('towerReviewMerge_hold');
+    expect(towerReviewMergeKey('other')).toBeNull();
+
+    expect(towerReviewStatusKey('clean')).toBe('towerReviewStatus_clean');
+    expect(towerReviewStatusKey('p1-1items')).toBeNull();
   });
 });

@@ -59,13 +59,13 @@ const resolveStub = vi.hoisted(() => ({
   kimi: { command: 'kimi', args: [], shell: true } as Record<string, unknown>,
   codex: { command: 'codex', args: [], shell: true } as Record<string, unknown>,
   opencode: { command: 'opencode', args: [], shell: true } as Record<string, unknown>,
-  omp: { command: 'omp', args: [], shell: true } as Record<string, unknown>,
+  'omp-rpc': { command: 'omp', args: [], shell: true } as Record<string, unknown>,
   claude: { command: 'claude', args: [], shell: true } as Record<string, unknown>,
 }));
 vi.mock('./kimi/resolveKimi', () => ({ resolveKimiCli: () => resolveStub.kimi }));
 vi.mock('./codex/resolveCodex', () => ({ resolveCodexCli: () => resolveStub.codex }));
 vi.mock('./opencode/resolveOpencode', () => ({ resolveOpencodeCli: () => resolveStub.opencode }));
-vi.mock('./omp/resolveOmp', () => ({ resolveOmpCli: () => resolveStub.omp }));
+vi.mock('./ompShared/resolveOmp', () => ({ resolveOmpCli: () => resolveStub['omp-rpc'] }));
 vi.mock('./claude/resolveClaude', () => ({ resolveClaudeCli: () => resolveStub.claude }));
 // dsh 刻意**不 mock**：本模块不 import 它（未纳入本功能），mock 一个不存在的依赖
 // 会掩盖「日后误加回来」的回归。
@@ -270,9 +270,9 @@ describe('computeEngineCliPlan — 状态判定', () => {
 
   it('PATH 形态且找不到 npm shim → delegated（委托自带更新器，不再死胡同）', async () => {
     primeLatest('9.9.9');
-    resolveStub.omp = { command: 'omp', args: [], shell: true, installType: 'path' };
+    resolveStub['omp-rpc'] = { command: 'omp', args: [], shell: true, installType: 'path' };
     const { info, plan, exec } = await computeEngineCliPlan({
-      engine: 'omp',
+      engine: 'omp-rpc',
       settings,
       currentVersion: '1.0.0',
       force: true,
@@ -354,7 +354,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     // 走自带更新器）。2026-10-19 起不再只报「手动」：check 输出决定是否有新版与目标版本，
     // 且**绝不**用 npm registry 的 latest 当原生频道目标。
     primeLatest('9.9.9');
-    resolveStub.omp = {
+    resolveStub['omp-rpc'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       label: 'omp (native)',
@@ -367,7 +367,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
       timedOut: false,
     });
     const { info, plan, exec } = await computeEngineCliPlan({
-      engine: 'omp',
+      engine: 'omp-rpc',
       settings,
       currentVersion: '18.2.8',
       force: true,
@@ -388,7 +388,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
   });
 
   it('omp 原生安装 check 显示已最新 → current 且不给计划', async () => {
-    resolveStub.omp = {
+    resolveStub['omp-rpc'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       installType: 'native',
@@ -400,7 +400,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
       timedOut: false,
     });
     const { info, plan } = await computeEngineCliPlan({
-      engine: 'omp',
+      engine: 'omp-rpc',
       settings,
       currentVersion: '18.12.2',
       force: true,
@@ -411,7 +411,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
   });
 
   it('自带更新器 check 成功结果按 TTL 过期（不是永久缓存）', async () => {
-    resolveStub.omp = {
+    resolveStub['omp-rpc'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       installType: 'native',
@@ -422,7 +422,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
       stderr: '',
       timedOut: false,
     });
-    const input = { engine: 'omp' as const, settings, currentVersion: '1.0.0', force: false };
+    const input = { engine: 'omp-rpc' as const, settings, currentVersion: '1.0.0', force: false };
     await computeEngineCliPlan(input);
     await computeEngineCliPlan(input);
     expect(spawnProbeStub.fn).toHaveBeenCalledTimes(1);
@@ -437,14 +437,14 @@ describe('computeEngineCliPlan — 状态判定', () => {
   });
 
   it('omp 原生安装 check 失败 → delegated（仍可显式委托更新）', async () => {
-    resolveStub.omp = {
+    resolveStub['omp-rpc'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       installType: 'native',
     };
     spawnProbeStub.fn.mockResolvedValueOnce({ status: 1, stdout: '', stderr: 'rate limited', timedOut: false });
     const { info, plan } = await computeEngineCliPlan({
-      engine: 'omp',
+      engine: 'omp-rpc',
       settings,
       currentVersion: '18.2.8',
       force: true,
@@ -643,7 +643,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
   });
 
   it('委托更新成功路径：check → 停引擎 → 自带更新器 → 校验版本', async () => {
-    resolveStub.omp = {
+    resolveStub['omp-rpc'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       installType: 'native',
@@ -668,12 +668,11 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 第一次读（算计划）是旧版本，第二次读（校验）是新版本。
     const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
     const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent });
-    const res = await runEngineCliUpdate('omp', settings, d);
-    expect(res).toMatchObject({ ok: true, engine: 'omp', from: '1.0.0', to: '2.0.0' });
+    const res = await runEngineCliUpdate('omp-rpc', settings, d);
+    expect(res).toMatchObject({ ok: true, engine: 'omp-rpc', from: '1.0.0', to: '2.0.0' });
     // check 只读不安装，可以在停引擎之前；真正执行更新器必须在停引擎之后。
-    // omp 与 omp-rpc 共享 exe：两家都要停。
-    expect(order).toEqual(['check', 'stop:omp', 'stop:omp-rpc', 'update']);
-    expect(stopEngine).toHaveBeenCalledWith('omp');
+    // 更新器必须在停引擎之后执行。
+    expect(order).toEqual(['check', 'stop:omp-rpc', 'update']);
     expect(stopEngine).toHaveBeenCalledWith('omp-rpc');
     const updateSpec = spawnProbeStub.fn.mock.calls.at(-1)![0] as {
       command: string;
@@ -685,27 +684,6 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // omp update 按 PATH 反查自身二进制：必须把解析到的 exe 目录前置。
     const pathKey = Object.keys(updateSpec.env).find((k) => k.toLowerCase() === 'path')!;
     expect(updateSpec.env[pathKey]!.startsWith('C:/Users/x/AppData/Local/omp')).toBe(true);
-  });
-
-  it('omp-rpc 在跑也算 omp 忙（共享 exe）：入队且不停任何进程', async () => {
-    resolveStub.omp = {
-      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
-      args: [],
-      installType: 'native',
-    };
-    const stopEngine = vi.fn(async () => undefined);
-    const d = deps({
-      gate: {
-        busySessions: (e) => (e === 'omp-rpc' ? 1 : 0),
-        stopEngine,
-      },
-      readCurrent: async () => '18.2.8',
-    });
-    const res = await runEngineCliUpdate('omp', settings, d);
-    expect(res.queued).toBe(true);
-    expect(res.blockers).toBe(1);
-    expect(stopEngine).not.toHaveBeenCalled();
-    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
   });
 
   it('没有 check 能力的原生安装：直接委托更新器，版本不变也算成功（它自己知道是否已最新）', async () => {
@@ -777,7 +755,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
   });
 
   it('自带更新器非 0 退出 → updater-failed 且回传输出尾部', async () => {
-    resolveStub.omp = {
+    resolveStub['omp-rpc'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       installType: 'native',
@@ -790,14 +768,14 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
         timedOut: false,
       })
       .mockResolvedValueOnce({ status: 1, stdout: '', stderr: 'download failed\nsha mismatch', timedOut: false });
-    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent: async () => '1.0.0' }));
+    const res = await runEngineCliUpdate('omp-rpc', settings, deps({ readCurrent: async () => '1.0.0' }));
     expect(res.ok).toBe(false);
     expect(res.code).toBe('updater-failed');
     expect(res.message).toContain('sha mismatch');
   });
 
   it('自带更新器超时 → updater-failed（不悬挂）', async () => {
-    resolveStub.omp = {
+    resolveStub['omp-rpc'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
       installType: 'native',
@@ -810,7 +788,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
         timedOut: false,
       })
       .mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true });
-    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent: async () => '1.0.0' }));
+    const res = await runEngineCliUpdate('omp-rpc', settings, deps({ readCurrent: async () => '1.0.0' }));
     expect(res.ok).toBe(false);
     expect(res.code).toBe('updater-failed');
     expect(res.message).toBeTruthy();

@@ -20,7 +20,7 @@ import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@share
 import { fmtDurationShort, fmtElapsed } from '@shared/format';
 import { toolGroupSummary } from '@shared/turnFold';
 import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
-import { summarizeTurnMetrics } from '@shared/usageSummary';
+import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
@@ -57,11 +57,19 @@ type GroupEntry = GroupEntryOf<UnifiedMessage>;
 type ToolRow = CollapsedRow<GroupEntry>;
 type StreamItem = StreamItemOf<UnifiedMessage>;
 
-/** 一个渲染项包含的全部消息 id（供 rail/搜索定位；工具组只挂首条 id 会漏点）。 */
+/** 一个流项包含的全部消息 id（供 rail/搜索定位；工具组只挂首条 id 会漏点）。 */
 function streamItemIds(item: StreamItem): string[] {
   return item.type === 'msg' ? [item.msg.id] : item.entries.map((e) => e.id);
 }
 type RenderItem = RenderItemOf<UnifiedMessage>;
+/** 渲染项包含的全部消息 id：外层任务 Worked for 是递归嵌套，必须逐层展开。 */
+function renderItemIds(item: RenderItem): string[] {
+  if (item.type === 'worked') return item.items.flatMap(renderItemIds);
+  return streamItemIds(item);
+}
+function renderItemHeadId(item: RenderItem): string | undefined {
+  return renderItemIds(item)[0];
+}
 
 function MessageList({
   sessionId,
@@ -74,6 +82,12 @@ function MessageList({
   // 启动期已发送（prompt 在途等引擎就绪）也算进行态 — 否则用户发完
   // 首条消息到回合真正开始的 1~5s 窗口内界面像死机。
   const sending = useChatStore((s) => !!s.sending[sessionId]);
+  const bgPending = useChatStore((s) => s.ui[sessionId]?.bgPending);
+  const goalActive = useChatStore((s) => s.goals[sessionId]?.status === 'active');
+  const retryState = useChatStore((s) => s.turnRetry[sessionId]);
+  const retryPending = !!retryState && retryState.phase !== 'exhausted';
+  const searchHighlight = useChatStore((s) => s.searchHighlight);
+  const highlightId = searchHighlight?.sessionId === sessionId ? searchHighlight.messageId : undefined;
   // 主进程侧投递在途（cron/赛马等来源无 sending）：转写/引擎启动期同样算进行态。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   // 视觉转写进行态（主进程 vision.progress）：独立于通用 Working… 指示 —
@@ -129,7 +143,21 @@ function MessageList({
   // 流式热路径：buildStream / 回合折叠 / 结论提取 / 活动判定都是 O(n)
   // 遍历，只在 messages 引用变化（尾替换/边界折叠）时重算；否则每次无关
   // store 更新（usage/models/草稿等）都会整段重扫长历史。
-  const items = useMemo(() => foldFinishedTurns(buildStream(messages), messages), [messages]);
+  // 旧消息兜底：会话已真正消停（无运行回合、无后台存活/待接续）时，允许折叠层
+  // 把缺 backgroundKind/backgroundPending 的历史自发回合当作任务链终点；新消息
+  // 带精确字段时该位不参与判定。
+  const taskRunSettled =
+    status !== undefined &&
+    status !== 'starting' &&
+    status !== 'running' &&
+    status !== 'awaiting' &&
+    !sending &&
+    !dispatching &&
+    !(bgPending && bgPending.alive + bgPending.pending > 0);
+  const items = useMemo(
+    () => foldFinishedTurns(buildStream(messages), messages, { taskRunSettled, goalActive, retryPending }),
+    [messages, taskRunSettled, goalActive, retryPending],
+  );
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   // 单回合过程指标（API 调用 / LLM 时间 / 工具调用与耗时）：回答信息 tip 用，
   // 与 summarizeMessages 同源（@shared/usageSummary），只在 messages 引用变化时重算。
@@ -155,10 +183,18 @@ function MessageList({
         ) : (
           <div
             key={`worked-${it.key}`}
-            data-msg-id={it.items[0]!.type === 'msg' ? (it.items[0] as Extract<StreamItem, { type: 'msg' }>).msg.id : (it.items[0] as Extract<StreamItem, { type: 'tools' }>).entries[0]!.id}
-            data-message-ids={it.items.flatMap(streamItemIds).join(' ')}
+            data-msg-id={renderItemHeadId(it)}
+            data-message-ids={renderItemIds(it).join(' ')}
           >
-            <WorkedFor durationMs={it.durationMs} items={it.items} sessionId={sessionId} />
+            <WorkedFor
+              durationMs={it.durationMs}
+              items={it.items}
+              sessionId={sessionId}
+              turnConclusions={turnConclusions}
+              turnCosts={turnCosts}
+              turnMetrics={turnMetrics}
+              highlightId={highlightId}
+            />
           </div>
         ),
       )}
@@ -201,12 +237,24 @@ function WorkedFor({
   durationMs,
   items,
   sessionId,
+  turnConclusions,
+  turnCosts,
+  turnMetrics,
+  highlightId,
 }: {
   durationMs?: number;
-  items: StreamItem[];
+  items: RenderItem[];
   sessionId: string;
+  turnConclusions?: Map<string, string>;
+  turnCosts?: Record<string, TurnUsageCost>;
+  turnMetrics?: Map<string, TurnMetrics>;
+  highlightId?: string;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
+  const containsHighlight = highlightId != null && items.some((it) => renderItemIds(it).includes(highlightId));
+  useEffect(() => {
+    if (containsHighlight) setOpen(true);
+  }, [containsHighlight]);
   return (
     <div className="text-ui">
       <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
@@ -227,8 +275,29 @@ function WorkedFor({
       <Collapsible open={open}>
         <div className="mt-2 flex flex-col gap-3">
           {items.map((it) =>
-            it.type === 'msg' ? (
-              <MessageItem key={it.msg.id} msg={it.msg} sessionId={sessionId} />
+            it.type === 'worked' ? (
+              // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
+              // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
+              <WorkedFor
+                key={it.key}
+                durationMs={it.durationMs}
+                items={it.items}
+                sessionId={sessionId}
+                turnConclusions={turnConclusions}
+                turnCosts={turnCosts}
+                turnMetrics={turnMetrics}
+                highlightId={highlightId}
+              />
+            ) : it.type === 'msg' ? (
+              <div key={it.msg.id} data-msg-id={it.msg.id}>
+                <MessageItem
+                  msg={it.msg}
+                  sessionId={sessionId}
+                  conclusionText={it.msg.kind === 'turn_end' ? turnConclusions?.get(it.msg.id) : undefined}
+                  turnCost={it.msg.kind === 'turn_end' ? turnCosts?.[it.msg.id] : undefined}
+                  turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics?.get(it.msg.id) : undefined}
+                />
+              </div>
             ) : (
               <ToolGroup key={it.id} entries={it.entries} />
             ),

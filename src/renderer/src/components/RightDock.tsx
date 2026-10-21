@@ -12,7 +12,6 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
@@ -21,8 +20,8 @@ import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useT } from '../i18n';
 import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
-import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 import { useEdgeFade } from '../hooks/useEdgeFade';
+import PopoverSurface from './PopoverSurface';
 import WorkspacePanel, { useChangedFiles, type ChangedFilesResult, type PanelTab } from './workspace/WorkspacePanel';
 import SearchPanel from './workspace/SearchPanel';
 import SideChatPanel from './SideChatPanel';
@@ -117,11 +116,11 @@ export default function RightDock({
   // computer use 开关：同 browser — 关时电脑 tab 不进入 tab 栏。
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const termFolders = isWork ? activeFirstRoots(meta, workspace) : [];
-  // 两个下拉（「+」新终端菜单 / 全部标签页）都 portal 到 body、从 tab 条向下
-  // 展开，会伸进「网页」tab 的原生 WebContentsView 区域 —— 走 airspace 计数
-  // 开关，打开期间让 WebBrowserPanel 隐藏网页（否则被原生 view 盖住点不到）。
-  const [menuOpen, setMenuOpen] = useAirspaceMenu();
-  const [listOpen, setListOpen] = useAirspaceMenu();
+  // 两个下拉（「+」新终端菜单 / 全部标签页）从 tab 条向下展开，可能伸进
+  // 「网页」tab 的原生 WebContentsView 区域 —— PopoverSurface 只在自身矩形
+  // 与 dock 占位真实相交时才登记 airspace reason（airspace 统一契约）。
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [listOpen, setListOpen] = useState(false);
   const { menuOpen: menuShown, leaving: menuLeaving } = useMenuAnimation(menuOpen);
   const { menuOpen: listShown, leaving: listLeaving } = useMenuAnimation(listOpen);
   // 关闭中的 tab id 集合：先播 tab-out 离场动画（160ms），动画结束后才真正
@@ -158,10 +157,6 @@ export default function RightDock({
   //    到 body 后祖先链干净，fixed 重新以视口为包含块（同 DotMenu 模式）。
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const listBtnRef = useRef<HTMLButtonElement>(null);
-  const dropAt = (btn: HTMLElement | null): React.CSSProperties => {
-    const r = btn?.getBoundingClientRect();
-    return r ? { position: 'fixed', top: r.bottom + 4, right: Math.max(8, window.innerWidth - r.right) } : {};
-  };
 
   // 变更数据提升到此处：tab 徽标与内容面板共用一份（避免双拉取）。
   // 刷新 nonce 存 chatStore（changesRefreshTick）：接受/回退触发后
@@ -347,11 +342,17 @@ export default function RightDock({
                 <ChevronDown size={14} />
               </button>
               </Tip>
-              {listShown &&
-                createPortal(
-                  <>
-                    <div className={`fixed inset-0 z-10 ${listLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setListOpen(false)} />
-                    <div style={dropAt(listBtnRef.current)} className={`z-20 max-h-80 min-w-44 overflow-y-auto rounded-lg border border-line bg-bg-input py-1 shadow-lg ${listLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+              <PopoverSurface
+                open={listShown}
+                leaving={listLeaving}
+                anchorRef={listBtnRef}
+                align="bottom-end"
+                z="z-20"
+                backdropZ="z-10"
+                onDismiss={() => setListOpen(false)}
+                source="dock.allTabs"
+                className="max-h-80 min-w-44 overflow-y-auto rounded-lg border border-line bg-bg-input py-1 shadow-lg"
+              >
                     {tabs.map((tb) => (
                       <div
                         key={tb.id}
@@ -381,10 +382,7 @@ export default function RightDock({
                         )}
                       </div>
                     ))}
-                    </div>
-                  </>,
-                  document.body,
-                )}
+              </PopoverSurface>
             </div>
           )}
 
@@ -399,11 +397,17 @@ export default function RightDock({
               <Plus size={15} strokeWidth={2.25} />
             </button>
             </Tip>
-            {menuShown &&
-              createPortal(
-                <>
-                  <div className={`fixed inset-0 z-10 ${menuLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setMenuOpen(false)} />
-                  <div style={dropAt(menuBtnRef.current)} className={`z-20 min-w-52 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${menuLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+            <PopoverSurface
+              open={menuShown}
+              leaving={menuLeaving}
+              anchorRef={menuBtnRef}
+              align="bottom-end"
+              z="z-20"
+              backdropZ="z-10"
+              onDismiss={() => setMenuOpen(false)}
+              source="dock.addTab"
+              className="min-w-52 rounded-lg border border-line bg-bg-input py-1 shadow-lg"
+            >
                   {termFolders.map((f, i) => (
                     <Tip key={f} content={f}>
                     <button
@@ -437,10 +441,7 @@ export default function RightDock({
                     {t('dockNewSidechat')}
                   </button>
                   </Tip>
-                </div>
-              </>,
-              document.body,
-            )}
+            </PopoverSurface>
           </div>
         </div>
       </div>

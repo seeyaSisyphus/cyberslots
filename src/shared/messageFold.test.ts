@@ -96,6 +96,30 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(s2[1]).toMatchObject({ kind: 'text', streaming: true, text: '答' });
   });
 
+  it('text.delta：引擎 messageId 变化 → 强制切段（自动重试的半截正文不粘连）', () => {
+    // omp-rpc 自动重试会换新 messageId：上一段必须收尾、新段另起，
+    // 否则失败尝试的半截文本会和重试正文粘在同一段气泡里。
+    let msgs = fold([], { type: 'text.delta', turnId: 1, text: '失败尝试', messageId: 'm1' }, ctx);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '重试正文', messageId: 'm2' }, ctx);
+    expect(msgs).toHaveLength(2);
+    expect(msgs[0]).toMatchObject({ kind: 'text', text: '失败尝试', streaming: false, messageId: 'm1' });
+    expect(msgs[1]).toMatchObject({ kind: 'text', text: '重试正文', streaming: true, messageId: 'm2' });
+
+    // 同一 messageId 内继续追加仍是同一段（不产生碎块）。
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '续', messageId: 'm2' }, ctx);
+    expect(msgs).toHaveLength(2);
+    expect((msgs[1] as { text: string }).text).toBe('重试正文续');
+    expect((msgs[1] as { messageId?: string }).messageId).toBe('m2');
+  });
+
+  it('thinking.delta：messageId 变化同样切段', () => {
+    let msgs = fold([], { type: 'thinking.delta', turnId: 1, text: '旧思考', messageId: 't1' }, ctx);
+    msgs = fold(msgs, { type: 'thinking.delta', turnId: 1, text: '新思考', messageId: 't2' }, ctx);
+    expect(msgs).toHaveLength(2);
+    expect(msgs[0]).toMatchObject({ kind: 'thinking', text: '旧思考', streaming: false });
+    expect(msgs[1]).toMatchObject({ kind: 'thinking', text: '新思考', streaming: true, messageId: 't2' });
+  });
+
   it('thinking.delta：空 delta 纯时长回填到本回合最近思考段', () => {
     let msgs = fold([], { type: 'thinking.delta', turnId: 1, text: '想' }, ctx);
     msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '答' }, ctx); // 思考段被收尾
@@ -504,7 +528,7 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
   it('planStreamsAsText 逐引擎显式表态', () => {
     expect(planStreamsAsText('kimi')).toBe(false);
     expect(planStreamsAsText('claude')).toBe(false);
-    expect(planStreamsAsText('omp')).toBe(false);
+    expect(planStreamsAsText('omp-rpc')).toBe(false);
     expect(planStreamsAsText('codex')).toBe(false);
     expect(planStreamsAsText('dsh')).toBe(true);
     expect(planStreamsAsText('antigravity')).toBe(true); // 冻结，保持原行为
@@ -592,8 +616,49 @@ describe('★ claude turn_end 打 usageRepaired 标（审核发现 P0 的写侧�
 
   it('非 claude 引擎不打标（其它引擎的 byModel 本就是逐回合口径，误标会掩盖真问题）', () => {
     const ev = { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } } as EngineEvent;
-    const out = foldMessages([], ev, { engine: 'omp', modelId: 'gemini-3.8-flash' } as FoldCtx);
+    const out = foldMessages([], ev, { engine: 'omp-rpc', modelId: 'gemini-3.8-flash' } as FoldCtx);
     const row = out.find((m) => m.kind === 'turn_end') as { usageRepaired?: true } | undefined;
     expect(row?.usageRepaired).toBeUndefined();
+  });
+});
+
+describe('★ turn_end 持久化后台任务链终态判据（多阶段 Worked for 折叠）', () => {
+  it('backgroundPending / backgroundKind 原样落盘（false 也必须保留，不能当缺省丢弃）', () => {
+    const ev = {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      backgroundPending: false,
+      showStats: true,
+    } as EngineEvent;
+    const out = foldMessages([], ev, ctx);
+    const row = out.find((m) => m.kind === 'turn_end') as { backgroundPending?: boolean; backgroundKind?: string } | undefined;
+    expect(row?.backgroundPending).toBe(false);
+    expect(row?.backgroundKind).toBe('task');
+  });
+
+  it('userStopped 权威盖章随 turn_end 落盘（注入回合 stopReason 退化也不丢）', () => {
+    const ev = {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      backgroundPending: false,
+      userStopped: true,
+      showStats: true,
+    } as EngineEvent;
+    const out = foldMessages([], ev, ctx);
+    const row = out.find((m) => m.kind === 'turn_end') as { userStopped?: boolean } | undefined;
+    expect(row?.userStopped).toBe(true);
+  });
+
+  it('缺省字段不写键（旧引擎/旧消息对象形状不变）', () => {
+    const ev = { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' } as EngineEvent;
+    const out = foldMessages([], ev, ctx);
+    const row = out.find((m) => m.kind === 'turn_end') as Record<string, unknown> | undefined;
+    expect(row).toBeDefined();
+    expect('backgroundPending' in (row ?? {})).toBe(false);
+    expect('backgroundKind' in (row ?? {})).toBe(false);
   });
 });

@@ -56,7 +56,7 @@ describe('normalizeSubagentApplyStatus — 跨进程载荷消毒', () => {
   });
 
   it('非整数 pending 向下取整（报数给 UI，不显示 1.5 个对话）', () => {
-    expect(normalizeSubagentApplyStatus({ engine: 'omp', pending: 2.7 })?.pending).toBe(2);
+    expect(normalizeSubagentApplyStatus({ engine: 'omp-rpc', pending: 2.7 })?.pending).toBe(2);
   });
 
   it('非法载荷一律丢弃：调用方保持原状，不写假状态', () => {
@@ -102,19 +102,19 @@ describe('mergeSubagentApplyStatus / replaceSubagentApplyStatus — 表迁移', 
     // 联合，后面再传单个字面量引擎就变成类型不兼容。
     const map = replaceSubagentApplyStatus<string>([
       { engine: 'codex', pending: 1 },
-      { engine: 'omp', pending: 2 },
+      { engine: 'omp-rpc', pending: 2 },
     ]);
     const next = mergeSubagentApplyStatus<string>(map, { engine: 'codex', pending: 0 });
-    expect(Object.keys(next)).toEqual(['omp']);
+    expect(Object.keys(next)).toEqual(['omp-rpc']);
   });
 
   it('整表替换：快照里 pending=0 的引擎同样清掉，旧状态不残留', () => {
-    const stale = replaceSubagentApplyStatus([{ engine: 'kimi', pending: 4 }, { engine: 'omp', pending: 1 }]);
-    expect(Object.keys(stale).sort()).toEqual(['kimi', 'omp']);
-    // 断线期间 kimi 已归零、omp 已重启：快照回来必须把两条都清掉。
+    const stale = replaceSubagentApplyStatus([{ engine: 'kimi', pending: 4 }, { engine: 'omp-rpc', pending: 1 }]);
+    expect(Object.keys(stale).sort()).toEqual(['kimi', 'omp-rpc']);
+    // 断线期间 kimi 已归零、omp-rpc 已重启：快照回来必须把两条都清掉。
     expect(replaceSubagentApplyStatus([
       { engine: 'kimi', pending: 0, degraded: false },
-      { engine: 'omp', pending: 0, degraded: false },
+      { engine: 'omp-rpc', pending: 0, degraded: false },
     ])).toEqual({});
   });
 

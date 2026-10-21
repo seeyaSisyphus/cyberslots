@@ -38,7 +38,12 @@ import ts from 'typescript';
  */
 
 const PKG_ROOT = join(import.meta.dirname, '..');
-const ROOTS = [join(PKG_ROOT, 'src', 'renderer', 'src'), join(PKG_ROOT, 'mobile', 'src')];
+const ROOTS = [
+  join(PKG_ROOT, 'src', 'renderer', 'src'),
+  join(PKG_ROOT, 'mobile', 'src'),
+  // 跨端共享表现层（React 组件；条件 hook 同样会 #310 黑屏）
+  join(PKG_ROOT, 'src', 'shared-ui'),
+];
 const FILE_RE = /\.(tsx|ts|jsx|js)$/;
 
 function walk(dir, acc) {

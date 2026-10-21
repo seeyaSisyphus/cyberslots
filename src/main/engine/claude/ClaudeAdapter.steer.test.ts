@@ -23,7 +23,8 @@ type Internals = {
   handleLine(line: string): void;
   promptActive: boolean;
   injectedTurnActive: boolean;
-  pendingSteerUuids: Map<string, { messageId: string; confirmed: boolean }>;
+  pendingSteerUuids: Map<string, { messageId: string; confirmed: boolean; cancelPending?: boolean }>;
+  pendingSteerCancels: Map<string, { requestId: string; messageId: string }>;
   engineCapabilities: Set<string>;
   disposed: boolean;
 };
@@ -459,5 +460,174 @@ describe('ClaudeAdapter 原生 steer · 多路并发与生命周期', () => {
     as.promptActive = true;
     await expect(adapter.steer('补一句', undefined, 'q-2')).resolves.toBe(false);
     await adapter.dispose();
+  });
+});
+
+describe('cancelSteer：cancel_async_message 按 uuid 撤回', () => {
+  /** 上行帧里的撤回请求（`control_request{subtype:'cancel_async_message'}`）。 */
+  const cancelRequests = (frames: () => Json[]) =>
+    frames().filter(
+      (f) => f.type === 'control_request' && (f.request as { subtype?: string } | undefined)?.subtype === 'cancel_async_message',
+    );
+  /** 真实回执信封（与 interrupt 回执同构）：response.response.cancelled。 */
+  const controlResponse = (requestId: string, payload: Json): string =>
+    JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response: payload } });
+  const steerCancelled = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'steer.cancelled' }> => e.type === 'steer.cancelled');
+
+  it('cancelSteer：cancel_async_message 按 uuid 撤回', async () => {
+    const { adapter, as, events, frames } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const uuid = [...as.pendingSteerUuids.keys()][0]!;
+
+    const pending = adapter.cancelSteer('q-1');
+    const req = cancelRequests(frames)[0];
+    expect(req, '必须下发 cancel_async_message').toBeTruthy();
+    // 承重不变量：message_uuid 必须等于那条 steer 上行帧的 uuid —— 错键会撤错命令
+    // （或根本撤不到），而回执 cancelled:true 照常到达会让本用例变绿。
+    expect((req!.request as { message_uuid?: string }).message_uuid).toBe(uuid);
+    expect(String(req!.request_id)).toMatch(/^csc-/);
+    // prewait 标记已置位（命运帧先于回执到达时据此立即收口）。
+    expect(as.pendingSteerUuids.get(uuid)?.cancelPending).toBe(true);
+
+    as.handleLine(controlResponse(String(req!.request_id), { cancelled: true }));
+    await expect(pending).resolves.toBe('cancelled');
+    // 撤回成功：删台账 + 通知渲染层（reason:'user'），不冒充已消费。
+    expect(as.pendingSteerUuids.size).toBe(0);
+    expect(steerCancelled(events)).toEqual([{ type: 'steer.cancelled', messageId: 'q-1', reason: 'user' }]);
+    expect(confirmed(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('cancelled:false + command_lifecycle started → consumed（已进入当前回合，撤回失败）', async () => {
+    const { adapter, as, events, frames } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const uuid = [...as.pendingSteerUuids.keys()][0]!;
+    const pending = adapter.cancelSteer('q-1');
+    const req = cancelRequests(frames)[0]!;
+
+    // 回执只说明「命令已不在队列」，真正判决来自命运帧。
+    as.handleLine(controlResponse(String(req.request_id), { cancelled: false }));
+    as.handleLine(lifecycle(uuid, 'started'));
+    await expect(pending).resolves.toBe('consumed');
+    // 已消费：台账保留（等终态帧），确认照常发出；绝不发 steer.cancelled。
+    expect(as.pendingSteerUuids.get(uuid)?.confirmed).toBe(true);
+    expect(confirmed(events).map((e) => e.messageId)).toEqual(['q-1']);
+    expect(steerCancelled(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('cancelled:false 后命运帧 cancelled → cancelled（窗口内以命运帧为准）', async () => {
+    const { adapter, as, events, frames } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const uuid = [...as.pendingSteerUuids.keys()][0]!;
+    const pending = adapter.cancelSteer('q-1');
+    const req = cancelRequests(frames)[0]!;
+
+    as.handleLine(controlResponse(String(req.request_id), { cancelled: false }));
+    as.handleLine(lifecycle(uuid, 'cancelled'));
+    await expect(pending).resolves.toBe('cancelled');
+    expect(as.pendingSteerUuids.size).toBe(0);
+    // 引擎自行撤销的权威通知（reason:'engine'）；SessionManager 侧与 'cancelled'
+    // 返回值的 reason:'user' 转发幂等。
+    expect(steerCancelled(events)).toEqual([{ type: 'steer.cancelled', messageId: 'q-1', reason: 'engine' }]);
+    await adapter.dispose();
+  });
+
+  it('无 pending 登记 → consumed（无法撤回），且不向引擎发任何帧', async () => {
+    const { adapter, as, frames } = makeAdapter();
+    armTurn(as);
+    // 已过终态清账 / 从未投递：都不可再撤回。返回 'consumed'（而非 'unsupported'）
+    // —— 后者语义是「引擎没有撤回通道」，会与能力位 steerCancel=true 自相矛盾，
+    // 渲染层也会误报「不支持撤回」而不是「已进入当前回合，无法撤回」。
+    await expect(adapter.cancelSteer('never-steered')).resolves.toBe('consumed');
+    expect(frames()).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('已 started（confirmed）→ consumed，不再向引擎发撤回请求', async () => {
+    const { adapter, as, frames } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const uuid = [...as.pendingSteerUuids.keys()][0]!;
+    as.handleLine(lifecycle(uuid, 'started'));
+    const before = frames().length;
+    await expect(adapter.cancelSteer('q-1')).resolves.toBe('consumed');
+    expect(frames(), '已消费的条目不再下发 cancel_async_message').toHaveLength(before);
+    await adapter.dispose();
+  });
+
+  it('★ prewait：命运帧 cancelled 先于 control_response → 立即 cancelled 并按引擎撤销通知', async () => {
+    const { adapter, as, events } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const uuid = [...as.pendingSteerUuids.keys()][0]!;
+    const pending = adapter.cancelSteer('q-1');
+    // 回执尚未到达（甚至可能永远不到）：引擎先发命运帧。prewait 标记必须让等待器
+    // 立刻收口，而不是干等 control_response 超时。
+    as.handleLine(lifecycle(uuid, 'cancelled'));
+    await expect(pending).resolves.toBe('cancelled');
+    expect(as.pendingSteerUuids.size).toBe(0);
+    expect(steerCancelled(events)).toEqual([{ type: 'steer.cancelled', messageId: 'q-1', reason: 'engine' }]);
+    // 用户主动撤回成功：不得再发「未送达…请重新发送」的误导公告（那是引擎
+    // 自行丢弃的文案；撤回成功时它会让用户重发一条刚撤回的内容）。
+    expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('回执缺 cancelled 标志 → unknown（不猜、不假装成功，台账保留）', async () => {
+    const { adapter, as, frames } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const pending = adapter.cancelSteer('q-1');
+    const req = cancelRequests(frames)[0]!;
+    as.handleLine(controlResponse(String(req.request_id), { ok: true }));
+    await expect(pending).resolves.toBe('unknown');
+    expect(as.pendingSteerUuids.size).toBe(1);
+    await adapter.dispose();
+  });
+
+  it('★ 写入失败 → unknown（不谎报撤回成功，条目留在台账）', async () => {
+    const { adapter, as } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    (adapter as unknown as { child: { stdin: { write: () => never } } }).child = {
+      stdin: {
+        write: () => {
+          throw new Error('EPIPE');
+        },
+      },
+    } as never;
+    await expect(adapter.cancelSteer('q-1')).resolves.toBe('unknown');
+    expect(as.pendingSteerUuids.size).toBe(1);
+    await adapter.dispose();
+  });
+
+  it('重复点击复用同一条在途请求（不重复下发 control_request）', async () => {
+    const { adapter, as, frames } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const first = adapter.cancelSteer('q-1');
+    const second = adapter.cancelSteer('q-1');
+    expect(cancelRequests(frames)).toHaveLength(1);
+    const req = cancelRequests(frames)[0]!;
+    as.handleLine(controlResponse(String(req.request_id), { cancelled: true }));
+    await expect(first).resolves.toBe('cancelled');
+    await expect(second).resolves.toBe('cancelled');
+    await adapter.dispose();
+  });
+
+  it('dispose 兑现在途撤回等待器（unknown），不让 UI 永远转圈', async () => {
+    const { adapter, as } = makeAdapter();
+    armTurn(as);
+    await adapter.steer('补一句', undefined, 'q-1');
+    const pending = adapter.cancelSteer('q-1');
+    expect(as.pendingSteerCancels.size).toBe(1);
+    await adapter.dispose();
+    await expect(pending).resolves.toBe('unknown');
+    expect(as.pendingSteerCancels.size).toBe(0);
   });
 });

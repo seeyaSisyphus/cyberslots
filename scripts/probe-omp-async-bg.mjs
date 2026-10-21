@@ -28,6 +28,10 @@
  * 凭据走用户真实 ~/.omp（**不设** PI_CODING_AGENT_DIR，**不碰**既有会话）；
  * 只在本仓 .dev/omp-async-probe/ 下写流量与结果文件。
  */
+ *
+ * ⚠ 历史探针（ACP 考古）：omp 的 ACP 适配器已从本程序移除，本脚本仅保留
+ *   上游协议事实的复现步骤作见；其 import/路径已指向共享件 ompShared，
+ *   运行前请自行核对当前代码结构。
 
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -165,7 +169,7 @@ function describeFrame(msg) {
   return { tag: 'UNKNOWN', snippet: clip(msg) };
 }
 
-// ------------------------------------------------------------------ CLI 解析（同 src/main/engine/omp/resolveOmp.ts 顺序）
+// ------------------------------------------------------------------ CLI 解析（同 src/main/engine/ompShared/resolveOmp.ts 顺序）
 function resolveOmp() {
   if (process.env.OMP_BIN) return { command: process.env.OMP_BIN, args: [] };
   const installer = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'omp', 'omp.exe') : '';

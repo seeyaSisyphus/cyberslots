@@ -11,7 +11,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { isBrowserDocumentPath, isBuiltinBrowserDocumentPath, parseLocalFileHref } from './localLinks';
+import { isBrowserDocumentPath, isBuiltinBrowserDocumentPath, isPathInside, isPathInsideAnyRoot, parseLocalFileHref } from './localLinks';
 
 describe('parseLocalFileHref — 非 file: 自定义协议', () => {
   it('vscode:// 之类不是本地文件引用（尾段扩展名不再让它蒙混过关）', () => {
@@ -143,5 +143,37 @@ describe('isBuiltinBrowserDocumentPath — 内置浏览器入口闸门', () => {
     expect(isBuiltinBrowserDocumentPath('D:/work/notes.md')).toBe(false);
     expect(isBuiltinBrowserDocumentPath('D:/work/app.ts')).toBe(false);
     expect(isBuiltinBrowserDocumentPath('D:/work/data.json')).toBe(false);
+  });
+});
+
+describe('isPathInside / isPathInsideAnyRoot — 根集合边界', () => {
+  it('多根：任一根内都算界内', () => {
+    expect(isPathInsideAnyRoot('D:/work/b/file.ts', ['D:/work/a', 'D:/work/b'])).toBe(true);
+    expect(isPathInsideAnyRoot('D:/other/file.ts', ['D:/work/a', 'D:/work/b'])).toBe(false);
+  });
+
+  it('★ `..` 不能伪装成根内路径', () => {
+    expect(isPathInside('D:/work/a/../secret.txt', 'D:/work/a')).toBe(false);
+    expect(isPathInside('/work/a/../secret.txt', '/work/a')).toBe(false);
+    expect(isPathInside('D:/work/a/../a/file.ts', 'D:/work/a')).toBe(true);
+  });
+
+  it('POSIX 根 / 包含全部绝对路径', () => {
+    expect(isPathInside('/work/a', '/')).toBe(true);
+    expect(isPathInside('/', '/')).toBe(true);
+  });
+
+  it('Windows 盘根与盘内目录', () => {
+    expect(isPathInside('D:/work/a', 'D:/')).toBe(true);
+    expect(isPathInside('D:/work/a', 'D:/work')).toBe(true);
+    expect(isPathInside('D:/work2/a', 'D:/work')).toBe(false);
+    // 盘符不是可回退目录段：`D:/work/../..` 仍落在盘根。
+    expect(isPathInside('D:/work/../..', 'D:/')).toBe(true);
+    expect(isPathInside('D:/../secret', 'D:/work')).toBe(false);
+  });
+
+  it('UNC 共享根', () => {
+    expect(isPathInside('//server/share/a.ts', '//server/share')).toBe(true);
+    expect(isPathInside('//server/other/a.ts', '//server/share')).toBe(false);
   });
 });

@@ -1,5 +1,5 @@
 /**
- * ompCodec — 跨引擎交接「原生格式 codec」v3（omp 目标，第三个原生迁移引擎）。
+ * ompCodec — 跨引擎交接「原生格式 codec」v3（oh-my-pi / omp-rpc 目标，第三个原生迁移引擎）。
  *
  * 背景与 claudeCodec / codexCodec 同一诉求：切引擎不再把历史压成一段纯文本种子，
  * 而是合成**目标引擎自己的会话文件**，让引擎把历史当自己的真回合读。
@@ -15,14 +15,14 @@
  *
  * 实测坐实的事实（本文件全部依赖它们）：
  *   1. 存储 = **每会话一个 JSONL**：`<agentdir>/sessions/<slug>/<stamp>_<id>.jsonl`
- *      （agentdir 见 `../omp/ompHome`）。**不是 sqlite**（agent.db 里没有会话表）；
+ *      （agentdir 见 `../ompShared/ompHome`）。**不是 sqlite**（agent.db 里没有会话表）；
  *   2. slug 规则**不是**「非字母数字一律换 -」（那是 claude 的规则）：omp 按
  *      cwd 相对 home / 临时目录 / 绝对的**三分支**编码，且**点与空格原样保留**。
  *      **ground truth 覆盖度如实说明**：真实 store 的 110 个 slug 里，**home 支与
  *      绝对支**逐条吻合（`D:\\ai-agent\\cyberslots` → `--D--ai-agent-cyberslots--`，
  *      `C:\\Users\\me\\.claude` → `-.claude`）；**tmp 支 0 样本** —— 那一支只有源码
  *      依据（`session-paths.ts` 的 `getDefaultSessionDirName`），**未经实测**。
- *      见 `ompSessionSlug`（**单一实现**，与 `../omp/ompHome` 同源推导）；
+ *      见 `ompSessionSlug`（**单一实现**，与 `../ompShared/ompHome` 同源推导）；
  *   3. 文件名 = `<ISO 去冒号点>_<会话 id>.jsonl`，会话 id = **UUIDv7**，其前 48 bit
  *      与文件名里的毫秒时间戳同源（本 codec 守恒这条不变量，见 `uuidv7At`）；
  *   4. **最小 3 行即可 resume**（探针 minimal 臂 PASS）：`session` 头 + 一条 user +
@@ -77,7 +77,7 @@ import { isAbsolute, join, relative } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { ompSessionStorage } from '../omp/ompHome';
+import { ompSessionStorage } from '../ompShared/ompHome';
 import { collectNativeImages, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGE_BYTES } from './inlineImages';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源）：判据五处共用一份（见该文件头），
@@ -385,9 +385,9 @@ export function ompSubagentTaskCall(m: SubagentCardMsg): { name: string; args: R
 // ─────────────────────────────── 编码 ───────────────────────────────
 
 /** omp codec 的上下文：多一个**可注入的 agent 目录**（测试把产物落临时目录用；
- *  生产恒缺省 = `ompAgentDir()`）。 */
+ *  生产恒缺省 = `ompSessionStorage().agentDir`）。 */
 export interface OmpCodecContext extends NativeCodecContext {
-  /** agent 目录覆盖；缺省 = `ompAgentDir()`（`PI_CODING_AGENT_DIR` 或 `~/.omp/agent`）。 */
+  /** agent 目录覆盖；缺省 = `ompSessionStorage().agentDir`（`PI_CODING_AGENT_DIR` 或 `~/.omp/agent`）。 */
   agentDir?: string;
 }
 
@@ -655,7 +655,7 @@ export function encodeOmpTranscript(
  * 把合成好的 transcript 写到
  * `<agentDir>/sessions/<slug(cwd)>/<stamp>_<id>.jsonl`，返回文件路径。
  *
- * `agentDir` 由调用方给（缺省 = `ompAgentDir()`）：**测试必须能把它指到临时目录**
+ * `agentDir` 由调用方给（缺省 = `ompSessionStorage().agentDir`）：**测试必须能把它指到临时目录**
  * —— 绝不往用户真实 `~/.omp/agent/sessions` 里写测试产物。
  *
  * 原子性：先写 `<target>.tmp-<pid>` 再 rename（同目录原子替换）—— 引擎 resume 时读
@@ -695,7 +695,7 @@ export function materializeOmpTranscript(artifact: string, ctx: OmpCodecContext)
 }
 
 /**
- * `NativeCodec` 的 omp 实现。
+ * `NativeCodec` 的 oh-my-pi（omp-rpc）实现。
  *
  * 能力边界（`capability.note` 同步声明）：文件级产物；真 toolCall/toolResult 块
  * 配对（**结构保真度部分证实**：块确实进了上下文（探针暗号回忆 PASS），但引擎是否
@@ -704,7 +704,7 @@ export function materializeOmpTranscript(artifact: string, ctx: OmpCodecContext)
  * 退化为路径文本的那部分仍照实披露；title/model_change/thinking_level_change 不写。
  */
 export const ompNativeCodec: NativeCodec = {
-  engine: 'omp',
+  engine: 'omp-rpc',
   capability: {
     images: true,
     toolTurns: true,

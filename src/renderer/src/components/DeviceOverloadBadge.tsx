@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { Cpu, HardDrive, X } from 'lucide-react';
 
 import { DEFAULT_DEVICE_MONITOR_CONFIG, type DevicePerformanceMetrics } from '@shared/deviceMetrics';
@@ -7,6 +6,7 @@ import { fmtDurationShort } from '@shared/format';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import PopoverSurface from './PopoverSurface';
 
 export function DeviceOverloadBadge(): JSX.Element | null {
   const t = useT();
@@ -61,16 +61,6 @@ export function DeviceOverloadBadge(): JSX.Element | null {
   const usedGb = (metrics.usedMemoryBytes / (1024 * 1024 * 1024)).toFixed(1);
   const totalGb = (metrics.totalMemoryBytes / (1024 * 1024 * 1024)).toFixed(1);
 
-  const dropStyle = (): React.CSSProperties => {
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    return {
-      position: 'fixed',
-      top: r.bottom + 6,
-      right: Math.max(8, window.innerWidth - r.right),
-    };
-  };
-
   // 时长唯一真源在主进程状态机（告警期恒 ≥ 判定阈值；断层丢失起算点会自愈补齐）。
   // 渲染层**严禁**对 0 或异常值做「保底猜测」——猜测会让真实读数与失真读数在界面上
   // 不可区分：曾把主进程恒 0 的失真值兜底成恒定「持续 15s」，用户读成「计时卡死」。
@@ -96,20 +86,21 @@ export function DeviceOverloadBadge(): JSX.Element | null {
         </span>
       </button>
 
-      {menuOpen &&
-        createPortal(
-          <>
-            <div
-              className={`fixed inset-0 z-40 ${leaving ? 'overlay-out pointer-events-none' : 'overlay-in'}`}
-              onClick={() => setOpen(false)}
-            />
-            <div
-              data-testid="device-overload-panel"
-              style={dropStyle()}
-              className={`no-drag z-50 flex w-72 flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel p-3.5 shadow-xl text-left ${
-                leaving ? 'pop-out pointer-events-none' : 'pop-in'
-              }`}
-            >
+      <PopoverSurface
+        open={menuOpen}
+        anchorRef={btnRef}
+        align="bottom-end"
+        gap={6}
+        z="z-50"
+        backdropZ="z-40"
+        leaving={leaving}
+        onDismiss={() => setOpen(false)}
+        source="header.deviceOverload"
+      >
+        <div
+          data-testid="device-overload-panel"
+          className="no-drag flex w-72 flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel p-3.5 shadow-xl text-left"
+        >
               {/* Header */}
               <div className="flex items-center justify-between pb-2.5">
                 <div className="flex items-center gap-1.5 text-[12px]">
@@ -186,9 +177,7 @@ export function DeviceOverloadBadge(): JSX.Element | null {
                 {t('deviceOverloadTip')}
               </div>
             </div>
-          </>,
-          document.body
-        )}
+      </PopoverSurface>
     </div>
   );
 }

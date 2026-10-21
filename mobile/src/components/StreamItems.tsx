@@ -31,7 +31,7 @@ import {
   TurnStats,
   WorkedForRow,
 } from './TurnParts';
-import { buildStream, foldFinishedTurns, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { buildStream, foldFinishedTurns, type FoldFinishedTurnsOptions, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import type { RemoteSelectionRef } from '../rpc/protocol';
 
 /** 单项渲染上下文：可选项缺省时组件各自退化为只读/默认态。 */
@@ -72,15 +72,41 @@ export interface StreamRenderContext {
 }
 
 /** 消息 -> 渲染项（含回合折叠）。hideTurnStats 只影响最终列表，折叠边界照旧。 */
-export function buildRenderItems(messages: RemoteMessage[], opts?: { hideTurnStats?: boolean }): RenderItem[] {
-  const items = foldFinishedTurns(buildStream(messages), messages);
+export function buildRenderItems(
+  messages: RemoteMessage[],
+  opts?: {
+    hideTurnStats?: boolean;
+    taskRunSettled?: boolean;
+    goalActive?: boolean;
+    retryPending?: boolean;
+    allowTaskRunFold?: boolean;
+  },
+): RenderItem[] {
+  const foldOptions: FoldFinishedTurnsOptions = {
+    taskRunSettled: opts?.taskRunSettled,
+    goalActive: opts?.goalActive,
+    retryPending: opts?.retryPending,
+    allowTaskRunFold: opts?.allowTaskRunFold,
+  };
+  const items = foldFinishedTurns(buildStream(messages), messages, foldOptions);
   if (!opts?.hideTurnStats) return items;
-  return items.filter((it) => !(it.type === 'msg' && it.msg.kind === 'turn_end'));
+  // 外层任务 Worked for 的 items 里也可能含 turn_end；hideTurnStats 必须递归，
+  // 否则赛马/只读流展开外层时仍会看到统计行。
+  const strip = (list: RenderItem[]): RenderItem[] =>
+    list
+      .filter((it) => !(it.type === 'msg' && it.msg.kind === 'turn_end'))
+      .map((it) => (it.type === 'worked' ? { ...it, items: strip(it.items) } : it));
+  return strip(items);
 }
 
 /** 单条流项稳定 key（RenderItem 用 messageWindow.renderItemKey，Worked 内层用本函数）。 */
 export function streamItemKey(it: StreamItem): string {
   return it.type === 'tools' ? it.id : it.msg.id;
+}
+
+/** 递归渲染项稳定 key：外层任务 Worked for 用其 key，内层再按流项口径。 */
+export function renderItemKey(it: RenderItem): string {
+  return it.type === 'worked' ? `worked:${it.key}` : streamItemKey(it);
 }
 
 const noopToast = (): void => undefined;
@@ -156,7 +182,9 @@ export function renderItemEqual(a: RenderItem, b: RenderItem): boolean {
     if (b.type !== 'worked') return false;
     if (a.key !== b.key || a.durationMs !== b.durationMs || a.items.length !== b.items.length) return false;
     for (let i = 0; i < a.items.length; i++) {
-      if (!streamItemEqual(a.items[i], b.items[i])) return false;
+      // 外层任务 Worked for 的 items 可再含内层 Worked for —— 必须递归比，
+      // 否则每次重建都会让已收口的整条任务链 memo 失效。
+      if (!renderItemEqual(a.items[i]!, b.items[i]!)) return false;
     }
     return true;
   }
@@ -175,7 +203,7 @@ export const RenderItemNode = memo(function RenderItemNode({ it, ctx }: { it: Re
       <WorkedForRow
         durationMs={it.durationMs}
         items={it.items}
-        renderItem={(child) => <StreamItemNode key={streamItemKey(child)} it={child} ctx={ctx} />}
+        renderItem={(child) => <RenderItemNode key={renderItemKey(child)} it={child} ctx={ctx} />}
       />
     );
   }

@@ -35,7 +35,7 @@ import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
 import { ensureContextMenuRegistration } from './platform/contextMenu';
 import { setPersistErrorNotifier } from './util/atomicFile';
-import { initRemoteService, registerRemoteIpc } from './remote';
+import { initRemoteSafely, registerRemoteIpc } from './remote';
 import { toPublicSettings } from './remote/settingsProjection';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
@@ -665,8 +665,8 @@ function startApp(): void {
     // 一行状态；主窗销毁/尚未创建时静默丢弃（重开后会重新入队推送）。
     sessions.onSubagentApplyStatus = (status) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.subagentApplyStatus, status);
-      // 同一份状态也推给在线手机端（remote 在本回调触发时必已就绪；未启用/无连接
-      // 时 ingest 内部直接 return）。手机断线期丢的事件由快照 RPC 补齐。
+      // 同一份状态也推给在线手机端（remote 可能未初始化：容错启动下 tap 内为 no-op；
+      // 未启用/无连接时 ingest 内部直接 return）。手机断线期丢的事件由快照 RPC 补齐。
       remote?.ingestSubagentApplyStatus(status);
     };
     cron = new CronService(sessions, settings, directUsage);
@@ -762,7 +762,7 @@ function startApp(): void {
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
-    // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteService
+    // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteSafely
     // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
     // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
     const deviceMonitor = getDeviceMonitor();
@@ -788,7 +788,7 @@ function startApp(): void {
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
     // attach 时也不漏；Browser/Computer 直发仍遵守自身 fail-closed。
-    remote = initRemoteService({
+    remote = initRemoteSafely({
       settings,
       sessions,
       notifications: notificationCenter(),
@@ -814,6 +814,20 @@ function startApp(): void {
         // 否则「显示已生效、判定未生效」会静默分裂到下次重启（或桌面任意一次写设置）。
         applyDeviceThresholds(next);
       },
+    }, (err) => {
+      // 远程只是可选能力：初始化失败绝不影响窗口/IPC/定时任务/托盘。
+      log.error('remote.init', 'remote init failed; continuing without remote', undefined, err);
+      // 仅当用户确实启用了远程时打扰：未启用用户的远程装配失败与其无关。
+      if (settings.get().remote?.enabled) {
+        notificationCenter().record({
+          kind: 'error',
+          title: L('远程控制初始化失败', 'Remote control failed to initialize'),
+          body: L(
+            '远程控制初始化失败，已跳过；桌面其他功能不受影响。修复配置后重启应用。',
+            'Remote control failed to initialize and was skipped; other features are unaffected. Restart after fixing the configuration.',
+          ),
+        });
+      }
     });
     race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));
     // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
@@ -828,14 +842,15 @@ function startApp(): void {
           notificationCenter().markReadForKind(env.sessionId, 'question');
         }
       }
-      remote!.ingestEngineEvents(batch);
+      // 远程服务可能未初始化（容错启动）：tap 照常接线，远程侧自然 no-op。
+      remote?.ingestEngineEvents(batch);
     };
     sessions.setEngineEventTap(markNotifTap);
     const toolTap = (envelope: EngineEventEnvelope): void => {
       if (envelope.event.type === 'permission.resolved') {
         notificationCenter().markReadForRequest(envelope.sessionId, envelope.event.requestId);
       }
-      remote!.ingestEngineEvents([envelope]);
+      remote?.ingestEngineEvents([envelope]);
     };
     browser.setActionTap(toolTap);
     computer.setActionTap(toolTap);
@@ -862,7 +877,12 @@ function startApp(): void {
     cron.onRunsChanged(() => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronRunsChanged, cron!.listRuns());
     });
-    registerRemoteIpc(remote, settings);
+    try {
+      registerRemoteIpc(remote, settings);
+    } catch (err) {
+      // 半注册残留只留痕不重试（重复 ipcMain.handle 会抛）；桌面启动链继续。
+      log.error('remote.init', 'registerRemoteIpc failed; remote IPC may be partially registered', undefined, err);
+    }
     cron.start();
     // 非工作日日历（法定节假日 + 调休补班）— 计费口径的输入，必须在任何
     // 费用估算之前注入：先同步读缓存（零网络），网络刷新在下面 20s 批次里。
@@ -896,7 +916,14 @@ function startApp(): void {
     ensureTray();
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
     // 远端 send 的 user.echo 不会落在加载窗口。
-    mainWindow?.webContents.once('did-finish-load', () => remote?.start());
+    mainWindow?.webContents.once('did-finish-load', () => {
+      try {
+        remote?.start();
+      } catch (err) {
+        // 远程启动失败不阻断渲染层加载与后续窗口逻辑（监听器本身已在加载后触发）。
+        log.error('remote.init', 'remote start failed', undefined, err);
+      }
+    });
     mainWindow?.webContents.once('did-finish-load', () => {
       if (pendingExternalFolder && mainWindow && !mainWindow.isDestroyed()) {
         const target = pendingExternalFolder;

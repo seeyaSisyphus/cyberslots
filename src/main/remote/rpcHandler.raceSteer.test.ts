@@ -349,7 +349,7 @@ describe('race.steer · 拒绝路径（不假成功、不排队）', () => {
 
 describe('race.steer · 图片闸（拒收先于落盘）', () => {
   it('M8 张数按角色引擎：omp 5 张放 / 6 张拒；codex 10 张放 / 11 张拒', async () => {
-    const omp = makeRig({ builderEngine: 'omp', hold: [BUILDER_SID] });
+    const omp = makeRig({ builderEngine: 'omp-rpc', hold: [BUILDER_SID] });
     await omp.startLive();
 
     await expect(

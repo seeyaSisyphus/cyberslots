@@ -171,7 +171,7 @@ describe('OpenInList & OpenInRail', () => {
       triggerBtn?.click();
     });
 
-    const popover = dom.querySelector('.pop-in');
+    const popover = document.querySelector('.pop-in');
     expect(popover).not.toBeNull();
     // 多目录时展示标题「用外部程序打开」且应用 min-w-[320px] 宽幅容器
     expect(popover?.textContent).toContain('用外部程序打开');
@@ -182,6 +182,6 @@ describe('OpenInList & OpenInRail', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
 
-    expect(dom.querySelector('.pop-in')).toBeNull();
+    expect(document.querySelector('.pop-in')).toBeNull();
   });
 });

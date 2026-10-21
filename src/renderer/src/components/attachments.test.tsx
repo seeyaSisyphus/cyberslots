@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { translate } from '../i18n';
 import { LIGHTBOX_FAILED, Lightbox } from './attachments';
 
-/** 挂载 Lightbox 到独立宿主，返回宿主与 root（与 MdLink.test 同款裸渲染）。 */
+/** 挂载 Lightbox 到独立宿主，返回**本次**浮层 portal 根与 root。
+ *  Lightbox 经 ColumnOverlay → OverlaySurface window 模式 portal 到 document.body；
+ *  同一测试里可能同时开多个灯箱，因此按「最后追加的 body 子节点」定位本次实例。 */
 function mount(node: JSX.Element): { host: HTMLDivElement; root: Root } {
   const host = document.createElement('div');
   document.body.appendChild(host);
@@ -14,12 +16,12 @@ function mount(node: JSX.Element): { host: HTMLDivElement; root: Root } {
   act(() => {
     root.render(node);
   });
-  return { host, root };
+  const portal = document.body.lastElementChild as HTMLDivElement;
+  return { host: portal, root };
 }
 
-function cleanup(host: HTMLDivElement, root: Root): void {
+function cleanup(_host: HTMLDivElement, root: Root): void {
   act(() => root.unmount());
-  host.remove();
 }
 
 /** 按 aria-label 取切换按钮（标签走 i18n，避免断言硬编码文案）。 */

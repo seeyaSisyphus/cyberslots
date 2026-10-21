@@ -16,6 +16,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { IconButton } from './IconButton';
+import OverlaySurface from './OverlaySurface';
 
 export default function WebAcceptCompareDialog(): JSX.Element | null {
   const t = useT();
@@ -41,7 +42,13 @@ export default function WebAcceptCompareDialog(): JSX.Element | null {
 
   if (!compare) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={close}>
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      source="web.acceptCompare"
+      className="flex items-center justify-center bg-black/30"
+      onClick={close}
+    >
       <div onClick={(e) => e.stopPropagation()} className="flex max-h-[80vh] w-[760px] max-w-[92vw] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex min-w-0 items-center gap-2">
           <span className="text-sm font-semibold">{t('webAcceptRecheck')}</span>
@@ -95,6 +102,6 @@ export default function WebAcceptCompareDialog(): JSX.Element | null {
           </div>
         )}
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

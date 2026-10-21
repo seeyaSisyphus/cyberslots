@@ -23,7 +23,7 @@ import { isSameWorkspacePath } from '../workspace/workspacePaths';
  *  换目录后 `--session <旧路径>` 虽仍可精确恢复，但会话的**工作区归属**已与 meta.cwd
  *  失配（同 omp 的失败形态：目录级元数据/工件定位按新 cwd 求值而落空）——按同口径跳过
  *  resume 直接新建，历史由 contextSeed 重播兜底。 */
-export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp', 'omp-rpc', 'opencode']);
+export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp-rpc', 'opencode']);
 
 /**
  * 是否应跳过本次 resume：cwd 绑死引擎 + 有恢复目标 + 锚点 cwd 与当前 cwd

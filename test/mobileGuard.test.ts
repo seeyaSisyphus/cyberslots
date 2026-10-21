@@ -304,6 +304,7 @@ describe('mobile-guard：产物新鲜度判定', () => {
   it('输入清单覆盖 mobile/src、src/shared 与构建配置（防止漏登记）', () => {
     expect(MOBILE_INPUT_DIRS).toContain('mobile/src');
     expect(MOBILE_INPUT_DIRS).toContain('src/shared');
+    expect(MOBILE_INPUT_DIRS).toContain('src/shared-ui');
     for (const f of ['mobile/package.json', 'mobile/index.html', 'mobile/vite.config.ts', 'mobile/tsconfig.json']) {
       expect(MOBILE_INPUT_FILES).toContain(f);
     }

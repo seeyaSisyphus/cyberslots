@@ -181,3 +181,50 @@ describe('手机端流式渲染 memo 契约', () => {
     expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'tools', id: 'tools-1', entries: [] })).toBe(false);
   });
 });
+
+describe('终态任务链外层 Worked for（多阶段自动任务）', () => {
+  const stage = (turnId: number, pending: boolean, finalText: string): RemoteMessage[] => [
+    { kind: 'thinking', id: `h${turnId}`, turnId, text: `想${turnId}`, createdAt: 1 } as RemoteMessage,
+    { kind: 'tool_call', id: `k${turnId}`, turnId, title: `read /p/${turnId}.ts`, toolKind: 'read', toolName: 'read', status: 'completed', createdAt: 2 } as RemoteMessage,
+    { kind: 'text', id: `t${turnId}`, turnId, text: finalText, createdAt: 3 } as RemoteMessage,
+    {
+      kind: 'turn_end',
+      id: `e${turnId}`,
+      turnId,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      backgroundPending: pending,
+      durationMs: turnId * 1000,
+      createdAt: 4,
+    } as RemoteMessage,
+  ];
+
+  it('buildRenderItems 产出一条外层，展开后各阶段自己的 Worked for 仍在（递归渲染不崩）', async () => {
+    const msgs: RemoteMessage[] = [
+      userMsg('u1', '跑多阶段任务'),
+      ...stage(1, true, '阶段 1 汇报'),
+      ...stage(2, false, '全部完成。最终交付如下。'),
+    ];
+    const items = buildRenderItems(msgs);
+    const outer = items.find((it) => it.type === 'worked');
+    expect(outer?.type).toBe('worked');
+    if (!outer || outer.type !== 'worked') throw new Error('missing outer worked');
+    expect(outer.key).toBe('task-e2');
+    expect(outer.items.some((it) => it.type === 'worked')).toBe(true);
+
+    // hideTurnStats（赛马/只读流）必须递归剔除外层里的 turn_end，不能只剔顶层。
+    const hidden = buildRenderItems(msgs, { hideTurnStats: true });
+    const hiddenOuter = hidden.find((it) => it.type === 'worked' && it.key === 'task-e2');
+    if (!hiddenOuter || hiddenOuter.type !== 'worked') throw new Error('missing hidden outer');
+    expect(hiddenOuter.items.some((it) => it.type === 'msg' && it.msg.kind === 'turn_end')).toBe(false);
+
+    await renderList(msgs, makeCtx());
+    expect(host.textContent).toContain('Worked for');
+    // 外层展开前只有外层一行；点击后内层各阶段 Worked for 进入 DOM。
+    const outerButton = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('Worked for'));
+    expect(outerButton).toBeTruthy();
+    await act(async () => outerButton!.click());
+    const workedRows = Array.from(host.querySelectorAll('button')).filter((b) => b.textContent?.includes('Worked for'));
+    expect(workedRows.length).toBeGreaterThanOrEqual(3); // 外层 + 两个内层
+  });
+});

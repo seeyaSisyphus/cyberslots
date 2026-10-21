@@ -26,7 +26,6 @@ vi.mock('../config/engineConfigs', () => ({
     kimi: { providers: [] },
     codex: { catalogModels: [] },
     opencode: {},
-    omp: {},
     // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp-rpc': {},
     antigravity: {},
@@ -37,7 +36,7 @@ vi.mock('../config/engineConfigs', () => ({
 
 /** 可控的 omp 目录（每次 warmUp 都会经 fetchOmpCatalogCached 读它）。 */
 let ompCatalog: { models: Array<{ slug: string; provider: string; modelID: string; displayName?: string }>; error?: string } = { models: [] };
-vi.mock('../engine/omp/resolveOmp', () => ({
+vi.mock('../engine/ompShared/resolveOmp', () => ({
   fetchOmpCatalogCached: async () => ompCatalog,
 }));
 
@@ -48,7 +47,7 @@ const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
 
 const OMP_META = {
   id: 's1',
-  engine: 'omp',
+  engine: 'omp-rpc',
   modelId: 'workbuddy/global:deepseek-v4.1-flash',
   permissionMode: 'default',
   planMode: false,
@@ -102,7 +101,7 @@ describe('session.warmUp — 目录模型展示名水合', () => {
     await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
     expect(h.labelCalls).toEqual([
       {
-        engine: 'omp',
+        engine: 'omp-rpc',
         labels: {
           'workbuddy/global:deepseek-v4.1-flash': 'Global DeepSeek Flash',
           'trae/glm-5.3': 'GLM 5.3',
@@ -116,7 +115,7 @@ describe('session.warmUp — 目录模型展示名水合', () => {
     const h = makeHandler();
     await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
     // 空对象 = 显式清表信号（服务端据此 delete 该引擎的旧表）。
-    expect(h.labelCalls).toEqual([{ engine: 'omp', labels: {} }]);
+    expect(h.labelCalls).toEqual([{ engine: 'omp-rpc', labels: {} }]);
   });
 
   it('目录拉取失败 → 不动表（保留旧名字防瞬态抖动）', async () => {

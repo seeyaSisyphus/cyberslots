@@ -31,6 +31,14 @@ afterEach(() => {
   rmSync(join(tmpdir(), 'cyberslots-settings-test'), { recursive: true, force: true });
 });
 
+/** 预写 settings.json 的临时目录（同一目录可重复构造实例验证幂等）。 */
+function rawDir(raw: unknown): string {
+  const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+  dirs.push(dir);
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify(raw), 'utf8');
+  return dir;
+}
+
 describe('engineDefaults 按引擎合并（跨端写入互不洗掉）', () => {
   it('部分表写入只改目标引擎，其它引擎默认值原样保留', () => {
     const store = storeWith({
@@ -500,5 +508,119 @@ describe('folderPickerStart 平台默认与消毒', () => {
     const next = store.set({ folderPickerStart: flipped });
     expect(next.folderPickerStart).toBe(flipped);
     expect(new SettingsStore(dir).get().folderPickerStart).toBe(flipped);
+  });
+});
+
+describe('omp ACP → omp-rpc 迁移（引擎移除，幂等）', () => {
+  const role = (slug: string, displayName: string) => ({ slug, displayName, description: 'd', prompt: '', model: 'inherit' });
+
+  it('ompHiddenModels 并入 ompRpcHiddenModels：并集去重，omp-rpc 已有值优先', () => {
+    const dir = rawDir({ ompHiddenModels: ['a/x', 'b/y'], ompRpcHiddenModels: ['b/y', 'c/z'] });
+    const store = new SettingsStore(dir);
+    expect(store.get().ompRpcHiddenModels).toEqual(['b/y', 'c/z', 'a/x']);
+    expect('ompHiddenModels' in (store.get() as unknown as Record<string, unknown>)).toBe(false);
+    // 幂等：同一目录重建实例（原始文件未被读路径改写）结果不变。
+    expect(new SettingsStore(dir).get().ompRpcHiddenModels).toEqual(['b/y', 'c/z', 'a/x']);
+  });
+
+  it('engineDefaults.omp 并入 engineDefaults["omp-rpc"]：目标已有字段优先，omp 只补空缺', () => {
+    const store = new SettingsStore(rawDir({
+      engineDefaults: { omp: { modelId: 'legacy/m', effort: 'high' }, 'omp-rpc': { modelId: 'rpc/m' } },
+    }));
+    expect(store.get().engineDefaults?.['omp-rpc']).toEqual({ modelId: 'rpc/m', effort: 'high' });
+    expect((store.get().engineDefaults as Record<string, unknown> | undefined)?.omp).toBeUndefined();
+  });
+
+  it('subagentRoles.omp 并入 subagentRoles["omp-rpc"]：按 slug 去重，目标已有角色优先', () => {
+    const store = new SettingsStore(rawDir({
+      subagentRoles: {
+        omp: [role('scout', 'Scout ACP'), role('legacy-only', 'Legacy')],
+        'omp-rpc': [role('scout', 'Scout RPC')],
+      },
+    }));
+    expect(store.get().subagentRoles['omp-rpc']).toEqual([role('scout', 'Scout RPC'), role('legacy-only', 'Legacy')]);
+    expect((store.get().subagentRoles as Record<string, unknown>).omp).toBeUndefined();
+  });
+
+  it('mcpServers 的 engines.omp 并入 omp-rpc：目标显式值优先，旧键清除', () => {
+    const transport = { type: 'stdio', command: 'srv', args: [], env: {} };
+    const dir = rawDir({
+      mcpServers: [
+        { id: 'm1', name: 'legacy-only', transport, engines: { omp: true, codex: true } },
+        { id: 'm2', name: 'target-explicit-false', transport, engines: { omp: true, 'omp-rpc': false } },
+        { id: 'm3', name: 'rpc-only', transport, engines: { 'omp-rpc': true } },
+      ],
+    });
+    const store = new SettingsStore(dir);
+    const engines = Object.fromEntries(store.get().mcpServers.map((e) => [e.name, e.engines]));
+    // 只勾选过旧 omp 的条目升级后仍注入 omp-rpc（其它引擎勾选原样保留）
+    expect(engines['legacy-only']).toEqual({ codex: true, 'omp-rpc': true });
+    // 目标已有显式 false 优先（与 engineDefaults/subagentRoles 同口径）
+    expect(engines['target-explicit-false']).toEqual({ 'omp-rpc': false });
+    expect(engines['rpc-only']).toEqual({ 'omp-rpc': true });
+    // 幂等：同一目录重建实例结果一致（读路径迁移不改写磁盘，但结果稳定）
+    expect(new SettingsStore(dir).get().mcpServers).toEqual(store.get().mcpServers);
+  });
+
+  it('vision.targets 的 omp 目标并入 omp-rpc：models 并集去重，目标已有 onError 优先', () => {
+    const dir = rawDir({
+      vision: {
+        targets: [
+          { engine: 'codex', models: ['codex/m'], onError: 'note' },
+          { engine: 'omp', models: ['legacy/a', 'legacy/b'], onError: 'block' },
+          { engine: 'omp-rpc', models: ['legacy/b', 'rpc/c'], onError: 'note' },
+        ],
+      },
+    });
+    const targets = new SettingsStore(dir).get().vision.targets;
+    expect(targets.find((t) => (t.engine as string) === 'omp')).toBeUndefined();
+    // 目标在前（已有值优先），旧 omp 的模型去重后补在尾部；onError 取目标已有值。
+    expect(targets.find((t) => t.engine === 'omp-rpc')).toEqual({
+      engine: 'omp-rpc',
+      models: ['legacy/b', 'rpc/c', 'legacy/a'],
+      onError: 'note',
+    });
+    // 幂等：同一目录重建实例（读路径迁移不改写磁盘，但结果稳定）。
+    expect(new SettingsStore(dir).get().vision.targets).toEqual(targets);
+  });
+
+  it('vision.targets 只有 omp 目标（无 omp-rpc）→ 新建 omp-rpc 条目并保留 onError', () => {
+    const dir = rawDir({
+      vision: { targets: [{ engine: 'omp', models: ['legacy/a', ' legacy/b ', ''], onError: 'block' }] },
+    });
+    const targets = new SettingsStore(dir).get().vision.targets;
+    expect(targets).toHaveLength(1);
+    expect(targets[0]).toEqual({ engine: 'omp-rpc', models: ['legacy/a', 'legacy/b'], onError: 'block' });
+    expect(new SettingsStore(dir).get().vision.targets).toEqual(targets);
+  });
+
+  it('engineOrder 里的 omp 被消毒丢弃（缺失引擎按默认序补齐）', () => {
+    const store = new SettingsStore(rawDir({ engineOrder: ['omp', 'codex'] }));
+    const order = store.get().engineOrder;
+    expect(order[0]).toBe('codex');
+    expect(order).not.toContain('omp');
+    expect(order).toContain('omp-rpc');
+  });
+
+  it('race.roles 的 omp 引擎归一为 omp-rpc（保留模型/档位），未知引擎回落角色默认', () => {
+    const dir = rawDir({
+      race: {
+        roles: {
+          racerA: { engine: 'omp', modelId: 'legacy/m', effort: 'high' },
+          racerB: { engine: 'bogus', modelId: 'x', effort: 'low' },
+          judge: { engine: 'omp-rpc', modelId: 'rpc/m' },
+        },
+      },
+    });
+    const roles = new SettingsStore(dir).get().race.roles;
+    // 旧 ACP 引擎 → RPC；同一条目的模型/档位原样保留
+    expect(roles.racerA).toEqual({ engine: 'omp-rpc', modelId: 'legacy/m', effort: 'high' });
+    // 非法引擎回落该角色默认（racerB 默认 kimi），不静默保留脏值
+    expect(roles.racerB).toEqual({ engine: 'kimi', modelId: 'x', effort: 'low' });
+    // 合法引擎原样保留；未配置角色按默认补全
+    expect(roles.judge).toEqual({ engine: 'omp-rpc', modelId: 'rpc/m' });
+    expect(roles.builder).toEqual({ engine: 'codex', modelId: '', effort: '' });
+    // 幂等：同一目录重建实例结果一致（读路径迁移不改写磁盘，但结果稳定）
+    expect(new SettingsStore(dir).get().race.roles.racerA!.engine).toBe('omp-rpc');
   });
 });

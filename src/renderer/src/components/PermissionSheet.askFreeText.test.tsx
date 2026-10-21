@@ -4,11 +4,14 @@
  * 提问卡「自定义回答」走原生通道还是降级的**真源回归**。
  *
  * 事故（2026-10-01）：该判定此前是 PermissionSheet 就地硬编码的一串
- * `engine === '…'`（kimi/claude/codex/opencode/omp），dsh 接入时漏项 ——
+ * `engine === '…'`（kimi/claude/codex/opencode/omp-rpc），dsh 接入时漏项 ——
  * 用户在 dsh 会话敲自定义回答被降级成「取消提问 + 原文排进发送队列」，卡片显示
  * 「已跳过」、引擎侧报 `ask_user_question failed`，而 `DshAdapter` 其实完整消费
  * `custom`。本用例把「dsh 必须走原生通道」钉死，并反向钉住「不支持的引擎仍走降级」。
  */
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -127,11 +130,29 @@ describe('提问卡自定义回答：原生通道 vs 降级（单一真源 = eng
   });
 
   it('★ 真源谓词逐格：六家 native / agy 不支持 / 未知引擎保守判否', () => {
-    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh'] as const) {
       expect(engineSupportsAskUserFreeText(e), `${e} 应支持自由文本`).toBe(true);
     }
     expect(engineSupportsAskUserFreeText('antigravity')).toBe(false);
     expect(engineSupportsAskUserFreeText(undefined)).toBe(false);
     expect(engineSupportsAskUserFreeText('newbie')).toBe(false);
+  });
+
+  it('★ 源码断言：PermissionSheet 的自定义回答门控必须调用 engineSupportsAskUserFreeText', () => {
+    // 保留的 4 处源码断言之一：collectCapabilityConsumed 只扫 `capabilities?.<bit>`
+    // 快照位正则，而 askUserFreeText 不是快照位、本文件全文零 capabilities 字样 ——
+    // 只靠能力面门禁抓不到「渲染层改回硬编码引擎名」这条回归。本断言是唯一守卫：
+    // 退回 `engine === '…'` 手写名单即红。
+    const src = readFileSync(
+      join(process.cwd(), 'src/renderer/src/components/PermissionSheet.tsx'),
+      'utf8',
+    );
+    expect(src, '门控调用缺失 —— 自定义回答可能已退回硬编码引擎名单').toContain(
+      'engineSupportsAskUserFreeText(',
+    );
+    // 可失败性自检：把调用换回硬编码形态后，同一判据必须不再命中（证明断言不是恒真）。
+    expect(src.replaceAll('engineSupportsAskUserFreeText(', 'legacyFreeTextEngine('), '可失败性自检失效').not.toContain(
+      'engineSupportsAskUserFreeText(',
+    );
   });
 });

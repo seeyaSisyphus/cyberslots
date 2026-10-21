@@ -68,7 +68,7 @@ function emptyDraft(): McpFormDraft {
     env: [],
     url: '',
     headers: [],
-    engines: { codex: true, kimi: true, omp: true, 'omp-rpc': true, claude: true },
+    engines: { codex: true, kimi: true, 'omp-rpc': true, claude: true },
     disabledTools: '',
   };
 }
@@ -265,7 +265,7 @@ function JsonImportPanel({ existingNames, onImport, onClose }: {
           id: crypto.randomUUID(),
           name,
           transport: mapJsonTransport(val),
-          engines: { codex: true, kimi: true, omp: true, 'omp-rpc': true, claude: true },
+          engines: { codex: true, kimi: true, 'omp-rpc': true, claude: true },
         });
         if (entry && !taken.has(entry.name)) {
           ok.push(entry);
@@ -782,7 +782,7 @@ function SkillConflictDialog({ conflict, onClose, onResolved }: {
 
   return (
     /* 冲突弹层带重命名输入：点击空白处不关闭（防误触丢失输入的新名字并取消安装） */
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30">
+    <div data-airspace-safe="settings-view-overlay" className="fixed inset-0 z-40 flex items-center justify-center bg-black/30">
       <div onClick={(e) => e.stopPropagation()} className="w-[460px] rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-1 flex items-baseline gap-2">
           <TriangleAlert size={14} className="self-center text-warn" />
@@ -992,8 +992,6 @@ export function SkillsSection({ settings, commit }: ExtPaneProps): JSX.Element {
                 {cleanArmed ? t('skillCleanupConfirm') : t('skillCleanupBtn')}
               </button>
             </div>
-            {/* omp 聚合引擎无本引擎目录、generic 通道待实测 —— 不是合法 target，仅置灰说明 */}
-            <div className="mt-1 text-[10.5px] text-ink-faint/70">{t('skillOmpNote')}</div>
             {settings.skills.length === 0 ? (
               <div className="mt-2 text-[11.5px] text-ink-faint">{t('skillEmpty')}</div>
             ) : (

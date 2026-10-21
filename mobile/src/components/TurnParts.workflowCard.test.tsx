@@ -118,7 +118,10 @@ describe('手机端动态工作流卡接线', () => {
     // 2. 双行自适应排版：次行对齐于文字首列（pl-[22px]，契约 11 / 236）
     const metaRow = host.querySelector('.pl-\\[22px\\]');
     expect(metaRow, '次行必须带有 pl-[22px] 缩进对齐首字').toBeTruthy();
-
+    // 模型名作为等宽纯文字首列呈现，严禁带 px-1/py-0.5 等内边距导致文字向右凹陷偏移（与首行任务标题左边缘 100% 垂直对齐）
+    const modelSpan = metaRow?.querySelector('span.text-ink-soft');
+    expect(modelSpan, '次行首项必须存在模型名').not.toBeNull();
+    expect(modelSpan?.className, '模型名严禁挂载 px-1 破坏左缘对齐').not.toContain('px-1');
     // 2b. 内容区滚动条必须走 .scroll-quiet（契约 9）：触屏无 hover，落全局规则会
     //     变成 12% 墨色滑块常驻显形（用户实拍「滚动条太粗/太显眼」的根因）。
     const wfScroller = [...host.querySelectorAll('div')].find((d) =>
@@ -166,6 +169,48 @@ describe('手机端动态工作流卡接线', () => {
       (b.textContent ?? '').includes('agent-标签标记'),
     );
     expect(agentRowBtn, 'agent 行按钮必须暴露 aria-expanded').toBeTruthy();
+  });
+  it('子代理类别（agentType）先于模型名呈现，且挂载 -ml-1 光学对齐首字轴线', async () => {
+    const wfWithType: ToolCallMsg = {
+      ...WF,
+      workflow: {
+        ...WF.workflow!,
+        phases: [
+          {
+            title: 'Scope',
+            agents: [
+              {
+                id: 'a1',
+                label: 'impl:feature',
+                agentType: 'Explore',
+                model: 'deepseek-flash',
+                state: 'done',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={wfWithType} />);
+    });
+
+    const metaRow = host.querySelector('.pl-\\[22px\\]');
+    expect(metaRow, '次行必须带有 pl-[22px]').not.toBeNull();
+
+    // 1. 类别徽标存在且先于模型名出现
+    const typeBadge = metaRow?.querySelector('span.-ml-1');
+    expect(typeBadge, '类别徽标必须带有 -ml-1 负外边距以光学对齐首行文字 (X=22px)').not.toBeNull();
+    expect(typeBadge?.textContent).toBe('Explore');
+
+    // 2. 顺序校验：Explore 在 deepseek-flash 前面
+    const text = metaRow?.textContent ?? '';
+    const typeIndex = text.indexOf('Explore');
+    const modelIndex = text.indexOf('deepseek-flash');
+    expect(typeIndex).toBeGreaterThanOrEqual(0);
+    expect(modelIndex).toBeGreaterThan(typeIndex);
   });
 
   it('子代理行左缘与阶段行箭头同列（零缩进）且行尾不挂展开箭头（用户 2026-10-07 裁决）', async () => {

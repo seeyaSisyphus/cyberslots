@@ -195,7 +195,6 @@ describe('子代理角色模型列表：跟随模型展示黑名单', () => {
         },
         // omp-rpc 的黑名单：当前角色模型 + 另一个隐藏项
         ompRpcHiddenModels: ['wb/g:glm-5.3', 'wb/g:gpt-6-luna'],
-        ompHiddenModels: [],
         builtinAgentTakeovers: [],
       } as never,
       subagentApply: {},
@@ -214,30 +213,4 @@ describe('子代理角色模型列表：跟随模型展示黑名单', () => {
     expect(options).toContain('wb/g:glm-5.3'); // 当前角色的隐藏模型仍可选（不会静默改成第一项）
   });
 
-  it('★ omp 卡只吃 omp 的黑名单（与 omp-rpc 互不套用）', async () => {
-    useChatStore.setState({
-      settings: {
-        language: 'zh',
-        subagentRoles: {
-          omp: [{ slug: 'reviewer', displayName: 'Reviewer', description: 'x', prompt: '', model: 'wb/g:deepseek-flash' }],
-        },
-        ompHiddenModels: ['wb/g:deepseek-flash'], // 只隐藏当前项
-        ompRpcHiddenModels: ['wb/g:glm-5.3'], // 另一栏的隐藏项不得影响本卡
-        builtinAgentTakeovers: [],
-      } as never,
-      subagentApply: {},
-      subagentApplyEvidence: {},
-      subagentApplyDegraded: {},
-      opencodeCatalog: { models: [] } as never,
-      codexCatalog: [] as never,
-      ompCatalog: CATALOG as never,
-      claudeModelLabels: {},
-      saveSettings: vi.fn(),
-    });
-    renderCard(<SubagentRolesCard engine="omp" />);
-    const options = await openRowMenu('wb/g:deepseek-flash');
-    expect(options).toContain('wb/g:glm-5.3'); // omp-rpc 栏的隐藏不作用于 omp
-    expect(options).toContain('wb/g:gpt-6-luna');
-    expect(options).toContain('wb/g:deepseek-flash'); // 当前项保留
-  });
 });

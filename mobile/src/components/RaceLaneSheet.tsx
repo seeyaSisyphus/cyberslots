@@ -118,8 +118,11 @@ export default function RaceLaneSheet({
   // 与抽屉头「已冲线」自相矛盾。运行态泳道保留旧缓存即刻上屏（近实时直播不闪空）。
   const staleCache = fetchState !== 'ready' && state !== 'running';
   const items = useMemo(
-    () => (messages.length > 0 && !staleCache ? buildRenderItems(messages, { hideTurnStats: true }) : EMPTY_ITEMS),
-    [messages, staleCache],
+    () =>
+      messages.length > 0 && !staleCache
+        ? buildRenderItems(messages, { hideTurnStats: true, taskRunSettled: state !== 'running' })
+        : EMPTY_ITEMS,
+    [messages, staleCache, state],
   );
 
   // 角色会话等待审批：手机侧唯一应答入口（角色会话不入侧栏）。

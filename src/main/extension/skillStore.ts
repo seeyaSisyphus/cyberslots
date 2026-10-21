@@ -86,6 +86,34 @@ export function hashSkillMdText(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+/** 任意文件的 SHA-256（发现技能就地改进的 alreadySaved 判定）。 */
+export async function hashFile(file: string): Promise<string | undefined> {
+  try {
+    return createHash('sha256').update(await fs.readFile(file)).digest('hex');
+  } catch {
+    return undefined;
+  }
+}
+
+/** 任意文件的原子替换：同目录唯一 tmp → rename。
+ *
+ *  发现技能（项目/全局目录）没有托管目录，不能走 `replaceSkillMdAtomic` 的
+ *  托管 staging；这里把 tmp 放在目标同目录，保证同一文件系统上的 rename 原子，
+ *  写失败时原文件完全不动，tmp 在 finally 清理。`mode` 用于保留原文件权限位
+ *  （调用方已 lstat 过，直接传 stat.mode）。 */
+export async function replaceFileAtomic(file: string, content: string, mode?: number): Promise<void> {
+  const tmp = join(dirname(file), `.${basename(file)}.tmp-${randomUUID()}`);
+  try {
+    await fs.writeFile(tmp, content, {
+      encoding: 'utf8',
+      ...(mode !== undefined ? { mode: mode & 0o777 } : {}),
+    });
+    await fs.rename(tmp, file);
+  } finally {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+
 /** 解析 SKILL.md frontmatter（`---\nkey: value\n---`）的 name/description：
  *  值去引号、压一行。拆分统一走 shared `splitSkillFrontmatter`（BOM / CRLF /
  *  闭合分隔符容错与适配层同源，避免两套 regex 漂移）。

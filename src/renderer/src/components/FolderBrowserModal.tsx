@@ -6,6 +6,7 @@ import type { RemoteFsListing } from '@shared/remote';
 import { formatMtime } from '@shared/format';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
+import OverlaySurface from './OverlaySurface';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -200,9 +201,12 @@ export function FolderBrowserModal({
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
 
-  return createPortal(
-    <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${backdropCls}`}
+  return (
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      source="folder.browser"
+      className={`flex items-center justify-center bg-black/40 ${backdropCls}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -622,6 +626,7 @@ export function FolderBrowserModal({
         createPortal(
           <>
             <div
+              data-airspace-safe="folder-browser-sort-menu"
               className={`fixed inset-0 z-[60] ${sortMenuLeaving ? 'overlay-out pointer-events-none' : 'overlay-in'}`}
               onClick={() => setSortOpen(false)}
             />
@@ -673,7 +678,6 @@ export function FolderBrowserModal({
           document.body,
         )}
       </div>
-    </div>,
-    document.body,
+    </OverlaySurface>
   );
 }

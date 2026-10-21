@@ -42,6 +42,7 @@ import type {
   SessionUsageCost,
   ShadowRefusal,
   SlashCommandInfo,
+  SteerCancelResult,
   SubagentApplyStatus,
   TurnUsageCost,
   TurnUsageCostRequest,
@@ -119,6 +120,7 @@ export const IPC = {
   sessionUndoPreview: 'session:undo-preview',
   sessionUndo: 'session:undo',
   sessionSteer: 'session:steer',
+  sessionCancelSteer: 'session:cancel-steer',
   sessionGoalSet: 'session:goal-set',
   sessionGoalControl: 'session:goal-control',
   sessionSetSwarm: 'session:set-swarm',
@@ -1194,6 +1196,7 @@ export type SkillProposalSaveFailureCode =
   | 'conflict-name'
   | 'improvement-name-mismatch'
   | 'not-managed'
+  | 'not-writable'
   | 'projection-conflict'
   | 'projection-partial'
   | 'projection-error'
@@ -1202,7 +1205,16 @@ export type SkillProposalSaveFailureCode =
 export type SkillProposalSaveResult =
   | {
       ok: true;
-      entry: ManagedSkillEntry;
+      /** 托管技能保存时返回注册表条目；就地改进发现技能时为 undefined。 */
+      entry?: ManagedSkillEntry;
+      /** 就地改进项目/全局发现技能时的落盘信息（无注册表条目、无投影）。 */
+      inPlace?: {
+        name: string;
+        /** 实际被替换的 SKILL.md（或平铺 .md）绝对路径。 */
+        path: string;
+        scope: 'project' | 'global';
+        engine: EngineId | 'generic';
+      };
       /** 逐目标投影结果（全部 projected 才会 ok=true）。 */
       targets: SkillProposalTargetOutcome[];
       /** true = 磁盘上已是同一份 canonical SKILL.md，本次未重写正文。 */
@@ -1597,6 +1609,12 @@ export interface CyberSlotsApi {
   /** Steer the in-flight turn; resolves false when not steerable.
    *  displayText = 回显/落库用的显示文本（选区信封等机器前缀不进气泡）；缺省 = text。 */
   sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean>;
+  /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。
+   *  · `'cancelled'`  —— 已撤回（队列项保留在原位置，清 steering 标记后按普通排队项派发）；
+   *  · `'consumed'`   —— 已进入当前回合，无法撤回（渲染层如实提示，不删除队列项）；
+   *  · `'unsupported'`—— 该引擎无撤回通道（能力快照 steerCancel 为 false）；
+   *  · `'unknown'`    —— 协议错误/超时等无法判定（按失败提示，不假装成功）。 */
+  sessionCancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   /** Engine-native goal (codex thread/goal). 附件随 objective 上送（goal API 无附件载体，主进程转写/路径附注）。 */
   sessionGoalSet(sessionId: string, objective: string, attachments?: string[], userMessageId?: string): Promise<void>;
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
@@ -1812,8 +1830,9 @@ export interface CyberSlotsApi {
   fsWatch(paths: string[]): Promise<void>;
   /** 被监视文件的外部变更推送（去抖后批量），返回取消订阅函数。 */
   onFsFileChanged(listener: (paths: string[]) => void): () => void;
-  /** AI 提及的路径 → 工作区内真实存在的文件绝对路径（cwd 直拼失败时全树模糊定位）；找不到返回 null。 */
-  fsResolve(root: string, rawPath: string): Promise<string | null>;
+  /** AI 提及的路径 → 会话全部工作区根内真实存在的文件绝对路径（相对路径先按各根
+   *  直拼/根基名亲和，再全树模糊定位；同名歧义返回 null）；找不到返回 null。 */
+  fsResolve(sessionId: string, rawPath: string): Promise<string | null>;
   /** Rename/move a file or directory within the workspace boundary. */
   fsRename(root: string, oldPath: string, newName: string): Promise<string>;
   /** Move a file or directory to another directory within the workspace boundary. Returns the new absolute path. */

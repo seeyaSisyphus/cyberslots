@@ -37,6 +37,7 @@ import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@s
 import { fmtDurationShort, fmtTokens, fmtElapsed } from '@shared/format';
 import { Collapsible, MdCode, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
 import { BrandSpinner } from './brand';
+import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { useT } from '../i18n';
@@ -251,7 +252,11 @@ function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'work
         {/* 一段跑了几百上千个过程块的子代理，展开这一行同样是「一次性全挂」——
             内层与顶层同粒度窗口化（语义不变：仍是一条可展开的 Worked for）。 */}
         <div className="mt-2 flex flex-col gap-1.5">
-          <TailWindowed items={item.items} keyOf={entryKey} render={(c) => render(c)} />
+          <TailWindowed
+            items={item.items}
+            keyOf={renderItemKey}
+            render={(c) => (c.type === 'worked' ? <WorkedRow item={c} render={render} /> : render(c))}
+          />
         </div>
       </Collapsible>
     </div>
@@ -471,7 +476,13 @@ export function SubagentTranscriptBody({
         <TailWindowed
           items={rest}
           keyOf={renderItemKey}
-          render={(it) => (it.type === 'worked' ? <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} />} /> : <TranscriptItem it={it} sessionId={sessionId} />)}
+          render={(it) =>
+            it.type === 'worked' ? (
+              <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} />} />
+            ) : (
+              <TranscriptItem it={it} sessionId={sessionId} />
+            )
+          }
         />
         {after}
       </div>
@@ -649,7 +660,10 @@ function AgentStateBadge({ state }: { state: WorkflowAgentState }): JSX.Element 
 }
 
 /** ⤢ 全屏模态（Esc / 点遮罩 / ✕ 关闭）。**内容只读**；后台子代理运行中时
- *  header 额外提供「停止」生命周期动作（不是内容编辑，见契约 343）。 */
+ *  header 额外提供「停止」生命周期动作（不是内容编辑，见契约 343）。
+ *  渲染必须走 `ColumnOverlay`：dock「网页」tab 的原生 WebContentsView 恒在
+ *  HTML 之上，裸 `fixed inset-0` 伸进其区域会被盖住（用户报障：展开执行过程
+ *  被内置浏览器挡住）；portal 进会话列后浮层与原生 view 物理不重叠。 */
 export function SubagentTranscriptModal({
   open,
   title,
@@ -696,8 +710,9 @@ export function SubagentTranscriptModal({
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
   return (
-    <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8 ${backdropCls}`}
+    <ColumnOverlay
+      z="z-50"
+      className={`flex items-center justify-center bg-black/40 p-8 ${backdropCls}`}
       onClick={onClose}
     >
       <div
@@ -752,6 +767,6 @@ export function SubagentTranscriptModal({
           />
         </div>
       </div>
-    </div>
+    </ColumnOverlay>
   );
 }

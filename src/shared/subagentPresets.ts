@@ -70,7 +70,6 @@ export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> =
     { slug: 'general', displayName: 'general', description: 'opencode 内置通用子代理。', prompt: '', model: 'inherit' },
     { slug: 'explore', displayName: 'explore', icon: '🔍', description: 'opencode 内置代码库探索者。', prompt: '', model: 'inherit' },
   ],
-  omp: OMP_BUILTIN_SUBAGENT_ROLES,
   'omp-rpc': OMP_BUILTIN_SUBAGENT_ROLES,
 };
 
@@ -84,14 +83,9 @@ export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> =
  *  见 packages/coding-agent/src/config/model-resolver.ts
  *  `shouldInheritDefaultBeforePriority` 与 prompts/agents/*.md frontmatter。
  *  读法：`BUILTIN_ROLE_INHERIT_PATTERN[engine]?.[slug]`。
- *  omp-rpc 与 omp 同一二进制，frontmatter 逐字相同 → 同一份表（见
- *  `OMP_BUILTIN_SUBAGENT_ROLES` 的同源说明）。 */
+ *  omp-rpc 即 oh-my-pi 的唯一接入形态；frontmatter 见
+ *  `OMP_BUILTIN_SUBAGENT_ROLES` 的说明。 */
 export const BUILTIN_ROLE_INHERIT_PATTERN: Partial<Record<EngineId, Record<string, string>>> = {
-  omp: {
-    scout: '@smol',
-    sonic: '@smol',
-    reviewer: '@slow',
-  },
   'omp-rpc': {
     scout: '@smol',
     sonic: '@smol',
@@ -103,7 +97,7 @@ export const BUILTIN_ROLE_INHERIT_PATTERN: Partial<Record<EngineId, Record<strin
  *  只如实展示；能改写的两条口子都必须显式开启（见下）。
  *
  *  与 `BUILTIN_SUBAGENT_ROLES` 的分工 —— 两者都是「引擎自带角色」，但可写性相反：
- *    · `BUILTIN_SUBAGENT_ROLES`：引擎支持逐角色覆盖模型（codex/opencode/omp），
+ *    · `BUILTIN_SUBAGENT_ROLES`：引擎支持逐角色覆盖模型（codex/opencode/omp-rpc），
  *      设置页给模型下拉、由投影层写进引擎配置；
  *    · 本表（引擎内置代理台账）：角色定义编译在引擎二进制里，模型解析链
  *      （别名槽位 / 跟随主模型）默认不可配置 —— 应用侧只如实展示，并提供两条

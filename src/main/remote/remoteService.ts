@@ -1188,6 +1188,53 @@ export class RemoteService {
       case 'error':
         this.markUpdated(env.sessionId);
         break;
+      case 'turn.retry.scheduled': {
+        if (!meta) break;
+        this.runtimeFor(meta).retry = {
+          attempt: ev.attempt,
+          maxAttempts: ev.maxAttempts,
+          phase: 'waiting',
+          message: ev.message,
+          nextAt: ev.nextAt,
+        };
+        this.pushRuntime(meta);
+        this.markUpdated(env.sessionId);
+        break;
+      }
+      case 'turn.retry.started': {
+        if (!meta) break;
+        const existing = this.runtimeFor(meta).retry;
+        this.runtimeFor(meta).retry = {
+          attempt: ev.attempt,
+          maxAttempts: ev.maxAttempts ?? existing?.maxAttempts ?? 0,
+          phase: 'running',
+          message: ev.message ?? existing?.message,
+        };
+        this.pushRuntime(meta);
+        this.markUpdated(env.sessionId);
+        break;
+      }
+      case 'turn.retry.exhausted': {
+        if (!meta) break;
+        const existing = this.runtimeFor(meta).retry;
+        this.runtimeFor(meta).retry = {
+          attempt: ev.attempts,
+          maxAttempts: existing?.maxAttempts ?? ev.attempts,
+          phase: 'exhausted',
+          message: ev.message ?? existing?.message,
+        };
+        this.pushRuntime(meta);
+        this.markUpdated(env.sessionId);
+        break;
+      }
+      case 'turn.retry.recovered':
+      case 'turn.retry.cancelled': {
+        if (!meta) break;
+        this.runtimeFor(meta).retry = undefined;
+        this.pushRuntime(meta);
+        this.markUpdated(env.sessionId);
+        break;
+      }
       case 'permission.request': {
         // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界。
         this.noteStreamDivider(env.sessionId, ev.turnId);
@@ -1358,6 +1405,8 @@ export class RemoteService {
       usage: c.usage ?? this.deps.sessions.usageSnapshotFor(meta.id),
       // 引擎原生 Goal 状态：goal.update 喂的缓存（无快照源）；null = 无活跃 goal。
       goal: c.goal ?? null,
+      // 回合级自动重试投影：手机端折叠判据（retryPending）与顶部 rail 共用。
+      retry: c.retry,
       // 子代理模型（会话级覆盖 ⊕ 全局角色表）：与桌面 Composer 面板同源解析，
       // 手机端模型选择器复用同一套真值语义（inherit 折叠为 model 缺省）。
       subagents: this.buildRemoteSubagents(meta),
@@ -1440,16 +1489,13 @@ export class RemoteService {
     const hidden =
       meta.engine === 'antigravity'
         ? (s.antigravityHiddenModels ?? [])
-        : meta.engine === 'omp'
-          ? (s.ompHiddenModels ?? [])
-          : meta.engine === 'omp-rpc'
-            ? (s.ompRpcHiddenModels ?? [])
-            : meta.engine === 'opencode'
-              ? (s.opencodeHiddenModels ?? [])
-              : [];
-    // `omp-rpc` 的黑名单是**自己那一栏**的 `ompRpcHiddenModels`：它的模型目录与 omp
-    // 同源，但两份黑名单**互不套用**（跨引擎套用是静默耦合 —— 用户以为只在 omp 隐藏，
-    // omp-rpc 也跟着变了）。桌面 `Composer`/`modelCatalogs`/`rpcHandler` 目录段同口径。
+        : meta.engine === 'omp-rpc'
+          ? (s.ompRpcHiddenModels ?? [])
+          : meta.engine === 'opencode'
+            ? (s.opencodeHiddenModels ?? [])
+            : [];
+    // `omp-rpc` 的黑名单是 `ompRpcHiddenModels`。桌面 `Composer`/`modelCatalogs`/
+    // `rpcHandler` 目录段同口径。
     if (hidden.length === 0) return available;
     return available.filter((m) => m === meta.modelId || !hidden.includes(m));
   }
@@ -1468,9 +1514,8 @@ export class RemoteService {
         efforts = CLAUDE_EFFORTS;
         defaultEffort = 'max';
         break;
-      case 'omp':
       case 'omp-rpc':
-        // omp-rpc 与 omp 同一档位值域（模型目录 thinking[]）；目录未水合时回落基础两档。
+        // 档位值域来自模型目录 thinking[]；目录未水合时回落基础两档。
         efforts = fb?.efforts?.length ? fb.efforts : OMP_BASE_EFFORTS;
         defaultEffort = fb?.defaultEffort ?? efforts[efforts.length - 1];
         break;

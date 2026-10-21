@@ -31,7 +31,7 @@ vi.mock('node:child_process', () => ({ spawn: spawnState.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn(), awaitEngineTreeExit: vi.fn(async () => true) }));
 
 import { compatAudit } from '../compatAudit';
-import * as ompResolve from '../omp/resolveOmp';
+import * as ompResolve from '../ompShared/resolveOmp';
 import { ASYNC_WORK_CEILING_MS, OmpRpcAdapter, buildOmpRpcArgs } from './OmpRpcAdapter';
 import * as ompRpcResolve from './resolveOmpRpc';
 import { OmpRpcTransport } from './rpcTransport';
@@ -567,7 +567,7 @@ describe('锚点 · omp-rpc 元坑 10 与家族坑 a（平台层复用 / cwd 与
   it('【元坑10·红线11】omp-rpc 与旧 omp 共享同一二进制与解析：薄包装 = 同一函数引用（禁 fork 一份）', () => {
     // 防的坑（04-pitfalls §一.10/§一.11）：树杀 / 系统 Node 探测 / 版本解析这一层
     // 是全仓唯一「提取后再没复发」的一层；omp-rpc 与旧 omp 跑的是**同一个 omp 二进制**，
-    // 解析与 env 必须是同一份实现（`../omp/resolveOmp`），本目录只许新增**身份常量**。
+    // 解析与 env 必须是同一份实现（`../ompShared/resolveOmp`），本目录只许新增**身份常量**。
     // 判据：引用相等（不是「行为像」，是同一个函数对象）。
     expect(ompRpcResolve.resolveOmpCli).toBe(ompResolve.resolveOmpCli);
     expect(ompRpcResolve.ompSpawnEnv).toBe(ompResolve.ompSpawnEnv);

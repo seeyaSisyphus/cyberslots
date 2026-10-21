@@ -34,7 +34,7 @@ function cfg(partial?: Partial<VisionSettings>): VisionSettings {
     targets: [
       { engine: 'codex', models: ['deepseek-v4-flash'], onError: 'note' },
       { engine: 'claude', models: ['claude-3-5-sonnet'], onError: 'note' },
-      { engine: 'omp', models: ['omp-model'], onError: 'note' },
+      { engine: 'omp-rpc', models: ['omp-model'], onError: 'note' },
       { engine: 'dsh', models: ['deepseek-v4-flash'], onError: 'note' },
     ],
     ...partial,

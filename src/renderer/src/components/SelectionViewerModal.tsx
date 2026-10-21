@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { Check, ChevronLeft, ChevronRight, Copy, FileCode2, Folder, Terminal, WrapText, X } from 'lucide-react';
 
 import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from '@shared/types';
@@ -10,6 +9,7 @@ import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { MODAL_DURATION, useOverlayTransition } from '../hooks/useOverlayTransition';
 import { Tip } from './Tip';
 import { BrandHero } from './brand';
+import OverlaySurface from './OverlaySurface';
 
 export interface SelectionViewerModalProps {
   open: boolean;
@@ -140,10 +140,13 @@ export default function SelectionViewerModal({
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
 
-  return createPortal(
-    <div
+  return (
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      source="selection.viewer"
       onClick={onClose}
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px] ${backdropCls}`}
+      className={`flex items-center justify-center bg-black/45 backdrop-blur-[2px] ${backdropCls}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -327,8 +330,7 @@ export default function SelectionViewerModal({
           </div>
         </div>
       </div>
-    </div>,
-    document.body,
+    </OverlaySurface>
   );
 }
 

@@ -1,15 +1,14 @@
 // @vitest-environment jsdom
 // 需要 jsdom：渲染层模块（logger.ts 等）模块级访问 window。
 /**
- * omp-rpc 模型展示黑名单（`settings.ompRpcHiddenModels`）—— 桌面渲染层第三栏契约。
+ * omp-rpc 模型展示黑名单（`settings.ompRpcHiddenModels`）—— 桌面渲染层契约。
  *
- * 背景：omp 与 omp-rpc 是**同二进制同目录**的两个引擎（共用一份 `ompCatalog`），
- * 但设置页给它们的是**两栏各自独立**的展示黑名单：`ompHiddenModels`（omp 栏）与
- * `ompRpcHiddenModels`（omp-rpc 栏），**互不套用**。此前 Composer 只有 omp 分支，
- * 结果是「omp-rpc 既不读自己那一栏，也不会被 omp 那一栏影响」——两栏都失效。
+ * 背景：omp-rpc 与旧 ACP 的 omp 共用一份 `ompCatalog`；ACP 引擎移除后只剩
+ * omp-rpc 一栏，黑名单为 `ompRpcHiddenModels`。此前 Composer 只读 ACP 的
+ * omp 栏，结果是「omp-rpc 既不读自己那一栏」——黑名单失效。
  *
  * 本文件钉住三条用户可见语义（都走真实组件挂载，不 mock 过滤逻辑本身）：
- *   ① ModelPicker（下拉模型列表）按 omp-rpc **自己那一栏**过滤；
+ *   ① ModelPicker（下拉模型列表）按 omp-rpc 的黑名单过滤；
  *   ② 恒保留当前模型 —— 选中项被隐藏时仍必须出现在列表里（否则用户「看不见自己
  *      正在用的模型」，也点不回去）；
  *   ③ Ctrl+M 循环模型时跨过被隐藏项，落到下一个**可见**模型。
@@ -196,22 +195,6 @@ describe('ModelPicker · omp-rpc 取自己那一栏的展示黑名单', () => {
     expect(modelsListText()).toContain('p/y');
   });
 
-  it('★ 交叉：omp 那一栏的黑名单不影响 omp-rpc 列表', async () => {
-    baseState('omp-rpc', 'p/y', ['p/x', 'p/y', 'p/z'], { ompHiddenModels: ['p/x'] });
-    const { container } = mount(<ModelPicker sessionId={SID} />);
-    await openModelsView(container);
-
-    // omp 栏隐藏了 p/x，但本会话是 omp-rpc → 必须照常展示（跨引擎套用属沉默耦合）。
-    expect(modelsListText()).toContain('p/x');
-  });
-
-  it('★ 交叉（反向）：omp-rpc 那一栏的黑名单不影响 omp 列表', async () => {
-    baseState('omp', 'p/y', ['p/x', 'p/y', 'p/z'], { ompRpcHiddenModels: ['p/x'] });
-    const { container } = mount(<ModelPicker sessionId={SID} />);
-    await openModelsView(container);
-
-    expect(modelsListText()).toContain('p/x');
-  });
 });
 
 describe('Composer · Ctrl+M 循环模型跨过被隐藏项', () => {

@@ -10,7 +10,7 @@
  * 全桶与按模型分账只在子代理**自己的转写文件**里（assistant `message.usage` 与
  * `model_usage` 行都带 `model`）。
  *
- * ## 为什么复用 `../omp/subagentUsage` 的解析件而非 `SubagentUsageTracker`
+ * ## 为什么复用 `../ompShared/subagentUsage` 的解析件而非 `SubagentUsageTracker`
  *
  * 解析（`usageSampleFromLine`）、生成时长钟（`SubagentGenClock`）、字节读（`readRange`
  * / `statSafe`）都是**同一份**实现，直接复用（红线 11：禁重写）。但**采集器整体不能
@@ -34,7 +34,7 @@
  * 「有子代理转写就采」，不做 folded 拉黑（少见的同步路径最多少计，方向安全）。
  */
 
-import { statSafe, readRange, SubagentGenClock, type SubagentUsageSample } from '../omp/subagentUsage';
+import { statSafe, readRange, SubagentGenClock, type SubagentUsageSample } from '../ompShared/subagentUsage';
 
 /** 一次采集的产出：token 增量样本 + 同批次生成活跃时长增量（ms）。 */
 export interface OmpRpcSubagentHarvest {

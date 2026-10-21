@@ -18,10 +18,10 @@ import type { SkillProposalsView } from './skillProposal';
 
 // ---------------------------------------------------------------- engines
 
-// `omp-rpc` =「Oh My Pi RPC」（RPC 协议壳 `omp --mode rpc-ui`），与 `omp`（ACP，同一
-// 二进制、另一条协议）**并行**运行。id 永久稳定（进会话元数据/设置/赛马角色），改名只改
+// `omp-rpc` =「Oh My Pi RPC」（RPC 协议壳 `omp --mode rpc-ui`），是 oh-my-pi 唯一保留的
+// 接入形态（旧 ACP 壳 `omp` 已移除）。id 永久稳定（进会话元数据/设置/赛马角色），改名只改
 // 展示名三处（ENGINE_LABELS / ENGINE_SHORT_LABELS / 桌面 i18n 提示键），零数据迁移。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'omp-rpc' | 'antigravity' | 'claude' | 'dsh';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp-rpc' | 'antigravity' | 'claude' | 'dsh';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -123,9 +123,8 @@ export interface SubagentProgressEvent {
  *  选到该 provider 的模型时引擎需 respawn 去 --no-extensions。详见 §4.17。 */
 export const OMP_RUNTIME_PROVIDERS: readonly string[] = ['codebuddy'];
 
-/** omp ACP 面的基础思考档 —— 精细档由模型目录 thinking[] 扩展（值域随模型变化）。
- *  桌面 effort 解析、远端目录水合、手机端兜底共用此单一真源；下发被拒时适配器
- *  自行降级 auto（OmpAdapter.applyThinking）。 */
+/** oh-my-pi 的基础思考档 —— 精细档由模型目录 thinking[] 扩展（值域随模型变化）。
+ *  桌面 effort 解析、远端目录水合、手机端兜底共用此单一真源。 */
 export const OMP_BASE_EFFORTS: string[] = ['off', 'auto'];
 
 /** 引擎展示名 — renderer 徽标与主进程系统公告共用（单一真源，勿在别处再定义）。 */
@@ -133,7 +132,6 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   codex: 'Codex',
   kimi: 'Kimi Code',
   opencode: 'opencode',
-  omp: 'Oh My Pi',
   'omp-rpc': 'Oh My Pi RPC',
   antigravity: 'Antigravity',
   claude: 'Claude Code',
@@ -146,9 +144,7 @@ export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
   codex: 'Codex',
   kimi: 'Kimi Code',
   opencode: 'opencode',
-  omp: 'Oh My Pi',
-  // 空间敏感位仍给全名「Oh My Pi RPC」：短名是**改名日的单点**（plan §A），
-  // 与 omp 并存期两者必须可区分（截成 "OMP" 就与旧 omp 撞名）。
+  // 空间敏感位仍给全名「Oh My Pi RPC」：短名是**改名日的单点**（plan §A）。
   'omp-rpc': 'Oh My Pi RPC',
   antigravity: 'Antigravity',
   claude: 'Claude Code',
@@ -170,10 +166,9 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   codex: 'supported',
   kimi: 'unsupported',
   opencode: 'unsupported',
-  omp: 'supported',
   // omp-rpc 走 **host tools 桥**（`set_host_tools` 注册 + 进程内 `host_tool_call`
   // 直连，见 `src/main/engine/ompRpc/hostToolsBridge.ts`）——RPC 面没有 ACP 的
-  // `mcpServers` 字段，注入面换桥但**支持**（与旧 omp 同源 server 清单）。
+  // `mcpServers` 字段，注入面换桥但**支持**。
   'omp-rpc': 'supported',
   antigravity: 'unsupported',
   claude: 'supported',
@@ -182,15 +177,18 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
 
 /** 引擎是否支持 Plan 模式独立开关。dsh 行恒 false —— 它只表示「不看 preset 的
  *  最小保证」，实际可用性由 {@link planModeSupported} 按 preset 细化（见该函数）。
- *  主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
+ *  主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。
+ *
+ *  ⚠ 两表语义不得互并：dsh 行恒 false 是「不看 preset 的最小保证」；UI 的**轴
+ *  可见性**（该引擎有没有 Plan 轴）用 {@link planModeEngineSupported}（dsh 恒 true
+ *  特判），**实例可用性**（当前 preset 下能不能开）才用 {@link planModeSupported}。 */
 export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   codex: true,
   kimi: true,
   opencode: true,
-  omp: true,
   // omp-rpc **无 plan 模式**（用户裁决 ⑤）：RPC 面没有 plan 通道，计划轴整体走 todo 轴
   //（`plan.update` 仍按 native 表态，见 `@shared/engineCapabilities`）。引擎级不支持 →
-  // UI Plan 入口隐藏（不是置灰）。旧 omp（ACP）的 plan 模式**原样不动**。
+  // UI Plan 入口隐藏（不是置灰）。
   'omp-rpc': false,
   antigravity: true,
   claude: true,
@@ -210,10 +208,26 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
  * @param agentPreset dsh 会话的 agent preset。两种缺省形态统一按「dsh web 默认
  *  standard」判支持：① 历史会话未存此字段；② 未显式指定且引擎默认也未设
  *  （SessionManager 不钉死 standard，留由 dsh roster 兜底，而 web 默认即 standard）。
- *  只有显式落到 `minimal` 才判不支持。 */
-export function planModeSupported(engine: EngineId, agentPreset?: string): boolean {
+ *  只有显式落到 `minimal` 才判不支持。**必填**（可显式传 `undefined`）：漏传会让
+ *  dsh minimal 会话静默按 standard 判支持（漏闸），故由类型层强制调用方表态。
+ *  引擎级轴可见性（不看 preset）请用 {@link planModeEngineSupported}。 */
+export function planModeSupported(engine: EngineId, agentPreset: string | undefined): boolean {
   if (engine !== 'dsh') return PLAN_MODE_SUPPORT[engine];
   return agentPreset !== 'minimal';
+}
+
+/**
+ * 引擎是否**设有 Plan 轴**（引擎级轴可见性，不看会话 preset）。
+ *
+ *  - dsh 恒 true：standard / ptc / cordis 都挂载了 plan-mode，只有 `minimal` 没有 ——
+ *    这与改动前单参调用 `planModeSupported('dsh') === true` 逐字等价；
+ *  - 其余引擎查 {@link PLAN_MODE_SUPPORT}（如 omp-rpc = false → UI Plan 入口整条隐藏）。
+ *
+ *  ⚠ 严禁写成 `return PLAN_MODE_SUPPORT[engine]`：该表 dsh 行恒 false，是「最小保证」
+ *  语义；误用会把 dsh 全部会话的 Plan 行从可见翻成隐藏（行为变更）。
+ *  实例可用性（当前 preset 能否开）走 {@link planModeSupported}。 */
+export function planModeEngineSupported(engine: EngineId): boolean {
+  return engine === 'dsh' ? true : PLAN_MODE_SUPPORT[engine];
 }
 
 /** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
@@ -288,7 +302,21 @@ export interface SessionCapabilities {
    *  能力快照只表达「协议面存在」，不代表用户已打开实验开关 —— 后者由
    *  setTower 的失败文案如实透出（见 TowerErrorKind）。旧快照缺此字段 = 不支持。 */
   tower?: boolean;
+  /** 「引导中可撤回」：引擎提供按 messageId 撤销**已受理、尚未消费** steer 的通道
+   *  （claude / opencode / dsh）。仅该位为 true 的会话在引导中的队列行显示撤回图标；
+   *  旧快照缺此字段 = 不支持（不显示撤回入口，行为与旧版一致）。 */
+  steerCancel?: boolean;
 }
+
+/**
+ * `EngineAdapter.cancelSteer` 的结果。
+ *
+ *  · `cancelled`   —— 引擎已撤销，该输入不会再进入当前回合；
+ *  · `consumed`    —— 已被当前回合消费（或引擎已无法再定位），撤回失败；
+ *  · `unsupported` —— 该引擎没有撤回通道（能力面 `steerCancel` = unsupported）；
+ *  · `unknown`     —— 协议错误/超时等无法判定，调用方按失败如实提示。
+ */
+export type SteerCancelResult = 'cancelled' | 'consumed' | 'unsupported' | 'unknown';
 
 /** 单仓库 worktree 身份条目（会话级隔离检出的最小事实集）。
  *  身份以创建时记录为准：分支后被切走、worktree 后被外部删除都不回写本结构
@@ -1049,6 +1077,11 @@ export interface QueuedMessage {
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
    *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
   steering?: boolean;
+  /** steer IPC 是否已被引擎受理（`sessionSteer` 回执成功）。
+   *  `false` = 仍在途/尚未受理：此时引擎侧还没有可撤回的实体，UI 只显示
+   *  spinner、不显示撤回入口；受理成功置 `true`。缺省（旧 outbox/旧事件）按
+   *  「已受理」处理，与既有 `steering` 语义兼容。 */
+  steerAcked?: boolean;
   /** 来源标记：'cron' = 定时任务在会话忙碌时插入（队列项显示 ⏰ 角标）；
    *  'auto' = 程序代发的自动续跑等被安全门转入排队；缺省 = 用户手打。 */
   source?: 'cron' | 'auto';
@@ -1126,6 +1159,10 @@ export type UnifiedMessage =
       text: string;
       streaming: boolean;
       createdAt: number;
+      /** 引擎侧 assistant 消息 id（omp-rpc message_start/update 的帧顶层 id）。
+       *  自动重试会换新 id：折叠层据此切段，避免失败尝试的半截正文与重试正文
+       *  粘在同一段气泡里。缺省 = 引擎不提供（按同段续写处理）。 */
+      messageId?: string;
       planDoc?: boolean;
       /** planDoc 卡的「按此计划实施」已点过 — 一次性按钮，点击后永久隐藏（随消息持久化）。 */
       planImplemented?: boolean;
@@ -1133,7 +1170,17 @@ export type UnifiedMessage =
        *  按钮据此答 Yes 触发 opencode 原生 plan→build 切换。 */
       planExitRequestId?: string;
     }
-  | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
+  | {
+      kind: 'thinking';
+      id: string;
+      turnId: number;
+      text: string;
+      streaming: boolean;
+      createdAt: number;
+      durationMs?: number;
+      /** 同 text.messageId：引擎侧消息 id，变化即切段。 */
+      messageId?: string;
+    }
   | {
       kind: 'tool_call';
       id: string;
@@ -1255,6 +1302,16 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       stopReason: string;
+      /** 回合收尾时引擎侧是否仍有未完结的后台工作（后台任务存活/待接续）。
+       *  与 `backgroundKind` 一起持久化，供双端折叠层精确识别「整条自动接续
+       *  任务链是否真正完成」——缺省（旧消息）= 引擎未上报，按无挂起处理。 */
+      backgroundPending?: boolean;
+      /** background 回合细分：'task' / 'goal-idle' = 引擎不会再自起下一轮；
+       *  'compact' = 压缩回合；缺省 = goal 活跃续跑。 */
+      backgroundKind?: 'compact' | 'goal-idle' | 'task';
+      /** 主进程权威用户停止盖章（与 EngineEvent.userStopped 同义）。stopReason
+       *  在注入回合可能退化为 end_turn/background，折叠层必须认这个字段。 */
+      userStopped?: boolean;
       usage?: UsageInfo;
       durationMs?: number;
       /** 纯 API/模型耗时（墙钟 − 工具执行 − 审批等待）；旧口径，保留给会话耗时类指标。 */
@@ -1758,9 +1815,9 @@ export interface SessionUsageCost {
    *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。
    *  `genMs` = 角色会话同口径生成时长合计（速率分母的赛马段）。 */
   race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };
-  /** 存量回算（只读）：omp 会话现存子代理转写按同一钳制口径求得的派生流生成
-   *  时长中、**尚未**被消息/台账覆盖的部分（文件已清理或无时间戳 = 0，不造假）。
-   *  速率分母的回算段；非 omp 会话 / 无存量缺口 = undefined（不进分母）。 */
+  /** **legacy-only**（ACP 时代 omp 会话的存量回算）：当前主进程不再产出
+   *  （omp ACP 已移除，omp-rpc 走实时采集），仅旧快照可能携带该字段。
+   *  语义保留仅为旧数据可读：只进速率分母、不进分子；新快照恒 undefined。 */
   backfillGenMs?: number;
 }
 
@@ -2108,6 +2165,12 @@ export type EngineEvent =
    *  接受、尚未发给 LLM —— 消费方（SessionManager）应借此延迟 user.echo，
    *  与官方客户端「先 pending、等 LLM 空闲点再发出」的观感对齐。 */
   | { type: 'steer.confirmed'; turnId: number; messageId: string }
+  /** 一条已被引擎受理、尚未被消费的 steer 被撤销（用户撤回成功 / 引擎自行丢弃）。
+   *  消费方把队列项的 `steering` 标记清掉并**保留该项在原位置**（之后按普通排队项
+   *  在当前回合结束后派发）；不弹输入框、不删除队列项。reason='user' = 用户撤回
+   *  成功（SessionManager.cancelSteer），'engine' = 引擎自行撤销（如 claude 的
+   *  command_lifecycle cancelled/discarded/refused、opencode 的 session.inbox.cancelled）。 */
+  | { type: 'steer.cancelled'; messageId: string; reason: 'user' | 'engine' }
   /** 主进程发起的会话内系统公告（无引擎事件源，如 MCP 注入面降级提示）——
    *  渲染层折叠为 kind:'system' 消息（turnId -1 无回合哨兵），与 announceSystem 同形。 */
   | { type: 'system.notice'; turnId: number; text: string }
@@ -2196,8 +2259,6 @@ export type EngineEvent =
   | { type: 'remote.move'; id: string; to: number; opId?: string }
   | { type: 'text.delta'; turnId: number; text: string; messageId?: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number; messageId?: string }
-  | { type: 'text.segment.start'; turnId: number; messageId: string }
-  | { type: 'text.segment.end'; turnId: number; messageId: string }
   | {
       type: 'tool.upsert';
       turnId: number;
@@ -2508,7 +2569,7 @@ export type McpTransport =
 /** MCP 条目可投影的引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
-export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'omp-rpc' | 'claude';
+export type McpEngineId = 'codex' | 'kimi' | 'omp-rpc' | 'claude';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
 /** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
@@ -3102,10 +3163,7 @@ export interface EngineConfigsSnapshot {
   kimi: KimiConfigSnapshot;
   codex: CodexConfigSnapshot;
   opencode: OpencodeConfigSnapshot;
-  omp: OmpConfigSnapshot;
-  /** 与 `omp` **同一份快照**：两引擎共享同一二进制与同一 `~/.omp` 配置/凭据
-   *  （RPC 与 ACP 只是两条协议壳）—— 故版本/登录/模型目录读数逐字相同，
-   *  重复探测没有意义（见 `readEngineConfigs`）。 */
+  /** oh-my-pi 的只读快照（`omp models --json` / `omp usage --json` 等）。 */
   'omp-rpc': OmpConfigSnapshot;
   antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
@@ -3396,15 +3454,8 @@ export interface AppSettings {
   /** opencode 隐藏模型黑名单（slug = providerID/modelID）。默认全显示，
    *  只影响本程序内的选择器/赛马配置展示 — 不写 opencode 配置文件。 */
   opencodeHiddenModels: string[];
-  /** omp 隐藏模型黑名单（slug = provider/modelID）。默认全显示，
-   *  只影响本程序内的选择器/赛马配置展示 — 不写 ~/.omp。 */
-  ompHiddenModels: string[];
-  /** omp-rpc（「Oh My Pi RPC」）隐藏模型黑名单（slug 与 omp **同源**：同一二进制、
-   *  同一 `omp models --json` 目录）。默认全显示，只影响本程序内的选择器/赛马配置
-   *  展示 — 不写 ~/.omp。
-   *
-   *  **与 `ompHiddenModels` 各自独立、互不套用**：两个引擎在设置页是两栏，各管各的
-   *  —— 跨引擎套用是沉默耦合（用户以为只在 A 隐藏，B 也跟着变了）。
+  /** omp-rpc（「Oh My Pi RPC」）隐藏模型黑名单（slug = provider/modelID）。
+   *  默认全显示，只影响本程序内的选择器/赛马配置展示 — 不写 ~/.omp。
    *
    *  **两态语义**：`[]` = 「一个都不隐藏」≠「未配置」（与相邻 `builtinAgentSwitches`
    *  的「空 = 不注入」三态字段刻意相反，见 `@shared/remote` 的 `mergeHiddenModelsDelta`）。 */

@@ -20,7 +20,7 @@ import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '../src/shared/fadeMask
 
 const ROOT = join(__dirname, '..');
 /** 全应用渲染面（桌面 + 手机）。主进程不渲染 DOM，不参与本判据。 */
-const SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared'];
+const SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared', 'src/shared-ui'];
 
 /** 扫描根下所有非测试的 .ts/.tsx 源文件（posix 相对路径）。 */
 function sourceFiles(): string[] {

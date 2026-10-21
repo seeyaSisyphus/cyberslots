@@ -23,13 +23,20 @@
  * 喊停多半是要检查干到哪一步，过程块原地保留（工具组/思考块自带二级摘要，
  * 不会全文摊开），统计行同口径显示「已停止」。
  *
+ * 第二层（终态任务链）：后台 subagent / tower / goal 自发接续会让一条用户
+ * 指令跨多个物理回合；每个回合结束仍按上面的规则各自折成自己的 Worked for
+ * （过程态保持现状）。当整条链真正终态时，再把「首个阶段起点 → 最终阶段最后
+ * 一个过程块」整体收进一个外层 Worked for；展开外层，里面逐项就是原来各阶段
+ * （各自的内层 Worked for 原样保留）。最终回合的 trailing text 与统计行留在
+ * 外层之外作为交付结论。识别条件与兜底见 foldSegment 注释。
+ *
  * 边界：本文件只依赖 shared 内部纯逻辑（mdFence / compaction / toolPresentation），
  * 不触 react / DOM / node / 三方包（守门脚本 R2 强制）。mergeStreamEcho（手机端流式回显对齐 + 思考
  * 收尾）为手机端专有，留在 mobile/src/components/turnFold.ts。
  */
 
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
-import { isAgentToolName, isResidentPresentation, joinsActivityGroup, toolPresentationOf } from './toolPresentation';
+import { isAgentToolName, isResidentPresentation, joinsActivityGroup, splitReadSelector, toolPresentationOf, unwrapReadTitle } from './toolPresentation';
 
 /** 折叠流构建所需的最小消息结构（UnifiedMessage / RemoteMessage 共有字段子集）。 */
 export interface StreamMsg {
@@ -43,12 +50,30 @@ export interface StreamMsg {
   entries?: Array<{ content: string; status: string; priority?: string }>;
   question?: string;
   answeredOptionId?: string;
+  /** system 消息的结构化语义：bgDone = 后台任务完成公告（外层任务链折叠时
+   *  作为过程时间线的一部分收进外层，不能留在主流程里打断最终交付）。 */
+  notice?: { type: 'bgDone'; names: string[]; count: number };
   toolName?: string;
   toolKind?: string;
   status?: string;
   /** turn_end 的收尾方式：'cancelled'/'interrupted' = 用户主动停止（折叠门控与
    *  统计行「已停止」前缀的共用判据，见 isUserStoppedTurn）。 */
   stopReason?: string;
+  /** turn_end 收尾时引擎侧是否仍有未完结的后台工作。与 `backgroundKind`
+   *  一起构成「本回合是否是整条自动接续任务链的终点」的唯一持久判据：
+   *  - 终态回合的 `backgroundPending !== true` 才允许把前序阶段收进外层
+   *    Worked for；true = 还有任务在跑/待接续，必须保持各阶段独立可读。
+   *  - 旧消息缺省（undefined）= 引擎未上报，按「无后台挂起」处理（契约
+   *    199 的缺省语义），但 `stopReason='background'` 仍需 `backgroundKind`
+   *    证明引擎不会再自起下一轮，否则不折叠（goal 活跃续跑）。 */
+  backgroundPending?: boolean;
+  /** background 回合细分：'task' / 'goal-idle' = 引擎不会再自起下一轮，
+   *  'compact' = 压缩回合；缺省 = goal 活跃，引擎还会继续自起。 */
+  backgroundKind?: 'compact' | 'goal-idle' | 'task';
+  /** turn.ended 的权威用户停止盖章。与 stopReason 解耦：claude 等引擎在
+   *  异步子代理挂起窗/注入回合被 interrupt 时仍可能按 end_turn/background
+   *  收尾，stopReason 不可靠；本字段为 true 时任何折叠都必须保留现场。 */
+  userStopped?: boolean;
   durationMs?: number;
   createdAt?: number;
 }
@@ -58,6 +83,22 @@ export interface StreamMsg {
  *  前缀（桌面 MessageItem TurnStats / 手机 TurnParts）——判据只许这一份。 */
 export function isUserStoppedTurn(stopReason: string | undefined): boolean {
   return stopReason === 'cancelled' || stopReason === 'interrupted';
+}
+
+/** foldFinishedTurns 的可选上下文。 */
+export interface FoldFinishedTurnsOptions {
+  /** **旧消息兜底**：当前会话已消停（无运行回合、无后台任务）时，允许把
+   *  `backgroundKind` / `backgroundPending` 均缺失的历史 background 回合当作
+   *  任务链终点。新消息只要带任一精确字段，本开关不参与判定。 */
+  taskRunSettled?: boolean;
+  /** 会话当前是否有活跃 goal。旧消息兜底与「goal 活跃时 backgroundKind
+   *  缺省」的终态推断都必须排除它，否则会在两轮 goal 之间提前折叠。 */
+  goalActive?: boolean;
+  /** 会话是否有在途自动重试。语义同 goalActive。 */
+  retryPending?: boolean;
+  /** 允许生成外层任务链折叠；移动端存在分页 gap 时置 false，避免跨缺口
+   *  把不连续的回合误认为同一链，也保护 gap 回填锚点。 */
+  allowTaskRunFold?: boolean;
 }
 
 /** 工具调用所需的最小结构：locations / title / toolKind，diff 路径两形态皆容。
@@ -102,10 +143,14 @@ export interface ToolGroupItemOf<T> {
 /** 流项：单条消息 或 折叠工具组。 */
 export type StreamItemOf<T> = StreamMsgItemOf<T> | ToolGroupItemOf<T>;
 
-/** 渲染项：流项 或 回合折叠行（Worked for）。 */
+/** 渲染项：流项 或 回合折叠行（Worked for）。
+ *
+ *  `worked.items` 是**递归渲染项**：多阶段自动任务在终态会再包一层外层
+ *  Worked for，展开后原样复用每个阶段自己的内层 Worked for —— 展开路径与
+ *  折叠前完全同构，不引入第二套阶段 UI。 */
 export type RenderItemOf<T> =
   | StreamItemOf<T>
-  | { type: 'worked'; key: string; durationMs?: number; items: Array<StreamItemOf<T>> };
+  | { type: 'worked'; key: string; durationMs?: number; items: Array<RenderItemOf<T>> };
 
 type AnyMsg = StreamMsg | ToolCallView;
 
@@ -187,19 +232,36 @@ function itemHead(it: StreamItemOf<AnyMsg>): AnyMsg {
 export function foldFinishedTurns<T extends StreamMsg>(
   items: Array<StreamItemOf<T>>,
   messages: T[],
+  options: FoldFinishedTurnsOptions = {},
 ): Array<RenderItemOf<T>> {
   // 回合「代」划分：同一 turnId 一旦被 turn_end 封闭，之后再出现的同号
   // 消息属于新一代 —— 引擎切换/重启后 turnId 从 1 重计的存量数据会撞号
   // （新数据已由主进程重映射保证全局唯一，这里兜底存量）；折叠以「代」
   // 为单位，进行中的代（其后无 turn_end）永不折叠。
   const genOf = new Map<string, number>(); // message.id → 代
-  const turnEnds = new Map<string, { durationMs?: number; createdAt: number; stopReason?: string }>(); // 代键 → turn_end
+  const turnEnds = new Map<string, {
+    id: string;
+    durationMs?: number;
+    createdAt: number;
+    stopReason?: string;
+    backgroundPending?: boolean;
+    backgroundKind?: 'compact' | 'goal-idle' | 'task';
+    userStopped?: boolean;
+  }>(); // 代键 → turn_end
   const nextGen = new Map<number, number>();
   for (const m of messages) {
     const gen = nextGen.get(m.turnId) ?? 0;
     genOf.set(m.id, gen);
     if (m.kind === 'turn_end') {
-      turnEnds.set(`${m.turnId}#${gen}`, { durationMs: m.durationMs, createdAt: m.createdAt ?? 0, stopReason: m.stopReason });
+      turnEnds.set(`${m.turnId}#${gen}`, {
+        id: m.id,
+        durationMs: m.durationMs,
+        createdAt: m.createdAt ?? 0,
+        stopReason: m.stopReason,
+        backgroundPending: m.backgroundPending,
+        backgroundKind: m.backgroundKind,
+        userStopped: m.userStopped,
+      });
       nextGen.set(m.turnId, gen + 1);
     }
   }
@@ -230,7 +292,8 @@ export function foldFinishedTurns<T extends StreamMsg>(
     const end = turnEnds.get(key);
     if (!end) return false; // 进行中回合一律走现状。
     // 用户主动停止的回合不折叠（保留现场）——整回合所有条目原样保留原位。
-    if (isUserStoppedTurn(end.stopReason)) return false;
+    // userStopped 是权威盖章：stopReason 在注入回合可能退化成 end_turn/background。
+    if (isUserStoppedTurn(end.stopReason) || end.userStopped === true) return false;
     if (it.type === 'tools') {
       // 组内有仍在跑的卡（异步后台工具跨回合执行）→ 整组不折叠，保住实时进度。
       // 泛型体内 EntryOf<AnyMsg> 无法静态收窄，收敛为运行时同口径的局部判定。
@@ -259,11 +322,38 @@ export function foldFinishedTurns<T extends StreamMsg>(
     return false; // user / plan / turn_end / system / error / ask_user … 均 pinned。
   };
 
-  const rendered: Array<RenderItemOf<T>> = [];
-  const workedByTurn = new Map<string, { type: 'worked'; key: string; durationMs?: number; items: Array<StreamItemOf<T>> }>();
+  type RenderItem = RenderItemOf<T>;
+  const firstStreamItem = (it: RenderItem): StreamItemOf<AnyMsg> | undefined => {
+    if (it.type !== 'worked') return it as unknown as StreamItemOf<AnyMsg>;
+    // 防御空 worked：当前构造点不会产生，但类型允许，后续复用不能崩。
+    return it.items.length > 0 ? firstStreamItem(it.items[0]!) : undefined;
+  };
+  /** 渲染项所属的「回合代」键；system 等 turnId=-1 条目归到 `-1#0`。 */
+  const renderItemGenKey = (it: RenderItem): string => {
+    const first = firstStreamItem(it);
+    if (!first) return '__empty-worked__';
+    const head = itemHead(first);
+    return `${head.turnId}#${genOf.get(head.id) ?? 0}`;
+  };
+  const isProcessRenderItem = (it: RenderItem): boolean => {
+    if (it.type === 'worked') return true;
+    return isProcessItem(it as unknown as StreamItemOf<AnyMsg>);
+  };
+  const isBgDoneSystem = (it: RenderItem): boolean => {
+    if (it.type !== 'msg' || it.msg.kind !== 'system') return false;
+    if (it.msg.notice?.type === 'bgDone') return true;
+    // 旧消息兼容：历史版本没有结构化 notice，只有定型中文/英文文案。
+    const text = (it.msg.text ?? '').trim();
+    return /^(?:(?:\d+\s*个)?后台任务已完成|(?:\d+\s+)?Background tasks? finished)/i.test(text);
+  };
+  const isCompactCard = (it: RenderItem): boolean =>
+    it.type === 'msg' && it.msg.kind === 'tool_call' && toolPresentationOf(it.msg) === 'compact';
+
+  const rendered: Array<RenderItem> = [];
+  const workedByTurn = new Map<string, { type: 'worked'; key: string; durationMs?: number; items: Array<RenderItem> }>();
   view.forEach((it, i) => {
     if (!collapsed(it, i)) {
-      rendered.push(it as unknown as RenderItemOf<T>);
+      rendered.push(it as unknown as RenderItem);
       return;
     }
     const key = itemGenKey(it);
@@ -275,11 +365,192 @@ export function foldFinishedTurns<T extends StreamMsg>(
       const fallback = end.createdAt > start ? end.createdAt - start : undefined;
       w = { type: 'worked', key, durationMs: end.durationMs ?? fallback, items: [] };
       workedByTurn.set(key, w);
-      rendered.push(w as unknown as RenderItemOf<T>);
+      rendered.push(w as RenderItem);
     }
     w.items.push(it as unknown as StreamItemOf<T>);
   });
-  return rendered;
+
+  /**
+   * 终态任务链折叠（外层 Worked for）。
+   *
+   * 需求形态：后台 subagent / tower 的一次用户指令会驱动多个引擎自发回合，
+   * 每个回合结束时已经各自折成自己的 `Worked for`（过程态保持现状）。整条链
+   * 真正跑完后，把「首个阶段起点 → 最终阶段最后一个过程块」整体收进一个外层
+   * `Worked for`；展开外层，里面逐项就是原来那些阶段（各自的内层 `Worked for`
+   * 原样保留）。最终回合的 trailing text 与统计行留在外层之外，作为交付结论。
+   *
+   * 精确识别（全部条件同时成立才折，任一不满足即保持现状）：
+   *  ① 用户边界：以 `user` 消息切段；只有同一条用户消息之后、下一条用户消息
+   *     之前的连续助手回合才可能属于同一条任务链，且至少 2 个回合（单回合
+   *     由现有回合折叠负责，不套外层）。
+   *  ② 全部回合已封闭、非用户停止（stopReason 或权威 userStopped 任一命中）
+   *     且非报错；段内没有 plan / permission / ask_user / 常驻交互卡 / 进行中
+   *     工具或思考 —— 这些内容折进去会藏掉用户需要立即操作的入口或现场。
+   *  ③ 末回合是真正的链终点：`stopReason='end_turn'` 且 `backgroundPending
+   *     !== true`；或 `stopReason='background'` 且 `backgroundKind` 为
+   *     `task`/`goal-idle`（引擎明确不会再自起下一轮）且 `backgroundPending
+   *     !== true`。`backgroundKind` 缺省时，仅在会话已消停且无活跃 goal/重试
+   *     时，用 `backgroundPending === false` 作为 claude goal 终态的推断证据。
+   *  ④ 末回合之后没有迟到的 `bgDone` 公告（它意味着下一个接续回合即将开始）；
+   *     但终局后的普通 system 公告（goal 完成等）留在外层之外，不阻断折叠。
+   *  ⑤ 末回合必须有 trailing text（最终交付正文），否则折了会只剩统计行。
+   *
+   * 时间：外层 duration 取链内各回合 `durationMs` 之和（缺失时按该回合首个
+   * 渲染项到 turn_end 的时间跨度兜底），不把后台任务等待的墙钟时间算成模型
+   * 工作时长。
+   */
+  const foldSegment = (segment: Array<RenderItem>): Array<RenderItem> => {
+    if (segment.length === 0 || options.allowTaskRunFold === false) return segment;
+
+    // 第一遍先确定已闭合回合与 finalEndIdx。必须先把链终点算出来，才能区分
+    // 「链中间的系统提示」和「链终点之后的终局公告」：goal 完成公告是普通
+    // system 消息，若在第二遍仍按「未知 system 一律 bail」处理，所有 goal 链
+    // 都会永远折不了。
+    const turnKeys: string[] = [];
+    const firstIndexByKey = new Map<string, number>();
+    for (let i = 0; i < segment.length; i++) {
+      const key = renderItemGenKey(segment[i]!);
+      if (!turnEnds.has(key)) continue;
+      if (!firstIndexByKey.has(key)) {
+        firstIndexByKey.set(key, i);
+        turnKeys.push(key);
+      }
+    }
+    if (turnKeys.length < 2) return segment;
+
+    const finalKey = turnKeys[turnKeys.length - 1]!;
+    let finalEndIdx = -1;
+    for (let i = segment.length - 1; i >= 0; i--) {
+      const it = segment[i]!;
+      if (it.type === 'msg' && it.msg.kind === 'turn_end' && renderItemGenKey(it) === finalKey) {
+        finalEndIdx = i;
+        break;
+      }
+    }
+    if (finalEndIdx < 0) return segment;
+
+    // 第二遍校验。终局后的 system 公告（goal 完成等）可以留在外层之外；链中间
+    // 的未知 system（切引擎等）仍拒绝折叠；终局后的 bgDone = 下一棒接续，拒绝。
+    for (let i = 0; i < segment.length; i++) {
+      const it = segment[i]!;
+      const key = renderItemGenKey(it);
+      if (!turnEnds.has(key)) {
+        if (isBgDoneSystem(it)) {
+          // 终局后仍出现 bgDone 通常意味着下一棒接续；只有会话已真正消停
+          // （调用方确认）时才允许把它当迟到公告留在外层之外。
+          if (i > finalEndIdx && options.taskRunSettled !== true) return segment;
+          continue;
+        }
+        if (it.type === 'msg' && it.msg.kind === 'system') {
+          // 信息型 system（自动重试/MCP 降级等）不阻断折叠；切引擎分割线
+          // 带 detail，仍按链边界处理。
+          const systemDetail = (it.msg as { detail?: unknown }).detail;
+          if (i > finalEndIdx || systemDetail === undefined) continue;
+          return segment;
+        }
+        // 自动压缩/技能提案的回合可能没有 turn_end；compact 是纯记录卡，
+        // 不应当把整条长链连坐。skillProposal 仍有保存入口，继续阻断。
+        if (isCompactCard(it)) continue;
+        return segment;
+      }
+      const meta = turnEnds.get(key)!;
+      if (meta.stopReason === 'error' || isUserStoppedTurn(meta.stopReason) || meta.userStopped === true) return segment;
+      if (it.type === 'msg') {
+        const m = it.msg;
+        if (m.kind === 'error' || m.kind === 'plan' || m.kind === 'permission' || m.kind === 'ask_user') return segment;
+        if (m.kind === 'text' && m.planDoc) return segment;
+        if (m.kind === 'thinking' && m.streaming) return segment;
+        if (m.kind === 'tool_call') {
+          if (m.status === 'in_progress' || m.status === 'pending') return segment;
+          const presentation = toolPresentationOf(m);
+          // compact 是纯记录卡（无交互入口），不阻断长链折叠；skillProposal
+          // 仍有保存按钮，必须继续阻断。
+          if (presentation === 'compact') continue;
+          if (isResidentPresentation(presentation)) return segment;
+        }
+      } else if (it.type === 'tools') {
+        const entries = it.entries as ReadonlyArray<{ kind: string; status?: string }>;
+        if (entries.some((e) => e.kind === 'tool_call' && (e.status === 'in_progress' || e.status === 'pending'))) return segment;
+      }
+    }
+
+    const finalMeta = turnEnds.get(finalKey)!;
+    // 活跃 goal 是链未终态的上游闸门：任何 background 收尾的段都不得收口。
+    // 各引擎的 backgroundKind 可靠性并不一致（DSH 曾把 goal 续跑标成 task），
+    // 这里用会话级 goal 状态兜底，避免适配器漏标导致提前折叠。
+    if (finalMeta.stopReason === 'background' && options.goalActive === true) return segment;
+    // 新消息优先用精确字段；两者都缺失的历史消息才看调用方给的会话已消停态。
+    const settledContext =
+      options.taskRunSettled === true && options.goalActive !== true && options.retryPending !== true;
+    const legacySettled =
+      finalMeta.backgroundKind === undefined && finalMeta.backgroundPending === undefined && settledContext;
+    // claude 的 goal 链在回合收尾时 goal 仍 active，backgroundKind 为 undefined；
+    // 等 30s 后推断 goal 完成时，消息已经落盘。会话已消停且无活跃 goal 时，
+    // 用「backgroundPending === false」作为终态证据。
+    const settledByContext =
+      finalMeta.backgroundKind === undefined && finalMeta.backgroundPending === false && settledContext;
+    const finalSettled =
+      finalMeta.stopReason === 'background'
+        ? (finalMeta.backgroundKind === 'task' ||
+            finalMeta.backgroundKind === 'goal-idle' ||
+            legacySettled ||
+            settledByContext) &&
+          finalMeta.backgroundPending !== true
+        : finalMeta.stopReason !== 'error' &&
+          !isUserStoppedTurn(finalMeta.stopReason) &&
+          finalMeta.userStopped !== true &&
+          finalMeta.backgroundPending !== true;
+    if (!finalSettled) return segment;
+
+    // 末回合最后一个过程块之后才是最终交付正文；之前的所有项（含各阶段
+    // 自己的 Worked for、阶段汇报、统计行、后台公告）都收进外层。
+    let lastProcessIdx = -1;
+    for (let i = 0; i < segment.length; i++) {
+      if (renderItemGenKey(segment[i]!) === finalKey && isProcessRenderItem(segment[i]!)) lastProcessIdx = i;
+    }
+    const trailingStart = lastProcessIdx >= 0 ? lastProcessIdx + 1 : firstIndexByKey.get(finalKey)!;
+    const trailing = segment.slice(trailingStart);
+    const hasTrailingText = trailing.some(
+      (it) => it.type === 'msg' && it.msg.kind === 'text' && !it.msg.planDoc && !!(it.msg.text ?? '').trim(),
+    );
+    if (!hasTrailingText) return segment;
+
+    let totalDuration: number | undefined;
+    for (const key of turnKeys) {
+      const meta = turnEnds.get(key)!;
+      let d = meta.durationMs;
+      if (d == null) {
+        const firstIdx = firstIndexByKey.get(key)!;
+        const first = firstStreamItem(segment[firstIdx]!);
+        const start = first ? itemHead(first).createdAt ?? 0 : 0;
+        if (meta.createdAt > start) d = meta.createdAt - start;
+      }
+      if (d != null) totalDuration = (totalDuration ?? 0) + d;
+    }
+
+    return [
+      { type: 'worked', key: `task-${finalMeta.id}`, durationMs: totalDuration, items: segment.slice(0, trailingStart) },
+      ...trailing,
+    ];
+  };
+
+  const withTaskRuns: Array<RenderItem> = [];
+  let pending: Array<RenderItem> = [];
+  let afterUser = false;
+  for (const it of rendered) {
+    if (it.type === 'msg' && it.msg.kind === 'user') {
+      withTaskRuns.push(...(afterUser ? foldSegment(pending) : pending));
+      withTaskRuns.push(it);
+      pending = [];
+      afterUser = true;
+    } else if (afterUser) {
+      pending.push(it);
+    } else {
+      withTaskRuns.push(it);
+    }
+  }
+  if (afterUser) withTaskRuns.push(...foldSegment(pending));
+  return withTaskRuns;
 }
 
 /**
@@ -397,12 +668,32 @@ export function toolLabel(msg: ToolCallView): { verb: string; object?: string } 
   const agentMsg = agentMessageView(msg);
   if (agentMsg) return { verb: agentMsg.verb, object: agentMsg.object };
   const name = (msg.toolName ?? '').toLowerCase();
-  const rawTarget = msg.locations?.[0] ?? msg.diff?.path ?? msg.content?.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify|read)\s+/i, '').trim();
-  const cleanFile = rawTarget.split(/[\\/]/).pop() || rawTarget;
-  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return { verb, object: cleanFile };
+  // 命令与搜索行的对象是**主体原文**（命令行 / pattern），不是路径片段：
+  // 搜索根与 pattern 里的 `/` 会被 `cleanFile` 截成末段（`src/**/*.ts` → `*.ts`、
+  // `grep {pattern, path}` → 目录名），行内读不出「搜了什么 / 跑了什么」
+  //（2026-10-18 真机 `Grepped grep` 同族报障）。
+  if (msg.toolKind === 'execute') return { verb: 'Ran', object: msg.title };
+  if (msg.toolKind === 'search') {
+    const hit = TOOL_VERBS.find(([re]) => name && re.test(name));
+    return { verb: hit?.[1] ?? 'Searched', object: msg.title };
+  }
+  const rawTarget = msg.locations?.[0] ?? msg.diff?.path ?? msg.content?.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify|read)(?:\s*:\s*|\s+)/i, '').trim();
+  const isRead = msg.toolKind === 'read' || /read/.test(name);
+  // read：剥 `[path#hash]` 信封 + 拆尾部内联选择器（`:raw` / `:N+K` / 多区间…），
+  // 行内对象 = 文件名 + 选择器（同一文件全文 + 区间不再显示成两行同名）。
+  const titleTarget = isRead
+    ? unwrapReadTitle((msg.title ?? '').replace(/^(?:edit|write|patch|modify|read)(?:\s*:\s*|\s+)/i, '').trim())
+    : '';
+  const target = isRead ? unwrapReadTitle(rawTarget) : rawTarget;
+  const targetSplit = isRead ? splitReadSelector(target) : { path: target };
+  const titleSplit = isRead ? splitReadSelector(titleTarget) : { path: titleTarget };
+  const cleanFile = targetSplit.path.split(/[\\/]/).pop() || targetSplit.path;
+  const selector = targetSplit.selector ?? titleSplit.selector;
+  const object = isRead && selector ? `${cleanFile}:${selector}` : cleanFile;
+  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return { verb, object };
   switch (msg.toolKind) {
     case 'read':
-      return { verb: 'Read', object: cleanFile };
+      return { verb: 'Read', object };
     case 'edit':
       return { verb: 'Edited', object: cleanFile };
     case 'write':

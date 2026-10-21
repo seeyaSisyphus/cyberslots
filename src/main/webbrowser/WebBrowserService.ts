@@ -44,6 +44,7 @@ import {
 } from './fileNavGuard';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { POPUP_TABSTRIP_H, resolvePopupBounds, type PopupDisplay } from './popupPlacement';
+import { popupViewBounds } from './popupOverlay';
 import { cssPxToDip } from '../windowPlacement';
 // 导航日志脱敏（契约 415「地址绝不进日志」的端到端兑现）：复用 browser use 的
 // 数据出口唯一真源 —— 敏感 query 参数打码（token/auth/secret…）、hash 剥除。
@@ -200,6 +201,9 @@ interface WebGroup {
    *  activateTab / tabClose / newTab 路径（挂载目标由本标志决定）。 */
   popped: boolean;
   popup: BrowserWindow | null;
+  /** 权限确认浮层正显示在 popup chrome 页上：期间页面 view 归零隐藏
+   *  （WebContentsView 恒在 chrome 页之上，HTML z-index 盖不住）。 */
+  popupOverlayOpen: boolean;
   sessionTitle?: string;
   /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
    *  did-create-window 入组、closed 摘除；destroyGroup 统一销毁防孤儿。 */
@@ -485,6 +489,8 @@ export class WebBrowserService {
       ...(perm === 'openExternal' ? { scheme, appName, url: externalURL } : {}),
     };
     if (g.popped && g.popup && !g.popup.isDestroyed()) {
+      // 弹出窗里页面 view 恒在 chrome 页之上：先归零隐藏，权限模态才可见。
+      this.setPopupOverlay(g, true);
       g.popup.webContents.send(IPC.webPermissionAsk, ask);
     } else {
       this.send(IPC.webPermissionAsk, ask);
@@ -510,7 +516,13 @@ export class WebBrowserService {
     const allow = decision === 'allow' || decision === 'always-allow';
     log.info('web.perm', 'permission settled', { sessionId: p.g.sessionId, key: p.memKey, decision });
     this.send(IPC.webPermissionAsk, null);
-    if (p.g.popup && !p.g.popup.isDestroyed()) p.g.popup.webContents.send(IPC.webPermissionAsk, null);
+    if (p.g.popup && !p.g.popup.isDestroyed()) {
+      p.g.popup.webContents.send(IPC.webPermissionAsk, null);
+      // 先送 clear 再恢复页面，模态离场瞬间不会闪回被页面盖住的一帧。
+      this.setPopupOverlay(p.g, false);
+    } else {
+      p.g.popupOverlayOpen = false;
+    }
     p.cb(allow);
   }
 
@@ -623,6 +635,7 @@ export class WebBrowserService {
       dockRect: null, dockCssRect: null, visible: false, narrowViewport: false,
       viewportPreset: this.cfg().viewportDefault,
       debugWatchWanted: false, popped: false, popup: null,
+      popupOverlayOpen: false,
       popupGuests: new Set(),
       permDecisions: new Map(),
     };
@@ -1721,8 +1734,18 @@ export class WebBrowserService {
     if (!popup || popup.isDestroyed() || !view) return;
     const b = popup.getContentBounds();
     const chrome = this.popupChromeDip(popup);
-    view.setBounds({ x: 0, y: chrome, width: b.width, height: Math.max(0, b.height - chrome) });
+    view.setBounds(popupViewBounds(b, chrome, g.popupOverlayOpen));
+    // 权限确认隐藏期间 applyViewport 会因 0×0 早退；恢复时由这里重放当前预设，
+    // 避免「隐藏期间改了缩放/视口，恢复后仍是旧模拟」的陈旧态。
+    this.applyViewport(g);
     this.maybeEmitAgentViewReady(g);
+  }
+
+  /** 权限确认浮层开/关：置标志并立即重排 popup 内页面 view（隐藏/恢复）。 */
+  private setPopupOverlay(g: WebGroup, open: boolean): void {
+    if (g.popupOverlayOpen === open) return;
+    g.popupOverlayOpen = open;
+    if (g.popped && g.popup && !g.popup.isDestroyed()) this.fitPopup(g);
   }
 
   /**
@@ -1755,6 +1778,8 @@ export class WebBrowserService {
     const tab = this.activeTab(g);
     const view = tab.view;
     if (g.popped || !view || !this.win || this.win.isDestroyed()) return;
+    // 新弹出的窗口不得继承上一次弹出期间的权限浮层隐藏态。
+    g.popupOverlayOpen = false;
     // 位置记忆 + 落位（§3.3）：返回矩形恒满足「顶部页签条可抓 + 尺寸落进工作区」——
     // 页签条是 titleBarStyle:'hidden' 下唯一的拖拽手柄，顶边出屏 = 窗口再也挪不动
     // （2026-09-17 实测：保存位置 y 为负时旧校验判「可见」原样复用，顶部悬空）；
@@ -1851,10 +1876,15 @@ export class WebBrowserService {
   /** 回嵌：view 迁回主窗归零待命，渲染层占位 div 复位后重新上报 bounds（closing=true = 由 popup 的 close 事件触发，窗口自身正在关闭无需再毁）。 */
   private popIn(g: WebGroup, closing = false): void {
     if (!g.popped) return;
+    // 权限确认仍挂在弹出窗上时回嵌：先按拒绝兑现（否则请求会一直挂到 60s
+    // 超时，模态也随 popup 一起消失）。
+    if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
     const popup = g.popup;
     const view = this.activeTab(g).view;
     g.popped = false;
     g.popup = null;
+    // 回嵌后不再有 popup chrome 上的权限浮层；防止下次弹出继承陈旧隐藏态。
+    g.popupOverlayOpen = false;
     if (view) {
       try { if (popup && !popup.isDestroyed()) popup.contentView.removeChildView(view); } catch { /* noop */ }
       if (this.win && !this.win.isDestroyed()) this.win.contentView.addChildView(view);

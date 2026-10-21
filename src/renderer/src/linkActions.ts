@@ -18,9 +18,10 @@ import {
   fileUrlFromPath,
   isBrowserDocumentPath,
   isBuiltinBrowserDocumentPath,
-  isPathInside,
+  isPathInsideAnyRoot,
   type LocalLinkTarget,
 } from '@shared/localLinks';
+import { sessionRootsOf } from '@shared/sessionRoots';
 import { translate, type MsgKey, type TParams } from './i18n';
 import { chooseAction } from './store/confirmStore';
 import { showToast } from './store/toastStore';
@@ -116,11 +117,13 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
   const target = input;
   const targetSessionId = sessionId ?? useChatStore.getState().activeSessionId ?? undefined;
   const meta = targetSessionId ? useChatStore.getState().sessions.find((m) => m.id === targetSessionId) : undefined;
-  const workCwd = meta && meta.chatMode === 'work' ? meta.cwd : null;
+  // 多根工作区：绝对路径的界内判定必须按**根集合**，不能只看 active cwd
+  // （否则点成员目录的绝对路径会误走 openExplorer 兜底）。
+  const roots = meta && meta.chatMode === 'work' ? sessionRootsOf(meta) : [];
   const absolute = ABS_PATH_RE.test(target.path);
-  const inside = workCwd ? isPathInside(target.path, workCwd) : false;
+  const inside = absolute && isPathInsideAnyRoot(target.path, roots);
   const openResolved = async (mode: 'internal' | 'external'): Promise<void> => {
-    if (mode === 'external' && absolute && (!workCwd || !inside)) {
+    if (mode === 'external' && absolute && (roots.length === 0 || !inside)) {
       openExternal(targetSessionId, target.path);
       return;
     }
@@ -128,7 +131,7 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
       report(undefined, 'fileLinkNoSession');
       return;
     }
-    if (!workCwd) {
+    if (roots.length === 0) {
       report(targetSessionId, 'fileLinkNotWorkMode');
       return;
     }
@@ -157,7 +160,7 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
     void openResolved('external');
     return;
   }
-  if (absolute && (!workCwd || !inside)) {
+  if (absolute && (roots.length === 0 || !inside)) {
     openExplorer(targetSessionId, target.path);
     return;
   }

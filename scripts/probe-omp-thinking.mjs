@@ -10,6 +10,10 @@
  *   node scripts/probe-omp-thinking.mjs            # 自动选档（当前档之外的最大档）
  *   node scripts/probe-omp-thinking.mjs --value max
  */
+ *
+ * ⚠ 历史探针（ACP 考古）：omp 的 ACP 适配器已从本程序移除，本脚本仅保留
+ *   上游协议事实的复现步骤作见；其 import/路径已指向共享件 ompShared，
+ *   运行前请自行核对当前代码结构。
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -29,7 +33,7 @@ const argVal = (flag) => {
   return i >= 0 ? process.argv[i + 1] : undefined;
 };
 
-/** 与 src/main/engine/omp/resolveOmp.ts 同序解析（OMP_BIN 可覆盖）。 */
+/** 与 src/main/engine/ompShared/resolveOmp.ts 同序解析（OMP_BIN 可覆盖）。 */
 function resolveOmp() {
   if (process.env.OMP_BIN) return { command: process.env.OMP_BIN, args: [] };
   const installer = process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'omp', 'omp.exe') : '';

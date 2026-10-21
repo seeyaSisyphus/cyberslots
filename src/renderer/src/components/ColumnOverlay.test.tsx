@@ -40,12 +40,14 @@ afterEach(async () => {
 
 describe('ColumnOverlay airspace 避让', () => {
   it('无宿主时渲染 fixed 全屏遮罩（原行为退化）', async () => {
-    const { container } = await mount(
+    await mount(
       <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
         <div>card</div>
       </ColumnOverlay>,
     );
-    const overlay = container.querySelector('div') as HTMLElement;
+    // 无宿主退化为 window 模式：portal 到 document.body（fixed 全屏）。
+    const overlay = document.querySelector('div.fixed.inset-0') as HTMLElement;
+    expect(overlay).not.toBeNull();
     expect(overlay.className).toContain('fixed');
     expect(overlay.className).toContain('inset-0');
     expect(overlay.className).toContain('z-40');
@@ -72,13 +74,13 @@ describe('ColumnOverlay airspace 避让', () => {
 
   it('onClick 透传到遮罩层（点空白关闭链路）', async () => {
     const onClick = vi.fn();
-    const { container } = await mount(
+    await mount(
       <ColumnOverlay onClick={onClick}>
         <div>card</div>
       </ColumnOverlay>,
     );
     act(() => {
-      (container.querySelector('div') as HTMLElement).click();
+      (document.querySelector('div.fixed.inset-0') as HTMLElement).click();
     });
     expect(onClick).toHaveBeenCalledOnce();
   });

@@ -165,7 +165,7 @@ function DatePanel({
 
   return (
     <>
-      <div className="fixed inset-0 z-10" onClick={onClose} />
+      <div data-airspace-safe="scheduled-view-overlay" className="fixed inset-0 z-10" onClick={onClose} />
       <div className="absolute bottom-8 left-0 z-20 w-60 rounded-xl border border-line bg-bg-panel p-2.5 shadow-lg">
         <div className="mb-1.5 flex items-center justify-between">
           <button

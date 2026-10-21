@@ -298,7 +298,7 @@ export interface RaceRoleMode {
 
 /**
  * Read-only mode per engine, mirroring the sidechat convention:
- * codex/opencode/omp/claude 用 planMode:true（只读沙箱/plan agent）；kimi 与
+ * codex/opencode/claude 用 planMode:true（只读沙箱/plan agent）；kimi 与
  * antigravity 没有可用的只读沙箱 —— 赛马无人值守跑长链路，泳道又没有审批
  * 操作区：kimi 用 `default`（手动审批）会永久挂起（审批死锁）；agy headless
  * 不带 --dangerously-skip-permissions 时工具调用被软拒，选手连文件都读不了，

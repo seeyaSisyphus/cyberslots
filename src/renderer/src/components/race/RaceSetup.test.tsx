@@ -17,7 +17,7 @@ const ENGINE_SNAPSHOT = {
   kimi: { exists: true, providers: [] },
   codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
   opencode: { installed: true },
-  omp: { installed: true },
+  'omp-rpc': { installed: true },
   antigravity: { installed: true },
   claude: { installed: true },
   dsh: { installed: true },
@@ -86,8 +86,8 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
   it('只读角色（如选手 A）可选 DSH 引擎，并渲染只读模式行（非下拉）', () => {
     renderSetup();
 
-    // 找到所有角色行的第一列 span
-    const spans = Array.from(container.querySelectorAll('span'));
+    // 找到所有角色行的第一列 span（RaceSetup 经 OverlaySurface portal 到 body）
+    const spans = Array.from(document.querySelectorAll('span'));
     const racerASpan = spans.find((s) => s.textContent?.trim() === '选手 A');
     expect(racerASpan).toBeDefined();
 
@@ -130,8 +130,8 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
   it('执行者（Builder）选 DSH 引擎时，独立展示模式下拉行', () => {
     renderSetup();
 
-    // 找到执行者角色行
-    const spans = Array.from(container.querySelectorAll('span'));
+    // 找到执行者角色行（portal 到 body）
+    const spans = Array.from(document.querySelectorAll('span'));
     const builderSpan = spans.find((s) => s.textContent?.trim() === '执行者');
     expect(builderSpan).toBeDefined();
 

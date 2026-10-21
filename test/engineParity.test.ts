@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -14,7 +17,8 @@ import {
   formatViolations,
   weakReason,
 } from './engineParity.guard';
-import { PARITY_ENGINES, type Cell, type Face } from './engineParity.matrix';
+import { ENGINE_PARITY_FACES, PARITY_ENGINES, type Cell, type Face } from './engineParity.matrix';
+import { ENGINE_CAPABILITIES } from '../src/shared/engineCapabilities';
 
 /**
  * 引擎接入门禁：矩阵（test/engineParity.matrix.ts）与源码逐面核对。
@@ -132,8 +136,8 @@ describe('engineParity 门禁自检（合成样本）', () => {
 
   it('五类违例全部会被拦，且正例零误报', () => {
     const file = '__selftest__/synthetic.ts';
-    __setSource(file, "const T = { kimi: 1, omp: 2 };\nconst ARR = ['kimi', 'omp'];\n");
-    const ENGINES = ['kimi', 'omp'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
+    __setSource(file, "const T = { kimi: 1, codex: 2 };\nconst ARR = ['kimi', 'codex'];\n");
+    const ENGINES = ['kimi', 'codex'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
     const faces = [
       { id: 'f.ok', kind: 'registry', consequence: 'x', probe: { kind: 'binding-object', file, binding: 'T' }, stage: 'P2' },
       { id: 'f.miss', kind: 'registry', consequence: '缺登记的后果', probe: { kind: 'binding-array', file, binding: 'ARR' }, stage: 'P2' },
@@ -144,15 +148,15 @@ describe('engineParity 门禁自检（合成样本）', () => {
     const R: Cell = { kind: 'registered' };
     const matrix: Record<string, Record<string, Cell>> = {
       // 正例：两格都 registered 且源码里都有 → 零违例
-      'f.ok': { kimi: R, omp: R },
+      'f.ok': { kimi: R, codex: R },
       // registered 但源码里没有 → FACE_UNREGISTERED
-      'f.miss': { kimi: { kind: 'registered' }, omp: { kind: 'registered' } },
+      'f.miss': { kimi: { kind: 'registered' }, codex: { kind: 'registered' } },
       // waived 但源码里有 → WAIVER_STALE
-      'f.stale': { kimi: { kind: 'waived', reason: '该引擎没有这一面，机制上不存在该通道' }, omp: R },
+      'f.stale': { kimi: { kind: 'waived', reason: '该引擎没有这一面，机制上不存在该通道' }, codex: R },
       // 探针找不到锚点 → PROBE_ERROR
-      'f.badprobe': { kimi: R, omp: R },
+      'f.badprobe': { kimi: R, codex: R },
       // 弱理由 → WEAK_REASON
-      'f.weak': { kimi: { kind: 'waived', reason: 'TODO' }, omp: { kind: 'legacy', fixTask: '' } },
+      'f.weak': { kimi: { kind: 'waived', reason: 'TODO' }, codex: { kind: 'legacy', fixTask: '' } },
     };
     const v = collectViolations({ faces, matrix, engines: ENGINES });
     const codes = v.map((x) => `${x.face}:${x.code}`).sort();
@@ -334,19 +338,21 @@ describe('engineParity 门禁假阴性回归', () => {
     expect(run(chain({ dropCodex: true }))).toContain('codex:FACE_UNREGISTERED');
   });
 
-  it("★ `'omp-rpc'` 不再被判成「omp 在场」（第 ④ 条须带后缀 `(?!-)`）", () => {
-    // 2026-10 新增 RPC 引擎后，引擎 id 之间出现了前缀包含关系（`'omp'` ⊂ `'omp-rpc'`）。
-    // 没有后缀约束时，`engine === 'omp-rpc'` 会**同时**判成 omp 与 omp-rpc 在场 ——
-    // 于是 omp 的合法 waived 格被判 WAIVER_STALE（实测 fallback.raceReadOnlyMode · omp）。
-    expect(collectEngineIdsFromText("engine === 'omp-rpc'")).toEqual(['omp-rpc']);
-    // 反向必须仍然成立：真提 omp 时两家都在场（前导约束不能松）。
-    expect(collectEngineIdsFromText("engine === 'omp' && flag")).toEqual(['omp']);
-    expect(collectEngineIdsFromText("const isOmp = true; const x = engines.omp;")).toEqual(['omp']);
+  it("★ 前缀包含引擎 id：`'omp-rpc'` 不得被判成「omp 在场」（第 ④ 条须带后缀 `(?!-)`）", () => {
+    // 2026-10 新增 RPC 引擎时引擎 id 之间出现了前缀包含关系（`'omp'` ⊂ `'omp-rpc'`）。
+    // 旧 ACP 引擎 `omp` 已移除、当前 PARITY_ENGINES 里不再有前缀对，故用**合成引擎集**
+    // 保留这条机制级回归（将来再出现 `x` ⊂ `x-y` 时仍能证明后缀约束生效）。
+    expect(collectEngineIdsFromText("engine === 'omp-rpc'", ['omp', 'omp-rpc'])).toEqual(['omp-rpc']);
+    // 已移除的 ACP 引擎 id 不再被认作在场（历史源码里出现也只算未知字面量）。
+    expect(collectEngineIdsFromText("engine === 'omp' && flag")).toEqual([]);
+    expect(collectEngineIdsFromText("const isOmp = true; const x = engines.omp;")).toEqual([]);
   });
 
   it('★ `renderComp(` 不再被判成「omp 在场」（第 ④ 条须带前导约束）', () => {
     // 源码里只有 `renderComp`（`Comp` 后缀）——不应该让 omp 的 registered 格通过
     const src = ['function renderComp(body: string) {', '  return body;', '}', 'const sysPromptHint = 1;'].join('\n');
+    // 直接对**合成引擎集**断言前导约束（`omp` 已移出 PARITY_ENGINES，默认集下这条会空转）。
+    expect(collectEngineIdsFromText(src, ['omp'])).toEqual([]);
     const file = '__selftest__/renderComp.ts';
     __setSource(file, src);
     const faces = [
@@ -426,5 +432,59 @@ describe('engineParity 显示层窗口/阈值同源', () => {
     const v = collectRenderWindowViolations({ declaration: decl, consumers: [] });
     expect(v.map((x) => x.code)).toEqual(['WINDOW_SOURCE_MISSING']);
     expect(v[0]!.detail).toContain('SUBAGENT_LONG_BODY_CHARS');
+  });
+});
+
+/**
+ * 引擎清单对账（堵「EngineId 加成员静默绕过全部对账」的已核实破口）。
+ *
+ * `collectReport` 只迭代手写 `PARITY_ENGINES`，**没有** observed-but-undeclared
+ * 反向检查；而 `test/` 不在任何 tsconfig include，`Record<EngineId, …>` 的编译期
+ * 穷举在测试面不触发。故新增 `EngineId` 成员若只改 `src/shared/types.ts` 与声明表、
+ * 忘了 `PARITY_ENGINES`，全部门禁照绿。本组把该清单与 `ENGINE_CAPABILITIES` 键集
+ * 做**集合对账**（后者带 `satisfies Record<CapabilityEngineId, …>` 且在 tsconfig
+ * 覆盖的 `src/shared` 内）。
+ */
+describe('engineParity 引擎清单对账', () => {
+  /** 手写清单相对声明表的双向差集。 */
+  function parityEngineDiff(engines: readonly string[]): { undeclared: string[]; unlisted: string[] } {
+    const declared = Object.keys(ENGINE_CAPABILITIES);
+    return {
+      undeclared: engines.filter((e) => !declared.includes(e)),
+      unlisted: declared.filter((e) => !engines.includes(e)),
+    };
+  }
+
+  it('★ PARITY_ENGINES ≡ Object.keys(ENGINE_CAPABILITIES)（双向差集为空）', () => {
+    expect(parityEngineDiff(PARITY_ENGINES)).toEqual({ undeclared: [], unlisted: [] });
+  });
+
+  it('★ 可失败性自检：给 PARITY_ENGINES 注假引擎 → 对账必须非空', () => {
+    // 证明上一条不是恒真：多一个未声明引擎 / 少一个已声明引擎都必须被抓出。
+    const withFake = [...PARITY_ENGINES, 'fakeengine'];
+    expect(parityEngineDiff(withFake).undeclared).toEqual(['fakeengine']);
+    const missingDsh = PARITY_ENGINES.filter((e) => e !== 'dsh');
+    expect(parityEngineDiff(missingDsh).unlisted).toEqual(['dsh']);
+  });
+
+  it('★ NATIVE_SLASH_ENGINES 显式豁免：绑定仍恰好三家，且 registry.nativeSlash 探针指向不变', () => {
+    // 本集合是「引擎自解析斜杠原文」的透传短路，与能力表 nativeSlashCommand 面正交
+    // （刻意不建第三份 face 真源）。故用「绑定值 + 矩阵探针」双钉死：任何一边漂移即红。
+    const src = readFileSync(join(process.cwd(), 'src/main/slash/slashService.ts'), 'utf8');
+    expect(extractArrayItems(src, 'NATIVE_SLASH_ENGINES')).toEqual(['claude', 'kimi', 'omp-rpc']);
+    // 可失败性自检：漏一家的合成绑定必须与三家清单不等（证明抽取/断言不是恒真）。
+    const synthetic = "const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi']);";
+    expect(extractArrayItems(synthetic, 'NATIVE_SLASH_ENGINES')).not.toEqual([
+      'claude',
+      'kimi',
+      'omp-rpc',
+    ]);
+    const face = ENGINE_PARITY_FACES.find((f) => f.id === 'registry.nativeSlash');
+    expect(face, 'registry.nativeSlash 面被改名/删除').toBeTruthy();
+    expect(face!.probe).toEqual({
+      kind: 'binding-array',
+      file: 'src/main/slash/slashService.ts',
+      binding: 'NATIVE_SLASH_ENGINES',
+    });
   });
 });

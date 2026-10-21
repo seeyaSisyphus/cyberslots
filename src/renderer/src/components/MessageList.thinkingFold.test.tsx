@@ -448,3 +448,37 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
   });
 });
 
+
+/** 终态任务链外层 Worked for（多阶段自动任务）桌面渲染回归。 */
+describe('MessageList 终态任务链外层折叠', () => {
+  const raw = (id: string, kind: string, turnId: number, extra: Record<string, unknown> = {}): UnifiedMessage =>
+    ({ id, kind, turnId, createdAt: 1000, ...extra }) as UnifiedMessage;
+  const stage = (turnId: number, pending: boolean): UnifiedMessage[] => [
+    raw(`h${turnId}`, 'thinking', turnId, { text: `想${turnId}`, streaming: false }),
+    raw(`k${turnId}`, 'tool_call', turnId, { toolCallId: `k${turnId}`, title: 'read /p/a.ts', toolKind: 'read', toolName: 'read', status: 'completed' }),
+    raw(`t${turnId}`, 'text', turnId, { text: `阶段 ${turnId} 汇报` }),
+    raw(`e${turnId}`, 'turn_end', turnId, { stopReason: 'background', backgroundKind: 'task', backgroundPending: pending, durationMs: turnId * 1000 }),
+  ];
+
+  it('终态后只留一条外层 Worked for；展开后各阶段内层 Worked for 均可见', async () => {
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: {
+        turnUsageCosts: async () => [{ messageId: 'e1', cost: 0.12, currency: 'usd' }],
+      },
+    });
+    const messages: UnifiedMessage[] = [
+      user('u1', 1),
+      ...stage(1, true),
+      ...stage(2, false),
+    ];
+    const { container } = await mount(<MessageList sessionId="s1" messages={messages} />);
+    await act(async () => {});
+    expect(countText(container.textContent ?? '', 'Worked for')).toBe(1);
+    clickButtonWithText(container, 'Worked for');
+    expect(countText(container.textContent ?? '', 'Worked for')).toBe(3); // 外层 + 两个阶段
+    // 最终交付正文在外层之外恒定可见；中间阶段统计行仍保留费用（P1 回归）。
+    expect(container.textContent).toContain('阶段 2 汇报');
+    expect(container.textContent).toContain('$0.12');
+  });
+});

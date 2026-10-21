@@ -63,10 +63,10 @@ describe('collapsePlanDocsPerTurn', () => {
 });
 
 describe('planStreamsAsText', () => {
-  it('kimi / claude / omp / codex 有专属计划通道（计划文件+评审或原生 Plan item），正文流不做 planDoc 提升', () => {
+  it('kimi / claude / omp-rpc / codex 有专属计划通道（计划文件+评审或原生 Plan item），正文流不做 planDoc 提升', () => {
     expect(planStreamsAsText('kimi')).toBe(false);
     expect(planStreamsAsText('claude')).toBe(false);
-    expect(planStreamsAsText('omp')).toBe(false);
+    expect(planStreamsAsText('omp-rpc')).toBe(false);
     // codex 已接原生协作 Plan 模式（collaborationMode → <proposed_plan> → Plan item → plan.document），
     // 普通长正文（无 <proposed_plan>）不得再被启发式提升为计划卡。
     expect(planStreamsAsText('codex')).toBe(false);

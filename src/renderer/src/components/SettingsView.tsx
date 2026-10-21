@@ -19,6 +19,7 @@ import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remo
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
 import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
+import { useAirspaceLayer } from '../store/airspaceStore';
 import { useRaceStore } from '../store/raceStore';
 import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, translate, useLang, useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
@@ -42,6 +43,7 @@ import { MOTION_MODAL } from '../lib/motionTokens';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
+import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
 import { VisionSection } from './SettingsVision';
 import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
@@ -376,6 +378,8 @@ export default function SettingsView(): JSX.Element | null {
     return () => window.cancelAnimationFrame(frame);
   }, [open, category, settingsQuery, settings]);
   const { mounted, stage } = useOverlayTransition(open);
+  // airspace：整页设置视图会盖住 dock「网页」原生 view；view 类 reason 不渲染提示。
+  useAirspaceLayer(mounted && !!settings, 'view', 'view.settings');
 
   if (!mounted || !settings) return null;
 
@@ -597,7 +601,7 @@ export default function SettingsView(): JSX.Element | null {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[20px] bg-bg shadow-sm">
         {/* overflow-anchor:none — 引擎卡片「模型展示」列表向下展开时，Chromium 滚动
             锚定可能选中展开区下方的元素做补偿（scrollTop 上调），把鼠标点击的
-            provider 组头往上推（opencode 卡实测、omp 卡因锚点落点不同无此现象）。
+            provider 组头往上推（opencode 卡实测、omp-rpc 卡因锚点落点不同无此现象）。
             关掉锚定后展开只向下生长，点击行位置稳定。 */}
         <FadeScroll
           from="main"
@@ -2148,7 +2152,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
           全屏透明遮罩点击关闭 + Esc 关闭。 */}
       {conflict && createPortal(
         <>
-          <div className="fixed inset-0 z-50" onClick={() => setConflict(null)} />
+          <div data-airspace-safe="settings-view-overlay" className="fixed inset-0 z-50" onClick={() => setConflict(null)} />
           <div
             className="fixed z-50 w-72 rounded-xl border border-line bg-bg-panel p-3 shadow-2xl"
             style={{
@@ -2215,6 +2219,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
       {/* 新增费率弹窗 */}
       {addTransition.mounted && createPortal(
         <div
+          data-airspace-safe="settings-view-overlay"
           className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${addTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
         >
           <div
@@ -2797,7 +2802,7 @@ function DataDirCard(): JSX.Element {
       </div>
       {changed && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirRestart')}</div>}
       {mounted && (migInfo || migDone) && (
-        <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+        <div data-airspace-safe="settings-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
           <div
             className={`w-[440px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
           >
@@ -3195,10 +3200,8 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
         return { installed: snap.kimi.exists, version: snap.kimi.version };
       case 'opencode':
         return { installed: snap.opencode.installed, version: snap.opencode.version };
-      case 'omp':
-      // omp-rpc 与 omp 同一二进制 → 安装态/版本取同一份快照（readEngineConfigs 未单开段）。
       case 'omp-rpc':
-        return { installed: snap.omp.installed, version: snap.omp.version };
+        return { installed: snap['omp-rpc'].installed, version: snap['omp-rpc'].version };
       case 'antigravity':
         return { installed: snap.antigravity.installed, version: snap.antigravity.version };
       case 'claude':
@@ -3294,6 +3297,13 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
   );
 }
 
+/** 子代理卡映射表：能力级别 → 卡片渲染器（表驱动，禁止再写逐引擎分支）。
+ *  新增 unified 级引擎须先提供专属卡并登记进 SUBAGENT_CAPABILITIES。 */
+const SUBAGENT_CARD: Partial<Record<SubagentCapabilityLevel, (engine: EngineId) => JSX.Element>> = {
+  'per-role': (engine) => <SubagentRolesCard engine={engine} />,
+  unified: () => <KimiSubagentCard />,
+};
+
 // 每引擎一个子页：只读展示 CLI 自己的配置（本程序永不写入）+ 该引擎的
 // 兼容性诊断。未安装时卡片自带安装指引（导航只置灰不禁点）。
 
@@ -3314,8 +3324,8 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
     setReloadBusy(true);
     // 显式点击刷新 → force 跳过主进程短 TTL 缓存，确保改完配置立刻可见。
     const jobs: Promise<unknown>[] = [refreshEngineConfigs(true).then(setSnap)];
-    // omp-rpc 与 omp 共用同一份目录（同二进制、同 `omp models --json`）→ 同一次强制重拉。
-    if (forceCatalog && (engine === 'omp' || engine === 'omp-rpc')) jobs.push(loadOmpCatalog(true));
+    // omp-rpc 使用 oh-my-pi 的 `omp models --json` 目录 → 同一次强制重拉。
+    if (forceCatalog && engine === 'omp-rpc') jobs.push(loadOmpCatalog(true));
     if (forceCatalog && engine === 'opencode') jobs.push(loadOpencodeCatalog(true));
     if (forceCatalog && engine === 'dsh') jobs.push(loadDshCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
@@ -3333,6 +3343,9 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
     );
   }
 
+  // 子代理卡映射表驱动（能力级别单一真源）；未注册能力的引擎（dsh/antigravity）不渲染。
+  const subagentCard = SUBAGENT_CARD[subagentCapability(engine)?.level ?? 'none'];
+
   return (
     <div className="space-y-5">
       <div className="flex items-start gap-2 rounded-xl border border-line bg-bg-panel px-4 py-3">
@@ -3347,11 +3360,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
       {/* 本程序侧每引擎新会话默认（模型/思考深度）— antigravity 分支已提前返回，
        *  其默认模型在账号专页设置。 */}
       <EngineDefaultsCard engine={engine} />
-        {engine === 'claude' && <SubagentRolesCard engine={engine} />}
-        {engine === 'opencode' && <SubagentRolesCard engine={engine} />}
-        {engine === 'codex' && <SubagentRolesCard engine={engine} />}
-        {(engine === 'omp' || engine === 'omp-rpc') && <SubagentRolesCard engine={engine} />}
-        {engine === 'kimi' && <KimiSubagentCard />}
+      {subagentCard?.(engine)}
 
       {!snap ? (
         <div className="flex flex-col items-center gap-2 py-8 text-ui text-ink-faint">
@@ -3364,7 +3373,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
           {engine === 'codex' && <CodexConfigCard snap={snap.codex} />}
           {engine === 'kimi' && <KimiConfigCard snap={snap.kimi} />}
           {engine === 'opencode' && <OpencodeConfigCard snap={snap.opencode} />}
-          {(engine === 'omp' || engine === 'omp-rpc') && <OmpConfigCard engine={engine} snap={snap.omp} />}
+          {engine === 'omp-rpc' && <OmpConfigCard snap={snap['omp-rpc']} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
           {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
         </>
@@ -3381,7 +3390,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
  * 「系统提示词注入方式」说明的 i18n key —— **与主进程真注入面逐引擎对齐**
  * （真源 `src/main/engine/systemPromptSeed.ts` 的 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`）：
  *   · codex 走 developer 消息（`-c developer_instructions`）；
- *   · claude / omp 真追加 `--append-system-prompt`；
+ *   · claude / omp-rpc 真追加 `--append-system-prompt`；
  *   · kimi / opencode / **dsh** 无真注入面 → 随首条用户消息（contextSeed）。
  *
  * 尾支（`engineSystemPromptAppend` = 「真追加」）**只对确有此面的引擎成立**：dsh 曾落到
@@ -3684,20 +3693,15 @@ function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): JSX.Ele
   );
 }
 
-/** omp (Oh My Pi) 区块 — 无 provider 管理，凭据/模型完全委托 omp 自身（~/.omp，
- *  终端运行 `omp` 登录）。展示安装/版本（pin 基线 17.1.8，越线提示契约
- *  风险）与目录加载；并常驻两条行为提示：子代理免审批、魔法关键词。 */
+/** omp-rpc (Oh My Pi RPC) 区块 — 无 provider 管理，凭据/模型完全委托 oh-my-pi
+ *  自身（~/.omp，终端运行 `omp` 登录）。展示安装/版本（pin 基线 17.1.8，越线提示
+ *  契约风险）与目录加载；并常驻两条行为提示：子代理免审批、魔法关键词。 */
 const OMP_PINNED_VERSION = '17.1.8';
 
-/** omp 家族（ACP 的 omp 与 RPC 的 omp-rpc）配置卡：两者共享同一二进制、同一
- *  `~/.omp` 配置与同一份 `omp models --json` 目录，故**只有两处按引擎分叉**
- *  —— 卡片标题与模型展示管理的黑名单（各自独立互不套用）。其余（pin 版本、
- *  目录拉取与缓存、CLI 提示文案、`~/.omp/agent` 状态、目录计数/重拉）刻意共享：
- *  分叉反而是错（会把同一份事实说成两样）。
+/** omp-rpc 配置卡：`~/.omp` 配置与 `omp models --json` 目录。
  *
- *  导出供单测（`SettingsView.ompRpcVisibility.test.tsx`）：标题/黑名单分派是
- *  「omp-rpc 被静默当成 omp」这类缺陷的唯一暴露面，必须在组件层可测。 */
-export function OmpConfigCard({ engine, snap }: { engine: 'omp' | 'omp-rpc'; snap: OmpConfigSnapshot }): JSX.Element {
+ *  导出供单测（`SettingsView.ompRpcVisibility.test.tsx`）。 */
+export function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
   const t = useT();
   const catalog = useChatStore((s) => s.ompCatalog);
   const loadCatalog = useChatStore((s) => s.loadOmpCatalog);
@@ -3715,7 +3719,7 @@ export function OmpConfigCard({ engine, snap }: { engine: 'omp' | 'omp-rpc'; sna
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
-        <span className="text-[13px] font-semibold">{ENGINE_LABELS[engine]}</span>
+        <span className="text-[13px] font-semibold">{ENGINE_LABELS['omp-rpc']}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={snap.configPath}>
           {snap.configPath ?? ''}
         </span>
@@ -3758,7 +3762,7 @@ export function OmpConfigCard({ engine, snap }: { engine: 'omp' | 'omp-rpc'; sna
                     {t('ompRefetch')}
                   </button>
                 </div>
-                <OmpModelVisibility engine={engine} catalog={catalog} />
+                <OmpModelVisibility catalog={catalog} />
               </>
             )
           ) : (
@@ -4615,14 +4619,13 @@ function OpencodeModelVisibility({ catalog }: { catalog: OpencodeCatalog }): JSX
   );
 }
 
-/** omp 家族的模型展示管理 — 与 opencode 同款 UI；黑名单按引擎分派：
- *  omp → `ompHiddenModels`、omp-rpc → `ompRpcHiddenModels`（**两份独立、互不套用**）。
+/** omp-rpc 的模型展示管理 — 与 opencode 同款 UI；黑名单为 `ompRpcHiddenModels`。
  *  只影响本程序内的选择器/赛马配置，不限制引擎实际可用模型。
  *
- *  导出供单测：分派错了就是「在 A 栏隐藏、B 栏跟着变」的静默耦合。 */
-export function OmpModelVisibility({ engine, catalog }: { engine: 'omp' | 'omp-rpc'; catalog: OmpCatalog }): JSX.Element {
+ *  导出供单测。 */
+export function OmpModelVisibility({ catalog }: { catalog: OmpCatalog }): JSX.Element {
   const t = useT();
-  const hiddenList = useChatStore((s) => s.settings?.[engine === 'omp' ? 'ompHiddenModels' : 'ompRpcHiddenModels']);
+  const hiddenList = useChatStore((s) => s.settings?.ompRpcHiddenModels);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const rows = useMemo(
     () =>
@@ -4639,8 +4642,8 @@ export function OmpModelVisibility({ engine, catalog }: { engine: 'omp' | 'omp-r
     <ModelVisibility
       rows={rows}
       hiddenList={hiddenList}
-      hint={t(engine === 'omp' ? 'ompHideHint' : 'ompRpcHideHint')}
-      onPersist={(delta) => void saveSettings(engine === 'omp' ? { ompHiddenModelsDelta: delta } : { ompRpcHiddenModelsDelta: delta })}
+      hint={t('ompRpcHideHint')}
+      onPersist={(delta) => void saveSettings({ ompRpcHiddenModelsDelta: delta })}
     />
   );
 }

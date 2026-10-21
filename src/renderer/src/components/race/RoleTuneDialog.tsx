@@ -100,7 +100,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
 
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失未保存的调校草稿） */
-    <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <div data-airspace-safe="race-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         onClick={(e) => e.stopPropagation()}
         className={`w-[620px] rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}

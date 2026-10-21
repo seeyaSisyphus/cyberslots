@@ -14,7 +14,7 @@
  * footer 分区并入「⋯」菜单（见 Sidebar）。
  */
 
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import { ExternalLink, Folder } from 'lucide-react';
 
 import type { OpenTarget } from '@shared/ipc';
@@ -23,8 +23,8 @@ import { needsDetect, OPEN_TARGETS, type OpenerIconComponent } from './openTarge
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
-import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 import { Tip } from './Tip';
+import PopoverSurface from './PopoverSurface';
 
 /**
  * 菜单主体：工具 × 文件夹。单文件夹平铺工具；多文件夹按文件夹分组，
@@ -101,21 +101,13 @@ export function OpenInList({ folders, onPick }: { folders: string[]; onPick?: ()
 /** ChatView 图标 rail 的「用外部程序打开」按钮；菜单向左弹出。 */
 export default function OpenInRail({ folders, active }: { folders: string[]; active?: boolean }): JSX.Element | null {
   const t = useT();
-  // airspace：菜单向左展开会盖住 dock「网页」原生 view 区域，走计数开关
-  // 让 WebBrowserPanel 在打开期间隐藏网页（useAirspaceMenu 详见其文件头）。
-  const [open, setOpen] = useAirspaceMenu();
+  // airspace：菜单向左展开可能伸进 dock「网页」原生 view 区域；PopoverSurface
+  // 只在矩形真实相交时登记 popover reason（airspace 统一契约）。Esc 仍由本组件负责。
+  const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   useEscClose(open, () => setOpen(false));
 
   if (folders.length === 0) return null;
-
-  // 下拉锚点：rail 在最右列且外层 overflow-clip，absolute 会被裁切；
-  // fixed 的包含块是视口，向左展开（right 贴 rail 左缘）。
-  const dropStyle = (): React.CSSProperties => {
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    return { position: 'fixed', top: r.top, right: Math.max(8, window.innerWidth - r.left + 6) };
-  };
 
   const isMulti = folders.length > 1;
 
@@ -133,24 +125,27 @@ export default function OpenInRail({ folders, active }: { folders: string[]; act
           <ExternalLink size={16} />
         </button>
       </Tip>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div
-            style={dropStyle()}
-            className={`pop-in z-20 max-h-[70vh] overflow-y-auto rounded-2xl border border-line/70 bg-bg-input p-1.5 shadow-2xl ${
-              isMulti ? 'min-w-[320px] max-w-[380px]' : 'min-w-48'
-            }`}
-          >
-            {isMulti && (
-              <div className="mb-1 border-b border-line/40 px-2.5 pb-1.5 pt-1 text-[11px] font-medium tracking-wide text-ink-faint">
-                {t('railOpenIn')}
-              </div>
-            )}
-            <OpenInList folders={folders} onPick={() => setOpen(false)} />
+      <PopoverSurface
+        open={open}
+        anchorRef={btnRef}
+        align="left-end"
+        gap={6}
+        z="z-20"
+        backdropZ="z-10"
+        animated={false}
+        onDismiss={() => setOpen(false)}
+        source="rail.openIn"
+        className={`pop-in max-h-[70vh] overflow-y-auto rounded-2xl border border-line/70 bg-bg-input p-1.5 shadow-2xl ${
+          isMulti ? 'min-w-[320px] max-w-[380px]' : 'min-w-48'
+        }`}
+      >
+        {isMulti && (
+          <div className="mb-1 border-b border-line/40 px-2.5 pb-1.5 pt-1 text-[11px] font-medium tracking-wide text-ink-faint">
+            {t('railOpenIn')}
           </div>
-        </>
-      )}
+        )}
+        <OpenInList folders={folders} onPick={() => setOpen(false)} />
+      </PopoverSurface>
     </div>
   );
 }

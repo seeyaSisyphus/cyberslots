@@ -51,7 +51,7 @@ const TARGET_META: SessionMeta = {
 const roots: Root[] = [];
 let forkEngine: ReturnType<typeof vi.fn>;
 
-async function mount(ui: React.ReactElement): Promise<HTMLDivElement> {
+async function mount(ui: React.ReactElement): Promise<HTMLElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -59,7 +59,9 @@ async function mount(ui: React.ReactElement): Promise<HTMLDivElement> {
   await act(async () => {
     root.render(ui);
   });
-  return container;
+  // DialogFrame 经 OverlaySurface window 模式 portal 到 document.body；
+  // 返回 body 作为查询根，避免测试把「已 portal」误判成「未渲染」。
+  return document.body;
 }
 
 /** 按可见文字找按钮（决策框只有两个按钮，文案即身份）。 */

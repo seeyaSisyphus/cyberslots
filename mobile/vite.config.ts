@@ -8,6 +8,10 @@ import react from '@vitejs/plugin-react';
 // 平台无关纯逻辑（如会话家族时间戳推导）单一实现放桌面 src/shared，移动端经
 // `@shared/*` 别名复用，禁止再抄一份副本（构建期由 Vite 打包进产物，运行时无跨端依赖）。
 const SHARED_DIR = fileURLToPath(new URL('../src/shared', import.meta.url));
+// 跨端共享表现层（与 src/shared 平级）：组件从仓库根解析，故必须 dedupe
+// react/react-dom/lucide-react —— 否则共享组件拿根 node_modules 的 React、
+// 移动端拿 mobile/node_modules 的 React，两份实例 → invalid hook call。
+const SHARED_UI_DIR = fileURLToPath(new URL('../src/shared-ui', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 /** 构建期预压缩：为 Caddy `file_server { precompressed br gzip }` 生成 .br/.gz 静态副本。
@@ -58,7 +62,13 @@ function versionPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [react(), versionPlugin(), precompress('dist')],
-  resolve: { alias: { '@shared': SHARED_DIR } },
+  resolve: {
+    alias: { '@shared': SHARED_DIR, '@shared-ui': SHARED_UI_DIR },
+    // 共享组件与移动端各持一份 react/react-dom 副本时会出现双实例（invalid hook
+    // call / 状态不更新）；dedupe 强制单例解析。lucide-react 同因（图标组件内部
+    // 也 import react）。
+    dedupe: ['react', 'react-dom', 'lucide-react'],
+  },
   // dev server 默认只允许项目根内的文件；共享实现位于上一级仓库根的 src/shared。
   server: { fs: { allow: [REPO_ROOT] } },
   base: './',

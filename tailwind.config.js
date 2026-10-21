@@ -14,7 +14,12 @@ const withAlpha = (variable) => ({ opacityValue }) => {
 };
 
 export default {
-  content: ['./src/renderer/index.html', './src/renderer/src/**/*.{ts,tsx}'],
+  content: [
+    './src/renderer/index.html',
+    './src/renderer/src/**/*.{ts,tsx}',
+    // 跨端共享表现层（类名在共享组件源码里，Tailwind 必须扫到才会生成）
+    './src/shared-ui/**/*.{ts,tsx}',
+  ],
   darkMode: ['selector', '[data-mode="dark"]'],
   theme: {
     extend: {

@@ -17,8 +17,8 @@
  *
  * **同构**（2026-10-09 收口）：展开区的**信息结构**与桌面 `TowerRail` 逐项对齐 ——
  * 「任务 / 成员 / 评审闸门」三个分组各有标题 + 计数胶囊，任务行带 `已完成/总数`
- * 进度与 blocker，成员行带存活/死亡标记与归属，收件箱与发现并列，底部有快照
- * **新鲜度**标注（「数据截至 X 前 · 展开即刷新」，1s 走针），动作行**右对齐 + 中性色**。
+ * 进度与 blocker，成员行带存活/死亡标记与归属，收件箱与发现并列，底栏**单行**
+ * 承载快照新鲜度（「最后同步 HH:MM」+ 可点的刷新按钮）与右对齐动作。
  * 判据/计数/文案映射仍全部来自 `@shared/towerRail`（契约 24），两端不各写一份。
  *
  * **动作能力也对齐**（2026-10-09 用户裁定「开关收尾手机也要」）：开塔 / 关塔 /
@@ -37,8 +37,8 @@
  * 居中图标槽 + gap-1.5，整行点按展开，左滑隐藏（SwipeRail）。
  */
 
-import { useEffect, useState, type ReactNode } from 'react';
-import { ChevronRight, X } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import { ChevronRight, RefreshCw, X } from 'lucide-react';
 
 import {
   buildTowerRailView,
@@ -46,12 +46,14 @@ import {
   rosterUnexpectedDeath,
   towerDegradeKey,
   towerDegradeReason,
-  towerSnapshotAgeMs,
+  towerMissionStatusKey,
+  towerReviewMergeKey,
+  towerReviewStatusKey,
+  towerRosterKindKey,
   towerStatusEmoji,
   towerStatusSegments,
 } from '@shared/towerRail';
-import { fmtDurationShort } from '@shared/format';
-import { sameDay, two } from '@shared/dates';
+import { stampLabel } from '@shared/dates';
 import type { RemoteTowerInboxView, RemoteTowerSnapshot } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
@@ -85,6 +87,7 @@ export function TowerPill({
   separator = false,
   onReport,
   onTeardown,
+  onRefresh,
   onLoadInbox,
 }: {
   sessionId: string;
@@ -95,6 +98,11 @@ export function TowerPill({
   /** 汇报动作（只读语义：让塔自报状态）。由宿主页注入 —— 保持本组件无副作用、
    *  不直接依赖 RPC 客户端（与 ShadowGitPill / ContextOverflowPill 同风格）。 */
   onReport?: () => void;
+  /** 手动刷新塔看板（重读 `.tower/comms/state.json`）。由宿主注入 ——
+   *  与 onReport / onLoadInbox 同风格，本组件不直接依赖 RPC 客户端。
+   *  **必须在返回前把新快照落进 runtime**：主进程只在实质变化时推事件，
+   *  无变化时没有事件到达，调用方不回写就「点了没反应」（年龄也不归零）。 */
+  onRefresh?: () => Promise<void>;
   /** 收尾（让塔拆各任务检出目录）：与「汇报」同一条自然语言投递路径，由宿主注入。
    *  **开关塔不在这里** —— 行条只在塔**已开启**时渲染（`@shared/towerRail` 的
    *  可见性判定），开塔入口必须另有一处常驻可达面：手机端在 ＋ 菜单的 `TowerSwitch`
@@ -118,17 +126,9 @@ export function TowerPill({
   // **只读**：宿主注入的 loader 不推进引擎的已读水位线。
   const [inboxOpen, setInboxOpen] = useState(false);
   const [inbox, setInbox] = useState<RemoteTowerInboxView | null>(null);
-  // 快照年龄走针（与桌面 TowerRail 同口径）：渲染期取一次 Date.now() 会永久冻结，
-  // 要等下次无关重渲染才诈尸跳变 —— 那正是「把快照当实时」的假读数，本组件头注释
-  // 明令禁止。**必须在任何 early return 之前**（hook 无条件顶层执行，
-  // `scripts/hooks-guard.mjs` 硬拦；2026-10-07 TowerRail 短路 hook 事故即此类）。
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  const hasAge = snapshot?.status === 'ok';
-  useEffect(() => {
-    if (!hasAge) return;
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [hasAge]);
+  // 手动刷新在途（按钮转圈）。**必须在任何 early return 之前**（hooks-guard 硬拦）。
+  const [refreshing, setRefreshing] = useState(false);
+  const showToast = useRemoteStore((s) => s.showToast);
 
   const active = tower === true;
   const view = buildTowerRailView({ active, snapshot, runningMembers });
@@ -144,8 +144,9 @@ export function TowerPill({
   const degrade = towerDegradeReason(snapshot);
   const counts = view.counts;
   const segments = towerStatusSegments(counts);
-  // 年龄用走针读数（不是渲染期一次性 Date.now()）。
-  const ageMs = towerSnapshotAgeMs(snapshot, nowTick);
+  // 精确时间点（不是相对年龄）：相对时间没有主语，用户会读成「任务跑了 10 分钟」，
+  // 且每秒变化会把整块看板拖着每秒重渲染。跨日自动补 `MM-DD`。
+  const stamp = snapshot?.status === 'ok' ? stampLabel(snapshot.readAt) : null;
   // 塔忙（有成员在跑）→ 收尾禁用：与桌面同判据（投递式写操作会与塔正在做的事打架）。
   const towerBusy = view.runningMembers > 0;
 
@@ -156,6 +157,17 @@ export function TowerPill({
       dismiss(sessionId, signature);
       setDismissingSig(null);
     }, 210);
+  };
+
+  /** 手动刷新（底栏按钮）：重读 state.json 并把新快照落进 runtime。
+   *  失败必须出声 —— 静默失败会让用户以为「数据本来就没变」。 */
+  const handleRefresh = (): void => {
+    if (!onRefresh || refreshing) return;
+    haptics.impact('light');
+    setRefreshing(true);
+    void onRefresh()
+      .catch(() => showToast(t('failed')))
+      .finally(() => setRefreshing(false));
   };
 
   return (
@@ -219,176 +231,220 @@ export function TowerPill({
         <div className={`collapsible ${open ? 'open' : ''}`}>
           <div>
             <div className="px-3 pb-1.5 pl-[38px] text-[11px] leading-5">
-              {degrade ? (
-                <div>{t(towerDegradeKey(degrade))}</div>
-              ) : !view.hasBoard ? (
-                <div>{t('towerRailNoBoard')}</div>
-              ) : (
-                <div className="space-y-2">
-                  {/* ---- 任务（分组标题 + 计数胶囊 + 逐任务进度）---- */}
-                  {/* 任务列表**不设上限**：塔的 mission 表就是它的全貌，截断只会让
-                      「我该做什么」看不全（2026-10-09 用户裁定「别自己给自己设限制」）。
-                      展开区本身可滚动，长列表交给滚动而不是隐藏。 */}
-                  <TowerSection title={t('towerSectionMissions')} n={counts.total}>
-                    {snapshot?.missions.map((m) => (
-                      <div key={m.id}>
-                        {/* ⚠ 基线对齐（**不是** `items-center`）：本行混了等宽（id/进度）
-                            与无衬线（标题/状态）两种字体，ascent/descent 比例不同 ——
-                            固定行高 + 居中只对齐**行盒**，基线仍差约 2px（桌面同型缺陷，
-                            2026-10-09 用户实拍）。表情槽保留 `self-center` 做光学居中。 */}
-                        <div className="flex items-baseline gap-1.5">
-                          <span className="w-3.5 shrink-0 text-center">{towerStatusEmoji(m.status)}</span>
-                          <span className="w-6 shrink-0 font-mono text-[10.5px]">{m.id}</span>
-                          <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink)' }}>
-                            {m.title}
-                          </span>
-                          {/* 任务进度：与桌面同口径 —— 只在真有任务清单时出，不编造 0/0。 */}
-                          {m.tasksTotal > 0 && (
-                            <span className="shrink-0 font-mono text-[10.5px] tabular-nums">
-                              {m.tasksDone}/{m.tasksTotal}
-                            </span>
-                          )}
-                          <span className="w-[52px] shrink-0 truncate text-right text-[10.5px]">{m.status}</span>
-                        </div>
-                        {/* blocker 是**唯一需要人介入**的信号（塔自己解不开才会记它）：
-                            只显「🔴 blocked」而不说卡在哪，看板就答不了「我该做什么」。 */}
-                        {m.blocker && (
-                          <div className="flex items-start gap-1.5 pl-[26px]">
-                            <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--warn)' }}>
-                              {m.blockerCount > 1 ? t('towerBlockerMore', { n: m.blockerCount }) : t('towerBlocker')}
-                            </span>
-                            <span className="min-w-0 flex-1 truncate text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
-                              {m.blocker}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </TowerSection>
-
-                  {/* ---- 成员 ---- */}
-                  {snapshot && snapshot.roster.length > 0 && (
-                    <TowerSection title={t('towerSectionRoster')} n={snapshot.roster.length}>
-                      {snapshot.roster.map((r) => {
-                        const unexpected = rosterUnexpectedDeath(r);
-                        // 同任务行：等宽 + 无衬线混排走基线对齐。
+              {/* 看板**限高滚动**（底栏刻意留在滚动区之外，恒可达）。
+                  塔的看板是不设上限的列表（任务/成员/评审闸门都不截断，契约 346），
+                  旧实现跟着内容无限长高 —— 行条贴在输入框上方，长高就是**一路顶到
+                  屏幕顶端**（用户实拍报障），消息流被挤没。
+                  限高取视口相对值：矮屏按比例收，大屏封顶 400px（与桌面
+                  `max-h-[440px]` 同档）。用 `dvh` 而非 `vh` —— 浏览器工具栏
+                  展开/收起时可视高度会变，`dvh` 跟随，`vh` 恒取「工具栏收起」
+                  的大视口（矮态下算出来的上限会顶出屏幕）。
+                  `.scroll-quiet`（触屏口径，契约 357 必选边）+ `.scrollbar-stable`
+                  （槽位恒定，契约 96：内容在限高线上下抖动时宽度不跳）。 */}
+              <div className="max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollbar-stable">
+                {degrade ? (
+                  <div>{t(towerDegradeKey(degrade))}</div>
+                ) : !view.hasBoard ? (
+                  <div>{t('towerRailNoBoard')}</div>
+                ) : (
+                  <div className="space-y-2">
+                    {/* ---- 任务（分组标题 + 计数胶囊 + 逐任务进度）---- */}
+                    {/* 任务列表**不设上限**：塔的 mission 表就是它的全貌，截断只会让
+                        「我该做什么」看不全（2026-10-09 用户裁定「别自己给自己设限制」）。
+                        展开区本身可滚动，长列表交给滚动而不是隐藏。 */}
+                    <TowerSection title={t('towerSectionMissions')} n={counts.total}>
+                      {snapshot?.missions.map((m) => {
+                        const statusKey = towerMissionStatusKey(m.status);
+                        const statusText = statusKey ? t(statusKey) : m.status;
                         return (
-                          <div key={r.name} className="flex items-baseline gap-1.5">
-                            <span className="w-3.5 shrink-0 text-center">
-                              {r.died ? (r.stoppedByUser ? '🛑' : '💀') : '●'}
+                        <div key={m.id}>
+                          {/* ⚠ 基线对齐（**不是** `items-center`）：本行混了等宽（id/进度）
+                              与无衬线（标题/状态）两种字体，ascent/descent 比例不同 ——
+                              固定行高 + 居中只对齐**行盒**，基线仍差约 2px（桌面同型缺陷，
+                              2026-10-09 用户实拍）。表情槽保留 `self-center` 做光学居中。 */}
+                          <div className="flex items-baseline gap-1.5">
+                            <span className="w-3.5 shrink-0 text-center">{towerStatusEmoji(m.status)}</span>
+                            <span className="w-6 shrink-0 font-mono text-[10.5px]">{m.id}</span>
+                            <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink)' }}>
+                              {m.title}
                             </span>
-                            <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: 'var(--ink)' }}>
-                              {r.name}
-                            </span>
-                            <span className="w-[46px] shrink-0 text-[10.5px]">{r.kind}</span>
-                            <span className="min-w-0 flex-1 truncate text-right text-[11px]">
-                              {r.missionId ?? r.reviewTarget ?? '—'}
-                            </span>
-                            {/* 死亡性质：短标签 + **点按出解释**。桌面用 hover Tip，
-                                触屏没有 hover —— 解释必须另有出口，否则手机上只剩一个
-                                看不懂的词（契约 346：触屏动作必须常驻可达）。 */}
-                            {unexpected && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  haptics.impact('light');
-                                  setExplain('died');
-                                }}
-                                className="shrink-0 text-[10.5px] underline decoration-dotted underline-offset-2 active:opacity-60"
-                                style={{ color: 'var(--warn)' }}
-                              >
-                                {t('towerRosterDied')}
-                              </button>
+                            {/* 任务进度：与桌面同口径 —— 只在真有任务清单时出，不编造 0/0。 */}
+                            {m.tasksTotal > 0 && (
+                              <span className="shrink-0 font-mono text-[10.5px] tabular-nums">
+                                {m.tasksDone}/{m.tasksTotal}
+                              </span>
                             )}
-                            {r.stoppedByUser && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  haptics.impact('light');
-                                  setExplain('stopped');
-                                }}
-                                className="shrink-0 text-[10.5px] underline decoration-dotted underline-offset-2 active:opacity-60"
-                                style={{ color: 'var(--ink-faint)' }}
-                              >
-                                {t('towerRosterStopped')}
-                              </button>
-                            )}
+                            <span className="w-[52px] shrink-0 truncate text-right text-[10.5px]">{statusText}</span>
                           </div>
+                          {/* blocker 是**唯一需要人介入**的信号（塔自己解不开才会记它）：
+                              只显「🔴 blocked」而不说卡在哪，看板就答不了「我该做什么」。 */}
+                          {m.blocker && (
+                            <div className="flex items-start gap-1.5 pl-[26px]">
+                              <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--warn)' }}>
+                                {m.blockerCount > 1 ? t('towerBlockerMore', { n: m.blockerCount }) : t('towerBlocker')}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
+                                {m.blocker}
+                              </span>
+                            </div>
+                          )}
+                        </div>
                         );
                       })}
                     </TowerSection>
-                  )}
 
-                  {/* ---- 评审闸门 ---- */}
-                  {snapshot && snapshot.reviewGate.length > 0 && (
-                    <TowerSection title={t('towerSectionReview')} n={snapshot.reviewGate.length}>
-                      {snapshot.reviewGate.map((g) => (
-                        // 同任务行：等宽 + 无衬线混排走基线对齐。
-                        <div key={g.target} className="flex items-baseline gap-1.5">
-                          <span className="w-3.5 shrink-0 text-center">{reviewGateClean(g.status) ? '✓' : '!'}</span>
-                          <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: 'var(--ink)' }}>
-                            {g.target}
-                          </span>
-                          <span className="shrink-0 font-mono text-[10.5px] tabular-nums">r{g.round}</span>
-                          <span className="w-[78px] shrink-0 truncate text-right text-[11px]">
-                            {g.status} · {g.merge}
-                          </span>
-                        </div>
-                      ))}
-                    </TowerSection>
-                  )}
+                    {/* ---- 成员 ---- */}
+                    {snapshot && snapshot.roster.length > 0 && (
+                      <TowerSection title={t('towerSectionRoster')} n={snapshot.roster.length}>
+                        {snapshot.roster.map((r) => {
+                          const unexpected = rosterUnexpectedDeath(r);
+                          const kindKey = towerRosterKindKey(r.kind);
+                          const kindText = kindKey ? t(kindKey) : r.kind;
+                          // 同任务行：等宽 + 无衬线混排走基线对齐。
+                          return (
+                            <div key={r.name} className="flex items-baseline gap-1.5">
+                              <span className="w-3.5 shrink-0 text-center">
+                                {r.died ? (r.stoppedByUser ? '🛑' : '💀') : '●'}
+                              </span>
+                              <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: 'var(--ink)' }}>
+                                {r.name}
+                              </span>
+                              <span className="w-[46px] shrink-0 text-[10.5px]">{kindText}</span>
+                              <span className="min-w-0 flex-1 truncate text-right text-[11px]">
+                                {r.missionId ?? r.reviewTarget ?? '—'}
+                              </span>
+                              {/* 死亡性质：短标签 + **点按出解释**。桌面用 hover Tip，
+                                  触屏没有 hover —— 解释必须另有出口，否则手机上只剩一个
+                                  看不懂的词（契约 346：触屏动作必须常驻可达）。 */}
+                              {unexpected && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    haptics.impact('light');
+                                    setExplain('died');
+                                  }}
+                                  className="shrink-0 text-[10.5px] underline decoration-dotted underline-offset-2 active:opacity-60"
+                                  style={{ color: 'var(--warn)' }}
+                                >
+                                  {t('towerRosterDied')}
+                                </button>
+                              )}
+                              {r.stoppedByUser && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    haptics.impact('light');
+                                    setExplain('stopped');
+                                  }}
+                                  className="shrink-0 text-[10.5px] underline decoration-dotted underline-offset-2 active:opacity-60"
+                                  style={{ color: 'var(--ink-faint)' }}
+                                >
+                                  {t('towerRosterStopped')}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </TowerSection>
+                    )}
 
-                  {/* ---- 收件箱 / 发现 ---- */}
-                  {snapshot && (snapshot.inboxCount > 0 || snapshot.findingsCount > 0) && (
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px]">
-                      {snapshot.inboxCount > 0 && (
-                        // **「条消息」不是「条未读」**：塔自身的已读水位线在引擎侧不可得。
-                        // 点开可读全文（只读，**不标已读**）。
-                        onLoadInbox ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              haptics.impact('light');
-                              setInboxOpen(true);
-                              setInbox(null);
-                              void onLoadInbox()
-                                .then((v) => setInbox(v))
-                                .catch(() =>
-                                  setInbox({ ok: false, reason: 'unreadable', messages: [], omitted: 0 }),
-                                );
-                            }}
-                            className="underline decoration-dotted underline-offset-2 active:opacity-60"
-                          >
-                            {t('towerInboxCount', { n: snapshot.inboxCount })}
-                          </button>
-                        ) : (
-                          <span>{t('towerInboxCount', { n: snapshot.inboxCount })}</span>
-                        )
-                      )}
-                      {snapshot.findingsCount > 0 && (
-                        <span>{t('towerFindingsCount', { n: snapshot.findingsCount })}</span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+                    {/* ---- 评审闸门 ---- */}
+                    {snapshot && snapshot.reviewGate.length > 0 && (
+                      <TowerSection title={t('towerSectionReview')} n={snapshot.reviewGate.length}>
+                        {snapshot.reviewGate.map((g) => {
+                          const statusKey = towerReviewStatusKey(g.status);
+                          const statusText = statusKey ? t(statusKey) : g.status;
+                          const mergeKey = towerReviewMergeKey(g.merge);
+                          const mergeText = mergeKey ? t(mergeKey) : g.merge;
+                          const gateSummary = `${statusText} · ${mergeText}`;
+                          // 同任务行：等宽 + 无衬线混排走基线对齐。
+                          return (
+                            <div key={g.target} className="flex items-baseline gap-1.5">
+                              <span className="w-3.5 shrink-0 text-center">{reviewGateClean(g.status) ? '✓' : '!'}</span>
+                              <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: 'var(--ink)' }}>
+                                {g.target}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10.5px] tabular-nums">r{g.round}</span>
+                              <span className="w-[78px] shrink-0 truncate text-right text-[11px]">
+                                {gateSummary}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </TowerSection>
+                    )}
 
-              {/* 新鲜度标注：快照层**只在塔动作时变**，必须如实告诉用户「这是多久前的」——
-                  绝不把快照当实时（本组件头注释声明的禁忌）。与桌面同构。 */}
-              <div
-                className="mt-1.5 flex items-center gap-2 border-t pt-1.5 text-[10.5px]"
-                style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
-              >
-                {ageMs !== null && <span>{t('towerSnapshotAge', { age: fmtDurationShort(ageMs) })}</span>}
-                <span className="flex-1" />
-                <span>{t('towerSnapshotHint')}</span>
+                    {/* ---- 收件箱 / 发现 ---- */}
+                    {snapshot && (snapshot.inboxCount > 0 || snapshot.findingsCount > 0) && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10.5px]">
+                        {snapshot.inboxCount > 0 && (
+                          // **「条消息」不是「条未读」**：塔自身的已读水位线在引擎侧不可得。
+                          // 点开可读全文（只读，**不标已读**）。
+                          onLoadInbox ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                haptics.impact('light');
+                                setInboxOpen(true);
+                                setInbox(null);
+                                void onLoadInbox()
+                                  .then((v) => setInbox(v))
+                                  .catch(() =>
+                                    setInbox({ ok: false, reason: 'unreadable', messages: [], omitted: 0 }),
+                                  );
+                              }}
+                              className="underline decoration-dotted underline-offset-2 active:opacity-60"
+                            >
+                              {t('towerInboxCount', { n: snapshot.inboxCount })}
+                            </button>
+                          ) : (
+                            <span>{t('towerInboxCount', { n: snapshot.inboxCount })}</span>
+                          )
+                        )}
+                        {snapshot.findingsCount > 0 && (
+                          <span>{t('towerFindingsCount', { n: snapshot.findingsCount })}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
-              {/* 动作行：右对齐 + 中性色（与桌面同构）。
-                  开关塔与收尾都是**有副作用**的写动作 —— 手机上必须先过二次确认
-                  （触屏误触率高，而开塔会 `git checkout -b` 切走主检出）。
-                  汇报是只读语义，恒可用、不弹确认。 */}
-              <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5">
+              {/* 底栏**单行**：左「最后同步 + 刷新」，右「汇报 / 收尾」。
+                  旧版是**三行**（新鲜度行 / 动作行 / 「塔在跑，暂不可收尾」独立提示行），
+                  用户实拍报障「这两行很占空间」—— 手机纵向像素是最贵的资源，
+                  而这两条信息一条是**面板属性**、一条是**按钮的禁用原因**，都不该
+                  各占一整行。
+
+                  · 文案用「最后同步」而不是「数据截至」：后者没有主语，用户会读成
+                    「任务跑了 4s」「上个任务 4s 前结束」。
+                  · 值是**精确时间点**（`stampLabel`：当日 `HH:MM`、跨日 `MM-DD HH:MM`）
+                    而不是相对年龄 —— 相对时间仍然没有主语（「10m 30s 前」到底是
+                    任务跑了多久还是数据多久没更新？），而且它每秒都变，会把整块
+                    看板拖着每秒重渲染（契约 315 的每拍成本）。
+                  · 「展开即刷新」删除 —— 用户已经在展开区里，那句话自相矛盾；改为
+                    **可点的刷新按钮**（点了就地重读并让时间点前移）。
+                  · 「塔在跑，暂不可收尾」不再常驻：顶栏摘要已经显示「N 在跑」，
+                    重复说明纯属噪声。收尾按钮置灰但**仍可点**（`aria-disabled`
+                    而非 `disabled`）—— 触屏没有 hover，点一下就 toast 出原因，
+                    既省掉一行又保住了「为什么点不动」的出口（契约 346）。 */}
+              <div
+                className="mt-1.5 flex items-center gap-1 border-t pt-1.5 text-[10.5px]"
+                style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
+              >
+                {stamp !== null && <span className="shrink-0">{t('towerSnapshotAt', { time: stamp })}</span>}
+                {onRefresh && (
+                  <button
+                    type="button"
+                    aria-label={t('towerSnapshotRefresh')}
+                    onClick={handleRefresh}
+                    className="grid h-6 w-6 shrink-0 place-items-center rounded-full active:opacity-60"
+                    style={{ color: 'var(--ink-faint)' }}
+                  >
+                    <RefreshCw size={11} className={refreshing ? 'animate-spin' : ''} />
+                  </button>
+                )}
+                <span className="flex-1" />
                 <button
                   type="button"
                   onClick={() => {
@@ -403,23 +459,24 @@ export function TowerPill({
                 {onTeardown && (
                   <button
                     type="button"
-                    disabled={towerBusy}
+                    aria-disabled={towerBusy}
                     onClick={() => {
                       haptics.impact('light');
+                      // 塔忙：**不弹确认框**（弹了也没用，投递会与塔打架），
+                      // 改为如实解释。禁用态仍可点，触屏才有关闭入口。
+                      if (towerBusy) {
+                        showToast(t('towerBusyHint'));
+                        return;
+                      }
                       setConfirmTeardown(true);
                     }}
-                    className="rounded-full px-2.5 py-1 text-[11.5px] font-medium active:opacity-60 disabled:opacity-40"
+                    className={`rounded-full px-2.5 py-1 text-[11.5px] font-medium active:opacity-60 ${towerBusy ? 'opacity-40' : ''}`}
                     style={{ color: 'var(--ink-soft)' }}
                   >
                     {t('towerTeardown')}
                   </button>
                 )}
               </div>
-              {towerBusy && onTeardown && (
-                <div className="mt-0.5 text-right text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                  {t('towerBusyHint')}
-                </div>
-              )}
             </div>
           </div>
         </div>
@@ -559,11 +616,9 @@ export function TowerPill({
 /** 收件箱消息时间：今天只出 `HH:mm`，跨天补 `MM-DD`；解析失败原样透出
  *  （**不编造时间**）。 */
 function fmtInboxTime(iso: string): string {
-  const d = new Date(iso);
-  const ts = d.getTime();
-  if (Number.isNaN(ts)) return iso || '—';
-  const hm = `${two(d.getHours())}:${two(d.getMinutes())}`;
-  return sameDay(ts, Date.now()) ? hm : `${two(d.getMonth() + 1)}-${two(d.getDate())} ${hm}`;
+  const ts = Date.parse(iso);
+  // 非法时间戳原样回显（如实标注，不编造一个「现在」）。
+  return Number.isFinite(ts) ? stampLabel(ts) : iso || '—';
 }
 
 /** 分组标题行 + 计数胶囊（与桌面 `TowerSection` 同构的排版手法）。

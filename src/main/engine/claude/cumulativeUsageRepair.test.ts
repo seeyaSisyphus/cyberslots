@@ -63,7 +63,7 @@ function ompRow(turnId: number, createdAt: number, input: number): UnifiedMessag
     turnId,
     stopReason: 'end_turn',
     createdAt,
-    engine: 'omp',
+    engine: 'omp-rpc',
     usage: { inputTokens: input, outputTokens: 10, byModel: [{ model: 'gemini-3.8-flash', inputTokens: input, outputTokens: 10 }] },
   };
 }

@@ -328,6 +328,39 @@ describe('OmpRpcAdapter 子代理卡关键判据', () => {
     void adapter.dispose();
   });
 
+  it('★ read 标题取 args.path（含行区间）：同文件全文 + 区间可区分', () => {
+    // 旧实现标题取结果首行 `[path#hash]`（不含区间）→ 两次读取显示成同一行。
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'call_r1',
+      toolName: 'read',
+      args: { path: 'src/a.ts:1-100' },
+      intent: 'Read src/a.ts',
+    });
+    as.handleFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'call_r2',
+      toolName: 'read',
+      args: { path: 'src/a.ts:101-200' },
+      intent: 'Read src/a.ts',
+    });
+    // intent 在场也必须让位给 args.path（否则同文件不同区间又同名）。
+    expect(toolCards(events, 'call_r1')[0]!.title).toBe('src/a.ts:1-100');
+    expect(toolCards(events, 'call_r2')[0]!.title).toBe('src/a.ts:101-200');
+
+    // 后续 update/end 的结果首行是 `[path#hash]`（无区间）：标题必须保持冻结，
+    // 否则卡头会在真实序列里被覆盖回旧形态。
+    const envelope = { content: [{ type: 'text', text: '[src/a.ts#ABCD]\n1:const a = 1;' }] };
+    as.handleFrame({ type: 'tool_execution_update', toolCallId: 'call_r1', toolName: 'read', partialResult: envelope });
+    as.handleFrame({ type: 'tool_execution_end', toolCallId: 'call_r1', toolName: 'read', result: envelope });
+    const titles = toolCards(events, 'call_r1')
+      .map((c) => c.title)
+      .filter((t): t is string => t !== undefined);
+    expect(titles.at(-1)).toBe('src/a.ts:1-100');
+    void adapter.dispose();
+  });
+
   it('★ 批量 task：标题取 intent 并冻结，轮转的 Running agent 进度行不得覆盖', () => {
     // 2026-10-17 用户实测：一个 task 调用派发多个子代理时，引擎的 partial 文本按
     // 子代理轮转（"Running agent A..." → "Running agent B..."）。旧实现每帧把
@@ -394,7 +427,7 @@ describe('OmpRpcAdapter 子代理卡关键判据', () => {
   });
 
   it('★ cancelSubagent 走 cancel_subagent RPC：false = no-op 成功，拒绝则抛错', async () => {
-    const { adapter, as, transport } = makeAdapter();
+    const { adapter, transport } = makeAdapter();
     const sent: Json[] = [];
     let reply: Json = { success: true, data: { cancelled: true } };
     transport.request = async (cmd) => {

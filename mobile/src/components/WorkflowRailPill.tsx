@@ -19,6 +19,7 @@ import type { WorkflowRailState } from '@shared/workflowRailState';
 import { computeWorkflowRailState } from '@shared/workflowRailState';
 import { workflowStatusTone, type WorkflowStatusTone } from '@shared/workflowStatus';
 import { Sheet } from './Sheet';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { haptics } from '../services/haptics';
 import { WorkflowCard, type ToolCallMsg } from './TurnParts';
 
@@ -59,6 +60,15 @@ export default function WorkflowRailPill({
   const [showDetailSheet, setShowDetailSheet] = useState(false);
   const [showListOverview, setShowListOverview] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  // ── 系统返回键拦截：全量清单总览态先收起清单，抽屉详情态关闭整个抽屉（契约 59）──
+  useBackIntercept(showDetailSheet, () => {
+    setShowDetailSheet(false);
+    setShowListOverview(false);
+  }, { modal: 'workflow-rail-sheet' });
+  useBackIntercept(showDetailSheet && showListOverview, () => {
+    setShowListOverview(false);
+  }, { modal: 'workflow-rail-list' });
 
   // 从传入的消息数组计算 workflow 状态（与桌面 computeWorkflowRailState 同构）
   const state: WorkflowRailState | null = useMemo(() => {
@@ -181,8 +191,9 @@ export default function WorkflowRailPill({
         }}
         dock
         portal
+        cardClassName="h-[82vh]"
       >
-        <div className="flex flex-col max-h-[85vh] pb-safe">
+        <div className="flex flex-col h-full pb-safe">
           {/* 吸顶 Header：类别名 + 多工作流切换分段器 + 关闭按钮（去硬线、去重复标题与状态） */}
           <div className="flex items-center justify-between px-3.5 pt-3 pb-2">
             <span className="truncate text-[14px] font-semibold text-ink">
@@ -241,7 +252,7 @@ export default function WorkflowRailPill({
 
           {/* 抽屉内容区：支持「全量清单总览」与「单项 WorkflowCard 完整详情」自由切换 */}
           {showListOverview ? (
-            <div className="overflow-y-auto max-h-[75vh] px-3 py-2.5 space-y-1.5">
+            <div className="overflow-y-auto flex-1 px-3 py-2.5 space-y-1.5">
               <div className="px-1 pb-1 text-[11px] font-medium text-ink-faint flex items-center justify-between">
                 <span>全部工作流清单 ({state.allWorkflows.length})</span>
                 <span>点击切换卡片</span>
@@ -300,7 +311,7 @@ export default function WorkflowRailPill({
               })}
             </div>
           ) : (
-            <div className="overflow-y-auto px-2 py-2.5">
+            <div className="overflow-y-auto flex-1 px-2 py-2.5">
               {currentMsg ? (
                 <WorkflowCard msg={currentMsg} sessionId={sessionId} collapsible={false} />
               ) : (

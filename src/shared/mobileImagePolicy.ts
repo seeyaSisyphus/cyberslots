@@ -3,8 +3,8 @@
  *
  * 口径边界（实测依据，勿把产品额度当上游保证）：
  * - 张数是**产品侧保守额度**，不是「模型一定能识别这么多」的承诺；
- * - omp 当前安装版（18.4.x）对未知 provider 的图片预算为**整个请求上下文** 5 张，
- *   超出会静默裁掉最旧图片且无回执，故手机端在 omp 会话只放行 5 张；
+ * - omp-rpc 当前安装版（18.4.x）对未知 provider 的图片预算为**整个请求上下文** 5 张，
+ *   超出会静默裁掉最旧图片且无回执，故手机端在 omp-rpc 会话只放行 5 张；
  * - 其余引擎未逐模型实测视觉张数上限，按 10 张收口（本端适配器不截断，上游行为待实测）；
  * - 体积一律按 **base64 字符数**计量，与服务端 ingestAttachments 同口径。
  */
@@ -12,7 +12,7 @@
 export const MOBILE_IMAGE_BASE64_MAX = 7 * 1024 * 1024;
 /** 普通会话默认张数。 */
 export const MOBILE_IMAGE_COUNT_DEFAULT = 10;
-/** omp：未知 provider 整请求预算 5 张，超出静默裁旧图，必须客户端先拦。 */
+/** omp-rpc：未知 provider 整请求预算 5 张，超出静默裁旧图，必须客户端先拦。 */
 export const MOBILE_IMAGE_COUNT_OMP = 5;
 /** 赛马沿用原额度：6 张 / 5 MiB（赛马图片会扇出给多名选手）。 */
 export const RACE_IMAGE_LIMIT = 6;
@@ -20,11 +20,10 @@ export const RACE_IMAGE_BASE64_MAX = 5 * 1024 * 1024;
 /** 完整 JSON-RPC 帧的 UTF-8 字节安全线：relay/host 解压后硬闸 32 MiB，留 2 MiB 余量。 */
 export const MOBILE_FRAME_MAX_BYTES = 30 * 1024 * 1024;
 
-/** 5 张收口适用的引擎：omp 家族（omp ACP 与 omp-rpc 是**同一二进制**的两条协议壳，
- *  对未知 provider 的整请求图片预算同为 5 张，超出静默裁旧图）——单点判据，
- *  两个消费函数共用，免「加引擎时漏改一处」。 */
+/** 5 张收口适用的引擎：omp-rpc（oh-my-pi RPC 壳）对未知 provider 的整请求图片预算
+ *  为 5 张，超出静默裁旧图 —— 单点判据，两个消费函数共用。 */
 function isFiveImageEngine(engine: string | undefined): boolean {
-  return engine === 'omp' || engine === 'omp-rpc';
+  return engine === 'omp-rpc';
 }
 
 /** 单会话（普通消息）图片张数上限。 */
@@ -32,7 +31,7 @@ export function imageLimitForEngine(engine: string | undefined): number {
   return isFiveImageEngine(engine) ? MOBILE_IMAGE_COUNT_OMP : MOBILE_IMAGE_COUNT_DEFAULT;
 }
 
-/** 赛马图片只随选手的规划回合下发；任一实际收图的选手为 omp 家族时按 5 张收口。 */
+/** 赛马图片只随选手的规划回合下发；任一实际收图的选手为 omp-rpc 时按 5 张收口。 */
 export function raceImageLimitForEngines(engines: readonly (string | undefined)[]): number {
   return engines.some(isFiveImageEngine) ? MOBILE_IMAGE_COUNT_OMP : RACE_IMAGE_LIMIT;
 }

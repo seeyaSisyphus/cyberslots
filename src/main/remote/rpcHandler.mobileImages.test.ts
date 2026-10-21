@@ -3,7 +3,7 @@
  *
  * 背景：session.send / goalSet / enqueue / steerQueued 四条会话路径与 race.create
  * 此前共用一把写死的 6 张 / 5MiB 闸（MAX_ATTACHMENTS / MAX_ATTACHMENTS_BASE64_TOTAL，
- * 该口径现只留给 cron 路径）。现口径：张数按引擎取（omp 5 张 —— 其未知 provider
+ * 该口径现只留给 cron 路径）。现口径：张数按引擎取（omp-rpc 5 张 —— 其未知 provider
  * 的整请求图片预算会静默裁掉最旧图片；其余引擎 10 张），体积按入口取（普通会话
  * 7MiB，赛马 5MiB —— 赛马图片会扇出给多名选手），唯一真源是 @shared/mobileImagePolicy。
  *
@@ -13,11 +13,11 @@
  * 测试侧不重写任何 limit 判断（无同义反复实现）。
  *
  * 覆盖（每条都能红，见下方用例）：
- *   - omp 会话 6 张拒 / 5 张放；非 omp 10 张放 / 11 张拒；
+ *   - omp-rpc 会话 6 张拒 / 5 张放；非 omp-rpc 10 张放 / 11 张拒；
  *   - 单张 7MiB+1 base64 拒 attachment_too_large，恰 7MiB 放行；
- *   - 赛马含 omp 选手 6 张拒 / 5 张放；不含 omp 6 张放 / 7 张拒；
+ *   - 赛马含 omp-rpc 选手 6 张拒 / 5 张放；不含 omp-rpc 6 张放 / 7 张拒；
  *   - 赛马单张 5MiB+1 拒（证明赛马走 5MiB 而非会话的 7MiB）；
- *   - goalSet / enqueue / steerQueued 三条路径同源（omp 6 张一律拒）；
+ *   - goalSet / enqueue / steerQueued 三条路径同源（omp-rpc 6 张一律拒）；
  *   - 两类拒绝都发生在任何落盘与消息落账之前（saveRemoteAttachments / announceUser 未被触碰）。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -178,8 +178,8 @@ beforeEach(() => {
 });
 
 describe('session 路径：张数按引擎、体积按 7MiB', () => {
-  it('omp 会话：6 张拒（invalid_params: too many attachments），5 张放行', async () => {
-    const { rpc, sessions } = makeSessionRpc('omp');
+  it('omp-rpc 会话：6 张拒（invalid_params: too many attachments），5 张放行', async () => {
+    const { rpc, sessions } = makeSessionRpc('omp-rpc');
     const err = await rpcError(
       rpc.handle('session.send', { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: images(6) }, ctx),
     );
@@ -194,7 +194,7 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
     expect(saveRemoteAttachments).toHaveBeenCalledTimes(1);
   });
 
-  it('非 omp 会话：10 张放行，11 张拒', async () => {
+  it('非 omp-rpc 会话：10 张放行，11 张拒', async () => {
     const { rpc, sessions } = makeSessionRpc('codex');
     await rpc.handle('session.send', { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: images(10) }, ctx);
     expect(sessions.announceUser).toHaveBeenCalledTimes(1);
@@ -235,8 +235,8 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
     expect(saveRemoteAttachments).toHaveBeenCalledTimes(1);
   });
 
-  it('goalSet / enqueue / steerQueued 三条路径同源：omp 会话 6 张一律拒', async () => {
-    const goalSet = makeSessionRpc('omp');
+  it('goalSet / enqueue / steerQueued 三条路径同源：omp-rpc 会话 6 张一律拒', async () => {
+    const goalSet = makeSessionRpc('omp-rpc');
     const goalErr = await rpcError(
       goalSet.rpc.handle('session.goalSet', { sessionId: 's1', text: 'x', nonce: nextNonce(), attachments: images(6) }, ctx),
     );
@@ -245,21 +245,21 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
     expect(saveRemoteAttachments).not.toHaveBeenCalled();
 
     // 排队/引导路径要求会话处于忙碌态（空闲会被 4005 提前挡掉，测不到闸口）。
-    const enqueue = makeSessionRpc('omp', 'running');
+    const enqueue = makeSessionRpc('omp-rpc', 'running');
     const enqueueErr = await rpcError(
       enqueue.rpc.handle('session.enqueue', { sessionId: 's1', text: 'x', attachments: images(6) }, ctx),
     );
     expect(enqueueErr.message).toBe('invalid_params: too many attachments');
     expect(enqueue.sessions.enqueueRemote).not.toHaveBeenCalled();
 
-    const steer = makeSessionRpc('omp', 'running');
+    const steer = makeSessionRpc('omp-rpc', 'running');
     const steerErr = await rpcError(
       steer.rpc.handle('session.steerQueued', { sessionId: 's1', text: 'x', attachments: images(6) }, ctx),
     );
     expect(steerErr.message).toBe('invalid_params: too many attachments');
     expect(steer.sessions.steer).not.toHaveBeenCalled();
 
-    // 同一批路径在非 omp 会话放行 6 张（证明不是把闸门整体下调到 5）。
+    // 同一批路径在非 omp-rpc 会话放行 6 张（证明不是把闸门整体下调到 5）。
     const ok = makeSessionRpc('codex', 'running');
     await ok.rpc.handle('session.enqueue', { sessionId: 's1', text: 'x', attachments: images(6) }, ctx);
     expect(ok.sessions.enqueueRemote).toHaveBeenCalledTimes(1);
@@ -267,9 +267,9 @@ describe('session 路径：张数按引擎、体积按 7MiB', () => {
 });
 
 describe('race.create：张数按实际收图选手（A/B + 可选 C）', () => {
-  it('含 omp 选手：6 张拒，5 张放行（收口到 omp 预算）', async () => {
+  it('含 omp-rpc 选手：6 张拒，5 张放行（收口到 omp 预算）', async () => {
     const { rpc, created } = makeRaceRpc();
-    const roles = { racerA: { engine: 'omp', modelId: '' } };
+    const roles = { racerA: { engine: 'omp-rpc', modelId: '' } };
     const err = await rpcError(
       rpc.handle('race.create', { parentSessionId: 'sess-1', prompt: 'p', contextSeed: '', roles, images: images(6) }, ctx),
     );
@@ -287,7 +287,7 @@ describe('race.create：张数按实际收图选手（A/B + 可选 C）', () => 
     expect(created).toHaveLength(1);
   });
 
-  it('不含 omp：6 张放行（保持原额度），7 张拒', async () => {
+  it('不含 omp-rpc：6 张放行（保持原额度），7 张拒', async () => {
     const { rpc, created } = makeRaceRpc();
     await rpc.handle('race.create', { parentSessionId: 'sess-1', prompt: 'p', contextSeed: '', images: images(6) }, ctx);
     expect(created).toHaveLength(1);

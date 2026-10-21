@@ -10,9 +10,9 @@
  *  - TurnStats：复制结论/回答 + 信息卡 + ↑↓·t/s·用时统计。
  */
 
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 
-import { agentMessageDetail, collapseSnapshotRuns, isUserStoppedTurn, toolLabel, type CollapsedRow, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import { agentMessageDetail, collapseSnapshotRuns, isUserStoppedTurn, toolLabel, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import {
   activityCategoryOf,
   activityLeadKind,
@@ -28,7 +28,7 @@ import type { RemoteMessage, RemoteTurnUsageCost, RemoteWorkflowAgentTranscript,
 export type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
-type StreamItem = StreamItemOf<RemoteMessage>;
+type RenderItem = RenderItemOf<RemoteMessage>;
 import { fmtCostNative, fmtDurationShort, fmtElapsed, fmtInt, fmtTokens } from '@shared/format';
 import { toolGroupSummary } from '@shared/turnFold';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
@@ -1022,8 +1022,12 @@ export function WorkflowCard({
           挂载 `.scrollbar-stable` 与 `scrollbarGutter: 'stable'` 常驻预留滚动条槽位（契约 96），
           杜绝展开子代理列表生成垂直滚动条时可用宽度突变导致右侧 0/4 等指标横向左移抖动。 */}
       <div
-        className="max-h-[380px] overflow-y-auto border-t border-line/60 bg-bg-panel/40 pl-3 pr-2 py-2 space-y-2 scroll-quiet scrollbar-stable [scrollbar-gutter:stable]"
-        style={{ scrollbarGutter: 'stable' }}
+        className={`${
+          collapsible
+            ? 'max-h-[380px] overflow-y-auto scroll-quiet scrollbar-stable [scrollbar-gutter:stable]'
+            : ''
+        } border-t border-line/60 bg-bg-panel/40 pl-3 pr-2 py-2 space-y-2`}
+        style={collapsible ? { scrollbarGutter: 'stable' } : undefined}
       >
         {memberCount === 0 && <div className="py-1 text-[11.5px] text-ink-faint">{t(workflowEmptyStateKey(msg.status))}</div>}
         {/* 0 成员时连预建的空阶段头也不渲染：`Phase 1 0/0` 对用户是纯噪声，空态句已说明。 */}
@@ -1178,11 +1182,16 @@ export function WorkflowCard({
                               左右两段分流（与桌面同构）：左侧承载身份与在途工具（弹性截断），
                               右侧承载 Tokens 用量与耗时时长（恒定右对齐，消除在途与终态左右跳变）。 */}
                           <div className="mt-1 flex items-center justify-between gap-1.5 pl-[22px] font-mono text-[9.5px] text-ink-faint">
-                            {/* 左侧：模型名（恒居首列垂直对齐）+ 当前工具（在途实时信号，弹性占满剩余空间）+ 复用微标 + 角色标签 */}
+                            {/* 左侧：子代理类别（先于模型名，光学对齐）+ 模型名 + 当前工具（在途实时信号）+ 复用微标 */}
                             <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">
+                              {agent.agentType && (
+                                <span className="shrink-0 rounded bg-bg-active/80 px-1 py-px text-[9px] text-ink-soft font-mono -ml-1">
+                                  {agent.agentType}
+                                </span>
+                              )}
                               {agent.model && (
                                 <span
-                                  className={`rounded bg-bg-canvas/70 px-1 py-0.5 text-ink-soft truncate ${
+                                  className={`text-ink-soft truncate ${
                                     agent.state === 'running' && agent.lastToolSummary
                                       ? 'shrink-0 max-w-[110px]'
                                       : 'min-w-0 max-w-[190px]'
@@ -1198,9 +1207,6 @@ export function WorkflowCard({
                               )}
                               {agent.cached && (
                                 <span className="shrink-0 text-accent font-sans">{t('workflowCached')}</span>
-                              )}
-                              {agent.agentType && (
-                                <span className="shrink-0 rounded bg-bg-active/70 px-1 py-px text-[9px]">{agent.agentType}</span>
                               )}
                             </div>
 
@@ -3256,9 +3262,19 @@ function ToolSummary({
 
 // ---------------------------------------------------------- Worked for
 
+/** 递归渲染项稳定 key（与 StreamItems 的同名口径一致；此处不反向 import 以避免环）。 */
+function workedChildKey(it: RenderItem): string {
+  if (it.type === 'worked') return `worked:${it.key}`;
+  if (it.type === 'tools') return it.id;
+  return it.msg.id;
+}
+
 /** 已结束回合的过程总折叠行：Worked for Xm Xs + 通宽分隔线（把过程折叠区
- *  与回合结论正文分开），点开还原分组明细 —— 同桌面 WorkedFor。 */
-export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: number; items: StreamItem[]; renderItem: (it: StreamItem) => JSX.Element }): JSX.Element {
+ *  与回合结论正文分开），点开还原分组明细 —— 同桌面 WorkedFor。
+ *
+ *  `items` 是递归渲染项：终态任务链外层 Worked for 展开后，里面仍是各阶段
+ *  自己的 Worked for；`renderItem` 必须能渲染 `RenderItem`（不能只收 StreamItem）。 */
+export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
   const [open, setOpen] = useState(false);
   // 内层窗口：已结束子代理的整段过程被折成**一条** Worked for，顶层窗口只切渲染项
   // （1 项不触发窗口）—— 不在这儿再包一层，展开那一下就是一次性挂载上千条过程行
@@ -3287,7 +3303,9 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
       <Collapsible open={open}>
         <div className="mt-2 flex flex-col gap-3">
           <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-worked" />
-          {items.slice(start).map((it) => renderItem(it))}
+          {items.slice(start).map((it) => (
+            <Fragment key={workedChildKey(it)}>{renderItem(it)}</Fragment>
+          ))}
         </div>
       </Collapsible>
     </div>

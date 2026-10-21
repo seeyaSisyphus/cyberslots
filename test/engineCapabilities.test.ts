@@ -3,7 +3,7 @@
  *
  * 覆盖四类断言：
  *   ① **快照对账**（Phase 2 验收 #3）：`projectSessionCapabilities` 与换源前的
- *      `!!adapter.x` 推导**逐字段相等**（7 引擎 × 6 位）；版本门场景下正确向下修正。
+ *      `!!adapter.x` 推导**逐字段相等**（8 引擎 × 8 位）；版本门场景下正确向下修正。
  *   ② **双向一致性自检**（Phase 2 #10）：声明 ↔ 实况矛盾、emulated 三件套、
  *      unsupported 理由质量与 UI 收敛、native 锚点存在且未 skip。
  *   ③ **编译期穷举的机制证明**（Phase 3 #16 的运行时半边）：面数 = 声明位数；
@@ -27,8 +27,10 @@ import {
   anchorExists,
   capabilityOf,
   checkCapabilityConsistency,
+  engineSupportsGoalLiveEdit,
   projectSessionCapabilities,
   weakCapabilityReason,
+  type CapabilityFaceId,
   type CapabilitySnapshotBits,
 } from '@shared/engineCapabilities';
 import type { EngineAdapter } from '../../src/main/engine/EngineAdapter';
@@ -46,10 +48,18 @@ const readSource = (rel: string): string | undefined => {
 };
 
 /** 能力表的引擎键集 = `EngineId`（`omp-rpc` 已是其成员，见 `@shared/engineCapabilities`
- *  的 `CapabilityEngineId` 说明）。 */
+ *  的 `CapabilityEngineId` 说明）。
+ *
+ *  **派生而非手写**：`ENGINE_CAPABILITIES` 带 `satisfies Record<CapabilityEngineId, …>`，
+ *  故 `Object.keys` 是可靠全集；手写清单新增引擎漏一项时，本文件全部逐格循环会静默
+ *  跳过该引擎（`test/` 不在任何 tsconfig include，编译期穷举在测试面不触发）。
+ *  注意：派生只能防「测试清单漂移」，防不了「EngineId 加了成员但整张声明表漏填」——
+ *  那一半由 `test/engineCapabilities.typecheck.test.ts` 的真 tsc 穷举承担。 */
 type CapabilityEngine = EngineId;
 
-const ENGINES: readonly CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
+/**
+ */
+const ENGINES = Object.keys(ENGINE_CAPABILITIES) as CapabilityEngine[];
 
 /** 换源前的旧推导（**逐字**保留在此，作为对账基准，不再被生产代码引用）。
  *
@@ -62,6 +72,7 @@ function legacySnapshot(adapter: EngineAdapter): CapabilitySnapshotBits {
   return {
     goal: !!adapter.setGoal,
     steer: !!adapter.steer,
+    steerCancel: !!adapter.cancelSteer,
     fork: !!adapter.fork,
     compact: !!adapter.compact,
     swarm: !!adapter.setSwarm,
@@ -75,7 +86,7 @@ function legacySnapshot(adapter: EngineAdapter): CapabilitySnapshotBits {
 describe('engineCapabilities · 快照对账（换源前后逐字段相等）', () => {
   const stubs = buildStubAdapters();
 
-  it('★ 7 引擎 × 7 位：新推导（descriptor ⊕ 实况）≡ 旧推导（!!adapter.x）', () => {
+  it('★ 8 引擎 × 8 位：新推导（descriptor ⊕ 实况）≡ 旧推导（!!adapter.x）', () => {
     const mismatches: string[] = [];
     for (const engine of ENGINES) {
       const adapter = stubs[engine]();
@@ -129,9 +140,9 @@ describe('engineCapabilities · 快照对账（换源前后逐字段相等）', 
     expect(snap.swarm).toBe(false);
   });
 
-  it('★ 未知引擎：七个位全 false（不臆测能力）', () => {
+  it('★ 未知引擎：八个位全 false（不臆测能力）', () => {
     const snap = projectSessionCapabilities('newbie', () => true);
-    expect(snap).toEqual({ goal: false, steer: false, fork: false, compact: false, swarm: false, goalLiveEdit: false, tower: false });
+    expect(snap).toEqual({ goal: false, steer: false, steerCancel: false, fork: false, compact: false, swarm: false, goalLiveEdit: false, tower: false });
   });
 
   it('★ 快照位与面一一对应（防新增位漏挂面）', () => {
@@ -146,8 +157,9 @@ describe('engineCapabilities · 快照对账（换源前后逐字段相等）', 
 describe('engineCapabilities · 双向一致性自检', () => {
   const stubs = buildStubAdapters();
 
-  it('★ 真仓库零违例：声明与 7 引擎实况一致、锚点全部存在且未 skip', () => {
+  it('★ 真仓库零违例：声明与实况一致、锚点全部存在且未 skip', () => {
     const v = checkCapabilityConsistency({
+      engines: ENGINES,
       present: (engine, member) => {
         const e = engine as EngineId;
         const mk = stubs[e];
@@ -212,34 +224,62 @@ describe('engineCapabilities · 双向一致性自检', () => {
     expect(weakCapabilityReason(ENGINE_CAPABILITIES.dsh.swarm.reason)).toBe(false);
   });
 
-  it('★ 负样本：emulated 三件套缺件（via 空 / 锚点空）→ EMULATED_INCOMPLETE', () => {
-    // 直接对合成声明跑规则（真表已齐备，故注入残缺样本证明规则真会拦）。
-    const incomplete = {
-      state: 'emulated' as const,
-      via: '',
-      negativeAnchor: { file: '', title: '' },
-      pathAnchor: { file: '', title: '' },
-    };
-    expect(incomplete.via.trim()).toBe('');
-    expect(incomplete.negativeAnchor.file).toBe('');
-    expect(incomplete.pathAnchor.title).toBe('');
-    // 规则本体：EMULATED_INCOMPLETE 的三条判据
-    const codes = emulatedIncompleteCodes(incomplete);
-    expect(codes).toEqual(['via', 'negativeAnchor', 'pathAnchor']);
+  it('★ 负样本（真函数）：emulated 三件套缺件（via 空 / 锚点空）→ EMULATED_INCOMPLETE ×3', () => {
+    // 契约 203：负样本必须打**真** `checkCapabilityConsistency` —— 本地复刻判据在
+    // 真函数退化时照样绿（旧实现正是复刻版，已删除）。真表已齐备，故注入一行临时
+    // 假引擎（复制 kimi 的合法行、只改目标面），结束后恢复。
+    const violations = withFakeCapabilityRow(
+      'goal',
+      {
+        state: 'emulated',
+        via: '',
+        negativeAnchor: { file: '', title: '' },
+        pathAnchor: { file: '', title: '' },
+      },
+      (engine) => checkCapabilityConsistency({ engines: [engine] }),
+    );
+    const incomplete = violations.filter((v) => v.code === 'EMULATED_INCOMPLETE');
+    expect(incomplete, incomplete.map((v) => v.detail).join('\n')).toHaveLength(3);
+    expect(incomplete.map((v) => v.detail)).toEqual([
+      'emulated 缺 via（降级实现标识）',
+      'emulated 缺负锚点',
+      'emulated 缺降级路径行为锚点',
+    ]);
+  });
+
+  it('★ 负样本（真函数）：unsupported 缺双端 UI 收敛 → UNSUPPORTED_WITHOUT_UI', () => {
+    // 全仓此前无该码的负样本（规则可能已瞎却无人知）。理由取真表里的合格样本，
+    // 只把 `ui` 掏空 —— 命中只能是「缺 UI 收敛」这一条判据。
+    const reason = (ENGINE_CAPABILITIES.dsh.swarm as { reason: string }).reason;
+    expect(weakCapabilityReason(reason), '理由本身必须合格，否则命中的是另一条判据').toBe(false);
+    const violations = withFakeCapabilityRow(
+      'compact',
+      { state: 'unsupported', reason, ui: '' },
+      (engine) => checkCapabilityConsistency({ engines: [engine] }),
+    );
+    const missingUi = violations.filter((v) => v.code === 'UNSUPPORTED_WITHOUT_UI' && v.face === 'compact');
+    expect(missingUi).toHaveLength(1);
   });
 });
 
-/** 复刻 checkCapabilityConsistency 的 emulated 三件套判据（负样本用）。 */
-function emulatedIncompleteCodes(d: {
-  via: string;
-  negativeAnchor: { file: string; title: string };
-  pathAnchor: { file: string; title: string };
-}): string[] {
-  const out: string[] = [];
-  if (!d.via.trim()) out.push('via');
-  if (!d.negativeAnchor?.file || !d.negativeAnchor.title) out.push('negativeAnchor');
-  if (!d.pathAnchor?.file || !d.pathAnchor.title) out.push('pathAnchor');
-  return out;
+/** 注入一行临时假引擎（复制 kimi 的合法行、覆盖一个面），跑真规则后恢复。
+ *  仅测试内使用：`ENGINE_CAPABILITIES` 在 vitest 进程内模块隔离，恢复后零残留。 */
+function withFakeCapabilityRow<T>(
+  overrideFace: CapabilityFaceId,
+  decl: Record<string, unknown>,
+  fn: (engine: string) => T,
+): T {
+  const table = ENGINE_CAPABILITIES as unknown as Record<string, Record<string, unknown>>;
+  const fake = '__negative_sample__';
+  table[fake] = {
+    ...(ENGINE_CAPABILITIES.kimi as unknown as Record<string, unknown>),
+    [overrideFace]: decl,
+  };
+  try {
+    return fn(fake);
+  } finally {
+    delete table[fake];
+  }
 }
 
 // ---------------------------------------------------------------- ③ 穷举机制
@@ -338,14 +378,14 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
   });
 
   it('★ 关键格钉死（防日后「顺手补全」把协议事实改掉）', () => {
-    // stats 有 claude（引擎自报）与 opencode（客户端累计观测）两家产；transcript 有 omp 不产；bgTracking 只有 agy。
+    // stats 有 claude（引擎自报）与 opencode（客户端累计观测）两家产；bgTracking 只有 agy。
     // ⚠ `opencode.model` 于 v1→v2 替换时由 unsupported **升为 native**（v2 的子代理
     // 跑在真子会话里并有权威自报模型）—— 此处随之改为钉死 native，防止被「顺手改回」。
     // ⚠ `opencode.stats` 同样在 v2 升为 native（子会话逐步用量 + 客户端累计：
     // 后台子代理在父回合收尾后产出的量由适配器携带并冲账）—— 一并钉死。
     expect(SUBAGENT_CARD_FIELD_IDS.map((f) => [f, SUBAGENT_CARD_FIELDS.claude[f].state])).toContainEqual(['stats', 'native']);
     expect(SUBAGENT_CARD_FIELDS.opencode.stats.state).toBe('native');
-    for (const e of ['kimi', 'codex', 'omp', 'antigravity'] as const) {
+    for (const e of ['kimi', 'codex', 'antigravity'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].stats.state, `${e}.stats`).toBe('unsupported');
     }
     // ⚠ `dsh` 三格（过程/用量/模型）于 2026-09-30 升为 native：结算后**一次**
@@ -356,16 +396,62 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
     expect(SUBAGENT_CARD_FIELDS.dsh.model.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.dsh.agentType.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.opencode.model.state).toBe('native');
-    expect(SUBAGENT_CARD_FIELDS.omp.transcript.state).toBe('unsupported');
-    // ⚠ omp-rpc（RPC 壳）与 omp(ACP) **刻意分叉**：RPC 三档子代理帧（订阅 events 后）
-    // 给出完整过程流与逐代理用量 → transcript/stats 均为 native（不是顺手统一，是协议事实）。
+    // omp-rpc：RPC 三档子代理帧（订阅 events 后）给出完整过程流与逐代理用量 →
+    // transcript/stats 均为 native（不是顺手统一，是协议事实）。
     expect(SUBAGENT_CARD_FIELDS['omp-rpc'].transcript.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS['omp-rpc'].stats.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS['omp-rpc'].bgTracking.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.antigravity.bgTracking.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.antigravity.background.state).toBe('unsupported');
-    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'omp-rpc', 'claude'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp-rpc', 'claude'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].bgTracking.state, `${e}.bgTracking`).toBe('unsupported');
     }
+  });
+});
+
+// ---------------------------------------------------------------- ⑥ native 集钉板
+
+/** 某面声明为 native 的引擎集合（排序后）。 */
+const nativesOf = (face: CapabilityFaceId): CapabilityEngine[] =>
+  ENGINES.filter((e) => ENGINE_CAPABILITIES[e][face].state === 'native').sort();
+
+/**
+ * route-through 等价性的长期守卫：这些集合是**行为面**（不是可随手补全的登记），
+ * 任何表改动都会在这里先红并强制复审。集合值以当前协议事实为准逐字冻结。
+ */
+describe('engineCapabilities · native 集钉板（表改动即红，强制复审）', () => {
+  it('★ goal native = 六家（含 antigravity；omp/opencode 为 unsupported）', () => {
+    // 2026-10 事实：opencode 的 goal 面为 unsupported（不是「顺手统一」的候选）。
+    expect(nativesOf('goal')).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp-rpc']);
+  });
+
+  it('★ goalLiveEdit native = 仅 codex', () => {
+    expect(nativesOf('goalLiveEdit')).toEqual(['codex']);
+  });
+
+  it('★ nativeSlashCommand native = {dsh, opencode}', () => {
+    expect(nativesOf('nativeSlashCommand')).toEqual(['dsh', 'opencode']);
+  });
+
+  it('★ nativeSkillPrompt native = 仅 codex', () => {
+    expect(nativesOf('nativeSkillPrompt')).toEqual(['codex']);
+  });
+
+  it('★ engineSupportsGoalLiveEdit 谓词钉板：仅 codex true；undefined / 未知引擎 false', () => {
+    for (const engine of ENGINES) {
+      expect(engineSupportsGoalLiveEdit(engine), engine).toBe(engine === 'codex');
+    }
+    expect(engineSupportsGoalLiveEdit(undefined)).toBe(false);
+    expect(engineSupportsGoalLiveEdit('newbie')).toBe(false);
+  });
+
+  it('★ OVERRIDE_ENGINES（设置页覆盖开关）≡ nativeDocumentAttach 的 native 集', () => {
+    // 交叉对账：设置页手写的覆盖引擎名单若与能力表漂移（单向漏扩/误扩），这里先红。
+    const src = readSource('src/renderer/src/components/SettingsDocuments.tsx');
+    expect(src, 'SettingsDocuments.tsx 读不到').toBeTruthy();
+    const m = /const OVERRIDE_ENGINES[^=]*=\s*\[([^\]]*)\]/.exec(src!);
+    expect(m, 'OVERRIDE_ENGINES 声明形态变了 —— 请同步本断言').toBeTruthy();
+    const overrideEngines = [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!).sort();
+    expect(overrideEngines).toEqual(nativesOf('nativeDocumentAttach'));
   });
 });

@@ -136,12 +136,41 @@ export function parseLocalFileHref(href: string): LocalLinkTarget | null {
   target.rawReference = path + (target.suffix ?? '') + formatLocation(target);
   return target;
 }
-/** path 是否落在 root 内（分隔符归一 + Windows 大小写不敏感）。 */
+/** path 是否落在 root 内（分隔符归一 + `.`/`..` 折叠 + Windows 大小写不敏感）。
+ *  `..` 必须在这里折叠：`root\..\secret` 的词法前缀看起来仍在根内，只做分隔符
+ *  归一会被绝对路径逃逸绕过（契约 362 的边界闸口）。 */
 export function isPathInside(path: string, root: string): boolean {
-  const norm = (s: string): string => s.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase();
+  const norm = (s: string): string => {
+    const unified = s.replace(/[\\/]+/g, '/');
+    const posixAbsolute = unified.startsWith('/');
+    // 盘符路径也是绝对路径（`..` 不能越过盘根），但归一化后不能加前导 `/`，
+    // 否则会被 POSIX 根 `/` 的包含判定误吞。
+    const absolute = posixAbsolute || /^[A-Za-z]:\//.test(unified);
+    const parts: string[] = [];
+    for (const part of unified.split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        const last = parts[parts.length - 1];
+        // 盘符不是可回退的目录段：`D:/..` 仍应落在盘根，而不是被折叠成相对路径。
+        const canPop = parts.length > 0 && last !== '..' && !(parts.length === 1 && /^[A-Za-z]:$/.test(last!));
+        if (canPop) parts.pop();
+        else if (!absolute) parts.push('..');
+        continue;
+      }
+      parts.push(part);
+    }
+    const joined = `${posixAbsolute ? '/' : ''}${parts.join('/')}`;
+    const trimmed = joined.replace(/\/+$/, '');
+    return (trimmed || (absolute ? '/' : '.')).toLowerCase();
+  };
   const p = norm(path);
   const r = norm(root);
-  return p === r || p.startsWith(`${r}/`);
+  return p === r || (r === '/' ? p.startsWith('/') : p.startsWith(`${r}/`));
+}
+
+/** path 是否落在**任一会话工作区根**内（多根工作区不能只看 active cwd）。 */
+export function isPathInsideAnyRoot(path: string, roots: readonly string[]): boolean {
+  return roots.some((root) => isPathInside(path, root));
 }
 
 /**

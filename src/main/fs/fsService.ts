@@ -14,8 +14,9 @@ import { promisify } from 'node:util';
 import { app, BrowserWindow, dialog, shell } from 'electron';
 
 import type { FileContent, FsCreateKind, FsNode, FsSearchFileHits, FsSearchHit, FsSearchRequest, FsSearchResult, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
-import type { FsGuardRule } from '@shared/types';
-import { isBrowserDocumentPath } from '@shared/localLinks';
+import type { FsGuardRule, SessionMeta } from '@shared/types';
+import { isBrowserDocumentPath, isPathInsideAnyRoot } from '@shared/localLinks';
+import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { assertFsEditAllowed, realpathResolved } from './guard';
@@ -92,24 +93,38 @@ export async function listTree(root: string, sub = ''): Promise<FsNode[]> {
   return nodes;
 }
 
-/** AI 正文提及的路径 → 工作区内真实文件。相对路径先按 root 直接拼；
- *  不存在时全树模糊定位：路径后缀匹配优先（`components/SettingsView.tsx`
- *  命中 `src/renderer/src/components/SettingsView.tsx`），退化为同名文件。
- *  绝对路径只认「存在」，不做模糊（指向工作区外的由调用方另行处理）。 */
-export async function resolveWorkspaceFile(root: string, rawPath: string): Promise<string | null> {
-  const isFile = async (p: string): Promise<boolean> => stat(p).then((s) => s.isFile()).catch(() => false);
-  if (isAbsolute(rawPath)) return (await isFile(rawPath)) ? rawPath : null;
+/** 模糊遍历的最大深度（与原实现一致，防病态目录树把点击拖死）。 */
+const FILE_WALK_MAX_DEPTH = 10;
+/** 同名兜底只需知道「是否唯一」；收集到 2 个即可判定歧义。 */
+const SAME_NAME_AMBIGUITY_LIMIT = 2;
 
-  const rootAbs = resolve(root);
-  const direct = resolve(rootAbs, rawPath);
-  if (await isFile(direct)) return direct;
+/** 一次工作区文件解析的命中结果（root 供 fs.tree 等需要归属根的调用方使用）。 */
+export interface WorkspaceFileHit {
+  /** 命中的工作区根；绝对路径直通时为空串。 */
+  root: string;
+  path: string;
+  kind: 'absolute' | 'direct' | 'suffix' | 'name';
+}
 
-  const want = rawPath.replace(/^[.\\/]+/, '').replace(/[\\/]+/g, '/').toLowerCase();
-  const base = want.split('/').pop()!;
-  let suffixHit: string | null = null;
-  let baseHit: string | null = null;
+/** 去掉开头的 `./` / `/` / `\`，统一分隔符并小写 —— 与原模糊匹配口径一致。 */
+function normalizeWorkspaceWant(rawPath: string): string {
+  return rawPath.replace(/^[.\\/]+/, '').replace(/[\\/]+/g, '/').toLowerCase();
+}
+
+/** 单根遍历：带目录的引用走后缀档（有路径亲和）；裸文件名只走同名档，
+ *  同名最多收集两个，供上层判「是否唯一」——裸文件名不能因为「任意子目录里的
+ *  同名文件都满足后缀」而抢跑，否则又会回到遍历序猜文件。 */
+async function walkWorkspaceRoot(
+  rootAbs: string,
+  want: string,
+  base: string,
+): Promise<{ suffix: string | null; names: string[] }> {
+  const suffixEligible = want.includes('/');
+  let suffix: string | null = null;
+  const names: string[] = [];
+  const ambiguous = (): boolean => !suffixEligible && names.length >= SAME_NAME_AMBIGUITY_LIMIT;
   const walk = async (dir: string, depth: number): Promise<void> => {
-    if ((suffixHit && baseHit) || depth > 10) return;
+    if (suffix || ambiguous() || depth > FILE_WALK_MAX_DEPTH) return;
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -117,6 +132,7 @@ export async function resolveWorkspaceFile(root: string, rawPath: string): Promi
       return; // 权限/符号链接坏链 — 跳过该子树
     }
     for (const e of entries) {
+      if (suffix || ambiguous()) return;
       if (IGNORED.has(e.name)) continue;
       const full = join(dir, e.name);
       if (e.isDirectory()) {
@@ -124,12 +140,107 @@ export async function resolveWorkspaceFile(root: string, rawPath: string): Promi
         continue;
       }
       const rel = relative(rootAbs, full).replace(/[\\/]+/g, '/').toLowerCase();
-      if (!suffixHit && (rel === want || rel.endsWith(`/${want}`))) suffixHit = full;
-      else if (!baseHit && e.name.toLowerCase() === base) baseHit = full;
+      if (suffixEligible && (rel === want || rel.endsWith(`/${want}`))) {
+        suffix = full;
+        return;
+      }
+      if (names.length < SAME_NAME_AMBIGUITY_LIMIT && e.name.toLowerCase() === base) names.push(full);
     }
   };
   await walk(rootAbs, 0);
-  return suffixHit ?? baseHit;
+  return { suffix, names };
+}
+
+/**
+ * AI 正文提及的路径 → 会话工作区真实文件（跨全部工作区根）。
+ *
+ * 解析优先级（与手机端 fs.resolve 共用本函数，契约 362）：
+ *   ① 相对路径按各根直拼（根序 = 会话 slot 顺序；真实精确路径优先）；
+ *   ② 工作区相对写法 `<根基名>/<rel>`：只在同名根内解析（根名重复时不猜）；
+ *   ③ 全树模糊：路径后缀匹配优先；同名档只在**全部根合计唯一**时放行，
+ *      多处同名返回 null（宁可报找不到，也不把用户导向语义无关的同名文件）。
+ * 绝对路径只认「存在」，不做模糊（指向工作区外的由调用方另行处理）。
+ */
+export async function resolveWorkspaceFileInRoots(
+  roots: readonly string[],
+  rawPath: string,
+): Promise<WorkspaceFileHit | null> {
+  const raw = rawPath.trim();
+  if (!raw || raw.includes('\0')) return null;
+  const isFile = async (p: string): Promise<boolean> => stat(p).then((s) => s.isFile()).catch(() => false);
+  if (isAbsolute(raw)) {
+    // 绝对路径必须先归一化 `..` 再判存在：返回原始串会把 `root\..\secret`
+    // 这类越界目标伪装成根内路径，让调用方的词法边界检查失效。
+    const target = resolve(raw);
+    return (await isFile(target)) ? { root: '', path: target, kind: 'absolute' } : null;
+  }
+
+  const rootList = [...new Set(roots.map((root) => resolve(root)))];
+  const want = normalizeWorkspaceWant(raw);
+  const base = want.split('/').pop()!;
+
+  // ① 直拼优先：真实存在的精确相对路径（例如 active 根内的 `service/config.json`）
+  //    必须先于根基名亲和命中，否则根内真有同名子目录时会被另一个同名根截胡。
+  for (let i = 0; i < rootList.length; i++) {
+    const direct = resolve(rootList[i]!, raw);
+    if (await isFile(direct)) return { root: rootList[i]!, path: direct, kind: 'direct' };
+  }
+
+  // ② 根基名亲和：AI 用 `app-api/config/x.json` 指代非 active 根时，
+  //    只在 `app-api` 这个根内找。根名重复（两个同名目录）时不做亲和，
+  //    落到下面的通用解析，避免按根序猜。
+  const affinity = rootAffinityOf(rootList, raw);
+  if (affinity) {
+    const { root, rel } = affinity;
+    const direct = resolve(root, rel);
+    if (await isFile(direct)) return { root, path: direct, kind: 'direct' };
+    const relWant = normalizeWorkspaceWant(rel);
+    const relBase = relWant.split('/').pop()!;
+    const found = await walkWorkspaceRoot(root, relWant, relBase);
+    if (found.suffix) return { root, path: found.suffix, kind: 'suffix' };
+    if (found.names.length === 1) return { root, path: found.names[0]!, kind: 'name' };
+    // 既然引用明确点名了根，就不该再落到别的根做模糊/同名兜底。
+    return null;
+  }
+
+  // ③ 全树模糊：后缀档优先；同名档只在全部根合计唯一时放行。
+  const nameHits: WorkspaceFileHit[] = [];
+  for (let i = 0; i < rootList.length; i++) {
+    const found = await walkWorkspaceRoot(rootList[i]!, want, base);
+    if (found.suffix) return { root: rootList[i]!, path: found.suffix, kind: 'suffix' };
+    for (const p of found.names) {
+      if (nameHits.length < SAME_NAME_AMBIGUITY_LIMIT) nameHits.push({ root: rootList[i]!, path: p, kind: 'name' });
+    }
+    // 裸文件名没有后缀档可再命中；已收集到两个同名即可判定歧义，无需继续扫其余根。
+    if (!want.includes('/') && nameHits.length >= SAME_NAME_AMBIGUITY_LIMIT) return null;
+  }
+  return nameHits.length === 1 ? nameHits[0]! : null;
+}
+
+/** 单根版本（保留既有调用面）：等价于只传一个根的 `resolveWorkspaceFileInRoots`。 */
+export async function resolveWorkspaceFile(root: string, rawPath: string): Promise<string | null> {
+  const hit = await resolveWorkspaceFileInRoots([root], rawPath);
+  return hit?.path ?? null;
+}
+
+/** 桌面 fs:resolve 的会话级入口：按会话全部工作区根解析 + 边界闸口。
+ *  独立成函数是为了让「只认 cwd」的回归能被单测直接打红（而不是藏在
+ *  registerIpc 的闭包里无人覆盖）。 */
+export async function resolveSessionWorkspaceFile(
+  meta: Pick<SessionMeta, 'cwd' | 'workspaceRoots' | 'chatMode'>,
+  rawPath: string,
+): Promise<string | null> {
+  if (meta.chatMode !== 'work') return null;
+  const roots = sessionRootsOf(meta);
+  if (roots.length === 0) return null;
+  const raw = rawPath.trim();
+  // 绝对路径先归一化 `..` 再判界：`root\..\secret` 的词法前缀看起来仍在根内。
+  const target = isAbsolute(raw) ? resolve(raw) : raw;
+  if (isAbsolute(raw) && !isPathInsideAnyRoot(target, roots)) return null;
+  const hit = await resolveWorkspaceFileInRoots(roots, target);
+  // 纵深防御：相对直拼可能带 `..` 逃逸，命中结果必须仍落在会话根集合内。
+  if (!hit || !isPathInsideAnyRoot(hit.path, roots)) return null;
+  return hit.path;
 }
 
 /** 工作区文本搜索的封顶参数：扫描深度 / 时限 / 二进制嗅探窗口 / 命中行截窗。 */

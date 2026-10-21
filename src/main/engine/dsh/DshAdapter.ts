@@ -27,6 +27,9 @@
  *   态经 `plan/mode` 会话事件回流；/permission 仅由权限档映射。
  * - steer 确认：prompt 必带的 requestId 落库为 user/message 事件的
  *   source.rpcId，据此发 steer.confirmed（steerConfirmable = true）。
+ * - steer 撤回：受理后引擎把消息插入 next-step 并落 `agent/inbox/spliced`
+ *   （`inserted[].source.rpcId` = requestId，`inserted[].id` = 收件箱项 id）；
+ *   撤回 = 按该 id 发 `session/updateQueue{action:'remove'}`（见 cancelSteer）。
  * - 审批/提问 = $events 瀑布（approval/request、user-questions/request），
  *   应答 = host.respondEvent（$events/result，clientId 绑定本代事件流）；
  *   瀑布撤回（cancel 帧）与他端已答同形；WS 断连广播 eventsReset 清挂起卡，
@@ -68,7 +71,7 @@ import {
   workflowViewUpsertAgent,
 } from '../workflowView';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -111,6 +114,7 @@ import {
   sessionProjectionsArgs,
   sessionPromptArgs,
   sessionSelectModelArgs,
+  sessionUpdateQueueArgs,
   subagentSettlementStatus,
   type DshDroppedImage,
   type DshCommandEntry,
@@ -118,6 +122,7 @@ import {
   type DshModelSelection,
   type DshNormalizedEvent,
   type DshQuestion,
+  type DshRpcCall,
   type DshSubagentDetail,
   type DshTokenUsage,
 } from './protocol';
@@ -229,6 +234,25 @@ interface DshPendingWorkflow {
   name: string;
 }
 
+/** 一条已受理、尚未被引擎消费的 steer（撤回台账）。
+ *
+ *  `engineItemId` 是 `agent/inbox/spliced.inserted[].id`（引擎收件箱项 id），也是
+ *  `session/updateQueue` 的 itemId —— **不是** prompt 的 requestId。spliced 帧可能
+ *  晚于 prompt 回执到达，故 `cancelSteer` 允许短暂等待（见 waitForSteerItem）。 */
+interface DshPendingSteer {
+  messageId: string;
+  turnId: number;
+  /** 引擎收件箱项 id（spliced 回填）；缺省 = 还没看到插入帧。 */
+  engineItemId?: string;
+  /** 等待 spliced 的唤醒口（由共享的 cancelPromise 单次挂载）。 */
+  wake?: () => void;
+  /** 唤醒原因：spliced 回填了 id / 已被消费 / 已撤销 / 回合收尾等不可判定。 */
+  wakeReason?: 'spliced' | 'consumed' | 'cancelled' | 'unknown';
+  /** 在途撤回的共享 Promise：同一 messageId 并发撤回复用同一条裁决，
+   *  不覆盖 wake、也不让先到的调用方假报 unknown。 */
+  cancelPromise?: Promise<SteerCancelResult>;
+}
+
 /** 无 phase 的 workflow 成员分组标题（脚本未调 `phase()` 钩子时）。 */
 const WORKFLOW_PHASELESS_TITLE = 'Members';
 
@@ -236,6 +260,8 @@ const WORKFLOW_PHASELESS_TITLE = 'Members';
  *  continuable 模式 = `started subagent <childId>`；one-shot 后台 = `started background subagent job <jobId>`。
  *  jobId 是**后台任务账本 id、不是会话 id**（one-shot 子代理没有子会话）—— 两者必须分开。 */
 const SUBAGENT_CREATED_RE = /^started subagent (\S+)$/;
+/** 后台 one-shot 作业回执：jobId 是后台任务账本 id（不是子会话 id）。 */
+const SUBAGENT_BACKGROUND_RE = /^started background subagent job (\S+)$/;
 /** 前台（`run_in_background: false`）派发：结果就是子代理的正文，没有独立卡片语义。 */
 const SUBAGENT_FOREGROUND_RE = /^started foreground subagent /;
 
@@ -361,8 +387,10 @@ export class DshAdapter implements EngineAdapter {
   /** ask_user 提问流（uiId → flow；minimal preset 无 ask_user，防御性处理）。 */
   private readonly questionFlows = new Map<string, DshQuestionFlow>();
   private readonly questionSteps = new Map<string, { flow: DshQuestionFlow; idx: number }>();
-  /** 待确认的 steer 注入（requestId → SessionManager 预登记的 messageId）。 */
-  private pendingSteer: { requestId: string; messageId: string; turnId: number } | undefined;
+  /** 待确认的 steer 注入台账（requestId → 预登记 messageId / 引擎收件箱项 id）。
+   *  用 Map 而非单槽：连续两条 steer 可以同时在途，单槽会让先发那条的
+   *  requestId 丢失（既确认不了也撤回不了）。 */
+  private readonly pendingSteer = new Map<string, DshPendingSteer>();
   /** 最近一次 goal/change 快照（**适配器权威**）。续跑轮次的推进只有
    *  `user/message` 一路信号（不带 status/objective），故由适配器在此快照上
    *  推进轮次后整份发出 —— 消费端无论「合并」还是「整份替换」都能拿到正确
@@ -699,17 +727,159 @@ export class DshAdapter implements EngineAdapter {
     const conn = this.host.conn();
     if (!conn) return false;
     const content = this.buildContent(text, attachments);
-    // steer 确认靠 user/message 事件回显的 requestId 对上预登记。
+    // steer 确认靠 user/message 事件回显的 requestId 对上预登记；撤回靠后续
+    // agent/inbox/spliced 把 requestId 映射到引擎收件箱项 id。
     const requestId = randomUUID();
-    if (messageId) this.pendingSteer = { requestId, messageId, turnId: this.turnId };
+    if (messageId) this.pendingSteer.set(requestId, { messageId, turnId: this.turnId });
     const call = await dshRpc(conn, 'session/prompt', sessionPromptArgs(requestId, this.sessionID, 'steer', content), DSH_CONTROL_TIMEOUT_MS);
     if (!call.ok) {
-      this.pendingSteer = undefined;
+      this.pendingSteer.delete(requestId);
       const message = 'transport' in call ? call.transport : call.error.message;
       log.warn('dsh', 'steer rejected', { sessionId: this.sessionID, message });
       return false;
     }
     return true;
+  }
+
+  /**
+   * 撤回一条已被受理、尚未被消费的 steer（「引导中」撤回）。
+   *
+   * 坐标来自 `agent/inbox/spliced`：引擎受理 steer 时把消息插入 next-step 并回显
+   * `inserted[].source.rpcId`（= prompt requestId）与 `inserted[].id`（引擎收件箱
+   * 项 id）。撤回 = `session/updateQueue{itemId, action:{kind:'remove'}}`。
+   *
+   * 结果契约：
+   *  · `'cancelled'` —— remove 成功；清本端登记并 emit `steer.cancelled`(reason:'user')；
+   *  · `'consumed'`  —— 引擎报 `session/queue-item-not-found`（项已被回合取走），
+   *                    或本端已无该条登记（已确认消费/从未投递）；**不清登记**
+   *                    （若有），等 user/message 回显（或回合收尾）收口；
+   *  · `'unknown'`   —— 等待 spliced 超时 / 协议或传输错误。
+   *                    绝不谎报成功，也绝不本地删项。
+   */
+  async cancelSteer(messageId: string): Promise<SteerCancelResult> {
+    let requestId: string | undefined;
+    let pending: DshPendingSteer | undefined;
+    for (const [rid, entry] of this.pendingSteer) {
+      if (entry.messageId === messageId) {
+        requestId = rid;
+        pending = entry;
+        break;
+      }
+    }
+    // 登记不存在 = 本端已无法定位该 steer（多半是 user/message 已确认消费并
+    // 清账，或从未登记）：两种情形都不可再撤回。与 claude/opencode 同口径返回
+    // 'consumed' —— 渲染层提示「已进入当前回合，无法撤回」，而不是「撤回失败，
+    // 请稍后重试」诱导用户做无用重试。
+    if (!pending || requestId === undefined) {
+      log.info('dsh', 'cancelSteer: no pending steer registered', { sessionId: this.sessionID, messageId });
+      return 'consumed';
+    }
+
+    // 双击/双端并发撤回同一条：复用同一在途裁决。否则第二次调用会在
+    // waitForSteerItem 覆盖 pending.wake，先发起的调用只能等满超时假报 unknown。
+    if (pending.cancelPromise) return pending.cancelPromise;
+    const run = this.runCancelSteer(requestId, pending);
+    pending.cancelPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (pending.cancelPromise === run) pending.cancelPromise = undefined;
+    }
+  }
+
+  /** cancelSteer 的实际流程（并发调用共享同一条 Promise）。 */
+  private async runCancelSteer(requestId: string, pending: DshPendingSteer): Promise<SteerCancelResult> {
+    const messageId = pending.messageId;
+    // spliced 帧可能晚于 prompt 回执：短暂等待它回填 engineItemId。等待期内的
+    // user/message（消费确认）或 canceled spliced（引擎撤销）会提前唤醒并给出结论。
+    if (!pending.engineItemId) {
+      const outcome = await this.waitForSteerItem(pending, DSH_STEER_SPLICE_WAIT_MS);
+      if (outcome === 'consumed') return 'consumed';
+      if (outcome === 'cancelled') return 'cancelled';
+      if (outcome !== 'spliced') return 'unknown';
+    }
+    const itemId = pending.engineItemId;
+    if (!itemId) return 'unknown';
+
+    const conn = this.host.conn();
+    if (!conn) return 'unknown';
+    let call: DshRpcCall;
+    try {
+      call = await dshRpc(
+        conn,
+        'session/updateQueue',
+        sessionUpdateQueueArgs(this.sessionID, itemId, { kind: 'remove' }),
+        DSH_CONTROL_TIMEOUT_MS,
+      );
+    } catch (err) {
+      log.warn('dsh', 'cancelSteer failed', { sessionId: this.sessionID, messageId, err: errMsg(err) });
+      return 'unknown';
+    }
+    if (call.ok) {
+      this.pendingSteer.delete(requestId);
+      this.emit({ type: 'steer.cancelled', messageId, reason: 'user' });
+      return 'cancelled';
+    }
+    // 项已不在待处理队列 = 已被当前回合取走（或已被引擎丢弃）：撤回失败，如实报
+    // consumed。登记保留给 user/message / 回合收尾收口（不在这里假装成功）。
+    if (!('transport' in call) && call.error.code === 'session/queue-item-not-found') return 'consumed';
+    const detail = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+    log.warn('dsh', 'cancelSteer failed', { sessionId: this.sessionID, messageId, detail });
+    return 'unknown';
+  }
+
+  /** 等 spliced 回填 engineItemId（或提前得到消费/撤销结论）；超时返回 unknown。 */
+  private waitForSteerItem(
+    pending: DshPendingSteer,
+    timeoutMs: number,
+  ): Promise<'spliced' | 'consumed' | 'cancelled' | 'unknown'> {
+    if (pending.engineItemId) return Promise.resolve('spliced');
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let wake: () => void;
+      const finish = (reason: 'spliced' | 'consumed' | 'cancelled' | 'unknown'): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        if (pending.wake === wake) pending.wake = undefined;
+        resolve(reason);
+      };
+      wake = (): void => finish(pending.wakeReason ?? 'unknown');
+      pending.wake = wake;
+      timer = setTimeout(() => finish('unknown'), timeoutMs);
+    });
+  }
+
+  /**
+   * `agent/inbox/spliced` → steer 台账。
+   *
+   * · 插入帧（`target:'next-step'`）：`inserted[].source.rpcId` 对上在途 steer 的
+   *   requestId → 记下 `inserted[].id`（updateQueue 的 itemId 真源），并唤醒
+   *   cancelSteer 的 spliced 等待窗口。
+   * · 丢弃帧（`outcome:'canceled'` + `target:'next-step'`，取消回合会清空该队列）：
+   *   载荷**不携被移除项身份**（removedCount 无 id），只能 best-effort 把所有仍
+   *   待确认的 steer 都当成被引擎撤销 —— 如实发 `steer.cancelled`(reason:'engine')，
+   *   让渲染层清「引导中」标记并保留队列项（绝不静默吞掉）。
+   *
+   * next-turn 帧不参与：撤回只针对已受理进当前回合的 steer。
+   */
+  private applyInboxSpliced(evt: Extract<DshNormalizedEvent, { kind: 'inboxSpliced' }>): void {
+    if (evt.target !== 'next-step') return;
+    if (evt.outcome === 'canceled') {
+      for (const [requestId, pending] of [...this.pendingSteer]) {
+        this.pendingSteer.delete(requestId);
+        pending.wakeReason = 'cancelled';
+        pending.wake?.();
+        this.emit({ type: 'steer.cancelled', messageId: pending.messageId, reason: 'engine' });
+      }
+      return;
+    }
+    for (const inserted of evt.inserted) {
+      if (!inserted.rpcId) continue;
+      const pending = this.pendingSteer.get(inserted.rpcId);
+      if (!pending) continue;
+      pending.engineItemId = inserted.id;
+      pending.wakeReason = 'spliced';
+      pending.wake?.();
+    }
   }
 
   async cancel(): Promise<void> {
@@ -1057,16 +1227,20 @@ export class DshAdapter implements EngineAdapter {
       }
       case 'userMessage': {
         // steer 确认：引擎真正消费（落库）了注入 —— requestId 对上预登记。
-        const pending = this.pendingSteer;
-        if (pending && evt.rpcId && evt.rpcId === pending.requestId) {
-          this.pendingSteer = undefined;
-          this.emit({ type: 'steer.confirmed', turnId: pending.turnId, messageId: pending.messageId });
+        if (evt.rpcId) {
+          const pending = this.pendingSteer.get(evt.rpcId);
+          if (pending) {
+            this.pendingSteer.delete(evt.rpcId);
+            pending.wakeReason = 'consumed';
+            pending.wake?.();
+            this.emit({ type: 'steer.confirmed', turnId: pending.turnId, messageId: pending.messageId });
+          }
         }
         // 宿主后台任务结算通知（`tool-jobs`）：子代理以 one-shot 后台**作业**形态派发时
         // （`started background subagent job <jobId>`），这是它**唯一**的终态信号 ——
         // 收不到就等于那张卡永远转圈。按 summary 里的 `[status: …]` 收卡。
         if (evt.sourceKind === 'tool-jobs' && evt.sourceSummary) {
-          this.settleJobNotice(evt.sourceSummary);
+          this.settleJobNotice(evt.sourceSummary, evt.text);
         }
         // 续跑轮次推进（source.kind='goal'）：goal/change **不**随轮次提交，
         // 这是唯一的实时轮次信号。整份快照 + 新轮次发出，不触碰 status
@@ -1075,6 +1249,10 @@ export class DshAdapter implements EngineAdapter {
           this.goalSnapshot = { ...this.goalSnapshot, roundsStarted: evt.goalRound };
           this.emit({ type: 'goal.update', goal: this.goalSnapshot });
         }
+        return;
+      }
+      case 'inboxSpliced': {
+        this.applyInboxSpliced(evt);
         return;
       }
       case 'subagentCatalog': {
@@ -1804,6 +1982,19 @@ export class DshAdapter implements EngineAdapter {
     const view = this.viewByCallId(callId);
     if (!view && !this.pendingSubagents.some((p) => p.callId === callId)) return false;
     const body = text.trim();
+    const backgroundJob = SUBAGENT_BACKGROUND_RE.exec(body);
+    if (backgroundJob) {
+      // one-shot 后台作业：登记共享后台账本，回合收尾时 backgroundPending
+      // 才能看见它；终态由 tool-jobs 通知按 jobId 结算。
+      this.bg.register(backgroundJob[1]!, { title: view?.label ?? 'background subagent' });
+      const frame = buildToolCard({
+        turnId: view?.turnId ?? this.turnId,
+        toolCallId: callId,
+        content: buildToolContent({ receipt: true, text }),
+      });
+      if (frame) this.emit(frame);
+      return true;
+    }
     if (SUBAGENT_CREATED_RE.test(body) || SUBAGENT_FOREGROUND_RE.test(body)) {
       // 回执只落文案，卡保持 in_progress —— childId 由随后到达的 `subagent/catalog`
       // 正式登记（父流保证 catalog 在 tool/result 之前，实测 seq 217→219→220）。
@@ -2171,9 +2362,13 @@ export class DshAdapter implements EngineAdapter {
    * 后台**作业**结算通知（`tool-jobs`）：one-shot 子代理以作业形态派发时，
    * 这是它唯一的终态信号。按 summary 的 `subagent <label>` 段回找卡片。
    */
-  private settleJobNotice(summary: string): void {
+  private settleJobNotice(summary: string, text?: string): void {
     const status = jobSettlementStatus(summary);
     if (!status || status === 'running') return;
+    // 宿主通知正文里带 `background job <jobId> (subagent: <label>)`：jobId 是
+    // 共享后台账本的 key，先按它结算，再按 label 收卡。
+    const jobId = /background job (\S+)\s*\(/i.exec(text ?? '')?.[1];
+    if (jobId) this.bg.settle({ key: jobId, onUnderflow: 'ignore' });
     const view = [...this.subagents.values()].find((v) => !v.settled && summary.includes(v.label));
     if (!view) return;
     this.settleSubagentByCallId(
@@ -2457,7 +2652,13 @@ export class DshAdapter implements EngineAdapter {
     } finally {
       this.turnWatchdog.disarm();
       this.turnDone = undefined;
-      this.pendingSteer = undefined;
+      // 回合收尾 = 在途 steer 的确认/撤回窗口结束：唤醒等待者并清账（不猜结果，
+      // 让 cancelSteer 落 unknown；真实的消费/撤销已由事件路径先行收口）。
+      for (const pending of this.pendingSteer.values()) {
+        pending.wakeReason = 'unknown';
+        pending.wake?.();
+      }
+      this.pendingSteer.clear();
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
   }
@@ -2605,6 +2806,17 @@ export class DshAdapter implements EngineAdapter {
     this.spontaneous = false;
     this.engineTurn = undefined;
     this.retryAnnounced.clear();
+    // goal 活跃时的引擎自发回合不是链终点：即使调用方统一传了 task，也必须
+    // 标成 undefined（与 claude/kimi/codex 同口径），否则外层折叠会在每个
+    // goal 轮次之间提前收口。goal 完成/无 goal 才落 task/goal-idle。
+    const effectiveBackgroundKind =
+      backgroundKind === 'task'
+        ? this.goalSnapshot
+          ? this.goalSnapshot.status === 'active'
+            ? undefined
+            : 'goal-idle'
+          : 'task'
+        : backgroundKind;
     // DSH TokenUsage：input 三桶互斥（billed input = 三者之和），reasoning 已
     // 折进 output（deepseek completion_tokens ⊇ reasoning_tokens；pi-ai 同样
     // folded —— dsh 自身 token-meter 投影也只加四桶）——归一成 codex 语义：
@@ -2618,9 +2830,17 @@ export class DshAdapter implements EngineAdapter {
       type: 'turn.ended',
       turnId: this.turnId,
       stopReason,
-      backgroundKind,
+      backgroundKind: effectiveBackgroundKind,
+      // 自发 task/goal-idle 回合是用户可见的阶段回答；必须产 turn_end，
+      // 否则消息层没有阶段边界，多阶段任务链无法收进外层 Worked for。
+      // error 回合仍走「不产统计行」的全局口径（错误卡本身已可见）。
+      ...(stopReason === 'background' && (backgroundKind === 'task' || backgroundKind === 'goal-idle')
+        ? { showStats: true as const }
+        : {}),
       usage,
       durationMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined,
+      // 与其它引擎同口径：后台账本仍有存活/待接续时不得判链终点。
+      backgroundPending: this.bg.hasPending(),
       resolvedModel: this.routed ? `${this.routed.provider}/${this.routed.model}` : undefined,
     });
     done();
@@ -3241,6 +3461,10 @@ export class DshAdapter implements EngineAdapter {
 // 冷编译首跑），否则外层先杀导致「刚编译完就被重启」。
 const DSH_START_DEADLINE_MS = 90_000;
 const DSH_CONTROL_TIMEOUT_MS = 15_000;
+/** 撤回时等待 `agent/inbox/spliced` 回填 engineItemId 的上限：prompt 回执与插入帧
+ *  在实测里相邻到达（同一 agent 循环），1.5s 足够覆盖事件流抖动；超时按 unknown
+ *  返回（不猜「已消费」）。 */
+const DSH_STEER_SPLICE_WAIT_MS = 1_500;
 /** `/compact` 是**阻塞式**长命令（RPC 返回即压缩结束）：大历史的一次 summarize
  *  调用可能数分钟，故与控制面超时分开（15s 会必然误判为失败）。 */
 const DSH_COMPACT_TIMEOUT_MS = 600_000;

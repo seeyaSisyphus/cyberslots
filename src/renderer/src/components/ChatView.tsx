@@ -69,9 +69,9 @@ import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import PlanetOrbit from './PlanetOrbit';
 import { useOverlayHostStore } from '../store/overlayHostStore';
-import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { IconButton } from './IconButton';
+import PopoverSurface from './PopoverSurface';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
@@ -303,7 +303,26 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tryScroll = (): void => {
-      const el = scrollRef.current?.querySelector(`[data-msg-id="${messageId}"]`) as HTMLElement | null;
+      // 外层任务 Worked for 把阶段正文收进了折叠子树：先找精确 data-msg-id；
+      // 找不到时再找带 data-message-ids 的折叠容器，并点开它再重试一次，
+      // 让嵌套阶段正文的 data-msg-id 进入 DOM（与 BackgroundRail / 手机端
+      // findJumpNode 的 dual selector 同源口径）。
+      const root = scrollRef.current;
+      const exact = root?.querySelector(`[data-msg-id="${messageId}"]`) as HTMLElement | null;
+      let el = exact;
+      if (!el) {
+        const wrapper = root?.querySelector(`[data-message-ids~="${messageId}"]`) as HTMLElement | null;
+        if (wrapper) {
+          const toggle = wrapper.querySelector('button');
+          if (toggle && !wrapper.dataset.msgId?.includes(messageId) && attempt < delays.length - 1) {
+            toggle.click();
+            attempt += 1;
+            timer = setTimeout(tryScroll, 80);
+            return;
+          }
+          el = wrapper;
+        }
+      }
       if (!el) {
         if (attempt < delays.length - 1) {
           timer = setTimeout(tryScroll, delays[++attempt]!);
@@ -1163,9 +1182,9 @@ function TermRailButton({
   onPickFolder: (cwd: string) => void;
 }): JSX.Element {
   const t = useT();
-  // airspace：多目录菜单向左展开会盖住 dock「网页」原生 view 区域，走计数开关
-  // 让 WebBrowserPanel 在打开期间隐藏网页（useAirspaceMenu 详见其文件头）。
-  const [open, setOpen] = useAirspaceMenu();
+  // airspace：多目录菜单向左展开可能伸进 dock「网页」原生 view 区域；
+  // PopoverSurface 只在矩形真实相交时登记 popover reason（airspace 统一契约）。
+  const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -1176,13 +1195,6 @@ function TermRailButton({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [open]);
-
-  // 下拉锚点：同 OpenInRail — rail 在最右列且外层 overflow-clip，fixed 向左展开。
-  const dropStyle = (): React.CSSProperties => {
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    return { position: 'fixed', top: r.top, right: Math.max(8, window.innerWidth - r.left + 6) };
-  };
 
   return (
     <div className="relative">
@@ -1200,35 +1212,38 @@ function TermRailButton({
         <SquareTerminal size={16} />
       </button>
       </Tip>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div
-            style={dropStyle()}
-            className="z-20 max-h-[70vh] min-w-52 overflow-y-auto rounded-lg border border-line bg-bg-input py-1 shadow-lg"
+      <PopoverSurface
+        open={open}
+        anchorRef={btnRef}
+        align="left-end"
+        gap={6}
+        z="z-20"
+        backdropZ="z-10"
+        animated={false}
+        onDismiss={() => setOpen(false)}
+        source="rail.term"
+        className="max-h-[70vh] min-w-52 overflow-y-auto rounded-lg border border-line bg-bg-input py-1 shadow-lg"
+      >
+        {folders.map((f, i) => (
+          <button
+            key={f}
+            title={f}
+            onClick={() => {
+              setOpen(false);
+              onPickFolder(f);
+            }}
+            className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-ink transition hover:bg-bg-hover"
           >
-            {folders.map((f, i) => (
-              <button
-                key={f}
-                title={f}
-                onClick={() => {
-                  setOpen(false);
-                  onPickFolder(f);
-                }}
-                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12px] text-ink transition hover:bg-bg-hover"
-              >
-                <SquareTerminal size={13} className="shrink-0 text-ink-soft" />
-                <span className="min-w-0 flex-1 truncate">
-                  {t('dockNewTerminal')} · {termBasename(f)}
-                </span>
-                {i === 0 && (
-                  <span className="shrink-0 rounded border border-line px-1 text-[9.5px] text-ink-faint">{t('primaryFolder')}</span>
-                )}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
+            <SquareTerminal size={13} className="shrink-0 text-ink-soft" />
+            <span className="min-w-0 flex-1 truncate">
+              {t('dockNewTerminal')} · {termBasename(f)}
+            </span>
+            {i === 0 && (
+              <span className="shrink-0 rounded border border-line px-1 text-[9.5px] text-ink-faint">{t('primaryFolder')}</span>
+            )}
+          </button>
+        ))}
+      </PopoverSurface>
     </div>
   );
 }

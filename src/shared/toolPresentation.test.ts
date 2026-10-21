@@ -62,6 +62,15 @@ describe('toolPresentationOf：固定分派顺序（顺序即优先级）', () =
     expect(toolPresentationOf(tool({ toolKind: 'other', title: '已压缩上下文：932k (93.2%) → 10.4k (1.0%)' }))).toBe('compact');
   });
 
+  it('★ 已知工具类型不被压缩标题启发式误判（搜索 pattern / 命令以压缩标记开头）', () => {
+    // 把 title 启发式放回无条件分支 → 前两条断言红（搜索/命令卡被压缩卡吞掉）。
+    expect(toolPresentationOf(tool({ toolKind: 'search', title: '正在压缩上下文 | CompactionCard' }))).toBe('line');
+    expect(toolPresentationOf(tool({ toolKind: 'execute', title: 'Compacting context' }))).toBe('shell');
+    // 无类型 / 兜底类仍按标题识别（历史压缩卡兼容）。
+    expect(toolPresentationOf(tool({ toolKind: 'other', title: 'Compacting context' }))).toBe('compact');
+    expect(toolPresentationOf(tool({ toolKind: undefined, title: 'Context compacted' }))).toBe('compact');
+  });
+
   it('task：kind / 工具名 / 结构化 progress / 手机顶层 task / bgWait', () => {
     // 删掉任一侧（kind、name、结构化 progress、顶层 progress、task、bgWait）→ 对应形态红。
     expect(toolPresentationOf(tool({ toolKind: 'task' }))).toBe('task');
@@ -232,6 +241,67 @@ describe('summarizeActivity：只统计 tool_call，thinking 不计入', () => {
       entry('tool_call', { toolKind: 'other', toolName: 'mcp__x__y' }),
     ]);
     expect(counts).toEqual({ commands: 1, reads: 2, searches: 1, fetches: 1, agents: 1, others: 1, total: 7, failed: 1 });
+  });
+
+  it('★ files 按唯一文件计数：同一文件多次读取只算一次（全文 + 任意选择器）', () => {
+    // 删掉 read 去重 → 第一条 reads 变 3，断言红。
+    const counts = summarizeActivity([
+      entry('tool_call', { toolKind: 'read', locations: ['/p/a.ts'] }),
+      entry('tool_call', { toolKind: 'read', locations: ['/p/a.ts'] }),
+      entry('tool_call', { toolKind: 'read', locations: ['/p/b.ts'] }),
+    ]);
+    expect(counts.reads).toBe(2);
+    expect(counts.total).toBe(3);
+
+    // 完整 read 选择器语法（:raw / :N+K / :N- / 多区间 / 复合 / 视频）都归一到同一文件。
+    const selectors = ['', ':raw', ':50+100', ':50-', ':1-10,20-30', ':raw:50-100', ':50-100:raw', ':1h5m42s'];
+    const omp = summarizeActivity([
+      ...selectors.map((sel) => entry('tool_call', { toolKind: 'read', title: `src/a.ts${sel}` })),
+      entry('tool_call', { toolKind: 'read', title: '[src/a.ts#CF84]' }),
+      entry('tool_call', { toolKind: 'read', title: '[src/a.ts#ABCD]' }),
+    ]);
+    expect(omp.reads).toBe(1);
+
+    // 非路径标题（intent 短语 / 裸工具名）不是文件身份：不同文件不得误并。
+    expect(
+      summarizeActivity([
+        entry('tool_call', { toolKind: 'read', title: 'Reading the config' }),
+        entry('tool_call', { toolKind: 'read', title: 'Reading the config' }),
+      ]).reads,
+    ).toBe(2);
+    expect(
+      summarizeActivity([
+        entry('tool_call', { toolKind: 'read', title: 'Read' }),
+        entry('tool_call', { toolKind: 'read', title: 'Read' }),
+      ]).reads,
+    ).toBe(2);
+
+    // 路径归一：分隔符 / 盘符大小写 / ./ 前缀；不同目录的同名文件不并。
+    expect(
+      summarizeActivity([
+        entry('tool_call', { toolKind: 'read', locations: ['D:\\repo\\a.ts'] }),
+        entry('tool_call', { toolKind: 'read', locations: ['d:/repo/a.ts'] }),
+        entry('tool_call', { toolKind: 'read', locations: ['./src/b.ts'] }),
+        entry('tool_call', { toolKind: 'read', locations: ['src/b.ts'] }),
+      ]).reads,
+    ).toBe(2);
+    expect(
+      summarizeActivity([
+        entry('tool_call', { toolKind: 'read', locations: ['/p/a.ts'] }),
+        entry('tool_call', { toolKind: 'read', locations: ['/q/a.ts'] }),
+      ]).reads,
+    ).toBe(2);
+
+    // 路径本身含 `#`：信封按最后一个 `#` 切，不得把 `C#.md` 截成 `C`。
+    expect(
+      summarizeActivity([
+        entry('tool_call', { toolKind: 'read', title: '[docs/C#.md#CF84]' }),
+        entry('tool_call', { toolKind: 'read', title: 'docs/C#.md' }),
+      ]).reads,
+    ).toBe(1);
+
+    // 无身份（title/locations 缺失）→ 按调用计，绝不把不同文件误并。
+    expect(summarizeActivity([entry('tool_call'), entry('tool_call')]).reads).toBe(2);
   });
 });
 

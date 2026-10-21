@@ -24,6 +24,7 @@
     // 该目录**——实测 mobile 下 0 条命中，门禁留洞。改别名请同时改 vite.config.ts。
     "paths": {
       "@shared/*": ["../src/shared/*"],
+      "@shared-ui/*": ["../src/shared-ui/*"],
       "@test/*": ["../test/*"]
     }
   },

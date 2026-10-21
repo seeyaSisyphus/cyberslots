@@ -47,10 +47,9 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
       return 'settingEffectPermClaude';
     case 'kimi':
       return 'settingEffectPermKimi';
-    case 'omp':
-    // omp-rpc 与 omp 同一二进制、同权限语义 → 共用 omp 文案（**不落 default 的 codex 文案**，
-    // 否则用户以为改的是 codex 的权限模型）。
     case 'omp-rpc':
+      // 共用 oh-my-pi 文案（**不落 default 的 codex 文案**，否则用户以为改的是
+      // codex 的权限模型）。
       return 'settingEffectPermOmp';
     case 'antigravity':
       return 'settingEffectPermAgy';

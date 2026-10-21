@@ -16,7 +16,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
-import { planModeSupported } from '@shared/types';
+import { planModeEngineSupported, planModeSupported } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
 import { normalizeFollowItem } from './protocol';
@@ -68,7 +68,8 @@ describe('dsh Plan 闸口（planModeSupported 按 preset 分档）', () => {
   });
 
   it('★ 缺省 preset 按支持判（roster 默认 = standard），未知 id 也不误判为不支持', () => {
-    expect(planModeSupported('dsh')).toBe(true);
+    // 第二参必填（可显式 undefined）：漏传会让 dsh minimal 静默按 standard 判支持（漏闸），
+    // 故由类型层强制调用方表态；这里显式传 undefined 保持原语义。
     expect(planModeSupported('dsh', undefined)).toBe(true);
     expect(planModeSupported('dsh', 'user-authored')).toBe(true);
   });
@@ -76,6 +77,23 @@ describe('dsh Plan 闸口（planModeSupported 按 preset 分档）', () => {
   it('★ 非 dsh 引擎走矩阵，不受 preset 参数影响', () => {
     expect(planModeSupported('claude', 'minimal')).toBe(true);
     expect(planModeSupported('opencode', undefined)).toBe(true);
+  });
+
+  it('★ 轴可见性 ≠ 实例可用性：planModeEngineSupported 判「有没有 Plan 轴」', () => {
+    // dsh 恒 true（standard/ptc/cordis 都挂 plan-mode，只有 minimal 没有）——
+    // 与改动前单参调用 planModeSupported('dsh') 逐字等价，不得写成 PLAN_MODE_SUPPORT.dsh（恒 false）。
+    expect(planModeEngineSupported('dsh')).toBe(true);
+    // 实例可用性仍按 preset 分档（轴在，但 minimal 档不可用）。
+    expect(planModeSupported('dsh', 'minimal')).toBe(false);
+    // 引擎级无 Plan 轴的 omp-rpc：UI Plan 入口整条隐藏。
+    expect(planModeEngineSupported('omp-rpc')).toBe(false);
+    expect(planModeSupported('omp-rpc', undefined)).toBe(false);
+    // 矩阵为 true 的引擎在轴与实例两侧一致。
+    expect(planModeEngineSupported('claude')).toBe(true);
+    expect(planModeEngineSupported('codex')).toBe(true);
+    expect(planModeEngineSupported('opencode')).toBe(true);
+    expect(planModeEngineSupported('kimi')).toBe(true);
+    expect(planModeEngineSupported('antigravity')).toBe(true);
   });
 });
 

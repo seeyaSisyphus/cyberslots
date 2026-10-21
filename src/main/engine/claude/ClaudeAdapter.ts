@@ -72,8 +72,9 @@ import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { builtinAgentEnvOverrides, builtinAgentSwitchKey, engineBuiltinAgent, engineBuiltinAgents } from '@shared/subagentPresets';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { stripGatewaySegments } from '@shared/modelName';
+import { truncateOneLine } from '@shared/text';
 import { normalizeSkillProposals } from '@shared/skillProposal';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
 import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import {
   isWorkflowToolName,
@@ -116,6 +117,9 @@ const AGENT_SETTLE_FALLBACK_MS = 15_000;
 /** 已发卡工具 id 台账上界（`tool_use_summary` 认领用）：长会话里只保留最近 N 个，
  *  防无界增长；更早的摘要帧按「无命中」丢弃（宁可少挂一行，绝不新建卡）。 */
 const MAX_EMITTED_TOOL_IDS = 512;
+/** 子代理内部 tool_use id 台账上界：只用于拒绝主会话认领其 task_started，
+ *  终态帧紧随 tool_use 到达，最近 N 个足够覆盖在途窗口。 */
+const MAX_SUBAGENT_TOOL_IDS = 512;
 /** 工具摘要去重台账上界（同一摘要重发不叠帧）。 */
 const MAX_TOOL_SUMMARIES = 64;
 
@@ -128,6 +132,14 @@ const BG_PENDING_TIMEOUT_MS = 30_000;
 /** 待确认 steer 台账的上界（防引擎既不消费也不发终态时无界增长；
  *  超限丢最旧，被丢者由 SessionManager 的 60s 兜底回显收口 —— 消息不丢）。 */
 const MAX_PENDING_STEER_UUIDS = 64;
+
+/** `cancel_async_message` 的 control_response 等待上限：正常回执应在毫秒级到达；
+ *  超时 = 协议面不可判定（旧 CLI 不认识该 subtype / 帧丢失），如实返回 `unknown`。 */
+const STEER_CANCEL_RESPONSE_TIMEOUT_MS = 3_000;
+/** 回执 `cancelled:false` 后的命运帧等待窗口（`command_lifecycle` 的 started /
+ *  cancelled 是「已被消费 / 已被撤销」的权威判决）：给引擎一个事件边界的时间，
+ *  超时按 `unknown` 收口（**保留台账**，后续命运帧仍会走 handleCommandLifecycle）。 */
+const STEER_CANCEL_LIFECYCLE_TIMEOUT_MS = 2_500;
 
 /** `system/init.tools` 的已知工具名（2.1.296 `sdk-tools.d.ts` + 兼容别名）。
  *  仅用于「上游新增工具」的运行时审计：未知工具仍走通用卡，**不阻断**。
@@ -317,6 +329,26 @@ interface PendingQuestionFlow {
   uiId: string;
 }
 
+/** 一条在途的「撤回引导」请求（`cancel_async_message`）。
+ *
+ *  两段式等待（协议事实）：
+ *   ① `control_response` 的 `{cancelled:boolean}` —— true 即撤销成功；
+ *   ② `cancelled:false` = 命令已不在队列（可能刚被 started 消费），CLI 不再给
+ *      更细的原因 ⇒ 转入命运帧窗口，等 `command_lifecycle{started|cancelled}` 定案。
+ *
+ *  以 uuid 为键（与 `pendingSteerUuids` 同键）：同一队列项的重复点击复用同一条
+ *  在途请求，不重复发 control_request。 */
+interface PendingSteerCancel {
+  messageId: string;
+  uuid: string;
+  requestId: string;
+  resolve: (result: SteerCancelResult) => void;
+  promise: Promise<SteerCancelResult>;
+  timer: NodeJS.Timeout | undefined;
+  /** `response` = 等 control_response；`lifecycle` = 等命运帧判决。 */
+  phase: 'response' | 'lifecycle';
+}
+
 export class ClaudeAdapter implements EngineAdapter {
   private child: ChildProcessWithoutNullStreams | undefined;
   private subagentDefs: ResolvedSubagentDef[] = [];
@@ -462,6 +494,11 @@ export class ClaudeAdapter implements EngineAdapter {
    *  认领这些 id。对未知 id 发 `tool.upsert` 会在 fold 里**新建**一张 pending 卡
    *  （标题 = UUID、永久转圈）—— 宁可丢弃摘要，绝不凭空造卡。 */
   private readonly emittedToolIds = new Set<string>();
+  /** 子代理转发的内部 tool_use_id（`parent_tool_use_id` 非空，有界 FIFO）：主会话
+   *  **不得**认领这些 id 的 task_started —— 其终态 task_notification 只投递给子代理，
+   *  父会话永远等不到；认领会挂起回合并在消息库留下永不收敛的
+   *  `{background:true}` 占位卡（2026-10-20 僵尸后台卡事故）。 */
+  private readonly subagentToolUseIds = new Set<string>();
   /** 逐工具已上报的 elapsed（整秒）：`heartbeat` / 重复帧同值不重绘。 */
   private readonly toolProgressSeen = new Map<string, number>();
   /** 已上报 retry 微标的卡 id：后续不带 `subagent_retry` 的进度帧要**显式清键**
@@ -635,7 +672,11 @@ export class ClaudeAdapter implements EngineAdapter {
    *  hard failure」⇒ `started → cancelled` 是合法序列。若在 `started` 就删台账，后续
    *  那条 `cancelled` 会撞上「非本端 uuid」早退被无声丢弃，已发出的「已送达」宣称
    *  就成了**不可撤回**的谎言。故条目保留 `confirmed` 位直到终态帧才清。 */
-  private readonly pendingSteerUuids = new Map<string, { messageId: string; confirmed: boolean }>();
+  private readonly pendingSteerUuids = new Map<string, { messageId: string; confirmed: boolean; cancelPending?: boolean }>();
+  /** 在途的撤回请求（uuid → 等待器）。`cancelPending` 位由 `cancelSteer` 在**发请求前**
+   *  置位（prewait）：`command_lifecycle{started}` 先于 control_response 到达时，
+   *  据此立即判定「已进入当前回合」并兑现等待器，不必干等回执超时。 */
+  private readonly pendingSteerCancels = new Map<string, PendingSteerCancel>();
   /** 是否已发出模型/模式列表（避免重复）。 */
   private announcedMeta = false;
   /** 新会话由我方生成确定性 session-id（传 --session-id）；续接/分叉不置。 */
@@ -898,6 +939,9 @@ export class ClaudeAdapter implements EngineAdapter {
     // （重）spawn = 新事件代际：上一代的排队命令全部随进程消失，待确认 steer
     // 永不兑现（新代的 command_lifecycle 不会带旧 uuid）—— 清账，防 uuid 台账
     // 跨代堆积；`SessionManager` 的 60s 兜底负责如实回显 + 记 steer-unconfirmed。
+    // 在途撤回请求同代际作废（旧进程不会再有 control_response），先以 'unknown'
+    // 兑现等待器再清台账，避免 UI 的撤回按钮永远转圈。
+    this.clearPendingSteerCancels();
     this.pendingSteerUuids.clear();
     // interrupt 回执台账同代际作废（旧进程不会再有回执；有界但没必要跨代保留）。
     this.pendingInterruptIds.clear();
@@ -911,6 +955,7 @@ export class ClaudeAdapter implements EngineAdapter {
     // 工具进度/摘要台账同代际作废：旧进程的 tool_use_id 不会出现在新代线网上，
     // 留着只会让迟到摘要命中一个已不存在的卡 id。
     this.emittedToolIds.clear();
+    this.subagentToolUseIds.clear();
     this.toolProgressSeen.clear();
     this.toolSummarySeen.clear();
     this.retryToolUses.clear();
@@ -1042,6 +1087,8 @@ export class ClaudeAdapter implements EngineAdapter {
     this.questionSteps.clear();
     // 待确认 steer 清账（会话销毁）：不发确认 —— 引擎已随会话消失，那条 steer
     // 永远不会被消费。`SessionManager` 的 60s 兜底会照常回显并记 steer-unconfirmed。
+    // 在途撤回请求同样作废（等待器以 'unknown' 收口）。
+    this.clearPendingSteerCancels();
     this.pendingSteerUuids.clear();
     if (this.turnDone) {
       this.turnDone();
@@ -1069,6 +1116,7 @@ export class ClaudeAdapter implements EngineAdapter {
     // 但残留会让「本进程代级已死」的旧账被下一代的兜底守卫读到。
     this.toolCallSeen.clear();
     this.emittedToolIds.clear();
+    this.subagentToolUseIds.clear();
     this.toolProgressSeen.clear();
     this.toolSummarySeen.clear();
     this.retryToolUses.clear();
@@ -1778,6 +1826,12 @@ export class ClaudeAdapter implements EngineAdapter {
   private handleControlResponse(ev: Record<string, unknown>): void {
     const response = ev.response as Record<string, unknown> | undefined;
     const requestId = String(response?.request_id ?? ev.request_id ?? '');
+    // 撤回引导回执（csc-*）：`{cancelled:boolean}` 决定撤销成功与否；false 时转
+    // 命运帧窗口继续判定（见 handleSteerCancelResponse）。
+    if (requestId.startsWith('csc-')) {
+      this.handleSteerCancelResponse(requestId, response);
+      return;
+    }
     if (requestId.startsWith('mode-')) {
       this.handleModeResponse(requestId, response);
       return;
@@ -1965,6 +2019,7 @@ export class ClaudeAdapter implements EngineAdapter {
       this.apiCallsReportedByModel.clear();
       this.inFlightFrameIds.clear();
     }
+    this.clearPendingSteerCancels();
     this.pendingSteerUuids.clear();
     this.pendingInterruptIds.clear();
     this.requestInFlight = false;
@@ -2012,6 +2067,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.toolCallSeen.clear();
     // 进度/摘要台账随对话作废：新会话的 tool_use_id 空间与旧会话无关。
     this.emittedToolIds.clear();
+    this.subagentToolUseIds.clear();
     this.toolProgressSeen.clear();
     this.toolSummarySeen.clear();
     this.retryToolUses.clear();
@@ -2739,6 +2795,10 @@ export class ClaudeAdapter implements EngineAdapter {
         // 确认锚点：此刻起模型的下一次请求必然带上这条输入。
         // **台账保留**（只翻 confirmed 位）—— 等终态帧来清（见方法头 D1 注释）。
         entry.confirmed = true;
+        // 撤回请求在途时引擎说已 started ⇒ 已进入当前回合，撤回失败。立即兑现
+        // 等待器（'consumed'），不让用户干等 control_response / 命运帧超时；
+        // 之后若回执 cancelled:false 到达，记录已不在，自然忽略。
+        if (entry.cancelPending) this.settleSteerCancel(uuid, 'consumed');
         // turnId 归属（对抗评审 D3）：本端仍在跑回合（promptActive）⇒ 确认属于当前
         // 回合，按当前号归属；否则 = 纯文本竞态（result 已收尾、引擎正要另起回合答它），
         // 此刻 this.turnId 还是**上一个**回合 —— 发 0 哨兵让渲染层的 fold 回填按
@@ -2768,20 +2828,38 @@ export class ClaudeAdapter implements EngineAdapter {
           });
         } else {
           log.warn('engine.claude', 'steer never reached the model', { messageId, uuid, state });
-          // **未确认即被撤**：引擎在 t≈0 就明说这条不会进模型，但本端对
-          // `SessionManager` 只有「确认 / 60s 超时兜底」两条路 —— 那条兜底会照常
-          // 回显 user.echo，渲染层据此把队列项移出（chatStore 的 user.echo 分支），
-          // 于是这段文字**既没送达、也不在队列里**（对抗评审 D2 点名的静默丢失）。
-          // 本适配器无法把已返回的 true 翻案，也没有跨引擎的「引导被拒」事件可发
-          // （EngineEvent 无该成员），故**至少在对话流里如实告知**：这条引导没送达。
-          this.emit({
-            type: 'system.notice',
-            turnId: -1,
-            text: L(
-              '这条引导未送达引擎（命令被取消或被拒），模型没有看到它，请重新发送',
-              'This steer was not delivered (the command was cancelled or refused) — the model never saw it; please send it again',
-            ),
-          });
+          if (entry.cancelPending) {
+            // 用户主动撤回在途：命运帧 cancelled 正是**撤回成功**路径（prewait
+            // 窗口或 cancelled:false 后的判决）。此时再发「未送达…请重新发送」
+            // 会误导用户重发一条刚刚撤回成功的内容，故只发 steer.cancelled。
+            log.info('engine.claude', 'steer cancellation confirmed by command_lifecycle', {
+              messageId,
+              uuid,
+              state,
+            });
+          } else {
+            // **未确认即被撤**：引擎在 t≈0 就明说这条不会进模型，但本端对
+            // `SessionManager` 只有「确认 / 60s 超时兜底」两条路 —— 那条兜底会照常
+            // 回显 user.echo，渲染层据此把队列项移出（chatStore 的 user.echo 分支），
+            // 于是这段文字**既没送达、也不在队列里**（对抗评审 D2 点名的静默丢失）。
+            // 故除对话流公告外，还发 `steer.cancelled`（渲染层清 steering、保留队列项，
+            // 让用户可重试/继续排队），避免这段输入彻底消失。
+            this.emit({
+              type: 'system.notice',
+              turnId: -1,
+              text: L(
+                '这条引导未送达引擎（命令被取消或被拒），模型没有看到它，请重新发送',
+                'This steer was not delivered (the command was cancelled or refused) — the model never saw it; please send it again',
+              ),
+            });
+          }
+          // 「引导中可撤回」的可观测面：未确认的条目被引擎撤销 ⇒ 通知渲染层清掉
+          // steering 标记、**保留队列项在原位置**（之后按普通排队项派发）。与
+          // `cancelSteer` 返回 'cancelled' 的显式转发（reason:'user'）幂等；
+          // 引擎自行撤销（interrupt / 会话收尾丢弃）时这是唯一通知。
+          this.emit({ type: 'steer.cancelled', messageId, reason: 'engine' });
+          // 撤回请求在途（cancelled:false 后的命运帧窗口）→ 命运帧给出权威判决。
+          if (entry.cancelPending) this.settleSteerCancel(uuid, 'cancelled');
         }
         return;
       case 'completed':
@@ -2789,6 +2867,9 @@ export class ClaudeAdapter implements EngineAdapter {
         // completed 按上游「Known gap」可能根本没被模型看到 —— 不冒充已送达，
         // 交给 SessionManager 的 60s 兜底如实回显 + 记 steer-unconfirmed。
         this.pendingSteerUuids.delete(uuid);
+        // 撤回请求在途：命令已终态 ⇒ 无法再撤回（没有命运帧会再来）。按「已被消费/
+        // 已不可撤回」收口，避免调用方一直等到超时。
+        if (entry.cancelPending) this.settleSteerCancel(uuid, 'consumed');
         if (entry.confirmed) {
           log.info('engine.claude', 'steer turn completed', { messageId, uuid });
         } else {
@@ -2876,6 +2957,171 @@ export class ClaudeAdapter implements EngineAdapter {
 
   /** steer 返回 true 后引擎会异步 emit `steer.confirmed`（见 handleCommandLifecycle）。 */
   readonly steerConfirmable = true;
+
+  // ------------------------------------------------- 撤回引导（cancel steer）
+
+  /** 撤回一条**已被引擎受理、尚未被当前回合消费**的 steer（「引导中」撤回）。
+   *
+   *  协议面：`control_request{subtype:'cancel_async_message', message_uuid}`，
+   *  回执 `control_response.response.cancelled:boolean`。**只对排队未 started 的
+   *  命令有效** —— 已折入回合/已 started 后引擎回 `false`。
+   *
+   *  ⚠ **绝不用 `interrupt{cancel_queued:true}` 代替**：那是「中止当前回合并扫掉
+   *  队列里的一切」，用户只想撤一条引导，不能连坐整个回合（以及别的排队项）。
+   *
+   *  返回值语义（见 `SteerCancelResult`）：
+   *   · `'cancelled'`   —— 引擎确认撤销；台账已删，并 emit `steer.cancelled(reason:'user')`；
+   *   · `'consumed'`    —— 已 started（进入当前回合）、引擎回 `cancelled:false` 后命运帧
+   *                        判 started，或本端已无该条登记（已过终态/从未投递）——
+   *                        **无法撤回**；台账在需要时保留（确认/回显仍按原链路收口）；
+   *   · `'unsupported'` —— 该引擎没有撤回通道（本适配器恒不返回，保留给跨引擎契约）；
+   *   · `'unknown'`     —— 协议错误/超时，无法判定（不假装成功）。
+   */
+  async cancelSteer(messageId: string): Promise<SteerCancelResult> {
+    if (this.disposed) return 'unknown';
+    // 按 messageId 反查 uuid（渲染层队列项 id 与 uuid 一一对应）。
+    let uuid: string | undefined;
+    let entry: { messageId: string; confirmed: boolean; cancelPending?: boolean } | undefined;
+    for (const [u, e] of this.pendingSteerUuids) {
+      if (e.messageId === messageId) {
+        uuid = u;
+        entry = e;
+        break;
+      }
+    }
+    if (!uuid || !entry) {
+      // 无登记 = 已过终态（completed/cancelled 清账）或从未投递 —— 两种情形都**无法
+      // 再撤回**。如实报 'consumed'（渲染层据此提示「已进入当前回合，无法撤回」），
+      // 不谎报 'cancelled'、也不静默成功。刻意不用 'unsupported'：该值的语义是
+      // 「引擎没有撤回通道」，而本引擎有（能力位 steerCancel=true）。
+      log.warn('engine.claude', 'cancelSteer: no pending steer registered for messageId', { messageId });
+      return 'consumed';
+    }
+    // const 别名：闭包（定时器）里使用 `let` 会被 TS 放宽回 `string | undefined`。
+    const steerUuid = uuid;
+    if (entry.confirmed) {
+      // 已见过 started = 已进入当前回合（模型的下一次请求会带上它），撤回已无意义。
+      log.info('engine.claude', 'cancelSteer: steer already consumed by the running turn', { messageId, uuid: steerUuid });
+      return 'consumed';
+    }
+    // 双击幂等：同一 uuid 已有在途撤回请求 → 复用同一条 promise，不重复下发。
+    const inFlight = this.pendingSteerCancels.get(steerUuid);
+    if (inFlight) return inFlight.promise;
+    if (!this.child) {
+      log.warn('engine.claude', 'cancelSteer: engine stdin unavailable', { messageId, uuid: steerUuid });
+      return 'unknown';
+    }
+    const requestId = `csc-${randomUUID().slice(0, 8)}`;
+    let resolveFn!: (result: SteerCancelResult) => void;
+    const promise = new Promise<SteerCancelResult>((resolve) => {
+      resolveFn = resolve;
+    });
+    const rec: PendingSteerCancel = {
+      messageId,
+      uuid: steerUuid,
+      requestId,
+      resolve: resolveFn,
+      promise,
+      phase: 'response',
+      timer: undefined,
+    };
+    // prewait 标记：**发请求前**置位。若 `command_lifecycle{started|cancelled}` 先于
+    // control_response 到达，handleCommandLifecycle 据此立即兑现等待器，不必干等超时。
+    entry.cancelPending = true;
+    this.pendingSteerCancels.set(steerUuid, rec);
+    rec.timer = setTimeout(() => {
+      log.warn('engine.claude', 'cancelSteer: no control_response — result unknown', {
+        messageId,
+        uuid: steerUuid,
+        requestId,
+      });
+      // 保留 pendingSteerUuids 台账（后续命运帧仍可能到达并走 handleCommandLifecycle），
+      // 只收口等待器 —— UI 不能永远转圈。
+      this.settleSteerCancel(steerUuid, 'unknown');
+    }, STEER_CANCEL_RESPONSE_TIMEOUT_MS);
+    const written = this.send({
+      type: 'control_request',
+      request_id: requestId,
+      request: { subtype: 'cancel_async_message', message_uuid: steerUuid },
+    });
+    if (!written) {
+      log.warn('engine.claude', 'cancelSteer: write failed — engine stdin unavailable', { messageId, uuid: steerUuid });
+      this.settleSteerCancel(steerUuid, 'unknown');
+    }
+    return promise;
+  }
+
+  /** 兑现一条在途撤回请求（幂等）：清定时器与 prewait 标记、resolve 等待器。
+   *  **不删 `pendingSteerUuids` 条目** —— 条目寿命由命运帧/终态帧统一收口；
+   *  撤回成功路径由 `handleSteerCancelResponse` 显式删除。 */
+  private settleSteerCancel(uuid: string, result: SteerCancelResult): void {
+    const rec = this.pendingSteerCancels.get(uuid);
+    if (!rec) return;
+    this.pendingSteerCancels.delete(uuid);
+    if (rec.timer) clearTimeout(rec.timer);
+    rec.timer = undefined;
+    const entry = this.pendingSteerUuids.get(uuid);
+    if (entry) entry.cancelPending = false;
+    rec.resolve(result);
+  }
+
+  /** `control_response`（csc-*）：`{cancelled:boolean}` 判定撤回结果。
+   *
+   *  · true  → 引擎已把命令移出队列：删台账 + `steer.cancelled(reason:'user')`；
+   *  · false → 命令已不在队列（多半刚被 started 消费）。台账已 confirmed 或已清，
+   *            直接 `'consumed'`；否则转入命运帧窗口等 started/cancelled 定案；
+   *  · 其它/畸形 → `'unknown'`（不猜、不假装成功）。 */
+  private handleSteerCancelResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+    const rec = [...this.pendingSteerCancels.values()].find((r) => r.requestId === requestId);
+    // 已由命运帧先兑现（prewait 窗口）或会话代际更替：迟到回执忽略。
+    if (!rec) return;
+    const uuid = rec.uuid;
+    const payload = (response?.response ?? {}) as Record<string, unknown>;
+    // 容错两种信封：`{response:{cancelled}}`（与 interrupt 回执同构）与顶层 `{cancelled}`。
+    const rawCancelled = payload.cancelled ?? response?.cancelled;
+    const cancelled = typeof rawCancelled === 'boolean' ? rawCancelled : undefined;
+    if (cancelled === undefined) {
+      compatAudit.record('claude', 'protocol-mismatch', 'cancel_async_message', response ?? {});
+      log.warn('engine.claude', 'cancelSteer: response carries no cancelled flag', { messageId: rec.messageId, requestId });
+      this.settleSteerCancel(uuid, 'unknown');
+      return;
+    }
+    if (cancelled) {
+      this.pendingSteerUuids.delete(uuid);
+      this.emit({ type: 'steer.cancelled', messageId: rec.messageId, reason: 'user' });
+      log.info('engine.claude', 'steer cancelled by user', { messageId: rec.messageId, uuid });
+      this.settleSteerCancel(uuid, 'cancelled');
+      return;
+    }
+    // cancelled:false = 命令已不在队列（通常是被 started 消费）。
+    const entry = this.pendingSteerUuids.get(uuid);
+    if (!entry || entry.confirmed) {
+      log.info('engine.claude', 'cancelSteer: command already left the queue', {
+        messageId: rec.messageId,
+        uuid,
+        confirmed: !!entry?.confirmed,
+      });
+      this.settleSteerCancel(uuid, 'consumed');
+      return;
+    }
+    // 命运帧窗口：引擎没给原因，等 command_lifecycle 的 started（consumed）/
+    // cancelled（cancelled）判决。超时 'unknown' 且保留台账（后续事件仍会收口）。
+    rec.phase = 'lifecycle';
+    if (rec.timer) clearTimeout(rec.timer);
+    rec.timer = setTimeout(() => {
+      log.warn('engine.claude', 'cancelSteer: no command_lifecycle verdict — result unknown', {
+        messageId: rec.messageId,
+        uuid,
+      });
+      this.settleSteerCancel(uuid, 'unknown');
+    }, STEER_CANCEL_LIFECYCLE_TIMEOUT_MS);
+  }
+
+  /** 会话代际更替 / reset / dispose：在途撤回请求全部作废（旧进程不会再有回执），
+   *  以 `'unknown'` 兑现等待器 —— 绝不让 UI 的撤回按钮永远转圈。 */
+  private clearPendingSteerCancels(): void {
+    for (const uuid of [...this.pendingSteerCancels.keys()]) this.settleSteerCancel(uuid, 'unknown');
+  }
 
   // ------------------------------------------------- tool progress / summary
 
@@ -3306,6 +3552,26 @@ export class ClaudeAdapter implements EngineAdapter {
       return;
     }
     if (subtype === 'task_started') {
+      const toolUseId = str(ev.tool_use_id);
+      const taskId = str(ev.task_id);
+      // **主会话只认领主线程自己发起的 task**（workflow / monitor / 普通后台统一闸门）。
+      // 子代理内部工具的 task_started 也会被转发到父流（`parent_task_id` 在场；
+      // launcher 是 workflow 内部 agent 时该字段缺席），但它的终态 task_notification
+      // 只投递给子代理 —— 父会话若把它记进 asyncTaskIds / bgTaskToolUses 并建占位卡，
+      // 就永远等不到终态：回合挂起泄漏 + 消息库留下只有 call ID 的
+      // `{background:true}` pending 卡（移动端 BackgroundRail 从消息流派生 → 永久
+      // 显示「后台任务 (N)」）。2026-10-20 事故：workflow 子代理的
+      // 「Sparse clone beaker / DeepChat」两条后台命令。
+      // 判据：`parent_task_id` 是引擎自陈的子任务（CLI 2.1.296 二进制 schema 原文：
+      // "task_id of the subagent (local_agent) task whose agent launched this
+      // subagent, shell, monitor or workflow task. Absent when the launcher is the
+      // main thread, has no task_id of its own (a teammate, an agent inside a
+      // workflow), or is no longer tracked."）；缺席时用 subagentToolUseIds 兜底 ——
+      // 子代理转发的 tool_use（parent_tool_use_id 非空）在 emitToolUse 登记，
+      // 登记，主线程工具不会进该集合。刻意**不要求**「主线程 tool_use 必须已发卡」：
+      // 引擎对缺 tool_use 帧的旧形态仍按容错登记（usageSplit 的在途用量用例即此形态），
+      // 不能因噎废食。
+      if (str(ev.parent_task_id) || (toolUseId && this.subagentToolUseIds.has(toolUseId))) return;
       // 动态工作流（Workflow 工具）：是独立后台任务，不挂起主回合（asyncTaskIds 通道刻意不动）；
       // 但生命周期必须登记共享后台账本——活性守卫/双端徽标/延迟完成的唯一数据源（契约 199）。
       // 普通后台 Agent 沿用旧 asyncTaskIds 挂起语义。
@@ -3316,8 +3582,6 @@ export class ClaudeAdapter implements EngineAdapter {
       }
       // 后台异步子代理登记：tool_use_id ↔ task_id 映射。其 tool_result 是立即返回的
       // 「Async agent launched」派发回执（不是完成），真实完成走 task_notification。
-      const toolUseId = str(ev.tool_use_id);
-      const taskId = str(ev.task_id);
       // Monitor：环境观察型后台任务，**不挂起主回合**（asyncTaskIds 只给需要等待
       // 结果的子代理通道；Monitor 默认 5 分钟、上限 30 分钟、persistent 型跑到
       // 会话结束，挂起主回合会让统计行/置闲被压整段监控期，且终局不一定发
@@ -3371,9 +3635,18 @@ export class ClaudeAdapter implements EngineAdapter {
         str(ev.task_type) === 'local_bash' &&
         !this.bgSniffedToolUses.has(toolUseId)
       ) {
+        // 可读名：`task_started.description` 是引擎人写字段（Bash 的 description，
+        // 如「Sparse clone beaker」）。仅在**主会话尚无该工具卡**时采用 —— 有卡时
+        // 卡面标题按契约 199 保持命令展示标签，不被公告名覆盖；无卡时若不带标题，
+        // 消息库（messageFold）会回落到 toolCallId，UI 就显示成 `call_00_…`。
+        // 单行化/截断复用 @shared/text.truncateOneLine（契约 200 单源）。
+        const description = str(ev.description);
         const mark = buildToolCard({
           turnId: this.turnId,
           toolCallId: toolUseId,
+          ...(description && !this.emittedToolIds.has(toolUseId)
+            ? { title: truncateOneLine(description, 60) }
+            : {}),
           content: buildToolContent({ background: true }),
         });
         if (mark) this.emit(mark);
@@ -3687,6 +3960,9 @@ export class ClaudeAdapter implements EngineAdapter {
     // 最后一个后台 Agent 收卡：注入回合的 init 通常百毫秒内跟随（实测）；若异常
     // 静默（CLI 未播报）则兜底收回合，防挂起的回合永久转圈。仅挂起态（主 result
     // 已到）才 arm —— 主回合仍在跑时的静默是长工具调用，绝不能兜底收尾。
+    // 注：无关的 task_notification（如子代理内部任务）也可能走到这里并 arm ——
+    // 定时器触发时会再次校验 turnHeld/promptActive/asyncTaskIds，属既有通用兜底；
+    // 本适配器的子代理 task_started 闸门只让该路径成为确定可达，不改变其语义。
     if (this.asyncTaskIds.size === 0 && this.turnHeld) this.armAgentSettleFallback();
   }
 
@@ -4430,8 +4706,20 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
+  /** 登记子代理内部 tool_use id（有界 FIFO）：task_started 认领闸门的负向判据。 */
+  private rememberSubagentToolUse(id: string): void {
+    if (!id) return;
+    this.subagentToolUseIds.add(id);
+    while (this.subagentToolUseIds.size > MAX_SUBAGENT_TOOL_IDS) {
+      const oldest = this.subagentToolUseIds.values().next().value;
+      if (oldest === undefined) break;
+      this.subagentToolUseIds.delete(oldest);
+    }
+  }
+
   private emitToolUse(block: Record<string, unknown>, turnId: number, subagentId?: string): void {
     const id = String(block.id ?? '');
+    if (subagentId) this.rememberSubagentToolUse(id);
     const name = String(block.name ?? '');
     const input = (block.input ?? {}) as Record<string, unknown>;
     const kind = mapToolKind(name);

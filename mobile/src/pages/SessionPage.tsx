@@ -10,12 +10,13 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
-import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteTowerInboxView, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
+import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteTowerInboxView, RemoteTowerSnapshot, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, type DraftFileRef, type LocalImage, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { ENGINE_LABELS, planModeSupported, type EngineId } from '@shared/types';
+import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -1551,7 +1552,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [jumping, setJumping] = useState(false);
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
-  /** 当前会话引擎的图片张数额度（omp=5，其余=10；单一真源 @shared/mobileImagePolicy）。 */
+  /** 当前会话引擎的图片张数额度（omp-rpc=5，其余=10；单一真源 @shared/mobileImagePolicy）。 */
   const imageLimit = imageLimitForEngine(session?.engine);
   // dsh 会话头部的模式徽标文案：模式是会话身份（引擎跑过首回合即锁死、无事后切换入口），
   // 手机端没有 hover 可用 → 模式名必须外显。名字走 `@shared/dshPresets`：内置四档在
@@ -1592,11 +1593,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 输入作为 objective 提交引擎原生 Goal（session.goalSet RPC）。与 Plan 互斥。
   // 能力判定同桌面口径：会话能力快照优先，未启动过按 codex 兜底；不支持的
   // 引擎菜单行整体隐藏（支持则保留，与桌面 Composer 同一口径）。
+  // 注：goal 面 native 集实为六家含 antigravity（engineCapabilities.ts），改判是
+  // 未启动会话提前显示 goal 入口的行为变更，产品裁决前冻结现状（与桌面同口径）。
   const [goalMode, setGoalMode] = useState(false);
   const goalCapable = runtime?.capabilities?.goal ?? session?.engine === 'codex';
   // 中途替换能力（codex）：busy 时 goal 提交跳过 FIFO 直发 session.goalSet 替换
   // 原 goal 继续任务（桌面 Composer 同语义）；不支持的引擎 busy 提交仍排队。
-  const goalLiveEdit = runtime?.capabilities?.goalLiveEdit ?? session?.engine === 'codex';
+  const goalLiveEdit = runtime?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(session?.engine);
   // Plan 轴门控（与桌面 Composer 的 planSupported 同源同表）：dsh 按 preset
   // 分档 —— minimal 未挂载 plan-mode（恒不支持），standard/ptc/cordis 可支持。
   // 缺这道门时手机端会渲染一个永远无效的开关（点了走完 60s 往返只弹「不支持」toast）。
@@ -2825,7 +2828,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
       // 普通前插的锚点因折叠/合并消失了：退回 scrollHeight 差补偿，绝不能
       // 让浏览器保持 scrollTop 数值不变（那会把视口往旧历史方向弹）。
-      if (!viewportAnchor && fallbackHeight != null) {
+      if (fallbackHeight != null) {
+        // 普通前插或 gap 回填的锚点因折叠/合并消失：退回 scrollHeight 差，
+        // 绝不让浏览器保持 scrollTop 数值不变而把视口甩走。
         apply(el.scrollHeight - fallbackHeight);
         return true;
       }
@@ -3958,6 +3963,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // （主进程 SessionManager 镜像，见 SessionRuntimeView.bg）。
   const bg = runtime?.bg;
   const bgRunning = !busy && !isStarting && !!bg && bg.alive + bg.pending > 0;
+  // 旧消息兜底：会话已真正消停（无运行回合、无后台存活/待接续）时，允许折叠层
+  // 把缺 backgroundKind/backgroundPending 的历史自发回合当作任务链终点。
+  // 新消息带精确字段时该位不参与判定。
+  const taskRunSettled = !!session && !busy && !(bg && bg.alive + bg.pending > 0);
   // 发送入口的排队边界（与桌面 session.send 预检同口径）：starting 必须直发 ——
   // 服务端会等引擎启动完成后投递 prompt；若折进队列，新建会话没有 turn.ended
   // 触发点，首条消息会滞留到引擎 idle 才派发，白白多等一整段启动时间。
@@ -4795,7 +4804,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     /** goal 队列项补发：走 session.goalSet（引擎原生 Goal），nonce 去重语义同 send。 */
     const resendGoal = async (): Promise<{ ok: boolean; code?: number }> => {
       // 排队期间可能切换引擎：补发前按**当前**引擎重新判定，超配额则确定性失败
-      // （由调用方按 -32602 回填输入框，绝不静默送给 omp 后被裁旧图）。
+      // （由调用方按 -32602 回填输入框，绝不静默送给 omp-rpc 后被裁旧图）。
       if (imageDraftIssue(head.imageDatas ?? [], session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX })) {
         return { ok: false, code: -32602 };
       }
@@ -4978,7 +4987,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const steerQueuedItem = async (q: QueuedMessage): Promise<void> => {
     if (steeringId || q.steering || !session) return;
     haptics.impact('light');
-    // 引擎明确不支持即时引导（能力快照 steer=false，如 claude/opencode/omp/kimi ACP）
+    // 引擎明确不支持即时引导（能力快照 steer=false，如 claude/opencode/omp-rpc/kimi）
     // 且回合在跑：与桌面 steerQueued 降级语义对齐 —— 不进「引导中」在途态，直接
     // 插队队首并如实提示（synced 项转发桌面移动，快照随后对账）。能力未知（会话
     // 未启动过）或会话空闲（无回合可注入，走直发路径）时不短路。
@@ -5237,9 +5246,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 已结束回合的过程块折叠成「Worked for Xm Xs」行 → 结论/trailing text 常驻。
   // deps 用稳定引用（baseMessages 无流时 === messages，echo 不变）：无关重渲染不再整段重扫。
   const items = useMemo(
-    () => buildRenderItems(shown),
+    () =>
+      buildRenderItems(shown, {
+        taskRunSettled,
+        goalActive: activeGoal?.status === 'active',
+        retryPending: !!runtime?.retry && runtime.retry.phase !== 'exhausted',
+        // 分页 gap 下不要跨缺口拼任务链：既不把不连续回合误认为同一链，
+        // 也保住 gap 回填锚点语义。
+        allowTaskRunFold: !msgWindow.gap,
+      }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shown],
+    [shown, taskRunSettled, activeGoal?.status, runtime?.retry, msgWindow.gap],
   );
   /** gap 回填锚点：缺口右侧（tail 段）第一条渲染项；折叠后也按消息 id 定位。 */
   const gapAnchorKey = useMemo(() => {
@@ -5248,7 +5265,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const tailStart = Math.max(0, gap.start - msgWindow.start);
     const tailIds = new Set(msgWindow.items.slice(tailStart).map((m) => m.id));
     for (const it of items) {
-      if (renderItemMessageIds(it).some((id) => tailIds.has(id))) return renderItemKey(it);
+      // 用 head id 判定“缺口右侧第一项”：外层 worked / 跨缺口 per-turn worked
+      // 的 head 在 prefix 侧，不能因为 items 里含 tail id 就被误选为锚点。
+      const headId = renderItemHeadId(it);
+      if (headId && tailIds.has(headId)) return renderItemKey(it);
     }
     return null;
   }, [items, msgWindow]);
@@ -5831,22 +5851,29 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         >
                           <ArrowUp size={12} className="rotate-45" />
                         </button>
-                        <button
-                          onClick={() => editQueuedItem(q)}
-                          className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
-                          style={{ color: 'var(--ink-faint)' }}
-                          aria-label="编辑"
-                        >
-                          <Pencil size={12} />
-                        </button>
-                        <button
-                          onClick={() => void deleteQueuedItem(q)}
-                          className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
-                          style={{ color: 'var(--ink-faint)' }}
-                          aria-label="删除"
-                        >
-                          <Trash2 size={12} />
-                        </button>
+                        {/* 引导中的行隐藏编辑/删除（与桌面 Composer 同口径）：引擎侧
+                            仍持有该条 steer，本地删掉会「界面没了、引擎照样消费」
+                            （幽灵回显）；撤回成功（steering 清掉）后恢复。 */}
+                        {!steering && (
+                          <>
+                            <button
+                              onClick={() => editQueuedItem(q)}
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="编辑"
+                            >
+                              <Pencil size={12} />
+                            </button>
+                            <button
+                              onClick={() => void deleteQueuedItem(q)}
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="删除"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </>
+                        )}
                       </div>
                     );
                   })}
@@ -5958,6 +5985,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   //（引擎的已读水位线只由 TowerInbox 工具推进）。
                   client.call<RemoteTowerInboxView>('session.towerInbox', { sessionId }, 30_000)
                 }
+                onRefresh={async () => {
+                  // 只读：主进程重读 `.tower/comms/state.json` 并回传快照。
+                  // **必须用返回值就地回写 runtime** —— 主进程只在实质变化时推事件
+                  //（`readAt` 刻意不进比较），无变化时不会有推送到达；不回写就
+                  // 「点了没反应」、年龄也不归零（正是本仓库反复收口的假读数坑）。
+                  const snap = await client.call<RemoteTowerSnapshot>(
+                    'session.towerSnapshot',
+                    { sessionId },
+                    30_000,
+                  );
+                  const cur = useRemoteStore.getState().runtimeBySession[sessionId];
+                  if (cur) setRuntime(sessionId, { ...cur, towerSnapshot: snap });
+                }}
                 separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill}
               />
             )}

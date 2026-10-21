@@ -215,7 +215,7 @@ describe('DialogFrame 离场期间宿主被摘除', () => {
 
   it('本就无宿主的场景（总控台/看板）仍正常播离场动画后卸载', async () => {
     act(() => useOverlayHostStore.getState().setHost(null));
-    const { container, root } = await mount(
+    const { root } = await mount(
       <DialogFrame open onClose={() => undefined}>
         <button data-autofocus>ok</button>
       </DialogFrame>,
@@ -227,13 +227,13 @@ describe('DialogFrame 离场期间宿主被摘除', () => {
         </DialogFrame>,
       );
     });
-    // 离场期间保留 DOM 播动画（fixed 退化路径行为不变）。
-    const dialog = container.querySelector('[role="dialog"]');
+    // 离场期间保留 DOM 播动画（fixed 退化路径行为不变；window 模式 portal 到 body）。
+    const dialog = document.querySelector('[role="dialog"]');
     expect(dialog).not.toBeNull();
     expect(dialog!.className).toContain('modal-scale-out');
     await act(async () => {
       vi.advanceTimersByTime(400);
     });
-    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 });

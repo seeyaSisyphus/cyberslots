@@ -16,6 +16,7 @@ import { showToast } from './toastStore';
 import { translate } from '../i18n';
 
 import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
+import { sidechatIsolation } from '@shared/sidechat';
 import { cleanGoalObjective } from '@shared/goal';
 import type {
   AnnotationSelection,
@@ -47,6 +48,7 @@ import type {
   SessionMeta,
   ShadowRefusal,
   SlashCommandInfo,
+  SteerCancelResult,
   SubagentApplyStatus,
   SubagentRole,
   SubagentTranscriptEntry,
@@ -73,7 +75,8 @@ import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
-import { ABS_PATH_RE, isPathInside } from '@shared/localLinks';
+import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
+import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { ATTACHMENT_IMAGE_RE, type ChipDraftSnapshot } from '../chipMarkers';
 import {
   agyWindowThreshold,
@@ -132,8 +135,8 @@ export interface SessionUiState {
    *  不用卡标题字面量判（标题经主进程 L() 本地化，按中文字面量匹配在英文界面
    *  下恒为 0，等于向用户撒谎）。 */
   towerRunning?: number;
-  /** omp ACP 推送的 thinking 配置选项值域（off/auto + 精细档）；model = 该值域
-   *  所属模型（omp 的 thinking[] 随模型变化，切模型后旧值域作废）。 */
+  /** omp-rpc 运行时推送的 thinking 配置选项值域（off/auto + 精细档）；model = 该值域
+   *  所属模型（omp-rpc 的 thinking[] 随模型变化，切模型后旧值域作废）。 */
   thinking?: { current: string; available: string[]; model?: string };
   /** 引擎后台任务计数快照（background.status 事件）：alive=存活后台任务数，
    *  pending=已完成但接续回合尚未开始的任务数。alive+pending>0 且无活跃回合
@@ -231,11 +234,6 @@ interface ChatState {
   archivedOpen: boolean;
   /** 用量统计视图（全屏覆盖层）。 */
   usageOpen: boolean;
-  /** airspace 计数器：会伸进 dock「网页」原生 WebContentsView 区域的下拉菜单
-   *  （rail 终端/外部打开、dock「+」/全部标签页）打开期间 +1，关闭/卸载 -1；
-   *  WebBrowserPanel 隐藏链消费（>0 → webSetBounds(null) 隐藏网页），否则菜单
-   *  被恒在 HTML 之上的原生 view 盖住（z-index 无救）。经 useAirspaceMenu 维护。 */
-  dockMenuCount: number;
   /** 总控制台（Mission Control）看板 — 无活动会话时的首页视图。 */
   dashboardOpen: boolean;
   /** 会话 → 「正在做什么」一行摘要（工具标题/正文首行/思考中），
@@ -454,7 +452,7 @@ interface ChatState {
    *  来自 /config/providers；拉取会按需启动 opencode server）。 */
   opencodeCatalog: OpencodeCatalog | null;
   loadOpencodeCatalog(force?: boolean): Promise<void>;
-  /** omp 模型目录（懒加载 — `omp models --json`，无凭据时为空目录）。 */
+  /** omp-rpc 模型目录（懒加载 — 共享 oh-my-pi 的 `omp models --json`，无凭据时为空目录）。 */
   ompCatalog: OmpCatalog | null;
   loadOmpCatalog(force?: boolean): Promise<void>;
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
@@ -681,7 +679,7 @@ interface ChatState {
   /** 回退到某提问：主进程还原文件+截断持久化 → 本地截断消息 → 提问回填输入框。 */
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
   /** 子代理配置生效进度（引擎 → 还在跑、挂起后会生效的会话数）。
-   *  仅 codex/omp（spawn 级配置）与 opencode/kimi（共享 server）会推送；
+   *  仅 codex（spawn 级配置）与 opencode/kimi（共享 server）会推送；
    *  缺省/0 = 无待生效。设置页据此显示一行状态。
    *  **omp-rpc 刻意不推送**：它的适配器不实现 `setSubagentModels`（角色模型经 spawn 级
    *  `--config` overlay 下发，非 adapter 方法，见 `@shared/engineCapabilities` 负锚点），
@@ -746,6 +744,14 @@ interface ChatState {
   removeQueued(sessionId: string, id: string): void;
   moveQueued(sessionId: string, from: number, to: number): void;
   steerQueued(sessionId: string, id: string): Promise<'steering' | 'moved' | 'head' | 'sent' | 'none'>;
+  /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」行的撤回图标）。
+   *  · `'cancelled'` —— 已撤回：只清 `steering` 标记，**保留队列项在原位置**
+   *    （之后按普通排队项在本回合结束后派发）；不删除、不回填输入框；
+   *  · `'consumed'` —— 已进入当前回合，撤回失败：保持 `steering`，等
+   *    user.echo / steer.confirmed 移除（不静默删除、不假装成功）；
+   *  · `'unsupported' | 'unknown'` —— 撤回通道不可用/无法判定：同样保持 `steering`；
+   *  · `'none'` —— 队列里已无该项（已被消费/删除），不做任何变更。 */
+  cancelSteer(sessionId: string, id: string): Promise<SteerCancelResult | 'none'>;
   setGoal(objective: string, attachments?: string[]): Promise<void>;
   /** 面向指定会话的 goal 提交（队列派发用；setGoal 是 activeSession 便捷入口）。 */
   setGoalTo(sessionId: string, objective: string, attachments?: string[]): Promise<void>;
@@ -1418,13 +1424,23 @@ function persistSessionEffort(sessionId: string, effort: string | undefined): vo
   effortWriteChains.set(sessionId, next);
 }
 
-/** 右侧面板路径解析：相对路径按 cwd 的分隔符风格拼成绝对路径（绝对路径原样）。 */
-function resolvePanelPath(cwd: string, rawPath: string): string {
-  if (/^([a-zA-Z]:[\\/]|\/)/.test(rawPath)) return rawPath;
+/** 右侧面板路径解析：绝对路径原样；相对路径优先按「根基名/...」亲和到对应
+ *  工作区根（多根会话里 AI 常把目录基名写进引用），否则按 cwd 拼接。
+ *  这是**同步兜底**；存在磁盘实体时由主进程按全部根解析（见 requestChangePreview）。 */
+function resolvePanelPath(roots: readonly string[], cwd: string, rawPath: string): string {
+  if (ABS_PATH_RE.test(rawPath)) return rawPath;
   const sep = cwd.includes('\\') ? '\\' : '/';
-  const rel = rawPath.replace(/^\.[\\/]/, '').replace(/[\\/]/g, sep);
+  const affinity = rootAffinityOf(roots, rawPath);
+  if (affinity) {
+    const rel = affinity.rel.replace(/\//g, sep);
+    return `${affinity.root.replace(/[\\/]+$/, '')}${sep}${rel}`;
+  }
+  const rel = rawPath.replace(/^\.?[\\/]+/, '').replace(/[\\/]+/g, sep);
   return `${cwd.replace(/[\\/]+$/, '')}${sep}${rel}`;
 }
+
+/** 变更面板点击的解析序号：异步多根解析返回时只允许最新一次点击落地。 */
+const changePreviewSeq = new Map<string, number>();
 
 /**
  * 批注消息模板（方案 §5.5）：header 恒英文（agent 面向），归属标注跟随界面语言。
@@ -1538,7 +1554,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   worktreeMergeActionError: {},
   archivedOpen: false,
   usageOpen: false,
-  dockMenuCount: 0,
   dashboardOpen: true,
   lastActivity: {},
   cronTasks: [],
@@ -1662,7 +1677,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const activeEngine = (get().sessions ?? []).find((s) => s.id === get().activeSessionId)?.engine;
       // omp-rpc 共用同一份 omp 模型目录 / `ompCatalogGet` 端点，运行时扩展 provider
       // 自愈（codebuddy 等）对它同样适用，故一并触发。
-      if (activeEngine === 'omp' || activeEngine === 'omp-rpc') {
+      if (activeEngine === 'omp-rpc') {
         const knownRuntime = new Set(['codebuddy']);
         const seenProviders = new Set(catalog.models.map((m) => (m.provider || '').toLowerCase()));
         const missing = [...knownRuntime].filter((p) => !seenProviders.has(p));
@@ -1727,16 +1742,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         codexAgentsEnabled: snap.codex.agentsEnabled,
         kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
         claudeModelLabels: snap.claude.modelLabels ?? null,
-        // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
+        // 可用性：opencode/omp-rpc/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
         // 近似（装过并登录/初始化过才会有 config.toml）。
         engineAvailability: {
           kimi: snap.kimi.exists,
           codex: snap.codex.exists,
           opencode: snap.opencode.installed,
-          omp: snap.omp.installed,
-          // omp-rpc 与旧 omp **同一二进制**（`omp --mode rpc-ui`）→ 安装态取自 snap.omp
-          // （readEngineConfigs 未为它单开一段；装没装 omp 即装没装 omp-rpc）。
-          'omp-rpc': snap.omp.installed,
+          // omp-rpc 的安装态取自 oh-my-pi 快照（readEngineConfigs 未单开段）。
+          'omp-rpc': snap['omp-rpc'].installed,
           antigravity: snap.antigravity.installed,
           claude: snap.claude.installed,
           // dsh 预览引擎：总开关（settings.dshEnabled，默认关）折叠进可用性，
@@ -1794,7 +1807,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 不会再有 user.echo 回显，留着会让条目永久卡「引导中」无法自动派发。
     const restoredQueues: Record<string, QueuedMessage[]> = {};
     for (const [sid, items] of Object.entries(outbox)) {
-      if (items?.length) restoredQueues[sid] = items.map((q) => ({ ...q, steering: false }));
+      if (items?.length) restoredQueues[sid] = items.map((q) => ({ ...q, steering: false, steerAcked: false }));
     }
     set({ sessions, settings, efforts: restoredEfforts, queues: restoredQueues });
     // 启动首拉待合流汇总表：侧栏分支图标默认高亮的数据源（后续靠回合收尾/
@@ -1804,7 +1817,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 并让重连后的手机立即拿到与 outbox 一致的 synced 镜像。
     flushQueueSync(get);
     rlog.info('app', 'store initialized', { sessions: sessions.length, language: settings.language });
-    // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
+    // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp-rpc 走
     // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
     // 进程，仅检测到已安装时才预加载，避免为从不使用的引擎白起进程。
     // claude/antigravity 是静态模型列表，无需目录。预加载后进入任何
@@ -1889,7 +1902,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!next) return;
       set({ settings: next });
     });
-    // 子代理配置生效进度（主进程：codex/omp 挂起引擎、opencode/kimi 重启 server）。
+    // 子代理配置生效进度（主进程：codex 挂起引擎、opencode/kimi 重启 server）。
     subagentApplyUnsubscribe?.();
     subagentApplyUnsubscribe =
       typeof window.cyberslots.onSubagentApplyStatus === 'function'
@@ -2496,15 +2509,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   /** Sidechat（右侧分支对话）：fork 出只读分支，在主对话右侧面板打开，
-   *  不切换主会话。只读约束：codex 用 plan 模式（read-only sandbox 硬隔离）；
-   *  kimi 的 plan 模式会触发写计划文件的工作流（e2e 实测），改用
-   *  default 模式 + 每条消息前置只读指令（见 SIDECHAT_GUARD）。 */
+   *  不切换主会话。隔离形态（plan / guard / none）的判据与策略理由见
+   *  `@shared/sidechat` 的 `sidechatIsolation`（单一真源，主进程同源）。 */
   async openSidechat(parentId) {
     set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === parentId)?.engine ?? null });
     try {
       const parent = get().sessions.find((s) => s.id === parentId);
       const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), '打开侧边对话');
-      const usePlan = parent?.engine === 'codex';
+      const usePlan = sidechatIsolation(parent?.engine) === 'plan';
       if (usePlan) {
         await window.cyberslots.sessionSetPlanMode(meta.id, true);
       }
@@ -3298,8 +3310,40 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const meta = get().sessions.find((m) => m.id === sessionId);
     // 非 work 会话没有变更面板 — 点击回退为卡内展开（EditCard 自行判断）。
     if (!meta || meta.chatMode !== 'work') return;
-    const path = resolvePanelPath(meta.cwd, rawPath);
-    set((s) => ({ pendingChangePreview: { ...s.pendingChangePreview, [sessionId]: { path, nonce: Date.now() } } }));
+    const roots = sessionRootsOf(meta);
+    if (roots.length === 0) return;
+    const seq = (changePreviewSeq.get(sessionId) ?? 0) + 1;
+    changePreviewSeq.set(sessionId, seq);
+    const fallback = resolvePanelPath(roots, meta.cwd, rawPath);
+    const open = (path: string): void => {
+      // 越界路径绝不进 changesDiff/changesRevert（主进程 diff 数据源仍锚 cwd，
+      // 但至少不能由本入口把工作区外文件带进读盘/回退链路）。切会话后迟到的
+      // 解析结果也作废，避免异步返回时把已离开的 changes tab 重新打开。
+      if (
+        changePreviewSeq.get(sessionId) !== seq ||
+        get().activeSessionId !== sessionId ||
+        !isPathInsideAnyRoot(path, roots)
+      ) {
+        return;
+      }
+      set((s) => ({ pendingChangePreview: { ...s.pendingChangePreview, [sessionId]: { path, nonce: Date.now() } } }));
+    };
+    if (ABS_PATH_RE.test(rawPath)) {
+      open(fallback);
+      return;
+    }
+    // 相对路径交给主进程按会话全部根解析（与文件预览同口径）；删除文件的
+    // diff 没有磁盘实体，解析失败时回落到同步拼装路径。但**裸文件名**（无目录
+    // 分隔符）无法区分「删除」与「多处同名歧义」，一律不回落 —— 与文件预览
+    // 「宁可 not-found 不猜」同口径。
+    const fallbackAllowed = /[\\/]/.test(rawPath);
+    void resolveSessionFile(sessionId, rawPath).then((result) => {
+      if (result.ok) {
+        open(result.path);
+        return;
+      }
+      if (fallbackAllowed) open(fallback);
+    });
   },
 
   /** 换引擎继续聊：history-replay branch onto the other engine。
@@ -3564,7 +3608,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     // 思考深度下发值 = EffortPicker 的显示值（共享解析 src/renderer/src/effort.ts）：
     // 用户未显选档时，界面展示的默认档同样是用户意图 —— 引擎会话档是引擎侧
-    // 持久状态（KAP 服务端/claude /effort/omp ACP），重启后 override 清空，
+    // 持久状态（KAP 服务端/claude /effort/omp-rpc），重启后 override 清空，
     // 不显式下发会静默沿用残留档，界面与实际运行脱节。explicit=false（opencode
     // 目录无默认档字段且未显选）或 undefined（无档位面）→ 不下发，跟随引擎当前档。
     const effortMeta = get().sessions.find((m) => m.id === sessionId);
@@ -4273,7 +4317,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       queues: {
         ...s.queues,
-        [sessionId]: (s.queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering: true } : q)),
+        [sessionId]: (s.queues[sessionId] ?? []).map((q) =>
+          q.id === id ? { ...q, steering: true, steerAcked: false } : q,
+        ),
       },
     }));
     scheduleOutboxPersist(get);
@@ -4295,7 +4341,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
       rlog.error('chat', 'sessionSteer ipc failed (queued)', { sessionId }, err);
     }
     if (ok) {
-      // 已在调用前置位，这里只需推送镜像/落盘（手机端镜像行同刻进「引导中」）。
+      // 已在调用前置位，这里补「已受理」位并推送镜像/落盘（手机端镜像行同刻进
+      // 「引导中」）。撤回入口只认 steerAcked=true：IPC 在途（false）时引擎侧
+      // 还没有可撤回实体，UI 只显示 spinner。
+      set((s) => ({
+        queues: {
+          ...s.queues,
+          [sessionId]: (s.queues[sessionId] ?? []).map((q) =>
+            // 只翻仍处 steering 的项：若 steer.cancelled 事件先于 IPC 回执到达
+            // （引擎秒撤），这里不能把已清掉的标记重新点亮。
+            q.id === id && q.steering ? { ...q, steering: true, steerAcked: true } : q,
+          ),
+        },
+      }));
+      scheduleOutboxPersist(get);
       scheduleQueueSync(get);
       return 'steering';
     }
@@ -4304,7 +4363,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       queues: {
         ...s.queues,
-        [sessionId]: (s.queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering: false } : q)),
+        [sessionId]: (s.queues[sessionId] ?? []).map((q) =>
+          q.id === id ? { ...q, steering: false, steerAcked: false } : q,
+        ),
       },
     }));
     scheduleOutboxPersist(get);
@@ -4320,6 +4381,47 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 乐观置位的 steering 标记需要一次显式推送收敛，否则镜像行滞留「引导中」。
     scheduleQueueSync(get);
     return 'head';
+  },
+
+  /** 撤回一条「引导中」的 steer（契约见接口注释）。
+   *
+   *  **只清标记、不动队列**：撤回成功的项留在数组原位，之后按普通排队项
+   *  在当前回合结束后派发 —— 不弹输入框（那是「编辑」的语义）、不 removeQueued。
+   *  主进程成功路径会 forward `steer.cancelled`，与这里按返回值清标记是幂等的；
+   *  这里主动清一次是为了让 IPC 回执立即可见（事件可能晚到/合并批次）。 */
+  async cancelSteer(sessionId, id) {
+    const item = (get().queues[sessionId] ?? []).find((q) => q.id === id);
+    if (!item) return 'none';
+    let result: SteerCancelResult;
+    try {
+      result = await window.cyberslots.sessionCancelSteer(sessionId, id);
+    } catch (err) {
+      // 协议错误/超时等无法判定：保持 steering（等 user.echo/steer.confirmed 兜底），
+      // 由调用方如实提示失败，绝不静默删除。
+      rlog.error('chat', 'sessionCancelSteer ipc failed', { sessionId }, err);
+      return 'unknown';
+    }
+    if (result === 'cancelled') {
+      set((s) => ({
+        queues: {
+          ...s.queues,
+          // map（而非 filter）：保持队列项与位置不变，只清 steering 标记。
+          [sessionId]: (s.queues[sessionId] ?? []).map((q) =>
+            q.id === id ? { ...q, steering: false, steerAcked: false } : q,
+          ),
+        },
+      }));
+      scheduleOutboxPersist(get);
+      scheduleQueueSync(get);
+      // 撤回成功 = 该项恢复为普通排队项。若撤回回执晚于 turn.ended（回合已
+      // 结束、不会再有任何事件来踢队列），必须在这里补一次派发，否则它会
+      // 永久滞留队列直到用户手动操作。会话仍忙时 dispatchNextQueued 自己会
+      // 500ms 重试，turn.ended 的调用点照常兜底。
+      dispatchNextQueued(get, set, sessionId);
+    }
+    // 'consumed' / 'unsupported' / 'unknown'：保持 steering=true。consumed 由
+    // user.echo / steer.confirmed 收口；其余保持原状并如实提示，不假装成功。
+    return result;
   },
 
   /** Engine-native goal (codex only — UI hides the control for kimi). */
@@ -5090,10 +5192,9 @@ export function contextWindowForModel(
         kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ??
         snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize
       );
-    case 'omp':
-    // omp-rpc 与 omp 同二进制、同模型目录（`ompCatalog`），窗口口径一致 —— 绝不落到
-    // 下方 codex 目录 default（那会让 ContextRing 占比全错且无报错）。
     case 'omp-rpc':
+      // 窗口来自 `ompCatalog` —— 绝不落到下方 codex 目录 default（那会让
+      // ContextRing 占比全错且无报错）。
       return snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
     case 'opencode':
       return snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
@@ -5106,7 +5207,7 @@ export function contextWindowForModel(
 }
 
 /** 模型切换后立即把 ContextRing/ContextBar 的窗口大小同步到新模型。引擎侧
- *  usage.update 要等下个回合才带新模型的 size（codex/opencode/omp/claude 的
+ *  usage.update 要等下个回合才带新模型的 size（codex/opencode/omp-rpc/claude 的
  *  setModel 都不发 usage），期间圆圈占比会停留在旧模型窗口——短→长切换的
  *  体感就是「没更新」。目录已知新窗口且 usage 已存在时更新 size（used 是真实
  *  已用 token，不受切换影响）；目录未知则保持原值，等引擎下个回合回推。
@@ -5258,7 +5359,7 @@ function metaFieldsEqual(a: SessionMeta, b: SessionMeta): boolean {
  *  渲染层只在「启动恢复 / 本机新建 / 本机 fork / 切引擎 / setEffort /
  *  session.meta patch」这几条路径写 `efforts`；手机远控新建或 fork 出来的会话
  *  不经过它们，内存里没有 override → 思考档控件回落到引擎回推档（与落盘 SSOT
- *  `meta.effort` 打架；omp 分支 explicit=true，发送时还会把兜底档当"用户选择"
+ *  `meta.effort` 打架；omp-rpc 分支 explicit=true，发送时还会把兜底档当"用户选择"
  *  显式下发给引擎）。这里按 meta.effort 补齐缺失条目，已存在条目一律不覆盖
  *  （本机用户刚选的档优先）。
  *
@@ -5452,7 +5553,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数
       // 每次变化都推，引擎重启的 reset 快照顺带自愈渲染层残留）。
       mutateUi(set, sessionId, (ui) => ({ ...ui, bgPending: { alive: event.alive, pending: event.pending } }));
-      // 超时兜底收账（接续回合永不自起，claude pendingTimer / omp 绝对上界）=
+      // 超时兜底收账（接续回合永不自起，claude pendingTimer / omp-rpc 绝对上界）=
       // 队列最后的放行机会：turn.ended 因 backgroundPending 扣留的排队消息，
       // 此刻之后不再有任何回合收尾来补发（2026-09-17 实证：turn 结束带
       // backgroundPending，172ms 后 timeout 收账，队列滞留整夜）。
@@ -5545,12 +5646,21 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, !!item);
       return;
     }
-    case 'remote.remove':
+    case 'remote.remove': {
       // 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队；未命中
       // 幂等视为已删（回执 ok）。
+      // **steering 项拒绝删除**：引擎侧已受理该 steer，本地删掉只会「界面没了、
+      // 引擎照样消费」（幽灵回显）。桌面 Composer 已隐藏该行的垃圾桶，这里守住
+      // 手机镜像/旧客户端等旁路；回执失败让手机端拉权威快照恢复该行。
+      const target = (get().queues[sessionId] ?? []).find((q) => q.id === event.id);
+      if (target?.steering) {
+        if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, false);
+        return;
+      }
       get().removeQueued(sessionId, event.id);
       if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
+    }
     case 'remote.move': {
       // 手机端拖拽排序（session.moveQueued RPC 转发）——按 id 移到同序位。
       const list = get().queues[sessionId] ?? [];
@@ -5957,6 +6067,27 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
           }
         }
       }
+      // steer 撤回（用户撤回成功 / 引擎自行丢弃）：只清 `steering` 标记、
+      // **保留队列项在原位置**（之后按普通排队项在本回合结束后派发）——
+      // 不删除、不回填输入框、不把「已撤回」伪装成「已发送」。
+      if (event.type === 'steer.cancelled') {
+        const queue = get().queues[sessionId];
+        if (queue?.some((item) => item.id === event.messageId && item.steering)) {
+          set((s) => ({
+            queues: {
+              ...s.queues,
+              [sessionId]: (s.queues[sessionId] ?? []).map((item) =>
+                item.id === event.messageId ? { ...item, steering: false, steerAcked: false } : item,
+              ),
+            },
+          }));
+          scheduleOutboxPersist(get);
+          scheduleQueueSync(get);
+          // 与 cancelSteer 成功分支同因：撤回事件可能晚于 turn.ended 到达，
+          // 此时再无事件踢队列 —— 这里补一次派发，让该项按普通排队项出队。
+          dispatchNextQueued(get, set, sessionId);
+        }
+      }
       // steer 确认回显（user.echo 携带 messageId）到达 = 引擎真正消费了该
       // 输入 → 移除仍标 steering 的队列项，避免残留「引导中」或二次发送。
       if (event.type === 'user.echo' && event.messageId) {
@@ -6162,13 +6293,15 @@ export type SessionFileResolution =
   | { ok: false; reason: FileLinkFailureReason; sessionId?: string; rawPath: string; detail?: string };
 
 /** 文件链接动作共用的工作区文件解析：校验会话 / work 模式 / 工作区边界，
- *  再交给主进程 fsResolve 模糊定位。失败返回结构化原因而不是静默 return。 */
+ *  再交给主进程 fsResolve 在**全部会话根**上定位（不是只认 active cwd）。
+ *  失败返回结构化原因而不是静默 return。 */
 export async function resolveSessionFile(sessionId: string, rawPath: string): Promise<SessionFileResolution> {
   const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
   if (!meta) return { ok: false, reason: 'no-session', sessionId, rawPath };
   if (meta.chatMode !== 'work') return { ok: false, reason: 'not-work', sessionId, rawPath };
   const clean = rawPath.trim();
-  if (ABS_PATH_RE.test(clean) && !isPathInside(clean, meta.cwd)) {
+  const roots = sessionRootsOf(meta);
+  if (ABS_PATH_RE.test(clean) && !isPathInsideAnyRoot(clean, roots)) {
     return { ok: false, reason: 'outside-workspace', sessionId, rawPath: clean };
   }
   try {
@@ -6177,7 +6310,7 @@ export async function resolveSessionFile(sessionId: string, rawPath: string): Pr
       if (ABS_PATH_RE.test(clean)) return { ok: true, path: clean, meta };
       return { ok: false, reason: 'resolve-failed', sessionId, rawPath: clean, detail: 'fsResolve unavailable' };
     }
-    const path = await bridge.fsResolve(meta.cwd, clean);
+    const path = await bridge.fsResolve(sessionId, clean);
     if (!path) return { ok: false, reason: 'not-found', sessionId, rawPath: clean };
     return { ok: true, path, meta };
   } catch (err) {

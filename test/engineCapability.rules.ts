@@ -2,7 +2,7 @@
  * engineCapability.rules — 能力面的**门禁规则**（Phase 3）。
  *
  * 与 `engineParity.guard` 的分工：guard 管「注册/兜底散点面有没有登记」，
- * 本模块管「**能力声明**与源码/消费闭环是否自洽」。五条规则：
+ * 本模块管「**能力声明**与源码/消费闭环是否自洽」。六条规则：
  *
  *  ① `CAPABILITY_ANCHOR_MISSING` —— native/emulated 登记的锚点必须**存在且未被 skip**
  *     （「契约锚点必须存在且未被跳过」从人工核对变机器检查，方案 §Phase 3 #15）。
@@ -12,10 +12,13 @@
  *     降级**（旧 CLI 摘方法），故对它们只查「unsupported 却有实现」这一个方向。
  *  ③ `CAPABILITY_CONSUMED_MISSING` —— 每个快照位必须有 ≥1 个 UI/编排消费点，
  *     否则是**死字段**（声明了没人用，形同虚设，方案 §Phase 3 #12）。
+ *     判据前先剥注释：注释里提到 `capabilities.<bit>` 不算消费。
  *  ④ `SILENT_STUB` —— 命令型可选方法体不得是「裸 return / 空体」的假实现
  *     （方案 §约束 1：严禁空实现）。豁免两类：事件型面（无方法体可查）、
  *     接口注释已声明的「只记账 + 标记待生效」同步记账方法（走 allowlist）。
  *  ⑤ `LEGACY_RATCHET` —— legacy 格**计数单调不升**（方案 §Phase 3 #14）。
+ *  ⑥ `ADAPTER_SOURCE_MISSING` —— `ADAPTER_SOURCE` 键集必须覆盖声明表全部引擎
+ *     （漏引擎会让规则 ② / ④ 对它静默跳过，是**假绿通道**）。
  *
  * 全部为**纯函数 + 可注入源码**，便于 `--selftest` 用合成样本证明「真会拦」。
  *
@@ -25,8 +28,9 @@
  *     adapter 全部 2 空格缩进，故规则实际生效；但若将来某引擎用 4 空格缩进或箭头
  *     函数成员，规则 ② / ④ 会**漏抽**（返回 undefined → 静默放行）。改法：把
  *     `[ 	]{2}` 放宽为 `[ 	]+` 并加「缩进一致性」自检。
- *   · **E3 消费点按拼接文本判**：6 个消费文件拼成一整块再跑正则，故「注释里提到」
- *     也算消费。当前 5/6 位是真消费，无现行误报；改法：逐文件解析而非拼接。
+ *   · **E3 消费点按拼接文本判**：6 个消费文件拼成一整块再跑正则。已先逐文件
+ *     `stripCommentsForStub` 剥注释（注释不再算消费），但**字符串字面量内**同形
+ *     文本仍可能命中（如 `'capabilities.goal'`）；改法：逐文件解析而非拼接。
  *   · **F2/F3 锚点按子串判**：`anchorExists` 用 `indexOf(title)`，故标题被抽成常量
  *     再引用、或只在注释里抄一遍，都会判「存在」。锚点标题长且唯一，实际风险低；
  *     改法：要求标题出现在 `it(` / `describe(` 的**参数位**。
@@ -66,12 +70,15 @@ function readSource(rel: string): string | undefined {
  *
  *  ⚠ 键集 = `EngineId`（`omp-rpc` 已是其成员）——
  *  信息与 `test/engineCapabilityEmitParity.test.ts` 的 `ADAPTER_SRC` **手写两份**，
- *  两处必须同步（该重复是既有的，见 plan「最容易漏登记 Top 10」第 8 条）。 */
+ *  两处必须同步（该重复是既有的，见 plan「最容易漏登记 Top 10」第 8 条）。
+ *  本表的**覆盖性**由规则 ⑥ `collectAdapterSourceCoverage` 机器核对：漏一个引擎
+ *  会让规则 ② / ④ 对它静默跳过（假绿），故缺键必须报 `ADAPTER_SOURCE_MISSING`。
+ *
+ */
 export const ADAPTER_SOURCE: Record<EngineId, string> = {
   kimi: 'src/main/engine/kimi/KimiKapAdapter.ts',
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   opencode: 'src/main/engine/opencode/OpencodeAdapter.ts',
-  omp: 'src/main/engine/omp/OmpAdapter.ts',
   'omp-rpc': 'src/main/engine/ompRpc/OmpRpcAdapter.ts',
   antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
@@ -81,6 +88,13 @@ export const ADAPTER_SOURCE: Record<EngineId, string> = {
 /**
  * **版本门引擎**：adapter 构造期会按 CLI 版本主动摘掉方法（实例属性遮蔽原型），
  * 故「声明 native 但实例无实现」对它们是**预期降级**，不记漂移。
+ *
+ * **权威真源 = 主进程 `engineCapabilityAudit.VERSION_GATED`**。这里刻意**不 import**
+ * 它：本模块被 `.agents/skills/engine-onboard/parity-report.mjs` 用 esbuild 打包
+ * （platform=node，无 `@shared` 别名），而 audit → compatAudit 链带 `@shared/ipc` /
+ * `@shared/engineCapabilities` 别名导入，打包会直接失败（实测）。故保留只读副本，
+ * 由 `engineCapability.rules.test.ts` 的**两处源码集合同源断言**看守漂移。
+ * antigravity 豁免语义逐字保留（冻结纪律：只动 test 侧引用，不改 main 侧语义）。
  */
 export const VERSION_GATED_ENGINES: readonly EngineId[] = ['claude', 'antigravity'];
 
@@ -245,9 +259,12 @@ export function stripCommentsForStub(src: string): string {
 
 // ---------------------------------------------------------------- 规则
 
-/** ① 锚点存在且未 skip（复用声明层的双向自检，只跑锚点那半边）。 */
+/** ① 锚点存在且未 skip（复用声明层的双向自检，只跑锚点那半边）。
+ *
+ */
 export function collectCapabilityAnchorViolations(read: (rel: string) => string | undefined = readSource): Violation[] {
-  const v = checkCapabilityConsistency({ readSource: read });
+  const engines = Object.keys(ENGINE_CAPABILITIES) as EngineId[];
+  const v = checkCapabilityConsistency({ engines, readSource: read });
   return v
     .filter((x) => x.code === 'NATIVE_ANCHOR_MISSING' || x.code === 'EMULATED_ANCHOR_MISSING')
     .map((x) => ({ face: `capability.anchor:${x.face}`, engine: x.engine, code: x.code, detail: x.detail }));
@@ -299,7 +316,10 @@ export function collectCapabilityConsumed(
   waived: ReadonlySet<string> = CAPABILITY_CONSUMED_WAIVED,
 ): Violation[] {
   const out: Violation[] = [];
-  const texts = consumers.map((f) => read(f) ?? '').join('\n');
+  // **先逐文件剥注释再拼接**：注释里写 `capabilities.goal` 不算消费（旧实现会把
+  // 「计划中的消费点」误判成已消费 → 死字段门禁假绿）。字符串字面量仍保留，
+  // 故同形字面量仍可能命中（已知局限 E3，见文件头）。
+  const texts = consumers.map((f) => stripCommentsForStub(read(f) ?? '')).join('\n');
   for (const bit of Object.keys(SNAPSHOT_BIT_FACE) as (keyof CapabilitySnapshotBits)[]) {
     const re = new RegExp(`capabilities\\??\\.\\s*${bit}\\b`);
     if (!re.test(texts)) {
@@ -388,6 +408,30 @@ export function collectLegacyRatchet(
   return [];
 }
 
+/**
+ * ⑥ `ADAPTER_SOURCE` 覆盖性：键集必须覆盖声明表全部引擎。
+ *
+ * 为什么单列：规则 ② / ④ 都按 `Object.keys(ADAPTER_SOURCE)` 迭代 —— 表里漏一个
+ * 引擎时，该引擎的「声明 ↔ 源码」与「静默 stub」检查**一条都不跑**且不报错
+ * （假绿通道）。新增引擎若只填声明表而漏适配器路径，本规则必须立刻可见。
+ */
+export function collectAdapterSourceCoverage(
+  adapterSource: Readonly<Record<string, string>> = ADAPTER_SOURCE,
+  engines: readonly string[] = Object.keys(ENGINE_CAPABILITIES),
+): Violation[] {
+  const out: Violation[] = [];
+  for (const engine of engines) {
+    if (engine in adapterSource) continue;
+    out.push({
+      face: 'capability.adapter-source',
+      engine,
+      code: 'ADAPTER_SOURCE_MISSING',
+      detail: `ADAPTER_SOURCE 缺 ${engine} 的适配器源码路径 —— 源码漂移/stub 规则会对该引擎静默跳过`,
+    });
+  }
+  return out;
+}
+
 /** 全部能力面规则（供门禁与 `--selftest` 共用）。 */
 export function collectCapabilityRules(): Violation[] {
   return [
@@ -396,5 +440,6 @@ export function collectCapabilityRules(): Violation[] {
     ...collectCapabilityConsumed(),
     ...collectSilentStub(),
     ...collectLegacyRatchet(),
+    ...collectAdapterSourceCoverage(),
   ];
 }

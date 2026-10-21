@@ -380,7 +380,7 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
    },
    {
     "verb": "Grepped",
-    "object": "b.ts"
+    "object": "search 3"
    },
    {
     "verb": "Fetched",
@@ -442,10 +442,12 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
   "activity": false,
   "labels": [
    {
-    "verb": "execute 2"
+    "verb": "Ran",
+    "object": "execute 2"
    },
    {
-    "verb": "execute 3"
+    "verb": "Ran",
+    "object": "execute 3"
    }
   ]
  },
@@ -508,7 +510,8 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
     "object": "a.ts"
    },
    {
-    "verb": "execute 3"
+    "verb": "Ran",
+    "object": "execute 3"
    },
    {
     "verb": "Read",
@@ -893,7 +896,8 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
   "activity": true,
   "labels": [
    {
-    "verb": "execute 3"
+    "verb": "Ran",
+    "object": "execute 3"
    },
    {
     "verb": "Read",
@@ -1270,7 +1274,8 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
   "activity": false,
   "labels": [
    {
-    "verb": "execute 5"
+    "verb": "Ran",
+    "object": "execute 5"
    }
   ]
  },
@@ -1641,7 +1646,7 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
   "labels": [
    {
     "verb": "Searched",
-    "object": "search.ts"
+    "object": "search /dir/sub/obj.ts"
    }
   ]
  },
@@ -2363,7 +2368,8 @@ const GOLDEN: Record<string, TurnFoldGolden> = {
   "activity": false,
   "labels": [
    {
-    "verb": "execute 2"
+    "verb": "Ran",
+    "object": "execute 2"
    },
    {
     "verb": "Read",
@@ -3377,5 +3383,397 @@ describe('toolLabel：代码评审（ReportFindings）', () => {
 
   it('别名 report_findings 同认', () => {
     expect(toolLabel({ title: '1 findings', toolKind: 'review', toolName: 'report_findings' } as never).verb).toBe('Reviewed');
+  });
+});
+
+describe('toolLabel：搜索与命令行主体保真', () => {
+  it('搜索对象是 pattern 原文，不被 locations 或 `/` 截成末段', () => {
+    // 删掉 `toolKind === 'search'` 早退 → 两条断言红（退回 root / *.ts）。
+    expect(
+      toolLabel({ title: 'src/**/*.ts', toolKind: 'search', toolName: 'glob', locations: ['/p/root'] } as never),
+    ).toEqual({ verb: 'Globbed', object: 'src/**/*.ts' });
+    expect(
+      toolLabel({ title: 'omp update', toolKind: 'search', toolName: 'grep', locations: ['/p/i18n'] } as never),
+    ).toEqual({ verb: 'Grepped', object: 'omp update' });
+  });
+
+  it('命令对象是命令行原文，不被 `/` 截成首段', () => {
+    // 删掉 `toolKind === 'execute'` 早退 → 默认分支按 `/` 切分，断言红。
+    expect(
+      toolLabel({ title: 'cd /home/x && npm test', toolKind: 'execute', toolName: 'shell' } as never),
+    ).toEqual({ verb: 'Ran', object: 'cd /home/x && npm test' });
+  });
+
+  it('read 行补行区间：同一文件全文 + 区间不再显示成两行一模一样', () => {
+    // 删掉区间拼接 → 第一条 object 变 foo.ts，断言红。
+    expect(
+      toolLabel({ title: 'src/foo.ts:204-397', toolKind: 'read', toolName: 'read', locations: ['src/foo.ts'] } as never),
+    ).toEqual({ verb: 'Read', object: 'foo.ts:204-397' });
+    // 无 locations 时标题自身带区间，不得重复追加。
+    expect(
+      toolLabel({ title: 'src/foo.ts:204-397', toolKind: 'read', toolName: 'read' } as never),
+    ).toEqual({ verb: 'Read', object: 'foo.ts:204-397' });
+    // 单行、复合选择器、ACP 的 `read: <path>` 前缀。
+    expect(
+      toolLabel({ title: 'src/foo.ts:100', toolKind: 'read', toolName: 'read', locations: ['src/foo.ts'] } as never),
+    ).toEqual({ verb: 'Read', object: 'foo.ts:100' });
+    expect(
+      toolLabel({ title: 'read: src/foo.ts:raw', toolKind: 'read', toolName: 'read', locations: ['src/foo.ts'] } as never),
+    ).toEqual({ verb: 'Read', object: 'foo.ts:raw' });
+    expect(
+      toolLabel({ title: 'src/foo.ts:1-10,20-30', toolKind: 'read', toolName: 'read', locations: ['src/foo.ts'] } as never),
+    ).toEqual({ verb: 'Read', object: 'foo.ts:1-10,20-30' });
+    // Windows 路径：分隔符归一取 basename，区间照常补。
+    expect(
+      toolLabel({ title: 'C:\\src\\foo.ts:204-397', toolKind: 'read', toolName: 'read', locations: ['C:\\src\\foo.ts'] } as never),
+    ).toEqual({ verb: 'Read', object: 'foo.ts:204-397' });
+    // 存量 omp-rpc 读卡：`[path#hash]` 信封必须剥掉（行内不留 `#CF84]`）。
+    expect(
+      toolLabel({ title: '[mobile/src/a.ts#CF84]', toolKind: 'read', toolName: 'read' } as never),
+    ).toEqual({ verb: 'Read', object: 'a.ts' });
+    // 路径本身含 `#`：按最后一个 `#` 切指纹，不得截成 `C`。
+    expect(
+      toolLabel({ title: '[docs/C#.md#CF84]', toolKind: 'read', toolName: 'read' } as never),
+    ).toEqual({ verb: 'Read', object: 'C#.md' });
+  });
+});
+
+/**
+ * 终态任务链外层折叠（2026-10-20）：后台 subagent / tower 的一次用户指令会
+ * 驱动多个引擎自发回合；每回合过程态各自折成自己的 Worked for，整条链真正
+ * 终态后再把全部阶段收进一个外层 Worked for。展开外层与折叠前逐项同构。
+ *
+ * 精确判据全部钉在这里：用户边界、至少两回合、末回合 backgroundKind 证明
+ * 不再自起、backgroundPending 证明无后台挂起、无迟到 bgDone、末回合有
+ * trailing text、段内无交互/进行中/报错。任一不满足都必须保持现状。
+ */
+describe('终态任务链外层折叠（多阶段 Worked for）', () => {
+  let seq = 0;
+  const msg = (id: string, kind: string, turnId: number, extra: Record<string, unknown> = {}) => ({
+    id,
+    kind,
+    turnId,
+    createdAt: ++seq,
+    ...extra,
+  });
+  const user = (turnId: number, id = `u${turnId}`) => msg(id, 'user', turnId, { text: '任务' });
+  const stage = (
+    turnId: number,
+    opts: { backgroundKind?: 'compact' | 'goal-idle' | 'task'; backgroundPending?: boolean; stopReason?: string; userStopped?: boolean } = {},
+  ): Array<Record<string, unknown>> => {
+    const stopReason = opts.stopReason ?? 'background';
+    return [
+      msg(`h${turnId}`, 'thinking', turnId, { text: `思考${turnId}`, streaming: false }),
+      msg(`k${turnId}`, 'tool_call', turnId, {
+        title: `read /p/${turnId}.ts`,
+        toolKind: 'read',
+        toolName: 'read',
+        status: 'completed',
+      }),
+      msg(`t${turnId}`, 'text', turnId, { text: `阶段 ${turnId} 汇报`, streaming: false }),
+      msg(`e${turnId}`, 'turn_end', turnId, {
+        stopReason,
+        durationMs: turnId * 1000,
+        ...(opts.backgroundKind !== undefined ? { backgroundKind: opts.backgroundKind } : {}),
+        ...(opts.backgroundPending !== undefined ? { backgroundPending: opts.backgroundPending } : {}),
+        ...(opts.userStopped ? { userStopped: true } : {}),
+      }),
+    ];
+  };
+
+  it('两阶段自动链终态：收成外层一条，展开内含各阶段自己的 Worked for，最终正文与统计行外露', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      // 后台任务完成公告夹在阶段之间：它属于任务过程时间线，应一起收进外层。
+      msg('n1', 'system', -1, { text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 } }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    const outer = folded.find((it) => it.type === 'worked');
+    expect(outer?.type).toBe('worked');
+    if (!outer || outer.type !== 'worked') throw new Error('missing outer worked');
+    expect(outer.key).toBe('task-e2');
+    expect(outer.durationMs).toBe(3000); // 1s + 2s，后台等待墙钟不计
+    // 外层展开项：阶段1 内层 Worked + 汇报 + 统计，阶段2 内层 Worked。
+    const childTypes = outer.items.map((it) => (it.type === 'worked' ? `w:${it.key}` : it.type === 'msg' ? `${it.msg.kind}:${it.msg.id}` : 'tools'));
+    expect(childTypes).toEqual([
+      'w:1#0',
+      'text:t1',
+      'turn_end:e1',
+      'system:n1',
+      'w:2#0',
+    ]);
+    // 最终回合 trailing text 与 turn_end 不在外层里，留在外层之后。
+    const afterOuter = folded.slice(folded.indexOf(outer) + 1);
+    expect(afterOuter.map((it) => (it.type === 'msg' ? it.msg.id : it.type))).toEqual(['t2', 'e2']);
+    // 阶段 1 的内层 Worked 仍可展开出自己的过程块（不是把阶段过程拍平）。
+    const inner1 = outer.items[0]!;
+    if (inner1.type !== 'worked') throw new Error('missing inner worked');
+    // thinking 紧邻 read 会按 buildStream 回拉成同一活动组；过程块原样保留。
+    expect(inner1.items).toHaveLength(1);
+    const group = inner1.items[0]!;
+    expect(group.type).toBe('tools');
+    if (group.type !== 'tools') throw new Error('missing tools group');
+    expect((group as unknown as { entries: Array<{ id: string }> }).entries.map((e) => e.id)).toEqual(['h1', 'k1']);
+  });
+
+  it('链中间的信息型 system（自动重试）不阻断折叠；带 detail 的切引擎分割线仍阻断', () => {
+    const info = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('retry', 'system', -1, { text: '自动重试中（第 1/3 次）' }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    expect(foldFinishedTurns(buildStream(info as never), info as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+
+    const switchDivider = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('switch', 'system', -1, { text: '⇄ 切换引擎', detail: 'codex → kimi' }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    expect(foldFinishedTurns(buildStream(switchDivider as never), switchDivider as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('末尾 bgDone + 会话已消停：允许折叠；未消停仍拒绝', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+      msg('lateBg', 'system', -1, { text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 } }),
+    ];
+    expect(foldFinishedTurns(buildStream(msgs as never), msgs as never, { taskRunSettled: true }).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+    expect(foldFinishedTurns(buildStream(msgs as never), msgs as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('链中间自动压缩卡（compact，resident 记录卡）不阻断外层折叠', () => {
+    const closed = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('h2', 'thinking', 2, { text: '思考2', streaming: false }),
+      msg('c2', 'tool_call', 2, { title: '已压缩上下文：100k → 10k', toolKind: 'compact', status: 'completed' }),
+      msg('t2', 'text', 2, { text: '阶段 2 汇报', streaming: false }),
+      msg('e2', 'turn_end', 2, { stopReason: 'background', backgroundKind: 'task', backgroundPending: false, durationMs: 2000 }),
+    ];
+    expect(foldFinishedTurns(buildStream(closed as never), closed as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+
+    const noEndTurn = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('c2', 'tool_call', 2, { title: '已压缩上下文：100k → 10k', toolKind: 'compact', status: 'completed' }),
+      ...stage(3, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    expect(foldFinishedTurns(buildStream(noEndTurn as never), noEndTurn as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+  });
+
+  it('旧格式纯文本 bgDone 公告在链中间：兼容为过程公告，不阻断外层折叠', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('nOld', 'system', -1, { text: '后台任务已完成：旧任务，结果将在本轮结束后自动接续。' }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(folded.some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+  });
+
+  it('goal 完成 system 公告在终局后：外层仍产生，公告留在外层之外', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'goal-idle', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'goal-idle', backgroundPending: false }),
+      msg('goalDone', 'system', -1, { text: '🎯 Goal 完成：已交付' }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    const outer = folded.find((it) => it.type === 'worked' && it.key.startsWith('task-'));
+    expect(outer).toBeTruthy();
+    expect(folded.at(-1)?.type).toBe('msg');
+    expect((folded.at(-1) as { msg: { id: string } }).msg.id).toBe('goalDone');
+  });
+
+  it('userStopped 权威盖章：stopReason 即使被引擎退化成 end_turn/background，也不折叠', () => {
+    const stoppedBackground = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false, userStopped: true }),
+    ];
+    expect(foldFinishedTurns(buildStream(stoppedBackground as never), stoppedBackground as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+
+    const stoppedEndTurn = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { stopReason: 'end_turn', backgroundPending: false, userStopped: true }),
+    ];
+    expect(foldFinishedTurns(buildStream(stoppedEndTurn as never), stoppedEndTurn as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('末回合仍有后台挂起（backgroundPending:true）→ 保持各阶段独立，不提前收口', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: true }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(folded.filter((it) => it.type === 'worked').map((it) => (it as { key: string }).key)).toEqual(['1#0', '2#0']);
+    expect(folded.some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('末回合 backgroundKind 缺省（goal 活跃续跑）→ 不提前收口', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(folded.some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('末回合 turn_end 后迟到 bgDone → 下一棒接续即将开始，不提前收口', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'goal-idle', backgroundPending: false }),
+      msg('n1', 'system', -1, { text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 } }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(folded.some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('中间阶段用户停止 / 报错 / 进行中工具 → 一律保留现场，不套外层', () => {
+    const stopped = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { stopReason: 'interrupted', backgroundKind: 'task', backgroundPending: false }),
+    ];
+    expect(foldFinishedTurns(buildStream(stopped as never), stopped as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+
+    const errored = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { stopReason: 'error', backgroundKind: 'task', backgroundPending: false }),
+    ];
+    expect(foldFinishedTurns(buildStream(errored as never), errored as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+
+    const active = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('h2', 'thinking', 2, { text: '思考2', streaming: false }),
+      msg('k2b', 'tool_call', 2, { title: 'read /p/b.ts', toolKind: 'read', toolName: 'read', status: 'in_progress' }),
+      msg('t2', 'text', 2, { text: '阶段 2 汇报', streaming: false }),
+      msg('e2', 'turn_end', 2, { stopReason: 'background', backgroundKind: 'task', backgroundPending: false, durationMs: 2000 }),
+    ];
+    expect(foldFinishedTurns(buildStream(active as never), active as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('单回合不套外层；最终回合没有 trailing text 也不套外层', () => {
+    const single = [user(1), ...stage(1, { backgroundKind: 'task', backgroundPending: false })];
+    const foldedSingle = foldFinishedTurns(buildStream(single as never), single as never);
+    expect(foldedSingle.filter((it) => it.type === 'worked').map((it) => (it as { key: string }).key)).toEqual(['1#0']);
+
+    const noTrailing = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('h2', 'thinking', 2, { text: '思考2', streaming: false }),
+      msg('k2', 'tool_call', 2, { title: 'read /p/2.ts', toolKind: 'read', toolName: 'read', status: 'completed' }),
+      msg('e2', 'turn_end', 2, { stopReason: 'background', backgroundKind: 'task', backgroundPending: false, durationMs: 2000 }),
+    ];
+    expect(foldFinishedTurns(buildStream(noTrailing as never), noTrailing as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('用户消息切段：两条独立任务链各自外层折叠，互不吞并', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+      user(3),
+      ...stage(3, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(4, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    const taskKeys = folded.filter((it) => it.type === 'worked' && it.key.startsWith('task-')).map((it) => (it as { key: string }).key);
+    expect(taskKeys).toEqual(['task-e2', 'task-e4']);
+  });
+
+  it('旧消息缺 backgroundKind/backgroundPending：仅会话已消停的兜底开关可收口', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }).map((m) => {
+        if (m.kind !== 'turn_end') return m;
+        const { backgroundKind: _k, backgroundPending: _p, ...rest } = m;
+        return rest;
+      }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }).map((m) => {
+        if (m.kind !== 'turn_end') return m;
+        const { backgroundKind: _k, backgroundPending: _p, ...rest } = m;
+        return rest;
+      }),
+    ];
+    const noFlag = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(noFlag.some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+    const settled = foldFinishedTurns(buildStream(msgs as never), msgs as never, { taskRunSettled: true });
+    expect(settled.some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+  });
+
+  it('活跃 goal 时即使 backgroundKind=task 也不得收口（DSH goal 续跑兜底）', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    expect(foldFinishedTurns(buildStream(msgs as never), msgs as never, { goalActive: true }).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('旧消息兜底排除活跃 goal / 在途重试', () => {
+    const oldMsgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }).map((m) => {
+        if (m.kind !== 'turn_end') return m;
+        const { backgroundKind: _k, backgroundPending: _p, ...rest } = m;
+        return rest;
+      }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }).map((m) => {
+        if (m.kind !== 'turn_end') return m;
+        const { backgroundKind: _k, backgroundPending: _p, ...rest } = m;
+        return rest;
+      }),
+    ];
+    expect(foldFinishedTurns(buildStream(oldMsgs as never), oldMsgs as never, { taskRunSettled: true }).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+    expect(foldFinishedTurns(buildStream(oldMsgs as never), oldMsgs as never, { taskRunSettled: true, goalActive: true }).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+    expect(foldFinishedTurns(buildStream(oldMsgs as never), oldMsgs as never, { taskRunSettled: true, retryPending: true }).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('claude goal 终态：backgroundKind 缺省但 pending=false，仅在会话已消停且无活跃 goal 时收口', () => {
+    const goalMsgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'goal-idle', backgroundPending: true }),
+      ...stage(2, { backgroundKind: undefined, backgroundPending: false }),
+    ];
+    const fold = (opts: { taskRunSettled?: boolean; goalActive?: boolean; retryPending?: boolean }) =>
+      foldFinishedTurns(buildStream(goalMsgs as never), goalMsgs as never, opts).some((it) => it.type === 'worked' && it.key.startsWith('task-'));
+    expect(fold({ taskRunSettled: true })).toBe(true);
+    expect(fold({ taskRunSettled: true, goalActive: true })).toBe(false);
+    expect(fold({ taskRunSettled: false })).toBe(false);
+    expect(fold({ taskRunSettled: true, retryPending: true })).toBe(false);
+  });
+
+  it('allowTaskRunFold:false（移动端分页 gap）→ 不生成外层，避免跨缺口拼链', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never, { allowTaskRunFold: false });
+    expect(folded.some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('末回合正常 end_turn 同样可收口（普通用户回合结束整条链）', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { stopReason: 'end_turn', backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(folded.some((it) => it.type === 'worked' && it.key === 'task-e2')).toBe(true);
   });
 });

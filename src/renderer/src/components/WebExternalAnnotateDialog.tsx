@@ -18,6 +18,7 @@ import { BrandSpinner } from './brand';
 import { useEscClose } from '../hooks/useEscClose';
 import { usePasteImages } from '../hooks/usePasteImages';
 import { PastedImageTray } from './PastedImageTray';
+import OverlaySurface from './OverlaySurface';
 import { useT } from '../i18n';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
 
@@ -176,7 +177,7 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
 
   // 编辑类弹窗：点击空白处不关闭（防误触丢失未保存的标注草稿）；仅 Esc / 关闭按钮可关
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30">
+    <OverlaySurface mode="window" z="z-50" source="web.extAnnotate" className="flex items-center justify-center bg-black/30">
       <div className="flex h-[86vh] w-[min(1100px,94vw)] flex-col rounded-2xl border border-line bg-bg shadow-2xl">
         {/* 头行：标题 + 窗口名 + 操作 */}
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
@@ -323,6 +324,6 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
           </>
         )}
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

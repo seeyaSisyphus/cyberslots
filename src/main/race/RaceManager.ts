@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
+import { ENGINE_LABELS } from '@shared/types';
 import type { EngineEvent, EngineId, UsageInfo } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
 import { SessionManager } from '../engine/SessionManager';
@@ -37,7 +38,8 @@ import { inlineOmpLocalArtifacts } from './engineArtifacts';
  *  由 finalPlanProblems 的虚拟引用门槛兜底）——不猜键、不误配到别的会话目录。 */
 function ompLocalSessionRef(engine: EngineId | undefined, engineSessionId: string | undefined): string | undefined {
   if (!engineSessionId) return undefined;
-  if (engine === 'omp') return engineSessionId;
+  // 旧 races.json 仍可能存着已移除的 ACP 引擎名 —— 按历史键直用会话 id。
+  if ((engine as string) === 'omp') return engineSessionId;
   if (engine !== 'omp-rpc') return undefined;
   const base = basename(engineSessionId).replace(/\.jsonl$/i, '');
   const hit = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(base);
@@ -114,6 +116,12 @@ export class RaceManager implements RaceSessionHost {
    *  不到来导致的死锁事故）。 */
   private readonly awaitingBgDrain = new Map<string, NodeJS.Timeout>();
 
+  /** loadPersisted 期间是否发生过角色引擎归一（omp→omp-rpc / 未知回落）。
+   *  与 sessions.json / cron-tasks.json 的「幂等迁移 + 立即落盘」同纪律：
+   *  只在内存归一的话，已完结赛马（stage='done'，之后再无 touch/persist）
+   *  会让磁盘永久保留旧引擎名，且每次启动重复迁移与日志。 */
+  private rolesMigrated = false;
+
   constructor(private readonly sessions: SessionManager, private readonly settings: SettingsStore) {
     const persisted = this.loadPersisted();
     this.orchestrator = new RaceOrchestrator(this, persisted);
@@ -125,6 +133,9 @@ export class RaceManager implements RaceSessionHost {
     // 把「未交付」翻成「已交付（人工放行）」）。闭包只捕获 this、orchestrator
     // 已赋值，无循环依赖；惰性求值，不引入启动期读盘。
     this.sessions.setRaceLookup((raceId) => this.orchestrator.get(raceId));
+    // 迁移一次性收敛：把 loadPersisted 的归一结果（含 done 收敛）写回磁盘，
+    // 避免每次启动重复迁移。persist 失败只记错误（与既有写盘路径同口径）。
+    if (this.rolesMigrated) this.persist(persisted);
   }
 
   /** Renderer webContents that receives race events. */
@@ -660,6 +671,48 @@ export class RaceManager implements RaceSessionHost {
     return join(app.getPath('userData'), 'races.json');
   }
 
+  /** 存量 races.json 的角色引擎迁移（幂等）：旧 ACP `omp` → RPC `omp-rpc`。
+   *  不迁移有两个后果：spawnRole → SessionManager.buildAdapter 抛「未知引擎: omp」；
+   *  更隐蔽的是 `readOnlyMode('omp')` 仍报 planMode=true，而会话已随 sessions.json
+   *  迁移为无 plan 轴的 omp-rpc —— 只读角色既不进 plan 也不挂 READONLY_GUARD。
+   *  非法/未知引擎回落该角色默认引擎并留痕（不猜、不静默跑错引擎）。 */
+  private normalizePersistedRoles(roles: RaceGroup['roles']): RaceGroup['roles'] {
+    if (!roles || typeof roles !== 'object') return roles;
+    let changed = false;
+    const out: Record<string, RaceRoleConfig | undefined> = { ...roles };
+    for (const [role, cfg] of Object.entries(out)) {
+      if (!cfg || typeof cfg !== 'object') continue;
+      const engine = (cfg as { engine?: unknown }).engine;
+      if (engine === 'omp') {
+        out[role] = { ...cfg, engine: 'omp-rpc' };
+        changed = true;
+        log.info('race', 'legacy role engine migrated: omp -> omp-rpc', { role, phase: 'load' });
+        continue;
+      }
+      if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
+        // 回落 settings 中该角色的默认引擎；配置面本身也可能带着旧值/脏值
+        // （set() 通道不跑 migrate），逐层校验后再用，最终兜底 codex。
+        const configured = this.settings.get().race?.roles?.[role]?.engine as string | undefined;
+        const fallback: EngineId =
+          configured === 'omp'
+            ? 'omp-rpc'
+            : configured && Object.hasOwn(ENGINE_LABELS, configured)
+              ? (configured as EngineId)
+              : 'codex';
+        out[role] = { ...cfg, engine: fallback };
+        changed = true;
+        log.warn('race', 'unknown role engine in races.json, falling back to default', {
+          role,
+          engine: typeof engine === 'string' ? engine : typeof engine,
+          fallback,
+          phase: 'load',
+        });
+      }
+    }
+    if (changed) this.rolesMigrated = true;
+    return (changed ? out : roles) as RaceGroup['roles'];
+  }
+
   private loadPersisted(): RaceGroup[] {
     try {
       if (!existsSync(this.storeFile)) return [];
@@ -668,7 +721,9 @@ export class RaceManager implements RaceSessionHost {
       // judging 纯等待态原样恢复；其余回合进行中被打断 → 标记
       // interrupted，由用户在赛马视图点「继续赛马」重跑（不自动）。
       const alive = new Set(this.sessions.list().map((s) => s.id));
-      return groups.map((g) => {
+      return groups.map((raw) => {
+        const normalizedRoles = this.normalizePersistedRoles(raw.roles);
+        const g = normalizedRoles === raw.roles ? raw : { ...raw, roles: normalizedRoles };
         if (g.stage === 'done') return g;
         // 宿主已删/无宿主 → 收敛为已结束。这是 finish() 之外的**第五个终局写入点**
         // （绕过编排器），必须一并盖 outcome，否则收敛场次会落进 raceOutcome 的

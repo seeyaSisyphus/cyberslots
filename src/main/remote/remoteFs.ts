@@ -5,8 +5,11 @@
 
 import { isAbsolute, resolve } from 'node:path';
 
+import { sessionRootsOf } from '@shared/sessionRoots';
 import type { SessionMeta } from '@shared/types';
 import { RemoteError } from './deviceRegistry';
+
+export { sessionRootsOf };
 
 /** 图片内联上限：2MB。再大的图不把 base64 塞进 WebSocket，手机端退化为二进制占位。 */
 export const IMAGE_INLINE_MAX_BYTES = 2 * 1024 * 1024;
@@ -19,13 +22,6 @@ export const DIFF_REMOTE_MAX_CHARS = 512 * 1024;
 /** 手机端文件编辑的全量读/写上限：2MB。超限拒绝进入编辑——绝不拿截断文本
  *  当草稿（保存会把文件后半段静默删掉），由手机端提示回电脑端编辑。 */
 export const FS_EDIT_MAX_BYTES = 2 * 1024 * 1024;
-
-/** 会话生效的 workspace 根目录（旧数据/普通项目回退 cwd）。 */
-export function sessionRootsOf(meta: SessionMeta): string[] {
-  if (meta.workspaceRoots?.length) return [...meta.workspaceRoots];
-  if (meta.cwd) return [meta.cwd];
-  return [];
-}
 
 /** 路径比较键：分隔符统一、Windows 大小写不敏感（与桌面 ownerRoot 同口径）。 */
 export function remoteFsKey(p: string): string {

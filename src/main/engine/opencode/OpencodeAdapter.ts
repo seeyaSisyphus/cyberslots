@@ -55,6 +55,7 @@ import type {
   OpencodeCatalog,
   PermissionMode,
   PermissionOptionView,
+  SteerCancelResult,
   ToolCallContent,
   ToolCallStatus,
   UsageInfo,
@@ -402,6 +403,10 @@ export class OpencodeAdapter implements EngineAdapter {
   >();
   /** 工具名缓存（v2 的 called/success 带 name，progress 不带 —— 用它补齐）。 */
   private readonly toolNames = new Map<string, string>();
+  /** 工具卡主体缓存（`called` 帧从入参提取的 pattern/command/path/description）。
+   *  终态帧（success/failed）只带 name、不带 input —— 不缓存主体就会把卡面标题
+   *  从「Grepped <pattern>」覆盖回裸工具名「grep」（2026-10-18 真机报障）。 */
+  private readonly toolTitles = new Map<string, string>();
   /** 子会话 → 自报模型（**跨 releaseChild 存活**：终态帧常在子会话摘账之后到达，
    *  卡面模型徽标要从这里取；不随 childSessions 一起清）。 */
   private readonly childModels = new Map<string, string>();
@@ -442,6 +447,22 @@ export class OpencodeAdapter implements EngineAdapter {
    *  准备的 `earlySteerAcks` 因此整体删除（少一个容器、少一条竞态路径）。
    *  引擎回执若换了 id（异常漂移），响应落地时**追加登记**兜底。 */
   private readonly pendingSteerAck = new Map<string, string>();
+  /** 撤回在途登记：`inboxID` → waiter（等 `session.inbox.cancelled` / `delivered` 对账）。
+   *
+   *  `DELETE …/inbox/{id}` 的 **204 不可当成功凭据**：服务端删除 handler 会吞掉
+   *  `InboxConflictError`（已投递 / 已消失都照样回 204），故撤销是否成立必须由随后
+   *  的 SSE 事件裁决 —— `cancelled` → `'cancelled'`、`delivered` → `'consumed'`、
+   *  超时 → `'unknown'`（如实失败，绝不假报撤销成功）。 */
+  private readonly pendingSteerCancels = new Map<
+    string,
+    {
+      resolve: (r: SteerCancelResult) => void;
+      timer: ReturnType<typeof setTimeout>;
+      /** 同一 inbox 的并发撤回复用同一条裁决 Promise（不重复发 DELETE，
+       *  也不把先到的调用方以假 unknown 结算）。 */
+      promise: Promise<SteerCancelResult>;
+    }
+  >();
   /** 子会话 parentID 待用锚点（`session.created` announce；工具事件可能先到）。 */
   private readonly pendingChildIds = new Map<string, string>();
   /** 压缩卡片：起跑帧 id + 压缩前水位（契约要求 before → after 成对）。 */
@@ -624,6 +645,12 @@ export class OpencodeAdapter implements EngineAdapter {
     this.childModels.clear();
     this.childUsage.clear();
     this.pendingSteerAck.clear();
+    // 在途撤回：拆会话后事件不会再对账，waiter 一律以 unknown 收口（不留悬空 Promise/定时器）。
+    for (const waiter of this.pendingSteerCancels.values()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve('unknown');
+    }
+    this.pendingSteerCancels.clear();
     this.pendingChildIds.clear();
     this.hostExitUnsub?.();
     this.hostExitUnsub = undefined;
@@ -785,6 +812,98 @@ export class OpencodeAdapter implements EngineAdapter {
     return true;
   }
 
+  /**
+   * 撤回一条**已被引擎受理、尚未消费**的 steer：`DELETE /api/session/{sid}/inbox/{inboxId}`。
+   *
+   * **204 不是成功凭据**：服务端删除 handler 会吞 `InboxConflictError`（已投递 /
+   * 已消失都照样 204），故这里先登记 waiter、再发 DELETE，最终由 SSE 事件对账：
+   *   · `session.inbox.cancelled` → `'cancelled'`（真撤销，handleInboxCancelled 结算）；
+   *   · `session.inbox.delivered` → `'consumed'`（引擎已消费，撤回失败）；
+   *   · 3s 内无事件 / 通道异常 → `'unknown'`（如实失败，绝不假报撤销成功）。
+   *
+   * inboxID 与 `steer()` 同源：优先派生（`msg_` + 队列项 id），其次反查登记
+   * （引擎回执换过 id 的漂移兜底路径）。两者都没有 ⇒ 已不在待确认账上 = 已被消费。
+   */
+  async cancelSteer(messageId: string): Promise<SteerCancelResult> {
+    const derived = `msg_${stripMsgPrefix(messageId)}`;
+    let inboxId = this.pendingSteerAck.has(derived) ? derived : undefined;
+    if (!inboxId) {
+      for (const [id, mid] of this.pendingSteerAck) {
+        if (mid === messageId) {
+          inboxId = id;
+          break;
+        }
+      }
+    }
+    // 无待确认登记：要么已 delivered（登记已被 ackSteer 消掉），要么从未投过。
+    // 两种情况都**无法撤回** —— 如实报 consumed（引擎已无法再定位），不假报成功。
+    if (!inboxId) return 'consumed';
+    if (!this.sessionID) return 'unknown';
+
+    // 双击/双端并发撤回同一条：复用已有在途裁决，不重复发 DELETE（DELETE 的
+    // 204 本就不作数，重复请求只会制造两条互相矛盾的回执）。
+    const inFlight = this.pendingSteerCancels.get(inboxId);
+    if (inFlight) return inFlight.promise;
+
+    // **先登记再发请求**：cancelled 事件可能先于 HTTP 响应到达（与 steer 的锚点前置同理）。
+    const verdict = this.waitSteerCancel(inboxId);
+    let res: { ok: boolean; status: number; json: unknown };
+    try {
+      res = await this.api(ocV2SessionRoute(this.sessionID, `inbox/${encodeURIComponent(inboxId)}`), {
+        method: 'DELETE',
+      });
+    } catch (err) {
+      log.warn('engine.opencode', 'steer cancel channel failed', {
+        sessionId: this.sessionID,
+        messageId,
+        inboxId,
+        message: errMsg(err),
+      });
+      compatAudit.record('opencode', 'rejected-method', 'session/inbox(DELETE)', `撤回通道异常（结果不确定）：${errMsg(err)}`);
+      this.settleSteerCancel(inboxId, 'unknown');
+      return verdict;
+    }
+    if (!res.ok) {
+      // 404 = inbox 里已没有这条（已消费/已丢弃）；409 = 删除撞上已投递冲突。
+      // 两者都不能算撤销成功；其余（含 api() 挡下的 HTML 假 200）一律无法判定。
+      if (res.status === 404 || res.status === 409) {
+        this.settleSteerCancel(inboxId, 'consumed');
+      } else {
+        compatAudit.record('opencode', 'rejected-method', 'session/inbox(DELETE)', `HTTP ${res.status}`);
+        this.settleSteerCancel(inboxId, 'unknown');
+      }
+    }
+    // 2xx（尤其 204）**不**直接判成功 —— 必须等 cancelled/delivered 事件裁决。
+    return verdict;
+  }
+
+  /** 登记撤回 waiter（调用方必须先登记再发 DELETE：事件可能先于响应到达）。
+   *  同一 inbox 已有在途 waiter 时直接复用其 Promise —— 不结算旧 waiter
+   *  （旧实现把先到的调用方以 'unknown' 假报失败）。 */
+  private waitSteerCancel(inboxId: string): Promise<SteerCancelResult> {
+    const existing = this.pendingSteerCancels.get(inboxId);
+    if (existing) return existing.promise;
+    let resolveFn!: (r: SteerCancelResult) => void;
+    const promise = new Promise<SteerCancelResult>((resolve) => {
+      resolveFn = resolve;
+    });
+    const timer = setTimeout(() => {
+      this.pendingSteerCancels.delete(inboxId);
+      resolveFn('unknown');
+    }, STEER_CANCEL_ACK_TIMEOUT_MS);
+    this.pendingSteerCancels.set(inboxId, { resolve: resolveFn, timer, promise });
+    return promise;
+  }
+
+  /** 结算撤回 waiter（事件 / 通道失败 / 超时共用；已结算过的幂等忽略）。 */
+  private settleSteerCancel(inboxId: string, result: SteerCancelResult): void {
+    const waiter = this.pendingSteerCancels.get(inboxId);
+    if (!waiter) return;
+    this.pendingSteerCancels.delete(inboxId);
+    clearTimeout(waiter.timer);
+    waiter.resolve(result);
+  }
+
   /** 待确认登记的上界：引擎既不消费也不取消时（丢事件/被丢弃）不留无界内存。
    *  超限丢最旧的（Map 保持插入序）—— 只影响「迟迟不确认」的老 steer，
    *  `SessionManager` 侧仍有 60s 超时兜底回显。 */
@@ -802,18 +921,28 @@ export class OpencodeAdapter implements EngineAdapter {
    *  引擎对**每条** inbox 条目都会发 delivered（普通提问也有），不认 id 就会误报。 */
   private ackSteer(inboxId: string): void {
     if (!this.pendingSteerAck.has(inboxId)) return;
+    // 撤回在途时 delivered 到达 = 引擎已消费 → 对账为 consumed（绝不假报撤销成功）。
+    this.settleSteerCancel(inboxId, 'consumed');
     this.confirmSteer(inboxId);
   }
 
   /** 引擎**取消**了这条输入（`session.inbox.cancelled`：用户撤回 / 回合收尾时被丢弃）。
    *  消掉待确认登记 —— 绝不能让它再被当成「已消费」回显：模型其实没看到，
    *  而 `SessionManager` 的 60s 超时兜底会无条件回显一条 user 气泡（假报已送达）。
-   *  这里如实记审计，让「引导没进去」在诊断面板可见。 */
-  private cancelSteer(inboxId: string): void {
+   *  这里如实记审计，让「引导没进去」在诊断面板可见；并下发 `steer.cancelled`
+   *  （渲染层清 steering、**保留队列项在原位置**，之后按普通排队项派发）。
+   *  若撤回 waiter 在途，同时结算为 `'cancelled'`（事件即裁决）。 */
+  private handleInboxCancelled(inboxId: string): void {
     const messageId = this.pendingSteerAck.get(inboxId);
     const known = this.pendingSteerAck.delete(inboxId);
-    // 不是我们投的（普通提问也会被取消）→ 正常流量，不记账。
+    // 撤回 waiter 在途 = 这是用户主动撤回的成功路径；没有 waiter = 引擎自行
+    // 丢弃（回合收尾）。reason 如实区分，避免与 SessionManager 的 user 帧矛盾。
+    const userInitiated = this.pendingSteerCancels.has(inboxId);
+    // 先结算 waiter：即便不是我们投的（known=false），在途撤回也应由事件裁决。
+    this.settleSteerCancel(inboxId, 'cancelled');
+    // 不是我们投的（普通提问也会被取消）→ 正常流量，不发事件、不记账。
     if (!known) return;
+    this.emit({ type: 'steer.cancelled', messageId: messageId ?? inboxId, reason: userInitiated ? 'user' : 'engine' });
     compatAudit.record(
       'opencode',
       'rejected-method',
@@ -1027,6 +1156,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.turnCost = 0;
     this.turnStartedAt = Date.now();
     this.toolNames.clear();
+    this.toolTitles.clear();
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
     this.bg.drain();
@@ -2366,7 +2496,7 @@ export class OpencodeAdapter implements EngineAdapter {
       // 兜底当成「已送达」回显一条 user 气泡（模型其实没看到）。
       case 'session.inbox.cancelled': {
         const inboxId = firstString(d.inboxID);
-        if (inboxId) this.cancelSteer(inboxId);
+        if (inboxId) this.handleInboxCancelled(inboxId);
         return;
       }
       // -------------------------------------------- 工具生命周期
@@ -2647,7 +2777,14 @@ export class OpencodeAdapter implements EngineAdapter {
       case 'session.tool.input.started': {
         // 入参流开始 = 调用开始：出 in_progress 卡（v1 也是这个时点出卡）。
         const card = buildToolCard(
-          { turnId, toolCallId: callId, title: name, toolKind: mapToolKind(name), toolName: name, status: 'in_progress' },
+          {
+            turnId,
+            toolCallId: callId,
+            title: this.toolTitles.get(callId) ?? name,
+            toolKind: mapToolKind(name),
+            toolName: name,
+            status: 'in_progress',
+          },
           TOOL_CARD_OPTS,
         );
         if (card) this.emit(card);
@@ -2710,11 +2847,16 @@ export class OpencodeAdapter implements EngineAdapter {
           }
         }
         const loc = firstString(input.path, input.filePath, input.file);
+        // 主体缓存：终态帧（success/failed）不带 input，必须回读这里 ——
+        // 否则卡面标题会被裸工具名覆盖（真机实测 `Grepped grep` 而非 pattern）。
+        const subjectRaw = firstString(input.description, input.command, input.pattern, input.path);
+        const subject = subjectRaw && subjectRaw.trim() ? subjectRaw : name;
+        this.toolTitles.set(callId, subject);
         const card = buildToolCard(
           {
             turnId,
             toolCallId: callId,
-            title: firstString(input.description, input.command, input.pattern, input.path) ?? name,
+            title: subject,
             toolKind: mapToolKind(name),
             toolName: name,
             status: 'in_progress',
@@ -2762,7 +2904,7 @@ export class OpencodeAdapter implements EngineAdapter {
             {
               turnId: bgMeta?.turnId ?? turnId,
               toolCallId: callId,
-              title: bgMeta?.desc?.trim() || name,
+              title: bgMeta?.desc?.trim() || this.toolTitles.get(callId) || name,
               toolKind: 'task',
               toolName: name,
               status: st,
@@ -2788,7 +2930,7 @@ export class OpencodeAdapter implements EngineAdapter {
           {
             turnId,
             toolCallId: callId,
-            title: name,
+            title: this.toolTitles.get(callId) ?? name,
             toolKind: mapToolKind(name),
             toolName: name,
             status: failed ? 'failed' : 'completed',
@@ -2981,6 +3123,11 @@ export class OpencodeAdapter implements EngineAdapter {
       usage,
       durationMs,
       backgroundKind,
+      // 自发 task/goal-idle 回合是用户可见的阶段回答；必须产 turn_end，
+      // 否则消息层没有阶段边界，多阶段任务链无法收进外层 Worked for。
+      ...(stopReason === 'background' && (backgroundKind === 'task' || backgroundKind === 'goal-idle')
+        ? { showStats: true as const }
+        : {}),
       // 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 注入丢失待兜底收账）。
       backgroundPending: this.bg.hasPending(),
     });
@@ -3000,6 +3147,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.hasStepUsage = false;
     this.turnCost = 0;
     this.toolNames.clear();
+    this.toolTitles.clear();
     done();
   }
 
@@ -3268,6 +3416,10 @@ function stripMsgPrefix(id: string): string {
  *  限流下更慢），而**假阴性的代价是重复消息**（超时 → false → 降级排队 → 同文本
  *  再发一次）—— 宁可多等，不可误判未送达。 */
 const STEER_POST_TIMEOUT_MS = 60_000;
+/** 撤回的对账窗口（3s）：`DELETE …/inbox/{id}` 的 204 不作数（handler 吞冲突），
+ *  必须等 `session.inbox.cancelled` / `delivered` 事件裁决；窗口内无事件 → `'unknown'`
+ *  （如实失败，绝不假报撤销成功）。 */
+const STEER_CANCEL_ACK_TIMEOUT_MS = 3_000;
 /** 待确认 steer 登记的上界（防引擎既不消费也不取消时无界增长）。 */
 const MAX_PENDING_STEER_ACKS = 64;
 /** 历史导入的预算：整份历史 + base64 图片，比控制类请求重得多（真机实测

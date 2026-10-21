@@ -58,7 +58,7 @@ function toolMessage(overrides: Partial<Extract<UnifiedMessage, { kind: 'tool_ca
 }
 
 function meta(overrides: Partial<SessionMeta> = {}): SessionMeta {
-  return { id: 's-1', title: 't', engine: 'claude', createdAt: 1, updatedAt: 1, ...overrides } as SessionMeta;
+  return { id: 's-1', title: 't', engine: 'claude', cwd: '/tmp/project', createdAt: 1, updatedAt: 1, ...overrides } as SessionMeta;
 }
 
 type SaveFn = (input: {
@@ -67,6 +67,9 @@ type SaveFn = (input: {
   index: number;
   targets: string[];
   proposal: { name: string; skillMd: string };
+  cwd?: string;
+  engine?: string;
+  extraRoots?: string[];
 }) => Promise<SkillProposalSaveResult>;
 
 function makeRpc(opts: {
@@ -90,6 +93,7 @@ function makeRpc(opts: {
   const sessions = {
     list: () => [opts.session ?? meta()],
     getMessages: () => opts.messages ?? [toolMessage()],
+    extraRootsOf: () => [],
   };
   const onSettingsChanged = vi.fn();
   const push = vi.fn();
@@ -136,10 +140,17 @@ describe('skill.proposalSave — 主进程权威保存', () => {
       index: number;
       targets: string[];
       proposal: { name: string; skillMd: string };
+      cwd?: string;
+      engine?: string;
+      extraRoots?: string[];
     };
     expect(input.sessionId).toBe('s-1');
     expect(input.messageId).toBe('msg-1');
     expect(input.index).toBe(0);
+    // 发现技能就地改进所需的会话定位与 slash.list 同源。
+    expect(input.cwd).toBe('/tmp/project');
+    expect(input.engine).toBe('claude');
+    expect(input.extraRoots).toEqual([]);
     // 未知 target 丢弃、重复去重（顺序按 SKILL_TARGET_IDS）。
     expect(input.targets).toEqual(['claude']);
     // 正文来自消息库，不是调用方。

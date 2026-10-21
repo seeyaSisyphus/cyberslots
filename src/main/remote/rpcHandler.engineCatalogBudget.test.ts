@@ -2,7 +2,7 @@
  * engine.settingsCatalog —— 聚合目录的**分段预算 / 载荷契约 / 自愈作废**。
  *
  * 背景（线上实证，见 rpcHandler.ts 里 DSH/OPENCODE_CATALOG_BUDGET_MS 的注释）：
- * 该 RPC 用 Promise.all 等齐 opencode / omp / dsh 三段，而 dsh 段会 `await host.ensure()`
+ * 该 RPC 用 Promise.all 等齐 opencode / omp-rpc / dsh 三段，而 dsh 段会 `await host.ensure()`
  * （就绪上限 75s、失败要等子进程 exit），整包因此被扣到 57.6s / 64.4s / 75.5s；手机端
  * 定时任务面板在此期间拿不到目录，模型下拉退化成「只有一个模型」、思考深度显示
  * 「该模型不支持自定义思考深度」——与永久坏掉在用户感知上不可区分。
@@ -32,7 +32,6 @@ vi.mock('../config/engineConfigs', () => ({
     kimi: { providers: [{ models: [{ alias: 'kimi-alias' }] }] },
     codex: { catalogModels: [{ slug: 'gpt-5', displayName: 'GPT-5', efforts: ['low', 'high'] }] },
     opencode: {},
-    omp: {},
     // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp-rpc': {},
     antigravity: {},
@@ -40,11 +39,11 @@ vi.mock('../config/engineConfigs', () => ({
     dsh: {},
   }),
 }));
-// omp 段：内部已有 15s 硬超时，方案刻意不再包一层预算；这里桩成「秒回目录」。
+// omp-rpc 段：内部已有 15s 硬超时，方案刻意不再包一层预算；这里桩成「秒回目录」。
 // `ompModels` 可变（默认空 = 与旧桩等价）：omp-rpc 的端到端作废用例要往这条目录里塞模型，
 // 工厂只捕获绑定、读发生在 async 调用时，故模块级 `let` 声明在其后也安全。
 let ompModels: Array<{ slug: string; provider: string; providerName?: string; modelID: string; displayName?: string }> = [];
-vi.mock('../engine/omp/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
+vi.mock('../engine/ompShared/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
 
 import type { AppSettings } from '@shared/types';
 import { DSH_CATALOG_BUDGET_MS } from './rpcHandler';

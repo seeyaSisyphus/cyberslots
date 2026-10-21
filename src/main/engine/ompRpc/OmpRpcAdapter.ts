@@ -53,7 +53,7 @@ import {
   TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
   TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
   type OmpTextToolTranscriptAnomaly,
-} from '../omp/textToolTranscriptGuard';
+} from '../ompShared/textToolTranscriptGuard';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -159,9 +159,8 @@ const GENERATION_FAILED_RE = /Generation failed with finish reason:\s*(MALFORMED
  * 空白名单会让这些每回合都出现的帧刷爆 `unknown-event` 审计，把真正的「漏接线」淹在噪声里。
  *
  * 分三类（逐类给机制理由）：
- *   · **引擎内生重试 / 降级**（`auto_retry_*` / `retry_fallback_*`）：重试发生在引擎自己的
- *     agent loop 内，回合状态与错误由本端 `turnRetry` 经 `error` 事件独立驱动，无独立事件面
- *     （与其余引擎一致）。
+ *   · **引擎降级**（`retry_fallback_*`）：模型状态由 `config_update` → `models.update` 覆盖，
+ *     无独立事件面。
  *   · **旁路信道 / 后台旁观**（`btw_*` / `live_*`）：非对话主链，CS 无渲染面。
  *   · **无消费方的杂项信号**：`model_changed`（当前模型已由 `config_update` → `models.update`
  *     覆盖）、`tool_stream_update`（`tool_execution_update` 才是工具卡的权威增量通道）、
@@ -174,8 +173,6 @@ const GENERATION_FAILED_RE = /Generation failed with finish reason:\s*(MALFORMED
  */
 const DEFERRED_FRAMES = new Set<string>([
   'todo_auto_clear',
-  'auto_retry_start',
-  'auto_retry_end',
   'retry_fallback_applied',
   'retry_fallback_succeeded',
   'tool_stream_update',
@@ -1721,6 +1718,12 @@ export class OmpRpcAdapter implements EngineAdapter {
       case 'ready':
       case 'rpc_chunk':
         return;
+      case 'auto_retry_start':
+        this.onAutoRetryStart(frame);
+        return;
+      case 'auto_retry_end':
+        this.onAutoRetryEnd(frame);
+        return;
       default:
         if (DEFERRED_FRAMES.has(type)) return;
         ompRpcAudit('unknown-event', `frame:${type}`, frame);
@@ -1737,15 +1740,22 @@ export class OmpRpcAdapter implements EngineAdapter {
     const delta = str(event.delta);
     if (delta === undefined) return;
     const turn = this.ensureTurn(false);
+    // 帧顶层 messageId（message_start/update 共享同一 id）：自动重试重新生成时
+    // 引擎换新 id，渲染层据此切段，避免半截失败文本与重试正文粘连（P1.2）。
+    const messageId = str(frame.messageId);
+    if (messageId !== undefined) this.currentMessageId = messageId;
     if (eventType === 'thinking_delta') {
-      this.emit({ type: 'thinking.delta', turnId: turn, text: delta });
+      this.emit({ type: 'thinking.delta', turnId: turn, text: delta, ...(this.currentMessageId !== undefined ? { messageId: this.currentMessageId } : {}) });
       return;
     }
     if (eventType === 'text_delta') {
       this.accumulateTurnText(delta);
-      this.emit({ type: 'text.delta', turnId: turn, text: delta });
+      this.emit({ type: 'text.delta', turnId: turn, text: delta, ...(this.currentMessageId !== undefined ? { messageId: this.currentMessageId } : {}) });
     }
   }
+
+  /** 当前 assistant 消息的引擎 messageId（重试换 id 时更新；用于切段判据）。 */
+  private currentMessageId: string | undefined;
 
   private accumulateTurnText(text: string): void {
     // 8KB 头截断缓冲（错误签名检测）+ 64KB 尾沿缓冲（工具调用回执 dump 判尾），
@@ -1912,7 +1922,12 @@ export class OmpRpcAdapter implements EngineAdapter {
     const toolName = str(frame.toolName) ?? '';
     const args = isRecord(frame.args) ? frame.args : undefined;
     const intent = str(frame.intent);
-    const title = this.takeToolTitle(toolCallId, intent);
+    // read 的主体是 `args.path`（引擎把行区间编码在 path 里：`src/foo.ts:204-397`）。
+    // intent 常只有「Read ...」的人类描述，同文件不同区间会显示成同一行；path 是唯一
+    // 能区分两次读取的权威来源。其余工具仍以 intent 优先（稳定、可读）。
+    const readPath = toolName === 'read' ? str(args?.path) : undefined;
+    const title = readPath ?? this.takeToolTitle(toolCallId, intent);
+    if (readPath) this.toolTitles.set(toolCallId, readPath);
     const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
     this.emitToolCard(turn, toolCallId, toolName, args, {
       ...(title !== undefined ? { title } : {}),
@@ -2892,6 +2907,71 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   // ---- 压缩
 
+  // ---- 引擎自动重试（`auto_retry_*` 帧）
+  //
+  // 投影为既有 `turn.retry.*` 事件并标 `source:'engine'`，渲染层复用客户端重试的
+  // 倒计时/取消 UI。与客户端 `SessionManager.turnRetries` 的关键差异：
+  //   · **不登记 SessionManager 重试链**：重试由引擎在回合内自跑，回合未终结，
+  //     客户端重试只在适配器 emit `error`（回合真失败）后启动——天然互斥，无双横幅。
+  //   · **取消通道不同**：SessionManager.cancelAutoRetry 只认自有 map；引擎重试的
+  //     取消必须走 RPC `abort_retry`（见 cancelEngineRetry）。
+  //   · **不模拟倒计时**：只在收到真实帧时投影（nextAt = now + delayMs 供前端
+  //     本地外推），下一 attempt 到达时引擎会发新的 auto_retry_start。
+
+  /** 在途引擎重试的 retryId（`abort_retry` 无参数——引擎级单飞，存它只为去重）。 */
+  private engineRetryId: string | undefined;
+
+  private onAutoRetryStart(frame: OmpRpcFrame): void {
+    const turnId = this.ensureTurn(false);
+    const attempt = num(frame.attempt) ?? 1;
+    const maxAttempts = num(frame.maxAttempts) ?? 10;
+    const delayMs = num(frame.delayMs) ?? 0;
+    const message = str(frame.errorMessage) ?? '';
+    const errorId = num(frame.errorId);
+    const retryId = errorId !== undefined ? `omp-retry-${errorId}` : 'omp-retry';
+    this.engineRetryId = retryId;
+    this.emit({
+      type: 'turn.retry.scheduled',
+      turnId,
+      retryId,
+      attempt,
+      maxAttempts,
+      delayMs,
+      nextAt: Date.now() + delayMs,
+      message,
+    });
+  }
+
+  private onAutoRetryEnd(frame: OmpRpcFrame): void {
+    const retryId = this.engineRetryId ?? 'omp-retry';
+    this.engineRetryId = undefined;
+    const attempts = num(frame.attempt) ?? 1;
+    if (frame.success === true) {
+      this.emit({ type: 'turn.retry.recovered', turnId: this.ensureTurn(false), retryId, attempts, source: 'engine' });
+      return;
+    }
+    this.emit({
+      type: 'turn.retry.exhausted',
+      turnId: this.ensureTurn(false),
+      retryId,
+      attempts,
+      message: str(frame.finalError) ?? L('引擎自动重试失败', 'Engine auto-retry failed'),
+      source: 'engine',
+    });
+  }
+
+  /** 取消引擎侧在途自动重试（渲染层取消按钮 → SessionManager.cancelAutoRetry 对
+   *  引擎重试无效，由适配器自行提供 RPC 通道）。无在途重试时为 no-op。 */
+  async cancelEngineRetry(): Promise<void> {
+    if (!this.engineRetryId) return;
+    this.engineRetryId = undefined;
+    await this.requireTransport()
+      .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
+      .catch((err: unknown) => {
+        log.warn('engine.omp-rpc', 'abort_retry failed', { error: String(err) });
+      });
+  }
+
   private onAutoCompactionStart(frame: OmpRpcFrame): void {
     const turnId = this.compactionTurnId();
     this.emitCompactCard(turnId, this.compactCardIdFor(turnId), 'in_progress', L('自动压缩上下文…', 'Auto-compacting context…'), {
@@ -3595,7 +3675,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     }
     // 伪工具转录（2026-10-18 事故）：模型把 `glob path=…` / `read "…"` 写成
     // ```cmd 围栏正文，整回合零真实 toolCall，却继续编造测试通过/提交 SHA。
-    // 判据本体在 `../omp/textToolTranscriptGuard`（omp ACP 共用同一份）。
+    // 判据本体在 `../ompShared/textToolTranscriptGuard`（omp ACP 共用同一份）。
     // 只对宿主 prompt 回合判：引擎自发回合的正文可能夹带子代理输出，误伤面更大。
     if (this.activeTurn?.host) {
       const transcript = detectOmpTextToolTranscriptStall({
@@ -3683,6 +3763,9 @@ export class OmpRpcAdapter implements EngineAdapter {
     }
     this.activeTurn = undefined;
     this.turnWatchdog.disarm();
+    // 回合终结 ⇒ 引擎重试链随之结束（无论成败），清投影态防 stale 取消/显示。
+    this.engineRetryId = undefined;
+    this.currentMessageId = undefined;
     const usage = this.finishUsage();
     const durationMs = Date.now() - turn.startedAt;
     this.emit({

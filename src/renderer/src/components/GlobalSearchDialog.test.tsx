@@ -27,7 +27,9 @@ async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElemen
   await act(async () => {
     root.render(ui);
   });
-  return { container, root };
+  // DialogFrame 经 OverlaySurface window 模式 portal 到 document.body：
+  // 查询根返回 body（容器本身为空壳），否则所有查询都会落空。
+  return { container: document.body as HTMLDivElement, root };
 }
 
 function typeInput(input: HTMLInputElement, value: string): void {

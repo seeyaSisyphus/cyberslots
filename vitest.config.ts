@@ -11,8 +11,25 @@ import { configDefaults, defineConfig } from 'vitest/config';
 // vs mobile/src/components/cron），写相对路径会随深度变化。别名让 40 余处工厂写法
 // 完全一致。仅测试期生效，不影响生产构建。
 export default defineConfig({
-  resolve: { alias: { '@shared': resolve('src/shared'), '@test': resolve('test') } },
+  resolve: {
+    alias: {
+      '@shared': resolve('src/shared'),
+      '@test': resolve('test'),
+      // 跨端共享表现层（与 electron.vite.config.ts / mobile/vite.config.ts 同源）
+      '@shared-ui': resolve('src/shared-ui'),
+    },
+    // 共享组件位于仓库根，会解析根 node_modules 的 react/react-dom；移动端测试
+    // 解析 mobile/node_modules 的副本 —— 不去重就是两份 React 实例（invalid hook
+    // call / useState 不递增）。sharedUiReactSingleton.test.tsx 是这条接线的探针。
+    dedupe: ['react', 'react-dom', 'lucide-react'],
+  },
   test: {
+    // resolve.dedupe 把 react/react-dom 收敛到仓库根副本；但被 externalize 的依赖
+    // （zustand 等）走 Node 原生解析，会继续拿 mobile/node_modules/react —— 两份
+    // React 在渲染时 invalid hook call。把这些依赖内联进 Vite 管线，它们内部的
+    // `import 'react'` 才会经过 dedupe。实测：不内联 zustand 时
+    // mobile/src/components/MessageBubble.compactionGuard.test.tsx 直接红。
+    server: { deps: { inline: ['zustand'] } },
     // ---------------------------------------------------------------- workers
     // 本地默认限流：8 核机器上 40% ≈ 3 个 worker，给桌面应用/其他进程留核，
     // 同时避免 7 个 fork 同时把内存顶进 swap。实测 6 文件小样本：
@@ -44,7 +61,12 @@ export default defineConfig({
         '**/*.test.*',
         '**/*.d.ts',
         'src/**/fixtures/**',
+        // 测试专用夹具（src/shared-ui/__fixtures__ 等）不是产品代码。早前只有
+        // `fixtures` 一条，`__fixtures__` 匹配不到 → 夹具被计入 src/shared-ui 分区，
+        // 把该分区基线「播种」成 100%（真实组件一提取就变成虚假退步）。
+        'src/**/__fixtures__/**',
         'mobile/src/**/fixtures/**',
+        'mobile/src/**/__fixtures__/**',
       ],
     },
 

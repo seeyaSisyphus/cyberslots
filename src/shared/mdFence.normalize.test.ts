@@ -26,6 +26,7 @@ import {
   repairStrayFence,
   setMdFenceObserver,
   shouldRenderCodeBlockAsProse,
+  splitGluedFenceOpeners,
   stripToolCallEchoFences,
   type MdFenceEvent,
 } from './mdFence';
@@ -48,6 +49,10 @@ import {
   MD_FENCE_OUTER_INCIDENT_META,
   MD_FENCE_OUTER_INCIDENT_TEXT,
 } from './mdFenceOuterIncident';
+import {
+  MD_FENCE_GLUED_INCIDENT_REPORT_LINE,
+  MD_FENCE_GLUED_INCIDENT_TEXT,
+} from './mdFenceGluedIncident';
 
 const L = (...lines: string[]): string => lines.join('\n');
 
@@ -837,6 +842,79 @@ describe('normalizeMarkdownForRender — 观测（scope md.fence）', () => {
     expect(mdTextHash('abc')).toBe(mdTextHash('abc'));
     expect(mdTextHash('abc')).not.toBe(mdTextHash('abd'));
     expect(mdTextHash(MD_FENCE_INCIDENT_TEXT)).toMatch(/^[0-9a-f]{16}$/);
+  });
+});
+
+describe('normalizeMarkdownForRender — 形态 E：粘在正文行尾的开栏', () => {
+  const reportLineIndex = (text: string): number =>
+    text.split('\n').findIndex((line) => line === MD_FENCE_GLUED_INCIDENT_REPORT_LINE);
+
+  it('事故固件：修复前报告被吞进代码块，修复后回到正文', () => {
+    const before = analyzeFences(MD_FENCE_GLUED_INCIDENT_TEXT);
+    const beforeLine = reportLineIndex(MD_FENCE_GLUED_INCIDENT_TEXT);
+    expect(beforeLine).toBeGreaterThan(0);
+    // 事故形态：粘尾开栏不被 CommonMark 识别 → 配对错位一格 → 报告落在代码块内。
+    expect(before.codeLines.has(beforeLine)).toBe(true);
+
+    const out = normalizeMarkdownForRender(MD_FENCE_GLUED_INCIDENT_TEXT);
+    expect(out).not.toBe(MD_FENCE_GLUED_INCIDENT_TEXT);
+    // 粘尾开栏被拆成「正文行 + 独立开栏行」，只插入换行、不改字符内容。
+    expect(out).toContain("Let's verify git status after commit:\n```cmd");
+    expect(out).not.toContain("Let's verify git status after commit:```cmd");
+
+    const after = analyzeFences(out);
+    const afterLine = reportLineIndex(out);
+    expect(afterLine).toBeGreaterThan(0);
+    expect(after.codeLines.has(afterLine)).toBe(false);
+    // 报告后的列表内缩进代码块仍是代码块（不误伤）。
+    const listFence = out.split('\n').findIndex((line) => line.trim() === '```text');
+    expect(listFence).toBeGreaterThan(0);
+    expect(after.codeLines.has(listFence + 1)).toBe(true);
+  });
+
+  it('幂等：归一后的文本再次归一回恒等', () => {
+    const once = normalizeMarkdownForRender(MD_FENCE_GLUED_INCIDENT_TEXT);
+    expect(normalizeMarkdownForRender(once)).toBe(once);
+  });
+
+  it('行内提及（标记前有空白）不拆：`use ```ts` 保持原样', () => {
+    const text = L('use ```ts to open a fence', '```ts', 'const a = 1;', '```');
+    expect(splitGluedFenceOpeners(text)).toBe(text);
+    expect(normalizeMarkdownForRender(text)).toBe(text);
+  });
+
+  it('孤立粘尾开栏（没有可配对闭栏）不拆，避免制造新的未闭合围栏', () => {
+    const text = L('Let us write:```cmd', 'echo hi');
+    expect(splitGluedFenceOpeners(text)).toBe(text);
+    expect(normalizeMarkdownForRender(text)).toBe(text);
+  });
+
+  it('空 info 的粘尾标记不拆（`text```` 可能是行内字面量）', () => {
+    const text = L('literal:```', 'plain', '```');
+    expect(splitGluedFenceOpeners(text)).toBe(text);
+  });
+
+  it('代码块内部的粘尾样式不拆（不改代码内容）', () => {
+    const text = L('```ts', 'const s = "text```cmd";', '```');
+    expect(splitGluedFenceOpeners(text)).toBe(text);
+    expect(normalizeMarkdownForRender(text)).toBe(text);
+  });
+
+  it('多行正文里只有最后一个合法语言标识被拆（保留行内反引号）', () => {
+    const text = L(
+      "Let's check `docs/index.md` and `docs/changelog.md` to see the style.```cmd",
+      'read "docs/index.md"',
+      '```',
+      '```',
+      'docs/index.md',
+      '```',
+      '### 报告',
+      '',
+      '正文。',
+    );
+    const out = splitGluedFenceOpeners(text);
+    expect(out).toContain("Let's check `docs/index.md` and `docs/changelog.md` to see the style.\n```cmd");
+    expect(analyzeFences(out).codeLines.has(out.split('\n').findIndex((l) => l === '### 报告'))).toBe(false);
   });
 });
 

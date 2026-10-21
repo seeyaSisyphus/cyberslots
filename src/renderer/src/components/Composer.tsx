@@ -45,7 +45,8 @@ import {
 
 import type { FsNode, SlashItem } from '@shared/ipc';
 import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole, TowerBranchList } from '@shared/types';
-import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, planModeSupported } from '@shared/types';
+import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, planModeEngineSupported, planModeSupported } from '@shared/types';
+import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -148,9 +149,9 @@ const EFFORT_LABEL_KEYS: Record<string, MsgKey> = {
   auto: 'effortAuto',
 };
 
-/** omp 的 ACP 思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
+/** omp-rpc 的思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
 
-/** omp 魔法关键词（独立小写词触发，代码块/路径内不算 — 这里只做宽松提示）。 */
+/** oh-my-pi 魔法关键词（独立小写词触发，代码块/路径内不算 — 这里只做宽松提示）。 */
 const MAGIC_KEYWORD_RE = /(^|\s)(ultrathink|orchestrate|workflowz)(\s|$)/;
 
 type Attachment = DraftAttachment;
@@ -268,11 +269,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 🎯 Goal 能力判定（底栏控件与回退回填共用单一真源）：看会话能力快照
   //（主进程侧 adapter 可选方法推送；kimi 只有 KAP 通道有 goal，ACP 降级会话
   //  没有）；未启动过时按 codex 兜底。
+  // 注：goal 面 native 集实为六家含 antigravity（engineCapabilities.ts），此处改判
+  // = 未启动会话提前显示 goal 入口的行为变更，产品裁决前冻结现状（只登记不改判）。
   const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
   // 中途替换能力（codex 线程级元数据与回合正交）：busy 时 goal 提交直发替换
   // 原 goal 继续任务，不入 FIFO 队列；不支持的引擎 busy 提交仍排队、GoalBar
-  //  编辑按钮 busy 时隐藏。未启动过时按 codex 兜底（同 goalCapable）。
-  const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? meta?.engine === 'codex';
+  //  编辑按钮 busy 时隐藏。未启动过时按引擎能力表兜底（goalLiveEdit native 仅 codex）。
+  const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta?.engine);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   const sendPrompt = useChatStore((s) => s.sendPrompt);
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
@@ -309,7 +312,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // `pending`（已完成、接续回合未起）**不计入**：那一段是引擎自起回合的窗口，
   // 注入会与即将开跑的回合计到同一拍，交给既有排队逻辑更稳。
   // 能力面门控（契约 311）：ui.bgPending 是各引擎共用的账本投影，无原生 steer 的
-  // 引擎（如 omp）也会满足后台任务条件——按钮不得谎报「注入当前回合」，那些引擎
+  // 引擎（如 omp-rpc）也会满足后台任务条件——按钮不得谎报「注入当前回合」，那些引擎
   // 交给 steerLive 降级排队并如实提示「已在队首」。
   // 排队纪律（上游 kimi-tui.ts sendMessage 同款）：已排队的消息必须先于新输入
   // 消费（steer 只送新输入会让后发的先到引擎）；本条还在投递在途（sending，
@@ -348,11 +351,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // dsh 的 Plan 轴按 preset 收看：minimal 未挂载 plan-mode，无按钮；
   // 其余档位可用（旧会话残留的 planMode 快照在 minimal 下按 Agent 呈现）。
   const planSupported = meta ? planModeSupported(meta.engine, meta.agentPreset) : false;
-  // **引擎级** Plan 支持（判据 `planModeSupported(meta.engine)`，不看 dsh preset）：
+  // **引擎级** Plan 支持（判据 `planModeEngineSupported(meta.engine)`，不看 dsh preset）：
   // false = 引擎根本没有 Plan 轴（如 omp-rpc，PLAN_MODE_SUPPORT=false）→ Plan 入口
   // **整条隐藏**（不是置灰）。dsh 恒 true（其 preset 差异仍由上面的 planSupported
   // 细化，minimal 下按钮仍出现且置灰，行为不变）。
-  const planEngineSupported = meta ? planModeSupported(meta.engine) : false;
+  const planEngineSupported = meta ? planModeEngineSupported(meta.engine) : false;
   const isPlan = planSupported && ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
@@ -572,9 +575,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       if (!meta || meta.archived) return;
       const uiModels = s.ui[sessionId]?.models;
       const current = uiModels?.current || meta.modelId || '';
-      // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp slugs / opencode slugs / current）。
+      // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp-rpc slugs / opencode slugs / current）。
       const catalogSlugs = s.codexCatalog.map((c) => c.slug);
-      const ompSlugs = meta.engine === 'omp' || meta.engine === 'omp-rpc' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
+      const ompSlugs = meta.engine === 'omp-rpc' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
       const ocSlugs = meta.engine === 'opencode' ? (s.opencodeCatalog?.models ?? []).map((m) => m.slug) : [];
       const rawAvailable = uiModels?.available.length
         ? uiModels.available
@@ -584,7 +587,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             : current
               ? [current]
               : []
-          : meta.engine === 'omp' || meta.engine === 'omp-rpc'
+          : meta.engine === 'omp-rpc'
             ? current
               ? [current]
               : [] // 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）
@@ -603,19 +606,16 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 : current
                   ? [current]
                   : [];
-      // antigravity/omp/omp-rpc/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
-      // omp-rpc 与 omp 同目录，但取**自己那一栏**的 `ompRpcHiddenModels` —— 两份黑名单
-      // 互不套用（跨引擎套用 omp 那一栏的设置属沉默耦合）。改口径须与 ModelPicker 两处同步。
+      // antigravity/omp-rpc/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
+      // omp-rpc 取 `ompRpcHiddenModels`。改口径须与 ModelPicker 两处同步。
       const hidden =
         meta.engine === 'antigravity'
           ? (s.settings?.antigravityHiddenModels ?? [])
-          : meta.engine === 'omp'
-            ? (s.settings?.ompHiddenModels ?? [])
-            : meta.engine === 'omp-rpc'
-              ? (s.settings?.ompRpcHiddenModels ?? [])
-              : meta.engine === 'opencode'
-                ? (s.settings?.opencodeHiddenModels ?? [])
-                : [];
+          : meta.engine === 'omp-rpc'
+            ? (s.settings?.ompRpcHiddenModels ?? [])
+            : meta.engine === 'opencode'
+              ? (s.settings?.opencodeHiddenModels ?? [])
+              : [];
       const available = hidden.length
         ? rawAvailable.filter((m) => m === current || !hidden.includes(m))
         : rawAvailable;
@@ -674,7 +674,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 消息起始处生效」的语义一致；goal 模式（输入是 objective）不触发。
   const [slashItems, setSlashItems] = useState<SlashItem[]>([]);
   const [slashActive, setSlashActive] = useState(0);
-  // 引擎运行时推送的命令（claude init.slash_commands / kimi·omp ACP
+  // 引擎运行时推送的命令（claude init.slash_commands / kimi / omp-rpc
   // available_commands / kimi KAP skills / opencode 服务端命令）—— 传给主进程，
   // 由主进程用全生态扫描索引回贴来源（全局/项目 + skill/command 类别）。
   const engineCmds = useChatStore((s) => s.ui[sessionId]?.commands);
@@ -1297,9 +1297,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"
           />
 
-          {/* omp 魔法关键词提示 — 正文里的 ultrathink/orchestrate/workflowz
+          {/* oh-my-pi 魔法关键词提示 — 正文里的 ultrathink/orchestrate/workflowz
               会静默触发特殊行为（深度思考/并行编排），此处提醒不拦截。 */}
-          {(meta?.engine === 'omp' || meta?.engine === 'omp-rpc') && MAGIC_KEYWORD_RE.test(text) && (
+          {(meta?.engine === 'omp-rpc') && MAGIC_KEYWORD_RE.test(text) && (
             <div className="mx-3 mb-1 rounded-md bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-600 dark:text-amber-400">
               {t('ompMagicHint')}
             </div>
@@ -1657,12 +1657,24 @@ function QueuePanel({
   const removeQueued = useChatStore((s) => s.removeQueued);
   const moveQueued = useChatStore((s) => s.moveQueued);
   const steerQueued = useChatStore((s) => s.steerQueued);
+  const cancelSteer = useChatStore((s) => s.cancelSteer);
+  // 「引导中可撤回」能力位：仅 claude / opencode / dsh 为 true（旧快照缺省 =
+  // false）。false 的会话绝不渲染撤回图标 —— 不伪造一条必然失败的撤回入口。
+  const steerCancelCapable = useChatStore(
+    (s) => s.sessions.find((m) => m.id === sessionId)?.capabilities?.steerCancel === true,
+  );
   const [open, setOpen] = useState(() => queue.length > 0);
   const dragFrom = useRef<number | null>(null);
-  // Transient per-panel notice after a steer attempt falls back / re-routes.
-  const [steerNotice, setSteerNotice] = useState<{ id: string; kind: 'moved' | 'head' | 'sent' } | null>(null);
+  // Transient per-panel notice after a steer attempt falls back / re-routes /
+  // is cancelled (or cannot be cancelled).
+  const [steerNotice, setSteerNotice] = useState<{
+    id: string;
+    kind: 'moved' | 'head' | 'sent' | 'cancelled' | 'cancelConsumed' | 'cancelFailed';
+  } | null>(null);
   /** 正在尝试引导的队列项（IPC 往返期间的行内进行中态）。 */
   const [steeringId, setSteeringId] = useState<string | null>(null);
+  /** 正在撤回的队列项（撤回 IPC 往返期间按钮显示 spinner）。 */
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   useEffect(() => {
     if (!steerNotice) return;
     const timer = setTimeout(() => setSteerNotice(null), 2600);
@@ -1771,39 +1783,94 @@ function QueuePanel({
                   {t('queueItemSteering')}
                 </span>
               )}
-              <Tip content={t('queueSteer')}>
-                <button
-                  disabled={steeringId !== null || item.steering}
-                  onClick={() => {
-                    setSteeringId(item.id);
-                    void steerQueued(sessionId, item.id)
-                      .then((r) => {
-                        if (r === 'moved' || r === 'head' || r === 'sent') setSteerNotice({ id: item.id, kind: r });
-                      })
-                      .finally(() => setSteeringId(null))
-                      .catch(() => undefined);
-                  }}
-                  className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent disabled:opacity-40"
-                >
-                  <ArrowUp size={12} className="rotate-45" />
-                </button>
-              </Tip>
-              <Tip content={t('queueEdit')}>
-                <button
-                  onClick={() => onEditItem(item)}
-                  className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                >
-                  <Pencil size={12} />
-                </button>
-              </Tip>
-              <Tip content={t('remove')}>
-                <button
-                  onClick={() => removeQueued(sessionId, item.id)}
-                  className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
-                >
-                  <Trash2 size={12} />
-                </button>
-              </Tip>
+              {item.steering && steerCancelCapable ? (
+                // 撤回入口：仅 steerCancel=true 的会话（claude / opencode / dsh）且
+                // steer 已被引擎受理（item.steering && item.steerAcked !== false）
+                // 后出现。steer IPC 仍在途（steeringId === item.id 或
+                // item.steerAcked === false，后者覆盖 remote.steer 转发/面板重挂载
+                // 等拿不到本地 steeringId 的路径）或撤回在途时只显示 spinner ——
+                // 未受理的 steer 没有可撤回的引擎侧实体。
+                steeringId === item.id || cancellingId === item.id || item.steerAcked === false ? (
+                  <Tip content={t('queueSteerCancelling')}>
+                    <button
+                      type="button"
+                      disabled
+                      aria-label={t('queueSteerCancelling')}
+                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint disabled:opacity-40"
+                    >
+                      <BrandSpinner size={12} color="var(--accent)" />
+                    </button>
+                  </Tip>
+                ) : (
+                  <Tip content={t('queueSteerCancel')}>
+                    <button
+                      type="button"
+                      aria-label={t('queueSteerCancel')}
+                      disabled={cancellingId !== null || steeringId !== null}
+                      onClick={() => {
+                        setCancellingId(item.id);
+                        void cancelSteer(sessionId, item.id)
+                          .then((r) => {
+                            // 成功：store 已只清 steering、保留队列项原位（本行
+                            // 自动恢复成普通排队行）；这里只给一次性回执。
+                            if (r === 'cancelled') setSteerNotice({ id: item.id, kind: 'cancelled' });
+                            // 已被当前回合消费：保持 steering，等 user.echo 移除；
+                            // 明确告知撤回失败，不静默删除、不假装成功。
+                            else if (r === 'consumed')
+                              setSteerNotice({ id: item.id, kind: 'cancelConsumed' });
+                            else if (r !== 'none')
+                              setSteerNotice({ id: item.id, kind: 'cancelFailed' });
+                          })
+                          .catch(() => setSteerNotice({ id: item.id, kind: 'cancelFailed' }))
+                          .finally(() => setCancellingId(null));
+                      }}
+                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+                    >
+                      <X size={12} />
+                    </button>
+                  </Tip>
+                )
+              ) : (
+                <Tip content={t('queueSteer')}>
+                  <button
+                    disabled={steeringId !== null || item.steering || cancellingId === item.id}
+                    onClick={() => {
+                      setSteeringId(item.id);
+                      void steerQueued(sessionId, item.id)
+                        .then((r) => {
+                          if (r === 'moved' || r === 'head' || r === 'sent') setSteerNotice({ id: item.id, kind: r });
+                        })
+                        .finally(() => setSteeringId(null))
+                        .catch(() => undefined);
+                    }}
+                    className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent disabled:opacity-40"
+                  >
+                    <ArrowUp size={12} className="rotate-45" />
+                  </button>
+                </Tip>
+              )}
+              {/* 引导中的行隐藏编辑/删除：引擎侧仍持有该条 steer，本地删掉会
+                  「界面没了、引擎照样消费」；撤回成功（steering 清掉）后恢复。 */}
+              {!item.steering && steeringId !== item.id && (
+                <>
+                  <Tip content={t('queueEdit')}>
+                    <button
+                      onClick={() => onEditItem(item)}
+                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      <Pencil size={12} />
+                    </button>
+                  </Tip>
+                  <Tip content={t('remove')}>
+                    <button
+                      onClick={() => removeQueued(sessionId, item.id)}
+                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </Tip>
+                </>
+              )}
             </div>
           ))}
           {steerNotice && (
@@ -1815,7 +1882,13 @@ function QueuePanel({
                   ? 'queueSteerMoved'
                   : steerNotice.kind === 'sent'
                     ? 'queueSteerSent'
-                    : 'queueSteerHead',
+                    : steerNotice.kind === 'cancelled'
+                      ? 'queueSteerCancelled'
+                      : steerNotice.kind === 'cancelConsumed'
+                        ? 'queueSteerCancelConsumed'
+                        : steerNotice.kind === 'cancelFailed'
+                          ? 'queueSteerCancelFailed'
+                          : 'queueSteerHead',
               )}
             </div>
           )}
@@ -2464,7 +2537,6 @@ export function ModelPicker({
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const maybeRefreshEngineConfigs = useChatStore((s) => s.maybeRefreshEngineConfigs);
   const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
-  const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const ompRpcHiddenList = useChatStore((s) => s.settings?.ompRpcHiddenModels);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
@@ -2475,7 +2547,7 @@ export function ModelPicker({
   const ocHiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
   // omp-rpc 与 omp 同二进制同目录 → ModelPicker/EffortPicker 的 omp 分支一并覆盖它
   // （模型清单、off/auto+thinking[] 档位、ompCatalog 懒加载触发）。
-  const isOmp = meta?.engine === 'omp' || meta?.engine === 'omp-rpc';
+  const isOmp = meta?.engine === 'omp-rpc';
   const isDsh = meta?.engine === 'dsh';
   const isOpencode = meta?.engine === 'opencode';
   useEffect(() => {
@@ -2509,7 +2581,7 @@ export function ModelPicker({
           : current
             ? [current]
             : []
-        : meta?.engine === 'omp' || meta?.engine === 'omp-rpc'
+        : meta?.engine === 'omp-rpc'
           ? current
             ? [current]
             : []
@@ -2538,17 +2610,14 @@ export function ModelPicker({
       rawAvailable = merged;
     }
   }
-  // omp-rpc 取自己那一栏的黑名单（与 omp 互不套用，同上）。
   const available =
     meta?.engine === 'antigravity' && agyHiddenList?.length
       ? rawAvailable.filter((m) => m === current || !agyHiddenList.includes(m))
-      : meta?.engine === 'omp' && ompHiddenList?.length
-        ? rawAvailable.filter((m) => m === current || !ompHiddenList.includes(m))
-        : meta?.engine === 'omp-rpc' && ompRpcHiddenList?.length
-          ? rawAvailable.filter((m) => m === current || !ompRpcHiddenList.includes(m))
-          : meta?.engine === 'opencode' && ocHiddenList?.length
-            ? rawAvailable.filter((m) => m === current || !ocHiddenList.includes(m))
-            : rawAvailable;
+      : meta?.engine === 'omp-rpc' && ompRpcHiddenList?.length
+        ? rawAvailable.filter((m) => m === current || !ompRpcHiddenList.includes(m))
+        : meta?.engine === 'opencode' && ocHiddenList?.length
+          ? rawAvailable.filter((m) => m === current || !ocHiddenList.includes(m))
+          : rawAvailable;
   const ompGroups = useMemo(() => {
     if (!isOmp || !ompCatalog) return null;
     const out = new Map<string, string[]>();
@@ -2676,7 +2745,7 @@ export function ModelPicker({
     void setModel(id, sessionId);
 
     // 解析新模型的思考深度合法值域与默认档。
-    // domainKnown=false（目标模型的档位值域未知，如 omp 静态目录未就绪且运行时
+    // domainKnown=false（目标模型的档位值域未知，如 omp-rpc 静态目录未就绪且运行时
     // 未推送）时不清不猜：清掉 override 反而丢用户选择，解析期
     // （resolveEffectiveEffort）自会按当前可用值域兜底，界面同样不会停在旧模型。
     let newOptions: string[] = [];
@@ -3256,8 +3325,8 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const isOpencode = meta?.engine === 'opencode';
   // omp-rpc 与 omp 同二进制同目录 → ModelPicker/EffortPicker 的 omp 分支一并覆盖它
   // （模型清单、off/auto+thinking[] 档位、ompCatalog 懒加载触发）。
-  const isOmp = meta?.engine === 'omp' || meta?.engine === 'omp-rpc';
-  // omp 精细档来自模型目录 thinking[]，目录是懒加载的 → 此前只有设置页
+  const isOmp = meta?.engine === 'omp-rpc';
+  // omp-rpc 精细档来自模型目录 thinking[]，目录是懒加载的 → 此前只有设置页
   // 赛马面板会触发拉取，普通会话里 ompCatalog 恒为 null，档位退化成
   // off/auto 两档。挂载即拉（in-flight 去重 + 主进程缓存，代价低）。
   useEffect(() => {
@@ -3346,10 +3415,10 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
       </div>
     );
   }
-  // omp：值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型隐控件。
+  // omp-rpc：值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型隐控件。
   if (isOmp) {
-    // 目录未就绪（懒拉取中）且 ACP 未推送「当前模型」的 thinking 值域 →
-    // BrandSpinner 占位，避免先展示 off/auto 假两档误导选择；ACP 已推送时跳过
+    // 目录未就绪（懒拉取中）且运行时未推送「当前模型」的 thinking 值域 →
+    // BrandSpinner 占位，避免先展示 off/auto 假两档误导选择；运行时已推送时跳过
     // 等待。运行时值域按 model 归属判定 —— 切模型后引擎未回推时旧值域等同未就绪。
     const rtForActiveModel =
       !!ompThinking?.available.length &&
@@ -3574,9 +3643,9 @@ export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element |
   // 压缩在途本地闩：`busy` 要等引擎回合事件才翻转，但**并非所有引擎的压缩都是回合** ——
   // dsh 走 `commands/execute` 的阻塞式 `/compact`，全程不置 session.status，
   // 故 `busy` 在整段压缩期间恒为 false、按钮恒可点（**本次事故就是 dsh**）。
-  // 其余引擎的压缩确实会开回合：claude / omp 的 `compact()` → `prompt('/compact')`
+  // 其余引擎的压缩确实会开回合：claude / omp-rpc 的 `compact()` → `prompt('/compact')`
   // 置 `promptActive` + 发 `session.status running`（ClaudeAdapter.ts:897,907 /
-  // OmpAdapter.ts:795,817），codex / kimi 亦有 running 帧 —— 对它们 `busy` 分支本就
+  // OmpRpcAdapter 同款 running 帧），codex / kimi 亦有 running 帧 —— 对它们 `busy` 分支本就
   // 挡得住，本闩是给 dsh 这类不起回合通道的兜底（顺带统一四处的即时反馈）。
   // 无闩时用户以为「没反应」而连点 → 第二次命中引擎的「已有压缩在途 / 非空闲」
   // 拒绝（dsh 原文 "Compaction is unavailable because this process has an active
@@ -3859,8 +3928,8 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   // 其它引擎的 blocked/usageLimited/budgetLimited 仍可能通过 resume 恢复
   // （如 agy 切号/充值后 relaunch），沿用原控制面。
   const claudeBlockedTerminal = meta?.engine === 'claude' && goal.status === 'blocked';
-  // 中途替换能力（与 Composer 底栏同口径：能力快照优先、未启动按 codex 兜底）。
-  const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? meta?.engine === 'codex';
+  // 中途替换能力（与 Composer 底栏同口径：能力快照优先、未启动按引擎能力表兜底）。
+  const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta?.engine);
   const terminalGoal = claudeBlockedTerminal;
   const statusKey =
     goal.status === 'blocked'
@@ -4176,10 +4245,10 @@ export function AddMenu({
     (hideSwarm && swarmOn) ||
     (hideRace && raceActive) ||
     (hideGoal && goalOn);
-  // Plan 行可见性：引擎级无 Plan 轴（`planModeSupported(meta.engine)` === false，如
+  // Plan 行可见性：引擎级无 Plan 轴（`planModeEngineSupported(meta.engine)` === false，如
   // omp-rpc）→ 不进菜单，也不占 hasAnyCollapsed（否则会留一条空分割线）。dsh 恒可见
   // （置灰与否由 planSupported prop 决定，行为不变）。
-  const planEngineSupported = meta ? planModeSupported(meta.engine) : false;
+  const planEngineSupported = meta ? planModeEngineSupported(meta.engine) : false;
   const planVisible = hidePlan && planEngineSupported;
   const hasAnyCollapsed =
     hideGoal || hideRace || hideSwarm || hidePermission || planVisible;

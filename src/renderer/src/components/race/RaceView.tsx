@@ -652,7 +652,7 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8" onClick={onClose}>
+    <div data-airspace-safe="race-view-overlay" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8" onClick={onClose}>
       <div
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"

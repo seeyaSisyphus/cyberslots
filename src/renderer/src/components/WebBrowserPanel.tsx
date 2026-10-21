@@ -10,7 +10,6 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 
 import {
   ArrowLeft, ArrowRight, Bookmark, Bot, BringToFront, Check, ChevronDown, Circle, Download, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
@@ -20,6 +19,7 @@ import { Tip } from './Tip';
 import { BrandSpinner } from './brand';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEscClose } from '../hooks/useEscClose';
+import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
 
 import type { SessionMeta } from '@shared/types';
 import type { WebBookmark, WebChromeHistoryEntry, WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
@@ -28,12 +28,11 @@ import WebDownloadDrawer from './WebDownloadDrawer';
 import WebPasswordSaveDialog from './WebPasswordSaveDialog';
 import WebErrorReportReview from './WebErrorReportReview';
 import WebRecordingReview from './WebRecordingReview';
+import PopoverSurface from './PopoverSurface';
 import { useChatStore } from '../store/chatStore';
-import { useRaceStore } from '../store/raceStore';
+import { useAirspaceHidden, useAirspaceLayer } from '../store/airspaceStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
-import { useWebSendGateStore } from '../store/webSendGateStore';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
-import { useWebPasswordStore } from '../store/webPasswordStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 
@@ -113,25 +112,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   // 弹出窗「一键反馈报错」：主窗面板未挂载时由 store 先登记，挂载后消费并弹复核层。
   const errorReportRequest = useChatStore((s) => s.webErrorReportRequests[sessionId]);
   const consumeWebErrorReportRequest = useChatStore((s) => s.consumeWebErrorReportRequest);
-  // airspace：任何 HTML overlay 打开时 view 必须隐藏（附录 E/P1：WCV 恒在 HTML 之上）。
-  // 注意：dashboardOpen 不算 overlay——它是主视图兜底标记（selectSession 不清，
-  // 有 activeSessionId 时仪表盘根本不渲染），计入会导致 view 永远隐藏。
-  const overlayOpen = useChatStore(
-    (s) => !!(s.settingsOpen || s.usageOpen || s.cronOpen || s.archivedOpen || s.agySwitchFor),
-  );
-  // 脱敏确认框同为 HTML overlay（airspace：不隐藏会被原生 view 盖住点不到）。
-  const sendGateOpen = useWebSendGateStore((s) => !!s.pending);
-  // 外部窗口批注浮层（选窗/截图编辑）同款接法（airspace 隐藏链）。
-  const extAnnotateOpen = useWebExternalAnnotateStore((s) => !!s.phase);
-  // 「保存密码？」确认框同款（airspace 隐藏链接法与 sendGateOpen 一致）。
-  const passwordAskOpen = useWebPasswordStore((s) => !!s.pending);
-  // 验收闭环（V1.5 §5.6）：待验收批次 + 复验对比浮层（同 airspace 隐藏口径）。
+  // airspace：任何 HTML overlay / 视图 / 相交菜单登记 reason 时 view 必须隐藏
+  // （附录 E/P1：WCV 恒在 HTML 之上）。判据由 airspaceStore 引用计数统一维护，
+  // 本面板只消费 useAirspaceHidden()——新增浮层严禁再改这里的逐信号接线。
   const acceptBatches = useWebAcceptStore((s) => s.batches[sessionId]);
-  const acceptCompareOpen = useWebAcceptStore((s) => !!s.compare);
-  const raceOverlay = useRaceStore((s) => !!(s.setupOpen || s.tuneOpen || s.activeRaceId));
-  // dock 区下拉菜单（rail 终端/外部打开、dock「+」/全部标签页）打开中 ——
-  // 它们 fixed 向左/向下伸进本面板的原生 view 区域，必须让位（useAirspaceMenu 计数）。
-  const dockMenusOpen = useChatStore((s) => s.dockMenuCount > 0);
 
   const [address, setAddress] = useState('');
   const [addrFocused, setAddrFocused] = useState(false);
@@ -181,6 +165,8 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const [findText, setFindText] = useState('');
   const findRef = useRef<HTMLInputElement>(null);
   const addrRef = useRef<HTMLInputElement>(null);
+  /** 地址栏下拉面板（absolute 定位，非 fixed portal）：airspace 相交判据用。 */
+  const addrDropRef = useRef<HTMLDivElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
 
   const hasView = !!view && view.status !== 'off';
@@ -255,17 +241,34 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     };
   }, [pool, chromeHistory, sessionId]);
 
-  const hidden = overlayOpen || reviewVisible || errorReviewOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuShown || dockMenusOpen;
+  // 复核/报错复核层是面板内部的整页覆盖层（absolute inset-0），由父级统一登记
+  // 一条 overlay reason；它们不是全局浮层，不渲染「网页已隐藏」提示。
+  useAirspaceLayer(reviewVisible || errorReviewOpen, 'overlay', 'web.review');
+  const airspaceHidden = useAirspaceHidden();
+
+  const hidden = airspaceHidden || blocking;
+
+  // 地址栏下拉是面板内 absolute 面板（非 fixed portal）：只有它真实伸进 dock
+  // 原生 view 区域时才登记 popover reason；短历史列表够不到时不隐藏网页。
+  useAirspaceIntersection(
+    addrDropRef,
+    addrFocused && groupedPool.total.length > 0,
+    'popover',
+    'web.addressDropdown',
+  );
 
   // ---------- 布局同步通道 ----------
   useEffect(() => {
     const el = boxRef.current;
-    rlog.debug('web.panel', 'bounds effect', { sessionId, hasEl: !!el, hasView, hidden, overlayOpen, raceOverlay, blocking, addrFocused, poolLen: pool.length, menuOpen, dockMenusOpen });
-    if (!el || !hasView || popped) return;
+    rlog.debug('web.panel', 'bounds effect', { sessionId, hasEl: !!el, hasView, hidden, airspaceHidden, blocking });
+    if (!hasView || popped) return;
     if (hidden) {
+      // blocking（崩溃/卡死/加载错误）时占位 div 不渲染、el 为 null：仍主动报 null，
+      // 与主进程的归零兜底双保险。
       void window.cyberslots.webSetBounds(sessionId, null).catch(() => undefined);
       return;
     }
+    if (!el) return;
     let raf = 0;
     let lastKey = '';
     let calm = 0;
@@ -405,13 +408,14 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     loadBookmarks();
   }, [loadChromeHistory, loadBookmarks]);
 
-  // 设置页里完成 Chrome 导入后回面板时刷新书签/建议（面板在 overlay 下保持挂载）。
+  // 设置页里完成 Chrome 导入后回面板时刷新书签/建议（面板在浮层下保持挂载）。
+  // 以 airspace 总隐藏态为回归信号：任一浮层/视图关闭后刷新一次，多刷无副作用。
   useEffect(() => {
-    if (!overlayOpen) {
+    if (!airspaceHidden) {
       loadChromeHistory();
       loadBookmarks();
     }
-  }, [overlayOpen, loadChromeHistory, loadBookmarks]);
+  }, [airspaceHidden, loadChromeHistory, loadBookmarks]);
 
   /** 地址栏历史 URL 悬浮删除：按来源调对应通道，主进程落盘后回填。 */
   const removePoolUrl = useCallback((url: string, kind: 'native' | 'chrome'): void => {
@@ -497,18 +501,6 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const removeAcceptBatch = useWebAcceptStore((s) => s.removeBatch);
   const openAcceptCompare = useWebAcceptStore((s) => s.openCompare);
 
-  const moreDropStyle = (): React.CSSProperties => {
-    const r = moreBtnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    const margin = 8;
-    const gap = 4;
-    return {
-      position: 'fixed',
-      top: r.bottom + gap,
-      right: Math.max(margin, window.innerWidth - r.right),
-      zIndex: 50,
-    };
-  };
   return (
     // 不加 shrink-0：dockFocus/侧栏展开会让 DockReveal 轨道变窄，这里必须实际收缩；
     // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
@@ -631,9 +623,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                 }}
               />
             </div>
-            {/* URL 池下拉（本会话 → 同工程其他会话 → Chrome 导入；airspace：打开期间 view 已隐藏） */}
+            {/* URL 池下拉（本会话 → 同工程其他会话 → Chrome 导入；airspace：
+                仅在矩形真实伸进 dock 原生 view 区域时隐藏网页） */}
             {addrFocused && groupedPool.total.length > 0 && (
-              <div className="absolute left-0 right-0 top-full z-10 mt-1 max-h-56 overflow-y-auto rounded-xl border border-line/80 bg-bg-input py-1 shadow-xl">
+              <div ref={addrDropRef} className="absolute left-0 right-0 top-full z-10 mt-1 max-h-56 overflow-y-auto rounded-xl border border-line/80 bg-bg-input py-1 shadow-xl">
                 {groupedPool.total.map((p, i) => (
                   <div key={p.key}>
                     {i === groupedPool.otherStart && i > 0 && (
@@ -818,20 +811,19 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           </div>
         </div>
 
-      {/* 更多操作弹出菜单（Portal 到 body，支持 clickoutside 与动画） */}
-      {menuShown &&
-        createPortal(
-          <>
-            <div
-              className={`fixed inset-0 z-40 ${menuLeaving ? 'overlay-out' : 'overlay-in'}`}
-              onClick={() => setMenuOpen(false)}
-            />
-            <div
-              style={moreDropStyle()}
-              className={`z-50 w-56 rounded-xl border border-line/80 bg-bg-input py-1 shadow-2xl ${
-                menuLeaving ? 'pop-out pointer-events-none' : 'pop-in'
-              }`}
-            >
+      {/* 更多操作弹出菜单（PopoverSurface：真实相交才隐藏网页，离场动效/层叠由原语统一） */}
+      <PopoverSurface
+        open={menuShown}
+        leaving={menuLeaving}
+        anchorRef={moreBtnRef}
+        align="bottom-end"
+        gap={4}
+        z="z-50"
+        backdropZ="z-40"
+        onDismiss={() => setMenuOpen(false)}
+        source="web.more"
+        className="w-56 rounded-xl border border-line/80 bg-bg-input py-1 shadow-2xl"
+      >
               {/* 视口档位预设（原 Adaptive 移入） */}
               <div className="px-2.5 py-1 text-[10px] font-medium text-ink-faint">
                 {t('webViewport')}
@@ -929,10 +921,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
               >
                 {t('webCloseView')}
               </button>
-            </div>
-          </>,
-          document.body,
-        )}
+      </PopoverSurface>
         {/* 书签条（受 showBookmarks 控制；无 view 且无书签时隐藏） */}
         {showBookmarks && (hasView || bookmarks.length > 0) && (
           <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 py-0.5 text-[11px]">
@@ -1111,7 +1100,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       ) : (
         // boxRef 必须挂在真正撑满剩余高度的 flex item 上：若外层是普通 block，
         // 内层 div 的 flex-1 不生效，高度会塌成 0（内嵌态网页不可见）。
-        <div ref={boxRef} className="relative min-h-0 flex-1">
+        // data-web-dock-placeholder：浮层相交判据（PopoverSurface / DEV 审计）的
+        // 单一几何真源 —— 与下面上报给原生 view 的 4px 左缘内缩口径一致。
+        <div ref={boxRef} data-web-dock-placeholder className="relative min-h-0 flex-1">
           {/* 密码保存气泡锚定在页面视口内（airspace 下弹层期间 view 会被隐藏） */}
           <WebPasswordSaveDialog />
         </div>

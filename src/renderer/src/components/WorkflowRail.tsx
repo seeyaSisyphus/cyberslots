@@ -13,11 +13,11 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronLeft, ChevronRight, Infinity, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
+import OverlaySurface from './OverlaySurface';
 import { useT } from '../i18n';
 import { fmtElapsed } from '@shared/format';
 import type { WorkflowRailState } from '@shared/workflowRailState';
@@ -165,15 +165,17 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
       </div>
 
       {/* 沉浸式工作流全景大窗（契约 293 大弹窗 HUD 范式） */}
-      {modalOpen &&
-        createPortal(
-          <div
-            className="fixed inset-0 z-40 flex items-center justify-center bg-black/50 backdrop-blur-sm p-8"
-            onClick={() => {
-              setModalOpen(false);
-              setShowListOverview(false);
-            }}
-          >
+      {modalOpen && (
+        <OverlaySurface
+          mode="window"
+          z="z-40"
+          source="workflow.rail"
+          className="flex items-center justify-center bg-black/50 backdrop-blur-sm p-8"
+          onClick={() => {
+            setModalOpen(false);
+            setShowListOverview(false);
+          }}
+        >
             <div
               className="relative flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-2xl"
               onClick={(e) => e.stopPropagation()}
@@ -330,9 +332,8 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                 </div>
               )}
             </div>
-          </div>,
-          document.body,
-        )}
+        </OverlaySurface>
+      )}
     </div>
   );
 }

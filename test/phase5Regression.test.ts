@@ -6,7 +6,7 @@
  * busy 取遍真假，断言两版输出逐位相同。
  *
  * 支持压缩的引擎 = descriptor 里 compact 声明非 unsupported 的：codex / kimi /
- * opencode / omp / claude（antigravity / dsh 声明 unsupported）。
+ * opencode / omp-rpc / claude（antigravity / dsh 声明 unsupported）。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest';
 import { ENGINE_CAPABILITIES } from '../src/shared/engineCapabilities';
 import type { EngineId } from '@shared/types';
 
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
 
 /** 支持压缩的引擎（compact 声明非 unsupported）—— Phase 5 必须对它们零回归。 */
 const compactCapableEngines = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].compact.state !== 'unsupported');

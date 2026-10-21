@@ -32,7 +32,7 @@ writeFileSync(
   entry,
   [
     `import { claudeSupportsGoalCommand, readClaudeSnapshotAsync } from ${JSON.stringify(join(ROOT, 'src/main/engine/claude/resolveClaude.ts').replace(/\\/g, '/'))};`,
-    `import { readOmpSnapshot, readOmpSnapshotAsync } from ${JSON.stringify(join(ROOT, 'src/main/engine/omp/resolveOmp.ts').replace(/\\/g, '/'))};`,
+    `import { readOmpSnapshot, readOmpSnapshotAsync } from ${JSON.stringify(join(ROOT, 'src/main/engine/ompShared/resolveOmp.ts').replace(/\\/g, '/'))};`,
     `import { readOpencodeSnapshot, readOpencodeSnapshotAsync } from ${JSON.stringify(join(ROOT, 'src/main/engine/opencode/resolveOpencode.ts').replace(/\\/g, '/'))};`,
     `import { readDshSnapshotAsync } from ${JSON.stringify(join(ROOT, 'src/main/engine/dsh/resolveDsh.ts').replace(/\\/g, '/'))};`,
     `export { claudeSupportsGoalCommand, readClaudeSnapshotAsync, readOmpSnapshot, readOmpSnapshotAsync, readOpencodeSnapshot, readOpencodeSnapshotAsync, readDshSnapshotAsync };`,

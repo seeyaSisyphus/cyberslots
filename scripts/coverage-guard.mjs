@@ -38,6 +38,8 @@ const PARTITIONS = [
   { key: 'src/main', test: (f) => f.startsWith('src/main/') },
   { key: 'src/renderer', test: (f) => f.startsWith('src/renderer/') },
   { key: 'src/shared', test: (f) => f.startsWith('src/shared/') },
+  // 跨端共享表现层（React 组件）：与 src/shared 分开记账，避免纯逻辑覆盖率被组件稀释。
+  { key: 'src/shared-ui', test: (f) => f.startsWith('src/shared-ui/') },
   { key: 'src/preload', test: (f) => f.startsWith('src/preload/') },
   { key: 'mobile/src', test: (f) => f.startsWith('mobile/src/') },
 ];
@@ -242,6 +244,7 @@ function cmdSelftest() {
     ['src/main/index.ts', 'src/main'],
     ['src/renderer/src/App.tsx', 'src/renderer'],
     ['src/shared/planAnnotation.ts', 'src/shared'],
+    ['src/shared-ui/components/DiffStat.tsx', 'src/shared-ui'],
     ['mobile/src/pages/HomePage.tsx', 'mobile/src'],
     ['scripts/dist.mjs', null],
     ['test/setup.ts', null],

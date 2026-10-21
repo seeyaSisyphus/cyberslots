@@ -6,7 +6,14 @@
  * app-server JSON-RPC. Both translate into `EngineEvent`s.
  */
 
-import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
+import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
+
+/** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
+ *  · `cancelled`   —— 引擎已撤销，该输入不会再进入当前回合；
+ *  · `consumed`    —— 已被当前回合消费（或引擎已无法再定位），撤回失败；
+ *  · `unsupported` —— 该引擎没有撤回通道；
+ *  · `unknown`     —— 协议错误/超时等无法判定。 */
+export type { SteerCancelResult } from '@shared/types';
 
 /** 在途回合用量快照的返回形状(codex 语义:inputTokens 含 cachedInputTokens 子集)。 */
 export interface InFlightUsageSnapshot {
@@ -30,6 +37,12 @@ export interface EngineAdapter {
   prompt(text: string, attachments?: string[], effort?: string): Promise<void>;
   /** Interrupt the active turn. */
   cancel(): Promise<void>;
+  /**
+   * 取消引擎侧在途自动重试（omp-rpc `abort_retry`）。引擎在自己 agent loop 内
+   * 跑重试时，SessionManager 的 `turnRetries` 无对应条目，取消按钮须走此通道。
+   * 无引擎内重试面的引擎省略；无在途重试时为 no-op。
+   */
+  cancelEngineRetry?(): Promise<void>;
   setModel(modelId: string): Promise<void>;
   setMode(mode: PermissionMode): Promise<void>;
   /** 计划模式独立开关（与 setMode 的权限轴正交）：实现方把两轴映射到引擎
@@ -120,6 +133,23 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    * 无此能力的引擎（kimi KAP 等）由 SessionManager 在 steer 成功后立即回显。
    */
   steerConfirmable?: boolean;
+  /**
+   * 撤回一条**已被引擎受理、尚未被消费**的 steer（「引导中」撤回）。
+   *
+   * 返回 `SteerCancelResult`（见 `@shared/types`）：
+   *  · `'cancelled'` —— 引擎确认撤销，该输入不会再进入当前回合；
+   *  · `'consumed'`  —— 已被当前回合消费，撤回失败（调用方如实提示「已进入当前回合，
+   *                     无法撤回」，不得静默删除队列项）；
+   *  · `'unsupported'` —— 无撤回通道（能力面 `steerCancel` = unsupported）；
+   *  · `'unknown'`   —— 协议错误/超时等无法判定。
+   *
+   * messageId 与 `steer()` 的 messageId 同源（渲染层队列项 id）。实现方可在成功时
+   * 自行 emit `steer.cancelled`（reason:'engine'）；SessionManager 对返回
+   * `'cancelled'` 的路径也会统一发 `steer.cancelled`（reason:'user'），两者幂等。
+   *
+   * 缺省 = 该引擎没有撤回通道（能力快照 `steerCancel` 恒 false，UI 不显示撤回图标）。
+   */
+  cancelSteer?(messageId: string): Promise<SteerCancelResult>;
   /**
    * 适配器协议层能作为「原生文档附件」发送的扩展名（小写、含点）。
    * 注意：这只表示客户端/引擎通道能把该文件打包发送，不代表后端 LLM

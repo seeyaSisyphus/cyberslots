@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -58,7 +58,7 @@ function task(over: Partial<CronTask>): CronTask {
 }
 
 function makeService() {
-  const metas = [meta('s1', 'codex', 'C:/repo', 'gpt-5'), meta('s2', 'omp', 'C:/other', 'omp-fast')];
+  const metas = [meta('s1', 'codex', 'C:/repo', 'gpt-5'), meta('s2', 'omp-rpc', 'C:/other', 'omp-fast')];
   const sessions = {
     list: vi.fn(() => metas),
     isArchived: vi.fn(() => false),
@@ -87,7 +87,7 @@ describe('CronService.migrateToSession（rail 表态的原子批处理）', () =
     const moved = svc.list().find((t) => t.id === 't1')!;
     expect(moved.sessionId).toBe('s2');
     // 绑定会话将来被删时的兜底字段要跟着目标会话（否则会以旧引擎复活）
-    expect(moved.engine).toBe('omp');
+    expect(moved.engine).toBe('omp-rpc');
     expect(moved.cwd).toBe('C:/other');
     expect(moved.modelId).toBe('omp-fast');
   });
@@ -176,4 +176,50 @@ describe('CronService.migrateToSession（rail 表态的原子批处理）', () =
     expect(second.svc.list().find((t) => t.id === 't1')!.enabled).toBe(false);
   });
 
+});
+
+describe('CronService 存量引擎迁移（omp → omp-rpc）', () => {
+  it('旧 tasks.json 的 engine/switchEngine=omp 在 load 时归一为 omp-rpc 并落盘', () => {
+    const legacy = task({
+      id: 't-legacy',
+      engine: 'omp' as never,
+      switchEngine: 'omp' as never,
+      sessionId: undefined,
+      sessionIds: undefined,
+      crons: [],
+      cron: '',
+    });
+    writeFileSync(join(state.dir, 'cron-tasks.json'), JSON.stringify([legacy]), 'utf8');
+    const { svc } = makeService();
+    const loaded = svc.list().find((t) => t.id === 't-legacy')!;
+    expect(loaded.engine).toBe('omp-rpc');
+    expect(loaded.switchEngine).toBe('omp-rpc');
+    // 迁移立即落盘（幂等）：磁盘上不再留已移除的引擎名
+    const onDisk = JSON.parse(readFileSync(join(state.dir, 'cron-tasks.json'), 'utf8')) as CronTask[];
+    expect(onDisk[0]!.engine).toBe('omp-rpc');
+    expect(onDisk[0]!.switchEngine).toBe('omp-rpc');
+  });
+
+  it('旧 engine=omp 的独立任务触发时 create 收到 omp-rpc（不再「未知引擎」）', async () => {
+    const legacy = task({
+      id: 't-legacy',
+      engine: 'omp' as never,
+      sessionId: undefined,
+      sessionIds: undefined,
+      crons: [],
+      cron: '',
+    });
+    writeFileSync(join(state.dir, 'cron-tasks.json'), JSON.stringify([legacy]), 'utf8');
+    const { svc, sessions } = makeService();
+    svc.runNow('t-legacy');
+    await vi.waitFor(() => expect(sessions.create).toHaveBeenCalledTimes(1));
+    expect(sessions.create).toHaveBeenCalledWith(expect.objectContaining({ engine: 'omp-rpc' }));
+  });
+
+  it('upsert 拒绝非法 engine（不静默跑错引擎）；omp 写入同样归一', () => {
+    const { svc } = makeService();
+    expect(() => svc.save(task({ id: 'bad', engine: 'bogus' as never }))).toThrow(/未知引擎|Unknown engine/);
+    const saved = svc.save(task({ id: 'ok', engine: 'omp' as never }));
+    expect(saved.find((t) => t.id === 'ok')!.engine).toBe('omp-rpc');
+  });
 });

@@ -3,15 +3,15 @@
  *
  * 背景（用户实测缺陷）：AI 正文按工作区相对口径书写引用（`tmp/a.html`），手机端点开
  * 时预览报 **path_not_absolute** —— 桌面端在预览前先走 `fs:resolve`
- * （chatStore.resolveSessionFile → resolveWorkspaceFile）把相对串解析成绝对路径，
+ * （chatStore.resolveSessionFile → resolveWorkspaceFileInRoots）把相对串解析成绝对路径，
  * 手机端此前**整段缺失**这一跳，相对串直接落到 fs.* 的绝对路径闸口
  * （resolveSessionFs，src/main/remote/remoteFs.ts:46）被一律拒收。
  *
  * 本用例锁三件事（每条都能红）：
  *   1. `fs.resolve` 把相对路径解析成工作区内的**绝对**路径，且该结果可直接喂给
  *      fs.read（同一根、同一文件）—— 这是「点开就能看」的最小闭环；
- *   2. 解析语义与桌面**同源**（复用 resolveWorkspaceFile）：直拼优先、后缀模糊兜底，
- *      不在 remote 侧另写第二套匹配；
+ *   2. 解析语义与桌面**同源**（复用 resolveWorkspaceFileInRoots）：全部会话根 +
+ *      根基名亲和 + 后缀/同名兜底，不在 remote 侧另写第二套匹配；
  *   3. 相对路径**不得**越出会话工作区：`..` 逃逸与不存在的文件都必须被拒，
  *      且越界拒收原因码与既有的 path_outside_workspace 口径一致。
  *
@@ -21,7 +21,7 @@
  */
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { basename, join, relative } from 'node:path';
 
 import { afterAll, describe, expect, it, vi } from 'vitest';
 
@@ -43,15 +43,24 @@ import { RpcHandler } from './rpcHandler';
 const ROOT = mkdtempSync(join(tmpdir(), 'cs-fsresolve-'));
 mkdirSync(join(ROOT, 'tmp'), { recursive: true });
 mkdirSync(join(ROOT, 'src', 'deep', 'nested'), { recursive: true });
+mkdirSync(join(ROOT, '.changeset'), { recursive: true });
 writeFileSync(join(ROOT, 'tmp', 'workflow-icons-compare.html'), '<html>ok</html>');
 writeFileSync(join(ROOT, '.dsh-desktop-gap.md'), '# report');
 writeFileSync(join(ROOT, 'src', 'deep', 'nested', 'report.html'), '<html>deep</html>');
+writeFileSync(join(ROOT, '.changeset', 'config.json'), '{}');
+writeFileSync(join(ROOT, 'missing.json'), '{}');
+// 第二个（非 active）工作区根：多根解析必须能命中这里。
+const ROOT2 = mkdtempSync(join(tmpdir(), 'cs-fsresolve-second-'));
+mkdirSync(join(ROOT2, 'config'), { recursive: true });
+writeFileSync(join(ROOT2, 'config', 'config.uat.json'), '{}');
+writeFileSync(join(ROOT2, 'config', 'config.json'), '{}');
 // 工作区外的「同名诱饵」：模糊定位若越界就会命中它 —— 用来证明解析被限根。
 const OUTSIDE = mkdtempSync(join(tmpdir(), 'cs-fsresolve-out-'));
 writeFileSync(join(OUTSIDE, 'report.html'), '<html>outside</html>');
 
 afterAll(() => {
   rmSync(ROOT, { recursive: true, force: true });
+  rmSync(ROOT2, { recursive: true, force: true });
   rmSync(OUTSIDE, { recursive: true, force: true });
 });
 
@@ -117,11 +126,41 @@ describe('fs.resolve —— 手机端相对文件引用解析', () => {
     expect(content.text).toContain('ok');
   });
 
-  it('★ 相对路径直拼不中时走模糊定位（与桌面 resolveWorkspaceFile 同源）', async () => {
+  it('★ 相对路径直拼不中时走模糊定位（与桌面 resolveWorkspaceFileInRoots 同源）', async () => {
     const rpc = makeRpc(meta());
     // 后缀匹配：正文里常写 `nested/report.html`，真实位置在 src/deep/nested/。
     const res = await callResolve(rpc, 'nested/report.html');
     expect(res.path).toBe(join(ROOT, 'src', 'deep', 'nested', 'report.html'));
+  });
+
+  it('★ 非 active 根：相对路径按会话全部根解析（不再只认 cwd）', async () => {
+    const rpc = makeRpc(meta({ workspaceRoots: [ROOT, ROOT2] }));
+    const res = await callResolve(rpc, 'config/config.uat.json');
+    expect(res.path).toBe(join(ROOT2, 'config', 'config.uat.json'));
+    // 闭环：解析结果直接进 fs.read（同一根、同一文件）。
+    expect((await callRead(rpc, res.path)).text).toContain('{}');
+  });
+
+  it('★ 根基名亲和：<非 active 根基名>/config/config.uat.json 命中对应根', async () => {
+    const rpc = makeRpc(meta({ workspaceRoots: [ROOT, ROOT2] }));
+    const res = await callResolve(rpc, `${basename(ROOT2)}/config/config.uat.json`);
+    expect(res.path).toBe(join(ROOT2, 'config', 'config.uat.json'));
+  });
+
+  it('★ 裸文件名多处同名 → file_not_found（不按根序/遍历序猜）', async () => {
+    const rpc = makeRpc(meta({ workspaceRoots: [ROOT, ROOT2] }));
+    const err = await rejection(() => callResolve(rpc, 'config.json'));
+    expect(err.code).toBe(-32602);
+    expect(err.message).toBe('file_not_found');
+    expect(err.data).toEqual({ path: 'config.json' });
+  });
+
+  it('★ 根基名亲和失败时不回退到别的根的同名文件', async () => {
+    const rpc = makeRpc(meta({ workspaceRoots: [ROOT, ROOT2] }));
+    // ROOT 有全局唯一的 missing.json，但引用明确写了 ROOT2 的根基名。
+    const err = await rejection(() => callResolve(rpc, `${basename(ROOT2)}/missing.json`));
+    expect(err.code).toBe(-32602);
+    expect(err.message).toBe('file_not_found');
   });
 
   it('绝对路径直通（零解析）：文件树/变更清单走的这条不受影响', async () => {

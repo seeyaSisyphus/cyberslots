@@ -71,10 +71,9 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   kimi: false,
   claude: false,
   opencode: true,
-  omp: false,
   // omp-rpc **无 plan 模式**（PLAN_MODE_SUPPORT=false），但它有专属的 todo 轴事件
   //（`plan.update`，按 native 表态，见 `@shared/engineCapabilities` 的 planStream 面）
-  // —— 普通回复不该被提升成计划卡，故与 omp 同值 false。
+  // —— 普通回复不该被提升成计划卡，故 false。
   'omp-rpc': false,
   codex: false,
   // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
@@ -83,7 +82,7 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
 };
 
 /** 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
- *  逐引擎核查过上游：kimi / claude / omp / codex 的计划模式有专属事件通道
+ *  逐引擎核查过上游：kimi / claude / codex 的计划模式有专属事件通道
  *  （`plan.update` / `plan.document`），正文流只是普通回复 —— 提升会把回复摘要
  *  误判成计划卡。**opencode 不在此列**：v2 移除了待办面，它没有专属通道，
  *  计划只能经正文提升成卡（见 `PLAN_STREAMS_AS_TEXT` 的收口说明）。 */
@@ -140,8 +139,8 @@ function endStreaming(messages: UnifiedMessage[], now: number): UnifiedMessage[]
 
 /** 任务型工具卡（toolName='task' / toolKind='task' / 卡内携带进度流）：
  *  异步派发类工具 —— 引擎正常收尾时主循环已拿到 spawn 回执、真实结果
- *  经 wait/read 结果卡呈现，父卡按「完成」收敛，不误标取消。覆盖 omp
- *  （toolName='task'）、kimi KAP / codex 子代理（toolName='subagent'
+ *  经 wait/read 结果卡呈现，父卡按「完成」收敛，不误标取消。覆盖
+ *  kimi KAP / codex 子代理（toolName='subagent'
  *  但 toolKind='task' / content.progress）等（口径与 MessageItem.isTaskTool 一致）。 */
 function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
   return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
@@ -246,7 +245,7 @@ function mergeToolContent(
     next = { ...next, taskPromptTruncated: next.taskPromptTruncated ?? false };
   }
   // 子代理元数据保活：subagent 是整对象浅合并，转录增量帧（只带 progress）
-  // 与 omp 的 { model } 帧都会把派发帧写入的 agentType 顶掉 —— 同 taskPrompt
+  // 与 { model } 帧都会把派发帧写入的 agentType 顶掉 —— 同 taskPrompt
   // 先例（显式 undefined 也保留）整组沿用旧值；本帧带 subagent 时只补缺的类别，
   // 其余字段维持原有覆盖契约，绝不构造只含 agentType 的对象反噬 model/stats。
   if (next.subagent === undefined) {
@@ -379,11 +378,19 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // 引擎报的真实思考时长（opencode reasoning part.time）— 优先于墙钟。
       const engineDuration = event.type === 'thinking.delta' ? event.durationMs : undefined;
       const last = messages[messages.length - 1];
-      if (last && last.kind === kind && last.turnId === event.turnId && last.streaming) {
+      // 引擎 messageId 变化（如自动重试重新生成）→ 强制切段，避免失败尝试的
+      // 半截文本与重试正文粘在同一段气泡里（omp-rpc P1.2）。
+      // messageId 必须随段持久化（见 UnifiedMessage text/thinking 变体）：只从
+      // 事件上读而不落段，下一次折叠拿不到上一段的 id，判据永远为 false。
+      const lastMessageId =
+        last && (last.kind === 'text' || last.kind === 'thinking') ? last.messageId : undefined;
+      const segmentBreak =
+        event.messageId !== undefined && last?.kind === kind && last?.turnId === event.turnId && lastMessageId !== undefined && lastMessageId !== event.messageId;
+      if (last && last.kind === kind && last.turnId === event.turnId && last.streaming && !segmentBreak) {
         const updated =
           last.kind === 'thinking'
-            ? { ...last, text: last.text + event.text, durationMs: engineDuration ?? last.durationMs }
-            : { ...last, text: last.text + event.text };
+            ? { ...last, text: last.text + event.text, durationMs: engineDuration ?? last.durationMs, messageId: event.messageId ?? last.messageId }
+            : { ...last, text: last.text + event.text, messageId: event.messageId ?? last.messageId };
         // 尾替换：复制指针数组后原地换末元素，非尾部消息对象引用不变。
         const next = messages.slice();
         next[next.length - 1] = updated;
@@ -407,8 +414,25 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       const base = endStreaming(messages, now);
       const segment: UnifiedMessage =
         kind === 'thinking'
-          ? { kind, id: uuid(), turnId: event.turnId, text: event.text, streaming: true, createdAt: now, durationMs: engineDuration }
-          : { kind, id: uuid(), turnId: event.turnId, text: event.text, streaming: true, createdAt: now };
+          ? {
+              kind,
+              id: uuid(),
+              turnId: event.turnId,
+              text: event.text,
+              streaming: true,
+              createdAt: now,
+              durationMs: engineDuration,
+              ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
+            }
+          : {
+              kind,
+              id: uuid(),
+              turnId: event.turnId,
+              text: event.text,
+              streaming: true,
+              createdAt: now,
+              ...(event.messageId !== undefined ? { messageId: event.messageId } : {}),
+            };
       // 引擎可能先把 question.asked 发出来、稍后才送达提问前的最后一段
       // 正文快照（opencode 1.18.x 实测）：未应答提问卡之前的同回合文本
       // 是前导正文而不是答复后的续写，插到卡前保持阅读顺序。
@@ -421,8 +445,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         if (prev?.kind === kind && prev.turnId === event.turnId) {
           out = base.slice();
           out[questionAt - 1] = prev.kind === 'thinking'
-            ? { ...prev, text: prev.text + event.text, streaming: true, durationMs: engineDuration ?? prev.durationMs }
-            : { ...prev, text: prev.text + event.text, streaming: true };
+            ? { ...prev, text: prev.text + event.text, streaming: true, durationMs: engineDuration ?? prev.durationMs, messageId: event.messageId ?? prev.messageId }
+            : { ...prev, text: prev.text + event.text, streaming: true, messageId: event.messageId ?? prev.messageId };
         } else {
           out = base.slice();
           out.splice(questionAt, 0, segment);
@@ -432,7 +456,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       }
       // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。仅对「像文档」
       // 的文本生效：模型偶尔把工具调用 JSON 当正文吐（e2e 实测），那类内容不该
-      // 包成计划卡。引擎限定（planStreamsAsText）：kimi/claude/omp/codex 的计划走
+      // 包成计划卡。引擎限定（planStreamsAsText）：kimi/claude/codex 的计划走
       // 专属事件通道，正文流只是普通回复，提升会把回复摘要误判成计划卡；opencode
       // 无专属通道（v2 移除待办面），**正是靠这条兜底**才有计划卡。
       if (kind === 'text' && ctx?.planMode && planStreamsAsText(ctx.engine)) {
@@ -709,6 +733,11 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           id: uuid(),
           turnId: event.turnId,
           stopReason: event.stopReason,
+          // 后台任务链终态判据：必须随消息落盘。渲染层只能看到消息，不能
+          // 回头查运行时账本；缺了它，最终回合会被误判成仍在等接续。
+          ...(event.backgroundPending !== undefined ? { backgroundPending: event.backgroundPending } : {}),
+          ...(event.backgroundKind ? { backgroundKind: event.backgroundKind } : {}),
+          ...(event.userStopped ? { userStopped: true as const } : {}),
           usage: event.usage,
           durationMs: event.durationMs,
           apiDurationMs: event.apiDurationMs,

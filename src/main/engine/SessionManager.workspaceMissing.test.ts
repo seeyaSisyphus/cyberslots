@@ -137,7 +137,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const events = attachCollector(sm, 'a');
     const build = stubBuildAdapter(sm, 'never');
     const cwd = missingDir();
-    const live = injectSession(sm, metaOf('a', 'omp', { cwd }));
+    const live = injectSession(sm, metaOf('a', 'omp-rpc', { cwd }));
 
     await expect(internals(sm).startRuntime(live)).rejects.toBeInstanceOf(WorkspaceMissingError);
     vi.advanceTimersByTime(20); // 只放行 16ms 合批窗口（runAllTimers 会空转扫描定时器）
@@ -180,7 +180,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const sm = makeSM();
     const cwd = join(state.dir, 'real-project');
     mkdirSync(cwd, { recursive: true });
-    const live = injectSession(sm, metaOf('c', 'omp', { cwd }));
+    const live = injectSession(sm, metaOf('c', 'omp-rpc', { cwd }));
     const build = stubBuildAdapter(sm, 'eng-1');
 
     await internals(sm).startRuntime(live);
@@ -191,7 +191,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
   it('纯聊天 scratch 目录缺失（autoTrust=false）→ 重建自愈且不进信任门', async () => {
     const sm = makeSM({ workspaceAutoTrust: false });
     const scratch = join(state.dir, 'scratch', 'chat-1');
-    const live = injectSession(sm, metaOf('chat-1', 'omp', { cwd: scratch, chatMode: 'chat' }));
+    const live = injectSession(sm, metaOf('chat-1', 'omp-rpc', { cwd: scratch, chatMode: 'chat' }));
     const build = stubBuildAdapter(sm, 'eng-2');
 
     await internals(sm).startRuntime(live);
@@ -204,7 +204,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const sm = makeSM({ workspaceAutoTrust: false });
     const scratch = join(state.dir, 'scratch', 'chat-2');
     mkdirSync(scratch, { recursive: true });
-    const live = injectSession(sm, metaOf('chat-2', 'omp', { cwd: scratch, chatMode: 'chat' }));
+    const live = injectSession(sm, metaOf('chat-2', 'omp-rpc', { cwd: scratch, chatMode: 'chat' }));
     const build = stubBuildAdapter(sm, 'eng-3');
 
     await internals(sm).startRuntime(live);
@@ -216,7 +216,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const sm = makeSM({ workspaceAutoTrust: false });
     const cwd = join(state.dir, `untrusted-${++seq}`);
     mkdirSync(cwd, { recursive: true });
-    const live = injectSession(sm, metaOf('w5', 'omp', { cwd }));
+    const live = injectSession(sm, metaOf('w5', 'omp-rpc', { cwd }));
     const build = stubBuildAdapter(sm, 'never');
 
     await expect(internals(sm).startRuntime(live)).rejects.toThrow(/UNTRUSTED_WORKSPACE/);
@@ -228,7 +228,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const events = attachCollector(sm, 'u1');
     stubBuildAdapter(sm, 'never');
     const cwd = missingDir();
-    const live = injectSession(sm, metaOf('u1', 'omp', { cwd }));
+    const live = injectSession(sm, metaOf('u1', 'omp-rpc', { cwd }));
     (sm as unknown as { undoingSessions: Set<string> }).undoingSessions.add('u1');
 
     await expect(internals(sm).startRuntime(live)).rejects.toBeInstanceOf(WorkspaceMissingError);
@@ -243,7 +243,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const scratch = join(state.dir, 'scratch', 'chat-3');
     mkdirSync(join(state.dir, 'scratch'), { recursive: true });
     writeFileSync(scratch, 'x');
-    const live = injectSession(sm, metaOf('chat-3', 'omp', { cwd: scratch, chatMode: 'chat' }));
+    const live = injectSession(sm, metaOf('chat-3', 'omp-rpc', { cwd: scratch, chatMode: 'chat' }));
 
     const err = await internals(sm)
       .startRuntime(live)
@@ -260,7 +260,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const events = attachCollector(sm, 'warm');
     stubBuildAdapter(sm, 'never');
     const cwd = missingDir();
-    injectSession(sm, metaOf('warm', 'omp', { cwd }));
+    injectSession(sm, metaOf('warm', 'omp-rpc', { cwd }));
 
     // 用户路径：会话选中 → warmUp（内部吞掉 rejection，错误经事件卡呈现）。
     await expect(sm.warmUp('warm')).resolves.toBeUndefined();

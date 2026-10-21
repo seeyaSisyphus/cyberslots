@@ -4,8 +4,8 @@
  * 会话内子代理模型视图渲染验证（2026-09-16）。
  *
  * 覆盖三件事（都是本次改动的对外可观察行为）：
- * 1. 引擎有 per-role 子代理（omp）→ 抽屉仪表盘出现入口，摘要为 N/M；
- * 2. 进入子视图后，未覆盖角色的「不覆盖」标签必须如实点名引擎别名（omp 的
+ * 1. 引擎有 per-role 子代理（omp-rpc）→ 抽屉仪表盘出现入口，摘要为 N/M；
+ * 2. 进入子视图后，未覆盖角色的「不覆盖」标签必须如实点名引擎别名（omp-rpc 的
  *    scout/sonic = @smol、reviewer = @slow），其余才是中性的「引擎默认」——
  *    这正是用户「切主模型后子代理还用 gemini」的界面解释入口；
  * 3. 全局作用域引擎（opencode）→ 只读展示 + 「去引擎设置修改」，不给可编辑假象；
@@ -118,7 +118,7 @@ describe('会话子代理模型视图', () => {
   it('per-role 引擎：仪表盘显示入口与 N/M 摘要', () => {
     render(
       baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
-      'omp',
+      'omp-rpc',
     );
     openSheet();
     expect(bodyText()).toContain('子代理模型');
@@ -134,16 +134,16 @@ describe('会话子代理模型视图', () => {
           appliesOnSuspend: true,
         },
       }),
-      'omp',
+      'omp-rpc',
     );
     openSheet();
     expect(bodyText()).toContain('1/1');
   });
 
-  it('子视图如实点名 omp 别名档位（scout=@smol / reviewer=@slow）', () => {
+  it('子视图如实点名 omp-rpc 别名档位（scout=@smol / reviewer=@slow）', () => {
     render(
       baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
-      'omp',
+      'omp-rpc',
     );
     openSheet();
     enterSubagents();
@@ -212,10 +212,10 @@ describe('会话子代理模型视图', () => {
   });
 
   it('生效进度：排队中显示等待对话数，静态机制提示让位给真实状态', () => {
-    useRemoteStore.setState({ subagentApply: { omp: { engine: 'omp', pending: 2, degraded: false } } });
+    useRemoteStore.setState({ subagentApply: { 'omp-rpc': { engine: 'omp-rpc', pending: 2, degraded: false } } });
     render(
       baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
-      'omp',
+      'omp-rpc',
     );
     openSheet();
     enterSubagents();
@@ -227,7 +227,7 @@ describe('会话子代理模型视图', () => {
   it('生效进度：没有待生效时不占一行，回落静态机制说明', () => {
     render(
       baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
-      'omp',
+      'omp-rpc',
     );
     openSheet();
     enterSubagents();
@@ -248,10 +248,10 @@ describe('会话子代理模型视图', () => {
   });
 
   it('生效进度徽标：排队中时仪表盘入口带琥珀点与数量（合上子视图也看得到）', () => {
-    useRemoteStore.setState({ subagentApply: { omp: { engine: 'omp', pending: 2, degraded: false } } });
+    useRemoteStore.setState({ subagentApply: { 'omp-rpc': { engine: 'omp-rpc', pending: 2, degraded: false } } });
     render(
       baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
-      'omp',
+      'omp-rpc',
     );
     openSheet();
     const entry = Array.from(document.querySelectorAll('div')).find((el) => el.textContent?.startsWith('子代理模型'));
@@ -265,7 +265,7 @@ describe('会话子代理模型视图', () => {
     const toasts: string[] = [];
     render(
       baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
-      'omp',
+      'omp-rpc',
       (s) => toasts.push(s),
     );
     openSheet();
@@ -296,22 +296,22 @@ describe('会话子代理模型视图', () => {
     };
 
     // 忙：本会话仍在 pending → 明示「等收尾」，不是中性成功
-    await pick({ sessionPending: true, applyStatus: { engine: 'omp', pending: 1, degraded: false } });
+    await pick({ sessionPending: true, applyStatus: { engine: 'omp-rpc', pending: 1, degraded: false } });
     expect(toasts.at(-1)).toBe('1 个对话执行结束后自动生效');
 
     // 空闲：本会话已挂起落地 → 明示「已生效」（引擎级计数里是别会话的排队，
     // 不得把「本会话已生效」说成等待）
-    await pick({ sessionPending: false, applyStatus: { engine: 'omp', pending: 2, degraded: false } });
+    await pick({ sessionPending: false, applyStatus: { engine: 'omp-rpc', pending: 2, degraded: false } });
     expect(toasts.at(-1)).toBe('已生效：下一条消息起用新的子代理模型');
 
     // 旧桌面 / sidechat 分支（无 sessionPending 字段）→ 回落中性「操作成功」，不谎报生效
     await pick({});
     expect(toasts.at(-1)).toBe('操作成功');
-    await pick({ applyStatus: { engine: 'omp', pending: 0, degraded: false } });
+    await pick({ applyStatus: { engine: 'omp-rpc', pending: 0, degraded: false } });
     expect(toasts.at(-1)).toBe('操作成功');
 
     // 瞬时竞态护栏：sessionPending=true 但引擎计数恰归零 → 也绝不报「0 个对话」
-    await pick({ sessionPending: true, applyStatus: { engine: 'omp', pending: 0, degraded: false } });
+    await pick({ sessionPending: true, applyStatus: { engine: 'omp-rpc', pending: 0, degraded: false } });
     expect(toasts.at(-1)).toBe('1 个对话执行结束后自动生效');
   });
 

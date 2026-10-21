@@ -1,6 +1,6 @@
 /**
  * EngineIcon — 引擎品牌字形 React 壳（codex=OpenAI 结、kimi=K 字、
- * opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、antigravity=渐变拱线）。
+ * opencode=块状光标、omp-rpc=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、antigravity=渐变拱线）。
  * path / 渐变色标真源在 @shared/engineGlyphs（桌面 / 移动唯一一份），改字形只改 shared；
  * 本文件只保留渲染分支。
  */
@@ -40,9 +40,8 @@ export function EngineIcon({
       </svg>
     );
   }
-  // omp / omp-rpc：π/TT 字形，粉→紫品牌对角渐变，不随主题。两者同一品牌二进制
-  // （不同协议壳），字形一致（`ENGINE_GLYPH_PATHS` 两条同值）。
-  if (engine === 'omp' || engine === 'omp-rpc') {
+  // omp-rpc：π/TT 字形，粉→紫品牌对角渐变，不随主题。
+  if (engine === 'omp-rpc') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill={`url(#${gradId})`} aria-hidden="true" className={className}>
         <defs>
@@ -52,7 +51,7 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={ENGINE_PATHS.omp} />
+        <path d={ENGINE_PATHS['omp-rpc']} />
       </svg>
     );
   }
