@@ -1,4 +1,4 @@
-本章 311 个功能模块（编号至 4.326）已按模块拆分为独立文件：
+本章 313 个功能模块（编号至 4.328）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -311,3 +311,4 @@
 | 4.325 塔（Tower）双端能力补齐（行条分组/进度/新鲜度同构 · 行内等宽与无衬线混排**基线对齐** · 手机端开关塔与收尾**二次确认** · 死亡解释点按弹出 · 任务列表去上限 · **只读收件箱查看器**双端可读全文 · React #311 短路 hook 纯 bug 修复 + `hooks-guard` 规则 3 与 `hooks:selftest` 门禁 · 契约 389） | [04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md](04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md) |
 | 4.326 跨引擎后台任务 rail v1 与 Claude Monitor 工具全链路（主进程 `BackgroundTaskRegistry` 单一真源 · 统一 `BackgroundTaskView` 模型与结构签名 · omp RPC 原生任务上报（回执不当终态 / 任务 id 带派发代际 / 失联标 lost）· 双端 rail 点击与滑动隐藏（有结构变化再出现）· 契约 419） | [04-326-cross-engine-background-task-rail-and-monitor.md](04-326-cross-engine-background-task-rail-and-monitor.md) |
 | 4.327 omp 引擎 ACP 退役 —— ACP 适配器移除与 omp-rpc 单一接入形态（删除 `OmpAdapter` 与 12 个 ACP 专属文件 · 共享件收口 `ompShared` · `EngineId 'omp'` 全量移除 · 存量数据幂等迁移（sessions 保留 engineSessionId / settings / cron / races 三入口单一归一）· 双端能力面与门禁同步 · 契约 447） | [04-327-omp-acp-retirement-and-rpc-consolidation.md](04-327-omp-acp-retirement-and-rpc-consolidation.md) |
+| 4.328 跨端共享表现层 `src/shared-ui`（P4）—— 4 个逐字同构纯表现组件下沉唯一真源（DiffStat / RaceHorse / PlanetOrbit / CompactionCard）· 双端纯 re-export / memo 适配器 · R7-P/D/W/C 门禁 + 注册表 parity（契约 455） | [04-328-shared-ui-cross-platform-components.md](04-328-shared-ui-cross-platform-components.md) |
