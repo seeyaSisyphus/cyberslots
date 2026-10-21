@@ -196,6 +196,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 442. 工具卡呈现分类的 progress 判据契约
 446. steer 引导中撤回契约
 447. 引擎退役与协议壳收口契约
+450. 能力判定具名谓词单一真源契约
 
 ### 会话 / 消息库 / 用量与费用 → [`docs/agents/session.md`](docs/agents/session.md)
 16. 微型辅助状态指示与垂直留白压缩
