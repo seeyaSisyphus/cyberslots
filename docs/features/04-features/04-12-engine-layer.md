@@ -1,5 +1,10 @@
 # 4.12 引擎层
 
+- **工具卡主体在终态帧的保真（opencode / omp，2026-10-21，功能设计遗漏补齐，契约 453，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **① opencode `toolTitles` 缓存（`src/main/engine/opencode/OpencodeAdapter.ts`）** —— v2 事件里 `session.tool.called` 带入参并提取主体（`description → command → pattern → path`），随后 `success` / `failed` 只带 name；缓存主体并在 `input.started` / 终态 / 子代理终态回读，纯空白回退工具名；随 `toolNames` 在回合起点与 `finishTurn` 清空。
+  - **② omp read 标题取 `args.path`（`src/main/engine/omp/OmpAdapter.ts`，原 `ompRpc/OmpRpcAdapter.ts`）** —— 引擎把行区间编码在 path 里（`src/a.ts:1-100`），read 标题以 `args.path` 为真源（intent 让位），标题冻结后 update/end 的结果首行 `[path#hash]` 不得覆盖；同文件全文 + 区间可区分。
+  - **③ 验证** —— `OpencodeAdapter.test.ts`（主体保真 / 终态 status / failed / 乱序 / 子代理 / 缓存清空）与 `OmpRpcAdapter.test.ts`（args.path + intent 在场 + update/end 冻结）定向全绿；`tsc`（node / web）改动文件零错误。
+
 - **P3 能力单一真源收口 —— 斜杠路由/只读隔离/计划批注/Goal LiveEdit/Plan 轴统一走 @shared 谓词 · 能力门禁硬化（2026-10-21，功能设计遗漏收口，契约 450，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
   - **背景与根因（功能设计遗漏）**：P3 方案原拟从零建能力注册表；实地探测确认 `src/shared/engineCapabilities.ts` 已有 33 面三态穷举、锚点、运行时审计与 parity 门禁，真实缺口是少量「该引擎是否支持某能力」仍按引擎名硬编码 —— `NATIVE_SLASH_ENGINES` 与能力表注释同源但独立维护、`RaceOrchestrator.needsGuard` 与 `@shared/race.readOnlyMode` 两份名单、桌面 `PlanDocPanel` 与移动端 `ApprovalCard` 各写一份 `noteCarrier`、五处 `goalLiveEdit` 按 `engine === 'codex'` 兜底、`planModeSupported` 单参调用在 dsh minimal 下会静默漏闸。
   - **① 共享谓词（`src/shared/`）** —— `types.ts` 新增 `planModeEngineSupported`（dsh 恒 true、omp-rpc false、其余查表；避免 `PLAN_MODE_SUPPORT.dsh=false` 把 dsh 全部会话 Plan 行翻成隐藏），`planModeSupported` 第二参改为必填（可显式 `undefined`）；`engineCapabilities.ts` 新增 `engineSupportsGoalLiveEdit`（`goalLiveEdit` 面 native 仅 codex）；`sidechat.ts` 新增 `sidechatIsolation` 三态（codex `plan` / kimi+opencode `guard` / claude+dsh+omp+omp-rpc+antigravity `none`），`SIDECHAT_GUARD` 与 `sidechatNeedsGuard` 原样保留；`planAnnotation.ts` 新增 `planReviewCarriesNote`（claude/kimi/dsh/opencode，逐字冻结；明确不得复用 `engineSupportsAskUserFreeText`）。不新增 capability face、不改三态格。

@@ -1,5 +1,11 @@
 # 4.3 对话流
 
+- **工具卡主体保真与活动组 files 唯一计数（2026-10-21，功能设计遗漏补齐 + 收口，契约 453，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **① 搜索/命令行按主体渲染（`src/shared/turnFold.ts`）** —— `toolLabel` 对 `toolKind === 'search'` 直接取 pattern/查询原文，不再被 `locations` 或 `/` 截成目录名/`*.ts`；`execute` 取完整命令行（`Ran cd /home/x && npm test`）。read 剥 `[path#hash]` 信封（按最后一个 `#` 切，路径含 `#` 不丢）并补 `:selector`（`:N` / `:raw` / `:N+K` / 多区间 / 复合）。
+  - **② files 按唯一文件计数（`src/shared/toolPresentation.ts`）** —— `summarizeActivity` 的 read 按 `readPathIdentity` 去重（`locations` → diff → title）：同一文件全文 + 行区间读多次只算 1 个文件；完整 read 选择器语法统一剥离，`artifact://` 参与、`http(s)://` 端口保留；分隔符 / `./` / 盘符大小写归一；**非路径标题（intent 短语 / 裸工具名）不作身份**，按调用计，绝不把不同文件误并。`total` / `failed` 仍按调用计。
+  - **③ 压缩标题启发式闸门** —— 压缩标记只在 `toolKind` 缺省 / `other` 时生效；`search` / `execute` 等已知类型以 `toolKind` 为权威，pattern/命令以压缩标记开头不再吞卡或伪造「已压缩」状态。
+  - **④ 验证** —— 定向 `toolPresentation` / `turnFold` / `OmpRpcAdapter` / `OpencodeAdapter` **185 例全绿**；共享 + omp 引擎 + 双端 UI **110 文件 / 1895 例全绿**；真实数据复算报障组由 `6 files` 收敛为 **`Ran 2 commands · 3 files · 2 searches`**；10 种选择器变体归一为 1 个文件、非路径标题保持 2、`D:\` vs `d:/` 归一、`https://x:8080` 端口保留。**待用户实测**：新发生的 read 行显示 `file.ts:1-203` / `:204-397`，存量卡显示干净文件名；搜索/命令卡显示 pattern/命令原文。
+
 - **Claude 工具进度 / 组摘要（`tool_progress` / `tool_use_summary`，2026-10-18，功能设计遗漏补齐，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：2.1.296 新增的两种工具元数据帧此前未消费 —— 长工具卡看不到已耗时、子代理模型重试没有微标、一批工具调用结束后没有模型给出的一行摘要。
   - **① 进度（`src/main/engine/claude/ClaudeAdapter.ts` / `src/shared/types.ts`）** —— `tool_progress` 的 `elapsed_time_seconds` 归一为 `content.elapsedMs`（整秒 → ms，24h 上限），只更新**进行中**卡面且不改 status/title；未知 / 已结束 id 一律丢弃（不凭空建 pending 卡）；子代理内部工具只把 `subagent_retry` 投到父卡；`heartbeat` / 同值帧不重绘；后台任务跨回合继续更新。
   - **② 重试微标清键** —— 后续不带 `subagent_retry` 的帧显式写 `retry: undefined`（content 浅合并不移除缺键），重试恢复后徽标不再挂到任务结束；工具终态 / 回合起点 / reset / dispose 清账。

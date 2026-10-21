@@ -443,6 +443,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 441. 输入框上方行条（TopRails）右侧槽位贯通与悬停关闭及展开项右对齐守卫契约
 444. 固定锚点下拉 / 浮层滚动关闭判据契约
 445. 桌面浮层 airspace 统一契约
+453. 工具卡主体保真与活动组文件计数契约
 
 ### 工程流程 / 门禁 / 测试 → [`docs/agents/process.md`](docs/agents/process.md)
 4. 滚动守卫与等高骨架

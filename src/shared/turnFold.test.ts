@@ -3427,7 +3427,7 @@ describe('toolLabel：搜索与命令行主体保真', () => {
     expect(
       toolLabel({ title: 'C:\\src\\foo.ts:204-397', toolKind: 'read', toolName: 'read', locations: ['C:\\src\\foo.ts'] } as never),
     ).toEqual({ verb: 'Read', object: 'foo.ts:204-397' });
-    // 存量 omp-rpc 读卡：`[path#hash]` 信封必须剥掉（行内不留 `#CF84]`）。
+    // 存量 omp 读卡：`[path#hash]` 信封必须剥掉（行内不留 `#CF84]`）。
     expect(
       toolLabel({ title: '[mobile/src/a.ts#CF84]', toolKind: 'read', toolName: 'read' } as never),
     ).toEqual({ verb: 'Read', object: 'a.ts' });
