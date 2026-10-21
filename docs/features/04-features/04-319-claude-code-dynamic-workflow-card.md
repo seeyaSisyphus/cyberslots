@@ -824,3 +824,63 @@ cd mobile && npm run dev
 2. 连续两次相同快照：只出现一行 `×N`，展开后逐条可看；被思考或其它工具隔开时不合并。
 3. 回归：Workflow / Task / Review / Edit 仍各自成卡并打断活动组；命令组摘要仍正确。
 4. 手机端需重新构建 / 部署 PWA 后验证（旧 bundle 仍会显示旧卡）。
+
+---
+
+# 4.319.14 工作流 run 终态成员落定收口（取消后成员行永久转圈 · `@shared/workflowSettle` 单一真源 · 四个终态出口 + 中止折叠 + 加载期收敛 · 契约 434 更新 / 451）
+
+## 1. 背景与诉求
+
+用户附手机端「动态工作流」抽屉截图报障：卡头已显示「成功 21 · 未完成 1 / 已取消」，但 Audit 阶段的成员 `audit:core-failure` 仍在转圈（loading）。排查真实落盘数据确认不是渲染问题，而是**主进程消息库里的聚合视图本身分叉**：`msg.status='canceled'`、`content.workflow.status='canceled'`、`agentsDone=21/22`，而该成员 `state='running'`（最后一次进度帧比 run 取消早约 2 分钟）。卡头读 `msg.status`、成员行读 `content.workflow.phases[].agents[].state`（双端同构），于是「已取消」与「一直转圈」同屏。
+
+## 2. 判据结论（功能设计遗漏 / 收口，非纯 bug）
+
+「run 终态 → 在途成员落定」的语义此前只实现了两个出口：DSH 的 `tool-workflow/run-end` 有成员 sweep，本应用的 `turn.ended(aborted)` 折叠也会收口（契约 434）。但 **Claude 侧只规划了 run 状态、漏了成员**：`handleWorkflowTaskNotification` 只写 `view.status` 就 emit；`cancelOpenWorkflowCards`（进程退出 / `dispose` / `/clear`）同形；`messageFold` 的 abort helper 一看到视图已终态就早退，且把消息侧判据硬编码为 `canceled`；加载期收敛只把「进行中工具卡」的 status 收成 canceled，不碰聚合视图。属「同一终态语义只规划了部分出口」的**功能设计遗漏收口**——`@shared/workflowOutcome` 的 `pending` 段注释甚至把「卡已取消、成员仍 running」当作生产可达组合登记了下来，正说明当时把缺口当成了常态。
+
+## 3. 落地细节
+
+### 3.1 共享件 `src/shared/workflowSettle.ts`（新增，结局与计数的唯一真源）
+
+- `settleWorkflowView(view, status)`：把 run 收口到终态并落定在途成员 —— `completed→done`、`failed→failed`、`canceled→cancelled`；只落定 `running|queued`，引擎已给出的 `done/failed/cancelled` 原样保留（run 终态不得抹平显式失败）；`agentsTotal` 取「投影总计 vs 阶段和」较大者、`agentsDone` 按 `done|failed|cancelled` 重算；返回新对象不改入参；`phases` 缺键/畸形按空处理（加载期不能因一条坏卡让整格收敛被 catch 跳过）。
+- `workflowMemberCounts`：已落地口径（`done|failed|cancelled`）的唯一实现，主进程 `workflowViewRecount` 与 settle 共用。
+- `workflowSettleTarget(messageStatus, view)`：该收口到哪个终态 —— 视图终态优先（引擎 run-end / 通知的结局更具体），视图在途而消息终态时以消息状态为准（与 `workflowRailState` 读侧兜底同口径），两者都在途返回 `null`（后台 run 不误伤）；**跨终态（消息与视图都终态但不同）只落定成员、不改写任一方状态**（两者由适配器每次 emit 写成同值，跨终态只可能来自历史分叉，改写任一方都是猜测）。
+- `healWorkflowCardMessage(m)`：消息级收口入口，需要时返回新消息（供加载期收敛标脏）。
+- `isTerminalToolStatus`：终态判据从 `messageFold` 收进共享件，折叠与收口共用（契约 202）。
+
+### 3.2 三个 Claude 终态出口接上同一收口
+
+- `handleWorkflowTaskNotification`：`Object.assign(view, settleWorkflowView(view, terminal))` —— 通知只给 run 级结局，取消/中止时在途成员不会再有 `workflow_agent` 终态帧，必须同帧落定。
+- Workflow `tool_result` 的 `is_error`（派发被拒）：同样走 settle（0 成员时为无操作）。
+- `cancelOpenWorkflowCards`：进程退出 / `dispose` / `/clear` 时收 canceled 并落定成员 —— 这条路径之后通常没有 `turn.ended` 兜底，旧实现只能等下次加载期收敛，重开前一直转圈。
+
+### 3.3 DSH 与折叠、加载期收敛收口
+
+- `DshAdapter.onWorkflowRunEnd`：原有内联 sweep 改为复用 `settleWorkflowView`（行为等价，结局映射只留一份）；`workflowViewRecount` 复用 `workflowMemberCounts`。
+- `messageFold`：删除 `settleWorkflowViewOnAbort`（第二份 spread 与硬编码），中止回合改用 `healWorkflowCardMessage`（读实际 `m.status`，completed/failed 的卡只落定残留成员、不翻案消息终态）；`turn.ended` 对「消息已终态 + 工作流视图仍有在途成员 + 本回合确为中断终止」的卡也执行收口（同回合最后的收口机会）。
+- `SessionManager.reconcilePersistedMessages`：进行中的工具卡收敛为 canceled 时**同批** settle 其聚合视图；消息已终态但视图仍停在途 / 成员仍 running 的存量卡走 `healWorkflowCardMessage`（幂等，已干净的卡原样返回）。读路径不回写磁盘，收敛随下次快照落地。
+- `@shared/workflowOutcome` 的注释同步更新（旧「Claude 收尾不做成员 sweep」已过期）。
+
+## 4. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/workflowSettle.ts`（新增） | 结局映射 / 成员计数 / 收口目标判据 / 消息级 heal / 终态判据 |
+| `src/shared/messageFold.ts` | abort 收口改用 `healWorkflowCardMessage`；turn.ended 终态工作流卡补收口；删除第二份实现与本地终态判据 |
+| `src/main/engine/claude/ClaudeAdapter.ts` | 通知 / 拒绝 / 进程退出三个终态出口接入 settle |
+| `src/main/engine/dsh/DshAdapter.ts` | run-end 复用共享 settle |
+| `src/main/engine/workflowView.ts` | `workflowViewRecount` 复用共享计数；run 终态返回类型收窄 |
+| `src/main/engine/SessionManager.ts` | 加载期收敛：进行中卡同批 settle + 终态卡成员补收口 |
+| `src/shared/workflowOutcome.ts` | 注释同步（历史缺口已补齐） |
+| `src/shared/workflowSettle.test.ts`、`src/main/engine/SessionManager.workflowSettle.test.ts`（新增）、`src/shared/messageFold.test.ts`、`src/main/engine/claude/ClaudeAdapter.test.ts` | 回归锚点 |
+
+## 5. 验证
+
+- 对抗复核（子代理，独立读码 + 全库 279 文件 / 121 张 workflow 卡扫描）：报 **2 阻断**（`cancelOpenWorkflowCards` 漏收口、中止折叠硬编码 `canceled`）均已修并补用例；其余 3 条建议按裁决落地（跨终态只落定成员并用例钉住、`phases` 防御、计数注释如实化）。
+- 契约 203 变异自检（3 处均实测转红）：`cancelOpenWorkflowCards` 退回只写 run 状态 → 进程退出用例红；中止折叠退回硬编码 `'canceled'` → completed 消息用例红；删掉加载期 heal → 事故存量 + 幂等两例红。
+- 定向 **7 文件 / 281 例全绿**（`workflowSettle` 19、`messageFold` 47、`ClaudeAdapter` 170、`DshAdapter.workflow` 20、`SessionManager.workflowSettle` 3、`workflowView` 9、`workflowOutcome` 13）；`src/shared` + `claude` + `dsh` 共 **144 文件 / 2462 例全绿**。
+- 真实事故卡回放（临时用例，跑完即删，不提交依赖 `~/.config` 的测试）：事故卡 `canceled`、22/22 落定、running 0；同会话已完成的第二张卡保持 `completed`、4/4 未被误伤。
+- `typecheck:node` / web tsc / `typecheck:mobile` 全部通过；hooks / airspace / reuse / ui / agents-md / notes / test-policy 门禁通过。`SessionManager.*` 全量另有 3 例红为并发会话的 Windows 路径用例（`workspacePathKey` 在 Linux 上按 win32 语义断言），与本改动无关；`arch-budget-guard` 为并发会话未提交 WIP，不作为本批结论。按契约 417 **未跑全量**。
+
+## 6. 待用户实测
+
+主进程改动需重启应用（客户端 bundle 无需变更）。1）重启后打开该会话：卡头应显示「成功 21 · 已取消 1」，`audit:core-failure` 行变灰色空心圈、不再转圈；2）再起一个 workflow 并中途停止：成员行应立刻停转；3）进程退出 / `/clear` 场景：重新打开会话不应出现「已取消但成员转圈」的卡。

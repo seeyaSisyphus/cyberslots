@@ -15,11 +15,11 @@
  */
 
 import type {
-  ToolCallStatus,
   WorkflowAgentState,
   WorkflowAgentView,
   WorkflowRunView,
 } from '@shared/types';
+import { workflowMemberCounts, type WorkflowTerminalStatus } from '@shared/workflowSettle';
 
 /** 新建一个空运行视图（status=in_progress、零成员）。 */
 export function workflowViewStart(name: string, description?: string): WorkflowRunView {
@@ -101,17 +101,11 @@ export function workflowViewSetAgentState(
 
 /**
  * 重算 `agentsTotal` / `agentsDone`。终态口径 = `done | failed | cancelled`
- * （与渲染层卡头 `agentsDone` 的兜底算法逐字一致）。
+ * （与渲染层卡头 `agentsDone` 的兜底算法逐字一致）—— 口径只在
+ * `@shared/workflowSettle` 的 `workflowMemberCounts` 写一份，收口路径共用。
  */
 export function workflowViewRecount(view: WorkflowRunView): void {
-  let total = 0;
-  let done = 0;
-  for (const phase of view.phases) {
-    total += phase.agents.length;
-    for (const agent of phase.agents) {
-      if (agent.state === 'done' || agent.state === 'failed' || agent.state === 'cancelled') done++;
-    }
-  }
+  const { total, done } = workflowMemberCounts(view.phases);
   view.agentsTotal = total;
   view.agentsDone = done;
 }
@@ -195,10 +189,10 @@ export function isWorkflowToolName(name: string): boolean {
   return name === 'Workflow' || name === 'workflow';
 }
 
-/** 运行终态 → `ToolCallStatus`。`cancelled`（双 l）落到 CyberSlots 的 `canceled`（单 l）。 */
+/** 运行终态 → 卡状态终态。`cancelled`（双 l）落到 CyberSlots 的 `canceled`（单 l）。 */
 export function workflowRunStatusFromTerminal(
   terminal: 'completed' | 'cancelled' | 'error',
-): ToolCallStatus {
+): WorkflowTerminalStatus {
   if (terminal === 'completed') return 'completed';
   if (terminal === 'cancelled') return 'canceled';
   return 'failed';

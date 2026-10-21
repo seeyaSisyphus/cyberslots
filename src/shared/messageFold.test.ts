@@ -299,6 +299,85 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(back.content?.workflow?.status).toBe('in_progress');
   });
 
+  it('★ turn.ended 中断：视图已终态但成员仍在途（claude 通知历史缺口）也必须落定', () => {
+    // 能红点：旧实现一看到 `wf.status` 已是终态就早退 → 存量卡的
+    // `audit:core-failure` 永远 running（用户 2026-10-21 实拍：卡头「已取消」，
+    // 成员行仍在转圈，会话重开也不自愈）。
+    const wfCard = tool('w', 1, 'c-wf-stale', 'canceled', {
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      content: {
+        workflow: {
+          name: 'p5-quality-gate-implementation',
+          status: 'canceled',
+          phases: [{
+            title: 'Audit',
+            agents: [
+              { id: 'a1', label: 'audit:core-failure', state: 'running', model: 'k3-256k' },
+              { id: 'a2', label: 'audit:done', state: 'done' },
+            ],
+          }],
+          agentsTotal: 2,
+          agentsDone: 1,
+        },
+      },
+    });
+
+    const out = fold([wfCard], { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
+    const card = out[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(card.content?.workflow?.phases[0]?.agents.map((a) => a.state)).toEqual(['cancelled', 'done']);
+    expect(card.content?.workflow?.agentsDone).toBe(2);
+
+    // 已干净的卡：再次中止保持同一结局（幂等 —— 收口判据不得把终态翻案）。
+    const again = fold(out, { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
+    const againCard = again[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(againCard.content?.workflow?.status).toBe('canceled');
+    expect(againCard.content?.workflow?.phases[0]?.agents.map((a) => a.state)).toEqual(['cancelled', 'done']);
+
+    // 已 completed 的卡：中止回合只落定残留成员，**不得把消息终态翻成 canceled**
+    // （能红点：无条件 `status:'canceled'` 会把跑完的卡改写成「已取消」）。
+    const doneCard = tool('w2', 1, 'c-wf-done', 'completed', {
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      content: {
+        workflow: {
+          name: 'finished-run',
+          status: 'completed',
+          phases: [{ title: 'Final', agents: [{ id: 'b1', label: 'final', state: 'running' }] }],
+          agentsTotal: 1,
+          agentsDone: 0,
+        },
+      },
+    });
+    const doneOut = fold([doneCard], { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
+    const done = doneOut[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(done.status).toBe('completed');
+    expect(done.content?.workflow?.status).toBe('completed');
+    expect(done.content?.workflow?.phases[0]?.agents[0]?.state).toBe('done');
+
+    // 消息 completed + 视图仍在途 + 成员 running：收口目标必须取**消息终态**，
+    // 不得把视图收成 canceled（能红点：abort helper 硬编码 'canceled' 会制造
+    // 「头 completed / 成员 cancelled」的新分叉）。
+    const splitCard = tool('w3', 1, 'c-wf-split', 'completed', {
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      content: {
+        workflow: {
+          name: 'finished-but-stale-view',
+          status: 'in_progress',
+          phases: [{ title: 'Final', agents: [{ id: 'c1', label: 'final', state: 'running' }] }],
+          agentsTotal: 1,
+          agentsDone: 0,
+        },
+      },
+    });
+    const splitOut = fold([splitCard], { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
+    const split = splitOut[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(split.status).toBe('completed');
+    expect(split.content?.workflow?.status, '不得把已完成的 run 收成 canceled').toBe('completed');
+    expect(split.content?.workflow?.phases[0]?.agents[0]?.state).toBe('done');
+  });
+
   it('turn.ended 兜底收敛留痕：task 卡带兜底标；background 卡不带；后续引擎帧擦掉该标', () => {
     const content = (m: UnifiedMessage) => (m as Extract<UnifiedMessage, { kind: 'tool_call' }>).content;
     const cards = [

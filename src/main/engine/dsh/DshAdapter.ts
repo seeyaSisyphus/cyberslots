@@ -70,6 +70,7 @@ import {
   workflowViewStart,
   workflowViewUpsertAgent,
 } from '../workflowView';
+import { settleWorkflowView } from '@shared/workflowSettle';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -1779,21 +1780,16 @@ export class DshAdapter implements EngineAdapter {
     const view = this.workflowViews.get(callId);
     if (view) {
       const terminal = evt.stopReason === 'completed' || evt.stopReason === 'cancelled' ? evt.stopReason : 'error';
-      view.status = workflowRunStatusFromTerminal(terminal);
-      if (terminal === 'error') view.error = view.error ?? 'workflow failed';
       // 收尾修复：run-end 是权威终态，此后不应再有 agent-end 到达（引擎在 run-end
       // 前先 settle 全部成员 —— 前台 finally 与后台 job done 都是 `await run.dispose()`
       // 落盘成员结局之后才 recorder.finish）。仍停在 running/queued 的成员 = 其
       // agent-end 帧丢失 → 按 **run 终态三态**收口：completed→done、cancelled→cancelled、
       // error→failed。不一律猜 failed —— 帧丢失时成员几乎必然已完成，标红叉会误导。
       // （queued 只可能来自 agent-end 带未知 outcome 词表的词表漂移场景，同形收口。）
-      const settledState = terminal === 'completed' ? 'done' : terminal === 'cancelled' ? 'cancelled' : 'failed';
-      for (const phase of view.phases) {
-        for (const agent of phase.agents) {
-          if (agent.state === 'running' || agent.state === 'queued') agent.state = settledState;
-        }
-      }
-      workflowViewRecount(view);
+      // 结局映射与计数只在 `@shared/workflowSettle` 写一份（claude 通知 / 中止折叠 /
+      // 加载期收敛同一份真源）。
+      Object.assign(view, settleWorkflowView(view, workflowRunStatusFromTerminal(terminal)));
+      if (terminal === 'error') view.error = view.error ?? 'workflow failed';
       // 终态「总耗时」：run 墙钟（run-end.time − run-start.time），与 Claude 的
       // `usage.duration_ms` 同义。起点缺失 / 钟差非正则**不产**该格（渲染层终态
       // 仍会沿用运行期最后一次本地走针读数，不会退化成 0）。

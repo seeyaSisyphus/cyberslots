@@ -137,4 +137,6 @@
 
 433. **工作流失败原因可达与空态分流契约（强制）**：`WorkflowRunView.error` 必须经 `@shared/workflowFailure` 单源清洗后渲染（剥 `<tool_use_error>` 包裹与半截标签、内部兜底串 `workflow failed|rejected` 归一为「引擎未提供失败原因」、error 空回落 summary、同文去重），0 成员与有成员共用同一原因块；终态空态句必须按 `status` 分流，只有运行态才可出现「等待子代理…」。卡头点击必须兑现内容（有成员/摘要翻列表、失败仅有原因翻原因、皆无则禁用），双端只调用 `@shared/workflowCardState` 的唯一迁移。
 
-434. **消息级终态与工作流聚合视图必须同步收口契约（强制）**：`turn.ended(aborted)` 收口工具卡时，工作流卡的 `content.workflow.status` 与仍在 running/queued 的成员必须一并收敛为 canceled（`messageFold.settleWorkflowViewOnAbort`），严禁只改 `msg.status`；Rail 等消费侧必须容忍历史分叉数据 —— 消息已终态而视图仍停在在途时以消息状态为准。后台工作流在 run 期间消息状态恒为在途（tool_result 只是启动回执），该兜底不得误伤。
+434. **消息级终态与工作流聚合视图必须同步收口契约（强制）**：`turn.ended(aborted)` 收口工具卡时，工作流卡的 `content.workflow.status` 与仍在 running/queued 的成员必须一并收口（结局映射与「该收口到哪个终态」只由 `@shared/workflowSettle` 提供，`messageFold` 走 `healWorkflowCardMessage` 并读**实际**终态，严禁硬编码 canceled），严禁只改 `msg.status`；Rail 等消费侧必须容忍历史分叉数据 —— 消息已终态而视图仍停在在途时以消息状态为准。后台工作流在 run 期间消息状态恒为在途（tool_result 只是启动回执），该兜底不得误伤。
+
+451. **工作流 run 终态成员落定单一真源契约（强制）**：工作流 run 进入终态时，`content.workflow.status` 与仍 running/queued 的成员必须在**同一处**落定，结局映射与计数只由 `@shared/workflowSettle`（`settleWorkflowView` / `workflowMemberCounts`）提供；Claude 通知 / 拒绝回执 / 进程退出、DSH `run-end`、中止折叠与加载期收敛四个出口共用，严禁任何出口只写 run 状态。已有结局（done / failed / cancelled）不得被 run 终态抹平；消息与视图都终态但不同（历史分叉）只落定成员、不改写任一方状态。

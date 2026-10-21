@@ -38,6 +38,7 @@ import { isLegacyShadowRefusalNote } from '@shared/shadowGitNotice';
 import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
 import { isImplausibleContextUsed, usageSeedFromMessages } from '@shared/usageSeed';
+import { healWorkflowCardMessage } from '@shared/workflowSettle';
 import { stripEchoedCommand } from '@shared/shellCommand';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeManageCheckout, WorktreeManageList, WorktreeManageRemoveCheckoutResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
@@ -11172,7 +11173,21 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
       changed = true;
       // 被重启打断 ≠ 工具真的报错：用 canceled 与 failed 区分（灰色而非红色）。
       // proposed（omp 两阶段编辑预览待确认）重启后同样永无后续 → 收敛。
-      return { ...m, status: 'canceled' as const };
+      // 工作流卡的聚合视图必须**同批**收口：只改卡状态会留下「已取消 + 成员行永久
+      // 转圈」的卡（成员结局只写在视图里，双端成员行都读它）。
+      const canceled = { ...m, status: 'canceled' as const };
+      return healWorkflowCardMessage(canceled) ?? canceled;
+    }
+    // 工作流卡的历史分叉：消息已是终态、聚合视图却仍停在途 / 成员仍 running（claude
+    // `task_notification` 旧实现只写 run 状态、不落定在途成员）。判据与结局映射全在
+    // `@shared/workflowSettle`（与 DSH `run-end`、中止折叠同一份真源），幂等 ——
+    // 已干净的卡原样返回；后台工作流在 run 期间消息状态恒为在途，故不会误伤（契约 434）。
+    if (m.kind === 'tool_call') {
+      const healed = healWorkflowCardMessage(m);
+      if (healed) {
+        changed = true;
+        return healed;
+      }
     }
     if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {
       changed = true;

@@ -74,6 +74,7 @@ import { shellCommandTitle } from '@shared/shellCommand';
 import { stripGatewaySegments } from '@shared/modelName';
 import { truncateOneLine } from '@shared/text';
 import { normalizeSkillProposals } from '@shared/skillProposal';
+import { settleWorkflowView } from '@shared/workflowSettle';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
 import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import {
@@ -4202,7 +4203,12 @@ export class ClaudeAdapter implements EngineAdapter {
     const view = this.workflowViews.get(toolUseId);
     if (!view) return;
     const statusRaw = str(ev.status);
-    view.status = statusRaw === 'completed' ? 'completed' : statusRaw === 'failed' ? 'failed' : 'canceled';
+    const terminal = statusRaw === 'completed' ? 'completed' : statusRaw === 'failed' ? 'failed' : 'canceled';
+    // **成员结局必须与 run 状态同帧落定**：通知只给 run 级结局，取消/中止时在途成员
+    // 不会再有 `workflow_agent` 终态帧。只改 run 状态会留下「卡头已取消、成员行永久
+    // 转圈」的卡（用户 2026-10-21 实拍：audit:core-failure 取消后仍 running，双端转圈）。
+    // 结局映射走 `@shared/workflowSettle` —— 与 DSH `run-end`、中止折叠同一份真源。
+    Object.assign(view, settleWorkflowView(view, terminal));
     view.summary = str(ev.summary) || view.summary;
     if (view.status === 'failed') view.error = view.summary || view.error || 'workflow failed';
     this.emitWorkflow(toolUseId);
@@ -4479,7 +4485,10 @@ export class ClaudeAdapter implements EngineAdapter {
   /** 进程退出/会话关闭时把未收尾的 WorkflowCard 收为 canceled。 */
   private cancelOpenWorkflowCards(): void {
     for (const [id, view] of this.workflowViews) {
-      view.status = 'canceled';
+      // 与通知/拒绝路径同一份收口真源：只改 run 状态会留下「已取消 + 成员行永久
+      // 转圈」的卡。进程退出/`/clear` 后通常不会再有 turn.ended 兜底，只能靠下一次
+      // 加载期收敛 —— 而那张卡在重开前一直是转的（用户 2026-10-21 报障的同型形态）。
+      Object.assign(view, settleWorkflowView(view, 'canceled'));
       this.emitWorkflow(id);
     }
     this.workflowViews.clear();
@@ -4942,7 +4951,8 @@ export class ClaudeAdapter implements EngineAdapter {
     if (this.workflowViews.has(id)) {
       if (isError) {
         const view = this.workflowViews.get(id)!;
-        view.status = 'failed';
+        // 同一收口真源：拒绝/失败也是 run 终态，残留成员必须一起落定（0 成员时无操作）。
+        Object.assign(view, settleWorkflowView(view, 'failed'));
         view.error = content || view.error || 'workflow rejected';
         this.emitWorkflow(id);
         this.cleanupWorkflow(id);

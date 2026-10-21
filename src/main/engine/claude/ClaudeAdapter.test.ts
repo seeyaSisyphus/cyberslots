@@ -1844,11 +1844,22 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
       task_type: 'local_workflow',
       workflow_name: 'deep-research',
     }));
+    // 在途成员：进程退出时它不会再有 agent-end 帧 —— 卡收 canceled 必须连成员一起落定，
+    // 否则留下「已取消 + 成员行永久转圈」的卡（用户 2026-10-21 报障的同型形态）。
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 0, label: 'search:官方', phaseIndex: 0, phaseTitle: 'Search', agentId: 'a-exit',
+      state: 'start', model: 'k3-256k',
+    }));
     expect(bgStatus(events).map((e) => e.change)).toEqual(['started']);
     int.handleProcessExit(1, null);
     // 在途 workflow 卡统一收 canceled（永无终态事件）。
     const canceled = upserts(events).filter((e) => e.toolCallId === 'wf-exit' && e.status === 'canceled');
     expect(canceled).toHaveLength(1);
+    expect(canceled[0]?.content?.workflow?.phases[0]?.agents[0]?.state, '取消后不得残留 running 成员').toBe(
+      'cancelled',
+    );
+    expect(canceled[0]?.content?.workflow?.agentsDone).toBe(1);
     // 账本归零广播：alive 1→0 reset（不发则渲染层「后台运行中」永久滞留）。
     expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'reset']);
     expect(bgStatus(events).at(-1)).toMatchObject({ alive: 0, pending: 0 });
@@ -1957,6 +1968,94 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     // —— 否则双端 BrandSpinner 与实时计时恒不显示（`mapWorkflowAgentState` 补 'start' 前此处为假绿）。
     expect(a0?.state).toBe('running');
     expect(wf?.phases[0]?.agents[1]?.state).toBe('running');
+    await adapter.dispose();
+  });
+
+  it('★ 取消终态：task_notification(cancelled) 必须同帧落定在途成员（否则成员行永久转圈）', async () => {
+    // 能红点（2026-10-21 用户实拍）：旧实现只写 `view.status = 'canceled'`，取消时
+    // 在途成员不会再有 `workflow_agent` 终态帧 → 卡头「已取消」而 `audit:core-failure`
+    // 成员行一直转圈（双端同构），会话重开也不自愈（成员结局只写在视图里）。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-cancel',
+          name: 'Workflow',
+          input: { script: "export const meta = { name: 'p5-quality-gate-implementation' }" },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-cancel',
+      tool_use_id: 'wf-cancel',
+      task_type: 'local_workflow',
+      workflow_name: 'p5-quality-gate-implementation',
+    }));
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 0, label: 'probe:audit', phaseIndex: 0, phaseTitle: 'Probe', agentId: 'a-done', state: 'done',
+    }));
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 1, label: 'audit:core-failure', phaseIndex: 1, phaseTitle: 'Audit', agentId: 'a-running',
+      state: 'start', model: 'k3-256k', lastToolSummary: 'ls -la scripts/arch-budget-guard.mjs',
+    }));
+
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'wf-task-cancel',
+      tool_use_id: 'wf-cancel',
+      status: 'cancelled',
+      summary: '已取消',
+    }));
+
+    const close = upserts(events).filter((e) => e.toolCallId === 'wf-cancel').at(-1);
+    expect(close?.status).toBe('canceled');
+    const wf = close?.content?.workflow;
+    expect(wf?.status).toBe('canceled');
+    expect(wf?.phases[1]?.agents[0]?.state, '取消后不得残留 running 成员').toBe('cancelled');
+    expect(wf?.phases[0]?.agents[0]?.state, '已完成成员不得被 run 终态抹平').toBe('done');
+    expect(wf?.agentsDone).toBe(2);
+    await adapter.dispose();
+  });
+
+  it('★ 完成终态：task_notification(completed) 时仍 running 的成员落 done（帧丢失不猜 failed）', async () => {
+    // 能红点：只改 run 状态 → 成员停在 running；一律猜 failed → 已完成成员被标红叉。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'wf-done', name: 'Workflow', input: { script: 'x' } }] },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-done',
+      tool_use_id: 'wf-done',
+      task_type: 'local_workflow',
+      workflow_name: 'wf-done',
+    }));
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 0, label: 'final', phaseIndex: 0, phaseTitle: 'Final', agentId: 'a-lost-end', state: 'start',
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'wf-task-done',
+      tool_use_id: 'wf-done',
+      status: 'completed',
+      summary: '完成',
+    }));
+
+    const close = upserts(events).filter((e) => e.toolCallId === 'wf-done').at(-1);
+    expect(close?.status).toBe('completed');
+    expect(close?.content?.workflow?.phases[0]?.agents[0]?.state).toBe('done');
+    expect(close?.content?.workflow?.agentsDone).toBe(1);
     await adapter.dispose();
   });
 });
