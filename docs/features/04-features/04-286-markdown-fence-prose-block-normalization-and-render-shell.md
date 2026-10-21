@@ -146,6 +146,11 @@
    - 桌面端 `MessageItem.incident.test.tsx` 与移动端 `MdBody.incident.test.tsx` 针对同一固件运行，共用同一 mdast 形状快照（`h3×3 / h4×2 / li×25 / pre×2`），确认标题与列表归位、两个 ASCII 线框图成为 `pre`、无巨型代码卡；
    - `mdFence.normalize.test.ts` 补齐形态 D 归一结果（只摘第 0 行 3 反引号、重配为 `21/27`、`43/49`）、幂等、`post ⊄ pre` 结构性必然、观测路径 `outer-misplaced` 与零误伤用例；
    - 审计脚本 `md-corpus-audit.mjs` 接入形态 D 固件自证、`scanTextForViolations` 复用 `hasInScopeProseBlock`（消第二份口径）、`post ⊆ pre` 检查细化为「新增代码行须落在内容非正文的块内」。
+2c. **形态 E（粘在正文行尾的开栏）双端渲染与固件对账（2026-10-21）**：
+   - **事故**：会话 `5a704743-8b5b-4822-8fbb-de3f4ef18562`（omp + gemini-3.8-flash）的历史消息索引 635（58,112 字符）里有 16 处 `正文:```cmd` 粘尾开栏。CommonMark 不认这种开栏，紧随的裸闭栏被当成新开栏，全文配对整体错位一格，最终把「The commit is clean…」整篇提交报告吞进代码卡（手机端截图）。`hasUnclosedFence(text) === false`、`repairStrayFence(text) === text`，既有四支全部漏修。
+   - **修法**：`src/shared/mdFence.ts` 新增 `splitGluedFenceOpeners` 作为 `normalizeMarkdownForRender` 的支⓪⁰：把「非空白正文 + 3+ 反引号/波浪线 + 合法语言标识」拆成「正文行 + 开栏行」，**只插入换行、不改任何字符**；逐处拆分并重扫配对（前一处错位会让后一处看起来在代码块内）；只在确实多配平一对且未制造新未闭合围栏时生效；行内提及（标记前有空白）、空 info、代码块内部字面量一律不动。
+   - **固件与测试**：新增 `src/shared/mdFenceGluedIncident.ts`（结构等价的脱敏节选，保留粘尾开栏 / 裸闭栏 / 输出块 / 报告 / 列表内代码块）；`mdFence.normalize.test.ts` 补 7 例（事故固件、幂等、行内提及、孤立粘尾、空 info、代码块内部、多行正文）；移动端 `MdBody.incident.test.tsx` 走真实渲染壳断言报告回到正文、文件清单仍是 `pre`。
+   - **实测**：全量消息库 175 文件 / 4,875 条 text 消息扫描，**仅事故这一条发生变化**且变化仅为插入换行（`onlyNewlines: true`）；配对 50 → 66、未闭合围栏 0 → 0；报告行不再属于任何代码块；58KB 归一 12ms、二次归一恒等；围栏相关 6 个测试文件 130 例全绿；`npm run typecheck`（node / web / mobile）通过。**待用户实测**：重新构建/部署手机 PWA 后打开该历史会话，报告应恢复为 Markdown 正文，git status 与文件清单仍为可折叠代码卡。
 3. **裸围栏报告行兜底自检双端同构锚点**：
    - 桌面端 `MdCodeBlock.test.tsx` 与移动端 `MdCodeBlock.test.tsx` 同构补充报告行降级断言（`测试：55 passed (8 files)` 三行摘要挂载 `[data-md-prose-fallback]`、无 pre、无 `.md-code-block`）与 ASCII 示意图（框线）保持代码卡断言；
    - `src/shared/mdFence.normalize.test.ts` 补充 `looksLikeReportBlock` / `isAlignmentDependent` 正反向用例。
