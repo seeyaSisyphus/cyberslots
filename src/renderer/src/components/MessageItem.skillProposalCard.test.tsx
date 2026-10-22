@@ -7,7 +7,8 @@
  *  ③ 只有 tool_result 成功终态（completed）才允许保存；在途/失败/取消一律禁用；
  *  ④ 保存只向主进程传定位（sessionId/messageId/index/targets），不传 name/skillMd；
  *  ⑤ improvement 覆盖既有技能必须两击确认（第一次只进入待确认态）；
- *  ⑥ 详情 Preview/Source 双视图，Source 保留完整 SKILL.md（不截断）。
+ *  ⑥ 详情 Preview/Source 双视图，Source 保留完整 SKILL.md（不截断）；
+ *  ⑦ 详情页脚：投影目标 chips 独占一行，关闭/保存固定收在右下角动作行。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -364,5 +365,21 @@ describe('详情 Preview / Source', () => {
     expect(source).toContain('Run every check before shipping.');
     // canonical 只保留 name/description；其它 frontmatter 键不保留。
     expect(source).not.toContain('allowed-tools');
+  });
+
+  it('详情页脚：关闭/保存收在同一动作行并右对齐，目标 chips 不参与该行', async () => {
+    const el = await render(skillMsg('completed'));
+    await click(buttonByText(el, '预览'));
+
+    const actions = el.querySelector('[data-skill-detail-actions]') as HTMLElement | null;
+    expect(actions).toBeTruthy();
+    // 动作行必须显式右对齐（flex-wrap 单行会让按钮被 chips 挤到下一行左缘）。
+    expect(actions?.className).toContain('justify-end');
+    const labels = Array.from(actions?.querySelectorAll('button') ?? []).map((b) => b.textContent ?? '');
+    expect(labels.some((label) => label.includes('关闭'))).toBe(true);
+    expect(labels.some((label) => label.includes('保存'))).toBe(true);
+    // 投影目标 chips 属于上一行，不能和动作按钮同容器。
+    expect(actions?.textContent).not.toContain('投影目标');
+    expect(actions?.querySelectorAll('[aria-pressed]').length).toBe(0);
   });
 });

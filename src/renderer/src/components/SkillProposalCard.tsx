@@ -726,78 +726,85 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
               </div>
             )}
 
-            <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-line/60 pt-3">
+            {/* 页脚分两层：目标 chips 独占一行，动作按钮始终收在右下角。
+                单行 flex-wrap 会让 chips 把「关闭/保存」挤到下一行左缘（保存成功后的
+                「已保存」尤其像一条错位提示），所以动作行单独 justify-end。 */}
+            <div className="mt-4 border-t border-line/60 pt-3">
               {raceLane ? (
-                <>
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <span className="min-w-0 flex-1 text-[10.5px] leading-4 text-ink-faint">{t('skillProposalReadOnly')}</span>
                   <button
                     type="button"
                     onClick={() => setDetail(null)}
-                    className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
+                    className="shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
                   >
                     {t('skillProposalClose')}
                   </button>
-                </>
+                </div>
               ) : (
                 <>
-                  <span className="shrink-0 text-[10.5px] text-ink-faint">{t('skillProposalTargets')}</span>
-                  {SKILL_TARGET_IDS.map((target) => {
-                    const on = targets.includes(target);
-                    const disabled = busy !== null;
-                    return (
-                      <button
-                        key={target}
-                        type="button"
-                        aria-pressed={on}
-                        disabled={disabled}
-                        onClick={() => toggleTarget(target)}
-                        className={`rounded-full border px-2 py-0.5 text-[10.5px] leading-4 transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                          on
-                            ? 'border-accent/40 bg-accent/10 text-accent'
-                            : 'border-line text-ink-faint hover:bg-bg-hover hover:text-ink'
-                        }`}
-                      >
-                        {targetLabel(t, target)}
-                      </button>
-                    );
-                  })}
-                  <span
-                    className={`min-w-0 flex-1 text-[10.5px] leading-4 ${
-                      detailHint?.tone === 'err'
-                        ? 'text-err'
-                        : detailHint?.tone === 'warn'
-                          ? 'text-warn'
-                          : 'text-ink-faint'
-                    }`}
-                  >
-                    {detailHint?.text ?? ''}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setDetail(null)}
-                    className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
-                  >
-                    {t('skillProposalClose')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onSaveClick(shownIndex)}
-                    disabled={!canSaveItem(shownIndex) || busy !== null}
-                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40 ${
-                      armed === shownIndex ? 'bg-warn' : 'bg-accent'
-                    }`}
-                  >
-                    {busy === shownIndex ? (
-                      <BrandSpinner size={12} className="self-center" />
-                    ) : statusOf(shownIndex)?.state === 'saved' ? (
-                      <Check size={12} className="self-center" />
-                    ) : statusOf(shownIndex)?.state === 'drifted' || statusOf(shownIndex)?.state === 'conflict' ? (
-                      <AlertTriangle size={12} className="self-center" />
-                    ) : (
-                      <Save size={12} className="self-center" />
-                    )}
-                    {saveLabel(detailProposal, shownIndex)}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="shrink-0 text-[10.5px] text-ink-faint">{t('skillProposalTargets')}</span>
+                    {SKILL_TARGET_IDS.map((target) => {
+                      const on = targets.includes(target);
+                      const disabled = busy !== null;
+                      return (
+                        <button
+                          key={target}
+                          type="button"
+                          aria-pressed={on}
+                          disabled={disabled}
+                          onClick={() => toggleTarget(target)}
+                          className={`rounded-full border px-2 py-0.5 text-[10.5px] leading-4 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                            on
+                              ? 'border-accent/40 bg-accent/10 text-accent'
+                              : 'border-line text-ink-faint hover:bg-bg-hover hover:text-ink'
+                          }`}
+                        >
+                          {targetLabel(t, target)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="mt-2 flex items-center justify-end gap-2" data-skill-detail-actions>
+                    <span
+                      className={`min-w-0 flex-1 text-[10.5px] leading-4 ${
+                        detailHint?.tone === 'err'
+                          ? 'text-err'
+                          : detailHint?.tone === 'warn'
+                            ? 'text-warn'
+                            : 'text-ink-faint'
+                      }`}
+                    >
+                      {detailHint?.text ?? ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setDetail(null)}
+                      className="shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
+                    >
+                      {t('skillProposalClose')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSaveClick(shownIndex)}
+                      disabled={!canSaveItem(shownIndex) || busy !== null}
+                      className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40 ${
+                        armed === shownIndex ? 'bg-warn' : 'bg-accent'
+                      }`}
+                    >
+                      {busy === shownIndex ? (
+                        <BrandSpinner size={12} className="self-center" />
+                      ) : statusOf(shownIndex)?.state === 'saved' ? (
+                        <Check size={12} className="self-center" />
+                      ) : statusOf(shownIndex)?.state === 'drifted' || statusOf(shownIndex)?.state === 'conflict' ? (
+                        <AlertTriangle size={12} className="self-center" />
+                      ) : (
+                        <Save size={12} className="self-center" />
+                      )}
+                      {saveLabel(detailProposal, shownIndex)}
+                    </button>
+                  </div>
                 </>
               )}
             </div>
