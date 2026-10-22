@@ -3536,6 +3536,10 @@ export interface AppSettings {
   /** Claude 额外 MCP 服务器配置文件路径（→ claude --mcp-config）。空 = 不传；
    *  无论如何 claude 自身的 ~/.claude MCP 仍自动加载，此项仅叠加额外服务器。 */
   claudeMcpConfig?: string;
+  /** 允许 Claude 在会话中提议可复用技能（ProposeSkills）。默认关闭。
+   *  开启后只在 spawn Claude Code 时注入上游要求的受控环境变量（不写 ~/.claude）；
+   *  用户显式设置的同名 env 优先，仅对新会话/应用重启生效。 */
+  claudeSkillProposals?: boolean;
   /** 打开未信任项目/工作区时自动信任（默认关 = 弹确认框询问）：开启后
    *  卡口静默写入信任记录并同步各引擎原生状态（kimi/codex/claude），不再打断。 */
   workspaceAutoTrust: boolean;

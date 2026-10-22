@@ -16,7 +16,7 @@ import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
-import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
+import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage, ClaudeSkillProposalsProbeResult } from '@shared/ipc';
 import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
@@ -3784,7 +3784,7 @@ export function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Elemen
 /** Claude Code 区块 — 无 provider 管理，凭据/模型完全委托 claude 自身
  *  （终端运行 `claude` 或 `claude login` 登录，或设 ANTHROPIC_API_KEY）。
  *  展示安装/版本/登录布尔态 — 本程序只读不写 ~/.claude，绝不外泄凭据。 */
-function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element {
+export function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element {
   const t = useT();
   const authLabel =
     snap.authMethod === 'oauth' ? t('clAuthOauth') : snap.authMethod === 'apikey' ? t('clAuthApiKey') : t('cfgAuthNone');
@@ -3794,14 +3794,72 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   const [mcpDraft, setMcpDraft] = useState(mcpConfig);
   const [cliDraft, setCliDraft] = useState(cliPath);
+  const skillProposals = useChatStore((s) => s.settings?.claudeSkillProposals === true);
+  const modelId = useChatStore((s) => s.settings?.engineDefaults?.claude?.modelId ?? '');
+  const [probe, setProbe] = useState<ClaudeSkillProposalsProbeResult | null>(null);
+  const [probing, setProbing] = useState(false);
+  const probeSeq = useRef(0);
+  const probeKey = `${snap.cliPath ?? ''}\u0000${snap.version ?? ''}\u0000${modelId}`;
+  useEffect(() => {
+    // CLI 入口/版本/默认模型变了 → 旧探针结论立即作废（在途结果也靠 seq 丢弃）。
+    probeSeq.current += 1;
+    setProbe(null);
+    setProbing(false);
+  }, [probeKey]);
   useEffect(() => setMcpDraft(mcpConfig), [mcpConfig]);
   useEffect(() => setCliDraft(cliPath), [cliPath]);
-  // 自定义启动命令变更 → 存盘后重拉快照（主进程探测缓存按入口 keying，自动重探）。
+
+  /** 能力探针：只在用户点「检测支持」时跑；主进程 5min 缓存，按钮 force 重测。 */
+  const runProbe = async (force: boolean): Promise<void> => {
+    const seq = ++probeSeq.current;
+    setProbing(true);
+    try {
+      const fn = typeof window !== 'undefined' ? window.cyberslots?.claudeSkillProposalsProbe : undefined;
+      if (typeof fn !== 'function') {
+        if (seq === probeSeq.current) setProbe({ supported: null, envState: 'unset', error: 'probe channel unavailable' });
+        return;
+      }
+      const res = await fn(force);
+      if (seq === probeSeq.current) setProbe(res ?? { supported: null, envState: 'unset', error: 'no response' });
+    } catch (e) {
+      if (seq === probeSeq.current) {
+        setProbe({ supported: null, envState: 'unset', error: e instanceof Error ? e.message : String(e) });
+      }
+    } finally {
+      if (seq === probeSeq.current) setProbing(false);
+    }
+  };
+  // 探针只在用户点「检测支持」时跑：打开设置页不应真实 spawn CLI / 加载用户 MCP/hooks。
+
+  // 自定义启动命令变更 → 存盘后重拉快照（入口变化会作废旧探针结论，需重新检测）。
   const saveCliPath = (): void => {
     const next = cliDraft.trim();
     if (next === cliPath) return;
     void saveSettings({ claudeCliPath: next }).then(() => void refreshEngineConfigs(true));
   };
+  const envState = probe?.envState ?? 'unset';
+  // 关闭永远可点；开启要求探针确认支持，且用户环境不是显式 off / remote 空值。
+  const canTurnOn = probe?.supported === true && envState !== 'off' && envState !== 'remote-empty';
+  const canToggle = !probing && (skillProposals || canTurnOn);
+  const probeLabel = probing
+    ? t('clSkillProposalsProbing')
+    : !probe
+      ? t('clSkillProposalsNotChecked')
+      : probe.supported === true
+        ? t('clSkillProposalsSupported')
+        : probe.supported === false
+          ? t('clSkillProposalsUnsupported')
+          : t('clSkillProposalsUnknown');
+  const envHint =
+    envState === 'on'
+      ? t('clSkillProposalsEnvOn')
+      : envState === 'off'
+        ? t('clSkillProposalsEnvOff')
+        : envState === 'incomplete'
+          ? t('clSkillProposalsEnvIncomplete')
+          : envState === 'remote-empty'
+            ? t('clSkillProposalsEnvRemoteEmpty')
+            : null;
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
@@ -3858,6 +3916,38 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
               onBlur={() => mcpDraft !== mcpConfig && void saveSettings({ claudeMcpConfig: mcpDraft.trim() })}
               className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
             />
+          </div>
+          {/* ProposeSkills：上游 opt-in 能力；应用开关只在 spawn 时注入受控 env，
+              不写 ~/.claude。能力必须先经探针确认，未确认/不支持时开关禁用。 */}
+          <div className="flex items-center gap-2 pt-1">
+            <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('clSkillProposals')}</span>
+            <Toggle
+              checked={skillProposals}
+              onChange={(v) => void saveSettings({ claudeSkillProposals: v })}
+              disabled={!canToggle}
+            />
+            <button
+              type="button"
+              onClick={() => void runProbe(true)}
+              disabled={probing}
+              className="rounded-md px-1.5 py-0.5 text-[10.5px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
+            >
+              {probing ? t('clSkillProposalsProbing') : t('clSkillProposalsProbe')}
+            </button>
+            <span
+              className={`min-w-0 flex-1 truncate text-[10px] ${
+                probe?.supported === true ? 'text-ok' : probe?.supported === false ? 'text-warn' : 'text-ink-faint'
+              }`}
+            >
+              {probeLabel}
+            </span>
+          </div>
+          <div className="pl-[88px] text-[10.5px] leading-4 text-ink-faint">
+            {t('clSkillProposalsDesc')}
+            {envHint && <span className="block text-warn">{envHint}</span>}
+            {probe?.error && (
+              <span className="block break-words text-err">{t('clSkillProposalsProbeError', { msg: probe.error })}</span>
+            )}
           </div>
         </div>
       )}

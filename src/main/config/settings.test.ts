@@ -624,3 +624,18 @@ describe('引擎正名 omp-rpc → omp 迁移（幂等）', () => {
     expect(new SettingsStore(dir).get().race.roles.racerA!.engine).toBe('omp');
   });
 });
+
+describe('claudeSkillProposals 消毒', () => {
+  it('默认 false；true/false 保留；非布尔回退 false', () => {
+    expect(storeWith(undefined).get().claudeSkillProposals).toBe(false);
+    expect(storeWith({ claudeSkillProposals: true }).get().claudeSkillProposals).toBe(true);
+    expect(storeWith({ claudeSkillProposals: false }).get().claudeSkillProposals).toBe(false);
+    expect(storeWith({ claudeSkillProposals: 'yes' }).get().claudeSkillProposals).toBe(false);
+  });
+
+  it('set() 通道：布尔保留；非布尔回退 false', () => {
+    const store = storeWith(undefined);
+    expect(store.set({ claudeSkillProposals: true }).claudeSkillProposals).toBe(true);
+    expect(store.set({ claudeSkillProposals: 'yes' as never }).claudeSkillProposals).toBe(false);
+  });
+});

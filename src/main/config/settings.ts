@@ -634,6 +634,7 @@ const DEFAULTS: AppSettings = {
   subagentRoles: {},
 
   workspaceAutoTrust: false,
+  claudeSkillProposals: false,
   dshEnabled: false,
   dshCliPath: '',
   dshSourceDir: '',
@@ -1117,6 +1118,8 @@ function migrate(stored: Record<string, unknown>): AppSettings {
 
     claudeMcpConfig: typeof s.claudeMcpConfig === 'string' ? s.claudeMcpConfig : DEFAULTS.claudeMcpConfig,
     claudeCliPath: typeof s.claudeCliPath === 'string' ? s.claudeCliPath : DEFAULTS.claudeCliPath,
+    claudeSkillProposals:
+      typeof s.claudeSkillProposals === 'boolean' ? s.claudeSkillProposals : DEFAULTS.claudeSkillProposals,
     dshEnabled: typeof s.dshEnabled === 'boolean' ? s.dshEnabled : DEFAULTS.dshEnabled,
     dshCliPath: typeof s.dshCliPath === 'string' ? s.dshCliPath : DEFAULTS.dshCliPath,
     dshSourceDir: typeof s.dshSourceDir === 'string' ? s.dshSourceDir : DEFAULTS.dshSourceDir,
@@ -1422,6 +1425,10 @@ export class SettingsStore {
     const clean: Partial<AppSettings> = { ...patch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
     if (patch.motionPack !== undefined) clean.motionPack = sanitizeMotionPack(patch.motionPack);
+    if (patch.claudeSkillProposals !== undefined) {
+      // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。
+      clean.claudeSkillProposals = typeof patch.claudeSkillProposals === 'boolean' ? patch.claudeSkillProposals : false;
+    }
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
       if (patch.subagentRoles !== undefined) {
         // 逐引擎合并（先合并再 sanitize：sanitize 会丢空数组键，之后就分不清

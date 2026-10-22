@@ -213,6 +213,8 @@ export const IPC = {
   holidayCalendarStatus: 'pricing:holiday-status',
   holidayCalendarRefresh: 'pricing:holiday-refresh',
   engineConfigsGet: 'engine-configs:get',
+  /** Claude ProposeSkills 能力探针（设置页开关用；只读、带缓存）。 */
+  claudeSkillProposalsProbe: 'engine-configs:claude-skill-proposals-probe',
   /** 引擎 CLI 版本检测（current + registry latest + 锚定路径 + 可升级判定）。 */
   engineCliVersionsGet: 'engine-cli:versions-get',
   /** 引擎 CLI 一键升级（忙闸 + 停引擎 + npm 锚定安装 + 版本校验）。 */
@@ -1589,6 +1591,16 @@ export interface HtmlPreviewActionResult {
   error?: string;
 }
 
+/** Claude ProposeSkills 能力探针结果（设置页开关用；只读、带缓存）。 */
+export interface ClaudeSkillProposalsProbeResult {
+  /** true = init.tools 含 propose_skills；false = 明确不含；null = 无法确认。 */
+  supported: boolean | null;
+  /** 用户环境（进程 env ∪ ~/.claude/settings.json env）的显式状态。 */
+  envState: 'on' | 'off' | 'unset' | 'incomplete' | 'remote-empty';
+  /** 探测失败原因（supported=null 时）。 */
+  error?: string;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1829,6 +1841,8 @@ export interface CyberSlotsApi {
   /** CLI 配置只读快照（~/.kimi-code、~/.codex 及各引擎 CLI 探测）。
    *  force = 跳过主进程短 TTL 缓存；选择器展开等非显式场景不传。 */
   engineConfigsGet(force?: boolean): Promise<EngineConfigsSnapshot>;
+  /** Claude ProposeSkills 能力探针（force = 跳过缓存重新检测；设置页开关用）。 */
+  claudeSkillProposalsProbe(force?: boolean): Promise<ClaudeSkillProposalsProbeResult>;
   /** 引擎 CLI 版本检测：逐引擎 current/latest/状态/锚定路径/可升级判定。
    *  force = 跳过 registry 短 TTL 缓存（显式「检查更新」）。 */
   engineCliVersionsGet(force?: boolean): Promise<EngineCliVersionsSnapshot>;

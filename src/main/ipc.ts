@@ -37,6 +37,7 @@ import type { RaceManager } from './race/RaceManager';
 import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs, invalidateEngineConfigVersionCache } from './config/engineConfigs';
+import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelQueuedEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener } from './engine/engineCliUpdate';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
@@ -590,6 +591,11 @@ export function registerIpc(
   handle(IPC.engineConfigsGet, (_e, force?: boolean) => {
     const s = settings.get();
     return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir });
+  });
+  // Claude ProposeSkills 能力探针（设置页开关用；5min 缓存，force = 重新检测）。
+  handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) => {
+    const s = settings.get();
+    return probeClaudeSkillProposals(s.claudeCliPath, !!force, s.engineDefaults?.claude?.modelId);
   });
   // 引擎 CLI 版本检测：current 复用 engineConfigs 快照（10s TTL，选择器高频路径），
   // latest 走 engineCliUpdate 自己的 registry 缓存（10min TTL，force = 显式「检查更新」）。

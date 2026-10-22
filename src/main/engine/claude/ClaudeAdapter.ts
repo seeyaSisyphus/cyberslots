@@ -285,6 +285,9 @@ export interface ClaudeAdapterOptions {
   /** 引擎内置代理的同名接管启用集（settings.builtinAgentTakeovers）：把来源角色的
    *  定义与模型顶到引擎原生 agent 名上注册（见 ENGINE_BUILTIN_AGENTS[*].takeover）。 */
   builtinAgentTakeovers?: string[];
+  /** 允许 Claude 在会话中提议技能（settings.claudeSkillProposals）：spawn 时
+   *  经受控 env 注入 ProposeSkills 开关；仅对新会话/应用重启生效（已有 adapter 不热切）。 */
+  skillProposals?: boolean;
 
   cliEntry?: string;
   /** 多根工作区的其余根目录 → --add-dir 放行（首个根是进程 cwd）。 */
@@ -364,6 +367,8 @@ export class ClaudeAdapter implements EngineAdapter {
   private builtinSwitches: string[] = [];
   /** 引擎内置代理的同名接管启用集（initialize.agents 里改用原生 agent 名注册）。 */
   private takeovers: string[] = [];
+  /** 设置页 ProposeSkills 开关（spawn 时注入受控 env；仅新进程生效）。 */
+  private skillProposals = false;
   private pendingAgentsKey: string | undefined;
   private appliedAgentsKey: string | undefined;
   /** 待确认的 agents initialize 请求 id；超时按 fire-and-forget 收敛。 */
@@ -768,6 +773,7 @@ export class ClaudeAdapter implements EngineAdapter {
       this.subagentDefs = opts.subagentRoles ?? [];
       this.builtinSwitches = [...(opts.builtinAgentSwitches ?? [])].sort();
       this.takeovers = [...(opts.builtinAgentTakeovers ?? [])].sort();
+      this.skillProposals = opts.skillProposals === true;
       this.appliedAgentsKey = this.subagentDefs.length || this.builtinSwitches.length ? undefined : '';
       // 全局 env 覆盖逐角色配置的冲突检测：settings.env 优先级高于进程 env，
       // 与 CLI 实际解析顺序一致。truthy 即生效，不在此处假设 'inherit' 例外。
@@ -935,7 +941,7 @@ export class ClaudeAdapter implements EngineAdapter {
       shell: spec.shell ?? false,
       // 内置代理开关最后合入（见 claudeSpawnEnvWithBuiltinSwitches）：只覆盖台账登记的
       // 受控变量（用户自己配的同名变量在 settings.json 里仍由 CLI 后读、优先级更高）。
-      env: claudeSpawnEnvWithBuiltinSwitches(spec, this.builtinSwitches),
+      env: claudeSpawnEnvWithBuiltinSwitches(spec, this.builtinSwitches, this.skillProposals),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     }) as ChildProcessWithoutNullStreams;

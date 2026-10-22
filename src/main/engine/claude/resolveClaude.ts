@@ -106,14 +106,17 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
  *   ③ **不继承** `CLAUDECODE` / `CLAUDE_CODE_CHILD_SESSION`（检测到这两个继承标记
  *      就视为「本进程是别人的子会话」，工具关闭）。
  *
- *  v1 **不默认开启**（不替用户写 ①② 任何一个变量）——只在用户显式设置 ① 时做
- *  受控透传：把 ① / ② 的值复制进 spawn env（CLI 构建工具注册表时读的是进程 env，
- *  settings.json 的 env 段此时尚未生效，2.1.296 探针实测），并把 ③ 的两个继承
- *  标记从 spawn env 剥掉。② 仍须用户自行配置（本应用绝不伪造远端环境身份）。
- *  能力是否真的出现，必须经受控探针确认（观察 `system/init.tools` 是否含
- *  `ProposeSkills`），不得默认外推。 */
-const SKILL_PROPOSALS_ENV = 'CLAUDE_CODE_SKILL_PROPOSALS';
-const REMOTE_ENV_TYPE_ENV = 'CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE';
+ *  默认关闭。两个显式入口：
+ *   - 用户自己设置 ①（进程 env 或 ~/.claude/settings.json 的 env 段）：保持旧透传语义，
+ *     ② 仍须用户自行配置；
+ *   - 应用设置 `claudeSkillProposals=true`：应用替用户注入 ①=1 与 ②=local（用户已显式
+ *     设置则尊重用户值），并剥掉 ③ 的继承标记。
+ *  用户显式 ①=0/false/off 永远优先于应用设置，应用不覆盖。CLI 构建工具注册表时读的是
+ *  进程 env，settings.json 的 env 段此时尚未生效（2.1.296 探针实测），所以必须复制进
+ *  spawn env。能力是否真的出现，仍须经受控探针确认（`system/init.tools` 是否含
+ *  `propose_skills`），不得默认外推。 */
+export const SKILL_PROPOSALS_ENV = 'CLAUDE_CODE_SKILL_PROPOSALS';
+export const REMOTE_ENV_TYPE_ENV = 'CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE';
 const INHERITED_CLAUDE_MARKERS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION'] as const;
 
 /** 环境开关的真值判定（空串 / 0 / false / off / no = 关闭；其余非空 = 开启）。 */
@@ -123,25 +126,56 @@ function envSwitchOn(value: string | undefined): boolean {
   return v !== '' && v !== '0' && v !== 'false' && v !== 'off' && v !== 'no';
 }
 
+/** 大小写不敏感删除 env 键（spawnEnv 继承自 process.env，可能是小写键）。 */
+function deleteEnvKey(env: NodeJS.ProcessEnv, key: string): void {
+  const lower = key.toLowerCase();
+  for (const k of Object.keys(env)) {
+    if (k.toLowerCase() === lower) delete env[k];
+  }
+}
+
+/** 供探针/状态 UI 复用的同一套读取与真值谓词（契约 450：单一真源）。 */
+export function pickSkillProposalEnv(env: Record<string, string | undefined>): string | undefined {
+  return pickEnv(env, SKILL_PROPOSALS_ENV);
+}
+
+export function isSkillProposalEnvOn(value: string | undefined): boolean {
+  return envSwitchOn(value);
+}
+
+export function pickRemoteEnvironmentType(env: Record<string, string | undefined>): string | undefined {
+  return pickEnv(env, REMOTE_ENV_TYPE_ENV);
+}
+
 /** 受控透传（纯函数，便于单测）：`effectiveEnv` 是「进程 env ∪ ~/.claude/settings.json
- *  的 env 段」（与 CLI 的生效顺序同源）。仅在用户显式开启开关时，把 ① / ② 的值
- *  复制进 `spawnEnv` 并剥掉继承标记；未开启时**一个变量都不碰**。
+ *  的 env 段」（与 CLI 的生效顺序同源）。
  *
- *  为什么必须复制而不是只依赖 settings.json：2.1.296 探针实测，只把
- *  `CLAUDE_CODE_SKILL_PROPOSALS=1` 写在 settings.json 的 env 段时，`init.tools`
- *  仍没有 `propose_skills`；把两个变量放进**进程 env** 后才出现。CLI 构建工具
- *  注册表早于 settings env 生效，所以这里做一次显式透传。
+ *  优先级：用户显式关闭 > 用户显式开启 > 应用设置开启 > 默认关闭。
+ *  - 用户显式 ①=0/false/off：原样返回，应用开关不覆盖；
+ *  - 用户显式 ① 开启：复制用户值；`settingEnabled` 时缺 ② 补 `local`，否则保持旧语义；
+ *  - 用户未设 ① 且 `settingEnabled`：注入 ①=1 + ②=local（用户已设 ② 则尊重用户值）；
+ *  - 其余：一个变量都不碰。
  *
  *  返回同一个对象（就地修改）——调用方只在 spawn env 副本上操作。 */
 export function applyClaudeSkillProposalPassthrough(
   spawnEnv: NodeJS.ProcessEnv,
   effectiveEnv: Record<string, string | undefined>,
+  settingEnabled = false,
 ): NodeJS.ProcessEnv {
   const proposalSwitch = pickEnv(effectiveEnv, SKILL_PROPOSALS_ENV);
-  if (proposalSwitch === undefined || !envSwitchOn(proposalSwitch)) return spawnEnv;
-  spawnEnv[SKILL_PROPOSALS_ENV] = proposalSwitch;
+  const userExplicit = proposalSwitch !== undefined;
+  // 用户显式关闭优先于应用设置：必须把 spawnEnv 里继承的同名键也删掉，
+  // 否则 process.env 的 1 会继续被 CLI 看到（settings env 对该变量不生效）。
+  if (userExplicit && !envSwitchOn(proposalSwitch)) {
+    deleteEnvKey(spawnEnv, SKILL_PROPOSALS_ENV);
+    return spawnEnv;
+  }
+  const enabled = (userExplicit && envSwitchOn(proposalSwitch)) || (!userExplicit && settingEnabled);
+  if (!enabled) return spawnEnv;
+  spawnEnv[SKILL_PROPOSALS_ENV] = userExplicit ? (proposalSwitch ?? '1') : '1';
   const remoteType = pickEnv(effectiveEnv, REMOTE_ENV_TYPE_ENV);
   if (remoteType && remoteType.trim()) spawnEnv[REMOTE_ENV_TYPE_ENV] = remoteType;
+  else if (settingEnabled) spawnEnv[REMOTE_ENV_TYPE_ENV] = 'local';
   for (const key of INHERITED_CLAUDE_MARKERS) delete spawnEnv[key];
   return spawnEnv;
 }
@@ -149,13 +183,13 @@ export function applyClaudeSkillProposalPassthrough(
 /** Env for spawned claude processes.
  *  用自带 Node 跑 cli.js 时需 ELECTRON_RUN_AS_NODE=1；PATH shim/native 模式
  *  跑的是独立进程（系统 Node / 原生二进制），不设该变量以免污染其子进程环境。 */
-export function claudeSpawnEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
+export function claudeSpawnEnv(spec: SpawnSpec, skillProposalsEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (spec.command === process.execPath) env.ELECTRON_RUN_AS_NODE = '1';
   else delete env.ELECTRON_RUN_AS_NODE;
-  // ProposeSkills 受控透传（见上方常量注释）：只在用户显式开启时剥继承标记。
+  // ProposeSkills 受控透传（见上方常量注释）：用户显式 env 优先，应用设置兜底。
   // readClaudeEnv() 合并 settings.json 的 env 段 —— 用户把开关写在那里也算显式设置。
-  applyClaudeSkillProposalPassthrough(env, readClaudeEnv());
+  applyClaudeSkillProposalPassthrough(env, readClaudeEnv(), skillProposalsEnabled);
   // 2.1.233 起 TaskCreate/Update/Get/List（+TodoWrite）在 Opus 4.8 / Sonnet 5 /
   // Fable 5 及更新模型上被官方移除（2.1.251 本机实测 init.tools 已无此族）——
   // 移除后 ClaudeAdapter 的 Task* → 计划面板投射在这些模型上静默失效。
@@ -173,8 +207,9 @@ export function claudeSpawnEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
 export function claudeSpawnEnvWithBuiltinSwitches(
   spec: SpawnSpec,
   switches: readonly string[] | undefined,
+  skillProposalsEnabled = false,
 ): NodeJS.ProcessEnv {
-  return { ...claudeSpawnEnv(spec), ...builtinAgentEnvOverrides('claude', switches) };
+  return { ...claudeSpawnEnv(spec, skillProposalsEnabled), ...builtinAgentEnvOverrides('claude', switches) };
 }
 
 /** 版本探测（缓存 / 失败 TTL / 入口变化作废 / 同步异步同源）收在共享件
@@ -316,25 +351,45 @@ function pickEnv(env: Record<string, string | undefined>, key: string): string |
  *  usageRows 里按行调用）。进程环境每次现读，保证运行期 env 变化即时生效。 */
 let claudeEnvCache: { mtimeMs: number; env: Record<string, string | undefined> } | undefined;
 
-/** 读 ~/.claude/settings.json 的 env 段（settings env 覆盖进程环境变量，与 CLI 自身生效顺序一致）。 */
-export function readClaudeEnv(): Record<string, string | undefined> {
-  let settingsEnv: Record<string, string | undefined> = {};
+/** 只读 ~/.claude/settings.json 的 env 段（不合并进程 env；探针按来源分流用）。 */
+export function readClaudeSettingsEnv(): Record<string, string | undefined> {
   try {
     const file = join(homedir(), '.claude', 'settings.json');
     const stat = statSync(file);
-    if (claudeEnvCache && claudeEnvCache.mtimeMs === stat.mtimeMs) {
-      settingsEnv = claudeEnvCache.env;
-    } else {
-      const raw = readFileSync(file, 'utf8');
-      // PowerShell 写的 settings.json 常带 UTF-8 BOM — JSON.parse 会直接报错，先剥掉。
-      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as { env?: Record<string, string | undefined> };
-      settingsEnv = parsed.env ?? {};
-      claudeEnvCache = { mtimeMs: stat.mtimeMs, env: settingsEnv };
-    }
+    if (claudeEnvCache && claudeEnvCache.mtimeMs === stat.mtimeMs) return claudeEnvCache.env;
+    const raw = readFileSync(file, 'utf8');
+    // PowerShell 写的 settings.json 常带 UTF-8 BOM — JSON.parse 会直接报错，先剥掉。
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as { env?: Record<string, string | undefined> };
+    const env = parsed.env ?? {};
+    claudeEnvCache = { mtimeMs: stat.mtimeMs, env };
+    return env;
   } catch {
-    /* 无 settings.json / 解析失败 → 仅进程环境 */
+    /* 无 settings.json / 解析失败 → 空 settings env */
+    return {};
   }
-  return { ...process.env, ...settingsEnv };
+}
+
+/** 合并进程 env 与 settings env：settings 优先，且大小写不敏感地压掉进程同名键。
+ *  否则 settings 写小写 `claude_code_skill_proposals: "0"`、进程有 uppercase 1 时，
+ *  `pickEnv` 的精确键会先命中进程 1，用户的显式关闭被吞掉。 */
+export function mergeClaudeEnv(
+  processEnv: Record<string, string | undefined>,
+  settingsEnv: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const merged: Record<string, string | undefined> = { ...processEnv };
+  for (const [key, value] of Object.entries(settingsEnv)) {
+    const lower = key.toLowerCase();
+    for (const existing of Object.keys(merged)) {
+      if (existing !== key && existing.toLowerCase() === lower) delete merged[existing];
+    }
+    merged[key] = value;
+  }
+  return merged;
+}
+
+/** 读 settings env 并合并进程 env（settings 优先，与 CLI 自身生效顺序一致）。 */
+export function readClaudeEnv(): Record<string, string | undefined> {
+  return mergeClaudeEnv(process.env, readClaudeSettingsEnv());
 }
 
 /** 自定义模型槽位实际模型 id：只取 ANTHROPIC_CUSTOM_MODEL_OPTION（NAME 仅用于展示，

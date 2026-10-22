@@ -184,6 +184,7 @@ const api: CyberSlotsApi = {
   holidayCalendarStatus: () => ipcRenderer.invoke(IPC.holidayCalendarStatus),
   holidayCalendarRefresh: () => ipcRenderer.invoke(IPC.holidayCalendarRefresh),
   engineConfigsGet: (force) => ipcRenderer.invoke(IPC.engineConfigsGet, force),
+  claudeSkillProposalsProbe: (force) => ipcRenderer.invoke(IPC.claudeSkillProposalsProbe, force),
   engineCliVersionsGet: (force) => ipcRenderer.invoke(IPC.engineCliVersionsGet, force),
   engineCliUpdate: (engine) => ipcRenderer.invoke(IPC.engineCliUpdate, engine),
   engineCliUpdateCancel: (engine) => ipcRenderer.invoke(IPC.engineCliUpdateCancel, engine),

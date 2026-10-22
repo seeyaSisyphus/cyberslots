@@ -9360,6 +9360,7 @@ export class SessionManager {
             // 引擎内置代理的引擎侧开关（进程级 env；空 = 照引擎原样，不注入任何变量）。
             builtinAgentSwitches: this.settings.get().builtinAgentSwitches,
             builtinAgentTakeovers: this.settings.get().builtinAgentTakeovers,
+            skillProposals: this.settings.get().claudeSkillProposals === true,
           // claude 原生分叉：首个 prompt 以 --fork-session 从此父 id 分支。
           forkFromSessionId: meta.forkPendingFromId,
           // 额外 MCP 服务器配置（可选；~/.claude MCP 仍自动加载）。browser/computer
