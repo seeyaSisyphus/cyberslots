@@ -5,9 +5,9 @@
  * 覆盖：
  *   · new：canonical SKILL.md → userData/skills/<name>/SKILL.md → 登记 settings
  *     → 按 targets 投影；同内容幂等（alreadySaved），同名不同内容明确拒绝；
- *   · improvement：target 必须已托管且 name===target，原子替换 SKILL.md、保留
- *     附件、更新 description 与目录 contentHash；
- *   · 拒绝面：skillManager=off / 非法提案 / 未托管 target / name≠target；
+ *   · improvement：target 必须是托管技能或发现技能（name 仅展示、可与 target
+ *     不同）；托管目标原子替换 SKILL.md、发现技能就地替换，均保留附件；
+ *   · 拒绝面：skillManager=off / 非法提案 / 不可见 target / stale-target；
  *   · 投影冲突与部分成功必须结构化逐 target 回报（不把部分成功当成功）；
  *   · 默认目标 = claude，渲染层传入的 targets 只做白名单归一。
  *
@@ -25,7 +25,7 @@ import type { SkillProposalItem } from '@shared/skillProposal';
 import { rebuildSkillMd } from '@shared/skillProposal';
 
 import type { SettingsStore } from '../config/settings';
-import { SkillService } from './skillService';
+import { getSharedSkillService, SkillService } from './skillService';
 import { managedSkillsRoot } from './skillStore';
 
 const state = vi.hoisted(() => ({ dir: '', home: '', slashItems: [] as SlashItem[] }));
@@ -93,15 +93,22 @@ function makeProposal(overrides: Partial<SkillProposalItem> = {}): SkillProposal
 function save(
   proposal: SkillProposalItem,
   targets: string[] = ['claude'],
-  extra: { cwd?: string; engine?: 'claude'; extraRoots?: string[] } = {},
+  extra: {
+    cwd?: string;
+    engine?: 'claude';
+    extraRoots?: string[];
+    sessionId?: string;
+    messageId?: string;
+  } = {},
 ) {
+  const { sessionId = 'session-1', messageId = 'message-1', ...rest } = extra;
   return service.saveProposal({
-    sessionId: 'session-1',
-    messageId: 'message-1',
+    sessionId,
+    messageId,
     index: 0,
     targets: targets as never,
     proposal,
-    ...extra,
+    ...rest,
   });
 }
 
@@ -546,5 +553,245 @@ describe('saveProposal — 拒绝面与投影结果', () => {
     );
     expect(existsSync(claudeSkillDir('review-loop'))).toBe(true);
     expect(readFileSync(join(foreign, 'user-file.txt'), 'utf8')).toBe('mine');
+  });
+});
+
+describe('proposalStatus — 主进程权威状态', () => {
+  function status(
+    proposal: SkillProposalItem,
+    extra: {
+      cwd?: string;
+      engine?: 'claude';
+      extraRoots?: string[];
+      index?: number;
+      sessionId?: string;
+      messageId?: string;
+    } = {},
+  ) {
+    const { cwd, engine, extraRoots, index = 0, sessionId = 'session-1', messageId = 'message-1' } = extra;
+    return service.proposalStatus({
+      sessionId,
+      messageId,
+      index,
+      proposal,
+      cwd,
+      engine,
+      extraRoots,
+    });
+  }
+
+  it('new：无同名条目 ready；保存后 saved（带回执 savedAt）；同名不同内容 conflict-name', async () => {
+    const ready = await status(makeProposal());
+    expect(ready).toMatchObject({ state: 'ready', target: { kind: 'managed', name: 'review-loop' } });
+
+    expect((await save(makeProposal())).ok).toBe(true);
+    const saved = await status(makeProposal());
+    expect(saved).toMatchObject({ state: 'saved', currentHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    if (saved.state === 'saved') expect(saved.savedAt).toBeTypeOf('number');
+
+    const conflict = await status(makeProposal({ skillMd: '# Different\n' }));
+    expect(conflict).toMatchObject({ state: 'conflict', code: 'conflict-name' });
+  });
+
+  it('托管 improvement：ready → saved → 外部改写后 drifted；canonical name 取 target', async () => {
+    expect((await save(makeProposal())).ok).toBe(true);
+    const messageId = 'message-improvement';
+    const improvement = makeProposal({
+      kind: 'improvement',
+      target: 'review-loop',
+      name: 'Display Name',
+      description: 'v2',
+      skillMd: '# v2\n',
+    });
+    const ready = await status(improvement, { messageId });
+    expect(ready.state).toBe('ready');
+    if (ready.state !== 'ready') return;
+    expect(ready.target).toMatchObject({ kind: 'managed', name: 'review-loop' });
+
+    const res = await save(improvement, ['claude'], { messageId });
+    expect(res.ok).toBe(true);
+    const saved = await status(improvement, { messageId });
+    expect(saved.state).toBe('saved');
+    expect(readFileSync(join(managedDir('review-loop'), 'SKILL.md'), 'utf8')).toContain('name: review-loop');
+
+    writeFileSync(
+      join(managedDir('review-loop'), 'SKILL.md'),
+      '---\nname: review-loop\ndescription: v2\n---\n\n# edited\n',
+    );
+    const drifted = await status(improvement, { messageId });
+    expect(drifted).toMatchObject({ state: 'drifted', reason: 'content-changed' });
+  });
+
+  it('expectedHash 不一致 → stale-target，不覆盖外部修改', async () => {
+    expect((await save(makeProposal())).ok).toBe(true);
+    const messageId = 'message-stale';
+    const improvement = makeProposal({
+      kind: 'improvement',
+      target: 'review-loop',
+      description: 'v2',
+      skillMd: '# v2\n',
+    });
+    const ready = await status(improvement, { messageId });
+    expect(ready.state).toBe('ready');
+    if (ready.state !== 'ready') return;
+    const oldHash = ready.currentHash;
+    writeFileSync(
+      join(managedDir('review-loop'), 'SKILL.md'),
+      '---\nname: review-loop\ndescription: v2\n---\n\n# external\n',
+    );
+
+    const stale = await service.saveProposal({
+      sessionId: 'session-1',
+      messageId,
+      index: 0,
+      targets: ['claude'],
+      proposal: improvement,
+      expectedHash: oldHash,
+    });
+    expect(stale.ok).toBe(false);
+    if (stale.ok) return;
+    expect(stale.code).toBe('stale-target');
+  });
+
+  it('发现技能 improvement：ready → saved → 外部改写后 drifted', async () => {
+    const cwd = join(dir, 'project');
+    const skillDir = join(cwd, '.claude', 'skills', 'doc-and-commit');
+    mkdirSync(skillDir, { recursive: true });
+    const file = join(skillDir, 'SKILL.md');
+    writeFileSync(file, '---\nname: doc-and-commit\ndescription: old\n---\n\nold\n');
+    state.slashItems = [
+      { name: 'doc-and-commit', description: 'old', kind: 'skill', scope: 'project', engine: 'claude', path: file },
+    ];
+    const improvement = makeProposal({
+      kind: 'improvement',
+      target: 'doc-and-commit',
+      name: 'doc-and-commit',
+      description: 'new',
+      skillMd: '# new\n',
+    });
+    const messageId = 'message-discovered';
+    const ready = await status(improvement, { cwd, engine: 'claude', messageId });
+    expect(ready).toMatchObject({
+      state: 'ready',
+      target: { kind: 'discovered', name: 'doc-and-commit', scope: 'project' },
+    });
+
+    const res = await save(improvement, ['claude'], { cwd, engine: 'claude', messageId });
+    expect(res.ok).toBe(true);
+    const saved = await status(improvement, { cwd, engine: 'claude', messageId });
+    expect(saved.state).toBe('saved');
+
+    writeFileSync(file, '---\nname: doc-and-commit\ndescription: new\n---\n\n# edited\n');
+    const drifted = await status(improvement, { cwd, engine: 'claude', messageId });
+    expect(drifted).toMatchObject({ state: 'drifted', reason: 'content-changed' });
+  });
+
+  it('批量查询：托管目标不扫目录；同根发现技能只扫一次；扫描失败只影响 discovered 项', async () => {
+    expect((await save(makeProposal())).ok).toBe(true);
+    const cwd = join(dir, 'project');
+    const skillDir = join(cwd, '.claude', 'skills', 'a');
+    mkdirSync(skillDir, { recursive: true });
+    const file = join(skillDir, 'SKILL.md');
+    writeFileSync(file, '---\nname: a\ndescription: old\n---\n\nold\n');
+    state.slashItems = [
+      { name: 'a', description: 'old', kind: 'skill', scope: 'project', engine: 'claude', path: file },
+    ];
+    const managed = makeProposal({
+      kind: 'improvement',
+      target: 'review-loop',
+      name: 'review-loop',
+      description: 'x',
+      skillMd: '# x\n',
+    });
+    const a = makeProposal({ kind: 'improvement', target: 'a', name: 'a', description: 'x', skillMd: '# x\n' });
+    const b = makeProposal({ kind: 'improvement', target: 'b', name: 'b', description: 'x', skillMd: '# x\n' });
+    const statuses = await service.proposalStatusBatch([
+      { sessionId: 's', messageId: 'm', index: 0, proposal: managed, cwd, engine: 'claude' },
+      { sessionId: 's', messageId: 'm', index: 1, proposal: a, cwd, engine: 'claude' },
+      { sessionId: 's', messageId: 'm', index: 2, proposal: b, cwd, engine: 'claude' },
+    ]);
+    expect(statuses[0]).toMatchObject({ state: 'ready', target: { kind: 'managed', name: 'review-loop' } });
+    expect(statuses[1]).toMatchObject({ state: 'ready' });
+    expect(statuses[2]).toMatchObject({ state: 'conflict', code: 'not-found' });
+    expect(listSlashItemsMock).toHaveBeenCalledTimes(1);
+
+    listSlashItemsMock.mockRejectedValueOnce(new Error('scan failed'));
+    const failed = await service.proposalStatusBatch([
+      { sessionId: 's', messageId: 'm', index: 0, proposal: managed, cwd, engine: 'claude' },
+      { sessionId: 's', messageId: 'm', index: 1, proposal: a, cwd, engine: 'claude' },
+    ]);
+    expect(failed[0]).toMatchObject({ state: 'ready', target: { kind: 'managed' } });
+    expect(failed[1]).toMatchObject({ state: 'unknown' });
+  });
+
+  it('托管目录缺 SKILL.md：状态 conflict target-missing，保存 not-managed（不进入 ready→失败循环）', async () => {
+    expect((await save(makeProposal())).ok).toBe(true);
+    rmSync(join(managedDir('review-loop'), 'SKILL.md'));
+    const improvement = makeProposal({
+      kind: 'improvement',
+      target: 'review-loop',
+      description: 'v2',
+      skillMd: '# v2\n',
+    });
+    const state = await status(improvement, { messageId: 'message-missing-skillmd' });
+    expect(state).toMatchObject({ state: 'conflict', code: 'target-missing' });
+    const res = await save(improvement, ['claude'], { messageId: 'message-missing-skillmd' });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.code).toBe('not-managed');
+  });
+
+  it('new 同名孤儿目录：同内容状态 ready（卡片可触发 adopt），保存后 saved', async () => {
+    const name = 'orphan-skill';
+    const dir = managedDir(name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), rebuildSkillMd(name, 'Iterate until clean', makeProposal().skillMd));
+    const proposal = makeProposal({ name });
+    const state = await status(proposal, { messageId: 'message-orphan' });
+    expect(state).toMatchObject({ state: 'ready' });
+    const res = await save(proposal, ['claude'], { messageId: 'message-orphan' });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.alreadySaved).toBe(true);
+    expect(settings.get().skills.map((s) => s.name)).toContain(name);
+    const after = await status(proposal, { messageId: 'message-orphan' });
+    expect(after).toMatchObject({ state: 'saved' });
+  });
+
+  it('new 同名孤儿目录内容不同：状态 conflict-name，保存拒绝', async () => {
+    const name = 'orphan-conflict';
+    const dir = managedDir(name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), '---\nname: orphan-conflict\ndescription: old\n---\n\nold\n');
+    const proposal = makeProposal({ name });
+    const state = await status(proposal, { messageId: 'message-orphan-conflict' });
+    expect(state).toMatchObject({ state: 'conflict', code: 'conflict-name' });
+    const res = await save(proposal, ['claude'], { messageId: 'message-orphan-conflict' });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.code).toBe('conflict-name');
+  });
+
+  it('并发保存同一提案：第二个 alreadySaved，不重复写', async () => {
+    expect((await save(makeProposal())).ok).toBe(true);
+    const improvement = makeProposal({
+      kind: 'improvement',
+      target: 'review-loop',
+      description: 'v2',
+      skillMd: '# v2\n',
+    });
+    const [first, second] = await Promise.all([save(improvement), save(improvement)]);
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.alreadySaved).toBe(true);
+  });
+
+  it('getSharedSkillService 按 settings 实例复用；不同 settings 隔离', () => {
+    const a = getSharedSkillService(settings as unknown as SettingsStore);
+    const b = getSharedSkillService(settings as unknown as SettingsStore);
+    expect(a).toBe(b);
+    const other = new FakeSettings();
+    expect(getSharedSkillService(other as unknown as SettingsStore)).not.toBe(a);
   });
 });

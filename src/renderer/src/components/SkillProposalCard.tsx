@@ -19,10 +19,17 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Info, Lightbulb, Save, X } from 'lucide-react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Info, Lightbulb, RefreshCw, Save, X } from 'lucide-react';
 
 import { SKILL_TARGET_IDS } from '@shared/extensionRegistry';
-import type { SkillProposalSaveRequest, SkillProposalSaveResult } from '@shared/ipc';
+import type {
+  SkillProposalItemStatus,
+  SkillProposalSaveRequest,
+  SkillProposalSaveResult,
+  SkillProposalStatusRequest,
+  SkillProposalStatusResult,
+  SkillProposalTargetInfo,
+} from '@shared/ipc';
 import type { SkillProposalItem } from '@shared/skillProposal';
 import { rebuildSkillMd, splitSkillFrontmatter } from '@shared/skillProposal';
 import { ENGINE_LABELS } from '@shared/types';
@@ -53,6 +60,48 @@ function resolveSaveFn(): SkillProposalSaveFn | undefined {
   return typeof fn === 'function' ? fn.bind(api) : undefined;
 }
 
+type SkillProposalStatusFn = (
+  req: SkillProposalStatusRequest,
+) => Promise<SkillProposalStatusResult | undefined>;
+
+function resolveStatusFn(): SkillProposalStatusFn | undefined {
+  const api = typeof window !== 'undefined' ? window.cyberslots : undefined;
+  const fn = api?.skillProposalStatus;
+  return typeof fn === 'function' ? fn.bind(api) : undefined;
+}
+
+/** 状态查询兜底超时：网络盘/大项目扫描挂起时 fail-closed，不让按钮无限禁用。 */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('status query timeout')), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** 卡片本地 UI 态：主进程状态 + 查询期/查询失败/旧构建缺通道。 */
+type ItemUiState =
+  | { kind: 'loading' }
+  | { kind: 'unknown' }
+  | { kind: 'unavailable' }
+  | { kind: 'status'; status: SkillProposalItemStatus };
+
+/** 目标展示：托管显示技能名；发现技能显示项目/全局 + 技能名。 */
+function targetDisplay(t: ReturnType<typeof useT>, target: SkillProposalTargetInfo | undefined): string {
+  if (!target) return '';
+  if (target.kind === 'managed') return `${t('skillProposalScopeManaged')} · ${target.name}`;
+  const scope = target.scope === 'project' ? t('skillProposalScopeProject') : t('skillProposalScopeGlobal');
+  return `${scope} · ${target.name}`;
+}
+
 /** improvement 两击确认的窗口（超时回到单击态，避免「第二次点击」被无限挂起）。 */
 const ARM_TIMEOUT_MS = 4000;
 
@@ -69,6 +118,8 @@ function failureMessage(
   const code = res.ok ? undefined : res.code;
   if (code === 'conflict-name') return t('skillProposalConflictName');
   if (code === 'manager-off') return t('skillProposalManagerOff');
+  if (code === 'stale-target') return t('skillProposalStaleTarget');
+  if (code === 'not-writable') return t('skillProposalNotWritable');
   // 逐 target 明细只在失败结果里；conflict 带路径、error 带原因，全部如实展示。
   const failedTargets = (res.ok ? [] : (res.targets ?? []))
     .filter((r) => r.status === 'conflict' || r.status === 'error')
@@ -86,9 +137,14 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
   const [targets, setTargets] = useState<SkillTargetId[]>(['claude']);
   const [armed, setArmed] = useState<number | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
-  const [saved, setSaved] = useState<Set<number>>(() => new Set());
+  const [statuses, setStatuses] = useState<Map<number, ItemUiState>>(() => new Map());
+  const [rechecking, setRechecking] = useState(false);
+  const [recheckToken, setRecheckToken] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const armTimer = useRef<ReturnType<typeof setTimeout>>();
+  const statusSeq = useRef(0);
+  const mounted = useRef(true);
+  const busyRef = useRef<number | null>(null);
   /** 离场动画期间 detail 已置 null：留最后一帧内容防闪空。 */
   const lastDetail = useRef<number | null>(null);
   if (detail !== null) lastDetail.current = detail;
@@ -98,13 +154,144 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
   const failed = msg.status === 'failed';
   const canceled = msg.status === 'canceled';
   const saveFn = useMemo(resolveSaveFn, []);
+  const statusFn = useMemo(resolveStatusFn, []);
   /** 赛马角色会话（无人值守泳道）：桌面 RaceLane 复用 MessageList 渲染本卡，
    *  必须与手机端 / RPC 同策只读（主进程 IPC 另有权威 raceId 守卫）。 */
   const raceLane = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.raceId);
-  /** 只有终态成功才允许写盘：failed 说明 tool_result 是错误、内容不可信。 */
-  const canSave = !raceLane && msg.status === 'completed' && items.length > 0 && !!saveFn;
 
-  useEffect(() => () => clearTimeout(armTimer.current), []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      statusSeq.current += 1;
+      clearTimeout(armTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
+  // 状态/重查变化时清掉两击待确认，防止 drifted→ready 后单击直接保存。
+  useEffect(() => {
+    clearTimeout(armTimer.current);
+    setArmed(null);
+  }, [msg.status, recheckToken]);
+
+  // 状态查询：挂载 / 工具完成 / 手动重查 / 聚焦时触发。查询返回前按钮禁用。
+  useEffect(() => {
+    // 先失效所有在途查询：早退分支与保存中的新状态都不会被旧响应覆盖。
+    const seq = ++statusSeq.current;
+    if (busyRef.current !== null) return;
+    // 早退分支（items 清空 / 只读 / 未完成 / 旧通道）也要收掉在途 spinner。
+    setRechecking(false);
+    if (items.length === 0) {
+      setStatuses(new Map());
+      return;
+    }
+    if (raceLane) {
+      setStatuses(
+        new Map(
+          items.map((_, index) => [
+            index,
+            {
+              kind: 'status',
+              status: { index, state: 'unsupported', reason: 'race-lane', message: t('skillProposalReadOnly') },
+            } satisfies ItemUiState,
+          ]),
+        ),
+      );
+      return;
+    }
+    if (msg.status !== 'completed') {
+      setStatuses(
+        new Map(
+          items.map((_, index) => [
+            index,
+            {
+              kind: 'status',
+              status: { index, state: 'unsupported', reason: 'not-completed', message: t('skillProposalNotCompleted') },
+            } satisfies ItemUiState,
+          ]),
+        ),
+      );
+      return;
+    }
+    if (!statusFn) {
+      setStatuses(new Map(items.map((_, index) => [index, { kind: 'unavailable' } satisfies ItemUiState])));
+      return;
+    }
+    // recheck 保留已有终态，只把无状态项置 loading（避免每次聚焦闪一下）。
+    setStatuses((prev) => {
+      const next = new Map(prev);
+      for (let index = 0; index < items.length; index++) {
+        if (!next.has(index)) next.set(index, { kind: 'loading' });
+      }
+      return next;
+    });
+    setRechecking(true);
+    void (async () => {
+      try {
+        const res = await withTimeout(
+          statusFn({ sessionId, messageId: msg.id, indexes: items.map((_, index) => index) }),
+          15_000,
+        );
+        if (seq !== statusSeq.current) return;
+        if (!res || res.ok !== true) {
+          setStatuses(
+            new Map(items.map((_, index) => [index, { kind: 'unknown' } satisfies ItemUiState])),
+          );
+          return;
+        }
+        const next = new Map<number, ItemUiState>();
+        for (const item of res.items) next.set(item.index, { kind: 'status', status: item });
+        for (let index = 0; index < items.length; index++) {
+          if (!next.has(index)) next.set(index, { kind: 'unknown' });
+        }
+        setStatuses(next);
+      } catch {
+        if (seq === statusSeq.current) {
+          setStatuses(
+            new Map(items.map((_, index) => [index, { kind: 'unknown' } satisfies ItemUiState])),
+          );
+        }
+      } finally {
+        if (seq === statusSeq.current) setRechecking(false);
+      }
+    })();
+    // t 只用于本地 unsupported 文案，不参与重查（语言切换由渲染层直接更新标签）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, msg.id, msg.status, items.length, recheckToken, raceLane, statusFn]);
+
+  // 桌面窗口回到前台时重查（500ms 去抖，避免焦点/点击连续触发）。
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const bump = (): void => {
+      if (busyRef.current !== null) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => setRecheckToken((v) => v + 1), 500);
+    };
+    window.addEventListener('focus', bump);
+    return () => {
+      window.removeEventListener('focus', bump);
+      clearTimeout(timer);
+    };
+  }, []);
+
+  const recheck = (): void => setRecheckToken((v) => v + 1);
+
+  const uiStateOf = (index: number): ItemUiState => statuses.get(index) ?? { kind: 'loading' };
+  const statusOf = (index: number): SkillProposalItemStatus | undefined => {
+    const state = uiStateOf(index);
+    return state.kind === 'status' ? state.status : undefined;
+  };
+  const canSaveItem = (index: number): boolean => {
+    if (raceLane || msg.status !== 'completed' || !saveFn || busy !== null || rechecking) return false;
+    const state = statusOf(index);
+    if (!state) return false;
+    if (state.state === 'drifted') return items[index]?.kind === 'improvement';
+    return state.state === 'ready';
+  };
 
   const toggleTarget = (target: SkillTargetId): void => {
     setTargets((prev) => {
@@ -118,23 +305,58 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
 
   const doSave = async (index: number): Promise<void> => {
     const proposal = items[index];
-    if (!proposal || !canSave || !saveFn || busy !== null) return;
+    const status = statusOf(index);
+    if (!proposal || !status || !canSaveItem(index) || !saveFn) return;
+    if (status.state !== 'ready' && status.state !== 'drifted') return;
     setBusy(index);
+    statusSeq.current += 1;
     setError(null);
     try {
-      const res = await saveFn({ sessionId, messageId: msg.id, index, targets });
+      const expectedHash = proposal.kind === 'improvement' ? status.currentHash : undefined;
+      const res = await saveFn({
+        sessionId,
+        messageId: msg.id,
+        index,
+        targets,
+        ...(expectedHash ? { expectedHash } : {}),
+      });
       if (res?.ok === true) {
-        setSaved((prev) => new Set(prev).add(index));
+        const target: SkillProposalTargetInfo = res.inPlace
+          ? {
+              kind: 'discovered',
+              name: res.inPlace.name,
+              scope: res.inPlace.scope,
+              engine: res.inPlace.engine,
+              path: res.inPlace.path,
+            }
+          : status.target;
+        setStatuses((prev) =>
+          new Map(prev).set(index, {
+            kind: 'status',
+            status: {
+              index,
+              state: 'saved',
+              target,
+              currentHash: status.currentHash,
+              savedAt: Date.now(),
+            },
+          }),
+        );
         showToast({ message: t('skillProposalSaved'), kind: 'success' });
+        if (mounted.current) setTimeout(() => { if (mounted.current) setRecheckToken((v) => v + 1); }, 300);
         return;
       }
       const message = failureMessage(t, res);
       setError(message);
       showToast({ message, kind: 'error' });
+      setStatuses((prev) => new Map(prev).set(index, { kind: 'unknown' }));
+      if (mounted.current) setTimeout(() => setRecheckToken((v) => v + 1), 300);
     } catch (e) {
       const message = t('skillProposalSaveFailed', { msg: e instanceof Error ? e.message : String(e) });
       setError(message);
       showToast({ message, kind: 'error' });
+      setStatuses((prev) => new Map(prev).set(index, { kind: 'unknown' }));
+      if (mounted.current) setTimeout(() => setRecheckToken((v) => v + 1), 300);
     } finally {
       setBusy(null);
     }
@@ -143,7 +365,9 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
   /** improvement 覆盖既有技能：第一次点击进入待确认态，4s 内再点才执行。 */
   const onSaveClick = (index: number): void => {
     const proposal = items[index];
-    if (!proposal) return;
+    if (!proposal || !canSaveItem(index)) return;
+    const status = statusOf(index);
+    if (!status) return;
     if (proposal.kind === 'improvement' && armed !== index) {
       clearTimeout(armTimer.current);
       setArmed(index);
@@ -156,14 +380,101 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
   };
 
   const saveLabel = (proposal: SkillProposalItem, index: number): string => {
-    if (saved.has(index)) return t('skillProposalSaved');
     if (busy === index) return t('skillProposalSaving');
-    if (proposal.kind === 'improvement') {
+    const state = statusOf(index);
+    if (!state) return t('skillProposalSave');
+    if (state.state === 'saved') return t('skillProposalSaved');
+    if (state.state === 'drifted') {
+      const name = proposal.target ?? proposal.name;
+      return armed === index ? t('skillProposalConfirmOverwrite', { name }) : t('skillProposalSaveAgain', { name });
+    }
+    if (state.state === 'ready' && proposal.kind === 'improvement') {
       const name = proposal.target ?? proposal.name;
       return armed === index ? t('skillProposalConfirmOverwrite', { name }) : t('skillProposalOverwrite', { name });
     }
     return t('skillProposalSave');
   };
+
+  const statusHint = (index: number): { text: string; tone: 'muted' | 'warn' | 'err' } | null => {
+    const state = uiStateOf(index);
+    if (state.kind === 'loading') return { text: t('skillProposalChecking'), tone: 'muted' };
+    if (state.kind === 'unavailable') return { text: t('skillProposalStatusUnavailable'), tone: 'muted' };
+    if (state.kind === 'unknown') return { text: t('skillProposalStateUnknown'), tone: 'muted' };
+    const status = state.status;
+    if (status.state === 'saved') {
+      return { text: t('skillProposalSavedTo', { path: targetDisplay(t, status.target) }), tone: 'muted' };
+    }
+    if (status.state === 'drifted') return { text: t('skillProposalDriftWarning'), tone: 'warn' };
+    if (status.state === 'conflict') {
+      const text =
+        status.code === 'conflict-name'
+          ? t('skillProposalConflictName')
+          : status.code === 'managed-projection'
+            ? t('skillProposalManagedProjection')
+            : status.code === 'not-writable'
+              ? t('skillProposalNotWritable')
+              : status.code === 'not-found'
+                ? t('skillProposalNotFound')
+                : status.code === 'target-missing'
+                  ? t('skillProposalTargetMissing')
+                  : status.code === 'invalid-proposal'
+                    ? t('skillProposalInvalidProposal')
+                    : status.message;
+      return { text, tone: 'err' };
+    }
+    if (status.state === 'unsupported') {
+      const text =
+        status.reason === 'race-lane'
+          ? t('skillProposalReadOnly')
+          : status.reason === 'manager-off'
+            ? t('skillProposalManagerOff')
+            : status.reason === 'not-completed'
+              ? t('skillProposalNotCompleted')
+              : status.reason === 'tool-failed'
+                ? t('skillProposalFailed')
+                : status.reason === 'invalid-proposal'
+                  ? t('skillProposalInvalidProposal')
+                  : status.message;
+      return { text, tone: 'muted' };
+    }
+    if (status.state === 'unknown') return { text: t('skillProposalStateUnknown'), tone: 'muted' };
+    return null;
+  };
+
+  const headerChip = ((): { text: string; tone: 'ok' | 'warn' | 'muted' } | null => {
+    if (items.length === 0 || active || failed || canceled || raceLane) return null;
+    const states = items.map((_, index) => uiStateOf(index));
+    if (states.every((state) => state.kind === 'status' && state.status.state === 'saved')) {
+      return { text: t('skillProposalSaved'), tone: 'ok' };
+    }
+    if (
+      states.some(
+        (state) =>
+          state.kind === 'status' && (state.status.state === 'conflict' || state.status.state === 'drifted'),
+      )
+    ) {
+      return { text: t('skillProposalStateConflict'), tone: 'warn' };
+    }
+    if (states.some((state) => state.kind === 'status' && state.status.state === 'ready')) {
+      return { text: t('skillProposalStateReady'), tone: 'muted' };
+    }
+    if (states.some((state) => state.kind === 'loading')) {
+      return { text: t('skillProposalStateChecking'), tone: 'muted' };
+    }
+    if (states.some((state) => state.kind === 'unknown')) {
+      return { text: t('skillProposalStateUnknownChip'), tone: 'muted' };
+    }
+    if (states.some((state) => state.kind === 'unavailable')) {
+      return { text: t('skillProposalStatusUnavailable'), tone: 'muted' };
+    }
+    if (states.some((state) => state.kind === 'status' && state.status.state === 'unsupported')) {
+      return { text: t('skillProposalStateUnsupported'), tone: 'muted' };
+    }
+    if (states.some((state) => state.kind === 'status' && state.status.state === 'unknown')) {
+      return { text: t('skillProposalStateUnknownChip'), tone: 'muted' };
+    }
+    return null;
+  })();
 
   const shownIndex = detail ?? lastDetail.current;
   const detailProposal = shownIndex !== null ? items[shownIndex] : undefined;
@@ -171,6 +482,7 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
   // 的 SKILL.md 原文（name:/description:）当 Markdown 正文渲染，吞掉空正文提示。
   const detailBody = detailProposal ? splitSkillFrontmatter(detailProposal.skillMd).body.trim() : '';
   const detailSource = detailProposal ? rebuildSkillMd(detailProposal.name, detailProposal.description, detailProposal.skillMd) : '';
+  const detailHint = shownIndex !== null ? statusHint(shownIndex) : null;
 
   return (
     <div
@@ -197,9 +509,33 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
               {t('skillProposalCount', { n: items.length })}
             </span>
           )}
+          {headerChip && (
+            <span
+              className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] leading-[14px] ${
+                headerChip.tone === 'ok'
+                  ? 'bg-ok/10 text-ok'
+                  : headerChip.tone === 'warn'
+                    ? 'bg-warn/10 text-warn'
+                    : 'bg-bg-active/70 text-ink-faint'
+              }`}
+            >
+              {headerChip.text}
+            </span>
+          )}
           {failed && <span className="shrink-0 text-[10.5px] text-err">{t('skillProposalFailed')}</span>}
           {canceled && <span className="shrink-0 text-[10.5px] text-ink-faint">{t('skillProposalCanceled')}</span>}
         </button>
+        {!raceLane && msg.status === 'completed' && items.length > 0 && (
+          <button
+            type="button"
+            onClick={recheck}
+            disabled={rechecking || busy !== null}
+            aria-label={t('skillProposalRecheck')}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint hover:bg-bg-hover disabled:opacity-40"
+          >
+            <RefreshCw size={12} className={rechecking ? 'animate-spin' : ''} />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setOpen((v) => !v)}
@@ -218,7 +554,11 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
             </div>
           ) : (
             items.map((proposal, index) => {
-              const disabled = !canSave || busy !== null || saved.has(index);
+              const disabled = !canSaveItem(index);
+              const state = statusOf(index);
+              const hint = statusHint(index);
+              const toneClass =
+                hint?.tone === 'err' ? 'text-err' : hint?.tone === 'warn' ? 'text-warn' : 'text-ink-faint';
               return (
                 <div key={`${proposal.name}:${index}`} className="rounded-lg bg-bg-hover/40 px-2.5 py-2">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -271,15 +611,19 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
                         className={`flex shrink-0 items-center gap-1 self-center rounded-md px-1.5 py-0.5 text-[11px] leading-[16px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
                           armed === index
                             ? 'bg-warn/10 text-warn hover:bg-warn/20'
-                            : saved.has(index)
+                            : state?.state === 'saved'
                               ? 'text-ok'
-                              : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+                              : state?.state === 'drifted' || state?.state === 'conflict'
+                                ? 'text-warn'
+                                : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
                         }`}
                       >
                         {busy === index ? (
                           <BrandSpinner size={11} className="self-center" />
-                        ) : saved.has(index) ? (
+                        ) : state?.state === 'saved' ? (
                           <Check size={11} className="self-center" />
+                        ) : state?.state === 'drifted' || state?.state === 'conflict' ? (
+                          <AlertTriangle size={11} className="self-center" />
                         ) : (
                           <Save size={11} className="self-center" />
                         )}
@@ -288,6 +632,7 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
                     )}
                   </div>
                   <div className="mt-1 whitespace-pre-wrap break-words text-[11.5px] leading-[17px] text-ink-soft">{proposal.description}</div>
+                  {hint && <div className={`mt-0.5 whitespace-pre-wrap break-words text-[10.5px] leading-4 ${toneClass}`}>{hint.text}</div>}
                 </div>
               );
             })
@@ -302,7 +647,7 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
           {items.length > 0 && !raceLane && !saveFn && (
             <div className="text-[10.5px] leading-4 text-ink-faint">{t('skillProposalSaveUnavailable')}</div>
           )}
-          {items.length > 0 && !raceLane && saveFn && !canSave && !active && (
+          {items.length > 0 && !raceLane && saveFn && msg.status !== 'completed' && !active && (
             <div className="text-[10.5px] leading-4 text-ink-faint">{t('skillProposalSaveDisabled')}</div>
           )}
         </div>
@@ -416,7 +761,17 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
                       </button>
                     );
                   })}
-                  <span className="min-w-0 flex-1" />
+                  <span
+                    className={`min-w-0 flex-1 text-[10.5px] leading-4 ${
+                      detailHint?.tone === 'err'
+                        ? 'text-err'
+                        : detailHint?.tone === 'warn'
+                          ? 'text-warn'
+                          : 'text-ink-faint'
+                    }`}
+                  >
+                    {detailHint?.text ?? ''}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setDetail(null)}
@@ -427,15 +782,17 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
                   <button
                     type="button"
                     onClick={() => onSaveClick(shownIndex)}
-                    disabled={!canSave || busy !== null || saved.has(shownIndex)}
+                    disabled={!canSaveItem(shownIndex) || busy !== null}
                     className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40 ${
                       armed === shownIndex ? 'bg-warn' : 'bg-accent'
                     }`}
                   >
                     {busy === shownIndex ? (
                       <BrandSpinner size={12} className="self-center" />
-                    ) : saved.has(shownIndex) ? (
+                    ) : statusOf(shownIndex)?.state === 'saved' ? (
                       <Check size={12} className="self-center" />
+                    ) : statusOf(shownIndex)?.state === 'drifted' || statusOf(shownIndex)?.state === 'conflict' ? (
+                      <AlertTriangle size={12} className="self-center" />
                     ) : (
                       <Save size={12} className="self-center" />
                     )}

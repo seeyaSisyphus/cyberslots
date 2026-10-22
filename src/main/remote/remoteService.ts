@@ -245,8 +245,8 @@ export interface RemoteServiceDeps {
     computer?: ComputerService;
     /** 可选：手机端修改公开设置后的通知（桌面渲染层 settings 跟手，防旧快照整表写回）。 */
     onSettingsChanged?: (settings: AppSettings) => void;
-    /** 可选：技能管理器单例（skill.proposalSave 与桌面 IPC 共用同一入口；
-     *  缺省时 RpcHandler 按同一 settings 构造无状态门面，行为一致）。 */
+    /** 可选：技能管理器单例（skill.proposalSave/status 与桌面 IPC 共用同一入口；
+     *  缺省时 RpcHandler 回落到 getSharedSkillService(settings) 的同一实例）。 */
     skillService?: SkillService;
 }
 

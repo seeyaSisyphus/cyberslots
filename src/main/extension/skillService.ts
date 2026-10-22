@@ -29,7 +29,11 @@ import type {
   SkillInstallResult,
   SkillConflictAction,
   SkillOpResult,
+  SkillProposalConflictCode,
+  SkillProposalItemStatus,
+  SkillProposalSaveFailureCode,
   SkillProposalSaveResult,
+  SkillProposalTargetInfo,
   SkillProposalTargetOutcome,
   SkillStateItem,
   SlashItem,
@@ -57,22 +61,63 @@ import {
   replaceFileAtomic,
   replaceSkillMdAtomic,
 } from './skillStore';
+import { skillProposalReceiptKey, SkillProposalReceipts } from './skillProposalReceipts';
 import { defaultSkillTargetDir, project, projectionDrifted, unproject } from './skillProjector';
 
 function msgOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** 技能提案保存入口（IPC / 远程 RPC 共用）。
- *
- * `proposal` 必须来自主进程回读的权威消息（渲染层传入的正文不可信）；
- * 服务层仍会再做一次 `validateProposal` 兜底。 */
-export interface SkillProposalSaveInput {
+/** 路径身份比较：去尾分隔符、win32 大小写拉平（回执 targetPath 对账用）。 */
+function samePathLoose(a: string, b: string): boolean {
+  const norm = (p: string): string => {
+    const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' ? s.toLowerCase() : s;
+  };
+  return norm(a) === norm(b);
+}
+
+/** 一次请求内复用的技能扫描结果（批量状态查询只扫一次）。 */
+type SkillScan = { items: SlashItem[] } | { error: string };
+
+/** improvement 目标解析结果（save 与 status 共用）。 */
+type ImprovementResolution =
+  | {
+      kind: 'managed';
+      entry: ManagedSkillEntry;
+      dir: string;
+      name: string;
+      canonical: string;
+      currentHash?: string;
+    }
+  | {
+      kind: 'discovered';
+      item: SlashItem;
+      file: string;
+      name: string;
+      mode: number;
+      canonical: string;
+      currentHash?: string;
+    }
+  | {
+      error: {
+        code: SkillProposalSaveFailureCode;
+        reason:
+          | 'not-found'
+          | 'managed-projection'
+          | 'target-missing'
+          | 'not-writable'
+          | 'invalid-proposal'
+          | 'scan-error';
+        message: string;
+      };
+    };
+
+/** 状态查询入口（主进程只读；渲染层只传定位信息）。 */
+export interface SkillProposalStatusInput {
   sessionId: string;
   messageId: string;
   index: number;
-  /** 请求投影的目标；空 = 默认 claude。 */
-  targets: SkillTargetId[];
   proposal: SkillProposalItem;
   /** 会话工作目录（解析项目级发现技能用；'' = 纯聊天，仅全局技能）。 */
   cwd?: string;
@@ -80,6 +125,17 @@ export interface SkillProposalSaveInput {
   engine?: EngineId;
   /** 多根工作区的额外根（与 slashList 同源，避免额外根里的技能解析不到）。 */
   extraRoots?: string[];
+}
+
+/** 技能提案保存入口（IPC / 远程 RPC 共用）。
+ *
+ * `proposal` 必须来自主进程回读的权威消息（渲染层传入的正文不可信）；
+ * 服务层仍会再做一次 `validateProposal` 兜底。 */
+export interface SkillProposalSaveInput extends SkillProposalStatusInput {
+  /** 请求投影的目标；空 = 默认 claude。 */
+  targets: SkillTargetId[];
+  /** 状态查询返回的当前目标 hash；improvement 保存前复核（缺省 = 跳过）。 */
+  expectedHash?: string;
 }
 
 /** 目标归一化：只认已知目标、去重；空 = 默认 claude（不隐式全量投影）。 */
@@ -97,7 +153,27 @@ function enabledTargets(entry: ManagedSkillEntry): SkillTargetId[] {
 }
 
 export class SkillService {
-  constructor(private readonly settings: SettingsStore) {}
+  private receiptsStore?: SkillProposalReceipts;
+  /** 保存串行队列：双端并发保存同一提案时，第二个在锁内重解析并返回 alreadySaved。 */
+  private saveQueue: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly settings: SettingsStore,
+    receipts?: SkillProposalReceipts,
+  ) {
+    this.receiptsStore = receipts;
+  }
+
+  /** 回执 store 懒初始化：构造函数保持无 electron 副作用（测试可直接 new）。 */
+  private receipts(): SkillProposalReceipts {
+    return (this.receiptsStore ??= new SkillProposalReceipts(app.getPath('userData')));
+  }
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.saveQueue.catch(() => {}).then(fn);
+    this.saveQueue = run.catch(() => {});
+    return run;
+  }
 
   private root(): string {
     return managedSkillsRoot(app.getPath('userData'));
@@ -395,15 +471,19 @@ export class SkillService {
    *    `settings.skills` → 按 targets 投影（默认 claude）。同名且 SKILL.md 内容
    *    相同 = already-saved（幂等）；同名但内容不同 = conflict-name，v1 明确拒绝，
    *    不覆盖既有技能（指引用户去设置页处理）。
-   *  - improvement：target 必须已托管（**target 是保存身份**；name 仅展示，不要求
-   *    与 target 相同）；原子替换目标 SKILL.md（保留附件）→ 重算目录 contentHash
-   *    → 更新 description → 按 targets 投影。
+   *  - improvement：target 必须是托管技能或当前会话可见的项目/全局发现技能
+   *    （**target 是保存身份**；name 仅展示，不要求与 target 相同）；托管目标
+   *    原子替换 SKILL.md，发现技能就地原子替换；保留附件、更新 contentHash。
    *  - 投影冲突/部分成功如实返回逐 target 结果，**绝不把部分成功当成功**。
    *
    * 日志只记定位信息与结果（sessionId/messageId/index/name/kind/targets），
    * 不记 description / skillMd / evidence。
    */
   async saveProposal(input: SkillProposalSaveInput): Promise<SkillProposalSaveResult> {
+    return this.serialize(() => this.saveProposalSerialized(input));
+  }
+
+  private async saveProposalSerialized(input: SkillProposalSaveInput): Promise<SkillProposalSaveResult> {
     const { sessionId, messageId, index } = input;
     const logBase = { sessionId, messageId, index };
     try {
@@ -419,7 +499,7 @@ export class SkillService {
       const targets = normalizeSaveTargets(input.targets);
       const result =
         proposal.kind === 'new'
-          ? await this.saveNewProposal(proposal, targets, logBase)
+          ? await this.saveNewProposal(proposal, targets, logBase, input)
           : await this.saveImprovementProposal(proposal, targets, logBase, input);
       if (result.ok) {
         log.info('extension', 'skill proposal saved', {
@@ -449,6 +529,7 @@ export class SkillService {
     proposal: SkillProposalItem,
     targets: SkillTargetId[],
     logBase: { sessionId: string; messageId: string; index: number },
+    input: SkillProposalSaveInput,
   ): Promise<SkillProposalSaveResult> {
     const canonical = rebuildSkillMd(proposal.name, proposal.description, proposal.skillMd);
     // 与 improvement 查找/斜线菜单去重同口径（大小写不敏感）：否则 `Foo` 已存在时
@@ -457,7 +538,18 @@ export class SkillService {
     if (existing) {
       // 只有 SKILL.md 文件 hash 相同才算 already-saved；目录 hash 含附件，不能拿来判。
       const currentHash = await hashSkillMd(this.srcDir(existing));
-      if (currentHash && currentHash === hashSkillMdText(canonical)) {
+      if (!currentHash) {
+        return {
+          ok: false,
+          code: 'not-managed',
+          error: `托管技能「${existing.name}」缺少可读的 SKILL.md，请先在设置页重装`,
+        };
+      }
+      if (currentHash === hashSkillMdText(canonical)) {
+        this.receipts().record(skillProposalReceiptKey(input.sessionId, input.messageId, input.index), {
+          entryId: existing.id,
+          savedAt: Date.now(),
+        });
         const outcomes = await this.applyProposalTargets(existing.id, targets);
         return this.finishProposalOutcome(existing, outcomes, true);
       }
@@ -495,6 +587,10 @@ export class SkillService {
               projections: [],
             };
             this.settings.set({ skills: [...this.entries(), adopted] });
+            this.receipts().record(skillProposalReceiptKey(input.sessionId, input.messageId, input.index), {
+              entryId: adopted.id,
+              savedAt: Date.now(),
+            });
             const outcomes = await this.applyProposalTargets(adopted.id, targets);
             log.info('extension', 'skill proposal adopted orphaned managed dir', {
               ...logBase,
@@ -528,6 +624,10 @@ export class SkillService {
       await removeManagedDir(app.getPath('userData'), proposal.name).catch(() => {});
       throw err;
     }
+    this.receipts().record(skillProposalReceiptKey(input.sessionId, input.messageId, input.index), {
+      entryId: entry.id,
+      savedAt: Date.now(),
+    });
     const outcomes = await this.applyProposalTargets(entry.id, targets);
     return this.finishProposalOutcome(entry, outcomes, false);
   }
@@ -538,139 +638,345 @@ export class SkillService {
     logBase: { sessionId: string; messageId: string; index: number },
     input: SkillProposalSaveInput,
   ): Promise<SkillProposalSaveResult> {
-    const targetName = proposal.target ?? '';
-    if (!targetName) {
-      return { ok: false, code: 'invalid-proposal', error: '改进提案缺少 target' };
+    const resolved = await this.resolveImprovementTarget(proposal, input);
+    if ('error' in resolved) {
+      return { ok: false, code: resolved.error.code, error: resolved.error.message };
     }
-    // 上游 2.1.296 以 target 为写入身份，name 只是展示/标题（zod schema 也无
-    // name===target 约束）。若强行要求相等，schema-valid 的提案会永远无法保存。
-    // 注册表查找与发现技能解析同口径（大小写不敏感）：提案 target 可能来自
-    // 模型的展示名，大小写与目录名不一致时不能误判成「未托管」。
-    const entry = this.entries().find((e) => e.name.toLowerCase() === targetName.toLowerCase());
-    if (entry && entry.name !== proposal.name) {
+    if (resolved.kind === 'managed' && resolved.entry.name !== proposal.name) {
       log.info('extension', 'skill proposal improvement: display name differs from target', {
         ...logBase,
         name: proposal.name,
-        target: targetName,
+        target: resolved.entry.name,
       });
     }
-    if (!entry) {
-      // 非托管目标：模型对项目/全局「发现技能」提改进时，按会话可见技能
-      // 就地原子替换 SKILL.md（与斜线菜单同源解析；托管投影一律拒绝）。
-      return this.saveDiscoveredImprovement(proposal, targetName, logBase, input);
-    }
-    const dir = this.srcDir(entry);
-    if (!existsSync(dir)) {
+    const canonicalHash = hashSkillMdText(resolved.canonical);
+    const alreadySaved = !!resolved.currentHash && resolved.currentHash === canonicalHash;
+    // 状态查询到用户确认之间目标被外部修改：保存前一刻复核，拒绝静默覆盖。
+    // 复核与原子 rename 之间仍有极小窗口（已知残余风险）。
+    if (!alreadySaved && input.expectedHash && resolved.currentHash && resolved.currentHash !== input.expectedHash) {
       return {
         ok: false,
-        code: 'not-managed',
-        error: `托管技能「${targetName}」的目录缺失，请先在设置页重装`,
+        code: 'stale-target',
+        error: '目标技能在确认后已被修改，请重新检查后再覆盖',
       };
     }
-    const canonical = rebuildSkillMd(entry.name, proposal.description, proposal.skillMd);
-    const currentHash = await hashSkillMd(dir);
-    const alreadySaved = !!currentHash && currentHash === hashSkillMdText(canonical);
-    if (!alreadySaved) {
-      await replaceSkillMdAtomic(dir, canonical);
-      const contentHash = await computeContentHash(dir);
-      this.saveEntry({ ...entry, description: proposal.description, contentHash });
-    } else {
-      // 幂等重存也要对账：上次可能在「替换 SKILL.md 之后、saveEntry 之前」崩溃，
-      // 注册表 contentHash 会永久陈旧（copy 投影被判 drift）。始终重算一次。
-      const contentHash = await computeContentHash(dir);
-      if (entry.description !== proposal.description || (contentHash && contentHash !== entry.contentHash)) {
-        this.saveEntry({ ...entry, description: proposal.description, ...(contentHash ? { contentHash } : {}) });
+    const receiptKey = skillProposalReceiptKey(input.sessionId, input.messageId, input.index);
+    if (resolved.kind === 'managed') {
+      const { entry, dir } = resolved;
+      if (!alreadySaved) {
+        await replaceSkillMdAtomic(dir, resolved.canonical);
+        const contentHash = await computeContentHash(dir);
+        this.saveEntry({ ...entry, description: proposal.description, contentHash });
+      } else {
+        // 幂等重存也要对账：上次可能在「替换 SKILL.md 之后、saveEntry 之前」崩溃，
+        // 注册表 contentHash 会永久陈旧（copy 投影被判 drift）。始终重算一次。
+        const contentHash = await computeContentHash(dir);
+        if (entry.description !== proposal.description || (contentHash && contentHash !== entry.contentHash)) {
+          this.saveEntry({ ...entry, description: proposal.description, ...(contentHash ? { contentHash } : {}) });
+        }
       }
+      this.receipts().record(receiptKey, { entryId: entry.id, savedAt: Date.now() });
+      const updated = this.mustFind(entry.id);
+      const outcomes = await this.applyProposalTargets(updated.id, targets);
+      return this.finishProposalOutcome(updated, outcomes, alreadySaved);
     }
-    const updated = this.mustFind(entry.id);
-    const outcomes = await this.applyProposalTargets(updated.id, targets);
-    return this.finishProposalOutcome(updated, outcomes, alreadySaved);
+    if (!alreadySaved) await replaceFileAtomic(resolved.file, resolved.canonical, resolved.mode);
+    this.receipts().record(receiptKey, { targetPath: resolved.file, savedAt: Date.now() });
+    log.info('extension', 'skill proposal improvement applied in place', {
+      ...logBase,
+      name: resolved.name,
+      scope: resolved.item.scope,
+      engine: resolved.item.engine,
+      alreadySaved,
+    });
+    return {
+      ok: true,
+      inPlace: { name: resolved.name, path: resolved.file, scope: resolved.item.scope, engine: resolved.item.engine },
+      targets: [],
+      alreadySaved,
+    };
   }
 
-  /** 发现技能（项目/全局）就地改进：与斜线菜单同源解析目标，原子替换 SKILL.md。
+  /** 解析 improvement 目标（托管优先，其次项目/全局发现技能）。
    *
-   *  只允许「当前会话可见、kind=skill、有真实文件路径」的扫描项；托管投影
-   *  （symlink realpath 进 managedRoot，或 copy 带 `.cyberslots-origin.json`）
-   *  一律拒绝，避免绕过注册表改坏托管副本。 */
-  private async saveDiscoveredImprovement(
+   *  保存与状态查询共用；canonical 一律用解析后的 `entry.name` / `item.name`
+   *  （target 才是保存身份，`proposal.name` 只作展示）。 */
+  private async resolveImprovementTarget(
     proposal: SkillProposalItem,
-    targetName: string,
-    logBase: { sessionId: string; messageId: string; index: number },
-    input: SkillProposalSaveInput,
-  ): Promise<SkillProposalSaveResult> {
-    const item = await this.resolveDiscoveredSkill(targetName, input);
+    input: SkillProposalStatusInput,
+    scan?: SkillScan,
+  ): Promise<ImprovementResolution> {
+    const targetName = proposal.target ?? '';
+    if (!targetName) {
+      return { error: { code: 'invalid-proposal', reason: 'invalid-proposal', message: '改进提案缺少 target' } };
+    }
+    const entry = this.entries().find((e) => e.name.toLowerCase() === targetName.toLowerCase());
+    if (entry) {
+      const dir = this.srcDir(entry);
+      if (!existsSync(dir)) {
+        return {
+          error: {
+            code: 'not-managed',
+            reason: 'target-missing',
+            message: `托管技能「${targetName}」的目录缺失，请先在设置页重装`,
+          },
+        };
+      }
+      const canonical = rebuildSkillMd(entry.name, proposal.description, proposal.skillMd);
+      const currentHash = await hashSkillMd(dir);
+      if (!currentHash) {
+        return {
+          error: {
+            code: 'not-managed',
+            reason: 'target-missing',
+            message: `托管技能「${targetName}」缺少可读的 SKILL.md，请先在设置页重装`,
+          },
+        };
+      }
+      return { kind: 'managed', entry, dir, name: entry.name, canonical, currentHash };
+    }
+    if (scan && 'error' in scan) {
+      return { error: { code: 'io-error', reason: 'scan-error', message: `技能目录扫描失败：${scan.error}` } };
+    }
+    const items = scan ? scan.items : await this.scanSkills(input);
+    const lower = targetName.toLowerCase();
+    const item = items.find((it) => it.kind === 'skill' && !!it.path && it.name.toLowerCase() === lower);
     if (!item) {
       return {
-        ok: false,
-        code: 'not-managed',
-        error: `当前会话看不到技能「${targetName}」；请确认它存在于项目或全局技能目录`,
+        error: {
+          code: 'not-managed',
+          reason: 'not-found',
+          message: `当前会话看不到技能「${targetName}」；请确认它存在于项目或全局技能目录`,
+        },
       };
     }
     if (item.managed) {
       return {
-        ok: false,
-        code: 'not-managed',
-        error: `技能「${targetName}」是托管投影，但注册表条目未匹配；请在设置页处理`,
+        error: {
+          code: 'not-managed',
+          reason: 'managed-projection',
+          message: `技能「${targetName}」是托管投影，但注册表条目未匹配；请在设置页处理`,
+        },
       };
     }
     if (this.hasProjectionOrigin(item.path)) {
       return {
-        ok: false,
-        code: 'not-managed',
-        error: `技能「${targetName}」是 CyberSlots 的投影副本，不能就地改进；请在设置页处理`,
+        error: {
+          code: 'not-managed',
+          reason: 'managed-projection',
+          message: `技能「${targetName}」是 CyberSlots 的投影副本，不能就地改进；请在设置页处理`,
+        },
       };
     }
     const file = item.path;
     if (!/\.md$/i.test(file)) {
       return {
-        ok: false,
-        code: 'not-writable',
-        error: `技能「${targetName}」的来源不是 Markdown 文件，无法就地改进`,
+        error: {
+          code: 'not-writable',
+          reason: 'not-writable',
+          message: `技能「${targetName}」的来源不是 Markdown 文件，无法就地改进`,
+        },
       };
     }
     let stat: Awaited<ReturnType<typeof lstat>>;
     try {
       stat = await lstat(file);
     } catch (err) {
-      return { ok: false, code: 'not-writable', error: `技能文件不可读：${msgOf(err)}` };
+      return { error: { code: 'not-writable', reason: 'not-writable', message: `技能文件不可读：${msgOf(err)}` } };
     }
     // lstat：符号链接的 isFile() 为 false，和目录/设备等非普通文件一并拒绝。
     if (!stat.isFile()) {
-      return { ok: false, code: 'not-writable', error: '技能文件不是常规文件（可能是符号链接），拒绝覆盖' };
+      return { error: { code: 'not-writable', reason: 'not-writable', message: '技能文件不是常规文件（可能是符号链接），拒绝覆盖' } };
     }
     const canonical = rebuildSkillMd(item.name, proposal.description, proposal.skillMd);
     const currentHash = await hashFile(file);
-    const alreadySaved = !!currentHash && currentHash === hashSkillMdText(canonical);
-    if (!alreadySaved) await replaceFileAtomic(file, canonical, stat.mode);
-    log.info('extension', 'skill proposal improvement applied in place', {
-      ...logBase,
-      name: item.name,
-      scope: item.scope,
-      engine: item.engine,
-      alreadySaved,
-    });
+    if (!currentHash) {
+      return {
+        error: { code: 'not-writable', reason: 'not-writable', message: `技能文件不可读：${file}` },
+      };
+    }
+    return { kind: 'discovered', item, file, name: item.name, mode: stat.mode, canonical, currentHash };
+  }
+
+  /** 单条状态查询（只读）：save 与 status 共用 resolver 与 canonical hash。 */
+  async proposalStatus(input: SkillProposalStatusInput, scan?: SkillScan): Promise<SkillProposalItemStatus> {
+    const proposal = validateProposal(input.proposal);
+    if (!proposal) {
+      return { index: input.index, state: 'unsupported', reason: 'invalid-proposal', message: '提案内容不合法' };
+    }
+    const receipt = this.receipts().get(skillProposalReceiptKey(input.sessionId, input.messageId, input.index));
+    if (proposal.kind === 'new') return this.newProposalStatus(proposal, input.index, receipt);
+    const resolved = await this.resolveImprovementTarget(proposal, input, scan);
+    if ('error' in resolved) {
+      if (resolved.error.reason === 'scan-error') {
+        return { index: input.index, state: 'unknown', message: resolved.error.message };
+      }
+      const code: SkillProposalConflictCode =
+        resolved.error.reason === 'managed-projection'
+          ? 'managed-projection'
+          : resolved.error.reason === 'target-missing'
+            ? 'target-missing'
+            : resolved.error.reason === 'not-writable'
+              ? 'not-writable'
+              : resolved.error.reason === 'invalid-proposal'
+                ? 'invalid-proposal'
+                : 'not-found';
+      return { index: input.index, state: 'conflict', code, message: resolved.error.message };
+    }
+    const target: SkillProposalTargetInfo =
+      resolved.kind === 'managed'
+        ? { kind: 'managed', name: resolved.entry.name, path: resolved.dir }
+        : {
+            kind: 'discovered',
+            name: resolved.item.name,
+            scope: resolved.item.scope,
+            engine: resolved.item.engine,
+            path: resolved.file,
+          };
+    const canonicalHash = hashSkillMdText(resolved.canonical);
+    if (resolved.currentHash && resolved.currentHash === canonicalHash) {
+      const savedAt = receipt && this.receiptMatches(receipt, resolved) ? receipt.savedAt : undefined;
+      return {
+        index: input.index,
+        state: 'saved',
+        target,
+        currentHash: resolved.currentHash,
+        ...(savedAt ? { savedAt } : {}),
+      };
+    }
+    if (receipt && this.receiptMatches(receipt, resolved)) {
+      return {
+        index: input.index,
+        state: 'drifted',
+        target,
+        currentHash: resolved.currentHash ?? '',
+        savedAt: receipt.savedAt,
+        reason: 'content-changed',
+      };
+    }
+    return { index: input.index, state: 'ready', target, currentHash: resolved.currentHash ?? '' };
+  }
+
+  /** 批量状态查询：同一请求内同根发现技能只扫一次；扫描失败只影响 discovered 项。 */
+  async proposalStatusBatch(inputs: SkillProposalStatusInput[]): Promise<SkillProposalItemStatus[]> {
+    if (inputs.length === 0) return [];
+    const scans = new Map<string, SkillScan>();
+    const managedNames = new Set(this.entries().map((entry) => entry.name.toLowerCase()));
+    for (const input of inputs) {
+      if (input.proposal.kind !== 'improvement') continue;
+      // 托管目标由注册表直接解析，不需要扫项目/全局技能目录。
+      if (managedNames.has((input.proposal.target ?? '').toLowerCase())) continue;
+      const key = this.scanKey(input);
+      if (scans.has(key)) continue;
+      try {
+        scans.set(key, { items: await this.scanSkills(input) });
+      } catch (err) {
+        scans.set(key, { error: msgOf(err) });
+      }
+    }
+    const out: SkillProposalItemStatus[] = [];
+    for (const input of inputs) {
+      const scan = input.proposal.kind === 'improvement' ? scans.get(this.scanKey(input)) : undefined;
+      out.push(await this.proposalStatus(input, scan));
+    }
+    return out;
+  }
+
+  private scanKey(input: Pick<SkillProposalStatusInput, 'cwd' | 'engine' | 'extraRoots'>): string {
+    return `${input.cwd ?? ''}\u0000${input.engine ?? 'claude'}\u0000${(input.extraRoots ?? []).join('\u0000')}`;
+  }
+
+  private async newProposalStatus(
+    proposal: SkillProposalItem,
+    index: number,
+    receipt: ReturnType<SkillProposalReceipts['get']>,
+  ): Promise<SkillProposalItemStatus> {
+    const canonical = rebuildSkillMd(proposal.name, proposal.description, proposal.skillMd);
+    const entry = this.entries().find((e) => e.name.toLowerCase() === proposal.name.toLowerCase());
+    if (!entry) {
+      // 注册表没有条目但托管目录已存在 = 上次 install 后登记前崩溃的孤儿。
+      // 保存路径会走 adopt/conflict；状态必须同判，不能显示 ready 让用户点了才失败。
+      const orphanDir = join(this.root(), proposal.name);
+      if (existsSync(orphanDir)) {
+        const orphanHash = await hashSkillMd(orphanDir);
+        const orphanTarget: SkillProposalTargetInfo = { kind: 'managed', name: proposal.name, path: orphanDir };
+        if (!orphanHash) {
+          return {
+            index,
+            state: 'conflict',
+            code: 'target-missing',
+            message: `目录「${proposal.name}」已存在但缺少可读的 SKILL.md`,
+            target: orphanTarget,
+          };
+        }
+        if (orphanHash === hashSkillMdText(canonical)) {
+          // 同内容孤儿：保存路径会 adopt 并登记注册表。状态保持 ready，
+          // 否则卡片在 saved 态禁用按钮，用户失去唯一的 adopt 入口。
+          return { index, state: 'ready', target: orphanTarget, currentHash: orphanHash };
+        }
+        return {
+          index,
+          state: 'conflict',
+          code: 'conflict-name',
+          message: `同名目录「${proposal.name}」已存在且内容不同；请在设置页处理`,
+          target: orphanTarget,
+        };
+      }
+      return { index, state: 'ready', target: { kind: 'managed', name: proposal.name }, currentHash: '' };
+    }
+    const dir = this.srcDir(entry);
+    const target: SkillProposalTargetInfo = { kind: 'managed', name: entry.name, path: dir };
+    if (!existsSync(dir)) {
+      return {
+        index,
+        state: 'conflict',
+        code: 'target-missing',
+        message: `托管技能「${entry.name}」的目录缺失，请先在设置页重装`,
+        target,
+      };
+    }
+    const currentHash = await hashSkillMd(dir);
+    if (!currentHash) {
+      return {
+        index,
+        state: 'conflict',
+        code: 'target-missing',
+        message: `托管技能「${entry.name}」缺少可读的 SKILL.md`,
+        target,
+      };
+    }
+    if (currentHash === hashSkillMdText(canonical)) {
+      const savedAt = receipt && receipt.entryId === entry.id ? receipt.savedAt : undefined;
+      return { index, state: 'saved', target, currentHash, ...(savedAt ? { savedAt } : {}) };
+    }
     return {
-      ok: true,
-      inPlace: { name: item.name, path: file, scope: item.scope, engine: item.engine },
-      targets: [],
-      alreadySaved,
+      index,
+      state: 'conflict',
+      code: 'conflict-name',
+      message: `同名技能「${entry.name}」已存在且内容不同；请在设置页处理`,
+      target,
     };
   }
 
-  /** 与斜线菜单同源解析发现技能：项目优先、同名去重、只认本会话可见的 skill。 */
-  private async resolveDiscoveredSkill(
-    name: string,
-    input: SkillProposalSaveInput,
-  ): Promise<SlashItem | undefined> {
-    const items = await listSlashItems(
+  private receiptMatches(
+    receipt: { entryId?: string; targetPath?: string },
+    resolved: ImprovementResolution,
+  ): boolean {
+    if ('error' in resolved) return false;
+    if (resolved.kind === 'managed') return !!receipt.entryId && receipt.entryId === resolved.entry.id;
+    return !!receipt.targetPath && samePathLoose(receipt.targetPath, resolved.file);
+  }
+
+  private async scanSkills(
+    input: Pick<SkillProposalStatusInput, 'cwd' | 'engine' | 'extraRoots'>,
+  ): Promise<SlashItem[]> {
+    return listSlashItems(
       input.cwd ?? '',
       input.engine ?? 'claude',
       undefined,
       this.root(),
       input.extraRoots ?? [],
     );
-    const lower = name.toLowerCase();
-    return items.find((it) => it.kind === 'skill' && !!it.path && it.name.toLowerCase() === lower);
   }
 
   /** copy 投影会在目标目录写 `.cyberslots-origin.json`；存在即托管产物，不就地改。 */
@@ -739,4 +1045,19 @@ export class SkillService {
       }
     }
   }
+}
+
+/** 生产进程的 SkillService 单例（按 settings 实例键控）。
+ *
+ *  全局保存串行队列与回执 ledger 的唯一性由该实例承载：桌面 IPC 与远程 RPC
+ *  必须共用同一实例；WeakMap 让测试用不同 settings 时自然隔离，不会跨用例串实例。 */
+const sharedSkillServices = new WeakMap<SettingsStore, SkillService>();
+
+export function getSharedSkillService(settings: SettingsStore): SkillService {
+  let service = sharedSkillServices.get(settings);
+  if (!service) {
+    service = new SkillService(settings);
+    sharedSkillServices.set(settings, service);
+  }
+  return service;
 }

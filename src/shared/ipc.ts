@@ -302,6 +302,8 @@ export const IPC = {
   skillCleanupAll: 'extension:skill-cleanup-all',
   /** 技能提案（Claude `ProposeSkills`）审核卡保存：主进程回读权威消息后落盘。 */
   skillProposalSave: 'extension:skill-proposal-save',
+  /** 技能提案当前保存状态（只读）：主进程回读消息并按目标文件 hash 判定。 */
+  skillProposalStatus: 'extension:skill-proposal-status',
   // 面板内嵌终端
   terminalCreate: 'terminal:create',
   terminalInput: 'terminal:input',
@@ -1175,6 +1177,9 @@ export interface SkillProposalSaveRequest {
   index: number;
   /** 要投影到的目标；空数组 = 默认 claude。 */
   targets: SkillTargetId[];
+  /** 状态查询返回的当前目标 hash；improvement 保存前复核，防止确认后目标被改。
+   *  缺省 = 跳过复核（老客户端向后兼容）。 */
+  expectedHash?: string;
 }
 
 /** 单目标投影结果：partial 时逐目标如实回报，绝不把部分成功当成功。 */
@@ -1197,6 +1202,7 @@ export type SkillProposalSaveFailureCode =
   | 'improvement-name-mismatch'
   | 'not-managed'
   | 'not-writable'
+  | 'stale-target'
   | 'projection-conflict'
   | 'projection-partial'
   | 'projection-error'
@@ -1226,6 +1232,96 @@ export type SkillProposalSaveResult =
       error: string;
       /** 投影阶段失败时携带逐目标结果（conflict / partial / error）。 */
       targets?: SkillProposalTargetOutcome[];
+    };
+
+/** 技能提案的当前状态（主进程权威判定；渲染层只展示，不自行判定已保存）。 */
+export type SkillProposalState = 'ready' | 'saved' | 'drifted' | 'conflict' | 'unsupported' | 'unknown';
+
+/** 提案目标（托管注册表条目或项目/全局发现技能）。 */
+export interface SkillProposalTargetInfo {
+  kind: 'managed' | 'discovered';
+  name: string;
+  scope?: 'project' | 'global';
+  engine?: EngineId | 'generic';
+  /** 托管技能目录 / 发现技能 SKILL.md（或平铺 .md）路径；仅用于展示。 */
+  path?: string;
+}
+
+/** 状态冲突的稳定判据（渲染层据此分流文案与是否可去设置页处理）。 */
+export type SkillProposalConflictCode =
+  | 'conflict-name'
+  | 'managed-projection'
+  | 'not-writable'
+  | 'not-found'
+  | 'target-missing'
+  | 'invalid-proposal';
+
+/** 不可保存的稳定原因（只读/管理器关闭/提案未完成/工具失败）。 */
+export type SkillProposalUnsupportedReason =
+  | 'race-lane'
+  | 'manager-off'
+  | 'not-completed'
+  | 'tool-failed'
+  | 'invalid-proposal';
+
+/**
+ * 单条提案的状态。
+ *
+ * `unknown` = 本次查询无法判定（扫描/读盘瞬时失败），渲染层可重试；
+ * 它不是「已保存」也不是「可覆盖」，按钮必须禁用。
+ */
+export type SkillProposalItemStatus =
+  | { index: number; state: 'ready'; target: SkillProposalTargetInfo; currentHash: string }
+  | {
+      index: number;
+      state: 'saved';
+      target: SkillProposalTargetInfo;
+      currentHash: string;
+      savedAt?: number;
+    }
+  | {
+      index: number;
+      state: 'drifted';
+      target: SkillProposalTargetInfo;
+      currentHash: string;
+      savedAt: number;
+      reason: 'content-changed';
+    }
+  | {
+      index: number;
+      state: 'conflict';
+      code: SkillProposalConflictCode;
+      message: string;
+      target?: SkillProposalTargetInfo;
+    }
+  | {
+      index: number;
+      state: 'unsupported';
+      reason: SkillProposalUnsupportedReason;
+      message: string;
+    }
+  | { index: number; state: 'unknown'; message: string };
+
+/**
+ * 技能提案状态查询（只读）。
+ *
+ * `indexes` 缺省 = 全部；显式空数组 = 不查任何条目（返回空 items）。
+ * 渲染层只传定位信息，提案正文由主进程回读权威消息。
+ */
+export interface SkillProposalStatusRequest {
+  sessionId: string;
+  messageId: string;
+  indexes?: number[];
+}
+
+export type SkillProposalStatusResult =
+  | { ok: true; items: SkillProposalItemStatus[] }
+  | {
+      ok: false;
+      code: SkillProposalSaveFailureCode;
+      error: string;
+      /** 部分可判定时的逐条状态（顶层失败时通常缺省）。 */
+      items?: SkillProposalItemStatus[];
     };
 
 export interface SlashListRequest {
@@ -1883,6 +1979,9 @@ export interface CyberSlotsApi {
   /** 保存 Claude `ProposeSkills` 提案：主进程按 messageId 回读权威消息并落盘，
    *  渲染层传入的提案正文不被信任。 */
   skillProposalSave(req: SkillProposalSaveRequest): Promise<SkillProposalSaveResult>;
+  /** 查询技能提案当前保存状态（只读）：主进程按目标文件 hash 判定
+   *  ready/saved/drifted/conflict/unsupported/unknown，渲染层只展示。 */
+  skillProposalStatus(req: SkillProposalStatusRequest): Promise<SkillProposalStatusResult>;
   /** 面板内嵌终端：确保会话 shell 存在（cwd = 会话目录）；
    *  返回回放缓存（原始输出截尾），供重建 xterm 滚动历史。
    *  owner = 所属会话 id（登记归属，手机端只读查看桌面终端按它分组）。 */

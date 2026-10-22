@@ -71,6 +71,8 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 技能提案保存要写 SKILL.md、登记注册表并逐目标投影（多次磁盘 IO + 目录复制）；
   // 慢链路/机械盘上别让 20s 默认值把已完成写盘误报成超时（幂等，重试安全）。
   'skill.proposalSave': 120_000,
+  // 状态查询只读，但 discovered 目标要扫技能目录；给 30s 余量，避免慢盘误报超时。
+  'skill.proposalStatus': 30_000,
   'session.steerQueued': 120_000,
   'session.fork': 120_000,
   'session.forkToEngine': 120_000,

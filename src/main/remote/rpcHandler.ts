@@ -14,10 +14,11 @@ import { statSync } from 'node:fs';
 
 import { app } from 'electron';
 
-import type { CronRailActResult, SearchHit, SkillProposalSaveFailureCode, SkillProposalSaveResult, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
+import type { CronRailActResult, SearchHit, SkillProposalSaveFailureCode, SkillProposalSaveResult, SkillProposalStatusResult, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import { SKILL_TARGET_IDS } from '@shared/extensionRegistry';
-import { SkillService } from '../extension/skillService';
+import { getSharedSkillService, SkillService } from '../extension/skillService';
+import { normalizeExpectedHash, skillProposalStatuses } from '../extension/skillProposalStatus';
 import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SkillTargetId, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
   TurnUsageCostRequest,
   WorkflowAgentTranscript,
@@ -822,9 +823,9 @@ export class RpcHandler {
         hub?: ScreencastHub;
         /** 可选：公开设置变更后的通知（主进程 → 桌面渲染层跟手）。 */
         onSettingsChanged?: (settings: AppSettings) => void;
-        /** 可选：技能管理器（skill.proposalSave 与桌面 IPC 共用同一入口）。
-         *  缺省时按同一 settings 构造一个无状态门面（SkillService 只有 settings 一个依赖），
-         *  行为与注入实例一致 —— 桌面主进程正常路径应注入单例。 */
+        /** 可选：技能管理器（skill.proposalSave/status 与桌面 IPC 共用同一入口）。
+         *  缺省时回落到 getSharedSkillService(settings) 的同一单例（串行保存队列 +
+         *  回执 ledger 的唯一性由它承载）；桌面主进程正常路径应注入该单例。 */
         skillService?: SkillService;
     },
   ) {}
@@ -1143,6 +1144,8 @@ export class RpcHandler {
         return this.sessionMarkPlanImplemented(params);
       case 'skill.proposalSave':
         return this.skillProposalSave(params);
+      case 'skill.proposalStatus':
+        return this.skillProposalStatus(params);
       case 'slash.list':
         return this.slashList(params);
       case 'engine.listAvailable':
@@ -4183,10 +4186,12 @@ export class RpcHandler {
     if (index >= items.length) return skillSaveFailure('index-out-of-range', 'proposal index out of range');
     const proposal = validateProposal(items[index]);
     if (!proposal) return skillSaveFailure('invalid-proposal', 'proposal is invalid');
+    // expectedHash 只接受 canonical 的 sha256 hex；非法/缺省 = 跳过复核（老客户端兼容）。
+    const expectedHash = normalizeExpectedHash(params.expectedHash);
     // targets 只认已知目标（未知值静默丢弃；空 = skillService 默认 claude）。
     const rawTargets = Array.isArray(params.targets) ? params.targets : [];
     const targets: SkillTargetId[] = SKILL_TARGET_IDS.filter((t) => rawTargets.includes(t));
-    const svc = this.deps.skillService ?? new SkillService(this.deps.settings);
+    const svc = this.deps.skillService ?? getSharedSkillService(this.deps.settings);
     let result: SkillProposalSaveResult;
     try {
       result = await svc.saveProposal({
@@ -4199,6 +4204,7 @@ export class RpcHandler {
         cwd: meta.cwd ?? '',
         engine: meta.engine,
         extraRoots: this.deps.sessions.extraRootsOf(meta.id),
+        ...(expectedHash ? { expectedHash } : {}),
       });
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
@@ -4225,6 +4231,46 @@ export class RpcHandler {
       ...(result.ok ? { alreadySaved: result.alreadySaved } : { code: result.code }),
     });
     return result;
+  }
+
+  /** skill.proposalStatus — 手机端技能提案状态查询（只读，与桌面 IPC 同口径）。
+   *  与保存分开：未完成/失败消息返回逐条 unsupported，而不是顶层失败。 */
+  private async skillProposalStatus(params: Record<string, unknown>): Promise<SkillProposalStatusResult> {
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    const messageId = typeof params.messageId === 'string' ? params.messageId : '';
+    if (!sessionId || !messageId) {
+      return { ok: false, code: 'invalid-request', error: 'missing sessionId / messageId' };
+    }
+    const rawMeta = this.deps.sessions.list().find((s) => s.id === sessionId);
+    if (rawMeta?.raceId) {
+      return { ok: false, code: 'invalid-request', error: 'race lane is read-only' };
+    }
+    let meta: SessionMeta;
+    try {
+      meta = requireRemoteSessionOrSidechat(this.deps.sessions, sessionId);
+    } catch {
+      return { ok: false, code: 'message-not-found', error: 'session not found' };
+    }
+    let messages: UnifiedMessage[];
+    try {
+      messages = this.deps.sessions.getMessages(meta.id);
+    } catch {
+      return { ok: false, code: 'message-not-found', error: 'session messages are unreadable' };
+    }
+    const svc = this.deps.skillService ?? getSharedSkillService(this.deps.settings);
+    return skillProposalStatuses(
+      svc,
+      {
+        sessionId: meta.id,
+        messageId,
+        msg: messages.find((m) => m.id === messageId),
+        cwd: meta.cwd ?? '',
+        engine: meta.engine,
+        extraRoots: this.deps.sessions.extraRootsOf(meta.id),
+        skillManager: this.deps.settings.get().skillManager,
+      },
+      params.indexes,
+    );
   }
 
   /** slash.list — 手机端斜线命令候选（与桌面 IPC.slashList 同口径）。

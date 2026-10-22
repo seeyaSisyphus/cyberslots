@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
@@ -21,6 +21,7 @@ import type { BrowserService } from './browser/BrowserService';
 import type { ComputerService } from './computer/ComputerService';
 import type { VisionService } from './vision/VisionService';
 import type { SkillService } from './extension/skillService';
+import { normalizeExpectedHash, skillProposalStatuses } from './extension/skillProposalStatus';
 import type { PetWindow } from './pet/PetWindow';
 import { importEngineMcpConfig } from './extension/mcpImport';
 import { testMcpServer } from './extension/mcpTest';
@@ -923,6 +924,8 @@ export function registerIpc(
     }
     const proposal = validateProposal(items[req.index]);
     if (!proposal) return saveProposalFailure('invalid-proposal', '提案内容不合法，无法保存');
+    // expectedHash 只接受 canonical 的 sha256 hex；非法/缺省 = 跳过复核（老客户端兼容）。
+    const expectedHash = normalizeExpectedHash(req.expectedHash);
     const result = await skillService.saveProposal({
       sessionId: req.sessionId,
       messageId: req.messageId,
@@ -934,6 +937,7 @@ export function registerIpc(
       cwd: meta?.cwd ?? '',
       engine: meta?.engine,
       extraRoots: sessions.extraRootsOf(req.sessionId),
+      ...(expectedHash ? { expectedHash } : {}),
     });
     // 保存会写 settings.skills（注册表 + 投影状态）：只要落过盘就必须显式广播，
     // 桌面设置页与在线手机端据此重载，而不是等下次启动。判据不能只看
@@ -944,6 +948,37 @@ export function registerIpc(
       broadcastSettings?.(settings.get());
     }
     return result;
+  });
+
+  // 技能提案状态查询（只读）：与保存共用消息回读/目标解析/canonical hash，
+  // 但**不写盘**。渲染层挂载/聚焦/手动重查时调用，避免重进对话后又显示可覆盖。
+  handle(IPC.skillProposalStatus, async (_e, req: SkillProposalStatusRequest): Promise<SkillProposalStatusResult> => {
+    if (!req || typeof req.sessionId !== 'string' || !req.sessionId || typeof req.messageId !== 'string' || !req.messageId) {
+      return { ok: false, code: 'invalid-request', error: '缺少 sessionId / messageId' };
+    }
+    const meta = sessions.list().find((s) => s.id === req.sessionId);
+    if (meta?.raceId) {
+      return { ok: false, code: 'invalid-request', error: '赛马泳道只读' };
+    }
+    let messages;
+    try {
+      messages = sessions.getMessages(req.sessionId);
+    } catch {
+      return { ok: false, code: 'message-not-found', error: '会话不存在或消息库不可读' };
+    }
+    return skillProposalStatuses(
+      skillService,
+      {
+        sessionId: req.sessionId,
+        messageId: req.messageId,
+        msg: messages.find((m) => m.id === req.messageId),
+        cwd: meta?.cwd ?? '',
+        engine: meta?.engine,
+        extraRoots: sessions.extraRootsOf(req.sessionId),
+        skillManager: settings.get().skillManager,
+      },
+      req.indexes,
+    );
   });
 
   // 受管浏览器（browser use 工具服务）：状态查询 / 懒启动 / 停止；

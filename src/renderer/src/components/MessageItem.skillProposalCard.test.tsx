@@ -16,6 +16,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { normalizeSkillProposals } from '../../../shared/skillProposal';
 import type { ToolCallStatus, UnifiedMessage } from '../../../shared/types';
 
+// 本文件只验证技能提案卡；SubagentTranscript 是并行会话正在编辑的无关组件，
+// 用空替身隔离其语法/渲染，避免技能卡测试被外部文件阻断。
+vi.mock('./SubagentTranscript', () => ({
+  SubagentSection: () => null,
+  SubagentStats: () => null,
+  SubagentTranscript: () => null,
+}));
+
 import MessageItem from './MessageItem';
 import { useChatStore } from '../store/chatStore';
 
@@ -69,18 +77,53 @@ function skillMsg(
 let host: HTMLDivElement;
 let root: Root;
 let saveFn: ReturnType<typeof vi.fn>;
+let statusFn: ReturnType<typeof vi.fn>;
+
+const READY_HASH = 'a'.repeat(64);
+
+function statusResult(
+  state: 'ready' | 'saved' | 'drifted' | 'conflict' | 'unsupported' | 'unknown',
+  extra: Record<string, unknown> = {},
+): { ok: true; items: unknown[] } {
+  const target = { kind: 'managed', name: 'review-loop' };
+  if (state === 'saved') {
+    return { ok: true, items: [{ index: 0, state, target, currentHash: READY_HASH, savedAt: 1, ...extra }] };
+  }
+  if (state === 'drifted') {
+    return {
+      ok: true,
+      items: [{ index: 0, state, target, currentHash: READY_HASH, savedAt: 1, reason: 'content-changed', ...extra }],
+    };
+  }
+  if (state === 'conflict') {
+    return { ok: true, items: [{ index: 0, state, code: 'conflict-name', message: '同名技能已存在', ...extra }] };
+  }
+  if (state === 'unsupported') {
+    return { ok: true, items: [{ index: 0, state, reason: 'manager-off', message: '技能管理器已关闭', ...extra }] };
+  }
+  if (state === 'unknown') {
+    return { ok: true, items: [{ index: 0, state, message: '无法确认保存状态', ...extra }] };
+  }
+  return { ok: true, items: [{ index: 0, state, target, currentHash: READY_HASH, ...extra }] };
+}
 
 async function render(msg: UnifiedMessage): Promise<HTMLElement> {
   await act(async () => {
     root.render(<MessageItem msg={msg} sessionId="s-test" />);
   });
+  // 状态查询在 effect 中异步发起；再 flush 一次微任务让 ready/saved 落地。
+  await act(async () => {
+    await Promise.resolve();
+  });
   return host;
 }
 
 function buttonByText(el: HTMLElement, text: string): HTMLButtonElement | undefined {
-  return Array.from(el.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes(text)) as
-    | HTMLButtonElement
-    | undefined;
+  // 卡头折叠按钮的 textContent 也包含状态 chip（如「待保存」「已保存」），
+  // 这里排除 aria-expanded 的卡头按钮，只找行内/详情里的动作按钮。
+  return Array.from(el.querySelectorAll('button')).find(
+    (b) => !b.hasAttribute('aria-expanded') && (b.textContent ?? '').includes(text),
+  ) as HTMLButtonElement | undefined;
 }
 
 async function click(el: HTMLElement | undefined): Promise<void> {
@@ -94,10 +137,12 @@ beforeEach(() => {
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  useChatStore.setState({ settings: { language: 'zh' } } as never);
+  useChatStore.setState({ settings: { language: 'zh' }, sessions: [] } as never);
   saveFn = vi.fn(async () => ({ ok: true, entry: {}, targets: [{ target: 'claude', status: 'projected' }], alreadySaved: false }));
+  statusFn = vi.fn(async () => statusResult('ready'));
   (window as unknown as { cyberslots?: unknown }).cyberslots = {
     skillProposalSave: saveFn,
+    skillProposalStatus: statusFn,
   };
 });
 
@@ -176,6 +221,128 @@ describe('保存准入与请求形态', () => {
     await click(buttonByText(el, '确认覆盖 review-loop'));
     expect(saveFn).toHaveBeenCalledTimes(1);
     expect(saveFn).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'msg-skill-1', index: 0 }));
+  });
+});
+
+describe('状态水合与状态机', () => {
+  it('查询返回前按钮禁用并显示检查中', async () => {
+    statusFn.mockImplementation(() => new Promise(() => {}));
+    const el = await render(skillMsg('completed'));
+    expect(buttonByText(el, '保存')?.disabled).toBe(true);
+    expect(el.textContent).toContain('正在确认保存状态');
+  });
+
+  it('挂载即 saved：显示已保存且禁用，点击不发保存请求', async () => {
+    statusFn.mockResolvedValue(statusResult('saved'));
+    const el = await render(skillMsg('completed', { improvement: true }));
+    const saved = buttonByText(el, '已保存');
+    expect(saved?.disabled).toBe(true);
+    await click(saved);
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(el.textContent).toContain('已写入');
+  });
+
+  it('卸载后重挂载仍 saved（主进程状态查询，不靠组件内集合）', async () => {
+    statusFn.mockResolvedValue(statusResult('saved'));
+    const first = await render(skillMsg('completed', { improvement: true }));
+    expect(buttonByText(first, '已保存')?.disabled).toBe(true);
+
+    await act(async () => root.unmount());
+    host.remove();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    const second = await render(skillMsg('completed', { improvement: true }));
+    expect(buttonByText(second, '已保存')?.disabled).toBe(true);
+    expect(statusFn).toHaveBeenCalledTimes(2);
+  });
+
+  it('drifted：两击重新覆盖并带 expectedHash', async () => {
+    statusFn.mockResolvedValue(statusResult('drifted'));
+    const el = await render(skillMsg('completed', { improvement: true }));
+    expect(el.textContent).toContain('保存后目标已被修改');
+    const first = buttonByText(el, '重新覆盖 review-loop');
+    expect(first).toBeTruthy();
+    await click(first);
+    expect(saveFn).not.toHaveBeenCalled();
+    expect(el.textContent).toContain('确认覆盖 review-loop');
+    await click(buttonByText(el, '确认覆盖 review-loop'));
+    expect(saveFn).toHaveBeenCalledWith(
+      expect.objectContaining({ index: 0, expectedHash: READY_HASH }),
+    );
+    expect(el.textContent).toContain('已保存');
+  });
+
+  it('状态查询失败 → 禁用 + 无法确认，绝不默认可覆盖', async () => {
+    statusFn.mockRejectedValue(new Error('rpc down'));
+    const el = await render(skillMsg('completed', { improvement: true }));
+    expect(el.textContent).toContain('无法确认保存状态');
+    expect(buttonByText(el, '保存')?.disabled).toBe(true);
+  });
+
+  it('旧构建缺状态通道 → 禁用 + 明确说明', async () => {
+    (window as unknown as { cyberslots?: unknown }).cyberslots = { skillProposalSave: saveFn };
+    const el = await render(skillMsg('completed'));
+    expect(el.textContent).toContain('当前版本不支持状态查询');
+    expect(buttonByText(el, '保存')?.disabled).toBe(true);
+  });
+
+  it('工具完成时自动重查（msg.status 翻转，不重挂载）', async () => {
+    const el = await render(skillMsg('in_progress'));
+    expect(statusFn).not.toHaveBeenCalled();
+    await act(async () => {
+      root.render(<MessageItem msg={skillMsg('completed')} sessionId="s-test" />);
+      await Promise.resolve();
+    });
+    expect(statusFn).toHaveBeenCalledTimes(1);
+    expect(buttonByText(el, '保存')?.disabled).toBe(false);
+  });
+
+  it('failed/canceled 不显示「待保存」', async () => {
+    const failed = await render(skillMsg('failed'));
+    expect(failed.textContent).toContain('提案工具执行失败');
+    expect(failed.textContent).not.toContain('待保存');
+
+    const canceled = await render(skillMsg('canceled'));
+    expect(canceled.textContent).toContain('提案已取消');
+    expect(canceled.textContent).not.toContain('待保存');
+  });
+
+  it('race lane 不查询状态、不显示「待保存」', async () => {
+    useChatStore.setState({
+      settings: { language: 'zh' },
+      sessions: [{ id: 's-test', raceId: 'race-1' }],
+    } as never);
+    const el = await render(skillMsg('completed'));
+    expect(el.textContent).toContain('赛马泳道只读');
+    expect(el.textContent).not.toContain('待保存');
+    expect(statusFn).not.toHaveBeenCalled();
+  });
+
+  it('manager-off 显示「不可保存」而不是「待保存」', async () => {
+    statusFn.mockResolvedValue(statusResult('unsupported'));
+    const el = await render(skillMsg('completed'));
+    expect(el.textContent).toContain('技能管理器已关闭');
+    expect(el.textContent).toContain('不可保存');
+    expect(el.textContent).not.toContain('待保存');
+  });
+
+  it('查询失败显示「状态未知」而不是「待保存」', async () => {
+    statusFn.mockRejectedValue(new Error('rpc down'));
+    const el = await render(skillMsg('completed'));
+    expect(el.textContent).toContain('状态未知');
+    expect(el.textContent).not.toContain('待保存');
+  });
+
+  it('手动重新检查会再次查询主进程', async () => {
+    statusFn.mockResolvedValue(statusResult('ready'));
+    const el = await render(skillMsg('completed'));
+    expect(statusFn).toHaveBeenCalledTimes(1);
+    const recheck = el.querySelector('[aria-label="重新检查"]') as HTMLButtonElement | null;
+    expect(recheck).toBeTruthy();
+    await click(recheck ?? undefined);
+    expect(statusFn).toHaveBeenCalledTimes(2);
   });
 });
 

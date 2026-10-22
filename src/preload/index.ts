@@ -281,6 +281,7 @@ const api: CyberSlotsApi = {
   skillReproject: (id, target) => ipcRenderer.invoke(IPC.skillReproject, id, target),
   skillCleanupAll: () => ipcRenderer.invoke(IPC.skillCleanupAll),
   skillProposalSave: (req) => ipcRenderer.invoke(IPC.skillProposalSave, req),
+  skillProposalStatus: (req) => ipcRenderer.invoke(IPC.skillProposalStatus, req),
   terminalCreate: (id, cwd, owner) => ipcRenderer.invoke(IPC.terminalCreate, id, cwd, owner),
   terminalInput: (id, data) => ipcRenderer.invoke(IPC.terminalInput, id, data),
   terminalResize: (id, cols, rows) => ipcRenderer.invoke(IPC.terminalResize, id, cols, rows),

@@ -25,7 +25,7 @@ vi.mock('./settingsProjection', async (importOriginal) => {
 });
 
 import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
-import type { SkillProposalSaveResult } from '@shared/ipc';
+import type { SkillProposalSaveResult, SkillProposalStatusResult } from '@shared/ipc';
 
 import { RpcHandler } from './rpcHandler';
 
@@ -70,6 +70,7 @@ type SaveFn = (input: {
   cwd?: string;
   engine?: string;
   extraRoots?: string[];
+  expectedHash?: string;
 }) => Promise<SkillProposalSaveResult>;
 
 function makeRpc(opts: {
@@ -86,6 +87,14 @@ function makeRpc(opts: {
         targets: [{ target: 'claude', status: 'projected' }],
         alreadySaved: false,
       })),
+  );
+  const proposalStatusBatch = vi.fn(async (inputs: Array<{ index: number }>) =>
+    inputs.map((input) => ({
+      index: input.index,
+      state: 'ready' as const,
+      target: { kind: 'managed' as const, name: 'review-loop' },
+      currentHash: 'a'.repeat(64),
+    })),
   );
   const settings = {
     get: () => ({ language: 'zh', skillManager: true, skills: [], ...opts.settings }) as unknown as AppSettings,
@@ -107,9 +116,9 @@ function makeRpc(opts: {
     service: { push } as never,
     webPush: {} as never,
     onSettingsChanged,
-    skillService: { saveProposal } as never,
+    skillService: { saveProposal, proposalStatusBatch } as never,
   } as never);
-  return { rpc, saveProposal, onSettingsChanged, push };
+  return { rpc, saveProposal, proposalStatusBatch, onSettingsChanged, push };
 }
 
 const params = (overrides: Record<string, unknown> = {}) => ({
@@ -122,6 +131,9 @@ const params = (overrides: Record<string, unknown> = {}) => ({
 
 const call = (rpc: RpcHandler, p: Record<string, unknown>): Promise<SkillProposalSaveResult> =>
   rpc.handle('skill.proposalSave', p, { connId: 'c1', deviceId: 'd1' }) as Promise<SkillProposalSaveResult>;
+
+const callStatus = (rpc: RpcHandler, p: Record<string, unknown>): Promise<SkillProposalStatusResult> =>
+  rpc.handle('skill.proposalStatus', p, { connId: 'c1', deviceId: 'd1' }) as Promise<SkillProposalStatusResult>;
 
 describe('skill.proposalSave — 主进程权威保存', () => {
   beforeEach(() => vi.clearAllMocks());
@@ -252,5 +264,96 @@ describe('skill.proposalSave — 主进程权威保存', () => {
     const res = await call(rpc, params());
     expect(res.ok).toBe(false);
     expect(onSettingsChanged).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('skill.proposalStatus — 只读状态查询', () => {
+  it('成功：回读权威提案并按 indexes 批量查询；cwd/engine/extraRoots 与保存同源', async () => {
+    const { rpc, proposalStatusBatch } = makeRpc();
+    const res = await callStatus(rpc, { sessionId: 's-1', messageId: 'msg-1', indexes: [0] });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.items[0]).toMatchObject({ index: 0, state: 'ready' });
+    expect(proposalStatusBatch).toHaveBeenCalledTimes(1);
+    const input = proposalStatusBatch.mock.calls[0]![0] as unknown as Array<{
+      sessionId: string;
+      messageId: string;
+      index: number;
+      cwd?: string;
+      engine?: string;
+      extraRoots?: string[];
+      proposal: { name: string; skillMd: string };
+    }>;
+    expect(input).toHaveLength(1);
+    expect(input[0]).toMatchObject({
+      sessionId: 's-1',
+      messageId: 'msg-1',
+      index: 0,
+      cwd: '/tmp/project',
+      engine: 'claude',
+      extraRoots: [],
+    });
+    expect(input[0]!.proposal.name).toBe('review-loop');
+    expect(input[0]!.proposal.skillMd).toBe(proposalMd);
+  });
+
+  it('expectedHash 透传；非法值按缺失处理', async () => {
+    const { rpc, saveProposal } = makeRpc();
+    const hash = 'b'.repeat(64);
+    await call(rpc, params({ expectedHash: hash }));
+    expect((saveProposal.mock.calls[0]![0] as { expectedHash?: string }).expectedHash).toBe(hash);
+
+    saveProposal.mockClear();
+    await call(rpc, params({ expectedHash: 'not-a-hash' }));
+    expect((saveProposal.mock.calls[0]![0] as { expectedHash?: string }).expectedHash).toBeUndefined();
+  });
+
+  it('race lane 只读：状态查询结构化拒绝，不调用 service', async () => {
+    const { rpc, proposalStatusBatch } = makeRpc({ session: meta({ raceId: 'race-1' }) });
+    const res = await callStatus(rpc, { sessionId: 's-1', messageId: 'msg-1', indexes: [0] });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.code).toBe('invalid-request');
+    expect(proposalStatusBatch).not.toHaveBeenCalled();
+  });
+
+  it('archived 会话按不存在处理（与保存同口径）', async () => {
+    const { rpc, proposalStatusBatch } = makeRpc({ session: meta({ archived: true }) });
+    const res = await callStatus(rpc, { sessionId: 's-1', messageId: 'msg-1', indexes: [0] });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.code).toBe('message-not-found');
+    expect(proposalStatusBatch).not.toHaveBeenCalled();
+  });
+
+  it('未完成消息返回逐条 unsupported，而不是顶层失败', async () => {
+    const { rpc, proposalStatusBatch } = makeRpc({ messages: [toolMessage({ status: 'in_progress' })] });
+    const res = await callStatus(rpc, { sessionId: 's-1', messageId: 'msg-1', indexes: [0] });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.items[0]).toMatchObject({ state: 'unsupported', reason: 'not-completed' });
+    expect(proposalStatusBatch).not.toHaveBeenCalled();
+  });
+
+  it('skillManager 关闭：逐条 unsupported manager-off', async () => {
+    const { rpc, proposalStatusBatch } = makeRpc({ settings: { skillManager: false } });
+    const res = await callStatus(rpc, { sessionId: 's-1', messageId: 'msg-1', indexes: [0] });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.items[0]).toMatchObject({ state: 'unsupported', reason: 'manager-off' });
+    expect(proposalStatusBatch).not.toHaveBeenCalled();
+  });
+
+  it('indexes 越界 → index-out-of-range；缺省 = 全部', async () => {
+    const { rpc, proposalStatusBatch } = makeRpc();
+    const bad = await callStatus(rpc, { sessionId: 's-1', messageId: 'msg-1', indexes: [3] });
+    expect(bad.ok).toBe(false);
+    if (bad.ok) return;
+    expect(bad.code).toBe('index-out-of-range');
+
+    proposalStatusBatch.mockClear();
+    const all = await callStatus(rpc, { sessionId: 's-1', messageId: 'msg-1' });
+    expect(all.ok).toBe(true);
+    expect(proposalStatusBatch).toHaveBeenCalledTimes(1);
   });
 });

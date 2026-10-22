@@ -757,6 +757,8 @@ export interface RemoteSkillProposalSaveRequest {
   messageId: string;
   index: number;
   targets: SkillTargetId[];
+  /** 状态查询返回的当前目标 hash；improvement 保存前复核（老客户端缺省 = 跳过）。 */
+  expectedHash?: string;
 }
 
 export type RemoteSkillProposalTargetOutcome =
@@ -765,13 +767,20 @@ export type RemoteSkillProposalTargetOutcome =
   | { target: SkillTargetId; status: 'error'; error: string };
 
 /** skill.proposalSave 结果（桌面 SkillProposalSaveResult 的手机端投影）：
- *  手机端只消费 `ok / code / error / targets`；`entry` 与 `inPlace` 不消费
- *  （后者是主进程就地改进项目/全局发现技能时返回的落盘信息）。 */
+ *  手机端消费 `ok / code / error / targets` 与 `inPlace`（就地改进的落盘信息）；
+ *  `entry` 不消费。 */
 export type RemoteSkillProposalSaveResult =
   | {
       ok: true;
       targets: RemoteSkillProposalTargetOutcome[];
       alreadySaved: boolean;
+      /** 就地改进项目/全局发现技能时的落盘信息（桌面 `inPlace` 的手机端镜像）。 */
+      inPlace?: {
+        name: string;
+        path: string;
+        scope: 'project' | 'global';
+        engine?: string;
+      };
     }
   | {
       ok: false;
@@ -780,6 +789,82 @@ export type RemoteSkillProposalSaveResult =
       /** 投影阶段失败时携带逐目标结果（conflict / partial / error）。 */
       targets?: RemoteSkillProposalTargetOutcome[];
     };
+
+/** 技能提案当前状态（桌面 `SkillProposalItemStatus` 的手机端镜像）。
+ *  手机端只消费状态/文案/目标名；`currentHash` 用于 improvement 保存的 expectedHash。 */
+export type RemoteSkillProposalState =
+  | 'ready'
+  | 'saved'
+  | 'drifted'
+  | 'conflict'
+  | 'unsupported'
+  | 'unknown';
+
+export interface RemoteSkillProposalTargetInfo {
+  kind: 'managed' | 'discovered';
+  name: string;
+  scope?: 'project' | 'global';
+  engine?: string;
+  path?: string;
+}
+
+export type RemoteSkillProposalConflictCode =
+  | 'conflict-name'
+  | 'managed-projection'
+  | 'not-writable'
+  | 'not-found'
+  | 'target-missing'
+  | 'invalid-proposal';
+
+export type RemoteSkillProposalUnsupportedReason =
+  | 'race-lane'
+  | 'manager-off'
+  | 'not-completed'
+  | 'tool-failed'
+  | 'invalid-proposal';
+
+export type RemoteSkillProposalItemStatus =
+  | { index: number; state: 'ready'; target: RemoteSkillProposalTargetInfo; currentHash: string }
+  | {
+      index: number;
+      state: 'saved';
+      target: RemoteSkillProposalTargetInfo;
+      currentHash: string;
+      savedAt?: number;
+    }
+  | {
+      index: number;
+      state: 'drifted';
+      target: RemoteSkillProposalTargetInfo;
+      currentHash: string;
+      savedAt: number;
+      reason: 'content-changed';
+    }
+  | {
+      index: number;
+      state: 'conflict';
+      code: RemoteSkillProposalConflictCode;
+      message: string;
+      target?: RemoteSkillProposalTargetInfo;
+    }
+  | {
+      index: number;
+      state: 'unsupported';
+      reason: RemoteSkillProposalUnsupportedReason;
+      message: string;
+    }
+  | { index: number; state: 'unknown'; message: string };
+
+export interface RemoteSkillProposalStatusRequest {
+  sessionId: string;
+  messageId: string;
+  /** 缺省 = 全部；显式空数组 = 不查任何条目。 */
+  indexes?: number[];
+}
+
+export type RemoteSkillProposalStatusResult =
+  | { ok: true; items: RemoteSkillProposalItemStatus[] }
+  | { ok: false; code: string; error: string; items?: RemoteSkillProposalItemStatus[] };
 
 /** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
 export interface RemoteRaceResult {
