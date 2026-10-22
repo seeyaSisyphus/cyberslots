@@ -77,6 +77,7 @@ import {
 } from '../services/remoteRpc';
 import { PERSIST_KEY, partializePersistedState, type PersistedState } from './remotePersist';
 import type { DraftFileChip } from '@shared/fileChips';
+import { isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
 import {
   SUBAGENT_APPLY_EVENT,
@@ -110,20 +111,26 @@ export interface RaceFireInput {
   designateStrategy?: string;
   designateComment?: string;
   images?: { mime: string; dataBase64: string; name?: string }[];
+  /** 非图片附件（PDF / Office / 文本 / 代码）：服务端与 images 合并后统一校验落盘。 */
+  documents?: { mime: string; dataBase64: string; name?: string }[];
   /** 用户摘录（在发令面板逐条勾选/编辑后序列化）。**存在即为权威**：传空串
    *  表示用户关掉了携带，服务端不回落自动生成；缺席（老客户端）才兜底生成。 */
   contextSeed?: string;
 }
 /** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
  *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
- *  imageDatas 只存内存（base64 体积大，持久化会撑爆 localStorage）——
- *  持久化时剥离并保留 imageCount 供 📷 徽标提示。 */
+ *  imageDatas / documentDatas 只存内存（base64 体积大，持久化会撑爆 localStorage）——
+ *  持久化时剥离并保留 imageCount / documentCount 供徽标提示。 */
 export interface QueuedMessage {
   id: string;
   text: string;
   createdAt: number;
   imageCount?: number;
   imageDatas?: RemoteUserAttachment[];
+  /** 非图片附件张数（持久化保留；本体在 documentDatas，纯内存）。 */
+  documentCount?: number;
+  /** 非图片附件载荷（纯内存；编辑回填/补发时与 imageDatas 合并上送）。 */
+  documentDatas?: RemoteUserAttachment[];
   /** 文件引用魔法贴路径（非图片附件）：session.send/enqueue/steer 透传桌面登记，
    *  编辑回填时按标记从正文摘除并重建输入框胶囊。体积小可随队列持久化。 */
   fileAttachments?: string[];
@@ -148,6 +155,17 @@ export interface LocalImage {
   mime: string;
   dataBase64: string;
   previewUrl: string;
+}
+
+/** 本地待发非图片附件草稿（纯内存，与 LocalImage 同生命周期）。
+ *  `dataBase64` 为空串 = 仍在读取中（UI 显示处理中、发送判据返回 processing）。 */
+export interface DraftDocument {
+  /** 稳定键（原位替换 / 删除用；跨重渲染不变）。 */
+  key: string;
+  name: string;
+  mime: string;
+  size: number;
+  dataBase64: string;
 }
 
 interface RemoteStore extends PersistedState {
@@ -224,6 +242,8 @@ interface RemoteStore extends PersistedState {
   drafts: Record<string, string>;
   /** 输入框未发送图片草稿（按会话记忆，切会话不丢；纯内存，重启不保留）。 */
   draftImages: Record<string, LocalImage[]>;
+  /** 输入框未发送非图片附件草稿（按会话记忆；纯内存，重启不保留）。 */
+  draftDocs: Record<string, DraftDocument[]>;
   /** 输入框文件引用魔法贴草稿（按会话记忆；纯路径与文件名，随 drafts 持久化）。 */
   draftFiles: Record<string, DraftFileRef[]>;
   /** 子代理配置「生效进度」（engine → 状态；无待生效的引擎不建条目）。
@@ -354,6 +374,10 @@ interface RemoteStore extends PersistedState {
   setDraftImages: (
     sessionId: string,
     images: LocalImage[] | ((prev: LocalImage[]) => LocalImage[]),
+  ) => void;
+  setDraftDocs: (
+    sessionId: string,
+    docs: DraftDocument[] | ((prev: DraftDocument[]) => DraftDocument[]),
   ) => void;
   setDraftFiles: (
     sessionId: string,
@@ -538,6 +562,18 @@ function clearCtxOverflowDismissIfResolved(
   set({ ctxOverflowDismissed: next });
 }
 
+/**
+ * 队列项 `fileAttachments` 清洗：手机上传的非图片文档落在 `remote-attachments`
+ * 目录，它们不是工作区文件引用。旧桌面/旧 outbox 可能把它们混进该字段；若原样
+ * 透传，编辑队列项会把「文档已完整回填」误报成「部分附件保留在桌面队列中」。
+ * 只保留真正的文件魔法贴路径（目录段判据与主进程 settingsProjection 同源）。
+ */
+export function workspaceFileRefs(paths: string[] | undefined): string[] | undefined {
+  if (!paths?.length) return undefined;
+  const kept = paths.filter((p) => !isRemoteUploadPath(p));
+  return kept.length > 0 ? kept : undefined;
+}
+
 export const useRemoteStore = create<RemoteStore>()(
   persist(
     (set, get) => ({
@@ -639,6 +675,7 @@ export const useRemoteStore = create<RemoteStore>()(
       consumedQueued: {},
       drafts: {},
       draftImages: {},
+      draftDocs: {},
       draftFiles: {},
       locallyRead: {},
       subagentApply: {},
@@ -699,7 +736,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftDocs: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
       },
 
       refreshAll: async (reason?: string) => {
@@ -908,7 +945,12 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       fireRace: async (input) => {
-        const timeout = sendTimeoutMs(input.images?.map((im) => ({ dataBase64: im.dataBase64 })), 30_000, input.prompt);
+        const docs = input.documents ?? [];
+        const timeout = sendTimeoutMs(
+          [...(input.images ?? []), ...docs].map((im) => ({ dataBase64: im.dataBase64 })),
+          30_000,
+          input.prompt,
+        );
         const result = await client.call<RemoteRaceCreateResult>(
           'race.create',
           {
@@ -920,6 +962,8 @@ export const useRemoteStore = create<RemoteStore>()(
             designateStrategy: input.designateStrategy,
             designateComment: input.designateComment,
             images: input.images,
+            // 文档走独立字段：服务端与旧 images 合并后统一校验（race.create 兼容两代客户端）。
+            ...(docs.length > 0 ? { attachments: docs } : {}),
             contextSeed: input.contextSeed,
           },
           timeout,
@@ -1666,8 +1710,13 @@ export const useRemoteStore = create<RemoteStore>()(
             createdAt: old?.createdAt ?? Date.now(),
             imageCount: it.imageCount ?? old?.imageDatas?.length,
             imageDatas: old?.imageDatas,
+            // 文档张数：桌面投影带 documentCount（remote-upload 非图片附件），
+            // 旧桌面无此字段时沿用本机暂存；documentDatas 本体不出主机。
+            documentCount: it.documentCount ?? old?.documentDatas?.length ?? old?.documentCount,
+            documentDatas: old?.documentDatas,
             // 文件魔法贴：桌面快照优先，旧桌面（无此字段）回退本机暂存，编辑回填不丢胶囊。
-            fileAttachments: it.fileAttachments ?? old?.fileAttachments,
+            // 两侧都先清洗 remote-upload 文档：上传文档不是工作区文件引用。
+            fileAttachments: workspaceFileRefs(it.fileAttachments) ?? workspaceFileRefs(old?.fileAttachments),
             steering: it.steering,
             goal: it.goal || undefined,
             synced: true,
@@ -1708,6 +1757,12 @@ export const useRemoteStore = create<RemoteStore>()(
         const cur = get().draftImages[sessionId] ?? [];
         const next = typeof images === 'function' ? images(cur) : images;
         set({ draftImages: { ...get().draftImages, [sessionId]: next } });
+      },
+
+      setDraftDocs: (sessionId, docs) => {
+        const cur = get().draftDocs[sessionId] ?? [];
+        const next = typeof docs === 'function' ? docs(cur) : docs;
+        set({ draftDocs: { ...get().draftDocs, [sessionId]: next } });
       },
 
       setDraftFiles: (sessionId, files) => {

@@ -32,16 +32,9 @@ import { SkillProposalCard } from './SkillProposalCard';
   Circle,
   CircleAlert,
   CircleCheck,
-   Atom,
    Braces,
    Infinity as InfinityIcon,
-   Code,
-  FileCode2,
-  FileText,
-  Palette,
   Play,
-  Settings2,
-  Image as ImageFileIcon,
   ClipboardCheck,
   Copy,
   Database,
@@ -74,6 +67,8 @@ import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { escapeHtml } from '@shared/text';
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount } from '../selections';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
+import { uploadedDocumentNames, UserDocumentChips } from './UserDocumentChips';
+import { UserAttachments } from './UserAttachments';
 import type { ChatSelection } from '@shared/types';
 import {
   WORKFLOW_OUTCOME_KEYS,
@@ -107,7 +102,7 @@ import { useT, type MsgKey } from '../i18n';
 import UndoConfirmDialog from './UndoConfirmDialog';
 import SelectionViewerModal from './SelectionViewerModal';
 import ColumnOverlay from './ColumnOverlay';
-import { LIGHTBOX_FAILED, Lightbox } from './attachments';
+import { Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath, parseLocalFileHref } from './MdLink';
 import { FileLinkTip } from './FileLinkTip';
@@ -118,12 +113,17 @@ import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
 import { SubagentSection, SubagentStats, SubagentTranscript } from './SubagentTranscript';
+import { TaskLegacyMembers } from './TaskLegacyMembers';
 import { SubagentLivenessChip } from './SubagentLivenessChip';
 import { effortLabel, fmtCostNative, fmtDurationShort, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
-import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
+import { FileTypeIcon } from './FileTypeIcon';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { changeStatCh, DiffStat } from './changeStats';
 import { changesCache } from './workspace/WorkspacePanel';
+
+/** 图标映射已整体外移到叶子模块（契约 448/452，`UserDocumentChips` 共用同一真源）；
+ *  这里保留 re-export 维持既有公开面（`race/RaceSetup` 仍从本模块取）。 */
+export { FileTypeIcon };
 
 /** 系统提示行文案：结构化公告（bgDone）按当前语言重渲染，其余走引擎侧净化。
  *  非 hook 的 translate：本函数在 MessageItem 的渲染体内调用（与 i18n.ts 里
@@ -461,125 +461,12 @@ function FileChip({
 }
 
 // ------------------------------------------------------ user attachments
+// 图片附件区（缩略图 / 灯箱 / 读盘失败退化为文件 chip）已整体外移到叶子模块
+// `./UserAttachments`（契约 448/452：本文件停在祖父基线，新增与既有自包含簇不再
+// 继续压在宿主里）；白名单真源仍是 chipMarkers.ATTACHMENT_IMAGE_RE。
 
-/** 与主进程 attachments.ts 的图片白名单一致：只有 provider 可内联的格式
- *  才走缩略图，其余（含 bmp 等）一律显示为文件 chip。 */
-// ATTACHMENT_IMAGE_RE 已抽到 chipMarkers.ts（气泡渲染与复制打包共用同一白名单）。
-
-/** data URL 按路径缓存：同一附件在历史/回滚预览间复用，避免重复读盘。 */
-const attachmentDataUrlCache = new Map<string, string>();
-
-/** 用户消息图片附件缩略图：点击灯箱放大；文件缺失时退化为文件 chip。 */
-function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; onOpen: () => void; onLoaded: (path: string, src: string) => void; onFailed: (path: string) => void }): JSX.Element {
-  const t = useT();
-  const name = path.split(/[\\/]/).pop() ?? path;
-  const [src, setSrc] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    const cached = attachmentDataUrlCache.get(path);
-    if (cached) {
-      setSrc(cached);
-      onLoaded(path, cached);
-      return;
-    }
-    void window.cyberslots
-      .attachmentDataUrl(path)
-      .then((data) => {
-        if (!alive) return;
-        if (data) {
-          attachmentDataUrlCache.set(path, data);
-          setSrc(data);
-          onLoaded(path, data);
-        } else {
-          setFailed(true);
-          onFailed(path);
-        }
-      })
-      .catch(() => {
-        if (!alive) return;
-        setFailed(true);
-        onFailed(path);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [path]);
-  if (failed) return <AttachmentFileChip path={path} />;
-  return (
-    <Tip content={name}>
-    <button
-      type="button"
-      onClick={() => { if (src) onOpen(); }}
-      disabled={!src}
-      className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-line bg-bg-panel transition hover:border-accent/50 disabled:cursor-default"
-    >
-      {src ? (
-        <img src={src} alt={name} draggable={false} className="h-full w-full object-cover" />
-      ) : (
-        <BrandSpinner size={14} color="var(--accent)" />
-      )}
-    </button>
-    </Tip>
-  );
-}
-
-/** 非图片附件 chip：点击在文件管理器中定位，不丢原始路径上下文。 */
-function AttachmentFileChip({ path }: { path: string }): JSX.Element {
-  const t = useT();
-  const name = path.split(/[\\/]/).pop() ?? path;
-  return (
-    <Tip content={`${path} — ${t('openInExplorer')}`}>
-    <button
-      type="button"
-      onClick={() => void window.cyberslots.openIn('explorer', path)}
-      className="inline-flex max-w-52 items-center gap-1.5 rounded-xl border border-line bg-bg-panel px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-    >
-      <span className="inline-flex shrink-0 translate-y-px self-center"><FileTypeIcon name={name} size={12} /></span>
-      <span className="truncate">{name}</span>
-    </button>
-    </Tip>
-  );
-}
-
-/** 用户消息附件区：仅图片缩略图（点击灯箱预览）。文件引用已由
- *  UserBubble 内的 renderUserTextWithChips 行内渲染，不再独立显示。 */
-function UserAttachments({ attachments, bottomMarginClass = '' }: { attachments: string[]; bottomMarginClass?: string }): JSX.Element | null {
-  // 受控画廊索引（null = 关闭）+ 已就绪 data URL 表（缩略图异步读盘回填，未就绪槽位在灯箱内显占位）。
-  const [zoom, setZoom] = useState<number | null>(null);
-  const [srcs, setSrcs] = useState<Record<string, string>>({});
-  // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
-  const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
-  const rememberSrc = useCallback((path: string, src: string): void => {
-    setSrcs((prev) => (prev[path] === src ? prev : { ...prev, [path]: src }));
-  }, []);
-  // 读盘失败的附件（缩略图已退化为文件 chip）在灯箱里显「不可用」，并让箭头切换自动跳过。
-  const [failedPaths, setFailedPaths] = useState<string[]>([]);
-  const rememberFailed = useCallback((path: string): void => {
-    setFailedPaths((prev) => (prev.includes(path) ? prev : [...prev, path]));
-  }, []);
-  const images = attachments.filter((p) => ATTACHMENT_IMAGE_RE.test(p));
-  if (!images.length) return null;
-  return (
-    <div className={`flex flex-wrap items-center gap-1.5${bottomMarginClass ? ` ${bottomMarginClass}` : ''}`}>
-      {images.map((path, i) => (
-        <AttachmentThumb
-          key={path}
-          path={path}
-          onLoaded={rememberSrc}
-          onFailed={rememberFailed}
-          onOpen={() => { if (!controlActive) setZoom(i); }}
-        />
-      ))}
-      <Lightbox
-        srcs={images.map((p) => (failedPaths.includes(p) ? LIGHTBOX_FAILED : srcs[p] ?? null))}
-        index={zoom}
-        onIndexChange={setZoom}
-        onClose={() => setZoom(null)}
-      />
-    </div>
-  );
-}
+/** 手机上传的非图片附件（PDF / Office / 文本 / 代码）由 `UserDocumentChips` 叶子模块
+ *  渲染（契约 452：本文件停在祖父基线，新增 UI 一律外移）。 */
 
 /** 把用户气泡正文里的 `name(path)` 标记解析为行内 chip（文件附件 → FileChip，
  *  选区引用 → 输入框同款 oc-sel-chip 胶囊）。标记切分逻辑在 chipMarkers.ts
@@ -930,9 +817,12 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   // 提问气泡排版与边距策略：走 @shared/userBubbleLayout 单一真源纯函数，
   // 包含实体块统一采用 p-2.5 四向等宽环带，纯文本采用 px-3 py-2.5，彻底消除原 px-4 导致的 16px 偏心失衡。
   const annSelections = (msg.selections ?? []).filter(isAnnotationSelection);
+  // 手机上传的非图片附件：判定与胶囊行都在 `./UserDocumentChips`（契约 452）。
+  // 工作区文件引用（fileAttachments 魔法贴）仍由正文标记切分，绝不在这里重复展示。
   const layout = resolveUserBubbleLayout({
     text: msg.text,
     attachments: msg.attachments,
+    documentNames: uploadedDocumentNames(msg.attachments),
     webDebugCard: msg.webDebugCard,
     hasAnnotationCards: annSelections.length > 0,
   });
@@ -949,6 +839,8 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           {msg.attachments && msg.attachments.length > 0 && (
             <UserAttachments attachments={msg.attachments} bottomMarginClass={layout.imageMarginBottomClass} />
           )}
+          {/* 手机上传文档 — 只读胶囊行；与移动端气泡同构，文档名不再缺席 */}
+          <UserDocumentChips attachments={msg.attachments} bottomMarginClass={layout.documentMarginBottomClass} />
           {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
           {annSelections.map((sel, idx) => (
             <AnnotationSelectionCard
@@ -2036,6 +1928,18 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 不是结论，被抑制会让用户看不到「已派发」。
   const summaryRedundant = !c?.receipt && isSummaryRedundantByTranscript(summary, transcript);
   const sub = c?.subagent;
+  // 旧版批量卡（一张卡聚合多个成员）：transcriptIds 长度 >1 是唯一 legacy 判据；
+  // 新拆卡每卡只有一个成员。legacy 卡显示成员名单 + 按成员抽屉，不再冒认单个成员。
+  const legacyMembers = sub?.transcriptIds ?? [];
+  const legacyBatch = legacyMembers.length > 1;
+  // 结果段标签：preview 来源（wait 快照只给 `<preview>`）如实标「结果预览」。
+  const resultLabel = c?.receipt
+    ? t('subagentReceipt')
+    : active
+      ? t('subagentBrief')
+      : sub?.resultSource === 'preview'
+        ? t('subagentResultPreview')
+        : t('subagentResult');
   // 后台任务等待卡：引擎「等后台任务」调用靠 `content.bgWait` 标记套用本卡外观
   // （见 @shared/toolPresentation 的 task 判定 —— 裸 progress.line 不算 task，
   // 否则命令卡的流式进度行会把它误升级成任务卡），但它不是子代理 —— 卡头换沙漏
@@ -2059,7 +1963,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 引擎没给用量（codex 走汇总池、omp 无子代理用量通道…）：终态卡展开区如实说明，不留空白
   // 让人误以为界面丢了数据；派发回执卡不挂（它的用量本就不会有，回执标已正名）。
   const statsMissing = !!sub && !c?.receipt && !active && !stats;
-  const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPrompt || c?.taskPromptMissing
+  const hasDetail = legacyBatch || !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPrompt || c?.taskPromptMissing
     || c?.bgTracking === 'detached' || c?.bgFallbackSettled || statsMissing);
   const progressLine = c?.progress?.line;
   const activity = c?.progress?.activity;
@@ -2131,10 +2035,10 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             </div>
           )}
         </span>
-        <span className="min-w-0 flex-1 truncate text-ui text-ink">{msg.title || t('subagentTask')}</span>
+        <span className="min-w-0 flex-1 truncate text-ui text-ink">{legacyBatch ? legacyMembers.join(' · ') : msg.title || t('subagentTask')}</span>
         {/* 类别徽标：子代理类型（Explore/Reviewer/…），无 agentType 的旧卡零变化。 */}
-        {roleBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{roleBadge.icon} {roleBadge.label}</span>}
-        {modelBadge &&
+        {!legacyBatch && roleBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{roleBadge.icon} {roleBadge.label}</span>}
+        {!legacyBatch && modelBadge &&
           (modelDrift ? (
             <Tip content={t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })}>
               <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">
@@ -2169,7 +2073,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         )}
         {/* 子代理模型调用重试微标（claude tool_progress.subagent_retry）：中性色 ——
             重试是瞬时状态，不是失败（不借用错误色，契约 81）。仅运行期显示。 */}
-        {active && c?.retry && (
+        {!legacyBatch && active && c?.retry && (
           <span
             data-badge="subagent-retry"
             className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft"
@@ -2190,7 +2094,8 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
         {/* ⤢ 放大：与「展开」解耦（展开是就地内嵌，放大进全屏只读模态）。 */}
-        {(transcript.length > 0 || !!c?.taskPrompt) && (
+        {!(sub?.runEpoch !== undefined && (sub?.transcriptIds?.length ?? 0) === 0) &&
+          (transcript.length > 0 || !!c?.taskPrompt) && (
           <Tip content={t('subagentExpand')}>
             <span
               role="button"
@@ -2200,12 +2105,12 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
                 e.stopPropagation();
                 // 大窗本体由消息流层的 ExecTranscriptModalHost 渲染（跨卡片折叠存活）——
                 // 本卡被折进 `Worked for` 后大窗照旧开着，修「完成后弹窗被自动关掉」。
-                openExecTranscript({ sessionId, msgId: msg.id, kind: 'task', label: msg.title || t('subagentTask') });
+                openExecTranscript({ sessionId, msgId: msg.id, kind: 'task', ...(sub?.transcriptIds?.[0] !== undefined ? { agentId: sub.transcriptIds[0] } : {}), label: legacyBatch ? (legacyMembers[0] ?? t('subagentTask')) : (msg.title || t('subagentTask')) });
               }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.stopPropagation();
-                  openExecTranscript({ sessionId, msgId: msg.id, kind: 'task', label: msg.title || t('subagentTask') });
+                  openExecTranscript({ sessionId, msgId: msg.id, kind: 'task', ...(sub?.transcriptIds?.[0] !== undefined ? { agentId: sub.transcriptIds[0] } : {}), label: legacyBatch ? (legacyMembers[0] ?? t('subagentTask')) : (msg.title || t('subagentTask')) });
                 }
               }}
               className="shrink-0 self-center rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
@@ -2226,6 +2131,19 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         </div>
       )}
       <Collapsible open={open && hasDetail}>
+        {legacyBatch ? (
+          <>
+            {/* 卡级诚实性说明保留（不是 last-writer 单成员字段）。 */}
+            {c?.bgTracking === 'detached' && (
+              <p className="px-3 py-2 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
+            )}
+            {c?.bgFallbackSettled && (
+              <p className="px-3 py-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
+            )}
+            <TaskLegacyMembers sessionId={sessionId} msgId={msg.id} members={legacyMembers} active={active} />
+          </>
+        ) : (
+          <>
         {/* 无终态通道的卡：终态后微标已清，只有这句常驻说明留下「本应用并不知道它何时结束」的事实。 */}
         {c?.bgTracking === 'detached' && (
           <p className="px-3 py-2 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
@@ -2266,7 +2184,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
                 超阈值默认收起），不再就地手写第二份 —— 结果正文同样没有尺寸上限（数据层
                 已整体去截断，一条可到 MB 级），就地平铺会全量解析挂载。 */
               <SubagentSection
-                label={c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                label={resultLabel}
                 text={summary}
                 sessionId={sessionId}
               />
@@ -2307,12 +2225,14 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
                  同样恒 false（本支无 taskPrompt）—— 两处门控在此都是安全冗余。 */
               <SubagentSection
                 bare
-                label={c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                label={resultLabel}
                 text={summary}
                 sessionId={sessionId}
               />
             )}
           </div>
+        )}
+          </>
         )}
       </Collapsible>
       <ToolImages images={c?.images} />
@@ -3034,43 +2954,8 @@ function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
   );
 }
 // ------------------------------------------------------- file type icons
-
-/** 扩展名 → 文件类型图标（lucide + 品牌色），编辑卡片文件名前缀。 */
-const FILE_ICONS: Array<{ re: RegExp; Icon: typeof FileCode2; color?: string }> = [
-  { re: /\.(tsx|jsx)$/, Icon: Atom, color: '#61dafb' },
-  { re: /\.(ts|mts|cts)$/, Icon: FileCode2, color: '#3178c6' },
-  { re: /\.(js|mjs|cjs)$/, Icon: FileCode2, color: '#e8d44d' },
-  { re: /\.(json|jsonc)$/, Icon: Braces, color: '#cbcb41' },
-  { re: /\.(md|markdown)$/, Icon: FileText },
-  { re: /\.(css|scss|less|styl)$/, Icon: Palette, color: '#9575cd' },
-  { re: /\.vue$/, Icon: Code, color: '#42b883' },
-  { re: /\.svelte$/, Icon: Code, color: '#ff3e00' },
-  { re: /\.(html?|xml)$/, Icon: Code, color: '#e44d26' },
-  { re: /\.py$/, Icon: FileCode2, color: '#4b8bbe' },
-  { re: /\.rs$/, Icon: FileCode2, color: '#dea584' },
-  { re: /\.go$/, Icon: FileCode2, color: '#00add8' },
-  { re: /\.(java|kts?)$/, Icon: FileCode2, color: '#f89820' },
-  { re: /\.(c|h|cc|cpp|hpp)$/, Icon: FileCode2, color: '#649ad2' },
-  { re: /\.(sh|bash|ps1|bat|cmd)$/, Icon: TerminalSquare },
-  { re: /\.(ya?ml|toml|ini|env|conf|cfg)$/, Icon: Settings2 },
-  { re: /\.(svg|png|jpe?g|gif|webp|ico)$/, Icon: ImageFileIcon, color: '#6bc46d' },
-];
-
-export function FileTypeIcon({ name, size = 13 }: { name: string; size?: number }): JSX.Element {
-  // 常见框架/语言文件优先官方品牌 logo（.vue/.tsx/.py…，见 fileBrandLogos.tsx），
-  // 未命中回退 lucide 线稿 + 品牌色。
-  const brand = brandSpecFor(name);
-  if (brand) return <BrandLogoGlyph spec={brand.spec} size={size} className="shrink-0 self-center" />;
-  const hit = FILE_ICONS.find((f) => f.re.test(name.toLowerCase()));
-  const Icon = hit?.Icon ?? FileCode2;
-  return (
-    <Icon
-      size={size}
-      className={hit?.color ? 'shrink-0 self-center' : 'shrink-0 self-center text-ink-faint'}
-      style={hit?.color ? { color: hit.color } : undefined}
-    />
-  );
-}
+// 图标映射（FILE_ICONS + FileTypeIcon）已整体外移到 `./FileTypeIcon`（契约 448/452）；
+// 本模块只 re-export 公开面，见文件头 import 区。
 
 /** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating…"；
  *  完成后展示 +N −N 行数变更与 A/M/D 徽章，点击展开卡内 diff / patch。

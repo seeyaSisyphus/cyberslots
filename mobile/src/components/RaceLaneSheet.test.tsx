@@ -8,6 +8,9 @@
  *  - hideTurnStats：过滤 turn_end 统计行但保留回合折叠边界；
  *  - 人工补充指令（race.steer）：入口只给运行中的执行者/审计员，引擎 ACK
  *    后才回执成功；拒绝如实报错并保留草稿（见文件尾部 describe）。
+ *  - 补充指令的文档附件（PDF 等）：随 race.steer 的 attachments 上送，与图片
+ *    同口径（ACK 清空 / 拒绝保留 / 换道清空）。可失败性（契约 203）：去掉
+ *    race.steer 载荷里的 attachments 后这两条用例实测转红。
  */
 import { createRoot, type Root } from "react-dom/client";
 import { act } from "react";
@@ -145,12 +148,13 @@ const STOPPED_BUILDER_RACE: RemoteRaceGroup = {
   roleViews: { builder: { status: "closed", finished: false, active: true } },
 };
 
-/** race.steer 实参（组件下发形状：文本与图片至少其一）。 */
+/** race.steer 实参（组件下发形状：文本与图片/文档至少其一）。 */
 interface SteerParams {
   raceId: string;
   role: RemoteRaceRole;
   text: string;
   images?: { mime: string; dataBase64: string }[];
+  attachments?: { name?: string; mime: string; dataBase64: string }[];
 }
 
 function seedLane(
@@ -200,6 +204,17 @@ async function typeInto(el: HTMLTextAreaElement, value: string): Promise<void> {
   await act(async () => {
     setter.call(el, value);
     el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+/** 选择文档：文档选择器与图片选择器分离（accept 串由共享扩展名白名单派生，以 .pdf 起始）。 */
+async function pickDoc(host: HTMLElement, file: File): Promise<void> {
+  const input = host.querySelector<HTMLInputElement>('input[type="file"][accept*=".pdf"]');
+  await act(async () => {
+    if (!input) return;
+    Object.defineProperty(input, "files", { value: [file], configurable: true });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((res) => setTimeout(res, 20));
   });
 }
 
@@ -514,5 +529,88 @@ describe("RaceLaneSheet 人工补充指令（执行者/审计员运行中）", (
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
     }
+  });
+
+  it("文档附件：选择 PDF → chip 上屏 → race.steer 上送 attachments → ACK 后清空", async () => {
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder" });
+    root = r.root;
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+
+    // 输入器底栏图片按钮旁有文件入口
+    const labels = [...r.host.querySelectorAll("button")].map((b) => b.textContent ?? "");
+    expect(labels.some((text) => text.includes("添加文件"))).toBe(true);
+
+    await pickDoc(r.host, new File(["%PDF-1.4 fake"], "补充材料.pdf", { type: "application/pdf" }));
+    // 文档 chip 上屏（名称），且仅文档、无文本也可发送
+    expect(r.host.textContent ?? "").toContain("补充材料.pdf");
+    expect(findSendButton(r.host)?.disabled).toBe(false);
+
+    await clickEl(findSendButton(r.host));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+
+    const steerArgs = callMock.mock.calls.find(([method]) => method === "race.steer")?.[1] as SteerParams;
+    expect(steerArgs).toMatchObject({ raceId: "r1", role: "builder", text: "" });
+    expect(steerArgs?.images).toBeUndefined();
+    expect(steerArgs?.attachments).toHaveLength(1);
+    expect(steerArgs?.attachments?.[0]).toMatchObject({ name: "补充材料.pdf", mime: "application/pdf" });
+    expect((steerArgs?.attachments?.[0]?.dataBase64 ?? "").length).toBeGreaterThan(0);
+
+    // ACK 后输入器收起；重开时文档草稿已清空
+    expect(useRemoteStore.getState().toast?.message).toContain("引擎已受理");
+    expect(r.host.querySelector("textarea")).toBeNull();
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    expect(r.host.textContent ?? "").not.toContain("补充材料.pdf");
+  });
+
+  it("文档附件：引擎拒绝注入时草稿保留，重试仍带同一文档", async () => {
+    let failing = true;
+    const r = await renderSheet(RUNNING_MSGS, {
+      race: BUILDER_RACE,
+      role: "builder",
+      steer: () =>
+        failing
+          ? Promise.reject(new RpcError(4009, "race_steer_unsupported"))
+          : Promise.resolve({ delivery: "steered" }),
+    });
+    root = r.root;
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    await pickDoc(r.host, new File(["%PDF-1.4 retry"], "重试.pdf", { type: "application/pdf" }));
+    await clickEl(findSendButton(r.host));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+
+    // 拒绝如实报错，文档草稿原样保留、发送钮可重试
+    expect(useRemoteStore.getState().toast?.message ?? "").toContain("未收到指令");
+    expect(r.host.textContent ?? "").toContain("重试.pdf");
+    expect(findSendButton(r.host)?.disabled).toBe(false);
+
+    failing = false;
+    await clickEl(findSendButton(r.host));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    expect(r.host.querySelector("textarea")).toBeNull();
+    const steerCalls = callMock.mock.calls.filter(([method]) => method === "race.steer");
+    expect(steerCalls).toHaveLength(2);
+    expect((steerCalls[1]![1] as SteerParams).attachments?.[0]?.name).toBe("重试.pdf");
+  });
+
+  it("换泳道清空文档草稿（与图片同口径）", async () => {
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder" });
+    root = r.root;
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    await pickDoc(r.host, new File(["%PDF-1.4 lane"], "旧泳道.pdf", { type: "application/pdf" }));
+    expect(r.host.textContent ?? "").toContain("旧泳道.pdf");
+
+    await act(async () => {
+      seedLane("auditor", RUNNING_MSGS);
+      r.root.render(<RaceLaneSheet raceId="r1" race={AUDITOR_RACE} role="auditor" onClose={() => undefined} />);
+    });
+    await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
+    expect(r.host.textContent ?? "").not.toContain("旧泳道.pdf");
+    expect(findSendButton(r.host)?.disabled).toBe(true);
   });
 });

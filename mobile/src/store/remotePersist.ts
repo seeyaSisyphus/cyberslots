@@ -7,8 +7,8 @@
  *
  * 契约 20：name 逐字 `cyberlots-remote`、storage 仍由 store 侧组装
  * `createJSONStorage(() => dualStorage)`，三层存储与 cookie 凭据子集不在此处。
- * 契约 35：draftImages 纯内存，绝不进 partialize；queues 的 imageDatas 持久化时
- * 剥离，只留 imageCount。
+ * 契约 35：draftImages / draftDocs 纯内存，绝不进 partialize；queues 的
+ * imageDatas / documentDatas 持久化时剥离，只留 imageCount / documentCount。
  * 契约 308：超长草稿只决定「存不存」，整条跳过持久化；**绝不 slice 裁剪内容**。
  */
 
@@ -34,18 +34,22 @@ interface ProjectableQueuedMessage {
   imageCount?: number;
   /** 仅内存：base64 体积大，持久化会撑爆 localStorage，投影时剥离。 */
   imageDatas?: RemoteUserAttachment[];
+  documentCount?: number;
+  /** 仅内存：同 imageDatas，投影时剥离。 */
+  documentDatas?: RemoteUserAttachment[];
   fileAttachments?: string[];
   synced?: boolean;
   retryNonce?: string;
   fallbackForClientId?: string;
 }
 
-/** 持久化投影后的队列项（imageDatas 已剥离，其余字段逐字保留）。 */
+/** 持久化投影后的队列项（imageDatas / documentDatas 已剥离，其余字段逐字保留）。 */
 interface PersistedQueuedMessage {
   id: string;
   text: string;
   createdAt: number;
   imageCount?: number;
+  documentCount?: number;
   fileAttachments?: string[];
   synced?: boolean;
   retryNonce?: string;
@@ -71,8 +75,8 @@ export interface PersistedState {
 /**
  * persist partialize：恰好 10 个键。
  *
- * - queues：逐会话逐条投影，**剥离 imageDatas**（base64 撑爆配额），
- *   imageCount 取 `imageDatas.length || imageCount`；text 原样不截断（契约 308）。
+ * - queues：逐会话逐条投影，**剥离 imageDatas / documentDatas**（base64 撑爆配额），
+ *   计数取 `*Datas.length || *Count`；text 原样不截断（契约 308）。
  * - drafts：过滤空串；超 DRAFT_PERSIST_MAX_CHARS 整条跳过（不裁剪）；按插入序
  *   slice(-10) —— 因此 setDraft 更新既有键时必须把它挪到对象末尾。
  * - draftFiles：过滤空数组，同样只留最近 10 个会话。
@@ -95,6 +99,7 @@ export function partializePersistedState(s: PersistedState): PersistedState {
             text: q.text,
             createdAt: q.createdAt,
             imageCount: q.imageDatas?.length || q.imageCount,
+            documentCount: q.documentDatas?.length || q.documentCount,
             fileAttachments: q.fileAttachments,
             synced: q.synced,
             retryNonce: q.retryNonce,

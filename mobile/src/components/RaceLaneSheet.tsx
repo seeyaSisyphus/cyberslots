@@ -13,12 +13,12 @@
  *  - 进离场动画期间沿用最后一份角色/消息渲染，抽屉内容不闪空；
  *  - 引擎等待审批时角色会话不可从侧栏进入，抽屉内提供直通应答入口
  *    （桌面 RaceLane 同款事故兜底：曾出现选手审批卡死 25 分钟）；
- *  - 执行者/审计员运行中提供 💬 人工补充指令（含图片）：race.steer 走引擎
+ *  - 执行者/审计员运行中提供 💬 人工补充指令（含图片/文档）：race.steer 走引擎
  *    steer 通道即时注入当前回合，**仅引擎确认后回执成功**，不可注入如实报错
  *    并保留草稿（不做「排队到下一条」假成功：执行/审计常常没有下一条 prompt）。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CircleAlert, ImagePlus, MessageCircle, X } from 'lucide-react';
+import { CircleAlert, ImagePlus, MessageCircle, Paperclip, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
 import { rpcErrorMessage } from '../rpc/errors';
@@ -38,8 +38,20 @@ import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { StreamPane } from './StreamPane';
 import { SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
-import { client, type LocalImage } from '../store/remoteStore';
+import { client, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import {
+  addDocumentFiles,
+  attachmentSendErrorMessage,
+  attachmentTotalIssue,
+  DRAFT_DOCUMENT_ACCEPT,
+  documentDraftIssue,
+  documentIssueText,
+  draftDocumentsToPayload,
+  triggerDocumentPicker,
+} from '../services/attachments';
+import AttachmentChip from './AttachmentChip';
+import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { copyText } from '../services/clipboard';
 
@@ -152,8 +164,12 @@ export default function RaceLaneSheet({
   const [steerOpen, setSteerOpen] = useState(false);
   const [steerText, setSteerText] = useState('');
   const [steerImages, setSteerImages] = useState<LocalImage[]>([]);
+  /** 非图片文档草稿（PDF / Office / 文本 / 代码）：与图片同生命周期（换道/成功清空）。 */
+  const [steerDocs, setSteerDocs] = useState<DraftDocument[]>([]);
   const [steerSending, setSteerSending] = useState(false);
   const steerFileRef = useRef<HTMLInputElement>(null);
+  /** 文档选择器（与图片选择器分离：accept 白名单不同，共用会互相污染）。 */
+  const steerDocRef = useRef<HTMLInputElement>(null);
   // 图片额度按**本角色引擎**取单角色收图口径（omp 5 张、其余 10 张；7MiB 总量）——
   // 不是 race.create 的扇出额度（6 张 / 5MiB，那是对多选手同时抬图的总量收口）。
   const steerImageLimit = imageLimitForEngine(cfg?.engine);
@@ -172,6 +188,7 @@ export default function RaceLaneSheet({
     setSteerOpen(false);
     setSteerText('');
     setSteerImages([]);
+    setSteerDocs([]);
     setSteerSending(false);
   }, [raceId, role]);
   // 角色转停（冲线/失败/等待）立即收起输入器：不给已停的泳道留可发送的假入口。
@@ -179,14 +196,14 @@ export default function RaceLaneSheet({
     if (!canSteer) setSteerOpen(false);
   }, [canSteer]);
 
-  /** 发送补充指令（文本/图片至少其一）。桌面 race.steer 仅在**引擎确认注入**后
+  /** 发送补充指令（文本/图片/文档至少其一）。桌面 race.steer 仅在**引擎确认注入**后
    *  回执成功；引擎不支持/当前不可引导/角色未运行一律 4xxx 抛错 —— 失败保留
-   *  草稿与图片并如实报错，不做「排队到下一条」假成功（执行/审计常常没有下一条）。 */
+   *  草稿与附件并如实报错，不做「排队到下一条」假成功（执行/审计常常没有下一条）。 */
   const submitSteer = async (): Promise<void> => {
     const text = steerText.trim();
     const roleAtSend = steerRole;
     if (!roleAtSend || !canSteer || steerSending) return;
-    if (!text && steerImages.length === 0) return;
+    if (!text && steerImages.length === 0 && steerDocs.length === 0) return;
     // 图片配额判据走共享 imageDraftIssue（张数/体积/未编码完成），额度按本角色引擎 —— 超限保留草稿。
     const issue = imageDraftIssue(steerImages, undefined, { limit: steerImageLimit, byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (issue) {
@@ -203,6 +220,19 @@ export default function RaceLaneSheet({
       );
       return;
     }
+    // 文档判据走共享 documentDraftIssue（张数 → 处理中 → 类型 → 体积），与 race.steer
+    // 服务端口径同源（10 张 / 10MiB）—— 超限保留草稿、不发送；文案映射只走共享
+    // documentIssueText（契约 202：不留第二份四出口映射）。
+    const docIssue = documentDraftIssue(steerDocs);
+    if (docIssue) {
+      showToast(documentIssueText(docIssue));
+      return;
+    }
+    // 图片 + 文档合计整帧预算（分桶各自通过仍可能合计超限）。
+    if (attachmentTotalIssue(steerImages, steerDocs)) {
+      showToast(t('attachmentTooLarge'));
+      return;
+    }
     const gen = steerGenRef.current;
     setSteerSending(true);
     try {
@@ -215,9 +245,11 @@ export default function RaceLaneSheet({
           ...(steerImages.length
             ? { images: steerImages.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) }
             : {}),
+          // 文档走独立字段：服务端与 images 合并后统一校验落盘（兼容两代客户端）。
+          ...(steerDocs.length ? { attachments: draftDocumentsToPayload(steerDocs) } : {}),
         },
-        // 超时随载荷体积缩放（附件 + 文本，与发送类 RPC 同口径），基线 30s。
-        sendTimeoutMs(steerImages, 30_000, text),
+        // 超时随载荷体积缩放（图片 + 文档 + 文本，与发送类 RPC 同口径），基线 30s。
+        sendTimeoutMs([...steerImages, ...steerDocs], 30_000, text),
       );
       if (ack?.delivery !== 'steered') throw new Error('race_steer_unsupported');
       // 只通知当前仍在看的泳道；换道/离场后的迟到回执不得打断新泳道。
@@ -225,6 +257,7 @@ export default function RaceLaneSheet({
         showToast(t('raceLaneSteerSent', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) }));
         setSteerText('');
         setSteerImages([]);
+        setSteerDocs([]);
         setSteerOpen(false);
       }
     } catch (err) {
@@ -233,7 +266,10 @@ export default function RaceLaneSheet({
         const reason = err instanceof Error ? err.message : '';
         const fallback = t('raceLaneSteerFailed', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) });
         showToast(reason === 'race_not_steerable' || reason === 'race_steer_unsupported' || reason === 'race_invalid_state'
-          ? fallback : rpcErrorMessage(err, fallback));
+          ? fallback
+          : reason.includes('attachment')
+            ? attachmentSendErrorMessage(reason)
+            : rpcErrorMessage(err, fallback));
       }
     } finally {
       if (steerGenRef.current === gen) setSteerSending(false);
@@ -398,30 +434,35 @@ export default function RaceLaneSheet({
                 ))}
               </div>
             )}
+            {steerDocs.length > 0 && (
+              <div className="mt-1.5 flex gap-1.5 overflow-x-auto py-0.5 no-scrollbar">
+                {steerDocs.map((doc) => (
+                  <AttachmentChip
+                    key={doc.key}
+                    name={doc.name}
+                    mime={doc.mime}
+                    size={doc.size}
+                    compact
+                    onRemove={() => setSteerDocs((prev) => prev.filter((item) => item.key !== doc.key))}
+                  />
+                ))}
+              </div>
+            )}
             <div className="mt-1.5 flex items-center gap-2">
-              <input
-                ref={steerFileRef}
-                type="file"
+              {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202：不再手写第二份
+                  屏幕外 input；相册/文件两通道同一派发纪律，契约 358）。 */}
+              <HiddenAttachmentInput
+                inputRef={steerFileRef}
                 accept="image/*"
-                multiple
-                tabIndex={-1}
-                aria-hidden="true"
-                style={{
-                  position: 'fixed',
-                  top: '-9999px',
-                  left: '-9999px',
-                  opacity: 0,
-                  width: '1px',
-                  height: '1px',
-                  pointerEvents: 'none',
-                }}
-                onChange={(e) => {
-                  addImageFiles(e.target.files, steerImages, setSteerImages, showToast, {
-                    limit: steerImageLimit,
-                    byteLimit: MOBILE_IMAGE_BASE64_MAX,
-                  });
-                  e.target.value = '';
-                }}
+                onFiles={(files) => addImageFiles(files, steerImages, setSteerImages, showToast, {
+                  limit: steerImageLimit,
+                  byteLimit: MOBILE_IMAGE_BASE64_MAX,
+                })}
+              />
+              <HiddenAttachmentInput
+                inputRef={steerDocRef}
+                accept={DRAFT_DOCUMENT_ACCEPT}
+                onFiles={(files) => addDocumentFiles(files, steerDocs, setSteerDocs, showToast)}
               />
               <button
                 type="button"
@@ -430,6 +471,14 @@ export default function RaceLaneSheet({
                 style={{ borderColor: 'var(--line)' }}
               >
                 <ImagePlus size={12} /> {t('addImage')}
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerDocumentPicker(steerDocRef.current)}
+                className="flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] text-ink-faint transition active:bg-bg-hover active:text-ink"
+                style={{ borderColor: 'var(--line)' }}
+              >
+                <Paperclip size={12} /> {t('addFile')}
               </button>
               <div className="ml-auto flex items-center gap-2">
                 <button
@@ -442,7 +491,7 @@ export default function RaceLaneSheet({
                 <button
                   type="button"
                   onClick={() => void submitSteer()}
-                  disabled={steerSending || (!steerText.trim() && steerImages.length === 0)}
+                  disabled={steerSending || (!steerText.trim() && steerImages.length === 0 && steerDocs.length === 0)}
                   className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-[11.5px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
                 >
                   {steerSending && <BrandSpinner size={10} color="#fff" />}

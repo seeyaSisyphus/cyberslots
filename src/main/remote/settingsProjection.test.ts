@@ -123,31 +123,31 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
     expect(pub.opencodeHiddenModels).not.toBeUndefined();
   });
 
-  it('★ omp-rpc 第三栏缺省也**恒下发 []**（不是省略键）—— 删掉投影行即红', () => {
+  it('★ omp 第三栏缺省也**恒下发 []**（不是省略键）—— 删掉投影行即红', () => {
     // 与 opencode 同口径：`undefined` = 桌面无此功能（手机端整块只读），
     // `[]` = 有功能、当前全显示。写成条件展开（空则省略）会让新手机端配旧桌面退化成永久只读。
     const pub = toPublicSettings(legacySettings());
-    expect(pub.ompRpcHiddenModels).toEqual([]);
-    expect(pub.ompRpcHiddenModels).not.toBeUndefined();
+    expect(pub.ompHiddenModels).toEqual([]);
+    expect(pub.ompHiddenModels).not.toBeUndefined();
     // 键必须**在场**（不是靠 `?? []` 的读侧兜底；`in` 判定投影层真的写下了这一项）。
-    expect('ompRpcHiddenModels' in pub).toBe(true);
+    expect('ompHiddenModels' in pub).toBe(true);
   });
 
   it('显式值原样下发；显式空数组也是 []', () => {
-    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompRpcHiddenModels: ['rpc/z'] })))
-      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompRpcHiddenModels: ['rpc/z'] });
+    expect(toPublicSettings(legacySettings({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['rpc/z'] })))
+      .toMatchObject({ opencodeHiddenModels: ['a/x'], ompHiddenModels: ['rpc/z'] });
     expect(toPublicSettings(legacySettings({ opencodeHiddenModels: [] })).opencodeHiddenModels).toEqual([]);
-    expect(toPublicSettings(legacySettings({ ompRpcHiddenModels: [] })).ompRpcHiddenModels).toEqual([]);
+    expect(toPublicSettings(legacySettings({ ompHiddenModels: [] })).ompHiddenModels).toEqual([]);
   });
 
   it('★ 两栏各自独立、互不套用：只改一栏时另一栏投影不受影响', () => {
-    // 跨引擎套用是静默耦合（用户以为只在 omp 隐藏，omp-rpc 也跟着变）——两份黑名单
-    // 必须各读各的键。改错键名（如 omp-rpc 支读 ompHiddenModels）会让本用例转红。
+    // 跨引擎套用是静默耦合（用户以为只在 omp 隐藏，omp 也跟着变）——两份黑名单
+    // 必须各读各的键。改错键名（如 omp 支读 ompHiddenModels）会让本用例转红。
     const onlyOc = toPublicSettings(legacySettings({ opencodeHiddenModels: ['oc/x'] }));
-    expect(onlyOc).toMatchObject({ opencodeHiddenModels: ['oc/x'], ompRpcHiddenModels: [] });
+    expect(onlyOc).toMatchObject({ opencodeHiddenModels: ['oc/x'], ompHiddenModels: [] });
 
-    const onlyRpc = toPublicSettings(legacySettings({ ompRpcHiddenModels: ['rpc/z'] }));
-    expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompRpcHiddenModels: ['rpc/z'] });
+    const onlyRpc = toPublicSettings(legacySettings({ ompHiddenModels: ['rpc/z'] }));
+    expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: ['rpc/z'] });
   });
 
   it('antigravity 黑名单不下发（冻结期：不新增任何 agy 跨端面）', () => {
@@ -251,7 +251,7 @@ describe('toRemoteMessages turn_end usage 投影', () => {
         apiCallsEstimated: true,
         approx: false,
       },
-      engine: 'omp-rpc',
+      engine: 'omp',
       modelId: 'gpt-x',
       effort: 'high',
     } as unknown as UnifiedMessage;
@@ -267,7 +267,7 @@ describe('toRemoteMessages turn_end usage 投影', () => {
       approx: false,
     });
     // 回答信息卡快照字段同样下发（手机端据此渲染引擎/模型/思考档）。
-    expect(out.engine).toBe('omp-rpc');
+    expect(out.engine).toBe('omp');
     expect(out.modelId).toBe('gpt-x');
     expect(out.effort).toBe('high');
   });
@@ -853,6 +853,16 @@ describe('toRemoteMessageBody — 按需正文全文（defer 时代的「不截�
     expect(body.progress?.transcript?.[2]?.output).toBe(LONG);
   });
 
+  it('拆卡 runEpoch / resultSource 随延迟正文下发（消费端据此丢弃旧 run body）', () => {
+    const body = toRemoteMessageBody(
+      toolMsg({
+        status: 'completed',
+        content: { subagent: { runEpoch: 2, resultSource: 'preview' }, progress: { line: 'L' } },
+      }),
+    );
+    expect(body.subagent).toEqual({ runEpoch: 2, resultSource: 'preview' });
+  });
+
   it('非 tool_call 消息返回空体（不抛错）', () => {
     const body = toRemoteMessageBody({ kind: 'thinking', id: 'x', turnId: 1, text: 't', createdAt: 1 } as UnifiedMessage);
     expect(body).toEqual({});
@@ -1085,5 +1095,54 @@ describe('toRemoteMessages turn_end 后台任务链终态判据投影', () => {
     const out = toRemoteMessages([msg])[0];
     if (!out || out.kind !== 'turn_end') throw new Error('kind mismatch');
     expect(out.userStopped).toBe(true);
+  });
+});
+
+/**
+ * 用户消息附件投影（2026-10-21 手机端非图片附件）：
+ * 手机上传的文档落盘在 `remote-attachments/` 下，手机端读不了磁盘路径 ——
+ * 必须单列 `documentCount` / `documentNames`（去 uuid 前缀），且**不得**混进
+ * `fileAttachments`（那会被渲染成工作区文件胶囊，点开必然失败）。
+ */
+describe('toRemoteMessages 用户消息附件投影（图片 / 上传文档 / 工作区文件引用）', () => {
+  const U1 = '123e4567-e89b-42d3-a456-426614174000';
+  const U2 = '123e4567-e89b-42d3-a456-426614174001';
+  const U3 = '123e4567-e89b-42d3-a456-426614174002';
+
+  function userMsg(attachments: string[]): UnifiedMessage {
+    return {
+      kind: 'user',
+      id: 'u-attach',
+      turnId: 1,
+      text: '看这两个文件',
+      createdAt: 1,
+      attachments,
+    } as UnifiedMessage;
+  }
+
+  it('★ 上传文档单列 documentCount/documentNames；fileAttachments 只留真正文件引用', () => {
+    const out = toRemoteMessages([
+      userMsg([
+        `C:/data/remote-attachments/s1/${U1}-季度报告.pdf`,
+        `C:/data/remote-attachments/s1/${U2}-数据.xlsx`,
+        `C:/data/remote-attachments/s1/${U3}-shot.png`,
+        'D:/proj/src/main.ts',
+        // 文件名含 `remote-attachments` 子串但不在该目录：仍是工作区文件引用。
+        'D:/proj/remote-attachments-report.pdf',
+      ]),
+    ])[0];
+    if (!out || out.kind !== 'user') throw new Error('kind mismatch');
+    expect(out.imageCount).toBe(1);
+    expect(out.documentCount).toBe(2);
+    expect(out.documentNames).toEqual(['季度报告.pdf', '数据.xlsx']);
+    expect(out.fileAttachments).toEqual(['D:/proj/src/main.ts', 'D:/proj/remote-attachments-report.pdf']);
+  });
+
+  it('没有上传文档时不下发 document* 字段（wire 形状对旧客户端不变）', () => {
+    const out = toRemoteMessages([userMsg(['D:/proj/src/main.ts', `C:/data/remote-attachments/s1/${U3}-a.png`])])[0];
+    if (!out || out.kind !== 'user') throw new Error('kind mismatch');
+    expect(out.documentCount).toBeUndefined();
+    expect(out.documentNames).toBeUndefined();
+    expect(out.fileAttachments).toEqual(['D:/proj/src/main.ts']);
   });
 });

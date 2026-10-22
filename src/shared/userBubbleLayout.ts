@@ -19,6 +19,10 @@
  *  2. 纯文本提问（无图片/无大卡，仅含文本与行内胶囊 FileRefChip/SelRefChip）：
  *     外层气泡统一采用 `px-3 py-2.5`（水平 12px，垂直 10px，1.2:1 比例），
  *     消除原 16px 的过度留白与胶囊左侧断层，同时防首末行贴靠外框 22px 弧线。
+ *
+ *  3. 手机上传的非图片附件（桌面/移动端只读文档胶囊行）：同样属于实体块，
+ *     外层走 `p-2.5`；文档行后置卡片或正文时挂 `mb-2`，纯文档/末位归零，
+ *     与图片网格、批注卡共用同一套 10px 环带与 8px 呼吸间距判据。
  */
 
 import { FILE_CHIP_IMAGE_RE } from './fileChips';
@@ -36,6 +40,10 @@ export interface UserBubbleLayoutInput {
   previews?: readonly unknown[] | null;
   /** 移动端声明的图片数量（含未就绪等高骨架） */
   imageCount?: number | null;
+  /** 手机上传的非图片附件展示名（只读文档胶囊行；桌面/移动端同构） */
+  documentNames?: readonly string[] | null;
+  /** 显式声明是否有文档胶囊；未传时按 documentNames 探测 */
+  hasDocuments?: boolean;
   /** 桌面端 Web 调试数据魔法贴（console/network/mixed/storage） */
   webDebugCard?: unknown | null;
   /** 显式声明是否有浏览器批注卡；未传时自动按 selections 探测 */
@@ -47,6 +55,8 @@ export interface UserBubbleLayoutInput {
 export interface UserBubbleLayout {
   /** 是否存在图片实体缩略图 */
   hasImages: boolean;
+  /** 是否存在手机上传文档的只读胶囊行（与图片/卡片同属实体块） */
+  hasDocuments: boolean;
   /** 是否存在实体卡片（调试数据卡或浏览器批注卡） */
   hasCards: boolean;
   /** 是否存在任何实体几何块（图片或卡片） */
@@ -75,6 +85,12 @@ export interface UserBubbleLayout {
    * - 纯图片提问时为 '' (0px)，双端直接消费本类名，彻底杜绝调用点内联硬编码。
    */
   imageMarginBottomClass: 'mb-2' | '';
+  /**
+   * 手机上传文档胶囊行下边缘呼吸间距（双端单一真源）：
+   * - 后置有卡片或正文时为 'mb-2' (8px)；
+   * - 纯文档提问/文档为末位实体块时为 '' (0px)，保持四周 10px 绝对对称。
+   */
+  documentMarginBottomClass: 'mb-2' | '';
 }
 
 /**
@@ -88,21 +104,27 @@ export function resolveUserBubbleLayout(input: UserBubbleLayoutInput): UserBubbl
       (input.imageCount ?? 0) > 0 ||
       (input.attachments?.some((p) => FILE_CHIP_IMAGE_RE.test(p)) ?? false));
 
+  const hasDocuments =
+    input.hasDocuments ?? (input.documentNames?.length ?? 0) > 0;
+
   const hasAnnotationCards =
     input.hasAnnotationCards ??
     (input.selections?.some((s) => typeof s === 'object' && s !== null && isAnnotationSelection(s as ChatSelection)) ??
       false);
 
   const hasCards = !!input.webDebugCard || hasAnnotationCards;
-  const hasEntityBlock = hasImages || hasCards;
+  const hasEntityBlock = hasImages || hasCards || hasDocuments;
   const hasFollowingText = hasEntityBlock && text.length > 0;
-  const hasContentAfterImages = hasImages && (hasCards || text.length > 0);
+  const hasContentAfterImages = hasImages && (hasCards || hasDocuments || text.length > 0);
   const isPureEntityBubble = hasEntityBlock && !hasFollowingText && !hasContentAfterImages;
   const imageMarginBottomClass = hasContentAfterImages ? 'mb-2' : '';
   const entityMarginBottomClass = hasFollowingText ? 'mb-2' : '';
+  // 文档行在图片之后、卡片/正文之前：后置还有内容才留 8px 呼吸，末位归零。
+  const documentMarginBottomClass = hasDocuments && (hasCards || text.length > 0) ? 'mb-2' : '';
 
   return {
     hasImages,
+    hasDocuments,
     hasCards,
     hasEntityBlock,
     hasFollowingText,
@@ -111,5 +133,6 @@ export function resolveUserBubbleLayout(input: UserBubbleLayoutInput): UserBubbl
     bubblePaddingClass: hasEntityBlock ? 'p-2.5' : 'px-3 py-2.5',
     entityMarginBottomClass,
     imageMarginBottomClass,
+    documentMarginBottomClass,
   };
 }

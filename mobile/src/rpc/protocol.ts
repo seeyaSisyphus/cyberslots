@@ -64,6 +64,8 @@ export interface RemoteQueuedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 手机上传的非图片附件张数（remote-attachments 文档；队列行徽标）。 */
+  documentCount?: number;
   /** 文件引用路径（非图片附件）：手机端魔法贴气泡/编辑回填切分用。 */
   fileAttachments?: string[];
   /** 引导已注入运行中回合、等待引擎消费（user.echo）。 */
@@ -79,6 +81,8 @@ export interface RemoteQueueConsumedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 手机上传的非图片附件张数（桥接 pending 气泡显示文档徽标）。 */
+  documentCount?: number;
   /** 文件引用路径（非图片附件）：桥接 pending 气泡的魔法贴切分用。 */
   fileAttachments?: string[];
   goal?: boolean;
@@ -698,6 +702,10 @@ export interface RemoteTaskCardView {
     /** 该卡全部成员 id（含已终态；完整历史按 [0] 寻址）。 */
     transcriptIds?: string[];
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+    /** 拆卡重试代次（仅拆卡路径；折叠层据此 reset 旧 run 的转录/正文）。 */
+    runEpoch?: number;
+    /** 结果正文来源（preview 时卡面显示「预览」中性标注）。 */
+    resultSource?: 'output' | 'preview' | 'merge';
   };
 }
 
@@ -745,6 +753,8 @@ export interface RemoteMessageBody {
   progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
   /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
   skillProposals?: RemoteSkillProposalsView;
+  /** 拆卡 runEpoch / 结果来源：延迟正文取回时用于判断 body 是否属于旧 run。 */
+  subagent?: { runEpoch?: number; resultSource?: 'output' | 'preview' | 'merge' };
 }
 
 /** 技能投影目标（桌面 @shared/types 的 SkillTargetId 同形镜像）。 */
@@ -922,7 +932,7 @@ export interface RemoteAnnotationSelection {
 export type RemoteChatSelection = RemoteCodeSelection | RemoteTerminalSelection | RemoteAnnotationSelection;
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1061,7 +1071,7 @@ export type RemoteMessage =
         cachedInputTokens?: number;
         contextUsed?: number;
         apiCalls?: number;
-        /** true = apiCalls 是工具循环估算值（omp-rpc 无逐 API 调用信号），UI 据此显示 ≈。 */
+        /** true = apiCalls 是工具循环估算值（omp 无逐 API 调用信号），UI 据此显示 ≈。 */
         apiCallsEstimated?: boolean;
         approx?: boolean;
       };
@@ -1198,7 +1208,7 @@ export interface RemoteBackgroundTask {
 
 export interface SessionRuntimeView {
   /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
-   *  友好别名，不猜版本）；目录型引擎（codex/omp-rpc/opencode/dsh）为引擎目录的
+   *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
    *  displayName —— 展示名只在目录里，不投影则客户端只能显示原始 slug。
    *  选择/下发真值恒为 current/available，labels 只影响显示。
    *  pending：`available` 是启动期暂定兜底（引擎握手未完成，主进程只能拿
@@ -1232,14 +1242,14 @@ export interface SessionRuntimeView {
   towerSnapshot?: RemoteTowerSnapshot;
   /** 塔的实时在跑成员数（tower.members 事件喂值）。语言无关的计数真源。缺省 = 0。 */
   towerRunning?: number;
-  /** 思考档位值域；model = 值域所属模型（omp-rpc 随模型变化，服务端已按此作废旧模型值域）。 */
+  /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   capabilities?: SessionCapabilities;
   usage?: { used: number; size: number };
   /** 引擎原生 Goal 状态投影（null/缺省 = 无活跃 goal）。 */
   goal?: RemoteGoalView | null;
-  /** 回合级自动重试状态（客户端 turnRetry 与 omp-rpc 引擎内重试统一投影）。
+  /** 回合级自动重试状态（客户端 turnRetry 与 omp 引擎内重试统一投影）。
    *  缺省 = 无在途重试。`nextAt` 为「重试将发生」的 epoch ms（消费端以收帧时刻
    *  为锚点本地外推倒计时，不裸减对方时钟——同 turnElapsedMs 口径，契约 44）。
    *  `phase:'exhausted'` 为终态展示（重试链已耗尽）。 */
@@ -1572,6 +1582,9 @@ export interface RemoteUndoResult {
   attachments?: string[];
   /** 附件中图片的 data URL（attachments 是桌面磁盘路径手机不可读，用此字段回填）。 */
   images?: string[];
+  /** 附件中手机上传的非图片文档（remote-upload 路径，单条合计 base64 ≤ 10MiB），
+   *  供输入框回填文件草稿；工作区文件引用不在此列。 */
+  documents?: RemoteUserAttachment[];
   /** 被移除提问携带的选区引用快照（桌面端回填重建魔法贴用；手机端纯文本通道无选区胶囊概念，忽略）。
    *  桌面侧类型为 ChatSelection[]，移动端不消费故以 unknown[] 占位保持字段对齐。 */
   selections?: unknown[];
@@ -1596,14 +1609,16 @@ export interface RemoteSessionWorkspaceUpdateResult {
   untrusted?: { engine: EngineId; cwd: string };
 }
 
-/** session.send 附件载荷（手机相册图片）。mime 白名单 png/jpeg/webp/gif。 */
+/** session.send 附件载荷（图片或文档，base64；主进程落盘后走既有附件管线）。
+ *  图片走 png/jpeg/webp/gif；文档按 `@shared/mobileAttachmentPolicy` 的白名单
+ *  （pdf / office / 文本 / 代码）归一后落盘。 */
 export interface RemoteUserAttachment {
   name?: string;
   mime: string;
   dataBase64: string;
 }
 
-/** 定时任务附件：桌面已有路径（string）或手机新上传的图片载荷（base64）。 */
+/** 定时任务附件：桌面已有路径（string）或手机新上传的图片/文档载荷（base64）。 */
 export type RemoteCronAttachment = string | RemoteUserAttachment;
 
 
@@ -1729,7 +1744,7 @@ export type RemoteEngineSettingsCatalog = Partial<
     EngineId,
     {
       models: RemoteEngineModelOption[];
-      /** 未选具体模型时的引擎级兜底思考档位（codex/omp-rpc/claude 有；
+      /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
        *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
       defaultEfforts?: string[];
       /** 别名槽位 → 展示名（claude：ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME 或实际模型 id）。
@@ -1741,7 +1756,7 @@ export type RemoteEngineSettingsCatalog = Partial<
       presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
-      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp/omp-rpc 有）。
+      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
        *
        *  `models` 是给选择器用的、已滤掉黑名单 —— 管理列表**不能**用它渲染：
        *  刚隐藏的模型会当场从列表消失，用户再也点不回来（无法取消隐藏）。
@@ -1877,23 +1892,23 @@ export interface PublicSettings {
   terminalScrollback?: boolean;
   /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
   cronParallelConcurrency?: number;
-  /** 模型展示管理黑名单（opencode / omp-rpc）：设置页据此渲染每行的隐藏态。
+  /** 模型展示管理黑名单（opencode / omp）：设置页据此渲染每行的隐藏态。
    *
    *  **恒下发数组**（未设置 = `[]`）：手机端靠 `undefined` 与 `[]` 区分
    *  「桌面版本较旧、没这个功能」（只读态）与「有功能、当前一个都没隐藏」（可写）。
    *  写入 = **增量** `{add,remove}`（见下方 `*HiddenModelsDelta`）。 */
   opencodeHiddenModels?: string[];
-  /** omp-rpc 的隐藏模型黑名单。 */
-  ompRpcHiddenModels?: string[];
+  /** omp 的隐藏模型黑名单。 */
+  ompHiddenModels?: string[];
 }
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。
  *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
  *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。
- *  `opencodeHiddenModels` / `ompRpcHiddenModels`（读投影，整表）
+ *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）
  *  同样排除：写入走 `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompRpcHiddenModels'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1906,7 +1921,7 @@ export type PublicSettingsPatch = Partial<
   /** 模型展示黑名单：**增量**写（`{add,remove}`），主进程对权威当前值合并。
    *  不是整表 —— 整表会替用户没看过的 slug 做断言并静默抹掉另一端的改动。 */
   opencodeHiddenModelsDelta?: HiddenModelsDelta;
-  ompRpcHiddenModelsDelta?: HiddenModelsDelta;
+  ompHiddenModelsDelta?: HiddenModelsDelta;
 };
 
 /** 模型展示黑名单增量（与 `@shared/remote` 的 `HiddenModelsDelta` 同构）。 */

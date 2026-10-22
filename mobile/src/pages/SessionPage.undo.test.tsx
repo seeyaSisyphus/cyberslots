@@ -24,8 +24,19 @@ import SessionPage from './SessionPage';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 import { client } from '../store/remoteStore';
+import { RpcError } from '../rpc/client';
 
 const callMock = vi.spyOn(client, 'call');
+
+/** 手机上传文档的 wire 载荷（name/mime/dataBase64，与主进程 remote-attachments 同形）。 */
+const DOC_PAYLOAD = { name: '需求.pdf', mime: 'application/pdf', dataBase64: 'JVBERi0=' };
+
+/** 会话状态翻转（本机队列自动派发的触发闸：busy true → false）。 */
+function setSessionStatus(id: string, status: string): void {
+  useRemoteStore.setState((st) => ({
+    sessions: st.sessions.map((s) => (s.id === id ? ({ ...s, status } as never) : s)),
+  }));
+}
 
 let now = 1_700_000_000_000;
 
@@ -249,6 +260,253 @@ describe('SessionPage 回退提问整链路', () => {
       expect(errors).toEqual([]);
     } finally {
       console.error = origError;
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  // 破坏性自检：移除 stopLossOnUndoTimeout 分支（或只把超时调大而不做止损），
+  // 本用例即红（textarea 为空、toast 走 undoFailed、确认框仍开着）。
+  it('session.undo 回包超时：按预览正文回填输入框并关闭确认框（不再误报回退失败）', async () => {
+    const msgs = [
+      um('user', { text: '超时回填的提问' }),
+      um('text', { text: '回答', streaming: false }),
+      um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } }),
+    ];
+    seedSession('s-undo-timeout', msgs);
+    callMock.mockImplementation((method: string) => {
+      if (method === 'session.undo') return Promise.reject(new RpcError(-32000, 'timeout'));
+      if (method === 'session.undoPreview') return Promise.resolve({ files: [], unattributed: 0 });
+      if (method === 'session.getMessagesTail' || method === 'session.getMessages') {
+        return Promise.resolve({ total: msgs.length, items: msgs });
+      }
+      if (method === 'session.getMeta') {
+        return Promise.resolve({ id: 's-undo-timeout', title: '测试会话', engine: 'codex', status: 'idle', cwd: 'D:/proj', createdAt: now, updatedAt: now });
+      }
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({ models: { current: 'gpt-5', available: ['gpt-5'] }, modes: { current: 'default', available: ['default'], planMode: false } });
+      }
+      return Promise.resolve({});
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-undo-timeout" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+      const bubbles = Array.from(document.querySelectorAll('div')).filter(
+        (d) => d.textContent === '超时回填的提问' && d.closest('[data-msg-id]'),
+      );
+      const bubble = bubbles[bubbles.length - 1] as HTMLElement | undefined;
+      expect(bubble).toBeTruthy();
+
+      await act(async () => {
+        bubble!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+        await new Promise((r) => setTimeout(r, 420));
+        bubble!.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      });
+      const undoBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('回退到此处'),
+      );
+      expect(undoBtn).toBeTruthy();
+      await act(async () => { undoBtn!.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      const confirmBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('确认回退'),
+      );
+      expect(confirmBtn).toBeTruthy();
+      await act(async () => { confirmBtn!.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
+
+      expect(callMock.mock.calls.some((c) => c[0] === 'session.undo')).toBe(true);
+      // 超时止损：正文回到输入框（至少不让用户已输入的内容凭空消失）。
+      const textarea = document.querySelector('textarea') as HTMLTextAreaElement | null;
+      expect(textarea?.value).toBe('超时回填的提问');
+      expect(useRemoteStore.getState().toast?.message).toContain('回退回包超时');
+      // 确认框已关闭：再次回退必然 4000 not found，不能把用户困在重试里。
+      expect(
+        Array.from(document.querySelectorAll('button')).some((b) => b.textContent?.includes('确认回退')),
+      ).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  // 破坏性自检（契约 203）：删掉 handleConfirmUndo 里的
+  // `if (res.documents?.length) setDocs(draftDocumentsFromPayload(res.documents))`
+  // → 本用例红（draftDocs 为空、chip 不上屏、重发载荷没有文档）。
+  it('回退带文档的提问：documents 回填草稿、chip 上屏、可直接重发且重发后草稿清空', async () => {
+    const msgs = [
+      um('user', { text: '带文档的提问' }),
+      um('text', { text: '回答', streaming: false }),
+      um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } }),
+    ];
+    seedSession('s-undo-doc', msgs);
+    callMock.mockImplementation((method: string) => {
+      if (method === 'session.undo') return Promise.resolve({ text: '带文档的提问', documents: [DOC_PAYLOAD] });
+      if (method === 'session.undoPreview') return Promise.resolve({ files: [], unattributed: 0 });
+      if (method === 'session.getMessagesTail' || method === 'session.getMessages') {
+        return Promise.resolve({ total: msgs.length, items: msgs });
+      }
+      if (method === 'session.getMeta') {
+        return Promise.resolve({ id: 's-undo-doc', title: '测试会话', engine: 'codex', status: 'idle', cwd: 'D:/proj', createdAt: now, updatedAt: now });
+      }
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({ models: { current: 'gpt-5', available: ['gpt-5'] }, modes: { current: 'default', available: ['default'], planMode: false } });
+      }
+      return Promise.resolve({});
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-undo-doc" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+      const bubbles = Array.from(document.querySelectorAll('div')).filter(
+        (d) => d.textContent === '带文档的提问' && d.closest('[data-msg-id]'),
+      );
+      const bubble = bubbles[bubbles.length - 1] as HTMLElement | undefined;
+      expect(bubble).toBeTruthy();
+
+      await act(async () => {
+        bubble!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+        await new Promise((r) => setTimeout(r, 420));
+        bubble!.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+      });
+      const undoBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('回退到此处'),
+      );
+      expect(undoBtn).toBeTruthy();
+      await act(async () => { undoBtn!.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+      const confirmBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('确认回退'),
+      );
+      expect(confirmBtn).toBeTruthy();
+      await act(async () => { confirmBtn!.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 150)); });
+
+      // ① 文档回到草稿真源（store）+ chip 上屏（原始文件名，不带落盘 uuid）
+      const drafts = useRemoteStore.getState().draftDocs['s-undo-doc'] ?? [];
+      expect(drafts.map((d) => d.name)).toEqual(['需求.pdf']);
+      expect(drafts[0]?.size).toBe(5); // base64 'JVBERi0=' → 5 字节（按填充精确反算）
+      expect(document.body.textContent).toContain('需求.pdf');
+      // ② 正文同时回填
+      const textarea = document.querySelector('textarea') as HTMLTextAreaElement | null;
+      expect(textarea?.value).toBe('带文档的提问');
+
+      // ③ 可直接重发：发送钮可用 → 点击 → session.send 载荷含该文档
+      const sendBtn = document.querySelector('button[aria-label="发送"]') as HTMLButtonElement | null;
+      expect(sendBtn).toBeTruthy();
+      expect(sendBtn!.disabled).toBe(false);
+      await act(async () => {
+        sendBtn!.click();
+        await new Promise((r) => setTimeout(r, 80));
+      });
+      const sendCall = callMock.mock.calls.find((c) => c[0] === 'session.send');
+      expect(sendCall).toBeTruthy();
+      const payload = sendCall![1] as { text: string; attachments?: unknown };
+      expect(payload.text).toBe('带文档的提问');
+      expect(payload.attachments).toEqual([DOC_PAYLOAD]);
+      // ④ 发送成功清空草稿：重发后 chip 不得残留在输入框
+      expect(useRemoteStore.getState().draftDocs['s-undo-doc'] ?? []).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  // 破坏性自检（契约 203）：把 dispatchLocalQueued 里 doSend 的末参
+  // `head.documentDatas` 去掉 → 本用例红（载荷只剩 text，没有文档）。
+  it('本机队列带文档补发：session.send 载荷含该文档、出队且不残留草稿', async () => {
+    const msgs = [
+      um('user', { text: '先前的提问' }),
+      um('text', { text: '回答', streaming: false }),
+      um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } }),
+    ];
+    seedSession('s-queue-doc', msgs);
+    // 初始 busy（running）：回合收尾翻 idle 才会触发本机队列自动派发。
+    setSessionStatus('s-queue-doc', 'running');
+    useRemoteStore.setState({
+      queues: {
+        's-queue-doc': [
+          { id: 'q-doc-1', text: '队列里带文档的提问', createdAt: now, documentCount: 1, documentDatas: [DOC_PAYLOAD] },
+        ],
+      },
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-queue-doc" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+      await act(async () => {
+        setSessionStatus('s-queue-doc', 'idle');
+        await new Promise((r) => setTimeout(r, 100));
+      });
+
+      const sendCall = callMock.mock.calls.find((c) => c[0] === 'session.send');
+      expect(sendCall).toBeTruthy();
+      const payload = sendCall![1] as { text: string; attachments?: unknown };
+      expect(payload.text).toBe('队列里带文档的提问');
+      expect(payload.attachments).toEqual([DOC_PAYLOAD]);
+      // 出队 + 草稿不残留（补发用的是队列项里的 documentDatas，不回填输入框）
+      expect(useRemoteStore.getState().queues['s-queue-doc'] ?? []).toEqual([]);
+      expect(useRemoteStore.getState().draftDocs['s-queue-doc'] ?? []).toEqual([]);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  // goal 队列项的补发出口（resendGoal）单独覆盖：走 session.goalSet 而不是
+  // session.send，文档同样必须随 `attachments` 上送。
+  it('本机队列 goal 项带文档补发：session.goalSet 载荷含该文档', async () => {
+    const msgs = [
+      um('user', { text: '先前的提问' }),
+      um('text', { text: '回答', streaming: false }),
+      um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } }),
+    ];
+    seedSession('s-queue-goal', msgs);
+    setSessionStatus('s-queue-goal', 'running');
+    useRemoteStore.setState({
+      queues: {
+        's-queue-goal': [
+          { id: 'q-goal-1', text: '队列里的目标提问', createdAt: now, goal: true, documentCount: 1, documentDatas: [DOC_PAYLOAD] },
+        ],
+      },
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-queue-goal" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 60)); });
+      await act(async () => {
+        setSessionStatus('s-queue-goal', 'idle');
+        await new Promise((r) => setTimeout(r, 100));
+      });
+
+      const goalCall = callMock.mock.calls.find((c) => c[0] === 'session.goalSet');
+      expect(goalCall).toBeTruthy();
+      const payload = goalCall![1] as { text: string; attachments?: unknown };
+      expect(payload.text).toBe('队列里的目标提问');
+      expect(payload.attachments).toEqual([DOC_PAYLOAD]);
+      expect(useRemoteStore.getState().queues['s-queue-goal'] ?? []).toEqual([]);
+    } finally {
       await act(async () => root.unmount());
       host.remove();
     }

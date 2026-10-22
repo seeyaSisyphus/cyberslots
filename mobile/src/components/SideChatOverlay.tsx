@@ -7,7 +7,7 @@
  *   分支会话永不进首页列表，事件按 id 分键推送；
  * - 消息区：分支历史 = fork 时全量复制父会话 + 分支内新消息；种子历史仅作
  *   上下文，UI 只渲染 forkSeedCount 之后的新消息，向上分页也止于种子边界；
- * - 迷你 composer：textarea + 图片附件 + 语音输入 + 发送/停止 + 模型/思考深度切换
+ * - 迷你 composer：textarea + 图片/文档附件 + 语音输入 + 发送/停止 + 模型/思考深度切换
  *   （无斜线/排队 —— session.enqueue 未对分支放行，busy 时发送钮变停止钮）；
  * - 返回钮只关覆盖层（分支保留，下次打开幂等复用）；删除钮 sidechat.close
  *   阅后即焚；打开期间借 session.listChanged 探活，4004 = 桌面侧已删即关层。
@@ -17,16 +17,17 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, CircleAlert, Image as ImageIcon, Mic, Square, Trash2, X } from 'lucide-react';
+import { GitFork, CircleAlert, Image as ImageIcon, Mic, Paperclip, Square, Trash2 } from 'lucide-react';
 
-import type { RemoteMessage, RemoteUserAttachment, SidechatOpenResult } from '../rpc/protocol';
+import type { RemoteMessage, SidechatOpenResult } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（本地别名）。
 type RenderItem = RenderItemOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
 import { RpcError } from '../rpc/client';
-import { OLDER_PAGE_MAX_WITH_ANCHOR, client, fetchOlderPage, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage } from '../store/remoteStore';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, client, fetchOlderPage, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { MessageBubble } from './MessageBubble';
+import { DocumentDraftRow, HiddenAttachmentInput, ImageDraftRow } from './AttachmentDraftRow';
 import { Lightbox } from './Lightbox';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
@@ -44,10 +45,20 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useTurnCosts } from '../hooks/useTurnCosts';
+import { useDocumentDrafts } from '../hooks/useDocumentDrafts';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { copyText } from '../services/clipboard';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import {
+  attachmentSendErrorMessage,
+  attachmentTotalIssue,
+  DRAFT_DOCUMENT_ACCEPT,
+  documentDraftIssue,
+  documentIssueText,
+  draftDocumentsToPayload,
+  mergeAttachmentPayload,
+} from '../services/attachments';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemKey, type MessageWindow } from '../pages/messageWindow';
 
@@ -194,6 +205,9 @@ export default function SideChatOverlay({
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
   const setDraftImages = useRemoteStore((s) => s.setDraftImages);
   const images = draftImages ?? [];
+  // 文档草稿走共享 hook（状态/选择器/读取/发送前判据收口，SideChat 只做接线）。
+  const { docs, setDocs, docInputRef, pickDocuments, addFiles, removeDocument, ensureDocsSendable } =
+    useDocumentDrafts(sessionId, toast);
   /** 分支会话引擎的图片张数额度（omp=5，其余=10；与主会话同一真源）。 */
   const imageLimit = imageLimitForEngine(branch?.engine);
   const setImages = useCallback(
@@ -725,7 +739,7 @@ export default function SideChatOverlay({
     [refetch],
   );
 
-  const doSend = async (text: string, imgs?: LocalImage[]): Promise<void> => {
+  const doSend = async (text: string, imgs?: LocalImage[], docDrafts?: DraftDocument[]): Promise<void> => {
     // 发送前统一判据：不可发送时不撤草稿、不创建乐观气泡。
     const draftIssue = imageDraftIssue(imgs ?? [], branch?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (draftIssue) {
@@ -734,14 +748,31 @@ export default function SideChatOverlay({
       else toast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
       return;
     }
+    const docIssue = documentDraftIssue(docDrafts ?? []);
+    if (docIssue) {
+      toast(documentIssueText(docIssue));
+      return;
+    }
     // nonce 一次一换：连续发送同文本不命中服务端 120s 去重（同 SessionPage）。
     const nonce = crypto.randomUUID();
     setSending(true);
     const localId = `pending-${nonce}`;
-    const attachments: RemoteUserAttachment[] | undefined = imgs?.length
-      ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
-      : undefined;
-    setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined }]);
+    // 图片与文档合并为一条 attachments（服务端按 MIME 分流校验与落盘）——
+    // 合并口径走共享 `mergeAttachmentPayload`（契约 202：不留第二份手写实现）。
+    const attachments = mergeAttachmentPayload(imgs, draftDocumentsToPayload(docDrafts ?? []));
+    setPending((p) => [
+      ...p,
+      {
+        kind: 'user',
+        id: localId,
+        turnId: -1,
+        text,
+        createdAt: Date.now(),
+        imageCount: imgs?.length || undefined,
+        documentCount: docDrafts?.length || undefined,
+        documentNames: docDrafts?.length ? docDrafts.map((d) => d.name) : undefined,
+      },
+    ]);
     if (imgs?.length) setPreviews((pv) => ({ ...pv, [localId]: imgs.map((im) => im.previewUrl) }));
     try {
       const r = await client.call<{ accepted: true; messageId?: string }>(
@@ -769,14 +800,15 @@ export default function SideChatOverlay({
         delete next[localId];
         return next;
       });
-      setInput(text); // 失败恢复输入框与图片，不丢用户内容
+      setInput(text); // 失败恢复输入框、图片与文档，不丢用户内容
       if (imgs?.length) setImages(imgs);
+      if (docDrafts?.length) setDocs(docDrafts);
       const code = err instanceof RpcError ? err.code : 0;
       // busy（4009）不转排队（session.enqueue 未对分支放行），只提示。
       if (code === 4009) toast(isZh ? 'Sidechat 执行中，请稍候' : 'Sidechat is busy');
       else if (code === 4003) toast(isZh ? '会话已关闭' : 'Session closed');
       else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) {
-        toast(isZh ? '图片过大或格式不支持' : 'Image too large or unsupported');
+        toast(attachmentSendErrorMessage(err.message));
       } else if (code === -32602 && err instanceof RpcError && err.message.includes('frame_too_large')) {
         toast(isZh ? '内容过大，请分两条发送' : 'Message too large — split it up');
       } else toast(isZh ? '发送失败，请重试' : 'Send failed, please retry');
@@ -791,7 +823,7 @@ export default function SideChatOverlay({
       // 录音中（含收尾冲刷窗口）点击发送：同步结算全部识别文本后投递
       text = completeVoiceFinish().trim();
     }
-    if (!tailLoaded || (!text && images.length === 0) || busy) return;
+    if (!tailLoaded || (!text && images.length === 0 && docs.length === 0) || busy) return;
     // 发送前统一判据（张数/编码完成/体积）：超限保留草稿并阻止发送。
     const draftIssue = imageDraftIssue(images, branch?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (draftIssue) {
@@ -800,11 +832,20 @@ export default function SideChatOverlay({
       else toast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
       return;
     }
+    // 文档判据走共享 hook（读 store 当前草稿；有阻碍时 toast 并保留草稿）。
+    if (!ensureDocsSendable()) return;
+    // 图片 + 文档合计整帧预算（服务端 totalBase64 同源；分桶各自通过仍可能合计超限）。
+    if (attachmentTotalIssue(images, docs)) {
+      toast(t('attachmentTooLarge'));
+      return;
+    }
     haptics.impact('light');
     const imgs = images;
+    const docDrafts = docs;
     setInput('');
     setImages([]);
-    await doSend(text, imgs);
+    setDocs([]);
+    await doSend(text, imgs, docDrafts);
   };
 
   const stopTurn = async (): Promise<void> => {
@@ -1206,27 +1247,17 @@ export default function SideChatOverlay({
           volume={sttVolume}
           onComplete={stopVoiceInput}
         />
-        {/* 隐藏的相册选择入口（同 SessionPage）：type=file accept=image/* 唤起系统相册 */}
-        <input
-          ref={fileInputRef}
-          type="file"
+        {/* 隐藏的相册选择入口（同 SessionPage）：共享 HiddenAttachmentInput（契约 202） */}
+        <HiddenAttachmentInput
+          inputRef={fileInputRef}
           accept="image/*"
-          multiple
-          tabIndex={-1}
-          aria-hidden="true"
-          style={{
-            position: 'fixed',
-            top: '-9999px',
-            left: '-9999px',
-            opacity: 0,
-            width: '1px',
-            height: '1px',
-            pointerEvents: 'none',
-          }}
-          onChange={(e) => {
-            addImageFiles(e.target.files, images, setImages, toast, { limit: imageLimit });
-            e.target.value = ''; // 允许连续选择同一张
-          }}
+          onFiles={(files) => addImageFiles(files, images, setImages, toast, { limit: imageLimit })}
+        />
+        {/* 隐藏的文件选择入口（非图片附件）：与相册同一派发纪律，accept 由共享策略派生 */}
+        <HiddenAttachmentInput
+          inputRef={docInputRef}
+          accept={DRAFT_DOCUMENT_ACCEPT}
+          onFiles={addFiles}
         />
         <div
           className="relative rounded-modal shadow-sm transition"
@@ -1235,35 +1266,18 @@ export default function SideChatOverlay({
             background: 'var(--bg-input)',
           }}
         >
-          {images.length > 0 && (
-            <div className="view-enter flex gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
-              {images.map((im, i) => (
-                <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
-                  <img
-                    src={im.previewUrl}
-                    alt=""
-                    onClick={() => setPreviewIndex(i)}
-                    className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
-                    style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
-                  />
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (im.previewUrl.startsWith('blob:')) {
-                        try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
-                      }
-                      setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
-                    }}
-                    className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white shadow-sm backdrop-blur-md transition active:scale-90"
-                    aria-label="移除图片"
-                  >
-                    <X size={9} strokeWidth={2.5} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
+          {/* 图片草稿行：共享 ImageDraftRow（与主输入卡/长文放大框同几何，契约 70/202） */}
+          <ImageDraftRow
+            images={images}
+            onOpen={(i) => setPreviewIndex(i)}
+            onRemove={(url) => {
+              if (url.startsWith('blob:')) {
+                try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+              }
+              setImages((list) => list.filter((x) => x.previewUrl !== url));
+            }}
+          />
+          <DocumentDraftRow docs={docs} onRemove={sending ? undefined : removeDocument} />
           <textarea
             ref={inputRef}
             value={input}
@@ -1291,19 +1305,29 @@ export default function SideChatOverlay({
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={t('sidechatPlaceholder')}
-            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
+            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 || docs.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
-          {/* 控件行：与 SessionPage 主对话同构 —— 左侧相册按钮，弹性留白，右侧模型/思考深度/上下文/语音/发送紧凑等距对齐 */}
+          {/* 控件行：与 SessionPage 主对话同构 —— 左侧相册/文件两个 32px 幽灵按钮，弹性留白，右侧模型/思考深度/上下文/语音/发送紧凑等距对齐 */}
           <div className="flex items-center px-2 pb-2">
-            <div className="flex shrink-0 items-center">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
                 onClick={() => triggerImagePicker(fileInputRef.current)}
+                disabled={sending}
                 aria-label={t('addImage')}
-                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90"
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90 disabled:opacity-40"
               >
                 <ImageIcon size={16} />
+              </button>
+              <button
+                type="button"
+                onClick={() => pickDocuments()}
+                disabled={sending}
+                aria-label={t('addFile')}
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90 disabled:opacity-40"
+              >
+                <Paperclip size={16} />
               </button>
             </div>
             {/* 弹性空位：把模型/思考深度/上下文/语音/发送推到右侧 */}
@@ -1358,12 +1382,12 @@ export default function SideChatOverlay({
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0)}
+                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && docs.length === 0)}
                 aria-label={t('send')}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 style={{
                   background: 'var(--accent)',
-                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0)) ? 0.3 : 1,
+                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && docs.length === 0)) ? 0.3 : 1,
                 }}
               >
                 <Ic name="send" size={15} />

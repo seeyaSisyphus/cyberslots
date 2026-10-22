@@ -233,4 +233,53 @@ describe('提问气泡内卡片/附件边距对称契约', () => {
     expect(bubble?.classList.contains('py-2.5')).toBe(true);
     expect(bubble?.classList.contains('px-4')).toBe(false);
   });
+
+  // 破坏性自检：移除 UserBubble 的 uploadedDocs / UserDocumentChips 或 layout 的
+  // documentNames 入参，本组两条用例即红（文档名不出现 / 纯文档气泡退回 px-3）。
+  it('手机上传纯文档：桌面气泡出现文档名，按实体块 p-2.5，文档行末位不带 mb-2', async () => {
+    const msg = userMsg({
+      text: '',
+      attachments: [
+        'C:/Users/x/AppData/Roaming/cyberslots/remote-attachments/123e4567-e89b-12d3-a456-426614174000-需求说明.pdf',
+      ],
+    });
+    const host = await render(msg);
+    // 文档名去 uuid 前缀后可见（审核 blocking 的核心验收点）
+    expect(host.textContent).toContain('需求说明.pdf');
+    expect(host.textContent).not.toContain('123e4567-e89b-12d3-a456-426614174000');
+    const docRow = host.querySelector('.rounded-sheet .flex.flex-wrap');
+    expect(docRow).not.toBeNull();
+    expect(docRow?.classList.contains('mb-2')).toBe(false);
+    const bubble = host.querySelector('.rounded-sheet');
+    expect(bubble?.classList.contains('p-2.5')).toBe(true);
+    expect(bubble?.classList.contains('px-4')).toBe(false);
+  });
+
+  it('手机上传文档 + 正文：文档行挂 mb-2 呼吸间距，正文照常渲染', async () => {
+    const msg = userMsg({
+      text: '请读这份文档',
+      attachments: [
+        'C:/Users/x/AppData/Roaming/cyberslots/remote-attachments/123e4567-e89b-12d3-a456-426614174000-需求说明.pdf',
+      ],
+    });
+    const host = await render(msg);
+    expect(host.textContent).toContain('需求说明.pdf');
+    expect(host.textContent).toContain('请读这份文档');
+    const docRow = host.querySelector('.rounded-sheet .flex.flex-wrap');
+    expect(docRow?.classList.contains('mb-2')).toBe(true);
+    const bubble = host.querySelector('.rounded-sheet');
+    expect(bubble?.classList.contains('p-2.5')).toBe(true);
+  });
+
+  it('工作区文件名含 remote-attachments 字样（非目录段）不误判为手机上传文档', async () => {
+    const msg = userMsg({
+      text: '看看这个文件',
+      attachments: ['D:/proj/remote-attachments-report.pdf'],
+    });
+    const host = await render(msg);
+    // 目录段判据：文件名里的 remote-attachments 不得命中，故不渲染文档胶囊。
+    expect(host.textContent).not.toContain('remote-attachments-report.pdf');
+    const bubble = host.querySelector('.rounded-sheet');
+    expect(bubble?.classList.contains('px-3')).toBe(true);
+  });
 });

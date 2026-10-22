@@ -181,6 +181,86 @@ describe('MessageBubble AI 正文行内 FileChip', () => {
   });
 });
 
+describe('MessageBubble 文档附件胶囊', () => {
+  it('documentNames 渲染只读文档胶囊（去 uuid 前缀、无删除按钮）', async () => {
+    const { host, cleanup } = await renderBubble({
+      kind: 'user',
+      id: 'msg-doc-1',
+      turnId: 1,
+      text: '看这份文档',
+      createdAt: Date.now(),
+      documentNames: ['12345678-1234-1234-1234-123456789abc-需求.pdf', 'a.xlsx'],
+    });
+
+    const chips = Array.from(host.querySelectorAll('span[title]')).filter((el) =>
+      ['需求.pdf', 'a.xlsx'].includes(el.getAttribute('title') ?? ''),
+    );
+    expect(chips.length).toBe(2);
+    expect(chips[0]?.textContent).toContain('需求.pdf');
+    expect(chips[0]?.textContent).not.toContain('12345678-');
+    // 手机端没有可读的落盘路径：不提供删除/打开入口
+    expect(host.querySelector('button[aria-label^="移除附件"]')).toBeNull();
+    expect(host.querySelector('button[title="需求.pdf"]')).toBeNull();
+    expect(host.textContent).toContain('看这份文档');
+    // 文档 + 正文：按实体块 p-2.5，文档行挂 mb-2（@shared/userBubbleLayout 单一真源）
+    expect(chips[0]?.parentElement?.className).toContain('mb-2');
+    expect(host.querySelector('.rounded-\\[22px\\]')?.className).toContain('p-2.5');
+
+    await cleanup();
+  });
+
+  // 破坏性自检：不把 documentNames 传给 resolveUserBubbleLayout，纯文档气泡会退回
+  // px-3 py-2.5（本用例 p-2.5 断言即红）。
+  it('纯文档（无正文）：按实体块 p-2.5，文档行末位不带 mb-2', async () => {
+    const { host, cleanup } = await renderBubble({
+      kind: 'user',
+      id: 'msg-doc-pure',
+      turnId: 1,
+      text: '',
+      createdAt: Date.now(),
+      documentNames: ['需求.pdf'],
+    });
+
+    const chip = host.querySelector('span[title="需求.pdf"]');
+    expect(chip).not.toBeNull();
+    expect(chip?.parentElement?.className).not.toContain('mb-2');
+    expect(host.querySelector('.rounded-\\[22px\\]')?.className).toContain('p-2.5');
+
+    await cleanup();
+  });
+
+  it('documentNames 与 fileAttachments 魔法贴并行：文件胶囊切分不受影响', async () => {
+    const { host, cleanup } = await renderBubble({
+      kind: 'user',
+      id: 'msg-doc-2',
+      turnId: 1,
+      text: 'main.ts(D:/proj/main.ts)\n\n看看这份文档',
+      createdAt: Date.now(),
+      documentNames: ['需求.pdf'],
+      fileAttachments: ['D:/proj/main.ts'],
+    });
+
+    expect(host.querySelectorAll('.file-chip').length).toBe(1);
+    expect(host.querySelector('span[title="需求.pdf"]')).toBeTruthy();
+    // 文档名不是工作区路径，绝不能被当成魔法贴标记吃掉
+    expect(host.textContent).toContain('看看这份文档');
+
+    await cleanup();
+  });
+
+  it('无 documentNames 时不渲染文档胶囊（旧桌面投影兼容）', async () => {
+    const { host, cleanup } = await renderBubble({
+      kind: 'user',
+      id: 'msg-doc-3',
+      turnId: 1,
+      text: '普通提问',
+      createdAt: Date.now(),
+    });
+    expect(host.querySelectorAll('span[title]').length).toBe(0);
+    await cleanup();
+  });
+});
+
 describe('MessageBubble 选区/批注魔法贴', () => {
   it('代码选区标记渲染为带行号副标签的胶囊，点击回调携带 messageId 与 ref', async () => {
     const onOpenSelection = vi.fn();
@@ -237,6 +317,59 @@ describe('MessageBubble 选区/批注魔法贴', () => {
     expect(chips[0]?.textContent).toContain('3 行');
     expect(chips[1]?.textContent).toContain('页面批注：改这个');
     expect(host.querySelector('button.file-chip')).toBeNull();
+
+    await cleanup();
+  });
+});
+
+describe('MessageBubble 文档附件胶囊（documentNames / documentCount）', () => {
+  it('历史投影有 documentNames：逐个渲染只读胶囊（去 uuid 前缀）', async () => {
+    const { host, cleanup } = await renderBubble({
+      kind: 'user',
+      id: 'msg-doc-1',
+      turnId: 1,
+      text: '看下这份需求',
+      createdAt: Date.now(),
+      documentCount: 1,
+      documentNames: ['需求规格.pdf'],
+    });
+
+    const chips = Array.from(host.querySelectorAll('span[title]'));
+    expect(chips.map((c) => c.getAttribute('title'))).toEqual(['需求规格.pdf']);
+    expect(host.textContent).toContain('需求规格.pdf');
+
+    await cleanup();
+  });
+
+  it('桥接气泡只有 documentCount（消息未落账）：按张数补通用占位，不留空白气泡', async () => {
+    const { host, cleanup } = await renderBubble({
+      kind: 'user',
+      id: 'disp-q1',
+      turnId: -1,
+      text: '',
+      createdAt: Date.now(),
+      documentCount: 2,
+    });
+
+    const titles = Array.from(host.querySelectorAll('span[title]')).map((c) => c.getAttribute('title'));
+    expect(titles).toEqual(['附件', '附件']);
+
+    await cleanup();
+  });
+
+  it('names 与 count 混合（部分历史缺失）：真名在前，差额补占位', async () => {
+    const { host, cleanup } = await renderBubble({
+      kind: 'user',
+      id: 'msg-doc-2',
+      turnId: 1,
+      text: '',
+      createdAt: Date.now(),
+      documentCount: 3,
+      documentNames: ['a.pdf'],
+    });
+
+    const titles = Array.from(host.querySelectorAll('span[title]')).map((c) => c.getAttribute('title'));
+    expect(titles).toEqual(['a.pdf', '附件', '附件']);
 
     await cleanup();
   });

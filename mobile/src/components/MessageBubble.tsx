@@ -15,6 +15,7 @@ import { haptics } from '../services/haptics';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { fileChipMarker, fileChipName, splitTextByMarkers } from '@shared/fileChips';
 import FileIcon from './workspace/fileIcons';
+import AttachmentChip from './AttachmentChip';
 import type { RemoteSelectionRef } from '../rpc/protocol';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
@@ -741,10 +742,21 @@ function UserMessageBubble({
     },
   });
 
+  // 文档胶囊：历史投影给 documentNames（去 uuid 展示名）；队列桥接气泡只有
+  // documentCount（消息尚未落账，拿不到文件名）。后者按张数补通用占位，
+  // 否则纯文档排队项在空窗期是一个完全空白的气泡。
+  const documentNames = msg.documentNames ?? [];
+  const documentPlaceholders = Math.max(0, (msg.documentCount ?? 0) - documentNames.length);
+  const hasDocumentBlock = documentNames.length > 0 || documentPlaceholders > 0;
+
   const layout = resolveUserBubbleLayout({
     text: msg.text,
     previews,
     imageCount: msg.imageCount,
+    documentNames,
+    // 只有张数时也必须走「实体块」排版（等宽环带 + 8px 下边缘），
+    // 否则纯文档占位会落到纯文本内边距上（契约 239/165 单一真源）。
+    hasDocuments: hasDocumentBlock,
   });
 
   return (
@@ -789,6 +801,21 @@ function UserMessageBubble({
               <div key={i} className="img-ph h-16 w-16 rounded-xl">
                 <Image size={18} strokeWidth={1.5} />
               </div>
+            ))}
+          </div>
+        )}
+        {hasDocumentBlock && (
+          // 手机上传的非图片附件（PDF / Office / 文本 / 代码）：主进程投影只回传
+          // 去 uuid 前缀的展示名（落盘路径手机不可读，故不做点击打开）。
+          // 与 fileAttachments 魔法贴切分完全独立 —— 这里只做只读展示。
+          // 下边缘呼吸间距走 @shared/userBubbleLayout 单一真源（纯文档/末位归零）。
+          // 桥接气泡只有张数：补 `attachmentFile` 通用占位，不假装知道文件名。
+          <div className={`flex flex-wrap gap-1.5${layout.documentMarginBottomClass ? ` ${layout.documentMarginBottomClass}` : ''}`}>
+            {documentNames.map((name, i) => (
+              <AttachmentChip key={`${name}#${i}`} name={name} compact tone="muted" />
+            ))}
+            {Array.from({ length: documentPlaceholders }, (_, i) => (
+              <AttachmentChip key={`doc-ph-${i}`} name={t('attachmentFile')} compact tone="muted" />
             ))}
           </div>
         )}

@@ -21,6 +21,7 @@ import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
+import { displayAttachmentName, isRemoteUploadPath } from '@shared/mobileAttachmentPolicy';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
 import type { RemoteSelectionRef } from '@shared/remote';
 import type { SkillProposalsView } from '@shared/skillProposal';
@@ -342,13 +343,17 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
           // 完整历史寻址键（含已终态成员；只出 id，绝不投影内部 sessionFile 路径）。
           transcriptIds: sub.transcriptIds,
           stats: sub.stats,
+          // 拆卡重试代次与结果来源：手机端折叠层据此 reset 旧 run、卡面标注 preview。
+          runEpoch: sub.runEpoch,
+          resultSource: sub.resultSource,
         }
       : undefined,
   };
 }
 
 /** UnifiedMessage → 手机可渲染投影：剥附件本体/选区快照/webDebugCard 与工具正文（图片
- *  只给张数；文件引用路径以 fileAttachments 保留，选区以 RemoteSelectionRef 精简投影
+ *  只给张数；手机上传的文档只给张数与去 uuid 前缀的展示名；文件引用路径以
+ *  fileAttachments 保留，选区以 RemoteSelectionRef 精简投影
  *  （marker 预计算、快照按需拉取）供手机端魔法贴切分渲染）；raceResult 以精简投影保留。 */
 // 选区/批注标记文案（与渲染层 i18n misc.selLineCount / panels.annChipLabel 严格同源；
 // 标记字面量在发送时由桌面 UI 语言烘焙进正文，投影按设置语言复原同一字面量）。
@@ -374,9 +379,14 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         // 附件本体不外发（体积大）；图片只给张数渲染 📷 徽标，文件引用路径
         // （本地路径，手机端 fs.* 同边界可见）保留供魔法贴切分；选区快照不出主机，
         // 只投影标记/标签/出处（marker 预计算），点击查看时按需拉取快照。
+        //
+        // 手机上传的文档（remote-upload 目录内的非图片附件）单列 documentCount /
+        // documentNames：它的落盘路径手机端读不了，放进 fileAttachments 会被当成
+        // 工作区文件胶囊（点开必然失败）；展示名去 uuid 前缀后与用户选的文件同名。
         const atts = raw.attachments ?? [];
         const imgN = atts.filter((p) => FILE_CHIP_IMAGE_RE.test(p)).length;
-        const fileAtts = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p));
+        const uploadedDocs = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && isRemoteUploadPath(p));
+        const fileAtts = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && !isRemoteUploadPath(p));
         const selRefs: RemoteSelectionRef[] = (raw.selections ?? []).map((s) => selectionChipMarker(s, labelT));
         out.push({
           kind: 'user',
@@ -387,6 +397,8 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           steer: raw.steer,
           sentAsGoal: raw.sentAsGoal,
           imageCount: imgN > 0 ? imgN : undefined,
+          documentCount: uploadedDocs.length > 0 ? uploadedDocs.length : undefined,
+          documentNames: uploadedDocs.length > 0 ? uploadedDocs.map(displayAttachmentName) : undefined,
           fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
           selections: selRefs.length > 0 ? selRefs : undefined,
           raceResult: raw.raceResult,
@@ -642,6 +654,15 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
     ...(events || tail || transcript ? { progress: { events, tail, transcript } } : {}),
     // 技能提案全文：投影层 defer 掉的 `skillMd` 在这里整份取回（含元数据，幂等）。
     ...(c?.skillProposals?.items.length ? { skillProposals: c.skillProposals } : {}),
+    // 拆卡重试：延迟正文里带上 runEpoch，消费端据此丢弃上一轮 run 的旧 body。
+    ...(c?.subagent?.runEpoch !== undefined || c?.subagent?.resultSource !== undefined
+      ? {
+          subagent: {
+            ...(c.subagent.runEpoch !== undefined ? { runEpoch: c.subagent.runEpoch } : {}),
+            ...(c.subagent.resultSource !== undefined ? { resultSource: c.subagent.resultSource } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -814,7 +835,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 「桌面版本较旧、无此功能」（只读态），用 `[]` 判定「有功能、当前全显示」。
     // 写成条件展开（空则省略）会让旧桌面与新手机端的组合退化成永久只读。
     opencodeHiddenModels: s.opencodeHiddenModels ?? [],
-    ompRpcHiddenModels: s.ompRpcHiddenModels ?? [],
+    ompHiddenModels: s.ompHiddenModels ?? [],
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
     // computerEnabled 叠加平台能力门禁（与 ScreencastHub 同一真源）——平台不支持时
@@ -871,5 +892,29 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
     lastResult: t.lastResult,
     pausedByArchive: t.pausedByArchive,
     lastSessionId: t.lastSessionId && metas.some((m) => m.id === t.lastSessionId && isRemoteVisible(m)) ? t.lastSessionId : undefined,
+  };
+}
+
+/**
+ * 队列项附件字段透传（`session.queued` / `session.queueConsumed` 共用）。
+ *
+ * 为什么不放在 remoteService：该文件停在祖父基线（契约 452），两条推送都需要
+ * 同一份字段清单与类型闸；分类（图片 / 手机上传文档 / 工作区文件引用）已在渲染层
+ * `projectQueuedAttachments` 完成，主进程只防旧/异常载荷把非字符串塞进协议。
+ * 此前只手写透传 `imageCount`，手机端 PWA 刷新后（本机 documentDatas 已被持久化
+ * 层剥离）队列行看不到文档、桥接气泡也没有文档占位。
+ */
+export function pickQueueAttachmentFields(it: {
+  imageCount?: number;
+  documentCount?: number;
+  fileAttachments?: string[];
+}): { imageCount?: number; documentCount?: number; fileAttachments?: string[] } {
+  return {
+    imageCount: typeof it.imageCount === 'number' ? it.imageCount : undefined,
+    documentCount: typeof it.documentCount === 'number' ? it.documentCount : undefined,
+    fileAttachments:
+      Array.isArray(it.fileAttachments) && it.fileAttachments.length > 0
+        ? it.fileAttachments.filter((p): p is string => typeof p === 'string')
+        : undefined,
   };
 }

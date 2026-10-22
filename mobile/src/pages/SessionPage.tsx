@@ -4,20 +4,19 @@
  *  - turnEnded 三段式 refetch：300ms / 1200ms / 4000ms；
  *  - 空会话显示引导文案而非加载态（tailLoaded 区分），首次拉取失败每 2.5s 韧性补拉；
  *  - 回前台 visibilitychange 对账补拉（后台错过的 turnEnded/invalidate 事件自愈）；
- *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
+ *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2 } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteTowerInboxView, RemoteTowerSnapshot, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
-import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, type DraftFileRef, type LocalImage, type QueuedMessage } from '../store/remoteStore';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, workspaceFileRefs, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
-import { ENGINE_LABELS, planModeSupported, type EngineId } from '@shared/types';
+import { engineDisplayLabel, planModeSupported, type EngineId } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
-import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConnIndicator } from '../components/ConnIndicator';
@@ -48,6 +47,9 @@ import { haptics } from '../services/haptics';
 import { isJumpLockActive, setJumpLockActive } from '../services/jumpLockSignal';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
+import { attachmentSendErrorMessage, attachmentTotalIssue, blockOnAttachmentTotal, blockOnDocumentIssue, documentDraftIssue, DRAFT_DOCUMENT_ACCEPT, draftDocumentsFromPayload, draftDocumentsToPayload, mergeAttachmentPayload } from '../services/attachments';
+import { makeUndoTimeoutMs, focusInputAtEnd, restoreQueuedDocuments, stopLossOnUndoTimeout, useDocumentDrafts, useDraftInputActions } from '../hooks/useDocumentDrafts';
+import { AddFileMenuItem, DocumentDraftRow, ExpandedInputSheet, FileChipDraftRow, HiddenAttachmentInput, ImageDraftRow } from '../components/AttachmentDraftRow';
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SelectionViewSheet, type SelectionViewTarget } from '../components/SelectionViewSheet';
@@ -250,11 +252,8 @@ const LOCAL_QUEUE_RETRY_MAX_MS = 120_000;
 const TOUCH =
   typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
-/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `ENGINE_LABELS`。
- *  本文件原持一份「精简拷贝」，与真源在 5 个引擎上不一致（Kimi/Kimi Code、
- *  OpenCode/opencode、OMP/Oh My Pi、Claude/Claude Code、DSH/DeepSeek Harness）。
- *  移动端 EngineId 是 string 别名，故断言放宽；未知引擎由调用处 `?? engine` 兜底。 */
-const ENGINE_DISPLAY = ENGINE_LABELS as Record<string, string>;
+/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `engineDisplayLabel`：
+ *  别名安全（宿主仍旧版时 `omp-rpc` 也显示为「Oh My Pi」），未知引擎原样返回。 */
 
 /** 千分位分组（仅用于切引擎预检决策框里的 token/窗口数字）：钉死 en-US 格式，
  *  避免设备 locale 不同导致同一数值在两端显示不一致。 */
@@ -516,6 +515,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const setDraft = useRemoteStore((s) => s.setDraft);
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
   const setDraftImages = useRemoteStore((s) => s.setDraftImages);
+  // 非图片附件草稿（PDF / Office / 文本 / 代码）：状态、选择器、读取与发送前判据
+  // 全部收在 hook 里，本页只接线（契约 452：新增逻辑不得抬高 SessionPage 体量）。
+  const { docs, setDocs, docInputRef, pickDocuments, addFiles: addDocFiles, removeDocument, ensureDocsSendable } = useDocumentDrafts(sessionId, showToast);
+  /** 发送载荷用的文档副本（与草稿同源；失败恢复时由 base64 反算回草稿）。 */
+  const docPayload = draftDocumentsToPayload(docs);
   // 文件引用魔法贴草稿（按会话；发送时正文拼装标记 + fileAttachments 通道）。
   const draftFiles = useRemoteStore((s) => s.draftFiles[sessionId]);
   const setDraftFiles = useRemoteStore((s) => s.setDraftFiles);
@@ -564,6 +568,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     },
     [sessionId, setDraftImages],
   );
+  // 发送成功清空 / 失败恢复四类草稿的统一入口（正文 + 图片 + 文件引用 + 文档）。
+  const { clear: clearDrafts, restore: restoreDrafts } = useDraftInputActions(sessionId, setInput, setImages, setDraftFiles, setDocs);
   /** 移除一张图片草稿（撤销 blob 预览 URL + 出列）。主输入卡与长文抽屉共用同一份
    *  行为，防两处各自实现漂移（双端同构）。 */
   const removeDraftImage = useCallback(
@@ -1271,7 +1277,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setPending((p) =>
           p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === q.text))
             ? p
-            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount, fileAttachments: q.fileAttachments }],
+            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount, documentCount: q.documentCount, fileAttachments: q.fileAttachments }],
         );
       }
       const removedIds = removed.map((q) => q.id);
@@ -1338,7 +1344,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setPending((p) =>
         p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === item.text))
           ? p
-          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, fileAttachments: item.fileAttachments, sentAsGoal: item.goal || undefined }],
+          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, documentCount: item.documentCount, fileAttachments: item.fileAttachments, sentAsGoal: item.goal || undefined }],
       );
     }
     dismissConsumedQueued(sessionId, dismissIds);
@@ -1552,7 +1558,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [jumping, setJumping] = useState(false);
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
-  /** 当前会话引擎的图片张数额度（omp-rpc=5，其余=10；单一真源 @shared/mobileImagePolicy）。 */
+  /** 当前会话引擎的图片张数额度（omp=5，其余=10；单一真源 @shared/mobileImagePolicy）。 */
   const imageLimit = imageLimitForEngine(session?.engine);
   // dsh 会话头部的模式徽标文案：模式是会话身份（引擎跑过首回合即锁死、无事后切换入口），
   // 手机端没有 hover 可用 → 模式名必须外显。名字走 `@shared/dshPresets`：内置四档在
@@ -3592,7 +3598,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setShowEnginePicker(false);
     // toast 是**单槽**（remoteStore.showToast 直接 set({toast})）：降级路径的说明文案
     // 必须由这一条 toast 承载，另起一次 showToast 会被同 tick 的进度文案顶掉看不见。
-    showToast(progressMsg ?? `正在分叉到 ${ENGINE_DISPLAY[engineId] ?? engineId}…`);
+    showToast(progressMsg ?? `正在分叉到 ${engineDisplayLabel(engineId)}…`);
     try {
       const r = await client.call<SessionForkResult>(
         'session.forkToEngine',
@@ -4196,7 +4202,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 执行中且输入框有草稿时，按钮常态为「加入等待队列」时钟；
   // 长按 500ms（或桌面模拟器右键）就地 3D 翻面为「停止」；
   // 点击空白处、滑屏、再次长按或回合收尾自动翻回；点击翻面后的停止即中止当前回合，草稿原样保留。
-  const hasDraft = !!(input.trim() || sttActive || images.length > 0 || fileChips.length > 0);
+  const hasAttachmentRows = images.length > 0 || fileChips.length > 0 || docs.length > 0;
+  const hasDraft = !!(input.trim() || sttActive || hasAttachmentRows);
   const canFlipStop = inFlight && hasDraft && !!(turnBusy && session && (session.status === 'running' || session.status === 'awaiting'));
   const [stopFlipped, setStopFlipped] = useState(false);
   const [flipBack, setFlipBack] = useState(false);
@@ -4370,7 +4377,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!undoTarget || undoing) return;
     setUndoing(true);
     try {
-      const res = await client.call<RemoteUndoResult>('session.undo', { sessionId, messageId: undoTarget.msgId }, 30_000);
+      // 超时按被回退消息的文档张数放大：undo 回包携带文档完整 base64（10MiB 级），
+      // 固定 120s 对多份 PDF 仍会超时，而超时后文档无法回填（只能止损正文）。
+      const undoTargetMsg = windowRef.current.items.find((m) => m.id === undoTarget.msgId);
+      const undoDocCount = undoTargetMsg?.kind === 'user' ? (undoTargetMsg.documentCount ?? 0) : 0;
+      const res = await client.call<RemoteUndoResult>('session.undo', { sessionId, messageId: undoTarget.msgId }, makeUndoTimeoutMs(undoDocCount));
 
       // 1. 本地窗口截断：截断当前窗口中该消息及之后的所有消息
       const targetId = undoTarget.msgId;
@@ -4393,13 +4404,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       const restored = extractFileChips(res.text ?? '', undoFilePaths);
       if (res.text) {
         setInput(restored.text);
-        setTimeout(() => {
-          const textarea = inputRef.current;
-          if (textarea) {
-            textarea.focus();
-            textarea.setSelectionRange(restored.text.length, restored.text.length);
-          }
-        }, 50);
+        focusInputAtEnd(inputRef, restored.text.length);
       }
       if (restored.chips.length) setDraftFiles(sessionId, restored.chips);
       // goal 提问回退后仍以 goal 重发（goal 编辑语义，与桌面 Composer 同口径）；
@@ -4411,6 +4416,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           return { mime, dataBase64: url.slice(url.indexOf(',') + 1), previewUrl: url };
         }));
       }
+      // 手机上传的文档：主进程已按 remote-upload 路径读回 base64（工作区文件引用
+      // 不在 documents 里，仍走 fileAttachments 胶囊通道）。回填后可直接重发。
+      if (res.documents?.length) setDocs(draftDocumentsFromPayload(res.documents));
 
       showToast(t('undoSuccess'));
       setUndoTarget(null);
@@ -4426,6 +4434,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         })
         .catch(() => undefined);
     } catch (err) {
+      if (stopLossOnUndoTimeout({ err, promptText: undoTarget.text, setInput, inputRef, close: () => { setUndoTarget(null); setUndoPreview(undefined); }, toast: showToast })) return;
       showToast(err instanceof Error ? err.message : t('undoFailed'));
       throw err;
     } finally {
@@ -4447,6 +4456,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     nonceOverride?: string,
     silentError = false,
     fileAtts?: string[],
+    docs?: RemoteUserAttachment[],
   ): Promise<{ ok: boolean; code?: number; nonce?: string }> => {
     if (!session) return { ok: false };
     // 发送前统一判据（张数/编码完成/体积）：不可发送时绝不清空草稿、不创建乐观气泡。
@@ -4459,20 +4469,26 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
       return { ok: false, code: -32602 };
     }
+    // 文档与图片分桶校验：合并数组只用于载荷，绝不让文档吃掉图片额度。
+    if (blockOnDocumentIssue(docs, showToast, silentError)) return { ok: false, code: -32602 };
+    // 分桶各自通过后仍须查图片+文档合计整帧预算；静默重试路径不刷屏。
+    if (attachmentTotalIssue(imgs, docs)) {
+      if (!silentError) showToast(t('attachmentTooLarge'));
+      return { ok: false, code: -32602 };
+    }
     // 每次新的发送都生成新 nonce；nonceOverride 仅用于「不确定是否送达」的
     // 超时重试复用原 nonce。旧实现按 text|图数 复用 nonce，会让连续发送的
     // 同文本消息命中服务端 120s 去重，第二条被静默吞掉。
     const nonce = nonceOverride ?? crypto.randomUUID();
     setSending(true);
-    const attachments: RemoteUserAttachment[] | undefined = imgs?.length
-      ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
-      : undefined;
+    // 图片 + 文档合并上送（服务端按类型分桶复算额度）。
+    const attachments = mergeAttachmentPayload(imgs, docs);
     const files: string[] | undefined = fileAtts?.length ? fileAtts : undefined;
     // 乐观回显：空闲直发点击即上屏。quiet 模式（busy -> not_busy 竞态降级直发）不先上屏，
     // 避免服务器复验 busy 时气泡在主对话闪一下又被撤回。
     const localId = `pending-${nonce}`;
     if (optimistic) {
-      setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined, fileAttachments: files }]);
+      setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined, documentCount: docs?.length || undefined, documentNames: docs?.length ? docs.map((d) => d.name ?? '') : undefined, fileAttachments: files }]);
       if (previews?.length) setPreviews((pv) => ({ ...pv, [localId]: previews }));
     }
     let expectId: string = localId;
@@ -4496,7 +4512,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       } else {
         setPending((p) => [
           ...p.filter((x) => x.id !== expectId),
-          { kind: 'user', id: expectId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined, fileAttachments: files },
+          { kind: 'user', id: expectId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined, documentCount: docs?.length || undefined, documentNames: docs?.length ? docs.map((d) => d.name ?? '') : undefined, fileAttachments: files },
         ]);
         if (previews?.length) setPreviews((pv) => ({ ...pv, [expectId]: previews }));
       }
@@ -4525,7 +4541,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           const shown = typeof bad === 'string' && bad ? bad : (files?.[0] ?? '');
           showToast(shown ? translate('fileOpenUnavailable', { path: shown }) : translate('fileOpenUnavailable', { path: '-' }));
         }
-        else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) showToast('图片过大或格式不支持');
+        else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) showToast(attachmentSendErrorMessage(err.message));
         // 发送类文本已无产品级字数上限（2026-09-28）；撞到传输层护栏（8M 字符）
         // 属异常，必须如实报出原因而不是笼统的「发送失败」。
         else if (code === -32602 && err instanceof RpcError && err.message.includes('text too long')) showToast(isZh ? '内容过长，超出单条消息上限' : 'Message too long');
@@ -4549,6 +4565,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     fallback?: { retryNonce?: string; fallbackForClientId?: string },
     goal?: boolean,
     files?: DraftFileRef[],
+    docs?: RemoteUserAttachment[],
   ): boolean => {
     const ok = enqueueTo(sessionId, {
       id: crypto.randomUUID(),
@@ -4556,6 +4573,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       createdAt: Date.now(),
       imageCount: imgs?.length || undefined,
       imageDatas: imgs?.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
+      documentCount: docs?.length || undefined,
+      documentDatas: docs?.length ? docs : undefined,
       fileAttachments: files?.length ? files.map((f) => f.path) : undefined,
       retryNonce: fallback?.retryNonce,
       fallbackForClientId: fallback?.fallbackForClientId,
@@ -4580,17 +4599,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
       return;
     }
-    setImages([]);
-    setDraftFiles(sessionId, []);
-    setInput('');
+    if (blockOnDocumentIssue(docPayload, showToast)) return;
+    if (blockOnAttachmentTotal(imgs, docPayload, showToast)) return;
+    clearDrafts();
     const nonce = crypto.randomUUID();
-    const attachments: RemoteUserAttachment[] | undefined = imgs.length
-      ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
-      : undefined;
+    const attachments = mergeAttachmentPayload(imgs, docPayload);
     const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
     const localId = `pending-${nonce}`;
     setSending(true);
-    setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs.length || undefined, fileAttachments: fileAtts, sentAsGoal: true }]);
+    setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs.length || undefined, documentCount: docPayload.length || undefined, documentNames: docPayload.length ? docPayload.map((d) => d.name ?? '') : undefined, fileAttachments: fileAtts, sentAsGoal: true }]);
     try {
       const r = await client.call<{ accepted: true; messageId?: string }>('session.goalSet', {
         sessionId,
@@ -4607,25 +4624,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       const code = err instanceof RpcError ? err.code : undefined;
       if (code === 4009) {
         // 竞态撞忙：本机队列带 goal 标记，回合结束空闲后按 goal 补发。
-        if (enqueueLocal(text, imgs, undefined, true, files)) showToast('会话正忙 · 已加入队列');
-        else {
-          setInput(text);
-          setImages(imgs);
-          setDraftFiles(sessionId, files);
-        }
+        if (enqueueLocal(text, imgs, undefined, true, files, docPayload)) showToast('会话正忙 · 已加入队列');
+        else restoreDrafts(text, imgs, files, docPayload);
       } else if (code === -32000 || code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: nonce }, true, files)) showToast('连接不稳定 · 已加入队列');
-        else {
-          setInput(text);
-          setImages(imgs);
-          setDraftFiles(sessionId, files);
-        }
+        if (enqueueLocal(text, imgs, { retryNonce: nonce }, true, files, docPayload)) showToast('连接不稳定 · 已加入队列');
+        else restoreDrafts(text, imgs, files, docPayload);
       } else {
-        setInput(text); // 失败恢复输入框与图片
-        setImages(imgs);
-        setDraftFiles(sessionId, files);
-        // 文本是按目标写的（如 kimi 拒绝「先停止当前回合再改目标」）——恢复时
-        // 一并还原目标模式，防用户按提示处理完直接点发送误作普通消息重发。
+        // 失败恢复输入框、图片与文档；文本是按目标写的（如 kimi 拒绝「先停止
+        // 当前回合再改目标」）——恢复时一并还原目标模式，防用户按提示处理完
+        // 直接点发送误作普通消息重发。
+        restoreDrafts(text, imgs, files, docPayload);
         if (goalCapable) setGoalMode(true);
         if (code === 4003) showToast('会话已关闭');
         else showToast(err instanceof RpcError && err.message ? err.message.slice(0, 100) : (isZh ? '目标创建失败，请重试' : 'Failed to set goal'));
@@ -4640,30 +4648,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const sendDirect = async (text: string, opts?: { quiet?: boolean }): Promise<void> => {
     const imgs = images;
     const files = fileChips;
-    setImages([]);
-    setDraftFiles(sessionId, []);
-    setInput('');
-    const r = await doSend(text, imgs, imgs.map((im) => im.previewUrl), opts?.quiet, undefined, false, files.length ? files.map((f) => f.path) : undefined);
+    clearDrafts();
+    const r = await doSend(text, imgs, imgs.map((im) => im.previewUrl), opts?.quiet, undefined, false, files.length ? files.map((f) => f.path) : undefined, docPayload.length ? docPayload : undefined);
     if (!r.ok) {
       if (r.code === 4009) {
         // 队列满入列失败：恢复输入框与图片，不制造「已加入队列」假象。
-        if (enqueueLocal(text, imgs, undefined, undefined, files)) showToast('会话正忙 · 已加入队列');
-        else {
-          setInput(text);
-          setImages(imgs);
-          setDraftFiles(sessionId, files);
-        }
+        if (enqueueLocal(text, imgs, undefined, undefined, files, docPayload)) showToast('会话正忙 · 已加入队列');
+        else restoreDrafts(text, imgs, files, docPayload);
       } else if (r.code === -32000 || r.code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files)) showToast('连接不稳定 · 已加入队列');
-        else {
-          setInput(text);
-          setImages(imgs);
-          setDraftFiles(sessionId, files);
-        }
+        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files, docPayload)) showToast('连接不稳定 · 已加入队列');
+        else restoreDrafts(text, imgs, files, docPayload);
       } else {
-        setInput(text); // 失败恢复输入框与图片
-        setImages(imgs);
-        setDraftFiles(sessionId, files);
+        restoreDrafts(text, imgs, files, docPayload);
       }
     }
   };
@@ -4686,8 +4682,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // 录音中（含收尾冲刷窗口）点击发送：同步结算全部识别文本后投递
       text = completeVoiceFinish(explicitText !== undefined ? explicitText : input).trim();
     }
-    if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0 && fileChips.length === 0) || !session || sending || enqueuing) return;
-    // 发送前统一判据（张数/编码完成/体积）：超限时保留草稿并阻止发送，绝不静默丢图。
+    if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0 && fileChips.length === 0 && docs.length === 0) || !session || sending || enqueuing) return;
+    // 发送前统一判据（张数/编码完成/体积）：超限时保留草稿并阻止发送，绝不静默丢图/丢文档。
     const draftIssue = imageDraftIssue(images, session.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX });
     if (draftIssue) {
       if (draftIssue === 'processing') showToast('图片处理中，请稍候');
@@ -4695,9 +4691,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       else showToast(isZh ? '图片总体积过大，请移除部分图片或分两条发送' : 'Images are too large — remove some or split into two messages');
       return;
     }
+    if (!ensureDocsSendable()) return;
+    // 分桶判据各自通过后仍须查「图片 + 文档」合计整帧预算（服务端 totalBase64 同源）。
+    if (blockOnAttachmentTotal(images, docPayload, showToast)) return;
     const asGoal = goalMode;
     // 目标必须有文本（goal API 无附件载体，图片/文件引用只是附注材料，不能单独成目标）。
-    if (asGoal && !text) return;
+    if (asGoal && !text) {
+      showToast(t('goalNeedsText'));
+      return;
+    }
     // 文件魔法贴仅随输入框直发拼装（explicitText 为计划实施等旁路发送，不吃胶囊）：
     // 标记以整行块前置到正文开头（先文件路径后诉求），路径走 fileAttachments 附件通道。
     if (explicitText === undefined && fileChips.length > 0) text = composeWithFileChips(text, fileChips);
@@ -4706,10 +4708,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // 未连接（桌面重启/网络切换的重连窗口）：直接进本机队列，连接恢复后派发。
     // 队列满未入列时保留输入框与图片，不丢用户文本。
     if (connState !== 'ready') {
-      if (!enqueueLocal(text, images, undefined, asGoal, fileChips)) return;
-      setInput('');
-      setImages([]);
-      setDraftFiles(sessionId, []);
+      if (!enqueueLocal(text, images, undefined, asGoal, fileChips, docPayload)) return;
+      clearDrafts();
       showToast('未连接 · 已加入本机队列');
       return;
     }
@@ -4718,9 +4718,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (queueBusy && !(asGoal && goalLiveEdit)) {
       const imgs = images;
       const files = fileChips;
-      const atts: RemoteUserAttachment[] | undefined = imgs.length
-        ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
-        : undefined;
+      const atts = mergeAttachmentPayload(imgs, docPayload);
       const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
       // 手机端先生成镜像 id 并作为 clientId 传给桌面：两端同源 ID，随后到达的
       // session.queued 快照直接对账更新而不是整行换 id 重挂载。
@@ -4734,15 +4732,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         createdAt: Date.now(),
         imageCount: imgs.length || undefined,
         imageDatas: imgs.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
+        documentCount: docPayload.length || undefined,
+        documentDatas: docPayload.length ? docPayload : undefined,
         fileAttachments: fileAtts,
         goal: asGoal || undefined,
         synced: true,
       });
       if (!enqueued) return;
       setQueueExpanded(true);
-      setInput('');
-      setImages([]);
-      setDraftFiles(sessionId, []);
+      clearDrafts();
       setEnqueuing(true);
       try {
         await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}), ...(fileAtts ? { fileAttachments: fileAtts } : {}), ...(asGoal ? { goal: true } : {}) }, sendTimeoutMs(atts, 20_000, text));
@@ -4755,14 +4753,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           if (asGoal) void sendGoal(text);
           else void sendDirect(text, { quiet: true });
         } else if (code === 4003) {
-          setInput(text);
-          setImages(imgs);
-          setDraftFiles(sessionId, files);
+          restoreDrafts(text, imgs, files, docPayload);
           showToast('会话已关闭');
         } else if (code === 4009) {
-          setInput(text);
-          setImages(imgs);
-          setDraftFiles(sessionId, files);
+          restoreDrafts(text, imgs, files, docPayload);
           showToast('会话正在回退，请稍候再试');
         } else {
           // 老桌面无 session.enqueue（-32601）等确定性失败 → 本机队列兜底。
@@ -4770,10 +4764,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           // 原 clientId，后续桌面快照一旦包含它即撤掉本机项，避免重复行。
           const uncertain = code === -32000 || code === undefined;
           // 本机兜底也满：恢复输入框与图片，不丢用户文本。
-          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files)) {
-            setInput(text);
-            setImages(imgs);
-            setDraftFiles(sessionId, files);
+          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files, docPayload)) {
+            restoreDrafts(text, imgs, files, docPayload);
           } else {
             showToast('已加入本机队列 · 回合结束自动发送');
           }
@@ -4800,12 +4792,31 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   };
   const dispatchLocalQueued = (head: QueuedMessage): void => {
     if (localDispatchInFlightRef.current === head.id) return;
+    // 文档 base64 不持久化（体积大）：PWA 刷新/被杀后本机队列只剩 documentCount。
+    // 此时绝不能静默补发「无文档」的消息——回填正文/图片/文件引用并提示重新选文件。
+    if ((head.documentCount ?? 0) > 0 && !head.documentDatas?.length) {
+      const restored = extractFileChips(head.text, head.fileAttachments ?? []);
+      setInput(restored.text);
+      if (restored.chips.length) setDraftFiles(sessionId, restored.chips);
+      if (head.imageDatas?.length) {
+        setImages(head.imageDatas.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64, previewUrl: `data:${im.mime};base64,${im.dataBase64}` })));
+      }
+      removeQueued(sessionId, head.id);
+      showToast(t('attachmentQueueDocsLost'));
+      return;
+    }
     localDispatchInFlightRef.current = head.id;
     /** goal 队列项补发：走 session.goalSet（引擎原生 Goal），nonce 去重语义同 send。 */
     const resendGoal = async (): Promise<{ ok: boolean; code?: number }> => {
       // 排队期间可能切换引擎：补发前按**当前**引擎重新判定，超配额则确定性失败
-      // （由调用方按 -32602 回填输入框，绝不静默送给 omp-rpc 后被裁旧图）。
-      if (imageDraftIssue(head.imageDatas ?? [], session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX })) {
+      // （由调用方按 -32602 回填输入框，绝不静默送给 omp 后被裁旧图）。
+      // 图片与文档分桶复判：合并载荷只用于上送，绝不让文档占用图片额度。
+      const merged = mergeAttachmentPayload(head.imageDatas, head.documentDatas);
+      if (
+        imageDraftIssue(head.imageDatas ?? [], session?.engine, { byteLimit: MOBILE_IMAGE_BASE64_MAX }) ||
+        documentDraftIssue(head.documentDatas ?? []) ||
+        attachmentTotalIssue(head.imageDatas, head.documentDatas)
+      ) {
         return { ok: false, code: -32602 };
       }
       try {
@@ -4813,9 +4824,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           sessionId,
           text: head.text,
           nonce: head.retryNonce ?? crypto.randomUUID(),
-          ...(head.imageDatas?.length ? { attachments: head.imageDatas } : {}),
+          ...(merged ? { attachments: merged } : {}),
           ...(head.fileAttachments?.length ? { fileAttachments: head.fileAttachments } : {}),
-        }, sendTimeoutMs(head.imageDatas, 15_000, head.text));
+        }, sendTimeoutMs(merged, 15_000, head.text));
         return { ok: true };
       } catch (err) {
         return { ok: false, code: err instanceof RpcError ? err.code : undefined };
@@ -4831,7 +4842,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       clearLocalDispatchInFlight(head.id);
       const attempt = head.goal
         ? resendGoal()
-        : doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments);
+        : doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments, head.documentDatas);
       void attempt.then((r) => {
         if (r.ok) return;
         // 自动重派由退避表驱动：失败提示只在首轮出现一次，之后静默重试防刷屏。
@@ -4845,7 +4856,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           if (head.imageDatas?.length) {
             setImages(head.imageDatas.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64, previewUrl: `data:${im.mime};base64,${im.dataBase64}` })));
           }
-          showToast(r.code === 4003 ? '会话已关闭，内容已回填输入框' : '图片超限无法补发，内容已回填输入框');
+          if (head.documentDatas?.length) setDocs(draftDocumentsFromPayload(head.documentDatas));
+          showToast(r.code === 4003 ? '会话已关闭，内容已回填输入框' : t('attachmentResendBlocked'));
           return;
         }
         enqueueTo(sessionId, head); // 失败/仍忙：回插队首，等下一轮
@@ -4962,9 +4974,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       showToast('未连接，无法同步编辑');
       return;
     }
-    const restored = extractFileChips(q.text, q.fileAttachments ?? []);
+    // 只认真正的工作区文件引用：手机上传文档在 remote-attachments，旧桌面/旧
+    // outbox 可能混入 fileAttachments，计入数量会误报「部分附件保留在桌面队列中」。
+    const fileRefs = workspaceFileRefs(q.fileAttachments) ?? [];
+    const restored = extractFileChips(q.text, fileRefs);
     setInput(restored.text);
     setDraftFiles(sessionId, restored.chips);
+    // 旧桌面队列项可能只登记了路径、正文里没有标记：这些引用回填不进输入框，
+    // 如实提示「部分附件仍在桌面队列」，绝不假装完整回填。
+    if (fileRefs.length > restored.chips.length) showToast(t('documentsQueuedOnDesktop'));
     if (q.goal && goalCapable) setGoalMode(true);
     if (q.imageDatas?.length) {
       setImages(
@@ -4978,6 +4996,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setImages([]);
       if (q.imageCount) showToast('图片附件保留在桌面队列中，仅回填了正文');
     }
+    // 文档载荷与图片同口径：本机内存里有就完整回填；桌面来源只留张数，如实提示。
+    restoreQueuedDocuments(q.documentDatas, q.documentCount, setDocs, showToast);
     void deleteQueuedItem(q);
     inputRef.current?.focus();
   };
@@ -4987,7 +5007,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const steerQueuedItem = async (q: QueuedMessage): Promise<void> => {
     if (steeringId || q.steering || !session) return;
     haptics.impact('light');
-    // 引擎明确不支持即时引导（能力快照 steer=false，如 claude/opencode/omp-rpc/kimi）
+    // 引擎明确不支持即时引导（能力快照 steer=false，如 claude/opencode/omp/kimi）
     // 且回合在跑：与桌面 steerQueued 降级语义对齐 —— 不进「引导中」在途态，直接
     // 插队队首并如实提示（synced 项转发桌面移动，快照随后对账）。能力未知（会话
     // 未启动过）或会话空闲（无回合可注入，走直发路径）时不短路。
@@ -5027,12 +5047,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         showToast('未连接 · 已插队到队首');
         return;
       }
-      const attachments: RemoteUserAttachment[] | undefined = q.imageDatas?.length
-        ? q.imageDatas.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
-        : undefined;
+      const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
+      const fileRefs = workspaceFileRefs(q.fileAttachments);
       const r = await client.call<{ ok: true; steered?: boolean }>(
         'session.steerQueued',
-        { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(q.fileAttachments?.length ? { fileAttachments: q.fileAttachments } : {}) },
+        { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}) },
         120_000,
       );
       if (r?.steered) {
@@ -5060,7 +5079,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         steerBridgeSkipRef.current.add(q.id);
         dispatchedIdsRef.current.add(q.id);
         removeQueued(sessionId, q.id);
-        void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, undefined, q.fileAttachments).then((r) => {
+        void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, undefined, q.fileAttachments, q.documentDatas).then((r) => {
           if (!r.ok) enqueueTo(sessionId, q);
         });
         showToast('会话空闲 · 已直接发送');
@@ -5836,6 +5855,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                             {q.imageCount}
                           </span>
                         )}
+                        {!!q.documentCount && (
+                          <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
+                            <FileText size={10} className="translate-y-[0.5px]" />
+                            {q.documentCount}
+                          </span>
+                        )}
                         {steering && (
                           <span className="flex shrink-0 items-center gap-1 self-center text-[11px]" style={{ color: 'var(--accent)' }}>
                             <BrandSpinner size={11} color="var(--accent)" />
@@ -6062,59 +6087,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             background: 'var(--bg-input)',
           }}
         >
-          {images.length > 0 && (
-            <div className="view-enter flex gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
-              {images.map((im, i) => (
-                <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
-                  <img
-                    src={im.previewUrl}
-                    alt=""
-                    onClick={() => setPreviewIndex(i)}
-                    className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
-                    style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
-                  />
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeDraftImage(im.previewUrl);
-                    }}
-                    className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white shadow-sm backdrop-blur-md transition active:scale-90"
-                    aria-label="移除图片"
-                  >
-                    <X size={9} strokeWidth={2.5} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-          {fileChips.length > 0 && (
-            // 文件引用魔法贴胶囊行：与图片缩略图行同契约（输入卡片内部顶端、横向
-            // 滚动 no-scrollbar、角标内联不负坐标），发送时正文开头拼装 name(path) 标记块。
-            <div className="view-enter flex gap-1.5 overflow-x-auto px-3.5 pt-1.5 pb-0.5 no-scrollbar">
-              {fileChips.map((c, i) => (
-                <span
-                  key={`${c.path}#${i}`}
-                  className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-panel py-1 pl-1.5 pr-1 text-[11.5px]"
-                  style={{ color: 'var(--ink)' }}
-                >
-                  <FileIcon name={c.name} size={12} className="shrink-0" />
-                  <span className="max-w-[140px] truncate">{c.name}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      haptics.impact('light');
-                      setDraftFiles(sessionId, (list) => list.filter((_, j) => j !== i));
-                    }}
-                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
-                    aria-label={t('removeFileRef')}
-                  >
-                    <X size={10} strokeWidth={2.5} />
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
+          {/* 附件草稿行（图片 / 文件引用 / 文档）全部外移：契约 452 要求 SessionPage
+              体量不涨；几何与删除角标纪律由 AttachmentDraftRow 单点维护。 */}
+          <ImageDraftRow images={images} onOpen={setPreviewIndex} onRemove={removeDraftImage} />
+          <DocumentDraftRow docs={docs} onRemove={removeDocument} />
+          <FileChipDraftRow
+            chips={fileChips}
+            removeLabel={t('removeFileRef')}
+            onRemove={(i) => {
+              haptics.impact('light');
+              setDraftFiles(sessionId, (list) => list.filter((_, j) => j !== i));
+            }}
+          />
           <textarea ref={inputRef}
             value={input}
             onChange={(e) => {
@@ -6145,7 +6129,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : bgRunning ? t('inputBgRunning') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className={`no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 || fileChips.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
+            className={`no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${hasAttachmentRows ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
@@ -6157,7 +6141,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   haptics.impact('light');
                   setShowEnginePicker(true);
                 }}
-                aria-label={`引擎：${ENGINE_DISPLAY[session.engine] ?? session.engine}`}
+                aria-label={`引擎：${engineDisplayLabel(session.engine)}`}
                 className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90"
               >
                 <EngineIcon engine={session.engine} size={15.5} />
@@ -6225,6 +6209,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                             {isZh ? `最多 ${imageLimit} 张` : `Max ${imageLimit}`}
                           </span>
                         </button>
+
+                        {/* 非图片附件入口：与「相册图片」同几何（契约 38 等高 36px），
+                            选择器派发先于弹层关闭动画（契约 358）。 */}
+                        <AddFileMenuItem onPick={() => pickDocuments(() => setShowMore(false))} />
 
                         <button
                           onClick={() => {
@@ -6549,7 +6537,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   <BrandSpinner size={14} color="#fff" />
                 </button>
               )
-            ) : isStarting && (!input.trim() && !sttActive && images.length === 0 && fileChips.length === 0) ? (
+            ) : isStarting && !hasDraft ? (
               <button
                 disabled
                 aria-label={isZh ? '引擎启动中…（可直接输入发送）' : 'Starting… (auto deliver)'}
@@ -6561,12 +6549,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && fileChips.length === 0)}
+                disabled={!tailLoaded || !hasDraft}
                 aria-label={goalMode ? t('goalMode') : '发送'}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 style={{
                   background: 'var(--accent)',
-                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && fileChips.length === 0)) ? 0.3 : 1,
+                  opacity: (!tailLoaded || !hasDraft) ? 0.3 : 1,
                 }}
               >
                 {/* 目标模式：发送钮变形为 Target（同桌面 Composer 发送钮语义）；
@@ -6624,29 +6612,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           遮挡高度把输入区整体抬到键盘上方；Android resizes-content 下恒 0，零补偿。
           必须放在输入区之后（根 flex 列尾），由消息区 flex-1 min-h-0 让出高度。 */}
       <KeyboardInsetSpacer />
-      {/* 隐藏的相册选择入口：type=file accept=image/* 在手机浏览器/PWA 上
-          直接唤起系统相册/照片选择器 */}
-      <input
-        ref={fileInputRef}
-        type="file"
+      {/* 隐藏的附件选择入口：屏幕外脱离流（非 display:none），iOS WebKit 才会
+          接受脚本 click() 唤起系统选择器（契约 358）。 */}
+      <HiddenAttachmentInput
+        inputRef={fileInputRef}
         accept="image/*"
-        multiple
-        tabIndex={-1}
-        aria-hidden="true"
-        style={{
-          position: 'fixed',
-          top: '-9999px',
-          left: '-9999px',
-          opacity: 0,
-          width: '1px',
-          height: '1px',
-          pointerEvents: 'none',
-        }}
-        onChange={(e) => {
-          addImageFiles(e.target.files, images, setImages, showToast, { limit: imageLimit });
-          e.target.value = ''; // 允许连续选择同一张
-        }}
+        onFiles={(files) => addImageFiles(files, images, setImages, showToast, { limit: imageLimit })}
       />
+      <HiddenAttachmentInput inputRef={docInputRef} accept={DRAFT_DOCUMENT_ACCEPT} onFiles={addDocFiles} />
 
       {/* Plan 模式状态 Tip 浮层：纯净无硬线卡片，说明当前处于计划模式并提供退出按钮 */}
       {planTipMenu.mounted && (
@@ -7052,6 +7025,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         images={images}
         onOpenImage={setPreviewIndex}
         onRemoveImage={removeDraftImage}
+        documents={docs}
+        onRemoveDocument={removeDocument}
+        onPickDocuments={pickDocuments}
         onPasteImages={(files) => addImageFiles(files, images, setImages, showToast, { limit: imageLimit })}
         sttAvailable={Boolean(settings?.stt?.enabled)}
         sttActive={sttActive}
@@ -7374,203 +7350,4 @@ function applyExpandCaret(el: HTMLTextAreaElement, hint: CaretHint | null): void
   } catch {
     /* 元素不可选中（极端内核）时静默忽略，禁止因此中断弹层挂载 */
   }
-}
-
-function ExpandedInputSheet({
-  open,
-  value,
-  onChange,
-  sending,
-  onClose,
-  tailLoaded = true,
-  onSend,
-  hasImages,
-  hasFiles,
-  images = [],
-  onOpenImage,
-  onRemoveImage,
-  onPasteImages,
-  sttAvailable,
-  sttActive,
-  sttReady,
-  sttVolume,
-  sttLiveText,
-  onToggleVoice,
-  onStopVoice,
-  textareaRef,
-  onRecordSelection,
-  onPickImages,
-}: {
-  open: boolean;
-  value: string;
-  onChange: (value: string) => void;
-  sending: boolean;
-  onClose: () => void;
-  tailLoaded?: boolean;
-  onSend: () => void;
-  hasImages: boolean;
-  hasFiles?: boolean;
-  /** 图片草稿（长文抽屉内就地呈现缩略图行；与主输入卡同一份 state）。 */
-  images?: LocalImage[];
-  /** 点缩略图 → 打开灯箱（索引即该行序号，多图可左右切换）。 */
-  onOpenImage?: (index: number) => void;
-  /** 移除单张草稿（撤销 blob URL 与出列由调用方统一处理）。 */
-  onRemoveImage?: (previewUrl: string) => void;
-  onPasteImages?: (files: File[]) => void;
-  sttAvailable?: boolean;
-  sttActive?: boolean;
-  sttReady?: boolean;
-  sttVolume?: number;
-  sttLiveText?: string;
-  onToggleVoice?: () => void;
-  onStopVoice?: () => void;
-  textareaRef?: React.Ref<HTMLTextAreaElement>;
-  onRecordSelection?: (el: HTMLTextAreaElement) => void;
-  onPickImages?: () => void;
-}): JSX.Element {
-  const t = useT();
-  const canSend = Boolean(tailLoaded && (value.trim() || sttActive || hasImages || hasFiles));
-  return (
-    <Sheet open={open} onClose={onClose} dock fullHeight dismissable={false} cardClassName="h-[100dvh] flex flex-col">
-      <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3.5">
-        {/* 顶部标题栏 */}
-        <div className="mb-2.5 flex shrink-0 items-center justify-between select-none">
-          <span className="text-[15px] font-semibold text-[var(--ink)]">{t('longInputTitle')}</span>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t('collapse')}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-faint)] transition active:scale-90 active:bg-[var(--bg-hover)] active:text-ink"
-          >
-            <X size={17} />
-          </button>
-        </div>
-        {/* 实时语音输入灵动微抽屉（放大输入框内） */}
-        {sttActive && (
-          <div className="mb-2 shrink-0">
-            <VoiceInputOverlay
-              active={sttActive}
-              ready={sttReady ?? false}
-              interimText={sttLiveText ?? ''}
-              volume={sttVolume ?? 0}
-              onComplete={onStopVoice}
-            />
-          </div>
-        )}
-
-        {/* 编辑区卡片：图片草稿行钉在卡片内部顶端（契约 70：与主输入卡同构，缩略图
-            44px + 横向滚动 + 角标内联不负坐标），textarea 铺满卡片剩余高度。 */}
-        <div
-          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] transition focus-within:ring-1 focus-within:ring-[var(--accent)]"
-          style={{ background: 'var(--bg-panel)' }}
-        >
-          {images.length > 0 && (
-            <div className="view-enter flex shrink-0 gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
-              {images.map((im, i) => (
-                <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
-                  <img
-                    src={im.previewUrl}
-                    alt=""
-                    onClick={() => onOpenImage?.(i)}
-                    className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
-                    style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
-                  />
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveImage?.(im.previewUrl);
-                    }}
-                    className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white shadow-sm backdrop-blur-md transition active:scale-90"
-                    aria-label="移除图片"
-                  >
-                    <X size={9} strokeWidth={2.5} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* 长文输入 textarea：撑满卡片剩余高度，支持自动聚焦与换行，无生硬边框 */}
-          <textarea
-            ref={textareaRef}
-            autoFocus
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            onSelect={(e) => onRecordSelection?.(e.currentTarget)}
-            onClick={(e) => onRecordSelection?.(e.currentTarget)}
-            onKeyUp={(e) => onRecordSelection?.(e.currentTarget)}
-            className={`no-scrollbar min-h-0 w-full flex-1 resize-none bg-transparent px-3.5 pb-3.5 text-[15px] leading-relaxed outline-none ${images.length > 0 ? 'pt-1.5' : 'pt-3.5'}`}
-            onPaste={(e) => {
-              const items = Array.from(e.clipboardData?.items ?? []);
-              const imageItems = items.filter((it) => it.type.startsWith('image/'));
-              if (imageItems.length > 0) {
-                e.preventDefault();
-                const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
-                onPasteImages?.(files);
-              }
-            }}
-            placeholder={t('inputPlaceholder')}
-            enterKeyHint="enter"
-            style={{ color: 'var(--ink)' }}
-          />
-        </div>
-
-        {/* 底部操作区：收起 / 语音输入 / 发送 —— shrink-0：键盘避让压缩抽屉高度时该行必须留在可视区 */}
-        <div className="mt-3 flex shrink-0 items-center justify-between gap-2.5">
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-9 items-center justify-center rounded-full px-4 text-[13px] font-medium text-[var(--ink)] transition active:scale-[0.98]"
-            style={{ background: 'var(--bg-panel)' }}
-          >
-            {t('collapse')}
-          </button>
-          <div className="flex items-center gap-2">
-            {onPickImages && (
-              <button
-                type="button"
-                onClick={onPickImages}
-                aria-label={t('addImage')}
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition-all duration-150 active:scale-90"
-                style={{ background: 'var(--bg-panel)' }}
-              >
-                <ImageIcon size={15} />
-              </button>
-            )}
-            {sttAvailable && onToggleVoice && (
-              <button
-                type="button"
-                onClick={onToggleVoice}
-                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
-                aria-pressed={sttActive}
-                className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
-                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
-                }`}
-                style={{
-                  background: sttActive ? 'var(--err)' : 'var(--bg-panel)',
-                  boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
-                }}
-              >
-                {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
-              </button>
-            )}
-            <button
-              type="button"
-              className="flex h-9 items-center justify-center gap-1.5 rounded-full px-5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-40"
-              onClick={onSend}
-              disabled={!canSend || sending}
-              style={{
-                background: 'var(--accent)',
-                opacity: !canSend || sending ? 0.4 : 1,
-              }}
-            >
-              {sending ? <BrandSpinner size={13} color="#fff" /> : null}
-              {t('send')}
-            </button>
-          </div>
-        </div>
-      </div>
-    </Sheet>
-  );
 }

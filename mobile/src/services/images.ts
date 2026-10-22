@@ -60,7 +60,7 @@ export function sendTimeoutMs(
 }
 
 /**
- * 手机端安全可靠唤起系统相册/文件选择器（权威统一入口）：
+ * 手机端安全可靠唤起系统选择器（图片 / 文档共用底层派发，权威统一入口）：
  *
  * 核心机制与手势保护：
  * 1. 【用户手势凭据保护（Transient User Activation）】：
@@ -92,19 +92,21 @@ export function sendTimeoutMs(
  *    唤起选择器（WebKit 在元素不可见时回退用 `lastInteractionLocation` 作锚点），
  *    提前 return 会凭空造出一个新的静默失败面；此处只记录现场供诊断，照常派发。
  */
-export function triggerImagePicker(
+export function triggerPickerInput(
   input: HTMLInputElement | null,
   onAfterTrigger?: () => void,
+  kind: 'image' | 'document' = 'image',
 ): void {
+  const label = kind === 'image' ? 'image picker' : 'document picker';
   if (!input) {
-    mlog.warn('ui.picker', 'image picker skipped: no input ref');
+    mlog.warn('ui.picker', `${label} skipped: no input ref`);
     return;
   }
 
   // 脱离文档不阻断派发（见 doc 5），但必须留痕：真机复现「点了没反应」时，
   // 这条日志能直接区分「本端 ref 悬空」与「内核层静默忽略」。
   if (!input.isConnected) {
-    mlog.warn('ui.picker', 'image picker dispatched while input detached from document');
+    mlog.warn('ui.picker', `${label} dispatched while input detached from document`);
   }
 
   // 1. 首要执行：在最纯净的用户手势上下文中直接唤起选择器（唯一通道，见 doc 3）
@@ -112,7 +114,7 @@ export function triggerImagePicker(
     input.click();
   } catch (err) {
     // 现代内核不会因手势不足抛错（静默忽略），故此处只兜真正的异常。
-    mlog.error('ui.picker', 'image picker click threw', undefined, err);
+    mlog.error('ui.picker', `${label} click threw`, undefined, err);
   }
 
   // 2. 选择器指令已成功派发给浏览器内核后，再提供触觉反馈（绝不抢占首发手势）
@@ -126,6 +128,14 @@ export function triggerImagePicker(
   if (onAfterTrigger) {
     setTimeout(onAfterTrigger, 30);
   }
+}
+
+/** 相册图片选择入口（与文档入口共用 `triggerPickerInput`，纪律完全一致）。 */
+export function triggerImagePicker(
+  input: HTMLInputElement | null,
+  onAfterTrigger?: () => void,
+): void {
+  triggerPickerInput(input, onAfterTrigger, 'image');
 }
 
 /**

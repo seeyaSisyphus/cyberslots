@@ -1,0 +1,233 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 手机端非图片附件服务单测（2026-10-21）。
+ *
+ * 覆盖（每条都能红）：
+ *   - 选择器派发纪律：click() 单一通道、showPicker 绝不调用、派发先于触觉反馈；
+ *   - addDocumentFiles：类型过滤 / 张数 / 单文件与合计体积 / 占位→原位替换 /
+ *     顺序读取 / 读取失败移除占位；
+ *   - documentDraftIssue 转发共享策略（processing / count / bytes）；
+ *   - draftDocumentsToPayload 只带 name/mime/dataBase64；
+ *   - DRAFT_DOCUMENT_ACCEPT 由共享扩展名白名单派生。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { MOBILE_ATTACHMENT_BASE64_TOTAL_MAX, MOBILE_DOCUMENT_EXTENSIONS } from '@shared/mobileAttachmentPolicy';
+import type { DraftDocument } from '../store/remoteStore';
+import { translate } from '../i18n';
+import {
+  addDocumentFiles,
+  attachmentTotalIssue,
+  DRAFT_DOCUMENT_ACCEPT,
+  documentDraftIssue,
+  draftDocumentsToPayload,
+  triggerDocumentPicker,
+} from './attachments';
+import { haptics } from './haptics';
+
+function makeState(initial: DraftDocument[] = []) {
+  let state = initial;
+  const setDocs = vi.fn((update: DraftDocument[] | ((prev: DraftDocument[]) => DraftDocument[])) => {
+    state = typeof update === 'function' ? update(state) : update;
+  });
+  return { get: () => state, setDocs };
+}
+
+function pdf(name = 'report.pdf'): File {
+  return new File(['%PDF-1.7 fake'], name, { type: '' });
+}
+
+describe('DRAFT_DOCUMENT_ACCEPT', () => {
+  it('由共享扩展名白名单派生（含 .pdf/.docx/.md，不含图片扩展名）', () => {
+    expect(DRAFT_DOCUMENT_ACCEPT.split(',')).toHaveLength(MOBILE_DOCUMENT_EXTENSIONS.length);
+    expect(DRAFT_DOCUMENT_ACCEPT).toContain('.pdf');
+    expect(DRAFT_DOCUMENT_ACCEPT).toContain('.docx');
+    expect(DRAFT_DOCUMENT_ACCEPT).toContain('.md');
+    expect(DRAFT_DOCUMENT_ACCEPT).not.toContain('.png');
+  });
+});
+
+describe('triggerDocumentPicker —— 与图片入口同一派发纪律', () => {
+  function makeInput(): HTMLInputElement {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = DRAFT_DOCUMENT_ACCEPT;
+    document.body.appendChild(input);
+    return input;
+  }
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('★ 只走 click()，showPicker() 一次都不调，且 click 先于触觉反馈', () => {
+    const input = makeInput();
+    const clickSpy = vi.spyOn(input, 'click');
+    const showPickerSpy = vi.fn();
+    Object.defineProperty(input, 'showPicker', { value: showPickerSpy, configurable: true, writable: true });
+    const hapticSpy = vi.spyOn(haptics, 'impact');
+
+    triggerDocumentPicker(input);
+
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(showPickerSpy).not.toHaveBeenCalled();
+    expect(hapticSpy).toHaveBeenCalledTimes(1);
+    expect(clickSpy.mock.invocationCallOrder[0]!).toBeLessThan(hapticSpy.mock.invocationCallOrder[0]!);
+  });
+
+  it('onAfterTrigger 微延迟执行（30ms），防同帧重渲染干扰内核派发', () => {
+    vi.useFakeTimers();
+    const input = makeInput();
+    const clickSpy = vi.spyOn(input, 'click');
+    const after = vi.fn();
+
+    triggerDocumentPicker(input, after);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(after).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(30);
+    expect(after).toHaveBeenCalledTimes(1);
+  });
+
+  it('ref 悬空时不派发（只留痕）', () => {
+    const hapticSpy = vi.spyOn(haptics, 'impact');
+    expect(() => triggerDocumentPicker(null)).not.toThrow();
+    expect(hapticSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('addDocumentFiles —— 类型 / 张数 / 体积 / 读取', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('不支持的类型逐个提示并跳过（.exe 即使被声明成 text/plain 也拒绝）', () => {
+    const state = makeState();
+    const toast = vi.fn();
+    addDocumentFiles([new File(['MZ'], 'setup.exe', { type: 'text/plain' })], [], state.setDocs, toast);
+    expect(toast).toHaveBeenCalledWith(translate('attachmentTypeUnsupported'));
+    expect(state.get()).toEqual([]);
+    expect(state.setDocs).not.toHaveBeenCalled();
+  });
+
+  it('未知扩展名即使被声明成 text/plain 也拒绝（与主进程接收判据同源）', () => {
+    const state = makeState();
+    const toast = vi.fn();
+    addDocumentFiles([new File(['PK'], 'a.zip', { type: 'text/plain' })], [], state.setDocs, toast);
+    expect(toast).toHaveBeenCalledWith(translate('attachmentTypeUnsupported'));
+    expect(state.get()).toEqual([]);
+    expect(state.setDocs).not.toHaveBeenCalled();
+  });
+
+  it('单文件超 8MiB：提示体积超限且不入草稿', () => {
+    const state = makeState();
+    const toast = vi.fn();
+    const file = pdf();
+    Object.defineProperty(file, 'size', { value: 8 * 1024 * 1024 + 1 });
+    addDocumentFiles([file], [], state.setDocs, toast);
+    expect(toast).toHaveBeenCalledWith(translate('attachmentTooLarge'));
+    expect(state.get()).toEqual([]);
+  });
+
+  it('张数已满：提示上限，不再读取', () => {
+    const existing: DraftDocument[] = Array.from({ length: 10 }, (_, i) => ({
+      key: `k${i}`,
+      name: `f${i}.pdf`,
+      mime: 'application/pdf',
+      size: 1,
+      dataBase64: 'AA==',
+    }));
+    const state = makeState(existing);
+    const toast = vi.fn();
+    addDocumentFiles([pdf()], existing, state.setDocs, toast);
+    expect(toast).toHaveBeenCalledWith(translate('attachmentCountLimit', { n: 10 }));
+    expect(state.setDocs).not.toHaveBeenCalled();
+  });
+
+  it('合计体积超限：提示并跳过（已占满 10MiB 预算）', () => {
+    const existing: DraftDocument[] = [
+      { key: 'k0', name: 'big.pdf', mime: 'application/pdf', size: 7, dataBase64: 'a'.repeat(10 * 1024 * 1024) },
+    ];
+    const state = makeState(existing);
+    const toast = vi.fn();
+    addDocumentFiles([pdf()], existing, state.setDocs, toast);
+    expect(toast).toHaveBeenCalledWith(translate('attachmentTooLarge'));
+    expect(state.get()).toHaveLength(1);
+  });
+
+  it('★ 先同步插入占位（dataBase64 空），读取完成后原位替换且顺序不变', async () => {
+    const state = makeState();
+    const toast = vi.fn();
+    addDocumentFiles([pdf('a.pdf'), new File(['# t'], 'b.md', { type: '' })], [], state.setDocs, toast);
+
+    // 同步阶段：两条占位、dataBase64 为空、名字与 MIME 已归一。
+    expect(state.get().map((d) => d.name)).toEqual(['a.pdf', 'b.md']);
+    expect(state.get().map((d) => d.mime)).toEqual(['application/pdf', 'text/markdown']);
+    expect(state.get().every((d) => d.dataBase64 === '')).toBe(true);
+    expect(documentDraftIssue(state.get())).toBe('processing');
+
+    await vi.waitFor(() => {
+      expect(state.get().every((d) => d.dataBase64.length > 0)).toBe(true);
+    });
+    // 顺序稳定 + 内容为 base64（data URL 逗号之后）。
+    expect(state.get().map((d) => d.name)).toEqual(['a.pdf', 'b.md']);
+    expect(Buffer.from(state.get()[0]!.dataBase64, 'base64').toString('utf8')).toBe('%PDF-1.7 fake');
+    expect(toast).not.toHaveBeenCalled();
+    expect(documentDraftIssue(state.get())).toBeUndefined();
+  });
+
+  it('FileReader 失败：移除该占位并提示，不留下永远处理中的幽灵项', () => {
+    vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementation(function (this: FileReader) {
+      this.onerror?.call(this, new ProgressEvent('error') as ProgressEvent<FileReader>);
+    });
+    const state = makeState();
+    const toast = vi.fn();
+    addDocumentFiles([pdf()], [], state.setDocs, toast);
+    expect(state.get()).toEqual([]);
+    expect(toast).toHaveBeenCalledWith(translate('attachmentReadFailed'));
+  });
+
+  it('空 FileList 直接 no-op', () => {
+    const state = makeState();
+    const toast = vi.fn();
+    addDocumentFiles(null, [], state.setDocs, toast);
+    expect(state.setDocs).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+  });
+});
+
+describe('documentDraftIssue / draftDocumentsToPayload', () => {
+  it('判据转发共享策略（count / bytes）', () => {
+    const docs: DraftDocument[] = Array.from({ length: 11 }, (_, i) => ({
+      key: `k${i}`,
+      name: 'a.pdf',
+      mime: 'application/pdf',
+      size: 1,
+      dataBase64: 'AA==',
+    }));
+    expect(documentDraftIssue(docs)).toBe('count');
+    expect(documentDraftIssue(docs.slice(0, 10), { byteLimit: 1 })).toBe('bytes');
+    expect(documentDraftIssue(docs.slice(0, 10))).toBeUndefined();
+  });
+
+  it('载荷只带 name/mime/dataBase64（本地 key/size 不上送）', () => {
+    const payload = draftDocumentsToPayload([
+      { key: 'k1', name: 'a.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', size: 3, dataBase64: 'AA==' },
+    ]);
+    expect(payload).toEqual([
+      { name: 'a.docx', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', dataBase64: 'AA==' },
+    ]);
+  });
+});
+
+describe('attachmentTotalIssue —— 图片 + 文档合计整帧预算', () => {
+  it('分桶各自达标但合计超 16MiB 时命中（服务端 totalBase64 的客户端同源闸）', () => {
+    const image = { dataBase64: 'a'.repeat(6 * 1024 * 1024) };
+    const doc = { dataBase64: 'b'.repeat(MOBILE_ATTACHMENT_BASE64_TOTAL_MAX - 6 * 1024 * 1024 + 1) };
+    expect(attachmentTotalIssue([image], [doc])).toBe('bytes');
+    expect(attachmentTotalIssue([{ dataBase64: 'a'.repeat(10) }], [{ dataBase64: 'b'.repeat(10) }])).toBeUndefined();
+    expect(attachmentTotalIssue(undefined, undefined)).toBeUndefined();
+  });
+});

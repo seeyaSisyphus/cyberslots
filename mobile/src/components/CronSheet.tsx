@@ -5,9 +5,10 @@
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
-import { CalendarClock, CalendarOff, Folder, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { CalendarClock, CalendarOff, Folder, Image as ImageIcon, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { baseName, effortLabel, timeAgo } from '@shared/format';
-import { ENGINE_LABELS } from '@shared/types';
+import { attachmentKindFor, attachmentMimeForFile, MOBILE_DOCUMENT_BASE64_MAX, MOBILE_DOCUMENT_COUNT_DEFAULT, MOBILE_DOCUMENT_SINGLE_MAX_BYTES } from '@shared/mobileAttachmentPolicy';
+import { engineDisplayLabel } from '@shared/types';
 import { useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
@@ -15,6 +16,8 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
+import AttachmentChip from './AttachmentChip';
+import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { EngineIcon } from './EngineIcon';
 import { FolderBrowser } from './FolderBrowser';
 import { MobileSelect } from './SelectSheet';
@@ -29,14 +32,14 @@ import { RunDetailSheet } from './cron/RunDetailSheet';
 import { InterruptedCronCard } from './cron/InterruptedCronCard';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
 import { triggerImagePicker } from '../services/images';
+import { DRAFT_DOCUMENT_ACCEPT, triggerDocumentPicker } from '../services/attachments';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { haptics } from '../services/haptics';
 
-/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `ENGINE_LABELS`（本文件原持一份
- *  与真源不一致的精简拷贝）。保留 `ENGINE_DISPLAY` 这个名字仅为兼容 CronRail 的引用。 */
-export const ENGINE_DISPLAY = ENGINE_LABELS as Record<string, string>;
+/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `engineDisplayLabel`
+ *  （别名安全：宿主仍是旧版时 `omp-rpc` 也显示为「Oh My Pi」）。 */
 
 const EMPTY_ARR: never[] = [];
 
@@ -53,6 +56,8 @@ interface CronDraftAttachment {
   preview?: string;
   dataBase64?: string;
   mime?: string;
+  /** 原始字节数（非图片 chip 展示体积用；图片缩略图不需要）。 */
+  size?: number;
 }
 
 interface CronSheetProps {
@@ -525,7 +530,7 @@ function TaskRow({
         ) : (
           <span className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
             <EngineIcon engine={task.switchEngine ?? task.engine} size={11} />
-            {ENGINE_DISPLAY[task.switchEngine ?? task.engine] ?? (task.switchEngine ?? task.engine)}
+            {engineDisplayLabel(task.switchEngine ?? task.engine)}
           </span>
         )}
         {task.modelId && (
@@ -638,32 +643,48 @@ function initCronAtts(attachments?: RemoteCronAttachment[]): CronDraftAttachment
         path: a,
       };
     }
-    const name = a.name || `图片-${idx + 1}`;
+    // 已保存的 base64 载荷既可能是图片也可能是文档：按共享策略重新判类。
+    // 缺这层时旧实现恒 `isImage: true` —— 文档会被渲染成破图缩略图。
+    const kind = attachmentKindFor(a.mime, a.name);
+    const isImage = kind === 'image';
+    const name = a.name || (isImage ? `图片-${idx + 1}` : `附件-${idx + 1}`);
     return {
       key: `${name}-${idx}-${a.dataBase64.slice(0, 8)}`,
       name,
-      isImage: true,
-      preview: `data:${a.mime};base64,${a.dataBase64}`,
+      isImage,
+      preview: isImage ? `data:${a.mime};base64,${a.dataBase64}` : undefined,
       dataBase64: a.dataBase64,
       mime: a.mime,
+      // 落盘后原始字节数不再回传，按 base64 长度反推（减去 '=' 填充，精确到字节）。
+      size: Math.max(0, Math.floor((a.dataBase64.length * 3) / 4) - (a.dataBase64.endsWith('==') ? 2 : a.dataBase64.endsWith('=') ? 1 : 0)),
     };
   });
 }
 
 function fileToCronAtt(file: File): Promise<CronDraftAttachment> {
   return new Promise((resolve, reject) => {
+    const name = file.name || 'file';
+    // 类型判定走共享策略单一真源（扩展名优先、空 MIME 按扩展名归一）。
+    // Cron 的图片通道保持现状（不压缩）；文档走同一 FileReader、不生成预览。
+    const mime = attachmentMimeForFile(name, file.type);
+    const kind = attachmentKindFor(mime, name);
+    if (!kind) {
+      reject(new Error(`unsupported attachment type: ${name}`));
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const result = String(reader.result ?? '');
       const comma = result.indexOf(',');
       const dataBase64 = comma >= 0 ? result.slice(comma + 1) : result;
       resolve({
-        key: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        name: file.name,
-        isImage: true,
-        preview: result,
+        key: `${name}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        name,
+        isImage: kind === 'image',
+        preview: kind === 'image' ? result : undefined,
         dataBase64,
-        mime: file.type || 'image/png',
+        mime,
+        size: file.size,
       });
     };
     reader.onerror = () => reject(reader.error ?? new Error('read failed'));
@@ -740,6 +761,7 @@ function TaskForm({
   taskRef.current = task;
   const [showFolder, setShowFolder] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const docInputRef = useRef<HTMLInputElement>(null);
   const settings = useRemoteStore((s) => s.settings);
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
@@ -1017,14 +1039,49 @@ function TaskForm({
   const addFiles = async (files: FileList | File[] | null): Promise<void> => {
     if (!files) return;
     const next = [...attsRef.current];
+    let docCount = next.filter((a) => !a.isImage).length;
+    let docBase64 = next.filter((a) => !a.isImage).reduce((n, a) => n + (a.dataBase64?.length ?? 0), 0);
     for (const file of Array.from(files)) {
-      const looksImage = !file.type || file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
-      if (!looksImage) continue;
-      if (next.some((a) => a.name === file.name && a.dataBase64 === undefined)) continue;
+      const name = file.name || 'file';
+      // 类型判据与 fileToCronAtt 同源（共享策略单一真源）：未知扩展名 / 可执行文件
+      // 一律拒绝并提示，不再用「MIME 以 image/ 开头」的宽松过滤把文档静默丢掉。
+      const mime = attachmentMimeForFile(name, file.type);
+      const kind = attachmentKindFor(mime, name);
+      if (!kind) {
+        showToast(t('attachmentTypeUnsupported'));
+        continue;
+      }
+      // 文档额度与主对话同源（10 张 / 单文件 8MiB / 合计 10MiB base64），
+      // 在读取前拦截，避免把超大 PDF 整份读进内存后才被服务端拒绝。
+      if (kind === 'document') {
+        if (docCount >= MOBILE_DOCUMENT_COUNT_DEFAULT) {
+          showToast(t('attachmentCountLimit', { n: MOBILE_DOCUMENT_COUNT_DEFAULT }));
+          continue;
+        }
+        if (file.size > MOBILE_DOCUMENT_SINGLE_MAX_BYTES) {
+          showToast(t('attachmentTooLarge'));
+          continue;
+        }
+      }
+      // 同名一律不去重（与 base64 条目既有语义统一）：编辑桌面创建的任务时，路径附件是
+      // CronService.materializeAttachments 复制出的**原名**（不带落盘 uuid 前缀），手机再选
+      // 同名文件是常态。旧守卫 `a.dataBase64 === undefined` 恰好只命中这类已保存路径附件并
+      // 静默 continue —— 无 toast、无 chip，保存后仍沿用旧文件内容，与上面「不再把文档静默
+      // 丢掉」的承诺直接矛盾。Cron 是 await 读完后才 push，本就没有「处理中占位」要挡。
       try {
-        next.push(await fileToCronAtt(file));
+        const att = await fileToCronAtt(file);
+        if (kind === 'document') {
+          const nextBase64 = docBase64 + (att.dataBase64?.length ?? 0);
+          if (nextBase64 > MOBILE_DOCUMENT_BASE64_MAX) {
+            showToast(t('attachmentTooLarge'));
+            continue;
+          }
+          docCount += 1;
+          docBase64 = nextBase64;
+        }
+        next.push(att);
       } catch {
-        /* 单张读取失败跳过 */
+        showToast(t('attachmentReadFailed'));
       }
     }
     commitAtts(next);
@@ -1617,12 +1674,14 @@ function TaskForm({
           {atts.some((a) => !a.isImage) && (
             <div className="flex flex-wrap items-center gap-1.5 px-3 pb-1 pt-2">
               {atts.filter((a) => !a.isImage).map((a) => (
-                <span key={a.key} className="flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
-                  <span className="max-w-44 truncate">{a.name}</span>
-                  <button onClick={() => removeAtt(a.key)} className="rounded p-0.5" style={{ color: 'var(--ink-faint)' }} aria-label="移除附件">
-                    <X size={10} />
-                  </button>
-                </span>
+                <AttachmentChip
+                  key={a.key}
+                  name={a.name}
+                  mime={a.mime}
+                  size={a.size}
+                  compact
+                  onRemove={() => removeAtt(a.key)}
+                />
               ))}
             </div>
           )}
@@ -1643,17 +1702,26 @@ function TaskForm({
             style={{ color: 'var(--ink)' }}
           />
           <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => triggerImagePicker(fileInputRef.current)}
-                className="shrink-0 rounded-lg p-1.5 transition active:scale-90"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition active:scale-90"
                 style={{ color: 'var(--ink-faint)' }}
-                aria-label="添加图片"
+                aria-label={t('addImage')}
+              >
+                <ImageIcon size={14} />
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerDocumentPicker(docInputRef.current)}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition active:scale-90"
+                style={{ color: 'var(--ink-faint)' }}
+                aria-label={t('addFile')}
               >
                 <Paperclip size={14} />
               </button>
-              <span className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>支持粘贴图片 / 相册选择</span>
+              <span className="ml-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>支持图片 / 文档</span>
             </div>
             {settings?.stt?.enabled !== false && (
               <button
@@ -1674,27 +1742,10 @@ function TaskForm({
             )}
           </div>
         </div>
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          tabIndex={-1}
-          aria-hidden="true"
-          style={{
-            position: 'fixed',
-            top: '-9999px',
-            left: '-9999px',
-            opacity: 0,
-            width: '1px',
-            height: '1px',
-            pointerEvents: 'none',
-          }}
-          onChange={(e) => {
-            void addFiles(e.target.files);
-            e.target.value = '';
-          }}
-        />
+        {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202：不再手写第二份
+            屏幕外 input；相册/文件两通道共用同一派发纪律，契约 358）。 */}
+        <HiddenAttachmentInput inputRef={fileInputRef} accept="image/*" onFiles={(files) => void addFiles(files)} />
+        <HiddenAttachmentInput inputRef={docInputRef} accept={DRAFT_DOCUMENT_ACCEPT} onFiles={(files) => void addFiles(files)} />
       </Field>
 
       {blockReason && <div className="text-[11px] text-warn">{blockReason}</div>}

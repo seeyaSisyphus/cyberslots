@@ -30,6 +30,7 @@ describe('userBubbleLayout 提问气泡排版与边距单一真源判据', () =>
     });
     expect(layout.hasEntityBlock).toBe(true);
     expect(layout.hasImages).toBe(true);
+    expect(layout.hasDocuments).toBe(false);
     expect(layout.hasCards).toBe(false);
     expect(layout.hasFollowingText).toBe(false);
     expect(layout.hasContentAfterImages).toBe(false);
@@ -37,6 +38,68 @@ describe('userBubbleLayout 提问气泡排版与边距单一真源判据', () =>
     expect(layout.bubblePaddingClass).toBe('p-2.5');
     expect(layout.entityMarginBottomClass).toBe('');
     expect(layout.imageMarginBottomClass).toBe('');
+    expect(layout.documentMarginBottomClass).toBe('');
+  });
+
+  // 破坏性自检：去掉 resolveUserBubbleLayout 的 hasDocuments 分支，本组四条
+  // 文档用例即红（实体块判据与 documentMarginBottomClass 同时失效）。
+  it('手机上传文档（纯文档无正文）：按实体块采用 p-2.5，文档行末位不带 mb-2', () => {
+    const layout = resolveUserBubbleLayout({
+      text: '',
+      documentNames: ['需求说明.pdf'],
+    });
+    expect(layout.hasEntityBlock).toBe(true);
+    expect(layout.hasDocuments).toBe(true);
+    expect(layout.hasImages).toBe(false);
+    expect(layout.hasFollowingText).toBe(false);
+    expect(layout.isPureEntityBubble).toBe(true);
+    expect(layout.bubblePaddingClass).toBe('p-2.5');
+    expect(layout.documentMarginBottomClass).toBe('');
+  });
+
+  it('手机上传文档 + 正文：文档行挂 mb-2 与正文留出呼吸间距', () => {
+    const layout = resolveUserBubbleLayout({
+      text: '请读这份文档',
+      documentNames: ['需求说明.pdf'],
+    });
+    expect(layout.hasEntityBlock).toBe(true);
+    expect(layout.hasDocuments).toBe(true);
+    expect(layout.hasFollowingText).toBe(true);
+    expect(layout.bubblePaddingClass).toBe('p-2.5');
+    expect(layout.documentMarginBottomClass).toBe('mb-2');
+  });
+
+  it('图片 + 文档（无正文）：图片挂 mb-2，文档作为末位实体块不带 mb-2', () => {
+    const layout = resolveUserBubbleLayout({
+      text: '',
+      previews: ['blob:http://localhost/mock-img'],
+      documentNames: ['规格.docx'],
+    });
+    expect(layout.hasEntityBlock).toBe(true);
+    expect(layout.hasImages).toBe(true);
+    expect(layout.hasDocuments).toBe(true);
+    expect(layout.hasContentAfterImages).toBe(true);
+    expect(layout.imageMarginBottomClass).toBe('mb-2');
+    expect(layout.documentMarginBottomClass).toBe('');
+  });
+
+  it('文档 + 批注卡（无正文）：文档行挂 mb-2，卡片作为末位不带 mb-2', () => {
+    const annSel: AnnotationSelection = {
+      kind: 'annotation',
+      id: 'ann-doc-1',
+      instruction: '按文档调整',
+      url: 'http://localhost:3000',
+    };
+    const layout = resolveUserBubbleLayout({
+      text: '',
+      documentNames: ['方案.md'],
+      selections: [annSel],
+    });
+    expect(layout.hasEntityBlock).toBe(true);
+    expect(layout.hasDocuments).toBe(true);
+    expect(layout.hasCards).toBe(true);
+    expect(layout.documentMarginBottomClass).toBe('mb-2');
+    expect(layout.entityMarginBottomClass).toBe('');
   });
 
   it('移动端纯预览图片（无文字）：采用 p-2.5，无下边距', () => {

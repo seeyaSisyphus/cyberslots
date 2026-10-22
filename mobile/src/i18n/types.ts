@@ -211,6 +211,7 @@ export interface MobileTranslations {
   planModeToastOff: string;
   planModeNotSupported: string;
   goalMode: string;
+  goalNeedsText: string;
   inputPlaceholderGoal: string;
   goalModeTipTitle: string;
   goalModeTipDesc: string;
@@ -259,6 +260,32 @@ export interface MobileTranslations {
   queueClear: string;
   steerInject: string;
   addImage: string;
+  /** 添加文件（非图片附件）—— 与 addImage 并列的附件入口。 */
+  addFile: string;
+  /** 只有张数、拿不到文件名时的通用附件占位文案（队列桥接气泡 / 旧桌面投影）。 */
+  attachmentFile: string;
+  /** 移除图片草稿缩略图的可访问名。 */
+  removeImage: string;
+  /** 移除已选附件（文档 chip 删除按钮的可访问名）。 */
+  removeAttachment: string;
+  /** 附件类型不在白名单（选择时拦截）。 */
+  attachmentTypeUnsupported: string;
+  /** 附件体积超限（单文件原始字节 / 合计 base64）。 */
+  attachmentTooLarge: string;
+  /** 附件仍在读取/编码中（发送前判据）。 */
+  attachmentProcessing: string;
+  /** 附件张数超限：{n} = 上限张数。 */
+  attachmentCountLimit: string;
+  /** 附件读取失败（FileReader 错误 / 空内容）。 */
+  attachmentReadFailed: string;
+  /** 附件张数超出服务端接收额度（张数语义，区别于体积/类型）。 */
+  attachmentCountExceeded: string;
+  /** 本机队列补发被服务端按附件额度拒绝（内容已回填输入框）。 */
+  attachmentResendBlocked: string;
+  /** PWA 重启后本机队列仅剩文档张数、base64 已剥离：回填正文并提示重选文件。 */
+  attachmentQueueDocsLost: string;
+  /** 队列项来自桌面、文档载荷不在本机内存时，编辑只能回填正文。 */
+  documentsQueuedOnDesktop: string;
   addedToDraft: string;
   removeFileRef: string;
   fileRefLimit: string;
@@ -294,6 +321,9 @@ export interface MobileTranslations {
   subagentProcess: string;
   subagentUsage: string;
   subagentResult: string;
+  subagentResultPreview: string;
+  subagentMemberRunning: string;
+  subagentMemberUnknown: string;
   subagentReceipt: string;
   subagentCancel: string;
   subagentCancelling: string;
@@ -477,6 +507,7 @@ export interface MobileTranslations {
   undoBusyToast: string;
   undoBridgeBubbleToast: string;
   undoPreviewLoading: string;
+  undoTimeoutRestored: string;
   expand: string;
   expandInput: string;
   longInputTitle: string;
@@ -613,7 +644,7 @@ export interface MobileTranslations {
   mvReadOnly: string;
   mvCurrentModelNote: string;
   ocHideHint: string;
-  ompRpcHideHint: string;
+  ompHideHint: string;
   ocSearchModel: string;
   ocNoMatch: string;
   /** 清空搜索框（**不可**复用 `close`：同屏两个「关闭」会让读屏用户无法分辨）。 */
@@ -1166,8 +1197,10 @@ export interface MobileTranslations {
     raceFirePreJudgeDesignate: string;
     raceFireDesignateStrategy: string;
     raceFireDesignateCommentPlaceholder: string;
-    raceFireImages: string;
+    /** 赛马发令的「任务附件」区块标题（图片 + 非图片文档统一入口）。 */
+    raceFireAttachments: string;
     raceFireAddImage: string;
+    raceFireAddFile: string;
     raceFireSubmit: string;
     raceFireFiring: string;
     raceFireSuccess: string;

@@ -1,13 +1,15 @@
 /**
  * RaceFireSheet — 手机端发起赛马（简化版 P2）：
  * - 六个角色可选引擎/模型/思考深度（默认来自桌面 settings.race）
- * - 仅图片附件，复用 addImageFiles（默认 6 张 / ≤5MB；任一收图选手为 omp 时收口到 5 张）
+ * - 任务附件 = 图片 + 非图片文档：图片复用 addImageFiles（默认 6 张 / ≤5MB；任一
+ *   收图选手为 omp 时收口到 5 张），文档走 attachments 服务（不压缩、按共享策略
+ *   白名单/张数/体积校验），发令时文档随 race.create 的 attachments 上送
  * - 信任/上下文由桌面 race.create 自动处理，手机无开关
  * - 无草稿：每次打开都从默认配置重新初始化，关闭即丢弃
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Lock, Mic, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Lock, Mic, Paperclip, Square, X } from 'lucide-react';
 
 import {
   SEED_EXCLUDED_ROLES,
@@ -23,9 +25,21 @@ import { useLocale, useT, type MobileMsgKey } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { engineLabel as getEngineLabel, type EngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
+import { client, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, triggerImagePicker } from '../services/images';
+import {
+  addDocumentFiles,
+  attachmentSendErrorMessage,
+  attachmentTotalIssue,
+  DRAFT_DOCUMENT_ACCEPT,
+  documentDraftIssue,
+  documentIssueText,
+  draftDocumentsToPayload,
+  triggerDocumentPicker,
+} from '../services/attachments';
 import { imageDraftIssue, RACE_IMAGE_BASE64_MAX, raceImageLimitForEngines } from '@shared/mobileImagePolicy';
+import AttachmentChip from './AttachmentChip';
+import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { Segmented } from './Segmented';
@@ -116,6 +130,8 @@ export default function RaceFireSheet({
   const [designateStrategy, setDesignateStrategy] = useState<RemoteRaceAdoptStrategy | ''>('');
   const [designateComment, setDesignateComment] = useState('');
   const [images, setImages] = useState<LocalImage[]>([]);
+  /** 非图片任务附件（PDF / Office / 文本 / 代码）：与图片同生命周期，发令后丢弃。 */
+  const [docs, setDocs] = useState<DraftDocument[]>([]);
   const [sending, setSending] = useState(false);
   // 摘录「携带我历次的要求」：条目可勾选/编辑，发令时序列化随 race.create 上传。
   const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
@@ -418,6 +434,8 @@ export default function RaceFireSheet({
   }, []);
 
   const fileRef = useRef<HTMLInputElement>(null);
+  /** 文档选择器（与图片选择器分离：accept 白名单不同，共用会互相污染）。 */
+  const docRef = useRef<HTMLInputElement>(null);
 
   // 每次打开：不保存草稿，重置为桌面默认（raceDefaults 尚未拉到时用内置兜底）。
   useEffect(() => {
@@ -440,6 +458,7 @@ export default function RaceFireSheet({
     setDesignateStrategy(defaults.defaultDesignateStrategy ?? 'adoptA');
     setDesignateComment('');
     setImages([]);
+    setDocs([]);
     setSending(false);
     setPicker(null);
     setPresetWhyRole(null);
@@ -623,6 +642,19 @@ export default function RaceFireSheet({
       showToast(locale === 'zh' ? '图片总体积过大，请移除部分图片' : 'Images are too large — remove some');
       return;
     }
+    // 文档附件判据（共享策略：张数 → 处理中 → 类型 → 体积）：超限时同样保留草稿、不发令。
+    // 文档额度与 race.create 服务端口径同源（10 张 / 10MiB），不在此处另立更严的假闸；
+    // issue → 文案只走共享 `documentIssueText`（契约 202：不留第二份四出口映射）。
+    const docIssue = documentDraftIssue(docs);
+    if (docIssue) {
+      showToast(documentIssueText(docIssue));
+      return;
+    }
+    // 图片 + 文档合计整帧预算（分桶各自通过仍可能合计超限）。
+    if (attachmentTotalIssue(images, docs)) {
+      showToast(t('attachmentTooLarge'));
+      return;
+    }
     setSending(true);
     try {
         const payloadRoles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>> = {};
@@ -642,6 +674,8 @@ export default function RaceFireSheet({
         designateStrategy: preJudgeMode === 'designate' && designateStrategy ? designateStrategy : undefined,
         designateComment: preJudgeMode === 'designate' && designateComment.trim() ? designateComment.trim() : undefined,
         images: images.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })),
+        // 文档走独立字段（服务端与旧 images 合并后统一校验落盘；空数组不下发）。
+        documents: docs.length > 0 ? draftDocumentsToPayload(docs) : undefined,
         // 摘要载荷：宿主消息在手上时**总是**带上（关掉 = 空串，服务端以参数存在
         // 为准，不回落自动生成）；手里没有消息时才缺席，交服务端按同口径兜底。
         contextSeed: (messages?.length ?? 0) > 0 ? (withContext ? serializeContextSeed(seedItems, locale) : '') : undefined,
@@ -651,7 +685,8 @@ export default function RaceFireSheet({
       // 发起成功直达赛马页（投影已就地入 store，页面立即可渲染）。
       if (result) location.hash = `race/${result.raceId}`;
     } catch (err) {
-      showToast(err instanceof Error ? err.message : t('raceFireError'));
+      const reason = err instanceof Error ? err.message : '';
+      showToast(reason.includes('attachment') ? attachmentSendErrorMessage(reason) : (err instanceof Error ? err.message : t('raceFireError')));
     } finally {
       setSending(false);
     }
@@ -753,39 +788,40 @@ export default function RaceFireSheet({
             )}
           </div>
 
-          {/* 图片附件：仅图片，复用现有选图/压缩/上限 */}
+          {/* 任务附件：图片（压缩 + 收图选手额度）与非图片文档（不压缩，共享策略白名单） */}
           <div className="mt-3">
             <div className="mb-1.5 flex items-center justify-between text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-              <span>{t('raceFireImages')}</span>
-              <button
-                type="button"
-                onClick={() => triggerImagePicker(fileRef.current)}
-                className="flex items-center gap-1 rounded-md px-2 py-0.5"
-                style={{ color: 'var(--accent)' }}
-              >
-                <ImagePlus size={12} /> {t('raceFireAddImage')}
-              </button>
+              <span>{t('raceFireAttachments')}</span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => triggerImagePicker(fileRef.current)}
+                  className="flex items-center gap-1 rounded-md px-2 py-0.5"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <ImagePlus size={12} /> {t('raceFireAddImage')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerDocumentPicker(docRef.current)}
+                  className="flex items-center gap-1 rounded-md px-2 py-0.5"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  <Paperclip size={12} /> {t('raceFireAddFile')}
+                </button>
+              </div>
             </div>
-            <input
-              ref={fileRef}
-              type="file"
+            {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202：不再手写第二份
+                屏幕外 input；相册/文件两通道同一派发纪律，契约 358）。 */}
+            <HiddenAttachmentInput
+              inputRef={fileRef}
               accept="image/*"
-              multiple
-              tabIndex={-1}
-              aria-hidden="true"
-              style={{
-                position: 'fixed',
-                top: '-9999px',
-                left: '-9999px',
-                opacity: 0,
-                width: '1px',
-                height: '1px',
-                pointerEvents: 'none',
-              }}
-              onChange={(e) => {
-                addImageFiles(e.target.files, images, setImages, showToast, { limit: raceImageLimit, byteLimit: RACE_IMAGE_BASE64_MAX });
-                e.target.value = '';
-              }}
+              onFiles={(files) => addImageFiles(files, images, setImages, showToast, { limit: raceImageLimit, byteLimit: RACE_IMAGE_BASE64_MAX })}
+            />
+            <HiddenAttachmentInput
+              inputRef={docRef}
+              accept={DRAFT_DOCUMENT_ACCEPT}
+              onFiles={(files) => addDocumentFiles(files, docs, setDocs, showToast)}
             />
             {images.length > 0 && (
               <div className="flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
@@ -808,6 +844,20 @@ export default function RaceFireSheet({
                       <X size={10} strokeWidth={2.5} />
                     </button>
                   </div>
+                ))}
+              </div>
+            )}
+            {docs.length > 0 && (
+              <div className="flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
+                {docs.map((doc) => (
+                  <AttachmentChip
+                    key={doc.key}
+                    name={doc.name}
+                    mime={doc.mime}
+                    size={doc.size}
+                    compact
+                    onRemove={() => setDocs((prev) => prev.filter((item) => item.key !== doc.key))}
+                  />
                 ))}
               </div>
             )}
