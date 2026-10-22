@@ -986,3 +986,58 @@ cd mobile && npm run dev
 2. 贴底态**收起**：视口原地不动，无「先往下顶一下再复位」。
 3. 上滑离开底部后同样点击：说明与阶段只就地展开 / 收起，视口不被拽回底部。
 3. 桌面端行为不变（沿用 2026-10-21「纯 CSS 原地下推」裁定，本次未改）。
+
+---
+
+# 4.319.17 工作流子代理行去背景色（移动端触屏 tap 去 hover/active 粘滞高亮 · 双端同构保持中性透明 · 契约 357 / 375）
+
+## 1. 背景与诉求
+
+用户附手机端截图报障：「workflow里点击的subagent不要有背景色」。
+排查截图与代码确认：
+1. 移动端 `WorkflowCard` 渲染子代理行（Subagent Row）时，外层容器声明了 `hover:bg-bg-hover/60`，行内按钮声明了 `active:bg-bg-hover`。
+2. 在移动端触屏设备上，手势 tap 会触发浏览器的 `:hover` 伪类；由于触屏无鼠标移出（`mouseout`）事件，该 `:hover` 状态在松手后会**长期粘滞**在被点击的子代理行上，导致该行整块呈现浅灰/浅蓝高亮背景框，破坏了工作流卡片透明纯净的排版节奏（契约 2 去嵌套框、契约 357「触屏没有 hover」）。
+3. 桌面端 `MessageItem.tsx` 的子代理行容器同样声明了 `hover:bg-bg-hover/60`，点击后鼠标停留在行内亦出现同款浅色底衬。
+
+## 2. 判据结论
+
+属**功能设计收口与交互体验补齐**：契约 357 早已裁定「触屏没有 hover」，契约 375 规定「阶段行去嵌套框与整行背景色」；子代理成员行本应与阶段行保持统一的纯净中性无底衬风格，此前误引入的 hover/active 样式造成了触屏点击后的粘滞残留。
+
+## 3. 落地细节
+
+### 3.1 移动端子代理行去背景色（`mobile/src/components/TurnParts.tsx`）
+- 子代理成员行包装容器：移除 `transition-colors hover:bg-bg-hover/60`，保持 `relative flex items-stretch rounded-lg`。
+- 子代理行主按钮：移除 `active:bg-bg-hover`，在可展开态仅挂载 `cursor-pointer`，非可展开态挂载 `cursor-default`。
+- 放大图标与次级元数据区域不受影响，触觉反馈 `haptics.impact('light')` 维持原样。
+
+### 3.2 桌面端子代理行同构对齐（`src/renderer/src/components/MessageItem.tsx`）
+- 桌面端子代理成员行外层容器：同步移除 `transition-colors hover:bg-bg-hover/60`，保持 `relative flex items-center rounded-lg`。
+- 保持双端视觉同构：子代理行在未点击、点击中、点击后与展开态均保持纯净透明无背景色。
+
+## 4. 关键文件与改动
+
+| 文件 | 改动 |
+|---|---|
+| `mobile/src/components/TurnParts.tsx` | 移除子代理行容器 `hover:bg-bg-hover/60` 及按钮 `active:bg-bg-hover` |
+| `src/renderer/src/components/MessageItem.tsx` | 移除桌面端子代理行容器 `hover:bg-bg-hover/60`，双端同构 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 新增子代理行与按钮无 hover/active 背景色断言（含点击展开后无背景残留） |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 新增桌面端子代理行容器不带 hover:bg-* 断言 |
+| `docs/agents/mobile.md` | 契约 375 补充子代理成员行去 hover/active 背景色约束 |
+| `AGENTS.md` | 索引区同步 |
+
+## 5. 验证
+
+- 定向测试：`npx vitest run mobile/src/components/TurnParts.workflowCard.test.tsx src/renderer/src/components/MessageItem.workflowCard.test.tsx`（2 文件 / 60 例全绿）。
+- **能红自检（可失败性）**：
+  - 临时向移动端行容器注入 `hover:bg-bg-hover/60`：`AssertionError: 行容器不得带 hover:bg-* 背景色` 精准转红（退出码 1）。
+  - 临时向桌面端行容器注入 `hover:bg-bg-hover/60`：`AssertionError: 桌面端 agent 行容器不得带 hover:bg-* 背景色` 精准转红（退出码 1）。
+  - 恢复无背景类名后重新执行全绿。
+- 改动面门禁：`node scripts/scope-guard.mjs --scope .dev/scope-session-workflow-subagent-bg.json` 通过。
+- 按契约 417 未跑全量。
+
+## 6. 待用户实测
+
+1. 在移动端打开包含工作流（Workflow）的会话，展开任一阶段（Phase）。
+2. 点按某个子代理成员行或其右端的放大图标 `⤢`。
+3. 观察被点击的子代理行：点击瞬间及松手后，整行无浅灰/浅蓝高亮背景色块残留，背景与同组未被点击的成员行完全一致。
+4. 在桌面端悬停与点击工作流子代理成员行，整行同样保持中性透明底色。

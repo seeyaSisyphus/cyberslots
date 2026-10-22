@@ -113,6 +113,15 @@ describe('桌面端动态工作流卡接线', () => {
       'Workflow 内容区滚动容器必须挂载 .scroll-quiet（契约 9）',
     ).toContain('scroll-quiet');
 
+    // 双端同构：agent 行容器不得带 hover:bg-* 背景色（点击时不残留背景色）
+    const agentBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      (b.textContent ?? '').includes('agent-标签标记'),
+    );
+    expect(agentBtn, 'agent 行按钮必须存在').toBeTruthy();
+    const rowContainer = agentBtn!.parentElement;
+    expect(rowContainer, 'agent 行容器必须存在').toBeTruthy();
+    expect(rowContainer!.className, '桌面端 agent 行容器不得带 hover:bg-* 背景色').not.toMatch(/(^|\s)hover:bg-/);
+
     root.unmount();
     host.remove();
   });

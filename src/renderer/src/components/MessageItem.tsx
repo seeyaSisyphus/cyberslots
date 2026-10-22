@@ -2755,7 +2755,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
 
                   return (
                     <div key={agent.id} className="group">
-                      <div className="relative flex items-center rounded-lg transition-colors hover:bg-bg-hover/60">
+                      <div className="relative flex items-center rounded-lg">
                       <button
                         type="button"
                         onClick={() => {

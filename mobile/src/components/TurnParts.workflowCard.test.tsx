@@ -259,6 +259,33 @@ describe('手机端动态工作流卡接线', () => {
       'agent 首行首元素必须是 14px 状态图标槽',
     ).toContain('h-3.5 w-3.5');
   });
+  it('★ workflow 子代理行与按钮无 hover/active 背景色（点击与触屏不残留高亮背景色）', async () => {
+    root = createRoot(host);
+    await act(async () => {
+      root.render(<ToolStandalone msg={WF} />);
+    });
+
+    const agentBtn = [...host.querySelectorAll<HTMLButtonElement>('button[aria-expanded]')].find((b) =>
+      (b.textContent ?? '').includes('agent-标签标记'),
+    );
+    expect(agentBtn, 'agent 行按钮必须存在').toBeTruthy();
+    const rowContainer = agentBtn!.parentElement;
+    expect(rowContainer, 'agent 行容器必须存在').toBeTruthy();
+
+    // 1. 初始与静态类名检查：行容器不得带 hover:bg-*，按钮不得带 active:bg-*，彻底避免触屏 tap 后
+    //    webkit/chromium 伪类 hover 粘滞导致「点击后留下高亮背景色」视觉故障。
+    expect(rowContainer!.className, '行容器不得带 hover:bg-* 背景色').not.toMatch(/(^|\s)hover:bg-/);
+    expect(agentBtn!.className, '按钮不得带 active:bg-* 背景色').not.toMatch(/(^|\s)active:bg-/);
+
+    // 2. 点击后开合切换：点击后行容器与按钮依然不得生成任何 bg-bg-hover 背景类名。
+    await act(async () => {
+      agentBtn!.click();
+    });
+    expect(agentBtn!.getAttribute('aria-expanded')).toBe('true');
+    expect(rowContainer!.className, '展开后行容器依然不得带 hover:bg-*').not.toMatch(/(^|\s)hover:bg-/);
+    expect(agentBtn!.className, '展开后按钮依然不得带 active:bg-*').not.toMatch(/(^|\s)active:bg-/);
+  });
+
 
   it('★ 契约 381：⤢ 上提首行（绝对定位 · 首行 min-h-5 + pr-5 · 次行零右让位）', async () => {
     root = createRoot(host);
