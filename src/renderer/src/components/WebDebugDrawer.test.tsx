@@ -123,9 +123,10 @@ async function emitNetwork(entries: WebNetworkEntry[]): Promise<void> {
 
 beforeEach(() => {
   emitEvent = null;
-  // 落 localStorage 的记忆键（类型多选 / 隐藏预检）：用例之间必须清零，否则互相污染
+  // 落 localStorage 的记忆键（类型多选 / 隐藏预检 / 保留日志）：用例之间必须清零，否则互相污染
   localStorage.removeItem('cs.webDebugTypes');
   localStorage.removeItem('cs.webDebugHidePreflight');
+  localStorage.removeItem('cs.webDebugPreserve');
   mockSnapshot.mockClear();
   mockWatch.mockClear();
   mockClear.mockClear();
@@ -397,30 +398,69 @@ async function waitMenuGone(): Promise<void> {
   });
 }
 
-describe('WebDebugDrawer 头部两行布局', () => {
-  it('顺序为：控制台/网络/存储/清空/筛选；全部/保留日志/全选/发送', async () => {
-    const host = await mountDrawer();
-    const button = (label: string): HTMLButtonElement | undefined =>
-      [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes(label));
-    const search = host.querySelector<HTMLInputElement>(`input[placeholder="${translate('dbgSearch')}"]`);
-    const level = host.querySelector<HTMLButtonElement>('button[role="combobox"]');
-    const clear = button(translate('dbgClear'));
-    const preserve = button(translate('dbgPreserve'));
-    const selectAll = button(translate('dbgSelectAll'));
-    const send = host.querySelector<HTMLButtonElement>('button.bg-accent');
-    expect({ search: !!search, clear: !!clear, level: !!level, preserve: !!preserve, selectAll: !!selectAll, send: !!send }).toEqual({
-      search: true, clear: true, level: true, preserve: true, selectAll: true, send: true,
-    });
+/**
+ * 把抽屉宽度钉到宽态：jsdom 无布局引擎，clientWidth 恒 0，会让 NARROW_ROW_PX 分支
+ * 恒判为窄态（真实窗口默认 800px）。返回还原函数。
+ */
+function stubClientWidth(width: number): () => void {
+  const proto = window.HTMLElement.prototype;
+  const orig = Object.getOwnPropertyDescriptor(proto, 'clientWidth');
+  Object.defineProperty(proto, 'clientWidth', { configurable: true, get: () => width });
+  return () => {
+    if (orig) Object.defineProperty(proto, 'clientWidth', orig);
+    else delete (proto as unknown as { clientWidth?: number }).clientWidth;
+  };
+}
 
-    const follows = (a: Node, b: Node): boolean =>
-      (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
-    // 第一行：tabs → 清空 → 筛选输入框；第二行：全部 → 保留日志 → 全选 → 发送。
-    expect(follows(button(translate('dbgStorage'))!, clear!)).toBe(true);
-    expect(follows(clear!, search!)).toBe(true);
-    expect(follows(search!, level!)).toBe(true);
-    expect(follows(level!, preserve!)).toBe(true);
-    expect(follows(preserve!, selectAll!)).toBe(true);
-    expect(follows(selectAll!, send!)).toBe(true);
+describe('WebDebugDrawer 头部两行布局', () => {
+  it('顺序为：控制台/网络/存储/清空/筛选/保留日志/全选；全部/发送', async () => {
+    const restoreWidth = stubClientWidth(800);
+    try {
+      const host = await mountDrawer();
+      const button = (label: string): HTMLButtonElement | undefined =>
+        [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes(label));
+      const search = host.querySelector<HTMLInputElement>(`input[placeholder="${translate('dbgSearch')}"]`);
+      const level = host.querySelector<HTMLButtonElement>('button[role="combobox"]');
+      const clear = button(translate('dbgClear'));
+      const preserve = button(translate('dbgPreserve'));
+      const selectAll = button(translate('dbgSelectAll'));
+      const send = host.querySelector<HTMLButtonElement>('button.bg-accent');
+      expect({ search: !!search, clear: !!clear, level: !!level, preserve: !!preserve, selectAll: !!selectAll, send: !!send }).toEqual({
+        search: true, clear: true, level: true, preserve: true, selectAll: true, send: true,
+      });
+
+      const follows = (a: Node, b: Node): boolean =>
+        (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+      // 第一行：tabs → 清空（图标在文字左）→ 筛选框 → 保留日志 → 全选（复选框都在文字左）。
+      const row1 = search!.parentElement!.parentElement;
+      expect(follows(button(translate('dbgStorage'))!, clear!)).toBe(true);
+      expect(follows(clear!, search!)).toBe(true);
+      expect(follows(search!, preserve!)).toBe(true);
+      expect(follows(preserve!, selectAll!)).toBe(true);
+      expect(preserve!.parentElement).toBe(row1);
+      expect(selectAll!.parentElement).toBe(row1);
+      expect(clear!.firstElementChild?.tagName.toLowerCase()).toBe('svg');
+      expect(clear!.lastElementChild?.textContent).toBe(translate('dbgClear'));
+      expect(preserve!.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
+      expect(preserve!.lastElementChild?.textContent).toBe(translate('dbgPreserve'));
+      expect(selectAll!.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
+      expect(selectAll!.lastElementChild?.textContent).toBe(translate('dbgSelectAll'));
+      expect(preserve!.getAttribute('role')).toBe('checkbox');
+      expect(selectAll!.getAttribute('role')).toBe('checkbox');
+      // 第二行：级别 → 发送（两个复选项已不占第二行）。
+      expect(follows(selectAll!, level!)).toBe(true);
+      expect(follows(level!, send!)).toBe(true);
+      expect(level!.parentElement).not.toBe(row1);
+
+      // 勾选态走 aria-checked（自绘 checkbox，不用原生 input）。
+      expect(preserve!.getAttribute('aria-checked')).toBe('false');
+      await act(async () => {
+        preserve!.click();
+      });
+      expect(preserve!.getAttribute('aria-checked')).toBe('true');
+    } finally {
+      restoreWidth();
+    }
   });
 });
 
@@ -530,7 +570,7 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
     expect(host.textContent).not.toContain('/api/orders');
   });
 
-  it('窄行（<460px）发送按钮收成图标 + 数字', async () => {
+  it('窄行（<460px）发送按钮收成图标 + 数字，保留日志/全选回落第二行', async () => {
     const orig = (window as unknown as { ResizeObserver?: unknown }).ResizeObserver;
     // jsdom 无 ResizeObserver 且 clientWidth 恒为 0：注入 stub 让窄态分支可达
     (window as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
@@ -542,6 +582,12 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
       const { host } = await mountNetwork(entries());
       const send = [...host.querySelectorAll('button')].find((b) => b.className.includes('bg-accent') && b.querySelector('svg'));
       expect(send?.textContent?.trim()).toMatch(/^\d+$/); // 只剩条数，不再有「发送全部（5）」
+      // 窄态把复选项放回第二行，保住筛选框的可输入宽度。
+      const search = host.querySelector<HTMLInputElement>(`input[placeholder="${translate('dbgSearch')}"]`);
+      const preserve = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes(translate('dbgPreserve')));
+      const selectAll = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes(translate('dbgSelectAll')));
+      expect(preserve?.parentElement).not.toBe(search?.parentElement?.parentElement);
+      expect(selectAll?.parentElement).toBe(preserve?.parentElement);
     } finally {
       (window as unknown as { ResizeObserver?: unknown }).ResizeObserver = orig;
     }

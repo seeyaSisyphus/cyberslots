@@ -10,7 +10,7 @@
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Search, Send, Square } from 'lucide-react';
+import { Ban, Check, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Search, Send } from 'lucide-react';
 
 import type { WebConsoleEntry, WebDomPickResult, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
@@ -67,7 +67,7 @@ const BUCKET_I18N: Record<NetBucket, 'dbgTypeXhr' | 'dbgTypeDoc' | 'dbgTypeCss' 
 const TYPES_KEY = 'cs.webDebugTypes';
 /** 「隐藏 CORS 预检」记忆（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
 const HIDE_PREFLIGHT_KEY = 'cs.webDebugHidePreflight';
-/** 抽屉窄于该宽度时把发送按钮收成图标+数字，给第二行动作组留出宽度。 */
+/** 抽屉窄于该宽度时：发送按钮收成图标+数字，「保留日志/全选」回落第二行，给筛选框留宽度。 */
 const NARROW_ROW_PX = 460;
 
 /** 读出记忆的类型选择：只认已知桶（旧版本残留值 / 手改值都不炸）。 */
@@ -79,6 +79,23 @@ function readNetTypes(): Set<NetBucket> {
   } catch {
     return new Set();
   }
+}
+
+/**
+ * 调试抽屉的方形复选标记：勾选框**恒在文字左侧**，勾选态实色底 + 白勾（Chrome 同款语义）。
+ * 契约 219：桌面端不用原生 input，用按钮 + role="checkbox" 自绘。
+ */
+function DbgCheckboxMark({ checked }: { checked: boolean }): JSX.Element {
+  return (
+    <span
+      aria-hidden="true"
+      className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[3px] border transition-colors ${
+        checked ? 'border-accent bg-accent text-white' : 'border-ink-faint/45 bg-bg'
+      }`}
+    >
+      {checked && <Check size={10} strokeWidth={3} />}
+    </span>
+  );
 }
 
 /** 增量事件合并（Console）：按 id 去重追加，超出封顶丢弃最旧 —— console 一行一个 id，天然只增不改。 */
@@ -870,6 +887,33 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     setPickResult(null);
   }, [pickResult, pickDraft, pickSending, ownership, sessionId, pickPaste]);
 
+  // 「保留日志 / 全选」复选组：宽抽屉里挂在筛选框右侧同一行；窄抽屉（<460px）回落到
+  // 第二行，否则 400px 级右栏的筛选框会被这两组文字挤成只剩图标。
+  const preserveToggle = (
+    <Tip content={t('dbgPreserveHint')}>
+      <button
+        role="checkbox"
+        aria-checked={preserve}
+        className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        onClick={() => togglePreserve(!preserve)}
+      >
+        <DbgCheckboxMark checked={preserve} />
+        <span>{t('dbgPreserve')}</span>
+      </button>
+    </Tip>
+  );
+  const selectAllToggle = (
+    <button
+      role="checkbox"
+      aria-checked={allFilteredSelected}
+      className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+      onClick={toggleSelectAll}
+    >
+      <DbgCheckboxMark checked={allFilteredSelected} />
+      <span>{t('dbgSelectAll')}</span>
+    </button>
+  );
+
   return (
     <div ref={rootRef} className="relative flex shrink-0 flex-col border-t border-line" style={{ height: renderHeight }}>
       {/* 顶部拖动条：调整抽屉高度（Chrome DevTools drawer 同款交互） */}
@@ -893,14 +937,15 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         onPointerUp={() => { drawerDrag.current = null; }}
         onPointerCancel={() => { drawerDrag.current = null; }}
       />
-      {/* 头部两行：第一行是导航 / 清空 / 筛选；第二行是当前 tab 筛选 + 常用动作 + 发送。
-          搜索框独占第一行的弹性宽度，400px 级右栏也不会被动作按钮挤没。 */}
+      {/* 头部两行：第一行是导航 / 清空 / 筛选 / 保留日志 / 全选；第二行是当前 tab 筛选 + 拾取 + 发送。
+          宽抽屉里「保留日志 / 全选」贴着筛选框右侧同一行；窄抽屉（<460px）回落到第二行，
+          否则这两组文字会把筛选框挤没。 */}
       <div ref={headRowRef} className="shrink-0 border-b border-line px-2 py-1">
         <div className="flex items-center gap-1">
           {TABS.map((tb) => (
             <button
               key={tb.id}
-              className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] transition ${tab === tb.id ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+              className={`inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[11px] transition ${tab === tb.id ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
               onClick={() => {
                 setTab(tb.id);
                 setMoreOpen(false);
@@ -915,15 +960,15 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           ))}
           <Tip content={t('dbgClearHint')}>
             <button
-              className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+              className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
               disabled={!hasDebugData}
               onClick={clearDebug}
             >
-              <span>{t('dbgClear')}</span>
               <Ban size={12} />
+              <span>{t('dbgClear')}</span>
             </button>
           </Tip>
-          <div className="flex min-w-0 flex-1 items-center gap-1 rounded-md border border-line bg-bg px-1.5 py-0.5 focus-within:border-accent">
+          <div className="flex h-5 min-w-0 flex-1 items-center gap-1 rounded-md border border-line bg-bg px-1.5 focus-within:border-accent">
             <Search size={12} className="shrink-0 text-ink-faint" />
             <input
               value={search}
@@ -933,6 +978,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
+          {!narrow && (
+            <>
+              {preserveToggle}
+              {selectAllToggle}
+            </>
+          )}
         </div>
         <div className="mt-1 flex items-center gap-1">
           {tab === 'console' && (
@@ -972,23 +1023,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               </button>
             </Tip>
           )}
-          <Tip content={t('dbgPreserveHint')}>
-            <button
-              className={`flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] transition ${preserve ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-              aria-pressed={preserve}
-              onClick={() => togglePreserve(!preserve)}
-            >
-              {t('dbgPreserve')}
-            </button>
-          </Tip>
-          <button
-            className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            aria-pressed={allFilteredSelected}
-            onClick={toggleSelectAll}
-          >
-            <span>{t('dbgSelectAll')}</span>
-            {allFilteredSelected ? <CheckSquare size={12} /> : <Square size={12} />}
-          </button>
+          {narrow && (
+            <>
+              {preserveToggle}
+              {selectAllToggle}
+            </>
+          )}
           <span className="flex-1" />
           <Tip content={external ? t('dbgExternalDisabled') : t('dbgPickDom')}>
             <button

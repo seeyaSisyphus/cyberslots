@@ -400,7 +400,19 @@ SGVsbG8gd29ybGQ…
 **落地实现**：
 
 - **共享滚动关闭判据（`src/renderer/src/hooks/useDismissOnAncestorScroll.ts`，新增）**：只有滚动目标为触发钮祖先容器 / 文档，或触发钮已卸载时才关闭；弹层内部滚动与无关容器滚动（聊天正文流式自动滚动等）一律忽略。`Select.tsx` 与 `SettingsVision.tsx` 的视觉模型多选弹层接入，所有主题化下拉共享同一判据。
-- **两行操作栏（`src/renderer/src/components/WebDebugDrawer.tsx`）**：第一行 `控制台 / 网络 / 存储 → 清空 → 筛选输入框`，第二行 `当前 Tab 筛选 → 保留日志 → 全选 → DOM 拾取 → 发送`；保留日志与全选从「更多」上移为常驻，网络专属「仅失败 / 隐藏预检」继续留在「更多」；「更多」浮层 top 按头部实际高度计算。
+- **两行操作栏（`src/renderer/src/components/WebDebugDrawer.tsx`）**：第一行 `控制台 / 网络 / 存储 → 清空 → 筛选输入框`，第二行 `当前 Tab 筛选 → 保留日志 → 全选 → DOM 拾取 → 发送`；保留日志与全选从「更多」上移为常驻，网络专属「仅失败 / 隐藏预检」继续留在「更多」；「更多」浮层 top 按头部实际高度计算。（2026-10-22 更新：保留日志 / 全选已移到第一行筛选框右侧，见下节）
 - **附带纯 bug（不单列功能点）**：`WebBrowserPanel.tsx` 新建空白 tab 时，地址栏按 `activeTabId` 变化强制换源并清空，不再被「+」的聚焦时序卡住。
 
 **验证**：`WebBrowserPanel.popupFocus.test.tsx` + `Select.test.tsx` + `WebDebugDrawer.test.tsx` 定向 **48 例全绿**；新增与改动代码 oxlint 无新增诊断；未跑全量（契约 417）。**待用户实测**：流式输出期间「全部」下拉保持展开；调试抽屉两行顺序与常驻操作符合线框。
+
+## 调试抽屉操作栏复选项收口（2026-10-22）
+
+**背景与判据（功能优化 / 交互设计收口）**：用户附调试抽屉截图，要求把「保留日志 / 全选」那排按钮挪到筛选输入框右侧同一行；保留日志要有复选框，且复选框与「清空」按钮的图标都放到文字左边并保持水平对齐。此前两行操作栏把两个复选项放在第二行，「全选」图标在文字右侧、「保留日志」是纯文字开关（`aria-pressed`），与复选框心智不一致。
+
+**落地实现（`src/renderer/src/components/WebDebugDrawer.tsx`）**：
+
+- **第一行布局**：`控制台 / 网络 / 存储 → ⊘ 清空 → 筛选框 → ☑ 保留日志 → ☑ 全选`；清空 Ban 图标移到文字左侧；头部控件统一 `h-5` + `items-center`，同一水平线。
+- **自绘复选项（`DbgCheckboxMark`）**：14px 方形勾选框，勾选态 accent 实色 + 白勾；两个开关改为 `role="checkbox"` + `aria-checked`（契约 219：桌面端不用原生 input），勾选框恒在文字左侧。
+- **窄态兜底**：沿用 `NARROW_ROW_PX=460`；窄抽屉时两个复选项回落到第二行，避免把筛选框挤成只剩图标；默认 800px 宽抽屉保持一行。
+
+**验证**：`npx vitest run src/renderer/src/components/WebDebugDrawer.test.tsx` 定向 **32 例通过**（同文件另 1 例既有 `modal-backdrop` 遮罩断言受其他会话在途改动影响，与本改动无关）；`npx tsc --noEmit -p tsconfig.web.json` exit 0；`npx oxlint` 0 warning / 0 error；800px / 400px 静态版式核对通过；按契约 417 未跑全量。**待用户实测**：默认宽度下第一行顺序与复选框位置；拖窄至 <460px 时复选项回到第二行。
