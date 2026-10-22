@@ -187,7 +187,7 @@ describe('CronSheet 多目标批量任务', () => {
 
   it('switchEngine 模式下编辑保存：保留 modelId 与 effort 并写回载荷', async () => {
     useRemoteStore.setState({
-      crons: [{ ...multiTask, sessionIds: ['s1', 's2'], switchEngine: 'omp-rpc', modelId: 'gemini-2.5-flash', effort: 'high' }] as never,
+      crons: [{ ...multiTask, sessionIds: ['s1', 's2'], switchEngine: 'omp', modelId: 'gemini-2.5-flash', effort: 'high' }] as never,
     });
     const root = createRoot(host);
     await act(async () => {
@@ -214,11 +214,11 @@ describe('CronSheet 多目标批量任务', () => {
     const saveCall = calls.find((c) => {
       if (c[0] !== 'cron.save') return false;
       const params = c[1] as CronSaveParams;
-      return params?.task?.switchEngine === 'omp-rpc';
+      return params?.task?.switchEngine === 'omp';
     });
     expect(saveCall).toBeDefined();
     const params = saveCall![1] as CronSaveParams;
-    expect(params.task.switchEngine).toBe('omp-rpc');
+    expect(params.task.switchEngine).toBe('omp');
     expect(params.task.modelId).toBe('gemini-2.5-flash');
     expect(params.task.effort).toBe('high');
     await act(async () => root.unmount());

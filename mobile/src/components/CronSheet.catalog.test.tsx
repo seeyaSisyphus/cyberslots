@@ -36,7 +36,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
     call: (method: string): Promise<unknown> => {
       if (method === 'engine.listAvailable') {
-        return Promise.resolve([{ id: 'omp-rpc', label: 'Oh My Pi', available: true }]);
+        return Promise.resolve([{ id: 'omp', label: 'Oh My Pi', available: true }]);
       }
       if (method === 'engine.settingsCatalog') return catalogResponse();
       if (method === 'workspace.list') return Promise.resolve([]);
@@ -52,7 +52,7 @@ import type { RemoteCronTask, SessionSummary } from '../rpc/protocol';
 
 const session = {
   id: 's1',
-  engine: 'omp-rpc',
+  engine: 'omp',
   title: '会话',
   cwd: '',
   status: 'idle',
@@ -65,7 +65,7 @@ const session = {
   createdAt: 1,
 } as SessionSummary;
 
-/** 无头任务 + 已存 modelId/effort（复刻用户截图里的那条：omp-rpc + workbuddy 模型 + max）。 */
+/** 无头任务 + 已存 modelId/effort（复刻用户截图里的那条：omp + workbuddy 模型 + max）。 */
 function headlessTask(over: Partial<RemoteCronTask> = {}): RemoteCronTask {
   return {
     id: 't-cat',
@@ -73,7 +73,7 @@ function headlessTask(over: Partial<RemoteCronTask> = {}): RemoteCronTask {
     cron: '',
     crons: [],
     prompt: '/doc-and-commit',
-    engine: 'omp-rpc',
+    engine: 'omp',
     modelId: 'workbuddy/global:deepseek-v4.1-flash',
     effort: 'max',
     cwd: '',
@@ -167,7 +167,7 @@ describe('CronSheet 引擎目录四态', () => {
 
   it('就绪：该模型档位齐全时不显示「不支持」', async () => {
     catalogResponse = async () => ({
-      'omp-rpc': {
+      'omp': {
         models: [
           {
             value: 'workbuddy/global:deepseek-v4.1-flash',
@@ -193,7 +193,7 @@ describe('CronSheet 引擎目录四态', () => {
   it('兜底：段就绪但所选模型不在目录里 → 回落 defaultEfforts，且保留已存档', async () => {
     catalogResponse = async () => ({
       // 段在（models 非空），但**不含**任务存的 modelId —— 正是「模型被改名/隐藏」后的形态。
-      'omp-rpc': { models: [{ value: 'workbuddy/glm-5.3', label: 'wb/GLM 5.3', efforts: ['low', 'high'] }], defaultEfforts: ['off', 'auto'] },
+      'omp': { models: [{ value: 'workbuddy/glm-5.3', label: 'wb/GLM 5.3', efforts: ['low', 'high'] }], defaultEfforts: ['off', 'auto'] },
     });
     const host = await mount(headlessTask());
 
@@ -257,7 +257,7 @@ describe('CronSheet 引擎目录四态', () => {
 
     // 点重试 → 该次带 refresh。
     const retryBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '重试');
-    // 段缺失态（目录是空对象、无 omp-rpc 段）才有重试按钮。
+    // 段缺失态（目录是空对象、无 omp 段）才有重试按钮。
     expect(retryBtn).toBeDefined();
     vi.mocked(client.call).mockClear();
     await act(async () => {

@@ -34,7 +34,7 @@ async function mount(sessionId = 's-child'): Promise<HTMLDivElement> {
 
 const sessionMeta = (over: Partial<SessionMeta>): SessionMeta => ({
   id: 's-child',
-  engine: 'omp-rpc',
+  engine: 'omp',
   title: '切引擎后的会话',
   cwd: 'C:/repo',
   chatMode: 'chat',
@@ -114,7 +114,7 @@ describe('CronRail', () => {
     expect(container.textContent).toContain('移动到本对话');
     expect(container.textContent).toContain('复制一份');
     expect(container.textContent).toContain('保持原样');
-    // 跨引擎提示：源 codex → 目标 omp-rpc
+    // 跨引擎提示：源 codex → 目标 omp
     expect(container.textContent).toContain('迁移后按本对话引擎');
   });
 
@@ -146,7 +146,7 @@ describe('CronRail', () => {
     useChatStore.setState({
       sessions: [
         sessionMeta({ cronRail: { from: 's-src', taskIds: ['t1', 't2'] } }),
-        sessionMeta({ id: 's-src', engine: 'omp-rpc' }),
+        sessionMeta({ id: 's-src', engine: 'omp' }),
       ],
       cronTasks: [task({}), task({ id: 't2', name: '上线提醒', cron: '', onceAt: Date.now() + 3_600_000 })],
     });

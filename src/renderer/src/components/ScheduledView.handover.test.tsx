@@ -30,7 +30,7 @@ const ENGINE_SNAPSHOT = {
   kimi: { exists: true, providers: [] },
   codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
   opencode: { installed: true },
-  'omp-rpc': { installed: true },
+  'omp': { installed: true },
   antigravity: { installed: true },
   claude: { installed: true },
   dsh: { installed: false },

@@ -20,7 +20,7 @@ import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { BrandSpinner } from './BrandSpinner';
 import { Sheet } from './Sheet';
-import { ENGINE_DISPLAY } from './CronSheet';
+import { engineDisplayLabel } from '@shared/types';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from './cron/cronFmt';
 
 export interface CronRailView {
@@ -199,7 +199,7 @@ function CronRailSheet({
   // 一次性任务不参与复制：同一时刻会双份触发（已到期未触发的还会双份补跑）。
   const copyBlocked = view.tasks.some((x) => x.onceAt != null);
   const engineChanged = !!target && !!source && target.engine !== source.engine;
-  const engineName = target ? (ENGINE_DISPLAY[target.engine] ?? target.engine) : '';
+  const engineName = target ? engineDisplayLabel(target.engine) : '';
 
   const act = (decision: CronRailDecision): void => {
     if (busy) return;

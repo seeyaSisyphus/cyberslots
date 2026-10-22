@@ -47,7 +47,7 @@ const task: RemoteCronTask = {
   enabled: true,
   createdAt: 1,
   sessionIds: ['s1', 's2', 's3'],
-  switchEngine: 'omp-rpc',
+  switchEngine: 'omp',
 };
 
 /** 造一条 run：三个目标分别带 full / recent / 无交接台账。 */
@@ -71,7 +71,7 @@ describe('RunDetailSheet 交接台账披露', () => {
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
       sessions: [mkSession('s1', '订单服务重构'), mkSession('s2', '周报写作'), mkSession('s3', '数据清洗')] as never,
-      engines: [{ id: 'omp-rpc', label: 'OMP', available: true }] as EngineInfo[] as never,
+      engines: [{ id: 'omp', label: 'OMP', available: true }] as EngineInfo[] as never,
       cronRuns: [] as never,
     });
     host = document.createElement('div');

@@ -16,8 +16,8 @@ vi.mock('../config/engineConfigs', () => ({
     kimi: { exists: true },
     codex: { exists: true },
     opencode: { installed: true },
-    // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
-    'omp-rpc': { installed: true },
+    // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
+    'omp': { installed: true },
     antigravity: { installed: true },
     claude: { installed: true },
     dsh: { installed: true },
@@ -592,8 +592,8 @@ describe('CronService 多目标批量任务', () => {
       kimi: { exists: false },
       codex: { exists: true },
       opencode: { installed: true },
-      // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
-      'omp-rpc': { installed: true },
+      // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
+      'omp': { installed: true },
       antigravity: { installed: true },
       claude: { installed: true },
       dsh: { installed: true },

@@ -16,7 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:
 import { basename, extname, join, resolve, sep } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, NotificationKind } from '@shared/types';
-import { ENGINE_LABELS } from '@shared/types';
+import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
 import { estimateSeedTokens } from '../engine/historySeed';
 import type { CronRailSkipReason } from '@shared/ipc';
@@ -42,10 +42,10 @@ const PARALLEL_CONCURRENCY_DEFAULT = 5;
 const PARALLEL_CONCURRENCY_MIN = 1;
 const PARALLEL_CONCURRENCY_MAX = 20;
 
-/** 引擎字段迁移（幂等）：旧 ACP `omp` → RPC `omp-rpc`。
- *  存量 tasks.json 里的 engine/switchEngine 可能仍是 'omp'：不迁移则独立任务
- *  触发时 `sessions.create` 抛「未知引擎: omp」，switchEngine 任务在
- *  `forkToEngine('omp')` 同样失败（任务直接 error，用户只能手改配置）。
+/** 引擎字段迁移（幂等）：退役 id `omp-rpc` → `omp`（2026-10-21 正名）。
+ *  存量 tasks.json 里的 engine/switchEngine 可能仍是旧值：不迁移则独立任务
+ *  触发时 `sessions.create` 抛「未知引擎」，switchEngine 任务在
+ *  `forkToEngine` 同样失败（任务直接 error，用户只能手改配置）。
  *  非法值返回 undefined 并留痕，由调用方决定回落（load）或拒绝（upsert）。 */
 function normalizeCronEngine(
   value: unknown,
@@ -53,9 +53,9 @@ function normalizeCronEngine(
   task: Pick<CronTask, 'id' | 'name'>,
   phase: 'load' | 'upsert',
 ): EngineId | undefined {
-  if (value === 'omp') {
-    log.info('cron', 'legacy omp engine migrated to omp-rpc', { taskId: task.id, name: task.name, field, phase });
-    return 'omp-rpc';
+  if (value === LEGACY_ENGINE_ID_OMP_RPC) {
+    log.info('cron', 'legacy omp-rpc engine migrated to omp', { taskId: task.id, name: task.name, field, phase });
+    return 'omp';
   }
   if (typeof value === 'string' && Object.hasOwn(ENGINE_LABELS, value)) return value as EngineId;
   if (value !== undefined && value !== null && value !== '') {
@@ -253,7 +253,7 @@ export class CronService {
       onceAfter: task.onceAfter === 'delete' || task.onceAfter === 'disable' ? task.onceAfter : isOnce ? 'disable' : undefined,
       serial: task.serial === true ? true : undefined,
       stopOnError: task.stopOnError === true ? true : undefined,
-      // 写入侧引擎闸口：'omp' 归一为 omp-rpc（旧客户端/存量对象），其余非法值
+      // 写入侧引擎闸口：旧 id omp-rpc 归一为 omp（旧客户端/存量对象），其余非法值
       // 显式拒绝并留痕 —— 静默回落会让任务悄悄跑到别的引擎上。
       engine: (() => {
         const engine = normalizeCronEngine(task.engine, 'engine', task, 'upsert');
@@ -1310,8 +1310,8 @@ export class CronService {
           return snap.codex.exists;
         case 'opencode':
           return snap.opencode.installed;
-        case 'omp-rpc':
-          return snap['omp-rpc'].installed;
+        case 'omp':
+          return snap['omp'].installed;
         case 'antigravity':
           return snap.antigravity.installed;
         case 'claude':
@@ -1631,7 +1631,7 @@ export class CronService {
             phase: 'load',
           });
         }
-        // 引擎字段读时归一（与 save 同一真源）：旧 ACP omp → RPC omp-rpc。
+        // 引擎字段读时归一（与 save 同一真源）：退役 id omp-rpc → omp。
         // engine 非法/缺失回落 codex 并留痕（否则独立任务触发时 buildAdapter 抛错）；
         // switchEngine 非法直接丢弃（该任务退化为「跟随各对话」）。
         const normalizedEngine = normalizeCronEngine(t.engine, 'engine', t, 'load');
