@@ -29,7 +29,7 @@ const COST: SessionUsageCost = {
   costUsd: 1.5,
   costPartial: false,
   byModel: [],
-  ledger: { calls: 3, input: 900_000, output: 500, cached: 0, genMs: 0 },
+  ledger: { calls: 3, input: 900_000, output: 500, cached: 0, genMs: 0, toolCalls: 0 },
   race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
 };
 

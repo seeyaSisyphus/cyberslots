@@ -817,6 +817,22 @@ describe('dsh protocol · 子代理子会话明细', () => {
     expect(v?.usage).toEqual({ input: 500, cacheRead: 100, cacheWrite: 7, output: 23 });
   });
 
+  it('★ sessionStats.steps/toolCalls → calls/toolCalls（真实逐调用信号，不按 1 次/成员估算）', () => {
+    // 反例锚点：23 个 workflow 成员 1538 次真实调用曾被记成 19 次 —— `steps` 是
+    // 已收口 step 数（一次 step = 一次模型请求），与子会话日志逐条可验。
+    const v = parseSubagentDetail(childProj({
+      sessionStats: {
+        turns: 1, steps: 71, toolCalls: 109, llmMs: 1, toolMs: 1, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0,
+      },
+    }));
+    expect(v?.calls).toBe(71);
+    expect(v?.toolCalls).toBe(109);
+    // 畸形（负数 / 非整数）→ 不产，绝不填 0 冒充「测到了」。
+    const bad = parseSubagentDetail(childProj({ sessionStats: { steps: -1, toolCalls: 1.5 } }));
+    expect(bad?.calls).toBeUndefined();
+    expect(bad?.toolCalls).toBeUndefined();
+  });
+
   it('tokenUsage 四桶全零 → 不产 totalTokens（无样本 ≠ 消耗 0，绝不填 0 冒充测到）', () => {
     const v = parseSubagentDetail(childProj({
       tokenUsage: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },

@@ -8064,7 +8064,7 @@ export class SessionManager {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0 },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const meta = this.sessions.get(sessionId)?.meta;
@@ -8130,7 +8130,7 @@ export class SessionManager {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0 },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
@@ -8201,6 +8201,8 @@ export class SessionManager {
           // 台账行的派生流时长（异步批次/中断回合的 genMs）：与 token 同批同行，
           // 去重让位口径与 token 完全一致 —— 分子分母天然同集合。
           out.ledger.genMs += r0.genMs ?? 0;
+          // 子会话工具调用次数（dsh 补读行）：同一让位口径，只作面板统计列。
+          out.ledger.toolCalls += r0.toolCalls ?? 0;
           rows.calls += r0.calls;
           rows.input += r0.input;
           rows.output += r0.output;
@@ -9000,7 +9002,7 @@ export class SessionManager {
       // 分账必须一并带上（`snap.byModel`）：否则退出冲账这条**同 turnId 覆盖式**写入
       // 会把周期 sweep 已落盘的带分账行整行冲掉（`mergeUsageRows` 同键取新值），
       // 在途多模型回合（主线程 + 子代理）在退出路径上退化成「整笔归主模型」。
-      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs);
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs, snap.toolCalls);
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
     }
     this.inFlightTurn.clear();
@@ -9555,6 +9557,9 @@ export class SessionManager {
     /** 随本批 token 同批入账的派生模型流生成时长（ms）：异步子代理批次才有。
      *  刻意只作数据列 —— 严禁进 merge 键/内容指纹（否则历史副本双计）。 */
     genMs?: number,
+    /** 本行内**子会话**工具调用次数（dsh 子代理/workflow 成员补读）。同样只作数据列，
+     *  严禁进 merge 键/内容指纹。 */
+    toolCalls?: number,
   ): UsageRow {
     return {
       ts,
@@ -9574,6 +9579,7 @@ export class SessionManager {
       ...(engine === 'claude' ? { usageRepaired: true as const } : {}),
       ...(byModel?.length ? { byModel: byModel.map((s) => ({ ...s })) } : {}),
       ...(genMs !== undefined && genMs > 0 ? { genMs } : {}),
+      ...(toolCalls !== undefined && toolCalls > 0 ? { toolCalls } : {}),
     };
   }
 
@@ -9611,9 +9617,13 @@ export class SessionManager {
     const input = u.inputTokens ?? 0;
     const output = u.outputTokens ?? 0;
     const cached = u.cachedInputTokens ?? 0;
+    // calls 缺省（旧适配器）才按「有 token ⇒ ≥1 次调用」兜底；显式 0 必须保留为 0 ——
+    // 时长行（dsh：成员用量已在 agent-end 入账，run-end 只剩 run 墙钟）没有任何调用。
+    const calls = u.apiCalls ?? (input + output + cached > 0 ? 1 : 0);
     // calls-only 行（claude workflow 成员调用数估算：token 已由引擎进程级累计帧收账，
-    // 携带池只补 calls）同样要落账 —— 零 token 不是「无数据」。
-    if (!input && !output && !cached && !(u.apiCalls ?? 0)) return;
+    // 携带池只补 calls）同样要落账 —— 零 token 不是「无数据」。**时长行**（只有
+    // `durationMs`）同样放行，否则「LLM 耗时」会整段丢失（只影响分母，不进分子）。
+    if (!input && !output && !cached && !calls && !(u.durationMs ?? 0)) return;
     // 严格单调：同毫秒两次冲账在 `legacy:` 内容键上会互相覆盖。
     const ts = Math.max(Date.now(), (this.bgFlushTs.get(sessionId) ?? 0) + 1);
     this.bgFlushTs.set(sessionId, ts);
@@ -9624,7 +9634,7 @@ export class SessionManager {
     const row = this.checkpointRow(
       undefined,
       model,
-      u.apiCalls || 1,
+      calls,
       input,
       output,
       cached,
@@ -9634,6 +9644,8 @@ export class SessionManager {
       u.byModel,
       // 时长随 token 同批入账（契约 412）：携带池里的批次时长只走台账这条道。
       u.durationMs,
+      // 子会话工具调用次数同批落账（只作统计列；缺省 = 引擎未提供）。
+      u.toolCalls,
     );
     void this.usageCheckpointLedger.append(sessionId, s.meta.engine, [row], { merge: true });
     log.info('session', 'background usage flushed to checkpoint ledger', {
@@ -9688,11 +9700,11 @@ export class SessionManager {
     const usable = u != null && u.approx !== true && (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cachedInputTokens ?? 0) > 0;
     let row: UsageRow | null = null;
     if (usable && u) {
-      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel, u.durationMs);
+      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel, u.durationMs, u.toolCalls);
     } else {
       const snap = s.adapter?.snapshotInFlightUsage?.();
       if (snap && snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0) {
-        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs);
+        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs, snap.toolCalls);
       }
     }
     // row 为 null = 事件与快照皆无真数据 → 保留既有检查点行（它是最好数据），
@@ -9717,7 +9729,7 @@ export class SessionManager {
       if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
       const last = inflight.lastWritten;
       if (last && last.calls === snap.apiCalls && last.input === snap.inputTokens && last.output === snap.outputTokens && last.cached === snap.cachedInputTokens) continue;
-      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs);
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs, snap.toolCalls);
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
       inflight.lastWritten = { calls: snap.apiCalls, input: snap.inputTokens, output: snap.outputTokens, cached: snap.cachedInputTokens };
     }

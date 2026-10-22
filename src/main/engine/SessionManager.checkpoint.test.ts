@@ -422,7 +422,7 @@ describe('SessionManager 在途兜底记账', () => {
     // 明细行名忠实于引擎上报（`gateway/` 供应商前缀保留）—— 归一裸名只用于查费率。
     expect(cost.byModel.find((m) => m.model === 'gateway/deepseek-v4-pro')?.costUsd).toBeCloseTo(cpCost, 12);
     // ledger 合计只含台账行（检查点 4 次 + 回退 2 次），不含消息文件行与残行。
-    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850, genMs: 0 });
+    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850, genMs: 0, toolCalls: 0 });
     expect(cost.costPartial).toBe(false);
   });
 
@@ -1089,7 +1089,7 @@ describe('fork/换引擎继承行不计入统计（用户裁决 2026-09-24）', 
     const sumIn = (c: { byModel: Array<{ input: number }> }): number => c.byModel.reduce((a, m) => a + m.input, 0);
     const cost = sm.sessionUsageCost('child');
     expect(sumIn(cost)).toBe(300_388); // 只算子会话自己的回合
-    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0, genMs: 0 });
+    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 });
     // 父会话不受影响：仍是它自己的两个回合
     const parent = sm.sessionUsageCost('parent');
     expect(sumIn(parent)).toBe(11_000_000);
@@ -1435,7 +1435,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     // 消费点①：全局统计聚合。
     expect(statsOf(sm).totals.inputTokens).toBe(204_951);
     // 消费点②：会话费用条（台账行并入 ledger 合计）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000, genMs: 0 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000, genMs: 0, toolCalls: 0 });
   });
 
   it('★ 幂等与不覆盖：取出即空（第二次不建行）；两次真冲账各成一行（ts 单调）', async () => {
@@ -1602,7 +1602,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
     // 消费点①：会话费用条 —— 台账行照常并入（没被当幻影剔掉）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50, genMs: 0 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50, genMs: 0, toolCalls: 0 });
     // 消费点②：全局统计聚合 —— 权威行 + 冲账行**各自计一次**（它们是两笔真实消耗：
     // 一个来自父会话的回合，一个来自后台子代理；五元组相同纯属本用例刻意构造）。
     expect(statsOf(sm).totals.inputTokens).toBe(600);

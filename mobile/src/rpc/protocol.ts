@@ -2091,7 +2091,7 @@ export interface SessionUsageCost {
   costPartial: boolean;
   byModel: SessionModelCost[];
   /** genMs = 台账行携带的派生流生成时长合计（速率分母的台账段；旧行缺省 = 0）。 */
-  ledger: { calls: number; input: number; output: number; cached: number; genMs: number };
+  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number };
   /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
    *  会话消耗合计；costUsd 已并入总额与 byModel。genMs = 角色会话同口径生成时长。 */
   race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };

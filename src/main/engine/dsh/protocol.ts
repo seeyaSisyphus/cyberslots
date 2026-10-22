@@ -1589,6 +1589,14 @@ export interface DshSubagentDetail {
   /** `totalTokens` 的四桶原值（同一 `tokenUsage` 投影、同一次解析）—— workflow
    *  run 终态入账（携带池 → 兜底台账）需要 input/cache 分账，只有合计不够。 */
   usage?: { input: number; cacheRead: number; cacheWrite: number; output: number };
+  /** 子会话**真实 API 调用次数**（`sessionStats.steps`：已收口的 step 数；一次 step
+   *  = 一次模型请求）。子代理/工作流成员的自耗调用不上父流，这是唯一真值 —— 此前
+   *  按「1 次/成员」估算（实测 23 个成员 1538 次真实调用被记成 19 次，会话累计面板
+   *  「API 调用」整块失真）。缺省 = 引擎未提供该投影（迁移期 / 旧版本）。 */
+  calls?: number;
+  /** 子会话**工具调用次数**（`sessionStats.toolCalls`；引擎未提供时缺省 —— 绝不填 0
+   *  冒充「测到了」）。 */
+  toolCalls?: number;
 }
 
 /**
@@ -1631,6 +1639,17 @@ export function parseSubagentDetail(value: unknown): DshSubagentDetail | null {
     return [{ turn, response }];
   });
   if (turns.length) out.turns = turns;
+  // 调用次数 / 工具次数：`sessionStats` 投影（与 `tokenUsage` 同一次回执）。`steps` 是
+  // **已收口 step 数**，一次 step 恰对应一次模型请求（子会话日志逐条可验：71 steps ↔
+  // 71 条 assistant/message）；`toolCalls` 是该 fold 里 tool/call 的计数（引擎未提供
+  // 时缺省）。两者都按非负整数宽容读取，畸形即不产 —— 统计只向少计方向容错。
+  const stats = isObj(values.sessionStats) ? values.sessionStats : undefined;
+  if (stats) {
+    const steps = numOr(stats.steps);
+    if (steps !== undefined && Number.isInteger(steps) && steps >= 0) out.calls = steps;
+    const toolCalls = numOr(stats.toolCalls);
+    if (toolCalls !== undefined && Number.isInteger(toolCalls) && toolCalls >= 0) out.toolCalls = toolCalls;
+  }
   // 子会话自耗用量：`tokenUsage` 投影的 wire 形态 = 四桶 `totals`（`uncachedInputTokens`
   // / `cacheReadTokens` / `cacheWriteTokens` / `outputTokens`，源自
   // `packages/llm/token-meter` 对**本会话自己** `assistant/message` 用量样本的折叠）。
@@ -1650,7 +1669,10 @@ export function parseSubagentDetail(value: unknown): DshSubagentDetail | null {
       out.usage = buckets;
     }
   }
-  return out.model !== undefined || out.turns !== undefined || out.totalTokens !== undefined ? out : null;
+  return out.model !== undefined || out.turns !== undefined || out.totalTokens !== undefined
+    || out.calls !== undefined || out.toolCalls !== undefined
+    ? out
+    : null;
 }
 
 /** $events/result 的 args（瀑布应答；clientId = 本代 ready 帧回执值）。 */

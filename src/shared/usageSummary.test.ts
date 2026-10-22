@@ -774,12 +774,13 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
         usage: { inputTokens: 1_000, outputTokens: 500, cachedInputTokens: 400 },
       }),
     ]);
-  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number; genMs: number }> = {}) => ({
+  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number }> = {}) => ({
     calls: 0,
     input: 0,
     output: 0,
     cached: 0,
     genMs: 0,
+    toolCalls: 0,
     ...o,
   });
   const raceOf = (o: Partial<{ sessions: number; calls: number; input: number; output: number; cached: number; genMs: number }> = {}) => ({
@@ -805,6 +806,19 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(t.cached).toBe(400); // 400 + 0 + 0
     expect(t.total).toBe(1_975);
     expect(t.fresh).toBe(950); // 1350 − 400
+  });
+
+  it('工具调用次数：回合行 usage.toolCalls（子会话补读）+ 台账段逐项相加', () => {
+    // 反例锚点（2026-10-22）：子会话工具调用次数此前从未进面板 —— dsh 会话显示
+    // 「工具调用 171 次」（只有父级），实际子代理另有 2000+ 次。
+    const s = summarizeMessages([
+      user(1, T),
+      text(1, T + 1),
+      end(1, 'te-tc', T + 2_000, { usage: { inputTokens: 10, outputTokens: 5, toolCalls: 9 } }),
+    ]);
+    expect(s.toolCallsCount).toBe(9);
+    const t = mergeSessionUsageTotals(s, { ledger: ledgerOf({ toolCalls: 7 }) });
+    expect(t.toolCalls).toBe(16);
   });
 
   it('缓存超过上行时 fresh 夹到 0（不回负数）', () => {

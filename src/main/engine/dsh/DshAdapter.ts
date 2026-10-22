@@ -367,8 +367,8 @@ export class DshAdapter implements EngineAdapter {
    *  applyUsage）。 */
   private readonly turnUsage = new TurnUsageAccumulator();
   /** 携带池：不属于任何在途回合的子代理自耗用量 ——
-   *   · workflow 成员：引擎不上父流，`enrichWorkflowUsage` 补读后喂这里；
-   *   · 普通子代理：结算补明细时父回合已收尾，`bookSubagentUsage` 喂这里；
+   *   · workflow 成员：引擎不上父流，`agent-end` / `run-end` 补读后喂这里；
+   *   · 普通子代理：结算补明细时父回合已收尾，`bookChildUsage` 喂这里；
    *  由 `takeBackgroundUsage()` 交 SessionManager 冲进兜底台账（与 opencode
    *  后台子代理同一条通道）。 */
   private readonly backgroundUsage = new TurnUsageAccumulator();
@@ -414,23 +414,30 @@ export class DshAdapter implements EngineAdapter {
   private readonly pendingSubagents: DshPendingSubagent[] = [];
   /** 子代理**子会话实时流**台账（childId → 流状态；认领即开、收卡即关，见 DshChildStreamState）。 */
   private readonly childStreams = new Map<string, DshChildStreamState>();
-  /** 普通子代理**已入账的累计用量**（childId → 四桶累计值）。
+  /** 子会话**已入账的累计用量**（childId → 四桶 + 调用次数 + 工具次数）。
    *
-   *  DSH 的普通子代理是**独立子会话**：父会话 `assistant/message.usage` 不含它，
-   *  `session/projections(childId).tokenUsage` 才是唯一真源。此前该值只写卡面
-   *  `content.subagent.stats`，从未进入 `turnUsage` / `backgroundUsage` —— 真机
-   *  实测 12 个普通子代理自耗 9006 万 token，全被用量统计漏掉。
+   *  DSH 的子代理/工作流成员都是**独立子会话**：父会话 `assistant/message.usage`
+   *  不含它们，`session/projections(childId)` 的 `tokenUsage`（四桶）与
+   *  `sessionStats`（steps = 真实 API 调用数 / toolCalls）才是唯一真源。此前该值
+   *  只写卡面，从未进入 `turnUsage` / `backgroundUsage` —— 真机实测 12 个普通子代理
+   *  自耗 9006 万 token 全被用量统计漏掉；调用数则一律按「1 次/成员」估算（23 个
+   *  成员 1538 次真实调用被记成 19 次）。
    *
    *  存**累计值而不是布尔闸**：continuable 子代理可能在首次结算后继续跑；再次
    *  结算时必须按累计差补新增量，否则第二轮整笔漏计。重复结算同一份快照则差为 0。
-   *  workflow 成员走 `enrichWorkflowUsage` 另一条路，本表不收它们。 */
-  private readonly subagentUsageTotals = new Map<
+   *  **普通子代理与 workflow 成员共用本表**（两条入口各自的「增量」互不重叠：
+   *  同一 childId 只会走其中一条，`workflowChildIds` 仍挡双计）。 */
+  private readonly childUsageTotals = new Map<
     string,
-    { input: number; cacheRead: number; cacheWrite: number; output: number }
+    { input: number; cacheRead: number; cacheWrite: number; output: number; calls: number; toolCalls: number }
   >();
   /** 已见的 workflow 成员 childId（跨 run-end 保留）—— 防协议漂移/误认领时同一
    *  子会话既走 workflow 补读、又走普通子代理补读形成双计。 */
   private readonly workflowChildIds = new Set<string>();
+  /** 已在 `agent-end` 补读成功的成员（childId）：run-end 的整轮补读跳过它们 ——
+   *  成员结束即终值，多读一次只会让 RPC 计数翻倍（测试与审计都按「每成员一次」钉）。
+   *  读失败不入表，run-end 仍会兜底重试。 */
+  private readonly workflowUsageSettled = new Set<string>();
   /** 动态工作流台账（runId → 聚合视图，key 为**发起它的 tool/call 的 callId**）。
    *
    *  DSH 的四条 `tool-workflow/*` 持久事件**都不带 callId**，而卡片必须落回那张
@@ -669,8 +676,9 @@ export class DshAdapter implements EngineAdapter {
     // 子代理实时流全关（退订 + 停表；disposed 已置位，尾条冲刷会被 emit 闸拦下 ——
     // 这正是想要的：进程要走了，卡面不再需要补帧）。
     for (const childId of [...this.childStreams.keys()]) this.stopChildStream(childId);
-    this.subagentUsageTotals.clear();
+    this.childUsageTotals.clear();
     this.workflowChildIds.clear();
+    this.workflowUsageSettled.clear();
     this.muxUnsub?.();
     this.muxUnsub = undefined;
     this.hostExitUnsub?.();
@@ -1762,6 +1770,43 @@ export class DshAdapter implements EngineAdapter {
     workflowViewSetAgentState(view, memberId, mapWorkflowAgentState(evt.outcome));
     workflowViewRecount(view);
     this.emitWorkflow(callId);
+    // 成员结束即补读它的自耗用量（`agent-end` 时该子会话的投影已是终值）：长跑 run
+    // 不必等整轮 run-end 才进账；`run-end` 的整轮补读按 childId 累计差兜底，互不重叠。
+    void this.refreshWorkflowMemberUsage(evt.runId, callId, memberId);
+  }
+
+  /** 单个 workflow 成员的用量补读（`agent-end` 触发一次；失败静默，不阻断收卡）。
+   *
+   *  与 `enrichWorkflowUsage` 共用 `bookChildUsage` 的累计差纪律：谁先读到、谁后读到
+   *  都只补新增量。卡面读数同样取**全部成员累计快照**（不是本轮增量），运行中即可见。
+   */
+  private async refreshWorkflowMemberUsage(runId: string, callId: string, childId: string): Promise<void> {
+    const conn = this.host.conn();
+    if (!conn || this.disposed) return;
+    const call = await dshRpc(
+      conn,
+      SESSION_PROJECTIONS_ENDPOINT,
+      sessionProjectionsArgs(childId),
+      DSH_CONTROL_TIMEOUT_MS,
+    ).catch(() => undefined);
+    if (!call?.ok || this.disposed) return;
+    const detail = parseSubagentDetail(call.value);
+    if (!detail) return;
+    this.bookChildUsage(childId, detail, 'background');
+    this.workflowUsageSettled.add(childId);
+    const view = this.workflowViews.get(callId);
+    if (!view) return;
+    let total = 0;
+    const perMember = new Map<string, number>();
+    for (const id of this.workflowMemberIds.get(runId)?.values() ?? []) {
+      const tokens = this.childTotalTokens(id);
+      if (tokens <= 0) continue;
+      total += tokens;
+      perMember.set(id, tokens);
+    }
+    if (total <= 0) return;
+    workflowViewAddUsage(view, { totalTokens: total, memberTokens: perMember });
+    this.emitWorkflow(callId);
   }
 
   /** `tool-workflow/run-end` → 终态收尾并清台账（卡保留，不回收）。 */
@@ -1859,8 +1904,8 @@ export class DshAdapter implements EngineAdapter {
    *
    * **口径**：只填引擎自己的折叠值，**不估算**；四桶全零的成员不产读数（同
    * `parseSubagentDetail` 的纪律：宁可空着，不填 0 冒充「测到了」）。
-   * 工具调用数**不补**（成员的工具活动只存在于子会话内部，父侧无对应帧）——
-   * 聚合用量行的「工具调用」格对 dsh 恒不显示，这是如实表达而非缺失。
+   * 调用次数与工具次数同样取引擎折叠值（`sessionStats.steps` / `toolCalls`）——
+   * 此前按「1 次/成员」估算，是「API 调用 105 次」那类失真的根因。
    *
    * **成本**：每成员一次本地 HTTP RPC（实测毫秒级），批 8 并发、fire-and-forget，
    * 失败整体静默（卡维持「引擎未回报」的如实形态，绝不为补用量让收卡出错）。
@@ -1870,17 +1915,47 @@ export class DshAdapter implements EngineAdapter {
    * `workflowMemberIds` 摘除 → `memberIds` 空数组早退；`workflowViews` 释放 →
    * `view` 缺失跳过整块）。实测三道全摘后重复帧确实会再补读一轮（用例转红），
    * 故曾加过的 `workflowUsageEnriched` 状态位是**冗余死重**，已删除。
+   *
+   * **运行中可见**：`onWorkflowAgentEnd` 对每个结束的成员先补读一次（`agent-end`
+   * 时该子会话的用量已是终值），不必等整轮 run-end；两次补读按 childId 累计差
+   * 互不重叠（见 `bookChildUsage`）。
    */
   private enrichWorkflowUsage(callId: string, snapshot: WorkflowRunView, memberIds: string[], runWallMs?: number): void {
     const conn = this.host.conn();
-    if (!conn || memberIds.length === 0) return;
-    void (async () => {
+    // `agent-end` 已补读成功的成员不再读第二次（成员结束即终值；读失败的不入表，
+    // 这里照常兜底重试）。墙钟与卡片读数仍按全量 memberIds 汇总。
+    const pending = memberIds.filter((id) => !this.workflowUsageSettled.has(id));
+    /** run 收尾的**非 RPC 部分**：墙钟入池 + 卡片定格。成员全部在 agent-end 结算过时
+     *  也必须执行 —— 否则这一轮的「LLM 耗时」与卡面读数会整段丢失。 */
+    const settleRun = (): void => {
+      // run 墙钟随成员 token 同批进携带池（时长只向有量的批次归属；拿不到真值
+      // —— 起点缺失/钟差非正 —— 则不加，只向少计容错）。
+      if (runWallMs !== undefined && runWallMs > 0) this.backgroundDurationMs += runWallMs;
+      // 卡片读数取**累计快照**（`agent-end` 已补读过的成员也在内），不是本轮增量 ——
+      // 否则终态卡会只剩最后一拍的新增，看起来像「用量被抹掉」。
       let total = 0;
       const perMember = new Map<string, number>();
+      for (const childId of memberIds) {
+        const tokens = this.childTotalTokens(childId);
+        if (tokens <= 0) continue;
+        total += tokens;
+        perMember.set(childId, tokens);
+      }
+      if (total <= 0) return;
+      // 写的是**移交来的终态视图**（与 `workflowTerminalErrors` 里的同一对象）：
+      // 补读期间台账已释放，错误正文与耗时也写在这份对象上 —— 原地并入才不互相顶掉。
+      workflowViewAddUsage(snapshot, { totalTokens: total, memberTokens: perMember });
+      this.emitWorkflowView(callId, snapshot);
+    };
+    if (!conn || pending.length === 0) {
+      settleRun();
+      return;
+    }
+    void (async () => {
       const BATCH = 8;
-      for (let i = 0; i < memberIds.length; i += BATCH) {
+      for (let i = 0; i < pending.length; i += BATCH) {
         const results = await Promise.all(
-          memberIds.slice(i, i + BATCH).map(async (childId) => {
+          pending.slice(i, i + BATCH).map(async (childId) => {
             const call = await dshRpc(
               conn,
               SESSION_PROJECTIONS_ENDPOINT,
@@ -1892,26 +1967,14 @@ export class DshAdapter implements EngineAdapter {
           }),
         );
         for (const r of results) {
-          const tokens = r.detail?.totalTokens ?? 0;
-          if (tokens <= 0) continue;
-          total += tokens;
-          perMember.set(r.childId, tokens);
-          // 入账（契约 213）：成员自耗引擎不上父流，本次补读是**唯一账源** —— 喂携带池
-          // （`takeBackgroundUsage` → 兜底台账），按成员实际路由模型分账。calls 无逐调用
-          // 信号：`tokens > 0` 蕴含 ≥1 次真实调用（硬下限，只向少计方向容错），标估算。
-          if (r.detail?.usage) {
-            this.backgroundUsage.addRaw(r.detail.usage, { calls: 1, callsEstimated: true, model: r.detail.model });
-          }
+          // 入账（契约 213/426）：成员自耗引擎不上父流，本次补读是**唯一账源** ——
+          // 按 childId 累计差补入（token + 真实调用数 + 工具次数），`agent-end` 已
+          // 补读过的成员这里差为 0，绝不双计。
+          if (r.detail) this.bookChildUsage(r.childId, r.detail, 'background');
         }
       }
-      if (this.disposed || total <= 0) return;
-      // run 墙钟随成员 token 同批进携带池（时长只向有量的批次归属；拿不到真值
-      // —— 起点缺失/钟差非正 —— 则不加，只向少计容错）。
-      if (runWallMs !== undefined && runWallMs > 0) this.backgroundDurationMs += runWallMs;
-      // 写的是**移交来的终态视图**（与 `workflowTerminalErrors` 里的同一对象）：
-      // 补读期间台账已释放，错误正文与耗时也写在这份对象上 —— 原地并入才不互相顶掉。
-      workflowViewAddUsage(snapshot, { totalTokens: total, memberTokens: perMember });
-      this.emitWorkflowView(callId, snapshot);
+      if (this.disposed) return;
+      settleRun();
     })().catch(() => undefined);
   }
 
@@ -2042,27 +2105,37 @@ export class DshAdapter implements EngineAdapter {
    *
    * 失败整体静默：卡片维持「引擎未回报」的如实形态，绝不为一次补明细让收卡出错。
    */
-  /** 把**普通子代理**的自耗用量按累计差入账（来源：子会话 `tokenUsage` 投影）。
+  /** 把子会话的自耗用量按**累计差**入账（来源：`tokenUsage` 四桶 + `sessionStats`
+   *  的 steps/toolCalls；普通子代理与 workflow 成员共用）。
    *
-   *  归属：父回合仍在跑且就是该子代理派发的那一回合 → 并入该回合账（与主线程
-   *  同一条 `turn.ended`）；否则（后台子代理在父回合结束后才结算、或子代理跨回合
-   *  存活）→ 进携带池，由 SessionManager 冲进兜底台账。两条路都复用
-   *  `TurnUsageAccumulator.addRaw`，分桶口径与父会话相同（input/cacheRead/cacheWrite
-   *  互斥相加，output 已含 reasoning）。
+   *  归属：`lane='turn-or-background'`（普通子代理）—— 父回合仍在跑且就是该子代理
+   *  派发的那一回合 → 并入该回合账（与主线程同一条 `turn.ended`）；否则进携带池。
+   *  `lane='background'`（workflow 成员）—— 恒进携带池，由 SessionManager 冲进兜底
+   *  台账（契约 383 的既有通道；成员的 token 从不上父流）。
    *
-   *  幂等由**累计差**保证：同一快照重放增量为 0；continuable 二次结算只补新增量。
-   *  workflow 成员不会走到这里 —— 它们没有被 `attachSubagentCatalog` 认领成普通
-   *  子代理，且 `workflowChildIds` 再挡一道，用量由 `enrichWorkflowUsage` 收。
+   *  幂等由**累计差**保证：同一快照重放增量为 0；continuable 二次结算只补新增量；
+   *  同一 childId 的「agent-end 补读」与「run-end 补读」也因此互不重叠。
+   *
+   *  `calls` / `toolCalls` 是**真实逐调用信号**（`sessionStats.steps` / `toolCalls`）：
+   *  此前 workflow 成员按 1 次/成员估算、普通子代理干脆记 0 次，会话累计面板的
+   *  「API 调用」与「工具调用」两格整块失真。投影缺该字段（旧引擎）时才退回
+   *  「1 次/成员」估算并标 `callsEstimated`（只向少计方向容错）。
    */
-  private bookSubagentUsage(childId: string, detail: DshSubagentDetail): void {
-    if (!detail.usage || this.workflowChildIds.has(childId)) return;
+  private bookChildUsage(
+    childId: string,
+    detail: DshSubagentDetail,
+    lane: 'turn-or-background' | 'background',
+  ): void {
+    const usage = detail.usage;
     const cur = {
-      input: detail.usage.input,
-      cacheRead: detail.usage.cacheRead,
-      cacheWrite: detail.usage.cacheWrite,
-      output: detail.usage.output,
+      input: usage?.input ?? 0,
+      cacheRead: usage?.cacheRead ?? 0,
+      cacheWrite: usage?.cacheWrite ?? 0,
+      output: usage?.output ?? 0,
+      calls: detail.calls ?? 0,
+      toolCalls: detail.toolCalls ?? 0,
     };
-    const prev = this.subagentUsageTotals.get(childId);
+    const prev = this.childUsageTotals.get(childId);
     // 会话级投影是累计值：每次只入账相对上次的增量。重复结算同一快照差为 0；
     // continuable 子代理第二轮继续跑时，新增量照常补入。
     // 理论上累计量单调；若上游重置导致回退，按“整份重新计”处理（与
@@ -2077,15 +2150,38 @@ export class DshAdapter implements EngineAdapter {
           cacheRead: Math.max(0, cur.cacheRead - prev.cacheRead),
           cacheWrite: Math.max(0, cur.cacheWrite - prev.cacheWrite),
           output: Math.max(0, cur.output - prev.output),
+          calls: Math.max(0, cur.calls - prev.calls),
+          toolCalls: Math.max(0, cur.toolCalls - prev.toolCalls),
         };
-    this.subagentUsageTotals.set(childId, cur);
-    if (delta.input + delta.cacheRead + delta.cacheWrite + delta.output <= 0) return;
-    const view = this.subagents.get(childId);
-    if (this.turnDone && view && view.turnId === this.turnId) {
-      this.turnUsage.addRaw(delta, { model: detail.model });
+    this.childUsageTotals.set(childId, cur);
+    // 估算兜底：投影缺 `steps`（旧引擎）时，每个成员只补 1 次（首次入账那拍），
+    // 有真值后按真值差补；`toolCalls` 无兜底（无真值就是无真值，不编造）。
+    const estimatedCalls = detail.calls === undefined && !prev ? 1 : 0;
+    const calls = delta.calls + estimatedCalls;
+    if (delta.input + delta.cacheRead + delta.cacheWrite + delta.output <= 0 && calls <= 0 && delta.toolCalls <= 0) return;
+    const opts = {
+      ...(calls > 0 ? { calls } : {}),
+      ...(estimatedCalls > 0 ? { callsEstimated: true } : {}),
+      ...(delta.toolCalls > 0 ? { toolCalls: delta.toolCalls } : {}),
+      ...(detail.model !== undefined ? { model: detail.model } : {}),
+    };
+    if (lane === 'background') {
+      this.backgroundUsage.addRaw(delta, opts);
       return;
     }
-    this.backgroundUsage.addRaw(delta, { model: detail.model });
+    const view = this.subagents.get(childId);
+    if (this.turnDone && view && view.turnId === this.turnId) {
+      this.turnUsage.addRaw(delta, opts);
+      return;
+    }
+    this.backgroundUsage.addRaw(delta, opts);
+  }
+
+  /** 子会话**已入账**的累计 token（四桶求和）—— 卡面读数与 run 收尾共用。 */
+  private childTotalTokens(childId: string): number {
+    const t = this.childUsageTotals.get(childId);
+    if (!t) return 0;
+    return t.input + t.cacheRead + t.cacheWrite + t.output;
   }
 
   private async hydrateSubagent(childId: string, callId: string, opts?: { skipProgress?: boolean; usageOnly?: boolean }): Promise<void> {
@@ -2100,7 +2196,7 @@ export class DshAdapter implements EngineAdapter {
     if (!call?.ok || this.disposed) return;
     const detail = parseSubagentDetail(call.value);
     if (!detail) return;
-    this.bookSubagentUsage(childId, detail);
+    this.bookChildUsage(childId, detail, 'turn-or-background');
     // 续跑后的重复结算只需补用量，不再重发卡面进度/预览（旧快照可能比实时流旧）。
     if (opts?.usageOnly) return;
     const transcript = detail.turns?.map((t, i) => ({
@@ -2776,15 +2872,18 @@ export class DshAdapter implements EngineAdapter {
   }
 
   /** 携带池取走并清空（workflow 成员用量 + 其 run 墙钟时长），交 SessionManager
-   *  冲进兜底台账 —— 取出即清，各轮冲账是互不重叠的增量，不会双计。 */
+   *  冲进兜底台账 —— 取出即清，各轮冲账是互不重叠的增量，不会双计。
+   *
+   *  **时长可以单独成批**：成员用量在 `agent-end` 就补读过了（运行中可见），run-end
+   *  只剩「run 墙钟」这一项时池里没有 token —— 仍要把它交出去，否则这一轮的
+   *  「LLM 耗时」整段丢失（`apiCalls: 0` + `durationMs` 的时长行，见
+   *  `SessionManager.flushBackgroundUsage`）。 */
   takeBackgroundUsage(): UsageInfo | undefined {
     const u = this.backgroundUsage.finish();
     const durationMs = this.backgroundDurationMs;
     this.backgroundUsage.reset();
     this.backgroundDurationMs = 0;
-    // 时长随本批 token 同批带出（台账行 `genMs`）；空池连时长一起丢（时长只向
-    // 有量批次归属，见 enrichWorkflowUsage）。
-    if (!u) return undefined;
+    if (!u) return durationMs > 0 ? { apiCalls: 0, durationMs } : undefined;
     return durationMs > 0 ? { ...u, durationMs } : u;
   }
 

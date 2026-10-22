@@ -560,17 +560,20 @@ describe('dsh 子代理卡 · 结算后补明细（读子会话）', () => {
     expect(adapters.at(-1)?.takeBackgroundUsage?.()).toBeUndefined();
   });
 
-  it('★ workflow 成员即使被误认领，也不会走普通子代理二次入账', () => {
+  it('★ workflow 成员即使被误认领，也只入账一次（普通/工作流两路共用累计表）', () => {
     const h = makeHydratingAdapter(CHILD_PROJ);
     const adapter = adapters.at(-1)! as unknown as {
       workflowChildIds: Set<string>;
-      bookSubagentUsage: (childId: string, detail: unknown) => void;
-      takeBackgroundUsage: () => unknown;
+      bookChildUsage: (childId: string, detail: unknown, lane: string) => void;
+      takeBackgroundUsage: () => { inputTokens?: number; outputTokens?: number } | undefined;
     };
     adapter.workflowChildIds.add(CHILD_A);
-    adapter.bookSubagentUsage(CHILD_A, {
-      usage: { input: 500, cacheRead: 100, cacheWrite: 0, output: 23 },
-    });
+    const detail = { usage: { input: 500, cacheRead: 100, cacheWrite: 0, output: 23 } };
+    // 误认领先走普通子代理通道（本用例无在途回合 → 携带池）—— 入账一次。
+    adapter.bookChildUsage(CHILD_A, detail, 'turn-or-background');
+    // workflow 通道再喂**同一份累计快照** → 增量为 0，绝不双计（契约 213 防双计优先）。
+    adapter.bookChildUsage(CHILD_A, detail, 'background');
+    expect(adapter.takeBackgroundUsage?.()).toMatchObject({ inputTokens: 600, outputTokens: 23 });
     expect(adapter.takeBackgroundUsage?.()).toBeUndefined();
     // 建一个 adapter 只为复用清理；不消费 h。
     expect(h.urls).toHaveLength(0);

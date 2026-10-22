@@ -28,6 +28,9 @@ export interface InFlightUsageSnapshot {
   /** 本回合派生模型流（异步子代理等）的实测生成时长累计（ms）：随快照落台账行
    *  `genMs`（omp 异步子代理在 lossy/中断回合的唯一时长通道）；缺省 = 无派生流。 */
   durationMs?: number;
+  /** 本回合内**子会话**发生的工具调用次数（dsh 子代理/workflow 成员补读）：
+   *  随检查点台账行落账，供会话累计面板的「工具调用」格与回合行同口径。 */
+  toolCalls?: number;
 }
 
 export interface EngineAdapter {

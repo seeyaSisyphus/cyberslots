@@ -1762,6 +1762,10 @@ export interface UsageInfo {
    * （→ `UsageRow.genMs`），正常回合的派生流时长走 `turn_end.subagentDurationMs`
    *  消息字段 —— 双通道按收尾形态互斥，不双计（契约 412）。缺省 = 无真值。 */
   durationMs?: number;
+  /** 本回合/本批次内**子会话**发生的工具调用次数（dsh 子代理/workflow 成员补读：
+   *  父侧无对应帧，只能从子会话 `sessionStats.toolCalls` 取）。只作统计列，
+   *  不参与 token 与费用算术；缺省 = 引擎未提供（不填 0 冒充「测到了」）。 */
+  toolCalls?: number;
 }
 
 // ---------------------------------------------------------- usage stats
@@ -1857,7 +1861,7 @@ export interface SessionUsageCost {
   /** 台账兜底回合的用量合计（费用已含在 costUsd / byModel 内，勿重复计价）。
    *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。
    *  `genMs` = 台账行携带的派生流生成时长合计（速率分母的台账段；旧行缺省 = 0）。 */
-  ledger: { calls: number; input: number; output: number; cached: number; genMs: number };
+  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number };
   /** 赛马归并：本对话作为宿主发起的全部赛马的角色会话消耗合计（展示层归并，
    *  全局用量统计按会话各自聚合、不受影响）。其 costUsd 已并入上方总额与
    *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。

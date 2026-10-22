@@ -286,7 +286,7 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     expect(wf?.usage?.toolUses).toBe(0);
   });
 
-  it('★ 成员 tokens 从各自子会话补读：逐成员落格 + 聚合求和，不产工具调用数', async () => {
+  it('★ 成员 tokens 从各自子会话补读：逐成员落格 + 聚合求和，调用数/工具次数缺省不编造', async () => {
     projectionsBySession.set('cm1', usageProjection({
       uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23,
     }));
@@ -308,13 +308,14 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     const wf = lastWorkflow(h.events, 'call-tok').workflow;
     // 逐成员读数落到成员行（与 Claude 的成员 Tokens 列同构）。
     expect(wf?.phases[0]?.agents.map((a) => [a.label, a.tokens])).toEqual([['one', 623], ['two', 1127]]);
-    // 只读子会话（每个成员一次），不开流。
-    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(2);
+    // 只读子会话（每成员**两拍**：agent-end 补读 + run-end 兜底；用例帧是同步喂的，
+    // agent-end 的异步回执尚未落地，故 run-end 仍会再读一次），不开流。
+    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(4);
     expect(h.urls.filter((u) => u.includes('remote.mux'))).toHaveLength(0);
     // 请求体钉死 childId（防把父 sessionId 误传，那会读到整棵树的用量）。
     const ids = h.bodies.map((b) => (JSON.parse(b) as { payload?: { args?: { request?: { sessionId?: string } } } })
       .payload?.args?.request?.sessionId);
-    expect(ids.sort()).toEqual(['cm1', 'cm2']);
+    expect(ids.sort()).toEqual(['cm1', 'cm1', 'cm2', 'cm2']);
   });
 
   it('★ 补读是异步的：终态帧先落卡（含耗时），tokens 迟到后再并一帧', async () => {
@@ -353,15 +354,16 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     h.feed(wire('tool-workflow/agent-end', 7, { runId: 'RZ', seq: 2, outcome: 'failed' }));
     h.feed(wire('tool-workflow/run-end', 8, { runId: 'RZ', stopReason: 'completed' }));
     await vi.waitFor(() => {
-      expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(2);
+      // 2 成员 × 两拍（agent-end 补读 + run-end 兜底，同步喂帧时两拍都会发生）。
+      expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(4);
     });
-    // 重复 run-end（同一 runId 的第二帧）**不得**重发 RPC（计数保持 2）。真实时序里
+    // 重复 run-end（同一 runId 的第二帧）**不得**重发 RPC（计数保持 4）。真实时序里
     // 这一帧可能来自跨代重建的快照回放；实测三道按 run 收尾的清理各自都能拦住它
-    // （台账摘除 / 成员表摘除 / 视图释放），三道**全摘**才转红（计数变 4）—— 本断言
+    // （台账摘除 / 成员表摘除 / 视图释放），三道**全摘**才转红（计数变 6）—— 本断言
     // 钉的就是这组收尾不变量，不是某个单一闸门。
     h.feed(wire('tool-workflow/run-end', 9, { runId: 'RZ', stopReason: 'completed' }));
     await Promise.resolve();
-    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(2);
+    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(4);
     const wf = lastWorkflow(h.events, 'call-zero').workflow;
     // 耗时来自 run 墙钟（本用例帧 time = seq，故 5ms）—— 但 tokens 格恒不产：
     // 四桶全零的成员与读失败的成员都不写读数，聚合值保持 0（渲染层按 >0 判门不显示）。
@@ -420,7 +422,8 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     expect(wf?.phases[0]?.agents.map((a) => a.tokens)).toEqual(
       Array.from({ length: MEMBERS }, (_, i) => 100 * (i + 1)),
     );
-    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(MEMBERS);
+    // 11 成员 × 两拍（agent-end + run-end 兜底）。
+    expect(h.urls.filter((u) => u.includes('session/projections'))).toHaveLength(MEMBERS * 2);
   });
 
   it('★ 成员用量喂携带池：takeBackgroundUsage 取走 byModel 分账 + calls 硬下限，再取为空', async () => {
@@ -459,6 +462,44 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     expect(seg['deepseek-official/deepseek-flash']).toMatchObject({ inputTokens: 600, outputTokens: 23, cachedInputTokens: 100, calls: 1 });
     expect(seg['deepseek-official/deepseek-reasoner']).toMatchObject({ inputTokens: 1050, outputTokens: 77, calls: 1 });
     // finish+reset：再取必须为空（各轮冲账是互不重叠的增量，绝不双计）。
+    expect(adapter.takeBackgroundUsage?.()).toBeUndefined();
+  });
+
+  it('★ 调用数/工具次数取 sessionStats（steps/toolCalls），不再按 1 次/成员估算', async () => {
+    // 反例锚点（2026-10-22 用户报障「很多 workflow，不可能就这点用量」）：23 个成员
+    // 1538 次真实调用被记成 19 次 —— `tokenUsage` 没有调用数，但**同一次**
+    // `session/projections` 回执里的 `sessionStats.steps` 就是真实调用数（一次 step
+    // 恰对应一次模型请求），工具次数同理（`toolCalls`）。回退成 `calls: 1` 即红。
+    const proj = (steps: number, toolCalls: number) => ({
+      asOfSeq: 9,
+      values: {
+        modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+        tokenUsage: { uncachedInputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 },
+        sessionStats: {
+          turns: 1, steps, toolCalls, llmMs: 1, toolMs: 1, ttftMs: 0, ttftSteps: 0, decodeMs: 0, decodeTokens: 0,
+        },
+      },
+    });
+    projectionsBySession.set('cs1', proj(71, 109));
+    projectionsBySession.set('cs2', proj(102, 170));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-steps', 'steps'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RS', name: 'steps' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'RS', seq: 1, label: 'a', childId: 'cs1' }));
+    h.feed(wire('tool-workflow/agent-start', 5, { runId: 'RS', seq: 2, label: 'b', childId: 'cs2' }));
+    h.feed(wire('tool-workflow/agent-end', 6, { runId: 'RS', seq: 1, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/agent-end', 7, { runId: 'RS', seq: 2, outcome: 'completed' }));
+    h.feed(wire('tool-workflow/run-end', 8, { runId: 'RS', stopReason: 'completed' }));
+    await vi.waitFor(() => {
+      expect(lastWorkflow(h.events, 'call-steps').workflow?.usage?.totalTokens).toBe(220);
+    });
+    const adapter = adapters[adapters.length - 1]!;
+    const u = adapter.takeBackgroundUsage?.() as UsageInfo | undefined;
+    // 71 + 102 = 173 次真实调用；109 + 170 = 279 次子会话工具调用。
+    expect(u).toMatchObject({ apiCalls: 173, toolCalls: 279, inputTokens: 200, outputTokens: 20 });
+    expect(u?.apiCallsEstimated).toBeUndefined();
+    // agent-end + run-end 两拍读到同一份累计快照 → 增量 0，不双计。
     expect(adapter.takeBackgroundUsage?.()).toBeUndefined();
   });
 

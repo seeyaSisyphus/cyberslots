@@ -180,6 +180,8 @@ export type UsageSummarizableMessage = {
     apiCalls?: number;
     approx?: boolean;
     apiCallsEstimated?: boolean;
+    /** 子会话工具调用次数（dsh 补读；缺省 = 0）。 */
+    toolCalls?: number;
   };
 };
 
@@ -447,6 +449,8 @@ function accumulate(
     s.countableTurns += 1;
     if (row.estimatedCalls) s.fallbackCallsTurns += 1;
     s.calls += row.calls;
+    // 子会话工具调用次数（dsh 子代理/workflow 成员补读）随回合行入账；缺省 = 0。
+    s.toolCallsCount += Math.max(0, m.usage?.toolCalls ?? 0);
     if (!hasTokens) continue; // apiCalls 已计入，但 token/耗时/速率无数据可累加
     s.input += row.input;
     s.output += row.output;
@@ -542,6 +546,9 @@ export interface SessionUsageTotals {
   genMs: number;
   /** 工具调用耗时合计（仅本会话引擎回合）。 */
   toolMs: number;
+  /** 工具调用次数合计：本会话回合行（父级工具卡 + 子会话补读）+ 台账段。
+   *  面板「工具调用」格读本字段（不再是 summary.toolCallsCount —— 那样会漏台账段）。 */
+  toolCalls: number;
   /** 生成速率（tok/s）：分子 = 面板「↓ 下行」**同一集合**（本会话自有回合 +
    *  台账补账 + 赛马归并，一个 token 不削），分母 = 面板「LLM」栏同一只钟
    *  （genMs = 父级 llmMs + 派生流实测时长）。故「速率 × LLM 耗时 = ↓ 行」在
@@ -588,6 +595,7 @@ export function mergeSessionUsageTotals(
   const input = summary.input + (ledger?.input ?? 0) + (race?.input ?? 0);
   const output = summary.output + (ledger?.output ?? 0) + (race?.output ?? 0);
   const cached = summary.cached + (ledger?.cached ?? 0) + (race?.cached ?? 0);
+  const toolCalls = summary.toolCallsCount + (ledger?.toolCalls ?? 0);
   const genMs =
     summary.genMs + (ledger?.genMs ?? 0) + (race?.genMs ?? 0) + Math.max(0, extras.backfillGenMs ?? 0);
   const rateSec = genMs / 1000;
@@ -602,6 +610,7 @@ export function mergeSessionUsageTotals(
     llmMs: summary.llmMs,
     genMs,
     toolMs: summary.toolMs,
+    toolCalls,
     ...(rateSec > 0 && output > 0 ? { tokensPerSec: output / rateSec } : {}),
     ledgerActive: ledger != null && ledger.calls + ledger.input + ledger.output + ledger.cached > 0,
     raceActive: race != null && race.sessions > 0,

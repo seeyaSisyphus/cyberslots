@@ -310,7 +310,7 @@ export function SessionUsageSheet({
                 </div>
                 <div className="mt-1.5 flex items-baseline justify-between">
                   <span className="font-mono text-[16px] font-semibold text-ink tabular-nums">
-                    {summary.toolCallsCount} <span className="text-[11px] font-normal text-ink-faint">次</span>
+                    {totals.toolCalls} <span className="text-[11px] font-normal text-ink-faint">次</span>
                   </span>
                   <span className="text-[10.5px] font-mono text-ink-faint tabular-nums">
                     {fmtDurationUsage(totals.toolMs)}

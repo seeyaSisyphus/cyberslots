@@ -171,6 +171,9 @@ export interface UsageExtras {
   contextMax?: number;
   /** 按模型分账（各段之和 ≡ 本回合总量；`undefined` = 单模型回合，不建键）。 */
   byModel?: UsageModelSegment[];
+  /** 本回合内**子会话**发生的工具调用次数（dsh 子代理/workflow 成员：父侧无对应
+   *  帧，只能从子会话投影补读）。仅作统计列，不参与 token 算术。 */
+  toolCalls?: number;
 }
 
 /**
@@ -239,12 +242,13 @@ export function snapshotFromBreakdown(
   apiCalls: number,
   contextUsed?: number,
   byModel?: UsageModelSegment[],
+  toolCalls = 0,
 ): InFlightUsageSnapshot | null {
   // 入口归一一次：本函数是「自己算总账」的适配器（codex）的快照出口，与
   // `usageFromBreakdown`（结算行出口）必须同口径 —— 两条出口各归一一次，
   // 「snapshot ≡ finish」才是结构性事实而不是巧合。
   const n = normalizeBreakdown(total);
-  if (isZeroBreakdown(n) && apiCalls === 0) return null;
+  if (isZeroBreakdown(n) && apiCalls === 0 && toolCalls === 0) return null;
   const snap: InFlightUsageSnapshot = {
     inputTokens: n.inputTokens,
     outputTokens: n.outputTokens,
@@ -253,6 +257,7 @@ export function snapshotFromBreakdown(
   };
   if (contextUsed != null) snap.contextUsed = contextUsed;
   if (byModel?.length) snap.byModel = byModel;
+  if (toolCalls > 0) snap.toolCalls = toolCalls;
   return snap;
 }
 
@@ -263,6 +268,7 @@ function withExtras(out: UsageInfo, extras?: UsageExtras): UsageInfo {
   if (extras.contextUsed != null) out.contextUsed = extras.contextUsed;
   if (extras.contextMax != null && extras.contextMax > 0) out.contextMax = extras.contextMax;
   if (extras.byModel?.length) out.byModel = extras.byModel;
+  if (extras.toolCalls) out.toolCalls = extras.toolCalls;
   return out;
 }
 
@@ -328,6 +334,9 @@ export class TurnUsageAccumulator {
   private ctx: { used?: number; max?: number } | undefined;
   private calls = 0;
   private callsEstimated = false;
+  /** 本回合内**子会话**发生的工具调用次数（dsh 子代理/workflow 成员补读；只作统计
+   *  列，不参与 token 算术，也不进分账段）。与 `calls` 同一生命周期：`reset()` 归零。 */
+  private toolCalls = 0;
   /** 按模型分账：与 `acc` / `held` 两个总量槽**一一对应**（本回合 / 挂起池），
    *  `takeHeld` 取走挂起池时分账同步取走 —— 「各段之和 ≡ 总量」由结构保证。 */
   private models = new Map<string, { b: UsageBreakdown; calls: number }>();
@@ -359,6 +368,7 @@ export class TurnUsageAccumulator {
     this.ctx = undefined;
     this.calls = 0;
     this.callsEstimated = false;
+    this.toolCalls = 0;
     this.models.clear();
     this.heldModels.clear();
     this.clearInFlight();
@@ -401,7 +411,7 @@ export class TurnUsageAccumulator {
    *  会把对方已含的 cache **再加一遍**（归一对加法不成立，见 `normalizeBreakdown`）；
    *  且 `snapshot()` 不走出口归一 → 快照与结算行口径分叉。
    *  已归一值过这里零成本（`cached ≤ input` 必不触发），故对所有调用方无条件安全。 */
-  add(b: UsageBreakdown | undefined, opts?: { calls?: number; callsEstimated?: boolean; model?: string }): void {
+  add(b: UsageBreakdown | undefined, opts?: { calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number }): void {
     if (b && !isZeroBreakdown(b)) {
       const nb = normalizeBreakdown(b);
       this.acc = addBreakdown(this.acc, nb);
@@ -417,10 +427,11 @@ export class TurnUsageAccumulator {
       this.calls += opts.calls;
       if (opts.callsEstimated) this.callsEstimated = true;
     }
+    if (opts?.toolCalls) this.toolCalls += opts.toolCalls;
   }
 
   /** 三桶互斥原始事实进账（唯一入口：内部相加 + 无条件归一）。 */
-  addRaw(raw: RawTokenBuckets, opts?: { calls?: number; callsEstimated?: boolean; model?: string }): void {
+  addRaw(raw: RawTokenBuckets, opts?: { calls?: number; callsEstimated?: boolean; model?: string; toolCalls?: number }): void {
     this.add(bucketsToBreakdown(raw), opts);
   }
 
@@ -547,7 +558,7 @@ export class TurnUsageAccumulator {
         TurnUsageAccumulator.entriesOf(this.inFlightModels),
       ]),
     );
-    return snapshotFromBreakdown(total, calls, this.ctx?.used, segs);
+    return snapshotFromBreakdown(total, calls, this.ctx?.used, segs, this.toolCalls);
   }
 
   /**
@@ -571,13 +582,14 @@ export class TurnUsageAccumulator {
     // 故估算标记也必须**对称**地含挂起池 —— 否则 `takeHeld:false` 会把「估算值」当真实数据
     // （Opus 复核指出；当前无生产调用方，属潜伏不一致）。
     const estimated = opts?.apiCallsEstimated ?? (this.callsEstimated || heldEstimated);
-    if (isZeroBreakdown(total) && !calls) return undefined;
+    if (isZeroBreakdown(total) && !calls && this.toolCalls === 0) return undefined;
     return usageFromBreakdown(total, {
       apiCalls: calls,
       apiCallsEstimated: estimated,
       contextUsed: this.ctx?.used,
       contextMax: this.ctx?.max,
       byModel: modelSegments(TurnUsageAccumulator.mergeEntries([TurnUsageAccumulator.entriesOf(this.models), heldSegEntries])),
+      toolCalls: this.toolCalls,
     });
   }
 }
