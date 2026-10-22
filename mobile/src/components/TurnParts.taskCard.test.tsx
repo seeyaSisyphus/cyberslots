@@ -157,6 +157,38 @@ describe('手机端子代理卡：折叠态与旧版一致', () => {
   });
 });
 
+describe('旧版批量卡（legacy）成员名单', () => {
+  const LEGACY_BATCH: ToolCallMsg = {
+    ...BASE,
+    id: 'm-legacy-batch',
+    status: 'in_progress',
+    detail: 'SUMMARY_A',
+    task: {
+      taskPrompt: 'PROMPT_A',
+      subagent: { agentType: 'scout', model: 'm1', ids: ['B'], transcriptIds: ['A', 'B'] },
+      progress: { line: 'LINE_A', transcript: [{ seq: 1, kind: 'text', text: 'MERGED', ts: 1 }] },
+    },
+  };
+
+  it('卡头显示成员名、展开显示成员名单，且不泄漏单成员任务书/摘要', async () => {
+    const el = await render(LEGACY_BATCH);
+    const text = el.textContent ?? '';
+    expect(text).toContain('A · B');
+    // last-writer 的单成员字段不得再冒充整卡。
+    expect(text).not.toContain('PROMPT_A');
+    expect(text).not.toContain('SUMMARY_A');
+    expect(text).not.toContain('MERGED');
+    await toggleCard(el);
+    const expanded = el.textContent ?? '';
+    expect(expanded).toContain('A');
+    expect(expanded).toContain('B');
+    expect(expanded).toMatch(/Running|运行中/);
+    expect(expanded).not.toContain('PROMPT_A');
+    expect(expanded).not.toContain('SUMMARY_A');
+    expect(expanded).not.toContain('MERGED');
+  });
+});
+
 describe('子代理类别徽标', () => {
   it('有 agentType 时卡头出现类别徽标（emoji + 显示名）；缺省不渲染', async () => {
     const el = await render({ ...BASE, status: 'in_progress', task: { subagent: { agentType: 'explore' } } });

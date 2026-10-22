@@ -502,7 +502,6 @@ describe('桌面端动态工作流卡接线', () => {
     expect(detailViewBtn, '结构化卡片底部必须有查看执行过程按钮').toBeTruthy();
     expect(detailViewBtn?.querySelector('svg.lucide-maximize2'), '详情内查看过程按钮必须使用 Maximize2 图标').toBeTruthy();
     expect(detailViewBtn?.querySelector('svg.lucide-file-search'), '详情内不得使用 FileSearch 文件图标').toBeNull();
-
     // 6. 卡头与 agent 行按钮**各自**带 aria-expanded（屏幕阅读器可感知开合态）。
     //    判据按行定位：只断言「存在某个 aria-expanded」会在摘掉其中一处时仍然全绿（假绿）。
     const headerBtn = [...host.querySelectorAll('button[aria-expanded]')].find((b) =>
@@ -1520,5 +1519,51 @@ describe('桌面端动态工作流失败卡', () => {
     } finally {
       await real.cleanup();
     }
+  });
+});
+
+describe('桌面端旧版批量卡（legacy）成员名单', () => {
+  it('卡头显示成员名，展开显示成员名单，不泄漏 last-writer 单成员字段', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const msg: UnifiedMessage = {
+      id: 'm-legacy-batch',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-legacy',
+      toolKind: 'task',
+      toolName: 'task',
+      title: 'Running agent A...',
+      status: 'in_progress',
+      createdAt: 1,
+      content: {
+        taskPrompt: 'PROMPT_A',
+        text: 'SUMMARY_A',
+        subagent: { agentType: 'scout', model: 'm1', ids: ['B'], transcriptIds: ['A', 'B'] },
+        progress: { line: 'LINE_A', transcript: [{ seq: 1, kind: 'text', text: 'MERGED', ts: 1 }] },
+      },
+    };
+    await act(async () => {
+      root.render(<MessageItem msg={msg} sessionId="s" />);
+    });
+    const text = host.textContent ?? '';
+    expect(text).toContain('A · B');
+    expect(text).not.toContain('PROMPT_A');
+    expect(text).not.toContain('SUMMARY_A');
+    expect(text).not.toContain('MERGED');
+    const header = host.querySelector('button');
+    await act(async () => {
+      header?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const expanded = host.textContent ?? '';
+    expect(expanded).toContain('A');
+    expect(expanded).toContain('B');
+    expect(expanded).toMatch(/Running|运行中/);
+    expect(expanded).not.toContain('PROMPT_A');
+    expect(expanded).not.toContain('SUMMARY_A');
+    expect(expanded).not.toContain('MERGED');
+    act(() => root.unmount());
+    host.remove();
   });
 });

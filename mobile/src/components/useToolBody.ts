@@ -33,8 +33,19 @@ export function useMessageBody(msg: ToolCallMsg): {
   const [loading, setLoading] = useState(false);
   // 只订阅本条消息的缓存槽位：别的卡取回正文不会让本卡重渲染。
   const body = useRemoteStore((s) => (sessionId ? s.messageBodies[`${sessionId}:${msg.id}`] : undefined));
+  // 拆卡重试（runEpoch）：缓存里可能还是上一轮 run 的延迟正文 —— 旧 epoch 一律视为
+  // 未取回，ensure 时重拉当前正文（主进程投影会带新 epoch）。旧宿主 body 无 epoch 时
+  // 只重拉一次，避免每次展开都反复打 session.messageBody。
+  const [retriedEpoch, setRetriedEpoch] = useState<number | undefined>(undefined);
+  const cardEpoch = msg.task?.subagent?.runEpoch;
+  const bodyEpoch = body?.subagent?.runEpoch;
+  const bodyStale =
+    cardEpoch !== undefined &&
+    (bodyEpoch === undefined ? retriedEpoch !== cardEpoch : bodyEpoch < cardEpoch);
+  const effectiveBody = bodyStale ? undefined : body;
   const ensure = async (): Promise<boolean> => {
-    if (body) return true;
+    if (effectiveBody) return true;
+    if (cardEpoch !== undefined) setRetriedEpoch(cardEpoch);
     if (laneFetch) {
       setLoading(true);
       try {
@@ -51,7 +62,7 @@ export function useMessageBody(msg: ToolCallMsg): {
       setLoading(false);
     }
   };
-  return { body, loading, ensure };
+  return { body: effectiveBody, loading, ensure };
 }
 
 /** 展开性判据的统一口径：值已内联 → 有；未内联但带 deferred 标记 → 有（需取回）。

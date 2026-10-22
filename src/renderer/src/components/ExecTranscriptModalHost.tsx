@@ -73,7 +73,7 @@ export default function ExecTranscriptModalHost({
   const kind = mine?.kind;
   const label = mine?.label ?? '';
 
-  const [data, setData] = useState<WorkflowAgentTranscript | null>(null);
+  const [data, setData] = useState<{ forId: string; data: WorkflowAgentTranscript } | null>(null);
 
   const msg = useMemo(
     () => (msgId ? messages.find((m): m is ToolMsg => m.id === msgId && m.kind === 'tool_call') : undefined),
@@ -88,7 +88,7 @@ export default function ExecTranscriptModalHost({
   // task 卡的完整历史寻址键（首个成员；与卡上 sessionFile 同源）。workflow 卡沿用
   // store 里的 agentId。必须是原始字符串，不能把 msg 对象放进轮询 deps。
   const firstTranscriptId = msg?.content?.subagent?.transcriptIds?.[0];
-  const transcriptAgentId = kind === 'task' ? firstTranscriptId : agentId;
+  const transcriptAgentId = kind === 'task' ? (agentId ?? firstTranscriptId) : agentId;
   // workflow 卡：有 agent 快照就以「该子代理自己的状态 ∧ 卡（run）未终态」为准 —— 卡还
   // 开着但这条已经跑完 → 该折就折；反向成员状态卡在 running（agent-end 丢失）时，run
   // 终态（run-end 兜底收口）也能停表，杜绝无上界轮询。快照里找不到（老 run / 引擎未
@@ -163,14 +163,14 @@ export default function ExecTranscriptModalHost({
       try {
         const r = await window.cyberslots.sessionWorkflowTranscript(sessionId, msgId, transcriptAgentId);
         if (!cancelled) {
-          setData(r);
+          setData({ forId: transcriptAgentId, data: r });
           const fingerprint = r.nextByte ?? r.entries.at(-1)?.seq;
           advanced = fingerprint !== undefined && fingerprint !== lastAdvance;
           lastAdvance = fingerprint;
         }
       } catch {
         failed = true;
-        if (!cancelled) setData({ entries: [], unavailable: true });
+        if (!cancelled) setData({ forId: transcriptAgentId, data: { entries: [], unavailable: true } });
       } finally {
         // 拉取**异常**不续排：永久性失败（IPC 通道异常）会让轮询每 3s 必败空转；
         // 关窗重开即可重试。正常返回（含 missing/unavailable 标记）照旧按 live 续排，
@@ -195,23 +195,34 @@ export default function ExecTranscriptModalHost({
   const shown = useMemo(() => {
     if (!msg || !mine) return null;
     const summary = msg.content?.text;
+    const dataFor =
+      data && transcriptAgentId !== undefined && data.forId === transcriptAgentId ? data.data : undefined;
     if (kind === 'task') {
-      const liveEntries = (msg.content?.progress?.transcript ?? []) as readonly SubagentTranscriptEntry[];
+      const legacyBatch = (msg.content?.subagent?.transcriptIds?.length ?? 0) > 1;
+      // legacy 批量卡的 live transcript 是**多成员合并流**，不能当成某个成员的实时窗口；
+      // 只认按 agentId 拉到的完整历史（未到前显示空/加载态，绝不串台）。
+      const liveEntries = legacyBatch
+        ? []
+        : ((msg.content?.progress?.transcript ?? []) as readonly SubagentTranscriptEntry[]);
       // 完整历史非空才覆盖 live；拉取失败时不能把仍在更新的 live 窗口换成空白。
       // 没有 transcriptAgentId 时 `data` 可能是上一个目标的残留，必须忽略。
-      const full = transcriptAgentId !== undefined && data?.entries?.length ? data.entries : undefined;
+      const full = transcriptAgentId !== undefined && dataFor?.entries?.length ? dataFor.entries : undefined;
       const notice =
         transcriptAgentId !== undefined
           ? full
-            ? data?.missing
+            ? dataFor?.missing
               ? t('workflowProcessMissing')
-              : data?.unavailable
+              : dataFor?.unavailable
                 ? t('workflowProcessUnavailable')
-                : data?.tooLarge
+                : dataFor?.tooLarge
                   ? t('workflowProcessTooLarge')
                   : undefined
-            : (data?.unavailable || data?.missing) && liveEntries.length > 0
-              ? t('subagentFullHistoryUnavailableLive')
+            : (dataFor?.unavailable || dataFor?.missing) && (legacyBatch || liveEntries.length > 0)
+              ? legacyBatch
+                ? dataFor?.missing
+                  ? t('workflowProcessMissing')
+                  : t('workflowProcessUnavailable')
+                : t('subagentFullHistoryUnavailableLive')
               : undefined
           : undefined;
       return {
@@ -220,9 +231,9 @@ export default function ExecTranscriptModalHost({
         status: cardState(msg.status),
         closed: !live,
         entries: full ?? liveEntries,
-        taskPrompt: data?.taskPrompt ?? msg.content?.taskPrompt,
-        summary,
-        receipt: msg.content?.receipt,
+        taskPrompt: dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt),
+        summary: legacyBatch ? undefined : summary,
+        receipt: legacyBatch ? false : msg.content?.receipt,
         notice,
       };
     }
@@ -230,19 +241,19 @@ export default function ExecTranscriptModalHost({
       title: label,
       status: state,
       closed: !live,
-      entries: data?.entries ?? [],
-      taskPrompt: data?.taskPrompt,
+      entries: dataFor?.entries ?? [],
+      taskPrompt: dataFor?.taskPrompt,
       summary: undefined,
       receipt: undefined,
-      notice: data?.missing
+      notice: dataFor?.missing
         ? t('workflowProcessMissing')
-        : data?.unavailable
+        : dataFor?.unavailable
           ? t('workflowProcessUnavailable')
-          : data?.tooLarge
+          : dataFor?.tooLarge
             ? t('workflowProcessTooLarge')
             : undefined,
     };
-  }, [msg, mine, kind, label, state, live, data, t]);
+  }, [msg, mine, kind, label, state, live, data, transcriptAgentId, t]);
   const lastShown = useRef<typeof shown>(null);
   if (shown) lastShown.current = shown;
   const view = shown ?? lastShown.current;

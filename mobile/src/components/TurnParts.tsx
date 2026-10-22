@@ -73,6 +73,8 @@ import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
 import { SubagentLivenessChip } from './SubagentLivenessChip';
 import { haptics } from '../services/haptics';
+import { TaskLegacyMembers } from './TaskLegacyMembers';
+import { legacyBadgeVisibility, taskCardTitle, taskSheetProps, taskTranscriptNotice } from './taskCardLegacy';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { Md } from './MdBody';
 import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
@@ -1752,6 +1754,15 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const stats = sub?.stats;
   // 引擎没给用量：终态卡展开区如实说明（与桌面同键同文案）；派发回执卡不挂。
   const statsMissing = !!sub && !taskView?.receipt && !active && !stats;
+  // 结果段标签：preview 来源（wait 快照只给 `<preview>`）如实标「结果预览」，
+  // 避免把截断预览当全文；全文在成员转录里。
+  const resultLabel = taskView?.receipt
+    ? t('subagentReceipt')
+    : active
+      ? t('subagentBrief')
+      : sub?.resultSource === 'preview'
+        ? t('subagentResultPreview')
+        : t('subagentResult');
   const progressLine = taskView?.progress?.line;
   const activity = taskView?.progress?.activity;
   // 子代理过程流三数组终态超阈值时未随帧（*Deferred）→ 展开时经 session.messageBody 取回。
@@ -1766,7 +1777,14 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 运行中按同一零推进退避轮询；泳道（赛马角色会话）经 useWorkflowTranscriptFetcher
   // 覆盖走 race.workflowTranscript，与 WorkflowCard 同款。
   const laneWfFetch = useWorkflowTranscriptFetcher();
-  const taskTranscriptId = sub?.transcriptIds?.[0];
+  // 旧版批量卡（一张卡聚合多个成员）：transcriptIds 长度 >1 是唯一 legacy 判据；
+  // 新拆卡每卡只有一个成员。legacy 卡不再冒认单个成员 —— 卡头显示成员名、卡身列
+  // 成员名单、抽屉按选中成员寻址（每成员自己的任务书/转录）。
+  const legacyMembers = sub?.transcriptIds ?? [];
+  const legacyBatch = legacyMembers.length > 1;
+  const [selectedMemberId, setSelectedMemberId] = useState<string | undefined>(undefined);
+  const taskTranscriptId = legacyBatch ? (selectedMemberId ?? legacyMembers[0]) : sub?.transcriptIds?.[0];
+  const badges = legacyBadgeVisibility({ legacyBatch, role: roleBadge, model: modelBadge, retry: retryBadge, execBadge });
   const [taskExec, setTaskExec] = useState<{ forId: string; data: RemoteWorkflowAgentTranscript } | null>(null);
   useEffect(() => {
     if (!sheet || !taskTranscriptId) return;
@@ -1814,19 +1832,14 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const taskExecView = taskExec && taskExec.forId === taskTranscriptId ? taskExec.data : null;
   // 完整历史非空才覆盖 live；拉取失败时不能把仍在更新的 live 窗口换成空白。
   const fullTaskEntries = taskExecView?.entries?.length ? taskExecView.entries : undefined;
-  const taskNotice = taskTranscriptId
-    ? fullTaskEntries
-      ? taskExecView?.missing
-        ? t('workflowProcessMissing')
-        : taskExecView?.unavailable
-          ? t('workflowProcessUnavailable')
-          : taskExecView?.tooLarge
-            ? t('workflowProcessTooLarge')
-            : undefined
-      : (taskExecView?.unavailable || taskExecView?.missing) && transcript.length > 0
-        ? t('subagentFullHistoryUnavailableLive')
-        : undefined
-    : undefined;
+  const taskNotice = taskTranscriptNotice({
+    hasTarget: taskTranscriptId !== undefined,
+    view: taskExecView,
+    hasFullEntries: fullTaskEntries !== undefined,
+    hasLiveEntries: transcript.length > 0,
+    legacyBatch,
+    t,
+  });
   // 任务书与卡内文本的关系（决定「任务」栏要不要、放哪）：
   //  ① 有派发任务书 → 它已以提问气泡呈现在流首，卡内同文本再渲染一遍纯属重复（KAP 的
   //     agent_call 就是这样：content.text = display.prompt）→ 不再要「任务」栏；
@@ -1845,7 +1858,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // `!receipt`：派发回执卡不回退本判据 —— 回执文案是派发 ack，不是结论。
   // 用已合并 `body` 的 `transcript`：卡内与抽屉同源，不会「抽屉抑制、卡内没抑制」。
   const summaryRedundant = !taskView?.receipt && isSummaryRedundantByTranscript(summary, transcript);
-  const hasDetail = !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt
+  const hasDetail = legacyBatch || !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt
     || taskView?.taskPromptMissing || taskView?.bgTracking === 'detached' || taskView?.bgFallbackSettled || statsMissing
     // 过程流未随帧时同样要可展开（点按取回后才有内容）。
     || taskView?.eventsDeferred || taskView?.tailDeferred || taskView?.transcriptDeferred);
@@ -1880,10 +1893,11 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
   const hasBottomContent = !!progressLine || !!activity || (open && hasDetail);
   const showSweep = active && hasBottomContent;
-  // 过程流放大入口的显隐（与下方渲染条件同源，故提为单一判据）：它决定首行要为右端
-  // 28px 热区让出多少宽度 —— 无入口时不留任何空隙（不白吃标题宽度）。
-  const hasZoom = transcript.length > 0 || !!taskView?.taskPrompt || taskView?.transcriptDeferred
-    || taskView?.eventsDeferred || taskView?.tailDeferred;
+  // 拆卡（有 runEpoch）但尚无真实 transcript id（receipt 卡或 ack 只给占位 id）：
+  // ⤢ 不得打开空抽屉；旧卡（无 runEpoch）即使只有任务书也保留放大入口（原有行为）。
+  const hasZoom = !(sub?.runEpoch !== undefined && (sub?.transcriptIds?.length ?? 0) === 0)
+    && (transcript.length > 0 || !!taskView?.taskPrompt || taskView?.transcriptDeferred
+      || taskView?.eventsDeferred || taskView?.tailDeferred);
 
   return (
     <div
@@ -1982,7 +1996,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               —— 这正是 ⤢ 上提换来的空间。 */}
           <div className={`flex min-h-5 items-center gap-1.5 ${hasZoom ? 'pr-4' : ''}`}>
             <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
-              {msg.title || t('subagentTask')}
+              {taskCardTitle({ members: legacyMembers, title: msg.title, fallbackTitle: t('subagentTask') })}
             </span>
             {failed ? (
               <span className="shrink-0 text-[11px] font-medium text-err">Failed</span>
@@ -1990,39 +2004,39 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               <span className="shrink-0 text-[11px] text-ink-faint">Canceled</span>
             ) : null}
           </div>
-          {(roleBadge || modelBadge || execBadge !== 'none' || retryBadge) && (
+          {badges.metadataRow && (
             /* 元数据行**恒为单行**（用户裁定 2026-09-24）：后台任务绝大多数没有类别徽标
                （实测全库 codex 217 / omp 150 / kimi 34 张后台卡的 agentType 全空），
                这条窄行只剩「模型 + 执行态微标」—— 一旦允许折行，微标就会被挤到第三行
                单独占一行（手机截图实证），白吃一行高度。改为模型名截断、微标与类别徽标
                恒完整可见（shrink-0）：状态指示绝不截断，长模型名才是可牺牲的那个。 */
             <div className="mt-1 flex items-center gap-1.5 font-mono text-[9.5px] text-ink-soft">
-              {roleBadge && (
+              {badges.role && (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded bg-bg-hover px-1.5 py-0.5">
-                  {roleBadge.icon} {roleBadge.label}
+                  {badges.role.icon} {badges.role.label}
                 </span>
               )}
-              {modelBadge && (
+              {badges.model && (
                 <span
                   className={'inline-flex min-w-0 shrink items-center rounded bg-bg-hover px-1.5 py-0.5'
                     + (modelInferred ? ' text-ink-faint' : '')}
                   title={modelDrift
-                    ? t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })
+                    ? t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: badges.model })
                     : modelInferred
                       ? t(inferredSource === 'configured' ? 'subagentModelConfiguredTip' : 'subagentModelInheritedTip')
                       : undefined}
                 >
                   <span className="min-w-0 truncate">
-                    {modelDrift ? `${sub?.configured} → ${modelBadge}` : modelInferred ? `≈ ${modelBadge}` : modelBadge}
+                    {modelDrift ? `${sub?.configured} → ${badges.model}` : modelInferred ? `≈ ${badges.model}` : badges.model}
                   </span>
                 </span>
               )}
-              {retryBadge && (
+              {badges.retry && (
                 <span
                   data-badge="subagent-retry"
                   className="inline-flex shrink-0 items-center whitespace-nowrap rounded bg-bg-hover px-1.5 pt-px pb-[3px] font-sans text-ink-soft"
                 >
-                  retry {retryBadge.attempt}/{retryBadge.maxRetries}
+                  retry {badges.retry.attempt}/{badges.retry.maxRetries}
                 </span>
               )}
               {execBadge !== 'none' && (
@@ -2083,6 +2097,26 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
       {/* 展开的详情面板 */}
       <Collapsible open={open && hasDetail}>
+        {legacyBatch ? (
+          <>
+            {/* 卡级诚实性说明保留（不是 last-writer 单成员字段）。 */}
+            {taskView?.bgTracking === 'detached' && (
+              <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
+            )}
+            {taskView?.bgFallbackSettled && (
+              <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
+            )}
+            <TaskLegacyMembers
+              members={legacyMembers}
+              active={active}
+              onOpen={(memberId) => {
+                setSelectedMemberId(memberId);
+                setSheet(true);
+              }}
+            />
+          </>
+        ) : (
+          <>
         {/* 「任务」栏（仅没有派发任务书气泡的旧卡需要）：排在最前 —— 它是这张卡的输入，
             不是结果。有气泡时不出此栏（同一份文本重复渲染）。 */}
         {briefOnly && !briefInBubble && (
@@ -2140,7 +2174,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             {transcript.length > 0 && summary && !briefOnly && !summaryRedundant && !receiptRowHidden && (
               <SubagentResultSummary
                 text={summary}
-                label={taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                label={resultLabel}
               />
             )}
           </div>
@@ -2198,21 +2232,30 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             {summary && !briefOnly && !receiptRowHidden && (
               <SubagentResultSummary
                 text={summary}
-                label={taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                label={resultLabel}
               />
             )}
           </div>
         )}
+          </>
+        )}
       </Collapsible>
       <SubagentTranscriptSheet
         open={sheet}
-        title={msg.title || t('subagentTask')}
-        entries={fullTaskEntries ?? transcript}
+        {...taskSheetProps({
+          members: legacyMembers,
+          selected: selectedMemberId,
+          title: msg.title,
+          fallbackTitle: t('subagentTask'),
+          cardTaskPrompt: taskView?.taskPrompt,
+          cardTaskPromptTruncated: taskView?.taskPromptTruncated,
+          summary,
+          receipt: taskView?.receipt,
+          fullEntries: fullTaskEntries,
+          liveEntries: transcript,
+          memberTaskPrompt: taskExecView?.taskPrompt,
+        })}
         taskId={msg.id}
-        taskPrompt={taskExecView?.taskPrompt ?? taskView?.taskPrompt}
-        taskPromptTruncated={taskView?.taskPromptTruncated}
-        summary={summary}
-        receipt={taskView?.receipt}
         closed={!active}
         canCancel={canCancel}
         cancelBusy={cancelBusy || cancelRequested}
