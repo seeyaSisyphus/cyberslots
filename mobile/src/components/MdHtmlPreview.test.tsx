@@ -131,6 +131,10 @@ describe('MdHtmlPreview 手机端 HTML 实时预览', () => {
     const src = scriptSrcOf(m.doc());
     expect(src).toContain("'nonce-");
     expect(src).not.toContain("'unsafe-inline'");
+    expect(m.host.textContent).toContain(label('htmlPreviewGenerating'));
+    const activityText = m.host.querySelector('.activity-text');
+    expect(activityText).not.toBeNull();
+    expect(activityText?.getAttribute('data-text')).toBe(label('htmlPreviewGenerating'));
     await m.unmount();
   });
 

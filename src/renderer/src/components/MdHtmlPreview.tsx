@@ -27,6 +27,7 @@ import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { IconButton } from './IconButton';
 import HtmlPreviewZoom from './HtmlPreviewZoom';
+import HtmlPreviewTitle from './HtmlPreviewTitle';
 
 /** 发布节流：流式每帧都在变，600ms 跟手且不打爆主进程重建。 */
 const PUBLISH_THROTTLE_MS = 600;
@@ -352,11 +353,12 @@ export default function MdHtmlPreview({
       data-kind={info.kind}
     >
       <div className="flex items-center gap-2 rounded-t-lg border border-b-0 border-line bg-bg-panel px-3 py-1">
-        <span className="min-w-0 flex-1 truncate text-[11px] leading-4 text-ink-faint">
-          {badge}
-          {streaming ? ' · ' + t('htmlPreviewGenerating') : ''}
-          {blockedExternal ? ' · ' + t('htmlPreviewBlockedExternal', { n: info.needs.externalRefs }) : ''}
-        </span>
+        <HtmlPreviewTitle
+          badge={badge}
+          streaming={streaming}
+          blockedExternal={blockedExternal}
+          blockedExternalCount={info.needs.externalRefs}
+        />
         <IconButton
           onClick={() => {
             setZoomOpen(false);

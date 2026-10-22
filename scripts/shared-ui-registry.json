@@ -50,6 +50,20 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 120 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "HtmlPreviewTitle",
+      "shared": "src/shared-ui/components/HtmlPreviewTitle.tsx",
+      "desktop": "src/renderer/src/components/HtmlPreviewTitle.tsx",
+      "mobile": "mobile/src/components/HtmlPreviewTitle.tsx",
+      "exports": ["HtmlPreviewTitle"],
+      "defaultExport": "HtmlPreviewTitle",
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入文案 + BrandSpinner（./brand）",
+        "mobile": "memo 适配器：useT 注入文案 + BrandSpinner（./BrandSpinner），并附带 font-mono 样式"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 120 },
+      "copyRunTokens": 40
     }
   ]
 }

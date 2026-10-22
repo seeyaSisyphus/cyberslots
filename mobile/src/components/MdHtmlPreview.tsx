@@ -42,6 +42,7 @@ import type { PublicSettings } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import HtmlPreviewZoom from './HtmlPreviewZoom';
 import { probeSandboxEnforced } from './htmlPreviewSandbox';
+import HtmlPreviewTitle from './HtmlPreviewTitle';
 
 /** iframe → 父窗口的量高协议标记（与 shared runtime 里的 SOURCE 常量逐字一致）。 */
 const RUNTIME_SOURCE = 'cs-preview';
@@ -405,11 +406,12 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
           className="flex items-center gap-2 rounded-t-lg border border-b-0 px-3 py-1"
           style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
         >
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-            {kindLabel}
-            {streaming ? ' · ' + t('htmlPreviewGenerating') : ''}
-            {showBlockedExternal ? ' · ' + t('htmlPreviewBlockedExternal', { n: info.needs.externalRefs }) : ''}
-          </span>
+          <HtmlPreviewTitle
+            badge={kindLabel}
+            streaming={streaming}
+            blockedExternal={showBlockedExternal}
+            blockedExternalCount={info.needs.externalRefs}
+          />
           {canZoom ? (
             <button
               type="button"

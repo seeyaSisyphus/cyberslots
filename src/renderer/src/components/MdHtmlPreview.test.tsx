@@ -156,6 +156,9 @@ describe('桌面 MdHtmlPreview：发布与沙箱契约', () => {
     expect(frame.getAttribute('src')).toBe(URL_OK);
     expect(frame.getAttribute('title')).toBe(translate('htmlPreviewDoc'));
     expect(container.textContent).toContain(translate('htmlPreviewGenerating'));
+    const activityText = container.querySelector('.activity-text');
+    expect(activityText).not.toBeNull();
+    expect(activityText?.getAttribute('data-text')).toBe(translate('htmlPreviewGenerating'));
     expect(container.textContent).toContain(translate('htmlPreviewStaticNotice'));
   });
 
@@ -166,6 +169,7 @@ describe('桌面 MdHtmlPreview：发布与沙箱契约', () => {
     await act(async () => {
       root.render(<MdHtmlPreview {...props(DOC, false)} />);
     });
+    expect(document.body.querySelector('.activity-text')).toBeNull();
     await flush();
 
     expect(publishMock).toHaveBeenCalledTimes(2);

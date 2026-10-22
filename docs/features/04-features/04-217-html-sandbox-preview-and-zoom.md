@@ -92,3 +92,23 @@
 - 设置（双端设置页可见、桌面 SSOT 投影到手机）：`settings.htmlPreviewEnabled`（默认 `true`，总开关）与 `settings.htmlPreviewExternalResources`（默认 `false`，预览默认是否允许外部资源）；链路落点为 `src/shared/types.ts`、`src/main/config/settings.ts`（DEFAULTS + migrate 收敛）、`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts`（PublicSettings 双副本）、`src/main/remote/settingsProjection.ts`、`src/main/remote/rpcHandler.ts`（布尔白名单，非法值静默忽略）。
 - 图标按钮全部无文字（`title` + `aria-label`）：预览 ⇄ 源码（Eye / Code2）、刷新、外部资源、在浏览器打开、保存/分享、放大；文案 27 个 key 双端同集（桌面 `transcript.ts` / `settings.ts`，手机 `zh.ts` / `en.ts` / `types.ts`）。
 - 验证：本功能 **9 个测试文件 / 183 例全绿**（判定器 36（含 3 项滚动条注入回归） · 手势数学 38 · 协议与台账 21 · 桌面卡 18 + 放大 19 · 手机卡 16 + 放大 19 · 设置投影 12 + RPC 校验 4）；`npm run typecheck`（node + web，含 `hooks-guard` / `check-reuse`）0 错、`mobile tsc` 0 错、全量 `npx vitest run` 通过；Electron 真实主进程 E2E（协议 + 响应头 CSP + 子帧导航闸）与真实 Chromium 探针（srcdoc 沙箱语义、画布符号语义）通过；手机端对「y 取反 / 交互 iframe 撑回整页 / 忽略已拖动标记」做过**变异验证**，三种反向改动均立刻让对应用例变红。
+
+---
+
+## 8. HTML 生成中顶栏在途指示动效与跨端表现层下沉（2026-10-22 追加，属功能优化与视觉体验收口）
+
+- **背景与痛点**：用户实操拍照反馈「html生成中，怎么设计更明显一点呢」。排查确认：顶栏左侧状态原以 11px 次级弱灰（`text-ink-faint`）的普通字符串拼接 `HTML 文档 · 生成中` 展示，首帧一旦渲染出架构图与大标题，用户视线完全被正文吞没；且中央加载 Spinner 仅在首帧前挂载（`!loaded`），一旦 iframe 出图后 Spinner 即刻卸载，导致长达数十秒的流式追加期间卡片整体没有任何动态在途指示，极易给用户造成“已经生成完毕”的错觉。属**功能优化与视觉体验收口**。
+- **① 视觉与交互重塑（双端同构）**：
+  - **完成/静态态**：保持中性克制呈现：`HTML 文档`（或 `HTML 片段`）；
+  - **流式在途态（`streaming === true`）**：以间隔符 `·` 隔开，紧跟 11px 金色 AI 三星芒 Loading（`BrandSpinner`，三颗星芒 1.2s 错峰脉冲轮闪），紧接着衔接与 Agent 正文 Thinking 同款的双层中性墨流光（`.activity-text font-medium` + `data-text="生成中"`，底层实色保 LCD 抗锯齿，高光层沿 X 轴缓动扫光）；
+  - **终态平滑收尾**：流式围栏闭合瞬间（`streaming: false`），Loading 与流光自动卸载，不留任何残影与几何抖动。
+- **② 跨端表现层下沉与契约 455 架构保障**：
+  - 严格恪守契约 455，将标题在途状态抽象下沉为跨端纯表现组件 `src/shared-ui/components/HtmlPreviewTitle.tsx`，零平台依赖、零 i18n 侵入；
+  - 在 `scripts/shared-ui-registry.json` 中完成登记，并通过 `check-reuse.mjs` 的 R7 门禁（纯净性、依赖方向、包装器预算与 parity）严格守卫；
+  - 桌面端（`src/renderer/src/components/HtmlPreviewTitle.tsx`）与移动端（`mobile/src/components/HtmlPreviewTitle.tsx`）作为 memo 适配器，分别注入端内 `useT()` 文案与端内自有 `BrandSpinner`（移动端追加 `font-mono`）；
+  - 桌面端 `src/renderer/src/components/MdHtmlPreview.tsx` 与移动端 `mobile/src/components/MdHtmlPreview.tsx` 统一接入该共享组件。
+- **③ 验证**：
+  - `node scripts/check-reuse.mjs` 门禁自检通过（R7 共享表现层 5 个在册+接线，0 违规）；
+  - 定向单元测试 `src/shared-ui/components/HtmlPreviewTitle.test.tsx`、`src/renderer/src/components/MdHtmlPreview.test.tsx`、`src/renderer/src/components/MdCodeBlock.test.tsx`、`mobile/src/components/MdHtmlPreview.test.tsx` **4 文件 / 58 例全绿**；
+  - 补齐流式态下 `.activity-text`、`data-text` 以及终态流光卸载的断言；
+  - `npm run scope:check` 0 越界通过。
