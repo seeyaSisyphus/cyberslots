@@ -1,0 +1,36 @@
+# Bug Pattern Registry（活跃模式）
+
+> 默认只读本文件；详情按需打开同目录 `<ID>.md`。维护规则见 `README.md`。
+> 活跃上限 30 行；Top 5 高频置顶（是下方活跃表的投影，更新次数时两处同步）；90 天未复发移入归档区。
+
+## Top 5 高频
+
+| ID | 症状 | 次数 | 域 | 修复模式 |
+|---|---|---|---|---|
+| BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 |
+| BP-ENG-001 | 合成 toolCallId 用局部计数器/墙钟，跨适配器代并进历史旧卡 | 1 | engine | 一律 `toolCard.syntheticCardId(randomUUID)` |
+| BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` |
+| BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） |
+| BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | ui | Hook 顶层无条件执行 + `hooks-guard` |
+
+## 活跃模式
+
+| ID | 症状（≤40字） | 次数 | 域 | 修复模式（≤60字） | 状态 | 最后出现 |
+|---|---|---|---|---|---|---|
+| BP-ENG-001 | 合成 toolCallId 用局部计数器/墙钟，跨适配器代并进历史旧卡 | 1 | engine | 一律 `toolCard.syntheticCardId(randomUUID)` | ✅ R6 守卫 | 2026-10-02 |
+| BP-ENG-002 | 引擎累计用量字段被按帧重置/错差分，token 整块蒸发 | 1 | engine | 按帧差分 + 回合起跑快照记账 | ✅ 契约 218/426 | 2026-10-22 |
+| BP-ENG-003 | stdio 行缓冲无上限/溢出策略漂移，畸形流撑爆堆或丢帧 | 1 | engine | 统一 `stdioLines` 行帧器 + 溢出审计 | ✅ 单测锚点 | 2026-10-22 |
+| BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
+| BP-RACE-002 | 墙钟敏感断言在负载下随机假红，CI 红得没有信息量 | 1 | race | 假时钟 `vi.setSystemTime` + 确定性推进 | ✅ 单测锚点 | 2026-10-22 |
+| BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
+| BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | ui | Hook 顶层无条件执行 + `hooks-guard` | ✅ 静态守卫 | 2026-08-27 |
+| BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-10-22 |
+| BP-UI-002 | 文件选择器 accept 用扩展名 token，`.ts`→video/mp2t 触发 Android 相册 | 1 | ui | accept 只列 MIME（共享表 + `text/*` 兜底），禁扩展名 token | ✅ 单测锚点 | 2026-10-22 |
+
+## 归档
+
+> 90 天未复发时从「活跃模式」移入此处；默认不加载。
+
+| ID | 症状 | 次数 | 归档日期 | 备注 |
+|---|---|---|---|---|
+| — | — | — | — | — |
