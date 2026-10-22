@@ -200,6 +200,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 450. 能力判定具名谓词单一真源契约
 461. dsh 会话日志的受保护系统头契约
 463. 批量子代理派发按成员拆卡契约
+465. 引擎适配器的非图片附件兜底契约
 
 ### 会话 / 消息库 / 用量与费用 → [`docs/agents/session.md`](docs/agents/session.md)
 16. 微型辅助状态指示与垂直留白压缩
@@ -302,6 +303,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 406. 跨端画面观测的 computer 源平台门禁必须与 computer use 平台能力单一真源同源契约
 410. 文件夹选择器「起始位置」单一真源与平台默认契约
 449. 远程子系统装配失败不得阻断桌面启动契约
+464. 手机端附件跨端单一真源与队列三字段透传契约
 
 ### 工作区 / Worktree / Git → [`docs/agents/worktree.md`](docs/agents/worktree.md)
 47. 普通对话与工作区会话元信息分流与防内部临时路径暴露
@@ -448,6 +450,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 445. 桌面浮层 airspace 统一契约
 453. 工具卡主体保真与活动组文件计数契约
 460. 渲染期粘尾开栏拆分契约
+465. 子代理执行过程放大入口图标同构契约
 
 ### 工程流程 / 门禁 / 测试 → [`docs/agents/process.md`](docs/agents/process.md)
 4. 滚动守卫与等高骨架
