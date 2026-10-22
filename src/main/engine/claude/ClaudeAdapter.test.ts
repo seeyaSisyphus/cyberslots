@@ -3918,13 +3918,36 @@ describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点�
     }
   });
 
-  it('★ 挂账超宽限窗口即作废：绝不无限期吞帧', async () => {
+  it('★ 冷启动慢回执（兜底超时后 90s 才到）仍在宽限内被吞：不落「0s」幽灵行', async () => {
+    // 2026-10-20 会话 66fc3856 turn 6（omp-rpc → claude 原生交接后的首回合）：CLI 冷启动
+    // 消化 3.3MB 合成交接 transcript，约 70s 不读 stdin，`/effort` 回执在 8s 兜底超时后
+    // 62.1s 才到 —— 旧 60s 窗口刚过、挂账已 prune ⇒ 漏吞落出 durationMs:29 的幽灵统计行
+    // （界面「0s」/ API 调用次数 ≈1）。窗口放宽到 10min 后这一帧必须仍被吞。
+    const { adapter, c, events } = makeInternalCmdAdapter();
+    c.promptActive = true;
+    c.turnId = 6;
+    c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
+    // 挂账已 90s：超旧 60s 窗口，仍在新 10min 上限内。
+    c.staleInternalResults.push(Date.now() - 90_000);
+    c.handleLine(line({
+      type: 'result', subtype: 'success', is_error: false, num_turns: 0, duration_ms: 29,
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      modelUsage: { 'wb/g:deepseek-flash[1M]': { inputTokens: 9_100_000, outputTokens: 120_000, cacheReadInputTokens: 8_900_000, cacheCreationInputTokens: 0 } },
+      result: 'Set effort level to max',
+    }));
+    expect(turnEnded(events)).toHaveLength(0); // 回退到 60s 窗口：这里冒出幽灵 turn_end
+    expect(c.promptActive).toBe(true);         // 真回合不受影响，继续跑
+    expect(c.staleInternalResults).toHaveLength(0); // 挂账按序消费
+    await adapter.dispose();
+  });
+
+  it('★ 挂账超宽限窗口即作废：绝不无限期吞帧（10min 窗口外）', async () => {
     const { adapter, c, events } = makeInternalCmdAdapter();
     c.promptActive = true;
     c.turnId = 5;
     c.turnDone = () => { c.turnDone = undefined; c.promptActive = false; };
-    // 伪造一条早已超窗的挂账（宽限 60s）。
-    c.staleInternalResults.push(Date.now() - 61_000);
+    // 伪造一条早已超窗的挂账（宽限 10min，2026-10-20 由 60s 放宽）。
+    c.staleInternalResults.push(Date.now() - 600_001);
     c.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     expect(turnEnded(events)).toHaveLength(1); // 超窗 ⇒ 不吞
     expect(c.staleInternalResults).toHaveLength(0); // 且已淘汰

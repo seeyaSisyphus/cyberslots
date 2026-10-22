@@ -197,8 +197,14 @@ const RESUME_USAGE_TIMEOUT_MS = 8_000;
 const INTERNAL_COMMAND_TIMEOUT_MS = 8_000;
 /** 上述兜底超时后，迟到回执的**吞帧宽限窗口**：窗口内、且帧签名确证为本地命令
  *  结果的 result 一律吞掉，绝不当作回合收尾（否则产出无 usage 的幽灵统计行）。
- *  超窗即作废，绝不无限期吞帧。 */
-const INTERNAL_COMMAND_STALE_GRACE_MS = 60_000;
+ *  取 10 分钟（2026-10-20 由 60s 放宽）：CLI 冷启动/大历史 resume 可能远超 60s 不读
+ *  stdin —— 实测会话 66fc3856 turn 6（omp-rpc → claude 原生交接后的首回合），CLI 消化
+ *  3.3MB 合成交接 transcript 约 70s，`/effort` 回执在 8s 兜底超时后 **62.1s** 才到，
+ *  刚越过 60s 窗口 ⇒ 挂账已被 prune ⇒ 漏吞落出 `durationMs:29` 的幽灵统计行（界面
+ *  「0s」）。放宽不增加误吞风险：CLI 按 FIFO 消费队列，迟到回执必然先于真回合的模型
+ *  产出到达，而吞帧签名（非 error + `num_turns=0` + usage 四桶全零 + 本回合零活动）
+ *  结构上排除真回合。窗口**有界**（绝不无限期吞帧），超窗照旧作废。 */
+const INTERNAL_COMMAND_STALE_GRACE_MS = 600_000;
 /** 迟到本地命令回执的挂账上界（防引擎既不回执也不结束时无界增长）。 */
 const MAX_STALE_INTERNAL_RESULTS = 4;
 
