@@ -539,6 +539,20 @@ const CARD_STATUS_CLASS: Record<WorkflowStatusTone, string> = {
   neutral: 'text-ink-faint',
 };
 
+/** 查找消息滚动容器：优先 `[data-session-scroll]`（手机主消息流稳定标记），
+ *  大窗 / 抽屉等非主消息流场景回退向上找 `overflow-y: auto|scroll` 的祖先。 */
+function findScrollContainer(target: HTMLElement): HTMLElement | null {
+  const marked = target.closest<HTMLElement>('[data-session-scroll]');
+  if (marked) return marked;
+  let el = target.parentElement;
+  while (el) {
+    const overflowY = getComputedStyle(el).overflowY;
+    if (overflowY === 'auto' || overflowY === 'scroll') return el;
+    el = el.parentElement;
+  }
+  return null;
+}
+
 /** 动态工作流聚合卡（桌面 WorkflowCard 手机口径）：一次 Workflow 工具调用下的大量子代理
  *  按 phase 分组展示，不拆成几十张 TaskCard。数据经主进程 toRemoteWorkflowView 投影
  *  （契约 76：投影不得剥离，否则手机端把工作流降级成一行普通工具明细）。 */
@@ -577,6 +591,22 @@ export function WorkflowCard({
   // 说明揭示态：**瞬态 UI 用本地态**（与展开偏好相反 —— 那是跨卸载要保留的用户选择，故进
   // 共享 store；说明是「看一眼就关」的浮层，契约 306「瞬态 UI 反馈禁持久化」同精神）。
   const [descOpen, setDescOpen] = useState(false);
+  // 卡内就地展开的「贴底同帧补偿」：说明条 / 阶段行 / 失败原因都在卡头与下方正文
+  // 之间插入内容，DOM 增高会把最底下的 job_output 顶出视口；贴底跟随的 ResizeObserver
+  // 虽会补底，但离底兜底走 rAF、贴底判定要等 scroll 事件，中间帧已被绘制成
+  // 「先下坠、再上移」。点击瞬间记下「当时贴底」与旧 scrollHeight，
+  // `useLayoutEffect` 在 DOM 提交后、绘制前补回**高度差**（不是绝对底部 —— 绝对底部
+  // 会把贴底误判放大成强制跳底），中间态不绘制（契约 201 同精神）。
+  const scrollPinRef = useRef<{ container: HTMLElement; scrollHeight: number } | null>(null);
+  const rememberScrollPin = (target: HTMLElement): void => {
+    const container = findScrollContainer(target);
+    if (!container) {
+      scrollPinRef.current = null;
+      return;
+    }
+    const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 80;
+    scrollPinRef.current = atBottom ? { container, scrollHeight: container.scrollHeight } : null;
+  };
   const wf = msg.workflow;
   // 在途判据与状态语义一律走共享访问器：端内再写一份三元就是 failed 在两端变成
   // 「转圈」与「已完成」两种结论的根因（契约 202/206）。
@@ -621,6 +651,17 @@ export function WorkflowCard({
   // 箭头 / aria-expanded 必须反映**此刻真正生效的展开态**：失败原因与 step 列表是两个
   // 不同的可见性来源，各写一份就会出现「箭头朝下但内容是收起的」。
   const headerExpanded = isWorkflowHeaderExpanded(cardState, failure.headerIntent);
+  // 卡内就地展开的贴底同帧补偿（配合 `scrollPinRef`）：DOM 已提交、尚未绘制时把
+  // **内容增高量**补进 scrollTop，下方 job_output 保持原位 —— 杜绝「先下坠再回弹」的
+  // 中间帧。只补偿点击前真实贴底的场景；离底阅读由 SessionPage 的视口锚点兜底，
+  // 这里再写会与它叠成双补偿。依赖 `cardState` 覆盖阶段 / 子代理 / 原因的展开。
+  useLayoutEffect(() => {
+    const pin = scrollPinRef.current;
+    scrollPinRef.current = null; // 一次性消费：流式更新与用户滚动不得复用
+    if (!pin || !pin.container.isConnected) return;
+    const delta = pin.container.scrollHeight - pin.scrollHeight;
+    if (delta !== 0) pin.container.scrollTop += delta;
+  }, [descOpen, cardState]);
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
   const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
@@ -766,9 +807,12 @@ export function WorkflowCard({
           type="button"
           data-workflow-header="1"
           disabled={!collapsible || failure.headerIntent === 'none'}
-          onClick={() => {
+          onClick={(e) => {
             // 禁用的卡头不再发触觉：没有可兑现的意图却震动一下，等于告诉用户「有反应」。
             if (!collapsible || failure.headerIntent === 'none') return;
+
+            rememberScrollPin(e.currentTarget);
+
             haptics.impact('light');
             toggleWorkflowCardHeader(cardKey, failure.headerIntent);
           }}
@@ -852,7 +896,9 @@ export function WorkflowCard({
             aria-label={t('workflowDescLabel')}
             aria-expanded={descOpen}
             aria-controls={wfDescId}
-            onClick={() => {
+            onClick={(e) => {
+              rememberScrollPin(e.currentTarget);
+
               haptics.impact('light');
               setDescOpen((v) => !v);
             }}
@@ -870,7 +916,9 @@ export function WorkflowCard({
             type="button"
             data-workflow-header-arrow="1"
             data-expanded={headerExpanded}
-            onClick={() => {
+            onClick={(e) => {
+              rememberScrollPin(e.currentTarget);
+
               haptics.impact('light');
               toggleWorkflowCardHeader(cardKey, failure.headerIntent);
             }}
@@ -899,7 +947,9 @@ export function WorkflowCard({
                   type="button"
                   aria-expanded={cardState.reasonOpen}
                   aria-controls={wfFailureId}
-                  onClick={() => {
+                  onClick={(e) => {
+                    rememberScrollPin(e.currentTarget);
+
                     haptics.impact('light');
                     toggleWorkflowCardHeader(cardKey, 'reason');
                   }}
@@ -1026,7 +1076,8 @@ export function WorkflowCard({
                   在途信号完全收敛于右侧胶囊（BrandSpinner 动效 + 计数），折叠态一目了然且版面通透克制。 */}
               <button
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  rememberScrollPin(e.currentTarget);
                   haptics.impact('light');
                   toggleWorkflowPhase(cardKey, phase.title);
                 }}
@@ -1105,8 +1156,9 @@ export function WorkflowCard({
                       <div className="relative flex items-stretch rounded-lg transition-colors hover:bg-bg-hover/60">
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={(e) => {
                             if (!expandable) return;
+                            rememberScrollPin(e.currentTarget);
                             haptics.impact('light');
                             setWorkflowAgentOpen(cardKey, agent.id, !agentOpen[agent.id]);
                           }}

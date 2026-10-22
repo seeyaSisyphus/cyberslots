@@ -582,11 +582,13 @@ describe('手机端动态工作流卡接线', () => {
     expect(host.textContent, '再点必须收起').not.toContain('WF_DESC_TEXT');
   });
 
-  it('★ 点 ⓘ 展开说明：原地下推展开说明条，滚动位置保持原位不强行跳底', async () => {
-    // 用户真机报障：点击 ⓘ 图标时滚动位置被往下拉到底部，期望原地下推展开说明行。
-    // 钉住：展开说明后 scrollTop 必须保持在原位，绝不强行将视口拖到底部。
+  /** 说明展开的滚动契约（用户 2026-10-22 报障：展开说明把最底下 job_output 顶出视口、
+   *  再被贴底跟随拉回，观感「快速往下又往上」）。
+   *  贴底态：同帧把内容增高量补进 scrollTop（= 仍贴底），下方内容零位移、无中间帧；
+   *  离底态：一律不写滚动位置（既不被拽回底部，也不与 SessionPage 视口锚点叠成双补偿）。 */
+  const mountDescScroll = async (initialScrollTop: number): Promise<{ getTop: () => number }> => {
     host.setAttribute('data-session-scroll', '');
-    let scrollTop = 800;
+    let scrollTop = initialScrollTop;
     Object.defineProperty(host, 'clientHeight', { configurable: true, value: 600 });
     Object.defineProperty(host, 'scrollHeight', {
       configurable: true,
@@ -603,21 +605,37 @@ describe('手机端动态工作流卡接线', () => {
       ...WF,
       id: 'm-wf-desc-scroll',
       title: 'desc-scroll-test',
-      workflow: {
-        ...WF.workflow!,
-        description: 'WF_DESC_SCROLL 说明',
-      },
+      workflow: { ...WF.workflow!, description: 'WF_DESC_SCROLL 说明' },
     };
     root = createRoot(host);
     await act(async () => root.render(<ToolStandalone msg={msg} />));
-    expect(scrollTop, '初始位置').toBe(800);
+    return { getTop: () => scrollTop };
+  };
+
+  it('★ 贴底点 ⓘ：同帧补到新底部（job_output 不被顶出视口、不被二次拉回）', async () => {
+    // 初始 scrollTop 800 + clientHeight 600 = scrollHeight 1400 ⇒ 恰好贴底。
+    const { getTop } = await mountDescScroll(800);
+    expect(getTop(), '初始位置').toBe(800);
     const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
     await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(host.textContent).toContain('WF_DESC_SCROLL');
-    expect(scrollTop, '说明展开后必须原地下推，滚动位置保持原位不强行跳底').toBe(800);
-    // 再次点击收起，滚动位置同样保持原位
+    // 内容增高 100 ⇒ scrollTop 同帧跟到 900（仍是底部）：不产生「先下坠再回弹」的中间帧。
+    expect(getTop(), '贴底态展开说明必须同帧补底').toBe(900);
+    // 收起（内容回缩）同样保持贴底，不得被钳到中途。
     await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(scrollTop, '说明收起后滚动位置保持原位').toBe(800);
+    expect(host.textContent).not.toContain('WF_DESC_SCROLL');
+    expect(getTop(), '贴底态收起说明必须回到底部').toBe(800);
+  });
+
+  it('★ 离底点 ⓘ：绝不把视口拽到底部', async () => {
+    // 初始距底 400px（1400 - 400 - 600），属离底阅读。
+    const { getTop } = await mountDescScroll(400);
+    const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
+    await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(host.textContent).toContain('WF_DESC_SCROLL');
+    expect(getTop(), '离底展开说明不得写滚动位置').toBe(400);
+    await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(getTop(), '离底收起说明不得写滚动位置').toBe(400);
   });
 
   it('★ 只有说明、零读数：不产出那条「只剩一个 ⓘ」的空统计行（用户 2026-10-12 报障 · 桌面同构）', async () => {

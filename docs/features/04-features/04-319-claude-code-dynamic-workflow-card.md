@@ -676,6 +676,8 @@ cd mobile && npm run dev
 
 # 4.319.12 Workflow 卡说明展开贴底同帧补偿（ⓘ 揭示不再产生「job_output 下坠 → 整页上移」双跳 · 双端同构）
 
+> ⚠️ **2026-10-22 更正（以最新代码为准）**：本节描述的 `rememberDescScrollPin` + `scrollTop = scrollHeight` 补偿**已不在代码中** —— 桌面端 2026-10-21 因「绝对写底部在贴底误判时会强制跳底」整体删除（回归纯 CSS 原地下推），手机端从未落地。现行实现是 §4.319.16 的**高度差补偿**（贴底才补、离底零写入），本节仅作历史决策记录保留。
+
 ## 1. 背景与诉求
 
 用户附手机端 Workflow 卡截图报障：「workflow 卡的 info 按钮，点击后会展开 info 段。但是展开的过程，会先把最底下的 job_output 顶到视窗下，然后页面再上移，job_output 回到原位。观感就是页面往下又往上，体验不好」。
@@ -925,3 +927,56 @@ cd mobile && npm run dev
 1. 桌面端打开包含工作流（Workflow）的会话，悬停某个子代理成员行，展开箭头左侧浮现的图标为双向展开放大箭头（`Maximize2`），而非文件图标。
 2. 点击子代理成员行展开卡片，卡片底部「查看执行过程」按钮左侧图标为双向展开放大箭头（`Maximize2`），右侧文案纯净、不再挂多余文字 `⤢`。
 3. 点击两处图标均能正常打开全屏执行过程转录大窗。
+---
+
+# 4.319.16 手机端 Workflow 卡就地展开的贴底同帧补偿（说明 / 阶段 / 子代理 / 失败原因六处入口 · 补高度差而非绝对底部 · 契约 467）
+
+## 1. 背景与诉求
+
+用户附手机端截图报障：「workflow 已折叠卡，对话正在输出时，点击展开 workflow 或者点击 workflow 的 info 图标，会把内容往下顶，最底下最新输出的 `job_output` 往下顶到视野下面，然后好像被自动贴底又拉回来了，`job_output` 又上滑回到底部，导致整个画面又上滑。观感就是快速往下又往上，体验不好」。
+
+## 2. 判据结论
+
+属**功能设计遗漏补齐（交互体验收口）**：§4.319.12 只规划了说明按需揭示的显隐，未规划「卡内就地展开」与贴底跟随的帧内协作。核对最新代码后确认两件事：
+
+- **手机端从未落地过补偿** —— `mobile/src/components/TurnParts.tsx` 的 `WorkflowCard` 六处就地展开（卡头折叠、ⓘ 说明、卡头箭头、失败原因、阶段行、子代理行）都只翻转状态、不写滚动位置。
+- **桌面端那版补偿已被整体删除（2026-10-21）** —— 它写的是绝对底部 `scrollTop = scrollHeight`，在贴底判据误命中（初始内容差本就 ≤ 80px 的容器）时会把离底阅读强行拽到底，因此本次**不回收旧写法**。
+
+失效链：点击 → 卡内插入内容 → `scrollHeight` 变大 → 下方 `job_output` 被顶出视口（这一帧被绘制）→ 贴底 `ResizeObserver`（或离底兜底的 `holdViewAnchor`，走 rAF）下一拍补底 → 视口上移。两帧合起来就是用户看到的「快速往下又往上」。
+
+## 3. 落地细节
+
+### 3.1 点击瞬间采样（`rememberScrollPin`）
+- 容器定位：优先 `[data-session-scroll]`（`SessionPage` 消息流稳定标记）；大窗 / 抽屉等非主消息流场景回退**向上找计算样式** `overflow-y: auto | scroll` 的祖先。
+- 贴底判据：`scrollHeight - scrollTop - clientHeight <= 80`（与贴底跟随同口径）。只有贴底才保留补偿目标，并记下**当时的 `scrollHeight`**。
+
+### 3.2 绘制前补高度差
+- `useLayoutEffect([descOpen, cardState])` 在 DOM 提交后、浏览器绘制前执行 `scrollTop += (新 scrollHeight − 旧 scrollHeight)`。
+- 贴底态下该式等价于「仍在底部」：下方内容零位移，`ResizeObserver` 随后读到已贴底、不再二次移动。
+- **严禁改回绝对底部写法**：高度差是位移量口径，贴底误判时最多多滚一个 delta，不会把离底阅读拽到底。
+- 补偿一次性消费（`scrollPinRef.current = null`）+ `isConnected` 守卫，流式更新与切会话不重复触发。
+- 依赖 `cardState` 而非单一布尔：阶段 / 子代理 / 失败原因三者的开合都在同一份共享展开态里，一处改漏就会出现「某些入口仍双跳」的分叉。
+
+### 3.3 离底零写入
+- 非贴底时 `rememberScrollPin` 直接置空：既不被拽回底部，也不与 `SessionPage` 的视口锚点兜底叠成双补偿（锚点走视口坐标、天然幂等，见契约 201）。
+
+## 4. 关键文件与改动
+
+| 文件 | 改动 |
+|---|---|
+| `mobile/src/components/TurnParts.tsx` | 新增模块级 `findScrollContainer`；`WorkflowCard` 内新增 `scrollPinRef` / `rememberScrollPin` 与 `useLayoutEffect` 同帧补偿；六处展开入口接入采样 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 原「不强行跳底」用例按新契约重写为两例（贴底补底 / 离底零写入） |
+
+## 5. 验证
+
+- `npx vitest run mobile/src/components/TurnParts.workflowCard.test.tsx`：**31 例全绿**。新增/重写两例：
+  - 贴底（`scrollTop 800 + clientHeight 600 = scrollHeight 1400`）：展开说明后 `scrollTop` 同帧跟到 **900**（内容增高 100），收起回 **800**。
+  - 离底（距底 400px）：展开与收起后 `scrollTop` 恒为 **400**，绝不写滚动位置。
+- `npm run typecheck:mobile` 通过。
+- 按契约 417 未跑全量。
+
+## 6. 待用户实测
+
+1. 手机端流式输出、消息列表贴底时，点 workflow 卡的展开箭头 / ⓘ / 阶段行：最底下 `job_output` 不位移，无「先下坠再上移」。
+2. 上滑离开底部后同样点击：说明与阶段只就地展开 / 收起，视口不被拽回底部。
+3. 桌面端行为不变（沿用 2026-10-21「纯 CSS 原地下推」裁定，本次未改）。
