@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-10-22 追加（omp 批量 task 派发按成员拆卡 —— 一次派发 N 个子代理 = N 张独立子代理卡 · 父派发卡不呈现 · 逐成员任务书/模型/进度/转录/结果/停止 · rail 与正文 1:1，功能设计遗漏补齐，新增契约 463，详见 [index.md](index.md) 与 [04-features/04-218-subagent-execution-process-transcript-and-zoom.md](04-features/04-218-subagent-execution-process-transcript-and-zoom.md) 同日条目）**：用户报障「这个对话正文只显示一个 subagent，为何后台任务显示两个」，随后裁决「批量派发应显示成多个子代理卡，派发行本身没意义」。根因是 omp 实时适配器按 `parentToolCallId` 把同一次 `task` 的多个成员聚合成一张卡，而 IR（`ompCodec` 明确「IR 里没有『同一次 fanout』这个事实」）与 rail 的单位都是单个子代理 —— 卡级 `title` / `progress.line` / `content.text` / `taskPrompt` / `stats` 全为 last-writer-wins。
+> - **① 拆卡与卡号（`src/main/engine/omp/OmpAdapter.ts`）** —— `args.tasks.length > 1` 进拆卡路径，卡号取稳定槽位键 `subagent-card:<parent>:<slot>`；start 只建视图并立即发每成员 receipt 卡，父派发卡整帧抑制；ack `details.progress[]` 按 index 认领并升级，占位 id 不写 `transcriptIds`；`N === 1` 保持原路径。
+> - **② 逐成员结果** —— `<output>` / `<preview>` / `<merge-summary>` 与 `duration` 解析；`details.jobs/results` 只回填不结算 rail；空正文终态信封也收卡；同名再派发用区间重叠 ∨ 时长+elapsed 双判据（歧义如实记录，选择拒绝）。
+> - **③ 重试代际** —— `rebuildView` 释放终态守卫、重置 run 元数据、`runEpoch++`；`@shared/messageFold` 按 runEpoch 重置旧转录/正文/进度/用量并保活 stats/model。
+> - **④ 双端与旧卡** —— receipt/占位 id 卡不显示 ⤢；preview 标「结果预览」；旧批量卡（`transcriptIds.length > 1`）按成员名单回退、按成员抽屉，非主成员派生 `<agentId>.jsonl`；手机端派生值收口到 `taskCardLegacy.ts`；不迁移历史消息。
+> - **验证** —— `typecheck` 三配置 + hooks/airspace/reuse/ui 门禁通过；定向 16 文件 549 例全绿；实机 smoke R6 两次通过（两张成员卡、父卡零出现、rail 1:1）；按契约 417 未跑全量；`arch-budget-guard` 仍红（正名批次 + TurnParts 净增，合并期统一基线）。**待用户实测**：真机派发两个 scout、成员单独停止、旧批量卡名单。
+> 最后更新：2026-10-22（omp 批量 task 派发按成员拆卡：稳定槽位卡号 + 父派发卡抑制 + 逐成员任务书/结果/转录/停止 + runEpoch 重试代际 + rail 与正文 1:1 + 旧批量卡成员名单回退，契约 463）
+
 > 🆕 **2026-10-21 追加（dsh 跨引擎交接会话恢复砖化修复 —— 合成产物补受保护空 system 头 · 引擎写入面与格式校验器同源，功能设计遗漏补齐，新增契约 461，详见 [index.md](index.md) 与 [04-features/04-47-dsh-engine.md](04-features/04-47-dsh-engine.md) 同日条目）**：用户报障「这个对话怎么报错」——某个 omp→dsh 跨引擎交接来的会话每次打开 / 发送都报 `会话启动失败：dsh 会话状态探测失败：gateway/internal: Session projection read failed；为避免误建新会话，本次未继续`。根因是 codec 合成的 dsh 日志没有 `system/message` 头，引擎恢复后首个 live step 追加自己的系统提示，落在已非空 surface 上被格式校验器判非法 → 日志永久 corrupt、冷读恒 `gateway/internal`，而探针按契约拒绝把「读不到」当「不存在」。属功能设计遗漏：旧结论只论证了「注记不能走 system/message」，漏了「没有头时引擎会自己追加，那条追加非法」。
 > - **① 交接产物补头（`src/main/engine/codec/dshCodec.ts`）** —— turn1/step1 的 `step/start` 后惰性写**恰好一条**空 `system/message`（`content:[]`、v3 `plugin` source，v3→v4 改写成 `system-prompt`）；覆盖 user / assistant 打头、注记与工具回合全部路径；空历史仍不产帧，注记仍走 `user/message`。
 > - **② 写入面与格式校验器同源（deepseek-harness `packages/core/session/src/surface.ts`）** —— 新增 `assertSystemHeadAdmission`，append / replace 同规则：surface 非空且 node0 不是 `system/message` 即拒绝，非法 append 不再能写进日志。

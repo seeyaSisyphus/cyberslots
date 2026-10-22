@@ -832,4 +832,32 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - `OmpRpcAdapter.test.ts`（取消 true/false + 批量部分终止）、`SessionManager.cancelSubagents.test.ts`（去重 / no-op / 失败隔离 / 无通道拒绝）、`WorkflowCard.execModal.test.tsx`（桌面按钮显隐 + busy + no-op / 部分 toast）、`mobile/src/components/TurnParts.taskCancel.test.tsx`（手机同构）全绿；定向 21 文件 / 292 例通过；`npm run typecheck` 三配置 + 全部门禁通过。
 - **待用户实测**：后台子代理卡点 ⤢ → header「停止」→ 变「停止中…」→ 引擎终态帧到达后卡收 canceled、用量仍入账；前台 / 终态卡无按钮；批量 3 个成员先完成 1 个时卡保持运行中、停止按钮仍在。
 
+## 22. omp 批量 task 派发按成员拆卡（2026-10-22，功能设计遗漏补齐，新增契约 463）
+
+### 22.1 根因（功能设计遗漏：卡的单位选了「派发调用」，而 IR 与 rail 的单位都是「子代理」）
+
+用户报障「这个对话正文只显示一个 subagent，为何后台任务显示两个」。核对真实会话（消息库卡片 `transcriptIds` 两个成员、引擎会话 JSONL 里同一次 `task` 调用 `arguments.tasks` 两个槽位）确认：omp RPC 的批量 `task` 一次派发 N 个子代理，而实时适配器按 `parentToolCallId` 把它们聚合进**一张卡**（`cardId = parentToolCallId`）。卡级 `title` / `progress.line` / `content.text` / `taskPrompt` / `stats` / `model` 全部是 last-writer-wins，于是正文冒认第一个成员、进度显示另一个成员的行、结果只留最后一个成员；第二个成员的执行过程在正文里没有任何入口（`transcriptIds[0]` 之外只能靠 rail）。而 codec 的 IR 明确写着「一次 fanout 多个子代理，IR 里没有『同一次 fanout』这个事实」，claude / codex 等引擎本来就是一子代理一卡 —— 属功能设计遗漏，非数据错乱。
+
+用户裁决：**一次批量派发应显示成多个子代理卡，派发行本身没有展示价值**（隐藏父派发卡）。
+
+### 22.2 改法
+
+- **拆卡判定与卡号**（`src/main/engine/omp/OmpAdapter.ts`）—— `tool_execution_start` 的 `toolName === 'task'` 且 `args.tasks.length > 1` 时进入拆卡路径：每槽位一张卡，卡号取**稳定槽位键** `subagent-card:<parentToolCallId>:<slotIndex>`（引擎侧 id 只作寻址/取消/rail 键，模型自选 name 可重复）。`N === 1` 与前台/无 `tasks` 形态保持原父卡路径。
+- **父卡抑制与发卡时序** —— start 只建视图并立即发每成员 receipt 卡（`in_progress` + `receipt`，不写 `ids` / `transcriptIds`），父派发卡整帧抑制；`tool_execution_end` 的 `details.progress[]` 按 `index` 认领成员、adopt 引擎 id、回填角色/模型/统计并升级为运行态；`details.async.state === 'running'` 才置 `detached`。占位 id（`slot:<i>`）不得写进 `transcriptIds`，卡头也不回落合成卡号。
+- **逐成员结果回填** —— `<task-result>` 信封支持 `<output>` / `<preview full-output=…>` / `<merge-summary>` 与 `duration`（`5m22s` / `1.5m` / 纯毫秒）；`details.jobs[]` / `details.results[]` 只回填结果与 `resolvedModel`、不结算 rail（契约 419）；空正文的终态信封同样收卡（否则卡停在 `in_progress` 直到会话结算被标 canceled）；回填只许变长并置 `resultSettled`，settle 时保留已回填产物。
+- **同名再派发守卫** —— `recentRuns` 记录旧 run 区间：推算起点落在旧 run 区间内，或时长与旧 run 相近且当前 run 已流逝明显不符，判为旧结果并审计。**歧义如实记录**：`wait` 快照只有 `durationMs`、无绝对完成时刻，「旧 run 的迟到结果」与「新 run 的延迟消费结果」信号不可区分；本实现选择拒绝（宁可让新卡如实收「结果未知」，也不把旧结果写进新卡），prompt 投递（elapsed ≈ duration）的合法结果不受影响。
+- **重试与 run 代际** —— `rebuildView` 释放终态守卫、重置 run 元数据（结果/模型/统计/任务书/时间戳）、`runEpoch++` 并换新 stream 与 seq 段；`@shared/messageFold` 在 `subagent.runEpoch` 变化时重置旧 run 的转录 / 正文 / 进度 / 用量（即使本帧未带 `progress` 也重置），并保活 `stats` / `model` / `modelSource` 到终态。
+- **rail 与正文 1:1** —— rail taskId 用稳定槽位键 `subagent:<parent>:<slot>`（不用可变的引擎 id），`link.toolCallId` 指向成员卡；卡面终态与 rail 结算分离（ack 终态可能被 lifecycle 纠正）。
+- **双端呈现** —— 新拆卡每卡只有一个成员，沿用既有 TaskCard 呈现；receipt 卡与占位 id 卡不显示 ⤢（防打开空抽屉）；`resultSource === 'preview'` 的结果段标签为「结果预览」而非「结果摘要」（预览不是全文，全文在成员转录里）。
+- **旧批量卡（legacy）** —— `transcriptIds.length > 1` 是唯一 legacy 判据：卡头列成员名、卡身渲染成员名单（点击按成员打开抽屉）、隐藏卡级 last-writer 的任务书/摘要/合并转录；非主成员的完整历史从主成员 `sessionFile` 同目录派生 `<agentId>.jsonl` 读取，且该成员的任务书优先取自己文件里的首条 user（卡级 prompt 只作主成员兜底）。**不做历史消息迁移**。
+- **共享派生值收口** —— 手机端新增 `mobile/src/components/taskCardLegacy.ts`（卡头标题 / 抽屉入参 / 完整历史降级说明 / 徽标可见性四个纯函数），宿主不再散落 `legacyBatch ? a : b`。
+
+### 22.3 验证
+
+- `npm run typecheck:node`、`tsc -p tsconfig.web.json`、`npm run typecheck:mobile` 通过；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` 通过。
+- 定向 16 文件 **549 例全绿**（`OmpAdapter.splitCards.test.ts` 15 例：拆卡/结果不串台/preview+model 回填/同名守卫双向/空信封收卡/rebuild 三态/前台拆卡 settle/无 timestamp 短旧 run/duration 解析边界；另含 `OmpAdapter` 四件套、`messageFold`、`settingsProjection`、`SessionManager.workflowTranscript`、双端 legacy 卡 UI、conformance 两套）。
+- **实机 smoke（真 `omp --mode rpc-ui` + 真实模型调用）**：新增 `OmpAdapter.smoke.live.test.ts` 的 R6（`CS_OMP_SMOKE=1` 门控，缺省不跑），让模型一次 `task` 派两个成员，断言出现两张 `subagent-card:<parent>:0/1`、每卡带自己的任务书、父派发卡零出现、rail 槽位与成员卡 1:1；**两次运行均通过**（原始帧落 `.dev/omp-onboard/raw/51-smoke-live.jsonl`：`tasks` 长度 2 / 成员 id `ProbeSplitA` / `ProbeSplitB`）。
+- 按契约 417 **未跑全量**；`arch-budget-guard` 仍红（`omp/OmpAdapter.ts` 作为正名后的新路径超新文件上限、`settings.ts` / `RaceOrchestrator.ts` 等属他会话正名批次；`TurnParts.tsx` statements/bytes 为本功能净增），需合并期统一 `--update-baseline` / `--accept-regression`。
+- **待用户实测**：真机一次派发两个 scout → 正文两张成员卡、无派发卡、rail 两条、点各自 ⤢ 是自己的转录；点成员 B 停止只停 B；旧批量卡成员名单与按成员抽屉。
+
 > [← 返回功能索引](../index.md)
