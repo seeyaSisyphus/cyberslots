@@ -185,10 +185,12 @@ describe('源码形状锚点（迁移不得回退）', () => {
     expect(src('FolderBrowserModal.tsx')).toContain('data-airspace-safe="folder-browser-sort-menu"');
   });
 
-  it('WorkspaceDialog 使用 OverlaySurface column', () => {
+  it('WorkspaceDialog 使用 OverlaySurface column 且遮罩层为纯透明（bg-transparent，契约 289）', () => {
     const text = src('WorkspaceDialog.tsx');
     expect(text).toContain('mode="column"');
     expect(text).toContain('source="workspace.dialog"');
+    expect(text).toContain('bg-transparent');
+    expect(text).not.toContain('bg-black/');
   });
 
   it('顶栏通知中心 / 设备负载浮层使用 PopoverSurface（不再裸 fixed / body portal）', () => {

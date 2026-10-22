@@ -86,4 +86,26 @@ describe('子代理执行过程大窗 airspace 避让', () => {
     expect(overlay.className).toContain('fixed');
     expect(overlay.className).toContain('inset-0');
   });
+
+  it('遮罩层为纯透明（bg-transparent，契约 289），无 bg-black/40 混浊黑块', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    act(() => useOverlayHostStore.getState().setHost(host));
+
+    await mount(
+      <SubagentTranscriptModal
+        open
+        title="子代理"
+        entries={[]}
+        closed
+        sessionId="s1"
+        onClose={() => undefined}
+      />,
+    );
+
+    const overlay = host.querySelector('div') as HTMLElement | null;
+    expect(overlay).not.toBeNull();
+    expect(overlay!.className).toContain('bg-transparent');
+    expect(overlay!.className).not.toContain('bg-black/');
+  });
 });

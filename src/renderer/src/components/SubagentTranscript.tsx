@@ -712,7 +712,7 @@ export function SubagentTranscriptModal({
   return (
     <ColumnOverlay
       z="z-50"
-      className={`flex items-center justify-center bg-black/40 p-8 ${backdropCls}`}
+      className={`flex items-center justify-center bg-transparent p-8 ${backdropCls}`}
       onClick={onClose}
     >
       <div

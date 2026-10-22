@@ -557,3 +557,13 @@ describe('桌面 HtmlPreviewZoom：顶部对齐与交互模式原生滚动', () 
     expect(poseOf().y).toBeCloseTo(1000, 5);
   });
 });
+
+describe('桌面 HtmlPreviewZoom：遮罩纯透明（契约 289）', () => {
+  it('遮罩层采用纯透明（bg-transparent），杜绝会话列 bg-black 污浊黑块', async () => {
+    await mount(<HtmlPreviewZoom {...props()} />);
+    const overlay = queryOne('.md-html-preview-zoom');
+    expect(overlay).not.toBeNull();
+    expect(overlay!.className).toContain('bg-transparent');
+    expect(overlay!.className).not.toContain('bg-black/');
+  });
+});

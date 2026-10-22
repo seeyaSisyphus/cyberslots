@@ -404,7 +404,7 @@ export default function HtmlPreviewZoom({
 
   const overlay = (
     <div
-      className="md-html-preview-zoom absolute inset-0 z-50 flex items-center justify-center bg-black/40 overlay-fade-in"
+      className="md-html-preview-zoom absolute inset-0 z-50 flex items-center justify-center bg-transparent overlay-fade-in"
       onClick={onClose}
     >
       <div

@@ -165,7 +165,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       mode="column"
       z="z-40"
       source="workspace.dialog"
-      className={`flex items-center justify-center bg-black/30 ${backdropCls}`}
+      className={`flex items-center justify-center bg-transparent ${backdropCls}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}

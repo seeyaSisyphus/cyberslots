@@ -62,6 +62,11 @@
   - **安全网完备**：遮罩层依然占据 `absolute inset-0`，点击外部空白处依然正常触发 `onClick={close}` 取消关闭，且天然阻断用户误点击底层消息中的可交互项；
   - **卡片自立浮起**：弹窗卡片依靠自身的纯净底色（`bg-bg`）、细腻边框（`border border-line`）与深层立体投影（`shadow-2xl`）自然脱离底面浮起；
   - **已适配组件**：`UndoConfirmDialog.tsx`、`Composer.tsx`（`CtxFullDialog`、`GoalDeleteDialog`、`ExpandDialog`）、`SessionWorkspaceDialog.tsx`、`MessageItem.tsx` 预览浮层；`DialogFrame.tsx` 在检测到 `host` 存在时亦自动将默认 `modal-backdrop` 降解为 `bg-transparent`，杜绝任何会话列内的局部补丁。
+  - **2026-10-22 遗漏补齐（同源三处）**：上一轮收口只覆盖了上述组件，另有三个同样挂载在会话列宿主的浮层仍硬编码 `bg-black/*`，浅色模式下表现为「中间列整块发黑、左右仍亮」的割裂补丁，本次一并收口为 `bg-transparent`：
+    - `SubagentTranscriptModal`（`SubagentTranscript.tsx`，`ColumnOverlay`，`bg-black/40`）—— 子代理执行过程大窗，用户截图报障点；
+    - `WorkspaceDialog.tsx`（`OverlaySurface mode="column"`，`bg-black/30`）—— 新建 / 编辑工作区；
+    - `HtmlPreviewZoom.tsx`（`createPortal` 进会话列宿主，`bg-black/40`）—— HTML 代码块放大预览。
+  - **排查口径（为何其余 `bg-black/*` 不动）**：全屏模态（裸 `fixed inset-0` / `OverlaySurface mode="window"`，如定时任务、归档、设置页、赛马泳道放大、文件夹选择器）遮罩覆盖整窗，不存在三栏切片割裂；移动端贴底抽屉按契约 91/92 保持 `bg-black/45 ~ /50` 深色遮罩防底层透出。只有「挂载在会话列宿主内」的浮层才必须零蒙层。
 
 ### ⑤ 会话列宿主下移与顶栏失活防护
 - **宿主下移（`ChatView.tsx`）**：`columnHostRef` 浮层宿主位于 Header 标题栏下方的消息内容容器（`<div ref={columnHostRef} className="relative flex min-h-0 flex-1 flex-col">`），对话标题、工作区 CWD 路径及用量状态 100% 锐利常驻，保留操作期间的上下文安全感。
@@ -95,3 +100,10 @@
 4. `src/renderer/src/components/ColumnOverlay.test.tsx`：新增浮层生命周期计数 `activeCount` 挂载与卸载归零断言（4/4 PASS）。
 5. 全工程 `npm run typecheck`（Node + Web + Mobile + 4 道 AST 静态守卫）：0 错误。
 6. `npm run scope:check`：改动面全部通过。
+
+### 2026-10-22 遗漏补齐的回归保障
+1. `src/renderer/src/components/SubagentTranscript.airspace.test.tsx`：在有会话列宿主的 portal 路径下断言遮罩 `className` 含 `bg-transparent` 且**不含** `bg-black/`（防再次滑回局部黑块）。
+2. `src/renderer/src/components/HtmlPreviewZoom.test.tsx`：新增「遮罩纯透明（契约 289）」用例，断言 `.md-html-preview-zoom` 根节点 `bg-transparent` 且无 `bg-black/`。
+3. `src/renderer/src/components/AirspaceMigration.test.tsx`：`WorkspaceDialog` 源码锚点从「只用 column 模式」扩为「column 模式 + `bg-transparent` + 禁 `bg-black/`」。
+4. 定向 `npx vitest run` 上述三个测试文件：**4 文件 / 54 例全绿**；`tsc -p tsconfig.web.json --composite false --incremental`（含 hooks-guard / airspace-guard / check-reuse / ui-guard 等守卫链）0 错误。按契约 417 **未跑全量**。
+5. **待用户实测**：浅色模式下展开子代理执行过程（⤢）、新建 / 编辑工作区、放大 HTML 代码块预览 —— 会话列不再出现黑灰方块，仅卡片自身投影悬浮；遮罩仍能点空白关闭并阻断底层误触。
