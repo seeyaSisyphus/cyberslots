@@ -207,9 +207,9 @@ async function typeInto(el: HTMLTextAreaElement, value: string): Promise<void> {
   });
 }
 
-/** 选择文档：文档选择器与图片选择器分离（accept 串由共享扩展名白名单派生，以 .pdf 起始）。 */
+/** 选择文档：文档选择器与图片选择器分离（accept 串由共享 MIME 表派生，含 application/pdf）。 */
 async function pickDoc(host: HTMLElement, file: File): Promise<void> {
-  const input = host.querySelector<HTMLInputElement>('input[type="file"][accept*=".pdf"]');
+  const input = host.querySelector<HTMLInputElement>('input[type="file"][accept*="application/pdf"]');
   await act(async () => {
     if (!input) return;
     Object.defineProperty(input, "files", { value: [file], configurable: true });

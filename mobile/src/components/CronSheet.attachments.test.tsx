@@ -89,7 +89,7 @@ async function renderEditor(cronTask: RemoteCronTask = task): Promise<HTMLDivEle
   return host;
 }
 
-/** 按 accept 片段找隐藏文件选择器（图片通道 `image/*`、文档通道含 `.pdf`）。 */
+/** 按 accept 片段找隐藏文件选择器（图片通道 `image/*`、文档通道含 `application/pdf`）。 */
 function pickerInput(host: HTMLElement, acceptPart: string): HTMLInputElement {
   const input = [...host.querySelectorAll<HTMLInputElement>('input[type="file"]')].find((el) =>
     el.accept.includes(acceptPart),
@@ -167,7 +167,7 @@ describe('CronSheet 非图片附件', () => {
 
     // 契约 358：底栏「添加文件」按钮必须把 click() 派发给**文档** input（单一通道），
     // 不能错接图片 input（错接时系统选择器仍会打开，但 accept 过滤让用户选不到 PDF）。
-    const docInput = pickerInput(host, '.pdf');
+    const docInput = pickerInput(host, 'application/pdf');
     const docClick = vi.spyOn(docInput, 'click');
     const addFileBtn = [...host.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === '添加文件');
     expect(addFileBtn).toBeDefined();
@@ -229,7 +229,7 @@ describe('CronSheet 非图片附件', () => {
     const host = await renderEditor();
     const file = new File(['PK'], 'archive.zip', { type: 'application/zip' });
 
-    await dispatchFiles(pickerInput(host, '.pdf'), [file]);
+    await dispatchFiles(pickerInput(host, 'application/pdf'), [file]);
     await settle();
 
     expect(host.textContent).not.toContain('archive.zip');
@@ -246,7 +246,7 @@ describe('CronSheet 非图片附件', () => {
     expect(chipCount(host)).toBe(1);
 
     const bytes = 'new-pdf';
-    await dispatchFiles(pickerInput(host, '.pdf'), [
+    await dispatchFiles(pickerInput(host, 'application/pdf'), [
       new File([bytes], '报价单.pdf', { type: 'application/pdf' }),
     ]);
     // 旧守卫 `next.some((a) => a.name === name && a.dataBase64 === undefined)` 会在这里

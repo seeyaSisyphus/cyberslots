@@ -14,6 +14,7 @@ import {
   attachmentMimeForFile,
   documentDraftIssue,
   MOBILE_ATTACHMENT_BASE64_TOTAL_MAX,
+  MOBILE_ATTACHMENT_MIME_BY_EXT,
   MOBILE_DOCUMENT_BASE64_MAX,
   MOBILE_DOCUMENT_COUNT_DEFAULT,
   MOBILE_DOCUMENT_EXTENSIONS,
@@ -28,8 +29,29 @@ import { triggerPickerInput } from './images';
 /** 发送前判据（转发共享策略，UI 只从这里取，避免端内再写一份）。 */
 export { attachmentDraftIssue, documentDraftIssue } from '@shared/mobileAttachmentPolicy';
 
-/** 文件选择器 accept 串：由共享扩展名白名单派生，禁止手写第二份扩展名列表。 */
-export const DRAFT_DOCUMENT_ACCEPT = MOBILE_DOCUMENT_EXTENSIONS.map((ext) => `.${ext}`).join(',');
+/**
+ * 文件选择器 accept 串：**只由共享表的 MIME 派生，禁止出现扩展名 token**。
+ *
+ * 为什么不能用 `.ts,.md,...` 这种扩展名列表（真机报障「点添加文件只弹出录像 /
+ * 照片和视频」）：Chromium 会把 accept 里的扩展名按内置 MIME 表映射，其中
+ * **`.ts` → `video/mp2t`**；accept 一旦包含媒体类型，Android 的 Intent 解析就把
+ * 整个选择器判成媒体来源，直接弹系统 Photo Picker（相机 / 相册），文件选择器根本
+ * 不出现。同一张表里 `.py/.go/.rs` 等还会映射出五花八门的非标准类型。
+ *
+ * 改用「显式 MIME + `text/*`」：全部非 image / video，系统只会走文档选择器；
+ * 类型白名单仍由 `attachmentKindFor` 在 `onChange` 之后兜底（选到不支持的类型
+ * 会 toast 拒绝，不会静默收下）。代价：`.ts` 源码在 Android 上被系统标成视频，
+ * 文档选择器里可能置灰 —— 这是平台映射问题，不能靠把 `video/mp2t` 写回 accept
+ * 解决（那会把相册选择器重新引回来）。
+ */
+export const DRAFT_DOCUMENT_ACCEPT = [
+  'text/*',
+  ...new Set(
+    MOBILE_DOCUMENT_EXTENSIONS.map((ext) => MOBILE_ATTACHMENT_MIME_BY_EXT[ext]!).filter(
+      (mime) => !mime.startsWith('image/') && !mime.startsWith('video/') && !mime.startsWith('text/'),
+    ),
+  ),
+].join(',');
 
 export type SetDocuments = (
   update: DraftDocument[] | ((prev: DraftDocument[]) => DraftDocument[]),

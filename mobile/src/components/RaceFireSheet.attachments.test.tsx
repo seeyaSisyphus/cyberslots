@@ -97,9 +97,9 @@ function fireButton(host: HTMLElement): HTMLButtonElement | undefined {
   return [...host.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('发令'));
 }
 
-/** 文档选择器（accept 串由共享扩展名白名单派生，以 .pdf 起始）与图片选择器分开。 */
+/** 文档选择器（accept 串由共享 MIME 表派生，含 application/pdf）与图片选择器分开。 */
 function docInput(host: HTMLElement): HTMLInputElement | null {
-  return host.querySelector<HTMLInputElement>('input[type="file"][accept*=".pdf"]');
+  return host.querySelector<HTMLInputElement>('input[type="file"][accept*="application/pdf"]');
 }
 
 const roots: Root[] = [];

@@ -93,7 +93,7 @@ describe('HiddenAttachmentInput', () => {
     host.remove();
   });
 
-  it('accept 由共享白名单派生（含 .pdf/.docx），change 后把文件交回', async () => {
+  it('accept 由共享 MIME 表派生（含 application/pdf / docx），change 后把文件交回', async () => {
     const onFiles = vi.fn();
     const inputRef = { current: null as HTMLInputElement | null };
     const root = createRoot(host);
@@ -103,8 +103,10 @@ describe('HiddenAttachmentInput', () => {
 
     const input = host.querySelector('input[type="file"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
-    expect(input?.getAttribute('accept')).toContain('.pdf');
-    expect(input?.getAttribute('accept')).toContain('.docx');
+    expect(input?.getAttribute('accept')).toContain('application/pdf');
+    expect(input?.getAttribute('accept')).toContain('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    // 扩展名 token 会把 `.ts` 带成 `video/mp2t`，Android 直接弹相册/录像（真机报障）。
+    expect(input?.getAttribute('accept')?.split(',').some((t) => t.startsWith('.'))).toBe(false);
     expect(input?.multiple).toBe(true);
     // 屏幕外脱离流（不是 display:none，iOS WebKit 才会接受脚本 click）
     expect(input?.style.position).toBe('fixed');

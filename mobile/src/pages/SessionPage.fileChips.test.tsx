@@ -299,7 +299,7 @@ describe('SessionPage 文档附件发送', () => {
       root.render(<SessionPage sessionId={SID} />);
     });
 
-    const docInput = host.querySelector('input[type="file"][accept*=".pdf"]') as HTMLInputElement | null;
+    const docInput = host.querySelector('input[type="file"][accept*="application/pdf"]') as HTMLInputElement | null;
     expect(docInput).not.toBeNull();
     const inputClick = vi.spyOn(docInput!, 'click');
 

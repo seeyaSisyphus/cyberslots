@@ -9,11 +9,11 @@
  *     顺序读取 / 读取失败移除占位；
  *   - documentDraftIssue 转发共享策略（processing / count / bytes）；
  *   - draftDocumentsToPayload 只带 name/mime/dataBase64；
- *   - DRAFT_DOCUMENT_ACCEPT 由共享扩展名白名单派生。
+ *   - DRAFT_DOCUMENT_ACCEPT 只用 MIME（禁扩展名 token，防 `.ts` → video/mp2t 弹相册）。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { MOBILE_ATTACHMENT_BASE64_TOTAL_MAX, MOBILE_DOCUMENT_EXTENSIONS } from '@shared/mobileAttachmentPolicy';
+import { MOBILE_ATTACHMENT_BASE64_TOTAL_MAX } from '@shared/mobileAttachmentPolicy';
 import type { DraftDocument } from '../store/remoteStore';
 import { translate } from '../i18n';
 import {
@@ -39,12 +39,28 @@ function pdf(name = 'report.pdf'): File {
 }
 
 describe('DRAFT_DOCUMENT_ACCEPT', () => {
-  it('由共享扩展名白名单派生（含 .pdf/.docx/.md，不含图片扩展名）', () => {
-    expect(DRAFT_DOCUMENT_ACCEPT.split(',')).toHaveLength(MOBILE_DOCUMENT_EXTENSIONS.length);
-    expect(DRAFT_DOCUMENT_ACCEPT).toContain('.pdf');
-    expect(DRAFT_DOCUMENT_ACCEPT).toContain('.docx');
-    expect(DRAFT_DOCUMENT_ACCEPT).toContain('.md');
-    expect(DRAFT_DOCUMENT_ACCEPT).not.toContain('.png');
+  it('只用 MIME，绝不含扩展名 token（`.ts` 会被 Chromium 映射成 video/mp2t → 弹相册/录像）', () => {
+    const tokens = DRAFT_DOCUMENT_ACCEPT.split(',');
+    // 破坏性自检：改回 `.${ext}` 派生 → 本条立即红（真机报障的回归锚点）。
+    expect(tokens.some((t) => t.startsWith('.'))).toBe(false);
+    expect(DRAFT_DOCUMENT_ACCEPT).not.toContain('image/');
+    expect(DRAFT_DOCUMENT_ACCEPT).not.toContain('video/');
+    expect(DRAFT_DOCUMENT_ACCEPT).not.toContain('mp2t');
+  });
+
+  it('覆盖文本与主流文档类型（由共享 MIME 表派生，不手写第二份列表）', () => {
+    const tokens = DRAFT_DOCUMENT_ACCEPT.split(',');
+    expect(tokens).toContain('text/*');
+    expect(tokens).toContain('application/pdf');
+    expect(tokens).toContain('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    expect(tokens).toContain('application/json');
+    // 图片不在文档入口里（图片走相册通道，accept="image/*"）。
+    expect(tokens).not.toContain('image/png');
+  });
+
+  it('去重后无重复 token', () => {
+    const tokens = DRAFT_DOCUMENT_ACCEPT.split(',');
+    expect(new Set(tokens).size).toBe(tokens.length);
   });
 });
 

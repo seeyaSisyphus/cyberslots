@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-10-22 追加（手机端「添加文件」弹出录像/相册修复 —— accept 扩展名 token 触发 Android 媒体选择器，纯代码 bug，新增契约 466，详见 [04-features/04-329-mobile-document-attachments.md](04-features/04-329-mobile-document-attachments.md) §八 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报障「点击添加文件怎么只有录像和照片视频」——点「添加文件」弹出的是 Android 系统媒体选择器，文件选择器不出现。根因：`DRAFT_DOCUMENT_ACCEPT` 由扩展名派生（`.pdf,.doc,…`），而 Chromium 的 accept 扩展名映射表里 **`.ts` → `video/mp2t`**；accept 一旦含媒体类型，Android 的 Intent 解析就把整个选择器判成媒体来源，直接弹 Photo Picker。
+> - **改法（`mobile/src/services/attachments.ts`）** —— accept 改为**只列 MIME**：共享 MIME 表去重后过滤 `image/` 与 `video/`，再补 `text/*` 兜底；**严禁**把 `video/mp2t` 或扩展名 token 写回 accept。类型白名单仍由 `attachmentKindFor` 在 `onChange` 后兜底（选到不支持类型 toast 拒绝）。
+> - **已知代价** —— `.ts` 源码在 Android 上被系统标成视频，文档选择器里可能置灰（平台映射问题）。
+> - **验证** —— 定向 7 文件 / **66 例全绿**（六入口文档选择器定位改按 `application/pdf` 匹配）；契约 203 能红自检：accept 改回扩展名派生 → 1 例立即转红，恢复即绿；`typecheck:mobile` 通过。按契约 417 **未跑全量**。**待用户实测**：重新构建/部署手机 PWA 后点「添加文件」，应直接打开系统文件选择器。
+
+
+> 最后更新：2026-10-22（**手机端「添加文件」弹出录像/相册修复（纯 bug，契约 466）** —— accept 只列 MIME、禁扩展名 token（`.ts`→`video/mp2t` 触发 Android Photo Picker）· 六入口测试定位改按 `application/pdf` · 定向 7 文件 66 例全绿，能红自检通过，待真机）
+
 > 🆕 **2026-10-22 追加（工作流子代理行去背景色 —— 彻底根除移动端触屏 tap 导致的 hover/active 粘滞高亮背景 · 双端同构保持成员行纯净透明 · 契约 357/375，交互设计收口，详见 [index.md](index.md) 与 [04-features/04-319-claude-code-dynamic-workflow-card.md](04-features/04-319-claude-code-dynamic-workflow-card.md) §4.319.17 同日条目）**：用户附手机端截图报障「workflow里点击的subagent不要有背景色」。排查确认移动端 `WorkflowCard`（`TurnParts.tsx`）渲染子代理行（Subagent Row）时，外层容器声明了 `hover:bg-bg-hover/60`，按钮声明了 `active:bg-bg-hover`；触屏设备上 tap 会触发浏览器 `:hover` 伪类，因无鼠标移出事件导致 `:hover` 在松手后**长期粘滞**在被点击行上，形成浅灰/浅蓝高亮背景框（破坏契约 2 去嵌套框节奏与契约 357「触屏没有 hover」）。桌面端 `MessageItem.tsx` 同样声明了 `hover:bg-bg-hover/60`。属**功能设计收口与交互体验补齐**。
 > - **① 移动端子代理行去背景色（`mobile/src/components/TurnParts.tsx`）** —— 移除行容器 `transition-colors hover:bg-bg-hover/60`，按钮移除 `active:bg-bg-hover` 并改为 `cursor-pointer` / `cursor-default`；触屏点击、松手及展开后均无任何浅色背景残留。
 > - **② 桌面端子代理行同构对齐（`src/renderer/src/components/MessageItem.tsx`）** —— 同步移除行容器 `transition-colors hover:bg-bg-hover/60`，保持双端成员行纯净透明。
