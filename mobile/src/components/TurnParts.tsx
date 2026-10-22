@@ -593,10 +593,11 @@ export function WorkflowCard({
   // 说明揭示态：**瞬态 UI 用本地态**（与展开偏好相反 —— 那是跨卸载要保留的用户选择，故进
   // 共享 store；说明是「看一眼就关」的浮层，契约 306「瞬态 UI 反馈禁持久化」同精神）。
   const [descOpen, setDescOpen] = useState(false);
-  // 卡内就地展开 / 收起的「贴底同帧补偿」：说明条 / 阶段行 / 失败原因都在卡头与下方
-  // 正文之间插入或移除内容，DOM 高度一变，贴底跟随的 ResizeObserver 要下一拍才补底，
-  // 中间帧会被绘制成「先下坠再上移」。点击瞬间记下「当时贴底」与**距底量**，
-  // `useLayoutEffect` 在 DOM 提交后、绘制前把视口钉回「新的距底量」。
+  // 卡内就地展开 / 收起的「贴底全程钉距底量」：说明条 / 阶段行 / 失败原因都在卡头与
+  // 下方正文之间增删内容，且 `Collapsible` 的 `grid-template-rows` 过渡要 220ms ——
+  // 只同帧补首帧高度不够，动画剩余帧靠 ResizeObserver 逐拍补底，任一拍被合并就会
+  // 闪「先下坠再上移」。点击瞬间记下**距底量**，同帧先钉一次，再在过渡窗口内逐帧
+  // 钉回同一距底量，动画结束即撤钩。
   // 口径必须是距底量而不是高度差：收起时浏览器已把 scrollTop 钳到新 maxScroll，
   // 再减一次差值会多滚一屏（表现为「先往下顶一下再复位」）；距底量写法在增长时
   // 等于补到新底部、在收缩时等于「原地不动」，且不做绝对底部写（贴底误判也不会
@@ -655,16 +656,48 @@ export function WorkflowCard({
   // 箭头 / aria-expanded 必须反映**此刻真正生效的展开态**：失败原因与 step 列表是两个
   // 不同的可见性来源，各写一份就会出现「箭头朝下但内容是收起的」。
   const headerExpanded = isWorkflowHeaderExpanded(cardState, failure.headerIntent);
-  // 卡内就地展开 / 收起的贴底同帧补偿（配合 `scrollPinRef`）：DOM 已提交、尚未绘制时
-  // 把视口钉回**新的距底量** —— 增长即「仍贴底」，收缩即「原地不动」（浏览器已钳过
-  // scrollTop，此处写入同值、不产生二次位移）。离底阅读由 SessionPage 的视口锚点兜底，
-  // 这里零写入，避免叠成双补偿。依赖 `cardState` 覆盖阶段 / 子代理 / 原因的展开。
+  // 卡内就地展开 / 收起的贴底钉距底量（配合 `scrollPinRef`）：
+  // ① 同帧先钉一次（`Collapsible` 挂载即满内容高度，此时 scrollHeight 已含全文）；
+  // ② 再在过渡窗口内逐帧钉回同一距底量 —— `grid-template-rows` 动画的每一帧
+  //    scrollHeight 都在涨，单靠 ResizeObserver 逐拍补底任一拍被合并就会闪。
+  // 写入是纯正向的（把 scrollTop 抬向新距底量，绝不往下拽）；收缩期浏览器先钳
+  // scrollTop，本式写回同值 ⇒ 幂等不动，与收缩钳位正交、不会叠加。窗口结束即撤钩，
+  // 流式增长照常交回 ResizeObserver。离底阅读不采样 ⇒ 零写入。
   useLayoutEffect(() => {
     const pin = scrollPinRef.current;
     scrollPinRef.current = null; // 一次性消费：流式更新与用户滚动不得复用
     if (!pin || !pin.container.isConnected) return;
-    pin.container.scrollTop =
-      pin.container.scrollHeight - pin.container.clientHeight - pin.bottomGap;
+    const container = pin.container;
+    const pinIt = (): void => {
+      if (!container.isConnected) return;
+      container.scrollTop = container.scrollHeight - container.clientHeight - pin.bottomGap;
+    };
+    pinIt(); // 同帧钉一次
+    let raf = 0;
+    let elapsed = 0;
+    let last = performance.now();
+    const step = (now: number): void => {
+      pinIt();
+      elapsed += now - last;
+      last = now;
+      // 260ms ≈ Collapsible 过渡（220ms）+ 一拍余量；流式也在增长时此期间用户手指
+      // 仍在屏上由 touchActive 兜住（pinIt 不往下拽，只会把贴底保持住）。
+      if (elapsed < 260) raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    // 窗口内用户一旦上手（触摸/滚轮）立即撤钩：钉底只服务「没人动时」，
+    // 顶回正在进行的用户滚动 260ms 比双跳更糟。
+    const detach = (): void => {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    };
+    container.addEventListener('touchstart', detach, { once: true, passive: true });
+    container.addEventListener('wheel', detach, { once: true, passive: true });
+    return () => {
+      cancelAnimationFrame(raf);
+      container.removeEventListener('touchstart', detach);
+      container.removeEventListener('wheel', detach);
+    };
   }, [descOpen, cardState]);
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
@@ -1157,7 +1190,7 @@ export function WorkflowCard({
                           次行的「执行过程预览 / 模型名 / tokens / 耗时」被它恒定吃掉 27px
                           （用户 2026-10-08 截图裁决「放大按钮提到标题那行水平对齐，不占用第二行
                           空间」）。 */}
-                      <div className="relative flex items-stretch rounded-lg transition-colors hover:bg-bg-hover/60">
+                      <div className="relative flex items-stretch rounded-lg">
                         <button
                           type="button"
                           onClick={(e) => {
@@ -1167,7 +1200,7 @@ export function WorkflowCard({
                             setWorkflowAgentOpen(cardKey, agent.id, !agentOpen[agent.id]);
                           }}
                           aria-expanded={expandable ? !!agentOpen[agent.id] : undefined}
-                          className={`min-w-0 flex-1 text-left py-1.5 pr-2 ${expandable ? 'active:bg-bg-hover' : 'cursor-default'}`}
+                          className={`min-w-0 flex-1 text-left py-1.5 pr-2 ${expandable ? 'cursor-pointer' : 'cursor-default'}`}
                         >
                           {/* 首行：状态图标 (14px 图标槽) + 完整任务标题（弹性独占，零压缩零截断）。
                               行尾**不挂**展开箭头（用户 2026-10-07 裁决，与子代理任务卡 TaskCard 的

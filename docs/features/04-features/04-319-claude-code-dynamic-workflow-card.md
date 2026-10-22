@@ -929,7 +929,7 @@ cd mobile && npm run dev
 3. 点击两处图标均能正常打开全屏执行过程转录大窗。
 ---
 
-# 4.319.16 手机端 Workflow 卡就地展开 / 收起的贴底同帧补偿（六处入口 · 按距底量回钉 · 收缩幂等 · 契约 467）
+# 4.319.16 手机端 Workflow 卡就地展开 / 收起的贴底钉距底量（六处入口 · 同帧 + 过渡窗口逐帧 · 收缩幂等 · 契约 467）
 
 ## 1. 背景与诉求
 
@@ -950,10 +950,12 @@ cd mobile && npm run dev
 - 容器定位：优先 `[data-session-scroll]`（`SessionPage` 消息流稳定标记）；大窗 / 抽屉等非主消息流场景回退**向上找计算样式** `overflow-y: auto | scroll` 的祖先。
 - 贴底判据：`scrollHeight - scrollTop - clientHeight <= 80`（与贴底跟随同口径）。只有贴底才保留补偿目标，并记下**当时的距底量**（`bottomGap`）。
 
-### 3.2 绘制前按距底量回钉
-- `useLayoutEffect([descOpen, cardState])` 在 DOM 提交后、浏览器绘制前写 `scrollTop = 新 scrollHeight − clientHeight − bottomGap`。
+### 3.2 同帧钉 + 过渡窗口逐帧钉
+- `useLayoutEffect([descOpen, cardState])` 先同帧写 `scrollTop = 新 scrollHeight − clientHeight − bottomGap`。
+- **再在 260ms 窗口内逐帧钉回同一距底量**：`Collapsible` 的 `grid-template-rows` 过渡 220ms，期间 scrollHeight 逐帧涨，只靠同帧钉一次只补首帧高度、动画剩余帧仍靠 `ResizeObserver` 逐拍补底，任一拍被合并就会闪（用户复报的「展开还有问题」即此形态）。
+- **窗口内用户上手立即撤钩**：260ms 内 `touchstart` / `wheel` 任一到达即 `cancelAnimationFrame`，绝不顶回正在进行的用户滚动（比双跳更糟）。
 - **增长（展开）**：等价于「仍在底部」，下方内容零位移，`ResizeObserver` 随后读到已贴底、不再二次移动。
-- **收缩（收起）**：浏览器在布局阶段已把 `scrollTop` 钳到新 `maxScroll`，本式算出的目标与之相同 ⇒ **幂等同值写入**，视口原地不动。
+- **收缩（收起）**：浏览器在布局阶段已把 `scrollTop` 钳到新 `maxScroll`，本式算出的目标与之相同 ⇒ **幂等同值写入**，视口原地不动；逐帧钉与收缩钳位正交，不会叠加。
 - **严禁改回「按高度差累加」**：`scrollTop += (新 − 旧)` 在收缩时会被钳位与差值叠成双份扣减，多滚一屏，表现为「先往下顶一下、再被贴底拉回」（2026-10-22 用户复报即此形态）。
 - **也不做绝对底部写**（`scrollTop = scrollHeight`）：贴底判据误命中时会把离底阅读强行拽到底（桌面 2026-10-21 删除旧版补偿的原因）。
 - 补偿一次性消费（`scrollPinRef.current = null`）+ `isConnected` 守卫，流式更新与切会话不重复触发。
@@ -971,10 +973,10 @@ cd mobile && npm run dev
 
 ## 5. 验证
 
-- `npx vitest run mobile/src/components/TurnParts.workflowCard.test.tsx`：**31 例全绿**。新增/重写两例：
+- `npx vitest run mobile/src/components/TurnParts.workflowCard.test.tsx`：**32 例全绿**。新增/重写两例：
   - 贴底（`scrollTop 800 + clientHeight 600 = scrollHeight 1400`）：展开说明后 `scrollTop` 同帧跟到 **900**（内容增高 100）；收起后停在新底部 **800**（幂等，不得二次上滚）。
   - 离底（距底 400px）：展开与收起后 `scrollTop` 恒为 **400**，绝不写滚动位置。
-- **能红自检**：用例的 `scrollTop` 读侧同样按 `maxScroll` 钳制（模拟真实浏览器收缩钳位）。把实现换回「高度差累加」后，收起断言精准转红（`expected 700 to be 800`，即多滚 100px）；恢复距底量写法即全绿。
+- **能红自检两路**：① 用例的 `scrollTop` 读侧同样按 `maxScroll` 钳制（模拟真实浏览器收缩钳位），把实现换回「高度差累加」后收起断言精准转红（`expected 700 to be 800`）；② 撤销同帧钉（只留逐帧钉）后展开断言精准转红（`expected 800 to be 900`）。两路均恢复即全绿。
 - `npm run typecheck:mobile` 通过。
 - 按契约 417 未跑全量。
 
