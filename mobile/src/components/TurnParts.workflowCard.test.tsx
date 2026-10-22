@@ -594,9 +594,11 @@ describe('手机端动态工作流卡接线', () => {
       configurable: true,
       get: () => ((host.textContent ?? '').includes('WF_DESC_SCROLL') ? 1500 : 1400),
     });
+    // 读侧也钳制：真实浏览器在内容收缩时会把 scrollTop 立刻钳到新 maxScroll，
+    // jsdom 不会 —— 只在写侧钳制就会漏掉「收起时被二次减差值、多滚一屏」这类缺陷。
     Object.defineProperty(host, 'scrollTop', {
       configurable: true,
-      get: () => scrollTop,
+      get: () => Math.max(0, Math.min(scrollTop, host.scrollHeight - host.clientHeight)),
       set: (value: number) => {
         scrollTop = Math.max(0, Math.min(value, host.scrollHeight - host.clientHeight));
       },
@@ -621,10 +623,11 @@ describe('手机端动态工作流卡接线', () => {
     expect(host.textContent).toContain('WF_DESC_SCROLL');
     // 内容增高 100 ⇒ scrollTop 同帧跟到 900（仍是底部）：不产生「先下坠再回弹」的中间帧。
     expect(getTop(), '贴底态展开说明必须同帧补底').toBe(900);
-    // 收起（内容回缩）同样保持贴底，不得被钳到中途。
+    // 收起（内容回缩）：浏览器已把 scrollTop 钳到新 maxScroll，补偿必须是幂等的同值写入；
+    // 再减一次高度差会多滚一屏，表现为「先往下顶一下再被贴底拉回」。
     await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(host.textContent).not.toContain('WF_DESC_SCROLL');
-    expect(getTop(), '贴底态收起说明必须回到底部').toBe(800);
+    expect(getTop(), '贴底态收起说明必须原地停在新底部（不得二次上滚）').toBe(800);
   });
 
   it('★ 离底点 ⓘ：绝不把视口拽到底部', async () => {
