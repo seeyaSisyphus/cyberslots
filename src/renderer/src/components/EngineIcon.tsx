@@ -15,7 +15,7 @@ import { useId, useMemo } from 'react';
 
 import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS } from '@shared/engineGlyphs';
 import type { EngineId } from '@shared/types';
-import { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel } from '@shared/types';
+import { ENGINE_LABELS, ENGINE_SHORT_LABELS, coerceEngineId, engineLabel } from '@shared/types';
 import { enginePseudoWsKey, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 
@@ -28,12 +28,12 @@ export { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel };
 
 // 新增引擎一律**追加到末尾**（与 dsh 当时一致）：`useEngineOrder` 对已有用户把
 // settings.engineOrder 里缺失的引擎补到末尾，中插会与真实展示序不符。
-// omp-rpc（「Oh My Pi RPC」）是 oh-my-pi 的唯一接入形态。
-export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp-rpc'];
+// omp（「Oh My Pi」）是 oh-my-pi 的唯一接入形态。
+export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp'];
 
 /** 「非原生工作区」琥珀警示小图标 — 多目录工作区选引擎处标注无原生多根的引擎，
  *  悬浮显「非原生工作区 — 完整说明」；不用文字徽标以免撑宽/截断引擎名。
- *  真多根引擎（codex/claude/omp-rpc）返回 null 不占位。 */
+ *  真多根引擎（codex/claude/omp）返回 null 不占位。 */
 export function PseudoWorkspaceBadge({ engine }: { engine: EngineId }): JSX.Element | null {
   const t = useT();
   const hintKey = enginePseudoWsKey(engine);
@@ -71,7 +71,9 @@ export function EngineIcon({
   className?: string;
 }): JSX.Element {
   const gradId = useId();
-  if (engine === 'antigravity') {
+  // 退役 id 展示层归一：滚动升级时可能收到旧宿主发来的 `omp-rpc`，不归一会画不出字形。
+  const id = coerceEngineId(engine);
+  if (id === 'antigravity') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
         <defs>
@@ -86,8 +88,8 @@ export function EngineIcon({
       </svg>
     );
   }
-  // omp-rpc：π/TT 字形，粉→紫品牌对角渐变，不随主题。
-  if (engine === 'omp-rpc') {
+  // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题。
+  if (id === 'omp') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill={`url(#${gradId})`} aria-hidden="true" className={className}>
         <defs>
@@ -97,19 +99,19 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={ENGINE_PATHS['omp-rpc']} />
+        <path d={ENGINE_PATHS['omp']} />
       </svg>
     );
   }
-  const metallic = engine === 'opencode';
+  const metallic = id === 'opencode';
   // claude 用品牌珊瑚橙：以 currentColor 填充 + inline color=var（比 fill=var 属性
   // 更兼容），颜色由 index.css 的 --claude-brand 按 data-mode 自动切浅/深色。
-  const claudeColored = engine === 'claude';
+  const claudeColored = id === 'claude';
   return (
     <svg
       width={size}
       height={size}
-      viewBox={engine === 'dsh' ? '0 0 50 50' : '0 0 24 24'}
+      viewBox={id === 'dsh' ? '0 0 50 50' : '0 0 24 24'}
       fill={metallic ? `url(#${gradId})` : 'currentColor'}
       style={claudeColored ? { color: 'var(--claude-brand, #d97757)' } : undefined}
       aria-hidden="true"
@@ -124,7 +126,7 @@ export function EngineIcon({
           </linearGradient>
         </defs>
       )}
-      <path d={ENGINE_PATHS[engine]} transform={engine === 'kimi' ? 'translate(0, 1.24)' : undefined} />
+      <path d={ENGINE_PATHS[id]} transform={id === 'kimi' ? 'translate(0, 1.24)' : undefined} />
     </svg>
   );
 }

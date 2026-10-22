@@ -1,5 +1,5 @@
 /**
- * OmpRpcSubagentUsage 单测：子代理转写文件的增量用量采集。
+ * OmpSubagentUsage 单测：子代理转写文件的增量用量采集。
  *
  * 为什么必须有：`progress.tokens` **不含 cacheRead**（32 报告 §4 实测），计费读只能从
  * 子代理自己的转写文件取 —— 这条链是「子代理用量并入父回合」的唯一数据源，漏了就是
@@ -11,12 +11,12 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { OmpRpcSubagentUsage } from './subagentUsage';
+import { OmpSubagentUsage } from './subagentUsage';
 
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'omp-rpc-subusage-'));
+  dir = mkdtempSync(join(tmpdir(), 'omp-subusage-'));
 });
 
 afterEach(() => {
@@ -32,9 +32,9 @@ function assistantLine(model: string, u: { input: number; output: number; cacheR
   });
 }
 
-describe('OmpRpcSubagentUsage', () => {
+describe('OmpSubagentUsage', () => {
   it('增量采集：只读新增字节，残行留到下次', () => {
-    const tracker = new OmpRpcSubagentUsage();
+    const tracker = new OmpSubagentUsage();
     tracker.begin(Date.now() - 60_000); // 基线在文件诞生之前 → 文件按「本次新增」从 0 采
     const file = join(dir, 'Sub.jsonl');
     // 本次实例启动后出生的文件 → 从 0 起采（全新内容）。
@@ -63,7 +63,7 @@ describe('OmpRpcSubagentUsage', () => {
   });
 
   it('cacheRead 计入（progress.tokens 不给的那一半）', () => {
-    const tracker = new OmpRpcSubagentUsage();
+    const tracker = new OmpSubagentUsage();
     tracker.begin(Date.now() - 60_000);
     const file = join(dir, 'A.jsonl');
     writeFileSync(file, assistantLine('m', { input: 100, output: 20, cacheRead: 7552, cacheWrite: 0 }) + '\n');
@@ -79,7 +79,7 @@ describe('OmpRpcSubagentUsage', () => {
   });
 
   it('未登记 sessionFile 时不采集，也不抛', () => {
-    const tracker = new OmpRpcSubagentUsage();
+    const tracker = new OmpSubagentUsage();
     tracker.begin();
     tracker.observe(undefined);
     tracker.observe(join(dir, 'does-not-exist.jsonl'));
@@ -90,7 +90,7 @@ describe('OmpRpcSubagentUsage', () => {
   it('早于实例启动出生的文件从 EOF 起算（进程重启不重吞旧量）', () => {
     const file = join(dir, 'Old.jsonl');
     writeFileSync(file, assistantLine('m', { input: 999, output: 999, cacheRead: 0, cacheWrite: 0 }) + '\n');
-    const tracker = new OmpRpcSubagentUsage();
+    const tracker = new OmpSubagentUsage();
     tracker.begin(Date.now() + 60_000); // 假装实例晚于文件诞生
     tracker.observe(file);
     expect(tracker.harvest().samples.length).toBe(0);

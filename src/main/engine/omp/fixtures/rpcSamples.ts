@@ -1,5 +1,5 @@
 /**
- * ompRpc（Oh My Pi RPC）单测夹具 —— 真机帧的**脱敏小样本**。
+ * omp（Oh My Pi）单测夹具 —— 真机帧的**脱敏小样本**。
  *
  * 全部逐字取自 `.dev/omp-protocol-research/probes/raw/` 的探针原始帧（文件逐条标注在
  * 每个常量上方），只保留结构/字段名，剔除与本引擎无关的大正文与私有路径。**本模块是
@@ -164,7 +164,7 @@ export const subagentLifecycle = (over: RpcFrame = {}): RpcFrame => ({
     detached: true,
     agentSource: 'bundled',
     status: 'started',
-    sessionFile: '/tmp/omp-rpc-fixture/SubOk.jsonl',
+    sessionFile: '/tmp/omp-fixture/SubOk.jsonl',
     index: 0,
     ...over,
   },
@@ -200,7 +200,7 @@ export const subagentProgress = (over: RpcFrame = {}): RpcFrame => ({
       modelOverride: ['wb/deepseek-v4.1-flash:max'],
       ...over,
     },
-    sessionFile: '/tmp/omp-rpc-fixture/SubOk.jsonl',
+    sessionFile: '/tmp/omp-fixture/SubOk.jsonl',
   },
 });
 

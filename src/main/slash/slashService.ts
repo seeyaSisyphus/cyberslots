@@ -267,7 +267,7 @@ function scanRoots(
  * - opencode 不注册无 frontmatter name 的技能 → 无名项隐藏。
  */
 function visible(item: SlashItem, engine: EngineId, gitRoot?: string): boolean {
-  if (engine === 'omp-rpc') return false;
+  if (engine === 'omp') return false;
   if (item.unnamed && item.kind === 'skill' && engine === 'opencode') return false;
   if (item.engine === 'generic') {
     if (engine === 'claude') return false;
@@ -439,9 +439,9 @@ export type SlashRoute =
 /** 引擎自带斜杠文本解析的通道 — 透传即可：claude CLI 原生解析（2.1.220
  *  实测 stream-json 下命令模板展开 / 技能激活均生效）；kimi ACP（内置命令
  *  + skill:name 引擎侧解析）与 KAP（适配器拦截走 :activate）；
- *  **omp-rpc**（`available_commands_update` 推送命令目录即自解析的证据）——
+ *  **omp**（`available_commands_update` 推送命令目录即自解析的证据）——
  *  同样透传，不得让客户端展开。 */
-const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp-rpc']);
+const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp']);
 // 豁免说明：本集合 = 引擎自解析斜杠文本的**透传短路**，与能力表的
 // `nativeSlashCommand` / `nativeSkillPrompt` 面正交；membership 由
 // test/engineParity 的 registry.nativeSlash 面看守，刻意不建 32 面表新 face

@@ -5,7 +5,7 @@
  *
  * `nativeSlashCommand` 问的是「能不能把命令**派发**进引擎」（`adapter.command` 方法存在性），
  * 本面问的是「能不能**读到引擎的命令目录**」（注册表/目录可读性）—— 两者正交：dsh/opencode
- * 两个都 native；omp-rpc/claude/kimi 有目录但没有 `command()` 派发面；codex/agy 两者都无。
+ * 两个都 native；omp/claude/kimi 有目录但没有 `command()` 派发面；codex/agy 两者都无。
  * 本面存在的理由正是契约 282：「引擎无此能力」的结论必须靠**探针**区分「协议没有」与
  * 「本端没读」——`refreshCommands` 缺失可能是引擎不提供目录，也可能是本端漏接线，
  * 二者都必须落到可执行锚点上，而不是靠注释或引擎名分支（契约 311）。
@@ -14,7 +14,7 @@
  *
  *   ① **审计接缝**：`FACE_ADAPTER_MEMBER.commandCatalog = 'refreshCommands'` —— 声明 native
  *      的引擎实例必须真有目录读取方法（缺失即 `DECLARED_NATIVE_WITHOUT_IMPL`）；
- *   ② **探针锚点**：native/emulated 各格的 anchor 逐条落在本文件（omp-rpc/claude/kimi 的推送/
+ *   ② **探针锚点**：native/emulated 各格的 anchor 逐条落在本文件（omp/claude/kimi 的推送/
  *      合成路径用真适配器 + 帧喂入证明「目录确实产出同一归一化结果」；负锚点证明它们**没有**
  *      原生拉取方法）；
  *   ③ **能红**：面未登记（`undefined`）/ 声明被改回 unsupported（实现仍在）/ 实现被摘掉，
@@ -51,7 +51,7 @@ afterAll(() => {
 });
 
 const FACE = 'commandCatalog' as const;
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh'];
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
 
 /** `commands.update` 的载荷（本面对外归一形状 = `SlashCommandInfo[]`）。 */
 const catalogsOf = (events: EngineEvent[]): SlashCommandInfo[][] =>

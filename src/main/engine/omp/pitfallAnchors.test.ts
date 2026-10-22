@@ -1,5 +1,5 @@
 /**
- * omp-rpc 坑位锚点（P6）—— `.agents/skills/engine-onboard/references/04-pitfalls.md`
+ * omp 坑位锚点（P6）—— `.agents/skills/engine-onboard/references/04-pitfalls.md`
  * 的 **13 类元坑** + **逐引擎坑索引（omp 行）** 逐条一个**可执行回归锚点**。
  *
  * 为什么单独一个文件：这些坑的共同点是「**不报错、只是行为不对**」（同一个 bug 在
@@ -10,7 +10,7 @@
  * 锚点纪律（技能红线 12「禁假绿」）：**不许 skip / todo**；改坏实现必须真红
  * （断言对着行为，不是对着实现细节的复述）。
  *
- * 框架：与 `OmpRpcAdapter.test.ts` 同一手法 —— **不 spawn、不连网**，直调私有
+ * 框架：与 `OmpAdapter.test.ts` 同一手法 —— **不 spawn、不连网**，直调私有
  * `handleFrame` 驱动帧流，`transport` 换成记录出站帧的假对象；帧样本取自
  * `./fixtures/rpcSamples`（探针原始帧的脱敏副本，代码不引用 `.dev`）。
  */
@@ -31,11 +31,11 @@ vi.mock('node:child_process', () => ({ spawn: spawnState.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn(), awaitEngineTreeExit: vi.fn(async () => true) }));
 
 import { compatAudit } from '../compatAudit';
-import * as ompResolve from '../ompShared/resolveOmp';
-import { ASYNC_WORK_CEILING_MS, OmpRpcAdapter, buildOmpRpcArgs } from './OmpRpcAdapter';
-import * as ompRpcResolve from './resolveOmpRpc';
-import { OmpRpcTransport } from './rpcTransport';
-import { OmpRpcSubagentUsage } from './subagentUsage';
+import * as ompSharedResolve from '../ompShared/resolveOmp';
+import { ASYNC_WORK_CEILING_MS, OmpAdapter, buildOmpArgs } from './OmpAdapter';
+import * as ompResolve from './identity';
+import { OmpTransport } from './rpcTransport';
+import { OmpSubagentUsage } from './subagentUsage';
 import {
   READY_V2,
   asyncResultEnvelope,
@@ -72,13 +72,13 @@ type AdapterInternals = {
 };
 
 function makeAdapter(): {
-  adapter: OmpRpcAdapter;
+  adapter: OmpAdapter;
   as: AdapterInternals;
   events: EngineEvent[];
   transport: FakeTransport;
 } {
   const events: EngineEvent[] = [];
-  const adapter = new OmpRpcAdapter({ cwd: '.' }, (e) => events.push(e));
+  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
   let seq = 0;
   const transport: FakeTransport = {
     sent: [],
@@ -118,7 +118,7 @@ const cardsFor = (events: EngineEvent[], toolCallId: string) =>
 
 /** 起一个宿主回合并返回其 prompt id（回合的收尾帧由调用方推进）。 */
 async function openPrompt(
-  adapter: OmpRpcAdapter,
+  adapter: OmpAdapter,
   transport: FakeTransport,
   text = 'hi',
 ): Promise<string> {
@@ -129,7 +129,7 @@ async function openPrompt(
 
 // ============================================================ 元坑 1 静默吞错
 
-describe('锚点 · omp-rpc 元坑 1（静默吞错把「协议写错」伪装成引擎不支持）', () => {
+describe('锚点 · omp 元坑 1（静默吞错把「协议写错」伪装成引擎不支持）', () => {
   it('【元坑1】可选面命令被拒 / 抛错必须经 compatAudit 记账 —— 不把协议失败读成「引擎没有这个能力」', async () => {
     // 防的坑（04-pitfalls §一.1）：`.catch(() => undefined)` 吞掉的是**降级路径本身**
     // —— omp 思考档因此 5 个月未生效、codex 协作模式 2 个月未生效。RPC 面同样有
@@ -144,7 +144,7 @@ describe('锚点 · omp-rpc 元坑 1（静默吞错把「协议写错」伪装�
     };
     await as.requestQuiet({ type: 'set_subagent_subscription', level: 'events' }, 'set_subagent_subscription');
     expect(record).toHaveBeenCalledWith(
-      'omp-rpc',
+      'omp',
       'rejected-method',
       'set_subagent_subscription',
       expect.anything(),
@@ -156,7 +156,7 @@ describe('锚点 · omp-rpc 元坑 1（静默吞错把「协议写错」伪装�
     };
     await as.requestQuiet({ type: 'set_ask_dialog', enabled: true }, 'set_ask_dialog');
     // 抛错路径同样留痕（不是静默 return）。
-    expect(record).toHaveBeenCalledWith('omp-rpc', 'rejected-method', 'set_ask_dialog', expect.anything());
+    expect(record).toHaveBeenCalledWith('omp', 'rejected-method', 'set_ask_dialog', expect.anything());
     record.mockRestore();
     void adapter.dispose();
   });
@@ -173,7 +173,7 @@ describe('锚点 · omp-rpc 元坑 1（静默吞错把「协议写错」伪装�
 
     await as.applyThinkingLevel('high');
     expect(record).toHaveBeenCalledWith(
-      'omp-rpc',
+      'omp',
       'protocol-mismatch',
       'thinking-level-readback-failed',
       expect.anything(),
@@ -182,7 +182,7 @@ describe('锚点 · omp-rpc 元坑 1（静默吞错把「协议写错」伪装�
     record.mockClear();
     await as.refreshContextUsage(undefined);
     expect(record).toHaveBeenCalledWith(
-      'omp-rpc',
+      'omp',
       'protocol-mismatch',
       'context-usage-unavailable',
       expect.anything(),
@@ -194,7 +194,7 @@ describe('锚点 · omp-rpc 元坑 1（静默吞错把「协议写错」伪装�
 
 // ================================================== 元坑 2 后台账本只增不减
 
-describe('锚点 · omp-rpc 元坑 2（后台账本只增不减 → 死锁）', () => {
+describe('锚点 · omp 元坑 2（后台账本只增不减 → 死锁）', () => {
   it('【元坑2】父回合内消费完异步作业 → turn.ended 不背 backgroundPending（死锁回归锚点）', async () => {
     // 防的坑（04-pitfalls §一.2，两起真事故）：「子代理晚于父回合完成 → 引擎自起接续
     // 回合」的假设下，父回合内 `wait_agent` 消费完结果时接续回合**永不到来** →
@@ -255,7 +255,7 @@ describe('锚点 · omp-rpc 元坑 2（后台账本只增不减 → 死锁）', 
 
 // ============================================ 元坑 3 会话累计 usage 当回合值
 
-describe('锚点 · omp-rpc 元坑 3（会话累计 usage 当回合值 → 数字翻倍 / 水位错）', () => {
+describe('锚点 · omp 元坑 3（会话累计 usage 当回合值 → 数字翻倍 / 水位错）', () => {
   it('【元坑3】活动窗口（get_session_stats）只喂水位、不喂台账 —— 压缩重置不虚增/回退回合用量', async () => {
     // 防的坑（04-pitfalls §一.3 + 32 报告 §A8）：`get_session_stats` 是**活动窗口**
     // （压缩即重置 49796→26901），不是 lifetime 累计，更不能当回合消费量。
@@ -293,7 +293,7 @@ describe('锚点 · omp-rpc 元坑 3（会话累计 usage 当回合值 → 数�
 
 // ============================================== 元坑 4 只吃一条到达路径
 
-describe('锚点 · omp-rpc 元坑 4 + omp 家族坑 d（只吃一条到达路径 / 空闲期事件黑洞）', () => {
+describe('锚点 · omp 元坑 4 + omp 家族坑 d（只吃一条到达路径 / 空闲期事件黑洞）', () => {
   it('【元坑4·家族坑d】没有 prompt_result 的自发回合由 session_settled 收口（空闲期不黑洞）', async () => {
     // 防的坑（04-pitfalls §一.4 与 §二.d）：ACP 面「无开放 promptTurn 时引擎不发射事件」
     // 造成空闲期黑洞（靠 session_busy 重投兜底，曾挂死 136s）。RPC 面**消解**了这条：
@@ -319,11 +319,11 @@ describe('锚点 · omp-rpc 元坑 4 + omp 家族坑 d（只吃一条到达路�
 
 // ================================================= 元坑 5 增量文本 O(n²)
 
-describe('锚点 · omp-rpc 元坑 5（增量文本无节流无上限 → O(n²)）', () => {
+describe('锚点 · omp 元坑 5（增量文本无节流无上限 → O(n²)）', () => {
   it('【元坑5】过程流走共享 SubagentStream：尾沿节流（下发帧 ≪ 增量数）+ 收敛点现场读当前全文', async () => {
     // 防的坑（04-pitfalls §一.5，`4a16774` 同一个 bug 四家各修一遍）：按 delta 逐条
     // 重发**全文**会把 IPC 与落盘吹成 O(n²)。三件必备 = 节流器 + 上限 + **尾沿现场读
-    // 当前值**（读闭包快照会丢节流窗口内的最新增量）。omp-rpc 一律走共享件
+    // 当前值**（读闭包快照会丢节流窗口内的最新增量）。omp 一律走共享件
     // `subagentStream`（红线 11 / DENY_RULES `deny.local-transcript-coalescer`），
     // 本锚点从**行为**上钉死这两条（不重写实现，也不检查实现文本）。
     const { adapter, as, events } = makeAdapter();
@@ -355,7 +355,7 @@ describe('锚点 · omp-rpc 元坑 5（增量文本无节流无上限 → O(n²)
 
 // ================================================ 元坑 6 显式 undefined 擦键
 
-describe('锚点 · omp-rpc 元坑 6（显式 undefined 擦键 / 浅合并）', () => {
+describe('锚点 · omp 元坑 6（显式 undefined 擦键 / 浅合并）', () => {
   it('【元坑6】缺值帧不建键：tool.upsert 无 content 键、终态子代理卡无 stats 键（浅合并不擦上一帧）', async () => {
     // 防的坑（04-pitfalls §一.6，`d3c383c1`）：`content` 在渲染层是
     // `{...prev, ...next}` 浅合并 —— 显式 `undefined` 的键会**擦掉**上一帧的值。
@@ -374,7 +374,8 @@ describe('锚点 · omp-rpc 元坑 6（显式 undefined 擦键 / 浅合并）', 
     as.handleFrame({ type: 'tool_execution_update', toolCallId: 'c1', toolName: 'bash', partialResult: { content: [] } });
     expect('content' in cardsFor(events, 'c1').at(-1)!).toBe(false);
 
-    // 子代理：progress 帧带 stats，终态帧不带 → 终态卡必须**不带** stats 键。
+    // 子代理：progress 帧带 stats，终态帧不带 → 终态卡必须**保活**上一帧的 stats
+    //（否则收口瞬间卡面丢掉用量；2026-10-21 拆卡契约要求逐成员 stats 常驻）。
     as.handleFrame(subagentLifecycle({ status: 'started' }));
     as.handleFrame({
       type: 'subagent_progress',
@@ -389,14 +390,18 @@ describe('锚点 · omp-rpc 元坑 6（显式 undefined 擦键 / 浅合并）', 
     as.handleFrame(subagentLifecycle({ status: 'completed' }));
     const terminal = cardsFor(events, 'call_1').at(-1)!;
     expect(terminal.content?.subagent).toBeDefined(); // 模型徽标仍在
-    expect('stats' in (terminal.content!.subagent as Json)).toBe(false); // 但不是 undefined 键
+    expect((terminal.content!.subagent as Json).stats).toEqual({
+      totalTokens: 5384,
+      totalDurationMs: 12,
+      totalToolUseCount: 0,
+    });
     void adapter.dispose();
   });
 });
 
 // =============================================== 元坑 7 虚拟协议路径污染
 
-describe('锚点 · omp-rpc 元坑 7（虚拟协议路径污染变更台账）', () => {
+describe('锚点 · omp 元坑 7（虚拟协议路径污染变更台账）', () => {
   it('【元坑7】适配器不产 locations；一旦要产必须过 toolCard 的 filterLocations 真源', async () => {
     // 防的坑（04-pitfalls §一.7）：`agent://` `pr://` `xd://` 等虚拟命名空间会自然
     // 出现在工具 locations / 编辑路径里，漏过滤 = 「改了 0 个文件却多出一条变更」。
@@ -418,7 +423,7 @@ describe('锚点 · omp-rpc 元坑 7（虚拟协议路径污染变更台账）',
 
 // ====================================================== 元坑 8 空内容被拒
 
-describe('锚点 · omp-rpc 元坑 8（发空内容 → 上游拒且污染整段历史）', () => {
+describe('锚点 · omp 元坑 8（发空内容 → 上游拒且污染整段历史）', () => {
   it('【元坑8】按「有效载荷」判空：空白文本 + 不可用附件仍拒发（不是按 attachments.length）', async () => {
     // 防的坑（04-pitfalls §一.8）：空 text 块会被上游 400 拒且**污染之后每一轮**。
     // 不变量是「最终载荷非空」（blocks >= 1）。附件不可读（非白名单格式 / 读失败）
@@ -441,7 +446,7 @@ describe('锚点 · omp-rpc 元坑 8（发空内容 → 上游拒且污染整段
 
 // ============================================ 元坑 9 致命失败当正常文本吐回
 
-describe('锚点 · omp-rpc 元坑 9（引擎把致命失败当正常正文吐回）', () => {
+describe('锚点 · omp 元坑 9（引擎把致命失败当正常正文吐回）', () => {
   it('【元坑9】尾沿特征命中 → 改判 provider error 且不发 contextLost（引擎上下文完好）', async () => {
     // 防的坑（04-pitfalls §一.9，`3097aa8` / `3c9b52a9`）：omp 把
     // 「Generation failed with finish reason: …」或畸形工具调用的回执 dump 当**普通正文**
@@ -483,7 +488,7 @@ describe('锚点 · omp-rpc 元坑 9（引擎把致命失败当正常正文吐�
   });
 });
 
-describe('锚点 · omp-rpc 元坑 9 补（伪工具转录当正常正文吐回）', () => {
+describe('锚点 · omp 元坑 9 补（伪工具转录当正常正文吐回）', () => {
   /** 2026-10-18 实测事故节选：```cmd + 工具语法 + 伪输出围栏（两块）。 */
   const TRANSCRIPT = [
     '```cmd',
@@ -563,23 +568,23 @@ describe('锚点 · omp-rpc 元坑 9 补（伪工具转录当正常正文吐回�
 
 // ===================================== 元坑 10 平台层 + 逐引擎家族坑 a
 
-describe('锚点 · omp-rpc 元坑 10 与家族坑 a（平台层复用 / cwd 与 --add-dir）', () => {
-  it('【元坑10·红线11】omp-rpc 与旧 omp 共享同一二进制与解析：薄包装 = 同一函数引用（禁 fork 一份）', () => {
+describe('锚点 · omp 元坑 10 与家族坑 a（平台层复用 / cwd 与 --add-dir）', () => {
+  it('【元坑10·红线11】omp 身份模块 = 共享解析件的薄包装：同一函数引用（禁 fork 一份）', () => {
     // 防的坑（04-pitfalls §一.10/§一.11）：树杀 / 系统 Node 探测 / 版本解析这一层
-    // 是全仓唯一「提取后再没复发」的一层；omp-rpc 与旧 omp 跑的是**同一个 omp 二进制**，
-    // 解析与 env 必须是同一份实现（`../ompShared/resolveOmp`），本目录只许新增**身份常量**。
+    // 是全仓唯一「提取后再没复发」的一层；解析与 env 必须是同一份实现
+    //（`../ompShared/resolveOmp`），本目录只许新增**身份常量**。
     // 判据：引用相等（不是「行为像」，是同一个函数对象）。
-    expect(ompRpcResolve.resolveOmpCli).toBe(ompResolve.resolveOmpCli);
-    expect(ompRpcResolve.ompSpawnEnv).toBe(ompResolve.ompSpawnEnv);
-    expect(ompRpcResolve.fetchOmpCatalogCached).toBe(ompResolve.fetchOmpCatalogCached);
-    expect(ompRpcResolve.OMP_RPC_ENGINE_ID).toBe('omp-rpc');
+    expect(ompResolve.resolveOmpCli).toBe(ompSharedResolve.resolveOmpCli);
+    expect(ompResolve.ompSpawnEnv).toBe(ompSharedResolve.ompSpawnEnv);
+    expect(ompResolve.fetchOmpCatalogCached).toBe(ompSharedResolve.fetchOmpCatalogCached);
+    expect(ompResolve.OMP_ENGINE_ID).toBe('omp');
   });
 
   it('【家族坑a·契约408】spawn 用 argv 数组 + 显式会话 cwd，绝不过 shell 拼接；--add-dir 逐根下发', async () => {
     // 防的坑（04-pitfalls §二.a）：`--add-dir`（与 spawn cwd）决定 shell 工具的工作目录，
     // 漏传 = 命令落到 CLI 自己的 scratch 目录（用户看不见的角落里改文件）。
     // 另防契约 408：跨平台 spawn 外部 CLI **不得**依赖 shell 字符串拼接（注入面 + 转义坑）。
-    const args = buildOmpRpcArgs({ cwd: '/proj', extraDirs: ['/extra-a', '/extra-b'] });
+    const args = buildOmpArgs({ cwd: '/proj', extraDirs: ['/extra-a', '/extra-b'] });
     expect(args).toEqual(expect.arrayContaining(['--add-dir', '/extra-a', '--add-dir', '/extra-b']));
 
     // 真身传输层：受控假子进程，只断言「交给 spawn 的参数」。
@@ -627,7 +632,7 @@ describe('锚点 · omp-rpc 元坑 10 与家族坑 a（平台层复用 / cwd 与
     spawnState.spawn.mockReset();
     spawnState.spawn.mockReturnValue(child);
 
-    const transport = new OmpRpcTransport({
+    const transport = new OmpTransport({
       command: 'omp',
       args,
       cwd: '/proj',
@@ -650,7 +655,7 @@ describe('锚点 · omp-rpc 元坑 10 与家族坑 a（平台层复用 / cwd 与
 
 // ================================ 元坑 11（出口清点）与元坑 13（状态机输入键）
 
-describe('锚点 · omp-rpc 元坑 11（共享件加字段只改主路径 → 出口漏改）', () => {
+describe('锚点 · omp 元坑 11（共享件加字段只改主路径 → 出口漏改）', () => {
   it('【元坑11】byModel 分账贯穿「在途快照」与「结算行」两个出口（加字段不许漏出口）', async () => {
     // 防的坑（04-pitfalls §一.11，实测两起）：给 `UsageInfo` 加 `byModel` 时
     // `checkpointRow` 三个调用点只接了 2 处 → 退出冲账把带分账的行整行冲掉，
@@ -672,13 +677,13 @@ describe('锚点 · omp-rpc 元坑 11（共享件加字段只改主路径 → �
   });
 });
 
-describe('锚点 · omp-rpc 元坑 13（状态机提取物的输入键没贯穿三处）', () => {
+describe('锚点 · omp 元坑 13（状态机提取物的输入键没贯穿三处）', () => {
   it('【元坑13】子代理用量采集按 sessionFile 分键：两个文件互不顶替，同文件重复登记幂等', () => {
     // 防的坑（04-pitfalls §一.13）：状态机类提取物若「去重按 key、落缓存单槽位」，
-    // 缝里会长出「并发问两个不同入参时，第二方拿到第一方的结果」。omp-rpc 的子代理
+    // 缝里会长出「并发问两个不同入参时，第二方拿到第一方的结果」。omp 的子代理
     // 用量采集以 **sessionFile 为输入键**（RPC 帧天然带该字段，不做目录发现 ——
     // 见 `subagentUsage.ts` 头注：目录发现会把父会话一起读进来双计）。
-    const dir = mkdtempSync(join(tmpdir(), 'omp-rpc-pit13-'));
+    const dir = mkdtempSync(join(tmpdir(), 'omp-pit13-'));
     try {
       const fileA = join(dir, 'A.jsonl');
       const fileB = join(dir, 'B.jsonl');
@@ -691,7 +696,7 @@ describe('锚点 · omp-rpc 元坑 13（状态机提取物的输入键没贯穿�
       writeFileSync(fileA, line(10));
       writeFileSync(fileB, line(1_000));
 
-      const tracker = new OmpRpcSubagentUsage();
+      const tracker = new OmpSubagentUsage();
       // 实例起始时刻**早于**文件出生 → 两文件都从 0 采（否则会按「上一实例已报过」
       // 从 EOF 起算，本锚点会假绿）。
       tracker.begin(Date.now() - 60_000);
@@ -718,20 +723,20 @@ describe('锚点 · omp-rpc 元坑 13（状态机提取物的输入键没贯穿�
 
 // =============================================== 元坑 12 注释与代码对账
 
-describe('锚点 · omp-rpc 元坑 12（「为什么不提取」的注释没对账 → 错注释变成护身符）', () => {
+describe('锚点 · omp 元坑 12（「为什么不提取」的注释没对账 → 错注释变成护身符）', () => {
   it('【元坑12】头注声明的共享件必须真被接线：注释不是证据，代码才是', () => {
     // 防的坑（04-pitfalls §一.12）：一句与代码不符的注释把一次零风险收敛挡了整整一轮
-    // （「各家转录上限互不相同」—— 实测四家完全相同）。omp-rpc 头注明确声明
+    // （「各家转录上限互不相同」—— 实测四家完全相同）。omp 头注明确声明
     // 「共享件直用（红线 11，禁重写）」清单；本锚点把**注释里的承诺**与**代码里的
     // import** 对账。特别注意 omp(ACP) 是**按设计不并入 BackgroundLedger** 的
-    // 刻意分叉（04-pitfalls §一.2），omp-rpc **不得沉默继承**该分叉 —— 它的头注与
+    // 刻意分叉（04-pitfalls §一.2），omp **不得沉默继承**该分叉 —— 它的头注与
     // 实现都必须是「并入共享账本」。
-    const src = readFileSync(join(process.cwd(), 'src/main/engine/ompRpc/OmpRpcAdapter.ts'), 'utf8');
+    const src = readFileSync(join(process.cwd(), 'src/main/engine/omp/OmpAdapter.ts'), 'utf8');
     expect(src).toContain('共享件直用（红线 11，禁重写）');
     for (const mod of ['../toolCard', '../turnUsage', '../turnWatchdog', '../backgroundLedger', '../subagentStream']) {
       expect(src.includes(`from '${mod}'`)).toBe(true);
     }
-    const transportSrc = readFileSync(join(process.cwd(), 'src/main/engine/ompRpc/rpcTransport.ts'), 'utf8');
+    const transportSrc = readFileSync(join(process.cwd(), 'src/main/engine/omp/rpcTransport.ts'), 'utf8');
     expect(transportSrc.includes("from '../killTree'")).toBe(true);
 
     // 行为侧对账（同一件事的第二半）：账本真的是共享件的那一个（会广播快照），
@@ -773,8 +778,8 @@ describe('锚点 · omp 家族坑 c（`<task-result>` 匹配键 = id，同角色
     // 防的坑（04-pitfalls §二.c）：`<task-result>` 的匹配键是 **id（agentId）**，
     // 不是角色名 —— 同批同角色会撞同一槽位（历史事故：一批 5 个 task 只回来一半）。
     const { adapter, as, events } = makeAdapter();
-    as.handleFrame(subagentLifecycle({ id: 'SubA', parentToolCallId: 'call_A', sessionFile: '/tmp/omp-rpc-fixture/SubA.jsonl' }));
-    as.handleFrame(subagentLifecycle({ id: 'SubB', parentToolCallId: 'call_B', sessionFile: '/tmp/omp-rpc-fixture/SubB.jsonl' }));
+    as.handleFrame(subagentLifecycle({ id: 'SubA', parentToolCallId: 'call_A', sessionFile: '/tmp/omp-fixture/SubA.jsonl' }));
+    as.handleFrame(subagentLifecycle({ id: 'SubB', parentToolCallId: 'call_B', sessionFile: '/tmp/omp-fixture/SubB.jsonl' }));
     expect(cardsFor(events, 'call_A').length).toBeGreaterThan(0);
     expect(cardsFor(events, 'call_B').length).toBeGreaterThan(0);
 

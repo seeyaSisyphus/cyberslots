@@ -14,6 +14,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 import { writeFileAtomicSync } from '../util/atomicFile';
 import { extname, join } from 'node:path';
+import { LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 
 const TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_ENTRIES = 500;
@@ -56,7 +57,10 @@ export class DocumentFailureCache {
         const e = v as Partial<FailureEntry>;
         if (typeof e.engine !== 'string' || typeof e.modelId !== 'string' || typeof e.ext !== 'string') continue;
         if (typeof e.at !== 'number' || e.at < cutoff) continue;
-        this.entries[k] = { engine: e.engine, modelId: e.modelId, ext: e.ext, at: e.at };
+        // 退役引擎 id 归一（`omp-rpc` → `omp`）：键里也带 engine，必须重算键，
+        // 否则旧记录既命不中新查询、又白占缓存位。
+        const engine = e.engine === LEGACY_ENGINE_ID_OMP_RPC ? 'omp' : e.engine;
+        this.entries[this.key(engine, e.modelId, e.ext)] = { engine, modelId: e.modelId, ext: e.ext, at: e.at };
       }
     } catch {
       this.entries = {};

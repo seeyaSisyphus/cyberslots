@@ -25,7 +25,11 @@ import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapsh
   TowerInboxView,
   TowerSnapshot,
 } from '@shared/types';
-import { ENGINE_LABELS } from '@shared/types';
+import {
+  ENGINE_LABELS,
+  LEGACY_OMP_RPC_HIDDEN_MODELS_DELTA_KEY,
+  coerceEngineId,
+} from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
 import { inferDeathHypothesis } from '@shared/bootTrace';
@@ -87,7 +91,6 @@ import {
   type RemoteScreencastSnapshotResult,
   type RemoteScreencastUnlockResult,
 } from '@shared/remote';
-import { imageLimitForEngine, raceImageLimitForEngines, MOBILE_IMAGE_BASE64_MAX, RACE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
@@ -117,7 +120,18 @@ import { DeviceRegistry, RemoteError } from './deviceRegistry';
 import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
 import type { WebPushService } from './webPushService';
-import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
+import {
+  collectUndoAttachments,
+  cronAttachmentLimits,
+  mergeAttachmentParams,
+  planRemoteAttachments,
+  raceAttachmentLimits,
+  saveRemoteAttachments,
+  sessionAttachmentLimits,
+  splitCronAttachments,
+  USER_IMAGE_RETURN_MAX_BYTES,
+  type AttachmentIngestLimits,
+} from './attachmentStore';
 import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, resolveWorkspaceFileInRoots, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots, listStart } from './fsBrowse';
@@ -160,17 +174,8 @@ export function remoteTerminalKey(sessionId: string): string {
   return REMOTE_TERMINAL_PREFIX + sessionId;
 }
 
-/** 定时任务附件上限：6 张 / base64 合计 ≤ 5MB（cron 路径专用，保持原口径）。
- *  注意：这不是「8MB 单帧」的产物 —— host ws 的**解压后**硬闸是 32MiB
- *  （`src/main/remote/relayLeg.ts` 的 maxPayload ⇄ `resources/relay-server/relay.js`
- *  的 MAX_PAYLOAD）。session.send 系会话图片额度已改走 @shared/mobileImagePolicy
- *  （引擎感知：omp 5 张 / 其余 10 张，7MiB）。 */
-const MAX_ATTACHMENTS = 6;
-const MAX_ATTACHMENTS_BASE64_TOTAL = 5 * 1024 * 1024;
 /** session.send 系 fileAttachments（文件魔法贴路径）上限：单条消息最多引用 20 个文件。 */
 const MAX_FILE_ATTACHMENTS = 20;
-/** 历史消息图片回传单文件上限：按手机上传 base64 总量折算，约 3.75MB 原图。 */
-
 
 const RACE_PRE_JUDGE_MODES: readonly RacePreJudgeMode[] = ['off', 'suggest', 'auto', 'designate'];
 const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
@@ -182,7 +187,6 @@ const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
   'preferC',
 ];
 const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = ['planA', 'planB', 'planC', 'rebuttalA', 'rebuttalB', 'rebuttalC', 'finalPlan', 'audit', 'preJudgeDetail'];
-const USER_IMAGE_RETURN_MAX_BYTES = Math.floor(MAX_ATTACHMENTS_BASE64_TOTAL * 3 / 4);
 
 export interface RpcCtx {
   connId: string;
@@ -532,7 +536,7 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     if (!Array.isArray(p.builtinAgentSwitches) || p.builtinAgentSwitches.some((v) => typeof v !== 'string')) return null;
     patch.builtinAgentSwitches = p.builtinAgentSwitches as string[];
   }
-  // 模型展示黑名单（opencode / omp / omp-rpc）：**逐 slug 增量**写，主进程对权威当前值合并。
+  // 模型展示黑名单（opencode / omp）：**逐 slug 增量**写，主进程对权威当前值合并。
   //
   // 为什么不是整表（这是跨端同步正确性的关键，勿改回整表）：用户的动作是「点某一行
   // 的眼睛」，他从未检视数组里另外那几百项；整表写入等于替他没看过的每一项都做断言，
@@ -553,8 +557,9 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   // **不在这里合并** —— 合并真源是 @shared/remote 的 `resolveHiddenModelsDeltaPatch`
   //（与桌面 IPC.settingsSet 同一份实现），由调用方对**权威当前值**应用；
   // sanitize 里看不到「合并基准」，预合并一次会让两处实现分叉。
-  for (const key of ['opencodeHiddenModelsDelta', 'ompRpcHiddenModelsDelta'] as const) {
-    const raw = p[key];
+  for (const key of ['opencodeHiddenModelsDelta', 'ompHiddenModelsDelta'] as const) {
+    // 退役 id 兼容：旧手机端仍发 `ompRpcHiddenModelsDelta` → 就地归一。
+    const raw = p[key] ?? (key === 'ompHiddenModelsDelta' ? p[LEGACY_OMP_RPC_HIDDEN_MODELS_DELTA_KEY] : undefined);
     if (raw === undefined) continue;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const d = raw as Record<string, unknown>;
@@ -649,8 +654,8 @@ const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
   kimi: false,
   codex: true,
   opencode: true,
-  // omp-rpc 的模型目录来自 `fetchOmpCatalogCached` → 展示名同源可得。
-  'omp-rpc': true,
+  // omp 的模型目录来自 `fetchOmpCatalogCached` → 展示名同源可得。
+  'omp': true,
   antigravity: false,
   claude: false,
   dsh: true,
@@ -751,7 +756,7 @@ function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promi
 function defaultEffortsFor(engine: EngineId): string[] {
   if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
   if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
-  if (engine === 'omp-rpc') return ['off', 'auto'];
+  if (engine === 'omp') return ['off', 'auto'];
   return [];
 }
 
@@ -762,7 +767,7 @@ function availabilityFromSnap(settings: SettingsStore, snap: EngineConfigsSnapsh
     kimi: snap.kimi.exists,
     codex: snap.codex.exists,
     opencode: snap.opencode.installed,
-    'omp-rpc': snap['omp-rpc'].installed,
+    'omp': snap['omp'].installed,
     antigravity: snap.antigravity.installed,
     claude: snap.claude.installed,
     dsh: !!settings.get().dshEnabled && snap.dsh.installed,
@@ -928,7 +933,7 @@ export class RpcHandler {
     const ompRaw = fetchOmpCatalogCached(force);
     const dshRaw = this.deps.dshCatalog ? this.deps.dshCatalog.get(force) : null;
     const ocP = ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null);
-    const ompP = settleSegment(ompRaw, 0, 'omp-rpc');
+    const ompP = settleSegment(ompRaw, 0, 'omp');
     const dshP = dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null);
     const [ocCatalog, ompCatalog, dshCatalog] = await Promise.all([ocP, ompP, dshP]);
     // 被放弃的段：结果非 null 说明它是**自己**落地的（含失败值），无需自愈回调；
@@ -945,14 +950,14 @@ export class RpcHandler {
     //  - 真实空目录（无 error、models 为空）→ 可用，如实表达「确实没有」。
     const segUsable = (engine: EngineId): boolean => {
       if (engine === 'opencode') return !!ocCatalog && !ocCatalog.error;
-      // omp-rpc 的目录段（同一次拉取的 ompCatalog）。
-      if (engine === 'omp-rpc') return !!ompCatalog && !ompCatalog.error;
+      // omp 的目录段（同一次拉取的 ompCatalog）。
+      if (engine === 'omp') return !!ompCatalog && !ompCatalog.error;
       if (engine === 'dsh') return !!dshCatalog && (!dshCatalog.error || (dshCatalog.presets?.length ?? 0) > 0);
       return true;
     };
       const settings = this.deps.settings.get();
       const hidden = new Set(settings.opencodeHiddenModels ?? []);
-      const ompRpcHidden = new Set(settings.ompRpcHiddenModels ?? []);
+      const ompHidden = new Set(settings.ompHiddenModels ?? []);
       const agyHidden = new Set(settings.antigravityHiddenModels ?? []);
       const out: RemoteEngineSettingsCatalog = {};
 
@@ -976,10 +981,10 @@ export class RpcHandler {
         models = (ocCatalog?.models ?? [])
           .filter((m) => !hidden.has(m.slug))
           .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? []));
-      } else if (engine === 'omp-rpc') {
-        // 目录来自 `omp models --json`，黑名单是 `ompRpcHiddenModels`。
+      } else if (engine === 'omp') {
+        // 目录来自 `omp models --json`，黑名单是 `ompHiddenModels`。
         models = (ompCatalog?.models ?? [])
-          .filter((m) => !ompRpcHidden.has(m.slug))
+          .filter((m) => !ompHidden.has(m.slug))
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto']));
       } else if (engine === 'antigravity') {
         const staticModels: RemoteEngineModelOption[] = [
@@ -1013,7 +1018,7 @@ export class RpcHandler {
         defaultEfforts: defaultEffortsFor(engine),
         // 模型展示管理行（**未过滤**黑名单）：`models` 已滤掉隐藏项，手机端若拿它
         // 渲染管理列表，刚隐藏的模型当场消失、再也点不回来。故管理面另给全量行
-        // （只给 opencode/omp/omp-rpc —— 其余引擎没有隐藏黑名单，无此面）。
+        // （只给 opencode/omp —— 其余引擎没有隐藏黑名单，无此面）。
         // label 取**裸展示名**，与桌面 SettingsView 的 VisibilityRow 同源；
         // provider 分组靠 providerID/providerName，绝不切分 label。
         ...(engine === 'opencode'
@@ -1029,7 +1034,7 @@ export class RpcHandler {
               },
             }
           : {}),
-        ...(engine === 'omp-rpc'
+        ...(engine === 'omp'
           ? {
               visibility: {
                 rows: (ompCatalog?.models ?? []).map((m) => ({
@@ -1433,7 +1438,7 @@ export class RpcHandler {
     const role = (key: RaceRole, fallback: RaceRoleConfig | undefined): RaceRoleConfig => {
       const raw = rawRoles[key];
       const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-      const engine = typeof obj.engine === 'string' && obj.engine.trim() ? (obj.engine as EngineId) : fallback?.engine ?? 'codex';
+      const engine = typeof obj.engine === 'string' && obj.engine.trim() ? coerceEngineId(obj.engine) : fallback?.engine ?? 'codex';
       const modelId = typeof obj.modelId === 'string' ? obj.modelId.trim().slice(0, 200) : fallback?.modelId ?? '';
       const effort = typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort.trim().slice(0, 64) : fallback?.effort;
       // dsh agent preset：手机端 builder 行的模式选择走这里进 cfg（漏了则手机端
@@ -1481,15 +1486,17 @@ export class RpcHandler {
       }
     }
 
-    // 图片附件：复用 session.send 同一条落盘/校验链路（仅图片）。
-    // 额度按**实际收图的角色**取：赛马图片只随选手（A/B + 可选 C）的规划回合下发
+    // 附件：复用 session.send 同一条落盘/校验链路（图片 + 文档分桶）。
+    // 图片额度按**实际收图的角色**取：赛马图片只随选手（A/B + 可选 C）的规划回合下发
     // （RaceOrchestrator 的 g.attachments 只进 runRacerTurn；runPreJudge 不传附件），
     // 任一收图选手为 omp 时整场按 5 张收口（omp 对超预算图片静默裁旧图，必须客户端先拦）。
+    // 兼容旧客户端的 `images` 字段：与 `attachments` 合并后再统一校验。
     const raceRacerEngines = [cfg.racerA?.engine, cfg.racerB?.engine, cfg.racerC?.engine];
-    const attachmentPaths = await this.ingestAttachments(meta.id, params.images, {
-      count: raceImageLimitForEngines(raceRacerEngines),
-      base64: RACE_IMAGE_BASE64_MAX,
-    });
+    const attachmentPaths = await this.ingestAttachments(
+      meta.id,
+      mergeAttachmentParams(params.images, params.attachments),
+      raceAttachmentLimits(raceRacerEngines),
+    );
 
     // 上下文摘录：新版客户端自己生成并随请求传入（用户在发令面板逐条勾选/编辑过）。
     // 参数**存在即为权威**——传空串 = 用户关掉了携带，绝不回落自动生成；
@@ -1584,12 +1591,14 @@ export class RpcHandler {
     const stageAtRequest = group.stage;
     const configAtRequest = group.roles[role];
     const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS).trim();
-    const hasImages = Array.isArray(params.images) && params.images.length > 0;
-    if (!text && !hasImages) throw new RemoteError(-32602, 'invalid_params: text');
-    const paths = await this.ingestAttachments(sessionId, params.images, {
-      count: imageLimitForEngine(group.roles[role].engine),
-      base64: MOBILE_IMAGE_BASE64_MAX,
-    });
+    const mergedAttachments = mergeAttachmentParams(params.images, params.attachments);
+    const hasAttachments = Array.isArray(mergedAttachments) && mergedAttachments.length > 0;
+    if (!text && !hasAttachments) throw new RemoteError(-32602, 'invalid_params: text');
+    const paths = await this.ingestAttachments(
+      sessionId,
+      mergedAttachments,
+      sessionAttachmentLimits(group.roles[role].engine),
+    );
     // Image ingestion is asynchronous. Reject if the stage/role changed while bytes were written.
     const current = race.get(group.id);
     if (!current || current.stage !== stageAtRequest || current.interrupted || current.sessions[role] !== sessionId ||
@@ -1745,7 +1754,7 @@ export class RpcHandler {
     }
     const raw = params.cfg && typeof params.cfg === 'object' ? (params.cfg as Record<string, unknown>) : {};
     const prev = group.roles[role as RaceRole];
-    const engine = typeof raw.engine === 'string' && raw.engine.trim() ? (raw.engine as EngineId) : prev?.engine;
+    const engine = typeof raw.engine === 'string' && raw.engine.trim() ? coerceEngineId(raw.engine) : prev?.engine;
     if (!engine) throw new RemoteError(-32602, 'invalid_params: cfg.engine');
     const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim().slice(0, 200) : prev?.modelId ?? '';
     const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim().slice(0, 64) : undefined;
@@ -2284,7 +2293,7 @@ export class RpcHandler {
     if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || startTs > endTs) {
       throw new RemoteError(-32602, 'invalid_params: startTs/endTs');
     }
-    const engine = params.engine == null || params.engine === '' ? undefined : (str(params.engine, 'engine', 64) as EngineId);
+    const engine = params.engine == null || params.engine === '' ? undefined : coerceEngineId(str(params.engine, 'engine', 64));
     const query: UsageStatsQuery = { startTs, endTs, engine };
     return this.deps.sessions.usageStats(query);
   }
@@ -2426,43 +2435,19 @@ export class RpcHandler {
     return this.cronList();
   }
 
-  /** cron.save 的附件落盘：保留桌面路径字符串；base64 图片先写入
+  /** cron.save 的附件落盘：保留桌面路径字符串；base64 载荷（图片或文档）先写入
    *  userData/remote-attachments/cron-upload/<taskId>/，再由 CronService
-   *  materializeAttachments 复制到任务自有托管目录。 */
+   *  materializeAttachments 复制到任务自有托管目录。
+   *
+   *  校验复用 `ingestAttachments`（与 session.send 同一份类型/张数/体积判据）——
+   *  文档不再被图片白名单拒绝；拒绝仍先于任何落盘。 */
   private async ingestCronAttachments(raw: unknown, taskId: string): Promise<string[]> {
-    if (!Array.isArray(raw)) return [];
-    const paths: string[] = [];
-    const uploads: RemoteAttachmentInput[] = [];
-    let totalBase64 = 0;
-    for (const item of raw) {
-      if (typeof item === 'string') {
-        if (item.trim()) paths.push(item);
-        continue;
-      }
-      if (item && typeof item === 'object') {
-        const obj = item as Record<string, unknown>;
-        const mime = typeof obj.mime === 'string' ? obj.mime : '';
-        const data = typeof obj.dataBase64 === 'string' ? obj.dataBase64 : '';
-        if (!isAllowedImageMime(mime) || !data) throw new RemoteError(-32602, 'invalid_params: attachment');
-        totalBase64 += data.length;
-        if (uploads.length >= MAX_ATTACHMENTS || totalBase64 > MAX_ATTACHMENTS_BASE64_TOTAL) {
-          throw new RemoteError(-32602, 'attachment_too_large');
-        }
-        uploads.push({
-          name: typeof obj.name === 'string' ? obj.name : undefined,
-          mime,
-          dataBase64: data,
-        });
-        continue;
-      }
-      throw new RemoteError(-32602, 'invalid_params: attachment');
-    }
+    const { paths, uploads } = splitCronAttachments(raw);
     if (uploads.length) {
       const root = join(app.getPath('userData'), 'remote-attachments', 'cron-upload');
       // 目录名与 CronService 的托管目录**共用同一真源**（原先是本文件手抄的一份
       // sanitize，两处若分叉会出现「中转落在 A、物化读 B」的静默失配）。
-      const safeTaskId = sanitizeCronTaskId(taskId);
-      const saved = await saveRemoteAttachments(root, safeTaskId, uploads);
+      const saved = await this.ingestAttachments(sanitizeCronTaskId(taskId), uploads, cronAttachmentLimits(), root);
       paths.push(...saved);
     }
     return paths.slice(0, 64);
@@ -2502,11 +2487,11 @@ export class RpcHandler {
     const existing = sendInFlight.get(key);
     if (existing) return existing.promise;
 
-    // 附件（手机相册图片）：先校验落盘，失败即整个请求报错（不产生半条消息）。
+    // 附件（手机图片 + 文档）：先分类校验再落盘，失败即整个请求报错（不产生半条消息）。
     // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
     const fileRefPaths = this.ingestFileAttachments(meta, params.fileAttachments);
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
+      ...(await this.ingestAttachments(meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
       ...fileRefPaths,
     ];
 
@@ -2584,7 +2569,7 @@ export class RpcHandler {
     if (existing) return existing.promise;
     const goalFileRefPaths = this.ingestFileAttachments(meta, params.fileAttachments);
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
+      ...(await this.ingestAttachments(meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
       ...goalFileRefPaths,
     ];
     const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
@@ -2681,37 +2666,21 @@ export class RpcHandler {
       });
   }
 
-  /** 手机端图片附件校验 + 落盘。缺省/空数组 → []；非法即抛 RemoteError。
+  /** 手机端附件（图片 + 文档）校验 + 落盘。缺省/空数组 → []；非法即抛 RemoteError。
    *
-   *  额度**不再写死**：会话路径传 `{ count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX }`，
-   *  赛马路径传 `{ count: raceImageLimitForEngines(...), base64: RACE_IMAGE_BASE64_MAX }` ——
-   *  张数/体积判据的唯一真源是 `@shared/mobileImagePolicy`。省略 limits 时保持旧的
-   *  6 张 / 5MiB 口径（cron 等既有调用方行为不变）。
-   *
-   *  两类拒绝的语义必须保持可区分且**先于任何落盘/消息落账**：张数溢出
-   *  `invalid_params: too many attachments`；字节溢出 `attachment_too_large`。 */
+   *  类型 / 张数 / 体积判据全部收口在 `@shared/mobileAttachmentPolicy` 的
+   *  `planAttachments`（经 `./attachmentStore` 的 `planRemoteAttachments` 映射错误码），
+   *  这里只保留「先校验、后落盘」的顺序：拒绝必须先于任何落盘与消息落账。
+   *  `root` 只给 cron 用（中转目录 `remote-attachments/cron-upload`），默认会话根。 */
   private async ingestAttachments(
     sessionId: string,
     raw: unknown,
-    limits: { count?: number; base64?: number } = {},
+    limits: AttachmentIngestLimits = {},
+    root: string = this.attachmentRoot(),
   ): Promise<string[]> {
-    if (raw === undefined || raw === null) return [];
-    if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: attachments');
-    const countLimit = limits.count ?? MAX_ATTACHMENTS;
-    const base64Limit = limits.base64 ?? MAX_ATTACHMENTS_BASE64_TOTAL;
-    if (raw.length > countLimit) throw new RemoteError(-32602, 'invalid_params: too many attachments');
-    let total = 0;
-    const items: RemoteAttachmentInput[] = [];
-    for (const it of raw) {
-      const mime = typeof (it as { mime?: unknown })?.mime === 'string' ? (it as { mime: string }).mime : '';
-      const data = typeof (it as { dataBase64?: unknown })?.dataBase64 === 'string' ? (it as { dataBase64: string }).dataBase64 : '';
-      if (!isAllowedImageMime(mime) || !data) throw new RemoteError(-32602, 'invalid_params: attachment');
-      total += data.length;
-      if (total > base64Limit) throw new RemoteError(-32602, 'attachment_too_large');
-      items.push({ mime, dataBase64: data });
-    }
+    const items = planRemoteAttachments(raw, limits);
     try {
-      return await saveRemoteAttachments(this.attachmentRoot(), sessionId, items);
+      return await saveRemoteAttachments(root, sessionId, items);
     } catch (err) {
       log.warn(SCOPE, 'attachment save failed', { sessionId }, err instanceof Error ? err : undefined);
       throw new RemoteError(-32603, 'attachment_save_failed');
@@ -2762,7 +2731,7 @@ export class RpcHandler {
     // 走 setGoalTo 而非普通 prompt —— 与桌面 Composer 目标模式 busy 入队同语义。
     const goal = params.goal === true;
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
+      ...(await this.ingestAttachments(meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
       ...this.ingestFileAttachments(meta, params.fileAttachments),
     ];
     // ack 红线：必须等渲染层实际应用队列变更（桌面队列是唯一权威：可见/outbox
@@ -2810,7 +2779,7 @@ export class RpcHandler {
     const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
     if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
     const attachmentPaths = [
-      ...(await this.ingestAttachments(meta.id, params.attachments, { count: imageLimitForEngine(meta.engine), base64: MOBILE_IMAGE_BASE64_MAX })),
+      ...(await this.ingestAttachments(meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
       ...this.ingestFileAttachments(meta, params.fileAttachments),
     ];
     const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined);
@@ -2891,7 +2860,7 @@ export class RpcHandler {
     return sessions.cancelSubagents(meta.id, raw as string[]);
   }
 
-  /** session.retryCancel — 取消回合级自动重试（客户端链或 omp-rpc 引擎内重试）。
+  /** session.retryCancel — 取消回合级自动重试（客户端链或 omp 引擎内重试）。
    *  与桌面取消按钮同一条主进程链路（SessionManager.cancelAutoRetry）；无在途
    *  重试时 no-op。幂等：引擎侧已结束的重试由适配器 no-op 承接。 */
   private async sessionRetryCancel(params: Record<string, unknown>): Promise<Record<string, never>> {
@@ -3003,7 +2972,7 @@ export class RpcHandler {
       } else if (meta.engine === 'claude') {
         efforts = CLAUDE_EFFORTS;
         defaultEffort = 'max';
-      } else if (meta.engine === 'omp-rpc') {
+      } else if (meta.engine === 'omp') {
         // 启动后会推 thinking.update / thinking_level_changed（runtime 事件优先）；
         // 启动/切模型前先按模型目录水合 off/auto + 精细档（thinking[] 随模型变化，
         // 见 SessionManager.engineEffortsFor），否则切模型后手机端只剩基础两档。
@@ -3043,7 +3012,7 @@ export class RpcHandler {
    *  响应携带完整 SessionSummary：手机端可立即插入本地会话列表并跳转渲染，
    *  省掉「创建 → 再拉 session.list」的第二个往返；旧版手机端忽略多余字段。 */
   private async sessionCreate(params: Record<string, unknown>): Promise<{ sessionId: string; session: SessionSummary }> {
-    const engineId = str(params.engineId, 'engineId', 64) as EngineId;
+    const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
     const engines = await this.engineList(false);
     const info = engines.find((e) => e.id === engineId);
     if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
@@ -3608,7 +3577,8 @@ export class RpcHandler {
 
   /** session.undo：执行回退（还原影子 Git 快照 + 截断消息 + 沉淀 Token 台账 + 重置引擎）。
    *  返回被移除的提问文本与附件供手机端输入框回填；attachments 是桌面磁盘路径
-   *  手机端读不了，白名单图片就地转 data URL 一并返回（与 sessionGetUserImages 同规则）。 */
+   *  手机端读不了，白名单图片就地转 data URL（images），remote-upload 目录内的非图片
+   *  文档按 base64 回传（documents），其余工作区文件引用不回传。 */
   private async sessionUndo(params: Record<string, unknown>): Promise<RemoteUndoResult> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
@@ -3622,19 +3592,9 @@ export class RpcHandler {
       // 操作方手机靠 RPC 响应对账；其余在线手机需要消息级失效信号才会 refetch
       // 尾部（listChanged 只带 meta，不触发消息窗口重拉）。
       this.deps.service.push('session.invalidate', { sessionId: meta.id });
-      // undoToMessage 只截断消息不删附件文件，转 data URL 安全；文件被移动/删除时跳过该图。
-      const images: string[] = [];
-      for (const p of res.attachments ?? []) {
-        if (!inlineImageMime(p)) continue;
-        try {
-          if (statSync(p).size > USER_IMAGE_RETURN_MAX_BYTES) continue;
-          const url = inlineImageDataUrl(p);
-          if (url) images.push(url);
-        } catch {
-          // 保留其它图。
-        }
-      }
-      return images.length > 0 ? { ...res, images } : res;
+      // undoToMessage 只截断消息不删附件文件；图片转 data URL、remote-upload 内的
+      // 非图片文档转 base64 供输入框草稿回填（判据与读取下沉到 attachmentStore）。
+      return { ...res, ...collectUndoAttachments(res.attachments) };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new RemoteError(4000, msg);
@@ -3682,7 +3642,7 @@ export class RpcHandler {
   /** trust.confirm：手机端信任确认（untrusted 流程第二步），写本程序记录并
    *  传播引擎原生状态；返回体只含 propagated/warning 摘要，无敏感字段。 */
   private async trustConfirm(params: Record<string, unknown>): Promise<{ propagated: boolean; warning?: string }> {
-    const engineId = str(params.engine, 'engine', 64) as EngineId;
+    const engineId = coerceEngineId(str(params.engine, 'engine', 64));
     const cwd = str(params.cwd, 'cwd', 1024);
     const r = await trustService.confirm(engineId, cwd);
     log.info(SCOPE, 'trust confirmed via remote', { engine: engineId });
@@ -3976,7 +3936,7 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
-    const engineId = str(params.engineId, 'engineId', 64) as EngineId;
+    const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
     const engines = await this.engineList(false);
     const info = engines.find((e) => e.id === engineId);
     if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
@@ -3991,7 +3951,7 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
-    const engineId = str(params.engineId, 'engineId', 64) as EngineId;
+    const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
     const engines = await this.engineList(false);
     const info = engines.find((e) => e.id === engineId);
     if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');

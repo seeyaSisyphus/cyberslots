@@ -108,19 +108,19 @@ describe('planReviewCarriesNote（重审可携带批注/附言的引擎集合，
     }
   });
 
-  it('★ 负样本：codex / omp / omp-rpc / antigravity / undefined 一律 false', () => {
-    for (const engine of ['codex', 'omp', 'omp-rpc', 'antigravity'] as const) {
+  it('★ 负样本：codex / omp / antigravity / undefined 一律 false', () => {
+    for (const engine of ['codex', 'omp', 'antigravity'] as const) {
       expect(planReviewCarriesNote(engine), engine).toBe(false);
     }
     expect(planReviewCarriesNote(undefined)).toBe(false);
     expect(planReviewCarriesNote('newbie')).toBe(false);
   });
 
-  it('★ 证明不得复用 askUserFreeText：codex/omp-rpc 两家该面为 true 但不得携带 note', () => {
+  it('★ 证明不得复用 askUserFreeText：codex/omp 两家该面为 true 但不得携带 note', () => {
     // 两个集合确实不同（前者是「自由文本作答」，后者是「重审附言通道」）：
     // 若有人图省事把 planReviewCarriesNote 改成 engineSupportsAskUserFreeText，
     // 下面两家会同时变成 true。
-    for (const engine of ['codex', 'omp-rpc'] as const) {
+    for (const engine of ['codex', 'omp'] as const) {
       expect(engineSupportsAskUserFreeText(engine), `${engine}.askUserFreeText`).toBe(true);
       expect(planReviewCarriesNote(engine), `${engine}.carriesNote`).toBe(false);
     }

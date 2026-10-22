@@ -421,10 +421,10 @@ describe('子代理转录回到底部按钮分层', () => {
 });
 
 /**
- * 旧 omp-rpc 转录的**显示层自愈**（2026-10-19）：历史条目只有工具名 + 入参 JSON。
+ * 旧 omp 转录的**显示层自愈**（2026-10-19）：历史条目只有工具名 + 入参 JSON。
  * 手机端必须与桌面同源地还原成主对话卡面，且原始入参不得出现在正文里。
  */
-describe('子代理转录 · 旧 omp-rpc 污染自愈', () => {
+describe('子代理转录 · 旧 omp 污染自愈', () => {
   it('text=工具名 + input=入参 → 渲染命令卡 / Read 行，不铺原始 JSON', async () => {
     const entries: RemoteTranscriptEntry[] = [
       {

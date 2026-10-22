@@ -27,7 +27,7 @@ export * from './types';
  *  等于让用户的历史在没有证据的情况下走一条新链路）。
  *
  *  两条实现路线都已在册：
- *   · **文件级**（claude / codex / **omp-rpc** / dsh）：有 encode + materialize，fork 时就能合成产物；
+ *   · **文件级**（claude / codex / **omp** / dsh）：有 encode + materialize，fork 时就能合成产物；
  *   · **协议级**（opencode）：**只有 inject**。v2 走
  *     `POST /api/experimental/session/import`（交一份 `{info,messages}` 让服务端**建**会话，
  *     会话 id 由客户端给）；注入时机与 v1 相同 —— 适配器建好会话后灌
@@ -41,7 +41,7 @@ export * from './types';
  *  图片能力（`capability.images`）**逐引擎各自实证**，不互相推导（各引擎的图片载体
  *  形状毫无共性）：
  *   · claude / codex —— 真实 store 样本（base64 块）；
- *   · omp-rpc —— `.dev/probe-omp-image.mjs` 六臂 PASS（blob 实体 + 三键块）；
+ *   · omp —— `.dev/probe-omp-image.mjs` 六臂 PASS（blob 实体 + 三键块）；
  *   · dsh —— `.dev/_img-accept-dsh.mjs`（内容寻址附件实体 + user/message 引用块）；
  *   · opencode —— v2 的 `Prompt.FileAttachment`（`data` base64 + `mime` + `source`）。
  *  声明 true 的引擎在回执/分割线上报**真张数**，没能内联的那部分照实计 `imagesSkipped`。
@@ -50,9 +50,9 @@ const REGISTRY: Partial<Record<EngineId, NativeCodec>> = {
   claude: claudeNativeCodec,
   codex: codexNativeCodec,
   dsh: dshNativeCodec,
-  // oh-my-pi 的唯一接入形态（RPC 壳）；身份字段即 `'omp-rpc'`（compatAudit /
+  // oh-my-pi 的唯一接入形态（RPC 壳）；身份字段即 `'omp'`（compatAudit /
   // 日志按它归属）。
-  'omp-rpc': ompNativeCodec,
+  'omp': ompNativeCodec,
   opencode: opencodeNativeCodec,
 };
 

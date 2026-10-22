@@ -1,15 +1,15 @@
 /**
  * subagentUsage — omp 家族子代理转写的**共享解析件**（唯一实现）。
  *
- * omp 与 omp-rpc 是同一二进制的两条协议壳：子代理转写落在会话 artifacts 目录
- * （`<会话文件去掉 .jsonl>/<agentId>.jsonl`），行内带引擎原生三桶用量与时间戳。
+ * oh-my-pi 的子代理转写落在会话 artifacts 目录（`<会话文件去掉 .jsonl>/<agentId>.jsonl`），
+ * 行内带引擎原生三桶用量与时间戳。
  * 本模块只提供与协议无关的解析原语：
  *   · `usageSampleFromLine` —— 单行 → 归一三元组样本；
  *   · `SubagentGenClock` —— 相邻用量行时间戳区间累加（契约 412 的生成时长分母）；
  *   · `statSafe` / `readRange` —— 惰性落盘文件的存在性探测与有界增量读。
  *
- * 采集策略（增量游标、基线判定、防双计）在各自的适配器侧：omp-rpc 走
- * `../ompRpc/subagentUsage` 的 `OmpRpcSubagentUsage`；本模块刻意不认识 ACP 事件、
+ * 采集策略（增量游标、基线判定、防双计）在适配器侧：omp 走
+ * `../omp/subagentUsage` 的 `OmpSubagentUsage`；本模块刻意不认识引擎事件、
  * 不认识回合，只回答「这一行是不是用量、这段时间生成了多久」。
  */
 

@@ -10,7 +10,7 @@ import { seedEffortsFromMetas } from './chatStore';
 /** 会话元数据（effort 缺省 = 用户没选过或显式清档）。 */
 const meta = (id: string, effort?: string): SessionMeta => ({
   id,
-  engine: 'omp-rpc',
+  engine: 'omp',
   title: 't',
   cwd: '',
   chatMode: 'work',

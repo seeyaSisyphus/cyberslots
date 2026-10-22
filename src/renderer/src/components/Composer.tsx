@@ -149,7 +149,7 @@ const EFFORT_LABEL_KEYS: Record<string, MsgKey> = {
   auto: 'effortAuto',
 };
 
-/** omp-rpc 的思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
+/** omp 的思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
 
 /** oh-my-pi 魔法关键词（独立小写词触发，代码块/路径内不算 — 这里只做宽松提示）。 */
 const MAGIC_KEYWORD_RE = /(^|\s)(ultrathink|orchestrate|workflowz)(\s|$)/;
@@ -312,7 +312,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // `pending`（已完成、接续回合未起）**不计入**：那一段是引擎自起回合的窗口，
   // 注入会与即将开跑的回合计到同一拍，交给既有排队逻辑更稳。
   // 能力面门控（契约 311）：ui.bgPending 是各引擎共用的账本投影，无原生 steer 的
-  // 引擎（如 omp-rpc）也会满足后台任务条件——按钮不得谎报「注入当前回合」，那些引擎
+  // 引擎（如 omp）也会满足后台任务条件——按钮不得谎报「注入当前回合」，那些引擎
   // 交给 steerLive 降级排队并如实提示「已在队首」。
   // 排队纪律（上游 kimi-tui.ts sendMessage 同款）：已排队的消息必须先于新输入
   // 消费（steer 只送新输入会让后发的先到引擎）；本条还在投递在途（sending，
@@ -352,7 +352,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 其余档位可用（旧会话残留的 planMode 快照在 minimal 下按 Agent 呈现）。
   const planSupported = meta ? planModeSupported(meta.engine, meta.agentPreset) : false;
   // **引擎级** Plan 支持（判据 `planModeEngineSupported(meta.engine)`，不看 dsh preset）：
-  // false = 引擎根本没有 Plan 轴（如 omp-rpc，PLAN_MODE_SUPPORT=false）→ Plan 入口
+  // false = 引擎根本没有 Plan 轴（如 omp，PLAN_MODE_SUPPORT=false）→ Plan 入口
   // **整条隐藏**（不是置灰）。dsh 恒 true（其 preset 差异仍由上面的 planSupported
   // 细化，minimal 下按钮仍出现且置灰，行为不变）。
   const planEngineSupported = meta ? planModeEngineSupported(meta.engine) : false;
@@ -575,9 +575,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       if (!meta || meta.archived) return;
       const uiModels = s.ui[sessionId]?.models;
       const current = uiModels?.current || meta.modelId || '';
-      // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp-rpc slugs / opencode slugs / current）。
+      // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp slugs / opencode slugs / current）。
       const catalogSlugs = s.codexCatalog.map((c) => c.slug);
-      const ompSlugs = meta.engine === 'omp-rpc' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
+      const ompSlugs = meta.engine === 'omp' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
       const ocSlugs = meta.engine === 'opencode' ? (s.opencodeCatalog?.models ?? []).map((m) => m.slug) : [];
       const rawAvailable = uiModels?.available.length
         ? uiModels.available
@@ -587,7 +587,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             : current
               ? [current]
               : []
-          : meta.engine === 'omp-rpc'
+          : meta.engine === 'omp'
             ? current
               ? [current]
               : [] // 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）
@@ -606,13 +606,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 : current
                   ? [current]
                   : [];
-      // antigravity/omp-rpc/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
-      // omp-rpc 取 `ompRpcHiddenModels`。改口径须与 ModelPicker 两处同步。
+      // antigravity/omp/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
+      // omp 取 `ompHiddenModels`。改口径须与 ModelPicker 两处同步。
       const hidden =
         meta.engine === 'antigravity'
           ? (s.settings?.antigravityHiddenModels ?? [])
-          : meta.engine === 'omp-rpc'
-            ? (s.settings?.ompRpcHiddenModels ?? [])
+          : meta.engine === 'omp'
+            ? (s.settings?.ompHiddenModels ?? [])
             : meta.engine === 'opencode'
               ? (s.settings?.opencodeHiddenModels ?? [])
               : [];
@@ -674,7 +674,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 消息起始处生效」的语义一致；goal 模式（输入是 objective）不触发。
   const [slashItems, setSlashItems] = useState<SlashItem[]>([]);
   const [slashActive, setSlashActive] = useState(0);
-  // 引擎运行时推送的命令（claude init.slash_commands / kimi / omp-rpc
+  // 引擎运行时推送的命令（claude init.slash_commands / kimi / omp
   // available_commands / kimi KAP skills / opencode 服务端命令）—— 传给主进程，
   // 由主进程用全生态扫描索引回贴来源（全局/项目 + skill/command 类别）。
   const engineCmds = useChatStore((s) => s.ui[sessionId]?.commands);
@@ -1299,7 +1299,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
           {/* oh-my-pi 魔法关键词提示 — 正文里的 ultrathink/orchestrate/workflowz
               会静默触发特殊行为（深度思考/并行编排），此处提醒不拦截。 */}
-          {(meta?.engine === 'omp-rpc') && MAGIC_KEYWORD_RE.test(text) && (
+          {(meta?.engine === 'omp') && MAGIC_KEYWORD_RE.test(text) && (
             <div className="mx-3 mb-1 rounded-md bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-600 dark:text-amber-400">
               {t('ompMagicHint')}
             </div>
@@ -2537,7 +2537,7 @@ export function ModelPicker({
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const maybeRefreshEngineConfigs = useChatStore((s) => s.maybeRefreshEngineConfigs);
   const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
-  const ompRpcHiddenList = useChatStore((s) => s.settings?.ompRpcHiddenModels);
+  const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
@@ -2545,9 +2545,9 @@ export function ModelPicker({
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const ocHiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
-  // omp-rpc 与 omp 同二进制同目录 → ModelPicker/EffortPicker 的 omp 分支一并覆盖它
-  // （模型清单、off/auto+thinking[] 档位、ompCatalog 懒加载触发）。
-  const isOmp = meta?.engine === 'omp-rpc';
+  // omp 分支覆盖模型清单、off/auto+thinking[] 档位与 ompCatalog 懒加载
+  //（ModelPicker / EffortPicker 共用）。
+  const isOmp = meta?.engine === 'omp';
   const isDsh = meta?.engine === 'dsh';
   const isOpencode = meta?.engine === 'opencode';
   useEffect(() => {
@@ -2581,7 +2581,7 @@ export function ModelPicker({
           : current
             ? [current]
             : []
-        : meta?.engine === 'omp-rpc'
+        : meta?.engine === 'omp'
           ? current
             ? [current]
             : []
@@ -2613,8 +2613,8 @@ export function ModelPicker({
   const available =
     meta?.engine === 'antigravity' && agyHiddenList?.length
       ? rawAvailable.filter((m) => m === current || !agyHiddenList.includes(m))
-      : meta?.engine === 'omp-rpc' && ompRpcHiddenList?.length
-        ? rawAvailable.filter((m) => m === current || !ompRpcHiddenList.includes(m))
+      : meta?.engine === 'omp' && ompHiddenList?.length
+        ? rawAvailable.filter((m) => m === current || !ompHiddenList.includes(m))
         : meta?.engine === 'opencode' && ocHiddenList?.length
           ? rawAvailable.filter((m) => m === current || !ocHiddenList.includes(m))
           : rawAvailable;
@@ -2745,7 +2745,7 @@ export function ModelPicker({
     void setModel(id, sessionId);
 
     // 解析新模型的思考深度合法值域与默认档。
-    // domainKnown=false（目标模型的档位值域未知，如 omp-rpc 静态目录未就绪且运行时
+    // domainKnown=false（目标模型的档位值域未知，如 omp 静态目录未就绪且运行时
     // 未推送）时不清不猜：清掉 override 反而丢用户选择，解析期
     // （resolveEffectiveEffort）自会按当前可用值域兜底，界面同样不会停在旧模型。
     let newOptions: string[] = [];
@@ -3323,10 +3323,10 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     return s;
   };
   const isOpencode = meta?.engine === 'opencode';
-  // omp-rpc 与 omp 同二进制同目录 → ModelPicker/EffortPicker 的 omp 分支一并覆盖它
-  // （模型清单、off/auto+thinking[] 档位、ompCatalog 懒加载触发）。
-  const isOmp = meta?.engine === 'omp-rpc';
-  // omp-rpc 精细档来自模型目录 thinking[]，目录是懒加载的 → 此前只有设置页
+  // omp 分支覆盖模型清单、off/auto+thinking[] 档位与 ompCatalog 懒加载
+  //（ModelPicker / EffortPicker 共用）。
+  const isOmp = meta?.engine === 'omp';
+  // omp 精细档来自模型目录 thinking[]，目录是懒加载的 → 此前只有设置页
   // 赛马面板会触发拉取，普通会话里 ompCatalog 恒为 null，档位退化成
   // off/auto 两档。挂载即拉（in-flight 去重 + 主进程缓存，代价低）。
   useEffect(() => {
@@ -3415,7 +3415,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
       </div>
     );
   }
-  // omp-rpc：值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型隐控件。
+  // omp：值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型隐控件。
   if (isOmp) {
     // 目录未就绪（懒拉取中）且运行时未推送「当前模型」的 thinking 值域 →
     // BrandSpinner 占位，避免先展示 off/auto 假两档误导选择；运行时已推送时跳过
@@ -3643,9 +3643,9 @@ export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element |
   // 压缩在途本地闩：`busy` 要等引擎回合事件才翻转，但**并非所有引擎的压缩都是回合** ——
   // dsh 走 `commands/execute` 的阻塞式 `/compact`，全程不置 session.status，
   // 故 `busy` 在整段压缩期间恒为 false、按钮恒可点（**本次事故就是 dsh**）。
-  // 其余引擎的压缩确实会开回合：claude / omp-rpc 的 `compact()` → `prompt('/compact')`
+  // 其余引擎的压缩确实会开回合：claude / omp 的 `compact()` → `prompt('/compact')`
   // 置 `promptActive` + 发 `session.status running`（ClaudeAdapter.ts:897,907 /
-  // OmpRpcAdapter 同款 running 帧），codex / kimi 亦有 running 帧 —— 对它们 `busy` 分支本就
+  // OmpAdapter 同款 running 帧），codex / kimi 亦有 running 帧 —— 对它们 `busy` 分支本就
   // 挡得住，本闩是给 dsh 这类不起回合通道的兜底（顺带统一四处的即时反馈）。
   // 无闩时用户以为「没反应」而连点 → 第二次命中引擎的「已有压缩在途 / 非空闲」
   // 拒绝（dsh 原文 "Compaction is unavailable because this process has an active
@@ -4246,7 +4246,7 @@ export function AddMenu({
     (hideRace && raceActive) ||
     (hideGoal && goalOn);
   // Plan 行可见性：引擎级无 Plan 轴（`planModeEngineSupported(meta.engine)` === false，如
-  // omp-rpc）→ 不进菜单，也不占 hasAnyCollapsed（否则会留一条空分割线）。dsh 恒可见
+  // omp）→ 不进菜单，也不占 hasAnyCollapsed（否则会留一条空分割线）。dsh 恒可见
   // （置灰与否由 planSupported prop 决定，行为不变）。
   const planEngineSupported = meta ? planModeEngineSupported(meta.engine) : false;
   const planVisible = hidePlan && planEngineSupported;

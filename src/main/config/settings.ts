@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { AppSettings, BrowserUseSettings, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RaceRoleDefaultSetting, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
+import { LEGACY_ENGINE_ID_OMP_RPC, LEGACY_OMP_RPC_HIDDEN_MODELS_KEY, coerceEngineId } from '@shared/types';
 import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
@@ -27,7 +28,7 @@ import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../u
 // 顺序即「全新安装的默认展示序」（engineOrder = [...ENGINE_IDS]）→ 必须与
 // `EngineIcon.tsx` 的 DEFAULT_ENGINE_ORDER 及 i18n 的 engineHint 序号（第N引擎）
 // 一致：新引擎一律**追加到末尾**（老用户 sanitizeEngineOrder 也是补到末尾）。
-const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp-rpc'];
+const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp'];
 
 /** 远程控制设置消毒（docs/远程控制实施规格.md §4.8）：migrate()/set() 两条
  *  入口都走这里。结构非法整体回退 undefined；字段级非法丢弃/回默认并留痕。 */
@@ -376,7 +377,7 @@ function sanitizeVision(raw: unknown): AppSettings['vision'] {
         ? Math.max(5_000, Math.min(300_000, Math.round(s.deadlineMs)))
         : d.deadlineMs,
     // 用户显式删光的空表保留（全按用户配置：删光 = 不对任何引擎生效），
-    // 仅缺字段/未配置时回退默认四引擎（codex/claude/omp-rpc/dsh）。
+    // 仅缺字段/未配置时回退默认四引擎（codex/claude/omp/dsh）。
     targets,
   };
 }
@@ -621,7 +622,7 @@ const DEFAULTS: AppSettings = {
   titleGen: { mode: 'program', baseUrl: '', apiKey: '', model: '' },
   workspaces: [],
   opencodeHiddenModels: [],
-  ompRpcHiddenModels: [],
+  ompHiddenModels: [],
   antigravityDefaultModel: '',
   antigravityHiddenModels: [],
   antigravityAutoSwitch: false,
@@ -883,40 +884,43 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     antigravityQuotaThreshold?: unknown;
     /** 旧版 claude 专属看门狗键 — 正名全引擎 engineTurnTimeoutMin 前的字段。 */
     claudeTurnTimeoutMin?: unknown;
-    /** 旧 ACP omp 的隐藏模型黑名单（引擎已移除；migrate 时并入 ompRpcHiddenModels）。 */
-    ompHiddenModels?: unknown;
+    /** 退役引擎 id `omp-rpc` 的隐藏模型黑名单（2026-10-21 正名；migrate 时并入 ompHiddenModels）。 */
+    ompRpcHiddenModels?: unknown;
   };
 
-  // ── omp ACP → omp-rpc 配置合并（幂等；必须早于下方 sanitize）──────────────
-  // ENGINE_IDS 已不含 'omp'：若先 sanitize，旧配置会被静默丢掉。合并只补空缺，
-  // 目标引擎已有的显式值优先；重复执行结果不变。
-  const legacyOmpHidden = Array.isArray(s.ompHiddenModels)
-    ? s.ompHiddenModels.filter((x): x is string => typeof x === 'string')
-    : [];
-  const rpcHidden = Array.isArray(s.ompRpcHiddenModels)
+  // ── 引擎正名迁移 omp-rpc → omp（幂等；必须早于下方 sanitize）──────────────
+  // 2026-10-21 起 oh-my-pi 只剩一条协议壳，引擎 id 由 `omp-rpc` 正名为 `omp`。
+  // ENGINE_IDS 已不含旧值：若先 sanitize，旧配置会被静默丢掉。合并只补空缺，
+  // 当前引擎已有的显式值优先；重复执行结果不变。
+  const legacyOmpRpcHidden = Array.isArray(s.ompRpcHiddenModels)
     ? s.ompRpcHiddenModels.filter((x): x is string => typeof x === 'string')
     : [];
-  s.ompRpcHiddenModels = [...new Set([...rpcHidden, ...legacyOmpHidden])];
+  const ompHidden = Array.isArray(s.ompHiddenModels)
+    ? s.ompHiddenModels.filter((x): x is string => typeof x === 'string')
+    : [];
+  s.ompHiddenModels = [...new Set([...ompHidden, ...legacyOmpRpcHidden])];
 
   const engineDefaultsRaw = s.engineDefaults as Record<string, unknown> | undefined;
-  if (engineDefaultsRaw && engineDefaultsRaw.omp && typeof engineDefaultsRaw.omp === 'object') {
-    const legacy = engineDefaultsRaw.omp as Record<string, unknown>;
-    const target = engineDefaultsRaw['omp-rpc'];
-    engineDefaultsRaw['omp-rpc'] = {
-      ...legacy,
+  const legacyDefaults = engineDefaultsRaw?.[LEGACY_ENGINE_ID_OMP_RPC];
+  if (engineDefaultsRaw && legacyDefaults && typeof legacyDefaults === 'object') {
+    const target = engineDefaultsRaw.omp;
+    // 两键同存（异常路径）时以 `omp-rpc`（较新世代）为准；只有 ACP 时代键的用户不受影响。
+    engineDefaultsRaw.omp = {
       ...(target && typeof target === 'object' ? (target as Record<string, unknown>) : {}),
+      ...(legacyDefaults as Record<string, unknown>),
     };
-    delete engineDefaultsRaw.omp;
+    delete engineDefaultsRaw[LEGACY_ENGINE_ID_OMP_RPC];
     s.engineDefaults = engineDefaultsRaw as AppSettings['engineDefaults'];
   }
 
   const subagentRolesRaw = s.subagentRoles as unknown as Record<string, unknown> | undefined;
-  if (subagentRolesRaw && Array.isArray(subagentRolesRaw.omp)) {
-    const target = Array.isArray(subagentRolesRaw['omp-rpc']) ? (subagentRolesRaw['omp-rpc'] as unknown[]) : [];
+  const legacyRoles = subagentRolesRaw?.[LEGACY_ENGINE_ID_OMP_RPC];
+  if (subagentRolesRaw && Array.isArray(legacyRoles)) {
+    const target = Array.isArray(subagentRolesRaw.omp) ? (subagentRolesRaw.omp as unknown[]) : [];
     const seen = new Set<string>();
     const merged: unknown[] = [];
-    // 目标在前：同 slug 以 omp-rpc 已有配置为准；omp-only 的 slug 原样保留。
-    for (const item of [...target, ...(subagentRolesRaw.omp as unknown[])]) {
+    // 旧键（omp-rpc，较新世代）在前：同 slug 以它为准；ACP 时代独有的 slug 原样保留。
+    for (const item of [...legacyRoles, ...target]) {
       const slug = item && typeof item === 'object' ? (item as { slug?: unknown }).slug : undefined;
       if (typeof slug === 'string') {
         if (seen.has(slug)) continue;
@@ -924,15 +928,15 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       }
       merged.push(item);
     }
-    subagentRolesRaw['omp-rpc'] = merged;
-    delete subagentRolesRaw.omp;
+    subagentRolesRaw.omp = merged;
+    delete subagentRolesRaw[LEGACY_ENGINE_ID_OMP_RPC];
     s.subagentRoles = subagentRolesRaw as AppSettings['subagentRoles'];
   }
 
-  // ── MCP 注册表引擎启用位 omp → omp-rpc（幂等；必须早于 sanitizeMcpServers）──
-  // MCP_ENGINE_IDS 已不含 'omp'：只给旧 ACP omp 勾选过 server 的条目会被消毒成
-  // 「未启用任何引擎」，升级后该 server 不再注入 omp-rpc 会话（设置页也显示未启用）。
-  // 合并口径与上面一致：目标已有显式值优先；旧键无论真假都清除。
+  // ── MCP 注册表引擎启用位 omp-rpc → omp（幂等；必须早于 sanitizeMcpServers）──
+  // MCP_ENGINE_IDS 已不含旧值：只给旧 `omp-rpc` 勾选过 server 的条目会被消毒成
+  // 「未启用任何引擎」，升级后该 server 不再注入 omp 会话（设置页也显示未启用）。
+  // 合并口径与上面一致：当前引擎已有显式值优先；旧键无论真假都清除。
   const mcpServersRaw: unknown = s.mcpServers;
   if (Array.isArray(mcpServersRaw)) {
     let migratedFlags = 0;
@@ -941,32 +945,32 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       const engines = (item as { engines?: unknown }).engines;
       if (!engines || typeof engines !== 'object' || Array.isArray(engines)) continue;
       const flags = engines as Record<string, unknown>;
-      if (flags.omp === true && typeof flags['omp-rpc'] !== 'boolean') {
-        flags['omp-rpc'] = true;
+      if (flags[LEGACY_ENGINE_ID_OMP_RPC] === true && typeof flags.omp !== 'boolean') {
+        flags.omp = true;
         migratedFlags += 1;
       }
-      delete flags.omp;
+      delete flags[LEGACY_ENGINE_ID_OMP_RPC];
     }
     if (migratedFlags > 0) {
-      log.info('settings', 'mcp server engine flags migrated: omp -> omp-rpc', {
+      log.info('settings', 'mcp server engine flags migrated: omp-rpc -> omp', {
         entries: migratedFlags,
         phase: 'migrate',
       });
     }
   }
 
-  // ── 视觉目标 omp → omp-rpc（幂等；必须早于 sanitizeVision）──────────────
-  // sanitizeVision 按 ENGINE_IDS 过滤，而 ENGINE_IDS 已不含 'omp'：不先合并的话，
-  // 用户为旧 ACP omp 勾选的视觉模型名单会在加载时被**静默丢弃**（omp-rpc 目标为空
+  // ── 视觉目标 omp-rpc → omp（幂等；必须早于 sanitizeVision）──────────────
+  // sanitizeVision 按 ENGINE_IDS 过滤，而 ENGINE_IDS 已不含旧值：不先合并的话，
+  // 用户为旧 `omp-rpc` 勾选的视觉模型名单会在加载时被**静默丢弃**（omp 目标为空
   // → isVisionTarget 恒 false → 自动转写静默失效，设置页也看不到残留线索）。
-  // 合并口径与上面几条一致：目标已有值优先；models 取并集（目标在前、去重）。
+  // 合并口径与上面几条一致：当前目标已有值优先；models 取并集（当前在前、去重）。
   const visionRaw = s.vision as unknown as Record<string, unknown> | undefined;
   const visionTargets = visionRaw && Array.isArray(visionRaw.targets) ? (visionRaw.targets as unknown[]) : undefined;
   if (visionRaw && visionTargets) {
     const isTargetRecord = (t: unknown): t is Record<string, unknown> =>
       !!t && typeof t === 'object' && !Array.isArray(t);
     const legacyTargets = visionTargets.filter(
-      (t): t is Record<string, unknown> => isTargetRecord(t) && t.engine === 'omp',
+      (t): t is Record<string, unknown> => isTargetRecord(t) && t.engine === LEGACY_ENGINE_ID_OMP_RPC,
     );
     if (legacyTargets.length) {
       const modelsOf = (t: Record<string, unknown>): string[] =>
@@ -974,35 +978,34 @@ function migrate(stored: Record<string, unknown>): AppSettings {
           ? t.models.filter((m): m is string => typeof m === 'string' && !!m.trim()).map((m) => m.trim())
           : [];
       const legacyModels = [...new Set(legacyTargets.flatMap(modelsOf))];
-      // 目标（omp-rpc）缺失时沿用旧条目的 onError；非法值交给 sanitizeVision 回落。
+      // 当前目标（omp）缺失时沿用旧条目的 onError；非法值交给 sanitizeVision 回落。
       const legacyOnError = legacyTargets.find((t) => t.onError === 'block' || t.onError === 'note')?.onError;
-      const kept = visionTargets.filter((t) => !(isTargetRecord(t) && t.engine === 'omp'));
-      const target = kept.find((t) => isTargetRecord(t) && t.engine === 'omp-rpc');
+      const kept = visionTargets.filter((t) => !(isTargetRecord(t) && t.engine === LEGACY_ENGINE_ID_OMP_RPC));
+      const target = kept.find((t) => isTargetRecord(t) && t.engine === 'omp');
       if (isTargetRecord(target)) {
         target.models = [...new Set([...modelsOf(target), ...legacyModels])];
-        if (target.onError !== 'block' && target.onError !== 'note' && legacyOnError !== undefined) {
-          target.onError = legacyOnError;
-        }
+        // 旧目标（omp-rpc，较新世代）的 onError 优先；它没有合法值时保留当前目标的值。
+        if (legacyOnError !== undefined) target.onError = legacyOnError;
       } else {
         kept.push({
-          engine: 'omp-rpc',
+          engine: 'omp',
           models: legacyModels,
           ...(legacyOnError !== undefined ? { onError: legacyOnError } : {}),
         });
       }
       visionRaw.targets = kept;
       s.vision = visionRaw as unknown as AppSettings['vision'];
-      log.info('settings', 'vision targets migrated: omp -> omp-rpc', {
+      log.info('settings', 'vision targets migrated: omp-rpc -> omp', {
         models: legacyModels.length,
         phase: 'migrate',
       });
     }
   }
 
-  // ── 赛马角色默认引擎 omp → omp-rpc（幂等）────────────────────────────────
-  // 引擎移除后 race.roles 仍可能存着 'omp'：不迁移则新开赛马在 spawnRole →
-  // SessionManager.buildAdapter 抛「未知引擎: omp」（且角色会话已按 omp-rpc
-  // 迁移时，只读角色会因旧引擎名误判 planMode 而漏挂 READONLY_GUARD）。
+  // ── 赛马角色默认引擎 omp-rpc → omp（幂等）────────────────────────────────
+  // race.roles 仍可能存着旧值：不迁移则新开赛马在 spawnRole →
+  // SessionManager.buildAdapter 抛「未知引擎」（且角色会话已按 omp 迁移时，
+  // 只读角色会因旧引擎名误判 planMode 而漏挂 READONLY_GUARD）。
   // 非法/未知引擎回落该角色默认并留痕（与其它设置消毒同口径）。
   const raceRolesRaw: unknown = s.race?.roles;
   const raceRoles: Record<string, RaceRoleDefaultSetting> = {};
@@ -1015,9 +1018,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       const entry = raw as Record<string, unknown>;
       const fallback = DEFAULTS.race.roles[role]?.engine ?? DEFAULTS.race.roles.racerA?.engine ?? 'codex';
       let engine: EngineId;
-      if (entry.engine === 'omp') {
-        engine = 'omp-rpc';
-        log.info('settings', 'race role engine migrated: omp -> omp-rpc', { role, phase: 'migrate' });
+      if (entry.engine === LEGACY_ENGINE_ID_OMP_RPC) {
+        engine = 'omp';
+        log.info('settings', 'race role engine migrated: omp-rpc -> omp', { role, phase: 'migrate' });
       } else if (typeof entry.engine === 'string' && (ENGINE_IDS as string[]).includes(entry.engine)) {
         engine = entry.engine as EngineId;
       } else {
@@ -1034,6 +1037,28 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         modelId: typeof entry.modelId === 'string' ? entry.modelId : '',
         ...(typeof entry.effort === 'string' ? { effort: entry.effort } : {}),
       };
+    }
+  }
+
+  // ── 文档附件模型级覆盖的引擎 id 正名（幂等；必须早于 sanitizeDocumentAttachments）──
+  // sanitizeDocumentAttachments 按 ENGINE_IDS 过滤条目 —— 旧 `omp-rpc` 条目会在加载时
+  // 被静默丢弃（该模型的附件策略悄悄回落到默认），故先就地改名。
+  const docRaw = s.documentAttachments as unknown as Record<string, unknown> | undefined;
+  if (docRaw && Array.isArray(docRaw.overrides)) {
+    let renamed = 0;
+    for (const item of docRaw.overrides as unknown[]) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const o = item as Record<string, unknown>;
+      if (o.engine === LEGACY_ENGINE_ID_OMP_RPC) {
+        o.engine = 'omp';
+        renamed += 1;
+      }
+    }
+    if (renamed > 0) {
+      log.info('settings', 'document attachment overrides migrated: omp-rpc -> omp', {
+        entries: renamed,
+        phase: 'migrate',
+      });
     }
   }
 
@@ -1065,8 +1090,8 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     opencodeHiddenModels: Array.isArray(s.opencodeHiddenModels)
       ? s.opencodeHiddenModels.filter((x): x is string => typeof x === 'string')
       : [],
-    ompRpcHiddenModels: Array.isArray(s.ompRpcHiddenModels)
-      ? s.ompRpcHiddenModels.filter((x): x is string => typeof x === 'string')
+    ompHiddenModels: Array.isArray(s.ompHiddenModels)
+      ? s.ompHiddenModels.filter((x): x is string => typeof x === 'string')
       : [],
     antigravityDefaultModel:
       typeof s.antigravityDefaultModel === 'string' ? s.antigravityDefaultModel : DEFAULTS.antigravityDefaultModel,
@@ -1211,6 +1236,92 @@ function sameDevices(a: RemoteDeviceRecord[], b: RemoteDeviceRecord[]): boolean 
   });
 }
 
+/** 把补丁里以引擎 id 为键/字段的退役值 `omp-rpc` 就地归一为 `omp`（幂等）。
+ *
+ *  `set()` **不跑 migrate**（旧版移动端 / 手编 IPC 载荷会直接写进来），而下游的
+ *  `mergeEngineDefaultsPatch` / `sanitizeSubagentRoles` / `sanitizeVision` /
+ *  `sanitizeDocumentAttachments` 一律按 `ENGINE_IDS` 白名单丢弃未知引擎 ——
+ *  不在这里归一就是**静默落空**（用户改了设置却没生效，两端都不报错）。
+ *  合并口径与 `migrate` 一致：当前引擎已有的显式值优先。 */
+function normalizeLegacyEngineIdsInPatch(patch: Partial<AppSettings>): Partial<AppSettings> {
+  const legacy = LEGACY_ENGINE_ID_OMP_RPC;
+  const out: Partial<AppSettings> = { ...patch };
+  const raw = out as Record<string, unknown>;
+
+  // 隐藏模型整表（旧 JSON 键名是驼峰形态，不是引擎 id）
+  const legacyHidden = raw[LEGACY_OMP_RPC_HIDDEN_MODELS_KEY];
+  if (Array.isArray(legacyHidden)) {
+    const legacyList = legacyHidden.filter((x): x is string => typeof x === 'string');
+    const cur = Array.isArray(out.ompHiddenModels) ? out.ompHiddenModels : [];
+    out.ompHiddenModels = [...new Set([...cur, ...legacyList])];
+    delete raw[LEGACY_OMP_RPC_HIDDEN_MODELS_KEY];
+  }
+
+  // engineDefaults：整键改名（先浅拷容器，绝不改写调用方传入的 patch 对象）
+  if (out.engineDefaults && typeof out.engineDefaults === 'object') {
+    const rec = { ...(out.engineDefaults as Record<string, unknown>) };
+    const legacyEntry = rec[legacy];
+    if (legacyEntry && typeof legacyEntry === 'object' && !Array.isArray(legacyEntry)) {
+      const cur = rec.omp;
+      // 两键同存时以退役 id（`omp-rpc`，较新世代）为准。
+      rec.omp = {
+        ...(cur && typeof cur === 'object' ? (cur as Record<string, unknown>) : {}),
+        ...(legacyEntry as Record<string, unknown>),
+      };
+      delete rec[legacy];
+      out.engineDefaults = rec as AppSettings['engineDefaults'];
+    }
+  }
+
+  // subagentRoles：整键改名（两键同存时以退役 id 的较新表为准）
+  if (out.subagentRoles && typeof out.subagentRoles === 'object') {
+    const rec = { ...(out.subagentRoles as unknown as Record<string, unknown>) };
+    if (Array.isArray(rec[legacy])) {
+      rec.omp = rec[legacy];
+      delete rec[legacy];
+      out.subagentRoles = rec as AppSettings['subagentRoles'];
+    }
+  }
+
+  // vision.targets / documentAttachments.overrides / race.roles：容器里的 engine 字段
+  if (out.vision && Array.isArray(out.vision.targets)) {
+    let touched = false;
+    const targets = out.vision.targets.map((t) => {
+      if ((t.engine as string) === legacy) {
+        touched = true;
+        return { ...t, engine: coerceEngineId(t.engine as string) };
+      }
+      return t;
+    });
+    if (touched) out.vision = { ...out.vision, targets };
+  }
+  if (out.documentAttachments && Array.isArray(out.documentAttachments.overrides)) {
+    let touched = false;
+    const overrides = out.documentAttachments.overrides.map((o) => {
+      if ((o.engine as string) === legacy) {
+        touched = true;
+        return { ...o, engine: coerceEngineId(o.engine as string) };
+      }
+      return o;
+    });
+    if (touched) out.documentAttachments = { ...out.documentAttachments, overrides };
+  }
+  if (out.race && out.race.roles && typeof out.race.roles === 'object') {
+    let touched = false;
+    const roles: Record<string, RaceRoleDefaultSetting> = {};
+    for (const [role, cfg] of Object.entries(out.race.roles)) {
+      if (cfg && (cfg.engine as string) === legacy) {
+        roles[role] = { ...cfg, engine: 'omp' };
+        touched = true;
+      } else {
+        roles[role] = cfg;
+      }
+    }
+    if (touched) out.race = { ...out.race, roles };
+  }
+  return out;
+}
+
 export class SettingsStore {
   private cached: AppSettings | undefined;
   private identity: RemoteIdentity | undefined;
@@ -1304,6 +1415,9 @@ export class SettingsStore {
   }
 
   set(patch: Partial<AppSettings>): AppSettings {
+    // 退役引擎 id 归一必须**先于**任何 merge/sanitize：后者按 ENGINE_IDS 白名单
+    // 丢弃未知引擎，归一晚了就是静默落空（见该函数的注释）。
+    patch = normalizeLegacyEngineIdsInPatch(patch);
     // 注册表字段走与 migrate 同一套逐条校验（set 通道同样可能收到非法条目）。
     const clean: Partial<AppSettings> = { ...patch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);

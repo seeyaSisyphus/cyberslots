@@ -1,6 +1,6 @@
 /**
  * EngineIcon — 引擎品牌字形 React 壳（codex=OpenAI 结、kimi=K 字、
- * opencode=块状光标、omp-rpc=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、antigravity=渐变拱线）。
+ * opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、antigravity=渐变拱线）。
  * path / 渐变色标真源在 @shared/engineGlyphs（桌面 / 移动唯一一份），改字形只改 shared；
  * 本文件只保留渲染分支。
  */
@@ -8,6 +8,7 @@
 import { useId } from 'react';
 
 import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS } from '@shared/engineGlyphs';
+import { coerceEngineId } from '@shared/types';
 
 type EngineId = string;
 
@@ -25,7 +26,10 @@ export function EngineIcon({
   className?: string;
 }): JSX.Element {
   const gradId = useId();
-  if (engine === 'antigravity') {
+  // 退役 id 展示层归一：手机 PWA 先更新、桌面宿主仍旧版时会收到 `omp-rpc`，
+  // 不归一会画不出字形（图标位置留空）。
+  const id = coerceEngineId(engine);
+  if (id === 'antigravity') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
         <defs>
@@ -40,8 +44,8 @@ export function EngineIcon({
       </svg>
     );
   }
-  // omp-rpc：π/TT 字形，粉→紫品牌对角渐变，不随主题。
-  if (engine === 'omp-rpc') {
+  // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题。
+  if (id === 'omp') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill={`url(#${gradId})`} aria-hidden="true" className={className}>
         <defs>
@@ -51,19 +55,19 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={ENGINE_PATHS['omp-rpc']} />
+        <path d={ENGINE_PATHS['omp']} />
       </svg>
     );
   }
-  const metallic = engine === 'opencode';
+  const metallic = id === 'opencode';
   // claude 用品牌珊瑚橙：以 currentColor 填充 + inline color=var（比 fill=var 属性
   // 更兼容），颜色由 index.css 的 --claude-brand 按 data-mode 自动切浅/深色。
-  const claudeColored = engine === 'claude';
+  const claudeColored = id === 'claude';
   return (
     <svg
       width={size}
       height={size}
-      viewBox={engine === 'dsh' ? '0 0 50 50' : '0 0 24 24'}
+      viewBox={id === 'dsh' ? '0 0 50 50' : '0 0 24 24'}
       fill={metallic ? `url(#${gradId})` : 'currentColor'}
       style={claudeColored ? { color: 'var(--claude-brand, #d97757)' } : undefined}
       aria-hidden="true"
@@ -78,7 +82,7 @@ export function EngineIcon({
           </linearGradient>
         </defs>
       )}
-      <path d={ENGINE_PATHS[engine]} transform={engine === 'kimi' ? 'translate(0, 1.24)' : undefined} />
+      <path d={ENGINE_PATHS[id]} transform={id === 'kimi' ? 'translate(0, 1.24)' : undefined} />
     </svg>
   );
 }

@@ -203,8 +203,8 @@ export function isPlanReviewSurface(card: {
 
 /** 「计划重审可携带批注/附言」的引擎集合（双端唯一真源，**逐字冻结**）。
  *
- *  ⚠ 不得复用 `engineSupportsAskUserFreeText`：其 native 集另含 codex / omp-rpc，
- *  误用会把 omp-rpc 拉进 reject+note 通道。
+ *  ⚠ 不得复用 `engineSupportsAskUserFreeText`：其 native 集另含 codex / omp，
+ *  误用会把 omp 拉进 reject+note 通道。
  *  - dsh 在移动端走 note-only（optionId=null）纯 custom，传输差异留在端内，不进谓词。 */
 export function planReviewCarriesNote(engine: string | undefined): boolean {
   return engine === 'claude' || engine === 'kimi' || engine === 'dsh' || engine === 'opencode';

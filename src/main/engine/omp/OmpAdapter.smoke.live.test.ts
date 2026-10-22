@@ -1,12 +1,12 @@
 /**
- * OmpRpcAdapter 实机 smoke（终审验收 · 真 `omp --mode rpc-ui` 端到端）。
+ * OmpAdapter 实机 smoke（终审验收 · 真 `omp --mode rpc-ui` 端到端）。
  *
- * 与 `OmpRpcAdapter.test.ts` 系列**刻意不同**：那些直调私有 `handleFrame`、不生孩子进程；
+ * 与 `OmpAdapter.test.ts` 系列**刻意不同**：那些直调私有 `handleFrame`、不生孩子进程；
  * 本文件是**唯一**把一个真适配器接到真副进程上跑的验收面（plan §执行纪律「终审 = 实机 smoke」）。
  *
  * ## 门控（强制，缺省不跑）
  *
- *   `CS_OMP_RPC_SMOKE=1 npx vitest run src/main/engine/ompRpc/OmpRpcAdapter.smoke.live.test.ts`
+ *   `CS_OMP_SMOKE=1 npx vitest run src/main/engine/omp/OmpAdapter.smoke.live.test.ts`
  *
  * 缺省（无该环境变量）整个 suite 走 `describe.skipIf` → **不会**触发任何真实模型调用
  * （全量 `npm test` / CI 里恒为 0）；用环境变量而非「跑不跑看机器」是因为真实模型调用
@@ -23,10 +23,10 @@
  *
  * ## 证据耐久性（重要）
  *
- * 原始帧**逐帧追加**落 `.dev/omp-rpc-onboard/raw/51-smoke-live.jsonl`（不缓冲、不用
+ * 原始帧**逐帧追加**落 `.dev/omp-onboard/raw/51-smoke-live.jsonl`（不缓冲、不用
  * afterAll 一次性 flush）—— 一旦某轮超时/挂死，**已到达的帧仍留在产物里**（第一次跑
  * R5 就因「只在完成后 flush」丢光证据，故改成逐帧写）。入站帧在适配器 `handleFrame`
- * **映射前**记录（原始协议帧），出站帧在 `OmpRpcTransport.send` 记录。
+ * **映射前**记录（原始协议帧），出站帧在 `OmpTransport.send` 记录。
  * 键名疑似凭据的值一律 `'<redacted>'`（禁凭据入产物）。
  *
  * 失败即如实报告失败点（本文件是验收证据，**不许粉饰**：任何 `expect` 断言失败都会
@@ -40,20 +40,20 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 
-import { OmpRpcAdapter } from './OmpRpcAdapter';
-import { OmpRpcTransport, type OmpRpcFrame } from './rpcTransport';
+import { OmpAdapter } from './OmpAdapter';
+import { OmpTransport, type OmpFrame } from './rpcTransport';
 
 // --------------------------------------------------------------------------
 // 门控与常量
 // --------------------------------------------------------------------------
 
-const GATE = process.env.CS_OMP_RPC_SMOKE === '1';
+const GATE = process.env.CS_OMP_SMOKE === '1';
 /** 真实模型调用上限（plan 任务书写死 10；本文件 5 轮，逐轮断言实际消耗 ≤ 1）。 */
 const SMOKE_ROUND_BUDGET = 10;
 const OMP_BIN = process.env.OMP_BIN ?? '/home/user/.npm-global/bin/omp';
-const MODEL = process.env.CS_OMP_RPC_SMOKE_MODEL ?? 'wb/deepseek-v4.1-flash';
+const MODEL = process.env.CS_OMP_SMOKE_MODEL ?? 'wb/deepseek-v4.1-flash';
 
-const RAW_DIR = resolve(process.cwd(), '.dev/omp-rpc-onboard/raw');
+const RAW_DIR = resolve(process.cwd(), '.dev/omp-onboard/raw');
 const RAW_FILE = join(RAW_DIR, '51-smoke-live.jsonl');
 
 /** 长回合看门狗：真实模型慢，给足 3 分钟（0 = 关，交给每条用例的显式 timeout）。 */
@@ -117,13 +117,13 @@ function setRound(name: string): void {
   currentRound = name;
 }
 
-// 出站帧统一经 `OmpRpcTransport.send`（`request` 内部也走它，见 rpcTransport.ts:275）
+// 出站帧统一经 `OmpTransport.send`（`request` 内部也走它，见 rpcTransport.ts:275）
 // —— 在此插桩即覆盖全部出站（fire-and-forget 与 request 响应式两种）。
-const transportProto = OmpRpcTransport.prototype as unknown as { send(frame: OmpRpcFrame): void };
+const transportProto = OmpTransport.prototype as unknown as { send(frame: OmpFrame): void };
 const originalSend = transportProto.send;
 
 function installTransportRecorder(): void {
-  transportProto.send = function patchedSend(this: OmpRpcTransport, frame: OmpRpcFrame): void {
+  transportProto.send = function patchedSend(this: OmpTransport, frame: OmpFrame): void {
     record('out', frame);
     return originalSend.call(this, frame);
   };
@@ -148,7 +148,7 @@ beforeAll(() => {
 // --------------------------------------------------------------------------
 
 interface Harness {
-  adapter: OmpRpcAdapter;
+  adapter: OmpAdapter;
   events: EngineEvent[];
   /** 等一个匹配事件（已到达则立即返回）。 */
   waitFor(pred: (e: EngineEvent) => boolean, timeoutMs?: number): Promise<EngineEvent>;
@@ -158,7 +158,7 @@ interface Harness {
 }
 
 function makeHarness(permissionMode: 'default' | 'auto' = 'default', unattended = false): Harness {
-  const root = mkdtempSync(join(tmpdir(), 'omp-rpc-smoke-'));
+  const root = mkdtempSync(join(tmpdir(), 'omp-smoke-'));
   const work = join(root, 'work');
   const sessions = join(root, 'sessions');
   mkdirSync(work, { recursive: true });
@@ -166,7 +166,7 @@ function makeHarness(permissionMode: 'default' | 'auto' = 'default', unattended 
 
   const events: EngineEvent[] = [];
   const waiters: Array<{ pred: (e: EngineEvent) => boolean; resolve: (e: EngineEvent) => void }> = [];
-  const adapter = new OmpRpcAdapter(
+  const adapter = new OmpAdapter(
     {
       cwd: work,
       modelId: MODEL,
@@ -188,11 +188,11 @@ function makeHarness(permissionMode: 'default' | 'auto' = 'default', unattended 
     },
   );
   // 入站帧记录：transport 用 `onFrame: (frame) => this.handleFrame(frame)` 回调适配器
-  // （OmpRpcAdapter.ts spawnEngine 构造点），故覆盖实例 `handleFrame` 即在帧进入**映射前**
+  // （OmpAdapter.ts spawnEngine 构造点），故覆盖实例 `handleFrame` 即在帧进入**映射前**
   // 记录原始协议帧（walk 全帧 = 无论测试怎么走，证据都可复盘）。
-  const internals = adapter as unknown as { handleFrame(frame: OmpRpcFrame): void };
+  const internals = adapter as unknown as { handleFrame(frame: OmpFrame): void };
   const origHandle = internals.handleFrame.bind(adapter);
-  internals.handleFrame = (frame: OmpRpcFrame): void => {
+  internals.handleFrame = (frame: OmpFrame): void => {
     record('in', frame);
     origHandle(frame);
   };
@@ -276,7 +276,7 @@ async function promptAndSettle(h: Harness, text: string): Promise<Extract<Engine
 // 用例
 // --------------------------------------------------------------------------
 
-describe.skipIf(!GATE)('OmpRpcAdapter 实机 smoke（真 omp · rpc-ui）', () => {
+describe.skipIf(!GATE)('OmpAdapter 实机 smoke（真 omp · rpc-ui）', () => {
   it(
     'P0 · start 握手：真会话建立、会话文件路径为主锚、模型目录事件（零模型调用）',
     async () => {
@@ -451,9 +451,63 @@ describe.skipIf(!GATE)('OmpRpcAdapter 实机 smoke（真 omp · rpc-ui）', () =
     ROUND_TIMEOUT_MS,
   );
 
-  it('预算自检：本轮实际真实模型调用数不超过上限（5 轮 ≤ 10）', () => {
-    // 本文件有 5 个会触发真实模型调用的用例（R1–R5，P0 不触发）。
-    expect(5).toBeLessThanOrEqual(SMOKE_ROUND_BUDGET);
+  it(
+    'R6 · 批量派发：一次 task 派两个子代理 → 拆成两张成员卡，父派发卡不出现',
+    async () => {
+      setRound('R6');
+      const h = makeHarness('auto', true);
+      const stopPoller = startAutoAnswerPoller(h);
+      try {
+        await h.adapter.start();
+        // 回合上界由本用例的 `it(..., ROUND_TIMEOUT_MS)` 承担 —— 不再叠一层墙钟计时器
+        //（真实模型调用是集成面，门控在 CS_OMP_SMOKE，缺省不跑）。
+        await h.adapter.prompt(
+          'Use the task tool ONCE with two tasks in the same call: task A replies "PROBE_SPLIT_A", ' +
+            'task B replies "PROBE_SPLIT_B". Dispatch both in a single call (batch form), then report both results.',
+        );
+        const ended = lastTurnEnded(h.events);
+        expect(ended, '该轮应正常收口（turn.ended）').toBeTruthy();
+        const upserts = h.events.filter(
+          (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert',
+        );
+        // 逐卡归并：同一卡会有多帧，按 id 记最后一帧（动态键 → Map）。
+        const lastByCard = new Map<string, (typeof upserts)[number]>();
+        for (const e of upserts) lastByCard.set(e.toolCallId, e);
+        const memberIds = [...lastByCard.keys()].filter((id) => id.startsWith('subagent-card:'));
+        // 拆卡路径必须真的产出成员卡（否则说明 N>1 判定/建卡坏了）。
+        expect(memberIds.length, `未出现拆卡成员卡（ids=${memberIds.join(',')}）`).toBeGreaterThan(0);
+        // 成员卡必须带自己的任务书（不是父卡整批任务书）。
+        expect(
+          memberIds.filter((id) => !!lastByCard.get(id)?.content?.taskPrompt).length,
+          '成员卡缺任务书',
+        ).toBeGreaterThan(0);
+        // 父派发卡不得出现：成员卡号里的 parent 段不得有独立卡。
+        const parents = memberIds.map((id) => id.split(':')[1]);
+        const parentCards = [...lastByCard.keys()].filter((id) => parents.includes(id));
+        expect(parentCards, `父派发卡不应出现：${parentCards.join(',')}`).toEqual([]);
+        // rail 与正文 1:1：每个成员卡都有同名同槽位的 rail 任务（`subagent:<parent>:<slot>`）。
+        const railIds = new Set(
+          h.events
+            .filter((e): e is Extract<EngineEvent, { type: 'background.task.upsert' }> => e.type === 'background.task.upsert')
+            .map((e) => e.task.id)
+            .filter((id) => id.startsWith('subagent:')),
+        );
+        const railSlots = [...railIds].map((id) => id.replace('subagent:', '')).sort();
+        const cardSlots = memberIds.map((id) => id.replace('subagent-card:', '')).sort();
+        expect(railSlots, `rail 与成员卡不同源：rail=${railSlots.join(',')} cards=${cardSlots.join(',')}`).toEqual(cardSlots);
+        mark('R6 pass', { memberIds, parents });
+      } finally {
+        stopPoller();
+        await h.adapter.dispose();
+        h.cleanup();
+      }
+    },
+    ROUND_TIMEOUT_MS,
+  );
+
+  it('预算自检：本轮实际真实模型调用数不超过上限（6 轮 ≤ 10）', () => {
+    // 本文件有 6 个会触发真实模型调用的用例（R1–R6，P0 不触发）。
+    expect(6).toBeLessThanOrEqual(SMOKE_ROUND_BUDGET);
     expect(existsSync(OMP_BIN), `omp 二进制应存在: ${OMP_BIN}`).toBe(true);
   });
 });

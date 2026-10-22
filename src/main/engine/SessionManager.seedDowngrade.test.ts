@@ -51,7 +51,7 @@ function makeSM(): SessionManager {
 function metaOf(id: string, partial: Partial<SessionMeta> = {}): SessionMeta {
   return {
     id,
-    engine: 'omp-rpc',
+    engine: 'omp',
     title: id,
     cwd: '',
     chatMode: 'chat',

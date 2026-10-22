@@ -41,9 +41,9 @@ export const MODEL_SWITCH_EFFECT: Record<EngineId, ModelSwitchEffect> = {
   kimi: 'hot',
   codex: 'next-turn',
   opencode: 'next-turn',
-  // omp-rpc 的 `set_model` 是会话级 RPC 请求（有 data 回执，立即刷新目录/上下文水位）
+  // omp 的 `set_model` 是会话级 RPC 请求（有 data 回执，立即刷新目录/上下文水位）
   // —— 下一次模型调用即用新模型，故『hot』。
-  'omp-rpc': 'hot',
+  'omp': 'hot',
   antigravity: 'next-turn',
   claude: 'hot',
   dsh: 'next-turn',

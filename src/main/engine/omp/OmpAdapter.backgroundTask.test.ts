@@ -1,7 +1,7 @@
 /**
- * OmpRpcAdapter 后台任务 rail 上报单测（omp RPC → `background.task.*`）。
+ * OmpAdapter 后台任务 rail 上报单测（omp RPC → `background.task.*`）。
  *
- * 框架与 `OmpRpcAdapter.subagent.test.ts` 同手法：不经真实子进程，直调私有
+ * 框架与 `OmpAdapter.subagent.test.ts` 同手法：不经真实子进程，直调私有
  * `handleFrame` 驱动真机帧形状（`.dev/omp-protocol-research/23-probe-subagent.md`）。
  *
  * 钉住的契约：
@@ -18,7 +18,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { BackgroundTaskView } from '@shared/backgroundTask';
 import type { EngineEvent } from '@shared/types';
-import { OmpRpcAdapter } from './OmpRpcAdapter';
+import { OmpAdapter } from './OmpAdapter';
 
 type Json = Record<string, unknown>;
 type UpsertEvent = Extract<EngineEvent, { type: 'background.task.upsert' }>;
@@ -30,9 +30,9 @@ type AdapterInternals = {
   subagents: Map<string, unknown>;
 };
 
-function makeAdapter(): { adapter: OmpRpcAdapter; as: AdapterInternals; events: EngineEvent[] } {
+function makeAdapter(): { adapter: OmpAdapter; as: AdapterInternals; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
-  const adapter = new OmpRpcAdapter({ cwd: '.' }, (e) => events.push(e));
+  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
   return { adapter, as: adapter as unknown as AdapterInternals, events };
 }
 
@@ -52,7 +52,7 @@ const statusEvents = (events: EngineEvent[]) =>
 /** rail taskId 带派发身份：`subagent:<parentToolCallId>:<id>`。 */
 const SUB_TASK_ID = 'subagent:call_bg:BgSub';
 
-const SUB_FILE = '/tmp/omp-rpc-nonexistent/BgSub.jsonl';
+const SUB_FILE = '/tmp/omp-nonexistent/BgSub.jsonl';
 
 /** 真机 `subagent_lifecycle.payload` 键集（`raw/23/progress.jsonl` 实测：无 `description`）。 */
 function lifecycle(status: string, over: Json = {}): Json {
@@ -117,7 +117,7 @@ function bashToolResult(asyncOver: Json = {}): Json {
   };
 }
 
-describe('OmpRpcAdapter 后台任务 rail — 子代理', () => {
+describe('OmpAdapter 后台任务 rail — 子代理', () => {
   it('detached:true 的 lifecycle started 建 rail 任务（subagent/running/可取消/父调用归属）', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(lifecycle('started'));
@@ -127,7 +127,7 @@ describe('OmpRpcAdapter 后台任务 rail — 子代理', () => {
     const task = tasks[0]!.task;
     expect(task).toMatchObject({
       id: 'subagent:call_bg:BgSub',
-      engine: 'omp-rpc',
+      engine: 'omp',
       kind: 'subagent',
       status: 'running',
       title: 'BgSub',
@@ -356,7 +356,7 @@ describe('OmpRpcAdapter 后台任务 rail — 子代理', () => {
   });
 });
 
-describe('OmpRpcAdapter 后台任务 rail — 异步作业', () => {
+describe('OmpAdapter 后台任务 rail — 异步作业', () => {
   it('bash 的 details.async running 建 shell 任务（不可取消 + toolCallId 归属），终态收口', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame({
@@ -377,7 +377,7 @@ describe('OmpRpcAdapter 后台任务 rail — 异步作业', () => {
     expect(tasks).toHaveLength(1);
     expect(tasks[0]!.task).toMatchObject({
       id: 'async:0:bg_1',
-      engine: 'omp-rpc',
+      engine: 'omp',
       kind: 'shell',
       status: 'running',
       title: 'Running requested sleep command',

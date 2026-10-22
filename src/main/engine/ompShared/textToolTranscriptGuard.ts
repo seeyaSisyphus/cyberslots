@@ -1,5 +1,5 @@
 /**
- * omp 文本工具转录兜底 — omp（ACP）与 omp-rpc 共用的**纯函数**判据。
+ * omp 文本工具转录兜底 — omp（ACP）与 omp 共用的**纯函数**判据。
  *
  * 背景（2026-10-18 实测事故，CyberSlots 会话 `5a704743…` / omp 18.8.7 /
  * `google-antigravity/gemini-3.8-flash`）：

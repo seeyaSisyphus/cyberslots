@@ -147,8 +147,9 @@ export function extractObjectKeys(src: string, binding: string): string[] | unde
   if (close < 0) return undefined;
   const body = stripComments(src.slice(open + 1, close));
   const keys: string[] = [];
-  // 引号分支必须允许 `-`：引擎 id 含连字符（`'omp-rpc'`）——旧式 `[A-Za-z_$][\w$]*`
-  // 会把这类键**整格漏收** → 表里明明登记了却报 FACE_UNREGISTERED（假红）。
+  // 引号分支必须允许 `-`：历史上引擎 id 曾含连字符（`'omp-rpc'`，2026-10-21 正名为
+  // `omp`）—— 旧式 `[A-Za-z_$][\w$]*` 会把这类键**整格漏收** → 表里明明登记了却报
+  // FACE_UNREGISTERED（假红）。当前引擎集已无连字符 id，但解析口径保留。
   const re = /(?:^|[,{\s])(?:['"`]([A-Za-z_$][\w$-]*)['"`]|([A-Za-z_$][\w$]*))\s*:/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(body))) keys.push(m[1] ?? m[2]!);
@@ -252,12 +253,11 @@ export function stripComments(text: string): string {
  *  `{engine === 'omp' && …}` ✓、`engines.omp` ✓，而 `renderComp` / `Comp` 不再命中。
  *
  *  ⚠ 第 ④ 条还要带**后缀 `(?!-)`**：引擎 id 之间可能出现前缀包含关系
- *  （历史实例：`'omp'` ⊂ `'omp-rpc'`；旧 ACP 引擎已移除，但机制保留 —— 将来
- *  再出现 `x` ⊂ `x-y` 时仍必须成立）。没有它时，源码里 `engine === 'omp-rpc'`
+ *  （历史实例：`'omp'` ⊂ `'omp-rpc'`；当前引擎集已无连字符 id，但机制保留 ——
+ *  将来再出现 `x` ⊂ `x-y` 时仍必须成立）。没有它时，源码里 `engine === 'omp-rpc'`
  *  会被**同时**判成「omp 在场」与「omp-rpc 在场」—— 于是 (a) 短 id 的合法
- *  `waived` 格被判 `WAIVER_STALE` 假阳性（实测 `fallback.raceReadOnlyMode · omp`），
- *  且 (b)「只提 omp-rpc 不提 omp」与「两个都提」在探针眼里无法区分。引擎 id
- *  允许 `-`，故后缀继续符一律排除。
+ *  `waived` 格被判 `WAIVER_STALE` 假阳性，且 (b)「只提 omp 不提 omp-rpc」与
+ *  「两个都提」在探针眼里无法区分。引擎 id 允许 `-`，故后缀继续符一律排除。
  *
  *  `engines` 默认取 `PARITY_ENGINES`；测试可注入合成引擎集，让前缀对
  *  （`['omp', 'omp-rpc']`）的回归不随引擎移除而失效。 */
@@ -399,7 +399,7 @@ export function collectViolations(opts?: {
         // 「legacy 新引擎禁用」此前只有文档、没有机制：新引擎把 30 面**全部填 legacy**
         // 就能零硬违例合入（fixTask 写满 8 字即过 G1）。这里把它机制化 ——
         // 不在基线名单里的引擎出现 legacy 格 = 硬违例（存量 7 家仍然只警告）。
-        // ⚠ 基线名单是**冻结快照**：新引擎（含 `'omp-rpc'`）**不许**加进去，
+        // ⚠ 基线名单是**冻结快照**：新引擎（含 `'omp'`）**不许**加进去，
         // 否则本机制对它当场失效（名单本身是手写常量，见 matrix 的同名告示）。
         v.push({
           face: face.id,

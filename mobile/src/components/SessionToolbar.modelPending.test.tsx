@@ -48,7 +48,7 @@ const baseRuntime = (over: Partial<SessionRuntimeView> = {}): SessionRuntimeView
 
 function render(runtime: SessionRuntimeView): void {
   act(() => {
-    root.render(React.createElement(ModelEffortPicker, { sessionId: 's1', runtime, engine: 'omp-rpc', onToast: () => undefined }));
+    root.render(React.createElement(ModelEffortPicker, { sessionId: 's1', runtime, engine: 'omp', onToast: () => undefined }));
   });
 }
 

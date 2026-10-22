@@ -34,7 +34,7 @@ const SID = 's1';
 function metaOf(over: Partial<SessionMeta> = {}): SessionMeta {
   return {
     id: SID,
-    engine: 'omp-rpc',
+    engine: 'omp',
     modelId: 'rpc/model',
     permissionMode: 'default',
     planMode: false,
@@ -48,7 +48,7 @@ function metaOf(over: Partial<SessionMeta> = {}): SessionMeta {
 function taskOf(over: Partial<BackgroundTaskView> = {}): BackgroundTaskView {
   return {
     id: 'task-1',
-    engine: 'omp-rpc',
+    engine: 'omp',
     kind: 'shell',
     status: 'running',
     title: 'npm run build',

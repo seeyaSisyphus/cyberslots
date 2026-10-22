@@ -83,10 +83,10 @@ describe('routeSlashPrompt · dsh 走命令注册表（不再当文本发）', (
     expect(route).toEqual({ type: 'command', name: 'u1feedback', args: 'hi' });
   });
 
-  it('引擎自解析斜杠的通道（claude/kimi/omp-rpc）仍原样透传，不受注册表影响', async () => {
-    // omp-rpc 与 omp 同一二进制同一解析器（available_commands_update 即自解析证据）——
-    // 若有人只按「老三家」写死透传名单，本循环对 omp-rpc 先红。
-    for (const engine of ['claude', 'kimi', 'omp-rpc'] as const) {
+  it('引擎自解析斜杠的通道（claude/kimi/omp）仍原样透传，不受注册表影响', async () => {
+    // omp 由引擎自解析斜杠命令（available_commands_update 即自解析证据）——
+    // 若有人只按「老三家」写死透传名单，本循环对 omp 先红。
+    for (const engine of ['claude', 'kimi', 'omp'] as const) {
       expect(await routeSlashPrompt(join(FX, 'cwd'), engine, '/u1feedback hi', [FEEDBACK]), engine).toBeNull();
     }
   });
@@ -236,8 +236,8 @@ describe('routeSlashPrompt · 本地文件型命令优先于同名注册表项�
     });
   });
 
-  it('★ claude/kimi/omp-rpc：自解析引擎的命令仍原样透传（本地文件存在也不路由）', async () => {
-    for (const engine of ['claude', 'kimi', 'omp-rpc'] as const) {
+  it('★ claude/kimi/omp：自解析引擎的命令仍原样透传（本地文件存在也不路由）', async () => {
+    for (const engine of ['claude', 'kimi', 'omp'] as const) {
       expect(await routeSlashPrompt(join(FX, 'cwd-oc-local'), engine, `/${NAME} hi`, entry()), engine).toBeNull();
     }
   });

@@ -38,7 +38,7 @@ export interface EngineAdapter {
   /** Interrupt the active turn. */
   cancel(): Promise<void>;
   /**
-   * 取消引擎侧在途自动重试（omp-rpc `abort_retry`）。引擎在自己 agent loop 内
+   * 取消引擎侧在途自动重试（omp `abort_retry`）。引擎在自己 agent loop 内
    * 跑重试时，SessionManager 的 `turnRetries` 无对应条目，取消按钮须走此通道。
    * 无引擎内重试面的引擎省略；无在途重试时为 no-op。
    */

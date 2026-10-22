@@ -2,10 +2,10 @@
  * hostToolsBridge — 把 CS 既有的 MCP server（browser / computer / vision 内建形态，
  * 以及扩展注册表里的通用 stdio / http 条目）桥接成 omp RPC 的 **host tools**。
  *
- * 为什么需要桥（决策 ④）：旧 omp（ACP）走 `newSession.mcpServers` 把 MCP server 交给
- * 引擎自己连；RPC 面**没有这个字段** —— 只有 `set_host_tools`（引擎把工具目录交回宿主，
- * 由宿主在进程内执行）。于是 CS 变成 **MCP client**：自己连 server、自己 listTools、
- * 自己执行，再把结果经 `host_tool_result` 回填。旧 omp 的 ACP 注入**一行不动**。
+ * 为什么需要桥（决策 ④）：已退役的 ACP 壳走 `newSession.mcpServers` 把 MCP server
+ * 交给引擎自己连；RPC 面**没有这个字段** —— 只有 `set_host_tools`（引擎把工具目录交回
+ * 宿主，由宿主在进程内执行）。于是 CS 变成 **MCP client**：自己连 server、自己
+ * listTools、自己执行，再把结果经 `host_tool_result` 回填。
  *
  * 协议事实（11 号探针真机全链，逐条都有帧）：
  *   · `set_host_tools{tools:[{name,label?,description,loadMode?,parameters}]}` → 回执
@@ -34,7 +34,7 @@
  *   ③ 进程清理走共享 `killEngineTree` / `awaitEngineTreeExit`（红线 10，不手搓平台层）。
  *
  * 本文件**只负责传输与工具目录**：`set_host_tools` 注册、在途调用台账、帧路由留在
- * `OmpRpcAdapter`（它才握有传输与回合状态）。
+ * `OmpAdapter`（它才握有传输与回合状态）。
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -95,7 +95,7 @@ export interface HostToolsBridgeOptions {
   connectTimeoutMs?: number;
   /** 关停等待（优雅窗口后的树杀）超时。 */
   closeTimeoutMs?: number;
-  /** 记账入口（`ompRpcAudit` 包装注入，便于单测断言「不静默」）。 */
+  /** 记账入口（`ompAudit` 包装注入，便于单测断言「不静默」）。 */
   audit: (kind: CompatAuditKind, detail: string, raw?: unknown) => void;
   /** 诊断日志（可选）。 */
   warn?: (message: string, data?: Record<string, unknown>) => void;
@@ -103,7 +103,7 @@ export interface HostToolsBridgeOptions {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
-const CLIENT_INFO = { name: 'cyberslots-omp-rpc', version: '1.0.0' } as const;
+const CLIENT_INFO = { name: 'cyberslots-omp', version: '1.0.0' } as const;
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 /** 工具名总长上限（模型侧 function name 普遍 64 字符）。 */
 const HOST_TOOL_NAME_MAX = 64;

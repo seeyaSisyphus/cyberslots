@@ -1,5 +1,5 @@
 /**
- * OmpRpcAdapter 子代理 / 用量 / 后台账本 / steer / goal / 命令面 单测。
+ * OmpAdapter 子代理 / 用量 / 后台账本 / steer / goal / 命令面 单测。
  *
  * 框架：**不经真实子进程** —— 直调私有 `handleFrame` 驱动帧流（与 CodexAdapter 测试
  * 同一手法）。帧样本取自真机 raw（`.dev/omp-protocol-research/probes/raw/23`、
@@ -22,7 +22,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent, SubagentTranscriptEntry } from '@shared/types';
 import { buildTranscriptMessages } from '@shared/subagentTranscript';
-import { OmpRpcAdapter, OMP_RPC_GOAL_OVERLAY_YAML, buildOmpRpcArgs, parseTaskResultEnvelopes } from './OmpRpcAdapter';
+import { OmpAdapter, OMP_GOAL_OVERLAY_YAML, buildOmpArgs, parseTaskResultEnvelopes } from './OmpAdapter';
 
 type Json = Record<string, unknown>;
 
@@ -33,9 +33,9 @@ type AdapterInternals = {
   subagents: Map<string, unknown>;
 };
 
-function makeAdapter(): { adapter: OmpRpcAdapter; as: AdapterInternals; events: EngineEvent[] } {
+function makeAdapter(): { adapter: OmpAdapter; as: AdapterInternals; events: EngineEvent[] } {
   const events: EngineEvent[] = [];
-  const adapter = new OmpRpcAdapter({ cwd: '.' }, (e) => events.push(e));
+  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
   return { adapter, as: adapter as unknown as AdapterInternals, events };
 }
 
@@ -53,7 +53,7 @@ function transcriptBySeq(events: EngineEvent[]): Map<number, TranscriptProbeEntr
   return merged;
 }
 
-const SUB_FILE = '/tmp/omp-rpc-nonexistent/SubOk.jsonl';
+const SUB_FILE = '/tmp/omp-nonexistent/SubOk.jsonl';
 
 function lifecycle(status: string): Json {
   return {
@@ -106,7 +106,7 @@ function progressFrame(over: Json = {}): Json {
   };
 }
 
-describe('OmpRpcAdapter 子代理卡', () => {
+describe('OmpAdapter 子代理卡', () => {
   it('lifecycle + progress 归并到父 task 工具卡，8 字段逐格落位', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(lifecycle('started'));
@@ -252,7 +252,7 @@ describe('OmpRpcAdapter 子代理卡', () => {
   });
 
   it('子代理用量经转写文件并入在途快照（含 cacheRead）', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'omp-rpc-usage-'));
+    const dir = mkdtempSync(join(tmpdir(), 'omp-usage-'));
     try {
       const file = join(dir, 'SubOk.jsonl');
       writeFileSync(
@@ -284,7 +284,7 @@ describe('OmpRpcAdapter 子代理卡', () => {
   });
 });
 
-describe('OmpRpcAdapter 后台账本', () => {
+describe('OmpAdapter 后台账本', () => {
   it('agent_end{awaitingAsyncWork} 登记、session_settled 清账（只向少计容错）', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame({ type: 'agent_start' });
@@ -311,7 +311,7 @@ describe('OmpRpcAdapter 后台账本', () => {
   });
 });
 
-describe('OmpRpcAdapter goal / 命令 / steer', () => {
+describe('OmpAdapter goal / 命令 / steer', () => {
   it('goal_updated：完全相同的快照不重复发，dropped 发 null（清空）', () => {
     const { adapter, as, events } = makeAdapter();
     const goal = (status: string, time: number, tokens = 0) => ({
@@ -366,11 +366,11 @@ describe('OmpRpcAdapter goal / 命令 / steer', () => {
   });
 
   it('goal 续跑 overlay 经 --config 下发（内容是单一真源）', () => {
-    const args = buildOmpRpcArgs({ cwd: '/x', configFiles: ['/tmp/overlay.yml'] });
+    const args = buildOmpArgs({ cwd: '/x', configFiles: ['/tmp/overlay.yml'] });
     expect(args).toContain('--config');
     expect(args[args.indexOf('--config') + 1]).toBe('/tmp/overlay.yml');
-    expect(OMP_RPC_GOAL_OVERLAY_YAML).toContain('continuationModes');
-    expect(OMP_RPC_GOAL_OVERLAY_YAML).toContain('rpc');
+    expect(OMP_GOAL_OVERLAY_YAML).toContain('continuationModes');
+    expect(OMP_GOAL_OVERLAY_YAML).toContain('rpc');
   });
 
   it('<task-result> 解析以 id 为匹配键，含 abort-reason 与缺失 id 丢弃', () => {
@@ -411,7 +411,7 @@ function subEvent(id: string, event: Json): Json {
   return { type: 'subagent_event', payload: { id, event } };
 }
 
-describe('OmpRpcAdapter 子代理体验修复', () => {
+describe('OmpAdapter 子代理体验修复', () => {
   it('tool_execution_update 增量回填输出，且 streaming 保持 in_progress', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(lifecycleFor('SubOk', 'started', { sessionFile: SUB_FILE }));

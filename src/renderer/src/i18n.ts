@@ -159,7 +159,7 @@ export function agyWindowLabel(t: (k: MsgKey, p?: TParams) => string, group: str
   return group;
 }
 
-/** 子代理「不覆盖」档的展示名。omp-rpc 的 scout/sonic 落 `@smol`、reviewer 落
+/** 子代理「不覆盖」档的展示名。omp 的 scout/sonic 落 `@smol`、reviewer 落
  *  `@slow`（源自引擎启动时的默认模型），并不跟随当前主模型 —— 必须如实点出，
  *  否则用户会以为留空即跟随主模型（2026-09-16 用户实拍反馈）。 */
 export function subagentInheritLabel(
@@ -195,7 +195,7 @@ const ENGINE_HINT_KEYS: Record<EngineId, MsgKey> = {
   antigravity: 'engineHintAntigravity',
   claude: 'engineHintClaude',
   dsh: 'engineHintDsh',
-  'omp-rpc': 'engineHintOmpRpc',
+  'omp': 'engineHintOmp',
 };
 export const engineHintKey = (engine: EngineId): MsgKey => ENGINE_HINT_KEYS[engine];
 
@@ -216,7 +216,7 @@ const ENGINE_PSEUDO_WS_KEYS: Partial<Record<EngineId, MsgKey>> = {
   kimi: 'enginePseudoWsKimi',
   antigravity: 'enginePseudoWsAntigravity',
   dsh: 'enginePseudoWsDsh',
-  // **omp-rpc 刻意不在列**：`--add-dir`（可重复）给出原生多根工作区 —— 真多根
+  // **omp 刻意不在列**：`--add-dir`（可重复）给出原生多根工作区 —— 真多根
   // 引擎不显示「非原生工作区」琥珀警示（{@link PseudoWorkspaceBadge} 对缺省项
   // 返回 null）。
 };

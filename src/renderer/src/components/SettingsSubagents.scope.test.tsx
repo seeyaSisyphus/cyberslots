@@ -58,11 +58,11 @@ describe('设置页子代理卡片：作用域与生效状态', () => {
   });
 
   it('待生效计数：0 不渲染，>0 才出现（并如实报会话数）', () => {
-    const idle = renderCard(<SubagentRolesCard engine="omp-rpc" />);
+    const idle = renderCard(<SubagentRolesCard engine="omp" />);
     expect(idle).not.toContain('执行结束后自动生效');
 
-    useChatStore.setState({ subagentApply: { 'omp-rpc': 2 } });
-    const pending = renderCard(<SubagentRolesCard engine="omp-rpc" />);
+    useChatStore.setState({ subagentApply: { 'omp': 2 } });
+    const pending = renderCard(<SubagentRolesCard engine="omp" />);
     expect(pending).toContain('2 个对话执行结束后自动生效');
   });
 

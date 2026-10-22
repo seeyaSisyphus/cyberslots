@@ -2,7 +2,7 @@
  * engineCliUpdate — 引擎 CLI「版本检测 + 一键升级已装引擎」的主进程唯一实现。
  *
  * ## 覆盖范围（重要）
- * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp-rpc / claude。按安装形态分流：
+ * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp / claude。按安装形态分流：
  *   · npm 全局根 → 本程序锚定后执行 npm 安装；
  *   · 原生安装 / 只能经 PATH 解析 → **委托引擎自带更新器**（omp `update`、
  *     claude `update`、opencode `upgrade`、codex `update`、kimi `upgrade --yes`）。
@@ -200,7 +200,7 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
       manualPattern: /please upgrade manually|update manually/i,
     },
   },
-  'omp-rpc': {
+  'omp': {
     npmPackage: '@oh-my-pi/pi-coding-agent',
     // oh-my-pi 的解析器接受显式路径参数，但 settings 里**没有** ompCliPath 字段
     // （只有 claude / dsh 有路径覆盖）—— 故这里不传，与 SessionManager 的
@@ -1241,7 +1241,7 @@ export async function runEngineCliUpdate(
   }
 
   // ① 忙闸：有在跑的会话就**入队等空闲**（不停进程、不打断回合）。
-  // omp 与 omp-rpc 共享同一二进制：任一家族成员在跑都不能动 exe。
+  // omp 家族共享同一二进制（当前只有 omp 一个成员）：任一会话在跑都不能动 exe。
   const blocking = busyForEngine(engine, deps.gate);
   if (blocking > 0) return enqueue(engine, blocking);
 
@@ -1300,7 +1300,7 @@ export async function runEngineCliUpdate(
       updater: method === 'self' ? exec?.command : undefined,
     });
 
-    // ③ 停引擎家族并等死透（omp 与 omp-rpc 共享 exe）。
+    // ③ 停引擎家族并等死透（omp 家族共享同一 exe）。
     await stopEngineFamily(engine, deps.gate);
 
     // ④ 执行升级：npm 全局形态走锚定安装；原生/PATH 形态委托厂商自带更新器。
@@ -1355,7 +1355,7 @@ export async function runEngineCliUpdate(
 
     // ⑤ 校验：重探版本。**必须先作废缓存**，否则读到的是升级前那份永久缓存
     // —— 会把一次成功的升级误报成 `version-unchanged`。
-    // 两条缓存都要清：`cliVersionProbe`（claude/omp-rpc/opencode/dsh）与
+    // 两条缓存都要清：`cliVersionProbe`（claude/omp/opencode/dsh）与
     // `engineConfigs` 的 versionCache（codex/kimi 不走前者）。
     invalidateAllCliVersionProbes();
     invalidateEngineConfigVersionCache();
@@ -1456,7 +1456,7 @@ export async function flushQueuedEngineCliUpdate(
   settings: AppSettings,
   deps: EngineCliUpdateDeps,
 ): Promise<void> {
-  // omp / omp-rpc 共享二进制：任一成员空闲都来收口「家族里那个真正排队」的引擎。
+  // omp 家族共享同一二进制：任一成员空闲都来收口「家族里那个真正排队」的引擎。
   const target = engineFamily(engine).find((e) => queued.has(e));
   if (!target || flushing.has(target)) return;
   // 已有一次升级在跑（用户手动点的）→ 保留排队项，等它结束后再收口；

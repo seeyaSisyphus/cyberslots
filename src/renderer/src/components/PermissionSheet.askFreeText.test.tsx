@@ -4,7 +4,7 @@
  * 提问卡「自定义回答」走原生通道还是降级的**真源回归**。
  *
  * 事故（2026-10-01）：该判定此前是 PermissionSheet 就地硬编码的一串
- * `engine === '…'`（kimi/claude/codex/opencode/omp-rpc），dsh 接入时漏项 ——
+ * `engine === '…'`（kimi/claude/codex/opencode/omp），dsh 接入时漏项 ——
  * 用户在 dsh 会话敲自定义回答被降级成「取消提问 + 原文排进发送队列」，卡片显示
  * 「已跳过」、引擎侧报 `ask_user_question failed`，而 `DshAdapter` 其实完整消费
  * `custom`。本用例把「dsh 必须走原生通道」钉死，并反向钉住「不支持的引擎仍走降级」。
@@ -130,7 +130,7 @@ describe('提问卡自定义回答：原生通道 vs 降级（单一真源 = eng
   });
 
   it('★ 真源谓词逐格：六家 native / agy 不支持 / 未知引擎保守判否', () => {
-    for (const e of ['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
       expect(engineSupportsAskUserFreeText(e), `${e} 应支持自由文本`).toBe(true);
     }
     expect(engineSupportsAskUserFreeText('antigravity')).toBe(false);

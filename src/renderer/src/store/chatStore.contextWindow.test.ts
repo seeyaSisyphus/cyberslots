@@ -48,8 +48,8 @@ describe('contextWindowForModel', () => {
     expect(contextWindowForModel(snap, 'kimi', 'kimi-k3')).toBe(256_000);
   });
 
-  it('resolves the omp-rpc catalog context window', () => {
-    expect(contextWindowForModel(snap, 'omp-rpc', 'deepseek/deepseek-v4')).toBe(1_000_000);
+  it('resolves the omp catalog context window', () => {
+    expect(contextWindowForModel(snap, 'omp', 'deepseek/deepseek-v4')).toBe(1_000_000);
   });
 
   it('resolves the opencode catalog context window', () => {

@@ -239,9 +239,9 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     // 手机端子代理角色模型过去是平铺列表（无 provider 分类、每行重复「provider / 名称」），
     // 与对话内模型选择器（SessionToolbar.groupModels 按 slug 前缀分组）不一致。
     // 分组键与那边**同一口径**：slug 的 `provider/` 前缀。
-    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp-rpc'] }) });
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp'] }) });
     callSpy.mockResolvedValue({
-      'omp-rpc': {
+      'omp': {
         models: [
           { value: 'google-antigravity/claude-opus-4-6', label: 'google-antigravity / Claude Opus 4.6', efforts: ['low'] },
           { value: 'wb/g:deepseek-flash', label: 'wb / DeepSeek Flash', efforts: ['low'] },
@@ -273,16 +273,16 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     // 若选择器只铺目录，值会变成「找不到」→ 用户既看不到原模型也无法改回。
     useRemoteStore.setState({
       settings: baseSettings({
-        engineOrder: ['omp-rpc'],
+        engineOrder: ['omp'],
         subagentRoles: {
-          'omp-rpc': [
+          'omp': [
             { slug: 'reviewer', displayName: 'Reviewer', description: 'x', prompt: '', model: 'wb/g:glm-5.3' },
           ],
         },
       }),
     });
     callSpy.mockResolvedValue({
-      'omp-rpc': {
+      'omp': {
         models: [{ value: 'wb/g:deepseek-flash', label: 'wb / DeepSeek Flash', efforts: ['low'] }],
         defaultEfforts: [],
       },

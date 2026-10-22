@@ -72,20 +72,20 @@ describe('engineParity 门禁自检（合成样本）', () => {
       '];',
       'export const BUILTIN_SUBAGENT_ROLES: Partial<Record<E, R[]>> = {',
       '  omp: OMP_BUILTIN_SUBAGENT_ROLES,',
-      "  'omp-rpc': OMP_BUILTIN_SUBAGENT_ROLES,",
+      "  'omp-legacy': OMP_BUILTIN_SUBAGENT_ROLES,",
       '};',
     ].join('\n');
-    expect(extractObjectKeys(src1, 'BUILTIN_SUBAGENT_ROLES')).toEqual(['omp', 'omp-rpc']);
+    expect(extractObjectKeys(src1, 'BUILTIN_SUBAGENT_ROLES')).toEqual(['omp', 'omp-legacy']);
     // ② 注释里先提到该名（声明在其后）—— 裸 indexOf 会命中注释那次，`=` 跑到下一行。
     const src2 = [
       '// 展示名三处（ENGINE_LABELS / ENGINE_SHORT_LABELS），改名只改这里。',
-      "export type EngineId = 'omp' | 'omp-rpc';",
+      "export type EngineId = 'omp' | 'omp-legacy';",
       'export const ENGINE_LABELS: Record<EngineId, string> = {',
       "  omp: 'Oh My Pi',",
-      "  'omp-rpc': 'Oh My Pi RPC',",
+      "  'omp-legacy': 'Oh My Pi',",
       '};',
     ].join('\n');
-    expect(extractObjectKeys(src2, 'ENGINE_LABELS')).toEqual(['omp', 'omp-rpc']);
+    expect(extractObjectKeys(src2, 'ENGINE_LABELS')).toEqual(['omp', 'omp-legacy']);
     // 正例不退化：真不存在的绑定名（含前缀相同的更名）仍返回 undefined。
     expect(extractObjectKeys(src2, 'ENGINE_LABELS_TYPO')).toBeUndefined();
   });
@@ -338,14 +338,14 @@ describe('engineParity 门禁假阴性回归', () => {
     expect(run(chain({ dropCodex: true }))).toContain('codex:FACE_UNREGISTERED');
   });
 
-  it("★ 前缀包含引擎 id：`'omp-rpc'` 不得被判成「omp 在场」（第 ④ 条须带后缀 `(?!-)`）", () => {
-    // 2026-10 新增 RPC 引擎时引擎 id 之间出现了前缀包含关系（`'omp'` ⊂ `'omp-rpc'`）。
-    // 旧 ACP 引擎 `omp` 已移除、当前 PARITY_ENGINES 里不再有前缀对，故用**合成引擎集**
-    // 保留这条机制级回归（将来再出现 `x` ⊂ `x-y` 时仍能证明后缀约束生效）。
-    expect(collectEngineIdsFromText("engine === 'omp-rpc'", ['omp', 'omp-rpc'])).toEqual(['omp-rpc']);
-    // 已移除的 ACP 引擎 id 不再被认作在场（历史源码里出现也只算未知字面量）。
-    expect(collectEngineIdsFromText("engine === 'omp' && flag")).toEqual([]);
-    expect(collectEngineIdsFromText("const isOmp = true; const x = engines.omp;")).toEqual([]);
+  it("★ 前缀包含引擎 id：`'omp'` 不得被判成「omp-legacy 在场」（第 ④ 条须带后缀 `(?!-)`）", () => {
+    // 历史上引擎 id 之间出现过前缀包含关系（`'omp'` ⊂ `'omp-rpc'`）。2026-10-21 正名后
+    // 当前 PARITY_ENGINES 里不再有前缀对，故用**合成引擎集**保留这条机制级回归
+    //（将来再出现 `x` ⊂ `x-y` 时仍能证明后缀约束生效）。
+    expect(collectEngineIdsFromText("engine === 'omp-legacy'", ['omp', 'omp-legacy'])).toEqual(['omp-legacy']);
+    // 已退役的 id 不再被认作在场（历史源码里出现也只算未知字面量）。
+    expect(collectEngineIdsFromText("engine === 'omp-rpc' && flag")).toEqual([]);
+    expect(collectEngineIdsFromText('const isOmpRpc = true; const x = engines.ompRpc;')).toEqual([]);
   });
 
   it('★ `renderComp(` 不再被判成「omp 在场」（第 ④ 条须带前导约束）', () => {
@@ -471,13 +471,13 @@ describe('engineParity 引擎清单对账', () => {
     // 本集合是「引擎自解析斜杠原文」的透传短路，与能力表 nativeSlashCommand 面正交
     // （刻意不建第三份 face 真源）。故用「绑定值 + 矩阵探针」双钉死：任何一边漂移即红。
     const src = readFileSync(join(process.cwd(), 'src/main/slash/slashService.ts'), 'utf8');
-    expect(extractArrayItems(src, 'NATIVE_SLASH_ENGINES')).toEqual(['claude', 'kimi', 'omp-rpc']);
+    expect(extractArrayItems(src, 'NATIVE_SLASH_ENGINES')).toEqual(['claude', 'kimi', 'omp']);
     // 可失败性自检：漏一家的合成绑定必须与三家清单不等（证明抽取/断言不是恒真）。
     const synthetic = "const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi']);";
     expect(extractArrayItems(synthetic, 'NATIVE_SLASH_ENGINES')).not.toEqual([
       'claude',
       'kimi',
-      'omp-rpc',
+      'omp',
     ]);
     const face = ENGINE_PARITY_FACES.find((f) => f.id === 'registry.nativeSlash');
     expect(face, 'registry.nativeSlash 面被改名/删除').toBeTruthy();

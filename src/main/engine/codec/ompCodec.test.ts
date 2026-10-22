@@ -458,7 +458,7 @@ describe('materializeOmpTranscript：落盘（临时 agentdir，绝不碰真实 
 
 describe('ompNativeCodec：接口契约', () => {
   it('文件级：有 encode + materialize，无 inject；engine 与能力声明自洽', () => {
-    expect(ompNativeCodec.engine).toBe('omp-rpc');
+    expect(ompNativeCodec.engine).toBe('omp');
     expect(typeof ompNativeCodec.encode).toBe('function');
     expect(typeof ompNativeCodec.materialize).toBe('function');
     expect(ompNativeCodec.inject).toBeUndefined();

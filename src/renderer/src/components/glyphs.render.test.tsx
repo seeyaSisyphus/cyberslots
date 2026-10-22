@@ -18,7 +18,7 @@ import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename a
 import { EngineIcon } from './EngineIcon';
 import { BrandLogoGlyph, brandSpecFor, brandSpecForFilename, buildBrandLogoNode, type BrandSpec } from './fileBrandLogos';
 
-const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp-rpc', 'antigravity', 'claude', 'dsh'] as const;
+const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'] as const;
 
 /** 挂载组件并返回渲染出的根元素（jsdom 环境）。 */
 function mount(node: ReactElement): { el: Element; unmount: () => void } {
@@ -121,7 +121,7 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
         if (id === 'opencode') {
           expect(el.getAttribute('fill')).toBe(`url(#${el.querySelector('linearGradient')?.id})`);
           expect(stopPairs(el)).toEqual(METAL_STOPS.map(([offset, color]) => [offset, color]));
-        } else if (id === 'omp-rpc') {
+        } else if (id === 'omp') {
           expect(el.getAttribute('fill')).toBe(`url(#${el.querySelector('linearGradient')?.id})`);
           expect(stopPairs(el)).toEqual(OMP_STOPS.map(([offset, color]) => [offset, color]));
         } else {
@@ -134,6 +134,14 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
       }
       unmount();
     }
+  });
+
+  it('★ 退役 id omp-rpc 展示层归一到 omp：字形与「Oh My Pi」逐字节一致', () => {
+    // 滚动升级场景：宿主/客户端版本错配时仍可能收到 `omp-rpc`；不归一则字形为空。
+    const legacy = mount(createElement(EngineIcon, { engine: 'omp-rpc' as never }));
+    expect(legacy.el.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.omp);
+    expect(stopPairs(legacy.el)).toEqual(OMP_STOPS.map(([offset, color]) => [offset, color]));
+    legacy.unmount();
   });
 
   it('size / className 透传（默认 14）', () => {

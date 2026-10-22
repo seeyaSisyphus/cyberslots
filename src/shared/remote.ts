@@ -82,7 +82,7 @@ export type RemoteEngineSettingsCatalog = Partial<
       presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
-      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp/omp-rpc 有）。
+      /** 模型展示管理行（**未过滤**黑名单的全量目录，仅 opencode/omp 有）。
        *
        *  为什么必须另开一份而**不能**直接读 `models`：`models` 是给选择器用的，
        *  已经滤掉黑名单 —— 手机端若拿它渲染「隐藏模型管理」，刚隐藏的模型当场从
@@ -162,7 +162,7 @@ export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId'>
   return !m.archived && !m.raceId;
 }
 
-/** 模型展示黑名单是否真的变了（opencode / omp / omp-rpc）。
+/** 模型展示黑名单是否真的变了（opencode / omp）。
  *
  *  为什么不能只看 `patch.opencodeHiddenModels !== undefined`：手机端每次提交都是
  *  **整表**（集合即全集），点一次「全部显示」与点一次「隐藏 A」都会带该键；按
@@ -176,14 +176,14 @@ export function hiddenModelsChanged(
   after: HiddenModelsCarrier,
 ): boolean {
   return !sameStringSet(before.opencodeHiddenModels, after.opencodeHiddenModels)
-    || !sameStringSet(before.ompRpcHiddenModels, after.ompRpcHiddenModels);
+    || !sameStringSet(before.ompHiddenModels, after.ompHiddenModels);
 }
 
 /** 结构类型而非 `AppSettings`：本文件刻意不引 ./types 的运行时符号（避免循环依赖，
  *  见文件头注），故这里只声明用得到的三个字段。 */
 export interface HiddenModelsCarrier {
   opencodeHiddenModels?: string[];
-  ompRpcHiddenModels?: string[];
+  ompHiddenModels?: string[];
 }
 
 /** 模型展示黑名单的**增量写形态**：`add` / `remove` 两组 slug。
@@ -243,13 +243,14 @@ export function hiddenModelsDeltaForToggle(slug: string, hidden: boolean): Hidde
 
 /** 模型展示黑名单的**增量命令字段**（写形态，绝不落盘）。
  *
- *  与 `PublicSettings` 上的 `opencodeHiddenModels` / `ompRpcHiddenModels`
+ *  与 `PublicSettings` 上的 `opencodeHiddenModels` / `ompHiddenModels`
  *  （读投影，整表）刻意分开：读是「当前全量」，写是「我这次
  *  改了什么」。混用会让写者被迫对他没看过的 slug 做断言 —— 那正是丢更新的根因。 */
 export interface HiddenModelsDeltaPatch {
   opencodeHiddenModelsDelta?: HiddenModelsDelta;
-  /** 旧 ACP omp 的 delta 键：引擎已移除，保留仅为**剥离**旧客户端的残留键。 */
   ompHiddenModelsDelta?: HiddenModelsDelta;
+  /** 退役引擎 id 的 delta 键（`omp-rpc` 时代；旧手机端仍会发）：只承认并**剥离**，
+   *  绝不落盘。值语义与 `ompHiddenModelsDelta` 相同，两者同到时当前键优先。 */
   ompRpcHiddenModelsDelta?: HiddenModelsDelta;
 }
 
@@ -275,15 +276,20 @@ export function resolveHiddenModelsDeltaPatch<P extends object>(
   before: HiddenModelsCarrier,
   rawPatch: P & HiddenModelsDeltaPatch,
 ): Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier {
-  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ompRpcHiddenModelsDelta, ...rest } = rawPatch;
-  // 旧 ACP omp 的 delta 键只剥离、绝不落盘（防旧客户端把命令键漏进 settings.json）。
-  void ompHiddenModelsDelta;
+  const {
+    opencodeHiddenModelsDelta,
+    ompHiddenModelsDelta,
+    ompRpcHiddenModelsDelta: legacyOmpRpcDelta,
+    ...rest
+  } = rawPatch;
   const out = rest as unknown as Omit<P, keyof HiddenModelsDeltaPatch> & HiddenModelsCarrier;
   if (opencodeHiddenModelsDelta !== undefined) {
     out.opencodeHiddenModels = mergeHiddenModelsDelta(before.opencodeHiddenModels, opencodeHiddenModelsDelta);
   }
-  if (ompRpcHiddenModelsDelta !== undefined) {
-    out.ompRpcHiddenModels = mergeHiddenModelsDelta(before.ompRpcHiddenModels, ompRpcHiddenModelsDelta);
+  // 退役 id 的 delta 键只承认、绝不落盘（防旧客户端把命令键漏进 settings.json）。
+  const ompDelta = ompHiddenModelsDelta ?? legacyOmpRpcDelta;
+  if (ompDelta !== undefined) {
+    out.ompHiddenModels = mergeHiddenModelsDelta(before.ompHiddenModels, ompDelta);
   }
   return out;
 }
@@ -518,10 +524,11 @@ export type SidechatOpenResult = SafeSessionMeta & {
 export type RemoteBrowserActionPreview = Omit<BrowserActionPreview, 'previewImage'>;
 export type RemoteComputerActionPreview = Omit<ComputerActionPreview, 'previewImage'>;
 
-/** session.send 的附件载荷（手机相册图片，base64；主进程落盘后走既有附件管线）。
- *  mime 白名单 png/jpeg/webp/gif；单帧总 base64 上限由 rpcHandler 校验。 */
+/** session.send 的附件载荷（图片或文档，base64；主进程落盘后走既有附件管线）。
+ *  图片走 png/jpeg/webp/gif；文档按 `@shared/mobileAttachmentPolicy` 的白名单
+ *  （pdf / office / 文本 / 代码）归一后落盘。单帧总 base64 上限由 rpcHandler 校验。 */
 export interface RemoteUserAttachment {
-  /** 原始文件名（可选，仅日志/扩展名兜底用） */
+  /** 原始文件名（可选；落盘时保留清洗后的名字，展示时剥 uuid 前缀）。 */
   name?: string;
   mime: string;
   dataBase64: string;
@@ -702,6 +709,9 @@ export interface RemoteUndoResult {
   selections?: ChatSelection[];
   /** 附件中白名单图片（≤2MB）转成的 data URL，供手机端输入框回填缩略图。 */
   images?: string[];
+  /** 附件中手机上传的非图片文档（remote-upload 路径，单条合计 base64 ≤ 10MiB），
+   *  供手机端输入框回填文件草稿；工作区文件引用不在此列。 */
+  documents?: RemoteUserAttachment[];
   /** 被移除的提问是作为 Goal 发送的：回填后重发必须恢复目标模式（goal 编辑语义）。 */
   sentAsGoal?: boolean;
 }
@@ -806,6 +816,8 @@ export interface RemoteMessageBody {
   progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
   /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
   skillProposals?: RemoteSkillProposalsView;
+  /** 拆卡 runEpoch / 结果来源：延迟正文取回时用于判断 body 是否属于旧 run。 */
+  subagent?: { runEpoch?: number; resultSource?: 'output' | 'preview' | 'merge' };
 }
 
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带
@@ -867,6 +879,10 @@ export interface RemoteTaskCardView {
     /** 该卡全部成员 id（含已终态；完整历史按 [0] 寻址）。 */
     transcriptIds?: string[];
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+    /** 拆卡重试代次（仅拆卡路径；折叠层据此 reset 旧 run 的转录/正文）。 */
+    runEpoch?: number;
+    /** 结果正文来源（preview 时卡面显示「预览」中性标注）。 */
+    resultSource?: 'output' | 'preview' | 'merge';
   };
 }
 
@@ -901,10 +917,11 @@ export interface RemoteSelectionRef {
 }
 
 /** 手机可渲染消息投影：剥附件本体/选区/webDebugCard 与工具正文（图片只给 imageCount，
+ *  手机上传的文档只给 documentCount / documentNames（去 uuid 前缀的展示名）；
  *  文件引用路径以 fileAttachments 保留供魔法贴切分）；raceResult 以 RemoteRaceResult
  *  精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1177,7 +1194,7 @@ export interface SessionRuntimeView {
    *  恒携带（null = 无活跃 goal），手机端 GoalStatusPill 数据源；事件未到达前
    *  （远程服务重启/开关重开窗口）退化为 null，与桌面渲染层同口径。 */
   goal?: GoalInfo | null;
-  /** 回合级自动重试状态（客户端 turnRetry 与 omp-rpc 引擎内重试统一投影）。
+  /** 回合级自动重试状态（客户端 turnRetry 与 omp 引擎内重试统一投影）。
    *  缺省 = 无在途重试。`nextAt` 为「重试将发生」的 epoch ms（消费端以收帧时刻
    *  为锚点本地外推倒计时，不裸减对方时钟——同 turnElapsedMs 口径，契约 44）。
    *  `phase:'exhausted'` 为终态展示（重试链已耗尽）。 */
@@ -1399,6 +1416,8 @@ export interface RemoteQueuedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 手机上传的非图片附件张数（remote-attachments 文档；手机端队列行徽标）。 */
+  documentCount?: number;
   /** 文件引用路径（非图片附件）：手机端魔法贴气泡/编辑回填切分用。 */
   fileAttachments?: string[];
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
@@ -1415,6 +1434,8 @@ export interface RemoteQueueConsumedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 手机上传的非图片附件张数（桥接 pending 气泡显示文档徽标）。 */
+  documentCount?: number;
   /** 文件引用路径（非图片附件）：桥接 pending 气泡的魔法贴切分用。 */
   fileAttachments?: string[];
   /** 该队列项按 Goal 派发（手机桥接气泡带 sentAsGoal 语义）。 */
@@ -1518,7 +1539,7 @@ export interface PublicSettings {
   terminalScrollback?: boolean;
   /** 并行定时任务派发并发窗口（1–20，缺省 5；手机端在定时任务编辑表单就地调）。 */
   cronParallelConcurrency?: number;
-  /** 模型展示管理黑名单（opencode / omp / omp-rpc）：手机端设置页据此渲染每行的隐藏态。
+  /** 模型展示管理黑名单（opencode / omp）：手机端设置页据此渲染每行的隐藏态。
    *
    *  **恒下发数组**（未设置 = `[]`），不用「空则省略」写法 —— 手机端要靠
    *  `undefined` 与 `[]` 区分「桌面版本较旧、没有这个功能」（只读）与「桌面有该
@@ -1529,8 +1550,8 @@ export interface PublicSettings {
    *  从而静默抹掉另一端的改动（见 `HiddenModelsDelta` 的长注释）。主进程对权威当前值
    *  合并（`resolveHiddenModelsDeltaPatch`），写者绝不触碰自己没点过的 slug。 */
   opencodeHiddenModels?: string[];
-  /** omp-rpc 的隐藏模型黑名单（slug 与 oh-my-pi 模型目录同源）。 */
-  ompRpcHiddenModels?: string[];
+  /** omp 的隐藏模型黑名单（slug 与 oh-my-pi 模型目录同源）。 */
+  ompHiddenModels?: string[];
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */

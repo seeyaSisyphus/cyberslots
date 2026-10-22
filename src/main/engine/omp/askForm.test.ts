@@ -1,7 +1,7 @@
 /**
- * ompRpc 提问（ask 富帧 / 单值帧）解析与应答构造单测。
+ * omp 提问（ask 富帧 / 单值帧）解析与应答构造单测。
  *
- * 帧样本取自 10 号探针真机原文（`.dev/omp-rpc-onboard/10-probe-rpcui.md` §4/§5/§7）。
+ * 帧样本取自 10 号探针真机原文（`.dev/omp-onboard/10-probe-rpcui.md` §4/§5/§7）。
  * 钉住的契约：
  *   · `questions[].{id,question,header?,options[{label,description?}],multi?,recommended?}`；
  *   · `recommended` 是 **question 级 0-based 数字**（label 无 `(Recommended)` 后缀）；
@@ -54,7 +54,7 @@ const q = (over: Partial<AskQuestion> = {}): AskQuestion => ({
   ...over,
 });
 
-describe('ompRpc ask 富帧解析', () => {
+describe('omp ask 富帧解析', () => {
   it('整单两问（header / recommended / options）逐字段落位', () => {
     const { questions, dropped } = parseAskQuestions(ASK_FRAME);
     expect(dropped).toBe(0);
@@ -112,7 +112,7 @@ describe('ompRpc ask 富帧解析', () => {
   });
 });
 
-describe('ompRpc ask 作答构造', () => {
+describe('omp ask 作答构造', () => {
   it('单选：选中项 → selectedOptions 单值；写回多值也只取首项（引擎单选会抛错）', () => {
     expect(askAnswerFor(q(), { options: ['A'] })).toEqual({ id: 'q1', selectedOptions: ['A'] });
     expect(askAnswerFor(q(), { options: ['A', 'B'] })).toEqual({ id: 'q1', selectedOptions: ['A'] });
@@ -148,7 +148,7 @@ describe('ompRpc ask 作答构造', () => {
   });
 });
 
-describe('ompRpc 单值帧解析', () => {
+describe('omp 单值帧解析', () => {
   it('select：候选 label（含回退路径的 Other）', () => {
     expect(
       parseGenericQuestion({

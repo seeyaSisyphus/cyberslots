@@ -350,9 +350,9 @@ export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliP
     kimi,
     codex,
     opencode,
-    // oh-my-pi 的唯一接入形态（omp-rpc）：版本/登录/模型目录读数均来自同一份
+    // oh-my-pi 的唯一接入形态（omp）：版本/登录/模型目录读数均来自同一份
     // `~/.omp` 快照。
-    'omp-rpc': omp,
+    omp,
     antigravity,
     claude,
     dsh,

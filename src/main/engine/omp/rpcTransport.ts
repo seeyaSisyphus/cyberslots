@@ -1,9 +1,9 @@
 /**
- * rpcTransport — 「Oh My Pi RPC」引擎（`omp-rpc`）的 stdio JSONL-RPC 传输层。
+ * rpcTransport — 「Oh My Pi」引擎（`omp`）的 stdio JSONL-RPC 传输层。
  *
  * 对应 `omp --mode rpc-ui` 子进程：一行一帧（NDJSON），宿主发命令、引擎回
  * `response`（按 `id` 关联）与事件帧。本层只做**传输/协议**，不解释引擎语义
- * （语义映射全在 `OmpRpcAdapter`）。
+ * （语义映射全在 `OmpAdapter`）。
  *
  * RPC 协议硬约束（32 报告 §A1/§A5 真机实测，实施必须遵守）：
  *   · **协商 v2**：`ready.supportedProtocolVersions` 含 2 时发 `negotiate_protocol{2}`
@@ -30,10 +30,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import { log } from '../../log/logger';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
-import { ompRpcAudit } from './resolveOmpRpc';
+import { ompAudit } from './identity';
 
 /** 一帧 RPC JSON 对象。 */
-export type OmpRpcFrame = Record<string, unknown>;
+export type OmpFrame = Record<string, unknown>;
 
 /** ready 等待默认超时：冷启动（bun + 22MB cli.js + provider 网络发现）实测 1.4–1.8s，留足余量。 */
 const DEFAULT_READY_TIMEOUT_MS = 45_000;
@@ -60,30 +60,30 @@ const SIGTERM_GRACE_MS = 2_000;
  * 无超时哨兵：供阻塞型命令（长 LLM 回合 / compact）等待到响应、进程退出或 dispose。
  * 与 Paseo `JSONL_RPC_NO_TIMEOUT` 同义。
  */
-export const OMP_RPC_NO_TIMEOUT = null;
+export const OMP_NO_TIMEOUT = null;
 
-export interface OmpRpcExit {
+export interface OmpExit {
   code: number | null;
   signal: NodeJS.Signals | null;
   error: Error;
 }
 
-export interface OmpRpcTransportOptions {
+export interface OmpTransportOptions {
   command: string;
   args: string[];
   cwd: string;
   env: NodeJS.ProcessEnv;
   /** 帧 tap：**在 start() 之前**由适配器注册，故启动期帧（ready 后续的
    *  session_info_update / notice 等）不丢。 */
-  onFrame: (frame: OmpRpcFrame) => void;
+  onFrame: (frame: OmpFrame) => void;
   /** 进程退出通知（含 dispose 主动退出）。 */
-  onExit: (exit: OmpRpcExit) => void;
+  onExit: (exit: OmpExit) => void;
   readyTimeoutMs?: number;
   requestTimeoutMs?: number;
 }
 
 interface PendingRequest {
-  resolve: (frame: OmpRpcFrame) => void;
+  resolve: (frame: OmpFrame) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout | null;
   command: string;
@@ -128,18 +128,18 @@ function waitForExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): 
 
 /**
  * 一个 `omp --mode rpc-ui` 传输会话。一实例 = 一子进程（CS 1:1 会话模型；
- * 审批档等进程级 flag 变化只能换进程，由适配器负责重建，见 `OmpRpcAdapter.setMode`）。
+ * 审批档等进程级 flag 变化只能换进程，由适配器负责重建，见 `OmpAdapter.setMode`）。
  */
-export class OmpRpcTransport {
+export class OmpTransport {
   private child: ChildProcessWithoutNullStreams | undefined;
   private readonly pending = new Map<string, PendingRequest>();
-  private readonly options: OmpRpcTransportOptions;
+  private readonly options: OmpTransportOptions;
   private lineBuffer = '';
   private assembly: ChunkAssembly | undefined;
   private nextId = 0;
   private disposed = false;
   private exited = false;
-  private readyFrame: OmpRpcFrame | undefined;
+  private readyFrame: OmpFrame | undefined;
   private readyWaiter: (() => void) | undefined;
   private readyRejecter: ((error: Error) => void) | undefined;
   private readyTimer: NodeJS.Timeout | undefined;
@@ -147,7 +147,7 @@ export class OmpRpcTransport {
   private maxFrameBytes = DEFAULT_MAX_FRAME_BYTES;
   private readonly requestTimeoutMs: number;
 
-  constructor(options: OmpRpcTransportOptions) {
+  constructor(options: OmpTransportOptions) {
     this.options = options;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   }
@@ -196,7 +196,7 @@ export class OmpRpcTransport {
       windowsHide: true,
     });
     this.child = child;
-    log.info('engine.omp-rpc', 'engine spawned', {
+    log.info('engine.omp', 'engine spawned', {
       command,
       args: args.join(' '),
       cwd,
@@ -217,22 +217,22 @@ export class OmpRpcTransport {
     const ready = this.readyFrame ?? {};
     if (!this.supportsProtocolV2(ready)) {
       throw new Error(
-        `omp-rpc: 引擎不支持 RPC 协议 v2（ready=${JSON.stringify(ready)}）—— v1 有大帧有损 elide，拒绝降级`,
+        `omp: 引擎不支持 RPC 协议 v2（ready=${JSON.stringify(ready)}）—— v1 有大帧有损 elide，拒绝降级`,
       );
     }
     const negotiated = await this.request({ type: 'negotiate_protocol', protocolVersion: 2 });
     const negotiatedVersion = readInt(isRecord(negotiated.data) ? negotiated.data.protocolVersion : undefined);
     if (negotiated.success !== true || negotiatedVersion !== 2) {
-      throw new Error(`omp-rpc: negotiate_protocol v2 失败（${JSON.stringify(negotiated)}）`);
+      throw new Error(`omp: negotiate_protocol v2 失败（${JSON.stringify(negotiated)}）`);
     }
     const filter = await this.request({ type: 'set_event_filter', events: null, messageUpdates: 'delta' });
     if (filter.success !== true) {
-      throw new Error(`omp-rpc: set_event_filter(delta) 失败（${JSON.stringify(filter)}）`);
+      throw new Error(`omp: set_event_filter(delta) 失败（${JSON.stringify(filter)}）`);
     }
   }
 
   /** `ready` 帧是否声明支持 v2 且帧上限符合预期。 */
-  private supportsProtocolV2(ready: OmpRpcFrame): boolean {
+  private supportsProtocolV2(ready: OmpFrame): boolean {
     const versions = ready.supportedProtocolVersions;
     if (!Array.isArray(versions) || !versions.includes(2)) return false;
     const maxFrame = readInt(ready.maxFrameBytes);
@@ -240,10 +240,10 @@ export class OmpRpcTransport {
     // 上限缺失不阻断（只在能读到且不等于预期时报不符），但读到就必须一致 —— 不符即
     // 上游改了传输参数，属协议漂移，记账后仍放行握手（帧解码按实读值走）。
     if (maxFrame !== undefined && maxFrame !== DEFAULT_MAX_FRAME_BYTES) {
-      ompRpcAudit('protocol-mismatch', 'ready-maxFrameBytes-unexpected', { maxFrameBytes: maxFrame });
+      ompAudit('protocol-mismatch', 'ready-maxFrameBytes-unexpected', { maxFrameBytes: maxFrame });
     }
     if (maxReassembled !== undefined && maxReassembled !== MAX_REASSEMBLED_BYTES) {
-      ompRpcAudit('protocol-mismatch', 'ready-maxReassembledFrameBytes-unexpected', { maxReassembled });
+      ompAudit('protocol-mismatch', 'ready-maxReassembledFrameBytes-unexpected', { maxReassembled });
     }
     return true;
   }
@@ -253,11 +253,11 @@ export class OmpRpcTransport {
    * 失败当数据（双 response / 拒收回执都是正常形态），由调用方判 `success`。
    * 只有超时或进程退出才 reject。
    */
-  request(command: OmpRpcFrame, opts?: { timeoutMs?: number | null }): Promise<OmpRpcFrame> {
+  request(command: OmpFrame, opts?: { timeoutMs?: number | null }): Promise<OmpFrame> {
     const timeoutMs = opts?.timeoutMs === undefined ? this.requestTimeoutMs : opts.timeoutMs;
     const id = readStr(command.id) ?? this.newId();
-    const frame: OmpRpcFrame = { ...command, id };
-    return new Promise<OmpRpcFrame>((resolve, reject) => {
+    const frame: OmpFrame = { ...command, id };
+    return new Promise<OmpFrame>((resolve, reject) => {
       if (this.disposed || this.exited) {
         reject(this.exitError());
         return;
@@ -266,7 +266,7 @@ export class OmpRpcTransport {
       if (timeoutMs != null && Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timer = setTimeout(() => {
           this.pending.delete(id);
-          reject(new Error(`omp-rpc: 请求 ${String(command.type)} 超时（${timeoutMs}ms）`));
+          reject(new Error(`omp: 请求 ${String(command.type)} 超时（${timeoutMs}ms）`));
         }, timeoutMs);
         timer.unref?.();
       }
@@ -282,13 +282,13 @@ export class OmpRpcTransport {
   }
 
   /** 裸发一帧（fire-and-forget；如 `extension_ui_response`）。 */
-  send(frame: OmpRpcFrame): void {
+  send(frame: OmpFrame): void {
     const child = this.child;
     if (!child || this.disposed || this.exited) {
       throw this.exitError();
     }
     if (child.stdin.destroyed || !child.stdin.writable) {
-      throw new Error('omp-rpc: stdin 不可写（进程可能已退出）');
+      throw new Error('omp: stdin 不可写（进程可能已退出）');
     }
     const line = `${JSON.stringify(frame)}\n`;
     const bytes = Buffer.byteLength(line, 'utf8');
@@ -296,7 +296,7 @@ export class OmpRpcTransport {
       // 出站帧**不分片**（32 报告 §A1：分片只走入站响应/事件）；超限即协议不可达，
       // 显式报错而非静默截断（红线 8 / 1）。
       throw new Error(
-        `omp-rpc: 出站帧 ${bytes}B 超过 maxFrameBytes=${this.maxFrameBytes}（入站不分片，须自行收敛载荷）`,
+        `omp: 出站帧 ${bytes}B 超过 maxFrameBytes=${this.maxFrameBytes}（入站不分片，须自行收敛载荷）`,
       );
     }
     child.stdin.write(line);
@@ -313,7 +313,7 @@ export class OmpRpcTransport {
       return;
     }
     this.disposed = true;
-    const error = reason ?? new Error('omp-rpc transport disposed');
+    const error = reason ?? new Error('omp transport disposed');
     this.failReady(error);
     this.failPending(error);
     const child = this.child;
@@ -326,7 +326,7 @@ export class OmpRpcTransport {
     }
     const exited = await waitForExit(child, GRACEFUL_EXIT_MS);
     if (!exited) {
-      log.warn('engine.omp-rpc', 'graceful stdin-close exit timed out — killing tree', { pid: child.pid });
+      log.warn('engine.omp', 'graceful stdin-close exit timed out — killing tree', { pid: child.pid });
       killEngineTree(child);
     }
     await awaitEngineTreeExit(child, SIGTERM_GRACE_MS + 1_000);
@@ -342,7 +342,7 @@ export class OmpRpcTransport {
       this.readyRejecter = reject;
       this.readyTimer = setTimeout(() => {
         const error = new Error(
-          `omp-rpc: 等待 ready 超时（${timeoutMs}ms）\n${this.stderrTail}`.trim(),
+          `omp: 等待 ready 超时（${timeoutMs}ms）\n${this.stderrTail}`.trim(),
         );
         this.failReady(error);
       }, timeoutMs);
@@ -372,14 +372,14 @@ export class OmpRpcTransport {
       if (!line.trim()) continue;
       if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) {
         // 物理帧超限：协议规定 1MiB；超限行不可能被本层合法解释，记账后丢弃该行。
-        ompRpcAudit('protocol-mismatch', 'inbound-line-over-limit', { bytes: Buffer.byteLength(line, 'utf8') });
+        ompAudit('protocol-mismatch', 'inbound-line-over-limit', { bytes: Buffer.byteLength(line, 'utf8') });
         continue;
       }
       this.consumeLine(line);
     }
     // 无换行残buffer 超限 = 畸形流（正常 JSONL 行不会这么长）。记账并复位。
     if (Buffer.byteLength(this.lineBuffer, 'utf8') > this.maxFrameBytes) {
-      ompRpcAudit('protocol-mismatch', 'inbound-buffer-over-limit-without-newline', {
+      ompAudit('protocol-mismatch', 'inbound-buffer-over-limit-without-newline', {
         bytes: Buffer.byteLength(this.lineBuffer, 'utf8'),
       });
       this.lineBuffer = '';
@@ -392,7 +392,7 @@ export class OmpRpcTransport {
     try {
       parsed = JSON.parse(line);
     } catch {
-      ompRpcAudit('parse-error', 'invalid-json-frame', line.slice(0, 400));
+      ompAudit('parse-error', 'invalid-json-frame', line.slice(0, 400));
       return;
     }
     if (!isRecord(parsed)) return;
@@ -404,7 +404,7 @@ export class OmpRpcTransport {
   }
 
   /** v2 分片重组：严格校验 index 连续 / 声明一致 / 累计字节 / UTF-8 fatal / JSON。 */
-  private consumeChunk(frame: OmpRpcFrame): void {
+  private consumeChunk(frame: OmpFrame): void {
     const chunkId = readStr(frame.chunkId);
     const index = readInt(frame.index);
     const count = readInt(frame.count);
@@ -426,7 +426,7 @@ export class OmpRpcTransport {
       data.length > 0 &&
       data.length <= CHUNK_BASE64_CHARS;
     if (!headerValid) {
-      ompRpcAudit('protocol-mismatch', 'invalid-rpc-chunk-header', {
+      ompAudit('protocol-mismatch', 'invalid-rpc-chunk-header', {
         chunkId,
         index,
         count,
@@ -438,13 +438,13 @@ export class OmpRpcTransport {
     }
     const bytes = Buffer.from(data!, 'base64');
     if (bytes.byteLength === 0 || bytes.byteLength > CHUNK_BYTES || bytes.toString('base64') !== data) {
-      ompRpcAudit('protocol-mismatch', 'invalid-rpc-chunk-payload', { chunkId, index });
+      ompAudit('protocol-mismatch', 'invalid-rpc-chunk-payload', { chunkId, index });
       this.assembly = undefined;
       return;
     }
     if (!this.assembly) {
       if (index !== 0) {
-        ompRpcAudit('protocol-mismatch', 'out-of-order-chunk-start', { chunkId, index });
+        ompAudit('protocol-mismatch', 'out-of-order-chunk-start', { chunkId, index });
         return;
       }
       this.assembly = {
@@ -463,7 +463,7 @@ export class OmpRpcTransport {
       assembly.byteLength !== byteLength ||
       assembly.nextIndex !== index
     ) {
-      ompRpcAudit('protocol-mismatch', 'out-of-order-chunk', {
+      ompAudit('protocol-mismatch', 'out-of-order-chunk', {
         expectedIndex: assembly.nextIndex,
         index,
       });
@@ -474,14 +474,14 @@ export class OmpRpcTransport {
     assembly.nextIndex += 1;
     assembly.bytes += bytes.byteLength;
     if (assembly.bytes > assembly.byteLength) {
-      ompRpcAudit('protocol-mismatch', 'chunk-length-mismatch', { declared: assembly.byteLength, got: assembly.bytes });
+      ompAudit('protocol-mismatch', 'chunk-length-mismatch', { declared: assembly.byteLength, got: assembly.bytes });
       this.assembly = undefined;
       return;
     }
     if (assembly.nextIndex < assembly.count) return;
     this.assembly = undefined;
     if (assembly.bytes !== assembly.byteLength) {
-      ompRpcAudit('protocol-mismatch', 'chunk-length-mismatch', {
+      ompAudit('protocol-mismatch', 'chunk-length-mismatch', {
         declared: assembly.byteLength,
         got: assembly.bytes,
       });
@@ -492,20 +492,20 @@ export class OmpRpcTransport {
     try {
       text = new TextDecoder('utf-8', { fatal: true }).decode(joined);
     } catch (err) {
-      ompRpcAudit('parse-error', 'chunk-utf8-decode-failed', String(err));
+      ompAudit('parse-error', 'chunk-utf8-decode-failed', String(err));
       return;
     }
     try {
       const parsed: unknown = JSON.parse(text);
       if (isRecord(parsed)) this.dispatchInbound(parsed);
-      else ompRpcAudit('parse-error', 'chunk-payload-not-object', text.slice(0, 200));
+      else ompAudit('parse-error', 'chunk-payload-not-object', text.slice(0, 200));
     } catch (err) {
-      ompRpcAudit('parse-error', 'chunk-payload-invalid-json', String(err));
+      ompAudit('parse-error', 'chunk-payload-invalid-json', String(err));
     }
   }
 
   /** 路由：有主 `response` 兑现挂起请求；其余（含无主 response）进 tap。 */
-  private dispatchInbound(frame: OmpRpcFrame): void {
+  private dispatchInbound(frame: OmpFrame): void {
     if (frame.type === 'ready' && !this.readyFrame) {
       this.readyFrame = frame;
       const maxFrame = isRecord(frame) ? readInt(frame.maxFrameBytes) : undefined;
@@ -534,7 +534,7 @@ export class OmpRpcTransport {
     try {
       this.options.onFrame(frame);
     } catch (err) {
-      log.error('engine.omp-rpc', 'frame tap threw', undefined, err);
+      log.error('engine.omp', 'frame tap threw', undefined, err);
     }
   }
 
@@ -548,7 +548,7 @@ export class OmpRpcTransport {
 
   private handleProcessError(err: Error): void {
     if (this.disposed) return;
-    log.error('engine.omp-rpc', 'engine spawn failed', { command: this.options.command }, err);
+    log.error('engine.omp', 'engine spawn failed', { command: this.options.command }, err);
     this.failReady(err);
     this.failPending(err);
   }
@@ -556,17 +556,17 @@ export class OmpRpcTransport {
   private handleProcessExit(code: number | null, signal: NodeJS.Signals | null): void {
     this.exited = true;
     const error = new Error(
-      `omp-rpc: 进程已退出（code=${code ?? 'null'} signal=${signal ?? 'null'}）\n${this.stderrTail}`.trim(),
+      `omp: 进程已退出（code=${code ?? 'null'} signal=${signal ?? 'null'}）\n${this.stderrTail}`.trim(),
     );
     this.failReady(error);
     this.failPending(error);
     if (!this.disposed) {
-      log.warn('engine.omp-rpc', 'engine exited', { code, signal: signal ?? 'none', pid: this.child?.pid });
+      log.warn('engine.omp', 'engine exited', { code, signal: signal ?? 'none', pid: this.child?.pid });
     }
     try {
       this.options.onExit({ code, signal, error });
     } catch (err) {
-      log.error('engine.omp-rpc', 'exit tap threw', undefined, err);
+      log.error('engine.omp', 'exit tap threw', undefined, err);
     }
   }
 
@@ -579,6 +579,6 @@ export class OmpRpcTransport {
   }
 
   private exitError(): Error {
-    return new Error(`omp-rpc: 传输已关闭\n${this.stderrTail}`.trim());
+    return new Error(`omp: 传输已关闭\n${this.stderrTail}`.trim());
   }
 }

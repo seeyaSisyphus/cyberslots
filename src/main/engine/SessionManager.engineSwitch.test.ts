@@ -462,8 +462,8 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     expect(liveSessions(sm).size).toBe(2); // s1 + 一个新分支
 
     const [c, d] = await Promise.all([
-      sm.forkToEngine('s1', 'omp-rpc', { handover: { mode: 'keep-prose' } }),
-      sm.forkToEngine('s1', 'omp-rpc', { handover: { mode: 'full' } }),
+      sm.forkToEngine('s1', 'omp', { handover: { mode: 'keep-prose' } }),
+      sm.forkToEngine('s1', 'omp', { handover: { mode: 'full' } }),
     ]);
     expect(c.id).not.toBe(d.id); // 不同档位是两次不同的用户决策，不互相吞结果
     expect(liveSessions(sm).size).toBe(4);
@@ -619,7 +619,7 @@ describe('切引擎交接的瞬时回执（cron 台账真源）', () => {
     seedMessages(sm, 's1', history(3));
     state.window = 10_000_000;
     const a = await sm.forkToEngine('s1', 'kimi');
-    const b = await sm.forkToEngine('s1', 'omp-rpc');
+    const b = await sm.forkToEngine('s1', 'omp');
     expect(sm.handoverReceipt(a.id)).toBeDefined();
     expect(sm.handoverReceipt(b.id)).toBeDefined();
 

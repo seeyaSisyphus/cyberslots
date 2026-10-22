@@ -1,5 +1,5 @@
 /**
- * OmpRpcTransport 单测（握手序列 + v2 `rpc_chunk` 重组）。
+ * OmpTransport 单测（握手序列 + v2 `rpc_chunk` 重组）。
  *
  * 框架：**只桩 `node:child_process` 的外部世界**（`spawn` 换成受控 EventEmitter 假子进程），
  * 被测的是**真身**传输层（与 KapServerHost / OpencodeServerHost 单测同一手法）。假子进程的
@@ -20,10 +20,10 @@ const state = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock('node:child_process', () => ({ spawn: state.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn(), awaitEngineTreeExit: vi.fn(async () => true) }));
 
-/** 传输层降级记账户（`ompRpcAudit` 是 rpcTransport 的**唯一**依赖自 resolveOmpRpc 的出口）。 */
+/** 传输层降级记账户（`ompAudit` 是 rpcTransport 的**唯一**依赖自 resolveOmp 的出口）。 */
 const audit = vi.hoisted(() => ({ calls: [] as Array<{ kind: string; detail: string }> }));
-vi.mock('./resolveOmpRpc', () => ({
-  ompRpcAudit: (kind: string, detail: string) => {
+vi.mock('./identity', () => ({
+  ompAudit: (kind: string, detail: string) => {
     audit.calls.push({ kind, detail });
   },
 }));
@@ -36,7 +36,7 @@ import {
   setEventFilterAck,
   setEventFilterRejected,
 } from './fixtures/rpcSamples';
-import { OmpRpcTransport } from './rpcTransport';
+import { OmpTransport } from './rpcTransport';
 
 type Json = Record<string, unknown>;
 
@@ -62,7 +62,7 @@ interface FakeChild extends EventEmitter {
 }
 
 interface Harness {
-  transport: OmpRpcTransport;
+  transport: OmpTransport;
   written: Json[];
   onFrame: ReturnType<typeof vi.fn>;
   onExit: ReturnType<typeof vi.fn>;
@@ -106,7 +106,7 @@ function makeHarness(): Harness {
   state.spawn.mockImplementation(() => child);
   const onFrame = vi.fn();
   const onExit = vi.fn();
-  const transport = new OmpRpcTransport({
+  const transport = new OmpTransport({
     command: 'omp',
     args: ['--mode', 'rpc-ui'],
     cwd: '.',
@@ -156,7 +156,7 @@ function bigFrame(): { frame: Json; text: string } {
 
 // --------------------------------------------------------------------- 握手
 
-describe('OmpRpcTransport 握手', () => {
+describe('OmpTransport 握手', () => {
   it('ready → negotiate v2 → set_event_filter{delta}：顺序与载荷逐字，ready 前不下发', async () => {
     const h = makeHarness();
     const p = h.transport.start();
@@ -202,7 +202,7 @@ describe('OmpRpcTransport 握手', () => {
 
 // -------------------------------------------------------- v2 rpc_chunk 重组
 
-describe('OmpRpcTransport v2 rpc_chunk 重组', () => {
+describe('OmpTransport v2 rpc_chunk 重组', () => {
   beforeEach(() => {
     audit.calls.length = 0;
   });

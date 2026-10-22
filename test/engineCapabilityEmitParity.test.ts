@@ -38,7 +38,7 @@ const ADAPTER_SRC: Record<ParityEngine, string> = {
   kimi: 'src/main/engine/kimi/KimiKapAdapter.ts',
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   opencode: 'src/main/engine/opencode/OpencodeAdapter.ts',
-  'omp-rpc': 'src/main/engine/ompRpc/OmpRpcAdapter.ts',
+  'omp': 'src/main/engine/omp/OmpAdapter.ts',
   antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
@@ -61,7 +61,7 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   // 子代理卡两条产出路径：① 直接 emit `tool.upsert`（agy/kimi 等）；
   // ② 经共享构造器 `buildToolCard` 产卡（kimi 部分路径 / claude / codex / dsh）。
   // 子代理卡的**精确**判据（不是任意 tool.upsert —— 那是通用工具卡）：
-  //   · `toolKind: 'task'`（kimi/codex/opencode/omp-rpc/agy/dsh 的字面量形态）；
+  //   · `toolKind: 'task'`（kimi/codex/opencode/omp/agy/dsh 的字面量形态）；
   //   · `toolKind: subagent ? 'task' : kind`（claude 的三元形态，实测 2895 行）；
   //   · `type: 'subagents.update'`（角色配置回执族，codex/claude 另有）。
   // ⚠ 不能只认 `'task'`：dsh 的 `'task'` 还出现在 **backgroundKind（回合收尾原因）**
@@ -128,9 +128,9 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
   });
 
   it('★ 关键格复核（易错处，逐格钉死）', () => {
-    // thinkingTier：omp-rpc（RPC thinking_level_changed / config_update）native ——
+    // thinkingTier：omp（RPC thinking_level_changed / config_update）native ——
     // 把档位值域当一等事件发的引擎；其余六家 unsupported。
-    expect(ENGINE_CAPABILITIES['omp-rpc'].thinkingTier.state).toBe('native');
+    expect(ENGINE_CAPABILITIES['omp'].thinkingTier.state).toBe('native');
     for (const e of ['kimi', 'codex', 'opencode', 'claude', 'dsh', 'antigravity'] as const) {
       expect(ENGINE_CAPABILITIES[e].thinkingTier.state, `${e}.thinkingTier`).toBe('unsupported');
     }
@@ -151,7 +151,7 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     // `SUBAGENT_CARD_FIELDS.dsh`，此处只钉「证据正则的两端确实成立」。
     expect(ENGINE_CAPABILITIES.dsh.subagentCardFields.state).toBe('native');
     expect(ENGINE_CAPABILITIES.antigravity.subagentCardFields.state).toBe('native');
-    for (const e of ['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
       expect(ENGINE_CAPABILITIES[e].subagentCardFields.state, `${e}.subagentCardFields`).toBe('native');
       expect(readSrc(e), `${e} 应有 captureTaskPrompt`).toMatch(/captureTaskPrompt/);
     }
@@ -173,7 +173,7 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(ENGINE_CAPABILITIES.claude.steerAck.state).toBe('native');
     expect(readSrc('claude')).toMatch(/type: 'steer\.confirmed'/);
     expect(readSrc('claude')).toMatch(/command_lifecycle/);
-    for (const e of ['kimi', 'omp-rpc', 'antigravity'] as const) {
+    for (const e of ['kimi', 'omp', 'antigravity'] as const) {
       expect(ENGINE_CAPABILITIES[e].steerAck.state, `${e}.steerAck`).toBe('emulated');
     }
   });
@@ -310,6 +310,6 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
 
   it('★ native 引擎清单与声明逐格一致（漏一家即红）', () => {
     const native = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native');
-    expect(native).toEqual(['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh']);
+    expect(native).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
   });
 });

@@ -59,7 +59,7 @@ describe('SettingEffectToast 按引擎文案', () => {
       ['opencode', zh.settingEffectPermOpencode],
       ['claude', zh.settingEffectPermClaude],
       ['kimi', zh.settingEffectPermKimi],
-      ['omp-rpc', zh.settingEffectPermOmp],
+      ['omp', zh.settingEffectPermOmp],
       ['antigravity', zh.settingEffectPermAgy],
       ['dsh', zh.settingEffectPermDsh],
     ];
@@ -99,8 +99,8 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     return container.textContent ?? '';
   }
 
-  it('★ 热切引擎（claude / omp-rpc / kimi）显示「已热切」文案', () => {
-    for (const engine of ['claude', 'omp-rpc', 'kimi'] as const) {
+  it('★ 热切引擎（claude / omp / kimi）显示「已热切」文案', () => {
+    for (const engine of ['claude', 'omp', 'kimi'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelHot);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelNextTurn);
     }
@@ -143,7 +143,7 @@ describe('SettingsView 系统提示词说明的逐引擎取值', () => {
     for (const e of ['kimi', 'opencode', 'dsh'] as const) {
       expect(sysPromptHintKey(e), e).toBe('engineSystemPromptContextSeed');
     }
-    for (const e of ['claude', 'omp-rpc'] as const) {
+    for (const e of ['claude', 'omp'] as const) {
       expect(sysPromptHintKey(e), e).toBe('engineSystemPromptAppend');
     }
   });

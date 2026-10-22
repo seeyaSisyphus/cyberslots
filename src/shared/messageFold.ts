@@ -71,10 +71,10 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   kimi: false,
   claude: false,
   opencode: true,
-  // omp-rpc **无 plan 模式**（PLAN_MODE_SUPPORT=false），但它有专属的 todo 轴事件
+  // omp **无 plan 模式**（PLAN_MODE_SUPPORT=false），但它有专属的 todo 轴事件
   //（`plan.update`，按 native 表态，见 `@shared/engineCapabilities` 的 planStream 面）
   // —— 普通回复不该被提升成计划卡，故 false。
-  'omp-rpc': false,
+  'omp': false,
   codex: false,
   // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
   antigravity: true,
@@ -204,12 +204,22 @@ function mergeToolContent(
   // 与 { model } 帧都会把派发帧写入的 agentType 顶掉 —— 同 taskPrompt
   // 先例（显式 undefined 也保留）整组沿用旧值；本帧带 subagent 时只补缺的类别，
   // 其余字段维持原有覆盖契约，绝不构造只含 agentType 的对象反噬 model/stats。
+  //
+  // **拆卡重试（runEpoch）**：同一张成员卡被引擎内部重试/同名再派发复用时，
+  // 新 run 的帧带更大的 runEpoch。此时**不得**沿用上一轮 run 的转录/正文/进度/
+  // 用量/模型 —— 否则重试卡会同时显示旧过程与新过程。普通路径不写 runEpoch
+  // （同卡多成员共享 transcript，逐成员 epoch 会把兄弟成员的过程反复清空）。
+  const epochChanged =
+    prev?.subagent?.runEpoch !== undefined &&
+    next.subagent?.runEpoch !== undefined &&
+    prev.subagent.runEpoch !== next.subagent.runEpoch;
   if (next.subagent === undefined) {
     if (prev?.subagent) next = { ...next, subagent: prev.subagent };
+  } else if (epochChanged) {
+    // 新 run：subagent 整对象以本帧为准（不补旧 stats/model/agentType 等）。
+    next = { ...next, subagent: { ...next.subagent } };
   } else {
-    // 本帧带 subagent 时只补缺的寻址键；其余字段维持覆盖契约。`transcriptIds` /
-    // `sessionFile` 与 `agentType` 同款保活 —— 转录增量帧只带 progress，不能把
-    // 派发帧写入的完整历史寻址键顶掉。
+    // 本帧带 subagent 时只补缺的寻址键与元数据；其余字段维持覆盖契约。
     const mergedSub = { ...next.subagent };
     if (mergedSub.agentType === undefined && prev?.subagent?.agentType !== undefined) {
       mergedSub.agentType = prev.subagent.agentType;
@@ -220,7 +230,33 @@ function mergeToolContent(
     if (mergedSub.sessionFile === undefined && prev?.subagent?.sessionFile !== undefined) {
       mergedSub.sessionFile = prev.subagent.sessionFile;
     }
+    // stats/model 等终态帧可能缺省：不保活会让卡面在收口瞬间丢掉用量/模型徽标。
+    if (mergedSub.stats === undefined && prev?.subagent?.stats !== undefined) mergedSub.stats = prev.subagent.stats;
+    if (mergedSub.model === undefined && prev?.subagent?.model !== undefined) mergedSub.model = prev.subagent.model;
+    if (mergedSub.modelSource === undefined && prev?.subagent?.modelSource !== undefined) {
+      mergedSub.modelSource = prev.subagent.modelSource;
+    }
+    if (mergedSub.configured === undefined && prev?.subagent?.configured !== undefined) {
+      mergedSub.configured = prev.subagent.configured;
+    }
+    if (mergedSub.drift === undefined && prev?.subagent?.drift !== undefined) mergedSub.drift = prev.subagent.drift;
+    if (mergedSub.modelsUsed === undefined && prev?.subagent?.modelsUsed !== undefined) {
+      mergedSub.modelsUsed = prev.subagent.modelsUsed;
+    }
+    if (mergedSub.runEpoch === undefined && prev?.subagent?.runEpoch !== undefined) {
+      mergedSub.runEpoch = prev.subagent.runEpoch;
+    }
     next = { ...next, subagent: mergedSub };
+  }
+  if (epochChanged && next.text === undefined) {
+    // 浅合并里只有显式 undefined 能擦掉 prev.text（同 bgFallbackSettled 先例）。
+    // 本帧自带 text 时保留新 run 的正文（新值会覆盖旧值，无需擦）。
+    next = { ...next, text: undefined };
+  }
+  if (epochChanged && next.progress === undefined) {
+    // 拆卡每帧应带 progress；万一某条 emit 漏带，也必须走 reset 分支，
+    // 不能落进「保留 prev.progress」的兜底把旧 run 的转录/进度留下。
+    next = { ...next, progress: {} };
   }
   if (!taskLike || !next.progress) {
     return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };
@@ -233,13 +269,20 @@ function mergeToolContent(
   // 2026-09-23 从 40 提到 200：40 行在长任务里会看不到前因，而单行文本的行数
   // 成本很低（200 行 × 常见几十字 ≈ 十几 KB）。
   if (tail.length > 200) tail.splice(0, tail.length - 200);
-  const progress = {
-    ...(prev?.progress ?? {}),
-    ...next.progress,
-    tail,
-    events: next.progress.events ?? prev?.progress?.events,
-    transcript: mergeSubagentTranscript(prev?.progress?.transcript, next.progress.transcript),
-  };
+  const progress = epochChanged
+    ? {
+        // 新 run：进度/事件/尾部窗口全部以本帧为准，不沿用旧 run。
+        ...next.progress,
+        tail: next.progress.tail ?? [],
+        transcript: next.progress.transcript ?? [],
+      }
+    : {
+        ...(prev?.progress ?? {}),
+        ...next.progress,
+        tail,
+        events: next.progress.events ?? prev?.progress?.events,
+        transcript: mergeSubagentTranscript(prev?.progress?.transcript, next.progress.transcript),
+      };
   return { ...prev, ...next, progress };
 }
 
@@ -331,7 +374,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       const engineDuration = event.type === 'thinking.delta' ? event.durationMs : undefined;
       const last = messages[messages.length - 1];
       // 引擎 messageId 变化（如自动重试重新生成）→ 强制切段，避免失败尝试的
-      // 半截文本与重试正文粘在同一段气泡里（omp-rpc P1.2）。
+      // 半截文本与重试正文粘在同一段气泡里（omp P1.2）。
       // messageId 必须随段持久化（见 UnifiedMessage text/thinking 变体）：只从
       // 事件上读而不落段，下一次折叠拿不到上一段的 id，判据永远为 false。
       const lastMessageId =
@@ -456,7 +499,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           id: uuid(),
           turnId: event.turnId,
           toolCallId: event.toolCallId,
-          title: event.title ?? event.toolCallId,
+          title: event.title ?? (event.toolKind === 'task' || event.content?.subagent ? '' : event.toolCallId),
           toolKind: event.toolKind ?? 'other',
           toolName: event.toolName,
           status: event.status ?? 'pending',

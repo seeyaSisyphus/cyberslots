@@ -5,12 +5,12 @@
  * 保证「界面显示哪个档，引擎就跑哪个档」（所见即所得）：用户没有主动
  * 选档时，展示的默认档（config 默认/目录默认/末档）同样是用户意图 ——
  * 引擎会话档是引擎侧持久状态（kimi KAP 服务端会话 / claude /effort /
- * omp-rpc 运行时 config），程序重启后 override 内存态清空，若不把展示档显式
+ * omp 运行时 config），程序重启后 override 内存态清空，若不把展示档显式
  * 下发，引擎会静默沿用残留档，界面与实际运行脱节（显示 High 实跑 Low）。
  *
  * 返回 undefined = 该引擎/模型无档位面（控件隐藏、不下发）：
- * antigravity 无档位面；omp-rpc / opencode 目录懒加载未就绪；模型无思考档
- * 声明（kimi 无可选档 / omp-rpc 非 reasoning / opencode 无 variants）。
+ * antigravity 无档位面；omp / opencode 目录懒加载未就绪；模型无思考档
+ * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
  */
 
 import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog } from '@shared/types';
@@ -19,7 +19,7 @@ import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineI
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 /** claude 思考档（/effort 斜杠命令值域，与 ClaudeAdapter.CLAUDE_EFFORTS 对齐）。 */
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-/** omp-rpc 档位面基础两档（精细档由目录 thinking[] 扩展；下发时适配器原值直发，
+/** omp 档位面基础两档（精细档由目录 thinking[] 扩展；下发时适配器原值直发，
  *  超出模型值域的档由引擎按 ceiling 静默 clamp）
  *  —— 定义在 @shared/types 单一真源（主进程目录水合 / 远端兜底 / 渲染层解析
  *  同源），此处 re-export 保持既有 import 路径（Composer 等）。 */
@@ -54,8 +54,8 @@ export interface EffortResolveContext {
   opencodeCatalog: OpencodeCatalog | null | undefined;
   ompCatalog: OmpCatalog | null | undefined;
   dshCatalog: DshCatalog | null | undefined;
-  /** omp-rpc 运行时推送的 thinking 配置选项值域（优先于静态目录）。
-   *  model = 该值域所属模型；与 activeModel 不符即整份作废（见 omp-rpc 分支）。 */
+  /** omp 运行时推送的 thinking 配置选项值域（优先于静态目录）。
+   *  model = 该值域所属模型；与 activeModel 不符即整份作废（见 omp 分支）。 */
   ompThinking?: { current: string; available: string[]; model?: string };
 }
 
@@ -77,9 +77,9 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       if (options.length < 2) return undefined; // 无可选 → 控件隐藏，不下发
       return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
     }
-    // omp-rpc（RPC 协议的 oh-my-pi）档位面 = off/auto + 目录 thinking[] 精细档；
+    // omp（RPC 协议的 oh-my-pi）档位面 = off/auto + 目录 thinking[] 精细档；
     // 非 reasoning 模型无档位面。
-    case 'omp-rpc': {
+    case 'omp': {
       // 运行时推送的 thinking configOptions 优先（精细档 = off/auto/high/max 等）
       // —— 但该值域是「模型相关」的：thinking[] 随模型变化，而切模型后引擎不保证
       // 回推 config_option_update。快照带 model 归属时必须与当前模型一致才可用，

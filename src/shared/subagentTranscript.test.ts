@@ -180,12 +180,12 @@ describe('isReceiptRowRedundant', () => {
 });
 
 /**
- * 旧 omp-rpc 子代理转录的**显示层自愈**：2026-10-19 前，适配器把
+ * 旧 omp 子代理转录的**显示层自愈**：2026-10-19 前，适配器把
  * `assistantMessageEvent.toolcall_delta`（工具入参 JSON 分片）当正文灌进转录，
  * 每个工具行前夹一段 `{"command":…,"cwd":…,"i":…}`。适配器已修，但已落库的
  * 旧条目仍在（journal 会重放）—— 还原消息流时按结构剥除，双端与历史数据同享。
  */
-describe('stripToolCallArgEcho + buildTranscriptMessages 旧 omp-rpc 污染自愈', () => {
+describe('stripToolCallArgEcho + buildTranscriptMessages 旧 omp 污染自愈', () => {
   const BASH = JSON.stringify({
     command: 'ls && cat AGENTS.md',
     cwd: '/repo',
@@ -249,11 +249,11 @@ describe('stripToolCallArgEcho + buildTranscriptMessages 旧 omp-rpc 污染自�
 });
 
 /**
- * 旧 omp-rpc 条目（2026-10-19 前落库）的显示层还原：当时只把工具名写进 `text`，
+ * 旧 omp 条目（2026-10-19 前落库）的显示层还原：当时只把工具名写进 `text`，
  * 没有 toolName/toolKind，但入参 JSON 仍在 `input` 里 —— 历史卡也该出
  * 「命令卡 / Read 路径 / Grepped pattern」，而不是停在裸 `bash` 行。
  */
-describe('buildTranscriptMessages 旧 omp-rpc 工具条目还原', () => {
+describe('buildTranscriptMessages 旧 omp 工具条目还原', () => {
   it('text=工具名 + input=入参 JSON → 还原展示目标 / toolName / toolKind', () => {
     // 真实落库形态：执行期 args 已剥掉 `i`/`ready`（只剩工具自己认的字段）。
     const bashInput = JSON.stringify({

@@ -127,7 +127,7 @@ function injectSession(sm: SessionManager, meta: SessionMeta): Live {
 describe('setModel 快照与公告对齐（适配器不在场）', () => {
   it('成功：runtimeSnaps 换新模型保留 available，并广播 session.meta 补丁', async () => {
     const sm = makeSM();
-    const live = injectSession(sm, metaOf('s1', 'omp-rpc'));
+    const live = injectSession(sm, metaOf('s1', 'omp'));
     // 引擎上次活着时喂入的旧快照（手机端 runtime 投影的数据源之一）
     privOf(sm).runtimeSnaps.set('s1', { models: { current: 'p/gemini', available: ['p/gemini', 'p/glm'] } });
     const events: EngineEventEnvelope[] = [];
@@ -145,7 +145,7 @@ describe('setModel 快照与公告对齐（适配器不在场）', () => {
 
   it('失败：meta 回滚，快照与广播都不动', async () => {
     const sm = makeSM();
-    const live = injectSession(sm, metaOf('s2', 'omp-rpc'));
+    const live = injectSession(sm, metaOf('s2', 'omp'));
     live.adapter = {
       setModel: async () => {
         throw new Error('boom');
@@ -163,7 +163,7 @@ describe('setModel 快照与公告对齐（适配器不在场）', () => {
 
   it('无历史快照：current 落新模型、available 空（与 meta 兜底同形，不虚构列表）', async () => {
     const sm = makeSM();
-    injectSession(sm, metaOf('s3', 'omp-rpc'));
+    injectSession(sm, metaOf('s3', 'omp'));
     await sm.setModel('s3', 'p/glm');
     expect(privOf(sm).runtimeSnaps.get('s3')?.models).toEqual({ current: 'p/glm', available: [] });
   });

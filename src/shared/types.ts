@@ -18,10 +18,11 @@ import type { SkillProposalsView } from './skillProposal';
 
 // ---------------------------------------------------------------- engines
 
-// `omp-rpc` =「Oh My Pi RPC」（RPC 协议壳 `omp --mode rpc-ui`），是 oh-my-pi 唯一保留的
-// 接入形态（旧 ACP 壳 `omp` 已移除）。id 永久稳定（进会话元数据/设置/赛马角色），改名只改
-// 展示名三处（ENGINE_LABELS / ENGINE_SHORT_LABELS / 桌面 i18n 提示键），零数据迁移。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp-rpc' | 'antigravity' | 'claude' | 'dsh';
+// `omp` =「Oh My Pi」（协议壳 `omp --mode rpc-ui`），是 oh-my-pi 唯一的接入形态。
+// id 永久稳定（进会话元数据/设置/赛马角色/远端协议）。2026-10-21 由 `omp-rpc` 正名而来
+// —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
+// 新代码一律不再产出。
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -99,7 +100,7 @@ export interface SubagentTranscriptEntry {
   toolKind?: string;
   /** tool_call 的**引擎原始工具名**（`bash` / `read` / `grep`…）。渲染层据它选动词与
    *  卡片形态；`text` 承载展示目标（命令 / 路径），两者不可互相顶替。
-   *  旧数据无此字段时由 `text` 兜底（历史 omp-rpc 曾把二者混用）。 */
+   *  旧数据无此字段时由 `text` 兜底（历史 omp 曾把二者混用）。 */
   toolName?: string;
   /** tool_call 的执行中增量输出标记：true 时即使已有 `output` 也仍是进行中；
    *  终态 `tool_result` 到达或转录关闭（`closed`）后按结果判 completed/failed。 */
@@ -132,7 +133,7 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   codex: 'Codex',
   kimi: 'Kimi Code',
   opencode: 'opencode',
-  'omp-rpc': 'Oh My Pi RPC',
+  omp: 'Oh My Pi',
   antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DeepSeek Harness',
@@ -144,16 +145,53 @@ export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
   codex: 'Codex',
   kimi: 'Kimi Code',
   opencode: 'opencode',
-  // 空间敏感位仍给全名「Oh My Pi RPC」：短名是**改名日的单点**（plan §A）。
-  'omp-rpc': 'Oh My Pi RPC',
+  // 空间敏感位也给全名「Oh My Pi」（8 字符，放得下）；品牌名不缩写。
+  omp: 'Oh My Pi',
   antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DSH',
 };
 
+/** 已退役的引擎 id：2026-10-21 引擎正名 `omp-rpc` → `omp`（oh-my-pi 只剩一条协议壳）。
+ *  **只用于兼容存量数据与旧客户端载荷**（会话元数据/设置/定时任务/赛马/远端协议），
+ *  新代码一律用 {@link EngineId} 产出。 */
+export const LEGACY_ENGINE_ID_OMP_RPC = 'omp-rpc';
+
+/** 退役的**持久化/协议键名**（JSON 字段，不是引擎 id —— 旧键是驼峰形态）：
+ *  `omp-rpc` 时代的隐藏模型黑名单与其增量补丁键，仅用于兼容旧设置文件/旧手机端。 */
+export const LEGACY_OMP_RPC_HIDDEN_MODELS_KEY = 'ompRpcHiddenModels';
+export const LEGACY_OMP_RPC_HIDDEN_MODELS_DELTA_KEY = 'ompRpcHiddenModelsDelta';
+
+/** 引擎 id 归一：退役 id → 当前 id；**其余原样返回**（不做白名单校验）。
+ *  用于「后面还有校验/已知合法」的边界（如 RPC 入参的 `as EngineId` 位置），
+ *  保证旧客户端载荷不会在深水区才炸。 */
+export function coerceEngineId(value: string): EngineId {
+  return (value === LEGACY_ENGINE_ID_OMP_RPC ? 'omp' : value) as EngineId;
+}
+
+/** 引擎 id 归一 + 校验（兼容边界唯一入口）：旧 id → 当前 id；非法值返回 undefined。
+ *  存量文件由各自迁移处理（sessions/settings/cron/races）；此函数给**外部载荷**
+ *  （旧手机端 PWA、手编 IPC/RPC 请求）兜底 —— 升级后旧键不得静默落空。 */
+export function normalizeEngineId(value: unknown): EngineId | undefined {
+  if (typeof value !== 'string') return undefined;
+  const id = coerceEngineId(value);
+  return Object.hasOwn(ENGINE_LABELS, id) ? id : undefined;
+}
+
+/** 引擎展示名（**别名安全**）：先把退役 id 归一为当前 id 再查表，未知 id 原样返回。
+ *
+ *  为什么需要：手机 PWA 与桌面宿主是**两套独立部署物**（滚动升级）。新手机端先上线、
+ *  桌面宿主仍是旧版时，宿主仍会发 `omp-rpc`；直接 `ENGINE_LABELS[id]` 会落空成原始
+ *  字符串（选引擎条显示 "omp-rpc"）、`EngineIcon` 也没有字形（图标消失）。这里只做
+ *  **展示层**归一 —— wire 上的 id 仍用宿主给的原值，新建会话/切引擎不受影响。 */
+export function engineDisplayLabel(id: string, opts?: { short?: boolean }): string {
+  const key = coerceEngineId(id);
+  return opts?.short ? ENGINE_SHORT_LABELS[key] ?? key : ENGINE_LABELS[key] ?? key;
+}
+
 /** 获取引擎展示名：opts.short 为 true 时取短名（DSH），默认取全称（DeepSeek Harness）。 */
 export function engineLabel(id: EngineId, opts?: { short?: boolean }): string {
-  return opts?.short ? ENGINE_SHORT_LABELS[id] ?? id : ENGINE_LABELS[id] ?? id;
+  return engineDisplayLabel(id, opts);
 }
 
 /** browser/computer 工具（每会话 MCP 注入）的引擎支持矩阵 —— 与主进程
@@ -166,10 +204,10 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   codex: 'supported',
   kimi: 'unsupported',
   opencode: 'unsupported',
-  // omp-rpc 走 **host tools 桥**（`set_host_tools` 注册 + 进程内 `host_tool_call`
-  // 直连，见 `src/main/engine/ompRpc/hostToolsBridge.ts`）——RPC 面没有 ACP 的
+  // omp 走 **host tools 桥**（`set_host_tools` 注册 + 进程内 `host_tool_call`
+  // 直连，见 `src/main/engine/omp/hostToolsBridge.ts`）——RPC 面没有 ACP 的
   // `mcpServers` 字段，注入面换桥但**支持**。
-  'omp-rpc': 'supported',
+  'omp': 'supported',
   antigravity: 'unsupported',
   claude: 'supported',
   dsh: 'unsupported',
@@ -186,10 +224,10 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   codex: true,
   kimi: true,
   opencode: true,
-  // omp-rpc **无 plan 模式**（用户裁决 ⑤）：RPC 面没有 plan 通道，计划轴整体走 todo 轴
+  // omp **无 plan 模式**（用户裁决 ⑤）：RPC 面没有 plan 通道，计划轴整体走 todo 轴
   //（`plan.update` 仍按 native 表态，见 `@shared/engineCapabilities`）。引擎级不支持 →
   // UI Plan 入口隐藏（不是置灰）。
-  'omp-rpc': false,
+  'omp': false,
   antigravity: true,
   claude: true,
   dsh: false,
@@ -221,7 +259,7 @@ export function planModeSupported(engine: EngineId, agentPreset: string | undefi
  *
  *  - dsh 恒 true：standard / ptc / cordis 都挂载了 plan-mode，只有 `minimal` 没有 ——
  *    这与改动前单参调用 `planModeSupported('dsh') === true` 逐字等价；
- *  - 其余引擎查 {@link PLAN_MODE_SUPPORT}（如 omp-rpc = false → UI Plan 入口整条隐藏）。
+ *  - 其余引擎查 {@link PLAN_MODE_SUPPORT}（如 omp = false → UI Plan 入口整条隐藏）。
  *
  *  ⚠ 严禁写成 `return PLAN_MODE_SUPPORT[engine]`：该表 dsh 行恒 false，是「最小保证」
  *  语义；误用会把 dsh 全部会话的 Plan 行从可见翻成隐藏（行为变更）。
@@ -665,7 +703,7 @@ export interface ToolCallContent {
     agentType?: string;
     /** 引擎侧子代理 id（用于**单独取消**；不是展示字段，卡面严禁渲染）。
      *  一次派发可能包含多个子代理（批量 task），故为数组；只列**仍在运行**的。
-     *  只有提供取消通道的适配器才写（omp-rpc 写 job/subagent id），其余引擎缺省
+     *  只有提供取消通道的适配器才写（omp 写 job/subagent id），其余引擎缺省
      *  → 大窗不显示停止按钮（能力由数据在场判定，不按引擎名硬编码）。 */
     ids?: string[];
     /** 该卡聚合的全部子代理引擎 id（含已终态成员；按成员创建顺序）。完整历史按
@@ -675,6 +713,16 @@ export interface ToolCallContent {
      *  直接读文件兜底，投影层（`toRemoteMessageBody`）必须剥除，绝不进 RPC。 */
     sessionFile?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+    /** 拆卡重试代次（仅「一次派发 N>1 个子代理 → 每成员一张卡」的拆卡路径写）。
+     *  同一张成员卡被引擎内部重试/同名再派发复用时自增；`@shared/messageFold`
+     *  据此重置上一轮 run 的 transcript / text / 进度与用量字段，避免新旧过程串台。
+     *  普通路径（一张卡聚合多个成员）**不写**：同卡多成员共享 transcript，
+     *  逐成员 epoch 会把兄弟成员的过程反复清空。 */
+    runEpoch?: number;
+    /** 结果正文来源：output = `<output>` 全文；preview = `<preview full-output>` 预览
+     *  （全文在成员转录里）；merge = `<merge-summary>`；job = 作业快照 resultText。
+     *  卡面对 preview 显示中性「预览」标注，避免把截断预览当全文。 */
+    resultSource?: 'output' | 'preview' | 'merge';
   };
   /** 子代理免审批标记（仅 omp headless 子代理强制 yolo 时置位）——
    *  其他引擎的子代理走同一审批通道，不置此标，TaskCard 不显该标。 */
@@ -1159,7 +1207,7 @@ export type UnifiedMessage =
       text: string;
       streaming: boolean;
       createdAt: number;
-      /** 引擎侧 assistant 消息 id（omp-rpc message_start/update 的帧顶层 id）。
+      /** 引擎侧 assistant 消息 id（omp message_start/update 的帧顶层 id）。
        *  自动重试会换新 id：折叠层据此切段，避免失败尝试的半截正文与重试正文
        *  粘在同一段气泡里。缺省 = 引擎不提供（按同段续写处理）。 */
       messageId?: string;
@@ -1816,7 +1864,7 @@ export interface SessionUsageCost {
    *  `genMs` = 角色会话同口径生成时长合计（速率分母的赛马段）。 */
   race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };
   /** **legacy-only**（ACP 时代 omp 会话的存量回算）：当前主进程不再产出
-   *  （omp ACP 已移除，omp-rpc 走实时采集），仅旧快照可能携带该字段。
+   *  （omp ACP 已移除，omp 走实时采集），仅旧快照可能携带该字段。
    *  语义保留仅为旧数据可读：只进速率分母、不进分子；新快照恒 undefined。 */
   backfillGenMs?: number;
 }
@@ -2569,7 +2617,7 @@ export type McpTransport =
 /** MCP 条目可投影的引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
-export type McpEngineId = 'codex' | 'kimi' | 'omp-rpc' | 'claude';
+export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
 /** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
@@ -3164,7 +3212,7 @@ export interface EngineConfigsSnapshot {
   codex: CodexConfigSnapshot;
   opencode: OpencodeConfigSnapshot;
   /** oh-my-pi 的只读快照（`omp models --json` / `omp usage --json` 等）。 */
-  'omp-rpc': OmpConfigSnapshot;
+  'omp': OmpConfigSnapshot;
   antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
@@ -3454,12 +3502,12 @@ export interface AppSettings {
   /** opencode 隐藏模型黑名单（slug = providerID/modelID）。默认全显示，
    *  只影响本程序内的选择器/赛马配置展示 — 不写 opencode 配置文件。 */
   opencodeHiddenModels: string[];
-  /** omp-rpc（「Oh My Pi RPC」）隐藏模型黑名单（slug = provider/modelID）。
+  /** omp（「Oh My Pi」）隐藏模型黑名单（slug = provider/modelID）。
    *  默认全显示，只影响本程序内的选择器/赛马配置展示 — 不写 ~/.omp。
    *
    *  **两态语义**：`[]` = 「一个都不隐藏」≠「未配置」（与相邻 `builtinAgentSwitches`
    *  的「空 = 不注入」三态字段刻意相反，见 `@shared/remote` 的 `mergeHiddenModelsDelta`）。 */
-  ompRpcHiddenModels: string[];
+  ompHiddenModels: string[];
   /** antigravity 新会话的默认模型 slug（空 = 用适配器内置默认 claude-sonnet-4-6）。
    *  仅作用于「未显式选模型」的新会话；已有会话与显式选择不受影响。 */
   antigravityDefaultModel?: string;

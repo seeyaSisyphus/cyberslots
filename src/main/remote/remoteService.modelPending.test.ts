@@ -29,7 +29,7 @@ import { RemoteService, type RemoteServiceDeps } from './remoteService';
 function metaOf(status: SessionMeta['status'], over: Partial<SessionMeta> = {}): SessionMeta {
   return {
     id: 's1',
-    engine: 'omp-rpc',
+    engine: 'omp',
     modelId: 'workbuddy/global:deepseek-v4.1-flash',
     permissionMode: 'default',
     planMode: false,

@@ -60,8 +60,8 @@ import type { EngineId } from './types';
 // ---------------------------------------------------------------- 类型
 
 /**
- * 能力声明表的**引擎键集** = `EngineId`（含 `omp-rpc`：RPC 协议的 oh-my-pi，适配器在
- * `src/main/engine/ompRpc/`；其 `EngineId` 联合成员已由注册层并入）。
+ * 能力声明表的**引擎键集** = `EngineId`（含 `omp`：RPC 协议的 oh-my-pi，适配器在
+ * `src/main/engine/omp/`；其 `EngineId` 联合成员已由注册层并入）。
  *
  * 保留本别名是为下方两处 `satisfies` 引用（与 `EngineId` 等价）。键集仍是 `EngineId`，
  * 故每个成员**照旧必须逐面填格**（漏格 `Property 'x' is missing`），不许放松穷举。
@@ -819,15 +819,15 @@ export const ENGINE_CAPABILITIES = {
     ),
   },
 
-  // ---------------------------------------------------------------- omp-rpc（RPC 协议的 oh-my-pi）
+  // ---------------------------------------------------------------- omp（RPC 协议的 oh-my-pi）
   //
   // oh-my-pi 的唯一接入形态（RPC 协议壳 `omp --mode rpc-ui`；旧 ACP 壳已移除）。
   // 事实底座 = `.dev/omp-protocol-research/32-RPC-DATA-SUPPORT-REPORT.md`（真机帧级支撑度：
-  // 充足 10 / 部分 4 / 不足 1=审批）+ `src/main/engine/ompRpc/` 实现。
-  'omp-rpc': {
+  // 充足 10 / 部分 4 / 不足 1=审批）+ `src/main/engine/omp/` 实现。
+  'omp': {
     goal: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.goal：goal 命令建目标并归一为 goal.update',
+      'omp.goal：goal 命令建目标并归一为 goal.update',
       'RPC `goal` 命令（op: create/pause/resume/drop）+ `goal_updated` 事件（raw/26），并经 spawn 级 `--config` overlay 下发 `goal.continuationModes:["rpc"]` —— 不下发则建完 goal 引擎不动（raw/26/goal-a-default.jsonl 实测 create 后 0 次 agent_start）。',
     ),
     goalLiveEdit: U(
@@ -836,7 +836,7 @@ export const ENGINE_CAPABILITIES = {
     ),
     steer: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.steer：steer 帧注入在途回合（受理即回返回 true）',
+      'omp.steer：steer 帧注入在途回合（受理即回返回 true）',
       '`{type:"steer", message, images?}` ack 1–8ms 受理即回（raw/24/s1、s6）；投递点在工具批边界，且在途可中断工具会被立刻切断（raw/23/control 实测）。',
     ),
     steerCancel: U(
@@ -844,38 +844,38 @@ export const ENGINE_CAPABILITIES = {
       '引导中行不显示撤回图标（只显示 spinner）；回合结束后可编辑/删除该排队项',
     ),
     fork: E(
-      'SessionManager.forkSession：omp-rpc 不实现 adapter.fork，走历史种子重放（serializeHistory 注入新会话）',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp-rpc 负锚点：不实现 adapter.fork（走历史种子重放降级）' },
+      'SessionManager.forkSession：omp 不实现 adapter.fork，走历史种子重放（serializeHistory 注入新会话）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不实现 adapter.fork（走历史种子重放降级）' },
       { file: 'src/main/engine/SessionManager.seedGate.test.ts', title: '★ fork（全量档）后首发 prompt：种子原样送达，不被 40k 地板砍' },
     ),
     compact: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.compact：compact 命令 + auto_compaction_start/end 归一为压缩卡',
+      'omp.compact：compact 命令 + auto_compaction_start/end 归一为压缩卡',
       '手动路径响应 data 5 键（**无 tokensAfter**）且**零事件审计**（raw/28/a-compaction 三跑 0 帧）；自动链 `auto_compaction_start{reason,action}` → `end{aborted,willRetry,result}`（raw/28/d-overflow-natural）。两条路径都收卡（契约 349 回执归一：失败绝不冒认成功）。',
     ),
     swarm: U(
-      'omp-rpc 无会话级 swarm 模式开关（子代理由 task 工具按需派发，协议里没有并发/集群模式位）',
+      'omp 无会话级 swarm 模式开关（子代理由 task 工具按需派发，协议里没有并发/集群模式位）',
       '桌面不渲染 ⚡ Swarm 控件（委派交由模型自主决策）',
     ),
     tower: U(
-      'omp-rpc 无原生塔模式：subagent 派发是按需工具调用，不存在「控制塔 + mission + worktree」的会话级协议位与磁盘协议',
+      'omp 无原生塔模式：subagent 派发是按需工具调用，不存在「控制塔 + mission + worktree」的会话级协议位与磁盘协议',
       '桌面不渲染 🗼 塔 控件与塔行条',
     ),
     subagentRoles: E(
-      'SessionManager.buildAdapter：omp-rpc 的角色模型经 spawn 级 config overlay（`task.agentModelOverrides`，`--config` 下发）生效，不是 adapter 方法',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp-rpc 负锚点：不实现 setSubagentModels（角色经 spawn 级 config overlay 下发）' },
+      'SessionManager.buildAdapter：omp 的角色模型经 spawn 级 config overlay（`task.agentModelOverrides`，`--config` 下发）生效，不是 adapter 方法',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不实现 setSubagentModels（角色经 spawn 级 config overlay 下发）' },
       { file: 'src/main/engine/SessionManager.subagentApply.test.ts', title: '空闲会话：立即挂起（改动即刻生效，下次发送读新配置）' },
     ),
     builtinAgentSwitches: U(
-      'omp-rpc 的内置角色经 spawn 级 config overlay 逐角色可覆盖，协议里不存在进程级 env 开关面',
+      'omp 的内置角色经 spawn 级 config overlay 逐角色可覆盖，协议里不存在进程级 env 开关面',
       '设置页不渲染内置代理开关区',
     ),
     builtinAgentTakeovers: U(
-      'omp-rpc 的内置角色经 config overlay 逐角色可覆盖，不存在「引擎硬编码、本端改不动」需顶替的具名代理',
+      'omp 的内置角色经 config overlay 逐角色可覆盖，不存在「引擎硬编码、本端改不动」需顶替的具名代理',
       '设置页不渲染同名接管区',
     ),
     nativeSlashCommand: U(
-      'omp-rpc 的斜杠命令由引擎自解析（NATIVE_SLASH_ENGINES 名单），不走 command() 专用端点',
+      'omp 的斜杠命令由引擎自解析（NATIVE_SLASH_ENGINES 名单），不走 command() 专用端点',
       '斜杠路由按「引擎自解析」处理，不调 command()',
     ),
     // 命令目录（本面）：RPC 有**注册表拉取端点** `get_available_commands`（pull 与推送
@@ -884,75 +884,75 @@ export const ENGINE_CAPABILITIES = {
     // 那三家靠推送合成（emulated + client-path via），本家有真拉取端点。
     commandCatalog: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.commandCatalog：get_available_commands 拉取归一为 commands.update',
+      'omp.commandCatalog：get_available_commands 拉取归一为 commands.update',
       '一等拉取端点：`get_available_commands`（48 条 pull≡push 逐字节一致，raw/2a）；推送帧 `available_commands_update` 同源归一 —— 双路都吃，且 pull 是 `commandsReady` 的闭合通道。',
     ),
     nativeSkillPrompt: U(
-      'omp-rpc 无 skill 输入项（`/skill:<name>` 走普通 prompt、未知 skill 回落普通 prompt），无独立 promptSkill 通道',
+      'omp 无 skill 输入项（`/skill:<name>` 走普通 prompt、未知 skill 回落普通 prompt），无独立 promptSkill 通道',
       '技能路由退回「读技能文件全文 + base dir 提示」的文本展开路径',
     ),
     nativeInject: U(
-      'omp-rpc 无协议级历史注入面（RPC 面没有 replay 类端点），交接只能走文本种子重放',
+      'omp 无协议级历史注入面（RPC 面没有 replay 类端点），交接只能走文本种子重放',
       '交接回落 historySeed 文本重放',
     ),
     nativeDocumentAttach: U(
-      'omp-rpc 未声明 nativeDocumentExtensions（RPC 的 prompt 只有文本与图片 part，无原生文档 part），文档只能本地提取后注入',
+      'omp 未声明 nativeDocumentExtensions（RPC 的 prompt 只有文本与图片 part，无原生文档 part），文档只能本地提取后注入',
       '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
     ),
     modelDocDetection: U(
-      'omp-rpc 无「当前模型文档输入能力」元数据面（ModelInfo 无文档模态字段），无法自动识别',
+      'omp 无「当前模型文档输入能力」元数据面（ModelInfo 无文档模态字段），无法自动识别',
       '按「信任原生发送」的保守口径处理，不阻断发送',
     ),
     inFlightUsage: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.inFlightUsage：在途快照先收子代理增量再返回',
+      'omp.inFlightUsage：在途快照先收子代理增量再返回',
       '逐消息 `usage` 是**逐 API 调用增量**（禁差分；raw/22 三样本之和逐位等于 stats.total），故中途累计可靠（旧 ACP 壳该面缺席）。',
     ),
-    contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'omp-rpc.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
+    contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'omp.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
     askUserForm: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.askUserForm：rpc-ui ask 富帧出 permission.request 提问卡',
+      'omp.askUserForm：rpc-ui ask 富帧出 permission.request 提问卡',
       '`--mode rpc-ui` 下 `set_ask_dialog{enabled:true}` 打开整单富帧 `extension_ui_request{method:"ask",questions[]}`（raw/25/ask-hosttools）；审批是同传输的另一形态 `{method:"select",options:["Approve","Deny"]}`（raw/25/approval），两者靠选项集合精确分流。',
     ),
-    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'omp-rpc.askUserFreeText：note 原文进 answers 的 customInput'),
+    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'omp.askUserFreeText：note 原文进 answers 的 customInput'),
     planStream: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.planStream：todo_reminder 归一为 plan.update（计划轴走 todo）',
+      'omp.planStream：todo_reminder 归一为 plan.update（计划轴走 todo）',
       'RPC **完全不可达 plan**（负验证三连：47 命令无 plan/goal、25 键无 plan 字段、`/plan` 落回普通 prompt，raw/26/todo-plan.jsonl）→ 计划轴由 **todo 轴**承载：`todo_reminder{todos[]}`（raw/26）+ `get_state.todoPhases` 恢复快照 → plan.update。引擎**无 plan 模式**（PLAN_MODE_SUPPORT=false）；观感与待办行条同构，机制不同。',
     ),
     backgroundLedger: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.backgroundLedger：异步作业与 agent_end{awaitingAsyncWork} 广播 background.status started',
+      'omp.backgroundLedger：异步作业与 agent_end{awaitingAsyncWork} 广播 background.status started',
       'RPC 有**真终态事件**（`agent_end{isTerminal}` + `session_settled` 权威完结，raw/23/events）→ 用共享 `backgroundLedger` 登记/减记（**不是** ACP 那套回执文本嗅探）；减记源：`details.async.state!=="running"` / `agent_end{isTerminal}` / `session_settled` 一次清空，只向少计容错。',
     ),
     usageMetering: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.usageMetering：contextUsage 拉取归一为 usage.update（活动窗口口径）',
+      'omp.usageMetering：contextUsage 拉取归一为 usage.update（活动窗口口径）',
       '`get_session_stats.contextUsage{tokens,contextWindow,percent}` 一拉即得（raw/22），口径是**活动窗口**（压缩即重置 49796→26901）→ 只喂上下文水位/占用环；历史累计台账仍由本程序自建，协议不提供 lifetime。',
     ),
-    goalState: N('test/conformance/capability.anchors.test.ts', 'omp-rpc.goalState：goal_updated 归一为 goal.update（dropped 即清）'),
+    goalState: N('test/conformance/capability.anchors.test.ts', 'omp.goalState：goal_updated 归一为 goal.update（dropped 即清）'),
     swarmState: U(
-      'omp-rpc 无会话级 swarm 模式位，协议里不存在 swarm.update 事件源',
+      'omp 无会话级 swarm 模式位，协议里不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件（与 swarm 面同为 unsupported）',
     ),
     towerState: U(
-      'omp-rpc 无会话级塔模式位，协议里不存在 tower.update 事件源',
+      'omp 无会话级塔模式位，协议里不存在 tower.update 事件源',
       '不渲染塔回声控件（与 tower 面同为 unsupported）',
     ),
-    subagentCards: N('test/conformance/capability.anchors.test.ts', 'omp-rpc.subagentCards：task 工具调用开子代理卡（toolKind=task）'),
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'omp.subagentCards：task 工具调用开子代理卡（toolKind=task）'),
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
     thinkingTier: N(
       'test/conformance/capability.anchors.test.ts',
-      'omp-rpc.thinkingTier：thinking_level_changed/config_update 归一为 thinking.update',
+      'omp.thinkingTier：thinking_level_changed/config_update 归一为 thinking.update',
       '`set_thinking_level` **无 data 回执**（raw/29/thinking：事件先于响应、非法值静默降级、xhigh→high clamp）→「生效」只认 `thinking_level_changed` / `config_update` 两个事件，绝不把「发出去」当「已生效」（红线 1 的 omp 思考档旧伤就出在这里）。',
     ),
     steerAck: E(
-      'SessionManager.steerInner：omp-rpc 不打 steerConfirmable（RPC 的 steer 不回声任何 client id），steer 成功后立即回显，超时兜底与旧行为一致',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp-rpc 负锚点：不产 steer.confirmed（不打 steerConfirmable）' },
+      'SessionManager.steerInner：omp 不打 steerConfirmable（RPC 的 steer 不回声任何 client id），steer 成功后立即回显，超时兜底与旧行为一致',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不产 steer.confirmed（不打 steerConfirmable）' },
       { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
     ),
     contextLostSignal: U(
-      'omp-rpc 无上下文丢失专用事件（协议没有 session.contextLost 形态）；超窗只有 `errorId` 位掩码，而它只出现在实时 assistant 帧、事后拉取拿不到 → 判据比专用事件弱',
+      'omp 无上下文丢失专用事件（协议没有 session.contextLost 形态）；超窗只有 `errorId` 位掩码，而它只出现在实时 assistant 帧、事后拉取拿不到 → 判据比专用事件弱',
       '上下文丢失提示由通用 error 卡承载，不显示专用 contextLost 文案',
     ),
   },
@@ -1411,25 +1411,25 @@ export const SUBAGENT_CARD_FIELDS = {
     model: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
   },
 
-  // ---------------------------------------------------------------- omp-rpc（RPC 壳）
+  // ---------------------------------------------------------------- omp（RPC 壳）
   //
   // 过程流：RPC 三档子代理帧（`subagent_lifecycle` / `subagent_progress` /
   // `subagent_event`）在 `set_subagent_subscription("events")` 之后（**默认 off，必须
   // 显式开**）给出完整过程流，故 transcript 为 **native**（`SubagentStream` 共享件接线）；
   // `stats` 同样为 native（`progress.tokens|durationMs|toolCount`，注意 tokens
   // **不含 cacheRead**，故卡面统计与回合入账（走子代理转写全桶）是**两条通道**，不可互替）。
-  'omp-rpc': {
-    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
-    transcript: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
-    stats: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
-    background: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
+  'omp': {
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
+    stats: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
     bgTracking: U(
-      'omp-rpc 有逐子代理终态事件（subagent_lifecycle terminal + agent_end{isTerminal} + session_settled），缺省即 live —— detached 仅无终态通道的引擎需要',
+      'omp 有逐子代理终态事件（subagent_lifecycle terminal + agent_end{isTerminal} + session_settled），缺省即 live —— detached 仅无终态通道的引擎需要',
       '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
     ),
-    agentType: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
-    model: N('test/conformance/capability.subagentCard.test.ts', 'omp-rpc.subagentCardFields：卡字段映射逐格钉死'),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
   },
 
   // ---------------------------------------------------------------- antigravity（冻结面）

@@ -77,7 +77,8 @@ import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadIt
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
-import { ATTACHMENT_IMAGE_RE, type ChipDraftSnapshot } from '../chipMarkers';
+import { type ChipDraftSnapshot } from '../chipMarkers';
+import { projectQueuedAttachments } from './queueAttachments';
 import {
   agyWindowThreshold,
   blockedEmailsOf,
@@ -135,8 +136,8 @@ export interface SessionUiState {
    *  不用卡标题字面量判（标题经主进程 L() 本地化，按中文字面量匹配在英文界面
    *  下恒为 0，等于向用户撒谎）。 */
   towerRunning?: number;
-  /** omp-rpc 运行时推送的 thinking 配置选项值域（off/auto + 精细档）；model = 该值域
-   *  所属模型（omp-rpc 的 thinking[] 随模型变化，切模型后旧值域作废）。 */
+  /** omp 运行时推送的 thinking 配置选项值域（off/auto + 精细档）；model = 该值域
+   *  所属模型（omp 的 thinking[] 随模型变化，切模型后旧值域作废）。 */
   thinking?: { current: string; available: string[]; model?: string };
   /** 引擎后台任务计数快照（background.status 事件）：alive=存活后台任务数，
    *  pending=已完成但接续回合尚未开始的任务数。alive+pending>0 且无活跃回合
@@ -452,7 +453,7 @@ interface ChatState {
    *  来自 /config/providers；拉取会按需启动 opencode server）。 */
   opencodeCatalog: OpencodeCatalog | null;
   loadOpencodeCatalog(force?: boolean): Promise<void>;
-  /** omp-rpc 模型目录（懒加载 — 共享 oh-my-pi 的 `omp models --json`，无凭据时为空目录）。 */
+  /** omp 模型目录（懒加载 — 共享 oh-my-pi 的 `omp models --json`，无凭据时为空目录）。 */
   ompCatalog: OmpCatalog | null;
   loadOmpCatalog(force?: boolean): Promise<void>;
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
@@ -681,9 +682,9 @@ interface ChatState {
   /** 子代理配置生效进度（引擎 → 还在跑、挂起后会生效的会话数）。
    *  仅 codex（spawn 级配置）与 opencode/kimi（共享 server）会推送；
    *  缺省/0 = 无待生效。设置页据此显示一行状态。
-   *  **omp-rpc 刻意不推送**：它的适配器不实现 `setSubagentModels`（角色模型经 spawn 级
+   *  **omp 刻意不推送**：它的适配器不实现 `setSubagentModels`（角色模型经 spawn 级
    *  `--config` overlay 下发，非 adapter 方法，见 `@shared/engineCapabilities` 负锚点），
-   *  主进程没有下发回执可报 → 三张表对 omp-rpc 恒缺省（0 / 无 evidence / 无 degraded），
+   *  主进程没有下发回执可报 → 三张表对 omp 恒缺省（0 / 无 evidence / 无 degraded），
    *  设置页按「无待生效」正常呈现。禁止为它造一条无源的 apply 行。 */
   subagentApply: Partial<Record<EngineId, number>>;
   /** 引擎内置/角色配置**最近一次下发的证据档**：ack = 引擎真回执（claude 的
@@ -1368,6 +1369,11 @@ function scheduleOutboxPersist(get: () => ChatState): void {
 const QUEUE_SYNC_DEBOUNCE = 150;
 let queueSyncTimer: ReturnType<typeof setTimeout> | undefined;
 
+/**
+ * 队列项附件分类投影已外移到叶子模块 `./queueAttachments`（契约 448/452：本文件停在
+ * 祖父基线，新增纯函数不得继续抬高体量）；口径说明见该模块头部。
+ */
+
 /** 全量投影当前 queues → 主进程（转发手机 session.queued + 维护 getQueued 镜像）。
  *  桌面队列是唯一权威：本地增删改/拖拽/steer 确认/user.echo 移除/回合派发消费
  *  全部表现为 queues 变化，手机端据此替换 synced 镜像，实时感知桌面侧操作。 */
@@ -1380,19 +1386,13 @@ function flushQueueSync(get: () => ChatState): void {
     sessionId,
     // 附件分类投影：图片只给张数（📷 徽标），文件引用路径保留给手机端魔法贴
     // 气泡/编辑回填切分——此前 imageCount 混计全附件，带文件胶囊的队列项会被误标为图片。
-    items: items.map((q) => {
-      const atts = q.attachments ?? [];
-      const imgN = atts.filter((p) => ATTACHMENT_IMAGE_RE.test(p)).length;
-      const fileAtts = atts.filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
-      return {
-        id: q.id,
-        text: q.text,
-        imageCount: imgN > 0 ? imgN : undefined,
-        fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
-        steering: q.steering || undefined,
-        goal: q.goal || undefined,
-      };
-    }),
+    items: items.map((q) => ({
+      id: q.id,
+      text: q.text,
+      ...projectQueuedAttachments(q.attachments),
+      steering: q.steering || undefined,
+      goal: q.goal || undefined,
+    })),
   }));
   try {
     window.cyberslots.remoteQueueSync(entries);
@@ -1675,9 +1675,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set({ ompCatalog: catalog });
       // 自愈：catalog 里缺运行时扩展 → 强制重试一次 full 路径（不阻塞 UI）
       const activeEngine = (get().sessions ?? []).find((s) => s.id === get().activeSessionId)?.engine;
-      // omp-rpc 共用同一份 omp 模型目录 / `ompCatalogGet` 端点，运行时扩展 provider
+      // omp 共用同一份 omp 模型目录 / `ompCatalogGet` 端点，运行时扩展 provider
       // 自愈（codebuddy 等）对它同样适用，故一并触发。
-      if (activeEngine === 'omp-rpc') {
+      if (activeEngine === 'omp') {
         const knownRuntime = new Set(['codebuddy']);
         const seenProviders = new Set(catalog.models.map((m) => (m.provider || '').toLowerCase()));
         const missing = [...knownRuntime].filter((p) => !seenProviders.has(p));
@@ -1742,14 +1742,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         codexAgentsEnabled: snap.codex.agentsEnabled,
         kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
         claudeModelLabels: snap.claude.modelLabels ?? null,
-        // 可用性：opencode/omp-rpc/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
+        // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
         // 近似（装过并登录/初始化过才会有 config.toml）。
         engineAvailability: {
           kimi: snap.kimi.exists,
           codex: snap.codex.exists,
           opencode: snap.opencode.installed,
-          // omp-rpc 的安装态取自 oh-my-pi 快照（readEngineConfigs 未单开段）。
-          'omp-rpc': snap['omp-rpc'].installed,
+          // omp 的安装态取自 oh-my-pi 快照（readEngineConfigs 未单开段）。
+          'omp': snap['omp'].installed,
           antigravity: snap.antigravity.installed,
           claude: snap.claude.installed,
           // dsh 预览引擎：总开关（settings.dshEnabled，默认关）折叠进可用性，
@@ -1817,7 +1817,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 并让重连后的手机立即拿到与 outbox 一致的 synced 镜像。
     flushQueueSync(get);
     rlog.info('app', 'store initialized', { sessions: sessions.length, language: settings.language });
-    // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp-rpc 走
+    // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
     // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
     // 进程，仅检测到已安装时才预加载，避免为从不使用的引擎白起进程。
     // claude/antigravity 是静态模型列表，无需目录。预加载后进入任何
@@ -3608,7 +3608,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     // 思考深度下发值 = EffortPicker 的显示值（共享解析 src/renderer/src/effort.ts）：
     // 用户未显选档时，界面展示的默认档同样是用户意图 —— 引擎会话档是引擎侧
-    // 持久状态（KAP 服务端/claude /effort/omp-rpc），重启后 override 清空，
+    // 持久状态（KAP 服务端/claude /effort/omp），重启后 override 清空，
     // 不显式下发会静默沿用残留档，界面与实际运行脱节。explicit=false（opencode
     // 目录无默认档字段且未显选）或 undefined（无档位面）→ 不下发，跟随引擎当前档。
     const effortMeta = get().sessions.find((m) => m.id === sessionId);
@@ -5192,7 +5192,7 @@ export function contextWindowForModel(
         kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ??
         snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize
       );
-    case 'omp-rpc':
+    case 'omp':
       // 窗口来自 `ompCatalog` —— 绝不落到下方 codex 目录 default（那会让
       // ContextRing 占比全错且无报错）。
       return snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
@@ -5207,7 +5207,7 @@ export function contextWindowForModel(
 }
 
 /** 模型切换后立即把 ContextRing/ContextBar 的窗口大小同步到新模型。引擎侧
- *  usage.update 要等下个回合才带新模型的 size（codex/opencode/omp-rpc/claude 的
+ *  usage.update 要等下个回合才带新模型的 size（codex/opencode/omp/claude 的
  *  setModel 都不发 usage），期间圆圈占比会停留在旧模型窗口——短→长切换的
  *  体感就是「没更新」。目录已知新窗口且 usage 已存在时更新 size（used 是真实
  *  已用 token，不受切换影响）；目录未知则保持原值，等引擎下个回合回推。
@@ -5359,7 +5359,7 @@ function metaFieldsEqual(a: SessionMeta, b: SessionMeta): boolean {
  *  渲染层只在「启动恢复 / 本机新建 / 本机 fork / 切引擎 / setEffort /
  *  session.meta patch」这几条路径写 `efforts`；手机远控新建或 fork 出来的会话
  *  不经过它们，内存里没有 override → 思考档控件回落到引擎回推档（与落盘 SSOT
- *  `meta.effort` 打架；omp-rpc 分支 explicit=true，发送时还会把兜底档当"用户选择"
+ *  `meta.effort` 打架；omp 分支 explicit=true，发送时还会把兜底档当"用户选择"
  *  显式下发给引擎）。这里按 meta.effort 补齐缺失条目，已存在条目一律不覆盖
  *  （本机用户刚选的档优先）。
  *
@@ -5553,7 +5553,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数
       // 每次变化都推，引擎重启的 reset 快照顺带自愈渲染层残留）。
       mutateUi(set, sessionId, (ui) => ({ ...ui, bgPending: { alive: event.alive, pending: event.pending } }));
-      // 超时兜底收账（接续回合永不自起，claude pendingTimer / omp-rpc 绝对上界）=
+      // 超时兜底收账（接续回合永不自起，claude pendingTimer / omp 绝对上界）=
       // 队列最后的放行机会：turn.ended 因 backgroundPending 扣留的排队消息，
       // 此刻之后不再有任何回合收尾来补发（2026-09-17 实证：turn 结束带
       // backgroundPending，172ms 后 timeout 收账，队列滞留整夜）。
@@ -6251,17 +6251,14 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
   // Working…）。显式推送「派发消费」让手机端先补 pending 气泡——手动删除/编辑
   // 出队不发此信号，手机端据此精确区分，不会为删除补出幽灵气泡。
   try {
-    // 与 flushQueueSync 同口径：图片只给张数，文件引用路径供手机桥接气泡魔法贴切分。
-    const consumedAtts = next!.attachments ?? [];
-    const consumedImgN = consumedAtts.filter((p) => ATTACHMENT_IMAGE_RE.test(p)).length;
-    const consumedFileAtts = consumedAtts.filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
+    // 与 flushQueueSync 同口径：图片只给张数，文件引用路径供手机桥接气泡魔法贴切分；
+    // 手机上传文档（remote-attachments）不得混进 fileAttachments（见 projectQueuedAttachments）。
     window.cyberslots.remoteQueueConsumed({
       sessionId,
       item: {
         id: next!.id,
         text: next!.text,
-        imageCount: consumedImgN > 0 ? consumedImgN : undefined,
-        fileAttachments: consumedFileAtts.length > 0 ? consumedFileAtts : undefined,
+        ...projectQueuedAttachments(next!.attachments),
         goal: next!.goal || undefined,
       },
     });

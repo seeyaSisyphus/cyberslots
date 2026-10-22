@@ -172,8 +172,8 @@ const eventsOf = (sm: SessionManager): EngineEvent[] => {
 describe('启动链的模型失效自愈', () => {
   it('★ 引擎原文命中 → 改写 meta 并重试一次，成功后 idle（强制重拉目录）', async () => {
     state.fetchImpl = async () => ({ models: [{ slug: 'wb/g:deepseek-flash' }, { slug: 'wb/glm-5.3' }] });
-    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/global:deepseek-v4.1-flash' }));
+    const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/global:deepseek-v4.1-flash' }));
     const events = eventsOf(sm);
     const built = setBuildAdapter(sm, async () => {
       if (built.calls === 1) throw NOT_FOUND('wb/global:deepseek-v4.1-flash');
@@ -193,8 +193,8 @@ describe('启动链的模型失效自愈', () => {
   });
 
   it('非模型错误 → 不自愈，照常失败上报（不猜）', async () => {
-    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
     const events = eventsOf(sm);
     const built = setBuildAdapter(sm, async () => {
       throw new Error('ACP connection closed');
@@ -210,8 +210,8 @@ describe('启动链的模型失效自愈', () => {
 
   it('目录为空 → 不自愈（绝不编造模型）', async () => {
     state.fetchImpl = async () => ({ models: [] });
-    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
     const built = setBuildAdapter(sm, async () => {
       throw NOT_FOUND('wb/old');
     });
@@ -224,8 +224,8 @@ describe('启动链的模型失效自愈', () => {
 
   it('替代模型也失效 → 只重试一次就收手（不循环）', async () => {
     state.fetchImpl = async () => ({ models: [{ slug: 'wb/g:deepseek-flash' }, { slug: 'wb/glm-5.3' }] });
-    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
     const built = setBuildAdapter(sm, async () => {
       throw NOT_FOUND('wb/whatever');
     });
@@ -239,8 +239,8 @@ describe('启动链的模型失效自愈', () => {
   it('★ 目录拉取在途时 close → 不重试、不写 error（世代号闸口）', async () => {
     let release!: (v: { models: { slug: string }[] }) => void;
     state.fetchImpl = () => new Promise((resolve) => (release = resolve));
-    const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
-    const live = injectSession(sm, metaOf('s1', 'omp-rpc', { modelId: 'wb/old' }));
+    const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
     const events = eventsOf(sm);
     const built = setBuildAdapter(sm, async () => {
       throw NOT_FOUND('wb/old');
@@ -271,7 +271,7 @@ const textMsg = (n: number): UnifiedMessage => ({ kind: 'text', id: `a${n}`, tur
 
 describe('原生交接的会话引用判据（resume 降级误判）', () => {
   it('★ 落盘 id 与适配器回报的会话文件路径是同一会话 → 不得重播历史', async () => {
-    // 2026-10-17 实测事故：claude → omp-rpc 原生交接后，meta.engineSessionId 是
+    // 2026-10-17 实测事故：claude → omp 原生交接后，meta.engineSessionId 是
     // codec 合成的**引擎会话 id**，适配器恢复成功回报的是**会话文件路径** ——
     // 旧的 `prior !== current` 把成功恢复误判成降级：弹「未能恢复自己的会话记录」
     // 并把 125k 字符历史重播进已恢复的会话（上下文翻倍超窗）。
@@ -287,10 +287,10 @@ describe('原生交接的会话引用判据（resume 降级误判）', () => {
     // 解算走 process.env（SessionManager 调用时不传 env）→ 临时改道到本用例目录。
     process.env.PI_CODING_AGENT_DIR = agentDir;
     try {
-      const sm = makeSM({ 'omp-rpc': { modelId: 'wb/g:deepseek-flash' } });
+      const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
       const live = injectSession(
         sm,
-        metaOf('s1', 'omp-rpc', {
+        metaOf('s1', 'omp', {
           cwd,
           modelId: 'wb/g:deepseek-flash',
           engineSessionId: id, // 原生交接落盘的是 id

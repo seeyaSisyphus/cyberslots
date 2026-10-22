@@ -148,7 +148,7 @@ describe('registryAcpServers', () => {
   const entries = [
     entry({
       name: 'stdio-srv',
-      engines: { kimi: true, 'omp-rpc': true },
+      engines: { kimi: true, 'omp': true },
       transport: { type: 'stdio', command: 'srv', args: ['--x'], env: { A: '1' } },
     }),
     entry({
@@ -158,7 +158,7 @@ describe('registryAcpServers', () => {
     }),
     entry({
       name: 'http-srv',
-      engines: { 'omp-rpc': true },
+      engines: { 'omp': true },
       transport: { type: 'streamableHttp', url: 'https://x/mcp', headers: {} },
     }),
   ];
@@ -169,7 +169,7 @@ describe('registryAcpServers', () => {
       { name: 'stdio-srv', command: 'srv', args: ['--x'], env: [{ name: 'A', value: '1' }] },
       { type: 'sse', name: 'sse-srv', url: 'https://x/sse', headers: [{ name: 'H', value: 'v' }] },
     ]);
-    const omp = registryAcpServers(entries, 'omp-rpc');
+    const omp = registryAcpServers(entries, 'omp');
     expect(omp).toEqual([
       { name: 'stdio-srv', command: 'srv', args: ['--x'], env: [{ name: 'A', value: '1' }] },
       { type: 'http', name: 'http-srv', url: 'https://x/mcp', headers: [] },
@@ -179,31 +179,31 @@ describe('registryAcpServers', () => {
   it('engines 布尔集过滤：只投影勾选引擎的条目，builtin 条目被忽略', () => {
     const mixed = [
       ...entries,
-      entry({ name: 'builtin-srv', builtin: 'browser', engines: { kimi: true, 'omp-rpc': true }, transport: { type: 'stdio', command: 'b', args: [], env: {} } }),
+      entry({ name: 'builtin-srv', builtin: 'browser', engines: { kimi: true, omp: true }, transport: { type: 'stdio', command: 'b', args: [], env: {} } }),
       entry({ name: 'off-srv', engines: {}, transport: { type: 'stdio', command: 'o', args: [], env: {} } }),
     ];
     expect(registryAcpServers(mixed, 'kimi').map((s) => s.name)).toEqual(['stdio-srv', 'sse-srv']);
-    expect(registryAcpServers(mixed, 'omp-rpc').map((s) => s.name)).toEqual(['stdio-srv', 'http-srv']);
+    expect(registryAcpServers(mixed, 'omp').map((s) => s.name)).toEqual(['stdio-srv', 'http-srv']);
   });
 
-  it('旧 engines.omp 条目经注册表校验后映射为 omp-rpc 并参与投影（目标显式值优先）', () => {
+  it('旧 engines["omp-rpc"] 条目经注册表校验后映射为 omp 并参与投影（当前显式值优先）', () => {
     const legacy = validateMcpEntry({
       id: 'legacy',
       name: 'legacy-srv',
       transport: { type: 'stdio', command: 'legacy', args: [], env: {} },
-      engines: { omp: true },
+      engines: { 'omp-rpc': true },
     });
-    expect(legacy?.engines).toEqual({ 'omp-rpc': true });
-    expect(registryAcpServers(legacy ? [legacy] : [], 'omp-rpc').map((s) => s.name)).toEqual(['legacy-srv']);
+    expect(legacy?.engines).toEqual({ omp: true });
+    expect(registryAcpServers(legacy ? [legacy] : [], 'omp').map((s) => s.name)).toEqual(['legacy-srv']);
 
-    // 目标已有显式 false：不补 true，且旧键不进入结果（不静默改写用户选择）
+    // 当前键已有显式 false：不补 true，且旧键不进入结果（不静默改写用户选择）
     const explicitOff = validateMcpEntry({
       id: 'legacy-off',
       name: 'legacy-off',
       transport: { type: 'stdio', command: 'legacy', args: [], env: {} },
-      engines: { omp: true, 'omp-rpc': false },
+      engines: { 'omp-rpc': true, omp: false },
     });
-    expect(explicitOff?.engines).toEqual({ 'omp-rpc': false });
+    expect(explicitOff?.engines).toEqual({ omp: false });
   });
 });
 

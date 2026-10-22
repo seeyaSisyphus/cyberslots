@@ -90,7 +90,7 @@ describe('isVisionTarget', () => {
     const on = { ...cfg, enabled: true };
     expect(isVisionTarget(on, 'codex', 'deepseek-v4-flash')).toBe(false);
     expect(isVisionTarget(on, 'claude', 'deepseek-v4-flash')).toBe(false);
-    expect(isVisionTarget(on, 'omp-rpc', 'any-model')).toBe(false);
+    expect(isVisionTarget(on, 'omp', 'any-model')).toBe(false);
   });
 
   it('未配置的引擎不生效（antigravity 天然排除）', () => {
@@ -115,11 +115,11 @@ describe('isVisionTarget', () => {
       enabled: true,
       targets: [
         { engine: 'opencode' as const, models: ['gateway/deepseek-v4'], onError: 'note' as const },
-        { engine: 'omp-rpc' as const, models: ['trae/glm-5.2'], onError: 'note' as const },
+        { engine: 'omp' as const, models: ['trae/glm-5.2'], onError: 'note' as const },
       ],
     };
     expect(isVisionTarget(on, 'opencode', 'gateway/deepseek-v4')).toBe(true);
-    expect(isVisionTarget(on, 'omp-rpc', 'trae/glm-5.2')).toBe(true);
+    expect(isVisionTarget(on, 'omp', 'trae/glm-5.2')).toBe(true);
     expect(isVisionTarget(on, 'opencode', 'gateway/glm-5.2')).toBe(false);
     // 裸名不再命中带前缀 ID（前缀参与比较）。
     expect(isVisionTarget(on, 'opencode', 'deepseek-v4')).toBe(false);

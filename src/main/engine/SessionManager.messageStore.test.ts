@@ -288,7 +288,7 @@ describe('SessionManager × messageStore 接线', () => {
 
   it('会话关闭（引擎销毁）：消息库淘汰后重载跑加载期收敛，残留进行态收 canceled', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     attachTarget(sm);
     fire(sm, 's1', { type: 'turn.started', turnId: 1 });
     // 后台子卡（跨回合存续，fan-out 形态）：turn.ended 兜底显式豁免 background 卡 ——
@@ -324,7 +324,7 @@ describe('SessionManager × messageStore 接线', () => {
 
   it('会话关闭：后台任务计数归零并广播 reset（不踢派发队列）', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     const batches = attachTarget(sm);
     const live = (sm as unknown as { sessions: Map<string, { bgAlive: number; bgPending: number }> }).sessions.get('s1')!;
     live.bgAlive = 2;
@@ -344,7 +344,7 @@ describe('SessionManager × messageStore 接线', () => {
 
   it('老命令卡的历史回显走加载期收敛剥掉（新数据由适配器剥，已落盘行只有这条路）', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     attachTarget(sm);
     const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp my-gateway.exe gateway.exe.bak-20260916-1218';
     const out = '=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168';
@@ -378,7 +378,7 @@ describe('SessionManager × messageStore 接线', () => {
 
   it('老命令卡无 command 键时按 title 剥（老数据首帧未落该字段）', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     attachTarget(sm);
     const cmd = '$ git log -n 3 -S "pl-[9px]" --oneline';
     fire(sm, 's1', {
@@ -399,7 +399,7 @@ describe('SessionManager × messageStore 接线', () => {
 
   it('回显剥离不误伤：输出首行恰等于命令（无换行边界）时原样保留', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     attachTarget(sm);
     const cmd = '$ opencode debug';
     fire(sm, 's1', {

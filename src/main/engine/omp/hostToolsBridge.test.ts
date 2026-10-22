@@ -68,7 +68,7 @@ rl.on('line', (line) => {
 const tempDirs: string[] = [];
 
 function makeServer(mode = ''): { dir: string; spec: HostMcpServerSpec } {
-  const dir = mkdtempSync(join(tmpdir(), 'omp-rpc-mcp-'));
+  const dir = mkdtempSync(join(tmpdir(), 'omp-mcp-'));
   tempDirs.push(dir);
   const script = join(dir, 'server.mjs');
   writeFileSync(script, SERVER_SOURCE, 'utf8');

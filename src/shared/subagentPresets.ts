@@ -48,7 +48,7 @@ export function restoreClaudeSubagentPresets(existing: SubagentRole[]): Subagent
 /** omp 18.x 实际内建 5 个角色（EMBEDDED_AGENT_DEFS）。早先的 librarian /
  *  designer 已被上游移除（omp CHANGELOG「Removed the librarian agent」/
  *  「Removed the bundled designer subagent」），列出只会得到永不生效的死配置。
- *  **omp 与 omp-rpc 同一二进制**（不同协议壳），内建角色逐字相同 —— 单一真源共享
+ *  **omp 与 omp 同一二进制**（不同协议壳），内建角色逐字相同 —— 单一真源共享
  *  同一数组，禁止复制第二份（改一处漏一处的经典坑）。 */
 const OMP_BUILTIN_SUBAGENT_ROLES: SubagentRole[] = [
   { slug: 'scout', displayName: 'Scout', icon: '🔍', description: 'omp 内置快速侦察代理。', prompt: '', model: 'inherit' },
@@ -70,7 +70,7 @@ export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> =
     { slug: 'general', displayName: 'general', description: 'opencode 内置通用子代理。', prompt: '', model: 'inherit' },
     { slug: 'explore', displayName: 'explore', icon: '🔍', description: 'opencode 内置代码库探索者。', prompt: '', model: 'inherit' },
   ],
-  'omp-rpc': OMP_BUILTIN_SUBAGENT_ROLES,
+  'omp': OMP_BUILTIN_SUBAGENT_ROLES,
 };
 
 /** 内置角色「不覆盖」时引擎实际用哪个模型（只记与当前主模型**不一致**的）。
@@ -83,10 +83,10 @@ export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> =
  *  见 packages/coding-agent/src/config/model-resolver.ts
  *  `shouldInheritDefaultBeforePriority` 与 prompts/agents/*.md frontmatter。
  *  读法：`BUILTIN_ROLE_INHERIT_PATTERN[engine]?.[slug]`。
- *  omp-rpc 即 oh-my-pi 的唯一接入形态；frontmatter 见
+ *  omp 即 oh-my-pi 的唯一接入形态；frontmatter 见
  *  `OMP_BUILTIN_SUBAGENT_ROLES` 的说明。 */
 export const BUILTIN_ROLE_INHERIT_PATTERN: Partial<Record<EngineId, Record<string, string>>> = {
-  'omp-rpc': {
+  'omp': {
     scout: '@smol',
     sonic: '@smol',
     reviewer: '@slow',
@@ -97,7 +97,7 @@ export const BUILTIN_ROLE_INHERIT_PATTERN: Partial<Record<EngineId, Record<strin
  *  只如实展示；能改写的两条口子都必须显式开启（见下）。
  *
  *  与 `BUILTIN_SUBAGENT_ROLES` 的分工 —— 两者都是「引擎自带角色」，但可写性相反：
- *    · `BUILTIN_SUBAGENT_ROLES`：引擎支持逐角色覆盖模型（codex/opencode/omp-rpc），
+ *    · `BUILTIN_SUBAGENT_ROLES`：引擎支持逐角色覆盖模型（codex/opencode/omp），
  *      设置页给模型下拉、由投影层写进引擎配置；
  *    · 本表（引擎内置代理台账）：角色定义编译在引擎二进制里，模型解析链
  *      （别名槽位 / 跟随主模型）默认不可配置 —— 应用侧只如实展示，并提供两条
@@ -130,7 +130,7 @@ export interface EngineBuiltinAgent {
   takeover?: { appRoleSlug: string };
 }
 
-/** omp / omp-rpc **刻意不入本表**：omp 家族的内置角色（scout/sonic/task/reviewer/
+/** omp **刻意不入本表**：oh-my-pi 的内置角色（scout/sonic/task/reviewer/
  *  security-reviewer）在引擎侧是**可逐角色覆盖模型**的（见 `BUILTIN_SUBAGENT_ROLES`
  *  + `task.agentModelOverrides`），不存在「编译期硬编码模型、只可展示」的内置代理 ——
  *  本表的用途（如实展示不可配置的硬编码解析 + 两条受控改写口子）对它们不成立。 */

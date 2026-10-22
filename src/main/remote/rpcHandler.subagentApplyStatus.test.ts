@@ -73,7 +73,7 @@ describe('subagent.getApplyStatus — 生效进度快照', () => {  it('透传 S
 
   it('每次调用都现算（不是首帧缓存）：账变一次拉到的就是新值', async () => {
     let pending = 1;
-    const h = makeHandler(() => [{ engine: 'omp-rpc', pending, degraded: false }]);
+    const h = makeHandler(() => [{ engine: 'omp', pending, degraded: false }]);
     expect(((await h.rpc.handle(SUBAGENT_APPLY_RPC, {}, ctx)) as { statuses: SubagentApplyStatus[] }).statuses[0]!.pending).toBe(1);
     pending = 0;
     expect(((await h.rpc.handle(SUBAGENT_APPLY_RPC, {}, ctx)) as { statuses: SubagentApplyStatus[] }).statuses[0]!.pending).toBe(0);

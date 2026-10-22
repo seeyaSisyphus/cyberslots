@@ -601,7 +601,7 @@ export default function SettingsView(): JSX.Element | null {
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[20px] bg-bg shadow-sm">
         {/* overflow-anchor:none — 引擎卡片「模型展示」列表向下展开时，Chromium 滚动
             锚定可能选中展开区下方的元素做补偿（scrollTop 上调），把鼠标点击的
-            provider 组头往上推（opencode 卡实测、omp-rpc 卡因锚点落点不同无此现象）。
+            provider 组头往上推（opencode 卡实测、omp 卡因锚点落点不同无此现象）。
             关掉锚定后展开只向下生长，点击行位置稳定。 */}
         <FadeScroll
           from="main"
@@ -3200,8 +3200,8 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
         return { installed: snap.kimi.exists, version: snap.kimi.version };
       case 'opencode':
         return { installed: snap.opencode.installed, version: snap.opencode.version };
-      case 'omp-rpc':
-        return { installed: snap['omp-rpc'].installed, version: snap['omp-rpc'].version };
+      case 'omp':
+        return { installed: snap['omp'].installed, version: snap['omp'].version };
       case 'antigravity':
         return { installed: snap.antigravity.installed, version: snap.antigravity.version };
       case 'claude':
@@ -3324,8 +3324,8 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
     setReloadBusy(true);
     // 显式点击刷新 → force 跳过主进程短 TTL 缓存，确保改完配置立刻可见。
     const jobs: Promise<unknown>[] = [refreshEngineConfigs(true).then(setSnap)];
-    // omp-rpc 使用 oh-my-pi 的 `omp models --json` 目录 → 同一次强制重拉。
-    if (forceCatalog && engine === 'omp-rpc') jobs.push(loadOmpCatalog(true));
+    // omp 使用 oh-my-pi 的 `omp models --json` 目录 → 同一次强制重拉。
+    if (forceCatalog && engine === 'omp') jobs.push(loadOmpCatalog(true));
     if (forceCatalog && engine === 'opencode') jobs.push(loadOpencodeCatalog(true));
     if (forceCatalog && engine === 'dsh') jobs.push(loadDshCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
@@ -3373,7 +3373,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
           {engine === 'codex' && <CodexConfigCard snap={snap.codex} />}
           {engine === 'kimi' && <KimiConfigCard snap={snap.kimi} />}
           {engine === 'opencode' && <OpencodeConfigCard snap={snap.opencode} />}
-          {engine === 'omp-rpc' && <OmpConfigCard snap={snap['omp-rpc']} />}
+          {engine === 'omp' && <OmpConfigCard snap={snap['omp']} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
           {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
         </>
@@ -3390,7 +3390,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
  * 「系统提示词注入方式」说明的 i18n key —— **与主进程真注入面逐引擎对齐**
  * （真源 `src/main/engine/systemPromptSeed.ts` 的 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`）：
  *   · codex 走 developer 消息（`-c developer_instructions`）；
- *   · claude / omp-rpc 真追加 `--append-system-prompt`；
+ *   · claude / omp 真追加 `--append-system-prompt`；
  *   · kimi / opencode / **dsh** 无真注入面 → 随首条用户消息（contextSeed）。
  *
  * 尾支（`engineSystemPromptAppend` = 「真追加」）**只对确有此面的引擎成立**：dsh 曾落到
@@ -3693,14 +3693,14 @@ function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): JSX.Ele
   );
 }
 
-/** omp-rpc (Oh My Pi RPC) 区块 — 无 provider 管理，凭据/模型完全委托 oh-my-pi
+/** omp (Oh My Pi) 区块 — 无 provider 管理，凭据/模型完全委托 oh-my-pi
  *  自身（~/.omp，终端运行 `omp` 登录）。展示安装/版本（pin 基线 17.1.8，越线提示
  *  契约风险）与目录加载；并常驻两条行为提示：子代理免审批、魔法关键词。 */
 const OMP_PINNED_VERSION = '17.1.8';
 
-/** omp-rpc 配置卡：`~/.omp` 配置与 `omp models --json` 目录。
+/** omp 配置卡：`~/.omp` 配置与 `omp models --json` 目录。
  *
- *  导出供单测（`SettingsView.ompRpcVisibility.test.tsx`）。 */
+ *  导出供单测（`SettingsView.ompVisibility.test.tsx`）。 */
 export function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
   const t = useT();
   const catalog = useChatStore((s) => s.ompCatalog);
@@ -3719,7 +3719,7 @@ export function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Elemen
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
-        <span className="text-[13px] font-semibold">{ENGINE_LABELS['omp-rpc']}</span>
+        <span className="text-[13px] font-semibold">{ENGINE_LABELS['omp']}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={snap.configPath}>
           {snap.configPath ?? ''}
         </span>
@@ -4619,13 +4619,13 @@ function OpencodeModelVisibility({ catalog }: { catalog: OpencodeCatalog }): JSX
   );
 }
 
-/** omp-rpc 的模型展示管理 — 与 opencode 同款 UI；黑名单为 `ompRpcHiddenModels`。
+/** omp 的模型展示管理 — 与 opencode 同款 UI；黑名单为 `ompHiddenModels`。
  *  只影响本程序内的选择器/赛马配置，不限制引擎实际可用模型。
  *
  *  导出供单测。 */
 export function OmpModelVisibility({ catalog }: { catalog: OmpCatalog }): JSX.Element {
   const t = useT();
-  const hiddenList = useChatStore((s) => s.settings?.ompRpcHiddenModels);
+  const hiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const rows = useMemo(
     () =>
@@ -4642,8 +4642,8 @@ export function OmpModelVisibility({ catalog }: { catalog: OmpCatalog }): JSX.El
     <ModelVisibility
       rows={rows}
       hiddenList={hiddenList}
-      hint={t('ompRpcHideHint')}
-      onPersist={(delta) => void saveSettings({ ompRpcHiddenModelsDelta: delta })}
+      hint={t('ompHideHint')}
+      onPersist={(delta) => void saveSettings({ ompHiddenModelsDelta: delta })}
     />
   );
 }

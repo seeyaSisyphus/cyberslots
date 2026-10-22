@@ -402,9 +402,9 @@ function titleOf(entry: SubagentTranscriptEntry): string {
 }
 
 /**
- * 历史 omp-rpc 子代理转录的**显示层自愈**：剥掉混进正文里的工具入参 JSON。
+ * 历史 omp 子代理转录的**显示层自愈**：剥掉混进正文里的工具入参 JSON。
  *
- * 2026-10-18 报障：`OmpRpcAdapter` 曾把 `assistantMessageEvent.toolcall_delta`
+ * 2026-10-18 报障：`OmpAdapter` 曾把 `assistantMessageEvent.toolcall_delta`
  * （工具入参 JSON 的流式分片）当正文喂进转录，于是每个工具行前都夹一段
  * `{"command":…,"cwd":…,"i":…}`。适配器已修（只认 `text_delta`/`thinking_delta`），
  * 但**已落库的旧条目**仍带着这些分片，且 journal 会原样重放 —— 这里在还原
@@ -529,7 +529,7 @@ export function stripToolCallArgEcho(text: string): string {
 }
 
 /**
- * 旧 omp-rpc 工具条目的**显示层还原**（2026-10-19 前落库的数据）。
+ * 旧 omp 工具条目的**显示层还原**（2026-10-19 前落库的数据）。
  *
  * 旧适配器建转录条目时不写 `toolName`/`toolKind`：`text` 只有工具名（`bash`/`read`），
  * 展示目标埋在 `input` 的入参 JSON 里。这里按同一份 `ompTool*` 映射无损还原，避免
@@ -592,7 +592,7 @@ export function buildTranscriptMessages(
       case 'think': {
         const kind = e.kind === 'think' ? 'thinking' : 'text';
         const raw = e.text ?? '';
-        // 旧 omp-rpc 把工具入参 JSON 分片当正文灌进转录（2026-10-19 收口）：
+        // 旧 omp 把工具入参 JSON 分片当正文灌进转录（2026-10-19 收口）：
         // 显示层按结构剥除，已落库的条目同样恢复干净（数据层不动，journal 重放安全）。
         const text = e.kind === 'text' ? stripToolCallArgEcho(raw) : raw;
         if (!text.trim()) continue; // 纯 echo / 空条目：不产出空气泡
@@ -615,7 +615,7 @@ export function buildTranscriptMessages(
       case 'tool_call': {
         const id = `st-${e.seq}`;
         if (e.toolCallId) toolAt.set(e.toolCallId, out.length);
-        // 旧 omp-rpc 条目没有 toolName/toolKind：从 `input` 的入参 JSON 无损还原，
+        // 旧 omp 条目没有 toolName/toolKind：从 `input` 的入参 JSON 无损还原，
         // 历史卡也能出命令/路径/pattern 与正确动词（见 legacyOmpToolCall）。
         const legacy = legacyOmpToolCall(e);
         // 执行中增量输出（streaming）不等于终态：引擎先推 partial output，终态由

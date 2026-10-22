@@ -19,13 +19,12 @@ import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
-import { ENGINE_LABELS } from '@shared/types';
+import { engineDisplayLabel } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
 
-/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `ENGINE_LABELS`（本文件原持一份
- *  与真源不一致的精简拷贝，见 SessionPage 同款注释）。 */
-const ENGINE_LABEL_MAP = ENGINE_LABELS as Record<string, string>;
+/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `engineDisplayLabel`
+ *  （别名安全：宿主仍是旧版时 `omp-rpc` 也显示为「Oh My Pi」）。 */
 
 export type ModelSortKey = 'cost' | 'requests' | 'fresh' | 'input' | 'output' | 'cacheRate' | 'model';
 
@@ -341,7 +340,7 @@ export default function UsageStatsTab(): JSX.Element {
               style={chipCls(engine === e)}
             >
               <EngineIcon engine={e} size={12} className="shrink-0" />
-              <span>{ENGINE_LABEL_MAP[e] ?? e}</span>
+              <span>{engineDisplayLabel(e)}</span>
             </button>
           ))}
         </div>

@@ -169,7 +169,7 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     const src = SRC();
     const msgs = [userMsg('u1', 1), textMsg('a1', 1)];
     const existing = `${serializeHistory(msgs)}\n\n隔离注记`;
-    const meta = metaOf('s2', 'omp-rpc', {
+    const meta = metaOf('s2', 'omp', {
       cwd: src,
       engineSessionId: 'old-omp-id',
       engineSessionCwd: WT(),

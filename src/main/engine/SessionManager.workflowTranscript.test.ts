@@ -80,7 +80,7 @@ function makeSM(): SessionManager {
 function metaOf(id: string, parentSessionFile: string): SessionMeta {
   return {
     id,
-    engine: 'omp-rpc',
+    engine: 'omp',
     title: id,
     cwd: state.dir,
     chatMode: 'chat',
@@ -181,6 +181,25 @@ describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
     expect(r.entries.map((e) => e.kind)).toEqual(['text', 'tool_call', 'tool_result']);
     expect(r.entries[1]).toMatchObject({ toolName: 'bash', toolKind: 'execute', text: 'npm test' });
     expect(r.nextByte).toBeGreaterThan(0);
+  });
+
+  it('旧批量卡非主成员：从主成员 sessionFile 同目录派生 <agentId>.jsonl', async () => {
+    const sm = makeSM();
+    const parent = join(state.dir, 'parent.jsonl');
+    writeFileSync(parent, '');
+    const subA = join(state.dir, 'SubA.jsonl');
+    const subB = join(state.dir, 'SubB.jsonl');
+    writeSession(subA, [USER, ASSISTANT]);
+    writeSession(subB, [USER, ASSISTANT, TOOL_RESULT]);
+    injectSession(sm, metaOf('s1', parent), {});
+    // 旧版批量卡：只存主成员 sessionFile；请求非主成员 SubB。
+    appendCard(sm, taskCard(subA, { transcriptIds: ['SubA', 'SubB'] }));
+
+    const r = await sm.workflowAgentTranscript('s1', 'm1', 'SubB');
+    expect(r.source).toBe('file');
+    expect(r.entries.map((e) => e.kind)).toEqual(['text', 'tool_call', 'tool_result']);
+    // 非主成员的任务书必须来自其自己的转写文件，而不是卡级 last-writer（CARD_PROMPT）。
+    expect(r.taskPrompt).toBe('TASK_PROMPT');
   });
 
   it('同一 key 并发调用串行化：缓存不重复追加', async () => {

@@ -1,7 +1,7 @@
 /**
- * ompRpc 审批 title 解析单测。
+ * omp 审批 title 解析单测。
  *
- * 帧样本**逐字取自 12 号探针真机原文**（`.dev/omp-rpc-onboard/12-probe-cwd-approval.md`
+ * 帧样本**逐字取自 12 号探针真机原文**（`.dev/omp-onboard/12-probe-cwd-approval.md`
  * §二 表格 + `raw/12/12-approval-titles.jsonl`），不是照抄 Paseo 单测。
  * 钉住的契约：
  *   · `Allow tool: bash|edit|write` 三类正文的解析（含 `Reason:` / `Origin:` 前置行）；
@@ -21,7 +21,7 @@ import {
   parseToolApprovalTitle,
 } from './approvalTitle';
 
-describe('ompRpc 审批 title 解析', () => {
+describe('omp 审批 title 解析', () => {
   it('bash：Command: 起至末尾（含多行命令），正文与 args 同步', () => {
     const title = 'Allow tool: bash\nCommand: echo title-probe';
     expect(parseToolApprovalTitle(title)).toEqual({

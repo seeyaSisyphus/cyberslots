@@ -75,10 +75,10 @@ function toNameValuePairs(dict: Record<string, string>): Array<{ name: string; v
  *
  *  消费面两处（形状同源，直接复用同一投影，禁各写一份）：
  *   · ACP 引擎（kimi）：`newSession.mcpServers` 字段；
- *   · omp-rpc：**host tools 桥**（`set_host_tools`）—— RPC 面没有 mcpServers 字段，
+ *   · omp：**host tools 桥**（`set_host_tools`）—— RPC 面没有 mcpServers 字段，
  *     但 server 规格形状逐字相同（stdio: name/command/args/env[{name,value}]，
  *     http/sse: name/url/headers[{name,value}]），故同一函数投影后交给桥。 */
-export function registryAcpServers(entries: McpServerEntry[], engine: 'kimi' | 'omp-rpc'): McpServer[] {
+export function registryAcpServers(entries: McpServerEntry[], engine: 'kimi' | 'omp'): McpServer[] {
   const out: McpServer[] = [];
   for (const entry of entries) {
     if (entry.builtin || entry.engines[engine] !== true) continue;

@@ -150,7 +150,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
     installApi({
       versions: [
         base({
-          engine: 'omp-rpc',
+          engine: 'omp',
           state: 'delegated',
           channel: 'native',
           current: '18.2.8',
@@ -186,14 +186,14 @@ describe('EngineCliVersionSection：状态呈现', () => {
     // 未确认前不得调用（破坏性操作绝不误放行）。
     expect(updateMock).not.toHaveBeenCalled();
     await clickText('确认升级');
-    expect(updateMock).toHaveBeenCalledWith('omp-rpc');
+    expect(updateMock).toHaveBeenCalledWith('omp');
   });
 
   it('delegated PATH 无锚点时，目标位置显示 PATH 解析说明（不是「—」）', async () => {
     installApi({
       versions: [
         base({
-          engine: 'omp-rpc',
+          engine: 'omp',
           state: 'delegated',
           channel: 'path',
           current: '18.2.8',
@@ -345,19 +345,19 @@ describe('EngineCliVersionSection：升级交互', () => {
   it('重算后发现已最新（not-outdated）→ 中性收口，不挂红色失败卡', async () => {
     updateMock.mockResolvedValueOnce({
       ok: false,
-      engine: 'omp-rpc',
+      engine: 'omp',
       code: 'not-outdated',
       message: '该引擎已是最新版本',
     });
     installApi({
-      versions: [base({ engine: 'omp-rpc', state: 'delegated', channel: 'native', current: '18.2.8' })],
+      versions: [base({ engine: 'omp', state: 'delegated', channel: 'native', current: '18.2.8' })],
       updating: [],
       queued: [],
     });
     await renderSection();
     await clickText('检查并更新');
     await clickText('确认升级');
-    expect(updateMock).toHaveBeenCalledWith('omp-rpc');
+    expect(updateMock).toHaveBeenCalledWith('omp');
     const text = container.textContent ?? '';
     expect(text).not.toContain('升级失败');
   });

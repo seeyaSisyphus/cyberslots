@@ -1,5 +1,5 @@
 /**
- * subagentUsage — 「Oh My Pi RPC」引擎（`omp-rpc`）的**子代理用量采集**（唯一实现）。
+ * subagentUsage — 「Oh My Pi」引擎（`omp`）的**子代理用量采集**（唯一实现）。
  *
  * ## 为什么走转写文件，而不是 `progress.tokens`
  *
@@ -37,7 +37,7 @@
 import { statSafe, readRange, SubagentGenClock, type SubagentUsageSample } from '../ompShared/subagentUsage';
 
 /** 一次采集的产出：token 增量样本 + 同批次生成活跃时长增量（ms）。 */
-export interface OmpRpcSubagentHarvest {
+export interface OmpSubagentHarvest {
   samples: SubagentUsageSample[];
   durationMs: number;
 }
@@ -56,7 +56,7 @@ interface FileState {
  * 生命周期：`begin()` 记实例起始时刻 → 每次子代理帧带出 `sessionFile` 时
  * `observe(file)` 登记 → 结算 / 快照点 `harvest()` 取增量 → `clear()` 随适配器销毁。
  */
-export class OmpRpcSubagentUsage {
+export class OmpSubagentUsage {
   private readonly files = new Map<string, FileState>();
   private startedAt = 0;
 
@@ -85,7 +85,7 @@ export class OmpRpcSubagentUsage {
   }
 
   /** 采集增量（幂等推进 offset；无新增返回空批次）。 */
-  harvest(): OmpRpcSubagentHarvest {
+  harvest(): OmpSubagentHarvest {
     const samples: SubagentUsageSample[] = [];
     let durationMs = 0;
     for (const [path, state] of this.files) {

@@ -114,7 +114,7 @@ const seedError = (sm: SessionManager, sessionId: string, turnId: number, messag
 describe('SessionManager 回合自动重试状态机', () => {
   it('可重试错误回合起链：waiting、attempt=1、记住失败回合与文案', () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
@@ -124,7 +124,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
   it('产出点可指定纠正提示与更小的重试上限（伪工具转录只值得再试一次）', () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     turnErrorOf(sm).set('s1', {
       turnId: 1,
       source: 'provider',
@@ -148,7 +148,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
   it('fireTurnRetry 把纠正提示发给引擎，用户气泡只用本地化短标签', async () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
     turnErrorOf(sm).set('s1', {
       turnId: 1,
@@ -177,7 +177,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
   it('waiting 期无关错误回合不推进链（attempt/文案/相位原样）', () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
@@ -191,7 +191,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
   it('waiting 期无关正常收尾不误判 recovered（链保留待点火）', () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
@@ -203,7 +203,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
   it('running 期本链回合错误推进：attempt 递增并回到 waiting', () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
@@ -219,7 +219,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
   it('running 期无关回合错误不推进链', () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
@@ -235,7 +235,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
   it('不可重试错误（auth）不起链', () => {
     const sm = makeSM();
-    injectSession(sm, 's1', 'omp-rpc');
+    injectSession(sm, 's1', 'omp');
     seedError(sm, 's1', 1, '401 Unauthorized');
     endTurn(sm, 's1', 1, 'error');
 

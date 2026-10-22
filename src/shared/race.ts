@@ -316,10 +316,10 @@ export interface RaceRoleMode {
  * 选 dsh（2026-09-30，桌面 + 手机同步；模式附翼仍仅 Builder 渲染），此处按同口径
  * 兜底即可。
  *
- * **omp-rpc 与 kimi 同组**（用户裁决 ⑤：`PLAN_MODE_SUPPORT['omp-rpc'] = false`）：
+ * **omp 与 kimi 同组**（用户裁决 ⑤：`PLAN_MODE_SUPPORT['omp'] = false`）：
  * 引擎级无 plan 通道，`planMode:true` 是命令未注册的死路径 —— 只读角色必须
  * 强制 `auto` + `planMode:false`，只读约束靠 READONLY_GUARD 护栏（与 kimi 同性质，
- * 无引擎强制）。配套：`RaceOrchestrator.needsGuard` 必须同时具名收 `omp-rpc`，
+ * 无引擎强制）。配套：`RaceOrchestrator.needsGuard` 必须同时具名收 `omp`，
  * **两者同口径**（只加一处 = 只读角色既不进 plan 也不挂护栏）。
  *
  * 2026-09-25 修订：原注释的理由「minimal preset 的持久 shell 在只读沙箱下到不了
@@ -327,7 +327,7 @@ export interface RaceRoleMode {
  *（非持久 tool-bash，见 resolveRoleMode）。
  */
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
-  return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh' || engine === 'omp-rpc'
+  return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh' || engine === 'omp'
     ? { permissionMode: 'auto', planMode: false }
     : { permissionMode: 'default', planMode: true };
 }
@@ -353,7 +353,7 @@ export function resolveRoleMode(role: RaceRole, cfg: RaceRoleConfig): RaceRoleMo
  *  dsh `session/create` 报错，而赛马无人值守、spawn 失败即阶段错误（无人工介入
  *  路径）—— 宁可用错档也不能建不出会话。UI 只提供这两档。 */
 function resolveRoleAgentPreset(role: RaceRole, cfg: RaceRoleConfig): string | undefined {
-  // preset 轴**仅 dsh 有**：其余引擎（含 omp-rpc —— 它没有 plan 模式，
+  // preset 轴**仅 dsh 有**：其余引擎（含 omp —— 它没有 plan 模式，
   // 同样没有 dsh 那种可选的 agent preset 轴）恒返回 undefined。
   if (cfg.engine !== 'dsh') return undefined;
   if (role !== 'builder') return 'standard';

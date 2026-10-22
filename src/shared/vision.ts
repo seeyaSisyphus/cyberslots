@@ -38,7 +38,7 @@ export const DEFAULT_VISION_PROMPT = [
   '4. 无关装饰（logo、广告、水印、留白）一句话带过即可。',
 ].join('\n');
 
-/** 默认引擎目标：codex / claude / omp-rpc / dsh（antigravity 无注入面不纳入；
+/** 默认引擎目标：codex / claude / omp / dsh（antigravity 无注入面不纳入；
  *  kimi/opencode 用户可按需添加；dsh 的 DeepSeek 模型为纯文本，图片一律转写）。
  *  空模型名单 = 不生效（不选就是没有，而非全部模型）—— 默认条目只是占位行，
  *  用户须从目录勾选后才生效。 */
@@ -46,7 +46,7 @@ export function defaultVisionTargets(): VisionTarget[] {
   return [
     { engine: 'codex', models: [], onError: 'note' },
     { engine: 'claude', models: [], onError: 'note' },
-    { engine: 'omp-rpc', models: [], onError: 'note' },
+    { engine: 'omp', models: [], onError: 'note' },
     { engine: 'dsh', models: [], onError: 'note' },
   ];
 }

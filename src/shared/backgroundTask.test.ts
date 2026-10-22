@@ -11,7 +11,7 @@ import {
 
 function task(overrides: Partial<BackgroundTaskView> & Pick<BackgroundTaskView, 'id'>): BackgroundTaskView {
   return {
-    engine: 'omp-rpc',
+    engine: 'omp',
     kind: 'job',
     status: 'running',
     title: `task-${overrides.id}`,

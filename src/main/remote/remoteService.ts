@@ -66,8 +66,8 @@ import { PairingManager } from './pairingManager';
 import { RelayLeg, type RelayLegCallbacks } from './relayLeg';
 import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
+import { toSessionSummary, pickQueueAttachmentFields } from './settingsProjection';
 import { RpcHandler, MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
-import { toSessionSummary } from './settingsProjection';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { TerminalService } from '../terminal/TerminalService';
@@ -1347,7 +1347,7 @@ export class RemoteService {
   }
 
   /** 完整视图：优先级 = 事件喂的缓存 > SessionManager 快照 > meta 兜底。
-   *  models.available 过滤设置页隐藏黑名单（opencode/omp/omp-rpc/antigravity，同桌面
+   *  models.available 过滤设置页隐藏黑名单（opencode/omp/antigravity，同桌面
    *  渲染层选择器口径；当前模型始终保留）。thinking 另有目录兜底。 */
   buildRuntimeView(meta: SessionMeta): SessionRuntimeView {
     let c = this.runtimeCache.get(meta.id) ?? {};
@@ -1489,12 +1489,12 @@ export class RemoteService {
     const hidden =
       meta.engine === 'antigravity'
         ? (s.antigravityHiddenModels ?? [])
-        : meta.engine === 'omp-rpc'
-          ? (s.ompRpcHiddenModels ?? [])
+        : meta.engine === 'omp'
+          ? (s.ompHiddenModels ?? [])
           : meta.engine === 'opencode'
             ? (s.opencodeHiddenModels ?? [])
             : [];
-    // `omp-rpc` 的黑名单是 `ompRpcHiddenModels`。桌面 `Composer`/`modelCatalogs`/
+    // `omp` 的黑名单是 `ompHiddenModels`。桌面 `Composer`/`modelCatalogs`/
     // `rpcHandler` 目录段同口径。
     if (hidden.length === 0) return available;
     return available.filter((m) => m === meta.modelId || !hidden.includes(m));
@@ -1514,7 +1514,7 @@ export class RemoteService {
         efforts = CLAUDE_EFFORTS;
         defaultEffort = 'max';
         break;
-      case 'omp-rpc':
+      case 'omp':
         // 档位值域来自模型目录 thinking[]；目录未水合时回落基础两档。
         efforts = fb?.efforts?.length ? fb.efforts : OMP_BASE_EFFORTS;
         defaultEffort = fb?.defaultEffort ?? efforts[efforts.length - 1];
@@ -1798,7 +1798,7 @@ export class RemoteService {
         .map((it) => ({
           id: it.id,
           text: it.text,
-          imageCount: typeof it.imageCount === 'number' ? it.imageCount : undefined,
+          ...pickQueueAttachmentFields(it),
           steering: it.steering === true ? true : undefined,
           goal: it.goal === true ? true : undefined,
         }));
@@ -1828,7 +1828,7 @@ export class RemoteService {
         // 用同一个上限兜底即「凡被接收的就一定完整回传」，绝不在投影里再砍一刀
         // （旧口径 200_000 会把已收下的长消息截成半截回显）。
         text: it.text.slice(0, MAX_SEND_TEXT_CHARS),
-        imageCount: typeof it.imageCount === 'number' ? it.imageCount : undefined,
+        ...pickQueueAttachmentFields(it),
         goal: it.goal === true ? true : undefined,
       },
     });

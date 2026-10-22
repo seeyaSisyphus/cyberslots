@@ -8,7 +8,7 @@
  *  ② 生成活跃时长（契约 412）：相邻用量行区间 ≤ 阈值计入、超阈值 gap 剔除、
  *     时钟回退跳过且锚点不前进；非用量行只作 span 回退池。
  *
- * 采集策略（增量游标 / 防双计）的测试在 omp-rpc 侧（`ompRpc/subagentUsage.test.ts`）。
+ * 采集策略（增量游标 / 防双计）的测试在 omp 侧（`omp/subagentUsage.test.ts`）。
  * 全部用临时目录 + 真实 JSONL 行（形状取自本机真实 store，不 mock 文件系统）。
  */
 import { mkdtemp, rm } from 'node:fs/promises';

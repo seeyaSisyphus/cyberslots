@@ -19,11 +19,11 @@ import type { EngineId, SessionMeta } from '@shared/types';
 import { isSameWorkspacePath } from '../workspace/workspacePaths';
 
 /** 会话存储按 cwd 绑死的引擎集合（实证名单与反例证据见文件头）。
- *  omp-rpc 与 omp 同按 cwd 分目录落盘（会话目录 = `~/.omp/agent/sessions/<编码 cwd>/…`），
+ *  omp 按 cwd 分目录落盘（会话目录 = `~/.omp/agent/sessions/<编码 cwd>/…`），
  *  换目录后 `--session <旧路径>` 虽仍可精确恢复，但会话的**工作区归属**已与 meta.cwd
- *  失配（同 omp 的失败形态：目录级元数据/工件定位按新 cwd 求值而落空）——按同口径跳过
+ *  失配（目录级元数据/工件定位按新 cwd 求值而落空）——按同口径跳过
  *  resume 直接新建，历史由 contextSeed 重播兜底。 */
-export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp-rpc', 'opencode']);
+export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp', 'opencode']);
 
 /**
  * 是否应跳过本次 resume：cwd 绑死引擎 + 有恢复目标 + 锚点 cwd 与当前 cwd

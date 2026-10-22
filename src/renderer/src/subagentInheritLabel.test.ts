@@ -25,16 +25,16 @@ const t = (key: string, params?: Record<string, string | number>): string =>
   params ? key + ':' + JSON.stringify(params) : key;
 
 describe('subagentInheritLabel', () => {
-  it('omp-rpc 非跟随角色点名其真实档位', () => {
-    expect(subagentInheritLabel(t, 'omp-rpc', 'scout')).toContain('@smol');
-    expect(subagentInheritLabel(t, 'omp-rpc', 'sonic')).toContain('@smol');
-    expect(subagentInheritLabel(t, 'omp-rpc', 'reviewer')).toContain('@slow');
+  it('omp 非跟随角色点名其真实档位', () => {
+    expect(subagentInheritLabel(t, 'omp', 'scout')).toContain('@smol');
+    expect(subagentInheritLabel(t, 'omp', 'sonic')).toContain('@smol');
+    expect(subagentInheritLabel(t, 'omp', 'reviewer')).toContain('@slow');
   });
 
   it('真跟随主模型的角色不虚构档位', () => {
     // task frontmatter = `@task`、security-reviewer 无 frontmatter —— 二者跟随当前主模型。
-    expect(subagentInheritLabel(t, 'omp-rpc', 'task')).toBe('subagentFollowMain');
-    expect(subagentInheritLabel(t, 'omp-rpc', 'security-reviewer')).toBe('subagentFollowMain');
+    expect(subagentInheritLabel(t, 'omp', 'task')).toBe('subagentFollowMain');
+    expect(subagentInheritLabel(t, 'omp', 'security-reviewer')).toBe('subagentFollowMain');
   });
 
   it('无档位表的引擎一律回落到通用标签', () => {
@@ -44,7 +44,7 @@ describe('subagentInheritLabel', () => {
   });
 
   it('档位表只登记真正落别名的角色（task/security-reviewer 不得入表）', () => {
-    const omp = BUILTIN_ROLE_INHERIT_PATTERN['omp-rpc'] ?? {};
+    const omp = BUILTIN_ROLE_INHERIT_PATTERN['omp'] ?? {};
     expect(Object.keys(omp).sort()).toEqual(['reviewer', 'scout', 'sonic']);
   });
 });

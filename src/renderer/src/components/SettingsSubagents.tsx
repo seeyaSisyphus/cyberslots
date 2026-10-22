@@ -33,8 +33,8 @@ function hiddenModelSet(engine: EngineId, settings: AppSettings | null | undefin
   const list =
     engine === 'opencode'
       ? settings?.opencodeHiddenModels
-      : engine === 'omp-rpc'
-        ? settings?.ompRpcHiddenModels
+      : engine === 'omp'
+        ? settings?.ompHiddenModels
         : undefined;
   return new Set(list ?? []);
 }
@@ -52,8 +52,8 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   useEffect(() => {
     if (engine === 'opencode') void loadOpencodeCatalog();
-    // omp-rpc 使用 oh-my-pi 的 omp 目录 → 一并预拉（角色模型选项的来源）。
-    if (engine === 'omp-rpc') void loadOmpCatalog();
+    // omp 使用 oh-my-pi 的 omp 目录 → 一并预拉（角色模型选项的来源）。
+    if (engine === 'omp') void loadOmpCatalog();
   }, [engine, loadOpencodeCatalog, loadOmpCatalog]);
   const roles = settings?.subagentRoles?.[engine] ?? [];
   const evidence = useChatStore((s) => s.subagentApplyEvidence?.[engine]);
@@ -100,7 +100,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
         </span>
       </div>
       <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('subagentRoleSettingsHint')}</p>
-      {(engine === 'omp-rpc') && <p className="mb-3 text-[10.5px] leading-4 text-warn">{t('ompSubagentRoleHint')}</p>}
+      {(engine === 'omp') && <p className="mb-3 text-[10.5px] leading-4 text-warn">{t('ompSubagentRoleHint')}</p>}
       <EngineBuiltinAgentsBlock engine={engine} />
       {/* 下发证据档：ack = 引擎回执（确认生效），assumed = 未回执/被拒（按投递处理）。
           没有档位就不渲染（未下发过 vs 引擎不支持回执，不编造）。 */}
@@ -207,7 +207,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
           roles={roles}
           engine={engine}
           // 尾支 `['inherit']` 是**不可达兜底**：本卡只由 SettingsView 对
-          // claude/opencode/codex/omp-rpc 渲染（kimi 走 KimiSubagentCard，dsh/agy 无此卡），
+          // claude/opencode/codex/omp 渲染（kimi 走 KimiSubagentCard，dsh/agy 无此卡），
           // 故它不会被别的引擎走到。新引擎若接入本卡，**必须显式具名**加一支 ——
           // 落尾支等于「只给跟随主模型」（门禁的 fallback.settingsSubagents 面盯这条）。
           modelOptions={subagentModelOptions(
@@ -217,7 +217,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
                 ? ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)]
                 : engine === 'codex'
                   ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)]
-                  : engine === 'omp-rpc'
+                  : engine === 'omp'
                     ? ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)]
                     : ['inherit'],
             hidden,
@@ -434,11 +434,11 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
         </span>
       </div>
       <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('builtinSubagentHint')}</p>
-      {/* omp-rpc 专属：@smol/@slow 档位语义，别的引擎不适用（勿无条件渲染）。 */}
-      {(engine === 'omp-rpc') && (
+      {/* omp 专属：@smol/@slow 档位语义，别的引擎不适用（勿无条件渲染）。 */}
+      {(engine === 'omp') && (
         <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('builtinSubagentOmpHint')}</p>
       )}
-      {/* 引擎级作用域警示：仅 scope='global' 的引擎（opencode）渲染 —— codex/omp-rpc 是
+      {/* 引擎级作用域警示：仅 scope='global' 的引擎（opencode）渲染 —— codex/omp 是
           会话作用域，改动只影响本对话，文案不适用。 */}
       {subagentCapability(engine)?.scope === 'global' && (
         <p className="mb-3 text-[11px] leading-5 text-warn">

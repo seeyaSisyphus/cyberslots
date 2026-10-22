@@ -1,5 +1,5 @@
 /**
- * ompCodec — 跨引擎交接「原生格式 codec」v3（oh-my-pi / omp-rpc 目标，第三个原生迁移引擎）。
+ * ompCodec — 跨引擎交接「原生格式 codec」v3（oh-my-pi / omp 目标，第三个原生迁移引擎）。
  *
  * 背景与 claudeCodec / codexCodec 同一诉求：切引擎不再把历史压成一段纯文本种子，
  * 而是合成**目标引擎自己的会话文件**，让引擎把历史当自己的真回合读。
@@ -695,7 +695,7 @@ export function materializeOmpTranscript(artifact: string, ctx: OmpCodecContext)
 }
 
 /**
- * `NativeCodec` 的 oh-my-pi（omp-rpc）实现。
+ * `NativeCodec` 的 oh-my-pi（omp）实现。
  *
  * 能力边界（`capability.note` 同步声明）：文件级产物；真 toolCall/toolResult 块
  * 配对（**结构保真度部分证实**：块确实进了上下文（探针暗号回忆 PASS），但引擎是否
@@ -704,7 +704,7 @@ export function materializeOmpTranscript(artifact: string, ctx: OmpCodecContext)
  * 退化为路径文本的那部分仍照实披露；title/model_change/thinking_level_change 不写。
  */
 export const ompNativeCodec: NativeCodec = {
-  engine: 'omp-rpc',
+  engine: 'omp',
   capability: {
     images: true,
     toolTurns: true,

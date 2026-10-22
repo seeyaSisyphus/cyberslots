@@ -1,5 +1,5 @@
 /**
- * sessionCwdBinding 纯函数测试 —— cwd 绑死引擎（dsh/omp-rpc）的 resume 跳过判定：
+ * sessionCwdBinding 纯函数测试 —— cwd 绑死引擎（dsh/omp）的 resume 跳过判定：
  * 锚点（engineSessionCwd）与当前 cwd 失配才跳过；同 cwd / 无锚点（旧数据不证否）
  * / 非绑死引擎 / 无恢复目标 一律维持原 resume 尝试。
  */
@@ -9,9 +9,9 @@ import { describe, expect, it } from 'vitest';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 
 describe('sessionCwdBinding.cwdBoundResumeBlocked', () => {
-  it('dsh/omp-rpc/opencode 锚点与 cwd 失配 → 跳过 resume', () => {
+  it('dsh/omp/opencode 锚点与 cwd 失配 → 跳过 resume', () => {
     expect(cwdBoundResumeBlocked({ engine: 'dsh', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(true);
-    expect(cwdBoundResumeBlocked({ engine: 'omp-rpc', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(true);
+    expect(cwdBoundResumeBlocked({ engine: 'omp', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(true);
     expect(cwdBoundResumeBlocked({ engine: 'opencode', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(true);
   });
 
@@ -21,7 +21,7 @@ describe('sessionCwdBinding.cwdBoundResumeBlocked', () => {
     // 其余平台用等价的尾斜杠形态验证去尾归一）。
     const cwdA = process.platform === 'win32' ? 'D:\\src\\' : '/tmp/src/';
     const cwdB = process.platform === 'win32' ? 'd:\\src' : '/tmp/src';
-    expect(cwdBoundResumeBlocked({ engine: 'omp-rpc', cwd: cwdA, engineSessionCwd: cwdB }, 'eid-1')).toBe(false);
+    expect(cwdBoundResumeBlocked({ engine: 'omp', cwd: cwdA, engineSessionCwd: cwdB }, 'eid-1')).toBe(false);
   });
 
   it('无锚点（旧数据/从未建链成功）不证否 → 不跳过', () => {

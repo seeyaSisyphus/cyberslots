@@ -1,13 +1,13 @@
 /**
- * omp-rpc 的 **resume 目标解算**：把「引擎会话 id」翻译成「会话文件绝对路径」。
+ * omp 的 **resume 目标解算**：把「引擎会话 id」翻译成「会话文件绝对路径」。
  *
  * 为什么需要这一层（不是多此一举）：
- *  · omp-rpc 的 engineSessionId 主锚是**会话文件绝对路径**（`--session <path>` 精确恢复
- *    实测成立，见 `OmpRpcAdapter.postSpawnHandshake`）；
+ *  · omp 的 engineSessionId 主锚是**会话文件绝对路径**（`--session <path>` 精确恢复
+ *    实测成立，见 `OmpAdapter.postSpawnHandshake`）；
  *  · 但**原生交接**（换引擎 fork）走的是 `codec` 产出的**引擎会话 id**（UUIDv7）——
  *    `SessionManager.nativeHandover` 先把历史合成为该引擎自己的会话文件（
  *    `<sessionsRoot>/<slug(cwd)>/<stamp>_<id>.jsonl`），再把 **id** 写进
- *    `meta.engineSessionId`；适配器只认路径、`buildOmpRpcArgs` 对不存在的路径不传
+ *    `meta.engineSessionId`；适配器只认路径、`buildOmpArgs` 对不存在的路径不传
  *    `--session` → **会话新建、产物被搁置**。而此刻 contextSeed 已因 `nativeish` 被跳过
  *    → 历史静默丢失（红线 1/9）。故这里在进适配器前把 id 解回它**必然**落在的那个文件。
  *
@@ -34,7 +34,7 @@ import { ompSessionStorage } from '../ompShared/ompHome';
  *    或布局未证实时返回 undefined（不猜）；
  *  · 其余（非 v7 的裸 id 等）→ undefined（交给调用方/引擎自身解析，本层不臆断）。
  */
-export function resolveOmpRpcResumeTarget(
+export function resolveOmpResumeTarget(
   cwd: string,
   resumeSessionId: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
@@ -68,13 +68,13 @@ export function resolveOmpRpcResumeTarget(
  *（文件已被删/布局未证实）即视为**不同会话**，照常走降级补种 —— 宁可多播一遍
  * 也不无声失忆。
  */
-export function sameOmpRpcSessionRef(
+export function sameOmpSessionRef(
   cwd: string,
   a: string,
   b: string,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   if (a === b) return true;
-  const resolved = resolveOmpRpcResumeTarget(cwd, a, env);
+  const resolved = resolveOmpResumeTarget(cwd, a, env);
   return resolved !== undefined && resolved === b;
 }

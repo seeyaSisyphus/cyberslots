@@ -23,7 +23,7 @@ import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { hasSubagentApplyNotice, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import { modelSwitchIsHot } from '@shared/modelSwitchEffect';
 // 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
-import { ENGINE_LABELS, type EngineId as SharedEngineId } from '@shared/types';
+import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
 
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
  *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
@@ -147,7 +147,7 @@ export function ContextRing({
 
 /** 模型显示名 —— 同桌面 modelDisplayLabel 的精简版。
  *  `labels` = 服务端 `runtime.models.labels`（引擎目录 displayName；claude 为别名
- *  映射）。目录型引擎（omp-rpc/opencode/dsh/codex）的展示名只在引擎目录里、手机端不
+ *  映射）。目录型引擎（omp/opencode/dsh/codex）的展示名只在引擎目录里、手机端不
  *  持有目录 —— 不消费这份投影就只能显示原始 slug，用户在目录里改的名字两端不一致。
  *  `opts.short`（输入框触发胶囊等宽度敏感位）：claude 网关映射只显示自定义名，省略「（别名）」。 */
 export function modelDisplayLabel(
@@ -505,8 +505,8 @@ export function EffortPicker({
       .catch(() => onToast(t('failed')));
   };
 
-  // omp-rpc：全名展示（不自截断 provider 前缀）。
-  const allLabels = engine === 'kimi' || engine === 'omp-rpc' || engine === 'claude';
+  // omp：全名展示（不自截断 provider 前缀）。
+  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'claude';
 
   return (
     <>
@@ -653,7 +653,7 @@ export function ModelEffortPicker({
       : subagentsUnified.model
     : `${subagentRows.filter((r) => r.model).length}/${subagentRows.length}`;
   /** 引擎显示名（全局作用域文案里点名用）；未知引擎回落协议原值。 */
-  const engineLabel = engine ? (ENGINE_LABELS as Record<string, string | undefined>)[engine] ?? engine : '';
+  const engineLabel = engine ? engineDisplayLabel(engine) : '';
   /** 角色候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
    *  主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝。判定单一真源在
    *  @shared/subagentCapabilities，与桌面 Composer / SettingsSubagents 同口径。 */
@@ -661,7 +661,7 @@ export function ModelEffortPicker({
     (m) => m !== 'default' && isValidSubagentModel(engine as SharedEngineId | undefined, m),
   );
 
-  /** 「不覆盖」的真实含义：omp-rpc 的 scout/sonic 走 @smol、reviewer 走 @slow，与
+  /** 「不覆盖」的真实含义：omp 的 scout/sonic 走 @smol、reviewer 走 @slow，与
    *  task/其余角色按当前主模型解不同 —— 别名语义与桌面同源（@shared），
    *  这正是「切主模型后子代理仍用旧模型」在 UI 上的解释入口。 */
   const inheritLabel = (slug: string): string => {
@@ -767,8 +767,8 @@ export function ModelEffortPicker({
       .catch(() => onToast(t('failed')));
   };
 
-  // omp-rpc：全名展示（不自截断 provider 前缀）。
-  const allLabels = engine === 'kimi' || engine === 'omp-rpc' || engine === 'claude';
+  // omp：全名展示（不自截断 provider 前缀）。
+  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'claude';
 
   return (
     <>

@@ -21,6 +21,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 
 import type { EngineId, UsageModelSegment } from '@shared/types';
+import { LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { log } from '../log/logger';
 import { writeFileAtomic } from '../util/atomicFile';
 
@@ -230,7 +231,14 @@ export class UsageLedger {
     try {
       if (!existsSync(file)) return [];
       const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
-      return Array.isArray(raw) ? (raw as UsageLedgerEntry[]) : [];
+      if (!Array.isArray(raw)) return [];
+      // 退役引擎 id 归一（`omp-rpc` → `omp`，2026-10-21 正名）：不归一则那批历史行
+      // 在 `usageStats({engine:'omp'})` 里按未知引擎被漏掉。只读侧就地收敛，下次
+      // append 整表回写时自然落盘。
+      for (const entry of raw as UsageLedgerEntry[]) {
+        if ((entry.engine as string) === LEGACY_ENGINE_ID_OMP_RPC) entry.engine = 'omp';
+      }
+      return raw as UsageLedgerEntry[];
     } catch (err) {
       log.warn('session', 'usage ledger read failed, treated as empty', { file }, err);
       return [];

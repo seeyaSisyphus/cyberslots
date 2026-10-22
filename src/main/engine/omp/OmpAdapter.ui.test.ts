@@ -1,8 +1,8 @@
 /**
- * OmpRpcAdapter 交互面（审批 / 提问 / 宿主工具桥）单测。
+ * OmpAdapter 交互面（审批 / 提问 / 宿主工具桥）单测。
  *
  * 框架：**不经真实子进程** —— 直调私有 `handleFrame` 驱动帧流，并把 `transport`
- * 换成记录出站帧的假对象（与 `OmpRpcAdapter.subagent.test.ts` 同一手法）。
+ * 换成记录出站帧的假对象（与 `OmpAdapter.subagent.test.ts` 同一手法）。
  * 帧样本取自 10/11/12 号探针真机原文，字段名逐字保真。
  *
  * 钉住的契约：
@@ -19,7 +19,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 
-import { OmpRpcAdapter } from './OmpRpcAdapter';
+import { OmpAdapter } from './OmpAdapter';
 
 type Json = Record<string, unknown>;
 
@@ -36,13 +36,13 @@ type AdapterInternals = {
 };
 
 function makeAdapter(opts: Json = {}): {
-  adapter: OmpRpcAdapter;
+  adapter: OmpAdapter;
   as: AdapterInternals;
   events: EngineEvent[];
   transport: FakeTransport;
 } {
   const events: EngineEvent[] = [];
-  const adapter = new OmpRpcAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
+  const adapter = new OmpAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
   const transport: FakeTransport = {
     sent: [],
     requests: [],
@@ -68,7 +68,7 @@ const uiResponses = (transport: FakeTransport) =>
 
 // ---------------------------------------------------------------- 审批
 
-describe('OmpRpcAdapter 审批（2 档 Approve/Deny）', () => {
+describe('OmpAdapter 审批（2 档 Approve/Deny）', () => {
   const approvalFrame = (id: string, command: string): Json => ({
     type: 'extension_ui_request',
     id,
@@ -168,7 +168,7 @@ describe('OmpRpcAdapter 审批（2 档 Approve/Deny）', () => {
 
 // ---------------------------------------------------------------- 提问
 
-describe('OmpRpcAdapter 提问', () => {
+describe('OmpAdapter 提问', () => {
   it('提问 select（非审批选项）→ 提问卡，选项原样（含 Other）', () => {
     const { as, events } = makeAdapter();
     as.handleFrame({
@@ -361,7 +361,7 @@ describe('OmpRpcAdapter 提问', () => {
 
 // ---------------------------------------------------------------- 宿主工具
 
-describe('OmpRpcAdapter 宿主工具桥', () => {
+describe('OmpAdapter 宿主工具桥', () => {
   it('无桥时的 host_tool_call → 显式回 isError 结果（不静默悬挂）', async () => {
     const { as, transport } = makeAdapter();
     as.handleFrame({

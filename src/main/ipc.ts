@@ -90,8 +90,8 @@ function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId
       return snap.codex.version;
     case 'opencode':
       return snap.opencode.version;
-    case 'omp-rpc':
-      return snap['omp-rpc'].version;
+    case 'omp':
+      return snap['omp'].version;
     case 'claude':
       return snap.claude.version;
     case 'dsh':
@@ -607,7 +607,7 @@ export function registerIpc(
         kimi: snap.kimi.version,
         codex: snap.codex.version,
         opencode: snap.opencode.version,
-        'omp-rpc': snap['omp-rpc'].version,
+        'omp': snap['omp'].version,
         claude: snap.claude.version,
         dsh: snap.dsh?.version,
         antigravity: snap.antigravity.version,

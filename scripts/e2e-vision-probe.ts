@@ -3,7 +3,7 @@
  *
  * 覆盖（真实 MiniMax 转写 + 各引擎真实 modelId 触发行为）：
  *  1. 视觉模型真实转写一张测试图（识图质量）；
- *  2. transcribeForModel 对 codex/opencode/omp-rpc/claude 的 deepseek modelId
+ *  2. transcribeForModel 对 codex/opencode/omp/claude 的 deepseek modelId
  *     触发行为（transcribed 字段）—— 复现 claude 别名不命中；
  *  3. 各引擎主动 MCP 工具注入面（view_image 是否可用）的静态判定。
  *
@@ -58,8 +58,8 @@ async function main(): Promise<void> {
     ['codex', 'deepseek-v4-pro', '裸 slug'],
     ['opencode', 'gateway/deepseek-v4', 'provider 前缀'],
     ['opencode', 'ai-server/deepseek-v4-flash', 'provider 前缀'],
-    ['omp-rpc', 'ai-server/deepseek-v4-pro', 'provider 前缀'],
-    ['omp-rpc', 'trae/DeepSeek-V4-Flash', 'provider 前缀(大写)'],
+    ['omp', 'ai-server/deepseek-v4-pro', 'provider 前缀'],
+    ['omp', 'trae/DeepSeek-V4-Flash', 'provider 前缀(大写)'],
     ['claude', 'sonnet', '别名槽位(实际映射 deepseek-v4-pro)'],
     ['claude', 'haiku', '别名槽位(实际映射 deepseek-v4-flash)'],
   ];
@@ -82,7 +82,7 @@ async function main(): Promise<void> {
     codex: '有（codexConfigArgs）',
     kimi: '有（ACP；KAP 无）',
     opencode: '无（logDegraded，只能自动转写）',
-    'omp-rpc': '有（host tools 桥）',
+    'omp': '有（host tools 桥）',
     claude: '有（claudeMcpConfigPath）',
   };
   for (const [engine, s] of Object.entries(surface)) {

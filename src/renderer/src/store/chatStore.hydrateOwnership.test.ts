@@ -21,7 +21,7 @@ const SID = 's-hydrate';
 const meta = (status: SessionMeta['status']): SessionMeta =>
   ({
     id: SID,
-    engine: 'omp-rpc',
+    engine: 'omp',
     title: 't',
     cwd: '',
     chatMode: 'chat',

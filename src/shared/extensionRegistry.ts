@@ -20,12 +20,13 @@ import type {
   SkillTargetId,
   VisionSettings,
 } from './types';
+import { LEGACY_ENGINE_ID_OMP_RPC } from './types';
 
 /** MCP 可投影引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP 通道）。
- *  omp-rpc 经 **host tools 桥**（`set_host_tools`）注入，注入面成立故入集。 */
-export const MCP_ENGINE_IDS: McpEngineId[] = ['codex', 'kimi', 'omp-rpc', 'claude'];
+ *  omp 经 **host tools 桥**（`set_host_tools`）注入，注入面成立故入集。 */
+export const MCP_ENGINE_IDS: McpEngineId[] = ['codex', 'kimi', 'omp', 'claude'];
 
-/** skill 投影目标（omp-rpc 暂不开放 —— 聚合引擎无本引擎目录，generic 通道待实测）。 */
+/** skill 投影目标（omp 暂不开放 —— 聚合引擎无本引擎目录，generic 通道待实测）。 */
 export const SKILL_TARGET_IDS: SkillTargetId[] = ['codex', 'kimi', 'claude', 'opencode', 'generic'];
 
 /** 内置 MCP server 名 —— src/main/{browser,computer}/mcpServerScript.ts 的
@@ -80,11 +81,11 @@ function mcpEngines(raw: unknown): McpEngineFlags {
   if (!isRecord(raw)) return {};
   const out: McpEngineFlags = {};
   for (const id of MCP_ENGINE_IDS) if (typeof raw[id] === 'boolean') out[id] = raw[id] as boolean;
-  // 旧 ACP omp 引擎已移除（MCP_ENGINE_IDS 不含 'omp'）：存量条目里的 engines.omp
-  // 必须映射到 omp-rpc，否则「只给 omp 勾选过」的 server 升级后被静默停用。
-  // 目标显式值优先（与 settings.migrate 的 omp 合并口径一致）；该兼容映射同时覆盖
-  // set() 通道（旧版移动端/远程端仍可能回传旧形态）。
-  if (raw.omp === true && typeof raw['omp-rpc'] !== 'boolean') out['omp-rpc'] = true;
+  // 退役引擎 id `omp-rpc` → `omp`（2026-10-21 正名）：存量条目/旧版移动端回传的
+  // engines['omp-rpc'] 必须映射到 omp，否则「只给 oh-my-pi 勾选过」的 server 会被
+  // 静默停用。当前键显式值优先（与 settings.migrate 的合并口径一致）；该映射同时
+  // 覆盖 set() 通道（set 不跑 migrate）。
+  if (raw[LEGACY_ENGINE_ID_OMP_RPC] === true && typeof raw.omp !== 'boolean') out.omp = true;
   return out;
 }
 
@@ -234,13 +235,13 @@ export function sanitizeManagedSkillEntries(raw: unknown): SanitizeResult<Manage
 /** 内置 server 收编为注册表条目（仅数据与 UI 层）：只读展示、不参与投影计算
  *  （投影仍由 BrowserService/ComputerService/VisionService 原链路产生），
  *  browserUse/computerUse/vision.enabled flag 是启停的唯一事实源。现合成、
- *  永不落盘。engines 全量四引擎徽标（codex/kimi/omp-rpc/claude）仅作展示
- *  （实际注入面与 MCP_TOOL_SUPPORT 一致；kimi 仅 ACP 通道，omp-rpc 走 host
+ *  永不落盘。engines 全量四引擎徽标（codex/kimi/omp/claude）仅作展示
+ *  （实际注入面与 MCP_TOOL_SUPPORT 一致；kimi 仅 ACP 通道，omp 走 host
  *  tools 桥）。 */
 export function builtinMcpEntries(
   settings: { browserUse?: unknown; computerUse: boolean; vision: VisionSettings },
 ): McpServerEntry[] {
-  const engines: McpEngineFlags = { codex: true, kimi: true, 'omp-rpc': true, claude: true };
+  const engines: McpEngineFlags = { codex: true, kimi: true, 'omp': true, claude: true };
   const mk = (kind: 'browser' | 'computer' | 'vision', name: string): McpServerEntry => ({
     id: `builtin-${kind}`,
     name,

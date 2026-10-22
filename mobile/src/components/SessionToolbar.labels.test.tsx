@@ -109,7 +109,7 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
         React.createElement(ModelEffortPicker, {
           sessionId: 's1',
           runtime: baseRuntime({ models: { current: 'workbuddy/deepseek-v4.1-flash', available: ['workbuddy/deepseek-v4.1-flash'] } }),
-          engine: 'omp-rpc',
+          engine: 'omp',
           onToast: () => undefined,
         }),
       );
@@ -117,7 +117,7 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     expect(bodyText()).toContain('deepseek-v4.1-flash');
   });
 
-  it('omp-rpc 带 labels：胶囊与抽屉显示目录展示名，点选仍下发原始 slug', () => {
+  it('omp 带 labels：胶囊与抽屉显示目录展示名，点选仍下发原始 slug', () => {
     const slug = 'workbuddy/global:deepseek-v4.1-flash';
     act(() => {
       root.render(
@@ -126,12 +126,12 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
           runtime: baseRuntime({
             models: { current: slug, available: [slug, 'workbuddy/deepseek-v4.1-flash'], labels: { [slug]: 'Global DeepSeek Flash', 'workbuddy/deepseek-v4.1-flash': 'WorkBuddy DeepSeek V4.1 Flash' } },
           }),
-          engine: 'omp-rpc',
+          engine: 'omp',
           onToast: () => undefined,
         }),
       );
     });
-    // 回归本体：用户在 omp-rpc 目录里改的 name 就是手机端选择器读到的名字。
+    // 回归本体：用户在 omp 目录里改的 name 就是手机端选择器读到的名字。
     const trigger = host.querySelector('button')!;
     expect(trigger.getAttribute('aria-label')).toBe('模型: Global DeepSeek Flash');
     expect(trigger.textContent).toBe('Global DeepSeek Flash');

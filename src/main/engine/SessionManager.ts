@@ -23,7 +23,13 @@ import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, Engin
   TowerBranchList,
   TowerInboxView,
 } from '@shared/types';
-import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, planModeSupported } from '@shared/types';
+import {
+  AUTOMATED_PROMPT_BLOCKED,
+  ENGINE_LABELS,
+  LEGACY_ENGINE_ID_OMP_RPC,
+  OMP_BASE_EFFORTS,
+  planModeSupported,
+} from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { isVirtualPath } from '@shared/virtualPath';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
@@ -76,9 +82,9 @@ import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 import { isModelNotFoundError, pickReplacementModel } from './modelHeal';
-import { OmpRpcAdapter, OMP_RPC_GOAL_OVERLAY_YAML } from './ompRpc/OmpRpcAdapter';
-import { resolveOmpRpcResumeTarget, sameOmpRpcSessionRef } from './ompRpc/resumeTarget';
-import type { HostMcpServerSpec } from './ompRpc/hostToolsBridge';
+import { OmpAdapter, OMP_GOAL_OVERLAY_YAML } from './omp/OmpAdapter';
+import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
+import type { HostMcpServerSpec } from './omp/hostToolsBridge';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows, repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
@@ -132,7 +138,7 @@ import { SEED_ABSOLUTE_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimate
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
-import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from './ompRpc/subagentTranscript';
+import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from './omp/subagentTranscript';
 import { buildDshTranscript } from './dsh/dshTranscript';
 
 /** dsh 子代理转录的快照消息窗口。服务端缺省 50 条，实测会让 55/104 个 workflow 成员
@@ -643,8 +649,8 @@ export class SessionManager {
   async engineEffortsFor(engine: EngineId, modelId: string): Promise<{ efforts: string[]; defaultEffort?: string } | undefined> {
     if (!modelId) return undefined;
     try {
-      if (engine === 'omp-rpc') {
-        // omp-rpc（oh-my-pi RPC 壳）的 thinking[] 是模型相关的：切模型后必须按新模型
+      if (engine === 'omp') {
+        // omp（oh-my-pi RPC 壳）的 thinking[] 是模型相关的：切模型后必须按新模型
         // 水合，否则手机端只剩基础两档且下发 auto（引擎侧精细档丢失，与桌面所见即
         // 所得脱节）。
         const entry = (await fetchOmpCatalogCached()).models.find((m) => m.slug === modelId);
@@ -1771,7 +1777,7 @@ export class SessionManager {
   cancelAutoRetry(sessionId: string): void {
     const retry = this.turnRetries.get(sessionId);
     if (!retry) {
-      // 无客户端重试链：可能是引擎在自己 agent loop 内跑自动重试（omp-rpc），
+      // 无客户端重试链：可能是引擎在自己 agent loop 内跑自动重试（omp），
       // 取消须走引擎通道（`abort_retry`）；无该能力或无在途重试时天然 no-op。
       const adapter = this.sessions.get(sessionId)?.adapter;
       if (adapter?.cancelEngineRetry) {
@@ -2812,15 +2818,15 @@ export class SessionManager {
       // —— 它的 contextSeed 是引擎初始化种子而非继承历史，不适用「分支已带
       // 种子、再灌即双份」的豁免。漏排会让角色会话在种子未消费时丢掉补种。
       const isForkBranch = (!!s.meta.parentId && !s.meta.raceId) || !!s.meta.chained;
-      // 同一会话的**两种表示**：omp-rpc 的 resume 主锚是会话文件路径，而原生交接
+      // 同一会话的**两种表示**：omp 的 resume 主锚是会话文件路径，而原生交接
       // 落盘的是 codec 合成的引擎会话 id（适配器恢复后回报路径）。直接 !== 会把
       // **成功**的恢复误判成降级 —— 既弹假警报「未能恢复自己的会话记录」，又把
       // 整份历史重播进已恢复的会话（2026-10-17 实测：125k 字符种子叠在 838k 字符
-      // 原生转录上 → 上下文翻倍超窗）。判据见 `sameOmpRpcSessionRef`。
+      // 原生转录上 → 上下文翻倍超窗）。判据见 `sameOmpSessionRef`。
       const continuedSession =
         !!priorEngineSessionId &&
         (priorEngineSessionId === engineSessionId ||
-          (s.meta.engine === 'omp-rpc' && sameOmpRpcSessionRef(s.meta.cwd, priorEngineSessionId, engineSessionId)));
+          (s.meta.engine === 'omp' && sameOmpSessionRef(s.meta.cwd, priorEngineSessionId, engineSessionId)));
       if (
         wasResume &&
         priorEngineSessionId &&
@@ -2952,9 +2958,8 @@ export class SessionManager {
   /**
    * 模型失效自愈（2026-10-17 实机事故后的产品级修复；判据见 `./modelHeal`）。
    *
-   * 只在**引擎原文**明确说 `Model "…" not found` 时生效，且只对 omp 家族
-   * （omp / omp-rpc —— 同一目录、同一错误格式，目录可离线拉取）。其它引擎维持
-   * 原有失败语义，不猜。
+   * 只在**引擎原文**明确说 `Model "…" not found` 时生效，且只对 omp
+   * （同一目录、同一错误格式，目录可离线拉取）。其它引擎维持原有失败语义，不猜。
    *
    * @param genAtStart 本次启动取的世代号：目录拉取是 await，回来时要确认会话没被
    *                  close/undo/delete（写 meta / 下发事件都不得落在已复位会话上）。
@@ -2962,7 +2967,7 @@ export class SessionManager {
    */
   private async healUnavailableModel(s: LiveSession, err: unknown, genAtStart: number): Promise<boolean> {
     const engine = s.meta.engine;
-    if (engine !== 'omp-rpc') return false;
+    if (engine !== 'omp') return false;
     // 用户 setModel 在途（desiredModel）：显式选择优先，别和用户抢。启动失败若正是
     // 他刚选的模型，等这条链失败收尾后由下一次启动带新预算再自愈。
     if (s.desiredModel) return false;
@@ -3674,15 +3679,12 @@ export class SessionManager {
    * 切引擎的目标模型/思考档/preset 解析 —— **唯一真源**：`planEngineSwitch`（预检）
    * 与 `forkToEngineInner`（真切）必须完全同链，否则预检量的是 A 模型的窗口、
    * 实际切到 B 模型，闸门形同虚设。链同 create 的默认链（settings.engineDefaults）：
-   * opts 显式值 > 目标引擎配置默认（仅真正换引擎时）> **同族引擎沿用源会话模型** >
-   * 当前会话值（同引擎续聊）。
+   * opts 显式值 > 目标引擎配置默认（仅真正换引擎时）> 当前会话值（同引擎续聊）。
    *
-   * 「同族沿用」是 2026-10-17 修的一处**静默落空**：omp 与 omp-rpc 是同一二进制、
-   * 同一 `omp models --json` 目录、同一套 slug —— 目标引擎没配默认模型时，
-   * `defaultsModel` 落空会让 fork 出来的会话 `modelId=''`，进而 omp-rpc 的 spawn
-   * 不带 `--model`，而其原生交接转录里模型是 `unknown/unknown` → omp 恢复时
-   * `Could not restore model unknown/unknown` 直接退出（code=1）。同族沿用源 slug
-   * 是零风险回填（两者目录同源，slug 必然可解析）。
+   * 历史注记：omp 与已退役的 ACP 壳曾共用同一目录/同一套 slug，切到空默认的
+   * 同族目标时会沿用源会话模型（否则 `--model` 缺失 → 原生交接转录里
+   * `unknown/unknown` → 恢复直接退出）。正名后家族只剩 omp 一个成员，该分支
+   * 不再有跨引擎场景；同引擎续聊仍沿用 `src.meta.modelId`。
    */
   private resolveSwitchTarget(
     src: { meta: SessionMeta },
@@ -4487,7 +4489,7 @@ export class SessionManager {
     // 交接口径：全量（缺省，信息无损）或 keep-prose（装不下时，正文全留 + 子代理结论全留）。
     // ★ 原生交接（有 codec 的目标引擎 + 全量档 + 装得下）：历史不再压成一段纯
     // 文本种子，而是合成为该引擎自己的会话文件 —— 两个前提缺一不可：
-    //   · 目标引擎在 codec 注册表里（`codecFor`；目前**文件级** claude / codex / omp-rpc / dsh
+    //   · 目标引擎在 codec 注册表里（`codecFor`；目前**文件级** claude / codex / omp / dsh
     //     + **协议级** opencode —— 其余引擎没有 codec，行为**完全不变**，仍走文本
     //     种子，不为它们写占位 codec）；
     //   · 全量档（有损档 keep-prose 没有「保留真结构」的诉求：它只裁**工具输出的原文**，
@@ -5838,20 +5840,20 @@ export class SessionManager {
     return undefined;
   }
 
-  /** omp-rpc 的 spawn 级 `--config` overlay 清单（RPC 面的配置只有这一条通道）：
+  /** omp 的 spawn 级 `--config` overlay 清单（RPC 面的配置只有这一条通道）：
    *   · **goal 续跑 overlay（必需）**：`goal.continuationModes:["rpc"]` —— 默认
    *     `interactive` 下 goal create/resume 后引擎**一动不动**（raw/26 实测 0 次
    *     `agent_start`）。内容恒定，物化一次即可（定文件名，不逐会话生成）。
    *   · 子代理模型覆盖：与旧 omp 的 `task.agentModelOverrides` 同源，直接复用
    *     `ompSubagentConfigFile`（同一二进制读同一份配置面）。 */
-  private ompRpcConfigFiles(meta: SessionMeta): string[] {
-    const dir = join(this.userDataDir, 'omp-rpc');
+  private ompConfigFiles(meta: SessionMeta): string[] {
+    const dir = join(this.userDataDir, 'omp');
     mkdirSync(dir, { recursive: true });
     const goalFile = join(dir, 'goal-continuation.yml');
     // 原子写（tmp + rename）：引擎在别的进程读它，半截文件 = 配置解析失败。
     const tmp = `${goalFile}.tmp-${process.pid}`;
     try {
-      writeFileSync(tmp, OMP_RPC_GOAL_OVERLAY_YAML, 'utf8');
+      writeFileSync(tmp, OMP_GOAL_OVERLAY_YAML, 'utf8');
       renameSync(tmp, goalFile);
     } catch (err) {
       try {
@@ -5859,7 +5861,7 @@ export class SessionManager {
       } catch {
         /* 清理尽力而为：原错才是要抛/要记的那个 */
       }
-      log.warn('session', 'omp-rpc goal overlay materialize failed', { file: goalFile }, err);
+      log.warn('session', 'omp goal overlay materialize failed', { file: goalFile }, err);
       return [];
     }
     const files = [goalFile];
@@ -7321,14 +7323,22 @@ export class SessionManager {
     const ids = sub.transcriptIds ?? [];
     const primaryId = ids[0];
     let agentId: string | undefined = ids.includes(requestedAgentId) ? requestedAgentId : primaryId;
-    // sessionFile 只与 transcriptIds[0] 同源；请求非主成员时宁可不给文件路径，
-    // 让 RPC 按 id 解析，避免「标题是 A、内容是 B」。
+    // sessionFile 只与 transcriptIds[0] 同源；请求非主成员时优先按同一目录派生
+    // `<agentId>.jsonl`（omp 子代理转写与父会话同目录，文件名 = 引擎 id；读盘仍走
+    // readOmpSubagentTranscriptFile 的父会话目录/realpath 安全校验）。派生不到再让
+    // RPC 按 id 解析，避免「标题是 A、内容是 B」。
     let sessionFile: string | undefined = agentId !== undefined && agentId === primaryId ? sub.sessionFile : undefined;
+    if (sessionFile === undefined && sub.sessionFile !== undefined && agentId !== undefined) {
+      const derived = join(dirname(sub.sessionFile), `${agentId}.jsonl`);
+      if (existsSync(derived)) sessionFile = derived;
+    }
     if (agentId === undefined && sessionFile === undefined) {
       const s = this.sessions.get(sessionId);
       const adapter = s?.adapter;
       if (adapter?.listSubagents) {
         const list = await adapter.listSubagents().catch(() => []);
+        // 普通路径的 card.toolCallId 就是引擎父 task 调用；拆卡路径的合成卡号不会命中
+        // （拆卡卡始终有 transcriptIds，此分支不可达）。
         const match = list.find((item) => item.parentToolCallId === card.toolCallId);
         if (match) {
           agentId = match.id;
@@ -7339,7 +7349,11 @@ export class SessionManager {
     if (agentId === undefined && sessionFile === undefined) {
       return { entries: [], unavailable: true, source: 'file' };
     }
-    const key = `${sessionId}|${messageId}|${agentId ?? 'session-file'}`;
+    // 拆卡重试（runEpoch）隔离完整历史缓存：同一 messageId/agentId 的新 run 从 0 读，
+    // 不沿用上一轮 run 的 fromByte/entries。文件同路径时仍可能读到旧 run 条目（协议
+    // 无 run id 可判），已在验收中如实标注。
+    const runEpoch = sub.runEpoch ?? 0;
+    const key = `${sessionId}|${messageId}|${agentId ?? 'session-file'}|${runEpoch}`;
     const prev = this.subagentTranscriptChain.get(key) ?? Promise.resolve();
     const task = prev
       .catch(() => undefined)
@@ -7364,6 +7378,10 @@ export class SessionManager {
     const cwd = s?.meta.cwd;
     const cached = this.subagentTranscriptCache.get(key);
     const fileToRead = sessionFile ?? cached?.sessionFile;
+    // 旧版批量卡：卡级 taskPrompt 是 last-writer（可能属于另一个成员）。非主成员必须
+    // 优先用其转写文件/RPC 里的任务书，卡级值只作最后兜底（否则抽屉标题是 A、内容是 B）。
+    const legacyIds = card.content?.subagent?.transcriptIds ?? [];
+    const legacyNonPrimary = legacyIds.length > 1 && agentId !== legacyIds[0];
 
     if (fileToRead !== undefined && parentSessionFile !== undefined) {
       const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
@@ -7384,7 +7402,9 @@ export class SessionManager {
             : merged;
         const nextSeq =
           fileRead.nextSeq ?? (fileRead.entries.at(-1)?.seq ?? (cached?.nextSeq ?? 0) - 1) + 1;
-        const taskPrompt = card.content?.taskPrompt ?? fileRead.taskPrompt ?? cached?.taskPrompt;
+        const taskPrompt = legacyNonPrimary
+          ? (fileRead.taskPrompt ?? cached?.taskPrompt)
+          : (card.content?.taskPrompt ?? fileRead.taskPrompt ?? cached?.taskPrompt);
         this.cacheSubagentTranscript(key, {
           fromByte: fileRead.nextByte ?? fromByte,
           nextSeq,
@@ -7433,7 +7453,9 @@ export class SessionManager {
         .catch(() => undefined);
       if (rpc && !rpc.unavailable) {
         const nextSeq = rpc.nextSeq ?? (rpc.entries.at(-1)?.seq ?? -1) + 1;
-        const taskPrompt = card.content?.taskPrompt ?? rpc.taskPrompt;
+        const taskPrompt = legacyNonPrimary
+          ? (rpc.taskPrompt ?? cached?.taskPrompt)
+          : (card.content?.taskPrompt ?? rpc.taskPrompt);
         this.cacheSubagentTranscript(key, {
           fromByte: 0,
           nextSeq,
@@ -9226,8 +9248,8 @@ export class SessionManager {
         this.dshCatalog,
       );
     }
-    if (meta.engine === 'omp-rpc') {
-      // 「Oh My Pi RPC」= oh-my-pi 的唯一接入形态（`omp --mode rpc-ui`）：独立进程、
+    if (meta.engine === 'omp') {
+      // 「Oh My Pi」= oh-my-pi 的唯一接入形态（`omp --mode rpc-ui`）：独立进程、
       // 独立会话（CS 消息库按 sessionId 键控）。MCP 不走 ACP 的 `mcpServers` 字段
       //（RPC 面没有它）→ 走 **host tools 桥**：用**同一份** server 规格来源（内置
       // browser/computer/vision 的 acpMcpServers + 注册表 registryAcpServers）交给
@@ -9235,13 +9257,13 @@ export class SessionManager {
       // `host_tool_call/update/result/cancel` 直连。
       const hostMcpServers: HostMcpServerSpec[] = [
         ...acpMcpServers,
-        ...registryAcpServers(mcpEntries, 'omp-rpc'),
+        ...registryAcpServers(mcpEntries, 'omp'),
       ].flatMap((server) => {
         const spec = this.acpServerToHostSpec(server);
         if (!spec) {
           // ACP 独有的 `type:'acp'` 传输（本程序不产）：**显式跳过并留痕**，
           // 绝不猜成 http（猜错 = 桥静默连不上，用户以为 MCP 已挂）。
-          log.warn('extension.mcp', 'mcp server has unsupported transport for omp-rpc host tools, skipped', {
+          log.warn('extension.mcp', 'mcp server has unsupported transport for omp host tools, skipped', {
             sessionId: meta.id,
             name: server.name,
           });
@@ -9254,7 +9276,7 @@ export class SessionManager {
         vision: !!visionTools,
       });
       browserTools?.prewarm?.();
-      return new OmpRpcAdapter(
+      return new OmpAdapter(
         {
           cwd: meta.cwd,
           modelId: meta.modelId,
@@ -9263,16 +9285,16 @@ export class SessionManager {
           // （换引擎 fork）给的是 codec 产出的引擎会话 **id** → 先解回它的会话文件路径
           // （见 resumeTarget 头注释），否则 `--session` 缺席、历史在 `nativeish`
           // 已跳过 contextSeed 的情况下**静默丢失**。
-          resumeSessionId: resolveOmpRpcResumeTarget(meta.cwd, effectiveResumeSessionId),
+          resumeSessionId: resolveOmpResumeTarget(meta.cwd, effectiveResumeSessionId),
           // 真注入面（`--append-system-prompt`）—— 故 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
-          // 不收 omp-rpc（收了会双份重复）。
+          // 不收 omp（收了会双份重复）。
           systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
           // 其余工作区根走 omp 原生 multi-root（spawn 级 `--add-dir`，与旧 omp 同）。
           extraDirs: extraRoots,
           // 赛马角色会话无人值守（审批/提问自动应答，对齐 claude/旧 omp）。
           unattended: !!meta.raceId,
           // `--config` overlay：goal 续跑（必需）+ 子代理模型覆盖（T2）—— 见该方法注释。
-          configFiles: this.ompRpcConfigFiles(meta),
+          configFiles: this.ompConfigFiles(meta),
           hostMcpServers: hostMcpServers.length ? hostMcpServers : undefined,
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
@@ -9771,7 +9793,7 @@ export class SessionManager {
           // 会连带把这笔真实消耗一起抹掉。
           this.flushBackgroundUsage(s.meta.id, s.adapter);
           s.adapter = undefined;
-          // 适配器正常退出路径会自己发 lost/reset（见 OmpRpcAdapter.handleExit）；
+          // 适配器正常退出路径会自己发 lost/reset（见 OmpAdapter.handleExit）；
           // 这里再对台账做一次兜底：进程被外部杀掉 / 适配器没来得及收口时，rail
           // 上的活跃任务不可能再等到终态，必须如实标 lost，否则双端永久「后台运行中」。
           s.bgTasks?.markLost(L('引擎已退出，任务结果未知', 'Engine exited before the task reported a result'));
@@ -10904,38 +10926,40 @@ export class SessionManager {
       const metas = JSON.parse(readFileSync(this.metaFile, 'utf8')) as SessionMeta[];
       let engineMigrated = false;
       for (const meta of metas) {
-        // 引擎移除迁移（幂等）：旧 ACP omp → RPC omp-rpc。
-        // 必须先于 planModeSupported：omp-rpc 无 plan 轴（PLAN_MODE_SUPPORT=false）。
-        // **保留 engineSessionId**：ACP 与 RPC 是同一二进制的两条协议壳，ACP 的
-        // engineSessionId 就是 omp 会话 id（旧 ompSessionFileFor 按 `_<id>.jsonl`
-        // 定位，与 ompCodec 同源）。omp-rpc 的 buildAdapter 会经
-        // `resolveOmpRpcResumeTarget` 把它解回会话文件续接；解不出（布局未证实/
+        // 引擎正名迁移（幂等）：旧 id `omp-rpc` → `omp`（2026-10-21）。
+        // 必须先于 planModeSupported：omp 无 plan 轴（PLAN_MODE_SUPPORT=false）。
+        // **保留 engineSessionId**：两条协议壳跑的是同一个 omp 二进制，旧 ACP 会话 id
+        // 就是 omp 会话文件 UUID（`_<id>.jsonl`，见 ompCodec / ompSessionStorage）。
+        // `resolveOmpResumeTarget` 会把它解回会话文件续接；解不出（布局未证实/
         // 文件已删/cwd 失配）时 wasResume 仍为真，startRuntimeInner 的「resume 静默
         // 降级」分支把本地历史写进 contextSeed —— 两条路都不会无声失忆。
         // 若在这里删掉，wasResume/priorEngineSessionId 双双为空，降级补种永不触发：
         // 升级后首启是空白引擎会话、历史不重播（UI 却仍显示历史）→ 模型静默失忆。
-        if ((meta.engine as string) === 'omp') {
-          meta.engine = 'omp-rpc';
+        if ((meta.engine as string) === LEGACY_ENGINE_ID_OMP_RPC) {
+          meta.engine = 'omp';
           // 会话级子代理模型覆盖按引擎键存放（读取端一律取
           // subagentOverrides[meta.engine]，见本文件 5881 / remoteService 1469）。
           // 只改 engine 不搬键 = 升级后静默回落 inherit，用户配置丢失。
-          // 合并口径与 settings.migrate 的 subagentRoles 一致：目标已有值优先，
-          // omp-only 的 slug 原样保留。
+          // 合并口径：旧键（RPC 时代）在后覆盖，ACP 时代独有的 slug 原样保留。
           const overrides = meta.subagentOverrides as unknown as
             | Record<string, Record<string, string> | undefined>
             | undefined;
-          const legacyOverrides = overrides?.omp;
+          const legacyOverrides = overrides?.[LEGACY_ENGINE_ID_OMP_RPC];
           if (overrides && legacyOverrides && typeof legacyOverrides === 'object') {
-            const targetOverrides = overrides['omp-rpc'];
-            overrides['omp-rpc'] = {
-              ...legacyOverrides,
+            const targetOverrides = overrides.omp;
+            overrides.omp = {
               ...(targetOverrides && typeof targetOverrides === 'object' ? targetOverrides : {}),
+              ...legacyOverrides,
             };
-            delete overrides.omp;
+            delete overrides[LEGACY_ENGINE_ID_OMP_RPC];
           }
-          // 旧 ACP 能力快照（fork native / contextLostSignal native 等位）对 RPC
-          // 壳不成立。留着会让广播 UI 在首启刷新前显示陈旧能力；清掉后回落引擎
-          // 能力表（capabilities 只在 startRuntimeInner 首次启动时重算）。
+          engineMigrated = true;
+        }
+        // 更早的 ACP 会话（id 本来就是 `omp`，无需改名）会带着 ACP 时代的能力快照：
+        // goal 与 steer 两位置 false（RPC 面两者都是 native → true）。留着会让广播 UI
+        // 在首启刷新前显示陈旧能力；清掉后回落引擎能力表（capabilities 在
+        // startRuntimeInner 首次启动时按实例实况重算）。
+        if (meta.engine === 'omp' && meta.capabilities && !meta.capabilities.goal && !meta.capabilities.steer) {
           delete meta.capabilities;
           engineMigrated = true;
         }
@@ -11266,7 +11290,7 @@ function stripUserDisplayPrefix(text: string, selections?: ChatSelection[]): str
  *
  *  成因：omp 的 ACP mapper 把「回显段 + 真实结果」两段合进 `content`，适配器旧版
  *  原样拼进 `content.text` —— 展开区因此把命令行排了三遍（卡面 title、COMMAND 段、
- *  输出头部）。适配器已在新数据入口剥掉（ACP 时代为 `OmpAdapter.mapToolContent`；omp-rpc 面走共享的
+ *  输出头部）。适配器已在新数据入口剥掉（ACP 时代为 `OmpAdapter.mapToolContent`；omp 面走共享的
  *  `stripEchoedCommand`），但**已落盘的
  *  历史行**只有走这条加载期收敛才会消失：消息库是权威真源，渲染层不做视图层改判
  *  （契约 210）。本机实测 14612 行（逐字节无损、0 残留空正文、0 非幂等；omp 独占，

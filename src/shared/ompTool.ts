@@ -2,8 +2,8 @@
  * omp 工具名 → CS 归一化工具类别 + 子代理转录展示目标（双端唯一真源）。
  *
  * 为什么要下沉到 shared：同一份映射有两类消费面 ——
- *   ① 适配器建卡 / 建转录条目（omp-rpc 的 `tool_execution_start`、omp ACP 的 tail）；
- *   ② `buildTranscriptMessages` 对**旧 omp-rpc 条目**的显示层自愈 —— 2026-10-19 前的
+ *   ① 适配器建卡 / 建转录条目（omp 的 `tool_execution_start`、omp ACP 的 tail）；
+ *   ② `buildTranscriptMessages` 对**旧 omp 条目**的显示层自愈 —— 2026-10-19 前的
  *      适配器只把工具名写进 `text`，没有 `toolName`/`toolKind`；入参 JSON 仍在
  *      `input` 里，可无损还原成「命令 / 路径 / pattern + 工具名 + 类别」。
  * 两条面必须同口径，严禁主进程与渲染层各写一份。

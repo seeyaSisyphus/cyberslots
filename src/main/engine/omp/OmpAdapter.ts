@@ -1,9 +1,9 @@
 /**
- * OmpRpcAdapter — drives one `omp --mode rpc-ui` child process (oh-my-pi over its
+ * OmpAdapter — drives one `omp --mode rpc-ui` child process (oh-my-pi over its
  * native JSONL RPC surface) and translates its frames into engine-agnostic
- * `EngineEvent`s. 与旧 omp（`omp acp`）**并行**、进程与会话相互独立。
+ * `EngineEvent`s. 这是 oh-my-pi 唯一的接入形态（旧 ACP 壳已退役）。
  *
- * 与 ACP 通道的关键差异（32 报告真机实测，实施必须遵守）：
+ * 与已退役 ACP 壳的关键差异（历史对照 · 真机实测，实施必须遵守）：
  *   · **无空闲期黑洞**：RPC 不做「开放 promptTurn」门控 → 引擎自发回合
  *     （异步子代理结果注入 / goal 续跑 / todo 提醒）**正常发事件**，由
  *     `agent_start` / `agent_end` / `session_settled` 原生表达（ACP 那套
@@ -22,8 +22,8 @@
  *     的响应里 → `usage.update` 由回合收尾后**主动拉取**驱动（非事件驱动）。
  *
  * 共享件直用（红线 11，禁重写）：`toolCard` / `turnUsage` / `turnWatchdog` /
- * `compatAudit`（经 `ompRpcAudit`）/ `virtualPath`（经 toolCard）/ `killTree`
- * （经 rpcTransport）。传输层见 `./rpcTransport`；CLI 解析与身份见 `./resolveOmpRpc`。
+ * `compatAudit`（经 `ompAudit`）/ `virtualPath`（经 toolCard）/ `killTree`
+ * （经 rpcTransport）。传输层见 `./rpcTransport`；CLI 解析与身份见 `./identity`。
  */
 
 import { existsSync } from 'node:fs';
@@ -69,7 +69,7 @@ import {
   syntheticCardId,
   type ToolCardContentInput,
 } from '../toolCard';
-import { readInlineImageCapped } from '../imageCap';
+import { partitionOmpAttachments, withAttachmentNotes } from './attachmentNotes';
 import {
   TOOL_APPROVAL_APPROVE,
   TOOL_APPROVAL_DENY,
@@ -88,10 +88,10 @@ import {
   type GenericQuestion,
 } from './askForm';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
-import { OMP_RPC_ENGINE_ID, fetchOmpCatalogCached, ompRpcAudit, ompSpawnEnv, resolveOmpCli } from './resolveOmpRpc';
-import { OmpRpcSubagentUsage } from './subagentUsage';
+import { OMP_ENGINE_ID, fetchOmpCatalogCached, ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
+import { OmpSubagentUsage } from './subagentUsage';
 import { parseOmpSubagentEntries } from './subagentTranscript';
-import { OMP_RPC_NO_TIMEOUT, OmpRpcTransport, type OmpRpcExit, type OmpRpcFrame } from './rpcTransport';
+import { OMP_NO_TIMEOUT, OmpTransport, type OmpExit, type OmpFrame } from './rpcTransport';
 
 /** 权限轴档位全集（与旧 omp 同构）：plan 已拆为独立开关、不进此列。 */
 const AVAILABLE_MODES: PermissionMode[] = ['default', 'auto', 'yolo'];
@@ -144,7 +144,7 @@ function approvalArgs(mode: PermissionMode): string[] {
 }
 
 /** 一帧序列化后的 utf8 字节数（含尾随换行 —— 与传输层 `send` 的口径逐位一致）。 */
-function frameBytes(frame: OmpRpcFrame): number {
+function frameBytes(frame: OmpFrame): number {
   return Buffer.byteLength(`${JSON.stringify(frame)}\n`, 'utf8');
 }
 
@@ -259,7 +259,7 @@ interface PendingHostCall {
   canceled: boolean;
 }
 
-export interface OmpRpcAdapterOptions {
+export interface OmpAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
@@ -313,10 +313,10 @@ export function resumeSessionFileExists(path: string | undefined): boolean {
  * 不是白来的 —— 启动侧**必须**把本内容写成临时文件并经 `configFiles`（= `--config`）下发。
  * 内容留在这里而不是启动侧，是为了让「忘了下发 = goal 不动」这条协议事实有一个可断言的锚。
  */
-export const OMP_RPC_GOAL_OVERLAY_YAML = 'goal:\n  continuationModes:\n    - rpc\n';
+export const OMP_GOAL_OVERLAY_YAML = 'goal:\n  continuationModes:\n    - rpc\n';
 
 /** 构造 `omp --mode rpc-ui` 的 spawn 参数（独立函数便于测试断言）。 */
-export function buildOmpRpcArgs(opts: OmpRpcAdapterOptions): string[] {
+export function buildOmpArgs(opts: OmpAdapterOptions): string[] {
   const args: string[] = [];
   for (const f of opts.configFiles ?? []) args.push('--config', f);
   args.push('--mode', 'rpc-ui', ...approvalArgs(opts.permissionMode ?? 'default'), '--no-extensions');
@@ -500,11 +500,68 @@ interface TaskResultEnvelope {
   status: string;
   output?: string;
   abortReason?: string;
+  /** 引擎人类可读时长（`5m22s` / `15.6s` / `1h2m3s`）→ 毫秒；解析失败 undefined。 */
+  durationMs?: number;
+  /** 正文来源：`<output>` 全文 / `<preview>` 预览 / `<merge-summary>` 或兜底文本。 */
+  source: 'output' | 'preview' | 'merge';
 }
 
 const TASK_RESULT_RE = /<task-result\b([^>]*)>([\s\S]*?)<\/task-result>/g;
 const TASK_RESULT_OUTPUT_RE = /<output>([\s\S]*?)<\/output>/;
+const TASK_RESULT_PREVIEW_RE = /<preview\b[^>]*>([\s\S]*?)<\/preview>/;
+const TASK_RESULT_MERGE_RE = /<merge-summary>([\s\S]*?)<\/merge-summary>/;
 const TASK_RESULT_ABORT_RE = /<abort-reason>([\s\S]*?)<\/abort-reason>/;
+
+/** 信封/作业状态 → 卡面 ToolCallStatus（未知/缺省按 completed；与 async-result 既有口径一致）。 */
+function toolStatusFromEnvelope(raw: string | undefined): ToolCallStatus | undefined {
+  switch (raw) {
+    case undefined:
+    case 'completed':
+      return 'completed';
+    case 'failed':
+      return 'failed';
+    case 'aborted':
+    case 'cancelled':
+    case 'canceled':
+      return 'canceled';
+    default:
+      return 'completed';
+  }
+}
+
+/** 引擎人类可读时长 → ms。真实样本：`5m22s` / `5m8s` / `15.6s`；兼容 `1h2m3s` / `322ms`。
+ *  纯数字按 ms（协议漂移兜底）。解析失败返回 undefined（调用方走无 duration 分支）。 */
+export function parseOmpDurationMs(raw: string | undefined): number | undefined {
+  const text = raw?.trim();
+  if (!text) return undefined;
+  if (/^\d+(?:\.\d+)?$/u.test(text)) return Number(text);
+  const m = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?$/u.exec(text);
+  if (!m || !m.slice(1).some((v) => v !== undefined)) return undefined;
+  const [, h, min, s, ms] = m;
+  const total =
+    (h ? Number(h) * 3_600_000 : 0) +
+    (min ? Number(min) * 60_000 : 0) +
+    (s ? Number(s) * 1000 : 0) +
+    (ms ? Number(ms) : 0);
+  return Number.isFinite(total) ? total : undefined;
+}
+
+/** `<task-result>` 内文 → 正文与来源。`<output>` 全文优先，其次 `<preview>` 预览，
+ *  再次 `<merge-summary>`；aborted 信封只有 meta/abort-reason 时**只剥已知标签**留文本
+ *  （绝不按 `<[^>]*>` 全剥 —— 会把正文里的比较运算符吃掉）。 */
+function envelopeBody(inner: string): { body: string; source: 'output' | 'preview' | 'merge' } | undefined {
+  const output = TASK_RESULT_OUTPUT_RE.exec(inner)?.[1];
+  if (output !== undefined) return { body: output.trim(), source: 'output' };
+  const preview = TASK_RESULT_PREVIEW_RE.exec(inner)?.[1];
+  if (preview !== undefined) return { body: preview.trim(), source: 'preview' };
+  const merge = TASK_RESULT_MERGE_RE.exec(inner)?.[1];
+  if (merge !== undefined) return { body: merge.trim(), source: 'merge' };
+  const fallback = inner
+    .replace(/<meta\b[^>]*?\/?>/g, '')
+    .replace(/<abort-reason>([\s\S]*?)<\/abort-reason>/g, '$1')
+    .trim();
+  return fallback ? { body: fallback, source: 'merge' } : undefined;
+}
 
 /** 解析投递信封里全部 `<task-result>` 块（缺 id 的块丢弃 —— 无法归属）。 */
 export function parseTaskResultEnvelopes(text: string): TaskResultEnvelope[] {
@@ -513,17 +570,19 @@ export function parseTaskResultEnvelopes(text: string): TaskResultEnvelope[] {
   let m: RegExpExecArray | null;
   while ((m = TASK_RESULT_RE.exec(text)) !== null) {
     const attrs = m[1] ?? '';
-    const body = m[2] ?? '';
+    const inner = m[2] ?? '';
     const id = /\bid="([^"]*)"/.exec(attrs)?.[1];
     if (!id) continue;
     const status = /\bstatus="([^"]*)"/.exec(attrs)?.[1] ?? 'completed';
-    const outputRaw = TASK_RESULT_OUTPUT_RE.exec(body)?.[1];
-    const abortRaw = TASK_RESULT_ABORT_RE.exec(body)?.[1];
+    const body = envelopeBody(inner);
+    const abortRaw = TASK_RESULT_ABORT_RE.exec(inner)?.[1];
+    const durationMs = parseOmpDurationMs(/\bduration="([^"]*)"/.exec(attrs)?.[1]);
     out.push({
       id,
       status,
-      ...(outputRaw !== undefined ? { output: outputRaw.trim() } : {}),
+      ...(body ? { output: body.body, source: body.source } : { source: 'merge' as const }),
       ...(abortRaw !== undefined ? { abortReason: abortRaw.trim() } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
     });
   }
   return out;
@@ -759,37 +818,64 @@ function goalInfoFrom(goal: Record<string, unknown> | undefined): GoalInfo | nul
 
 /** 一个子代理的适配器侧视图（RPC 帧 → 一张 TaskCard）。 */
 interface SubagentView {
-  /** 引擎侧子代理 id（取消通道的寻址键；与卡 id 不同 —— 批量派发时多 id 共用一张卡）。 */
+  /** 引擎侧子代理 id（取消通道的寻址键；与卡 id 不同 —— 批量派发时多 id 共用一张卡）。
+   *  拆卡路径下可能先由 args 的 name 预建，再由 ack/lifecycle 的真实 id 覆盖（setViewId）。 */
   id: string;
-  /** 卡 id：有 `parentToolCallId` 时**归并**到发起它的 task 工具卡（一次派发 = 一张卡）。 */
+  /** 视图唯一键（`this.subagents` 的 map 键）：普通路径 `${cardId}::${id}`（同卡多成员
+   *  各自一条，保留旧聚合语义），拆卡路径 = `cardId`（parent+slot 天然唯一）。
+   *  `SubagentStream` 回调捕获它（不捕获可变 id）。 */
+  viewKey: string;
+  /** 卡 id：普通路径 = 父 task 工具调用 id（一张卡聚合多个成员）；拆卡路径 =
+   *  `subagent-card:<parent>:<slot>`（一个成员一张卡）。 */
   cardId: string;
+  /** 拆卡：N>1 批量派发时每槽位一张卡；普通路径 undefined。 */
+  splitCard?: boolean;
+  /** 拆卡槽位下标（args.tasks 下标 / ack `details.progress[].index`）。 */
+  slotIndex?: number;
   /** 发起该子代理的 task 工具调用 id（帧上原样给出）。引擎侧 `id` 是模型自选 name、
    *  可重复 —— rail 任务 id 用它做派发身份，避免同名子代理撞上注册表的终态粘滞。 */
   parentToolCallId?: string;
   turnId: number;
   agentType?: string;
   model?: string;
+  modelSource?: 'engine' | 'inherited' | 'configured';
   taskPrompt?: string;
   taskPromptTruncated?: boolean;
   sessionFile?: string;
   /** 引擎自报的后台派发标志（`payload.detached`）：**只有 true 才进后台任务 rail**；
    *  false/缺省 = 前台阻塞式子代理（卡照常开，但不打 background、不上报任务）。 */
   detached?: boolean;
-  /** 视图创建时刻（≈ 派发时刻）；后台任务 rail 的 `startedAt`。 */
+  /** 视图创建/重试 run 起点（≈ 派发时刻）；后台任务 rail 的 `startedAt`，拆卡迟到帧守卫。 */
   startedAt?: number;
   /** rail 标题（模型自选 name / 任务书首行；`agent` 是类型，不作标题）。 */
   title?: string;
   stream: SubagentStream;
   /** 最近一次进度行（空串不覆盖 —— 渲染层浅合并会把已有的行冲空）。 */
   line: string;
-  /** 与请求侧 progress.tokens 的解耦：仅用于卡面 stats，不参与入账。 */
+  /** 已收到真实引擎证据（ack/lifecycle/progress/event/result）：receipt 卡据此补
+   *  ids/transcriptIds/sessionFile；未确认前 ⤢/停止不拿占位 id 去寻址。 */
+  confirmed: boolean;
+  /** 拆卡重试代次：messageFold 据此 reset 旧 run 的 transcript/text/进度/用量。
+   *  普通路径不写（同卡多成员共享 transcript）。 */
+  runEpoch?: number;
+  /** 已回填的结果正文（最长者胜）。 */
+  resultText?: string;
+  /** 已回填正文长度（去重键；只许变长，短预览不覆盖更全正文）。 */
+  resultLen: number;
+  resultSource?: 'output' | 'preview' | 'merge';
+  /** 结果已落定（信封/作业）：settleLost 不用 canceled 覆盖已回填产物。 */
+  resultSettled?: boolean;
+  stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   terminated: boolean;
 }
 
-export class OmpRpcAdapter implements EngineAdapter {
-  private transport: OmpRpcTransport | undefined;
+export class OmpAdapter implements EngineAdapter {
+  private transport: OmpTransport | undefined;
   private engineSessionId = '';
   private disposed = false;
+  /** `session_settled` 后、下一次用户 prompt 前的迟到子代理帧：无 parent/index 时丢弃
+   *  （避免 settle 后 idIndex 已清理时新建 `subagent:<id>` 幻影卡）。 */
+  private sessionSettled = false;
   /** 主动结束进程（换审批档重启 / 看门狗强杀）期间：旧进程的 exit 回调不得 emit 红错
    *  （this.transport 已指向新实例或已明示结束）。 */
   private suppressExitEmit = false;
@@ -818,11 +904,25 @@ export class OmpRpcAdapter implements EngineAdapter {
   private readonly turnUsage = new TurnUsageAccumulator();
   private readonly settledTools = new SettledTools();
 
-  /** 子代理视图（subagentId → 卡状态 + 过程流）。键 = RPC 帧的 `id`。 */
+  /** 子代理视图（viewKey → 卡状态 + 过程流）。键语义见 `SubagentView.viewKey`：
+   *  普通路径 `${cardId}::${id}`（同卡多成员各自一条），拆卡路径 = `cardId`。 */
   private readonly subagents = new Map<string, SubagentView>();
+  /** engineId → viewKey（按 id 回填/事件路由用）。同一 id 并发多视图时进 ambiguousIds。 */
+  private readonly idIndex = new Map<string, string>();
+  /** 同一 engineId 同时映射到多个存活视图（协议歧义）：id-only 回填拒绝 + 审计。 */
+  private readonly ambiguousIds = new Set<string>();
+  /** N>1 批量派发的父 task 调用 id（父卡抑制；保留到会话结束防迟到 update 幻影卡）。 */
+  private readonly batchTaskParents = new Set<string>();
+  /** 父 task 调用 id → 拆卡槽位 cardId（按 slot 路由 ack/lifecycle）。 */
+  private readonly batchTaskMembers = new Map<string, string[]>();
+  /** 同名子代理的近期 run 台账（拆卡结果年龄守卫；每 id 最多 4 条）。 */
+  private readonly recentRuns = new Map<string, Array<{ startedAt: number; completedAt?: number }>>();
+  /** 已扫描 `<task-result>` 的工具文本长度（toolCallId+kind → 上次长度，防 O(n²)）。 */
+  private readonly resultScanLens = new Map<string, number>();
   /** 批量派发的一张卡内，成员 seq 段分配器（**只增不回收**）。
    *  同 id 终态后被新派发复用时，若按「当前成员数」重算会与存活兄弟撞 seq；这里
-   *  按卡单调递增，删除视图不影响后续分配。 */
+   *  按卡单调递增，删除视图不影响后续分配。拆卡路径每个 cardId 只有一个成员，
+   *  但仍按 cardId 分配（rebuild 时取下一个 ordinal，保证新 stream 不与旧段撞号）。 */
   private readonly cardMemberSeq = new Map<string, number>();
   /** 已上报后台任务 rail 的**子代理**任务（taskId → 进度字段签名）。
    *  签名用于「只在字段变化时 emit」；终态结算时移除（幂等 + 迟到帧不复活）。 */
@@ -831,7 +931,7 @@ export class OmpRpcAdapter implements EngineAdapter {
    *  结算/会话失联按这份归属出账（未上报过的 job 不凭空结算）。 */
   private readonly bgAsyncTaskIds = new Set<string>();
   /** 子代理用量采集（唯一真源 = 子代理自己的转写文件；见 `./subagentUsage`）。 */
-  private readonly subagentUsage = new OmpRpcSubagentUsage();
+  private readonly subagentUsage = new OmpSubagentUsage();
   /** 后台任务账本（共享件）。RPC 有引擎自报的 `awaitingAsyncWork` / `hasPendingAsyncWork`
    *  与 `session_settled`，故按「引擎信号驱动」接（不用 ACP 那套回执文本嗅探）。 */
   private readonly bgLedger: BackgroundLedger;
@@ -888,7 +988,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   private compactCardId: { turnId: number; id: string } | undefined;
 
   constructor(
-    private readonly opts: OmpRpcAdapterOptions,
+    private readonly opts: OmpAdapterOptions,
     private readonly emit: EngineEventSink,
   ) {
     this.mode = opts.permissionMode ?? 'default';
@@ -896,7 +996,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.bgLedger = new BackgroundLedger(
       {
         emit: (status) => this.emit({ type: 'background.status', ...status }),
-        log: (message, fields) => log.debug('engine.omp-rpc', message, fields ?? {}),
+        log: (message, fields) => log.debug('engine.omp', message, fields ?? {}),
       },
       { pendingChannel: false },
     );
@@ -958,7 +1058,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       const sessionId = str(state.sessionId);
       if (sessionId) this.engineSessionId = sessionId;
       // 会话文件路径缺席 = 失去主锚（恢复精度下降）——如实记账。
-      ompRpcAudit('protocol-mismatch', 'get_state-without-sessionFile', state);
+      ompAudit('protocol-mismatch', 'get_state-without-sessionFile', state);
     }
 
     this.applyModelInfo(isRecord(state.model) ? state.model : undefined);
@@ -988,8 +1088,8 @@ export class OmpRpcAdapter implements EngineAdapter {
   private async spawnEngine(): Promise<void> {
     // 新进程的作业 id 从 1 重来：推进代际，让 rail taskId / 账本 key 与上一代隔离。
     this.spawnGen += 1;
-    const spec = resolveOmpCli(buildOmpRpcArgs(this.spawnOptions()), this.opts.cliPath);
-    const transport = new OmpRpcTransport({
+    const spec = resolveOmpCli(buildOmpArgs(this.spawnOptions()), this.opts.cliPath);
+    const transport = new OmpTransport({
       command: spec.command,
       args: spec.args,
       cwd: this.opts.cwd,
@@ -1003,7 +1103,7 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   /** 合并「构造期 resumeSessionId / modelId」与「重启后 override」得到本次 spawn 的
    *  恢复路径与模型。 */
-  private spawnOptions(): OmpRpcAdapterOptions {
+  private spawnOptions(): OmpAdapterOptions {
     return {
       ...this.opts,
       modelId: this.overrideModelId ?? this.opts.modelId,
@@ -1032,14 +1132,14 @@ export class OmpRpcAdapter implements EngineAdapter {
       const catalog = await fetchOmpCatalogCached(true);
       const first = catalog?.models?.[0]?.slug;
       if (!first) {
-        ompRpcAudit('rejected-method', 'resume-model-fallback', 'catalog empty/unavailable');
+        ompAudit('rejected-method', 'resume-model-fallback', 'catalog empty/unavailable');
         return;
       }
       this.overrideModelId = first;
       this.currentModelId = first;
-      log.info('engine.omp-rpc', 'resume model fallback resolved', { model: first, resume });
+      log.info('engine.omp', 'resume model fallback resolved', { model: first, resume });
     } catch (err) {
-      ompRpcAudit('rejected-method', 'resume-model-fallback', String(err));
+      ompAudit('rejected-method', 'resume-model-fallback', String(err));
     }
   }
 
@@ -1057,6 +1157,13 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.clearAsyncWorkCeiling();
     for (const view of this.subagents.values()) view.stream.cancel();
     this.subagents.clear();
+    this.idIndex.clear();
+    this.ambiguousIds.clear();
+    this.batchTaskParents.clear();
+    this.batchTaskMembers.clear();
+    this.recentRuns.clear();
+    this.resultScanLens.clear();
+    this.cardMemberSeq.clear();
     this.bgTaskSigs.clear();
     this.bgAsyncTaskIds.clear();
     this.toolTitles.clear();
@@ -1068,7 +1175,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     await this.closeHostTools();
     const prompt = this.pendingPrompt;
     this.pendingPrompt = undefined;
-    prompt?.reject(new Error('omp-rpc: adapter disposed'));
+    prompt?.reject(new Error('omp: adapter disposed'));
     const transport = this.transport;
     this.transport = undefined;
     await transport?.dispose();
@@ -1101,7 +1208,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   private settleHostCalls(): void {
     for (const [, pending] of this.pendingHostCalls) {
       pending.canceled = true;
-      pending.controller.abort(new Error('omp-rpc: host tool call settled'));
+      pending.controller.abort(new Error('omp: host tool call settled'));
     }
     this.pendingHostCalls.clear();
   }
@@ -1110,13 +1217,17 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     const transport = this.requireTransport();
+    this.sessionSettled = false;
 
     // 思考档：RPC 有 `set_thinking_level`（会话级热切，无需重启）—— 见 `applyThinkingLevel`。
     if (effort) await this.applyThinkingLevel(effort);
 
-    const images = this.collectImages(attachments);
-    if (!text.trim() && images.length === 0) {
+    const { images, notes } = partitionOmpAttachments(attachments);
+    // 非图片附件以 `[附件] path` 附注进正文：OMP 协议无文件块，不注记等于丢弃。
+    const message = withAttachmentNotes(text, notes);
+    if (!message.trim() && images.length === 0) {
       // 红线 8：空载荷会被上游拒且污染历史（omp 侧要求 blocks >= 1）。此处前置拦截。
+      // 纯文档消息经上面的注记后 message 非空，不再被这条红线误伤。
       throw new Error(L('空消息：无正文且无可用图片，已拒绝发送', 'Empty message: no text and no usable image — refused'));
     }
 
@@ -1130,19 +1241,19 @@ export class OmpRpcAdapter implements EngineAdapter {
     // 发双 response，只认 prompt_result 才是终局（32 报告 §A2/M9）。
     const ack = await transport
       .request(
-        { type: 'prompt', id: promptId, message: text, ...(images.length ? { images } : {}) },
+        { type: 'prompt', id: promptId, message, ...(images.length ? { images } : {}) },
         { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS },
       )
       .catch((err: unknown) => {
         this.pendingPrompt = undefined;
         const detail = err instanceof Error ? err.message : String(err);
-        this.emitError('client', L('omp-rpc 消息发送失败', 'omp-rpc prompt failed'), 'omp-rpc-prompt-send-failed');
+        this.emitError('client', L('omp 消息发送失败', 'omp prompt failed'), 'omp-prompt-send-failed');
         this.settleTurn('error', { backgroundPending: false });
         throw new Error(detail);
       });
     if (ack.success === false) {
       // 交付被拒（`agentInvoked:false` 类）——终局仍以 prompt_result 为准；只记诊断。
-      log.warn('engine.omp-rpc', 'prompt ack reported failure', { detail: str(ack.error) ?? '' });
+      log.warn('engine.omp', 'prompt ack reported failure', { detail: str(ack.error) ?? '' });
     }
     await settled;
   }
@@ -1158,7 +1269,7 @@ export class OmpRpcAdapter implements EngineAdapter {
    */
   private async applyThinkingLevel(effort: string): Promise<void> {
     if (this.modelEfforts && this.modelEfforts.length > 0 && !this.modelEfforts.includes(effort)) {
-      ompRpcAudit('protocol-mismatch', 'thinking-level-silent:out-of-domain', {
+      ompAudit('protocol-mismatch', 'thinking-level-silent:out-of-domain', {
         effort,
         available: this.modelEfforts,
       });
@@ -1167,7 +1278,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     const state = await this.getState().catch((err: unknown) => {
       // 回读失败**不是**「引擎不支持」：静默吞掉等于把「档位是否真生效」这条唯一实证通道
       // 关掉 —— 正是 omp 思考档旧伤所在面（14 号 §一.1）。记账（红线 1），继续走。
-      ompRpcAudit('protocol-mismatch', 'thinking-level-readback-failed', {
+      ompAudit('protocol-mismatch', 'thinking-level-readback-failed', {
         effort,
         detail: err instanceof Error ? err.message : String(err),
       });
@@ -1175,7 +1286,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     });
     const applied = state ? str(state.thinkingLevel) : undefined;
     if (applied !== undefined && applied.toLowerCase() !== effort.toLowerCase()) {
-      ompRpcAudit('protocol-mismatch', 'thinking-level-silent:not-applied', { effort, applied });
+      ompAudit('protocol-mismatch', 'thinking-level-silent:not-applied', { effort, applied });
     }
   }
 
@@ -1191,14 +1302,14 @@ export class OmpRpcAdapter implements EngineAdapter {
     // （32 报告 §06g/§B4/B4 实测）。被拒（旧版无此法）→ 记账后回落 plain abort。
     const restored = await transport.request({ type: 'abort_and_restore_queue' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS }).catch(
       (err: unknown) => {
-        log.warn('engine.omp-rpc', 'abort_and_restore_queue failed', { detail: String(err) });
+        log.warn('engine.omp', 'abort_and_restore_queue failed', { detail: String(err) });
         return undefined;
       },
     );
     if (!restored || restored.success !== true) {
-      ompRpcAudit('rejected-method', 'abort_and_restore_queue', restored ?? 'no-response');
+      ompAudit('rejected-method', 'abort_and_restore_queue', restored ?? 'no-response');
       await transport.request({ type: 'abort' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS }).catch((err: unknown) => {
-        log.warn('engine.omp-rpc', 'abort failed', { detail: String(err) });
+        log.warn('engine.omp', 'abort failed', { detail: String(err) });
       });
     }
     // 扣留的排队输入（P2/契约 284 的跨端回填通道）本轮仅留痕，接线在 P3。
@@ -1210,7 +1321,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       const followUp = Array.isArray(restored.data.followUp) ? restored.data.followUp : [];
       const count = steering.length + followUp.length;
       if (count > 0) {
-        log.info('engine.omp-rpc', 'abort withdrew queued input', {
+        log.info('engine.omp', 'abort withdrew queued input', {
           count,
           steering: steering.length,
           followUp: followUp.length,
@@ -1340,7 +1451,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   }
 
   /**
-   * 计划模式：**诚实 no-op**（`PLAN_MODE_SUPPORT['omp-rpc'] === false`，用户裁决 ⑤）。
+   * 计划模式：**诚实 no-op**（`PLAN_MODE_SUPPORT['omp'] === false`，用户裁决 ⑤）。
    *
    * RPC 面**完全不可达 plan**（32 报告 §06e 负验证三连：47 命令无 plan/goal、25 键无
    * plan 字段、`/plan` 落回普通 prompt）。故本方法：
@@ -1379,7 +1490,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       return;
     }
     // 迟到/重复应答（用户连点、卡已被 cancel 收口）：仅留痕，不记兼容审计（非协议漂移）。
-    log.debug('engine.omp-rpc', 'answerPermission for unknown requestId', { requestId });
+    log.debug('engine.omp', 'answerPermission for unknown requestId', { requestId });
   }
 
   /**
@@ -1399,7 +1510,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   ): void {
     this.pendingApprovals.delete(requestId);
     const selected = Array.isArray(optionId) ? optionId[0] : optionId;
-    log.debug('engine.omp-rpc', 'permission answered', {
+    log.debug('engine.omp', 'permission answered', {
       requestId,
       tool: pending.descriptor.toolName,
       optionId: selected ?? '(cancelled)',
@@ -1410,7 +1521,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       this.respondUi(requestId, { cancelled: true });
       if (selected !== undefined) {
         // 非法选项值 = 协议漂移（不是用户取消）→ 记账（红线 1）。
-        ompRpcAudit('protocol-mismatch', 'permission-option-unmapped', { requestId, optionId: selected });
+        ompAudit('protocol-mismatch', 'permission-option-unmapped', { requestId, optionId: selected });
       }
     }
     this.emit({ type: 'permission.resolved', requestId, optionId: selected, note });
@@ -1453,7 +1564,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       if (!existing) this.settleTurn('background', { backgroundKind: 'compact', backgroundPending: false });
     };
     this.emitCompactCard(turnId, cardId, 'in_progress', L('正在压缩上下文…', 'Compacting context…'));
-    const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_RPC_NO_TIMEOUT }).catch((err: unknown) => {
+    const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
       const detail = err instanceof Error ? err.message : String(err);
       this.emitCompactCard(turnId, cardId, 'failed', detail);
       closeTurn();
@@ -1461,7 +1572,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     });
     if (res.success !== true) {
       const detail = str(res.error) ?? L('压缩失败', 'Compaction failed');
-      ompRpcAudit('protocol-mismatch', 'compact-rejected', detail);
+      ompAudit('protocol-mismatch', 'compact-rejected', detail);
       this.emitCompactCard(turnId, cardId, 'failed', detail);
       closeTurn();
       return;
@@ -1493,17 +1604,19 @@ export class OmpRpcAdapter implements EngineAdapter {
   async steer(text: string, attachments?: string[], _messageId?: string): Promise<boolean> {
     const transport = this.transport;
     if (!transport || this.disposed) return false;
-    const images = this.collectImages(attachments);
-    if (!text.trim() && images.length === 0) return false;
+    const { images, notes } = partitionOmpAttachments(attachments);
+    // 与 prompt 同口径：非图片附件注记为 `[附件] path`，纯文档 steer 不再被判空。
+    const message = withAttachmentNotes(text, notes);
+    if (!message.trim() && images.length === 0) return false;
     const id = transport.newId();
     const res = await transport
-      .request({ type: 'steer', id, message: text, ...(images.length ? { images } : {}) }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
+      .request({ type: 'steer', id, message, ...(images.length ? { images } : {}) }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
       .catch((err: unknown) => {
-        ompRpcAudit('rejected-method', 'steer', String(err));
+        ompAudit('rejected-method', 'steer', String(err));
         return undefined;
       });
     if (!res || res.success !== true) {
-      ompRpcAudit('rejected-method', 'steer', res ? (str(res.error) ?? res) : 'no-response');
+      ompAudit('rejected-method', 'steer', res ? (str(res.error) ?? res) : 'no-response');
       return false;
     }
     return true;
@@ -1515,7 +1628,7 @@ export class OmpRpcAdapter implements EngineAdapter {
    *  ⚠ **「建完就干活」需 spawn 期 overlay**：32 报告 §26.2 实测，默认
    *  `goal.continuationModes=["interactive"]` 下 create/resume **都不起回合**；须在
    *  spawn 参数里下发 `--config <overlay>`（`goal.continuationModes:["rpc"]`）才会自动
-   *  续跑。overlay 的构造由启动侧（`buildOmpRpcArgs` 的 `configFiles`）负责 —— 本方法
+   *  续跑。overlay 的构造由启动侧（`buildOmpArgs` 的 `configFiles`）负责 —— 本方法
    *  只发命令，不谎报「已续跑」。 */
   async setGoal(objective: string): Promise<void> {
     const res = await this.goalOp({ op: 'create', objective });
@@ -1539,7 +1652,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.emitGoal(goalInfoFrom(isRecord(res.data) ? (res.data.goal as Record<string, unknown> | undefined) : undefined));
   }
 
-  private goalOp(payload: OmpRpcFrame): Promise<OmpRpcFrame> {
+  private goalOp(payload: OmpFrame): Promise<OmpFrame> {
     const transport = this.requireTransport();
     return transport.request({ type: 'goal', ...payload }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
   }
@@ -1559,10 +1672,10 @@ export class OmpRpcAdapter implements EngineAdapter {
       if (res.success === true && isRecord(res.data) && Array.isArray(res.data.commands)) {
         this.emitCommands(res.data.commands);
       } else if (res.success !== true) {
-        ompRpcAudit('rejected-method', 'get_available_commands', str(res.error) ?? res);
+        ompAudit('rejected-method', 'get_available_commands', str(res.error) ?? res);
       }
     } catch (err) {
-      ompRpcAudit('parse-error', 'command-catalog-fetch-failed', String(err));
+      ompAudit('parse-error', 'command-catalog-fetch-failed', String(err));
     } finally {
       // 目录是 best-effort 面：无论成败都闭合 `commandsReady`（契约：永不 reject）。
       this.settleCommandsReady();
@@ -1598,7 +1711,7 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   // ------------------------------------------------------------- frame mapping
 
-  private handleFrame(frame: OmpRpcFrame): void {
+  private handleFrame(frame: OmpFrame): void {
     if (this.disposed) return;
     const type = str(frame.type);
     if (!type) return;
@@ -1659,7 +1772,7 @@ export class OmpRpcAdapter implements EngineAdapter {
         return;
       case 'host_uri_cancel':
         // CS 不发布任何 URI scheme → 不存在待取消的宿主 URI 请求；如实留痕（不静默）。
-        log.debug('engine.omp-rpc', 'ignoring inbound host_uri_cancel (no URI schemes published)', {
+        log.debug('engine.omp', 'ignoring inbound host_uri_cancel (no URI schemes published)', {
           id: str(frame.id) ?? '',
           targetId: str(frame.targetId) ?? '',
         });
@@ -1667,7 +1780,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       case 'host_tool_update':
         // 宿主工具进度是**出站**帧（宿主 → 引擎）；引擎回灌同 id 的入站 update
         // 属协议噪声（11 号探针 V17 只观测到出站方向）——静默丢弃会掩盖漂移，故留痕。
-        log.debug('engine.omp-rpc', 'ignoring inbound host_tool_update', { id: str(frame.id) ?? '' });
+        log.debug('engine.omp', 'ignoring inbound host_tool_update', { id: str(frame.id) ?? '' });
         return;
       case 'thinking_level_changed':
         this.onThinkingLevelChanged(frame);
@@ -1710,7 +1823,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       case 'response':
         // 无主 response（首个已兑现请求、第二个成为事件）：被拒 prompt 的双 response
         // 形态即此。**不以它判回合结局**（终局信号是 prompt_result），只留诊断痕。
-        log.debug('engine.omp-rpc', 'unmatched response frame', {
+        log.debug('engine.omp', 'unmatched response frame', {
           command: str(frame.command),
           success: frame.success,
         });
@@ -1726,14 +1839,14 @@ export class OmpRpcAdapter implements EngineAdapter {
         return;
       default:
         if (DEFERRED_FRAMES.has(type)) return;
-        ompRpcAudit('unknown-event', `frame:${type}`, frame);
+        ompAudit('unknown-event', `frame:${type}`, frame);
         return;
     }
   }
 
   // ---- 文本 / 思考
 
-  private onMessageFrame(frame: OmpRpcFrame): void {
+  private onMessageFrame(frame: OmpFrame): void {
     const event = isRecord(frame.assistantMessageEvent) ? frame.assistantMessageEvent : undefined;
     if (!event) return;
     const eventType = str(event.type);
@@ -1765,7 +1878,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.turnTextSinceTool = (this.turnTextSinceTool + text).slice(-TEXT_SINCE_TOOL_CAP);
   }
 
-  private onMessageEnd(frame: OmpRpcFrame): void {
+  private onMessageEnd(frame: OmpFrame): void {
     const message = isRecord(frame.message) ? frame.message : undefined;
     if (!message) return;
     if (message.role === 'custom') {
@@ -1812,45 +1925,63 @@ export class OmpRpcAdapter implements EngineAdapter {
     const resultById = new Map(results.map((r) => [r.id, r] as const));
     const messageTs = num(message.timestamp);
     for (const r of results) {
-      const view = this.subagents.get(r.id);
+      const view = this.findViewByEngineId(r.id);
+      if (!view) {
+        ompAudit(
+          'protocol-mismatch',
+          this.ambiguousIds.has(r.id) ? 'subagent-result-ambiguous' : 'task-result-unknown-id',
+          { id: r.id },
+        );
+        continue;
+      }
       // 同名派发复用（模型自选 name 可重复）：投递信封可能晚于新一轮 `started` 才到。
       // 信封时间戳早于当前视图的派发时刻 = 上一轮的结果 —— 绝不能把旧结果/旧终态
       // 盖到新任务与新卡上（rail 会被错误结算成 completed）。
-      if (view && messageTs !== undefined && view.startedAt !== undefined && messageTs < view.startedAt) {
-        ompRpcAudit('protocol-mismatch', 'stale-async-result', {
+      if (messageTs !== undefined && view.startedAt !== undefined && messageTs < view.startedAt) {
+        ompAudit('protocol-mismatch', 'stale-async-result', {
           id: r.id,
           messageTs,
           startedAt: view.startedAt,
         });
         continue;
       }
+      // duration + 近期 run 台账守卫（同名再派发后旧结果在新 started 之后迟到的场景）。
+      if (this.isStaleEnvelope(view, messageTs, r.durationMs)) continue;
       const toolStatus: ToolCallStatus =
         r.status === 'failed' ? 'failed' : r.status === 'cancelled' || r.status === 'aborted' ? 'canceled' : 'completed';
-      if (view) {
+      if (r.output !== undefined) {
+        this.applySubagentResult(view, r.output, {
+          status: r.status,
+          receivedAt: messageTs,
+          durationMs: r.durationMs,
+          source: r.source,
+        });
+      } else {
         view.terminated = true;
+        view.stream.close();
         this.emitSubagentCard(view, {
           status: toolStatus,
           background: false,
           receipt: false,
-          ...(r.output !== undefined ? { text: r.output } : {}),
+          ...(r.abortReason !== undefined ? { text: r.abortReason } : {}),
         });
-        // 投递信封也是子代理后台任务的权威终态（lifecycle 帧丢失时的兜底）；
-        // 未上报过 rail 的任务由 settle 自带归属检查空转。
-        this.settleSubagentBackgroundTask(view, r.status, {
-          ...(r.abortReason !== undefined ? { error: r.abortReason } : {}),
-        });
-      } else {
-        ompRpcAudit('protocol-mismatch', 'task-result-unknown-id', { id: r.id });
       }
+      // 投递信封也是子代理后台任务的权威终态（lifecycle 帧丢失时的兜底）；
+      // 未上报过 rail 的任务由 settle 自带归属检查空转。
+      this.settleSubagentBackgroundTask(view, r.status, {
+        ...(r.abortReason !== undefined ? { error: r.abortReason } : {}),
+      });
       // 投递信封同时是后台作业的**权威终态**（`details.jobs[].jobId`）→ 出账。
       this.settleBackgroundJob(this.asyncTaskId(r.id), 'task');
     }
+    // 自定义消息的 details.jobs[] 也可能带 resultText/resolvedModel（async-result 投递）。
+    this.applyJobSnapshots(message);
     const details = isRecord(message.details) ? message.details : undefined;
     if (details && Array.isArray(details.jobs)) {
       for (const job of details.jobs) {
         if (isRecord(job)) {
           const jobId = str(job.jobId) ?? str(job.id);
-          if (jobId && !this.subagents.has(jobId)) {
+          if (jobId && !this.findViewByEngineId(jobId)) {
             const type = str(job.type);
             this.settleBackgroundJob(this.asyncTaskId(jobId), type);
             // 投递信封的 `details.jobs[]` **不带 status**（真机实测只有
@@ -1913,7 +2044,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.turnTextSinceTool = '';
   }
 
-  private onToolStart(frame: OmpRpcFrame): void {
+  private onToolStart(frame: OmpFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
     this.noteRealToolCall(toolCallId);
@@ -1922,6 +2053,22 @@ export class OmpRpcAdapter implements EngineAdapter {
     const toolName = str(frame.toolName) ?? '';
     const args = isRecord(frame.args) ? frame.args : undefined;
     const intent = str(frame.intent);
+    // N>1 批量 task：拆成每成员一张卡（父派发卡抑制）。start 即发 receipt 卡，
+    // 保证「派发时刻卡面可识别」（契约 199）；ack/lifecycle 到达后升级为运行态。
+    if (toolName === 'task') {
+      const members = this.dispatchMembersFromArgs(args);
+      if (members.length > 1) {
+        this.batchTaskParents.add(toolCallId);
+        const cardIds: string[] = [];
+        members.forEach((member, index) => {
+          const view = this.ensureSplitView(toolCallId, index, member);
+          cardIds.push(view.cardId);
+          this.emitSubagentCard(view, { status: 'in_progress', background: false, receipt: true });
+        });
+        this.batchTaskMembers.set(toolCallId, cardIds);
+        return;
+      }
+    }
     // read 的主体是 `args.path`（引擎把行区间编码在 path 里：`src/foo.ts:204-397`）。
     // intent 常只有「Read ...」的人类描述，同文件不同区间会显示成同一行；path 是唯一
     // 能区分两次读取的权威来源。其余工具仍以 intent 优先（稳定、可读）。
@@ -1936,12 +2083,13 @@ export class OmpRpcAdapter implements EngineAdapter {
     });
   }
 
-  private onToolUpdate(frame: OmpRpcFrame): void {
+  private onToolUpdate(frame: OmpFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
     this.noteRealToolCall(toolCallId);
     const toolName = str(frame.toolName) ?? '';
     const text = resultText(frame.partialResult);
+    if (text !== undefined) this.scanToolResultText(toolCallId, toolName, text, 'update');
     const title = this.takeToolTitle(toolCallId, text);
     // 卡标题只在「本次新定」时下发；rail 标题要的是**当前已定**标题（intent 优先）。
     const railTitle = this.toolTitles.get(toolCallId) ?? title;
@@ -1959,7 +2107,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     });
   }
 
-  private onToolEnd(frame: OmpRpcFrame): void {
+  private onToolEnd(frame: OmpFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
     this.noteRealToolCall(toolCallId);
@@ -1967,6 +2115,10 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.turnWatchdog.releaseTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
     const text = resultText(frame.result);
+    if (text !== undefined) this.scanToolResultText(toolCallId, toolName, text, 'end');
+    // wait/jobs/read agent:// 的 details.jobs[] / results[]：按 id 回填结果/模型
+    //（只回填，不结算 rail —— 419/363）。
+    this.applyJobSnapshots(frame.result);
     const title = this.takeToolTitle(toolCallId, text);
     const railTitle = this.toolTitles.get(toolCallId) ?? title;
     this.observeAsyncJob(frame.result, {
@@ -1974,6 +2126,15 @@ export class OmpRpcAdapter implements EngineAdapter {
       toolName,
       ...(railTitle !== undefined ? { title: railTitle } : {}),
     });
+    // N>1 批量 task 的父卡抑制：ack 的 details.progress[] 确认成员并升级 receipt 卡；
+    // 父派发本身不建卡（用户裁定：正文只显示子代理卡）。
+    if (this.batchTaskParents.has(toolCallId)) {
+      this.syncBatchMembersFromAck(toolCallId, frame);
+      this.toolTitles.delete(toolCallId);
+      this.resultScanLens.delete(`${toolCallId}:update`);
+      this.resultScanLens.delete(`${toolCallId}:end`);
+      return;
+    }
     const turn = this.ensureTurn(false);
     // 后台派发的 task 卡**不收终态**（契约 199：有真终态事件的通道打 `background:true`
     // 并保持 in_progress，由 `subagent_lifecycle` 终态收卡）—— RPC 的 task 工具在
@@ -1994,6 +2155,153 @@ export class OmpRpcAdapter implements EngineAdapter {
     });
     // 卡已收口：标题账本按 toolCallId 释放（长会话不随工具调用数增长）。
     this.toolTitles.delete(toolCallId);
+    this.resultScanLens.delete(`${toolCallId}:update`);
+    this.resultScanLens.delete(`${toolCallId}:end`);
+  }
+
+  /** 工具文本里的 `<task-result>` 信封回填。onToolUpdate 只对 wait/jobs/read agent://
+   *  或文本增长时扫（防 O(n²)）；onToolEnd 全扫（includes 早退）。 */
+  private scanToolResultText(
+    toolCallId: string,
+    toolName: string,
+    text: string,
+    kind: 'update' | 'end',
+  ): void {
+    if (!text.includes('<task-result')) return;
+    if (kind === 'update') {
+      const title = this.toolTitles.get(toolCallId) ?? '';
+      const relevant =
+        toolName === 'wait' ||
+        toolName === 'jobs' ||
+        (toolName === 'read' && title.includes('agent://'));
+      const key = `${toolCallId}:update`;
+      const prev = this.resultScanLens.get(key) ?? 0;
+      if (!relevant && text.length <= prev) return;
+      this.resultScanLens.set(key, text.length);
+    }
+    this.backfillSubagentResults(text, Date.now());
+  }
+
+  /** wait/jobs/read 的 details.jobs[] / details.results[] → 按 id 回填结果/模型。
+   *  只回填，不结算 rail（契约 419/363）。 */
+  private applyJobSnapshots(envelope: unknown): void {
+    if (!isRecord(envelope)) return;
+    const details = isRecord(envelope.details) ? envelope.details : undefined;
+    if (!details) return;
+    const receivedAt = Date.now();
+    for (const key of ['jobs', 'results'] as const) {
+      const list = details[key];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (!isRecord(entry)) continue;
+        const id = str(entry.id) ?? str(entry.jobId);
+        if (!id) continue;
+        const view = this.findViewByEngineId(id);
+        if (!view) continue;
+        this.applySubagentJobResult(view, entry, receivedAt);
+      }
+    }
+  }
+
+  /** N>1 批量 task 的 ack：`details.progress[]` 确认成员并升级 receipt 卡。 */
+  private syncBatchMembersFromAck(toolCallId: string, frame: OmpFrame): void {
+    const result = isRecord(frame.result) ? frame.result : undefined;
+    const details = result && isRecord(result.details) ? result.details : undefined;
+    const progressList = details && Array.isArray(details.progress) ? details.progress : undefined;
+    const asyncRunning = str(asyncJobOf(frame.result)?.state) === 'running';
+    const cardIds = this.batchTaskMembers.get(toolCallId) ?? [];
+    if (progressList && progressList.length > 0) {
+      progressList.forEach((entry, fallbackIndex) => {
+        if (!isRecord(entry)) return;
+        const index = num(entry.index) ?? fallbackIndex;
+        const id = str(entry.id) ?? str(entry.name) ?? `slot:${index}`;
+        const captured = captureTaskPrompt(entry.task) ?? captureTaskPrompt(entry.assignment);
+        let view = this.subagents.get(this.splitCardId(toolCallId, index));
+        if (!view) {
+          view = this.ensureSplitView(toolCallId, index, {
+            id,
+            ...(str(entry.agent) !== undefined ? { agent: str(entry.agent)! } : {}),
+            ...(captured !== undefined ? { taskPrompt: captured.taskPrompt } : {}),
+          });
+        } else {
+          this.setViewId(view, id);
+          const agent = str(entry.agent);
+          if (agent !== undefined && (view.agentType === undefined || view.agentType === 'task')) {
+            view.agentType = agent;
+          }
+          if (view.taskPrompt === undefined && captured !== undefined) {
+            view.taskPrompt = captured.taskPrompt;
+            view.taskPromptTruncated = captured.taskPromptTruncated;
+          }
+        }
+        if (!cardIds.includes(view.cardId)) cardIds.push(view.cardId);
+        view.confirmed = true;
+        if (asyncRunning) view.detached = true;
+        const tokens = num(entry.tokens);
+        const durationMs = num(entry.durationMs);
+        const toolCount = num(entry.toolCount);
+        if (tokens !== undefined || durationMs !== undefined || toolCount !== undefined) {
+          view.stats = {
+            ...(tokens !== undefined ? { totalTokens: tokens } : {}),
+            ...(durationMs !== undefined ? { totalDurationMs: durationMs } : {}),
+            ...(toolCount !== undefined ? { totalToolUseCount: toolCount } : {}),
+          };
+        }
+        const model = str(entry.resolvedModel) ?? str(entry.resolvedModelIdentity);
+        if (model !== undefined) {
+          view.model = model;
+          view.modelSource = 'engine';
+        }
+        const entryStatus = str(entry.status);
+        const toolStatus: ToolCallStatus =
+          entryStatus === 'failed'
+            ? 'failed'
+            : entryStatus === 'aborted' || entryStatus === 'cancelled' || entryStatus === 'canceled'
+              ? 'canceled'
+              : entryStatus === 'completed'
+                ? 'completed'
+                : 'in_progress';
+        // 逐成员终态（failed/aborted/completed）是引擎证据：立即收卡；rail 仍由
+        // lifecycle / async-result / settleLost 结算（ack 终态可能被 lifecycle 纠正，
+        // 提前结算会让注册表终态粘滞与卡面不一致）。
+        if (toolStatus !== 'in_progress') {
+          view.terminated = true;
+          view.stream.close();
+          const now = Date.now();
+          this.recordRecentRun(
+            view.id,
+            view.startedAt ?? now,
+            view.stats?.totalDurationMs !== undefined
+              ? (view.startedAt ?? now) + view.stats.totalDurationMs
+              : now,
+          );
+        }
+        this.emitSubagentCard(view, {
+          status: toolStatus,
+          background: toolStatus === 'in_progress' && view.detached === true,
+          receipt: false,
+        });
+      });
+    } else if (frame.isError !== true) {
+      // ack 既无 error 也无 progress：receipt 卡保留为「已派发」诚实态；审计以便观测。
+      ompAudit('protocol-mismatch', 'batch-ack-without-progress', { toolCallId });
+    }
+    this.batchTaskMembers.set(toolCallId, cardIds);
+    if (frame.isError === true) {
+      const errorText = resultText(frame.result);
+      for (const cardId of cardIds) {
+        const view = this.subagents.get(cardId);
+        if (!view || view.confirmed || view.terminated) continue;
+        view.terminated = true;
+        view.stream.close();
+        this.emitSubagentCard(view, {
+          status: 'failed',
+          background: false,
+          receipt: false,
+          ...(errorText !== undefined ? { text: errorText } : {}),
+        });
+      }
+    }
   }
 
   /**
@@ -2058,7 +2366,7 @@ export class OmpRpcAdapter implements EngineAdapter {
         const id = str(job.id);
         if (!id) continue;
         const type = str(job.type);
-        if (type === 'task' || this.subagents.has(id)) continue;
+        if (type === 'task' || this.findViewByEngineId(id)) continue;
         const status = str(job.status);
         if (status === undefined || status === 'running') continue;
         this.settleBackgroundJob(this.asyncTaskId(id), type);
@@ -2070,7 +2378,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       for (const item of cancelled) {
         if (!isRecord(item)) continue;
         const id = str(item.id);
-        if (!id || this.subagents.has(id)) continue;
+        if (!id || this.findViewByEngineId(id)) continue;
         this.settleBackgroundJob(this.asyncTaskId(id), 'cancelled');
         this.settleAsyncBackgroundTask(id, str(item.status) ?? 'cancelled');
       }
@@ -2082,9 +2390,13 @@ export class OmpRpcAdapter implements EngineAdapter {
     return asyncBackgroundTaskId(this.spawnGen, jobId);
   }
 
-  /** 子代理的 rail taskId（带父 task 调用身份；见 `subagentBackgroundTaskId`）。 */
+  /** 子代理的 rail taskId。普通路径带父 task 调用身份（见 `subagentBackgroundTaskId`）；
+   *  拆卡路径用**槽位稳定身份** `subagent:<parent>:<slot>` —— 引擎 id 会在 ack/lifecycle
+   *  到达时覆盖，若 rail 用可变 id 会在 id 变更后重复注册、旧任务永久 running。 */
   private subagentTaskId(view: SubagentView): string {
-    return subagentBackgroundTaskId(view);
+    return view.splitCard
+      ? `subagent:${view.parentToolCallId ?? 'unknown'}:${view.slotIndex ?? 0}`
+      : subagentBackgroundTaskId(view);
   }
 
   /** 登记一个后台账 key（幂等：账本按 key 去重，重复帧不会重复计数）。 */
@@ -2108,10 +2420,10 @@ export class OmpRpcAdapter implements EngineAdapter {
       this.asyncWorkCeilingTimer = undefined;
       if (this.bgLedger.alive === 0) return;
       // 到点兜底：终态信号未到（引擎静默 / 半死）→ 收账，只向「少计」容错。
-      log.warn('engine.omp-rpc', 'async work ceiling reached — settled synthetic background key', {
+      log.warn('engine.omp', 'async work ceiling reached — settled synthetic background key', {
         asyncGen: this.asyncGen,
       });
-      ompRpcAudit('protocol-mismatch', 'async-work-ceiling', { asyncGen: this.asyncGen });
+      ompAudit('protocol-mismatch', 'async-work-ceiling', { asyncGen: this.asyncGen });
       this.settleBackgroundJobs();
     }, ASYNC_WORK_CEILING_MS);
     this.asyncWorkCeilingTimer.unref?.();
@@ -2158,6 +2470,8 @@ export class OmpRpcAdapter implements EngineAdapter {
     args: Record<string, unknown> | undefined,
     extra: { title?: string; status?: ToolCallStatus; content?: ToolCallContent },
   ): void {
+    // N>1 批量 task 的父派发卡抑制：正文只显示子代理卡（用户裁定方案 B）。
+    if (this.batchTaskParents.has(toolCallId)) return;
     const isTask = toolName === 'task';
     const rawTitle = extra.title;
     // 标题清洗（命令卡的 title 常是整条命令行，可带引擎自加的 `cd …;` 前缀）。
@@ -2192,26 +2506,394 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   // ---- 子代理
 
+  /** 拆卡卡号：一次派发 N>1 时每个槽位一张卡（parent+slot 稳定，不用可变 engine id）。 */
+  private splitCardId(parentToolCallId: string, slotIndex: number): string {
+    return `subagent-card:${parentToolCallId}:${slotIndex}`;
+  }
+
+  /** 视图唯一键：普通路径 `cardId::engineId`（同卡多成员各自一条），拆卡路径 = cardId。 */
+  private viewKeyFor(cardId: string, engineId: string, split: boolean): string {
+    return split ? cardId : `${cardId}::${engineId}`;
+  }
+
+  /** 按 engine id 找视图；并发同 id（ambiguous）时拒绝（回填不认错卡）。 */
+  private findViewByEngineId(id: string): SubagentView | undefined {
+    if (this.ambiguousIds.has(id)) return undefined;
+    const key = this.idIndex.get(id);
+    return key !== undefined ? this.subagents.get(key) : undefined;
+  }
+
+  /** 设置视图的 engine id 并维护 idIndex。
+   *  同名**顺序复用**（旧视图已 terminated）→ 驱逐旧映射、新派发接管；
+   *  同名**并发**（旧视图仍在运行）→ ambiguousIds + 审计，id-only 回填拒绝。
+   *  普通视图 id 应稳定；若变化，调用方必须保证 viewKey 同步重建（本函数会审计）。 */
+  private setViewId(view: SubagentView, nextId: string): void {
+    if (view.id === nextId) {
+      const existingKey = this.idIndex.get(nextId);
+      if (existingKey === undefined) {
+        this.idIndex.set(nextId, view.viewKey);
+      } else if (existingKey !== view.viewKey) {
+        const conflict = this.subagents.get(existingKey);
+        if (conflict && !conflict.terminated) {
+          this.ambiguousIds.add(nextId);
+          ompAudit('protocol-mismatch', 'subagent-id-ambiguous', {
+            id: nextId,
+            a: existingKey,
+            b: view.viewKey,
+          });
+        } else {
+          this.idIndex.set(nextId, view.viewKey);
+          this.ambiguousIds.delete(nextId);
+        }
+      }
+      return;
+    }
+    const oldId = view.id;
+    if (this.idIndex.get(oldId) === view.viewKey) this.idIndex.delete(oldId);
+    const conflictKey = this.idIndex.get(nextId);
+    if (conflictKey !== undefined && conflictKey !== view.viewKey) {
+      const conflict = this.subagents.get(conflictKey);
+      if (conflict && !conflict.terminated) {
+        this.ambiguousIds.add(nextId);
+        ompAudit('protocol-mismatch', 'subagent-id-ambiguous', {
+          id: nextId,
+          a: conflictKey,
+          b: view.viewKey,
+        });
+      } else {
+        // 顺序复用：旧 run 已 terminated，驱逐旧映射，新派发接管。
+        this.idIndex.delete(nextId);
+        this.ambiguousIds.delete(nextId);
+      }
+    }
+    view.id = nextId;
+    this.idIndex.set(nextId, view.viewKey);
+  }
+
+  /** 记录同名子代理的近期 run（结果年龄守卫；每 id 最多 4 条）。 */
+  private recordRecentRun(id: string, startedAt: number, completedAt?: number): void {
+    const list = this.recentRuns.get(id) ?? [];
+    list.push({ startedAt, ...(completedAt !== undefined ? { completedAt } : {}) });
+    if (list.length > 4) list.splice(0, list.length - 4);
+    this.recentRuns.set(id, list);
+  }
+
+  /** 拆卡重试/同名再派发：重置旧 run 的卡面状态，保留稳定身份与槽位。
+   *  关键：`settledTools.delete(cardId)`，否则新 run 的 in_progress 会被旧终态守卫锁死。 */
+  private rebuildView(view: SubagentView): void {
+    const now = Date.now();
+    const oldCompleted =
+      view.stats?.totalDurationMs !== undefined
+        ? (view.startedAt ?? now) + view.stats.totalDurationMs
+        : now;
+    if (view.startedAt !== undefined) this.recordRecentRun(view.id, view.startedAt, oldCompleted);
+    this.settledTools.delete(view.cardId);
+    view.stream.cancel();
+    const ordinal = this.cardMemberSeq.get(view.cardId) ?? 0;
+    this.cardMemberSeq.set(view.cardId, ordinal + 1);
+    view.stream = new SubagentStream(
+      { emit: (f) => this.onSubagentStream(view.viewKey, f) },
+      { seqBase: ordinal * 1_000_000 },
+    );
+    view.startedAt = now;
+    view.terminated = false;
+    view.resultSettled = undefined;
+    view.resultText = undefined;
+    view.resultLen = 0;
+    view.resultSource = undefined;
+    view.confirmed = false;
+    view.sessionFile = undefined;
+    view.agentType = undefined;
+    view.detached = undefined;
+    view.stats = undefined;
+    view.model = undefined;
+    view.modelSource = undefined;
+    view.line = '';
+    if (view.splitCard) view.runEpoch = (view.runEpoch ?? 1) + 1;
+  }
+
+  /** 结果年龄守卫：同名旧 run 的 completed 结果不得写进新卡。
+   *  · 近期 run 台账：旧 run 已完成（completedAt <= 当前 startedAt）且时长匹配 → 旧结果；
+   *  · 无台账时退化为 `receivedAt - durationMs`（500ms 帧/时钟容差），只向「少计」容错。 */
+  private isStaleEnvelope(view: SubagentView, receivedAt?: number, durationMs?: number): boolean {
+    const hasReceivedAt = receivedAt !== undefined;
+    const at = receivedAt ?? Date.now();
+    const startedAt = view.startedAt ?? 0;
+    if (durationMs === undefined) {
+      // 协议漂移：无 duration 时只做时间回退（交付时刻早于 run 起点才拒绝），并审计；
+      // 不再整条丢弃 —— timestamp/duration 并非所有通道都必然存在，硬丢会吞掉合法结果。
+      if (view.splitCard) {
+        ompAudit('protocol-mismatch', 'stale-async-result-unbounded', { id: view.id });
+      }
+      return hasReceivedAt && at < startedAt;
+    }
+    if (view.splitCard && !hasReceivedAt) {
+      // 拆卡无投递时间戳：只能靠 recentRuns + 时长比对；审计以便观测协议漂移。
+      ompAudit('protocol-mismatch', 'stale-async-result-unbounded', { id: view.id });
+    }
+    // 旧 run 台账：拒绝「推算起点落在旧 run 区间内」或「时长与旧 run 相近、且当前 run
+    // 的已流逝时间明显不是这个时长」的信封。
+    //
+    // **已知歧义（如实记录，不做假精度）**：`wait` 快照只给 `durationMs`，没有作业完成
+    // 的绝对时刻 —— 「同名旧 run 的迟到结果」与「同名新 run 的延迟消费结果」在信号上
+    // 不可区分（两者都是 elapsed ≫ duration 且 duration 与旧 run 相近）。本实现选择
+    // **拒绝**（宁可让新卡如实收成「结果未知」，也绝不把旧结果写进新卡：写入错误结果
+    // 是静默污染，且回填按长度去重后不可自愈）。prompt 投递（elapsed ≈ duration）的
+    // 合法结果不受影响 —— 下面 `currentElapsed` 守卫正是为此存在。
+    const inferredStart = at - durationMs;
+    const currentElapsed = Math.max(0, at - startedAt);
+    for (const run of this.recentRuns.get(view.id) ?? []) {
+      if (run.completedAt === undefined || run.completedAt > startedAt) continue;
+      const oldDuration = run.completedAt - run.startedAt;
+      const overlapsOldRun = inferredStart >= run.startedAt && inferredStart <= run.completedAt;
+      const sameLengthButElapsedMismatch =
+        Math.abs(oldDuration - durationMs) <= 5_000 && Math.abs(currentElapsed - durationMs) > 5_000;
+      if (overlapsOldRun || sameLengthButElapsedMismatch) {
+        ompAudit('protocol-mismatch', 'stale-async-result', { id: view.id, durationMs });
+        return true;
+      }
+    }
+    // 拆卡即使没有 timestamp，也用 Date.now() 反推起点：当前 run 不可能在
+    // startedAt + duration 之前完成，因此短旧 run 的迟到结果可被拒；普通路径保持
+    // 旧行为（fixture/旧通道常无 timestamp，硬判会吞掉合法结果）。
+    return (hasReceivedAt || view.splitCard === true) && at - durationMs < startedAt - 500;
+  }
+
+  /** 把一段子代理产物正文写回其卡（只许变长；回填命中即收卡面终态，不结算 rail）。 */
+  private applySubagentResult(
+    view: SubagentView,
+    body: string,
+    opts: {
+      status?: string;
+      receivedAt?: number;
+      durationMs?: number;
+      source?: 'output' | 'preview' | 'merge';
+    } = {},
+  ): boolean {
+    const raw = body.trim();
+    // stale 守卫必须先于空体分支：backfill 扫任意工具文本时，旧 run 的空终态信封
+    // 也会走到这里；先收口会把新卡误标 canceled/failed。
+    if (this.isStaleEnvelope(view, opts.receivedAt, opts.durationMs)) return false;
+    if (!raw) {
+      // 终态信封但无正文（空 <output>/<preview>、aborted 只剩壳）：仍必须收卡，
+      // 否则卡会停在 in_progress 直到会话结算被标成 canceled（旧实现是无条件收口）。
+      const status = opts.status !== undefined ? toolStatusFromEnvelope(opts.status) : undefined;
+      if (status !== undefined) {
+        view.confirmed = true;
+        view.resultSettled = true;
+        view.terminated = true;
+        view.stream.close();
+        this.emitSubagentCard(view, {
+          status,
+          background: false,
+          receipt: false,
+          transcript: [...view.stream.transcript],
+        });
+        return true;
+      }
+      return false;
+    }
+    if (raw.length <= view.resultLen) return false;
+    view.confirmed = true;
+    view.resultText = raw;
+    view.resultLen = raw.length;
+    view.resultSource = opts.source ?? 'output';
+    view.resultSettled = true;
+    view.terminated = true;
+    view.stream.close();
+    const status = toolStatusFromEnvelope(opts.status) ?? 'completed';
+    this.emitSubagentCard(view, {
+      status,
+      background: false,
+      receipt: false,
+      transcript: [...view.stream.transcript],
+    });
+    return true;
+  }
+
+  /** wait/jobs 快照里的 task 作业 → 结果/模型回填。只回填，不结算 rail（419/363）。 */
+  private applySubagentJobResult(view: SubagentView, job: Record<string, unknown>, receivedAt: number): void {
+    const id = str(job.id) ?? str(job.jobId);
+    if (!id || id !== view.id) return;
+    const status = str(job.status);
+    const durationMs = num(job.durationMs);
+    if (status !== 'running') {
+      const startedAt = view.startedAt ?? 0;
+      if (durationMs === undefined) {
+        // 无 duration：只做时间回退（job 到达早于 run 起点才拒绝），审计但不丢。
+        if (receivedAt < startedAt) {
+          ompAudit('protocol-mismatch', 'stale-job-result-unbounded', { id: view.id });
+          return;
+        }
+      } else {
+        // 同 `isStaleEnvelope`：区间重叠 ∨（时长相近 ∧ 已流逝明显不符）→ 旧 run 的结果。
+        // 歧义不可消除（快照无绝对完成时刻），选择拒绝：错误结果写入是静默污染。
+        const inferredStart = receivedAt - durationMs;
+        const currentElapsed = Math.max(0, receivedAt - startedAt);
+        for (const run of this.recentRuns.get(view.id) ?? []) {
+          if (run.completedAt === undefined || run.completedAt > startedAt) continue;
+          const oldDuration = run.completedAt - run.startedAt;
+          const overlapsOldRun = inferredStart >= run.startedAt && inferredStart <= run.completedAt;
+          const sameLengthButElapsedMismatch =
+            Math.abs(oldDuration - durationMs) <= 5_000 && Math.abs(currentElapsed - durationMs) > 5_000;
+          if (overlapsOldRun || sameLengthButElapsedMismatch) {
+            ompAudit('protocol-mismatch', 'stale-job-result', { id: view.id, durationMs });
+            return;
+          }
+        }
+        if (receivedAt - durationMs < startedAt - 500) {
+          ompAudit('protocol-mismatch', 'stale-job-result', { id: view.id, durationMs });
+          return;
+        }
+      }
+    }
+    const model = str(job.resolvedModel) ?? str(job.resolvedModelIdentity);
+    if (model) {
+      view.model = model;
+      view.modelSource = 'engine';
+    }
+    const text = str(job.resultText);
+    if (text) {
+      for (const env of parseTaskResultEnvelopes(text)) {
+        if (env.id !== view.id) continue;
+        this.applySubagentResult(view, env.output ?? '', {
+          status: env.status,
+          receivedAt,
+          durationMs: env.durationMs ?? durationMs,
+          source: env.source,
+        });
+      }
+      return;
+    }
+    if (status === 'running') return;
+    // 作业已终态但无正文：至少收口卡面（不伪造正文）。
+    if (!view.terminated) {
+      view.terminated = true;
+      view.stream.close();
+      this.emitSubagentCard(view, {
+        status: toolStatusFromEnvelope(status) ?? 'completed',
+        background: false,
+        receipt: false,
+        transcript: [...view.stream.transcript],
+      });
+    }
+  }
+
+  /** 扫任意工具文本里的 `<task-result>` 信封（wait / read agent:// / 后台注入）。 */
+  private backfillSubagentResults(text: string, receivedAt: number): void {
+    if (!text.includes('<task-result')) return;
+    for (const env of parseTaskResultEnvelopes(text)) {
+      const view = this.findViewByEngineId(env.id);
+      if (!view) {
+        if (!this.ambiguousIds.has(env.id)) {
+          ompAudit('protocol-mismatch', 'task-result-unknown-id', { id: env.id });
+        }
+        continue;
+      }
+      // 空正文的终态信封也要走 apply（由内部空体分支收卡），不得跳过。
+      this.applySubagentResult(view, env.output ?? '', {
+        status: env.status,
+        receivedAt,
+        durationMs: env.durationMs,
+        source: env.source,
+      });
+    }
+  }
+
+  /** `args.tasks[]` → 拆卡成员（id 先取 name，缺省用 slot:<i>，ack/lifecycle 再覆盖）。 */
+  private dispatchMembersFromArgs(
+    args: Record<string, unknown> | undefined,
+  ): Array<{ id: string; title?: string; agent?: string; taskPrompt?: string }> {
+    const tasks = args?.tasks;
+    if (!Array.isArray(tasks) || tasks.length <= 1) return [];
+    const out: Array<{ id: string; title?: string; agent?: string; taskPrompt?: string }> = [];
+    tasks.forEach((entry, index) => {
+      if (!isRecord(entry)) return;
+      const name = str(entry.name);
+      const id = name ?? str(entry.id) ?? `slot:${index}`;
+      const agent = str(entry.agent);
+      const taskPrompt = str(entry.task);
+      out.push({
+        id,
+        ...(name ? { title: name } : {}),
+        ...(agent ? { agent } : {}),
+        ...(taskPrompt ? { taskPrompt } : {}),
+      });
+    });
+    return out;
+  }
+
+  /** 取/建一个拆卡槽位视图（prebuild 时已建则复用）。 */
+  private ensureSplitView(
+    parentToolCallId: string,
+    slotIndex: number,
+    member: { id: string; title?: string; agent?: string; taskPrompt?: string },
+  ): SubagentView {
+    const cardId = this.splitCardId(parentToolCallId, slotIndex);
+    const existing = this.subagents.get(cardId);
+    if (existing) {
+      if (existing.id !== member.id) this.setViewId(existing, member.id);
+      if (existing.title === undefined && member.title !== undefined) existing.title = member.title;
+      if (existing.agentType === undefined && member.agent !== undefined) existing.agentType = member.agent;
+      if (existing.taskPrompt === undefined && member.taskPrompt !== undefined) {
+        existing.taskPrompt = member.taskPrompt;
+        existing.taskPromptTruncated = false;
+      }
+      return existing;
+    }
+    const turnId = this.activeTurn ? this.activeTurn.id : this.turnId;
+    const ordinal = this.cardMemberSeq.get(cardId) ?? 0;
+    this.cardMemberSeq.set(cardId, ordinal + 1);
+    const view: SubagentView = {
+      id: member.id,
+      viewKey: cardId,
+      cardId,
+      splitCard: true,
+      slotIndex,
+      parentToolCallId,
+      turnId,
+      ...(member.title !== undefined ? { title: member.title } : {}),
+      ...(member.agent !== undefined ? { agentType: member.agent } : {}),
+      ...(member.taskPrompt !== undefined ? { taskPrompt: member.taskPrompt, taskPromptTruncated: false } : {}),
+      startedAt: Date.now(),
+      stream: new SubagentStream(
+        { emit: (f) => this.onSubagentStream(cardId, f) },
+        { seqBase: ordinal * 1_000_000 },
+      ),
+      line: '',
+      confirmed: false,
+      runEpoch: 1,
+      resultLen: 0,
+      terminated: false,
+    };
+    this.subagents.set(cardId, view);
+    this.setViewId(view, member.id);
+    return view;
+  }
+
   /**
    * 子代理三档帧（`subagent_lifecycle` / `subagent_progress` / `subagent_event`）。
    *
    * 卡归属（契约 199「一次派发 = 一张卡」）：帧带 `parentToolCallId` → **归并**到发起它
    * 的 `task` 工具卡（同一 toolCallId）；拿不到父调用时才另开 `subagent:<id>` 卡。
+   * **N>1 批量派发**（`args.tasks.length > 1`）走拆卡：每个槽位一张成员卡，
+   * 槽位卡号 `subagent-card:<parent>:<slot>`，引擎 id 只作寻址/取消/rail 键。
    *
    * 终态二分：RPC 有**真终态事件**（`subagent_lifecycle` terminal + `agent_end{isTerminal}`
    * + `session_settled`）→ 运行期打 `background:true` 保持 in_progress，终态帧收卡
    * （绝不「永远转圈」；也绝不把无终态通道打 background）。
    */
-  private onSubagentFrame(type: string, frame: OmpRpcFrame): void {
+  private onSubagentFrame(type: string, frame: OmpFrame): void {
     const payload = isRecord(frame.payload) ? frame.payload : undefined;
     if (!payload) {
-      ompRpcAudit('parse-error', `subagent-frame:${type}`, frame);
+      ompAudit('parse-error', `subagent-frame:${type}`, frame);
       return;
     }
     const progress = isRecord(payload.progress) ? payload.progress : undefined;
     const id = str(payload.id) ?? (progress ? str(progress.id) : undefined);
     if (!id) return;
-    const view = this.ensureSubagent(id, payload);
+    const view = this.resolveSubagentView(id, payload, progress);
+    if (!view) return;
     if (type === 'subagent_lifecycle') {
       this.onSubagentLifecycle(view, str(payload.status), payload);
       return;
@@ -2224,10 +2906,111 @@ export class OmpRpcAdapter implements EngineAdapter {
     if (event) this.onSubagentEvent(view, event);
   }
 
-  /** 取/建一个子代理视图（幂等；卡 id 尽量归并到父 task 工具卡）。 */
+  /** 帧 → 视图：拆卡槽位优先（parent+index），其次 idIndex（无 parent 的 event 也能落对卡），
+   *  最后才走旧 `ensureSubagent`。批量父调用下未匹配到槽位时**新建拆卡槽位**，
+   *  绝不回退父卡（父卡已抑制，回退会造出用户不要的派发卡）。 */
+  private resolveSubagentView(
+    id: string,
+    payload: Record<string, unknown>,
+    progress: Record<string, unknown> | undefined,
+  ): SubagentView | undefined {
+    const parentToolCallId = str(payload.parentToolCallId);
+    const index = num(payload.index) ?? (progress ? num(progress.index) : undefined);
+    // settle 后、下一次 prompt 前：无 parent/index 的迟到子代理帧直接丢弃，
+    // 否则 idIndex 已清理时会新建 `subagent:<id>` 幻影卡。
+    if (this.sessionSettled && parentToolCallId === undefined && index === undefined) {
+      ompAudit('protocol-mismatch', 'late-subagent-frame-after-settle', { id });
+      return undefined;
+    }
+    const batchParent =
+      parentToolCallId !== undefined && this.batchTaskParents.has(parentToolCallId)
+        ? parentToolCallId
+        : undefined;
+    if (batchParent !== undefined) {
+      if (index !== undefined) {
+        const existing = this.subagents.get(this.splitCardId(batchParent, index));
+        if (existing) {
+          this.setViewId(existing, id);
+          existing.confirmed = true;
+          return this.fillSplitViewFromPayload(existing, payload);
+        }
+      }
+      const byId = this.findViewByEngineId(id);
+      if (byId?.splitCard) {
+        byId.confirmed = true;
+        return this.fillSplitViewFromPayload(byId, payload);
+      }
+      // 并发同 id 且没有 index：无法判定槽位，拒绝并审计。
+      if (this.ambiguousIds.has(id) && index === undefined) {
+        ompAudit('protocol-mismatch', 'subagent-frame-ambiguous', { id });
+        return undefined;
+      }
+      const slot = index ?? this.nextSplitSlot(batchParent);
+      const captured = captureTaskPrompt(payload.assignment) ?? captureTaskPrompt(payload.task);
+      const view = this.ensureSplitView(batchParent, slot, {
+        id,
+        ...(str(payload.agent) !== undefined ? { agent: str(payload.agent)! } : {}),
+        ...(captured !== undefined ? { taskPrompt: captured.taskPrompt } : {}),
+      });
+      view.confirmed = true;
+      return this.fillSplitViewFromPayload(view, payload);
+    }
+    // 无 parent（或 parent 不在 batchTaskParents）的帧：先按 idIndex 找拆卡视图。
+    const byId = this.findViewByEngineId(id);
+    if (byId?.splitCard) {
+      byId.confirmed = true;
+      return this.fillSplitViewFromPayload(byId, payload);
+    }
+    // 并发同 id 且无 parent/index：拒绝猜测（绝不回退「同 parent 第一个未终结视图」）。
+    if (this.ambiguousIds.has(id) && index === undefined) {
+      ompAudit('protocol-mismatch', 'subagent-frame-ambiguous', { id });
+      return undefined;
+    }
+    return this.ensureSubagent(id, payload);
+  }
+
+  /** 批量父调用下下一个空闲槽位（args 缺失/帧无 index 时的兜底）。 */
+  private nextSplitSlot(parentToolCallId: string): number {
+    let max = -1;
+    for (const cardId of this.batchTaskMembers.get(parentToolCallId) ?? []) {
+      const slot = this.subagents.get(cardId)?.slotIndex;
+      if (slot !== undefined) max = Math.max(max, slot);
+    }
+    for (const view of this.subagents.values()) {
+      if (view.parentToolCallId === parentToolCallId && view.slotIndex !== undefined) {
+        max = Math.max(max, view.slotIndex);
+      }
+    }
+    return max + 1;
+  }
+
+  /** 用帧补/覆盖拆卡视图的 run 元数据（新帧有值才写；rebuild 后新值必须能覆盖旧值）。 */
+  private fillSplitViewFromPayload(view: SubagentView, payload: Record<string, unknown>): SubagentView {
+    const title = subagentBackgroundTitle(payload);
+    if (title !== undefined) view.title = title;
+    const agent = str(payload.agent);
+    if (agent !== undefined && (view.agentType === undefined || view.agentType === 'task')) view.agentType = agent;
+    if (view.taskPrompt === undefined) {
+      const captured = captureTaskPrompt(payload.assignment) ?? captureTaskPrompt(payload.task);
+      if (captured) {
+        view.taskPrompt = captured.taskPrompt;
+        view.taskPromptTruncated = captured.taskPromptTruncated;
+      }
+    }
+    const sessionFile = str(payload.sessionFile);
+    if (sessionFile !== undefined) {
+      view.sessionFile = sessionFile;
+      this.subagentUsage.observe(sessionFile);
+    }
+    if (typeof payload.detached === 'boolean') view.detached = payload.detached;
+    return view;
+  }
+
+  /** 取/建一个普通（非拆卡）子代理视图（幂等；卡 id 归并到父 task 工具卡）。
+   *  普通路径保留「同卡多成员聚合」：viewKey = `${cardId}::${id}`。 */
   private ensureSubagent(id: string, payload: Record<string, unknown>): SubagentView {
     const parentToolCallId = str(payload.parentToolCallId);
-    const existing = this.subagents.get(id);
+    const existing = [...this.subagents.values()].find((v) => !v.splitCard && v.id === id);
     const incomingStatus = str(payload.status);
     const incomingTerminal =
       incomingStatus === 'completed' || incomingStatus === 'failed' || incomingStatus === 'aborted';
@@ -2242,9 +3025,21 @@ export class OmpRpcAdapter implements EngineAdapter {
       (incomingStatus === 'started' ||
         (parentToolCallId !== undefined && parentToolCallId !== existing.parentToolCallId))
     ) {
+      const nextCardId = parentToolCallId ?? `subagent:${id}`;
+      this.recordRecentRun(
+        id,
+        existing.startedAt ?? Date.now(),
+        existing.stats?.totalDurationMs !== undefined
+          ? (existing.startedAt ?? Date.now()) + existing.stats.totalDurationMs
+          : Date.now(),
+      );
+      // 同卡重建才释放终态守卫；换父调用的新卡是新 id，旧卡终态保持。
+      if (nextCardId === existing.cardId) this.settledTools.delete(existing.cardId);
       existing.stream.cancel();
-      this.subagents.delete(id);
+      this.subagents.delete(existing.viewKey);
+      if (this.idIndex.get(id) === existing.viewKey) this.idIndex.delete(id);
     } else if (existing) {
+      if (existing.splitCard) return this.fillSplitViewFromPayload(existing, payload);
       // 后到的帧补建缺失字段（`lifecycle` 帧不带 `assignment`/`task`，任务书随
       // `progress` 帧才到）—— 有值才填，绝不用后到的空值把已有值顶掉。
       if (existing.taskPrompt === undefined) {
@@ -2266,16 +3061,18 @@ export class OmpRpcAdapter implements EngineAdapter {
         const title = subagentBackgroundTitle(payload);
         if (title) existing.title = title;
       }
+      existing.confirmed = true;
       return existing;
     }
     const turnId = this.activeTurn ? this.activeTurn.id : this.turnId;
     const cardId = parentToolCallId ?? `subagent:${id}`;
+    const viewKey = this.viewKeyFor(cardId, id, false);
     // 批量派发一张卡聚合多个成员：给每个成员一段互不重叠的 seq（合并侧只认 seq 唯一）。
     // 分配器只增不回收 —— 同 id 终态后被新派发复用时也不会与存活兄弟撞段。
     const ordinal = this.cardMemberSeq.get(cardId) ?? 0;
     this.cardMemberSeq.set(cardId, ordinal + 1);
     const stream = new SubagentStream(
-      { emit: (f) => this.onSubagentStream(id, f) },
+      { emit: (f) => this.onSubagentStream(viewKey, f) },
       { seqBase: ordinal * 1_000_000 },
     );
     const captured =
@@ -2283,6 +3080,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     const title = subagentBackgroundTitle(payload);
     const view: SubagentView = {
       id,
+      viewKey,
       cardId,
       ...(parentToolCallId !== undefined ? { parentToolCallId } : {}),
       turnId,
@@ -2294,9 +3092,12 @@ export class OmpRpcAdapter implements EngineAdapter {
       ...(title !== undefined ? { title } : {}),
       stream,
       line: '',
+      confirmed: true,
+      resultLen: 0,
       terminated: false,
     };
-    this.subagents.set(id, view);
+    this.subagents.set(viewKey, view);
+    this.setViewId(view, id);
     // 子代理转写文件 = 用量（全桶 + 按模型分账）的唯一来源（progress.tokens 不含 cacheRead）。
     this.subagentUsage.observe(view.sessionFile);
     return view;
@@ -2309,14 +3110,28 @@ export class OmpRpcAdapter implements EngineAdapter {
   ): void {
     const terminal = status === 'completed' || status === 'failed' || status === 'aborted';
     if (!terminal) {
+      // 拆卡重试：同一槽位收到新的 started = 引擎内部重试/同名再派发。旧终态必须
+      // 重置（含 settledTools 守卫），否则新 run 的 in_progress 被旧终态锁死。
+      if (view.splitCard && view.terminated && status === 'started') {
+        this.rebuildView(view);
+        view.confirmed = true;
+        if (detail) this.fillSplitViewFromPayload(view, detail);
+      }
       // started：开卡。**只有引擎自报 `detached:true` 的派发才是后台任务** ——
       // 前台/阻塞式子代理卡照开，但不打 background、不上报 rail（旧实现无条件
       // `background:true`，把前台子代理误报成后台任务）。
-      this.emitSubagentCard(view, { status: 'in_progress', ...(view.detached === true ? { background: true } : {}) });
+      view.confirmed = true;
+      this.emitSubagentCard(view, { status: 'in_progress', background: view.detached === true });
       this.ensureSubagentBackgroundTask(view);
       return;
     }
     view.terminated = true;
+    const now = Date.now();
+    this.recordRecentRun(
+      view.id,
+      view.startedAt ?? now,
+      view.stats?.totalDurationMs !== undefined ? (view.startedAt ?? now) + view.stats.totalDurationMs : now,
+    );
     const toolStatus: ToolCallStatus =
       status === 'failed' ? 'failed' : status === 'aborted' ? 'canceled' : 'completed';
     view.stream.close();
@@ -2324,12 +3139,13 @@ export class OmpRpcAdapter implements EngineAdapter {
     // `SettledTools.guard` 会把后续帧锁回该终态，且 `background` 翻 false —— 存活
     // 成员的停止入口随之消失（2026-10-17 对抗审核 P1）。只有最后一个运行中的成员
     // 终态才收卡；中间终态保持 in_progress（detached 的继续保留 background）。
+    // 拆卡路径每个 cardId 只有一个成员，siblingsRunning 恒 false。
     const siblingsRunning = [...this.subagents.values()].some(
       (v) => v !== view && v.cardId === view.cardId && !v.terminated,
     );
     this.emitSubagentCard(view, {
       status: siblingsRunning ? 'in_progress' : toolStatus,
-      ...(siblingsRunning ? (view.detached === true ? { background: true } : {}) : { background: false }),
+      background: siblingsRunning ? view.detached === true : false,
       receipt: false,
       transcript: [...view.stream.transcript],
     });
@@ -2346,8 +3162,23 @@ export class OmpRpcAdapter implements EngineAdapter {
     // 终态帧即使视图已因 `agent_end` 收口也必须放行：progress.status 是 rail 终态的
     // 合法证据之一（agent_end 本身没有成功/失败判据，不能替它下结论）。
     if (view.terminated && !terminalProgress) return;
+    view.confirmed = true;
     const model = str(progress.resolvedModel) ?? str(progress.resolvedModelIdentity);
-    if (model) view.model = model;
+    if (model) {
+      view.model = model;
+      view.modelSource = 'engine';
+    }
+    // 卡面用量（progress 的 tokens 不含 cacheRead —— 仅展示，不参与入账；入账走转写文件）。
+    const tokens = num(progress.tokens);
+    const durationMs = num(progress.durationMs);
+    const toolCount = num(progress.toolCount);
+    if (tokens !== undefined || durationMs !== undefined || toolCount !== undefined) {
+      view.stats = {
+        ...(tokens !== undefined ? { totalTokens: tokens } : {}),
+        ...(durationMs !== undefined ? { totalDurationMs: durationMs } : {}),
+        ...(toolCount !== undefined ? { totalToolUseCount: toolCount } : {}),
+      };
+    }
     this.subagentUsage.observe(str(view.sessionFile) ?? str(progress.sessionFile));
     const intent = str(progress.lastIntent);
     if (intent) {
@@ -2360,8 +3191,8 @@ export class OmpRpcAdapter implements EngineAdapter {
     }
     this.emitSubagentCard(view, {
       status: 'in_progress',
-      ...(view.detached === true ? { background: true } : {}),
-      ...(progress ? { stats: progress } : {}),
+      background: view.detached === true,
+      ...(view.stats !== undefined ? { stats: view.stats } : {}),
     });
     this.emitSubagentBackgroundProgress(view, progress);
   }
@@ -2369,6 +3200,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   /** `subagent_event` = 子代理自己的 AgentSessionEvent（events 级订阅下的全量过程流）。 */
   private onSubagentEvent(view: SubagentView, event: Record<string, unknown>): void {
     if (view.terminated) return;
+    view.confirmed = true;
     const eventType = str(event.type);
     switch (eventType) {
       case 'message_start':
@@ -2394,7 +3226,7 @@ export class OmpRpcAdapter implements EngineAdapter {
         const toolName = str(event.toolName);
         const args = isRecord(event.args) ? event.args : undefined;
         // 展示目标（命令/路径/pattern）与工具名分离：主对话卡面怎么读，子代理过程流
-        // 就怎么读（ShellCard / Read / Grepped…）。旧实现只给工具名，于是 omp-rpc 的
+        // 就怎么读（ShellCard / Read / Grepped…）。旧实现只给工具名，于是 omp 的
         // 子代理转录长期是裸 `bash` / `read` 行（2026-10-19 用户实拍收口）。
         const target = toolName !== undefined ? ompToolTarget(toolName, args, this.opts.cwd) : undefined;
         const toolKind = toolName !== undefined ? ompToolKind(toolName) : undefined;
@@ -2470,7 +3302,16 @@ export class OmpRpcAdapter implements EngineAdapter {
           // （失败/被取消的子代理在 rail 上永久显示「已完成」）。rail 终态统一由
           // lifecycle / progress.status / async-result 信封裁决；三者都没来则
           // session_settled 如实标 lost。这里只收卡面（终态→终态允许纠正）。
+          view.confirmed = true;
           view.terminated = true;
+          const now = Date.now();
+          this.recordRecentRun(
+            view.id,
+            view.startedAt ?? now,
+            view.stats?.totalDurationMs !== undefined
+              ? (view.startedAt ?? now) + view.stats.totalDurationMs
+              : now,
+          );
           view.stream.close();
           this.emitSubagentCard(view, { status: 'completed', background: false, receipt: false, transcript: [...view.stream.transcript] });
           this.harvestSubagentUsage();
@@ -2483,14 +3324,14 @@ export class OmpRpcAdapter implements EngineAdapter {
   }
 
   /** SubagentStream 出口：把（带进度行的）变化条目转成卡内容（进度行为空则沿用旧值）。 */
-  private onSubagentStream(id: string, frame: SubagentProgressFrame): void {
-    const view = this.subagents.get(id);
+  private onSubagentStream(viewKey: string, frame: SubagentProgressFrame): void {
+    const view = this.subagents.get(viewKey);
     if (!view) return;
     if (frame.line) view.line = frame.line;
     this.emitSubagentCard(view, {
       ...(view.terminated
         ? {}
-        : { status: 'in_progress' as ToolCallStatus, ...(view.detached === true ? { background: true } : {}) }),
+        : { status: 'in_progress' as ToolCallStatus, background: view.detached === true }),
       ...(frame.transcript && frame.transcript.length > 0 ? { transcript: frame.transcript } : {}),
     });
   }
@@ -2521,7 +3362,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       type: 'background.task.upsert',
       task: {
         id: taskId,
-        engine: OMP_RPC_ENGINE_ID,
+        engine: OMP_ENGINE_ID,
         kind: 'subagent',
         status: 'running',
         title: view.title ?? view.id,
@@ -2587,7 +3428,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       type: 'background.task.upsert',
       task: {
         id: taskId,
-        engine: OMP_RPC_ENGINE_ID,
+        engine: OMP_ENGINE_ID,
         kind: 'subagent',
         status: 'running',
         title: view.title ?? view.id,
@@ -2642,7 +3483,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       type: 'background.task.upsert',
       task: {
         id: taskId,
-        engine: OMP_RPC_ENGINE_ID,
+        engine: OMP_ENGINE_ID,
         kind,
         status: 'running',
         title: ctx.title ?? type ?? jobId,
@@ -2673,23 +3514,36 @@ export class OmpRpcAdapter implements EngineAdapter {
     const error = reason ?? L('会话已结算，任务结果未知', 'Session settled before the task reported a result');
     const lostViews: SubagentView[] = [];
     for (const view of this.subagents.values()) {
-      if (view.detached !== true || view.terminated) continue;
+      // rail 结算与卡面收口**分离**：rail 对所有仍上报过的任务出账（含已回填结果、
+      // 但 lifecycle 终态未到的），卡面只对未 terminated 的视图收口 —— 否则
+      // resultSettled 的卡会被 canceled 覆盖产物，或 rail 永久 running（契约 419）。
       const taskId = this.subagentTaskId(view);
-      // 未上报过 rail 的（理论上不该有）也要收卡，只是不凭空发 settled。
       const reported = this.bgTaskSigs.delete(taskId);
-      // 先全部置终态再逐张发卡：批量派发共享 cardId，边标边发会让第一张卡在兄弟
-      // 仍「运行中」时收口（停止入口提前消失）。
+      if (reported) this.emit({ type: 'background.task.settled', taskId, status: 'lost', error });
+      if (view.terminated) continue;
+      // 四态：terminated 已由引擎收口 → 跳过；resultSettled 由信封收口 → 跳过；
+      // 拆卡未确认/无结果 → canceled；普通路径保持 detached===true 原语义。
+      const shouldSettle = view.splitCard ? !view.resultSettled : view.detached === true;
+      if (!shouldSettle) continue;
       view.terminated = true;
       view.stream.close();
       lostViews.push(view);
-      if (reported) this.emit({ type: 'background.task.settled', taskId, status: 'lost', error });
     }
     for (const view of lostViews) {
       this.emitSubagentCard(view, {
         status: 'canceled',
         background: false,
         receipt: false,
-        text: error,
+        ...(view.resultText !== undefined
+          ? { text: view.resultText }
+          : {
+              text: this.ambiguousIds.has(view.id)
+                ? L(
+                    '结果归属不明（同名子代理并发），未写入该卡',
+                    'Result attribution ambiguous (same-name subagents); not written to this card',
+                  )
+                : error,
+            }),
         transcript: [...view.stream.transcript],
       });
     }
@@ -2700,8 +3554,9 @@ export class OmpRpcAdapter implements EngineAdapter {
     if (lostViews.length > 0) this.harvestSubagentUsage();
   }
 
-  /** 组装并下发一张子代理卡（归并到 `view.cardId`；`content.progress` 只在有值时
-   *  建键 —— TaskCard 判据由 `toolKind === 'task'` 兜底，不依赖 progress 恒在）。 */
+  /** 组装并下发一张子代理卡（`view.cardId`；`content.progress` 只在有值时建键 ——
+   *  TaskCard 判据由 `toolKind === 'task'` 兜底，不依赖 progress 恒在）。
+   *  普通路径一张卡聚合多个成员（旧语义保留）；拆卡路径每张卡一个成员。 */
   private emitSubagentCard(
     view: SubagentView,
     extra: {
@@ -2713,47 +3568,76 @@ export class OmpRpcAdapter implements EngineAdapter {
       text?: string;
     },
   ): void {
-    const stats = extra.stats;
-    // 同一张卡可能聚合**批量派发**的多个子代理（共享 parentToolCallId）：取消按钮要
-    // 能一次停掉这一批，故把仍在运行的引擎侧 id 全带上（终态的不列，按钮随之消失）。
-    const runningIds = [...this.subagents.entries()]
-      .filter(([, v]) => v.cardId === view.cardId && !v.terminated)
-      .map(([id]) => id);
-    // 完整历史寻址：该卡全部成员（含已终态）按创建顺序；`sessionFile` 只取
-    // `transcriptIds[0]` 对应成员 —— 两者必须同源，否则重启后直接读文件会
-    // 「标题是成员 A、内容是成员 B」。
-    const cardViews = [...this.subagents.values()].filter((v) => v.cardId === view.cardId);
-    const transcriptIds = cardViews.map((v) => v.id);
-    const primarySessionFile = cardViews[0]?.sessionFile;
+    // 同一张卡可能聚合**批量派发**的多个子代理（普通路径，共享 parentToolCallId）；
+    // 拆卡路径每张卡只有一个成员。取消按钮按 runningIds 寻址（终态的不列）。
+    const cardViews = view.splitCard
+      ? [view]
+      : [...this.subagents.values()].filter((v) => v.cardId === view.cardId);
+    // 未确认或仍为占位 id（slot:<i>）的拆卡视图不写寻址键：⤢/停止不能拿占位 id
+    // 去拉转录或发取消；真实 id 到达后同一张卡自动补齐。
+    const isRealId = (v: SubagentView): boolean =>
+      !v.splitCard || (v.confirmed && !v.id.startsWith('slot:'));
+    const runningIds = cardViews.filter((v) => !v.terminated && isRealId(v)).map((v) => v.id);
+    const transcriptIds = cardViews.filter(isRealId).map((v) => v.id);
+    const primarySessionFile = cardViews.find(isRealId)?.sessionFile;
+    // 拆卡：标题 = 成员名；未确认/占位 id 时省略，让渲染层用 t('subagentTask') 兜底
+    //（绝不把 slot:<i> 或合成卡号写进卡头）。普通路径标题由父 task 卡提供（不覆盖）。
+    const splitTitle = view.splitCard
+      ? (view.title ?? (view.id.startsWith('slot:') ? undefined : view.id))
+      : undefined;
+    const statsSource =
+      view.stats ??
+      (extra.stats
+        ? {
+            totalTokens: num(extra.stats.tokens),
+            totalDurationMs: num(extra.stats.durationMs),
+            totalToolUseCount: num(extra.stats.toolCount),
+          }
+        : undefined);
+    const hasStats =
+      statsSource !== undefined &&
+      (statsSource.totalTokens !== undefined ||
+        statsSource.totalDurationMs !== undefined ||
+        statsSource.totalToolUseCount !== undefined);
     const subagent: NonNullable<ToolCallContent['subagent']> = {
       ...(view.agentType !== undefined ? { agentType: view.agentType } : {}),
       ...(runningIds.length > 0 ? { ids: runningIds } : {}),
       ...(transcriptIds.length > 0 ? { transcriptIds } : {}),
       ...(primarySessionFile !== undefined ? { sessionFile: primarySessionFile } : {}),
-      ...(view.model !== undefined ? { model: view.model, modelSource: 'engine' as const } : {}),
-      ...(stats
+      ...(view.model !== undefined
+        ? { model: view.model, modelSource: view.modelSource ?? ('engine' as const) }
+        : {}),
+      ...(hasStats
         ? {
             stats: {
-              ...(num(stats.tokens) !== undefined ? { totalTokens: num(stats.tokens) } : {}),
-              ...(num(stats.durationMs) !== undefined ? { totalDurationMs: num(stats.durationMs) } : {}),
-              ...(num(stats.toolCount) !== undefined ? { totalToolUseCount: num(stats.toolCount) } : {}),
+              ...(statsSource.totalTokens !== undefined ? { totalTokens: statsSource.totalTokens } : {}),
+              ...(statsSource.totalDurationMs !== undefined
+                ? { totalDurationMs: statsSource.totalDurationMs }
+                : {}),
+              ...(statsSource.totalToolUseCount !== undefined
+                ? { totalToolUseCount: statsSource.totalToolUseCount }
+                : {}),
             },
           }
         : {}),
+      ...(view.splitCard && view.runEpoch !== undefined ? { runEpoch: view.runEpoch } : {}),
+      ...(view.resultSource !== undefined ? { resultSource: view.resultSource } : {}),
     };
-    // 进度行随帧携带**当前真值**：空串会经渲染层 `{...prev.progress, ...next.progress}`
-    // 浅合并把已有的行冲空，故**有值才建键**（`line` 在类型上即可选，见 ToolCallContent.progress）。
+    // 进度行随帧携带**当前真值**：空串会经渲染层浅合并把已有的行冲空，故有值才建键。
     const progress: NonNullable<ToolCallContent['progress']> = {
       ...(view.line ? { line: view.line } : {}),
       ...(extra.transcript && extra.transcript.length > 0 ? { transcript: [...extra.transcript] } : {}),
     };
     const hasProgress = Object.keys(progress).length > 0;
+    const text = view.resultText ?? extra.text;
     const content = buildToolContent({
       ...(view.taskPrompt !== undefined ? { taskPrompt: view.taskPrompt } : {}),
       ...(view.taskPromptTruncated !== undefined ? { taskPromptTruncated: view.taskPromptTruncated } : {}),
       ...(Object.keys(subagent).length > 0 ? { subagent } : {}),
-      ...(hasProgress ? { progress } : {}),
-      ...(extra.text !== undefined ? { text: extra.text } : {}),
+      // 拆卡每帧都带 progress（哪怕空对象）：rebuild 的 runEpoch 变化需要走
+      // mergeToolContent 的 progress 分支才能立即清掉旧 run 的进度/转录。
+      ...(hasProgress || view.splitCard ? { progress } : {}),
+      ...(text !== undefined ? { text } : {}),
       ...(extra.background !== undefined ? { background: extra.background } : {}),
       ...(extra.receipt !== undefined ? { receipt: extra.receipt } : {}),
     });
@@ -2763,6 +3647,7 @@ export class OmpRpcAdapter implements EngineAdapter {
         toolCallId: view.cardId,
         toolKind: 'task',
         toolName: 'task',
+        ...(splitTitle !== undefined ? { title: splitTitle } : {}),
         ...(extra.status !== undefined ? { status: extra.status } : {}),
         ...(content !== undefined ? { content } : {}),
       },
@@ -2798,14 +3683,14 @@ export class OmpRpcAdapter implements EngineAdapter {
    * 留痕 + 审计；不凭空造事件、也不把它当成本地队列的来源（红线 1：不静默吞、也不
    * 假装有面）。恢复/扣留走 `cancel()` 的 `abort_and_restore_queue` 通道。
    */
-  private onQueueUpdate(frame: OmpRpcFrame): void {
+  private onQueueUpdate(frame: OmpFrame): void {
     const steering = Array.isArray(frame.steering) ? frame.steering.length : 0;
     const followUp = Array.isArray(frame.followUp) ? frame.followUp.length : 0;
-    log.debug('engine.omp-rpc', 'queue_update', { steering, followUp });
+    log.debug('engine.omp', 'queue_update', { steering, followUp });
   }
 
   /** `goal_updated`（含 pause/drop 的「前置 flush」帧）→ `goal.update`（`emitGoal` 去重）。 */
-  private onGoalUpdated(frame: OmpRpcFrame): void {
+  private onGoalUpdated(frame: OmpFrame): void {
     const goal = isRecord(frame.goal) ? frame.goal : undefined;
     this.emitGoal(goalInfoFrom(goal));
   }
@@ -2823,7 +3708,7 @@ export class OmpRpcAdapter implements EngineAdapter {
    * ——「不属于任何对话回合」正是该形态的定义），**不**凭空开一个回合（开了没有 `agent_end`
    * 收口的回合会喂出假看门狗告警）。
    */
-  private onTodoReminder(frame: OmpRpcFrame): void {
+  private onTodoReminder(frame: OmpFrame): void {
     if (!Array.isArray(frame.todos)) return;
     const entries = mapOmpTodos(frame.todos) ?? [];
     if (this.activeTurn) this.emit({ type: 'plan.update', turnId: this.activeTurn.id, entries });
@@ -2835,7 +3720,7 @@ export class OmpRpcAdapter implements EngineAdapter {
    * transcript、不起回合；32 报告 §2A.2）。CS 用系统公告承载（turnId -1 哨兵），
    * 与模型正文物理分流 —— 不伪装成模型回复、也不静默丢弃。
    */
-  private onCommandOutput(frame: OmpRpcFrame): void {
+  private onCommandOutput(frame: OmpFrame): void {
     const text = str(frame.text);
     if (!text) return;
     this.emit({ type: 'system.notice', turnId: -1, text });
@@ -2843,7 +3728,7 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   // ---- 回合收尾
 
-  private onTurnEnd(frame: OmpRpcFrame): void {
+  private onTurnEnd(frame: OmpFrame): void {
     const message = isRecord(frame.message) ? frame.message : undefined;
     if (!message || message.role !== 'assistant') return;
     // turn_end 重复末条 assistant（usage 与 message_end 相同）—— **不在这里再计一次**
@@ -2852,7 +3737,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     if (duration !== undefined) this.turnDurationObservedMs = duration;
   }
 
-  private onAgentEnd(frame: OmpRpcFrame): void {
+  private onAgentEnd(frame: OmpFrame): void {
     // `agent_end` 上只有 `awaitingAsyncWork`（wire events.ts:19-34 的 AgentEndEvent）；
     // `hasPendingAsyncWork` 是 **`get_state`** 的字段（state.ts:122-125），**不在**本帧上
     // —— 早先读 `frame.hasPendingAsyncWork` 是永假死条件，已移除（别把它读回来当补拉通道）。
@@ -2867,14 +3752,14 @@ export class OmpRpcAdapter implements EngineAdapter {
     else if (frame.isTerminal === true) this.settleBackgroundJobs();
   }
 
-  private onPromptResult(frame: OmpRpcFrame): void {
+  private onPromptResult(frame: OmpFrame): void {
     const id = str(frame.id);
     const pending = this.pendingPrompt;
     const turn = this.activeTurn;
     // 过滤「受理即欠」的迟到 prompt_result（被 remove 的排队 prompt 也会收到收据，
     // 32 报告 §4.4）：只认属于当前宿主 prompt 的那一条。
     if (!pending || (id !== undefined && id !== pending.id)) {
-      log.debug('engine.omp-rpc', 'prompt_result for unknown prompt id', { id, status: str(frame.status) });
+      log.debug('engine.omp', 'prompt_result for unknown prompt id', { id, status: str(frame.status) });
       return;
     }
     if (!turn) return;
@@ -2890,11 +3775,22 @@ export class OmpRpcAdapter implements EngineAdapter {
   }
 
   private onSessionSettled(): void {
+    this.sessionSettled = true;
     // `session_settled` = 引擎把后台任务一并算完的权威完结信号（32 报告 §24.7.2）：
     // 所有登记中的后台账在此清账（只向「少计」方向容错 —— 宁可提前消停，绝不挂整夜）。
     this.settleBackgroundJobs();
     // 仍挂在后台任务 rail 上的 detached 子代理 / 异步作业：没有终态证据 → 如实标 lost。
     this.settleLostBackgroundTasks();
+    // 会话结算后拆卡台账清空（避免只增不减）；视图本身保留供迟到帧/历史寻址。
+    // `batchTaskParents` **不清**：迟到的父 update/end 仍须被抑制，否则会造幻影派发卡；
+    // 它只在 dispose 时随适配器一起清空（集合很小）。
+    this.batchTaskMembers.clear();
+    // 并发同 id 的歧义映射同步删除：settle 后迟到的 id-only 结果不得再落到
+    // idIndex 最后一次指向的视图（那可能不是真正归属）。
+    for (const id of this.ambiguousIds) this.idIndex.delete(id);
+    this.ambiguousIds.clear();
+    this.recentRuns.clear();
+    this.resultScanLens.clear();
     const turn = this.activeTurn;
     if (!turn) return;
     // 宿主回合的终局已由 prompt_result 收口；到这里仍开着的是**引擎自发回合**
@@ -2921,7 +3817,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   /** 在途引擎重试的 retryId（`abort_retry` 无参数——引擎级单飞，存它只为去重）。 */
   private engineRetryId: string | undefined;
 
-  private onAutoRetryStart(frame: OmpRpcFrame): void {
+  private onAutoRetryStart(frame: OmpFrame): void {
     const turnId = this.ensureTurn(false);
     const attempt = num(frame.attempt) ?? 1;
     const maxAttempts = num(frame.maxAttempts) ?? 10;
@@ -2942,7 +3838,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     });
   }
 
-  private onAutoRetryEnd(frame: OmpRpcFrame): void {
+  private onAutoRetryEnd(frame: OmpFrame): void {
     const retryId = this.engineRetryId ?? 'omp-retry';
     this.engineRetryId = undefined;
     const attempts = num(frame.attempt) ?? 1;
@@ -2968,18 +3864,18 @@ export class OmpRpcAdapter implements EngineAdapter {
     await this.requireTransport()
       .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
       .catch((err: unknown) => {
-        log.warn('engine.omp-rpc', 'abort_retry failed', { error: String(err) });
+        log.warn('engine.omp', 'abort_retry failed', { error: String(err) });
       });
   }
 
-  private onAutoCompactionStart(frame: OmpRpcFrame): void {
+  private onAutoCompactionStart(frame: OmpFrame): void {
     const turnId = this.compactionTurnId();
     this.emitCompactCard(turnId, this.compactCardIdFor(turnId), 'in_progress', L('自动压缩上下文…', 'Auto-compacting context…'), {
       reason: str(frame.reason),
     });
   }
 
-  private onAutoCompactionEnd(frame: OmpRpcFrame): void {
+  private onAutoCompactionEnd(frame: OmpFrame): void {
     const turnId = this.compactionTurnId();
     const cardId = this.compactCardIdFor(turnId);
     const result = isRecord(frame.result) ? frame.result : undefined;
@@ -3004,7 +3900,7 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   // ---- 审批 / 提问
 
-  private onExtensionUiRequest(frame: OmpRpcFrame): void {
+  private onExtensionUiRequest(frame: OmpFrame): void {
     const id = str(frame.id);
     const method = str(frame.method);
     if (!id || !method) return;
@@ -3014,7 +3910,7 @@ export class OmpRpcAdapter implements EngineAdapter {
         : [];
       if (options.length === 0) {
         // 无选项的 select 无法呈现 —— 记账并显式取消（不静默悬挂）。
-        ompRpcAudit('protocol-mismatch', 'select-without-options', frame);
+        ompAudit('protocol-mismatch', 'select-without-options', frame);
         this.respondUi(id, { cancelled: true });
         return;
       }
@@ -3052,7 +3948,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     }
     if (IGNORED_UI_METHODS.has(method)) return;
     // 未识别的交互帧：不处理会让引擎挂住 —— 记账后显式取消（绝不静默悬挂）。
-    ompRpcAudit('unknown-event', `extension_ui_request:${method}`, frame);
+    ompAudit('unknown-event', `extension_ui_request:${method}`, frame);
     this.respondUi(id, { cancelled: true });
   }
 
@@ -3090,13 +3986,13 @@ export class OmpRpcAdapter implements EngineAdapter {
    * 无人值守（赛马角色会话）：直接回 `Approve`（对齐 claude / 旧 omp 的 unattended
    * 「自动批准防死锁」），否则 bash 档审批会在无人应答时把整回合挂死。
    */
-  private onApprovalRequest(id: string, options: string[], frame: OmpRpcFrame): void {
+  private onApprovalRequest(id: string, options: string[], frame: OmpFrame): void {
     const rawTitle = str(frame.title);
     // 解析失败（title 没有 `Allow tool: ` 前缀 = 协议漂移）也要出卡：正文退化为原始 title，
     // 绝不因为「解析不了」就把审批吞成无声。
     const descriptor = parseToolApprovalTitle(rawTitle) ?? unknownApproval(rawTitle);
     if (this.opts.unattended) {
-      log.info('engine.omp-rpc', 'unattended: auto-approving permission request', {
+      log.info('engine.omp', 'unattended: auto-approving permission request', {
         requestId: id,
         tool: descriptor?.toolName ?? 'unknown',
       });
@@ -3134,17 +4030,17 @@ export class OmpRpcAdapter implements EngineAdapter {
    *
    * 无人值守：全部按 `recommended`（越界退首项）自动作答，**不出卡**（防回合 abort）。
    */
-  private onAskRequest(id: string, frame: OmpRpcFrame): void {
+  private onAskRequest(id: string, frame: OmpFrame): void {
     const { questions, dropped } = parseAskQuestions(frame);
-    if (dropped > 0) ompRpcAudit('parse-error', 'ask-question-dropped', { requestId: id, dropped });
+    if (dropped > 0) ompAudit('parse-error', 'ask-question-dropped', { requestId: id, dropped });
     if (questions.length === 0) {
       // 无有效提问：引擎会因 answers 长度不符抛错 → 显式取消（ask 取消 = abort 该回合）。
-      ompRpcAudit('parse-error', 'ask-without-questions', frame);
+      ompAudit('parse-error', 'ask-without-questions', frame);
       this.respondUi(id, { cancelled: true });
       return;
     }
     if (this.opts.unattended) {
-      log.info('engine.omp-rpc', 'unattended: auto-answering ask form', {
+      log.info('engine.omp', 'unattended: auto-answering ask form', {
         requestId: id,
         questions: questions.length,
       });
@@ -3287,10 +4183,10 @@ export class OmpRpcAdapter implements EngineAdapter {
    * 无人值守：select 取首项、confirm 回 `confirmed:true`、input/editor **回取消**
    * （没有文本可自动编造 —— 红线：绝不替用户编造答案）。
    */
-  private onSingleValueRequest(id: string, frame: OmpRpcFrame): void {
+  private onSingleValueRequest(id: string, frame: OmpFrame): void {
     const question = parseGenericQuestion(frame);
     if (!question) {
-      ompRpcAudit('unknown-event', `extension_ui_request:${str(frame.method) ?? '?'}`, frame);
+      ompAudit('unknown-event', `extension_ui_request:${str(frame.method) ?? '?'}`, frame);
       this.respondUi(id, { cancelled: true });
       return;
     }
@@ -3337,7 +4233,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     if (response === undefined) {
       this.respondUi(pending.uiId, { cancelled: true });
       if (selected !== undefined) {
-        ompRpcAudit('protocol-mismatch', 'ui-option-unmapped', {
+        ompAudit('protocol-mismatch', 'ui-option-unmapped', {
           requestId,
           method: pending.question.method,
           optionId: selected,
@@ -3366,10 +4262,10 @@ export class OmpRpcAdapter implements EngineAdapter {
     if (!specs || specs.length === 0) return;
     this.hostTools = await OmpHostToolsBridge.connect(specs, {
       cwd: this.opts.cwd,
-      audit: (kind, detail, raw) => ompRpcAudit(kind, detail, raw),
-      warn: (message, data) => log.warn('engine.omp-rpc', message, data ?? {}),
+      audit: (kind, detail, raw) => ompAudit(kind, detail, raw),
+      warn: (message, data) => log.warn('engine.omp', message, data ?? {}),
     }).catch((err: unknown) => {
-      ompRpcAudit('rejected-method', 'host-tools-bridge-connect-failed', String(err));
+      ompAudit('rejected-method', 'host-tools-bridge-connect-failed', String(err));
       return undefined;
     });
     await this.registerHostTools();
@@ -3394,16 +4290,16 @@ export class OmpRpcAdapter implements EngineAdapter {
         { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS },
       );
       if (res.success !== true) {
-        ompRpcAudit('rejected-method', 'host-tools-register-rejected', {
+        ompAudit('rejected-method', 'host-tools-register-rejected', {
           detail: str(res.error) ?? res,
           tools: names,
         });
         await this.closeHostTools();
         return;
       }
-      log.info('engine.omp-rpc', 'host tools registered', { count: names.length });
+      log.info('engine.omp', 'host tools registered', { count: names.length });
     } catch (err) {
-      ompRpcAudit('rejected-method', 'host-tools-register-failed', String(err));
+      ompAudit('rejected-method', 'host-tools-register-failed', String(err));
       await this.closeHostTools();
     }
   }
@@ -3415,11 +4311,11 @@ export class OmpRpcAdapter implements EngineAdapter {
     await bridge?.close().catch(() => undefined);
   }
 
-  private onHostToolCall(frame: OmpRpcFrame): void {
+  private onHostToolCall(frame: OmpFrame): void {
     const callId = str(frame.id);
     const toolName = str(frame.toolName);
     if (!callId || !toolName) {
-      ompRpcAudit('parse-error', 'host_tool_call-incomplete', frame);
+      ompAudit('parse-error', 'host_tool_call-incomplete', frame);
       return;
     }
     const pending: PendingHostCall = {
@@ -3432,7 +4328,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.pendingHostCalls.set(callId, pending);
     const args = isRecord(frame.arguments) ? frame.arguments : {};
     void this.executeHostCall(pending, args).catch((err: unknown) => {
-      log.warn('engine.omp-rpc', 'host tool call failed', { toolName, detail: String(err) });
+      log.warn('engine.omp', 'host tool call failed', { toolName, detail: String(err) });
     });
   }
 
@@ -3494,7 +4390,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     const transport = this.transport;
     if (!transport) return;
     const budget = transport.maxOutboundBytes;
-    const full: OmpRpcFrame = {
+    const full: OmpFrame = {
       type: 'host_tool_result',
       id,
       result: {
@@ -3503,15 +4399,15 @@ export class OmpRpcAdapter implements EngineAdapter {
       },
       ...(outcome.isError ? { isError: true } : {}),
     };
-    // 预算未知（非真 OmpRpcTransport）不臆断：按原样发（传输层自身的超限检查 + 新加的
+    // 预算未知（非真 OmpTransport）不臆断：按原样发（传输层自身的超限检查 + 新加的
     // 审计仍是兜底）——绝不在「无法判定」时把结果一律截断。
     if (!Number.isFinite(budget) || budget <= 0 || frameBytes(full) <= budget) {
       this.respondUiLike(full);
       return;
     }
     const bytes = frameBytes(full);
-    ompRpcAudit('protocol-mismatch', 'host-tool-result-over-limit', { id, bytes, limit: budget });
-    log.warn('engine.omp-rpc', 'host tool result exceeded outbound frame budget — truncated', { id, bytes, limit: budget });
+    ompAudit('protocol-mismatch', 'host-tool-result-over-limit', { id, bytes, limit: budget });
+    log.warn('engine.omp', 'host tool result exceeded outbound frame budget — truncated', { id, bytes, limit: budget });
     this.respondUiLike({
       type: 'host_tool_result',
       id,
@@ -3531,7 +4427,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   }
 
   /** 引擎取消某个在途宿主工具调用（`targetId` = `host_tool_call.id`）。cancel 后**禁再回包**。 */
-  private onHostToolCancel(frame: OmpRpcFrame): void {
+  private onHostToolCancel(frame: OmpFrame): void {
     const targetId = str(frame.targetId);
     if (!targetId) return;
     const pending = this.pendingHostCalls.get(targetId);
@@ -3549,13 +4445,13 @@ export class OmpRpcAdapter implements EngineAdapter {
    * `host_uri_result{isError:true}`：不回会让引擎永久悬挂等结果（协议级无超时兜底）。
    * 若未来接入 URI scheme，这里是**唯一**扩展点。
    */
-  private onHostUriRequest(frame: OmpRpcFrame): void {
+  private onHostUriRequest(frame: OmpFrame): void {
     const id = str(frame.id);
     if (!id) {
-      ompRpcAudit('parse-error', 'host_uri_request-without-id', frame);
+      ompAudit('parse-error', 'host_uri_request-without-id', frame);
       return;
     }
-    ompRpcAudit('rejected-method', 'host-uri-scheme-unsupported', {
+    ompAudit('rejected-method', 'host-uri-scheme-unsupported', {
       operation: str(frame.operation) ?? '',
       url: str(frame.url) ?? '',
     });
@@ -3569,7 +4465,7 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   // ---- 配置 / 通知 / 错误
 
-  private onThinkingLevelChanged(frame: OmpRpcFrame): void {
+  private onThinkingLevelChanged(frame: OmpFrame): void {
     const level = str(frame.thinkingLevel);
     if (!level) return;
     this.currentThinkingLevel = level;
@@ -3581,7 +4477,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     });
   }
 
-  private onConfigUpdate(frame: OmpRpcFrame): void {
+  private onConfigUpdate(frame: OmpFrame): void {
     // `config_update` 由 slash 命令（/model、/switch、/move）触发，载荷含完整 ModelInfo
     // + thinkingLevel（32 报告 §06i）。**不是** `set_thinking_level` 的回执。
     const model = isRecord(frame.model) ? frame.model : undefined;
@@ -3605,12 +4501,12 @@ export class OmpRpcAdapter implements EngineAdapter {
     }
   }
 
-  private onSessionInfoUpdate(frame: OmpRpcFrame): void {
+  private onSessionInfoUpdate(frame: OmpFrame): void {
     const title = str(frame.title);
     if (title) this.emit({ type: 'session.meta', patch: { title } });
   }
 
-  private onNotice(frame: OmpRpcFrame): void {
+  private onNotice(frame: OmpFrame): void {
     const level = str(frame.level) ?? 'info';
     const message = str(frame.message) ?? '';
     if (!message) return;
@@ -3622,16 +4518,16 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.emit({ type: 'system.notice', turnId: -1, text: message });
   }
 
-  private onExtensionError(frame: OmpRpcFrame): void {
+  private onExtensionError(frame: OmpFrame): void {
     const message = str(frame.message) ?? str(frame.error) ?? L('引擎扩展报错', 'Engine extension error');
     this.emitError('engine', message, 'omp-extension-error');
   }
 
-  private onRpcFrameError(frame: OmpRpcFrame): void {
+  private onRpcFrameError(frame: OmpFrame): void {
     const message = str(frame.message) ?? str(frame.error) ?? L('RPC 帧错误', 'RPC frame error');
     // 协议级异常：记账 + 显式报错（红线 1），进错误链（回合仍由后续帧收尾）。
-    ompRpcAudit('protocol-mismatch', 'rpc_frame_error', frame);
-    this.emitError('engine', message, 'omp-rpc-frame-error');
+    ompAudit('protocol-mismatch', 'rpc_frame_error', frame);
+    this.emitError('engine', message, 'omp-frame-error');
   }
 
   // ---------------------------------------------------------------- turn 状态机
@@ -3687,14 +4583,14 @@ export class OmpRpcAdapter implements EngineAdapter {
         this.textToolAnomaly = transcript;
         const claimCount = transcript.claims.commit + transcript.claims.tests + transcript.claims.typecheck;
         if (transcript.reason === 'no-real-tool-calls') {
-          log.warn('engine.omp-rpc', 'text tool transcript detected in turn text', {
+          log.warn('engine.omp', 'text tool transcript detected in turn text', {
             turnId: this.activeTurn.id,
             blocks: transcript.blocks,
             chars: transcript.chars,
             claims: claimCount,
             realToolCalls: this.turnToolCallIds.size,
           });
-          ompRpcAudit('transcript-anomaly', 'text-tool-transcript', {
+          ompAudit('transcript-anomaly', 'text-tool-transcript', {
             blocks: transcript.blocks,
             chars: transcript.chars,
             claims: transcript.claims,
@@ -3719,13 +4615,13 @@ export class OmpRpcAdapter implements EngineAdapter {
         }
         // 本回合做过真实工具：伪转录只是中途噪声，**不能整段重试**（会重做
         // 已完成的真实工作）；只记账，继续走后续失败判据。
-        log.warn('engine.omp-rpc', 'pseudo tool transcript after real tool calls (audit only)', {
+        log.warn('engine.omp', 'pseudo tool transcript after real tool calls (audit only)', {
           turnId: this.activeTurn.id,
           blocks: transcript.blocks,
           chars: transcript.chars,
           realToolCalls: this.turnToolCallIds.size,
         });
-        ompRpcAudit('transcript-anomaly', 'text-tool-transcript-noise', {
+        ompAudit('transcript-anomaly', 'text-tool-transcript-noise', {
           blocks: transcript.blocks,
           chars: transcript.chars,
           claims: transcript.claims,
@@ -3806,7 +4702,7 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   private onTurnWatchdogFire(min: number): void {
     if (!this.activeTurn) return;
-    log.warn('engine.omp-rpc', 'turn watchdog fired — no protocol activity', {
+    log.warn('engine.omp', 'turn watchdog fired — no protocol activity', {
       idleMin: min,
       turnId: this.activeTurn.id,
     });
@@ -3815,8 +4711,8 @@ export class OmpRpcAdapter implements EngineAdapter {
       turnId: this.activeTurn.id,
       source: 'client',
       message: L(
-        `omp-rpc 回合无响应（${min} 分钟无活动），已发送中断信号`,
-        `omp-rpc turn unresponsive (no activity for ${min} min) — interrupt sent`,
+        `omp 回合无响应（${min} 分钟无活动），已发送中断信号`,
+        `omp turn unresponsive (no activity for ${min} min) — interrupt sent`,
       ),
       code: 'watchdog-idle-timeout',
       transient: true,
@@ -3826,14 +4722,14 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   private onTurnWatchdogKill(): void {
     if (!this.activeTurn) return;
-    log.warn('engine.omp-rpc', 'cancel failed to recover the turn — disposing engine');
+    log.warn('engine.omp', 'cancel failed to recover the turn — disposing engine');
     this.emit({
       type: 'error',
       turnId: this.activeTurn.id,
       source: 'client',
       message: L(
-        'omp-rpc 中断无效，已结束引擎进程（下次发消息自动恢复会话）',
-        'omp-rpc interrupt ineffective — engine disposed (session auto-resumes on next message)',
+        'omp 中断无效，已结束引擎进程（下次发消息自动恢复会话）',
+        'omp interrupt ineffective — engine disposed (session auto-resumes on next message)',
       ),
       code: 'watchdog-kill-escalated',
       transient: true,
@@ -3845,7 +4741,7 @@ export class OmpRpcAdapter implements EngineAdapter {
     // turnId 走 resolve，强杀语义要的正是 reject）。
     const pending = this.pendingPrompt;
     this.pendingPrompt = undefined;
-    pending?.reject(new Error(L('omp-rpc 回合无响应，已结束引擎进程', 'omp-rpc turn unresponsive — engine disposed')));
+    pending?.reject(new Error(L('omp 回合无响应，已结束引擎进程', 'omp turn unresponsive — engine disposed')));
     const transport = this.transport;
     this.transport = undefined;
     this.suppressExitEmit = true;
@@ -3859,9 +4755,9 @@ export class OmpRpcAdapter implements EngineAdapter {
 
   // ---------------------------------------------------------------- 进程退出
 
-  private handleExit(exit: OmpRpcExit): void {
+  private handleExit(exit: OmpExit): void {
     if (this.disposed || this.suppressExitEmit) return;
-    log.warn('engine.omp-rpc', 'engine exited unexpectedly', { code: exit.code, signal: exit.signal ?? 'none' });
+    log.warn('engine.omp', 'engine exited unexpectedly', { code: exit.code, signal: exit.signal ?? 'none' });
     // 引擎没了：挂起的审批/提问卡全部收口（否则卡面永远停在「等待作答」），
     // 在途宿主工具调用取消、桥关闭（11 号探针 V20：stdin 关闭即会话终止）。
     this.withdrawPendingInputs();
@@ -3875,8 +4771,8 @@ export class OmpRpcAdapter implements EngineAdapter {
     this.resetBackgroundLedger();
     this.emitError(
       'engine',
-      `${L('omp-rpc 进程意外退出', 'omp-rpc process exited unexpectedly')} (code=${exit.code ?? 'null'} signal=${exit.signal ?? 'none'})`,
-      'omp-rpc-exit',
+      `${L('omp 进程意外退出', 'omp process exited unexpectedly')} (code=${exit.code ?? 'null'} signal=${exit.signal ?? 'none'})`,
+      'omp-exit',
     );
     this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
     const pending = this.pendingPrompt;
@@ -3907,7 +4803,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       await this.spawnEngine();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      log.error('engine.omp-rpc', 'approval-mode respawn failed', { mode: this.mode }, err);
+      log.error('engine.omp', 'approval-mode respawn failed', { mode: this.mode }, err);
       this.emitError(
         'client',
         `${L('切换权限模式失败（引擎重启未完成）', 'Failed to switch permission mode (engine restart incomplete)')}: ${detail}`,
@@ -3936,7 +4832,7 @@ export class OmpRpcAdapter implements EngineAdapter {
   private async getState(): Promise<Record<string, unknown>> {
     const res = await this.requireTransport().request({ type: 'get_state' });
     if (res.success !== true || !isRecord(res.data)) {
-      throw new Error(str(res.error) ?? L('omp-rpc get_state 失败', 'omp-rpc get_state failed'));
+      throw new Error(str(res.error) ?? L('omp get_state 失败', 'omp get_state failed'));
     }
     return res.data;
   }
@@ -3954,7 +4850,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       // 两条都失败才是真异常：此时上下文水位将**静默缺失**（ContextRing 停摆却无解释）→
       // 记账（红线 1），绝不无声吞掉。仅 fallback 成功（老版本常态）时不记账，防刷屏。
       const state = await this.getState().catch((fallbackErr: unknown) => {
-        ompRpcAudit('protocol-mismatch', 'context-usage-unavailable', {
+        ompAudit('protocol-mismatch', 'context-usage-unavailable', {
           primary: err instanceof Error ? err.message : String(err),
           fallback: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
         });
@@ -3987,7 +4883,7 @@ export class OmpRpcAdapter implements EngineAdapter {
       if (!transport || this.disposed) return;
       const res = await transport.request({ type: 'get_available_models' }, { timeoutMs: CATALOG_REQUEST_TIMEOUT_MS });
       if (res.success !== true) {
-        ompRpcAudit('rejected-method', 'get_available_models', str(res.error) ?? res);
+        ompAudit('rejected-method', 'get_available_models', str(res.error) ?? res);
         return;
       }
       const models = isRecord(res.data) && Array.isArray(res.data.models) ? res.data.models : [];
@@ -4006,7 +4902,7 @@ export class OmpRpcAdapter implements EngineAdapter {
         }
       }
     } catch (err) {
-      ompRpcAudit('parse-error', 'model-catalog-fetch-failed', String(err));
+      ompAudit('parse-error', 'model-catalog-fetch-failed', String(err));
     } finally {
       this.directoryRefreshInFlight = false;
     }
@@ -4066,16 +4962,6 @@ export class OmpRpcAdapter implements EngineAdapter {
     return id;
   }
 
-  private collectImages(paths: string[] | undefined): Array<{ type: 'image'; data: string; mimeType: string }> {
-    const out: Array<{ type: 'image'; data: string; mimeType: string }> = [];
-    for (const path of paths ?? []) {
-      const img = readInlineImageCapped(path);
-      if (img) out.push({ type: 'image', data: img.data, mimeType: img.mediaType });
-      else log.debug('engine.omp-rpc', 'attachment skipped (not an inline-readable image)', { path });
-    }
-    return out;
-  }
-
   private emitError(
     source: 'client' | 'engine' | 'provider',
     message: string,
@@ -4110,12 +4996,12 @@ export class OmpRpcAdapter implements EngineAdapter {
   }
 
   /** 裸发一帧（`host_tool_result` 等）；失败只记账不抛（链路错误由后续帧收口）。 */
-  private respondUiLike(frame: OmpRpcFrame): void {
+  private respondUiLike(frame: OmpFrame): void {
     try {
       this.transport?.send(frame);
     } catch (err) {
       const type = str(frame.type) ?? '?';
-      log.warn('engine.omp-rpc', 'outbound frame send failed', {
+      log.warn('engine.omp', 'outbound frame send failed', {
         type,
         id: str(frame.id) ?? '',
         detail: String(err),
@@ -4123,24 +5009,24 @@ export class OmpRpcAdapter implements EngineAdapter {
       // 出站帧发不出 = 引擎那个方向的通路断了（进程退出 / 超限）——**不能只留 warn**，
       // 否则「宿主结果没送到」在兼容诊断里不可见（红线 1）。已按预算收敛的
       // `host_tool_result` 不会走到这里；能走到这里的都是真·链路故障。
-      ompRpcAudit('protocol-mismatch', `outbound-send-failed:${type}`, { detail: String(err) });
+      ompAudit('protocol-mismatch', `outbound-send-failed:${type}`, { detail: String(err) });
     }
   }
 
   /** 请求成功位校验（失败只记账不抛）——用于非阻断的可选面（订阅 / 思考档）。 */
-  private async requestQuiet(command: OmpRpcFrame, label: string): Promise<void> {
+  private async requestQuiet(command: OmpFrame, label: string): Promise<void> {
     const transport = this.transport;
     if (!transport) return;
     try {
       const res = await transport.request(command, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS });
-      if (res.success !== true) ompRpcAudit('rejected-method', label, str(res.error) ?? res);
+      if (res.success !== true) ompAudit('rejected-method', label, str(res.error) ?? res);
     } catch (err) {
-      ompRpcAudit('rejected-method', label, String(err));
+      ompAudit('rejected-method', label, String(err));
     }
   }
 
-  private requireTransport(): OmpRpcTransport {
-    if (!this.transport || this.disposed) throw new Error('omp-rpc: 引擎未启动或已销毁');
+  private requireTransport(): OmpTransport {
+    if (!this.transport || this.disposed) throw new Error('omp: 引擎未启动或已销毁');
     return this.transport;
   }
 }

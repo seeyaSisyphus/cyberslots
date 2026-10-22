@@ -97,7 +97,7 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
   });
 
   it('text.delta：引擎 messageId 变化 → 强制切段（自动重试的半截正文不粘连）', () => {
-    // omp-rpc 自动重试会换新 messageId：上一段必须收尾、新段另起，
+    // omp 自动重试会换新 messageId：上一段必须收尾、新段另起，
     // 否则失败尝试的半截文本会和重试正文粘在同一段气泡里。
     let msgs = fold([], { type: 'text.delta', turnId: 1, text: '失败尝试', messageId: 'm1' }, ctx);
     msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '重试正文', messageId: 'm2' }, ctx);
@@ -164,6 +164,78 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(content.taskPrompt).toBe('任务书');
     expect(content.subagent).toMatchObject({ agentType: 'explore', model: 'm1' });
     expect(content.progress?.line).toBe('doing');
+  });
+
+  it('tool.upsert：拆卡 runEpoch 变化时重置旧 run 的 transcript/text/进度/用量', () => {
+    let msgs = fold([], {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'sc', toolName: 'task', status: 'in_progress',
+      content: {
+        taskPrompt: '任务书',
+        subagent: { agentType: 'scout', runEpoch: 1, stats: { totalTokens: 10 }, model: 'm1' },
+        progress: {
+          line: 'old-line',
+          tail: ['old'],
+          transcript: [{ seq: 1, kind: 'text', text: 'old', ts: 1 }],
+        },
+      },
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'sc', status: 'in_progress',
+      content: {
+        text: 'new',
+        subagent: { agentType: 'scout', runEpoch: 2 },
+        progress: { line: 'new-line' },
+      },
+    }, ctx);
+    const content = (msgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(content.subagent?.runEpoch).toBe(2);
+    // 旧 run 的用量/模型不得保活到新 run。
+    expect(content.subagent?.stats).toBeUndefined();
+    expect(content.subagent?.model).toBeUndefined();
+    expect(content.progress?.line).toBe('new-line');
+    expect(content.progress?.transcript).toEqual([]);
+    expect(content.progress?.tail).toEqual([]);
+    // 新帧自带 text → 保留新正文（不被 epoch 清理误擦）。
+    expect(content.text).toBe('new');
+    expect(content.taskPrompt).toBe('任务书');
+  });
+
+  it('tool.upsert：runEpoch 变化但本帧无 progress 也强制 reset 旧转录', () => {
+    let msgs = fold([], {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'sc2', toolName: 'task', status: 'in_progress',
+      content: {
+        subagent: { agentType: 'scout', runEpoch: 1 },
+        progress: { line: 'old', transcript: [{ seq: 1, kind: 'text', text: 'old', ts: 1 }] },
+      },
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'sc2', status: 'in_progress',
+      content: { subagent: { agentType: 'scout', runEpoch: 2 } },
+    }, ctx);
+    const content = (msgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(content.progress?.transcript).toEqual([]);
+    expect(content.progress?.line).toBeUndefined();
+  });
+
+  it('tool.upsert：task 卡无 title 时不回落 toolCallId（渲染层用 subagentTask 兜底）', () => {
+    const msgs = fold([], {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'subagent-card:call:0',
+      toolKind: 'task', toolName: 'task', status: 'in_progress',
+    }, ctx);
+    expect((msgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).title).toBe('');
+  });
+
+  it('tool.upsert：普通路径（无 runEpoch）继续合并 transcript，不 reset', () => {
+    let msgs = fold([], {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'n1', toolName: 'task', status: 'in_progress',
+      content: { subagent: { agentType: 'task' }, progress: { transcript: [{ seq: 1, kind: 'text', text: 'a', ts: 1 }] } },
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'n1', status: 'in_progress',
+      content: { progress: { transcript: [{ seq: 2, kind: 'text', text: 'b', ts: 2 }] } },
+    }, ctx);
+    const content = (msgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(content.progress?.transcript?.map((e) => e.seq)).toEqual([1, 2]);
   });
 
   it('plan.update：sessionLevel 重挂尾部；同回合就地刷新；否则追加', () => {
@@ -607,7 +679,7 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
   it('planStreamsAsText 逐引擎显式表态', () => {
     expect(planStreamsAsText('kimi')).toBe(false);
     expect(planStreamsAsText('claude')).toBe(false);
-    expect(planStreamsAsText('omp-rpc')).toBe(false);
+    expect(planStreamsAsText('omp')).toBe(false);
     expect(planStreamsAsText('codex')).toBe(false);
     expect(planStreamsAsText('dsh')).toBe(true);
     expect(planStreamsAsText('antigravity')).toBe(true); // 冻结，保持原行为
@@ -695,7 +767,7 @@ describe('★ claude turn_end 打 usageRepaired 标（审核发现 P0 的写侧�
 
   it('非 claude 引擎不打标（其它引擎的 byModel 本就是逐回合口径，误标会掩盖真问题）', () => {
     const ev = { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } } as EngineEvent;
-    const out = foldMessages([], ev, { engine: 'omp-rpc', modelId: 'gemini-3.8-flash' } as FoldCtx);
+    const out = foldMessages([], ev, { engine: 'omp', modelId: 'gemini-3.8-flash' } as FoldCtx);
     const row = out.find((m) => m.kind === 'turn_end') as { usageRepaired?: true } | undefined;
     expect(row?.usageRepaired).toBeUndefined();
   });

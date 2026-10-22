@@ -142,8 +142,8 @@ describe('子代理配置生效的事件接线', () => {
   it('session.status:idle 真实事件路径 → 排队的那批自动挂起并清空', async () => {
     const { sm } = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp-rpc', 'running'), disposed);
-    injectPending(sm, 'omp-rpc', ['a']);
+    injectAlive(sm, metaOf('a', 'omp', 'running'), disposed);
+    injectPending(sm, 'omp', ['a']);
 
     emit(sm, 'a', { type: 'session.status', status: 'running' });
     await flush();
@@ -152,21 +152,21 @@ describe('子代理配置生效的事件接线', () => {
     emit(sm, 'a', { type: 'session.status', status: 'idle' });
     await flush();
     expect(disposed).toEqual(['a']);
-    expect(pendingOf(sm, 'omp-rpc')).toBeUndefined();
+    expect(pendingOf(sm, 'omp')).toBeUndefined();
   });
 
   it('session.status:closed（进程已退出）→ 队列摘干净，不误 dispose 死进程', async () => {
     const { sm } = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp-rpc', 'idle'), disposed);
-    injectPending(sm, 'omp-rpc', ['a']);
+    injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed);
+    injectPending(sm, 'omp', ['a']);
 
     emit(sm, 'a', { type: 'session.status', status: 'closed', detail: 'engine-exited' });
     await flush();
 
     // 进程已经没了：不再 dispose（engine-exited 分支已摘 adapter），但待生效集
     // 必须摘干净 —— 否则设置页会永远挂着「N 个对话执行结束后自动生效」。
-    expect(pendingOf(sm, 'omp-rpc')).toBeUndefined();
+    expect(pendingOf(sm, 'omp')).toBeUndefined();
   });
 
   it('已 closed 的会话不挡共享 server 换代', () => {
@@ -206,23 +206,23 @@ describe('子代理配置生效的事件接线', () => {
   it('markSubagentApplyPending 入口：空闲会话立即挂起且不留残余', async () => {
     const { sm } = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp-rpc', 'idle'), disposed);
+    injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed);
 
-    (sm as unknown as { markSubagentApplyPending: (e: EngineId) => void }).markSubagentApplyPending('omp-rpc');
+    (sm as unknown as { markSubagentApplyPending: (e: EngineId) => void }).markSubagentApplyPending('omp');
     await flush();
 
     expect(disposed).toEqual(['a']);
-    expect(pendingOf(sm, 'omp-rpc')).toBeUndefined();
+    expect(pendingOf(sm, 'omp')).toBeUndefined();
   });
 
   it('会话级覆盖只挂被改的会话：同引擎其它空闲会话进程保留', async () => {
     const { sm } = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp-rpc', 'idle'), disposed);
-    injectAlive(sm, metaOf('b', 'omp-rpc', 'idle'), disposed);
+    injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed);
+    injectAlive(sm, metaOf('b', 'omp', 'idle'), disposed);
 
     (sm as unknown as { markSubagentApplyPending: (e: EngineId, s?: string) => void })
-      .markSubagentApplyPending('omp-rpc', 'a');
+      .markSubagentApplyPending('omp', 'a');
     await flush();
 
     expect(disposed).toEqual(['a']);
@@ -233,15 +233,15 @@ describe('子代理配置生效的事件接线', () => {
   it('赛马 / sidechat 会话不入队：pending 不因它们永不归零', async () => {
     const { sm } = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('race', 'omp-rpc', 'idle', { raceId: 'r1' }), disposed);
-    injectAlive(sm, metaOf('side', 'omp-rpc', 'idle', { sidechat: true }), disposed);
-    injectAlive(sm, metaOf('normal', 'omp-rpc', 'idle'), disposed);
+    injectAlive(sm, metaOf('race', 'omp', 'idle', { raceId: 'r1' }), disposed);
+    injectAlive(sm, metaOf('side', 'omp', 'idle', { sidechat: true }), disposed);
+    injectAlive(sm, metaOf('normal', 'omp', 'idle'), disposed);
 
-    (sm as unknown as { markSubagentApplyPending: (e: EngineId) => void }).markSubagentApplyPending('omp-rpc');
+    (sm as unknown as { markSubagentApplyPending: (e: EngineId) => void }).markSubagentApplyPending('omp');
     await flush();
 
     expect(disposed).toEqual(['normal']); // 只有普通会话被挂起
-    expect(pendingOf(sm, 'omp-rpc')).toBeUndefined(); // race/sidechat 不占着 pending
+    expect(pendingOf(sm, 'omp')).toBeUndefined(); // race/sidechat 不占着 pending
   });
 
   it('共享 server：启动窗口（starting、尚无 adapter）挡着换代，且 pending 如实报数', () => {
@@ -281,10 +281,10 @@ describe('子代理配置生效的事件接线', () => {
     const { sm } = makeSM();
     let release: (() => void) | undefined;
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp-rpc', 'idle'), disposed, () => new Promise<void>((r) => { release = r; }));
-    injectPending(sm, 'omp-rpc', ['a']);
+    injectAlive(sm, metaOf('a', 'omp', 'idle'), disposed, () => new Promise<void>((r) => { release = r; }));
+    injectPending(sm, 'omp', ['a']);
 
-    (sm as unknown as { flushSubagentApplyPending: (e: EngineId) => void }).flushSubagentApplyPending('omp-rpc');
+    (sm as unknown as { flushSubagentApplyPending: (e: EngineId) => void }).flushSubagentApplyPending('omp');
     await flush();
 
     let waited = false;
@@ -302,14 +302,14 @@ describe('子代理配置生效的事件接线', () => {
   it('窗口重开后的状态回放：pushSubagentApplyStatus 推当前待生效', () => {
     const { sm } = makeSM();
     const disposed: string[] = [];
-    injectAlive(sm, metaOf('a', 'omp-rpc', 'running'), disposed);
-    injectPending(sm, 'omp-rpc', ['a']);
+    injectAlive(sm, metaOf('a', 'omp', 'running'), disposed);
+    injectPending(sm, 'omp', ['a']);
     const seen: SubagentApplyStatus[] = [];
     sm.onSubagentApplyStatus = (s) => seen.push(s);
 
     sm.pushSubagentApplyStatus();
 
-    expect(seen).toEqual([{ engine: 'omp-rpc', pending: 1, degraded: false }]);
+    expect(seen).toEqual([{ engine: 'omp', pending: 1, degraded: false }]);
   });
 
   it('kimi 晚 adopt：外部实例在「改设置之后」才接管 → 立刻推 degraded', () => {

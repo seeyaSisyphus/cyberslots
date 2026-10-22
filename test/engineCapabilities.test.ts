@@ -47,7 +47,7 @@ const readSource = (rel: string): string | undefined => {
   }
 };
 
-/** 能力表的引擎键集 = `EngineId`（`omp-rpc` 已是其成员，见 `@shared/engineCapabilities`
+/** 能力表的引擎键集 = `EngineId`（`omp` 已是其成员，见 `@shared/engineCapabilities`
  *  的 `CapabilityEngineId` 说明）。
  *
  *  **派生而非手写**：`ENGINE_CAPABILITIES` 带 `satisfies Record<CapabilityEngineId, …>`，
@@ -396,14 +396,14 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
     expect(SUBAGENT_CARD_FIELDS.dsh.model.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.dsh.agentType.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.opencode.model.state).toBe('native');
-    // omp-rpc：RPC 三档子代理帧（订阅 events 后）给出完整过程流与逐代理用量 →
+    // omp：RPC 三档子代理帧（订阅 events 后）给出完整过程流与逐代理用量 →
     // transcript/stats 均为 native（不是顺手统一，是协议事实）。
-    expect(SUBAGENT_CARD_FIELDS['omp-rpc'].transcript.state).toBe('native');
-    expect(SUBAGENT_CARD_FIELDS['omp-rpc'].stats.state).toBe('native');
-    expect(SUBAGENT_CARD_FIELDS['omp-rpc'].bgTracking.state).toBe('unsupported');
+    expect(SUBAGENT_CARD_FIELDS['omp'].transcript.state).toBe('native');
+    expect(SUBAGENT_CARD_FIELDS['omp'].stats.state).toBe('native');
+    expect(SUBAGENT_CARD_FIELDS['omp'].bgTracking.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.antigravity.bgTracking.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.antigravity.background.state).toBe('unsupported');
-    for (const e of ['kimi', 'codex', 'opencode', 'omp-rpc', 'claude'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].bgTracking.state, `${e}.bgTracking`).toBe('unsupported');
     }
   });
@@ -422,7 +422,7 @@ const nativesOf = (face: CapabilityFaceId): CapabilityEngine[] =>
 describe('engineCapabilities · native 集钉板（表改动即红，强制复审）', () => {
   it('★ goal native = 六家（含 antigravity；omp/opencode 为 unsupported）', () => {
     // 2026-10 事实：opencode 的 goal 面为 unsupported（不是「顺手统一」的候选）。
-    expect(nativesOf('goal')).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp-rpc']);
+    expect(nativesOf('goal')).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp']);
   });
 
   it('★ goalLiveEdit native = 仅 codex', () => {

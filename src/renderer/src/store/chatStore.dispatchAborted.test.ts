@@ -24,7 +24,7 @@ const SID = 's-abort';
 const meta = (): SessionMeta =>
   ({
     id: SID,
-    engine: 'omp-rpc',
+    engine: 'omp',
     title: 't',
     cwd: '',
     chatMode: 'chat',

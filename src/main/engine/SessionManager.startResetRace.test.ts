@@ -114,7 +114,7 @@ function liveFor(sm: SessionManager, id: string, partial: Partial<SessionMeta> =
   const live: Live = {
     meta: {
       id,
-      engine: 'omp-rpc',
+      engine: 'omp',
       title: id,
       cwd: '',
       chatMode: 'chat',

@@ -32,7 +32,7 @@ import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
-import { OmpRpcAdapter } from '../../src/main/engine/ompRpc/OmpRpcAdapter';
+import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
 import { ENGINE_CAPABILITIES, type CapabilityFaceId } from '@shared/engineCapabilities';
 import type { EngineEvent, EngineId } from '@shared/types';
@@ -163,29 +163,29 @@ function makeDshCompact(
   return { adapter, lines, events };
 }
 
-/** omp-rpc（RPC 壳）私有入口：直调 `handleFrame` 驱动帧流、换成记录出站帧的假 transport
- *  —— 不 spawn、不连网（与 `OmpRpcAdapter.test.ts` 同一手法）。 */
-type OmpRpcInternals = {
+/** omp（RPC 壳）私有入口：直调 `handleFrame` 驱动帧流、换成记录出站帧的假 transport
+ *  —— 不 spawn、不连网（与 `OmpAdapter.test.ts` 同一手法）。 */
+type OmpInternals = {
   handleFrame(frame: Json): void;
-  transport: OmpRpcFakeTransport | undefined;
+  transport: OmpFakeTransport | undefined;
   refreshContextUsage(origin: 'model-switch' | undefined): Promise<void>;
   modelEfforts: string[] | undefined;
 };
-interface OmpRpcFakeTransport {
+interface OmpFakeTransport {
   requests: Json[];
   request(command: Json): Promise<Json>;
   dispose(reason?: Error): Promise<void>;
 }
 
-function makeOmpRpc(reply?: (cmd: Json) => Json): {
+function makeOmp(reply?: (cmd: Json) => Json): {
   events: EngineEvent[];
-  as: OmpRpcInternals;
-  adapter: OmpRpcAdapter;
-  transport: OmpRpcFakeTransport;
+  as: OmpInternals;
+  adapter: OmpAdapter;
+  transport: OmpFakeTransport;
 } {
   const events: EngineEvent[] = [];
-  const adapter = new OmpRpcAdapter({ cwd: '.' }, (e) => events.push(e));
-  const transport: OmpRpcFakeTransport = {
+  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
+  const transport: OmpFakeTransport = {
     requests: [],
     async request(command) {
       transport.requests.push(command);
@@ -195,7 +195,7 @@ function makeOmpRpc(reply?: (cmd: Json) => Json): {
       /* 假传输：dispose 无处可断 */
     },
   };
-  const as = adapter as unknown as OmpRpcInternals;
+  const as = adapter as unknown as OmpInternals;
   as.transport = transport;
   return { events, as, adapter, transport };
 }
@@ -231,7 +231,7 @@ function makeOpencode(): Probe {
  *   · claude.compactBoundary → `ClaudeAdapter.test.ts`「manual /compact：compact_boundary 后立即发 usage.update」
  *   · codex.tokenUsage → `CodexAdapter.test.ts`「重放帧即 emit usage.update」
  *   · kimi.agentStatus → `KimiKapAdapter.ts` onAgentStatus（agent.status.updated 的 contextTokens 通道）
- *   · omp-rpc.usageUpdate → `ompRpc/pitfallAnchors.test.ts`（活动窗口只喂水位、不喂台账）
+ *   · omp.usageUpdate → `omp/pitfallAnchors.test.ts`（活动窗口只喂水位、不喂台账）
  *   · opencode.stepFinish → `OpencodeAdapter.test.ts`（step-finish 累计）
  */
 describe('conformance · 用量口径（usage.update 的 used/size 语义）', () => {
@@ -319,10 +319,10 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     await p.dispose();
   });
 
-  it('omp-rpc：get_session_stats.contextUsage 拉取 → usage.update（活动窗口口径）', async () => {
+  it('omp：get_session_stats.contextUsage 拉取 → usage.update（活动窗口口径）', async () => {
     // RPC 无 usage 事件通道（见 adapters 文件头）：水位由 `get_session_stats.contextUsage`
     // **一拉即得**，且是**活动窗口**（压缩即重置）—— 只喂 ContextRing，不喂逐消息台账。
-    const p = makeOmpRpc((cmd) =>
+    const p = makeOmp((cmd) =>
       cmd.type === 'get_session_stats'
         ? { success: true, data: { contextUsage: { tokens: 49_796, contextWindow: 1_000_000 } } }
         : { success: true, data: {} },
@@ -334,7 +334,7 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp-rpc', 'opencode'];
+    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode'];
     const natives = nativesOf('usageMetering');
     const missing = natives.filter((e) => !covered.includes(e));
     expect(missing, `usageMetering 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
@@ -362,7 +362,7 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
  * fixture 出处：kimi → `KimiKapAdapter.test.ts`「started/terminated：计数快照随每次变化发射」；
  * codex → `CodexAdapter.test.ts`「spawn_agent 每个接收线程计一次启动并广播 started」；
  * opencode → `OpencodeAdapter.test.ts`「task 工具 metadata.background=true → started 广播」；
- * omp-rpc → `ompRpc/OmpRpcAdapter.subagent.test.ts`（agent_end{awaitingAsyncWork} 登记、session_settled 清账）；
+ * omp → `omp/OmpAdapter.subagent.test.ts`（agent_end{awaitingAsyncWork} 登记、session_settled 清账）；
  * claude → `ClaudeAdapter.test.ts`「tool_use 嗅探：run_in_background===true 记 started」。
  */
 describe('conformance · 后台任务账本（background.status 计数语义）', () => {
@@ -472,10 +472,10 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
     await p.dispose();
   });
 
-  it('omp-rpc：agent_end{awaitingAsyncWork} → background.status started；session_settled 一次出清', async () => {
+  it('omp：agent_end{awaitingAsyncWork} → background.status started；session_settled 一次出清', async () => {
     // RPC 有**真终态事件**（`agent_end{isTerminal}` / `session_settled`）→ 用共享账本按引擎
     // 信号登记/减记（不是 ACP 的回执文本嗅探）。同步登记 + 结构化终态出清成对，缺一即死锁。
-    const p = makeOmpRpc();
+    const p = makeOmp();
     p.as.handleFrame({ type: 'agent_start' });
     p.as.handleFrame({ type: 'agent_end', awaitingAsyncWork: true, isTerminal: false });
     const bg = of(p.events, 'background.status');
@@ -487,7 +487,7 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp-rpc', 'claude', 'dsh'];
+    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'];
     const natives = nativesOf('backgroundLedger');
     const missing = natives.filter((e) => !covered.includes(e));
     expect(missing, `backgroundLedger 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
@@ -515,7 +515,7 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
  * fixture 出处：claude → `ClaudeAdapter.test.ts`「manual /compact：compact_boundary 后立即发 usage.update(used=postTokens)」；
  * kimi → `KimiKapAdapter.test.ts`「compact 合成回合同属自发族」；
  * opencode → `OpencodeAdapter.test.ts`「压缩自发回合：busy 开络 + compaction 消息 → status idle 收尾 background/compact」；
- * omp-rpc → `ompRpc/OmpRpcAdapter.test.ts`（compact 命令回执 → 压缩卡）；
+ * omp → `omp/OmpAdapter.test.ts`（compact 命令回执 → 压缩卡）；
  * codex → `CodexAdapter.ts` compact() 的 thread/compact/start（端到端待真机，锚点见 capability.anchors）；
  * dsh → 真机实测（隔离 DSH_HOME 起 `dsh web`，带「未注册命令」对照）`commands/execute /compact`
  *   → `{kind:'success',text:'No compactable history yet.'}`；此处按 wire 面打桩覆盖三条路径。
@@ -563,10 +563,10 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
     await busy.adapter.dispose();
   });
 
-  it('omp-rpc：compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）', async () => {
+  it('omp：compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）', async () => {
     // 手动路径**零事件审计**（32 报告 §06c）→ 成败由命令响应归一（契约 349：失败必须收
     // failed）。此处断言成功路径收卡闭合：起卡 in_progress、回执后 completed。
-    const p = makeOmpRpc(() => ({ success: true, data: { tokensBefore: 249_896 } }));
+    const p = makeOmp(() => ({ success: true, data: { tokensBefore: 249_896 } }));
     await p.adapter.compact();
     expect(p.transport.requests.some((r) => r.type === 'compact')).toBe(true);
     const cards = of(p.events, 'tool.upsert').filter((u) => u.toolKind === 'compact');
@@ -576,7 +576,7 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp-rpc', 'codex', 'dsh'];
+    const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp', 'codex', 'dsh'];
     const missing = nativesOf('compact').filter((e) => !covered.includes(e));
     expect(missing, `compact 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -596,7 +596,7 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
  * fixture 出处：codex → `CodexAdapter.test.ts`「CodexAdapter request_user_input 提问流」；
  * kimi → `KimiKapAdapter.test.ts`「KimiKapAdapter plan_review 计划全文（无人值守）」；
  * opencode → `OpencodeAdapter.test.ts`「OpencodeAdapter question.asked 提问流」；
- * omp-rpc → `ompRpc/OmpRpcAdapter.ui.test.ts`「ask 富帧两问 → 一次整单 answers[]」；
+ * omp → `omp/OmpAdapter.ui.test.ts`「ask 富帧两问 → 一次整单 answers[]」；
  * claude → `ClaudeAdapter.test.ts`「ClaudeAdapter AskUserQuestion 提问流」；
  * dsh → `DshAdapter.ts` case 'approvalRequested'（锚点见 capability.anchors）。
  */
@@ -639,10 +639,10 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
     await p.dispose();
   });
 
-  it('omp-rpc：rpc-ui ask 富帧 → permission.request 提问卡（isQuestion）', async () => {
+  it('omp：rpc-ui ask 富帧 → permission.request 提问卡（isQuestion）', async () => {
     // `--mode rpc-ui` 的 `extension_ui_request{method:"ask",questions[]}` 是整单富帧；
     // 与审批（同传输的 `{method:"select"}`）靠选项集合/方法名精确分流。
-    const p = makeOmpRpc();
+    const p = makeOmp();
     p.as.handleFrame({
       type: 'extension_ui_request',
       id: 'ask-1',
@@ -656,7 +656,7 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp-rpc', 'claude', 'dsh'];
+    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
     const missing = nativesOf('askUserForm').filter((e) => !covered.includes(e));
     expect(missing, `askUserForm 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -673,17 +673,17 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
 // ================================================================ 面 5：思考档
 
 /**
- * fixture 出处：omp-rpc → `ompRpc/OmpRpcAdapter.test.ts`（thinking_level_changed → thinking.update）。
- * ⚠ 本面**只有 omp-rpc 声明 native**：其余六家的档位走 spawn flag / 请求体
+ * fixture 出处：omp → `omp/OmpAdapter.test.ts`（thinking_level_changed → thinking.update）。
+ * ⚠ 本面**只有 omp 声明 native**：其余六家的档位走 spawn flag / 请求体
  * （claude `--effort`、codex `collaborationMode.reasoning_effort`、opencode `body.variant`、
  * kimi `agent_config.thinking`、dsh `selectModel.reasoningEffort`、agy `--effort`），
  * 无回推事件 —— 这是「接口存在性回答不了对不对」的实例（它们都有 setModel，但没有档位事件面）。
  */
 describe('conformance · 思考档（档位值域与下发）', () => {
-  it('omp-rpc：thinking_level_changed → thinking.update（带档位值域，事件即生效实证）', async () => {
+  it('omp：thinking_level_changed → thinking.update（带档位值域，事件即生效实证）', async () => {
     // `set_thinking_level` **无 data 回执**（32 报告 §06i）→「生效」只认事件。这里走
     // `thinking_level_changed` 事件路径，断言档位与值域一并归一。
-    const p = makeOmpRpc();
+    const p = makeOmp();
     p.as.modelEfforts = ['low', 'medium', 'high'];
     p.as.handleFrame({ type: 'thinking_level_changed', thinkingLevel: 'high' });
     const t = of(p.events, 'thinking.update');
@@ -694,20 +694,20 @@ describe('conformance · 思考档（档位值域与下发）', () => {
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'opencode', 'omp-rpc', 'claude', 'dsh'];
+    const covered: EngineId[] = ['codex', 'opencode', 'omp', 'claude', 'dsh'];
     const missing = nativesOf('thinkingTier').filter((e) => !covered.includes(e));
     expect(missing, `thinkingTier 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无档位值域事件）', () => {
-    // 经源码核实：**只有 omp-rpc**把档位值域作为一等事件
+    // 经源码核实：**只有 omp**把档位值域作为一等事件
     // （thinking.update）发射；其余六家的档位走 spawn flag / 请求体（effort /
     // reasoning_effort / variant / thinking），无回推事件 → 该事件族 unsupported。
     // 这正是「接口存在性回答不了对不对」的实例：它们都有 setModel/prompt 通道，
     // 但没有档位事件面。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
     expect(unsupported.sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'opencode']);
-    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp-rpc']);
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp']);
   });
 
   it('★ 变异自检：档位值域为空仍声称有档位必须判红', () => {
@@ -721,7 +721,7 @@ describe('conformance · 思考档（档位值域与下发）', () => {
  * fixture 出处：claude → `ClaudeAdapter.test.ts`「ExitPlanMode 计划文本投 plan.document，不产 plan.update」；
  * codex → `CodexAdapter.test.ts`「item/completed 的 plan item 投 plan.document（权威全文）」；
  * kimi → `KimiKapAdapter.test.ts`「无人值守：投 plan.document（全文、无 questionRequestId）」；
- * omp-rpc → `ompRpc/OmpRpcAdapter.test.ts`（todo_reminder → plan.update）。
+ * omp → `omp/OmpAdapter.test.ts`（todo_reminder → plan.update）。
  *
  * opencode 于 v1→v2 替换时**移出本面**（v2 无待办面 → planStream 改 unsupported）。
  */
@@ -801,10 +801,10 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     await adapter.dispose();
   });
 
-  it('omp-rpc：todo_reminder → plan.update（计划轴由 todo 轴承载，无 plan 模式）', async () => {
+  it('omp：todo_reminder → plan.update（计划轴由 todo 轴承载，无 plan 模式）', async () => {
     // RPC 完全不可达 plan（负验证三连）→ 计划轴由引擎自己的待办快照承载：
     // `todo_reminder{todos[]}` 归一为 plan.update（与待办行条同观感、机制不同）。
-    const p = makeOmpRpc();
+    const p = makeOmp();
     p.as.handleFrame({
       type: 'todo_reminder',
       todos: [{ content: '接线 protocol 层', status: 'in_progress' }],
@@ -820,8 +820,8 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     // opencode 于 v1→v2 替换时移出：v2 把 `todowrite` 列入 REMOVED_TOOLS、
     // `/session/{id}/todo` 返回 404、`todo.updated` 事件不存在 → 该面已 unsupported。
     // dsh 2026-10-02 接入：`todo/write` 全量快照 → plan.update（无 plan.document）。
-    // omp-rpc 2026-10 接入：plan 不可达 → `todo_reminder` → plan.update（无 plan 模式）。
-    const covered: EngineId[] = ['kimi', 'codex', 'omp-rpc', 'claude', 'dsh'];
+    // omp 2026-10 接入：plan 不可达 → `todo_reminder` → plan.update（无 plan 模式）。
+    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh'];
     const missing = nativesOf('planStream').filter((e) => !covered.includes(e));
     expect(missing, `planStream 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });

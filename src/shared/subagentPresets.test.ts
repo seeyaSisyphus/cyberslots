@@ -45,11 +45,11 @@ describe('subagentRoleBadge — 任务卡类别徽标', () => {
 
 
 describe('mergedSubagentRoles', () => {
-  it('codex/opencode/omp-rpc 默认展示引擎内置角色，模型 inherit', () => {
+  it('codex/opencode/omp 默认展示引擎内置角色，模型 inherit', () => {
     expect(mergedSubagentRoles('codex', undefined).map((r) => r.slug)).toEqual(['default', 'explorer', 'worker']);
     expect(mergedSubagentRoles('opencode', undefined).map((r) => r.slug)).toEqual(['general', 'explore']);
-    expect(mergedSubagentRoles('omp-rpc', undefined).map((r) => r.slug)).toEqual(['scout', 'sonic', 'task', 'reviewer', 'security-reviewer']);
-    expect(mergedSubagentRoles('omp-rpc', undefined).every((r) => r.model === 'inherit')).toBe(true);
+    expect(mergedSubagentRoles('omp', undefined).map((r) => r.slug)).toEqual(['scout', 'sonic', 'task', 'reviewer', 'security-reviewer']);
+    expect(mergedSubagentRoles('omp', undefined).every((r) => r.model === 'inherit')).toBe(true);
   });
 
   // 上游移除角色后若只删清单、忘了别名表，会留下指向不存在 agent 的死覆盖。
@@ -61,7 +61,7 @@ describe('mergedSubagentRoles', () => {
   });
 
   it('保存的内置角色模型覆盖生效，prompt 留空不覆盖内置定义', () => {
-    const rows = mergedSubagentRoles('omp-rpc', [{ slug: 'scout', displayName: 'Scout', description: 'x', prompt: '', model: 'openrouter/stealth/ox-alpha' }]);
+    const rows = mergedSubagentRoles('omp', [{ slug: 'scout', displayName: 'Scout', description: 'x', prompt: '', model: 'openrouter/stealth/ox-alpha' }]);
     expect(rows.find((r) => r.slug === 'scout')?.model).toBe('openrouter/stealth/ox-alpha');
     expect(rows.find((r) => r.slug === 'scout')?.prompt).toBe('');
   });

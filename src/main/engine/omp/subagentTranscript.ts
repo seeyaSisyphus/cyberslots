@@ -4,7 +4,7 @@
  * ## 数据源
  * OMP 的子代理跑在独立会话里，转写是标准 session JSONL：`{type:"message", timestamp,
  * message:{role,content,...}}`。assistant 的 content 块是 `text` / `thinking` / `toolCall`；
- * 工具结果是独立的 `role:"toolResult"` 消息。与增量采集（`OmpRpcSubagentUsage`）同一格式，
+ * 工具结果是独立的 `role:"toolResult"` 消息。与增量采集（`OmpSubagentUsage`）同一格式，
  * 但这里面向「按需回看完整历史」，不设 2000 条 live 环形窗口。
  *
  * ## 有界

@@ -1,9 +1,9 @@
 /**
- * OmpRpcAdapter 核心单测（prompt 收口 / 取消与审批档 / 计划模式 no-op / 逐消息用量 /
+ * OmpAdapter 核心单测（prompt 收口 / 取消与审批档 / 计划模式 no-op / 逐消息用量 /
  * 子代理卡关键判据 / 宿主工具桥往返 / 审批 select 映射）。
  *
  * 框架：**不经真实子进程** —— 直调私有 `handleFrame` 驱动帧流，并把 `transport` 换成
- * 记录出站帧的假对象（与 `OmpRpcAdapter.ui.test.ts` / `OmpRpcAdapter.subagent.test.ts`
+ * 记录出站帧的假对象（与 `OmpAdapter.ui.test.ts` / `OmpAdapter.subagent.test.ts`
  * 同一手法）。帧样本取自 `./fixtures/rpcSamples`（探针原始帧的脱敏副本，代码不引用 `.dev`）。
  *
  * 钉住的契约：
@@ -25,8 +25,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 /** omp 模型目录桩（`fetchOmpCatalogCached` 可变）：恢复路径的模型兜底用例按需改写。 */
 const catalogState = vi.hoisted(() => ({ models: [] as Array<Record<string, unknown>> }));
-vi.mock('./resolveOmpRpc', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('./resolveOmpRpc')>();
+vi.mock('./identity', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('./identity')>();
   return { ...orig, fetchOmpCatalogCached: async () => ({ models: catalogState.models }) };
 });
 
@@ -46,7 +46,7 @@ import {
   subagentProgress,
   writeApprovalSelect,
 } from './fixtures/rpcSamples';
-import { OmpRpcAdapter, approvalBucket, buildOmpRpcArgs } from './OmpRpcAdapter';
+import { OmpAdapter, approvalBucket, buildOmpArgs } from './OmpAdapter';
 
 type Json = Record<string, unknown>;
 
@@ -79,13 +79,13 @@ type AdapterInternals = {
 };
 
 function makeAdapter(opts: Json = {}): {
-  adapter: OmpRpcAdapter;
+  adapter: OmpAdapter;
   as: AdapterInternals;
   events: EngineEvent[];
   transport: FakeTransport;
 } {
   const events: EngineEvent[] = [];
-  const adapter = new OmpRpcAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
+  const adapter = new OmpAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
   let seq = 0;
   const transport: FakeTransport = {
     sent: [],
@@ -136,7 +136,7 @@ const uiResponses = (transport: FakeTransport): Json[] =>
 
 // --------------------------------------------------------------- prompt 收口
 
-describe('OmpRpcAdapter prompt 收口', () => {
+describe('OmpAdapter prompt 收口', () => {
   it('ack 之后等 prompt_result 才收口（终局信号 = prompt_result，非 ack）', async () => {
     const { adapter, as, events, transport } = makeAdapter();
     const p = adapter.prompt('hello');
@@ -199,7 +199,7 @@ describe('OmpRpcAdapter prompt 收口', () => {
 
 // --------------------------------------------------------------------- cancel
 
-describe('OmpRpcAdapter cancel 与审批档', () => {
+describe('OmpAdapter cancel 与审批档', () => {
   it('cancel() 先撤挂起审批（显式回 cancelled）再发协议中断', async () => {
     const { adapter, as, transport } = makeAdapter();
     as.handleFrame(bashApprovalSelect('req-1', 'echo a'));
@@ -227,7 +227,7 @@ describe('OmpRpcAdapter cancel 与审批档', () => {
     expect(approvalBucket('default')).toBe('ask');
     expect(approvalBucket('auto')).toBe('write');
     expect(approvalBucket('yolo')).toBe('yolo');
-    const args = (m: PermissionMode) => buildOmpRpcArgs({ cwd: '.', permissionMode: m });
+    const args = (m: PermissionMode) => buildOmpArgs({ cwd: '.', permissionMode: m });
     expect(args('default')).toEqual(expect.arrayContaining(['--mode', 'rpc-ui', '--approval-mode', 'always-ask', '--no-extensions']));
     expect(args('auto')).toEqual(expect.arrayContaining(['--approval-mode', 'write']));
     expect(args('yolo')).toContain('--auto-approve');
@@ -244,7 +244,7 @@ describe('OmpRpcAdapter cancel 与审批档', () => {
 
   it('跨审批档且有会话 → 换参数重启进程并按会话文件路径精确恢复', async () => {
     const { adapter, as, transport } = makeAdapter();
-    as.engineSessionId = '/tmp/omp-rpc-fixture/session.jsonl';
+    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
     // 真实 spawnEngine 会挂接新传输；stub 必须同构（否则重启后的会话级握手无传输可用）。
     const spawn = vi.fn(async () => {
       as.transport = transport;
@@ -253,14 +253,14 @@ describe('OmpRpcAdapter cancel 与审批档', () => {
     await adapter.setMode('yolo');
     expect(transport.disposed).toBe(1);
     expect(spawn).toHaveBeenCalledTimes(1);
-    expect(as.overrideResumePath).toBe('/tmp/omp-rpc-fixture/session.jsonl');
+    expect(as.overrideResumePath).toBe('/tmp/omp-fixture/session.jsonl');
     void adapter.dispose();
   });
 });
 
 // --------------------------------------------------------------------- 用量
 
-describe('OmpRpcAdapter 逐消息用量（增量口径）', () => {
+describe('OmpAdapter 逐消息用量（增量口径）', () => {
   it('两帧相同 usage 必须累加（禁差分回归锚点）且按 provider/model 分账', async () => {
     const { adapter, as, events, transport } = makeAdapter();
     const p = adapter.prompt('hi');
@@ -286,7 +286,7 @@ describe('OmpRpcAdapter 逐消息用量（增量口径）', () => {
 
 // ------------------------------------------------------------------- 子代理
 
-describe('OmpRpcAdapter 子代理卡关键判据', () => {
+describe('OmpAdapter 子代理卡关键判据', () => {
   it('lifecycle + progress → 卡：8 字段抽样 + <task-result> 键 = id', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(subagentLifecycle());
@@ -361,16 +361,17 @@ describe('OmpRpcAdapter 子代理卡关键判据', () => {
     void adapter.dispose();
   });
 
-  it('★ 批量 task：标题取 intent 并冻结，轮转的 Running agent 进度行不得覆盖', () => {
-    // 2026-10-17 用户实测：一个 task 调用派发多个子代理时，引擎的 partial 文本按
-    // 子代理轮转（"Running agent A..." → "Running agent B..."）。旧实现每帧把
-    // 首行写进卡标题 → 卡头在两个名字之间快速闪动。标题真源 = start 帧的 intent。
+  it('★ 单发 task：标题取 intent 并冻结，轮转的 Running agent 进度行不得覆盖', () => {
+    // 2026-10-17 用户实测：一个 task 调用派发子代理时，引擎的 partial 文本可能轮转
+    // （"Running agent A..." → "Running agent B..."）。旧实现每帧把首行写进卡标题
+    // → 卡头在两个名字之间快速闪动。标题真源 = start 帧的 intent。
+    // **N>1 批量派发已改为一成员一张卡（父卡抑制）**，本用例守 N<=1 的父卡路径。
     const { adapter, as, events } = makeAdapter();
     as.handleFrame({
       type: 'tool_execution_start',
       toolCallId: 'call_8',
       toolName: 'task',
-      args: { tasks: [{ task: 'A' }, { task: 'B' }] },
+      args: { tasks: [{ task: 'A' }] },
       intent: 'Dispatching adversarial reviews',
     });
     const partial = (text: string): Json => ({
@@ -448,7 +449,7 @@ describe('OmpRpcAdapter 子代理卡关键判据', () => {
 
 // --------------------------------------------------------------- 宿主工具桥
 
-describe('OmpRpcAdapter 宿主工具桥（回合制往返）', () => {
+describe('OmpAdapter 宿主工具桥（回合制往返）', () => {
   it('host_tool_call → 桥 call → host_tool_result（帧级无 isError）', async () => {
     const { adapter, as, transport } = makeAdapter();
     as.hostTools = {
@@ -482,7 +483,7 @@ describe('OmpRpcAdapter 宿主工具桥（回合制往返）', () => {
 
 // --------------------------------------------------------------------- 审批
 
-describe('OmpRpcAdapter 审批 select → permission.request（2 档）', () => {
+describe('OmpAdapter 审批 select → permission.request（2 档）', () => {
   it('bash/edit/write 三类 title 各自出卡；选项恒 Approve/Deny（正文保真）', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(bashApprovalSelect('a1', 'echo hi'));
@@ -518,7 +519,7 @@ describe('OmpRpcAdapter 审批 select → permission.request（2 档）', () => 
 
 // --------------------------------------------------- P1 评审修复回归锚点（对抗评审 10 findings）
 
-describe('OmpRpcAdapter P1 评审修复锚点', () => {
+describe('OmpAdapter P1 评审修复锚点', () => {
   it('[m1] cancel 读被扣留输入的**真实字段** steering/followUp（读 withdrawn 的留痕永不触发）', async () => {
     const { adapter, transport } = makeAdapter();
     const info = vi.spyOn(log, 'info').mockImplementation(() => undefined);
@@ -534,7 +535,7 @@ describe('OmpRpcAdapter P1 评审修复锚点', () => {
     };
     await adapter.cancel();
     const hit = info.mock.calls.find(
-      (c) => c[0] === 'engine.omp-rpc' && c[1] === 'abort withdrew queued input',
+      (c) => c[0] === 'engine.omp' && c[1] === 'abort withdrew queued input',
     );
     expect(hit).toBeDefined();
     expect(hit?.[2]).toMatchObject({ count: 3, steering: 2, followUp: 1, truncated: true });
@@ -544,7 +545,7 @@ describe('OmpRpcAdapter P1 评审修复锚点', () => {
 
   it('[m2] 换审批档重启后重放会话级握手（set_subagent_subscription + set_ask_dialog 不再漏）', async () => {
     const { adapter, as, transport } = makeAdapter();
-    as.engineSessionId = '/tmp/omp-rpc-fixture/session.jsonl';
+    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
     as.spawnEngine = vi.fn(async () => {
       as.transport = transport;
     });
@@ -595,7 +596,7 @@ describe('OmpRpcAdapter P1 评审修复锚点', () => {
 
     await as.applyThinkingLevel('ultra');
     expect(record).toHaveBeenCalledWith(
-      'omp-rpc',
+      'omp',
       'protocol-mismatch',
       'thinking-level-silent:out-of-domain',
       expect.anything(),
@@ -609,7 +610,7 @@ describe('OmpRpcAdapter P1 评审修复锚点', () => {
     };
     await as.applyThinkingLevel('high');
     expect(record).toHaveBeenCalledWith(
-      'omp-rpc',
+      'omp',
       'protocol-mismatch',
       'thinking-level-silent:not-applied',
       expect.anything(),
@@ -653,7 +654,7 @@ describe('OmpRpcAdapter P1 评审修复锚点', () => {
     as.handleFrame({ type: 'host_uri_request', id: 'u1', operation: 'read', url: 'file:///x' });
     const sent = transport.sent.find((f) => f.type === 'host_uri_result');
     expect(sent).toMatchObject({ id: 'u1', isError: true, error: 'Cyberslots publishes no URI schemes' });
-    expect(record).toHaveBeenCalledWith('omp-rpc', 'rejected-method', 'host-uri-scheme-unsupported', expect.anything());
+    expect(record).toHaveBeenCalledWith('omp', 'rejected-method', 'host-uri-scheme-unsupported', expect.anything());
 
     record.mockClear();
     as.handleFrame({ type: 'tool_stream_update', toolCallId: 't', toolName: 'bash' });
@@ -663,7 +664,7 @@ describe('OmpRpcAdapter P1 评审修复锚点', () => {
   });
 });
 
-describe('OmpRpcAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.update）', () => {
+describe('OmpAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.update）', () => {
   const plans = (events: EngineEvent[]) =>
     events.filter((e): e is Extract<EngineEvent, { type: 'plan.update' }> => e.type === 'plan.update');
 
@@ -731,13 +732,13 @@ describe('OmpRpcAdapter 计划轴（plan 面不可达 → todo 轴承载 plan.up
 });
 
 // ------------------------------- 恢复路径的模型兜底（2026-10-17 切引擎崩溃修复）
-// 实测事故：omp → omp-rpc 切引擎时目标模型落空 → spawn 不带 `--model`；而原生交接
+// 实测事故：omp → omp 切引擎时目标模型落空 → spawn 不带 `--model`；而原生交接
 // 转录里模型是 `unknown/unknown` → omp 恢复时 `Could not restore model unknown/unknown`
 // 直接退出（code=1）。兜底 = 恢复前用目录首项补模型（CS 权威值优先）。
 
-describe('OmpRpcAdapter 恢复路径的模型兜底', () => {
+describe('OmpAdapter 恢复路径的模型兜底', () => {
   const makeResumeFile = (): { dir: string; file: string } => {
-    const dir = mkdtempSync(join(tmpdir(), 'omp-rpc-resume-'));
+    const dir = mkdtempSync(join(tmpdir(), 'omp-resume-'));
     const file = join(dir, 's.jsonl');
     writeFileSync(file, `${JSON.stringify({ type: 'session', version: 3, id: 's' })}\n`);
     return { dir, file };
@@ -775,10 +776,10 @@ describe('OmpRpcAdapter 恢复路径的模型兜底', () => {
 });
 
 // ------------------------------------------------- conformance fixture 保鲜来源
-// 下面两条是 `test/conformance/capability.conformance.test.ts` 里 omp-rpc 用例的**帧形来源**
+// 下面两条是 `test/conformance/capability.conformance.test.ts` 里 omp 用例的**帧形来源**
 // （`scripts/conformance-provenance.mjs` 按「文件 + 用例标题」逐条核对保鲜，改标题/删用例即红）。
 
-describe('OmpRpcAdapter conformance fixture 来源锚点', () => {
+describe('OmpAdapter conformance fixture 来源锚点', () => {
   it('compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）', async () => {
     const { adapter, events, transport } = makeAdapter();
     // 手动压缩**零事件审计**（32 报告 §06c）：起卡只能由「命令发起」表达，成败由响应归一；

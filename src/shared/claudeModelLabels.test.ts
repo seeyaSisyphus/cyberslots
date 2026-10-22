@@ -46,7 +46,7 @@ describe('engineRoleModelLabel（赛马「引擎 · 模型」展示位）', () =
 
   it('非 claude 引擎原样返回 modelId（不做任何猜测）', () => {
     expect(engineRoleModelLabel('codex', 'gpt-5', { sonnet: 'x' }, 'zh')).toBe('gpt-5');
-    expect(engineRoleModelLabel('omp-rpc', 'deepseek/deepseek-v4-flash', null, 'zh')).toBe('deepseek/deepseek-v4-flash');
+    expect(engineRoleModelLabel('omp', 'deepseek/deepseek-v4-flash', null, 'zh')).toBe('deepseek/deepseek-v4-flash');
   });
 
   it('无 modelId 时返回空串（调用方据此回落「默认模型」文案）', () => {

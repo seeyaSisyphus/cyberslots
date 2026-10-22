@@ -1,7 +1,7 @@
 /**
- * effort.ts resolveEffectiveEffort — omp-rpc 运行时 thinking 快照的「模型作用域」契约。
+ * effort.ts resolveEffectiveEffort — omp 运行时 thinking 快照的「模型作用域」契约。
  *
- * 背景：omp-rpc 的思考档位依赖当前激活模型（切模型后档位值域会变），而引擎不保证
+ * 背景：omp 的思考档位依赖当前激活模型（切模型后档位值域会变），而引擎不保证
  * 切模型后重新推送 thinking 配置。渲染层若无条件信任运行时快照，就会显示旧模型的
  * 档位。约定：快照只在「无 model 标签（旧仓兼容）或 model === activeModel」时生效，
  * 否则回退静态目录（omp models --json），目录也不全时宁可不猜（返回 undefined 隐藏控件）。
@@ -14,10 +14,10 @@ import type { OmpCatalog } from '@shared/types';
 import type { EffortResolveContext } from './effort';
 import { OMP_BASE_EFFORTS, resolveEffectiveEffort } from './effort';
 
-/** omp-rpc 场景最小 ctx：除 omp-rpc 相关字段外全空。 */
+/** omp 场景最小 ctx：除 omp 相关字段外全空。 */
 function ompCtx(over: Partial<EffortResolveContext>): EffortResolveContext {
   return {
-    engine: 'omp-rpc',
+    engine: 'omp',
     override: undefined,
     activeModel: undefined,
     kimiModels: [],
@@ -30,7 +30,7 @@ function ompCtx(over: Partial<EffortResolveContext>): EffortResolveContext {
   };
 }
 
-describe('resolveEffectiveEffort — omp-rpc 运行时 thinking 快照的模型作用域', () => {
+describe('resolveEffectiveEffort — omp 运行时 thinking 快照的模型作用域', () => {
   it('快照 model 与 activeModel 一致：采用快照值域与 current', () => {
     const r = resolveEffectiveEffort(
       ompCtx({

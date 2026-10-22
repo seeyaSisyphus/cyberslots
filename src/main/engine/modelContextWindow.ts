@@ -151,8 +151,8 @@ export async function resolveModelContextWindow(
         if (window === undefined) logWindowMiss('codex', modelId, { models }, slugKnown(models, modelId));
         return window;
       }
-      case 'omp-rpc': {
-        // omp-rpc 的模型目录来自 `fetchOmpCatalogCached`（进程级缓存），窗口读数
+      case 'omp': {
+        // omp 的模型目录来自 `fetchOmpCatalogCached`（进程级缓存），窗口读数
         // 与目录同源。
         const catalog = await fetchOmpCatalogCached(false);
         // 同 codex：omp 目录 slug 也可能带 `workbuddy/` 之类前缀，而会话 meta 里存短名。
