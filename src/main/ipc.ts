@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
@@ -52,6 +52,7 @@ import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
 import { contextMenuLabel, disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
 import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveSessionWorkspaceFile, saveTempAttachment, searchWorkspaceText, writeFileChecked } from './fs/fsService';
+import { replaceWorkspaceText } from './fs/fsReplace';
 import { clearWatcher, initFileWatcher, setWatchedFiles } from './fs/fileWatcher';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl, inlineImageMime } from './engine/attachments';
@@ -774,6 +775,10 @@ export function registerIpc(
   handle(IPC.fsTree, (_e, root: string, sub?: string) => listTree(root, sub));
   handle(IPC.fsRead, (_e, path: string, full?: boolean) => readFilePreview(path, full));
   handle(IPC.fsSearch, (_e, root: string, req?: FsSearchRequest) => searchWorkspaceText(root, req));
+  // 工作区文本替换：与 fsWrite 共用同一份 fsGuard 写入门禁，逐文件回执。
+  handle(IPC.fsReplace, (_e, root: string, req: FsReplaceRequest) =>
+    replaceWorkspaceText(root, req, settings.get().fsGuard),
+  );
   handle(IPC.fsWrite, (_e, path: string, text: string, root: string) =>
     writeFileChecked(path, text, root, settings.get().fsGuard),
   );

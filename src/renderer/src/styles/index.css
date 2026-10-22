@@ -354,21 +354,24 @@ input[type='number']::-webkit-inner-spin-button {
   display: none;
 }
 
-/* ============ 代码区横向滚动条：细视觉 + 宽命中区 ============
+/* ============ 代码区横向滚动条：明显可见 + 宽命中区 ============
    全局 4px 滚动条对**横向**条太窄：纵向条可以沿整条长边随手抓，横向条只有
-   贴底那 4px 一条带，指针稍偏就抓不住（用户实测反馈「太细了、难点击」）。
+   贴底那 4px 一条带，指针稍偏就抓不住（用户两次实测反馈「太细了、难点击」）。
    VS Code 的取舍同向：`horizontalScrollbarSize` 默认 12、纵向 14
    （src/vs/editor/common/config/editorOptions.ts）。
 
-   做法是「透明边框 + background-clip: content-box」这个经典技巧：
-   元素盒仍是 12px（整条都可拖、可点、可翻页），但背景只画在 content box 上，
-   于是**可见滑块仍是原来的 4px 细线**，视觉密度不变、命中区翻三倍。
+   2026-10-22 二次调整：上一版只把命中区加宽到 12px、可见滑块仍 4px，
+   用户仍反馈「太细」——横向条不像纵向条有整条长边可借力，4px 可见宽度
+   在深色主题下几乎看不见。现将可见滑块提升到 8px、命中区 16px，
+   并提高静止态对比度（20% → 悬停 36% / 按下 52%）。
+   做法仍是「透明边框 + background-clip: content-box」：元素盒 16px
+   整条可拖可点，背景只画在 8px content box 上。
    border 必须与圆角一起给：只加 border 不给 radius 会让滑块两端露出直角。 */
 :root {
   /* 与 DiffOverview 的定位共享：概览条要让开这条横向滚动条（同 VS Code
      overview ruler 落在横向条之上的布局），两边读同一个值才不会各改各的。 */
-  --code-scrollbar-hit: 12px;
-  --code-scrollbar-visible: 4px;
+  --code-scrollbar-hit: 16px;
+  --code-scrollbar-visible: 8px;
 }
 
 .pv-code-scroll::-webkit-scrollbar {
@@ -377,19 +380,19 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .pv-code-scroll::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  background: color-mix(in srgb, var(--ink) 20%, transparent);
   background-clip: content-box;
   border: calc((var(--code-scrollbar-hit) - var(--code-scrollbar-visible)) / 2) solid transparent;
   border-radius: 9999px;
 }
 
 .pv-code-scroll::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--ink) 28%, transparent);
+  background: color-mix(in srgb, var(--ink) 36%, transparent);
   background-clip: content-box;
 }
 
 .pv-code-scroll::-webkit-scrollbar-thumb:active {
-  background: color-mix(in srgb, var(--ink) 42%, transparent);
+  background: color-mix(in srgb, var(--ink) 52%, transparent);
   background-clip: content-box;
 }
 
@@ -399,19 +402,19 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .pv-code-scroll .cm-scroller::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  background: color-mix(in srgb, var(--ink) 20%, transparent);
   background-clip: content-box;
   border: calc((var(--code-scrollbar-hit) - var(--code-scrollbar-visible)) / 2) solid transparent;
   border-radius: 9999px;
 }
 
 .pv-code-scroll .cm-scroller::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--ink) 28%, transparent);
+  background: color-mix(in srgb, var(--ink) 36%, transparent);
   background-clip: content-box;
 }
 
 .pv-code-scroll .cm-scroller::-webkit-scrollbar-thumb:active {
-  background: color-mix(in srgb, var(--ink) 42%, transparent);
+  background: color-mix(in srgb, var(--ink) 52%, transparent);
   background-clip: content-box;
 }
 

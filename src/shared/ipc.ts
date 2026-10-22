@@ -265,6 +265,8 @@ export const IPC = {
   fsTree: 'fs:tree',
   fsRead: 'fs:read',
   fsSearch: 'fs:search',
+  /** 工作区文本替换（只替换调用方点名文件；逐文件回执，不整库回滚）。 */
+  fsReplace: 'fs:replace',
   fsWrite: 'fs:write',
   fsGitStatus: 'fs:git-status',
   gitBaseContent: 'fs:git-base-content',
@@ -1080,6 +1082,39 @@ export interface FsSearchResult {
   hitCount: number;
   truncated: boolean;
   scanned: number;
+}
+
+/** 工作区文本替换请求（fs:replace，VS Code 搜索替换同语义）。
+ *
+ *  只替换调用方点名的文件（通常直接来自当前搜索结果），**不接受「整库无差别替换」**
+ *  —— 渲染层把用户看得见的结果文件清单传下来，避免扫描顺序漂移导致替换到未列出的文件。
+ *  query / caseSensitive / regex 必须与产生这批结果的 fsSearch 参数完全一致。 */
+export interface FsReplaceRequest {
+  query: string;
+  replaceText: string;
+  caseSensitive?: boolean;
+  regex?: boolean;
+  /** 保留命中原文的大小写形态（VS Code 的 AB 开关）。 */
+  preserveCase?: boolean;
+  /** 待替换文件的绝对路径清单（非空）。 */
+  files: string[];
+  /** 单文件大小上限（默认 1MB，与 fsSearch 同口径）。 */
+  maxFileSize?: number;
+}
+
+/** 单个文件的替换回执：replacements 为该文件实际替换次数（不是命中行数）。 */
+export interface FsReplaceFileResult {
+  path: string;
+  relPath: string;
+  replacements: number;
+}
+
+/** 工作区文本替换结果：failed 逐文件上报（权限/越界/二进制/超大/匹配超限），
+ *  成功的文件照常写盘，不因个别失败回滚（与 VS Code 批量替换的逐文件语义一致）。 */
+export interface FsReplaceResult {
+  files: FsReplaceFileResult[];
+  replacementCount: number;
+  failed: Array<{ path: string; relPath: string; message: string }>;
 }
 
 /** fsGitStatus 每根结果：状态码 map + 被忽略路径清单（文件树置灰用）。
@@ -1917,6 +1952,8 @@ export interface CyberSlotsApi {
   fsTree(root: string, sub?: string): Promise<FsNode[]>;
   /** 工作区文本搜索：主进程递归扫描（跳过 IGNORED / symlink / 二进制 / 超大文件）。 */
   fsSearch(root: string, req?: FsSearchRequest): Promise<FsSearchResult>;
+  /** 工作区文本替换：只替换点名文件，逐文件回执（失败的不会拖垮其余文件）。 */
+  fsReplace(root: string, req: FsReplaceRequest): Promise<FsReplaceResult>;
   /** full = true 时忽略 2MB 预览上限读全量（进入编辑态用，防截断草稿覆盖大文件）。
    *  默认（预览）读由主进程统一定口径：≤2MB 整篇读，>2MB 只回前 2MB 并置 truncated。 */
   fsRead(path: string, full?: boolean): Promise<FileContent>;

@@ -245,6 +245,7 @@ const api: CyberSlotsApi = {
   fsTree: (root, sub) => ipcRenderer.invoke(IPC.fsTree, root, sub),
   fsRead: (path, full) => ipcRenderer.invoke(IPC.fsRead, path, full),
   fsSearch: (root, req) => ipcRenderer.invoke(IPC.fsSearch, root, req),
+  fsReplace: (root, req) => ipcRenderer.invoke(IPC.fsReplace, root, req),
   fsWrite: (path, text, root) => ipcRenderer.invoke(IPC.fsWrite, path, text, root),
   fsGitStatus: (root) => ipcRenderer.invoke(IPC.fsGitStatus, root),
   gitBaseContent: (root, path) => ipcRenderer.invoke(IPC.gitBaseContent, root, path),

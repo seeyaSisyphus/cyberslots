@@ -246,13 +246,13 @@ export async function resolveSessionWorkspaceFile(
 /** 工作区文本搜索的封顶参数：扫描深度 / 时限 / 二进制嗅探窗口 / 命中行截窗。 */
 const SEARCH_MAX_DEPTH = 12;
 const SEARCH_DEADLINE_MS = 10_000;
-const SEARCH_SNIFF_BYTES = 8 * 1024;
+export const SEARCH_SNIFF_BYTES = 8 * 1024;
 const SEARCH_HIT_TEXT_CAP = 400;
 /** 文件处理并发度（VSCode/ripgrep 并行 walker 思想）：Node 的 fs IO 走
  *  libuv 线程池，有界并发即可吃满磁盘；目录遍历与文件池两段并行。 */
 const SEARCH_CONCURRENCY = 12;
 /** 明确的二进制扩展名（静态查表）：读盘前先跳过，再兜底 null 字节嗅探。 */
-const SEARCH_BINARY_EXT: Record<string, true> = {
+export const SEARCH_BINARY_EXT: Record<string, true> = {
   '.png': true, '.jpg': true, '.jpeg': true, '.gif': true, '.webp': true, '.ico': true,
   '.bmp': true, '.avif': true, '.zip': true, '.gz': true, '.rar': true, '.7z': true,
   '.exe': true, '.dll': true, '.so': true, '.dylib': true, '.bin': true, '.woff': true,
