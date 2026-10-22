@@ -15,7 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId, PermissionMode, UsageInfo } from '@shared/types';
 import type {
   RaceAdoptStrategy,
@@ -186,7 +186,7 @@ export class RaceOrchestrator {
     return this.groups.get(raceId);
   }
 
-  /** 新赛马角色引擎闸口：旧 ACP `omp` 归一为 `omp-rpc`（存量客户端/手编载荷），
+  /** 新赛马角色引擎闸口：退役 id `omp-rpc` 归一为 `omp`（存量客户端/手编载荷），
    *  其余未知引擎在建场前显式拒绝 —— 否则要等到 spawnRole →
    *  SessionManager.buildAdapter 才抛错，此时赛马记录已落库、阶段链已开跑。 */
   private normalizeCreateRoles(roles: RaceRoleConfigs): RaceRoleConfigs {
@@ -201,12 +201,12 @@ export class RaceOrchestrator {
   }
 
   /** 单角色引擎归一/校验 —— 建场 / 载入 / 更新三条入口的**单一真源**：
-   *  已移除的 ACP `omp` 归一为 `omp-rpc`；其余未知引擎显式拒绝（绝不猜、不静默跑错引擎）。 */
+   *  退役 id `omp-rpc` 归一为 `omp`；其余未知引擎显式拒绝（绝不猜、不静默跑错引擎）。 */
   private normalizeRoleConfig(role: RaceRole, cfg: RaceRoleConfig): RaceRoleConfig {
     const engine = (cfg as { engine?: unknown }).engine;
-    if (engine === 'omp') {
-      log.warn('race', 'legacy omp engine normalized to omp-rpc', { role });
-      return { ...cfg, engine: 'omp-rpc' };
+    if (engine === LEGACY_ENGINE_ID_OMP_RPC) {
+      log.warn('race', 'legacy omp-rpc engine normalized to omp', { role });
+      return { ...cfg, engine: 'omp' };
     }
     if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
       throw new Error(
@@ -440,7 +440,7 @@ export class RaceOrchestrator {
     const g = this.groups.get(raceId);
     if (!g || g.stage === 'done') return;
     // 与建场（normalizeCreateRoles）/载入（normalizePersistedRoles）同一口径：
-    // 旧手机包缓存里仍有已移除的 ACP 引擎名，或手编载荷可能提交 'omp'/未知 id。
+    // 旧手机包缓存里仍有退役的 omp-rpc 引擎名，或手编载荷可能提交未知 id。
     // 不在这里归一/拒绝，要等到 spawnRole → buildAdapter 才炸 —— 此时赛马已落库、
     // 阶段链已开跑，用户只能看着一次注定失败的赛马跑完。
     cfg = this.normalizeRoleConfig(role, cfg);
@@ -1593,7 +1593,7 @@ export class RaceOrchestrator {
    *  虽只剩受沙箱约束的持久 shell，但赛马泳道没有审批操作区、以 auto 自动批准
    *  跑，靠 READONLY_GUARD 兑底）。注意 dsh 的只读角色自 2026-09-30 起**已放开可选**
    *  （不再有 UI 层 Builder-only 前置闸），护栏是它们唯一的只读约束来源。 */
-  /** 判据单一真源即 `readOnlyMode`：不进 plan 的引擎（kimi/agy/dsh/omp-rpc）
+  /** 判据单一真源即 `readOnlyMode`：不进 plan 的引擎（kimi/agy/dsh/omp）
    *  必须挂提示词护栏 —— 漏一处 = 只读角色既不进 plan 也不挂护栏（无任何只读约束）。 */
   private needsGuard(role: RaceRole, cfg: RaceRoleConfig): boolean {
     return role !== 'builder' && readOnlyMode(cfg.engine).planMode === false;

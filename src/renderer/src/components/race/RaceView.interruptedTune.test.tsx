@@ -71,7 +71,7 @@ beforeEach(() => {
       kimi: { providers: [], exists: false },
       claude: { modelLabels: null, installed: false },
       opencode: { installed: false },
-      'omp-rpc': { installed: false },
+      'omp': { installed: false },
       antigravity: { installed: false },
       dsh: { installed: false },
     }),

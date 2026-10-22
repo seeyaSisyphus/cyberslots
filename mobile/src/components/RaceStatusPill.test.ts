@@ -31,7 +31,7 @@ function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
       racerB: { engine: 'kimi' },
       judge: { engine: 'codex' },
       builder: { engine: 'codex' },
-      auditor: { engine: 'omp-rpc' },
+      auditor: { engine: 'omp' },
     },
     sessions: { racerA: 'sA', racerB: 'sB' },
     roleViews: {

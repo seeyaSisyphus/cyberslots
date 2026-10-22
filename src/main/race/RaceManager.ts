@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
-import { ENGINE_LABELS } from '@shared/types';
+import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEvent, EngineId, UsageInfo } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
 import { SessionManager } from '../engine/SessionManager';
@@ -30,8 +30,8 @@ import { inlineOmpLocalArtifacts } from './engineArtifacts';
 
 /** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
  *   · `omp`（ACP）：engineSessionId 就是引擎会话 id，直接用；
- *   · `omp-rpc`：engineSessionId 是**会话文件绝对路径**（适配器的主锚，见
- *     `OmpRpcAdapter.postSpawnHandshake`），而工件目录名是 `<stamp>_<id>` ——
+ *   · `omp`：engineSessionId 是**会话文件绝对路径**（适配器的主锚，见
+ *     `OmpAdapter.postSpawnHandshake`），而工件目录名是 `<stamp>_<id>` ——
  *     两者取「尾部 UUID 段」即得同一 id（文件名 `<stamp>_<uuid>.jsonl`，
  *     stamp 自身不含下划线/字母表外字符）。
  *  取不到 UUID 形状 = 不解，返回 undefined（`inlineOmpLocalArtifacts` 原样返回，
@@ -40,7 +40,7 @@ function ompLocalSessionRef(engine: EngineId | undefined, engineSessionId: strin
   if (!engineSessionId) return undefined;
   // 旧 races.json 仍可能存着已移除的 ACP 引擎名 —— 按历史键直用会话 id。
   if ((engine as string) === 'omp') return engineSessionId;
-  if (engine !== 'omp-rpc') return undefined;
+  if (engine !== 'omp') return undefined;
   const base = basename(engineSessionId).replace(/\.jsonl$/i, '');
   const hit = /([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(base);
   return hit?.[1];
@@ -116,7 +116,7 @@ export class RaceManager implements RaceSessionHost {
    *  不到来导致的死锁事故）。 */
   private readonly awaitingBgDrain = new Map<string, NodeJS.Timeout>();
 
-  /** loadPersisted 期间是否发生过角色引擎归一（omp→omp-rpc / 未知回落）。
+  /** loadPersisted 期间是否发生过角色引擎归一（退役 id → omp / 未知回落）。
    *  与 sessions.json / cron-tasks.json 的「幂等迁移 + 立即落盘」同纪律：
    *  只在内存归一的话，已完结赛马（stage='done'，之后再无 touch/persist）
    *  会让磁盘永久保留旧引擎名，且每次启动重复迁移与日志。 */
@@ -338,7 +338,7 @@ export class RaceManager implements RaceSessionHost {
     // omp 裁判/选手在 plan 模式下惯于把产物写进 local:// 引擎私有工件，
     // 正文只剩「见 local://…」式的摘要；下一环节是另一个引擎进程，读不到
     // 该引用 → 主进程代为定位工件并把全文内联回交接文本（兜底桥）。
-    // omp-rpc 与 omp 同一二进制、**同一会话目录布局**（`<root>/<slug>/<stamp>_<id>/local/`）
+    // omp 的会话目录布局（`<root>/<slug>/<stamp>_<id>/local/`）单一且稳定
     // → 复用同一解析（见 ompLocalSessionRef 的键形态说明）。
     const ref = this.sessions.engineRef(sessionId);
     const engineSessionRef = ompLocalSessionRef(ref?.engine, ref?.engineSessionId);
@@ -671,10 +671,10 @@ export class RaceManager implements RaceSessionHost {
     return join(app.getPath('userData'), 'races.json');
   }
 
-  /** 存量 races.json 的角色引擎迁移（幂等）：旧 ACP `omp` → RPC `omp-rpc`。
-   *  不迁移有两个后果：spawnRole → SessionManager.buildAdapter 抛「未知引擎: omp」；
-   *  更隐蔽的是 `readOnlyMode('omp')` 仍报 planMode=true，而会话已随 sessions.json
-   *  迁移为无 plan 轴的 omp-rpc —— 只读角色既不进 plan 也不挂 READONLY_GUARD。
+  /** 存量 races.json 的角色引擎迁移（幂等）：退役 id `omp-rpc` → `omp`（2026-10-21 正名）。
+   *  不迁移有两个后果：spawnRole → SessionManager.buildAdapter 抛「未知引擎」；
+   *  更隐蔽的是 `readOnlyMode(旧 id)` 仍报 planMode=true，而会话已随 sessions.json
+   *  迁移为无 plan 轴的 omp —— 只读角色既不进 plan 也不挂 READONLY_GUARD。
    *  非法/未知引擎回落该角色默认引擎并留痕（不猜、不静默跑错引擎）。 */
   private normalizePersistedRoles(roles: RaceGroup['roles']): RaceGroup['roles'] {
     if (!roles || typeof roles !== 'object') return roles;
@@ -683,10 +683,10 @@ export class RaceManager implements RaceSessionHost {
     for (const [role, cfg] of Object.entries(out)) {
       if (!cfg || typeof cfg !== 'object') continue;
       const engine = (cfg as { engine?: unknown }).engine;
-      if (engine === 'omp') {
-        out[role] = { ...cfg, engine: 'omp-rpc' };
+      if (engine === LEGACY_ENGINE_ID_OMP_RPC) {
+        out[role] = { ...cfg, engine: 'omp' };
         changed = true;
-        log.info('race', 'legacy role engine migrated: omp -> omp-rpc', { role, phase: 'load' });
+        log.info('race', 'legacy role engine migrated: omp-rpc -> omp', { role, phase: 'load' });
         continue;
       }
       if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
@@ -694,8 +694,8 @@ export class RaceManager implements RaceSessionHost {
         // （set() 通道不跑 migrate），逐层校验后再用，最终兜底 codex。
         const configured = this.settings.get().race?.roles?.[role]?.engine as string | undefined;
         const fallback: EngineId =
-          configured === 'omp'
-            ? 'omp-rpc'
+          configured === LEGACY_ENGINE_ID_OMP_RPC
+            ? 'omp'
             : configured && Object.hasOwn(ENGINE_LABELS, configured)
               ? (configured as EngineId)
               : 'codex';

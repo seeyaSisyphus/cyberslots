@@ -1,10 +1,10 @@
 /**
- * 存量 races.json 引擎迁移回归：旧 ACP `omp` 角色必须在载入时归一为 `omp-rpc`。
+ * 存量 races.json 引擎迁移回归：退役 id `omp-rpc` 角色必须在载入时归一为 `omp`。
  *
  * 不迁移的后果（审核 P1）：升级后继续旧赛马 → RaceOrchestrator.spawnRole →
- * SessionManager.buildAdapter 抛「未知引擎: omp」；更隐蔽的是旧引擎名让
- * `readOnlyMode('omp').planMode === true`，而角色会话已随 sessions.json 迁成
- * 无 plan 轴的 omp-rpc —— 只读角色既不进 plan 也不挂 READONLY_GUARD。
+ * SessionManager.buildAdapter 抛「未知引擎」；更隐蔽的是旧引擎名让
+ * `readOnlyMode(旧 id)` 误判 planMode，而角色会话已随 sessions.json 迁成
+ * 无 plan 轴的 omp —— 只读角色既不进 plan 也不挂 READONLY_GUARD。
  */
 
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -71,15 +71,15 @@ function makeManager(): RaceManager {
 }
 
 describe('RaceManager 存量角色引擎迁移', () => {
-  it('omp → omp-rpc：保留模型/档位；非法引擎回落角色默认并留痕', () => {
+  it('omp-rpc → omp：保留模型/档位；非法引擎回落角色默认并留痕', () => {
     writeFileSync(
       join(state.dir, 'races.json'),
       JSON.stringify([
         raceGroup({
           roles: {
-            racerA: { engine: 'omp' as EngineId, modelId: 'legacy/m', effort: 'high' },
+            racerA: { engine: 'omp-rpc' as EngineId, modelId: 'legacy/m', effort: 'high' },
             racerB: { engine: 'bogus' as EngineId, modelId: 'x', effort: 'low' },
-            judge: { engine: 'omp-rpc', modelId: 'rpc/m' },
+            judge: { engine: 'omp', modelId: 'rpc/m' },
             builder: { engine: 'codex', modelId: '' },
             auditor: { engine: 'codex', modelId: '' },
           },
@@ -89,10 +89,10 @@ describe('RaceManager 存量角色引擎迁移', () => {
     );
 
     const loaded = makeManager().get('r-legacy')!;
-    expect(loaded.roles.racerA).toEqual({ engine: 'omp-rpc', modelId: 'legacy/m', effort: 'high' });
+    expect(loaded.roles.racerA).toEqual({ engine: 'omp', modelId: 'legacy/m', effort: 'high' });
     // 未知引擎 → settings 中该角色默认（racerB=kimi），不静默跑错引擎
     expect(loaded.roles.racerB).toEqual({ engine: 'kimi', modelId: 'x', effort: 'low' });
-    expect(loaded.roles.judge.engine).toBe('omp-rpc');
+    expect(loaded.roles.judge.engine).toBe('omp');
   });
 
   it('无历史脏值的 races.json 原样载入（迁移幂等、不误伤）', () => {
@@ -109,7 +109,7 @@ describe('RaceManager 存量角色引擎迁移', () => {
       JSON.stringify([
         raceGroup({
           roles: {
-            racerA: { engine: 'omp' as EngineId, modelId: 'legacy/m' },
+            racerA: { engine: 'omp-rpc' as EngineId, modelId: 'legacy/m' },
             racerB: { engine: 'kimi', modelId: '' },
             judge: { engine: 'codex', modelId: '' },
             builder: { engine: 'codex', modelId: '' },
@@ -121,7 +121,7 @@ describe('RaceManager 存量角色引擎迁移', () => {
     );
     makeManager();
     const disk = JSON.parse(readFileSync(join(state.dir, 'races.json'), 'utf8')) as RaceGroup[];
-    expect(disk[0]!.roles.racerA.engine).toBe('omp-rpc');
+    expect(disk[0]!.roles.racerA.engine).toBe('omp');
   });
 });
 
@@ -135,22 +135,22 @@ describe('建场 / 调整角色入口的引擎归一（与载入同一口径）'
       auditor: { engine: 'codex', modelId: '' },
     }) as RaceGroup['roles'];
 
-  it('★ 建场：omp 归一为 omp-rpc；未知引擎在建场前拒绝（不落库、不开跑）', () => {
+  it('★ 建场：omp-rpc 归一为 omp；未知引擎在建场前拒绝（不落库、不开跑）', () => {
     const m = makeManager();
-    const g = m.create({ prompt: 'p', cwd: '/tmp', roles: roles('omp') });
-    expect(g.roles.racerA.engine).toBe('omp-rpc');
+    const g = m.create({ prompt: 'p', cwd: '/tmp', roles: roles('omp-rpc') });
+    expect(g.roles.racerA.engine).toBe('omp');
     expect(() => m.create({ prompt: 'p', cwd: '/tmp', roles: roles('bogus') })).toThrow('未知引擎');
   });
 
-  it('★ updateRole：omp 归一、未知引擎拒绝且不改写角色表（旧手机包/手编载荷）', () => {
+  it('★ updateRole：omp-rpc 归一、未知引擎拒绝且不改写角色表（旧手机包/手编载荷）', () => {
     const m = makeManager();
     const g = m.create({ prompt: 'p', cwd: '/tmp', roles: roles('codex') });
-    m.updateRole(g.id, 'racerA', { engine: 'omp' as EngineId, modelId: 'x' });
-    expect(m.get(g.id)!.roles.racerA.engine).toBe('omp-rpc');
+    m.updateRole(g.id, 'racerA', { engine: 'omp-rpc' as EngineId, modelId: 'x' });
+    expect(m.get(g.id)!.roles.racerA.engine).toBe('omp');
     expect(() => m.updateRole(g.id, 'racerA', { engine: 'bogus' as EngineId, modelId: 'x' })).toThrow(
       '未知引擎',
     );
     // 抛错发生在写入前：角色表保持上一次的合法值
-    expect(m.get(g.id)!.roles.racerA.engine).toBe('omp-rpc');
+    expect(m.get(g.id)!.roles.racerA.engine).toBe('omp');
   });
 });

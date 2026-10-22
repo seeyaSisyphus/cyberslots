@@ -349,7 +349,7 @@ describe('race.steer · 拒绝路径（不假成功、不排队）', () => {
 
 describe('race.steer · 图片闸（拒收先于落盘）', () => {
   it('M8 张数按角色引擎：omp 5 张放 / 6 张拒；codex 10 张放 / 11 张拒', async () => {
-    const omp = makeRig({ builderEngine: 'omp-rpc', hold: [BUILDER_SID] });
+    const omp = makeRig({ builderEngine: 'omp', hold: [BUILDER_SID] });
     await omp.startLive();
 
     await expect(
@@ -406,13 +406,15 @@ describe('race.steer · 图片闸（拒收先于落盘）', () => {
     expect(rig.h.steers).toHaveLength(1);
   });
 
-  it('M10 非法载荷（非数组 / 非图片 mime / 空 base64）→ invalid_params，不落盘不委托', async () => {
+  it('M10 非法载荷（非数组 / 未知类型 / 空 base64）→ invalid_params，不落盘不委托', async () => {
     const rig = makeRig({ hold: [BUILDER_SID] });
     await rig.startLive();
 
     const cases: Array<[unknown, string]> = [
       ['not-an-array', 'invalid_params: attachments'],
-      [[{ mime: 'text/plain', dataBase64: 'a' }], 'invalid_params: attachment'],
+      // 2026-10-21 起 race.steer 同时收文档（text/plain 是合法文档 MIME），
+      // 故这里用真正的未知类型（zip）验证类型闸仍然有效。
+      [[{ mime: 'application/zip', dataBase64: 'a' }], 'invalid_params: attachment'],
       [[{ mime: 'image/png', dataBase64: '' }], 'invalid_params: attachment'],
     ];
     for (const [images, message] of cases) {
