@@ -492,6 +492,16 @@ describe('桌面端动态工作流卡接线', () => {
     ).toBe(true);
     // 不可见时必须同时关掉命中（opacity-0 ≠ 不可点），否则行右缘透明热区会误开大窗
     expect(viewBtn?.className, '隐藏态快捷按钮必须 pointer-events-none').toContain('pointer-events-none');
+    // 图标同构：执行过程入口统一使用 Maximize2 展开放大双向箭头图标（对齐正文 TaskCard 与移动端）
+    expect(viewBtn?.querySelector('svg.lucide-maximize2'), '快捷查看过程必须使用 Maximize2 图标').toBeTruthy();
+    expect(viewBtn?.querySelector('svg.lucide-file-search'), '不得使用 FileSearch 文件图标').toBeNull();
+
+    const detailViewBtn = [...host.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes('查看执行过程'),
+    );
+    expect(detailViewBtn, '结构化卡片底部必须有查看执行过程按钮').toBeTruthy();
+    expect(detailViewBtn?.querySelector('svg.lucide-maximize2'), '详情内查看过程按钮必须使用 Maximize2 图标').toBeTruthy();
+    expect(detailViewBtn?.querySelector('svg.lucide-file-search'), '详情内不得使用 FileSearch 文件图标').toBeNull();
 
     // 6. 卡头与 agent 行按钮**各自**带 aria-expanded（屏幕阅读器可感知开合态）。
     //    判据按行定位：只断言「存在某个 aria-expanded」会在摘掉其中一处时仍然全绿（假绿）。

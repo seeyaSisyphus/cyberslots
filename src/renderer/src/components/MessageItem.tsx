@@ -37,7 +37,6 @@ import { SkillProposalCard } from './SkillProposalCard';
    Infinity as InfinityIcon,
    Code,
   FileCode2,
-  FileSearch,
   FileText,
   Palette,
   Play,
@@ -2936,7 +2935,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
                           }}
                           className="pointer-events-none absolute right-[17px] top-1/2 -translate-y-1/2 flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-accent focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
                         >
-                          <FileSearch size={11} />
+                          <Maximize2 size={11} />
                         </button>
                       </Tip>
                     </div>
@@ -2978,9 +2977,8 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
                               }}
                               className="flex items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98]"
                             >
-                              <FileSearch size={12} className="text-accent" />
+                              <Maximize2 size={11} className="text-accent" />
                               {t('workflowViewProcess')}
-                              <span className="text-[10px] opacity-60">⤢</span>
                             </button>
                           </div>
                         </div>

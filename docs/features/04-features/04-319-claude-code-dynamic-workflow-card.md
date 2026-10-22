@@ -884,3 +884,44 @@ cd mobile && npm run dev
 ## 6. 待用户实测
 
 主进程改动需重启应用（客户端 bundle 无需变更）。1）重启后打开该会话：卡头应显示「成功 21 · 已取消 1」，`audit:core-failure` 行变灰色空心圈、不再转圈；2）再起一个 workflow 并中途停止：成员行应立刻停转；3）进程退出 / `/clear` 场景：重新打开会话不应出现「已取消但成员转圈」的卡。
+
+---
+
+# 4.319.15 工作流桌面端子代理展开过程图标同构（对齐正文 TaskCard 与移动端使用 Maximize2 展开放大双向箭头 · 契约 466）
+
+## 1. 背景与诉求
+
+用户提出：「workflow桌面端子代理展开执行过程的图标，不应该是和正文subagent和手机端一样的一个展开放大的双向箭头图标吗？怎么做成一个文件图标了」。
+排查代码发现：桌面端 `WorkflowCard` 成员行渲染时，快捷查看执行过程按钮误用了 `<FileSearch size={11} />`（带放大镜的文件图标）；展开卡片底部的次级入口使用了 `<FileSearch size={12} className="text-accent" />` 且在右侧附加了 `<span className="text-[10px] opacity-60">⤢</span>`；而正文 `TaskCard`（契约 228）与移动端 `TurnParts`（契约 236）均统一使用 `Maximize2`（对角双向展开箭头 `⤢`）。属**功能设计遗漏与 UI 跨端同构收口**。
+
+## 2. 落地细节
+
+- **`src/renderer/src/components/MessageItem.tsx`**：
+  - 移除无用导入 `FileSearch`。
+  - 行级快捷查看执行过程按钮：`<FileSearch size={11} />` 替换为 `<Maximize2 size={11} />`，位置保持绝对定位在行尾展开箭头左侧，hover 该行时平滑浮现。
+  - 展开卡片底部查看过程按钮：`<FileSearch size={12} className="text-accent" />` 替换为 `<Maximize2 size={11} className="text-accent" />`，同时删除右侧冗余的纯文本 `<span className="text-[10px] opacity-60">⤢</span>`（契约 356「图形信号充足即去同义文字」），与移动端 `TurnParts` 的 `<Ic name="maximize" size={10} /> {t('workflowViewProcess')}` 保持完全同构。
+- **`docs/agents/ui.md` & `AGENTS.md`**：
+  - 沉淀契约 466「子代理执行过程放大入口图标同构契约」：全应用所有子代理与工作流放大查看执行过程入口统一使用 `Maximize2`，严禁混用文件图标，次级入口去除文字符号。
+- **防回归测试（`src/renderer/src/components/MessageItem.workflowCard.test.tsx`）**：
+  - 补充图标断言：验证快捷按钮与详情底部按钮均渲染 `svg.lucide-maximize2`，且 `svg.lucide-file-search` 为 null。
+
+## 3. 关键文件
+
+| 文件 | 改动 |
+|---|---|
+| `src/renderer/src/components/MessageItem.tsx` | 移除 `FileSearch`，快捷入口与卡底入口统一替换为 `Maximize2`，去多余纯文本 `⤢` |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 补充 `Maximize2` 存在性与 `FileSearch` 排除断言 |
+| `docs/agents/ui.md` | 新增契约 466 |
+| `AGENTS.md` | 索引区同步 |
+
+## 4. 验证
+
+- 定向测试：`npx vitest run src/renderer/src/components/MessageItem.workflowCard.test.tsx src/renderer/src/components/WorkflowCard.execModal.test.tsx`（4 文件 / 102 例全绿）。
+- 门禁：`node scripts/agents-md.mjs check` 通过；`npm run typecheck:mobile` 通过；`scope-guard` 校验通过。
+- 按契约 417 未跑全量。
+
+## 5. 待用户实测
+
+1. 桌面端打开包含工作流（Workflow）的会话，悬停某个子代理成员行，展开箭头左侧浮现的图标为双向展开放大箭头（`Maximize2`），而非文件图标。
+2. 点击子代理成员行展开卡片，卡片底部「查看执行过程」按钮左侧图标为双向展开放大箭头（`Maximize2`），右侧文案纯净、不再挂多余文字 `⤢`。
+3. 点击两处图标均能正常打开全屏执行过程转录大窗。
