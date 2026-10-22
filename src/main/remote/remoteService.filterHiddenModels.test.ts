@@ -11,7 +11,7 @@
  * 三件事必须钉死：
  *  ① 被隐藏的 slug 从 `available` 里滤掉；
  *  ② **当前模型**（`meta.modelId`）命中隐藏仍保留 —— 否则用户正用着的模型从列表消失；
- *  ③ omp 与 omp-rpc 的**两份黑名单互不套用**（各自独立分派）—— 跨引擎套用是静默耦合。
+ *  ③ opencode 与 omp 的**两份黑名单互不套用**（各自独立分派）—— 跨引擎套用是静默耦合。
  *
  * 手法：照抄同目录 `remoteService.modelPending.test.ts` / `runtimeLabels.test.ts` 的既有
  * harness（settings.get 桩 + 构造 `RemoteService` + `ingestEngineEvents` 喂 models.update
@@ -88,39 +88,39 @@ function availableAfter(meta: SessionMeta, overrides: Record<string, unknown>, a
   return view.models.available;
 }
 
-describe('RemoteService filterHiddenModels — omp-rpc 黑名单过滤（buildRuntimeView）', () => {
+describe('RemoteService filterHiddenModels — omp 黑名单过滤（buildRuntimeView）', () => {
   const CATALOG = ['rpc/keep-a', 'rpc/hidden-b', 'rpc/keep-c'];
 
-  it('★ 被 ompRpcHiddenModels 隐藏的 slug 从 runtime.models.available 里滤掉', () => {
-    const meta = metaOf('omp-rpc', 'rpc/keep-a');
-    // 删掉 filterHiddenModels 里 omp-rpc 那一支（回落 `[]`）→ 本断言转红。
-    expect(availableAfter(meta, { ompRpcHiddenModels: ['rpc/hidden-b'] }, CATALOG)).toEqual(['rpc/keep-a', 'rpc/keep-c']);
+  it('★ 被 ompHiddenModels 隐藏的 slug 从 runtime.models.available 里滤掉', () => {
+    const meta = metaOf('omp', 'rpc/keep-a');
+    // 删掉 filterHiddenModels 里 omp 那一支（回落 `[]`）→ 本断言转红。
+    expect(availableAfter(meta, { ompHiddenModels: ['rpc/hidden-b'] }, CATALOG)).toEqual(['rpc/keep-a', 'rpc/keep-c']);
   });
 
   it('★ 当前模型命中隐藏仍保留（meta.modelId 恒在列表中），其余照常滤掉', () => {
     // 「用户在用的模型从选择器里消失」是明确的坏行为 —— `m === meta.modelId` 这半支
     // 被删掉即红。同时隐藏 current 与另一个 slug，才能同时看出「保留」与「过滤」两侧。
-    const meta = metaOf('omp-rpc', 'rpc/hidden-b');
-    expect(availableAfter(meta, { ompRpcHiddenModels: ['rpc/hidden-b', 'rpc/keep-c'] }, CATALOG))
+    const meta = metaOf('omp', 'rpc/hidden-b');
+    expect(availableAfter(meta, { ompHiddenModels: ['rpc/hidden-b', 'rpc/keep-c'] }, CATALOG))
       .toEqual(['rpc/keep-a', 'rpc/hidden-b']);
   });
 
   it('黑名单为空/缺省时列表逐字不变（无过滤副作用）', () => {
-    const meta = metaOf('omp-rpc', 'rpc/keep-a');
+    const meta = metaOf('omp', 'rpc/keep-a');
     expect(availableAfter(meta, {}, CATALOG)).toEqual(CATALOG);
-    expect(availableAfter(meta, { ompRpcHiddenModels: [] }, CATALOG)).toEqual(CATALOG);
+    expect(availableAfter(meta, { ompHiddenModels: [] }, CATALOG)).toEqual(CATALOG);
   });
 
   it('黑名单里的 slug 不在目录中时无副作用（不过是滤掉不存在的项）', () => {
-    const meta = metaOf('omp-rpc', 'rpc/keep-a');
-    expect(availableAfter(meta, { ompRpcHiddenModels: ['rpc/never-listed'] }, CATALOG)).toEqual(CATALOG);
+    const meta = metaOf('omp', 'rpc/keep-a');
+    expect(availableAfter(meta, { ompHiddenModels: ['rpc/never-listed'] }, CATALOG)).toEqual(CATALOG);
   });
 });
 
 describe('RemoteService filterHiddenModels — 两引擎各取各自的黑名单（参数化）', () => {
   const CASES: Array<{ engine: EngineId; key: string }> = [
     { engine: 'opencode', key: 'opencodeHiddenModels' },
-    { engine: 'omp-rpc', key: 'ompRpcHiddenModels' },
+    { engine: 'omp', key: 'ompHiddenModels' },
   ];
 
   for (const { engine, key } of CASES) {

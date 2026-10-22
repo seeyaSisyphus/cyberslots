@@ -1,9 +1,9 @@
 /**
  * @vitest-environment jsdom
  *
- * 桌面 omp-rpc「模型展示」回归（`OmpConfigCard` / `OmpModelVisibility`）。
+ * 桌面 omp「模型展示」回归（`OmpConfigCard` / `OmpModelVisibility`）。
  *
- * 标题与黑名单必须落在 omp-rpc 自己的那份数据上（引擎已无 ACP 壳）。错读成已移除的
+ * 标题与黑名单必须落在 omp 自己的那份数据上（引擎已无 ACP 壳）。错读成已移除的
  * omp 键会静默丢配置；主进程才是唯一真源，任何「比对两端快照」的验收同样抓不到。
  */
 
@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const hoisted = vi.hoisted(() => ({
   settings: {
     language: 'zh',
-    ompRpcHiddenModels: [] as string[],
+    ompHiddenModels: [] as string[],
   },
   ompCatalog: null as { models: unknown[] } | null,
   loadOmpCatalog: vi.fn(),
@@ -79,7 +79,7 @@ describe('OmpConfigCard / OmpModelVisibility 单栏口径', () => {
 
   beforeEach(() => {
     hoisted.settings.language = 'zh';
-    hoisted.settings.ompRpcHiddenModels = [];
+    hoisted.settings.ompHiddenModels = [];
     hoisted.ompCatalog = { models: OMP_ROWS };
     hoisted.saveSettings.mockReset();
     host = document.createElement('div');
@@ -94,18 +94,18 @@ describe('OmpConfigCard / OmpModelVisibility 单栏口径', () => {
     vi.restoreAllMocks();
   });
 
-  it('★ omp-rpc 卡标题取 ENGINE_LABELS["omp-rpc"]（「Oh My Pi RPC」）', async () => {
+  it('★ omp 卡标题取 ENGINE_LABELS["omp"]（「Oh My Pi」）', async () => {
     await render();
-    expect(cardTitle()).toBe(ENGINE_LABELS['omp-rpc']);
-    expect(cardTitle()).toBe('Oh My Pi RPC');
+    expect(cardTitle()).toBe(ENGINE_LABELS['omp']);
+    expect(cardTitle()).toBe('Oh My Pi');
   });
 
-  it('★ omp-rpc 卡内模型展示提示用 ompRpcHideHint', async () => {
+  it('★ omp 卡内模型展示提示用 ompHideHint', async () => {
     await render();
-    expect(hintText()).toBe(zhSettings.ompRpcHideHint);
+    expect(hintText()).toBe(zhSettings.ompHideHint);
   });
 
-  it('★ omp-rpc 卡点一行眼睛 → saveSettings 只带 ompRpcHiddenModelsDelta', async () => {
+  it('★ omp 卡点一行眼睛 → saveSettings 只带 ompHiddenModelsDelta', async () => {
     await render();
     await expandGroup('P');
     await act(async () => {
@@ -113,8 +113,8 @@ describe('OmpConfigCard / OmpModelVisibility 单栏口径', () => {
     });
     expect(hoisted.saveSettings).toHaveBeenCalledTimes(1);
     const payload = hoisted.saveSettings.mock.calls[0]![0] as Record<string, unknown>;
-    expect(payload).toEqual({ ompRpcHiddenModelsDelta: { add: ['p/n'] } });
-    expect(Object.keys(payload)).toEqual(['ompRpcHiddenModelsDelta']);
+    expect(payload).toEqual({ ompHiddenModelsDelta: { add: ['p/n'] } });
+    expect(Object.keys(payload)).toEqual(['ompHiddenModelsDelta']);
   });
 
 });

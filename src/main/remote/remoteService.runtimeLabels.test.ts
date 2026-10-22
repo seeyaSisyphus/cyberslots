@@ -91,7 +91,7 @@ describe('RemoteService 目录型引擎 models.labels 投影', () => {
   /** omp 会话（用户在 ~/.omp/agent/models.yml 里改了 name 的那类）。 */
   const OMP_META = {
     id: 's2',
-    engine: 'omp-rpc',
+    engine: 'omp',
     modelId: 'workbuddy/global:deepseek-v4.1-flash',
     permissionMode: 'default',
     planMode: false,
@@ -101,7 +101,7 @@ describe('RemoteService 目录型引擎 models.labels 投影', () => {
 
   it('水合后的 omp 目录展示名进入 labels，current/available 不受影响', () => {
     const svc = makeService(OMP_META);
-    svc.setModelLabels('omp-rpc', {
+    svc.setModelLabels('omp', {
       'workbuddy/global:deepseek-v4.1-flash': 'Global DeepSeek Flash',
       'workbuddy/deepseek-v4.1-flash': 'WorkBuddy DeepSeek V4.1 Flash',
     });
@@ -117,16 +117,16 @@ describe('RemoteService 目录型引擎 models.labels 投影', () => {
 
   it('展示名表只对所属引擎生效（omp 的表不泄漏给 opencode 会话）', () => {
     const svc = makeService(OMP_META);
-    svc.setModelLabels('omp-rpc', { 'p/a': 'A 展示名' });
+    svc.setModelLabels('omp', { 'p/a': 'A 展示名' });
     const ocMeta = { ...OMP_META, engine: 'opencode' } as unknown as SessionMeta;
     expect(svc.buildRuntimeView(ocMeta).models.labels).toBeUndefined();
   });
 
   it('空表 = 目录确无展示名 → 清掉旧表（回落原始 slug，不沿用陈旧名字）', () => {
     const svc = makeService(OMP_META);
-    svc.setModelLabels('omp-rpc', { 'p/a': '旧展示名' });
+    svc.setModelLabels('omp', { 'p/a': '旧展示名' });
     expect(svc.buildRuntimeView(OMP_META).models.labels).toEqual({ 'p/a': '旧展示名' });
-    svc.setModelLabels('omp-rpc', {});
+    svc.setModelLabels('omp', {});
     expect(svc.buildRuntimeView(OMP_META).models.labels).toBeUndefined();
   });
 });

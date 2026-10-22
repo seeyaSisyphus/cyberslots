@@ -26,8 +26,8 @@ vi.mock('../config/engineConfigs', () => ({
     kimi: { providers: [] },
     codex: { catalogModels: [] },
     opencode: {},
-    // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
-    'omp-rpc': {},
+    // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
+    'omp': {},
     antigravity: {},
     claude: { installed: true },
     dsh: {},
@@ -47,7 +47,7 @@ const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
 
 const OMP_META = {
   id: 's1',
-  engine: 'omp-rpc',
+  engine: 'omp',
   modelId: 'workbuddy/global:deepseek-v4.1-flash',
   permissionMode: 'default',
   planMode: false,
@@ -101,7 +101,7 @@ describe('session.warmUp — 目录模型展示名水合', () => {
     await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
     expect(h.labelCalls).toEqual([
       {
-        engine: 'omp-rpc',
+        engine: 'omp',
         labels: {
           'workbuddy/global:deepseek-v4.1-flash': 'Global DeepSeek Flash',
           'trae/glm-5.3': 'GLM 5.3',
@@ -115,7 +115,7 @@ describe('session.warmUp — 目录模型展示名水合', () => {
     const h = makeHandler();
     await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
     // 空对象 = 显式清表信号（服务端据此 delete 该引擎的旧表）。
-    expect(h.labelCalls).toEqual([{ engine: 'omp-rpc', labels: {} }]);
+    expect(h.labelCalls).toEqual([{ engine: 'omp', labels: {} }]);
   });
 
   it('目录拉取失败 → 不动表（保留旧名字防瞬态抖动）', async () => {

@@ -1,14 +1,13 @@
 // @vitest-environment jsdom
 // 需要 jsdom：渲染层模块（logger.ts 等）模块级访问 window。
 /**
- * omp-rpc 模型展示黑名单（`settings.ompRpcHiddenModels`）—— 桌面渲染层契约。
+ * omp 模型展示黑名单（`settings.ompHiddenModels`）—— 桌面渲染层契约。
  *
- * 背景：omp-rpc 与旧 ACP 的 omp 共用一份 `ompCatalog`；ACP 引擎移除后只剩
- * omp-rpc 一栏，黑名单为 `ompRpcHiddenModels`。此前 Composer 只读 ACP 的
- * omp 栏，结果是「omp-rpc 既不读自己那一栏」——黑名单失效。
+ * 背景：oh-my-pi 只剩 `omp` 一个引擎（2026-10-21 由 `omp-rpc` 正名），模型目录
+ * 只有一份 `ompCatalog`，展示黑名单为 `ompHiddenModels`。
  *
  * 本文件钉住三条用户可见语义（都走真实组件挂载，不 mock 过滤逻辑本身）：
- *   ① ModelPicker（下拉模型列表）按 omp-rpc 的黑名单过滤；
+ *   ① ModelPicker（下拉模型列表）按 omp 的黑名单过滤；
  *   ② 恒保留当前模型 —— 选中项被隐藏时仍必须出现在列表里（否则用户「看不见自己
  *      正在用的模型」，也点不回去）；
  *   ③ Ctrl+M 循环模型时跨过被隐藏项，落到下一个**可见**模型。
@@ -24,9 +23,9 @@ import type { OmpCatalog, SessionMeta } from '@shared/types';
 import { useChatStore, type SessionUiState } from '../store/chatStore';
 import Composer, { ModelPicker } from './Composer';
 
-const SID = 's-omp-rpc-hidden';
+const SID = 's-omp-hidden';
 
-/** 同一份目录喂给两个引擎：omp-rpc 的黑名单不得影响 omp，反之亦然。 */
+/** 同一份目录喂给两个引擎：omp 的黑名单不得影响 omp，反之亦然。 */
 const OMP_CATALOG: OmpCatalog = {
   models: [
     { slug: 'p/x', provider: 'p', providerName: 'Pprov', modelID: 'x', displayName: 'p/x' },
@@ -171,22 +170,22 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('ModelPicker · omp-rpc 取自己那一栏的展示黑名单', () => {
-  it('omp-rpc 会话：`ompRpcHiddenModels` 命中的模型不出现在模型列表里', async () => {
-    baseState('omp-rpc', 'p/y', ['p/x', 'p/y', 'p/z'], { ompRpcHiddenModels: ['p/x'] });
+describe('ModelPicker · omp 取自己那一栏的展示黑名单', () => {
+  it('omp 会话：`ompHiddenModels` 命中的模型不出现在模型列表里', async () => {
+    baseState('omp', 'p/y', ['p/x', 'p/y', 'p/z'], { ompHiddenModels: ['p/x'] });
     const { container } = mount(<ModelPicker sessionId={SID} />);
     await openModelsView(container);
 
     // 列表里可见的是未被隐藏的两项……
     expect(modelsListText()).toContain('p/y');
     expect(modelsListText()).toContain('p/z');
-    // ……被 omp-rpc 自己那一栏隐藏的项必须消失（修复前 omp-rpc 根本没接黑名单）。
+    // ……被 omp 自己那一栏隐藏的项必须消失（修复前 omp 根本没接黑名单）。
     expect(modelsListText()).not.toContain('p/x');
     expect(document.body.textContent).not.toContain('p/x');
   });
 
   it('当前模型命中隐藏 → 仍留在列表里（恒保留语义，防「看不见自己在用的模型」）', async () => {
-    baseState('omp-rpc', 'p/x', ['p/x', 'p/y'], { ompRpcHiddenModels: ['p/x'] });
+    baseState('omp', 'p/x', ['p/x', 'p/y'], { ompHiddenModels: ['p/x'] });
     const { container } = mount(<ModelPicker sessionId={SID} />);
     await openModelsView(container);
 
@@ -198,9 +197,9 @@ describe('ModelPicker · omp-rpc 取自己那一栏的展示黑名单', () => {
 });
 
 describe('Composer · Ctrl+M 循环模型跨过被隐藏项', () => {
-  it('omp-rpc：Ctrl+M 落到下一个**可见**模型（被 omp-rpc 黑名单命中的项被跳过）', async () => {
-    // available = [a, x, b]，x 被 omp-rpc 栏隐藏。可见序列 = [a, b]。
-    baseState('omp-rpc', 'p/a', ['p/a', 'p/x', 'p/b'], { ompRpcHiddenModels: ['p/x'] });
+  it('omp：Ctrl+M 落到下一个**可见**模型（被 omp 黑名单命中的项被跳过）', async () => {
+    // available = [a, x, b]，x 被 omp 栏隐藏。可见序列 = [a, b]。
+    baseState('omp', 'p/a', ['p/a', 'p/x', 'p/b'], { ompHiddenModels: ['p/x'] });
     const { container } = mount(<Composer key={SID} sessionId={SID} />);
     await act(async () => {
       await Promise.resolve();
@@ -212,7 +211,7 @@ describe('Composer · Ctrl+M 循环模型跨过被隐藏项', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', ctrlKey: true, bubbles: true }));
     });
 
-    // 修复前 omp-rpc 不吃黑名单 → 顺序是 a → x（停在被隐藏的模型上）。
+    // 修复前 omp 不吃黑名单 → 顺序是 a → x（停在被隐藏的模型上）。
     expect(useChatStore.getState().ui[SID]!.models.current).toBe('p/b');
 
     // 再按一次：b → 回卷到 a（可见环只有两项，x 永不进入）。

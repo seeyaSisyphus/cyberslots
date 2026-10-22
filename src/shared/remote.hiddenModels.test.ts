@@ -68,7 +68,7 @@ describe('hiddenModelsDeltaForToggle — 单行开关的增量拼装', () => {
 describe('hiddenModelsChanged — 副作用触发判定', () => {
   it('内容真的变了 → true', () => {
     expect(hiddenModelsChanged({ opencodeHiddenModels: ['a'] }, { opencodeHiddenModels: ['a', 'b'] })).toBe(true);
-    expect(hiddenModelsChanged({ ompRpcHiddenModels: ['a'] }, { ompRpcHiddenModels: [] })).toBe(true);
+    expect(hiddenModelsChanged({ ompHiddenModels: ['a'] }, { ompHiddenModels: [] })).toBe(true);
   });
 
   it('同一集合但顺序不同 → false（顺序无意义，不该触发几十个会话的整份 runtime 重推）', () => {
@@ -123,13 +123,14 @@ describe('resolveHiddenModelsDeltaPatch — 命令字段落盘收口', () => {
     expect(out.themeMode).toBe('light');
   });
 
-  it('旧 ACP omp 的 delta 键只剥离、不落盘（引擎已移除）', () => {
+  it('退役 id 的 delta 键（ompRpcHiddenModelsDelta）被承认并剥离，合并结果落当前键', () => {
     const out = resolveHiddenModelsDeltaPatch(
-      { opencodeHiddenModels: ['oc/x'] },
-      { ompHiddenModelsDelta: { add: ['legacy/z'] } },
+      { opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['keep/me'] },
+      { ompRpcHiddenModelsDelta: { add: ['legacy/z'] } },
     );
+    expect('ompRpcHiddenModelsDelta' in out).toBe(false);
     expect('ompHiddenModelsDelta' in out).toBe(false);
-    expect('ompHiddenModels' in out).toBe(false);
+    expect(out.ompHiddenModels).toEqual(['keep/me', 'legacy/z']);
     expect('opencodeHiddenModels' in out).toBe(false);
   });
 
@@ -143,37 +144,37 @@ describe('resolveHiddenModelsDeltaPatch — 命令字段落盘收口', () => {
   });
 });
 
-/** omp-rpc 黑名单：同一根 `ompRpcHiddenModelsDelta` 穿过 `hiddenModelsChanged` /
+/** omp 黑名单：同一根 `ompHiddenModelsDelta` 穿过 `hiddenModelsChanged` /
  *  `HiddenModelsDeltaPatch` / `resolveHiddenModelsDeltaPatch` 三处硬编码 ——
  *  漏一处的失败模式是静默的：要么目录缓存不失效/不重推（点了没反应），
  *  要么命令键残留落进 settings.json（污染持久化）。 */
-describe('omp-rpc 黑名单', () => {
-  it('hiddenModelsChanged 认第三键：只改 omp-rpc 也算变（否则缓存不失效、runtime 不重推）', () => {
-    expect(hiddenModelsChanged({ ompRpcHiddenModels: [] }, { ompRpcHiddenModels: ['p/x'] })).toBe(true);
-    expect(hiddenModelsChanged({ ompRpcHiddenModels: ['p/x'] }, { ompRpcHiddenModels: ['p/x'] })).toBe(false);
+describe('omp 黑名单', () => {
+  it('hiddenModelsChanged 认第三键：只改 omp 也算变（否则缓存不失效、runtime 不重推）', () => {
+    expect(hiddenModelsChanged({ ompHiddenModels: [] }, { ompHiddenModels: ['p/x'] })).toBe(true);
+    expect(hiddenModelsChanged({ ompHiddenModels: ['p/x'] }, { ompHiddenModels: ['p/x'] })).toBe(false);
     // 集合语义：顺序无意义。
-    expect(hiddenModelsChanged({ ompRpcHiddenModels: ['a', 'b'] }, { ompRpcHiddenModels: ['b', 'a'] })).toBe(false);
+    expect(hiddenModelsChanged({ ompHiddenModels: ['a', 'b'] }, { ompHiddenModels: ['b', 'a'] })).toBe(false);
     // `undefined` 与 `[]` 等价（旧存档 = 空集，不该触发无谓重推）。
-    expect(hiddenModelsChanged({}, { ompRpcHiddenModels: [] })).toBe(false);
+    expect(hiddenModelsChanged({}, { ompHiddenModels: [] })).toBe(false);
   });
 
-  it('★ ompRpcHiddenModelsDelta 必须被剥离，且对 before（权威值）合并', () => {
+  it('★ ompHiddenModelsDelta 必须被剥离，且对 before（权威值）合并', () => {
     const out = resolveHiddenModelsDeltaPatch(
-      { ompRpcHiddenModels: ['other/x'] },
-      { ompRpcHiddenModelsDelta: { add: ['own/y'] }, themeMode: 'dark' },
+      { ompHiddenModels: ['other/x'] },
+      { ompHiddenModelsDelta: { add: ['own/y'] }, themeMode: 'dark' },
     );
-    expect('ompRpcHiddenModelsDelta' in out, '命令字段绝不能出现在结果里').toBe(false);
-    expect(out.ompRpcHiddenModels).toEqual(['other/x', 'own/y']);
+    expect('ompHiddenModelsDelta' in out, '命令字段绝不能出现在结果里').toBe(false);
+    expect(out.ompHiddenModels).toEqual(['other/x', 'own/y']);
     expect(out.themeMode).toBe('dark');
   });
 
-  it('★ 两栏互不干扰：改 omp-rpc 不碰 opencode', () => {
+  it('★ 两栏互不干扰：改 omp 不碰 opencode', () => {
     const out = resolveHiddenModelsDeltaPatch(
-      { opencodeHiddenModels: ['oc/x'], ompRpcHiddenModels: ['rpc/z'] },
-      { ompRpcHiddenModelsDelta: { remove: ['rpc/z'] } },
+      { opencodeHiddenModels: ['oc/x'], ompHiddenModels: ['rpc/z'] },
+      { ompHiddenModelsDelta: { remove: ['rpc/z'] } },
     );
     // 删空如实落 `[]`（两态语义）。
-    expect(out.ompRpcHiddenModels).toEqual([]);
+    expect(out.ompHiddenModels).toEqual([]);
     // opencode 栏**不出现在结果里**（未提供 = 保留旧值），一个字节都没被碰。
     expect('opencodeHiddenModels' in out).toBe(false);
   });

@@ -1,18 +1,14 @@
 // @vitest-environment jsdom
 // 需要 jsdom：渲染层模块（logger.ts 等）模块级访问 window。
 /**
- * `useRoleCatalogs`（赛马角色目录数据源）的 omp-rpc 黑名单/默认模型口径。
+ * `useRoleCatalogs`（赛马角色目录数据源）的 omp 黑名单/默认模型口径。
  *
- * omp-rpc 与旧 ACP 的 omp 共用同一份 `ompCatalog`；ACP 引擎移除后只剩 omp-rpc
- * 一栏，黑名单为 `ompRpcHiddenModels`。本文件钉住：
+ * oh-my-pi 只剩 `omp` 一个引擎（2026-10-21 由 `omp-rpc` 正名），模型目录只有一份
+ * `ompCatalog`，展示黑名单为 `ompHiddenModels`。本文件钉住：
  *
- *   ① `modelOptions('omp-rpc')` 必须用 omp-rpc 的黑名单；
- *   ② `defaultModel('omp-rpc')` 必须取 omp-rpc 可见集首项。
- *      ② 专门钉住一处既有不一致：旧实现把 omp / omp-rpc 的默认模型合并成一支
- *      （都取 `ompVisible[0]`），于是「omp 栏隐藏了目录首项」时，omp-rpc 会默认到
- *      一个「在 omp-rpc 里可见、却被 omp 黑名单挡住」的错值 —— 表面看不出，
- *      一提交就换成了用户并不期待的那个模型。ACP 移除后这条历史回归仍按单栏
- *      可见集首项语义守住。
+ *   ① `modelOptions('omp')` 必须用 `ompHiddenModels` 过滤；
+ *   ② `defaultModel('omp')` 必须取**同一份可见集**的首项（不再与别的引擎共用
+ *      `ompVisible[0]` 那支旧口径 —— 「隐藏了目录首项却默认到它」就是一个静默错值）。
  */
 
 import { act } from 'react';
@@ -89,21 +85,21 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('useRoleCatalogs · omp-rpc 黑名单', () => {
-  it('omp-rpc 列表按 omp-rpc 那一栏过滤', async () => {
-    seedStore({ ompRpcHiddenModels: ['p/x'] });
+describe('useRoleCatalogs · omp 黑名单', () => {
+  it('omp 列表按 omp 那一栏过滤', async () => {
+    seedStore({ ompHiddenModels: ['p/x'] });
     await mountHost();
 
-    expect(values('omp-rpc')).not.toContain('p/x');
-    expect(values('omp-rpc')).toContain('p/y');
+    expect(values('omp')).not.toContain('p/x');
+    expect(values('omp')).toContain('p/y');
   });
 });
 
-describe('useRoleCatalogs · defaultModel 取 omp-rpc 可见集首项', () => {
-  it('omp-rpc 栏隐藏首项时默认模型让位到下一可见项', async () => {
-    seedStore({ ompRpcHiddenModels: ['p/x'] });
+describe('useRoleCatalogs · defaultModel 取 omp 可见集首项', () => {
+  it('omp 栏隐藏首项时默认模型让位到下一可见项', async () => {
+    seedStore({ ompHiddenModels: ['p/x'] });
     await mountHost();
 
-    expect(holder.current!.defaultModel('omp-rpc')).toBe('p/y');
+    expect(holder.current!.defaultModel('omp')).toBe('p/y');
   });
 });

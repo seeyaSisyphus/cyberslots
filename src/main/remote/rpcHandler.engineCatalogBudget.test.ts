@@ -2,7 +2,7 @@
  * engine.settingsCatalog —— 聚合目录的**分段预算 / 载荷契约 / 自愈作废**。
  *
  * 背景（线上实证，见 rpcHandler.ts 里 DSH/OPENCODE_CATALOG_BUDGET_MS 的注释）：
- * 该 RPC 用 Promise.all 等齐 opencode / omp-rpc / dsh 三段，而 dsh 段会 `await host.ensure()`
+ * 该 RPC 用 Promise.all 等齐 opencode / omp / dsh 三段，而 dsh 段会 `await host.ensure()`
  * （就绪上限 75s、失败要等子进程 exit），整包因此被扣到 57.6s / 64.4s / 75.5s；手机端
  * 定时任务面板在此期间拿不到目录，模型下拉退化成「只有一个模型」、思考深度显示
  * 「该模型不支持自定义思考深度」——与永久坏掉在用户感知上不可区分。
@@ -32,15 +32,15 @@ vi.mock('../config/engineConfigs', () => ({
     kimi: { providers: [{ models: [{ alias: 'kimi-alias' }] }] },
     codex: { catalogModels: [{ slug: 'gpt-5', displayName: 'GPT-5', efforts: ['low', 'high'] }] },
     opencode: {},
-    // ⚠ 夹具必须带 omp-rpc 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
-    'omp-rpc': {},
+    // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
+    'omp': {},
     antigravity: {},
     claude: { installed: true, modelLabels: { opus: 'k3-256k' } },
     dsh: {},
   }),
 }));
-// omp-rpc 段：内部已有 15s 硬超时，方案刻意不再包一层预算；这里桩成「秒回目录」。
-// `ompModels` 可变（默认空 = 与旧桩等价）：omp-rpc 的端到端作废用例要往这条目录里塞模型，
+// omp 段：内部已有 15s 硬超时，方案刻意不再包一层预算；这里桩成「秒回目录」。
+// `ompModels` 可变（默认空 = 与旧桩等价）：omp 的端到端作废用例要往这条目录里塞模型，
 // 工厂只捕获绑定、读发生在 async 调用时，故模块级 `let` 声明在其后也安全。
 let ompModels: Array<{ slug: string; provider: string; providerName?: string; modelID: string; displayName?: string }> = [];
 vi.mock('../engine/ompShared/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
@@ -379,15 +379,15 @@ describe('engine.settingsCatalog — 黑名单变更的缓存作废', () => {
 });
 
 /**
- * omp-rpc 黑名单变更 → 聚合目录作废（端到端，**第三栏**）。
+ * omp 黑名单变更 → 聚合目录作废（端到端，**第三栏**）。
  *
  * 这条钉的是「副作用链真的接在第三键上」：`hiddenModelsChanged` 若不看
- * `ompRpcHiddenModels`（只比 opencode/omp 两栏），`settings.update` 写了 omp-rpc 黑名单
- * 也不会作废缓存 —— 用户刚隐藏一个 omp-rpc 模型、立刻重开设置页仍看到改动前的目录，
+ * `ompHiddenModels`（只比 opencode/omp 两栏），`settings.update` 写了 omp 黑名单
+ * 也不会作废缓存 —— 用户刚隐藏一个 omp 模型、立刻重开设置页仍看到改动前的目录，
  * 用户侧就是「点了没反应」。只测 `invalidateEngineSettingsCatalog` 函数本身、或只看
  * 前两栏的同类用例，都抓不到这个缺口（第三键没接上时它们照样全绿）。
  */
-describe('engine.settingsCatalog — omp-rpc 黑名单变更的缓存作废（端到端）', () => {
+describe('engine.settingsCatalog — omp 黑名单变更的缓存作废（端到端）', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     ompModels = [
@@ -408,7 +408,7 @@ describe('engine.settingsCatalog — omp-rpc 黑名单变更的缓存作废（�
       language: 'zh',
       themeMode: 'dark',
       remote: { enabled: false },
-      ompRpcHiddenModels: hidden,
+      ompHiddenModels: hidden,
       // `toPublicSettings` 会解引用这些（settings.update 落库后要广播投影）：
       notifications: { taskComplete: true, question: true, error: true },
       vision: { enabled: false },
@@ -440,7 +440,7 @@ describe('engine.settingsCatalog — omp-rpc 黑名单变更的缓存作废（�
     return { rpc };
   }
 
-  it('★ settings.update { ompRpcHiddenModelsDelta } → 下一次请求目录 cache=miss 且 omp-rpc 选择面已滤', async () => {
+  it('★ settings.update { ompHiddenModelsDelta } → 下一次请求目录 cache=miss 且 omp 选择面已滤', async () => {
     const { rpc } = await makeRpcWithOmpSettings([]);
     const rpcCtx = { connId: 'c1', deviceId: 'd1' };
 
@@ -449,20 +449,20 @@ describe('engine.settingsCatalog — omp-rpc 黑名单变更的缓存作废（�
       string,
       { models: Array<{ value: string }> }
     >;
-    expect(warm['omp-rpc']?.models.map((m) => m.value)).toEqual(['p/a', 'p/b']);
+    expect(warm['omp']?.models.map((m) => m.value)).toEqual(['p/a', 'p/b']);
 
     // 2) 新鲜窗口内 → 命中缓存（基线，证明缓存确实在工作）。
     const hitCtx: Ctx = { connId: 'c2', deviceId: 'd2' };
     await rpc.handle('engine.settingsCatalog', {}, hitCtx);
     expect(hitCtx.diag?.cache).toBe('hit');
 
-    // 3) 经真实 RPC 改 **omp-rpc** 黑名单（增量）。
-    await rpc.handle('settings.update', { ompRpcHiddenModelsDelta: { add: ['p/a'] } }, rpcCtx);
+    // 3) 经真实 RPC 改 **omp** 黑名单（增量）。
+    await rpc.handle('settings.update', { ompHiddenModelsDelta: { add: ['p/a'] } }, rpcCtx);
 
-    // 4) 下一次拉目录必须**重建**，且 omp-rpc 选择面已滤掉 p/a。
+    // 4) 下一次拉目录必须**重建**，且 omp 选择面已滤掉 p/a。
     const afterCtx: Ctx = { connId: 'c3', deviceId: 'd3' };
     const after = (await rpc.handle('engine.settingsCatalog', {}, afterCtx)) as typeof warm;
     expect(afterCtx.diag?.cache, '写第三栏黑名单后必须作废缓存（否则 60s 内一直看到旧目录）').toBe('miss');
-    expect(after['omp-rpc']?.models.map((m) => m.value)).toEqual(['p/b']);
+    expect(after['omp']?.models.map((m) => m.value)).toEqual(['p/b']);
   });
 });

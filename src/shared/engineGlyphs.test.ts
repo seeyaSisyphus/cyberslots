@@ -25,7 +25,7 @@ const PATH_FINGERPRINTS: Record<EngineGlyphId, string> = {
   codex: '21cbfa601ed8d199',
   kimi: '9a55cea8a48452cb',
   opencode: 'aeb55255faccdf5f',
-  'omp-rpc': '24a47fcf8ac395a9',
+  'omp': '24a47fcf8ac395a9',
   claude: '28f2999d9f995a7c',
   dsh: 'ee2dbb84f81fb75b',
 };
@@ -40,7 +40,7 @@ const STOP_FINGERPRINTS = {
 
 describe('@shared/engineGlyphs 字形数据真源', () => {
   it('键集合 = EngineId 去掉 antigravity（无缺无多）', () => {
-    const expected: Array<Exclude<EngineId, 'antigravity'>> = ['codex', 'kimi', 'opencode', 'omp-rpc', 'claude', 'dsh'];
+    const expected: Array<Exclude<EngineId, 'antigravity'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
     expect([...Object.keys(ENGINE_GLYPH_PATHS)].sort()).toEqual([...expected].sort());
   });
 

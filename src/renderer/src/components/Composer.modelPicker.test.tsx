@@ -312,7 +312,7 @@ describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
     container.remove();
   });
 
-  it('omp-rpc 多 Provider 分组展示、各组数量计数与模型项排版正常', async () => {
+  it('omp 多 Provider 分组展示、各组数量计数与模型项排版正常', async () => {
     const ompCatalog = {
       models: [
         { slug: 'trae/glm-5.3', provider: 'trae', providerName: 'TRAEWORK' },
@@ -322,7 +322,7 @@ describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
     };
 
     useChatStore.setState({
-      sessions: [{ ...meta(), engine: 'omp-rpc', modelId: 'trae/glm-5.3' }],
+      sessions: [{ ...meta(), engine: 'omp', modelId: 'trae/glm-5.3' }],
       ui: { [SID]: { ...uiWithModels(), models: { current: 'trae/glm-5.3', available: ['trae/glm-5.3', 'trae/glm-5.3[1M]', 'qoder/ultimate'] } } },
       settings: { language: 'zh' } as never,
       codexCatalog: [],

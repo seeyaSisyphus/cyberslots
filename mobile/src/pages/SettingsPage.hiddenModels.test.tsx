@@ -396,70 +396,70 @@ describe('SettingsPage 模型展示管理', () => {
     expect(sheetButtonsIn('重试').length, '空目录不是失败，不该给重试').toBe(0);
   });
 
-  // ── omp-rpc（「Oh My Pi RPC」）—— 计数/写入/提示/乐观投影四处都必须落到
-  //    `ompRpc*`，任一处串到已移除的 omp 键就是静默丢配置。
+  // ── omp（「Oh My Pi」）—— 计数/写入/提示/乐观投影四处都必须落到
+  //    `omp*`，任一处串到已移除的 omp 键就是静默丢配置。
 
-  /** omp-rpc 目录段（管理面 `visibility.rows` 未过滤黑名单）。 */
-  const ompRpcCatalog = (): void => {
+  /** omp 目录段（管理面 `visibility.rows` 未过滤黑名单）。 */
+  const ompCatalog = (): void => {
     callSpy.mockImplementation(async (method: string) =>
       method === 'engine.settingsCatalog'
-        ? { 'omp-rpc': { models: OC_MODELS, defaultEfforts: ['low', 'high'], visibility: { rows: OC_ROWS } } }
+        ? { 'omp': { models: OC_MODELS, defaultEfforts: ['low', 'high'], visibility: { rows: OC_ROWS } } }
         : {},
     );
   };
 
-  it('★ omp-rpc 引擎分类下出现入口行且计数取 ompRpcHiddenModels（单一黑名单）', async () => {
-    // omp-rpc 黑名单隐藏 1 个。读错键会显示 2 / 2。
+  it('★ omp 引擎分类下出现入口行且计数取 ompHiddenModels（单一黑名单）', async () => {
+    // omp 黑名单隐藏 1 个。读错键会显示 2 / 2。
     useRemoteStore.setState({
-      settings: baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: ['prov/x'] }),
+      settings: baseSettings({ engineOrder: ['omp'], ompHiddenModels: ['prov/x'] }),
     });
-    ompRpcCatalog();
+    ompCatalog();
     await openEngines();
     expect(host.textContent).toContain('管理展示的模型');
     expect(host.textContent).toContain('显示 1 / 2');
   });
 
-  it('★ omp-rpc 点一行发出 ompRpcHiddenModelsDelta 增量（绝不夹带旧 ACP 键）', async () => {
+  it('★ omp 点一行发出 ompHiddenModelsDelta 增量（绝不夹带旧 ACP 键）', async () => {
     useRemoteStore.setState({
-      settings: baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: ['prov/x'] }),
+      settings: baseSettings({ engineOrder: ['omp'], ompHiddenModels: ['prov/x'] }),
     });
-    ompRpcCatalog();
+    ompCatalog();
     await openEngines();
     await openSheet();
     const rowY = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model Y'));
     await click(rowY);
-    expect(updateSettings).toHaveBeenLastCalledWith({ ompRpcHiddenModelsDelta: { add: ['prov/y'] } });
+    expect(updateSettings).toHaveBeenLastCalledWith({ ompHiddenModelsDelta: { add: ['prov/y'] } });
   });
 
-  it('★ omp-rpc 本地乐观投影：命令键不落进 settings，且与服务端 mergeHiddenModelsDelta 同口径', async () => {
+  it('★ omp 本地乐观投影：命令键不落进 settings，且与服务端 mergeHiddenModelsDelta 同口径', async () => {
     useRemoteStore.setState({
-      settings: baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: ['prov/x'] }),
+      settings: baseSettings({ engineOrder: ['omp'], ompHiddenModels: ['prov/x'] }),
     });
-    ompRpcCatalog();
+    ompCatalog();
     await openEngines();
     await openSheet();
     const rowY = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model Y'));
     await click(rowY);
     const local = useRemoteStore.getState().settings as unknown as Record<string, unknown>;
     // 口径必须与主进程同一把尺（不是本机另算一套）。
-    expect(local.ompRpcHiddenModels).toEqual(mergeHiddenModelsDelta(['prov/x'], { add: ['prov/y'] }));
-    expect(local.ompRpcHiddenModels).toEqual(['prov/x', 'prov/y']);
+    expect(local.ompHiddenModels).toEqual(mergeHiddenModelsDelta(['prov/x'], { add: ['prov/y'] }));
+    expect(local.ompHiddenModels).toEqual(['prov/x', 'prov/y']);
     // 命令字段是**写形态**，绝不能挂进本地设置快照。
-    expect('ompRpcHiddenModelsDelta' in local).toBe(false);
+    expect('ompHiddenModelsDelta' in local).toBe(false);
   });
 
-  it('★ omp-rpc 抽屉 hint 用 ompRpcHideHint（旧 ACP 键已移除）', async () => {
-    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: [] }) });
-    ompRpcCatalog();
+  it('★ omp 抽屉 hint 用 ompHideHint（旧 ACP 键已移除）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp'], ompHiddenModels: [] }) });
+    ompCatalog();
     await openEngines();
     await openSheet();
     const body = sheet()?.textContent ?? '';
-    expect(body).toContain(mobileZh.ompRpcHideHint);
+    expect(body).toContain(mobileZh.ompHideHint);
   });
 
-  it('★ omp-rpc 桌面推送 settings.updated → 行态实时翻转（无需重挂载）', async () => {
-    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: [] }) });
-    ompRpcCatalog();
+  it('★ omp 桌面推送 settings.updated → 行态实时翻转（无需重挂载）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp'], ompHiddenModels: [] }) });
+    ompCatalog();
     await openEngines();
     await openSheet();
     const before = rowButtons().find((b) => (b.getAttribute('aria-label') ?? '').startsWith('Model X'));
@@ -468,7 +468,7 @@ describe('SettingsPage 模型展示管理', () => {
     await act(async () => {
       useRemoteStore.getState().handleEvent(
         'settings.updated',
-        baseSettings({ engineOrder: ['omp-rpc'], ompRpcHiddenModels: ['prov/x'] }),
+        baseSettings({ engineOrder: ['omp'], ompHiddenModels: ['prov/x'] }),
       );
     });
     await flush();
