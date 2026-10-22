@@ -61,8 +61,15 @@ describe('MobileRaceStatusPill · activeMobileRace', () => {
     const newest = makeRace({ id: 'newest', parentSessionId: 'host', stage: 'building', updatedAt: 10 });
     expect(activeMobileRace([a, newest], 'host')?.id).toBe('newest');
     expect(activeMobileRace([done], 'host')).toBeUndefined();
-    const undelivered = makeRace({ id: 'bad', parentSessionId: 'host', stage: 'done', delivered: false, updatedAt: 100 });
+    // 修复预算耗尽未交付（outcome=undelivered）→ 保留展示供人工放行
+    const undelivered = makeRace({ id: 'bad', parentSessionId: 'host', stage: 'done', delivered: false, outcome: 'undelivered', updatedAt: 100 });
     expect(activeMobileRace([undelivered], 'host')?.id).toBe('bad');
+    // 用户中止（aborted）同样 delivered=false，但不需要任何人工动作 → 不浮现
+    const aborted = makeRace({ id: 'aborted', parentSessionId: 'host', stage: 'done', delivered: false, outcome: 'aborted', updatedAt: 101 });
+    expect(activeMobileRace([aborted], 'host')).toBeUndefined();
+    // 旧数据无 outcome：未交付且无「审计未通过 + 轮次用满」现场 → 回落 aborted
+    const legacyAborted = makeRace({ id: 'legacy', parentSessionId: 'host', stage: 'done', delivered: false, updatedAt: 102 });
+    expect(activeMobileRace([legacyAborted], 'host')).toBeUndefined();
   });
 });
 
@@ -135,6 +142,26 @@ describe('MobileRaceStatusPill · roles & member status', () => {
     expect(mobileMemberStatus(undefined, false)).toBe('waiting');
     expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true)).toBe('running');
     expect(mobileMemberStatus({ active: true, finished: false, status: 'idle' }, true)).toBe('stopped');
+  });
+
+  it('初审降级（failed）→ stopped，优先于 !active / 无会话', () => {
+    // failed 必须先于 !active 判：降级后 view.active=false，若先判 inactive 会
+    // 显示成「等待中」，与桌面泳道/手机泳道的「已停止」相反。
+    expect(mobileMemberStatus({ active: true, finished: false, failed: true, status: 'running' }, true)).toBe('stopped');
+    expect(mobileMemberStatus({ active: false, finished: false, failed: true }, false)).toBe('stopped');
+  });
+
+  it('整场被打断（interrupted）：运行中成员收敛为 stopped，已冲线/等待不被翻案', () => {
+    // 应用重启后投影仍带上一进程的 roleViews.status（running）—— 不传 interrupted
+    // 时手机端会一直显示「运行中」，而桌面 rail 早已按同一判据停表。
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true, true)).toBe('stopped');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'starting' }, true, true)).toBe('stopped');
+    // 判定顺序不变：finished / waiting 先于 interrupted。
+    expect(mobileMemberStatus({ active: true, finished: true, status: 'running' }, true, true)).toBe('finished');
+    expect(mobileMemberStatus({ active: false, finished: false, status: 'running' }, true, true)).toBe('waiting');
+    // 未打断时 running 照旧（第三参缺省 = 不改变旧行为）。
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true)).toBe('running');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true, false)).toBe('running');
   });
 });
 

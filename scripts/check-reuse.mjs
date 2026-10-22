@@ -202,10 +202,13 @@ const REPEAT_DENYLIST = [
   'truncate',
   'truncateOneLine',
   // 主进程基础设施（真源在 src/main/util 或 src/main/infra，见 SINGLE_SOURCE_ROOTS）。
-  // 注：`withTimeout` / `findFreePort` 暂不入名单 —— engine 侧（CodexAdapter /
-  // OmpAdapter / dsh / opencode）各有 2 份同款副本，待引擎模块收敛到 util/async
-  // 与 util/net 后再一并加入。
+  // 超时 / 取端口：引擎侧（CodexAdapter / dsh / opencode）的本地副本已全部收敛到
+  // util/async（withDeadline）与 util/net（findFreePort），故入名单。`withTimeout`
+  // 仍有两份非引擎副本（renderer 的 SkillProposalCard、remote 的 relayDnsDiagnostic），
+  // 未全部切换前不入名单（契约 202：加名字前先把全部副本切到共享实现）。
   'sleep',
+  'withDeadline',
+  'findFreePort',
   'readJsonFile',
   'handleIpc',
   'summarizeIpcArgs',

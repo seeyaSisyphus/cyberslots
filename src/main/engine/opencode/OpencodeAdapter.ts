@@ -74,6 +74,7 @@ import { ThinkSplitter } from '../thinkSplitter';
 import { addBreakdown, breakdownOf, bucketsToBreakdown, snapshotFromBreakdown, TurnUsageAccumulator, type UsageBreakdown } from '../turnUsage';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
+import { withDeadline } from '../../util/async';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
@@ -3516,20 +3517,4 @@ function errMsg(err: unknown): string {
     cur = cur.cause;
   }
   return parts.join(' ← ') || err.message;
-}
-
-function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(onTimeout()), ms);
-    p.then(
-      (v) => {
-        clearTimeout(timer);
-        resolve(v);
-      },
-      (e) => {
-        clearTimeout(timer);
-        reject(e);
-      },
-    );
-  });
 }

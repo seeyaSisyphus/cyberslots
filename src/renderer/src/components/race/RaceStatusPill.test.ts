@@ -198,6 +198,16 @@ describe('RaceStatusPill · 色调/标题/操作', () => {
     expect(pillActionKeyForRace(race, 'running')).toBe('raceStatusActionOpen');
     expect(pillShortActionKeyForRace(race, 'running')).toBeUndefined();
   });
+
+  it('用户中止（aborted）不显示「待处理」：走 done 档且无金色短按钮', () => {
+    // 中止与「修复预算耗尽」在 delivered 上不可区分（同为 false），判据必须走
+    // raceOutcome 单一真源，否则自己停的场次会被提示「需要处理」。
+    const race = makeRace({ stage: 'done', delivered: false, outcome: 'aborted' });
+    expect(pillToneForRace(race, undefined)).toBe('done');
+    expect(pillTitleKeyForRace(race, undefined)).toBe('raceStatusDone');
+    expect(pillActionKeyForRace(race, 'done')).toBe('raceStatusActionOpen');
+    expect(pillShortActionKeyForRace(race, 'done')).toBeUndefined();
+  });
 });
 
 describe('RaceStatusPill · pillMemberStatus', () => {
@@ -216,6 +226,18 @@ describe('RaceStatusPill · pillMemberStatus', () => {
   it('interrupted 时不显示运行态', () => {
     const race = makeRace({ stage: 'planning', interrupted: true });
     expect(pillMemberStatus(race, 'racerA', makeMeta('running'), 'sA')).toBe('stopped');
+  });
+
+  it('初审降级（failed）→ stopped：不得显示为等待中（与泳道 RacePitWall 同口径）', () => {
+    // 桌面此前缺 failed 分支：初审降级后 raceRoleActive 已判 false，旧实现落到
+    // waiting，而泳道显示 stopped —— 同一条事实 rail 与泳道结论相反。
+    const race = makeRace({ stage: 'judging', preJudgeMode: 'suggest', preJudgeSettled: true });
+    expect(pillMemberStatus(race, 'preJudge' as RaceRole, makeMeta('running'), 'sPre')).toBe('stopped');
+  });
+
+  it('会话表尚未收录（meta 缺省）时按忙处理，防闪「已停止」', () => {
+    const race = makeRace({ stage: 'planning' });
+    expect(pillMemberStatus(race, 'racerA', undefined, 'sA')).toBe('running');
   });
 });
 

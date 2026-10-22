@@ -7,15 +7,23 @@
  * 放大（onFocusRacer），任何中止/重试/剔除操作仍留在 RaceLane 原位，
  * 不在此复制操作语义。
  *
- * 纯函数导出供单测：chip 状态判定、当前阶段角色集合、产物完成判定、
- * 最新活动摘要 —— 不依赖 React / store，方便覆盖「已冲线 / 等待 /
- * 已停止 / 回看只读 / 剔除」等边界。
+ * 态势判据（工作态 / 冲线 / 本环节角色集合 / 最新活动 / 角色配置）已下沉
+ * `@shared/raceRoleState` —— 与主进程远程投影 `raceProjection` 同一真源。
+ * 本文件只保留组件与芯片状态编排；既有导出名继续转发共享实现（禁止再抄回端内）。
  */
 
 import { useEffect, useState } from 'react';
 
-import type { RaceGroup, RaceRole, RaceRoleConfig, RaceStage, RacerRole } from '@shared/race';
-import { RACER_ROLES, preJudgeFailed } from '@shared/race';
+import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
+import { preJudgeFailed } from '@shared/race';
+import {
+  preJudgeVisible,
+  raceLatestActivity,
+  racePitRolesForStage,
+  raceRoleActive,
+  raceRoleConfigOf,
+  raceRoleFinished,
+} from '@shared/raceRoleState';
 import type { UnifiedMessage } from '@shared/types';
 
 import { raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
@@ -28,142 +36,20 @@ import { EdgeFade } from '../FadeScroll';
 import { useEdgeFade } from '../../hooks/useEdgeFade';
 import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
 
+/** 既有导出名转发（RaceStatusPill / RaceView / 单测的历史导入点）：实现只有
+ *  `@shared/raceRoleState` 那一份，端内不得再写第二遍（契约 202 禁止半迁移）。
+ *  无消费者的别名转发（latestChipActivity / pitRolesForStage / roleConfigOf）
+ *  已删：留着等于给同一实现多挂三个假入口。 */
+export {
+  preJudgeVisible,
+  raceLatestActivity,
+  racePitRolesForStage,
+  raceRoleActive,
+  raceRoleConfigOf,
+  raceRoleFinished,
+};
+
 export type RaceChipStatus = 'running' | 'finished' | 'stopped' | 'waiting' | 'done';
-
-const STAGE_ORDER: readonly RaceStage[] = [
-  'config',
-  'planning',
-  'rebuttal',
-  'judging',
-  'building',
-  'auditing',
-  'repairing',
-  'done',
-];
-
-/** preJudge 是编排器内部临时角色：只有显式开启 AI 初审模式时才上态势条。 */
-export function preJudgeVisible(race: RaceGroup): boolean {
-  return race.preJudgeMode !== undefined && race.preJudgeMode !== 'off';
-}
-
-/** preJudge 缺省复用 judge 配置（与编排器口径一致）。 */
-export function roleConfigOf(race: RaceGroup, role: RaceRole): RaceRoleConfig | undefined {
-  if (role === 'preJudge') return race.roles.preJudge ?? race.roles.judge;
-  return race.roles[role];
-}
-
-/**
- * 当前（或正在回看的）阶段该把哪些角色放上态势条。
- * done = 全体收束摘要；config = 尚未发令，无芯片。
- */
-export function pitRolesForStage(race: RaceGroup, stage: RaceStage): RaceRole[] {
-  if (stage === 'config') return [];
-  if (stage === 'planning' || stage === 'rebuttal') {
-    return RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated?.includes(r));
-  }
-  if (stage === 'judging') {
-    return [...(preJudgeVisible(race) ? (['preJudge'] as RaceRole[]) : []), 'judge'];
-  }
-  if (stage === 'building') return ['builder'];
-  if (stage === 'auditing' || stage === 'repairing') return ['builder', 'auditor'];
-  if (stage === 'done') {
-    return [
-      ...RACER_ROLES.filter((r) => !!race.roles[r]),
-      'judge',
-      'builder',
-      'auditor',
-    ];
-  }
-  return [];
-}
-
-/**
- * 角色在当前实际阶段是否「应处于工作态」。等待中的角色（如选手完赛、
- * 裁判尚未发车）返回 false，芯片显示等待而不是错误地显示已停止。
- */
-export function raceRoleActive(race: RaceGroup, role: RaceRole, stage: RaceStage): boolean {
-  if (stage === 'planning' || stage === 'rebuttal') {
-    return (RACER_ROLES as readonly RaceRole[]).includes(role) && !race.eliminated?.includes(role as RacerRole);
-  }
-  if (stage === 'judging') {
-    if (role === 'preJudge') {
-      return preJudgeVisible(race) && !race.preJudgeSettled && !race.preJudgeRecommendation && !race.adopt;
-    }
-    if (role === 'judge') return !!race.adopt && !race.finalPlan;
-    return false;
-  }
-  if (stage === 'building') return role === 'builder';
-  if (stage === 'auditing') return role === 'auditor';
-  // 修复回环：执行者修 + 审计员随后重审，二者都算环节相关（与手机端
-  // raceProjection.roleActive 同口径）。
-  if (stage === 'repairing') return role === 'builder' || role === 'auditor';
-  return false;
-}
-
-/**
- * 该角色在 `stage` 阶段的产物是否已落盘。
- * `actualStage` = 编排器真实阶段；回看已结束阶段时（如回看执行、
- * 实际已进入审计）需要用它判断 Builder 是否已真正冲线。
- */
-export function raceRoleFinished(
-  race: RaceGroup,
-  role: RaceRole,
-  stage: RaceStage,
-  actualStage: RaceStage = stage,
-): boolean {
-  if (stage === 'done') return true;
-  const art = race.artifacts ?? {};
-  switch (role) {
-    case 'racerA':
-      return stage === 'planning' ? !!art.planA : stage === 'rebuttal' ? !!art.rebuttalA : false;
-    case 'racerB':
-      return stage === 'planning' ? !!art.planB : stage === 'rebuttal' ? !!art.rebuttalB : false;
-    case 'racerC':
-      return stage === 'planning' ? !!art.planC : stage === 'rebuttal' ? !!art.rebuttalC : false;
-    case 'judge':
-      return !!race.finalPlan;
-    case 'preJudge':
-      // 降级收场（失败）不算冲线，芯片走停止态（见 RacePitChip.status）。
-      return !preJudgeFailed(race) && (race.preJudgeSettled === true || !!race.preJudgeRecommendation || !!race.adopt);
-    case 'builder': {
-      // 修复回环里 Builder 重新上场，live repairing 时不能算已冲线；
-      // 但回看「执行」环节而实际已到 repairing/done 时，执行段确已完成。
-      if (stage === 'repairing' && actualStage === 'repairing') return false;
-      return actualStage === 'done' || STAGE_ORDER.indexOf(actualStage) > STAGE_ORDER.indexOf('building');
-    }
-    case 'auditor':
-      return !!race.audit;
-    default:
-      return false;
-  }
-}
-
-/** 芯片可展示的最新活动行：优先工具调用，其次正文/思考，最后用户回声。 */
-export function latestChipActivity(messages: readonly UnifiedMessage[] | undefined): string | null {
-  if (!messages || messages.length === 0) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (!m) continue;
-    if (m.kind === 'tool_call') {
-      const name = m.toolName ?? m.title;
-      const running = m.status === 'pending' || m.status === 'in_progress';
-      return `⚙ ${name}${running ? '…' : ''}`;
-      }
-    if (m.kind === 'text' && m.text.trim()) {
-      const text = m.text.trim().replace(/\s+/g, ' ');
-      return text.length > 60 ? `${text.slice(0, 60)}…` : text;
-    }
-    if (m.kind === 'thinking' && m.text.trim()) {
-      const text = m.text.trim().replace(/\s+/g, ' ');
-      return `💭 ${text.length > 48 ? `${text.slice(0, 48)}…` : text}`;
-    }
-    if (m.kind === 'user' && m.text.trim()) {
-      const text = m.text.trim().replace(/\s+/g, ' ');
-      return `↑ ${text.length > 48 ? `${text.slice(0, 48)}…` : text}`;
-    }
-  }
-  return null;
-}
 
 /** 最近一个回合的收尾原因（与 RaceLane 同口径，用于冲线宽限防闪烁）。 */
 function lastStopReason(messages: readonly UnifiedMessage[] | undefined): string | undefined {
@@ -267,10 +153,10 @@ function RacePitChip({
                 ? 'stopped'
                 : 'waiting';
 
-  const activity = latestChipActivity(messages);
+  const activity = raceLatestActivity(messages);
   const statusText = t(STATUS_TEXT_KEY[status]);
   const roleLabel = t(raceRoleKey(role));
-  const cfg = roleConfigOf(race, role);
+  const cfg = raceRoleConfigOf(race.roles, role);
   const model = cfg ? modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel') : '';
   const title = `${roleLabel}${cfg ? ` · ${cfg.engine}/${model}` : ''} · ${statusText}${activity ? ` · ${activity}` : ''}`;
 
@@ -363,7 +249,7 @@ export default function RacePitWall({
   /** 提供时选手芯片可点击 → 放大该选手泳道（仅当前竞速阶段）。 */
   onFocusRacer?: (role: RacerRole) => void;
 }): JSX.Element | null {
-  const roles = pitRolesForStage(race, stage);
+  const roles = racePitRolesForStage(race, stage);
   const fade = useEdgeFade<HTMLDivElement>('x');
   if (roles.length === 0) return null;
   const isRacer = (role: RaceRole): role is RacerRole =>

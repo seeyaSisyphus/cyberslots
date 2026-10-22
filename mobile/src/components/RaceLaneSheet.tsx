@@ -122,7 +122,7 @@ export default function RaceLaneSheet({
   const state: LaneState = shownRole
     ? race?.stage === 'done' && sessionId && !view?.failed
       ? 'finished'
-      : mobileMemberStatus(view, !!sessionId)
+      : mobileMemberStatus(view, !!sessionId, race?.interrupted)
     : 'waiting';
 
   // 非运行态泳道（已冲线/已停止/等待）在本次打开的首次拉取成功前**不渲染旧缓存**：

@@ -11,13 +11,14 @@
 import type { Readable, Writable } from 'node:stream';
 
 import { compatAudit } from '../compatAudit';
+import { createStdioLineReader } from '../stdioLines';
 
 type Json = Record<string, unknown>;
 
 export type NotificationHandler = (method: string, params: Json) => void;
 export type ServerRequestHandler = (method: string, params: Json) => Promise<unknown>;
 
-/** stdout 行缓冲硬上限（字符）：畸形/洪水输出长期不含换行时的堆保护闸。 */
+/** stdout 行缓冲硬上限（沿用原 8MiB 阈值；帧器按 UTF-8 字节计量）：畸形/洪水输出的堆保护闸。 */
 const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
 
 /** 带错误码的 RPC 错误 — 上层可精确判 -32601（Method not found）降级。 */
@@ -37,7 +38,11 @@ interface Pending {
 
 export class NdjsonRpc {
   private nextId = 1;
-  private buffer = '';
+  private readonly reader = createStdioLineReader({
+    maxBufferedBytes: MAX_STDOUT_BUFFER_CHARS,
+    onOverflow: () => compatAudit.record('codex', 'parse-error', 'stdout-buffer-overflow'),
+    onLine: (line) => this.handleStdoutLine(line),
+  });
   private readonly pending = new Map<number, Pending>();
   private closed = false;
 
@@ -83,30 +88,25 @@ export class NdjsonRpc {
     }
   }
 
+  /** 行帧器薄包装（既有方法名保留，避免反射调用断裂）。 */
   private feed(chunk: string): void {
-    // 行缓冲硬上限：畸形/洪水输出若长期不含换行会让 buffer 无界增长（撑爆主进程堆）。
-    // 超限即截断保留尾部（帧首已被破坏，保留最近内容更可能解析出后续合法帧）。
-    if (this.buffer.length > MAX_STDOUT_BUFFER_CHARS) {
-      this.buffer = this.buffer.slice(-MAX_STDOUT_BUFFER_CHARS / 2);
-      compatAudit.record('codex', 'parse-error', 'stdout-buffer-overflow');
+    this.reader.push(chunk);
+  }
+
+  /** 单行解析：JSON.parse、畸形帧留账与 dispatch 留在本层（帧器只管切行）。 */
+  private handleStdoutLine(raw: string): void {
+    const line = raw.trim();
+    if (!line) return;
+    let msg: Json;
+    try {
+      msg = JSON.parse(line) as Json;
+    } catch {
+      // non-JSON noise on stdout（banner/日志行属正常）；以 { 开头却解不动
+      // = 畸形 JSON 帧（格式漂移信号）才留账。
+      if (line.startsWith('{')) compatAudit.record('codex', 'parse-error', 'stdout-malformed-json', line);
+      return;
     }
-    this.buffer += chunk;
-    let idx: number;
-    while ((idx = this.buffer.indexOf('\n')) >= 0) {
-      const line = this.buffer.slice(0, idx).trim();
-      this.buffer = this.buffer.slice(idx + 1);
-      if (!line) continue;
-      let msg: Json;
-      try {
-        msg = JSON.parse(line) as Json;
-      } catch {
-        // non-JSON noise on stdout（banner/日志行属正常）；以 { 开头却解不动
-        // = 畸形 JSON 帧（格式漂移信号）才留账。
-        if (line.startsWith('{')) compatAudit.record('codex', 'parse-error', 'stdout-malformed-json', line);
-        continue;
-      }
-      this.dispatch(msg);
-    }
+    this.dispatch(msg);
   }
 
   private dispatch(msg: Json): void {

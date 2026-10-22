@@ -32,3 +32,28 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, message: string)
     );
   });
 }
+
+/**
+ * 给 promise 加硬性 deadline。超时**先调 `onTimeout`**（允许副作用，如 `host.stop()`），
+ * 再以其返回的 Error 拒绝；promise 先 settle 则清定时器并**原样透传**（不包装拒绝值）。
+ *
+ * 与 `withTimeout` 的分工：前者收「现成文案」、拒绝值统一归一成 Error，用于探测类路径；
+ * 它做不到的是「超时那一刻才决定文案并先收口」—— 引擎启动链路要在超时瞬间杀宿主
+ * 进程（`this.host.stop()`）再给可行动错误，故单列这一支。两个函数都只负责「拒绝」，
+ * 被放弃的原任务仍由自身 finally / 错误路径兜底（与 `withTimeout` 同一纪律）。
+ */
+export function withDeadline<T>(promise: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(onTimeout()), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}

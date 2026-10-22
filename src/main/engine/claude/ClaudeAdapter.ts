@@ -93,12 +93,13 @@ import { readInlineImage } from '../attachments';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { compatAudit } from '../compatAudit';
+import { createStdioLineReader } from '../stdioLines';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
 import { claudeModelBaseId, claudeSpawnEnv, claudeSpawnEnvWithBuiltinSwitches, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeActualModelId, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 import { claudeModelWindows } from './modelWindows';
 
-/** stdout 行缓冲硬上限（字符）：畸形/洪水输出长期不含换行时的堆保护闸。 */
+/** stdout 行缓冲硬上限（沿用原 8MiB 阈值；帧器按 UTF-8 字节计量）：畸形/洪水输出的堆保护闸。 */
 const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
 const INIT_TIMEOUT_MS = 30_000;
 
@@ -407,7 +408,14 @@ export class ClaudeAdapter implements EngineAdapter {
    *  （2026-10-03 实测：`/effort` 回执迟到 2.2s ⇒ 120ms 的假统计行 + 紧接真回合）。
    *  只装「已超时放行」的账，未超时的仍走 `internalCommandDone` 单槽快路径。 */
   private staleInternalResults: number[] = [];
-  private stdoutBuf = '';
+  private readonly stdoutReader = createStdioLineReader({
+    maxBufferedBytes: MAX_STDOUT_BUFFER_CHARS,
+    onOverflow: () => compatAudit.record('claude', 'parse-error', 'stdout-buffer-overflow'),
+    onLine: (raw) => {
+      const line = raw.trim();
+      if (line) this.handleLine(line);
+    },
+  });
   private readonly stderrTail: string[] = [];
   /** 本回合结束的 resolve（result 事件到达时兑现）。 */
   private turnDone: (() => void) | undefined;
@@ -2649,18 +2657,7 @@ export class ClaudeAdapter implements EngineAdapter {
   // ------------------------------------------------------- stream parsing
 
   private onStdout(chunk: string): void {
-    // 行缓冲硬上限（同 codex/rpc.ts）：畸形/洪水输出不含换行时防无界增长。
-    if (this.stdoutBuf.length > MAX_STDOUT_BUFFER_CHARS) {
-      this.stdoutBuf = this.stdoutBuf.slice(-MAX_STDOUT_BUFFER_CHARS / 2);
-      compatAudit.record('claude', 'parse-error', 'stdout-buffer-overflow');
-    }
-    this.stdoutBuf += chunk;
-    let idx: number;
-    while ((idx = this.stdoutBuf.indexOf('\n')) >= 0) {
-      const line = this.stdoutBuf.slice(0, idx).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
-      if (line) this.handleLine(line);
-    }
+    this.stdoutReader.push(chunk);
   }
 
   private handleLine(line: string): void {

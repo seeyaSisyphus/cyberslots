@@ -20,6 +20,7 @@
     "mobile/dist/**",
     "mobile/dist-prof/**",
     "resources/relay-server/mobile/**",
-    "node_modules/**"
+    "node_modules/**",
+    "scripts/_wfcard-height-probe.bundle.js"
   ]
 }

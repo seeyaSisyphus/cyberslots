@@ -1,0 +1,293 @@
+/**
+ * raceRoleState 单测：赛马角色态势判据的跨端单一真源。
+ *
+ * 覆盖本轮收敛的两处**刻意口径差异**：
+ *  - done 阶段冲线 = 桌面口径（恒 true，与是否有会话无关；唯一例外是
+ *    初审降级 —— 失败收束不是冲线）；
+ *  - 在飞工具的活动摘要补「…」。
+ * 以及 `raceStageRank` 必须含 repairing（旧 STAGE_ORDER 缺它 → indexOf 为 -1，
+ * 回看执行而实际已进修复回环时 Builder 被误判成未冲线）。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { RaceGroup } from './race';
+import {
+  raceLatestActivity,
+  racePitRolesForStage,
+  raceRoleActive,
+  raceRoleConfigOf,
+  raceRoleFinished,
+  raceStageRank,
+  type RacePitRolesLike,
+  type RaceRoleActiveLike,
+  type RaceRoleFinishedLike,
+} from './raceRoleState';
+import type { UnifiedMessage } from './types';
+
+function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
+  return {
+    id: 'r1',
+    prompt: 'build a thing',
+    cwd: 'C:/work',
+    roles: {
+      racerA: { engine: 'codex', modelId: 'gpt-5' },
+      racerB: { engine: 'kimi', modelId: 'k3' },
+      racerC: { engine: 'opencode', modelId: 'sonnet' },
+      judge: { engine: 'codex', modelId: 'gpt-5' },
+      builder: { engine: 'codex', modelId: 'gpt-5' },
+      auditor: { engine: 'omp', modelId: 'deepseek' },
+      preJudge: { engine: 'kimi', modelId: 'k3' },
+    },
+    stage: 'planning',
+    sessions: {},
+    finalPlanVersion: 0,
+    annotations: [],
+    repairRound: 0,
+    maxRepairRounds: 3,
+    createdAt: 1,
+    updatedAt: 1,
+    ...overrides,
+  };
+}
+
+function msg(overrides: Partial<UnifiedMessage>): UnifiedMessage {
+  return overrides as UnifiedMessage;
+}
+
+describe('raceRoleState · raceStageRank', () => {
+  it('含 repairing，且排在 auditing 之后、done 之前（RACE_STAGE_ORDER 缺 repairing，不能用）', () => {
+    expect(raceStageRank('repairing')).toBe(6);
+    expect(raceStageRank('repairing')).toBeGreaterThan(raceStageRank('auditing'));
+    expect(raceStageRank('repairing')).toBeGreaterThan(raceStageRank('building'));
+    expect(raceStageRank('repairing')).toBeLessThan(raceStageRank('done'));
+  });
+
+  it('主链阶段严格递增', () => {
+    const chain: RaceGroup['stage'][] = ['config', 'planning', 'rebuttal', 'judging', 'building', 'auditing'];
+    for (let i = 1; i < chain.length; i++) {
+      expect(raceStageRank(chain[i]!)).toBeGreaterThan(raceStageRank(chain[i - 1]!));
+    }
+  });
+});
+
+describe('raceRoleState · raceRoleActive', () => {
+  it('planning/rebuttal：选手工作，剔除后不工作；非选手不工作', () => {
+    const race = makeRace();
+    expect(raceRoleActive(race, 'racerA', 'planning')).toBe(true);
+    expect(raceRoleActive(race, 'racerB', 'rebuttal')).toBe(true);
+    expect(raceRoleActive(makeRace({ eliminated: ['racerB'] }), 'racerB', 'planning')).toBe(false);
+    expect(raceRoleActive(race, 'judge', 'planning')).toBe(false);
+  });
+
+  it('judging：初审评审中 → preJudge 工作、judge 等待；推荐产出/采纳后反转', () => {
+    const reviewing = makeRace({ stage: 'judging', preJudgeMode: 'suggest' });
+    expect(raceRoleActive(reviewing, 'preJudge', 'judging')).toBe(true);
+    expect(raceRoleActive(reviewing, 'judge', 'judging')).toBe(false);
+
+    const recommended = makeRace({
+      stage: 'judging',
+      preJudgeMode: 'suggest',
+      preJudgeRecommendation: { strategy: 'adoptA', summary: 'A', detail: 'A' },
+    });
+    expect(raceRoleActive(recommended, 'preJudge', 'judging')).toBe(false);
+
+    const adopted = makeRace({ stage: 'judging', preJudgeMode: 'suggest', adopt: { strategy: 'adoptA' } });
+    expect(raceRoleActive(adopted, 'preJudge', 'judging')).toBe(false);
+    expect(raceRoleActive(adopted, 'judge', 'judging')).toBe(true);
+    // 最终方案已出 = 裁判收笔，不再算工作态。
+    expect(raceRoleActive(makeRace({ stage: 'judging', adopt: { strategy: 'adoptA' }, finalPlan: '# p' }), 'judge', 'judging')).toBe(false);
+  });
+
+  it('building/auditing/repairing 的环节相关角色；done 无工作态', () => {
+    const race = makeRace();
+    expect(raceRoleActive(race, 'builder', 'building')).toBe(true);
+    expect(raceRoleActive(race, 'auditor', 'building')).toBe(false);
+    expect(raceRoleActive(race, 'auditor', 'auditing')).toBe(true);
+    expect(raceRoleActive(race, 'builder', 'repairing')).toBe(true);
+    expect(raceRoleActive(race, 'auditor', 'repairing')).toBe(true);
+    expect(raceRoleActive(race, 'racerA', 'repairing')).toBe(false);
+    expect(raceRoleActive(race, 'builder', 'done')).toBe(false);
+  });
+
+  it('只依赖最小 Like 子集（不需要整个 RaceGroup）', () => {
+    const minimal: RaceRoleActiveLike = {};
+    expect(raceRoleActive(minimal, 'racerA', 'planning')).toBe(true);
+    expect(raceRoleActive(minimal, 'judge', 'judging')).toBe(false);
+  });
+});
+
+describe('raceRoleState · raceRoleFinished', () => {
+  it('done 阶段恒 true：有会话 / 无会话 / 最小结构都算冲线（桌面口径）', () => {
+    const withSessions = makeRace({
+      stage: 'done',
+      sessions: { racerA: 'sA', racerB: 'sB', judge: 'sJ', builder: 'sBld', auditor: 'sAud' },
+    });
+    expect(raceRoleFinished(withSessions, 'racerA', 'done')).toBe(true);
+    expect(raceRoleFinished(withSessions, 'builder', 'done')).toBe(true);
+
+    // 投影旧口径要求 sessions[role] 存在 —— 没上场的角色会显示「等待中」。
+    const withoutSessions = makeRace({ stage: 'done', sessions: {} });
+    expect(raceRoleFinished(withoutSessions, 'racerA', 'done')).toBe(true);
+    expect(raceRoleFinished(withoutSessions, 'auditor', 'done')).toBe(true);
+
+    // 类型上也不需要 sessions：Like 子集只有产物/方案/初审/审计字段。
+    const minimal: RaceRoleFinishedLike = {};
+    expect(raceRoleFinished(minimal, 'racerC', 'done')).toBe(true);
+  });
+
+  it('done 阶段初审降级**不算**冲线（恢复旧投影语义；失败态由 failed 位承载）', () => {
+    // 初审被看门狗中断/解析失败时 `preJudgeSettled` 与成功收场共用同一个收场
+    // 标记 —— 只按 done 恒 true 会把「降级收束」显示成已冲线（桌面泳道挂冲线旗，
+    // 手机成员行显示完成）。降级 = 没产出意见 = 停止态，不是冲线。
+    const failedPreJudge = makeRace({ stage: 'done', preJudgeSettled: true });
+    expect(raceRoleFinished(failedPreJudge, 'preJudge', 'done')).toBe(false);
+    // 例外只限 preJudge：同场其余角色在 done 仍是收束摘要（恒 true）。
+    expect(raceRoleFinished(failedPreJudge, 'judge', 'done')).toBe(true);
+    expect(raceRoleFinished(failedPreJudge, 'auditor', 'done')).toBe(true);
+    // 有推荐的正常收场照旧冲线。
+    expect(
+      raceRoleFinished(
+        makeRace({ stage: 'done', preJudgeSettled: true, preJudgeRecommendation: { strategy: 'adoptA', summary: 'A', detail: 'A' } }),
+        'preJudge',
+        'done',
+      ),
+    ).toBe(true);
+  });
+
+  it('选手冲线只看本阶段冻结产物（planning/rebuttal 各取各的）', () => {
+    const planning = makeRace({ artifacts: { planA: '# A', rebuttalB: '# RB' } });
+    expect(raceRoleFinished(planning, 'racerA', 'planning')).toBe(true);
+    expect(raceRoleFinished(planning, 'racerB', 'planning')).toBe(false);
+    expect(raceRoleFinished(planning, 'racerB', 'rebuttal')).toBe(true);
+    expect(raceRoleFinished(planning, 'racerA', 'rebuttal')).toBe(false);
+  });
+
+  it('preJudge：降级（已收场无推荐）不算冲线；推荐/采纳才算', () => {
+    const failed = makeRace({ preJudgeSettled: true });
+    expect(raceRoleFinished(failed, 'preJudge', 'judging')).toBe(false);
+    expect(raceRoleFinished(makeRace({ preJudgeSettled: true, preJudgeRecommendation: { strategy: 'adoptA', summary: 'A', detail: 'A' } }), 'preJudge', 'judging')).toBe(true);
+    expect(raceRoleFinished(makeRace({ adopt: { strategy: 'adoptB' } }), 'preJudge', 'judging')).toBe(true);
+    expect(raceRoleFinished(makeRace(), 'preJudge', 'judging')).toBe(false);
+  });
+
+  it('Builder：回看执行而实际已进审计/修复 = 已冲线；live 修复回环 = 重新上场不算', () => {
+    const race = makeRace({ stage: 'auditing' });
+    expect(raceRoleFinished(race, 'builder', 'building', 'auditing')).toBe(true);
+    // 旧 STAGE_ORDER 缺 repairing（indexOf = -1）会误判成未冲线。
+    expect(raceRoleFinished(makeRace({ stage: 'repairing' }), 'builder', 'building', 'repairing')).toBe(true);
+    expect(raceRoleFinished(makeRace({ stage: 'repairing' }), 'builder', 'repairing', 'repairing')).toBe(false);
+    expect(raceRoleFinished(makeRace({ stage: 'building' }), 'builder', 'building', 'building')).toBe(false);
+    expect(raceRoleFinished(makeRace({ stage: 'done' }), 'builder', 'building', 'done')).toBe(true);
+  });
+
+  it('judge / auditor：方案与审计产物落盘即冲线', () => {
+    expect(raceRoleFinished(makeRace({ finalPlan: '# p' }), 'judge', 'judging')).toBe(true);
+    expect(raceRoleFinished(makeRace(), 'judge', 'judging')).toBe(false);
+    expect(raceRoleFinished(makeRace({ audit: { passed: false, issues: ['x'] } }), 'auditor', 'auditing')).toBe(true);
+    expect(raceRoleFinished(makeRace(), 'auditor', 'auditing')).toBe(false);
+  });
+});
+
+describe('raceRoleState · racePitRolesForStage', () => {
+  it('config 无芯片；planning/rebuttal 只列未剔除的已配置选手', () => {
+    expect(racePitRolesForStage(makeRace(), 'config')).toEqual([]);
+    expect(racePitRolesForStage(makeRace(), 'planning')).toEqual(['racerA', 'racerB', 'racerC']);
+    expect(racePitRolesForStage(makeRace({ eliminated: ['racerB'] }), 'planning')).toEqual(['racerA', 'racerC']);
+
+    const noC = makeRace();
+    delete noC.roles.racerC;
+    expect(racePitRolesForStage(noC, 'rebuttal')).toEqual(['racerA', 'racerB']);
+  });
+
+  it('judging：AI 初审开启时先 preJudge 再 judge；关闭时只有 judge', () => {
+    expect(racePitRolesForStage(makeRace({ preJudgeMode: 'suggest' }), 'judging')).toEqual(['preJudge', 'judge']);
+    expect(racePitRolesForStage(makeRace({ preJudgeMode: 'off' }), 'judging')).toEqual(['judge']);
+  });
+
+  it('building/auditing/repairing/done 的集合', () => {
+    const race = makeRace();
+    expect(racePitRolesForStage(race, 'building')).toEqual(['builder']);
+    expect(racePitRolesForStage(race, 'auditing')).toEqual(['builder', 'auditor']);
+    expect(racePitRolesForStage(race, 'repairing')).toEqual(['builder', 'auditor']);
+    // done = 全体收束摘要（剔除过的选手也保留，产物仍可回看）。
+    expect(racePitRolesForStage(makeRace({ eliminated: ['racerB'] }), 'done')).toEqual([
+      'racerA',
+      'racerB',
+      'racerC',
+      'judge',
+      'builder',
+      'auditor',
+    ]);
+  });
+
+  it('只依赖最小 Like 子集', () => {
+    const minimal: RacePitRolesLike = {
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'omp', modelId: 'deepseek' },
+      },
+    };
+    expect(racePitRolesForStage(minimal, 'planning')).toEqual(['racerA', 'racerB']);
+  });
+});
+
+describe('raceRoleState · raceLatestActivity', () => {
+  it('无消息 / undefined 返回 null', () => {
+    expect(raceLatestActivity(undefined)).toBeNull();
+    expect(raceLatestActivity([])).toBeNull();
+    expect(raceLatestActivity([msg({ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'completed', createdAt: 1 })])).toBeNull();
+  });
+
+  it('在飞工具补「…」，已收笔工具不补（桌面口径，投影原先漏了）', () => {
+    const tool = (status: 'pending' | 'in_progress' | 'completed'): UnifiedMessage =>
+      msg({ kind: 'tool_call', id: 't1', turnId: 1, toolCallId: 'c1', title: 'Bash', toolName: 'glob', toolKind: 'search', status, createdAt: 1 });
+    expect(raceLatestActivity([tool('in_progress')])).toBe('⚙ glob…');
+    expect(raceLatestActivity([tool('pending')])).toBe('⚙ glob…');
+    expect(raceLatestActivity([tool('completed')])).toBe('⚙ glob');
+  });
+
+  it('倒序取最后一条可展示消息；正文/思考/用户回声的截断口径', () => {
+    const messages = [
+      msg({ kind: 'text', id: 'm1', turnId: 1, text: '我先读文件', streaming: false, createdAt: 1 }),
+      msg({ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'completed', createdAt: 2 }),
+      msg({ kind: 'tool_call', id: 't1', turnId: 1, toolCallId: 'c1', title: 'Read', toolKind: 'read', status: 'completed', createdAt: 3 }),
+    ];
+    expect(raceLatestActivity(messages)).toBe('⚙ Read');
+
+    const text = raceLatestActivity([msg({ kind: 'text', id: 'm1', turnId: 1, text: 'a'.repeat(80), streaming: false, createdAt: 1 })])!;
+    expect(text.endsWith('…')).toBe(true);
+    expect(text.length).toBe(61);
+    // 压空白（与 truncateOneLine 同口径）。
+    expect(raceLatestActivity([msg({ kind: 'text', id: 'm2', turnId: 1, text: '  多  空格\n正文 ', streaming: false, createdAt: 1 })])).toBe('多 空格 正文');
+
+    const thinking = raceLatestActivity([msg({ kind: 'thinking', id: 'k1', turnId: 1, text: 'b'.repeat(60), streaming: false, createdAt: 1 })])!;
+    expect(thinking.startsWith('💭 ')).toBe(true);
+    expect(thinking.endsWith('…')).toBe(true);
+
+    const user = raceLatestActivity([msg({ kind: 'user', id: 'u1', turnId: 1, text: 'c'.repeat(60), createdAt: 1 })])!;
+    expect(user.startsWith('↑ ')).toBe(true);
+    expect(user.endsWith('…')).toBe(true);
+  });
+});
+
+describe('raceRoleState · raceRoleConfigOf', () => {
+  it('preJudge 缺省复用 judge 配置；显式配置优先', () => {
+    const race = makeRace();
+    expect(raceRoleConfigOf(race.roles, 'preJudge')).toBe(race.roles.preJudge);
+    const noPreJudge = makeRace();
+    delete noPreJudge.roles.preJudge;
+    expect(raceRoleConfigOf(noPreJudge.roles, 'preJudge')).toBe(noPreJudge.roles.judge);
+  });
+
+  it('普通角色直接取自身配置', () => {
+    const race = makeRace();
+    expect(raceRoleConfigOf(race.roles, 'builder')).toBe(race.roles.builder);
+    const noC = makeRace();
+    delete noC.roles.racerC;
+    expect(raceRoleConfigOf(noC.roles, 'racerC')).toBeUndefined();
+  });
+});

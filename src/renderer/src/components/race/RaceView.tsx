@@ -27,7 +27,7 @@ import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
-import { raceRoleFinished } from './RacePitWall';
+import { raceRoleFinished } from '@shared/raceRoleState';
 import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
@@ -1016,7 +1016,7 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       window.cyberslots.raceSendSteering(race.id, builderSessionId!, text, attachments),
     [race.id, builderSessionId],
   );
-  // 冲线口径必须与 RacePitWall.raceRoleFinished 一致（live repairing 时
+  // 冲线口径必须与 @shared/raceRoleState.raceRoleFinished 一致（live repairing 时
   // Builder 重新上场，不算冲线）。缺这一位时 RaceLane 会按 `!running` 兜底
   // → 回看/现场都显示「已冲线 🏁」，而横幅同时说「仍在后台继续」，自相矛盾。
   const builderFinished = raceRoleFinished(race, 'builder', race.stage, race.stage);

@@ -43,16 +43,6 @@ export interface SubagentUsageSample {
  * 回归锚点见 `subagentUsage.test.ts`（跨阈值两侧的区间必须一进一出）。 */
 export const SUBAGENT_GEN_GAP_THRESHOLD_MS = 120_000;
 
-interface FileState {
-  offset: number;
-  carry: string;
-  /** 该文件的生成活跃时长钟（与增量采集同行喂入，跨 harvest 桥接）。 */
-  clock: SubagentGenClock;
-  /** 已随 harvest 上报过的时长 latch：时长与 token 同批次、同入口入账，
-   *  增量语义 = max(0, 当前累计 − 本 latch)，进程内幂等（offset 不重读 ⇒ 钟不倒退）。 */
-  reportedGenMs: number;
-}
-
 /** 转写行时间戳（`entry.timestamp` ISO 串 → ms epoch）；无字段/解析失败 = undefined。 */
 function entryTimestampMs(entry: Record<string, unknown>): number | undefined {
   const raw = entry.timestamp;

@@ -1,0 +1,157 @@
+/**
+ * approvalBroker — browser / computer 两套工具服务共用的「审批挂起通道」。
+ *
+ * 为什么集中：两个服务各持一份逐字近似的 `PendingApproval` 接口 + `pending` Map
+ * + 超时/应答/关停收尾逻辑（120s 超时 resolve(false) + permission.resolved 解锁、
+ * answerPermission 的 allow/allow_session 判定与「本会话允许」记忆写入、
+ * stop/releaseSession 的挂起清理）。事件编组（preview / options / requestId 前缀）
+ * 与记忆键归域仍留在各服务（两者预览与工具分级本就不同），本模块只收
+ * 「发出去之后怎么等、怎么收尾」这一段状态机。
+ *
+ * 叶子模块：不 import electron、不 import 任何服务或适配器；事件出口与授权
+ * 记忆由调用方注入（契约 448）。
+ *
+ * 状态所有权：pending Map / 定时器 / resolve 只在本类持有 —— 服务侧对应字段
+ * 已删除，禁止双写。
+ */
+
+import type { EngineEventEnvelope } from '@shared/types';
+
+import { log } from '../log/logger';
+import type { GrantMemory } from './approvalGate';
+
+/** 日志 scope（与各域服务既有审计口径一致：browser / computer）。 */
+export type ApprovalBrokerScope = 'browser' | 'computer';
+
+export interface ApprovalBrokerCfg {
+  /** 挂起上限：超时按拒绝收尾（browser / computer 均为 120s）。 */
+  timeoutMs: number;
+  /** 日志 scope。 */
+  scope: ApprovalBrokerScope;
+  /** 事件出口（服务侧注入：WebContents.send + 远程旁路 tap；target 销毁判定在闭包里）。 */
+  send: (envelope: EngineEventEnvelope) => void;
+  /** 「本会话允许」授权记忆（服务侧持有与清空；本模块只写不读）。 */
+  grants: GrantMemory;
+}
+
+export interface ApprovalRequest {
+  sessionId: string;
+  /** 已构建好的 permission.request 信封（requestId 由服务侧生成并带域前缀）。 */
+  envelope: EngineEventEnvelope;
+  /** 「本会话允许」应答时写入记忆的键（grantKey 产出；undefined = 不可归键不记忆）。 */
+  memKey?: string;
+  /** devtoolsReadPolicy='session'：首次「本次允许」也自动写入域记忆（仅 browser 用）。 */
+  grantOnAllow?: boolean;
+}
+
+interface PendingApproval {
+  sessionId: string;
+  resolve: (approved: boolean) => void;
+  timer: NodeJS.Timeout;
+  memKey?: string;
+  grantOnAllow?: boolean;
+}
+
+export class ApprovalBroker {
+  private readonly pending = new Map<string, PendingApproval>();
+
+  constructor(private readonly cfg: ApprovalBrokerCfg) {}
+
+  /** 发送审批卡并挂起等待：应答/超时/会话回收/关停任一收尾路径都会 resolve。
+   *  信封不是 permission.request（调用方误用）时 fail-closed：不发送、直接拒绝。 */
+  request(o: ApprovalRequest): Promise<boolean> {
+    const ev = o.envelope.event;
+    if (ev.type !== 'permission.request') {
+      log.warn(this.cfg.scope, 'approval request ignored: envelope is not permission.request', {
+        sessionId: o.sessionId,
+      });
+      return Promise.resolve(false);
+    }
+    const requestId = ev.requestId;
+    this.cfg.send(o.envelope);
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(requestId);
+        this.emitResolved(o.sessionId, requestId, undefined);
+        log.warn(this.cfg.scope, 'approval timed out', { requestId, sessionId: o.sessionId });
+        resolve(false);
+      }, this.cfg.timeoutMs);
+      this.pending.set(requestId, {
+        sessionId: o.sessionId,
+        resolve,
+        timer,
+        memKey: o.memKey,
+        grantOnAllow: o.grantOnAllow,
+      });
+    });
+  }
+
+  /** SessionManager 应答路由的落点：'allow'/'allow_session' 判通过；'allow_session'
+   *  （或 grantOnAllow 的 'allow'）把本动作写入「本会话允许」记忆（有 memKey 可
+   *  归键时）。返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎通道）。 */
+  answer(requestId: string, optionId?: string): boolean {
+    const p = this.pending.get(requestId);
+    if (!p) return false;
+    this.pending.delete(requestId);
+    clearTimeout(p.timer);
+    this.emitResolved(p.sessionId, requestId, optionId);
+    log.info(this.cfg.scope, 'approval answered', {
+      requestId,
+      optionId: optionId ?? '(cancelled)',
+    });
+    if (
+      (optionId === 'allow_session' ||
+        (p.grantOnAllow === true && optionId === 'allow')) &&
+      p.memKey
+    ) {
+      this.cfg.grants.add(p.memKey);
+      log.info(this.cfg.scope, '本会话允许已写入记忆', { memKey: p.memKey });
+    }
+    p.resolve(optionId === 'allow' || optionId === 'allow_session');
+    return true;
+  }
+
+  /** 会话回收：只拒该会话的挂起审批（其余会话的挂起与授权不受影响）；返回拒绝条数。 */
+  rejectSession(sessionId: string): number {
+    let rejected = 0;
+    for (const [requestId, p] of this.pending) {
+      if (p.sessionId !== sessionId) continue;
+      this.pending.delete(requestId);
+      clearTimeout(p.timer);
+      this.emitResolved(p.sessionId, requestId, undefined);
+      p.resolve(false);
+      rejected++;
+    }
+    if (rejected > 0) {
+      log.info(this.cfg.scope, 'approval rejected: session released', { sessionId, rejected });
+    }
+    return rejected;
+  }
+
+  /** 服务关停：拒掉全部挂起审批（卡片不再悬置；对应执行段走拒绝路径退出）。 */
+  rejectAll(): void {
+    const count = this.pending.size;
+    for (const [requestId, p] of this.pending) {
+      clearTimeout(p.timer);
+      this.emitResolved(p.sessionId, requestId, undefined);
+      p.resolve(false);
+    }
+    this.pending.clear();
+    if (count > 0) {
+      log.info(this.cfg.scope, 'approval rejected: service stopped', { count });
+    }
+  }
+
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  /** 解锁审批卡（超时/回收/关停路径；用户应答路径渲染层已做乐观锁定，此事件兜底）。 */
+  private emitResolved(sessionId: string, requestId: string, optionId: string | undefined): void {
+    this.cfg.send({
+      sessionId,
+      ts: Date.now(),
+      event: { type: 'permission.resolved', requestId, optionId },
+    });
+  }
+}

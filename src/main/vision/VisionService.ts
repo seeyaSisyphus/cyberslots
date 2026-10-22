@@ -19,22 +19,19 @@
  */
 
 import { app, nativeImage, screen } from 'electron';
-import { randomBytes } from 'node:crypto';
-import { createServer, type Server } from 'node:http';
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { statSync } from 'node:fs';
 
 import { sleep } from '../util/async';
-import { writeJsonAtomicSync } from '../util/atomicFile';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { EngineId, VisionSettings } from '@shared/types';
-import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
 import { normalizeVisionBaseUrl } from '@shared/vision';
 import type { SettingsStore } from '../config/settings';
 import { readInlineImage } from '../engine/attachments';
 import type { DescribeImageOptions } from '../engine/visionBridge';
-import { codexMcpOverrideArgs } from '../extension/mcpProjection';
+import { McpLoopback, VISION_CALL_BODY_MAX, type McpToolResult } from '../infra/mcpLoopback';
+import { VISION_MCP as MCP_SERVER } from '../infra/mcpServerScript';
 import { log } from '../log/logger';
 import { dominantColor, neighborhoodAverage, palette, pixelAt, rgbToHex } from './color';
 import { blockGrid, blockPromptPrefix, parseRegion, regionToPixels, type ImageRegion } from './geometry';
@@ -50,7 +47,6 @@ import {
   parseBboxJson,
   sizeOf,
 } from './measure';
-import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
 import { extractStreamUsage, readChatCompletionStream } from './stream';
 import type { CompletionUsage, DirectUsageRecorder } from '../usage/directUsage';
 
@@ -151,12 +147,20 @@ const VISION_TOOLS = [
 ];
 
 export class VisionService {
-  private readonly token = randomBytes(16).toString('hex');
+  /** MCP loopback 出口与注册面（token/端口/endpoint.json/脚本物化状态唯一持有者）。 */
+  private readonly mcp = new McpLoopback({
+    dir: join(app.getPath('userData'), 'vision-mcp'),
+    scope: 'vision',
+    manifestJson: () => this.manifestJson(),
+    onCall: (sessionId, name, args) => this.callTool(sessionId, name, args),
+    serverName: MCP_SERVER.name,
+    serverScript: MCP_SERVER.script,
+    // vision 工具接受 dataUrl(s)（base64 图片）：真实截图远超 64KB，旧
+    // VisionService 无上限；32MB 覆盖 compare 的多图 dataUrls。
+    maxBodyBytes: VISION_CALL_BODY_MAX,
+  });
   /** 全局转写并发信号量（跨会话共享；max 跟随设置运行时更新）。 */
   private readonly limiter = new Limiter(2);
-  private http: Server | undefined;
-  private httpReady: Promise<void> | undefined;
-  private httpPort = 0;
   /** 转写结果指纹缓存（path+size+mtimeMs → 描述）：同一文件内容不变时
    *  重复转写（引擎切换/fork/undo 种子、模型切换补注、同图多次引用）直接
    *  命中，不重复消费视觉配额。内容变化（size/mtime 变）即失效；失败不缓存。
@@ -555,49 +559,18 @@ export class VisionService {
 
   /** ACP（kimi/omp）newSession 的 mcpServers 规格（stdio，每会话携带 sessionId）。 */
   acpMcpServers(sessionId: string): Array<{ name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> }> {
-    this.prewarmHttp();
-    return [
-      {
-        name: MCP_SERVER_NAME,
-        command: process.execPath,
-        args: [this.mcpScriptPath()],
-        env: Object.entries(this.mcpEnv(sessionId)).map(([name, value]) => ({ name, value })),
-      },
-    ];
+    return [this.mcp.acpServer(sessionId)];
   }
 
-  /** claude --mcp-config 配置文件路径（按会话物化，sessionId env 随会话不同）。 */
+  /** claude --mcp-config 配置文件路径（按会话物化，sessionId env 随会话不同）。
+   *  与 Browser/Computer 同口径：合并用户 claudeMcpConfig（可选），不是裸写。 */
   claudeMcpConfigPath(sessionId: string): string {
-    this.prewarmHttp();
-    const file = join(this.mcpDir(), `claude-mcp-${sessionId}.json`);
-    writeFileSync(
-      file,
-      JSON.stringify(
-        {
-          mcpServers: {
-            [MCP_SERVER_NAME]: {
-              command: process.execPath,
-              args: [this.mcpScriptPath()],
-              env: this.mcpEnv(sessionId),
-            },
-          },
-        },
-        null,
-        2,
-      ),
-      'utf8',
-    );
-    return file;
+    return this.mcp.claudeConfigPath(sessionId, this.settings.get().claudeMcpConfig);
   }
 
   /** codex `-c mcp_servers.*` 配置覆盖参数（值 smol-toml 序列化，见 mcpProjection）。 */
   codexConfigArgs(sessionId: string): string[] {
-    this.prewarmHttp();
-    return codexMcpOverrideArgs(MCP_SERVER_NAME, {
-      command: process.execPath,
-      args: [this.mcpScriptPath()],
-      env: this.mcpEnv(sessionId),
-    });
+    return this.mcp.codexArgs(sessionId);
   }
 
   /** 未接线的引擎面（opencode / antigravity / kimi-KAP）——降级记录。 */
@@ -617,151 +590,44 @@ export class VisionService {
    *  文件」的缺口（此前 vision 是三个 MCP 服务里唯一没实现 releaseSession 的）。 */
   async releaseSession(sessionId: string): Promise<void> {
     if (!sessionId) return;
+    this.mcp.forgetSession(sessionId);
+  }
+
+  /** 工具执行出口（MCP /call 统一钩子）：读图/压缩/调视觉模型都在主进程完成。
+   *  失败按 MCP 结果返回（isError=true，模型可读原因），与历史行为一致。 */
+  private async callTool(sessionId: string, name: string, args: Record<string, unknown>): Promise<McpToolResult> {
+    const t0 = Date.now();
     try {
-      rmSync(join(this.mcpDir(), `claude-mcp-${sessionId}.json`), { force: true });
-    } catch {
-      /* 忽略：文件不存在/被占用都不影响会话销毁本身 */
+      const text = await this.dispatchTool(name, args, sessionId);
+      log.info('vision', 'mcp tool call', { sessionId, tool: name, ms: Date.now() - t0 });
+      return { content: [{ type: 'text', text }] };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // 失败原因必须入日志（摘要级）：历史上只记 tool/ms 不记原因，
+      // 「view_image 总失败」无从排查。
+      log.warn('vision', 'mcp tool call failed', { sessionId, tool: name, ms: Date.now() - t0, error: message });
+      return { content: [{ type: 'text', text: message }], isError: true };
     }
   }
 
-  private mcpEnv(sessionId: string): Record<string, string> {
-    return {
-      ELECTRON_RUN_AS_NODE: '1',
-      CYBERSLOTS_MCP_MANIFEST: JSON.stringify(
-        VISION_TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
-      ),
-      CYBERSLOTS_MCP_PORTFILE: join(this.mcpDir(), 'endpoint.json'),
-      CYBERSLOTS_MCP_TOKEN: this.token,
-      CYBERSLOTS_SESSION_ID: sessionId,
-    };
+  private manifestJson(): string {
+    return JSON.stringify(
+      VISION_TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+    );
   }
 
-  private mcpDir(): string {
-    const dir = join(app.getPath('userData'), 'vision-mcp');
-    mkdirSync(dir, { recursive: true });
-    return dir;
-  }
-
+  /** 物化脚本路径（一行委托：warmEndpoint 与会话回收回归测试共用同一入口）。 */
   private mcpScriptPath(): string {
-    const dir = this.mcpDir();
-    const target = join(dir, 'server.mjs');
-    this.materializeMcpScript();
-    return target;
+    return this.mcp.scriptPath();
   }
 
   /** 预热 MCP 出口（app 启动时调用，vision.enabled 开才生效）：只拉 HTTP
    *  监听 + 物化脚本 —— 保证引擎侧 tools/call 时 endpoint.json 已存在。 */
   async warmEndpoint(): Promise<void> {
     if (!this.settings.get().vision.enabled) return;
-    this.materializeMcpScript();
-    await this.ensureHttp();
-    log.info('vision', 'mcp endpoint warmed', { httpPort: this.httpPort });
-  }
-
-  /** 物化 MCP server 脚本（内容比对后幂等覆写，版本升级自动刷新）。 */
-  private materializeMcpScript(): void {
-    const file = join(this.mcpDir(), 'server.mjs');
-    let stale = true;
-    try {
-      stale = readFileSync(file, 'utf8') !== MCP_SERVER_SCRIPT;
-    } catch {
-      /* 不存在 → 直接写 */
-    }
-    if (stale) writeFileSync(file, MCP_SERVER_SCRIPT, 'utf8');
-  }
-
-  // ------------------------------------------------------------ HTTP 出口
-
-  /** 工具调用 HTTP 出口（lazy 拉起）：脚本转发 tools/call 到这里，统一在主
-   *  进程读图/压缩/调视觉模型；endpoint.json 只放端口，token 经 env 注入脚本。 */
-  private ensureHttp(): Promise<void> {
-    if (this.httpReady) return this.httpReady;
-    this.httpReady = new Promise<void>((resolve, reject) => {
-      const server = createServer((req, res) => {
-        void this.onHttp(req, res).catch((err) => {
-          res.writeHead(500, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
-        });
-      });
-      server.once('error', (err) => {
-        this.httpReady = undefined;
-        reject(err);
-      });
-      server.listen(0, '127.0.0.1', () => {
-        const address = server.address();
-        this.httpPort = typeof address === 'object' && address ? address.port : 0;
-        this.http = server;
-        writeJsonAtomicSync(join(this.mcpDir(), 'endpoint.json'), { port: this.httpPort });
-        log.info('vision', 'vision mcp http exit ready', { port: this.httpPort });
-        resolve();
-      });
-    });
-    return this.httpReady;
-  }
-
-  /** 注册面创建 MCP spec 时顺带预热 HTTP 出口（失败不阻塞 spec 创建，
-   *  引擎首次调用前 warmEndpoint/下次预热会再拉起）。 */
-  private prewarmHttp(): void {
-    void this.ensureHttp().catch((err) =>
-      log.warn('vision', 'vision mcp http prewarm failed', undefined, err),
-    );
-  }
-
-  private async onHttp(
-    req: import('node:http').IncomingMessage,
-    res: import('node:http').ServerResponse,
-  ): Promise<void> {
-    if (req.method !== 'POST' || !req.url?.startsWith('/call')) {
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'not found' }));
-      return;
-    }
-    const auth = req.headers.authorization ?? '';
-    if (auth !== `Bearer ${this.token}`) {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'unauthorized' }));
-      return;
-    }
-    await this.ensureHttp();
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk as Buffer);
-    let body: { sessionId?: string; name?: string; args?: Record<string, unknown> };
-    try {
-      body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as typeof body;
-    } catch {
-      res.writeHead(400, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'invalid json' }));
-      return;
-    }
-    const t0 = Date.now();
-    // 参数容错：个别引擎的 MCP 客户端会把 arguments 双重编码成 JSON 字符串
-    // 传来（对象形态才是 MCP 标准）—— 能解则解，解不开照旧走参数校验报错。
-    let args: Record<string, unknown> = body.args ?? {};
-    if (typeof (args as unknown) === 'string') {
-      try {
-        const parsed: unknown = JSON.parse(args as unknown as string);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
-      } catch {
-        /* 保持原值，dispatchTool 的参数错误会如实反馈给模型 */
-      }
-    }
-    try {
-      const text = await this.dispatchTool(body.name ?? '', args, body.sessionId);
-      log.info('vision', 'mcp tool call', { sessionId: body.sessionId, tool: body.name, ms: Date.now() - t0 });
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ content: [{ type: 'text', text }] }));
-    } catch (err) {
-      // 失败原因必须入日志（摘要级）：历史上只记 tool/ms 不记原因，
-      // 「view_image 总失败」无从排查。
-      log.warn('vision', 'mcp tool call failed', {
-        sessionId: body.sessionId,
-        tool: body.name,
-        ms: Date.now() - t0,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], isError: true }));
-    }
+    this.mcpScriptPath();
+    await this.mcp.ensure();
+    log.info('vision', 'mcp endpoint warmed', { httpPort: this.mcp.port });
   }
 
   /** 校验并返回视觉端点配置（baseUrl/model/key 缺失时抛友好错误）。 */

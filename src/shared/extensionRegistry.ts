@@ -29,8 +29,8 @@ export const MCP_ENGINE_IDS: McpEngineId[] = ['codex', 'kimi', 'omp', 'claude'];
 /** skill 投影目标（omp 暂不开放 —— 聚合引擎无本引擎目录，generic 通道待实测）。 */
 export const SKILL_TARGET_IDS: SkillTargetId[] = ['codex', 'kimi', 'claude', 'opencode', 'generic'];
 
-/** 内置 MCP server 名 —— src/main/{browser,computer}/mcpServerScript.ts 的
- *  MCP_SERVER_NAME 从这里 re-export（单一真源，勿再各自硬编码）。 */
+/** 内置 MCP server 名 —— src/main/infra/mcpServerScript.ts 的三域配置（server 名 /
+ *  状态资源 / 文案）与预生成脚本都从这里取（单一真源，勿再各自硬编码）。 */
 export const BUILTIN_MCP_SERVER_NAMES = {
   browser: 'cyberslots-browser',
   computer: 'cyberslots-computer',

@@ -5,9 +5,9 @@
  * —— run/probeActionSensitive 按用例 stub，审批走真实 requestApproval 通道。
  */
 
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
 
@@ -698,5 +698,62 @@ describe('写动作 settle（回执前有上限 DOM 静默）', () => {
     const r = await svc.execute('s1', 'press_key', { keys: 'Tab' });
     expect(r.isError).toBeUndefined();
     expect(resultText(r)).toContain('已按键 Tab');
+  });
+});
+
+describe('MCP 注册面（委托 McpLoopback，状态所有权唯一）', () => {
+  it('ACP spec 携带会话 id 与已物化脚本；stop 关出口并删 endpoint.json', async () => {
+    const { svc } = harness();
+
+    const [spec] = svc.acpMcpServers('s1');
+    expect(spec!.name).toBe('cyberslots-browser');
+    expect(spec!.args[0]).toMatch(/browser-mcp[/\\]server\.mjs$/);
+    expect(existsSync(spec!.args[0]!)).toBe(true);
+
+    const env = Object.fromEntries(spec!.env.map((e) => [e.name, e.value]));
+    expect(env.CYBERSLOTS_SESSION_ID).toBe('s1');
+    expect(env.CYBERSLOTS_MCP_TOKEN).toMatch(/^[0-9a-f]{32}$/);
+
+    // spec 创建点预热是异步的（fire-and-forget）：等 endpoint.json 落盘再 stop，
+    // 验证出口确实随服务生命周期收口（审计 ②：Browser 与 Computer/Vision 同口径）。
+    const endpoint = join(dirname(spec!.args[0]!), 'endpoint.json');
+    await vi.waitFor(() => expect(existsSync(endpoint)).toBe(true), { timeout: 5_000 });
+
+    await svc.stop();
+    expect(existsSync(endpoint)).toBe(false);
+  });
+});
+
+describe('挂起审批的回收收尾（stop / releaseSession，委托 ApprovalBroker）', () => {
+  it('stop：挂起审批按拒绝收尾并解锁卡片（permission.resolved optionId undefined）', async () => {
+    const { svc, send } = harness();
+    const p = svc.execute('s1', 'click', { uid: 1 });
+    await waitRequests(send, 1);
+    const requestId = requests(send)[0]!.requestId;
+
+    await svc.stop();
+    expect((await p).isError).toBe(true);
+
+    const resolved = send.mock.calls
+      .map((c) => (c[1] as { event?: { type?: string; requestId?: string; optionId?: string } }).event)
+      .filter((e) => e?.type === 'permission.resolved');
+    expect(resolved.map((e) => e?.requestId)).toEqual([requestId]);
+    expect(resolved[0]?.optionId).toBeUndefined();
+  });
+
+  it('releaseSession：只拒该会话的挂起审批，其他会话仍可正常应答', async () => {
+    const { svc, send } = harness();
+    const p1 = svc.execute('s1', 'click', { uid: 1 });
+    await waitRequests(send, 1);
+    const p2 = svc.execute('s2', 'click', { uid: 2 });
+    await waitRequests(send, 2);
+
+    await svc.releaseSession('s1');
+    expect((await p1).isError).toBe(true);
+
+    // 其他会话的挂起未受影响：应答后照常放行执行，不重弹审批卡
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    expect((await p2).isError).toBeUndefined();
+    expect(requests(send).length).toBe(2);
   });
 });

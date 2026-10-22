@@ -34,9 +34,16 @@ import type {
   RaceWorkStage,
   RacerRole,
 } from '@shared/race';
-import { RACE_ROLES, RACER_ROLES, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
+import { RACE_ROLES, RACER_ROLES, isWorkStage, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../engine/automatedPromptGuard';
+import {
+  AUDIT_STALL_FLAG,
+  QUOTA_FLAG,
+  REJECT_ALL_FLAG,
+  classifyChainFailure,
+  shouldRetryTurnError,
+} from './raceChainError';
 import {
   auditPrompt,
   builderPrompt,
@@ -57,6 +64,7 @@ import {
   taskWithSeed,
   withGuard,
 } from './racePrompts';
+import { RaceStatsTracker } from './raceStatsTracker';
 import { L } from '../i18n';
 
 /** Session spawn spec handed to the host. */
@@ -131,15 +139,6 @@ const DEFAULT_MAX_REPAIR = 3;
  *  而不是修复配额。 */
 const MAX_AUDIT_ATTEMPTS = 2;
 
-/** runTurn 拒绝错误里的额度耗尽哨兵：嵌在 message 里传给 runTurnWithRetry
- *  （Error 无自定义字段，避免靠英文文案匹配）。 */
-const QUOTA_FLAG = ' [quotaExhausted]';
-/** 执行者拒绝全部审计意见的哨兵：safe 据此按"待人工介入"处理而不是普通错误。 */
-const REJECT_ALL_FLAG = ' [builderRejectedAll]';
-/** 审计员连续未产出可执行裁决（无 VERDICT 行，或有裁决行但零可修条目）：
- *  safe 据此按"待人工介入"处理而不是普通错误。 */
-const AUDIT_STALL_FLAG = ' [auditStalled]';
-
 export class RaceOrchestrator {
   private readonly groups = new Map<string, RaceGroup>();
   /** 选手阶段链（规划/反驳）存活标记：链活着时单选手重试不代为推进阶段。 */
@@ -157,25 +156,19 @@ export class RaceOrchestrator {
   /** 代际计数：重跑规划（restartPlanning）会 bump，旧阶段链收尾时
    *  发现代际不符 → 静默退出，不报错不推进（防旧链尸变干扰新链）。 */
   private readonly gen = new Map<string, number>();
-  /** 当前阶段**在飞的角色回合**（raceId → 窗口 id → 该回合的运行窗）。
-   *  计时只认这些窗的并集 —— 等用户决策/批注/审核、阶段间隙、故障待处理
-   *  期间没有在飞回合，计时停表（口径见 @shared/race 的 RaceStageStats）。
-   *  仅内存态：重启后无在飞回合，停机时段天然不计。
-   *  用自增窗口 id 而非 sessionId 作键：同一会话的重试/续跑会先后开窗，
-   *  id 唯一可彻底避免键碰撞导致的「窗口关错」。 */
-  private readonly turnWindows = new Map<string, Map<number, { startedAt: number; stage: RaceWorkStage }>>();
-  /** 当前**忙区间**起点（raceId → ms）：本阶段从「无 AI 在跑」进入「AI 在跑」
-   *  的时刻。并集语义的关键 —— 并发窗各自关窗时不能各记一段，必须等最后
-   *  一个窗关闭、用这个统一起点结算（否则双人赛马会少算重叠部分）。 */
-  private readonly busySince = new Map<string, { at: number; stage: RaceWorkStage }>();
-  private windowSeq = 0;
+  /** 赛马计时/用量记账叶子（契约 448：状态所有权唯一）：`g.stageAt` 与
+   *  `g.stats` 的写权只在 tracker，本类不得再直接赋值。 */
+  private readonly tracker: RaceStatsTracker;
 
   constructor(private readonly host: RaceSessionHost, persisted?: RaceGroup[]) {
     for (const g of persisted ?? []) this.groups.set(g.id, g);
-    // 持久化的 stageAt 属于上一进程的计时窗：重启后没有在飞回合（本进程
-    // turnWindows 为空），留着会让界面按「AI 在跑」走针并停不下来。
-    // 口径是「只算 AI 跑的时间」，停机时段与人工处理时段都不计 → 一律清空。
-    for (const g of this.groups.values()) g.stageAt = undefined;
+    this.tracker = new RaceStatsTracker({
+      emit: (raceId, event) => this.host.emit(raceId, event),
+      touch: (g) => this.touch(g),
+    });
+    // 持久化的 stageAt 属于上一进程的计时窗，重启后本进程没有在飞回合 → 一律清空
+    // （口径：只算 AI 跑的时间，停机与人工处理时段都不计）。理由详见 tracker.resetAll。
+    this.tracker.resetAll(this.groups.values());
   }
 
   list(): RaceGroup[] {
@@ -819,8 +812,9 @@ export class RaceOrchestrator {
     if (this.resuming.has(raceId)) return;
     this.resuming.add(raceId);
     // 计时表是内存态：重启后没有在飞回合，停机时段天然不计（口径 = 只算 AI
-    // 在跑）。恢复动作本身也不计时 —— 真正起表的是随后开窗的角色回合。
-    g.stageAt = undefined;
+    // 在跑）。恢复动作本身也不计时 —— 真正起表的是随后开窗的角色回合；清表针
+    // 的细节（在飞窗归窗口自己所有）见 tracker.clearStageClock。
+    this.tracker.clearStageClock(g);
     this.touch(g);
     void this.safe(raceId, async () => {
       switch (g.stage) {
@@ -1512,24 +1506,13 @@ export class RaceOrchestrator {
       try {
         return await this.runTurn(g, sessionId, attempt === 1 ? text : (retryText ?? text), cfg, attempt === 1 ? attachments : undefined, attempt === 1 ? echoMessageId : undefined);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        // 用户主动中止/打断/被主动唤醒（剔除或重跑规划）不自动重试。
-        if (msg.includes('cancelled') || msg.includes('interrupted') || msg.includes('superseded')) throw err;
-        // 自动化输入安全门拦截（等待审批/仍在运行）不是瞬时故障：
-        // 重试只会再次被拦，直接上报，由用户处理审批后手动重跑阶段。
-        if (msg.includes(AUTOMATED_PROMPT_BLOCKED)) throw err;
-        // 额度耗尽不盲目重试：重发必撞同一没额度账号（2026-08 实测 1.5s 内
-        // 重发即再失败）。把复活交给渲染层切号后的 retryRacer 精确补跑。
-        if (this.quotaErr(err)) throw err;
+        // 用户中止/自动化安全门/额度耗尽不自动重试 —— 判据与顺序见 raceChainError
+        // （叶子模块单测锁住顺序，宿主不再内联 includes）。
+        if (!shouldRetryTurnError(err)) throw err;
         if (attempt >= maxAttempts) throw err;
         await new Promise((r) => setTimeout(r, 1500 * attempt));
       }
     }
-  }
-
-  /** 从 runTurn 的拒绝错误里识别额度终态（message 内嵌 quotaExhausted 哨兵）。 */
-  private quotaErr(err: unknown): boolean {
-    return err instanceof Error && err.message.includes(QUOTA_FLAG);
   }
 
   /** Prompt a session and resolve with its transcript once the turn ends.
@@ -1539,7 +1522,7 @@ export class RaceOrchestrator {
     // 归属阶段在此快照：本回合的 token/费用记进**起跑时**所属的阶段，而不是
     // 结算时刻的 `g.stage`（见 recordUsage 注释）。`openTurnWindow` 内部按同一
     // 时刻取值，两处口径一致。
-    const ownerStage = this.isWorkStage(g.stage) ? g.stage : undefined;
+    const ownerStage = isWorkStage(g.stage) ? g.stage : undefined;
     // 计时窗：回合真正发出前后开，任何收尾路径（正常/异常/打断/派发失败）
     // 都必须关窗 —— 漏关会让赛马永远显示「AI 在跑」且用时虚增。
     const closeWindow = this.openTurnWindow(g);
@@ -1549,7 +1532,7 @@ export class RaceOrchestrator {
         off();
         closeWindow();
         // 成败失败都记账 —— 异常收束的回合 token 也真实烧掉了。
-        this.recordUsage(g, cfg.engine, usage, costUsd, ownerStage);
+        this.recordUsage(g, usage, costUsd, ownerStage);
         // 出错/被中止的回合不算产出 —— 阻断阶段推进，交给用户重试。
         if (stopReason === 'error' || stopReason === 'cancelled' || stopReason === 'interrupted') {
           reject(new Error(
@@ -1622,12 +1605,9 @@ export class RaceOrchestrator {
     g.interrupted = false;
     g.error = undefined;
     // 跨阶段时旧阶段的在飞窗口作废（本进程内不该有；防御阶段被外部推走时
-    // 留下永不合拢的窗，让计时虚增）。**忙区间标记必须一并清** —— 只清
-    // turnWindows 会让下一个窗误判成「非首窗」而不记起点、不起表。
-    // 开新阶段时没有 AI 在跑 → stageAt 为空，计时由随后开窗的角色回合起表。
-    this.turnWindows.delete(g.id);
-    this.busySince.delete(g.id);
-    g.stageAt = undefined;
+    // 留下永不合拢的窗，让计时虚增）。开新阶段时没有 AI 在跑 → stageAt 为空，
+    // 计时由随后开窗的角色回合起表（窗口/忙区间清理口径见 tracker.beginStage）。
+    this.tracker.beginStage(g);
     // 执行阶段的「方案已发给哪个会话」标记**随阶段切换作废**：它只在 building
     // 内部区分「首次实施 / 中断恢复」。不清的话，审计打回后再次进入 building
     // （或回炉重跑后再进）会被误判成「已开跑过」而只发「继续」，执行者手里
@@ -1639,158 +1619,20 @@ export class RaceOrchestrator {
 
   // ------------------------------------------------------ stats bookkeeping
 
-  private isWorkStage(stage: RaceStage): stage is RaceWorkStage {
-    return stage !== 'config' && stage !== 'done';
-  }
-
   /** 开一个角色回合运行窗（回合真正发出前调用）。返回关窗句柄。
-   *
-   *  **计时口径**：赛马用时只算 AI 在跑的时间。等用户选策略/写批注/审核、
-   *  阶段间隙、故障待处理（执行者拒绝全部意见、审计未交卷、重试耗尽）
-   *  期间没有在飞回合 → 计时停表。
-   *
-   *  **并集语义**：同阶段多选手并发跑时，重叠的墙钟只算一次（否则双人赛马
-   *  的用时会被算成两倍）。做法是「忙区间」而非逐窗累加：第一个窗开启时
-   *  记下忙区间起点，最后一个窗关闭时才把整段区间结转进 stats。 */
+   *  计时口径（只算 AI 在跑的时间）与并集语义的唯一实现在 tracker.openTurn。 */
   private openTurnWindow(g: RaceGroup): () => void {
-    const stage = g.stage;
-    if (!this.isWorkStage(stage)) return () => undefined;
-    const id = ++this.windowSeq;
-    let windows = this.turnWindows.get(g.id);
-    if (!windows) {
-      windows = new Map();
-      this.turnWindows.set(g.id, windows);
-    }
-    const startedAt = Date.now();
-    windows.set(id, { startedAt, stage });
-    // 首窗开启 = 本阶段从「无 AI 在跑」进入「AI 在跑」：记忙区间起点、置
-    // stageAt 起表并广播（态势条/审计卡的走针据此起停）。并发的后续窗
-    // 不重复记起点，只在同一忙区间里挂靠。
-    if (windows.size === 1) {
-      this.busySince.set(g.id, { at: startedAt, stage });
-      g.stageAt = startedAt;
-      this.touch(g);
-      this.host.emit(g.id, { type: 'race.timer', stageAt: g.stageAt });
-    }
-    let closed = false;
-    return () => {
-      if (closed) return;
-      closed = true;
-      const cur = this.turnWindows.get(g.id);
-      const win = cur?.get(id);
-      if (!cur || !win) return;
-      cur.delete(id);
-      // 还有别的窗在飞 → 忙区间继续，增量等最后一个窗关闭时统一结转。
-      if (cur.size > 0) return;
-      this.turnWindows.delete(g.id);
-      // 忙区间起点在首窗开启时已记（并发窗共用），增量按整段区间结算一次。
-      const busy = this.busySince.get(g.id);
-      this.busySince.delete(g.id);
-      const from = busy?.at ?? win.startedAt;
-      // 增量只落进该忙区间所属阶段的桶（跨阶段兜底：阶段被推走时按窗自己的
-      // 阶段记账，不污染新阶段）。非工作阶段不开窗，无需在此再判。
-      this.bumpStats(g, busy?.stage ?? win.stage, { durationMs: Math.max(0, Date.now() - from) });
-      // 最后一个窗关闭 = 本阶段回到「无 AI 在跑」：停表（stageAt 清空）。
-      g.stageAt = undefined;
-      this.touch(g);
-      this.host.emit(g.id, { type: 'race.timer', stageAt: undefined });
-    };
+    return this.tracker.openTurn(g);
   }
 
-  /** 结算某赛马全部在飞窗口（赛马收官/中止/阶段链整体退场时调用）——
-   *  防止残留窗让「无 AI 在跑」被误判成在跑（stageAt 不落空）。
-   *  并发窗同样只按整段忙区间结算一次（起点取首窗开启时刻）。 */
-  private closeTurnWindows(g: RaceGroup): void {
-    const windows = this.turnWindows.get(g.id);
-    const busy = this.busySince.get(g.id);
-    if (!windows && !busy) return;
-    this.turnWindows.delete(g.id);
-    this.busySince.delete(g.id);
-    const all = windows ? [...windows.values()] : [];
-    const from = busy?.at ?? all.reduce((min, w) => Math.min(min, w.startedAt), Number.POSITIVE_INFINITY);
-    const ms = Number.isFinite(from) ? Math.max(0, Date.now() - from) : 0;
-    // 阶段归属：优先忙区间自己的阶段（正常路径：收尾发生在原阶段内）；
-    // 缺省退回当前阶段，避免把增量丢进非工作阶段。
-    const stage = busy?.stage ?? (this.isWorkStage(g.stage) ? g.stage : all[0]?.stage);
-    if (ms > 0 && stage) this.bumpStats(g, stage, { durationMs: ms });
-    g.stageAt = undefined;
-  }
-
-  /** 结转当前阶段的 AI 用时增量进 stats（阶段切换/收尾时调用）。
-   *  窗口的增量在关窗时已逐笔落账，这里负责：①把还在飞的窗就地结算（收尾
-   *  路径上不该有，防御性兜底）；②确保「已无在飞回合」时 stageAt 落空 ——
-   *  持久化残留值或异常路径漏清都会让界面一直走针。 */
+  /** 结转当前阶段的 AI 用时增量进 stats（阶段切换/收尾时调用）。 */
   private settleStageTimer(g: RaceGroup): void {
-    this.closeTurnWindows(g);
-    if (!this.turnWindows.has(g.id) && g.stageAt !== undefined) g.stageAt = undefined;
+    this.tracker.settleStage(g);
   }
 
-  /** 角色回合 token/费用记账。字符数估算（approx，kimi ACP 降级）不参与统计，
-   *  与主进程用量统计同口径；kimi KAP 通道的真实 usage 照常计入。costUsd
-   *  由 host 按费率表估算（undefined = 未匹配费率，不计）。
-   *
-   *  `stage` = **该回合起跑时所属的阶段**（`runTurn` 派发时快照后传入），不是
-   *  结算时刻的 `g.stage`。**可达路径（实测 B1）**：preJudge 回合在 `judging`
-   *  里飞着，用户点「重跑规划」—— `restartPlanning` 只唤醒选手
-   *  （`pendingTurns` 里没有 preJudge），紧接着 `setStage(g, 'planning')`；
-   *  该回合随后交卷时 `g.stage` 已是 `planning`，按结算时刻判定会把这一百万级
-   *  token 记到 `planning` 头上，而它实际是裁判的预热消耗。起跑快照后记进
-   *  `judging`。（`cancel()` / `overrideAudit()` 会**先唤醒**在途等待，回调里
-   *  直接 `off()` 而不记账 —— 那条路的用量死在唤醒路径上，任何归属规则都到不了。）
-   *
-   *  **本修复的边界（勿扩大解读）**：它只对「回调仍在册」的回合生效。若
-   *  `turn.ended` 到达时该会话已无监听者（上一回合被 stale replay 帧提前交卷、
-   *  `off()` 已摘除订阅，而真回合的 result 几十分钟后才回来），用量在进入本函数
-   *  **之前**就没了 —— race 3781f3cf 的 turn 9 正是这一类：2026-09-29
-   *  21:13:14 → 22:16:50（`durationMs` 3,815,941 / 5770 万上行 / `stopReason:
-   *  background`），同会话 turn 8 的 22ms 空帧在 21:13:13 提前交卷并推进
-   *  `building → auditing`（21:13:15），审计打回 `repairing` 后链失败
-   *  （21:19:22 `stage chain failed`），执行者直到 22:20:33 才被再次派发 ——
-   *  turn 9 的 result 落在 22:16:50 这段**无监听者的空窗**里。统计侧证据：
-   *  `building` = 0 / 0 / ¥0，`repairing` = 60,465,225 恰等于 turn 10 + turn 13
-   *  （9,433,180 + 51,032,045），turn 9 一笔不在。根治那条要靠「stale replay 帧
-   *  不得提前交卷」（RaceManager `isNoOpTurnEnd` + `SETTLE_VERIFY_MS`），不是本函数。
-   *
-   *  传 `undefined` 表示本回合起跑时就不在工作阶段（`isWorkStage` 为假），此时
-   *  回落按**结算时刻**的 `g.stage` 记账 —— 这是刻意保留的兼容分支：宁可把这笔
-   *  用量记在当下这个工作阶段头上，也不让它无声消失（`runTurn` 是唯一调用点，
-   *  恒传 `ownerStage`，故该分支只在「起跑于非工作阶段」时生效）。 */
-  private recordUsage(
-    g: RaceGroup,
-    engine: EngineId,
-    usage?: UsageInfo,
-    costUsd?: number,
-    stage?: RaceWorkStage,
-  ): void {
-    if (!usage || usage.approx) return;
-    const target = stage ?? (this.isWorkStage(g.stage) ? g.stage : undefined);
-    if (!target) return;
-    const inputTokens = usage.inputTokens ?? 0;
-    const outputTokens = usage.outputTokens ?? 0;
-    const cachedTokens = Math.min(usage.cachedInputTokens ?? 0, inputTokens);
-    if (!inputTokens && !outputTokens) return;
-    this.bumpStats(g, target, { inputTokens, outputTokens, cachedTokens, costUsd });
-  }
-
-  /** 往某阶段的累计桶加增量，随后持久化并推 race.stats。 */
-  private bumpStats(
-    g: RaceGroup,
-    stage: RaceWorkStage,
-    delta: { durationMs?: number; inputTokens?: number; outputTokens?: number; cachedTokens?: number; costUsd?: number },
-  ): void {
-    const prev = g.stats?.[stage] ?? { durationMs: 0, inputTokens: 0, outputTokens: 0 };
-    g.stats = {
-      ...g.stats,
-      [stage]: {
-        durationMs: prev.durationMs + (delta.durationMs ?? 0),
-        inputTokens: prev.inputTokens + (delta.inputTokens ?? 0),
-        outputTokens: prev.outputTokens + (delta.outputTokens ?? 0),
-        cachedTokens: (prev.cachedTokens ?? 0) + (delta.cachedTokens ?? 0),
-        costUsd: (prev.costUsd ?? 0) + (delta.costUsd ?? 0),
-      },
-    };
-    this.touch(g);
-    this.host.emit(g.id, { type: 'race.stats', stats: g.stats });
+  /** 角色回合 token/费用记账（归属阶段/approx/缓存 clamp 口径见 tracker.recordUsage）。 */
+  private recordUsage(g: RaceGroup, usage?: UsageInfo, costUsd?: number, stage?: RaceWorkStage): void {
+    this.tracker.recordUsage(g, usage, costUsd, stage);
   }
 
   private touch(g: RaceGroup): void {
@@ -1817,10 +1659,13 @@ export class RaceOrchestrator {
       }
       this.chainActive.delete(raceId); // 链已死 —— 单选手重试成功后可代为推进
       const message = err instanceof Error ? err.message : String(err);
-      // 被主动打断（撤回决策/重跑规划/剔除唤醒）不是错误，不弹横幅。
+      // 被主动打断（撤回决策/重跑规划/剔除唤醒）不是错误，不弹横幅。只有
+      // superseded 是静默语义；cancelled/interrupted 是引擎侧回合异常收束，
+      // 链已死 → 仍须留横幅给出「重试当前阶段」入口（口径见 raceChainError 头注）。
       if (message.includes('superseded')) return;
+      const kind = classifyChainFailure(err);
       // 执行者拒绝全部审计意见 → 按"待人工介入"记录，而不是普通阶段失败。
-      if (message.includes(REJECT_ALL_FLAG)) {
+      if (kind === 'builder-rejected-all') {
         log.warn('race', 'repair stopped for manual review', { raceId }, err);
         this.host.emit(raceId, {
           type: 'race.error',
@@ -1839,7 +1684,7 @@ export class RaceOrchestrator {
       // 药丸、宿主归档拦截）把这场已停摆的赛马当成「仍在审计」，既无「继续」入口，
       // 进度条还在脉动
       // （2026-10-04 用户报障：赛马实际中断，总控台仍显示审计中）。
-      if (message.includes(AUDIT_STALL_FLAG)) {
+      if (kind === 'audit-stalled') {
         const text = message.replace(AUDIT_STALL_FLAG, '').trim();
         log.warn('race', 'audit stalled for manual review', { raceId }, err);
         const g = this.groups.get(raceId);
@@ -1853,18 +1698,17 @@ export class RaceOrchestrator {
       }
       log.error('race', 'stage chain failed', { raceId }, err);
       const g = this.groups.get(raceId);
+      // 自动发送门拦截：落库/上屏前剥掉哨兵与内部会话 UUID（它们是程序协议，
+      // 出现在横幅里像故障）。判定用分类结果，不再重复 includes。
+      const blocked = kind === 'automated-blocked';
       if (g) {
         g.interrupted = true;
-        // 自动发送门拦截：落库/上屏前剥掉哨兵与内部会话 UUID（它们是程序协议，
-        // 出现在横幅里像故障；判定仍用上面的原始 message）。
-        g.error = message.includes(AUTOMATED_PROMPT_BLOCKED)
-          ? automatedPromptBlockedDisplayText(message)
-          : message;
+        g.error = blocked ? automatedPromptBlockedDisplayText(message) : message;
         this.touch(g);
       }
       this.host.emit(raceId, {
         type: 'race.error',
-        message: message.includes(AUTOMATED_PROMPT_BLOCKED) ? automatedPromptBlockedDisplayText(message) : message,
+        message: blocked ? automatedPromptBlockedDisplayText(message) : message,
       });
     }
   }

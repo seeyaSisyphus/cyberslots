@@ -5,90 +5,15 @@
  * 角色消息历史（后续 race.messages 单独按需拉取）、权限配置等。
  */
 
-import type { RaceGroup, RaceRole, RaceStage } from '@shared/race';
+import type { RaceGroup, RaceRole } from '@shared/race';
 import { RACE_ROLES, preJudgeFailed, raceAwaitingDecision } from '@shared/race';
+import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from '@shared/remote';
-import { truncateOneLine } from '@shared/text';
 import type { UnifiedMessage } from '@shared/types';
 
 import type { SessionManager } from '../engine/SessionManager';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
-
-const STAGE_ORDER: readonly RaceStage[] = [
-  'config',
-  'planning',
-  'rebuttal',
-  'judging',
-  'building',
-  'auditing',
-  'repairing',
-  'done',
-];
-
-/** 角色在当前实际阶段是否处于工作态（与桌面 RacePitWall 同口径）。 */
-function roleActive(g: RaceGroup, role: RaceRole): boolean {
-  if (g.stage === 'planning' || g.stage === 'rebuttal') {
-    if (role !== 'racerA' && role !== 'racerB' && role !== 'racerC') return false;
-    return !g.eliminated?.includes(role);
-  }
-  if (g.stage === 'judging') {
-    if (role === 'preJudge') {
-      return !!g.preJudgeMode && g.preJudgeMode !== 'off' && !g.preJudgeSettled && !g.preJudgeRecommendation && !g.adopt;
-    }
-    if (role === 'judge') return !!g.adopt && !g.finalPlan;
-    return false;
-  }
-  if (g.stage === 'building') return role === 'builder';
-  if (g.stage === 'auditing') return role === 'auditor';
-  // 修复回环：执行者修 + 审计员随后重审，二者都算环节相关角色（与桌面
-  // RaceView 修复阶段同时呈现执行者/审计两栏同口径）。此前只认 builder，
-  // 会让「修复中调整审计员」在手机端角色行被标成非活跃。
-  if (g.stage === 'repairing') return role === 'builder' || role === 'auditor';
-  return false;
-}
-
-/** 角色当前阶段产物是否已落盘（与桌面 RacePitWall 同口径）。 */
-function roleFinished(g: RaceGroup, role: RaceRole): boolean {
-  // 赛后回看：只要该角色真实跑过（有会话）就按冲线显示，避免选手等
-  // 阶段产物判定在 done 阶段落到 false，手机端 lane 卡误显示「等待中」。
-  if (g.stage === 'done') return !!g.sessions[role] && !(role === 'preJudge' && preJudgeFailed(g));
-  const art = g.artifacts ?? {};
-  switch (role) {
-    case 'racerA':
-      return g.stage === 'planning' ? !!art.planA : g.stage === 'rebuttal' ? !!art.rebuttalA : false;
-    case 'racerB':
-      return g.stage === 'planning' ? !!art.planB : g.stage === 'rebuttal' ? !!art.rebuttalB : false;
-    case 'racerC':
-      return g.stage === 'planning' ? !!art.planC : g.stage === 'rebuttal' ? !!art.rebuttalC : false;
-    case 'judge':
-      return !!g.finalPlan;
-    case 'preJudge':
-      // 降级收场（失败）不算冲线 —— 由 roleView.failed 承载停止态。
-      return !preJudgeFailed(g) && (g.preJudgeSettled === true || !!g.preJudgeRecommendation || !!g.adopt);
-    case 'builder': {
-      if (g.stage === 'repairing') return false;
-      return STAGE_ORDER.indexOf(g.stage) > STAGE_ORDER.indexOf('building');
-    }
-    case 'auditor':
-      return !!g.audit;
-    default:
-      return false;
-  }
-}
-
-/** 最新活动摘要：与桌面 RacePitWall.latestChipActivity 同口径（截 60 字）。 */
-function latestRaceActivity(messages: readonly UnifiedMessage[]): string | undefined {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (!m) continue;
-    if (m.kind === 'tool_call') return `⚙ ${m.toolName ?? m.title}`;
-    if (m.kind === 'text' && m.text.trim()) return truncateOneLine(m.text, 60);
-    if (m.kind === 'thinking' && m.text.trim()) return `💭 ${truncateOneLine(m.text, 48)}`;
-    if (m.kind === 'user' && m.text.trim()) return `↑ ${truncateOneLine(m.text, 48)}`;
-  }
-  return undefined;
-}
 
 function roleTokens(messages: readonly UnifiedMessage[]): { inputTokens?: number; outputTokens?: number } {
   let input: number | undefined;
@@ -108,9 +33,11 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
   const tokens = roleTokens(messages);
   return {
     status: meta?.status,
-    activity: latestRaceActivity(messages),
-    finished: roleFinished(g, role),
-    active: roleActive(g, role),
+    // 态势判据一律走 @shared/raceRoleState（与桌面 RacePitWall/RaceStatusPill
+    // 同源）：done 恒冲线、在飞工具补「…」都只在那里定义一次。
+    activity: raceLatestActivity(messages) ?? undefined,
+    finished: raceRoleFinished(g, role, g.stage),
+    active: raceRoleActive(g, role, g.stage),
     failed: role === 'preJudge' && preJudgeFailed(g) ? true : undefined,
     ...tokens,
   };

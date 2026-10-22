@@ -45,7 +45,6 @@ const CLAUDE_PROJECTS = process.env.CS_CLAUDE_PROJECTS || path.join(HOME, '.clau
 const args = new Set(process.argv.slice(2));
 const APPLY = args.has('--apply');
 const ALLOW_RUNNING = args.has('--allow-running');
-const VERBOSE = args.has('--verbose');
 const dayArgIdx = process.argv.indexOf('--day');
 const DAY_FILTER = dayArgIdx >= 0 ? process.argv[dayArgIdx + 1] : undefined;
 
@@ -63,10 +62,6 @@ function readJson(file, fallback) {
 function dayKey(ts) {
   const d = new Date(ts);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-function dayStart(day) {
-  const [y, m, d] = day.split('-').map(Number);
-  return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
 }
 function tokenOf(u) {
   return (u?.inputTokens ?? u?.input ?? 0) + (u?.outputTokens ?? u?.output ?? 0);
@@ -164,7 +159,7 @@ try {
     const root = path.join(CLAUDE_PROJECTS, proj);
     if (fs.statSync(root).isDirectory()) walkProject(root, root);
   }
-} catch (e) {
+} catch {
   console.error('无法读取 Claude transcript 目录：' + CLAUDE_PROJECTS);
   process.exit(1);
 }
@@ -263,8 +258,8 @@ for (const [src, file] of Object.entries(ledgerFiles)) {
 // ---------------------------------------------------------------- scaling
 
 function scaleInt(n, factor) { return Math.max(0, Math.round(n * factor)); }
-function scaleRow(row, factor, target) {
-  // target 只在需要精确配平的 row 上提供；返回实际 allocation，便于最后一行校准。
+function scaleRow(row, factor) {
+  // 返回实际 allocation，便于最后一行校准。
   if (row.src === 'message') {
     const u = row.obj.usage;
     const newInput = scaleInt(u.inputTokens || 0, factor);

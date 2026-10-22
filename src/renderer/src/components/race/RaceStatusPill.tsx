@@ -4,15 +4,25 @@
  *
  * 与 RaceToggle 的关系：RaceToggle 仍是工具栏里的常驻入口；本组件只在
  * 「当前会话有未完成赛马」时额外提供阶段级态势与成员网格下钻。
- * 数据源/状态判定复用 RacePitWall 的纯函数，保证赛马页内外同一口径。
+ * 数据源/状态判定复用 `@shared/raceRoleState` 的纯函数（与赛马页、主进程远程
+ * 投影同一真源），保证赛马页内外同一口径。
  */
 
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
 
 import type { RaceGroup, RaceRole } from '@shared/race';
-import { raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
-import type { RaceArtifactSelection, SessionMeta, SessionStatus, UnifiedMessage } from '@shared/types';
+import { preJudgeFailed, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
+import { raceMemberStatus } from '@shared/raceMemberStatus';
+import {
+  raceLatestActivity,
+  racePitRolesForStage,
+  raceRoleActive,
+  raceRoleConfigOf,
+  raceRoleFinished,
+} from '@shared/raceRoleState';
+import { racesForSession } from '@shared/raceSelect';
+import type { RaceArtifactSelection, SessionMeta, UnifiedMessage } from '@shared/types';
 
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -24,21 +34,13 @@ import { RaceHorse } from '../RaceHorse';
 import { Tip } from '../Tip';
 import { fmtElapsed } from '@shared/format';
 import ArtifactZoom from './ArtifactZoom';
-import {
-  latestChipActivity,
-  pitRolesForStage,
-  raceRoleActive,
-  raceRoleFinished,
-  roleConfigOf,
-  type RaceChipStatus,
-} from './RacePitWall';
+import type { RaceChipStatus } from './RacePitWall';
 export type RacePillTone = 'running' | 'attention' | 'error' | 'done';
 
-/** 与 RaceToggle 同口径：属于当前会话（宿主或任一角色会话）的赛马。 */
+/** 与 RaceToggle 同口径：属于当前会话（宿主或任一角色会话）的赛马。
+ *  判据已收口到 `@shared/raceSelect`（手机端 SessionPage 同源），本地名保留给既有调用方。 */
 export function racesForComposer(races: readonly RaceGroup[], sessionId: string): RaceGroup[] {
-  return races
-    .filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId))
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  return racesForSession(races, sessionId);
 }
 
 /** 取最近一场「未完成且已越过 config」的赛马；没有则 undefined。
@@ -129,23 +131,23 @@ export function pillShortActionKeyForRace(race: RaceGroup, tone: RacePillTone): 
   return undefined;
 }
 
-const BUSY_STATUSES: ReadonlySet<SessionStatus> = new Set(['starting', 'running', 'awaiting']);
-
-/** 成员 chip / 弹层行的状态：与 RacePitWall 同一判定口径。 */
+/** 成员 chip / 弹层行的状态：与 RacePitWall 同一判定口径。
+ *  判定链已收口到 `@shared/raceMemberStatus`（手机端同源）—— 桌面此前缺
+ *  「初审降级 → 停止」分支，失败初审在 rail 里显示等待、泳道却显示已停止。 */
 export function pillMemberStatus(
   race: RaceGroup,
   role: RaceRole,
   meta: SessionMeta | undefined,
   sessionId: string | undefined,
 ): RaceChipStatus {
-  const finished = raceRoleFinished(race, role, race.stage, race.stage);
-  if (finished) return 'finished';
-  const active = raceRoleActive(race, role, race.stage);
-  if (!active) return 'waiting';
-  if (!sessionId) return 'waiting';
-  if (race.interrupted) return 'stopped';
-  if (meta === undefined || BUSY_STATUSES.has(meta.status)) return 'running';
-  return 'stopped';
+  return raceMemberStatus({
+    finished: raceRoleFinished(race, role, race.stage, race.stage),
+    failed: role === 'preJudge' && preJudgeFailed(race),
+    active: raceRoleActive(race, role, race.stage),
+    hasSession: !!sessionId,
+    status: meta?.status,
+    interrupted: race.interrupted,
+  });
 }
 
 /** pill 活动行：当前阶段角色中，最新一条非 turn_end 消息的摘要。 */
@@ -166,7 +168,7 @@ export function pillActivityForRace(
       if (m && (m.kind === 'user' || m.kind === 'text' || m.kind === 'thinking' || m.kind === 'tool_call')) {
         if (m.createdAt > bestAt) {
           bestAt = m.createdAt;
-          best = latestChipActivity(messages);
+          best = raceLatestActivity(messages);
         }
         break;
       }
@@ -397,7 +399,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       : titleKey === 'raceStatusRunning' || titleKey === 'raceStatusInterrupted'
       ? t(titleKey, { stage: t(raceStageKey(race.stage, Boolean(race.roles?.racerC))) })
       : t(titleKey);
-  const roles = pitRolesForStage(race, race.stage);
+  const roles = racePitRolesForStage(race, race.stage);
   // 走针口径 = **本阶段累积的 AI 运行时间**（不是「本次运行窗」）。
   // 2026-09-30 用户报障：「中断后继续的赛马，rail 里的时间就是继续后的时间，合理吗？」
   // 旧实现只显示 `now - stageAt`（当前这一段连续运行窗），而 `resume` 会清 stageAt
@@ -418,7 +420,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       sessionId: roleSessionId,
       meta,
       status: pillMemberStatus(race, role, meta, roleSessionId),
-      activity: latestChipActivity(roleSessionId ? ui[roleSessionId]?.messages : undefined),
+      activity: raceLatestActivity(roleSessionId ? ui[roleSessionId]?.messages : undefined),
     };
   });
   const goRace = (): void => {
@@ -579,7 +581,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
           ) : (
             <div className="space-y-1">
               {memberRows.map((m) => {
-                const cfg = roleConfigOf(race, m.role);
+                const cfg = raceRoleConfigOf(race.roles, m.role);
                 return (
                   <div
                     key={m.role}

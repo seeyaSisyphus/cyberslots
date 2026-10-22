@@ -94,6 +94,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/check-reuse.mjs', '--selftest'],
   },
+  'ui:selftest': {
+    label: '界面约定静态守卫自检（U1 原生 title / U2 原生控件 / U3 原生弹窗 / U4 下伸部裁剪）',
+    cmd: process.execPath,
+    args: ['scripts/ui-guard.mjs', '--selftest'],
+  },
+  'agents-md:selftest': {
+    label: '契约索引门禁自检（编号重复 / 悬空引用 / 索引漂移 / 基线保真）',
+    cmd: process.execPath,
+    args: ['scripts/agents-md.mjs', 'check', '--selftest'],
+  },
   'arch-budget:selftest': {
     label: '架构体量棘轮自检（分支/语句/字节预算 · 历史账本只减不增 · 路径归一 · 空扫描拒绝）',
     cmd: process.execPath,
@@ -123,6 +133,26 @@ const GATES = {
     label: '测试执行分级策略自检（契约 417）',
     cmd: process.execPath,
     args: ['scripts/test-policy-guard.mjs', '--selftest'],
+  },
+  // pre-commit 钩子正文守卫：`.git/hooks` 不进版本库，钩子正文的唯一真源是
+  // scripts/install-hooks.mjs 的 HOOK_BODY。不守它的话，往钩子里塞 typecheck /
+  // 全量测试只是一次「字符串编辑」，评审里看不出来，开发者随后就会永久 --no-verify。
+  'precommit:guard': {
+    label: 'pre-commit 钩子正文守卫（唯一命令 = staged lint，禁用重门禁）',
+    cmd: process.execPath,
+    args: ['scripts/precommit-guard.mjs'],
+  },
+  'precommit:selftest': {
+    label: 'pre-commit 钩子正文守卫自检（塞 typecheck / 塞 --init / 去 --staged / 去 exec / 去 MARKER）',
+    cmd: process.execPath,
+    args: ['scripts/precommit-guard.mjs', '--selftest'],
+  },
+  // 调度器自身的自检也必须是门禁：否则「门禁编排写错」这件事没有任何门禁在守
+  // （孤儿 selftest 的根因就是「自检写了但没人跑」）。
+  'gates:selftest': {
+    label: '门禁调度器自检（DAG 语义 / CI 口径 / selftest 可达性）',
+    cmd: process.execPath,
+    args: ['scripts/run-gates.mjs', '--selftest'],
   },
   test: {
     label: '全量单测',
@@ -173,12 +203,17 @@ const AGGREGATES = {
     'notes:selftest',
     'hooks:selftest',
     'reuse:selftest',
+    'ui:selftest',
     'arch-budget:selftest',
+    'agents-md:selftest',
     'airspace:selftest',
     'airspace:allowlist',
     'scope:selftest',
     'test-policy',
     'test-policy:selftest',
+    'precommit:guard',
+    'precommit:selftest',
+    'gates:selftest',
     'wfcard:probe',
   ],
   'ci-behavior': ['test'],
@@ -369,6 +404,61 @@ function cmdList() {
   }
 }
 
+// -------------------------------------------------- selftest 可达性（派生式）
+
+/**
+ * 从 package.json 的 `typecheck:web` 链上取出被 node 直接启动的守卫脚本。
+ *
+ * 为什么派生而不是维护一张名单：名单必然漂移 —— 新增一个守卫却忘了给它接
+ * selftest 门禁，正是本判据要拦的「孤儿自检」（ui-guard / agents-md 就这样长期
+ * 只有真实门禁、没有自检门禁）。链路是 npm script，只有 `&&` 串联（`;` / `|`
+ * 会吞退出码，本仓不允许），逐段取 `node <script>.mjs` 即可。
+ */
+function typecheckWebGuardScripts() {
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  const cmd = pkg?.scripts?.['typecheck:web'];
+  if (typeof cmd !== 'string') throw new Error('package.json 缺少 scripts["typecheck:web"]');
+  const scripts = [];
+  for (const segment of cmd.split('&&')) {
+    const tokens = segment.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length < 2) continue;
+    if (tokens[0] !== 'node' && !/\/node$/u.test(tokens[0])) continue;
+    const script = tokens[1];
+    if (!script.endsWith('.mjs')) continue;
+    if (!scripts.includes(script)) scripts.push(script);
+  }
+  return scripts;
+}
+
+/** 守卫是否支持 --selftest（读源码判定，不维护能力名单）；脚本不存在返回 null。 */
+function guardSelftestCapability(script) {
+  const abs = join(ROOT, script);
+  if (!existsSync(abs)) return null;
+  return readFileSync(abs, 'utf8').includes('--selftest');
+}
+
+/** 某守卫对应的 selftest 门禁名（args 同时含该脚本与 --selftest）；无则 null。 */
+function selftestGateFor(gateTable, script) {
+  for (const [name, gate] of Object.entries(gateTable)) {
+    const args = gate.args ?? [];
+    if (args.includes(script) && args.includes('--selftest')) return name;
+  }
+  return null;
+}
+
+/**
+ * 纯函数：给定门禁表与聚合列表，返回「有 --selftest 能力却没接 selftest 门禁」的守卫。
+ *
+ * 反例自检直接复用本函数（把聚合列表摘掉一条再求值），所以它必须对真实声明返回空、
+ * 对摘除后的声明报出该守卫 —— 判据与声明同源，不会退化成恒真/恒假的摆设（契约 205）。
+ */
+function missingSelftestWiring(gateTable, aggregateList, guardScripts) {
+  return guardScripts.filter((script) => {
+    const gate = selftestGateFor(gateTable, script);
+    return !gate || !aggregateList.includes(gate);
+  });
+}
+
 /** 合成反例自检：证明 DAG 语义（分层、硬依赖、成环、闭包校验）真的生效。 */
 function cmdSelftest() {
   const problems = [];
@@ -492,6 +582,67 @@ function cmdSelftest() {
     }
     if (!detectsScopeGate(AGGREGATES['ci-static'])) {
       problems.push('[selftest] 检测器对真实聚合报未接线（判据与声明脱节）');
+    }
+  }
+
+  // 10) ★ selftest 可达性：`typecheck:web` 链上每个支持 --selftest 的守卫，都必须在
+  //     ci-static 里有对应的 selftest 门禁。孤儿自检 =「自检写了但没人跑」，门禁瞎了
+  //     也不会有人知道（契约 205）。守卫集合从 package.json 派生：新增守卫不接门禁
+  //     就会当场变红，无需维护第二份名单。
+  {
+    let guards = [];
+    try {
+      guards = typecheckWebGuardScripts();
+    } catch (err) {
+      problems.push(`[selftest] 无法从 package.json 派生 typecheck:web 守卫链：${err.message}`);
+    }
+    if (!guards.length) problems.push('[selftest] typecheck:web 链上未派生到任何守卫脚本（扫描面为空）');
+    const capable = [];
+    for (const script of guards) {
+      const cap = guardSelftestCapability(script);
+      if (cap === null) problems.push(`[selftest] typecheck:web 链上的守卫不存在：${script}`);
+      else if (cap) capable.push(script);
+    }
+    if (!capable.length) problems.push('[selftest] typecheck:web 链上没有任何支持 --selftest 的守卫（扫描面为空）');
+    const ciStatic = AGGREGATES['ci-static'] ?? [];
+    const missing = missingSelftestWiring(GATES, ciStatic, capable);
+    if (missing.length) {
+      problems.push(
+        `[selftest] 以下守卫支持 --selftest 但未接进 ci-static 的 selftest 门禁：${missing.join(', ')}`,
+      );
+    }
+    // 反例自检（可失败性）：摘掉 ui:selftest 后同一判据必须报出 ui-guard.mjs。
+    // 门禁名由 args 反查（不写死门禁名），摘除后列表长度必须真的变短。
+    const uiGate = selftestGateFor(GATES, 'scripts/ui-guard.mjs');
+    if (!uiGate) {
+      problems.push('[selftest] ui-guard 没有对应的 selftest 门禁（反例样本缺失）');
+    } else {
+      const pruned = ciStatic.filter((g) => g !== uiGate);
+      if (pruned.length === ciStatic.length) {
+        problems.push(`[selftest] 反例构造失败：${uiGate} 不在 ci-static 里（摘除后长度未变）`);
+      }
+      if (!missingSelftestWiring(GATES, pruned, ['scripts/ui-guard.mjs']).includes('scripts/ui-guard.mjs')) {
+        problems.push(`[selftest] 反例未被检出：摘掉 ${uiGate} 后可达性判据仍报已接线`);
+      }
+    }
+    // 反方向：所有 selftest 门禁都必须指向磁盘上真实存在的脚本（防「声明了假接线」）。
+    for (const [name, gate] of Object.entries(GATES)) {
+      const args = gate.args ?? [];
+      if (!args.includes('--selftest')) continue;
+      const script = args.find((a) => String(a).endsWith('.mjs'));
+      if (!script || !existsSync(join(ROOT, script))) {
+        problems.push(`[selftest] 门禁 ${name} 的 --selftest 指向的脚本不存在：${script}`);
+      }
+    }
+  }
+
+  // 11) 调度器自身自检与 pre-commit 正文守卫必须接进 ci-static —— 这两类门禁守的是
+  //     「门禁编排」与「钩子正文」，不接进静态 lane 就等于没人跑（契约 344）。
+  {
+    const ciStatic = AGGREGATES['ci-static'] ?? [];
+    for (const name of ['gates:selftest', 'precommit:guard', 'precommit:selftest']) {
+      if (!GATES[name]) problems.push(`[selftest] 门禁 ${name} 未声明`);
+      else if (!ciStatic.includes(name)) problems.push(`[selftest] ${name} 未接进 ci-static`);
     }
   }
 

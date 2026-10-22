@@ -31,7 +31,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 
 const HOME = process.env.HOME || os.homedir();
 const USER_DATA = process.env.CYBER_SLOTS_USER_DATA || path.join(HOME, '.config', 'CyberSlots');
@@ -79,22 +78,6 @@ function dayStart(day) {
 
 function fmt(n) {
   return Math.round(n).toLocaleString('en-US');
-}
-
-function walkFiles(dir, out = [], depth = 0) {
-  if (depth > 8) return out;
-  let entries;
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const ent of entries) {
-    const p = path.join(dir, ent.name);
-    if (ent.isDirectory()) walkFiles(p, out, depth + 1);
-    else out.push(p);
-  }
-  return out;
 }
 
 /** DSH 会话 id → session.v4.jsonl.zstd 路径。 */
@@ -184,7 +167,6 @@ function parseDshSession(sessionId) {
     } catch {
       continue;
     }
-    const time = typeof ev.time === 'number' ? ev.time : typeof ev.seq === 'number' ? undefined : undefined;
     if (typeof ev.time === 'number') {
       result.firstTime = Math.min(result.firstTime, ev.time);
       result.lastTime = Math.max(result.lastTime, ev.time);

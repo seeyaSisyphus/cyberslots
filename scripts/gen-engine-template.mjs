@@ -1,667 +1,301 @@
 #!/usr/bin/env node
 /**
- * 引擎脚手架生成器 (Engine Template Generator)
- * 
- * 用途：降低新引擎接入成本，自动生成标准化的适配器骨架
- * 运行：node scripts/gen-engine-template.mjs <engineName>
- * 
- * 产出结构:
- * src/main/engine/<lowercase-name>/
- *   ├── <PascalCase>Adapter.ts      # 适配器骨架
- *   ├── resolve<PascalCase>.ts       # 注册逻辑
- *   ├── <PascalCase>Adapter.test.ts  # 桩测试用例矩阵
- *   └── README.md                    # 接入检查清单
+ * 引擎脚手架生成器（Engine Template Generator）
+ *
+ * 用途：降低新引擎接入成本 —— 生成一个**类型可编译**的适配器骨架，把
+ * 「接入新引擎」的起点从「抄一个适配器再改」降到「填空 TODO」。
+ *
+ * 用法：
+ *   node scripts/gen-engine-template.mjs <EngineName> [--out <dir>]
+ *
+ * 产出（默认）：src/main/engine/<id>/<Pascal>Adapter.ts
+ *   · 仓库根由 import.meta.url 推导，不写死任何机器绝对路径；
+ *   · --out <dir>：写到指定目录（不存在则创建；**已存在一律拒绝**，避免覆盖手写实现）；
+ *   · 相对导入按 out 目录深度计算，生成物落到仓库外也能解析到 EngineAdapter / killTree / logger；
+ *   · 生成物只依赖 @shared 类型、EngineAdapter 接缝、killTree 与 logger，
+ *     不 import electron / SessionManager / 任何具体引擎适配器。
+ *
+ * 纪律：本文件是纯字符串模板（只引 node 内置模块）。改模板后必须跑：
+ *   node --check scripts/gen-engine-template.mjs
+ *   npx vitest run test/genEngineTemplate.test.ts
  */
 
-import { writeFileSync, readFileSync } from 'fs';
-import { join } from 'path';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const BASE_DIR = '/home/user/ai-agent/cyberslots/src/main/engine';
-const SHARED_TYPES = '/home/user/ai-agent/cyberslots/src/shared/types.ts';
+/** 仓库根：本脚本位于 scripts/，上一级即仓库根。 */
+const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const ENGINE_DIR = join(REPO_ROOT, 'src', 'main', 'engine');
+const ADAPTER_PATH = join(ENGINE_DIR, 'EngineAdapter');
+const KILL_TREE_PATH = join(ENGINE_DIR, 'killTree');
+const LOGGER_PATH = join(REPO_ROOT, 'src', 'main', 'log', 'logger');
 
-// Parse command line args
-const args = process.argv.slice(2);
-if (args.length < 1) {
-  console.error('Usage: node scripts/gen-engine-template.mjs <EngineName>');
-  console.error('Example: node scripts/gen-engine-template.mjs MyEngine');
-  process.exit(1);
-}
+const USAGE = `用法：node scripts/gen-engine-template.mjs <EngineName> [--out <dir>]
 
-const engineName = args[0];
-const engineId = engineName.toLowerCase().replace(/[^a-z0-9]/g, '');
-const adapterName = `${engineName}Adapter`;
-const capitalize = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  <EngineName>   引擎名（如 MyEngine / my-engine；结尾的 Adapter 会被去掉，避免 XAdapterAdapter）
+  --out <dir>    输出目录（默认 src/main/engine/<id>/）；目录已存在时拒绝覆盖
 
-console.log(`🏗️  Generating template for ${adapterName}...`);
-console.log(`   Engine ID: ${engineId}`);
+示例：
+  node scripts/gen-engine-template.mjs MyEngine
+  node scripts/gen-engine-template.mjs MyEngine --out /tmp/myengine
+`;
 
-// Read shared types to extract capability definitions
-const sharedTypesContent = readFileSync(SHARED_TYPES, 'utf-8');
+main();
 
-// Extract capability interfaces from shared types
-const capabilities = extractCapabilities(sharedTypesContent);
-
-// Generate files
-generateAdapterSkeleton(engineId, adapterName, capabilities);
-generateResolveFile(engineId, adapterName);
-generateTestSkeleton(engineId, adapterName, capabilities);
-generateReadme(engineName, engineId, capabilities);
-
-console.log(`✅ Generated ${adapterName} skeleton`);
-console.log(`\nNext steps:`);
-console.log(`  1. Review generated files in src/main/engine/${engineId}/`);
-console.log(`  2. Implement protocol translation logic`);
-console.log(`  3. Run: npm run test:${engineId}`);
-console.log(`  4. Update docs/features/new-engine-integration.md`);
-
-function extractCapabilities(typesContent) {
-  // Find all capability-related type/interface definitions
-  const capabilities = [];
-  
-  const interfaceMatches = typesContent.matchAll(/export (interface|type) (\w+)(?:<[^]>+>)?\s*{([^}]+)}/g);
-  
-  for (const match of interfaceMatches) {
-    const interfaceName = match[2];
-    const methods = match[3].trim();
-    
-    // Filter for capability interfaces
-    if (['EngineEvent', 'EngineAdapter', 'UsageInfo'].includes(interfaceName)) continue;
-    
-    // Extract method names
-    const methodNames = methods
-      .split('\n')
-      .map(l => l.trim())
-      .filter(l => l && !l.startsWith('//'))
-      .map(l => l.match(/^(\w+)\??\(/)?.[1])
-      .filter(Boolean);
-    
-    capabilities.push({
-      name: interfaceName,
-      methods: methodNames,
-      isCapability: true,
-    });
+function main() {
+  let parsed;
+  try {
+    parsed = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`✗ ${err.message}\n\n${USAGE}`);
+    process.exitCode = 1;
+    return;
   }
-  
-  return capabilities.filter(c => c.methods.length > 0).slice(0, 10); // Limit to first 10
+  if (parsed.help) {
+    process.stdout.write(USAGE);
+    return;
+  }
+  if (!parsed.engineName) {
+    process.stderr.write(USAGE);
+    process.exitCode = 1;
+    return;
+  }
+
+  let base;
+  try {
+    base = toPascalBase(parsed.engineName);
+  } catch (err) {
+    process.stderr.write(`✗ ${err.message}\n\n${USAGE}`);
+    process.exitCode = 1;
+    return;
+  }
+  const engineId = base.toLowerCase();
+  const adapterName = `${base}Adapter`;
+  const outDir = parsed.out ? resolve(process.cwd(), parsed.out) : join(ENGINE_DIR, engineId);
+
+  if (existsSync(outDir)) {
+    process.stderr.write(
+      `✗ 输出目录已存在，拒绝覆盖：${displayPath(outDir)}\n` +
+        '  如需重新生成，请先手动移走该目录（生成器不删除、不覆盖任何既有文件）。\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  let source;
+  try {
+    source = buildAdapterSource({
+      base,
+      engineId,
+      adapterImport: toImportPath(outDir, ADAPTER_PATH),
+      killTreeImport: toImportPath(outDir, KILL_TREE_PATH),
+      loggerImport: toImportPath(outDir, LOGGER_PATH),
+    });
+  } catch (err) {
+    process.stderr.write(`✗ ${err.message}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  mkdirSync(outDir, { recursive: true });
+  const filePath = join(outDir, `${adapterName}.ts`);
+  writeFileSync(filePath, source, 'utf-8');
+
+  process.stdout.write(`✅ 已生成 ${displayPath(filePath)}\n`);
+  process.stdout.write('   下一步：清零骨架里的 TODO，并补该引擎的定向单测。\n');
 }
 
-function generateAdapterSkeleton(engineId, adapterName, capabilities) {
-  const content = `/**
- * ${adapterName} — Protocol adapter for ${capitalize(engineId)} engine.
+/**
+ * 解析命令行参数。
+ * 只认一个位置参数（引擎名）与 --out；未知参数直接报错，避免静默忽略拼写错误。
+ */
+function parseArgs(argv) {
+  const parsed = { engineName: '', out: '', help: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      parsed.help = true;
+      return parsed;
+    }
+    if (arg === '--out') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('-')) throw new Error('--out 需要一个目录参数');
+      parsed.out = value;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--out=')) {
+      const value = arg.slice('--out='.length);
+      if (!value) throw new Error('--out 需要一个目录参数');
+      parsed.out = value;
+      continue;
+    }
+    if (arg.startsWith('-')) throw new Error(`未知参数：${arg}`);
+    if (parsed.engineName) throw new Error(`只接受一个引擎名，多余参数：${arg}`);
+    parsed.engineName = arg;
+  }
+  return parsed;
+}
+
+/**
+ * 引擎名 → PascalCase 基名。
+ * 结尾的 Adapter 会被去掉：输入 MyEngineAdapter 生成 MyEngineAdapter.ts（而不是
+ * MyEngineAdapterAdapter.ts），类名与文件名保持一致。
+ */
+function toPascalBase(engineName) {
+  const parts = String(engineName)
+    .split(/[^A-Za-z0-9]+/u)
+    .filter(Boolean);
+  if (parts.length === 0) throw new Error(`无法从引擎名推导标识：${engineName}`);
+  let base = parts.map((part) => part.charAt(0).toUpperCase() + part.slice(1)).join('');
+  base = base.replace(/Adapter$/u, '');
+  if (!base) throw new Error(`引擎名去掉 Adapter 后为空：${engineName}`);
+  if (!/^[A-Za-z][A-Za-z0-9]*$/u.test(base)) {
+    throw new Error(`引擎名只能包含字母、数字与分隔符（- _ . 空格）：${engineName}`);
+  }
+  return base;
+}
+
+/** 相对导入路径（posix 分隔）；out 在仓库外时同样成立。 */
+function toImportPath(fromDir, targetNoExt) {
+  const rel = relative(fromDir, targetNoExt);
+  if (isAbsolute(rel)) {
+    throw new Error(`输出目录与仓库不在同一盘符，无法生成相对导入：${displayPath(fromDir)}`);
+  }
+  const spec = rel.split(sep).join('/');
+  return spec.startsWith('.') ? spec : `./${spec}`;
+}
+
+/** 报告用路径：仓库内显示相对路径，仓库外保留绝对路径。 */
+function displayPath(absPath) {
+  const rel = relative(REPO_ROOT, absPath).split(sep).join('/');
+  return rel && !rel.startsWith('..') ? rel : absPath;
+}
+
+/** 生成适配器骨架源码（纯字符串模板，所有路径在生成期算好）。 */
+function buildAdapterSource({ base, engineId, adapterImport, killTreeImport, loggerImport }) {
+  const adapterName = `${base}Adapter`;
+  return `/**
+ * ${adapterName} — ${base} 引擎适配器骨架（由 scripts/gen-engine-template.mjs 生成）。
  *
- * ## Responsibilities
- * 1. Spawn/connect to ${engineId} CLI or RPC endpoint
- * 2. Translate ${engineId} wire events → \`EngineEvent\` (shared)
- * 3. Project user actions → ${engineId} protocol commands
+ * 接入前先读 docs/agents/engine.md 与 engine-onboard 技能。生成物只是**类型可编译**的
+ * 起点：所有 TODO 都必须在接入完成前清零；未实现的成员保持显式抛错，不要静默 no-op，
+ * 否则 SessionManager 会把失败当成功。
  *
- * ## Protocol Documentation
- * TODO: Replace with actual ${engineId} documentation URL
- * - Wire format: JSON-RPC 2.0 / WebSocket / Stdio?
- * - Event names: ${engineId} specific event naming convention
- * - Error codes: Native error taxonomy
- *
- * ## Implementation Checklist
- * [ ] start(): Connect and authenticate
- * [ ] prompt(): Send user message, await turn completion
- * [ ] cancel(): Interrupt active turn
- * [ ] dispose(): Clean up resources (kill process/close connection)
- * 
- * [Optional capabilities - implement only if supported]
- * [ ] fork(): Session fork for sidechat
- * [ ] compact(): Context compression
- * [ ] setGoal()/controlGoal(): Goal control surface
- * [ ] steer(): In-flight turn guidance
- * [ ] nativeSlashCommand: Native slash command support
- * 
- * ## Testing Strategy
- * 1. Unit tests: Protocol codec layer (isolated from network)
- * 2. Integration tests: Real ${engineId} process with fixtures
- * 3. Replay tests: Recorded sessions → wire frame comparison
- * 
- * See: docs/workflows/ai-development-guidelines.md for AI collaboration rules
+ * 分层约束：
+ *  · 构造签名 (opts, emit) 与既有适配器一致：opts 由 SessionManager 装配时下发，
+ *    emit 是唯一事件出口；
+ *  · 引擎 wire 帧一律归一为 @shared/types 的 EngineEvent 后经 emit 下发；
+ *  · 进程生命周期统一走 killTree 的 killEngineTree + awaitEngineTreeExit（跨平台树杀：
+ *    热重启必须等旧进程死透，否则旧进程持有的状态文件锁会让新进程启动即败）；
+ *  · 日志只走 src/main/log/logger 的 log，禁止直接用 console 表达程序行为。
  */
 
-import { EngineAdapter, EngineEventSink, EngineEvent } from '../EngineAdapter';
-import type { TurnEndData, PermissionMode, UsageInfo } from '@shared/types';
+import type { ChildProcess } from "node:child_process";
 
-interface ${adapterName}Config {
-  /** Configuration options passed by SessionManager */
+import type { EngineEvent } from "@shared/types";
+import type { PermissionMode } from "@shared/types";
+
+import type { EngineAdapter, EngineEventSink } from "${adapterImport}";
+import { awaitEngineTreeExit, killEngineTree } from "${killTreeImport}";
+import { log } from "${loggerImport}";
+
+/** 构造参数：由 SessionManager 装配适配器时下发。 */
+export interface ${base}Options {
+  /** 会话工作目录。 */
   cwd?: string;
+  /** 额外环境变量（可能含凭据：只传递，不落日志）。 */
   env?: Record<string, string>;
+  /** 握手/单回合的兜底超时（ms）。 */
   timeoutMs?: number;
 }
 
+const SCOPE = "engine.${engineId}";
+
+/**
+ * 引擎 wire 帧 → 共享 EngineEvent 的归一入口。
+ * TODO: 按 ${base} 协议实现；未知帧忽略或记 debug 日志，不要把异常抛进事件循环。
+ */
+export function decode${base}Event(raw: unknown): EngineEvent {
+  void raw;
+  throw new Error("TODO: decode${base}Event() 未实现");
+}
+
 export class ${adapterName} implements EngineAdapter {
-  private config: ${adapterName}Config;
-  private eventSink: EngineEventSink;
-  private childProcess?: any; // TODO: Replace with actual process handle type
-  private sessionId?: string;
-  
-  constructor(config: ${adapterName}Config, eventSink: EngineEventSink) {
-    this.config = config;
-    this.eventSink = eventSink;
+  private readonly opts: ${base}Options;
+  private readonly emit: EngineEventSink;
+  private child: ChildProcess | null = null;
+
+  constructor(opts: ${base}Options, emit: EngineEventSink) {
+    this.opts = opts;
+    this.emit = emit;
   }
-  
-  /**
-   * Step 1: Spawn/connect to ${engineId}
-   * Must return valid engineSessionId (UUID format)
-   */
+
+  /** 传输层收到一帧后调用：归一为 EngineEvent 再下发。 */
+  handleWireFrame(raw: unknown): void {
+    this.emit(decode${base}Event(raw));
+  }
+
   async start(): Promise<{ engineSessionId: string }> {
-    // TODO: Implement connection logic
-    // - Spawn CLI process OR connect to RPC endpoint
-    // - Perform authentication handshake
-    // - Initialize session state
-    
-    const sessionId = crypto.randomUUID();
-    this.sessionId = sessionId;
-    
-    // Emit initialization event
-    this.eventSink({
-      kind: 'init',
-      data: { sessionId },
-    });
-    
-    return { engineSessionId: sessionId };
+    // TODO: 拉起/连接 ${base} 并完成握手，返回引擎侧会话 id。
+    // 事件形状统一为 { type: "..." }（见 @shared/types 的 EngineEvent 联合）：
+    //   this.emit({ type: "session.status", status: "idle" });
+    log.info(SCOPE, "start 尚未实现", { cwd: this.opts.cwd });
+    throw new Error("TODO: ${adapterName}.start() 未实现");
   }
-  
-  /**
-   * Step 2: Send user prompt
-   * Resolves when turn completes (turn_end event received)
-   */
-  async prompt(
-    text: string, 
-    attachments?: string[], 
-    effort?: string
-  ): Promise<void> {
-    // TODO: Implement prompt sending logic
-    // - Serialize prompt to ${engineId} wire format
-    // - Attach attachments (image paths, file references)
-    // - Register turn callback for turn_end event
-    // - Await resolution
-    
-    return new Promise((resolve, reject) => {
-      // Example structure:
-      /*
-      const payload = {
-        type: 'prompt',
-        text,
-        attachments,
-        ...(effort ? { effort } : {}),
-      };
-      
-      this.sendMessage(payload);
-      
-      this.registerTurnHandler((event) => {
-        if (event.kind === 'turn_end') {
-          resolve();
-        }
-      });
-      */
-      
-      reject(new Error('TODO: Implement prompt()'));
-    });
+
+  async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
+    // TODO: 把 text/attachments/effort 编码为 ${base} wire 帧；回合结束再 resolve。
+    void text;
+    void attachments;
+    void effort;
+    throw new Error("TODO: ${adapterName}.prompt() 未实现");
   }
-  
-  /**
-   * Interrupt active turn (soft cancel)
-   */
+
   async cancel(): Promise<void> {
-    // TODO: Implement cancellation logic
-    // - Send interrupt signal to ${engineId}
-    // - Wait for graceful shutdown
-    // - Emit interruption event
-    
-    throw new Error('TODO: Implement cancel()');
+    // TODO: 发送中断帧；无在途回合时必须是 no-op（不要 reject）。
+    throw new Error("TODO: ${adapterName}.cancel() 未实现");
   }
-  
-  /**
-   * Cleanup: Kill process, close connections, release resources
-   */
+
+  async setModel(modelId: string): Promise<void> {
+    // TODO: 模型 id 映射到 ${base} 的模型标识；不支持的模型应原样报错。
+    void modelId;
+    throw new Error("TODO: ${adapterName}.setModel() 未实现");
+  }
+
+  async setMode(mode: PermissionMode): Promise<void> {
+    // TODO: 权限档映射到 ${base} 原生枚举；单枚举引擎要记住权限档，
+    // 退出计划模式时恢复断言，不要把权限档覆写为手动。
+    void mode;
+    throw new Error("TODO: ${adapterName}.setMode() 未实现");
+  }
+
+  async setPlanMode(active: boolean): Promise<void> {
+    // TODO: 计划模式是独立开关（与 setMode 的权限轴正交）。
+    void active;
+    throw new Error("TODO: ${adapterName}.setPlanMode() 未实现");
+  }
+
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // TODO: 回答权限/提问请求；迟到或未知 requestId 静默忽略（不能抛）。
+    void requestId;
+    void optionId;
+    void note;
+    throw new Error("TODO: ${adapterName}.answerPermission() 未实现");
+  }
+
   async dispose(): Promise<void> {
-    if (this.childProcess) {
-      // Windows: taskkill /f /pid <pid>
-      // POSIX: kill -TERM <pid>
-      this.childProcess.kill('SIGTERM');
-      this.childProcess = undefined;
+    // 进程生命周期统一走 killTree：killEngineTree 只派单，awaitEngineTreeExit 等死透；
+    // 热重启链路（dispose → 立即重 spawn）必须串行等旧进程退出。
+    const child = this.child;
+    this.child = null;
+    if (child) {
+      killEngineTree(child);
+      await awaitEngineTreeExit(child);
     }
-    
-    this.sessionId = undefined;
-  }
-  
-  /* ==================== OPTIONAL CAPABILITIES ==================== */
-  /* Uncomment and implement only if supported by ${engineId}           */
-  
-  /*
-  fork?(): Promise<{ engineSessionId: string } | null> {
-    // Check if ${engineId} supports native session fork
-    // If no: return null (fallback to history replay)
-    // If yes: create forked thread/session
-    
-    return Promise.resolve(null);
-  }
-  
-  compact?(): Promise<void> {
-    // Invoke ${engineId} context compression API
-    // Map to COMPACT_STARTED → COMPACT_COMPLETED flow
-    throw new Error('Not implemented');
-  }
-  
-  setGoal?(objective: string): Promise<void> {
-    // Set goal for ${engineId} (if supports codex-style goals)
-    throw new Error('Not implemented');
-  }
-  
-  setMode?(mode: PermissionMode): Promise<void> {
-    // Update permission mode (restricted/authorised/safe)
-    throw new Error('Not implemented');
-  }
-  
-  snapshotInFlightUsage?(): InFlightUsageSnapshot | null {
-    // Return current turn usage snapshot (input/output tokens)
-    // Used for checkpoint/recovery on crash
-    return null;
-  }
-  
-  takeBackgroundUsage?(): UsageInfo | undefined {
-    // Consume background usage (subagents, async jobs)
-    // Returns accumulated usage, clears internal ledger
-    return undefined;
-  }
-  
-  cancelSubagent?(subagentId: string): Promise<boolean> {
-    // Cancel running subagent by ID
-    // Returns true if cancelled, false if not found
-    return Promise.resolve(false);
-  }
-  
-  listSubagents?(): Promise<Array<{ id: string }>> {
-    // List all active subagents in current session
-    return Promise.resolve([]);
-  }
-  
-  readSubagentTranscript?(ref: { subagentId?: string }): Promise<any> {
-    // Fallback transcript reader (file-based preferred)
-    return Promise.resolve({ entries: [] });
-  }
-  */
-  
-  /* ==================== PRIVATE HELPERS ==================== */
-  
-  private sendMessage(payload: unknown): void {
-    // TODO: Implement wire protocol serialization
-    // - Convert payload to ${engineId} format
-    // - Write to stdout pipe or send via WebSocket
-    // - Buffer for reliability checks
-    
-    console.log('[${adapterName}] Sending:', JSON.stringify(payload));
-  }
-  
-  private registerTurnHandler(callback: (event: EngineEvent) => void): void {
-    // TODO: Register event listener for turn lifecycle
-    // This should be called internally when start() establishes connection
-    
-    // Example:
-    // this.process.on('message', (msg) => {
-    //   const event = this.decodeWireMessage(msg);
-    //   callback(event);
-    // });
-  }
-  
-  private decodeWireMessage(raw: unknown): EngineEvent {
-    // TODO: Transform ${engineId} wire format → canonical EngineEvent
-    // Key mappings:
-    // - Message type → event kind (text_delta, tool_call, etc.)
-    // - Error codes → provider field
-    // - Token counts → usage fields
-    
-    throw new Error('TODO: Implement wire decoding');
+    log.info(SCOPE, "dispose 完成");
   }
 }
 `;
-
-  writeFileSync(
-    join(BASE_DIR, engineId, `${adapterName}.ts`),
-    content,
-    'utf-8'
-  );
-}
-
-function generateResolveFile(engineId, adapterName) {
-  const content = `/**
- * Resolve ${capitalize(engineId)} engine registration
- * 
- * This file exports the adapter factory function required by
- * SessionManager to instantiate adapters on demand.
- */
-
-import { ${adapterName} } from './${adapterName}Adapter';
-
-/**
- * Factory function signature expected by SessionManager
- */
-export function resolve${adapterName}(
-  config: { cwd?: string; env?: Record<string, string> },
-  eventSink: (event: any) => void,
-): any {
-  return new ${adapterName}(config, eventSink);
-}
-
-/**
- * Optional: Add engine-specific validation hooks
- */
-export async function validate${adapterName}Installation(): Promise<void> {
-  // TODO: Verify ${engineId} CLI is installed and accessible
-  // Examples:
-  // - Check binary exists in PATH
-  // - Verify version meets minimum requirement
-  // - Test basic command execution
-  
-  try {
-    const result = await spawn('${engineId}', ['--version']);
-    console.log('[${adapterName}] Installed version:', result.stdout);
-  } catch (err) {
-    throw new Error(
-      '${engineId} CLI not found. Install from: https://example.com/install'
-    );
-  }
-}
-
-/**
- * Optional: Version compatibility matrix
- */
-export const SUPPORTED_VERSIONS = {
-  min: '1.0.0',
-  max: '2.0.0',
-  recommended: '1.5.0',
-};
-`;
-
-  writeFileSync(
-    join(BASE_DIR, engineId, `resolve${adapterName}.ts`),
-    content,
-    'utf-8'
-  );
-}
-
-function generateTestSkeleton(engineId, adapterName, capabilities) {
-  const content = `/**
- * Tests for ${adapterName}
- * 
- * Coverage targets:
- * - Protocol codec layer: >80%
- * - Integration tests (real process): ≥5 per capability
- * - Snapshot tests (replay mode): 1 scenario per capability
- */
-
-import { ${adapterName} } from './${adapterName}Adapter';
-import { validate${adapterName}Installation } from './resolve${adapterName}';
-
-describe('${adapterName}', () => {
-  let adapter: ${adapterName};
-  let eventSink: jest.Mock;
-  
-  beforeEach(() => {
-    eventSink = jest.fn();
-    adapter = new ${adapterName}({}, eventSink);
-  });
-  
-  afterEach(() => {
-    adapter.dispose();
-  });
-  
-  describe('start()', () => {
-    it('spawns ${engineId} process and returns sessionId', async () => {
-      const result = await adapter.start();
-      
-      expect(result.engineSessionId).toMatch(/[0-9a-f]{8}-.../);
-      expect(eventSink).toHaveBeenCalledWith({
-        kind: 'init',
-        data: { sessionId: result.engineSessionId },
-      });
-    });
-    
-    it('throws if ${engineId} not installed', async () => {
-      // Mock invalid configuration
-      const badAdapter = new ${adapterName}({ cwd: '/nonexistent' }, eventSink);
-      await expect(badAdapter.start()).rejects.toThrow();
-    });
-  });
-  
-  describe('prompt()', () => {
-    it('resolves when turn completes', async () => {
-      // TODO: Add fixture for ${engineId} response
-      await expect(adapter.prompt('Hello')).resolves.toBeUndefined();
-    });
-    
-    it('includes attachments in payload', async () => {
-      // Mock attachment handling
-      const attachments = ['/path/to/image.png'];
-      await expect(adapter.prompt('Describe image', attachments)).resolves.toBeUndefined();
-    });
-    
-    it('applies effort parameter if supported', async () => {
-      // Check if ${engineId} supports effort/thinking depth
-      await expect(adapter.prompt('Task', [], 'high')).resolves.toBeUndefined();
-    });
-  });
-  
-  describe('cancel()', () => {
-    it('interrupts active turn gracefully', async () => {
-      // Start turn, then cancel mid-execution
-      await expect(adapter.cancel()).resolves.toBeUndefined();
-    });
-    
-    it('emits interruption event', async () => {
-      // Verify event sink receives interrupt signal
-      await adapter.cancel();
-      expect(eventSink).toHaveBeenCalledWith(
-        expect.objectContaining({ kind: 'turn_interrupted' })
-      );
-    });
-  });
-  
-  /* ==================== CAPABILITY TESTS ==================== */
-  /* Uncomment for capabilities you plan to support               */
-  
-  /*
-  describe('fork()', () => {
-    it('returns null if not supported', async () => {
-      const result = await adapter.fork?.();
-      expect(result).toBeNull();
-    });
-    
-    it('creates forked session if supported', async () => {
-      // Skip if fork not supported
-      if (!adapter.fork) return;
-      
-      const result = await adapter.fork();
-      expect(result).toBeDefined();
-      expect(result.engineSessionId).not.toBe(adapter.sessionId);
-    });
-  });
-  
-  describe('compact()', () => {
-    it.skip('compresses context window if supported', async () => {
-      // Skip until implementation added
-    });
-  });
-  
-  describe('setGoal()', () => {
-    it.skip('sets goal object if supported', async () => {
-      // Skip until implementation added
-    });
-  });
-  */
-  
-  /* ==================== INSTALLATION VALIDATION ==================== */
-  
-  describe('validate${capitalize(engineId)}Installation()', () => {
-    it('passes when ${engineId} is installed', async () => {
-      // This test will fail locally if ${engineId} not installed
-      // CI should have ${engineId} pre-installed
-      await expect(validate${adapterName}Installation()).resolves.not.toThrow();
-    });
-    
-    it('throws informative error when not installed', async () => {
-      // Mock PATH to exclude ${engineId}
-      const originalPath = process.env.PATH;
-      process.env.PATH = '/empty';
-      
-      try {
-        await validate${adapterName}Installation();
-        fail('Should have thrown');
-      } catch (err) {
-        expect(err.message).toContain('${engineId} CLI not found');
-      } finally {
-        process.env.PATH = originalPath;
-      }
-    });
-  });
-});
-`;
-
-  writeFileSync(
-    join(BASE_DIR, engineId, `${adapterName}.test.ts`),
-    content,
-    'utf-8'
-  );
-}
-
-function generateReadme(engineName, engineId, capabilities) {
-  const content = `# ${engineName} Engine Integration Guide
-
-## Overview
-
-This directory contains the ${adapterName} adapter for integrating ${capitalize(engineName)} into CyberSlots.
-
-## Quick Start
-
-### 1. Prerequisites
-- ${engineName} CLI installed (>= ${getMinVersion(engineId)})
-- Node.js >= 18
-- macOS / Linux / Windows (WSL2)
-
-### 2. Installation Verification
-```bash
-${engineName} --version
-```
-
-### 3. Development Setup
-```bash
-cd src/main/engine/${engineId}
-npm install  # Install dependencies
-npm test     # Run adapter tests
-```
-
-## Architecture
-
-```
-┌─────────────────┐         ┌──────────────────┐
-│ SessionManager  │ ─────▶  | ${adapterName}      |
-│ (main process)  │         │   Adapter        |
-└─────────────────┘         └────────┬─────────┘
-                                     │
-                              Wire Protocol
-                                     ▼
-                          ┌──────────────────┐
-                          │  ${engineName} CLI     │
-                          │  / RPC Endpoint  │
-                          └──────────────────┘
-```
-
-## Supported Capabilities
-
-Based on shared capability matrix:
-
-| Capability | Status | Notes |
-|------------|--------|-------|
-| Core (start/prompt/cancel) | ✅ Required | Implement in v1 |
-| Fork | ⚠️ Optional | Sidechat support |
-| Compact | ⚠️ Optional | Context compression |
-| Goal Control | ⚠️ Optional | Codex-style goals |
-| Steering | ⚠️ Optional | In-flight guidance |
-| Native Slash Commands | ⚠️ Optional | /command routing |
-| Subagent Management | ⚠️ Optional | Swarm mode |
-
-**Target:** Core capabilities only for v1 MVP
-
-## Protocol Reference
-
-See: [${engineName} Documentation](https://example.com/docs)
-
-### Events
-- \`turn/start\`: New turn begins
-- \`text/delta\`: Model output fragment
-- \`tool_call\`: Tool invocation
-- \`turn/end\`: Turn completion
-
-### Errors
-- \`provider\`: LLM-side errors (rate limit, model unavailable)
-- \`network\`: Connection failures
-- \`protocol\`: Wire format errors
-
-## Testing Strategy
-
-### Unit Tests
-- Protocol codec layer (isolated)
-- Event decoding logic
-- Payload serialization
-
-### Integration Tests
-- Real ${engineName} process spawning
-- Fixture-based turn replay
-- Error injection scenarios
-
-### Snapshot Tests
-- Record: \`CS_SNAPSHOT=record node scripts/run-tests.ts\`
-- Replay: \`CS_SNAPSHOT=replay node scripts/run-tests.ts\`
-
-## Troubleshooting
-
-### Common Issues
-
-**Issue:** "spawn ${engineName} ENOENT"
-- **Fix:** Ensure ${engineName} is in PATH: \`export PATH=$PATH:/path/to/${engineName}\`
-
-**Issue:** "Protocol error: Unknown event type X"
-- **Fix:** Update \`decodeWireMessage()\` to handle new event types
-
-**Issue:** "Turn never completes (timeout)"
-- **Fix:** Check ${engineName} logs for hang points
-- Increase timeout in SessionManager config
-
-## Next Steps
-
-1. [ ] Complete core capability implementations (start/prompt/cancel/dispose)
-2. [ ] Add protocol codec unit tests
-3. [ ] Create integration test fixtures
-4. [ ] Document ${engineName} version compatibility
-5. [ ] Update AGENTS.md → docs/agents/engine.md capability matrix
-
-## Related Documents
-
-- [AGENTS.md](../../../AGENTS.md) — Overall architecture
-- [docs/agents/engine.md](../../../docs/agents/engine.md) — Engine adapter rules
-- [docs/workflows/ai-development-guidelines.md](../../../docs/workflows/ai-development-guidelines.md) — AI collaboration rules
-
----
-*Template generated by scripts/gen-engine-template.mjs*
-`;
-
-  writeFileSync(
-    join(BASE_DIR, engineId, 'README.md'),
-    content,
-    'utf-8'
-  );
-}
-
-function getMinVersion(engineId) {
-  const versions = {
-    codex: '0.1.0',
-    omp: '18.0.0',
-    claude: '4.0.0',
-    kimi: '1.0.0',
-    opencode: '2.0.0',
-  };
-  return versions[engineId] || '1.0.0';
 }

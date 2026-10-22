@@ -15,6 +15,7 @@ import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, workspaceFileRefs, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
+import { racesForSession } from '@shared/raceSelect';
 import { engineDisplayLabel, planModeSupported, type EngineId } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { Lightbox } from '../components/Lightbox';
@@ -493,10 +494,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const liveActingNow = !!(liveActivity?.browser?.acting || liveActivity?.computer?.acting);
   const livePillLinger = useLinger(liveActingNow, LIVE_PILL_LINGER_MS);
   const showLivePill = liveCapable && livePillLinger;
-  const sessionRaces = useMemo(
-    () => (races ?? []).filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId)).sort((a, b) => b.updatedAt - a.updatedAt),
-    [races, sessionId],
-  );
+  // 归属过滤收口到 @shared/raceSelect（桌面 RaceStatusPill 同源）：宿主会话
+  // 或任一角色会话都归属，按 updatedAt 降序。
+  const sessionRaces = useMemo(() => racesForSession(races ?? [], sessionId), [races, sessionId]);
   const unfinishedRace = useMemo(
     () => sessionRaces.find((r) => r.stage !== 'done' && r.stage !== 'config'),
     [sessionRaces],

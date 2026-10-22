@@ -26,6 +26,7 @@ import type {
 } from '../rpc/protocol';
 import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
+import { raceMemberStatus, type RaceMemberStatus } from '@shared/raceMemberStatus';
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import { rpcErrorMessage } from '../rpc/errors';
 export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
@@ -158,11 +159,14 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
   const asRole = list.find((r) => Object.values(r.sessions).includes(sessionId));
   if (asRole) return asRole;
 
-  // 3. 若最近一场赛马是意外终结（明确未交付 delivered === false），依然保留展示供回看排查
-  const undelivered = list
-    .filter((r) => isTerminalStage(r.stage) && r.delivered === false)
+  // 3. 若最近一场赛马是「需要人工决策」的终态（修复预算耗尽未交付），依然保留
+  //    展示供回看排查。判据必须走 raceTerminalNeedsAttention（契约 250）：
+  //    用户中止（aborted）同样是 delivered === false，裸判据会把「自己停的」
+  //    误报成「需要处理」，点进去却没有任何动作。
+  const needsAttention = list
+    .filter((r) => raceTerminalNeedsAttention(r))
     .sort((a, b) => b.updatedAt - a.updatedAt);
-  if (undelivered.length > 0) return undelivered[0];
+  if (needsAttention.length > 0) return needsAttention[0];
 
   // 4. 赛马完成后：宿主会话保留最近一场已产出最终方案的赛马，作为「最终方案」栏目展示供用户查看
   const doneWithPlan = list
@@ -228,18 +232,23 @@ export function mobileMemberDotStyle(status: 'stopped' | 'waiting'): CSSProperti
   };
 }
 
+/** 成员状态：判定链收口到 `@shared/raceMemberStatus`（与桌面 `pillMemberStatus`
+ *  同源）。`failed`（AI 初审降级）先于 `!active` 判 → 停止态而非等待态。
+ *  `interrupted` = 整场被应用重启打断：在飞成员必须收敛为停止态，否则手机端
+ *  会一直显示「运行中」（桌面 rail 早已按同一判据停表，此处补齐投影入参）。 */
 export function mobileMemberStatus(
   view: RemoteRaceRoleView | undefined,
   hasSession: boolean,
-): 'running' | 'finished' | 'stopped' | 'waiting' {
-  if (view?.finished) return 'finished';
-  if (view?.failed) return 'stopped';
-  if (!view?.active) return 'waiting';
-  if (!hasSession) return 'waiting';
-  if (view.status === undefined || view.status === 'starting' || view.status === 'running' || view.status === 'awaiting') {
-    return 'running';
-  }
-  return 'stopped';
+  interrupted?: boolean,
+): RaceMemberStatus {
+  return raceMemberStatus({
+    finished: view?.finished ?? false,
+    failed: view?.failed,
+    active: view?.active ?? false,
+    hasSession,
+    status: view?.status,
+    interrupted,
+  });
 }
 
 /** 首页会话卡的赛马状态提示（与桌面侧栏 RowIndicator 同口径）：
@@ -664,7 +673,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
-                const status = mobileMemberStatus(view, hasSession);
+                const status = mobileMemberStatus(view, hasSession, race.interrupted);
                 const statusText =
                   status === 'finished'
                     ? `${t('racePillFinished')} 🏁`

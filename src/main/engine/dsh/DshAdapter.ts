@@ -76,6 +76,7 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancel
 import { TurnUsageAccumulator } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { withDeadline } from '../../util/async';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
@@ -3567,23 +3568,6 @@ const DSH_COMPACT_TIMEOUT_MS = 600_000;
 /** 目标全文相对已显示前缀的新增后缀；目标不是前缀（对不上）时返回 ''。 */
 function suffixOf(full: string, shown: string): string {
   return full.length > shown.length && full.startsWith(shown) ? full.slice(shown.length) : '';
-}
-
-/** 给 Promise 加硬性 deadline：超时执行 onTimeout 生成错误并拒绝，防止调用方永久挂起。 */
-function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(onTimeout()), ms);
-    p.then(
-      (v) => {
-        clearTimeout(timer);
-        resolve(v);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      },
-    );
-  });
 }
 
 /** 工具种类按名兜底（0.1.2 起无 view.kind 词表可透传）。 */

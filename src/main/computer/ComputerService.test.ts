@@ -740,11 +740,18 @@ describe('HTTP 调用审计（X-Cyberslots-Client）', () => {
     const warn = log.warn as ReturnType<typeof vi.fn>;
     warn.mockClear();
 
-    await (svc as unknown as { ensureHttp(): Promise<void> }).ensureHttp();
+    // 出口状态（token/端口/endpoint.json）归 McpLoopback 持有（服务侧已无
+    // http/httpPort/token 字段）：经其公开面取端口与 token，onCall 走真实
+    // ComputerService.execute —— 本用例是「真实生产路径」的审计守卫。
+    const mcp = (svc as unknown as {
+      mcp: { ensure(): Promise<void>; port: number; manifestEnv(sid: string): Record<string, string> };
+    }).mcp;
+    await mcp.ensure();
     try {
-      const port = (svc as unknown as { httpPort: number }).httpPort;
-      const token = (svc as unknown as { token: string }).token;
+      const port = mcp.port;
+      const token = mcp.manifestEnv('s1').CYBERSLOTS_MCP_TOKEN;
       expect(port).toBeGreaterThan(0);
+      expect(token).toMatch(/^[0-9a-f]{32}$/);
 
       const call = (headers: Record<string, string>) =>
         fetch(`http://127.0.0.1:${port}/call`, {
@@ -889,5 +896,39 @@ describe('前台坐标空间（tree-first：默认 screen，shot 需显式声明
     const r = await svc.execute('s1', 'scroll', { x: 500, y: 300, delta: -120, space: 'shot' });
     expect(r.isError).toBeUndefined();
     expect(hostCall).toHaveBeenCalledWith('scroll', { x: 500, y: 300, delta: -120 });
+  });
+});
+
+describe('挂起审批的回收收尾（stop / releaseSession，委托 ApprovalBroker）', () => {
+  it('stop：挂起审批按拒绝收尾并解锁卡片（permission.resolved optionId undefined）', async () => {
+    const { svc, send } = harness();
+    const p = svc.execute('s1', 'click', { id: 1 });
+    await waitRequests(send, 1);
+    const requestId = requests(send)[0]!.requestId;
+
+    await svc.stop();
+    expect((await p).isError).toBe(true);
+
+    const resolved = send.mock.calls
+      .map((c) => (c[1] as { event?: { type?: string; requestId?: string; optionId?: string } }).event)
+      .filter((e) => e?.type === 'permission.resolved');
+    expect(resolved.map((e) => e?.requestId)).toEqual([requestId]);
+    expect(resolved[0]?.optionId).toBeUndefined();
+  });
+
+  it('releaseSession：只拒该会话的挂起审批，其他会话仍可正常应答', async () => {
+    const { svc, send } = harness();
+    const p1 = svc.execute('s1', 'click', { id: 1 });
+    await waitRequests(send, 1);
+    const p2 = svc.execute('s2', 'click', { id: 2 });
+    await waitRequests(send, 2);
+
+    await svc.releaseSession('s1');
+    expect((await p1).isError).toBe(true);
+
+    // 其他会话的挂起未受影响：应答后照常放行执行，不重弹审批卡
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    expect((await p2).isError).toBeUndefined();
+    expect(requests(send).length).toBe(2);
   });
 });

@@ -25,12 +25,12 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createServer } from 'node:net';
 
 import WebSocket from 'ws';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
 import { killEngineTree } from '../killTree';
 import {
@@ -729,16 +729,4 @@ export class DshServerHost {
 
 function keyOf(input: DshResolveInput): string {
   return `${input.cliPath ?? ''}|${input.sourceDir ?? ''}`;
-}
-
-function findFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const address = srv.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      srv.close(() => (port ? resolve(port) : reject(new Error('no free port'))));
-    });
-  });
 }

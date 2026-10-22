@@ -30,6 +30,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import { log } from '../../log/logger';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
+import { createStdioLineReader } from '../stdioLines';
 import { ompAudit } from './identity';
 
 /** 一帧 RPC JSON 对象。 */
@@ -134,7 +135,6 @@ export class OmpTransport {
   private child: ChildProcessWithoutNullStreams | undefined;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly options: OmpTransportOptions;
-  private lineBuffer = '';
   private assembly: ChunkAssembly | undefined;
   private nextId = 0;
   private disposed = false;
@@ -145,6 +145,15 @@ export class OmpTransport {
   private readyTimer: NodeJS.Timeout | undefined;
   private readonly stderrLines: string[] = [];
   private maxFrameBytes = DEFAULT_MAX_FRAME_BYTES;
+  private readonly readerOpts = {
+    maxBufferedBytes: DEFAULT_MAX_FRAME_BYTES,
+    onOverflow: (bytes: number) => {
+      ompAudit('protocol-mismatch', 'inbound-buffer-over-limit-without-newline', { bytes });
+      this.assembly = undefined; // 残 buffer 已由帧器丢弃；分片重组复位留 omp 侧。
+    },
+    onLine: (line: string) => this.handleStdoutLine(line),
+  };
+  private readonly reader = createStdioLineReader(this.readerOpts);
   private readonly requestTimeoutMs: number;
 
   constructor(options: OmpTransportOptions) {
@@ -362,29 +371,19 @@ export class OmpTransport {
   }
 
   private handleStdoutChunk(chunk: string): void {
-    this.lineBuffer += chunk;
-    for (;;) {
-      const newline = this.lineBuffer.indexOf('\n');
-      if (newline < 0) break;
-      let line = this.lineBuffer.slice(0, newline);
-      this.lineBuffer = this.lineBuffer.slice(newline + 1);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      if (!line.trim()) continue;
-      if (Buffer.byteLength(line, 'utf8') > this.maxFrameBytes) {
-        // 物理帧超限：协议规定 1MiB；超限行不可能被本层合法解释，记账后丢弃该行。
-        ompAudit('protocol-mismatch', 'inbound-line-over-limit', { bytes: Buffer.byteLength(line, 'utf8') });
-        continue;
-      }
-      this.consumeLine(line);
+    this.reader.push(chunk);
+  }
+
+  /** 单行处理：CR 剥离 / 空行 / 物理帧上限仍在 omp 侧（帧器只管切行）。 */
+  private handleStdoutLine(raw: string): void {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!line.trim()) return;
+    const bytes = Buffer.byteLength(line, 'utf8');
+    if (bytes > this.maxFrameBytes) {
+      ompAudit('protocol-mismatch', 'inbound-line-over-limit', { bytes });
+      return;
     }
-    // 无换行残buffer 超限 = 畸形流（正常 JSONL 行不会这么长）。记账并复位。
-    if (Buffer.byteLength(this.lineBuffer, 'utf8') > this.maxFrameBytes) {
-      ompAudit('protocol-mismatch', 'inbound-buffer-over-limit-without-newline', {
-        bytes: Buffer.byteLength(this.lineBuffer, 'utf8'),
-      });
-      this.lineBuffer = '';
-      this.assembly = undefined;
-    }
+    this.consumeLine(line);
   }
 
   private consumeLine(line: string): void {
@@ -509,7 +508,7 @@ export class OmpTransport {
     if (frame.type === 'ready' && !this.readyFrame) {
       this.readyFrame = frame;
       const maxFrame = isRecord(frame) ? readInt(frame.maxFrameBytes) : undefined;
-      if (maxFrame !== undefined && maxFrame > 0) this.maxFrameBytes = maxFrame;
+      if (maxFrame !== undefined && maxFrame > 0) this.maxFrameBytes = this.readerOpts.maxBufferedBytes = maxFrame;
       if (this.readyTimer) {
         clearTimeout(this.readyTimer);
         this.readyTimer = undefined;

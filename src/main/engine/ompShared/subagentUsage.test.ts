@@ -9,34 +9,15 @@
  *     时钟回退跳过且锚点不前进；非用量行只作 span 回退池。
  *
  * 采集策略（增量游标 / 防双计）的测试在 omp 侧（`omp/subagentUsage.test.ts`）。
- * 全部用临时目录 + 真实 JSONL 行（形状取自本机真实 store，不 mock 文件系统）。
+ * 全部用真实 JSONL 行（形状取自本机真实 store，不 mock 文件系统）。
  */
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import {
   SUBAGENT_GEN_GAP_THRESHOLD_MS,
   SubagentGenClock,
   usageSampleFromLine,
 } from './subagentUsage';
-
-const dirs: string[] = [];
-
-async function makeDir(): Promise<string> {
-  const dir = await mkdtemp(path.join(tmpdir(), 'omp-subusage-'));
-  dirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  while (dirs.length) {
-    const dir = dirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
-});
 
 /** 一行 assistant 用量（形状取自真实 store：本机 `~/.omp/agent/sessions/**`）。 */
 function assistantLine(opts: {

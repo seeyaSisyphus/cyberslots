@@ -34,9 +34,8 @@
  * 时 ensure() 直接抛错、引擎侧不注册 MCP —— 零侵入。
  */
 
-import { randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { app, desktopCapturer, nativeImage, screen, type NativeImage, type WebContents } from 'electron';
@@ -56,15 +55,15 @@ import type {
 } from '@shared/types';
 
 import type { SettingsStore } from '../config/settings';
-import { codexMcpOverrideArgs } from '../extension/mcpProjection';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { sleep } from '../util/async';
-import { writeJsonAtomicSync } from '../util/atomicFile';
 import { findFreePort } from '../util/net';
 import { ActingLedger } from '../actingLedger';
+import { ApprovalBroker } from '../infra/approvalBroker';
+import { MCP_CALL_BODY_MAX, McpLoopback } from '../infra/mcpLoopback';
+import { COMPUTER_MCP as MCP_SERVER } from '../infra/mcpServerScript';
 import { ComputerHost } from './ComputerHost';
-import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
 import { diffPercent, sampleBitmap } from './screenDiff';
 import {
   BUDGET,
@@ -88,7 +87,6 @@ const TREE_CACHE_TTL_MS = 150;
 /** 审批卡复用最近截屏的窗口。 */
 const PREVIEW_SCREENSHOT_REUSE_MS = 1_500;
 const ACTION_HISTORY_MAX = 100;
-const CALL_BODY_MAX = 64 * 1024;
 /** CDP 接管轮询参数：启动后首等 500ms 首试，失败每 500ms 重试，总预算 10s。 */
 const CDP_FIRST_DELAY_MS = 500;
 const CDP_RETRY_INTERVAL_MS = 500;
@@ -126,14 +124,6 @@ const cdpSleep = sleep;
 interface ToolResult {
   content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
   isError?: boolean;
-}
-
-interface PendingApproval {
-  sessionId: string;
-  resolve: (approved: boolean) => void;
-  timer: NodeJS.Timeout;
-  /** 「本会话允许」应答时写入记忆的键（grantKey 产出；undefined = 不可归键不记忆）。 */
-  memKey?: string;
 }
 
 /** 桌面推流画质档位（ScreencastHub 按网络反馈逐档降级/回升）。 */
@@ -178,12 +168,30 @@ export class ComputerService {
   /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行）。 */
   private readonly acting = new ActingLedger(() => this.pushState());
 
-  private http: Server | undefined;
-  private httpPort = 0;
-  private readonly token = randomBytes(16).toString('hex');
-  private readonly pending = new Map<string, PendingApproval>();
+  /** MCP loopback 出口与注册面（token/端口/endpoint.json/脚本物化状态唯一持有者）。 */
+  private readonly mcp = new McpLoopback({
+    dir: join(app.getPath('userData'), 'computer-mcp'),
+    scope: 'computer',
+    manifestJson: () => this.manifestJson(),
+    onCall: (sessionId, name, args) => this.execute(sessionId, name, args),
+    serverName: MCP_SERVER.name,
+    serverScript: MCP_SERVER.script,
+    // computer 工具参数远小于 64KB：沿用原 /call 上限（大 body 只属 vision）。
+    maxBodyBytes: MCP_CALL_BODY_MAX,
+  });
   /** 「本会话允许」授权记忆（内存态，stop 清空；键见 policy.grantKey）。 */
   private readonly grants = new GrantMemory();
+  /** 审批挂起通道（发送/挂起/超时/应答/回收收尾的唯一持有者）。 */
+  private readonly broker = new ApprovalBroker({
+    timeoutMs: APPROVAL_TIMEOUT_MS,
+    scope: 'computer',
+    send: (envelope) => {
+      if (!this.target || this.target.isDestroyed()) return;
+      this.target.send(IPC.engineEvent, envelope);
+      this.actionTap?.(envelope); // 远程旁路：与渲染层直发同时发生
+    },
+    grants: this.grants,
+  });
   /** write 会话独占：当前占用会话（无 = 空闲）。桌面唯一，多会话写动作互斥。 */
   private ownerSessionId: string | undefined;
   /** 最后一次 owner 写动作时间戳（ms）——空闲 TTL 惰性判定的基准。 */
@@ -349,19 +357,16 @@ export class ComputerService {
 
   /**
    * 会话关闭回收（由 SessionManager 会话销毁路径接线调用）：占用者是它 →
-   * 立即释放 write 独占；同时清该会话的「本会话允许」记忆键。幂等，不触碰
-   * 其它会话的占用与记忆。
+   * 立即释放 write 独占；挂起审批按拒绝收尾（卡片不再悬置）；同时清该会话的
+   * 「本会话允许」记忆键。幂等，不触碰其它会话的占用与记忆。
    */
   async releaseSession(sessionId: string): Promise<void> {
     if (!sessionId) return;
     this.turnEnded(sessionId);
+    this.broker.rejectSession(sessionId);
     if (this.ownerSessionId === sessionId) this.releaseOwner('会话关闭');
     this.grants.deleteSession(sessionId);
-    try {
-      rmSync(join(this.mcpDir(), `claude-mcp-${sessionId}.json`), { force: true });
-    } catch {
-      /* 忽略 */
-    }
+    this.mcp.forgetSession(sessionId);
     this.pushState();
   }
 
@@ -601,10 +606,9 @@ export class ComputerService {
     this.pushState();
     try {
       await this.host.ensure();
-      this.materializeMcpScript();
-      await this.ensureHttp();
+      await this.mcp.ensure();
       this.status = 'running';
-      log.info('computer', 'service ready', { httpPort: this.httpPort });
+      log.info('computer', 'service ready', { httpPort: this.mcp.port });
     } catch (err) {
       this.status = 'error';
       this.error = err instanceof Error ? err.message : String(err);
@@ -616,12 +620,7 @@ export class ComputerService {
 
   /** 关停（幂等）：拒掉挂起审批 → 停桌面推流 → 关 HTTP → 树杀侧车。 */
   async stop(): Promise<void> {
-    for (const [id, p] of this.pending) {
-      clearTimeout(p.timer);
-      p.resolve(false);
-      this.emitResolved(p.sessionId, id, undefined);
-    }
-    this.pending.clear();
+    this.broker.rejectAll();
     this.grants.clear();
     this.releaseOwner('服务停止');
     if (this.streamTimer) {
@@ -633,14 +632,7 @@ export class ComputerService {
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
     this.invalidateTreeCache();
-    await new Promise<void>((r) => (this.http ? this.http.close(() => r()) : r()));
-    this.http = undefined;
-    this.httpPort = 0;
-    try {
-      rmSync(join(this.mcpDir(), 'endpoint.json'), { force: true });
-    } catch {
-      /* 忽略 */
-    }
+    await this.mcp.close();
     this.host.stop();
     this.acting.clear();
     this.status = 'off';
@@ -652,66 +644,24 @@ export class ComputerService {
 
   /** ACP（kimi/omp）newSession 的 mcpServers 规格（stdio，每会话携带 sessionId）。 */
   acpMcpServers(sessionId: string): McpServerStdio[] {
-    return [
-      {
-        name: MCP_SERVER_NAME,
-        command: process.execPath,
-        args: [this.mcpScriptPath()],
-        env: Object.entries(this.mcpEnv(sessionId)).map(([name, value]) => ({ name, value })),
-      },
-    ];
+    return [this.mcp.acpServer(sessionId)];
   }
 
   /** claude --mcp-config 配置文件路径：与用户 claudeMcpConfig 合并后按会话物化
    *  （per-session 文件：sessionId env 随会话不同，共享文件会互相覆写）。 */
   claudeMcpConfigPath(sessionId: string): string {
-    const ours = {
-      [MCP_SERVER_NAME]: {
-        command: process.execPath,
-        args: [this.mcpScriptPath()],
-        env: this.mcpEnv(sessionId),
-      },
-    };
-    let merged: Record<string, unknown> = {};
-    const userPath = this.settings.get().claudeMcpConfig;
-    if (userPath && existsSync(userPath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(userPath, 'utf8')) as { mcpServers?: Record<string, unknown> };
-        merged = parsed.mcpServers ?? {};
-      } catch (err) {
-        log.warn('computer', '用户 claudeMcpConfig 解析失败，仅注册受管桌面 MCP', { userPath }, err);
-      }
-    }
-    const file = join(this.mcpDir(), `claude-mcp-${sessionId}.json`);
-    writeJsonAtomicSync(file, { mcpServers: { ...merged, ...ours } });
-    return file;
+    return this.mcp.claudeConfigPath(sessionId, this.settings.get().claudeMcpConfig);
   }
 
   /** codex `-c mcp_servers.*` 配置覆盖参数（值一律 smol-toml 序列化，见
    *  mcpProjection；spawn 走 argv 无 shell 转义）。 */
   codexConfigArgs(sessionId: string): string[] {
-    return codexMcpOverrideArgs(MCP_SERVER_NAME, {
-      command: process.execPath,
-      args: [this.mcpScriptPath()],
-      env: this.mcpEnv(sessionId),
-    });
+    return this.mcp.codexArgs(sessionId);
   }
 
   /** 未接线的引擎面（opencode 共享 server / antigravity / kimi-KAP）—— 降级记录。 */
   logDegraded(engine: EngineId): void {
     log.info('computer', 'engine MCP surface not wired, computer tools degraded off for this engine', { engine });
-  }
-
-  private mcpEnv(sessionId: string): Record<string, string> {
-    return {
-      ELECTRON_RUN_AS_NODE: '1',
-      CYBERSLOTS_MCP_MANIFEST: this.manifestJson(),
-      // 端口不烘进 spec：会话创建时 HTTP 出口可能尚未拉起。脚本每次调用
-      // 现读 endpoint.json（ensureHttp 落盘），杜绝「spec 端口=0」竞态。
-      CYBERSLOTS_MCP_PORTFILE: join(this.mcpDir(), 'endpoint.json'),
-      CYBERSLOTS_MCP_TOKEN: this.token,
-      CYBERSLOTS_SESSION_ID: sessionId,
-    };
   }
 
   private manifestJson(): string {
@@ -720,81 +670,6 @@ export class ComputerService {
         (t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }),
       ),
     );
-  }
-
-  private mcpDir(): string {
-    const dir = join(app.getPath('userData'), 'computer-mcp');
-    mkdirSync(dir, { recursive: true });
-    return dir;
-  }
-
-  private mcpScriptPath(): string {
-    // spec 创建可能早于 ensure()（引擎会话建档即注册 MCP）——物化必须随取随做；
-    // 同时后台拉起 HTTP 出口，保证引擎侧首次 tools/call 时 endpoint.json 已存在
-    // （browser 侧靠 warmEndpoint 由 app 启动时调用，这里在 spec 创建点自愈）。
-    this.materializeMcpScript();
-    if (this.settings.get().computerUse) {
-      void this.ensureHttp().catch((err) => log.warn('computer', 'mcp endpoint warm failed', {}, err));
-    }
-    return join(this.mcpDir(), 'server.mjs');
-  }
-
-  /** 物化 MCP server 脚本（内容比对后幂等覆写，版本升级自动刷新）。 */
-  private materializeMcpScript(): void {
-    const file = join(this.mcpDir(), 'server.mjs');
-    const stale = !existsSync(file) || readFileSync(file, 'utf8') !== MCP_SERVER_SCRIPT;
-    if (stale) writeFileSync(file, MCP_SERVER_SCRIPT, 'utf8');
-  }
-
-  // ------------------------------------------------------------ HTTP 出口
-
-  /** loopback HTTP 出口：MCP 脚本 tools/call 的统一入口（Bearer token 鉴权）。 */
-  private async ensureHttp(): Promise<void> {
-    if (this.http) return;
-    this.http = createServer((req, res) => {
-      void (async () => {
-        try {
-          if (req.method === 'GET' && req.url === '/health') {
-            res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
-            return;
-          }
-          if (req.method !== 'POST' || req.url !== '/call') {
-            res.writeHead(404).end();
-            return;
-          }
-          if (req.headers.authorization !== `Bearer ${this.token}`) {
-            res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"unauthorized"}');
-            return;
-          }
-          const body = await readBody(req, CALL_BODY_MAX);
-          const { sessionId, name, args } = JSON.parse(body) as {
-            sessionId?: string;
-            name?: string;
-            args?: Record<string, unknown>;
-          };
-          if (!name) throw new Error('missing tool name');
-          // 审计：受管 stdio MCP 子进程一律带 X-Cyberslots-Client 头（见
-          // mcpServerScript）；缺头的调用多半是本机其它进程读到 token 直连
-          // loopback —— 不阻断（token 已鉴权），但留痕供排查。
-          if (typeof req.headers['x-cyberslots-client'] !== 'string' || !req.headers['x-cyberslots-client']) {
-            log.warn('computer', 'external MCP caller (no stdio client marker)', { tool: name, sessionId });
-          }
-          const result = await this.execute(sessionId ?? '', name, args ?? {});
-          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: msg }));
-        }
-      })();
-    });
-    await new Promise<void>((resolve, reject) => {
-      this.http!.once('error', reject);
-      this.http!.listen(0, '127.0.0.1', () => resolve());
-    });
-    const address = this.http.address();
-    this.httpPort = typeof address === 'object' && address ? address.port : 0;
-    // 端点落盘：MCP 脚本每次调用现读（spec 创建早于 HTTP 拉起的竞态解）。
-    writeJsonAtomicSync(join(this.mcpDir(), 'endpoint.json'), { port: this.httpPort });
   }
 
   // ------------------------------------------------------------ 工具执行（出口统一钩子）
@@ -1236,19 +1111,10 @@ export class ComputerService {
         computerAction: preview,
       },
     };
-    this.target.send(IPC.engineEvent, envelope);
-    this.actionTap?.(envelope); // 远程旁路：与渲染层直发同时发生
+    // 发送/挂起/超时收尾统一交给 ApprovalBroker（叶子模块，见 infra/approvalBroker）。
+    const approved = this.broker.request({ sessionId, envelope, memKey });
     log.info('computer', 'approval requested', { requestId, sessionId, tool: def.name, tier: def.tier });
-
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId);
-        this.emitResolved(sessionId, requestId, undefined);
-        log.warn('computer', 'approval timed out', { requestId, tool: def.name });
-        resolve(false);
-      }, APPROVAL_TIMEOUT_MS);
-      this.pending.set(requestId, { sessionId, resolve, timer, memKey });
-    });
+    return approved;
   }
 
   /** SessionManager 应答路由的落点（requestId 前缀 `computer:` 已被拦截判定）。
@@ -1257,31 +1123,7 @@ export class ComputerService {
    *  可归键时）。返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎
    *  通道）。 */
   answerPermission(requestId: string, optionId?: string): boolean {
-    const p = this.pending.get(requestId);
-    if (!p) return false;
-    this.pending.delete(requestId);
-    clearTimeout(p.timer);
-    this.emitResolved(p.sessionId, requestId, optionId);
-    log.info('computer', 'approval answered', { requestId, optionId: optionId ?? '(cancelled)' });
-    if (optionId === 'allow_session' && p.memKey) {
-      this.grants.add(p.memKey);
-      log.info('computer', '本会话允许已写入记忆', { memKey: p.memKey });
-    }
-    p.resolve(optionId === 'allow' || optionId === 'allow_session');
-    return true;
-  }
-
-  /** 解锁审批卡（超时/关停路径；用户应答路径渲染层已做乐观锁定，此事件兜底）。 */
-  private emitResolved(sessionId: string, requestId: string, optionId: string | undefined): void {
-    if (this.target && !this.target.isDestroyed()) {
-      const envelope: EngineEventEnvelope = {
-        sessionId,
-        ts: Date.now(),
-        event: { type: 'permission.resolved', requestId, optionId },
-      };
-      this.target.send(IPC.engineEvent, envelope);
-      this.actionTap?.(envelope);
-    }
+    return this.broker.answer(requestId, optionId);
   }
 
   /** 审批卡动作回放素材：审批时刻桌面截图（desktopCapturer，不经侧车）+ 外发知悉。 */
@@ -1521,20 +1363,4 @@ function num(v: unknown, dflt: number): number {
 function clampTimeoutMs(v: unknown): number {
   const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : 10_000;
   return Math.max(500, Math.min(n, 20_000));
-}
-
-function readBody(req: import('node:http').IncomingMessage, max: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let buf = '';
-    req.setEncoding('utf8');
-    req.on('data', (d: string) => {
-      buf += d;
-      if (buf.length > max) {
-        reject(new Error('body too large'));
-        req.destroy();
-      }
-    });
-    req.on('end', () => resolve(buf));
-    req.on('error', reject);
-  });
 }

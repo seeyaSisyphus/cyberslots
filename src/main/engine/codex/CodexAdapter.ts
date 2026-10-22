@@ -75,6 +75,7 @@ import { tomlScalar } from '../../extension/mcpProjection';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
+import { withTimeout } from '../../util/async';
 import { NdjsonRpc, RpcError } from './rpc';
 import { codexSpawnEnv, resolveCodexCli } from './resolveCodex';
 import { formatCompactionTitle } from '../compactionFormat';
@@ -614,7 +615,7 @@ export class CodexAdapter implements EngineAdapter {
         capabilities: { experimentalApi: true },
       }),
       INIT_TIMEOUT_MS,
-      'codex initialize',
+      timeoutMsg('codex initialize', INIT_TIMEOUT_MS),
     );
     this.rpc.notify('initialized');
 
@@ -676,7 +677,7 @@ export class CodexAdapter implements EngineAdapter {
           ...threadParams,
         }),
         INIT_TIMEOUT_MS,
-        'thread/fork',
+        timeoutMsg('thread/fork', INIT_TIMEOUT_MS),
       );
       const id = String((res.thread as Json | undefined)?.id ?? '');
       if (!id) throw new Error(L('thread/fork 未返回 thread id', 'thread/fork returned no thread id'));
@@ -709,7 +710,7 @@ export class CodexAdapter implements EngineAdapter {
 
   private async openThread(method: string, params: Json): Promise<string> {
     try {
-      const res = await withTimeout(this.rpc!.request<Json>(method, params), INIT_TIMEOUT_MS, method);
+      const res = await withTimeout(this.rpc!.request<Json>(method, params), INIT_TIMEOUT_MS, timeoutMsg(method, INIT_TIMEOUT_MS));
       const thread = res.thread as Json | undefined;
       const id = String(thread?.id ?? '');
       if (!id) throw new Error(L(`${method} 未返回 thread id`, `${method} returned no thread id`));
@@ -1026,7 +1027,7 @@ export class CodexAdapter implements EngineAdapter {
       const res = await withTimeout(
         this.requireRpc().request<Json>('thread/turns/list', { threadId, limit: 20, sortDirection: 'desc' }),
         INIT_TIMEOUT_MS,
-        'thread/turns/list',
+        timeoutMsg('thread/turns/list', INIT_TIMEOUT_MS),
       );
       const turns = Array.isArray(res?.data) ? (res.data as Json[]) : [];
       const anchor = turns.find((t) => String(t.status ?? '') !== 'inProgress');
@@ -1840,7 +1841,7 @@ export class CodexAdapter implements EngineAdapter {
             ...(page > 0 ? { cursor: this.subagentMetaCursor } : {}),
           }),
           SUBAGENT_META_TIMEOUT_MS,
-          'thread/list',
+          timeoutMsg('thread/list', SUBAGENT_META_TIMEOUT_MS),
         );
       } catch (err) {
         // 旧版 codex 无该实验字段 / 方法被拒 / 超时 —— 全部按「协议面拿不到」降级。
@@ -3045,10 +3046,7 @@ function errorMessage(err: unknown): string {
   return String(err);
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, tag: string): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(L(`${tag} 超时 (${ms}ms)`, `${tag} timed out (${ms}ms)`))), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer!));
+/** tag → 超时文案。 */
+function timeoutMsg(tag: string, ms: number): string {
+  return L(`${tag} 超时 (${ms}ms)`, `${tag} timed out (${ms}ms)`);
 }

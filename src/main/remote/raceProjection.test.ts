@@ -146,7 +146,30 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(r.roleViews.racerA?.outputTokens).toBe(30);
   });
 
-  it('done：跑过的角色按冲线显示，避免赛后 lane 卡误显示等待中', () => {
+  it('在飞工具补「…」（桌面口径；投影此前漏了该后缀）', () => {
+    const g = makeRace();
+    const sessions = sessionsMock(
+      {
+        sA: [
+          msg({
+            kind: 'tool_call',
+            id: 't1',
+            turnId: 1,
+            toolCallId: 'c1',
+            title: 'Bash',
+            toolName: 'glob',
+            toolKind: 'search',
+            status: 'in_progress',
+            createdAt: 2,
+          }),
+        ],
+      },
+      [meta('sA', 'running')],
+    );
+    expect(toRemoteRaceGroup(g, sessions).roleViews.racerA?.activity).toBe('⚙ glob…');
+  });
+
+  it('done：所有角色按冲线显示（桌面口径，不要求角色有会话）', () => {
     const g = makeRace({
       stage: 'done',
       sessions: { racerA: 'sA', racerB: 'sB', judge: 'sJ', builder: 'sBld', auditor: 'sAud' },
@@ -158,6 +181,14 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(r.roleViews.builder?.finished).toBe(true);
     expect(r.roleViews.auditor?.finished).toBe(true);
     expect(r.roleViews.preJudge).toBeUndefined();
+  });
+
+  it('done 无角色会话也恒冲线（与桌面 RacePitWall 同口径；旧投影要求有会话）', () => {
+    const g = makeRace({ stage: 'done', sessions: {} });
+    const r = toRemoteRaceGroup(g, sessionsMock({}, []));
+    expect(r.roleViews.racerA?.finished).toBe(true);
+    expect(r.roleViews.builder?.finished).toBe(true);
+    expect(r.roleViews.auditor?.finished).toBe(true);
   });
 
   it('AI 初审开启时投影 preJudge 配置与实时视图（手机端初审直播数据源）', () => {
@@ -182,6 +213,53 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(r.roles.preJudge?.engine).toBe('codex');
     expect(r.roleViews.preJudge?.active).toBe(true);
     expect(r.roleViews.preJudge?.activity).toContain('正在对比方案');
+  });
+
+  it('AI 初审失败降级：failed=true 且 finished=false（不挂冲线旗）', () => {
+    // preJudgeFailed = preJudgeSettled && !preJudgeRecommendation。失败降级与成功
+    // 收场共用 preJudgeSettled，只看收场标记会把失败洗成冲线。
+    // 删掉 raceProjection.roleView 里的 `failed: role === 'preJudge' && preJudgeFailed(g)`
+    // → failed 为 undefined，红；删掉 raceRoleFinished 顶部的 preJudgeFailed 早退
+    // → finished 变 true，红。
+    const base = makeRace();
+    const failed = makeRace({
+      stage: 'judging',
+      preJudgeMode: 'suggest',
+      preJudgeSettled: true,
+      roles: { ...base.roles, preJudge: { engine: 'codex', modelId: 'gpt-5' } },
+      sessions: { racerA: 'sA', racerB: 'sB', preJudge: 'sP' },
+    });
+    const failedView = toRemoteRaceGroup(failed, sessionsMock({}, []));
+    expect(failedView.roleViews.preJudge?.failed).toBe(true);
+    expect(failedView.roleViews.preJudge?.finished).toBe(false);
+    // 失败已收场：不再算「评审中」，也不再活跃。
+    expect(failedView.roleViews.preJudge?.active).toBe(false);
+    expect(failedView.preJudgeReviewing).toBe(false);
+
+    // 反例（防 failed 恒真）：成功产出推荐 → failed 不下发、finished=true。
+    const ok = makeRace({
+      stage: 'judging',
+      preJudgeMode: 'suggest',
+      preJudgeSettled: true,
+      preJudgeRecommendation: { strategy: 'adoptA', summary: '选 A', detail: '# 选 A' },
+      roles: { ...base.roles, preJudge: { engine: 'codex', modelId: 'gpt-5' } },
+      sessions: { racerA: 'sA', racerB: 'sB', preJudge: 'sP' },
+    });
+    const okView = toRemoteRaceGroup(ok, sessionsMock({}, []));
+    expect(okView.roleViews.preJudge?.failed).toBeUndefined();
+    expect(okView.roleViews.preJudge?.finished).toBe(true);
+  });
+
+  it('active 的 false 位：planning 阶段裁判不活跃、building 阶段审计员不活跃', () => {
+    // 防「active 判据放宽」：把 planning 分支写成 return true，或把 building 分支
+    // 照抄 repairing 的 `builder || auditor`，都会让这两条 false 断言当场红。
+    const planning = toRemoteRaceGroup(makeRace({ stage: 'planning' }), sessionsMock({}, []));
+    expect(planning.roleViews.racerA?.active).toBe(true);
+    expect(planning.roleViews.judge?.active).toBe(false);
+
+    const building = toRemoteRaceGroup(makeRace({ stage: 'building' }), sessionsMock({}, []));
+    expect(building.roleViews.builder?.active).toBe(true);
+    expect(building.roleViews.auditor?.active).toBe(false);
   });
 
   it('repairing：执行者与审计员同为环节相关角色（active 同口径，与桌面 RacePitWall 一致）', () => {

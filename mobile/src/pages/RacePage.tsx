@@ -74,8 +74,12 @@ function stageRank(stage: RemoteRaceStage): number {
   return Math.max(0, STAGE_ORDER.indexOf(stage));
 }
 
-function laneStatus(view: { finished: boolean; active: boolean; status?: string }, hasSession: boolean): 'running' | 'finished' | 'stopped' | 'waiting' {
-  return mobileMemberStatus(view as never, hasSession);
+function laneStatus(
+  view: { finished: boolean; active: boolean; status?: string },
+  hasSession: boolean,
+  interrupted?: boolean,
+): 'running' | 'finished' | 'stopped' | 'waiting' {
+  return mobileMemberStatus(view as never, hasSession, interrupted);
 }
 
 const RACER_LETTER: Partial<Record<RemoteRaceRole, 'A' | 'B' | 'C'>> = { racerA: 'A', racerB: 'B', racerC: 'C' };
@@ -789,7 +793,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
-                const status = isTerminalStage(race.stage) && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const status = isTerminalStage(race.stage) && hasSession && !view?.failed ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession, race.interrupted);
                 const statusText =
                   status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 const letter = RACER_LETTER[role];
@@ -898,7 +902,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
-                const status = isTerminalStage(race.stage) && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const status = isTerminalStage(race.stage) && hasSession && !view?.failed ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession, race.interrupted);
                 const statusText =
                   status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 return (

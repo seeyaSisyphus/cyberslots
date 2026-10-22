@@ -1,0 +1,98 @@
+/**
+ * raceMemberStatus 单测：双端成员态判定的顺序与优先级。
+ *
+ * 重点锁死两处历史分叉：
+ * - `failed`（AI 初审降级）必须先于 `!active` 判 → 停止态而非等待态；
+ * - `interrupted` 先于「忙」判 → 重启打断后成员不再显示运行中。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  RACE_MEMBER_BUSY_STATUSES,
+  raceMemberStatus,
+  type RaceMemberStatusInput,
+} from './raceMemberStatus';
+
+/** 默认值 = 「本环节在跑、会话存在且引擎在飞」。 */
+function input(overrides: Partial<RaceMemberStatusInput> = {}): RaceMemberStatusInput {
+  return {
+    finished: false,
+    active: true,
+    hasSession: true,
+    status: 'running',
+    ...overrides,
+  };
+}
+
+describe('raceMemberStatus · 四态全分支', () => {
+  it('产物已落盘 → finished（优先于 failed / 打断 / 忙）', () => {
+    expect(raceMemberStatus(input({ finished: true }))).toBe('finished');
+    expect(raceMemberStatus(input({ finished: true, failed: true }))).toBe('finished');
+    expect(raceMemberStatus(input({ finished: true, interrupted: true }))).toBe('finished');
+    expect(raceMemberStatus(input({ finished: true, active: false, hasSession: false }))).toBe('finished');
+  });
+
+  it('非本环节角色 → waiting（即使会话存在且引擎在飞）', () => {
+    expect(raceMemberStatus(input({ active: false }))).toBe('waiting');
+    expect(raceMemberStatus(input({ active: false, interrupted: true }))).toBe('waiting');
+  });
+
+  it('本环节角色但会话未创建 → waiting（还没轮到它上场）', () => {
+    expect(raceMemberStatus(input({ hasSession: false }))).toBe('waiting');
+    expect(raceMemberStatus(input({ hasSession: false, status: 'idle' }))).toBe('waiting');
+  });
+
+  it('会话存在但引擎空闲 → stopped', () => {
+    expect(raceMemberStatus(input({ status: 'idle' }))).toBe('stopped');
+    expect(raceMemberStatus(input({ status: 'error' }))).toBe('stopped');
+    expect(raceMemberStatus(input({ status: 'closed' }))).toBe('stopped');
+  });
+
+  it('忙（starting/running/awaiting）→ running', () => {
+    expect(raceMemberStatus(input({ status: 'starting' }))).toBe('running');
+    expect(raceMemberStatus(input({ status: 'running' }))).toBe('running');
+    expect(raceMemberStatus(input({ status: 'awaiting' }))).toBe('running');
+  });
+});
+
+describe('raceMemberStatus · failed（AI 初审降级）', () => {
+  it('failed 优先于 !active / !hasSession：显示停止而非等待', () => {
+    // 初审降级后 raceRoleActive 已判 false；若先判 inactive 会被显示成「等待中」，
+    // 与泳道 RacePitWall 的「已停止」相反（桌面历史缺口）。
+    expect(raceMemberStatus(input({ failed: true, active: false }))).toBe('stopped');
+    expect(raceMemberStatus(input({ failed: true, hasSession: false }))).toBe('stopped');
+    expect(raceMemberStatus(input({ failed: true, status: 'idle' }))).toBe('stopped');
+  });
+
+  it('failed 不覆盖 finished（有产物仍算冲线）', () => {
+    expect(raceMemberStatus(input({ failed: true, finished: true }))).toBe('finished');
+  });
+});
+
+describe('raceMemberStatus · interrupted（重启打断）', () => {
+  it('打断优先于「忙」：不再显示运行态', () => {
+    expect(raceMemberStatus(input({ interrupted: true, status: 'running' }))).toBe('stopped');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'awaiting' }))).toBe('stopped');
+  });
+
+  it('打断不影响更靠前的 finished / waiting 分支', () => {
+    expect(raceMemberStatus(input({ interrupted: true, finished: true }))).toBe('finished');
+    expect(raceMemberStatus(input({ interrupted: true, active: false }))).toBe('waiting');
+  });
+});
+
+describe('raceMemberStatus · status 缺省', () => {
+  it('status 缺省（会话表尚未收录）按忙处理，防闪「已停止」', () => {
+    expect(raceMemberStatus(input({ status: undefined }))).toBe('running');
+  });
+});
+
+describe('raceMemberStatus · RACE_MEMBER_BUSY_STATUSES', () => {
+  it('只含 starting / running / awaiting 三值', () => {
+    expect([...RACE_MEMBER_BUSY_STATUSES].sort()).toEqual(['awaiting', 'running', 'starting']);
+    expect(RACE_MEMBER_BUSY_STATUSES.has('idle')).toBe(false);
+    expect(RACE_MEMBER_BUSY_STATUSES.has('error')).toBe(false);
+    expect(RACE_MEMBER_BUSY_STATUSES.has('closed')).toBe(false);
+  });
+});

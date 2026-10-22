@@ -12,9 +12,9 @@ import type { RaceGroup, RaceStage } from '@shared/race';
 import type { UnifiedMessage } from '@shared/types';
 
 import {
-  latestChipActivity,
-  pitRolesForStage,
   preJudgeVisible,
+  raceLatestActivity,
+  racePitRolesForStage,
   raceRoleActive,
   raceRoleFinished,
 } from './RacePitWall';
@@ -45,26 +45,26 @@ function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
   };
 }
 
-describe('RacePitWall · pitRolesForStage', () => {
+describe('RacePitWall · racePitRolesForStage', () => {
   it('planning 只展示未剔除的选手', () => {
     const race = makeRace();
-    expect(pitRolesForStage(race, 'planning')).toEqual(['racerA', 'racerB', 'racerC']);
+    expect(racePitRolesForStage(race, 'planning')).toEqual(['racerA', 'racerB', 'racerC']);
     const eliminated = makeRace({ eliminated: ['racerB'] });
-    expect(pitRolesForStage(eliminated, 'planning')).toEqual(['racerA', 'racerC']);
+    expect(racePitRolesForStage(eliminated, 'planning')).toEqual(['racerA', 'racerC']);
   });
 
   it('judging：AI 初审开启时先展示 preJudge + judge；关闭时只有 judge', () => {
-    expect(pitRolesForStage(makeRace({ stage: 'judging', preJudgeMode: 'suggest' }), 'judging')).toEqual([
+    expect(racePitRolesForStage(makeRace({ stage: 'judging', preJudgeMode: 'suggest' }), 'judging')).toEqual([
       'preJudge',
       'judge',
     ]);
-    expect(pitRolesForStage(makeRace({ stage: 'judging', preJudgeMode: 'off' }), 'judging')).toEqual(['judge']);
+    expect(racePitRolesForStage(makeRace({ stage: 'judging', preJudgeMode: 'off' }), 'judging')).toEqual(['judge']);
   });
 
   it('auditing/repairing = Builder + Auditor；done = 全体收束摘要；config = 无芯片', () => {
-    expect(pitRolesForStage(makeRace({ stage: 'auditing' }), 'auditing')).toEqual(['builder', 'auditor']);
-    expect(pitRolesForStage(makeRace({ stage: 'repairing' }), 'repairing')).toEqual(['builder', 'auditor']);
-    expect(pitRolesForStage(makeRace({ stage: 'done' }), 'done')).toEqual([
+    expect(racePitRolesForStage(makeRace({ stage: 'auditing' }), 'auditing')).toEqual(['builder', 'auditor']);
+    expect(racePitRolesForStage(makeRace({ stage: 'repairing' }), 'repairing')).toEqual(['builder', 'auditor']);
+    expect(racePitRolesForStage(makeRace({ stage: 'done' }), 'done')).toEqual([
       'racerA',
       'racerB',
       'racerC',
@@ -72,7 +72,7 @@ describe('RacePitWall · pitRolesForStage', () => {
       'builder',
       'auditor',
     ]);
-    expect(pitRolesForStage(makeRace({ stage: 'config' }), 'config')).toEqual([]);
+    expect(racePitRolesForStage(makeRace({ stage: 'config' }), 'config')).toEqual([]);
   });
 });
 
@@ -104,6 +104,14 @@ describe('RacePitWall · raceRoleActive / raceRoleFinished', () => {
     expect(raceRoleFinished(race, 'builder', 'building', 'auditing')).toBe(true);
     const repairing = makeRace({ stage: 'repairing' });
     expect(raceRoleFinished(repairing, 'builder', 'repairing', 'repairing')).toBe(false);
+    // 旧 STAGE_ORDER 缺 repairing（indexOf = -1）会把回看误判成未冲线。
+    expect(raceRoleFinished(repairing, 'builder', 'building', 'repairing')).toBe(true);
+  });
+
+  it('done 阶段恒冲线（桌面口径，不要求角色有会话；与远程投影同源）', () => {
+    const done = makeRace({ stage: 'done', sessions: {} });
+    expect(raceRoleFinished(done, 'racerA', 'done')).toBe(true);
+    expect(raceRoleFinished(done, 'auditor', 'done')).toBe(true);
   });
 
   it('preJudge 显隐只认显式开启模式', () => {
@@ -113,7 +121,7 @@ describe('RacePitWall · raceRoleActive / raceRoleFinished', () => {
   });
 });
 
-describe('RacePitWall · latestChipActivity', () => {
+describe('RacePitWall · raceLatestActivity', () => {
   const msg = (overrides: Partial<UnifiedMessage>): UnifiedMessage => overrides as UnifiedMessage;
 
   it('倒序取最后一条非 turn_end；工具调用渲染为 ⚙ + 工具名', () => {
@@ -122,7 +130,7 @@ describe('RacePitWall · latestChipActivity', () => {
       msg({ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'completed', createdAt: 2 }),
       msg({ kind: 'tool_call', id: 't1', turnId: 1, toolCallId: 'c1', title: 'Read', toolKind: 'read', status: 'completed', createdAt: 3 }),
     ];
-    expect(latestChipActivity(messages)).toBe('⚙ Read');
+    expect(raceLatestActivity(messages)).toBe('⚙ Read');
   });
 
   it('正文超 60 字符截断为省略号', () => {
@@ -136,13 +144,13 @@ describe('RacePitWall · latestChipActivity', () => {
         createdAt: 1,
       }),
     ];
-    const text = latestChipActivity(messages)!;
+    const text = raceLatestActivity(messages)!;
     expect(text.endsWith('…')).toBe(true);
     expect(text.length).toBeLessThanOrEqual(61);
   });
 
   it('空消息 / undefined 返回 null', () => {
-    expect(latestChipActivity(undefined)).toBeNull();
-    expect(latestChipActivity([])).toBeNull();
+    expect(raceLatestActivity(undefined)).toBeNull();
+    expect(raceLatestActivity([])).toBeNull();
   });
 });
