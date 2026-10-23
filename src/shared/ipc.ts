@@ -85,6 +85,10 @@ export const IPC = {
   sessionVisionSkipHistory: 'session:vision-skip-history',
   sessionWarmUp: 'session:warm-up',
   sessionSetModel: 'session:set-model',
+  /** KAP 会话锁接管（仅确认另一 Kimi Code 进程已退出时）。 */
+  sessionTakeover: 'session:takeover',
+  /** KAP 会话配置/插件/技能重载（忙碌时引擎回 40901）。 */
+  sessionReload: 'session:reload',
   /** 渲染层直发系统公告（自动切号等）：主进程落盘 + 回声 + 手机 invalidate。 */
   sessionAppendNote: 'session:append-note',
   /** 主进程就地改写落库的赛马结果卡（人工放行后的交付态翻案）。 */
@@ -1660,6 +1664,10 @@ export interface CyberSlotsApi {
   sessionSetSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void>;
 
   sessionSetModel(sessionId: string, modelId: string): Promise<void>;
+  /** KAP 会话锁接管：仅在确认另一个 Kimi Code 进程已退出时调用。 */
+  sessionTakeover(sessionId: string): Promise<void>;
+  /** KAP 会话重载：重读 config/插件/技能/子代理目录；忙碌时引擎回 40901。 */
+  sessionReload(sessionId: string): Promise<void>;
   /** 渲染层向会话追加系统公告（主进程落盘 + 双端同步）；text 上限 600 字符。 */
   sessionAppendNote(sessionId: string, text: string): Promise<void>;
   /** 持久化会话级思考深度；null = 清除（回落到引擎默认解析链）。 */

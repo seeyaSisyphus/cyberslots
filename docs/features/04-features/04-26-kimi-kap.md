@@ -43,7 +43,7 @@
 - **`GET /api/v1/models` 结构化目录（功能设计遗漏补齐）**：此前只取 `items[].model` 一个字段，展示名 / 思考档位 / 上下文窗口全丢。现由 `KapServerHost.fetchModelCatalog()` 统一拉取并解析 `display_name` / `max_context_size` / `capabilities` / `support_efforts` / `default_effort` / `upgrade`（snake_case → camelCase），server 级缓存 60s、换代（`reset`）作废、响应代次守卫（在途响应不得写进新代次缓存）。`@shared/kimiEfforts.ts` 成为档位值域唯一合成口径（`always_thinking` 无 `off` 行、合成不足两档不出控件、默认档不在值域取中位），config.toml 与 KAP 目录共用，杜绝两侧值域分叉。
 - **桌面消费**：`models.update` 新增 `catalog` 载荷（适配器唯一出口 `emitModels`，`available` 与 `catalog` 同帧下发；空表视为无更新以保留旧表）；`chatStore` 落 `ui[sessionId].models.catalog`；`resolveEffectiveEffort` 目录优先、config 别名表回落（含真正决定下发值的 `sendPromptTo` 与切模型重校验）；`contextWindowForModel` 与 `modelDisplayLabel` 接入。**展示名语义**：引擎 `display_name` 是 `displayName ?? name ?? id` —— 用户写了 `display_name` 的别名直接用；用户没写时引擎回落到上游模型 id，此时保留用户别名（否则「Kimi K3」会显示成「kimi-k3-1」），判据 = 展示名是否等于该别名的 `model` 键。
 - **移动端同构（契约 260）**：`SessionManager.kimiCatalog()` 复用同一份 server 缓存，`rpcHandler` 水合时一次调用同时取展示名与档位；labels 投影套用与桌面同一条 alias guard，避免双端同 id 不同名。
-- **`upgrade` 迁移元数据**：已解析进 `KimiCatalogModel.upgrade`，但当前仅存在于上游未发布 HEAD（2.2.0 及之前无该字段），**不出 UI**，待 npm 发布后接线。
+- **`upgrade` 迁移元数据**：已解析进 `KimiCatalogModel.upgrade`；**kimi-code 2.3.0（2026-10-21）起正式下发**，UI 接线与 `retired_default` 消费见 2026-10-22 对接收口 §B.5。
 - **等待态 / 塔会话自动注入（功能设计遗漏补齐）**：对齐上游 TUI `canSteerQueueIntoRunningTurn` —— 引擎确在跑（`running` / `awaiting`）、会话能力面 `steer === true`、非投递在途 / 回退 / `sending`、本会话队列为空，且「后台任务存活 `bgPending.alive > 0`（主 agent 可能卡在 `WaitFor`，单次上限 90s）」或「塔模式开启」时，输入直接 `steer` 进当前回合而不是排队。按钮同位切换为折返箭头 +「注入当前回合」文案；引擎拒绝或异常时降级入队并如实提示。
 - **注入内容保真**：`steerLive` 空闲降级分支与 `steerQueued` 同口径直发附件与选区；注入请求携带 `displayText`（选区信封只随请求下发，不得落成用户气泡与权威消息库正文）；降级入队同样带全附件与选区。
 - **NotifyUser 兜底（不开启实验面）**：上游 `NotifyUser` 中途进度默认关，但 `kimi web` 的 kap-server 硬编码声明 `update_panel` 能力，嵌入宿主无法拒收。适配器把该工具卡正名为「`title` 作卡头、`message` 作正文」的进度卡（不落裸入参 JSON），并用 `notifyToolCalls` 守卫结果帧（引擎输出恒为固定回执样板，不得覆盖正文）。**不建专门进度面板 UI**，flag 保持关闭。
@@ -51,7 +51,111 @@
 - **交互推送直达**：`event.approval.requested` / `event.question.requested` 载荷与 REST 列表项同形，直接出卡（提问复用 `adoptQuestion` 幂等去重），比「`work_changed` → 拉列表」快一拍；分派必须先于子代理流路由，否则子代理发起的审批 / 提问会被 `onSubagentStream` 静默吞掉。`agent.status.updated.phase.approval` 只有 `{approvalId, toolCallId}`，仅作「有审批在等」的信号触发全量拉取，不拿它出卡。
 - **失效开关清理**：`KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL` 已随上游 0.42.0 删除（全包零读取点），spawn env 不再写入；「跟随主模型」只靠最小合法形态 PATCH + 回读对账（`degradedReason`）如实上报残留（契约 334）。
 - **验证**：定向 8 套件 **144 例全绿**（`src/main/engine/kimi` + `kimiEfforts` + `effort` + `steerLive` + `steerOnWait` + `modelCatalogs`）；`npm run typecheck`（node / web / mobile + 全门禁）通过；真机探针（本机 kimi CLI 2.1.1）实拉 `/api/v1/models` 得 9 条目录，`display_name` / 档位 / 窗口解析与 wire 一致；契约 203 变异自检逐项验证可红；未跑全量（契约 417）。
-- **未做 / 边界**：`event.approval.resolved` / `event.question.answered` 仅白名单不渲染（跨宿主作答的卡片消解仍未接线，属既有缺口）；`retired_default` 未发布；`WaitFor` 上限 90s 与塔打断语义以引擎为准，本端只做输入分流。
+- **未做 / 边界**：`event.approval.resolved` / `event.question.answered` 仅白名单不渲染（跨宿主作答的卡片消解仍未接线，属既有缺口）；`retired_default` 已消费（系统公告，见 2026-10-22 对接收口 §B.5）；`WaitFor` 上限 90s 与塔打断语义以引擎为准，本端只做输入分流。
+
+## 2026-10-22 对接收口（kimi-code 2.3.0 / 10-16→10-22，18 commits）
+
+> 同步：`engines/kimi-code` 已从 `8fcd3326e`（2026-10-16，2.2.0）快进到 `44cdf8f40`（2026-10-22，2.3.0），18 个提交；kap-server 0.2.5。**协议面结论：事件类型字面量零增删**（`events-zod.ts` 只新增 `session.occupied` / `session.stale` 两个错误码字符串），路由表新增 `POST /sessions/{id}:reload`、`POST /sessions/{id}:takeover`、`POST /sessions/{id}/rating`、`POST /client_configs`。真正的破坏点在**同一会话多客户端并发写**与**空闲会话生命周期**，不是字段改名；现有适配器不会编译期坏，但会在多客户端 / 长空闲 / 模型目录刷新三类场景静默或半静默退化。
+>
+> **落地状态（2026-10-22 实施，2026-10-23 定稿）**：P0-1 / P0-3 与 B.4 / B.5 已落地，A.1 的「建议」按实施期核实结果收窄（`runSkill` / `goal resume` 不重试）。改动面 = `KimiKapAdapter.ts`（`KapApiError` + `apiRetry` + `emitApiError` + `__global__` 分发 + `takeover/reload/restoreSession`）、`KapServerHost.ts`（`fetchModelCatalog(force)`）、`SessionManager.ts`（三方法 + 取消归档时 restore）、`EngineAdapter.ts`、`src/main/ipc.ts` / `preload/index.ts` / `shared/ipc.ts`（`session:takeover` / `session:reload`）、`MessageItem.tsx` + `i18n/domains/engine.ts`（ErrorCard 接管/重载入口）。
+> - **① 结构化错误与退避**：`api()` 非 0 信封与「HTTP 200 + 非 JSON」一律抛 `KapApiError{code,msg,method,path,httpStatus,requestId,details}`；`details` 只对 40931/40932 透出（kap-server `PUBLIC_DETAIL_CODES`），`holderLabel()` 只拼 pid/hostname/clientIdentity/startedAt，**token 永不出 UI**。`apiRetry` 的 1s/2s/4s 仅用于 **prompt / compact / fork**；`skill :activate`（`recordActivation` 先落 `SkillActivated` 再 submit，重试会重复激活标记）与 `goal resume`（服务端先应用生命周期再抛 40931，重试会重放 `GoalUpdate`）**刻意不重试**；40932 一律不重试。
+> - **② 用户可见错误**：`emitApiError` 把 40931 → `code:'session-occupied'`（文案含 holder 标签与「确认对方已退出可接管」）、40932 → `code:'session-stale'`（「请重载后重试」）；prompt / runSkill / compact / fork / controlGoal 的 catch 统一走它。启动 `setModel` / `setMode` / `setPlanMode` 失败与 `reassertMode` 失败（60s 节流）改为 `system.notice`，不再只写 compatAudit。
+> - **③ 接管 / 重载 / 恢复**：`takeoverSession()` 有在途回合时本地拒绝（服务端无 liveness 检查，直接 unlink 锁）；`reloadSession()` 40901 原样上抛由调用方排队；`restoreSession()` 供本地取消归档时让引擎侧会话重新可见。三者成功后都清 `terminatedByEngine` 闩锁。链路 EngineAdapter → SessionManager → IPC `session:takeover` / `session:reload` → preload → ErrorCard（40931 二次确认「确认接管」+ 风险文案，40932「重载会话」）。
+> - **④ 全局事件**：`onWsMessage` 先分流 `session_id === '__global__'`（独立 journal），**不推进 `lastSeq`/`epoch`、不喂看门狗、不动后台账本与 active/bgTurn**；`onGlobalEvent` 按类型分发：catalog → `refreshCatalog(true)` + `emitModels` + `retired_default` 公告（当前模型命中 `from` 时提示「将退役 / 已切换」，绝不自动 setModel）；config → 合并窗口内 `changedFields`（并集）后按需强制刷目录 + `refreshStatus`（技能域变更一并 `refreshSkills`）；plugin → `refreshSkills`；archive/delete 命中目标会话 → 终态收口。1s 尾部去抖，payload 按类型合并（`changedFields` 并集、`retired_default` 跨帧保留），不做「latest wins」丢弃。
+> - **⑤ 终态收口**：引擎侧归档/删除时收掉子代理卡、审批/提问卡、GoalBar、后台台账（`bg.rollback()`）、塔/swarm 状态，解挂 active/bg/compact 等待并广播 idle（`detail: session-archived|session-deleted`），`onWsMessage` / `onEvent` / `surfaceApproval` / `adoptQuestion` 全部加终态守卫；`start` / `takeover` / `reload` / `restore` 重置闩锁，本地取消归档后事件流恢复。
+> - **⑥ 目录刷新**：`KapServerHost.fetchModelCatalog(force = false)` 绕过 60s TTL；force 撞上在途请求时**先等旧请求落地再发新请求**（避免拿到变更前数据），非 force 复用 single-flight；代次守卫保留。
+> - **⑦ 验证**：定向 `KimiKapAdapter.test.ts` **126 例** + `KapServerHost.test.ts` **15 例** + `MessageItem.errorCard.test.tsx` **14 例** = **155 例全绿**；`typecheck:node` / web `tsc` 通过；契约 203 变异自检（关掉 40931 退避 → 重试用例红；关掉 `__global__` 分支 → 全局事件用例红）。
+> - **未做 / 边界**：P0-2 idle reclaim 集成回归（需 `KIMI_CODE_SESSION_IDLE_RECLAIM_MS` 真机环境）、P1-6 危险守卫设置开关、P1-7 插件技能限定名回归、`upgrade` 迁移徽标 UI（数据层已解析，未出选择器）；外部删除只做终态收口，**不做**本地会话删除簿记（cron / 归档联动仍只在本地入口）；`takeover` 跨主机场景无 liveness 校验，必须用户确认。
+
+### 2.3.0 功能面速览（`[KAP]` = 与嵌入对接直接相关；`[TUI]` = 只影响官方 TUI/Web；`[引擎]` = 引擎行为/性能）
+
+- `[KAP]` 多客户端会话占用提示：同会话第二个客户端发送时 TUI 弹「重试 / 取消」，或先重载他端更新再重发；kap-server 映射 `40931 SESSION_OCCUPIED` / `40932 SESSION_STALE`。
+- `[KAP]` 会话锁接管 `POST /sessions/{id}:takeover`；会话重载 `POST /sessions/{id}:reload`（重读 config/插件/技能/子代理，主 agent 收到外部变更提醒）。
+- `[KAP]` 空闲会话 30 分钟回收（web/desktop，`KIMI_CODE_SESSION_IDLE_RECLAIM_MS`，透明 resume）。
+- `[KAP]` 默认工作区 `~/KimiCode/Default`（无项目聊天；`POST /sessions` 支持 `default_workspace: true`，`GET /workspaces` 带 `is_default`）。
+- `[KAP]` 模型迁移元数据 `upgrade { model, migration_markdown, retirement_at }` 正式下发；`event.model_catalog.changed.retired_default`；TUI `/provider refresh`。
+- `[KAP]` `[permission] dangerous_command_guard = false` 现在关闭全部内置守卫确认策略（危险命令 / 敏感文件 / git 控制路径）。
+- `[KAP]` 插件技能改为限定名 `<pluginId>:<skillName>`，裸名不再可调用；插件名允许大写、点分段、`@` 后缀。
+- `[TUI]` 有历史时切模型弹四选一确认（新会话 / 压缩继续 / 直接继续 / 取消），由云配置 `model_switch_confirm` 控制；会话评分规则共享到 CLI/server，新增 `disable_feedback_survey` 配置。
+- `[TUI]` 首回合后自动生成会话标题；流式 thinking 可展开；footer git 状态读取不再阻塞；overflow 预览行完整显示；`/compact` 忙时入队；todo 提醒 5 步；Gemini 4 修复等。
+- `[引擎]` 跨进程会话锁（含僵尸锁回收 / 接管）、大会话 resume 提速、transcript turn ordinal 对齐 wire id + `wedged` 标记、后台任务通知折行修复、subagent 工具描述按可用性对齐。
+- `[引擎]` hooks 改为在 session cwd 执行；新增 `SessionEnd`（`exit`/`archive`）与 `SessionHeartbeat`（60s）；MCP `[mcp] default_deferred`；remote control 单次传输上限 10 MiB → 100 MiB。
+- `[构建]` TypeScript 7（native compiler），tsdown 0.23.1；与 CyberSlots 运行时无关。
+
+### A. P0：先接，否则用户可见故障
+
+**1. 跨进程会话占用锁（40931 / 40932）**
+
+- 上游 `agent-core-v2` 为每个 session 加 `{KIMI_CODE_HOME}/locks/sessions/{id}.lock`，写路径（prompt / compact / undo / cron / delete / fork / archive / append flush）持锁；锁在会话空闲后约 3s 释放，进程退出释放；`KIMI_CODE_SESSION_LOCK=0` 可整体关闭（不建议）。
+- 冲突语义：`40931 SESSION_OCCUPIED` = 另一个 Kimi Code 进程正在写；错误**信封顶层** `details.holder` 带 `pid/hostname/clientIdentity/startedAt`（`data` 恒为 null；holder 在锁文件不可读 / 已消失时**可缺省**；`token` 字段存在但不得进 UI）。`40932 SESSION_STALE` = 本进程读到的 wire 已被别的客户端改过，`details` 只有 `{sessionId}`；服务端对 prompt / skill activate / compact 会**自动 close+resume 并重试一次**，只有 undo 仍返回 40932。
+- 新增 `POST /api/v1/sessions/{id}:takeover`，仅用于「确认另一个进程已退出、锁是残留」时；若对方仍在跑，接管会让两边历史交错，UI 必须二次确认。
+- **CyberSlots 现状（已改）**：`KimiKapAdapter.api()` 原先把非 0 code 一律抛普通 `Error`，只保留字符串；`prompt()` / `runSkill()` / `compact()` / `setModel()` / `setMode()` / `setPlanMode()` / `setGoal()` / `fork()` 都走它。本轮已改为 `KapApiError`（code/details/method/path）并按上节落地；`fork()` 的 40931 不再静默返回 null。启动时 `setModel` / `setMode` 失败现在会 emit `system.notice`（不只 compatAudit）。
+- **建议（已按核实结果落地，A.1 原文按此收窄）**：① `api()` 抛结构化 `KapApiError { code, msg, details, method, path }`；② 40931 退避重试**只给 prompt / compact / fork**（1s / 2s / 4s 覆盖 3s 锁释放窗口）；`skill :activate` 与 `goal resume` **不重试**（前者会重复 `SkillActivated`，后者会重放 goal 生命周期），40932 不重试；③ profile 写路径（setModel / setMode / setPlanMode / setSwarm / setTower）不持会话锁、**不会**返回 40931，无需特殊分支；只有 goal resume 起续跑回合会 40931，原样上抛；④ `takeoverSession()`（`POST :takeover`）+ ErrorCard 二次确认入口，文案明确「仅在确认另一个 Kimi Code 进程已退出时」；⑤ 40932 统一提示「会话已被其他客户端更新，请重载后重试」，prompt 路径依赖服务端自动重试，profile 路径由用户触发 `:reload`；⑥ 启动 setModel / setMode / setPlanMode 的失败 emit `system.notice`（不只 compatAudit）。
+- **验收**：两个 `kimi web` / TUI 进程同时打开同一 session；A 跑长回合时 B 发消息 → B 显示占用卡而非「未知错误」；A 回合结束后 B 重试成功；A 进程被 kill 后 B 可 takeover 并继续；B 的 `lastSeq/epoch` 不被 40932 reload 打乱。
+
+**2. 空闲会话回收（默认 30 分钟）**
+
+- `kap-server` 新增 `SessionIdleReaper`（`packages/kap-server/src/services/sessionIdleReaper.ts`），默认 `30 * 60 * 1000`，每 60s 扫一次；`KIMI_CODE_SESSION_IDLE_RECLAIM_MS=0` 关闭；会话在下次访问时透明 resume，状态不丢。`SessionEnd` hook 在 idle unload 时不触发；`SessionHeartbeat` 在 unload 期间暂停。
+- **CyberSlots 现状**：适配器 WS 订阅在 idle reclaim 后仍保持；服务端 `detachSession` 保留 targets，下一次 prompt 时 `reattachSession`，理论上透明。但没有实测 / 回归；如果 resume 与 WS reattach 的时序有缝，会出现「首条消息丢 turn.started」的旧型卡死（适配器已有 reconcile 兜底，但会慢 15s）。
+- **建议**：① 不改默认（30min 省内存）；② 加一条集成回归：把 `KIMI_CODE_SESSION_IDLE_RECLAIM_MS` 设 1s，等回收后发 prompt，断言 turn.started / turn.ended 与 usage 正常；③ 若产品要求「会话常驻」，在 `KapServerHost.spawn` 的 env 里显式设 `KIMI_CODE_SESSION_IDLE_RECLAIM_MS=0`，并在设置页标注内存代价；外部 adopt 的 `kimi web` 不受本端控制。
+
+**3. `:reload` 与 `:takeover` 两个新动作**
+
+- `POST /sessions/{id}:reload`：重读 config.toml / 插件 / 技能 / 子代理目录，close+resume，主 agent 会收到 AGENTS.md / 技能 / 子代理变更提醒；活动回合中返回 40901。
+- **建议**：CyberSlots 在「设置变更 / 安装插件 / 编辑 AGENTS.md / 手动刷新」时优先调用 `:reload`，替代杀 server 或重建会话；调用前确认 `main_turn_active === false`，40901 时排队到回合结束。`takeover` 见上。
+
+### B. P1：能力已递到手上，建议本轮接线
+
+**4. 全局 WS 事件目前被适配器整体丢弃（模型目录 / 配置 / 插件变更）**
+
+- 上游 `SessionEventBroadcaster` 的 global 事件（`event.model_catalog.changed`、`event.config.changed`、`event.plugin.changed`、`event.session.archived/deleted`、`event.workspace.*`）信封 `session_id = '__global__'`（`GLOBAL_SESSION_ID`）。`KimiKapAdapter.onWsMessage()` 原先只认 `msg.session_id === this.sessionId`，所以这些帧在 `onEvent` 之前就被 return；本轮已加 `__global__` 分支（不更新会话 `lastSeq/epoch`、不喂 watchdog），`KNOWN_IGNORED_EVENTS` 同名条目已移除。
+- **影响**：① 用户在 `kimi web` / TUI 里 `/provider refresh` 或后台 catalog 刷新后，CyberSlots 的模型选择器不会更新；② `retired_default` 不会提示；③ config / plugin / skill 变更不会热刷新；④ 外部 archive / delete 不会通知，UI 可能停在无事件会话。
+- **落地（本轮已接）**：`onWsMessage` 最先分流 `__global__`（独立 journal），**不更新 `lastSeq/epoch`、不喂 turnWatchdog、不动后台账本与 active/bgTurn**；`onGlobalEvent` 按 type 分发：catalog → `refreshCatalog(true)` + `emitModels(curModel)` + `retired_default` 公告；config → 合并窗口内 `changedFields` 并集后按需强制刷目录 + `refreshStatus`（技能域变更一并 `refreshSkills`）；plugin → `refreshSkills`；archive/delete 且 payload.sessionId 匹配 → 终态收口。1s 尾部去抖且按类型合并 payload（`retired_default` 跨帧保留，不用 latest wins）。`event.workspace.*` / `event.capability.changed` / `event.config.warning` / `event.di.unit_changed` 明确无动作、不进 unknown-event 审计；其余类型落 `kap-global:*` 兼容审计。
+- **验收**：伪造 `{type:'event.model_catalog.changed', session_id:'__global__', seq:1, payload:{...}}`，断言 catalog 刷新且 `lastSeq` 不变；`event.session.archived` 匹配当前会话时 UI 有提示。
+
+**5. `upgrade` / `retired_default` 正式发布**
+
+- 2.3.0 起 `GET /models` 的 `upgrade { model, migration_markdown, retirement_at }` 已正式下发（此前只在未发布 HEAD）；`event.model_catalog.changed.retired_default { from, to, from_display_name }` 也随 catalog 刷新出现。
+- **CyberSlots 现状**：`KimiCatalogModel.upgrade` 已解析（`KapServerHost.ts`），`src/shared/types.ts` 注释已同步为「2.3.0 起正式下发」；`retired_default` **已消费**（catalog 变更时按 `from / to / from_display_name` 出 `system.notice`，当前模型命中 `from` 才提示、绝不自动 setModel）；**`upgrade` 徽标 UI 未做**（数据已到手，模型选择器未展示）。
+- **建议（② 未做，③ 已落地）**：① 模型选择器对带 `upgrade` 的模型显示「将退役 / 建议迁移到 X」徽标，点开显示 `migrationMarkdown`；② `retired_default` 到达时如果当前会话模型正是 `from`，出系统公告并刷新 `curModel`；③ 不自动替用户切模型（避免上下文错配），只提示。
+
+**6. 危险命令守卫开关语义扩展（升级清单第 1 条）**
+
+- 2.3.0 `[permission] dangerous_command_guard = false` 现在关闭**全部**内置守卫确认策略：危险命令、敏感文件（`.env` / `id_rsa`）、git 控制路径；不只是 dangerous-command。默认仍 `true`；env `KIMI_CODE_DANGEROUS_COMMAND_GUARD=false` 同义。
+- 策略链顺序未变：`dangerous-command-ask` 仍在 `yolo-mode-approve` / `session-approval-history` 之前；yolo 对 dangerous 仍 ask，auto 整条跳过（但禁用 AskUserQuestion）。所以「YOLO 仍弹 rm -rf」的结论**继续成立**。
+- **建议**：① 更新 `04-26` 第 1 条「用户可选应对」：关掉开关现在会连敏感文件 / git 控制路径一起关，安全代价更大；② 如果产品决定给用户开关，只在**自有 server** 的 spawn env 写 `KIMI_CODE_DANGEROUS_COMMAND_GUARD=false`，外部 adopt 的 `kimi web` 不生效；默认保持开启；③ 设置页文案必须写明「关闭后危险命令 / 敏感文件 / git 控制路径都不再确认」。
+
+**7. 插件技能限定名**
+
+- 2.3.0 起插件技能以 `<pluginId>:<skillName>` 注册；裸名不再可调用；插件名允许大写、点分段、`@` 后缀。
+- **CyberSlots 现状**：`refreshSkills()` 用服务端返回的 `name` 建拦截表，`prompt()` 的正则已允许 `:`，`runSkill()` 用 `encodeURIComponent`，理论上已兼容；但 UI 的斜杠菜单 / 命令面板若按 `name` 截断或去前缀，可能显示不全。
+- **建议**：加一条回归：`/<pluginId>:<skillName>` 能命中 `:activate`，裸名回落普通 prompt；确认命令菜单显示限定名且可搜索。
+
+### C. P2/P3：了解即可，按产品需要
+
+- **默认工作区**：`POST /sessions` 新增 `default_workspace: true`（与 `workspace_id` / `metadata.cwd` 互斥），路径 `~/KimiCode/Default`（从 Documents 迁来），`GET /workspaces` 带 `is_default`。CyberSlots 始终传 cwd，不受影响；若做「无项目新对话」可直接用；若列工作区，过滤 `is_default` 避免把默认工作区当项目。
+- **会话评分 / `disable_feedback_survey`**：评分规则移到 `config.toml`，新增 `POST /sessions/{id}/rating`；CyberSlots 不调用就不弹。若嵌入 server 不想有评分，可在自有 home 的 config 写 `disable_feedback_survey = true`，不要改用户全局配置。
+- **模型切换确认**：TUI 在「有历史时切模型」弹四选一（新会话 / 压缩继续 / 直接继续 / 取消），由云配置 `model_switch_confirm` 控制；CyberSlots 若要同款，可 `POST /client_configs {name:'model_switch_confirm'}` 取规则。纯产品对齐，不是协议必需。
+- **MCP `default_deferred`**：`[mcp] default_deferred = true` 在 experimental tool-select 开启时让所有 MCP 工具按需加载，单 server 可 `deferred:false` 退出。CyberSlots 目前 KAP 不注入 MCP，用户自配很多 MCP 时可提示。
+- **Hooks**：`PreToolUse` / `Stop` 等改为在 session cwd 执行；新增 `SessionEnd`（`exit` / `archive`）与 `SessionHeartbeat`（60s）；idle unload 不触发 SessionEnd、heartbeat 暂停。CyberSlots 不用 hooks，了解即可。
+- **Transcript**：`wedged` 可选字段 + turn ordinal 对齐 wire id；CyberSlots 不读 `/transcript`，不影响。
+- **大 session resume 性能**：冷启动更快，正向收益。
+- **Remote control 100MiB / TypeScript 7 / TUI 功能**（自动标题、流式 thinking 展开、footer git 非阻塞等）：与 KAP 嵌入无关。
+
+### D. 建议落地顺序
+
+| 顺序 | 事项 | 代码落点 | 验收 |
+|---|---|---|---|
+| 1 | `KapApiError` + 40931/40932 映射 | `KimiKapAdapter.api()` / `prompt()` / profile 写路径 | 双进程并发测试 |
+| 2 | 40931 退避重试 + takeover 入口 | `KimiKapAdapter` + IPC / 设置页 | kill 持锁进程后可恢复 |
+| 3 | 全局事件分发 + catalog/config/plugin 刷新 | `onWsMessage` / `KNOWN_IGNORED_EVENTS` / `refreshCatalog` | 伪造 `__global__` 帧 |
+| 4 | `upgrade` / `retired_default` UI | `KimiCatalogModel` + 模型选择器 | 目录含 upgrade 时可见 |
+| 5 | 危险守卫文档 / 开关 | `04-26` + `KapServerHost.spawn` env | 设置页文案与行为一致 |
+| 6 | `:reload` 接线 | `KimiKapAdapter.reload()` + 设置 / 插件变更路径 | 40901 排队 |
+| 7 | 插件技能限定名回归 | `refreshSkills` / `runSkill` | `/<plugin>:<skill>` 可用 |
+| 8 | idle reclaim 回归 | `KapServerHost` 测试 env | 回收后首条消息正常 |
+
+> **不建议**：为了让 40931 消失而给自有 server 设 `KIMI_CODE_SESSION_LOCK=0`；用户同时开 TUI 时会重新回到「两边同时写、wire 交错」的旧问题。**不建议**默认关闭 `dangerous_command_guard`；这是全局安全开关，且会连带关闭敏感文件 / git 控制路径守卫。
 
 ## ⏳ kimi 升级时必查清单（挂账项）
 
@@ -59,14 +163,18 @@
 
 - **[ ] 1. 危险命令守卫（dangerous-command guard）在 yolo 档是否仍对 `rm -rf` 类命令强制逐条审批、「本会话总是允许」是否仍无法覆盖**（2026-10-09 挂账，用户报障「这个对话已经 yolo 模式为何一直弹出权限申请」） —— 影响「YOLO = 免审批」的产品承诺：kimi 会话选 YOLO 后，含 `rm -rf` 的 Bash 命令**仍逐条弹审批卡**。
   - **现状（kimi-code 2.1.1 源码级核验；行号随版本漂移，按符号名搜）**：引擎权限策略链 `AgentPermissionPolicyService.policies`（`dist/main.mjs`）按序求值、**首个非 undefined 结果即返回**；`dangerous-command-ask`（`DangerousCommandAskPermissionPolicyService`）排在 `yolo-mode-approve` 与 `session-approval-history` **之前**。其 `evaluate` 对 **Bash** 工具命令做 shell 解析：`auto` 档**整条跳过**（`if mode === "auto" return`）；`yolo` 档对 `dangerous` 判定**仍返回 `{kind:"ask"}`**（仅 `unanalyzable` 判定被 yolo 放过）。`rm -rf` 的豁免面只有「操作数全落在 `/tmp` / `/temp`」（`RM_SAFE_TEMP_ROOTS`）——项目目录内的 `rm -rf _use`、`rm -rf _tmp_e2e_*` 等**全部命中 dangerous**。守卫可整体关闭：`config.toml` 的 `[permission] dangerous_command_guard = false`（env `KIMI_CODE_DANGEROUS_COMMAND_GUARD=false` 同义），默认开；非交互式引导（`bootstrap.args.nonInteractive`）下该守卫**不装入**策略链。
+  - **2026-10-22 复核（kimi-code 2.3.0 / PR #4250）**：该开关语义已扩展 —— `dangerous_command_guard = false` 现在关闭**全部内置守卫确认策略**：危险命令、敏感文件（`.env` / `id_rsa`）、git 控制路径；不再只关 dangerous-command。默认仍 `true`。策略链顺序与 yolo/auto 行为未变（yolo 仍对 dangerous ask；auto 整条跳过但禁用 `AskUserQuestion`），所以本条主结论**继续成立**，但「用户可选应对 ①」的安全代价要按三条守卫一起算。
   - **「本会话总是允许」对它无效的双重原因（均为引擎设计）**：① **策略链顺序** —— 危险命令的 `ask` 在 `session-approval-history` 被查询**之前**就已返回，会话级允许规则根本到不了这一步（决定性）；② Bash 的会话规则是**命令字面量 pattern**（`literalRulePattern(name, args.command)`），命令文本一变即不匹配。
   - **精确反例（真机，2026-10-09，会话 `d58a8a60`「qoder工具调用报错」，engine session `session_6b66f875`）**：引擎 `/status` 实报 `permission:"yolo"`（客户端 sessions.json 同为 yolo，两侧一致）；会话内多轮清理类命令（跑测试后清 `_use` / `_acc` / `_tmp_e2e_*`）——消息库 **18 张审批卡 18/18 含 `rm -rf`**（无一张是不含 rm -rf 的命令）；用户点「本会话总是允许」16 次、「允许」2 次，卡片照旧逐条弹出。**非本端缺陷**：适配器如实投射引擎挂起的 approvals（`surfaceApproval`），引擎侧确实在问。
   - **底线（已保证）**：本端**不做**任何自动批准/静默丢弃 —— yolo 下卡面如实弹出、可正常应答（`answerPermission` → `POST /sessions/{id}/approvals/{id}`）；「切到 auto/yolo 时挂起审批卡自动放行一次」的既有设置联动不受影响（那是**档位热切**的一次性放行，不是对 dangerous 的特例）。
   - **反直觉点（如实向用户解释）**：kimi 引擎里 **auto 档比 yolo 档更宽松** —— auto 被视作「无人可问」而整条跳过守卫（连 `rm -rf` 也放行，代价是 `AskUserQuestion` 被引擎禁用）；yolo 反而保留危险命令确认。选 YOLO 仍见审批卡属引擎语义，不是档位没生效。
-  - **用户可选应对（均已核实；本端零代码改动）**：① `~/.kimi-code/config.toml` 加 `[permission]` `dangerous_command_guard = false` 后重启 kimi 服务 —— yolo 下不再弹（代价：危险命令再无引擎侧确认）；② 会话档位切「全自动（auto）」—— 守卫整条跳过（代价：模型不能再向用户提问）；③ 保持现状，把弹卡当 `rm -rf` 的最后一道保险。
+  - **用户可选应对（均已核实；本端零代码改动）**：① `~/.kimi-code/config.toml` 加 `[permission]` `dangerous_command_guard = false` 后重启 kimi 服务 —— yolo 下不再弹（2.3.0 起代价：危险命令、敏感文件、git 控制路径都不再有引擎侧确认）；② 会话档位切「全自动（auto）」—— 守卫整条跳过（代价：模型不能再向用户提问）；③ 保持现状，把弹卡当 `rm -rf` 的最后一道保险。
   - **升级后怎么做**：① 在新版包内搜符号 `DangerousCommandAskPermissionPolicyService` / `dangerous-command-ask`，核验 `evaluate` 的 yolo 分支是否仍对 `dangerous` 返回 ask、auto 是否仍整条跳过；② 核验策略链顺序（`dangerous-command-ask` 与 `yolo-mode-approve` / `session-approval-history` 的相对位置）；③ 核验 `permission.dangerousCommandGuard` 配置键与 `KIMI_CODE_DANGEROUS_COMMAND_GUARD` env 是否仍存在、豁免面（`RM_SAFE_TEMP_ROOTS`）是否扩大；④ 上游若改为「yolo 跳过 dangerous」或「会话允许可覆盖 dangerous」——本端**零代码改动**即自动生效（卡不再弹），届时摘除本条挂账并把「auto 比 yolo 宽松」段从本文件 / `index.md` 删掉（**不留已不存在行为的描述**）；⑤ 上游若新增按项目/目录的豁免面，再评估是否在设置页暴露开关。
 
-- **[ ] 2. NotifyUser 实验面与 `/models` 未发布字段（`upgrade` / `retired_default`）**（2026-10-20 挂账） —— 当前 `notify_user` 默认关、kap-server 硬编码声明 `update_panel` 能力（嵌入宿主无法拒收），本端只在工具卡层兜底；`upgrade{model,migration_markdown,retirement_at}` 与 `event.model_catalog.changed.retired_default` 仅存在于上游未发布 HEAD，本端已解析但不展示。
-  - **升级后怎么做**：① 核验 `notify_user` flag/env 与宿主能力闸口是否新增可拒绝通道（若可拒绝，在 `KapServerHost` 声明能力面并在 UI 暴露开关）；② 核验 `/models` 是否正式下发 `upgrade`（发布后接线迁移提示与目录刷新）；③ 核验结果帧输出样板是否变化（`notifyUserTool.ts` 的固定回执串），变了要同步 `notifyToolCalls` 守卫的假设。
+- **[ ] 2. NotifyUser 实验面与 `/models` 迁移字段（`upgrade` / `retired_default`）**（2026-10-20 挂账，2026-10-22 部分解除） —— 当前 `notify_user` 默认关、kap-server 硬编码声明 `update_panel` 能力（嵌入宿主无法拒收），本端只在工具卡层兜底；`upgrade{model,migration_markdown,retirement_at}` 与 `event.model_catalog.changed.retired_default` **已于 kimi-code 2.3.0（2026-10-21）正式发布**，本端已消费 `retired_default`（系统公告）、`upgrade` 已解析但**选择器徽标 UI 未接线**。
+  - **升级后怎么做**：① 核验 `notify_user` flag/env 与宿主能力闸口是否新增可拒绝通道（若可拒绝，在 `KapServerHost` 声明能力面并在 UI 暴露开关）；② 核验 `/models` 是否正式下发 `upgrade`（2.3.0 已下发，按 2026-10-22 对接收口 §B.5 接线迁移提示与目录刷新）；③ 核验结果帧输出样板是否变化（`notifyUserTool.ts` 的固定回执串），变了要同步 `notifyToolCalls` 守卫的假设；④ 核验 `event.model_catalog.changed.retired_default` 的 `from/to/from_display_name` 是否仍为当前 wire 形态。
+
+- **[ ] 3. 多客户端会话锁 / 空闲回收 / 全局事件（2026-10-22 新挂账）** —— 2.3.0 引入跨进程 `40931/40932` 与 `:takeover`、30 分钟 idle reclaim（`KIMI_CODE_SESSION_IDLE_RECLAIM_MS`）、以及 `session_id='__global__'` 的全局事件族。CyberSlots 已接结构化错误 / 可安全重放退避 / takeover·reload·restore / 全局事件 / 终态收口（见上方「落地状态」）；本条保留为**每次升级后的复核清单**。
+  - **升级后怎么做**：① 核验错误码仍为 `40931 SESSION_OCCUPIED` / `40932 SESSION_STALE`，**信封顶层** `details.holder` 是否仍带 `pid/hostname/clientIdentity`（`data` 恒为 null，holder 可缺省）；② 核验 `POST /sessions/{id}:takeover` / `:reload` / `:restore` 路由仍在，`:reload` 忙时仍回 40901；③ 核验 idle reclaim 默认值与 env 名未变，`SessionEnd` 是否仍不在 idle unload 触发；④ 核验 `GLOBAL_SESSION_ID` 仍为 `__global__`，全局事件是否仍走独立 journal（处理时不得更新会话 `lastSeq/epoch`）；⑤ 核验 `skill :activate` 是否已幂等（幂等后可放宽「不重试」结论）、`goal resume` 的 40931 抛出点是否已移到生命周期应用之前。
 
 > [← 返回总览](../index.md)

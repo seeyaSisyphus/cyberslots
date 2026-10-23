@@ -8,11 +8,11 @@
  * 不经真实 server：internals cast 桩掉 api（直记 POST 体），直调私有
  * syncModeFromEngine 驱动回声（同 OmpAdapter.test.ts 风格）。
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { compatAudit } from '../compatAudit';
-import { KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
+import { KapApiError, KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
 import type { KapServerHost } from './KapServerHost';
 
 type Json = Record<string, unknown>;
@@ -23,6 +23,7 @@ type AdapterInternals = {
   api(method: string, path: string, body?: Json): Promise<unknown>;
   syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean;
   surfaceApproval(item: Json): void;
+  terminatedByEngine?: boolean;
 };
 
 type ApiCall = { method: string; path: string; body?: Json };
@@ -1859,6 +1860,746 @@ describe('交互推送的子代理来源：不被子代理流路由吞掉', () =
 
     const asks = events.filter((e) => e.type === 'permission.request' && (e as { isQuestion?: boolean }).isQuestion === true);
     expect(asks).toHaveLength(1);
+    await adapter.dispose();
+  });
+});
+
+
+// ---------------------------------------------------------------- KAP 会话占用 / 全局事件
+
+type RetryInternals = AdapterInternals & {
+  server?: { origin: string; token: string; gen: number };
+  apiRetry<T>(method: string, path: string, body?: Json, delaysMs?: readonly number[]): Promise<T>;
+  active?: { promptId: string; localTurn: number; resolve(reason: string): void } | undefined;
+  bgTurn?: unknown;
+  compactTurn?: number;
+  lastSeq: number;
+  epoch: string | undefined;
+  curModel: string;
+  turnWatchdog: { feed(): void };
+  onEvent(type: string, p: Json): void;
+  onWsMessage(msg: Json): void;
+  runSkill(name: string, args?: string): Promise<void>;
+  terminatedByEngine: boolean;
+};
+
+/** 真 api()/apiRetry 的适配器：server 手工注入，fetch 由各用例桩掉。 */
+function makeRetryAdapter(host: Partial<KapServerHost> = {}): {
+  adapter: KimiKapAdapter;
+  as: RetryInternals;
+  events: EngineEvent[];
+} {
+  const events: EngineEvent[] = [];
+  const adapter = new KimiKapAdapter({ host: host as KapServerHost, cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as RetryInternals;
+  as.sessionId = 'sess-1';
+  as.server = { origin: 'http://x', token: 't', gen: 1 };
+  return { adapter, as, events };
+}
+
+const envelope = (body: Record<string, unknown>, status = 200) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+});
+const okEnvelope = (data: unknown = {}) => envelope({ code: 0, msg: 'ok', data });
+const errEnvelope = (code: number, details?: unknown) =>
+  envelope({
+    code,
+    msg: `err ${code}`,
+    data: null,
+    request_id: 'req-1',
+    ...(details === undefined ? {} : { details }),
+  });
+
+const errorEvents = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'error' }> => e.type === 'error');
+const notices = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'system.notice' }> => e.type === 'system.notice');
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe('KimiKapAdapter KapApiError / 40931 退避', () => {
+  it('api(): 40931 信封 → code/msg/details/method/path/httpStatus 保留；holderLabel 不含 token', async () => {
+    const { adapter, as } = makeRetryAdapter();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        errEnvelope(40931, {
+          sessionId: 'sess-1',
+          holder: {
+            version: 2,
+            token: 'tok-secret',
+            pid: 4242,
+            hostname: 'box-a',
+            startedAt: 1_700_000_000_000,
+            clientIdentity: 'kimi-web',
+          },
+        }),
+      ),
+    );
+
+    const err = await as.api('POST', '/sessions/sess-1/prompts', {}).catch((e) => e);
+    expect(err).toBeInstanceOf(KapApiError);
+    const e = err as KapApiError;
+    expect(e.code).toBe(40931);
+    expect(e.msg).toBe('err 40931');
+    expect(e.method).toBe('POST');
+    expect(e.path).toBe('/sessions/sess-1/prompts');
+    expect(e.httpStatus).toBe(200);
+    expect(e.requestId).toBe('req-1');
+    expect(e.sessionId).toBe('sess-1');
+    expect(e.holder).toMatchObject({ pid: 4242, hostname: 'box-a', clientIdentity: 'kimi-web' });
+    expect(e.message).toBe('KAP POST /sessions/sess-1/prompts → err 40931 (code 40931)');
+    const label = e.holderLabel() ?? '';
+    expect(label).toContain('pid 4242');
+    expect(label).toContain('box-a');
+    expect(label).toContain('kimi-web');
+    expect(label).toContain('2023-11-14T22:13:20.000Z');
+    expect(label).not.toContain('tok-secret');
+    await adapter.dispose();
+  });
+
+  it('40932 只暴露 sessionId；其它错误码不透出 details', async () => {
+    const { adapter, as } = makeRetryAdapter();
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(errEnvelope(40932, { sessionId: 'sess-1' }))
+        .mockResolvedValueOnce(errEnvelope(50001, { secret: 'internal' })),
+    );
+
+    const stale = (await as.api('GET', '/x').catch((e) => e)) as KapApiError;
+    expect(stale.code).toBe(40932);
+    expect(stale.sessionId).toBe('sess-1');
+    expect(stale.holder).toBeUndefined();
+    expect(stale.holderLabel()).toBeUndefined();
+
+    const other = (await as.api('GET', '/y').catch((e) => e)) as KapApiError;
+    expect(other.code).toBe(50001);
+    expect(other.details).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('api(): 非 JSON 响应 → KapApiError(httpStatus=status, code=status)', async () => {
+    const { adapter, as } = makeRetryAdapter();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 502,
+        json: async () => {
+          throw new SyntaxError('not json');
+        },
+      })),
+    );
+    const err = (await as.api('GET', '/health').catch((e) => e)) as KapApiError;
+    expect(err).toBeInstanceOf(KapApiError);
+    expect(err.code).toBe(502);
+    expect(err.httpStatus).toBe(502);
+    expect(err.message).toContain('502');
+    await adapter.dispose();
+  });
+
+  it('apiRetry: 40931 两次后成功 → 3 次调用、1s+2s 退避', async () => {
+    vi.useFakeTimers();
+    const { adapter, as } = makeRetryAdapter();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errEnvelope(40931))
+      .mockResolvedValueOnce(errEnvelope(40931))
+      .mockResolvedValueOnce(okEnvelope({ done: true }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p = as.apiRetry<Json>('POST', '/x', {});
+    await vi.advanceTimersByTimeAsync(3_000);
+    await expect(p).resolves.toEqual({ done: true });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await adapter.dispose();
+  });
+
+  it('apiRetry: 40931 连续四次 → 第 4 次失败抛出；退避严格为 1s/2s/4s', async () => {
+    vi.useFakeTimers();
+    const { adapter, as } = makeRetryAdapter();
+    const fetchMock = vi.fn(async () => errEnvelope(40931));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p = as.apiRetry('POST', '/x', {});
+    const settled = p.catch((e) => e);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    const err = await settled;
+    expect(err).toBeInstanceOf(KapApiError);
+    expect((err as KapApiError).code).toBe(40931);
+    await adapter.dispose();
+  });
+
+  it.each([40932, 40001, 50001])('apiRetry: %i 不重试（恰好一次调用）', async (code) => {
+    const { adapter, as } = makeRetryAdapter();
+    const fetchMock = vi.fn(async () => errEnvelope(code));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(as.apiRetry('POST', '/x', {})).rejects.toMatchObject({ code });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await adapter.dispose();
+  });
+
+  it('apiRetry: fetch TypeError 不重试（恰好一次调用）', async () => {
+    const { adapter, as } = makeRetryAdapter();
+    const fetchMock = vi.fn(async () => {
+      throw new TypeError('network down');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(as.apiRetry('POST', '/x', {})).rejects.toBeInstanceOf(TypeError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await adapter.dispose();
+  });
+
+  it('prompt(): 40931 耗尽 → 一条 session-occupied + 一个 turn.ended(error)，active 清空', async () => {
+    vi.useFakeTimers();
+    const { adapter, as, events } = makeRetryAdapter();
+    const fetchMock = vi.fn(async () => errEnvelope(40931));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p = adapter.prompt('hello');
+    await vi.advanceTimersByTimeAsync(7_000);
+    await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(1);
+    const errs = errorEvents(events);
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({ code: 'session-occupied', transient: false, turnId: 1 });
+    const ends = turnEnds(events);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.stopReason).toBe('error');
+    expect(as.active).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('prompt(): 40931 后成功 → 单回合、prompt_id 已记录、迟到 cancel 仍能中止', async () => {
+    vi.useFakeTimers();
+    const { adapter, as, events } = makeRetryAdapter();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errEnvelope(40931))
+      .mockResolvedValueOnce(okEnvelope({})) // 空窗期 cancel → 会话级 abort
+      .mockResolvedValueOnce(okEnvelope({ prompt_id: 'p-1' })) // 40931 后重试成功
+      .mockResolvedValueOnce(okEnvelope({})); // prompt id 到达后的补发 abort
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p = adapter.prompt('hello');
+    // 第一次 40931 已发生、重试定时器在等；此刻用户点停止。
+    await vi.advanceTimersByTimeAsync(1);
+    await adapter.cancel();
+    expect(as.active?.promptId).toBe('');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(as.active?.promptId).toBe('p-1');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(String(fetchMock.mock.calls[3]?.[0])).toContain('/prompts/p-1:abort');
+
+    // 补发 abort 已发出；resolve 等待让 prompt() 正常收尾。
+    as.active?.resolve('completed');
+    await p;
+
+    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(1);
+    expect(turnEnds(events)).toHaveLength(1);
+    expect(turnEnds(events)[0]?.stopReason).toBe('end_turn');
+    await adapter.dispose();
+  });
+
+  it('compact(): 40931 后成功 → 恰好一次 :compact，无重复压缩卡', async () => {
+    vi.useFakeTimers();
+    const { adapter, events } = makeRetryAdapter();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errEnvelope(40931))
+      .mockResolvedValueOnce(okEnvelope({}));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const p = adapter.compact();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await p;
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.every((c) => String(c[0]).endsWith('/sessions/sess-1:compact'))).toBe(true);
+    expect(events.filter((e) => e.type === 'tool.upsert')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('runSkill(): 40931 不重试 :activate（防重复 SkillActivated）', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    const fetchMock = vi.fn(async (..._args: unknown[]) => errEnvelope(40931));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await as.runSkill('demo');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/skills/demo:activate');
+    const errs = errorEvents(events);
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({ code: 'session-occupied', transient: false });
+    expect(turnEnds(events)[0]?.stopReason).toBe('error');
+    await adapter.dispose();
+  });
+
+  it('fork(): 40931 耗尽抛 KapApiError（不静默降级 null）；50001 仍回落 null+审计', async () => {
+    vi.useFakeTimers();
+    const first = makeRetryAdapter();
+    const fetchMock = vi.fn(async () => errEnvelope(40931));
+    vi.stubGlobal('fetch', fetchMock);
+    const p = first.adapter.fork();
+    const settled = p.catch((e) => e);
+    await vi.advanceTimersByTimeAsync(7_000);
+    const err = await settled;
+    expect(err).toBeInstanceOf(KapApiError);
+    expect((err as KapApiError).code).toBe(40931);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    await first.adapter.dispose();
+    vi.useRealTimers();
+
+    const audit = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const second = makeRetryAdapter();
+      vi.stubGlobal('fetch', vi.fn(async () => errEnvelope(50001)));
+      await expect(second.adapter.fork()).resolves.toBeNull();
+      expect(audit.mock.calls.some((c) => c[1] === 'rejected-method' && c[2] === 'kap sessions:fork')).toBe(true);
+      await second.adapter.dispose();
+    } finally {
+      audit.mockRestore();
+    }
+  });
+
+  it('controlGoal(resume): 40931 不重试，原样上抛并透出 session-occupied；pause 不重试；40932 不自动 reload', async () => {
+    vi.useFakeTimers();
+    const { adapter, events } = makeRetryAdapter();
+    const fetchMock = vi.fn(async (..._args: unknown[]) => errEnvelope(40931));
+    vi.stubGlobal('fetch', fetchMock);
+    const settled = adapter.controlGoal('resume').catch((err) => err);
+    // 退避窗口内不得再发请求：resume 的 40931 发生在服务端生命周期落库之后，
+    // 重试会重放 active/paused GoalUpdate/GoalUpdated。
+    await vi.advanceTimersByTimeAsync(7_000);
+    const err = await settled;
+    expect(err).toBeInstanceOf(KapApiError);
+    expect((err as KapApiError).code).toBe(40931);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/sessions/sess-1/profile');
+    const errs = errorEvents(events);
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({ code: 'session-occupied', transient: false });
+    await adapter.dispose();
+    vi.useRealTimers();
+
+    const pause = makeRetryAdapter();
+    const pauseFetch = vi.fn(async () => errEnvelope(40931));
+    vi.stubGlobal('fetch', pauseFetch);
+    await expect(pause.adapter.controlGoal('pause')).rejects.toMatchObject({ code: 40931 });
+    expect(pauseFetch).toHaveBeenCalledTimes(1);
+    await pause.adapter.dispose();
+
+    const { adapter: staleAdapter, events: staleEvents } = makeRetryAdapter();
+    const staleFetch = vi.fn(async (..._args: unknown[]) => errEnvelope(40932));
+    vi.stubGlobal('fetch', staleFetch);
+    await expect(staleAdapter.controlGoal('resume')).rejects.toMatchObject({ code: 40932 });
+    expect(staleFetch).toHaveBeenCalledTimes(1);
+    expect(staleFetch.mock.calls.every((c) => !String(c[0]).includes(':reload'))).toBe(true);
+    const staleErrs = errorEvents(staleEvents);
+    expect(staleErrs).toHaveLength(1);
+    expect(staleErrs[0]).toMatchObject({ code: 'session-stale', transient: false });
+    await staleAdapter.dispose();
+  });
+
+  it('takeoverSession()/reloadSession()/restoreSession(): 命中正确端点；忙碌时 takeover 不发请求', async () => {
+    const { adapter, as, calls } = makeAdapter();
+    await adapter.takeoverSession();
+    expect(calls[0]).toEqual({ method: 'POST', path: '/sessions/sess-1:takeover', body: {} });
+
+    await adapter.reloadSession();
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/sessions/sess-1:reload')).toBe(true);
+
+    as.terminatedByEngine = true;
+    await adapter.restoreSession();
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/sessions/sess-1:restore')).toBe(true);
+    expect(as.terminatedByEngine).toBe(false);
+    await adapter.dispose();
+
+    const busy = makeRetryAdapter();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    busy.as.active = { promptId: '', localTurn: 1, resolve: () => undefined };
+    await expect(busy.adapter.takeoverSession()).rejects.toThrow('不能接管');
+    expect(fetchMock).not.toHaveBeenCalled();
+    busy.as.active = undefined;
+    await busy.adapter.dispose();
+  });
+
+  it('reloadSession(): 40901 原样上抛，不触发 refresh（调用方排队）', async () => {
+    const { adapter, as } = makeRetryAdapter();
+    const fetchMock = vi.fn(async () => errEnvelope(40901));
+    vi.stubGlobal('fetch', fetchMock);
+    const api = vi.spyOn(as, 'api');
+    await expect(adapter.reloadSession()).rejects.toMatchObject({ code: 40901 });
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(String(api.mock.calls[0]?.[0])).toBe('POST');
+    expect(String(api.mock.calls[0]?.[1])).toBe('/sessions/sess-1:reload');
+    await adapter.dispose();
+  });
+
+  it('__global__ event.model_catalog.changed: 强制刷目录，不动 lastSeq/epoch/看门狗/onEvent', async () => {
+    vi.useFakeTimers();
+    const catalog = [{ model: 'kimi-k3', displayName: 'Kimi K3' }];
+    const catalogMock = vi.fn(async (_force?: boolean) => catalog);
+    const { adapter, as, events } = makeRetryAdapter({
+      fetchModelCatalog: catalogMock,
+    } as unknown as Partial<KapServerHost>);
+    as.lastSeq = 42;
+    as.epoch = 'session-epoch';
+    as.curModel = 'kimi-k3';
+    const feed = vi.spyOn(as.turnWatchdog, 'feed');
+    const onEvent = vi.spyOn(as, 'onEvent');
+
+    as.onWsMessage({
+      type: 'event.model_catalog.changed',
+      session_id: '__global__',
+      seq: 1,
+      epoch: 'global-epoch',
+      payload: { changed: [], unchanged: [], failed: [] },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(catalogMock).toHaveBeenCalledWith(true);
+    const models = events.filter((e) => e.type === 'models.update');
+    expect(models).toHaveLength(1);
+    expect((models[0] as Extract<EngineEvent, { type: 'models.update' }>).catalog).toEqual(catalog);
+    expect(as.lastSeq).toBe(42);
+    expect(as.epoch).toBe('session-epoch');
+    expect(feed).not.toHaveBeenCalled();
+    expect(onEvent).not.toHaveBeenCalled();
+
+    as.onWsMessage({
+      type: 'session.meta.updated',
+      session_id: 'sess-1',
+      seq: 43,
+      epoch: 'session-epoch',
+      payload: {},
+    });
+    expect(as.lastSeq).toBe(43);
+    expect(as.epoch).toBe('session-epoch');
+    expect(feed).toHaveBeenCalledTimes(1);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    await adapter.dispose();
+  });
+
+  it('retired_default 命中当前模型 → system.notice（含目标展示名），不发 profile 写', async () => {
+    vi.useFakeTimers();
+    const catalogMock = vi.fn(async (_force?: boolean) => [
+      { model: 'kimi-k4', displayName: 'Kimi K4' },
+    ]);
+    const { adapter, as, events } = makeRetryAdapter({
+      fetchModelCatalog: catalogMock,
+    } as unknown as Partial<KapServerHost>);
+    as.curModel = 'kimi-k3';
+    const api = vi.spyOn(as, 'api').mockResolvedValue({});
+
+    as.onWsMessage({
+      type: 'event.model_catalog.changed',
+      session_id: '__global__',
+      seq: 1,
+      payload: {
+        changed: [],
+        unchanged: [],
+        failed: [],
+        retired_default: { from: 'kimi-k3', to: 'kimi-k4', from_display_name: 'Kimi K3' },
+      },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const ns = notices(events);
+    expect(ns).toHaveLength(1);
+    expect(ns[0]?.text).toContain('Kimi K4');
+    expect(ns[0]?.text).toContain('Kimi K3');
+    expect(ns[0]?.text).toContain('kimi-k3');
+    expect(api.mock.calls.every((c) => c[0] === 'GET')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('event.session.archived/deleted: 匹配本会话才终止；归档打 meta patch', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    as.onWsMessage({
+      type: 'event.session.archived',
+      session_id: '__global__',
+      seq: 1,
+      payload: { sessionId: 'other' },
+    });
+    expect(events).toHaveLength(0);
+
+    as.onWsMessage({
+      type: 'event.session.archived',
+      session_id: '__global__',
+      seq: 2,
+      payload: { sessionId: 'sess-1' },
+    });
+    expect(as.terminatedByEngine).toBe(true);
+    expect(notices(events)).toHaveLength(1);
+    const meta = events.find((e) => e.type === 'session.meta') as Extract<EngineEvent, { type: 'session.meta' }>;
+    expect(meta?.patch.archived).toBe(true);
+    expect(meta?.patch.unread).toBe(false);
+    const idle = events.find((e) => e.type === 'session.status') as Extract<EngineEvent, { type: 'session.status' }>;
+    expect(idle?.status).toBe('idle');
+    expect(idle?.detail).toBe('session-archived');
+    await adapter.dispose();
+  });
+
+  it('event.session.deleted: 匹配本会话 → 通知 + idle(detail=session-deleted)，不归档', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    as.onWsMessage({
+      type: 'event.session.deleted',
+      session_id: '__global__',
+      seq: 1,
+      payload: { sessionId: 'sess-1' },
+    });
+    expect(as.terminatedByEngine).toBe(true);
+    expect(notices(events)).toHaveLength(1);
+    expect(events.some((e) => e.type === 'session.meta')).toBe(false);
+    const idle = events.find((e) => e.type === 'session.status') as Extract<EngineEvent, { type: 'session.status' }>;
+    expect(idle?.status).toBe('idle');
+    expect(idle?.detail).toBe('session-deleted');
+    await adapter.dispose();
+  });
+
+  it('event.config.changed(models): 先强制刷目录再 GET status；permission 不强制', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    const catalogMock = vi.fn(async (_force?: boolean) => {
+      order.push('catalog');
+      return [];
+    });
+    const { adapter, as } = makeRetryAdapter({
+      fetchModelCatalog: catalogMock,
+    } as unknown as Partial<KapServerHost>);
+    vi.spyOn(as, 'api').mockImplementation(async (method, path) => {
+      order.push(`${method} ${path}`);
+      return {};
+    });
+
+    as.onWsMessage({
+      type: 'event.config.changed',
+      session_id: '__global__',
+      seq: 1,
+      payload: { changedFields: ['models'] },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(order[0]).toBe('catalog');
+    expect(order).toContain('GET /sessions/sess-1/status');
+
+    order.length = 0;
+    as.onWsMessage({
+      type: 'event.config.changed',
+      session_id: '__global__',
+      seq: 2,
+      payload: { changedFields: ['permission'] },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(order).not.toContain('catalog');
+    expect(order).toContain('GET /sessions/sess-1/status');
+    await adapter.dispose();
+  });
+
+  it('startup setModel/setMode/setPlanMode 40931 → 三条 system.notice + compatAudit，start() 仍 resolve', async () => {
+    const events: EngineEvent[] = [];
+    const host = {
+      ensure: async () => ({ origin: 'http://x', token: 't', gen: 1 }),
+      fetchModelCatalog: async () => [],
+    } as unknown as KapServerHost;
+    const adapter = new KimiKapAdapter(
+      { host, cwd: '.', modelId: 'kimi-k3', permissionMode: 'yolo', planMode: true },
+      (e) => events.push(e),
+    );
+    const as = adapter as unknown as RetryInternals & {
+      openSession(): Promise<string>;
+      connectWs(): Promise<void>;
+      refreshCatalog(): Promise<void>;
+      refreshStatus(): Promise<void>;
+      refreshSkills(): Promise<void>;
+      setModel(model: string): Promise<void>;
+      setMode(mode: PermissionMode): Promise<void>;
+      setPlanMode(active: boolean): Promise<void>;
+    };
+    as.sessionId = 'sess-1';
+    as.server = { origin: 'http://x', token: 't', gen: 1 };
+    as.openSession = async () => 'sess-1';
+    as.connectWs = async () => undefined;
+    as.refreshCatalog = async () => undefined;
+    as.refreshStatus = async () => undefined;
+    as.refreshSkills = async () => undefined;
+    const err = new KapApiError(40931, 'locked', 'POST', '/sessions/sess-1/profile', 200);
+    vi.spyOn(as, 'setModel').mockRejectedValue(err);
+    vi.spyOn(as, 'setMode').mockRejectedValue(err);
+    vi.spyOn(as, 'setPlanMode').mockRejectedValue(err);
+    const audit = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+
+    await expect(adapter.start()).resolves.toEqual({ engineSessionId: 'sess-1' });
+    const ns = notices(events);
+    expect(ns).toHaveLength(3);
+    expect(ns.map((n) => n.text)).toEqual([
+      expect.stringContaining('启动时应用模型失败'),
+      expect.stringContaining('启动时应用权限模式失败'),
+      expect.stringContaining('启动时应用计划模式失败'),
+    ]);
+    expect(ns.every((n) => n.text.includes('40931'))).toBe(true);
+    expect(audit.mock.calls.filter((c) => c[1] === 'rejected-method')).toHaveLength(3);
+    await adapter.dispose();
+  });
+
+  it('reassertMode 失败 → 一条 system.notice；60s 内第二次失败不再刷', async () => {
+    vi.useFakeTimers();
+    const { adapter, as, events } = makeRetryAdapter();
+    const fetchMock = vi.fn(async () => errEnvelope(40931));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    (as as unknown as { desiredMode: string }).desiredMode = 'yolo';
+    (as as unknown as { desiredPlan: boolean }).desiredPlan = true;
+
+    (as as unknown as { reassertMode(): void }).reassertMode();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notices(events)).toHaveLength(1);
+
+    // 绕过 5s 重断言节流，但仍落在 60s 通知节流窗口内。
+    (as as unknown as { lastReassertAt: number }).lastReassertAt = 0;
+    (as as unknown as { reassertMode(): void }).reassertMode();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notices(events)).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await adapter.dispose();
+  });
+
+  it('全局目录事件 1s 尾部去抖：100ms 内两帧只强制刷一次，latest payload 生效', async () => {
+    vi.useFakeTimers();
+    const catalogMock = vi.fn(async (_force?: boolean) => []);
+    const { adapter, as } = makeRetryAdapter({
+      fetchModelCatalog: catalogMock,
+    } as unknown as Partial<KapServerHost>);
+    as.curModel = 'm';
+    vi.spyOn(as, 'api').mockResolvedValue({});
+
+    as.onWsMessage({
+      type: 'event.model_catalog.changed',
+      session_id: '__global__',
+      seq: 1,
+      payload: { changed: [], unchanged: [], failed: [] },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    as.onWsMessage({
+      type: 'event.model_catalog.changed',
+      session_id: '__global__',
+      seq: 2,
+      payload: { changed: [], unchanged: [], failed: [] },
+    });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(catalogMock).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(catalogMock).toHaveBeenCalledTimes(1);
+    await adapter.dispose();
+  });
+
+  it('同一去抖窗口 config.changed 合并 changedFields；model_catalog 保留 retired_default', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    const catalogMock = vi.fn(async (_force?: boolean) => {
+      order.push('catalog');
+      return [{ model: 'kimi-k4', displayName: 'Kimi K4' }];
+    });
+    const { adapter, as, events } = makeRetryAdapter({
+      fetchModelCatalog: catalogMock,
+    } as unknown as Partial<KapServerHost>);
+    as.curModel = 'kimi-k3';
+    vi.spyOn(as, 'api').mockImplementation(async (method, path) => {
+      order.push(`${method} ${path}`);
+      return {};
+    });
+
+    // 前一帧 models、后一帧 permission：changedFields 必须并集，不能丢掉 models。
+    as.onWsMessage({
+      type: 'event.config.changed',
+      session_id: '__global__',
+      seq: 1,
+      payload: { changedFields: ['models'] },
+    });
+    as.onWsMessage({
+      type: 'event.config.changed',
+      session_id: '__global__',
+      seq: 2,
+      payload: { changedFields: ['permission'] },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(order[0]).toBe('catalog');
+
+    // 前一帧带 retired_default、后一帧不带：公告不能被后一帧吞掉。
+    order.length = 0;
+    events.length = 0;
+    as.onWsMessage({
+      type: 'event.model_catalog.changed',
+      session_id: '__global__',
+      seq: 3,
+      payload: {
+        changed: [],
+        unchanged: [],
+        failed: [],
+        retired_default: { from: 'kimi-k3', to: 'kimi-k4', from_display_name: 'Kimi K3' },
+      },
+    });
+    as.onWsMessage({
+      type: 'event.model_catalog.changed',
+      session_id: '__global__',
+      seq: 4,
+      payload: { changed: [], unchanged: [], failed: [] },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(notices(events)).toHaveLength(1);
+    expect(notices(events)[0]?.text).toContain('Kimi K4');
+    await adapter.dispose();
+  });
+
+  it('归档/删除终态：收掉审批/提问/GoalBar，防死会话残留可点击卡', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    const internals = as as RetryInternals & {
+      pendingApprovals: Set<string>;
+      questionSteps: Map<string, unknown>;
+      questionFlows: Map<string, unknown>;
+    };
+    internals.pendingApprovals.add('ap-1');
+    internals.questionSteps.set('q-1#0', {});
+    internals.questionFlows.set('q-1', {});
+
+    as.onWsMessage({
+      type: 'event.session.deleted',
+      session_id: '__global__',
+      seq: 1,
+      payload: { sessionId: 'sess-1' },
+    });
+
+    const resolved = events
+      .filter((e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved')
+      .map((e) => e.requestId);
+    expect(resolved).toEqual(expect.arrayContaining(['ap-1', 'q-1#0']));
+    expect(events.some((e) => e.type === 'goal.update' && e.goal === null)).toBe(true);
+    expect(internals.pendingApprovals.size).toBe(0);
+    expect(internals.questionSteps.size).toBe(0);
+    expect(internals.questionFlows.size).toBe(0);
     await adapter.dispose();
   });
 });

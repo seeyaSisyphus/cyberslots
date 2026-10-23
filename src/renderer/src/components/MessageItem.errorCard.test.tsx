@@ -13,7 +13,7 @@
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import MessageItem from './MessageItem';
 import { useChatStore } from '../store/chatStore';
@@ -185,5 +185,29 @@ describe('报错卡 · 与重试行共存', () => {
     expect(el.textContent).toContain('查看原文');
     await toggleRaw(el);
     expect(el.textContent).toContain('boom body');
+  });
+});
+
+describe('报错卡 · KAP 会话占用接管', () => {
+  it('40931 卡片提供二次确认接管入口，确认后调用 IPC', async () => {
+    const takeover = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: { sessionTakeover: typeof takeover } }).cyberslots = {
+      sessionTakeover: takeover,
+    };
+    const el = await render(errMsg({ detail: { source: 'engine', code: 'session-occupied' } }));
+
+    const open = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('接管会话'));
+    expect(open, '40931 卡应提供接管入口').toBeTruthy();
+    await act(async () => {
+      open!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(el.textContent).toContain('确认接管');
+
+    const confirm = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('确认接管'));
+    expect(confirm, '二次确认按钮应出现').toBeTruthy();
+    await act(async () => {
+      confirm!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(takeover).toHaveBeenCalledWith('s-err');
   });
 });

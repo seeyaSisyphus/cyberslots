@@ -52,6 +52,10 @@ export const zh = {
   ocConnectMore: "连接更多 provider：在终端运行",
   ocHiddenCount: "已隐藏 {n} 个",
   ocManageHiddenTitle: "在设置 → 引擎 中管理展示哪些模型",
+  kimiTakeover: "接管会话",
+  kimiTakeoverConfirm: "确认接管",
+  kimiTakeoverWarning: "仅在确认另一个 Kimi Code 进程已退出时接管；对方仍在运行会让两边历史交错。",
+  kimiReload: "重载会话",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -103,4 +107,8 @@ export const en: Record<keyof typeof zh, string> = {
   ocConnectMore: "Connect more providers: run in a terminal",
   ocHiddenCount: "{n} hidden",
   ocManageHiddenTitle: "Manage which models are shown under Settings → Engines",
+  kimiTakeover: "Take over session",
+  kimiTakeoverConfirm: "Confirm takeover",
+  kimiTakeoverWarning: "Only take over after confirming the other Kimi Code process has exited; taking over while it is alive interleaves both histories.",
+  kimiReload: "Reload session",
 };

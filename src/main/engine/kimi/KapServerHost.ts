@@ -117,6 +117,9 @@ export class KapServerHost {
 
   /** `GET /models` 目录缓存（server 级、与会话无关；见 fetchModelCatalog）。 */
   private catalogCache: { at: number; entries: KimiCatalogModel[] } | undefined;
+  /** 目录请求 single-flight：N 个适配器同时收到 __global__ 事件时只发一次 GET。 */
+  private catalogInFlight: Promise<KimiCatalogModel[]> | undefined;
+  private catalogForceInFlight: Promise<KimiCatalogModel[]> | undefined;
 
   /** server 侧**实际生效**的 [secondary_model]（每次 ensure/PATCH 后回读）。
    *  与 secondaryModel（本应用想要的）分开：两者不一致时正是「显示≠实际」的现场。 */
@@ -203,9 +206,35 @@ export class KapServerHost {
    *   ① 适配器 `refreshCatalog`（会话内 `models.update` 事件的 catalog 载荷）；
    *   ② 远端目录水合（`rpcHandler` 的 `models.labels` 与思考档位兜底 ——
    *      手机端不持引擎目录，见契约 260）。
-   *  失败返回上一次成功值（无则空表）：调用方按「引擎未声明」处理，绝不猜值。 */
-  async fetchModelCatalog(): Promise<KimiCatalogModel[]> {
-    if (this.catalogCache && Date.now() - this.catalogCache.at < CATALOG_TTL_MS) return this.catalogCache.entries;
+   *  失败返回上一次成功值（无则空表）：调用方按「引擎未声明」处理，绝不猜值。
+   *  force = true 绕过 60s TTL（全局目录变更/重连），并发请求 single-flight。 */
+  async fetchModelCatalog(force = false): Promise<KimiCatalogModel[]> {
+    // force = 全局目录变更/重连：绕过 60s TTL。并发 force 调用（N 个适配器收到
+    // 同一 __global__ 帧）由 single-flight 合并成一次 GET。
+    if (!force && this.catalogCache && Date.now() - this.catalogCache.at < CATALOG_TTL_MS) {
+      return this.catalogCache.entries;
+    }
+    if (force) {
+      if (this.catalogForceInFlight) return this.catalogForceInFlight;
+      // 更早的非 force TTL 刷新可能仍在途：先等它落地，再发一次真正的新请求，
+      // 否则 catalog-change 事件会拿回变更前的缓存。
+      if (this.catalogInFlight) await this.catalogInFlight.catch(() => undefined);
+      if (this.catalogForceInFlight) return this.catalogForceInFlight;
+    } else if (this.catalogInFlight) {
+      return this.catalogInFlight;
+    }
+    const request = this.fetchModelCatalogInner();
+    this.catalogInFlight = request;
+    if (force) this.catalogForceInFlight = request;
+    try {
+      return await request;
+    } finally {
+      if (this.catalogInFlight === request) this.catalogInFlight = undefined;
+      if (this.catalogForceInFlight === request) this.catalogForceInFlight = undefined;
+    }
+  }
+
+  private async fetchModelCatalogInner(): Promise<KimiCatalogModel[]> {
     try {
       const info = await this.ensure();
       const res = await fetch(`${info.origin}/api/v1/models`, {
@@ -225,7 +254,8 @@ export class KapServerHost {
         // 目录不得写进新代次缓存（新 CLI/供应商的档位与展示名会错挂），也不得
         // 凭旧响应刷新 TTL。换代后 invalidateCatalog 已清缓存，此处返回空表即
         // 「引擎未声明」，下一次调用对新 server 重新拉。
-        if (info === this.info) this.catalogCache = { at: Date.now(), entries };
+        if (info !== this.info) return [];
+        this.catalogCache = { at: Date.now(), entries };
         return entries;
       }
       return this.catalogCache?.entries ?? [];
@@ -558,6 +588,9 @@ export class KapServerHost {
     this.liveSecondary = undefined;
     // 目录同理：换 server 可能换了 CLI 版本/供应商，旧档位不能挂在新进程上。
     this.invalidateCatalog();
+    // 旧代次的在途请求不再阻塞新代次的强制刷新（其响应由 info 代次守卫丢弃）。
+    this.catalogInFlight = undefined;
+    this.catalogForceInFlight = undefined;
 
     this.generation++;
   }

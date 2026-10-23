@@ -5625,6 +5625,30 @@ export class SessionManager {
     this.persistMetas();
   }
 
+  /** KAP 会话锁接管：仅在用户确认另一个 Kimi Code 进程已退出时调用。
+   *  适配器自己会拒绝「本会话正在跑回合」的接管；引擎错误原样上抛。 */
+  async takeoverSession(sessionId: string): Promise<void> {
+    const s = this.require(sessionId);
+    if (s.starting) await s.starting;
+    if (!s.adapter) await this.ensureRuntime(s);
+    if (!s.adapter?.takeoverSession) {
+      throw new Error(L('当前引擎不支持会话接管', 'This engine does not support session takeover'));
+    }
+    await s.adapter.takeoverSession();
+  }
+
+  /** KAP 会话重载：重读 config / 插件 / 技能 / 子代理目录；引擎忙碌时回 40901，
+   *  由调用方决定排队或提示。 */
+  async reloadSession(sessionId: string): Promise<void> {
+    const s = this.require(sessionId);
+    if (s.starting) await s.starting;
+    if (!s.adapter) await this.ensureRuntime(s);
+    if (!s.adapter?.reloadSession) {
+      throw new Error(L('当前引擎不支持会话重载', 'This engine does not support session reload'));
+    }
+    await s.adapter.reloadSession();
+  }
+
   /** 子代理模型会话覆盖：写 meta 并持久化，随后通知活跃 adapter（claude 会在
    *  下一条消息回合边界重启生效）。模型值 'inherit' 会压过全局具体模型。 */
   async setSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void> {
@@ -6120,6 +6144,16 @@ export class SessionManager {
     }
     this.persistMetas();
     this.forward(sessionId, { type: 'session.meta', patch: { archived, archivedAt: s.meta.archivedAt, unread: s.meta.unread } });
+    // KAP 引擎侧归档后本地取消归档：必须让引擎侧会话也 restore 并重置适配器
+    // 终态闩锁，否则 WS 事件会被永久丢弃。删除不可恢复，故只在 unarchive 路径。
+    if (!archived && s.adapter?.restoreSession) {
+      void s.adapter.restoreSession().catch((err) => {
+        log.warn('session', 'kimi session restore after unarchive failed', {
+          sessionId,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
   }
 
   /** 置顶/取消置顶 — 只改展示态（侧栏「置顶对话」分组），不碰引擎进程。 */

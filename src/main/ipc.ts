@@ -235,6 +235,8 @@ export function registerIpc(
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
     sessions.setModel(sessionId, modelId),
   );
+  handle(IPC.sessionTakeover, (_e, sessionId: string) => sessions.takeoverSession(sessionId));
+  handle(IPC.sessionReload, (_e, sessionId: string) => sessions.reloadSession(sessionId));
   handle(IPC.sessionAppendNote, (_e, sessionId: string, text: string) => {
     if (typeof text !== 'string' || !text.trim()) throw new Error('invalid note text');
     return sessions.appendSystemText(sessionId, text.slice(0, 600));

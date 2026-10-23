@@ -365,6 +365,18 @@ describe('KapServerHost 模型目录（/models）', () => {
     expect(calls).toHaveLength(1);
   });
 
+  it('force=true 绕过 60s 缓存；并发 force 合并为一次请求', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58644, 'tok-c4'));
+    withCatalog();
+    const host = new KapServerHost();
+
+    await host.fetchModelCatalog();
+    await Promise.all([host.fetchModelCatalog(true), host.fetchModelCatalog(true)]);
+
+    const calls = fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/models'));
+    expect(calls).toHaveLength(2);
+  });
+
   it('server 换代（reset）后缓存作废：新 CLI 的目录必须重新拉', async () => {
     state.spawn.mockImplementation(() => fakeChild(58643, 'tok-c3'));
     withCatalog();

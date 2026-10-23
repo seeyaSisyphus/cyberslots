@@ -2830,8 +2830,8 @@ export interface KimiCatalogModel {
   efforts?: string[];
   /** 默认档（合成结果，恒在 efforts 值域内）。 */
   defaultEffort?: string;
-  /** 退役迁移指引（引擎声明的替代模型与迁移说明）。**未发布的 2.3 面**：
-   *  当前无任何已发布 CLI 会下发，字段存在即为引擎已支持。 */
+  /** 退役迁移指引（引擎声明的替代模型与迁移说明）。**kimi-code 2.3.0 起正式下发**：
+   *  字段存在即为引擎已支持；消费端按 2026-10-22 对接收口接线 UI（见 §4.26）。 */
   upgrade?: { model: string; migrationMarkdown: string; retirementAt?: string };
 }
 

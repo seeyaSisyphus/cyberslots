@@ -75,6 +75,24 @@ export interface EngineAdapter {
    */
   fork?(): Promise<{ engineSessionId: string } | null>;
   /**
+   * 接管一个**用户已确认持有者进程已退出**的会话锁（KAP `POST :takeover`）。
+   * 会话级操作；引擎错误必须原样上抛（UI 据此展示占用/失败原因），不得吞成
+   * 成功。服务端不做 liveness 检查 —— 对端仍活着时接管会让两边历史交错，
+   * 调用方必须先经确认弹层。
+   */
+  takeoverSession?(): Promise<void>;
+  /**
+   * 重载会话（KAP `POST :reload`）：重新读取配置/插件/工作区并 close+resume。
+   * 会话级操作；忙时引擎回 40901（有 agent loop/压缩在跑），调用方排队重试，
+   * 适配器不得自动重试或吞错。
+   */
+  reloadSession?(): Promise<void>;
+  /**
+   * 恢复被引擎侧归档的会话（KAP `POST :restore`）：本地取消归档时调用，
+   * 让引擎侧会话重新可见并重新挂 WS。删除不可恢复。
+   */
+  restoreSession?(): Promise<void>;
+  /**
    * **惰性分叉源采集**（不执行 fork）：返回「从哪个线程分叉 + 分叉到哪个回合」。
    * 供引擎把 fork 的**执行**推迟到分支自己的进程（codex：fork 出的线程其 rollout
    * writer 归**执行 fork 的进程**，父进程代劳会让分支永远 resume 不上 —— 2026-10-07

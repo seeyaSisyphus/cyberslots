@@ -260,7 +260,29 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
   // `ErrorBubble` 消费同一函数，两端对同一份 detail 必然得出相同结论。
   const view = errorCardView(msg.detail);
   const [rawOpen, setRawOpen] = useState(false);
+  const [takeoverArmed, setTakeoverArmed] = useState(false);
+  const [takeoverError, setTakeoverError] = useState<string | null>(null);
+  const [reloadError, setReloadError] = useState<string | null>(null);
   const { isCopied, copy } = useCopyFeedback();
+  const canTakeover = msg.detail?.code === 'session-occupied';
+  const canReload = msg.detail?.code === 'session-stale';
+  const doTakeover = async (): Promise<void> => {
+    try {
+      await window.cyberslots.sessionTakeover(sessionId);
+      setTakeoverArmed(false);
+      setTakeoverError(null);
+    } catch (err) {
+      setTakeoverError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const doReload = async (): Promise<void> => {
+    try {
+      await window.cyberslots.sessionReload(sessionId);
+      setReloadError(null);
+    } catch (err) {
+      setReloadError(err instanceof Error ? err.message : String(err));
+    }
+  };
   return (
     <div className="flex items-start gap-2 rounded-xl border border-err/30 bg-err/5 px-4 py-2.5 text-ui text-err">
       <CircleAlert size={15} className="mt-0.5 shrink-0" />
@@ -315,6 +337,50 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
               </div>
             </Collapsible>
           </>
+        )}
+        {canReload && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-soft">
+            <button
+              type="button"
+              onClick={() => void doReload()}
+              className="rounded-full border border-line px-2.5 py-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              {t('kimiReload')}
+            </button>
+            {reloadError && <span className="text-err">{reloadError}</span>}
+          </div>
+        )}
+        {canTakeover && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px] text-ink-soft">
+            {takeoverArmed ? (
+              <>
+                <span className="text-ink-soft">{t('kimiTakeoverWarning')}</span>
+                <button
+                  type="button"
+                  onClick={() => void doTakeover()}
+                  className="rounded-full border border-err/30 px-2.5 py-1 text-err transition hover:bg-err/10"
+                >
+                  {t('kimiTakeoverConfirm')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTakeoverArmed(false)}
+                  className="rounded-full border border-line px-2.5 py-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {t('cancel')}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setTakeoverArmed(true)}
+                className="rounded-full border border-err/30 px-2.5 py-1 text-err transition hover:bg-err/10"
+              >
+                {t('kimiTakeover')}
+              </button>
+            )}
+            {takeoverError && <span className="text-err">{takeoverError}</span>}
+          </div>
         )}
         {retry?.exhausted ? (
           <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
