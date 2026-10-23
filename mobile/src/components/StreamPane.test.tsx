@@ -4,6 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StreamPane } from './StreamPane';
 import { buildRenderItems } from './StreamItems';
+import type { RemoteMessage } from '../rpc/protocol';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -29,7 +30,8 @@ afterEach(() => {
 });
 
 async function render(scrollKey = 'task-1', initialPosition: 'top' | 'bottom' = 'bottom', showBackToBottom = true) {
-  const items = buildRenderItems([{ kind: 'text', id: 'text-1', turnId: 1, text: `output ${height}`, streaming: true, createdAt: 1 }]);
+  // 显式落地端内消息类型（buildRenderItems 泛型化后，字面量数组不再由参数上下文收窄 kind）。
+  const items = buildRenderItems<RemoteMessage>([{ kind: 'text', id: 'text-1', turnId: 1, text: `output ${height}`, streaming: true, createdAt: 1 }]);
   await act(async () => { root.render(<StreamPane items={items} ctx={{ canUndo: false, busy: true }} scrollKey={scrollKey} initialPosition={initialPosition} showBackToBottom={showBackToBottom} />); });
   return host.querySelector<HTMLElement>('[data-stream-pane]')!;
 }

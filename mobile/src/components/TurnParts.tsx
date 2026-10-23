@@ -21,7 +21,6 @@ import {
   summarizeActivity,
   toolPresentationOf,
 } from '@shared/toolPresentation';
-import { orbitStarPath } from '@shared/starGlyphs';
 import type { RemoteMessage, RemoteTurnUsageCost, RemoteWorkflowAgentTranscript, RemoteWorkflowPhaseView } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
@@ -34,7 +33,7 @@ import { toolGroupSummary } from '@shared/turnFold';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { copyText } from '../services/clipboard';
 import { ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck, Copy, Infinity, Radar } from 'lucide-react';
-import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { normalizeInputTokens, type TurnMetrics } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
@@ -65,13 +64,15 @@ import {
 } from '@shared/workflowStatus';
 import { WORKFLOW_FAILURE_MISSING_KEY, workflowFailureView } from '@shared/workflowFailure';
 import { workflowMemberTally } from '@shared/workflowMembers';
-import { isLongSubagentBody, isReceiptRowRedundant, isSummaryRedundantByTranscript, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { useLongBodyFold } from '@shared-ui/hooks/useLongBodyFold';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
 import { SubagentLivenessChip } from './SubagentLivenessChip';
+import { SubagentStats } from './SubagentStats';
 import { haptics } from '../services/haptics';
 import { TaskLegacyMembers } from './TaskLegacyMembers';
 import { legacyBadgeVisibility, taskCardTitle, taskSheetProps, taskTranscriptNotice } from './taskCardLegacy';
@@ -85,6 +86,9 @@ import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 // 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
 import { hasBody, useMessageBody } from './useToolBody';
 import { SkillProposalCard } from './SkillProposalCard';
+import { AgentOrbitRing } from './AgentOrbitRing';
+import { RowIconSlot } from './RowIconSlot';
+import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 
 // ------------------------------------------------------------------ 图标
 
@@ -240,22 +244,7 @@ export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass'
   );
 }
 
-/** 单行左侧对齐图标插槽（14px 定宽定高 + 居中对齐，让 13px 图标、12px/13px spinner 与 3px 竖刻度在同一垂线上对齐）。 */
-export function RowIconSlot({
-  children,
-  className = '',
-  style,
-}: {
-  children: React.ReactNode;
-  className?: string;
-  style?: React.CSSProperties;
-}): JSX.Element {
-  return (
-    <span className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center ${className}`} style={style}>
-      {children}
-    </span>
-  );
-}
+export { RowIconSlot };
 
 // ------------------------------------------------------------- 折叠容器
 
@@ -280,42 +269,10 @@ function Collapsible({ open, children }: { open: boolean; children: React.ReactN
 
 // ---------------------------------------------------------- 长正文折叠
 
-/**
- * 长正文折叠状态 —— **手机端唯一实现**（过程流正文 / 任务书 / 结果摘要共用）。
- * 「算不算超大」由 `@shared/subagentTranscript` 的 `isLongSubagentBody` 判定，阈值与
- * 桌面端**同一常量**（双端同阈值、同交互）。
- *
- * 「一旦展开过就不再自动回落」：正文随流式 delta 长大，跨过阈值那一帧若按「超阈值即
- * 收起」重算，正在读的正文会从眼前被折叠掉。故「已平铺在屏上」是一个**钉住态**
- * （`pinned`）：钉住时保持展开，只有用户显式点「折叠」才解除；首帧即超阈值（打开一张
- * 历史卡）的默认收起。
- */
-function useLongBodyFold(text: string): { long: boolean; expanded: boolean; toggle: () => void } {
-  // `pinned` 的**初值**就是「挂载那一刻是不是短正文」：正文只增不减、实例又按消息 id
-  // 复用，故这一个初值就是「曾平铺在屏上」的全部事实 —— 短起手的实例跨过阈值时不会被
-  // 收起，长起手的默认收起。**必须是 state 而不是 ref**：用户点「折叠」要真的收起，
-  // 收起 = 把这个钉住态翻回 false，只改 ref 不触发重渲染，点了没反应（桌面端同款实现的
-  // 第一版正是 ref，自检当场抓出来）。
-  const [pinned, setPinned] = useState<boolean>(() => !isLongSubagentBody(text));
-  const [open, setOpen] = useState(false);
-  const long = isLongSubagentBody(text);
-  // 兜底：同一实例被复用到更短的正文（长起手 → 变短）时同样保持展开。
-  if (!long && !pinned) setPinned(true);
-  const expanded = open || pinned;
-  const toggle = (): void => {
-    if (expanded) {
-      setPinned(false);
-      setOpen(false);
-    } else {
-      setOpen(true);
-    }
-  };
-  return { long, expanded, toggle };
-}
-
 /** 长正文 markdown：超阈值默认收起（一行「展开长正文（N 字）」），点开才把 markdown
  *  挂进 DOM —— 展开是逐字全文，**不是截断**；阈值以内的正文与既有渲染逐字一致。
- *  过程流正文 / 任务书 / 结果摘要三处共用本组件（勿各自再写一份折叠）。 */
+ *  过程流正文 / 任务书 / 结果摘要三处共用本组件（勿各自再写一份折叠）；折叠状态机
+ *  在 `@shared-ui/hooks/useLongBodyFold`（与桌面同一份）。 */
 export function LongBodyMd({ text, streaming, onImage, onOpenFileRef }: {
   text: string;
   streaming?: boolean;
@@ -376,20 +333,6 @@ export function ThinkingBlock({
   // 默认一律折叠（含流式中）；用户点击展开/收起。
   const open = controlled ? expanded : userOpen ?? false;
 
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const [hasScrolledTop, setHasScrolledTop] = useState(false);
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (el) {
-      if (streaming && open) el.scrollTop = el.scrollHeight;
-      setHasScrolledTop(el.scrollTop > 2);
-    }
-  }, [text, streaming, open]);
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const scrolled = e.currentTarget.scrollTop > 2;
-    if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
-  };
-
   // 流式中每秒走表；结束后用定格的 durationMs
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
@@ -426,26 +369,8 @@ export function ThinkingBlock({
         )}
       </button>
       <Collapsible open={open && !!text}>
-        {/* 外层容器维持边框与左缩进；渐隐遮罩只作用于正文（不作用于此层，左边线保持实色连续） */}
-        <div className="ml-[6px] mt-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
-          {/* 滚动视窗：思考过程最大展开 5 行（5 * 24px = 120px，不足 5 行高度自适应紧凑无空白），自动贴底滚动，无滚动条。
-              向上卷入顶部时以柔和文字渐隐遮罩柔化，避免半截字硬切（低浓度 + 宽羽化带，不产生生硬暗带）。 */}
-          <div
-            ref={bodyRef}
-            onScroll={handleScroll}
-            className={`no-scrollbar h-auto whitespace-pre-wrap text-[13px] leading-6 ${
-              streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
-            }`}
-            style={{
-              color: 'var(--ink-soft)',
-              overflowWrap: 'anywhere',
-              WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-              maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-            }}
-          >
-            {text.trimEnd()}
-          </div>
-        </div>
+        {/* 外层缩进/实色左边线、正文限高与顶部渐隐遮罩统一由共享件持有（跨端唯一实现）。 */}
+        <ThinkingRevealWindow text={text} streaming={streaming} textClassName="text-[13px]" />
       </Collapsible>
     </div>
   );
@@ -866,46 +791,7 @@ export function WorkflowCard({
               strokeWidth={2.2}
               className={CARD_ICON_CLASS[statusTone]}
             />
-            {active && (
-              <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-                <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                  {/* 金色引力星轨 */}
-                  <circle
-                    cx="16"
-                    cy="16"
-                    r="14"
-                    stroke="var(--accent)"
-                    strokeWidth="0.75"
-                    strokeDasharray="1.5 2.5"
-                    opacity="0.35"
-                  />
-                  {/* 顺时针公转星芒群 */}
-                  <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                    {/* 主星芒 (12点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '0s' }}
-                      d={orbitStarPath(16, 2, 2.6)}
-                      fill="var(--brand-star)"
-                    />
-                    {/* 次星芒 (4点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '-0.8s' }}
-                      d={orbitStarPath(28.12, 23, 2.0)}
-                      fill="var(--brand-star)"
-                    />
-                    {/* 伴星芒 (8点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '-0.4s' }}
-                      d={orbitStarPath(3.88, 23, 1.6)}
-                      fill="var(--brand-star)"
-                    />
-                  </g>
-                </svg>
-              </div>
-            )}
+            {active && <AgentOrbitRing />}
           </span>
   
           {/* 标题与统计胶囊 */}
@@ -1669,38 +1555,7 @@ export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
 // 轨道小星 path 已下沉 @shared/starGlyphs（与桌面/手机 PlanetOrbit 同一份）。
 
-/**
- * 子代理三维性能指标（tok / 耗时 / 工具数）—— **双端唯一实现**（桌面 SubagentSection
- * 同款口径的镜像件；桌面在 `src/renderer/src/components/SubagentTranscript.tsx`）。
- *
- * 视觉契约（2026-09-27 分隔线收敛 + 模块身份）：
- *  - **只出内容，不出 chrome**（无边框、无底色、无 padding）—— 面板外框由调用方给，
- *    这样它才能与紧随其后的转录**共用同一条入口线**：stats 在场时由 stats 承担
- *    「卡头 → 过程」那条线，转录容器就不再画线（否则两面板各画一条 = 两根连排横线，
- *    这是「线太多」的主因）。
- *  - **模块身份靠标签而非分隔线**：`用量` 小标与转录的 `执行过程` 同款（uppercase
- *    tracking 弱色），线少了但「这是另一块」照样一眼可辨 —— 卡内既有设计语言本就
- *    如此（任务 / 结果摘要 / 执行过程都靠标签立身份）。
- *  - 数值行**不再挂 `border-b`** —— 它下面没有需要分隔的东西，纯冗余（旧实现有）。
- *  - 图标（⚡/⏱️/🔧）是手机端口径；桌面同位置只给纯文本，双端语义一致、字面各随其端。
- */
-export function SubagentStats({
-  stats,
-}: {
-  stats: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
-}): JSX.Element {
-  const t = useT();
-  return (
-    <>
-      <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentUsage')}</div>
-      <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-ink-faint">
-        {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
-        {stats.totalDurationMs != null && <span>⏱️ {fmtDurationShort(stats.totalDurationMs)}</span>}
-        {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
-      </div>
-    </>
-  );
-}
+export { SubagentStats };
 
 /** 子代理任务卡（TaskCard 移动端高科技感重塑）：
  *  左侧星环公转 Loading + 纯净宽标题 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
@@ -1882,17 +1737,16 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   //     承载，且必须排在最前（此前它被当状态摘要排在过程流之后，读起来像任务卡跑到了后面）。
   const briefInBubble = !!taskView?.taskPrompt;
   const briefOnly = !!summary && !taskView?.receipt && (briefInBubble ? summary === taskView.taskPrompt : active);
-  // 回执文案是否已被任务书取代（**双端同源判据**，见 @shared/subagentTranscript）：卡上已有
-  // 派发任务书时回执行是纯冗余（「已受理」已由「后台」微标 + 在途进度行 + 卡头星环承载），
-  // dsh 那类未改写回执的引擎更会把裸 childId 摆上卡面 —— 故该行不再呈现。**只作用于呈现**：
-  // `receipt` 标记与 codec/historySeed 的「回执 ≠ 结果」守卫一律不动，任务书气泡照旧置顶。
-  // 判据只看「任务书正文在不在」—— 刻意不读 `taskPromptMissing`：投影层在有正文时本就
-  // 抹掉该键，读它会让双端对同一张卡给出相反判定（对抗审核 2026-10-07 逮到的端差）。
-  const receiptRowHidden = isReceiptRowRedundant(taskView?.receipt, taskView?.taskPrompt);
-  // 摘要已被上方转录正文覆盖 → 卡尾不再重复渲染（双端同源判据，见 @shared/subagentTranscript）。
-  // `!receipt`：派发回执卡不回退本判据 —— 回执文案是派发 ack，不是结论。
+  // 结果摘要段是否渲染：唯一判据在 `@shared/subagentTranscript` 的
+  // `shouldRenderSubagentResult`（卡内 / 大窗 / 宿主三处同源）。卡内额外保留
+  // `briefOnly`：没有任务书的旧卡，运行中的 `text` 就是任务书本身，不当作结果摘要。
   // 用已合并 `body` 的 `transcript`：卡内与抽屉同源，不会「抽屉抑制、卡内没抑制」。
-  const summaryRedundant = !taskView?.receipt && isSummaryRedundantByTranscript(summary, transcript);
+  const showResult = shouldRenderSubagentResult({
+    summary,
+    taskPrompt: taskView?.taskPrompt,
+    entries: transcript,
+    receipt: taskView?.receipt,
+  });
   const hasDetail = legacyBatch || !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt
     || taskView?.taskPromptMissing || taskView?.bgTracking === 'detached' || taskView?.bgFallbackSettled || statsMissing
     // 过程流未随帧时同样要可展开（点按取回后才有内容）。
@@ -1972,46 +1826,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           ) : (
             <Ic name={wait ? 'hourglass' : 'bot'} size={12} className={wait && active ? 'hourglass-flip' : undefined} />
           )}
-          {active && !wait && (
-            <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                {/* 金色引力星轨 */}
-                <circle
-                  cx="16"
-                  cy="16"
-                  r="14"
-                  stroke="var(--accent)"
-                  strokeWidth="0.75"
-                  strokeDasharray="1.5 2.5"
-                  opacity="0.35"
-                />
-                {/* 顺时针公转星芒群 */}
-                <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                  {/* 主星芒 (12点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '0s' }}
-                    d={orbitStarPath(16, 2, 2.6)}
-                    fill="var(--brand-star)"
-                  />
-                  {/* 次星芒 (4点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.8s' }}
-                    d={orbitStarPath(28.12, 23, 2.0)}
-                    fill="var(--brand-star)"
-                  />
-                  {/* 伴星芒 (8点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.4s' }}
-                    d={orbitStarPath(3.88, 23, 1.6)}
-                    fill="var(--brand-star)"
-                  />
-                </g>
-              </svg>
-            </div>
-          )}
+          {active && !wait && <AgentOrbitRing />}
         </span>
         {/* 标题（第一行独占空间）+ 自适应元数据（有角色/模型时出第二行，无则纯净单行）。
             `self-start` 是几何刚需、不是排版偏好：卡头按钮是 `items-center`，**无徽标行**时
@@ -2195,7 +2010,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         {transcript.length > 0 || taskView?.taskPrompt ? (
           <div
             className={`border-t border-line/60 bg-bg-canvas/30 ${
-              transcript.length > 0 && summary && !briefOnly && !summaryRedundant && !receiptRowHidden ? '' : 'pb-2.5'
+              transcript.length > 0 && showResult && summary && !briefOnly ? '' : 'pb-2.5'
             }`}
           >
             {stats && (
@@ -2206,7 +2021,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} />
             {/* 无转录时摘要由下方旧进度区展示，避免重复；任务书同文本的卡（isBriefOnly）
                 由流首的任务书气泡呈现，不再在末尾重复一遍。 */}
-            {transcript.length > 0 && summary && !briefOnly && !summaryRedundant && !receiptRowHidden && (
+            {transcript.length > 0 && showResult && summary && !briefOnly && (
               <SubagentResultSummary
                 text={summary}
                 label={resultLabel}
@@ -2216,11 +2031,11 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         ) : null}
         {/* 旧面板的**入口条件必须与块内实际会渲染的东西一致** —— 否则「条件为真、里面全被
             门控挡掉」就会留下一个空的 `border-t` + 底色条（用户看到一条无缘无故的横线与留白）。
-            本次教训（2026-10-07）：回执行被 `receiptRowHidden` 隐藏后，`!!summary` 这一项
+            本次教训（2026-10-07）：回执行被共享判据隐藏后，`!!summary` 这一项
             仍然为真，于是本块照常渲染、里面却一行都没有。`briefOnly`（既有形态）同款，
             一并按「摘要真的会渲染」收紧。 */}
         {transcript.length === 0
-          && (events.length > 0 || !!tail?.length || !!stats || (!!summary && !briefOnly && !receiptRowHidden)) && (
+          && (events.length > 0 || !!tail?.length || !!stats || (!!showResult && summary && !briefOnly)) && (
           <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
             {/* 性能指标（旧卡）：与有转录分支同款呈现，排在面板首位（AGENTS.md 契约 29）。
                 条件里含 `stats` —— 只有 stats、没有 events/tail/summary 的卡也要出本面板。 */}
@@ -2264,7 +2079,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             {/* 结果摘要：与「有转录」分支同款（markdown + 左缘强调条）—— 该分支多为旧数据
                 （无转录 = 过程流功能之前落盘的卡），样式与语义保持一致不留两套。
                 是「任务」栏内容的卡（briefOnly）已在最前渲染，此处不再重复。 */}
-            {summary && !briefOnly && !receiptRowHidden && (
+            {showResult && summary && !briefOnly && (
               <SubagentResultSummary
                 text={summary}
                 label={resultLabel}
@@ -2984,45 +2799,10 @@ function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { k
           </span>
         )}
       </button>
-      {expanded && !!msg.text && <ThinkReveal text={msg.text} streaming={running} />}
+      {expanded && !!msg.text && (
+        <ThinkingRevealWindow text={msg.text} streaming={running} tone="ink-faint" textClassName="text-[12.5px]" />
+      )}
     </>
-  );
-}
-
-/** 展开的思考正文（组内手风琴）：流式自动贴底。最大展开 5 行，不足 5 行高度自适应紧凑
- *  无空白；无滚动条，向上卷入顶部时以柔和文字渐隐遮罩柔化（不加块状阴影）。 */
-function ThinkReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
-  const ref = useRef<HTMLDivElement>(null);
-  const [hasScrolledTop, setHasScrolledTop] = useState(false);
-  useEffect(() => {
-    const el = ref.current;
-    if (el) {
-      if (streaming) el.scrollTop = el.scrollHeight;
-      setHasScrolledTop(el.scrollTop > 2);
-    }
-  }, [text, streaming]);
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const scrolled = e.currentTarget.scrollTop > 2;
-    if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
-  };
-  return (
-    <div className="ml-[6px] mt-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
-      <div
-        ref={ref}
-        onScroll={handleScroll}
-        className={`no-scrollbar h-auto whitespace-pre-wrap text-[12.5px] leading-6 ${
-          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
-        }`}
-        style={{
-          color: 'var(--ink-faint)',
-          overflowWrap: 'anywhere',
-          WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-          maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-        }}
-      >
-        {text.trimEnd()}
-      </div>
-    </div>
   );
 }
 
@@ -3256,7 +3036,7 @@ function ActivityWindow({
       </div>
       {/* 兜底：被展开的思考行滚出尾部视窗时，正文渲染到视窗下方 */}
       {revealed.map((r) => (
-        <ThinkReveal key={r.id} text={r.text} streaming={r.streaming} />
+        <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
       ))}
     </div>
   );

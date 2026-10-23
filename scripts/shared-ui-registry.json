@@ -64,6 +64,56 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 120 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "RowIconSlot",
+      "shared": "src/shared-ui/components/RowIconSlot.tsx",
+      "desktop": "src/renderer/src/components/RowIconSlot.tsx",
+      "mobile": "mobile/src/components/RowIconSlot.tsx",
+      "exports": ["RowIconSlot"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "AgentOrbitRing",
+      "shared": "src/shared-ui/components/AgentOrbitRing.tsx",
+      "desktop": "src/renderer/src/components/AgentOrbitRing.tsx",
+      "mobile": "mobile/src/components/AgentOrbitRing.tsx",
+      "exports": ["AgentOrbitRing"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "ThinkingRevealWindow",
+      "shared": "src/shared-ui/components/ThinkingRevealWindow.tsx",
+      "desktop": "src/renderer/src/components/ThinkingRevealWindow.tsx",
+      "mobile": "mobile/src/components/ThinkingRevealWindow.tsx",
+      "exports": ["ThinkingRevealWindow"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "SubagentStats",
+      "shared": "src/shared-ui/components/SubagentStatsView.tsx",
+      "desktop": "src/renderer/src/components/SubagentStats.tsx",
+      "mobile": "mobile/src/components/SubagentStats.tsx",
+      "exports": ["SubagentStatsView"],
+      "publicExports": { "SubagentStats": "SubagentStatsView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入 usage 标签，showIcons=false（纯文本），标签字号 text-[10px]",
+        "mobile": "memo 适配器：useT 注入 usage 标签，showIcons=true（⚡/⏱️/🔧），标签字号 text-[9.5px]"
+      },
+      "wrapperBudget": { "lines": 16, "statements": 3, "tokens": 120 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "SubagentResultSection",
+      "shared": "src/shared-ui/components/SubagentResultSectionView.tsx",
+      "desktop": "src/renderer/src/components/SubagentResultSection.tsx",
+      "mobile": "mobile/src/components/SubagentResultSection.tsx",
+      "exports": ["SubagentResultSectionView"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

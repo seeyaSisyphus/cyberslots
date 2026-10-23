@@ -52,7 +52,7 @@ export class DocumentFailureCache {
       if (!existsSync(this.file)) return this.entries;
       const raw = JSON.parse(readFileSync(this.file, 'utf8')) as Record<string, unknown>;
       const cutoff = Date.now() - TTL_MS;
-      for (const [k, v] of Object.entries(raw)) {
+      for (const v of Object.values(raw)) {
         if (!v || typeof v !== 'object') continue;
         const e = v as Partial<FailureEntry>;
         if (typeof e.engine !== 'string' || typeof e.modelId !== 'string' || typeof e.ext !== 'string') continue;

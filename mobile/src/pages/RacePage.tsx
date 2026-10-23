@@ -28,6 +28,7 @@ import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { auditSummaryFallback, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage, tuneableRolesForStage } from '@shared/race';
+import { raceCircuitRank } from '@shared/raceRoleState';
 import { fmtTokens } from '@shared/format';
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
@@ -68,11 +69,6 @@ const STAGE_KEYS: Record<RemoteRaceStage, MobileMsgKey> = {
 
 /** race 尚未同步时的 roles 兜底（hook 需要无条件执行，缺省态退化为空数组）。 */
 const EMPTY_ROLES: ReturnType<typeof mobileRaceRolesForStage> = [];
-
-function stageRank(stage: RemoteRaceStage): number {
-  if (stage === 'repairing') return STAGE_ORDER.indexOf('building');
-  return Math.max(0, STAGE_ORDER.indexOf(stage));
-}
 
 function laneStatus(
   view: { finished: boolean; active: boolean; status?: string },
@@ -412,7 +408,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       </div>
     );
   }
-  const currentIdx = stageRank(race.stage);
+  // 进度秩（已到达语义）：repairing 视作已到审计段 —— 修复意味着审计跑过并判了 FAIL。
+  const currentIdx = raceCircuitRank(race.stage);
+  // 进度线画到「当前节点」而非「已达秩」：修复回环中审计节点已到达（秩 4），
+  // 但当前节点回到执行（秩 3），线不该越过执行（与桌面 RaceCircuit 连线同口径）。
+  const fillIdx = race.stage === 'repairing' ? raceCircuitRank('building') : currentIdx;
 
   const stageShortLabel = (stage: RemoteRaceStage): string => {
     switch (stage) {
@@ -536,14 +536,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               className="absolute top-[17px] h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
               style={{
                 left: 'calc(100% / 12)',
-                width: `calc((100% - 100% / 6) * ${Math.min(1, Math.max(0, currentIdx / (STAGE_ORDER.length - 1)))})`,
+                width: `calc((100% - 100% / 6) * ${Math.min(1, Math.max(0, fillIdx / (STAGE_ORDER.length - 1)))})`,
                 background: 'var(--accent)',
               }}
             />
             {/* 6 节点网格 */}
             <div className="relative grid grid-cols-6 items-start gap-0.5">
               {STAGE_ORDER.map((stage, i) => {
-                const rank = stageRank(stage);
+                const rank = raceCircuitRank(stage);
                 const isPassed = rank < currentIdx;
                 const isCurrent = race.stage === stage || (race.stage === 'repairing' && stage === 'building');
                 // 回环进行中：审计节点已跑过且判了 FAIL —— 既不是「未达」（灰），
@@ -582,7 +582,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         boxShadow: isCurrent ? '0 0 10px color-mix(in srgb, var(--accent) 45%, transparent)' : 'none',
                       }}
                     >
-                      {isPassed ? '✓' : i + 1}
+                      {isPassed && !isCurrent ? '✓' : i + 1}
                       {isRunning && <PlanetOrbit />}
                     </div>
 

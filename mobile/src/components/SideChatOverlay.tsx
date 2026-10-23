@@ -20,33 +20,28 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { GitFork, CircleAlert, Image as ImageIcon, Mic, Paperclip, Square, Trash2 } from 'lucide-react';
 
 import type { RemoteMessage, SidechatOpenResult } from '../rpc/protocol';
-
-// 共享真源泛型落地为手机端消息类型（本地别名）。
-type RenderItem = RenderItemOf<RemoteMessage>;
-type StreamItem = StreamItemOf<RemoteMessage>;
 import { RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, client, fetchOlderPage, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
-import { MessageBubble } from './MessageBubble';
 import { DocumentDraftRow, HiddenAttachmentInput, ImageDraftRow } from './AttachmentDraftRow';
 import { Lightbox } from './Lightbox';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
-import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
-import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
-import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
+import { Ic, useTurnTexts } from './TurnParts';
+import { RenderItemNode, buildRenderItems, renderItemKey, type StreamRenderContext } from './StreamItems';
 import { SessionIdContext } from './sessionScope';
-import { buildStream, foldFinishedTurns, hasVisibleActivity, shouldShowWorkingTail, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useDocumentDrafts } from '../hooks/useDocumentDrafts';
-import { useT, useI18nStore } from '../i18n';
+import { useT, useI18nStore, translate } from '../i18n';
 import { haptics } from '../services/haptics';
 import { copyText } from '../services/clipboard';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
@@ -60,7 +55,7 @@ import {
   mergeAttachmentPayload,
 } from '../services/attachments';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
-import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemKey, type MessageWindow } from '../pages/messageWindow';
+import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, type MessageWindow } from '../pages/messageWindow';
 
 /** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
 const REFETCH_DELAYS = [300, 1200, 4000];
@@ -166,41 +161,42 @@ export default function SideChatOverlay({
     return () => window.removeEventListener('resize', adjustInputHeight);
   }, [adjustInputHeight]);
   const settings = useRemoteStore((s) => s.settings);
-  // ── STT 语音识别状态机（与 SessionPage 同构；Sidechat 也支持语音输入）──
-  const [sttActive, setSttActive] = useState(false);
-  const [sttReady, setSttReady] = useState(false);
-  const [sttFinalText, setSttFinalText] = useState('');
-  const [sttInterim, setSttInterim] = useState('');
-  const [sttVolume, setSttVolume] = useState(0);
-  const sttClientRef = useRef<VoiceClientHolder | null>(null);
-  const sttEpochRef = useRef(0);
-  const sttActiveRef = useRef(false);
-  /** 收尾冲刷在途：stop() 已发出、等待服务端回冲最后稳态结果（onStopped/兜底超时结算）。 */
-  const sttFinishingRef = useRef(false);
-  const sttFlushTimerRef = useRef<number | null>(null);
-  /** 新分句开始时被提升结算的 interim 文本（服务端漏发 final 的兜底），用于迟到 final 去重。 */
-  const sttLastPromotedRef = useRef('');
-  const sttFinalTextRef = useRef('');
-  const sttInterimRef = useRef('');
-  const sttSelectionRef = useRef<TextSelection | null>(null);
-  const sttInputRef = useRef(input);
-  sttInputRef.current = input;
-
-  /** 实时记录用户在 Sidechat 输入框中的光标/选区位置 */
-  const recordSelection = useCallback((targetEl?: HTMLTextAreaElement | null) => {
-    const el = targetEl ?? inputRef.current;
-    if (el) {
-      sttSelectionRef.current = {
-        start: el.selectionStart,
-        end: el.selectionEnd,
-      };
-    }
-  }, []);
-
-  const sttLiveText = useMemo(() => {
-    const parts = [sttFinalText.trim(), sttInterim.trim()].filter(Boolean);
-    return parts.join(' ');
-  }, [sttFinalText, sttInterim]);
+  // ── STT 语音识别状态机（共享 hook：与 SessionPage 同一套收尾冲刷/防丢字逻辑）──
+  const {
+    sttActive,
+    sttReady,
+    sttVolume,
+    sttLiveText,
+    toggleVoiceInput,
+    stopVoiceInput,
+    completeVoiceFinish,
+    recordSelection,
+    isVoiceBusy,
+  } = useVoiceInput({
+    sessionId,
+    // 分支输入框是本地 state：长驻回调读最新渲染值，结算写回 setInput。
+    getBaseText: () => input,
+    commitText: (_ownerSessionId, next, cursor) => {
+      setInput(next);
+      const targetEl = inputRef.current;
+      if (targetEl) {
+        requestAnimationFrame(() => {
+          try {
+            targetEl.setSelectionRange(cursor, cursor);
+          } catch {
+            // ignore
+          }
+        });
+      }
+    },
+    getSelection: () => {
+      const el = inputRef.current;
+      return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
+    },
+    onError: (message) => {
+      toast(message || '语音识别出错');
+    },
+  });
   // 图片附件草稿按分支 id 存 store（切出/重开覆盖层不丢；同 SessionPage 机制）。
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
   const setDraftImages = useRemoteStore((s) => s.setDraftImages);
@@ -234,233 +230,6 @@ export default function SideChatOverlay({
   const prependCompRef = useRef<{ height: number; top: number } | null>(null);
 
   const busy = sending || running || dispatching;
-  /** 结算语音输入：收集已识别分句与 interim 文本（含收尾冲刷窗口内迟到的稳态结果），
-   *  插入至光标所在位置并恢复光标。幂等——文本已清空后重复调用退化为原样返回。 */
-  const completeVoiceFinish = useCallback((explicitBase?: string): string => {
-    sttEpochRef.current += 1;
-    sttActiveRef.current = false;
-    sttFinishingRef.current = false;
-    if (sttFlushTimerRef.current !== null) {
-      clearTimeout(sttFlushTimerRef.current);
-      sttFlushTimerRef.current = null;
-    }
-    // 同步结算路径（发送/重开/切分支/卸载）客户端可能仍在录音：必须停止采集释放麦克风。
-    // 冲刷在途时为无害重入（stop 幂等，迟到的 onStopped 已被上方 epoch 封死）。
-    sttClientRef.current?.stop();
-    const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
-    const voiceText = voiceParts.join(' ');
-    const base = explicitBase !== undefined ? explicitBase : sttInputRef.current;
-    let next = base;
-
-    if (voiceText) {
-      const spliceRes = spliceVoiceText(base, sttSelectionRef.current, voiceText);
-      next = spliceRes.text;
-      sttInputRef.current = next;
-      setInput(next);
-      const nextCursor = spliceRes.cursor;
-      sttSelectionRef.current = { start: nextCursor, end: nextCursor };
-
-      const targetEl = inputRef.current;
-      if (targetEl) {
-        requestAnimationFrame(() => {
-          try {
-            targetEl.setSelectionRange(nextCursor, nextCursor);
-          } catch {
-            // ignore
-          }
-        });
-      }
-    }
-
-    setSttActive(false);
-    setSttReady(false);
-    setSttFinalText('');
-    setSttInterim('');
-    setSttVolume(0);
-    sttFinalTextRef.current = '';
-    sttInterimRef.current = '';
-    sttLastPromotedRef.current = '';
-
-    return next;
-  }, []);
-
-  const completeVoiceFinishRef = useRef(completeVoiceFinish);
-  completeVoiceFinishRef.current = completeVoiceFinish;
-
-  /** 结束语音输入：通知客户端 stop() 并进入最长 ~600ms 的收尾冲刷窗口——期间浮层保持展示，
-   *  服务端回冲的最后稳态结果仍计入 refs；窗口结束（onStopped/兜底定时器）或再次点按时由
-   *  completeVoiceFinish 一次性结算落框。杜绝旧实现「先封 epoch 再 stop」把句尾冲刷结果
-   *  整段丢弃，以及快速重开录音被旧 stop 定时器静默杀死的问题。 */
-  const finishVoiceInput = useCallback((explicitBase?: string): string => {
-    if (sttFinishingRef.current || !sttActiveRef.current) {
-      // 冲刷中再点（或防御性调用）= 立即结算
-      return completeVoiceFinish(explicitBase);
-    }
-    sttActiveRef.current = false;
-    sttFinishingRef.current = true;
-    sttClientRef.current?.stop();
-    // onStopped 可能已同步结算（防御）；仍在冲刷中才挂兜底定时器
-    if (sttFinishingRef.current) {
-      // 兜底：死会话/异常下 onStopped 不会到达，窗口结束后必须强制结算
-      sttFlushTimerRef.current = window.setTimeout(() => {
-        sttFlushTimerRef.current = null;
-        completeVoiceFinishRef.current();
-      }, 800);
-    }
-    return explicitBase !== undefined ? explicitBase : sttInputRef.current;
-  }, [completeVoiceFinish]);
-
-  const stopVoiceInput = useCallback((): void => {
-    finishVoiceInput();
-  }, [finishVoiceInput]);
-
-  const startVoiceInput = useCallback(async (): Promise<void> => {
-    if (sttActiveRef.current) return;
-    if (sttFinishingRef.current) {
-      // 上一轮收尾冲刷未完成：先同步结算（上轮文本立即落框）再开新录音，杜绝快速重开丢字
-      completeVoiceFinish();
-    }
-    sttActiveRef.current = true;
-    // 开始录音前主动快照一次当前输入框光标位置
-    const targetEl = inputRef.current;
-    if (targetEl) {
-      sttSelectionRef.current = {
-        start: targetEl.selectionStart,
-        end: targetEl.selectionEnd,
-      };
-    }
-    // 读 store 最新 settings（闭包捕获值可能因异步 hydrate 或设置变更而过期）
-    const liveStt = useRemoteStore.getState().settings?.stt;
-    if (!sttClientRef.current) sttClientRef.current = new VoiceClientHolder();
-    const clientInstance = sttClientRef.current.acquire(liveStt?.provider);
-    const epoch = ++sttEpochRef.current;
-    setSttActive(true);
-    setSttReady(false);
-    setSttFinalText('');
-    setSttInterim('');
-    setSttVolume(0);
-    sttFinalTextRef.current = '';
-    sttInterimRef.current = '';
-    sttLastPromotedRef.current = '';
-    haptics.impact('light');
-
-    try {
-      await clientInstance.start(
-        sessionId,
-        {
-          onReady: () => {
-            if (epoch !== sttEpochRef.current) return;
-            setSttReady(true);
-            haptics.selection();
-          },
-          onInterim: (text: string, sliceType?: number) => {
-            if (epoch !== sttEpochRef.current) return;
-            // 新分句开始但上一分句的 final 未到达（服务端/网络漏发 slice_type=2）：
-            // 先把未结算 interim 提升为 final，防止整句被新分句替换后蒸发
-            if (sliceType === 0 && sttInterimRef.current.trim()) {
-              const promoted = sttInterimRef.current.trim();
-              sttLastPromotedRef.current = promoted;
-              const prevFinal = sttFinalTextRef.current.trim();
-              const nextFinal = prevFinal ? `${prevFinal} ${promoted}` : promoted;
-              sttFinalTextRef.current = nextFinal;
-              setSttFinalText(nextFinal);
-            }
-            // 服务端空文本中间帧（slice_type=1）绝不擦除已识别文本：保留最后一次非空 interim，
-            // 直到 final 到达或结算落框，杜绝「识别文字凭空消失」
-            if (sliceType !== 0 && !text.trim() && sttInterimRef.current.trim()) return;
-            sttInterimRef.current = text;
-            setSttInterim(text);
-          },
-          onFinal: (text: string) => {
-            if (epoch !== sttEpochRef.current) return;
-            const trimmed = text.trim();
-            if (!trimmed) return;
-            // 与刚提升结算的分句同句（服务端迟到的 final）：去重防双份
-            const promoted = sttLastPromotedRef.current;
-            sttLastPromotedRef.current = '';
-            if (promoted && sentenceDedupeKey(trimmed) === sentenceDedupeKey(promoted)) {
-              // 迟到 final 归属上一分句，当前分句的 interim 必须原样保留
-              return;
-            }
-            const prev = sttFinalTextRef.current.trim();
-            const next = prev ? `${prev} ${trimmed}` : trimmed;
-            sttFinalTextRef.current = next;
-            setSttFinalText(next);
-            sttInterimRef.current = '';
-            setSttInterim('');
-            haptics.notification('success');
-          },
-          onError: (err: Error) => {
-            if (epoch !== sttEpochRef.current) return;
-            toast(err.message || '语音识别出错');
-            haptics.notification('error');
-            completeVoiceFinish();
-          },
-          onVolume: (level: number) => {
-            if (epoch !== sttEpochRef.current) return;
-            setSttVolume(level);
-          },
-          onStopped: () => {
-            if (epoch !== sttEpochRef.current) return;
-            // 收尾冲刷窗口结束（final=1/连接关闭/600ms 到点）：结算全部识别结果落框
-            completeVoiceFinish();
-          },
-        },
-        // 仅 Vertex provider 消费（腾讯云忽略该参数）
-        resolveLiveOptions(liveStt),
-      );
-    } catch (err) {
-      if (epoch !== sttEpochRef.current) return;
-      toast(err instanceof Error ? err.message : '语音识别出错');
-      haptics.notification('error');
-      sttActiveRef.current = false;
-      setSttActive(false);
-      setSttReady(false);
-      setSttFinalText('');
-      setSttInterim('');
-      setSttVolume(0);
-      sttFinalTextRef.current = '';
-      sttInterimRef.current = '';
-      sttLastPromotedRef.current = '';
-    }
-  }, [sessionId, toast, completeVoiceFinish]);
-
-  const toggleVoiceInput = useCallback((): void => {
-    if (sttFinishingRef.current) {
-      // 收尾冲刷中再点 = 立即结算落框
-      completeVoiceFinish();
-    } else if (sttActiveRef.current) {
-      stopVoiceInput();
-    } else {
-      void startVoiceInput();
-    }
-  }, [completeVoiceFinish, startVoiceInput, stopVoiceInput]);
-
-  // 卸载/切分支时中止语音识别并清空状态与选区。
-  useEffect(() => {
-    sttActiveRef.current = false;
-    sttFinishingRef.current = false;
-    if (sttFlushTimerRef.current !== null) {
-      clearTimeout(sttFlushTimerRef.current);
-      sttFlushTimerRef.current = null;
-    }
-    setSttActive(false);
-    setSttReady(false);
-    setSttFinalText('');
-    setSttInterim('');
-    setSttVolume(0);
-    sttFinalTextRef.current = '';
-    sttInterimRef.current = '';
-    sttLastPromotedRef.current = '';
-    sttSelectionRef.current = null;
-    return () => {
-      // 切分支/卸载前先把在途识别（含收尾冲刷窗口）同步结算落框，杜绝整段丢弃
-      completeVoiceFinishRef.current();
-      sttEpochRef.current += 1;
-      sttClientRef.current?.abort();
-      sttActiveRef.current = false;
-    };
-  }, [sessionId]);
   // 语音输入进行中优先把系统返回键用于停止录音，而不是关闭 Sidechat。
   useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' });
   // 删除确认弹层打开时，系统返回键先关确认层。
@@ -819,7 +588,7 @@ export default function SideChatOverlay({
 
   const send = async (): Promise<void> => {
     let text = input.trim();
-    if (sttActiveRef.current || sttFinishingRef.current) {
+    if (isVoiceBusy()) {
       // 录音中（含收尾冲刷窗口）点击发送：同步结算全部识别文本后投递
       text = completeVoiceFinish().trim();
     }
@@ -886,9 +655,10 @@ export default function SideChatOverlay({
     (text: string): void => {
       // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
       // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
-      void copyText(text).then((ok) => toast(t(ok ? 'copied' : 'copyFailed')));
+      // 文案走模块级 translate：useT() 的 t 每渲染返回新闭包，进 deps 会把 streamCtx 打穿。
+      void copyText(text).then((ok) => toast(translate(ok ? 'copied' : 'copyFailed')));
     },
-    [toast, t],
+    [toast],
   );
 
   // ── 展示列表构建（同 SessionPage 管线）：种子历史切片 → 流式回显按落盘段
@@ -899,13 +669,16 @@ export default function SideChatOverlay({
   // drip 平滑：session.stream ~300ms 攒批到达，按 40ms 节拍匀速释放成打字机。
   // ended（回合收尾）：立即定格全量，live 气泡留到落盘 refetch 前缀覆盖后自然让位。
   const streamText = useDripText(stream?.text ?? '', !!stream && !stream.ended);
-  let streamForMerge: { turnId: number; text: string } | null = null;
-  if (stream && streamText.trim()) {
+  // 流式回显入参**必须 useMemo 稳定身份**（与 SessionPage 同款）：字面量每渲染新建
+  // 会让下游 echo/shown/items 的 useMemo 全部失效 —— drip 每 40ms 重渲染一次，
+  // 等于每拍把整段分支历史重新折叠一遍（契约 315 的真机 FPS 事故）。
+  const streamForMerge = useMemo<{ turnId: number; text: string } | null>(() => {
+    if (!stream || !streamText.trim()) return null;
     if (streamStartRef.current.turnId !== stream.turnId) {
       streamStartRef.current = { turnId: stream.turnId, at: Date.now() };
     }
-    streamForMerge = { turnId: stream.turnId, text: streamText };
-  }
+    return { turnId: stream.turnId, text: streamText };
+  }, [stream, streamText]);
   const echo = useMemo(
     () => mergeStreamEcho(visibleBase, streamForMerge, streamStartRef.current.at),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -959,9 +732,11 @@ export default function SideChatOverlay({
     void loadUserImages(missingUserImageIds);
   }, [missingUserImageIds, loadUserImages]);
   const taskRunSettled = !!branch && !running && !(runtime?.bg && runtime.bg.alive + runtime.bg.pending > 0);
+  // 渲染管线唯一真源：@shared/streamItems.buildRenderItems（分组 → 回合折叠），
+  // 与 SessionPage / 赛马泳道 / 子代理转录同一出口（契约 202/315）。
   const items = useMemo(
     () =>
-      foldFinishedTurns(buildStream(shown), shown, {
+      buildRenderItems(shown, {
         taskRunSettled,
         goalActive: runtime?.goal?.status === 'active',
         retryPending: !!runtime?.retry && runtime.retry.phase !== 'exhausted',
@@ -971,9 +746,42 @@ export default function SideChatOverlay({
     [shown, taskRunSettled, runtime?.goal?.status, runtime?.retry, msgWindow.gap],
   );
   const turnTexts = useTurnTexts(messages);
+  // 审批/提问链路未对手机分支开放（只读护栏）：与旧实现同口径隐藏这两类记录行，
+  // 避免共享 StreamItemNode 后渲染成「可点但无审批面板」的死路 UI。
+  const visibleItems = useMemo(
+    () =>
+      items.filter(
+        (it) => !(it.type === 'msg' && (it.msg.kind === 'permission' || it.msg.kind === 'ask_user')),
+      ),
+    [items],
+  );
   // 单回合过程指标与费用（与 SessionPage 共用同一实现）：分支 sessionId 就绪后才发 RPC。
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
   const turnCosts = useTurnCosts(sessionId || undefined, messages);
+  /** 本机预览优先、历史 data URL 兜底（同 MessageBubble.previews 口径）。 */
+  const userPreviews = useCallback(
+    (id: string): string[] | undefined => previews[id] ?? userImages[id],
+    [previews, userImages],
+  );
+  // 渲染项上下文：**身份必须稳定**，否则 RenderItemNode 的 memo 全部失效（契约 315）——
+  // 依赖全部经 useCallback/useMemo 收敛，回调体走模块级 translate，不进 useT 的新闭包。
+  // 分支对话没有回退通路：直接隐藏「回退到此处」，不渲染禁用按钮（共用组件的
+  // 「场景没有的能力就隐藏」原则；禁用项仍占菜单宽度并造成可点错觉）。
+  const streamCtx = useMemo<StreamRenderContext>(
+    () => ({
+      sessionEngine: branch?.engine,
+      sessionModelId: branch?.modelId,
+      turnTexts,
+      turnMetrics,
+      turnCosts,
+      onToast: toast,
+      onCopyUserPrompt: handleCopy,
+      hideUndo: true,
+      busy,
+      userPreviews,
+    }),
+    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, busy, userPreviews],
+  );
   // 键盘避让：整屏浮层根节点按系统输入法占高让出底部空间（resizes-content 生效时恒 0，零介入），
   // 让列尾 shrink-0 的 composer 抬到键盘上方；不依赖内核是否自动平移可视视口。
   const kbInset = useKeyboardInset();
@@ -1056,43 +864,6 @@ export default function SideChatOverlay({
     );
   }
 
-  const renderItemNode = (it: RenderItem): JSX.Element => {
-    if (it.type === 'worked') {
-      // 递归：终态任务链外层展开后仍是各阶段自己的 Worked for。
-      return <WorkedForRow durationMs={it.durationMs} items={it.items} renderItem={renderItemNode} />;
-    }
-    return renderItem(it);
-  };
-  const renderItem = (it: StreamItem): JSX.Element => {
-    if (it.type === 'tools') return <ActivityGroup group={it} />;
-    const m = it.msg;
-    if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
-    if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;
-    if (m.kind === 'turn_end') {
-      return (
-        <TurnStats
-          msg={m}
-          turnTexts={turnTexts.get(m.turnId) ?? []}
-          sessionEngine={branch.engine}
-          sessionModelId={branch.modelId}
-          metrics={turnMetrics.get(m.id)}
-          turnCost={turnCosts[m.id]}
-          onToast={toast}
-        />
-      );
-    }
-    // 审批/提问应答链路未对手机分支开放（分支只读护栏），记录行不在此渲染。
-    if (m.kind === 'permission' || m.kind === 'ask_user') return <></>;
-    return (
-      <MessageBubble
-        msg={m}
-        onCopyUserPrompt={handleCopy}
-        busy={busy}
-        previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined}
-      />
-    );
-  };
-
   const workingRow = (
     <div className="flex items-center gap-1.5 text-[13px]">
       <BrandSpinner size={14} color="var(--accent)" />
@@ -1162,7 +933,7 @@ export default function SideChatOverlay({
               : undefined,
           }}
         >
-          <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
+          <div ref={contentRef} className={`space-y-2 ${visibleItems.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderBeyondSeed(msgWindow, seed) && (
               <div className="flex justify-center py-1">
                 {/* 点击 + 上滑双通道（同 SessionPage）：首屏不满一屏时点击是唯一入口。 */}
@@ -1186,7 +957,7 @@ export default function SideChatOverlay({
                 </button>
               </div>
             )}
-            {items.length === 0 ? (
+            {visibleItems.length === 0 ? (
               !tailLoaded ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-8 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                   <BrandSpinner size={32} color="var(--brand-star)" />
@@ -1208,14 +979,14 @@ export default function SideChatOverlay({
               )
             ) : (
               <div className="view-enter space-y-2">
-                {items.map((it) => {
+                {visibleItems.map((it) => {
                   const key = renderItemKey(it);
                   return (
                     <div key={key} data-item-key={key}>
                       {/* 侧分支同样渲染工具卡：注入本分支会话 id，否则大正文
                           （*Deferred）在此不可达 —— 与 SessionPage 同一条容忍路径。 */}
                       <SessionIdContext.Provider value={sessionId}>
-                        {renderItemNode(it)}
+                        <RenderItemNode it={it} ctx={streamCtx} />
                       </SessionIdContext.Provider>
                     </div>
                   );
@@ -1225,7 +996,7 @@ export default function SideChatOverlay({
             {/* 回合进行中指示：流尾已有可见活动则静默，防同词重复（同 SessionPage）；
                 并同样要求「流尾确有未收尾回合」——分支的回合状态投影也可能晚于消息流
                 落地，只按 busy 门控会在「已停止」统计行下留一行虚假 Working…（契约 8）。 */}
-            {tailLoaded && items.length > 0 && busy && !hasVisibleActivity(shown) && (sending || shouldShowWorkingTail(shown)) && workingRow}
+            {tailLoaded && visibleItems.length > 0 && busy && !hasVisibleActivity(shown) && (sending || shouldShowWorkingTail(shown)) && workingRow}
           </div>
         </div>
       </div>

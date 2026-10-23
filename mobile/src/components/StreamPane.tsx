@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import type { RemoteMessage } from '../rpc/protocol';
 import { renderItemHeadId, renderItemKey } from '../pages/messageWindow';
 import { BackToBottom } from './BackToBottom';
 import { RenderItemNode, type buildRenderItems, type StreamRenderContext } from './StreamItems';
@@ -14,7 +15,7 @@ export function StreamPane({
   className = 'min-h-0 flex-1', style,
   showBackToBottom = true,
 }: {
-  items: ReturnType<typeof buildRenderItems>;
+  items: ReturnType<typeof buildRenderItems<RemoteMessage>>;
   ctx: StreamRenderContext;
   scrollKey: string;
   initialPosition?: 'top' | 'bottom';

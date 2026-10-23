@@ -24,8 +24,9 @@ import {
 } from 'lucide-react';
 
 import type { CronRun, CronTask, SessionMeta } from '@shared/types';
-import type { RaceGroup, RaceStage } from '@shared/race';
+import type { RaceGroup } from '@shared/race';
 import { RACE_STAGE_ORDER, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
+import { raceCircuitRank } from '@shared/raceRoleState';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -426,12 +427,6 @@ export default function MissionControl(): JSX.Element {
 
 // ------------------------------------------------------------ race strip
 
-/** 阶段进度定位：repairing 视觉上等同 auditing 段（回环不另占一格）。 */
-function stageIndex(stage: RaceStage): number {
-  const idx = RACE_STAGE_ORDER.indexOf(stage === 'repairing' ? 'auditing' : stage);
-  return idx < 0 ? 0 : idx;
-}
-
 function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
   const t = useT();
   const [resumingAll, setResumingAll] = useState(false);
@@ -513,7 +508,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
       </div>
       <div className="flex flex-col gap-1.5">
         {races.map((g) => {
-          const idx = stageIndex(g.stage);
+          const idx = raceCircuitRank(g.stage);
           const waiting = raceAwaitingDecision(g);
           const canResume = raceResumeDirectly(g);
           return (
@@ -534,9 +529,9 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   <Tip key={st} content={t(raceStageKey(st, Boolean(g.roles?.racerC)))} side="bottom">
                     <span
                       className={`h-1 w-5 rounded-full transition-colors ${
-                        i + 1 < idx
+                        i < idx
                           ? 'bg-accent'
-                          : i + 1 === idx
+                          : i === idx
                             ? // 已打断 = 没有任何回合在跑：当前段静止，不再脉动谎报「进行中」。
                               g.interrupted
                               ? 'bg-accent'

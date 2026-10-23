@@ -18,6 +18,7 @@ import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { ModelPicker } from './Composer';
 
@@ -27,72 +28,19 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   const ui = useChatStore((s) => s.ui[sessionId]);
   const cancelling = useChatStore((s) => !!s.cancelling[sessionId]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
-  // 未发送草稿按分支会话保留（卸载时写回 store，与主 Composer 同机制）。
-  const [text, setText] = useState(() => useChatStore.getState().drafts[sessionId] ?? '');
-  // 图片附件草稿（仅图片，无行内文件胶囊）：同 drafts 机制按分支会话保留。
-  const [attachments, setAttachments] = useState<DraftAttachment[]>(
-    () => (useChatStore.getState().draftAttachments[sessionId] ?? []).filter((a) => a.isImage),
-  );
+  // 未发送草稿与图片附件按分支会话保留：初始化/卸载写回/图片预览恢复统一走
+  // 共享 useComposerDraft（与主 Composer 同机制；分支输入框只接受图片，
+  // 无行内文件胶囊/选区）。restoreInitialPreviews = 本面板原有的「缺预览草稿
+  // 挂载时读盘回填」行为，主 Composer 不做，故显式开启。
+  const {
+    text,
+    setText,
+    attachments,
+    setAttachments,
+    restoreAttachmentPaths,
+  } = useComposerDraft(sessionId, { imagesOnly: true, restoreInitialPreviews: true });
   const [lightbox, setLightbox] = useState<number | null>(null);
-  const textRef = useRef(text);
-  textRef.current = text;
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => {
-    return () => {
-      // 会话已删除时不再回写，避免卸载清理把刚清掉的草稿/附件复活（同主 Composer）。
-      if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
-      useChatStore.setState((s) => ({
-        drafts: { ...s.drafts, [sessionId]: textRef.current },
-        draftAttachments: { ...s.draftAttachments, [sessionId]: attachmentsRef.current },
-      }));
-    };
-  }, [sessionId]);
-
-  // 恢复的图片草稿缺预览时（object URL 已失效）读盘转 data URL 回填，
-  // 否则 ImageThumb 退化为空白图标占位（同主 Composer restorePaths）。
-  const restoredPreviews = useRef(false);
-
-  /** 图片路径读盘回填预览：读盘失败登记 previewFailed（缩略图显「不可用」而非永久占位）。 */
-  const loadImagePreview = (path: string): void => {
-    window.cyberslots
-      .attachmentDataUrl(path)
-      .then((dataUrl) => {
-        setAttachments((prev) =>
-          prev.map((x) => {
-            if (x.path !== path || x.preview) return x;
-            return dataUrl ? { ...x, preview: dataUrl, previewFailed: false } : { ...x, previewFailed: true };
-          }),
-        );
-      })
-      .catch(() => {
-        setAttachments((prev) => prev.map((x) => (x.path === path && !x.preview ? { ...x, previewFailed: true } : x)));
-      });
-  };
-
-  useEffect(() => {
-    if (restoredPreviews.current) return;
-    restoredPreviews.current = true;
-    for (const a of attachmentsRef.current) {
-      if (a.preview) continue;
-      loadImagePreview(a.path);
-    }
-  }, []);
-
-  /** 回填图片附件（回退/投递中止共用）：按路径去重进附件行，逐张异步回填预览。 */
-  const restoreImageAttachments = (paths: string[]): void => {
-    const imgs = paths.filter((p) => IMAGE_RE.test(p));
-    if (!imgs.length) return;
-    setAttachments((prev) => {
-      const known = new Set(prev.map((a) => a.path));
-      const fresh = imgs
-        .filter((p) => !known.has(p))
-        .map((p) => ({ path: p, name: p.split(/[\\/]/).pop() ?? p, isImage: true }));
-      return fresh.length ? [...prev, ...fresh] : prev;
-    });
-    for (const p of imgs) loadImagePreview(p);
-  };
 
   // 回退提问 / 投递期中止的回填通道（chatStore → composerDrafts，nonce 驱动、
   // 消费即清）：主 Composer 按自己的 sessionId 消费主会话那一份；本面板必须消费
@@ -106,7 +54,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     // 归档态只消费不回填（同主 Composer：只读会话不改输入框）。
     if (useChatStore.getState().sessions.find((m) => m.id === sessionId)?.archived) return;
     setText(undoDraft.text);
-    restoreImageAttachments(undoDraft.attachments ?? []);
+    restoreAttachmentPaths(undoDraft.attachments ?? []);
     textareaRef.current?.focus();
   }, [undoDraft, sessionId]);
   const messages = ui?.messages ?? [];

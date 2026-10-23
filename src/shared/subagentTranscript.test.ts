@@ -14,7 +14,10 @@ import {
   captureTaskPrompt,
   isReceiptRowRedundant,
   isSummaryRedundantByTranscript,
+  shouldRenderSubagentResult,
   stripToolCallArgEcho,
+  SUBAGENT_TRANSCRIPT_WINDOW,
+  tailWindowStart,
 } from './subagentTranscript';
 
 /**
@@ -180,6 +183,61 @@ describe('isReceiptRowRedundant', () => {
 });
 
 /**
+ * `shouldRenderSubagentResult`（结果摘要段是否渲染，卡内 / 大窗 / 宿主三处同源）单测。
+ *
+ * 判据顺序即契约：① 空摘要 ② 与任务书同文 ③ 回执已被任务书取代 ④ 非回执卡被
+ * 转录正文覆盖；任一命中都不渲染。第 ③④ 步的「回执例外」是重点：回执文案不是
+ * 结论，不得被等价去重抑制（否则用户看不到「已派发」）。
+ */
+describe('shouldRenderSubagentResult 结果摘要段三处同源', () => {
+  const t = (text: string, seq = 1) => ({ kind: 'text', text, seq });
+  const base = { summary: '结论', taskPrompt: undefined, entries: [], receipt: undefined } as const;
+
+  it('空摘要（undefined / 空串 / 纯空白）→ 不渲染', () => {
+    expect(shouldRenderSubagentResult({ ...base, summary: undefined })).toBe(false);
+    expect(shouldRenderSubagentResult({ ...base, summary: '' })).toBe(false);
+    expect(shouldRenderSubagentResult({ ...base, summary: '   ' })).toBe(false);
+  });
+
+  it('摘要与任务书同文 → 不渲染（KAP 的卡 text 就是派发任务书，气泡已承载）', () => {
+    expect(shouldRenderSubagentResult({ ...base, summary: '任务书正文', taskPrompt: '任务书正文' })).toBe(false);
+  });
+
+  it('回执 + 任务书 → 不渲染（回执行被任务书取代，第 ③ 步）', () => {
+    expect(
+      shouldRenderSubagentResult({
+        ...base,
+        summary: 'started subagent 3f2a…',
+        taskPrompt: '调研 opencode 目录残缺的根因',
+        entries: [t('过程正文')],
+        receipt: true,
+      }),
+    ).toBe(false);
+  });
+
+  it('回执但无任务书 → 渲染（回执是唯一交代去向处；第 ④ 步对回执卡不生效）', () => {
+    expect(
+      shouldRenderSubagentResult({
+        ...base,
+        summary: '已在后台运行，完成后自动汇报…',
+        entries: [t('已在后台运行，完成后自动汇报…')],
+        receipt: true,
+      }),
+    ).toBe(true);
+  });
+
+  it('非回执卡：摘要已被转录正文覆盖 → 不渲染（第 ④ 步）', () => {
+    const body = 'A'.repeat(100);
+    expect(shouldRenderSubagentResult({ ...base, summary: body, entries: [t(body)] })).toBe(false);
+  });
+
+  it('非回执卡：摘要与转录无关 / 无转录 → 渲染（否则结论丢失）', () => {
+    expect(shouldRenderSubagentResult({ ...base, summary: '结论', entries: [t('过程正文')] })).toBe(true);
+    expect(shouldRenderSubagentResult({ ...base, summary: '结论', entries: [] })).toBe(true);
+  });
+});
+
+/**
  * 旧 omp 子代理转录的**显示层自愈**：2026-10-19 前，适配器把
  * `assistantMessageEvent.toolcall_delta`（工具入参 JSON 分片）当正文灌进转录，
  * 每个工具行前夹一段 `{"command":…,"cwd":…,"i":…}`。适配器已修，但已落库的
@@ -314,5 +372,59 @@ describe('buildTranscriptMessages 子代理 notice / streaming', () => {
     ]);
     expect(msgs.map((m) => m.kind)).toEqual(['text', 'notice', 'text']);
     expect(msgs[1]).toMatchObject({ kind: 'notice', text: 'Compacting context…', noticeLevel: 'warning' });
+  });
+});
+
+/**
+ * `tailWindowStart`（尾部窗口起点，双端唯一实现）单测。
+ *
+ * 语义锚点：state 存的是**窗口起点**而不是「已多放的条数」—— 子代理流式追加时，
+ * 按条数记会让窗口整体右移，刚放出的历史又被推回不可见（看起来像展开进度被重置）。
+ * 本组同时钉住：① 未点过时跟住尾部（`total - step`，负值钳 0）；② 用户锚点就是
+ * 窗口起点且不得超过尾部起点；③ 追加新条目时显式锚点原地不动。
+ */
+describe('tailWindowStart 尾部窗口起点', () => {
+  const W = SUBAGENT_TRANSCRIPT_WINDOW;
+
+  it('步长就是共享件常量（默认 120，端内不许再写第二份）', () => {
+    expect(W).toBe(120);
+    expect(tailWindowStart(2000, null)).toBe(2000 - W);
+  });
+
+  it('total 0 / 120 / 121 / 2000：未点「显示更早」时跟住尾部，且不为负', () => {
+    expect(tailWindowStart(0, null)).toBe(0);
+    expect(tailWindowStart(120, null)).toBe(0); // 恰好一窗：没有更早的
+    expect(tailWindowStart(121, null)).toBe(1);
+    expect(tailWindowStart(2000, null)).toBe(1880);
+    // 短序列（total < step）同样钳到 0，不出现负起点。
+    expect(tailWindowStart(1, null)).toBe(0);
+  });
+
+  it('anchor null / 0 / 1880：用户锚点就是窗口起点，且不得超过尾部起点', () => {
+    expect(tailWindowStart(2000, null)).toBe(1880);
+    expect(tailWindowStart(2000, 0)).toBe(0);
+    expect(tailWindowStart(2000, 1880)).toBe(1880); // 恰好一窗
+    // 锚点比尾部起点更靠后（异常/陈旧值）→ 由尾部起点兜底，绝不把尾部切掉。
+    expect(tailWindowStart(2000, 1990)).toBe(1880);
+  });
+
+  it('自定义 step：两端传自己的步长别名时口径一致', () => {
+    expect(tailWindowStart(2000, null, 50)).toBe(1950);
+    expect(tailWindowStart(2000, 1000, 50)).toBe(1000);
+    expect(tailWindowStart(2000, 1990, 50)).toBe(1950);
+  });
+
+  it('★ 流式追加：显式锚点原地不动（按「条数」记会整体右移 → 红）', () => {
+    // 400 条、默认窗口 120 → 尾部起点 280；点一次「显示更早」→ 锚点 160。
+    const anchor = tailWindowStart(400, null) - W;
+    expect(anchor).toBe(160);
+    expect(tailWindowStart(400, anchor)).toBe(160);
+    // 追加 60 条：旧「条数」语义会把起点算成 160 + 60 = 220（刚放出的历史又被推走）。
+    expect(tailWindowStart(460, anchor)).toBe(160);
+    expect(tailWindowStart(460, anchor)).not.toBe(220);
+    // 一路追加到 2000 条仍原地不动，直到用户再点。
+    expect(tailWindowStart(2000, anchor)).toBe(160);
+    // 对照：未点过（anchor=null）时窗口跟住尾部 —— 这是刻意语义，不是右移缺陷。
+    expect(tailWindowStart(460, null)).toBe(340);
   });
 });

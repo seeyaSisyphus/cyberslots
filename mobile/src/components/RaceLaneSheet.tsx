@@ -56,7 +56,7 @@ import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@
 import { copyText } from '../services/clipboard';
 
 const EMPTY_MESSAGES: RemoteMessage[] = [];
-const EMPTY_ITEMS: ReturnType<typeof buildRenderItems> = [];
+const EMPTY_ITEMS: ReturnType<typeof buildRenderItems<RemoteMessage>> = [];
 
 /** 触屏设备（粗指针）：虚拟键盘没有 Shift，若拦截 Enter 发送则换行永无入口 ——
  *  触屏上 Enter 不拦截（浏览器原生插入换行），发送只走发送钮（同 SessionPage）。 */
@@ -293,7 +293,7 @@ export default function RaceLaneSheet({
       // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
       void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
     },
-    canUndo: false,
+    hideUndo: true,
     busy: state === 'running',
   };
 

@@ -58,6 +58,7 @@ import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
 import { useT, useLang, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
+import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -210,12 +211,23 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   // 已归档会话是只读查看态：输入/发送/回退全部冻结，仅允许阅读与复制。
   const archived = !!meta?.archived;
+  // 有序草稿快照（胶囊位置）与「已恢复」门闩：草稿 state/附件/卸载写回走共享
+  // useComposerDraft；这里只保留 Composer 独有的 chip/segments 侧状态。
+  const draftSnapshotRef = useRef<ChipDraftSnapshot | null>(null);
+  const restoredDraft = useRef(false);
   // 初值取会话草稿 — 切会话时 ChatView 按 key 整树重建，本地 state 会丢；
-  // 未发送文本 + 图片附件靠 store 按会话保留（卸载时写回，见下方 effect）。
-  const [text, setText] = useState(() => useChatStore.getState().drafts[sessionId] ?? '');
-  const [attachments, setAttachments] = useState<Attachment[]>(
-    () => useChatStore.getState().draftAttachments?.[sessionId] ?? [],
-  );
+  // 未发送文本 + 图片附件靠 store 按会话保留（卸载时写回，见 useComposerDraft）。
+  const {
+    text,
+    setText,
+    attachments,
+    setAttachments,
+    restoreAttachmentPaths,
+    flushDraft,
+  } = useComposerDraft(sessionId, {
+    // 回退回填优先时才有有序快照；无快照则不写 draftSegments（保持原语义）。
+    getDraftSegments: () => (restoredDraft.current ? draftSnapshotRef.current ?? undefined : undefined),
+  });
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     if (archived) setExpanded(false);
@@ -233,8 +245,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [viewingSels, setViewingSels] = useState<ChatSelection[] | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
-  const draftSnapshotRef = useRef<ChipDraftSnapshot | null>(null);
-  const restoredDraft = useRef(false);
   const restoringDraft = useRef(false);
   const knownSelIds = useRef<Set<string>>(new Set());
   // 「放大输入框」打开瞬间从 ChipInput 取到的原光标（排除胶囊文本的纯文本
@@ -423,29 +433,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       draftSnapshotRef.current = chipRef.current?.getDraftSnapshot() ?? null;
     }
   }, [sessionId, archived]);
-
-  // 卸载时把未发送内容存为会话草稿（纯内存，重启不保留）。
-  const textRef = useRef(text);
-  textRef.current = text;
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
-  /** DOM 已在卸载 layout 阶段 detach，只能使用输入期间同步缓存的快照。 */
-  const flushDraft = (): void => {
-    if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
-    const snapshot = restoredDraft.current ? draftSnapshotRef.current : null;
-    const plain = snapshot?.text ?? textRef.current;
-    const files = snapshot?.segments.flatMap((s) => s.type === 'file'
-      ? [{ name: s.name, path: s.path, dir: s.dir, isImage: false }] : []);
-    useChatStore.setState((s) => ({
-      drafts: { ...s.drafts, [sessionId]: plain },
-      draftAttachments: { ...s.draftAttachments, [sessionId]: files
-        ? [...attachmentsRef.current.filter((a) => a.isImage), ...files] : attachmentsRef.current },
-      draftSegments: snapshot
-        ? { ...s.draftSegments, [sessionId]: snapshot.segments.length ? snapshot : undefined }
-        : s.draftSegments,
-    }));
-  };
-  useEffect(() => () => flushDraft(), [sessionId]);
 
   const send = (opts?: { force?: boolean }): void => {
     if (archived) return;
@@ -928,51 +915,19 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     }
   };
 
-  /** 回填路径列表（回退/队列编辑）：图片进缩略图附件，非图片插行内胶囊。
+  /** 回填路径列表（回退/队列编辑）：先按 path 去重进附件并回填图片预览
+   *  （共享 useComposerDraft），非图片再按 insertChips 插行内胶囊。
    *  insertChips=false 时只同步附件状态/图片预览，行内文件胶囊改由
    *  setSegments 按原位置重建（避免「先插胶囊、再被 value 回填 effect
    *  统一追加到正文末尾」的顺序失真）。
    *  silent —— 状态由调用方同步，不触发 emit（避免正文被回写清掉）。 */
   const restorePaths = (paths: string[], insertChips = true): void => {
     if (!paths.length) return;
-    setAttachments((prev) => {
-      const known = new Set(prev.map((a) => a.path));
-      const fresh = paths
-        .filter((p) => !known.has(p))
-        .map((p) => ({
-          path: p,
-          name: p.split(/[\\/]/).pop() ?? p,
-          isImage: IMAGE_RE.test(p),
-        }));
-      return fresh.length ? [...prev, ...fresh] : prev;
-    });
+    restoreAttachmentPaths(paths);
     if (insertChips) {
       for (const p of paths) {
         if (!IMAGE_RE.test(p)) chipRef.current?.insertFileChip(p.split(/[\\/]/).pop() ?? p, p, undefined, true);
       }
-    }
-    // 异步加载图片预览：回退/队列回填时只有磁盘路径，需读盘转 data URL
-    // 才能让缩略图显示实际内容（否则 ImageThumb 退化为空白图标占位）。
-    for (const p of paths) {
-      if (!IMAGE_RE.test(p)) continue;
-      // 读盘失败（文件已删/不可读）登记 previewFailed：缩略图与灯箱显「不可用」而不是永久占位。
-      const markPreviewFailed = (): void => {
-        setAttachments((prev) =>
-          prev.map((a) => (a.path === p && !a.preview ? { ...a, previewFailed: true } : a)),
-        );
-      };
-      window.cyberslots
-        .attachmentDataUrl(p)
-        .then((dataUrl) => {
-          if (!dataUrl) {
-            markPreviewFailed();
-            return;
-          }
-          setAttachments((prev) =>
-            prev.map((a) => (a.path === p && !a.preview ? { ...a, preview: dataUrl, previewFailed: false } : a)),
-          );
-        })
-        .catch(markPreviewFailed);
     }
   };
 

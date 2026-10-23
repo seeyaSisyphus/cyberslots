@@ -14,24 +14,26 @@
  */
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
+import { ChevronDown, ChevronRight, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { fmtDurationShort, fmtElapsed } from '@shared/format';
 import { toolGroupSummary } from '@shared/turnFold';
-import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
+import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
+import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
+import { ToolRow } from './stream/ToolRow';
+import { WorkedRow } from './stream/WorkedRow';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
 import { IconButton } from './IconButton';
 import {
-  buildStream,
   collapseSnapshotRuns,
-  foldFinishedTurns,
   shouldShowWorkingTail,
   toolLabel,
   type CollapsedRow,
@@ -39,6 +41,7 @@ import {
   type RenderItemOf,
   type StreamItemOf,
 } from '@shared/turnFold';
+import { buildRenderItems } from '@shared/streamItems';
 import {
   activityCategoryOf,
   activityLeadKind,
@@ -54,7 +57,7 @@ type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
 type GroupEntry = GroupEntryOf<UnifiedMessage>;
 /** 折叠后的一行（同签名快照合并；`entries` 保留全部条目供 ×N 逐条展开）。 */
-type ToolRow = CollapsedRow<GroupEntry>;
+type ToolRowData = CollapsedRow<GroupEntry>;
 type StreamItem = StreamItemOf<UnifiedMessage>;
 
 /** 一个流项包含的全部消息 id（供 rail/搜索定位；工具组只挂首条 id 会漏点）。 */
@@ -155,7 +158,7 @@ function MessageList({
     !dispatching &&
     !(bgPending && bgPending.alive + bgPending.pending > 0);
   const items = useMemo(
-    () => foldFinishedTurns(buildStream(messages), messages, { taskRunSettled, goalActive, retryPending }),
+    () => buildRenderItems(messages, { taskRunSettled, goalActive, retryPending }),
     [messages, taskRunSettled, goalActive, retryPending],
   );
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
@@ -256,55 +259,42 @@ function WorkedFor({
     if (containsHighlight) setOpen(true);
   }, [containsHighlight]);
   return (
-    <div className="text-ui">
-      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
-        <RowIconSlot>
-          <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
-        </RowIconSlot>
-        <span className="text-ink-faint transition group-hover:text-ink-soft">
-          Worked{durationMs != null && durationMs > 0 ? ` for ${fmtElapsed(durationMs)}` : ''}
-        </span>
-        {open ? (
-          <ChevronDown size={12} className="shrink-0 text-ink-faint" />
+    <WorkedRow
+      durationMs={durationMs}
+      open={open}
+      onOpenChange={setOpen}
+      contentClassName="mt-2 flex flex-col gap-3"
+      collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
+    >
+      {items.map((it) =>
+        it.type === 'worked' ? (
+          // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
+          // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
+          <WorkedFor
+            key={it.key}
+            durationMs={it.durationMs}
+            items={it.items}
+            sessionId={sessionId}
+            turnConclusions={turnConclusions}
+            turnCosts={turnCosts}
+            turnMetrics={turnMetrics}
+            highlightId={highlightId}
+          />
+        ) : it.type === 'msg' ? (
+          <div key={it.msg.id} data-msg-id={it.msg.id}>
+            <MessageItem
+              msg={it.msg}
+              sessionId={sessionId}
+              conclusionText={it.msg.kind === 'turn_end' ? turnConclusions?.get(it.msg.id) : undefined}
+              turnCost={it.msg.kind === 'turn_end' ? turnCosts?.[it.msg.id] : undefined}
+              turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics?.get(it.msg.id) : undefined}
+            />
+          </div>
         ) : (
-          <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-        )}
-      </button>
-      {/* codex 同款：折叠行下方的通宽分隔线，把「过程折叠区」与回合结论正文分开 */}
-      <div className="mt-2 border-t border-line" />
-      <Collapsible open={open}>
-        <div className="mt-2 flex flex-col gap-3">
-          {items.map((it) =>
-            it.type === 'worked' ? (
-              // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
-              // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
-              <WorkedFor
-                key={it.key}
-                durationMs={it.durationMs}
-                items={it.items}
-                sessionId={sessionId}
-                turnConclusions={turnConclusions}
-                turnCosts={turnCosts}
-                turnMetrics={turnMetrics}
-                highlightId={highlightId}
-              />
-            ) : it.type === 'msg' ? (
-              <div key={it.msg.id} data-msg-id={it.msg.id}>
-                <MessageItem
-                  msg={it.msg}
-                  sessionId={sessionId}
-                  conclusionText={it.msg.kind === 'turn_end' ? turnConclusions?.get(it.msg.id) : undefined}
-                  turnCost={it.msg.kind === 'turn_end' ? turnCosts?.[it.msg.id] : undefined}
-                  turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics?.get(it.msg.id) : undefined}
-                />
-              </div>
-            ) : (
-              <ToolGroup key={it.id} entries={it.entries} />
-            ),
-          )}
-        </div>
-      </Collapsible>
-    </div>
+          <ToolGroup key={it.id} entries={it.entries} />
+        ),
+      )}
+    </WorkedRow>
   );
 }
 
@@ -413,7 +403,7 @@ function CollapsedRows({
   thinkOverrides,
   onThinkOverride,
 }: {
-  rows: ToolRow[];
+  rows: ToolRowData[];
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
@@ -427,34 +417,37 @@ function CollapsedRows({
 }
 
 /** 一行折叠条目：思考 → ThinkingBlock；同签名快照（repeat>1）→ SnapshotRun；
- *  命令 → ShellCard；其余 → ToolLine。展开区与无摘要分支共用这一份映射。 */
+ *  命令 → ShellCard；其余 → ToolLine。展开区与无摘要分支共用这一份映射。
+ *  分派顺序在流内核 `stream/ToolRow`（与子代理转录同一份），本件只注入**受控**
+ *  展开的思考块与工具呈现。 */
 function CollapsedRow({
   row,
   thinkOverrides,
   onThinkOverride,
 }: {
-  row: ToolRow;
+  row: ToolRowData;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
-  const first = row.entries[0]!;
-  if (first.kind === 'thinking') {
-    return (
-      <ThinkingBlock
-        text={first.text}
-        streaming={first.streaming}
-        createdAt={first.createdAt}
-        durationMs={first.durationMs}
-        expanded={thinkOverrides[first.id] === true}
-        onExpandedChange={(next) => onThinkOverride(first.id, next)}
-      />
-    );
-  }
-  if (row.repeat > 1) {
-    const runs = row.entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
-    return <SnapshotRun entries={runs} repeat={row.repeat} />;
-  }
-  return toolPresentationOf(first) === 'shell' ? <ShellCard msg={first} /> : <ToolLine msg={first} />;
+  return (
+    <ToolRow<ThinkMsg, ToolMsg>
+      row={row}
+      renderThinking={(first) => (
+        <ThinkingBlock
+          text={first.text}
+          streaming={first.streaming}
+          createdAt={first.createdAt}
+          durationMs={first.durationMs}
+          expanded={thinkOverrides[first.id] === true}
+          onExpandedChange={(next) => onThinkOverride(first.id, next)}
+        />
+      )}
+      renderSnapshot={(runs, repeat) => <SnapshotRun entries={runs} repeat={repeat} />}
+      renderTool={(first) =>
+        toolPresentationOf(first) === 'shell' ? <ShellCard msg={first} /> : <ToolLine msg={first} />
+      }
+    />
+  );
 }
 
 /** 进行中的活动窗：状态行（品牌 spinner + `activity-text` 双层流光动词 + 步数·用时）
@@ -479,7 +472,7 @@ function ActivityWindow({
   onThinkOverride,
 }: {
   /** 已按同签名快照折叠后的行 —— 开窗按行切，run 不会被窗口边界切成两行。 */
-  rows: ToolRow[];
+  rows: ToolRowData[];
   counts: ActivityCounts;
   entries: GroupEntry[];
   groupSummary?: string;
@@ -566,7 +559,9 @@ function ActivityWindow({
                   onToggle={think ? () => toggleThink(think.id) : undefined}
                 />
                 {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
-                {think && isThinkOpen(think.id) && <ThinkingReveal text={think.text} streaming={think.streaming} />}
+                {think && isThinkOpen(think.id) && (
+                  <ThinkingRevealWindow text={think.text} streaming={think.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
+                )}
               </div>
             );
           })}
@@ -574,7 +569,7 @@ function ActivityWindow({
       </div>
       {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
       {revealed.map((r) => (
-        <ThinkingReveal key={r.id} text={r.text} streaming={r.streaming} />
+        <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
       ))}
     </div>
   );
@@ -664,52 +659,14 @@ function CompactRow({
   );
 }
 
-/** 活动窗内思考行展开后的推理正文（内联在该行正下方，不受视窗定高遮罩限制）：
- *  流式思考过程最大展开 5 行，自动贴底，无滚动条，顶部文字渐隐柔化防硬切、不加块状阴影，与 ThinkingBlock 正文同构。 */
-function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
-  const ref = useRef<HTMLDivElement>(null);
-  const [hasScrolledTop, setHasScrolledTop] = useState(false);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (el) {
-      if (streaming) {
-        el.scrollTop = el.scrollHeight;
-      }
-      setHasScrolledTop(el.scrollTop > 2);
-    }
-  }, [text, streaming]);
-
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const scrolled = e.currentTarget.scrollTop > 2;
-    if (scrolled !== hasScrolledTop) {
-      setHasScrolledTop(scrolled);
-    }
-  };
-
-  return (
-    <div className="ml-[6px] mt-1.5 border-l-2 border-line pl-3.5">
-      {/* 滚动视窗：最大展开 5 行自动贴底、无滚动条；向上卷入顶部时以柔和文字渐隐遮罩柔化（不加块状阴影层） */}
-      <div
-        ref={ref}
-        onScroll={handleScroll}
-        className={`no-scrollbar h-auto whitespace-pre-wrap text-[12.5px] leading-6 text-ink-faint [overflow-wrap:anywhere] ${
-          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
-        }`}
-        style={{
-          WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-          maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-        }}
-      >
-        {text.trimEnd()}
-      </div>
-    </div>
-  );
-}
-
 /** 完成态摘要行：图标 + 概览（按类别计数），点击展开完整历史。
  *  展开区按「折叠后的行」渲染：思考 → ThinkingBlock、×N → SnapshotRun、
- *  命令 → ShellCard（含输出查看）、其余 → ToolLine。 */
+ *  命令 → ShellCard（含输出查看）、其余 → ToolLine。
+ *
+ *  摘要行 chrome 已收口到桌面流内核 `./stream/ActivityGroupSummary`（与子代理转录
+ *  同一份）；本件只注入主对话侧的差异：shell/explore 图标、弱色 hover 提亮、
+ *  `failed N` 计数、引擎摘要第二行、宽松导轨间距（转录侧是密集导轨 + 组内窗口化，
+ *  两端口径刻意分叉，不在这里统一）。 */
 function ToolSummary({
   lead,
   summary,
@@ -726,7 +683,7 @@ function ToolSummary({
   summary: string;
   groupSummary?: string;
   failed: number;
-  rows: ToolRow[];
+  rows: ToolRowData[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   thinkOverrides: Record<string, boolean>;
@@ -734,38 +691,21 @@ function ToolSummary({
 }): JSX.Element {
   const Icon = lead === 'shell' ? TerminalSquare : Telescope;
   return (
-    <div className="text-ui">
-      <button onClick={() => onOpenChange(!open)} className="group flex items-center gap-2">
-        <RowIconSlot>
-          <Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
-        </RowIconSlot>
-        <span className="text-ink-faint transition group-hover:text-ink-soft">{summary}</span>
-        {failed > 0 && <span className="shrink-0 text-err">{failed} failed</span>}
-        {open ? (
-          <ChevronDown size={12} className="shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-        )}
-      </button>
-      {/* 引擎摘要（第二行，与摘要文字左缘同轴）：模型原文，不翻译；不可点。 */}
-      {groupSummary && (
-        <div className="truncate pl-[22px] text-[11.5px] leading-[16px] text-ink-faint" data-tool-group-summary>
-          {groupSummary}
-        </div>
+    <ActivityGroupSummary
+      icon={<Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />}
+      summary={summary}
+      summaryClassName="text-ink-faint transition group-hover:text-ink-soft"
+      failed={failed}
+      groupSummary={groupSummary}
+      railClassName="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5"
+      rows={rows}
+      open={open}
+      onOpenChange={onOpenChange}
+      collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
+      renderRow={(row) => (
+        <CollapsedRow row={row} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
       )}
-      <Collapsible open={open}>
-        <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5">
-          {rows.map((row) => (
-            <CollapsedRow
-              key={row.entries[0]!.id}
-              row={row}
-              thinkOverrides={thinkOverrides}
-              onThinkOverride={onThinkOverride}
-            />
-          ))}
-        </div>
-      </Collapsible>
-    </div>
+    />
   );
 }
 

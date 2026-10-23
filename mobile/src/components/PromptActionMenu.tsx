@@ -12,6 +12,8 @@ interface Props {
   onCopy: () => void;
   onUndo: () => void;
   canUndo: boolean;
+  /** 场景没有回退能力时直接隐藏「回退到此处」，不要渲染一个禁用按钮。 */
+  hideUndo?: boolean;
   onBusyClick?: () => void;
 }
 
@@ -26,6 +28,7 @@ export function PromptActionMenu({
   onCopy,
   onUndo,
   canUndo,
+  hideUndo = false,
   onBusyClick,
 }: Props): JSX.Element | null {
   const t = useT();
@@ -113,33 +116,37 @@ export function PromptActionMenu({
           <span>{t('copyQuestion')}</span>
         </button>
 
-        {/* 分隔线 */}
-        <div className="h-4 w-px bg-line/70" />
+        {!hideUndo && (
+          <>
+            {/* 分隔线 */}
+            <div className="h-4 w-px bg-line/70" />
 
-        {/* 回退到此处 */}
-        <button
-          type="button"
-          disabled={!canUndo && !onBusyClick}
-          onClick={() => {
-            if (!canUndo) {
-              haptics.notification('warning');
-              onBusyClick?.();
-              onClose();
-              return;
-            }
-            haptics.impact('medium');
-            onUndo();
-            onClose();
-          }}
-          className={`flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium transition-opacity ${
-            canUndo
-              ? 'text-ink active:bg-bg-hover'
-              : 'opacity-40 active:opacity-60'
-          }`}
-        >
-          <RotateCcw size={13} className={`shrink-0 ${canUndo ? 'text-warn' : 'text-ink-faint'}`} />
-          <span>{t('undoToHere')}</span>
-        </button>
+            {/* 回退到此处 */}
+            <button
+              type="button"
+              disabled={!canUndo && !onBusyClick}
+              onClick={() => {
+                if (!canUndo) {
+                  haptics.notification('warning');
+                  onBusyClick?.();
+                  onClose();
+                  return;
+                }
+                haptics.impact('medium');
+                onUndo();
+                onClose();
+              }}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium transition-opacity ${
+                canUndo
+                  ? 'text-ink active:bg-bg-hover'
+                  : 'opacity-40 active:opacity-60'
+              }`}
+            >
+              <RotateCcw size={13} className={`shrink-0 ${canUndo ? 'text-warn' : 'text-ink-faint'}`} />
+              <span>{t('undoToHere')}</span>
+            </button>
+          </>
+        )}
 
         {/* 顶部/底部小箭头 */}
         <div

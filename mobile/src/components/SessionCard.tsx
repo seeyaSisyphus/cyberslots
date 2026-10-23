@@ -5,11 +5,11 @@ import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { StatusBadge } from './StatusBadge';
 import { EngineIcon } from './EngineIcon';
+import { AgentOrbitRing } from './AgentOrbitRing';
 import { Ic } from './TurnParts';
 import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
-import { orbitStarPath } from '@shared/starGlyphs';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -541,44 +541,14 @@ export function SessionCard({
                 >
                   <EngineIcon engine={session.engine} size={branchActive ? 14 : 17} />
                   {busy && (
-                    <div className={`pointer-events-none absolute -inset-1 flex items-center justify-center ${branchActive ? 'scale-[0.82]' : ''}`}>
-                      <svg width="48" height="48" viewBox="0 0 48 48" fill="none" className="overflow-visible">
-                        {/* 淡淡的金色引力星轨 */}
-                        <circle
-                          cx="24"
-                          cy="24"
-                          r="21.5"
-                          stroke="var(--accent)"
-                          strokeWidth="0.8"
-                          strokeDasharray="2 3"
-                          opacity="0.35"
-                        />
-                        {/* 顺时针公转星芒群 */}
-                        <g className="engine-orbit-ring" style={{ transformOrigin: '24px 24px' }}>
-                          {/* 主星芒 (12点) */}
-                          <path
-                            className="brand-sparkle"
-                            style={{ animationDelay: '0s' }}
-                            d={orbitStarPath(24, 2.5, 4.2)}
-                            fill="var(--brand-star)"
-                          />
-                          {/* 次星芒 (4点) */}
-                          <path
-                            className="brand-sparkle"
-                            style={{ animationDelay: '-0.8s' }}
-                            d={orbitStarPath(42.62, 34.75, 3.2)}
-                            fill="var(--brand-star)"
-                          />
-                          {/* 伴星芒 (8点) */}
-                          <path
-                            className="brand-sparkle"
-                            style={{ animationDelay: '-0.4s' }}
-                            d={orbitStarPath(5.38, 34.75, 2.6)}
-                            fill="var(--brand-star)"
-                          />
-                        </g>
-                      </svg>
-                    </div>
+                    <AgentOrbitRing
+                      size={48}
+                      radius={21.5}
+                      starSizes={[4.2, 3.2, 2.6]}
+                      strokeWidth={0.8}
+                      dashArray="2 3"
+                      className={branchActive ? 'scale-[0.82]' : ''}
+                    />
                   )}
                 </span>
                 <span className="min-w-0 flex-1">

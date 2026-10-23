@@ -108,6 +108,32 @@ export function truncateMiddle(text: string, max: number): string {
 export const SUBAGENT_TRANSCRIPT_WINDOW = 120;
 
 /**
+ * 尾部窗口起点（**双端唯一实现**）。
+ *
+ * 语义：窗口起点，不是「已多放的条数」。`anchor == null` → 跟住尾部
+ * （`total - step`，且不为负）；用户点过「显示更早」后 `anchor` 是**窗口起点**，
+ * 取 `min(anchor, total - step)` 并钳到非负。
+ *
+ * 为什么必须存起点而不是条数：子代理还在跑时新条目不断追加，存条数会让窗口整体
+ * 右移 —— 刚放出来的历史又被推回不可见，看起来就像「展开进度被重置了」；存起点
+ * 则原地不动，放出来的就一直在（`SubagentTranscript.window.test.tsx` /
+ * 移动端 `SubagentTranscript.test.tsx` 的「追加不右移」用例锁死该语义）。
+ *
+ * 两端渲染层（桌面 `TailWindowed`、手机 `useTailWindow`）**只许调用本函数**，
+ * 不得各自再写一遍 `Math.max/Math.min` 组合 —— 一端改钳位而另一端不知道正是
+ * 这条算法此前分叉的形态。
+ */
+export function tailWindowStart(
+  total: number,
+  anchor: number | null,
+  step: number = SUBAGENT_TRANSCRIPT_WINDOW,
+): number {
+  const tailStart = Math.max(0, total - step);
+  if (anchor == null) return tailStart;
+  return Math.max(0, Math.min(anchor, tailStart));
+}
+
+/**
  * 执行过程轮询的零推进退避阶梯（ms）：**双端唯一真源**（桌面 ExecTranscriptModalHost
  * 与移动端 TurnParts 的转录轮询共用）。常态 3s；拉取结果尾 seq 不再前进时逐级放慢。
  */
@@ -271,6 +297,38 @@ export function isReceiptRowRedundant(
 ): boolean {
   if (receipt !== true) return false;
   return !!taskPrompt?.trim();
+}
+
+/**
+ * 「结果摘要段」是否渲染 —— **卡内 / 大窗 / 宿主三处同源**的唯一判据。
+ *
+ * 此前这条组合判断在三个文件里各写一遍（桌面卡内 `SubagentTranscript` 少两步回执
+ * 判断、桌面大窗与手机端完整、宿主又是另一份），任何一处改动都靠人肉同步。收口后
+ * 调用点只传数据，不再自己拼 `&&` 链。
+ *
+ * 判据顺序（逐字对应大窗与手机端既有实现）：
+ *   ① 摘要 trim 后为空 → 不渲染（无摘要可言）；
+ *   ② 摘要与任务书同文 → 不渲染（KAP 的卡 `text` 就是派发任务书，气泡已承载）；
+ *   ③ 回执已被任务书取代（`isReceiptRowRedundant`）→ 不渲染（回执行是纯冗余）；
+ *   ④ **非回执卡**且摘要已被转录正文覆盖（`isSummaryRedundantByTranscript`）→ 不渲染；
+ *   ⑤ 其余 → 渲染。
+ *
+ * 第 ④ 步的「回执例外」是刻意的：回执文案是引擎/应用侧生成的派发 ack，不是结论，
+ * 被等价去重抑制会让用户看不到「已派发」。卡内调用点当前**没有**回执信息（回执判断
+ * 在 `TaskCard` 外层），传 `receipt: undefined` 即逐字保持其既有行为。
+ */
+export function shouldRenderSubagentResult(input: {
+  summary: string | undefined;
+  taskPrompt: string | undefined;
+  entries: readonly TranscriptEntryLike[];
+  receipt: boolean | undefined;
+}): boolean {
+  const { summary, taskPrompt, entries, receipt } = input;
+  if (!summary?.trim()) return false;
+  if (summary === taskPrompt) return false;
+  if (isReceiptRowRedundant(receipt, taskPrompt)) return false;
+  if (receipt !== true && isSummaryRedundantByTranscript(summary, entries)) return false;
+  return true;
 }
 
 /**

@@ -716,12 +716,16 @@ export interface RenderWindowConsumer {
 }
 
 export const RENDER_WINDOW_CONSUMERS: readonly RenderWindowConsumer[] = [
-  // 桌面：窗口步长 / 长正文阈值 / 判定口径，三者都从共享件来（别名 re-export 给测试）。
-  // `isSummaryRedundantByTranscript`：结果摘要等价去重判据（双端同源，端内不许再写一份）。
-  { file: 'src/renderer/src/components/SubagentTranscript.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW', 'SUBAGENT_LONG_BODY_CHARS', 'isLongSubagentBody', 'isSummaryRedundantByTranscript'] },
-  // 手机：窗口封装的步长别名、长正文折叠的判定口径。
+  // 桌面壳：窗口步长 / 长正文阈值 / 结果摘要复合判据（别名 re-export 给测试）。
+  // 2026-10-23 架构重构：`isLongSubagentBody` 的消费点已随单条渲染项搬到
+  // `stream/TranscriptItem.tsx`，随后长正文折叠状态机收口到
+  // `src/shared-ui/hooks/useLongBodyFold.ts`（双端共用）—— 接线核对跟随真实消费面。
+  { file: 'src/renderer/src/components/SubagentTranscript.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW', 'SUBAGENT_LONG_BODY_CHARS', 'shouldRenderSubagentResult'] },
+  { file: 'src/shared-ui/hooks/useLongBodyFold.ts', names: ['isLongSubagentBody'] },
+  // 手机：窗口封装的步长别名、长正文折叠的判定口径、结果摘要复合判据。
   { file: 'mobile/src/components/TailWindow.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW'] },
-  { file: 'mobile/src/components/TurnParts.tsx', names: ['isLongSubagentBody', 'isSummaryRedundantByTranscript'] },
+  { file: 'mobile/src/components/TurnParts.tsx', names: ['shouldRenderSubagentResult'] },
+  { file: 'mobile/src/components/SubagentTranscript.tsx', names: ['shouldRenderSubagentResult'] },
 ];
 
 /** 共享件里必须**声明**这两个常量（定义侧的存在性；缺了说明真源被搬走或改名）。 */

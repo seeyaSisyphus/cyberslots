@@ -8,7 +8,7 @@ import { Check } from 'lucide-react';
 
 import { Tip } from '../Tip';
 import type { RaceStage } from '@shared/race';
-import { RACE_STAGE_ORDER } from '@shared/race';
+import { raceCircuitRank } from '@shared/raceRoleState';
 import { useT, type MsgKey } from '../../i18n';
 
 const NODES: { labelKey: MsgKey; labelKeyThree?: MsgKey; icon: string; stage: RaceStage }[] = [
@@ -28,12 +28,6 @@ const NODES: { labelKey: MsgKey; labelKeyThree?: MsgKey; icon: string; stage: Ra
  *  （手机端 RacePage 用的是 `grid-cols-6` 真等分，那边才用 1/6 口径。） */
 const LOOP_LEFT = 'calc((100% - 64px) * 0.7)';
 const LOOP_WIDTH = 'calc((100% - 64px) * 0.2)';
-
-/** 进度秩：repairing 视作已到审计段（修复意味着审计发生过）。
- *  用于判定某节点是否已“到达”——已到达才可点击回看。 */
-function stageRank(stage: RaceStage): number {
-  return RACE_STAGE_ORDER.indexOf(stage === 'repairing' ? 'auditing' : stage);
-}
 
 /** 当前阶段 → 激活节点下标；done → 全部完成（返回节点数）。 */
 function activeIndex(stage: RaceStage): number {
@@ -85,7 +79,7 @@ export default function RaceCircuit({
 }): JSX.Element {
   const t = useT();
   const active = activeIndex(stage);
-  const progress = stageRank(stage);
+  const progress = raceCircuitRank(stage);
   const live = stage === 'repairing';
   // 回环是否已发生过（有轮次）或正在发生：没发生过就整条支线不渲染，
   // 电路与未引入回环时逐像素一致。
@@ -107,7 +101,7 @@ export default function RaceCircuit({
           const finished = stage === 'done';
           const done = finished || active > i;
           const isActive = !finished && active === i;
-          const reached = progress >= stageRank(n.stage);
+          const reached = progress >= raceCircuitRank(n.stage);
           // 回环进行中：审计节点已跑过且判了 FAIL —— 既不是「未达」（灰），
           // 也不是「已完成」（✓），用回环色（err）+ 🛡 如实表达。
           const looping = live && n.stage === 'auditing';

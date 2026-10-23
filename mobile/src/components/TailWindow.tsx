@@ -1,6 +1,7 @@
 /**
  * TailWindow — 长序列的**尾部窗口**（手机端渲染层刀口，与桌面
- * `src/renderer/src/components/SubagentTranscript.tsx` 的 `TailWindowed` 同粒度）。
+ * `src/renderer/src/components/stream/TailWindowed.tsx` 的 `TailWindowed` 同粒度；
+ * 起点算法统一在 `@shared/subagentTranscript` 的 `tailWindowStart`）。
  *
  * 默认只把最后 TAIL_WINDOW_STEP 条挂进 DOM，顶部一行按钮「显示更早的 N 条」
  * 每次再往前放同样多条（可反复，直到最早一条）。窗口只决定「此刻挂进 DOM 的是
@@ -18,7 +19,7 @@
  */
 import { useState } from 'react';
 
-import { SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_WINDOW, tailWindowStart } from '@shared/subagentTranscript';
 import { useT } from '../i18n';
 
 /** 窗口步长 —— 渲染层常量（不动数据）。值已**下沉到 `@shared/subagentTranscript`**
@@ -27,11 +28,12 @@ import { useT } from '../i18n';
  *  **不要再把数字写回来**，`engineParity` 的 `deny.local-transcript-window` 会拦下。 */
 export const TAIL_WINDOW_STEP = SUBAGENT_TRANSCRIPT_WINDOW;
 
-/** 尾部窗口状态：窗口起点（0 = 全量可见）+「再往前放一屏」的动作。 */
+/** 尾部窗口状态：窗口起点（0 = 全量可见）+「再往前放一屏」的动作。
+ *  起点算法在 `@shared/subagentTranscript` 的 `tailWindowStart`（双端唯一实现）——
+ *  本模块只持有 anchor state，不再自己写 Math.max/Math.min 组合。 */
 export function useTailWindow(total: number, step: number = TAIL_WINDOW_STEP): { start: number; showEarlier: () => void } {
   const [anchor, setAnchor] = useState<number | null>(null);
-  const tailStart = Math.max(0, total - step);
-  const start = anchor == null ? tailStart : Math.min(anchor, tailStart);
+  const start = tailWindowStart(total, anchor, step);
   return { start, showEarlier: () => setAnchor(Math.max(0, start - step)) };
 }
 

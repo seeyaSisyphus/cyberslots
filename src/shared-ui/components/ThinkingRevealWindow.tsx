@@ -1,0 +1,90 @@
+/**
+ * ThinkingRevealWindow — 思考/推理正文的「限高 + 顶部渐隐」视窗（跨端唯一实现）。
+ *
+ * 桌面 `MessageItem.tsx`（ThinkingBlock 正文）、`MessageList.tsx`（活动窗内展开的
+ * 推理正文）、移动 `TurnParts.tsx`（ThinkingBlock 正文 / 组内手风琴正文）四处旧实现
+ * 逐字同构，现由本文件唯一持有；两端只在旧位置保留薄包装器
+ * `export { ThinkingRevealWindow } from '@shared-ui/components/ThinkingRevealWindow'`，
+ * 调用点改由包装器 import（契约 202：同批删除旧实现，禁止半迁移）。
+ *
+ * 逐字保留的行为（任一条被改写即 `ThinkingRevealWindow.test.tsx` 红）：
+ *  - 外层 `ml-[6px] mt-1.5 border-l-2 border-line pl-3.5`：左缩进 + 实色左边线，
+ *    渐隐遮罩只作用于正文层（不作用于此层，左边线保持实色连续）；
+ *  - 正文 `no-scrollbar h-auto whitespace-pre-wrap leading-6 [overflow-wrap:anywhere]`：
+ *    最大展开 5 行（5 × 24px = 120px，不足 5 行高度自适应），自动贴底、无滚动条；
+ *  - 流式 `max-h-[120px]` / 终态 `max-h-72`；
+ *  - 顶部遮罩只在 `scrollTop > 2`（顶部确有被卷入的行）时挂 `BODY_TOP_FADE_MASK`；
+ *    遮罩常量必须从 `@shared/fadeMasks` 取，禁止在共享层再写字面量（同源契约）；
+ *  - 流式中写入后自动贴底；渲染 `text.trimEnd()`（尾随空白不进入视窗）。
+ *
+ * 端内差异只经 props 注入（契约 455：共享层不持有端内 i18n / 主题类名决定权）：
+ * `tone`（ink-soft 思考块 / ink-faint 推理正文）、`textClassName`（13px / 12.5px）、
+ * `className`（外层附加类名）。
+ */
+import { useEffect, useRef, useState, type UIEvent } from 'react';
+
+import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
+
+/** 正文墨色：思考块正文 `ink-soft`；活动窗/组内展开的推理正文 `ink-faint`。 */
+export type ThinkingRevealTone = 'ink-soft' | 'ink-faint';
+
+export interface ThinkingRevealWindowProps {
+  /** 正文（渲染前 trimEnd，尾随空白不进入视窗）。 */
+  text: string;
+  /** 是否流式写入中：流式限高 120px 并自动贴底；终态限高 288px（max-h-72）。 */
+  streaming: boolean;
+  /** 正文墨色，默认 `ink-soft`。 */
+  tone?: ThinkingRevealTone;
+  /** 外层附加类名。 */
+  className?: string;
+  /** 正文附加类名（字号：`text-[13px]` / `text-[12.5px]`）。 */
+  textClassName?: string;
+}
+
+export function ThinkingRevealWindow({
+  text,
+  streaming,
+  tone = 'ink-soft',
+  className = '',
+  textClassName = '',
+}: ThinkingRevealWindowProps): JSX.Element {
+  const ref = useRef<HTMLDivElement>(null);
+  const [hasScrolledTop, setHasScrolledTop] = useState(false);
+
+  // 流式中新增内容自动贴底（no-scrollbar 隐藏滚动条，仍可正常滚动）；顶部遮罩仅在
+  // 顶部确有被卷入的行时启用，避免首行未溢出时被提前淡化。
+  useEffect(() => {
+    const el = ref.current;
+    if (el) {
+      if (streaming) el.scrollTop = el.scrollHeight;
+      setHasScrolledTop(el.scrollTop > 2);
+    }
+  }, [text, streaming]);
+
+  const handleScroll = (e: UIEvent<HTMLDivElement>): void => {
+    const scrolled = e.currentTarget.scrollTop > 2;
+    if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
+  };
+
+  return (
+    <div className={`ml-[6px] mt-1.5 border-l-2 border-line pl-3.5 ${className}`.trim()}>
+      {/* 滚动视窗：向上卷入顶部时以柔和文字渐隐遮罩柔化，避免半截字硬切
+          （低浓度 + 宽羽化带，不产生生硬暗带）；不加块状阴影层。 */}
+      <div
+        ref={ref}
+        onScroll={handleScroll}
+        className={`no-scrollbar h-auto whitespace-pre-wrap leading-6 ${
+          tone === 'ink-faint' ? 'text-ink-faint' : 'text-ink-soft'
+        } [overflow-wrap:anywhere] ${
+          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
+        } ${textClassName}`.trim()}
+        style={{
+          WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
+          maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
+        }}
+      >
+        {text.trimEnd()}
+      </div>
+    </div>
+  );
+}

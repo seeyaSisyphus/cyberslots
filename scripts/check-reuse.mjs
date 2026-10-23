@@ -75,6 +75,10 @@ const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
 const REPEAT_DENYLIST = [
   // 子代理卡判据（双端渲染层共用同一份口径，端内不许再写一遍比较）
   'isSummaryRedundantByTranscript',
+  // 结果摘要段三处（卡内 / 大窗 / 宿主）同源谓词（副本已清零，契约 202）
+  'shouldRenderSubagentResult',
+  // 卡级 `ToolCallStatus` → 子代理状态词汇（契约 343 的显式映射归一唯一实现）
+  'agentStateOfToolStatus',
   // 时间 / 相对时间
   'timeAgo',
   'timeAgoHuman',
@@ -230,6 +234,11 @@ const REPEAT_DENYLIST = [
   // 模型名展示归一：剥 `[1M]`/`[262k]` 变体后缀（真源 @shared/modelName；
   // 用量明细展示与 claude 的 claudeModelBaseId 共用同一实现，防止两处漂移）
   'stripModelVariantSuffix',
+  // 赛程电路 HUD 进度秩（真源 @shared/raceRoleState.raceCircuitRank；桌面
+  // RaceCircuit / MissionControl 与手机 RacePage 曾各持私有 stageRank/stageIndex，
+  // 对 repairing 分别给出 auditing / auditing / building 三种答案）
+  'stageRank',
+  'stageIndex',
 ];
 
 /**
