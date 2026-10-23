@@ -39,6 +39,7 @@ import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
+import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
 import { TailWindowed } from './stream/TailWindowed';
 import { ToolRow } from './stream/ToolRow';
 import { WorkedRow as StreamWorkedRow } from './stream/WorkedRow';
@@ -252,33 +253,26 @@ function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: strin
     // 摘要文案与主对话 ToolGroup 同源（@shared/toolPresentation 的
     // summarizeActivity / formatActivitySummary）：只数工具卡（不计思考行）、按类别
     // 计数、复数随数量走；该行是引擎行为的英文标注，不随界面语言变化。
+    //
+    // 摘要行 chrome 在流内核 `./stream/ActivityGroupSummary`（与主对话同一份）；
+    // 本件只注入过程流侧的差异：3px 竖条图标、小字常亮、密集导轨、组内窗口化。
+    // 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
+    // 展开组摘要时按「折叠后的行」同粒度窗口化（×N 不会被窗口边界切开，见内核
+    // `windowed`）；导轨左缘与上方 14px 行图标插槽同轴（`ml-[6px]`：2px 边框中心
+    // 落在插槽中心 7px 处）——与主对话 ToolGroup 同款口径。
     return (
-      <div className="text-ui">
-        <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
-          <RowIconSlot>
-            <span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />
-          </RowIconSlot>
-          <span className="text-[12px] leading-[20px] text-ink-soft">{summary}</span>
-          {open ? (
-            <ChevronDown size={12} className="shrink-0 text-ink-faint" />
-          ) : (
-            <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-          )}
-        </button>
-        <Collapsible open={open}>
-          {/* 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
-              展开组摘要时按「折叠后的行」同粒度窗口化（×N 不会被窗口边界切开）。
-              左缘与上方 14px 行图标插槽同轴（`ml-[6px]`：2px 边框中心落在插槽中心
-              7px 处）——与主对话 ToolGroup 同款口径。 */}
-          <div className="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pb-0.5 pl-3.5">
-            <TailWindowed
-              items={rows}
-              keyOf={(row) => row.entries[0]!.id}
-              render={(row) => <RowLine row={row} />}
-            />
-          </div>
-        </Collapsible>
-      </div>
+      <ActivityGroupSummary
+        icon={<span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />}
+        summary={summary}
+        summaryClassName="text-[12px] leading-[20px] text-ink-soft"
+        railClassName="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pb-0.5 pl-3.5"
+        windowed
+        rows={rows}
+        open={open}
+        onOpenChange={setOpen}
+        collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
+        renderRow={(row) => <RowLine row={row} />}
+      />
     );
   }
   const m = it.msg;

@@ -26,6 +26,7 @@ import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
+import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
 import { ToolRow } from './stream/ToolRow';
 import { WorkedRow } from './stream/WorkedRow';
 import { BrandSpinner } from './brand';
@@ -661,7 +662,12 @@ function CompactRow({
 
 /** 完成态摘要行：图标 + 概览（按类别计数），点击展开完整历史。
  *  展开区按「折叠后的行」渲染：思考 → ThinkingBlock、×N → SnapshotRun、
- *  命令 → ShellCard（含输出查看）、其余 → ToolLine。 */
+ *  命令 → ShellCard（含输出查看）、其余 → ToolLine。
+ *
+ *  摘要行 chrome 已收口到桌面流内核 `./stream/ActivityGroupSummary`（与子代理转录
+ *  同一份）；本件只注入主对话侧的差异：shell/explore 图标、弱色 hover 提亮、
+ *  `failed N` 计数、引擎摘要第二行、宽松导轨间距（转录侧是密集导轨 + 组内窗口化，
+ *  两端口径刻意分叉，不在这里统一）。 */
 function ToolSummary({
   lead,
   summary,
@@ -686,38 +692,21 @@ function ToolSummary({
 }): JSX.Element {
   const Icon = lead === 'shell' ? TerminalSquare : Telescope;
   return (
-    <div className="text-ui">
-      <button onClick={() => onOpenChange(!open)} className="group flex items-center gap-2">
-        <RowIconSlot>
-          <Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
-        </RowIconSlot>
-        <span className="text-ink-faint transition group-hover:text-ink-soft">{summary}</span>
-        {failed > 0 && <span className="shrink-0 text-err">{failed} failed</span>}
-        {open ? (
-          <ChevronDown size={12} className="shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-        )}
-      </button>
-      {/* 引擎摘要（第二行，与摘要文字左缘同轴）：模型原文，不翻译；不可点。 */}
-      {groupSummary && (
-        <div className="truncate pl-[22px] text-[11.5px] leading-[16px] text-ink-faint" data-tool-group-summary>
-          {groupSummary}
-        </div>
+    <ActivityGroupSummary
+      icon={<Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />}
+      summary={summary}
+      summaryClassName="text-ink-faint transition group-hover:text-ink-soft"
+      failed={failed}
+      groupSummary={groupSummary}
+      railClassName="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5"
+      rows={rows}
+      open={open}
+      onOpenChange={onOpenChange}
+      collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
+      renderRow={(row) => (
+        <CollapsedRow row={row} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
       )}
-      <Collapsible open={open}>
-        <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5">
-          {rows.map((row) => (
-            <CollapsedRow
-              key={row.entries[0]!.id}
-              row={row}
-              thinkOverrides={thinkOverrides}
-              onThinkOverride={onThinkOverride}
-            />
-          ))}
-        </div>
-      </Collapsible>
-    </div>
+    />
   );
 }
 
