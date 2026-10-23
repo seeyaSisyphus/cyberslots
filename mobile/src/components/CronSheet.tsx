@@ -4,7 +4,7 @@
  * - sessionId + initialCreate=false → 只列该对话绑定任务（不提供「全部任务」跳转）；
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import { CalendarClock, CalendarOff, Folder, Image as ImageIcon, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { baseName, effortLabel, timeAgo } from '@shared/format';
 import { attachmentKindFor, attachmentMimeForFile, MOBILE_DOCUMENT_BASE64_MAX, MOBILE_DOCUMENT_COUNT_DEFAULT, MOBILE_DOCUMENT_SINGLE_MAX_BYTES } from '@shared/mobileAttachmentPolicy';
@@ -34,9 +34,7 @@ import { cronTaskHasNoSchedule, describeCrons, describeOnce, validateCronExpr } 
 import { triggerImagePicker } from '../services/images';
 import { DRAFT_DOCUMENT_ACCEPT, triggerDocumentPicker } from '../services/attachments';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
-import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
-import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
-import { haptics } from '../services/haptics';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 
 /** 引擎显示名 —— 单一真源是 `@shared/types` 的 `engineDisplayLabel`
  *  （别名安全：宿主仍是旧版时 `omp-rpc` 也显示为「Oh My Pi」）。 */
@@ -769,246 +767,49 @@ function TaskForm({
   const t = useT();
   const anyTargetArchived = targets.some((id) => archivedSessions.some((a) => a.id === id));
 
-  // ── STT 语音识别状态机（与 SessionPage / RaceFireSheet 同构）──
-  const [sttActive, setSttActive] = useState(false);
-  const [sttReady, setSttReady] = useState(false);
-  const [sttFinalText, setSttFinalText] = useState('');
-  const [sttInterim, setSttInterim] = useState('');
-  const [sttVolume, setSttVolume] = useState(0);
-  const sttClientRef = useRef<VoiceClientHolder | null>(null);
-  const sttEpochRef = useRef(0);
-  const sttActiveRef = useRef(false);
-  /** 收尾冲刷在途：stop() 已发出、等待服务端回冲最后稳态结果（onStopped/兜底超时结算）。 */
-  const sttFinishingRef = useRef(false);
-  const sttFlushTimerRef = useRef<number | null>(null);
-  /** 新分句开始时被提升结算的 interim 文本（服务端漏发 final 的兜底），用于迟到 final 去重。 */
-  const sttLastPromotedRef = useRef('');
-  const sttFinalTextRef = useRef('');
-  const sttInterimRef = useRef('');
-  const sttSelectionRef = useRef<TextSelection | null>(null);
+  // ── STT 语音识别状态机（共享 hook：与 SessionPage 同一套收尾冲刷/防丢字逻辑）──
   const promptInputRef = useRef<HTMLTextAreaElement>(null);
-
-  /** 实时记录用户在 Prompt 输入框中的光标/选区位置（规范 32） */
-  const recordSelection = useCallback((targetEl?: HTMLTextAreaElement | null) => {
-    const el = targetEl ?? promptInputRef.current;
-    if (el) {
-      sttSelectionRef.current = {
-        start: el.selectionStart,
-        end: el.selectionEnd,
-      };
-    }
-  }, []);
-
-  const sttLiveText = useMemo(() => {
-    const parts = [sttFinalText.trim(), sttInterim.trim()].filter(Boolean);
-    return parts.join(' ');
-  }, [sttFinalText, sttInterim]);
-
-  /** 结算语音输入：收集已识别分句与 interim 文本（含收尾冲刷窗口内迟到的稳态结果），
-   *  插入至光标所在位置并恢复光标。幂等——文本已清空后重复调用退化为原样返回。 */
-  const completeVoiceFinish = useCallback((explicitBase?: string): string => {
-    sttEpochRef.current += 1;
-    sttActiveRef.current = false;
-    sttFinishingRef.current = false;
-    if (sttFlushTimerRef.current !== null) {
-      clearTimeout(sttFlushTimerRef.current);
-      sttFlushTimerRef.current = null;
-    }
-    // 同步结算路径（提交/取消/卸载）客户端可能仍在录音：必须停止采集释放麦克风。
-    // 冲刷在途时为无害重入（stop 幂等，迟到的 onStopped 已被上方 epoch 封死）。
-    sttClientRef.current?.stop();
-    const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
-    const voiceText = voiceParts.join(' ');
-    const base = explicitBase !== undefined ? explicitBase : (taskRef.current.prompt ?? '');
-    let next = base;
-
-    if (voiceText) {
-      const spliceRes = spliceVoiceText(base, sttSelectionRef.current, voiceText);
-      next = spliceRes.text;
+  const {
+    sttActive,
+    sttReady,
+    sttFinalText,
+    sttInterim,
+    sttVolume,
+    sttLiveText,
+    toggleVoiceInput,
+    stopVoiceInput,
+    completeVoiceFinish,
+    recordSelection,
+    resetVoiceInput,
+    isVoiceBusy,
+  } = useVoiceInput({
+    // 识别会话：首个目标对话（无头任务落到 'cron' 占位）。
+    sessionId: taskTargetIds(task)[0] || boundSession?.id || 'cron',
+    // Prompt 由父级 task 持有：长驻回调读 taskRef 最新值，结算走 onChange。
+    getBaseText: () => taskRef.current.prompt ?? '',
+    commitText: (_ownerSessionId, next, cursor) => {
       const current = taskRef.current;
       onChange({ ...current, prompt: next });
-      const nextCursor = spliceRes.cursor;
-      sttSelectionRef.current = { start: nextCursor, end: nextCursor };
-
       const targetEl = promptInputRef.current;
       if (targetEl) {
         requestAnimationFrame(() => {
           targetEl.focus();
-          targetEl.setSelectionRange(nextCursor, nextCursor);
+          targetEl.setSelectionRange(cursor, cursor);
         });
       }
-    }
-
-    setSttActive(false);
-    setSttReady(false);
-    setSttFinalText('');
-    setSttInterim('');
-    setSttVolume(0);
-    sttFinalTextRef.current = '';
-    sttInterimRef.current = '';
-    sttLastPromotedRef.current = '';
-
-    return next;
-  }, [onChange]);
-
-  const completeVoiceFinishRef = useRef(completeVoiceFinish);
-  completeVoiceFinishRef.current = completeVoiceFinish;
-
-  /** 结束语音输入：通知客户端 stop() 并进入最长 ~600ms 的收尾冲刷窗口——期间浮层保持展示，
-   *  服务端回冲的最后稳态结果仍计入 refs；窗口结束（onStopped/兜底定时器）或再次点按时由
-   *  completeVoiceFinish 一次性结算落框。杜绝旧实现「先封 epoch 再 stop」把句尾冲刷结果
-   *  整段丢弃，以及快速重开录音被旧 stop 定时器静默杀死的问题。 */
-  const finishVoiceInput = useCallback((explicitBase?: string): string => {
-    if (sttFinishingRef.current || !sttActiveRef.current) {
-      // 冲刷中再点（或防御性调用）= 立即结算
-      return completeVoiceFinish(explicitBase);
-    }
-    sttActiveRef.current = false;
-    sttFinishingRef.current = true;
-    sttClientRef.current?.stop();
-    // onStopped 可能已同步结算（防御）；仍在冲刷中才挂兜底定时器
-    if (sttFinishingRef.current) {
-      // 兜底：死会话/异常下 onStopped 不会到达，窗口结束后必须强制结算
-      sttFlushTimerRef.current = window.setTimeout(() => {
-        sttFlushTimerRef.current = null;
-        completeVoiceFinishRef.current();
-      }, 800);
-    }
-    return explicitBase !== undefined ? explicitBase : (taskRef.current.prompt ?? '');
-  }, [completeVoiceFinish]);
-
-  const stopVoiceInput = useCallback((): void => {
-    haptics.impact('light');
-    finishVoiceInput();
-  }, [finishVoiceInput]);
-
-  const startVoiceInput = useCallback(async (): Promise<void> => {
-    if (sttActiveRef.current) return;
-    if (sttFinishingRef.current) {
-      // 上一轮收尾冲刷未完成：先同步结算（上轮文本立即落框）再开新录音，杜绝快速重开丢字
-      completeVoiceFinish();
-    }
-    sttActiveRef.current = true;
-    const targetEl = promptInputRef.current;
-    if (targetEl) {
-      sttSelectionRef.current = {
-        start: targetEl.selectionStart,
-        end: targetEl.selectionEnd,
-      };
-    }
-    // 本组件常驻挂载（只靠 open 属性控显隐，不随开合卸载），没有重挂载自愈的机会：
-    // 必须读 store 最新 settings 并按 provider 键控实例，否则切换识别服务后静默沿用旧服务商。
-    const liveStt = useRemoteStore.getState().settings?.stt;
-    if (!sttClientRef.current) sttClientRef.current = new VoiceClientHolder();
-    const clientInstance = sttClientRef.current.acquire(liveStt?.provider);
-    const epoch = ++sttEpochRef.current;
-    setSttActive(true);
-    setSttReady(false);
-    setSttFinalText('');
-    setSttInterim('');
-    setSttVolume(0);
-    sttFinalTextRef.current = '';
-    sttInterimRef.current = '';
-    sttLastPromotedRef.current = '';
-    try {
-      await clientInstance.start(taskTargetIds(taskRef.current)[0] || boundSession?.id || 'cron', {
-        onReady: () => {
-          if (epoch !== sttEpochRef.current) return;
-          setSttReady(true);
-          haptics.selection();
-        },
-        onInterim: (text: string, sliceType?: number) => {
-          if (epoch !== sttEpochRef.current) return;
-          // 新分句开始但上一分句的 final 未到达（服务端/网络漏发 slice_type=2）：
-          // 先把未结算 interim 提升为 final，防止整句被新分句替换后蒸发
-          if (sliceType === 0 && sttInterimRef.current.trim()) {
-            const promoted = sttInterimRef.current.trim();
-            sttLastPromotedRef.current = promoted;
-            const prevFinal = sttFinalTextRef.current.trim();
-            const nextFinal = prevFinal ? `${prevFinal} ${promoted}` : promoted;
-            sttFinalTextRef.current = nextFinal;
-            setSttFinalText(nextFinal);
-          }
-          // 服务端空文本中间帧（slice_type=1）绝不擦除已识别文本：保留最后一次非空 interim，
-          // 直到 final 到达或结算落框，杜绝「识别文字凭空消失」
-          if (sliceType !== 0 && !text.trim() && sttInterimRef.current.trim()) return;
-          sttInterimRef.current = text;
-          setSttInterim(text);
-        },
-        onFinal: (text: string) => {
-          if (epoch !== sttEpochRef.current) return;
-          const trimmed = text.trim();
-          if (!trimmed) return;
-          // 与刚提升结算的分句同句（服务端迟到的 final）：去重防双份
-          const promoted = sttLastPromotedRef.current;
-          sttLastPromotedRef.current = '';
-          if (promoted && sentenceDedupeKey(trimmed) === sentenceDedupeKey(promoted)) {
-            // 迟到 final 归属上一分句，当前分句的 interim 必须原样保留
-            return;
-          }
-          const prev = sttFinalTextRef.current.trim();
-          const next = prev ? `${prev} ${trimmed}` : trimmed;
-          sttFinalTextRef.current = next;
-          setSttFinalText(next);
-          sttInterimRef.current = '';
-          setSttInterim('');
-          haptics.notification('success');
-        },
-        onError: (err: Error) => {
-          if (epoch !== sttEpochRef.current) return;
-          showToast(err.message || '语音识别出错');
-          haptics.notification('error');
-          completeVoiceFinish();
-        },
-        onVolume: (level: number) => {
-          if (epoch !== sttEpochRef.current) return;
-          setSttVolume(level);
-        },
-        onStopped: () => {
-          if (epoch !== sttEpochRef.current) return;
-          // 收尾冲刷窗口结束（final=1/连接关闭/600ms 到点）：结算全部识别结果落框
-          completeVoiceFinish();
-        },
-      },
-      // 仅 Vertex provider 消费（腾讯云忽略该参数）
-      resolveLiveOptions(liveStt),
-      );
-    } catch (err) {
-      if (epoch !== sttEpochRef.current) return;
-      showToast(err instanceof Error ? err.message : '语音识别出错');
-      haptics.notification('error');
-      sttActiveRef.current = false;
-      setSttActive(false);
-      setSttReady(false);
-      setSttFinalText('');
-      setSttInterim('');
-      setSttVolume(0);
-      sttFinalTextRef.current = '';
-      sttInterimRef.current = '';
-      sttLastPromotedRef.current = '';
-    }
-  }, [boundSession?.id, completeVoiceFinish, showToast]);
-
-  const toggleVoiceInput = useCallback((): void => {
-    if (sttFinishingRef.current) {
-      // 收尾冲刷中再点 = 立即结算落框
-      completeVoiceFinish();
-    } else if (sttActiveRef.current) {
-      stopVoiceInput();
-    } else {
-      void startVoiceInput();
-    }
-  }, [completeVoiceFinish, startVoiceInput, stopVoiceInput]);
-
-  useEffect(() => {
-    return () => {
-      // 卸载前先把在途识别（含收尾冲刷窗口）同步结算落框，杜绝整段丢弃
-      completeVoiceFinishRef.current();
-      sttEpochRef.current += 1;
-      sttClientRef.current?.abort();
-      sttActiveRef.current = false;
-    };
-  }, []);
+    },
+    getSelection: () => {
+      const el = promptInputRef.current;
+      return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
+    },
+    onError: (message) => {
+      showToast(message || '语音识别出错');
+    },
+    // 常驻挂载（只靠 open 控显隐）：识别会话随目标选择变化，不做会话切换复位。
+    resetOnSessionChange: false,
+    // 停止录音补一次轻触觉（既有行为）。
+    hapticOnStop: true,
+  });
 
   useBackIntercept(sttActive, stopVoiceInput, { modal: 'cron-voice-input' });
 
@@ -1241,7 +1042,7 @@ function TaskForm({
 
   const handleSubmit = (): void => {
     let finalPrompt = taskRef.current.prompt ?? '';
-    if (sttActiveRef.current || sttFinishingRef.current) {
+    if (isVoiceBusy()) {
       // 录音中（含收尾冲刷窗口）直接提交：同步结算全部识别文本后组装 payload
       finalPrompt = completeVoiceFinish();
     }
@@ -1249,10 +1050,9 @@ function TaskForm({
   };
 
   const handleCancel = (): void => {
-    if (sttActiveRef.current || sttFinishingRef.current) {
-      // 取消表单前先把在途识别结算回 Prompt 输入框，不静默丢字
-      completeVoiceFinish();
-      sttClientRef.current?.abort();
+    if (isVoiceBusy()) {
+      // 取消表单前先把在途识别结算回 Prompt 输入框并中止客户端，不静默丢字
+      resetVoiceInput();
     }
     onCancel();
   };

@@ -64,7 +64,8 @@ import {
 } from '@shared/workflowStatus';
 import { WORKFLOW_FAILURE_MISSING_KEY, workflowFailureView } from '@shared/workflowFailure';
 import { workflowMemberTally } from '@shared/workflowMembers';
-import { isLongSubagentBody, shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { useLongBodyFold } from '@shared-ui/hooks/useLongBodyFold';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
@@ -268,42 +269,10 @@ function Collapsible({ open, children }: { open: boolean; children: React.ReactN
 
 // ---------------------------------------------------------- 长正文折叠
 
-/**
- * 长正文折叠状态 —— **手机端唯一实现**（过程流正文 / 任务书 / 结果摘要共用）。
- * 「算不算超大」由 `@shared/subagentTranscript` 的 `isLongSubagentBody` 判定，阈值与
- * 桌面端**同一常量**（双端同阈值、同交互）。
- *
- * 「一旦展开过就不再自动回落」：正文随流式 delta 长大，跨过阈值那一帧若按「超阈值即
- * 收起」重算，正在读的正文会从眼前被折叠掉。故「已平铺在屏上」是一个**钉住态**
- * （`pinned`）：钉住时保持展开，只有用户显式点「折叠」才解除；首帧即超阈值（打开一张
- * 历史卡）的默认收起。
- */
-function useLongBodyFold(text: string): { long: boolean; expanded: boolean; toggle: () => void } {
-  // `pinned` 的**初值**就是「挂载那一刻是不是短正文」：正文只增不减、实例又按消息 id
-  // 复用，故这一个初值就是「曾平铺在屏上」的全部事实 —— 短起手的实例跨过阈值时不会被
-  // 收起，长起手的默认收起。**必须是 state 而不是 ref**：用户点「折叠」要真的收起，
-  // 收起 = 把这个钉住态翻回 false，只改 ref 不触发重渲染，点了没反应（桌面端同款实现的
-  // 第一版正是 ref，自检当场抓出来）。
-  const [pinned, setPinned] = useState<boolean>(() => !isLongSubagentBody(text));
-  const [open, setOpen] = useState(false);
-  const long = isLongSubagentBody(text);
-  // 兜底：同一实例被复用到更短的正文（长起手 → 变短）时同样保持展开。
-  if (!long && !pinned) setPinned(true);
-  const expanded = open || pinned;
-  const toggle = (): void => {
-    if (expanded) {
-      setPinned(false);
-      setOpen(false);
-    } else {
-      setOpen(true);
-    }
-  };
-  return { long, expanded, toggle };
-}
-
 /** 长正文 markdown：超阈值默认收起（一行「展开长正文（N 字）」），点开才把 markdown
  *  挂进 DOM —— 展开是逐字全文，**不是截断**；阈值以内的正文与既有渲染逐字一致。
- *  过程流正文 / 任务书 / 结果摘要三处共用本组件（勿各自再写一份折叠）。 */
+ *  过程流正文 / 任务书 / 结果摘要三处共用本组件（勿各自再写一份折叠）；折叠状态机
+ *  在 `@shared-ui/hooks/useLongBodyFold`（与桌面同一份）。 */
 export function LongBodyMd({ text, streaming, onImage, onOpenFileRef }: {
   text: string;
   streaming?: boolean;

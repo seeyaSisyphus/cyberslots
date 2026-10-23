@@ -96,7 +96,7 @@ import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
-import { SIDECHAT_GUARD, sidechatIsolation, sidechatNeedsGuard } from '@shared/sidechat';
+import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { sanitizeKimiSubagentModel, type SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
@@ -3881,18 +3881,15 @@ export class RpcHandler {
   }
 
   /** sidechat.open — 手机端打开（或复用）某会话的只读分支。幂等：同父已有活
-   *  分支直接返回（每会话一个分支，移动端语义）；否则 fork 新分支并套用桌面
-   *  同款规则（codex → plan 模式硬隔离；引擎默认 effort 优先于 fork 继承值，
-   *  对齐渲染层 openSidechat）。 */
+   *  分支直接返回（每会话一个分支，移动端语义）；否则 fork 新分支。分支的
+   *  plan 隔离与引擎默认思考档由 `SessionManager.fork` 统一落定（与桌面
+   *  openSidechat 同一条链），这里不再补写，避免双端各抄一份漂移。 */
   private async sidechatOpen(params: Record<string, unknown>): Promise<SidechatOpenResult> {
     const sessions = this.deps.sessions;
     const parent = requireRemoteSession(sessions, params.parentId);
     let meta = sessions.list().find((s) => s.sidechat && s.parentId === parent.id);
     if (!meta) {
       meta = await sessions.fork(parent.id, { sidechat: true });
-      if (sidechatIsolation(meta.engine) === 'plan') await sessions.setPlanMode(meta.id, true);
-      const engineDef = this.deps.settings.get().engineDefaults?.[meta.engine];
-      if (engineDef?.effort) sessions.setEffort(meta.id, engineDef.effort);
       log.info(SCOPE, 'sidechat opened via remote', { sessionId: meta.id, parentId: parent.id });
     }
     // 打开即预热 + 水合思考档目录 + 回推 runtime：手机端选择器立即有可选项。

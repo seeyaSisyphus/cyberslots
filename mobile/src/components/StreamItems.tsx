@@ -64,6 +64,8 @@ export interface StreamRenderContext {
   /** 选区/批注魔法贴点击打开快照查看（缺省胶囊纯展示）。 */
   onOpenSelection?: (messageId: string, ref: RemoteSelectionRef) => void;
   canUndo?: boolean;
+  /** 场景没有回退能力时直接隐藏菜单项（SideChat 等）。 */
+  hideUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
   /** 计划正文卡是否允许批注重审（仅主会话置 true；泳道/转录缺省 false → 批注 UI 不渲染）。 */
@@ -116,6 +118,7 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
       onCopyUserPrompt={ctx.onCopyUserPrompt}
       onRequestUndo={ctx.onRequestUndo}
       canUndo={ctx.canUndo ?? true}
+      hideUndo={ctx.hideUndo ?? false}
       onBusyUndoClick={ctx.onBusyUndoClick}
       onImplementPlan={ctx.onImplementPlan}
       canReviewPlan={ctx.canReviewPlan}

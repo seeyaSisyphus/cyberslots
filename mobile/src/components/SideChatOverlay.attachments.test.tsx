@@ -6,13 +6,18 @@
  *    `session.send` 的 attachments（顺序：图片 → 文档），超时按合并体量放大；
  * 2. 发送失败（RPC 拒绝）→ 撤乐观气泡、恢复输入框与文档草稿，不丢用户内容；
  * 3. 纯文档（无文字、无图片）可发送：发送钮不再因正文为空而禁用，且 base64 计入超时；
- * 4. 文档仍在读取（dataBase64 空）→ 发送被拦下并保留草稿。
+ * 4. 文档仍在读取（dataBase64 空）→ 发送被拦下并保留草稿；
+ * 5. 流渲染接入 StreamItems（契约 315）后，分支用户气泡长按菜单的「回退到此处」
+ *    必须**隐藏** —— SideChat 没有回退通路，共用组件按「场景没有的能力就隐藏」处理，
+ *    而不是渲染一个禁用按钮（D1）。
  *
  * 反向验证（契约 203）：把 `doSend` 的 `merged` 只保留图片（删掉
  * `...draftDocumentsToPayload(...)`），用例 1 的文档断言会红；删掉 catch 里的
  * `if (docDrafts?.length) setDocs(docDrafts)`，用例 2 会红；把发送钮 disabled 判据
  * 里的 `docs.length === 0` 去掉，用例 3 的「按钮可点」会红；删掉 `send()` 里的
- * `ensureDocsSendable()` 守卫，用例 4 的「草稿保留」会红。
+ * `ensureDocsSendable()` 守卫，用例 4 的「草稿保留」会红；把 streamCtx 里的
+ * `hideUndo: true` 去掉（回到 MessageBubble 缺省渲染），用例 5 的「菜单项不存在」
+ * 断言会红。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -255,5 +260,35 @@ describe('SideChatOverlay 非图片附件', () => {
     expect(callMock.mock.calls.some((c) => c[0] === 'session.send')).toBe(false);
     expect(toasts).toContain('附件处理中…');
     expect(useRemoteStore.getState().draftDocs[BRANCH]).toHaveLength(1);
+  });
+
+  it('流渲染走 StreamItems：用户气泡长按菜单隐藏「回退到此处」（分支无回退通路）', async () => {
+    const userMsg = { kind: 'user' as const, id: 'm-user-1', turnId: 0, text: '分支里的提问', createdAt: now };
+    callMock.mockImplementation((method: string) => {
+      if (method === 'session.getMessagesTail') return Promise.resolve({ total: 1, items: [userMsg] });
+      return defaultCall(method);
+    });
+    const host = await renderOverlay();
+
+    // 前提：消息经 buildRenderItems → RenderItemNode → MessageBubble 上屏。
+    expect(host.textContent).toContain('分支里的提问');
+
+    // 长按（useLongPress 阈值 350ms）打开 PromptActionMenu（portal 挂到 body）。
+    const bubble = host.querySelector('.select-none') as HTMLElement | null;
+    expect(bubble).toBeTruthy();
+    await act(async () => {
+      bubble!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 400));
+    });
+
+    const buttons = Array.from(document.body.querySelectorAll('button'));
+    const undoBtn = buttons.find((b) => b.textContent?.includes('回退到此处')) as HTMLButtonElement | undefined;
+    const copyBtn = buttons.find((b) => b.textContent?.includes('复制提问')) as HTMLButtonElement | undefined;
+    expect(copyBtn).toBeTruthy();
+    // 场景没有回退能力：菜单项直接隐藏，而不是渲染一个禁用按钮。
+    expect(undoBtn).toBeUndefined();
+    expect(copyBtn!.disabled).toBe(false);
   });
 });

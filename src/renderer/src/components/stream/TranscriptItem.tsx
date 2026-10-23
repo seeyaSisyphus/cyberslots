@@ -9,24 +9,28 @@
  * `MessageItem`（依赖方向由 `test/streamKernel.imports.test.ts` 守门），跨层依赖只走
  * props/插槽 —— 与 `stream/ToolRow`、`stream/ActivityGroupSummary` 同款边界。
  *
- * 长正文折叠（`useLongBodyFold` / `LongBodyToggle`）也随本件下沉，服务转录正文；
- * 卡内分段块已改走 shared-ui `SubagentResultSectionView`，其折叠状态在共享件内
- * 独立持有（后续应把状态机收口为单一 hook，见架构审核 P3）。
+ * 长正文折叠行（`LongBodyToggle`）随本件下沉，服务转录正文；折叠状态机已收口到
+ * `@shared-ui/hooks/useLongBodyFold`（双端唯一实现，本件 re-export 保持既有公开面）。
+ * 卡内分段块 `SubagentResultSectionView` 也调用同一 hook，三处不再各持一份。
  */
 import { useMemo, useState, type ReactNode } from 'react';
 
 import { ChevronDown, ChevronRight } from 'lucide-react';
 
-import { isLongSubagentBody, type TranscriptMessage } from '@shared/subagentTranscript';
+import { type TranscriptMessage } from '@shared/subagentTranscript';
 import { collapseSnapshotRuns, type CollapsedRow, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@shared/toolPresentation';
 import type { UnifiedMessage } from '@shared/types';
+import { useLongBodyFold } from '@shared-ui/hooks/useLongBodyFold';
 
 import { useT } from '../../i18n';
 import { MdRender } from '../MdRender';
 import { RowIconSlot } from '../RowIconSlot';
 import { ActivityGroupSummary } from './ActivityGroupSummary';
 import { ToolRow } from './ToolRow';
+
+/** 折叠状态机已收口到 `@shared-ui/hooks/useLongBodyFold`；本件 re-export 保持既有公开面。 */
+export { useLongBodyFold };
 
 export type TxMessage = TranscriptMessage;
 export type TxStreamItem = StreamItemOf<TxMessage>;
@@ -68,39 +72,6 @@ export function asToolCall(m: TxMessage): ToolCallMsg {
     content: m.content,
     createdAt: m.createdAt,
   } as ToolCallMsg;
-}
-
-/**
- * 长正文折叠状态 —— **桌面唯一实现**（过程流正文 / 任务书 / 结果摘要共用同一口径）。
- * 「算不算超大」由 `@shared/subagentTranscript` 的 `isLongSubagentBody` 判定（双端同源）。
- *
- * 「一旦展开过就不再自动回落」：正文随流式 delta 长大，跨过阈值那一帧若按「超阈值即
- * 收起」重算，正在读的正文会从眼前被折叠掉（用户看着正文读到一半，正文变成一行按钮）。
- * 故「已平铺在屏上」是一个**钉住态**（`pinned`）：钉住时保持展开，只有用户显式点
- * 「折叠」才解除。首帧即超阈值（打开一张历史卡）的默认收起 —— 折叠的钱只花在
- * 「一眼看不完且没人在读」的正文上。
- */
-export function useLongBodyFold(text: string): { long: boolean; expanded: boolean; toggle: () => void } {
-  // `pinned` 的**初值**就是「挂载那一刻是不是短正文」：正文只增不减、实例又按消息 id
-  // 复用，所以这一个初值就是「曾平铺在屏上」的全部事实 —— 短起手的实例跨过阈值时不会
-  // 被收起，长起手的默认收起。**必须是 state 而不是 ref**：用户点「折叠」要真的收起，
-  // 收起 = 把这个钉住态翻回 false，只改 ref 不触发重渲染，点了没反应（本实现第一版
-  // 正是 ref，自检当场抓出来）。
-  const [pinned, setPinned] = useState<boolean>(() => !isLongSubagentBody(text));
-  const [open, setOpen] = useState(false);
-  const long = isLongSubagentBody(text);
-  // 兜底：同一实例被复用到更短的正文（长起手 → 变短）时同样保持展开。
-  if (!long && !pinned) setPinned(true);
-  const expanded = open || pinned;
-  const toggle = (): void => {
-    if (expanded) {
-      setPinned(false);
-      setOpen(false);
-    } else {
-      setOpen(true);
-    }
-  };
-  return { long, expanded, toggle };
 }
 
 /** 折叠行：展开/收起长正文的唯一呈现（过程流正文与任务书/结果摘要段共用）。 */

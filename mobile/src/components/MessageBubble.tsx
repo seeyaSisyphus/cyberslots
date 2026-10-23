@@ -49,6 +49,7 @@ export function MessageBubble({
   onCopyUserPrompt,
   onRequestUndo,
   canUndo = true,
+  hideUndo = false,
   onBusyUndoClick,
   onImplementPlan,
   onOpenFileRef,
@@ -64,6 +65,8 @@ export function MessageBubble({
   onCopyUserPrompt?: (text: string) => void;
   onRequestUndo?: (msgId: string, text: string) => void;
   canUndo?: boolean;
+  /** 场景没有回退能力（如 SideChat 分支）时直接隐藏菜单项，不渲染禁用按钮。 */
+  hideUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
   canReviewPlan?: boolean;
@@ -93,6 +96,7 @@ export function MessageBubble({
           onCopy={onCopyUserPrompt}
           onUndo={onRequestUndo}
           canUndo={canUndo}
+          hideUndo={hideUndo}
           onBusyClick={onBusyUndoClick}
           onOpenFileRef={onOpenFileRef}
           onOpenSelection={onOpenSelection}
@@ -679,6 +683,7 @@ function UserMessageBubble({
   onCopy,
   onUndo,
   canUndo = true,
+  hideUndo = false,
   onBusyClick,
   onOpenFileRef,
   onOpenSelection,
@@ -688,6 +693,7 @@ function UserMessageBubble({
   onCopy?: (text: string) => void;
   onUndo?: (msgId: string, text: string) => void;
   canUndo?: boolean;
+  hideUndo?: boolean;
   onBusyClick?: () => void;
   /** 文件魔法贴点击打开预览（缺省 = 无文件预览通道，胶囊纯展示）。 */
   onOpenFileRef?: (path: string) => void;
@@ -883,6 +889,7 @@ function UserMessageBubble({
         onCopy={() => onCopy?.(msg.text)}
         onUndo={() => onUndo?.(msg.id, msg.text)}
         canUndo={canUndo}
+        hideUndo={hideUndo}
         onBusyClick={onBusyClick}
       />
     </div>

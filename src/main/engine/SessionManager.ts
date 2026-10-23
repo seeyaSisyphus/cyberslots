@@ -39,7 +39,7 @@ import { stripModelVariantSuffix } from '@shared/modelName';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { stripSelectionEnvelope } from '@shared/selectionChips';
-import { SIDECHAT_GUARD } from '@shared/sidechat';
+import { SIDECHAT_GUARD, sidechatIsolation } from '@shared/sidechat';
 import { isLegacyShadowRefusalNote } from '@shared/shadowGitNotice';
 import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
@@ -3623,6 +3623,10 @@ export class SessionManager {
       locked: false,
     };
     this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
+    // sidechat 分支初始化（plan 隔离 + 引擎默认思考档）在分支落表后立即统一落定：
+    // 桌面 openSidechat 与手机 sidechat.open 只消费返回的 meta，不再各自补写。
+    // 普通 fork 不走这里，行为不变。
+    const result = opts?.sidechat ? await this.applySidechatDefaults(meta) : meta;
     this.persistMetas();
     await this.saveMessages(id, history);
     if (forkedWarnings.length > 0) {
@@ -3645,7 +3649,31 @@ export class SessionManager {
       historyMessages: history.length,
       worktreeFork: forkedWorktree?.branch,
     });
-    return meta;
+    return result;
+  }
+
+  /**
+   * sidechat 分支初始化（**唯一真源**）：plan 隔离 + 引擎默认思考档。
+   *
+   * 桌面 `openSidechat` 与手机 `sidechat.open` 都只经 `fork({sidechat:true})`
+   * 建分支 —— 初始化必须在这里一次做完，两端只消费返回值。旧实现两处各抄一份
+   * （且手机端还是 fork 之后补写），新增引擎/默认档时必然漂移。
+   *
+   * @returns 生效后的 meta（planMode / effort 为最终值）。
+   */
+  private async applySidechatDefaults(meta: SessionMeta): Promise<SessionMeta> {
+    // codex：分支以 plan 模式硬隔离（其余引擎的 guard/none 形态见 @shared/sidechat）。
+    // setPlanMode 内部按 planModeSupported 收敛并落盘，返回值即生效值。
+    if (sidechatIsolation(meta.engine) === 'plan') {
+      meta.planMode = await this.setPlanMode(meta.id, true);
+    }
+    // 分支思考档：本程序每引擎默认优先（与 create 同链）；未配置默认则沿用
+    // fork 继承的父会话已选档（不动 meta，走引擎默认解析链）。
+    const defaultEffort = this.settings.get().engineDefaults?.[meta.engine]?.effort;
+    if (defaultEffort) this.setEffort(meta.id, defaultEffort);
+    // 以会话表里的权威 meta 收口：将来 setPlanMode / setEffort 若改为返回新
+    // 对象，这里也不会把旧值漏给调用端。
+    return this.sessions.get(meta.id)?.meta ?? meta;
   }
 
   /**

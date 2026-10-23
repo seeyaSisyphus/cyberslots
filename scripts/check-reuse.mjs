@@ -234,6 +234,11 @@ const REPEAT_DENYLIST = [
   // 模型名展示归一：剥 `[1M]`/`[262k]` 变体后缀（真源 @shared/modelName；
   // 用量明细展示与 claude 的 claudeModelBaseId 共用同一实现，防止两处漂移）
   'stripModelVariantSuffix',
+  // 赛程电路 HUD 进度秩（真源 @shared/raceRoleState.raceCircuitRank；桌面
+  // RaceCircuit / MissionControl 与手机 RacePage 曾各持私有 stageRank/stageIndex，
+  // 对 repairing 分别给出 auditing / auditing / building 三种答案）
+  'stageRank',
+  'stageIndex',
 ];
 
 /**

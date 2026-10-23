@@ -59,6 +59,14 @@ const GATES = {
     cmd: 'npm',
     args: ['run', 'typecheck:mobile'],
   },
+  // test/ 不在 tsconfig.web.json / mobile/tsconfig.json 的 include 面内（契约 P2-3）：
+  // 新增的 stream-kernel 守卫只经 esbuild 转译，类型错误永远不会被默认 typecheck 逮到。
+  // 独立配置 test/tsconfig.json 只把这两个守卫纳入 tsc，故单独成门禁。
+  'typecheck:tests': {
+    label: '类型检查 test/ 守卫（stream-kernel 依赖方向 / 跨端转录 parity）',
+    cmd: 'npm',
+    args: ['run', 'typecheck:tests'],
+  },
   lint: {
     label: 'oxlint 最小规则集（棘轮）',
     cmd: process.execPath,
@@ -134,6 +142,14 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/test-policy-guard.mjs', '--selftest'],
   },
+  // stream-kernel 新增守卫（P2-1）：内核依赖方向 + 跨端转录语义 parity 是两条
+  // **定向**单测，默认 `vitest run` 之外的入口不会触发。不接进静态 lane 的话，
+  // 内核长出宿主依赖 / 两端语义分叉都会静默通过评审。
+  'stream-kernel:guard': {
+    label: 'stream-kernel 守卫（内核依赖方向 + 跨端转录语义 parity）',
+    cmd: 'npm',
+    args: ['run', 'test:stream-kernel'],
+  },
   // pre-commit 钩子正文守卫：`.git/hooks` 不进版本库，钩子正文的唯一真源是
   // scripts/install-hooks.mjs 的 HOOK_BODY。不守它的话，往钩子里塞 typecheck /
   // 全量测试只是一次「字符串编辑」，评审里看不出来，开发者随后就会永久 --no-verify。
@@ -196,6 +212,7 @@ const AGGREGATES = {
     'typecheck',
     'typecheck:web',
     'typecheck:mobile',
+    'typecheck:tests',
     'lint',
     'lint:selftest',
     'artifacts',
@@ -211,6 +228,7 @@ const AGGREGATES = {
     'scope:selftest',
     'test-policy',
     'test-policy:selftest',
+    'stream-kernel:guard',
     'precommit:guard',
     'precommit:selftest',
     'gates:selftest',

@@ -16,7 +16,6 @@ import { showToast } from './toastStore';
 import { translate } from '../i18n';
 
 import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
-import { sidechatIsolation } from '@shared/sidechat';
 import { cleanGoalObjective } from '@shared/goal';
 import type {
   AnnotationSelection,
@@ -2327,8 +2326,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, effort: next } : m)),
     }));
-    // 内存值或会话 meta 任一与目标不一致都落盘 —— sidechat 场景 store 已
-    // 预写 engineDef 但主进程 meta 仍是 fork 继承值，必须显式覆盖。
+    // 内存值或会话 meta 任一与目标不一致都落盘 —— 只有一侧已对齐时也要
+    // 显式覆盖，避免刷新后回落到旧档。
     if (prev !== next || prevMetaEffort !== next) persistSessionEffort(sessionId, next);
   },
 
@@ -2514,30 +2513,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async openSidechat(parentId) {
     set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === parentId)?.engine ?? null });
     try {
-      const parent = get().sessions.find((s) => s.id === parentId);
+      // 分支的 plan 隔离与引擎默认思考档由主进程 fork 的 sidechat 路径统一落定
+      //（与手机端 sidechat.open 同一条链，见 SessionManager.applySidechatDefaults），
+      // 这里只采用返回的最终 meta，不再本地补写 —— 两端各写一份必然漂移。
       const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), '打开侧边对话');
-      const usePlan = sidechatIsolation(parent?.engine) === 'plan';
-      if (usePlan) {
-        await window.cyberslots.sessionSetPlanMode(meta.id, true);
-      }
-      const patched = { ...meta, planMode: usePlan };
-      // 分支思考深度：本程序每引擎默认优先（与 createSession 同逻辑，已随
-      // fork 继承父档时显式覆盖）；未配置默认则沿用 fork 继承的父会话已选档；
-      // 都没有则走引擎默认解析链（不写 override）。
-      const engineDef = get().settings?.engineDefaults?.[meta.engine];
-      const branchEffort = engineDef?.effort ?? meta.effort;
       set((s) => ({
-        sessions: [patched, ...s.sessions.filter((x) => x.id !== meta.id)],
-        ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], patched) },
+        sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
+        ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
         sidechats: { ...s.sidechats, [parentId]: [...(s.sidechats[parentId] ?? []), meta.id] },
-        efforts: branchEffort ? { ...s.efforts, [meta.id]: branchEffort } : s.efforts,
+        efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
       }));
-      if (engineDef?.effort) get().setSessionEffort(meta.id, engineDef.effort);
       get().hydrateSession(meta.id);
-      if (usePlan) {
-        mutateUi(set, meta.id, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: true } }));
-      }
-      void window.cyberslots.sessionWarmUp(meta.id); // 预热分支引擎
+      // 预热分支引擎（fork 只建元数据、不启动进程；已在跑时主进程 warmUp 为空操作）。
+      void window.cyberslots.sessionWarmUp(meta.id);
       return meta.id;
     } finally {
       set({ creating: false, creatingEngine: null });

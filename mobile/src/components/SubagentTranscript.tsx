@@ -148,7 +148,7 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
     : null;
   return <StreamPane items={visibleItems} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
     showBackToBottom={showBackToBottom}
-    ctx={{ canUndo: false, busy: !closed, foldLongBody: true, onCopyUserPrompt: (text) => {
+    ctx={{ hideUndo: true, busy: !closed, foldLongBody: true, onCopyUserPrompt: (text) => {
       // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
       void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
     } }}

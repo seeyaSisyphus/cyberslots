@@ -293,7 +293,7 @@ export default function RaceLaneSheet({
       // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
       void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
     },
-    canUndo: false,
+    hideUndo: true,
     busy: state === 'running',
   };
 

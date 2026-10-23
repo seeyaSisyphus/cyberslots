@@ -28,18 +28,17 @@
  *  - `labels`：折叠行文案（端内 `useT` 注入）；`collapsible=false` 的端不消费，
  *    但接口按共享契约保留（与桌面同形，避免端内再分叉一套 props）。
  *
- * 折叠状态与桌面旧 `useLongBodyFold` 逐字一致：「一旦展开过就不再自动回落」的钉住态
- * —— 正文随流式 delta 长大跨过阈值时不能从眼前收起（用户正读到一半）；首帧即超阈值
- * （打开一张历史卡）才默认收起。折叠行本身沿用桌面 `LongBodyToggle` 的逐字视觉
- * （14px 行图标插槽 + 12px 行文本 + 行尾 chevron）：该行只服务 `collapsible=true` 的
- * 桌面分段，移动端段级不折叠、不渲染本行。
+ * 折叠状态走跨端唯一实现 `@shared-ui/hooks/useLongBodyFold`（与桌面过程流正文 / 任务书
+ * 同一份）：「一旦展开过就不再自动回落」的钉住态 —— 正文随流式 delta 长大跨过阈值时
+ * 不能从眼前收起（用户正读到一半）；首帧即超阈值（打开一张历史卡）才默认收起。折叠行
+ * 本身沿用桌面 `LongBodyToggle` 的逐字视觉（14px 行图标插槽 + 12px 行文本 + 行尾
+ * chevron）：该行只服务 `collapsible=true` 的桌面分段，移动端段级不折叠、不渲染本行。
  */
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 
 import { ChevronDown, ChevronRight } from 'lucide-react';
 
-import { isLongSubagentBody } from '@shared/subagentTranscript';
-
+import { useLongBodyFold } from '../hooks/useLongBodyFold';
 import { RowIconSlot } from './RowIconSlot';
 
 export interface SubagentResultSectionLabels {
@@ -75,23 +74,9 @@ export function SubagentResultSectionView({
   collapsible,
   labels,
 }: SubagentResultSectionViewProps): JSX.Element {
-  // 钉住态初值 = 挂载那一刻是不是短正文（与旧 `useLongBodyFold` 同款；必须是 state，
-  // 用户点「收起」要真的收起）。`collapsible=false` 的端不渲染折叠行，但仍保持同一
-  // hook 调用顺序（React Hook 规则）。
-  const [pinned, setPinned] = useState<boolean>(() => !isLongSubagentBody(text));
-  const [open, setOpen] = useState(false);
-  const long = collapsible && isLongSubagentBody(text);
-  // 兜底：同一实例被复用到更短的正文（长起手 → 变短）时同样保持展开。
-  if (!isLongSubagentBody(text) && !pinned) setPinned(true);
-  const expanded = open || pinned;
-  const toggle = (): void => {
-    if (expanded) {
-      setPinned(false);
-      setOpen(false);
-    } else {
-      setOpen(true);
-    }
-  };
+  // 折叠状态机在 shared-ui（与桌面过程流正文 / 任务书同一份）。`collapsible=false`
+  // 的端不渲染折叠行，但仍无条件调用同一 hook（React Hook 规则）。
+  const { long, expanded, toggle } = useLongBodyFold(text, collapsible);
 
   const body = (
     <>

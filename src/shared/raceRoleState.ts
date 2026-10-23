@@ -63,6 +63,37 @@ export function raceStageRank(stage: RaceStage): number {
   return RACE_STAGE_RANK[stage];
 }
 
+/**
+ * 赛程电路 HUD 的**进度秩**（双端唯一口径）：该阶段在六个电路节点
+ * （planning → rebuttal → judging → building → auditing → done）中的位置，
+ * 用于「节点是否已到达 / 是否已点亮 / 回看是否可点」。
+ *
+ * - `repairing` = `auditing` 的秩（4）：修复回环意味着审计已经跑过并判了 FAIL，
+ *   回环不另占一格；审计节点仍算「已到达」（桌面 `RaceCircuit` 原有口径，
+ *   修复期间执行节点才是 current，审计节点用回环色而非 ✓）。
+ * - `config` = -1：配置态不属于电路节点，任何节点都还没到达。
+ *
+ * 不要拿 `raceStageRank` 顶替：那是「是否已越过某阶段」的全序（repairing 在
+ * auditing **之后** = 6，服务角色冲线判定），与 HUD 节点位置是两个问题。
+ * 也不要再用 `RACE_STAGE_ORDER.indexOf(...)` 端内各写一份 —— 那份表缺
+ * repairing，三处私有副本曾因此对 repairing 给出三种不同答案。
+ */
+const RACE_CIRCUIT_RANK: Record<RaceStage, number> = {
+  config: -1,
+  planning: 0,
+  rebuttal: 1,
+  judging: 2,
+  building: 3,
+  auditing: 4,
+  repairing: 4,
+  done: 5,
+};
+
+/** 赛程电路 HUD 进度秩（repairing 视作 auditing 段；config 为 -1）。 */
+export function raceCircuitRank(stage: RaceStage): number {
+  return RACE_CIRCUIT_RANK[stage];
+}
+
 /** preJudge 是编排器内部临时角色：只有显式开启 AI 初审模式时才上态势条。
  *  （`RacePitWall` 与远程投影曾各抄一份，现统一从这里取，禁止再端内重写。） */
 export function preJudgeVisible(g: Pick<RaceGroup, 'preJudgeMode'>): boolean {

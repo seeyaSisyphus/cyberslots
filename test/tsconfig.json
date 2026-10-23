@@ -1,0 +1,25 @@
+{
+  // 只给 stream-kernel 两条守卫用的 tsc 配置（P2-3）：test/ 不在
+  // tsconfig.web.json / mobile/tsconfig.json 的 include 面内，此前只经 esbuild
+  // 转译、从不被类型检查。extends 复用桌面 web 档位（paths / jsx / lib 同源）。
+  "extends": "../tsconfig.web.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    // 跨端 parity 用例会把 mobile/src 组件拉进本 program。mobile/tsconfig.json 是
+    // 独立配置（不继承 tsconfig.base.json），从未开启 noUncheckedIndexedAccess；
+    // 若这里沿用 web 的更严档位，就是替移动端重开一批它从未承诺过的存量错误
+    // （实测 11 处，全部在 mobile/src）。移动端仍由 typecheck:mobile 按自己的
+    // 档位判；本配置只承诺「两条守卫在桌面 web 档位下可被 tsc 检查」，故此处
+    // 对齐移动端档位。
+    "noUncheckedIndexedAccess": false
+  },
+  "include": [
+    "streamKernel.imports.test.ts",
+    "transcriptCrossEnd.parity.test.tsx",
+    // 桌面宿主全局（window.cyberslots）：守卫会经 renderer 组件间接引用它。
+    "../src/preload/index.d.ts",
+    // 移动端构建期全局（__BUILD_AT__）与 vite/client 类型：同上，经 mobile 组件间接引用。
+    "../mobile/src/vite-env.d.ts"
+  ]
+}
