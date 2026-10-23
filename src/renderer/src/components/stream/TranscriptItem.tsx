@@ -124,12 +124,12 @@ export function LongBodyToggle({ expanded, chars, onToggle }: { expanded: boolea
 }
 
 /** 正文 markdown 块（子代理回复正文的唯一渲染入口）。
- *  左缘口径：卡内工具行（RowIconSlot 14px + gap-2 8px = 22px）、思考行、
- *  分段块（SubagentSection 的 ml-[6px] border-l-2 pl-3.5 = 22px）文字均起始于 22px；
- *  此处为过程流正文添加 `pl-[22px]`，使正文左边缘与工具调用/思考文本列绝对对齐，
- *  左侧与工具图标槽形成对齐留白，为卡内正文留出充裕呼吸空间。 */
+ *  左缘口径（契约 305，2026-10-07 用户截图裁决）：正文、`Worked for` 折叠行、
+ *  折叠行下方通宽分隔线三者左缘同轴 0 起排 —— 正文**不得**挂 `pl-[22px]` 一类
+ *  外边距缩进；缩进层级由各自内部图标槽承担（工具行 `RowIconSlot` 14px + gap-2
+ *  8px = 22px、思考行、分段块 `ml-[6px] border-l-2 pl-3.5` = 22px）。 */
 function MarkdownBody({ text }: { text: string }): JSX.Element {
-  return <MdRender text={text} className="md-body max-w-none text-[13px] pl-[22px]" />;
+  return <MdRender text={text} className="md-body max-w-none text-[13px]" />;
 }
 
 /** 正文段：超过 `TRANSCRIPT_LONG_BODY_CHARS` 的正文**默认收起** —— markdown 解析与

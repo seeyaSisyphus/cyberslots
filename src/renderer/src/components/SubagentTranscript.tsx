@@ -9,7 +9,7 @@
  *
  * 视觉刻意与主对话同构：思考块开合、按类别计数的活动组摘要（同源
  * `@shared/toolPresentation`）、工具行展开看输出、正文 markdown —— 直接复用
- * MessageItem 已导出的那些组件，不新造第二套风格。
+ * `./stream/leaves/*` 的宿主叶子（与主对话同一实现），不新造第二套风格。
  *
  * 两种承载：
  *  - `SubagentTranscript`：卡内就地展开（限高内滚，进行中贴底跟随）；
@@ -29,7 +29,6 @@ import {
   SUBAGENT_LONG_BODY_CHARS,
   SUBAGENT_TRANSCRIPT_WINDOW,
 } from '@shared/subagentTranscript';
-import { MdCode, UserBubble } from './MessageItem';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
@@ -38,10 +37,12 @@ import { SubagentStats } from './SubagentStats';
 import { SubagentResultSectionView } from './SubagentResultSection';
 import { AgentStateBadge } from './stream/AgentStateBadge';
 import { Collapsible } from './stream/leaves/Collapsible';
+import { MdCode } from './stream/leaves/MdCode';
 import { ShellCard } from './stream/leaves/ShellCard';
 import { SnapshotRun } from './stream/leaves/SnapshotRun';
 import { ThinkingBlock } from './stream/leaves/ThinkingBlock';
 import { ToolLine } from './stream/leaves/ToolLine';
+import { UserBubble } from './stream/leaves/UserBubble';
 import { type TranscriptLeaves } from './stream/TranscriptItem';
 import { TranscriptPane, type TranscriptPaneProps } from './stream/TranscriptPane';
 import { useT } from '../i18n';

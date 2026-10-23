@@ -1271,10 +1271,10 @@ npx vitest run src/shared --coverage
 
 ### 10.3 已知债 / 未完成
 
-1. 契约 305 四方冲突（docs 22px / 源码 22px / 测试 0 / 移动 0）未裁决，4 条 known-red 保留；`WorkedRow.padStart` 已把分歧显式化，裁决后可一处收口。
-2. `MessageItem ↔ SubagentTranscript` ESM 环只破一半：`UserBubble` / `MdCode` 仍留在 MessageItem。
+1. ~~契约 305 四方冲突~~ **已解决（2026-10-23）**：按 2026-10-07 用户截图裁决统一为「三线同轴 0 起排」——源码删除 `pl-[22px]`、`WorkedRow.padStart` 移除、`docs/agents/engine.md` 契约 305 改写并 `agents-md sync`；4 条 known-red 全部转绿（33/33）。
+2. `MessageItem ↔ SubagentTranscript` ESM 环：`UserBubble` / `MdCode` 抽取为 `stream/leaves/*`（见本轮修复提交）。
 3. `arch-budget` 基线未收紧（工具拒绝整次更新，因仓库既有 25 条他人违规）；MessageItem 当前 490/552/113407 仍按旧基线 680/776/181746 记账，棘轮留回涨空间。
-4. A5 `ThinkingBlockView` 未共享（5 项行为分叉，需产品裁决）。
-5. 卡面结果摘要门控仍有一处内联组合（`MessageItem` / `TurnParts`），共享判据 `shouldRenderSubagentResult` 已覆盖大窗/宿主/mobile body。
-6. `test/` 不在 tsconfig include 面内；新增门禁测试不被类型检查。
+4. A5 `ThinkingBlockView`：**决定保留端内分叉**（默认展开策略 / chevron 可见性 / 时长格式 / 字号 / 触觉 5 项行为差异），不做共享；按设计 §4.2 的「非逐字同构」登记理由，避免为共用而共用。
+5. ~~卡面结果摘要门控内联~~ **已解决（2026-10-23）**：`MessageItem` / `TurnParts` 卡面统一调用 `shouldRenderSubagentResult`，删除 `receiptRowHidden` / `summaryRedundant` 内联组合。
+6. `test/` 不在 tsconfig include 面内；新增门禁测试由 vitest 运行，类型检查缺口登记为后续任务。
 7. 未跑全量、未做真机/像素验收；U1-U10 待用户实测。

@@ -263,7 +263,6 @@ function WorkedFor({
       durationMs={durationMs}
       open={open}
       onOpenChange={setOpen}
-      padStart={false}
       contentClassName="mt-2 flex flex-col gap-3"
       collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
     >

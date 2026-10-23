@@ -64,17 +64,16 @@ export function buildTranscriptItems(
 /** 折叠行 `Worked for`：与主对话工作折叠同款，点开还原明细。
  *
  *  折叠行 chrome 已收口到桌面流内核 `./WorkedRow`（唯一实现）；本件只保留
- *  本地 `open` 状态与内层 `TailWindowed` 窗口化，`padStart` 显式传 `true` —— 转录
- *  现状仍是 22px（契约 305 冻结中，设计 R-01：分歧留在调用点，不在内核里选边）。
+ *  本地 `open` 状态与内层 `TailWindowed` 窗口化 ——
+ *  契约 305（2026-10-07 用户截图裁决）要求正文、`Worked for` 折叠行、通宽分隔线
+ *  三者左缘同轴 0 起排。
  *
  *  与主对话 `WorkedFor`（MessageList.tsx）逐项同口径：①折叠行下方的通宽分隔线
  *  （`mt-2 border-t border-line`，把「过程折叠区」与回合结论正文分开）；②折叠行
- *  **整行右移 22px**，使时钟图标与过程流正文列贯通 —— 转录正文挂 `pl-[22px]`
- *  （契约 305），而本行原是裸行从 0 起排，两者左缘相差整 22px（用户 2026-09-28
- *  截图实测：时钟图标墨迹 x=274、正文首字 x=296）。此处移行而非去掉正文缩进 ——
- *  正文的 22px 是与工具行文本列对齐的呼吸带，动它会把已对齐的过程流全部带偏。
+ *  与正文均从 0 起排，缩进由各自内部图标槽承担（工具行 `RowIconSlot` 14px + gap-2
+ *  8px = 22px、思考行、分段块 `ml-[6px] border-l-2 pl-3.5`）。
  *
- *  缩进只挂**按钮**、不挂外层容器：展开区里是折叠下来的过程块（工具行/思考行，
+ *  缩进只挂**内部图标槽**、不挂外层容器：展开区里是折叠下来的过程块（工具行/思考行，
  *  各自带 0 起的 `RowIconSlot`），跟着缩进就会与顶层过程行错开一整格。分隔线同理
  *  取通宽 —— 它的语义是「过程区到此为止」，跟着缩进会读成局部装饰而非分区边界。 */
 function WorkedRow({
@@ -93,7 +92,6 @@ function WorkedRow({
       durationMs={item.durationMs}
       open={open}
       onOpenChange={setOpen}
-      padStart={true}
       contentClassName="mt-2 flex flex-col gap-1.5"
       collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
     >

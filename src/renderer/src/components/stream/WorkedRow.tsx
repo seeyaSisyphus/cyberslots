@@ -4,9 +4,8 @@
  * （`SubagentTranscript.WorkedRow`）原本各有一份逐字同构的折叠行 chrome；
  * 这里收成唯一实现，两端差异全部经 props 显式注入：
  *
- * - `padStart`：折叠行是否右移 22px。**必填、无默认值** —— 两端现状本就不同
- *   （主对话 0 起排；转录 22px，契约 305 冻结中），由调用点各自声明，本件不替
- *   任何一端选边（设计 R-01：把分歧留在调用点）。
+ * 左缘：契约 305（2026-10-07 用户截图裁决）要求折叠行、正文、通宽分隔线三者
+ * 同轴 0 起排；缩进由各自内部图标槽承担，折叠行本身不挂外边距缩进。
  * - `contentClassName`：展开区内容容器类名（主对话 `gap-3`、转录 `gap-1.5`，
  *   不得「顺手统一」）。
  * - `collapsible`：折叠动画容器插槽。桌面唯一实现 `Collapsible` 属于宿主层
@@ -31,7 +30,6 @@ export function WorkedRow({
   durationMs,
   open,
   onOpenChange,
-  padStart,
   contentClassName,
   collapsible,
   children,
@@ -39,8 +37,6 @@ export function WorkedRow({
   durationMs?: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** 折叠行是否右移 22px（契约 305 冻结中，两端现状不同；调用点显式传值，无默认值）。 */
-  padStart: boolean;
   /** 展开区内容容器类名（两端间距刻意分叉，不得统一）。 */
   contentClassName: string;
   /** 折叠动画容器注入（宿主层 `Collapsible`，内核不得直接 import）。 */
@@ -51,7 +47,7 @@ export function WorkedRow({
     <div className="text-ui">
       <button
         onClick={() => onOpenChange(!open)}
-        className={padStart ? 'group flex items-center gap-2 pl-[22px]' : 'group flex items-center gap-2'}
+        className="group flex items-center gap-2"
       >
         <RowIconSlot>
           <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />

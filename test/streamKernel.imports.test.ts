@@ -28,10 +28,10 @@
  * `SubagentTranscript` / `ExecTranscriptModalHost`）—— 否则环照旧。两条判据各自
  * 有「能红」自检，叶子放行不等于内核放行。
  *
- * **已知债**：`UserBubble` / `MdCode` 仍留在 `MessageItem`（依赖 chatStore / undo /
- * selections），`SubagentTranscript` 仍从 `MessageItem` import 这两个符号，因此
- * `MessageItem ↔ SubagentTranscript` 环只破了一半；后续应把二者抽到独立叶子模块。
- * 本文件不把「环已彻底解除」写成既成事实。
+ * **R18 收口**：`UserBubble` / `MdCode` 已搬到 `stream/leaves/*`（宿主依赖随行），
+ * `SubagentTranscript` 直接 import 叶子、不再经 `MessageItem` —— `MessageItem ↔
+ * SubagentTranscript` 的 ESM 环已彻底解除。叶子判据同时覆盖这两个新叶子：
+ * 它们可以依赖 chatStore / undo / selections，但**仍不得** import 壳模块。
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
