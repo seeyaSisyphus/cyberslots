@@ -8,7 +8,7 @@
  *  （内层折叠段 WorkedForRow / ToolSummary 复用同一份，勿在此另立魔数）。 */
 import { useMemo, type CSSProperties } from 'react';
 import { Square } from 'lucide-react';
-import { SUBAGENT_PROMPT_ID, buildTranscriptMessages, isReceiptRowRedundant, isSummaryRedundantByTranscript, type TranscriptMessage } from '@shared/subagentTranscript';
+import { SUBAGENT_PROMPT_ID, buildTranscriptMessages, shouldRenderSubagentResult, type TranscriptMessage } from '@shared/subagentTranscript';
 import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { Md } from './MdBody';
@@ -121,10 +121,8 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
   const visibleItems = start > 0 ? items.slice(0, promptHead).concat(items.slice(promptHead + start)) : items;
   // 结果摘要段：与任务书同文本时不重复（KAP 的卡 text 就是派发任务书）；
   // 已被转录正文覆盖时同样不重复（双端同源判据）—— 回执卡除外（回执文案不是结论）。
-  // 回执行本身：卡上已有任务书时不再呈现（同源判据 `isReceiptRowRedundant`，见卡面）。
-  const showSummary = !!summary && summary !== taskPrompt
-    && !isReceiptRowRedundant(receipt, taskPrompt)
-    && !(receipt !== true && isSummaryRedundantByTranscript(summary, entries));
+  // 回执行本身：卡上已有任务书时不再呈现（卡内 / 大窗 / 宿主三处同一判据）。
+  const showSummary = shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt });
   const beforeNotice = taskPromptTruncated || (showMissing && !taskPrompt)
     ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div>
     : null;

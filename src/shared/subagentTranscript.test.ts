@@ -14,6 +14,7 @@ import {
   captureTaskPrompt,
   isReceiptRowRedundant,
   isSummaryRedundantByTranscript,
+  shouldRenderSubagentResult,
   stripToolCallArgEcho,
   SUBAGENT_TRANSCRIPT_WINDOW,
   tailWindowStart,
@@ -178,6 +179,61 @@ describe('isReceiptRowRedundant', () => {
   it('非回执卡一律不冗余（本判据只管回执行，不得波及普通结果摘要）', () => {
     expect(isReceiptRowRedundant(undefined, '任务书')).toBe(false);
     expect(isReceiptRowRedundant(false, '任务书')).toBe(false);
+  });
+});
+
+/**
+ * `shouldRenderSubagentResult`（结果摘要段是否渲染，卡内 / 大窗 / 宿主三处同源）单测。
+ *
+ * 判据顺序即契约：① 空摘要 ② 与任务书同文 ③ 回执已被任务书取代 ④ 非回执卡被
+ * 转录正文覆盖；任一命中都不渲染。第 ③④ 步的「回执例外」是重点：回执文案不是
+ * 结论，不得被等价去重抑制（否则用户看不到「已派发」）。
+ */
+describe('shouldRenderSubagentResult 结果摘要段三处同源', () => {
+  const t = (text: string, seq = 1) => ({ kind: 'text', text, seq });
+  const base = { summary: '结论', taskPrompt: undefined, entries: [], receipt: undefined } as const;
+
+  it('空摘要（undefined / 空串 / 纯空白）→ 不渲染', () => {
+    expect(shouldRenderSubagentResult({ ...base, summary: undefined })).toBe(false);
+    expect(shouldRenderSubagentResult({ ...base, summary: '' })).toBe(false);
+    expect(shouldRenderSubagentResult({ ...base, summary: '   ' })).toBe(false);
+  });
+
+  it('摘要与任务书同文 → 不渲染（KAP 的卡 text 就是派发任务书，气泡已承载）', () => {
+    expect(shouldRenderSubagentResult({ ...base, summary: '任务书正文', taskPrompt: '任务书正文' })).toBe(false);
+  });
+
+  it('回执 + 任务书 → 不渲染（回执行被任务书取代，第 ③ 步）', () => {
+    expect(
+      shouldRenderSubagentResult({
+        ...base,
+        summary: 'started subagent 3f2a…',
+        taskPrompt: '调研 opencode 目录残缺的根因',
+        entries: [t('过程正文')],
+        receipt: true,
+      }),
+    ).toBe(false);
+  });
+
+  it('回执但无任务书 → 渲染（回执是唯一交代去向处；第 ④ 步对回执卡不生效）', () => {
+    expect(
+      shouldRenderSubagentResult({
+        ...base,
+        summary: '已在后台运行，完成后自动汇报…',
+        entries: [t('已在后台运行，完成后自动汇报…')],
+        receipt: true,
+      }),
+    ).toBe(true);
+  });
+
+  it('非回执卡：摘要已被转录正文覆盖 → 不渲染（第 ④ 步）', () => {
+    const body = 'A'.repeat(100);
+    expect(shouldRenderSubagentResult({ ...base, summary: body, entries: [t(body)] })).toBe(false);
+  });
+
+  it('非回执卡：摘要与转录无关 / 无转录 → 渲染（否则结论丢失）', () => {
+    expect(shouldRenderSubagentResult({ ...base, summary: '结论', entries: [t('过程正文')] })).toBe(true);
+    expect(shouldRenderSubagentResult({ ...base, summary: '结论', entries: [] })).toBe(true);
   });
 });
 

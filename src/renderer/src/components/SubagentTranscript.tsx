@@ -25,8 +25,7 @@ import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState } from
 import {
   buildTranscriptMessages,
   isLongSubagentBody,
-  isReceiptRowRedundant,
-  isSummaryRedundantByTranscript,
+  shouldRenderSubagentResult,
   SUBAGENT_LONG_BODY_CHARS,
   SUBAGENT_PROMPT_ID,
   SUBAGENT_TRANSCRIPT_WINDOW,
@@ -618,9 +617,11 @@ export function SubagentTranscript({
         taskPromptTruncated={taskPromptTruncated}
         sessionId={sessionId}
         after={
-          summary && summary !== taskPrompt && !isSummaryRedundantByTranscript(summary, entries) ? (
+          /* 卡内没有回执信息（回执判断在 `TaskCard` 外层）→ 传 `receipt: undefined`，
+             逐字保持既有行为；三处同源判据见 `@shared/subagentTranscript`。 */
+          shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt: undefined }) ? (
             <div className="border-t border-line pt-2">
-              <SubagentSection bare label={t('subagentResult')} text={summary} sessionId={sessionId} />
+              <SubagentSection bare label={t('subagentResult')} text={summary!} sessionId={sessionId} />
             </div>
           ) : undefined
         }
@@ -759,10 +760,9 @@ export function SubagentTranscriptModal({
             sessionId={sessionId}
             notice={notice}
             after={
-              summary && summary !== taskPrompt && !isReceiptRowRedundant(receipt, taskPrompt)
-                && !(receipt !== true && isSummaryRedundantByTranscript(summary, entries)) ? (
+              shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt }) ? (
                 <div className="border-t border-line pt-2">
-                  <SubagentSection bare label={t('subagentResult')} text={summary} sessionId={sessionId} />
+                  <SubagentSection bare label={t('subagentResult')} text={summary!} sessionId={sessionId} />
                 </div>
               ) : undefined
             }

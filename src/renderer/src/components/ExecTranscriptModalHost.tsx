@@ -20,8 +20,9 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-import type { SubagentTranscriptEntry, ToolCallStatus, UnifiedMessage, WorkflowAgentState, WorkflowAgentTranscript } from '@shared/types';
-import { isSummaryRedundantByTranscript, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState, WorkflowAgentTranscript } from '@shared/types';
+import { agentStateOfToolStatus } from '@shared/agentState';
+import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
@@ -32,29 +33,6 @@ type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 /** 该子代理是否仍在跑：决定轮询是否续期、转录是否保持全程展开。 */
 function isLive(state: WorkflowAgentState | undefined): boolean {
   return state === 'running' || state === 'queued';
-}
-
-/** 卡级 `ToolCallStatus` → 子代理状态词汇（`WorkflowAgentState`）。
- *
- *  TaskCard 没有逐成员快照，但卡自身状态就是这张卡的执行状态，且两者语义一一对应 ——
- *  收敛到同一套词汇，大窗徽标与卡头/agent 行读起来才是同一件事。
- *  `proposed`（尚未获批）按「排队中」呈现：它同样不是「在跑」，也还不是终态。 */
-function cardState(status: ToolCallStatus | undefined): WorkflowAgentState | undefined {
-  switch (status) {
-    case 'in_progress':
-      return 'running';
-    case 'pending':
-    case 'proposed':
-      return 'queued';
-    case 'completed':
-      return 'done';
-    case 'failed':
-      return 'failed';
-    case 'canceled':
-      return 'cancelled';
-    default:
-      return undefined;
-  }
 }
 
 export default function ExecTranscriptModalHost({
@@ -228,7 +206,7 @@ export default function ExecTranscriptModalHost({
       return {
         title: label,
         // task 卡没有逐成员快照，但卡自身状态就是它的执行状态（同一套词汇）。
-        status: cardState(msg.status),
+        status: agentStateOfToolStatus(msg.status),
         closed: !live,
         entries: full ?? liveEntries,
         taskPrompt: dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt),
@@ -284,10 +262,13 @@ export default function ExecTranscriptModalHost({
     }
   };
 
-  const showSummary =
-    view.summary != null &&
-    view.summary !== view.taskPrompt &&
-    !(view.receipt !== true && isSummaryRedundantByTranscript(view.summary, view.entries));
+  // task 卡：结果摘要与转录正文同源时不重复渲染（卡内 / 大窗 / 宿主三处同一判据）。
+  const showSummary = shouldRenderSubagentResult({
+    summary: view.summary,
+    taskPrompt: view.taskPrompt,
+    entries: view.entries,
+    receipt: view.receipt,
+  });
 
   return (
     <SubagentTranscriptModal
