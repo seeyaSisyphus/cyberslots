@@ -82,6 +82,15 @@
       "exports": ["AgentOrbitRing"],
       "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "ThinkingRevealWindow",
+      "shared": "src/shared-ui/components/ThinkingRevealWindow.tsx",
+      "desktop": "src/renderer/src/components/ThinkingRevealWindow.tsx",
+      "mobile": "mobile/src/components/ThinkingRevealWindow.tsx",
+      "exports": ["ThinkingRevealWindow"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

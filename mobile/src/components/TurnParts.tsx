@@ -33,7 +33,7 @@ import { toolGroupSummary } from '@shared/turnFold';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { copyText } from '../services/clipboard';
 import { ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck, Copy, Infinity, Radar } from 'lucide-react';
-import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { normalizeInputTokens, type TurnMetrics } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
@@ -86,6 +86,7 @@ import { hasBody, useMessageBody } from './useToolBody';
 import { SkillProposalCard } from './SkillProposalCard';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { RowIconSlot } from './RowIconSlot';
+import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 
 // ------------------------------------------------------------------ 图标
 
@@ -362,20 +363,6 @@ export function ThinkingBlock({
   // 默认一律折叠（含流式中）；用户点击展开/收起。
   const open = controlled ? expanded : userOpen ?? false;
 
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const [hasScrolledTop, setHasScrolledTop] = useState(false);
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (el) {
-      if (streaming && open) el.scrollTop = el.scrollHeight;
-      setHasScrolledTop(el.scrollTop > 2);
-    }
-  }, [text, streaming, open]);
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const scrolled = e.currentTarget.scrollTop > 2;
-    if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
-  };
-
   // 流式中每秒走表；结束后用定格的 durationMs
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
@@ -412,26 +399,8 @@ export function ThinkingBlock({
         )}
       </button>
       <Collapsible open={open && !!text}>
-        {/* 外层容器维持边框与左缩进；渐隐遮罩只作用于正文（不作用于此层，左边线保持实色连续） */}
-        <div className="ml-[6px] mt-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
-          {/* 滚动视窗：思考过程最大展开 5 行（5 * 24px = 120px，不足 5 行高度自适应紧凑无空白），自动贴底滚动，无滚动条。
-              向上卷入顶部时以柔和文字渐隐遮罩柔化，避免半截字硬切（低浓度 + 宽羽化带，不产生生硬暗带）。 */}
-          <div
-            ref={bodyRef}
-            onScroll={handleScroll}
-            className={`no-scrollbar h-auto whitespace-pre-wrap text-[13px] leading-6 ${
-              streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
-            }`}
-            style={{
-              color: 'var(--ink-soft)',
-              overflowWrap: 'anywhere',
-              WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-              maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-            }}
-          >
-            {text.trimEnd()}
-          </div>
-        </div>
+        {/* 外层缩进/实色左边线、正文限高与顶部渐隐遮罩统一由共享件持有（跨端唯一实现）。 */}
+        <ThinkingRevealWindow text={text} streaming={streaming} textClassName="text-[13px]" />
       </Collapsible>
     </div>
   );
@@ -2892,45 +2861,10 @@ function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { k
           </span>
         )}
       </button>
-      {expanded && !!msg.text && <ThinkReveal text={msg.text} streaming={running} />}
+      {expanded && !!msg.text && (
+        <ThinkingRevealWindow text={msg.text} streaming={running} tone="ink-faint" textClassName="text-[12.5px]" />
+      )}
     </>
-  );
-}
-
-/** 展开的思考正文（组内手风琴）：流式自动贴底。最大展开 5 行，不足 5 行高度自适应紧凑
- *  无空白；无滚动条，向上卷入顶部时以柔和文字渐隐遮罩柔化（不加块状阴影）。 */
-function ThinkReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
-  const ref = useRef<HTMLDivElement>(null);
-  const [hasScrolledTop, setHasScrolledTop] = useState(false);
-  useEffect(() => {
-    const el = ref.current;
-    if (el) {
-      if (streaming) el.scrollTop = el.scrollHeight;
-      setHasScrolledTop(el.scrollTop > 2);
-    }
-  }, [text, streaming]);
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const scrolled = e.currentTarget.scrollTop > 2;
-    if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
-  };
-  return (
-    <div className="ml-[6px] mt-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
-      <div
-        ref={ref}
-        onScroll={handleScroll}
-        className={`no-scrollbar h-auto whitespace-pre-wrap text-[12.5px] leading-6 ${
-          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
-        }`}
-        style={{
-          color: 'var(--ink-faint)',
-          overflowWrap: 'anywhere',
-          WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-          maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-        }}
-      >
-        {text.trimEnd()}
-      </div>
-    </div>
   );
 }
 
@@ -3164,7 +3098,7 @@ function ActivityWindow({
       </div>
       {/* 兜底：被展开的思考行滚出尾部视窗时，正文渲染到视窗下方 */}
       {revealed.map((r) => (
-        <ThinkReveal key={r.id} text={r.text} streaming={r.streaming} />
+        <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
       ))}
     </div>
   );

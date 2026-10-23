@@ -6,7 +6,6 @@
  */
 
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
@@ -22,6 +21,7 @@ import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
 import { SkillProposalCard } from './SkillProposalCard';
 import { RowIconSlot } from './RowIconSlot';
+import { ThinkingRevealWindow } from './ThinkingRevealWindow';
  import {
   ArrowUpRight,
    Bot,
@@ -1426,29 +1426,6 @@ export function ThinkingBlock({
   }, [streaming, controlled]);
   const open = controlled ? expanded : userOpen ?? streaming;
 
-  // 流式中新增内容自动滚到底部（no-scrollbar 隐藏滚动条，仍可正常滚动）。
-  // 顶部阴影模糊遮罩仅在内容超出可视高度且发生向上滚动（顶部确有被卷入的行）时启用，
-  // 避免首行未溢出时被提前淡化。
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const [hasScrolledTop, setHasScrolledTop] = useState(false);
-
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (open && el) {
-      if (streaming) {
-        el.scrollTop = el.scrollHeight;
-      }
-      setHasScrolledTop(el.scrollTop > 2);
-    }
-  }, [text, streaming, open]);
-
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const scrolled = e.currentTarget.scrollTop > 2;
-    if (scrolled !== hasScrolledTop) {
-      setHasScrolledTop(scrolled);
-    }
-  };
-
   // 流式中每秒走表；结束后用 store 定格的 durationMs（历史消息可能没有）。
   const [nowTick, setNowTick] = useState(() => Date.now());
   useEffect(() => {
@@ -1479,25 +1456,8 @@ export function ThinkingBlock({
           ))}
       </button>
       <Collapsible open={open && !!text}>
-        {/* 外层容器维持边框与左缩进，与上方 RowIconSlot 绝对中心对齐；渐隐遮罩只作用于正文，
-            不作用于此层（左边线保持实色连续）。顶部只做文字渐隐柔化，不加块状阴影层。 */}
-        <div className="ml-[6px] mt-1.5 border-l-2 border-line pl-3.5">
-          {/* 滚动视窗：思考过程最大展开 5 行（5 * 24px = 120px，不足 5 行高度自适应紧凑无空白），自动贴底滚动，无滚动条。
-              向上卷入顶部时以柔和文字渐隐遮罩柔化，避免半截字硬切（低浓度 + 宽羽化带，不产生生硬暗带）。 */}
-          <div
-            ref={bodyRef}
-            onScroll={handleScroll}
-            className={`no-scrollbar h-auto whitespace-pre-wrap text-[13px] leading-6 text-ink-soft [overflow-wrap:anywhere] ${
-              streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
-            }`}
-            style={{
-              WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-              maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-            }}
-          >
-            {text.trimEnd()}
-          </div>
-        </div>
+        {/* 外层缩进/实色左边线、正文限高与顶部渐隐遮罩统一由共享件持有（跨端唯一实现）。 */}
+        <ThinkingRevealWindow text={text} streaming={streaming} textClassName="text-[13px]" />
       </Collapsible>
     </div>
   );

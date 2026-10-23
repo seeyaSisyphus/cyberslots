@@ -19,11 +19,12 @@ import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'luc
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { fmtDurationShort, fmtElapsed } from '@shared/format';
 import { toolGroupSummary } from '@shared/turnFold';
-import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
+import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
@@ -565,7 +566,9 @@ function ActivityWindow({
                   onToggle={think ? () => toggleThink(think.id) : undefined}
                 />
                 {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
-                {think && isThinkOpen(think.id) && <ThinkingReveal text={think.text} streaming={think.streaming} />}
+                {think && isThinkOpen(think.id) && (
+                  <ThinkingRevealWindow text={think.text} streaming={think.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
+                )}
               </div>
             );
           })}
@@ -573,7 +576,7 @@ function ActivityWindow({
       </div>
       {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
       {revealed.map((r) => (
-        <ThinkingReveal key={r.id} text={r.text} streaming={r.streaming} />
+        <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
       ))}
     </div>
   );
@@ -659,49 +662,6 @@ function CompactRow({
           ×{repeat}
         </span>
       )}
-    </div>
-  );
-}
-
-/** 活动窗内思考行展开后的推理正文（内联在该行正下方，不受视窗定高遮罩限制）：
- *  流式思考过程最大展开 5 行，自动贴底，无滚动条，顶部文字渐隐柔化防硬切、不加块状阴影，与 ThinkingBlock 正文同构。 */
-function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
-  const ref = useRef<HTMLDivElement>(null);
-  const [hasScrolledTop, setHasScrolledTop] = useState(false);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (el) {
-      if (streaming) {
-        el.scrollTop = el.scrollHeight;
-      }
-      setHasScrolledTop(el.scrollTop > 2);
-    }
-  }, [text, streaming]);
-
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const scrolled = e.currentTarget.scrollTop > 2;
-    if (scrolled !== hasScrolledTop) {
-      setHasScrolledTop(scrolled);
-    }
-  };
-
-  return (
-    <div className="ml-[6px] mt-1.5 border-l-2 border-line pl-3.5">
-      {/* 滚动视窗：最大展开 5 行自动贴底、无滚动条；向上卷入顶部时以柔和文字渐隐遮罩柔化（不加块状阴影层） */}
-      <div
-        ref={ref}
-        onScroll={handleScroll}
-        className={`no-scrollbar h-auto whitespace-pre-wrap text-[12.5px] leading-6 text-ink-faint [overflow-wrap:anywhere] ${
-          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
-        }`}
-        style={{
-          WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-          maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
-        }}
-      >
-        {text.trimEnd()}
-      </div>
     </div>
   );
 }
