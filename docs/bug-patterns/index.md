@@ -22,6 +22,7 @@
 | BP-ENG-003 | stdio 行缓冲无上限/溢出策略漂移，畸形流撑爆堆或丢帧 | 1 | engine | 统一 `stdioLines` 行帧器 + 溢出审计 | ✅ 单测锚点 | 2026-10-22 |
 | BP-ENG-004 | 工作流卡聚合用量把累计快照逐拍累加，卡头按结算顺序膨胀 | 15 | engine | 聚合行取成员累计快照只增不减（`Math.max`），时长才增量 | ✅ 单测锚点 | 2026-10-23 |
 | BP-ENG-005 | 版本缓存作废后在途探测迟到写回，升级后仍显示「未安装」 | 2 | engine | 作废代数 + 在途结果不写回（`cliVersionProbe` / `engineConfigs`） | ✅ 单测锚点 | 2026-10-23 |
+| BP-ENG-006 | 撤回后同 id 再引导被 409 当成已投递，steer 静默丢失 | 1 | engine | 记录 `cancelledInboxIds`；409 命中已撤回 id 返回 false 交降级 | ✅ 单测锚点 | 2026-10-23 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟敏感断言在负载下随机假红，CI 红得没有信息量 | 1 | race | 假时钟 `vi.setSystemTime` + 确定性推进 | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
