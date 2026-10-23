@@ -9,9 +9,9 @@
  * `MessageItem`（依赖方向由 `test/streamKernel.imports.test.ts` 守门），跨层依赖只走
  * props/插槽 —— 与 `stream/ToolRow`、`stream/ActivityGroupSummary` 同款边界。
  *
- * 长正文折叠（`useLongBodyFold` / `LongBodyToggle`）也随本件下沉：它被转录正文与
- * 卡内分段块（仍留在宿主 `SubagentTranscript.SubagentSection`）共用，宿主反向 import
- * 内核即可，不产生第二份实现。
+ * 长正文折叠（`useLongBodyFold` / `LongBodyToggle`）也随本件下沉，服务转录正文；
+ * 卡内分段块已改走 shared-ui `SubagentResultSectionView`，其折叠状态在共享件内
+ * 独立持有（后续应把状态机收口为单一 hook，见架构审核 P3）。
  */
 import { useMemo, useState, type ReactNode } from 'react';
 
@@ -151,8 +151,6 @@ function LongBodyText({ text, leaves }: { text: string; leaves: TranscriptLeaves
   );
 }
 
-/** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
- *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
 /** 子代理系统行（压缩/告警）：弱色小字，不伪装成模型正文。 */
 export function NoticeLine({
   text,
@@ -170,6 +168,8 @@ export function NoticeLine({
   );
 }
 
+/** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
+ *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
 export function TranscriptItem({ it, sessionId, leaves }: { it: TxStreamItem; sessionId?: string; leaves: TranscriptLeaves }): JSX.Element {
   const { UserBubble, ThinkingBlock, Collapsible } = leaves;
   const [open, setOpen] = useState(false);

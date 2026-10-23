@@ -22,11 +22,16 @@
  * **宿主叶子例外（设计 §4.2 B10 / R15）**：`stream/leaves/*` 是「宿主叶子」而不是
  * 无宿主内核 —— 它们按原签名携带 store / hooks / 端内组件依赖（`ToolImages` 的
  * `chatStore`、`ShellCard` 的 `useCopyFeedback`、`ThinkingBlock` 的
- * `ThinkingRevealWindow`），设计明确把 `UserBubble` 也列在 leaves 里。抽它们出来的
- * 唯一目的是让 `SubagentTranscript` / `TranscriptItem` 不再 import `MessageItem`。
- * 故叶子走**更窄**的判据：允许宿主依赖与任意相对模块，但**仍禁止** import 壳模块
- * （`MessageItem` / `MessageList` / `SubagentTranscript` / `ExecTranscriptModalHost`）——
- * 否则环照旧。两条判据各自有「能红」自检，叶子放行不等于内核放行。
+ * `ThinkingRevealWindow`）。抽它们出来的唯一目的是让 `SubagentTranscript` /
+ * `TranscriptItem` 不再 import `MessageItem`。故叶子走**更窄**的判据：允许宿主
+ * 依赖与任意相对模块，但**仍禁止** import 壳模块（`MessageItem` / `MessageList` /
+ * `SubagentTranscript` / `ExecTranscriptModalHost`）—— 否则环照旧。两条判据各自
+ * 有「能红」自检，叶子放行不等于内核放行。
+ *
+ * **已知债**：`UserBubble` / `MdCode` 仍留在 `MessageItem`（依赖 chatStore / undo /
+ * selections），`SubagentTranscript` 仍从 `MessageItem` import 这两个符号，因此
+ * `MessageItem ↔ SubagentTranscript` 环只破了一半；后续应把二者抽到独立叶子模块。
+ * 本文件不把「环已彻底解除」写成既成事实。
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -114,7 +119,12 @@ function violationOf(spec: string, file: string): string | undefined {
   }
   const target = resolve(dirname(file), spec);
   if (FORBIDDEN_MODULES.has(basename(target))) return `${file} 依赖了宿主模块 ${spec}`;
-  if (target === STREAM_DIR || target.startsWith(STREAM_DIR + sep)) return undefined;
+  if (target === STREAM_DIR || target.startsWith(STREAM_DIR + sep)) {
+    // 内核只能经 props/插槽接收宿主叶子；直接 import leaves 会把叶子的
+    // chatStore / i18n / DOM 依赖重新带回内核（依赖方向倒置）。
+    if (target.startsWith(LEAVES_DIR + sep)) return `${file} 依赖了宿主叶子 ${spec}（内核只能经插槽接收）`;
+    return undefined;
+  }
   if (ALLOWED_RELATIVE_TARGETS.has(target)) return undefined;
   return `${file} 依赖了未登记的相对模块 ${spec}`;
 }

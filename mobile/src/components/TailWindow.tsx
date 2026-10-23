@@ -1,6 +1,7 @@
 /**
  * TailWindow — 长序列的**尾部窗口**（手机端渲染层刀口，与桌面
- * `src/renderer/src/components/SubagentTranscript.tsx` 的 `TailWindowed` 同粒度）。
+ * `src/renderer/src/components/stream/TailWindowed.tsx` 的 `TailWindowed` 同粒度；
+ * 起点算法统一在 `@shared/subagentTranscript` 的 `tailWindowStart`）。
  *
  * 默认只把最后 TAIL_WINDOW_STEP 条挂进 DOM，顶部一行按钮「显示更早的 N 条」
  * 每次再往前放同样多条（可反复，直到最早一条）。窗口只决定「此刻挂进 DOM 的是
