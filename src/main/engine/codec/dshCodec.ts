@@ -526,6 +526,7 @@ export function dshToolCommand(
       return win ? `Invoke-WebRequest -Uri "${url}"` : `curl -sL "${url}"`;
     }
     case 'think':
+    case 'compact':
       return undefined;
     default:
       // 兜底：把标题当命令 —— 模型至少知道「当时跑过一条命令」这个事实；

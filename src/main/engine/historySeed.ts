@@ -189,7 +189,7 @@ function seedLine(
     case 'text':
       return `【助手】${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}`;
     case 'tool_call': {
-      if (m.toolKind === 'think') return null; // 思考类工具对续接无信息量
+      if (m.toolKind === 'think' || m.toolKind === 'compact') return null; // 思考/压缩状态卡对续接无工具调用语义
       const marks: string[] = [];
       if (m.locations?.length) marks.push(`@ ${m.locations.join(', ')}`);
       if (m.content?.changeKind) marks.push({ add: '新增文件', modify: '修改文件', delete: '删除文件' }[m.content.changeKind]);
@@ -303,9 +303,9 @@ export function serializeHistoryWithStats(
         // byCutoff = 只看回填切点的口径（豁免不计入）；keep = 实际是否渲染输出正文。
         const byCutoff = indexOf ? (indexOf.get(m) ?? 0) >= outputFrom! : full;
         const subagent =
-          exemptSubagent && m.kind === 'tool_call' && m.toolKind !== 'think' && isSubagentCard(m);
+          exemptSubagent && m.kind === 'tool_call' && m.toolKind !== 'think' && m.toolKind !== 'compact' && isSubagentCard(m);
         const keep = byCutoff || subagent;
-        if (m.kind === 'tool_call' && m.toolKind !== 'think') {
+        if (m.kind === 'tool_call' && m.toolKind !== 'think' && m.toolKind !== 'compact') {
           const out = m.content?.patch ?? m.content?.text ?? m.content?.command;
           if (typeof out === 'string' && out.trim()) {
             if (keep) keptOutputs += 1;
@@ -644,7 +644,7 @@ function cutoffByGreedy(
   const lastPlanId = [...messages].reverse().find((m) => m.kind === 'plan')?.id;
   const droppable: { index: number; delta: number }[] = [];
   messages.forEach((m, index) => {
-    if (m.kind !== 'tool_call' || m.toolKind === 'think') return;
+    if (m.kind !== 'tool_call' || m.toolKind === 'think' || m.toolKind === 'compact') return;
     const raw = m.content?.patch ?? m.content?.text ?? m.content?.command;
     const hasOut = typeof raw === 'string' && raw.trim().length > 0;
     // 候选面必须与**渲染**逐条对齐：派发回执卡即使一个字都没有 `content.text`，只要

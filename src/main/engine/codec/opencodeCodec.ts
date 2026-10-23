@@ -154,6 +154,7 @@ export function opencodeV2ToolCall(
       // opencode 有原生 webfetch（不是走 shell）。
       return { name: 'webfetch', input: { url: m.locations?.[0] ?? m.title } };
     case 'think':
+    case 'compact':
       return undefined;
     default:
       // 兜底：一定存在的工具名 + 标题当命令（模型至少知道「执行过一条命令」这个事实；

@@ -307,6 +307,7 @@ export function ompToolCall(
       // 不存在的工具」）。
       return { name: 'bash', args: { command: `curl -sL "${m.locations?.[0] ?? m.title}"`, cwd } };
     case 'think':
+    case 'compact':
       return undefined;
     default:
       // 兜底：一定存在的工具名 + 标题当命令（模型至少知道「执行过一条命令」这个

@@ -110,6 +110,7 @@ function nativeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>, cwd: 
     case 'fetch':
       return { name: 'exec_command', args: { cmd: `curl -sL "${m.locations?.[0] ?? m.title}"`, workdir: cwd } };
     case 'think':
+    case 'compact':
       return undefined;
     default:
       // 兜底：codex 侧一定存在的工具名（把标题当命令 —— 模型至少知道「执行过一条

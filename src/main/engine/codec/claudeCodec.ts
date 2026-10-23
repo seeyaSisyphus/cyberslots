@@ -200,6 +200,7 @@ function nativeToolCall(m: ToolCallMsg): { name: string; input: Record<string, u
     case 'fetch':
       return { name: 'WebFetch', input: { url: m.locations?.[0] ?? m.title } };
     case 'think':
+    case 'compact':
       return undefined;
     default:
       // 兜底：claude 侧一定存在的工具名（用标题当命令，模型至少知道「执行过一条

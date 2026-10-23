@@ -13,7 +13,7 @@
  *     单飞键把 handover 纳入（不同选择不汇合）。
  */
 
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -31,6 +31,8 @@ vi.mock('./modelContextWindow', async (importOriginal) => {
 import type * as ModelContextWindowModule from './modelContextWindow';
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { handoverSeedBudget } from './historySeed';
+import { claudeProjectSlug } from './codec/claudeCodec';
+import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
 import { worktreeService } from '../worktree/WorktreeService';
 import type { EngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
@@ -1218,5 +1220,218 @@ describe('forkToEngine 分支会话的上下文窗口与占用种子（2026-10-0
     state.window = 0;
     const cleared = await sm.forkToEngine('s1', 'dsh');
     expect(cleared.contextWindow).toBeUndefined();
+  });
+});
+
+describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗门禁', () => {
+  let fakeHome = '';
+  let prevHome: string | undefined;
+  let prevProfile: string | undefined;
+  let prevAgentDir: string | undefined;
+
+  beforeEach(() => {
+    fakeHome = mkdtempSync(join(tmpdir(), 'sm-compact-1m-'));
+    dirs.push(fakeHome);
+    prevHome = process.env.HOME;
+    prevProfile = process.env.USERPROFILE;
+    prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+    process.env.PI_CODING_AGENT_DIR = join(fakeHome, '.omp', 'agent');
+  });
+
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = prevProfile;
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  });
+
+  it('★ 原对话多次压缩（原始 IR 超 2.5M 字符，压缩后增量在窗内）→ 1M 切引擎走原生与文本双通道均不超窗，且 UI 完整保留全量消息', async () => {
+    const cwd = join(fakeHome, 'proj');
+    mkdirSync(cwd, { recursive: true });
+    const claudeSid = 'claude-multi-compacted';
+    const claudeDir = join(fakeHome, '.claude', 'projects', claudeProjectSlug(cwd));
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(
+      join(claudeDir, `${claudeSid}.jsonl`),
+      [
+        JSON.stringify({ type: 'system', subtype: 'compact_boundary', sessionId: claudeSid, cwd }),
+        JSON.stringify({
+          type: 'user',
+          isCompactSummary: true,
+          message: { role: 'user', content: '多轮压缩后的精炼摘要：已完成阶段 1–4 架构迁移。' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: [{ type: 'text', text: '继续完成阶段 5' }] },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const sm = makeSM({ omp: { modelId: 'wb/g:deepseek-flash' }, kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s-src', 'claude', { cwd, engineSessionId: claudeSid, modelId: 'sonnet', contextWindow: 1_000_000 }));
+    const preCompactDump = 'RAW_PRE_COMPACT_'.repeat(180_000); // ~2.88M 字符（若按原始全量必爆 1M 窗口）
+    const fullMsgs: UnifiedMessage[] = [
+      userMsg(1),
+      {
+        kind: 'tool_call',
+        id: 'tc-old',
+        turnId: 1,
+        toolCallId: 'toolu_old',
+        title: 'src/legacy.ts',
+        toolKind: 'read',
+        status: 'completed',
+        content: { text: preCompactDump },
+        createdAt: 1,
+      },
+      textMsg(1, '阶段 1–4 完成'),
+      {
+        kind: 'tool_call',
+        id: 'cmp-ok',
+        turnId: 2,
+        toolCallId: 'compact-ok',
+        title: '已压缩上下文：940k (94.0%) → 12k (1.2%) · 释放 928k',
+        toolKind: 'compact',
+        status: 'completed',
+        createdAt: 2,
+      },
+      { kind: 'user', id: 'u-post', turnId: 3, text: '继续完成阶段 5', createdAt: 3 },
+      textMsg(3, '阶段 5 已实施'),
+    ];
+    seedMessages(sm, 's-src', fullMsgs);
+    state.window = 1_000_000;
+
+    // 1) 切到 1M 原生 codec 引擎（omp）
+    const nativePlan = await sm.planEngineSwitch('s-src', 'omp');
+    expect(nativePlan.tier).toBe('ok');
+    const switchedOmp = await sm.forkToEngine('s-src', 'omp');
+    expect(switchedOmp.engineSessionId).toBeDefined();
+    expect(switchedOmp.branchSeedTokens!).toBeLessThan(50_000);
+    expect(switchedOmp.branchSeedTokens!).toBeLessThan(switchedOmp.contextWindow!);
+    // UI 消息库仍保留全部原始消息 + 切换分割线，不删用户阅读历史
+    expect(sm.getMessages(switchedOmp.id).length).toBe(fullMsgs.length + 1);
+
+    // 2) 切到 1M 文本种子引擎（kimi）
+    const textPlan = await sm.planEngineSwitch('s-src', 'kimi');
+    expect(textPlan.tier).toBe('ok');
+    const switchedKimi = await sm.forkToEngine('s-src', 'kimi');
+    expect(switchedKimi.contextSeed).toContain('多轮压缩后的精炼摘要');
+    expect(switchedKimi.contextSeed).toContain('继续完成阶段 5');
+    expect(switchedKimi.contextSeed).not.toContain('RAW_PRE_COMPACT_');
+  });
+
+  it('★ 原生 codec 目标在压缩后增量自身仍超 1M 可用窗口时：不再盲放 ok，准确报 over + keepProseFit，选 keep-prose 可安全切过', async () => {
+    const cwd = join(fakeHome, 'proj-over');
+    mkdirSync(cwd, { recursive: true });
+    const sm = makeSM({ claude: { modelId: 'sonnet' } });
+    injectSession(sm, metaOf('s-over', 'omp', { cwd, modelId: 'wb/g:deepseek-flash', contextWindow: 1_000_000 }));
+    const overMsgs: UnifiedMessage[] = [
+      userMsg(1),
+      textMsg(1, '开始排查'),
+      ...Array.from({ length: 6 }, (_, i) => ({
+        kind: 'tool_call' as const,
+        id: `huge-${i}`,
+        turnId: 1,
+        toolCallId: `call_huge_${i}`,
+        title: `src/huge-${i}.ts`,
+        toolKind: 'read',
+        status: 'completed' as const,
+        content: { text: `CHUNK_${i}_` + 'x'.repeat(500_000) }, // 合计 ~3M ASCII ≈ 937k tokens > 750k 可用窗口
+        createdAt: i + 2,
+      })),
+      userMsg(2),
+      textMsg(2, '总结结论保留'),
+    ];
+    seedMessages(sm, 's-over', overMsgs);
+    state.window = 1_000_000;
+
+    const plan = await sm.planEngineSwitch('s-over', 'claude');
+    expect(plan.nativeCapable).toBe(true);
+    expect(plan.tier).toBe('over');
+    expect(plan.keepProseFit).toBeDefined();
+    expect(plan.keepProseFit!.droppedToolOutputs).toBeGreaterThan(0);
+
+    // 缺省 full 档在副作用前被硬闸拦截（不静默写出 >1M 的必死会话）
+    const beforeCount = liveSessions(sm).size;
+    await expect(sm.forkToEngine('s-over', 'claude')).rejects.toThrow(/正文全留/);
+    expect(liveSessions(sm).size).toBe(beforeCount);
+
+    // 改选 keep-prose → 裁剪早期工具大输出，保留全部正文并落在 1M 预算内
+    const rescued = await sm.forkToEngine('s-over', 'claude', { handover: { mode: 'keep-prose' } });
+    expect(rescued.contextSeed).toBeDefined();
+    expect(rescued.contextSeed!.length).toBeLessThanOrEqual(handoverSeedBudget(1_000_000));
+    expect(rescued.contextSeed).toContain('总结结论保留');
+    expect(rescued.branchSeedTokens!).toBeLessThanOrEqual(rescued.contextWindow!);
+  });
+
+  it('★ 同引擎 fork：OMP 正常会话走文件级复制保留压缩条目；父会话已超窗时自动降级 fitted 种子自愈', async () => {
+    const cwd = join(fakeHome, 'proj-fork');
+    mkdirSync(cwd, { recursive: true });
+    const ts = 1_760_000_200_000;
+    const ompId = uuidv7At(ts);
+    const slugDir = join(fakeHome, '.omp', 'agent', 'sessions', ompSessionSlug(cwd, fakeHome, tmpdir()));
+    mkdirSync(slugDir, { recursive: true });
+    const parentFile = join(slugDir, ompSessionFileName(ompId, ts));
+    writeFileSync(
+      parentFile,
+      [
+        JSON.stringify({ type: 'session', version: 3, id: ompId, timestamp: new Date(ts).toISOString(), cwd }),
+        JSON.stringify({ type: 'compaction', id: 'c1', parentId: null, summary: 'OMP 原生压缩摘要保留', firstKeptEntryId: 'm1' }),
+        JSON.stringify({ type: 'message', id: 'm1', parentId: 'c1', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const sm = makeSM();
+    const live = injectSession(
+      sm,
+      metaOf('omp-p', 'omp', { cwd, engineSessionId: parentFile, modelId: 'wb/g:deepseek-flash', contextWindow: 1_000_000 }),
+    );
+    // 挂空壳 adapter 跳过真实 spawn
+    live.adapter = {
+      cancel: async () => undefined,
+      dispose: async () => undefined,
+      snapshotInFlightUsage: () => null,
+    } as unknown as EngineAdapter;
+    seedMessages(sm, 'omp-p', [
+      userMsg(1),
+      {
+        kind: 'tool_call',
+        id: 'tc-pre',
+        turnId: 1,
+        toolCallId: 'c-pre',
+        title: 'big.ts',
+        toolKind: 'read',
+        status: 'completed',
+        content: { text: 'z'.repeat(900_000) },
+        createdAt: 1,
+      },
+      { kind: 'tool_call', id: 'cmp-1', turnId: 2, toolCallId: 'cmp-1', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 2 },
+      userMsg(2),
+      textMsg(2, '最新结论'),
+    ]);
+    state.window = 1_000_000;
+
+    // 1) 父会话未超窗：直接复制原生 .jsonl，不生成 contextSeed，保留 compaction 行
+    const forkedHealthy = await sm.fork('omp-p');
+    expect(forkedHealthy.engineSessionId).toBeDefined();
+    expect(forkedHealthy.engineSessionId).not.toBe(parentFile);
+    expect(existsSync(forkedHealthy.engineSessionId!)).toBe(true);
+    expect(forkedHealthy.contextSeed).toBeUndefined();
+    expect(readFileSync(forkedHealthy.engineSessionId!, 'utf8')).toContain('OMP 原生压缩摘要保留');
+
+    // 2) 父会话自身已超窗（1.02M > 1.00M）：跳过复制死锁文件，自动降级 fitted 种子把分支拉回窗内
+    seedMessages(sm, 'omp-p', [
+      ...sm.getMessages('omp-p'),
+      { kind: 'turn_end', id: 'te-over', turnId: 3, stopReason: 'end_turn', usage: { contextUsed: 1_020_000, contextMax: 1_000_000 }, createdAt: 3 },
+    ]);
+    const forkedOverflow = await sm.fork('omp-p');
+    expect(forkedOverflow.engineSessionId).toBeUndefined();
+    expect(forkedOverflow.contextSeed).toBeDefined();
+    expect(forkedOverflow.branchSeedTokens!).toBeLessThanOrEqual(1_000_000);
   });
 });

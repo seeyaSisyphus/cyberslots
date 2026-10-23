@@ -8,10 +8,9 @@ import { app } from 'electron';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir as mkdirAsync, stat as statAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import type { WebContents } from 'electron';
 
@@ -134,7 +133,8 @@ import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
 import { formatEngineSwitchTitle, formatEngineSwitchDetail, type EngineSwitchDividerMode } from '@shared/engineSwitch';
-import { SEED_ABSOLUTE_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
+import { SEED_ABSOLUTE_MAX_CHARS, SEED_RESERVE_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
+import { estimateNativeTranscriptTokens, findClaudeTranscript, planSwitchMeasurement, prepareFileLevelFork, resolveCompactedHistory } from './compactionHistory';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
@@ -3497,62 +3497,10 @@ export class SessionManager {
   async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
     const src = this.require(sessionId);
     await this.ensureRuntime(src);
-    // claude native fork: copy the transcript file NOW for an exact fork
-    // point (lazy --fork-session at the branch's first prompt would leak
-    // post-fork parent turns into the branch). Falls back to the lazy path
-    // when the transcript file cannot be located.
-    let claudeForkNewId: string | undefined;
-    let claudeForkPending: string | undefined;
-    if (src.meta.engine === 'claude' && src.meta.engineSessionId) {
-      claudeForkNewId = forkClaudeTranscript(src.meta.engineSessionId);
-      if (!claudeForkNewId) claudeForkPending = src.meta.engineSessionId;
-    }
-    const claudeForkAny = !!(claudeForkNewId || claudeForkPending);
-    const native = !claudeForkAny && src.adapter?.fork ? await src.adapter.fork() : null;
-    // **惰性分叉**（codex）：父进程只采集源线程与回合锚点，`thread/fork` 交给分支
-    // 自己的进程首启执行 —— fork 出的线程其 rollout writer 归**执行 fork 的进程**，
-    // 父进程代劳会让分支永远 resume 不上（2026-10-07 真机事故：降级为 469KB 文本种子
-    // 重放），且 fork 期间的线程级通知会打到父连接上冒出一张幽灵子代理卡。
-    const lazyFork =
-      !claudeForkAny && !native && src.adapter?.forkSource ? await src.adapter.forkSource() : null;
     const id = randomUUID();
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
-    // 降级重放（无原生 fork）：种子序列化前转写历史图片 —— 纯文本通道里
-    // 图片只能以文字描述带过去；转写成功的登记 textedImages，分支会话首个
-    // prompt 的历史补注自动跳过（种子文本已含描述，不重复注入）。
-    const useSeed = !(native || claudeForkAny || lazyFork);
-    const seedImages = useSeed
-      ? await this.transcribeHistoryImagesFor(id, src.meta.engine, this.visionModelId(src.meta.engine, src.meta.modelId), history)
-      : undefined;
-    if (seedImages?.size) {
-      const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
-      if (ok.length) this.textedImages.set(id, new Set(ok));
-    }
-    // **fork 的种子也走统一策略**（2026-09-27 用户口径：各位置一律「能无损则无损，
-    // 不够则最大可能保留信息」）：装得下走全量档；装不下走 keep-prose（正文全留、
-    // 子代理结论全留，只裁早期工具输出的原文）。**不再用分层档** —— 那会让长历史的
-    // fork 分支只保住最近 6 轮正文。
-    // 预算与切引擎 keep-prose **同源**（`handoverSeedBudget(窗口)`）；窗口解析先看
-    // `meta.contextWindow` 持久化值（该会话历史上解析成功过就不必再问目录），
-    // 目录不可用时回落 40k 地板（声明值，非猜值）——此时仍有损但保住正文。
-    // **同一次解析同时取窗口**：窗口要落新会话 meta（否则分支会话无上下文环，
-    // 2026-10-02 报障），而 `forkWindowFor` 的解析结果若只取预算丢弃 size，
-    // 会在下面为窗口再解析一次（最坏多付 2.5s）。原生分叉路径不经此处（无种子），
-    // 其窗口直接拷父值（fork 不换引擎不换模型，父值即最佳已知）。
-    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : undefined;
-    const forkBudget = useSeed ? handoverSeedBudget(forkWindow) : 0;
-    const forkSeed = useSeed
-      ? serializeHistoryFitted(history, seedImages, forkBudget)
-      : undefined;
-    // Fork 锚点：种子历史中最后一条 user 消息——供渲染层 seam 行与 tab tooltip
-    // 展示分叉位置及「在主对话中定位」跳转，fork 时一次性快照。
-    const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
-      | { id: string; text: string }
-      | undefined;
-    // worktree 会话的 fork = 开新方向（用户决策 2026-09-06）：从父任务分支实时
-    // tip 建独立检出 + 新分支（含未提交改动携带），cwd/roots 经 pathMap 翻译。
-    // 任意对话不共用 worktree（含 sidechat 临时问答）——无共享就无引用计数
-    // 心智，清理/归档检测只剩旧数据兜底。
+    // worktree 会话的 fork = 开新方向（用户决策 2026-09-06）：前置解析新检出与翻译后 cwd，
+    // 以便文件级原生分叉（claude / omp）直接落到目标目录对应的存储分区。
     let forkedWorktree: SessionWorktree | undefined;
     let forkedWarnings: string[] = [];
     let cwd = src.meta.cwd;
@@ -3561,7 +3509,6 @@ export class SessionManager {
       const fk = await worktreeService.forkFrom(src.meta.worktree, src.meta.engine);
       forkedWorktree = fk.worktree;
       forkedWarnings = fk.warnings;
-      // 归属锚点（契约 365）：fork 新检出标新会话；best-effort 不阻断 fork。
       await worktreeService.markOwnership(forkedWorktree, { sessionId: id, engine: src.meta.engine }).catch((err) => {
         log.warn('worktree', 'ownership mark failed on fork', { sessionId: id }, err instanceof Error ? err : undefined);
       });
@@ -3569,6 +3516,30 @@ export class SessionManager {
       cwd = translate(cwd);
       workspaceRoots = workspaceRoots?.map(translate);
     }
+    const fileFork = prepareFileLevelFork(src.meta, cwd, this.usageSnapshotFor(sessionId));
+    const hasFileFork = !!(fileFork.engineSessionId || fileFork.forkPendingFromId);
+    const native = !fileFork.parentOverflowing && !hasFileFork && src.adapter?.fork ? await src.adapter.fork() : null;
+    const lazyFork =
+      !fileFork.parentOverflowing && !hasFileFork && !native && src.adapter?.forkSource
+        ? await src.adapter.forkSource()
+        : null;
+    const useSeed = !(native || hasFileFork || lazyFork);
+    const effectiveHistory = useSeed
+      ? resolveCompactedHistory(src.meta, history, (sid) => this.sessions.get(sid)?.meta).messages
+      : history;
+    const seedImages = useSeed
+      ? await this.transcribeHistoryImagesFor(id, src.meta.engine, this.visionModelId(src.meta.engine, src.meta.modelId), effectiveHistory)
+      : undefined;
+    if (seedImages?.size) {
+      const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
+      if (ok.length) this.textedImages.set(id, new Set(ok));
+    }
+    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : undefined;
+    const forkBudget = useSeed ? handoverSeedBudget(forkWindow) : 0;
+    const forkSeed = useSeed ? serializeHistoryFitted(effectiveHistory, seedImages, forkBudget) : undefined;
+    const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
+      | { id: string; text: string }
+      | undefined;
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread, which leaked
       // archived/unread/raceId/capabilities/kimiChannel onto the branch).
@@ -3590,8 +3561,8 @@ export class SessionManager {
 
       permissionMode: src.meta.permissionMode,
       planMode: planModeSupported(src.meta.engine, src.meta.agentPreset) ? src.meta.planMode : false,
-      engineSessionId: claudeForkNewId ?? native?.engineSessionId, // undefined → fresh session on revive
-      forkPendingFromId: claudeForkPending ?? lazyFork?.threadId,
+      engineSessionId: fileFork.engineSessionId ?? native?.engineSessionId, // undefined → fresh session on revive
+      forkPendingFromId: fileFork.forkPendingFromId ?? lazyFork?.threadId,
       forkPendingLastTurnId: lazyFork?.lastTurnId,
       title: `⑂ ${src.meta.title.replace(/^⑂ /, '')}`,
       parentId: src.meta.id,
@@ -3608,7 +3579,7 @@ export class SessionManager {
       //   · 无损但长度落在 (replaySeedBudget, handoverSeedBudget] 区间
       // 的 fork 种子会在首发时被闸门按半窗预算**静默**收窄，而 fork 没有分割线、没有回执
       // 台账，收窄了用户与日志都看不到（正是用户口径要根除的「静默有损」）。
-      ...(forkSeed?.text ? { contextSeedIsHandover: true } : {}),
+      ...(forkSeed?.text ? { contextSeedIsHandover: true, branchSeedTokens: estimateSeedTokens(forkSeed.text.length) } : {}),
       forkSeedCount: history.length, // 面板隐藏这段继承历史，仅显示分支内新问答
       forkAnchorId: forkAnchor?.id,
       forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
@@ -3639,8 +3610,8 @@ export class SessionManager {
       sessionId: id,
       parentId: src.meta.id,
       engine: meta.engine,
-      nativeFork: !!native,
-      claudeFork: claudeForkNewId ? 'file' : claudeForkPending ? 'lazy' : false,
+      nativeFork: !!native || fileFork.ompForkFile,
+      claudeFork: fileFork.claudeForkKind,
       lazyFork: lazyFork ? lazyFork.threadId : false,
       historyMessages: history.length,
       worktreeFork: forkedWorktree?.branch,
@@ -3738,59 +3709,25 @@ export class SessionManager {
     const src = this.require(sessionId);
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     const { targetModel } = this.resolveSwitchTarget(src, engine, opts);
-    // 全量口径测量（不注入图片转写）：与 forkToEngineInner 的 full 档同函数、
-    // 只差 imageDescs，故是实际种子的下界。
-    const measured = serializeHistoryWithStats(history, undefined, { budget: 'full' });
-    const seedChars = history.length ? measured.text.length : 0;
-    const estTokens = estimateSeedTokens(seedChars);
     const resolvedWindow = targetModel
       ? await resolveModelContextWindow(engine, targetModel, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog })
       : undefined;
-    // 目录解析不到时回退**已学窗口**（会话 meta 里引擎实报过的值）：dsh 目录
-    // 刻意不声明 contextWindow、opencode 目录可能残缺，若不回退就会把「本机
-    // 明明跑过这个模型」误判成窗口未知。只认同 engine+model 的精确匹配，取
-    // 最近更新的会话；不跨模型/不猜值。
     const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel);
-    // 原生交接可行性：有 codec 且其 available() 放行（版本/存储/后端闸门），
-    // 且不是视觉桥目标（视觉桥必须走文本种子 + 历史图片转写）。命中时全量档
-    // 不经过文本种子，1.2M 的**文本**可投递上限不适用 —— tier 按实际通道给 ok。
     const nativeCapable = this.nativeHandoverCapable(engine, targetModel, history);
     const targetModelIssue = targetModel ? await this.targetModelIssueFor(engine, targetModel) : undefined;
-    const base = {
-      seedChars,
-      estTokens,
-      turns: measured.turns,
-      targetModelId: targetModel,
-      ...(nativeCapable ? { nativeCapable: true } : {}),
-      ...(targetModelIssue ? { targetModelIssue } : {}),
-    };
-    // 空历史：forkToEngine 走原地换引擎（无上下文可迁），恒 ok。
-    if (!history.length) return { tier: 'ok', ...base, ...(window ? { window, ratio: 0 } : {}) };
-    // 与窗口无关的**绝对可投递闸门**：窗口未知（antigravity 恒不报窗口、claude
-    // 习得表未命中）时没有分母可判，此前一律放行 —— 实测 7,754 万字符的种子会
-    // 原样落 sessions.json、随 meta 广播、并作为一条消息塞给引擎（必然失败，且
-    // 仅在投递成功后才清种子 → 永久残留）。超过任何现实窗口可容量的种子，
-    // 无论窗口是否已知一律按 over 拒绝 —— **原生交接除外**：它不产生那条
-    // 消息，引擎读的是自己的会话文件，容量由引擎自己承担。
-    if (seedChars > SEED_ABSOLUTE_MAX_CHARS) {
-      const over: EngineSwitchPlan = {
-        tier: nativeCapable ? 'ok' : 'over',
-        ...base,
-        ...(window && window > 0 ? { window, ratio: estTokens / window } : {}),
-      };
-      return { ...over, ...(needProseFit && !nativeCapable ? this.keepProseFitFor(over, history, engine) : {}) };
-    }
-    if (!window || window <= 0) return { tier: nativeCapable ? 'ok' : 'unknown', ...base };
-    // 判「装得下」必须对着**可用窗口**（窗口扣掉引擎自身开销的预留），否则会在
-    // 边界上撒谎：说装得下、真实首条请求却 400。ratio 仍按原始窗口算（双端文案
-    // 展示的是「占窗口多少」，用户面语义）。原生交接不做文本种子的 over 拦截：
-    // 它的容量约束是目标引擎读自己的会话文件，不是首条消息的长度。
-    const usable = window * (1 - SEED_RESERVE_RATIO);
-    const ratio = estTokens / window;
-    const textTier = estTokens <= usable * SEED_TIGHT_RATIO ? 'ok' : estTokens <= usable ? 'tight' : 'over';
-    const tier = nativeCapable ? 'ok' : textTier;
-    const plan: EngineSwitchPlan = { tier, ...base, window, ratio };
-    return { ...plan, ...(needProseFit && !nativeCapable ? this.keepProseFitFor(plan, history, engine) : {}) };
+    const { plan, effectiveHistory } = planSwitchMeasurement({
+      srcMeta: src.meta,
+      history,
+      engine,
+      targetModel,
+      window,
+      nativeCapable,
+      targetModelIssue,
+      lookupSession: (sid) => this.sessions.get(sid)?.meta,
+    });
+    return needProseFit && plan.tier === 'over'
+      ? { ...plan, ...this.keepProseFitFor(plan, effectiveHistory, engine) }
+      : plan;
   }
 
   /** 同 engine+model 的**已学窗口**（会话 meta 由引擎回合实报回填）。取最近更新的
@@ -4105,7 +4042,8 @@ export class SessionManager {
         now: Date.now(),
         transport,
       };
-      const stats = await codec.inject(history, ctx);
+      const effective = resolveCompactedHistory(s.meta, history, (sid) => this.sessions.get(sid)?.meta).messages;
+      const stats = await codec.inject(effective, ctx);
       // 成功回执（与文件级同口径：cron 台账据此如实披露交接了什么）。协议级没有
       // 「产物字符数」可言 → seedChars 记 0，且 native:true 已声明该值不可用于
       // token 换算（cron 见 native 即跳过 estTokens，见 CronService）。
@@ -4335,7 +4273,8 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (!s) return { wrote: false };
     const budget = await this.replaySeedBudgetFor(sessionId);
-    const stats = serializeHistoryFitted(this.getMessages(sessionId), undefined, budget);
+    const effective = resolveCompactedHistory(s.meta, this.getMessages(sessionId), (sid) => this.sessions.get(sid)?.meta).messages;
+    const stats = serializeHistoryFitted(effective, undefined, budget);
     const seed = stats.text;
     const existing = s.meta.contextSeed;
     if (existing?.startsWith(seed)) return { wrote: false, stats, budget };
@@ -4377,7 +4316,7 @@ export class SessionManager {
         ),
       );
     }
-    if (handover.mode === 'full' && plan.tier === 'over' && !plan.nativeCapable) {
+    if (handover.mode === 'full' && plan.tier === 'over') {
       // 全量**文本种子**装不下（窗口已知超可用窗口 / 窗口未知但种子超绝对可投递
       // 上限）：不静默裁剪、不替用户做有损选择 —— 抛错让调用方（桌面/手机预检框）
       // 请用户自己决策。此刻零副作用。原生交接不经过文本种子，故不在这一支。
@@ -4462,6 +4401,7 @@ export class SessionManager {
       log.info('session', 'empty session engine switched in place', { sessionId, engine });
       return src.meta;
     }
+    const handoverHistory = resolveCompactedHistory(src.meta, history, (sid) => this.sessions.get(sid)?.meta).messages;
     const id = randomUUID();
     // worktree 会话换引擎 = 带着全部代码走（用户决策 2026-09-06）：从父任务分支
     // 实时 tip 建独立检出（含未提交改动携带），任意对话不共用 worktree —— 后续
@@ -4503,7 +4443,7 @@ export class SessionManager {
     // 不用原生档，回落文本种子（转写描述）。
     const visionBridged = isVisionTarget(this.settings.get().vision, engine, this.visionModelId(engine, targetModelId));
     const nativeCodec =
-      !visionBridged && handover.mode === 'full' && plan.tier !== 'over' && history.length > 0
+      !visionBridged && handover.mode === 'full' && plan.tier !== 'over' && handoverHistory.length > 0
         ? codecFor(engine)
         : undefined;
     // 两条互斥的原生路线（见 NativeCodec 注释）：
@@ -4513,7 +4453,7 @@ export class SessionManager {
     //     startRuntimeInner 建好会话后注入（`injectPendingNativeHandover`）。
     const pendingInject = nativeCodec && !nativeCodec.encode ? nativeCodec.engine : undefined;
     const native =
-      nativeCodec?.encode ? this.nativeHandover(nativeCodec, cwd, targetModelId, history, targetPreset) : undefined;
+      nativeCodec?.encode ? this.nativeHandover(nativeCodec, cwd, targetModelId, handoverHistory, targetPreset) : undefined;
     // 「历史已由原生承载（或已排定注入）」：种子/图片转写/披露口径三处共用同一判据。
     const nativeish = !!native || !!pendingInject;
     // 预检放行了原生档，但真正 encode/materialize 失败（版本/后端/写盘竞态）：
@@ -4535,7 +4475,7 @@ export class SessionManager {
     }
     const seedImages = nativeish
       ? undefined
-      : await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
+      : await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), handoverHistory);
     if (seedImages?.size) {
       const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
       if (ok.length) this.textedImages.set(id, new Set(ok));
@@ -4547,8 +4487,8 @@ export class SessionManager {
     const seed = nativeish
       ? undefined
       : handover.mode === 'keep-prose'
-        ? serializeHistoryFitted(history, seedImages, handoverSeedBudget(plan.window))
-        : serializeHistoryWithStats(history, seedImages, { budget: 'full' });
+        ? serializeHistoryFitted(handoverHistory, seedImages, handoverSeedBudget(plan.window))
+        : serializeHistoryWithStats(handoverHistory, seedImages, { budget: 'full' });
     // 披露口径（分割线/回执/日志共用的数）：原生档取编码统计与**产物串**字符数
     //（文本引擎 = JSONL 字符数；dsh = base64 帧串字符数），文本档取种子统计与种子字符数
     // —— 两档都必须如实（说错数字比不说更糟）。单位是「字符数」（回执的 seedChars
@@ -4565,7 +4505,7 @@ export class SessionManager {
     // 交接量（token 估算）——**先算**：既进 meta.branchSeedTokens（首回合前的占用种子），
     // 又是切换分割线 detail 的字符数（下方 actualChars 与之同源，勿各算一遍）。
     // 原生档取预检的 IR 估算（产物真值只有字节数），文本档取种子字符数（1 token/字符）。
-    const handoverTokens = nativeish ? plan.estTokens : estimateSeedTokens(seedText.length);
+    const handoverTokens = nativeish ? estimateNativeTranscriptTokens(handoverHistory, engine) : estimateSeedTokens(seedText.length);
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread -- same leak as fork()).
       id,
@@ -11373,54 +11313,6 @@ function freezeTurnModelSnapshots(history: UnifiedMessage[], fallbackModel: stri
   return history.map((m) =>
     m.kind === 'turn_end' && !m.resolvedModel && !m.modelId ? { ...m, modelId: fallbackModel } : m,
   );
-}
-
-// ----------------------------------------------------- claude file-level fork
-
-/** 在全部 `~/.claude/projects/<slug>/` 下找某 claude 会话的 transcript 文件路径。
- *  **单一实现**：fork（复制）与 resume 预检（存在性校验）共用同一份扫描口径 ——
- *  claude 的 `--resume` 是跨 slug 目录全局查找（见 sessionCwdBinding 文件头），
- *  两处若各写一份，「fork 找得到、预检找不到」这类分叉就会静默出现。
- *  返回 undefined = 不存在（调用方各自决定降级策略）。 */
-function findClaudeTranscript(sessionId: string): string | undefined {
-  try {
-    const root = join(homedir(), '.claude', 'projects');
-    for (const dir of readdirSync(root)) {
-      const src = join(root, dir, `${sessionId}.jsonl`);
-      if (existsSync(src)) return src;
-    }
-  } catch {
-    /* 目录不存在 / 无权限 —— 视同找不到 */
-  }
-  return undefined;
-}
-
-/** Copy a claude transcript (~/.claude/projects/<slug>/<sid>.jsonl) to a new
- *  session id for an exact-point fork. `claude --resume <newId>` detects the
- *  lines belong to another (still existing) session and migrates them into a
- *  fresh session id on first contact (probe-claude-fork-init: PASS -- the
- *  init event already carries the final id, so the existing captureSession
- *  backfill applies). Returns undefined when the transcript cannot be found
- *  or copied (caller falls back to the lazy --fork-session path). */
-function forkClaudeTranscript(parentEngineSessionId: string): string | undefined {
-  try {
-    const src = findClaudeTranscript(parentEngineSessionId);
-    if (!src) return undefined;
-    const raw = readFileSync(src);
-    // jsonl is append-only: cut at the last complete line so a line caught
-    // mid-write cannot corrupt the copy.
-    let end = raw.length;
-    while (end > 0 && (raw[end - 1] === 0x0a || raw[end - 1] === 0x0d)) end--;
-    const lastNl = raw.lastIndexOf(0x0a, Math.max(0, end - 1));
-    if (lastNl <= 0) return undefined;
-    const newId = randomUUID();
-    // 新文件与源同目录（slug 不变）—— findClaudeTranscript 已定位到源路径。
-    writeFileSync(join(dirname(src), `${newId}.jsonl`), raw.subarray(0, lastNl + 1));
-    return newId;
-  } catch {
-    /* fall through to lazy fork */
-  }
-  return undefined;
 }
 
 /** 读取 claude --mcp-config JSON 文件的 mcpServers map（遗留合并源；解析失败
