@@ -41,6 +41,7 @@ import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
 import { TailWindowed } from './stream/TailWindowed';
+import { ToolRow } from './stream/ToolRow';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -310,17 +311,19 @@ function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: strin
   return <LongBodyText text={m.text ?? ''} />;
 }
 
-/** 折叠后的一行：思考 → ThinkingBlock；×N → SnapshotRun；工具 → EntryLine。 */
+/** 折叠后的一行：分派顺序在流内核 `stream/ToolRow`（与主对话同一份）；
+ *  本件只注入**非受控**思考块、转录侧 `asToolCall` 收口后的快照与工具行。 */
 function RowLine({ row }: { row: CollapsedRow<TxMessage> }): JSX.Element {
-  const first = row.entries[0]!;
-  if (first.kind === 'thinking') {
-    return <ThinkingBlock text={first.text ?? ''} streaming={first.streaming === true} createdAt={first.createdAt} />;
-  }
-  if (row.repeat > 1) {
-    const runs = row.entries.filter((e) => e.kind === 'tool_call').map((e) => asToolCall(e));
-    return <SnapshotRun entries={runs} repeat={row.repeat} />;
-  }
-  return <EntryLine entry={first} />;
+  return (
+    <ToolRow<TxMessage, TxMessage>
+      row={row}
+      renderThinking={(first) => (
+        <ThinkingBlock text={first.text ?? ''} streaming={first.streaming === true} createdAt={first.createdAt} />
+      )}
+      renderSnapshot={(runs, repeat) => <SnapshotRun entries={runs.map((e) => asToolCall(e))} repeat={repeat} />}
+      renderTool={(entry) => <EntryLine entry={entry} />}
+    />
+  );
 }
 
 /** 组内条目行：条目本身就是消息（thinking / tool_call 两种），按共享呈现分类分派

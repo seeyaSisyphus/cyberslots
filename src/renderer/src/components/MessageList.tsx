@@ -26,6 +26,7 @@ import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
+import { ToolRow } from './stream/ToolRow';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
 import { IconButton } from './IconButton';
@@ -54,7 +55,7 @@ type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
 type GroupEntry = GroupEntryOf<UnifiedMessage>;
 /** 折叠后的一行（同签名快照合并；`entries` 保留全部条目供 ×N 逐条展开）。 */
-type ToolRow = CollapsedRow<GroupEntry>;
+type ToolRowData = CollapsedRow<GroupEntry>;
 type StreamItem = StreamItemOf<UnifiedMessage>;
 
 /** 一个流项包含的全部消息 id（供 rail/搜索定位；工具组只挂首条 id 会漏点）。 */
@@ -413,7 +414,7 @@ function CollapsedRows({
   thinkOverrides,
   onThinkOverride,
 }: {
-  rows: ToolRow[];
+  rows: ToolRowData[];
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
@@ -427,34 +428,37 @@ function CollapsedRows({
 }
 
 /** 一行折叠条目：思考 → ThinkingBlock；同签名快照（repeat>1）→ SnapshotRun；
- *  命令 → ShellCard；其余 → ToolLine。展开区与无摘要分支共用这一份映射。 */
+ *  命令 → ShellCard；其余 → ToolLine。展开区与无摘要分支共用这一份映射。
+ *  分派顺序在流内核 `stream/ToolRow`（与子代理转录同一份），本件只注入**受控**
+ *  展开的思考块与工具呈现。 */
 function CollapsedRow({
   row,
   thinkOverrides,
   onThinkOverride,
 }: {
-  row: ToolRow;
+  row: ToolRowData;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
-  const first = row.entries[0]!;
-  if (first.kind === 'thinking') {
-    return (
-      <ThinkingBlock
-        text={first.text}
-        streaming={first.streaming}
-        createdAt={first.createdAt}
-        durationMs={first.durationMs}
-        expanded={thinkOverrides[first.id] === true}
-        onExpandedChange={(next) => onThinkOverride(first.id, next)}
-      />
-    );
-  }
-  if (row.repeat > 1) {
-    const runs = row.entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
-    return <SnapshotRun entries={runs} repeat={row.repeat} />;
-  }
-  return toolPresentationOf(first) === 'shell' ? <ShellCard msg={first} /> : <ToolLine msg={first} />;
+  return (
+    <ToolRow<ThinkMsg, ToolMsg>
+      row={row}
+      renderThinking={(first) => (
+        <ThinkingBlock
+          text={first.text}
+          streaming={first.streaming}
+          createdAt={first.createdAt}
+          durationMs={first.durationMs}
+          expanded={thinkOverrides[first.id] === true}
+          onExpandedChange={(next) => onThinkOverride(first.id, next)}
+        />
+      )}
+      renderSnapshot={(runs, repeat) => <SnapshotRun entries={runs} repeat={repeat} />}
+      renderTool={(first) =>
+        toolPresentationOf(first) === 'shell' ? <ShellCard msg={first} /> : <ToolLine msg={first} />
+      }
+    />
+  );
 }
 
 /** 进行中的活动窗：状态行（品牌 spinner + `activity-text` 双层流光动词 + 步数·用时）
@@ -479,7 +483,7 @@ function ActivityWindow({
   onThinkOverride,
 }: {
   /** 已按同签名快照折叠后的行 —— 开窗按行切，run 不会被窗口边界切成两行。 */
-  rows: ToolRow[];
+  rows: ToolRowData[];
   counts: ActivityCounts;
   entries: GroupEntry[];
   groupSummary?: string;
@@ -685,7 +689,7 @@ function ToolSummary({
   summary: string;
   groupSummary?: string;
   failed: number;
-  rows: ToolRow[];
+  rows: ToolRowData[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   thinkOverrides: Record<string, boolean>;
