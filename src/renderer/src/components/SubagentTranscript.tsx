@@ -29,7 +29,6 @@ import {
   SUBAGENT_LONG_BODY_CHARS,
   SUBAGENT_PROMPT_ID,
   SUBAGENT_TRANSCRIPT_WINDOW,
-  tailWindowStart,
   type TranscriptMessage,
 } from '@shared/subagentTranscript';
 import { buildStream, collapseSnapshotRuns, foldFinishedTurns, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
@@ -41,6 +40,7 @@ import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
+import { TailWindowed } from './stream/TailWindowed';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -148,49 +148,8 @@ function LongBodyToggle({ expanded, chars, onToggle }: { expanded: boolean; char
   );
 }
 
-/**
- * 长序列的尾部窗口 —— 默认只渲染最后 `TRANSCRIPT_ITEM_WINDOW` 条，顶部一行按钮
- * 「显示更早的 N 条」逐次往前多放同样多条（可反复，直到最早一条）。
- *
- * 状态是**本地 state**，且存的是**窗口起点**而不是「已多放的条数」：子代理还在跑时
- * 新条目不断追加，存条数会让窗口整体右移 —— 用户刚放出来的历史又被推回不可见，
- * 看起来就像「展开进度被重置了」；存起点则原地不动，放出来的就一直在。
- *
- * 承载包裹标 `data-tx-item`（测试断言「进 DOM 的条目数」用），外层 `contents`
- * 让这层包裹在版式上等于不存在 —— 视觉与全量渲染一致。
- */
-function TailWindowed<T>({
-  items,
-  keyOf,
-  render,
-}: {
-  items: readonly T[];
-  keyOf: (item: T) => string;
-  render: (item: T) => ReactNode;
-}): JSX.Element {
-  const t = useT();
-  const [anchor, setAnchor] = useState<number | null>(null);
-  // 起点算法在 `@shared/subagentTranscript` 的 `tailWindowStart`（双端唯一实现）——
-  // 本组件只持有 anchor state，与移动端 `useTailWindow` 共用同一份钳位语义。
-  const start = tailWindowStart(items.length, anchor, TRANSCRIPT_ITEM_WINDOW);
-  return (
-    <>
-      {start > 0 && (
-        <button
-          onClick={() => setAnchor(Math.max(0, start - TRANSCRIPT_ITEM_WINDOW))}
-          className="mx-auto shrink-0 rounded-md px-2 py-1 text-[11.5px] leading-none text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-        >
-          {t('subagentShowEarlier', { n: Math.min(TRANSCRIPT_ITEM_WINDOW, start) })}
-        </button>
-      )}
-      {items.slice(start).map((it) => (
-        <div className="contents" data-tx-item key={keyOf(it)}>
-          {render(it)}
-        </div>
-      ))}
-    </>
-  );
-}
+// 长序列的尾部窗口已搬至 `./stream/TailWindowed`（桌面流内核，唯一实现）——
+// 本文件只保留 `TRANSCRIPT_ITEM_WINDOW` 别名以维持既有导入面。
 
 /** 正文 markdown 块（子代理回复正文的唯一渲染入口）。
  *  左缘口径：卡内工具行（RowIconSlot 14px + gap-2 8px = 22px）、思考行、
