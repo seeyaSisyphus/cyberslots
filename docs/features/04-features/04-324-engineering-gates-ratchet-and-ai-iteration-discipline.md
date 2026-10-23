@@ -224,3 +224,25 @@ DAG 模型（移植 dsh 的 run-gates）：
 **验证**：`node scripts/arch-budget-guard.mjs --selftest` **257 项**通过；`npx vitest run scripts/arch-budget-guard.test.ts` **122/122** 通过；冻结 HEAD 树 check 与 `--update-baseline` 均 exit 0 且基线 byte-identical；`node scripts/run-gates.mjs --selftest` 5 聚合 / 21 门禁通过；`oxlint --type-aware` 0 诊断；契约 203 变异自检（删新增越界检测 / 删祖父增长检测 / 删写路径校验 / 删 `Object.hasOwn` / 删原型键校验均精准转红）。按契约 417 **未跑全量**。
 
 **运维边界（如实声明）**：当前共享脏工作树有 15 条其他会话的在途增长/改名，`npm run typecheck` 会红；对应会话需重构降回基线，或确认合理后 `--update-baseline --accept-regression <path> --reason "<理由>"` 留痕。本变更未回退、未吸收他人在途改动（契约 359/368）。三个新文件（guard / test / baseline）必须与 `package.json`、`run-gates.mjs` 一起入库，否则 `typecheck:web` 会以「基线缺失」失败。
+
+---
+
+## 十二、架构治理 P0/P1：依赖方向 / 引擎字面量 / 契约绑定 / 暂存区干净检出四道门禁 + 场景测试骨架（2026-10-23 追加）
+
+**背景与判据（工程护栏的功能设计遗漏补齐）**：用户先要求「分析 CyberSlots 架构有何要调整之处」，以赛马模块 git 历史为证：赛马路径 feat 后第一次修正中位数约 2 天，9–10 月窗口 **65% 的赛马提交是其他功能顺带改到的**；根因归纳为三条 —— 同一事实在多处实现（主进程 / IPC / RPC / 桌面 / 手机各写一遍）、功能用标记字段渗进核心（`SessionMeta.raceId` 在 `SessionManager` 有 45 处引用）、测试把真正出事的接缝 mock 掉（`src/main` 54% 测试使用 `vi.mock`，无一条 create→send→race→deliver→restart 旅程）。用户随后要求「实施」。本轮只落 **P0（四道可执行门禁）** 与 **P1（场景测试骨架 + 赛马全链样板）**；P2 起的结构性重构（赛马状态机 / selectors / repository、ops 层、SessionPolicy、EngineProfile、回合内核）依赖这两层安全网，尚未开始。
+
+**① 依赖方向门禁 `scripts/check-deps.mjs`**：AST 解析 `src/**` + `mobile/src/**` 的静态 import / re-export / 动态 import，按层判定七条规则 —— D1 `src/shared` 只许依赖 shared 自身；D2 `src/renderer`、`mobile/src`、`src/preload` 禁 import `src/main`；D3 `src/main/engine` 禁 import `race` / `cron` / `remote` / `ipc`；D4 `src/main/race`、`src/main/cron` 等功能模块只许 `import type` 内核模块；D5 `src/main/engine/<engine>` 适配器互不 import；D6 `race` / `cron` 不被其他功能反向依赖；D7 不新增文件级 import 环。扫描 798 个文件 / 5044 条边，存量 8 条违规（D4×5 / D5×3）+ 5 个文件环进 `scripts/deps-baseline.json`，只减不增；`--selftest` 覆盖 D1–D7 正反例与棘轮三态，`--update-baseline` 上涨必须显式 `--accept-regression --reason`。
+
+**② 引擎字面量比较棘轮 `scripts/check-engine-literals.mjs`**：逐文件统计 `engine === 'x'` / `!==`、`switch (engine)` 的 case、`[..].includes(engine)` 三类硬编码，EngineId 从 `src/shared/types.ts` 运行时解析（解析不到 fail-closed，防解析器静默空扫）。存量 309 处 / 43 个文件进 `scripts/engine-literals-baseline.json`；落地时把 `src/main/engine/compactionHistory.ts` 的 7 处引擎分支改为查表（`NATIVE_COMPACTION_READERS` / `FILE_FORK_HANDLERS` / `MAX_IMAGES_BY_ENGINE`），存量降至 308。修复方向仍按契约 311/450 走 `engineCapabilities` 具名谓词或 `capabilityOf`。
+
+**③ 契约绑定门禁 `scripts/contract-verify.mjs`**：解析 `docs/agents/*.md` 的编号契约，扫描测试文件与门禁脚本里的「契约 N」点名；生产代码里的点名不算绑定。451 条契约中 93 条被测试/门禁点名、358 条未绑定进 `scripts/contract-verify-baseline.json`（只减不增）；新契约必须被测试点名，或在 `scripts/contract-verify.json` 登记 `verify`（测试/门禁 id）+ `owner`，否则红。`--selftest` 覆盖「生产点名不算 / manifest 腐烂 / 非法条目 / 棘轮」。
+
+**④ 暂存区干净检出 typecheck `scripts/staged-typecheck.mjs` / `npm run check:staged`**：把 `git diff --cached` 导出到临时目录（只含暂存内容，不含工作树未暂存改动），按触及路径选择 node / web / mobile 配置跑 `tsc`，专拦「工作树里有、暂存区里没有」的并发提交缺依赖（`e108dafa` / `523b696b` / `ce95bcdf` 类事故）。`--selftest` 覆盖漏暂存依赖→红 / 补齐→绿 / 无关暂存→跳过 / 项目选择；对真实仓库 `--all` 跑三套 tsc 通过。重门禁不进 `ci-static` 真跑（CI 本就是干净检出），只把自检接入。
+
+**⑤ 接线**：`scripts/run-gates.mjs` 新增 `deps:selftest` / `engine-literals:selftest` / `contract-verify:selftest` / `staged-typecheck:selftest` 四条自检并加入 `ci-static`（5 聚合 / 30 门禁）；`package.json` 的 `typecheck:web` 链在 `notes-guard` 之后接入 `check-deps` / `check-engine-literals` / `contract-verify`，另增 `check:staged` / `check:deps` 脚本。
+
+**⑥ 场景测试骨架 `test/scenario/`**：`harness.ts` 用**真实** `SessionManager` + **真实** `RaceManager`/`RaceOrchestrator` + 脚本化假引擎（按 prompt 特征返回规划 / 反驳 / 最终方案 / 审计裁决正文），数据落临时 userData，重启即在同一目录重建一套服务；引擎事件经 `SessionManager.onEngineEvent` 私有接缝注入、适配器经覆盖 `buildAdapter` 私有接缝替换（`SessionManager.modelHeal.test.ts` 先例）。`race.journey.test.ts` 三条旅程：J1 全链完赛 `delivered` + 同一 `RaceGroup` 经桌面 selector 与 `toRemoteRaceGroup` 双端读数一致 + 重启终局不变；J2 judging 等待决策时重启不误判为被打断、重启后可继续采纳到完赛；J3 building 进行中重启双端一致标记被打断、`resume` 重跑当前环节后完赛。
+
+**验证**：四道门禁 `--selftest` 与真跑均通过（deps 8 条存量 / 5 个环、engine-literals 308 处、contract-verify 358 条存量）；`npx vitest run test/scenario` **3/3 全绿**（约 48s，真实时钟）；契约 203 可失败性自检：把 `raceMemberStatus` 改成恒返回 `waiting` 后 J3 在成员状态断言处转红，删除变异文件后恢复全绿；`npm run check:staged --all` 三套 tsc 通过；`lint-guard` 通过（178 / 基线 188）；按契约 417 **未跑全量**。`typecheck:web` 仍被并行会话在途 `arch-budget` 违规阻断（`KimiKapAdapter` / `SettingsView` / `MessageItem` / `shared/types.ts` 等），与本轮无关，已在对应会话处理。
+
+**边界（如实声明）**：场景骨架目前只覆盖赛马一条功能链；`SessionManager` 没有正式适配器注入口，测试走私有方法覆盖（最小生产改动应是构造参数 `adapterFactory`，本轮未改生产代码）；`RaceManager` 的回合结算窗为真实 2s，单条旅程约 16s，后续可在 ctor 增加 `settleMs` 选项缩短。J2 的变异检验显示「重启前不落盘」仍然绿 —— 说明该用例不依赖 `disposeAll` 显式落盘，不能当作持久化完整性的证明。

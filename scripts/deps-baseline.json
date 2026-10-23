@@ -1,0 +1,52 @@
+{
+  "violations": [
+    "D4|src/main/cron/CronService.ts->src/main/engine/historySeed.ts",
+    "D4|src/main/race/RaceManager.ts->src/main/engine/SessionManager.ts",
+    "D4|src/main/race/RaceManager.ts->src/main/engine/antigravity/agyAccounts.ts",
+    "D4|src/main/race/RaceManager.ts->src/main/engine/automatedPromptGuard.ts",
+    "D4|src/main/race/RaceOrchestrator.ts->src/main/engine/automatedPromptGuard.ts",
+    "D5|src/main/engine/antigravity/resolveAntigravity.ts->src/main/engine/kimi/resolveKimi.ts",
+    "D5|src/main/engine/claude/resolveClaude.ts->src/main/engine/kimi/resolveKimi.ts",
+    "D5|src/main/engine/codex/resolveCodex.ts->src/main/engine/kimi/resolveKimi.ts"
+  ],
+  "cycles": [
+    [
+      "mobile/src/components/MessageBubble.tsx",
+      "mobile/src/components/StreamItems.tsx",
+      "mobile/src/components/StreamPane.tsx",
+      "mobile/src/components/SubagentTranscript.tsx",
+      "mobile/src/components/TurnParts.tsx"
+    ],
+    [
+      "src/main/worktree/WorktreeService.ts",
+      "src/main/worktree/ownership.ts"
+    ],
+    [
+      "src/renderer/src/components/MessageItem.tsx",
+      "src/renderer/src/components/SubagentTranscript.tsx"
+    ],
+    [
+      "src/renderer/src/components/SettingsDocuments.tsx",
+      "src/renderer/src/components/SettingsExtensions.tsx",
+      "src/renderer/src/components/SettingsRemote.tsx",
+      "src/renderer/src/components/SettingsView.tsx",
+      "src/renderer/src/components/SettingsVision.tsx",
+      "src/renderer/src/components/SettingsVoice.tsx",
+      "src/renderer/src/components/SettingsWebBrowser.tsx",
+      "src/renderer/src/components/WorktreeManager.tsx"
+    ],
+    [
+      "src/renderer/src/i18n.ts",
+      "src/renderer/src/store/chatStore.ts",
+      "src/renderer/src/store/raceStore.ts"
+    ]
+  ],
+  "history": [
+    {
+      "date": "2026-10-23",
+      "reason": "P0 初始基线：D4×5 D5×3 与 5 个存量文件环（首次播种）",
+      "added": 13,
+      "removed": 0
+    }
+  ]
+}

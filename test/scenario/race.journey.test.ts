@@ -1,0 +1,177 @@
+/**
+ * 赛马全链旅程（场景测试）— 真 SessionManager + 真 RaceManager/Orchestrator + 脚本化引擎。
+ *
+ * 守的是跨层事实，不是某个函数：
+ *   J1 完赛：planning → rebuttal → judging(人工采纳) → 最终方案 → 定稿 → building → auditing → done，
+ *      终局性质 delivered；同一份 RaceGroup 经桌面 selector 与手机投影读出的结论一致；
+ *      重启（同一 userData 重新构造全套服务）后终局态与投影不变。
+ *   J2 judging 等待决策时重启：纯等待态原样恢复（不被误判为被打断），重启后仍可继续采纳到完赛。
+ *   J3 building 进行中重启：标记被打断（双端口径一致：桌面成员状态 stopped、手机投影 interrupted），
+ *      resume 后重跑当前环节并完赛。
+ *
+ * 引擎只用脚本替身；任何一层被改坏（编排器、SessionManager 的 race 分支、投影、持久化、共享判据），
+ * 这里都会红。纪律见 harness.ts 文件头。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { raceAwaitingDecision, raceOutcome } from '@shared/race';
+import type { RaceGroup, RaceRoleConfigs } from '@shared/race';
+import { raceMemberStatus } from '@shared/raceMemberStatus';
+import { raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
+import { toRemoteRaceGroup } from '../../src/main/remote/raceProjection';
+import { HANG, createUserDataDir, createWorld, removeUserDataDir, until } from './harness';
+import type { EngineScript, World } from './harness';
+
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+vi.mock('../../src/main/log/logger', () => ({ log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
+
+const PLAN = '## 方案\n1. 改 a.ts 把 X 换成 Y。\n## 验收\n单测通过。';
+const REBUTTAL = '## ⚔ 反驳\n对手方案未覆盖回滚。\n## 🤝 吸纳\n采纳对手的验收思路。\n## 🛡 辩护\n本方案改动范围更小。';
+const FINAL_PLAN =
+  '## 目标\n把 X 改成 Y，保持其余行为不变。\n## 实施步骤\n1. 修改 a.ts 中的 X 为 Y；\n2. 同步修改 b.ts 的调用点；\n3. 补充对应单测。\n## 验收标准\n单测全绿，行为与方案一致，无越权写入，可通过回退本次提交完整回滚。\n## 约束与不做的事\n无。不改动 a.ts、b.ts 以外的任何文件，不引入新依赖，不调整公共接口签名，也不顺手重构周边代码。\n## 风险与回滚\n风险仅限调用点遗漏；遗漏由单测与审计兜底，回滚方式为整体回退本次改动。';
+
+/** 按 racePrompts 各环节提示词的稳定措辞识别环节；措辞漂移 → unmatched → until() 超时时直接点名。 */
+function raceScript(builder: () => string | typeof HANG): EngineScript {
+  return ({ prompt }) => {
+    if (prompt.includes('你是独立审计员')) return '## 审计结论\n实现与方案一致，未发现越权写入。\nVERDICT: PASS';
+    if (prompt.includes('你是这场方案赛马的裁判')) return FINAL_PLAN;
+    if (prompt.includes('这是其余') && prompt.includes('反驳')) return REBUTTAL;
+    if (prompt.includes('请严格按照下面这份')) return builder();
+    if (prompt.includes('请针对下面的任务，独立产出')) return PLAN;
+    return null;
+  };
+}
+
+const ROLES: RaceRoleConfigs = {
+  racerA: { engine: 'omp', modelId: 'm-a' },
+  racerB: { engine: 'omp', modelId: 'm-b' },
+  judge: { engine: 'omp', modelId: 'm-j' },
+  builder: { engine: 'omp', modelId: 'm-x' },
+  auditor: { engine: 'omp', modelId: 'm-u' },
+} as RaceRoleConfigs;
+
+/** 双端读同一份 RaceGroup：桌面 selector 与手机投影必须给出同一结论。 */
+function bothEnds(world: World, g: RaceGroup) {
+  const remote = toRemoteRaceGroup(g, world.sessions);
+  return {
+    remote,
+    desktop: {
+      outcome: raceOutcome(g),
+      awaitingDecision: raceAwaitingDecision(g),
+      builderFinished: raceRoleFinished(g, 'builder', g.stage),
+      builderActive: raceRoleActive(g, 'builder', g.stage),
+    },
+  };
+}
+
+describe('赛马全链旅程（场景）', () => {
+  let world: World;
+  beforeEach(() => {
+    state.dir = createUserDataDir();
+  });
+  afterEach(async () => {
+    await world?.shutdown().catch(() => undefined);
+    removeUserDataDir(state.dir);
+  });
+
+  it('J1 完赛 delivered：全链走通，双端读数一致，重启后终局态不变', async () => {
+    world = createWorld(state.dir, raceScript(() => '已按方案完成改动，自检通过。'));
+    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id });
+
+    // 规划 + 反驳自动推进，停在 judging 等人工采纳
+    await until(world, 'judging', () => g.stage === 'judging');
+    expect(g.artifacts?.planA && g.artifacts?.planB && g.artifacts?.rebuttalA && g.artifacts?.rebuttalB).toBeTruthy();
+    let ends = bothEnds(world, g);
+    expect(ends.desktop.awaitingDecision).toBe(true);
+    expect(ends.remote.awaitingDecision).toBe(true);
+    expect(ends.remote.awaitingFinalize).toBe(false);
+
+    // 人工采纳 → 裁判出最终方案 → 等待定稿
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    ends = bothEnds(world, g);
+    expect(ends.remote.hasFinalPlan).toBe(true);
+    expect(ends.remote.awaitingDecision).toBe(false);
+    expect(ends.remote.awaitingFinalize).toBe(ends.desktop.awaitingDecision === false);
+
+    // 定稿 → 执行 → 审计 → 完赛
+    world.races.finalize(g.id);
+    await until(world, 'done', () => g.stage === 'done');
+    ends = bothEnds(world, g);
+    expect(ends.desktop.outcome).toBe('delivered');
+    expect(ends.remote).toMatchObject({ stage: 'done', hasFinalPlan: true, interrupted: false });
+    expect(ends.desktop.builderFinished).toBe(true);
+    expect(raceMemberStatus({ finished: true, active: false, hasSession: true })).toBe('finished');
+
+    // 谁收到了什么：执行者只拿到最终方案；审计员拿到最终方案 + 改动摘要
+    const builderSid = g.sessions.builder as string;
+    expect(world.prompts.get(builderSid)?.[0]).toContain('请严格按照下面这份');
+    expect(world.prompts.get(builderSid)?.[0]).toContain('修改 a.ts 中的 X 为 Y');
+    const auditorSid = g.sessions.auditor as string;
+    expect(world.prompts.get(auditorSid)?.[0]).toContain('【改动摘要】');
+    expect(world.unmatched).toEqual([]);
+
+    // 重启：同一 userData 重新构造全套服务
+    const before = bothEnds(world, g);
+    await world.shutdown();
+    world = createWorld(state.dir, raceScript(() => '不应再被调用'));
+    const g2 = world.races.get(g.id);
+    expect(g2).not.toBeNull();
+    const after = bothEnds(world, g2 as RaceGroup);
+    expect(after.desktop.outcome).toBe('delivered');
+    expect(after.remote.stage).toBe('done');
+    expect(after.remote.hasFinalPlan).toBe(before.remote.hasFinalPlan);
+    expect(after.remote.sessions).toEqual(before.remote.sessions);
+    expect(world.prompts.size).toBe(0); // 重启不会重放任何回合
+  }, 90_000);
+
+  it('J2 judging 等待决策时重启：不被判为被打断，重启后可继续采纳到完赛', async () => {
+    world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
+    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id });
+    await until(world, 'judging', () => g.stage === 'judging');
+    await world.shutdown();
+
+    world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
+    const g2 = world.races.get(g.id) as RaceGroup;
+    expect(g2.stage).toBe('judging');
+    expect(g2.interrupted).toBe(false);
+    const ends = bothEnds(world, g2);
+    expect(ends.desktop.awaitingDecision).toBe(true);
+    expect(ends.remote.awaitingDecision).toBe(true);
+    expect(ends.remote.interrupted).toBeFalsy();
+
+    world.races.adopt(g2.id, 'adoptB');
+    await until(world, 'finalPlan（重启后）', () => !!g2.finalPlan);
+    world.races.finalize(g2.id);
+    await until(world, 'done（重启后）', () => g2.stage === 'done');
+    expect(raceOutcome(g2)).toBe('delivered');
+  }, 90_000);
+
+  it('J3 building 进行中重启：双端一致标记被打断，resume 重跑当前环节后完赛', async () => {
+    world = createWorld(state.dir, raceScript(() => HANG));
+    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id, preJudgeMode: 'designate', designateStrategy: 'adoptA' });
+    // designate 模式：judging 自动采纳并自动定稿，直达 building；执行者的回合被挂住
+    await until(world, 'building 且执行者已收到方案', () => g.stage === 'building' && !!g.sessions.builder && (world.prompts.get(g.sessions.builder as string)?.length ?? 0) > 0, 60_000);
+    await world.shutdown();
+
+    world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
+    const g2 = world.races.get(g.id) as RaceGroup;
+    expect(g2.stage).toBe('building');
+    expect(g2.interrupted).toBe(true);
+    const ends = bothEnds(world, g2);
+    expect(ends.remote.interrupted).toBe(true);
+    // 桌面口径：整场被打断 → 成员一律「已停止」，不再显示运行态
+    expect(
+      raceMemberStatus({ finished: ends.desktop.builderFinished, active: ends.desktop.builderActive, hasSession: true, status: 'running', interrupted: g2.interrupted }),
+    ).toBe('stopped');
+    expect(ends.desktop.outcome).not.toBe('delivered');
+
+    world.races.resume(g2.id);
+    await until(world, 'done（resume 后）', () => g2.stage === 'done');
+    expect(raceOutcome(g2)).toBe('delivered');
+    expect(toRemoteRaceGroup(g2, world.sessions).interrupted).toBeFalsy();
+  }, 120_000);
+});

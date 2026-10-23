@@ -1,0 +1,72 @@
+{
+  "engineIds": [
+    "kimi",
+    "codex",
+    "opencode",
+    "omp",
+    "antigravity",
+    "claude",
+    "dsh"
+  ],
+  "counts": {
+    "src/main/config/settings.ts": 1,
+    "src/main/cron/CronService.ts": 8,
+    "src/main/engine/SessionManager.ts": 36,
+    "src/main/engine/documentPolicy.ts": 2,
+    "src/main/engine/modelContextWindow.ts": 6,
+    "src/main/extension/mcpImport.ts": 2,
+    "src/main/ipc.ts": 7,
+    "src/main/race/RaceManager.ts": 3,
+    "src/main/remote/raceProjection.ts": 1,
+    "src/main/remote/remoteService.ts": 10,
+    "src/main/remote/rpcHandler.ts": 28,
+    "src/main/slash/slashService.ts": 9,
+    "src/main/trust/trustService.ts": 7,
+    "src/renderer/src/components/Composer.tsx": 31,
+    "src/renderer/src/components/DshModeChip.tsx": 1,
+    "src/renderer/src/components/MessageItem.tsx": 1,
+    "src/renderer/src/components/NewSessionView.tsx": 3,
+    "src/renderer/src/components/SettingEffectToast.tsx": 7,
+    "src/renderer/src/components/SettingsSubagents.tsx": 13,
+    "src/renderer/src/components/SettingsView.tsx": 21,
+    "src/renderer/src/components/SettingsVision.tsx": 4,
+    "src/renderer/src/components/race/RaceSetup.tsx": 2,
+    "src/renderer/src/components/race/modelCatalogs.ts": 24,
+    "src/renderer/src/effort.ts": 6,
+    "src/renderer/src/store/chatStore.ts": 13,
+    "src/shared/claudeModelLabels.ts": 1,
+    "src/shared/messageFold.ts": 1,
+    "src/shared/mobileImagePolicy.ts": 1,
+    "src/shared/planAnnotation.ts": 4,
+    "src/shared/race.ts": 5,
+    "src/shared/sidechat.ts": 3,
+    "src/shared/subagentCapabilities.ts": 2,
+    "src/shared/types.ts": 2,
+    "mobile/src/components/ApprovalCard.tsx": 1,
+    "mobile/src/components/CronSheet.tsx": 2,
+    "mobile/src/components/EnginePicker.tsx": 1,
+    "mobile/src/components/GoalStatusPill.tsx": 1,
+    "mobile/src/components/RaceFireSheet.tsx": 6,
+    "mobile/src/components/RaceTuneSheet.tsx": 2,
+    "mobile/src/components/SessionToolbar.tsx": 9,
+    "mobile/src/pages/HomePage.tsx": 3,
+    "mobile/src/pages/SessionPage.tsx": 5,
+    "mobile/src/pages/SettingsPage.tsx": 13
+  },
+  "history": [
+    {
+      "date": "2026-10-23",
+      "reason": "P0 初始基线（首次播种，309 处）",
+      "total": 309,
+      "up": 43,
+      "down": 0
+    },
+    {
+      "date": "2026-10-23",
+      "reason": "收紧：并发会话对 SessionManager 等清理后下降 1 处",
+      "total": 308,
+      "up": 0,
+      "down": 1
+    }
+  ]
+}

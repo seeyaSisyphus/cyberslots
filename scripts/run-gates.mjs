@@ -119,6 +119,28 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/airspace-guard.mjs', '--check-allowlist'],
   },
+  'deps:selftest': {
+    label: '依赖方向门禁自检（D1–D7 正反例 + 棘轮三态）',
+    cmd: process.execPath,
+    args: ['scripts/check-deps.mjs', '--selftest'],
+  },
+  'engine-literals:selftest': {
+    label: '引擎字面量比较棘轮自检（判据正反例 + EngineId 解析 fail-closed）',
+    cmd: process.execPath,
+    args: ['scripts/check-engine-literals.mjs', '--selftest'],
+  },
+  'contract-verify:selftest': {
+    label: '契约绑定门禁自检（生产点名不算 / manifest 腐烂 / 棘轮）',
+    cmd: process.execPath,
+    args: ['scripts/contract-verify.mjs', '--selftest'],
+  },
+  // 暂存区干净检出 typecheck 本身是重门禁（导出 index + 三套 tsc），不进 ci-static 真跑
+  //（CI 本就是干净检出）；只把它的自检接进来，证明「漏暂存依赖→红」判据没瞎。
+  'staged-typecheck:selftest': {
+    label: '暂存区干净检出 typecheck 自检（漏暂存依赖→红 / 补齐→绿）',
+    cmd: process.execPath,
+    args: ['scripts/staged-typecheck.mjs', '--selftest'],
+  },
   'scope:selftest': {
     label: '改动面声明门禁自检（会话隔离 / 匹配器 / 基线过滤）',
     cmd: process.execPath,
@@ -204,6 +226,10 @@ const AGGREGATES = {
     'hooks:selftest',
     'reuse:selftest',
     'ui:selftest',
+    'deps:selftest',
+    'engine-literals:selftest',
+    'contract-verify:selftest',
+    'staged-typecheck:selftest',
     'arch-budget:selftest',
     'agents-md:selftest',
     'airspace:selftest',

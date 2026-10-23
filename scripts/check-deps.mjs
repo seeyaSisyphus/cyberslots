@@ -1,0 +1,421 @@
+#!/usr/bin/env node
+/**
+ * check-deps — 产品源码依赖方向门禁（棘轮）。
+ *
+ * 为什么要有它：「改 A 坏 B」的结构根因之一是模块边界只靠自觉。现有门禁里
+ * arch-budget 只数单文件体量，check-reuse R7 只守 shared-ui 一个方向，没有任何一道门
+ * 回答「谁不许 import 谁」。本门禁把层级与功能边界写成数据，存量违规进基线、
+ * 只许减不许增；新增一条越界 import 即红。
+ *
+ * 规则（id → 含义）：
+ *   D1 shared-pure       src/shared 只许依赖 src/shared 与外部包（禁 electron、禁 main/renderer/mobile/preload/shared-ui）
+ *   D2 client-no-main    renderer / mobile / shared-ui 禁止 import src/main（含 type）；renderer ⇄ mobile 互不 import
+ *   D3 core-no-feature   src/main/engine（会话内核）禁止 import 功能模块 race / cron / remote / ipc / index
+ *   D4 feature-type-only race / cron 对 src/main/engine 只许 `import type`（值依赖须经注入的端口）
+ *   D5 adapters-isolated 引擎适配器目录互不 import（以 *Shared 结尾的目录是共享件，不受限）
+ *   D6 feature-leaf      race / cron 只许被 index.ts、ipc.ts、remote/** 与自身 import（其余功能不得反向依赖）
+ *   D7 no-new-cycle      值依赖（静态 import / export from）形成的文件级环：存量进基线，新环即红
+ *
+ * 口径：
+ *   - 边分三类：value（静态 import / export … from / require）、type（`import type` / 全部说明符
+ *     均为 type / `typeof import()` 类型节点）、dynamic（`import()` 表达式）。D4 只放行 type；D7 只看 value
+ *     （type 编译期擦除、dynamic 是显式的惰性解环手段）。
+ *   - 扫描面：src/**、mobile/src/** 下的 ts/tsx/mts/cts；排除 .test./.spec.、.d.ts、__fixtures__/、node_modules。
+ *   - 别名：`@/`→src/renderer/src、`@shared/`→src/shared、`@shared-ui/`→src/shared-ui、`@test/`→test。
+ *   - 显式盲区：不解析运行时拼接的路径；不做符号级（只文件级）依赖；.js/.jsx 不在宇宙内。
+ *
+ * 棘轮：scripts/deps-baseline.json 记录存量违规键与存量环；history 追加每次变更的日期与理由。
+ *
+ * 命令：
+ *   node scripts/check-deps.mjs                      门禁（0 通过 / 1 失败）
+ *   node scripts/check-deps.mjs --report             只读清单（按规则分组）
+ *   node scripts/check-deps.mjs --update-baseline --reason <理由>
+ *       仅剪除已修复项；出现新增违规时整次拒绝，除非再加 --accept-regression
+ *   node scripts/check-deps.mjs --selftest           封闭夹具自检（每条规则正/反例）
+ */
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const BASELINE_PATH = path.join(ROOT, 'scripts', 'deps-baseline.json');
+
+const SCAN_DIRS = ['src', 'mobile/src'];
+const EXT_RE = /\.(ts|tsx|mts|cts)$/;
+const ALIASES = [
+  ['@shared-ui/', 'src/shared-ui/'],
+  ['@shared/', 'src/shared/'],
+  ['@test/', 'test/'],
+  ['@/', 'src/renderer/src/'],
+];
+const ENGINE_ADAPTERS = ['claude', 'codex', 'omp', 'opencode', 'kimi', 'dsh', 'antigravity'];
+
+export const RULES = {
+  D1: 'shared-pure',
+  D2: 'client-no-main',
+  D3: 'core-no-feature',
+  D4: 'feature-type-only',
+  D5: 'adapters-isolated',
+  D6: 'feature-leaf',
+  D7: 'no-new-cycle',
+};
+
+// ------------------------------------------------------------------ 扫描与解析
+
+function isProductFile(rel) {
+  if (!EXT_RE.test(rel)) return false;
+  if (/\.d\.(ts|mts|cts)$/.test(rel)) return false;
+  if (/\.(test|spec)\./.test(rel)) return false;
+  if (/(^|\/)(__fixtures__|fixtures|node_modules)\//.test(rel)) return false;
+  return true;
+}
+
+function walk(root, rel, out) {
+  const abs = path.join(root, rel);
+  let entries;
+  try {
+    entries = readdirSync(abs, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const e of entries) {
+    if (e.isSymbolicLink()) continue;
+    const r = rel ? `${rel}/${e.name}` : e.name;
+    if (e.isDirectory()) {
+      if (e.name === 'node_modules' || e.name === 'dist' || e.name === 'out' || e.name === '.git') continue;
+      walk(root, r, out);
+    } else if (isProductFile(r)) out.push(r);
+  }
+}
+
+/** 解析单个说明符到仓库相对路径；外部包返回 `pkg:<name>`；解析不到返回 null。 */
+function resolveSpec(spec, fromRel, fileSet) {
+  let base = null;
+  if (spec.startsWith('.')) base = path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), spec));
+  else {
+    for (const [prefix, target] of ALIASES) {
+      if (spec.startsWith(prefix)) {
+        base = target + spec.slice(prefix.length);
+        break;
+      }
+    }
+  }
+  if (base == null) return `pkg:${spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]}`;
+  base = base.replace(/\.(js|mjs|cjs)$/, '');
+  for (const cand of [base, `${base}.ts`, `${base}.tsx`, `${base}.mts`, `${base}.cts`, `${base}/index.ts`, `${base}/index.tsx`]) {
+    if (fileSet.has(cand)) return cand;
+  }
+  return null;
+}
+
+function extractSpecs(text, fileName) {
+  const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false, fileName.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const specs = [];
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const c = node.importClause;
+      let kind = 'value';
+      if (c) {
+        if (c.isTypeOnly) kind = 'type';
+        else if (!c.name && c.namedBindings && ts.isNamedImports(c.namedBindings) && c.namedBindings.elements.length > 0 && c.namedBindings.elements.every((e) => e.isTypeOnly)) kind = 'type';
+      }
+      specs.push({ spec: node.moduleSpecifier.text, kind });
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      let kind = 'value';
+      if (node.isTypeOnly) kind = 'type';
+      else if (node.exportClause && ts.isNamedExports(node.exportClause) && node.exportClause.elements.length > 0 && node.exportClause.elements.every((e) => e.isTypeOnly)) kind = 'type';
+      specs.push({ spec: node.moduleSpecifier.text, kind });
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference) && ts.isStringLiteral(node.moduleReference.expression)) {
+      specs.push({ spec: node.moduleReference.expression.text, kind: 'value' });
+    } else if (ts.isCallExpression(node)) {
+      const [arg] = node.arguments;
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword && arg && ts.isStringLiteralLike(arg)) specs.push({ spec: arg.text, kind: 'dynamic' });
+      else if (ts.isIdentifier(node.expression) && node.expression.text === 'require' && arg && ts.isStringLiteralLike(arg)) specs.push({ spec: arg.text, kind: 'value' });
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+      specs.push({ spec: node.argument.literal.text, kind: 'type' });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return specs;
+}
+
+/** 构建依赖图：edges = [{from, to, kind}]，to 可能是 `pkg:xxx`。 */
+export function buildGraph(root = ROOT) {
+  const files = [];
+  for (const d of SCAN_DIRS) walk(root, d, files);
+  const fileSet = new Set(files);
+  const edges = [];
+  for (const f of files) {
+    const text = readFileSync(path.join(root, f), 'utf8');
+    for (const { spec, kind } of extractSpecs(text, f)) {
+      const to = resolveSpec(spec, f, fileSet);
+      if (to) edges.push({ from: f, to, kind });
+    }
+  }
+  return { files, edges };
+}
+
+// ------------------------------------------------------------------ 规则
+
+const under = (p, prefix) => p === prefix || p.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`);
+const isClient = (p) => under(p, 'src/renderer') || under(p, 'mobile/src') || under(p, 'src/shared-ui');
+const FEATURES = ['src/main/race', 'src/main/cron'];
+const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/remote'];
+const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/index.ts'];
+
+function adapterOf(p) {
+  const m = /^src\/main\/engine\/([^/]+)\//.exec(p);
+  return m && !/Shared$/.test(m[1]) && ENGINE_ADAPTERS.includes(m[1]) ? m[1] : null;
+}
+
+/** 返回违规键数组（稳定、可入基线）：`<rule>|<from>-><to>`。 */
+export function violationsOf(edges) {
+  const out = new Set();
+  const add = (rule, e) => out.add(`${rule}|${e.from}->${e.to}`);
+  for (const e of edges) {
+    const { from, to, kind } = e;
+    if (to.startsWith('pkg:')) {
+      if (to === 'pkg:electron' && under(from, 'src/shared')) add('D1', e);
+      continue;
+    }
+    if (under(from, 'src/shared') && (under(to, 'src/main') || isClient(to) || under(to, 'src/preload'))) add('D1', e);
+    if (isClient(from) && under(to, 'src/main')) add('D2', e);
+    if (under(from, 'src/renderer') && under(to, 'mobile/src')) add('D2', e);
+    if (under(from, 'mobile/src') && under(to, 'src/renderer')) add('D2', e);
+    if (under(from, 'src/main/engine') && CORE_FORBIDDEN.some((p) => under(to, p))) add('D3', e);
+    if (FEATURES.some((p) => under(from, p)) && under(to, 'src/main/engine') && kind !== 'type') add('D4', e);
+    const fa = adapterOf(from);
+    const ta = adapterOf(to);
+    if (fa && ta && fa !== ta) add('D5', e);
+    for (const feat of FEATURES) {
+      if (under(to, feat) && !under(from, feat) && !FEATURE_ALLOWED_IMPORTERS.some((p) => under(from, p))) add('D6', e);
+    }
+  }
+  return [...out].sort();
+}
+
+/** Tarjan SCC（迭代版，避免深图爆栈）；只看 value 边；返回规模>1 的分量（成员排序）。 */
+export function cyclesOf(files, edges) {
+  const adj = new Map(files.map((f) => [f, []]));
+  for (const e of edges) if (e.kind === 'value' && adj.has(e.from) && adj.has(e.to) && e.from !== e.to) adj.get(e.from).push(e.to);
+  let index = 0;
+  const idx = new Map();
+  const low = new Map();
+  const onStack = new Set();
+  const stack = [];
+  const sccs = [];
+  for (const start of files) {
+    if (idx.has(start)) continue;
+    const work = [[start, 0]];
+    idx.set(start, index);
+    low.set(start, index);
+    index++;
+    stack.push(start);
+    onStack.add(start);
+    while (work.length) {
+      const top = work[work.length - 1];
+      const [v, i] = top;
+      const ns = adj.get(v);
+      if (i < ns.length) {
+        top[1]++;
+        const w = ns[i];
+        if (!idx.has(w)) {
+          idx.set(w, index);
+          low.set(w, index);
+          index++;
+          stack.push(w);
+          onStack.add(w);
+          work.push([w, 0]);
+        } else if (onStack.has(w)) low.set(v, Math.min(low.get(v), idx.get(w)));
+      } else {
+        work.pop();
+        if (work.length) {
+          const p = work[work.length - 1][0];
+          low.set(p, Math.min(low.get(p), low.get(v)));
+        }
+        if (low.get(v) === idx.get(v)) {
+          const comp = [];
+          let w;
+          do {
+            w = stack.pop();
+            onStack.delete(w);
+            comp.push(w);
+          } while (w !== v);
+          if (comp.length > 1) sccs.push(comp.sort());
+        }
+      }
+    }
+  }
+  return sccs.sort((a, b) => a[0].localeCompare(b[0]));
+}
+
+// ------------------------------------------------------------------ 基线与判定
+
+function loadBaseline(file = BASELINE_PATH) {
+  if (!existsSync(file)) return { violations: [], cycles: [], history: [] };
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+/** 纯函数：当前状态 vs 基线 → 新增/已修复。环按「是否被某个基线环完整包含」判新旧。 */
+export function diffAgainstBaseline(current, baseline) {
+  const baseV = new Set(baseline.violations ?? []);
+  const newViolations = current.violations.filter((v) => !baseV.has(v));
+  const fixedViolations = [...baseV].filter((v) => !current.violations.includes(v));
+  const baseCycles = (baseline.cycles ?? []).map((c) => new Set(c));
+  const newCycles = current.cycles.filter((c) => !baseCycles.some((b) => c.every((m) => b.has(m))));
+  const stillCovered = (b) => current.cycles.some((c) => c.some((m) => b.has(m)));
+  const fixedCycles = (baseline.cycles ?? []).filter((b) => !stillCovered(new Set(b)));
+  const shrunkCycles = (baseline.cycles ?? []).filter((b) => current.cycles.some((c) => c.length < b.length && c.every((m) => b.includes(m))));
+  return { newViolations, fixedViolations, newCycles, fixedCycles, shrunkCycles };
+}
+
+function snapshot(root) {
+  const { files, edges } = buildGraph(root);
+  return { violations: violationsOf(edges), cycles: cyclesOf(files, edges), fileCount: files.length, edgeCount: edges.length };
+}
+
+function ruleOf(key) {
+  return key.slice(0, key.indexOf('|'));
+}
+
+function printReport(cur) {
+  const byRule = {};
+  for (const v of cur.violations) (byRule[ruleOf(v)] ??= []).push(v);
+  console.log(`[check-deps] 扫描 ${cur.fileCount} 个文件 / ${cur.edgeCount} 条边`);
+  for (const [id, name] of Object.entries(RULES)) {
+    if (id === 'D7') {
+      console.log(`  ${id} ${name}: ${cur.cycles.length} 个环（成员数 ${cur.cycles.map((c) => c.length).join(',') || '-'}）`);
+      continue;
+    }
+    console.log(`  ${id} ${name}: ${(byRule[id] ?? []).length} 条`);
+    for (const v of byRule[id] ?? []) console.log(`      ${v.slice(v.indexOf('|') + 1)}`);
+  }
+}
+
+function main(argv) {
+  const args = new Set(argv);
+  const reasonIdx = argv.indexOf('--reason');
+  const reason = reasonIdx >= 0 ? argv[reasonIdx + 1] : null;
+  if (args.has('--selftest')) return selftest();
+  const cur = snapshot(ROOT);
+  if (args.has('--report')) {
+    printReport(cur);
+    return 0;
+  }
+  const baseline = loadBaseline();
+  const d = diffAgainstBaseline(cur, baseline);
+  if (args.has('--update-baseline')) {
+    const regress = d.newViolations.length + d.newCycles.length;
+    if (regress > 0 && !args.has('--accept-regression')) {
+      console.error(`[check-deps] 拒绝更新：存在 ${regress} 项新增违规/新环，需先修复，或显式 --accept-regression --reason <理由>`);
+      return 1;
+    }
+    if (!reason) {
+      console.error('[check-deps] --update-baseline 必须带 --reason <理由>');
+      return 2;
+    }
+    const next = {
+      violations: cur.violations,
+      cycles: cur.cycles,
+      history: [
+        ...(baseline.history ?? []),
+        { date: new Date().toISOString().slice(0, 10), reason, added: d.newViolations.length + d.newCycles.length, removed: d.fixedViolations.length + d.fixedCycles.length },
+      ],
+    };
+    writeFileSync(BASELINE_PATH, `${JSON.stringify(next, null, 2)}\n`);
+    console.log(`[check-deps] 基线已更新：违规 ${cur.violations.length}，环 ${cur.cycles.length}`);
+    return 0;
+  }
+  let bad = false;
+  for (const v of d.newViolations) {
+    bad = true;
+    console.error(`[check-deps] 新增越界 ${ruleOf(v)} ${RULES[ruleOf(v)]}: ${v.slice(v.indexOf('|') + 1)}`);
+  }
+  for (const c of d.newCycles) {
+    bad = true;
+    console.error(`[check-deps] 新增依赖环 D7（${c.length} 个文件）：${c.slice(0, 6).join(' ⇄ ')}${c.length > 6 ? ' …' : ''}`);
+  }
+  if (bad) {
+    console.error('[check-deps] 修复方式：改走端口 / import type / 下沉到 shared；确属有意的迁移，用 --update-baseline --accept-regression --reason 登记。');
+    return 1;
+  }
+  const fixed = d.fixedViolations.length + d.fixedCycles.length + d.shrunkCycles.length;
+  console.log(`[check-deps] OK：${cur.violations.length} 条存量违规 / ${cur.cycles.length} 个存量环，无新增${fixed ? `（已有 ${fixed} 项可收紧，跑 --update-baseline 落账）` : ''}`);
+  return 0;
+}
+
+// ------------------------------------------------------------------ 自检
+
+function selftest() {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'check-deps-'));
+  const fails = [];
+  const put = (rel, text = '') => {
+    mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    writeFileSync(path.join(tmp, rel), text);
+  };
+  const expect = (cond, msg) => {
+    if (!cond) fails.push(msg);
+  };
+  try {
+    // 反例：每条规则一个违规
+    put('src/shared/a.ts', "import { x } from '../main/engine/m';\nimport e from 'electron';\nexport const a = x;\n");
+    put('src/main/engine/m.ts', "import { r } from '../race/r';\nexport const x = r;\n");
+    put('src/main/race/r.ts', "import { x } from '../engine/m';\nexport const r = x;\n"); // D4 值依赖 + D3 + 环
+    put('src/renderer/src/c.ts', "import { x } from '../../main/engine/m';\nimport { m } from '../../../mobile/src/mm';\nexport const c = [x, m];\n"); // D2 ×2
+    put('mobile/src/mm.ts', 'export const m = 1;\n');
+    put('src/main/engine/claude/a.ts', "import { b } from '../codex/b';\nexport const a = b;\n"); // D5
+    put('src/main/engine/codex/b.ts', 'export const b = 1;\n');
+    put('src/main/browser/s.ts', "import { r } from '../race/r';\nexport const s = r;\n"); // D6
+    // 正例：不应产生违规
+    put('src/main/race/ok.ts', "import type { T } from '../engine/m';\nexport type U = T;\n"); // type-only 放行
+    put('src/main/index.ts', "import { r } from './race/r';\nexport const i = r;\n"); // 允许的 importer
+    put('src/main/engine/omp/o.ts', "import { s } from '../ompShared/s';\nexport const o = s;\n"); // 共享件放行
+    put('src/main/engine/ompShared/s.ts', 'export const s = 1;\n');
+    put('src/main/engine/lazy.ts', "export const lazy = () => import('./lazy2');\n");
+    put('src/main/engine/lazy2.ts', "import { lazy } from './lazy';\nexport const l2 = lazy;\n"); // dynamic 不成环
+    put('src/main/engine/t.test.ts', "import { r } from '../race/r';\nexport const t = r;\n"); // 测试排除
+    const { files, edges } = buildGraph(tmp);
+    const v = violationsOf(edges);
+    const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
+    expect(has('D1', 'src/shared/a.ts', 'src/main/engine/m.ts'), 'D1 应拦 shared→main');
+    expect(has('D1', 'src/shared/a.ts', 'pkg:electron'), 'D1 应拦 shared→electron');
+    expect(has('D3', 'src/main/engine/m.ts', 'src/main/race/r.ts'), 'D3 应拦 engine→race');
+    expect(has('D4', 'src/main/race/r.ts', 'src/main/engine/m.ts'), 'D4 应拦 race→engine 值依赖');
+    expect(!has('D4', 'src/main/race/ok.ts', 'src/main/engine/m.ts'), 'D4 不应拦 import type');
+    expect(has('D2', 'src/renderer/src/c.ts', 'src/main/engine/m.ts'), 'D2 应拦 renderer→main');
+    expect(has('D2', 'src/renderer/src/c.ts', 'mobile/src/mm.ts'), 'D2 应拦 renderer→mobile');
+    expect(has('D5', 'src/main/engine/claude/a.ts', 'src/main/engine/codex/b.ts'), 'D5 应拦适配器互引');
+    expect(!v.some((k) => k.includes('ompShared')), 'D5 不应拦 *Shared 共享件');
+    expect(has('D6', 'src/main/browser/s.ts', 'src/main/race/r.ts'), 'D6 应拦其它功能反向依赖 race');
+    expect(!has('D6', 'src/main/index.ts', 'src/main/race/r.ts'), 'D6 不应拦 index.ts');
+    expect(!v.some((k) => k.includes('t.test.ts')), '测试文件应排除');
+    const cyc = cyclesOf(files, edges);
+    expect(cyc.length === 1 && cyc[0].join() === 'src/main/engine/m.ts,src/main/race/r.ts', `D7 应恰有 m⇄r 一个环，实际 ${JSON.stringify(cyc)}`);
+    // 棘轮：基线吃下存量后，新增违规/新环必须红，已修复必须被识别
+    const base = { violations: v, cycles: cyc };
+    let d = diffAgainstBaseline({ violations: v, cycles: cyc }, base);
+    expect(d.newViolations.length === 0 && d.newCycles.length === 0, '与基线一致时不应有新增');
+    d = diffAgainstBaseline({ violations: [...v, 'D6|x->y'], cycles: [...cyc, ['p.ts', 'q.ts']] }, base);
+    expect(d.newViolations.length === 1 && d.newCycles.length === 1, '新增违规与新环必须被识别');
+    d = diffAgainstBaseline({ violations: v.slice(1), cycles: [] }, base);
+    expect(d.fixedViolations.length === 1 && d.fixedCycles.length === 1, '已修复项必须被识别');
+    // 空扫描拒绝
+    expect(buildGraph(path.join(tmp, 'nonexistent')).files.length === 0, '空宇宙应返回 0 文件（真跑时由 snapshot 断言非空）');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+  if (fails.length) {
+    for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
+    return 1;
+  }
+  console.log('[check-deps selftest] OK（D1–D7 正反例 + 棘轮三态）');
+  return 0;
+}
+
+if (path.resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
+  const code = main(process.argv.slice(2));
+  process.exit(code);
+}
