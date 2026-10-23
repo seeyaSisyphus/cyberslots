@@ -13,6 +13,7 @@ import React from 'react';
 
 import WorkflowRailPill from './WorkflowRailPill';
 import { useI18nStore } from '../i18n';
+import { clearWorkflowCardState } from '@shared/workflowCardState';
 import type { RemoteMessage } from '../rpc/protocol';
 
 let host: HTMLDivElement;
@@ -24,6 +25,9 @@ function makeWorkflowMsg(
   status: 'in_progress' | 'completed' | 'canceled' | 'failed' | 'pending' | 'proposed',
   done: number,
   total: number,
+  phases: Array<{ title: string; agents: Array<{ id: string; label: string; state: string }> }> = [
+    { title: 'Phase 1', agents: [] },
+  ],
 ): RemoteMessage {
   return {
     kind: 'tool_call',
@@ -40,7 +44,7 @@ function makeWorkflowMsg(
       status,
       agentsTotal: total,
       agentsDone: done,
-      phases: [{ title: 'Phase 1', agents: [] }],
+      phases,
     },
   } as unknown as RemoteMessage;
 }
@@ -48,6 +52,9 @@ function makeWorkflowMsg(
 describe('WorkflowRailPill', () => {
   beforeEach(async () => {
     useI18nStore.getState().setLocale('zh');
+    // 卡片展开态在组件之外（跨挂载保留）；用例之间必须清账，否则前一个用例的折叠偏好
+    // 会让本用例首帧就不是默认展开态。
+    clearWorkflowCardState();
     // jsdom 下 history.back 不派发真实 popstate，此处把可能残留的 suppressPopCount 冲刷归零
     for (let i = 0; i < 20; i++) window.dispatchEvent(new PopStateEvent('popstate'));
     await Promise.resolve();
@@ -330,5 +337,56 @@ describe('WorkflowRailPill', () => {
       await Promise.resolve();
     });
     expect(document.body.querySelector('.sheet-dock-out'), '抽屉必须进入离场退出状态').not.toBeNull();
+  });
+
+  it('★ 抽屉内复用主对话 WorkflowCard：卡头可展开折叠、卡头固定、内容区独立滚动', () => {
+    // 用户要求：workflow rail 里的 workflow 卡也要支持展开折叠；滚动时只滚内容、固定 header；
+    // 与主对话复用同一个 workflow 组件。
+    // 「能红」点：把 `<WorkflowCard … />` 改回 `collapsible={false}` ⇒ 卡头被 disabled、
+    // 内容区不再有 max-h/overflow 滚动容器，以下三条断言同时红。
+    const msg = makeWorkflowMsg('msg-fold', 'fold-workflow', 'in_progress', 1, 2, [
+      { title: 'Phase 1', agents: [{ id: 'agent-1', label: 'AGENT_ONE', state: 'done' }] },
+    ]);
+    act(() => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [msg] }));
+    });
+    act(() => {
+      host.querySelector('button[aria-label="查看工作流全景"]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+
+    const drawer = document.body.querySelector('.pb-safe');
+    const card = drawer?.querySelector('[data-workflow-card]');
+    expect(card, '抽屉内必须挂载主对话同款 WorkflowCard').not.toBeNull();
+    const header = card?.querySelector<HTMLButtonElement>('[data-workflow-header]');
+    expect(header, '卡头折叠开关必须在场').not.toBeNull();
+    expect(header!.disabled, '抽屉内卡头不得禁用：必须与主对话一样可展开折叠').toBe(false);
+    expect(header!.getAttribute('aria-expanded')).toBe('true');
+    expect(card!.textContent).toContain('AGENT_ONE');
+
+    // 固定 header：卡头必须在内容滚动区之外，内容区自带限高与独立滚动。
+    const contentScroller = Array.from(card!.children).find(
+      (el) => el.classList.contains('overflow-y-auto') && el.classList.contains('max-h-[380px]'),
+    );
+    expect(contentScroller, '卡内内容区必须是独立滚动容器（max-h + overflow-y-auto）').toBeTruthy();
+    expect(contentScroller!.contains(header!), '卡头不得被包进内容滚动区').toBe(false);
+
+    // 折叠：卡头 aria 与阶段可见性同帧收口（共享谓词 isWorkflowPhaseVisible）。
+    act(() => {
+      header!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(header!.getAttribute('aria-expanded')).toBe('false');
+    const phaseBtn = Array.from(card!.querySelectorAll('button[aria-expanded]')).find((b) =>
+      b.textContent?.includes('Phase 1'),
+    );
+    expect(phaseBtn?.getAttribute('aria-expanded'), '卡折叠后阶段行必须立刻报不可见').toBe('false');
+
+    // 再展开：同一卡头一键恢复。
+    act(() => {
+      header!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(header!.getAttribute('aria-expanded')).toBe('true');
+    expect(phaseBtn?.getAttribute('aria-expanded')).toBe('true');
   });
 });

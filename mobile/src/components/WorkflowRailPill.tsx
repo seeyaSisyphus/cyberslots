@@ -357,9 +357,12 @@ export default function WorkflowRailPill({
               })}
             </div>
           ) : (
-            <div className="overflow-y-auto flex-1 px-2 py-2.5">
+            // 抽屉内直接复用主对话的 WorkflowCard（同一折叠状态、同一卡头 / 阶段 / 子代理层级）：
+            // 卡头恒定在内容滚动区之外，展开收起只作用于卡内 step 列表与内容区滚动；
+            // 卡内内容区自带 max-h 限高与独立滚动，抽屉 header 与卡头都不会被长内容滚走。
+            <div className="overflow-y-auto flex-1 min-h-0 px-2 py-2.5">
               {currentMsg ? (
-                <WorkflowCard msg={currentMsg} sessionId={sessionId} collapsible={false} />
+                <WorkflowCard msg={currentMsg} sessionId={sessionId} />
               ) : (
                 <div className="py-8 text-center text-xs text-ink-faint">
                   {current.name} ({current.agentsDone}/{current.agentsTotal})
