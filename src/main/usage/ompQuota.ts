@@ -5,7 +5,7 @@
  * 带 5 min TTL 缓存；force=true 跳过缓存。
  */
 import { spawn } from 'node:child_process';
-import type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow } from '@shared/types';
+import type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaChannel, OmpQuotaWindow } from '@shared/types';
 import { resolveOmpCli } from '../engine/ompShared/resolveOmp';
 import { log } from '../log/logger';
 
@@ -71,33 +71,71 @@ function fetchAndParse(): Promise<OmpQuota> {
 
 type Json = Record<string, unknown>;
 
-function resolveFamily(id: string): OmpModelFamily | undefined {
-  const lo = id.toLowerCase();
-  if (lo.includes(':anthropic:') || lo.includes('anthropic') || lo.includes('claude')) return 'claude';
-  if (lo.includes(':google:') || lo.includes('gemini') || lo.includes('google')) return 'gemini';
+/**
+ * limit id 是**四段结构**：`<provider>:<scope>:<project>:<windowKey>`
+ *   google-antigravity:google:default:gemini-weekly
+ *   google-antigravity:google:default:gemini-5h
+ *   google-antigravity:google:default:gemini-argon-wtu-weekly   ← Gemini 4 Argon 独立周桶
+ *   google-antigravity:anthropic:default:3p-5h                  ┐ Claude & GPT 共享 3P 池
+ *   google-antigravity:openai:default:3p-weekly                 ┘ （两条 id 值恒等）
+ *
+ * 严禁整串子串匹配：provider 前缀 `google-antigravity` 让**每个** id 都命中
+ * 「google」，`openai` 的 3P 桶因此被误判成 Gemini，还会因去重顶掉真 Gemini 行
+ * （真实事故：`tuvantay111` 账号 Gemini 显示成与 Claude 完全相同的 42%/71%，
+ * 而该账号 Gemini 实际 100%）。只认第 2 段的 scope + 尾段的 windowKey。
+ */
+function classifyLimitId(id: string): { family: OmpModelFamily; channel: OmpQuotaChannel } | undefined {
+  const parts = id.toLowerCase().split(':');
+  if (parts.length < 2) return undefined;
+  const scope = parts[1] ?? '';
+  const windowKey = parts[parts.length - 1] ?? '';
+  if (scope === 'google') {
+    return { family: 'gemini', channel: windowKey.includes('argon') ? 'gemini-argon' : 'gemini' };
+  }
+  // anthropic / openai 是同一个共享池的两条投影，归入同一条 claude 通道后去重。
+  if (scope === 'anthropic' || scope === 'openai') return { family: 'claude', channel: 'claude' };
   return undefined;
 }
 
-function familyRank(f?: OmpModelFamily): number {
-  if (f === 'claude') return 0;
-  if (f === 'gemini') return 1;
+function channelRank(c?: OmpQuotaChannel): number {
+  if (c === 'claude') return 0;
+  if (c === 'gemini') return 1;
+  if (c === 'gemini-argon') return 2;
+  return 3;
+}
+
+/**
+ * 共享 3P 池有 anthropic / openai 两条投影（值恒等）。去重按固定优先级取
+ * anthropic（Claude 标签那条），**不允许上游返回顺序决定谁被保留** ——
+ * 顺序依赖会让同一账号在不同刷新里显示不同数值。
+ */
+function scopeRank(id: string): number {
+  const scope = id.toLowerCase().split(':')[1] ?? '';
+  if (scope === 'anthropic') return 0;
+  if (scope === 'openai') return 1;
   return 2;
 }
 
-/** 解析一条 report 的 limits，返回 Claude 与 Gemini 各时间窗余量。 */
-function extractWindows(limits: Json[], now: number): OmpQuotaWindow[] {
+/** 解析一条 report 的 limits，返回各通道（Claude / Gemini / Gemini Argon）时间窗余量。 */
+function extractWindows(limits: Json[]): OmpQuotaWindow[] {
   const windows: OmpQuotaWindow[] = [];
-  for (const limit of limits) {
+  const ordered = [...limits].sort((a, b) => {
+    const rankA = scopeRank(typeof a.id === 'string' ? a.id : '');
+    const rankB = scopeRank(typeof b.id === 'string' ? b.id : '');
+    return rankA - rankB;
+  });
+  for (const limit of ordered) {
     const id = typeof limit.id === 'string' ? limit.id : '';
-    const family = resolveFamily(id);
-    if (!family) continue;
+    const kind = classifyLimitId(id);
+    if (!kind) continue;
 
     const win = (typeof limit.window === 'object' && limit.window ? limit.window : {}) as Json;
     const windowId = typeof win.id === 'string' && win.id ? win.id
       : typeof win.label === 'string' && win.label ? win.label : 'default';
 
-    // 同 family + windowId 去重（每账号每系列每窗口只取第一条）
-    if (windows.some((w) => w.family === family && w.windowId === windowId)) continue;
+    // 同 channel + windowId 去重（anthropic / openai 共享池两条 id 值恒等，只留第一条；
+    // argon 与 gemini 主桶是不同的 channel，各自保留）。
+    if (windows.some((w) => w.channel === kind.channel && w.windowId === windowId)) continue;
 
     const amount = (typeof limit.amount === 'object' && limit.amount ? limit.amount : {}) as Json;
     const remainingFraction = typeof amount.remainingFraction === 'number' && Number.isFinite(amount.remainingFraction)
@@ -105,7 +143,8 @@ function extractWindows(limits: Json[], now: number): OmpQuotaWindow[] {
     const resetsAt = typeof win.resetsAt === 'number' && Number.isFinite(win.resetsAt) ? win.resetsAt : undefined;
 
     windows.push({
-      family,
+      family: kind.family,
+      channel: kind.channel,
       windowId,
       windowLabel: typeof win.label === 'string' && win.label ? win.label : windowId,
       remainingFraction,
@@ -114,10 +153,10 @@ function extractWindows(limits: Json[], now: number): OmpQuotaWindow[] {
     });
   }
 
-  // 先 Claude、后 Gemini；窗口 daily/5h 在前，weekly/7d 在后
+  // 先 Claude、再 Gemini 主池、最后 Gemini Argon；窗口 daily/5h 在前，weekly/7d 在后
   return windows.sort((a, b) => {
-    const fDiff = familyRank(a.family) - familyRank(b.family);
-    if (fDiff !== 0) return fDiff;
+    const cDiff = channelRank(a.channel) - channelRank(b.channel);
+    if (cDiff !== 0) return cDiff;
     return windowRank(a.windowId) - windowRank(b.windowId);
   });
 }
@@ -146,8 +185,21 @@ export function normalizeCliResponse(raw: Json, now: number): OmpQuota {
     const email = typeof meta.email === 'string' && meta.email ? meta.email : undefined;
     const limits = Array.isArray(report.limits) ? (report.limits as Json[]) : [];
 
-    const windows = extractWindows(limits, now);
-    // 只收录有至少一条时间窗数据的账号（无 Claude quota 的账号不展示）
+    const windows = extractWindows(limits);
+    // 上游若改了 limit id 形状（新增 scope / 去掉 provider 前缀），结构化解析会静默
+    // 丢掉整行 —— 该账号可能因此整条消失（windows=0 不收录）。留一条可诊断的告警，
+    // 但不回退子串匹配（那正是本次修复的误判来源）。
+    const unclassified = limits.filter((l) => {
+      const id = typeof l.id === 'string' ? l.id : '';
+      return id !== '' && !classifyLimitId(id);
+    });
+    if (unclassified.length > 0) {
+      log.warn('usage.omp', 'unclassified omp limit ids skipped', {
+        count: unclassified.length,
+        sample: typeof unclassified[0]?.id === 'string' ? unclassified[0].id : undefined,
+      });
+    }
+    // 只收录有至少一条时间窗数据的账号（无任何已知通道额度的账号不展示）
     if (windows.length > 0) accounts.push({ email, windows });
   }
 

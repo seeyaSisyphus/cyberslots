@@ -583,21 +583,29 @@ function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: str
   );
 }
 
-function mobileFamilyStyle(family?: string): { name: string; badgeClass: string } {
-  if (family === 'gemini') {
+/** 通道 → 徽标（与桌面 `channelTheme` 同构）。`gemini-argon` = Gemini 4 Argon
+ *  独立周桶，方案 B：独立第 3 徽标组，紫青与 Gemini 主池蓝拉开。 */
+function mobileChannelStyle(channel?: string): { name: string; badgeClass: string } {
+  if (channel === 'gemini-argon') {
+    return {
+      name: 'Gemini Argon',
+      badgeClass: 'text-violet-600 dark:text-violet-400 bg-violet-500/10 border border-violet-500/20',
+    };
+  }
+  if (channel === 'gemini') {
     return {
       name: 'Gemini',
       badgeClass: 'text-blue-600 dark:text-blue-400 bg-blue-500/10 border border-blue-500/20',
     };
   }
-  if (family === 'claude') {
+  if (channel === 'claude') {
     return {
       name: 'Claude',
       badgeClass: 'text-amber-600 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20',
     };
   }
   return {
-    name: family ? family.toUpperCase() : 'Model',
+    name: channel ? channel.toUpperCase() : 'Model',
     badgeClass: 'text-ink-soft bg-bg-hover border border-line',
   };
 }
@@ -613,16 +621,18 @@ function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
   return w.windowLabel || w.windowId;
 }
 
-function groupMobileWindows(windows: OmpQuotaWindow[]): Array<{ family: string; windows: OmpQuotaWindow[] }> {
+/** 按通道分组（不是 family）：argon 与 gemini 主池 family 同为 gemini，
+ *  只有 channel 能区分；旧版桌面投影无 channel 时回落 family。 */
+function groupMobileWindows(windows: OmpQuotaWindow[]): Array<{ channel: string; windows: OmpQuotaWindow[] }> {
   const grouped: Record<string, OmpQuotaWindow[]> = {};
   for (const w of windows) {
-    const f = w.family ?? 'claude';
-    (grouped[f] ??= []).push(w);
+    const c = w.channel ?? w.family ?? 'claude';
+    (grouped[c] ??= []).push(w);
   }
-  const order: Record<string, number> = { claude: 0, gemini: 1, openai: 2 };
+  const order: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 2 };
   return Object.keys(grouped)
     .sort((a, b) => (order[a] ?? 99) - (order[b] ?? 99))
-    .map((family) => ({ family, windows: grouped[family]! }));
+    .map((channel) => ({ channel, windows: grouped[channel]! }));
 }
 
 function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: string }): JSX.Element {
@@ -642,46 +652,51 @@ function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: stri
       )}
       <div className="space-y-2.5">
         {groups.map((g) => {
-          const fam = mobileFamilyStyle(g.family);
+          const fam = mobileChannelStyle(g.channel);
+          // 契约 86：多行时间窗必须三列 Grid 对齐 —— 标签 1fr 左对齐，百分比
+          // 列 justify-self-end（`%` 绝对右对齐），倒计时列 justify-self-start
+          // （多行「恢复」同一条垂线）。整组共用一个 Grid，列轨道跨行共享。
+          const cds = g.windows.map((w) => countdown(w.resetsAt));
+          const hasAnyCd = cds.some((cd) => Boolean(cd));
           return (
-            <div key={g.family} className="space-y-1.5">
+            <div key={g.channel} className="space-y-1.5">
               <div className="flex items-center gap-1.5">
                 <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${fam.badgeClass}`}>
                   {fam.name}
                 </span>
               </div>
-              <div className="space-y-1.5">
-                {g.windows.map((w) => {
+              <div
+                className={`grid ${hasAnyCd ? 'grid-cols-[1fr_auto_auto]' : 'grid-cols-[1fr_auto]'} items-center gap-x-2.5 gap-y-0 tabular-nums text-[11px]`}
+              >
+                {g.windows.map((w, wi) => {
                   const remain = w.remainingFraction == null ? undefined : Math.max(0, Math.round(w.remainingFraction * 100));
                   const color = remain == null ? 'var(--ink-faint)' : remain > 30 ? 'var(--ok)' : remain > 10 ? 'var(--warn)' : 'var(--err)';
-                  const barColor = remain == null ? 'var(--ink-faint)' : remain > 30 ? 'var(--ok)' : remain > 10 ? 'var(--warn)' : 'var(--err)';
-                  const cd = countdown(w.resetsAt);
+                  const cd = cds[wi];
                   const label = mobileWindowLabel(w, lang);
                   return (
-                    <div key={w.windowId} className="min-w-0">
-                      <div className="flex items-center justify-between gap-2 tabular-nums text-[11px]">
-                        <span style={{ color: 'var(--ink-faint)' }}>{label}</span>
-                        <span className="flex items-center gap-1.5">
-                          <span className="min-w-[3ch] text-right font-semibold" style={{ color }}>
-                            {remain != null ? `${remain}%` : '—'}
-                          </span>
-                          {cd && (
-                            <span className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                              {lang === 'zh' ? `恢复 ${cd}` : `${cd}`}
-                            </span>
-                          )}
+                    <Fragment key={`${w.channel ?? ''}-${w.windowId}`}>
+                      <span style={{ color: 'var(--ink-faint)' }}>{label}</span>
+                      <span className="justify-self-end text-right font-semibold" style={{ color }}>
+                        {remain != null ? `${remain}%` : '—'}
+                      </span>
+                      {hasAnyCd && (
+                        <span className="justify-self-start text-left text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                          {cd ? (lang === 'zh' ? `恢复 ${cd}` : cd) : ''}
                         </span>
-                      </div>
-                      <div className="relative mt-1 h-1 w-full overflow-hidden rounded-full" style={{ background: 'var(--line)' }}>
+                      )}
+                      <div
+                        className="relative col-span-full mb-1.5 mt-1 h-1 w-full overflow-hidden rounded-full last:mb-0"
+                        style={{ background: 'var(--line)' }}
+                      >
                         <span
                           className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-300"
                           style={{
                             width: `${remain ?? 0}%`,
-                            background: barColor,
+                            background: color,
                           }}
                         />
                       </div>
-                    </div>
+                    </Fragment>
                   );
                 })}
               </div>

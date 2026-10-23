@@ -141,14 +141,22 @@ function windowLabel(w: OmpQuotaWindow, t: (k: MsgKey) => string): string {
   return w.windowLabel || w.windowId;
 }
 
-function familyTheme(family?: string): { badge: string; name: string } {
-  if (family === 'gemini') {
+/** 通道 → 徽标样式/名称。`gemini-argon` 是 Gemini 4 Argon 独立周桶，
+ *  与 Gemini 主池分组展示（方案 B：独立第 3 徽标组），色相用紫青与主池蓝拉开。 */
+function channelTheme(channel?: string): { badge: string; name: string } {
+  if (channel === 'gemini-argon') {
+    return {
+      badge: 'border border-violet-500/25 bg-violet-500/10 text-violet-600 dark:text-violet-400',
+      name: 'Gemini Argon',
+    };
+  }
+  if (channel === 'gemini') {
     return {
       badge: 'border border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-400',
       name: 'Gemini',
     };
   }
-  if (family === 'claude') {
+  if (channel === 'claude') {
     return {
       badge: 'border border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400',
       name: 'Claude',
@@ -156,26 +164,28 @@ function familyTheme(family?: string): { badge: string; name: string } {
   }
   return {
     badge: 'border border-line bg-bg-hover text-ink-soft',
-    name: family ? family.toUpperCase() : 'Model',
+    name: channel ? channel.toUpperCase() : 'Model',
   };
 }
 
-interface AccountFamilyGroup {
-  family: string;
+interface AccountChannelGroup {
+  channel: string;
   windows: OmpQuotaWindow[];
 }
 
-const FAMILY_ORDER: Record<string, number> = { claude: 0, gemini: 1, openai: 2 };
+const CHANNEL_ORDER: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 2 };
 
-function groupWindowsByFamily(windows: OmpQuotaWindow[]): AccountFamilyGroup[] {
+/** 按通道分组（不是按 family）：argon 与 gemini 主池 family 同为 gemini，
+ *  只有 channel 能区分；旧版桌面投影无 channel 时回落 family。 */
+function groupWindowsByChannel(windows: OmpQuotaWindow[]): AccountChannelGroup[] {
   const grouped: Record<string, OmpQuotaWindow[]> = {};
   for (const w of windows) {
-    const f = w.family ?? 'claude';
-    (grouped[f] ??= []).push(w);
+    const c = w.channel ?? w.family ?? 'claude';
+    (grouped[c] ??= []).push(w);
   }
   return Object.keys(grouped)
-    .sort((a, b) => (FAMILY_ORDER[a] ?? 99) - (FAMILY_ORDER[b] ?? 99))
-    .map((family) => ({ family, windows: grouped[family]! }));
+    .sort((a, b) => (CHANNEL_ORDER[a] ?? 99) - (CHANNEL_ORDER[b] ?? 99))
+    .map((channel) => ({ channel, windows: grouped[channel]! }));
 }
 
 /** omp Claude 余量行：全量列出所有已登录 Google 账号，每账号 email + 时间窗余量。
@@ -205,9 +215,10 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                     const label = windowLabel(w, t);
                     const weekly = isWeekly(w);
                     const WinIcon = weekly ? CalendarDays : Clock;
-                    const famTheme = familyTheme(w.family);
+                    const famTheme = channelTheme(w.channel ?? w.family);
+                    const key = `${w.channel ?? w.family ?? ''}-${w.windowId}`;
                     return roomy ? (
-                      <span key={`${w.family ?? ''}-${w.windowId}`} className="flex w-64 items-center whitespace-nowrap">
+                      <span key={key} className="flex w-64 items-center whitespace-nowrap">
                         <span className={`mr-1.5 inline-flex items-center rounded px-1.5 text-[9.5px] font-semibold leading-4 ${famTheme.badge}`}>
                           {famTheme.name}
                         </span>
@@ -222,7 +233,7 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                         {cd && <span className="ml-2 flex items-center gap-0.5 text-ink-faint"><Clock size={12} className="shrink-0 translate-y-[1.5px] self-center" />{cd}</span>}
                       </span>
                     ) : (
-                      <span key={`${w.family ?? ''}-${w.windowId}`} className="flex items-center whitespace-nowrap">
+                      <span key={key} className="flex items-center whitespace-nowrap">
                         <span className={`mr-1.5 inline-flex items-center rounded px-1 text-[9px] font-semibold leading-3.5 ${famTheme.badge}`}>
                           {famTheme.name}
                         </span>
@@ -267,7 +278,7 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
       {data.accounts.map((account, i) => {
         const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
         const hasCd = account.windows.some((w) => Boolean(countdown(w.resetsAt)));
-        const groups = groupWindowsByFamily(account.windows);
+        const groups = groupWindowsByChannel(account.windows);
         return (
           <div
             key={account.email ?? i}
@@ -291,9 +302,9 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
             <div className="flex flex-1 flex-col gap-2.5 rounded-lg bg-bg-panel/80 p-2.5">
               {groups.length > 0 ? (
                 groups.map((g) => {
-                  const theme = familyTheme(g.family);
+                  const theme = channelTheme(g.channel);
                   return (
-                    <div key={g.family} className="flex flex-col gap-1.5">
+                    <div key={g.channel} className="flex flex-col gap-1.5">
                       <div className="flex items-center justify-between">
                         <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold ${theme.badge}`}>
                           {theme.name}

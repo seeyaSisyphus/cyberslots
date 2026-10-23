@@ -3178,10 +3178,24 @@ export interface AgyActiveQuota {
 
 export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
 
+/**
+ * omp 配额通道（分组/计费口径）：
+ * - `claude` —— Claude & GPT 共享 3P 池（上游 scope `anthropic` / `openai` 两条 id
+ *   值恒等，同属一个池；展示沿用既有 Claude 徽标）。
+ * - `gemini` —— Gemini 主池（5h + 周）。
+ * - `gemini-argon` —— **Gemini 4 Argon 独立周桶**（`gemini-argon-wtu-weekly`）。
+ *   实测：跑一次 `google-antigravity/gemini-4-argon-*` 只扣这条桶，主池纹丝不动，
+ *   故必须与 `gemini` 分开展示，严禁并桶/去重。
+ */
+export type OmpQuotaChannel = 'claude' | 'gemini' | 'gemini-argon';
+
 /** omp (_omp/usage) 返回的单个时间窗额度条目（Claude / Gemini 等）。 */
 export interface OmpQuotaWindow {
-  /** 模型系列：'claude' | 'gemini' | 'openai' */
+  /** 模型系列：'claude' | 'gemini' | 'openai'（旧版桌面投影可能仍带 'openai'）。 */
   family?: OmpModelFamily;
+  /** 配额通道 —— 分组/计费身份；与 `windowId` 一起构成去重键。
+   *  `family` 只是旧客户端兼容用的模型系列标签（共享池的 openai 投影也标 claude）。 */
+  channel?: OmpQuotaChannel;
   /** "5h" | "daily" | "weekly" | … (来自 limit.window.id) */
   windowId: string;
   /** 人类可读标签，如 "Daily" / "Weekly" */

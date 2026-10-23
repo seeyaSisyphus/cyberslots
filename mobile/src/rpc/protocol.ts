@@ -1953,6 +1953,8 @@ export interface RemoteCronTask {
   stopOnError?: boolean;
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
+  /** dsh agent preset（仅 dsh 消费）。 */
+  agentPreset?: string;
   /** 自动换引擎时的上下文交接策略（桌面 CronTask.handover 同构）：auto（缺省）=
    *  全量装得下则全量、装不下走「正文全留」（keep-prose）并留账；full-or-fail = 装不下即
    *  item 失败。**历史值 `{recent:N}` 已于 2026-09-27 删除**（归一化为 auto）。 */
@@ -2129,8 +2131,17 @@ export interface ProviderQuotaInfo {
 }
 export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
 
+/**
+ * 配额通道（与桌面 `@shared/types` 同源）：
+ * `gemini-argon` = Gemini 4 Argon 的独立周桶，必须与 `gemini` 主池**分开**分组
+ * 展示（独立第 3 徽标组）；两者 window.id 同为 'weekly'，只有 channel 能区分。
+ */
+export type OmpQuotaChannel = 'claude' | 'gemini' | 'gemini-argon';
+
 export interface OmpQuotaWindow {
   family?: OmpModelFamily;
+  /** 分组/去重键；旧版桌面投影可能缺省 → 回落 `family`。 */
+  channel?: OmpQuotaChannel;
   windowId: string;
   windowLabel: string;
   remainingFraction: number | undefined;
