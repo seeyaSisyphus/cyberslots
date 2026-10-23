@@ -14,7 +14,7 @@
  */
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
+import { ChevronDown, ChevronRight, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { fmtDurationShort, fmtElapsed } from '@shared/format';
@@ -27,6 +27,7 @@ import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, Thinking
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
 import { ToolRow } from './stream/ToolRow';
+import { WorkedRow } from './stream/WorkedRow';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
 import { IconButton } from './IconButton';
@@ -257,55 +258,43 @@ function WorkedFor({
     if (containsHighlight) setOpen(true);
   }, [containsHighlight]);
   return (
-    <div className="text-ui">
-      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
-        <RowIconSlot>
-          <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
-        </RowIconSlot>
-        <span className="text-ink-faint transition group-hover:text-ink-soft">
-          Worked{durationMs != null && durationMs > 0 ? ` for ${fmtElapsed(durationMs)}` : ''}
-        </span>
-        {open ? (
-          <ChevronDown size={12} className="shrink-0 text-ink-faint" />
+    <WorkedRow
+      durationMs={durationMs}
+      open={open}
+      onOpenChange={setOpen}
+      padStart={false}
+      contentClassName="mt-2 flex flex-col gap-3"
+      collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
+    >
+      {items.map((it) =>
+        it.type === 'worked' ? (
+          // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
+          // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
+          <WorkedFor
+            key={it.key}
+            durationMs={it.durationMs}
+            items={it.items}
+            sessionId={sessionId}
+            turnConclusions={turnConclusions}
+            turnCosts={turnCosts}
+            turnMetrics={turnMetrics}
+            highlightId={highlightId}
+          />
+        ) : it.type === 'msg' ? (
+          <div key={it.msg.id} data-msg-id={it.msg.id}>
+            <MessageItem
+              msg={it.msg}
+              sessionId={sessionId}
+              conclusionText={it.msg.kind === 'turn_end' ? turnConclusions?.get(it.msg.id) : undefined}
+              turnCost={it.msg.kind === 'turn_end' ? turnCosts?.[it.msg.id] : undefined}
+              turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics?.get(it.msg.id) : undefined}
+            />
+          </div>
         ) : (
-          <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-        )}
-      </button>
-      {/* codex 同款：折叠行下方的通宽分隔线，把「过程折叠区」与回合结论正文分开 */}
-      <div className="mt-2 border-t border-line" />
-      <Collapsible open={open}>
-        <div className="mt-2 flex flex-col gap-3">
-          {items.map((it) =>
-            it.type === 'worked' ? (
-              // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
-              // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
-              <WorkedFor
-                key={it.key}
-                durationMs={it.durationMs}
-                items={it.items}
-                sessionId={sessionId}
-                turnConclusions={turnConclusions}
-                turnCosts={turnCosts}
-                turnMetrics={turnMetrics}
-                highlightId={highlightId}
-              />
-            ) : it.type === 'msg' ? (
-              <div key={it.msg.id} data-msg-id={it.msg.id}>
-                <MessageItem
-                  msg={it.msg}
-                  sessionId={sessionId}
-                  conclusionText={it.msg.kind === 'turn_end' ? turnConclusions?.get(it.msg.id) : undefined}
-                  turnCost={it.msg.kind === 'turn_end' ? turnCosts?.[it.msg.id] : undefined}
-                  turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics?.get(it.msg.id) : undefined}
-                />
-              </div>
-            ) : (
-              <ToolGroup key={it.id} entries={it.entries} />
-            ),
-          )}
-        </div>
-      </Collapsible>
-    </div>
+          <ToolGroup key={it.id} entries={it.entries} />
+        ),
+      )}
+    </WorkedRow>
   );
 }
 

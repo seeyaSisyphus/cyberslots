@@ -19,7 +19,7 @@
  */
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 
-import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleSlash, Clock, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleSlash, Square, X } from 'lucide-react';
 
 import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState } from '@shared/types';
 import {
@@ -33,7 +33,6 @@ import {
 } from '@shared/subagentTranscript';
 import { buildStream, collapseSnapshotRuns, foldFinishedTurns, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@shared/toolPresentation';
-import { fmtElapsed } from '@shared/format';
 import { Collapsible, MdCode, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
@@ -42,6 +41,7 @@ import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
 import { TailWindowed } from './stream/TailWindowed';
 import { ToolRow } from './stream/ToolRow';
+import { WorkedRow as StreamWorkedRow } from './stream/WorkedRow';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -181,6 +181,10 @@ function LongBodyText({ text }: { text: string }): JSX.Element {
 
 /** 折叠行 `Worked for`：与主对话工作折叠同款，点开还原明细。
  *
+ *  折叠行 chrome 已收口到桌面流内核 `./stream/WorkedRow`（唯一实现）；本组件只保留
+ *  本地 `open` 状态与内层 `TailWindowed` 窗口化，`padStart` 显式传 `true` —— 转录
+ *  现状仍是 22px（契约 305 冻结中，设计 R-01：分歧留在调用点，不在内核里选边）。
+ *
  *  与主对话 `WorkedFor`（MessageList.tsx）逐项同口径：①折叠行下方的通宽分隔线
  *  （`mt-2 border-t border-line`，把「过程折叠区」与回合结论正文分开）；②折叠行
  *  **整行右移 22px**，使时钟图标与过程流正文列贯通 —— 转录正文挂 `pl-[22px]`
@@ -194,34 +198,22 @@ function LongBodyText({ text }: { text: string }): JSX.Element {
 function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'worked' }>; render: (it: TxStreamItem) => JSX.Element }): JSX.Element {
   const [open, setOpen] = useState(false);
   return (
-    <div className="text-ui">
-      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2 pl-[22px]">
-        <RowIconSlot>
-          <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
-        </RowIconSlot>
-        <span className="text-ink-faint transition group-hover:text-ink-soft">
-          Worked{item.durationMs != null && item.durationMs > 0 ? ` for ${fmtElapsed(item.durationMs)}` : ''}
-        </span>
-        {open ? (
-          <ChevronDown size={12} className="shrink-0 text-ink-faint" />
-        ) : (
-          <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-        )}
-      </button>
-      {/* codex 同款：折叠行下方的通宽分隔线，把「过程折叠区」与回合结论正文分开 */}
-      <div className="mt-2 border-t border-line" />
-      <Collapsible open={open}>
-        {/* 一段跑了几百上千个过程块的子代理，展开这一行同样是「一次性全挂」——
-            内层与顶层同粒度窗口化（语义不变：仍是一条可展开的 Worked for）。 */}
-        <div className="mt-2 flex flex-col gap-1.5">
-          <TailWindowed
-            items={item.items}
-            keyOf={renderItemKey}
-            render={(c) => (c.type === 'worked' ? <WorkedRow item={c} render={render} /> : render(c))}
-          />
-        </div>
-      </Collapsible>
-    </div>
+    <StreamWorkedRow
+      durationMs={item.durationMs}
+      open={open}
+      onOpenChange={setOpen}
+      padStart={true}
+      contentClassName="mt-2 flex flex-col gap-1.5"
+      collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
+    >
+      {/* 一段跑了几百上千个过程块的子代理，展开这一行同样是「一次性全挂」——
+          内层与顶层同粒度窗口化（语义不变：仍是一条可展开的 Worked for）。 */}
+      <TailWindowed
+        items={item.items}
+        keyOf={renderItemKey}
+        render={(c) => (c.type === 'worked' ? <WorkedRow item={c} render={render} /> : render(c))}
+      />
+    </StreamWorkedRow>
   );
 }
 
