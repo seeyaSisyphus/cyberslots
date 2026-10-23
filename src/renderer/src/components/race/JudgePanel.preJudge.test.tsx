@@ -82,7 +82,9 @@ describe('JudgePanel · 回看态初审意见可见性', () => {
     await act(async () => {
       detail!.click();
     });
-    expect(container.textContent).toContain('初审全文：A 胜出，因为……');
+    // 详情弹窗走 OverlaySurface mode="window"（portal 到 document.body），
+    // 不能只查 container —— 否则弹窗已正常打开也会被判成「死按钮」。
+    expect(document.body.textContent).toContain('初审全文：A 胜出，因为……');
   });
 
   it('回看态有最终方案：初审横幅与最终方案同屏共存', async () => {

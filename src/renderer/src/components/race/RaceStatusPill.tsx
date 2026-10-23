@@ -22,6 +22,7 @@ import {
   raceRoleFinished,
 } from '@shared/raceRoleState';
 import { racesForSession } from '@shared/raceSelect';
+import { deriveRacePill, type RacePillActionKind, type RacePillFacts, type RacePillKind } from '@shared/raceView';
 import type { RaceArtifactSelection, SessionMeta, UnifiedMessage } from '@shared/types';
 
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
@@ -59,18 +60,37 @@ export function activeComposerRace(races: readonly RaceGroup[], sessionId: strin
   return mine.find((r) => r.stage === 'done' && (r.finalPlan || (r.finalPlanVersion ?? 0) > 0));
 }
 
-/** pill 色调：error > 待人工（中断/待决策/待定稿/终态未交付） > 运行中。 */
+/** pill 色调：error > 待人工（中断/待决策/待定稿/终态未交付） > 运行中。
+ *  「是什么状态」由 `@shared/raceView` 单一真源判定（手机端同源）；本端只保留
+ *  「状态 → 色档」这一层 —— 桌面把终态未交付与中断同列 attention，手机端归 error。 */
+const PILL_TONE_BY_KIND: Record<RacePillKind, RacePillTone> = {
+  running: 'running',
+  decision: 'attention',
+  finalize: 'attention',
+  interrupted: 'attention',
+  undelivered: 'attention',
+  error: 'error',
+  done: 'done',
+};
+
+/** 桌面赛马 → 共享判定所需的最小事实（`awaitingFinalize` 与远程投影同口径：
+ *  judging + 已有 finalPlan + 未交付；`terminalNeedsAttention` 走契约 250 真源）。 */
+function racePillFacts(race: RaceGroup, error: string | undefined): RacePillFacts {
+  const hasFinalPlan = Boolean(race.finalPlan);
+  return {
+    stage: race.stage,
+    error,
+    interrupted: race.interrupted,
+    awaitingDecision: raceAwaitingDecision(race),
+    awaitingFinalize: hasFinalPlan && !race.delivered,
+    terminalNeedsAttention: raceTerminalNeedsAttention(race),
+    hasFinalPlan,
+    delivered: race.delivered,
+  };
+}
+
 export function pillToneForRace(race: RaceGroup, error: string | undefined): RacePillTone {
-  if (error) return 'error';
-  // 终态未交付（修复预算耗尽）需要人决策 → 与中断同档「待处理」。
-  if (raceTerminalNeedsAttention(race)) return 'attention';
-  if (race.interrupted) return 'attention';
-  if (race.stage === 'judging') {
-    if (raceAwaitingDecision(race)) return 'attention';
-    if (race.finalPlan && !race.delivered) return 'attention';
-  }
-  if (race.stage === 'done') return 'done';
-  return 'running';
+  return PILL_TONE_BY_KIND[deriveRacePill(racePillFacts(race, error)).kind];
 }
 
 export type RacePillTitleKey =
@@ -81,18 +101,21 @@ export type RacePillTitleKey =
   | 'raceStatusUndelivered'
   | 'raceStatusError'
   | 'raceStatusDone';
+
+const PILL_TITLE_KEY_BY_KIND: Record<RacePillKind, RacePillTitleKey> = {
+  running: 'raceStatusRunning',
+  decision: 'raceStatusDecision',
+  finalize: 'raceStatusFinalize',
+  interrupted: 'raceStatusInterrupted',
+  // 终态未交付：必须与「已结束」区分（旧实现用一句 raceDoneEnded 吞掉了它）。
+  undelivered: 'raceStatusUndelivered',
+  error: 'raceStatusError',
+  done: 'raceStatusDone',
+};
+
 /** 标题键选择（纯函数，供单测）。 */
 export function pillTitleKeyForRace(race: RaceGroup, error: string | undefined): RacePillTitleKey {
-  if (error) return 'raceStatusError';
-  // 终态未交付：必须与「已结束」区分（旧实现用一句 raceDoneEnded 吞掉了它）。
-  if (raceTerminalNeedsAttention(race)) return 'raceStatusUndelivered';
-  if (race.interrupted) return 'raceStatusInterrupted';
-  if (race.stage === 'judging') {
-    if (raceAwaitingDecision(race)) return 'raceStatusDecision';
-    if (race.finalPlan && !race.delivered) return 'raceStatusFinalize';
-  }
-  if (race.stage === 'done') return 'raceStatusDone';
-  return 'raceStatusRunning';
+  return PILL_TITLE_KEY_BY_KIND[deriveRacePill(racePillFacts(race, error)).kind];
 }
 
 export type RacePillActionKey =
@@ -102,16 +125,25 @@ export type RacePillActionKey =
   | 'raceStatusActionRelease'
   | 'raceStatusActionError'
   | 'raceStatusActionOpen';
+
+const PILL_ACTION_KEY_BY_ACTION: Record<RacePillActionKind, RacePillActionKey> = {
+  decision: 'raceStatusActionDecision',
+  finalize: 'raceStatusActionFinalize',
+  resume: 'raceStatusActionResume',
+  release: 'raceStatusActionRelease',
+  error: 'raceStatusActionError',
+  open: 'raceStatusActionOpen',
+};
+
+/** `tone === 'error'` 就是「error 事实在场」：action 函数签名只收 tone（既有契约），
+ *  组件内 tone 恒由同一个 error 算出；`deriveRacePill` 只判 `error` 真值、不读内容，
+ *  故用哨兵表达该事实（**不要**改读 `race.error` —— 重启恢复会残留旧错误，见契约 250）。 */
+const PILL_TONE_ERROR_FACT = 'error';
+
 /** 右侧 icon-only 按钮的 tooltip 文案键。 */
 export function pillActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillActionKey {
-  if (tone === 'error') return 'raceStatusActionError';
-  if (raceTerminalNeedsAttention(race)) return 'raceStatusActionRelease';
-  if (race.interrupted) return 'raceStatusActionResume';
-  if (race.stage === 'judging') {
-    if (raceAwaitingDecision(race)) return 'raceStatusActionDecision';
-    if (race.finalPlan && !race.delivered) return 'raceStatusActionFinalize';
-  }
-  return 'raceStatusActionOpen';
+  const view = deriveRacePill(racePillFacts(race, tone === 'error' ? PILL_TONE_ERROR_FACT : undefined));
+  return PILL_ACTION_KEY_BY_ACTION[view.action];
 }
 
 export type RacePillShortActionKey =
@@ -120,15 +152,19 @@ export type RacePillShortActionKey =
   | 'raceStatusGoResume'
   | 'raceStatusGoRelease'
   | 'raceStatusGoError';
+
+const PILL_SHORT_ACTION_KEY_BY_ACTION: Record<RacePillActionKind, RacePillShortActionKey | undefined> = {
+  decision: 'raceStatusGoDecision',
+  finalize: 'raceStatusGoFinalize',
+  resume: 'raceStatusGoResume',
+  release: 'raceStatusGoRelease',
+  error: 'raceStatusGoError',
+  open: undefined,
+};
+
 export function pillShortActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillShortActionKey | undefined {
-  if (tone === 'error') return 'raceStatusGoError';
-  if (raceTerminalNeedsAttention(race)) return 'raceStatusGoRelease';
-  if (race.interrupted) return 'raceStatusGoResume';
-  if (race.stage === 'judging') {
-    if (raceAwaitingDecision(race)) return 'raceStatusGoDecision';
-    if (race.finalPlan && !race.delivered) return 'raceStatusGoFinalize';
-  }
-  return undefined;
+  const view = deriveRacePill(racePillFacts(race, tone === 'error' ? PILL_TONE_ERROR_FACT : undefined));
+  return view.shortAction ? PILL_SHORT_ACTION_KEY_BY_ACTION[view.shortAction] : undefined;
 }
 
 /** 成员 chip / 弹层行的状态：与 RacePitWall 同一判定口径。
@@ -450,6 +486,10 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const canResumeDirectly = shortActionKey === 'raceStatusGoResume' && raceResumeDirectly(race);
   const handleShortAction = (): void => {
     if (canResumeDirectly) {
+      // 在途早退：按钮 disabled={resuming} 只在下一帧生效，同一帧连点仍可能进来；
+      // 不早退就会对同一场赛马重复发 resume（编排器虽幂等，但会多烧一次快照刷新）。
+      if (resuming) return;
+      setResuming(true);
       // 失败不额外弹提示：编排器 safe() 会 emit race.error，本横条读
       // errors[raceId] 自动降级为「需要处理」档（既有通道，不另起一套）。
       // 必须 catch：store 侧故意把拒绝抛出来（供调用方感知），这里若不接住

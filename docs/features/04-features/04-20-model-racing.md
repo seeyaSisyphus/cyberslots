@@ -295,4 +295,10 @@
   - **① 共享判据单一真源（`src/shared/raceRoleState.ts` / `raceMemberStatus.ts` / `raceSelect.ts`）** —— `raceRoleActive` / `raceRoleFinished` / `racePitRolesForStage` / `raceLatestActivity` / `raceRoleConfigOf` / `raceStageRank` 收口主进程投影与桌面 `RacePitWall`；`raceMemberStatus` 四态（running/finished/stopped/waiting）按 finished→failed→!active→!hasSession→interrupted→busy→stopped 判定；`racesForSession` 收口桌面/手机/`SessionPage` 归属过滤。
   - **② 双端接线（`RaceStatusPill.tsx` 桌面/手机、`RaceLaneSheet.tsx`、`RacePage.tsx`、`SessionPage.tsx`）** —— 桌面成员行补 `failed`（初审降级→停止）；手机 `mobileMemberStatus` 增 `interrupted` 入参，`activeMobileRace` 改用 `raceTerminalNeedsAttention`（aborted 不再显示「需要处理」）；手机 `RacePage` done 快捷判定加 `!view?.failed`。
   - **③ 验证** —— 本对话最终定向回归 **26 文件 / 605 例全绿**（含 `raceRoleState` / `raceMemberStatus` / `raceSelect` / `raceProjection` / `RacePitWall` / 双端 `RaceStatusPill`）；`tsc` node/web/mobile 三配置 0 错误；`node scripts/check-reuse.mjs` 通过；按契约 417 **未跑全量**。**待用户实测**：手机端打开被打断的赛马，成员行显示「已停止」；用户主动中止的赛马不再显示「需要处理」；AI 初审降级时桌面成员行与泳道、手机成员行三处同为「已停止」。
+## 赛马状态机 / Repository / 阶段秩单源（2026-10-23 追加）
+
+**背景与判据（功能设计遗漏补齐）**：赛马路径历史修复中位数约 2 天，根因之一是状态合法性在编排器 / RPC / 桌面 / 手机各写一遍、`races.json` 无版本且终态有多个写入点、阶段秩三份实现互相矛盾（`repairing` 分别算 auditing / auditing / building）。本轮新增 `src/shared/raceMachine.ts`（14 命令准入表 + `raceCommandAllowed` / `raceTerminalPatch`）与 `src/main/race/RaceRepository.ts`（版本化信封 + 旧数组迁移 + 更高版本拒绝加载 + 载入期对账纯函数 + 终态统一），`RaceOrchestrator` 与 `rpcHandler` 的内联状态闸全部委托；`raceCircuitRank` 收口三份私有 `stageRank/stageIndex`，手机赛马协议类型改 `@shared` 再导出。
+
+**验证**：`raceMachine.test.ts` 16 例、`RaceRepository.test.ts`、场景 J1–J4（含旧 `races.json` 升级）全绿；定向赛马套件 64 文件 571 例全绿；`check-reuse` R1 新增 `stageRank` / `stageIndex` / `raceStageRank` / `raceCircuitRank` 防回抄。**待用户实测**：手机端 repairing 进度节点与桌面一致；重启后等待采纳的赛马原样恢复。
+
 > [← 返回总览](../index.md)

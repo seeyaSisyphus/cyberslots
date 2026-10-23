@@ -209,14 +209,18 @@ function ErrorBubble({ msg }: { msg: RemoteMessage & { kind: 'error' } }): JSX.E
         className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] break-words leading-relaxed"
         style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
       >
-        <span>{msg.message}</span>
+        <span>
+          {view.messageKey
+            ? t(view.messageKey as Parameters<typeof t>[0], view.messageParams)
+            : msg.message}
+        </span>
         {view.hasMeta && (
           <div
             data-testid="error-meta"
             className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-ink-faint"
           >
-            {view.sourceKey && (
-              <span className="rounded border border-line px-1.5 py-px leading-4">{t(view.sourceKey)}</span>
+            {view.badgeKey && (
+              <span className="rounded border border-line px-1.5 py-px leading-4">{t(view.badgeKey)}</span>
             )}
             {view.code && <span className="font-mono [overflow-wrap:anywhere]">{view.code}</span>}
             {view.status !== undefined && <span className="font-mono">HTTP {view.status}</span>}

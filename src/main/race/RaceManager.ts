@@ -10,22 +10,22 @@
 
 import { app } from 'electron';
 import type { WebContents } from 'electron';
-import { existsSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEvent, EngineId, UsageInfo } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
+import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
 import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
+import { RaceRepository } from './RaceRepository';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
 
 /** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
@@ -116,14 +116,14 @@ export class RaceManager implements RaceSessionHost {
    *  不到来导致的死锁事故）。 */
   private readonly awaitingBgDrain = new Map<string, NodeJS.Timeout>();
 
-  /** loadPersisted 期间是否发生过角色引擎归一（退役 id → omp / 未知回落）。
-   *  与 sessions.json / cron-tasks.json 的「幂等迁移 + 立即落盘」同纪律：
-   *  只在内存归一的话，已完结赛马（stage='done'，之后再无 touch/persist）
-   *  会让磁盘永久保留旧引擎名，且每次启动重复迁移与日志。 */
-  private rolesMigrated = false;
+  /** races.json 唯一读写入口（版本化信封 + 载入期对账；见 RaceRepository）。 */
+  private readonly repo = new RaceRepository(
+    () => join(app.getPath('userData'), 'races.json'),
+    (role) => this.defaultEngineFor(role),
+  );
 
   constructor(private readonly sessions: SessionManager, private readonly settings: SettingsStore) {
-    const persisted = this.loadPersisted();
+    const { groups: persisted, needsWrite } = this.repo.load(new Set(this.sessions.list().map((s) => s.id)));
     this.orchestrator = new RaceOrchestrator(this, persisted);
     this.backfillBuilderLinks(persisted);
     // 历史赛马角色会话的宿主家族挂接补齐（2026-09-25 前的数据没有 parentId，
@@ -133,9 +133,9 @@ export class RaceManager implements RaceSessionHost {
     // 把「未交付」翻成「已交付（人工放行）」）。闭包只捕获 this、orchestrator
     // 已赋值，无循环依赖；惰性求值，不引入启动期读盘。
     this.sessions.setRaceLookup((raceId) => this.orchestrator.get(raceId));
-    // 迁移一次性收敛：把 loadPersisted 的归一结果（含 done 收敛）写回磁盘，
-    // 避免每次启动重复迁移。persist 失败只记错误（与既有写盘路径同口径）。
-    if (this.rolesMigrated) this.persist(persisted);
+    // 载入期归一（引擎归一 / 旧形态升级）一次性落盘，避免每次启动重复迁移；
+    // 与 sessions.json / cron-tasks.json 的「幂等迁移 + 立即落盘」同纪律。
+    if (needsWrite) this.persist(persisted);
   }
 
   /** Renderer webContents that receives race events. */
@@ -164,15 +164,18 @@ export class RaceManager implements RaceSessionHost {
 
   /** 用户选定采纳策略（+可选评语）→ 裁判产出最终方案。 */
   adopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'adopt' })) return;
     log.info('race', 'adopt strategy', { raceId, strategy, hasComment: !!comment });
     this.orchestrator.adoptStrategy(raceId, strategy, comment);
   }
 
   revise(raceId: string, annotation: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'revise' })) return;
     this.orchestrator.reviseJudge(raceId, annotation);
   }
 
   finalize(raceId: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'finalize' })) return;
     log.info('race', 'finalize plan → building', { raceId });
     this.orchestrator.finalize(raceId);
   }
@@ -185,44 +188,55 @@ export class RaceManager implements RaceSessionHost {
 
   /** 审计未通过时由用户人工放行：接受当前实现并交付。 */
   overrideAudit(raceId: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'overrideAudit' })) return;
     log.info('race', 'override audit requested', { raceId });
     this.orchestrator.overrideAudit(raceId);
   }
 
   /** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'updateRole', role })) return;
     this.orchestrator.updateRole(raceId, role, cfg);
   }
 
   /** 单选手重试：只补跑该选手当前阶段回合。 */
   retryRacer(raceId: string, role: RaceRole): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'retryRacer', role })) return;
     this.orchestrator.retryRacer(raceId, role);
   }
 
-  /** 额度耗尽切号后的精确补跑：仅当该选手当前阶段产物缺失时才重跑。 */
+  /** 额度耗尽切号后的精确补跑：仅当该选手当前阶段产物缺失时才重跑。
+   *  **刻意不加 rejectIfNotAllowed**：这是额度切号后的自动补跑路径（chatStore
+   *  drainRaceRescue 会按任意角色发起，非选手/非 planning-rebuttal 时编排器本就
+   *  静默跳过）。把它升级成 race.error 会在用户切号成功时凭空弹「操作未执行」，
+   *  属真实噪声；用户手动重试仍走 retryRacer 的可见闸。 */
   retryRacerIfMissing(raceId: string, role: RaceRole): void {
     this.orchestrator.retryRacerIfMissing(raceId, role);
   }
 
   /** ④a 反悔：撤回采纳决策，回到选策略关口（约束在编排器）。 */
   revokeAdopt(raceId: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'revokeAdopt' })) return;
     log.info('race', 'adopt revoked', { raceId });
     this.orchestrator.revokeAdopt(raceId);
   }
 
   /** 让裁判按既定策略重新出方案（换裁判引擎后手动重跑）。 */
   rerunJudge(raceId: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'rerunJudge' })) return;
     this.orchestrator.rerunJudge(raceId);
   }
 
   /** 采纳 AI 初审的推荐策略（等同于用推荐策略调 adopt）。 */
   acceptPreJudge(raceId: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'acceptPreJudge' })) return;
     log.info('race', 'accept pre-judge requested', { raceId });
     this.orchestrator.acceptPreJudge(raceId);
   }
 
   /** 忽略 AI 初审推荐，回到纯人工 4 选 1。 */
   dismissPreJudge(raceId: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'dismissPreJudge' })) return;
     log.info('race', 'dismiss pre-judge requested', { raceId });
     this.orchestrator.dismissPreJudge(raceId);
   }
@@ -234,6 +248,7 @@ export class RaceManager implements RaceSessionHost {
 
   /** ✂ 剔除选手（标记式；约束与竞态处理在编排器）。 */
   eliminateRacer(raceId: string, role: RaceRole): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'eliminateRacer', role })) return;
     log.info('race', 'racer eliminated', { raceId, role });
     this.orchestrator.eliminateRacer(raceId, role);
   }
@@ -245,6 +260,7 @@ export class RaceManager implements RaceSessionHost {
 
   /** 裁判选策略前回退：清空产物重跑双规划。 */
   restartPlanning(raceId: string): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'restartPlanning' })) return;
     this.orchestrator.restartPlanning(raceId);
   }
 
@@ -629,14 +645,35 @@ export class RaceManager implements RaceSessionHost {
   }
 
   persist(groups: RaceGroup[]): void {
-    try {
-      writeJsonAtomicSync(this.storeFile, groups);
-    } catch (err) {
-      reportPersistError('race', this.storeFile, err);
-    }
+    this.repo.save(groups);
   }
 
   // ---------------------------------------------------------------- private
+
+  /** 桌面 IPC 命令准入闸：当前状态不允许时经 `race.error` 回告 UI，不再静默空操作。
+   *  判据与编排器同源（`@shared/raceMachine`，见其文件头的口径单一真源纪律），
+   *  本方法只负责把「拒绝」变成用户可见反馈并留痕；编排器内部仍按同一判据兜底。
+   *  `resume` / `cancel` 刻意不过本闸：两者幂等（已结束场次点关闭不应报错）。 */
+  private rejectIfNotAllowed(raceId: string, cmd: RaceCommand): boolean {
+    const g = this.orchestrator.get(raceId);
+    if (!g) {
+      this.emit(raceId, {
+        type: 'race.error',
+        message: L('赛马不存在或已删除', 'Race not found or already deleted'),
+      });
+      return false;
+    }
+    const verdict = raceCommandAllowed(g, cmd);
+    if (!verdict.ok) {
+      this.emit(raceId, {
+        type: 'race.error',
+        message: L('操作未执行：当前赛马状态不允许该操作', 'Action not applied: not allowed in the current race state'),
+      });
+      log.info('race', 'command rejected', { raceId, command: cmd.type, code: verdict.code });
+      return false;
+    }
+    return true;
+  }
 
   /** 把指定赛马的 Builder 会话挂到其宿主对话变更台账。 */
   private linkBuilderToHost(raceId: string): void {
@@ -667,88 +704,11 @@ export class RaceManager implements RaceSessionHost {
     if (cleared) log.info('race', 'cleared background-drain marks on race finish', { raceId, cleared });
   }
 
-  private get storeFile(): string {
-    return join(app.getPath('userData'), 'races.json');
-  }
-
-  /** 存量 races.json 的角色引擎迁移（幂等）：退役 id `omp-rpc` → `omp`（2026-10-21 正名）。
-   *  不迁移有两个后果：spawnRole → SessionManager.buildAdapter 抛「未知引擎」；
-   *  更隐蔽的是 `readOnlyMode(旧 id)` 仍报 planMode=true，而会话已随 sessions.json
-   *  迁移为无 plan 轴的 omp —— 只读角色既不进 plan 也不挂 READONLY_GUARD。
-   *  非法/未知引擎回落该角色默认引擎并留痕（不猜、不静默跑错引擎）。 */
-  private normalizePersistedRoles(roles: RaceGroup['roles']): RaceGroup['roles'] {
-    if (!roles || typeof roles !== 'object') return roles;
-    let changed = false;
-    const out: Record<string, RaceRoleConfig | undefined> = { ...roles };
-    for (const [role, cfg] of Object.entries(out)) {
-      if (!cfg || typeof cfg !== 'object') continue;
-      const engine = (cfg as { engine?: unknown }).engine;
-      if (engine === LEGACY_ENGINE_ID_OMP_RPC) {
-        out[role] = { ...cfg, engine: 'omp' };
-        changed = true;
-        log.info('race', 'legacy role engine migrated: omp-rpc -> omp', { role, phase: 'load' });
-        continue;
-      }
-      if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
-        // 回落 settings 中该角色的默认引擎；配置面本身也可能带着旧值/脏值
-        // （set() 通道不跑 migrate），逐层校验后再用，最终兜底 codex。
-        const configured = this.settings.get().race?.roles?.[role]?.engine as string | undefined;
-        const fallback: EngineId =
-          configured === LEGACY_ENGINE_ID_OMP_RPC
-            ? 'omp'
-            : configured && Object.hasOwn(ENGINE_LABELS, configured)
-              ? (configured as EngineId)
-              : 'codex';
-        out[role] = { ...cfg, engine: fallback };
-        changed = true;
-        log.warn('race', 'unknown role engine in races.json, falling back to default', {
-          role,
-          engine: typeof engine === 'string' ? engine : typeof engine,
-          fallback,
-          phase: 'load',
-        });
-      }
-    }
-    if (changed) this.rolesMigrated = true;
-    return (changed ? out : roles) as RaceGroup['roles'];
-  }
-
-  private loadPersisted(): RaceGroup[] {
-    try {
-      if (!existsSync(this.storeFile)) return [];
-      const groups = JSON.parse(readFileSync(this.storeFile, 'utf8')) as RaceGroup[];
-      // 赛马寄生于宿主对话：无宿主（旧数据）或宿主已删 → 收敛为已结束；
-      // judging 纯等待态原样恢复；其余回合进行中被打断 → 标记
-      // interrupted，由用户在赛马视图点「继续赛马」重跑（不自动）。
-      const alive = new Set(this.sessions.list().map((s) => s.id));
-      return groups.map((raw) => {
-        const normalizedRoles = this.normalizePersistedRoles(raw.roles);
-        const g = normalizedRoles === raw.roles ? raw : { ...raw, roles: normalizedRoles };
-        if (g.stage === 'done') return g;
-        // 宿主已删/无宿主 → 收敛为已结束。这是 finish() 之外的**第五个终局写入点**
-        // （绕过编排器），必须一并盖 outcome，否则收敛场次会落进 raceOutcome 的
-        // 回落分支灰区（delivered=undefined 既不交付也不算待处理，双端静默）。
-        if (!g.parentSessionId || !alive.has(g.parentSessionId)) return { ...g, stage: 'done' as const, outcome: 'aborted' as const };
-        // AI 初审在飞（未收场、无推荐、未采纳）不是纯等待用户 —— 进程重启
-        // 时评审链已死，必须按中断恢复（resume 会重跑 runPreJudge），否则
-        // 永远定格在「初审评审中」且无恢复入口（2026-09-11 死锁事故）。
-        const preJudgeInflight =
-          g.stage === 'judging' &&
-          !!g.preJudgeMode &&
-          g.preJudgeMode !== 'off' &&
-          g.preJudgeMode !== 'designate' &&
-          !g.adopt &&
-          !g.preJudgeRecommendation &&
-          !g.preJudgeSettled;
-        const waitingUser =
-          g.stage === 'judging' &&
-          !preJudgeInflight &&
-          (!g.adopt || (!!g.finalPlan && g.annotations.length < g.finalPlanVersion));
-        return { ...g, interrupted: !waitingUser };
-      });
-    } catch (err) {
-      log.error('race', 'load races.json failed', undefined, err);
-      return [];
-    }
+  /** 载入期遇到未知/非法引擎 id 时该角色的回落引擎：settings 里配置的默认 → 兜底 codex。
+   *  配置面本身也可能带着旧值/脏值（set() 通道不跑 migrate），逐层校验后再用。 */
+  private defaultEngineFor(role: string): EngineId {
+    const configured = this.settings.get().race?.roles?.[role]?.engine as string | undefined;
+    if (configured === LEGACY_ENGINE_ID_OMP_RPC) return 'omp';
+    return configured && Object.hasOwn(ENGINE_LABELS, configured) ? (configured as EngineId) : 'codex';
   }
 }

@@ -24,6 +24,7 @@ import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
+import { SCHEMA_VERSION } from './schemaVersion';
 
 // 顺序即「全新安装的默认展示序」（engineOrder = [...ENGINE_IDS]）→ 必须与
 // `EngineIcon.tsx` 的 DEFAULT_ENGINE_ORDER 及 i18n 的 engineHint 序号（第N引擎）
@@ -1502,9 +1503,11 @@ export class SettingsStore {
   private persist(settings: AppSettings): void {
     mkdirSync(this.dir, { recursive: true });
     // 落盘投影剥离身份字段（权威源在 remote-identity.json）；内存快照不受影响。
-    const disk = settings.remote
-      ? { ...settings, remote: { ...settings.remote, hostId: '', hostSecretEncrypted: '', devices: [] as RemoteDeviceRecord[] } }
-      : settings;
+    // schemaVersion 必须随每次落盘写回：AppSettings 内存对象没有该字段，若这里
+    // 不补，启动迁移写下的版本标记会被第一次 set() 抹掉 → 下次启动又被当 v0 重迁。
+    const disk: AppSettings & { schemaVersion: number } = settings.remote
+      ? { ...settings, schemaVersion: SCHEMA_VERSION, remote: { ...settings.remote, hostId: '', hostSecretEncrypted: '', devices: [] as RemoteDeviceRecord[] } }
+      : { ...settings, schemaVersion: SCHEMA_VERSION };
     try {
       writeJsonAtomicSync(this.file, disk);
     } catch (err) {

@@ -239,6 +239,13 @@ const REPEAT_DENYLIST = [
   // 对 repairing 分别给出 auditing / auditing / building 三种答案）
   'stageRank',
   'stageIndex',
+  'raceStageRank',
+  'raceCircuitRank',
+  // 流渲染管线纯逻辑（真源 @shared/streamItems；端内只许 re-export，禁止再实现）
+  'buildRenderItems',
+  'streamItemKey',
+  'streamItemEqual',
+  'renderItemEqual',
 ];
 
 /**

@@ -108,9 +108,11 @@ import type { SessionManager } from '../engine/SessionManager';
 import { sharesWorktree, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import type { RaceManager } from '../race/RaceManager';
-import { isRaceActive, raceOutcome, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
+import { isRaceActive, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RaceGroup, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
+import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import type { CronService } from '../cron/CronService';
 import { normalizeCronHandover } from '../cron/cronHandover';
+import { sanitizeCronAgentPreset } from '../cron/CronService';
 import { actCronRail, attachCronRail } from '../cron/rail';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
@@ -1627,6 +1629,13 @@ export class RpcHandler {
     return {};
   }
 
+  /** 赛马命令准入：与编排器同一口径（`@shared/raceMachine`），不满足回 4009 `race_invalid_state`。
+   *  严禁在本类再内联 `group.stage !== '…'` 之类的状态判据（桌面能放行、手机却报无效状态的分叉根源）。 */
+  private assertRaceCommand(group: RaceGroup, cmd: RaceCommand): void {
+    const verdict = raceCommandAllowed(group, cmd);
+    if (!verdict.ok) throw new RemoteError(4009, verdict.code);
+  }
+
   /** race.adopt — 手机端裁判决策：选定采纳策略（+可选评语）→ 裁判出最终方案。
    *  状态门槛与桌面 JudgePanel 入口一致（judging 且未采纳），不满足按无效状态拒绝。 */
   private raceAdopt(params: Record<string, unknown>): RemoteRaceGroup {
@@ -1635,7 +1644,7 @@ export class RpcHandler {
     if (typeof raw !== 'string' || !RACE_ADOPT_STRATEGIES.includes(raw as RaceAdoptStrategy)) {
       throw new RemoteError(-32602, 'invalid_params: strategy');
     }
-    if (group.stage !== 'judging' || group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'adopt' });
     const comment = params.comment === undefined ? undefined : str(params.comment, 'comment', 4000).trim() || undefined;
     race.adopt(group.id, raw as RaceAdoptStrategy, comment);
     return toRemoteRaceGroup(group, this.deps.sessions);
@@ -1646,7 +1655,7 @@ export class RpcHandler {
     const { race, group } = this.requireRace(params.raceId);
     const annotation = str(params.annotation, 'annotation', 8000).trim();
     if (!annotation) throw new RemoteError(-32602, 'invalid_params: annotation');
-    if (group.stage !== 'judging' || !group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'revise' });
     race.revise(group.id, annotation);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1654,7 +1663,7 @@ export class RpcHandler {
   /** race.finalize — 定稿当前最终方案 → 进入 Builder 执行。 */
   private raceFinalize(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    if (group.stage !== 'judging' || !group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'finalize' });
     race.finalize(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1690,9 +1699,7 @@ export class RpcHandler {
    *  可在终态事后放行，「用户中止」不得被标成人工放行。 */
   private raceOverrideAudit(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    if (!group.audit || group.audit.passed || group.delivered) throw new RemoteError(4009, 'race_invalid_state');
-    const outcome = raceOutcome(group);
-    if (outcome !== undefined && outcome !== 'undelivered') throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'overrideAudit' });
     race.overrideAudit(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1704,11 +1711,7 @@ export class RpcHandler {
     const role = params.role;
     if (typeof role !== 'string' || !(RACER_ROLES as readonly string[]).includes(role)) throw new RemoteError(-32602, 'invalid_params: role');
     const racer = role as RacerRole;
-    const window = group.stage === 'planning' || group.stage === 'rebuttal' || (group.stage === 'judging' && !group.adopt);
-    const remaining = RACER_ROLES.filter((r) => group.roles[r] && !group.eliminated?.includes(r));
-    if (!window || !group.roles[racer] || group.eliminated?.includes(racer) || remaining.length <= 2) {
-      throw new RemoteError(4009, 'race_invalid_state');
-    }
+    this.assertRaceCommand(group, { type: 'eliminateRacer', role: racer });
     race.eliminateRacer(group.id, racer);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1718,7 +1721,7 @@ export class RpcHandler {
     const { race, group } = this.requireRace(params.raceId);
     const role = params.role;
     if (typeof role !== 'string' || !(RACER_ROLES as readonly string[]).includes(role)) throw new RemoteError(-32602, 'invalid_params: role');
-    if (group.stage !== 'planning' && group.stage !== 'rebuttal') throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'retryRacer', role: role as RacerRole });
     race.retryRacer(group.id, role as RacerRole);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1726,7 +1729,7 @@ export class RpcHandler {
   /** race.acceptPreJudge — 采纳 AI 初审推荐（等同用推荐策略 adopt）。 */
   private raceAcceptPreJudge(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    if (group.stage !== 'judging' || !group.preJudgeRecommendation || group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'acceptPreJudge' });
     race.acceptPreJudge(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1734,7 +1737,7 @@ export class RpcHandler {
   /** race.dismissPreJudge — 忽略 AI 初审推荐，回到纯人工选择。 */
   private raceDismissPreJudge(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    if (group.stage !== 'judging' || group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'dismissPreJudge' });
     race.dismissPreJudge(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1748,10 +1751,7 @@ export class RpcHandler {
     if (typeof role !== 'string' || !(RACE_ROLES as readonly string[]).includes(role)) {
       throw new RemoteError(-32602, 'invalid_params: role');
     }
-    if (group.stage === 'done') throw new RemoteError(4009, 'race_invalid_state');
-    if (role !== 'judge' && (!group.roles[role as RaceRole] || group.eliminated?.includes(role as RacerRole))) {
-      throw new RemoteError(4009, 'race_invalid_state');
-    }
+    this.assertRaceCommand(group, { type: 'updateRole', role: role as RaceRole });
     const raw = params.cfg && typeof params.cfg === 'object' ? (params.cfg as Record<string, unknown>) : {};
     const prev = group.roles[role as RaceRole];
     const engine = typeof raw.engine === 'string' && raw.engine.trim() ? coerceEngineId(raw.engine) : prev?.engine;
@@ -1766,8 +1766,7 @@ export class RpcHandler {
    *  （窗口与编排器一致：planning/rebuttal/judging 且未采纳未出方案）。 */
   private raceRestartPlanning(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    const window = group.stage === 'planning' || group.stage === 'rebuttal' || group.stage === 'judging';
-    if (!window || group.adopt || group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'restartPlanning' });
     race.restartPlanning(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1775,7 +1774,7 @@ export class RpcHandler {
   /** race.rerunJudge — 按既定采纳策略让裁判重新出方案（全新裁判会话白纸重出，v+1 覆盖）。 */
   private raceRerunJudge(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    if (group.stage !== 'judging' || !group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'rerunJudge' });
     race.rerunJudge(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1783,7 +1782,7 @@ export class RpcHandler {
   /** race.revokeAdopt — 撤回采纳决策，回到「选择采纳策略」关口重选（仅裁判尚未出方案时）。 */
   private raceRevokeAdopt(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    if (group.stage !== 'judging' || !group.adopt || group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    this.assertRaceCommand(group, { type: 'revokeAdopt' });
     race.revokeAdopt(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }

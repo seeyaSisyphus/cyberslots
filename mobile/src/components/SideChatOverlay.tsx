@@ -24,6 +24,8 @@ import { RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, client, fetchOlderPage, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { DocumentDraftRow, HiddenAttachmentInput, ImageDraftRow } from './AttachmentDraftRow';
 import { Lightbox } from './Lightbox';
+import { ApprovalCard } from './ApprovalCard';
+import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
@@ -234,6 +236,42 @@ export default function SideChatOverlay({
   useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' });
   // 删除确认弹层打开时，系统返回键先关确认层。
   useBackIntercept(showDeleteConfirm, () => setShowDeleteConfirm(false), { modal: 'sidechat-delete-confirm' });
+  // ── 审批/提问应答卡（与 SessionPage 同源）：SideChat 对 none 隔离组引擎
+  //    （claude/dsh/omp）仍可能触发工具审批，不能像旧实现那样把记录行直接藏掉。 ──
+  const approvals = useRemoteStore((s) => s.approvals);
+  const sessionApprovals = useMemo(
+    () => approvals.filter((a) => a.sessionId === sessionId).sort((a, b) => a.createdAt - b.createdAt),
+    [approvals, sessionId],
+  );
+  const [approvalId, setApprovalId] = useState<string | null>(null);
+  const currentApproval = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
+  const [showApproval, setShowApproval] = useState(false);
+  useBackIntercept(showApproval && !!currentApproval, () => setShowApproval(false), { modal: 'approval' });
+  const seenApprovalIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const head = sessionApprovals[0];
+    if (!head || seenApprovalIdsRef.current.has(head.requestId)) return;
+    seenApprovalIdsRef.current.add(head.requestId);
+    setApprovalId(head.requestId);
+    setShowApproval(true);
+  }, [sessionApprovals]);
+  const openApprovalFor = useCallback(
+    (requestId?: string): void => {
+      const hit = requestId ? sessionApprovals.find((a) => a.requestId === requestId) : sessionApprovals[0];
+      if (!hit) return;
+      setApprovalId(hit.requestId);
+      setShowApproval(true);
+    },
+    [sessionApprovals],
+  );
+  const respondApproval = useCallback(
+    (optionId: string | string[] | null, note?: string): Promise<unknown> => {
+      const req = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
+      if (!req) return Promise.resolve();
+      return client.call('approval.respond', { sessionId: req.sessionId, requestId: req.requestId, optionId, note });
+    },
+    [sessionApprovals, approvalId],
+  );
 
   // ── 挂载：清该分支 id 的 stream/dispatching 残留（上次打开期间的回合收尾推送
   //    可能在后台/断线窗口丢失，只清这一个 id），再拉尾部窗口 + runtime。
@@ -746,15 +784,9 @@ export default function SideChatOverlay({
     [shown, taskRunSettled, runtime?.goal?.status, runtime?.retry, msgWindow.gap],
   );
   const turnTexts = useTurnTexts(messages);
-  // 审批/提问链路未对手机分支开放（只读护栏）：与旧实现同口径隐藏这两类记录行，
-  // 避免共享 StreamItemNode 后渲染成「可点但无审批面板」的死路 UI。
-  const visibleItems = useMemo(
-    () =>
-      items.filter(
-        (it) => !(it.type === 'msg' && (it.msg.kind === 'permission' || it.msg.kind === 'ask_user')),
-      ),
-    [items],
-  );
+  // 审批/提问记录行不再过滤：none 隔离组引擎（claude/dsh/omp）的分支仍可能
+  // 触发工具审批，记录行点击走 onOpenApproval 打开 ApprovalCard（P2-3）。
+  const visibleItems = items;
   // 单回合过程指标与费用（与 SessionPage 共用同一实现）：分支 sessionId 就绪后才发 RPC。
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
   const turnCosts = useTurnCosts(sessionId || undefined, messages);
@@ -776,11 +808,12 @@ export default function SideChatOverlay({
       turnCosts,
       onToast: toast,
       onCopyUserPrompt: handleCopy,
+      onOpenApproval: openApprovalFor,
       hideUndo: true,
       busy,
       userPreviews,
     }),
-    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, busy, userPreviews],
+    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, userPreviews],
   );
   // 键盘避让：整屏浮层根节点按系统输入法占高让出底部空间（resizes-content 生效时恒 0，零介入），
   // 让列尾 shrink-0 的 composer 抬到键盘上方；不依赖内核是否自动平移可视视口。
@@ -1168,6 +1201,21 @@ export default function SideChatOverlay({
           </div>
         </div>
       </div>
+      {/* 审批/提问应答卡：与 SessionPage 同源；分支对 none 隔离组引擎仍可能触发审批 */}
+      <Sheet open={showApproval && !!currentApproval} onClose={() => setShowApproval(false)}>
+        {currentApproval && (
+          <ApprovalCard
+            key={currentApproval.requestId}
+            card={currentApproval}
+            showSession={false}
+            onSnooze={() => setShowApproval(false)}
+            onClose={() => void respondApproval(null)}
+            onDone={() => {
+              /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */
+            }}
+          />
+        )}
+      </Sheet>
       {/* 删除确认：应用内自定义弹层（不用系统原生 confirm/alert） */}
       {showDeleteConfirm && (
         <div

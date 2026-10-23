@@ -20,6 +20,12 @@
  *
  * 迁移是**纯函数**：`(data, fromVersion) => data'`，不碰磁盘。落盘与备份由调用方
  * （`runMigrations`）统一处理，于是迁移逻辑本身可以在单测里逐代回放验证。
+ *
+ * **顶层为数组的文件**（`sessions.json` / `cron-tasks.json` / `races.json`）没有字段位
+ * 可以写 `schemaVersion`，代次只能旁路记录在数据目录的 sidecar `.schema-versions.json`
+ * 里（形如 `{ "sessions.json": 1 }`）。这类文件迁移后与原文做**深比较**：内容没变就
+ * 一个字节都不写 —— 否则每次启动都会把几 MB 的会话文件备份 + 重写一遍，启动期崩溃
+ * 就多一个文件被截断的窗口。
  */
 
 /** 当前持久化代次。**改这个数字必须同时新增一个迁移函数**（见 MIGRATIONS）。 */
@@ -208,12 +214,79 @@ export function migrateJsonFile(
  */
 export const VERSIONED_FILES = ['settings.json', 'sessions.json', 'cron-tasks.json', 'races.json'] as const;
 
+/**
+ * 数组型持久化文件的代次 sidecar（数据目录下）。
+ *
+ * 顶层是数组的 JSON 没有字段位可写 `schemaVersion`，代次只能旁路记录：文件形如
+ * `{ "sessions.json": 1 }`，只记数组文件，对象文件的版本号仍写在文件自身。
+ * 不存在 / 损坏 / 形状不对一律按空表处理（等价于全部 v0），**不报错、不阻断启动**。
+ */
+export const SCHEMA_SIDECAR_FILE = '.schema-versions.json';
+
+/** sidecar 表：文件名 → 代次。 */
+type VersionTable = Record<string, number>;
+
 /** 启动期迁移结果（逐文件）。 */
 export interface DataDirMigrationReport {
-  /** 实际发生迁移的文件（空 = 全部已是当前代）。 */
+  /**
+   * 实际发生**数据文件写盘**的文件（空 = 没有任何数据文件被改写）。
+   *
+   * 数组文件的代次推进只落 sidecar、数据文件内容未变时**不**计入这里：那没有产生
+   * 任何备份或字节改动，报成「已迁移」会让日志里的备份清单对不上。
+   */
   migrated: Array<{ file: string; from: number; to: number; backup?: string; applied: string[] }>;
-  /** 解析失败/代次过高的文件（**未改动**，由各存储按既有损坏流程处理）。 */
+  /** 解析失败 / 代次过高的文件（**未改动**，由各存储按既有损坏流程处理）；sidecar 写失败也记在这里。 */
   failed: Array<{ file: string; reason: string }>;
+}
+
+/** 读 sidecar：不存在 / 损坏 / 形状不对一律返回空表（不报错、不阻断启动）。 */
+function readSidecarVersions(
+  dir: string,
+  io: { read: (f: string) => string; exists: (f: string) => boolean; join: (dir: string, name: string) => string },
+): VersionTable {
+  const file = io.join(dir, SCHEMA_SIDECAR_FILE);
+  if (!io.exists(file)) return {};
+  try {
+    const parsed: unknown = JSON.parse(io.read(file).replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const table: VersionTable = {};
+    for (const [name, raw] of Object.entries(parsed as Record<string, unknown>)) {
+      // 非法代次（字符串 / 负数 / 小数）当作没记过：与 readVersion 同口径回落 v0。
+      if (typeof raw === 'number' && Number.isInteger(raw) && raw >= LEGACY_VERSION) table[name] = raw;
+    }
+    return table;
+  } catch {
+    return {};
+  }
+}
+
+/** 两张 sidecar 表是否等价 —— 决定「有没有变化」，无变化就不写盘。 */
+function sameVersionTable(a: VersionTable, b: VersionTable): boolean {
+  const keys = Object.keys(a);
+  if (keys.length !== Object.keys(b).length) return false;
+  return keys.every((k) => a[k] === b[k]);
+}
+
+/**
+ * JSON 值深比较（键序无关）。
+ *
+ * 解析产物只含 JSON 标量 / 数组 / 对象，所以不需要通用深比较库；也**不能**用
+ * `JSON.stringify` 对比 —— 键序、空白、数字写法都会让「内容其实没变」误判成变了，
+ * 那样数组文件又会被无意义重写。
+ */
+function deepEqualJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((v, i) => deepEqualJson(v, b[i]));
+  }
+  if (typeof a !== 'object' || typeof b !== 'object') return false;
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const keys = Object.keys(ao);
+  if (keys.length !== Object.keys(bo).length) return false;
+  return keys.every((k) => Object.prototype.hasOwnProperty.call(bo, k) && deepEqualJson(ao[k], bo[k]));
 }
 
 /**
@@ -221,6 +294,11 @@ export interface DataDirMigrationReport {
  *
  * 调用时机在 `app.setPath('userData', …)` 之后、各存储读取之前 —— 迁移必须先于
  * 任何读取，否则存储读到的是未迁移的旧结构（正是本模块要消灭的静默误读）。
+ *
+ * 顶层是**对象**的文件：沿用 `migrateJsonFile` 的「备份 + 写新文件」路径。
+ * 顶层是**数组**的文件：代次从 sidecar 读，迁移结果与原文深比较，内容没变就
+ * **一个字节都不写**（不备份、不重写），只把代次推进记进 sidecar；内容真的变了
+ * 才备份 + 写。这样每次启动不再对几 MB 的 `sessions.json` 做无意义重写。
  *
  * 失败**不阻断启动**：单个文件解析失败或代次过高时记入 `failed` 原样跳过，交给
  * 各存储既有的「留证 + 回退默认」流程处理。理由：迁移是提升数据质量的旁路，
@@ -238,15 +316,102 @@ export function migrateDataDirSchemas(
   target = SCHEMA_VERSION,
 ): DataDirMigrationReport {
   const report: DataDirMigrationReport = { migrated: [], failed: [] };
+  // 数组分支直接走 planMigrations（不经 runMigrations），这里必须补同一道迁移表
+  // 完整性闸口 —— 否则「缺一代」时对象文件会 failed、数组文件却会静默跳过缺代。
+  const tableErrors = validateMigrations(target);
+  if (tableErrors.length) {
+    report.failed.push({ file: 'schemaVersion', reason: `迁移表不完整：${tableErrors.join('；')}` });
+    return report;
+  }
+  // 数组文件的代次只在 sidecar 里。缺失/损坏 → 空表（全部按 v0 起算），不报错。
+  const sidecar = readSidecarVersions(dir, io);
+  const nextSidecar: VersionTable = { ...sidecar };
+
   for (const name of VERSIONED_FILES) {
     const file = io.join(dir, name);
+    if (!io.exists(file)) continue;
+
+    let raw: string;
     try {
-      const r = migrateJsonFile(file, io, target);
-      if (r.migrated) {
-        report.migrated.push({ file: name, from: r.from, to: r.to, backup: r.backup, applied: r.applied });
-      }
+      raw = io.read(file);
     } catch (err) {
       report.failed.push({ file: name, reason: (err as Error).message });
+      continue;
+    }
+
+    let parsed: unknown;
+    try {
+      // 剥 BOM：外部工具（PowerShell 等）重写过的文件会带 UTF-8 BOM，JSON.parse 会
+      // 直接抛错。既有的 settings.ts 加载路径已剥，迁移若漏剥就会把正常文件误判成
+      // 损坏 → 用户数据回退默认值。
+      parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    } catch (err) {
+      // 与 migrateJsonFile 同口径：损坏文件的处置（留证 + 回退默认）由各存储负责，
+      // 这里原样保留文件并如实上报，绝不覆盖。
+      report.failed.push({ file: name, reason: `无法解析 ${file}：${(err as Error).message}` });
+      continue;
+    }
+
+    if (!Array.isArray(parsed)) {
+      // 顶层是对象：版本号写在文件自身，保持既有迁移路径（含备份与不写盘判定）。
+      try {
+        const r = migrateJsonFile(file, io, target);
+        if (r.migrated) {
+          report.migrated.push({ file: name, from: r.from, to: r.to, backup: r.backup, applied: r.applied });
+        }
+      } catch (err) {
+        report.failed.push({ file: name, reason: (err as Error).message });
+      }
+      continue;
+    }
+
+    // 顶层是数组：文件里没有字段位可写版本号，代次从 sidecar 取（缺省 v0）。
+    const from = sidecar[name] ?? LEGACY_VERSION;
+    if (from > target) {
+      // 与 runMigrations 同口径：版本过高拒绝处理，而不是按新语义尽力解读。
+      report.failed.push({
+        file: name,
+        reason:
+          `数据版本 v${from} 高于本程序支持的 v${target}（是否用旧版打开了新版数据？）。` +
+          '已拒绝加载以免损坏数据。',
+      });
+      continue;
+    }
+
+    try {
+      let cur: unknown = parsed;
+      const applied = planMigrations(from, target);
+      for (const step of applied) cur = step.migrate(cur);
+
+      // ★ 内容没变就一个字节都不写。数组文件通常很大（sessions.json 实测数 MB），
+      // 每次启动备份 + 重写既无意义，又给启动期多开一个「写一半崩了」的截断窗口。
+      if (!deepEqualJson(cur, parsed)) {
+        const backup = `${file}.v${from}.bak`;
+        // 备份先于写：写失败时旧数据仍在（备份是回退路径，不是事后补救）。
+        io.copy(file, backup);
+        io.write(file, JSON.stringify(cur, null, 2) + '\n');
+        report.migrated.push({
+          file: name,
+          from,
+          to: target,
+          backup,
+          applied: applied.map((m) => `v${m.from}→v${m.from + 1}: ${m.description}`),
+        });
+      }
+      // 无论是否写了数据文件，代次都要推进到 target（仅内存，最后统一落一次 sidecar）。
+      nextSidecar[name] = target;
+    } catch (err) {
+      report.failed.push({ file: name, reason: (err as Error).message });
+    }
+  }
+
+  // sidecar 只在真有变化时写一次：已对齐的文件不会让它每次启动都被重写。
+  // 写失败只上报，不阻断其它文件（迁移是旁路，不是单点）。
+  if (!sameVersionTable(sidecar, nextSidecar)) {
+    try {
+      io.write(io.join(dir, SCHEMA_SIDECAR_FILE), JSON.stringify(nextSidecar, null, 2) + '\n');
+    } catch (err) {
+      report.failed.push({ file: SCHEMA_SIDECAR_FILE, reason: (err as Error).message });
     }
   }
   return report;

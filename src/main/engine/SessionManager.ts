@@ -36,6 +36,7 @@ import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPre
 import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { stripSelectionEnvelope } from '@shared/selectionChips';
 import { SIDECHAT_GUARD, sidechatIsolation } from '@shared/sidechat';
@@ -910,6 +911,12 @@ export class SessionManager {
     this.changes.onShadowRecovered = (root) => this.shadowGuard.clearRefusal(root);
   }
 
+  /** 生命周期策略唯一入口：按 raceId/sidechat 改变语义的判断一律经此，禁止内联散落。
+   *  语义见 `@shared/sessionPolicy`；赛马业务（结果卡/家族写入/用量归并计算）不走这里。 */
+  private policyOf(meta: Pick<SessionMeta, 'raceId' | 'sidechat'>): SessionPolicy {
+    return sessionPolicyFor(meta);
+  }
+
   /** 共享 server 引擎的全局子代理配置接线（组合根调用一次，早于任何 spawn）。
    *  host 每次 spawn/PATCH 现取配置，不持有「打开设置页那一刻」的旧快照。
    *  放在组合根而非构造函数：单测以 `{}` 桩替 host，构造期触达会崩。 */
@@ -1749,7 +1756,7 @@ export class SessionManager {
 
   private retryEnabledFor(s: LiveSession): boolean {
     if (!this.settings.get().errorRetry.enabled) return false;
-    if (s.meta.raceId) return false;
+    if (!this.policyOf(s.meta).retryable) return false;
     if (s.meta.archived) return false;
     return true;
   }
@@ -1927,7 +1934,7 @@ export class SessionManager {
       this.cancelTurnRetry(sessionId, 'closed', false);
       return;
     }
-    if (s.meta.raceId || s.meta.archived) {
+    if (!this.policyOf(s.meta).retryable || s.meta.archived) {
       this.cancelTurnRetry(sessionId, 'superseded');
       return;
     }
@@ -3049,7 +3056,7 @@ export class SessionManager {
     if (!s.adapter || s.starting) return false;
     if (s.meta.status !== 'idle') return false;
     const id = s.meta.id;
-    if (s.meta.raceId || s.meta.sidechat) return false;
+    if (!this.policyOf(s.meta).suspendable) return false;
     if (this.dispatchingCount.has(id)) return false;
     if (this.pendingDispatchAborts.has(id)) return false;
     if (this.steerEcho.hasPending(id)) return false;
@@ -3158,7 +3165,7 @@ export class SessionManager {
     // 而它们的进程本就不该为配置变更被杀 —— 留给自身生命周期自然读新配置。
     for (const [id, s] of this.sessions) {
       if (s.meta.engine !== engine) continue;
-      if (s.meta.raceId || s.meta.sidechat) continue;
+      if (!this.policyOf(s.meta).suspendable) continue;
       if (onlySessionId && id !== onlySessionId) continue;
       set.add(id);
     }
@@ -4908,8 +4915,8 @@ export class SessionManager {
     let linked = 0;
     for (const s of this.sessions.values()) {
       const raceId = s.meta.raceId;
-      if (!raceId || s.meta.parentId) continue;
-      const hostSessionId = hostOfRace(raceId);
+      if (!this.policyOf(s.meta).familyLinked || s.meta.parentId) continue;
+      const hostSessionId = hostOfRace(raceId!);
       // 宿主缺失（总控台直发 / 宿主已删）→ 不挂家族边，保持原行为。
       if (!hostSessionId || !this.sessions.has(hostSessionId)) continue;
       s.meta.parentId = hostSessionId;
@@ -6081,7 +6088,7 @@ export class SessionManager {
     // 归档页又不按 raceId 过滤 → 用户能接着把它删掉 → 编排器 runTurn 等不到
     // turn.ended 而永久悬挂（仅 race.cancel 可解）。渲染层入口已不显示该会话，
     // 这里防的是 RPC/新入口绕过。角色会话随其赛马收官自然结束，不需归档。
-    if (archived && s.meta.raceId) {
+    if (archived && !this.policyOf(s.meta).archivable) {
       throw new Error(L('赛马角色会话不可归档（随赛马收官自动结束）', 'Race role sessions cannot be archived (they end with the race)'));
     }
     // 执行中/审批挂起中不可归档：`awaiting` 尤其关键 —— 它表示引擎正等用户
@@ -6941,7 +6948,7 @@ export class SessionManager {
     const s = this.require(req.sessionId);
     if (s.meta.chatMode !== 'work') throw new Error(L('纯聊天会话不能迁移到隔离区', 'Chat sessions cannot migrate to an isolated worktree'));
     if (s.meta.worktree) throw new Error(L('本会话已是隔离会话', 'This session is already isolated'));
-    if (s.meta.raceId) throw new Error(L('赛马角色会话不支持隔离迁移', 'Race role sessions cannot migrate to an isolated worktree'));
+    if (!this.policyOf(s.meta).worktreeMigratable) throw new Error(L('赛马角色会话不支持隔离迁移', 'Race role sessions cannot migrate to an isolated worktree'));
     this.assertIdleForWorktreeOps(s, '迁移到隔离区', 'migrating to an isolated worktree');
     return this.runWorktreeOp(s, '迁移到隔离区', 'migrating to an isolated worktree', async () => {
       const roots = this.effectiveWorkspaceRoots(s.meta);
@@ -8036,7 +8043,7 @@ export class SessionManager {
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const meta = this.sessions.get(sessionId)?.meta;
-    if (!meta || meta.raceId) return out;
+    if (!meta || this.policyOf(meta).usageRollupExcluded) return out;
     const modelMap = new Map(out.byModel.map((m) => [m.model.toLowerCase(), { ...m, priced: m.unpriced !== true }]));
     const seen = new Set<string>();
     for (const roleId of this.raceRoleSessionsOf(sessionId)) {
@@ -9059,7 +9066,7 @@ export class SessionManager {
         resumeSessionId,
         quietResumeFallback,
         // 赛马角色会话无人值守：自动批准权限请求，防死锁（对齐 claude unattended）。
-        unattended: !!meta.raceId,
+        unattended: this.policyOf(meta).unattended,
         // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
         turnTimeoutMin: settings.engineTurnTimeoutMin,
       };
@@ -9123,7 +9130,7 @@ export class SessionManager {
           forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
           forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
           // 赛马角色会话无人值守（对齐 claude unattended）。
-          unattended: !!meta.raceId,
+          unattended: this.policyOf(meta).unattended,
           configOverrideArgs: [
             ...mcpOverrideArgs,
             ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, app.getPath('userData')) : []),
@@ -9163,7 +9170,7 @@ export class SessionManager {
           resumeSessionId: effectiveResumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
-          unattended: !!meta.raceId,
+          unattended: this.policyOf(meta).unattended,
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
           // opencode 引擎侧无多根概念 — 其余根目录经会话级
@@ -9209,7 +9216,7 @@ export class SessionManager {
           resumeSessionId: effectiveResumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
-          unattended: !!meta.raceId,
+          unattended: this.policyOf(meta).unattended,
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
@@ -9262,7 +9269,7 @@ export class SessionManager {
           // 其余工作区根走 omp 原生 multi-root（spawn 级 `--add-dir`，与旧 omp 同）。
           extraDirs: extraRoots,
           // 赛马角色会话无人值守（审批/提问自动应答，对齐 claude/旧 omp）。
-          unattended: !!meta.raceId,
+          unattended: this.policyOf(meta).unattended,
           // `--config` overlay：goal 续跑（必需）+ 子代理模型覆盖（T2）—— 见该方法注释。
           configFiles: this.ompConfigFiles(meta),
           hostMcpServers: hostMcpServers.length ? hostMcpServers : undefined,
@@ -9322,7 +9329,7 @@ export class SessionManager {
           quietResumeFallback,
           extraDirs: extraRoots,
           // 赛马角色会话（meta.raceId）无人值守：自动放行权限/计划审批，防死锁。
-          unattended: !!meta.raceId,
+          unattended: this.policyOf(meta).unattended,
             // 子代理角色（全局会话覆盖后的最终态）；空数组/undefined = 完全不下发。
             subagentRoles: this.resolveSubagentDefs(meta),
             // 引擎内置代理的引擎侧开关（进程级 env；空 = 照引擎原样，不注入任何变量）。

@@ -170,6 +170,7 @@ describe('RaceStatusPill · 色调/标题/操作', () => {
     expect(pillToneForRace(race, 'boom')).toBe('error');
     expect(pillTitleKeyForRace(race, 'boom')).toBe('raceStatusError');
     expect(pillActionKeyForRace(race, 'error')).toBe('raceStatusActionError');
+    expect(pillShortActionKeyForRace(race, 'error')).toBe('raceStatusGoError');
   });
 
   it('interrupted 优先于待决策', () => {

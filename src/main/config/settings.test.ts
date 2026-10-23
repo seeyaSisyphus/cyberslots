@@ -15,6 +15,7 @@ vi.mock('electron', () => ({
 }));
 
 import { SettingsStore } from './settings';
+import { SCHEMA_VERSION } from './schemaVersion';
 
 const dirs: string[] = [];
 
@@ -637,5 +638,15 @@ describe('claudeSkillProposals 消毒', () => {
     const store = storeWith(undefined);
     expect(store.set({ claudeSkillProposals: true }).claudeSkillProposals).toBe(true);
     expect(store.set({ claudeSkillProposals: 'yes' as never }).claudeSkillProposals).toBe(false);
+  });
+});
+
+describe('持久化版本标记', () => {
+  it('set() 落盘保留 schemaVersion（不被内存投影抹掉）', () => {
+    const dir = rawDir({ theme: 'dark' });
+    const store = new SettingsStore(dir);
+    store.set({ closeBehavior: 'tray' });
+    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { schemaVersion?: number };
+    expect(disk.schemaVersion).toBe(SCHEMA_VERSION);
   });
 });

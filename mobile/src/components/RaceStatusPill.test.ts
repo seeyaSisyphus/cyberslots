@@ -83,8 +83,14 @@ describe('MobileRaceStatusPill · tone / title', () => {
   it('interrupted / awaitingDecision / awaitingFinalize → attention', () => {
     expect(mobileRaceTone(makeRace({ interrupted: true }))).toBe('attention');
     expect(mobileRaceTitleKey(makeRace({ interrupted: true }))).toBe('racePillInterrupted');
+    expect(mobileRaceTone(makeRace({ stage: 'judging', awaitingDecision: true }))).toBe('attention');
     expect(mobileRaceTitleKey(makeRace({ stage: 'judging', awaitingDecision: true }))).toBe('racePillDecision');
-    expect(mobileRaceTitleKey(makeRace({ stage: 'judging', hasFinalPlan: true, awaitingFinalize: true }))).toBe('racePillFinalize');
+    expect(mobileRaceTone(makeRace({ stage: 'judging', hasFinalPlan: true, awaitingFinalize: true }))).toBe(
+      'attention',
+    );
+    expect(mobileRaceTitleKey(makeRace({ stage: 'judging', hasFinalPlan: true, awaitingFinalize: true }))).toBe(
+      'racePillFinalize',
+    );
   });
 
   it('普通运行态', () => {

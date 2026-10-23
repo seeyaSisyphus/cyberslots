@@ -1879,12 +1879,20 @@ export class RemoteService {
       // 列表，而它们的活动会翻转全量数组的相对位置，顺序一变签名就变（赛马期间又是
       // ≤500ms 一拍的风暴）；② 按 id 排序后拼接，**顺序本身不参与签名**（各会话先后由
       // session.updated 单播与手机端本地按 updatedAt 排序维持）。
+      // ③ sidechat 虽不进手机列表，但其**增删**必须触发 listChanged：手机
+      // SideChatOverlay 靠 session.listChanged → getMeta 4004 感知桌面关分支。
+      // 只拼 id，不拼活动字段，避免分支活动造成列表风暴。
+      const sidechatIds = metas
+        .filter((m) => m.sidechat)
+        .map((m) => m.id)
+        .sort()
+        .join(',');
       const visible = metas
         .filter((m) => !m.sidechat && !m.raceId)
         .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      const signature = visible
+      const signature = `${sidechatIds}#${visible
         .map((m) => `${m.id}${m.title}${m.archived ? 1 : 0}${m.archivedAt ?? 0}${m.pinned ? 1 : 0}${m.locked ? 1 : 0}`)
-        .join('');
+        .join('')}`;
       if (signature === this.lastListSignature) return;
       this.lastListSignature = signature;
       this.push('session.listChanged', { reason: 'metas' });

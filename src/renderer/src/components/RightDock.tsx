@@ -474,7 +474,7 @@ export default function RightDock({
           <TerminalPanel key={tm.id} termId={tm.id} cwd={tm.cwd} width={panelWidth} hidden={activeTab !== `${TERM_PREFIX}${tm.id}`} sessionId={sessionId} />
         ))}
         {activeTab.startsWith(SIDE_PREFIX) && sidechatIds.includes(activeTab.slice(SIDE_PREFIX.length)) && (
-          <SideChatPanel sessionId={activeTab.slice(SIDE_PREFIX.length)} width={panelWidth} />
+          <SideChatPanel key={activeTab} sessionId={activeTab.slice(SIDE_PREFIX.length)} width={panelWidth} />
         )}
         {activeTab === SIDE_PENDING && pendingSidechat && (
           // 宽度对齐真实 sidechat 面板，fork 完成替换时不跳动；面板级等待按规范用 BrandHero

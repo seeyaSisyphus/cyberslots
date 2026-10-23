@@ -32,6 +32,8 @@ export function PromptActionMenu({
   onBusyClick,
 }: Props): JSX.Element | null {
   const t = useT();
+  // 只剩「复制提问」单按钮时收窄胶囊，避免固定双按钮宽度留下大块空白。
+  const menuWidth = hideUndo ? 116 : MENU_WIDTH;
   const [pos, setPos] = useState<{ top: number; left: number; placement: 'top' | 'bottom'; arrowLeft: number } | null>(null);
 
   useBackIntercept(open, onClose, { modal: 'prompt-menu' });
@@ -50,15 +52,15 @@ export function PromptActionMenu({
         : targetRect.bottom + ARROW_SIZE + 2;
 
     // 默认与气泡右侧对齐，并限制在屏幕安全区内
-    const idealLeft = targetRect.right - MENU_WIDTH;
-    const left = Math.max(12, Math.min(winW - MENU_WIDTH - 12, idealLeft));
+    const idealLeft = targetRect.right - menuWidth;
+    const left = Math.max(12, Math.min(winW - menuWidth - 12, idealLeft));
 
     // 计算小三角箭头的水平偏移（指向气泡中心或右侧三分之二处）
     const targetCenterX = targetRect.left + targetRect.width * 0.75;
-    const arrowLeft = Math.max(16, Math.min(MENU_WIDTH - 16, targetCenterX - left));
+    const arrowLeft = Math.max(16, Math.min(menuWidth - 16, targetCenterX - left));
 
     setPos({ top, left, placement, arrowLeft });
-  }, [open, targetRect]);
+  }, [open, targetRect, menuWidth]);
 
   // 页面滚动或窗口尺寸变化时立即关闭浮层
   useEffect(() => {
@@ -92,7 +94,7 @@ export function PromptActionMenu({
         style={{
           top: `${pos.top}px`,
           left: `${pos.left}px`,
-          width: `${MENU_WIDTH}px`,
+          width: `${menuWidth}px`,
           height: `${MENU_HEIGHT}px`,
           background: 'color-mix(in srgb, var(--bg-panel) 92%, var(--bg) 8%)',
           borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)',

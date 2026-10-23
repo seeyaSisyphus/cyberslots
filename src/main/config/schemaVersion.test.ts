@@ -8,6 +8,9 @@
  *   3. 已是当前代的数据**不写盘**（不破坏 mtime、不产生无意义 diff）。
  *
  * 另有一条安全边界：数据版本**高于**程序支持版本时必须拒绝加载，而不是尽力解读。
+ *
+ * 顶层为数组的文件没有字段位可写版本号，代次记在数据目录的 sidecar
+ * （`.schema-versions.json`），内容未变时绝不重写 —— 见「数组文件：代次记在 sidecar」。
  */
 
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -19,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   LEGACY_VERSION,
   MIGRATIONS,
+  SCHEMA_SIDECAR_FILE,
   SCHEMA_VERSION,
   migrateDataDirSchemas,
   migrateJsonFile,
@@ -230,5 +234,111 @@ describe('★ 启动期入口：整目录迁移（验收口径）', () => {
     const report = migrateDataDirSchemas(dir, dirIo());
     expect(report.migrated).toEqual([]);
     expect(report.failed).toEqual([]);
+    // 没有任何数组文件需要记代次 → 也不该凭空造出 sidecar
+    expect(existsSync(join(dir, SCHEMA_SIDECAR_FILE))).toBe(false);
+  });
+});
+
+describe('★ 数组文件：代次记在 sidecar，不再每次启动被重写', () => {
+  /** 与生产调用方同款的 IO 原语。 */
+  const dirIo = () => ({ ...fsIo(), join: (d: string, name: string) => join(d, name) });
+  const sidecarFile = () => join(dir, SCHEMA_SIDECAR_FILE);
+  const readSidecar = () => JSON.parse(readFileSync(sidecarFile(), 'utf8')) as Record<string, number>;
+
+  it('首次启动：内容逐字节不变、无 .v0.bak、sidecar 记为当前代；第二次启动不再迁移', () => {
+    const file = join(dir, 'sessions.json');
+    const raw = JSON.stringify([{ id: 's1', title: '会话一' }, { id: 's2', title: '会话二' }], null, 2) + '\n';
+    writeFileSync(file, raw, 'utf8');
+    const dataMtime = statSync(file).mtimeMs;
+
+    const first = migrateDataDirSchemas(dir, dirIo());
+
+    expect(first.failed).toEqual([]);
+    // 内容没变：不写数据文件（mtime 不动）、不产生备份 —— 也就不计入 migrated
+    expect(readFileSync(file, 'utf8')).toBe(raw);
+    expect(statSync(file).mtimeMs).toBe(dataMtime);
+    expect(existsSync(`${file}.v0.bak`)).toBe(false);
+    expect(first.migrated).toEqual([]);
+    // 代次只落在 sidecar 里（数组没有字段位可写 schemaVersion）
+    expect(readSidecar()).toEqual({ 'sessions.json': SCHEMA_VERSION });
+
+    const sidecarMtime = statSync(sidecarFile()).mtimeMs;
+    const second = migrateDataDirSchemas(dir, dirIo());
+
+    expect(second.migrated).toEqual([]);
+    expect(second.failed).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe(raw);
+    // 已对齐 → 第二次启动连 sidecar 都不重写（否则 mtime 每次启动都变）
+    expect(statSync(sidecarFile()).mtimeMs).toBe(sidecarMtime);
+    expect(readSidecar()).toEqual({ 'sessions.json': SCHEMA_VERSION });
+  });
+
+  it('sidecar 损坏：不崩溃，按 v0 处理并重写有效 sidecar', () => {
+    const file = join(dir, 'cron-tasks.json');
+    const raw = JSON.stringify([{ id: 't1', cron: '0 * * * *' }], null, 2) + '\n';
+    writeFileSync(file, raw, 'utf8');
+    writeFileSync(sidecarFile(), '{ 这不是 json', 'utf8');
+
+    const report = migrateDataDirSchemas(dir, dirIo());
+
+    expect(report.failed).toEqual([]);
+    expect(report.migrated).toEqual([]);
+    expect(readFileSync(file, 'utf8')).toBe(raw);
+    expect(existsSync(`${file}.v0.bak`)).toBe(false);
+    // 损坏的 sidecar 被重写成合法表，否则每次启动都会重新把它当 v0
+    expect(readSidecar()).toEqual({ 'cron-tasks.json': SCHEMA_VERSION });
+  });
+
+  it('数组文件带 UTF-8 BOM：按正常文件处理（不得误判为损坏），且内容未变仍不重写', () => {
+    const file = join(dir, 'sessions.json');
+    const raw = '\uFEFF' + JSON.stringify([{ id: 's1' }]);
+    writeFileSync(file, raw, 'utf8');
+
+    const report = migrateDataDirSchemas(dir, dirIo());
+
+    expect(report.failed).toEqual([]);
+    // 一个字节都不写 → BOM 也原样保留
+    expect(readFileSync(file, 'utf8')).toBe(raw);
+    expect(existsSync(`${file}.v0.bak`)).toBe(false);
+    expect(readSidecar()).toEqual({ 'sessions.json': SCHEMA_VERSION });
+  });
+
+  it('★ sidecar 代次高于 target：报 failed、数据文件原样、sidecar 不被降级', () => {
+    const file = join(dir, 'races.json');
+    const raw = JSON.stringify([{ id: 'r1' }], null, 2) + '\n';
+    writeFileSync(file, raw, 'utf8');
+    const future = SCHEMA_VERSION + 5;
+    writeFileSync(sidecarFile(), JSON.stringify({ 'races.json': future }), 'utf8');
+
+    const report = migrateDataDirSchemas(dir, dirIo());
+
+    expect(report.migrated).toEqual([]);
+    expect(report.failed.map((f) => f.file)).toContain('races.json');
+    expect(report.failed.find((f) => f.file === 'races.json')?.reason).toMatch(/高于本程序支持/);
+    expect(readFileSync(file, 'utf8')).toBe(raw);
+    expect(existsSync(`${file}.v0.bak`)).toBe(false);
+    // 不把「更新版写的代次」降级覆盖掉
+    expect(readSidecar()).toEqual({ 'races.json': future });
+  });
+
+  it('数组 + 对象混合目录：对象照常迁移，数组只记 sidecar', () => {
+    const settingsRaw = JSON.stringify({ theme: 'dark' });
+    writeFileSync(join(dir, 'settings.json'), settingsRaw, 'utf8');
+    const sessionsRaw = JSON.stringify([{ id: 's1' }], null, 2) + '\n';
+    writeFileSync(join(dir, 'sessions.json'), sessionsRaw, 'utf8');
+
+    const report = migrateDataDirSchemas(dir, dirIo());
+
+    expect(report.failed).toEqual([]);
+    // 对象：既有路径不变（备份 + 写入版本号）
+    expect(report.migrated.map((m) => m.file)).toEqual(['settings.json']);
+    expect(readFileSync(join(dir, 'settings.json.v0.bak'), 'utf8')).toBe(settingsRaw);
+    const migratedSettings = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+    expect(migratedSettings.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(migratedSettings.theme).toBe('dark');
+    // 数组：不重写、不备份，代次只记 sidecar
+    expect(readFileSync(join(dir, 'sessions.json'), 'utf8')).toBe(sessionsRaw);
+    expect(existsSync(join(dir, 'sessions.json.v0.bak'))).toBe(false);
+    expect(readSidecar()).toEqual({ 'sessions.json': SCHEMA_VERSION });
   });
 });

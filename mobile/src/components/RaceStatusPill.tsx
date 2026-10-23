@@ -27,6 +27,7 @@ import type {
 import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
 import { raceMemberStatus, type RaceMemberStatus } from '@shared/raceMemberStatus';
+import { deriveRacePill, type RacePillFacts, type RacePillKind } from '@shared/raceView';
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import { rpcErrorMessage } from '../rpc/errors';
 export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
@@ -177,14 +178,37 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
   return undefined;
 }
 
+/** 手机端色档：共享层只统一「是什么状态」，颜色档位保留各端现有设计 ——
+ *  手机把「终态未交付」归 error（桌面归 attention）。 */
+const MOBILE_TONE_BY_KIND: Record<RacePillKind, MobileRaceTone> = {
+  running: 'running',
+  decision: 'attention',
+  finalize: 'attention',
+  interrupted: 'attention',
+  // 终态未交付：只有「修复预算耗尽」才是 error 档（需要人决策）；用户中止是
+  // 自己停的 → done 档（由共享层的 kind 区分，旧实现用裸 `!delivered` 把两者混为一谈）。
+  undelivered: 'error',
+  error: 'error',
+  done: 'done',
+};
+
+/** 手机投影 → 共享判定所需的最小事实（`awaiting*` 直接取投影字段，与桌面同口径）。 */
+function mobileRacePillFacts(race: RemoteRaceGroup): RacePillFacts {
+  return {
+    stage: race.stage,
+    error: race.error,
+    roleError: Object.values(race.roleViews).some((v) => v?.status === 'error'),
+    interrupted: race.interrupted,
+    awaitingDecision: race.awaitingDecision,
+    awaitingFinalize: race.awaitingFinalize,
+    terminalNeedsAttention: raceTerminalNeedsAttention(race),
+    hasFinalPlan: race.hasFinalPlan,
+    delivered: race.delivered,
+  };
+}
+
 export function mobileRaceTone(race: RemoteRaceGroup): MobileRaceTone {
-  if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
-  // 终态未交付：只有「修复预算耗尽」才是 error 档（需要人决策）；用户中止
-  // 是自己停的 → done 档。旧实现用裸 `!delivered` 把两者混为一谈。
-  if (raceTerminalNeedsAttention(race)) return 'error';
-  if (race.interrupted || race.awaitingDecision || race.awaitingFinalize) return 'attention';
-  if (isTerminalStage(race.stage)) return 'done';
-  return 'running';
+  return MOBILE_TONE_BY_KIND[deriveRacePill(mobileRacePillFacts(race)).kind];
 }
 
 export type MobileRaceTitleKey =
@@ -196,14 +220,18 @@ export type MobileRaceTitleKey =
   | 'racePillUndelivered'
   | 'racePillDone';
 
+const MOBILE_TITLE_KEY_BY_KIND: Record<RacePillKind, MobileRaceTitleKey> = {
+  running: 'racePillRunning',
+  decision: 'racePillDecision',
+  finalize: 'racePillFinalize',
+  interrupted: 'racePillInterrupted',
+  error: 'racePillError',
+  undelivered: 'racePillUndelivered',
+  done: 'racePillDone',
+};
+
 export function mobileRaceTitleKey(race: RemoteRaceGroup): MobileRaceTitleKey {
-  if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'racePillError';
-  if (raceTerminalNeedsAttention(race)) return 'racePillUndelivered';
-  if (isTerminalStage(race.stage)) return 'racePillDone';
-  if (race.interrupted) return 'racePillInterrupted';
-  if (race.awaitingDecision) return 'racePillDecision';
-  if (race.awaitingFinalize) return 'racePillFinalize';
-  return 'racePillRunning';
+  return MOBILE_TITLE_KEY_BY_KIND[deriveRacePill(mobileRacePillFacts(race)).kind];
 }
 
 export function mobileRaceRolesForStage(race: RemoteRaceGroup, stage: RemoteRaceStage): RemoteRaceRole[] {

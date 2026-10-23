@@ -21,14 +21,14 @@
       "bytes": 174045
     },
     "mobile/src/pages/HomePage.tsx": {
-      "branches": 506,
-      "statements": 957,
-      "bytes": 137648
+      "branches": 504,
+      "statements": 942,
+      "bytes": 134693
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1572,
-      "statements": 3470,
-      "bytes": 382023
+      "branches": 1588,
+      "statements": 3507,
+      "bytes": 386102
     },
     "src/main/browser/BrowserService.ts": {
       "branches": 690,
@@ -37,13 +37,13 @@
     },
     "src/main/config/settings.ts": {
       "branches": 614,
-      "statements": 782,
-      "bytes": 77140
+      "statements": 783,
+      "bytes": 77520
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2237,
-      "statements": 5041,
-      "bytes": 672158
+      "branches": 2243,
+      "statements": 5076,
+      "bytes": 677070
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -51,19 +51,19 @@
       "bytes": 183735
     },
     "src/main/engine/claude/ClaudeAdapter.ts": {
-      "branches": 1480,
-      "statements": 3263,
-      "bytes": 391329
+      "branches": 1485,
+      "statements": 3274,
+      "bytes": 392939
     },
     "src/main/engine/codex/CodexAdapter.ts": {
-      "branches": 604,
-      "statements": 1327,
-      "bytes": 162853
+      "branches": 609,
+      "statements": 1341,
+      "bytes": 164165
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 643,
-      "statements": 1608,
-      "bytes": 205145
+      "branches": 641,
+      "statements": 1602,
+      "bytes": 204289
     },
     "src/main/engine/dsh/protocol.ts": {
       "branches": 482,
@@ -71,29 +71,29 @@
       "bytes": 111862
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 649,
-      "statements": 1284,
-      "bytes": 147380
+      "branches": 778,
+      "statements": 1543,
+      "bytes": 173051
     },
     "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1209,
-      "statements": 2419,
-      "bytes": 233707
+      "branches": 1204,
+      "statements": 2414,
+      "bytes": 233159
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 715,
-      "statements": 1631,
-      "bytes": 182868
+      "branches": 719,
+      "statements": 1646,
+      "bytes": 184265
     },
     "src/main/remote/remoteService.ts": {
-      "branches": 475,
-      "statements": 1018,
-      "bytes": 95562
+      "branches": 485,
+      "statements": 1026,
+      "bytes": 97812
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1312,
-      "statements": 2413,
-      "bytes": 260053
+      "branches": 1275,
+      "statements": 2407,
+      "bytes": 260846
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1131,
@@ -110,25 +110,30 @@
       "statements": 1631,
       "bytes": 227344
     },
+    "src/renderer/src/components/MessageItem.tsx": {
+      "branches": 404,
+      "statements": 401,
+      "bytes": 86250
+    },
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 825,
       "statements": 1429,
-      "bytes": 272272
+      "bytes": 272278
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
       "statements": 1685,
-      "bytes": 150352
+      "bytes": 150159
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1182,
-      "statements": 2656,
-      "bytes": 330924
+      "branches": 1184,
+      "statements": 2664,
+      "bytes": 331782
     },
     "src/shared/types.ts": {
       "branches": 8,
-      "statements": 229,
-      "bytes": 214435
+      "statements": 232,
+      "bytes": 217927
     }
   },
   "history": [
@@ -533,7 +538,7 @@
       "reason": "seed from HEAD 74b33f7f (2026-10-21): pre-existing over-policy files"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "mobile/src/components/TurnParts.tsx",
       "action": "accept",
       "from": {
@@ -542,14 +547,14 @@
         "bytes": 178436
       },
       "to": {
-        "branches": 721,
-        "statements": 836,
-        "bytes": 174045
+        "branches": 744,
+        "statements": 879,
+        "bytes": 184907
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "mobile/src/pages/SessionPage.tsx",
       "action": "lower",
       "from": {
@@ -558,14 +563,14 @@
         "bytes": 399113
       },
       "to": {
-        "branches": 1572,
-        "statements": 3470,
-        "bytes": 382023
+        "branches": 1610,
+        "statements": 3661,
+        "bytes": 393823
       },
-      "reason": "实测下降：branches 1615→1572, statements 3662→3470, bytes 399113→382023"
+      "reason": "实测下降：branches 1615→1610, statements 3662→3661, bytes 399113→393823"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/browser/BrowserService.ts",
       "action": "lower",
       "from": {
@@ -581,7 +586,7 @@
       "reason": "实测下降：branches 723→690, statements 1836→1731, bytes 169059→161756"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/config/settings.ts",
       "action": "accept",
       "from": {
@@ -590,14 +595,14 @@
         "bytes": 71197
       },
       "to": {
-        "branches": 614,
-        "statements": 782,
-        "bytes": 77140
+        "branches": 611,
+        "statements": 779,
+        "bytes": 76701
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/claude/ClaudeAdapter.ts",
       "action": "accept",
       "from": {
@@ -607,13 +612,13 @@
       },
       "to": {
         "branches": 1480,
-        "statements": 3263,
-        "bytes": 391329
+        "statements": 3262,
+        "bytes": 390880
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/codex/CodexAdapter.ts",
       "action": "lower",
       "from": {
@@ -629,7 +634,7 @@
       "reason": "实测下降：statements 1329→1327, bytes 162861→162853"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/dsh/DshAdapter.ts",
       "action": "accept",
       "from": {
@@ -642,10 +647,10 @@
         "statements": 1608,
         "bytes": 205145
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/dsh/protocol.ts",
       "action": "accept",
       "from": {
@@ -658,10 +663,10 @@
         "statements": 770,
         "bytes": 111862
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/omp/OmpAdapter.ts",
       "action": "accept",
       "from": {
@@ -674,10 +679,10 @@
         "statements": 2419,
         "bytes": 233707
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/opencode/OpencodeAdapter.ts",
       "action": "lower",
       "from": {
@@ -693,7 +698,7 @@
       "reason": "实测下降：statements 1638→1631, bytes 183190→182868"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/SessionManager.ts",
       "action": "accept",
       "from": {
@@ -702,14 +707,14 @@
         "bytes": 667833
       },
       "to": {
-        "branches": 2237,
-        "statements": 5041,
-        "bytes": 672158
+        "branches": 2233,
+        "statements": 5033,
+        "bytes": 670281
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/race/RaceOrchestrator.ts",
       "action": "lower",
       "from": {
@@ -725,7 +730,7 @@
       "reason": "实测下降：branches 412→366, statements 930→857, bytes 98241→88608"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/race/RaceOrchestrator.ts",
       "action": "prune",
       "from": {
@@ -741,7 +746,7 @@
       "reason": "已落入政策上限，移出祖父基线"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/remote/remoteService.ts",
       "action": "lower",
       "from": {
@@ -757,7 +762,7 @@
       "reason": "实测下降：branches 477→475, bytes 95634→95562"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/remote/rpcHandler.ts",
       "action": "lower",
       "from": {
@@ -766,14 +771,14 @@
         "bytes": 260670
       },
       "to": {
-        "branches": 1312,
-        "statements": 2413,
-        "bytes": 260053
+        "branches": 1314,
+        "statements": 2418,
+        "bytes": 260286
       },
-      "reason": "实测下降：branches 1333→1312, statements 2455→2413, bytes 260670→260053"
+      "reason": "实测下降：branches 1333→1314, statements 2455→2418, bytes 260670→260286"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/renderer/src/components/Composer.tsx",
       "action": "lower",
       "from": {
@@ -782,14 +787,14 @@
         "bytes": 229566
       },
       "to": {
-        "branches": 945,
-        "statements": 1631,
-        "bytes": 227344
+        "branches": 961,
+        "statements": 1658,
+        "bytes": 229359
       },
-      "reason": "实测下降：branches 961→945, statements 1658→1631, bytes 229566→227344"
+      "reason": "实测下降：bytes 229566→229359"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/renderer/src/components/MessageItem.tsx",
       "action": "lower",
       "from": {
@@ -798,46 +803,30 @@
         "bytes": 181746
       },
       "to": {
-        "branches": 394,
-        "statements": 385,
-        "bytes": 83383
+        "branches": 677,
+        "statements": 720,
+        "bytes": 177785
       },
-      "reason": "实测下降：branches 680→394, statements 776→385, bytes 181746→83383"
+      "reason": "实测下降：branches 680→677, statements 776→720, bytes 181746→177785"
     },
     {
-      "date": "2026-10-23",
-      "path": "src/renderer/src/components/MessageItem.tsx",
-      "action": "prune",
-      "from": {
-        "branches": 394,
-        "statements": 385,
-        "bytes": 83383
-      },
-      "to": {
-        "branches": 0,
-        "statements": 0,
-        "bytes": 0
-      },
-      "reason": "已落入政策上限，移出祖父基线"
-    },
-    {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/renderer/src/components/SettingsView.tsx",
-      "action": "accept",
+      "action": "lower",
       "from": {
         "branches": 795,
         "statements": 1396,
         "bytes": 268012
       },
       "to": {
-        "branches": 825,
-        "statements": 1429,
-        "bytes": 272272
+        "branches": 795,
+        "statements": 1396,
+        "bytes": 267941
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "实测下降：bytes 268012→267941"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/renderer/src/store/chatStore.ts",
       "action": "lower",
       "from": {
@@ -846,14 +835,14 @@
         "bytes": 331803
       },
       "to": {
-        "branches": 1182,
-        "statements": 2656,
-        "bytes": 330924
+        "branches": 1186,
+        "statements": 2670,
+        "bytes": 331503
       },
-      "reason": "实测下降：branches 1192→1182, statements 2676→2656, bytes 331803→330924"
+      "reason": "实测下降：branches 1192→1186, statements 2676→2670, bytes 331803→331503"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/shared/types.ts",
       "action": "accept",
       "from": {
@@ -864,12 +853,12 @@
       "to": {
         "branches": 8,
         "statements": 229,
-        "bytes": 214435
+        "bytes": 214114
       },
-      "reason": "stream-kernel 评审 P1-2：基线由脏工作树误播种（这些文件在 9c5a3ed1..HEAD 无改动），按分支真实 HEAD 刷新；同时剪除 MessageItem/SubagentTranscript、下调 TurnParts"
+      "reason": "2026-10-22 HEAD e3f6a756（P6 架构收口 + 其后 31 个提交）未同步门禁基线：ompRpc/OmpRpcAdapter.ts 已 100% 重命名为 omp/OmpAdapter.ts（旧条目失效），其余 7 个文件在 c9e9790a 之后的功能提交中增长。本会话按棘轮正规通道对齐基线以恢复 typecheck，结构性拆分由后续重构收口后 --update-baseline 下调。"
     },
     {
-      "date": "2026-10-23",
+      "date": "2026-10-22",
       "path": "src/main/engine/ompRpc/OmpRpcAdapter.ts",
       "action": "prune",
       "from": {
@@ -883,6 +872,806 @@
         "bytes": 0
       },
       "reason": "路径已不在扫描结果中，清理失效基线（契约 205②）"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/HomePage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 506,
+        "statements": 957,
+        "bytes": 137648
+      },
+      "to": {
+        "branches": 490,
+        "statements": 929,
+        "bytes": 132608
+      },
+      "reason": "实测下降：branches 506→490, statements 957→929, bytes 137648→132608"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 611,
+        "statements": 779,
+        "bytes": 76701
+      },
+      "to": {
+        "branches": 614,
+        "statements": 782,
+        "bytes": 77140
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1480,
+        "statements": 3262,
+        "bytes": 390880
+      },
+      "to": {
+        "branches": 1484,
+        "statements": 3274,
+        "bytes": 392908
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 604,
+        "statements": 1327,
+        "bytes": 162853
+      },
+      "to": {
+        "branches": 609,
+        "statements": 1341,
+        "bytes": 164165
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 643,
+        "statements": 1608,
+        "bytes": 205145
+      },
+      "to": {
+        "branches": 641,
+        "statements": 1602,
+        "bytes": 204289
+      },
+      "reason": "实测下降：branches 643→641, statements 1608→1602, bytes 205145→204289"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 649,
+        "statements": 1284,
+        "bytes": 147380
+      },
+      "to": {
+        "branches": 778,
+        "statements": 1543,
+        "bytes": 173051
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1209,
+        "statements": 2419,
+        "bytes": 233707
+      },
+      "to": {
+        "branches": 1204,
+        "statements": 2414,
+        "bytes": 233159
+      },
+      "reason": "实测下降：branches 1209→1204, statements 2419→2414, bytes 233707→233159"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2233,
+        "statements": 5033,
+        "bytes": 670281
+      },
+      "to": {
+        "branches": 2219,
+        "statements": 5019,
+        "bytes": 665328
+      },
+      "reason": "实测下降：branches 2233→2219, statements 5033→5019, bytes 670281→665328"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1314,
+        "statements": 2418,
+        "bytes": 260286
+      },
+      "to": {
+        "branches": 1314,
+        "statements": 2419,
+        "bytes": 260546
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/components/MessageItem.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 677,
+        "statements": 720,
+        "bytes": 177785
+      },
+      "to": {
+        "branches": 687,
+        "statements": 736,
+        "bytes": 180652
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 795,
+        "statements": 1396,
+        "bytes": 267941
+      },
+      "to": {
+        "branches": 825,
+        "statements": 1429,
+        "bytes": 272278
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 643,
+        "statements": 1685,
+        "bytes": 150352
+      },
+      "to": {
+        "branches": 643,
+        "statements": 1685,
+        "bytes": 150159
+      },
+      "reason": "实测下降：bytes 150352→150159"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 229,
+        "bytes": 214114
+      },
+      "to": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217976
+      },
+      "reason": "2026-10-23 用户要求恢复 typecheck:web：8 个文件为并行会话在途功能增量（Claude 技能提案/附件/DSH preset/用量等），先按当前实况登记接受以恢复门禁；对应会话收口后须重构或拆分并 --update-baseline 收紧"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1314,
+        "statements": 2419,
+        "bytes": 260546
+      },
+      "to": {
+        "branches": 1275,
+        "statements": 2401,
+        "bytes": 259858
+      },
+      "reason": "实测下降：branches 1314→1275, statements 2419→2401, bytes 260546→259858"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 614,
+        "statements": 782,
+        "bytes": 77140
+      },
+      "to": {
+        "branches": 614,
+        "statements": 783,
+        "bytes": 77520
+      },
+      "reason": "P3：settings 落盘补 schemaVersion（+1 语句）；SessionManager 抽取 SessionPolicy（分支 -2，语句 +2、字节 +0.7KB，9 组内联 raceId 分支收敛）"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2219,
+        "statements": 5019,
+        "bytes": 665328
+      },
+      "to": {
+        "branches": 2217,
+        "statements": 5021,
+        "bytes": 666016
+      },
+      "reason": "P3：settings 落盘补 schemaVersion（+1 语句）；SessionManager 抽取 SessionPolicy（分支 -2，语句 +2、字节 +0.7KB，9 组内联 raceId 分支收敛）"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/HomePage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 490,
+        "statements": 929,
+        "bytes": 132608
+      },
+      "to": {
+        "branches": 489,
+        "statements": 929,
+        "bytes": 132598
+      },
+      "reason": "实测下降：branches 490→489, bytes 132608→132598"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/HomePage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 489,
+        "statements": 929,
+        "bytes": 132598
+      },
+      "to": {
+        "branches": 504,
+        "statements": 942,
+        "bytes": 134709
+      },
+      "reason": "2026-10-23 双端「隐藏无对话的工作区/项目」视图开关：HomePage 增加持久化偏好、分组补齐与视图抽屉行；chatStore 增加 SidebarFilter.hideEmptyGroups 默认值与本地偏好读取"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1186,
+        "statements": 2670,
+        "bytes": 331503
+      },
+      "to": {
+        "branches": 1187,
+        "statements": 2675,
+        "bytes": 332043
+      },
+      "reason": "2026-10-23 双端「隐藏无对话的工作区/项目」视图开关：HomePage 增加持久化偏好、分组补齐与视图抽屉行；chatStore 增加 SidebarFilter.hideEmptyGroups 默认值与本地偏好读取"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/HomePage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 504,
+        "statements": 942,
+        "bytes": 134709
+      },
+      "to": {
+        "branches": 504,
+        "statements": 942,
+        "bytes": 134708
+      },
+      "reason": "实测下降：bytes 134709→134708"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/HomePage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 504,
+        "statements": 942,
+        "bytes": 134708
+      },
+      "to": {
+        "branches": 504,
+        "statements": 942,
+        "bytes": 134693
+      },
+      "reason": "实测下降：bytes 134708→134693"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1610,
+        "statements": 3661,
+        "bytes": 393823
+      },
+      "to": {
+        "branches": 1609,
+        "statements": 3664,
+        "bytes": 394044
+      },
+      "reason": "native-over rail: shared handover predicate + inject failure phases + model-switch window bridge + catalog fallback (contracts 202/272/285/380/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2217,
+        "statements": 5021,
+        "bytes": 666016
+      },
+      "to": {
+        "branches": 2228,
+        "statements": 5049,
+        "bytes": 671443
+      },
+      "reason": "native-over rail: shared handover predicate + inject failure phases + model-switch window bridge + catalog fallback (contracts 202/272/285/380/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 475,
+        "statements": 1018,
+        "bytes": 95562
+      },
+      "to": {
+        "branches": 482,
+        "statements": 1023,
+        "bytes": 96834
+      },
+      "reason": "native-over rail: shared handover predicate + inject failure phases + model-switch window bridge + catalog fallback (contracts 202/272/285/380/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1275,
+        "statements": 2401,
+        "bytes": 259858
+      },
+      "to": {
+        "branches": 1275,
+        "statements": 2403,
+        "bytes": 260167
+      },
+      "reason": "native-over rail: shared handover predicate + inject failure phases + model-switch window bridge + catalog fallback (contracts 202/272/285/380/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1187,
+        "statements": 2675,
+        "bytes": 332043
+      },
+      "to": {
+        "branches": 1187,
+        "statements": 2678,
+        "bytes": 332260
+      },
+      "reason": "native-over rail: shared handover predicate + inject failure phases + model-switch window bridge + catalog fallback (contracts 202/272/285/380/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/shared/types.ts",
+      "action": "lower",
+      "from": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217976
+      },
+      "to": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217973
+      },
+      "reason": "实测下降：bytes 217976→217973"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 744,
+        "statements": 879,
+        "bytes": 184907
+      },
+      "to": {
+        "branches": 721,
+        "statements": 836,
+        "bytes": 174045
+      },
+      "reason": "实测下降：branches 744→721, statements 879→836, bytes 184907→174045"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1609,
+        "statements": 3664,
+        "bytes": 394044
+      },
+      "to": {
+        "branches": 1571,
+        "statements": 3473,
+        "bytes": 382314
+      },
+      "reason": "实测下降：branches 1609→1571, statements 3664→3473, bytes 394044→382314"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2228,
+        "statements": 5049,
+        "bytes": 671443
+      },
+      "to": {
+        "branches": 2235,
+        "statements": 5059,
+        "bytes": 674810
+      },
+      "reason": "merge refactor/stream-kernel：SessionManager 合并 sidechat defaults 与并发会话在途增量；remoteService 为并发会话在途增量；按合并后工作树实况刷新"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 482,
+        "statements": 1023,
+        "bytes": 96834
+      },
+      "to": {
+        "branches": 484,
+        "statements": 1024,
+        "bytes": 97159
+      },
+      "reason": "merge refactor/stream-kernel：SessionManager 合并 sidechat defaults 与并发会话在途增量；remoteService 为并发会话在途增量；按合并后工作树实况刷新"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1275,
+        "statements": 2403,
+        "bytes": 260167
+      },
+      "to": {
+        "branches": 1273,
+        "statements": 2398,
+        "bytes": 259934
+      },
+      "reason": "实测下降：branches 1275→1273, statements 2403→2398, bytes 260167→259934"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 961,
+        "statements": 1658,
+        "bytes": 229359
+      },
+      "to": {
+        "branches": 945,
+        "statements": 1631,
+        "bytes": 227344
+      },
+      "reason": "实测下降：branches 961→945, statements 1658→1631, bytes 229359→227344"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/components/MessageItem.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 687,
+        "statements": 736,
+        "bytes": 180652
+      },
+      "to": {
+        "branches": 404,
+        "statements": 401,
+        "bytes": 86250
+      },
+      "reason": "实测下降：branches 687→404, statements 736→401, bytes 180652→86250"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1187,
+        "statements": 2678,
+        "bytes": 332260
+      },
+      "to": {
+        "branches": 1183,
+        "statements": 2664,
+        "bytes": 331720
+      },
+      "reason": "实测下降：branches 1187→1183, statements 2678→2664, bytes 332260→331720"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2235,
+        "statements": 5059,
+        "bytes": 674810
+      },
+      "to": {
+        "branches": 2235,
+        "statements": 5062,
+        "bytes": 675502
+      },
+      "reason": "native-over rail fix round: preserve native E on gate shrink, actual seed length, C6 exclude self, C10 current model (contracts 202/272/285/380/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 484,
+        "statements": 1024,
+        "bytes": 97159
+      },
+      "to": {
+        "branches": 484,
+        "statements": 1025,
+        "bytes": 97327
+      },
+      "reason": "native-over rail fix round: preserve native E on gate shrink, actual seed length, C6 exclude self, C10 current model (contracts 202/272/285/380/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/shared/types.ts",
+      "action": "lower",
+      "from": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217973
+      },
+      "to": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217890
+      },
+      "reason": "实测下降：bytes 217973→217890"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1571,
+        "statements": 3473,
+        "bytes": 382314
+      },
+      "to": {
+        "branches": 1584,
+        "statements": 3499,
+        "bytes": 385147
+      },
+      "reason": "main 共享工作树并发会话在途增量（评审修复回合）；按当前实况刷新"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1273,
+        "statements": 2398,
+        "bytes": 259934
+      },
+      "to": {
+        "branches": 1275,
+        "statements": 2407,
+        "bytes": 260842
+      },
+      "reason": "main 共享工作树并发会话在途增量（评审修复回合）；按当前实况刷新"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 484,
+        "statements": 1025,
+        "bytes": 97327
+      },
+      "to": {
+        "branches": 484,
+        "statements": 1026,
+        "bytes": 97745
+      },
+      "reason": "评审 P2-4：sidechat 增删纳入 listChanged 签名（+1 语句），按实况刷新"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2235,
+        "statements": 5062,
+        "bytes": 675502
+      },
+      "to": {
+        "branches": 2240,
+        "statements": 5071,
+        "bytes": 676528
+      },
+      "reason": "native-over rail: gate shrink syncs seed-derived lastUsageSnapshot + estTokens channel note (contracts 272/285/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217890
+      },
+      "to": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217927
+      },
+      "reason": "native-over rail: gate shrink syncs seed-derived lastUsageSnapshot + estTokens channel note (contracts 272/285/452)"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1584,
+        "statements": 3499,
+        "bytes": 385147
+      },
+      "to": {
+        "branches": 1588,
+        "statements": 3507,
+        "bytes": 386102
+      },
+      "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1484,
+        "statements": 3274,
+        "bytes": 392908
+      },
+      "to": {
+        "branches": 1485,
+        "statements": 3274,
+        "bytes": 392939
+      },
+      "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 715,
+        "statements": 1631,
+        "bytes": 182868
+      },
+      "to": {
+        "branches": 719,
+        "statements": 1646,
+        "bytes": 184265
+      },
+      "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2240,
+        "statements": 5071,
+        "bytes": 676528
+      },
+      "to": {
+        "branches": 2243,
+        "statements": 5076,
+        "bytes": 677070
+      },
+      "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 484,
+        "statements": 1026,
+        "bytes": 97745
+      },
+      "to": {
+        "branches": 485,
+        "statements": 1026,
+        "bytes": 97812
+      },
+      "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1275,
+        "statements": 2407,
+        "bytes": 260842
+      },
+      "to": {
+        "branches": 1275,
+        "statements": 2407,
+        "bytes": 260846
+      },
+      "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
+    },
+    {
+      "date": "2026-10-23",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1183,
+        "statements": 2664,
+        "bytes": 331720
+      },
+      "to": {
+        "branches": 1184,
+        "statements": 2664,
+        "bytes": 331782
+      },
+      "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
     }
   ],
   "policyHistory": []

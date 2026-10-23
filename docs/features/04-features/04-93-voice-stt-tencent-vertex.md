@@ -229,4 +229,10 @@
 - `docs/features/index.md`（总指引更新）
 - `docs/features/00-changelog.md`（变更记录更新）
 
+## STT 状态机 4 合 1 与 useT 引用稳定（2026-10-23 追加）
+
+**背景与判据（功能设计遗漏补齐）**：SessionPage / SideChatOverlay / RaceFireSheet / CronSheet 四处各维护一份约 230 行的 STT 状态机（`VoiceClientHolder` + `sttEpochRef` + `sttFinishingRef` + 800ms 冲刷定时器 + `completeVoiceFinish` / `finishVoiceInput` / `startVoiceInput`），且后三处漏掉 SessionPage 的「异常路径下仍有未结算文本时先落框再开新录音」防丢字修复。本轮新增 `mobile/src/hooks/useVoiceInput.ts`，以 SessionPage 完整实现为基准收口四处，差异通过 `getBaseText` / `commitText` / `getSelection` / `onError` / `resetOnSessionChange` / `hapticOnStop` 注入；`useT()` 同时改为 `useCallback([locale])`，避免移动端 `ctx` memo 被每次渲染的新 `t` 击穿。
+
+**验证**：`useVoiceInput.test.tsx` 3 例（重开先结算、800ms 兜底、跨会话 owner 写回）+ 四处消费点 `SessionPage.voice` / `RaceFireSheet.voice` / `CronSheet.voice` / `SideChatOverlay.attachments` 全绿；`typecheck:mobile` 0 错误。**待用户实测**：主对话/分支/赛马发令/定时任务四端录音、停止、重开、切会话均不丢字。
+
 > [← 返回总览](../index.md)

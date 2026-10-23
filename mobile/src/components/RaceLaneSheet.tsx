@@ -280,22 +280,26 @@ export default function RaceLaneSheet({
   useBackIntercept(approvalOpen, () => setApprovalOpen(false), { modal: 'race-lane-approval' });
   useBackIntercept(steerOpen, () => setSteerOpen(false), { modal: 'race-lane-steer' });
 
-  const ctx: StreamRenderContext = {
-    sessionEngine: cfg?.engine,
-    sessionModelId: cfg?.modelId,
-    onToast: showToast,
-    onOpenApproval: (requestId) => {
-      setApprovalId(requestId);
-      setApprovalOpen(true);
-    },
-    onCopyUserPrompt: (text) => {
-      // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
-      // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
-      void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
-    },
-    hideUndo: true,
-    busy: state === 'running',
-  };
+  // 身份必须稳定：每次渲染新建 ctx 会让 RenderItemNode 的 memo 全部失效（契约 315）。
+  const ctx = useMemo<StreamRenderContext>(
+    () => ({
+      sessionEngine: cfg?.engine,
+      sessionModelId: cfg?.modelId,
+      onToast: showToast,
+      onOpenApproval: (requestId) => {
+        setApprovalId(requestId);
+        setApprovalOpen(true);
+      },
+      onCopyUserPrompt: (text) => {
+        // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
+        // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
+        void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
+      },
+      hideUndo: true,
+      busy: state === 'running',
+    }),
+    [cfg?.engine, cfg?.modelId, showToast, state, t],
+  );
 
   const stateText =
     state === 'finished'

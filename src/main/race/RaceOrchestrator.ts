@@ -35,6 +35,7 @@ import type {
   RacerRole,
 } from '@shared/race';
 import { RACE_ROLES, RACER_ROLES, isWorkStage, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
+import { raceCommandAllowed, raceTerminalPatch } from '@shared/raceMachine';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../engine/automatedPromptGuard';
 import {
@@ -251,7 +252,7 @@ export class RaceOrchestrator {
   /** 用户选定采纳策略（4 选 1 + 可选评语）→ 裁判据此产出最终方案 v1。 */
   adoptStrategy(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage !== 'judging' || g.adopt) return;
+    if (!g || !raceCommandAllowed(g, { type: 'adopt' }).ok) return;
     g.adopt = { strategy, comment };
     this.touch(g);
     void this.safe(raceId, () => this.runFuse(g));
@@ -329,7 +330,7 @@ export class RaceOrchestrator {
    *  展示。仅裁判环节且已选策略时可用。 */
   rerunJudge(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage !== 'judging' || !g.adopt) return;
+    if (!g || !raceCommandAllowed(g, { type: 'rerunJudge' }).ok) return;
     const judgeId = g.sessions.judge;
     if (judgeId) {
       this.host.cancelTurn(judgeId);
@@ -348,7 +349,7 @@ export class RaceOrchestrator {
   /** Judge revision loop: apply a user annotation and re-fuse. */
   reviseJudge(raceId: string, annotation: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage !== 'judging') return;
+    if (!g || !raceCommandAllowed(g, { type: 'revise' }).ok) return;
     g.annotations.push(annotation);
     this.touch(g);
     void this.safe(raceId, () => this.runRevise(g, annotation));
@@ -390,7 +391,7 @@ export class RaceOrchestrator {
    *  （那时用批注修订道义更顺）。 */
   revokeAdopt(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage !== 'judging' || !g.adopt || g.finalPlan) return;
+    if (!g || !raceCommandAllowed(g, { type: 'revokeAdopt' }).ok) return;
     const judgeId = g.sessions.judge;
     if (judgeId) {
       this.host.cancelTurn(judgeId);
@@ -408,7 +409,7 @@ export class RaceOrchestrator {
   /** User approved the final plan → hand off to the Builder. */
   finalize(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage !== 'judging' || !g.finalPlan) return;
+    if (!g || !raceCommandAllowed(g, { type: 'finalize' }).ok) return;
     // 入口再拦一次：防旧数据/被篡改的 race 携带占位方案直接进实施。
     const problems = finalPlanProblems(g.finalPlan);
     if (problems.length) {
@@ -431,7 +432,7 @@ export class RaceOrchestrator {
    *  弃用旧会话（保留为普通会话），重跑阶段时以新配置重建。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage === 'done') return;
+    if (!g || !raceCommandAllowed(g, { type: 'updateRole', role }).ok) return;
     // 与建场（normalizeCreateRoles）/载入（normalizePersistedRoles）同一口径：
     // 旧手机包缓存里仍有退役的 omp-rpc 引擎名，或手编载荷可能提交未知 id。
     // 不在这里归一/拒绝，要等到 spawnRole → buildAdapter 才炸 —— 此时赛马已落库、
@@ -575,7 +576,7 @@ export class RaceOrchestrator {
    *  ensureRole 以原配置重建全新会话白纸重跑，避免旧失败尝试锚定新回合。 */
   retryRacer(raceId: string, role: RaceRole): void {
     const g = this.groups.get(raceId);
-    if (!g || (g.stage !== 'planning' && g.stage !== 'rebuttal')) return;
+    if (!g || !raceCommandAllowed(g, { type: 'retryRacer', role }).ok) return;
     if (!(RACER_ROLES as readonly string[]).includes(role)) return;
     const racer = role as RacerRole;
     if (!g.roles[racer] || g.eliminated?.includes(racer)) return;
@@ -607,7 +608,7 @@ export class RaceOrchestrator {
    *  兜底回退白纸重跑当前阶段。只补跑缺产物的那名选手，不动其余。 */
   retryRacerIfMissing(raceId: string, role: RaceRole): void {
     const g = this.groups.get(raceId);
-    if (!g || (g.stage !== 'planning' && g.stage !== 'rebuttal')) return;
+    if (!g || !raceCommandAllowed(g, { type: 'retryRacer', role }).ok) return;
     if (!(RACER_ROLES as readonly string[]).includes(role)) return;
     const racer = role as RacerRole;
     const key = g.stage === 'planning' ? this.planKeyOf(racer) : this.rebutKeyOf(racer);
@@ -666,8 +667,7 @@ export class RaceOrchestrator {
   restartPlanning(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g) return;
-    if (g.stage !== 'planning' && g.stage !== 'rebuttal' && g.stage !== 'judging') return;
-    if (g.adopt || g.finalPlan) return;
+    if (!raceCommandAllowed(g, { type: 'restartPlanning' }).ok) return;
     // 开新代：旧阶段链（若还活着）收尾时会因代际不符静默退出；
     // 同时叫停各在场选手的运行中回合并唤醒僵死等待，避免旧回合
     // 的产出污染新一轮（产物已清空，旧回合落盘也无害，但白烧 token）。
@@ -765,11 +765,8 @@ export class RaceOrchestrator {
    *  「我自己停的」标成「已交付（人工放行）」并把产物回流宿主对话。 */
   overrideAudit(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || !g.audit || g.audit.passed || g.delivered) return;
+    if (!g || !raceCommandAllowed(g, { type: 'overrideAudit' }).ok) return;
     const outcome = raceOutcome(g);
-    // 未终结：正常流程中的人工放行（审计 FAIL 后的回环窗口）。
-    // 已终结：仅「预算耗尽未交付」可事后放行。
-    if (outcome !== undefined && outcome !== 'undelivered') return;
     for (const role of ['builder', 'auditor'] as const) {
       const sid = g.sessions[role];
       if (!sid || !this.pendingTurns.has(sid)) continue;
@@ -789,7 +786,7 @@ export class RaceOrchestrator {
    */
   resume(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage === 'done') return;
+    if (!g || !raceCommandAllowed(g, { type: 'resume' }).ok) return;
     // 先摘打断标记并持久化 —— 即使下面因链还活着而不重跑，也必须消掉
     // 「继续赛马」横幅，否则快照刷新会让横幅复活、可无限点击。
     const hadBanner = !!g.interrupted || !!g.error;
@@ -962,13 +959,8 @@ export class RaceOrchestrator {
   eliminateRacer(raceId: string, role: RaceRole): void {
     const g = this.groups.get(raceId);
     if (!g) return;
-    const window =
-      g.stage === 'planning' || g.stage === 'rebuttal' || (g.stage === 'judging' && !g.adopt);
-    if (!window) return;
-    if (!(RACER_ROLES as readonly string[]).includes(role)) return;
+    if (!raceCommandAllowed(g, { type: 'eliminateRacer', role }).ok) return; // 窗口 + 参赛资格 + 铁规「剩余 ≥2」
     const racer = role as RacerRole;
-    if (!g.roles[racer] || g.eliminated?.includes(racer)) return;
-    if (this.racersOf(g).length <= 2) return; // 铁规：剩余 ≥2
     g.eliminated = [...(g.eliminated ?? []), racer];
     this.touch(g);
     this.host.emit(g.id, { type: 'race.eliminated', role: racer });
@@ -1199,15 +1191,16 @@ export class RaceOrchestrator {
   /** 用户在 UI 上点"采纳 AI 初审建议"：等同于用推荐策略调 adoptStrategy。 */
   acceptPreJudge(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage !== 'judging' || !g.preJudgeRecommendation || g.adopt) return;
-    log.info('race', 'accept pre-judge recommendation', { raceId, strategy: g.preJudgeRecommendation.strategy });
-    this.adoptStrategy(raceId, g.preJudgeRecommendation.strategy);
+    const rec = g?.preJudgeRecommendation;
+    if (!g || !rec || !raceCommandAllowed(g, { type: 'acceptPreJudge' }).ok) return;
+    log.info('race', 'accept pre-judge recommendation', { raceId, strategy: rec.strategy });
+    this.adoptStrategy(raceId, rec.strategy);
   }
 
   /** 用户在 UI 上点"忽略 AI 初审建议"：清除推荐，回到纯人工 4 选 1。 */
   dismissPreJudge(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage !== 'judging' || g.adopt) return;
+    if (!g || !raceCommandAllowed(g, { type: 'dismissPreJudge' }).ok) return;
     log.info('race', 'dismiss pre-judge recommendation', { raceId });
     g.preJudgeRecommendation = undefined;
     this.touch(g);
@@ -1447,9 +1440,10 @@ export class RaceOrchestrator {
    *  「用户中止」与「修复预算耗尽」在 `delivered` 上同为 false，靠既有字段
    *  事后无法区分（见 {@link RaceOutcome}），这个字段是唯一的记录点。 */
   private finish(g: RaceGroup, outcome: RaceOutcome): void {
-    g.outcome = outcome;
-    g.delivered = outcome === 'delivered' || outcome === 'overridden';
-    this.setStage(g, 'done');
+    const terminal = raceTerminalPatch(outcome);
+    g.outcome = terminal.outcome;
+    g.delivered = terminal.delivered;
+    this.setStage(g, terminal.stage);
     this.host.emit(g.id, { type: 'race.done', delivered: g.delivered, overridden: g.auditOverridden });
   }
 

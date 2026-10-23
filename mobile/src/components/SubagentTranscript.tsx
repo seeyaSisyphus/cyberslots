@@ -20,6 +20,7 @@ import { SubagentResultSectionView } from './SubagentResultSection';
 import { BrandSpinner } from './BrandSpinner';
 import { buildRenderItems } from './StreamItems';
 import { StreamPane } from './StreamPane';
+import type { StreamRenderContext } from './StreamItems';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { copyText } from '../services/clipboard';
 
@@ -146,12 +147,22 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
   const beforeNotice = taskPromptTruncated || (showMissing && !taskPrompt)
     ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div>
     : null;
+  // 身份必须稳定：每次渲染新建 ctx 会让 RenderItemNode 的 memo 全部失效（契约 315）。
+  const streamCtx = useMemo<StreamRenderContext>(
+    () => ({
+      hideUndo: true,
+      busy: !closed,
+      foldLongBody: true,
+      onCopyUserPrompt: (text) => {
+        // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
+        void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
+      },
+    }),
+    [closed, showToast, t],
+  );
   return <StreamPane items={visibleItems} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
     showBackToBottom={showBackToBottom}
-    ctx={{ hideUndo: true, busy: !closed, foldLongBody: true, onCopyUserPrompt: (text) => {
-      // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
-      void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
-    } }}
+    ctx={streamCtx}
     before={
       <>
         <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier" />

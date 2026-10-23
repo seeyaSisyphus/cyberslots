@@ -88,7 +88,7 @@ function stageLabelForRace(
   race: RemoteRaceGroup,
   t: (key: MobileMsgKey) => string,
 ): string {
-  if (race.error || (race.stage === 'done' && !race.delivered)) {
+  if (race.error || raceTerminalNeedsAttention(race)) {
     return t('raceHomeStripError');
   }
   if (race.interrupted) {

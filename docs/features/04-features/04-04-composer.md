@@ -117,4 +117,10 @@
   - **根因（功能设计遗漏）**：契约 70「输入框内嵌图片草稿」只按主输入卡规划，放大编辑面（桌面 `ExpandDialog` / 手机端 `ExpandedInputSheet`）未纳入；契约 123 的纯图片放行面也只登记了手机端三处（主会话 / Sidechat / `ExpandedInputSheet`），桌面放大弹窗是漏网的第四个。
   - **改法（`src/renderer/src/components/Composer.tsx`）** —— `ExpandDialog` 新增 `images` / `onOpenImage` / `onRemoveImage` / `onPasteImages` / `onDropFiles` 五个入参，与主输入卡**共用同一份** `attachments` 草稿 state（弹窗内删除即两处同步出列，`removeAttachment` 单一口径）；编辑区由裸 textarea 改为卡片壳（`rounded-xl border border-line bg-bg-input` + `focus-within:border-accent`），顶部 `ImageThumb` 自适应换行缩略图行（56px、hover 显 ×、点击开灯箱 —— 灯箱 `z-50` 压在弹窗 `z-40` 之上，Esc 关灯箱后弹窗仍在），textarea 铺满剩余高度（有图 `pt-1.5` / 无图 `pt-3`）；加图三通道 = **Ctrl+V**（复用 `handleImagePaste`：落临时文件 → 附件）+ **整窗拖放**（复用 `addFiles`，FileTree 内部拖拽的 `TREE_NODE_MIME` 通道照旧）+ **底部 `ImageIcon` 按钮与隐藏 `accept="image/*"` 输入**（非图片文件刻意不入此口 —— 行内胶囊挂在主输入卡里，弹窗期间插进去用户看不见）；发送门禁改 `disabled={!value.trim() && images.length === 0}`。
   - **验证** —— 新增 `src/renderer/src/components/Composer.expandAttachments.test.tsx` 2 例（缩略图/灯箱/删除/纯图片可发；Ctrl+V 粘贴落附件），回归 `Composer.expandCaret` / `Composer.cutAttachments`；契约 203 能红自检逐条通过（去掉缩略图行 / 回退发送门禁为只看文本 / 去掉弹窗 `onPaste` 各自精准转红）。
+## Composer 草稿 Hook 与 useT 引用稳定（2026-10-23 追加）
+
+**背景与判据（功能设计遗漏补齐）**：桌面 `SideChatPanel` 手抄 `Composer` 的草稿初始化、卸载写回、图片预览恢复、`composerDrafts` 回退消费等约 177 行；手机 `RaceLaneSheet` / `SubagentTranscript` 的 `StreamRenderContext` 内联字面量让 `RenderItemNode` memo 失效；`useT()` 每次渲染返回新箭头函数，使所有把 `t` 放依赖的 `useMemo` 静默失效。本轮新增 `src/renderer/src/hooks/useComposerDraft.ts`（Composer 与 SideChatPanel 共用草稿/附件/预览层，chip/segments 仍由 Composer 处理），`RaceLaneSheet` / `SubagentTranscript` 的 `ctx` 改 `useMemo`，`mobile/src/i18n/index.ts` 的 `useT()` 包 `useCallback([locale])`。
+
+**验证**：`useComposerDraft.test.tsx` 7 例（含跨会话防串稿与预览回填）、`Composer.draftChips` / `SideChatPanel.undo` / `RaceLaneSheet` / `SubagentTranscript` 全绿；`typecheck` 四端 0 错误。**待用户实测**：主 Composer 与 SideChat 切会话草稿/图片不串；赛马泳道与子代理转录流式滚动不掉帧。
+
 > [← 返回总览](../index.md)

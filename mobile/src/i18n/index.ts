@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { create } from 'zustand';
 import { zh } from './zh';
 import { en } from './en';
@@ -53,7 +54,12 @@ export const t = translate;
 
 export function useT(): (key: MobileMsgKey, params?: Record<string, string | number>) => string {
   const locale = useI18nStore((s) => s.locale);
-  return (key: MobileMsgKey, params?: Record<string, string | number>) => translate(key, params, locale);
+  // 引用稳定：全移动端大量 useMemo/useCallback 把 t 放依赖数组；若每次渲染新建
+  // 箭头函数，这些 memo 会静默失效（契约 315 的流渲染 ctx 稳定化首当其冲）。
+  return useCallback(
+    (key: MobileMsgKey, params?: Record<string, string | number>) => translate(key, params, locale),
+    [locale],
+  );
 }
 
 export function useLocale(): [MobileLocale, (locale: MobileLocale) => void] {

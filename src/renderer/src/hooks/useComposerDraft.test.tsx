@@ -183,6 +183,47 @@ describe('useComposerDraft', () => {
     expect(useChatStore.getState().draftAttachments[SID]).toEqual(nextAttachments);
   });
 
+  it('同一实例切到另一个会话：先存旧草稿，再载入新会话草稿（SideChat 多分支 Tab 防串稿）', () => {
+    const SID_B = 's-composer-draft-b';
+    useChatStore.setState({
+      sessions: [session(SID), session(SID_B)],
+      drafts: { [SID]: 'A 原草稿', [SID_B]: 'B 原草稿' },
+      draftAttachments: {
+        [SID]: [{ path: IMG_A, name: 'a.png', isImage: true }],
+        [SID_B]: [{ path: IMG_B, name: 'b.jpg', isImage: true }],
+      },
+    } as never);
+    mount(SID);
+    act(() => api!.setText('A 未发送正文'));
+    act(() => {
+      root!.render(<Probe sessionId={SID_B} />);
+    });
+
+    // 旧会话的未发送内容按旧 id 落回 store，新会话加载自己的草稿/附件。
+    expect(useChatStore.getState().drafts[SID]).toBe('A 未发送正文');
+    expect(api!.text).toBe('B 原草稿');
+    expect(api!.attachments.map((a) => a.path)).toEqual([IMG_B]);
+  });
+
+  it('无 key 切会话：restoreInitialPreviews 会为新会话缺预览图片回填', async () => {
+    const SID_B = 's-composer-draft-b2';
+    useChatStore.setState({
+      sessions: [session(SID), session(SID_B)],
+      drafts: { [SID]: '', [SID_B]: '' },
+      draftAttachments: {
+        [SID]: [],
+        [SID_B]: [{ path: IMG_B, name: 'b.jpg', isImage: true }],
+      },
+    } as never);
+    mount(SID, { imagesOnly: true, restoreInitialPreviews: true });
+    act(() => {
+      root!.render(<Probe sessionId={SID_B} options={{ imagesOnly: true, restoreInitialPreviews: true }} />);
+    });
+    await flush();
+    expect(attachmentDataUrl).toHaveBeenCalledWith(IMG_B);
+    expect(api!.attachments.find((a) => a.path === IMG_B)!.preview).toBe(PREVIEW);
+  });
+
   it('会话已删除时卸载不回写草稿', () => {
     const oldAttachment: DraftAttachment = {
       path: IMG_A,

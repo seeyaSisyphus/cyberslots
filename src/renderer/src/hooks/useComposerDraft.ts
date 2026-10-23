@@ -64,6 +64,8 @@ export function useComposerDraft(
   // 卸载 effect 只按 sessionId 重挂，避免快照回调被旧闭包钉死。
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  /** 同一实例被复用到另一个会话时用于「先存旧会话、再载新会话」。 */
+  const prevSessionRef = useRef(sessionId);
 
   /** 图片路径读盘回填预览：读盘失败登记 previewFailed（缩略图显「不可用」而非永久占位）。 */
   const loadImagePreview = (path: string): void => {
@@ -127,6 +129,34 @@ export function useComposerDraft(
   // SideChatPanel 既有行为：恢复的图片草稿缺预览时（object URL 已失效）读盘转
   // data URL 回填，否则 ImageThumb 退化为空白图标占位。Composer 原本不做，故按需开启。
   const restoredPreviews = useRef(false);
+  // 同一实例被复用到另一个会话（SideChat 多分支 Tab 直接切换时 RightDock 复用组件）：
+  // 必须先把旧会话草稿按旧 id 写回 store，再加载新会话草稿并重置预览回填门闩；
+  // 否则 A 分支的未发送文字/图片会留在 B 分支输入框，离开 B 时还会覆盖 drafts[B]。
+  useEffect(() => {
+    const prev = prevSessionRef.current;
+    if (prev === sessionId) return;
+    prevSessionRef.current = sessionId;
+    const state = useChatStore.getState();
+    if (state.sessions.some((m) => m.id === prev)) {
+      useChatStore.setState((s) => ({
+        drafts: { ...s.drafts, [prev]: textRef.current },
+        draftAttachments: { ...s.draftAttachments, [prev]: attachmentsRef.current },
+      }));
+    }
+    const stored = useChatStore.getState().draftAttachments?.[sessionId] ?? [];
+    const nextAttachments = imagesOnly ? stored.filter((a) => a.isImage) : stored;
+    setText(useChatStore.getState().drafts[sessionId] ?? '');
+    setAttachments(nextAttachments);
+    restoredPreviews.current = false;
+    // 无 key 的实例复用路径也要为新会话补图片预览回填（有 key 时组件重建走下面的
+    // 首次挂载 effect；这里覆盖无 key 的 Hook 自身契约）。
+    if (optionsRef.current?.restoreInitialPreviews) {
+      for (const a of nextAttachments) {
+        if (!a.preview) loadImagePreview(a.path);
+      }
+      restoredPreviews.current = true;
+    }
+  }, [sessionId, imagesOnly]);
   useEffect(() => {
     if (!optionsRef.current?.restoreInitialPreviews) return;
     if (restoredPreviews.current) return;

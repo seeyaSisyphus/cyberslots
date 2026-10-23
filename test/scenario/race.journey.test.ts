@@ -8,10 +8,13 @@
  *   J2 judging 等待决策时重启：纯等待态原样恢复（不被误判为被打断），重启后仍可继续采纳到完赛。
  *   J3 building 进行中重启：标记被打断（双端口径一致：桌面成员状态 stopped、手机投影 interrupted），
  *      resume 后重跑当前环节并完赛。
+ *   J4 旧版 races.json（裸数组）：照常载入并恢复等待决策态，落盘升级为带 schemaVersion 的信封。
  *
  * 引擎只用脚本替身；任何一层被改坏（编排器、SessionManager 的 race 分支、投影、持久化、共享判据），
  * 这里都会红。纪律见 harness.ts 文件头。
  */
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { raceAwaitingDecision, raceOutcome } from '@shared/race';
 import type { RaceGroup, RaceRoleConfigs } from '@shared/race';
@@ -89,6 +92,12 @@ describe('赛马全链旅程（场景）', () => {
 
     // 人工采纳 → 裁判出最终方案 → 等待定稿
     world.races.adopt(g.id, 'adoptA');
+    // 越界命令被 raceMachine 拒绝（编排器/RPC 共用准入；桌面 RaceManager 自 P3 起
+    // 经 race.error 反馈，不再静默）：同一决策不得被重复采纳；没有最终方案不得定稿。
+    world.races.adopt(g.id, 'adoptB');
+    world.races.finalize(g.id);
+    expect(g.adopt?.strategy).toBe('adoptA');
+    expect(g.stage).toBe('judging');
     await until(world, 'finalPlan', () => !!g.finalPlan);
     ends = bothEnds(world, g);
     expect(ends.remote.hasFinalPlan).toBe(true);
@@ -174,4 +183,25 @@ describe('赛马全链旅程（场景）', () => {
     expect(raceOutcome(g2)).toBe('delivered');
     expect(toRemoteRaceGroup(g2, world.sessions).interrupted).toBeFalsy();
   }, 120_000);
+
+  it('J4 旧版 races.json（裸数组）：照常载入并恢复等待决策态，落盘升级为 v1 信封', async () => {
+    world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
+    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id });
+    await until(world, 'judging', () => g.stage === 'judging');
+    await world.shutdown();
+
+    // 把落盘文件还原成历史形态（裸数组，无版本号）
+    const file = join(state.dir, 'races.json');
+    const current = JSON.parse(readFileSync(file, 'utf8')) as { races: RaceGroup[] };
+    writeFileSync(file, JSON.stringify(current.races), 'utf8');
+
+    world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
+    const g2 = world.races.get(g.id) as RaceGroup;
+    expect(g2.stage).toBe('judging');
+    expect(bothEnds(world, g2).remote.awaitingDecision).toBe(true);
+    const upgraded = JSON.parse(readFileSync(file, 'utf8')) as { schemaVersion: number; races: RaceGroup[] };
+    expect(upgraded.schemaVersion).toBe(1);
+    expect(upgraded.races.map((r) => r.id)).toEqual([g.id]);
+  }, 90_000);
 });

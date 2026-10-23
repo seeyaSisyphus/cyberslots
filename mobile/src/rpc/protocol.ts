@@ -6,6 +6,7 @@
 import type { BackgroundTaskKind, BackgroundTaskStatus } from '@shared/backgroundTask';
 import type { ErrorDetail } from '@shared/errorDetail';
 import type { RemoteSubagentActivity } from '@shared/subagentLiveness';
+import type { RemoteRaceResult, RemoteRaceRoleConfig as SharedRemoteRaceRoleConfig } from '@shared/remote';
 import type { ReviewFindings } from '@shared/types';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
@@ -876,19 +877,6 @@ export type RemoteSkillProposalStatusResult =
   | { ok: true; items: RemoteSkillProposalItemStatus[] }
   | { ok: false; code: string; error: string; items?: RemoteSkillProposalItemStatus[] };
 
-/** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
-export interface RemoteRaceResult {
-  raceId: string;
-  prompt: string;
-  finalPlan: string;
-  version: number;
-  delivered: boolean;
-  overridden?: boolean;
-  auditPassed: boolean;
-  repairRound: number;
-}
-
-
 /** 选区引用魔法贴投影（桌面 shared/remote.ts RemoteSelectionRef 同构拷贝）：
  *  marker 由桌面主进程预计算，手机端直接用作气泡切分锚点；快照正文经
  *  session.selectionSnapshot 按需拉取。 */
@@ -1270,153 +1258,35 @@ export interface SessionRuntimeView {
   };
 }
 
-export type RemoteRaceStage =
-  | 'config'
-  | 'planning'
-  | 'rebuttal'
-  | 'judging'
-  | 'building'
-  | 'auditing'
-  | 'repairing'
-  | 'done';
+// ── 赛马 wire 类型 ────────────────────────────────────────────────────────
+// 真源在 @shared/race（领域词表）与 @shared/remote（race.* 投影）。移端只做
+// **别名再导出**：桌面加字段/加阶段时手机端类型自动跟随，不再手抄一份。
+// 唯一的移端差异是 `engine` —— 手机 wire 上引擎 id 不参与判别（与上方
+// `EngineId` 的投影口径一致），故仅对该字段放宽为 string，其余字段仍经
+// Omit 继承 canonical（新增字段无需改这里）。
+export type {
+  RaceStage as RemoteRaceStage,
+  RaceRole as RemoteRaceRole,
+  RacePreJudgeMode as RemoteRacePreJudgeMode,
+  RaceAdoptStrategy as RemoteRaceAdoptStrategy,
+  RaceStageStats as RemoteRaceStageStats,
+  RaceStats as RemoteRaceStats,
+} from '@shared/race';
 
-export type RemoteRaceRole =
-  | 'racerA'
-  | 'racerB'
-  | 'racerC'
-  | 'judge'
-  | 'builder'
-  | 'auditor'
-  | 'preJudge';
+export type {
+  RemoteRaceArtifact,
+  RemoteRaceArtifactKind,
+  RemoteRaceCreateResult,
+  RemoteRaceDefaults,
+  RemoteRaceGroup,
+  RemoteRaceResult,
+  RemoteRaceRoleDefault,
+  RemoteRaceRoleView,
+} from '@shared/remote';
 
-/** 赛马角色配置投影：只给显示字段。 */
-export interface RemoteRaceRoleConfig {
-  engine: EngineId;
-  modelId?: string;
-  effort?: string;
-  /** dsh agent preset（仅 builder 行可选；选手/裁判/审计由主进程硬编码 standard）。 */
-  agentPreset?: string;
-}
+/** 赛马角色配置投影：canonical 的 engine 是 EngineId 联合，移端按 string 放宽。 */
+export type RemoteRaceRoleConfig = Omit<SharedRemoteRaceRoleConfig, 'engine'> & { engine: EngineId };
 
-/** 赛马角色实时视图投影（race.list 聚合）。 */
-export interface RemoteRaceRoleView {
-  status?: SessionStatus;
-  activity?: string;
-  finished: boolean;
-  active: boolean;
-  /** 以失败收场（AI 初审降级）→ 停止态而非冲线。 */
-  failed?: boolean;
-  inputTokens?: number;
-  outputTokens?: number;
-}
-
-/** 手机可渲染的赛马组投影。普通 session.list 仍排除角色会话。 */
-export interface RemoteRaceGroup {
-  id: string;
-  prompt: string;
-  stage: RemoteRaceStage;
-  /** 当前阶段 **AI 运行窗起点**（无 AI 在跑时缺省 = 停表：等用户决策/批注/
-   *  审核、阶段间隙、故障待处理）。手机端走针据此起停，与桌面同口径。 */
-  stageAt?: number;
-  interrupted?: boolean;
-  error?: string;
-  repairRound: number;
-  parentSessionId?: string;
-  eliminated?: RemoteRaceRole[];
-  roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>>;
-  sessions: Partial<Record<RemoteRaceRole, string>>;
-  roleViews: Partial<Record<RemoteRaceRole, RemoteRaceRoleView>>;
-  artifacts?: Partial<Record<'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC', boolean>>;
-  finalPlanVersion: number;
-  hasFinalPlan: boolean;
-  awaitingDecision: boolean;
-  awaitingFinalize: boolean;
-  preJudgeReviewing: boolean;
-  adoptStrategy?: RemoteRaceAdoptStrategy;
-  lastAnnotation?: string;
-  /** 最新审计结论摘要（正文经 race.artifact kind='audit' 拉取）。 */
-  audit?: { passed: boolean; issues: string[]; hasBody: boolean };
-  /** 审计未通过但用户已人工放行交付。 */
-  auditOverridden?: boolean;
-  /** claude 别名槽位 → 展示名（与桌面 `claudeModelLabels` 同源同值：同一个
-   *  `readClaudeAliasModelMap`）。角色行/产物芯片必须据此把 sonnet 等槽位别名
-   *  显示为转接后的真实模型名；无映射时回落内置友好名。仅角色里有 claude 时下发。 */
-  modelLabels?: Record<string, string>;
-  /** 各阶段累计用时/token/费用（纯数字摘要）。 */
-  stats?: RemoteRaceStats;
-  /** AI 初审推荐一行结论（detail 经 race.artifact kind='preJudgeDetail' 拉取）。 */
-  preJudgeRecommendation?: { strategy: RemoteRaceAdoptStrategy; summary: string };
-  /** 审计↔修复回环上限（配合 repairRound）。 */
-  maxRepairRounds: number;
-  delivered?: boolean;
-  /** 终局性质（与桌面 @shared/race 的 RaceOutcome 同值域）：'undelivered' =
-   *  修复预算耗尽未交付（需要人决策），'aborted' = 用户中止/宿主收敛。
-   *  判定一律走 @shared/race 的 raceOutcome()，勿自行拼 delivered/stage。 */
-  outcome?: 'delivered' | 'overridden' | 'undelivered' | 'aborted';
-  createdAt: number;
-  updatedAt: number;
-  /** 角色会话最大 updatedAt（服务端聚合）。赛马角色会话不进手机端 session.list
-   *  （`isRemoteVisible` 一律滤掉），客户端因此缺了「宿主后代」的活动信号 ——
-   *  家族时间戳冒泡断链，赛马在跑的宿主会按自身旧时间沉底。客户端据此合成家族
-   *  节点补全链路，口径与桌面「角色会话挂接宿主」的冒泡严格同源（契约 250：
-   *  只用真实活动时间，不改写任何会话的 updatedAt）。无角色会话时缺省。 */
-  activeAt?: number;
-}
-
-
-export type RemoteRacePreJudgeMode = 'off' | 'suggest' | 'auto' | 'designate';
-export type RemoteRaceAdoptStrategy = 'adoptA' | 'adoptB' | 'adoptC' | 'preferA' | 'preferB' | 'preferC';
-
-/** 手机端发令面板的赛马默认配置（race.defaults 响应）。 */
-export interface RemoteRaceRoleDefault {
-  engine: EngineId;
-  modelId: string;
-  effort?: string;
-}
-
-export interface RemoteRaceDefaults {
-  enableRacerC: boolean;
-  defaultPreJudgeMode: RemoteRacePreJudgeMode;
-  defaultDesignateStrategy?: RemoteRaceAdoptStrategy;
-  roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleDefault>>;
-}
-
-/** race.create 返回。 */
-export interface RemoteRaceCreateResult {
-  raceId: string;
-  race: RemoteRaceGroup;
-}
-
-/** 赛马产物类别（race.artifact 按需拉取；投影只外发存在性位图）。 */
-export type RemoteRaceArtifactKind =
-  | 'planA'
-  | 'planB'
-  | 'planC'
-  | 'rebuttalA'
-  | 'rebuttalB'
-  | 'rebuttalC'
-  | 'finalPlan'
-  | 'audit'
-  | 'preJudgeDetail';
-
-/** race.artifact 响应：kind 回显 + 正文（尚未产出时 text 为空串）。 */
-export interface RemoteRaceArtifact {
-  kind: RemoteRaceArtifactKind;
-  text: string;
-}
-
-/** 赛马单阶段累计统计（与桌面 RaceStageStats 同构；kimi 会话不计 token）。 */
-export interface RemoteRaceStageStats {
-  durationMs: number;
-  inputTokens: number;
-  outputTokens: number;
-  cachedTokens?: number;
-  costUsd?: number;
-}
-
-export type RemoteRaceStats = Partial<
-  Record<'planning' | 'rebuttal' | 'judging' | 'building' | 'auditing' | 'repairing', RemoteRaceStageStats>
->;
 /** 会话摘要（session.digests；桌面 src/shared/remote.ts SessionDigest 同构拷贝）：
  *  首页卡片 = 总控台同款驾驶舱的数据源 —— 上下文占用环 / todo 计划进度 /
  *  当前执行内容一行文字。全部字段可缺省，按缺省隐藏。 */
