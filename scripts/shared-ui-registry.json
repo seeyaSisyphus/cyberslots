@@ -64,6 +64,15 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 120 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "RowIconSlot",
+      "shared": "src/shared-ui/components/RowIconSlot.tsx",
+      "desktop": "src/renderer/src/components/RowIconSlot.tsx",
+      "mobile": "mobile/src/components/RowIconSlot.tsx",
+      "exports": ["RowIconSlot"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

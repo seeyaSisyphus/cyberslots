@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { orbitStarPath } from '@shared/starGlyphs';
 import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
@@ -21,6 +21,7 @@ import { errorCardView } from '@shared/errorDetail';
 import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
 import { SkillProposalCard } from './SkillProposalCard';
+import { RowIconSlot } from './RowIconSlot';
  import {
   ArrowUpRight,
    Bot,
@@ -1396,22 +1397,7 @@ export function Collapsible({ open, children }: { open: boolean; children: React
   );
 }
 
-/** 单行左侧对齐图标插槽（14px 定宽定高 + 居中对齐，让 13px 图标、12px/14px spinner 与 3px 竖刻度在同一垂线上中心对齐）。 */
-export function RowIconSlot({
-  children,
-  className = '',
-  style,
-}: {
-  children: ReactNode;
-  className?: string;
-  style?: CSSProperties;
-}): JSX.Element {
-  return (
-    <span className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center ${className}`} style={style}>
-      {children}
-    </span>
-  );
-}
+export { RowIconSlot };
 
 /** 思考块 — 无边框。流式中：图标 + `activity-text` 双层流光 "Thinking"，正文默认展开限高
  *  5 行自动滚底（无滚动条，向上卷入顶部时文字渐隐柔化、无块状阴影）；结束后自动折叠成 "Thought for Ns"，点击展开全文。

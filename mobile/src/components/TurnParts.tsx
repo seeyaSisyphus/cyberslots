@@ -85,6 +85,7 @@ import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 // 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
 import { hasBody, useMessageBody } from './useToolBody';
 import { SkillProposalCard } from './SkillProposalCard';
+import { RowIconSlot } from './RowIconSlot';
 
 // ------------------------------------------------------------------ 图标
 
@@ -240,22 +241,7 @@ export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass'
   );
 }
 
-/** 单行左侧对齐图标插槽（14px 定宽定高 + 居中对齐，让 13px 图标、12px/13px spinner 与 3px 竖刻度在同一垂线上对齐）。 */
-export function RowIconSlot({
-  children,
-  className = '',
-  style,
-}: {
-  children: React.ReactNode;
-  className?: string;
-  style?: React.CSSProperties;
-}): JSX.Element {
-  return (
-    <span className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center ${className}`} style={style}>
-      {children}
-    </span>
-  );
-}
+export { RowIconSlot };
 
 // ------------------------------------------------------------- 折叠容器
 
