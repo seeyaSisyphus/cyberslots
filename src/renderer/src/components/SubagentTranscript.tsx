@@ -34,12 +34,13 @@ import {
 } from '@shared/subagentTranscript';
 import { buildStream, collapseSnapshotRuns, foldFinishedTurns, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@shared/toolPresentation';
-import { fmtDurationShort, fmtTokens, fmtElapsed } from '@shared/format';
+import { fmtElapsed } from '@shared/format';
 import { Collapsible, MdCode, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
+import { SubagentStats } from './SubagentStats';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -538,33 +539,7 @@ export function SubagentSection({
   return bare ? body : <div className="border-t border-line bg-bg-panel px-3 py-2">{body}</div>;
 }
 
-/** 子代理三维性能指标（tok / 耗时 / 工具数）—— 双端同款（手机 `SubagentStats` 镜像件）。
- *
- *  **不自带上边框**：本件与转录同属「过程区」，区内不画线，入口线由容器唯一承担
- *  （2026-09-27 分隔线收敛）。桌面此前**有转录时根本不渲染本块** —— 那是 b4e19d1
- *  引入转录流时把整个旧面板（stats/events/tail/summary）原样降级成 `transcript===0`
- *  回退分支的连带结果，并非有意设计；手机端自始恒渲染，且 AGENTS.md 契约 29 明确
- *  「展开首位呈现性能指标」（无「有转录时不显示」条件），故此处补齐双端一致。
- *
- *  **模块身份靠标签而非分隔线**：`用量` 小标与转录的 `过程` 同款（uppercase tracking
- *  弱色），线少了但「这是另一块」照样一眼可辨。 */
-export function SubagentStats({
-  stats,
-}: {
-  stats: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
-}): JSX.Element {
-  const t = useT();
-  return (
-    <>
-      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentUsage')}</div>
-      <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-ink-faint">
-        {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
-        {stats.totalDurationMs != null && <span>{fmtDurationShort(stats.totalDurationMs)}</span>}
-        {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
-      </div>
-    </>
-  );
-}
+export { SubagentStats };
 
 /** 卡内就地展开：限高内滚。 */
 export function SubagentTranscript({

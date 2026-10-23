@@ -91,6 +91,20 @@
       "exports": ["ThinkingRevealWindow"],
       "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "SubagentStats",
+      "shared": "src/shared-ui/components/SubagentStatsView.tsx",
+      "desktop": "src/renderer/src/components/SubagentStats.tsx",
+      "mobile": "mobile/src/components/SubagentStats.tsx",
+      "exports": ["SubagentStatsView"],
+      "publicExports": { "SubagentStats": "SubagentStatsView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入 usage 标签，showIcons=false（纯文本），标签字号 text-[10px]",
+        "mobile": "memo 适配器：useT 注入 usage 标签，showIcons=true（⚡/⏱️/🔧），标签字号 text-[9.5px]"
+      },
+      "wrapperBudget": { "lines": 16, "statements": 3, "tokens": 120 },
+      "copyRunTokens": 40
     }
   ]
 }

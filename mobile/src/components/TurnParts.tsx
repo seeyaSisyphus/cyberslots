@@ -71,6 +71,7 @@ import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
 import { SubagentLivenessChip } from './SubagentLivenessChip';
+import { SubagentStats } from './SubagentStats';
 import { haptics } from '../services/haptics';
 import { TaskLegacyMembers } from './TaskLegacyMembers';
 import { legacyBadgeVisibility, taskCardTitle, taskSheetProps, taskTranscriptNotice } from './taskCardLegacy';
@@ -1585,38 +1586,7 @@ export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
 // 轨道小星 path 已下沉 @shared/starGlyphs（与桌面/手机 PlanetOrbit 同一份）。
 
-/**
- * 子代理三维性能指标（tok / 耗时 / 工具数）—— **双端唯一实现**（桌面 SubagentSection
- * 同款口径的镜像件；桌面在 `src/renderer/src/components/SubagentTranscript.tsx`）。
- *
- * 视觉契约（2026-09-27 分隔线收敛 + 模块身份）：
- *  - **只出内容，不出 chrome**（无边框、无底色、无 padding）—— 面板外框由调用方给，
- *    这样它才能与紧随其后的转录**共用同一条入口线**：stats 在场时由 stats 承担
- *    「卡头 → 过程」那条线，转录容器就不再画线（否则两面板各画一条 = 两根连排横线，
- *    这是「线太多」的主因）。
- *  - **模块身份靠标签而非分隔线**：`用量` 小标与转录的 `执行过程` 同款（uppercase
- *    tracking 弱色），线少了但「这是另一块」照样一眼可辨 —— 卡内既有设计语言本就
- *    如此（任务 / 结果摘要 / 执行过程都靠标签立身份）。
- *  - 数值行**不再挂 `border-b`** —— 它下面没有需要分隔的东西，纯冗余（旧实现有）。
- *  - 图标（⚡/⏱️/🔧）是手机端口径；桌面同位置只给纯文本，双端语义一致、字面各随其端。
- */
-export function SubagentStats({
-  stats,
-}: {
-  stats: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
-}): JSX.Element {
-  const t = useT();
-  return (
-    <>
-      <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentUsage')}</div>
-      <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-ink-faint">
-        {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
-        {stats.totalDurationMs != null && <span>⏱️ {fmtDurationShort(stats.totalDurationMs)}</span>}
-        {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
-      </div>
-    </>
-  );
-}
+export { SubagentStats };
 
 /** 子代理任务卡（TaskCard 移动端高科技感重塑）：
  *  左侧星环公转 Loading + 纯净宽标题 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
