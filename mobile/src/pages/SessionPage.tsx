@@ -17,7 +17,7 @@ import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, 
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { racesForSession } from '@shared/raceSelect';
-import { engineDisplayLabel, planModeSupported, type EngineId } from '@shared/types';
+import { engineDisplayLabel, planModeSupported, type EngineId, type SteerCancelResult } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -972,6 +972,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   /** 正在请求引导的队列项（行内 spinner/禁用操作，桌面 QueuePanel 同口径）。 */
   const [steeringId, setSteeringId] = useState<string | null>(null);
   /** steer 桥接排除表：steer 撞空闲降级直发（4005）时 doSend 已自建乐观气泡，
+  /** 正在撤回的队列项（撤回 RPC 往返期间按钮显示 spinner）。 */
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
    *  队列移除观察者不得再为该 id 补桥接气泡（防双泡）。id 一次性使用，无需清理。 */
   const steerBridgeSkipRef = useRef<Set<string>>(new Set());
   // ── 队列框进/离场状态机（同桌面 QueuePanel 动效口径）──
@@ -1326,6 +1328,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
 
   const handleArchivedRestore = async (): Promise<void> => {
+  /** 「引导中可撤回」能力位：桌面 claude/opencode/dsh 为 true；旧快照缺省 = false。 */
+  const steerCancelCapable = runtime?.capabilities?.steerCancel === true;
     if (archivedBusy) return;
     setArchivedBusy(true);
     const ok = await restoreArchivedSession(sessionId);
@@ -1369,6 +1373,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [goalMode]);
 
   // ── Goal 状态横条（桌面 GoalBar 同构）：引擎真实 goal 状态经 session.runtime
+  // 撤回在途状态是组件态：切会话必须复位，否则新会话的 X 会被上一会话的
+  // cancellingId 单槽守卫静默吞掉。
+  useEffect(() => {
+    setCancellingId(null);
+  }, [sessionId]);
   //  投影（goal.update 事件喂值），与 Plan 互斥——plan 激活时隐藏（codex 同款）。
   const activeGoal = runtime?.goal ?? null;
   const showGoalPill = !!activeGoal && !isPlan;
@@ -4785,7 +4794,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       return;
     }
     setSteeringId(q.id);
-    setQueuedSteering(sessionId, q.id, true);
+    setQueuedSteering(sessionId, q.id, true, false);
     try {
       if (q.synced) {
         await client.call('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
@@ -4796,12 +4805,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         const list = useRemoteStore.getState().queues[sessionId] ?? [];
         const from = list.findIndex((x) => x.id === q.id);
         if (from > 0) moveQueued(sessionId, from, 0);
-        setQueuedSteering(sessionId, q.id, false);
+        setQueuedSteering(sessionId, q.id, false, false);
         showToast('未连接 · 已插队到队首');
         return;
       }
       const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
       const fileRefs = workspaceFileRefs(q.fileAttachments);
+        // 桌面转发链路在返回前已 await 真正的 sessionSteer（含引擎受理），
+        // 此处可安全标为已受理；后续桌面快照会继续对账。
+        setQueuedSteering(sessionId, q.id, true, true);
       const r = await client.call<{ ok: true; steered?: boolean }>(
         'session.steerQueued',
         { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}) },
@@ -4814,7 +4826,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       } else {
         // 引擎不收（无原生 steer / 当前回合不可注入）：清「引导中」标记，
         // 降级插队到队首（桌面 steerQueued 的 moved/head 提示同文案）。
-        setQueuedSteering(sessionId, q.id, false);
+        setQueuedSteering(sessionId, q.id, false, false);
         const list = useRemoteStore.getState().queues[sessionId] ?? [];
         const from = list.findIndex((x) => x.id === q.id);
         if (from > 0) {
@@ -4863,6 +4875,42 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!q || leavingIds.has(q.id) || leavingIds.size > 0) return;
     haptics.selection();
     const fromList = q.synced
+  /** 撤回一条「引导中」的 steer（桌面 Composer 同语义）：成功只清 steering 标记、
+   *  队列项保留原位；consumed/unsupported/unknown 如实提示，不静默删除。 */
+  const cancelQueuedItem = async (q: QueuedMessage): Promise<void> => {
+    if (!session || cancellingId || steeringId === q.id || !q.steering || q.steerAcked === false) return;
+    if (runtime?.capabilities?.steerCancel !== true) return;
+    haptics.impact('light');
+    setCancellingId(q.id);
+    try {
+      const r = await client.call<{ ok: true; result: SteerCancelResult }>(
+        'session.cancelSteer',
+        { sessionId, messageId: q.id },
+        30_000,
+      );
+      const result = r?.result;
+      if (result === 'cancelled') {
+        setQueuedSteering(sessionId, q.id, false, false);
+        showToast('已撤回引导，已回到队列');
+      } else if (result === 'consumed') {
+        showToast('已进入当前回合，无法撤回');
+      } else if (result === 'unsupported') {
+        showToast('当前引擎不支持撤回引导');
+        void refreshQueuedSnapshot();
+      } else {
+        showToast('撤回失败，请稍后重试');
+        void refreshQueuedSnapshot();
+      }
+    } catch (err) {
+      if (err instanceof RpcError && err.code === 4009) showToast('会话正在回退，请稍候再试');
+      else showToast('撤回失败，请稍后重试');
+      // 撤回超时/断线时桌面可能已生效：拉一次权威快照，避免行永久卡在「引导中」。
+      void refreshQueuedSnapshot();
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
       ? (useRemoteStore.getState().queues[sessionId] ?? []).filter((x) => x.synced)
       : [];
     const from = q.synced ? Math.max(0, fromList.findIndex((x) => x.id === q.id)) : index;
@@ -5620,15 +5668,38 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                             引导中…
                           </span>
                         )}
-                        <button
-                          disabled={steeringId !== null || q.steering}
-                          onClick={() => void steerQueuedItem(q)}
-                          className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
-                          style={{ color: 'var(--ink-faint)' }}
-                          aria-label="引导"
-                        >
-                          <ArrowUp size={12} className="rotate-45" />
-                        </button>
+                        {q.steering && steerCancelCapable ? (
+                          steeringId === q.id || q.steerAcked === false || cancellingId === q.id ? (
+                            <button
+                              disabled
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 disabled:opacity-40"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="引导中"
+                            >
+                              <BrandSpinner size={12} color="var(--accent)" />
+                            </button>
+                          ) : (
+                            <button
+                              disabled={cancellingId !== null}
+                              onClick={() => void cancelQueuedItem(q)}
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="撤回引导"
+                            >
+                              <X size={12} />
+                            </button>
+                          )
+                        ) : (
+                          <button
+                            disabled={steeringId !== null || q.steering}
+                            onClick={() => void steerQueuedItem(q)}
+                            className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
+                            style={{ color: 'var(--ink-faint)' }}
+                            aria-label="引导"
+                          >
+                            <ArrowUp size={12} className="rotate-45" />
+                          </button>
+                        )}
                         {/* 引导中的行隐藏编辑/删除（与桌面 Composer 同口径）：引擎侧
                             仍持有该条 steer，本地删掉会「界面没了、引擎照样消费」
                             （幽灵回显）；撤回成功（steering 清掉）后恢复。 */}

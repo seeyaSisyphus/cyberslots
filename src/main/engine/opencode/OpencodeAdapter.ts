@@ -448,6 +448,10 @@ export class OpencodeAdapter implements EngineAdapter {
    *  准备的 `earlySteerAcks` 因此整体删除（少一个容器、少一条竞态路径）。
    *  引擎回执若换了 id（异常漂移），响应落地时**追加登记**兜底。 */
   private readonly pendingSteerAck = new Map<string, string>();
+  /** 已由用户撤回的 inbox id（有界）：引擎的 prompt id 按项目持久，撤回后同 id
+   *  重投仍会 409；此时不能按「上一次超时重试已入队」当成已投递，否则这次引导
+   *  从未进入引擎却会被 60s 兜底回显成已送达。 */
+  private readonly cancelledInboxIds = new Set<string>();
   /** 撤回在途登记：`inboxID` → waiter（等 `session.inbox.cancelled` / `delivered` 对账）。
    *
    *  `DELETE …/inbox/{id}` 的 **204 不可当成功凭据**：服务端删除 handler 会吞掉
@@ -650,6 +654,7 @@ export class OpencodeAdapter implements EngineAdapter {
     for (const waiter of this.pendingSteerCancels.values()) {
       clearTimeout(waiter.timer);
       waiter.resolve('unknown');
+    this.cancelledInboxIds.clear();
     }
     this.pendingSteerCancels.clear();
     this.pendingChildIds.clear();
@@ -773,6 +778,17 @@ export class OpencodeAdapter implements EngineAdapter {
           inboxId: engineId,
         });
         return true;
+        // 先排除「这条 id 是我们刚撤回的」：id 命名空间持久，撤回后重投同 id
+        // 必然 409，但它并未进入引擎。按未投递返回 false，让调用方降级为队首
+        // 排队（回合结束按普通 prompt 派发，不再复用这个已作废的 steer id）。
+        if (this.cancelledInboxIds.delete(engineId)) {
+          this.pendingSteerAck.delete(engineId);
+          log.warn('engine.opencode', 'steer id was cancelled earlier — 409 is not a delivery', {
+            sessionId: this.sessionID,
+            inboxId: engineId,
+          });
+          return false;
+        }
       }
       // 404 = 会话刚被关掉/换代（预期竞态，调用方降级即可，不污染审计面板）；
       // 其余一律上审计表 —— codex 的教训：字段名错会让原生引导**从未生效**却不报错。
@@ -952,6 +968,15 @@ export class OpencodeAdapter implements EngineAdapter {
     );
     log.warn('engine.opencode', 'steer cancelled by engine (never delivered)', { messageId, inboxId });
   }
+    if (known) {
+      // 记住「这条 id 已被用户撤回」：同 id 重投的 409 不是「已入队」。
+      this.cancelledInboxIds.add(inboxId);
+      while (this.cancelledInboxIds.size > 64) {
+        const oldest = this.cancelledInboxIds.values().next().value;
+        if (oldest === undefined) break;
+        this.cancelledInboxIds.delete(oldest);
+      }
+    }
 
   private confirmSteer(inboxId: string): void {
     const messageId = this.pendingSteerAck.get(inboxId);

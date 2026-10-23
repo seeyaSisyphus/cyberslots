@@ -74,6 +74,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 状态查询只读，但 discovered 目标要扫技能目录；给 30s 余量，避免慢盘误报超时。
   'skill.proposalStatus': 30_000,
   'session.steerQueued': 120_000,
+  'session.cancelSteer': 30_000,
   'session.fork': 120_000,
   'session.forkToEngine': 120_000,
   // engineSwitchPlan 是纯测量（读历史估 token、解析目标窗口），无副作用也不 spawn

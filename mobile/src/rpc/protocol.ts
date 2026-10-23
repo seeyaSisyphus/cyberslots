@@ -74,6 +74,9 @@ export interface RemoteQueuedItem {
   /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
   goal?: boolean;
 }
+  /** steer 是否已被引擎受理：false = 仍在途/尚未受理（只显示 spinner，不显示撤回入口）；
+   *  缺省（旧快照）= 已受理。 */
+  steerAcked?: boolean;
 
 /** 队列项被桌面派发消费的通知载荷（session.queueConsumed 推送；桌面
  *  shared/remote.ts RemoteQueueConsumedItem 同构拷贝）。仅派发消费时推送，

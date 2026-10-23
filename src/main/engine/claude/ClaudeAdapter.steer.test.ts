@@ -531,9 +531,9 @@ describe('cancelSteer：cancel_async_message 按 uuid 撤回', () => {
     as.handleLine(lifecycle(uuid, 'cancelled'));
     await expect(pending).resolves.toBe('cancelled');
     expect(as.pendingSteerUuids.size).toBe(0);
-    // 引擎自行撤销的权威通知（reason:'engine'）；SessionManager 侧与 'cancelled'
-    // 返回值的 reason:'user' 转发幂等。
-    expect(steerCancelled(events)).toEqual([{ type: 'steer.cancelled', messageId: 'q-1', reason: 'engine' }]);
+    // 用户主动撤回（cancelPending）经命运帧收口：reason 如实标 'user'，
+    // 与 SessionManager 的返回值转发一致。
+    expect(steerCancelled(events)).toEqual([{ type: 'steer.cancelled', messageId: 'q-1', reason: 'user' }]);
     await adapter.dispose();
   });
 
@@ -571,7 +571,7 @@ describe('cancelSteer：cancel_async_message 按 uuid 撤回', () => {
     as.handleLine(lifecycle(uuid, 'cancelled'));
     await expect(pending).resolves.toBe('cancelled');
     expect(as.pendingSteerUuids.size).toBe(0);
-    expect(steerCancelled(events)).toEqual([{ type: 'steer.cancelled', messageId: 'q-1', reason: 'engine' }]);
+    expect(steerCancelled(events)).toEqual([{ type: 'steer.cancelled', messageId: 'q-1', reason: 'user' }]);
     // 用户主动撤回成功：不得再发「未送达…请重新发送」的误导公告（那是引擎
     // 自行丢弃的文案；撤回成功时它会让用户重发一条刚撤回的内容）。
     expect(events.filter((e) => e.type === 'system.notice')).toHaveLength(0);

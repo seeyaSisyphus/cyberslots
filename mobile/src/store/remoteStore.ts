@@ -138,6 +138,9 @@ export interface QueuedMessage {
   synced?: boolean;
   /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
   steering?: boolean;
+  /** steer 是否已被引擎受理：false = 仍在途/尚未受理（只显示 spinner，不显示撤回入口）；
+   *  缺省（旧快照）= 已受理。 */
+  steerAcked?: boolean;
   /** 不确定是否送达的超时兜底项：本地补发时必须复用此 nonce（session.send 超时
    *  时即原 nonce；session.enqueue 超时时为兜底项新生成），且在补发前先与历史
    *  对账，若消息已落盘则直接撤单，避免「桌面已接单 + 本机队列又补发」的重复。 */
@@ -362,7 +365,7 @@ interface RemoteStore extends PersistedState {
   removeQueued: (sessionId: string, id: string) => void;
   moveQueued: (sessionId: string, from: number, to: number) => void;
   /** 乐观置位/清除某条排队消息的 steering 瞬态（引导请求在途时立即反馈）。 */
-  setQueuedSteering: (sessionId: string, id: string, steering: boolean) => void;
+  setQueuedSteering: (sessionId: string, id: string, steering: boolean, steerAcked?: boolean) => void;
   /** 桌面队列快照对账（session.queued 推送 / session.getQueued 拉取共用）：
    *  以桌面投影替换本会话 synced 镜像，保留本机未委托条目。 */
   applyQueuedSnapshot: (sessionId: string, items: RemoteQueuedItem[]) => void;
@@ -1679,11 +1682,15 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ queues: { ...get().queues, [sessionId]: list } });
       },
 
-      setQueuedSteering: (sessionId, id, steering) => {
+      setQueuedSteering: (sessionId, id, steering, steerAcked) => {
         set({
           queues: {
             ...get().queues,
-            [sessionId]: (get().queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering } : q)),
+            [sessionId]: (get().queues[sessionId] ?? []).map((q) =>
+              q.id === id
+                ? { ...q, steering, ...(steerAcked === undefined ? {} : { steerAcked }) }
+                : q,
+            ),
           },
         });
       },
@@ -1732,6 +1739,7 @@ export const useRemoteStore = create<RemoteStore>()(
         const next = [...list, item].slice(-10);
         set({ consumedQueued: { ...get().consumedQueued, [sessionId]: next } });
       },
+            steerAcked: it.steerAcked === false ? false : undefined,
 
       dismissConsumedQueued: (sessionId, ids) => {
         const list = get().consumedQueued[sessionId];

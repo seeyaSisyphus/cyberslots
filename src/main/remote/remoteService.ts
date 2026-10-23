@@ -1831,6 +1831,7 @@ export class RemoteService {
         ...pickQueueAttachmentFields(it),
         goal: it.goal === true ? true : undefined,
       },
+          steerAcked: it.steerAcked === false ? false : undefined,
     });
   }
 

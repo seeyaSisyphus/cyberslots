@@ -230,4 +230,36 @@ describe('SessionManager.cancelSteer 编排', () => {
     internals(sm).onEngineEvent('s1', { type: 'steer.confirmed', messageId: 'm1', turnId: 4 });
     expect(forwarded.filter((f) => f.event.type === 'user.echo')).toHaveLength(1);
   });
+
+  it("会话无 adapter（已关闭/未运行）→ 'unknown'（不误报「不支持」）", async () => {
+    const sm = makeSM();
+    internals(sm).sessions.set('s1', {
+      meta: metaOf('s1', 'claude'),
+      adapter: undefined,
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    await expect(sm.cancelSteer('s1', 'm1')).resolves.toBe('unknown');
+  });
+
+  it('并发两次撤回同一 messageId：共享在途 marker，只下发一帧', async () => {
+    const sm = makeSM();
+    const deferred = Promise.withResolvers<SteerCancelResult>();
+    const cancel = vi.fn(() => deferred.promise);
+    injectSession(sm, 's1', { steer: vi.fn(async () => true), steerConfirmable: true, cancelSteer: cancel });
+    captureForward(sm);
+
+    await expect(sm.steer('s1', 'hi', undefined, 'm1')).resolves.toBe(true);
+    const first = sm.cancelSteer('s1', 'm1');
+    const second = sm.cancelSteer('s1', 'm1');
+    // 真实适配器会在 Promise 兑现前同步 emit；共享 marker 必须只放行一帧。
+    internals(sm).onEngineEvent('s1', { type: 'steer.cancelled', messageId: 'm1', reason: 'user' });
+    deferred.resolve('cancelled');
+
+    await expect(first).resolves.toBe('cancelled');
+    await expect(second).resolves.toBe('cancelled');
+    const batch = (sm as unknown as { batchQueue: Array<{ event: EngineEvent }> }).batchQueue;
+    expect(batch.filter((b) => b.event.type === 'steer.cancelled')).toHaveLength(1);
+  });
 });

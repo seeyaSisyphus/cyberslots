@@ -1422,6 +1422,9 @@ export interface RemoteQueuedItem {
   fileAttachments?: string[];
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
   steering?: boolean;
+  /** steer 是否已被引擎受理：false = 仍在途/尚未受理（手机端只显示 spinner，
+   *  不显示撤回入口）；缺省（旧快照）= 已受理，与既有 steering 语义兼容。 */
+  steerAcked?: boolean;
   /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
   goal?: boolean;
 }

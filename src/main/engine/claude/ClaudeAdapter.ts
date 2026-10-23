@@ -2867,7 +2867,7 @@ export class ClaudeAdapter implements EngineAdapter {
           // steering 标记、**保留队列项在原位置**（之后按普通排队项派发）。与
           // `cancelSteer` 返回 'cancelled' 的显式转发（reason:'user'）幂等；
           // 引擎自行撤销（interrupt / 会话收尾丢弃）时这是唯一通知。
-          this.emit({ type: 'steer.cancelled', messageId, reason: 'engine' });
+          this.emit({ type: 'steer.cancelled', messageId, reason: entry.cancelPending ? 'user' : 'engine' });
           // 撤回请求在途（cancelled:false 后的命运帧窗口）→ 命运帧给出权威判决。
           if (entry.cancelPending) this.settleSteerCancel(uuid, 'cancelled');
         }

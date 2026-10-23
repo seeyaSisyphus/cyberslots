@@ -1,0 +1,206 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 移动端「引导中可撤回」：steering 行在能力位 steerCancel=true 且引擎已受理
+ * （steerAcked !== false）时显示撤回按钮；撤回成功只清 steering、队列项保留原位
+ * （不回填输入框）；consumed / unsupported 如实提示。
+ */
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+
+const { callSpy } = vi.hoisted(() => ({ callSpy: vi.fn() }));
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), { call: callSpy }),
+);
+
+import SessionPage from './SessionPage';
+import { useRemoteStore, type QueuedMessage } from '../store/remoteStore';
+import { useI18nStore } from '../i18n';
+import type { SessionRuntimeView, SessionSummary } from '../rpc/protocol';
+
+const SID = 'sess-steer-cancel';
+const QID = 'q-cancel-1';
+
+const BASE_RUNTIME = {
+  models: { current: 'claude-sonnet-5-5', available: ['claude-sonnet-5-5'] },
+  modes: { current: 'default', available: ['default'], planMode: false },
+  capabilities: { goal: true, steer: true, fork: true, compact: true, steerCancel: true },
+};
+
+function runtimeWith(steerCancel: boolean): SessionRuntimeView {
+  return {
+    ...BASE_RUNTIME,
+    capabilities: { ...BASE_RUNTIME.capabilities, steerCancel },
+  } as unknown as SessionRuntimeView;
+}
+
+function seed(opts: { steering?: boolean; steerAcked?: boolean; steerCancel?: boolean; synced?: boolean } = {}): void {
+  const steerCancel = opts.steerCancel ?? true;
+  useRemoteStore.setState({
+    sessions: [
+      {
+        id: SID,
+        engine: 'claude',
+        title: '撤回引导测试',
+        status: 'running',
+        updatedAt: Date.now(),
+      } as unknown as SessionSummary,
+    ],
+    connState: 'ready',
+    sessionsLoaded: true,
+    crons: [],
+    races: [],
+    dispatching: {},
+    toast: null,
+    queues: {
+      [SID]: [
+        {
+          id: QID,
+          text: '并行pull',
+          steering: opts.steering ?? true,
+          steerAcked: opts.steerAcked,
+          createdAt: Date.now(),
+          synced: opts.synced ?? true,
+        } as QueuedMessage,
+      ],
+    },
+    drafts: {},
+    runtimeBySession: { [SID]: runtimeWith(steerCancel) },
+  });
+}
+
+function mockCalls(result: 'cancelled' | 'consumed' | 'unsupported' | 'unknown', steerCancel = true): void {
+  const runtime = runtimeWith(steerCancel);
+  callSpy.mockImplementation(async (method: string) => {
+    if (method === 'session.getMessages' || method === 'session.getMessagesTail') return { total: 0, items: [] };
+    if (method === 'session.getRuntime') return runtime;
+    if (method === 'session.getQueued') {
+      return { sessionId: SID, items: useRemoteStore.getState().queues[SID] ?? [] };
+    }
+    if (method === 'session.cancelSteer') return { ok: true, result };
+    return {};
+  });
+}
+
+const findButton = (label: string): HTMLButtonElement | undefined =>
+  Array.from(document.querySelectorAll('button')).find((b) => b.getAttribute('aria-label') === label) as
+    | HTMLButtonElement
+    | undefined;
+
+const flush = async (): Promise<void> => {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 30));
+  });
+};
+
+describe('SessionPage · 引导中可撤回 steer', () => {
+  let host: HTMLDivElement;
+  let root: Root | undefined;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    useI18nStore.setState({ locale: 'zh' });
+    callSpy.mockReset();
+    mockCalls('cancelled');
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root!.unmount());
+    root = undefined;
+    host.remove();
+  });
+
+  async function renderPage(): Promise<void> {
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<SessionPage sessionId={SID} />);
+    });
+    await flush();
+  }
+
+  it('引导中的行显示撤回按钮；撤回成功只清 steering、队列项保留原位', async () => {
+    seed({ synced: true, steerAcked: true });
+    await renderPage();
+
+    const cancelBtn = findButton('撤回引导');
+    expect(cancelBtn, '引导中且能力位为 true 时应显示撤回按钮').toBeTruthy();
+    expect(findButton('编辑'), '引导中隐藏编辑').toBeUndefined();
+    expect(findButton('删除'), '引导中隐藏删除').toBeUndefined();
+
+    await act(async () => {
+      cancelBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const called = callSpy.mock.calls.some(([method, raw]) => {
+      const params = raw as { sessionId?: string; messageId?: string } | undefined;
+      return method === 'session.cancelSteer' && params?.sessionId === SID && params?.messageId === QID;
+    });
+    expect(called, '应调用 session.cancelSteer 且携带队列项 id').toBe(true);
+
+    const queue = useRemoteStore.getState().queues[SID] ?? [];
+    const item = queue.find((q) => q.id === QID);
+    expect(item, '撤回成功后队列项必须保留在原位').toBeTruthy();
+    expect(queue[0]?.id, '撤回不改变队列位置').toBe(QID);
+    expect(item!.steering, '撤回成功只清 steering 标记').toBe(false);
+    expect(findButton('撤回引导')).toBeUndefined();
+    expect(findButton('引导'), '撤回成功后恢复普通排队行的引导按钮').toBeTruthy();
+    expect(findButton('编辑'), '撤回成功后恢复编辑').toBeTruthy();
+    expect(findButton('删除'), '撤回成功后恢复删除').toBeTruthy();
+  });
+
+  it('steerAcked=false（引擎尚未受理）：只显示 spinner，不显示撤回按钮', async () => {
+    seed({ synced: true, steerAcked: false });
+    await renderPage();
+
+    expect(findButton('撤回引导'), '受理前不得出现 X').toBeUndefined();
+    expect(findButton('引导中'), '受理前显示 spinner').toBeTruthy();
+  });
+
+  it('capabilities.steerCancel=false：不显示撤回按钮', async () => {
+    seed({ synced: true, steerAcked: true, steerCancel: false });
+    mockCalls('cancelled', false);
+    await renderPage();
+
+    expect(findButton('撤回引导')).toBeUndefined();
+    expect(findButton('引导')?.disabled, '不支持撤回时引导按钮保持禁用').toBe(true);
+  });
+
+  it('consumed：保持 steering，并如实提示已进入当前回合', async () => {
+    seed({ synced: true, steerAcked: true });
+    mockCalls('consumed');
+    await renderPage();
+
+    const cancelBtn = findButton('撤回引导');
+    expect(cancelBtn).toBeTruthy();
+    await act(async () => {
+      cancelBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const item = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
+    expect(item!.steering, 'consumed 时必须保持 steering，等 user.echo 收口').toBe(true);
+    expect(useRemoteStore.getState().toast?.message).toBe('已进入当前回合，无法撤回');
+  });
+
+  it('unsupported：保持 steering 并如实提示', async () => {
+    seed({ synced: true, steerAcked: true });
+    mockCalls('unsupported');
+    await renderPage();
+
+    const cancelBtn = findButton('撤回引导');
+    expect(cancelBtn).toBeTruthy();
+    await act(async () => {
+      cancelBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const item = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
+    expect(item!.steering, 'unsupported 时不得静默删除或清标记').toBe(true);
+    expect(useRemoteStore.getState().toast?.message).toBe('当前引擎不支持撤回引导');
+  });
+});

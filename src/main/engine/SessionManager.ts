@@ -534,7 +534,7 @@ export class SessionManager {
    *  emit 一帧，cancelSteer 又会按返回值 forward 一帧（契约要求 reason:'user'）；
    *  两者只能出一帧：事件先到就以事件为准，否则由显式路径补发。用「在途集合」
    *  而非时间窗去重：同一队列项撤回后可以再次 steer/再次撤回，时间窗会误吞后续帧。 */
-  private readonly steerCancelInFlight = new Map<string, { forwarded: boolean }>();
+  private readonly steerCancelInFlight = new Map<string, { forwarded: boolean; refs: number }>();
 
   /** 提问 mark 快照的等待上限：影子 git 在同 root 多会话争用时可能排队
    *  数秒到数分钟，而 mark 只是「回退到此提问」的还原点、不是消息投递的
@@ -5132,12 +5132,16 @@ export class SessionManager {
   async cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult> {
     const s = this.require(sessionId);
     const adapter = s.adapter;
-    if (!adapter?.cancelSteer) return 'unsupported';
+    // 适配器缺席 = 会话已关闭/尚未运行（'unknown'，让 UI 如实提示并回拉快照）；
+    // 只有适配器存在但没有撤回通道时才是 'unsupported'。
+    if (!adapter) return 'unknown';
+    if (!adapter.cancelSteer) return 'unsupported';
     let result: SteerCancelResult;
     // 在途标记必须先于 adapter 调用：adapter 可能在 Promise 兑现前同步 emit
     // `steer.cancelled`，forward 据此记录「事件已下发」，避免下面重复 forward。
     const inFlightKey = this.steerCancelKey(sessionId, messageId);
-    const marker = { forwarded: false };
+    const marker = this.steerCancelInFlight.get(inFlightKey) ?? { forwarded: false, refs: 0 };
+    marker.refs += 1;
     this.steerCancelInFlight.set(inFlightKey, marker);
     try {
       result = await adapter.cancelSteer(messageId);
@@ -5145,7 +5149,8 @@ export class SessionManager {
       log.warn('session', 'cancelSteer failed', { sessionId, messageId }, err);
       return 'unknown';
     } finally {
-      this.steerCancelInFlight.delete(inFlightKey);
+      marker.refs -= 1;
+      if (marker.refs <= 0) this.steerCancelInFlight.delete(inFlightKey);
     }
     if (result === 'cancelled') {
       // 已撤销：清待回显登记（该 steer 不会再有 user.echo），并如实通知渲染层
@@ -5262,6 +5267,8 @@ export class SessionManager {
     return true;
   }
 
+    // 并发撤回同一 messageId 复用同一 marker（引用计数），否则后一次覆盖前一次
+    // 会让先到者在 finally 后重复 forward，同一撤回出两帧。
   /** 登记待确认的 steer 回显（实现与超时兜底语义见
    *  session/steerEchoTracker.ts）。 */
   private trackPendingSteerEcho(

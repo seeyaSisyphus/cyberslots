@@ -2183,6 +2183,37 @@ describe('OpencodeAdapter v2 原生 steer（delivery:"steer" + inbox.delivered �
     await p;
     await a.adapter.dispose();
   });
+
+  it('cancelSteer：撤回后同 id 再引导，409 不得当成已投递', async () => {
+    let promptCalls = 0;
+    const a = makeAdapter({
+      respond: (path, body) => {
+        if (!path.includes('/prompt')) return {};
+        promptCalls += 1;
+        // 引擎 prompt id 按项目持久：撤回后同 id 重投必 409。
+        if (promptCalls >= 2) return { ok: false, status: 409, body: JSON.stringify({ _tag: 'ConflictError' }) };
+        return { body: JSON.stringify({ data: { id: String(body?.id ?? 'msg_run'), delivery: 'steer' } }) };
+      },
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    await expect(a.adapter.steer('补一句', undefined, 'q-resteer')).resolves.toBe(true);
+    a.as.onSse(sse('session.inbox.cancelled', withSid({ inboxID: 'msg_q-resteer' })));
+
+    // 同 id 重投：必须如实返 false（调用方降级队首排队），不能按「超时重试已入队」
+    // 返 true —— 否则这次引导从未进入引擎，60s 兜底却会假回显成已送达。
+    await expect(a.adapter.steer('补一句', undefined, 'q-resteer')).resolves.toBe(false);
+    expect(
+      (a.adapter as unknown as { pendingSteerAck: Map<string, string> }).pendingSteerAck.has('msg_q-resteer'),
+    ).toBe(false);
+    expect(of(a.events, 'steer.confirmed')).toHaveLength(0);
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
 });
 
 describe('OpencodeAdapter v2 端点接线', () => {

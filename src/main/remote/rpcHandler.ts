@@ -19,7 +19,7 @@ import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import { SKILL_TARGET_IDS } from '@shared/extensionRegistry';
 import { getSharedSkillService, SkillService } from '../extension/skillService';
 import { normalizeExpectedHash, skillProposalStatuses } from '../extension/skillProposalStatus';
-import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SkillTargetId, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SkillTargetId, SubagentApplyStatus, SteerCancelResult, UnifiedMessage, UsageStatsQuery, UsageStatsResult,
   TurnUsageCostRequest,
   WorkflowAgentTranscript,
   TowerInboxView,
@@ -1290,6 +1290,8 @@ export class RpcHandler {
         return this.sessionEnqueue(params);
       case 'session.steerQueued':
         return this.sessionSteerQueued(params);
+      case 'session.cancelSteer':
+        return this.sessionCancelSteer(params);
       case 'session.removeQueued':
         return this.sessionRemoveQueued(params);
       case 'session.moveQueued':
@@ -2781,7 +2783,7 @@ export class RpcHandler {
       ...(await this.ingestAttachments(meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
       ...this.ingestFileAttachments(meta, params.fileAttachments),
     ];
-    const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined);
+    const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, id);
     log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered });
     return { ok: true, steered };
   }
@@ -2795,6 +2797,19 @@ export class RpcHandler {
     const id = str(params.id, 'id', 64);
     try {
       await sessions.removeRemoteQueued(meta.id, id);
+  /** session.cancelSteer：手机端撤回一条已受理、尚未消费的 steer。
+   *  返回引擎裁决（cancelled/consumed/unsupported/unknown）；手机端按结果清
+   *  steering 或如实提示，不静默删除队列项。 */
+  private async sessionCancelSteer(params: Record<string, unknown>): Promise<{ ok: true; result: SteerCancelResult }> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    const messageId = str(params.messageId, 'messageId', 128);
+    if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
+    const result = await sessions.cancelSteer(meta.id, messageId);
+    log.info(SCOPE, 'steer cancel via remote', { sessionId: meta.id, messageId, result });
+    return { ok: true, result };
+  }
+
     } catch (err) {
       log.warn(SCOPE, 'queued remove renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
       throw new RemoteError(-32000, 'desktop_queue_unavailable');
