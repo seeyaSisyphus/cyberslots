@@ -55,7 +55,7 @@
 | F2 | `ThinkingBlock` 分散在 3 处（plan:27-30） | 单实现 `MessageItem.tsx:1489`；`SubagentTranscript.tsx:38`、`MessageList.tsx:26` 是 **import**（消费方） | **前提不成立**；真实问题是体量与双端同构，不是桌面内重复 |
 | F3 | `src/renderer/src/components/WorkflowCard.tsx` ~300 行（plan:20,65,340） | 文件不存在；`WorkflowCard` 是 `MessageItem.tsx:2344` 的导出函数 | **虚构**；且它不是转录实现（见 F4） |
 | F4 | 工作流有「疑似独立转录实现」（plan:340） | workflow 成员过程经 `openExecTranscript`（`MessageItem.tsx:61`）→ `ExecTranscriptModalHost.tsx` → `SubagentTranscriptModal` | **无独立转录**；只有一条共用 body |
-| F5 | `SubagentTranscript.tsx` 772 行（plan:17） | `wc -l` = **774** | 行号需重核 |
+| F5 | `SubagentTranscript.tsx` 772 行（plan:17） | 干净 HEAD `wc -l` = **772**（脏工作树实测 774） | 行号需重核 |
 | F6 | 「RaceLane 已复用 MessageList（契约明确声明）」（plan:24） | `race/RaceLane.tsx:20` 确实 `import MessageList`；但**没有任何契约这么写** | 事实成立、依据错误（契约 95 讲的是**移动端** `RaceLaneSheet` 复用 `StreamItems`） |
 | F7 | `MdRender` 可搬到 `core/message`（plan:42） | `MdRender.tsx:1-30` 自述「唯一渲染壳」；`check-reuse.mjs` 的 `MD_SHELL_FILES` 是**硬编码路径白名单**（只含 `src/renderer/src/components/MdRender.tsx` 与 `mobile/src/components/MdBody.tsx`） | 搬走即触发 R4 |
 | F8 | 移动端 `StreamPane` 可移植桌面（plan:272-308） | `mobile/src/components/StreamPane.tsx:2-4` 依赖 `../pages/messageWindow`、`./BackToBottom`；桌面已有 `useStickToBottom.ts`（508 行；6 个消费组件：ChatView/SideChatPanel/RaceLane/BrowserPanel/ComputerPanel/SubagentTranscript） | 移植 = 第二份贴底实现，违契约 221 |
@@ -76,7 +76,7 @@
 | 结果段去重 | `subagentTranscript.ts:193 isSummaryRedundantByTranscript`、`:268 isReceiptRowRedundant` | 桌面 3 处、移动 2 处 |
 | 工具呈现分类 | `src/shared/toolPresentation.ts:94 toolPresentationOf` | 桌面 `MessageList.tsx:457`、移动 `TurnParts.tsx` |
 
-**桌面壳现状**：`MessageList.tsx`（895 行）是「完整会话流壳」（store + 费用 IPC + Working 判据 + 宿主），`SubagentTranscript.tsx`（774 行）是「转录流壳」（closed/prompt/窗口/自滚动），`MessageItem.tsx`（3456 行）是「消息叶子 + 卡片」。三者内部各有一套私有的行映射与折叠行实现（`MessageList.tsx:236-309/431-458/713-770` vs `SubagentTranscript.tsx:231-263/352-370/296-327`）。
+**桌面壳现状**：`MessageList.tsx`（895 行）是「完整会话流壳」（store + 费用 IPC + Working 判据 + 宿主），`SubagentTranscript.tsx`（772 行）是「转录流壳」（closed/prompt/窗口/自滚动），`MessageItem.tsx`（3386 行）是「消息叶子 + 卡片」。三者内部各有一套私有的行映射与折叠行实现（`MessageList.tsx:236-309/431-458/713-770` vs `SubagentTranscript.tsx:231-263/352-370/296-327`）。
 
 **移动壳现状**：`StreamItems.tsx`（211 行）已是可复用管线（`buildRenderItems`/`StreamItemNode`/`RenderItemNode` + 身份 memo），`StreamPane.tsx`（208 行）是阅读区，`TailWindow.tsx`（64 行）是窗口；3 个消费面：`SessionPage`、`RaceLaneSheet`、`SubagentTranscript`。
 
@@ -1264,7 +1264,7 @@ npx vitest run src/shared --coverage
 
 ### 10.2 量化结果
 
-- `MessageItem.tsx`：3456 行 → 2193 行（-36.6%）；`SubagentTranscript.tsx`：774 行 → 301 行（-61.1%）。
+- `MessageItem.tsx`：3386 行 → 2193 行（-35.2%）；`SubagentTranscript.tsx`：772 行 → 320 行（-58.5%）；`mobile/TurnParts.tsx`：3630 行 → 3442 行（-5.2%）。
 - 新增 shared-ui 共享件 5 个（RowIconSlot / AgentOrbitRing / ThinkingRevealWindow / SubagentStatsView / SubagentResultSectionView），全部有 colocated 测试，`src/shared-ui` statements 覆盖率 100%。
 - 14 个锚点测试：224 条，220 通过 / 4 条 known-red（与基线同名，无新增）。
 - `tsc` 双端 0 错误；`check-reuse` 绿；`engineParity` 23/23 绿；`arch-budget` 23 条 vs 基线 25 条（0 新增，2 条消失）。
