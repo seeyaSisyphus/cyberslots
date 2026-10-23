@@ -16,72 +16,32 @@
  *  - `SubagentTranscriptModal`：⤢ 全屏模态（Esc / 点遮罩 / ✕ 关闭，复刻 RaceView.LaneZoom
  *    的遮罩壳）。**内容只读**；后台子代理运行中时 header 提供「停止」生命周期动作
  *    （与内容编辑无关，见契约 343 的措辞）。
+ *
+ * 过程流本体（条目分派 / 尾部窗口 / 贴底）已搬至桌面流内核 `./stream/TranscriptItem`
+ * 与 `./stream/TranscriptPane`；本文件保留公开 API 名、卡内分段块（任务书/结果摘要）
+ * 与大窗壳，并在调用点把宿主叶子注入内核（内核不得 import MessageItem，设计 §3.5）。
  */
-import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { Square, X } from 'lucide-react';
 
-import { ChevronDown, ChevronRight, Square, X } from 'lucide-react';
-
-import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState } from '@shared/types';
+import type { SubagentTranscriptEntry, WorkflowAgentState } from '@shared/types';
 import {
-  buildTranscriptMessages,
-  isLongSubagentBody,
   shouldRenderSubagentResult,
   SUBAGENT_LONG_BODY_CHARS,
-  SUBAGENT_PROMPT_ID,
   SUBAGENT_TRANSCRIPT_WINDOW,
-  type TranscriptMessage,
 } from '@shared/subagentTranscript';
-import { buildStream, collapseSnapshotRuns, foldFinishedTurns, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
-import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@shared/toolPresentation';
-import { Collapsible, MdCode, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
+import { Collapsible, MdCode, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
-import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
 import { AgentStateBadge } from './stream/AgentStateBadge';
-import { TailWindowed } from './stream/TailWindowed';
-import { ToolRow } from './stream/ToolRow';
-import { WorkedRow as StreamWorkedRow } from './stream/WorkedRow';
+import { LongBodyToggle, useLongBodyFold, type TranscriptLeaves } from './stream/TranscriptItem';
+import { TranscriptPane, type TranscriptPaneProps } from './stream/TranscriptPane';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
-import { useStickToBottom } from '../hooks/useStickToBottom';
 import { MOTION_MODAL } from '../lib/motionTokens';
-
-type TxMessage = TranscriptMessage;
-type TxStreamItem = StreamItemOf<TxMessage>;
-type TxRenderItem = RenderItemOf<TxMessage>;
-type GroupEntry = GroupEntryOf<TxMessage>;
-type ToolCallMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
-
-/** 转录消息与 UnifiedMessage 的工具卡同形（前者是后者的最小子集），
- *  在这里做唯一一次收口转换，下游组件签名保持主对话原样。 */
-function asToolCall(m: TxMessage): ToolCallMsg {
-  return {
-    kind: 'tool_call',
-    id: m.id,
-    turnId: m.turnId,
-    toolCallId: m.toolCallId ?? m.id,
-    title: m.title ?? m.toolName ?? 'tool',
-    toolKind: m.toolKind ?? 'other',
-    toolName: m.toolName,
-    status: (m.status ?? 'completed') as ToolCallMsg['status'],
-    content: m.content,
-    createdAt: m.createdAt,
-  } as ToolCallMsg;
-}
-
-/** 流项稳定 key（tools 组用组 id，消息用消息 id）——与主对话 streamItemKey 同口径。 */
-function entryKey(it: TxStreamItem): string {
-  return it.type === 'tools' ? it.id : it.msg.id;
-}
-
-/** 渲染项稳定 key（worked 段用段 key，其余同流项口径）——与 TailWindowed 的 keyOf 同规。 */
-function renderItemKey(it: TxRenderItem): string {
-  return it.type === 'worked' ? `w-${it.key}` : entryKey(it);
-}
 
 /**
  * 条目层尾部窗口宽度 —— **显示层**刀口：不改数据、不删内容，只决定哪些条目
@@ -98,347 +58,19 @@ export const TRANSCRIPT_ITEM_WINDOW = SUBAGENT_TRANSCRIPT_WINDOW;
  *  真源同上（`SUBAGENT_LONG_BODY_CHARS`）；别名保留给既有导入面。 */
 export const TRANSCRIPT_LONG_BODY_CHARS = SUBAGENT_LONG_BODY_CHARS;
 
-/**
- * 长正文折叠状态 —— **桌面唯一实现**（过程流正文 / 任务书 / 结果摘要共用同一口径）。
- * 「算不算超大」由 `@shared/subagentTranscript` 的 `isLongSubagentBody` 判定（双端同源）。
- *
- * 「一旦展开过就不再自动回落」：正文随流式 delta 长大，跨过阈值那一帧若按「超阈值即
- * 收起」重算，正在读的正文会从眼前被折叠掉（用户看着正文读到一半，正文变成一行按钮）。
- * 故「已平铺在屏上」是一个**钉住态**（`pinned`）：钉住时保持展开，只有用户显式点
- * 「折叠」才解除。首帧即超阈值（打开一张历史卡）的默认收起 —— 折叠的钱只花在
- * 「一眼看不完且没人在读」的正文上。
- */
-function useLongBodyFold(text: string): { long: boolean; expanded: boolean; toggle: () => void } {
-  // `pinned` 的**初值**就是「挂载那一刻是不是短正文」：正文只增不减、实例又按消息 id
-  // 复用，所以这一个初值就是「曾平铺在屏上」的全部事实 —— 短起手的实例跨过阈值时不会
-  // 被收起，长起手的默认收起。**必须是 state 而不是 ref**：用户点「折叠」要真的收起，
-  // 收起 = 把这个钉住态翻回 false，只改 ref 不触发重渲染，点了没反应（本实现第一版
-  // 正是 ref，自检当场抓出来）。
-  const [pinned, setPinned] = useState<boolean>(() => !isLongSubagentBody(text));
-  const [open, setOpen] = useState(false);
-  const long = isLongSubagentBody(text);
-  // 兜底：同一实例被复用到更短的正文（长起手 → 变短）时同样保持展开。
-  if (!long && !pinned) setPinned(true);
-  const expanded = open || pinned;
-  const toggle = (): void => {
-    if (expanded) {
-      setPinned(false);
-      setOpen(false);
-    } else {
-      setOpen(true);
-    }
-  };
-  return { long, expanded, toggle };
-}
+/** 转录 → 渲染项（分组 + 已结束段折叠）。本体随过程流搬至 `./stream/TranscriptPane`；
+ *  旧位置保留 re-export 维持公开 API（设计 §4.5）。 */
+export { buildTranscriptItems } from './stream/TranscriptPane';
 
-/** 折叠行：展开/收起长正文的唯一呈现（过程流正文与任务书/结果摘要段共用）。 */
-function LongBodyToggle({ expanded, chars, onToggle }: { expanded: boolean; chars: number; onToggle: () => void }): JSX.Element {
-  const t = useT();
-  return (
-    <button onClick={onToggle} className="group flex items-center gap-2">
-      <RowIconSlot>
-        <span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />
-      </RowIconSlot>
-      <span className="text-[12px] leading-[20px] text-ink-soft transition group-hover:text-ink">
-        {expanded ? t('subagentLongBodyCollapse') : t('subagentLongBody', { n: chars })}
-      </span>
-      {expanded ? (
-        <ChevronDown size={12} className="shrink-0 text-ink-faint" />
-      ) : (
-        <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-      )}
-    </button>
-  );
-}
+/** 宿主叶子注入：内核按设计 §3.5 不得 import `MessageItem`，由本壳在调用点绑定。
+ *  模块级常量，引用稳定（不触发内核重渲染）。 */
+const TRANSCRIPT_LEAVES: TranscriptLeaves = { Collapsible, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble };
 
-// 长序列的尾部窗口已搬至 `./stream/TailWindowed`（桌面流内核，唯一实现）——
-// 本文件只保留 `TRANSCRIPT_ITEM_WINDOW` 别名以维持既有导入面。
-
-/** 正文 markdown 块（子代理回复正文的唯一渲染入口）。
- *  左缘口径：卡内工具行（RowIconSlot 14px + gap-2 8px = 22px）、思考行、
- *  分段块（SubagentSection 的 ml-[6px] border-l-2 pl-3.5 = 22px）文字均起始于 22px；
- *  此处为过程流正文添加 `pl-[22px]`，使正文左边缘与工具调用/思考文本列绝对对齐，
- *  左侧与工具图标槽形成对齐留白，为卡内正文留出充裕呼吸空间。 */
-function MarkdownBody({ text }: { text: string }): JSX.Element {
-  return <MdRender text={text} className="md-body max-w-none text-[13px] pl-[22px]" />;
-}
-
-/** 正文段：超过 `TRANSCRIPT_LONG_BODY_CHARS` 的正文**默认收起** —— markdown 解析与
- *  DOM 都推迟到点开那一刻（去截断后单条正文可以到 MB 级，平铺进 DOM 就是一次
- *  卡顿）；阈值以内的正文与既有渲染逐字一致，不受影响。 */
-function LongBodyText({ text }: { text: string }): JSX.Element {
-  const { long, expanded, toggle } = useLongBodyFold(text);
-  if (!long) return <MarkdownBody text={text} />;
-  return (
-    <div className="text-ui">
-      <LongBodyToggle expanded={expanded} chars={text.length} onToggle={toggle} />
-      <Collapsible open={expanded}>
-        <div className="mt-1">
-          <MarkdownBody text={text} />
-        </div>
-      </Collapsible>
-    </div>
-  );
-}
-
-/** 折叠行 `Worked for`：与主对话工作折叠同款，点开还原明细。
- *
- *  折叠行 chrome 已收口到桌面流内核 `./stream/WorkedRow`（唯一实现）；本组件只保留
- *  本地 `open` 状态与内层 `TailWindowed` 窗口化，`padStart` 显式传 `true` —— 转录
- *  现状仍是 22px（契约 305 冻结中，设计 R-01：分歧留在调用点，不在内核里选边）。
- *
- *  与主对话 `WorkedFor`（MessageList.tsx）逐项同口径：①折叠行下方的通宽分隔线
- *  （`mt-2 border-t border-line`，把「过程折叠区」与回合结论正文分开）；②折叠行
- *  **整行右移 22px**，使时钟图标与过程流正文列贯通 —— 转录正文挂 `pl-[22px]`
- *  （契约 305），而本行原是裸行从 0 起排，两者左缘相差整 22px（用户 2026-09-28
- *  截图实测：时钟图标墨迹 x=274、正文首字 x=296）。此处移行而非去掉正文缩进 ——
- *  正文的 22px 是与工具行文本列对齐的呼吸带，动它会把已对齐的过程流全部带偏。
- *
- *  缩进只挂**按钮**、不挂外层容器：展开区里是折叠下来的过程块（工具行/思考行，
- *  各自带 0 起的 `RowIconSlot`），跟着缩进就会与顶层过程行错开一整格。分隔线同理
- *  取通宽 —— 它的语义是「过程区到此为止」，跟着缩进会读成局部装饰而非分区边界。 */
-function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'worked' }>; render: (it: TxStreamItem) => JSX.Element }): JSX.Element {
-  const [open, setOpen] = useState(false);
-  return (
-    <StreamWorkedRow
-      durationMs={item.durationMs}
-      open={open}
-      onOpenChange={setOpen}
-      padStart={true}
-      contentClassName="mt-2 flex flex-col gap-1.5"
-      collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
-    >
-      {/* 一段跑了几百上千个过程块的子代理，展开这一行同样是「一次性全挂」——
-          内层与顶层同粒度窗口化（语义不变：仍是一条可展开的 Worked for）。 */}
-      <TailWindowed
-        items={item.items}
-        keyOf={renderItemKey}
-        render={(c) => (c.type === 'worked' ? <WorkedRow item={c} render={render} /> : render(c))}
-      />
-    </StreamWorkedRow>
-  );
-}
-
-/** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
- *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
-/** 子代理系统行（压缩/告警）：弱色小字，不伪装成模型正文。 */
-function NoticeLine({
-  text,
-  level,
-}: {
-  text: string;
-  level?: 'info' | 'warning' | 'error';
-}): JSX.Element {
-  const tone = level === 'error' ? 'text-danger' : level === 'warning' ? 'text-warn' : 'text-ink-faint';
-  return (
-    <div className={`flex items-start gap-2 px-1 py-1 text-[11.5px] leading-5 ${tone}`} data-subagent-notice={level ?? 'info'}>
-      <span className="mt-[2px] shrink-0">•</span>
-      <span className="min-w-0 whitespace-pre-wrap break-words">{text}</span>
-    </div>
-  );
-}
-
-function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: string }): JSX.Element {
-  const [open, setOpen] = useState(false);
-  // 摘要 / 快照折叠只随流项引用变化重算（ActivityWindow 那种每秒计时器不在这里，
-  // 但组内条目可能上千，仍不在每次渲染重跑 parseAgentRoster）。
-  const { summary, rows } = useMemo(() => {
-    if (it.type !== 'tools') return { summary: '', rows: [] as Array<CollapsedRow<TxMessage>> };
-    const counts = summarizeActivity(it.entries as TxMessage[]);
-    return {
-      summary: formatActivitySummary(counts),
-      rows: collapseSnapshotRuns(it.entries as TxMessage[]),
-    };
-  }, [it]);
-  if (it.type === 'tools') {
-    // 摘要文案与主对话 ToolGroup 同源（@shared/toolPresentation 的
-    // summarizeActivity / formatActivitySummary）：只数工具卡（不计思考行）、按类别
-    // 计数、复数随数量走；该行是引擎行为的英文标注，不随界面语言变化。
-    //
-    // 摘要行 chrome 在流内核 `./stream/ActivityGroupSummary`（与主对话同一份）；
-    // 本件只注入过程流侧的差异：3px 竖条图标、小字常亮、密集导轨、组内窗口化。
-    // 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
-    // 展开组摘要时按「折叠后的行」同粒度窗口化（×N 不会被窗口边界切开，见内核
-    // `windowed`）；导轨左缘与上方 14px 行图标插槽同轴（`ml-[6px]`：2px 边框中心
-    // 落在插槽中心 7px 处）——与主对话 ToolGroup 同款口径。
-    return (
-      <ActivityGroupSummary
-        icon={<span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />}
-        summary={summary}
-        summaryClassName="text-[12px] leading-[20px] text-ink-soft"
-        railClassName="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pb-0.5 pl-3.5"
-        windowed
-        rows={rows}
-        open={open}
-        onOpenChange={setOpen}
-        collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
-        renderRow={(row) => <RowLine row={row} />}
-      />
-    );
-  }
-  const m = it.msg;
-  // 任务书合成气泡（readOnly 用户气泡）：与主对话同款呈现，但无回退入口 ——
-  // 它不在会话消息流里，`sessionUndoPreview` 找不到这条 id（readOnly 下 UserBubble
-  // 自身已拒绝回退与富文本复制）。显式构造（禁止 as any），字段与 UnifiedMessage 的
-  // user 分支逐项对齐。
-  if (m.kind === 'user') {
-    return (
-      <UserBubble
-        msg={{ kind: 'user', id: m.id, turnId: m.turnId, text: m.text ?? '', createdAt: m.createdAt }}
-        sessionId={sessionId ?? ''}
-        readOnly
-      />
-    );
-  }
-  if (m.kind === 'thinking') return <ThinkingBlock text={m.text ?? ''} streaming={m.streaming === true} createdAt={m.createdAt} />;
-  if (m.kind === 'notice') return <NoticeLine text={m.text ?? ''} level={m.noticeLevel} />;
-  if (m.kind === 'tool_call') return <EntryLine entry={m} />;
-  // turn_end 只是折叠边界（转录合成），不渲染为内容行。
-  if (m.kind === 'turn_end') return <></>;
-  return <LongBodyText text={m.text ?? ''} />;
-}
-
-/** 折叠后的一行：分派顺序在流内核 `stream/ToolRow`（与主对话同一份）；
- *  本件只注入**非受控**思考块、转录侧 `asToolCall` 收口后的快照与工具行。 */
-function RowLine({ row }: { row: CollapsedRow<TxMessage> }): JSX.Element {
-  return (
-    <ToolRow<TxMessage, TxMessage>
-      row={row}
-      renderThinking={(first) => (
-        <ThinkingBlock text={first.text ?? ''} streaming={first.streaming === true} createdAt={first.createdAt} />
-      )}
-      renderSnapshot={(runs, repeat) => <SnapshotRun entries={runs.map((e) => asToolCall(e))} repeat={repeat} />}
-      renderTool={(entry) => <EntryLine entry={entry} />}
-    />
-  );
-}
-
-/** 组内条目行：条目本身就是消息（thinking / tool_call 两种），按共享呈现分类分派
- *  （shell → ShellCard，其余 → ToolLine），不再手写 `toolKind === 'execute'` 第二套映射。 */
-function EntryLine({ entry }: { entry: TxMessage }): JSX.Element {
-  if (entry.kind === 'thinking') return <ThinkingBlock text={entry.text ?? ''} streaming={entry.streaming === true} createdAt={entry.createdAt} />;
-  const msg = asToolCall(entry);
-  return toolPresentationOf(msg) === 'shell' ? <ShellCard msg={msg} /> : <ToolLine msg={msg} />;
-}
-
-/** 转录 → 渲染项（分组 + 已结束段折叠）。导出供单测直接断言。 */
-export function buildTranscriptItems(
-  entries: readonly SubagentTranscriptEntry[],
-  closed: boolean,
-  taskPrompt?: string,
-): TxRenderItem[] {
-  const messages: TranscriptMessage[] = buildTranscriptMessages(entries, { closed });
-  // 任务书作为流首 user 气泡注入（先注入再判空：entries 为空但有任务书时也要出气泡）。
-  // createdAt 取首条条目的时间（无条目则 0）——它只影响排序/展示锚点，不参与折叠。
-  if (taskPrompt?.trim()) {
-    messages.unshift({ id: SUBAGENT_PROMPT_ID, turnId: 0, kind: 'user', text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
-  }
-  if (!messages.length) return [];
-  return foldFinishedTurns(buildStream(messages), messages);
-}
-
-/** 过程流本体（供卡内与模态共用的内层，自身不设外框）。 */
-export function SubagentTranscriptBody({
-  entries,
-  closed,
-  className = '',
-  style,
-  before,
-  after,
-  taskPrompt,
-  taskPromptTruncated,
-  sessionId,
-  notice,
-}: {
-  entries: readonly SubagentTranscriptEntry[];
-  /** 子代理已终态：整段折成 `Worked for` 一行；进行中保持全程展开。 */
-  closed: boolean;
-  className?: string;
-  /** 卡内承载时限高（模态传 flex-1 不限高）。 */
-  style?: CSSProperties;
-  /** 流首/流末附加段（结果摘要等）：随内容滚动，不占常驻空间。任务书不再走这里，
-   *  由 taskPrompt 以流首 user 气泡注入并恒定置顶（对齐移动端口径）。 */
-  before?: ReactNode;
-  after?: ReactNode;
-  /** 派发任务书：作为流首 user 气泡注入，摘出尾部窗口恒定渲染。
-   *  超长任务书与移动端同口径：气泡 CSS 限高（正文全量在 DOM、展开逐字可见），
-   *  不再走 SubagentSection 的「>4000 字默认不挂 DOM」收起 —— 2026-09-28 双端
-   *  统一裁决（数据层本就不截断，收缩只落在看得见的地方），不是遗漏。 */
-  taskPrompt?: string;
-  /** 任务书被截断（数据层标记）：气泡上方小字如实提示。 */
-  taskPromptTruncated?: boolean;
-  /** 用户气泡内行内文件 chip / 复制的会话通道。 */
-  sessionId?: string;
-  /** 降级/不可得说明（如 workflow 转录缺失/被清理/超限只给尾部）：流首如实告知，
-   *  绝不静默空白（契约 225）。由调用方按数据源标记传入，本件只负责呈现。 */
-  notice?: string;
-}): JSX.Element | null {
-  const t = useT();
-  // turn_end 已在 foldFinishedTurns 里当过折叠边界，落到渲染项就是一条**渲染为空**的
-  // 占位（见 TranscriptItem）—— 在窗口化之前剔除，别让它白占一个窗口名额与一个 DOM 节点。
-  const items = useMemo(
-    () => buildTranscriptItems(entries, closed, taskPrompt).filter((it) => !(it.type === 'msg' && it.msg.kind === 'turn_end')),
-    [entries, closed, taskPrompt],
-  );
-  // 任务书气泡**恒定置顶**：从渲染项里摘出，尾部窗口只作用于其余条目（否则流式
-  // 追加会把窗口起点右移，任务书随「显示更早的 N 条」一起被推走）。仅当它确实是
-  // 首项时摘出；否则（理论上不会发生）留在窗口内按普通 user 气泡渲染。
-  const headItem = items[0];
-  const promptHead = headItem?.type === 'msg' && headItem.msg.id === SUBAGENT_PROMPT_ID ? headItem : null;
-  const rest = promptHead ? items.slice(1) : items;
-  // 贴底跟随下沉到共享件（桌面唯一真源，含「输入层立即打断 + 位置归属校验 +
-  // 粘性打断复挂门禁」三道闸）：过程流是流式最密的区域（思考/工具行逐条推入），
-  // 此前那份私有实现只按 `items` 变化无条件钉底、且跟随态只由 scroll 读数维护 ——
-  // 用户上翻后推流一到就被拽回底部（与 ChatView 同类竞争，只是触发源是 React
-  // 重渲染而非 ResizeObserver）。
-  //
-  // resetKey 取**原始条目的 seq**（数据层稳定 id），不取渲染项的 key：
-  // `foldFinishedTurns` 会在回合封闭时把首项换成 `w-<turnId>#<gen>`，多回合子代理
-  // 跑起来后这个 key 会突变 → 复位 effect 无 restoreRatio → 强制钉底，把正在上翻
-  // 阅读的用户拽回底部。seq 只在「换子代理任务」时才换，正是我们要的复位时机。
-  const stick = useStickToBottom(items, entries.length ? String(entries[0]!.seq) : '', {
-    // 有任务书：复位到顶部且不进入贴底跟随（首屏先读派发内容），直到用户自己滚回底缘。
-    initialPosition: taskPrompt ? 'top' : 'bottom',
-  });
-  if (!items.length && !taskPrompt?.trim() && !before && !after) {
-    // 无正文但有降级说明：仍渲染，让说明可见（否则模态落进通用「无输出」空态，
-    // 与「记录已被清理」语义不符）。有 before/after 时由它们承载，不进此分支。
-    if (!notice) return null;
-    return <div className={className} style={style}><div className="px-1 py-2 text-[11.5px] text-ink-faint">{notice}</div></div>;
-  }
-  return (
-    <div
-      ref={stick.scrollRef}
-      onScroll={stick.onScroll}
-      className={`scroll-quiet flex flex-col gap-2 overflow-y-auto overscroll-contain ${className}`}
-      style={style}
-    >
-      <div ref={stick.contentRef} className="flex min-w-0 flex-col gap-2">
-        {notice && <div className="text-[11px] text-ink-faint">{notice}</div>}
-        {before}
-        {promptHead && (
-          <div data-msg-id={SUBAGENT_PROMPT_ID}>
-            {taskPromptTruncated && <div className="text-[11px] text-ink-faint">{t('subagentPromptTruncated')}</div>}
-            <TranscriptItem it={promptHead} sessionId={sessionId} />
-          </div>
-        )}
-        {/* 条目层尾部窗口：默认只把最后 TRANSCRIPT_ITEM_WINDOW 条挂进 DOM，顶部按钮
-            逐次往前放出（折叠段语义不变 —— 窗口只切条目序列，不动 Worked for 等分段）。 */}
-        <TailWindowed
-          items={rest}
-          keyOf={renderItemKey}
-          render={(it) =>
-            it.type === 'worked' ? (
-              <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} />} />
-            ) : (
-              <TranscriptItem it={it} sessionId={sessionId} />
-            )
-          }
-        />
-        {after}
-      </div>
-    </div>
-  );
+/** 过程流本体（供卡内与模态共用的内层，自身不设外框）。
+ *  公开名与 props 逐字保留；本体在 `./stream/TranscriptPane`，这里只把宿主叶子
+ *  绑定后传入（设计 R-06：跨层依赖一律 props 注入，不把 MessageItem 带回内核）。 */
+export function SubagentTranscriptBody(props: TranscriptPaneProps): JSX.Element | null {
+  return <TranscriptPane {...props} leaves={TRANSCRIPT_LEAVES} />;
 }
 
 /** 子代理卡的分段块（任务书 / 结果摘要共用）：标签 + markdown 正文 + 左缘强调条 ——
