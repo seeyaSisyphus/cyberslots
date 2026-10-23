@@ -18,6 +18,15 @@
  * 覆盖面：递归扫描 `stream/**` 下全部 `.ts`/`.tsx`（跳过同目录 `*.test.*` ——
  * 用例不是内核产物，允许直接渲染真实叶子做断言），逐条 import / re-export /
  * 动态 import 都要过判据；未登记的包与相对模块同样判违规（白名单是显式的）。
+ *
+ * **宿主叶子例外（设计 §4.2 B10 / R15）**：`stream/leaves/*` 是「宿主叶子」而不是
+ * 无宿主内核 —— 它们按原签名携带 store / hooks / 端内组件依赖（`ToolImages` 的
+ * `chatStore`、`ShellCard` 的 `useCopyFeedback`、`ThinkingBlock` 的
+ * `ThinkingRevealWindow`），设计明确把 `UserBubble` 也列在 leaves 里。抽它们出来的
+ * 唯一目的是让 `SubagentTranscript` / `TranscriptItem` 不再 import `MessageItem`。
+ * 故叶子走**更窄**的判据：允许宿主依赖与任意相对模块，但**仍禁止** import 壳模块
+ * （`MessageItem` / `MessageList` / `SubagentTranscript` / `ExecTranscriptModalHost`）——
+ * 否则环照旧。两条判据各自有「能红」自检，叶子放行不等于内核放行。
  */
 import { readFileSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -36,6 +45,17 @@ const FORBIDDEN_MODULES = new Set([
   'ExecTranscriptModalHost',
   'execTranscriptStore',
   'chatStore',
+]);
+
+/** 宿主叶子目录（设计 §4.2 B10）：叶子允许宿主依赖，但不许把壳 import 回来。 */
+const LEAVES_DIR = resolve(STREAM_DIR, 'leaves');
+
+/** 叶子禁止依赖的壳模块 —— import 它们等于把 R15 刚拆掉的环重新长出来。 */
+const FORBIDDEN_SHELL_MODULES = new Set([
+  'MessageItem',
+  'MessageList',
+  'SubagentTranscript',
+  'ExecTranscriptModalHost',
 ]);
 
 /** 内核禁止依赖的路由包（内核不参与导航）。 */
@@ -99,23 +119,55 @@ function violationOf(spec: string, file: string): string | undefined {
   return `${file} 依赖了未登记的相对模块 ${spec}`;
 }
 
-const files = kernelFiles(STREAM_DIR);
+/** 宿主叶子的窄判据：只拦「壳模块」与路由包，其余宿主依赖放行（见文件头）。 */
+function leafViolationOf(spec: string, file: string): string | undefined {
+  if (!spec.startsWith('.')) {
+    const pkg = spec.startsWith('@') ? spec.split('/').slice(0, 2).join('/') : spec.split('/')[0]!;
+    return FORBIDDEN_PACKAGES.has(pkg) ? `${file} 依赖了路由包 ${spec}` : undefined;
+  }
+  const target = resolve(dirname(file), spec);
+  if (FORBIDDEN_SHELL_MODULES.has(basename(target))) return `${file} 依赖了壳模块 ${spec}（环会重新长出）`;
+  return undefined;
+}
+
+function isLeaf(file: string): boolean {
+  return file.startsWith(LEAVES_DIR + sep);
+}
+
+const allFiles = kernelFiles(STREAM_DIR);
+const files = allFiles.filter((f) => !isLeaf(f));
+const leafFiles = allFiles.filter(isLeaf);
 const imports = files.flatMap((file) =>
+  importSpecifiers(readFileSync(file, 'utf8')).map((spec) => ({ file, spec })),
+);
+const leafImports = leafFiles.flatMap((file) =>
   importSpecifiers(readFileSync(file, 'utf8')).map((spec) => ({ file, spec })),
 );
 const violations = imports
   .map(({ file, spec }) => violationOf(spec, file))
   .filter((v): v is string => v !== undefined);
+const leafViolations = leafImports
+  .map(({ file, spec }) => leafViolationOf(spec, file))
+  .filter((v): v is string => v !== undefined);
 
 describe('stream 内核依赖方向（设计 §3.5）', () => {
-  it('扫描覆盖面：stream/** 递归覆盖，import 逐条进入判据', () => {
+  it('扫描覆盖面：stream/** 递归覆盖（内核 + 宿主叶子），import 逐条进入判据', () => {
     // 只锁「当前已存在的内核文件」，后续步骤新增文件不需要改这里。
     expect(files.map((f) => basename(f))).toEqual(expect.arrayContaining(['TailWindowed.tsx', 'ToolRow.tsx']));
+    // R15 的叶子必须真的被扫到（否则「叶子不 import 壳」是一句空话）。
+    expect(leafFiles.map((f) => basename(f))).toEqual(
+      expect.arrayContaining(['Collapsible.tsx', 'ThinkingBlock.tsx', 'ToolLine.tsx', 'SnapshotRun.tsx', 'ShellCard.tsx', 'ToolImages.tsx']),
+    );
     expect(imports.length).toBeGreaterThan(0);
+    expect(leafImports.length).toBeGreaterThan(0);
   });
 
   it('内核不依赖宿主组件 / 全局 store / 路由', () => {
     expect(violations).toEqual([]);
+  });
+
+  it('宿主叶子不依赖壳模块 / 路由（宿主依赖本身放行）', () => {
+    expect(leafViolations).toEqual([]);
   });
 
   it('判据自检：宿主 import 必须被判红，合法 import 必须放行', () => {
@@ -130,5 +182,18 @@ describe('stream 内核依赖方向（设计 §3.5）', () => {
     expect(check("import type { CollapsedRow } from '@shared/turnFold';")).toBeUndefined();
     expect(check("import { TailWindowed } from './TailWindowed';")).toBeUndefined();
     expect(check("import { useT } from '../../i18n';")).toBeUndefined();
+  });
+
+  it('叶子判据自检：壳 import 必须判红，宿主 store / hooks / 组件放行', () => {
+    const shellCard = join(LEAVES_DIR, 'ShellCard.tsx');
+    const checkLeaf = (line: string): string | undefined => leafViolationOf(importSpecifiers(line)[0]!, shellCard);
+    // 反例：叶子把壳 import 回来 → 环复原，必须红。
+    expect(checkLeaf("import { MdCode } from '../MessageItem';")).toContain('壳模块');
+    expect(checkLeaf("import { SubagentStats } from '../SubagentTranscript';")).toContain('壳模块');
+    expect(checkLeaf("import { useNavigate } from 'react-router-dom';")).toContain('路由包');
+    // 正例：叶子的宿主依赖（设计 §4.2 B10 的原签名依赖）必须放行。
+    expect(checkLeaf("import { useChatStore } from '../../../store/chatStore';")).toBeUndefined();
+    expect(checkLeaf("import { useCopyFeedback } from '../../../hooks/useCopyFeedback';")).toBeUndefined();
+    expect(checkLeaf("import { Collapsible } from './Collapsible';")).toBeUndefined();
   });
 });

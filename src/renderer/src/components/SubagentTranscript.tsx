@@ -29,7 +29,7 @@ import {
   SUBAGENT_LONG_BODY_CHARS,
   SUBAGENT_TRANSCRIPT_WINDOW,
 } from '@shared/subagentTranscript';
-import { Collapsible, MdCode, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
+import { MdCode, UserBubble } from './MessageItem';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
@@ -37,6 +37,11 @@ import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
 import { SubagentResultSectionView } from './SubagentResultSection';
 import { AgentStateBadge } from './stream/AgentStateBadge';
+import { Collapsible } from './stream/leaves/Collapsible';
+import { ShellCard } from './stream/leaves/ShellCard';
+import { SnapshotRun } from './stream/leaves/SnapshotRun';
+import { ThinkingBlock } from './stream/leaves/ThinkingBlock';
+import { ToolLine } from './stream/leaves/ToolLine';
 import { type TranscriptLeaves } from './stream/TranscriptItem';
 import { TranscriptPane, type TranscriptPaneProps } from './stream/TranscriptPane';
 import { useT } from '../i18n';

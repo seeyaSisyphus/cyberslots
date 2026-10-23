@@ -10,7 +10,7 @@ import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
-import { agentMessageDetail, isUserStoppedTurn, toolLabel } from '@shared/turnFold';
+import { isUserStoppedTurn } from '@shared/turnFold';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import { isReceiptRowRedundant, isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice } from '@shared/compaction';
@@ -21,11 +21,15 @@ import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
 import { SkillProposalCard } from './SkillProposalCard';
 import { RowIconSlot } from './RowIconSlot';
-import { ThinkingRevealWindow } from './ThinkingRevealWindow';
+import { Collapsible } from './stream/leaves/Collapsible';
+import { ShellCard } from './stream/leaves/ShellCard';
+import { SnapshotRun } from './stream/leaves/SnapshotRun';
+import { ThinkingBlock } from './stream/leaves/ThinkingBlock';
+import { ToolImages } from './stream/leaves/ToolImages';
+import { ToolLine } from './stream/leaves/ToolLine';
  import {
   ArrowUpRight,
    Bot,
-   Brain,
    Check,
   ChevronDown,
   ChevronRight,
@@ -62,7 +66,6 @@ import { useChatStore } from '../store/chatStore';
 import { openExecTranscript } from '../store/execTranscriptStore';
 import { translate } from '../i18n';
 import { bgNoticeRender, bgNoticeSeparator } from '@shared/bgNotice';
-import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { ATTACHMENT_IMAGE_RE, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { escapeHtml } from '@shared/text';
@@ -103,7 +106,6 @@ import { useT, type MsgKey } from '../i18n';
 import UndoConfirmDialog from './UndoConfirmDialog';
 import SelectionViewerModal from './SelectionViewerModal';
 import ColumnOverlay from './ColumnOverlay';
-import { Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath, parseLocalFileHref } from './MdLink';
 import { FileLinkTip } from './FileLinkTip';
@@ -125,6 +127,12 @@ import { changesCache } from './workspace/WorkspacePanel';
 /** 图标映射已整体外移到叶子模块（契约 448/452，`UserDocumentChips` 共用同一真源）；
  *  这里保留 re-export 维持既有公开面（`race/RaceSetup` 仍从本模块取）。 */
 export { FileTypeIcon };
+
+/** 桌面流叶子已搬到 `./stream/leaves/*`（设计 R15：破 `MessageItem ↔ SubagentTranscript`
+ *  的 ESM 环）。本模块保留同名 re-export 维持既有公开面 —— `MessageList`、`WorkflowRail`
+ *  与既有单测仍从这里取；本地调用点直接用上面的同一批导入。单实现，无第二份定义
+ *  （契约 202「禁止半迁移」）。 */
+export { Collapsible, ShellCard, SnapshotRun, ThinkingBlock, ToolLine };
 
 /** 系统提示行文案：结构化公告（bgDone）按当前语言重渲染，其余走引擎侧净化。
  *  非 hook 的 translate：本函数在 MessageItem 的渲染体内调用（与 i18n.ts 里
@@ -1371,97 +1379,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
  *  - fmtK → fmtTokens（带 M 档单实现，≥1e5 精度 / ≥1e6 单位变化属计划内统一）。
  *  无兼容出口：MessageList 等消费方直接 import @shared/format。 */
 
-/** 可折叠容器 — 高度用 grid-rows 0fr↔1fr 过渡（无需测量内容高度），
- *  避免完成态自动收起时整块内容一帧内消失导致页面跳变；配合滚动区
- *  的 ResizeObserver 贴底，收起表现为平滑合拢。时长读 --motion-pane，
- *  动效包换肤时 CSS 与 JS 卸载计时器同拍。 */
-export function Collapsible({ open, children }: { open: boolean; children: ReactNode }): JSX.Element | null {
-  const [mounted, setMounted] = useState(open);
-  useEffect(() => {
-    if (open) {
-      setMounted(true);
-      return;
-    }
-    const ms = resolveMotionMs(MOTION_PANE, 200);
-    const id = setTimeout(() => setMounted(false), ms + 40);
-    return () => clearTimeout(id);
-  }, [open]);
-  if (!open && !mounted) return null;
-  return (
-    <div
-      className="grid transition-[grid-template-rows] ease-out"
-      style={{ gridTemplateRows: open && mounted ? '1fr' : '0fr', transitionDuration: 'var(--motion-pane)' }}
-    >
-      <div className="min-h-0 overflow-hidden">{mounted ? children : null}</div>
-    </div>
-  );
-}
-
 export { RowIconSlot };
-
-/** 思考块 — 无边框。流式中：图标 + `activity-text` 双层流光 "Thinking"，正文默认展开限高
- *  5 行自动滚底（无滚动条，向上卷入顶部时文字渐隐柔化、无块状阴影）；结束后自动折叠成 "Thought for Ns"，点击展开全文。
- *  也作为 Explore 组内的 Thought 明细行复用（MessageList）。 */
-export function ThinkingBlock({
-  text,
-  streaming,
-  createdAt,
-  durationMs,
-  expanded,
-  onExpandedChange,
-}: {
-  text: string;
-  streaming: boolean;
-  createdAt: number;
-  durationMs?: number;
-  /** 受控展开态（ToolSummary 用）：由父级跨 active 边界持有，避免子树卸载丢用户选择。 */
-  expanded?: boolean;
-  onExpandedChange?: (open: boolean) => void;
-}): JSX.Element {
-  const controlled = expanded !== undefined;
-  // 用户点击覆盖默认态；流式结束时复位 null → 自动折叠。
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (!streaming && !controlled) setUserOpen(null);
-  }, [streaming, controlled]);
-  const open = controlled ? expanded : userOpen ?? streaming;
-
-  // 流式中每秒走表；结束后用 store 定格的 durationMs（历史消息可能没有）。
-  const [nowTick, setNowTick] = useState(() => Date.now());
-  useEffect(() => {
-    if (!streaming) return;
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [streaming]);
-  const elapsed = streaming ? nowTick - createdAt : durationMs;
-
-  return (
-    <div>
-      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="group flex items-baseline gap-2 text-ui">
-        <RowIconSlot>
-          <Brain size={13} className={`shrink-0 ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
-        </RowIconSlot>
-        {streaming ? (
-          <span className="activity-text font-medium" data-text="Thinking">Thinking</span>
-        ) : (
-          <span className="text-ink-soft transition group-hover:text-ink">
-            Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}
-          </span>
-        )}
-        {!streaming &&
-          (open ? (
-            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
-          ) : (
-            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
-          ))}
-      </button>
-      <Collapsible open={open && !!text}>
-        {/* 外层缩进/实色左边线、正文限高与顶部渐隐遮罩统一由共享件持有（跨端唯一实现）。 */}
-        <ThinkingRevealWindow text={text} streaming={streaming} textClassName="text-[13px]" />
-      </Collapsible>
-    </div>
-  );
-}
 
 /**
  * 授权交换的进行态提示。用户明确：授权结果不需展示 —— 已作答
@@ -1607,136 +1525,6 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   }
   // 穷尽性守卫：新增 presentation 而这里漏接线 → typecheck 报错（不静默降级）。
   return assertNever(presentation);
-}
-
-/** 工具动词/对象标签的唯一实现在 `@shared/turnFold` 的 `toolLabel`；本端直接调用，
- *  不再做端内二次实现（旧注释说「此处再导出」但并无导出，已按实现改正）。 */
-
-/** 无框工具明细行（20px 紧凑态）：左侧 3px 状态刻度 + 动词 + 对象 +
- *  命中数；进行中用 BrandSpinner + `activity-text` 双层流光动词（单独渲染时无组级
- *  spinner，这里自带），点击展开输出。既是摘要展开区的明细，也是 mcp/其它工具的兑底行。
- *
- *  `repeat`：同一签名快照被折成一行时的次数（由 `collapseSnapshotRuns` 派生），
- *  仅在 >1 时于行尾渲染 `×N`；默认不传 → 与既有单条工具行逐字同形。 */
-export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; repeat?: number }): JSX.Element {
-  const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
-  const failed = msg.status === 'failed';
-  const { verb, object } = toolLabel(msg);
-  const hasObject = !!object && object !== verb;
-  // 代理间消息类（SendMessage / ListAgents）：结果是一行 JSON，展开区给人话化的
-  // 「做了什么 + 对谁做」（同源见 @shared/turnFold 的 agentMessageView）；其余工具
-  // 照常展示引擎原文。解析不出时 agentMessageDetail 返回 undefined → 回退原文。
-  const detail = agentMessageDetail(msg) ?? msg.content?.text;
-  const matches = msg.content?.matches;
-  return (
-    <div className="text-ui">
-      <button
-        onClick={() => detail && setOpen(!open)}
-        className={`group flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
-        style={{ minHeight: 20 }}
-      >
-        <RowIconSlot>
-          {active ? (
-            <BrandSpinner size={12} className="shrink-0 text-accent" />
-          ) : (
-            <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
-          )}
-        </RowIconSlot>
-        <span className={`${hasObject ? 'shrink-0' : 'min-w-0 truncate'} text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>
-          {verb}
-        </span>
-        {hasObject && (
-          <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
-        )}
-        {matches != null && !active && (
-          <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">{matches}</span>
-        )}
-        {/* 进行中已耗时（同 ShellCard 口径：只在进行中、≥2s）。 */}
-        {active && msg.content?.elapsedMs != null && msg.content.elapsedMs >= 2000 && (
-          <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">
-            {fmtDurationShort(msg.content.elapsedMs)}
-          </span>
-        )}
-        {failed && <span className="shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
-        {msg.status === 'canceled' && <span className="shrink-0 text-[10.5px] leading-[20px] text-ink-faint">canceled</span>}
-        {repeat != null && repeat > 1 && (
-          <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint" data-tool-repeat>
-            ×{repeat}
-          </span>
-        )}
-        {detail &&
-          (open ? (
-            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
-          ) : (
-            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
-          ))}
-      </button>
-      <Collapsible open={open && !!detail}>
-        <pre className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 font-mono text-[11.5px] leading-5 text-ink-faint">
-          {detail}
-        </pre>
-      </Collapsible>
-      <ToolImages images={msg.content?.images} />
-    </div>
-  );
-}
-
-/**
- * 同签名快照压缩行（`collapseSnapshotRuns` 的渲染出口，桌面唯一实现）。
- *
- * 行 = 代表条目的 `toolLabel`（ListAgents → `Listed N agents · M peers`）+ `×N` + chevron；
- * 展开后**逐条**渲染 `ToolLine`（每条自带展开态与原文回退）—— 折叠没有丢条目，
- * 只是把「完全相同的终态快照」在过程块里收成一行。`repeat === 1` 的调用方直接渲染
- * 普通 `ToolLine`，不引入额外层级。
- */
-export function SnapshotRun({ entries, repeat }: { entries: Extract<UnifiedMessage, { kind: 'tool_call' }>[]; repeat: number }): JSX.Element {
-  const [open, setOpen] = useState(false);
-  const lead = entries[0]!;
-  const { verb, object } = toolLabel(lead);
-  const hasObject = !!object && object !== verb;
-  const failed = entries.some((e) => e.status === 'failed');
-  return (
-    <div className="text-ui" data-snapshot-run>
-      <button
-        onClick={() => setOpen(!open)}
-        className="group flex w-full items-baseline gap-2 text-left"
-        style={{ minHeight: 20 }}
-      >
-        <RowIconSlot>
-          <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
-        </RowIconSlot>
-        <span className={`${hasObject ? 'shrink-0' : 'min-w-0 truncate'} text-[12px] leading-[20px] text-ink-soft`} data-text={verb}>
-          {verb}
-        </span>
-        {hasObject && (
-          <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
-        )}
-        <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint" data-snapshot-repeat>
-          ×{repeat}
-        </span>
-        {open ? (
-          <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
-        ) : (
-          <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
-        )}
-      </button>
-      <Collapsible open={open}>
-        <div className="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pl-3.5">
-          {entries.map((m, i) => (
-            <div key={m.id} className="flex items-baseline gap-1.5">
-              <span className="w-4 shrink-0 text-right font-mono text-[10px] leading-[20px] tabular-nums text-ink-faint/70">
-                {i + 1}
-              </span>
-              <div className="min-w-0 flex-1">
-                <ToolLine msg={m} />
-              </div>
-            </div>
-          ))}
-        </div>
-      </Collapsible>
-    </div>
-  );
 }
 
 /** Claude Code `Monitor` 工具卡：命令 / WebSocket 长驻观察。
@@ -2799,28 +2587,6 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   );
 }
 
-
-/** 工具输出图片（generate_image / inspect_image）：卡内缩略图，
- *  点击灯箱预览（与输入框图片附件同一 Lightbox）。 */
-function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
-  const [zoom, setZoom] = useState<number | null>(null);
-  // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
-  const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
-  if (!images?.length) return null;
-  return (
-    <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2">
-      {images.map((src, i) => (
-        <img
-          key={i}
-          src={src}
-          onClick={() => { if (!controlActive) setZoom(i); }}
-          className="h-20 w-20 cursor-zoom-in rounded-md border border-line object-cover"
-        />
-      ))}
-      <Lightbox srcs={images} index={zoom} onIndexChange={setZoom} onClose={() => setZoom(null)} />
-    </div>
-  );
-}
 // ------------------------------------------------------- file type icons
 // 图标映射（FILE_ICONS + FileTypeIcon）已整体外移到 `./FileTypeIcon`（契约 448/452）；
 // 本模块只 re-export 公开面，见文件头 import 区。
@@ -2972,160 +2738,6 @@ function countLineDiff(oldText: string, newText: string): { adds: number; dels: 
   }
   const lcs = prev[b.length]!;
   return { adds: b.length - lcs, dels: a.length - lcs };
-}
-
-/** shell 命令条 — 单行框：命令文本 + 右侧 Running…/Ran/Exit N/Failed，
- *  点击展开输出（运行中实时追底）。也作为 Shell 组内明细行复用。 */
-/** 命令卡头部的微标签（Shadcn 风格的极简 chip，尺寸不抢状态标签）。 */
-function ShellChip({ children }: { children: ReactNode }): JSX.Element {
-  return (
-    <span className="shrink-0 rounded border border-line px-1 py-px text-[10px] leading-none text-ink-faint">{children}</span>
-  );
-}
-
-export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
-  const t = useT();
-  const { isCopied, copy } = useCopyFeedback();
-  const [open, setOpen] = useState(false);
-  const active = msg.status === 'in_progress' || msg.status === 'pending';
-  const out = msg.content?.text;
-  const exit = msg.content?.exitCode;
-  // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出 —— 剥掉包装
-  // 只影响卡面标签，不影响「到底怎么执行的」可查性。
-  const cmd = msg.content?.command;
-  const expandable = !!(cmd || out);
-  const outRef = useRef<HTMLPreElement>(null);
-  useEffect(() => {
-    const el = outRef.current;
-    if (open && active && el) el.scrollTop = el.scrollHeight;
-  }, [out, open, active]);
-
-  // 进行中已耗时（引擎自报，claude tool_progress）：只在进行中、且 ≥2s 才显示 ——
-  // 1s 内的工具闪一下数字比没有更吵；终态不显示（帧值可能早于真实结束，假精度）。
-  const elapsed = active ? msg.content?.elapsedMs : undefined;
-  const label = active ? (
-    <span className="flex shrink-0 items-baseline gap-1">
-      <span className="activity-text text-[11.5px] font-medium leading-none" data-text="Running…">Running…</span>
-      {elapsed != null && elapsed >= 2000 && (
-        <span className="font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">{fmtDurationShort(elapsed)}</span>
-      )}
-    </span>
-  ) : msg.status === 'failed' ? (
-    <span className="shrink-0 text-[11.5px] font-medium leading-none text-err">Failed</span>
-  ) : msg.status === 'canceled' ? (
-    <span className="shrink-0 text-[11.5px] leading-none text-ink-faint">Canceled</span>
-  ) : exit != null && exit !== 0 ? (
-    <span className="shrink-0 font-mono text-[11.5px] leading-none text-err">Exit {exit}</span>
-  ) : (
-    <span className="shrink-0 text-[11.5px] leading-none text-ink-faint">Ran</span>
-  );
-
-  return (
-    <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
-      <button
-        onClick={() => expandable && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${
-          expandable ? 'hover:bg-bg-hover' : 'cursor-default'
-        }`}
-      >
-        <TerminalSquare size={13} className="shrink-0 self-center text-ink-faint" />
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink-soft">{msg.title}</span>
-        {/* 后台/派发回执微标签（与本卡 Ran/Exit N 同族的内联英文口径，不跟随界面语言）：
-            in background = 命令在引擎侧后台跑、真终态由引擎后续事件驱动；
-            dispatched   = 卡上这段文本是派发受理回执而非执行结果。 */}
-        {msg.content?.background && <ShellChip>in background</ShellChip>}
-        {msg.content?.receipt && <ShellChip>dispatched</ShellChip>}
-        {label}
-        {expandable &&
-          (open ? (
-            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
-          ) : (
-            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
-          ))}
-      </button>
-      <Collapsible open={open && expandable}>
-        {cmd && (
-          <div className="border-t border-line bg-bg-panel px-3 py-2.5">
-            {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Command</span>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void copy(cmd, 'cmd');
-                }}
-                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-                aria-label={t('copyCode')}
-              >
-                {isCopied('cmd') ? (
-                  <>
-                    <Check size={11} className="text-ok" />
-                    <span className="font-medium text-ok">{t('copied')}</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy size={11} />
-                    <span>{t('copyCode')}</span>
-                  </>
-                )}
-              </button>
-            </div>
-            <div className="rounded border border-line/50 bg-bg px-2.5 py-2">
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink [overflow-wrap:anywhere]">
-                {cmd}
-              </pre>
-            </div>
-          </div>
-        )}
-        {out && (
-          <div className="border-t border-line bg-bg-panel px-3 py-2.5">
-            <div className="mb-1.5 flex items-center justify-between">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Output</span>
-                {exit != null && exit !== 0 ? (
-                  <span className="rounded bg-err/10 px-1 py-0.5 font-mono text-[9.5px] font-medium leading-none text-err">
-                    Exit {exit}
-                  </span>
-                ) : msg.status === 'failed' ? (
-                  <span className="rounded bg-err/10 px-1 py-0.5 text-[9.5px] font-medium leading-none text-err">
-                    Failed
-                  </span>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void copy(out, 'out');
-                }}
-                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-                aria-label={t('copyCode')}
-              >
-                {isCopied('out') ? (
-                  <>
-                    <Check size={11} className="text-ok" />
-                    <span className="font-medium text-ok">{t('copied')}</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy size={11} />
-                    <span>{t('copyCode')}</span>
-                  </>
-                )}
-              </button>
-            </div>
-            <pre
-              ref={outRef}
-              className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft [overflow-wrap:anywhere]"
-            >
-              {out}
-            </pre>
-          </div>
-        )}
-      </Collapsible>
-    </div>
-  );
 }
 
 /** unified diff 逐行着色渲染（+绿 / -红 / @@ 浅色）。 */
