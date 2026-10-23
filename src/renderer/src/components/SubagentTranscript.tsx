@@ -19,7 +19,7 @@
  */
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 
-import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, CircleSlash, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Square, X } from 'lucide-react';
 
 import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentState } from '@shared/types';
 import {
@@ -40,6 +40,7 @@ import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
 import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
+import { AgentStateBadge } from './stream/AgentStateBadge';
 import { TailWindowed } from './stream/TailWindowed';
 import { ToolRow } from './stream/ToolRow';
 import { WorkedRow as StreamWorkedRow } from './stream/WorkedRow';
@@ -553,37 +554,8 @@ export function SubagentTranscript({
   );
 }
 
-/** 子代理状态徽标（大窗 header）——「执行中 / 已完成 / 失败 / 已取消」一眼可辨。
- *
- *  词汇与卡头 `statusText`、agent 行状态图标**同一套** `WorkflowAgentState`
- *  （`queued | running | done | failed | cancelled`），文案复用 `workflowAgent*`
- *  既有键 —— 不另造第二套状态口径（否则卡上写「运行中」、大窗写别的，同一事实两说）。
- *
- *  进行态给品牌星芒脉冲（与卡头 `activity-text` 流光同语义的紧凑替代：header 只有
- *  单行高度，流光需要 `data-text` 复制层，在胶囊里反而糊成一团）。 */
-function AgentStateBadge({ state }: { state: WorkflowAgentState }): JSX.Element {
-  const t = useT();
-  if (state === 'running' || state === 'queued') {
-    return (
-      <span className="flex shrink-0 items-center gap-1.5 rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium text-accent ring-1 ring-accent/25">
-        <BrandSpinner size={10} spinning={state === 'running'} />
-        {state === 'running' ? t('workflowAgentRunning') : t('workflowAgentQueued')}
-      </span>
-    );
-  }
-  const done = state === 'done';
-  const failed = state === 'failed';
-  return (
-    <span
-      className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-        done ? 'bg-ok/10 text-ok' : failed ? 'bg-err/10 text-err' : 'bg-bg-hover text-ink-faint'
-      }`}
-    >
-      {done ? <CircleCheck size={11} /> : failed ? <CircleAlert size={11} /> : <CircleSlash size={11} />}
-      {done ? t('workflowAgentDone') : failed ? t('workflowAgentFailed') : t('workflowAgentCancelled')}
-    </span>
-  );
-}
+// 子代理状态徽标已搬至 `./stream/AgentStateBadge`（桌面流内核，唯一实现）——
+// 调用点仍以 `status &&` 守「状态未知不挂徽标」。
 
 /** ⤢ 全屏模态（Esc / 点遮罩 / ✕ 关闭）。**内容只读**；后台子代理运行中时
  *  header 额外提供「停止」生命周期动作（不是内容编辑，见契约 343）。
