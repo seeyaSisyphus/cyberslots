@@ -15,6 +15,8 @@ import {
   isReceiptRowRedundant,
   isSummaryRedundantByTranscript,
   stripToolCallArgEcho,
+  SUBAGENT_TRANSCRIPT_WINDOW,
+  tailWindowStart,
 } from './subagentTranscript';
 
 /**
@@ -314,5 +316,59 @@ describe('buildTranscriptMessages 子代理 notice / streaming', () => {
     ]);
     expect(msgs.map((m) => m.kind)).toEqual(['text', 'notice', 'text']);
     expect(msgs[1]).toMatchObject({ kind: 'notice', text: 'Compacting context…', noticeLevel: 'warning' });
+  });
+});
+
+/**
+ * `tailWindowStart`（尾部窗口起点，双端唯一实现）单测。
+ *
+ * 语义锚点：state 存的是**窗口起点**而不是「已多放的条数」—— 子代理流式追加时，
+ * 按条数记会让窗口整体右移，刚放出的历史又被推回不可见（看起来像展开进度被重置）。
+ * 本组同时钉住：① 未点过时跟住尾部（`total - step`，负值钳 0）；② 用户锚点就是
+ * 窗口起点且不得超过尾部起点；③ 追加新条目时显式锚点原地不动。
+ */
+describe('tailWindowStart 尾部窗口起点', () => {
+  const W = SUBAGENT_TRANSCRIPT_WINDOW;
+
+  it('步长就是共享件常量（默认 120，端内不许再写第二份）', () => {
+    expect(W).toBe(120);
+    expect(tailWindowStart(2000, null)).toBe(2000 - W);
+  });
+
+  it('total 0 / 120 / 121 / 2000：未点「显示更早」时跟住尾部，且不为负', () => {
+    expect(tailWindowStart(0, null)).toBe(0);
+    expect(tailWindowStart(120, null)).toBe(0); // 恰好一窗：没有更早的
+    expect(tailWindowStart(121, null)).toBe(1);
+    expect(tailWindowStart(2000, null)).toBe(1880);
+    // 短序列（total < step）同样钳到 0，不出现负起点。
+    expect(tailWindowStart(1, null)).toBe(0);
+  });
+
+  it('anchor null / 0 / 1880：用户锚点就是窗口起点，且不得超过尾部起点', () => {
+    expect(tailWindowStart(2000, null)).toBe(1880);
+    expect(tailWindowStart(2000, 0)).toBe(0);
+    expect(tailWindowStart(2000, 1880)).toBe(1880); // 恰好一窗
+    // 锚点比尾部起点更靠后（异常/陈旧值）→ 由尾部起点兜底，绝不把尾部切掉。
+    expect(tailWindowStart(2000, 1990)).toBe(1880);
+  });
+
+  it('自定义 step：两端传自己的步长别名时口径一致', () => {
+    expect(tailWindowStart(2000, null, 50)).toBe(1950);
+    expect(tailWindowStart(2000, 1000, 50)).toBe(1000);
+    expect(tailWindowStart(2000, 1990, 50)).toBe(1950);
+  });
+
+  it('★ 流式追加：显式锚点原地不动（按「条数」记会整体右移 → 红）', () => {
+    // 400 条、默认窗口 120 → 尾部起点 280；点一次「显示更早」→ 锚点 160。
+    const anchor = tailWindowStart(400, null) - W;
+    expect(anchor).toBe(160);
+    expect(tailWindowStart(400, anchor)).toBe(160);
+    // 追加 60 条：旧「条数」语义会把起点算成 160 + 60 = 220（刚放出的历史又被推走）。
+    expect(tailWindowStart(460, anchor)).toBe(160);
+    expect(tailWindowStart(460, anchor)).not.toBe(220);
+    // 一路追加到 2000 条仍原地不动，直到用户再点。
+    expect(tailWindowStart(2000, anchor)).toBe(160);
+    // 对照：未点过（anchor=null）时窗口跟住尾部 —— 这是刻意语义，不是右移缺陷。
+    expect(tailWindowStart(460, null)).toBe(340);
   });
 });

@@ -30,6 +30,7 @@ import {
   SUBAGENT_LONG_BODY_CHARS,
   SUBAGENT_PROMPT_ID,
   SUBAGENT_TRANSCRIPT_WINDOW,
+  tailWindowStart,
   type TranscriptMessage,
 } from '@shared/subagentTranscript';
 import { buildStream, collapseSnapshotRuns, foldFinishedTurns, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
@@ -169,8 +170,9 @@ function TailWindowed<T>({
 }): JSX.Element {
   const t = useT();
   const [anchor, setAnchor] = useState<number | null>(null);
-  const tailStart = Math.max(0, items.length - TRANSCRIPT_ITEM_WINDOW);
-  const start = anchor == null ? tailStart : Math.min(anchor, tailStart);
+  // 起点算法在 `@shared/subagentTranscript` 的 `tailWindowStart`（双端唯一实现）——
+  // 本组件只持有 anchor state，与移动端 `useTailWindow` 共用同一份钳位语义。
+  const start = tailWindowStart(items.length, anchor, TRANSCRIPT_ITEM_WINDOW);
   return (
     <>
       {start > 0 && (
