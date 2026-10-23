@@ -21,7 +21,6 @@ import {
   summarizeActivity,
   toolPresentationOf,
 } from '@shared/toolPresentation';
-import { orbitStarPath } from '@shared/starGlyphs';
 import type { RemoteMessage, RemoteTurnUsageCost, RemoteWorkflowAgentTranscript, RemoteWorkflowPhaseView } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
@@ -85,6 +84,7 @@ import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 // 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
 import { hasBody, useMessageBody } from './useToolBody';
 import { SkillProposalCard } from './SkillProposalCard';
+import { AgentOrbitRing } from './AgentOrbitRing';
 import { RowIconSlot } from './RowIconSlot';
 
 // ------------------------------------------------------------------ 图标
@@ -852,46 +852,7 @@ export function WorkflowCard({
               strokeWidth={2.2}
               className={CARD_ICON_CLASS[statusTone]}
             />
-            {active && (
-              <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-                <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                  {/* 金色引力星轨 */}
-                  <circle
-                    cx="16"
-                    cy="16"
-                    r="14"
-                    stroke="var(--accent)"
-                    strokeWidth="0.75"
-                    strokeDasharray="1.5 2.5"
-                    opacity="0.35"
-                  />
-                  {/* 顺时针公转星芒群 */}
-                  <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                    {/* 主星芒 (12点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '0s' }}
-                      d={orbitStarPath(16, 2, 2.6)}
-                      fill="var(--brand-star)"
-                    />
-                    {/* 次星芒 (4点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '-0.8s' }}
-                      d={orbitStarPath(28.12, 23, 2.0)}
-                      fill="var(--brand-star)"
-                    />
-                    {/* 伴星芒 (8点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '-0.4s' }}
-                      d={orbitStarPath(3.88, 23, 1.6)}
-                      fill="var(--brand-star)"
-                    />
-                  </g>
-                </svg>
-              </div>
-            )}
+            {active && <AgentOrbitRing />}
           </span>
   
           {/* 标题与统计胶囊 */}
@@ -1958,46 +1919,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           ) : (
             <Ic name={wait ? 'hourglass' : 'bot'} size={12} className={wait && active ? 'hourglass-flip' : undefined} />
           )}
-          {active && !wait && (
-            <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                {/* 金色引力星轨 */}
-                <circle
-                  cx="16"
-                  cy="16"
-                  r="14"
-                  stroke="var(--accent)"
-                  strokeWidth="0.75"
-                  strokeDasharray="1.5 2.5"
-                  opacity="0.35"
-                />
-                {/* 顺时针公转星芒群 */}
-                <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                  {/* 主星芒 (12点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '0s' }}
-                    d={orbitStarPath(16, 2, 2.6)}
-                    fill="var(--brand-star)"
-                  />
-                  {/* 次星芒 (4点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.8s' }}
-                    d={orbitStarPath(28.12, 23, 2.0)}
-                    fill="var(--brand-star)"
-                  />
-                  {/* 伴星芒 (8点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.4s' }}
-                    d={orbitStarPath(3.88, 23, 1.6)}
-                    fill="var(--brand-star)"
-                  />
-                </g>
-              </svg>
-            </div>
-          )}
+          {active && !wait && <AgentOrbitRing />}
         </span>
         {/* 标题（第一行独占空间）+ 自适应元数据（有角色/模型时出第二行，无则纯净单行）。
             `self-start` 是几何刚需、不是排版偏好：卡头按钮是 `items-center`，**无徽标行**时

@@ -73,6 +73,15 @@
       "exports": ["RowIconSlot"],
       "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "AgentOrbitRing",
+      "shared": "src/shared-ui/components/AgentOrbitRing.tsx",
+      "desktop": "src/renderer/src/components/AgentOrbitRing.tsx",
+      "mobile": "mobile/src/components/AgentOrbitRing.tsx",
+      "exports": ["AgentOrbitRing"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

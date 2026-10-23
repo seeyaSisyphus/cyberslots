@@ -18,7 +18,7 @@ import { BrandSpinner } from './BrandSpinner';
 import type { WorkflowRailState } from '@shared/workflowRailState';
 import { computeWorkflowRailState } from '@shared/workflowRailState';
 import { workflowStatusTone, type WorkflowStatusTone } from '@shared/workflowStatus';
-import { orbitStarPath } from '@shared/starGlyphs';
+import { AgentOrbitRing } from './AgentOrbitRing';
 import { Sheet } from './Sheet';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { haptics } from '../services/haptics';
@@ -294,46 +294,7 @@ export default function WorkflowRailPill({
                         strokeWidth={2.2}
                         className={TONE_ICON_CLASS[wtone]}
                       />
-                      {wtone === 'running' && (
-                        <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-                          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                            {/* 金色引力星轨 */}
-                            <circle
-                              cx="16"
-                              cy="16"
-                              r="14"
-                              stroke="var(--accent)"
-                              strokeWidth="0.75"
-                              strokeDasharray="1.5 2.5"
-                              opacity="0.35"
-                            />
-                            {/* 顺时针公转星芒群 */}
-                            <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                              {/* 主星芒 (12点) */}
-                              <path
-                                className="brand-sparkle"
-                                style={{ animationDelay: '0s' }}
-                                d={orbitStarPath(16, 2, 2.6)}
-                                fill="var(--brand-star)"
-                              />
-                              {/* 次星芒 (4点) */}
-                              <path
-                                className="brand-sparkle"
-                                style={{ animationDelay: '-0.8s' }}
-                                d={orbitStarPath(28.12, 23, 2.0)}
-                                fill="var(--brand-star)"
-                              />
-                              {/* 伴星芒 (8点) */}
-                              <path
-                                className="brand-sparkle"
-                                style={{ animationDelay: '-0.4s' }}
-                                d={orbitStarPath(3.88, 23, 1.6)}
-                                fill="var(--brand-star)"
-                              />
-                            </g>
-                          </svg>
-                        </div>
-                      )}
+                      {wtone === 'running' && <AgentOrbitRing />}
                     </span>
                     <div className="flex min-w-0 flex-1 flex-col">
                       <div className="flex items-center gap-1.5">

@@ -6,7 +6,6 @@
  */
 
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
-import { orbitStarPath } from '@shared/starGlyphs';
 import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
@@ -18,6 +17,7 @@ import { isReceiptRowRedundant, isSummaryRedundantByTranscript } from '@shared/s
 import { isCompactionNotice } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
+import { AgentOrbitRing } from './AgentOrbitRing';
 import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
 import { SkillProposalCard } from './SkillProposalCard';
@@ -1980,46 +1980,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           ) : (
             <Bot size={12} className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'} />
           )}
-          {active && !wait && (
-            <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                {/* 金色引力星轨 */}
-                <circle
-                  cx="16"
-                  cy="16"
-                  r="14"
-                  stroke="var(--accent)"
-                  strokeWidth="0.75"
-                  strokeDasharray="1.5 2.5"
-                  opacity="0.35"
-                />
-                {/* 顺时针公转星芒群 */}
-                <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                  {/* 主星芒 (12点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '0s' }}
-                    d={orbitStarPath(16, 2, 2.6)}
-                    fill="var(--brand-star)"
-                  />
-                  {/* 次星芒 (4点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.8s' }}
-                    d={orbitStarPath(28.12, 23, 2.0)}
-                    fill="var(--brand-star)"
-                  />
-                  {/* 伴星芒 (8点) */}
-                  <path
-                    className="brand-sparkle"
-                    style={{ animationDelay: '-0.4s' }}
-                    d={orbitStarPath(3.88, 23, 1.6)}
-                    fill="var(--brand-star)"
-                  />
-                </g>
-              </svg>
-            </div>
-          )}
+          {active && !wait && <AgentOrbitRing />}
         </span>
         <span className="min-w-0 flex-1 truncate text-ui text-ink">{legacyBatch ? legacyMembers.join(' · ') : msg.title || t('subagentTask')}</span>
         {/* 类别徽标：子代理类型（Explore/Reviewer/…），无 agentType 的旧卡零变化。 */}
@@ -2437,46 +2398,7 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
               strokeWidth={2.2}
               className={CARD_ICON_CLASS[statusTone]}
             />
-            {active && (
-              <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-                <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-                  {/* 金色引力星轨 */}
-                  <circle
-                    cx="16"
-                    cy="16"
-                    r="14"
-                    stroke="var(--accent)"
-                    strokeWidth="0.75"
-                    strokeDasharray="1.5 2.5"
-                    opacity="0.35"
-                  />
-                  {/* 顺时针公转星芒群 */}
-                  <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-                    {/* 主星芒 (12点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '0s' }}
-                      d={orbitStarPath(16, 2, 2.6)}
-                      fill="var(--brand-star)"
-                    />
-                    {/* 次星芒 (4点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '-0.8s' }}
-                      d={orbitStarPath(28.12, 23, 2.0)}
-                      fill="var(--brand-star)"
-                    />
-                    {/* 伴星芒 (8点) */}
-                    <path
-                      className="brand-sparkle"
-                      style={{ animationDelay: '-0.4s' }}
-                      d={orbitStarPath(3.88, 23, 1.6)}
-                      fill="var(--brand-star)"
-                    />
-                  </g>
-                </svg>
-              </div>
-            )}
+            {active && <AgentOrbitRing />}
           </span>
   
           {/* 标题与统计胶囊 */}
