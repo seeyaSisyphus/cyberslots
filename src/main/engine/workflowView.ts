@@ -117,6 +117,10 @@ export function workflowViewRecount(view: WorkflowRunView): void {
 export function workflowViewClone(view: WorkflowRunView): WorkflowRunView {
   return {
     ...view,
+    // `usage` 必须一并复制：聚合行是**整体赋新对象**合并的（copy-on-write，见
+    // `workflowViewAddUsage`），克隆若共享引用，将来一旦有人改成原地写，已 emit /
+    // 已落库的旧帧会被追溯改写（帧读数自己变了）。把不变式固化在克隆侧。
+    ...(view.usage ? { usage: { ...view.usage } } : {}),
     phases: view.phases.map((p) => ({
       ...p,
       agents: p.agents.map((a) => ({ ...a })),
@@ -142,23 +146,31 @@ export function mapWorkflowAgentState(state: string | undefined): WorkflowAgentS
 }
 
 /**
- * 把一次用量观测**并入**运行视图的聚合用量行（累加语义），并可选地把同一观测
- * 落到对应成员行上（`memberTokens`：成员 id → 该成员自耗 tokens）。
+ * 把一次用量观测**并入**运行视图的聚合用量行，并可选地把同一观测落到对应成员行上
+ * （`memberTokens`：成员 id → 该成员自耗 tokens）。
  *
- * DSH 的 token 数来自**每个成员子会话各自的** `session/projections`（引擎按子会话
- * 折叠，workflow 帧上不带），逐成员分多次到达；整表覆盖会把先到的成员抹掉。
- * Claude 侧一条 `task_progress.usage` 已是整场累计值，走覆盖语义（见
+ * **`totalTokens` 是「全部成员的累计读数快照」，不是本拍增量**：DSH 的 token 数来自
+ * **每个成员子会话各自的** `session/projections`（引擎按子会话折叠，workflow 帧上不带），
+ * 逐成员分多次到达，每拍调用方算的都是「此刻已知的成员合计」——故聚合行必须与成员行
+ * 同源，按**只增不减**合并（`Math.max`）。此前按累加处理，读数被按结算顺序重复加权
+ * （N 个成员时首结算者计 N 次、末结算者只计 1 次）：2026-10-23 真实 run 的 5 个成员
+ * 合计 44.09M，卡头被算成 101.55M。
+ * Claude 侧一条 `task_progress.usage` 已是整场累计值，走整体覆盖语义（见
  * `ClaudeAdapter.handleWorkflowTaskProgress`），两种口径刻意分开。
  *
+ * `durationMs` 是**增量**（run 墙钟只在 run-end 入账一拍），按累加合并。
  * `toolUses` 保持原值：DSH 无工具调用计数（成员的工具活动只存在于子会话内部）。
  * 渲染层按 `> 0` 判门显示，0 = 「不显示这一格」而非「测到 0 次」。
- * **全零输入不产**（该观测还没测到任何量），返回 false 让调用方跳过 emit ——
+ * **全零输入不产**（该观测还没测到任何量），返回 false 表示本拍没有可并入的聚合读数
+ * （现有调用点都自行预判 `total <= 0`，不看返回值；返回值留给单测与后续调用方）——
  * 但零值观测里若有**正的成员读数**，成员行仍会写入（成员读数本身是有效观测）。
  */
 export function workflowViewAddUsage(
   view: WorkflowRunView,
   add: {
+    /** 全部成员的**累计**读数快照（不是本拍增量）。 */
     totalTokens?: number;
+    /** 本拍新增的时长（增量语义）。 */
     durationMs?: number;
     /** 同一批读取里逐成员的自耗 tokens（成员 id → tokens）。 */
     memberTokens?: ReadonlyMap<string, number>;
@@ -177,7 +189,9 @@ export function workflowViewAddUsage(
   if (tokens <= 0 && duration <= 0) return false;
   const prev = view.usage ?? { totalTokens: 0, toolUses: 0, durationMs: 0 };
   view.usage = {
-    totalTokens: prev.totalTokens + tokens,
+    // 快照语义：更小的观测（上游投影回退 / 本拍只读到部分成员）不得让卡头倒退
+    // （只向少计容错）。
+    totalTokens: Math.max(prev.totalTokens, tokens),
     toolUses: prev.toolUses,
     durationMs: prev.durationMs + duration,
   };

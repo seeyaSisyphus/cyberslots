@@ -503,6 +503,72 @@ describe('dsh 动态工作流 · 用量行对接', () => {
     expect(adapter.takeBackgroundUsage?.()).toBeUndefined();
   });
 
+  it('★ 运行中多成员陆续结算：卡头聚合用量 = 成员合计（累计快照），不得逐拍重复累加', async () => {
+    // 反例锚点（2026-10-23 用户报障「卡头 101.55M，5 个成员合计只有 44.09M」）：
+    // 每个 `agent-end` 补读都传**全部成员累计和**，而聚合行曾是**累加**语义 →
+    // 读数按结算顺序被重复加权（首结算成员计 N 次、末结算只计 1 次）：实测该 run
+    // 5 个成员 3.49/6.72/7.98/7.35/18.54M，卡头被算成 101.55M。
+    // 快照语义下任意时刻都恒等于成员合计 —— 与成员行（`memberTokens` 逐行覆盖）同源。
+    projectionsBySession.set('cw1', usageProjection({ outputTokens: 100 }));
+    projectionsBySession.set('cw2', usageProjection({ outputTokens: 200 }));
+    projectionsBySession.set('cw3', usageProjection({ outputTokens: 400 }));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-cum', 'cum'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'RC', name: 'cum' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'RC', seq: 1, label: 'a', childId: 'cw1' }));
+    h.feed(wire('tool-workflow/agent-start', 5, { runId: 'RC', seq: 2, label: 'b', childId: 'cw2' }));
+    h.feed(wire('tool-workflow/agent-start', 6, { runId: 'RC', seq: 3, label: 'c', childId: 'cw3' }));
+    // run 仍在跑（run-end 未到）= 用户截图那一刻的形态：读数必须在运行中就正确。
+    const tokensNow = () => lastWorkflow(h.events, 'call-cum').workflow?.usage?.totalTokens;
+    h.feed(wire('tool-workflow/agent-end', 7, { runId: 'RC', seq: 1, outcome: 'completed' }));
+    await vi.waitFor(() => expect(tokensNow()).toBe(100));
+    h.feed(wire('tool-workflow/agent-end', 8, { runId: 'RC', seq: 2, outcome: 'completed' }));
+    // 累加语义在这里会读到 100 + 300 = 400（把先结算的 100 又加了一遍）。
+    await vi.waitFor(() => expect(tokensNow()).toBe(300));
+    h.feed(wire('tool-workflow/agent-end', 9, { runId: 'RC', seq: 3, outcome: 'completed' }));
+    // 累加语义在这里会读到 400 + 700 = 1100。
+    await vi.waitFor(() => expect(tokensNow()).toBe(700));
+    // 成员行与聚合行同源：逐成员快照之和必须逐字等于卡头。
+    const wf = lastWorkflow(h.events, 'call-cum').workflow;
+    expect(wf?.phases[0]?.agents.map((a) => a.tokens)).toEqual([100, 200, 400]);
+    expect(wf?.usage?.totalTokens).toBe(700);
+  });
+
+  it('★ 真实时序：运行中读数已落地后再 run-end，终态卡不得把累计和再加一遍', async () => {
+    // 反例锚点（审核实测：旧实现终态 1800 = 运行中 1100 + 全量快照 700）：
+    // 真实 run 的 run-end **恒晚于**成员结算 —— 旧实现先 `workflowViewClone` 一份已被
+    // 逐拍膨胀的 live 视图，再并一次全量累计快照。2026-10-23 真实 run 因此从截图时的
+    // 101.55M 落库成 158.47M（6 成员真值 56.92M），比截图更离谱。
+    projectionsBySession.set('ct1', usageProjection({ outputTokens: 100 }));
+    projectionsBySession.set('ct2', usageProjection({ outputTokens: 200 }));
+    projectionsBySession.set('ct3', usageProjection({ outputTokens: 400 }));
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-term', 'term'));
+    h.feed(wireAt('tool-workflow/run-start', 3, 1_000, { runId: 'RTM', name: 'term' }));
+    h.feed(wire('tool-workflow/agent-start', 4, { runId: 'RTM', seq: 1, label: 'a', childId: 'ct1' }));
+    h.feed(wire('tool-workflow/agent-start', 5, { runId: 'RTM', seq: 2, label: 'b', childId: 'ct2' }));
+    h.feed(wire('tool-workflow/agent-start', 6, { runId: 'RTM', seq: 3, label: 'c', childId: 'ct3' }));
+    // 成员行读数两实现都对，用它当同步点：保证红点落在 run-end 那一拍，而不是提前。
+    const memberTokens = (i: number) => lastWorkflow(h.events, 'call-term').workflow?.phases[0]?.agents[i]?.tokens;
+    h.feed(wire('tool-workflow/agent-end', 7, { runId: 'RTM', seq: 1, outcome: 'completed' }));
+    await vi.waitFor(() => expect(memberTokens(0)).toBe(100));
+    h.feed(wire('tool-workflow/agent-end', 8, { runId: 'RTM', seq: 2, outcome: 'completed' }));
+    await vi.waitFor(() => expect(memberTokens(1)).toBe(200));
+    h.feed(wire('tool-workflow/agent-end', 9, { runId: 'RTM', seq: 3, outcome: 'completed' }));
+    await vi.waitFor(() => expect(memberTokens(2)).toBe(400));
+    // run-end：终态卡 = 成员合计 700（旧实现 1800），墙钟只加一拍 400ms。
+    h.feed(wireAt('tool-workflow/run-end', 10, 1_400, { runId: 'RTM', stopReason: 'completed' }));
+    await vi.waitFor(() => {
+      expect(lastWorkflow(h.events, 'call-term').workflow?.usage?.totalTokens).toBe(700);
+    });
+    const settled = lastWorkflow(h.events, 'call-term').workflow;
+    expect(settled?.status).toBe('completed');
+    expect(settled?.usage?.durationMs).toBe(400);
+    expect(settled?.phases[0]?.agents.map((a) => a.tokens)).toEqual([100, 200, 400]);
+  });
+
 
   it('★ 后台模式 error 终态：不得在终态台账里留下无人消费的滞留条目', async () => {
     // 事故形态（审核逮出）：run-end(error) 曾**无条件**把终态视图写进
