@@ -105,6 +105,15 @@
       },
       "wrapperBudget": { "lines": 16, "statements": 3, "tokens": 120 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "SubagentResultSection",
+      "shared": "src/shared-ui/components/SubagentResultSectionView.tsx",
+      "desktop": "src/renderer/src/components/SubagentResultSection.tsx",
+      "mobile": "mobile/src/components/SubagentResultSection.tsx",
+      "exports": ["SubagentResultSectionView"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

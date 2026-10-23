@@ -35,8 +35,9 @@ import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { SubagentStats } from './SubagentStats';
+import { SubagentResultSectionView } from './SubagentResultSection';
 import { AgentStateBadge } from './stream/AgentStateBadge';
-import { LongBodyToggle, useLongBodyFold, type TranscriptLeaves } from './stream/TranscriptItem';
+import { type TranscriptLeaves } from './stream/TranscriptItem';
 import { TranscriptPane, type TranscriptPaneProps } from './stream/TranscriptPane';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
@@ -76,6 +77,11 @@ export function SubagentTranscriptBody(props: TranscriptPaneProps): JSX.Element 
 /** 子代理卡的分段块（任务书 / 结果摘要共用）：标签 + markdown 正文 + 左缘强调条 ——
  *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。与手机端 SubagentResultSummary 同口径。
  *
+ *  外壳（标签 / 段级 chrome / 长正文折叠）已下沉 `@shared-ui/components/
+ *  SubagentResultSectionView`（经本目录 `./SubagentResultSection` 薄包装器引用）；
+ *  本函数保留公开名与 `bare` 档，只做端内注入：`useT` 文案 + `MdRender`（markdown 唯一壳，
+ *  带桌面正文容器的 `.md-body.max-h-60` 与左缘强调条）。
+ *
  *  超 `SUBAGENT_LONG_BODY_CHARS` 的正文**默认收起**：任务书与结果摘要都没有尺寸上限
  *  （数据层 2026-09-23 已整体去截断，一条可到 MB 级），`max-h-60 overflow-auto` 只裁
  *  视觉 —— DOM 与 markdown 解析照样全量，展开那一刻就是一次主线程卡顿。折叠把「解析
@@ -97,16 +103,25 @@ export function SubagentSection({
    *  头按钮同列）。用户 2026-09-26 截图裁决的正是前者。 */
   bare?: boolean;
 }): JSX.Element {
-  const { long, expanded, toggle } = useLongBodyFold(text);
-  const body = (
-    <>
-      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{label}</div>
-      {long && <LongBodyToggle expanded={expanded} chars={text.length} onToggle={toggle} />}
-      {(!long || expanded) && (
-        /* 左缘强调条与「折叠长正文」行图标同轴：行内 14px 插槽中心落在段左缘 +7px，
-           故边框取 `ml-[6px]`（2px 边框中心 = 7px，与主对话/手机端手风琴同款口径），
-           正文再 `pl-3.5` 与行文本左缘贯通。此前裸 `border-l-2` 让强调条与行图标
-           差 6px，且正文比过程流缩进一格（用户 2026-09-26 截图裁决：应对齐）。 */
+  const t = useT();
+  return (
+    <SubagentResultSectionView
+      label={label}
+      text={text}
+      chromeClassName={bare ? undefined : 'border-t border-line bg-bg-panel px-3 py-2'}
+      labelClassName="text-[10px]"
+      collapsible
+      labels={{
+        collapse: t('subagentLongBodyCollapse'),
+        expand: (n) => t('subagentLongBody', { n }),
+      }}
+      /* 左缘强调条与「折叠长正文」行图标同轴：行内 14px 插槽中心落在段左缘 +7px，
+         故边框取 `ml-[6px]`（2px 边框中心 = 7px，与主对话/手机端手风琴同款口径），
+         正文再 `pl-3.5` 与行文本左缘贯通。此前裸 `border-l-2` 让强调条与行图标
+         差 6px，且正文比过程流缩进一格（用户 2026-09-26 截图裁决：应对齐）。
+         容器类名（含 `.md-body`）必须留在端内：既有锚点按 `.md-body.max-h-60` 定位，
+         且移动端正文容器不带 `md-body`（由注入的 `Md` 自带），两端不统一。 */
+      renderMarkdown={(text) => (
         <MdRender
           text={text}
           className="md-body max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5"
@@ -115,9 +130,8 @@ export function SubagentSection({
           a={(props) => <MdLink {...props} sessionId={sessionId} />}
         />
       )}
-    </>
+    />
   );
-  return bare ? body : <div className="border-t border-line bg-bg-panel px-3 py-2">{body}</div>;
 }
 
 export { SubagentStats };

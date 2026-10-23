@@ -16,6 +16,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { Ic, LongBodyMd } from './TurnParts';
+import { SubagentResultSectionView } from './SubagentResultSection';
 import { BrandSpinner } from './BrandSpinner';
 import { buildRenderItems } from './StreamItems';
 import { StreamPane } from './StreamPane';
@@ -78,6 +79,11 @@ type TranscriptProps = {
 /** 结果摘要段（卡片 / 放大弹窗共用）：标签 + markdown 正文 + 左缘强调条 ——
  *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。
  *
+ *  外壳（标签 / 段级 chrome / 长正文折叠）已下沉 `@shared-ui/components/
+ *  SubagentResultSectionView`（经本目录 `./SubagentResultSection` 薄包装器引用）；
+ *  本函数保留公开名，只做端内注入：`useT` 文案 + 正文块（`max-h-60` 限高 + 左缘强调条 +
+ *  `LongBodyMd`）。
+ *
  *  **本段唯一的水平分隔线在此**（`border-t`）：它把「过程区」与「结论」分开，是卡内
  *  语义上唯一必要的分隔线（2026-09-27 分隔线收敛：过程区内的 stats/转录一律不画线）。
  *
@@ -89,15 +95,29 @@ type TranscriptProps = {
  *  超 `SUBAGENT_LONG_BODY_CHARS` 的摘要**默认收起**（与桌面同阈值同交互）：结果正文
  *  没有尺寸上限（数据层已整体去截断），`max-h-60` 只裁视觉 —— DOM 与 markdown 解析
  *  照样全量，展开那一刻就是一次卡顿；折叠把解析与挂载推迟到点开那一刻，展开后仍是
- *  逐字全文。 */
+ *  逐字全文。手机端的折叠由 `LongBodyMd` 在正文内部承担（与过程流正文 / 任务书同一枚
+ *  chevron 行 + 触觉反馈 + 220ms 动画），故段级 `collapsible={false}`：段级再折一次就是
+ *  第二套折叠交互（`TurnParts.LongBodyMd` 明文要求三处共用）。 */
 export function SubagentResultSummary({ text, label }: { text: string; label: string }): JSX.Element {
+  const t = useT();
   return (
-    <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
-      <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{label}</div>
-      <div className="max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5">
-        <LongBodyMd text={text} />
-      </div>
-    </div>
+    <SubagentResultSectionView
+      label={label}
+      text={text}
+      chromeClassName="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5"
+      labelClassName="text-[9.5px]"
+      collapsible={false}
+      /* 段级不折叠（见上），labels 不参与呈现；接口按共享契约必填，端内仍注入真源文案。 */
+      labels={{
+        collapse: t('subagentLongBodyCollapse'),
+        expand: (n) => t('subagentLongBody', { n }),
+      }}
+      renderMarkdown={(text) => (
+        <div className="max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5">
+          <LongBodyMd text={text} />
+        </div>
+      )}
+    />
   );
 }
 
