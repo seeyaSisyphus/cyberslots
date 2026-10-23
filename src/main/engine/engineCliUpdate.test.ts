@@ -16,26 +16,34 @@
  *    共享同一二进制，任一会话在跑都不能动 exe。
  */
 
-import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import {
+  cancelEngineCliUpdate,
   cancelQueuedEngineCliUpdate,
+  computeAllEngineCliPlans,
   computeEngineCliPlan,
   engineCliUpdateQueued,
+  engineCliUpdateRunning,
   flushQueuedEngineCliUpdate,
   resetEngineCliUpdateQueue,
+  resetEngineCliUpdateRunning,
+  resetEngineCliUpdateStableInfo,
   resetLatestCache,
   resetNpmGlobalPrefixCache,
   resetNpmRegistryCache,
   runEngineCliUpdate,
   setEngineCliUpdateOutcomeListener,
+  setEngineCliUpdateProgressListener,
   packageFromShimText,
   parseOmpUpdateCheck,
+  phaseFromUpdaterLine,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
+import type { EngineCliUpdateProgress } from '@shared/types';
 
 // npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
 const npmRoots = vi.hoisted(() => ({ value: [] as string[] }));
@@ -71,8 +79,27 @@ vi.mock('./claude/resolveClaude', () => ({ resolveClaudeCli: () => resolveStub.c
 // 会掩盖「日后误加回来」的回归。
 
 // spawnProbe：npm 安装子进程的受控应答（默认成功）。
+// 升级执行改走 spawnProbeWithProgress（进度/停滞），两条口共用同一 stub。
 const spawnProbeStub = vi.hoisted(() => ({ fn: vi.fn() }));
-vi.mock('./spawnProbe', () => ({ spawnProbe: (...args: unknown[]) => spawnProbeStub.fn(...args) }));
+vi.mock('./spawnProbe', () => ({
+  spawnProbe: (...args: unknown[]) => spawnProbeStub.fn(...args),
+  spawnProbeWithProgress: (...args: unknown[]) => spawnProbeStub.fn(...args),
+}));
+
+// 可续传直连下载：单测里全部受控（真实 Range 语义由 engineResumableDownload.test.ts 覆盖）。
+const resumableStub = vi.hoisted(() => ({
+  resolveReleaseAsset: vi.fn(),
+  probeDownloadSpeed: vi.fn(),
+  downloadWithResume: vi.fn(),
+  installDownloadedBinary: vi.fn(),
+  moveFileWithRetry: vi.fn(),
+  partPathFor: (target: string, version: string) => `${target}.${version}.part`,
+  backupPathFor: (target: string, version?: string) => `${target}.${version ?? 'previous'}.bak`,
+  listUpdateArtifacts: vi.fn(() => [] as string[]),
+  adoptVendorTemp: vi.fn(() => undefined as string | undefined),
+  removeUpdateArtifacts: vi.fn(),
+}));
+vi.mock('./engineResumableDownload', () => resumableStub);
 
 // engineConfigs 的版本缓存作废口：观察调用顺序（真实模块会读文件系统，太重）。
 const engineConfigsStub = vi.hoisted(() => ({ invalidate: vi.fn() }));
@@ -124,7 +151,22 @@ beforeEach(() => {
   spawnProbeStub.fn.mockReset();
   engineConfigsStub.invalidate.mockReset();
   resetEngineCliUpdateQueue();
+  resetEngineCliUpdateStableInfo();
+  resetEngineCliUpdateRunning();
   setEngineCliUpdateOutcomeListener(undefined);
+  setEngineCliUpdateProgressListener(undefined);
+  resumableStub.resolveReleaseAsset.mockReset();
+  resumableStub.probeDownloadSpeed.mockReset();
+  resumableStub.downloadWithResume.mockReset();
+  resumableStub.installDownloadedBinary.mockReset();
+  resumableStub.moveFileWithRetry.mockReset().mockImplementation(async (from: string, to: string) => {
+    renameSync(from, to);
+  });
+  resumableStub.listUpdateArtifacts.mockReset().mockReturnValue([]);
+  resumableStub.adoptVendorTemp.mockReset().mockReturnValue(undefined);
+  resumableStub.removeUpdateArtifacts.mockReset();
+  // 默认：元数据不可用 → 任何原生形态都回退更新器（不误触发直连）。
+  resumableStub.resolveReleaseAsset.mockRejectedValue(new Error('metadata unavailable'));
   // 默认：npm 安装成功。
   spawnProbeStub.fn.mockResolvedValue({ status: 0, stdout: 'added 1 package', stderr: '', timedOut: false });
   primeNpm();
@@ -774,7 +816,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res.message).toContain('sha mismatch');
   });
 
-  it('自带更新器超时 → updater-failed（不悬挂）', async () => {
+  it('自带更新器超时 → updater-timeout（不悬挂，且与普通失败区分）', async () => {
     resolveStub['omp'] = {
       command: 'C:/Users/x/AppData/Local/omp/omp.exe',
       args: [],
@@ -790,7 +832,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       .mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true });
     const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent: async () => '1.0.0' }));
     expect(res.ok).toBe(false);
-    expect(res.code).toBe('updater-failed');
+    expect(res.code).toBe('updater-timeout');
     expect(res.message).toBeTruthy();
   });
 
@@ -951,6 +993,183 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     await expect(first).resolves.toMatchObject({ ok: true });
   });
 
+  it('升级进行中重算版本表 → 回放升级前的稳定读数（不被替换期瞬时探针带偏）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // 升级开始前的权威读数（包目录尚在）：可更新 1.0.0 → 2.0.0。
+    const before = await computeAllEngineCliPlans(settings, { kimi: '1.0.0' }, false);
+    expect(before.find((v) => v.engine === 'kimi')).toMatchObject({
+      state: 'outdated',
+      current: '1.0.0',
+      latest: '2.0.0',
+    });
+
+    // 让 npm 安装挂在「包目录正被替换」的长窗口里（真机上此时锚点/版本都探不到）。
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    spawnProbeStub.fn.mockImplementation(async (spec: { args?: string[] }) => {
+      if (spec.args?.includes('--check')) {
+        return { status: 0, stdout: 'Already up to date.', stderr: '', timedOut: false };
+      }
+      await gate;
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    const updating = runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalled());
+    expect(engineCliUpdateRunning()).toContain('kimi');
+
+    // 替换窗口内：kimi 只剩裸命令名（npm 包目录/锚点暂时不可见）。
+    resolveStub.kimi = { command: 'kimi', args: [], shell: true, installType: 'path' };
+    const during = await computeAllEngineCliPlans(settings, { kimi: undefined }, true);
+    // 必须回放升级前的读数，而不是「未安装 / 无法自动升级」。
+    expect(during.find((v) => v.engine === 'kimi')).toMatchObject({
+      state: 'outdated',
+      current: '1.0.0',
+      latest: '2.0.0',
+    });
+
+    release();
+    await expect(updating).resolves.toMatchObject({ ok: true });
+    // 收尾后 running 必须清空（渲染层的「升级中」才能落下去）。
+    expect(engineCliUpdateRunning()).not.toContain('kimi');
+  });
+
+  it('直接升级的终态也广播（设置页重挂载后靠它把「升级中」落下去）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const outcomes: Array<{ ok: boolean; engine?: string }> = [];
+    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok, engine: o.engine }));
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(true);
+    expect(outcomes).toEqual([{ ok: true, engine: 'kimi' }]);
+  });
+
+  it('失败/超时终态也广播（用户实测的 omp npm 超时路径）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    spawnProbeStub.fn.mockResolvedValue({ status: null, stdout: '', stderr: '', timedOut: true });
+    const outcomes: Array<{ ok: boolean; code?: string; engine?: string }> = [];
+    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok, code: o.code, engine: o.engine }));
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    // 只在 ok 时广播会让重挂载实例永远停在「升级中」——失败同样必须是终态。
+    expect(outcomes).toEqual([{ ok: false, code: 'npm-failed', engine: 'kimi' }]);
+  });
+
+  it('not-outdated 也广播（重挂载实例据此把行从升级中落回已最新）', async () => {
+    primeLatest('1.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const outcomes: Array<{ ok: boolean; code?: string }> = [];
+    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok, code: o.code }));
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.code).toBe('not-outdated');
+    expect(outcomes).toEqual([{ ok: false, code: 'not-outdated' }]);
+  });
+
+  it('没有预读快照时，升级计划也会建立稳定回放（不被替换窗口带偏）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    resetEngineCliUpdateStableInfo();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    spawnProbeStub.fn.mockImplementation(async (spec: { args?: string[] }) => {
+      if (spec.args?.includes('--check')) {
+        return { status: 0, stdout: 'Already up to date.', stderr: '', timedOut: false };
+      }
+      await gate;
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const updating = runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({ readCurrent: vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0') }),
+    );
+    // 等到 npm 安装真正在途：计划已完成，core 的 stableInfo.set 已执行。
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalled());
+    // 替换窗口内：解析只剩裸命令名，实时重算会判 unmanaged。
+    resolveStub.kimi = { command: 'kimi', args: [], shell: true, installType: 'path' };
+    const during = await computeAllEngineCliPlans(settings, { kimi: undefined }, true);
+    expect(during.find((v) => v.engine === 'kimi')).toMatchObject({
+      state: 'outdated',
+      current: '1.0.0',
+      latest: '2.0.0',
+    });
+    release();
+    await updating;
+  });
+
+  it('失败路径也作废 cliVersionProbe（否则「未安装」会留 5 分钟）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // 用真实探测实例验缓存语义（与成功路径同一套 readDirect 捷径，不 spawn）。
+    const probeMod = await import('./cliVersionProbe');
+    let direct = '1.0.0';
+    const probe = probeMod.createCliVersionProbe<void>({
+      resolve: () => ({ command: 'noop', args: [] }),
+      timeoutMs: 1_000,
+      parse: () => undefined,
+      readDirect: () => direct,
+    });
+    expect(probe.version(undefined)).toBe('1.0.0');
+    direct = '2.0.0';
+    // 成功结果是永久缓存：失败收尾必须作废它。
+    expect(probe.version(undefined)).toBe('1.0.0');
+    spawnProbeStub.fn.mockResolvedValue({ status: null, stdout: '', stderr: '', timedOut: true });
+    await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(probe.version(undefined)).toBe('2.0.0');
+  });
+
+  it('queued 也广播（重挂载实例据此切到排队中）；busy 不广播', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const outcomes: Array<{ ok: boolean; code?: string }> = [];
+    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok, code: o.code }));
+    // 忙闸：有会话在跑 → 入队（queued）。这是 running→queued 的状态变化，
+    // 重挂载实例只有收到它才能从「升级中」切到「排队中」并拿到取消入口。
+    const queued = await runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({ gate: { busySessions: () => 1, stopEngine: vi.fn(async () => undefined) }, readCurrent: async () => '1.0.0' }),
+    );
+    expect(queued.queued).toBe(true);
+    expect(outcomes).toEqual([{ ok: false, code: undefined }]);
+
+    // 手动起一次升级占住 running → 第二次点按回 busy，不广播。
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    spawnProbeStub.fn.mockImplementation(async (spec: { args?: string[] }) => {
+      if (spec.args?.includes('--check')) {
+        return { status: 0, stdout: 'Already up to date.', stderr: '', timedOut: false };
+      }
+      await gate;
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const manual = runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({ readCurrent: vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0') }),
+    );
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalled());
+    const busy = await runEngineCliUpdate('kimi', settings, deps());
+    expect(busy.code).toBe('busy');
+    // busy（重复点击）不是状态变化，不得再广播。
+    expect(outcomes).toHaveLength(1);
+    release();
+    await manual;
+    expect(outcomes).toEqual([
+      { ok: false, code: undefined },
+      { ok: true, code: undefined },
+    ]);
+  });
+
   it('升级成功后作废版本探测缓存（否则界面版本号永远不变）', async () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
@@ -996,6 +1215,27 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 契约：作废必须发生在**校验那次读**之前（顺序 = [read(plan), invalidate, read(verify)]）。
     expect(order).toEqual(['readCurrent', 'invalidate', 'readCurrent']);
   });
+
+  it('升级失败/超时也作废版本缓存（替换窗口的瞬时「未安装」不能留 5 分钟）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // npm 硬超时：升级没成功，但包目录已经被动过 —— 期间探到的失败读数必须作废。
+    spawnProbeStub.fn.mockResolvedValue({ status: null, stdout: '', stderr: '', timedOut: true });
+    engineConfigsStub.invalidate.mockClear();
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('npm-failed');
+    expect(engineConfigsStub.invalidate).toHaveBeenCalled();
+  });
+
+  it('已是最新（计划阶段就收口，未动文件）→ 不作废版本缓存（避免无谓重探）', async () => {
+    primeLatest('1.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    engineConfigsStub.invalidate.mockClear();
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.code).toBe('not-outdated');
+    expect(engineConfigsStub.invalidate).not.toHaveBeenCalled();
+  });
 });
 
 describe('排队收口（flushQueuedEngineCliUpdate）', () => {
@@ -1014,14 +1254,15 @@ describe('排队收口（flushQueuedEngineCliUpdate）', () => {
     armKimi();
     // 先忙（入队）。
     let busy = 2;
-    const outcomes: Array<{ ok: boolean; to?: string }> = [];
-    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok, to: o.to }));
     const d = deps({
       gate: { busySessions: () => busy, stopEngine: vi.fn(async () => undefined) },
       readCurrent: vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0'),
     });
     await runEngineCliUpdate('kimi', settings, d);
     expect(engineCliUpdateQueued()).toContain('kimi');
+    // 入队本身也会广播（让重挂载实例切到排队中）；这里只关心 flush 的终态。
+    const outcomes: Array<{ ok: boolean; to?: string }> = [];
+    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok, to: o.to }));
     // 仍忙 → flush 保留排队项，不执行。
     await flushQueuedEngineCliUpdate('kimi', settings, d);
     expect(engineCliUpdateQueued()).toContain('kimi');
@@ -1093,5 +1334,446 @@ describe('排队收口（flushQueuedEngineCliUpdate）', () => {
     expect(outcomes).toEqual([]);
     release();
     await manual;
+  });
+});
+
+describe('phaseFromUpdaterLine — 更新器输出 → 阶段', () => {
+  it('识别 omp 的三段稳定文案，并剥掉 ANSI 颜色', () => {
+    expect(phaseFromUpdaterLine('Downloading omp-windows-x64.exe…')).toBe('downloading');
+    expect(phaseFromUpdaterLine('\u001b[2mVerified sha256:abc\u001b[0m')).toBe('verifying');
+    expect(phaseFromUpdaterLine('Installing update...')).toBe('installing');
+    // 收尾行不改变阶段（成功终态由主进程统一发 done）。
+    expect(phaseFromUpdaterLine('Restart omp to use the new version')).toBeUndefined();
+    expect(phaseFromUpdaterLine('some unrelated log line')).toBeUndefined();
+  });
+});
+
+describe('可续传直连：慢网接管 / 断点续传 / 进度', () => {
+  const deps = (over: Partial<EngineCliUpdateDeps> = {}): EngineCliUpdateDeps => ({
+    gate: { busySessions: () => 0, stopEngine: vi.fn(async () => undefined) },
+    readCurrent: vi.fn(async () => '18.2.8'),
+    ...over,
+  });
+  const SIZE = 224_254_976;
+  /** 原生 CLI 是几十~几百 MB 的二进制：`isPlainNativeBinary` 会拒绝小文件（shim）。 */
+  const makeNativeTarget = (path: string): void => {
+    writeFileSync(path, 'old');
+    truncateSync(path, 2 * 1024 * 1024);
+  };
+  const ASSET = {
+    url: 'https://github.com/can1357/oh-my-pi/releases/download/v18.12.6/omp-windows-x64.exe',
+    size: SIZE,
+    digest: 'a'.repeat(64),
+    version: '18.12.6',
+    name: 'omp-windows-x64.exe',
+  };
+  let tmp = '';
+
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'cs-cli-direct-'));
+  });
+  afterEach(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  /** omp 原生 exe + check 报 18.2.8 → 18.12.6。 */
+  function armNativeOmp(target: string): void {
+    resolveStub['omp'] = { command: target, args: [], installType: 'native' };
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      if (spec.args.includes('--check')) {
+        return {
+          status: 0,
+          stdout: 'Current version: 18.2.8\nNew version available: 18.12.6\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
+      return { status: 0, stdout: 'updated', stderr: '', timedOut: false };
+    });
+  }
+
+  it('慢网（预计超过更新器自带 15 分钟上限）→ 直连下载，不跑更新器', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    // 224MB / 200KB/s ≈ 18.7 分钟 > 15 分钟的 80% → 接管。
+    resumableStub.probeDownloadSpeed.mockResolvedValue({ bytesPerSec: 200_000, sampleBytes: 524_288 });
+    resumableStub.downloadWithResume.mockResolvedValue({ receivedBytes: SIZE, totalBytes: SIZE, resumedFrom: 0 });
+    resumableStub.installDownloadedBinary.mockResolvedValue(undefined);
+
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    expect(res).toMatchObject({ ok: true, engine: 'omp', from: '18.2.8', to: '18.12.6' });
+    // 更新器只跑了 --check，没有跑 `update`。
+    const updateCalls = spawnProbeStub.fn.mock.calls.filter((c) => {
+      const args = (c[0] as { args: string[] }).args;
+      return args.length === 1 && args[0] === 'update';
+    });
+    expect(updateCalls).toHaveLength(0);
+    expect(resumableStub.downloadWithResume).toHaveBeenCalledTimes(1);
+    expect(resumableStub.installDownloadedBinary).toHaveBeenCalledTimes(1);
+  });
+
+  it('已有分片 → 直接续传，不再测速', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    writeFileSync(`${target}.18.12.6.part`, Buffer.alloc(1024));
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    resumableStub.downloadWithResume.mockResolvedValue({ receivedBytes: SIZE, totalBytes: SIZE, resumedFrom: 1024 });
+    resumableStub.installDownloadedBinary.mockResolvedValue(undefined);
+
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(true);
+    expect(resumableStub.probeDownloadSpeed).not.toHaveBeenCalled();
+    expect(resumableStub.downloadWithResume).toHaveBeenCalledWith(
+      expect.objectContaining({ partPath: `${target}.18.12.6.part` }),
+    );
+  });
+
+  it('更新器超时且留下分片 → 接管续传补完（不从头下）', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    // 预检拿不到元数据 → 先让更新器下；失败后 force 再取一次 → 成功接管。
+    resumableStub.resolveReleaseAsset
+      .mockRejectedValueOnce(new Error('metadata unavailable'))
+      .mockResolvedValue(ASSET);
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      if (spec.args.includes('--check')) {
+        return {
+          status: 0,
+          stdout: 'Current version: 18.2.8\nNew version available: 18.12.6\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
+      return { status: null, stdout: '', stderr: '', timedOut: true };
+    });
+    const adopted = join(tmp, 'omp.exe.123.456.0.new');
+    writeFileSync(adopted, Buffer.alloc(2048));
+    resumableStub.adoptVendorTemp.mockReturnValue(adopted);
+    resumableStub.downloadWithResume.mockResolvedValue({ receivedBytes: SIZE, totalBytes: SIZE, resumedFrom: 2048 });
+    resumableStub.installDownloadedBinary.mockResolvedValue(undefined);
+
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(true);
+    expect(resumableStub.downloadWithResume).toHaveBeenCalledTimes(1);
+    // 厂商分片被改名成本模块的稳定续传路径（真实 rename）。
+    expect(existsSync(`${target}.18.12.6.part`)).toBe(true);
+  });
+
+  it('已有厂商 .new（99.7% 分片）→ 第一次点升级就接管续传（不测速/不跑更新器）', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    const leftover = join(tmp, 'omp.exe.111.222.0.new');
+    writeFileSync(leftover, Buffer.alloc(4096));
+    resumableStub.adoptVendorTemp.mockReturnValue(leftover);
+    resumableStub.downloadWithResume.mockResolvedValue({ receivedBytes: SIZE, totalBytes: SIZE, resumedFrom: 4096 });
+    resumableStub.installDownloadedBinary.mockResolvedValue(undefined);
+
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(true);
+    // 有现成分片 → 不测速、不跑更新器，直接续传。
+    expect(resumableStub.probeDownloadSpeed).not.toHaveBeenCalled();
+    const updateCalls = spawnProbeStub.fn.mock.calls.filter((c) => {
+      const args = (c[0] as { args: string[] }).args;
+      return args.length === 1 && args[0] === 'update';
+    });
+    expect(updateCalls).toHaveLength(0);
+    expect(existsSync(`${target}.18.12.6.part`)).toBe(true);
+  });
+
+  it('网络探测期间新起会话 → 入队等待，不停引擎', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    let releaseProbe!: (v: { bytesPerSec: number; sampleBytes: number }) => void;
+    resumableStub.probeDownloadSpeed.mockImplementation(
+      () =>
+        new Promise((r) => {
+          releaseProbe = r;
+        }),
+    );
+    let busy = 0;
+    const stopEngine = vi.fn(async () => undefined);
+    const gate = { busySessions: () => busy, stopEngine };
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const running = runEngineCliUpdate('omp', settings, deps({ gate, readCurrent }));
+    await vi.waitFor(() => expect(resumableStub.probeDownloadSpeed).toHaveBeenCalled());
+    busy = 1;
+    releaseProbe({ bytesPerSec: 200_000, sampleBytes: 1 });
+    const res = await running;
+    expect(res).toMatchObject({ queued: true, blockers: 1 });
+    expect(stopEngine).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform === 'win32')('目标是指向包管理器安装的 symlink → 不走直连', async () => {
+    const real = join(tmp, 'real-omp');
+    makeNativeTarget(real);
+    const link = join(tmp, 'omp');
+    symlinkSync(real, link);
+    resolveStub['omp'] = { command: link, args: [], installType: 'native' };
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      if (spec.args.includes('--check')) {
+        return {
+          status: 0,
+          stdout: 'Current version: 18.2.8\nNew version available: 18.12.6\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
+      return { status: 0, stdout: 'updated', stderr: '', timedOut: false };
+    });
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(true);
+    expect(resumableStub.resolveReleaseAsset).not.toHaveBeenCalled();
+    expect(resumableStub.installDownloadedBinary).not.toHaveBeenCalled();
+  });
+
+  it('计划期取消 + 期间变忙 → 返回 cancelled，不得入队', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    let releaseCheck!: (v: unknown) => void;
+    spawnProbeStub.fn.mockImplementation((spec: { args: string[] }) => {
+      if (spec.args.includes('--check')) {
+        return new Promise((r) => {
+          releaseCheck = r;
+        });
+      }
+      return Promise.resolve({ status: 0, stdout: 'updated', stderr: '', timedOut: false });
+    });
+    let busy = 0;
+    const gate = { busySessions: () => busy, stopEngine: vi.fn(async () => undefined) };
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const running = runEngineCliUpdate('omp', settings, deps({ gate, readCurrent }));
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalled());
+    expect(cancelEngineCliUpdate('omp')).toBe(true);
+    busy = 1;
+    releaseCheck({
+      status: 0,
+      stdout: 'Current version: 18.2.8\nNew version available: 18.12.6\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const res = await running;
+    expect(res).toMatchObject({ ok: false, code: 'cancelled' });
+    expect(engineCliUpdateQueued()).not.toContain('omp');
+  });
+
+  it('安装阶段拒绝取消（避免制造没有 CLI 的状态）', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    resumableStub.probeDownloadSpeed.mockResolvedValue({ bytesPerSec: 200_000, sampleBytes: 1 });
+    resumableStub.downloadWithResume.mockResolvedValue({ receivedBytes: SIZE, totalBytes: SIZE, resumedFrom: 0 });
+    let releaseInstall!: () => void;
+    resumableStub.installDownloadedBinary.mockImplementation(
+      () =>
+        new Promise<void>((r) => {
+          releaseInstall = r;
+        }),
+    );
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const running = runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    await vi.waitFor(() => expect(resumableStub.installDownloadedBinary).toHaveBeenCalled());
+    expect(cancelEngineCliUpdate('omp')).toBe(false);
+    releaseInstall();
+    const res = await running;
+    expect(res.ok).toBe(true);
+  });
+
+  it('进度监听器抛错不影响升级（旁路信号）', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    resumableStub.probeDownloadSpeed.mockResolvedValue({ bytesPerSec: 200_000, sampleBytes: 1 });
+    resumableStub.downloadWithResume.mockResolvedValue({ receivedBytes: SIZE, totalBytes: SIZE, resumedFrom: 0 });
+    resumableStub.installDownloadedBinary.mockResolvedValue(undefined);
+    setEngineCliUpdateProgressListener(() => {
+      throw new Error('renderer gone');
+    });
+    try {
+      const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+      const res = await runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+      expect(res.ok).toBe(true);
+    } finally {
+      setEngineCliUpdateProgressListener(undefined);
+    }
+  });
+
+  it('停滞超时按引擎能力分档：omp 2 分钟、静默更新器 10 分钟', async () => {
+    resolveStub['omp'] = { command: 'C:/x/omp.exe', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockResolvedValue({
+      status: 0,
+      stdout: 'Current version: 1.0.0\nNew version available: 2.0.0\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const ompPlan = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(ompPlan.exec?.stallTimeoutMs).toBe(2 * 60_000);
+
+    resolveStub.claude = { command: 'C:/x/claude.exe', args: [], installType: 'native' };
+    const claudePlan = await computeEngineCliPlan({
+      engine: 'claude',
+      settings,
+      currentVersion: '2.0.0',
+      force: true,
+    });
+    expect(claudePlan.exec?.stallTimeoutMs).toBe(10 * 60_000);
+  });
+
+  it('更新器自身 15 分钟上限：错误信息必须点名，不冒充本程序超时', async () => {
+    // 目标不存在 → 不满足直连条件（只验证失败文案）。
+    resolveStub['omp'] = { command: 'C:/nonexistent/omp.exe', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      if (spec.args.includes('--check')) {
+        return {
+          status: 0,
+          stdout: 'Current version: 18.2.8\nNew version available: 18.12.6\n',
+          stderr: '',
+          timedOut: false,
+        };
+      }
+      return {
+        status: 1,
+        stdout: 'Downloading omp-windows-x64.exe…\nUpdate failed: Error: Timed out downloading release binary after 15 minutes\n',
+        stderr: '',
+        timedOut: false,
+      };
+    });
+    const res = await runEngineCliUpdate(
+      'omp',
+      settings,
+      deps({ readCurrent: vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.2.8') }),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('updater-failed');
+    expect(res.message).toMatch(/更新器自身的 15 分钟|updater's own 15-minute/);
+  });
+
+  it('直连下载推送进度：downloading(direct) → verifying → installing → done', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    resumableStub.probeDownloadSpeed.mockResolvedValue({ bytesPerSec: 200_000, sampleBytes: 524_288 });
+    resumableStub.downloadWithResume.mockResolvedValue({ receivedBytes: SIZE, totalBytes: SIZE, resumedFrom: 0 });
+    resumableStub.installDownloadedBinary.mockResolvedValue(undefined);
+    const events: EngineCliUpdateProgress[] = [];
+    setEngineCliUpdateProgressListener((p) => events.push(p));
+
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    await runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    const phases = events.map((e) => e.phase);
+    expect(phases).toContain('stopping');
+    expect(phases).toContain('downloading');
+    expect(events.find((e) => e.phase === 'downloading')?.via).toBe('direct');
+    expect(phases).toContain('verifying');
+    expect(phases).toContain('installing');
+    expect(phases).toContain('done');
+    // 每条进度都带引擎标识（渲染层按引擎挂行）。
+    expect(events.every((e) => e.engine === 'omp')).toBe(true);
+  });
+
+  it('取消更新器：不得自动回退到直连（取消要真的停下）', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    // 预检拿不到元数据 → 先跑更新器；取消后即便能接管也不许接管。
+    resumableStub.resolveReleaseAsset.mockRejectedValue(new Error('no metadata'));
+    spawnProbeStub.fn.mockImplementation(
+      async (spec: { args: string[] }, opts?: { onSpawn?: (child: unknown, kill: () => void) => void }) => {
+        if (spec.args.includes('--check')) {
+          return {
+            status: 0,
+            stdout: 'Current version: 18.2.8\nNew version available: 18.12.6\n',
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return new Promise((resolve) => {
+          opts?.onSpawn?.(null, () => resolve({ status: null, stdout: '', stderr: '', timedOut: false }));
+        });
+      },
+    );
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const running = runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2));
+    expect(cancelEngineCliUpdate('omp')).toBe(true);
+    const res = await running;
+    expect(res).toMatchObject({ ok: false, code: 'cancelled' });
+    expect(resumableStub.downloadWithResume).not.toHaveBeenCalled();
+  });
+
+  it('取消更新器：已下载分片被接管为续传分片（下次不用从 0 开始）', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    // 测速很快 → 先走更新器（默认路径）。
+    resumableStub.probeDownloadSpeed.mockResolvedValue({ bytesPerSec: 10 * 1024 * 1024, sampleBytes: 524_288 });
+    const adopted = join(tmp, 'omp.exe.111.222.0.new');
+    writeFileSync(adopted, Buffer.alloc(4096));
+    // 预检时还没有分片（走更新器）；更新器下载中产生的分片在取消时才被接管。
+    resumableStub.adoptVendorTemp.mockReturnValueOnce(undefined).mockReturnValue(adopted);
+    spawnProbeStub.fn.mockImplementation(
+      async (spec: { args: string[] }, opts?: { onSpawn?: (child: unknown, kill: () => void) => void }) => {
+        if (spec.args.includes('--check')) {
+          return {
+            status: 0,
+            stdout: 'Current version: 18.2.8\nNew version available: 18.12.6\n',
+            stderr: '',
+            timedOut: false,
+          };
+        }
+        return new Promise((resolve) => {
+          opts?.onSpawn?.(null, () => resolve({ status: null, stdout: '', stderr: '', timedOut: false }));
+        });
+      },
+    );
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const running = runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2));
+    expect(cancelEngineCliUpdate('omp')).toBe(true);
+    const res = await running;
+    expect(res).toMatchObject({ ok: false, code: 'cancelled', resumable: true, partialBytes: 4096 });
+    expect(existsSync(`${target}.18.12.6.part`)).toBe(true);
+  });
+
+  it('取消正在进行的直连下载：返回 cancelled 且保留续传标记', async () => {
+    const target = join(tmp, 'omp.exe');
+    makeNativeTarget(target);
+    writeFileSync(`${target}.18.12.6.part`, Buffer.alloc(1024));
+    armNativeOmp(target);
+    resumableStub.resolveReleaseAsset.mockResolvedValue(ASSET);
+    resumableStub.downloadWithResume.mockImplementation(
+      ({ signal }: { signal?: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+    const readCurrent = vi.fn().mockResolvedValueOnce('18.2.8').mockResolvedValue('18.12.6');
+    const running = runEngineCliUpdate('omp', settings, deps({ readCurrent }));
+    await vi.waitFor(() => expect(resumableStub.downloadWithResume).toHaveBeenCalled());
+    expect(cancelEngineCliUpdate('omp')).toBe(true);
+    const res = await running;
+    expect(res).toMatchObject({ ok: false, code: 'cancelled', resumable: true });
   });
 });

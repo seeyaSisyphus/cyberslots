@@ -195,4 +195,25 @@ describe('cliVersionProbe 状态机', () => {
     expect(probe.version(undefined)).toBe('1.0.0');
     expect(calls()).toBe(2);
   });
+
+  it('★ reset 后在途探测的迟到结果不得写回缓存（替换窗口的失败不能留 5 分钟）', async () => {
+    let n = 0;
+    const probe = createCliVersionProbe<void>({
+      resolve: () => {
+        n += 1;
+        return n === 1
+          ? { command: process.execPath, args: ['-e', "setTimeout(() => process.stdout.write(''), 150)"] }
+          : { command: process.execPath, args: ['-e', "process.stdout.write('1.2.3')"] };
+      },
+      timeoutMs: 10_000,
+      parse: (out) => out.trim() || undefined,
+    });
+    const pending = probe.versionAsync(undefined); // 慢探测：将解析为 undefined（失败）
+    probe.reset();
+    // 作废后新探测成功并缓存。
+    expect(probe.version(undefined)).toBe('1.2.3');
+    await pending;
+    // 迟到的失败结果不得覆盖成功缓存。
+    expect(probe.version(undefined)).toBe('1.2.3');
+  });
 });

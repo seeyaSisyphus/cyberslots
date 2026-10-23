@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 /**
- * EngineCliVersionSection 渲染回归 —— 钉住三条呈现纪律：
+ * EngineCliVersionSection 渲染回归 —— 钉住四条呈现纪律：
  *  ① 只对 `outdated` / `delegated` 给升级按钮；`ahead`（抢先通道）**绝不**给
  *     （点了必然「版本未变」）；
  *  ② 不可升级的引擎（原生安装 / 非 npm 全局根 / 源码树）如实展示原因，不是把按钮藏起来；
- *  ③ 升级失败**就地**展示详情且不自动消失（配重试）。
+ *  ③ 升级失败**就地**展示详情且不自动消失（配重试）；
+ *  ④ 进度/取消/续传：字节可观测时画进度条与速度/ETA；取消排队要立刻重拉快照；
+ *     失败卡不能被慢速版本重拉挡住；分片保留时给「继续下载」。
  *
  * 渲染方式沿用本仓惯例（raw createRoot + container.textContent 断言，
  * 见 SettingsSubagents.scope.test.tsx）；**卸载必须调 root.unmount()** ——
@@ -15,7 +17,12 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineCliVersionInfo, EngineCliVersionsSnapshot } from '@shared/types';
+import type {
+  EngineCliUpdateProgress,
+  EngineCliUpdateResult,
+  EngineCliVersionInfo,
+  EngineCliVersionsSnapshot,
+} from '@shared/types';
 import { EngineCliVersionSection } from './EngineCliVersionSection';
 import { useChatStore } from '../store/chatStore';
 
@@ -31,13 +38,52 @@ const base = (over: Partial<EngineCliVersionInfo>): EngineCliVersionInfo => ({
 
 let updateMock: ReturnType<typeof vi.fn>;
 let cancelMock: ReturnType<typeof vi.fn>;
+/** 组件注册的进度监听器（主进程推送的模拟入口）。 */
+let progressListeners: Array<(p: EngineCliUpdateProgress) => void> = [];
+/** 组件注册的终态监听器（直接升级/排队收口的主进程推送）。 */
+let doneListeners: Array<(r: EngineCliUpdateResult) => void> = [];
 
 function installApi(snap: EngineCliVersionsSnapshot): void {
   (window as unknown as { cyberslots: unknown }).cyberslots = {
     engineCliVersionsGet: vi.fn(async () => snap),
     engineCliUpdate: updateMock,
     engineCliUpdateCancel: cancelMock,
-    onEngineCliUpdateDone: vi.fn(() => () => undefined),
+    onEngineCliUpdateDone: vi.fn((listener: (r: EngineCliUpdateResult) => void) => {
+      doneListeners.push(listener);
+      return () => {
+        doneListeners = doneListeners.filter((l) => l !== listener);
+      };
+    }),
+    onEngineCliUpdateProgress: vi.fn((listener: (p: EngineCliUpdateProgress) => void) => {
+      progressListeners.push(listener);
+      return () => {
+        progressListeners = progressListeners.filter((l) => l !== listener);
+      };
+    }),
+  };
+}
+
+/** 模拟主进程推一条升级终态（act 包住，等 React 落地）。 */
+async function emitDone(result: EngineCliUpdateResult): Promise<void> {
+  await act(async () => {
+    for (const listener of doneListeners) listener(result);
+  });
+}
+
+/** 模拟主进程推一条进度（act 包住，等 React 落地）。 */
+async function emitProgress(p: EngineCliUpdateProgress): Promise<void> {
+  await act(async () => {
+    for (const listener of progressListeners) listener(p);
+  });
+}
+
+function progressOf(over: Partial<EngineCliUpdateProgress>): EngineCliUpdateProgress {
+  return {
+    engine: 'omp',
+    phase: 'downloading',
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    ...over,
   };
 }
 
@@ -70,6 +116,8 @@ beforeEach(() => {
   root = createRoot(container);
   updateMock = vi.fn(async () => ({ ok: true, engine: 'kimi' }));
   cancelMock = vi.fn(async () => true);
+  progressListeners = [];
+  doneListeners = [];
   const state = useChatStore.getState();
   useChatStore.setState({
     ...state,
@@ -210,6 +258,191 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(dialog).toContain('PATH 解析（命令名）');
   });
 
+  it('升级中：按字节渲染进度条与速度/ETA，直连时标注「直连续传」', async () => {
+    installApi({
+      versions: [base({ engine: 'omp', state: 'outdated', channel: 'native', current: '18.2.8', latest: '18.12.6' })],
+      updating: ['omp'],
+      queued: [],
+    });
+    await renderSection();
+    const received = 100 * 1024 * 1024;
+    const total = 224_254_976;
+    await emitProgress(
+      progressOf({
+        via: 'direct',
+        receivedBytes: received,
+        totalBytes: total,
+        bytesPerSec: 250_000,
+        etaMs: 8 * 60_000,
+      }),
+    );
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('下载中');
+    expect(text).toContain('直连下载');
+    expect(text).toContain(`${Math.floor((received / total) * 100)}%`);
+    expect(text).toContain('MB');
+    expect(text).toContain('剩余约 8 分');
+    expect(document.querySelector('[role="progressbar"]')).not.toBeNull();
+    // 取消入口必须常驻（15 分钟级动作不能没有退路）。
+    expect([...document.body.querySelectorAll('button')].some((b) => (b.textContent ?? '').includes('取消升级'))).toBe(true);
+  });
+
+  it('排队中的升级被 flush 起来（收到进度）→ 行切到升级中并显示进度', async () => {
+    installApi({
+      versions: [base({ engine: 'omp', state: 'outdated', channel: 'native', current: '18.2.8', latest: '18.12.6' })],
+      updating: [],
+      queued: ['omp'],
+    });
+    await renderSection();
+    expect(document.body.textContent ?? '').toContain('排队中');
+    await emitProgress(
+      progressOf({ via: 'direct', receivedBytes: 10 * 1024 * 1024, totalBytes: 100 * 1024 * 1024 }),
+    );
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('下载中');
+    expect(text).not.toContain('排队中');
+  });
+
+  it('取消排队后立即重拉快照，行回到可升级', async () => {
+    const first: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' })],
+      updating: [],
+      queued: ['kimi'],
+    };
+    const second: EngineCliVersionsSnapshot = { ...first, queued: [] };
+    installApi(first);
+    let call = 0;
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi.fn(
+      async () => (call++ === 0 ? first : second),
+    );
+    await renderSection();
+    expect(document.body.textContent ?? '').toContain('排队中');
+    await clickText('取消排队');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.body.textContent ?? '').not.toContain('排队中');
+    expect(hasUpdateButton()).toBe(true);
+  });
+
+  it('升级失败：失败卡立即出现，不被慢速版本重拉挡住', async () => {
+    const first: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' })],
+      updating: [],
+      queued: [],
+    };
+    updateMock.mockResolvedValueOnce({ ok: false, engine: 'kimi', code: 'download-failed', message: 'boom' });
+    installApi(first);
+    let call = 0;
+    // 第二次（升级后的重拉）永不返回：失败卡必须在它之前出现。
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi.fn(
+      async () => {
+        call++;
+        if (call === 1) return first;
+        return new Promise(() => undefined);
+      },
+    );
+    await renderSection();
+    await clickText('升级');
+    await clickText('确认升级');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.body.textContent ?? '').toContain('boom');
+  });
+
+  it('没有 total 时不编造百分比（不确定态）', async () => {
+    installApi({
+      versions: [base({ engine: 'omp', state: 'outdated', channel: 'native', current: '18.2.8', latest: '18.12.6' })],
+      updating: ['omp'],
+      queued: [],
+    });
+    await renderSection();
+    await emitProgress(progressOf({ phase: 'preparing' }));
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('准备中');
+    expect(text).not.toMatch(/\d+%/);
+  });
+
+  it('取消：中性提示（不标红「升级失败」），分片保留时给「继续下载」', async () => {
+    updateMock.mockResolvedValueOnce({
+      ok: false,
+      engine: 'omp',
+      code: 'cancelled',
+      message: '已取消升级（已下载部分已保留，可继续）',
+      resumable: true,
+      partialBytes: 100 * 1024 * 1024,
+      totalBytes: 224_254_976,
+    });
+    installApi({
+      versions: [base({ engine: 'omp', state: 'outdated', channel: 'native', current: '18.2.8', latest: '18.12.6' })],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await clickText('升级');
+    await clickText('确认升级');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('已取消');
+    expect(text).not.toContain('升级失败');
+    expect(text).toContain('继续下载');
+  });
+
+  it('失败且分片已保留 → 「继续下载」+ 已下载字节，而不是只能重试', async () => {
+    updateMock.mockResolvedValueOnce({
+      ok: false,
+      engine: 'omp',
+      code: 'download-failed',
+      message: 'network reset',
+      resumable: true,
+      partialBytes: 200 * 1024 * 1024,
+      totalBytes: 224_254_976,
+    });
+    installApi({
+      versions: [base({ engine: 'omp', state: 'outdated', channel: 'native', current: '18.2.8', latest: '18.12.6' })],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await clickText('升级');
+    await clickText('确认升级');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('升级失败');
+    expect(text).toContain('network reset');
+    expect(text).toContain('继续下载');
+    expect(text).toContain('已下载');
+  });
+
+  it('可续传形态：确认弹窗明确提示「断点续传」（慢网下用户才敢点）', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'omp',
+          state: 'outdated',
+          channel: 'native',
+          current: '18.2.8',
+          latest: '18.12.6',
+          updateMethod: 'self',
+          updateCommand: '"C:/Users/x/AppData/Local/omp/omp.exe" update',
+          anchorEntry: 'C:/Users/x/AppData/Local/omp/omp.exe',
+          resumable: true,
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await clickText('升级');
+    const dialog = document.querySelector('[role="dialog"]')?.textContent ?? '';
+    expect(dialog).toContain('断点续传');
+  });
+
   it('updating 中的引擎显示升级中且不可重复点', async () => {
     installApi({
       versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' })],
@@ -218,6 +451,107 @@ describe('EngineCliVersionSection：状态呈现', () => {
     });
     const text = await renderSection();
     expect(text).toContain('升级中');
+    expect(hasUpdateButton()).toBe(false);
+  });
+
+  it('升级终态事件到达 → 立即摘掉「升级中」、清进度并把读数推到 res.to', async () => {
+    const running: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'omp', state: 'outdated', channel: 'npm-bun', current: '18.8.7', latest: '18.12.6' })],
+      updating: ['omp'],
+      queued: [],
+    };
+    installApi(running);
+    let call = 0;
+    // 第二次（终态后的重拉）故意挂起：行必须由事件本身就地收尾，不能等它返回。
+    const get = vi.fn(async () => {
+      call++;
+      if (call === 1) return running;
+      return new Promise<EngineCliVersionsSnapshot>(() => undefined);
+    });
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = get;
+    await renderSection();
+    // 真实升级会先收到进度；终态必须把进度一起清掉，否则 isUpdating 仍为 true。
+    await emitProgress(progressOf({ engine: 'omp', phase: 'downloading', receivedBytes: 1, totalBytes: 10 }));
+    expect(document.body.textContent ?? '').toContain('升级中');
+    await emitDone({ ok: true, engine: 'omp', from: '18.8.7', to: '18.12.6' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('升级中');
+    expect(text).not.toContain('下载中');
+    expect(text).toContain('18.12.6');
+    // 终态后的重拉必须 force：否则会 join 升级期间的在途读取。
+    expect(get).toHaveBeenCalledWith(true);
+  });
+
+  it('终态事件后重拉在途 → 失败卡可见、重试禁用；重拉完成即解锁', async () => {
+    const running: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' })],
+      updating: ['kimi'],
+      queued: [],
+    };
+    installApi(running);
+    let call = 0;
+    let resolveGet!: (s: EngineCliVersionsSnapshot) => void;
+    const pending = new Promise<EngineCliVersionsSnapshot>((resolve) => {
+      resolveGet = resolve;
+    });
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi.fn(
+      async () => {
+        call++;
+        if (call === 1) return running;
+        return pending;
+      },
+    );
+    await renderSection();
+    expect(hasUpdateButton()).toBe(false);
+    await emitDone({ ok: false, engine: 'kimi', code: 'npm-failed', message: 'boom' });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    // 失败原因必须立刻可见；重拉在途只锁按钮，不藏卡。
+    expect(text).not.toContain('升级中');
+    expect(text).toContain('boom');
+    const retry = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === '重试');
+    expect(retry).not.toBeUndefined();
+    expect((retry as HTMLButtonElement).disabled).toBe(true);
+    expect(hasUpdateButton()).toBe(false);
+    await act(async () => {
+      resolveGet({ ...running, updating: [] });
+      await pending;
+    });
+    const retryAfter = [...document.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === '重试');
+    expect((retryAfter as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('本实例升级成功 → 立即显示新版本并锁住入口（不用等重拉）', async () => {
+    const before: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0', package: 'p', anchorRoot: 'C:/g' })],
+      updating: [],
+      queued: [],
+    };
+    installApi(before);
+    updateMock.mockResolvedValueOnce({ ok: true, engine: 'kimi', from: '1.0.0', to: '2.0.0' });
+    let call = 0;
+    // 重拉挂起：乐观收尾必须自己把版本推上去，不能等它。
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi.fn(
+      async () => {
+        call++;
+        if (call === 1) return before;
+        return new Promise<EngineCliVersionsSnapshot>(() => undefined);
+      },
+    );
+    await renderSection();
+    await clickText('升级');
+    await clickText('确认升级');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('2.0.0');
+    expect(text).not.toContain('升级中');
     expect(hasUpdateButton()).toBe(false);
   });
 
@@ -261,6 +595,35 @@ describe('EngineCliVersionSection：状态呈现', () => {
     await renderSection();
     await clickText('取消排队');
     expect(cancelMock).toHaveBeenCalledWith('kimi');
+  });
+
+  it('点击检查更新时，仅按钮内展示单个 loading，按钮外不得重复出现 spinner（单一 loading 契约）', async () => {
+    let resolveGet: (snap: EngineCliVersionsSnapshot) => void = () => {};
+    const pendingGet = new Promise<EngineCliVersionsSnapshot>((res) => {
+      resolveGet = res;
+    });
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'current', current: '1.0.0', latest: '1.0.0' })],
+      updating: [],
+      queued: [],
+    });
+    const testWin = window as unknown as { cyberslots: { engineCliVersionsGet: unknown } };
+    testWin.cyberslots.engineCliVersionsGet = vi
+      .fn()
+      .mockReturnValueOnce(Promise.resolve({ versions: [base({ engine: 'kimi', state: 'current', current: '1.0.0', latest: '1.0.0' })], updating: [], queued: [] }))
+      .mockReturnValueOnce(pendingGet);
+
+    await renderSection();
+    const titleDiv = container.querySelector('[data-settings-section-title]');
+    expect(titleDiv).not.toBeNull();
+    await clickText('检查更新');
+    const svgsInTitle = titleDiv?.querySelectorAll('svg') ?? [];
+    expect(svgsInTitle.length).toBe(1);
+    const btn = titleDiv?.querySelector('button');
+    expect(btn?.contains(svgsInTitle[0]!)).toBe(true);
+    await act(async () => {
+      resolveGet({ versions: [base({ engine: 'kimi', state: 'current', current: '1.0.0', latest: '1.0.0' })], updating: [], queued: [] });
+    });
   });
 });
 
@@ -371,12 +734,12 @@ describe('EngineCliVersionSection：升级交互', () => {
     });
     await renderSection();
     // 重拉后主进程会回 queued 快照；让第二次 engineCliVersionsGet 返回排队态。
-    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet =
-      vi.fn(async () => ({
-        versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0', package: 'p', anchorRoot: 'C:/g' })],
-        updating: [],
-        queued: ['kimi'],
-      }));
+    const queueWin = window as unknown as { cyberslots: { engineCliVersionsGet: unknown } };
+    queueWin.cyberslots.engineCliVersionsGet = vi.fn(async () => ({
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0', package: 'p', anchorRoot: 'C:/g' })],
+      updating: [],
+      queued: ['kimi'],
+    }));
     await clickText('升级');
     await clickText('确认升级');
     const text = container.textContent ?? '';

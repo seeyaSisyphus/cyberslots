@@ -41,6 +41,14 @@
  * exe 句柄时写不进去），在跑的回合会被打断。忙时**入队**（可取消、完成主动告知），
  * 回合收尾/后台账本归零时统一 flush —— 不让用户盯着对话结束再回来点一次。
  *
+ * **④ 进度只呈现观测到的事实，慢网另有可续传兜底。** 升级是分钟级动作，必须让
+ * 用户看见「在下什么、还剩多久」：直连下载逐块精确；厂商更新器下载期间**一行都
+ * 不打印**（omp 实测），只能轮询它写盘的临时文件大小。更关键的是 omp 自己把整条
+ * 下载包在 15 分钟硬超时里且不支持 Range —— 214MB 包在 248KB/s 下必然差最后几百
+ * KiB 被杀。故对「原生单 exe + 官方 release 提供 size/digest」的形态，本模块可在
+ * 慢网/更新器失败时接管为可续传直连（`engineResumableDownload`），默认路径仍是
+ * 厂商更新器（契约 437）。
+ *
  * ## 与既有缓存的关系
  * `current` 复用 `engineConfigs` 快照（设置页本就在读，10s TTL）；npm 形态的
  * `latest` 走本模块自己的 registry 缓存，原生形态的「是否有新版/目标版本」走
@@ -51,13 +59,15 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 
 import { basename, delimiter, dirname, join } from 'node:path';
 
 import type {
   AppSettings,
+  EngineCliUpdatePhase,
   EngineCliUpdatePlan,
+  EngineCliUpdateProgress,
   EngineCliUpdateResult,
   EngineCliVersionInfo,
   EngineId,
@@ -68,7 +78,20 @@ import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { classifyEntry, normalizeInstallType, type CliInstallType } from './cliInstallType';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from './npmGlobal';
-import { spawnProbe, type SpawnProbeResult } from './spawnProbe';
+import { spawnProbe, spawnProbeWithProgress, type SpawnProbeProgressResult, type SpawnProbeResult } from './spawnProbe';
+import {
+  adoptVendorTemp,
+  backupPathFor,
+  downloadWithResume,
+  installDownloadedBinary,
+  listUpdateArtifacts,
+  moveFileWithRetry,
+  partPathFor,
+  probeDownloadSpeed,
+  removeUpdateArtifacts,
+  resolveReleaseAsset,
+  type ReleaseAsset,
+} from './engineResumableDownload';
 import { resolveSystemNode } from './systemNode';
 import { resolveClaudeCli } from './claude/resolveClaude';
 import { resolveCodexCli } from './codex/resolveCodex';
@@ -119,8 +142,11 @@ interface SelfUpdater {
   checkArgs?: string[];
   /** 解析 check 输出。 */
   parseCheck?: (out: string) => SelfCheckResult | undefined;
-  /** 更新执行超时（GitHub releases 大包；默认 15 分钟）。 */
+  /** 更新执行硬超时（GitHub releases 大包；默认 45 分钟）。 */
   timeoutMs?: number;
+  /** 停滞超时（无输出且无可观测文件增长）。omp 可观测临时文件 → 2 分钟；
+   *  其余更新器下载期间完全静默 → 给 10 分钟，避免把慢下载误杀。 */
+  stallTimeoutMs?: number;
   /** check 超时（网络查询；默认 15 秒）。 */
   checkTimeoutMs?: number;
   /** 更新器按 PATH 反查自身二进制时，把解析到的 exe 目录前置到 PATH
@@ -130,6 +156,25 @@ interface SelfUpdater {
   upToDatePattern?: RegExp;
   /** 明确表示「未自动安装、需手动处理」的输出（退出码 0 也可能出现）。 */
   manualPattern?: RegExp;
+  /**
+   * 可续传直连下载的资产声明（原生单 exe 形态）。
+   *
+   * 只在「更新器自己把下载包在硬超时里、且不支持 Range」时启用：此时慢网下
+   * 更新器必然在固定分钟数被杀，重试又从零开始。本程序按官方 release 元数据
+   * 的 size/digest 接管下载，`Range` 续传、校验后替换同一路径。
+   *
+   * 不声明 = 该引擎没有这条兜底通道，一切照旧委托更新器。
+   */
+  resumable?: {
+    /** GitHub `owner/repo`（release 资产的唯一真源）。 */
+    repo: string;
+    /** 平台/架构 → release 资产名；返回 undefined = 该平台不提供直连资产。 */
+    assetName: (platform: NodeJS.Platform, arch: string) => string | undefined;
+    /** 版本号 → release tag（omp 是 `v18.12.6`）。 */
+    tagOf: (version: string) => string;
+    /** 更新器自身的下载硬超时（超过它必然中断；用于「值不值得先试更新器」判定）。 */
+    updaterTimeoutMs?: number;
+  };
 }
 
 interface EngineCliSpec {
@@ -212,8 +257,11 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
       updateArgs: ['update'],
       checkArgs: ['update', '--check'],
       parseCheck: parseOmpUpdateCheck,
-      // 原生 exe 走 GitHub releases（约 218MB），5 分钟 npm 超时不够。
-      timeoutMs: 15 * 60_000,
+      // 原生 exe 走 GitHub releases（约 214MB），5 分钟 npm 超时不够。
+      // 刻意比 omp 自己的 15 分钟上限**早 10 秒**触发：本程序先杀进程，omp 来不及
+      // 执行它 catch 里的 unlink，临时分片得以保留 → 随后被可续传直连接管补完。
+      // 若让 omp 自己超时，它会删掉分片，续传就没了（18.2.8/18.8.7/18.12.6 实测）。
+      timeoutMs: 15 * 60_000 - 10_000,
       // 显式「检查更新」最多 15s；设置页首屏非 force 只等 5s，超时降级为
       // 「可委托更新」，不让一个引擎拖住整块版本列表。
       checkTimeoutMs: 15_000,
@@ -222,6 +270,19 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
       prependCommandDir: true,
       upToDatePattern: /already\s+up to date/i,
       manualPattern: /kept up to date by|managed by|update manually|manually/i,
+      // 更新器自己的下载硬超时（18.2.8 / 18.8.7 / 18.12.6 实测同一常量）：
+      // 214 MiB 包在慢网下必然 15:00 被杀，且不支持 Range 续传 → 本程序可接管。
+      resumable: {
+        repo: 'can1357/oh-my-pi',
+        assetName: (platform, arch) => {
+          if (platform === 'win32') return arch === 'arm64' ? 'omp-windows-arm64.exe' : 'omp-windows-x64.exe';
+          if (platform === 'darwin') return arch === 'arm64' ? 'omp-darwin-arm64' : 'omp-darwin-x64';
+          if (platform === 'linux') return arch === 'arm64' ? 'omp-linux-arm64' : 'omp-linux-x64';
+          return undefined;
+        },
+        tagOf: (version) => `v${version.replace(/^v/i, '')}`,
+        updaterTimeoutMs: 15 * 60_000,
+      },
     },
   },
   claude: {
@@ -392,6 +453,26 @@ function locateAnchorViaShim(command: string, declaredPackage?: string): NpmAnch
     }
   }
   return undefined;
+}
+
+/**
+ * 接管厂商更新器留下的分片：把它改名成本模块的稳定分片名，后续 `Range` 续传。
+ * 只在「文件比现有分片更大」时接管 —— 接错只会多下一次（最终 digest 兜底）。
+ */
+async function adoptVendorTempFor(dp: DirectPlan, since: number): Promise<void> {
+  const adopted = adoptVendorTemp(dp.targetPath, since, dp.asset.size);
+  if (!adopted) return;
+  try {
+    const adoptedSize = statSync(adopted).size;
+    const existingSize = existsSync(dp.partPath) ? statSync(dp.partPath).size : 0;
+    if (adoptedSize <= existingSize) return;
+    removeUpdateArtifacts([dp.partPath]);
+    // 用带重试的 rename：`.new` 可能被杀毒/索引器/存活更新器短暂占用。
+    await moveFileWithRetry(adopted, dp.partPath);
+    log.info('engine.update', 'adopted vendor updater temp file for resume', { bytes: adoptedSize });
+  } catch (err) {
+    log.warn('engine.update', 'failed to adopt vendor updater temp file', undefined, err);
+  }
 }
 
 // ------------------------------------------------------- npm 全局 prefix
@@ -650,8 +731,91 @@ function checkSelfUpdate(
 
 // ---------------------------------------------------------------- 计划计算
 
-/** 自带更新器默认超时：GitHub releases 大包（omp exe 约 218MB），5 分钟 npm 超时不够。 */
-const DEFAULT_SELF_UPDATE_TIMEOUT_MS = 15 * 60_000;
+/** 自带更新器硬超时：GitHub releases 大包（omp exe 约 214–256MB）。
+ *  omp 自己还会在 15 分钟掐断（见其 `BINARY_DOWNLOAD_TIMEOUT_MS`），故这里给足
+ *  45 分钟只对「没有自带硬上限」的更新器有意义；omp 走可续传直连兜底。 */
+const DEFAULT_SELF_UPDATE_TIMEOUT_MS = 45 * 60_000;
+/** 停滞超时：连续这么久既无输出、也无临时文件增长才杀（区分「慢」与「卡死」）。 */
+const SELF_UPDATE_STALL_TIMEOUT_MS = 2 * 60_000;
+/** 残留临时文件的「老」判据：超过它才敢在开始前清理（避免删掉别人正在写的）。
+ *  给足 24h：用户上次被 15 分钟上限杀掉的分片可能隔夜还在，那是最有价值的续传起点。 */
+const STALE_ARTIFACT_MS = 24 * 60 * 60_000;
+
+// ------------------------------------------------------------- 进度推送
+
+/** 升级进度出口（组合根接线：推渲染层）。 */
+export let onEngineCliUpdateProgress: ((p: EngineCliUpdateProgress) => void) | undefined;
+export function setEngineCliUpdateProgressListener(
+  fn: ((p: EngineCliUpdateProgress) => void) | undefined,
+): void {
+  onEngineCliUpdateProgress = fn;
+}
+
+/** 进度节流：字节类更新最多 5 次/秒；阶段切换不受限（用户要立刻看到阶段变了）。 */
+const PROGRESS_THROTTLE_MS = 200;
+const progressStartedAt = new Map<EngineId, number>();
+const progressLast = new Map<EngineId, { at: number; phase: EngineCliUpdatePhase }>();
+
+function beginProgress(engine: EngineId): void {
+  progressStartedAt.set(engine, Date.now());
+  progressLast.delete(engine);
+}
+
+function endProgress(engine: EngineId): void {
+  progressStartedAt.delete(engine);
+  progressLast.delete(engine);
+}
+
+interface ProgressPatch {
+  phase: EngineCliUpdatePhase;
+  via?: 'updater' | 'direct';
+  receivedBytes?: number;
+  totalBytes?: number;
+  bytesPerSec?: number;
+  etaMs?: number;
+  resumedFrom?: number;
+}
+
+/**
+ * 推一条进度。**只推观测到的事实**：没有字节数就不带 `receivedBytes`，
+ * 由渲染层走不确定态 —— 绝不按「时间过了多少」编造百分比。
+ */
+function emitProgress(engine: EngineId, patch: ProgressPatch, force = false): void {
+  // 升级已收尾（endProgress 清掉 startedAt）后，迟到的事件一律丢弃 ——
+  // 否则「已取消/已失败」的卡片下面又会冒出一行进度。
+  if (!progressStartedAt.has(engine)) return;
+  const now = Date.now();
+  const prev = progressLast.get(engine);
+  if (!force && prev && prev.phase === patch.phase && now - prev.at < PROGRESS_THROTTLE_MS) return;
+  progressLast.set(engine, { at: now, phase: patch.phase });
+  const etaMs =
+    patch.etaMs ??
+    (patch.receivedBytes != null &&
+    patch.totalBytes != null &&
+    patch.bytesPerSec != null &&
+    patch.bytesPerSec > 0 &&
+    patch.receivedBytes < patch.totalBytes
+      ? Math.round(((patch.totalBytes - patch.receivedBytes) / patch.bytesPerSec) * 1000)
+      : undefined);
+  const progress: EngineCliUpdateProgress = {
+    engine,
+    phase: patch.phase,
+    via: patch.via,
+    receivedBytes: patch.receivedBytes,
+    totalBytes: patch.totalBytes,
+    bytesPerSec: patch.bytesPerSec,
+    etaMs,
+    resumedFrom: patch.resumedFrom,
+    startedAt: progressStartedAt.get(engine) ?? now,
+    updatedAt: now,
+  };
+  try {
+    onEngineCliUpdateProgress?.(progress);
+  } catch (err) {
+    // 进度是旁路信号：推送失败（窗口销毁/序列化异常）绝不能中断升级本身。
+    log.warn('engine.update', 'progress listener threw', { engine }, err);
+  }
+}
 
 export interface PlanInput {
   engine: EngineId;
@@ -668,6 +832,8 @@ export interface EngineCliExec {
   args: string[];
   shell?: boolean;
   timeoutMs: number;
+  /** 停滞超时（无输出/无文件增长才杀；与硬超时分离）。 */
+  stallTimeoutMs: number;
   /** 把命令所在目录前置到 PATH（omp update 按 PATH 反查自身二进制）。 */
   prependCommandDir?: boolean;
 }
@@ -797,6 +963,9 @@ async function computeSelfPlan(
           : undefined,
     updateMethod: 'self',
     updateCommand,
+    // 可续传直连只对「原生单 exe + 已知目标版本」成立：npm/bun shim 的替换语义
+    // 归厂商更新器；没有 check 目标时不能拿 GitHub latest 猜频道（可能降级）。
+    resumable: !!updater.resumable && installType === 'native' && !!latest,
   };
   if (state !== 'outdated' && state !== 'delegated') return { info };
 
@@ -815,6 +984,10 @@ async function computeSelfPlan(
       args: [...resolved.args, ...updater.updateArgs],
       shell: resolved.shell,
       timeoutMs: updater.timeoutMs ?? DEFAULT_SELF_UPDATE_TIMEOUT_MS,
+      // 只有能观测到文件增长的更新器才敢用 2 分钟停滞；其余静默下载给 10 分钟。
+      stallTimeoutMs:
+        updater.stallTimeoutMs ??
+        (updater.resumable ? SELF_UPDATE_STALL_TIMEOUT_MS : 10 * 60_000),
       prependCommandDir: updater.prependCommandDir,
     },
   };
@@ -1014,6 +1187,12 @@ export interface EngineCliUpdateOutcome {
   queued?: boolean;
   /** 入队时挡着的会话数。 */
   blockers?: number;
+  /** 失败时仍可续传（分片已保留）。 */
+  resumable?: boolean;
+  /** 已落盘的续传字节数（失败时）。 */
+  partialBytes?: number;
+  /** 资产总字节数（失败时）。 */
+  totalBytes?: number;
 }
 
 /** 与 IPC 返回的 `EngineCliUpdateResult.code` 单一真源（避免两处联合漂移）。 */
@@ -1032,6 +1211,30 @@ export interface EngineCliUpdateDeps {
 /** 升级执行期的引擎占用集（并发保护 + UI「进行中」态）。 */
 const running = new Set<EngineId>();
 
+/**
+ * 升级开始前的「稳定版本读数」快照（按引擎）。
+ *
+ * 为什么必须有：设置页的版本表每次都从实时探针重算。升级期间 CLI 的包目录 /
+ * 可执行文件正被 npm 或厂商更新器替换，探针会读到「文件暂时不在」的瞬时态 ——
+ * npm 行变成「未安装」、PATH/原生行变成「无法自动升级 / 无法确认安装状态」。
+ * 用户看到的就不再是「正在升级」，而是「怎么突然坏了」。
+ *
+ * 故 `running` 中的引擎一律回放升级开始前的权威读数；升级收尾后再重探
+ * （失败/取消路径还会作废版本缓存，见 `runEngineCliUpdate` 的 finally）。
+ */
+const stableInfo = new Map<EngineId, EngineCliVersionInfo>();
+
+/** 只把「确实探到当前版本」的读数记为稳定读数：unknown / not-installed 可能是
+ *  替换窗口或网络探测失败留下的瞬时态，不能让它覆盖上一拍的好读数。 */
+function isAuthoritativeInfo(info: EngineCliVersionInfo): boolean {
+  return info.current !== undefined && info.state !== 'unknown' && info.state !== 'not-installed';
+}
+
+/** 测试/诊断：清空稳定读数快照。 */
+export function resetEngineCliUpdateStableInfo(): void {
+  stableInfo.clear();
+}
+
 /** 共享同一 CLI 二进制的引擎家族 —— 目前没有多壳引擎，家族退化为单成员。 */
 function engineFamily(engine: EngineId): EngineId[] {
   return [engine];
@@ -1049,6 +1252,13 @@ export function engineCliUpdateRunning(): EngineId[] {
   return [...running];
 }
 
+/** 测试/诊断：清空运行账本与进度快照（生产路径由 finally 清理）。 */
+export function resetEngineCliUpdateRunning(): void {
+  running.clear();
+  progressStartedAt.clear();
+  progressLast.clear();
+}
+
 /**
  * 排队账本：引擎忙时**入队等空闲**，而不是让用户反复回来点。
  *
@@ -1059,7 +1269,7 @@ export function engineCliUpdateRunning(): EngineId[] {
  *
  * 与子代理账本的差异：那个是**会话级/全局配置**的隐式副作用（用户改设置即产生），
  * 这个是**用户显式点按的一次性动作**，故必须可取消（`cancelQueuedEngineCliUpdate`）
- * 且完成后要主动告知（`onQueuedOutcome`）—— 排队期用户可能早已离开设置页。
+ * 且完成后要主动告知（`onEngineCliUpdateOutcome`）—— 排队期用户可能早已离开设置页。
  */
 const queued = new Map<EngineId, { requestedAt: number; blockers: number }>();
 
@@ -1067,12 +1277,32 @@ export function engineCliUpdateQueued(): EngineId[] {
   return [...queued.keys()];
 }
 
-/** 排队结果通知出口（组合根接线：推渲染层 + 落通知中心）。 */
-export let onQueuedOutcome: ((outcome: EngineCliUpdateOutcome) => void) | undefined;
+/** 升级状态变化通知出口（直接升级 / 排队收口 / 入队共用；组合根接线：推渲染层）。 */
+export let onEngineCliUpdateOutcome: ((outcome: EngineCliUpdateOutcome) => void) | undefined;
 export function setEngineCliUpdateOutcomeListener(
   fn: ((outcome: EngineCliUpdateOutcome) => void) | undefined,
 ): void {
-  onQueuedOutcome = fn;
+  onEngineCliUpdateOutcome = fn;
+}
+
+/**
+ * 升级状态广播：**直接升级、排队收口与「计划期间变忙而入队」共用同一出口**。
+ *
+ * 为什么直接升级也要广播：设置页可能在升级期间被切走/重挂载，新实例只拿到
+ * 「updating 含该引擎」的快照；没有事件，它会在升级结束后永远停在「升级中」
+ * （发起升级的那个组件实例的 IPC promise 收尾已经管不到新实例）。
+ * 为什么 queued 也广播：running→queued 是非终态变化，重挂载实例同样需要它才能
+ * 从「升级中」切到「排队中」并拿到取消入口。
+ * busy（重复点击）不是状态变化，不广播。
+ */
+export function emitEngineCliUpdateOutcome(outcome: EngineCliUpdateOutcome): void {
+  if (outcome.code === 'busy') return;
+  try {
+    onEngineCliUpdateOutcome?.(outcome);
+  } catch (err) {
+    // 状态广播是旁路信号：窗口销毁/监听器异常绝不能把一次成功升级变成 IPC 失败。
+    log.warn('engine.update', 'outcome listener threw', { engine: outcome.engine }, err);
+  }
 }
 
 /** 入队（已排队则幂等更新 blockers）。 */
@@ -1125,18 +1355,403 @@ type NpmUpdatePlan = EngineCliUpdatePlan & {
  *   · 不经 shell 拼接参数（数组直传；PATH 形态才用 resolver 给的 shell 开关）；
  *   · stdin 关闭（spawnProbe 固定 `stdio:['ignore',…]`）—— 各引擎的更新子命令
  *     必须是非交互的；kimi 用 `--yes` 跳过确认，其余命令本身无提示；
- *   · 超时按引擎声明（默认 15 分钟），失败时回传输出尾部。
+ *   · 超时按引擎声明（默认 45 分钟）+ 停滞超时（2 分钟无输出且无文件增长）；
+ *   · 进度只能靠**轮询它写盘的临时文件**：omp 下载 214MB 期间一行都不打印。
  */
-function spawnSelfUpdate(exec: EngineCliExec): Promise<SpawnProbeResult> {
-  return spawnProbe(
+function vendorTempBytes(target: string, since: number): number {
+  let max = 0;
+  for (const p of listUpdateArtifacts(target)) {
+    if (!p.endsWith('.new')) continue;
+    try {
+      const st = statSync(p);
+      // 只看本次升级窗口内写过的文件：旧残片的大小不能当成本次进度。
+      if (st.isFile() && st.mtimeMs >= since - 1_000) max = Math.max(max, st.size);
+    } catch {
+      /* 并发删除/重命名 */
+    }
+  }
+  return max;
+}
+
+/** 从更新器输出行推导阶段（omp 的稳定文案；认不出返回 undefined = 保持当前阶段）。 */
+export function phaseFromUpdaterLine(line: string): EngineCliUpdatePhase | undefined {
+  // 更新器可能带 ANSI 颜色（chalk）；阶段判定必须先在纯文本上做。
+  const text = line.replace(/\x1b\[[0-9;]*m/g, '').trim();
+  if (/^Downloading\b/i.test(text)) return 'downloading';
+  if (/^Verified\s+sha256:/i.test(text)) return 'verifying';
+  if (/^Installing update/i.test(text)) return 'installing';
+  return undefined;
+}
+
+function spawnSelfUpdate(
+  engine: EngineId,
+  exec: EngineCliExec,
+  opts: { totalBytes?: number; onChild?: (kill: () => void) => void },
+): Promise<{ res: SpawnProbeProgressResult; partialBytes: number }> {
+  const target = exec.command;
+  const startedAt = Date.now();
+  // 从 0 起算：不把上一次失败留下的 `.new` 当作本次进度基线（否则新文件更小
+  // 时会永远「无增长」，2 分钟误杀健康下载）。
+  let lastBytes = 0;
+  let lastAt = Date.now();
+  let bytesPerSec = 0;
+  // 阶段只能前进：进入更新器时上一个阶段已经是 stopping，这里不能再退回 preparing。
+  let phase: EngineCliUpdatePhase = 'downloading';
+  let lineBuf = '';
+
+  const push = (force = false): void => {
+    emitProgress(
+      engine,
+      {
+        phase,
+        via: 'updater',
+        receivedBytes: lastBytes > 0 ? lastBytes : undefined,
+        totalBytes: opts.totalBytes,
+        bytesPerSec: bytesPerSec > 0 ? bytesPerSec : undefined,
+        resumedFrom: 0,
+      },
+      force,
+    );
+  };
+  push(true);
+
+  return spawnProbeWithProgress(
     {
       command: exec.command,
       args: exec.args,
       shell: exec.shell ?? false,
       env: selfSpawnEnv(exec.command, exec.prependCommandDir),
     },
-    exec.timeoutMs,
-  );
+    {
+      timeoutMs: exec.timeoutMs,
+      stallTimeoutMs: exec.stallTimeoutMs,
+      onSpawn: (_child, kill) => opts.onChild?.(kill),
+      onTick: () => {
+        const bytes = vendorTempBytes(target, startedAt);
+        if (bytes <= lastBytes) return false;
+        const now = Date.now();
+        const dt = (now - lastAt) / 1000;
+        if (dt > 0.5) bytesPerSec = (bytes - lastBytes) / dt;
+        lastBytes = bytes;
+        lastAt = now;
+        push();
+        return true;
+      },
+      onStdout: (chunk) => {
+        lineBuf += chunk;
+        const parts = lineBuf.split(/\r?\n/);
+        lineBuf = parts.pop() ?? '';
+        // 防御：更新器若用 \r 刷进度（不换行），缓冲区不能无限涨。
+        if (lineBuf.length > 4_096) lineBuf = lineBuf.slice(-4_096);
+        for (const line of parts) {
+          const next = phaseFromUpdaterLine(line);
+          if (next && next !== phase) {
+            phase = next;
+            push(true);
+          }
+        }
+      },
+    },
+  ).then((res) => ({
+    res,
+    partialBytes: Math.max(lastBytes, vendorTempBytes(target, startedAt)),
+  }));
+}
+
+// ------------------------------------------------- 原生单 exe 可续传直连
+
+/** 当前升级的可取消句柄（直连下载的 AbortController / 更新器子进程的 kill）。 */
+const aborters = new Map<EngineId, () => void>();
+/** 用户已取消的引擎：用于**阻止取消后自动回退到直连**（否则等于取消无效）。 */
+const cancelledEngines = new Set<EngineId>();
+
+/** 取消正在进行的升级（下载/更新器）或排队项。返回是否确有动作被取消。 */
+export function cancelEngineCliUpdate(engine: EngineId): boolean {
+  const phase = progressLast.get(engine)?.phase;
+  // 校验/安装阶段取消会落在「旧文件已移走、新文件未就位」或「更新器 backup/temp
+  // 交换」的窗口里；宁可拒绝取消，也不能制造一个没有 CLI 的状态。
+  if (phase === 'verifying' || phase === 'installing') {
+    log.info('engine.update', 'cancel refused during install phase', { engine, phase });
+    return false;
+  }
+  const abort = aborters.get(engine);
+  if (abort) {
+    cancelledEngines.add(engine);
+    abort();
+    log.info('engine.update', 'running engine CLI upgrade cancelled', { engine });
+    return true;
+  }
+  return cancelQueuedEngineCliUpdate(engine);
+}
+
+interface DirectPlan {
+  asset: ReleaseAsset;
+  targetPath: string;
+  partPath: string;
+  backupPath: string;
+  fromVersion?: string;
+}
+
+/** 原生单 exe 才允许直连替换：shim / 脚本启动器 / node 入口 / symlink 一律不碰。 */
+function isPlainNativeBinary(exec: EngineCliExec): boolean {
+  if (exec.shell) return false;
+  const p = exec.command;
+  let st;
+  try {
+    // 必须用 lstat：stat 会跟随 symlink，把 Homebrew/Nix/asdf 的入口当成普通文件，
+    // 替换时把入口本身 rename 走，直接破坏包管理器。
+    st = lstatSync(p);
+  } catch {
+    return false;
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return false;
+  if (/\.(cmd|bat|ps1|sh)$/i.test(p)) return false;
+  if (process.platform === 'win32' && !/\.exe$/i.test(p)) return false;
+  // 原生 CLI 是几十~几百 MB 的二进制；小文件是 shim / 脚本。
+  if (st.size < 1_000_000) return false;
+  // 无扩展名的 POSIX shebang shim（`#!/bin/sh`）也拒绝。
+  try {
+    const fd = openSync(p, 'r');
+    try {
+      const head = Buffer.alloc(2);
+      readSync(fd, head, 0, 2, 0);
+      if (head[0] === 0x23 && head[1] === 0x21) return false;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function cleanStaleArtifacts(target: string): void {
+  const stale: string[] = [];
+  for (const p of listUpdateArtifacts(target)) {
+    // **只清厂商的 `.new`**：`.part` 是本模块的续传数据，隔几天再点升级也要能接着下。
+    if (!p.endsWith('.new')) continue;
+    try {
+      if (Date.now() - statSync(p).mtimeMs > STALE_ARTIFACT_MS) stale.push(p);
+    } catch {
+      /* 已消失 */
+    }
+  }
+  if (stale.length > 0) {
+    removeUpdateArtifacts(stale);
+    log.info('engine.update', 'stale engine update artifacts removed', { count: stale.length });
+  }
+}
+
+/**
+ * 判断这次升级是否值得走「可续传直连」。
+ *
+ * 判据（全部满足才接管）：
+ *   ① 原生单 exe，且引擎声明了 `resumable`；
+ *   ② 目标版本必须已知（`plan.to`；没有 check 目标时**不接管**，避免猜错频道）；
+ *   ③ 已有本模块续传分片（上次中断），或 24h 内可接管的厂商 `.new`
+ *      （典型：上次被 omp 自己的 15 分钟上限杀掉）→ **直接续传**，不再测速；
+ *   ④ 否则测速：预计下载时间超过更新器自带硬上限的 80% → 直接接管；
+ *      否则先让更新器自己下（默认路径，符合契约 437）。
+ *
+ * 任何一步失败都返回 undefined → 回退更新器，绝不因为「拿不到元数据」卡死升级。
+ */
+async function buildDirectPlan(
+  engine: EngineId,
+  plan: EngineCliUpdatePlan,
+  exec: EngineCliExec,
+  opts: { force?: boolean; out?: { asset?: ReleaseAsset } } = {},
+): Promise<DirectPlan | undefined> {
+  const resumable = ENGINE_CLI_SPECS[engine]?.selfUpdater?.resumable;
+  if (!resumable) return undefined;
+  if (!isPlainNativeBinary(exec)) return undefined;
+  // **目标版本必须已知**：没有 check 目标时不能用 GitHub latest 猜 —— 原生频道可能
+  // 是 canary / 内测，猜错会把用户降级。宁可不接管，让更新器自己判断。
+  if (!plan.to) return undefined;
+  const assetName = resumable.assetName(process.platform, process.arch);
+  if (!assetName) return undefined;
+
+  let asset: ReleaseAsset;
+  try {
+    asset = await resolveReleaseAsset({
+      repo: resumable.repo,
+      tag: resumable.tagOf(plan.to),
+      assetName,
+    });
+  } catch (err) {
+    log.warn('engine.update', 'resumable asset metadata unavailable; falling back to updater', { engine }, err);
+    return undefined;
+  }
+
+  // 把资产大小带出去：即便最后让更新器自己下，进度条也能显示「已下 / 总量」。
+  if (opts.out) opts.out.asset = asset;
+  const targetPath = exec.command;
+  const partPath = partPathFor(targetPath, asset.version);
+  const backupPath = backupPathFor(targetPath, plan.from);
+
+  // ③ 已有分片：无条件续传（这是「上次差 586 KiB」场景的直达路径）。
+  try {
+    if (existsSync(partPath) && statSync(partPath).size > 0) {
+      return { asset, targetPath, partPath, backupPath, fromVersion: plan.from };
+    }
+  } catch {
+    /* 继续测速 */
+  }
+
+  // ③b 已有厂商 `.new`（上次被更新器自己的 15 分钟上限杀掉留下的）→ 接管成稳定
+  // 分片再续传。**这是用户报障场景的直达路径**：223,655,098 / 224,254,976 的分片
+  // 还在机器上，第一次点升级就应该从 99.7% 继续，而不是从 0 重下 214MB。
+  const adopted = adoptVendorTemp(targetPath, Date.now() - 24 * 60 * 60_000, asset.size);
+  if (adopted) {
+    try {
+      if (existsSync(partPath)) removeUpdateArtifacts([partPath]);
+      await moveFileWithRetry(adopted, partPath);
+      log.info('engine.update', 'adopted existing updater temp for resume', {
+        engine,
+        bytes: statSync(partPath).size,
+        totalBytes: asset.size,
+      });
+      return { asset, targetPath, partPath, backupPath, fromVersion: plan.from };
+    } catch (err) {
+      log.warn('engine.update', 'failed to adopt existing updater temp', { engine }, err);
+    }
+  }
+
+  if (opts.force) return { asset, targetPath, partPath, backupPath, fromVersion: plan.from };
+
+  // ④ 测速：更新器来得及就让它下（默认路径），来不及才接管。
+  const speed = await probeDownloadSpeed(asset);
+  if (!speed) return undefined;
+  const cap = resumable.updaterTimeoutMs ?? DEFAULT_SELF_UPDATE_TIMEOUT_MS;
+  const etaMs = (asset.size / speed.bytesPerSec) * 1000;
+  if (etaMs <= cap * 0.8) return undefined;
+  log.info('engine.update', 'vendor updater too slow for its own cap; using resumable download', {
+    engine,
+    sizeBytes: asset.size,
+    etaMs: Math.round(etaMs),
+    capMs: cap,
+  });
+  return { asset, targetPath, partPath, backupPath, fromVersion: plan.from };
+}
+
+interface DirectOutcome {
+  ok: boolean;
+  code?: EngineCliUpdateErrorCode;
+  message?: string;
+  resumable?: boolean;
+  partialBytes?: number;
+  totalBytes?: number;
+}
+
+async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promise<DirectOutcome> {
+  const ctrl = new AbortController();
+  aborters.set(engine, () => ctrl.abort());
+  let startBytes = 0;
+  try {
+    startBytes = existsSync(dp.partPath) ? statSync(dp.partPath).size : 0;
+  } catch {
+    startBytes = 0;
+  }
+  try {
+    emitProgress(
+      engine,
+      {
+        phase: 'downloading',
+        via: 'direct',
+        receivedBytes: startBytes,
+        totalBytes: dp.asset.size,
+        resumedFrom: startBytes,
+      },
+      true,
+    );
+    const dl = await downloadWithResume({
+      asset: dp.asset,
+      partPath: dp.partPath,
+      signal: ctrl.signal,
+      onProgress: (p) =>
+        emitProgress(engine, {
+          phase: 'downloading',
+          via: 'direct',
+          receivedBytes: p.receivedBytes,
+          totalBytes: p.totalBytes,
+          bytesPerSec: p.bytesPerSec,
+          resumedFrom: p.resumedFrom,
+        }),
+    });
+    emitProgress(
+      engine,
+      { phase: 'verifying', via: 'direct', receivedBytes: dl.receivedBytes, totalBytes: dl.totalBytes, resumedFrom: dl.resumedFrom },
+      true,
+    );
+    if (ctrl.signal.aborted) throw new Error('upgrade cancelled');
+    emitProgress(engine, { phase: 'installing', via: 'direct', receivedBytes: dl.receivedBytes, totalBytes: dl.totalBytes }, true);
+    await installDownloadedBinary({
+      targetPath: dp.targetPath,
+      partPath: dp.partPath,
+      backupPath: dp.backupPath,
+      verify: async (installed) => {
+        // 只验「能跑起来」；版本是否达标由调用方统一重探校验。
+        // 刚写盘的 exe 在 Windows 上可能被杀毒/索引器短暂占用 → 退避重试，
+        // 不能因为一次 EBUSY 就把一次成功的替换回滚掉。
+        // 214MB 新 exe 首次被 Defender 扫描时 `--version` 可能很慢；给 60s × 2，
+        // 避免把一次完好的安装误判成失败回滚。
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const probe = await spawnProbe({ command: installed, args: ['--version'] }, 60_000);
+          if (probe.status === 0) return true;
+          if (attempt === 0) await new Promise((r) => setTimeout(r, 1_000));
+        }
+        return false;
+      },
+    });
+    return { ok: true };
+  } catch (err) {
+    let partialBytes = 0;
+    try {
+      partialBytes = existsSync(dp.partPath) ? statSync(dp.partPath).size : 0;
+    } catch {
+      partialBytes = 0;
+    }
+    const cancelled = ctrl.signal.aborted;
+    const raw = err instanceof Error ? err.message : String(err);
+    const message = cancelled
+      ? L('已取消升级（已下载部分已保留，可继续）', 'Upgrade cancelled (downloaded bytes are kept for resume)')
+      : /failed to back up/.test(raw)
+        ? L(
+            '无法备份旧版本文件（被占用 / 空间不足 / 无权限）。已下载的升级包已保留，处理后重试即可继续。',
+            'Could not back up the previous binary (in use / out of space / permission denied). The downloaded update is kept; retry after fixing it.',
+          )
+        : /EBUSY|EPERM|被占用/.test(raw)
+          ? L(
+              `目标文件被占用，无法替换（可能还有其它 ${engine} 进程在运行）。请关闭后重试。`,
+              `The target file is in use and cannot be replaced (another ${engine} process may be running). Close it and retry.`,
+            )
+          : /EACCES/.test(raw)
+            ? L(
+                '没有写入目标目录的权限，无法替换。请检查安装目录权限后重试（已下载部分会保留）。',
+                'No permission to write to the target directory. Check the install directory permissions and retry (downloaded bytes are kept).',
+              )
+            : /ENOSPC|no space left/i.test(raw)
+          ? L(
+              '磁盘空间不足，无法写入升级包。清理空间后重试（已下载部分会保留）。',
+              'Not enough disk space to write the update. Free some space and retry (downloaded bytes are kept).',
+            )
+          : raw;
+    log.warn('engine.update', 'resumable direct download failed', {
+      engine,
+      cancelled,
+      partialBytes,
+      totalBytes: dp.asset.size,
+    });
+    return {
+      ok: false,
+      code: cancelled ? 'cancelled' : 'download-failed',
+      message,
+      resumable: partialBytes > 0,
+      partialBytes,
+      totalBytes: dp.asset.size,
+    };
+  } finally {
+    aborters.delete(engine);
+  }
 }
 
 /**
@@ -1221,12 +1836,27 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
 }
 
 /**
- * 执行一次引擎 CLI 升级。
+ * 执行一次引擎 CLI 升级（**唯一入口**）。
  *
  * 顺序是契约（Windows 上引擎持有 exe 句柄时 npm 写不进去）：
  *   忙闸 → 重新解析计划（不信渲染层）→ 停引擎并等死透 → npm → 校验版本 → 作废缓存
+ *
+ * 状态广播收在这里：直接升级、排队收口与「计划期间变忙而入队」共用同一出口。
+ * 设置页可能在升级期间被切走/重挂载，新实例只拿到「updating 含该引擎」的快照；
+ * 没有事件，它会在升级结束后永远停在「升级中」/排队态切换后仍停在「升级中」。
+ * `busy`（重复点击）不是状态变化，不广播。
  */
 export async function runEngineCliUpdate(
+  engine: EngineId,
+  settings: AppSettings,
+  deps: EngineCliUpdateDeps,
+): Promise<EngineCliUpdateOutcome | EngineCliUpdateQueued> {
+  const outcome = await runEngineCliUpdateCore(engine, settings, deps);
+  emitEngineCliUpdateOutcome(outcome);
+  return outcome;
+}
+
+async function runEngineCliUpdateCore(
   engine: EngineId,
   settings: AppSettings,
   deps: EngineCliUpdateDeps,
@@ -1248,7 +1878,18 @@ export async function runEngineCliUpdate(
   // ② 先占住 running，再算计划 —— 计划里有 15s 的 omp check / 12s registry 查询，
   // 不先占锁会让并发点击/队列 sweep 各自再跑一遍 stopEngine + 更新器。
   running.add(engine);
+  cancelledEngines.delete(engine);
+  beginProgress(engine);
+  // 计划阶段（check/registry/元数据/测速）就可能十几秒：先给「准备中」+ 可取消，
+  // 否则用户点完升级后一段时间里既看不到进度、也没有退路。
+  // 这里的 abort 只置取消标记（真正的进程/下载句柄稍后覆盖），由各检查点收口。
+  aborters.set(engine, () => undefined);
+  emitProgress(engine, { phase: 'preparing' }, true);
   let method: 'npm' | 'self' = 'npm';
+  /** 是否真的走到了「升级成功」出口：失败/取消路径要在 finally 里作废版本缓存。 */
+  let succeeded = false;
+  /** 这次尝试是否动过包文件 / 读到了不可信的探测失败：决定 finally 是否作废版本缓存。 */
+  let shouldInvalidate = false;
   try {
     // 绝不信任渲染层回传的命令/包名（命令注入面）。
     const { info, plan, exec } = await computeEngineCliPlan({
@@ -1257,7 +1898,23 @@ export async function runEngineCliUpdate(
       currentVersion: await deps.readCurrent(engine),
       force: true,
     });
+    // 升级开始前的权威读数：升级期间设置页重算版本表时回放它（见 stableInfo 注释）。
+    // 探测失败（current 缺失）不写入 —— 否则重试时会回放「未安装」这个坏读数。
+    if (isAuthoritativeInfo(info)) stableInfo.set(engine, info);
     if (!plan) {
+      // 计划阶段就读不到当前版本（替换窗口 / 探测失败）：这次读数不可信，
+      // 收尾时必须作废缓存，否则 5 分钟失败 TTL 会让版本表一直「未安装」。
+      shouldInvalidate ||= !info.current && (info.state === 'not-installed' || info.state === 'unknown');
+      if (cancelledEngines.has(engine)) {
+        return {
+          ok: false,
+          engine,
+          from: undefined,
+          to: undefined,
+          code: 'cancelled',
+          message: L('已取消升级', 'Upgrade cancelled'),
+        };
+      }
       return {
         ok: false,
         engine,
@@ -1268,7 +1925,12 @@ export async function runEngineCliUpdate(
           info.reason ??
           (info.state === 'current' || info.state === 'ahead'
             ? L('该引擎已是最新版本', 'This engine is already up to date')
-            : L('该引擎当前无法自动升级', 'This engine cannot be upgraded automatically right now')),
+            : info.state === 'not-installed'
+              ? L(
+                  '未探到当前版本（可能正在升级或探测失败），请稍后重试',
+                  'Could not read the current version (an upgrade or probe may be in progress); please retry shortly',
+                )
+              : L('该引擎当前无法自动升级', 'This engine cannot be upgraded automatically right now')),
       };
     }
 
@@ -1276,7 +1938,20 @@ export async function runEngineCliUpdate(
     // 计划阶段可能耗时（omp check 15s / registry 12s）；期间用户可能新开回合。
     // 停进程前必须复查忙闸，否则会打断「用户点完升级后才开始」的对话。
     const blockingAfterPlan = busyForEngine(engine, deps.gate);
-    if (blockingAfterPlan > 0) return enqueue(engine, blockingAfterPlan);
+    if (blockingAfterPlan > 0) {
+      // 用户已点取消：不能因为「又忙了」把取消变成排队（排队后会自动执行）。
+      if (cancelledEngines.has(engine)) {
+        return {
+          ok: false,
+          engine,
+          from: plan.from,
+          to: plan.to,
+          code: 'cancelled',
+          message: L('已取消升级', 'Upgrade cancelled'),
+        };
+      }
+      return enqueue(engine, blockingAfterPlan);
+    }
 
     // 自带更新器执行规格必须在任何破坏性动作（stopEngine）之前校验。
     if (method === 'self' && !exec) {
@@ -1300,14 +1975,141 @@ export async function runEngineCliUpdate(
       updater: method === 'self' ? exec?.command : undefined,
     });
 
-    // ③ 停引擎家族并等死透（omp 家族共享同一 exe）。
-    await stopEngineFamily(engine, deps.gate);
+    // ③ 先决定通道（可能打一次 release 元数据 + 测速请求），再停引擎 ——
+    //    别让用户在「引擎已经被停掉」的状态下干等网络探测。
+    const directMeta: { asset?: ReleaseAsset } = {};
+    const direct =
+      method === 'self' ? await buildDirectPlan(engine, plan, exec!, { out: directMeta }) : undefined;
+    // 探测期间用户可能已点取消：不能再停引擎/起下载。
+    if (cancelledEngines.has(engine)) {
+      return {
+        ok: false,
+        engine,
+        from: plan.from,
+        to: plan.to,
+        code: 'cancelled',
+        message: L('已取消升级', 'Upgrade cancelled'),
+      };
+    }
+    // 网络探测（元数据 12s + 测速 10s）期间用户可能新起会话：停进程前必须再查一次，
+    // 否则会把「点完升级后才开始的对话」直接 dispose 掉。
+    const blockingAfterProbe = busyForEngine(engine, deps.gate);
+    if (blockingAfterProbe > 0) return enqueue(engine, blockingAfterProbe);
 
-    // ④ 执行升级：npm 全局形态走锚定安装；原生/PATH 形态委托厂商自带更新器。
-    let res: SpawnProbeResult;
+    emitProgress(engine, { phase: 'stopping' }, true);
+    // 从这里开始进入「会动包文件」的阶段：失败/取消时版本缓存必须作废
+    // （见 finally）。计划阶段（not-outdated / 已知的 unmanaged）不动文件，不作废。
+    shouldInvalidate = true;
+    // 停引擎家族并等死透（omp 家族共享同一 exe）。
+    await stopEngineFamily(engine, deps.gate);
+    if (cancelledEngines.has(engine)) {
+      return {
+        ok: false,
+        engine,
+        from: plan.from,
+        to: plan.to,
+        code: 'cancelled',
+        message: L('已取消升级', 'Upgrade cancelled'),
+      };
+    }
+
+    // ④ 执行升级：npm 全局形态走锚定安装；原生/PATH 形态**默认**委托厂商更新器，
+    //    只有在「慢到必然撞更新器自带硬上限」或「已有续传分片」时才接管为直连。
+    let res: SpawnProbeResult & { stalled?: boolean };
     if (method === 'self') {
-      res = await spawnSelfUpdate(exec!);
+      if (direct) {
+        const outcome = await runDirectDownload(engine, direct);
+        if (!outcome.ok) {
+          return { engine, from: plan.from, to: plan.to, ...outcome };
+        }
+        res = { status: 0, stdout: '', stderr: '', timedOut: false };
+      } else {
+        const vendorStartedAt = Date.now();
+        cleanStaleArtifacts(exec!.command);
+        const vendor = await spawnSelfUpdate(engine, exec!, {
+          totalBytes: directMeta.asset?.size,
+          onChild: (kill) => aborters.set(engine, kill),
+        }).finally(() => aborters.delete(engine));
+        res = vendor.res;
+        if (res.timedOut || res.status !== 0) {
+          // 用户主动取消：不得再自动回退到直连（那等于取消无效），但要把更新器
+          // 已经下到的分片接管成本模块的 `.part` —— 下次点「继续下载」直接续传，
+          // 而不是从 0 开始。
+          if (cancelledEngines.has(engine)) {
+            const asset = directMeta.asset;
+            if (asset) {
+              const targetPath = exec!.command;
+              await adoptVendorTempFor(
+                {
+                  asset,
+                  targetPath,
+                  partPath: partPathFor(targetPath, asset.version),
+                  backupPath: backupPathFor(targetPath, plan.from),
+                  fromVersion: plan.from,
+                },
+                vendorStartedAt,
+              );
+              let partialBytes = 0;
+              try {
+                const part = partPathFor(targetPath, asset.version);
+                partialBytes = existsSync(part) ? statSync(part).size : 0;
+              } catch {
+                partialBytes = 0;
+              }
+              return {
+                ok: false,
+                engine,
+                from: plan.from,
+                to: plan.to,
+                code: 'cancelled',
+                message: L('已取消升级（已下载部分已保留，可继续）', 'Upgrade cancelled (downloaded bytes are kept for resume)'),
+                resumable: partialBytes > 0,
+                partialBytes,
+                totalBytes: asset.size,
+              };
+            }
+            // 拿不到资产元数据也**不删** `.new`：它可能是 99% 的分片，留给下次接管
+            // 或 24h stale 清理；瞬时元数据故障不该让用户重下 214MB。
+            return {
+              ok: false,
+              engine,
+              from: plan.from,
+              to: plan.to,
+              code: 'cancelled',
+              message: L('已取消升级', 'Upgrade cancelled'),
+            };
+          }
+          // 更新器失败：若它留下了可接管的分片，直接续传补完（典型：214MB 包
+          // 在 99.7% 处被它自己的 15 分钟上限杀掉）。分片被它清掉时从零直连。
+          // 更新器明确说「由包管理器托管 / 请手动升级」时**不得**接管替换：
+          // 那是外部工具的地盘，硬换会造出第二个安装点。
+          const updaterOut = `${res.stderr}\n${res.stdout}`;
+          const updaterSpec = ENGINE_CLI_SPECS[engine]?.selfUpdater;
+          // 「由包管理器托管 / 请手动升级」或「已是最新」都不该触发全量直连。
+          const managed =
+            updaterSpec?.manualPattern?.test(updaterOut) === true ||
+            updaterSpec?.upToDatePattern?.test(updaterOut) === true;
+          const fallback = managed ? undefined : await buildDirectPlan(engine, plan, exec!, { force: true });
+          if (fallback) {
+            await adoptVendorTempFor(fallback, vendorStartedAt);
+            const outcome = await runDirectDownload(engine, fallback);
+            if (outcome.ok) {
+              res = { status: 0, stdout: '', stderr: '', timedOut: false };
+            } else {
+              return { engine, from: plan.from, to: plan.to, ...outcome };
+            }
+          } else {
+            // 无法接管也不删本次 `.new`：可能只是元数据/网络瞬时失败，分片留给下次
+            // 接管（`buildDirectPlan` 会优先接管 24h 内的 `.new`）。
+            log.info('engine.update', 'vendor updater failed; keeping temp for later resume', {
+              engine,
+              bytes: vendor.partialBytes,
+            });
+          }
+        }
+      }
     } else {
+      emitProgress(engine, { phase: 'installing' }, true);
       res = await spawnNpmInstall(plan as NpmUpdatePlan);
     }
 
@@ -1316,36 +2118,60 @@ export async function runEngineCliUpdate(
       Math.round(((method === 'self' ? exec?.timeoutMs : NPM_INSTALL_TIMEOUT_MS) ?? 0) / 60_000),
     );
     if (res.timedOut) {
-      log.warn('engine.update', 'engine CLI upgrade timed out', { engine, method, package: plan.package });
+      const stalledMinutes = Math.max(
+        1,
+        Math.round(((method === 'self' ? exec?.stallTimeoutMs : 0) ?? SELF_UPDATE_STALL_TIMEOUT_MS) / 60_000),
+      );
+      log.warn('engine.update', 'engine CLI upgrade timed out', {
+        engine,
+        method,
+        package: plan.package,
+        stalled: res.stalled === true,
+      });
       return {
         ok: false,
         engine,
-        code: method === 'self' ? 'updater-failed' : 'npm-failed',
+        from: plan.from,
+        to: plan.to,
+        code: method === 'self' ? 'updater-timeout' : 'npm-failed',
         message:
           method === 'self'
-            ? L(`更新器超时（${timeoutMinutes} 分钟）`, `Updater timed out (${timeoutMinutes} minutes)`)
+            ? res.stalled
+              ? L(
+                  `更新器 ${stalledMinutes} 分钟无任何进展（无输出、无文件增长），已中止`,
+                  `Updater made no progress for ${stalledMinutes} minutes; aborted`,
+                )
+              : L(`更新器超时（${timeoutMinutes} 分钟）`, `Updater timed out (${timeoutMinutes} minutes)`)
             : L(`npm 安装超时（${timeoutMinutes} 分钟）`, `npm install timed out (${timeoutMinutes} minutes)`),
       };
     }
     if (res.status !== 0) {
       // 自带更新器常把进度写 stdout、错误写 stderr；失败时两路都要回传尾部。
-      const detail = tail(
-        method === 'self' ? `${res.stderr}\n${res.stdout}` : res.stderr || res.stdout,
-        FAILURE_TAIL_LINES,
-      );
+      const combined = `${res.stderr}\n${res.stdout}`;
+      const detail = tail(method === 'self' ? combined : res.stderr || res.stdout, FAILURE_TAIL_LINES);
+      // 更新器**自身**的硬上限：必须点名，否则用户会以为是本程序超时。
+      const vendorCap = /Timed out downloading release binary after (\d+) minutes/i.exec(combined);
       log.warn('engine.update', 'engine CLI upgrade failed', {
         engine,
         method,
         package: plan.package,
         status: res.status,
         error: res.error,
+        vendorCap: vendorCap?.[1],
       });
       return {
         ok: false,
         engine,
+        from: plan.from,
+        to: plan.to,
         code: method === 'self' ? 'updater-failed' : 'npm-failed',
         message:
-          detail ||
+          (vendorCap
+            ? L(
+                `更新器自身的 ${vendorCap[1]} 分钟下载上限触发（不是本程序超时）。${detail}`,
+                `The updater's own ${vendorCap[1]}-minute download cap fired (not this app). ${detail}`,
+              )
+            : detail) ||
           res.error ||
           (method === 'self'
             ? L(`更新器退出码 ${res.status}`, `Updater exited with code ${res.status}`)
@@ -1411,7 +2237,9 @@ export async function runEngineCliUpdate(
     }
 
     const to = after ?? plan.to;
+    emitProgress(engine, { phase: 'done' }, true);
     log.info('engine.update', 'engine CLI upgrade finished', { engine, method, from: plan.from, to });
+    succeeded = true;
     return { ok: true, engine, from: plan.from, to };
   } catch (err) {
     log.warn('engine.update', 'engine CLI upgrade threw', { engine, method }, err);
@@ -1423,6 +2251,22 @@ export async function runEngineCliUpdate(
     };
   } finally {
     running.delete(engine);
+    aborters.delete(engine);
+    cancelledEngines.delete(engine);
+    endProgress(engine);
+    // 升级窗口结束：稳定读数只服务于「进行中」，收尾后必须清掉 —— 否则下一拍
+    // 重算若赶上探测失败，会把旧读数当成权威值继续回放。
+    stableInfo.delete(engine);
+    // 失败/取消/超时：尝试期间「包目录正被替换」的瞬时探针失败会被版本缓存
+    // 记住 5 分钟，不清就会在升级结束后继续显示「未安装 / 无法自动升级」。
+    // 成功路径已在回读校验前作废过（契约 336），这里不重复清 —— 否则刚校验
+    // 到的新版本读数会被丢掉，下一次开页又要多 spawn 一轮探测。
+    // 计划阶段就读不到当前版本（shouldInvalidate 由 !plan 分支置位）也要清。
+    if (!succeeded && shouldInvalidate) {
+      invalidateAllCliVersionProbes();
+      invalidateEngineConfigVersionCache();
+      invalidateSelfCheckCache();
+    }
   }
 }
 
@@ -1435,9 +2279,26 @@ export async function computeAllEngineCliPlans(
 ): Promise<EngineCliVersionInfo[]> {
   const engines = Object.keys(ENGINE_CLI_SPECS) as EngineId[];
   const plans = await Promise.all(
-    engines.map((engine) =>
-      computeEngineCliPlan({ engine, settings, currentVersion: currentVersions[engine], force }).then((p) => p.info),
-    ),
+    engines.map(async (engine) => {
+      // 升级中的引擎：包文件正被替换，实时探针读到的是瞬时态，不能拿它覆盖用户
+      // 看到的稳定读数（见 `stableInfo` 注释）。回放升级开始前的那一拍。
+      if (running.has(engine)) {
+        const stable = stableInfo.get(engine);
+        if (stable) return stable;
+      }
+      const info = (
+        await computeEngineCliPlan({ engine, settings, currentVersion: currentVersions[engine], force })
+      ).info;
+      // 探针 await 期间升级可能刚好开始（排队 flush / 另一入口）：此时算出的读数
+      // 可能落在替换窗口里，仍以稳定快照为准。
+      if (running.has(engine)) {
+        const stable = stableInfo.get(engine);
+        if (stable) return stable;
+      }
+      // 只记录权威读数：unknown / not-installed 不覆盖上一拍的好读数。
+      if (isAuthoritativeInfo(info)) stableInfo.set(engine, info);
+      return info;
+    }),
   );
   return plans;
 }
@@ -1471,10 +2332,9 @@ export async function flushQueuedEngineCliUpdate(
   flushing.add(target);
   queued.delete(target);
   try {
-    const res = await runEngineCliUpdate(target, settings, deps);
-    // 排队是「用户点了按钮」的延续：结果必须主动告知（他可能早已离开设置页）。
-    // 若这一次又因别的引擎占用被重新入队，则不报结果（等真正的终态）。
-    if (!res.queued) onQueuedOutcome?.(res);
+    // 状态广播已收口在 runEngineCliUpdate（直接升级、排队收口与「计划期变忙入队」
+    // 同一出口）；queued 也会广播，让重挂载的设置页能从「升级中」切到「排队中」。
+    await runEngineCliUpdate(target, settings, deps);
   } catch (err) {
     log.warn('engine.update', 'queued engine CLI upgrade flush failed', { engine: target }, err);
   } finally {

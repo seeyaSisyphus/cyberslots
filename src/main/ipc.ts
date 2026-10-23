@@ -12,7 +12,7 @@ import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } fr
 import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
@@ -36,9 +36,9 @@ import type { TerminalService } from './terminal/TerminalService';
 import type { RaceManager } from './race/RaceManager';
 import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
-import { readEngineConfigs, invalidateEngineConfigVersionCache } from './config/engineConfigs';
+import { readEngineConfigs } from './config/engineConfigs';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
-import { computeAllEngineCliPlans, cancelQueuedEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener } from './engine/engineCliUpdate';
+import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
 import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
@@ -79,7 +79,23 @@ import { handleIpc as handle } from './util/ipcHandle';
 let engineConfigsCache: { at: number; key: string; snap: EngineConfigsSnapshot } | null = null;
 let engineConfigsLoading: Promise<EngineConfigsSnapshot> | null = null;
 let engineConfigsLoadingKey = '';
+/** 缓存代数：升级尝试后作废时 ++，作废前发出的读取不得再写回（哪怕它后来才落定）。 */
+let engineConfigsGen = 0;
 const ENGINE_CONFIGS_CACHE_TTL = 10_000;
+
+/**
+ * 作废 engineConfigs 快照缓存 —— **连在途读取一起去重**。
+ *
+ * 只把 `engineConfigsCache` 置 null 不够：升级期间可能已有一个非 force 的读取挂在
+ * `engineConfigsLoading` 上（替换窗口里探到「未安装」），升级收尾后的首屏会 join
+ * 到它并拿到瞬态快照。故同时清在途账本并用代数拒绝迟到的写回。
+ */
+function invalidateEngineConfigsSnapshot(): void {
+  engineConfigsGen++;
+  engineConfigsCache = null;
+  engineConfigsLoading = null;
+  engineConfigsLoadingKey = '';
+}
 
 /** 快照 → 单引擎版本读数（engineCliUpdate 的 readCurrent 用）。
  *  与渲染层 statusOf / rpcHandler.availabilityFromSnap 同源口径：kimi/codex 的
@@ -118,18 +134,19 @@ function readEngineConfigsCached(
   ) {
     return Promise.resolve(engineConfigsCache.snap);
   }
-  // 非 force 的并发请求汇合到同一次读取；force（设置页「刷新」）始终新读。
-  if (!force && engineConfigsLoading && engineConfigsLoadingKey === key) {
+  // 并发读取（含 force）汇合到同一次在途读取；force 只绕过上面的 10s 结果缓存。
+  // 升级收尾的 invalidate 会清掉在途账本，所以这里 join 到的必是作废后新起的读取。
+  if (engineConfigsLoading && engineConfigsLoadingKey === key) {
     return engineConfigsLoading;
   }
+  const gen = engineConfigsGen;
   const loaded = readEngineConfigs(opts).then((snap) => {
-    engineConfigsCache = { at: Date.now(), key, snap };
+    // 读取期间被作废（升级收尾）→ 结果只回给调用方，不得写回缓存。
+    if (gen === engineConfigsGen) engineConfigsCache = { at: Date.now(), key, snap };
     return snap;
   });
-  if (!force) {
-    engineConfigsLoading = loaded;
-    engineConfigsLoadingKey = key;
-  }
+  engineConfigsLoading = loaded;
+  engineConfigsLoadingKey = key;
   return loaded.finally(() => {
     if (engineConfigsLoading === loaded) {
       engineConfigsLoading = null;
@@ -176,9 +193,12 @@ export function registerIpc(
    *  它们不改黑名单，跳过副作用是**正确**行为（且此刻 `settings.get()` 已返回 next，
    *  也补不回 before）。 */
   broadcastSettings?: (next: AppSettings, before?: AppSettings) => void,
-  /** 排队引擎 CLI 升级的终态出口（推渲染层）：排队期用户可能已离开设置页，
-   *  结果必须主动告知而不是等他回来重拉。由 index.ts 注入（mainWindow 归它持有）。 */
+  /** 引擎 CLI 升级终态出口（推渲染层）：直接升级与排队收口共用同一出口。
+   *  升级期间用户可能已切走设置页（组件重挂载），结果必须主动告知而不是
+   *  等它回来重拉，否则新实例会永远停在「升级中」。由 index.ts 注入。 */
   onEngineCliUpdateOutcome?: (outcome: EngineCliUpdateResult) => void,
+  /** 升级实时进度出口（推渲染层）：阶段 / 字节 / 速度 / ETA。 */
+  onEngineCliUpdateProgress?: (progress: EngineCliUpdateProgress) => void,
 ): void {
   // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
   if (webBrowser) registerWebBrowserIpc(webBrowser, (id) => sessions.cwdOf(id) ?? '');
@@ -603,7 +623,9 @@ export function registerIpc(
   // 两条缓存的 TTL 差异是刻意的：版本读数要跟手，registry 查询是外网动作。
   handle(IPC.engineCliVersionsGet, async (_e, force?: boolean) => {
     const s = settings.get();
-    const snap = await readEngineConfigsCached(false, {
+    // force = 显式「检查更新」/ 升级终态后的重拉：必须绕过 10s 快照与在途读取，
+    // 否则会 join 到升级替换窗口里发起的旧读取，把瞬态「未安装」再端回来。
+    const snap = await readEngineConfigsCached(!!force, {
       claudeCliPath: s.claudeCliPath ?? '',
       dshCliPath: s.dshCliPath,
       dshSourceDir: s.dshSourceDir,
@@ -621,11 +643,15 @@ export function registerIpc(
       },
       !!force,
     );
-    return { versions, updating: engineCliUpdateRunning(), queued: engineCliUpdateQueued() };
+    return {
+      versions,
+      updating: engineCliUpdateRunning(),
+      queued: engineCliUpdateQueued(),
+    };
   });
   // 一键升级：忙闸（在跑的引擎**入队等空闲**）+ 停引擎 + 锚定 npm 安装 + 版本校验。
-  // 成功后作废两条版本探测缓存（cliVersionProbe 全量 + codex/kimi 的 versionCache）
-  // 并让 engineConfigs 的 10s 快照缓存失效 —— 否则「升级成功但版本号不变」。
+  // 版本探测缓存的作废在 core 的回读校验前完成（契约 336）；这里只负责让
+  // engineConfigs 的 10s 快照失效（含在途读取），否则升级结束后的首屏会读到旧值。
   const cliUpdateDeps = {
     gate: {
       busySessions: (e: EngineId) => sessions.engineCliUpdateBlockers(e),
@@ -646,8 +672,8 @@ export function registerIpc(
   // 引擎回到空闲 → 收口排队中的升级（与子代理账本同一批钩子：判据同为「能否停引擎进程」）。
   sessions.onEngineIdleForCliUpdate = (engine) => {
     void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
-      // 升级可能刚替换了包文件：让设置页下次读取拿到新版本。
-      engineConfigsCache = null;
+      // 升级可能刚替换了包文件：让设置页下次读取拿到新版本（含作废在途读取）。
+      invalidateEngineConfigsSnapshot();
     });
   };
   // 安全网：排队收口主要靠事件钩子（会话转 idle / 后台账本归零），但「挡住升级」
@@ -658,30 +684,29 @@ export function registerIpc(
   cliUpdateQueueSweep = setInterval(() => {
     for (const engine of engineCliUpdateQueued()) {
       void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
-        engineConfigsCache = null;
+        invalidateEngineConfigsSnapshot();
       });
     }
   }, 30_000);
   cliUpdateQueueSweep.unref?.();
-  // 排队升级的终态告知：用户点下按钮后可能已离开设置页，结果必须主动推。
-  // 推送出口由 index.ts 注入（mainWindow 归它持有）—— 这里只负责清缓存。
+  // 升级状态告知：用户点下按钮后可能已离开设置页，结果必须主动推。
+  // 推送出口由 index.ts 注入（mainWindow 归它持有）—— 这里只负责先让快照失效。
+  // 版本探测缓存的作废在 core 里（成功：回读校验前；失败：finally），此处不重复清。
   setEngineCliUpdateOutcomeListener((outcome) => {
-    if (outcome.ok) {
-      invalidateEngineConfigVersionCache();
-      engineConfigsCache = null;
-    }
+    invalidateEngineConfigsSnapshot();
     onEngineCliUpdateOutcome?.(outcome);
   });
   handle(IPC.engineCliUpdate, async (_e, engine: EngineId) => {
     const result = await runEngineCliUpdate(engine, settings.get(), cliUpdateDeps);
-    if (result.ok) {
-      invalidateEngineConfigVersionCache();
-      engineConfigsCache = null;
-    }
+    // 升级尝试**无论成败**都可能动过包文件：engineConfigs 的 10s 快照必须失效，
+    // 否则升级结束后的首屏仍可能读到替换窗口里的「未安装 / 无法自动升级」。
+    invalidateEngineConfigsSnapshot();
     return result;
   });
-  // 取消排队（用户在 UI 上反悔）。
-  handle(IPC.engineCliUpdateCancel, (_e, engine: EngineId) => cancelQueuedEngineCliUpdate(engine));
+  // 升级进度（阶段 / 字节 / 速度 / ETA）：主进程节流后推，渲染层只做展示。
+  setEngineCliUpdateProgressListener((progress) => onEngineCliUpdateProgress?.(progress));
+  // 取消：排队项直接撤销；正在跑的直接中止（直连下载保留分片，更新器杀进程）。
+  handle(IPC.engineCliUpdateCancel, (_e, engine: EngineId) => cancelEngineCliUpdate(engine));
   // 引擎兼容性审计快照（设置页诊断卡首次打开时拉取；增量走推送）。
   handle(IPC.compatAuditGet, () => compatAudit.snapshot());
   // opencode 模型目录 — 主进程代理 /config/providers（renderer 不直连

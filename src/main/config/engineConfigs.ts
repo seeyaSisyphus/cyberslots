@@ -47,12 +47,15 @@ type Json = Record<string, unknown>;
 const versionCache = new Map<string, { value?: string; failedAt?: number }>();
 const versionProbes = new Map<string, Promise<string | undefined>>();
 const VERSION_FAIL_TTL = 300_000;
+/** 作废代数：作废前发出的在途探测不得再把结果写回（替换窗口的失败读数）。 */
+let versionGeneration = 0;
 
 /** 作废 codex/kimi 的版本缓存 —— **引擎 CLI 升级成功后必须调用**。
  *  本模块的 `versionCache` 与 `cliVersionProbe` 一样是「成功后永久缓存」，
  *  不作废就会出现「升级成功但设置页版本号永远不变」（cc-switch #4701 的原始 bug）。
  *  两条探测路径（npm 快路径 / `--version` 兜底）共用本缓存，故一次 clear 即覆盖。 */
 export function invalidateEngineConfigVersionCache(): void {
+  versionGeneration++;
   versionCache.clear();
   versionProbes.clear();
 }
@@ -66,9 +69,10 @@ function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
   const cached = versionCache.get(key);
   if (cached?.value) return cached.value;
   if (cached?.failedAt && Date.now() - cached.failedAt < VERSION_FAIL_TTL) return undefined;
+  const gen = versionGeneration;
   const pkg = key === 'codex' ? npmPkgVersion('@openai', 'codex') : npmPkgVersion('@moonshot-ai', 'kimi-code');
   if (pkg) {
-    versionCache.set(key, { value: pkg });
+    if (gen === versionGeneration) versionCache.set(key, { value: pkg });
     return pkg;
   }
   try {
@@ -84,13 +88,13 @@ function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
     // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1` — 抠第一个版本号。
     const m = (res.stdout ?? '').trim().match(/(\d+\.\d+\.\d+)/);
     if (m) {
-      versionCache.set(key, { value: m[1] });
+      if (gen === versionGeneration) versionCache.set(key, { value: m[1] });
       return m[1];
     }
   } catch {
     /* 探测失败 — 落失败缓存 */
   }
-  versionCache.set(key, { failedAt: Date.now() });
+  if (gen === versionGeneration) versionCache.set(key, { failedAt: Date.now() });
   return undefined;
 }
 
@@ -101,10 +105,11 @@ function probeCliVersionAsync(key: 'codex' | 'kimi'): Promise<string | undefined
   if (cached?.failedAt && Date.now() - cached.failedAt < VERSION_FAIL_TTL) return Promise.resolve(undefined);
   const inflight = versionProbes.get(key);
   if (inflight) return inflight;
+  const gen = versionGeneration;
   const probe = (async () => {
     const pkg = key === 'codex' ? npmPkgVersion('@openai', 'codex') : npmPkgVersion('@moonshot-ai', 'kimi-code');
     if (pkg) {
-      versionCache.set(key, { value: pkg });
+      if (gen === versionGeneration) versionCache.set(key, { value: pkg });
       return pkg;
     }
     try {
@@ -114,16 +119,16 @@ function probeCliVersionAsync(key: 'codex' | 'kimi'): Promise<string | undefined
       // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1` — 抠第一个版本号。
       const m = res.stdout.trim().match(/(\d+\.\d+\.\d+)/);
       if (m) {
-        versionCache.set(key, { value: m[1] });
+        if (gen === versionGeneration) versionCache.set(key, { value: m[1] });
         return m[1];
       }
     } catch {
       /* 探测失败 — 落失败缓存 */
     }
-    versionCache.set(key, { failedAt: Date.now() });
+    if (gen === versionGeneration) versionCache.set(key, { failedAt: Date.now() });
     return undefined;
   })().finally(() => {
-    versionProbes.delete(key);
+    if (versionProbes.get(key) === probe) versionProbes.delete(key);
   });
   versionProbes.set(key, probe);
   return probe;
