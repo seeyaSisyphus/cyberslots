@@ -31,8 +31,14 @@ import {
   TurnStats,
   WorkedForRow,
 } from './TurnParts';
-import { buildStream, foldFinishedTurns, type FoldFinishedTurnsOptions, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { renderItemEqual, streamItemKey } from '@shared/streamItems';
 import type { RemoteSelectionRef } from '../rpc/protocol';
+
+// 纯管线逻辑（buildRenderItems / streamItemKey / 两个比较器）的唯一真源在
+// @shared/streamItems（双端共用）；这里保留同名导出维持公开面（契约 202）。
+// `renderItemKey` 刻意留在端内：手机端前缀 `worked:` 与桌面 `w-` 不同。
+export { buildRenderItems, renderItemEqual, streamItemEqual, streamItemKey } from '@shared/streamItems';
 
 /** 单项渲染上下文：可选项缺省时组件各自退化为只读/默认态。 */
 export interface StreamRenderContext {
@@ -69,39 +75,6 @@ export interface StreamRenderContext {
    *  false** —— 提问/回答是用户要连读的正文，不能因为长就加一次点击；阈值与折叠件见
    *  TurnParts 的 LongBodyMd（双端同阈值同口径）。 */
   foldLongBody?: boolean;
-}
-
-/** 消息 -> 渲染项（含回合折叠）。hideTurnStats 只影响最终列表，折叠边界照旧。 */
-export function buildRenderItems(
-  messages: RemoteMessage[],
-  opts?: {
-    hideTurnStats?: boolean;
-    taskRunSettled?: boolean;
-    goalActive?: boolean;
-    retryPending?: boolean;
-    allowTaskRunFold?: boolean;
-  },
-): RenderItem[] {
-  const foldOptions: FoldFinishedTurnsOptions = {
-    taskRunSettled: opts?.taskRunSettled,
-    goalActive: opts?.goalActive,
-    retryPending: opts?.retryPending,
-    allowTaskRunFold: opts?.allowTaskRunFold,
-  };
-  const items = foldFinishedTurns(buildStream(messages), messages, foldOptions);
-  if (!opts?.hideTurnStats) return items;
-  // 外层任务 Worked for 的 items 里也可能含 turn_end；hideTurnStats 必须递归，
-  // 否则赛马/只读流展开外层时仍会看到统计行。
-  const strip = (list: RenderItem[]): RenderItem[] =>
-    list
-      .filter((it) => !(it.type === 'msg' && it.msg.kind === 'turn_end'))
-      .map((it) => (it.type === 'worked' ? { ...it, items: strip(it.items) } : it));
-  return strip(items);
-}
-
-/** 单条流项稳定 key（RenderItem 用 messageWindow.renderItemKey，Worked 内层用本函数）。 */
-export function streamItemKey(it: StreamItem): string {
-  return it.type === 'tools' ? it.id : it.msg.id;
 }
 
 /** 递归渲染项稳定 key：外层任务 Worked for 用其 key，内层再按流项口径。 */
@@ -152,43 +125,6 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
       foldLongBody={ctx.foldLongBody}
     />
   );
-}
-
-/** 两个流项是否可视为同一渲染结果（**按身份比较**，不按内容比较）。
- *
- *  身份语义的真源是 @shared/turnFold：`buildStream` 直接复用原消息对象、
- *  工具组逐条 push 原条目，`foldFinishedTurns` 对未折叠项直接复用流项 ——
- *  所以「消息对象没换」⇔「这一项的内容没变」。渲染项包装对象（`{type:'msg'}` /
- *  `{type:'tools'}`）每次 build 都是新的，故只比 msg / entries 的身份。
- *
- *  比较器一律**有疑就判不等**（宁可多渲染一次，也不留过期 UI）。
- *  改本函数前先读 `mobile/src/components/StreamItems.memo.test.tsx`：它锁死了
- *  「同批消息重建 items → 子项不重渲染」「只有尾部流式项换新对象 → 只它重渲染」。 */
-export function streamItemEqual(a: StreamItem, b: StreamItem): boolean {
-  if (a.type !== b.type) return false;
-  if (a.type === 'msg') return b.type === 'msg' && a.msg === b.msg;
-  if (b.type !== 'tools') return false;
-  if (a.id !== b.id || a.entries.length !== b.entries.length) return false;
-  for (let i = 0; i < a.entries.length; i++) {
-    if (a.entries[i] !== b.entries[i]) return false;
-  }
-  return true;
-}
-
-/** 渲染项是否可跳过重渲染：worked 折叠行额外比 key / 耗时 / 内层逐项身份。 */
-export function renderItemEqual(a: RenderItem, b: RenderItem): boolean {
-  if (a.type !== b.type) return false;
-  if (a.type === 'worked') {
-    if (b.type !== 'worked') return false;
-    if (a.key !== b.key || a.durationMs !== b.durationMs || a.items.length !== b.items.length) return false;
-    for (let i = 0; i < a.items.length; i++) {
-      // 外层任务 Worked for 的 items 可再含内层 Worked for —— 必须递归比，
-      // 否则每次重建都会让已收口的整条任务链 memo 失效。
-      if (!renderItemEqual(a.items[i]!, b.items[i]!)) return false;
-    }
-    return true;
-  }
-  return streamItemEqual(a, b as StreamItem);
 }
 
 /** 渲染项渲染：worked 折叠行走 WorkedForRow，其余透传流项。

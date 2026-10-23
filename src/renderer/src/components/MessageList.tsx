@@ -29,9 +29,7 @@ import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
 import { IconButton } from './IconButton';
 import {
-  buildStream,
   collapseSnapshotRuns,
-  foldFinishedTurns,
   shouldShowWorkingTail,
   toolLabel,
   type CollapsedRow,
@@ -39,6 +37,7 @@ import {
   type RenderItemOf,
   type StreamItemOf,
 } from '@shared/turnFold';
+import { buildRenderItems } from '@shared/streamItems';
 import {
   activityCategoryOf,
   activityLeadKind,
@@ -155,7 +154,7 @@ function MessageList({
     !dispatching &&
     !(bgPending && bgPending.alive + bgPending.pending > 0);
   const items = useMemo(
-    () => foldFinishedTurns(buildStream(messages), messages, { taskRunSettled, goalActive, retryPending }),
+    () => buildRenderItems(messages, { taskRunSettled, goalActive, retryPending }),
     [messages, taskRunSettled, goalActive, retryPending],
   );
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
