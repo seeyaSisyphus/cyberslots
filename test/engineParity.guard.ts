@@ -725,7 +725,7 @@ export const RENDER_WINDOW_CONSUMERS: readonly RenderWindowConsumer[] = [
   { file: 'src/renderer/src/components/stream/TranscriptItem.tsx', names: ['isLongSubagentBody'] },
   // 手机：窗口封装的步长别名、长正文折叠的判定口径、结果摘要复合判据。
   { file: 'mobile/src/components/TailWindow.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW'] },
-  { file: 'mobile/src/components/TurnParts.tsx', names: ['isLongSubagentBody', 'isSummaryRedundantByTranscript'] },
+  { file: 'mobile/src/components/TurnParts.tsx', names: ['isLongSubagentBody', 'shouldRenderSubagentResult'] },
   { file: 'mobile/src/components/SubagentTranscript.tsx', names: ['shouldRenderSubagentResult'] },
 ];
 

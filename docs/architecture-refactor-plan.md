@@ -1261,10 +1261,11 @@ npx vitest run src/shared --coverage
 | S16 | `WorkflowCard` 搬出 MessageItem（组件层） | `a0ab0a54` |
 | S17 | 跨端语义 parity + 全量验收 | `f22f3ab7` |
 | 审核修复 | engineParity 接线 + AgentOrbitRing 变体 + 守卫收窄 | `ec79d504` |
+| R18 | `UserBubble` / `MdCode` 抽为 `stream/leaves/*`（彻底破环） | `a1108849` |
 
 ### 10.2 量化结果
 
-- `MessageItem.tsx`：3386 行 → 2193 行（-35.2%）；`SubagentTranscript.tsx`：772 行 → 320 行（-58.5%）；`mobile/TurnParts.tsx`：3630 行 → 3442 行（-5.2%）。
+- `MessageItem.tsx`：3386 行 → 1632 行（-51.8%）；`SubagentTranscript.tsx`：772 行 → 321 行（-58.4%）；`mobile/TurnParts.tsx`：3630 行 → 3442 行（-5.2%）。
 - 新增 shared-ui 共享件 5 个（RowIconSlot / AgentOrbitRing / ThinkingRevealWindow / SubagentStatsView / SubagentResultSectionView），全部有 colocated 测试，`src/shared-ui` statements 覆盖率 100%。
 - 14 个锚点测试：224 条，220 通过 / 4 条 known-red（与基线同名，无新增）。
 - `tsc` 双端 0 错误；`check-reuse` 绿；`engineParity` 23/23 绿；`arch-budget` 23 条 vs 基线 25 条（0 新增，2 条消失）。
@@ -1272,7 +1273,7 @@ npx vitest run src/shared --coverage
 ### 10.3 已知债 / 未完成
 
 1. ~~契约 305 四方冲突~~ **已解决（2026-10-23）**：按 2026-10-07 用户截图裁决统一为「三线同轴 0 起排」——源码删除 `pl-[22px]`、`WorkedRow.padStart` 移除、`docs/agents/engine.md` 契约 305 改写并 `agents-md sync`；4 条 known-red 全部转绿（33/33）。
-2. `MessageItem ↔ SubagentTranscript` ESM 环：`UserBubble` / `MdCode` 抽取为 `stream/leaves/*`（见本轮修复提交）。
+2. ~~`MessageItem ↔ SubagentTranscript` ESM 环~~ **已解决（2026-10-23，R18 `a1108849`）**：`UserBubble` / `MdCode` 抽为 `stream/leaves/*`，`SubagentTranscript` 零 `./MessageItem` 依赖；MessageItem 降至 1632 行。
 3. `arch-budget` 基线未收紧（工具拒绝整次更新，因仓库既有 25 条他人违规）；MessageItem 当前 490/552/113407 仍按旧基线 680/776/181746 记账，棘轮留回涨空间。
 4. A5 `ThinkingBlockView`：**决定保留端内分叉**（默认展开策略 / chevron 可见性 / 时长格式 / 字号 / 触觉 5 项行为差异），不做共享；按设计 §4.2 的「非逐字同构」登记理由，避免为共用而共用。
 5. ~~卡面结果摘要门控内联~~ **已解决（2026-10-23）**：`MessageItem` / `TurnParts` 卡面统一调用 `shouldRenderSubagentResult`，删除 `receiptRowHidden` / `summaryRedundant` 内联组合。
