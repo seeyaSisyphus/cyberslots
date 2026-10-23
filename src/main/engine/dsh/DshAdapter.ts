@@ -83,6 +83,7 @@ import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { BackgroundLedger } from '../backgroundLedger';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { dshHome } from './resolveDsh';
+import { probeDshSession } from './dshSessionProbe';
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
@@ -103,7 +104,6 @@ import {
   parseCommandExecution,
   parseCommandList,
   parseBundleList,
-  parseProjectionsResult,
   parseSessionCreated,
   parseSessionForked,
   parseSessionProjections,
@@ -2958,27 +2958,22 @@ export class DshAdapter implements EngineAdapter {
     if (!conn) {
       throw new Error(L('dsh 未连接，无法确认会话状态；本次未新建会话', 'dsh is not connected, so the session state cannot be verified; no session was created'));
     }
-    let call: Awaited<ReturnType<typeof dshRpc>>;
-    try {
-      call = await dshRpc(conn, SESSION_PROJECTIONS_ENDPOINT, sessionProjectionsArgs(sessionId), DSH_CONTROL_TIMEOUT_MS);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      compatAudit.record('dsh', 'rejected-method', 'session/projections(existence)', detail);
-      throw new Error(L(`dsh 会话状态探测失败：${detail}；为避免误建新会话，本次未继续`, `dsh session lookup failed: ${detail}; no new session was created to avoid losing context`));
+    // 探针 + 存量砖化自愈 + 重试 + 恢复备份是一条完整事务（见 dshSessionProbe）。
+    const result = await probeDshSession({
+      conn,
+      sessionId,
+      home: this.opts.dshHome ?? dshHome(),
+      cwd: this.opts.cwd,
+      timeoutMs: DSH_CONTROL_TIMEOUT_MS,
+    });
+    if (result.kind === 'exists') return true;
+    if (result.kind === 'missing') return false;
+    if (result.kind === 'malformed') {
+      compatAudit.record('dsh', 'parse-error', 'session/projections(existence):value', result.value);
+    } else {
+      compatAudit.record('dsh', 'rejected-method', 'session/projections(existence)', result.detail);
     }
-    if (!call.ok) {
-      const detail = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      compatAudit.record('dsh', 'rejected-method', 'session/projections(existence)', detail);
-      throw new Error(L(`dsh 会话状态探测失败：${detail}；为避免误建新会话，本次未继续`, `dsh session lookup failed: ${detail}; no new session was created to avoid losing context`));
-    }
-    // 明确不存在。
-    if (call.value === null) return false;
-    // 存在性响应的形状漂移也必须报错，不能按 true/false 猜。
-    if (parseProjectionsResult(call.value) === null) {
-      compatAudit.record('dsh', 'parse-error', 'session/projections(existence):value', call.value);
-      throw new Error(L('dsh 会话状态探测返回了无法识别的载荷；为避免误建新会话，本次未继续', 'dsh session lookup returned an unrecognized payload; no new session was created to avoid losing context'));
-    }
-    return true;
+    throw new Error(result.message);
   }
 
   /**
