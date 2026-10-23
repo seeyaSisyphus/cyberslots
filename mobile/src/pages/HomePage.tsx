@@ -21,7 +21,7 @@ import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotic
 import { engineLabel, type EngineId } from '@shared/types';
 import { SwipeRail } from '../components/SwipeRail';
 import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceStatusPill';
-import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
+import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { PlanetOrbit } from '../components/PlanetOrbit';
@@ -109,6 +109,7 @@ function stageLabelForRace(
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
+const HIDE_EMPTY_GROUPS_STORAGE_KEY = 'cs.mobile.home.hideEmptyGroups';
 
 const PINNED_GROUP_KEY = '__pinned__';
 function readStoredSort(): SessionSortKey {
@@ -139,6 +140,23 @@ function writeStoredSort(key: SessionSortKey): void {
 function writeStoredGroup(value: boolean): void {
   try {
     localStorage.setItem(GROUP_STORAGE_KEY, value ? '1' : '0');
+  } catch {
+    /* 隐私模式等不可写场景静默忽略 */
+  }
+}
+
+/** 「隐藏无对话的工作区与项目」默认开启：显式存 '0' 才显示空组。 */
+function readStoredHideEmptyGroups(): boolean {
+  try {
+    return localStorage.getItem(HIDE_EMPTY_GROUPS_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function writeStoredHideEmptyGroups(value: boolean): void {
+  try {
+    localStorage.setItem(HIDE_EMPTY_GROUPS_STORAGE_KEY, value ? '1' : '0');
   } catch {
     /* 隐私模式等不可写场景静默忽略 */
   }
@@ -176,10 +194,13 @@ function groupSessions(
   workspaces: ReadonlyArray<WorkspaceRef>,
   sortKey: SessionSortKey,
   chatLabel = '聊天',
+  /** 传全量会话宇宙 = 补齐空组（开关关闭时）；缺省只显示有可见会话的组。 */
+  emptyUniverse?: ReadonlyArray<SessionSummary>,
 ): ProjectGroup<SessionSummary>[] {
-  const result = groupSessionsByProject(sorted, workspaces, chatLabel);
+  let result = groupSessionsByProject(sorted, workspaces, chatLabel);
+  if (emptyUniverse) result = appendEmptyPositionGroups(result, emptyUniverse, workspaces);
   if (sortKey === 'title') {
-    result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
+    result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || (b.sessions[0]?.updatedAt ?? 0) - (a.sessions[0]?.updatedAt ?? 0));
   }
   return result;
 }
@@ -1068,6 +1089,7 @@ export default function HomePage(): JSX.Element {
   // 初始值从 localStorage 恢复，用户选择后写回，下次进入首页保持同一视图偏好。
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [sortKey, setSortKey] = useState<SessionSortKey>(readStoredSort);
+  const [hideEmptyGroups, setHideEmptyGroups] = useState<boolean>(readStoredHideEmptyGroups);
   const [sortOpen, setSortOpen] = useState(false);
   // 「仅看待合流」开关：内存级 remoteStore 持有 —— 进会话页再回来（组件卸载重挂）
   // 开关与快照都不丢；应用退出即消失（用户决策：不持久化）。
@@ -1107,6 +1129,9 @@ export default function HomePage(): JSX.Element {
   useEffect(() => {
     writeStoredGroup(groupByProject);
   }, [groupByProject]);
+  useEffect(() => {
+    writeStoredHideEmptyGroups(hideEmptyGroups);
+  }, [hideEmptyGroups]);
   useEffect(() => {
     writeStoredCollapsed(collapsedGroups);
   }, [collapsedGroups]);
@@ -1512,7 +1537,19 @@ export default function HomePage(): JSX.Element {
   // 置顶对话独立成首页顶部区块，不参与项目/聊天分组。
   const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
   const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
-  const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, workspaces, sortKey, isZh ? '聊天' : 'Chats') : []), [regularSessions, workspaces, groupByProject, sortKey, isZh]);
+  const groups = useMemo(
+    () =>
+      groupByProject
+        ? groupSessions(
+            regularSessions,
+            workspaces,
+            sortKey,
+            isZh ? '聊天' : 'Chats',
+            hideEmptyGroups ? undefined : treeUniverse,
+          )
+        : [],
+    [regularSessions, workspaces, groupByProject, sortKey, isZh, hideEmptyGroups, treeUniverse],
+  );
   // 工作区设置窗的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
   // 组（`groups` 由非置顶会话构成，置顶成员会被漏掉）。
   const wsSessions = useMemo(() => {
@@ -1586,8 +1623,8 @@ export default function HomePage(): JSX.Element {
       </p>
     </div>
   );
-  // 非默认排序、切到平铺或开启「仅看待合流」视为“筛选已生效”，筛选图标高亮。
-  const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly;
+  // 非默认排序、切到平铺、关闭隐藏空组或开启仅看待合流视为筛选生效。
+  const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly || !hideEmptyGroups;
   const [manualRefreshing, setManualRefreshing] = useState(false);
   /** 手动刷新：loading 持续到对账真实成功/失败才结束 —— 断线时先强制重连并
    *  等连接就绪（上限 15s）再拉数据，杜绝「只转一下就停」的假刷新。 */
@@ -2430,6 +2467,22 @@ export default function HomePage(): JSX.Element {
             平铺
           </button>
         </div>
+        {/* 视图修饰项：紧贴分组分段器下方；平铺视图无组可隐藏，置灰但保留状态。 */}
+        <button
+          type="button"
+          onClick={() => setHideEmptyGroups(!hideEmptyGroups)}
+          aria-pressed={hideEmptyGroups}
+          disabled={!groupByProject}
+          className="mt-1.5 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:scale-[0.98]"
+          style={{
+            background: groupByProject && hideEmptyGroups ? 'var(--accent-soft)' : 'transparent',
+            color: groupByProject && hideEmptyGroups ? 'var(--accent)' : 'var(--ink)',
+            opacity: groupByProject ? 1 : 0.4,
+          }}
+        >
+          <span className="min-w-0 flex-1">{t('hideEmptyGroups')}</span>
+          {groupByProject && hideEmptyGroups && <Ic name="check" size={14} />}
+        </button>
         <div className="mb-1 mt-3 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
           {t('filterMerge')}
         </div>

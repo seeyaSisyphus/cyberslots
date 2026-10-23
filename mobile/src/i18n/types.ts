@@ -122,6 +122,7 @@ export interface MobileTranslations {
   sortUnread: string;
   filterMerge: string;
   pendingMergeOnly: string;
+  hideEmptyGroups: string;
   pin: string;
   unpin: string;
   pinnedChats: string;

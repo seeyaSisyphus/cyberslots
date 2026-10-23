@@ -108,6 +108,8 @@ export const zh = {
   unreadOnly: "仅未读",
   filterMerge: "合流",
   pendingMergeOnly: "仅看待合流",
+  filterView: "视图",
+  hideEmptyGroups: "隐藏无对话的工作区与项目",
   statusRunning: "运行中",
   statusBgRunning: "后台运行中",
   // 后台任务完成公告（会话流左对齐小字；同轮多条在 1.2s 窗口内合并成一条）。
@@ -373,6 +375,8 @@ export const en: Record<keyof typeof zh, string> = {
   unreadOnly: "Unread only",
   filterMerge: "Merge",
   pendingMergeOnly: "Pending merge only",
+  filterView: "View",
+  hideEmptyGroups: "Hide workspaces & projects without chats",
   statusRunning: "Running",
   statusBgRunning: "In background",
   // Background-task completion notice (quiet left-aligned line in the transcript;

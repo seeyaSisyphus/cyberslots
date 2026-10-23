@@ -121,6 +121,7 @@ export const zh: MobileTranslations = {
   sortUnread: '未读优先',
   filterMerge: '合流',
   pendingMergeOnly: '仅看待合流',
+  hideEmptyGroups: '隐藏无对话的工作区与项目',
   pin: '置顶对话',
   unpin: '取消置顶',
   pinnedChats: '置顶对话',

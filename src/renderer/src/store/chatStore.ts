@@ -108,9 +108,11 @@ export interface SidebarFilter {
   /** 仅看待合流：只留有待合流提交/未提交改动/冲突解决中的 worktree 隔离会话
    *  （数据源 worktreePending 汇总表，见 refreshWorktreePending 的事件驱动时机）。 */
   pendingMergeOnly: boolean;
+  /** 隐藏无对话的工作区/项目分组（默认开启；纯视图偏好，不改变分组数据本身）。 */
+  hideEmptyGroups: boolean;
 }
 
-export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', unreadOnly: false, pendingMergeOnly: false };
+export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', unreadOnly: false, pendingMergeOnly: false, hideEmptyGroups: true };
 
 // 排队消息类型已上移到 @shared/types（preload/main IPC 共用），此处 re-export 保持旧 import 兼容。
 export type { QueuedMessage };
@@ -982,6 +984,15 @@ const COLLAPSED_WORKSPACES_KEY = 'cs.collapsedWorkspaces';
 const COLLAPSED_PROJECTS_KEY = 'cs.collapsedProjects';
 const WS_COLLAPSED_KEY = 'cs.wsCollapsed';
 const PROJ_COLLAPSED_KEY = 'cs.projCollapsed';
+/** 侧栏「隐藏无对话分组」偏好：默认开启，显式存 '0' 才关闭。 */
+export const HIDE_EMPTY_GROUPS_STORAGE_KEY = 'cs.sidebar.hideEmptyGroups';
+function readHideEmptyGroups(): boolean {
+  try {
+    return localStorage.getItem(HIDE_EMPTY_GROUPS_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
 
 function readJsonMap<T>(key: string): Record<string, T> {
   try {
@@ -1557,7 +1568,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   lastActivity: {},
   cronTasks: [],
   cronRuns: [],
-  filter: DEFAULT_FILTER,
+  filter: { ...DEFAULT_FILTER, hideEmptyGroups: readHideEmptyGroups() },
   worktreePending: {},
   worktreeDirtyNonce: 0,
   goals: {},

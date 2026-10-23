@@ -94,3 +94,54 @@ export function groupSessionsByProject<
     sessions: g.sessions,
   }));
 }
+
+/** 分组视图「显示无对话分组」时补齐空组：设置里的每个命名工作区、以及全量
+ *  会话宇宙里出现过的项目目录都会得到 `sessions: []` 的位置组。默认开关开启
+ *  时不要调用 —— 首页保持只渲染有可见会话的组，避免空组抢视线。 */
+export function appendEmptyPositionGroups<
+  T extends Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource' | 'workspaceId'> & {
+    pinned?: boolean;
+    updatedAt?: number;
+  }
+>(
+  groups: ProjectGroup<T>[],
+  allSessions: ReadonlyArray<T>,
+  workspaces: ReadonlyArray<WorkspaceRef>,
+): ProjectGroup<T>[] {
+  const out = groups.slice();
+  const existing = new Set(out.map((g) => g.key));
+  // 命名工作区实体即使没有任何会话也保留位置组（与会话无关的实体本身仍是用户资产）。
+  for (const ws of workspaces) {
+    const key = `ws:${ws.id}`;
+    if (existing.has(key)) continue;
+    out.push({
+      key,
+      kind: 'workspace',
+      workspaceId: ws.id,
+      label: ws.name,
+      folderCount: ws.folderCount,
+      sessions: [],
+    });
+    existing.add(key);
+  }
+  // 项目组从全量会话宇宙（含已归档）反推：项目曾经存在过就保留组头，
+  // 与桌面 Sidebar 的「空项目组常驻」口径一致；置顶成员不单独撑组。
+  const wsIds = new Set(workspaces.map((w) => w.id));
+  const seeds = new Map<string, { raw: string; latest: number }>();
+  for (const s of allSessions) {
+    if (s.chatMode !== 'work' || s.pinned) continue;
+    if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
+    const raw = projectRawKey(s);
+    if (!raw) continue;
+    const key = pathKey(raw);
+    if (existing.has(key)) continue;
+    const latest = s.updatedAt ?? 0;
+    const hit = seeds.get(key);
+    if (hit) hit.latest = Math.max(hit.latest, latest);
+    else seeds.set(key, { raw, latest });
+  }
+  for (const [key, seed] of [...seeds.entries()].sort((a, b) => b[1].latest - a[1].latest)) {
+    out.push({ key, kind: 'project', cwd: seed.raw, label: baseName(seed.raw), sessions: [] });
+  }
+  return out;
+}

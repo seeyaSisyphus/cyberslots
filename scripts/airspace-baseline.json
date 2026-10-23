@@ -146,7 +146,7 @@
       "reviewBy": "2026-11-20"
     },
     {
-      "signature": "src/renderer/src/components/Sidebar.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <di#11987e8e36",
+      "signature": "src/renderer/src/components/Sidebar.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <di#dfb2f12533",
       "file": "src/renderer/src/components/Sidebar.tsx",
       "rule": "B",
       "count": 1,

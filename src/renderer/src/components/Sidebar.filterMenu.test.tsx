@@ -55,7 +55,20 @@ describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
     expect(menuInBody!.textContent).toContain('更新时间');
     expect(menuInBody!.textContent).toContain('创建时间');
     expect(menuInBody!.textContent).toContain('运行中');
+    expect(menuInBody!.textContent).toContain('隐藏无对话的工作区与项目');
     expect(menuInBody!.textContent).toContain('重置');
+
+    // 默认开启；点击后关闭，且落盘为显式 '0'
+    const hideEmpty = Array.from(menuInBody!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('隐藏无对话的工作区与项目'),
+    );
+    expect(hideEmpty).toBeDefined();
+    expect(useChatStore.getState().filter.hideEmptyGroups).toBe(true);
+    await act(async () => {
+      hideEmpty!.click();
+    });
+    expect(useChatStore.getState().filter.hideEmptyGroups).toBe(false);
+    expect(localStorage.getItem('cs.sidebar.hideEmptyGroups')).toBe('0');
 
     // 点击重置应恢复 DEFAULT_FILTER
     const resetBtn = Array.from(menuInBody!.querySelectorAll('button')).find((b) => b.textContent?.includes('重置'));

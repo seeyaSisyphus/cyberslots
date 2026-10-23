@@ -115,6 +115,7 @@ export function groupSessionsByProject<T extends Pick<SessionSummary, 'chatMode'
 - 彻底移除 `HomePage.tsx` 与 `ArchivePage.tsx` 中冗余的本地 `groupSessions` 逻辑，全量替换为 `groupSessionsByProject`；
 - 无论历史落盘会话携带的是 `D:\ai-agent\cyberslots` 还是 `D:/ai-agent/cyberslots`，均在前端聚合成单一 `cyberslots` 分组；
 - 折叠状态持久化（`collapsedProjects`）与 DOM `key` 统一改用规范化键 `g.key`，彻底避免同目录折叠状态割裂。
+- **2026-10-23 追加：空组显示/隐藏（`appendEmptyPositionGroups`）** —— 新增纯函数从 `settings.workspaces` 与全量会话宇宙（含仅剩归档会话的历史项目）补齐 `sessions: []` 的位置组；仅在首页「隐藏无对话的工作区/项目」开关关闭时调用，默认开启时不调用、只渲染有可见会话的组。桌面同口径见 [04-01 会话与侧栏](04-01-session-sidebar.md) 的视图开关条目。
 
 #### 3. 主机侧落盘守卫（`workspacePaths.ts` 与 `SessionManager.ts`）
 在 `src/main/workspace/workspacePaths.ts` 中新增纯函数 `normalizeWorkspacePath`：

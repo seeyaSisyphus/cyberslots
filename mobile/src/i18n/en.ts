@@ -121,6 +121,7 @@ export const en: MobileTranslations = {
   sortUnread: 'Unread First',
   filterMerge: 'Merge',
   pendingMergeOnly: 'Pending merge',
+  hideEmptyGroups: 'Hide workspaces & projects without chats',
   pin: 'Pin chat',
   unpin: 'Unpin',
   pinnedChats: 'Pinned chats',

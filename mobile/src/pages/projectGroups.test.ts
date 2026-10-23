@@ -13,9 +13,13 @@ import { describe, expect, it } from 'vitest';
 import type { SessionSummary } from '../rpc/protocol';
 import { pathKey } from '@shared/remote';
 import { baseName } from '@shared/format';
-import { groupSessionsByProject, projectRawKey } from './projectGroups';
+import { appendEmptyPositionGroups, groupSessionsByProject, projectRawKey } from './projectGroups';
 
-type Mini = Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource' | 'workspaceId'>;
+type Mini = Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource' | 'workspaceId'> & {
+  pinned?: boolean;
+  updatedAt?: number;
+  archivedAt?: number;
+};
 
 const work = (cwd: string, worktreeSource?: string): Mini => ({ chatMode: 'work', cwd, worktreeSource });
 const chat = (): Mini => ({ chatMode: 'chat', cwd: '' });
@@ -126,5 +130,21 @@ describe('groupSessionsByProject', () => {
     expect(groups).toHaveLength(1);
     expect(groups[0]!.kind).toBe('workspace');
     expect(groups[0]!.label).toBe('agents');
+  });
+});
+
+describe('appendEmptyPositionGroups', () => {
+  it('补齐无会话工作区与历史项目；已有组不重复，置顶成员不撑组', () => {
+    const live = work('D:/repo/live');
+    const archived = { ...work('D:/repo/old'), archivedAt: 1 };
+    const pinned = { ...work('D:/repo/pinned-only'), pinned: true };
+    const groups = groupSessionsByProject([live], WS, 'Chats');
+    const withEmpty = appendEmptyPositionGroups(groups, [live, archived, pinned], [...WS, { id: 'ws-empty', name: '空工作区', folderCount: 1 }]);
+
+    expect(withEmpty.filter((g) => g.kind === 'workspace').map((g) => g.label)).toEqual(['agents', '空工作区']);
+    expect(withEmpty.filter((g) => g.kind === 'project').map((g) => g.label)).toEqual(['live', 'old']);
+    expect(withEmpty.find((g) => g.label === 'live')!.sessions).toHaveLength(1);
+    expect(withEmpty.find((g) => g.label === 'old')!.sessions).toEqual([]);
+    expect(withEmpty.some((g) => g.label === 'pinned-only')).toBe(false);
   });
 });

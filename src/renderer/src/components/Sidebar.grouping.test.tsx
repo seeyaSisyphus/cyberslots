@@ -9,6 +9,7 @@ import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 
 import {
   groupSessions,
+  filterEmptyGroups,
   applyFilter,
   isSidebarMember,
   isLiveWorkspaceMember,
@@ -481,5 +482,32 @@ describe('groupSessions · 项目组展示名（pathBaseName）', () => {
     const s = meta('tail', { cwd: 'C:\\Users\\me\\proj\\', chatMode: 'work' });
     const g = groupSessions([s], [], [s]);
     expect(g.projects[0]!.name).toBe('proj');
+  });
+});
+
+describe('filterEmptyGroups · 隐藏无对话的工作区/项目', () => {
+  it('开启时只保留有可见会话的组；关闭时空组恢复（工作区实体与历史项目常驻）', () => {
+    const emptyWs = ws('empty');
+    const liveWs = ws('live');
+    const live = meta('live', { workspaceId: 'live', chatMode: 'work', updatedAt: 3 });
+    const archivedProject = meta('arch', { cwd: 'C:\\old-project', chatMode: 'work', archived: true, updatedAt: 1 });
+    const g = groupSessions([live], [emptyWs, liveWs], [live, archivedProject]);
+
+    expect(g.workspaces.map((x) => x.workspace.id)).toEqual(['empty', 'live']);
+    expect(g.projects.map((x) => x.name)).toEqual(['old-project']);
+
+    const hidden = filterEmptyGroups(g, true);
+    expect(hidden.workspaces.map((x) => x.workspace.id)).toEqual(['live']);
+    expect(hidden.projects).toEqual([]);
+
+    const shown = filterEmptyGroups(g, false);
+    expect(shown).toBe(g);
+    expect(shown.workspaces.map((x) => x.workspace.id)).toEqual(['empty', 'live']);
+    expect(shown.projects.map((x) => x.name)).toEqual(['old-project']);
+
+    // 刚创建的空工作区临时豁免，避免创建后立即从侧栏消失。
+    const kept = filterEmptyGroups(g, true, new Set([emptyWs.id]));
+    expect(kept.workspaces.map((x) => x.workspace.id)).toEqual(['empty', 'live']);
+    expect(kept.projects).toEqual([]);
   });
 });

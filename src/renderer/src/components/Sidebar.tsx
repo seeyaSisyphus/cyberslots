@@ -34,7 +34,7 @@ import {
   Trash2,
 } from 'lucide-react';
 
-import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../store/chatStore';
+import { DEFAULT_FILTER, HIDE_EMPTY_GROUPS_STORAGE_KEY, useChatStore, type SidebarFilter } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { RaceHorse } from './RaceHorse';
 import PlanetOrbit from './PlanetOrbit';
@@ -192,6 +192,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const selectSession = useChatStore((s) => s.selectSession);
   const settings = useChatStore((s) => s.settings);
   const [wsDialog, setWsDialog] = useState<{ open: boolean; editing: WorkspaceInfo | null }>({ open: false, editing: null });
+  // 刚创建的空工作区临时豁免「隐藏无对话分组」：否则弹窗一关它就从侧栏消失，
+  // 用户会误以为创建失败。组内出现首个会话后自动收回豁免。
+  const [freshWorkspaceId, setFreshWorkspaceId] = useState<string | null>(null);
   // 「Projects 组头 + → 选引擎 → 浏览目录 → 建会话」的中间态：浏览器第二步也要带上
   // 第一步选定的 dsh 模式（否则这一步把模式吞掉）。
   const [quickProjectEngine, setQuickProjectEngine] = useState<{ engine: EngineId; agentPreset?: string } | null>(null);
@@ -202,6 +205,15 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
   const visible = useMemo(() => applyFilter(sessions.filter(isSidebarMember), filter, worktreePending, sessions), [sessions, filter, worktreePending]);
   const groups = useMemo(() => groupSessions(visible, workspaces, sessions), [visible, workspaces, sessions]);
+  // 「隐藏无对话的工作区/项目」只影响渲染集合，不改变分组数据与成员判定。
+  const displayGroups = useMemo(
+    () => filterEmptyGroups(groups, filter.hideEmptyGroups, freshWorkspaceId ? new Set([freshWorkspaceId]) : undefined),
+    [groups, filter.hideEmptyGroups, freshWorkspaceId],
+  );
+  useEffect(() => {
+    if (!freshWorkspaceId) return;
+    if (sessions.some((x) => !x.archived && x.workspaceId === freshWorkspaceId)) setFreshWorkspaceId(null);
+  }, [freshWorkspaceId, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
   const races = useRaceStore((s) => s.races);
@@ -330,20 +342,20 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           ref={listFade.ref}
           className="absolute inset-0 scroll-quiet overflow-y-auto px-2 pb-2"
         >
-          {groups.pinned.length > 0 && (
+          {displayGroups.pinned.length > 0 && (
             <>
               <GroupHeader label={t('pinnedChats')} collapsed={pinCollapsed} onToggle={() => setPinCollapsed(!pinCollapsed)} />
               <CollapsibleGroup expanded={!pinCollapsed}>
-                <ArrangedRows rows={arrange(groups.pinned, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
+                <ArrangedRows rows={arrange(displayGroups.pinned, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
               </CollapsibleGroup>
             </>
           )}
 
           <GroupHeader label={t('workspaces')} addTitle={t('newWorkspace')} onAdd={() => setWsDialog({ open: true, editing: null })} collapsed={wsCollapsed} onToggle={() => setWsCollapsed(!wsCollapsed)} />
           <CollapsibleGroup expanded={!wsCollapsed}>
-            {groups.workspaces.length === 0
+            {displayGroups.workspaces.length === 0
               ? <EmptyHint />
-              : groups.workspaces.map(({ workspace, sessions: list }) => (
+              : displayGroups.workspaces.map(({ workspace, sessions: list }) => (
                 <WorkspaceGroup
                   key={workspace.id}
                   workspace={workspace}
@@ -360,9 +372,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
           <GroupHeader label={t('projects')} addTitle={t('newProject')} onAddEngine={(engine, opts) => void quickNewProject(engine, opts)} collapsed={projCollapsed} onToggle={() => setProjCollapsed(!projCollapsed)} />
           <CollapsibleGroup expanded={!projCollapsed}>
-            {groups.projects.length === 0
+            {displayGroups.projects.length === 0
               ? <EmptyHint />
-              : groups.projects.map(({ cwd, name, sessions: list }) => (
+              : displayGroups.projects.map(({ cwd, name, sessions: list }) => (
                 <ProjectGroup key={cwd} cwd={cwd} name={name} sessions={list} allSessions={sessions} activeSessionId={activeSessionId} onSelect={selectSession} reveal={reveal} />
               ))
             }
@@ -370,9 +382,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
           <GroupHeader label={t('chats')} addTitle={t('newChat')} onAddEngine={quickNewChat} collapsed={chatCollapsed} onToggle={() => setChatCollapsed(!chatCollapsed)} />
           <CollapsibleGroup expanded={!chatCollapsed}>
-            {groups.chats.length === 0
+            {displayGroups.chats.length === 0
               ? <EmptyHint />
-              : <ArrangedRows rows={arrange(groups.chats, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
+              : <ArrangedRows rows={arrange(displayGroups.chats, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
             }
           </CollapsibleGroup>
         </nav>
@@ -414,7 +426,12 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         </div>
       </div>
 
-      <WorkspaceDialog open={wsDialog.open} editing={wsDialog.editing} onClose={() => setWsDialog({ open: false, editing: null })} />
+      <WorkspaceDialog
+        open={wsDialog.open}
+        editing={wsDialog.editing}
+        onClose={() => setWsDialog({ open: false, editing: null })}
+        onCreated={(ws) => setFreshWorkspaceId(ws.id)}
+      />
 
       <FolderBrowserModal
         open={quickProjectEngine !== null}
@@ -437,7 +454,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
 // ------------------------------------------------------------- grouping
 
-interface Groups {
+export interface Groups {
   /** 置顶对话 — 置顶区，排在 Workspaces 之前；从原分组（workspace/project/chat）移出。 */
   pinned: SessionMeta[];
   workspaces: Array<{ workspace: WorkspaceInfo; sessions: SessionMeta[] }>;
@@ -507,6 +524,22 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
       })
       .sort((a, b) => (latestByCwd.get(pathKey(b.cwd)) ?? 0) - (latestByCwd.get(pathKey(a.cwd)) ?? 0)),
     chats,
+  };
+}
+
+/** 侧栏渲染前的分组可见性过滤：开启时只保留当前展示集里仍有会话的
+ *  工作区/项目组。pinned/chats 不受影响；空项目组常驻的数据口径仍保留在
+ *  groupSessions 内，关闭开关即可恢复。 */
+export function filterEmptyGroups(
+  groups: Groups,
+  hideEmptyGroups: boolean,
+  keepWorkspaceIds?: ReadonlySet<string>,
+): Groups {
+  if (!hideEmptyGroups) return groups;
+  return {
+    ...groups,
+    workspaces: groups.workspaces.filter((g) => g.sessions.length > 0 || keepWorkspaceIds?.has(g.workspace.id) === true),
+    projects: groups.projects.filter((g) => g.sessions.length > 0),
   };
 }
 
@@ -1934,6 +1967,14 @@ export function FilterMenu(): JSX.Element {
   const { menuOpen, leaving } = useMenuAnimation(open);
   const dirty = JSON.stringify(filter) !== JSON.stringify(DEFAULT_FILTER);
   const patch = (p: Partial<SidebarFilter>): void => useChatStore.setState({ filter: { ...filter, ...p } });
+  // 「隐藏无对话分组」是长期视图偏好：跨启动记住（其余筛选仍按会话级临时条件）。
+  useEffect(() => {
+    try {
+      localStorage.setItem(HIDE_EMPTY_GROUPS_STORAGE_KEY, filter.hideEmptyGroups ? '1' : '0');
+    } catch {
+      /* 存储不可用时静默降级 */
+    }
+  }, [filter.hideEmptyGroups]);
 
   const statusItems: Array<{ id: SidebarFilter['status']; label: string }> = [
     { id: 'all', label: t('all') },
@@ -2004,6 +2045,8 @@ export function FilterMenu(): JSX.Element {
               <MenuCheck label={t('unreadOnly')} checked={filter.unreadOnly} onClick={() => patch({ unreadOnly: !filter.unreadOnly })} />
               <MenuSection label={t('filterMerge')} />
               <MenuCheck label={t('pendingMergeOnly')} checked={filter.pendingMergeOnly} onClick={togglePendingMerge} />
+              <MenuSection label={t('filterView')} />
+              <MenuCheck label={t('hideEmptyGroups')} checked={filter.hideEmptyGroups} onClick={() => patch({ hideEmptyGroups: !filter.hideEmptyGroups })} />
               <div className="mx-3 my-1 border-t border-line" />
               <button
                 onClick={() => {
