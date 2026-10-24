@@ -54,6 +54,7 @@ import {
   TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
   type OmpTextToolTranscriptAnomaly,
 } from '../ompShared/textToolTranscriptGuard';
+import { OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -1857,18 +1858,15 @@ export class OmpAdapter implements EngineAdapter {
     // 引擎换新 id，渲染层据此切段，避免半截失败文本与重试正文粘连（P1.2）。
     const messageId = str(frame.messageId);
     if (messageId !== undefined) this.currentMessageId = messageId;
-    if (eventType === 'thinking_delta') {
-      this.emit({ type: 'thinking.delta', turnId: turn, text: delta, ...(this.currentMessageId !== undefined ? { messageId: this.currentMessageId } : {}) });
-      return;
-    }
-    if (eventType === 'text_delta') {
-      this.accumulateTurnText(delta);
-      this.emit({ type: 'text.delta', turnId: turn, text: delta, ...(this.currentMessageId !== undefined ? { messageId: this.currentMessageId } : {}) });
-    }
+    this.toolPlaceholders.push(turn, eventType, this.currentMessageId, delta);
   }
 
   /** 当前 assistant 消息的引擎 messageId（重试换 id 时更新；用于切段判据）。 */
   private currentMessageId: string | undefined;
+  private readonly toolPlaceholders = new OmpToolPlaceholderFilter({
+    emit: (event) => this.emit(event),
+    accumulateText: (text) => this.accumulateTurnText(text),
+  });
 
   private accumulateTurnText(text: string): void {
     // 8KB 头截断缓冲（错误签名检测）+ 64KB 尾沿缓冲（工具调用回执 dump 判尾），
@@ -1886,6 +1884,7 @@ export class OmpAdapter implements EngineAdapter {
       return;
     }
     if (message.role !== 'assistant') return;
+    this.toolPlaceholders.end(this.turnId, message);
     this.accountUsage(message);
     // 实时帧是 `errorId` 的唯一来源（prompt_result / get_messages 事后都不含）——
     // 从实时帧捕获位掩码判据（语言无关，红线 9）。
@@ -2047,6 +2046,7 @@ export class OmpAdapter implements EngineAdapter {
   private onToolStart(frame: OmpFrame): void {
     const toolCallId = str(frame.toolCallId);
     if (!toolCallId) return;
+    this.toolPlaceholders.discardPending();
     this.noteRealToolCall(toolCallId);
     const turn = this.ensureTurn(false);
     this.turnWatchdog.holdTool(toolCallId);
@@ -4643,6 +4643,7 @@ export class OmpAdapter implements EngineAdapter {
   ): void {
     const turn = this.activeTurn;
     if (!turn) return;
+    this.toolPlaceholders.close(turn.id);
     let finalStop = stopReason;
     // 结构化信号缺席时才做文本兜底改判；命中即补一条 provider error 并把回合改判为 error。
     if (!this.turnFailure) {

@@ -81,6 +81,7 @@ import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../usage/phant
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
+import { reconcileOmpToolPlaceholderHistory } from './ompShared/toolPlaceholder';
 import { isModelNotFoundError, pickReplacementModel } from './modelHeal';
 import { OmpAdapter, OMP_GOAL_OVERLAY_YAML } from './omp/OmpAdapter';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
@@ -11191,7 +11192,7 @@ function reconcileLoadedMessages(
   // 若先做上行归一，它的 Σ段 判据会看到被改写过的输入。上行口径修复排在其后，
   // 判据对「累计修复写出的 total 陈旧」形态（B 类）正是为此而设。
   const normalized = repairUsageInputNormalization(repaired);
-  const reconciled = reconcilePersistedMessages(normalized);
+  const reconciled = reconcilePersistedMessages(reconcileOmpToolPlaceholderHistory(normalized));
   // 赛马结果卡交付态对齐排最后：它依赖前面几格已把消息结构收敛稳定
   //（早跑的话后续格再改 text 会让「交付段已最新」的判定失效，白标一次脏）。
   return raceById ? healRaceResultCards(reconciled, raceById) : reconciled;

@@ -775,6 +775,78 @@ describe('OmpAdapter 恢复路径的模型兜底', () => {
   });
 });
 
+describe('OmpAdapter 工具调用前单点占位正文', () => {
+  const bodyText = (events: EngineEvent[]): string[] =>
+    events.flatMap((e) => (e.type === 'text.delta' || e.type === 'thinking.delta' ? [e.text] : []));
+
+  it('★ 真机形态：同一 messageId 的 thinking/text 单点 + toolCall → 不产正文，只产工具卡', () => {
+    const { adapter, as, events } = makeAdapter();
+    for (const eventType of ['thinking_delta', 'text_delta']) {
+      as.handleFrame({
+        type: 'message_update',
+        messageId: 'msg-9',
+        assistantMessageEvent: { type: eventType, delta: '.' },
+      });
+    }
+    expect(bodyText(events)).toEqual([]);
+    as.handleFrame({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '.' },
+          { type: 'text', text: '.' },
+          { type: 'toolCall', id: 'read_47', name: 'read', arguments: { path: 'src/a.ts' } },
+        ],
+        stopReason: 'toolUse',
+      },
+    });
+    as.handleFrame({ type: 'tool_execution_start', toolCallId: 'read_47', toolName: 'read', args: { path: 'src/a.ts' } });
+    expect(bodyText(events)).toEqual([]);
+    expect(toolCards(events, 'read_47')).toHaveLength(1);
+    void adapter.dispose();
+  });
+
+  it('message_end 缺 content 时以 stopReason:toolUse 为工具证据，仍不提前放行', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'message_update', messageId: 'msg-8', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    as.handleFrame(assistantMessageEnd({}));
+    expect(bodyText(events)).toEqual([]);
+    void adapter.dispose();
+  });
+
+  it('message_end 缺席：tool_execution_start 是独立丢弃证据', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'message_update', messageId: 'msg-7', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    as.handleFrame({ type: 'tool_execution_start', toolCallId: 'bash_46', toolName: 'bash', args: { command: 'git diff' } });
+    expect(bodyText(events)).toEqual([]);
+    void adapter.dispose();
+  });
+
+  it('普通句末独立点 delta 立即放行；无工具的单点回答在 message_end 补发', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '已完成' } });
+    as.handleFrame({ type: 'message_update', messageId: 'msg-normal', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    expect(bodyText(events)).toEqual(['已完成', '.']);
+
+    as.handleFrame({ type: 'message_update', messageId: 'msg-dot', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    expect(bodyText(events)).toEqual(['已完成', '.']);
+    as.handleFrame({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '.' }], stopReason: 'stop' } });
+    expect(bodyText(events)).toEqual(['已完成', '.', '.']);
+    void adapter.dispose();
+  });
+
+  it('message_end 与工具都缺席时，回合收尾冲刷正常单点，不丢尾段', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'message_update', messageId: 'msg-tail', assistantMessageEvent: { type: 'text_delta', delta: '.' } });
+    expect(bodyText(events)).toEqual([]);
+    as.handleFrame({ type: 'session_settled' });
+    expect(bodyText(events)).toEqual(['.']);
+    expect(turnEnds(events)).toHaveLength(1);
+    void adapter.dispose();
+  });
+});
+
 // ------------------------------------------------- conformance fixture 保鲜来源
 // 下面两条是 `test/conformance/capability.conformance.test.ts` 里 omp 用例的**帧形来源**
 // （`scripts/conformance-provenance.mjs` 按「文件 + 用例标题」逐条核对保鲜，改标题/删用例即红）。
