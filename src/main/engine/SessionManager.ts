@@ -8301,11 +8301,8 @@ export class SessionManager {
     const pricingTbl = pricingTable();
     /** 一行 → 合计 + 按模型桶（段级唯一算术来自 `priceRowSegments`：无分段的行
      *  退化为整行一段，行为与逐行写法逐字段一致）。
-     *  桶键 = 段 `display` 的**大小写折叠**（引擎上报的原样模型名：
-     *  `wb:global:deepseek-v4.1-flash[1M]` 与选择器里看到的一致）—— 用户裁决
-     *  「用了该模型就显示该名字，不剥离供应商」。折叠只为把 `k3-256k[1m]` /
-     *  `k3-256k[1M]` 这类**同一模型的大小写变体**合成一行（否则同一模型裂成两行）；
-     *  首见者的大小写即该行展示名（绝不改写用户可见形态）。
+     *  桶身份/显示名由 `usageGrouping` 单点解析：关闭 = 段 `display` 大小写折叠
+     *  （历史口径），开启 = 渠道+家族（窗口/思考档不进显示名）。
      *  费用按段 `model`（归一裸名）查费率，二者在 `rowSegments` 已分离。 */
     const accumRow = (r: UsageRow): void => {
       for (const s of SessionManager.priceRowSegments(r, cnyRate, pricingTbl)) {
