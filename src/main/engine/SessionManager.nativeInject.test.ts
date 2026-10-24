@@ -27,6 +27,8 @@ const state = vi.hoisted(() => ({
   injectImagesSkipped: 0,
   /** codec 的可用性闸门（`available()`）：false = 本环境下这条路不可用。 */
   codecUnavailable: false,
+  /** 注入失败阶段（NativeInjectFailure.phase）；null = 不按阶段抛错。 */
+  injectPhase: null as null | 'pre-import' | 'imported-unverified' | 'session-destroyed',
   injectCalls: [] as { messages: unknown[]; ctx: Record<string, unknown> }[],
 }));
 
@@ -46,6 +48,7 @@ vi.mock('./codec', async (importOriginal) => {
     available: () => !state.codecUnavailable,
     inject: async (messages: unknown[], ctx: Record<string, unknown>) => {
       state.injectCalls.push({ messages, ctx });
+      if (state.injectPhase) throw new NativeInjectFailure(state.injectPhase, 'inject phase boom');
       if (state.injectThrows) throw new Error('inject boom');
       return {
         turns: 2,
@@ -64,6 +67,8 @@ vi.mock('./codec', async (importOriginal) => {
 
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { worktreeService } from '../worktree/WorktreeService';
+import { NativeInjectFailure } from './codec';
+import { estimateSeedTokens } from './historySeed';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -73,6 +78,7 @@ beforeEach(() => {
   dirs.push(state.dir);
   state.window = 10_000_000;
   state.injectThrows = false;
+  state.injectPhase = null;
   state.injectImagesSkipped = 0;
   state.codecUnavailable = false;
   state.injectCalls.length = 0;
@@ -443,6 +449,78 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     }
   });
 
+  it('★ 失败阶段 pre-import：branchSeedTokens 替换为实际种子量（不沿用原生估算）、会话保留', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const created = await forkToProtocol(sm, 3);
+    const live = liveSessions(sm).get(created.id)!;
+    const nativeSeed = live.meta.branchSeedTokens!;
+    // 预置一个 existing 前缀：seedHistoryFor 写的是 `新种子\n\n旧前缀`，branchSeedTokens
+    // 必须量**实际写入的 contextSeed**（含前缀），而不是新生成的 seed 片段。
+    live.meta.contextSeed = 'PRE_EXISTING_NOTE';
+    // 先填一次 usageSeedCache（旧种子）—— 失败后必须命中新值。
+    expect(sm.usageSnapshotFor(created.id)!.used).toBe(nativeSeed);
+    const cacheDelete = vi.spyOn(
+      (sm as unknown as { usageSeedCache: Map<string, unknown> }).usageSeedCache,
+      'delete',
+    );
+    stubBuildAdapter(sm, 'eng-pre', {});
+    state.injectPhase = 'pre-import';
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(live.meta.engineSessionId).toBe('eng-pre'); // 会话仍可用
+    expect(live.meta.status).not.toBe('closed');
+    expect(live.meta.branchSeedTokens).toBe(estimateSeedTokens(live.meta.contextSeed!.length));
+    // 缓存失效必须真的发生（seedUsageOnStart 会另写 lastUsageSnapshot，单看
+    // usageSnapshotFor 返回值抓不到漏删）。
+    expect(cacheDelete).toHaveBeenCalledWith(created.id);
+    expect(sm.usageSnapshotFor(created.id)!.used).toBe(live.meta.branchSeedTokens);
+  });
+
+  it('★ 失败阶段 imported-unverified：branchSeedTokens 取上界（E+S），会话保留', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const created = await forkToProtocol(sm, 3);
+    const live = liveSessions(sm).get(created.id)!;
+    const nativeSeed = live.meta.branchSeedTokens!;
+    stubBuildAdapter(sm, 'eng-iu', {});
+    state.injectPhase = 'imported-unverified';
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(live.meta.engineSessionId).toBe('eng-iu');
+    expect(live.meta.status).not.toBe('closed');
+    expect(live.meta.branchSeedTokens).toBe(nativeSeed + estimateSeedTokens(live.meta.contextSeed!.length));
+    expect(live.meta.branchSeedTokens).toBeGreaterThan(nativeSeed);
+  });
+
+  it('★ 失败阶段 session-destroyed：清 engineSessionId + 关闭会话（下次 prompt 重建）', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const created = await forkToProtocol(sm, 3);
+    const live = liveSessions(sm).get(created.id)!;
+    stubBuildAdapter(sm, 'eng-sd', {});
+    state.injectPhase = 'session-destroyed';
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(live.meta.engineSessionId).toBeUndefined();
+    expect(live.meta.status).toBe('closed');
+    expect(live.meta.branchSeedTokens).toBe(estimateSeedTokens(live.meta.contextSeed!.length));
+  });
+
+  it('★ 注入时已无历史（fork 后 undo 到空）：清 branchSeedTokens，不凭空显示超窗行条', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const created = await forkToProtocol(sm, 2);
+    const live = liveSessions(sm).get(created.id)!;
+    expect(live.meta.branchSeedTokens).toBeGreaterThan(0);
+    await sm.saveMessages(created.id, []);
+    stubBuildAdapter(sm, 'eng-empty', {});
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(live.meta.branchSeedTokens).toBeUndefined();
+    expect(live.meta.contextSeed).toBeUndefined();
+  });
+
   it('adapter 没有注入通道 → 按失败处理（回落种子 + rejected-method 记账）', async () => {
     const sm = makeSM({ opencode: { modelId: 'oc-1' } });
     const { compatAudit } = await import('./compatAudit');
@@ -563,7 +641,9 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
   });
 
   it('广播投影剥掉待注入标记（明确排除，不下发给渲染层/手机端）', async () => {
-    const sm = makeSM();
+    // 原生档需要目标模型（nativeCapable 的判据之一）；无默认模型的会话按设计
+    // 不再用空模型 encode（HEAD 会构造 codec 再在 nativeHandover 里失败）。
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
     const created = await forkToProtocol(sm);
     const broadcast = sm.listForBroadcast().find((m) => m.id === created.id)!;
     expect('nativeHandoverPending' in broadcast).toBe(false);

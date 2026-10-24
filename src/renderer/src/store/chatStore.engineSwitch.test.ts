@@ -144,6 +144,21 @@ describe('beginEngineSwitch — 预检编排', () => {
     expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
   });
 
+  it('tier=over + nativeCapable 但估算未超模型窗口（0.75W,W] 预留带）：仍弹决策框、不 fork', async () => {
+    // 行条只在 used>size 时出现；预留带切过去不会有任何提示 → 必须交决策框。
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => ({
+      ...plan('over'),
+      estTokens: 100_000,
+      window: 128_000,
+      nativeCapable: true,
+    }));
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(useChatStore.getState().engineSwitchOver).toMatchObject({ plan: { tier: 'over' } });
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+  });
+
   it('目标模型不在目录：不 fork、不弹 over 框，给可行动 Toast', async () => {
     bridge.sessionEngineSwitchPlan = vi.fn(async () => ({ ...plan('ok'), targetModelIssue: 'not-in-catalog' as const }));
 

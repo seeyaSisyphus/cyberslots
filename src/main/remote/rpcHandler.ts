@@ -3010,7 +3010,12 @@ export class RpcHandler {
         if (oc && !oc.error) catalog = oc.models;
       }
       if (efforts?.length) this.deps.service.setThinkingFallback(meta.engine, meta.modelId, efforts, defaultEffort);
-      if (catalog) this.deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));
+      if (catalog) {
+        this.deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));
+        // 模型列表兜底投影（契约 380）：fork 后 warmUp 完成前手机端模型抽屉
+        // 也能选到目标引擎全目录（「换大模型」不至于只剩当前模型一条）。
+        this.deps.service.setModelFallback(meta.engine, catalog.map((m) => m.slug));
+      }
     } catch {
       /* 目录探测失败静默（codex/claude/omp 仍有 buildRuntimeView 静态兜底） */
     }

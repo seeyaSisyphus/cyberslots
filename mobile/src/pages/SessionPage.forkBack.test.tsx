@@ -38,8 +38,11 @@ function seedSession(
     /** over 档时随预检一并给出「正文全留」档的取舍（keepProseFit）：
      *  true = 窗口已知，可提供该档；缺省/false = 不给该档（决策框只剩「取消」）。 */
     fit?: boolean;
-    /** 原生交接可用：over 也不应弹框（全量档不经过文本种子）。 */
+    /** 原生交接可用：over 且估算 > 模型窗口时不应弹框（切后行条兜底）。 */
     nativeCapable?: boolean;
+    /** 覆盖预检的估算/窗口（预留带用例：estTokens ≤ window 但 > 0.75W）。 */
+    estTokens?: number;
+    window?: number;
     /** 目标模型明确不在目录：应阻断并 toast，不弹 over 框。 */
     targetModelIssue?: 'not-in-catalog';
     /** fork 挂起不返回：用于在 fork 收尾前检查瞬态（如 toast 单槽内容）。 */
@@ -108,14 +111,16 @@ function seedSession(
       // 切引擎预检（纯测量）：缺省 ok = 全量装得下 → 直接全量切。
       if (opts.planFails) return Promise.reject(new Error('method not found'));
       const tier = opts.plan ?? 'ok';
+      const estTokens = opts.estTokens ?? 900_000;
+      const window = opts.window ?? (tier === 'over' ? 200_000 : 1_000_000);
       return Promise.resolve({
         tier,
         seedChars: 900_000,
-        estTokens: 900_000,
-        window: tier === 'over' ? 200_000 : 1_000_000,
+        estTokens,
+        window,
         turns: 42,
         targetModelId: 'kimi-k2',
-        ratio: tier === 'over' ? 4.5 : 0.9,
+        ratio: estTokens / window,
         ...(opts.nativeCapable ? { nativeCapable: true } : {}),
         ...(opts.targetModelIssue ? { targetModelIssue: opts.targetModelIssue } : {}),
         // 「正文全留」档的真实取舍（与主进程 keepProseFitFor 同形）。
@@ -412,6 +417,27 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     const fork = callMock.mock.calls.find((c) => c[0] === 'session.forkToEngine');
     expect(fork).toBeDefined();
     expect(fork![1]).toMatchObject({ handover: { mode: 'full' } });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("预检 tier='over' + nativeCapable 但估算未超模型窗口（预留带）：仍弹决策框、不 fork", async () => {
+    // 行条只在 used>size 时出现；预留带切过去没有提示 → 必须交决策框。
+    seedSession('main-sess-1', { plan: 'over', nativeCapable: true, estTokens: 150_000, window: 200_000 });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
 
     await act(async () => {
       root.unmount();

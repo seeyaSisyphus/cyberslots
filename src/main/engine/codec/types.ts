@@ -175,3 +175,19 @@ export interface NativeCodec {
    */
   inject?(messages: UnifiedMessage[], ctx: NativeCodecContext & { transport: unknown }): Promise<NativeCodecStats>;
 }
+
+/** 协议级注入的**失败阶段**：调用方据此决定 `branchSeedTokens` 的口径与会话恢复动作。
+ *  - `pre-import`：还没动引擎会话（transport 缺失 / 清占位失败）→ 会话可用，种子替换；
+ *  - `session-destroyed`：占位已删、import 失败 → 引擎会话**不存在**，必须重建；
+ *  - `imported-unverified`：import 已成功但回读不通过 → 历史**可能已在**，不得乐观下调。 */
+export type NativeInjectPhase = 'pre-import' | 'session-destroyed' | 'imported-unverified';
+
+export class NativeInjectFailure extends Error {
+  readonly phase: NativeInjectPhase;
+
+  constructor(phase: NativeInjectPhase, message: string) {
+    super(message);
+    this.name = 'NativeInjectFailure';
+    this.phase = phase;
+  }
+}

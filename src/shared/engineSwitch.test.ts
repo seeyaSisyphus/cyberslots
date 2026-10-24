@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   formatEngineSwitchTitle,
   formatEngineSwitchDetail,
+  fullHandoverBlocked,
   parseEngineSwitchDivider,
+  useNativeHandover,
 } from './engineSwitch';
 
 describe('engineSwitch', () => {
@@ -160,6 +162,61 @@ describe('engineSwitch', () => {
       expect(res.isSwitch).toBe(true);
       expect(res.title).toBe(shortText);
       expect(res.detail).toBeUndefined();
+    });
+  });
+
+  describe('fullHandoverBlocked（全量档唯一出口判据）', () => {
+    const plan = (over: Partial<{ tier: 'ok' | 'tight' | 'over' | 'unknown'; nativeCapable: boolean; window: number; estTokens: number }> = {}) => ({
+      tier: 'over' as const,
+      estTokens: 300_000,
+      window: 200_000,
+      ...over,
+    });
+
+    it('null / keep-prose / 非 over 一律不拦', () => {
+      expect(fullHandoverBlocked(null)).toBe(false);
+      expect(fullHandoverBlocked(undefined)).toBe(false);
+      expect(fullHandoverBlocked(plan(), 'keep-prose')).toBe(false);
+      expect(fullHandoverBlocked(plan({ tier: 'ok' }))).toBe(false);
+      expect(fullHandoverBlocked(plan({ tier: 'tight' }))).toBe(false);
+      expect(fullHandoverBlocked(plan({ tier: 'unknown' }))).toBe(false);
+    });
+
+    it('非原生 over：仍拒绝（既有语义不变）', () => {
+      expect(fullHandoverBlocked(plan())).toBe(true);
+      expect(fullHandoverBlocked(plan({ nativeCapable: false }))).toBe(true);
+    });
+
+    it('原生 over 且估算 > 模型窗口：放行（切后行条必现）', () => {
+      expect(fullHandoverBlocked(plan({ nativeCapable: true }))).toBe(false);
+      // 恰好超过窗口 1 token 也算（行条严格 used>size）
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 200_001 }))).toBe(false);
+    });
+
+    it('原生 over 但估算落在 (0.75W, W] 预留带：仍拒绝（行条不会出现，交决策框）', () => {
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 180_000 }))).toBe(true);
+      expect(fullHandoverBlocked(plan({ nativeCapable: true, estTokens: 200_000 }))).toBe(true);
+    });
+
+    it('原生 over 但窗口未知：保守拒绝（不猜）', () => {
+      expect(fullHandoverBlocked({ tier: 'over', nativeCapable: true, estTokens: 300_000 })).toBe(true);
+    });
+  });
+
+  describe('useNativeHandover（原生通道构造判据）', () => {
+    const native = { nativeCapable: true };
+    const opts = { mode: 'full' as const, visionBridged: false, hasHistory: true };
+
+    it('full + 原生可用 + 非视觉桥 + 有历史 → true', () => {
+      expect(useNativeHandover(native, opts)).toBe(true);
+    });
+
+    it('keep-prose / 视觉桥 / 无历史 / 非原生 → false', () => {
+      expect(useNativeHandover(native, { ...opts, mode: 'keep-prose' })).toBe(false);
+      expect(useNativeHandover(native, { ...opts, visionBridged: true })).toBe(false);
+      expect(useNativeHandover(native, { ...opts, hasHistory: false })).toBe(false);
+      expect(useNativeHandover({}, opts)).toBe(false);
+      expect(useNativeHandover({ nativeCapable: false }, opts)).toBe(false);
     });
   });
 });

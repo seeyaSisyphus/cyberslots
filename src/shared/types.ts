@@ -507,7 +507,8 @@ export interface SessionMeta {
    *（此后尾扫拿到分支自己的真实读数）。注意合成种子帧（`origin:'resume-seed'`，其 used
    *  正是本字段、会流经 usage.update 处理器）**不得**触发清除 —— 否则种子帧会退役掉
    *  生成它自己的标记，「首开分支 → 重启」后假超窗复活。重启持久（内存帧会随重启
-   *  复活父读数，故必须落盘）。同引擎 fork **不写**该字段（父读数即分支准确占用）。
+   *  复活父读数，故必须落盘）。同引擎**文件级** fork 不写；走种子档的 fork 会写
+   *  （= 种子字符数，供首回合前的占用环）。
    */
   branchSeedTokens?: number;
   /**
@@ -2161,16 +2162,16 @@ export interface EngineSwitchOptions {
  *  双端据此决定「直接切 / 切后提示 / 先让用户决策」—— 测量与决策分离，
  *  保证「不替用户做有损选择」且拒绝永远发生在产生副作用之前。 */
 export interface EngineSwitchPlan {
-  /** ok=全量装得下（或可走原生交接）；tight=文本种子装得下但占新窗口偏高；
-   *  over=文本种子装不下且没有可用原生交接（缺省拒绝，需用户显式选 keep-prose 档）；
-   *  unknown=目标窗口未知且没有可用原生交接。
-   *  判据是**可用窗口**（窗口扣除引擎自身开销预留，见 SEED_RESERVE_RATIO）——
-   *  种子只是一条消息，同一窗口还要装系统提示、工具定义与模型输出。
-   *  `nativeCapable` 为 true 时全量档不经过文本种子，tier 按实际通道给 ok。 */
+  /** 测量值：ok=装得下或可走原生交接；tight=文本种子装得下但占比偏高；
+   *  over=装不下**可用窗口**（窗口扣除引擎开销预留，见 SEED_RESERVE_RATIO）；
+   *  unknown=窗口未知且无原生交接。over 是否拦交互见
+   *  `@shared/engineSwitch.fullHandoverBlocked`（原生 > 模型窗口时放行，行条兜底，
+   *  契约 272），cron 仍按 over 降级/失败。 */
   tier: 'ok' | 'tight' | 'over' | 'unknown';
   /** 全量种子的字符数（未截断、未注入目标引擎）。 */
   seedChars: number;
-  /** 上行 token 上界估算（按 1 token/字符的安全上界，只用于闸门，不低估）。 */
+  /** 上行估算：文本档=字符上界（1:1 保守）；原生 over=native 转录 token 估算。
+   *  只用于闸门，不低估。 */
   estTokens: number;
   /** 目标模型上下文窗口（token）；解析不到时缺省（契约：不猜值）。 */
   window?: number;
@@ -2180,9 +2181,9 @@ export interface EngineSwitchPlan {
   targetModelId: string;
   /** estTokens / window（window 已知时）；供双端文案直接使用。 */
   ratio?: number;
-  /** 目标引擎是否有可用的**原生交接** codec。true 时全量档不再经过文本种子，
-   *  `SEED_ABSOLUTE_MAX_CHARS` 的文本可投递上限不适用 —— 交互端不得按 over
-   *  拦截，主进程 fork 也不得按文本种子闸门拒绝。 */
+  /** 目标引擎是否有可用的**原生交接** codec。true 时全量档不经过文本种子，
+   *  `SEED_ABSOLUTE_MAX_CHARS` 的文本上限不适用；交互是否拦截见
+   *  `fullHandoverBlocked`（仅原生估算 > 模型窗口时放行），cron 仍按 over 降级/失败。 */
   nativeCapable?: boolean;
   /** 目标模型解析问题（只报**已确认**的成因，不猜值）：
    *  · not-in-catalog：目录已就绪且明确没有该模型 → 目标模型不可用，阻断切换；

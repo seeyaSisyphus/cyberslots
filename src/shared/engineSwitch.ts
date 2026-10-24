@@ -10,6 +10,41 @@
  *    自愈拆分出简短 title 与 detail，老会话亦能开箱即用享受 ⓘ 图标与防溢出保护。
  */
 
+import type { EngineSwitchHandoverMode, EngineSwitchPlan } from './types';
+
+/**
+ * 全量档是否**必须**被窗口闸门拒绝 —— 「预检放行 ⟺ 主进程放行」的唯一判据。
+ *
+ * 与 `EngineSwitchPlan.tier` 的分工：`tier` 是**测量**（cron 据此降级/失败），本函数是
+ * **交互出口**。原生交接可用时，原生转录估算超窗不再是拒绝切换的理由 —— 照常切过去，
+ * 由目标会话输入框上方的超窗行条按 `used > size` 如实呈现（契约 272），用户可就地换
+ * 更大窗口的模型。但**只有估算真的超过模型窗口本身**才走这条兜底：`(0.75W, W]` 的
+ * 预留带切过去后行条不会出现（used ≤ size），静默放行会重演「切后活跃上下文逼近窗口、
+ * 压缩被上游 400」的事故（2026-10-23），故这一带仍交给「正文全留」决策框。
+ *
+ * 非原生档语义完全不变：全量文本种子装不下 → 拒绝，由双端「正文全留」框承接。
+ */
+export function fullHandoverBlocked(
+  plan: Pick<EngineSwitchPlan, 'tier' | 'nativeCapable' | 'window' | 'estTokens'> | null | undefined,
+  mode: EngineSwitchHandoverMode = 'full',
+): boolean {
+  if (!plan || mode !== 'full' || plan.tier !== 'over') return false;
+  if (plan.nativeCapable !== true) return true;
+  // 原生档：只有「原生转录估算 > 模型窗口」时行条必现，才允许无提示地切过去。
+  return !(plan.window != null && plan.window > 0 && plan.estTokens > plan.window);
+}
+
+/** 全量档是否走原生交接（文件级 encode 或协议级延迟注入）。
+ *  判据 = 预检 `nativeCapable`（已含 codec + available() + 非视觉桥 + 有历史 + 有目标模型）
+ *  再叠加 fork 侧才成立的两项。**刻意不看 tier**：HEAD 的 `tier !== 'over'` 会让原生
+ *  超窗档回落文本种子，而那条路必撞文本种子可投递闸门。 */
+export function useNativeHandover(
+  plan: Pick<EngineSwitchPlan, 'nativeCapable'>,
+  opts: { mode: EngineSwitchHandoverMode; visionBridged: boolean; hasHistory: boolean },
+): boolean {
+  return opts.mode === 'full' && plan.nativeCapable === true && !opts.visionBridged && opts.hasHistory;
+}
+
 export interface EngineSwitchDividerView {
   /** 是否为引擎切换分割线消息（text 以 ⇄ 开头）。 */
   isSwitch: boolean;

@@ -1036,8 +1036,9 @@ export class CronService {
       return false;
     }
     // 预检（纯测量）：拿历史轮数与目标窗口，供 auto 档决策与台账记账。
-    // 测量失败（未知窗口等）不拦切换 —— plan 缺席时按全量档走，
-    // 「装不下就拒绝」的兜底判定仍在 SessionManager 里（单一真源）。
+    // 测量失败不再「按全量档走」：2026-10-23 起原生超窗在交互路径放行（行条兜底），
+    // 无人值守的 full-or-fail 必须自己兜住「测不到就不冒险」；auto 档保持既有
+    // 「按全量档走」语义（A5 行为不变），残余窄窗见 spec R-11。
     const plan = await this.sessions
       // needProseFit=false：cron 的自动交接只用到 tier/window/turns/estTokens —— keep-prose
       // 档的**取舍测算由 fork 内部自己算**（`handoverSeedBudget(plan.window)` 同源），cron
@@ -1047,6 +1048,15 @@ export class CronService {
       .catch(() => undefined);
     const cfg = task.handover;
     let handover: EngineSwitchHandover | undefined;
+    if (!plan && cfg === 'full-or-fail') {
+      this.setItem(runRec, item, 'error', {
+        error: L(
+          '全量上下文交接无法测量目标窗口（预检失败）；该任务配置为「装不下即失败」，本次不切换。',
+          'Full-context handover could not measure the target window (precheck failed); the task is configured as "fail if it does not fit", so this run did not switch.',
+        ),
+      });
+      return false;
+    }
     if (plan?.tier === 'over') {
       if (cfg === 'full-or-fail') {
         // 完整性优先：不降级重试、不静默裁剪，直接判本次 item 失败（原因含数字）。

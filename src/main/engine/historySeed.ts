@@ -523,6 +523,16 @@ export function handoverSeedBudget(windowTokens: number | undefined): number {
   return Math.max(SEED_MAX_CHARS, Math.floor(windowTokens * (1 - SEED_RESERVE_RATIO)));
 }
 
+/** 全量**文本种子**能否作为一条消息投递（切引擎「原生失败回落」共用）。
+ *  窗口已知按可用窗口（扣除引擎自身开销预留）判；窗口未知按绝对可投递上限判。
+ *  **只该有一个实现**：预检的 seedChars 是下界（不含图片转写），fork 侧的实际种子
+ *  才是真值 —— 两处各写一份就会出现「下界过、实际超限」的静默超限种子。 */
+export function textSeedFits(windowTokens: number | undefined, chars: number): boolean {
+  return windowTokens && windowTokens > 0
+    ? chars <= windowTokens * (1 - SEED_RESERVE_RATIO)
+    : chars <= SEED_ABSOLUTE_MAX_CHARS;
+}
+
 /** 「正文全留、工具输出按预算回填」档 —— 大历史切引擎的出路（预检 over 档的推荐项）。
  *
  *  口径（与既有档位的关系）：

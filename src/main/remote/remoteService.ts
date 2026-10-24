@@ -1358,7 +1358,28 @@ export class RemoteService {
     // 就发生过时，只能靠主进程注册表补拉。可选调用与 tower* 同因（单测 stub
     // deps 只实现用到的子集）。
     const bgTasksSnap = this.deps.sessions.backgroundTasksSnapshot?.(meta.id);
-    const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
+    // 目标引擎目录的暂定兜底（契约 380：由主进程投影，手机端不本地判定）：
+    // fork 后 warmUp 完成前 models.update 还没到，手机端模型抽屉若只有当前模型，
+    // 「换大模型」就是死路。目录水合过就先用它；事件缓存/快照一旦有真实列表优先。
+    const fallbackModels = this.modelFallbacks[meta.engine];
+    // 列表必须始终含当前模型（选择器/后续消费方都以 available 为真值）；
+    // 目录里可能没有会话正选着的模型（旧目录/已下架），事件缓存也可能给出
+    // 一份不含当前模型的新目录（切到刚新增的模型时）。
+    const ensureCurrent = (list: string[]): string[] =>
+      list.includes(meta.modelId) ? list : [meta.modelId, ...list];
+    const fallbackWithCurrent = fallbackModels?.length ? ensureCurrent(fallbackModels) : undefined;
+    const cachedModels = c.models ?? snap?.models;
+    const rawModels = cachedModels
+      ? {
+          current: cachedModels.current ?? meta.modelId,
+          available: cachedModels.available?.length
+            ? ensureCurrent(cachedModels.available)
+            : (fallbackWithCurrent ?? cachedModels.available ?? []),
+        }
+      : {
+          current: meta.modelId,
+          available: fallbackWithCurrent ?? [meta.modelId],
+        };
     // 本轮计时快照（**每次现算**，见下方 return 处注释）：一次 build 只取一次，
     // 保证 ms 与 id 来自同一次采样（分两次取可能跨回合，配对错位）。
     const turnClock = this.deps.sessions.turnElapsedFor?.(meta.id);
@@ -1372,7 +1393,8 @@ export class RemoteService {
     // 可能确无 model 项（空值域），照桌面「非 closed/error」口径会让空闲会话永久
     // 转圈；starting 是瞬态，结构上不会卡死。条件不成立时字段**不出现**（不是
     // 置 false），故不存在残留；每次 build 现算，无需手工清理。
-    const provisional = (!c.models && !snap?.models) || models.available.length === 0;
+    const provisional =
+      ((!c.models && !snap?.models) && !fallbackWithCurrent?.length) || models.available.length === 0;
     if (meta.status === 'starting' && provisional) models.pending = true;
     // 冷态与事件态同源补齐展示名；id/slug 仍是选择/下发真值，映射删除后不沿用旧标签。
     // claude 走别名映射（同步读 env，改配置即时生效）；其余引擎走目录水合表
@@ -1580,6 +1602,15 @@ export class RemoteService {
   setModelLabels(engine: EngineId, labels: Record<string, string>): void {
     if (Object.keys(labels).length === 0) delete this.modelLabels[engine];
     else this.modelLabels[engine] = labels;
+  }
+
+  /** 引擎模型目录的**暂定兜底**（契约 380：主进程投影，消费端不本地判定）。
+   *  只在事件缓存/快照都没有真实 available 列表时启用；空数组 = 清掉旧表。 */
+  private readonly modelFallbacks: Partial<Record<EngineId, string[]>> = {};
+
+  setModelFallback(engine: EngineId, models: string[]): void {
+    if (models.length === 0) delete this.modelFallbacks[engine];
+    else this.modelFallbacks[engine] = models;
   }
 
   /** 引擎目录兜底的思考档位表（`${engine}|${modelId}` → 值域 + 默认档）。 */

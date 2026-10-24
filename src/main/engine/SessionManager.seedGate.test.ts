@@ -133,6 +133,89 @@ describe('B1 预投递闸门不得砍「切引擎交接」种子', () => {
     await sm2.prompt(created.id, '接着干');
     expect(texts[0]!.length).toBeGreaterThanOrEqual(seedBefore); // 未被 40k 地板砍
   });
+
+  it('★ 回落种子（非交接档）被闸门收窄：branchSeedTokens 必须同步，行条不按收窄前的量假超窗', async () => {
+    // C9 的第二写者：注入失败回落种子后，首条 prompt 前切到更小窗口，闸门会按
+    // replaySeedBudget 重生成更窄的种子；branchSeedTokens 若不跟着改，行条会继续
+    // 按 100k 报超窗（假超窗），而实际只带了 ~50k。
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    state.window = 100_000; // replaySeedBudget(100k) = 50k
+    const it = inject(
+      sm,
+      baseMeta('s1', { contextSeed: 'x'.repeat(100_000), branchSeedTokens: 100_000, contextWindow: 100_000 }),
+      bigHistory(),
+    );
+    let seen: { seed?: number; branch?: number } = {};
+    it.sessions.get('s1')!.adapter = {
+      prompt: async () => {
+        const meta = it.sessions.get('s1')!.meta;
+        seen = { seed: meta.contextSeed?.length, branch: meta.branchSeedTokens };
+      },
+      cancel: async () => undefined,
+      dispose: async () => undefined,
+      snapshotInFlightUsage: () => null,
+    } as unknown as EngineAdapter;
+
+    await sm.prompt('s1', '接着干');
+
+    expect(seen.seed).toBeDefined();
+    expect(seen.seed!).toBeLessThan(100_000); // 确实被收窄
+    expect(seen.seed!).toBeLessThanOrEqual(50_000); // replaySeedBudget(100k)
+    expect(seen.branch).toBe(seen.seed); // ★ 同步写者：删掉 C9 的赋值即红
+  });
+
+  it('★ imported-unverified 的 E+S 上界：闸门收窄只改文本部分，保留原生 E（不乐观下调）', async () => {
+    // 注入回读失败 → branchSeedTokens=E+S（这里 E=20k、S=100k）→ 首条 prompt 前
+    // 窗口切到 100k → 闸门把文本种子收窄到 ≤50k。原生 E 不能被一起抹掉，否则
+    // 行条从「可能超窗」变「不超窗」，而目标引擎可能真的已收到那 20k 原生历史。
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    state.window = 100_000;
+    const it = inject(
+      sm,
+      baseMeta('s1', { contextSeed: 'x'.repeat(100_000), branchSeedTokens: 120_000, contextWindow: 100_000 }),
+      bigHistory(),
+    );
+    let seen: { seed?: number; branch?: number } = {};
+    const forward = vi
+      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
+      .mockImplementation(() => undefined);
+    const cacheDelete = vi.spyOn(
+      (sm as unknown as { usageSeedCache: Map<string, unknown> }).usageSeedCache,
+      'delete',
+    );
+    // 模拟注入失败后 seedUsageOnStart 已写过「收窄前」的种子派生快照；随后切到
+    // 100k 窗口（C6 只改 size、不改 used）→ 快照 = {used: 120k, size: 100k}。
+    (sm as unknown as { lastUsageSnapshot: Map<string, { used: number; size: number }> }).lastUsageSnapshot.set('s1', {
+      used: 120_000,
+      size: 100_000,
+    });
+    it.sessions.get('s1')!.adapter = {
+      prompt: async () => {
+        const meta = it.sessions.get('s1')!.meta;
+        seen = { seed: meta.contextSeed?.length, branch: meta.branchSeedTokens };
+      },
+      cancel: async () => undefined,
+      dispose: async () => undefined,
+      snapshotInFlightUsage: () => null,
+    } as unknown as EngineAdapter;
+
+    await sm.prompt('s1', '接着干');
+
+    expect(seen.seed).toBeLessThanOrEqual(50_000);
+    expect(seen.branch).toBe(seen.seed! + 20_000); // E 保留，只改 S
+    // 种子派生快照必须同批改成收窄后的 used（否则行条继续按旧 120k 报假超窗）。
+    expect(
+      (sm as unknown as { lastUsageSnapshot: Map<string, { used: number; size: number }> }).lastUsageSnapshot.get('s1'),
+    ).toEqual({ used: seen.branch, size: 100_000 });
+    expect(forward).toHaveBeenCalledWith('s1', {
+      type: 'usage.update',
+      used: seen.branch,
+      size: 100_000,
+      origin: 'resume-seed',
+    });
+    // 闸门的缓存失效必须有锚（seedUsageOnStart 会另写快照，单看返回值抓不到漏删）。
+    expect(cacheDelete).toHaveBeenCalledWith('s1');
+  });
 });
 
 describe('B1-b fork（分支）种子同属「窗口级预算」，首发时同样不得被静默收窄', () => {

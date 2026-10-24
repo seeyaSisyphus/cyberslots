@@ -68,6 +68,7 @@ import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shar
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { usageSeedFromMessages } from '@shared/usageSeed';
+import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
@@ -3426,12 +3427,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  超窗闸门，让主进程静默压成有损种子（这正是本次要消除的行为）。
    *
    *  预检必须在**任何副作用之前**：tier==='over' 时用户取消，原会话分毫未动
-   *  （不 fork、不建 worktree、不写盘）。tier 语义：
-   *   - 'ok' / 'tight'：全量装得下 → 直接全量切（tight 曾由主进程发「建议压缩」
-   *     公告，该公告已于 2026-10-01 按用户裁定删除：无损交接不提示）
-   *     公告，桌面不复述，避免双份噪音）；
+   *  （不 fork、不建 worktree、不写盘）。tier 是测量，交互出口由
+   *  `@shared/engineSwitch.fullHandoverBlocked` 决定：
+   *   - 'ok' / 'tight'：全量装得下 → 直接全量切（tight 不再提示「接近上限」）；
    *   - 'unknown'：目标窗口解析不到（契约要求不猜值）→ 按 ok 处理；
-   *   - 'over'：全量装不下 → 置 engineSwitchOver 交对话框渲染。
+   *   - 'over'：原生交接估算**超过模型窗口本身**时直接全量 fork（切后由目标会话
+   *     行条兜底，契约 272）；其余 over 置 engineSwitchOver 交决策框。
    *  预检自身失败（IPC 报错/超时）不挡路：公告说明后按 ok 继续全量切 —— 主
    *  进程侧仍有硬闸门兜底，不能因为一次测量失败就把用户锁死在原引擎。
    *
@@ -3463,9 +3464,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
         return;
       }
-      // over 且没有原生交接可用 → 交决策框；有原生交接时全量档不经过文本种子，
-      // 预检已按实际通道给 ok，直接继续 fork。
-      if (plan?.tier === 'over' && !plan.nativeCapable) {
+      // 全量档是否必须被拒 = 共享谓词唯一判据（原生超窗 > 模型窗口时放行，切后由
+      // 行条兜底；原生预留带 / 非原生 over 仍交决策框）。见 @shared/engineSwitch。
+      if (fullHandoverBlocked(plan)) {
+        // 谓词对 null 恒 false；这里只为类型收窄（决策框载荷需要完整 plan）。
+        if (!plan) return;
         // 不创建任何会话：把「有损裁剪」这个决定交还用户。**预检锁由 finally 释放** ——
         // 用户可能点取消，也可能转去点别的引擎；锁留到决策框期，取消后入口就永久
         // 禁用了（EngineBadge 一直转圈）。决策框期不持锁是有意为之：它不是「在途

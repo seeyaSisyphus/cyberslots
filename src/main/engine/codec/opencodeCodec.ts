@@ -40,7 +40,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { log } from '../../log/logger';
 import { sleep } from '../../util/async';
 import { subagentGoalText, subagentResultText, tallySubagentCard, type SubagentTally } from './subagentCard';
-import type { NativeCodec, NativeCodecContext, NativeCodecStats } from './types';
+import { NativeInjectFailure, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './types';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages, type InlineImageData } from './inlineImages';
 
 /** 未完成/失败工具的 output 前置标记（与 claudeCodec / codexCodec / ompCodec **同口径**）。 */
@@ -519,31 +519,54 @@ export async function injectOpencodeV2History(
   }
 
   // ② 先清占位会话（不存在 = 已经干净，按成功处理）。
-  const del = await transport.deleteSession(ctx.sessionId);
-  if (!del.ok) {
-    throw new Error(
-      `opencode v2 injection: failed to clear placeholder session ${ctx.sessionId} (HTTP ${del.status})${del.error ? `: ${del.error}` : ''}`,
+  // 网络层抛出与 HTTP 失败同义：注入尚未开始（阶段 pre-import）。
+  let del: { ok: boolean; status: number; error?: string } | undefined;
+  try {
+    del = await transport.deleteSession(ctx.sessionId);
+  } catch (err) {
+    throw new NativeInjectFailure(
+      'pre-import',
+      `opencode v2 injection: clear placeholder threw: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!del || !del.ok) {
+    throw new NativeInjectFailure(
+      'pre-import',
+      `opencode v2 injection: failed to clear placeholder session ${ctx.sessionId} (HTTP ${del?.status ?? '?'})${del?.error ? `: ${del.error}` : ''}`,
     );
   }
 
   // ③ 导入（重试点是「整体重试」：import 是幂等的**建**操作，失败后 id 仍为空）。
   let lastError = '';
   for (let attempt = 1; attempt <= MAX_IMPORT_ATTEMPTS; attempt++) {
-    const res = await transport.importSession(payload);
-    if (res.ok) {
+    let res: { ok: boolean; status: number; error?: string } | undefined;
+    try {
+      res = await transport.importSession(payload);
+    } catch (err) {
+      // 网络层抛出（连接被拒/超时）与 HTTP 失败同义：占位已删、导入未生效。
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+    if (res?.ok) {
       lastError = '';
       break;
     }
-    lastError = `HTTP ${res.status}${res.error ? `: ${res.error}` : ''}`;
-    // 409 = id 已被占（半途成功 / 并发）：再删一次重试。
-    if (res.status === 409 && attempt < MAX_IMPORT_ATTEMPTS) {
-      await transport.deleteSession(ctx.sessionId);
-      continue;
+    if (res) {
+      lastError = `HTTP ${res.status}${res.error ? `: ${res.error}` : ''}`;
+      // 409 = id 已被占（半途成功 / 并发）：再删一次重试。
+      if (res.status === 409 && attempt < MAX_IMPORT_ATTEMPTS) {
+        try {
+          await transport.deleteSession(ctx.sessionId);
+        } catch {
+          // 清占位抛错：占位可能已被删/响应丢失。下一轮 import 仍 409 的话会走到
+          // 循环末尾的 session-destroyed 收尾（清 id + 关闭会话），不在这里猜阶段。
+        }
+        continue;
+      }
     }
     if (attempt >= MAX_IMPORT_ATTEMPTS) break;
     await sleep(150);
   }
-  if (lastError) throw new Error(`opencode v2 injection: import failed (${lastError})`);
+  if (lastError) throw new NativeInjectFailure('session-destroyed', `opencode v2 injection: import failed (${lastError})`);
 
   // ④ 回读校验：**200 ≠ 生效**。
   const expected = new Set(payload.messages.map((m) => String(m.id)));
@@ -554,7 +577,10 @@ export async function injectOpencodeV2History(
     try {
       ids = await transport.readMessageIds(ctx.sessionId);
     } catch (err) {
-      throw new Error(`opencode v2 injection: readback failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw new NativeInjectFailure(
+        'imported-unverified',
+        `opencode v2 injection: readback failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
     const got = new Set(ids);
     missing = 0;
@@ -562,7 +588,8 @@ export async function injectOpencodeV2History(
     if (missing === 0) break;
   }
   if (missing > 0) {
-    throw new Error(
+    throw new NativeInjectFailure(
+      'imported-unverified',
       `opencode v2 injection: readback verification failed — ${missing}/${expected.size} messages did not materialize`,
     );
   }
@@ -600,10 +627,16 @@ export const opencodeNativeCodec: NativeCodec = {
     // 形状不对的 transport（undefined / 缺方法）= 适配器没接这条通道 —— 抛可读错误
     // （调用方按失败处理并回落文本种子，绝不静默）。
     if (!transport || typeof transport.importSession !== 'function') {
-      throw new Error('opencode v2 注入通道缺失或形状不符（期望 nativeInjectTransport 返回 OpencodeV2InjectTransport）');
+      throw new NativeInjectFailure(
+        'pre-import',
+        'opencode v2 注入通道缺失或形状不符（期望 nativeInjectTransport 返回 OpencodeV2InjectTransport）',
+      );
     }
     if (typeof transport.deleteSession !== 'function' || typeof transport.readMessageIds !== 'function') {
-      throw new Error('opencode v2 注入通道缺少 deleteSession()/readMessageIds()（契约见 opencodeCodec 头部）');
+      throw new NativeInjectFailure(
+        'pre-import',
+        'opencode v2 注入通道缺少 deleteSession()/readMessageIds()（契约见 opencodeCodec 头部）',
+      );
     }
     return injectOpencodeV2History(transport, messages, ctx);
   },

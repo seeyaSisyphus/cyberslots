@@ -18,6 +18,7 @@ import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@sha
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { racesForSession } from '@shared/raceSelect';
 import { engineDisplayLabel, planModeSupported, type EngineId, type SteerCancelResult } from '@shared/types';
+import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -680,8 +681,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     engineSwitchPlanningRef.current = engineId;
     setEngineSwitchPlanning(engineId);
   };
-  /** 切引擎预检判 over（全量装不下目标窗口）时的决策框：不静默裁剪，交用户在
-   *  「取消 / 仅带最近 N 轮」里显式选。
+  /** 切引擎预检判 over 且 `fullHandoverBlocked` 为真时的决策框：不静默裁剪，交用户在
+   *  「取消 / 正文全留」里显式选。
    *  载荷与开关**分开**存：ConfirmDialog 离场期（open=false 后仍挂载约 160ms）
    *  要用同一份载荷渲染，边关边把数字清成占位符会看见文案跳变。 */
   const [engineSwitchOver, setEngineSwitchOver] = useState<{ engineId: string; plan: RemoteEngineSwitchPlan; agentPreset?: string } | null>(null);
@@ -3408,9 +3409,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   /** 切引擎编排（测量与决策分离，不替用户做有损选择）。
    *
    *  选中引擎 → 先收起选择器（契约 69：与旧版一致的既有行为）→ 纯测量预检
-   *  `session.engineSwitchPlan`，再按 tier 分流：
-   *   - ok / tight / unknown → 直接全量交接（tight 的「建议压缩」由主进程发系统公告，手机端不管）；
-   *   - over → **不 fork**，弹决策框把实测数字摆给用户，由其在「取消 / 仅带最近 N 轮」里选；
+   *  `session.engineSwitchPlan`，再按 `@shared/engineSwitch.fullHandoverBlocked` 分流：
+   *   - ok / tight / unknown → 直接全量交接（tight 不再提示）；
+   *   - over + 原生估算超过模型窗口本身 → 直接全量 fork（切后由行条兜底，契约 272）；
+   *   - 其余 over → **不 fork**，弹决策框由用户在「取消 / 正文全留」里选；
    *   - 预检本身不可用（断网 / 旧桌面无此方法）→ 不挡路，toast 说明后按全量继续
    *     （主进程侧仍有硬闸门兜底，绝不会把超载种子静默塞进目标窗口）。
    *
@@ -3441,9 +3443,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         showToast(t('engineSwitchTargetModelMissing', { model: plan.targetModelId }));
         return;
       }
-      // 有原生交接时全量档不经过文本种子，预检按实际通道给 ok；over 只在
-      // 文本种子真的装不下且没有原生出路时出现。
-      if (plan && plan.tier === 'over' && !plan.nativeCapable) {
+      // 全量档是否必须被拒 = 共享谓词唯一判据（与桌面/主进程同源）：原生超窗超过
+      // 模型窗口本身时放行、切后由行条兜底；原生预留带 / 非原生 over 交决策框。
+      if (fullHandoverBlocked(plan)) {
+        // 谓词对 null 恒 false；这里只为类型收窄（决策框载荷需要完整 plan）。
+        if (!plan) return;
         // 决策框期不持锁：它是等待人输入的静止态，不是在途动作 —— 用户可能取消或改选
         // 别的引擎，占锁会把入口永久锁死。真相干的互斥由真正 fork 时的 forkingEngine 承担。
         setEngineSwitchOver({ engineId, plan, agentPreset });

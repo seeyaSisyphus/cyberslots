@@ -31,6 +31,7 @@ vi.mock('./modelContextWindow', async (importOriginal) => {
 import type * as ModelContextWindowModule from './modelContextWindow';
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { handoverSeedBudget } from './historySeed';
+import { isContextOverflow } from '@shared/contextWindowNotice';
 import { claudeProjectSlug } from './codec/claudeCodec';
 import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
 import { worktreeService } from '../worktree/WorktreeService';
@@ -1366,6 +1367,53 @@ describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗�
     expect(rescued.contextSeed!.length).toBeLessThanOrEqual(handoverSeedBudget(1_000_000));
     expect(rescued.contextSeed).toContain('总结结论保留');
     expect(rescued.branchSeedTokens!).toBeLessThanOrEqual(rescued.contextWindow!);
+  });
+
+  it('★ 原生转录估算超过模型窗口本身：交互 full 放行，新会话 branchSeedTokens/contextWindow 让行条按 used>size 兜底', async () => {
+    // 2026-10-23 用户口径：先切过去，rail 提示「超出上下文、换更大模型」。
+    // 与上一条的区别：上一条是 (0.75W, W] 预留带（行条不会出现 → 仍拒）；
+    // 本条是估算 > W（行条必现 → 放行）。删掉 fullHandoverBlocked 的 >W 豁免，
+    // 此用例即红（fork 抛「正文全留」）。
+    const cwd = join(fakeHome, 'proj-over-model');
+    mkdirSync(cwd, { recursive: true });
+    const sm = makeSM({ claude: { modelId: 'sonnet' } });
+    injectSession(sm, metaOf('s-over-w', 'omp', { cwd, modelId: 'wb/g:deepseek-flash', contextWindow: 1_000_000 }));
+    const overMsgs: UnifiedMessage[] = [
+      userMsg(1),
+      textMsg(1, '开始排查'),
+      ...Array.from({ length: 6 }, (_, i) => ({
+        kind: 'tool_call' as const,
+        id: `huge-w-${i}`,
+        turnId: 1,
+        toolCallId: `call_huge_w_${i}`,
+        title: `src/huge-${i}.ts`,
+        toolKind: 'read',
+        status: 'completed' as const,
+        content: { text: `CHUNK_${i}_` + 'x'.repeat(500_000) },
+        createdAt: i + 2,
+      })),
+      userMsg(2),
+      textMsg(2, '总结结论保留'),
+    ];
+    seedMessages(sm, 's-over-w', overMsgs);
+    // 目标窗口 200k：原生估算 ≈937k > 200k（真超窗，不是预留带）
+    state.window = 200_000;
+
+    const plan = await sm.planEngineSwitch('s-over-w', 'claude');
+    expect(plan.nativeCapable).toBe(true);
+    expect(plan.tier).toBe('over');
+    expect(plan.estTokens).toBeGreaterThan(plan.window!);
+
+    const created = await sm.forkToEngine('s-over-w', 'claude');
+    expect(created.id).not.toBe('s-over-w');
+    expect(created.contextWindow).toBe(200_000);
+    expect(created.branchSeedTokens).toBe(plan.estTokens);
+    // 行条数据面：首回合前 used = branchSeedTokens、size = contextWindow → 严格超窗。
+    const usage = sm.usageSnapshotFor(created.id)!;
+    expect(usage).toEqual({ used: plan.estTokens, size: 200_000 });
+    expect(isContextOverflow(usage.used, usage.size)).toBe(true);
+    // 原生档不写文本种子（否则历史进两遍）
+    expect(created.contextSeed).toBeUndefined();
   });
 
   it('★ 同引擎 fork：OMP 正常会话走文件级复制保留压缩条目；父会话已超窗时自动降级 fitted 种子自愈', async () => {

@@ -397,6 +397,54 @@ describe('CronService 多目标批量任务', () => {
     expect(item.handover).toBeUndefined();
   });
 
+  it('switchEngine auto 档：nativeCapable=true 的 over 仍降级 keep-prose（cron 不看 nativeCapable）', async () => {
+    // A5 的机械锚点：交互端 native over 放行后，无人值守的 auto 档必须仍按 tier
+    // 降级（若有人把 CronService 判据改成 `over && !nativeCapable`，本用例即红）。
+    const { svc, handoverArgOf } = handoverService({
+      tier: 'over',
+      seedChars: 900_000,
+      estTokens: 900_000,
+      window: 200_000,
+      turns: 9,
+      targetModelId: 'kimi-k2',
+      ratio: 4.5,
+      nativeCapable: true,
+    });
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(handoverArgOf()).toMatchObject({ handover: { mode: 'keep-prose' } });
+  });
+
+  it('switchEngine full-or-fail 档：nativeCapable=true 的 over 仍 item error（不静默切）', async () => {
+    const { svc, sessions, itemOf } = handoverService({
+      tier: 'over',
+      seedChars: 900_000,
+      estTokens: 900_000,
+      window: 200_000,
+      turns: 9,
+      targetModelId: 'kimi-k2',
+      ratio: 4.5,
+      nativeCapable: true,
+    });
+    svc.save(task({ switchEngine: 'kimi', handover: 'full-or-fail' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('error'));
+    expect(sessions.forkToEngine).not.toHaveBeenCalled();
+    expect(itemOf().error).toContain('装不下目标窗口');
+  });
+
+  it('switchEngine full-or-fail 档：预检失败（plan 缺席）→ item error，不按全量档硬切', async () => {
+    // HEAD 时 SessionManager 硬闸会拒绝装不下的全量档，所以「plan 缺席按全量走」安全；
+    // native over 放行后这条兜底消失，cron 必须自己兑现「装不下即失败」。
+    const { svc, sessions, itemOf } = handoverService(undefined);
+    svc.save(task({ switchEngine: 'kimi', handover: 'full-or-fail' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('error'));
+    expect(sessions.forkToEngine).not.toHaveBeenCalled();
+    expect(itemOf().error).toContain('无法测量');
+  });
+
   it('switchEngine 历史 { recent: N } 旧档 → 归一化为 auto（装得下即全量，不写 handover）', async () => {
     const { svc, handoverArgOf, itemOf } = handoverService({
       tier: 'ok',

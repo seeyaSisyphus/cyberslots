@@ -127,4 +127,31 @@ describe('RemoteService models.pending 投影（启动期暂定列表标记）',
     const svc = makeService(metaOf('idle'));
     expect('pending' in svc.buildRuntimeView(metaOf('idle')).models).toBe(false);
   });
+
+  it('★ 目录兜底表：无缓存/快照时 available 含全目录且不再标 pending（fork 后 warmUp 前可换模型）', () => {
+    const svc = makeService(metaOf('starting'));
+    svc.setModelFallback('omp', ['p/a', 'p/b', 'p/c']);
+    const view = svc.buildRuntimeView(metaOf('starting'));
+    expect(view.models.available).toEqual(expect.arrayContaining(['p/a', 'p/b', 'p/c']));
+    // 当前模型必须始终在列表内（旧目录/已下架时也不能丢当前选择）。
+    expect(view.models.available).toContain('workbuddy/global:deepseek-v4.1-flash');
+    // 有真实目录兜底就不是「暂定单条」→ 不闪 loading。
+    expect(view.models.pending).toBeUndefined();
+  });
+
+  it('★ 事件缓存的 available 为空 → 目录兜底表补全（不被空值域覆盖）', () => {
+    const svc = makeService(metaOf('starting'));
+    svc.setModelFallback('omp', ['p/a', 'p/b']);
+    svc.ingestEngineEvents([env({ type: 'models.update', current: 'p/a', available: [] })]);
+    const view = svc.buildRuntimeView(metaOf('starting'));
+    expect(view.models.available).toEqual(expect.arrayContaining(['p/a', 'p/b']));
+    expect(view.models.available).toContain('workbuddy/global:deepseek-v4.1-flash');
+  });
+
+  it('★ 事件缓存 available 非空但缺当前模型 → 当前模型补回（旧目录/刚切到新模型）', () => {
+    const svc = makeService(metaOf('idle'));
+    svc.ingestEngineEvents([env({ type: 'models.update', current: 'p/a', available: ['p/a', 'p/b'] })]);
+    const view = svc.buildRuntimeView(metaOf('idle'));
+    expect(view.models.available).toContain('workbuddy/global:deepseek-v4.1-flash');
+  });
 });

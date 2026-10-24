@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import { estimateSeedTokens } from './historySeed';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -224,6 +225,9 @@ describe('SessionManager 恢复会话用量种子', () => {
     const smx = sm as unknown as SMInternals;
     injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
     await smx.saveMessages('b1', [turnEnd(900000, 1)]);
+    // 先填一次 usageSeedCache（旧种子 80k）：退役时必须一并清缓存，否则下面
+    // 仍会命中旧种子（branchSeedTokens 已 undefined，但缓存键只含消息戳）。
+    expect(sm.usageSnapshotFor('b1')!.used).toBe(80000);
     // 引擎首个回合实报真实占用（size 有值）→ 退役 branchSeedTokens
     smx.onEngineEvent('b1', { type: 'usage.update', used: 51000, size: 200000 });
     expect(smx.sessions.get('b1')!.meta.branchSeedTokens).toBeUndefined();
@@ -250,7 +254,11 @@ describe('SessionManager 恢复会话用量种子', () => {
     const branch = await sm.fork('src');
     expect(branch.id).not.toBe('src');
     expect(branch.contextWindow).toBe(200000);
-    // 同引擎 fork 不设 branchSeedTokens（父读数即分支准确占用，J2）
-    expect(branch.branchSeedTokens).toBeUndefined();
+    // 同引擎 fork：**文件级**复制不设 branchSeedTokens（父读数即分支准确占用）；
+    // 本用例是假 adapter + 无 codex 转录文件 → 走种子档，HEAD 起会写交接量种子
+    // （= 种子字符数）供首回合前占用环。两者都不得漏。
+    expect(branch.contextSeed).toBeDefined();
+    expect(branch.branchSeedTokens).toBe(estimateSeedTokens(branch.contextSeed!.length));
+    expect(branch.branchSeedTokens!).toBeLessThanOrEqual(200000 * 0.75);
   });
 });

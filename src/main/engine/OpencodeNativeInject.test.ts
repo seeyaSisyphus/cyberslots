@@ -30,6 +30,7 @@ vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { worktreeService } from '../worktree/WorktreeService';
 import type { OpencodeImportPayload, OpencodeV2InjectTransport } from './codec/opencodeCodec';
+import { estimateSeedTokens } from './historySeed';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -167,7 +168,7 @@ function history(n: number): UnifiedMessage[] {
  *   · `delete` → 清掉该 id；
  *   · `failImport` → 直接 500（真失败）。
  */
-function fakeServer(opts: { failImport?: boolean; failDelete?: boolean } = {}) {
+function fakeServer(opts: { failImport?: boolean; failDelete?: boolean; failReadback?: boolean } = {}) {
   const imported: OpencodeImportPayload[] = [];
   const calls: string[] = [];
   /** 已存在的会话 id（适配器 start() 建的占位）。 */
@@ -194,6 +195,8 @@ function fakeServer(opts: { failImport?: boolean; failDelete?: boolean } = {}) {
     },
     async readMessageIds(sid) {
       calls.push('read');
+      // 回读失败（200 但读模型滞后/不全）→ imported-unverified 阶段。
+      if (opts.failReadback) return [];
       return stored.get(sid) ?? [];
     },
   };
@@ -310,11 +313,44 @@ describe('协议级交接（真 opencode v2 codec + 假传输层）', () => {
 
       expect(live.meta.nativeHandoverPending).toBeUndefined(); // 失败也不留标记（不重试）
       expect(live.meta.contextSeed).toContain('【助手】回答 3 的内容'); // 有损种子兜底
+      // session-destroyed：占位已删、import 失败 → 引擎会话不存在，必须清 id 并关闭；
+      // 否则下一次 prompt POST 到已删会话（404 被吞、回合挂到看门狗）。
+      expect(live.meta.engineSessionId).toBeUndefined();
+      expect(live.meta.status).toBe('closed');
+      // 回落的是文本种子 → 行条按实际种子量，而不是原生转录估算。
+      expect(live.meta.branchSeedTokens).toBe(estimateSeedTokens(live.meta.contextSeed!.length));
       expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', expect.stringContaining('native injection failed'));
       // 文案同 SessionManager.nativeInject.test.ts：只能报「未能核实」（客户端无法区分
       // 「真失败」与「已写入但读模型滞后」），并如实提示可能的重复上下文。
       expect(systemTexts(sm, created.id).some((t) => t.includes('⚠ 原生注入未能核实'))).toBe(true);
       // 没走成原生档：预置回执一并撤掉。
+      expect(sm.handoverReceipt(created.id)).toBeUndefined();
+    } finally {
+      auditSpy.mockRestore();
+    }
+  });
+
+  it('★ 回读失败（200 但未物化）→ imported-unverified：不乐观下调 branchSeedTokens、不关闭会话', async () => {
+    const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });
+    const { compatAudit } = await import('./compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const created = await forkToOpencode(sm, 3);
+      const live = liveSessions(sm).get(created.id)!;
+      const nativeSeed = live.meta.branchSeedTokens!;
+      stubBuildAdapter(sm, 'ses_readback', fakeServer({ failReadback: true }).transport);
+
+      await startRuntime(sm, live);
+
+      expect(live.meta.nativeHandoverPending).toBeUndefined();
+      expect(live.meta.contextSeed).toContain('【助手】回答 3 的内容');
+      // import 已成功、回读不通过：目标引擎**可能已收到**原生历史 → 上界 = 原生估算 + 种子量，
+      // 绝不能乐观下调成种子量（那会把「可能超窗」伪装成「不超窗」）。
+      expect(live.meta.branchSeedTokens).toBe(nativeSeed + estimateSeedTokens(live.meta.contextSeed!.length));
+      // 会话仍在（import 已生效）—— 不清 id、不关闭，只回落种子。
+      expect(live.meta.engineSessionId).toBeTruthy();
+      expect(live.meta.status).not.toBe('closed');
+      expect(systemTexts(sm, created.id).some((t) => t.includes('⚠ 原生注入未能核实'))).toBe(true);
       expect(sm.handoverReceipt(created.id)).toBeUndefined();
     } finally {
       auditSpy.mockRestore();
@@ -336,6 +372,11 @@ describe('协议级交接（真 opencode v2 codec + 假传输层）', () => {
       expect(srv.calls).not.toContain('import'); // 没硬导
       expect(live.meta.contextSeed).toContain('提问 1'); // 回落种子
       expect(live.meta.nativeHandoverPending).toBeUndefined();
+      // pre-import：注入确实没发生 → branchSeedTokens 替换为实际种子量（不是 E+S）；
+      // 占位会话仍可用（不关闭、不清 id）——阶段映射写反会红。
+      expect(live.meta.engineSessionId).toBe('ses_del_fail');
+      expect(live.meta.status).not.toBe('closed');
+      expect(live.meta.branchSeedTokens).toBe(estimateSeedTokens(live.meta.contextSeed!.length));
     } finally {
       auditSpy.mockRestore();
     }

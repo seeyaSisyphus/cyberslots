@@ -72,6 +72,7 @@ function makeSM(): SessionManager {
 function stubAdapter(sink: number[]): EngineAdapter {
   return {
     setContextWindow: (size: number) => sink.push(size),
+    setModel: async () => undefined,
     dispose: async () => undefined,
   } as unknown as EngineAdapter;
 }
@@ -139,6 +140,147 @@ describe('上下文窗口下发到适配器', () => {
     state.resolved = 500_000;
     expect(() => syncWindow(sm, 's1', 'sonnet')).not.toThrow();
     await tick();
+  });
+
+  it('★ 无实时快照但有 branchSeedTokens：setModel 用种子量发 model-switch 桥接帧（手机行条随新窗口消失）', async () => {
+    const sm = makeSM();
+    const forward = vi
+      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
+      .mockImplementation(() => undefined);
+    injectSession(sm, 's1', stubAdapter([]));
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.branchSeedTokens = 287_000;
+    live.meta.contextWindow = 200_000;
+    state.resolved = 1_000_000;
+
+    await sm.setModel('s1', 'sonnet-1m');
+    await tick();
+    await tick();
+
+    expect(live.meta.contextWindow).toBe(1_000_000);
+    expect(forward).toHaveBeenCalledWith('s1', {
+      type: 'usage.update',
+      used: 287_000,
+      size: 1_000_000,
+      origin: 'model-switch',
+    });
+    expect((sm as unknown as { lastUsageSnapshot: Map<string, unknown> }).lastUsageSnapshot.get('s1')).toEqual({
+      used: 287_000,
+      size: 1_000_000,
+    });
+  });
+
+  it('★ 目录未声明窗口：回退同 engine+model 的已学窗口并桥接（契约 285）', async () => {
+    const sm = makeSM();
+    const forward = vi
+      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
+      .mockImplementation(() => undefined);
+    injectSession(sm, 's1', stubAdapter([]));
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.branchSeedTokens = 287_000;
+    live.meta.contextWindow = 200_000;
+    // 已学窗口：另一条同 engine+model 的会话（updatedAt 更新 → 取它）
+    injectSession(sm, 'peer', stubAdapter([]));
+    const peer = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('peer')!;
+    peer.meta.modelId = 'sonnet-1m';
+    peer.meta.contextWindow = 1_000_000;
+    peer.meta.updatedAt = 9;
+    // 生产里 fork/回合刚刷新，本会话 updatedAt 通常**最新**；不排除自己就会把
+    // 「旧模型窗口」当成新模型的已学窗口（自匹配）。这里刻意让本会话更新。
+    live.meta.updatedAt = 10;
+    state.resolved = 0;
+
+    await sm.setModel('s1', 'sonnet-1m');
+    await tick();
+    await tick();
+
+    expect(live.meta.contextWindow).toBe(1_000_000);
+    expect(forward).toHaveBeenCalledWith('s1', {
+      type: 'usage.update',
+      used: 287_000,
+      size: 1_000_000,
+      origin: 'model-switch',
+    });
+  });
+
+  it('★ 目录 miss 且无其它已学会话：不把本会话旧窗口当新模型窗口（自匹配防线）', async () => {
+    const sm = makeSM();
+    const forward = vi
+      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
+      .mockImplementation(() => undefined);
+    injectSession(sm, 's1', stubAdapter([]));
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.branchSeedTokens = 287_000;
+    live.meta.contextWindow = 200_000;
+    live.meta.updatedAt = 10;
+    live.meta.modelId = 'sonnet-1m';
+    state.resolved = 0;
+
+    syncWindow(sm, 's1', 'sonnet-1m');
+    await tick();
+    await tick();
+
+    // 旧窗口 200k 不是新模型的已学值：不发桥接帧、也不改窗口（诚实未知）。
+    expect(forward).not.toHaveBeenCalledWith('s1', expect.objectContaining({ type: 'usage.update' }));
+    expect(live.meta.contextWindow).toBe(200_000);
+  });
+
+  it('★ 无快照无种子：不发 usage.update，但解析到的窗口仍落盘（下次冷启动用）', async () => {
+    const sm = makeSM();
+    const forward = vi
+      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
+      .mockImplementation(() => undefined);
+    injectSession(sm, 's1', stubAdapter([]));
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.contextWindow = 200_000;
+    live.meta.modelId = 'sonnet-1m';
+    state.resolved = 1_000_000;
+
+    syncWindow(sm, 's1', 'sonnet-1m');
+    await tick();
+    await tick();
+
+    expect(forward).not.toHaveBeenCalledWith('s1', expect.objectContaining({ type: 'usage.update' }));
+    expect(live.meta.contextWindow).toBe(1_000_000);
+  });
+
+  it('★ 桥接不读消息库（防退回 usageSnapshotFor 的整库懒加载）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', stubAdapter([]));
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.branchSeedTokens = 287_000;
+    live.meta.contextWindow = 200_000;
+    live.meta.modelId = 'sonnet-1m';
+    state.resolved = 1_000_000;
+    const getMessages = vi.spyOn(sm as unknown as { getMessages: (id: string) => unknown }, 'getMessages');
+
+    syncWindow(sm, 's1', 'sonnet-1m');
+    await tick();
+    await tick();
+
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+
+  it('★ A→B→A 竞态：解析期间又切了模型 → 丢弃过期结果、不发帧', async () => {
+    const sm = makeSM();
+    const forward = vi
+      .spyOn(sm as unknown as { forward: (id: string, ev: unknown) => void }, 'forward')
+      .mockImplementation(() => undefined);
+    injectSession(sm, 's1', stubAdapter([]));
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.branchSeedTokens = 287_000;
+    live.meta.contextWindow = 200_000;
+    live.meta.modelId = 'sonnet-1m';
+    state.resolved = 1_000_000;
+
+    syncWindow(sm, 's1', 'sonnet-1m');
+    // 解析 promise 还没结算，用户又切到别的模型
+    live.meta.modelId = 'other';
+    await tick();
+    await tick();
+
+    expect(forward).not.toHaveBeenCalledWith('s1', expect.objectContaining({ type: 'usage.update' }));
+    expect(live.meta.contextWindow).toBe(200_000);
   });
 });
 

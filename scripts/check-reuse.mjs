@@ -79,6 +79,9 @@ const REPEAT_DENYLIST = [
   'shouldRenderSubagentResult',
   // 卡级 `ToolCallStatus` → 子代理状态词汇（契约 343 的显式映射归一唯一实现）
   'agentStateOfToolStatus',
+  // 切引擎全量档出口判据（主进程硬闸 / 桌面预检 / 手机预检的唯一真源）
+  'fullHandoverBlocked',
+  'useNativeHandover',
   // 时间 / 相对时间
   'timeAgo',
   'timeAgoHuman',

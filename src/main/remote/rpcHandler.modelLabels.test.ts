@@ -55,8 +55,13 @@ const OMP_META = {
   sidechat: false,
 } as unknown as SessionMeta;
 
-function makeHandler(): { rpc: RpcHandler; labelCalls: Array<{ engine: string; labels: Record<string, string> }> } {
+function makeHandler(): {
+  rpc: RpcHandler;
+  labelCalls: Array<{ engine: string; labels: Record<string, string> }>;
+  fallbackCalls: Array<{ engine: string; models: string[] }>;
+} {
   const labelCalls: Array<{ engine: string; labels: Record<string, string> }> = [];
+  const fallbackCalls: Array<{ engine: string; models: string[] }> = [];
   const rpc = new RpcHandler({
     settings: {
       get: () => ({ language: 'zh', remote: { enabled: false } }) as unknown as AppSettings,
@@ -80,11 +85,14 @@ function makeHandler(): { rpc: RpcHandler; labelCalls: Array<{ engine: string; l
       setModelLabels: (engine: string, labels: Record<string, string>) => {
         labelCalls.push({ engine, labels });
       },
+      setModelFallback: (engine: string, models: string[]) => {
+        fallbackCalls.push({ engine, models });
+      },
     } as never,
     webPush: {} as never,
     onSettingsChanged: vi.fn(),
   } as never);
-  return { rpc, labelCalls };
+  return { rpc, labelCalls, fallbackCalls };
 }
 
 describe('session.warmUp — 目录模型展示名水合', () => {
@@ -106,6 +114,13 @@ describe('session.warmUp — 目录模型展示名水合', () => {
           'workbuddy/global:deepseek-v4.1-flash': 'Global DeepSeek Flash',
           'trae/glm-5.3': 'GLM 5.3',
         },
+      },
+    ]);
+    // 模型列表兜底投影（契约 380）：fork 后 warmUp 前手机端也要能选到目标引擎全目录。
+    expect(h.fallbackCalls).toEqual([
+      {
+        engine: 'omp',
+        models: ['workbuddy/global:deepseek-v4.1-flash', 'trae/kimi-k3', 'trae/glm-5.3'],
       },
     ]);
   });

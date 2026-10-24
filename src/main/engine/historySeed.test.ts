@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { type UnifiedMessage } from '@shared/types';
-import { SEED_IMAGE_DESC_CAP, SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics } from './historySeed';
+import { SEED_IMAGE_DESC_CAP, SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
 import type { HistoryImageOutcome } from './visionBridge';
 
 function userMsg(attachments?: string[], text = '看看这张图', id = 'u1'): UnifiedMessage {
@@ -432,6 +432,19 @@ describe('handoverSeedBudget（「正文全留」档的预算真源）', () => {
     expect(handoverSeedBudget(undefined)).toBe(SEED_MAX_CHARS);
     expect(handoverSeedBudget(0)).toBe(SEED_MAX_CHARS);
     expect(handoverSeedBudget(1_000)).toBe(SEED_MAX_CHARS);
+  });
+});
+
+describe('textSeedFits（全量文本种子可投递性唯一判据）', () => {
+  it('窗口已知：按可用窗口（0.75W）判，边界含等号', () => {
+    expect(textSeedFits(200_000, 150_000)).toBe(true);
+    expect(textSeedFits(200_000, 150_001)).toBe(false);
+  });
+
+  it('窗口未知 / 0：按绝对可投递上限判', () => {
+    expect(textSeedFits(undefined, 1_200_000)).toBe(true);
+    expect(textSeedFits(undefined, 1_200_001)).toBe(false);
+    expect(textSeedFits(0, 1_200_001)).toBe(false);
   });
 });
 

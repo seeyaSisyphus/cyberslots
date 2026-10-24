@@ -191,3 +191,5 @@
 
 463. **批量子代理派发按成员拆卡契约（强制）**：引擎一次派发携带多个子代理时（omp `task` 的 `args.tasks[]`），正文必须按成员拆成 N 张子代理卡、父派发卡不呈现；卡号取**稳定槽位键**（`subagent-card:<parentToolCallId>:<slotIndex>`），引擎侧可变 id（模型自选 name，可重复）只作寻址 / 取消 / rail 键。每张卡只承载自己的任务书、模型、进度、转录、结果、用量与停止入口，卡级 last-writer 字段不得跨成员复用；rail 保持逐子代理并与正文 1:1。历史批量卡（`transcriptIds.length > 1`）不做消息迁移，只按成员名单回退（卡头成员名 + 按成员抽屉），非主成员转录从主成员 `sessionFile` 同目录派生 `<agentId>.jsonl` 读取。
 465. **引擎适配器的非图片附件兜底契约（强制）**：`prompt` / `steer` 协议没有文件块时（如 OMP RPC 只收 `images`），适配器**必须**把非图片附件降级为 `[附件] <path>` 正文注记（与 `SessionManager` goal 通道、codex / opencode 同格式），严禁静默丢弃或只留 debug 日志；读不出内联数据的图片（超大 / 损坏 / 缺失）同样降级为注记。空消息红线的判据必须基于**注记后的正文**：纯文档消息不得被误杀，「无正文且无附件」仍须拒发。
+
+469. **切引擎全量档出口判据单一真源与原生超窗行条兜底契约（强制）**：全量交接是否必须被拒只能由 `@shared/engineSwitch.fullHandoverBlocked` 判定（主进程硬闸、桌面预检、手机预检三处同源，`check-reuse` R1 登记），`EngineSwitchPlan.tier` 只是测量值（cron 仍按 over 降级/失败），严禁各端再写 `over && !nativeCapable` 之类内联判据。原生交接可用时只有估算**超过模型窗口本身**才放行（切后由 `branchSeedTokens`/`contextWindow` 派生的超窗行条按 `used>size` 兜底）；`(0.75W, W]` 预留带行条不会出现，必须仍交「正文全留」决策框。原生失败回落文本种子前必须过 `historySeed.textSeedFits`（早闸用 `seedChars` 下界、含图历史按实际种子长度补判），且 `branchSeedTokens` 随实际交付量与注入失败阶段改写并同批失效 `usageSeedCache`。
