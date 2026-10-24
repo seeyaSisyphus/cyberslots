@@ -327,6 +327,9 @@ interface RemoteStore extends PersistedState {
   /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
    *  新建对话后无需等待 session.list 往返即可渲染 SessionPage 并发消息。 */
   upsertSession: (summary: SessionSummary) => void;
+  /** 会话投影局部乐观补丁（cwd/workspaceRoots/status 等）：RPC 权威返回时已按快照
+   *  写回，紧跟着的 listChanged/session.list 对账同值收敛；失败路径由调用方回滚。 */
+  patchSession: (sessionId: string, patch: Partial<SessionSummary>) => void;
   /** 拉首页卡片摘要（session.digests）；在途去重，失败静默。 */
   refreshDigests: () => Promise<void>;
   /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast；锁定会话不可归档。
@@ -1194,6 +1197,10 @@ export const useRemoteStore = create<RemoteStore>()(
           sessions: [summary, ...get().sessions.filter((s) => s.id !== summary.id)],
           sessionsLoaded: true,
         });
+      },
+
+      patchSession: (sessionId, patch) => {
+        set({ sessions: get().sessions.map((s) => (s.id === sessionId ? { ...s, ...patch } : s)) });
       },
 
       archiveSession: async (sessionId) => {

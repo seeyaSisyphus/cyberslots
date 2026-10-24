@@ -142,9 +142,10 @@ if (resp.error) p.reject(new RpcError(resp.error.code, resp.error.message, resp.
 - **移除** —— 走 `session.workspaceUpdate { members: roots.filter(r !== root) }`，≤1 个根时按钮禁用；
 - **添加** —— 复用 `mobile/src/components/FolderBrowser.tsx`，选中目录 → 走 `session.workspaceUpdate { members: [...roots, dir] }`（已存在时 toast 提示）；
 
-- **busy 状态分级与实时回流**：
-  - **状态分级**：对齐桌面端口径，明确区分「引擎启动中，完成后即可调整」（`workspaceBusyStarting`，适用于添加目录后触发的引擎热重启）与「会话进行中，结束后才能调整」（`workspaceBusyWorking`，适用于 AI 推理或等待交互中）；全量接入 i18n 字典，消除硬编码；
-  - **实时状态订阅回流**：抽屉由原先只看打开时的静态 `meta.status` 改为直接订阅 `useRemoteStore` 的实时 `session.status`（快照降级兜底）；引擎热重启完成后 busy 提示即时自动消失，按钮恢复可用，无需重新打开抽屉。
+- **在途反馈零位移（2026-10-24 收口）**：
+  - **交互闸门只认回合在途**：`turnBusy = running || awaiting`。切目录触发的引擎热重启（`starting`）是本抽屉自己引发的后台动作、RPC 返回时 cwd 已落账，不再锁面板；旧实现把 `starting` 并入 `busy` 并在内容尾部插入「引擎启动中，完成后即可调整」提示行，卡片被顶起约 26px、RPC 返回后又跌落；
+  - **反馈锚定被操作行**：新增 `actingRoot`（在途目标目录）与 `syncingSlow`（500ms 防闪）——目标行「切换」钮原位换 `BrandSpinner`，副标题仅在热重启超过 500ms 时替换为「正在同步引擎…」（行高恒定）；成功后 `optimisticCwd` 立即翻转「工作中」徽标归属，Toast 定向为「已切换工作目录至『X』」（增删目录仍为「工作区已更新」）；
+  - **旧态空窗收口**：`apply` 成功即 `patchSession(meta.id, { cwd, workspaceId, workspaceRoots, status })` 写回 store——主进程 `rehomeRuntime` 在 RPC return 前已同步置 `status='starting'`，补丁与其同值；`refreshSessions` 只做对账。旧实现 `liveStatus ?? meta.status` 在回流前拿到 store 旧 `idle`，`busy` 在 true→false→true→false 间二连翻转，表现为按钮灰度与提示行各闪两次。
 
 `apply(args)` 一份提交函数走完三种返回（`RemoteSessionWorkspaceUpdateResult`）：
 
@@ -158,13 +159,17 @@ const apply = async (args: UpdateArgs): Promise<void> => {
   );
   if (r.ambiguous?.length) { setAmbiguous(r.ambiguous); return; }
   if (r.untrusted)         { setTrustAsk(r.untrusted); return; }
-  setRoots(r.meta.workspaceRoots ?? [r.meta.cwd]);
+  setRoots(nextRoots);
+  setOptimisticCwd(nextCwd);
+  // 权威返回即乐观补丁：消除在途态结束到 session.list 回流之间的旧态空窗
+  patchSession(meta.id, { cwd: r.meta.cwd, workspaceId: r.meta.workspaceId,
+    workspaceRoots: r.meta.workspaceRoots, status: r.meta.status });
   onChanged(r.meta);     // 详情页用最新 meta 就地刷新
-  showToast('工作区已更新');
+  showToast(args.activeCwd && !args.members ? t('workspaceSwitchedTo', { name }) : t('workspaceUpdated'));
 };
 ```
 
-- **成功** —— 就地刷新 `roots` + 通过 `onChanged` 让父组件（`SessionPage`）用返回的 `meta` 更新 store；同时 `refreshSessions()` 触发侧栏对账
+- **成功** —— 就地刷新 `roots` 与乐观 cwd，`patchSession` 同步写回 store（cwd/status），`onChanged` 让父组件（`SessionPage`）用返回的 `meta` 刷新 `wsMeta`；`refreshSessions()` 仅做侧栏对账
 - **ambiguous** —— 弹层内替换为列表选择器，选中带 `workspaceId` 原样重试（用 `pendingRef.current` 暂存最近动作）
 - **untrusted** —— 弹层内替换为信任确认卡（与桌面 `TrustDialog` 类似但更紧凑），确认 → `trust.confirm` → 清 `trustAsk` → 用 `pendingRef.current` 调回 `apply(args)` 再走一遍
 

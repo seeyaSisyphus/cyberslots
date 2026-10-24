@@ -3,8 +3,10 @@
  *
  * WorkspaceSheet 工作区抽屉测试：
  * 1. 隔离会话：检出路径（userData\worktrees\…\cs-MMDD-xxxx）换回源仓库名/源路径展示；
- * 2. 引擎重启中（starting）与会话执行中（running）提示分开表达；
- * 3. 忙碌提示取 store 实时状态：meta 快照 starting 但 store 已 idle → 提示消失（不残留）。
+ * 2. 切目录引发的后台热重启对用户透明：starting 不锁面板、不弹底部提示行（零布局位移）；
+ * 3. 回合在途（running/awaiting）仍拦截交互并给出「会话进行中」提示；
+ * 4. store 旧态空窗：apply 成功后乐观 patchSession 写回 cwd/status，acting=false 撞上
+ *    旧 idle 不再把刚触发的热重启误判成「已就绪」（二连闪回归）。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -19,7 +21,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 );
 
 import { WorkspaceSheet } from './WorkspaceSheet';
-import { useRemoteStore } from '../store/remoteStore';
+import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 import type { SafeSessionMeta, SessionSummary } from '../rpc/protocol';
 
@@ -105,31 +107,73 @@ describe('WorkspaceSheet 工作区抽屉', () => {
     expect(host.textContent).toContain('docs');
   });
 
-  it('引擎启动中与会话进行中分开表达', async () => {
-    await mount(makeMeta({ status: 'starting' }));
-    expect(host.textContent).toContain('引擎启动中');
-    expect(host.textContent).not.toContain('会话进行中');
-
-    await act(async () => {
-      root!.render(
-        <WorkspaceSheet open meta={makeMeta({ status: 'running' })} onClose={() => undefined} onChanged={() => undefined} />,
-      );
-    });
+  it('回合在途（running）显示「会话进行中」提示并锁定操作', async () => {
+    const DIR_A = 'D:\\repo\\alpha';
+    const DIR_B = 'D:\\repo\\beta';
+    await mount(makeMeta({ cwd: DIR_A, workspaceRoots: [DIR_A, DIR_B], status: 'running' }));
     expect(host.textContent).toContain('会话进行中，结束后才能调整');
+    // 非活跃行的「切换」按钮被禁用（双目录才有切换行）
+    const rows = [...host.querySelectorAll('.rounded-2xl')];
+    const rowB = rows.find((r) => r.textContent?.includes('beta'));
+    const switchBtn = [...(rowB?.querySelectorAll('button') ?? [])].find((b) => b.textContent?.trim() === '切换');
+    expect(switchBtn?.disabled).toBe(true);
+    // 添加按钮同样被锁定
+    const addBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('浏览电脑文件夹添加'));
+    expect(addBtn?.disabled).toBe(true);
   });
 
-  it('忙碌提示取 store 实时状态：快照 starting 但 store 已 idle → 提示消失', async () => {
-    useRemoteStore.setState({ sessions: [makeStoreSession('idle')] });
+  it('引擎热重启（starting）对用户透明：不锁面板、不弹底部提示行', async () => {
+    // meta 快照 starting（例如上一轮切目录刚触发热重启、抽屉重开时拿到旧快照）
     await mount(makeMeta({ status: 'starting' }));
-    // store 实时 idle 覆盖陈旧快照 → 无忙碌提示、添加按钮可用
-    expect(host.textContent).not.toContain('引擎启动中');
+    // 不显示「会话进行中」；也不显示旧的「引擎启动中」横幅（已按行内副标题内化）
     expect(host.textContent).not.toContain('会话进行中');
+    expect(host.textContent).not.toContain('引擎启动中，完成后即可调整');
+    // 添加按钮可用（不被 starting 锁死）
+    const addBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('浏览电脑文件夹添加'));
+    expect(addBtn?.disabled).toBe(false);
+  });
 
-    // store 转为 starting（引擎热重启）→ 出现「引擎启动中」而非「会话进行中」
-    await act(async () => {
-      useRemoteStore.setState({ sessions: [makeStoreSession('starting')] });
+  it('切目录成功后乐观补丁写回 store：cwd 与 status 立即更新，无需等 refreshSessions', async () => {
+    const DIR_A = 'D:\\repo\\alpha';
+    const DIR_B = 'D:\\repo\\beta';
+    useRemoteStore.setState({ sessions: [makeStoreSession('idle')] });
+    const rpcSpy = vi.mocked(client.call).mockImplementation(async (method) => {
+      if (method === 'session.workspaceUpdate') {
+        return {
+          meta: makeMeta({ cwd: DIR_B, workspaceRoots: [DIR_A, DIR_B], status: 'starting' }),
+          settings: {},
+        };
+      }
+      return {};
     });
-    expect(host.textContent).toContain('引擎启动中');
-    expect(host.textContent).not.toContain('会话进行中');
+    const onChanged = vi.fn();
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <WorkspaceSheet open meta={makeMeta({ cwd: DIR_A, workspaceRoots: [DIR_A, DIR_B], status: 'idle' })} onClose={() => undefined} onChanged={onChanged} />,
+      );
+    });
+    await act(async () => {});
+
+    // 点击 DIR_B 行的「切换」
+    const rows = [...host.querySelectorAll('.rounded-2xl')];
+    const rowB = rows.find((r) => r.textContent?.includes('beta'));
+    const switchBtn = [...(rowB?.querySelectorAll('button') ?? [])].find((b) => b.textContent?.trim() === '切换');
+    expect(switchBtn).toBeDefined();
+    await act(async () => {
+      switchBtn!.click();
+      await Promise.resolve();
+    });
+
+    // onChanged 收到新 meta；store 里的会话被乐观补丁更新为 starting + 新 cwd
+    expect(onChanged).toHaveBeenCalled();
+    const stored = useRemoteStore.getState().sessions.find((s) => s.id === SID);
+    expect(stored?.status).toBe('starting');
+    expect(stored?.cwd).toBe(DIR_B);
+    // 徽标归属立即翻转：DIR_B 行显示「工作中」，DIR_A 行恢复「切换」按钮
+    expect(rowB?.textContent).toContain('工作中');
+    const rowA = rows.find((r) => r.textContent?.includes('alpha'));
+    expect(rowA?.textContent).toContain('切换');
+    rpcSpy.mockRestore();
   });
 });
