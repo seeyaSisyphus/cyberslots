@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-10-23.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-10-24.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -18,7 +18,7 @@
     "mobile/src/components/TurnParts.tsx": {
       "branches": 721,
       "statements": 836,
-      "bytes": 174045
+      "bytes": 173678
     },
     "mobile/src/pages/HomePage.tsx": {
       "branches": 504,
@@ -31,19 +31,19 @@
       "bytes": 386102
     },
     "src/main/browser/BrowserService.ts": {
-      "branches": 690,
-      "statements": 1731,
-      "bytes": 161756
+      "branches": 658,
+      "statements": 1704,
+      "bytes": 159850
     },
     "src/main/config/settings.ts": {
-      "branches": 614,
-      "statements": 783,
-      "bytes": 77520
+      "branches": 617,
+      "statements": 788,
+      "bytes": 78224
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2243,
-      "statements": 5076,
-      "bytes": 677070
+      "branches": 2250,
+      "statements": 5065,
+      "bytes": 677336
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -61,9 +61,9 @@
       "bytes": 164165
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 641,
-      "statements": 1602,
-      "bytes": 204289
+      "branches": 636,
+      "statements": 1596,
+      "bytes": 203937
     },
     "src/main/engine/dsh/protocol.ts": {
       "branches": 482,
@@ -76,9 +76,9 @@
       "bytes": 173051
     },
     "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1204,
-      "statements": 2414,
-      "bytes": 233159
+      "branches": 1200,
+      "statements": 2412,
+      "bytes": 233358
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 719,
@@ -96,9 +96,9 @@
       "bytes": 260846
     },
     "src/main/webbrowser/WebBrowserService.ts": {
-      "branches": 1131,
-      "statements": 2725,
-      "bytes": 238434
+      "branches": 1048,
+      "statements": 2545,
+      "bytes": 224139
     },
     "src/main/worktree/WorktreeService.ts": {
       "branches": 440,
@@ -118,7 +118,7 @@
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 825,
       "statements": 1429,
-      "bytes": 272278
+      "bytes": 273094
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -132,8 +132,8 @@
     },
     "src/shared/types.ts": {
       "branches": 8,
-      "statements": 232,
-      "bytes": 217927
+      "statements": 233,
+      "bytes": 219641
     }
   },
   "history": [
@@ -1672,6 +1672,214 @@
         "bytes": 331782
       },
       "reason": "引导中可撤回 steer 第一版 + 手机端撤回/steerAcked 门控：新增能力面、远程 RPC、三引擎撤回实现与测试锚点，属功能新增，接受预算上涨。"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 721,
+        "statements": 836,
+        "bytes": 174045
+      },
+      "to": {
+        "branches": 721,
+        "statements": 836,
+        "bytes": 173678
+      },
+      "reason": "实测下降：bytes 174045→173678"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 690,
+        "statements": 1731,
+        "bytes": 161756
+      },
+      "to": {
+        "branches": 675,
+        "statements": 1731,
+        "bytes": 161549
+      },
+      "reason": "实测下降：branches 690→675, bytes 161756→161549"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 614,
+        "statements": 783,
+        "bytes": 77520
+      },
+      "to": {
+        "branches": 617,
+        "statements": 788,
+        "bytes": 78224
+      },
+      "reason": "用量按渠道自动合并模型（方案B）：新增 usageGrouping 设置字段/消毒、ModelUsageRow unpriced/costPartial、费率区开关行；SessionManager 净减（桶逻辑下沉 usageGrouping）"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 641,
+        "statements": 1602,
+        "bytes": 204289
+      },
+      "to": {
+        "branches": 636,
+        "statements": 1596,
+        "bytes": 203937
+      },
+      "reason": "实测下降：branches 641→636, statements 1602→1596, bytes 204289→203937"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2243,
+        "statements": 5076,
+        "bytes": 677070
+      },
+      "to": {
+        "branches": 2239,
+        "statements": 5054,
+        "bytes": 676641
+      },
+      "reason": "实测下降：branches 2243→2239, statements 5076→5054, bytes 677070→676641"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1131,
+        "statements": 2725,
+        "bytes": 238434
+      },
+      "to": {
+        "branches": 1131,
+        "statements": 2724,
+        "bytes": 238426
+      },
+      "reason": "实测下降：statements 2725→2724, bytes 238434→238426"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 825,
+        "statements": 1429,
+        "bytes": 272278
+      },
+      "to": {
+        "branches": 825,
+        "statements": 1429,
+        "bytes": 273094
+      },
+      "reason": "用量按渠道自动合并模型（方案B）：新增 usageGrouping 设置字段/消毒、ModelUsageRow unpriced/costPartial、费率区开关行；SessionManager 净减（桶逻辑下沉 usageGrouping）"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 232,
+        "bytes": 217927
+      },
+      "to": {
+        "branches": 8,
+        "statements": 233,
+        "bytes": 219377
+      },
+      "reason": "用量按渠道自动合并模型（方案B）：新增 usageGrouping 设置字段/消毒、ModelUsageRow unpriced/costPartial、费率区开关行；SessionManager 净减（桶逻辑下沉 usageGrouping）"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 675,
+        "statements": 1731,
+        "bytes": 161549
+      },
+      "to": {
+        "branches": 658,
+        "statements": 1704,
+        "bytes": 159850
+      },
+      "reason": "实测下降：branches 675→658, statements 1731→1704, bytes 161549→159850"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1204,
+        "statements": 2414,
+        "bytes": 233159
+      },
+      "to": {
+        "branches": 1200,
+        "statements": 2412,
+        "bytes": 233358
+      },
+      "reason": "用量按渠道自动合并模型（方案B）：SessionManager 新增赛马归并 unpriced/costPartial 显式重建；types.ts/OmpAdapter 的上涨为并发会话（output-rate / omp tool）在 22:16 基线后的改动，按契约 359 仅刷新棘轮基线、不认领其语义"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2239,
+        "statements": 5054,
+        "bytes": 676641
+      },
+      "to": {
+        "branches": 2250,
+        "statements": 5065,
+        "bytes": 677336
+      },
+      "reason": "用量按渠道自动合并模型（方案B）：SessionManager 新增赛马归并 unpriced/costPartial 显式重建；types.ts/OmpAdapter 的上涨为并发会话（output-rate / omp tool）在 22:16 基线后的改动，按契约 359 仅刷新棘轮基线、不认领其语义"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1131,
+        "statements": 2724,
+        "bytes": 238426
+      },
+      "to": {
+        "branches": 1048,
+        "statements": 2545,
+        "bytes": 224139
+      },
+      "reason": "实测下降：branches 1131→1048, statements 2724→2545, bytes 238426→224139"
+    },
+    {
+      "date": "2026-10-24",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 233,
+        "bytes": 219377
+      },
+      "to": {
+        "branches": 8,
+        "statements": 233,
+        "bytes": 219641
+      },
+      "reason": "用量按渠道自动合并模型（方案B）：SessionManager 新增赛马归并 unpriced/costPartial 显式重建；types.ts/OmpAdapter 的上涨为并发会话（output-rate / omp tool）在 22:16 基线后的改动，按契约 359 仅刷新棘轮基线、不认领其语义"
     }
   ],
   "policyHistory": []

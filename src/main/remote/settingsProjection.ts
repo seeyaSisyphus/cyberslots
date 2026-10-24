@@ -821,6 +821,9 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     ...(s.builtinAgentTakeovers?.length ? { builtinAgentTakeovers: [...s.builtinAgentTakeovers] } : {}),
     displayCurrency: s.displayCurrency,
     cnyRate: s.cnyRate,
+    // 用量「按渠道自动合并模型」只读状态：手机端只显示 chip，不可写；
+    // 渠道/家族规则永不下发（旧桌面缺字段 = 关闭）。
+    usageGrouping: { enabled: s.usageGrouping?.enabled === true },
     mobileTheme: s.remote?.mobileTheme ?? 'dark',
     mobileLanguage: s.remote?.mobileLanguage ?? 'zh',
     codeCollapseThreshold: s.codeCollapseThreshold ?? 20,

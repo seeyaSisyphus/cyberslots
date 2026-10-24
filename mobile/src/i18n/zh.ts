@@ -1117,6 +1117,8 @@ export const zh: MobileTranslations = {
   currencyCny: '人民币 (¥)',
   usageByModel: '按模型',
   usageMergedByName: '跨引擎同名合并',
+  usageAutoGrouped: '已自动合并',
+  usageAutoGroupedHint: '按渠道 + 模型合并，费用与合计不变（桌面端设置 → 费率可开关）',
   usageSort: '排序',
   usageSortCost: '预估费用',
   usageSortRequests: '请求次数',

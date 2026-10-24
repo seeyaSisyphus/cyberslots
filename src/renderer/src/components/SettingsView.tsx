@@ -141,6 +141,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   pricing: [
     'settingsPricing', 'pricingCurrency', 'pricingCnyRate', 'pricingModelRequired',
     'pricingInvalid', 'pricingTimezoneBeijing', 'pricingTimezoneUtc',
+    'pricingAutoGroup', 'pricingAutoGroupHint',
   ],
   about: ['settingsAbout', 'aboutText', 'onboardingReplay'],
   engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliCheckAndUpdate', 'cliStateOutdated', 'cliStateDelegated', 'cliDialogUpdater', 'cliDialogSelfUpdater', 'cliDialogLatestByUpdater', 'cliSectionHint'],
@@ -1927,6 +1928,17 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
             <span className="text-[11px] text-ink-faint">{t('pricingCnyRateHint')}</span>
           </label>
           <span className="text-[11px] text-ink-faint">{t('pricingSummaryOnlyHint')}</span>
+        </div>
+        {/* 用量按渠道自动合并（总开关）：只影响用量页「按模型」列表的分组与显示名，
+            不改费率表条目、不改合计。默认关；关闭时输出与历史逐字段一致。 */}
+        <div className="mb-3 flex flex-wrap items-center gap-2.5">
+          <Toggle
+            checked={settings.usageGrouping?.enabled === true}
+            onChange={(v) => commit({ usageGrouping: { enabled: v } })}
+            ariaLabel={t('pricingAutoGroup')}
+          />
+          <span className="text-ui font-medium text-ink-soft">{t('pricingAutoGroup')}</span>
+          <span className="text-[11px] text-ink-faint">{t('pricingAutoGroupHint')}</span>
         </div>
         <div className="flex items-center gap-2">
           <div className="relative flex-1 max-w-xs">
@@ -5406,10 +5418,11 @@ export function Segmented({
   );
 }
 
-export function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }): JSX.Element {
+export function Toggle({ checked, onChange, disabled, ariaLabel }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; ariaLabel?: string }): JSX.Element {
   return (
     <button
       disabled={disabled}
+      aria-label={ariaLabel}
       onClick={() => onChange(!checked)}
       className={`h-5 w-9 shrink-0 rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${checked ? 'bg-accent' : 'bg-bg-active'}`}
     >

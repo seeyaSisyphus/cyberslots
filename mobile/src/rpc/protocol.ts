@@ -1743,6 +1743,9 @@ export interface PublicSettings {
   builtinAgentTakeovers?: string[];
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;
+  /** 用量「按渠道自动合并模型」只读状态（手机端只显示 chip，不可写）。
+   *  缺省 = 旧桌面没有该功能（按关闭处理）。 */
+  usageGrouping?: { enabled: boolean };
   /** 手机端首选主题（dark | light | system）。 */
   mobileTheme?: 'dark' | 'light' | 'system';
   /** 手机端首选语言（zh | en | auto）。 */
@@ -1783,7 +1786,7 @@ export interface PublicSettings {
  *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）
  *  同样排除：写入走 `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'usageGrouping'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1925,6 +1928,10 @@ export interface ModelUsageRow {
   outputTokens: number;
   cachedTokens: number;
   costUsd: number;
+  /** 「自动合并」开启时才有：整组无命中费率 → 渲染「—」。 */
+  unpriced?: boolean;
+  /** 「自动合并」开启时才有：有价+无价混存 → 渲染「≥」。 */
+  costPartial?: boolean;
 }
 
 export interface EngineUsageRow {
@@ -1961,6 +1968,8 @@ export interface SessionModelCost {
   cached: number;
   /** true = 该模型未匹配到费率（有实际用量但算不出价）→ 渲染层显示「—」而非 `¥0`。 */
   unpriced?: boolean;
+  /** true = 该行有价+无价混存（自动合并把多来源并一行时）→ 金额为下限，加「≥」。 */
+  costPartial?: boolean;
 }
 
 export interface SessionUsageCost {

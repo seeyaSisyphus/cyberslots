@@ -1518,6 +1518,9 @@ export interface PublicSettings {
     /** 用量统计展示币种/汇率（旧桌面可能不下发，手机端回退 usd/7.2）。 */
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;
+  /** 用量「按渠道自动合并模型」只读状态（手机端只显示 chip，不可写；
+   *  规则/标签永不下发）。缺省 = 旧桌面没有该功能（按关闭处理）。 */
+  usageGrouping?: { enabled: boolean };
   /** 手机端首选主题（dark 深色 | light 浅色纯白 | system 跟随系统；缺省 = dark）。 */
   mobileTheme?: 'dark' | 'light' | 'system';
   /** 手机端首选语言（zh 简体中文 | en English | auto 跟随系统/桌面；缺省 = zh）。 */
@@ -1639,6 +1642,10 @@ export interface RemoteModelUsageRow {
   outputTokens: number;
   cachedTokens: number;
   costUsd: number;
+  /** 「自动合并」开启时才有：整组无命中费率 → 渲染「—」。 */
+  unpriced?: boolean;
+  /** 「自动合并」开启时才有：有价+无价混存 → 渲染「≥」。 */
+  costPartial?: boolean;
 }
 
 /** 单个引擎的聚合用量。 */

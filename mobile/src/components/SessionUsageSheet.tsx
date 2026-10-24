@@ -372,8 +372,11 @@ export function SessionUsageSheet({
                           </span>
                           <span className="font-mono text-[12px] font-semibold text-accent tabular-nums">
                             {/* 未匹配费率的模型显示「—」而非 `¥0`：后者会被读成免费，
-                                而事实是价目未知（卡片下方有 costPartial 汇总说明）。 */}
-                            {bm.unpriced ? '—' : fmtCost(bm.costUsd, currency, cnyRate)}
+                                而事实是价目未知（卡片下方有 costPartial 汇总说明）。
+                                有价+无价混存 → 「≥」下限（自动合并把多来源并一行时）。 */}
+                            {bm.unpriced
+                              ? '—'
+                              : `${bm.costPartial ? '≥ ' : ''}${fmtCost(bm.costUsd, currency, cnyRate)}`}
                           </span>
                         </div>
                         <div className="mt-1.5 flex items-center justify-between text-[10.5px] font-mono text-ink-faint tabular-nums">

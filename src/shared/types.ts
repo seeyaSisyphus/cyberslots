@@ -1811,6 +1811,12 @@ export interface ModelUsageRow {
   /** 费用计算实际命中的费率条目（按模型聚合行；用于悬浮展示费率详情。
    *  未匹配费率 = undefined，此时该行费用未计入。 */
   pricing?: PricingEntry;
+  /** 「自动合并」开启时才写：整组没有任何命中费率的段 → 金额显示「—」
+   *  （不是 ¥0，后者读成免费）。关闭时该字段缺省，渲染层回退 `!pricing` 判据。 */
+  unpriced?: boolean;
+  /** 「自动合并」开启时才写：组内「有价 + 有 token 的无价」混存 → 金额为下限，
+   *  渲染层加 `≥` 前缀。零 token 段不参与（与 usageStats 既有守卫同口径）。 */
+  costPartial?: boolean;
 }
 
 /** 单个引擎的聚合用量（用量统计按引擎分类消耗）。 */
@@ -1885,6 +1891,18 @@ export interface SessionModelCost {
    *  「—」而不是 `¥0` —— 后者会被读成「这个模型免费」，而事实是价目未知。
    *  面板整体的 `costPartial` 是这些行的汇总提示。 */
   unpriced?: boolean;
+  /** true = 该行「有价 + 无价」混存（自动合并把多个来源并进一行时才可能）：
+   *  金额是下限，渲染层加 `≥` 前缀。关闭自动合并时缺省。 */
+  costPartial?: boolean;
+}
+
+/** 用量统计「按渠道自动合并模型」（设置 → 费率）。
+ *
+ *  v1 只落总开关：渠道/家族规则是 `main/usage/usageGrouping` 的内置常量。
+ *  自定义规则与编辑器在后续批次落（届时需要 sanitize + 正则预算）。
+ *  默认关 —— 关闭时 `usageStats` / `sessionUsageCost` 的输出与历史逐字段一致。 */
+export interface UsageGroupingSettings {
+  enabled: boolean;
 }
 
 /** 单条回答（turn_end 统计行）的费用计算请求。渲染层把当前消息里的
@@ -3648,6 +3666,10 @@ export interface AppSettings {
   displayCurrency: 'usd' | 'cny';
   /** 人民币汇率：1 USD = N CNY（CNY 原币模型折算 USD 与汇总显示共用，默认 7.2）。 */
   cnyRate: number;
+  /** 用量统计按渠道自动合并模型（设置 → 费率；默认关）。
+   *  开启后 `usageStats` / `sessionUsageCost` 的 byModel 行按 channel+family 合并；
+   *  关闭时输出与历史逐字段一致（不写 unpriced/costPartial 新字段）。 */
+  usageGrouping: UsageGroupingSettings;
   /** MCP 管理器 feature flag（默认开）：关闭 = 注册表条目不参与投影
    *  （browser/computer 内置链路与 claudeMcpConfig 遗留合并不受影响）。 */
   mcpManager: boolean;

@@ -9,7 +9,7 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, BrowserUseSettings, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RaceRoleDefaultSetting, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, BrowserUseSettings, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RaceRoleDefaultSetting, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, UsageGroupingSettings, VisionTarget, WindowBounds } from '@shared/types';
 import { LEGACY_ENGINE_ID_OMP_RPC, LEGACY_OMP_RPC_HIDDEN_MODELS_KEY, coerceEngineId } from '@shared/types';
 import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
@@ -700,6 +700,7 @@ const DEFAULTS: AppSettings = {
   pricingExcluded: [],
   displayCurrency: 'usd',
   cnyRate: 7.2,
+  usageGrouping: { enabled: false },
   mcpManager: true,
   skillManager: true,
   race: {
@@ -794,6 +795,14 @@ function sanitizeShadowGitSettings(raw: unknown): ShadowGitSettings {
 /** 日志保留天数消毒：1–365 取整，非法/越界回退默认 14。 */
 function retentionDays(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) ? Math.max(1, Math.min(365, Math.round(v))) : DEFAULTS.logRetentionDays;
+}
+
+/** 用量「按渠道自动合并」消毒：只认显式布尔（缺省 = 关闭）。
+ *  IPC / 手机载荷是信任边界：非对象、非布尔一律回退关闭（与
+ *  `claudeSkillProposals` 同口径）。v1 没有自定义规则字段，故无需逐条校验。 */
+function sanitizeUsageGrouping(raw: unknown): UsageGroupingSettings {
+  const enabled = !!raw && typeof raw === 'object' && (raw as { enabled?: unknown }).enabled === true;
+  return { enabled };
 }
 
 /** 排除费率 key 消毒：字符串 trim + 小写、去重、剔空。 */
@@ -1151,6 +1160,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     pricingExcluded: sanitizePricingExcluded(s.pricingExcluded),
     displayCurrency: s.displayCurrency === 'cny' ? 'cny' : 'usd',
     cnyRate: typeof s.cnyRate === 'number' && Number.isFinite(s.cnyRate) && s.cnyRate > 0 ? s.cnyRate : DEFAULTS.cnyRate,
+    usageGrouping: sanitizeUsageGrouping(s.usageGrouping),
     mcpManager: typeof s.mcpManager === 'boolean' ? s.mcpManager : DEFAULTS.mcpManager,
     skillManager: typeof s.skillManager === 'boolean' ? s.skillManager : DEFAULTS.skillManager,
     race: {
@@ -1452,6 +1462,7 @@ export class SettingsStore {
     if (patch.pricingExcluded !== undefined) clean.pricingExcluded = sanitizePricingExcluded(patch.pricingExcluded);
     if (patch.displayCurrency !== undefined) clean.displayCurrency = patch.displayCurrency === 'cny' ? 'cny' : 'usd';
     if (patch.cnyRate !== undefined && Number.isFinite(patch.cnyRate) && patch.cnyRate > 0) clean.cnyRate = patch.cnyRate;
+    if (patch.usageGrouping !== undefined) clean.usageGrouping = sanitizeUsageGrouping(patch.usageGrouping);
     if (patch.vision !== undefined) clean.vision = sanitizeVision(patch.vision);
     if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments);
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);

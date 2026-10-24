@@ -215,6 +215,9 @@ export default function UsageStatsTab(): JSX.Element {
   const lang = useI18nStore((s) => s.locale);
   const currency = settings?.displayCurrency ?? 'usd';
   const cnyRate = settings?.cnyRate ?? 7.2;
+  // 「自动合并」开关（桌面 SSOT 投影，手机只读）：进 load 依赖，否则 chip 已翻转
+  // 而数据行要等 30s 轮询才重算，二者矛盾。
+  const usageGroupingEnabled = settings?.usageGrouping?.enabled === true;
   const engines = settings?.engineOrder ?? [];
   const [engine, setEngine] = useState<string>('all');
   const [range, setRange] = useState<RangePreset>('today');
@@ -256,7 +259,7 @@ export default function UsageStatsTab(): JSX.Element {
     } finally {
       setLoading(false);
     }
-  }, [engine, range]);
+  }, [engine, range, usageGroupingEnabled]);
 
   const loadQuotas = useCallback((): void => {
     void client
@@ -433,7 +436,19 @@ export default function UsageStatsTab(): JSX.Element {
               <div className="mb-2.5 flex items-center justify-between">
                 <div className="flex items-baseline gap-1.5 min-w-0">
                   <h2 className="text-[13px] font-semibold shrink-0" style={{ color: 'var(--ink)' }}>{t('usageByModel')}</h2>
-                  <span className="text-[10.5px] truncate" style={{ color: 'var(--ink-faint)' }}>{t('usageMergedByName')}</span>
+                  {usageGroupingEnabled && (
+                    <span
+                      className="shrink-0 self-center rounded px-1.5 py-0.5 text-[10px]"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                    >
+                      {t('usageAutoGrouped')}
+                      {/* 触屏无 hover：chip 不挂 title，语义走 sr-only（契约 430）。 */}
+                      <span className="sr-only">{t('usageAutoGroupedHint')}</span>
+                    </span>
+                  )}
+                  <span className="text-[10.5px] truncate" style={{ color: 'var(--ink-faint)' }}>
+                    {t(usageGroupingEnabled ? 'usageAutoGroupedHint' : 'usageMergedByName')}
+                  </span>
                 </div>
                 <button
                   ref={sortBtnRef}
@@ -708,7 +723,7 @@ function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: stri
   );
 }
 
-function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requests: number; inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number; pricing?: { model: string } }; lang: string; currency: 'usd' | 'cny'; cnyRate: number }): JSX.Element {
+function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requests: number; inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number; pricing?: { model: string }; unpriced?: boolean; costPartial?: boolean }; lang: string; currency: 'usd' | 'cny'; cnyRate: number }): JSX.Element {
   const fresh = Math.max(0, row.inputTokens - row.cachedTokens);
   const rate = row.inputTokens > 0 ? row.cachedTokens / row.inputTokens : 0;
   const pct = Math.max(0, Math.min(100, rate * 100));
@@ -720,8 +735,11 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
           {row.model || (lang === 'zh' ? '默认模型' : 'Default Model')}
         </span>
         <span className="shrink-0 text-[11.5px] font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
-          {/* 未匹配费率 → 「—」而非 `¥0`（后者读成免费）。 */}
-          {row.pricing ? fmtCost(row.costUsd, currency, cnyRate) : '—'}
+          {/* 未匹配费率 → 「—」而非 `¥0`（后者读成免费）；有价+无价混存 →
+              「≥」下限；旧响应无 unpriced 字段时回退 `!pricing`。 */}
+          {(row.unpriced ?? !row.pricing)
+            ? '—'
+            : `${row.costPartial ? '≥ ' : ''}${fmtCost(row.costUsd, currency, cnyRate)}`}
         </span>
       </div>
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px]">

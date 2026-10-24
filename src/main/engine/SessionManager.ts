@@ -78,6 +78,7 @@ import { writeJsonAtomicSync, writeJsonAtomic } from '../util/atomicFile';
 import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { UsageLedger, usageRowFpVariants, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
 import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../usage/phantomCheckpointRows';
+import { UsageGroupBuckets } from '../usage/usageGrouping';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
@@ -8208,7 +8209,17 @@ export class SessionManager {
     };
     const meta = this.sessions.get(sessionId)?.meta;
     if (!meta || this.policyOf(meta).usageRollupExcluded) return out;
-    const modelMap = new Map(out.byModel.map((m) => [m.model.toLowerCase(), { ...m, priced: m.unpriced !== true }]));
+    const modelMap = new Map(
+      out.byModel.map((m) => [
+        m.model.toLowerCase(),
+        {
+          ...m,
+          priced: m.unpriced !== true,
+          hasUnpriced: m.unpriced === true,
+          costPartial: m.costPartial === true,
+        },
+      ]),
+    );
     const seen = new Set<string>();
     for (const roleId of this.raceRoleSessionsOf(sessionId)) {
       if (!roleId || roleId === sessionId || seen.has(roleId)) continue;
@@ -8231,19 +8242,31 @@ export class SessionManager {
       out.costPartial = out.costPartial || sub.cost.costPartial;
       for (const mb of sub.cost.byModel) {
         const key = mb.model.toLowerCase();
-        const cur = modelMap.get(key) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0, priced: false };
+        const cur = modelMap.get(key) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0, priced: false, hasUnpriced: false, costPartial: false };
         cur.costUsd += mb.costUsd;
         cur.input += mb.input;
         cur.output += mb.output;
         cur.cached += mb.cached;
-        if (mb.unpriced !== true) cur.priced = true;
+        if (mb.unpriced === true) cur.hasUnpriced = true;
+        else cur.priced = true;
+        if (mb.costPartial === true) cur.costPartial = true;
         modelMap.set(key, cur);
       }
     }
     if (out.race.sessions > 0) {
       // 与 ownUsageCost 同口径：未命中费率的模型也出行（费用 0），只按费用+token 排序。
       out.byModel = [...modelMap.values()]
-        .map(({ priced, ...m }) => ({ ...m, ...(priced ? {} : { unpriced: true as const }) }))
+        // 显式剥离内部态并重新构造：spread 残留会让「宿主无价 + 角色有价」的
+        // 同一行永远带着 `unpriced: true`（有钱的行显示成「—」）。反向
+        // 「宿主有价 + 角色无价」则必须补 `costPartial`（金额为下限，不能谎报确定值）。
+        .map(({ priced, hasUnpriced, costPartial, unpriced: _unpriced, ...m }) => {
+          const partial = costPartial || (priced && hasUnpriced);
+          return {
+            ...m,
+            ...(priced ? {} : { unpriced: true as const }),
+            ...(partial ? { costPartial: true as const } : {}),
+          };
+        })
         .sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
     }
     return out;
@@ -8273,7 +8296,7 @@ export class SessionManager {
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
-    const modelMap = new Map<string, { model: string; costUsd: number; input: number; output: number; cached: number; priced: boolean }>();
+    const bucketsForModel = new UsageGroupBuckets(this.settings.get().usageGrouping?.enabled === true);
     const liveRows = this.usageRows(sessionId, meta.modelId, meta.engine);
     const pricingTbl = pricingTable();
     /** 一行 → 合计 + 按模型桶（段级唯一算术来自 `priceRowSegments`：无分段的行
@@ -8288,16 +8311,7 @@ export class SessionManager {
       for (const s of SessionManager.priceRowSegments(r, cnyRate, pricingTbl)) {
         out.costUsd += s.costUsd;
         if (s.input + s.output + s.cached > 0 && !s.pricing) out.costPartial = true;
-        const shown = s.display || s.model || '';
-        const key = shown.toLowerCase();
-        let m = modelMap.get(key);
-        if (!m) { m = { model: shown, costUsd: 0, input: 0, output: 0, cached: 0, priced: false }; modelMap.set(key, m); }
-        m.costUsd += s.costUsd;
-        m.input += s.input;
-        m.output += s.output;
-        m.cached += s.cached;
-        // 任一段命中费率即算有价（同一展示名可能混着有价/无价段）。
-        if (s.pricing) m.priced = true;
+        bucketsForModel.add(s);
       }
     };
     for (const r of liveRows) {
@@ -8350,7 +8364,7 @@ export class SessionManager {
         }
       }
     }
-    for (const v of modelMap.values()) {
+    for (const v of bucketsForModel.rows()) {
       // 未命中费率的模型**照常出行**（费用 0）—— 用户裁决「只要用了该模型就显示
       // 出来，就算没有费率」。此前 `costUsd > 0` 的过滤让这类模型整行消失，看起来
       // 像「没统计到」（2026-09-25 实测：`wb:global:…` 2.17 亿 token 整段不见）。
@@ -8363,6 +8377,7 @@ export class SessionManager {
         output: v.output,
         cached: v.cached,
         ...(v.priced ? {} : { unpriced: true }),
+        ...(v.costPartial ? { costPartial: true } : {}),
       });
     }
     // 排序：有费用的按费用降序在前，无费率的按 token 量排在后面（两者都保留）。
@@ -8493,8 +8508,9 @@ export class SessionManager {
     const cnyRate = this.settings.get().cnyRate;
     // 费率表一次性获取，避免在 accum 紧密循环中被重复调用数千次
     const pricingTbl = pricingTable();
-    // 按模型名聚合（跨引擎同名合并）：key = 模型名（空串 = 引擎默认）。
-    const byModelMap = new Map<string, ModelUsageRow>();
+    // 按模型聚合：关闭时 = display 大小写折叠（历史口径）；开启时 = 渠道+家族
+    // （同一物理模型的不同窗口/写法/引擎来源合成一行）。
+    const bucketsForModel = new UsageGroupBuckets(this.settings.get().usageGrouping?.enabled === true);
     // 按引擎聚合（活会话行挂会话引擎，台账行自带引擎）。
     const byEngineMap = new Map<EngineId, EngineUsageRow>();
     // 跨来源去重：undo 写链窗口内，消息文件旧行可能与回退台账同回合并存。
@@ -8574,25 +8590,10 @@ export class SessionManager {
       for (const s of pricedSegs) {
         cost += s.costUsd;
         if (s.input + s.output + s.cached > 0 && !s.pricing) totals.costPartial = true;
-        // 桶键 = 段 `display` 的**大小写折叠**（引擎上报的原样模型名，含供应商分段
-        // 与 `[1M]` 变体标记）—— 与模型选择器所见一致；折叠只为把同一模型的大小写
-        // 变体合成一行（首见者的大小写即展示名）。费率仍按 `model`（归一裸名）查，
-        // 见 priceRowSegments。未命中费率的段**照常出行**（costUsd=0），费用为下限
-        // 由 totals.costPartial 提示。
-        const shown = s.display || s.model || '';
-        const key = shown.toLowerCase();
-        let mb = byModelMap.get(key);
-        if (!mb) {
-          mb = { model: shown, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
-          byModelMap.set(key, mb);
-        }
-        mb.requests += s.calls ?? 0;
-        mb.inputTokens += s.input;
-        mb.outputTokens += s.output;
-        mb.cachedTokens += s.cached;
-        mb.costUsd += s.costUsd;
-        // 同模型聚合行挂实际命中的费率条目，供渲染层悬浮展示费率详情。
-        if (s.pricing && !mb.pricing) mb.pricing = s.pricing;
+        // 桶身份/显示名/费率三态由 `usageGrouping` 单点解析（关闭 = 历史口径的
+        // display 大小写折叠；开启 = 渠道+家族）。未命中费率的段**照常出行**
+        // （costUsd=0），费用为下限由 totals.costPartial 提示。
+        bucketsForModel.add(s);
       }
       b.requests += r.calls;
       b.inputTokens += r.input;
@@ -8724,9 +8725,20 @@ export class SessionManager {
       }
     }
     totals.totalTokens = totals.inputTokens + totals.outputTokens;
-    const byModel = [...byModelMap.values()].sort(
-      (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
-    );
+    const byModel: ModelUsageRow[] = bucketsForModel
+      .rows()
+      .map((r) => ({
+        model: r.model,
+        requests: r.requests,
+        inputTokens: r.inputTokens,
+        outputTokens: r.outputTokens,
+        cachedTokens: r.cachedTokens,
+        costUsd: r.costUsd,
+        ...(r.pricing ? { pricing: r.pricing } : {}),
+        ...(r.unpriced !== undefined ? { unpriced: r.unpriced } : {}),
+        ...(r.costPartial !== undefined ? { costPartial: r.costPartial } : {}),
+      }))
+      .sort((a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens));
     const byEngine = [...byEngineMap.values()].sort(
       (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
     );

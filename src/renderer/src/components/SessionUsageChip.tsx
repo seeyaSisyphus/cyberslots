@@ -428,7 +428,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                         </span>
                       </div>
                     )}
-                    {(cost.byModel.length > 1 || cost.byModel.some((m) => m.unpriced)) &&
+                    {(cost.byModel.length > 1 || cost.byModel.some((m) => m.unpriced || m.costPartial)) &&
                       cost.byModel.map((mb) => (
                         <div
                           key={mb.model}
@@ -437,8 +437,11 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                           <span className="truncate pr-2 font-mono">{mb.model || '(default)'}</span>
                           <span className="shrink-0 tabular-nums">
                             {/* 未匹配费率的模型显示「—」而非 `¥0`：后者会被读成免费，
-                                而事实是价目未知（面板下方有 costPartial 汇总说明）。 */}
-                            {mb.unpriced ? '—' : fmtCost(mb.costUsd, currency, cnyRate)}
+                                而事实是价目未知（面板下方有 costPartial 汇总说明）。
+                                有价+无价混存 → 「≥」下限（自动合并把多来源并一行时）。 */}
+                            {mb.unpriced
+                              ? '—'
+                              : `${mb.costPartial ? '≥ ' : ''}${fmtCost(mb.costUsd, currency, cnyRate)}`}
                           </span>
                         </div>
                       ))}

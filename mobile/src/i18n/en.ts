@@ -1114,6 +1114,8 @@ export const en: MobileTranslations = {
   currencyCny: 'CNY (¥)',
   usageByModel: 'By Model',
   usageMergedByName: 'Merged by name',
+  usageAutoGrouped: 'Auto-merged',
+  usageAutoGroupedHint: 'Merged by channel + model; totals unchanged (toggle in desktop Settings → Rates)',
   usageSort: 'Sort',
   usageSortCost: 'Est. Cost',
   usageSortRequests: 'Requests',

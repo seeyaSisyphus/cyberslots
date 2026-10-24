@@ -48,3 +48,32 @@ export function stripGatewaySegments(name: string): string {
   while (i < parts.length - 1 && !/\d/.test(parts[i]!)) i++;
   return i > 0 ? parts.slice(i).join(':') : head;
 }
+
+/** 剥离**窗口/思考档位后缀**（「自动合并」的分组身份口径，非默认展示口径）。
+ *
+ *  实测形态（用户环境真实模型名）：
+ *  - 空格分隔的窗口档：`Cantus 400K` / `Cantus 1M` / `Ultimate 200K` /
+ *    `Kimi-K3.1-Pro 1M` —— 窗口不是模型身份；
+ *  - 末尾括号补注：`Sonus (Sonus 400K)` —— 整段丢弃；
+ *  - 末尾思考档：`gemini-4-argon-high` / `gemini-4-argon-medium`。
+ *
+ *  **只剥空格分隔的窗口档，不剥连字符形态**：`k3-256k` 是**独立模型**
+ *  （费率表里与 `kimi-k3` 不同价），不是 `k3` 的窗口变体 —— 剥了会把两个不同
+ *  计费模型错误合并。`deepseek-v4-pro` / `claude-haiku-4-5` / `gpt-5.4-mini`
+ *  同样不受影响（末段不是 `high|medium|low`）。
+ *
+ *  只在开启「自动合并」时参与分组键与显示名；默认展示仍只剥 `[...]`
+ *  （见 `stripModelVariantSuffix`），故本函数不改变默认口径。
+ *  幂等；剥空则原样返回。 */
+export function stripModelTierSuffix(name: string): string {
+  let out = name.trim();
+  if (!out) return out;
+  // 末尾括号补注（可连缀）：`Sonus (Sonus 400K)` → `Sonus`。
+  out = out.replace(/(?:\s*\([^()]*\))+\s*$/, '').trim();
+  // 先剥思考档、再剥窗口档：`Ultimate 200K-high` 才能一次收敛到 `Ultimate`
+  // （顺序反了会先得 `Ultimate 200K`、再调一次才稳定 —— 破坏幂等）。
+  out = out.replace(/[- ](?:high|medium|low)$/i, '').trim();
+  // 空格分隔的窗口档：`Ultimate 200K` / `Cantus 400K` / `Kimi-K3.1-Pro 1M`。
+  out = out.replace(/\s+\d+(?:\.\d+)?\s*[kKmM]$/, '').trim();
+  return out || name.trim();
+}

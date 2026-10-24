@@ -128,6 +128,9 @@ export default function UsageView(): JSX.Element | null {
   // 费率覆盖/排除/汇率变化 → load 重新创建 → 已打开的用量页立即重算。
   const userPricing = useChatStore((s) => s.settings?.userPricing);
   const pricingExcluded = useChatStore((s) => s.settings?.pricingExcluded);
+  // 「自动合并」开关同样进 load 依赖：否则设置页切换后已打开的用量页不重算，
+  // chip 说「已合并」而行还是旧的（与费率依赖同一类坑）。
+  const usageGroupingEnabled = useChatStore((s) => s.settings?.usageGrouping?.enabled === true);
   const engines = useEngineOrder();
   const [engine, setEngine] = useState<EngineId | 'all'>('all');
   const [range, setRange] = useState<RangeSel>({ preset: 'today' });
@@ -151,8 +154,9 @@ export default function UsageView(): JSX.Element | null {
     } catch {
       // 保留上一次数据，静默失败（主进程异常时不至于白屏）
     }
-    // userPricing / pricingExcluded / cnyRate 仅作依赖键：值变化时重新计算。
-  }, [engine, range, userPricing, pricingExcluded, cnyRate]);
+    // userPricing / pricingExcluded / cnyRate / usageGroupingEnabled 仅作依赖键：
+    // 值变化时重新计算（主进程按当前设置分组）。
+  }, [engine, range, userPricing, pricingExcluded, cnyRate, usageGroupingEnabled]);
 
   // 打开期间 30s 自动刷新（today/liveEnd 的 end 会随查询时刻推进）。
   useEffect(() => {
@@ -284,12 +288,23 @@ export default function UsageView(): JSX.Element | null {
             </div>
           </div>
 
-          {/* 按模型聚合 — 跨引擎同名模型合并后的分模型用量明细 */}
+          {/* 按模型聚合 — 关闭时按展示名大小写折叠；开启时按渠道+家族合并 */}
           {data && data.byModel.length > 0 && (
             <div className="mt-4 rounded-2xl border border-line bg-bg-panel p-5">
               <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                <h2 className="text-[15px] font-semibold text-ink">{t('usageByModel')}</h2>
-                <span className="text-ui text-ink-faint">{t('usageByModelHint')}</span>
+                <div className="flex min-w-0 items-center gap-2">
+                  <h2 className="text-[15px] font-semibold text-ink">{t('usageByModel')}</h2>
+                  {usageGroupingEnabled && (
+                    <Tip content={t('usageAutoGroupedHint')}>
+                      <span className="shrink-0 self-center rounded bg-accent/10 px-1.5 py-0.5 text-[10px] leading-4 text-accent">
+                        {t('usageAutoGrouped')}
+                      </span>
+                    </Tip>
+                  )}
+                </div>
+                <span className="text-ui text-ink-faint">
+                  {t(usageGroupingEnabled ? 'usageAutoGroupedHint' : 'usageByModelHint')}
+                </span>
               </div>
               <ModelBreakdown rows={data.byModel} lang={lang} />
             </div>
@@ -482,15 +497,24 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
   const pricingTooltip = (mb: ModelUsageRow): ReactNode => {
     const p = mb.pricing;
     if (!p) {
-      return (
-        <span>
-          {mb.inputTokens + mb.outputTokens + mb.cachedTokens > 0
-            ? t('usageCostPartial')
-            : t('usageCostHint')}
-        </span>
-      );
+      // 三态：整组无价（unpriced，含旧响应 `!pricing`）→ 缺费率说明；
+      // 有价+无价混存 → 下限说明（优先于多档费率）；其余 = 组内多档费率。
+      const unpriced = mb.unpriced ?? !mb.pricing;
+      if (unpriced) {
+        return (
+          <span>
+            {mb.inputTokens + mb.outputTokens + mb.cachedTokens > 0
+              ? t('usageCostPartial')
+              : t('usageCostHint')}
+          </span>
+        );
+      }
+      if (mb.costPartial) return <span>{t('usageCostPartial')}</span>;
+      return <span>{t('usageMixedRates')}</span>;
     }
-    const head = `${p.model} · ${p.currency === 'cny' ? 'CNY' : 'USD'} / 1M tokens`;
+    const head = `${p.model} · ${p.currency === 'cny' ? 'CNY' : 'USD'} / 1M tokens${
+      mb.costPartial ? ` · ${t('usageCostPartial')}` : ''
+    }`;
     const tiers = p.contextTiers ?? [];
     if (tiers.length === 0 && !p.offpeak) {
       return (
@@ -618,8 +642,11 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
             </span>
             <Tip content={pricingTooltip(mb)}>
               <span className="text-right text-ui font-medium tabular-nums text-accent">
-                {/* 未匹配费率 → 「—」而非 `¥0`（后者读成免费）；tooltip 已说明是缺费率。 */}
-                {mb.pricing ? fmtCost(mb.costUsd, currency, cnyRate) : '—'}
+                {/* 未匹配费率 → 「—」而非 `¥0`（后者读成免费）；有价+无价混存 →
+                    「≥」下限；旧响应无 unpriced 字段时回退 `!pricing`。 */}
+                {(mb.unpriced ?? !mb.pricing)
+                  ? '—'
+                  : `${mb.costPartial ? '≥ ' : ''}${fmtCost(mb.costUsd, currency, cnyRate)}`}
               </span>
             </Tip>
           </div>

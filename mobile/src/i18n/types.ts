@@ -1072,6 +1072,8 @@ export interface MobileTranslations {
 
   usageByModel: string;
   usageMergedByName: string;
+  usageAutoGrouped: string;
+  usageAutoGroupedHint: string;
   usageSort: string;
   usageSortCost: string;
   usageSortRequests: string;
