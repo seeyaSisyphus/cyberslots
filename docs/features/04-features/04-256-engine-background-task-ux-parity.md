@@ -373,3 +373,40 @@
 - 三路对抗审核（正确性 / 最小化 / 契约与可见效果）均 0 阻断 / 0 主要；按审核删掉推测性 `emitToolResult` 登记、复用 `truncateOneLine`、修正测试断言与注释。
 - **明确不做**：不为两张历史僵尸卡加 `reconcilePersistedMessages` 迁移（重载后 rail 自动清，时间线留 canceled 卡）；不改多 block 转发消息里 `return`→`continue`（既有控制流，另开任务）；不给 teammate 形态加特判（缺真机 wire 证据）；不跨引擎泛化（claude 私有协议）。
 - **待用户实测**：重启应用后跑一次含 workflow 子代理 `run_in_background` Bash 的任务；期望父会话不再新增占位卡、输入框上方无「后台任务 (N)」、旧两张卡消失；若仍出现，最可能断点是「workflow 内部 agent 的转发 tool_use 是否恒先于 task_started」。
+
+## 十二、2026-10-24 补齐：移动端后台任务等待卡文字纵向居中收口
+
+### 12.1 问题事实
+
+用户在手机端附截图报障：「等待后台任务xxxx文字没有在卡片里纵向居中」。
+
+截图实况：
+- 卡片为纯单行卡片，高 42px（含 1px 边框）；
+- 左侧为 24px 圆形沙漏图标（`self-center`，在卡片高度内居中，中心 y=21px，上下留白各 9px）；
+- 右侧为文本「等待后台任务：核查 DSH 原生变更能力」；
+- 视觉表现：右侧文字明显偏上，底部留白空旷，与左侧沙漏图标不在同一水平中心线上。
+
+### 12.2 根因与几何推导
+
+此前为实现契约 381（移动端卡片放大按钮上提标题行），`mobile/src/components/TurnParts.tsx` 的 `TaskCard` 卡头标题容器无条件声明了 `self-start` 类名：
+- **初衷**：当卡片右上角存在绝对定位的 `⤢` 放大按钮（`top-0 h-8 pt-1`，中心 y=18px）时，标题容器吸顶排布（py-2 = 8px + 标题 min-h-5 = 20px，行心 18px），使得标题行中心与 `⤢` 严格同轴（残差 ≤ 1px）。
+- **遗漏**：后台任务等待卡（`wait === true`）既无次行徽标（`!badges.metadataRow`），又无过程流放大入口（`!hasZoom`）。在此纯单行卡场景下，右侧容器内部仅有 20px 的标题行。无条件挂 `self-start` 导致右侧容器在 24px 的内容可用高度内贴顶排布（上留白 9px、下留白 13px，产生 4px 上下不对称留白差；文字中心在 y=19px，比左侧沙漏图标高出 2px）。
+
+### 12.3 改法
+
+在 `mobile/src/components/TurnParts.tsx` 中，将标题容器的纵向对齐策略由写死 `self-start` 改为按需分流：
+```tsx
+<div className={`min-w-0 flex-1 ${badges.metadataRow || hasZoom ? 'self-start' : 'self-center'}`}>
+```
+1. **有徽标行或有放大按钮时**：保持 `self-start`，确保首行标题中心（18px）与 `⤢` 放大按钮（18px）严格同轴（契约 381）；
+2. **无徽标行且无放大按钮时（后台等待卡等纯单行卡）**：切换为 `self-center`，在卡片高度内垂直居中。右侧文字中心（21px）与左侧沙漏图标中心（21px）严格同心同轴，上下留白各 11px 完全对称。
+
+### 12.4 验证
+
+1. **真实 Chromium 离屏几何探针（dpr=1）**：
+   - 修复前：`topVsBottomColGap = 4px`，`iconVsTextCenterDelta = 2px`（文字偏上 2px）；
+   - 修复后：`topVsBottomColGap = 0px`（上 11px / 下 11px），`iconVsTextCenterDelta = 0.0px`（绝对同轴）。
+2. **自动化测试覆盖与契约 203 能红自检**：
+   - `mobile/src/components/TurnParts.taskCard.test.tsx` 补充等待卡垂直居中单测；
+   - 临时回退至 `self-start` 精准红灯拦截（`expected '... self-start' to contain 'self-center'`），还原即全绿（65/65 tests PASS）；
+   - `npm run typecheck:mobile` 编译通过。

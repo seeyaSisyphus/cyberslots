@@ -1829,13 +1829,14 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {active && !wait && <AgentOrbitRing />}
         </span>
         {/* 标题（第一行独占空间）+ 自适应元数据（有角色/模型时出第二行，无则纯净单行）。
-            `self-start` 是几何刚需、不是排版偏好：卡头按钮是 `items-center`，**无徽标行**时
-            本块（20px）比左侧 24px 图标圈矮，会被居中到 10px 起 ⇒ 标题行中心 20px，而 ⤢ 的
-            定位基准是卡头顶缘（`top-1` ⇒ 中心 18px），残差 −2px 破契约 381 的「同轴 ≤1px」。
-            改为 `self-start` 后本块恒从内容盒顶（py-2 = 8px）起排 ⇒ 标题行中心恒为 18px，
-            与 ⤢ 严格同轴；**有徽标行时本块本就最高（42.25px > 24px）**，居中与顶对齐等价 ⇒
-            常见形态零变化（对抗审核 2026-10-09 逮出，探针已补无徽标行 fixture 钉住）。 */}
-        <div className="min-w-0 flex-1 self-start">
+            `self-start` 仅在「有徽标行」或「有 ⤢ 放大按钮」时生效：
+            ① 有徽标行时本块最高（42.25px > 24px 图标圈），标题从内容盒顶（py-2 = 8px）起排，
+               中心 18px 与 ⤢ 严格同轴；
+            ② 无徽标行但有 ⤢ 时，保持 self-start 使标题行中心 18px 与 ⤢ 同轴（契约 381）；
+            ③ 纯单行且无 ⤢ 放大入口时（如后台等待任务卡 wait 或无放大入口的普通单行卡），
+               必须 `self-center` 在卡片内部纵向居中（中心 20px，与左侧 24px 图标圈同心，
+               上下留白各留 10px 完全对称），严禁挂 self-start 导致文字上偏 2px 破视觉居中。 */}
+        <div className={`min-w-0 flex-1 ${badges.metadataRow || hasZoom ? 'self-start' : 'self-center'}`}>
           {/* `min-h-5`（20px 最小高）把标题行钉成定高带（与 Workflow 子代理行同款）：⤢ 的命中盒
               `top-0 h-8`（0..32px）+ `pt-1` ⇒ 内容盒 4..32，图标中心 18px 与标题行同心；
               下缘 32px 正好落在徽标行顶缘（8 + 20 + mt-1 4 = 32），故不占徽标行任何空间。

@@ -413,6 +413,27 @@ describe('后台任务等待卡（bgWait → 沙漏）', () => {
     expect(el.querySelector('[data-ic="hourglass"]')).toBeTruthy();
     expect(el.querySelector('.hourglass-flip')).toBeNull();
   });
+
+  it('等待卡文字容器在卡片里纵向居中（self-center，严禁挂 self-start 导致文字上偏）', async () => {
+    const el = await render({
+      ...BASE,
+      toolKind: 'other',
+      toolName: 'TaskOutput',
+      title: '等待后台任务：核查 DSH 原生变更能力',
+      status: 'completed',
+      task: { wait: true },
+    });
+    const titleText = el.querySelector('span.text-\\[13px\\]');
+    expect(titleText).toBeTruthy();
+    expect(titleText!.textContent).toBe('等待后台任务：核查 DSH 原生变更能力');
+
+    const titleRow = titleText!.parentElement as HTMLElement;
+    expect(titleRow.className).toContain('min-h-5');
+
+    const titleContainer = titleRow.parentElement as HTMLElement;
+    expect(titleContainer.className, '纯单行等待卡无徽标且无 ⤢，必须 self-center 纵向居中').toContain('self-center');
+    expect(titleContainer.className, '严禁挂 self-start 破坏卡片内纵向居中').not.toContain('self-start');
+  });
 });
 
 
