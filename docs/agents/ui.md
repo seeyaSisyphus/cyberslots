@@ -445,3 +445,5 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 453. **工具卡主体保真与活动组文件计数契约（强制）**：工具卡主体（命令原文 / 搜索 pattern / 文件路径 + 行区间）在 `called` 帧确定后，终态帧不得用裸工具名覆盖；搜索与命令行对象取主体原文，不按路径分隔符截断。活动组摘要的 `files` 按**唯一文件**计数（同文件全文 + 区间读多次只算 1），read 行显示行区间；压缩标题启发式只对 `toolKind` 缺省 / `other` 生效，已知类型以 `toolKind` 为权威。
 
 466. **子代理执行过程放大入口图标同构契约（强制）**：全应用所有子代理与工作流（`TaskCard` 卡头、`WorkflowCard` 成员行、移动端 `TurnParts`）的「放大查看执行过程」入口，必须统一使用 `Maximize2`（对角双向展开箭头 `⤢`）图标，严禁混用 `FileSearch` 等文件类图标破坏视觉同构；展开卡片内的次级入口亦保持统一使用 `Maximize2`，不得在图标之外额外堆叠文字 `⤢` 符号（契约 356「图形信号充足即去同义文字」）。
+
+470. **看板切引擎链折叠的代表成员判据契约（强制）**：总控台与桌面萌宠共用的会话展示集（`@shared/boardSessions` 的 `collapseChainedAncestors` / `selectBoardSessions`）折叠 `chained` 切引擎分支时，严禁沿用「存在子分支即隐藏祖先 / 只留最新叶子」的静态规则：家族内存在 `running` / `awaiting` 成员时，必须按终态谱系（无 chained 子分支的末端）各保留一名活动中成员（并行活动分支各出一卡、同链父子去重），全部结束时才收敛为最近活动的一名（`updatedAt` → `createdAt` → 深度）；`error` / `interrupted` 不参与「活动中优先」。折叠只沿 `chained` 边回溯，遇普通 fork 立即停止，严禁跨 fork 边界吞掉父卡。

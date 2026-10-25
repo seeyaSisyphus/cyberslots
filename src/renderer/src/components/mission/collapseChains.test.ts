@@ -41,6 +41,100 @@ describe('任务面板共享展示集', () => {
     expect(boardSessionLane(session)).toBeNull();
     expect(boardSessionLane(session, true)).toBe('running');
   });
+
+  it('keeps a running parent visible after returning from older engine-switch branches', () => {
+    const parent = { ...meta('parent'), status: 'running' as const, createdAt: 1, updatedAt: 300 };
+    const oldBranch = {
+      ...meta('old-branch', 'parent', true),
+      status: 'closed' as const,
+      createdAt: 2,
+      updatedAt: 100,
+      completedAt: 100,
+    };
+    const newerBranch = {
+      ...meta('newer-branch', 'parent', true),
+      status: 'idle' as const,
+      createdAt: 3,
+      updatedAt: 200,
+      completedAt: 200,
+    };
+
+    for (const sessions of [
+      [parent, oldBranch, newerBranch],
+      [oldBranch, newerBranch, parent],
+    ]) {
+      const visible = selectBoardSessions(sessions);
+      expect(ids(visible)).toEqual(['parent']);
+      expect(boardSessionLane(visible[0]!)).toBe('running');
+    }
+  });
+
+  it('keeps active sibling terminal chains visible instead of selecting only the newest sibling', () => {
+    const parent = { ...meta('parent'), updatedAt: 300, completedAt: 300 };
+    const left = { ...meta('left', 'parent', true), status: 'running' as const, createdAt: 2, updatedAt: 100 };
+    const right = { ...meta('right', 'parent', true), status: 'awaiting' as const, createdAt: 3, updatedAt: 200 };
+    const inactive = { ...meta('inactive', 'parent', true), createdAt: 4, updatedAt: 400, completedAt: 400 };
+    for (const sessions of [
+      [parent, left, right, inactive],
+      [inactive, right, left, parent],
+    ]) {
+      expect(ids(selectBoardSessions(sessions))).toEqual(ids(sessions.filter((s) => s.id === 'left' || s.id === 'right')));
+    }
+  });
+
+  it('deduplicates an active parent and child on the same terminal chain', () => {
+    const parent = { ...meta('parent'), status: 'running' as const, createdAt: 1, updatedAt: 100 };
+    const child = { ...meta('child', 'parent', true), status: 'running' as const, createdAt: 2, updatedAt: 200 };
+    expect(ids(selectBoardSessions([parent, child]))).toEqual(['child']);
+  });
+
+  it('selects only the most recently active member when every chain member is finished', () => {
+    const parent = { ...meta('parent'), updatedAt: 100, completedAt: 100 };
+    const older = { ...meta('older', 'parent', true), createdAt: 2, updatedAt: 200, completedAt: 200 };
+    const newer = { ...meta('newer', 'parent', true), createdAt: 3, updatedAt: 300, completedAt: 300 };
+    for (const sessions of [
+      [parent, older, newer],
+      [parent, newer, older],
+    ]) {
+      expect(ids(selectBoardSessions(sessions))).toEqual(['newer']);
+    }
+  });
+
+  it('uses creation time to break activity timestamp ties across sibling branches', () => {
+    const parent = { ...meta('parent'), createdAt: 1, updatedAt: 300, completedAt: 300 };
+    const older = { ...meta('older', 'parent', true), createdAt: 2, updatedAt: 300, completedAt: 300 };
+    const newer = { ...meta('newer', 'parent', true), createdAt: 3, updatedAt: 300, completedAt: 300 };
+    for (const sessions of [
+      [parent, older, newer],
+      [parent, newer, older],
+    ]) {
+      expect(ids(selectBoardSessions(sessions))).toEqual(['newer']);
+    }
+  });
+
+  it('does not let an older errored or interrupted parent hide a newer branch', () => {
+    const parents = [
+      { ...meta('error-parent'), status: 'error' as const, updatedAt: 100 },
+      { ...meta('interrupted-parent'), status: 'closed' as const, interrupted: { at: 100 }, updatedAt: 100 },
+    ];
+    for (const parent of parents) {
+      const branch = {
+        ...meta('branch', parent.id, true),
+        status: 'idle' as const,
+        createdAt: 2,
+        updatedAt: 200,
+        completedAt: 200,
+      };
+      expect(ids(selectBoardSessions([parent, branch]))).toEqual(['branch']);
+    }
+  });
+
+  it('does not collapse through a regular fork boundary', () => {
+    const root = { ...meta('root'), updatedAt: 100, completedAt: 100 };
+    const fork = { ...meta('fork', 'root'), updatedAt: 200, completedAt: 200 };
+    const chained = { ...meta('chained', 'fork', true), updatedAt: 300, completedAt: 300 };
+    expect(ids(collapseChainedAncestors([root, fork, chained]))).toEqual(['root', 'chained']);
+  });
 });
 
 describe('collapseChainedAncestors', () => {
