@@ -295,3 +295,39 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 ### 12.3 验证
 - `npx vitest run mobile/src/components/TowerPill.test.tsx src/renderer/src/components/TowerRail.test.tsx --exclude '.tower/**'`：2 套件 28 例全绿通过。
 - `npm run typecheck:mobile`：类型检查 0 错误。
+
+---
+
+## 十三、手机端开塔失败原因透传（2026-10-26，功能设计遗漏补齐）
+
+### 13.1 现象与判据
+
+用户附手机端「新会话 → ＋ 菜单 → 塔 → 开塔」截图，顶部只出现「操作失败」，追问「检查为何开塔失败」「要能显示具体原因」，并确认「同时只能一个 tower 吗」。
+
+主进程日志显示 `session.setTower` 实际被 Kimi 以 `another live session owns the workspace tower` 拒绝：同一 git 仓库已有另一个活跃会话持塔，且该会话处于忙碌或待交互状态。**判据为功能设计遗漏**：桌面端已经规划了按错误类型展示占用 / 实验开关 / 需重启 / 非主 Agent / git 前置校验原因，但手机端入口只规划了成功后的 runtime 回声，漏了同一条失败面 —— `RemoteService` 将非 `RemoteError` 统一掩码为 `internal_error`，`SessionPage.setTowerMode` 的 `catch` 又忽略错误对象，最终只剩通用「操作失败」。
+
+### 13.2 改法
+
+1. **主进程保留业务错误（`src/main/remote/rpcHandler.ts`）** —— `session.setTower` 仅包裹 `sessions.setTower`：非 `RemoteError` 转 `RemoteError(4000, 原始 message ≤500 字)`，已有 `RemoteError` 原样上抛；成功仍返回 `null` 并推送 runtime。未改 `RemoteService` 的全局异常掩码策略，避免把其他方法的内部错误一并外泄。
+2. **手机端分类文案（`mobile/src/components/SessionToolbar.tsx`）** —— 新增 `describeTowerFailure(err)`，同时识别引擎失败 token 与当前实际英文消息（尤其 `another live session owns ...`），映射到实验开关未开、特性未装配需重启、另一活跃会话占用、非主 Agent；git/base 前置校验保留主进程具体处置说明，未知错误经 `towerErrGeneric` 携带 detail。
+3. **失败反馈接线（`mobile/src/pages/SessionPage.tsx`）** —— `setTowerMode` 的 `catch` 改为 `showToast(describeTowerFailure(err), { duration: 6000 })`；失败不补拉 runtime，开关仍以引擎 `tower.update` 回声为权威，不做本地乐观改态。
+4. **词条（`mobile/src/i18n/{types,zh,en}.ts`）** —— 补齐 `towerErrExperimentOff` / `towerErrNotAssembled` / `towerErrOwned` / `towerErrNotMain` / `towerErrGeneric`；桌面已有同名键，`{detail}` 占位符双端一致。
+
+### 13.3 Tower 数量语义（本次澄清，行为未变）
+
+- **每个 git 仓库同时一个活动塔**，不是整个应用只能一个。
+- 不同仓库可以各自开塔，互不影响。
+- 同一仓库的另一会话在塔主忙碌或待交互时不能开塔；塔主空闲后可以接管现有塔。
+- 本次只补失败原因透传，不改 `SessionManager` / Kimi 适配器的单例判定与接管行为。
+
+### 13.4 验证
+
+- 新增 `src/main/remote/rpcHandler.tower.test.ts` **4 例**：成功回包、参数拒绝、KAP 业务错误保留为 `RemoteError(4000)`、已有 `RemoteError` 不改写。
+- 新增 `mobile/src/pages/SessionPage.tower.test.tsx` **11 例**：各错误出口分类、git/base 原文保留、未知错误 detail，以及真实挂载后走「＋ → 塔 → 确认开塔」失败链并断言具体占用原因、失败后不补拉 runtime。
+- 定向命令 **103 例全绿**；契约 203 能红自检：撤掉 RPC 错误包装 → RPC 用例精准转红；恢复手机端通用 `failed` → 点击链精准转红；复原后全绿。
+- 四套 TypeScript 配置分别通过；`build:mobile` 与 `electron-vite build` 通过，移动产物包含新的占用原因文案。
+- 受控全量 **51,030 通过 / 289 失败**；失败文件与本改动允许面交集为 **0**，其余来自并行改动、存量 `.dev` 探针与 Tower worktree 副本。完整 `typecheck` / 标准 `npm run build` 仍被并行会话 `OmpAdapter.ts` 架构棘轮阻断；按契约 417 如实记录，不把外部阻断冒充为本改动通过。
+
+### 13.5 待用户实测
+
+使用包含本改动的桌面主进程并更新手机 PWA 后，在同一仓库已有另一忙碌会话持塔时执行「＋ → 塔 → 开塔 → 确认」，应显示「此工作区的塔正被另一个会话持有（该会话正在忙）……请先到那个会话里关闭塔」，开关保持关闭；不同仓库可独立开塔。真机链路尚未实测，未部署线上 PWA，也未主动关闭或接管用户当前塔。

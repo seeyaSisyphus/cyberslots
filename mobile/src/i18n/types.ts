@@ -1463,7 +1463,7 @@ export interface MobileTranslations {
   ctxOverflowCompacting: string;
   ctxOverflowSwitch: string;
 
-  // 塔（Tower，kimi 多 Agent 编排）—— 手机端只读展示。
+  // 塔（Tower，kimi 多 Agent 编排）—— 状态、写动作与失败原因。
   // 与桌面同名 key 的**占位符集合必须一致**（test/i18nParity.test.ts 强制）。
   towerRailTitle: string;
   towerRailMissions: string;
@@ -1521,6 +1521,11 @@ export interface MobileTranslations {
   "towerDegrade_version-mismatch": string;
   "towerDegrade_malformed": string;
   "towerDegrade_unreadable": string;
+  towerErrExperimentOff: string;
+  towerErrNotAssembled: string;
+  towerErrOwned: string;
+  towerErrNotMain: string;
+  towerErrGeneric: string;
 
   // 文件预览 —— 磁盘文件已被删除（orphan 态；键名与桌面 fpDeleted* 同名，
   // 占位符由 test/i18nParity.test.ts 自动比对）

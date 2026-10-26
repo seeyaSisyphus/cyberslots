@@ -5,7 +5,7 @@ import { client, loadRuntime, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
-import { useT, useI18nStore } from '../i18n';
+import { translate, useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { SubagentApplyStatusLine } from './SubagentApplyStatusLine';
@@ -1108,6 +1108,17 @@ export function ModeSwitch({ sessionId, runtime, onToast }: { sessionId: string;
       </button>
     </div>
   );
+}
+
+/** 同时识别引擎失败 token 与当前实际消息文本，避免只认 token 时退化成无归因报错。 */
+export function describeTowerFailure(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (/experiment-off|tower experiment is disabled|KIMI_CODE_EXPERIMENTAL_TOWER/i.test(msg)) return translate('towerErrExperimentOff');
+  if (/feature-not-assembled|tower feature is not assembled/i.test(msg)) return translate('towerErrNotAssembled');
+  if (/owned-by-live-session|another live session owns|already.*tower|another session/i.test(msg)) return translate('towerErrOwned');
+  if (/not-main-agent|only supported by the main agent/i.test(msg)) return translate('towerErrNotMain');
+  if (/基准分支|不是 git 仓库|Base branch|not a git repository/i.test(msg)) return msg;
+  return translate('towerErrGeneric', { detail: msg });
 }
 
 /**

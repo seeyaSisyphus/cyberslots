@@ -30,7 +30,7 @@ import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
 import { KeyboardInsetSpacer } from '../components/KeyboardInsetSpacer';
 import { MobileSelect } from '../components/SelectSheet';
-import { ContextRing, ModeSwitch, ModelEffortPicker, TowerSwitch } from '../components/SessionToolbar';
+import { ContextRing, describeTowerFailure, ModeSwitch, ModelEffortPicker, TowerSwitch } from '../components/SessionToolbar';
 import { Ic, useTurnTexts } from '../components/TurnParts';
 import { BackToBottom } from '../components/BackToBottom';
 import { QuestionPin } from '../components/QuestionPin';
@@ -1439,7 +1439,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       .then((v) => {
         if (v && typeof v === 'object') setRuntime(sessionId, v as SessionRuntimeView);
       })
-      .catch(() => showToast(translate('failed')));
+      .catch((err) => showToast(describeTowerFailure(err), { duration: 6000 }));
   };
 
   /** 文件/变更抽屉的自动刷新签名：消息失效、回合状态变化都会触发重读。 */

@@ -3852,13 +3852,18 @@ export class RpcHandler {
    * **能力门禁不在此硬编码**（契约 200/311）：无原生面的引擎由 `sessions.setTower`
    * 自己抛「引擎 X 不支持原生塔模式」，与桌面 IPC 走同一条通路、同一份判据。
    * 开塔前的 git 前置校验（非仓库 / base 不存在）同样在 `SessionManager` 内完成，
-   * 本处只做参数形状校验与运行时回声。
+   * 本处只做参数形状校验、业务错误透传与运行时回声。
    */
   private async sessionSetTower(params: Record<string, unknown>): Promise<null> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     if (typeof params.active !== 'boolean') throw new RemoteError(-32602, 'invalid_params: active');
-    await sessions.setTower(meta.id, params.active);
+    try {
+      await sessions.setTower(meta.id, params.active);
+    } catch (err) {
+      // 塔的占用 / 实验开关 / 前置校验错误必须到达手机，不能落入统一的 internal_error 掩码。
+      throw err instanceof RemoteError ? err : new RemoteError(4000, (err instanceof Error ? err.message : String(err)).slice(0, 500));
+    }
     this.pushRuntime(meta.id);
     return null;
   }
