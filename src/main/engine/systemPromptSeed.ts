@@ -15,7 +15,9 @@ import type { EngineDefaults, EngineId } from '@shared/types';
  *  contextSeed（首条用户消息，恢复会话不重复）。claude/omp/codex 有真注入面
  *  （--append-system-prompt / developer_instructions），不在本集合内 — 若误塞
  *  会与真注入双份重复。antigravity 明确排除（未接入）。dsh 经 web API
- *  投递消息、无 system prompt 注入面，同走 contextSeed 降级。
+ *  投递消息、无 system prompt 注入面，同走 contextSeed 降级。pi 亦不在列：
+ *  1.4.0 的 RPC 进程吃 `--append-system-prompt`（见 `PiAdapter.buildArgs`），
+ *  属真注入面，入集会双份重复。
  *  **omp 亦不入**（与 omp 同通道）：RPC 面同样吃 `--append-system-prompt`
  *  （见 `buildOmpArgs`），属真注入面 —— 入集会双份重复。 */
 export const CONTEXT_SEED_SYSTEM_PROMPT_ENGINES: ReadonlySet<EngineId> = new Set(['kimi', 'opencode', 'dsh']);

@@ -78,7 +78,7 @@ describe('isFrozenEngine 表级钉板（契约 450：谓词单一真源 + 表级
   it('键集 = 全引擎；仅 antigravity 为 true；undefined 恒 false', () => {
     const engines = Object.keys(FROZEN_ENGINES) as EngineId[];
     // 键集钉板：漏引擎 = 冻结语义靠默认值静默继承（契约 200）。
-    expect([...engines].sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode']);
+    expect([...engines].sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
     for (const engine of engines) {
       // 值钉板：把 omp/kimi 之类改成 true（多根会话从此永不注入事实）必须红。
       expect(isFrozenEngine(engine), engine).toBe(engine === 'antigravity');

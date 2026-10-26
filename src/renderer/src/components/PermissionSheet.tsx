@@ -217,7 +217,9 @@ function QuestionCard({
   onNote: (text: string) => void;
 }): JSX.Element {
   const t = useT();
-  const [note, setNote] = useState('');
+  // 引擎扩展 UI 的原生形态：`editor` 的 prefill 作为初始值、`input` 的 placeholder
+  // 作为占位提示（Pi `extension_ui_request`）；缺省 = 客户端默认文案/空。
+  const [note, setNote] = useState(() => msg.prefill ?? '');
   // ── 计划批注（仅计划评审面：dsh 的 exit_plan_mode 提问卡）──
   // 与手机端 ApprovalCard / 桌面 PlanDocPanel 同源（@shared/planAnnotation）。
   // 判据走结构位（isPlanReviewSurface），**不做标题匹配**（标题是本地化产物且 kimi 撞名）。
@@ -533,7 +535,7 @@ function QuestionCard({
             onKeyDown={(e) => {
               if (e.key === 'Enter') submitNote();
             }}
-            placeholder={t('askNotePlaceholder')}
+            placeholder={msg.placeholder ?? t('askNotePlaceholder')}
             className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
           />
           {note.trim() ? (

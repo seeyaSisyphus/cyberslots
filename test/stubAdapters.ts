@@ -17,6 +17,7 @@ import { DshAdapter } from '../src/main/engine/dsh/DshAdapter';
 import { KimiKapAdapter } from '../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../src/main/engine/opencode/OpencodeAdapter';
+import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
 import type { EngineAdapter } from '../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
 
@@ -41,5 +42,8 @@ export function buildStubAdapters(): Record<EngineId, () => EngineAdapter> {
         { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
         () => undefined,
       ),
+    // Pi：构造期不起进程、不探测版本（都在 start() 里）——未 start 的实例即可反映
+    // 「原型上有哪些能力方法」。
+    pi: () => new PiAdapter({ cwd: '.', sessionDir: '/tmp/pi-sessions', permissionMode: 'default', turnTimeoutMin: 0 }, () => undefined),
   };
 }

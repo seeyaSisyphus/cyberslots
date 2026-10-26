@@ -74,6 +74,7 @@ beforeEach(() => {
       'omp': { installed: false },
       antigravity: { installed: false },
       dsh: { installed: false },
+      pi: { installed: false, models: [] },
     }),
     opencodeCatalogGet: vi.fn().mockResolvedValue({ models: [], defaults: {} }),
     ompCatalogGet: vi.fn().mockResolvedValue({ models: [] }),

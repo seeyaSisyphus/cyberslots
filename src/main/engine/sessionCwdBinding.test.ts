@@ -24,6 +24,14 @@ describe('sessionCwdBinding.cwdBoundResumeBlocked', () => {
     expect(cwdBoundResumeBlocked({ engine: 'omp', cwd: cwdA, engineSessionCwd: cwdB }, 'eid-1')).toBe(false);
   });
 
+  it('★ pi 是 cwd 绑死引擎：会话头 cwd 决定工具目录 → 失配跳过 resume', () => {
+    // 官方 `SessionManager.open` 用会话头里的 cwd 运行工具；换目录后 resume 会让
+    // read/bash/edit/write 落在旧目录（UI 显示新 cwd），必须跳过并改走种子重播。
+    expect(CWD_BOUND_SESSION_ENGINES.has('pi')).toBe(true);
+    expect(cwdBoundResumeBlocked({ engine: 'pi', cwd: '/repoB', engineSessionCwd: '/repoA' }, 'eid-1')).toBe(true);
+    expect(cwdBoundResumeBlocked({ engine: 'pi', cwd: '/repoA', engineSessionCwd: '/repoA' }, 'eid-1')).toBe(false);
+  });
+
   it('无锚点（旧数据/从未建链成功）不证否 → 不跳过', () => {
     expect(cwdBoundResumeBlocked({ engine: 'dsh', cwd: 'D:\\src' }, 'eid-1')).toBe(false);
   });

@@ -151,3 +151,63 @@ describe('resolveEffectiveEffort — kimi 目录（KAP /models）优先于 confi
     expect(r).toMatchObject({ value: 'low', options: ['off', 'low', 'high'] });
   });
 });
+
+describe('resolveEffectiveEffort — pi 档位面（运行时快照 + 目录投影）', () => {
+  const piCtx = (over: Partial<EffortResolveContext>): EffortResolveContext => ({
+    engine: 'pi',
+    override: undefined,
+    activeModel: 'anthropic/claude-sonnet-4',
+    kimiModels: [],
+    codexCatalog: [],
+    codexDefaultEffort: undefined,
+    opencodeCatalog: null,
+    ompCatalog: null,
+    dshCatalog: null,
+    piModels: [],
+    ...over,
+  });
+
+  it('运行时 thinking.update（model 匹配）优先：值域与当前档来自引擎', () => {
+    const r = resolveEffectiveEffort(
+      piCtx({
+        ompThinking: { current: 'max', available: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], model: 'anthropic/claude-sonnet-4' },
+      }),
+    );
+    expect(r?.options).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    expect(r?.value).toBe('max');
+  });
+
+  it('旧模型的运行时快照被丢弃，回退目录投影（defaultEffort=max）', () => {
+    const r = resolveEffectiveEffort(
+      piCtx({
+        ompThinking: { current: 'high', available: ['off', 'high'], model: 'anthropic/other' },
+        piModels: [
+          {
+            slug: 'anthropic/claude-sonnet-4',
+            provider: 'anthropic',
+            modelID: 'claude-sonnet-4',
+            efforts: ['off', 'low', 'high', 'max'],
+            defaultEffort: 'max',
+          },
+        ],
+      }),
+    );
+    expect(r?.options).toEqual(['off', 'low', 'high', 'max']);
+    expect(r?.value).toBe('max');
+  });
+
+  it('目录未知（无运行时快照、无投影）→ 隐藏控件（不猜、不落别家值域）', () => {
+    expect(resolveEffectiveEffort(piCtx({}))).toBeUndefined();
+  });
+
+  it('非思考模型（目录 efforts 只有 off）→ 隐藏控件', () => {
+    const r = resolveEffectiveEffort(
+      piCtx({
+        piModels: [
+          { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', efforts: ['off'], defaultEffort: 'off' },
+        ],
+      }),
+    );
+    expect(r).toBeUndefined();
+  });
+});

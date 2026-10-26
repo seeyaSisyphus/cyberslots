@@ -57,6 +57,10 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
       // dsh 的 setMode 是热切权限预设（不重启、不取消回合），与 opencode 同族；
       // 此前落到 default → 显示 codex 的文案（用户以为改了别的引擎）。
       return 'settingEffectPermDsh';
+    case 'pi':
+      // Pi 核心**没有权限面**：只支持 default，auto/yolo 会被适配器显式拒绝；
+      // 文案必须如实说明「没有可切换的权限档」，不得套别家语义。
+      return 'settingEffectPermPi';
     default:
       // 兜底：未知引擎按「已热同步」表述（最保守，不承诺重启/不承诺生效时机）。
       // 注意新引擎接入时必须显式具名 —— 落这里等于套用别家语义（门禁的

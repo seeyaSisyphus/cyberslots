@@ -13,7 +13,7 @@
  * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
  */
 
-import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog } from '@shared/types';
+import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type PiConfigModelView } from '@shared/types';
 
 /** codex 系通用四档（无 catalog 声明时的兜底值域）。 */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
@@ -54,6 +54,8 @@ export interface EffortResolveContext {
   opencodeCatalog: OpencodeCatalog | null | undefined;
   ompCatalog: OmpCatalog | null | undefined;
   dshCatalog: DshCatalog | null | undefined;
+  /** Pi 模型目录投影（活会话写入主进程缓存后经 engineConfigs 下发；空 = 未知）。 */
+  piModels?: PiConfigModelView[];
   /** omp 运行时推送的 thinking 配置选项值域（优先于静态目录）。
    *  model = 该值域所属模型；与 activeModel 不符即整份作废（见 omp 分支）。 */
   ompThinking?: { current: string; available: string[]; model?: string };
@@ -113,6 +115,23 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       // 目录没有默认档字段（v2 的 /api/model 只给 variants 值域，无默认档声明）：
       // 未显选时展示首个 variant 仅作预览；explicit=false → 发送不下发，跟随服务端默认。
       return finalize(undefined, options, options[0]!, false);
+    }
+    case 'pi': {
+      // 运行时 `thinking.update`（带 model 归属）优先：它由引擎的
+      // get_available_thinking_levels 归一，值域与当前模型严格同源。
+      if (
+        ctx.ompThinking?.available.length &&
+        (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
+      ) {
+        const options = ctx.ompThinking.available;
+        // 默认档 = 当前生效档（引擎已按模型 clamp）；用户显选优先。
+        return finalize(ctx.override, options, ctx.ompThinking.current || options[options.length - 1]!);
+      }
+      // 目录兜底（切换模型后、新 thinking.update 到达前）：目录条目带 efforts/defaultEffort。
+      const entry = ctx.piModels?.find((m) => m.slug === ctx.activeModel);
+      const options = entry?.efforts ?? [];
+      if (options.length < 2) return undefined; // 非思考模型/目录未知 → 控件隐藏，不猜
+      return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
     }
     case 'dsh': {
       // 值域 = session/modelCatalog 目录 reasoning.efforts（my-gateway 组无声明 → 无档位面）。

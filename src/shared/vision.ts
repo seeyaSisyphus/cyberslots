@@ -48,6 +48,7 @@ export function defaultVisionTargets(): VisionTarget[] {
     { engine: 'claude', models: [], onError: 'note' },
     { engine: 'omp', models: [], onError: 'note' },
     { engine: 'dsh', models: [], onError: 'note' },
+    { engine: 'pi', models: [], onError: 'note' },
   ];
 }
 

@@ -41,9 +41,9 @@
       "bytes": 78224
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2249,
-      "statements": 5084,
-      "bytes": 678213
+      "branches": 2248,
+      "statements": 5102,
+      "bytes": 682601
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -91,9 +91,9 @@
       "bytes": 99256
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1279,
-      "statements": 2418,
-      "bytes": 261837
+      "branches": 1272,
+      "statements": 2409,
+      "bytes": 263101
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1052,
@@ -106,9 +106,9 @@
       "bytes": 109078
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 945,
-      "statements": 1631,
-      "bytes": 227344
+      "branches": 951,
+      "statements": 1647,
+      "bytes": 228181
     },
     "src/renderer/src/components/MessageItem.tsx": {
       "branches": 404,
@@ -126,14 +126,14 @@
       "bytes": 150159
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1193,
-      "statements": 2676,
-      "bytes": 332920
+      "branches": 1194,
+      "statements": 2677,
+      "bytes": 333671
     },
     "src/shared/types.ts": {
       "branches": 8,
-      "statements": 233,
-      "bytes": 219914
+      "statements": 235,
+      "bytes": 221846
     }
   },
   "history": [
@@ -2104,6 +2104,86 @@
         "bytes": 219914
       },
       "reason": "kimi 模型列表 provider 分组（契约 260 同源投影）：KAP 目录 provider 解析 → SessionRuntimeView.models.providers → 手机端分组优先权威 provider。上涨为本次功能新增（kimi 模型 id 是 config.toml 用户别名，可无 / 前缀，前缀推不出 provider）；另 3 个文件的 lower 为当前工作树实测下降（他人在途改动），按棘轮机制收紧。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2249,
+        "statements": 5084,
+        "bytes": 678213
+      },
+      "to": {
+        "branches": 2248,
+        "statements": 5102,
+        "bytes": 682601
+      },
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1279,
+        "statements": 2418,
+        "bytes": 261837
+      },
+      "to": {
+        "branches": 1272,
+        "statements": 2409,
+        "bytes": 263101
+      },
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 945,
+        "statements": 1631,
+        "bytes": 227344
+      },
+      "to": {
+        "branches": 951,
+        "statements": 1647,
+        "bytes": 228181
+      },
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1193,
+        "statements": 2676,
+        "bytes": 332920
+      },
+      "to": {
+        "branches": 1194,
+        "statements": 2677,
+        "bytes": 333671
+      },
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 233,
+        "bytes": 219914
+      },
+      "to": {
+        "branches": 8,
+        "statements": 235,
+        "bytes": 221846
+      },
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
     }
   ],
   "policyHistory": []

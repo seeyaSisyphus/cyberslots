@@ -3221,6 +3221,9 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
       case 'dsh':
         // 主进程 dsh 探测尚未填充时 snap.dsh 可能为 undefined — 防御性可选链。
         return { installed: snap.dsh?.installed, version: snap.dsh?.version };
+      case 'pi':
+        // 主进程 Pi 探测尚未填充时 snap.pi 可能为 undefined — 防御性可选链。
+        return { installed: snap.pi?.installed, version: snap.pi?.version };
     }
   };
 

@@ -79,6 +79,9 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
   antigravity: true,
   dsh: true,
+  // Pi 核心无计划模式/计划通道（PLAN_MODE_SUPPORT=false，planStream 面 unsupported）
+  // → 计划只能经正文产出，普通回复不得被提升成计划卡。
+  pi: true,
 };
 
 /** 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
@@ -577,6 +580,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             multiSelect: event.multiSelect,
             canBack: event.canBack,
             body: event.body,
+            ...(event.placeholder ? { placeholder: event.placeholder } : {}),
+            ...(event.prefill ? { prefill: event.prefill } : {}),
             planReviewIntent: event.planReviewIntent,
             options: event.options,
             answeredOptionId: undefined,
@@ -604,6 +609,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           ? {
               kind: 'ask_user',
               id: uuid(),
+              ...(event.placeholder ? { placeholder: event.placeholder } : {}),
+              ...(event.prefill ? { prefill: event.prefill } : {}),
               turnId: event.turnId,
               requestId: event.requestId,
               question: event.title,

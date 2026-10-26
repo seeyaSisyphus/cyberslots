@@ -50,3 +50,26 @@ describe('modelDisplayLabel · kimi 目录展示名', () => {
     expect(label('wb/g:deepseek-flash')).toBe('wb/g:deepseek-flash');
   });
 });
+
+describe('modelDisplayLabel · pi 目录展示名', () => {
+  it('目录命中显示 displayName；缺条目去 provider 前缀（与 omp/opencode 同款兜底）', () => {
+    const piModels = [
+      { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', displayName: 'Claude Sonnet 4', efforts: ['off', 'max'], defaultEffort: 'max' },
+    ];
+    expect(modelDisplayLabel('pi', 'anthropic/claude-sonnet-4', { piModels, lang: 'zh' })).toBe('Claude Sonnet 4');
+    expect(modelDisplayLabel('pi', 'anthropic/unknown', { piModels, lang: 'zh' })).toBe('unknown');
+    expect(modelDisplayLabel('pi', 'anthropic/claude-sonnet-4', { lang: 'zh' })).toBe('claude-sonnet-4');
+  });
+
+  it('同 slug 冲突：按引擎先分派，Pi 展示名不被 Codex 目录抢先命中', () => {
+    const codexCatalog = [{ slug: 'codex/gpt-5', displayName: 'Codex GPT-5', contextWindow: 128_000 }];
+    const piModels = [
+      { slug: 'codex/gpt-5', provider: 'codex', modelID: 'gpt-5', displayName: 'Pi GPT-5', efforts: ['off', 'max'], defaultEffort: 'max' },
+    ];
+    expect(modelDisplayLabel('pi', 'codex/gpt-5', { piModels, codexCatalog, lang: 'zh' })).toBe('Pi GPT-5');
+    // codex 自己仍走 codex 目录。
+    expect(modelDisplayLabel('codex', 'codex/gpt-5', { codexCatalog, lang: 'zh' })).toBe('Codex GPT-5');
+    // Pi 目录缺条目时才去前缀，不落 codex 展示名。
+    expect(modelDisplayLabel('pi', 'codex/gpt-5', { codexCatalog, lang: 'zh' })).toBe('gpt-5');
+  });
+});

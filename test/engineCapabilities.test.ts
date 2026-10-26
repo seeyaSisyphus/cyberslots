@@ -429,12 +429,16 @@ describe('engineCapabilities · native 集钉板（表改动即红，强制复�
     expect(nativesOf('goalLiveEdit')).toEqual(['codex']);
   });
 
-  it('★ nativeSlashCommand native = {dsh, opencode}', () => {
-    expect(nativesOf('nativeSlashCommand')).toEqual(['dsh', 'opencode']);
+  it('★ nativeSlashCommand native = {dsh, opencode, pi}', () => {
+    // Pi：prompt 在发送前展开 prompt 模板与 `/skill:` 技能命令（1.4.0
+    // docs/rpc-commands.md#prompt 的 Input expansion）→ 原生命令回合成立。
+    expect(nativesOf('nativeSlashCommand')).toEqual(['dsh', 'opencode', 'pi']);
   });
 
-  it('★ nativeSkillPrompt native = 仅 codex', () => {
-    expect(nativesOf('nativeSkillPrompt')).toEqual(['codex']);
+  it('★ nativeSkillPrompt native = {codex, pi}', () => {
+    // Pi：`/skill:<name>` 由引擎展开（技能在目录里时）；目录缺席时适配器如实退回
+    // 「读技能文件」文本（降级路径，不改变 native 声明）。
+    expect(nativesOf('nativeSkillPrompt')).toEqual(['codex', 'pi']);
   });
 
   it('★ engineSupportsGoalLiveEdit 谓词钉板：仅 codex true；undefined / 未知引擎 false', () => {

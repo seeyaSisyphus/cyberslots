@@ -1,0 +1,5 @@
+{
+  "description": "Pi 1.4.0 单回合：prompt ack → text delta → 工具调用 → 权威 message_end（usage 三桶）→ agent_end（非终点）→ agent_settled（唯一静止边界）。防「上游把 agent_end 当回合终点 / 改 message_update 字段名 / usage 三桶改名」的静默漂移。",
+  "engineVersion": "1.4.0",
+  "normalizer": "pi.replayEvents"
+}

@@ -327,6 +327,10 @@ export interface RaceRoleMode {
  *（非持久 tool-bash，见 resolveRoleMode）。
  */
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
+  // pi 单独一组：它**没有权限面**（没有可「自动放行」的审批），permissionMode 只是
+  // 惰性字段；但**没有 plan 通道**，必须落 planMode:false 以挂 READONLY_GUARD
+  //（`needsGuard` 的判据）。用中性 'default' 而不是 'auto'，避免向 UI 谎报「自动放行」。
+  if (engine === 'pi') return { permissionMode: 'default', planMode: false };
   return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh' || engine === 'omp'
     ? { permissionMode: 'auto', planMode: false }
     : { permissionMode: 'default', planMode: true };

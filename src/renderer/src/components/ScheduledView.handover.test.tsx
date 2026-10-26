@@ -34,6 +34,7 @@ const ENGINE_SNAPSHOT = {
   antigravity: { installed: true },
   claude: { installed: true },
   dsh: { installed: false },
+  pi: { installed: false, models: [] },
 };
 
 /** IPC 桥兜底：未显式桩掉的方法统一返回空数组（只关心渲染与保存载荷）。 */

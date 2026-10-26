@@ -26,6 +26,8 @@ import {
   subagentProgress,
 } from '../../src/main/engine/omp/fixtures/rpcSamples';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
+import { PiAdapter } from '../../src/main/engine/pi/PiAdapter';
+import { FakePiChannel } from '../../src/main/engine/pi/fixtures/fakeChannel';
 import type { EngineEvent } from '@shared/types';
 
 type Json = Record<string, unknown>;
@@ -1591,5 +1593,264 @@ describe('锚点 · omp（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）
     // 谎报可确认会让 SessionManager 把回显延迟到 60s 超时兜底。
     expect(adapter.steerConfirmable).toBeUndefined();
     void adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- pi（1.4.0 RPC）
+
+/**
+ * Pi 的锚点助手：假通道 + 真实 `PiAdapter` 事件路径（零 spawn / 零凭据）。
+ * 帧形状取自 1.4.0 官方文档（rpc-commands.md / json.md / rpc-extension-ui.md）。
+ */
+function pi(): {
+  adapter: PiAdapter;
+  channel: FakePiChannel;
+  events: EngineEvent[];
+  start: () => Promise<void>;
+} {
+  const events: EngineEvent[] = [];
+  const channel = new FakePiChannel();
+  const adapter = new PiAdapter(
+    {
+      cwd: '/work',
+      sessionDir: '/tmp/pi-sessions',
+      permissionMode: 'default',
+      turnTimeoutMin: 0,
+      createChannel: (opts) => channel.attach(opts),
+      probeVersion: () => '1.4.0',
+      resolveSpawn: (args) => ({ command: 'pi', args }),
+    },
+    (e) => events.push(e),
+  );
+  return { adapter, channel, events, start: () => adapter.start().then(() => undefined) };
+}
+
+/** 一条 assistant 消息（`message_end` 的 message 字段）。 */
+function piAssistant(opts: {
+  text?: string;
+  usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
+}): Json {
+  return {
+    role: 'assistant',
+    content: opts.text ? [{ type: 'text', text: opts.text }] : [],
+    provider: 'anthropic',
+    model: 'claude-sonnet-4',
+    usage: opts.usage
+      ? {
+          input: opts.usage.input,
+          output: opts.usage.output,
+          cacheRead: opts.usage.cacheRead ?? 0,
+          cacheWrite: opts.usage.cacheWrite ?? 0,
+          totalTokens: opts.usage.input + opts.usage.output,
+          cost: { total: 0 },
+        }
+      : undefined,
+    stopReason: 'stop',
+  };
+}
+
+describe('capability anchors · pi（1.4.0 原生面）', () => {
+  it('pi.steer：在途回合 steer 命令按 disposition 判定受理', async () => {
+    const { adapter, channel, start } = pi();
+    await start();
+    // 无在途回合 → false（客户端走排队降级，不伪造原生注入）。
+    expect(await adapter.steer('later')).toBe(false);
+    const done = adapter.prompt('hi');
+    await Promise.resolve();
+    channel.emit({ type: 'agent_start' });
+    expect(await adapter.steer('change direction', undefined, 'm-1')).toBe(true);
+    expect(channel.last('steer')).toMatchObject({ type: 'steer', message: 'change direction' });
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    await adapter.dispose();
+  });
+
+  it('pi.fork：clone + switch_session 两步原生分叉（源进程不被切走）', async () => {
+    const { adapter, channel, start } = pi();
+    await start();
+    const original = channel.request.bind(channel);
+    // 有状态假引擎：clone 把「当前会话」切到 clone，switch_session 切回目标。
+    // 官方 `get_state.sessionFile` 是唯一权威读数 —— fork 的每个出口都用它核实。
+    let current = '/tmp/pi-sessions/-work/sess-1.jsonl';
+    const clonePath = '/tmp/pi-sessions/-work/sess-clone.jsonl';
+    channel.request = (cmd, opts) => {
+      if (cmd.type === 'get_state') {
+        return Promise.resolve({ type: 'response', command: 'get_state', success: true, data: { sessionId: 'x', sessionFile: current } });
+      }
+      if (cmd.type === 'clone') current = clonePath;
+      if (cmd.type === 'switch_session') current = String(cmd.sessionPath);
+      return original(cmd, opts);
+    };
+    expect(await adapter.fork()).toEqual({ engineSessionId: clonePath });
+    expect(channel.last('switch_session')).toMatchObject({ sessionPath: '/tmp/pi-sessions/-work/sess-1.jsonl' });
+    // 权威核实：fork 返回后进程确实回到源会话。
+    expect(current).toBe('/tmp/pi-sessions/-work/sess-1.jsonl');
+    await adapter.dispose();
+  });
+
+  it('pi.compact：compact 命令 + background/compact 回合收尾', async () => {
+    const { adapter, events, start } = pi();
+    await start();
+    events.length = 0;
+    await adapter.compact();
+    const ended = of(events, 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.stopReason).toBe('background');
+    expect(ended[0]?.backgroundKind).toBe('compact');
+    await adapter.dispose();
+  });
+
+  it('pi.nativeSlashCommand：/name 命令经 prompt 由引擎展开（不是当普通文本）', async () => {
+    const { adapter, channel, start } = pi();
+    await start();
+    const done = adapter.command('review', 'HEAD~1');
+    // command 先查引擎命令目录（异步）再下发；等 prompt 落地后再收尾。
+    for (let i = 0; i < 100 && !channel.last('prompt'); i++) await new Promise((r) => setTimeout(r, 5));
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    // 斜杠原文保持行首（Pi 自己展开 prompt 模板/技能命令）。
+    expect(channel.last('prompt')?.message).toBe('/review HEAD~1');
+    await adapter.dispose();
+  });
+
+  it('pi.commandCatalog：get_commands 拉取归一为 commands.update', async () => {
+    const { adapter, events, start } = pi();
+    await start();
+    const commands = of(events, 'commands.update').at(-1)?.commands;
+    expect(commands?.map((c) => c.name)).toEqual(['review', 'skill:deploy']);
+    expect(commands?.[1]?.description).toBe('Deploy');
+    await adapter.dispose();
+  });
+
+  it('pi.promptSkill：/skill:<name> 由引擎展开；目录缺席时读技能文件兜底', async () => {
+    const { adapter, channel, start } = pi();
+    await start();
+    let done = adapter.promptSkill('deploy', '/work/.pi/skills/deploy/SKILL.md', 'prod');
+    for (let i = 0; i < 100 && !channel.last('prompt'); i++) await new Promise((r) => setTimeout(r, 5));
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    expect(channel.last('prompt')?.message).toBe('/skill:deploy prod');
+
+    channel.sent.length = 0;
+    done = adapter.promptSkill('missing', '/work/skills/missing/SKILL.md', '');
+    for (let i = 0; i < 100 && !channel.last('prompt'); i++) await new Promise((r) => setTimeout(r, 5));
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    expect(String(channel.last('prompt')?.message)).toContain('请读取技能文件 /work/skills/missing/SKILL.md');
+    await adapter.dispose();
+  });
+
+  it('pi.inFlightUsage：message_update 的累计 usage 差分进在途槽（message_end 清槽）', async () => {
+    const { adapter, channel, start } = pi();
+    await start();
+    const done = adapter.prompt('hi');
+    await Promise.resolve();
+    channel.emit({ type: 'agent_start' });
+    channel.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    channel.emit({ type: 'message_update', usage: { input: 100, output: 10 }, assistantMessageEvent: { type: 'text_delta', delta: 'a' } });
+    channel.emit({ type: 'message_update', usage: { input: 100, output: 30 }, assistantMessageEvent: { type: 'text_delta', delta: 'b' } });
+    expect(adapter.snapshotInFlightUsage()).toMatchObject({ inputTokens: 100, outputTokens: 30 });
+    channel.emit({ type: 'message_end', message: piAssistant({ text: 'ab', usage: { input: 100, output: 30 } }) });
+    // 权威帧入账后清空在途槽：快照与结算行同源，不双计。
+    expect(adapter.snapshotInFlightUsage()).toMatchObject({ inputTokens: 100, outputTokens: 30 });
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    await adapter.dispose();
+  });
+
+  it('pi.contextWindowPush：setContextWindow 可下发（方法存在）', async () => {
+    const { adapter, channel, events, start } = pi();
+    // 让引擎自报窗口缺席（get_session_stats 不带 contextUsage）—— 这正是
+    // `setContextWindow` 存在的场景（反向代理剥掉窗口字段时由主进程兜底下发）。
+    channel.responder = (cmd) => (cmd.type === 'get_session_stats' ? { success: true, data: {} } : undefined);
+    await start();
+    expect(typeof adapter.setContextWindow).toBe('function');
+    events.length = 0;
+    adapter.setContextWindow(123_456);
+    const done = adapter.prompt('hi');
+    await Promise.resolve();
+    channel.emit({ type: 'agent_start' });
+    channel.emit({ type: 'message_end', message: piAssistant({ text: 'x', usage: { input: 10, output: 1 } }) });
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    expect(of(events, 'usage.update').at(-1)?.size).toBe(123_456);
+    await adapter.dispose();
+  });
+
+  it('pi.askUserForm：extension_ui_request 的 select/confirm/input/editor 归一为 permission.request', async () => {
+    const { adapter, channel, events, start } = pi();
+    await start();
+    channel.emit({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Allow?', options: ['Allow', 'Block'] });
+    channel.emit({ type: 'extension_ui_request', id: 'ui-2', method: 'confirm', title: 'Clear?', message: 'Lost' });
+    channel.emit({ type: 'extension_ui_request', id: 'ui-3', method: 'input', title: 'Name?' });
+    channel.emit({ type: 'extension_ui_request', id: 'ui-4', method: 'editor', title: 'Edit', prefill: 'x' });
+    const requests = of(events, 'permission.request');
+    expect(requests.map((r) => r.requestId)).toEqual(['ui-1', 'ui-2', 'ui-3', 'ui-4']);
+    expect(requests.every((r) => r.isQuestion)).toBe(true);
+    expect(requests[0]?.options.map((o) => o.optionId)).toEqual(['Allow', 'Block']);
+    await adapter.dispose();
+  });
+
+  it('pi.askUserFreeText：note 原样作为 extension_ui_response.value 回喂', async () => {
+    const { adapter, channel, start } = pi();
+    await start();
+    channel.emit({ type: 'extension_ui_request', id: 'ui-5', method: 'input', title: 'Branch?' });
+    adapter.answerPermission('ui-5', undefined, 'feat/pi');
+    expect(channel.uiResponses).toEqual([{ type: 'extension_ui_response', id: 'ui-5', value: 'feat/pi' }]);
+    await adapter.dispose();
+  });
+
+  it('pi.usageMetering：每条 assistant usage 三桶增量入账并推 usage.update', async () => {
+    const { adapter, channel, events, start } = pi();
+    await start();
+    events.length = 0;
+    const done = adapter.prompt('hi');
+    await Promise.resolve();
+    channel.emit({ type: 'agent_start' });
+    channel.emit({
+      type: 'message_end',
+      message: piAssistant({ text: 'a', usage: { input: 100, cacheRead: 40, cacheWrite: 10, output: 20 } }),
+    });
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    const ended = of(events, 'turn.ended')[0];
+    // inputTokens 含缓存（100+40+10），cached 是子集（40）。
+    expect(ended?.usage).toMatchObject({ inputTokens: 150, cachedInputTokens: 40, outputTokens: 20, apiCalls: 1 });
+    // 收尾后的 get_session_stats 会再发一帧目录水位；本锚点断言的是**本次调用**
+    // 入账那一帧（used = 三桶总量）。
+    expect(of(events, 'usage.update').some((u) => u.used === 170 && u.size === 200_000)).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('pi.thinkingTier：get_available_thinking_levels + thinking_level_changed 归一为 thinking.update', async () => {
+    const { adapter, channel, events, start } = pi();
+    await start();
+    const first = of(events, 'thinking.update').at(-1);
+    expect(first?.current).toBe('max');
+    expect(first?.available).toEqual(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    channel.emit({ type: 'thinking_level_changed', level: 'high' });
+    expect(of(events, 'thinking.update').at(-1)).toMatchObject({ current: 'high', model: 'anthropic/claude-sonnet-4' });
+    await adapter.dispose();
+  });
+
+  it('pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）', async () => {
+    const { adapter, channel, events, start } = pi();
+    await start();
+    // 诚实降级：不设置 steerConfirmable → SessionManager 在 steer 受理后立即回显。
+    expect((adapter as unknown as { steerConfirmable?: boolean }).steerConfirmable).toBeUndefined();
+    const done = adapter.prompt('hi');
+    await Promise.resolve();
+    channel.emit({ type: 'agent_start' });
+    expect(await adapter.steer('change direction', undefined, 'm-1')).toBe(true);
+    // 官方顺序（core/agent-session.ts）：先 queue_update 移出队列，再 message_start。
+    channel.emit({ type: 'queue_update', steering: [], followUp: [] });
+    channel.emit({ type: 'message_start', message: { role: 'user', content: 'change direction' } });
+    channel.emit({ type: 'message_end', message: { role: 'user', content: 'change direction' } });
+    // 全程不伪造确认 / 不伪造「被引擎丢弃」。
+    expect(of(events, 'steer.confirmed')).toEqual([]);
+    expect(of(events, 'steer.cancelled')).toEqual([]);
+    channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    await adapter.dispose();
   });
 });

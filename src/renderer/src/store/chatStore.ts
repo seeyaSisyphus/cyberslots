@@ -30,6 +30,7 @@ import type {
   CronTask,
   DiffComment,
   DshCatalog,
+  PiConfigModelView,
   KimiConfigModel,
   EngineConfigsSnapshot,
   EngineEvent,
@@ -459,6 +460,9 @@ interface ChatState {
   /** omp 模型目录（懒加载 — 共享 oh-my-pi 的 `omp models --json`，无凭据时为空目录）。 */
   ompCatalog: OmpCatalog | null;
   loadOmpCatalog(force?: boolean): Promise<void>;
+  /** Pi 模型目录投影（主进程 `getPiCatalog` 的只读快照；无活会话拉过目录时为空，
+   *  窗口/档位/展示名据此解析，绝不落别家目录）。 */
+  piModels: PiConfigModelView[];
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
   dshCatalog: DshCatalog | null;
   /** dsh 目录拉取在途标记（源码树形态 dsh web 冷启动可达十几秒 — UI 据此显「读取中」）。 */
@@ -1639,6 +1643,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   claudeModelLabels: null,
   opencodeCatalog: null,
   ompCatalog: null,
+  piModels: [],
   dshCatalog: null,
   dshCatalogLoading: false,
   engineAvailability: null,
@@ -1759,6 +1764,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         codexAgentsEnabled: snap.codex.agentsEnabled,
         kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
         claudeModelLabels: snap.claude.modelLabels ?? null,
+        // Pi 目录由主进程活会话写入（无会话 = 空表，不编造）。
+        // 主进程 Pi 探测尚未填充时 snap.pi 可能为 undefined — 防御性可选链。
+        piModels: snap.pi?.models ?? [],
         // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
         // 近似（装过并登录/初始化过才会有 config.toml）。
         engineAvailability: {
@@ -1771,6 +1779,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           claude: snap.claude.installed,
           // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
           dsh: snap.dsh.installed,
+          pi: !!snap.pi?.installed,
         },
       });
       return snap;
@@ -3631,6 +3640,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       opencodeCatalog: get().opencodeCatalog,
       ompCatalog: get().ompCatalog,
       dshCatalog: get().dshCatalog,
+      piModels: get().piModels,
       ompThinking: get().ui[sessionId]?.thinking,
     });
     // 步骤4：新会话首条消息前，agy 账号起跑预检（当前账号 blocked 或落后
@@ -5204,7 +5214,7 @@ function mutateUi(set: SetFn, sessionId: string, fn: (ui: SessionUiState) => Ses
 /** 引擎+模型 → 目录里声明的上下文窗口大小（token）。目录无此模型或未声明
  *  窗口时返回 undefined（保持原值，等引擎 usage 回推）。 */
 export function contextWindowForModel(
-  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog'>,
+  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog' | 'piModels'>,
   engine: EngineId | undefined,
   modelId: string,
   /** kimi KAP 目录（会话 ui 里的那一份，见 SessionUiState.models.catalog）。 */
@@ -5228,6 +5238,10 @@ export function contextWindowForModel(
       return snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
     case 'dsh':
       return snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
+    case 'pi':
+      // 窗口来自活会话的模型目录投影（`piModels`）；目录未就绪返回 undefined
+      //（保持旧值等引擎 usage 回推），**绝不**落 codex 目录 default。
+      return snap.piModels.find((m) => m.slug === modelId)?.contextWindow;
     default:
       // codex/antigravity/claude 统一以 codex 目录匹配（claude 模型不在目录里自然 miss）。
       return snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow;

@@ -34,6 +34,8 @@ import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
+import { PiAdapter } from '../../src/main/engine/pi/PiAdapter';
+import { FakePiChannel, type FakeResponder } from '../../src/main/engine/pi/fixtures/fakeChannel';
 import { ENGINE_CAPABILITIES, type CapabilityFaceId } from '@shared/engineCapabilities';
 import type { EngineEvent, EngineId } from '@shared/types';
 
@@ -223,6 +225,36 @@ function makeOpencode(): Probe {
   };
 }
 
+/** Pi 探针：假通道 + 真实 PiAdapter（start 同步建通道；`ready` 等启动序列完成）。 */
+function makePi(responder?: FakeResponder): Probe & { adapter: PiAdapter; channel: FakePiChannel; ready: Promise<void> } {
+  const events: EngineEvent[] = [];
+  const channel = new FakePiChannel(responder);
+  const adapter = new PiAdapter(
+    {
+      cwd: '/work',
+      sessionDir: '/tmp/pi-sessions',
+      permissionMode: 'default',
+      turnTimeoutMin: 0,
+      createChannel: (opts) => channel.attach(opts),
+      probeVersion: () => '1.4.0',
+      resolveSpawn: (args) => ({ command: 'pi', args }),
+    },
+    (e) => events.push(e),
+  );
+  const ready = adapter.start().then(() => undefined);
+  return {
+    events,
+    feed: (frame) => channel.emit(frame as never),
+    dispose: async () => {
+      await ready.catch(() => undefined);
+      await adapter.dispose();
+    },
+    adapter,
+    channel,
+    ready,
+  };
+}
+
 // ================================================================ 面 1：用量口径
 
 /**
@@ -333,8 +365,33 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     await p.adapter.dispose();
   });
 
+  it('pi：每条 assistant usage 三桶入账 → usage.update（used = 本次调用总量，不是回合累计）', async () => {
+    const p = makePi();
+    await p.ready;
+    // 用量只在**在途回合**内入账（迟到帧隔离）—— 先开一个回合。
+    const turn = p.adapter.prompt('hi');
+    await Promise.resolve();
+    p.feed({ type: 'agent_start' });
+    p.feed({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'hi' }],
+        provider: 'anthropic',
+        model: 'claude-sonnet-4',
+        usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, totalTokens: 160, cost: { total: 0 } },
+        stopReason: 'stop',
+      },
+    });
+    const updates = of(p.events, 'usage.update');
+    expect(updates.some((u) => u.used === 160 && u.size === 200_000)).toBe(true);
+    p.feed({ type: 'agent_settled', aborted: false });
+    await turn;
+    await p.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode'];
+    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode', 'pi'];
     const natives = nativesOf('usageMetering');
     const missing = natives.filter((e) => !covered.includes(e));
     expect(missing, `usageMetering 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
@@ -501,7 +558,8 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['antigravity']);
+    // pi 核心无后台任务（run 结束即静止）→ 该事件族 unsupported（与 antigravity 同列）。
+    expect(unsupported.sort()).toEqual(['antigravity', 'pi']);
   });
 
   it('★ 变异自检：alive 下溢成负数必须判红', () => {
@@ -575,8 +633,19 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
     await p.adapter.dispose();
   });
 
+  it('pi：compact 命令 → background/compact 回合收尾（不置 backgroundKind 会滞留排队消息）', async () => {
+    const p = makePi();
+    await p.ready;
+    await p.adapter.compact();
+    expect(p.channel.last('compact')).toBeDefined();
+    const ended = of(p.events, 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
+    await p.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp', 'codex', 'dsh'];
+    const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp', 'codex', 'dsh', 'pi'];
     const missing = nativesOf('compact').filter((e) => !covered.includes(e));
     expect(missing, `compact 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -655,8 +724,19 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
     await p.adapter.dispose();
   });
 
+  it('pi：extension_ui_request 的 select/confirm/input/editor → permission.request（原生扩展 UI 通道）', async () => {
+    const p = makePi();
+    await p.ready;
+    p.feed({ type: 'extension_ui_request', id: 'ui-1', method: 'select', title: 'Allow?', options: ['Allow', 'Block'] });
+    p.feed({ type: 'extension_ui_request', id: 'ui-2', method: 'confirm', title: 'Clear?', message: 'Lost' });
+    const reqs = of(p.events, 'permission.request');
+    expect(reqs.map((r) => r.requestId)).toEqual(['ui-1', 'ui-2']);
+    expect(reqs.every((r) => r.isQuestion)).toBe(true);
+    await p.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
+    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
     const missing = nativesOf('askUserForm').filter((e) => !covered.includes(e));
     expect(missing, `askUserForm 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -693,8 +773,21 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     await p.adapter.dispose();
   });
 
+  it('pi：get_available_thinking_levels + thinking_level_changed → thinking.update（含 model 归属）', async () => {
+    const p = makePi();
+    await p.ready;
+    expect(of(p.events, 'thinking.update').at(-1)).toMatchObject({
+      current: 'max',
+      available: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      model: 'anthropic/claude-sonnet-4',
+    });
+    p.feed({ type: 'thinking_level_changed', level: 'high' });
+    expect(of(p.events, 'thinking.update').at(-1)).toMatchObject({ current: 'high' });
+    await p.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'opencode', 'omp', 'claude', 'dsh'];
+    const covered: EngineId[] = ['codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
     const missing = nativesOf('thinkingTier').filter((e) => !covered.includes(e));
     expect(missing, `thinkingTier 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -707,7 +800,8 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     // 但没有档位事件面。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
     expect(unsupported.sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'opencode']);
-    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp']);
+    // pi 与 omp 都把档位值域作为一等事件（thinking.update）发射。
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'pi']);
   });
 
   it('★ 变异自检：档位值域为空仍声称有档位必须判红', () => {
@@ -828,7 +922,8 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['antigravity', 'opencode']);
+    // pi 核心无计划模式/计划通道（与 antigravity/opencode 同列）。
+    expect(unsupported.sort()).toEqual(['antigravity', 'opencode', 'pi']);
   });
 
   it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {

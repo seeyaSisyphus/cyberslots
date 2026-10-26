@@ -24,7 +24,9 @@ import { LEGACY_ENGINE_ID_OMP_RPC } from './types';
 
 /** MCP 可投影引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP 通道）。
  *  omp 经 **host tools 桥**（`set_host_tools`）注入，注入面成立故入集。 */
-export const MCP_ENGINE_IDS: McpEngineId[] = ['codex', 'kimi', 'omp', 'claude'];
+// pi 的注入面 = 官方扩展 API `pi.registerMcpServer`（per-session、不落盘），
+// 与 codex/claude/kimi/omp 同属「本程序可投影 MCP 注册表条目」的引擎。
+export const MCP_ENGINE_IDS: McpEngineId[] = ['codex', 'kimi', 'omp', 'claude', 'pi'];
 
 /** skill 投影目标（omp 暂不开放 —— 聚合引擎无本引擎目录，generic 通道待实测）。 */
 export const SKILL_TARGET_IDS: SkillTargetId[] = ['codex', 'kimi', 'claude', 'opencode', 'generic'];

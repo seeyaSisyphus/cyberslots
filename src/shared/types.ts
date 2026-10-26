@@ -22,7 +22,7 @@ import type { SkillProposalsView } from './skillProposal';
 // id 永久稳定（进会话元数据/设置/赛马角色/远端协议）。2026-10-21 由 `omp-rpc` 正名而来
 // —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
 // 新代码一律不再产出。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -137,6 +137,7 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DeepSeek Harness',
+  pi: 'Pi',
 };
 
 /** 引擎短名（空间敏感位：移动端网格、赛马发令角色行、紧凑徽标等）。
@@ -150,6 +151,7 @@ export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
   antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DSH',
+  pi: 'Pi',
 };
 
 /** 已退役的引擎 id：2026-10-21 引擎正名 `omp-rpc` → `omp`（oh-my-pi 只剩一条协议壳）。
@@ -211,6 +213,12 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   antigravity: 'unsupported',
   claude: 'supported',
   dsh: 'unsupported',
+  // Pi 核心**有** MCP（1.4.0 起 `@earendil-works/pi-mcp` + codemode）：配置面是
+  // `~/.pi/agent/mcp.json`（用户全局，本程序不写）与项目 `.pi/mcp.json`（需 project
+  // trust）。本程序走**官方扩展 API** `pi.registerMcpServer` 做 per-session 注入
+  // （扩展文件由 `src/main/engine/pi/resolvePi.ts` 生成，经 `--extension` 加载）——
+  // 不写用户全局配置、不在用户仓库落文件、也不注入任何审批扩展。
+  pi: 'supported',
 };
 
 /** 引擎是否支持 Plan 模式独立开关。dsh 行恒 false —— 它只表示「不看 preset 的
@@ -231,6 +239,8 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   antigravity: true,
   claude: true,
   dsh: false,
+  // Pi 核心没有 plan 模式（无 plan 通道、无只读沙箱）：Plan 轴整体隐藏（不是置灰）。
+  pi: false,
 };
 
 /**
@@ -1291,6 +1301,10 @@ export type UnifiedMessage =
       question: string;
       /** 问题补充正文（KAP question 的 header/body）。 */
       body?: string;
+      /** 扩展 UI `input` 的占位提示（Pi）；缺省 = 客户端默认文案。 */
+      placeholder?: string;
+      /** 扩展 UI `editor` 的预填正文（Pi）；缺省 = 空。 */
+      prefill?: string;
       options: PermissionOptionView[];
       answeredOptionId?: string;
       /** 多选题（模型经 multiSelect/multiple/multi_select 声明）：
@@ -2365,6 +2379,12 @@ export type EngineEvent =
       title: string;
       /** 富确认正文（计划全文/objective/长命令），可选。 */
       body?: string;
+      /** 引擎扩展 UI `input` 的输入占位提示（Pi `extension_ui_request.placeholder`）。
+       *  仅 `askUserFreeText` 原生引擎会带；缺省 = 客户端默认文案。 */
+      placeholder?: string;
+      /** 引擎扩展 UI `editor` 的预填正文（Pi `extension_ui_request.prefill`）——
+       *  提问卡自定义回答行的初始值；缺省 = 空。 */
+      prefill?: string;
       /** plan_review（退出计划模式评审）标记 — 渲染层据此把 body 落成
        *  planDoc 正文卡（审批卡作答后会被过滤，计划需另有留痕）。 */
       planReview?: boolean;
@@ -2644,7 +2664,7 @@ export type McpTransport =
 /** MCP 条目可投影的引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
-export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude';
+export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude' | 'pi';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
 /** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
@@ -3048,6 +3068,33 @@ export interface DshConfigSnapshot {
   error?: string;
 }
 
+/** Pi 模型目录条目（主进程 `getPiCatalog()` 的只读投影）。
+ *  仅用于**展示/窗口/档位值域**：真源仍是活会话的 `get_available_models`。 */
+export interface PiConfigModelView {
+  /** `provider/modelId`（本端模型标识）。 */
+  slug: string;
+  provider: string;
+  modelID: string;
+  displayName?: string;
+  contextWindow?: number;
+  reasoning?: boolean;
+  /** 该模型支持的思考档（已按 thinkingLevelMap 过滤）。 */
+  efforts: string[];
+  /** 本端默认档（用户口径「默认 max」，不可用时向下收敛）。 */
+  defaultEffort?: string;
+}
+
+/** Pi CLI（`@earendil-works/pi-coding-agent`）只读快照。
+ *  模型目录/凭据由 Pi 自身管理（`~/.pi/agent`），本程序只读版本与可执行路径；
+ *  `models` = 本进程内**已拉过目录的活会话**写入的缓存（无会话时为空，不编造）。 */
+export interface PiConfigSnapshot {
+  installed: boolean;
+  version?: string;
+  cliPath?: string;
+  error?: string;
+  models?: PiConfigModelView[];
+}
+
 /** omp (oh-my-pi) `omp models --json` 归一化后的单个模型条目。
  *  slug = `provider/modelID`（spawn --model 参数值）；ACP 面思考档只有
  *  off/auto（probe-omp-findings §3），精细档经 spawn --thinking 承载。 */
@@ -3262,6 +3309,7 @@ export interface EngineConfigsSnapshot {
   antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
+  pi: PiConfigSnapshot;
 }
 
 // ------------------------------------------------- 引擎 CLI 版本与升级
@@ -3644,6 +3692,8 @@ export interface AppSettings {
   claudeCliPath?: string;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;
+  /** Pi CLI 显式路径覆盖（空 = 自动解析：npm 全局包 → PATH）。 */
+  piCliPath?: string;
   /** DSH 源码树目录（从源码运行的开发形态）：目录下存在 apps/cli/src/bin.ts 时
    *  经 `node --import tsx/esm <dir>/apps/cli/src/bin.ts --profile web` 启动。
    *  空 = 不使用源码树。 */

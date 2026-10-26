@@ -42,6 +42,7 @@ const ADAPTER_SRC: Record<ParityEngine, string> = {
   antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
+  pi: 'src/main/engine/pi/PiAdapter.ts',
 };
 
 /**
@@ -131,6 +132,9 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     // thinkingTier：omp（RPC thinking_level_changed / config_update）native ——
     // 把档位值域当一等事件发的引擎；其余六家 unsupported。
     expect(ENGINE_CAPABILITIES['omp'].thinkingTier.state).toBe('native');
+    // pi 也把档位值域当一等事件（get_available_thinking_levels + thinking_level_changed）。
+    expect(ENGINE_CAPABILITIES.pi.thinkingTier.state).toBe('native');
+    expect(readSrc('pi')).toMatch(/type: 'thinking\.update'/);
     for (const e of ['kimi', 'codex', 'opencode', 'claude', 'dsh', 'antigravity'] as const) {
       expect(ENGINE_CAPABILITIES[e].thinkingTier.state, `${e}.thinkingTier`).toBe('unsupported');
     }
@@ -173,9 +177,13 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(ENGINE_CAPABILITIES.claude.steerAck.state).toBe('native');
     expect(readSrc('claude')).toMatch(/type: 'steer\.confirmed'/);
     expect(readSrc('claude')).toMatch(/command_lifecycle/);
-    for (const e of ['kimi', 'omp', 'antigravity'] as const) {
+    for (const e of ['kimi', 'omp', 'antigravity', 'pi'] as const) {
       expect(ENGINE_CAPABILITIES[e].steerAck.state, `${e}.steerAck`).toBe('emulated');
     }
+    // pi 的 emulated 有可执行理由：1.4.0 的 steer 不回声 per-message id，且官方在
+    // message_start 之前就移出队列 → 文本匹配必然晚一拍（契约 446 禁止伪造确认）。
+    expect(stripComments(readSrc('pi'))).not.toMatch(/type: 'steer\.confirmed'/);
+    expect(stripComments(readSrc('pi'))).not.toMatch(/steerConfirmable/);
   });
 });
 
@@ -310,6 +318,6 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
 
   it('★ native 引擎清单与声明逐格一致（漏一家即红）', () => {
     const native = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native');
-    expect(native).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
+    expect(native).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi']);
   });
 });

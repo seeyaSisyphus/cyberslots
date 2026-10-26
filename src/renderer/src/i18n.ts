@@ -196,6 +196,7 @@ const ENGINE_HINT_KEYS: Record<EngineId, MsgKey> = {
   claude: 'engineHintClaude',
   dsh: 'engineHintDsh',
   'omp': 'engineHintOmp',
+  pi: 'engineHintPi',
 };
 export const engineHintKey = (engine: EngineId): MsgKey => ENGINE_HINT_KEYS[engine];
 
@@ -216,6 +217,7 @@ const ENGINE_PSEUDO_WS_KEYS: Partial<Record<EngineId, MsgKey>> = {
   kimi: 'enginePseudoWsKimi',
   antigravity: 'enginePseudoWsAntigravity',
   dsh: 'enginePseudoWsDsh',
+  pi: 'enginePseudoWsPi',
   // **omp 刻意不在列**：`--add-dir`（可重复）给出原生多根工作区 —— 真多根
   // 引擎不显示「非原生工作区」琥珀警示（{@link PseudoWorkspaceBadge} 对缺省项
   // 返回 null）。

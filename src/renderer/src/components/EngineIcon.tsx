@@ -29,7 +29,7 @@ export { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel };
 // 新增引擎一律**追加到末尾**（与 dsh 当时一致）：`useEngineOrder` 对已有用户把
 // settings.engineOrder 里缺失的引擎补到末尾，中插会与真实展示序不符。
 // omp（「Oh My Pi」）是 oh-my-pi 的唯一接入形态。
-export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp'];
+export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp', 'pi'];
 
 /** 「非原生工作区」琥珀警示小图标 — 多目录工作区选引擎处标注无原生多根的引擎，
  *  悬浮显「非原生工作区 — 完整说明」；不用文字徽标以免撑宽/截断引擎名。

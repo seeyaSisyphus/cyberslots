@@ -102,6 +102,7 @@ import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { sanitizeKimiSubagentModel, type SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
+import { getPiCatalog } from '../engine/pi/piCatalog';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import { assertFsEditAllowed } from '../fs/guard';
@@ -659,6 +660,9 @@ const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
   antigravity: false,
   claude: false,
   dsh: true,
+  // Pi 的模型目录来自活会话的 `get_available_models`（进程级缓存 `getPiCatalog`）——
+  // 展示名（`Model.name`）同源可得。
+  pi: true,
 };
 
 interface SendInFlightEntry {
@@ -753,7 +757,10 @@ function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promi
  *  同口径：codex/omp/claude 有引擎级兜底；kimi/opencode/dsh 必须由所选模型的声明
  *  决定（无声明 = 控件禁用）；antigravity 档位取决于具体模型 slug，不兜底。
  *  手机端缺这层兜底时「默认模型保持跟随」就永远改不了思考深度。 */
+/** Pi 的档位值域是模型相关的，且目录只在活会话启动后才可得 —— 未就绪时返回空
+ *  （手机端隐藏选择器/「跟随引擎」），不展示模型未必支持的七档超集。 */
 function defaultEffortsFor(engine: EngineId): string[] {
+  if (engine === 'pi') return [];
   if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
   if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
   if (engine === 'omp') return ['off', 'auto'];
@@ -771,6 +778,7 @@ function availabilityFromSnap(snap: EngineConfigsSnapshot): Record<EngineId, boo
     antigravity: snap.antigravity.installed,
     claude: snap.claude.installed,
     dsh: snap.dsh.installed,
+    pi: snap.pi.installed,
   };
 }
 
@@ -782,6 +790,7 @@ function startEngineSnapLoad(settings: SettingsStore): Promise<EngineConfigsSnap
     claudeCliPath: settings.get().claudeCliPath,
     dshCliPath: settings.get().dshCliPath,
     dshSourceDir: settings.get().dshSourceDir,
+    piCliPath: settings.get().piCliPath,
   };
   const p = readEngineConfigs(opts).then((snap) => {
     enginesCache = { at: Date.now(), snap };
@@ -953,6 +962,9 @@ export class RpcHandler {
       // omp 的目录段（同一次拉取的 ompCatalog）。
       if (engine === 'omp') return !!ompCatalog && !ompCatalog.error;
       if (engine === 'dsh') return !!dshCatalog && (!dshCatalog.error || (dshCatalog.presets?.length ?? 0) > 0);
+      // Pi：目录只来自活会话（进程级缓存）。没有缓存 = 本次确实拿不到 → **不下发**
+      // 该键（手机端显示「目录不可用」而不是谎报「该引擎没有模型」）。
+      if (engine === 'pi') return !!getPiCatalog();
       return true;
     };
       const settings = this.deps.settings.get();
@@ -1007,6 +1019,10 @@ export class RpcHandler {
         ];
         if (labels?.custom) base.push({ value: 'custom', label: `Custom（${labels.custom}）` });
         models = base.map((m) => modelOption(m.value, m.label, ['low', 'medium', 'high', 'xhigh', 'max']));
+      } else if (engine === 'pi') {
+        models = (getPiCatalog()?.models ?? []).map((m) =>
+          modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels),
+        );
       } else if (engine === 'dsh') {
         // segUsable 已放行「带 error 但有 presets」的情形 → models 恒取空表，
         // presets 仍在下发（见下方分支）。加 error 守卫是防目录解析出半截数据。
@@ -2128,7 +2144,7 @@ export class RpcHandler {
   private async sessionGetRuntime(params: Record<string, unknown>): Promise<unknown> {
     const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let view = this.deps.service.buildRuntimeView(meta);
-    const needsThinking = !view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh');
+    const needsThinking = !view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh' || meta.engine === 'pi');
     const needsLabels = !view.models.labels && CATALOG_LABEL_ENGINES[meta.engine];
     if (needsThinking || needsLabels) {
       await this.hydrateEngineCatalog(meta);
@@ -2995,6 +3011,24 @@ export class RpcHandler {
         // （哪怕空）就是权威：空表意味着确实没有展示名 → 清表回落原始 slug。
         const ompCatalog = await fetchOmpCatalogCached().catch(() => null);
         if (ompCatalog && !ompCatalog.error) catalog = ompCatalog.models;
+      } else if (meta.engine === 'pi') {
+        // Pi 档位值域按模型（目录就绪后由适配器写进进程级缓存）；目录未就绪时
+        // 返回 undefined，手机端用 defaultEffortsFor 的超集兜底。
+        const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
+        efforts = info?.efforts;
+        defaultEffort = info?.defaultEffort;
+        const piCatalog = getPiCatalog();
+        if (piCatalog) {
+          catalog = piCatalog.models.map((m) => ({
+            slug: m.slug,
+            provider: m.provider,
+            modelID: m.modelID,
+            displayName: m.displayName,
+            contextWindow: m.contextWindow,
+            efforts: m.thinkingLevels,
+            defaultEffort: m.defaultEffort,
+          }));
+        }
       } else if (meta.engine === 'opencode' || meta.engine === 'dsh') {
         // 运行时目录（opencode serve /config/providers、dsh session/modelCatalog）在
         // SessionManager 手里，经其统一取档；defaultEffort 一并水合，无声明

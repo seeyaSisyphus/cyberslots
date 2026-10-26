@@ -2,7 +2,7 @@
  * engineCliUpdate — 引擎 CLI「版本检测 + 一键升级已装引擎」的主进程唯一实现。
  *
  * ## 覆盖范围（重要）
- * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp / claude。按安装形态分流：
+ * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp / claude / pi。按安装形态分流：
  *   · npm 全局根 → 本程序锚定后执行 npm 安装；
  *   · 原生安装 / 只能经 PATH 解析 → **委托引擎自带更新器**（omp `update`、
  *     claude `update`、opencode `upgrade`、codex `update`、kimi `upgrade --yes`）。
@@ -76,6 +76,7 @@ import { L } from '../i18n';
 import { log } from '../log/logger';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
+import { clearPiCatalog } from './pi/piCatalog';
 import { classifyEntry, normalizeInstallType, type CliInstallType } from './cliInstallType';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from './npmGlobal';
 import { spawnProbe, spawnProbeWithProgress, type SpawnProbeProgressResult, type SpawnProbeResult } from './spawnProbe';
@@ -97,6 +98,7 @@ import { resolveClaudeCli } from './claude/resolveClaude';
 import { resolveCodexCli } from './codex/resolveCodex';
 import { resolveKimiCli } from './kimi/resolveKimi';
 import { resolveOmpCli } from './ompShared/resolveOmp';
+import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
 
 // --------------------------------------------------------------- 引擎声明表
@@ -283,6 +285,18 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
         tagOf: (version) => `v${version.replace(/^v/i, '')}`,
         updaterTimeoutMs: 15 * 60_000,
       },
+    },
+  },
+  pi: {
+    npmPackage: PI_NPM_PACKAGE,
+    // 1.4.0 的官方自更新入口是包管理器子命令 `pi update self`（`package-manager-cli.ts`
+    // 的 update 族；`self` 是 `pi` 的别名）。原生 bun 二进制形态由 Pi 自己按安装形态
+    // 路由；不可自更新时它打印明确提示（manualPattern 捕获）。
+    resolve: (settings) => resolvePiCli([], settings.piCliPath),
+    selfUpdater: {
+      updateArgs: ['update', 'self'],
+      upToDatePattern: /already\s+up to date|is\s+up to date/i,
+      manualPattern: /cannot self-update|update manually|please upgrade manually/i,
     },
   },
   claude: {
@@ -2185,6 +2199,9 @@ async function runEngineCliUpdateCore(
     // `engineConfigs` 的 versionCache（codex/kimi 不走前者）。
     invalidateAllCliVersionProbes();
     invalidateEngineConfigVersionCache();
+    // Pi 的模型目录缓存由活会话写入（进程级），升级后旧目录可能引用已不存在的模型
+    // → 一并作废，下一次活会话重新拉取（与版本探针同一时机，契约 336）。
+    clearPiCatalog();
     // 自带更新器的 check 结果同样要作废：否则下一次非 force 读取仍报旧目标版本。
     invalidateSelfCheckCache();
     const after = await deps.readCurrent(engine);

@@ -30,6 +30,7 @@ import { readOmpSnapshotAsync } from '../engine/ompShared/resolveOmp';
 import { readAntigravitySnapshotAsync } from '../engine/antigravity/resolveAntigravity';
 import { readClaudeSnapshotAsync } from '../engine/claude/resolveClaude';
 import { readDshSnapshotAsync } from '../engine/dsh/resolveDsh';
+import { readPiSnapshotAsync } from '../engine/pi/resolvePi';
 import { detectKap } from '../engine/kimi/KapServerHost';
 import { codexHomeDir } from '../engine/codex/codexHome';
 import { codexSpawnEnv, resolveCodexCli } from '../engine/codex/resolveCodex';
@@ -341,8 +342,8 @@ function readCodexCatalog(home: string, ref: string): CodexCatalogModel[] | unde
 
 /** 读全部引擎的只读快照。所有 CLI 版本/auth 探测均走异步 spawn，绝不
  *  在 Electron 主进程事件循环里 spawnSync；设置页打开/选择器展开走此路径。 */
-export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string }): Promise<EngineConfigsSnapshot> {
-  const [kimi, codex, opencode, omp, antigravity, claude, dsh] = await Promise.all([
+export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string }): Promise<EngineConfigsSnapshot> {
+  const [kimi, codex, opencode, omp, antigravity, claude, dsh, pi] = await Promise.all([
     readKimiConfigAsync(),
     readCodexConfigAsync(),
     readOpencodeSnapshotAsync(),
@@ -350,6 +351,8 @@ export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliP
     readAntigravitySnapshotAsync(),
     readClaudeSnapshotAsync(opts?.claudeCliPath),
     readDshSnapshotAsync({ cliPath: opts?.dshCliPath, sourceDir: opts?.dshSourceDir }),
+    // Pi：只读版本/可执行路径（模型目录与凭据由 Pi 自身管理，本程序不读 `~/.pi`）。
+    readPiSnapshotAsync(opts?.piCliPath),
   ]);
   return {
     kimi,
@@ -361,6 +364,7 @@ export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliP
     antigravity,
     claude,
     dsh,
+    pi,
   };
 }
 
