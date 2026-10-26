@@ -1401,6 +1401,9 @@ export class RemoteService {
     // （`setModelLabels`，与桌面 modelDisplayLabel 的目录分支同源）。
     const labels = meta.engine === 'claude' ? this.claudeAliasLabels() : this.modelLabels[meta.engine];
     if (labels && Object.keys(labels).length) models.labels = labels;
+    // 引擎权威 provider（仅 kimi 水合）：模型 id 是用户别名（`GLM 5.3` 无 `/`）时
+    // 前缀推不出 provider，手机端分组会拆出无组头的中间块。只投影**当前可见集合**
+    // （控帧体积；其余引擎 slug 自带 provider 前缀，不需要本表）。
     const providers = this.modelProviders[meta.engine];
     if (providers) {
       const visible: Record<string, string> = {};
