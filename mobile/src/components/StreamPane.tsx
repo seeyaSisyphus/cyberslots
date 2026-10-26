@@ -71,6 +71,34 @@ export function StreamPane({
     setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX);
   }, [items, scrollKey, initialPosition, writeBottom]);
 
+  // 内容高度变化追高（同 SessionPage）：卡片就地展开 / 收起、图片回包、过渡动画逐帧
+  // 撑高都不改 items，只靠上面的 layoutEffect 就要等下一帧流式数据才补底 —— 期间底部
+  // 内容被顶出视口再一把拉回（契约 467）。RO 在布局后、绘制前回调，同帧钉底；写入仍走
+  // writeBottom 的位置归属校验，用户拖动 / 惯性中的视口不会被抢。
+  // 观察滚动区的**直接子节点**而不另包一层：空态（`h-full` 居中）依赖滚动区本身作
+  // 百分比高度基准，包一层 auto 高的 div 会把它压扁。子节点增删（空态 ↔ 列表、
+  // before/after 出现）由 MutationObserver 补挂观察。
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (pinRef.current && !interruptedRef.current && !upwardRef.current) writeBottom(el);
+    });
+    for (const child of Array.from(el.children)) ro.observe(child);
+    ro.observe(el);
+    const mo = new MutationObserver((records) => {
+      for (const r of records) {
+        r.removedNodes.forEach((n) => { if (n instanceof Element) ro.unobserve(n); });
+        r.addedNodes.forEach((n) => { if (n instanceof Element) ro.observe(n); });
+      }
+    });
+    mo.observe(el, { childList: true });
+    return () => {
+      mo.disconnect();
+      ro.disconnect();
+    };
+  }, [writeBottom]);
+
   // ── 输入层立即打断（wheel / 触摸拖动）────────────────────────────────
   // 流式期 drip 持续撑高内容，React 重渲染（items 变）会同步钉底；必须按输入设备
   // 自身的位移在手势层立即解除跟随 —— 判定不看 scrollTop（它会被钉底篡改）。

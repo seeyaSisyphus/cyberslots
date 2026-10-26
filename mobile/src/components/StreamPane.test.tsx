@@ -143,4 +143,30 @@ describe('共享阅读区滚动跟随', () => {
     const button = host.querySelector('button');
     expect(button).toBeNull();
   });
+
+  it('卡片就地展开（不改 items）的增高由 RO 同帧钉底；上翻打断后不钉（契约 467）', async () => {
+    const callbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(cb: ResizeObserverCallback) { callbacks.push(cb); }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    });
+    const fire = (): void => { for (const cb of callbacks) cb([], {} as ResizeObserver); };
+    try {
+      const el = await render();
+      expect(top).toBe(800);
+      // 展开只改子树高度，不触发 StreamPane 重渲染：唯一的补底通道是 RO。
+      height = 1300;
+      act(fire);
+      expect(top, '贴底态展开必须同帧补到新底部').toBe(1100);
+
+      await wheel(el, -120);
+      height = 1600;
+      act(fire);
+      expect(top, '上翻打断后展开不得把视口拽回底部').toBe(1100);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

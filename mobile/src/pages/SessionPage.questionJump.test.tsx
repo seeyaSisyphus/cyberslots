@@ -985,6 +985,44 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
     }
   }, 45_000);
 
+  it('L 贴底点按就地展开：click 引起的增高由 RO 同帧钉底，拖动仍保留惯性宽限（契约 467）', async () => {
+    const { root, host } = await mountPage(1600);
+    try {
+      seedHeights();
+      await scrollToBottomForReal(host);
+      await settle(200);
+      expect(distToBottom()).toBe(0);
+      const tailId = renderedIds[renderedIds.length - 1];
+      const node = host.querySelector(`[data-msg-id="${tailId}"]`) as HTMLElement;
+      const touch = (x: number, y: number): Touch => ({ clientX: x, clientY: y }) as Touch;
+
+      // 点按（零位移）后紧跟的 click 就地展开卡片 ⇒ 内容增高。RO 与之同帧回调，
+      // 不推进任何时间：点按若仍落入拖动的 80ms 宽限，RO 拒写 ⇒ 底部被顶出视口。
+      act(() => {
+        node.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [touch(100, 120)] }));
+        node.dispatchEvent(new TouchEvent('touchend', { bubbles: true, changedTouches: [touch(102, 121)] }));
+      });
+      geom.grow(tailId, 300);
+      act(() => geom.fireResize());
+      expect(distToBottom(), '点按后的展开增高必须同帧钉底').toBe(0);
+
+      // 对照：拖动（越过点按容差）后仍保留宽限，不在惯性窗口内抢写 scrollTop。
+      act(() => {
+        node.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [touch(100, 160)] }));
+        node.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [touch(100, 130)] }));
+        node.dispatchEvent(new TouchEvent('touchend', { bubbles: true, changedTouches: [touch(100, 130)] }));
+      });
+      geom.grow(tailId, 300);
+      act(() => geom.fireResize());
+      expect(distToBottom(), '拖动结束的宽限窗口内不得写 scrollTop').toBe(300);
+      await settle(120);
+      expect(distToBottom(), '宽限结束后恢复贴底').toBe(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 45_000);
+
   // ────────────────────────────────────────────────────────────────────────
   // K 组：首屏刚上屏即点（不等 900ms 后台续载）+ 自动续载闸门与释放恢复 +
   // 无关 RO 不空烧重定向预算 + 救援页不被冻结。
