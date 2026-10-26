@@ -1425,17 +1425,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     />
                   </SettingRow>
                 )}
-                {settings.dshEnabled !== undefined && (
-                  <SettingRow label="DSH">
-                    <Toggle checked={settings.dshEnabled} onChange={(v) => commit({ dshEnabled: v })} />
-                  </SettingRow>
-                )}
-                <SettingRow label={t('terminalScrollbackLabel')} hint={t('terminalScrollbackHint')}>
-                  <Toggle
-                    checked={!!settings.terminalScrollback}
-                    onChange={(v) => commit({ terminalScrollback: v })}
-                  />
-                </SettingRow>
               </SettingGroup>
             </Section>
 

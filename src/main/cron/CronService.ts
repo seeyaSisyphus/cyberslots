@@ -1369,7 +1369,7 @@ export class CronService {
         case 'claude':
           return snap.claude.installed;
         case 'dsh':
-          return !!s.dshEnabled && snap.dsh.installed;
+          return snap.dsh.installed;
       }
     } catch {
       return true;

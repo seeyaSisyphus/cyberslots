@@ -423,9 +423,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   if (p.computerUseMode !== undefined) {
     if (p.computerUseMode === 'foreground' || p.computerUseMode === 'background') patch.computerUseMode = p.computerUseMode;
   }
-  if (p.dshEnabled !== undefined) {
-    if (typeof p.dshEnabled === 'boolean') patch.dshEnabled = p.dshEnabled;
-  }
     if (p.fullLoadRttMs !== undefined) {
       if (typeof p.fullLoadRttMs === 'number' && Number.isFinite(p.fullLoadRttMs)) {
         patch.fullLoadRttMs = Math.max(50, Math.min(2000, Math.round(p.fullLoadRttMs)));
@@ -496,9 +493,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     if (typeof p.htmlPreviewExternalResources === 'boolean') {
       patch.htmlPreviewExternalResources = p.htmlPreviewExternalResources;
     }
-  }
-  if (p.terminalScrollback !== undefined) {
-    if (typeof p.terminalScrollback === 'boolean') patch.terminalScrollback = p.terminalScrollback;
   }
   if (p.errorRetry !== undefined) {
     if (p.errorRetry && typeof p.errorRetry === 'object' && !Array.isArray(p.errorRetry)) {
@@ -766,9 +760,9 @@ function defaultEffortsFor(engine: EngineId): string[] {
   return [];
 }
 
-function availabilityFromSnap(settings: SettingsStore, snap: EngineConfigsSnapshot): Record<EngineId, boolean> {
+function availabilityFromSnap(snap: EngineConfigsSnapshot): Record<EngineId, boolean> {
   // 与渲染层 chatStore.applySnapshot 同口径：opencode/omp/antigravity/claude 真实探测，
-  // kimi/codex 用配置存在性近似；dsh 折叠总开关。
+  // kimi/codex 用配置存在性近似；dsh 只认安装态（引擎默认启用，无总开关）。
   return {
     kimi: snap.kimi.exists,
     codex: snap.codex.exists,
@@ -776,7 +770,7 @@ function availabilityFromSnap(settings: SettingsStore, snap: EngineConfigsSnapsh
     'omp': snap['omp'].installed,
     antigravity: snap.antigravity.installed,
     claude: snap.claude.installed,
-    dsh: !!settings.get().dshEnabled && snap.dsh.installed,
+    dsh: snap.dsh.installed,
   };
 }
 
@@ -844,7 +838,7 @@ export class RpcHandler {
   /** engine.listAvailable 数据源（remoteService 转发用）。 */
   async engineList(force: boolean): Promise<EngineInfo[]> {
     const snap = await loadEngineSnap(force, this.deps.settings);
-    const avail = availabilityFromSnap(this.deps.settings, snap);
+    const avail = availabilityFromSnap(snap);
     const order = this.deps.settings.get().engineOrder;
     return order.map((id) => ({ id, label: ENGINE_LABELS[id], available: avail[id] }));
   }
@@ -1223,7 +1217,7 @@ export class RpcHandler {
       case 'usage.stats':
         return this.usageStats(params);
       case 'usage.providerQuota':
-        return getProviderQuotas(params.force === true, { dshEnabled: !!this.deps.settings.get().dshEnabled });
+        return getProviderQuotas(params.force === true);
       case 'usage.ompQuota':
         return queryOmpQuota(params.force === true);
       case 'session.usageCost':

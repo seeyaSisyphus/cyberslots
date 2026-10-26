@@ -700,8 +700,6 @@ export const zh: MobileTranslations = {
   htmlPreviewEnabledHint: 'AI 输出 HTML 代码块时渲染为沙箱预览，与系统隔离',
   htmlPreviewExternalResources: '预览默认允许外部资源',
   htmlPreviewExternalResourcesHint: '允许预览页加载 https 资源与联网（默认阻止，仅放行 https）',
-  terminalScrollbackLabel: '终端滚动历史',
-  terminalScrollbackHint: '终端输出增量落盘，重开面板可还原',
   engineOrder: '引擎优先级',
   engineOrderHint: '上下拖动或点击箭头调整首页新建与默认引擎顺序',
   engineDefaults: '引擎默认配置',

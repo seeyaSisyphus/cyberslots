@@ -4,7 +4,7 @@
 
 在移动端（`mobile/` PWA）远程协同 CyberSlots 桌面端日常开工时，设置体系长期存在两大结构性缺陷：
 1. **核心配置跨端能力严重缺失（能力断层）**：
-   - 桌面端已成熟的**错误自动重试**（`errorRetry`，无人值守长任务自动重试防挂起）、**费用显示与美元汇率**（`pricingDisplay`/`usdCnyRate`，用量与成本核算）、**自动信任新目录**（`workspaceAutoTrust`，手机端建会话免桌面弹窗确认）、**代码折叠行数**（`codeCollapseThreshold`，窄屏下长代码折叠）、**满窗降切规则**（`contextFallbackRules`，达压缩阈值时热切目标模型续跑）、**终端滚动历史**（`terminalScrollback`，终端面板重开还原历史），以及**每引擎默认配置**（`engineDefaults`，各引擎新会话默认模型、思考深度与系统提示词定制）等，在手机端设置页中全部缺失；
+   - 桌面端已成熟的**错误自动重试**（`errorRetry`，无人值守长任务自动重试防挂起）、**费用显示与美元汇率**（`pricingDisplay`/`usdCnyRate`，用量与成本核算）、**自动信任新目录**（`workspaceAutoTrust`，手机端建会话免桌面弹窗确认）、**代码折叠行数**（`codeCollapseThreshold`，窄屏下长代码折叠）、**满窗降切规则**（`contextFallbackRules`，达压缩阈值时热切目标模型续跑）、**终端滚动历史**（`terminalScrollback`，终端面板重开还原历史；2026-10-26 已下架，见 2.1 第 6 条），以及**每引擎默认配置**（`engineDefaults`，各引擎新会话默认模型、思考深度与系统提示词定制）等，在手机端设置页中全部缺失；
    - 与此同时，手机端又残留了诸如**关闭窗口行为**（`closeBehavior`，仅 Windows 桌面端生效）与**视觉 MCP**（`vision`，桌面环境独占）等桌面专有入口，造成认知割裂。
 2. **跨端并发回写踩踏（致命数据覆盖 bug）**：
    - 当用户在手机端通过 RPC `settings.update` 修改公开设置后，主进程虽已落盘 `settings.json`，但**桌面渲染层并未收到任何事件通知**；
@@ -50,7 +50,7 @@
    - 提供当前模型匹配词元（Match）与目标模型降切词元（To）的动态规则列表；
    - 规则行组件 `FallbackRuleRow` 采用「本地草稿 + 失焦提交」模式，杜绝频繁击键触发网络回流打断输入；
    - 纯函数 `sanitizeContextFallbackRules` 硬性守卫：去除前后空格、过滤相同/空值、去重，并严格约束上限 16 条；
-6. **终端滚动历史（terminalScrollback）**：终端增量输出持久化开关，重开面板自动还原历史；
+6. **终端滚动历史（terminalScrollback，2026-10-26 下架）**：该开关自始未接线（全仓无消费者），面板重开还原实际由 `src/main/terminal/TerminalService.ts` 的内存回放缓存无条件提供（每 PTY 保留 ≤400 万字符，重启或 shell 退出即清空，不写磁盘）；字段、跨端投影、RPC 白名单、手机端设置行与 i18n 三处词条均已删除，回放行为零改动；
 7. **每引擎默认配置（engineDefaults）**：
    - 顶部提供引擎横向分段选择器，展示各引擎图标与名称；
    - 选项联动：选择引擎后展示其默认模型、思考深度（`EffortPicker`）及系统提示词；

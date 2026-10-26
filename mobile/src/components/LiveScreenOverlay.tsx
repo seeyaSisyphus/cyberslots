@@ -652,7 +652,7 @@ export function LiveScreenOverlay({
 
   return (
     <div
-      className={`sheet-track fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+      className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
       style={{ background: 'var(--bg-canvas)', paddingBottom: kbInset || undefined }}
     >
       {/* 头部：返回 + 源图标 + 标题/URL + 刷新 + 触控开关（毛玻璃悬浮，无分割线）；

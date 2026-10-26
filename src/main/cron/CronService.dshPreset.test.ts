@@ -147,7 +147,6 @@ describe('CronService DSH 模式支持与生命周期透传', () => {
     };
     const settings = {
       get: vi.fn(() => ({
-        dshEnabled: true,
         notifications: { taskComplete: false, error: false },
         workspaces: [],
       })),
@@ -225,7 +224,6 @@ describe('CronService DSH 模式支持与生命周期透传', () => {
     };
     const settings = {
       get: vi.fn(() => ({
-        dshEnabled: true,
         notifications: { taskComplete: false, error: false },
         workspaces: [],
       })),
@@ -291,7 +289,6 @@ describe('CronService DSH 模式支持与生命周期透传', () => {
     };
     const settings = {
       get: vi.fn(() => ({
-        dshEnabled: true,
         notifications: { taskComplete: false, error: false },
         workspaces: [],
       })),

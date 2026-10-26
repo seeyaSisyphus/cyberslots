@@ -5,7 +5,7 @@
  * - 通用：错误自动重试（无人值守跑任务）/ 费用显示币种与汇率；
  * - 权限：未信任目录自动信任；
  * - 上下文：代码折叠行数、HTML 实时预览两个开关；
- * - 工具：终端滚动历史。
+ * - 工具：DSH 总开关与终端滚动历史开关已下架（引擎默认启用 / 终端回放恒开）。
  * 断言落在 settings.update 的实际 patch 上（这些字段必须真的发给桌面）。
  */
 import { createRoot, type Root } from 'react-dom/client';
@@ -39,7 +39,6 @@ function baseSettings(): never {
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
     computerUseMode: 'foreground',
-    dshEnabled: false,
     engineTurnTimeoutMin: 0,
     engineDefaults: {},
     displayCurrency: 'usd',
@@ -52,7 +51,6 @@ function baseSettings(): never {
     fullLoadRttMs: 200,
     errorRetry: { enabled: false, maxAttempts: 3 },
     workspaceAutoTrust: false,
-    terminalScrollback: false,
     screencast: { browserEnabled: false, computerEnabled: false, inputEnabled: true, pinSet: false },
   } as never;
 }
@@ -183,9 +181,12 @@ describe('SettingsPage 跨端设置补齐', () => {
     expect(updateSettings).toHaveBeenLastCalledWith({ htmlPreviewExternalResources: true });
   });
 
-  it('工具：终端滚动历史开关发出 patch', async () => {
+  it('工具：DSH 总开关与终端滚动历史开关均已下架', async () => {
     await openCategory('工具');
-    await click(toggleFor('终端滚动历史'));
-    expect(updateSettings).toHaveBeenLastCalledWith({ terminalScrollback: true });
+    // DSH 引擎默认启用；终端回放由后端内存回放无条件提供 —— 两者都不再有写入入口。
+    expect(toggleFor('DSH')).toBeUndefined();
+    expect(toggleFor('终端滚动历史')).toBeUndefined();
+    // 同组真实工具开关仍在（防整组误删）
+    expect(toggleFor('浏览器控制')).toBeDefined();
   });
 });

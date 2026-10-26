@@ -595,8 +595,8 @@ export function registerIpc(
   // 单条回答费用：渲染层传 turn_end 快照批量计算（同费率表/归一/错峰口径）。
   handle(IPC.turnUsageCosts, (_e, sessionId: string, turns: TurnUsageCostRequest[]) => sessions.turnUsageCosts(sessionId, turns));
   // 供应商套餐余量/余额 — key 只在主进程使用，结果不含任何密钥。
-  // dshEnabled 决定 deepseek 余额是否追加 dsh 凭据链探测（dshCredential.ts）。
-  handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force, { dshEnabled: !!settings.get().dshEnabled }));
+  // deepseek 余额固定追加 dsh 凭据链探测（dsh 引擎默认启用，dshCredential.ts）。
+  handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force));
   // 当前生效费率表（含来源标记）— 设置页费率管理展示。
   handle(IPC.pricingTable, () => effectivePricingTable());
   // 非工作日日历（法定节假日 + 调休补班）— 「非工作日全天谷价」的判定依据。

@@ -1,5 +1,5 @@
 describe('toPublicSettings — 跨端设置补齐投影', () => {
-  it('投影错误重试/自动信任/终端回滚，且不下发密钥类内部字段', () => {
+  it('投影错误重试/自动信任，且不下发密钥类内部字段', () => {
     const s = {
       themeMode: 'dark',
       language: 'zh',
@@ -15,7 +15,6 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
       engineTurnTimeoutMin: 30,
       errorRetry: { enabled: true, maxAttempts: 5, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },
       workspaceAutoTrust: true,
-      terminalScrollback: true,
       displayCurrency: 'cny',
       cnyRate: 7.2,
       codeCollapseThreshold: 20,
@@ -25,7 +24,6 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
     const pub = toPublicSettings(s);
     expect(pub.errorRetry).toEqual({ enabled: true, maxAttempts: 5 });
     expect(pub.workspaceAutoTrust).toBe(true);
-    expect(pub.terminalScrollback).toBe(true);
     expect(pub.htmlPreviewEnabled).toBe(true);
     expect(pub.htmlPreviewExternalResources).toBe(false);
     expect(JSON.stringify(pub)).not.toContain('SECRET-KEY');

@@ -40,7 +40,6 @@ function baseSettings(): never {
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
     computerUseMode: 'foreground',
-    dshEnabled: false,
     engineTurnTimeoutMin: 0,
     engineDefaults: {},
     displayCurrency: 'usd',
@@ -53,7 +52,6 @@ function baseSettings(): never {
     fullLoadRttMs: 200,
     errorRetry: { enabled: false, maxAttempts: 3 },
     workspaceAutoTrust: false,
-    terminalScrollback: false,
     screencast: { browserEnabled: false, computerEnabled: false, inputEnabled: true, pinSet: false },
   } as never;
 }

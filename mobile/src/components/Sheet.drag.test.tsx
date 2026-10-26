@@ -60,50 +60,48 @@ async function renderSheet(onClose: () => void = () => undefined): Promise<HTMLE
     );
   });
   const overlay = host.firstElementChild as HTMLElement;
-  return (overlay.firstElementChild as HTMLElement).firstElementChild as HTMLElement;
+  return overlay.firstElementChild as HTMLElement;
 }
 
 describe('Sheet 下拉拖拽', () => {
   it('进场动画结束后摘掉动画类，不再持续占用 transform', async () => {
     const card = await renderSheet();
-    const track = card.parentElement!;
-    expect(track.classList.contains('sheet-dock-in')).toBe(true);
+    expect(card.classList.contains('sheet-dock-in')).toBe(true);
 
     await act(async () => {
-      track.dispatchEvent(new Event('animationend', { bubbles: true }));
+      card.dispatchEvent(new Event('animationend', { bubbles: true }));
     });
 
     // 动画类摘除后，内联 transform 才不会被动画末帧（transform:none）压住。
-    expect(track.classList.contains('sheet-dock-in')).toBe(false);
+    expect(card.classList.contains('sheet-dock-in')).toBe(false);
   });
 
   it('拖拽跟手（摘动画类 + 内联位移），松手保留 260ms 回弹过渡', async () => {
     const card = await renderSheet();
-    const track = card.parentElement!;
 
     await act(async () => {
       fireTouch(card, 'touchstart', [[100, 100]]);
     });
     // 拖拽期必须让位：进场动画类摘掉、dragging 类挂上、过渡禁用。
-    expect(track.classList.contains('sheet-dragging')).toBe(true);
-    expect(track.classList.contains('sheet-dock-in')).toBe(false);
-    expect(track.style.transition).toBe('none');
+    expect(card.classList.contains('sheet-dragging')).toBe(true);
+    expect(card.classList.contains('sheet-dock-in')).toBe(false);
+    expect(card.style.transition).toBe('none');
 
     await act(async () => {
       fireTouch(card, 'touchmove', [[100, 200]]);
     });
     // 橡皮筋阻尼 0.7：100px → 70px。
-    expect(track.style.transform).toBe('translateY(70px)');
+    expect(card.style.transform).toBe('translateY(70px)');
 
     await act(async () => {
       fireTouch(card, 'touchend', []);
     });
     // 松手：dragging 退场，transition 必须保留（不能在 dragY=0 时丢掉），
     // 且不得回挂进场动画类（否则进场动画重播）。
-    expect(track.classList.contains('sheet-dragging')).toBe(false);
-    expect(track.style.transform).toBe('');
-    expect(track.style.transition).toContain('transform 260ms');
-    expect(track.classList.contains('sheet-dock-in')).toBe(false);
+    expect(card.classList.contains('sheet-dragging')).toBe(false);
+    expect(card.style.transform).toBe('');
+    expect(card.style.transition).toContain('transform 260ms');
+    expect(card.classList.contains('sheet-dock-in')).toBe(false);
   });
 
   it('touchcancel 回弹且不触发关闭', async () => {
@@ -111,19 +109,18 @@ describe('Sheet 下拉拖拽', () => {
     const card = await renderSheet(() => {
       closed += 1;
     });
-    const track = card.parentElement!;
 
     await act(async () => {
       fireTouch(card, 'touchstart', [[100, 100]]);
       fireTouch(card, 'touchmove', [[100, 300]]);
     });
-    expect(track.style.transform).toBe('translateY(140px)');
+    expect(card.style.transform).toBe('translateY(140px)');
 
     await act(async () => {
       fireTouch(card, 'touchcancel', []);
     });
     expect(closed).toBe(0);
-    expect(track.style.transform).toBe('');
-    expect(track.style.transition).toContain('transform 260ms');
+    expect(card.style.transform).toBe('');
+    expect(card.style.transition).toContain('transform 260ms');
   });
 });

@@ -96,7 +96,6 @@ function baseSettings(userPricing: PricingSourceEntry[] = []): never {
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
     computerUseMode: 'foreground',
-    dshEnabled: false,
   } as never;
 }
 

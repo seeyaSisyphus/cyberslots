@@ -636,7 +636,6 @@ const DEFAULTS: AppSettings = {
 
   workspaceAutoTrust: false,
   claudeSkillProposals: false,
-  dshEnabled: false,
   dshCliPath: '',
   dshSourceDir: '',
   browserUse: {
@@ -731,7 +730,6 @@ const DEFAULTS: AppSettings = {
   externalTriggers: false,
   notifyCenter: false,
   agentStatus: false,
-  terminalScrollback: false,
   onboardingCompleted: false,
   logRetentionDays: 14,
   codeCollapseThreshold: 20,
@@ -1130,7 +1128,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     claudeCliPath: typeof s.claudeCliPath === 'string' ? s.claudeCliPath : DEFAULTS.claudeCliPath,
     claudeSkillProposals:
       typeof s.claudeSkillProposals === 'boolean' ? s.claudeSkillProposals : DEFAULTS.claudeSkillProposals,
-    dshEnabled: typeof s.dshEnabled === 'boolean' ? s.dshEnabled : DEFAULTS.dshEnabled,
     dshCliPath: typeof s.dshCliPath === 'string' ? s.dshCliPath : DEFAULTS.dshCliPath,
     dshSourceDir: typeof s.dshSourceDir === 'string' ? s.dshSourceDir : DEFAULTS.dshSourceDir,
     // 活性看门狗分钟数（全引擎）：0–720 取整；0 = 关闭（超长无人值守任务显式放手）。
@@ -1189,8 +1186,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     externalTriggers: typeof s.externalTriggers === 'boolean' ? s.externalTriggers : DEFAULTS.externalTriggers,
     notifyCenter: typeof s.notifyCenter === 'boolean' ? s.notifyCenter : DEFAULTS.notifyCenter,
     agentStatus: typeof s.agentStatus === 'boolean' ? s.agentStatus : DEFAULTS.agentStatus,
-    terminalScrollback:
-      typeof s.terminalScrollback === 'boolean' ? s.terminalScrollback : DEFAULTS.terminalScrollback,
     onboardingCompleted:
       typeof s.onboardingCompleted === 'boolean' ? s.onboardingCompleted : DEFAULTS.onboardingCompleted,
     logRetentionDays: retentionDays(s.logRetentionDays),

@@ -38,7 +38,6 @@ function baseSettings(): never {
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
     computerUseMode: 'foreground',
-    dshEnabled: false,
     usageGrouping: { enabled: false },
   } as never;
 }

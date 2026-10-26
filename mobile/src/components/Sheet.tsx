@@ -4,10 +4,8 @@
  * - float（默认）：悬浮卡片式（px-6 pb-10 留边、rounded-2xl）——会话选项/操作菜单等小弹层；
  * - dock：贴底抽屉式（通栏、rounded-t-2xl、max-h-[82vh]）——新建对话/目录浏览等大弹层。
  *
- * 进场：遮罩淡入 + 全屏轨道携带卡片上浮（dock 为整程滑入，house 曲线）；
- * 离场反向播放完后才卸载（useEnterLeave，useLayoutEffect 防硬切闪帧）。
- * 位移不挂卡片，避免 transform 终态重光栅及 fixed 后代包含块变化。
- * 离场期遮罩 pointer-events-none。
+ * 进场：遮罩淡入 + 卡片上浮（dock 为整程滑入，house 曲线）；离场反向播放完后才卸载
+ * （useEnterLeave，useLayoutEffect 防硬切闪帧）。离场期遮罩 pointer-events-none。
  * 键盘避让：卡片按 useKeyboardInset 抬 marginBottom——Android resizes-content 下 inset 恒 0
  * 零补偿；iOS 等无该声明的内核由 visualViewport 兜底，输入框与按钮完整落在键盘上方。
  */
@@ -16,7 +14,6 @@ import { createPortal } from 'react-dom';
 
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
-import { useSheetTrack } from '../hooks/useSheetTrack';
 import { haptics } from '../services/haptics';
 interface SheetProps {
   open: boolean;
@@ -51,7 +48,6 @@ export function Sheet({
 }: SheetProps): JSX.Element | null {
   const { mounted, leaving } = useEnterLeave(open, 240);
   const kbInset = useKeyboardInset();
-  const { trackRef, cardRef, measured } = useSheetTrack(mounted);
   const [dragY, setDragY] = useState(0);
   /** 拖拽期：进场动画必须让位（CSS 动画的声明值优先级高于内联 transform，
    *  动画未结束时会压住 translateY(dragY)，手势不跟手）。 */
@@ -155,7 +151,7 @@ export function Sheet({
     ? isDock
       ? 'sheet-dock-out'
       : 'sheet-card-out'
-    : entered || dragging || !measured
+    : entered || dragging
       ? ''
       : isDock
         ? 'sheet-dock-in'
@@ -171,50 +167,47 @@ export function Sheet({
       onClick={dismissable ? onClose : undefined}
     >
       <div
-        ref={trackRef}
-        className={`sheet-track absolute inset-0 flex items-end justify-center ${enterAnimCls}${dragging ? ' sheet-dragging' : ''}`}
+        // sheet-layer：常驻合成层保活（样式见 styles/index.css 的触屏高 dpr 媒体块）。
+        // 进场动画结束时 Chromium 会销毁卡片合成层并重新光栅化（dpr3 约 240–300 万像素），
+        // 弱机上就是「弹窗上浮到顶闪一下」；animationend 摘进场类只是同一时刻的伴随
+        // 动作（为拖拽让位），不是退阶主因。
+        className={`${cardCls} sheet-layer ${enterAnimCls}${dragging ? ' sheet-dragging' : ''}`}
         style={{
-          padding: 'inherit',
+          background: 'var(--bg)',
+          // 键盘避让：贴底抽屉整体抬到键盘上方（resizes-visual / meta 未生效的内核）。
+          // fullHeight 通栏抽屉（放大输入框等，100dvh）不能只加 marginBottom —— 那会把卡片顶到
+          // 屏幕外；必须同时用 maxHeight 扣掉键盘高度，两者配合后卡片恰好铺满可视区。
+          // meta interactive-widget=resizes-content 生效时 kbInset 恒 0，此处完全不介入。
+          marginBottom: kbInset || undefined,
+          height: high ? (kbInset ? `calc(88vh - ${kbInset}px)` : '88vh') : undefined,
+          maxHeight: kbInset
+            ? fullHeight
+              ? `calc(100dvh - ${kbInset}px)`
+              : high
+                ? `calc(88vh - ${kbInset}px)`
+                : isDock
+                  ? `calc(82vh - ${kbInset}px)`
+                  : undefined
+            : high
+              ? '88vh'
+              : undefined,
           transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
+          // 拖拽中禁用过渡（跟手）；松手（dragging=false）时保留 260ms，dragY
+          // 归零才会平滑回弹 —— 不能在 dragY=0 时把 transition 一起丢掉。
           transition: dragging ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
+          pointerEvents: 'auto',
         }}
+        onClick={(e) => e.stopPropagation()}
         onAnimationEnd={(e) => {
+          // 只认卡片自身的进场/离场动画（子元素动画会冒泡）；进场结束后摘掉动画类。
           if (!leaving && e.target === e.currentTarget) setEntered(true);
         }}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchCancel}
       >
-        <div
-          ref={cardRef}
-          // 卡片只保活 opacity 层；位移由轨道承担，禁止回到卡片。
-          className={`${cardCls} sheet-layer ${leaving ? 'sheet-card-fade-out' : 'sheet-card-fade-in'}`}
-          style={{
-            background: 'var(--bg)',
-            // 键盘避让：贴底抽屉整体抬到键盘上方（resizes-visual / meta 未生效的内核）。
-            // fullHeight 通栏抽屉（放大输入框等，100dvh）不能只加 marginBottom —— 那会把卡片顶到
-            // 屏幕外；必须同时用 maxHeight 扣掉键盘高度，两者配合后卡片恰好铺满可视区。
-            // meta interactive-widget=resizes-content 生效时 kbInset 恒 0，此处完全不介入。
-            marginBottom: kbInset || undefined,
-            height: high ? (kbInset ? `calc(88vh - ${kbInset}px)` : '88vh') : undefined,
-            maxHeight: kbInset
-              ? fullHeight
-                ? `calc(100dvh - ${kbInset}px)`
-                : high
-                  ? `calc(88vh - ${kbInset}px)`
-                  : isDock
-                    ? `calc(82vh - ${kbInset}px)`
-                    : undefined
-              : high
-                ? '88vh'
-                : undefined,
-            pointerEvents: 'auto',
-          }}
-          onClick={(e) => e.stopPropagation()}
-          onTouchStart={onTouchStart}
-          onTouchMove={onTouchMove}
-          onTouchEnd={onTouchEnd}
-          onTouchCancel={onTouchCancel}
-        >
-          {children}
-        </div>
+        {children}
       </div>
     </div>
   );

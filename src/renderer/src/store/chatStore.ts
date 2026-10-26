@@ -1769,9 +1769,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           'omp': snap['omp'].installed,
           antigravity: snap.antigravity.installed,
           claude: snap.claude.installed,
-          // dsh 预览引擎：总开关（settings.dshEnabled，默认关）折叠进可用性，
-          // 新建会话/赛马等入口统一置灰，无需逐入口判开关。
-          dsh: !!get().settings?.dshEnabled && snap.dsh.installed,
+          // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
+          dsh: snap.dsh.installed,
         },
       });
       return snap;
@@ -1845,7 +1844,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       .then(() => {
         if (get().engineAvailability?.opencode) void get().loadOpencodeCatalog();
         // dsh 目录走主进程 server 代理（懒启动；预热后设置页/选择器免等首拉），
-        // 同为预览引擎，跟随可用性门控。
+        // 装好才预热，避免为未安装引擎白起 server。
         if (get().engineAvailability?.dsh) void get().loadDshCatalog();
       })
       .catch(() => undefined);

@@ -700,8 +700,6 @@ export const en: MobileTranslations = {
   htmlPreviewEnabledHint: 'Render HTML code blocks in a sandboxed preview, isolated from the app',
   htmlPreviewExternalResources: 'Allow external resources by default',
   htmlPreviewExternalResourcesHint: 'Let previews load https resources and go online (blocked by default; https only)',
-  terminalScrollbackLabel: 'Terminal scrollback',
-  terminalScrollbackHint: 'Persist terminal output so reopening the panel restores it',
   engineOrder: 'Engine Priority',
   engineOrderHint: 'Drag or tap arrows to reorder engines',
   engineDefaults: 'Engine Defaults',

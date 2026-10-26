@@ -68,7 +68,6 @@ function baseSettings(over: Record<string, unknown> = {}): never {
     vision: { enabled: false },
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
-    dshEnabled: false,
     engineTurnTimeoutMin: 0,
     engineDefaults: {},
     displayCurrency: 'cny',
@@ -644,7 +643,7 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
   };
 
   it('dsh：渲染「默认模式」行，「跟随引擎默认」带上实际生效的模式名（不写含糊文案）', async () => {
-    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'], dshEnabled: true }) });
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'] }) });
     callSpy.mockResolvedValue(DSH_CATALOG);
     await openEngines();
     // 未配置时实际跑 isDefault（standard）→ 空值档必须显示它的名字，
@@ -657,7 +656,7 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
   });
 
   it('dsh：选中具体模式提交该引擎条目（空串 = 显式清空，不是 undefined）', async () => {
-    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'], dshEnabled: true }) });
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'] }) });
     callSpy.mockResolvedValue(DSH_CATALOG);
     await openEngines();
 

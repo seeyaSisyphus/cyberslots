@@ -1749,7 +1749,6 @@ export interface PublicSettings {
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
   computerUseMode: string;
-  dshEnabled?: boolean;
   engineTurnTimeoutMin: number;
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
@@ -1786,8 +1785,6 @@ export interface PublicSettings {
   errorRetry?: { enabled: boolean; maxAttempts: number };
   /** 打开未信任项目/工作区时自动信任。 */
   workspaceAutoTrust?: boolean;
-  /** 终端滚动历史落盘（终端面板重开还原）。 */
-  terminalScrollback?: boolean;
   /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
   cronParallelConcurrency?: number;
   /** 模型展示管理黑名单（opencode / omp）：设置页据此渲染每行的隐藏态。

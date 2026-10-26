@@ -578,7 +578,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     precheckResult = { precheck: precheck([entry({ dirtyFiles: files })]), lastRef: true };
     await mount();
 
-    const card = host.querySelector('.sheet-layer') as HTMLElement;
+    const card = host.querySelector('.sheet-dock-in') as HTMLElement;
     const input = host.querySelector('input') as HTMLInputElement;
     const list = host.querySelector('[data-testid="worktree-file-list"]') as HTMLElement;
     expect(card).not.toBeNull();

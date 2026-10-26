@@ -806,7 +806,6 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     browserUse: { enabled: s.browserUse.enabled, mode: s.browserUse.mode },
     computerUse: s.computerUse,
     computerUseMode: s.computerUseMode,
-    dshEnabled: s.dshEnabled,
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
     deviceMonitor: s.deviceMonitor,
     engineDefaults: s.engineDefaults ?? {},
@@ -831,7 +830,6 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     htmlPreviewExternalResources: s.htmlPreviewExternalResources ?? false,
     errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },
     workspaceAutoTrust: s.workspaceAutoTrust,
-    terminalScrollback: s.terminalScrollback,
     cronParallelConcurrency: s.cronParallelConcurrency ?? 5,
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
     // 模型展示黑名单：**恒下发数组**（缺省 `?? []`）—— 手机端用 `undefined` 判定

@@ -114,17 +114,15 @@ describe('sanitizeRemotePublicPatch — 手机端可写字段白名单', () => {
     expect(bad?.htmlPreviewExternalResources).toBeUndefined();
   });
 
-  it('新增的无人值守/自动信任/终端回滚走各自校验', () => {
+  it('新增的无人值守/自动信任走各自校验', () => {
     const patch = sanitizeRemotePublicPatch(
       {
         workspaceAutoTrust: true,
-        terminalScrollback: true,
         errorRetry: { enabled: true, maxAttempts: 99, initialDelayMs: 5 },
       },
       settings(),
     );
     expect(patch?.workspaceAutoTrust).toBe(true);
-    expect(patch?.terminalScrollback).toBe(true);
     // 次数钳到 10；退避字段不接受远端覆盖
     expect(patch?.errorRetry).toEqual({ enabled: true, maxAttempts: 10, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 });
   });

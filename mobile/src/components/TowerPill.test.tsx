@@ -409,7 +409,7 @@ describe('TowerPill · 收件箱查看器', () => {
     expect(sheet.textContent).toContain('fix-ustf');
     expect(sheet.textContent).toContain('追加申请已批。');
     // 契约 91 / 66 / 234 / 357 规范断言
-    const card = document.body.querySelector('.sheet-layer') as HTMLElement;
+    const card = document.body.querySelector('.sheet-dock-in') as HTMLElement;
     expect(card).toBeTruthy();
     expect(card.className).toContain('h-[88vh]');
     expect(card.className).toContain('overflow-hidden');

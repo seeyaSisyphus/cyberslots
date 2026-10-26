@@ -91,9 +91,7 @@ function setSettings(engineDefaults: Record<string, unknown> = {}): void {
       engineDefaults,
       workspaces: [],
       cronParallelConcurrency: 5,
-      // dsh 可用性 = 总开关 + CLI 探测（refreshEngineConfigs 会折叠成 engineAvailability）；
-      // 关着会让引擎胶囊置灰不可点，本文件只测模式配置，故恒开。
-      dshEnabled: true,
+      // dsh 引擎默认启用（可用性只认安装态），本文件只测模式配置。
     } as never,
   });
 }

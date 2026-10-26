@@ -5,8 +5,8 @@
  * - DeepSeek：GET api.deepseek.com/user/balance（无 token plan，查余额）
  *
  * apiKey 从两个引擎的本地配置探测（kimi config.toml / codex env_key 环境
- * 变量）；启用 dsh 引擎（预览）时再从 dsh 凭据链只读探测 DeepSeek key
- * （dshCredential.ts，环境 > .credentials.yaml > 主目录 .env，对齐
+ * 变量）；再从 dsh 凭据链只读探测 DeepSeek key（dsh 引擎默认启用；
+ * dshCredential.ts，环境 > .credentials.yaml > 主目录 .env，对齐
  * dsh-credentials-local 优先级）。全程只在主进程使用，从不跨进 renderer。
  * 结果带 5 分钟 TTL 缓存 + in-flight 去重（force 跳过缓存）。
  */
@@ -31,16 +31,15 @@ interface DetectedKey {
 }
 
 const TTL_MS = 5 * 60_000;
-let cache: { at: number; dsh: boolean; data: ProviderQuotaInfo[] } | undefined;
+let cache: { at: number; data: ProviderQuotaInfo[] } | undefined;
 let inflight: Promise<ProviderQuotaInfo[]> | undefined;
 
-export function getProviderQuotas(force = false, opts?: { dshEnabled?: boolean }): Promise<ProviderQuotaInfo[]> {
-  const dsh = opts?.dshEnabled === true;
-  if (!force && cache && cache.dsh === dsh && Date.now() - cache.at < TTL_MS) return Promise.resolve(cache.data);
+export function getProviderQuotas(force = false): Promise<ProviderQuotaInfo[]> {
+  if (!force && cache && Date.now() - cache.at < TTL_MS) return Promise.resolve(cache.data);
   if (inflight) return inflight;
-  inflight = queryAll(dsh).then(
+  inflight = queryAll().then(
     (data) => {
-      cache = { at: Date.now(), dsh, data };
+      cache = { at: Date.now(), data };
       inflight = undefined;
       return data;
     },
@@ -52,8 +51,8 @@ export function getProviderQuotas(force = false, opts?: { dshEnabled?: boolean }
   return inflight;
 }
 
-async function queryAll(dshEnabled: boolean): Promise<ProviderQuotaInfo[]> {
-  const keys = detectKeys(dshEnabled);
+async function queryAll(): Promise<ProviderQuotaInfo[]> {
+  const keys = detectKeys();
   const jobs: Array<Promise<ProviderQuotaInfo>> = [];
   for (const [provider, det] of keys) {
     jobs.push(
@@ -94,7 +93,7 @@ function classifyUrl(rawUrl: string): { p: QuotaProviderId; intl?: boolean } | u
   return undefined;
 }
 
-function detectKeys(dshEnabled = false): Map<QuotaProviderId, DetectedKey> {
+function detectKeys(): Map<QuotaProviderId, DetectedKey> {
   const found = new Map<QuotaProviderId, DetectedKey>();
   const offer = (p: QuotaProviderId | undefined, key: string | undefined, intl?: boolean): void => {
     if (!p || !key?.trim() || found.has(p)) return;
@@ -130,10 +129,10 @@ function detectKeys(dshEnabled = false): Map<QuotaProviderId, DetectedKey> {
     /* ignore */
   }
 
-  // dsh 引擎（预览）：dsh 凭据链只读探测 DeepSeek key（环境 > .credentials.yaml
+  // dsh 引擎默认启用：dsh 凭据链只读探测 DeepSeek key（环境 > .credentials.yaml
   // refs > 主目录 .env，对齐 dsh-credentials-local 固定优先级）。已从前序
   // 引擎探测到 deepseek key 时 offer 语义不变（先到先得，dsh 仅作补充来源）。
-  if (dshEnabled) offer('deepseek', detectDshDeepseekKey(dshHome()));
+  offer('deepseek', detectDshDeepseekKey(dshHome()));
 
   return found;
 }

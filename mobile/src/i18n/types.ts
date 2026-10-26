@@ -639,8 +639,6 @@ export interface MobileTranslations {
   htmlPreviewEnabledHint: string;
   htmlPreviewExternalResources: string;
   htmlPreviewExternalResourcesHint: string;
-  terminalScrollbackLabel: string;
-  terminalScrollbackHint: string;
   engineOrder: string;
   engineOrderHint: string;
   engineDefaults: string;

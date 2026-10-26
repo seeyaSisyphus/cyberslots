@@ -3642,9 +3642,6 @@ export interface AppSettings {
    *  可填完整路径（cli.js/.cmd/.exe）或 PATH 上的命令名（如 cc）；
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
   claudeCliPath?: string;
-  /** DSH (deepseek-harness) 预览引擎总开关（默认关）：关闭时新建会话/赛马等
-   *  引擎入口不展示 dsh。web 协议无版本协商（0.1.2/0.1.3 两轮换面），本程序侧以协议版本闸口兜底（低于它拒绝启动），故作预览引擎处理。 */
-  dshEnabled?: boolean;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;
   /** DSH 源码树目录（从源码运行的开发形态）：目录下存在 apps/cli/src/bin.ts 时
@@ -3758,9 +3755,6 @@ export interface AppSettings {
   /** [P2-2.5] Agent 状态感知 / AI 合成标题增强（默认关）：引擎不可实时感知时展示稳定状态
    *  摘要与工作指示（各引擎薄封装）；不改变引擎侧行为。 */
   agentStatus: boolean;
-  /** [P4-4.1] 终端滚动历史落盘（轻量，默认关）：xterm 滚动缓冲增量落盘 userData，重开还原；
-   *  WebGL / daemon 常驻 PTY 属大架构改造，不随此开关推进。 */
-  terminalScrollback: boolean;
   /** 新用户首启引导已完成标记（默认 false）：启动后按「未完成 && 无任何历史
    *  会话」判定弹出欢迎层（引擎就绪检查 + 能力速览），完成/跳过即置 true
    *  永不再自动弹 —— 老用户升级必有会话，天然免打扰。「关于」页可重放。 */
