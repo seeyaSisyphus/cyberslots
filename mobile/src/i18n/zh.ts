@@ -1469,6 +1469,7 @@ export const zh: MobileTranslations = {
   fpDeletedDiscard: '放弃并关闭',
 
   fileOpenNotFound: '在工作区内找不到该文件：{path}',
+  fileOpenOutsideWorkspace: '此文件不在当前对话的工作区内。为保护电脑文件，手机端仅支持打开工作区内的文件：{path}',
   fileOpenUnavailable: '无法打开该文件：{path}',
 
   deviceOverloadTitle: '电脑高负载运转中（持续 {d}）',

@@ -124,7 +124,7 @@
 - **① 新增 `fs.resolve` RPC（`src/main/remote/rpcHandler.ts`）**：新增 `resolveSessionPath(meta, raw)` —— 绝对路径直通既有 `resolveSessionFs`；相对路径逐个会话根调用桌面**同一真源** `resolveWorkspaceFile`（先按 root 直拼、不中再全树模糊定位），命中结果**再过一次** `resolveSessionFs` 做边界判定（纵深防御，模糊命中也不越界）；解析语义**不在移动端或 remote 侧另写第二套**。会话无工作区 → `no_workspace`，全根不中 → `file_not_found`。
 - **② 只读入口共用解析**：`fsTree` / `fsRead` / `fsExists` / `fsGitBase` 改走 `resolveSessionPath`；**`fs.write` 刻意保持只认绝对路径** —— 启发式匹配出的目标不可作为写入对象（可能覆盖同名文件），写必须由调用方给出确定路径。
 - **③ 移动端唯一收口点（`mobile/src/components/workspace/WorkspaceFilesSheet.tsx`）**：新增 `openDetailFile()` —— 绝对路径**零 RPC 直通**（文件树 / 变更清单走这条，行为不变），相对路径先经 `fs.resolve` 换成绝对路径再进预览。之所以收在这一处：手机端有多条入口能带相对路径进来（行内代码 chip、Markdown 链接、审批卡 / 赛马产物正文链接、预览内 `.md` 的本地链接），散在各入口修会漏。
-- **④ 预览错误码词典化（`mobile/src/rpc/errors.ts`）**：主进程 `fs.*` 用英文原因码表达失败（`file_not_found` / `path_not_absolute` / `path_outside_workspace` / `no_workspace` / `file_unavailable`），此前**原样显示**成预览错误条。现按已知码翻成词典文案（`fileOpenNotFound` / `fileOpenUnavailable` / `htmlPreviewTooLarge`），未知码仍回落原文以保住诊断线索。
+- **④ 预览错误码词典化（`mobile/src/rpc/errors.ts`）**：主进程 `fs.*` 用英文原因码表达失败（`file_not_found` / `path_not_absolute` / `path_outside_workspace` / `no_workspace` / `file_unavailable`），此前**原样显示**成预览错误条。现按已知码翻成词典文案（`file_not_found` → `fileOpenNotFound`；`path_not_absolute` / `no_workspace` / `file_unavailable` → `fileOpenUnavailable`；`path_outside_workspace` → `fileOpenOutsideWorkspace`，见 §9；`file_too_large` → `htmlPreviewTooLarge`），未知码仍回落原文以保住诊断线索。
 - **⑤ 失败提示必须点名是哪条引用（契约 362）**：主进程 `file_not_found` 与 `file_attachment` 失败时在 `RemoteError.data.path` 回带出错的那条引用，手机端提示与发送失败提示据此点名（`error.data.path` 优先，旧桌面回落调用点已知的 `raw`）。此前只给一句「找不到该文件」，用户无从区分「引用写错 / 文件被删」与「解析功能又坏了」。
 - **⑥ 顺带收口**：发送侧 `file_attachment` 失败此前会被图片附件分支的 `includes('attachment')` 先接住，误报「图片过大或格式不支持」（真实原因通常是引用已不在工作区内 / 文件被删）—— 现 `file_attachment` 判定前置并点名出错胶囊。
 - **⑦ 验证**：`src/main/remote/rpcHandler.fsResolve.test.ts` 12 例（真实临时工作区：绝对直通 / 相对直拼 / 模糊命中 / `..` 逃逸被拒 / 不存在 → `file_not_found` / 无工作区 / NUL 注入 / `fs.write` 仍拒相对 / 三个只读入口接线 / `data.path` 回带）、`mobile/src/components/workspace/WorkspaceFilesSheet.resolve.test.tsx` 5 例（相对先解析且读盘用解析结果、绝对零解析、失败点名、`data.path` 优先、旧桌面 `method_not_found` 不崩）、`mobile/src/rpc/errors.test.ts` 5 例（已知码翻译、未知码回落、zh/en 齐备）。**契约 203 能红自检**：解析器改恒走绝对分支 → 主进程 7/10 红；收口点短路 → 移动端 3/4 红；去掉 `data.path` → 1 红；拆掉移动端点名 → 2 红；还原即绿。另做**全量审计**：把全部会话消息里出现的相对路径引用中磁盘真实存在的 2303 个逐个喂给真解析器，**2302 个解析成功**（唯一未命中为目录，而该 RPC 只认文件），确认解析器无缺陷。
@@ -138,3 +138,13 @@
 - **② 消费端零改动**：手机端仍只走绝对路径直通（`openDetailFile` 零 RPC），恢复完全收在主进程单点 —— 与 §7「解析必须落在主进程」同一纪律。（桌面端遇同名形态同样不出预览：普通点击对「绝对但不在工作区内」的路径走 `openExplorer` 兜底 —— `linkActions.activateLocalFileLink` 的 `absolute && !inside` 分支；本轮**只修手机端链路**，桌面侧如需同款恢复另行评估。）
 - **③ 验证**：`src/main/remote/rpcHandler.fsResolve.test.ts` 新增 2 例（粘合形态恢复成根内点文件且可直接 `fs.read` 闭环；不存在的粘合目标仍报 `path_outside_workspace`），该文件 **14 例全绿**；**契约 203 能红自检**：移除恢复分支 → 粘合用例精准转红（`path_outside_workspace`），恢复即绿。
 - **行为口诀**：绝对路径被 Markdown 转义粘合后，只按「根前缀 + 精确存在」窄恢复；模糊兜底与边界闸口一个都不能少。
+
+## 9. 工作区外文件预览拒绝提示收口（2026-10-26，功能设计遗漏收口）
+
+- **背景（实拍反馈）**：用户附手机端截图问「为何无法打开这个对话的文件」，随后确认「那就不支持访问，为了安全。但你把提示做好」。截图中的 `/tmp/analysis.md` 在主机上实际存在，手机端按既有远程文件边界拒绝读取；但预览错误条只显示「无法打开该文件：{path}」，既没有解释区外限制，也把占位符原样暴露给用户。
+- **根因（功能设计遗漏，非纯 bug）**：§7 的预览错误码词典只规划了 `fileOpenNotFound` / `fileOpenUnavailable` 这类泛化失败态，把 `path_outside_workspace` 也并入通用「无法打开」；而桌面端对同一场景已有独立的 `fileLinkOutsideWorkspace` 文案。手机端缺少「工作区外」这一可解释状态，且 `FilePreviewView` 生成错误文案时未传 `path`，违反契约 362「失败必须点名引用、原因码必须词典化」。
+- **① 安全边界不变（`src/main/remote/remoteFs.ts`）**：`resolveSessionFs` 继续只允许绝对路径落在当前会话工作区根内；`/tmp` 等区外文件仍被 `path_outside_workspace` 拒绝，读写、附件、目录浏览权限均未放宽。用户已明确选择「不支持访问」。
+- **② 专用原因与路径点名（`mobile/src/rpc/errors.ts` / `FilePreviewView.tsx`）**：`path_outside_workspace` 改映射到专用 `fileOpenOutsideWorkspace`；预览读盘失败时把真实 `path` 传入 `rpcErrorMessage`，并优先消费主进程 `RpcError.data.path`。缺少路径参数时回落调用方兜底文案，禁止把 `{path}` 或英文原因码直接显示给用户。
+- **③ 双语文案（`mobile/src/i18n/{zh,en,types}.ts`）**：中文提示「此文件不在当前对话的工作区内。为保护电脑文件，手机端仅支持打开工作区内的文件：{path}」，英文同构；手机端专有键在 zh / en / types 三处齐备。
+- **④ 验证**：定向 `mobile/src/rpc/errors.test.ts`、`mobile/src/components/workspace/FilePreviewView.deleted.test.tsx`、`test/i18nParity.test.ts` 共 **3 文件 / 17 例全绿**；新增用例在旧实现上 **5 条精准转红**（区外原因缺失、`data.path` 未消费、缺参数仍露占位符、英文原因缺失、完整预览仍显示 `{path}`）。`npm run typecheck`（node / web / mobile / tests）四段通过，`git diff --check` 通过；按契约 417 **未跑全量**。`scope:check` 受并发会话 13 个无关在途文件影响未通过，本对话 7 个文件均在允许面内。**待用户实测**：手机端更新后点击区外文件，应看到明确安全原因与真实绝对路径，且不再出现 `{path}` 或 `path_outside_workspace`。
+- **行为口诀**：区外文件继续拒绝；提示必须说明「工作区外」并点名真实路径；`{path}` 与机器码绝不外露。

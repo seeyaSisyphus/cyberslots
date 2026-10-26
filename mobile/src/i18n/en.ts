@@ -1466,6 +1466,7 @@ export const en: MobileTranslations = {
   fpDeletedDiscard: 'Discard & close',
 
   fileOpenNotFound: 'File not found in workspace: {path}',
+  fileOpenOutsideWorkspace: 'This file is outside the current conversation\'s workspace. To protect host files, mobile can only open files inside the workspace: {path}',
   fileOpenUnavailable: 'Could not open the file: {path}',
 
   deviceOverloadTitle: 'Host device under heavy load ({d} sustained)',

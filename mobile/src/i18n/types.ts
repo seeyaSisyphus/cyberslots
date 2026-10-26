@@ -1500,9 +1500,10 @@ export interface MobileTranslations {
   fpDeletedClean: string;
   fpDeletedSave: string;
   fpDeletedDiscard: string;
-  // 文件引用打开（相对路径经 fs.resolve 解析失败时的可读反馈；手机端专有，
-  // 桌面端同一场景由 fileLinkNotFound / fileLinkResolveFailed 承担）
+  // 文件引用打开（相对路径解析与工作区边界拒绝的可读反馈；手机端专有，
+  // 桌面端同一场景由 fileLinkNotFound / fileLinkOutsideWorkspace / fileLinkResolveFailed 承担）
   fileOpenNotFound: string;
+  fileOpenOutsideWorkspace: string;
   fileOpenUnavailable: string;
   // 电脑硬件性能高负载告警（占位符与桌面端一致）
   deviceOverloadTitle: string;

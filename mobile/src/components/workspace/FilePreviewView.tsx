@@ -270,7 +270,7 @@ export function FilePreviewView({
         void confirmGone().then((gone) => {
           if (!alive) return;
           if (gone) handleConfirmedGone();
-          else setError(rpcErrorMessage(err, '读取文件失败'));
+          else setError(rpcErrorMessage(err, '读取文件失败', { path }));
         });
       })
       .finally(() => {

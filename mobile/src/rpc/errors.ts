@@ -19,11 +19,17 @@ import { translate, type MobileMsgKey } from '../i18n';
 const REASON_KEYS: Record<string, MobileMsgKey> = {
   file_not_found: 'fileOpenNotFound',
   path_not_absolute: 'fileOpenUnavailable',
-  path_outside_workspace: 'fileOpenUnavailable',
+  path_outside_workspace: 'fileOpenOutsideWorkspace',
   no_workspace: 'fileOpenUnavailable',
   file_unavailable: 'fileOpenUnavailable',
   file_too_large: 'htmlPreviewTooLarge',
 };
+
+function errorDataPath(err: unknown): string | undefined {
+  if (!(err instanceof RpcError) || typeof err.data !== 'object' || err.data === null) return undefined;
+  const path = (err.data as { path?: unknown }).path;
+  return typeof path === 'string' && path ? path : undefined;
+}
 
 /**
  * @param params 词典占位符（如 `{ path }`）。键本身不含该占位符时无害。
@@ -41,9 +47,11 @@ export function rpcErrorMessage(
   // 主进程的 message 形如 `file_not_found` 或 `invalid_params: xxx`；按整串与尾段各试一次。
   const key = REASON_KEYS[msg] ?? REASON_KEYS[msg.slice(msg.lastIndexOf(':') + 1).trim()];
   if (key) {
-    const text = translate(key, params);
-    // 词典缺键时 translate 回落键名本身（英文），此时宁可给调用方的兜底文案。
-    return text === key ? fallback : text;
+    const dataPath = errorDataPath(err);
+    const resolvedParams = dataPath && params?.path === undefined ? { ...params, path: dataPath } : params;
+    const text = translate(key, resolvedParams);
+    // 缺键或缺少路径参数时宁可给调用方兜底文案，也不把键名或 {path} 直接抛给用户。
+    return text === key || text.includes('{path}') ? fallback : text;
   }
   return msg;
 }

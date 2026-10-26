@@ -167,3 +167,34 @@ describe('手机端 FilePreviewView —— orphan 态的放弃与关闭', () => 
     await third.unmount();
   });
 });
+
+describe('手机端 FilePreviewView —— 工作区外文件的可读错误', () => {
+  it('显示真实绝对路径与安全原因，不泄露占位符或机器码', async () => {
+    stubClient({
+      'fs.read': () => Promise.reject(new Error('path_outside_workspace')),
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <FilePreviewView
+            sessionId="s-outside"
+            path="/tmp/analysis.md"
+            root="/home/user/project"
+            refreshKey={1}
+          />,
+        );
+      });
+      await act(async () => {});
+      expect(host.textContent).toContain('不在当前对话的工作区内');
+      expect(host.textContent).toContain('/tmp/analysis.md');
+      expect(host.textContent).not.toContain('{path}');
+      expect(host.textContent).not.toContain('path_outside_workspace');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+});

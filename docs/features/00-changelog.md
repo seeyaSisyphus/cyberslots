@@ -1,5 +1,12 @@
 # 更新记录
 
+> 🆕 **2026-10-26 追加（手机端工作区外文件预览拒绝提示收口 —— 明确安全原因 · 显示真实引用路径 · 消除 `{path}` 与英文机器码，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-140-mobile-workspace-file-preview-edit.md](04-features/04-140-mobile-workspace-file-preview-edit.md) 同日条目）**：用户附手机端截图问「为何无法打开这个对话的文件」，确认后明确「那就不支持访问，为了安全。但你把提示做好」。该 `/tmp/...` 报告在主机上存在，手机端按既有远程文件边界拒绝读取，但预览错误条只显示泛化「无法打开该文件：{path}」——既未解释工作区外安全限制，也未替换路径占位符。属**功能设计遗漏**：手机端错误码词典只规划了泛化失败态，漏了「工作区外」这一独立可解释状态（桌面已有 `fileLinkOutsideWorkspace` 专用文案），与契约 362 的失败点名/原因码词典化口径不一致。
+> - **① 访问边界不变** —— `resolveSessionFs` 继续只允许会话工作区内的绝对路径；`/tmp` 等区外文件仍不可读、不可写，本次没有放宽远程文件权限。
+> - **② 提示收口（`mobile/src/rpc/errors.ts` / `FilePreviewView.tsx` / i18n）** —— `path_outside_workspace` 映射到专用 `fileOpenOutsideWorkspace`；预览失败传入真实 `path`，优先消费主进程 `RpcError.data.path`；缺路径参数时回落调用方兜底文案，禁止把 `{path}` 或英文原因码直接抛给用户；中英文文案与 `types.ts` 三处齐备。
+> - **③ 验证** —— 定向 3 文件 **17 例全绿**（新增用例在旧实现上 5 条转红）；`npm run typecheck` 四段通过；`git diff --check` 通过；按契约 417 未跑全量。`scope:check` 受并发会话 13 个无关在途文件影响未通过，本对话 7 个文件均在允许面内。**待用户实测**：手机端更新后点击区外文件，应显示「此文件不在当前对话的工作区内。为保护电脑文件，手机端仅支持打开工作区内的文件：<真实路径>」，且不出现 `{path}` 或 `path_outside_workspace`。
+>
+> 最后更新：2026-10-26（**手机端工作区外文件预览拒绝提示收口（功能设计遗漏收口）** —— 访问边界不变、专用安全原因文案、真实路径点名、`{path}` 与机器码根除 · 定向 3 文件 17 例全绿（旧实现 5 条转红）、typecheck 四段与 diff 检查通过，待用户实测）
+
 > 🆕 **2026-10-25 追加（总控台/萌宠切引擎链折叠改为「活动中优先」——返回父会话续跑不再被旧分支遮住 · 并行活动分支各留一卡 · 折叠不跨普通 fork 边界，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 同日条目）**：用户附总控台截图报障「这个对话还进行中，为何总控台没显示为进行中」。核对会话台账：该 Orca 会话父会话（opencode）为 `running`，两条历史切引擎分支分别为 `idle` / `closed` 且都带 `completedAt`；而 `@shared/boardSessions.collapseChainedAncestors` 只要链上存在 `chained` 子分支就无条件隐藏祖先，且「链上最新叶子」按成员存在性而非活动态选取——正在运行的父会话被旧分支整体遮住，看板只剩旧分支的「最近完成」卡。属**功能设计遗漏**：切引擎折叠只按「最新叶子接管」规划，漏了「用户回到较早的父会话继续执行」与「同一父会话下多条并行活动分支」两种真实形态，也漏了普通 fork 边界（旧实现沿 `parentId` 无差别回溯，会把非 chained 的 fork 父卡一起折叠）。
 > - **① 代表成员判据（`src/shared/boardSessions.ts`）** —— 折叠改为按「链根家族」归组：沿 `chained` 边回溯到链根，遇普通 fork 立即停止（`␂` 分支父卡保留）；家族内有 `running / awaiting` 成员时，按无 chained 子分支的终态谱系各保留一名**活动中**代表（并行活动分支各出一卡；同链父子都活动时去重为更深/更近的一名）；家族内全部结束时只保留最近活动的一名（`updatedAt` → `createdAt` → 深度），旧数据/单成员行为不变。`error` / `interrupted` 不参与「活动中优先」，避免陈旧报错/打断父卡压过更新的接管分支。
 > - **② 接线（`src/renderer/src/components/mission/MissionControl.tsx`）** —— 看板 `visible` 仍走 `selectBoardSessions` 单一真源（桌面萌宠 `PetWindow` 同源受益），看板泳道分桶与排序逻辑零改动。
