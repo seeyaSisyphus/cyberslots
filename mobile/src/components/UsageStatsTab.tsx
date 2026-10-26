@@ -445,7 +445,7 @@ export default function UsageStatsTab(): JSX.Element {
           {sortedByModel.length > 0 && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
               <div className="mb-2.5 flex items-center justify-between">
-                <div className="flex items-baseline gap-1.5 min-w-0">
+                <div className="flex min-w-0 items-center gap-1.5">
                   <h2 className="text-[13px] font-semibold shrink-0" style={{ color: 'var(--ink)' }}>{t('usageByModel')}</h2>
                   {usageGroupingEnabled && (
                     <span className="relative shrink-0 self-center">
