@@ -2598,7 +2598,14 @@ export class SessionManager {
         historyNote = await this.withHistoryVisionDeadline(sessionId, deadlineAt, historyTask, signal, historySignal, historySkipSignal);
       }
       throwIfAborted(signal);
-      if (historyNote) engineText = `${historyNote}\n\n${engineText}`;
+      if (historyNote) {
+        // native 斜杠：note 前置会让 `/` 不在行首，引擎不再展开命令（Pi/claude/kimi/omp
+        // 都要求命令在首行）→ 追加到命令之后；非斜杠文本维持前置（上下文权重最高）。
+        engineText =
+          nativeSlash && text.trimStart().startsWith('/')
+            ? `${engineText}\n\n${historyNote}`
+            : `${historyNote}\n\n${engineText}`;
+      }
       // 事实块最后前置：视觉转写/历史补注的 base 不含它（不把根清单发给视觉模型）。
       engineText = withWorkspaceFacts(engineText, facts);
     } finally {
@@ -3606,7 +3613,17 @@ export class SessionManager {
     }
     const fileFork = prepareFileLevelFork(src.meta, cwd, this.usageSnapshotFor(sessionId));
     const hasFileFork = !!(fileFork.engineSessionId || fileFork.forkPendingFromId);
-    const native = !fileFork.parentOverflowing && !hasFileFork && src.adapter?.fork ? await src.adapter.fork() : null;
+    // **cwd 变更的分支不得走源进程内的 clone**：Pi 的 clone 继承源会话头里的 cwd，
+    // 分支 UI 显示 B 而 read/bash/edit/write 仍在 A（worktree 隔离与归属双破坏）。
+    // 对 cwd 绑定引擎改用惰性分叉（`forkSource()` → 分支首启 `--fork`），官方
+    // `SessionManager.forkFrom` 以**目标 cwd** 重建会话头（session-manager.ts）。
+    // 无 forkSource 时落到 useSeed 分支（B 里新建会话 + 历史种子），同样安全。
+    const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
+    const preferLazyFork = cwdChanged && CWD_BOUND_SESSION_ENGINES.has(src.meta.engine);
+    const native =
+      !fileFork.parentOverflowing && !hasFileFork && !preferLazyFork && src.adapter?.fork
+        ? await src.adapter.fork()
+        : null;
     const lazyFork =
       !fileFork.parentOverflowing && !hasFileFork && !native && src.adapter?.forkSource
         ? await src.adapter.forkSource()

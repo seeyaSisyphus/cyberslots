@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { listSlashItems, routeSlashPrompt } from './slashService';
+import { listSlashItems, planPromptDispatch, routeSlashPrompt } from './slashService';
 
 // slashService 顶层 import electron 的 app（托管根/内置缓存路径）。测试不触碰
 // 这两条路径，给个最小桩即可（与 slashService.multiRoot.test.ts 同款）。
@@ -322,5 +322,57 @@ describe('routeSlashPrompt · 能力面逐引擎行为钉死', () => {
       .replaceAll("capabilityOf(engine, 'nativeSkillPrompt')", "engine === 'codex'");
     expect(regressed, '可失败性自检失效').not.toContain("capabilityOf(engine, 'nativeSlashCommand')");
     expect(regressed, '可失败性自检失效').not.toContain("capabilityOf(engine, 'nativeSkillPrompt')");
+  });
+});
+
+
+/**
+ * Pi（native slash）· 应用扫描项必须走客户端原生通道（R3 P1-2）。
+ *
+ * Pi 自己只加载 `~/.pi/agent/skills` / 项目 `.pi`；应用扫描到的 generic 技能不在它的
+ * 目录里 → 裸 `/skill:name` 会被当普通文本。路由层必须把这类**应用项**交给
+ * `promptSkill`（目录命中走原生、缺席读文件），引擎自己的命令才透传。
+ */
+describe('routeSlashPrompt · Pi 应用扫描项 vs 引擎自有命令', () => {
+  let PI_CWD = '';
+  beforeAll(() => {
+    PI_CWD = join(FX, 'cwd-pi');
+    mkdirSync(join(PI_CWD, '.agents', 'skills', 'pi-skill'), { recursive: true });
+    writeFileSync(
+      join(PI_CWD, '.agents', 'skills', 'pi-skill', 'SKILL.md'),
+      '---\nname: pi-skill\ndescription: app skill\n---\nbody\n',
+      'utf8',
+    );
+  });
+
+  it('★ 应用 generic 技能 → {type:"skill"}（promptSkill 通道，不是裸 /skill: 文本）', async () => {
+    const route = await routeSlashPrompt(PI_CWD, 'pi', '/pi-skill hello');
+    expect(route).toMatchObject({ type: 'skill', name: 'pi-skill', args: 'hello' });
+    expect(route && 'path' in route ? route.path : '').toContain('pi-skill');
+  });
+
+  it('引擎自己的命令（在 commands.update 目录里）→ null 原样透传（引擎展开）', async () => {
+    expect(await routeSlashPrompt(PI_CWD, 'pi', '/pi-skill hello', [{ name: 'pi-skill' }])).toBeNull();
+  });
+
+  it('应用扫描无此名 → null（不误吞引擎私有命令/用户文本）', async () => {
+    expect(await routeSlashPrompt(PI_CWD, 'pi', '/engine-only hello')).toBeNull();
+  });
+
+  it('★ 对照：claude/kimi/omp 的同类 generic 技能仍透传（无客户端原生技能通道）', async () => {
+    for (const engine of ['claude', 'kimi', 'omp'] as const) {
+      expect(await routeSlashPrompt(PI_CWD, engine, '/pi-skill hello'), engine).toBeNull();
+    }
+  });
+
+  it('★ planPromptDispatch：native 引擎命中 route 时优先消费 route（不透传丢掉）', () => {
+    const route = { type: 'skill' as const, name: 'pi-skill', path: '/x/SKILL.md', args: 'hi' };
+    const plan = planPromptDispatch({ engine: 'pi', seed: undefined, route, text: '/pi-skill hi', nativeSlash: true });
+    expect(plan.route).toEqual(route);
+    expect(plan.engineText).toBe('/pi-skill hi');
+    // 无 route（引擎自有命令）→ 原生透传。
+    const passthrough = planPromptDispatch({ engine: 'pi', seed: undefined, route: null, text: '/engine-only hi', nativeSlash: true });
+    expect(passthrough.route).toBeNull();
+    expect(passthrough.engineText).toBe('/engine-only hi');
   });
 });

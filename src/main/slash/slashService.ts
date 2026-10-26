@@ -568,7 +568,8 @@ export function planPromptDispatch(input: {
     if (route?.type === 'text') return { seedAttached: false, engineText: route.text, route: null, expanded: true };
     return { seedAttached: false, engineText: text, route, expanded: false };
   }
-  if (nativeSlash) return { seedAttached: false, engineText: text, route: null, expanded: false };
+  // **路由优先于原生透传**：native 引擎的应用扫描项（如 Pi 的 `.agents/skills`）由
+  // 客户端原生通道执行（promptSkill/command）；只有「引擎自己的命令」才透传。
   if (route?.type === 'text') {
     return {
       seedAttached: !!seed,
@@ -577,6 +578,7 @@ export function planPromptDispatch(input: {
       expanded: true,
     };
   }
+  if (nativeSlash && !route) return { seedAttached: false, engineText: text, route: null, expanded: false };
   if (route) return { seedAttached: false, engineText: text, route, expanded: false };
   return {
     seedAttached: !!seed,
@@ -633,7 +635,6 @@ export async function routeSlashPrompt(
   engineCommands?: readonly RegistryCommandInfo[],
   opts?: SlashRouteOptions,
 ): Promise<SlashRoute | null> {
-  if (NATIVE_SLASH_ENGINES.has(engine)) return null;
   // 原生 args 不能承载工作区上下文：有事实/seed 时改客户端全文展开。冻结引擎恒 false
   // （AGENTS.md antigravity 冻结：行为保持现状）。
   const expandForFacts = opts?.expandForFacts === true && !isFrozenEngine(engine);
@@ -642,6 +643,35 @@ export async function routeSlashPrompt(
   if (!m) return null;
   const name = m[1]!.toLowerCase();
   const args = (m[2] ?? '').trim();
+  if (NATIVE_SLASH_ENGINES.has(engine)) {
+    // 引擎自解析斜杠：**引擎自己的命令**（推送目录/本引擎目录）透传；应用扫描项
+    // （generic 等引擎原生不保证加载的项）走客户端原生通道。判据 = 是否在引擎命令
+    // 目录里 + 能力面是否提供对应原生方法（不按引擎名硬编码）。
+    const nativeItems = await listSlashItems(cwd, engine, engineCommands ? [...engineCommands] : undefined);
+    const nativeItem = nativeItems.find((it) => it.name.toLowerCase() === name);
+    if (!nativeItem || nativeItem.kind === 'builtin') return null;
+    const pushed = engineCommands?.some((c) => (c.name ?? '').replace(/^\//, '').trim().toLowerCase() === name);
+    if (pushed) return null; // 引擎自己的命令 → 原样透传（引擎展开）
+    if (nativeItem.kind === 'skill') {
+      if (expandForFacts) {
+        return { type: 'text', text: buildSkillExpansionText(nativeItem.path, await readCommandBody(nativeItem.path), args) };
+      }
+      if (capabilityOf(engine, 'nativeSkillPrompt')?.state === 'native') {
+        return { type: 'skill', name: nativeItem.name, path: nativeItem.path, args };
+      }
+      return null;
+    }
+    if (nativeItem.kind === 'command') {
+      if (expandForFacts && nativeItem.path) {
+        return { type: 'text', text: substituteArgs(await readCommandBody(nativeItem.path), args) };
+      }
+      if (capabilityOf(engine, 'nativeSlashCommand')?.state === 'native') {
+        return { type: 'command', name: nativeItem.name, args, path: nativeItem.path };
+      }
+      return null;
+    }
+    return null;
+  }
   const items = await listSlashItems(cwd, engine);
   const item = items.find((it) => it.name.toLowerCase() === name);
   // 注册表抢占：只在「本地没有同名**文件型命令**」时生效（见函数头抢占次序）。

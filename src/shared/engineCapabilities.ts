@@ -1374,7 +1374,7 @@ export const ENGINE_CAPABILITIES = {
     nativeSlashCommand: N(
       'test/conformance/capability.anchors.test.ts',
       'pi.nativeSlashCommand：/name 命令经 prompt 由引擎展开（不是当普通文本）',
-      'prompt 在发送前展开 prompt 模板与 `/skill:` 技能命令（docs/rpc-commands.md#prompt 的 Input expansion）；扩展命令由引擎直接执行。未知 `/foo` 原样作为正文 —— 与「客户端展开」语义不同，故引擎自解析通道成立。',
+      'prompt 在发送前展开 prompt 模板与 `/skill:` 技能命令（docs/rpc-commands.md#prompt 的 Input expansion）；扩展命令由引擎直接执行。未知 `/foo` 原样作为正文。**应用扫描项**（不在 Pi 自己目录里的命令）由路由层交给 `command()`（按 path 读模板代入 $ARGUMENTS），引擎自己的命令才透传 —— 见 `routeSlashPrompt` 的 native 分支。',
     ),
     commandCatalog: N(
       'test/conformance/capability.anchors.test.ts',
@@ -1384,7 +1384,7 @@ export const ENGINE_CAPABILITIES = {
     nativeSkillPrompt: N(
       'test/conformance/capability.anchors.test.ts',
       'pi.promptSkill：/skill:<name> 由引擎展开；目录缺席时读技能文件兜底',
-      '技能经 `get_commands` 出现在目录里时以 `/skill:<name>` 发送（引擎展开）；不在目录里时如实降级为「读技能文件」文本（不静默发一条无效斜杠）。',
+      '技能经 `get_commands` 出现在目录里时以 `/skill:<name>` 发送（引擎展开）；不在目录里时如实降级为「读技能文件」文本（不静默发一条无效斜杠）。**应用扫描技能**（`.agents/skills` 等 Pi 自己未加载的项）由路由层先判应用扫描项并走本方法，不依赖引擎侧加载。',
     ),
     nativeInject: U(
       'Pi 无协议级历史注入端点（switch_session 只能打开已有会话文件，new_session 不带消息），交接只能走文本种子重放',
@@ -1455,7 +1455,7 @@ export const ENGINE_CAPABILITIES = {
     steerAck: E(
       'SessionManager.steerInner：pi 不打 steerConfirmable（1.4.0 的 steer 不回声 per-message id；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ steer 受理后立即回显（诚实降级）',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）' },
-      { file: 'src/main/engine/SessionManager.steerEcho.test.ts', title: 'pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）' },
+      { file: 'test/piSteerEcho.test.ts', title: 'pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）' },
     ),
     contextLostSignal: U(
       'Pi 无上下文丢失专用事件；会话文件损坏/恢复失败走进程退出与 resume 降级通道',

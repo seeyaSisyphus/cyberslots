@@ -16,7 +16,8 @@
  * 语法/API 不支持，且错误看起来像「Pi 坏了」）。
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
@@ -57,9 +58,49 @@ interface ResolvedEntry {
 
 function isFile(path: string): boolean {
   try {
-    return existsSync(path);
+    // 目录不是可执行入口：显式 piCliPath 指到目录时必须落到「可行动错误」而不是
+    // spawn EACCES/EISDIR（existsSync 对目录也返回 true）。
+    return statSync(path).isFile();
   } catch {
     return false;
+  }
+}
+
+/** Pi 1.4 的最低 Node 版本（官方 package.json engines）。 */
+export const PI_MIN_NODE_VERSION = '22.19.0';
+
+/** Node 版本是否满足 Pi 的最低要求（纯函数，供测试与启动前置校验）。 */
+export function nodeVersionSupported(version: string): boolean {
+  const v = version.trim().replace(/^v/i, '');
+  if (!/^\d+\.\d+\.\d+/.test(v)) return false;
+  return compareVersions(v, PI_MIN_NODE_VERSION) >= 0;
+}
+
+/** 已校验过的 node 路径（避免每次解析都 spawn 一次 `node --version`）。 */
+const nodeVersionOk = new Map<string, boolean>();
+
+/** 启动前置校验：系统 Node 版本低于 22.19 时给可行动错误（否则 Pi 会在启动期炸出
+ *  难读的语法/API 错误，用户以为是「Pi 坏了」）。探测失败（拿不到版本）不阻断。 */
+function assertNodeVersion(node: string): void {
+  const cached = nodeVersionOk.get(node);
+  if (cached === true) return;
+  if (cached === false) {
+    throw new Error(
+      L(
+        `Pi 需要 Node.js ≥ ${PI_MIN_NODE_VERSION}，当前 ${node} 版本过低（可用 PI_NODE 指定新版 Node）。`,
+        `Pi requires Node.js ≥ ${PI_MIN_NODE_VERSION}; ${node} is too old (set PI_NODE to a newer Node).`,
+      ),
+    );
+  }
+  try {
+    const res = spawnSync(node, ['--version'], { encoding: 'utf8', timeout: 5_000, windowsHide: true });
+    const version = (res.stdout ?? '').trim();
+    if (!version) return; // 探测失败不阻断（交给 Pi 自己报错）
+    const ok = nodeVersionSupported(version);
+    nodeVersionOk.set(node, ok);
+    if (!ok) assertNodeVersion(node);
+  } catch {
+    /* 探测失败不阻断 */
   }
 }
 
@@ -128,6 +169,7 @@ function nodeSpec(jsPath: string, entry: string): ResolvedEntry {
       ),
     );
   }
+  assertNodeVersion(node);
   return { command: node, args: [jsPath], label: `node ${jsPath}`, installType: 'npm', entry };
 }
 
@@ -187,7 +229,7 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpaw
   if (explicit) {
     if (!isFile(explicit)) {
       throw new Error(
-        L(`Pi CLI 路径不存在：${explicit}`, `Pi CLI path does not exist: ${explicit}`),
+        L(`Pi CLI 路径不存在或不是可执行文件：${explicit}`, `Pi CLI path does not exist or is not an executable file: ${explicit}`),
       );
     }
     const spec = resolvePiEntry(explicit);
@@ -201,14 +243,8 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpaw
     }
     return { ...spec, args: [...spec.args, ...extraArgs] };
   }
-  const hit = newestNpmPackage(PI_NPM_PACKAGE);
-  if (hit) {
-    const cliJs = join(hit.packageRoot, 'dist', 'bundle', 'cli.js');
-    if (isFile(cliJs)) {
-      const spec = nodeSpec(cliJs, cliJs);
-      return { ...spec, args: [...spec.args, ...extraArgs] };
-    }
-  }
+  // **PATH 优先于 npm 全局根**：用户 shell 里实际运行的 `pi` 才是要接的那一份；
+  // 只查 npm 根会让一个未被 PATH 引用的旧全局安装遮住更新的 PATH 入口（版本门误拒）。
   const onPath = findPiOnPath();
   if (onPath) {
     const spec = resolvePiEntry(onPath);
@@ -219,6 +255,14 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpaw
         installType: spec.installType === 'npm' ? 'npm' : 'path',
         args: [...spec.args, ...extraArgs],
       };
+    }
+  }
+  const hit = newestNpmPackage(PI_NPM_PACKAGE);
+  if (hit) {
+    const cliJs = join(hit.packageRoot, 'dist', 'bundle', 'cli.js');
+    if (isFile(cliJs)) {
+      const spec = nodeSpec(cliJs, cliJs);
+      return { ...spec, args: [...spec.args, ...extraArgs] };
     }
   }
   throw new Error(
@@ -340,6 +384,15 @@ export function piAgentDir(): string {
 
 /** 逐会话 MCP 服务器注册（官方扩展 API `pi.registerMcpServer`）。
  *
+ *  **秘密通道的诚实边界（R3 审查要求如实标注）**：配置只在首次 factory 从 env 取出、
+ *  立即删除并转存进程级 `globalThis`。这解决的是「MCP 子进程继承 process.env」的
+ *  主泄漏面，但**不是**同进程隔离 —— 同一 Pi 进程里用户安装的扩展（若先于本扩展
+ *  load）仍可读到聚合 env，任何扩展也可读 `globalThis`。官方扩展 API 没有更窄的
+ *  秘密通道；要彻底隔离需上游提供 per-extension secret 注入面（已 file finding）。
+ *
+ *  **未覆盖能力**：本扩展固定 `exposure:'direct'`（与其它引擎的 MCP 注入语义一致）；
+ *  Pi 原生 codemode / deferred / tool_search 工具发现路径**未接入**（属显式未覆盖项）。
+ *
  *  为什么走扩展而不是写配置文件：1.4.0 的 MCP 配置面只有 `~/.pi/agent/mcp.json`
  *  （**用户全局**，本程序不写）与 `.pi/mcp.json`（项目级，需 project trust，且会在
  *  用户仓库里落文件）。官方文档明示扩展可在**当前会话**注册服务器且「不保存」
@@ -385,12 +438,33 @@ export default function cyberslotsMcp(pi) {
   }
   // 官方要求：registration 不保存 —— 每次 extension load / runtime 重建（clone /
   // switch_session / reload）都必须重新注册，否则原生 fork 后源会话的工具全部消失。
+  // **逐条 catch**：一个非法用户条目不能让后面的内置 browser/computer/vision 也注册不上；
+  // 全部尝试后聚合抛错（Pi 报 extension_error，本端映射为系统公告 + compatAudit）。
+  const failures = [];
   for (const [name, config] of Object.entries(servers)) {
-    pi.registerMcpServer(name, config);
+    try {
+      pi.registerMcpServer(name, config);
+    } catch (err) {
+      failures.push(name + ': ' + (err && err.message ? err.message : String(err)));
+    }
   }
+  if (failures.length) throw new Error('CyberSlots MCP registration failed: ' + failures.join('; '));
 }
 `;
   mkdirSync(dir, { recursive: true });
-  writeFileSync(path, body, 'utf8');
+  // 原子写（契约 298）：多个 Pi 进程 reload/start 与主进程覆盖写并发时，读方不得
+  // 看到截断的扩展文件（加载失败会让聚合 env 留在该进程里）。
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, path);
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* 清理尽力而为 */
+    }
+    throw err;
+  }
   return path;
 }

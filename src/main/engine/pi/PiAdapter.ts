@@ -31,7 +31,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
-import { skillReadInstruction } from '../../slash/slashService';
+import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
 import { buildToolCard, SettledTools } from '../toolCard';
 import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
@@ -159,6 +159,8 @@ export class PiAdapter implements EngineAdapter {
   private streamUsage: ReturnType<typeof bucketsToBreakdown> | undefined;
   private readonly pendingUi = new Map<string, PiPendingUi>();
   private readonly turnWatchdog: TurnWatchdog;
+  /** 本回合是否已提示过「正文对不上」（一次/回合，防刷屏）。 */
+  private streamRepairNoticed = false;
   /** 自动重试的「延迟期暂停」定时器：官方 `auto_retry_end` 只在重试**结束**后到达，
    *  只靠它恢复会让真正的重试 attempt 全程无超时保护 —— 故按 `auto_retry_start.delayMs`
    *  定时恢复（见 handleEvent）。 */
@@ -201,6 +203,23 @@ export class PiAdapter implements EngineAdapter {
     const canResume = !!resumePath && existsSync(resumePath);
     const forkFrom = this.opts.forkFromSessionPath?.trim();
     const canFork = !canResume && !!forkFrom && existsSync(forkFrom);
+    if (forkFrom && !canFork) {
+      // 惰性分叉源缺失（外部删/移）：分支无法原生续接历史。如实告知并让上层补种
+      // （resumeDowngraded 是 SessionManager 的补种信号）；不静默新建。
+      log.warn('engine.pi', 'fork source missing — starting a fresh branch session', { forkFrom });
+      this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
+      if (!this.opts.quietResumeFallback) {
+        this.emit({
+          type: 'error',
+          source: 'engine',
+          message: L(
+            'Pi 分叉源会话文件不存在，已新建分支会话（历史上下文不在引擎侧）',
+            'The Pi fork source session file is missing; started a fresh branch session (history context is not engine-side)',
+          ),
+          code: 'pi-fork-source-missing',
+        });
+      }
+    }
     if (resumePath && !canResume) {
       // 恢复目标不存在（宿主数据目录被清/迁移）：**新建会话并如实告知**。
       // 不静默续接一个同 id 的新会话 —— 上层会误以为上下文还在。
@@ -331,11 +350,14 @@ export class PiAdapter implements EngineAdapter {
     try {
       response = await channel.request({ type: 'prompt', message, ...(images.blocks.length ? { images: images.blocks } : {}) }, { timeoutMs: PI_NO_TIMEOUT });
     } catch (err) {
-      // 进程在受理前退出 / 传输层失败：消息可能已送达也可能没有。回合已由
-      // `handleExit` 收尾（idempotent）；这里**不抛**，避免上层把已送达的消息重发。
-      this.failTurn(err instanceof Error ? err : new Error(String(err)));
+      // 进程在受理前退出 / 传输层失败：消息可能已送达也可能没有。回合如实收尾
+      // （error），但**向上抛**：SessionManager 据此保留一次性 contextSeed（与其它
+      // 引擎同口径），用户重试时历史不丢。
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.turnError = { message: error.message, code: 'pi-prompt-transport-failed', transient: true };
+      this.finishTurn('error');
       await this.waitTurnDone();
-      return;
+      throw error;
     }
     if (!response.success) {
       const detail = response.error ?? 'prompt rejected';
@@ -628,11 +650,29 @@ export class PiAdapter implements EngineAdapter {
     }
   }
 
-  /** 原生命令回合（`/name args`）：Pi 在 `prompt` 内展开 prompt 模板与技能命令
-   *  （`docs/rpc-commands.md#prompt` 的 Input expansion）。 */
-  async command(name: string, args: string, _attachments?: string[], _path?: string, _isSkill?: boolean, effort?: string): Promise<void> {
-    const line = `/${name}${args ? ` ${args}` : ''}`;
-    await this.prompt(line, undefined, effort);
+  /** 原生命令回合（`/name args`）。
+   *
+   *  两条通道（由路由层按「引擎自己的命令 vs 应用扫描项」分流）：
+   *   · 引擎目录里有该命令（Pi 自己加载的模板/技能）→ `/name args` 原样透传，
+   *     由 Pi 在 `prompt` 内展开（`docs/rpc-commands.md#prompt` 的 Input expansion）；
+   *   · 应用扫描项（Pi 目录里没有，`path` 指向模板文件）→ 客户端按 `path` 读模板、
+   *     `$ARGUMENTS` 代入后作为普通 prompt 发送；**附件随 prompt 一起下发**（图片
+   *     内联 / 其余路径注记），不再丢弃。 */
+  async command(name: string, args: string, attachments?: string[], path?: string, isSkill?: boolean, effort?: string): Promise<void> {
+    const nativeName = isSkill ? `skill:${name}` : name;
+    const known = await this.refreshCommands().catch(() => [] as string[]);
+    if (known.includes(nativeName)) {
+      await this.prompt(`/${nativeName}${args ? ` ${args}` : ''}`, attachments, effort);
+      return;
+    }
+    if (path) {
+      const body = await readCommandBody(path).catch(() => undefined);
+      if (body !== undefined) {
+        await this.prompt(substituteArgs(body, args), attachments, effort);
+        return;
+      }
+    }
+    await this.prompt(`/${nativeName}${args ? ` ${args}` : ''}`, attachments, effort);
   }
 
   /** 原生技能注入：Pi 的 `/skill:<name>` 由引擎展开（若该技能已加载）。目录里没有
@@ -685,8 +725,7 @@ export class PiAdapter implements EngineAdapter {
     this.turnWatchdog.disarm();
     const channel = this.channel;
     this.channel = undefined;
-    this.clearUiTimers();
-    this.pendingUi.clear();
+    this.settlePendingUi();
     this.pauseReasons.clear();
     this.clearRetryTimer();
     // 未完成回合的账必须收尾（红线 2：终态减记）。
@@ -746,10 +785,8 @@ export class PiAdapter implements EngineAdapter {
     // 当前模型对象以目录里的完整定义为准（`get_state.model` 可能是精简形态）。
     const current = this.catalog.find((m) => piModelSlug(m) === this.modelSlug);
     if (current) this.model = current;
-    if (!this.modelSlug && this.catalog.length > 0) {
-      this.modelSlug = piModelSlug(this.catalog[0]);
-      this.model = this.catalog[0];
-    }
+    // `get_state.model` 缺失时**不得**把目录首项冒充为当前模型（UI 会显示一个并未
+    // 选中的模型）；保持空串，等引擎自报或显式 set_model。
     if (this.model?.contextWindow && this.model.contextWindow > 0) this.contextMax = this.model.contextWindow;
   }
 
@@ -874,8 +911,12 @@ export class PiAdapter implements EngineAdapter {
     this.streamThinking = '';
     this.streamUsage = undefined;
     this.turnUsage.reset();
+    this.streamRepairNoticed = false;
     this.summarizationRetrySeen.clear();
     this.settledTools.clear();
+    // 新回合起点自愈：上一代/上一回合若留下挂起 UI 或暂停原因，先结算清空。
+    this.settlePendingUi();
+    this.clearPauseReasons();
     this.toolArgs.clear();
     this.toolProgressAt.clear();
     this.emit({ type: 'turn.started', turnId: this.turnId });
@@ -905,6 +946,10 @@ export class PiAdapter implements EngineAdapter {
     this.turnActive = false;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
+    // 回合收尾（含 abort）：官方不发取消帧 → 本地逐条结算 UI 卡并清暂停原因，
+    // 否则幽灵 pending 会让后续每个回合的看门狗永久暂停。
+    this.settlePendingUi();
+    this.clearPauseReasons();
     const turnId = this.turnId;
     // 上下文水位只存不参与算术；出口前同步一次（与 dsh 同口径），否则 turn.ended
     // 的 usage 缺 contextUsed/contextMax（压缩卡片算不出百分比）。
@@ -993,8 +1038,7 @@ export class PiAdapter implements EngineAdapter {
     this.disposed = true;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
-    this.clearUiTimers();
-    this.pendingUi.clear();
+    this.settlePendingUi();
     this.pauseReasons.clear();
     const channel = this.channel;
     this.channel = undefined;
@@ -1028,11 +1072,22 @@ export class PiAdapter implements EngineAdapter {
     this.turnWatchdog.resume();
   }
 
-  /** 清掉所有挂起 UI 的本地定时器（dispose/terminate）。 */
-  private clearUiTimers(): void {
-    for (const pending of this.pendingUi.values()) {
+  /**
+   * **本地结算全部挂起 UI**（回合收尾 / abort / dispose / terminate）。
+   *
+   * 官方 `rpc-mode.ts` 在 dialog 的 `signal` 被 abort 时直接 `resolve(defaultValue)`，
+   * **不发任何帧** —— 只删本地条目会让卡片悬挂、`pauseReasons` 残留，下一回合的新卡
+   * 永远等不到 `pendingUi.size===0`，看门狗从此永久暂停。故这里逐条清 timer +
+   * `permission.resolved`，再释放 UI 原因。
+   */
+  private settlePendingUi(): void {
+    if (this.pendingUi.size === 0) return;
+    for (const [requestId, pending] of this.pendingUi) {
       if (pending.timer) clearTimeout(pending.timer);
+      this.emit({ type: 'permission.resolved', requestId });
     }
+    this.pendingUi.clear();
+    this.resumeWatchdog('ui');
   }
 
   // ---------------------------------------------------------------- 事件投影
@@ -1087,7 +1142,9 @@ export class PiAdapter implements EngineAdapter {
               ]
             : req.method === 'select'
               ? (req.options ?? []).map((o, i) => ({ optionId: o, name: o, kind: i === 0 ? 'allow_once' : 'reject_once' }))
-              : [{ optionId: 'submit', name: L('提交', 'Submit'), kind: 'allow_once' }];
+              : // input/editor 没有预设选项：合成「提交」按钮会在空输入时把字面量
+                // "submit" 回喂引擎。作答只走自由文本（note/prefill）。
+                [];
         this.emit({
           type: 'permission.request',
           turnId: this.turnId,
@@ -1160,6 +1217,8 @@ export class PiAdapter implements EngineAdapter {
         this.turnWatchdog.feed();
         return;
       case 'turn_end': {
+        // 迟到帧隔离：回合已收尾后到达的 toolResults 不得再 emit 工具卡。
+        if (!this.turnActive) return;
         // 单次 assistant 响应收尾：工具结果若没走 tool_execution_end（异常路径），
         // 这里补齐终态卡，防卡片永久 in_progress。
         const results = frame.toolResults;
@@ -1223,13 +1282,23 @@ export class PiAdapter implements EngineAdapter {
         const aborted = frame.aborted === true;
         const errorMessage = typeof frame.errorMessage === 'string' ? frame.errorMessage : undefined;
         if (errorMessage) {
-          this.emit({
-            type: 'error',
-            turnId: this.turnId,
-            source: 'provider',
-            message: L(`Pi 压缩失败：${errorMessage}`, `Pi compaction failed: ${errorMessage}`),
-            code: errorMessage,
-          });
+          // 自动压缩失败但引擎还会重试（willRetry）：先给可见进展提示，**不**发红错卡
+          // （重试成功不会撤回已发出的 error）。只有最终失败才 emit error。
+          if (frame.willRetry === true) {
+            this.emit({
+              type: 'system.notice',
+              turnId: this.turnId,
+              text: L(`Pi 压缩失败，将自动重试：${errorMessage}`, `Pi compaction failed and will retry: ${errorMessage}`),
+            });
+          } else {
+            this.emit({
+              type: 'error',
+              turnId: this.turnId,
+              source: 'provider',
+              message: L(`Pi 压缩失败：${errorMessage}`, `Pi compaction failed: ${errorMessage}`),
+              code: errorMessage,
+            });
+          }
         } else if (aborted) {
           this.emit({
             type: 'system.notice',
@@ -1239,6 +1308,21 @@ export class PiAdapter implements EngineAdapter {
         }
         this.resumeWatchdog('compaction');
         if (this.turnActive) {
+          // 自动压缩（threshold/overflow）的摘要调用也烧 token：`result.usage` 必须
+          // 入本回合账（manual 压缩走 compact() 自己的回合与响应 usage，跳过防双计）。
+          const reason = typeof frame.reason === 'string' ? frame.reason : 'unknown';
+          const result = isRecord(frame.result) ? frame.result : undefined;
+          const usage = result?.usage as PiUsage | undefined;
+          if (reason !== 'manual' && usage) {
+            const buckets = piUsageBuckets(usage);
+            if (buckets) {
+              this.turnUsage.add(bucketsToBreakdown(buckets), { calls: 1, model: this.modelSlug || undefined });
+              const totals = piUsageTotals(usage);
+              if (totals) this.contextUsed = totals.total;
+              const cost = piUsageCost(usage);
+              if (cost !== undefined) this.sessionCostUsd += cost;
+            }
+          }
           this.turnWatchdog.feed();
           void this.refreshSessionStats().catch(() => undefined);
         }
@@ -1301,18 +1385,19 @@ export class PiAdapter implements EngineAdapter {
         const attempt = typeof frame.attempt === 'number' ? frame.attempt : 1;
         const maxAttempts = typeof frame.maxAttempts === 'number' ? frame.maxAttempts : attempt;
         const delayMs = typeof frame.delayMs === 'number' ? frame.delayMs : 0;
-        const source = typeof frame.source === 'string' ? frame.source : 'compaction';
-        const reason = typeof frame.reason === 'string' ? frame.reason : undefined;
+        // 官方 `summarization_retry_scheduled` 只有 attempt/maxAttempts/delayMs/errorMessage
+        // （source/reason 在 `summarization_retry_attempt_start` 才出现）——文案不写 source，
+        // 避免把 branchSummary 误标成「上下文压缩」。
         const message = typeof frame.errorMessage === 'string' ? frame.errorMessage : 'retry';
-        const key = `${attempt}|${source}|${reason ?? ''}|${message}`;
+        const key = `${attempt}|${message}`;
         if (!this.summarizationRetrySeen.has(key)) {
           this.summarizationRetrySeen.add(key);
           this.emit({
             type: 'system.notice',
             turnId: this.turnId,
             text: L(
-              `Pi ${source === 'branchSummary' ? '分支摘要' : '上下文压缩'}重试 ${attempt}/${maxAttempts}（${reason ?? source}）：${message}（${Math.round(delayMs / 1000)}s 后）`,
-              `Pi ${source === 'branchSummary' ? 'branch summary' : 'compaction'} retry ${attempt}/${maxAttempts} (${reason ?? source}): ${message} (in ${Math.round(delayMs / 1000)}s)`,
+              `Pi 摘要重试 ${attempt}/${maxAttempts}：${message}（${Math.round(delayMs / 1000)}s 后）`,
+              `Pi summarization retry ${attempt}/${maxAttempts}: ${message} (in ${Math.round(delayMs / 1000)}s)`,
             ),
           });
         }
@@ -1390,8 +1475,11 @@ export class PiAdapter implements EngineAdapter {
    *
    *  权威全文不以已见文本为前缀 = 两段内容对不上（乱序/丢帧/上游改语义）。此时
    *  **绝不**按已见长度切一段后缀拼上去 —— `abc` + `xyz123` 会拼成 `abc123`
-   *  （错字且不可回溯）。只留痕并停止追加，以权威全文更新台账；渲染层在下一条
-   *  权威帧（`message_end`）拿到完整正文。 */
+   *  （错字且不可回溯）。
+   *
+   *  **诚实降级（不承诺修正）**：本端没有「替换整段正文」的事件通道，无法把已显示
+   *  的错文本换成权威全文；这里只留痕 + 一次可见提示（保留已显示内容），并停止追加。
+   *  真正的修正需要引擎侧重发或协议提供替换语义。 */
   private repairStream(kind: 'text' | 'thinking', authoritative: string): void {
     const seen = kind === 'text' ? this.streamText : this.streamThinking;
     if (authoritative === seen) return;
@@ -1400,6 +1488,17 @@ export class PiAdapter implements EngineAdapter {
         seen: seen.length,
         authoritative: authoritative.length,
       });
+      if (!this.streamRepairNoticed) {
+        this.streamRepairNoticed = true;
+        this.emit({
+          type: 'system.notice',
+          turnId: this.turnId,
+          text: L(
+            'Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）',
+            'Pi returned text that does not match what was shown; keeping the displayed text (no fabricated splice)',
+          ),
+        });
+      }
       if (kind === 'text') this.streamText = authoritative;
       else this.streamThinking = authoritative;
       return;

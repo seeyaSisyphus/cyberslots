@@ -87,9 +87,11 @@ describe('PiProcessTransport · 真实子进程', () => {
     const { transport, exits } = makeTransport();
     try {
       const slow = transport.request({ type: 'slow' }, { timeoutMs: null });
+      // 先挂 handler 再触发退出：中间窗口内的 reject 不能被 Node 记为 unhandled。
+      const slowRejected = expect(slow).rejects.toThrow(/exited/);
       await new Promise((r) => setTimeout(r, 20));
       await transport.request({ type: 'die' }).catch(() => undefined);
-      await expect(slow).rejects.toThrow(/exited/);
+      await slowRejected;
       await new Promise((r) => setTimeout(r, 20));
       expect(exits.length).toBe(1);
     } finally {
@@ -111,9 +113,11 @@ describe('PiProcessTransport · 真实子进程', () => {
   it('dispose：关闭 stdin、等进程退出，并在途请求被兑现', async () => {
     const { transport } = makeTransport();
     const slow = transport.request({ type: 'slow' }, { timeoutMs: null });
+    // 先挂 handler 再 dispose（dispose 内部 failPending 会立刻 reject）。
+    const slowRejected = expect(slow).rejects.toThrow(/disposed|exited/);
     await new Promise((r) => setTimeout(r, 20));
     await transport.dispose();
-    await expect(slow).rejects.toThrow(/disposed|exited/);
+    await slowRejected;
     expect(transport.exited).toBe(true);
   });
 });

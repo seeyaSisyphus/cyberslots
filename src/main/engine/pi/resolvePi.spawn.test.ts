@@ -21,6 +21,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   PI_NPM_PACKAGE,
   findPiOnPath,
+  nodeVersionSupported,
   parsePiShimEntry,
   resolvePiCli,
   resolvePiEntry,
@@ -214,5 +215,24 @@ describe('PiTransport · spawn 日志摘要（不落正文/路径）', () => {
     expect(text).not.toContain('/tmp/pi sessions');
     expect(text).not.toContain('touch /tmp/pwned');
     expect(text).not.toContain('/tmp/pi sessions/with space');
+  });
+});
+
+
+describe('resolvePi · Node 版本门与入口类型', () => {
+  it('★ nodeVersionSupported：22.19 是下限（22.18 拒绝；带 v 前缀/更高版本放行）', () => {
+    expect(nodeVersionSupported('22.18.0')).toBe(false);
+    expect(nodeVersionSupported('22.19.0')).toBe(true);
+    expect(nodeVersionSupported('v24.20.0')).toBe(true);
+    expect(nodeVersionSupported('bogus')).toBe(false);
+  });
+
+  it('★ 显式路径指向目录：给可行动错误（不是 spawn EISDIR）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-pi-dir-'));
+    try {
+      expect(() => resolvePiCli([], dir)).toThrow(/不是可执行文件/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

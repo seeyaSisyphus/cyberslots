@@ -11,7 +11,7 @@
  *   ③ 生成的扩展文件本身不含任何凭据明文。
  */
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -146,6 +146,46 @@ describe('piMcp · 生成扩展（凭据泄漏回归）', () => {
       } finally {
         delete process.env[PI_MCP_ENV];
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('★ 单个 server 非法：其余仍注册，聚合抛错（内置工具不被一个用户条目带走）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-pi-mcp-partial-'));
+    try {
+      const path = writePiMcpExtension(dir);
+      process.env[PI_MCP_ENV] = JSON.stringify({
+        bad: { command: 'x' },
+        good: { command: 'node', args: ['g.js'], exposure: 'direct' },
+      });
+      try {
+        const mod = (await import(`${pathToFileURL(path).href}?t=${Date.now()}`)) as {
+          default: (pi: { registerMcpServer: (name: string, config: unknown) => void }) => void;
+        };
+        const registered: string[] = [];
+        const pi = {
+          registerMcpServer: (name: string) => {
+            if (name === 'bad') throw new Error('invalid config');
+            registered.push(name);
+          },
+        };
+        expect(() => mod.default(pi)).toThrow(/bad: invalid config/);
+        expect(registered).toEqual(['good']);
+      } finally {
+        delete process.env[PI_MCP_ENV];
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('扩展文件以 0600 写入（同机其它用户不可读）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-pi-mcp-mode-'));
+    try {
+      const path = writePiMcpExtension(dir);
+      // 只断言「组/其他无权限位」——umask 不影响 owner 位。
+      expect(statSync(path).mode & 0o077).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

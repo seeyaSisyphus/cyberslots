@@ -76,6 +76,7 @@ import { L } from '../i18n';
 import { log } from '../log/logger';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
+import { clearPiCatalog } from './pi/piCatalog';
 import { classifyEntry, normalizeInstallType, type CliInstallType } from './cliInstallType';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from './npmGlobal';
 import { spawnProbe, spawnProbeWithProgress, type SpawnProbeProgressResult, type SpawnProbeResult } from './spawnProbe';
@@ -2198,6 +2199,9 @@ async function runEngineCliUpdateCore(
     // `engineConfigs` 的 versionCache（codex/kimi 不走前者）。
     invalidateAllCliVersionProbes();
     invalidateEngineConfigVersionCache();
+    // Pi 的模型目录缓存由活会话写入（进程级），升级后旧目录可能引用已不存在的模型
+    // → 一并作废，下一次活会话重新拉取（与版本探针同一时机，契约 336）。
+    clearPiCatalog();
     // 自带更新器的 check 结果同样要作废：否则下一次非 force 读取仍报旧目标版本。
     invalidateSelfCheckCache();
     const after = await deps.readCurrent(engine);

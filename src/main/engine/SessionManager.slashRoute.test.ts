@@ -224,6 +224,46 @@ describe('SessionManager.prompt · 首条 /命令 的路由窗口', () => {
   });
 });
 
+describe('SessionManager.prompt · Pi 应用技能走 promptSkill（R3 P1-2）', () => {
+  function injectPi(sm: SessionManager, cwd: string): { adapter: { promptSkill: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn> } } {
+    const adapter = { promptSkill: vi.fn(async () => undefined), prompt: vi.fn(async () => undefined) };
+    (sm as unknown as { sessions: Map<string, unknown> }).sessions.set('sp', {
+      meta: { ...metaOf('sp', 'pi'), cwd },
+      adapter: { ...adapter, commandsReady: Promise.resolve(), dispose: async () => undefined },
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    return { adapter };
+  }
+
+  it('★ 应用扫描技能 → 派发 promptSkill(name, path, args)，不是裸 /skill: 文本', async () => {
+    const sm = makeSM();
+    const cwd = mkdtempSync(join(tmpdir(), 'sm-pi-skill-'));
+    dirs.push(cwd);
+    mkdirSync(join(cwd, '.agents', 'skills', 'piskill'), { recursive: true });
+    writeFileSync(join(cwd, '.agents', 'skills', 'piskill', 'SKILL.md'), '---\nname: piskill\ndescription: x\n---\nbody\n');
+    const { adapter } = injectPi(sm, cwd);
+
+    await expect(sm.prompt('sp', '/piskill hi')).resolves.toEqual({ delivered: true });
+    expect(adapter.promptSkill).toHaveBeenCalledTimes(1);
+    expect(adapter.promptSkill).toHaveBeenCalledWith('piskill', expect.stringContaining('SKILL.md'), 'hi');
+    expect(adapter.prompt).not.toHaveBeenCalled();
+  });
+
+  it('★ 引擎自有命令（应用扫描无此名）→ 原生透传：prompt 收到裸 /命令 原文', async () => {
+    const sm = makeSM();
+    const cwd = mkdtempSync(join(tmpdir(), 'sm-pi-native-'));
+    dirs.push(cwd);
+    const { adapter } = injectPi(sm, cwd);
+
+    await expect(sm.prompt('sp', '/engine-only hi')).resolves.toEqual({ delivered: true });
+    expect(adapter.promptSkill).not.toHaveBeenCalled();
+    expect(adapter.prompt).toHaveBeenCalledTimes(1);
+    expect(adapter.prompt.mock.calls[0]?.[0]).toBe('/engine-only hi');
+  });
+});
+
 /** 仅冲微任务：`await p` 让已排队的 then 回调落地（假时钟下不推进时间）。 */
 const tick = async (n = 25): Promise<void> => {
   for (let i = 0; i < n; i++) await Promise.resolve();

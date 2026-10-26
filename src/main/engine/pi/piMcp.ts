@@ -9,6 +9,8 @@
  *
  * 暴露度：`exposure: 'direct'` —— 工具直接声明给模型（与其它引擎的 MCP 注入语义一致）。
  * `codemode`/`deferred` 会让模型先经脚本/搜索发现工具，改变既有提示词与工具名可见性。
+ * **显式未覆盖**：Pi 原生的 codemode / deferred / tool_search 工具发现路径未接入
+ *（用户若需要 Pi 自己的 MCP 目录，仍可在 `~/.pi/agent/mcp.json` 配置，由 Pi 直接加载）。
  *
  * 传输：Pi 支持 stdio 与 streamable HTTP；**SSE 明确不支持**（文档 `sse` 被拒），
  * 故 SSE 条目逐条跳过并留痕（绝不猜成 http —— 猜错 = 工具静默不可用）。

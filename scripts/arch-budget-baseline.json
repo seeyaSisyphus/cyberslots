@@ -41,9 +41,9 @@
       "bytes": 78066
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2248,
-      "statements": 5102,
-      "bytes": 682080
+      "branches": 2252,
+      "statements": 5105,
+      "bytes": 683154
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -91,9 +91,9 @@
       "bytes": 99256
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1270,
+      "branches": 1269,
       "statements": 2407,
-      "bytes": 262627
+      "bytes": 262781
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1041,
@@ -2360,6 +2360,38 @@
         "bytes": 221846
       },
       "reason": "Pi R1 返工：按审查要求把六格渲染层兜底面从 waived 翻成真实注册（DEFAULT_ENGINE_ORDER / contextWindowForModel / 思考档 pick / 赛马目录 / 生效提示 / 视觉目标）+ permission.request 的 placeholder/prefill 字段。均为新引擎注册面与原生形态保真，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2248,
+        "statements": 5102,
+        "bytes": 682080
+      },
+      "to": {
+        "branches": 2252,
+        "statements": 5105,
+        "bytes": 683154
+      },
+      "reason": "Pi R3 返工：worktree fork 的 cwd 变更惰性分叉决策（SessionManager，数据隔离修复）+ Pi 档位兜底改为「未就绪不下发」（rpcHandler）。均为审查要求的正确性修复，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1270,
+        "statements": 2407,
+        "bytes": 262627
+      },
+      "to": {
+        "branches": 1269,
+        "statements": 2407,
+        "bytes": 262781
+      },
+      "reason": "Pi R3 返工：worktree fork 的 cwd 变更惰性分叉决策（SessionManager，数据隔离修复）+ Pi 档位兜底改为「未就绪不下发」（rpcHandler）。均为审查要求的正确性修复，无顺手重构。"
     }
   ],
   "policyHistory": []

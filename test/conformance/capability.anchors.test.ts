@@ -1704,7 +1704,8 @@ describe('capability anchors · pi（1.4.0 原生面）', () => {
     const { adapter, channel, start } = pi();
     await start();
     const done = adapter.command('review', 'HEAD~1');
-    await Promise.resolve();
+    // command 先查引擎命令目录（异步）再下发；等 prompt 落地后再收尾。
+    for (let i = 0; i < 100 && !channel.last('prompt'); i++) await new Promise((r) => setTimeout(r, 5));
     channel.emit({ type: 'agent_settled', aborted: false });
     await done;
     // 斜杠原文保持行首（Pi 自己展开 prompt 模板/技能命令）。

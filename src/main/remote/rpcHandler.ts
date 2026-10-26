@@ -757,11 +757,13 @@ function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promi
  *  同口径：codex/omp/claude 有引擎级兜底；kimi/opencode/dsh 必须由所选模型的声明
  *  决定（无声明 = 控件禁用）；antigravity 档位取决于具体模型 slug，不兜底。
  *  手机端缺这层兜底时「默认模型保持跟随」就永远改不了思考深度。 */
+/** Pi 的档位值域是模型相关的，且目录只在活会话启动后才可得 —— 未就绪时返回空
+ *  （手机端隐藏选择器/「跟随引擎」），不展示模型未必支持的七档超集。 */
 function defaultEffortsFor(engine: EngineId): string[] {
+  if (engine === 'pi') return [];
   if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
   if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
   if (engine === 'omp') return ['off', 'auto'];
-  if (engine === 'pi') return ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
   return [];
 }
 
@@ -3014,7 +3016,7 @@ export class RpcHandler {
         // 返回 undefined，手机端用 defaultEffortsFor 的超集兜底。
         const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
         efforts = info?.efforts;
-        defaultEffort = info?.defaultEffort ?? 'max';
+        defaultEffort = info?.defaultEffort;
         const piCatalog = getPiCatalog();
         if (piCatalog) {
           catalog = piCatalog.models.map((m) => ({

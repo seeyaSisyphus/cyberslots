@@ -237,7 +237,28 @@ describe('PiAdapter · 回合状态机', () => {
     expect(of(h.events, 'turn.ended')[0]?.stopReason).toBe('cancelled');
   });
 
-  it('进程中途退出：回合以 error 收尾且标 transient（可自动重试）', async () => {
+  it('★ prompt 传输失败：向上抛（保留 contextSeed）且回合 error', async () => {
+    const channel = new FakePiChannel();
+    const original = channel.request.bind(channel);
+    channel.request = (cmd, opts) => {
+      if (cmd.type === 'prompt') return Promise.reject(new Error('pi process exited (code=1 signal=null)'));
+      return original(cmd, opts);
+    };
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    // 先挂期望再触发（reject 立即发生）。
+    const rejected = expect(h.adapter.prompt('hi')).rejects.toThrow(/exited/);
+    await rejected;
+    const ended = of(h.events, 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.stopReason).toBe('error');
+    const err = of(h.events, 'error').at(-1);
+    expect(err?.code).toBe('pi-prompt-transport-failed');
+    expect(err?.transient).toBe(true);
+  });
+
+  it('进程在受理后退出：回合以 error 收尾且标 transient（可自动重试）', async () => {
     const h = makeAdapter();
     await h.adapter.start();
     h.events.length = 0;
@@ -499,11 +520,11 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
     expect(ended[0]?.usage?.inputTokens).toBe(30_000);
   });
 
-  it('command：/name args 经 prompt 由引擎展开', async () => {
+  it('command：引擎目录里的 /name args 经 prompt 由引擎展开', async () => {
     const h = makeAdapter();
     await h.adapter.start();
     const done = h.adapter.command('review', 'HEAD~1');
-    await Promise.resolve();
+    await waitFor(() => h.channel.last('prompt') !== undefined);
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done;
     expect(h.channel.last('prompt')).toMatchObject({ type: 'prompt', message: '/review HEAD~1' });
@@ -760,13 +781,15 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     const done = h.adapter.prompt('hi');
     await Promise.resolve();
     h.channel.emit({ type: 'agent_start' });
-    const scheduled = { type: 'summarization_retry_scheduled', attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: 'terminated', source: 'compaction', reason: 'threshold' };
+    // 官方 `summarization_retry_scheduled` 只有 attempt/maxAttempts/delayMs/errorMessage。
+    const scheduled = { type: 'summarization_retry_scheduled', attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: 'terminated' };
     h.channel.emit(scheduled);
     h.channel.emit(scheduled); // 重复帧不刷屏
     h.channel.emit({ type: 'summarization_retry_attempt_start', source: 'compaction', reason: 'threshold' });
-    const notices = of(h.events, 'system.notice').filter((n) => n.text.includes('重试 1/3'));
+    const notices = of(h.events, 'system.notice').filter((n) => n.text.includes('摘要重试 1/3'));
     expect(notices).toHaveLength(1);
-    expect(notices[0]?.text).toContain('threshold');
+    // source 不在 scheduled 帧里 → 文案不得写「上下文压缩」（否则 branchSummary 被误标）。
+    expect(notices[0]?.text).not.toContain('上下文压缩');
     expect(notices[0]?.text).toContain('terminated');
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done;
@@ -783,6 +806,8 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     h.channel.emit({ type: 'message_update', usage: { input: 1, output: 1 }, assistantMessageEvent: { type: 'text_delta', delta: 'abc' } });
     h.channel.emit({ type: 'message_update', usage: { input: 1, output: 2 }, assistantMessageEvent: { type: 'text_end', content: 'xyz123' } });
     expect(of(h.events, 'text.delta').map((e) => e.text)).toEqual(['abc']);
+    // 可见降级：不承诺修正，但让用户知道正文对不上（一次/回合）。
+    expect(of(h.events, 'system.notice').filter((n) => n.text.includes('正文与已显示内容不一致'))).toHaveLength(1);
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done;
   });
@@ -957,5 +982,163 @@ describe('PiAdapter · R2 UI timeout 与看门狗原因归属', () => {
     expect(wd.paused).toBe(false);
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done;
+  });
+});
+
+describe('PiAdapter · R3 挂起 UI 的回合收尾结算', () => {
+  it('★ cancel 时有挂起 UI：本地结算卡片并清暂停；下一回合作答后看门狗恢复', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    const wd = (h.adapter as unknown as { turnWatchdog: { paused: boolean } }).turnWatchdog;
+    const pending = h.adapter as unknown as { pendingUi: Map<string, unknown> };
+    let done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-c', method: 'confirm', title: 'OK?', message: 'x' });
+    expect(wd.paused).toBe(true);
+    await h.adapter.cancel();
+    h.channel.emit({ type: 'agent_settled', aborted: true });
+    await done;
+
+    // 官方 abort 不发取消帧：本地必须结算卡片（否则幽灵 pending 永久停表）。
+    expect(of(h.events, 'permission.resolved').filter((r) => r.requestId === 'ui-c')).toHaveLength(1);
+    expect(pending.pendingUi.size).toBe(0);
+    expect(wd.paused).toBe(false);
+
+    // 下一回合：新卡作答后看门狗恢复（无幽灵 pending 阻挡）。
+    h.events.length = 0;
+    done = h.adapter.prompt('again');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-d', method: 'input', title: 'Name?' });
+    expect(wd.paused).toBe(true);
+    h.adapter.answerPermission('ui-d', undefined, 'x');
+    expect(wd.paused).toBe(false);
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+  });
+
+  it('★ 回合自然结束但用户没答卡：卡片结算且看门狗不残留暂停', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    const wd = (h.adapter as unknown as { turnWatchdog: { paused: boolean } }).turnWatchdog;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-e', method: 'select', title: 'Pick', options: ['A'] });
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    expect(of(h.events, 'permission.resolved').filter((r) => r.requestId === 'ui-e')).toHaveLength(1);
+    expect(wd.paused).toBe(false);
+  });
+});
+
+describe('PiAdapter · R3 P2 回归', () => {
+  it('★ command 应用扫描项：按 path 读模板代入 $ARGUMENTS，附件不丢', async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = mkdtempSync(join(tmpdir(), 'pi-cmd-'));
+    try {
+      const path = join(dir, 'app-cmd.md');
+      writeFileSync(path, '---\ndescription: app\n---\n请执行：$ARGUMENTS', 'utf8');
+      const h = makeAdapter();
+      await h.adapter.start();
+      const done = h.adapter.command('app-cmd', 'hello world', ['/work/report.pdf'], path);
+      await waitFor(() => h.channel.last('prompt') !== undefined);
+      h.channel.emit({ type: 'agent_settled', aborted: false });
+      await done;
+      const sent = h.channel.last('prompt') as unknown as { message: string };
+      expect(sent.message).toContain('请执行：hello world');
+      expect(sent.message).toContain('/work/report.pdf');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('★ 自动压缩（threshold）的 result.usage 入本回合账；manual 不双计', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({
+      type: 'compaction_end',
+      reason: 'threshold',
+      result: { summary: 's', usage: { input: 20, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 22, cost: { total: 0.01 } } },
+      aborted: false,
+      willRetry: false,
+    });
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    expect(of(h.events, 'turn.ended')[0]?.usage).toMatchObject({ inputTokens: 20, outputTokens: 2, apiCalls: 1 });
+  });
+
+  it('★ 压缩失败但 willRetry=true：可见提示而不是红错卡；最终失败才 error', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'compaction_end', reason: 'overflow', aborted: false, willRetry: true, errorMessage: 'terminated' });
+    expect(of(h.events, 'error')).toEqual([]);
+    expect(of(h.events, 'system.notice').some((n) => n.text.includes('将自动重试'))).toBe(true);
+    h.channel.emit({ type: 'compaction_end', reason: 'overflow', aborted: false, willRetry: false, errorMessage: 'terminated' });
+    expect(of(h.events, 'error')).toHaveLength(1);
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+  });
+
+  it('★ input/editor 不出合成「提交」选项（避免回喂字面量 submit）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-i', method: 'input', title: 'Name?' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-e', method: 'editor', title: 'Edit', prefill: 'x' });
+    const reqs = of(h.events, 'permission.request');
+    expect(reqs[0]?.options).toEqual([]);
+    expect(reqs[1]?.options).toEqual([]);
+    await h.adapter.dispose();
+  });
+
+  it('★ get_state.model 缺失：不把目录首项冒充为当前模型', async () => {
+    const channel = new FakePiChannel();
+    const original = channel.request.bind(channel);
+    channel.request = (cmd, opts) => {
+      if (cmd.type === 'get_state') {
+        return Promise.resolve({ type: 'response', command: 'get_state', success: true, data: { sessionId: 'x', sessionFile: '/tmp/x.jsonl' } });
+      }
+      return original(cmd, opts);
+    };
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    expect(of(h.events, 'models.update').at(-1)?.current).toBe('');
+  });
+});
+
+describe('PiAdapter · R3 P2 补充', () => {
+  it('★ forkFrom 源缺失：不静默新建（resumeDowngraded + 可读错误）', async () => {
+    const h = makeAdapter({ forkFromSessionPath: '/tmp/definitely-missing-src.jsonl' });
+    await h.adapter.start();
+    expect(of(h.events, 'session.meta').some((m) => m.patch.resumeDowngraded === true)).toBe(true);
+    expect(of(h.events, 'error').some((e) => e.code === 'pi-fork-source-missing')).toBe(true);
+    // 没有 --fork（源不存在）。
+    expect(h.channel.transportOptions?.args ?? []).not.toContain('--fork');
+  });
+
+  it('★ 迟到 turn_end 的 toolResults 不再 emit 工具卡（回合已收尾）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    h.events.length = 0;
+    h.channel.emit({ type: 'turn_end', message: { role: 'assistant', content: [] }, toolResults: [{ toolCallId: 'late-1', toolName: 'bash', isError: false, content: [] }] });
+    expect(of(h.events, 'tool.upsert')).toEqual([]);
   });
 });
