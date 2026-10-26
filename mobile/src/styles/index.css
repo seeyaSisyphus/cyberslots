@@ -2006,3 +2006,26 @@ html[data-kb-takeover='1'] .keyboard-inset-out {
     animation: none;
   }
 }
+/* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============
+   与桌面端 `src/renderer/src/styles/index.css` 同源同文（双端必须一致，U5 门禁校验）：
+   Tailwind 的 `.truncate` = overflow: hidden + text-overflow: ellipsis + nowrap，
+   其中 `overflow: hidden` 会在行盒底边建立贴底裁剪矩形，把西文降部（g/j/p/q/y）切平。
+
+   根治：CSS Overflow 3 轴向解耦 —— `overflow-x: clip` 只裁横向（照样出省略号，且不创建
+   滚动容器），`overflow-y: visible` 纵向完全不裁剪，降部落在行内内边距里。
+
+   三条纪律：
+   ① 必须留在 `@tailwind utilities` **之后**，且**不要**塞进 `@layer utilities`
+      （同为单类选择器时后者胜出；放进 layer 会被核心工具类反向覆盖，机制静默失效；
+      `scripts/ui-guard.mjs` U5 与 `test/truncateAxisDecoupling.test.ts` 双重锚定）。
+   ② 必须带 `min-width: 0` —— `clip` 不像 `hidden` 那样给 flex 子项隐式 min-width: 0。
+   ③ 不要与显式 `overflow-*` 同元素混用（U6 拦截）；裁剪子内容请给外层加 overflow-hidden。
+   ④ 只覆写 min-width / overflow-x / overflow-y 三项，不重声明 white-space / text-overflow
+      （Tailwind 核心层已提供，避免源序靠后反压 `truncate whitespace-pre`）。
+
+   多行 `line-clamp-*` 走 -webkit-box + overflow: hidden，本覆写管不到，由 U4 单独管。 */
+.truncate {
+  min-width: 0;
+  overflow-x: clip;
+  overflow-y: visible;
+}

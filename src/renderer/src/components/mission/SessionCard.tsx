@@ -557,7 +557,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       {/* 待办直批：permission / ask_user 选项按钮直接放卡面 */}
       {pending && (
         <div className="mt-2 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-2" onClick={(e) => e.stopPropagation()}>
-          <div className="text-[12px] leading-snug text-ink" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+          <div className="line-clamp-2 pb-0.5 text-[12px] leading-normal text-ink">
             {pending.kind === 'permission' ? pending.title : pending.question}
           </div>
           <div className="mt-1.5 flex flex-wrap gap-1.5">
@@ -584,7 +584,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
           绝不重复发送旧提问）。 */}
       {err && (
         <div className="mt-2 flex items-start gap-2 rounded-lg border border-err/30 bg-err/10 px-2.5 py-2" onClick={(e) => e.stopPropagation()}>
-          <span className="min-w-0 flex-1 text-[11.5px] leading-snug text-err" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+          <span className="line-clamp-2 min-w-0 flex-1 pb-0.5 text-[11.5px] leading-normal text-err">
             {err}
           </span>
           {unanswered ? (
@@ -619,7 +619,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       {column === 'done' && (summary || stats) && (
         <div className="mt-2">
           {summary && (
-            <div className="text-[12px] leading-snug text-ink-soft" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+            <div className="line-clamp-2 pb-0.5 text-[12px] leading-normal text-ink-soft">
               {summary}
             </div>
           )}

@@ -149,9 +149,9 @@ export default function ContextSeedEditor({
                   ) : (
                     <button
                       onClick={() => setEditingId(it.id)}
-                      className="block w-full text-left text-[12px] leading-snug text-ink"
+                      className="block w-full text-left text-[12px] leading-normal text-ink"
                     >
-                      <span className="line-clamp-2">{it.text}</span>
+                      <span className="line-clamp-2 pb-0.5 leading-normal">{it.text}</span>
                     </button>
                   )}
                   {it.kind !== 'normal' && editingId !== it.id && (

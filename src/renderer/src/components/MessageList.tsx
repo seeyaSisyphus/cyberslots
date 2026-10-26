@@ -527,7 +527,9 @@ function ActivityWindow({
           {fmtElapsed(now - start)}
         </span>
       </div>
-      {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击（细节看展开）。 */}
+      {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击（细节看展开）。
+          契约 270：单行 truncate 的纵向裁剪已由 `.truncate` 轴向解耦（overflow-x: clip /
+          overflow-y: visible，见 ui-guard U5）物理解除，无需为降部而抬高行高。 */}
       {groupSummary && (
         <div className="truncate pl-[22px] text-[11.5px] leading-[16px] text-ink-soft/90" data-tool-group-summary>
           {groupSummary}

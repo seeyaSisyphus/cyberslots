@@ -96,4 +96,12 @@ describe('桌面端命令卡展开区', () => {
     expect(el.textContent).toContain('Exit 1');
     expect(el.textContent).toContain('compile error');
   });
+
+  it('契约 270：卡面 title span 走单行 truncate 轴向解耦，严禁同元素混用 overflow-* 覆盖纵向放行（U6）', async () => {
+    const el = await render(shellMsg({ command: 'echo googleapis' }));
+    const titleSpan = el.querySelector('button span.truncate');
+    expect(titleSpan).toBeTruthy();
+    expect(titleSpan?.className).toContain('truncate');
+    expect(titleSpan?.className).not.toMatch(/\boverflow(-[xy])?-(hidden|clip|auto|scroll)\b/);
+  });
 });

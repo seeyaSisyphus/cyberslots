@@ -221,70 +221,176 @@ function loadU2Sources() {
 }
 
 /**
- * 规则 U4：禁止 `truncate` 与 `leading-none` 混用（渲染层 + 手机端，硬零容忍）。
+ * 规则 U4：`line-clamp-*`（多行截断）必须安全行高 + 底部缓冲（硬零容忍）。
  *
- * 为什么是硬零容忍：
- *   `leading-none`（line-height: 1）将行盒高度压缩至等于 font-size；
- *   而西文字符的下伸部（descender：g, j, p, q, y 等）天然探出基线以下；
- *   `truncate`（overflow: hidden）会建立紧贴行盒底边的裁剪矩形（clip rect），
- *   导致所有带下伸部的字母尾巴被整齐切断（如 glm-5.3 的 g、deepseek 的 p）。
- *   中文无 descender，自测容易漏看，到真实英文/模型名必暴雷。
+ * 为什么只盯 line-clamp：
+ *   `.truncate` 的纵向裁剪已由**机制层**根治 —— 双端 `styles/index.css` 末尾把
+ *   `.truncate` 覆写为 `overflow-x: clip; overflow-y: visible`（CSS Overflow 3 的
+ *   轴向解耦：`clip` 不创建滚动容器，X 可裁、Y 可放行），横向照常出省略号，
+ *   纵向不再建立贴底裁剪矩形，g/j/p/q/y 的降部自然落进行内边距。该机制的
+ *   存在性由规则 **U5** 守护（删掉/放错位置立即红），故单行 truncate 不再逐点
+ *   限制行高 —— 强拉 leading-normal 会顶开已校准的行节奏（契约 381/467）。
  *
- * 替代品：
- *   去掉 leading-none，改用 leading-[1.2] / leading-tight / 自然行高；
- *   垂直居中一律由外层 flex items-center 承担，严禁用 leading-none 调对齐。
+ *   但 `line-clamp-N` 走的是 `-webkit-box` + `overflow: hidden`，CSS 覆盖管不到：
+ *   行盒底边仍会切平降部。判据按物理裁剪条件取值 ——
+ *   行高比（line-height / font-size）< 1.5 **且** 元素自身没有底部内边距
+ *   （pb-* / py-*，它会把裁剪矩形一起下移）时判违规。
+ *
+ * 另见 U6：`truncate` 与显式 `overflow-*` 同元素混用会与上述覆写互相覆盖（意图不明），
+ * 一并拦截。
  */
 const U4_SCAN_ROOTS = ['src/renderer/src', 'mobile/src', 'src/shared-ui'];
+
+/**
+ * 检测 JSX 开始标签的 style 属性是否包含指定属性名（如 WebkitLineClamp / maxHeight）。
+ */
+function hasInlineStyleProp(sf, node, propNames) {
+  for (const attr of node.attributes.properties) {
+    if (!ts.isJsxAttribute(attr) || attr.name.getText(sf) !== 'style') continue;
+    const init = attr.initializer;
+    if (!init || !ts.isJsxExpression(init) || !init.expression) continue;
+    let found = false;
+    const check = (n) => {
+      if (ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n)) {
+        const key = n.name.getText(sf).replace(/^['"]|['"]$/g, '');
+        if (propNames.includes(key)) found = true;
+      }
+      ts.forEachChild(n, check);
+    };
+    check(init.expression);
+    if (found) return true;
+  }
+  return false;
+}
+
+/**
+ * 解析 class 串中的最后一个字号 token（避免前置 text-ink-soft 等颜色类遮蔽）：
+ * 返回 { fontSizePx, bundledLeadingPx }；命名字号携带 Tailwind 默认行高（如 text-xs = 12/16）。
+ */
+function parseFontSize(raw) {
+  const sizeMap = {
+    xs: [12, 16],
+    sm: [14, 20],
+    base: [16, 24],
+    lg: [18, 28],
+    xl: [20, 28],
+    ui: [13, 20],
+    body: [15, 25.5],
+  };
+  let fontSizePx = null;
+  let bundledLeadingPx = null;
+  const re = /(?:^|\s)text-(?:\[(?<px>\d+(?:\.\d+)?)px\]|(?<named>xs|sm|base|lg|xl|ui|body))(?=\s|$)/g;
+  for (let m = re.exec(raw); m !== null; m = re.exec(raw)) {
+    if (m.groups?.px) {
+      fontSizePx = parseFloat(m.groups.px);
+      bundledLeadingPx = null;
+    } else if (m.groups?.named && sizeMap[m.groups.named]) {
+      [fontSizePx, bundledLeadingPx] = sizeMap[m.groups.named];
+    }
+  }
+  return { fontSizePx, bundledLeadingPx };
+}
+
+/**
+ * 解析 class 串中的最后一个 leading-* token：
+ * 支持命名前缀（none/tight/snug/normal/relaxed/loose）、数字刻度（leading-3..10 = n*4px）、
+ * 任意像素值（leading-[16px]）与无单位比例值（leading-[1.2]）。
+ */
+function parseLeading(raw) {
+  const namedRatioMap = { none: 1, tight: 1.25, snug: 1.375, normal: 1.5, relaxed: 1.625, loose: 2 };
+  let ratio = null;
+  let px = null;
+  const re = /(?:^|\s)leading-(?:\[(?<arb>\d+(?:\.\d+)?)(?<unit>px)?\]|(?<num>3|4|5|6|7|8|9|10)|(?<named>none|tight|snug|normal|relaxed|loose))(?=\s|$)/g;
+  for (let m = re.exec(raw); m !== null; m = re.exec(raw)) {
+    if (m.groups?.named) {
+      ratio = namedRatioMap[m.groups.named];
+      px = null;
+    } else if (m.groups?.num) {
+      px = parseInt(m.groups.num, 10) * 4;
+      ratio = null;
+    } else if (m.groups?.arb) {
+      const val = parseFloat(m.groups.arb);
+      if (m.groups.unit === 'px') {
+        px = val;
+        ratio = null;
+      } else {
+        ratio = val;
+        px = null;
+      }
+    }
+  }
+  return { ratio, px };
+}
+
+/**
+ * 判断元素是否带有效底部内边距缓冲（p-* / py-* / pb-*，且未被后置生效的 pb-0 清零）。
+ */
+function hasEffectiveBottomPad(raw) {
+  if (/(?:^|\s)pb-(?:0|\[0(?:px|rem|em)?\])(?=\s|$)/.test(raw)) return false;
+  return /(?:^|\s)(?:p|py|pb)-(?:px|0\.5|[1-9]\d*(?:\.\d+)?|\[[1-9][\d.]*(?:px|rem|em)\])(?=\s|$)/.test(raw);
+}
 
 export function findDescenderClips(sources) {
   const hits = [];
   for (const { path: relPath, text } of sources) {
     const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    const visit = (node) => {
-      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-        for (const attr of node.attributes.properties) {
-          if (!ts.isJsxAttribute(attr)) continue;
-          const attrName = attr.name.getText(sf);
-          if (attrName !== 'className' && attrName !== 'class') continue;
-          const init = attr.initializer;
-          if (!init) continue;
+    const visit = (node, parentRaw = '') => {
+      let nextParentRaw = parentRaw;
+      const openEl = ts.isJsxElement(node)
+        ? node.openingElement
+        : ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)
+          ? node
+          : null;
 
-          const rawClasses = [];
-          if (ts.isStringLiteral(init)) {
-            rawClasses.push(init.text);
-          } else if (ts.isJsxExpression(init) && init.expression) {
-            const expr = init.expression;
-            if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
-              rawClasses.push(expr.text);
-            } else if (ts.isTemplateExpression(expr)) {
-              rawClasses.push(expr.head.text);
-              for (const span of expr.templateSpans) {
-                rawClasses.push(span.literal.text);
-              }
-            } else {
-              const collectStrings = (n) => {
-                if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
-                  rawClasses.push(n.text);
-                }
-                ts.forEachChild(n, collectStrings);
-              };
-              collectStrings(expr);
-            }
+      if (openEl && (node === openEl || ts.isJsxElement(node))) {
+        // 避免 JsxElement 与其内部 JsxOpeningElement 重复判定：只在 JsxOpeningElement / JsxSelfClosingElement 处判定
+        if (ts.isJsxElement(node)) {
+          const ownRaw = classStringsOf(sf, node.openingElement).join(' ').trim();
+          nextParentRaw = ownRaw || parentRaw;
+          for (const child of node.children) visit(child, nextParentRaw);
+          visit(node.openingElement, parentRaw);
+          return;
+        }
+
+        const raw = classStringsOf(sf, openEl).join(' ').trim();
+        const inlineClamp = hasInlineStyleProp(sf, openEl, ['WebkitLineClamp']);
+        const hasClamp = /\bline-clamp-\d+\b/.test(raw) || inlineClamp;
+
+        // U4：只拦多行截断（line-clamp-* 或内联 WebkitLineClamp）——
+        // 单行 truncate 的纵向裁剪已由 U5 守护的 CSS 轴向解耦物理解除。
+        if (hasClamp && !hasEffectiveBottomPad(raw)) {
+          const ownSize = parseFontSize(raw);
+          const parentSize = parseFontSize(parentRaw);
+          const fontSizePx = ownSize.fontSizePx ?? parentSize.fontSizePx;
+          const bundledLeadingPx = ownSize.fontSizePx !== null ? ownSize.bundledLeadingPx : parentSize.bundledLeadingPx;
+
+          const ownLead = parseLeading(raw);
+          const parentLead = parseLeading(parentRaw);
+          const lead = ownLead.ratio !== null || ownLead.px !== null ? ownLead : parentLead;
+
+          let effectiveRatio = null;
+          if (lead.ratio !== null) {
+            effectiveRatio = lead.ratio;
+          } else if (lead.px !== null && fontSizePx) {
+            effectiveRatio = lead.px / fontSizePx;
+          } else if (bundledLeadingPx !== null && fontSizePx) {
+            effectiveRatio = bundledLeadingPx / fontSizePx;
           }
 
-          for (const raw of rawClasses) {
-            const tokens = new Set(raw.split(/\s+/));
-            if (tokens.has('truncate') && tokens.has('leading-none')) {
-              const line = sf.getLineAndCharacterOfPosition(attr.getStart(sf)).line + 1;
-              hits.push({ file: relPath, line, raw });
-              break;
-            }
+          if (effectiveRatio !== null && effectiveRatio < 1.5) {
+            const line = sf.getLineAndCharacterOfPosition(openEl.getStart(sf)).line + 1;
+            hits.push({
+              file: relPath,
+              line,
+              raw: inlineClamp && !/\bline-clamp-\d+\b/.test(raw) ? `${raw} [style.WebkitLineClamp]`.trim() : raw,
+              reason: 'U4a-line-clamp-tight',
+            });
           }
         }
       }
-      ts.forEachChild(node, visit);
+      ts.forEachChild(node, (child) => visit(child, nextParentRaw));
     };
-    visit(sf);
+    visit(sf, '');
   }
   return hits;
 }
@@ -310,6 +416,158 @@ function loadSources() {
     }
   }
   return out;
+}
+
+/** 收集 JSX 元素上 className / class 的全部字符串片段（含模板表达式与三元/逻辑表达式内的字面量）。 */
+function classStringsOf(sf, node) {
+  const out = [];
+  for (const attr of node.attributes.properties) {
+    if (!ts.isJsxAttribute(attr)) continue;
+    const name = attr.name.getText(sf);
+    if (name !== 'className' && name !== 'class') continue;
+    const init = attr.initializer;
+    if (!init) continue;
+    if (ts.isStringLiteral(init)) {
+      out.push(init.text);
+    } else if (ts.isJsxExpression(init) && init.expression) {
+      const collect = (n) => {
+        if (
+          ts.isStringLiteral(n) ||
+          ts.isNoSubstitutionTemplateLiteral(n) ||
+          ts.isTemplateHead(n) ||
+          ts.isTemplateMiddle(n) ||
+          ts.isTemplateTail(n)
+        ) {
+          out.push(n.text);
+        }
+        ts.forEachChild(n, collect);
+      };
+      collect(init.expression);
+    }
+  }
+  return out;
+}
+
+/**
+ * U6：同一元素上 `truncate` 与显式 `overflow-*` 混用。
+ *
+ * 轴向解耦把 `.truncate` 的 overflow 声明改写成 x=clip / y=visible —— 与显式
+ * `overflow-hidden` 争的是同一组属性，谁后置谁生效。结果要么「只想横向省略」
+ * 的元素纵向漏出，要么「想裁剪子内容」的元素失去纵向裁剪，两种意图都被静默改写。
+ * 一律要求拆到不同元素（横向省略在内层、裁剪子内容在外层）。
+ */
+export function findTruncateOverflowConflicts(sources) {
+  const hits = [];
+  for (const { path: relPath, text } of sources) {
+    const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const raws = classStringsOf(sf, node);
+        const tokens = new Set(raws.join(' ').split(/\s+/).filter(Boolean));
+        const hasOverflow = [...tokens].some((t) => /^overflow(-[xy])?-(auto|scroll|hidden|clip)$/.test(t));
+        if (tokens.has('truncate') && hasOverflow) {
+          hits.push({
+            file: relPath,
+            line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+            raw: raws.join(' ').trim(),
+          });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
+}
+
+/** 双端样式入口（相对仓库根，posix 分隔）。 */
+const TRUNCATE_DECOUPLE_FILES = ['src/renderer/src/styles/index.css', 'mobile/src/styles/index.css'];
+
+/**
+ * U5：`.truncate` 轴向解耦机制的存在性守卫（契约 270 的物理根修复）。
+ *
+ * 判据（三条同时要求，缺一即违规）：
+ *  ① 覆写块必须位于 `@tailwind utilities` **之后**（否则会被核心工具类反向覆盖）；
+ *  ② `overflow-x: clip`：横向仍裁切并出省略号（`clip` 不创建滚动容器）；
+ *  ③ `overflow-y: visible`：纵向不建立裁剪矩形，降部（g/j/p/q/y）完整；
+ *  ④ `min-width: 0`：`clip` 不会像 `hidden` 那样自动给 flex 子项隐式 min-width:0，
+ *     不写会让长文本拒绝收缩、撑破父容器。
+ *
+ * @param readCss 注入式读取（自检用），缺省读真实文件。
+ */
+export function checkTruncateAxisDecoupled(readCss = (rel) => readFileSync(join(PKG_ROOT, rel), 'utf8')) {
+  const problems = [];
+  for (const rel of TRUNCATE_DECOUPLE_FILES) {
+    let css;
+    try {
+      css = readCss(rel);
+    } catch {
+      problems.push(`${rel}: 读不到样式入口`);
+      continue;
+    }
+    // 先剥离块注释，避免注释里提及 `@tailwind utilities` 或 `.truncate { ... }` 干扰定位与提取
+    const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+    const dirRe = /@tailwind\s+utilities\s*;/g;
+    let utilitiesEnd = -1;
+    for (let m = dirRe.exec(clean); m !== null; m = dirRe.exec(clean)) {
+      utilitiesEnd = m.index + m[0].length;
+    }
+    if (utilitiesEnd < 0) {
+      problems.push(`${rel}: 缺少 @tailwind utilities; 指令`);
+      continue;
+    }
+    const afterUtilities = clean.slice(utilitiesEnd);
+    if (/@layer\s+[^{]+\{[\s\S]*?(?:^|[\r\n{\s])\.truncate\s*\{/.test(afterUtilities)) {
+      problems.push(`${rel}: .truncate 覆写块不得放入 @layer 内（会被核心工具类反向覆盖）`);
+      continue;
+    }
+    const noLayers = afterUtilities.replace(/@layer\s+[^{]+\{[^}]*\}/g, '');
+    let block = null;
+    const re = /(?:^|[\r\n}])\s*\.truncate\s*\{([^}]*)\}/g;
+    for (let m = re.exec(noLayers); m !== null; m = re.exec(noLayers)) {
+      block = m[1];
+    }
+    if (block === null) {
+      problems.push(`${rel}: @tailwind utilities 之后缺少顶层 .truncate 覆写块`);
+      continue;
+    }
+    if (!/overflow-x\s*:\s*clip\b/.test(block)) problems.push(`${rel}: .truncate 缺 overflow-x: clip`);
+    if (!/overflow-y\s*:\s*visible\b/.test(block)) problems.push(`${rel}: .truncate 缺 overflow-y: visible`);
+    if (!/min-width\s*:\s*0\b/.test(block)) problems.push(`${rel}: .truncate 缺 min-width: 0（flex 子项收缩）`);
+    if (/white-space\s*:\s*nowrap\b/.test(block)) {
+      problems.push(`${rel}: .truncate 不得重声明 white-space: nowrap（会因源序反压 whitespace-pre）`);
+    }
+  }
+  return problems;
+}
+
+/**
+ * U7：限高 grid 未显式声明行轨道（契约 377）。
+ *
+ * `display:grid` 容器同时带受限高度（`max-h-*` 或 `style={{ maxHeight }}`）与纵向溢出时，
+ * Chromium 会把**隐式行轨道**压到恰好塞进容器（不产生滚动），把 `py-*` 内边距吃光、
+ * 直接切平 g/j/p/q/y。显式 `auto-rows-max` 让行轨道保持内容高度即可。
+ */
+export function findSquashedGridTracks(sources) {
+  const hits = [];
+  for (const { path: relPath, text } of sources) {
+    const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tokens = new Set(classStringsOf(sf, node).join(' ').split(/\s+/).filter(Boolean));
+        const hasGrid = tokens.has('grid') || tokens.has('inline-grid');
+        const hasMaxH = [...tokens].some((t) => /^max-h-/.test(t)) || hasInlineStyleProp(sf, node, ['maxHeight']);
+        const hasOverflow = [...tokens].some((t) => /^overflow(-y)?-(auto|scroll|hidden|clip)$/.test(t));
+        const hasRows = [...tokens].some((t) => t === 'auto-rows-max' || /^grid-rows-(?!none\b)/.test(t));
+        if (hasGrid && hasMaxH && hasOverflow && !hasRows) {
+          hits.push({ file: relPath, line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1 });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
 }
 
 function selftest() {
@@ -365,28 +623,88 @@ function selftest() {
   const u3GoodHits = findNativeDialogs(u3Good);
   if (u3BadHits.length !== 3) failures.push(`U3 合成违例应命中 3 处，实际 ${u3BadHits.length}`);
   if (u3GoodHits.length !== 0) failures.push(`U3 合成正例不应命中，实际 ${u3GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
-  // U4 反例自检：truncate 与 leading-none 混用必须命中；安全行高与单独 leading-none 不得误报。
+  // U4 反例自检：覆盖紧凑命名行高、像素行高、数字刻度 leading-4、颜色在前、模板跨片段、
+  // 父元素继承窄行高、内联 WebkitLineClamp、以及 pb-0 覆盖 py-3 八种违例形态；
+  // 安全行高 / 自带 py-* 缓冲 / 单行 truncate（机制层已根治）不得误报。
   const u4Bad = [
-    { path: 'mobile/src/components/Q.tsx', text: 'export const Q = () => <span className="truncate leading-none">glm-5.3</span>;\n' },
-    { path: 'src/renderer/src/components/R.tsx', text: 'export const R = () => <div className={`block truncate font-mono text-[11px] leading-none`} />;\n' },
+    { path: 'mobile/src/components/Q1.tsx', text: 'export const Q1 = () => <span className="line-clamp-2 text-[12px] leading-snug">glm-5.3</span>;\n' },
+    { path: 'src/renderer/src/components/Q2.tsx', text: 'export const Q2 = () => <div className={`line-clamp-2 text-[11.5px] leading-[16px]`} />;\n' },
+    { path: 'src/renderer/src/components/Q3.tsx', text: 'export const Q3 = () => <span className="line-clamp-2 text-ink-soft text-[11.5px] leading-4">x</span>;\n' },
+    { path: 'src/renderer/src/components/Q4.tsx', text: 'export const Q4 = ({ open }: { open: boolean }) => <div className={`text-[12px] leading-tight ${open ? "block" : "line-clamp-2"}`} />;\n' },
+    { path: 'src/renderer/src/components/Q5.tsx', text: 'export const Q5 = () => <button className="text-[12px] leading-snug"><span className="line-clamp-2">x</span></button>;\n' },
+    { path: 'src/renderer/src/components/Q6.tsx', text: 'export const Q6 = () => <div className="text-[12px] leading-snug" style={{ display: "-webkit-box", WebkitLineClamp: 2, overflow: "hidden" }}>x</div>;\n' },
+    { path: 'src/renderer/src/components/Q7.tsx', text: 'export const Q7 = () => <span className="line-clamp-2 text-xs">x</span>;\n' },
+    { path: 'src/renderer/src/components/Q8.tsx', text: 'export const Q8 = () => <p className="line-clamp-2 py-3 pb-0 text-[12px] leading-tight">x</p>;\n' },
   ];
   const u4Good = [
-    // 包含安全行高（如 leading-[1.2] 或 leading-tight）：合法
-    { path: 'mobile/src/components/S.tsx', text: 'export const S = () => <span className="truncate leading-[1.2]">glm-5.3</span>;\n' },
-    // 单独 leading-none 没有 truncate（不溢出裁剪）：合法
-    { path: 'src/renderer/src/components/T.tsx', text: 'export const T = () => <span className="leading-none text-accent">★</span>;\n' },
+    // line-clamp + 安全行高比 1.5：合法
+    { path: 'mobile/src/components/S.tsx', text: 'export const S = () => <span className="line-clamp-2 text-[12px] leading-normal">glm-5.3</span>;\n' },
+    // line-clamp + 紧凑行高但自带 py-* / p-* / pb-[2px] 底部内边距（裁剪矩形下移）：合法
+    { path: 'src/renderer/src/components/S2.tsx', text: 'export const S2 = () => <p className="line-clamp-2 px-4 py-3 text-[12.5px] leading-[18px]">x</p>;\n' },
+    { path: 'src/renderer/src/components/S3.tsx', text: 'export const S3 = () => <p className="line-clamp-2 pb-[2px] text-[12px] leading-tight">x</p>;\n' },
+    // 单行 truncate 的纵向裁剪由 .truncate 轴向解耦解除，不再限制行高
+    { path: 'mobile/src/components/T.tsx', text: 'export const T = () => <span className="truncate text-[12px] leading-tight">googleapis</span>;\n' },
+    // 单独 leading-none 没有截断（不溢出裁剪）：合法
+    { path: 'src/renderer/src/components/U.tsx', text: 'export const U = () => <span className="leading-none text-accent">★</span>;\n' },
   ];
   const u4BadHits = findDescenderClips(u4Bad);
   const u4GoodHits = findDescenderClips(u4Good);
-  if (u4BadHits.length !== 2) failures.push(`U4 合成违例应命中 2 处，实际 ${u4BadHits.length}`);
+  if (u4BadHits.length !== 8) failures.push(`U4 合成违例应命中 8 处，实际 ${u4BadHits.length}`);
   if (u4GoodHits.length !== 0) failures.push(`U4 合成正例不应命中，实际 ${u4GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+
+  // U5 反例自检：逐出口验证（契约 203/205 ①）—— 缺块 / 在 utilities 之前 / 注释伪装 /
+  // 放入 @layer / 缺 overflow-x / 缺 overflow-y / 缺 min-width / 重声明 white-space: nowrap 八种形态都必须红。
+  const cssGood = '@tailwind utilities;\n/* 注释提及 @tailwind utilities 与 .truncate { overflow: hidden } 不得干扰 */\n.truncate { min-width: 0; overflow-x: clip; overflow-y: visible; }\n';
+  const u5Good = checkTruncateAxisDecoupled(() => cssGood);
+  if (u5Good.length !== 0) failures.push(`U5 合成正例不应命中，实际 ${u5Good.join(' / ')}`);
+  for (const [label, css] of [
+    ['完全缺覆写块', '/* 只有主题变量，没有覆写块 */\n@tailwind utilities;\n'],
+    ['覆写块在 utilities 之前', '.truncate { min-width: 0; overflow-x: clip; overflow-y: visible; }\n@tailwind utilities;\n'],
+    ['注释内伪造覆写块', '@tailwind utilities;\n/* .truncate { min-width: 0; overflow-x: clip; overflow-y: visible; } */\n'],
+    ['放入 @layer utilities 内', '@tailwind utilities;\n@layer utilities { .truncate { min-width: 0; overflow-x: clip; overflow-y: visible; } }\n'],
+    ['仅缺 overflow-x: clip', '@tailwind utilities;\n.truncate { min-width: 0; overflow-y: visible; }\n'],
+    ['仅缺 overflow-y: visible', '@tailwind utilities;\n.truncate { min-width: 0; overflow-x: clip; overflow-y: hidden; }\n'],
+    ['仅缺 min-width: 0', '@tailwind utilities;\n.truncate { overflow-x: clip; overflow-y: visible; }\n'],
+    ['重声明 white-space: nowrap', '@tailwind utilities;\n.truncate { min-width: 0; overflow-x: clip; overflow-y: visible; white-space: nowrap; }\n'],
+  ]) {
+    const n = checkTruncateAxisDecoupled(() => css).length;
+    if (n === 0) failures.push(`U5 反例未命中：${label}`);
+  }
+
+  // U6 反例自检：同元素 truncate + overflow-* 必须命中；拆到两层必须放行。
+  const u6Bad = [
+    { path: 'src/renderer/src/components/V.tsx', text: 'export const V = () => <span className="truncate overflow-hidden">x</span>;\n' },
+  ];
+  const u6Good = [
+    { path: 'src/renderer/src/components/W.tsx', text: 'export const W = () => <div className="overflow-hidden"><span className="truncate">x</span></div>;\n' },
+  ];
+  const u6BadHits = findTruncateOverflowConflicts(u6Bad);
+  const u6GoodHits = findTruncateOverflowConflicts(u6Good);
+  if (u6BadHits.length !== 1) failures.push(`U6 合成违例应命中 1 处，实际 ${u6BadHits.length}`);
+  if (u6GoodHits.length !== 0) failures.push(`U6 合成正例不应命中，实际 ${u6GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+
+  // U7 反例自检：限高 grid（max-h-* 或 style.maxHeight，含 mobile/src）+ 纵向溢出但缺 auto-rows-max 必须命中。
+  const u7Bad = [
+    { path: 'src/renderer/src/components/X1.tsx', text: 'export const X1 = () => <div className="grid grid-cols-4 max-h-[148px] overflow-y-auto gap-2" />;\n' },
+    { path: 'mobile/src/components/X2.tsx', text: 'export const X2 = () => <div className="grid grid-cols-4 overflow-y-auto gap-1.5" style={{ maxHeight: 148 }} />;\n' },
+  ];
+  const u7Good = [
+    { path: 'src/renderer/src/components/Y1.tsx', text: 'export const Y1 = () => <div className="grid auto-rows-max grid-cols-4 max-h-[148px] overflow-y-auto gap-2" />;\n' },
+    { path: 'src/renderer/src/components/Y2.tsx', text: 'export const Y2 = () => <div className="grid auto-rows-max grid-cols-4 overflow-y-auto gap-1.5" style={{ maxHeight: 148 }} />;\n' },
+    // 限高在祖先、网格自身按内容撑高 → 不受挤压，放行
+    { path: 'src/renderer/src/components/Z.tsx', text: 'export const Z = () => <div className="grid grid-cols-4 gap-2" />;\n' },
+  ];
+  const u7BadHits = findSquashedGridTracks(u7Bad);
+  const u7GoodHits = findSquashedGridTracks(u7Good);
+  if (u7BadHits.length !== 2) failures.push(`U7 合成违例应命中 2 处，实际 ${u7BadHits.length}`);
+  if (u7GoodHits.length !== 0) failures.push(`U7 合成正例不应命中，实际 ${u7GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
 
   if (failures.length) {
     console.error('ui-guard --selftest: FAIL');
     for (const f of failures) console.error(`  ${f}`);
     process.exit(1);
   }
-  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} 处违例命中 / U2 ${u2BadHits.length} 处违例命中 / U3 ${u3BadHits.length} 处违例命中 / U4 ${u4BadHits.length} 处违例命中 / ${good.length + u2Good.length + u3Good.length + u4Good.length} 条正例无误报）`);
+  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} / U2 ${u2BadHits.length} / U3 ${u3BadHits.length} / U4 ${u4BadHits.length} / U6 ${u6BadHits.length} / U7 ${u7BadHits.length} 处违例命中；U5 8 形态反例命中；${good.length + u2Good.length + u3Good.length + u4Good.length + u6Good.length + u7Good.length} 条正例无误报）`);
 }
 
 const isMain = process.argv[1] && process.argv[1].endsWith('ui-guard.mjs');
@@ -437,14 +755,47 @@ if (isMain) {
     }
     console.log('ui-guard: OK（U3 原生 confirm/alert/prompt 0 处）');
 
-    // U4：西文降部截断硬零容忍（truncate 结合 leading-none 削平 g/j/p/q/y）。
+    // U4：line-clamp（多行截断）降部安全（契约 270）—— 单行 truncate 已由 U5 机制层根治。
     const u4Hits = findDescenderClips(loadU4Sources());
     if (u4Hits.length > 0) {
-      console.error('ui-guard: 出现 truncate 与 leading-none 混用（U4：line-height: 1 结合 overflow: hidden 导致 g/j/p/q/y 下伸部 descender 物理截断）：');
+      console.error('ui-guard: 出现 line-clamp 过窄行高且无底部缓冲（U4：-webkit-line-clamp 的 overflow: hidden 仍会切平 g/j/p/q/y）：');
       for (const h of u4Hits) console.error(`  ${h.file}:${h.line}: class="${h.raw}"`);
-      console.error('\n替代品：去掉 leading-none，改用 leading-[1.2] / leading-tight / 自然行高；垂直居中一律由外层 flex items-center 承担，严禁用 leading-none 调对齐。');
+      console.error('\n改法：line-clamp 元素行高比需 ≥1.5（leading-normal），或自带 py-*/pb-* 底部内边距把裁剪矩形下移；详见契约 270。');
       process.exit(1);
     }
-    console.log('ui-guard: OK（U4 truncate+leading-none 降部截断 0 处）');
+    console.log('ui-guard: OK（U4 line-clamp 降部裁剪 0 处）');
+
+    // U5：.truncate 轴向解耦机制必须存在于双端样式入口（契约 270 的物理根修复）。
+    // 单行 truncate 不再逐点限制行高，靠的就是这条机制 —— 它一旦丢失，
+    // 全仓 600+ 处 truncate 会同时回归降部截断，故必须由门禁锚住。
+    const u5 = checkTruncateAxisDecoupled();
+    if (u5.length > 0) {
+      console.error('ui-guard: .truncate 轴向解耦缺失/失效（U5：单行 truncate 会重建贴底裁剪矩形，全仓降部截断回归）：');
+      for (const m of u5) console.error(`  ${m}`);
+      console.error('\n改法：两份 styles/index.css 的 @tailwind utilities 之后保留：\n  .truncate { min-width: 0; overflow-x: clip; overflow-y: visible; }');
+      process.exit(1);
+    }
+    console.log('ui-guard: OK（U5 .truncate 轴向解耦双端在位）');
+
+    // U6：truncate 与显式 overflow-* 同元素混用 → 与轴向解耦互相覆盖，裁剪意图不明。
+    const u6Hits = findTruncateOverflowConflicts(loadU4Sources());
+    if (u6Hits.length > 0) {
+      console.error('ui-guard: truncate 与 overflow-* 同元素混用（U6：轴向解耦被静默覆盖，裁剪意图不明）：');
+      for (const h of u6Hits) console.error(`  ${h.file}:${h.line}: class="${h.raw}"`);
+      console.error('\n改法：横向省略只用 truncate；需要裁剪子内容时给**外层**元素加 overflow-hidden，不要与 truncate 写在同一元素上。');
+      process.exit(1);
+    }
+    console.log('ui-guard: OK（U6 truncate+overflow-* 冲突 0 处）');
+
+    // U7：限高 grid 必须显式行轨道（契约 377）。
+    const u7Hits = findSquashedGridTracks(loadU4Sources());
+    if (u7Hits.length > 0) {
+      console.error('ui-guard: 发现限高 grid 缺 auto-rows-max（U7：容器挤压隐式行轨道导致胶囊/卡片下边距消失、g/y 降部裁切）：');
+      for (const h of u7Hits) console.error(`  ${h.file}:${h.line}`);
+      console.error('\n改法：给 grid 补上 `auto-rows-max`（`grid-auto-rows: max-content`），让行轨道保持内容高度，溢出交给容器内部滚动。\n见：契约 377、「新建会话落地页 PROJECTS 网格限高压缩行轨道根治」提交 eb13375c。');
+      process.exit(1);
+    }
+    console.log('ui-guard: OK（U7 限高 grid 轨道压缩 0 处）');
   }
 }
+

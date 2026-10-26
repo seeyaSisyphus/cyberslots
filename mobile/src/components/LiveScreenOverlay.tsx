@@ -906,7 +906,8 @@ export function LiveScreenOverlay({
               {t('liveApprovalPending')}
             </span>
           </div>
-          <div className="mt-1 line-clamp-2 text-[12px] leading-snug" style={{ color: 'var(--ink)' }}>
+          {/* line-clamp 自带 overflow: hidden → 安全行高 + 底部缓冲（契约 270，见 ui-guard U4）。 */}
+          <div className="mt-1 line-clamp-2 pb-0.5 text-[12px] leading-normal" style={{ color: 'var(--ink)' }}>
             {sessionApproval.title}
           </div>
           <div className="mt-2 flex flex-wrap gap-1.5">

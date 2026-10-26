@@ -2599,3 +2599,35 @@ input[type='number']::-webkit-inner-spin-button {
   from { opacity: 1; transform: scale(1) translate(0, 0); }
   to   { opacity: 0; transform: scale(0.96) translate(var(--tip-dx, 0), var(--tip-dy, 0)); }
 }
+/* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============
+   Tailwind 的 `.truncate` = overflow: hidden + text-overflow: ellipsis + nowrap。
+   其中 `overflow: hidden` 会在行盒底边建立贴底裁剪矩形，把西文降部（g/j/p/q/y 的尾巴）
+   整齐切平 —— 历史事故：ShellCard / FolderBrowserModal / RaceArtifactSheet 等反复复发，
+   每次都靠「把 leading 调大」修症状，于是每新增一处紧凑行高就再犯一次。
+
+   根治：改用 CSS Overflow 3 的轴向解耦 —— `overflow-x: clip` 只裁横向（照样出省略号，
+   且 `clip` 不创建滚动容器），`overflow-y: visible` 纵向完全不裁剪，降部自然落在行内
+   内边距里。字体度量（Consolas / 其它等宽 / 中文回退）怎么变都不再触发裁剪。
+
+   三条纪律：
+   ① 必须留在 `@tailwind utilities` **之后**，且**不要**塞进 `@layer utilities`
+      —— 同为单类选择器时后者胜出；放进 layer 会被核心工具类按层级顺序反向覆盖，
+      机制静默失效（`scripts/ui-guard.mjs` 的 U5 规则校验它在正确位置，
+      `test/truncateAxisDecoupling.test.ts` 是配套的测试道锚点）。
+   ② 必须带 `min-width: 0` —— `overflow-x: clip` 不像 `hidden` 那样给 flex 子项隐式
+      min-width: 0，漏写会让长文本拒绝收缩、撑破父容器。
+   ③ 不要与显式 `overflow-*` 写在同一元素上（U6 拦截）—— 二者争同一组属性，裁剪意图
+      被静默改写；需要裁剪子内容时给**外层**加 overflow-hidden。
+   ④ 只覆写 min-width / overflow-x / overflow-y 三项，**不要**重声明 white-space: nowrap
+      或 text-overflow: ellipsis（Tailwind 核心层已提供，重声明会因源序靠后反压
+      `truncate whitespace-pre`，破坏 SearchPanel 代码检索行的缩进保真）。
+
+   多行 `line-clamp-*` 不在此列（走 -webkit-box + overflow: hidden，本覆写管不到），
+   由契约 270 的安全行高 / 底部缓冲与 ui-guard U4 单独管。
+   浏览器支持：Chromium（Electron）与 Safari 17+（WebKit 111182654 修好
+   `text-overflow: ellipsis` with `overflow: clip`）均原生支持。 */
+.truncate {
+  min-width: 0;
+  overflow-x: clip;
+  overflow-y: visible;
+}

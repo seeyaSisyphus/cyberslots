@@ -119,7 +119,8 @@ export default function SettingEffectToast(): JSX.Element | null {
             <X size={14} />
           </IconButton>
         </div>
-        <p className="line-clamp-2 px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">{t(effectBodyKey(shown.engine, shown.item))}</p>
+        {/* line-clamp 自带 overflow: hidden → 安全行高 + 底部缓冲（契约 270，见 ui-guard U4）。 */}
+        <p className="line-clamp-2 px-4 py-3 text-[12.5px] leading-normal text-ink-soft">{t(effectBodyKey(shown.engine, shown.item))}</p>
       </div>
     </div>
   );

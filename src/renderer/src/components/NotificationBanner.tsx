@@ -73,8 +73,10 @@ export default function NotificationBanner(): JSX.Element | null {
           {/* 主体：可点击跳转 */}
           <button onClick={() => onPick(banner)} className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
             <span className="w-full truncate text-[12.5px] font-semibold leading-[18px] text-ink">{banner.title}</span>
+            {/* line-clamp 自带 overflow: hidden（-webkit-box），CSS 轴向解耦管不到 →
+                必须安全行高（11.5px × 1.5 = 17.25px）＋ pb-0.5 底部缓冲，否则 g/j/p/q/y 被切平（契约 270）。 */}
             {banner.body && (
-              <span className="line-clamp-2 w-full text-[11.5px] leading-[16px] text-ink-soft">{banner.body}</span>
+              <span className="line-clamp-2 w-full pb-0.5 text-[11.5px] leading-normal text-ink-soft">{banner.body}</span>
             )}
           </button>
 

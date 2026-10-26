@@ -69,6 +69,8 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
         }`}
       >
         <TerminalSquare size={13} className="shrink-0 self-center text-ink-faint" />
+        {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（overflow-x: clip /
+            overflow-y: visible，见 ui-guard U5/U6）物理解除；此处保留紧凑行高且不得同元素混用 overflow-* */}
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink-soft">{msg.title}</span>
         {/* 后台/派发回执微标签（与本卡 Ran/Exit N 同族的内联英文口径，不跟随界面语言）：
             in background = 命令在引擎侧后台跑、真终态由引擎后续事件驱动；

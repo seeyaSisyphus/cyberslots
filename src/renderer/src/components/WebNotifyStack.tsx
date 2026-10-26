@@ -86,8 +86,9 @@ export default function WebNotifyStack(): JSX.Element | null {
             <span className="w-full truncate text-[13px] font-semibold leading-[19px] text-ink">
               {head.title || t('webNotifyUntitled')}
             </span>
+            {/* line-clamp 自带 overflow: hidden → 安全行高 + 底部缓冲（契约 270，见 ui-guard U4）。 */}
             {head.body && (
-              <span className="line-clamp-2 w-full text-[12px] leading-[17px] text-ink-soft">{head.body}</span>
+              <span className="line-clamp-2 w-full pb-0.5 text-[12px] leading-normal text-ink-soft">{head.body}</span>
             )}
           </button>
           <IconButton

@@ -315,10 +315,7 @@ export default function RaceLane({
       )}
       {pending && sessionId && (
         <div className="mx-1 mb-1.5 shrink-0 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-2">
-          <div
-            className="text-[12px] leading-snug text-ink"
-            style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}
-          >
+          <div className="line-clamp-2 pb-0.5 text-[12px] leading-normal text-ink">
             {pending.kind === 'permission' ? pending.title : pending.question}
           </div>
           <div className="mt-1.5 flex flex-wrap gap-1.5">
