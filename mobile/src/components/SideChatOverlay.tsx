@@ -828,7 +828,7 @@ export default function SideChatOverlay({
   if (!branch) {
     return (
       <div
-        className={`fixed inset-0 z-40 flex flex-col safe-top-inset safe-bottom-spacer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        className={`sheet-track fixed inset-0 z-40 flex flex-col safe-top-inset safe-bottom-spacer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
         style={{ background: 'var(--bg)', paddingBottom: kbInset || undefined }}
       >
         <div
@@ -909,7 +909,7 @@ export default function SideChatOverlay({
 
   return (
     <div
-      className={`fixed inset-0 z-40 flex flex-col safe-top-inset safe-bottom-spacer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+      className={`sheet-track fixed inset-0 z-40 flex flex-col safe-top-inset safe-bottom-spacer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
       style={{ background: 'var(--bg)', paddingBottom: kbInset || undefined }}
     >
       {/* 头部：高通透毛玻璃、零分割线（移动端一体化规范） */}

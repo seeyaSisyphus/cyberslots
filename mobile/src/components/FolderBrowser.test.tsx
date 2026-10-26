@@ -428,8 +428,9 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
     const card = document.body.querySelector('.rounded-t-sheet') as HTMLElement;
     expect(card).not.toBeNull();
     expect(card.className).toContain('h-[88vh]');
-    // 合成层保活类：进场动画结束（animationend 摘 sheet-dock-in）后图层不退阶，
-    // 否则 88vh 卡片会在主线程整块重绘、弱机上闪一帧（与 Sheet 同源，见 styles/index.css）。
+    // 位移由全屏轨道承担；卡片只保活，避免动画结束整片重光栅。
+    expect(card.parentElement!.className).toContain('sheet-track');
+    expect(card.parentElement!.className).toContain('sheet-dock-in');
     expect(card.className).toContain('sheet-layer');
     expect(card.style.height).toBe('88vh');
 

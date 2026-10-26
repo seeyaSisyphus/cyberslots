@@ -14,6 +14,7 @@ import type { RemoteFsListing } from '../rpc/protocol';
 import { client } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useSheetTrack } from '../hooks/useSheetTrack';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { formatMtime } from '@shared/format';
@@ -75,6 +76,7 @@ export function FolderBrowser({
 
   // 进/离场动画：关闭先播滑出，播完才卸载（open 由父级驱动）
   const { mounted, leaving } = useEnterLeave(open, 240);
+  const { trackRef, cardRef, measured } = useSheetTrack(mounted);
   const kbInset = useKeyboardInset();
 
   const atRoots = listing != null && listing.path === '';
@@ -196,20 +198,25 @@ export function FolderBrowser({
   if (!mounted) return null;
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
+      className={`fixed inset-0 z-50 bg-black/50 backdrop-blur-sm ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       onClick={onClose}
     >
       <div
-        className={`relative flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col rounded-t-sheet shadow-2xl border-t border-white/10 sheet-layer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
-        style={{
-          background: 'var(--bg)',
-          marginBottom: kbInset || undefined,
-          height: kbInset ? `calc(88vh - ${kbInset}px)` : '88vh',
-          maxHeight: kbInset ? `calc(88vh - ${kbInset}px)` : '88vh',
-        }}
-        onClick={(e) => e.stopPropagation()}
+        ref={trackRef}
+        className={`sheet-track absolute inset-0 flex items-end justify-center ${leaving ? 'sheet-dock-out' : measured ? 'sheet-dock-in' : ''}`}
       >
+      <div
+        ref={cardRef}
+        className="relative flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col rounded-t-sheet shadow-2xl border-t border-white/10 sheet-layer"
+          style={{
+            background: 'var(--bg)',
+            marginBottom: kbInset || undefined,
+            height: kbInset ? `calc(88vh - ${kbInset}px)` : '88vh',
+            maxHeight: kbInset ? `calc(88vh - ${kbInset}px)` : '88vh',
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
         {/* 顶部 Header：字重与操作对称平衡 */}
         <div className="flex items-center justify-between px-4 pb-2.5 pt-3.5">
           <div className="flex items-center gap-2">
@@ -656,6 +663,7 @@ export function FolderBrowser({
             </>
           )}
         </div>
+      </div>
       </div>
     </div>
   );
