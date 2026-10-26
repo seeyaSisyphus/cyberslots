@@ -495,7 +495,7 @@ export default function SettingsView(): JSX.Element | null {
                 }}
                 placeholder={t('settingsSearchPlaceholder')}
                 aria-label={t('settingsSearchPlaceholder')}
-                className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
+                className="w-full rounded-lg border border-line bg-bg-panel py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
               />
               {settingsQuery && (
                 <button
@@ -2232,7 +2232,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
       {addTransition.mounted && createPortal(
         <div
           data-airspace-safe="settings-view-overlay"
-          className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${addTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+          className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${addTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
         >
           <div
             className={`w-[640px] max-h-[80vh] overflow-y-auto rounded-2xl border border-line bg-bg p-5 shadow-2xl ${addTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
@@ -2814,7 +2814,7 @@ function DataDirCard(): JSX.Element {
       </div>
       {changed && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirRestart')}</div>}
       {mounted && (migInfo || migDone) && (
-        <div data-airspace-safe="settings-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+        <div data-airspace-safe="settings-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
           <div
             className={`w-[440px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
           >
@@ -3967,8 +3967,8 @@ export function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.
   );
 }
 
-/** DSH (deepseek-harness) 区块 — 预览引擎：dshEnabled 总开关 + CLI 路径/源码目录
- *  覆盖（本程序侧 settings，仅对新开会话生效）；凭据/模型完全委托 DSH 自身
+/** DSH (deepseek-harness) 区块 — CLI 路径/源码目录覆盖（本程序侧 settings，
+ *  仅对新开会话生效）；引擎默认启用，可用性只认安装态；凭据/模型完全委托 DSH 自身
  * （host 配置 llm.providers/models），本程序只读既有会话与凭据；仅为跨引擎交接
  *  写入本会话自己的新会话文件（见 src/main/engine/codec/dshCodec）。
  *  snap 对 undefined 防御 — 主进程 dsh 探测未填充时不炸。 */
@@ -3977,15 +3977,13 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
-  const dshEnabled = settings?.dshEnabled ?? false;
   const cliPath = settings?.dshCliPath ?? '';
   const sourceDir = settings?.dshSourceDir ?? '';
   const [cliDraft, setCliDraft] = useState(cliPath);
   const [srcDraft, setSrcDraft] = useState(sourceDir);
   useEffect(() => setCliDraft(cliPath), [cliPath]);
   useEffect(() => setSrcDraft(sourceDir), [sourceDir]);
-  // 路径/开关变更 → 存盘后重拉快照（探测缓存按入口 keying；可用性里的
-  // dshEnabled 门控也靠这次刷新重建）。
+  // 路径变更 → 存盘后重拉快照（探测缓存按入口 keying）。
   const saveCliPath = (): void => {
     const next = cliDraft.trim();
     if (next === cliPath) return;
@@ -4005,16 +4003,6 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
         </span>
       </div>
       <div className="mb-3 text-[11px] leading-5 text-ink-faint">{t('dshHint')}</div>
-      <div className="mb-3 flex items-center justify-between gap-6">
-        <div className="min-w-0 flex-1">
-          <div className="text-ui font-medium">{t('dshEnableLabel')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('dshEnableHint')}</div>
-        </div>
-        <Toggle
-          checked={dshEnabled}
-          onChange={(v) => void saveSettings({ dshEnabled: v }).then(() => void refreshEngineConfigs(true))}
-        />
-      </div>
       {/* CLI 路径 / 源码目录覆盖：始终可见（自动探测失败时，设它正是修复手段）。 */}
       <div className="mb-2 flex items-center gap-2">
         <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('dshCliPath')}</span>
