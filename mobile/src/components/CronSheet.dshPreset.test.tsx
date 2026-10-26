@@ -241,6 +241,59 @@ describe('CronSheet — DSH 模式交互与保存闭环', () => {
     await act(async () => root.unmount());
   });
 
+  it('目录未到（roster 空）时编辑既有 dsh 任务并保存，不得抹掉 agentPreset', async () => {
+    // 反例锚点：旧实现在 roster 为空时 resolveEffectiveDshPreset 返回 undefined，
+    // 「编辑 dsh 任务但目录没拉到就保存」会把 minimal 静默擦成「跟随默认模式」。
+    vi.mocked(client.call).mockImplementation(async (method: string) => {
+      if (method === 'engine.listAvailable') return MOCK_ENGINES;
+      if (method === 'workspace.list') return [];
+      if (method === 'cron.runs') return { runs: [] };
+      if (method === 'engine.settingsCatalog') return { dsh: { models: [], defaultEfforts: [], presets: [] } };
+      if (method === 'cron.save') return [];
+      return undefined as never;
+    });
+    useRemoteStore.setState({
+      crons: [
+        {
+          id: 't-keep',
+          name: '极简巡检任务',
+          cron: '0 9 * * *',
+          crons: ['0 9 * * *'],
+          prompt: '查日志',
+          engine: 'dsh',
+          agentPreset: 'minimal',
+          enabled: true,
+          createdAt: 1,
+        },
+      ],
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<CronSheet open={true} onClose={vi.fn()} />);
+    });
+
+    const editBtn = host.querySelector('button[aria-label="编辑"]') as HTMLButtonElement | null;
+    expect(editBtn).not.toBeNull();
+    await act(async () => {
+      editBtn?.click();
+    });
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '保存');
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      saveBtn?.click();
+    });
+
+    const saveCalls = vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'cron.save');
+    const payload = extractSaveTask(saveCalls[saveCalls.length - 1]?.[1]);
+    expect(payload).toBeDefined();
+    expect(payload?.engine).toBe('dsh');
+    expect(payload?.agentPreset).toBe('minimal');
+
+    await act(async () => root.unmount());
+  });
+
   it('绑定模式选统一切换到 DSH 并选 PTC 模式，保存 payload 带 switchEngine 与 agentPreset', async () => {
     const root = createRoot(host);
     await act(async () => {

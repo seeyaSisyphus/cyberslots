@@ -40,7 +40,7 @@ import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
-import { dshPresetDisplay, dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
+import { resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
 
 const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [

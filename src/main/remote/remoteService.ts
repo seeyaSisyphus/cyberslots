@@ -1855,6 +1855,7 @@ export class RemoteService {
           text: it.text,
           ...pickQueueAttachmentFields(it),
           steering: it.steering === true ? true : undefined,
+          steerAcked: it.steerAcked === false ? false : undefined,
           goal: it.goal === true ? true : undefined,
         }));
       this.queueMirror.set(entry.sessionId, items);
@@ -1886,7 +1887,6 @@ export class RemoteService {
         ...pickQueueAttachmentFields(it),
         goal: it.goal === true ? true : undefined,
       },
-          steerAcked: it.steerAcked === false ? false : undefined,
     });
   }
 

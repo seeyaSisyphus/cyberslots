@@ -46,7 +46,7 @@ const ENGINE_SNAPSHOT = {
 /** 测试桥：jsdom 无 cyberslots 类型声明；测试只按字符串键面使用（无运行时校验价值）。 */
 const testWindow = window as unknown as { cyberslots: Record<string, unknown> };
 
-function stubBridge(): void {
+function stubBridge(presets: typeof DSH_PRESETS = DSH_PRESETS): void {
   const base: Record<string, unknown> = {
     cronList: async () => [],
     cronRunsList: async () => [],
@@ -58,7 +58,7 @@ function stubBridge(): void {
     engineConfigsGet: async () => ENGINE_SNAPSHOT,
     opencodeCatalogGet: async () => ({ models: [] }),
     ompCatalogGet: async () => ({ models: [] }),
-    dshCatalogGet: async () => ({ models: [], presets: DSH_PRESETS }),
+    dshCatalogGet: async () => ({ models: [], presets }),
     onCronChanged: () => () => undefined,
     onCronRunsChanged: () => () => undefined,
     onDshCatalogUpdated: () => () => undefined,
@@ -264,6 +264,27 @@ describe('ScheduledView · dsh 模式配置与保存', () => {
     await clickByText(body, '保存任务');
     expect(saved).toHaveLength(1);
     expect(saved[0]!.engine).toBe('codex');
+    expect(saved[0]!.agentPreset).toBeUndefined();
+  });
+
+  it('目录未到（roster 空）时保存不得抹掉既有 agentPreset', async () => {
+    // 反例锚点：旧实现在 roster 为空时 resolveEffectiveDshPreset 返回 undefined，
+    // 「编辑 dsh 任务但目录没拉到就保存」会把 minimal 静默擦成「跟随默认模式」。
+    stubBridge([]);
+    const body = await mountEditing(task({ engine: 'dsh', agentPreset: 'minimal' }));
+
+    await clickByText(body, '保存任务');
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.engine).toBe('dsh');
+    expect(saved[0]!.agentPreset).toBe('minimal');
+  });
+
+  it('目录未到（roster 空）且无既有值时不得凭空造出模式', async () => {
+    stubBridge([]);
+    const body = await mountEditing(task({ engine: 'dsh' }));
+
+    await clickByText(body, '保存任务');
+    expect(saved).toHaveLength(1);
     expect(saved[0]!.agentPreset).toBeUndefined();
   });
 });

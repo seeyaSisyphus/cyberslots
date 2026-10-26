@@ -10,7 +10,7 @@
  * 不经真实 server：stub fetch 捕获出站请求，直调私有 onSse 驱动事件流。
  * 事件形状全部取自真机原始帧（`.dev/ocv2-probe/events-*.json`）。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
@@ -116,15 +116,6 @@ const perms = (events: EngineEvent[]) => of(events, 'permission.request');
 const upserts = (events: EngineEvent[]) => of(events, 'tool.upsert');
 const bgStatus = (events: EngineEvent[]) => of(events, 'background.status');
 const turnEnded = (events: EngineEvent[]) => of(events, 'turn.ended');
-
-/** 起跑一个正常回合（turnDone 置位，投影器才会处理内容事件）。 */
-async function beginTurn(a: { adapter: OpencodeAdapter; as: AdapterInternals }): Promise<void> {
-  (a.adapter as unknown as { sessionID: string }).sessionID = S;
-  const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
-  await Promise.resolve();
-  await Promise.resolve();
-  return void p.catch(() => undefined);
-}
 
 describe('OpencodeAdapter v2 信封与事件路由', () => {
   afterEach(() => vi.unstubAllGlobals());

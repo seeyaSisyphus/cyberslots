@@ -915,10 +915,15 @@ function TaskForm({
   // dsh 模式：**显示与提交共用同一解析结果**。configured 优先序 = 用户手选/编辑既有值
   // （task.agentPreset）→ settings 默认值；两者都只在 roster 内才生效，否则取 roster
   // isDefault → 首项。目录后到不覆盖手选，切离 dsh 一律得到 undefined（提交即清除）。
-  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined =>
-    engine === 'dsh'
-      ? resolveEffectiveDshPreset(dshPresets, configured || settings?.engineDefaults?.dsh?.agentPreset)
-      : undefined;
+  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined => {
+    if (engine !== 'dsh') return undefined;
+    const preferred = configured || settings?.engineDefaults?.dsh?.agentPreset;
+    // roster 未到（在途 / 拉取失败 / 该引擎段被目录预算放弃）时无法判定有效性：
+    // 原样保留已存值，绝不把既有 agentPreset 擦成空 —— 否则「编辑一个 dsh 任务、
+    // 目录还没拉到就保存」会静默把任务改成跟随默认模式，运行的模式与任务卡不符。
+    if (!dshPresets || dshPresets.length === 0) return preferred;
+    return resolveEffectiveDshPreset(dshPresets, preferred);
+  };
   const effectiveDshPreset = dshPresetFor(effectiveEngine, task.agentPreset);
   const seg = effectiveEngine ? catalog[effectiveEngine] : undefined;
   // 段是否可用：桌面按「段不可得 → 不下发该键」的载荷契约投影，故 undefined 即

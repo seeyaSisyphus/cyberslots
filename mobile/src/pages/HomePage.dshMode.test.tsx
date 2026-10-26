@@ -124,7 +124,7 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
   });
 
   it('选择 dsh 时，模式附翼展开，且与引擎选择器位于同一个一体化卡片容器内', async () => {
-    const root = await openCreateSheet();
+    await openCreateSheet();
 
     // 切换到 DSH（空间敏感网格采用短名）
     const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;

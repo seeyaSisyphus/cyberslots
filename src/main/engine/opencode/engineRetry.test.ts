@@ -33,8 +33,9 @@ describe('EngineRetryTracker', () => {
     const h = harness();
     h.setTurnId(7);
     h.tracker.scheduled(retry());
-    expect(h.events).toHaveLength(1);
-    expect(h.events[0]).toMatchObject({
+    const scheduled = h.events.filter((e) => e.type === 'turn.retry.scheduled');
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]).toMatchObject({
       type: 'turn.retry.scheduled',
       turnId: 7,
       retryId: 'opencode-retry-7',
@@ -44,6 +45,34 @@ describe('EngineRetryTracker', () => {
       nextAt: 31_000,
       message: 'queued',
     });
+  });
+
+  it('契约 425：每条重试链公告一次 system.notice（原因 + 第 n/m 次），逐次尝试不刷屏', () => {
+    const h = harness();
+    h.setTurnId(9);
+    h.tracker.scheduled(retry('m9'));
+    const notices = () => h.events.filter((e) => e.type === 'system.notice');
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]).toMatchObject({ turnId: 9 });
+    expect((notices()[0] as { text: string }).text).toContain('queued');
+    expect((notices()[0] as { text: string }).text).toContain('2/11');
+    // 同一链的第 3 次尝试：只更新重试态，不再公告
+    h.tracker.scheduled({ ...retry('m9'), attempt: 3, error: { message: 'queued again' } });
+    expect(notices()).toHaveLength(1);
+    // 结算后同回合再起一条新链：重新公告（新故障必须有新信号）
+    h.tracker.stepStarted({ assistantMessageID: 'm9' });
+    h.tracker.scheduled({ ...retry('m10'), attempt: 1, error: { message: 'boom' } });
+    expect(notices()).toHaveLength(2);
+    expect((notices()[1] as { text: string }).text).toContain('1/11');
+  });
+
+  it('契约 425：无失败原因时公告仍给出重试进度（不吞掉信号）', () => {
+    const h = harness();
+    h.setTurnId(11);
+    h.tracker.scheduled({ attempt: 4 });
+    const notices = h.events.filter((e) => e.type === 'system.notice') as Array<{ text: string }>;
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.text).toContain('4/11');
   });
 
   it('recovered 只接受当前链身份匹配的 step.started，且只发一次', () => {

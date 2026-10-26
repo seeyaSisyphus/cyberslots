@@ -8,8 +8,8 @@
  * 3. 按模型明细列表：多模型/子代理场景下各模型的 Token 占比与分摊费用。
  *
  * 口径算术走 @shared/usageSummary 的 mergeSessionUsageTotals（与桌面同源，端内不另写
- * 一份求和）：速率分子 = 面板「↓ 下行」同一集合（含台账/赛马归并）、分母 = 本会话
- * LLM 耗时，故「速率 × LLM 耗时 = ↓」在面板上可逐位验算。
+ * 一份求和）：总 token 全量合并；生成速率 = 合并 output / 合并 genMs（含派生流实测
+ * 时长），与「↓ 下行」「LLM 耗时」同集合，可逐位验算。
  *
  * 用户裁决（2026-10-11，桌面截图逐行画线，双端同构）：抽屉**不再**渲染口径说明行、
  * 「其中今日」行、「其中台账补账」行及其两条说明，以及「生成速率」标签后的括号小字；
@@ -83,11 +83,8 @@ export function SessionUsageSheet({
   );
 
   // 面板合计的唯一算术在 @shared/usageSummary（mergeSessionUsageTotals，与桌面
-  // SessionUsageChip 同源，端内不再自持一份求和）：本会话自有回合 + 台账兜底
-  // （中断/已回退回合，无 turn_end 行）+ 赛马归并（本对话作为宿主的全部角色会话
-  // 消耗）三源合并。生成速率在**合并集**上重算 —— 分子与「↓ 下行」同一集合、
-  // 分母与「LLM 耗时」同一只钟（genMs = 父级 llmMs + 派生流实测时长 + 台账/赛马
-  // genMs + 存量回算），「速率 × LLM 耗时 = ↓」可逐位验算。
+  // SessionUsageChip 同源）：本会话自有回合 + 台账兜底 + 赛马归并。总 token 全量合并；
+  // 生成速率在合并集上重算（分母 = genMs，含派生流实测时长；分子 = 「↓ 下行」同一集合）。
   const ledgerAgg = cost?.ledger;
   const raceAgg = cost?.race;
   const totals = mergeSessionUsageTotals(summary, {
@@ -318,10 +315,8 @@ export function SessionUsageSheet({
                 </div>
               </div>
 
-              {/* 5. 计时口径（全宽）：墙钟合计（对照基准 —— 并行派生流的 genMs
-                  按串行累加、可超墙钟，故 LLM + 工具 与墙钟之间无不立等式宣示）+
-                  生成速率（与桌面同款口径：分子 = 「↓ 下行」同一集合、分母 = 上面
-                  这只 LLM 钟 genMs）。台账/赛马段无逐回合墙钟与工具耗时。 */}
+              {/* 5. 计时口径（全宽）：墙钟与 LLM 耗时并列展示；生成速率另按可靠
+                  输出样本计算，不与总下行或 LLM 耗时强行组成恒等式。 */}
               <div
                 className="col-span-2 rounded-2xl border p-3"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}

@@ -2719,10 +2719,10 @@ export class OpencodeAdapter implements EngineAdapter {
         this.settleBackgroundOnSynthetic(d);
         return;
       }
-      case 'session.retry.scheduled': {
-        this.engineRetry.scheduled(d);
+      case 'session.retry.scheduled':
+        // 契约 425：回合外/重放的迟到帧不得公告。
+        if (this.turnDone) this.engineRetry.scheduled(d);
         return;
-      }
       case 'session.step.started': {
         this.engineRetry.stepStarted(d);
         return;

@@ -13,12 +13,10 @@ import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, Messag
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
-import { useAirspaceLayer } from '../store/airspaceStore';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
-import { useEscClose } from '../hooks/useEscClose';
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useLayerTransition } from '../layers/useLayerTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
@@ -34,6 +32,7 @@ import { modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { Select } from './Select';
+import OverlaySurface from './OverlaySurface';
 
 /** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容）。 */
 function taskTargetIds(task: CronTask): string[] {
@@ -133,17 +132,16 @@ export default function ScheduledView(): JSX.Element | null {
   };
 
   // Esc：编辑既有任务时退回列表（保草稿）；新建（无 id）或列表态直接关闭面板。
-  useEscClose(open, () => {
+  // 走 OverlaySurface 的 onEscape，由全局 layer Esc 栈按 topmost 分发。
+  const handleEscape = (): void => {
     if (editing && editing.id) {
       setEditing(null);
       setError('');
     } else {
       close();
     }
-  });
-  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
-  // airspace：整页定时任务管理弹窗；view 类 reason 不渲染提示。
-  useAirspaceLayer(mounted, 'view', 'view.scheduled');
+  };
+  const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
 
   if (!mounted) return null;
   // 「查看本会话定时任务」：列表只显示绑定到该会话的任务（无任务也弹窗，空态告知）。
@@ -202,9 +200,16 @@ export default function ScheduledView(): JSX.Element | null {
   };
 
   return (
-    <div
-      data-airspace-safe="scheduled-view-overlay"
-      className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+    <OverlaySurface
+      mode="window"
+      z="z-40"
+      active={open}
+      mounted={mounted}
+      leaving={stage === 'leaving'}
+      airspaceKind="view"
+      source="view.scheduled"
+      onEscape={handleEscape}
+      className={`flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       /* 新建/编辑表单打开时点击空白处不关闭 — 防止误触丢失填了一半的内容（列表态无内容损失，保留点空白关闭） */
       onClick={editing ? undefined : close}
     >
@@ -306,7 +311,7 @@ export default function ScheduledView(): JSX.Element | null {
           )}
         </div>
       </div>
-    </div>
+    </OverlaySurface>
   );
 }
 
@@ -753,8 +758,15 @@ function TaskForm({
   const targetEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
   // dsh 模式：显示与提交共用同一解析结果（configured = 用户手选/编辑既有值 → 设置默认，
   // 且必须落在 roster 内；否则 roster isDefault → 首项）。切离 dsh 一律 undefined。
-  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined =>
-    engine === 'dsh' ? resolveEffectiveDshPreset(dshPresets, configured || dshDefaultPreset) : undefined;
+  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined => {
+    if (engine !== 'dsh') return undefined;
+    const preferred = configured || dshDefaultPreset;
+    // roster 未到（在途 / 拉取失败 / 该引擎段被目录预算放弃）时无法判定有效性：
+    // 原样保留已存值，绝不把既有 agentPreset 擦成空 —— 否则「编辑一个 dsh 任务、
+    // 目录还没拉到就保存」会静默把任务改成跟随默认模式，运行的模式与任务卡不符。
+    if (dshPresets.length === 0) return preferred;
+    return resolveEffectiveDshPreset(dshPresets, preferred);
+  };
   const effectiveDshPreset = dshPresetFor(targetEngine, task.agentPreset);
 
   // 模型选项（含持久化但已从目录消失的 modelId — 保持回显不至于误导「引擎默认」）。

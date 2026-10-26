@@ -93,3 +93,37 @@
 3. **DSH 模式一致性**：设置页把 dsh 默认模式设为 `minimal`（roster 默认仍 `standard`）→ 手机新建对话、手机无头定时任务、桌面无头定时任务三处高亮都应是 `minimal`，保存后任务详情与实际运行模式一致。
 4. **桌面定时任务模式**：绑定会话「统一切换到 dsh」时可选模式并回显；切离 dsh 后保存的载荷不再带 `agentPreset`。
 5. **用量面板**：跑一个含子代理的回合，单回合提示的速率与面板「生成速率」应各自自洽，面板满足「速率 × LLM 耗时 = ↓ 下行」。
+
+---
+
+## 六、同日复审收口（补记）
+
+前一轮交付后按「逐条核实再修」复核，确认并修掉两处仍属**功能设计遗漏**的问题，外加一轮注释/死代码清理与 HEAD 可构建性修复。
+
+### 1. DSH 模式：目录未就绪时保存不得抹掉已存模式
+
+- **现象**：编辑一个既有 dsh 定时任务，若保存时模式清单（`agentPresets/list`）还没到、拉取失败、或该引擎段被目录预算放弃，保存后的 `agentPreset` 会从 `minimal` 变成空 —— 任务静默退回「跟随设置默认模式」，任务卡显示与实际运行不符。
+- **根因**：`dshPresetFor` 直接返回 `resolveEffectiveDshPreset(roster, configured)`，而该函数在 roster 为空时按「无法判定」返回 `undefined`；写入侧把「无法判定」当成了「应清空」。属**功能设计遗漏**：只规划了「目录就绪后如何收敛」，漏了「目录未就绪时写入准入」。
+- **改法（`ScheduledView.tsx` / `CronSheet.tsx`）**：`dshPresetFor` 先分流 —— 非 dsh 一律 `undefined`；dsh 且 roster 为空时**原样返回**已配置值（`configured || 设置默认`），绝不擦成空；只有 roster 就绪才交给 `resolveEffectiveDshPreset` 做「落在 roster 内 → roster 默认 → 首项」的有效性收敛。显示与提交仍共用同一函数。
+- **回归锚点**：桌面 + 手机各两条 —— ①roster 空 + 既有 `minimal` 保存后仍为 `minimal`；②roster 空且无既有值时不凭空造出模式。改回 `return undefined` 后两条用例精准转红（已实测）。
+
+### 2. opencode 引擎自动重试的用户可见信号（契约 425）
+
+- **现象**：opencode 引擎内部重试（`session.retry.scheduled`）此前只驱动 `turn.retry.*` 折叠态；重试等待期没有任何 surface 帧，界面与「真卡死」同形（真机曾出现 300s 退避链上长时间无提示）。桌面只在**已有错误卡**时把重试挂成脚注，而引擎内重试不产错误卡 → 脚注无宿主，等于完全不可见。
+- **改法（`engineRetry.ts` / `OpencodeAdapter.ts`）**：`EngineRetryTracker` 在**每条重试链首次调度**时发一条 `system.notice`，正文含失败原因（压缩空白、≤160 字）与「第 n/m 次」；按 `retryId` 去重（后续尝试只更新重试态，不刷消息流），结算或清空时复位去重集合。适配器把回合外/重放的迟到帧挡在门外（`if (this.turnDone)`），迟到帧不建立重试态、不公告。
+- **回归锚点**：三条用例 —— 首次公告含原因与 `2/11`、同链第 3 次不重复公告、结算后新链重新公告、无失败原因时仍给出 `4/11` 进度。注掉 `announce()` 调用后两条用例转红（已实测）。
+
+### 3. 注释漂移与死代码清理
+
+- `SessionUsageChip.tsx` / `SessionUsageSheet.tsx` 的速率注释此前写成「只合并可靠 `rateOutput` / `rateMs` 样本」，与 `@shared/usageSummary` 的 `合并 output / 合并 genMs` 实现相反（评审误导来源）。注释已改回 genMs 口径并写明可逐位验算。
+- 抽出 `EnginePicker` 后 `HomePage.tsx` 残留未使用的 `dshPresetDisplay` / `dshPresetLabel` 导入、`HomePage.dshMode.test.tsx` 残留未使用的 `root`、`OpencodeAdapter.test.ts` 残留未使用的 `beforeEach` 与 `beginTurn` 一并删除（不改行为）。
+
+### 4. HEAD 可构建性修复（工程）
+
+并行会话此前**提交了消费方却漏提交被依赖模块**，使 `HEAD` 快照的 `tsc` 无法通过（`git archive HEAD` 实测 node 配置 1144 条错误）。本次补齐：`spawnProbe.ts` 的进度版、`engineResumableDownload.ts`（+测试）、渲染层 CLI 升级文案键、手机端错误徽标文案键；`remoteService.ts` 把 `steerAcked` 从「已消费项」挪回「队列镜像项」（字段语义本就属于队列项）。补齐后 HEAD 快照四配置 `tsc` 归零。
+
+### 5. 验证（补记）
+
+- 定向：`engineRetry` / `OpencodeAdapter` / `CronSheet.dshPreset` / `ScheduledView.dshPreset` / `HomePage.dshMode` / `SessionUsageChip.disclosure` / `SessionUsageSheet` 共 **7 文件 161 例全绿**；`engineResumableDownload` + `spawnProbe` **2 文件 30 例全绿**。
+- 门禁：`typecheck:node` / `typecheck:mobile` / `typecheck:tests` exit 0；`typecheck:web` 的 tsc 与 arch-budget / airspace / reuse / deps / ui / hooks / agents-md / notes / engine-literals 全通过（`arch-budget` 新增越界 0、基线增长 0）；`lint` 通过（基线外无新增）。`contract-verify` 仍被并发会话新增的契约 471 / 472 / 473 无绑定阻断（非本批范围）。
+- 按契约 417 **未跑全量**。

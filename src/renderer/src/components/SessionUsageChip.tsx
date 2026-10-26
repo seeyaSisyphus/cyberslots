@@ -17,8 +17,8 @@
  * 台账兜底（中断/已回退，无 turn_end 行）与赛马归并的 token / 费用**照旧**经
  * mergeSessionUsageTotals 并入合计（只是不再单列、不再解释来源）。
  * 合计与速率走 @shared/usageSummary 的 mergeSessionUsageTotals（双端唯一算术）：
- * 速率分子 = 面板「↓ 下行」同一集合（含台账/赛马归并）、分母 = 面板「LLM」栏
- * 同一只钟，故「速率 × LLM 耗时 = ↓」可逐位验算；墙钟合计供三栏交叉对照。
+ * 总 token 全量合并；生成速率 = 合并 output / 合并 genMs（含派生流实测时长），
+ * 与面板「↓ 下行」「LLM 耗时」同一集合，可逐位验算。
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -263,11 +263,9 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   }, [open]);
 
   // 面板合计的唯一算术在 @shared/usageSummary（mergeSessionUsageTotals）：本会话
-  // 自有回合 + 台账兜底（中断/已回退，无 turn_end 行）+ 赛马归并（本对话作为宿主的
-  // 全部角色会话消耗）三源合并，双端同源。生成速率在**合并集**上重算 ——
-  // 分子与面板「↓ 下行」同一集合、分母与「LLM」栏同一只钟（genMs = 父级 llmMs
-  // + 派生流实测时长 + 台账/赛马 genMs + 存量回算），用户可用
-  // 「速率 × LLM 耗时 = ↓」逐位验算。
+  // 自有回合 + 台账兜底 + 赛马归并，双端同源。总 token 全量合并；生成速率在合并集上
+  // 重算 —— 分母是 genMs（父级 llmMs + 派生流实测时长 + 台账/赛马 genMs + 存量回算），
+  // 分子与面板「↓ 下行」同一集合，故「速率 × LLM 耗时 = ↓」可逐位验算。
   const ledgerAgg = cost?.ledger;
   const raceAgg = cost?.race;
   const totals = mergeSessionUsageTotals(summary, {
@@ -373,6 +371,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
         createPortal(
           <div
             ref={panelRef}
+            data-airspace-safe="session-usage-chip-popover"
             className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
             style={{ top: rect.bottom + 6, right: window.innerWidth - rect.right }}
             onMouseEnter={onEnter}
