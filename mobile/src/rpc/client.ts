@@ -16,12 +16,19 @@ import { mark } from '../log/bootTrace';
 
 export type ClientState = 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
 
-/** 重连触发原因（观测用）：关闭码只能说明「怎么断的」，这个字段说明「谁先动的手」。 */
+/** 重连触发原因（观测用）：关闭码只能说明「怎么断的」，这个字段说明「谁先动的手」。
+ *
+ *  `relay-rotate` / `connect-timeout` 由 store 层的中继故障切换监督器使用：
+ * 前者是「探测到另一条腿可达 → 自动换腿」，后者是「同一地址的 attempt 预算到点」。
+ * 两者都只扩类型、不改 `forceReconnect` 签名；桌面 `deviceReport` 的 cause 是字符串
+ * 截 24 字符、不校验枚举，故旧桌面照常收（契约 224）。 */
 export type ReconnectCause =
   | 'ping-fail' // 前台连续 3 次 ping 失败 → 客户端判死重连
   | 'high-rtt' // 前台连续 3 次 RTT 超阈 → 客户端判死重连
   | 'probe-dead' // 回前台短超时探活判死（僵尸 socket）→ 客户端判死重连
   | 'host-gone' // relay 通知 host 已下线 → 客户端主动断开重连
+  | 'relay-rotate' // 监督器探测到其它候选可达 → 自动换腿（不落库，ready 后才提交）
+  | 'connect-timeout' // 同址 attempt 12s 网络预算到点（只重开，不判死链路）
   | null; // 对端/网络断开（未标记：onclose 直接到达）
 
 const DEFAULT_TIMEOUT_MS = 20_000;
@@ -134,6 +141,247 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 冷启动实测可达 4–46s（20s 默认值会把设置页的模型/档位选择器砍成空表）。
   'engine.settingsCatalog': 60_000,
 };
+
+// ================================================ 中继故障切换（PTC）纯函数层
+//
+// 为什么这些是**模块级**函数而不是 RpcClient 成员（方案 §2.4 / §5.1 / §13.4）：
+//  · 可达性探测必须是**无凭据**的 raw WebSocket —— 不发 auth、不带 token、不共享
+//    pending、不写 bootTrace。做成 class 成员会让人自然地把它当「第二个连接」，
+//    而 `call()` 只看 `this.ws`、`pending` 是全局 Map，多 attempt 会互相误杀。
+//  · 不新增公开成员 ⇒ `test/rpcClientMock.ts` 的 parity 守卫零改动（契约 204）。
+//  · 探测只决定「先探谁、谁先稳定」；地址落库/展示一律**原始串**，normalize 只用于
+//    比较、校验与探测（契约 33 的精确 active 匹配与同址 no-op 都依赖原始串）。
+
+/** 无凭据可达性探测的终态。 */
+export type RelayProbeStatus =
+  | 'reachable'
+  | 'host-offline'
+  | 'capacity'
+  | 'protocol'
+  | 'unreachable'
+  | 'timeout'
+  | 'invalid'
+  | 'cancelled';
+
+export interface RelayProbeResult {
+  /** 原始候选串（落库/展示用；不是 normalize 后的串）。 */
+  url: string;
+  status: RelayProbeStatus;
+  /** close code；timeout / invalid / cancelled 时为 undefined。 */
+  code?: number;
+  /** 从构造到 settle 的耗时（ms）。 */
+  ms: number;
+}
+
+/** 探测所需的最小 WebSocket 面（结构类型：测试可注入完全可控的替身）。 */
+export interface ProbeWebSocket {
+  readyState: number;
+  onopen: (() => void) | null;
+  onclose: ((ev: { code?: number }) => void) | null;
+  onerror: (() => void) | null;
+  close(): void;
+}
+
+export interface RelayProbeOptions {
+  /** 单条探测的最长等待；默认 RELAY_PROBE_TIMEOUT_MS。 */
+  timeoutMs?: number;
+  /** open 后的稳定窗；默认 RELAY_PROBE_STABILITY_MS。 */
+  stabilityMs?: number;
+  /** 胜者产生 / stop / 页面隐藏时取消。 */
+  signal?: AbortSignal;
+  /** 测试注入；默认 globalThis.WebSocket。 */
+  WebSocketImpl?: new (url: string) => ProbeWebSocket;
+  now?: () => number;
+}
+
+/** 单条探测的最长等待：覆盖契约 214 实测的 5.3s 合法握手 + 余量；黑洞由它兜底。 */
+export const RELAY_PROBE_TIMEOUT_MS = 6_500;
+/** open 后再观察 150ms：relay 无 host 时约 9ms 就 close 4004，没有稳定窗会把
+ *  「中继通但桌面离线」误判成可达 —— 那会让监督器切到一条永远认证不上的腿。 */
+export const RELAY_PROBE_STABILITY_MS = 150;
+/** 真连接网络预算：8s 只负责出卡、**不杀**它；契约 214 实测合法握手 5.3s。 */
+export const RELAY_ATTEMPT_DEADLINE_MS = 12_000;
+/** 从 connDownSince 起算到出恢复卡的墙钟（与网络预算彻底解耦）。 */
+export const RELAY_RECOVERY_DEADLINE_MS = 8_000;
+/** 已连接掉线后先给当前腿的自愈宽限：覆盖 client 自身 1s/2s 两次同址重试。 */
+export const RELAY_RECONNECT_GRACE_MS = 3_500;
+/** 回前台僵尸探活窗口：必须与 PROBE_ALIVE_TIMEOUT_MS 同值（T1 用例钉住这条等式）。 */
+export const RELAY_PROBE_ALIVE_MS = 6_000;
+/** 冷启动先让当前腿独处 400ms：健康连接不必每次冷启动都多开探测。 */
+export const RELAY_HEAD_START_MS = 400;
+/** 手动选择的腿先独处 1.5s：尊重手动意图，但失败仍自动换（无 60s 否决）。 */
+export const RELAY_MANUAL_HEAD_START_MS = 1_500;
+/** 只探**非活跃**候选，最多 2 条并发：relay 单 host 8 client，给多页签留余量。 */
+export const RELAY_MAX_PROBES = 2;
+/** 一轮探测/尝试耗尽后的下一轮延迟（全挂后仍自愈：环境恢复能自动连上）。 */
+export const RELAY_ROUND_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
+
+/** 当前页面协议（无 DOM 时按 https 从严判定）。 */
+function pageProtocolNow(): string {
+  return typeof location !== 'undefined' ? location.protocol : 'https:';
+}
+
+/** URL 校验/规范化（只用于比较/探测；**绝不**用于落库或展示）。
+ *
+ *  - `http→ws` / `https→wss`，其它 scheme 一律非法（浏览器 new WebSocket 会同步抛）；
+ *  - https 页面拒绝 `ws:`（混合内容提前判死，绝不把坏地址喂给 new WebSocket）；
+ *  - **保留 query**（桌面 relayLeg 靠它区分链路，清掉会连错端点）；
+ *  - 只清 hash；根路径的尾斜杠归一（其余路径原样，尾斜杠有语义）。 */
+export function normalizeRelayUrl(raw: string, pageProtocol?: string): string | null {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  let protocol = url.protocol.toLowerCase();
+  if (protocol === 'http:') protocol = 'ws:';
+  else if (protocol === 'https:') protocol = 'wss:';
+  if (protocol !== 'ws:' && protocol !== 'wss:') return null;
+  if (!url.host) return null;
+  const page = (pageProtocol ?? pageProtocolNow()).toLowerCase();
+  if (protocol === 'ws:' && page === 'https:') return null;
+  url.protocol = protocol;
+  url.hash = '';
+  const text = url.toString();
+  // 根路径的尾斜杠只是 URL 序列化的产物；`wss://h/?q=1` 去斜杠后仍是同一端点。
+  return url.pathname === '/' ? text.replace(/\/(\?|$)/, '$1') : text;
+}
+
+/** 候选服务器列表（**逐字迁移** ServerSelectSheet 的既有实现；返回原始串）。
+ *  当前地址优先、trim、去空、去重 —— UI 与持久化语义完全不变（契约 202 单一真源）。 */
+export function getRelayCandidates(relayUrl: string, relayCandidates?: string[]): string[] {
+  const list = [relayUrl, ...(relayCandidates || [])]
+    .map((u) => (typeof u === 'string' ? u.trim() : ''))
+    .filter((u) => u.length > 0);
+  return Array.from(new Set(list));
+}
+
+/** 校验/归一化去重/保留 active 第一；`max` 只用于探测调度（不截断活跃地址）。
+ *
+ *  返回值仍是**原始串**：调用方可以直接落库/展示（I16）。非法与混合内容候选被丢弃，
+ *  它们绝不会进入 `new WebSocket`（I14）。 */
+export function orderRelayCandidates(
+  activeUrl: string,
+  candidates: readonly string[],
+  opts?: { pageProtocol?: string; max?: number },
+): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  for (const url of getRelayCandidates(activeUrl, [...candidates])) {
+    const normalized = normalizeRelayUrl(url, opts?.pageProtocol);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    ordered.push(url);
+  }
+  const max = opts?.max;
+  if (max === undefined) return ordered;
+  return ordered.slice(0, Math.max(0, max));
+}
+
+/** 无凭据可达性探测（PTC 核心）：raw WebSocket，`role=client&id=hostId`，
+ *  **绝不发 auth / token / 任何 RPC 帧**（I6）。
+ *
+ *  open 后稳定 `stabilityMs` 才 reachable（避开「relay open 后立刻 4004」）；
+ *  close code 分类；超时 / AbortSignal / 构造抛全部收口。所有路径都清 timer + 关 socket
+ *  —— 探测连接在 relay 侧只是短暂 client，不能留着占连接名额（relay 单 host 8 client）。 */
+export function probeRelayReachability(
+  url: string,
+  hostId: string,
+  opts: RelayProbeOptions = {},
+): Promise<RelayProbeResult> {
+  const timeoutMs = opts.timeoutMs ?? RELAY_PROBE_TIMEOUT_MS;
+  const stabilityMs = opts.stabilityMs ?? RELAY_PROBE_STABILITY_MS;
+  const now = opts.now ?? Date.now;
+  const startedAt = now();
+  const elapsed = (): number => Math.max(0, now() - startedAt);
+  const signal = opts.signal;
+
+  return new Promise<RelayProbeResult>((resolve) => {
+    let settled = false;
+    let socket: ProbeWebSocket | null = null;
+    let stabilityTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const onAbort = (): void => {
+      finish('cancelled');
+    };
+    const detach = (): void => {
+      if (stabilityTimer !== undefined) clearTimeout(stabilityTimer);
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+      stabilityTimer = undefined;
+      timeoutTimer = undefined;
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const closeSocket = (): void => {
+      const ws = socket;
+      socket = null;
+      if (!ws) return;
+      // 先摘 handlers 再 close：close() 可能同步派发 onclose（测试替身 / 部分实现），
+      // 不摘会让「已 settle 的结果」被二次分类覆盖。
+      ws.onopen = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      try {
+        ws.close();
+      } catch {
+        /* 已关闭 / 非法状态：探测结果已定，不再抛出 */
+      }
+    };
+    const finish = (status: RelayProbeStatus, code?: number): void => {
+      if (settled) return;
+      settled = true;
+      detach();
+      closeSocket();
+      const result: RelayProbeResult = { url, status, ms: elapsed() };
+      if (code !== undefined) result.code = code;
+      resolve(result);
+    };
+
+    if (signal?.aborted) {
+      settled = true;
+      resolve({ url, status: 'cancelled', ms: 0 });
+      return;
+    }
+    const normalized = normalizeRelayUrl(url);
+    if (!normalized) {
+      settled = true;
+      resolve({ url, status: 'invalid', ms: elapsed() });
+      return;
+    }
+    const sep = normalized.includes('?') ? '&' : '?';
+    const target = `${normalized}${sep}role=client&id=${encodeURIComponent(hostId)}`;
+    const Impl = opts.WebSocketImpl ?? (globalThis.WebSocket as unknown as new (url: string) => ProbeWebSocket);
+    let ws: ProbeWebSocket;
+    try {
+      ws = new Impl(target);
+    } catch {
+      // 混合内容 / 非法 URL：Chromium 对 wss:// 之类会**同步抛**，不能让它炸出调用栈。
+      settled = true;
+      resolve({ url, status: 'invalid', ms: elapsed() });
+      return;
+    }
+    socket = ws;
+    timeoutTimer = setTimeout(() => finish('timeout'), timeoutMs);
+    ws.onopen = (): void => {
+      if (settled) return;
+      // open ≠ 可用：host 不在线时 relay 会立刻 4004，必须过稳定窗才判 reachable。
+      stabilityTimer = setTimeout(() => finish('reachable'), stabilityMs);
+    };
+    ws.onclose = (ev): void => {
+      const code = typeof ev?.code === 'number' ? ev.code : undefined;
+      if (code === 4004) return finish('host-offline', code);
+      if (code === 4029) return finish('capacity', code);
+      if (code === 4000 || code === 4002 || code === 4003) return finish('protocol', code);
+      return finish('unreachable', code);
+    };
+    // onerror 只观察：浏览器随后必然派发 close；close 不来由 timeout 收口。
+    ws.onerror = (): void => undefined;
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 interface Listeners {
   state: Set<(state: ClientState) => void>;
@@ -251,7 +499,13 @@ export class RpcClient {
     // 所以 noteDisconnect 的清空覆盖不到这条路径。不清的话，下一份上报会用新腿的
     // relayHost 去标注旧腿的样本（实测到的「VPS 腿上出现 10ms」正是这么来的）。
     // 同址水合（重连/配对页重进）不清，避免把同一连接的样本误丢。
-    if (next !== this.relayUrl) this.obsRtts = [];
+    if (next !== this.relayUrl) {
+      this.obsRtts = [];
+      // 同时清断开行：`relayHost` 是窗口级字段（见 maybeReportObs），跨腿的 disconnect
+      // 行会被新腿的 host 标注 —— 自动换腿后把「VPS 的断开」记成「LAN 断开」，
+      // 观测里就再也分不清是哪条腿断的（契约 224 / 方案 §2.9）。
+      this.obsDisconnects = [];
+    }
     this.relayUrl = next;
     this.hostId = hostId;
     this.token = token;
@@ -262,12 +516,29 @@ export class RpcClient {
     if (!this.relayUrl || !this.hostId || this.ws) return;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    // 地址校验必须在 mark(connectIntent) **之前**：非法 / 混合内容地址从未真正尝试
+    // 连接，若先打 mark，闪退判据会把「地址本身就坏」误读成「打算连但连接没建起来」
+    // （契约 224）。非法时不排重连 —— 排了也是永远失败的退避。
+    const normalized = normalizeRelayUrl(this.relayUrl, pageProtocolNow());
+    if (!normalized) {
+      this.setState('disconnected');
+      return;
+    }
     // 记「打算连接」：这是区分「配对页从未打算连（正常）」与「打算连但连接没建起来
     // （真闪退）」的唯一依据。必须早于 ws_open —— 后者只在连接真的建起来时才有。
     mark(BOOT_MARKS.connectIntent);
     this.setState(this.token ? 'authenticating' : 'connecting');
-    const sep = this.relayUrl.includes('?') ? '&' : '?';
-    const ws = new WebSocket(`${this.relayUrl}${sep}role=client&id=${encodeURIComponent(this.hostId)}`);
+    const sep = normalized.includes('?') ? '&' : '?';
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(`${normalized}${sep}role=client&id=${encodeURIComponent(this.hostId)}`);
+    } catch {
+      // 浏览器对非法 / 混合内容地址是**同步抛**（Chromium 实测 `wss://` 直接 TypeError）：
+      // 不炸出调用栈，只退回 disconnected（状态机保持自洽，重试由上层决定）。
+      this.ws = null;
+      this.setState('disconnected');
+      return;
+    }
     this.ws = ws;
     // 二进制帧（screencast 画面，去 base64 税）：要求 ArrayBuffer 交付（默认 Blob 会多一次异步读）。
     ws.binaryType = 'arraybuffer';

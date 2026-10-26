@@ -31,6 +31,7 @@ import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
 import { WorktreeToggle } from '../components/WorktreeToggle';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Sheet } from '../components/Sheet';
+import { HomeConnectState } from '../components/ConnectionRecoveryCard';
 import { Segmented } from '../components/Segmented';
 import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
@@ -1496,7 +1497,9 @@ export default function HomePage(): JSX.Element {
   // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）——此前只接了
   // visibilitychange，恢复场景下列表会停在旧数据。
   useForeground(() => {
-    void refreshAll('foreground');
+    // 认证窗口零业务 RPC（方案 §6 第 7 条 / I17）：未 ready 时整轮刷新只会在黑洞里
+    // 耗满超时，还可能把正在认证的连接打掉（桌面未认证业务帧累计 4001 后关连接）。
+    if (connState === 'ready') void refreshAll('foreground');
     fetchPendingMerge();
   });
 
@@ -1726,15 +1729,8 @@ export default function HomePage(): JSX.Element {
         }}
       >
         {!sessionsLoaded ? (
-            /* 连接建立中/列表未同步：品牌拉霸动效占位 —— 不能误报「暂无会话」 */
-            <div className="flex flex-col items-center justify-center gap-3">
-              <div className="hero-in">
-                <BrandHero size={56} />
-              </div>
-              <span className="hero-in text-[12px]" style={{ color: 'var(--ink-faint)', animationDelay: '120ms' }}>
-                {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
-              </span>
-            </div>
+            /* 连接建立中/列表未同步：等待态或 8s 恢复卡（见 ConnectionRecoveryCard） */
+            <HomeConnectState />
           ) : filtered.length === 0 && approvals.length === 0 && visibleHomeRaces.length === 0 ? (
             <Empty text={t('noSessions')} />
           ) : (

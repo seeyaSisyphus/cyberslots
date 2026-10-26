@@ -50,7 +50,25 @@ import type {
   CronRailDecision,
   WorktreePendingSummary,
 } from '../rpc/protocol';
-import { RpcClient, RpcError, type ClientState } from '../rpc/client';
+import {
+  RpcClient,
+  RpcError,
+  normalizeRelayUrl,
+  orderRelayCandidates,
+  probeRelayReachability,
+  RELAY_ATTEMPT_DEADLINE_MS,
+  RELAY_HEAD_START_MS,
+  RELAY_MANUAL_HEAD_START_MS,
+  RELAY_MAX_PROBES,
+  RELAY_PROBE_ALIVE_MS,
+  RELAY_RECOVERY_DEADLINE_MS,
+  RELAY_RECONNECT_GRACE_MS,
+  RELAY_ROUND_BACKOFF_MS,
+  type ClientState,
+  type ReconnectCause,
+  type RelayProbeResult,
+  type RelayProbeStatus,
+} from '../rpc/client';
 import { rpcErrorMessage } from '../rpc/errors';
 import { BOOT_MARKS } from '@shared/bootTrace';
 import { isContextOverflow } from '@shared/contextWindowNotice';
@@ -100,6 +118,61 @@ export interface ToastItem {
 }
 
 export type ToastInput = string | ToastItem;
+
+// ---------------------------------------------------------------- 中继故障切换监督器
+//
+// 手机端 PWA 中继故障自动切换与首屏连接恢复（方案 §5.2/§5.3，PTC + D）：
+// 连接生命周期只规划了「单 socket + 同址退避」，候选列表只喂 UI、不进连接层，
+// 首屏只有成功门没有失败态 —— 三者叠加成「永久 BrandHero」。本文件的 RelayFailover
+// 是 store 层唯一决策者：先让当前腿真连接，未 ready 才无凭据并行探测非活跃候选，
+// 胜者才让唯一 RpcClient 去认证；8s 只负责出恢复卡，不杀在途网络尝试。
+//
+// 状态纪律（本方案最关键，勿「顺手优化」）：
+//  · 持久化的 relayUrl 只表示「用户偏好/上次成功」；自动尝试绝不写 store，
+//    只有 ready 后的 commitRelaySuccess 才提交（I1/I3）。
+//  · 手动 switchRelay 是唯一「立即落库」入口，且同址 no-op 必须同时看 store 与 client。
+//  · 新字段全部纯内存，不进 partialize（I4：持久化仍是 10 键）。
+
+export type ConnRecoveryPhase = 'idle' | 'waiting' | 'failed';
+/** sync 变体（已 ready 但会话列表未到）由 UI 按 `connReadyAt` 派生，不占 store 相位。 */
+export type ConnRecoveryReason = 'unreachable' | 'host-offline' | 'capacity' | 'timeout' | null;
+
+export interface RelayFailoverSnapshot {
+  /** store 的持久化偏好（last-good / manual）。 */
+  relayUrl: string;
+  /** client 当前实际目标（可能是一次自动尝试，未落库）。 */
+  clientRelayUrl: string;
+  relayCandidates: string[];
+  hostId: string;
+  deviceToken: string;
+  deviceId: string;
+  connState: ClientState;
+}
+
+export interface RelayFailoverPatch {
+  connRecovery?: ConnRecoveryPhase;
+  connRecoveryReason?: ConnRecoveryReason;
+  connDownSince?: number | null;
+  connReadyAt?: number | null;
+  connFailureAttempts?: number;
+}
+
+export interface RelayFailoverDeps {
+  snapshot(): RelayFailoverSnapshot;
+  /** 只改 client 目标，**绝不**写 store.relayUrl；返回 false = 该地址不可尝试。
+   *  `force=true` 表示「这次必须真的重建 socket」：同址且 client 正忙（connecting /
+   *  authenticating）时不得早退 —— 用户重试、3.5s grace 到点、12s attempt 到点都走它，
+   *  否则 auth 悬挂（方案 §1.3 死路③）与黑洞（死路②）会被「已有一条在途 socket」永久吞掉。 */
+  applyAttempt(url: string, cause: ReconnectCause, force?: boolean): boolean;
+  probe(url: string, hostId: string, signal: AbortSignal): Promise<RelayProbeResult>;
+  onState(cb: (s: ClientState) => void): () => void;
+  subscribeVisibility(cb: (visible: boolean) => void): () => void;
+  publish(patch: RelayFailoverPatch): void;
+  /** ready 后才调用：把胜者提交为持久化偏好。 */
+  commitRelay(url: string): void;
+  now(): number;
+  log(event: string, data: Record<string, unknown>): void;
+}
 
 /** 手机端发起赛马的请求载荷（roles 缺省时服务端回退桌面默认）。 */
 export interface RaceFireInput {
@@ -177,6 +250,15 @@ interface RemoteStore extends PersistedState {
   hydrated: boolean;
   // 连接
   connState: 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
+  /** 中继故障恢复相位（纯内存，不进 partialize）：恢复卡的数据源。 */
+  connRecovery: ConnRecoveryPhase;
+  connRecoveryReason: ConnRecoveryReason;
+  /** 墙钟锚点：首次离开 ready 的时刻；ready 清空；回前台不重置（I10）。 */
+  connDownSince: number | null;
+  /** 最近一次 ready 时刻：sync 变体（ready 但列表未到）的 8s 锚点。 */
+  connReadyAt: number | null;
+  /** 仅日志/诊断，不渲染「已尝试 N」（C-18/D-13）。 */
+  connFailureAttempts: number;
   replacedNotice: boolean;
   hostInfo: { hostName: string; appVersion: string } | null;
   /** 最近一次 device.ping 往返延迟（ms；断线 null）——首页「已连接 · Nms」。 */
@@ -266,6 +348,10 @@ interface RemoteStore extends PersistedState {
   // actions
   setActiveSwipeId: (id: string | null) => void;
   init: () => void;
+  /** 恢复卡「重试」：重置 8s 墙钟锚点、清失败计数并立即重连+探测（C-4/D-7）。 */
+  retryConnection: () => void;
+  /** 恢复卡「重新同步」：重置 sync 锚点并立即打一轮 refreshAll（第二类无限 Logo 的出口）。 */
+  retrySync: () => void;
   setPairingTarget: (relayUrl: string, hostId: string, relays?: string[]) => void;
   /** 手动切换连接地址（多归）：持久化选择并重连。 */
   switchRelay: (url: string) => void;
@@ -591,6 +677,11 @@ export const useRemoteStore = create<RemoteStore>()(
       deviceName: '',
       hydrated: false,
       connState: 'disconnected',
+      connRecovery: 'idle',
+      connRecoveryReason: null,
+      connDownSince: null,
+      connReadyAt: null,
+      connFailureAttempts: 0,
       replacedNotice: false,
       hostInfo: null,
       latencyMs: null,
@@ -709,7 +800,20 @@ export const useRemoteStore = create<RemoteStore>()(
         ensureClientWiring();
       },
 
+      retryConnection: () => {
+        failover?.retryNow();
+      },
+
+      retrySync: () => {
+        // 重置 sync 卡的 8s 锚点（否则卡不会消失），再立即打一轮全量刷新。
+        set({ connReadyAt: Date.now() });
+        void get().refreshAll('manual');
+      },
+
       setPairingTarget: (relayUrl, hostId, relays) => {
+        // 配对 = 明确的换设备意图：supervisor 必须全静默（零探测/零换腿），
+        // 随后由配对 socket 自己走既有 10s 等待（方案 §6 第 1 条）。
+        failover?.stop();
         // 配对 = 明确的换设备意图：无条件清旧 token，防止 connect() 的 onopen
         // 用旧 token 抢先 auth 与 invite 认证在同一连接上赛跑（后到者 -32600）。
         const relayCandidates = [...new Set([relayUrl, ...(relays ?? [])].filter((u) => !!u))];
@@ -722,20 +826,36 @@ export const useRemoteStore = create<RemoteStore>()(
 
       switchRelay: (url) => {
         const s = get();
-        if (!url || url === s.relayUrl || !s.hostId) return;
+        if (!url || !s.hostId) return;
+        // 手动切换是唯一「立即落库」入口（I1）：先校验，非法绝不落库（I14）。
+        const normalized = normalizeRelayUrl(url);
+        if (!normalized) return;
+        const samePreference = normalized === normalizeRelayUrl(s.relayUrl);
+        const sameClient = normalized === normalizeRelayUrl(client.relayUrl);
+        // 同址 no-op 必须同时看 store 与 client：旧实现只看 store 会在「client 已切到
+        // 自动尝试地址、store 仍是 last-good」时误 no-op（方案 §2.8 / D-5）。
+        if (samePreference && sameClient && client.state === 'ready') return;
         // 候选列表与活跃地址一起持久化；重连后 auth 响应会再刷新候选。
         const relayCandidates = s.relayCandidates.includes(url) ? s.relayCandidates : [...s.relayCandidates, url];
         set({ relayUrl: url, relayCandidates });
         client.configure(url, s.hostId, s.deviceToken, s.deviceId);
-        client.disconnect();
-        client.connect();
+        // 与自动换腿同一条「无 disconnected 帧」路径：摘 handler 后 close → connect。
+        // 旧 disconnect() 会让 ConnIndicator 闪一帧红点（契约 33），且与 supervisor 的
+        // onState 形成双事件；手动语义仍是「立即落库 + 立即起跑」。
+        client.forceReconnect();
+        failover?.onManualSwitch(url);
       },
       onPaired: (token, deviceId, deviceName, info) => {
         set({ deviceToken: token, deviceId, deviceName, hostInfo: info });
+        // 配对 ready 事件可能早于 store token 落库：补喂一次，否则 supervisor 的
+        // wasReady 不会置位，后续掉线不会进 3.5s grace（方案 §5.2 注）。
+        failover?.onState('ready');
         void get().refreshAll('paired');
       },
 
       unpair: () => {
+        // 解除配对 = 凭据失效：supervisor 必须停表、停探测（E14/E15）。
+        failover?.stop();
         // 先让桌面删掉本机 Web Push 订阅（send 是同步入队的，随后断开也来得及送达）。
         if (client.isConnected() && get().deviceToken) {
           void client.call('push.unregister', undefined, 5_000).catch(() => undefined);
@@ -1732,6 +1852,7 @@ export const useRemoteStore = create<RemoteStore>()(
             // 两侧都先清洗 remote-upload 文档：上传文档不是工作区文件引用。
             fileAttachments: workspaceFileRefs(it.fileAttachments) ?? workspaceFileRefs(old?.fileAttachments),
             steering: it.steering,
+            steerAcked: it.steerAcked === false ? false : undefined,
             goal: it.goal || undefined,
             synced: true,
           };
@@ -1746,7 +1867,6 @@ export const useRemoteStore = create<RemoteStore>()(
         const next = [...list, item].slice(-10);
         set({ consumedQueued: { ...get().consumedQueued, [sessionId]: next } });
       },
-            steerAcked: it.steerAcked === false ? false : undefined,
 
       dismissConsumedQueued: (sessionId, ids) => {
         const list = get().consumedQueued[sessionId];
@@ -1914,6 +2034,12 @@ const NAVIGATE_REFRESH_MAX_AGE_MS = 60_000;
 
 export function refreshAllOnNavigate(reason: string): void {
   const st = useRemoteStore.getState();
+  // 认证窗口必须零业务 RPC：桌面把未认证业务帧按 4001 累计 5 次后关连接
+  // （remoteService.ts:739-748）—— HomePage 挂载期的整轮刷新会把正在认证的连接打掉
+  // （方案 §6 第 7 条 / I17）。重连中同理：此时请求只会在黑洞里耗满超时。
+  if (st.connState === 'connecting' || st.connState === 'authenticating' || st.connState === 'reconnecting') {
+    return;
+  }
   if (!st.sessionsLoaded || Date.now() - lastRefreshAllOkAt > NAVIGATE_REFRESH_MAX_AGE_MS) {
     void st.refreshAll(reason);
   }
@@ -1934,6 +2060,675 @@ export function scheduleAutoRefreshAll(reason: string): void {
 /** 仅供单测：清掉节流的模块级状态（上次执行时刻）。 */
 export function __resetAutoRefreshForTest(): void {
   autoRefreshLastAt = 0;
+}
+
+// ---------------------------------------------------------------- RelayFailover（store 唯一决策者）
+
+/** 内部相位（只用于诊断/测试；UI 只读 connRecovery 三态）。 */
+type RelayFailoverPhase =
+  | 'idle'
+  | 'head-start'
+  | 'probing'
+  | 'connecting'
+  | 'grace'
+  | 'recovering'
+  | 'stopped';
+
+type RelayTimerKey = 'headStart' | 'attempt' | 'recovery' | 'grace' | 'round';
+
+/** 连接状态分组（用数组而非 `||` 链：体量棘轮按短路节点计分支，勿改成逐项比较）。 */
+const CONNECTING_STATES: readonly ClientState[] = ['connecting', 'authenticating'];
+const LOST_STATES: readonly ClientState[] = ['reconnecting', 'disconnected'];
+const CLIENT_BUSY_STATES: readonly ClientState[] = ['connecting', 'authenticating', 'ready'];
+
+/** 探测终态 → 恢复卡原因（方案 §5.5）；reachable/cancelled 不产生失败原因。 */
+const PROBE_FAILURE_REASON: Record<RelayProbeStatus, ConnRecoveryReason> = {
+  reachable: null,
+  cancelled: null,
+  'host-offline': 'host-offline',
+  capacity: 'capacity',
+  timeout: 'timeout',
+  protocol: 'unreachable',
+  unreachable: 'unreachable',
+  invalid: 'unreachable',
+};
+
+function recoveryReasonOf(status: RelayProbeStatus): ConnRecoveryReason {
+  return PROBE_FAILURE_REASON[status];
+}
+
+/** 日志只记 host：完整 URL / query / token / hostId 一律不落盘（I18 / 契约 224）。 */
+function hostOfRelayUrl(raw: string): string {
+  try {
+    return new URL(raw).host;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 中继故障切换监督器（方案 §5.3 伪码落地）。
+ *
+ * 纯内存、无 React、无 socket：所有副作用经 `RelayFailoverDeps` 注入，故状态机可在
+ * 单测里用 fake deps 精确驱动（不 mock 全局、不需要真 WebSocket）。
+ *
+ * 计时器纪律：每个回调都捕获世代号（attemptGen / probeGen），迟到回调直接 return；
+ * ready / stop / retry / manualSwitch 必须清对应 timer；探测走 AbortController。
+ */
+export class RelayFailover {
+  private phase: RelayFailoverPhase = 'idle';
+  private armed = false;
+  private started = false;
+  /** 本次会话曾经 ready：用于区分冷启动（直接尝试）与掉线（先给 3.5s grace）。 */
+  private wasReady = false;
+  private activeAttemptUrl = '';
+  private attemptGen = 0;
+  private probeGen = 0;
+  /** 本轮已探测过的候选（normalize 键）：多轮之间轮转补探，不永久截断第 3/4 条。 */
+  private tried = new Set<string>();
+  private probeResults: RelayProbeResult[] = [];
+  private lastFailure: ConnRecoveryReason = null;
+  private failureCount = 0;
+  private downSince: number | null = null;
+  private readyAt: number | null = null;
+  private hiddenAt: number | null = null;
+  private hiddenDurationMs = 0;
+  private visibleAt: number | null = null;
+  private visible = true;
+  private startedAt = 0;
+  /** 探测批次在跑（不等于 phase==='probing'：胜者/取消后批次即结束）。 */
+  private probing = false;
+  private timers: Partial<Record<RelayTimerKey, ReturnType<typeof setTimeout>>> = {};
+  private probes = new Set<AbortController>();
+  private unsubs: Array<() => void> = [];
+
+  constructor(private deps: RelayFailoverDeps) {
+    const s = deps.snapshot();
+    // 冷启动时连接可能已在接线前就绪：必须记住 wasReady，否则后续掉线不会进 grace。
+    this.activeAttemptUrl = s.clientRelayUrl || s.relayUrl;
+    if (s.deviceToken && s.connState === 'ready') {
+      this.armed = true;
+      this.wasReady = true;
+      this.readyAt = deps.now();
+    }
+    this.unsubs.push(deps.onState((state) => this.onState(state)));
+    this.unsubs.push(deps.subscribeVisibility((visible) => this.onVisibility(visible)));
+  }
+
+  // ---------------------------------------------------------------- 公开事件
+
+  start(reason: 'cold' | 'resume'): void {
+    if (!this.hasCredentials()) return;
+    this.armed = true;
+    if (this.deps.snapshot().connState === 'ready') {
+      // 已就绪：只记状态，后续掉线才进 grace；绝不因冷启动再开一条连接。
+      this.wasReady = true;
+      this.readyAt = this.deps.now();
+      return;
+    }
+    // 隐藏页不发起新尝试（E16/I13）：visible 后由 onForeground → start('resume') 起跑。
+    if (!this.visible) return;
+    if (this.started) return; // A-13：多次接线/多次 init 只起一轮
+    this.started = true;
+    this.startedAt = this.deps.now();
+    if (reason === 'cold') this.downSince = this.deps.now();
+    this.downSince ??= this.deps.now();
+    this.publish({ connRecovery: 'waiting', connRecoveryReason: null, connDownSince: this.downSince });
+    this.armRecovery();
+    const active = this.pickActive();
+    if (!active) {
+      this.failNoCandidate();
+      return;
+    }
+    this.activeAttemptUrl = active;
+    this.armHeadStart(RELAY_HEAD_START_MS);
+    if (!this.deps.applyAttempt(active, null)) this.onAttemptFailed('unreachable');
+    this.deps.log('start', { reason });
+  }
+
+  onState(state: ClientState): void {
+    if (!this.hasCredentials()) return;
+    if (state === 'ready') {
+      // 配对成功后可复活（stop 之后 token 落库 + ready）：不能因 armed=false 丢掉 wasReady。
+      this.armed = true;
+      this.onReady();
+      return;
+    }
+    if (!this.armed) return;
+    if (CONNECTING_STATES.includes(state)) {
+      this.onConnecting();
+      return;
+    }
+    if (LOST_STATES.includes(state)) this.onLost();
+  }
+
+  onForeground(): void {
+    if (!this.visible) return; // 隐藏页不启动新 attempt（I13）
+    // 已停/已就绪/无凭据：回前台不动作（ready 由既有 probeAlive 收口）。
+    if (this.halted() || !this.hasCredentials()) return;
+    const now = this.deps.now();
+    this.absorbHiddenOutage(); // 隐藏 >8s 且回前台探活判死 → 立即出卡（E9）
+    this.armRecovery();
+    if (!this.started) {
+      this.start('resume');
+      return;
+    }
+    if (now - this.startedAt > RELAY_ATTEMPT_DEADLINE_MS) {
+      // 隐藏期间计时器被节流/停摆：回前台按墙钟重开一轮，不信任旧 startedAt。
+      this.cancelProbes();
+      this.clearAllTimers();
+      this.started = false;
+      this.start('resume');
+    }
+  }
+
+  onManualSwitch(url: string): void {
+    if (!this.hasCredentials()) return;
+    if (!normalizeRelayUrl(url)) return;
+    this.armed = true;
+    this.downSince = this.deps.now();
+    this.failureCount = 0;
+    this.lastFailure = null;
+    this.probeResults = [];
+    this.tried.clear();
+    this.cancelProbes();
+    this.clearAllTimers();
+    this.started = true;
+    this.startedAt = this.deps.now();
+    this.activeAttemptUrl = url;
+    this.phase = 'head-start';
+    this.publish({
+      connRecovery: 'waiting',
+      connRecoveryReason: null,
+      connDownSince: this.downSince,
+      connFailureAttempts: 0,
+    });
+    this.armRecovery();
+    this.armHeadStart(RELAY_MANUAL_HEAD_START_MS);
+    const st = this.deps.snapshot().connState;
+    // 手动腿已快速失败（reconnecting/disconnected）→ 不必再等 1.5s，立刻探其它候选。
+    if (LOST_STATES.includes(st)) {
+      this.clearTimer('headStart');
+      this.startProbes();
+    }
+    this.deps.log('manual-switch', {});
+  }
+
+  retryNow(): void {
+    if (!this.hasCredentials()) return;
+    this.armed = true;
+    this.downSince = this.deps.now();
+    this.failureCount = 0;
+    this.lastFailure = null;
+    this.tried.clear();
+    this.probeResults = [];
+    this.cancelProbes();
+    this.clearAllTimers();
+    this.started = true;
+    this.startedAt = this.deps.now();
+    this.phase = 'head-start';
+    this.publish({
+      connRecovery: 'waiting',
+      connRecoveryReason: null,
+      connDownSince: this.downSince,
+      connFailureAttempts: 0,
+    });
+    this.armRecovery();
+    this.activeAttemptUrl = this.pickActive();
+    if (!this.activeAttemptUrl) {
+      this.failNoCandidate();
+      return;
+    }
+    if (!this.deps.applyAttempt(this.activeAttemptUrl, 'connect-timeout', true)) {
+      this.onAttemptFailed('unreachable');
+      return;
+    }
+    this.armAttempt();
+    this.startProbes(); // 用户点重试 → 立即探测，不再等 head start（C-4/D-7）
+    this.deps.log('retry', {});
+  }
+
+  stop(): void {
+    const wasActive = this.armed;
+    this.armed = false;
+    this.started = false;
+    this.wasReady = false;
+    this.phase = 'stopped';
+    this.cancelProbes();
+    this.clearAllTimers();
+    this.downSince = null;
+    this.readyAt = null;
+    this.lastFailure = null;
+    this.failureCount = 0;
+    this.hiddenAt = null;
+    this.hiddenDurationMs = 0;
+    this.visibleAt = null;
+    this.activeAttemptUrl = '';
+    this.tried.clear();
+    this.probeResults = [];
+    this.publish({
+      connRecovery: 'idle',
+      connRecoveryReason: null,
+      connDownSince: null,
+      connReadyAt: null,
+      connFailureAttempts: 0,
+    });
+    if (wasActive) this.deps.log('stop', {});
+  }
+
+  dispose(): void {
+    this.stop();
+    for (const off of this.unsubs) off();
+    this.unsubs = [];
+  }
+
+  /** 仅测试/诊断。 */
+  getPhase(): string {
+    return this.phase;
+  }
+
+  /** 是否已有一轮在跑（接线判重）：bootstrap 不得把 client 目标从自动尝试拽回偏好。 */
+  isRunning(): boolean {
+    return this.started;
+  }
+
+  // ---------------------------------------------------------------- 状态迁移
+
+  private onReady(): void {
+    const url = this.activeAttemptUrl;
+    this.clearAllTimers();
+    this.cancelProbes();
+    this.started = false;
+    this.wasReady = true;
+    this.readyAt = this.deps.now();
+    this.downSince = null;
+    this.failureCount = 0;
+    this.lastFailure = null;
+    this.hiddenAt = null;
+    this.hiddenDurationMs = 0;
+    this.tried.clear();
+    this.probeResults = [];
+    this.phase = 'idle';
+    // 自动尝试绝不提前落库：只有 ready 后才把胜者提交为持久化偏好（I1/I3）。
+    if (url) this.deps.commitRelay(url);
+    this.publish({
+      connRecovery: 'idle',
+      connRecoveryReason: null,
+      connDownSince: null,
+      connReadyAt: this.readyAt,
+      connFailureAttempts: 0,
+    });
+  }
+
+  private onConnecting(): void {
+    if (this.phase === 'grace') return; // grace 内只等；client 自身重试不改变宽限语义
+    if (!this.started) {
+      // 外部 forceReconnect / 手动刷新 / 回前台建连：接管观察，不重复 connect（A-16）。
+      this.started = true;
+      this.startedAt = this.deps.now();
+      this.absorbHiddenOutage();
+      const snap = this.deps.snapshot();
+      // 优先当前 client 目标（可能是未落库的自动尝试），其次持久化偏好/候选。
+      const active =
+        [snap.clientRelayUrl, snap.relayUrl, this.pickActive()].find((u) => normalizeRelayUrl(u)) ?? '';
+      if (!active) {
+        this.failNoCandidate();
+        return;
+      }
+      this.activeAttemptUrl = active;
+      this.phase = 'head-start';
+      this.armRecovery();
+      this.publish({ connRecovery: 'waiting', connDownSince: this.downSince });
+      this.armHeadStart(RELAY_HEAD_START_MS);
+      return;
+    }
+    // client 自身同址重试：只重排 attempt deadline，不重启探测。
+    this.armAttempt();
+  }
+
+  private onLost(): void {
+    if (this.phase === 'grace') return; // grace 内只等（A-5）
+    if (!this.started) {
+      if (!this.wasReady) return;
+      this.started = true;
+      this.startedAt = this.deps.now();
+      this.absorbHiddenOutage();
+      this.activeAttemptUrl ||= this.pickActive();
+      this.phase = 'grace';
+      this.armRecovery(); // 离开 ready 即重新武装 8s 卡；hidden 已超 8s 则立即触发
+      this.armGrace(RELAY_RECONNECT_GRACE_MS);
+      return;
+    }
+    this.clearTimer('headStart');
+    this.clearTimer('attempt');
+    // 让 client 自身 1s/2s 同址重试跑；探测并行找其它候选。
+    this.startProbes();
+  }
+
+  /** 锁屏 >8s 后回前台，真正的断链可能发生在隐藏期：
+   *  只有「回前台 8s 内发生的 state 变化」才消费 hiddenDuration（覆盖 6s probeAlive）；
+   *  超过这个窗口的正常断链不得被旧隐藏时长误判成「已经断了 8s」。 */
+  private absorbHiddenOutage(): void {
+    if (this.downSince != null) return;
+    const now = this.deps.now();
+    const withinForegroundProbe =
+      this.visibleAt != null && now - this.visibleAt <= RELAY_PROBE_ALIVE_MS + 2_000;
+    if (withinForegroundProbe && this.hiddenDurationMs >= RELAY_RECOVERY_DEADLINE_MS) {
+      this.downSince = now - this.hiddenDurationMs;
+    }
+    this.hiddenDurationMs = 0;
+  }
+
+  // ---------------------------------------------------------------- 计时器
+
+  private armHeadStart(ms: number): void {
+    this.clearTimer('headStart');
+    this.phase = 'head-start';
+    this.timers.headStart = setTimeout(() => {
+      this.timers.headStart = undefined;
+      if (this.halted()) return;
+      this.startProbes();
+    }, ms);
+  }
+
+  private startProbes(): void {
+    if (this.halted() || !this.visible || this.probing) return;
+    const snap = this.deps.snapshot();
+    this.activeAttemptUrl ||= snap.clientRelayUrl || snap.relayUrl;
+    const active = this.activeAttemptUrl;
+    const all = orderRelayCandidates(active, snap.relayCandidates);
+    const activeKey = normalizeRelayUrl(active);
+    const others = all.filter((url) => normalizeRelayUrl(url) !== activeKey);
+    // 按轮补位：先探本轮还没试过的；都试过再从头轮转。绝不永久截断第 3/4 条候选。
+    const keyed = others.map((url) => ({ url, key: normalizeRelayUrl(url) ?? url }));
+    const fresh = keyed.filter(({ key }) => !this.tried.has(key));
+    const plan = (fresh.length > 0 ? fresh : keyed).slice(0, RELAY_MAX_PROBES);
+    if (plan.length === 0) {
+      this.armAttempt(); // 单候选：只等真连接 deadline
+      return;
+    }
+    this.probing = true;
+    this.phase = 'probing';
+    this.probeResults = [];
+    const gen = ++this.probeGen;
+    const settleIfDone = (): void => {
+      if (this.probes.size > 0) return;
+      this.probing = false;
+      if (this.probeResults.every((r) => r.status !== 'reachable')) {
+        this.deps.log('probe-exhausted', {
+          reason: this.lastFailure,
+          elapsedMs: Math.max(0, this.deps.now() - this.startedAt),
+        });
+        this.armAttempt();
+      }
+    };
+    for (const { url, key } of plan) {
+      this.tried.add(key);
+      const ac = new AbortController();
+      this.probes.add(ac);
+      this.deps.probe(url, snap.hostId, ac.signal).then(
+        (result) => {
+          if (gen !== this.probeGen) return; // 迟到结果一律丢弃
+          this.probes.delete(ac);
+          if (result.status === 'cancelled') {
+            settleIfDone();
+            return;
+          }
+          this.probeResults.push(result);
+          if (result.status === 'reachable') {
+            const from = this.activeAttemptUrl;
+            this.cancelProbes();
+            this.armAttempt();
+            this.activeAttemptUrl = result.url;
+            this.phase = 'connecting';
+            if (!this.deps.applyAttempt(result.url, 'relay-rotate')) {
+              this.activeAttemptUrl = from;
+              this.onAttemptFailed('unreachable');
+              return;
+            }
+            this.deps.log('probe-win', {
+              fromHost: hostOfRelayUrl(from),
+              toHost: hostOfRelayUrl(result.url),
+              ms: result.ms,
+            });
+            return;
+          }
+          this.lastFailure = recoveryReasonOf(result.status) ?? this.lastFailure;
+          this.publish({ connRecoveryReason: this.lastFailure });
+          settleIfDone();
+        },
+        () => {
+          if (gen !== this.probeGen) return;
+          this.probes.delete(ac);
+          settleIfDone();
+        },
+      );
+    }
+    this.armAttempt();
+  }
+
+  private cancelProbes(): void {
+    this.probeGen += 1; // 迟到结果一律丢弃
+    this.probing = false;
+    for (const ac of this.probes) ac.abort();
+    this.probes.clear();
+  }
+
+  private armAttempt(): void {
+    this.clearTimer('attempt');
+    const gen = ++this.attemptGen;
+    this.timers.attempt = setTimeout(() => {
+      if (gen !== this.attemptGen || this.halted()) return;
+      this.lastFailure = 'timeout';
+      this.publish({ connRecoveryReason: 'timeout' });
+      this.deps.log('attempt-timeout', {
+        reason: 'timeout',
+        elapsedMs: Math.max(0, this.deps.now() - this.startedAt),
+      });
+      this.scheduleRound();
+    }, RELAY_ATTEMPT_DEADLINE_MS);
+  }
+
+  private armGrace(ms: number): void {
+    this.clearTimer('grace');
+    this.timers.grace = setTimeout(() => {
+      this.timers.grace = undefined;
+      if (this.halted()) return;
+      const active = (this.activeAttemptUrl ||= this.pickActive());
+      if (!active) {
+        this.failNoCandidate();
+        return;
+      }
+      this.started = true;
+      this.startedAt = this.deps.now();
+      this.phase = 'connecting';
+      // 刷新当前腿：同址也必须真重开（client 可能停在 connecting/authenticating 忙态）。
+      this.deps.applyAttempt(active, 'relay-rotate', true);
+      this.armAttempt();
+      this.startProbes();
+    }, ms);
+  }
+
+  private scheduleRound(): void {
+    this.clearTimer('round');
+    const delay = RELAY_ROUND_BACKOFF_MS[Math.min(this.failureCount, RELAY_ROUND_BACKOFF_MS.length - 1)];
+    this.failureCount += 1;
+    this.phase = 'recovering';
+    this.timers.round = setTimeout(() => {
+      this.timers.round = undefined;
+      if (this.halted()) return;
+      const active = (this.activeAttemptUrl ||= this.pickActive());
+      if (!active) {
+        this.failNoCandidate();
+        return;
+      }
+      this.started = true;
+      this.startedAt = this.deps.now();
+      // 退避轮重开：同址忙态（尤其 auth 悬挂）必须强制重建，否则每轮只是重排计时器。
+      if (!this.deps.applyAttempt(active, 'connect-timeout', true)) {
+        this.onAttemptFailed('unreachable');
+        return;
+      }
+      this.armAttempt();
+      this.startProbes();
+    }, delay);
+  }
+
+  private armRecovery(): void {
+    this.downSince ??= this.deps.now();
+    this.clearTimer('recovery');
+    const remain = Math.max(0, RELAY_RECOVERY_DEADLINE_MS - (this.deps.now() - this.downSince));
+    this.timers.recovery = setTimeout(() => {
+      this.timers.recovery = undefined;
+      if (this.halted()) return;
+      // 8s 只负责出卡，**不取消**在途 attempt/probe（B-7）；成功即由 onReady 清掉。
+      this.publish({
+        connRecovery: 'failed',
+        connRecoveryReason: this.lastFailure,
+        connDownSince: this.downSince,
+        connFailureAttempts: this.failureCount,
+      });
+      this.deps.log('recovery-card', {
+        reason: this.lastFailure,
+        elapsedMs: Math.max(0, this.deps.now() - this.downSince!),
+      });
+    }, remain);
+  }
+
+  private onAttemptFailed(reason: ConnRecoveryReason): void {
+    this.lastFailure = reason ?? 'unreachable';
+    this.publish({ connRecoveryReason: this.lastFailure });
+    this.scheduleRound();
+  }
+
+  private failNoCandidate(): void {
+    // E3：候选为空/全非法 → 不连接，直接给恢复卡（「重新配对」是出口）。
+    this.cancelProbes();
+    this.clearAllTimers();
+    this.started = false;
+    this.phase = 'recovering';
+    this.downSince ??= this.deps.now();
+    this.lastFailure = 'unreachable';
+    this.publish({
+      connRecovery: 'failed',
+      connRecoveryReason: 'unreachable',
+      connDownSince: this.downSince,
+      connFailureAttempts: this.failureCount,
+    });
+    this.deps.log('invalid-candidates', { reason: 'unreachable' });
+  }
+
+  private onVisibility(visible: boolean): void {
+    const now = this.deps.now();
+    this.visible = visible;
+    if (!visible) {
+      // 隐藏页取消探测、清掉会「自行起跑」的计时器；recovery 计时保留（E16）。
+      this.hiddenAt = now;
+      this.visibleAt = null;
+      this.cancelProbes();
+      this.clearTimer('headStart');
+      this.clearTimer('attempt');
+      this.clearTimer('grace');
+      this.clearTimer('round');
+      this.started &&= this.deps.snapshot().connState === 'ready';
+      return;
+    }
+    this.hiddenDurationMs = this.hiddenAt != null ? Math.max(0, now - this.hiddenAt) : 0;
+    this.hiddenAt = null;
+    this.visibleAt = now;
+    this.onForeground();
+  }
+
+  // ---------------------------------------------------------------- 小工具
+
+  /** 已停表 / 已就绪：所有计时器回调的统一早退闸（stop 后 armed=false）。 */
+  private halted(): boolean {
+    return !this.armed || this.deps.snapshot().connState === 'ready';
+  }
+
+  private hasCredentials(): boolean {
+    const s = this.deps.snapshot();
+    return [s.hostId, s.deviceToken].every(Boolean);
+  }
+
+  private pickActive(): string {
+    const s = this.deps.snapshot();
+    // 当前 client 目标（可能是未落库的自动尝试）优先，其次持久化偏好，最后候选首位。
+    return [s.clientRelayUrl, s.relayUrl, ...orderRelayCandidates('', s.relayCandidates)].find((u) =>
+      normalizeRelayUrl(u),
+    ) ?? '';
+  }
+
+  private publish(patch: RelayFailoverPatch): void {
+    this.deps.publish(patch);
+  }
+
+  private clearTimer(name: RelayTimerKey): void {
+    const timer = this.timers[name];
+    if (timer !== undefined) clearTimeout(timer);
+    this.timers[name] = undefined;
+  }
+
+  private clearAllTimers(): void {
+    for (const key of ['headStart', 'attempt', 'recovery', 'grace', 'round'] as const) {
+      this.clearTimer(key);
+    }
+  }
+}
+
+export function createRelayFailover(deps: RelayFailoverDeps): RelayFailover {
+  return new RelayFailover(deps);
+}
+
+// ---------------------------------------------------------------- 端点所有权（自动尝试 vs 手动）
+
+/** 自动尝试只改 client 目标，绝不写 store.relayUrl（I1/I3）；返回 false = 地址不可尝试。
+ *
+ *  `force` 的判据不是「client 忙不忙」，而是「这次尝试还有没有预算 / 是不是用户主动重试」：
+ *  · `force=false`（首连 `start('cold')`、探测胜者换腿）：同址且 client 已在
+ *    connecting/authenticating/ready 时早退，避免重复 connect 把健康在途连接打掉；
+ *  · `force=true`（retryNow / 3.5s grace 到点 / 12s attempt 到点 / 退避轮重开）：
+ *    同址也走 configure + forceReconnect —— 方案 F5 的「auth 悬挂由 12s attempt deadline
+ *    + forceReconnect 收口」与 E12「点重试 → 重新尝试」都依赖它；早退会让「重试」只剩
+ *    UI 动作（卡片藏 8s 再复现），网络层零动作。
+ *  `ready` 是唯一例外：健康连接绝不由自动路径打掉（手动换腿走 switchRelay）。 */
+function applyRelayAttempt(url: string, cause: ReconnectCause, force = false): boolean {
+  const s = useRemoteStore.getState();
+  if (![s.hostId, s.deviceToken].every(Boolean)) return false;
+  const normalized = normalizeRelayUrl(url);
+  if (!normalized) return false;
+  const sameClient = normalized === normalizeRelayUrl(client.relayUrl);
+  if (sameClient && CLIENT_BUSY_STATES.includes(client.state)) {
+    // ready：健康连接绝不由自动路径打掉（手动换腿走 switchRelay，同址 no-op 同口径）。
+    // connecting/authenticating：只有 force 才重建 —— 否则首连/探测期会重复 connect，
+    // 把正在认证的连接打掉。
+    if (client.state === 'ready' || !force) return true;
+  }
+  client.configure(url, s.hostId, s.deviceToken, s.deviceId);
+  client.forceReconnect(cause); // 摘 handler 后 close，不闪 disconnected（契约 33）
+  return true;
+}
+
+/** ready 后才提交：把胜者写回持久化偏好，并把它并入候选首位（原始串语义不变）。 */
+function commitRelaySuccess(url: string): void {
+  const s = useRemoteStore.getState();
+  const merged = [...new Set([url, ...s.relayCandidates].filter(Boolean))];
+  const unchanged = [
+    s.relayUrl === url,
+    merged.length === s.relayCandidates.length,
+    merged.every((u, i) => u === s.relayCandidates[i]),
+  ].every(Boolean);
+  if (unchanged) return;
+  useRemoteStore.setState({ relayUrl: url, relayCandidates: merged });
+}
+
+let failover: RelayFailover | null = null;
+
+/** 隐藏页不探测的唯一信号源（不新增第二套三通道监听，见契约 18/§6 第 25 条）。 */
+function subscribeRelayVisibility(cb: (visible: boolean) => void): () => void {
+  const onVisibilityChange = (): void => cb(document.visibilityState === 'visible');
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  return () => document.removeEventListener('visibilitychange', onVisibilityChange);
 }
 
 // ---------------------------------------------------------------- 客户端接线（模块级，一次性）
@@ -2008,12 +2803,40 @@ function ensureClientWiring(): void {
     client.onRefresh(() => scheduleAutoRefreshAll('auth-ok'));
     client.onReplaced(() => useRemoteStore.setState({ replacedNotice: true }));
     client.onRevoked(() => {
+      // 先 stop 再清 token/跳 #pair：撤销是权威结论，supervisor 不得换腿/探测（E15/I11）。
+      failover?.stop();
       useRemoteStore.setState({ deviceToken: '', deviceId: '' });
       location.hash = '#pair';
     });
     client.onEvent((method, params) => useRemoteStore.getState().handleEvent(method, params));
+    // store 层唯一决策者：状态机只经 deps 触达 client/store，便于 fake deps 单测（§5.3）。
+    failover = createRelayFailover({
+      snapshot: () => {
+        const st = useRemoteStore.getState();
+        return {
+          relayUrl: st.relayUrl,
+          clientRelayUrl: client.relayUrl, // 必须：自动尝试可能未落库
+          relayCandidates: st.relayCandidates,
+          hostId: st.hostId,
+          deviceToken: st.deviceToken,
+          deviceId: st.deviceId,
+          connState: st.connState,
+        };
+      },
+      applyAttempt: applyRelayAttempt,
+      probe: (url, hostId, signal) => probeRelayReachability(url, hostId, { signal }),
+      onState: (cb) => client.onState(cb),
+      subscribeVisibility: subscribeRelayVisibility,
+      publish: (patch) => useRemoteStore.setState(patch),
+      commitRelay: commitRelaySuccess,
+      now: () => Date.now(),
+      // 只记 host/枚举/耗时：mlog 没有按 key 打码，完整 URL/query/token/hostId 绝不入参。
+      log: (event, data) => mlog.warn('relay.failover', event, data),
+    });
     const onForeground = (): void => {
       client.ensureForegroundConnection();
+      // 锁屏/切后台期间 supervisor 的计时器可能停摆：回前台按墙钟重算并接管（E8/E9）。
+      failover?.onForeground();
       // 锁屏/切后台期间定时器停摆、事件推送可能已错过：回前台立即补一次
       // 赛马投影，避免 RacePage 停在「不存在或尚未同步」空态。
       void useRemoteStore.getState().refreshRaces();
@@ -2022,10 +2845,35 @@ function ensureClientWiring(): void {
     subscribeForeground(onForeground);
   }
   const s = useRemoteStore.getState();
-  if (s.relayUrl && s.hostId && s.deviceToken && !client.isConnected()) {
-    client.configure(s.relayUrl, s.hostId, s.deviceToken, s.deviceId);
-    client.connect();
+  if (![s.relayUrl, s.hostId, s.deviceToken].every(Boolean)) return;
+  if (client.state === 'ready') {
+    // 冷启动时连接可能已在接线前就绪：只记 wasReady（让后续掉线进 grace），不重连。
+    useRemoteStore.setState({ connReadyAt: Date.now(), connRecovery: 'idle', connDownSince: null });
+    failover?.onState('ready');
+    return;
   }
+  // 持久化偏好非法（E22）→ 退到候选首个合法项；全非法则出卡（E3）。
+  const preferred = [s.relayUrl, ...orderRelayCandidates('', s.relayCandidates)].find((u) =>
+    normalizeRelayUrl(u),
+  );
+  if (!preferred) {
+    // E3/E22：候选为空或全非法 → 不把坏地址喂给 new WebSocket，直接给恢复卡。
+    useRemoteStore.setState({
+      connRecovery: 'failed',
+      connRecoveryReason: 'unreachable',
+      connDownSince: Date.now(),
+      connFailureAttempts: 0,
+    });
+    return;
+  }
+  // 只有 supervisor 没在跑时才写 client 目标：自动换腿期间 client.relayUrl 是「正在
+  // 尝试的腿」，这里若按 store 偏好重配会把在途 attempt 拽回 last-good（A-13/§2.8）。
+  if (!failover?.isRunning()) {
+    client.configure(preferred, s.hostId, s.deviceToken, s.deviceId);
+  }
+  // 内部 applyAttempt + forceReconnect；不重复 client.connect()（A-13/§5.2）。
+  if (failover) failover.start('cold');
+  else client.connect();
 }
 
 // persist 水合完成：置位标记并立即按凭据引导连接（微任务时序下先于 React effect）。

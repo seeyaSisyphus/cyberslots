@@ -125,11 +125,12 @@ node scripts/probe-relay-health.mjs 2026-09-26 60   # 只看最近 60 分钟
 
 ## 6. 明确不做与已知边界
 
-1. **不做手机端自动选路**（用户明确裁决「就按用户手动选的端点」）—— 曾实现完整的候选地址健康台账 + 自动轮换/择优，**已按用户决定删除**（含测试）；端点只认用户在服务器选择里手动选定的那一个。保留的只有「后台 ping 失败不重连」这条降级守卫（射频休眠期 ping 失败是常态，回前台由短超时探活统一收口）。
+1. **不做持续择优 / 周期轮换**（用户裁决「就按用户手动选的端点」）—— 曾实现完整的候选地址健康台账 + 自动轮换/择优，**已按用户决定删除**（含测试）。2026-10-26 起补回的是**失败触发的故障切换**（见 §9）：只有当前腿真的连不上 / 掉线超宽限才会去探测其它候选，且**成功后粘住**；不存在「按 RTT 周期性重排」「后台常驻择优」这类行为，健康连接绝不由自动路径打掉。端点归属仍是用户在服务器选择里手动选定的那一个，自动换腿只在 ready 后才把胜者写回偏好。
 2. **`worktree.pendingSummary` 不加缓存**（见 §5，实测是真实 git 工作）。
 3. **中继 `JSON.parse`（路由用）对 4MiB 帧仍是停顿来源之一**：真要根治得把 `conn` 路由搬进二进制头（同 screencast 的信封），属三端协议改动，未做。
 4. **`snapshot()` 整树哈希未改**（见 §5 残留）。
 5. **`RELAY_DEFLATE_LEVEL` 的收益只能在 VPS 级 CPU 上量**：本机（快机器）实测档位无差别，故默认值保持 6。
+6. **手机端不做本地缓存兜底**（2026-10-26 用户裁决）—— 曾评估「首次成功连接后缓存 `statusView` / 会话列表，网络故障时先读缓存进主界面」，明确否决：PWA 的核心价值是实时连接，缓存会让用户看到旧列表却发不出消息、把「连不上」误判成「连上了」，制造更贵的二次困惑。恢复卡只提供「重试 / 切换服务器 / 重新配对」三条真实出口。
 
 ## 7. 验证
 
@@ -146,5 +147,64 @@ node scripts/probe-relay-health.mjs 2026-09-26 60   # 只看最近 60 分钟
 - **§4.53（手机 PWA 远程控制）**：`device.report` / `listChanged` 消费 / 重连原因都在该模块的协议面内。
 - **§4.51 / §4.223（影子 git）**：本文 §5 的路径限定与 04-51（内容口径）、04-223（容量闸门）**同一方法簇**（`diffStat`）的三次连续收口 —— 04-51 解决「内容没变的别算」、04-223 解决「规模爆炸别拍」、本条解决「只问几个文件就别扫全树」。
 - **记忆**：`relay-stability-diagnosis-method`（三步分账法）、`relay-health-probe-and-logs`（探针口径）、`shadow-git-cold-index-cost`（冷索引全量哈希）、`relay-drop-fakeip-dns-root-cause`（DNS 根因）。
+
+## 9. 手机端中继故障自动切换与首屏连接恢复（2026-10-26）
+
+### 9.1 用户诉求与判据
+
+用户问「手机 pwa 如果 vps 的中继挂了，pwa 就卡在 logo 页进不去了？该怎么设计」。确认现象：**完全卡死在 Logo 页**（品牌大标 + loading 文字，无任何其它信息），且**仅 VPS 中继挂掉、局域网中继仍可用**。
+
+**判据结论：功能设计遗漏**（非纯 bug）—— 连接生命周期只规划了「单 socket + 同址退避」，候选地址列表只喂 UI 选择器、从不进连接层，首屏只有成功门没有失败态。三者叠加的结果就是：VPS 挂掉时浏览器在指数退避里无限循环，而 UI 既没有任何失败出口、也没有可切换的目标，于是「永久 BrandHero」。
+
+方案经用户裁决取「**并行探测 + 分层加载**」，并明确**否决本地缓存兜底**（理由见 §6 第 6 条）。
+
+### 9.2 探测层（`mobile/src/rpc/client.ts`）
+
+- **地址校验/规范化 `normalizeRelayUrl`** —— `http→ws` / `https→wss`，其它 scheme 一律非法（浏览器 `new WebSocket` 会同步抛）；https 页面拒绝 `ws:`（混合内容提前判死，绝不把坏地址喂给 `new WebSocket`）；**保留 query**（桌面 `relayLeg` 靠它区分链路，清掉会连错端点）；只清 hash；根路径的尾斜杠归一（其余路径原样，尾斜杠有语义）。
+- **候选排序 `orderRelayCandidates`** —— 校验 / 归一化去重 / 活跃地址恒第一；非法与混合内容候选被丢弃，绝不进入 `new WebSocket`；`max` 只用于探测调度、不截断活跃地址。
+- **可达性探测 `probeRelayReachability`** —— 走**无凭据 raw WebSocket**（`role=client&id=hostId`），**绝不发 auth / token / 任何 RPC 帧**；open 后稳定 `RELAY_PROBE_STABILITY_MS`（150ms）才判 reachable（避开「relay open 后立刻 4004」）；close code 分类出 `host-offline` / `capacity` / `timeout` / `protocol` / `unreachable` / `invalid`；超时 / `AbortSignal` / 构造抛全部收口，**所有路径都清 timer + 关 socket** —— 探测连接在 relay 侧只是短暂 client，不能留着占名额（relay 单 host 8 client）。
+- **时序常数（单一真源）** —— `RELAY_PROBE_TIMEOUT_MS=6500` / `RELAY_PROBE_STABILITY_MS=150` / `RELAY_ATTEMPT_DEADLINE_MS=12000` / `RELAY_RECOVERY_DEADLINE_MS=8000` / `RELAY_RECONNECT_GRACE_MS=3500` / `RELAY_PROBE_ALIVE_MS=6000` / `RELAY_HEAD_START_MS=400` / `RELAY_MANUAL_HEAD_START_MS=1500` / `RELAY_MAX_PROBES=2` / `RELAY_ROUND_BACKOFF_MS=[1s,2s,4s,8s,16s,30s]`。
+
+### 9.3 监督器与状态纪律（`mobile/src/store/remoteStore.ts`）
+
+`RelayFailover` 是 store 层**唯一决策者**：纯内存、无 React、无 socket，所有副作用经 `RelayFailoverDeps` 注入，故状态机可在单测里用 fake deps 精确驱动（不 mock 全局、不需要真 WebSocket）。内部相位 `idle / head-start / probing / connecting / grace / recovering / stopped` 只用于诊断与测试，UI 只读 `connRecovery` 三态。
+
+- **冷启动** —— 先让当前腿真连接 `RELAY_HEAD_START_MS`（400ms；手动选定的腿 1.5s），未 ready 才并行探测**非活跃**候选、**最多 2 条**；胜者才让唯一 `RpcClient` 去认证。
+- **已连接后掉线** —— 先给 `RELAY_RECONNECT_GRACE_MS`（3.5s）自愈宽限，覆盖 client 自身 1s / 2s 两次同址重试；宽限到点才探测换腿。**成功后粘住，不因旧腿恢复而横跳**。
+- **两个预算彻底解耦** —— `RELAY_RECOVERY_DEADLINE_MS`（8s）**只负责出恢复卡、不杀在途连接**（契约 214 实测合法握手可达 5.3s）；`RELAY_ATTEMPT_DEADLINE_MS`（12s）才是单地址网络预算。
+- **多轮轮转补探** —— `tried` 集合跨轮累积，第 3 / 4 条候选不会被永久截断；一轮耗尽按 `RELAY_ROUND_BACKOFF_MS` 退避重开（环境恢复能自动连上）。
+- **隐藏页不发起新尝试** —— 后台不探测；`visibilitychange` 回前台由 `start('resume')` 起跑。
+- **世代号纪律** —— 每个回调捕获 `attemptGen` / `probeGen`，迟到回调直接 return；ready / stop / retry / manualSwitch 必须清对应 timer；探测走 `AbortController`。
+- **端点所有权** —— 持久化 `relayUrl` 只表示「用户偏好 / 上次成功」；**自动尝试绝不写 store**，只有 ready 后的 `commitRelaySuccess` 才提交（把胜者写回偏好并并入候选首位）；手动 `switchRelay` 是**唯一「立即落库」入口**；新增字段全部纯内存，persist 仍是 10 键。
+- **`applyRelayAttempt(url, cause, force)`** —— `force` 的判据不是「client 忙不忙」，而是「这次尝试还有没有预算 / 是不是用户主动重试」：首连与探测胜者 `force=false`（同址且 client 在 connecting / authenticating / ready 时早退，避免重复 connect 打掉健康在途连接）；`retryNow` / grace 到点 / 12s 到点 / 退避轮重开 `force=true`（同址也走 `configure + forceReconnect`，否则「重试」只剩 UI 动作）。`ready` 是唯一例外 —— 健康连接绝不由自动路径打掉。
+
+### 9.4 首屏分层与恢复卡（`ConnectionRecoveryCard.tsx` / `HomePage.tsx` / `App.tsx`）
+
+同文件收口三件套（契约 202：不新增 `HomeConnectState.tsx` / `connRecovery.ts`）：
+
+| 组件 | 承载面 | 判定 |
+| :--- | :--- | :--- |
+| `ConnectionRecoveryCard` | 纯 props 表现层（connect / sync 两变体） | 不读 store、不发 RPC，动作由调用方注入 |
+| `HomeConnectState` | 首页 `!sessionsLoaded` 分支 | ① ready + 未加载 + 锚点已过 8s → sync 卡；② 未 ready + 监督器判 failed → connect 卡；③ 其它 → 等待态 |
+| `ConnectRecoveryOverlay` | `session` / `archive` / `race` 深链冷启动 | App 级 `createPortal` 到 body；`home` / `pair` 不渲染 |
+
+- **恢复卡三条出口** —— 「重试 / 切换服务器 / 重新配对」；出现时 Header / Tab / 底栏仍可用（卡片不是整页锁死）。
+- **`sessionsLoaded` 门（最关键的不变式）** —— 覆盖层与内联卡在 `sessionsLoaded === true` 时**永不整页出卡**。否则已连上并加载完的会话 / 归档页会在断网 >8s 时被整页盖住（`SessionPage` 只在 `!listLoaded` 才显示等待态，已加载内容本可离线阅读，iOS PWA 又无硬件返回键）。
+- **sync 变体是 UI 派生** —— 以 `connReadyAt` 为锚点等 `SYNC_STALL_DEADLINE_MS`（8s），只影响渲染、不写 store 相位。
+- **回前台刷新加 ready 守卫（`HomePage.tsx`）** —— 未 ready 时整轮 `refreshAll` 只会在黑洞里耗满超时，还可能把正在认证的连接打掉（桌面未认证业务帧累计 4001 后关连接）。
+- **视觉纪律** —— 卡片是内嵌滚动容器（`overflowY: auto`），按契约 357 挂 `scroll-quiet`（触屏无 hover，吃全局 12% 墨色滑块会常驻显形）；`maxHeight: min(60vh, 320px)` 不撑破首页 `justify-center` 滚动容器。
+
+### 9.5 公共件收口与文案
+
+- `getRelayCandidates` 唯一真源迁到 `rpc/client`（契约 202），`ServerSelectSheet` 只做纯 re-export，行为与迁移前逐字一致；探测与排序复用同一份实现。
+- 新增 12 个恢复文案键（`connWaitingDesktop` / `connSyncingSessions` / `connRecoveryTitle` / `connRecoveryHintUnreachable` / `connRecoveryHintHostOffline` / `connRecoveryHintCapacity` / `connRecoverySwitch` / `connRecoveryNoCandidates` / `connRecoveryRepair` / `connSyncFailedTitle` / `connSyncFailedHint` / `connSyncRetry`），中 / 英 / `types.ts` 三处齐备（契约 206）。
+
+### 9.6 验证
+
+- **单测** —— 新增 4 文件 **93 例全绿**：`mobile/src/rpc/client.relayFailover.test.ts`（URL 校验 / 候选排序 / 无凭据探测 / 稳定判定 / close code 分类）、`mobile/src/store/remoteStore.relayFailover.test.ts`（冷启动 Head Start、grace 换腿、8s 出卡不杀连接、12s 预算、force 重试、轮转补探、隐藏页不起跑、ready 后提交）、`mobile/src/components/ConnectionRecoveryCard.test.tsx`、`mobile/src/pages/HomePage.relayFailover.test.tsx`。
+- **回归锚点** —— 既有 14 文件 67 例全绿。
+- **静态** —— `npm run typecheck:mobile` exit 0；`verify:artifacts` / `hooks-guard` / `check-reuse` / `arch-budget` 通过（HomePage 503 < baseline 504、remoteStore 390 / 400）。
+- **未跑全量**（契约 417）。
+- **待用户实测** —— ① 桌面开局域网中继、手机活跃地址为 VPS 时停 VPS，杀 PWA 后台后从图标冷启动应 ≤8s 自动进首页、全程不点连接胶囊；② VPS + 局域网全停时冷启动应 8–10s 出恢复卡，Header / Tab / 底栏仍可用；③ 已连接后杀当前腿应约 3.5s 后自动切到另一条可用链路，旧腿恢复后不自动切回；④ 锁屏 1 分钟回前台、通知深链冷启动、英文 / 小屏 / 横屏卡片裁切各验证一次。
 
 > [← 返回总览](../index.md)

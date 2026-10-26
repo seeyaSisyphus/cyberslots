@@ -12,15 +12,13 @@ import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { getRelayCandidates } from '../rpc/client';
 import { Sheet } from './Sheet';
 
-/** 规范化并去重候选服务器列表 */
-export function getRelayCandidates(relayUrl: string, relayCandidates?: string[]): string[] {
-  const list = [relayUrl, ...(relayCandidates || [])]
-    .map((u) => (typeof u === 'string' ? u.trim() : ''))
-    .filter((u) => u.length > 0);
-  return Array.from(new Set(list));
-}
+/** 规范化并去重候选服务器列表。
+ *  唯一真源在 `rpc/client`（契约 202：公共件收口，不留第二份定义）——
+ *  这里只做纯 re-export，行为与迁移前逐字一致；探测/排序也复用同一个函数。 */
+export { getRelayCandidates };
 
 export interface ServerSelectSheetProps {
   open: boolean;

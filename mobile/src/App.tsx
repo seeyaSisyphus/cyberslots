@@ -13,6 +13,7 @@ import { mark } from './log/bootTrace';
 import { BrandHero } from './components/BrandHero';
 import { ConnIndicator } from './components/ConnIndicator';
 import { DeviceOverloadIndicator } from './components/DeviceOverloadIndicator';
+import { ConnectRecoveryOverlay } from './components/ConnectionRecoveryCard';
 import HomePage from './pages/HomePage';
 import { HomeMoreMenu } from './components/HomeMoreMenu';
 import CronSheet from './components/CronSheet';
@@ -87,6 +88,7 @@ export default function App(): JSX.Element {
   const hydrated = useRemoteStore((s) => s.hydrated);
   const relayUrl = useRemoteStore((s) => s.relayUrl);
   const hostId = useRemoteStore((s) => s.hostId);
+  const connRecovery = useRemoteStore((s) => s.connRecovery);
   const toast = useRemoteStore((s) => s.toast);
   const settings = useRemoteStore((s) => s.settings);
   const effectiveTheme = useThemeStore((s) => s.effectiveTheme);
@@ -183,6 +185,14 @@ export default function App(): JSX.Element {
           {body}
         </Suspense>
       </div>
+
+      {/* 深链恢复门（E18）：session/archive/race 冷启动在 8s 未连上时用 App 级覆盖层
+          兜住「永久等待」；不改路由，恢复后随 connRecovery 离开 failed 自动消失。
+          home/pair 路由不渲染（首页有自己的内联 HomeConnectState）。
+          数据门在覆盖层内部：`sessionsLoaded===true` 时它自己返回 null（方案 §2.7 不变式
+          「已同步过永不出卡」），故已加载的会话/归档页不会被整页盖住。 */}
+      {(route.page === 'session' || route.page === 'archive' || route.page === 'race') &&
+        connRecovery === 'failed' && <ConnectRecoveryOverlay />}
 
       {/* 底部导航（仅 home；会话页返回键即导航）—— navbar-in/out 滑入滑出；
           纯毛玻璃底栏，不画顶部分隔线（冷启动时会被看成多余横线） */}

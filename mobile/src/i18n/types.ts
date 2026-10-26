@@ -19,6 +19,19 @@ export interface MobileTranslations {
   fullLoadRttHint: string;
   relayActiveBadge: string;
   relaySwitchDone: string;
+  // 中继故障恢复（方案 §5.6；12 键均无占位符，复用 retry/unpairBtn/unpairConfirm/close/cancel）
+  connWaitingDesktop: string;
+  connSyncingSessions: string;
+  connRecoveryTitle: string;
+  connRecoveryHintUnreachable: string;
+  connRecoveryHintHostOffline: string;
+  connRecoveryHintCapacity: string;
+  connRecoverySwitch: string;
+  connRecoveryNoCandidates: string;
+  connRecoveryRepair: string;
+  connSyncFailedTitle: string;
+  connSyncFailedHint: string;
+  connSyncRetry: string;
 
   // Home Page
   tabSessions: string;
