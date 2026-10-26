@@ -53,7 +53,7 @@ describe('SettingEffectToast 按引擎文案', () => {
     expect(text).not.toContain(zh.settingEffectPermCodex);
   });
 
-  it('七引擎各显其文案，且互不串台', () => {
+  it('八引擎各显其文案，且互不串台', () => {
     const expected: Array<[EngineId, string]> = [
       ['codex', zh.settingEffectPermCodex],
       ['opencode', zh.settingEffectPermOpencode],
@@ -62,6 +62,7 @@ describe('SettingEffectToast 按引擎文案', () => {
       ['omp', zh.settingEffectPermOmp],
       ['antigravity', zh.settingEffectPermAgy],
       ['dsh', zh.settingEffectPermDsh],
+      ['pi', zh.settingEffectPermPi],
     ];
     for (const [engine, copy] of expected) {
       const text = renderPermissionToast(engine);
@@ -99,8 +100,9 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     return container.textContent ?? '';
   }
 
-  it('★ 热切引擎（claude / omp / kimi）显示「已热切」文案', () => {
-    for (const engine of ['claude', 'omp', 'kimi'] as const) {
+  it('★ 热切引擎（claude / omp / kimi / pi）显示「已热切」文案', () => {
+    // pi 1.4.0 的 set_model 是会话级热切（不重启、下一回合即生效），与 claude/omp/kimi 同组。
+    for (const engine of ['claude', 'omp', 'kimi', 'pi'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelHot);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelNextTurn);
     }
@@ -122,7 +124,7 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     const fs = await import('node:fs');
     const src = fs.readFileSync('src/renderer/src/components/SettingEffectToast.tsx', 'utf8');
     expect(src).toContain('modelSwitchIsHot');
-    expect(src).not.toMatch(/engine\s*===\s*'(claude|omp|kimi|codex|opencode|antigravity|dsh)'/);
+    expect(src).not.toMatch(/engine\s*===\s*'(claude|omp|kimi|pi|codex|opencode|antigravity|dsh)'/);
   });
 });
 
