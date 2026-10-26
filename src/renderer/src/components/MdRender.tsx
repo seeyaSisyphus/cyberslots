@@ -23,6 +23,7 @@ import { useMemo } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 
 import { normalizeMarkdownForRender, setMdFenceObserver, type MdFenceEvent } from '@shared/mdFence';
+import { stripThinkTagResidue } from '@shared/thinkTagResidue';
 
 import { defaultRehypePlugins, defaultRemarkPlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
@@ -89,7 +90,7 @@ export function MdRender({
   // 对象时 text 是原始字符串、Object.is 按值相等 → 命中缓存，ReactMarkdown 不重跑。
   // ⚠️ 依赖里绝不能放每次新建的对象（sessionId/messageId 是原始值，安全）。
   const source = useMemo(
-    () => normalizeMarkdownForRender(text, { sessionId, messageId }),
+    () => normalizeMarkdownForRender(stripThinkTagResidue(text), { sessionId, messageId }),
     [text, sessionId, messageId],
   );
 

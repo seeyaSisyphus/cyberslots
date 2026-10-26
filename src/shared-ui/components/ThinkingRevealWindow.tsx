@@ -15,15 +15,19 @@
  *  - 流式 `max-h-[120px]` / 终态 `max-h-72`；
  *  - 顶部遮罩只在 `scrollTop > 2`（顶部确有被卷入的行）时挂 `BODY_TOP_FADE_MASK`；
  *    遮罩常量必须从 `@shared/fadeMasks` 取，禁止在共享层再写字面量（同源契约）；
- *  - 流式中写入后自动贴底；渲染 `text.trimEnd()`（尾随空白不进入视窗）。
+ *  - 流式中写入后自动贴底；渲染 `text.trimEnd()`（尾随空白不进入视窗）；
+ *  - 渲染前先过 `stripThinkTagResidue`（`@shared/thinkTagResidue`，双端唯一真源）：
+ *    只摘「整行只有 `<think>` / `</think>`」的引擎残片行，围栏代码块内与行内引用
+ *    原样保留 —— 引擎分流器漏出的标签不该占满思考视窗。
  *
  * 端内差异只经 props 注入（契约 455：共享层不持有端内 i18n / 主题类名决定权）：
  * `tone`（ink-soft 思考块 / ink-faint 推理正文）、`textClassName`（13px / 12.5px）、
  * `className`（外层附加类名）。
  */
-import { useEffect, useRef, useState, type UIEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type UIEvent } from 'react';
 
 import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { stripThinkTagResidue } from '@shared/thinkTagResidue';
 
 /** 正文墨色：思考块正文 `ink-soft`；活动窗/组内展开的推理正文 `ink-faint`。 */
 export type ThinkingRevealTone = 'ink-soft' | 'ink-faint';
@@ -51,6 +55,10 @@ export function ThinkingRevealWindow({
   const ref = useRef<HTMLDivElement>(null);
   const [hasScrolledTop, setHasScrolledTop] = useState(false);
 
+  // 引擎分流残片（整行只有 `<think>` / `</think>`）先摘掉再渲染；
+  // 无残片时 `stripThinkTagResidue` 返回入参引用，memo 命中不重算。
+  const body = useMemo(() => stripThinkTagResidue(text).trimEnd(), [text]);
+
   // 流式中新增内容自动贴底（no-scrollbar 隐藏滚动条，仍可正常滚动）；顶部遮罩仅在
   // 顶部确有被卷入的行时启用，避免首行未溢出时被提前淡化。
   useEffect(() => {
@@ -59,7 +67,7 @@ export function ThinkingRevealWindow({
       if (streaming) el.scrollTop = el.scrollHeight;
       setHasScrolledTop(el.scrollTop > 2);
     }
-  }, [text, streaming]);
+  }, [body, streaming]);
 
   const handleScroll = (e: UIEvent<HTMLDivElement>): void => {
     const scrolled = e.currentTarget.scrollTop > 2;
@@ -83,7 +91,7 @@ export function ThinkingRevealWindow({
           maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
         }}
       >
-        {text.trimEnd()}
+        {body}
       </div>
     </div>
   );

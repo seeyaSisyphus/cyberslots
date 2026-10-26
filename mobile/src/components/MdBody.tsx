@@ -14,6 +14,7 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 
 import { looksLikeFilePath } from '@shared/fileChips';
 import { normalizeMarkdownForRender, setMdFenceObserver, type MdFenceEvent } from '@shared/mdFence';
+import { stripThinkTagResidue } from '@shared/thinkTagResidue';
 
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
 import { MobileMdLink } from './MobileMdLink';
@@ -174,8 +175,10 @@ export function MdShell({
 }): JSX.Element {
   // 归一按 text 缓存：流式增量时 text 变 → 重算；refetch 用同值字符串替换消息对象时
   // text 是原始字符串、Object.is 按值相等 → 命中缓存，ReactMarkdown 不重跑。
+  // 引擎内联思考标签的残片行（整行只有 `<think>` / `</think>`）先摘掉，
+  // 围栏代码块内与行内引用原样保留（`@shared/thinkTagResidue` 双端唯一真源）。
   const source = useMemo(
-    () => normalizeMarkdownForRender(text, { sessionId, messageId }),
+    () => normalizeMarkdownForRender(stripThinkTagResidue(text), { sessionId, messageId }),
     [text, sessionId, messageId],
   );
 
