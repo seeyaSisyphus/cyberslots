@@ -23,12 +23,15 @@ export function EngineCliUpdateDialog({
   open,
   info,
   from,
+  confirmLabel,
   onConfirm,
   onCancel,
 }: {
   open: boolean;
   info: EngineCliVersionInfo | undefined;
   from: string | undefined;
+  /** 确认键文案（从失败卡「继续下载」进入时复用同一文案）。 */
+  confirmLabel?: string;
   onConfirm: (engine: EngineId) => void;
   onCancel: () => void;
 }): JSX.Element | null {
@@ -108,16 +111,20 @@ export function EngineCliUpdateDialog({
             ))}
           </div>
 
-          <p className="mb-4 text-[11.5px] leading-5 text-ink-soft">
+          <p className={`text-[11.5px] leading-5 text-ink-soft ${target.resumable ? 'mb-1' : 'mb-4'}`}>
             {isSelf ? t('cliDialogWarningSelf') : t('cliDialogWarning')}
           </p>
+          {/* 可续传形态：明确告诉用户「中断不用从零开始」，否则慢网下没人敢点。 */}
+          {target.resumable && (
+            <p className="mb-4 text-[11px] leading-5 text-ink-faint">{t('cliDialogResumeHint')}</p>
+          )}
 
           <div className="flex flex-col gap-2">
             <button
               onClick={() => onConfirm(target.engine)}
               className="w-full rounded-xl bg-accent px-3 py-2 text-ui font-medium text-white transition hover:opacity-90"
             >
-              {t('cliDialogConfirm')}
+              {confirmLabel ?? t('cliDialogConfirm')}
             </button>
             <button
               ref={cancelRef}
