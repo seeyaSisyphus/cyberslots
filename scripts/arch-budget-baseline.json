@@ -21,29 +21,29 @@
       "bytes": 158127
     },
     "mobile/src/pages/HomePage.tsx": {
-      "branches": 479,
-      "statements": 902,
-      "bytes": 128614
+      "branches": 503,
+      "statements": 934,
+      "bytes": 134530
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1585,
+      "branches": 1588,
       "statements": 3484,
-      "bytes": 377834
+      "bytes": 386151
     },
     "src/main/browser/BrowserService.ts": {
-      "branches": 650,
-      "statements": 1730,
-      "bytes": 161592
+      "branches": 690,
+      "statements": 1731,
+      "bytes": 161783
     },
     "src/main/config/settings.ts": {
-      "branches": 616,
+      "branches": 617,
       "statements": 788,
-      "bytes": 78066
+      "bytes": 78224
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2252,
-      "statements": 5105,
-      "bytes": 683154
+      "branches": 2248,
+      "statements": 5102,
+      "bytes": 682601
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -73,7 +73,7 @@
     "src/main/engine/kimi/KimiKapAdapter.ts": {
       "branches": 778,
       "statements": 1543,
-      "bytes": 172977
+      "bytes": 173051
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1200,
@@ -83,7 +83,7 @@
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 721,
       "statements": 1654,
-      "bytes": 185093
+      "bytes": 185118
     },
     "src/main/remote/remoteService.ts": {
       "branches": 490,
@@ -91,14 +91,14 @@
       "bytes": 99256
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1269,
-      "statements": 2407,
-      "bytes": 262781
+      "branches": 1272,
+      "statements": 2409,
+      "bytes": 263101
     },
     "src/main/webbrowser/WebBrowserService.ts": {
-      "branches": 1041,
-      "statements": 2528,
-      "bytes": 224057
+      "branches": 1052,
+      "statements": 2558,
+      "bytes": 225018
     },
     "src/main/worktree/WorktreeService.ts": {
       "branches": 440,
@@ -118,7 +118,7 @@
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 825,
       "statements": 1429,
-      "bytes": 272704
+      "bytes": 273094
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -2107,102 +2107,6 @@
     },
     {
       "date": "2026-10-26",
-      "path": "mobile/src/pages/HomePage.tsx",
-      "action": "lower",
-      "from": {
-        "branches": 503,
-        "statements": 934,
-        "bytes": 134530
-      },
-      "to": {
-        "branches": 479,
-        "statements": 902,
-        "bytes": 128614
-      },
-      "reason": "实测下降：branches 503→479, statements 934→902, bytes 134530→128614"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "mobile/src/pages/SessionPage.tsx",
-      "action": "lower",
-      "from": {
-        "branches": 1588,
-        "statements": 3484,
-        "bytes": 386151
-      },
-      "to": {
-        "branches": 1585,
-        "statements": 3484,
-        "bytes": 377834
-      },
-      "reason": "实测下降：branches 1588→1585, bytes 386151→377834"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/browser/BrowserService.ts",
-      "action": "lower",
-      "from": {
-        "branches": 690,
-        "statements": 1731,
-        "bytes": 161783
-      },
-      "to": {
-        "branches": 650,
-        "statements": 1730,
-        "bytes": 161592
-      },
-      "reason": "实测下降：branches 690→650, statements 1731→1730, bytes 161783→161592"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/config/settings.ts",
-      "action": "lower",
-      "from": {
-        "branches": 617,
-        "statements": 788,
-        "bytes": 78224
-      },
-      "to": {
-        "branches": 616,
-        "statements": 788,
-        "bytes": 78066
-      },
-      "reason": "实测下降：branches 617→616, bytes 78224→78066"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 778,
-        "statements": 1543,
-        "bytes": 173051
-      },
-      "to": {
-        "branches": 778,
-        "statements": 1543,
-        "bytes": 172977
-      },
-      "reason": "实测下降：bytes 173051→172977"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 721,
-        "statements": 1654,
-        "bytes": 185118
-      },
-      "to": {
-        "branches": 721,
-        "statements": 1654,
-        "bytes": 185093
-      },
-      "reason": "实测下降：bytes 185118→185093"
-    },
-    {
-      "date": "2026-10-26",
       "path": "src/main/engine/SessionManager.ts",
       "action": "accept",
       "from": {
@@ -2213,9 +2117,9 @@
       "to": {
         "branches": 2248,
         "statements": 5102,
-        "bytes": 682080
+        "bytes": 682601
       },
-      "reason": "Pi 引擎接入（M4/P1）：EngineId 新增成员带来的编译期穷举登记（buildAdapter 分发分支 / 远端目录投影 / 引擎快照类型与设置字段）。均为新引擎必需的注册面，无顺手重构。"
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
     },
     {
       "date": "2026-10-26",
@@ -2227,91 +2131,11 @@
         "bytes": 261837
       },
       "to": {
-        "branches": 1270,
-        "statements": 2407,
-        "bytes": 262895
+        "branches": 1272,
+        "statements": 2409,
+        "bytes": 263101
       },
-      "reason": "Pi 引擎接入（M4/P1）：EngineId 新增成员带来的编译期穷举登记（buildAdapter 分发分支 / 远端目录投影 / 引擎快照类型与设置字段）。均为新引擎必需的注册面，无顺手重构。"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/webbrowser/WebBrowserService.ts",
-      "action": "lower",
-      "from": {
-        "branches": 1052,
-        "statements": 2558,
-        "bytes": 225018
-      },
-      "to": {
-        "branches": 1041,
-        "statements": 2528,
-        "bytes": 224057
-      },
-      "reason": "实测下降：branches 1052→1041, statements 2558→2528, bytes 225018→224057"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/renderer/src/components/SettingsView.tsx",
-      "action": "lower",
-      "from": {
-        "branches": 825,
-        "statements": 1429,
-        "bytes": 273094
-      },
-      "to": {
-        "branches": 825,
-        "statements": 1429,
-        "bytes": 272602
-      },
-      "reason": "实测下降：bytes 273094→272602"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/renderer/src/store/chatStore.ts",
-      "action": "lower",
-      "from": {
-        "branches": 1193,
-        "statements": 2676,
-        "bytes": 332920
-      },
-      "to": {
-        "branches": 1192,
-        "statements": 2676,
-        "bytes": 332859
-      },
-      "reason": "实测下降：branches 1193→1192, bytes 332920→332859"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/shared/types.ts",
-      "action": "accept",
-      "from": {
-        "branches": 8,
-        "statements": 233,
-        "bytes": 219914
-      },
-      "to": {
-        "branches": 8,
-        "statements": 234,
-        "bytes": 220461
-      },
-      "reason": "Pi 引擎接入（M4/P1）：EngineId 新增成员带来的编译期穷举登记（buildAdapter 分发分支 / 远端目录投影 / 引擎快照类型与设置字段）。均为新引擎必需的注册面，无顺手重构。"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/remote/rpcHandler.ts",
-      "action": "lower",
-      "from": {
-        "branches": 1270,
-        "statements": 2407,
-        "bytes": 262895
-      },
-      "to": {
-        "branches": 1270,
-        "statements": 2407,
-        "bytes": 262627
-      },
-      "reason": "实测下降：bytes 262895→262627"
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
     },
     {
       "date": "2026-10-26",
@@ -2327,23 +2151,23 @@
         "statements": 1647,
         "bytes": 228181
       },
-      "reason": "Pi R1 返工：按审查要求把六格渲染层兜底面从 waived 翻成真实注册（DEFAULT_ENGINE_ORDER / contextWindowForModel / 思考档 pick / 赛马目录 / 生效提示 / 视觉目标）+ permission.request 的 placeholder/prefill 字段。均为新引擎注册面与原生形态保真，无顺手重构。"
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
     },
     {
       "date": "2026-10-26",
       "path": "src/renderer/src/store/chatStore.ts",
       "action": "accept",
       "from": {
-        "branches": 1192,
+        "branches": 1193,
         "statements": 2676,
-        "bytes": 332859
+        "bytes": 332920
       },
       "to": {
         "branches": 1194,
         "statements": 2677,
-        "bytes": 333567
+        "bytes": 333671
       },
-      "reason": "Pi R1 返工：按审查要求把六格渲染层兜底面从 waived 翻成真实注册（DEFAULT_ENGINE_ORDER / contextWindowForModel / 思考档 pick / 赛马目录 / 生效提示 / 视觉目标）+ permission.request 的 placeholder/prefill 字段。均为新引擎注册面与原生形态保真，无顺手重构。"
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
     },
     {
       "date": "2026-10-26",
@@ -2351,79 +2175,15 @@
       "action": "accept",
       "from": {
         "branches": 8,
-        "statements": 234,
-        "bytes": 220461
+        "statements": 233,
+        "bytes": 219914
       },
       "to": {
         "branches": 8,
         "statements": 235,
         "bytes": 221846
       },
-      "reason": "Pi R1 返工：按审查要求把六格渲染层兜底面从 waived 翻成真实注册（DEFAULT_ENGINE_ORDER / contextWindowForModel / 思考档 pick / 赛马目录 / 生效提示 / 视觉目标）+ permission.request 的 placeholder/prefill 字段。均为新引擎注册面与原生形态保真，无顺手重构。"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/engine/SessionManager.ts",
-      "action": "accept",
-      "from": {
-        "branches": 2248,
-        "statements": 5102,
-        "bytes": 682080
-      },
-      "to": {
-        "branches": 2252,
-        "statements": 5105,
-        "bytes": 683154
-      },
-      "reason": "Pi R3 返工：worktree fork 的 cwd 变更惰性分叉决策（SessionManager，数据隔离修复）+ Pi 档位兜底改为「未就绪不下发」（rpcHandler）。均为审查要求的正确性修复，无顺手重构。"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/main/remote/rpcHandler.ts",
-      "action": "accept",
-      "from": {
-        "branches": 1270,
-        "statements": 2407,
-        "bytes": 262627
-      },
-      "to": {
-        "branches": 1269,
-        "statements": 2407,
-        "bytes": 262781
-      },
-      "reason": "Pi R3 返工：worktree fork 的 cwd 变更惰性分叉决策（SessionManager，数据隔离修复）+ Pi 档位兜底改为「未就绪不下发」（rpcHandler）。均为审查要求的正确性修复，无顺手重构。"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/renderer/src/components/SettingsView.tsx",
-      "action": "accept",
-      "from": {
-        "branches": 825,
-        "statements": 1429,
-        "bytes": 272602
-      },
-      "to": {
-        "branches": 825,
-        "statements": 1429,
-        "bytes": 272704
-      },
-      "reason": "R4 P1-1：snap.pi 缺失时 applySnapshot/SettingsView 抛 TypeError（5 个渲染层夹具 exit 1）——按 dsh 同款 ?. 兜底 + 防御注释，属必要字节增长"
-    },
-    {
-      "date": "2026-10-26",
-      "path": "src/renderer/src/store/chatStore.ts",
-      "action": "accept",
-      "from": {
-        "branches": 1194,
-        "statements": 2677,
-        "bytes": 333567
-      },
-      "to": {
-        "branches": 1194,
-        "statements": 2677,
-        "bytes": 333671
-      },
-      "reason": "R4 P1-1：snap.pi 缺失时 applySnapshot/SettingsView 抛 TypeError（5 个渲染层夹具 exit 1）——按 dsh 同款 ?. 兜底 + 防御注释，属必要字节增长"
+      "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
     }
   ],
   "policyHistory": []
