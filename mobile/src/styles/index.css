@@ -1276,61 +1276,54 @@ body {
   pointer-events: none;
 }
 
-/* ============ 弹层进场终态「合成层保活」（2026-10-21 用户报障收口）============
-   现象：弹出动画结束、弹窗上浮到顶时闪一下（md 文件预览抽屉 / 工作流抽屉等）。
-   根因：动画结束瞬间 Chromium 会销毁元素合成层（Layer De-promotion），整块弹层
-   交回 raster worker / GPU 重新光栅化（dpr3 下 82vh≈240 万 / 100dvh≈300 万像素、约 10–12MB）；
-   弱机上这一拍会掉帧甚至闪一帧空白。Sheet 的进场类还会在 animationend 被摘掉
-   （Sheet.tsx，为拖拽让位）—— 退阶由「动画结束」触发，摘类只是同一时刻的伴随动作。
-   方案：`.sheet-layer` 常驻 Sheet 卡片根节点（Sheet.tsx / FolderBrowser /
-   WorkspaceSheet），`.pop-in` 覆盖锚定菜单/确认框/灯箱等弹出面；图层保活后动画
-   终态与静止态的几何/颜色一致（文字抗锯齿可能有细微差异，dpr3 灰度 AA 下不可辨）。
-   ⚠ 必须是 opacity 而非 transform：`will-change: transform` 会让元素成为 fixed
-   后代的包含块（实测 fixed 子元素从视口 10,10 变成父级内 60,60），抽屉里内嵌的
-   fixed 对话框（如文件预览未保存拦截）会整体错位；`will-change: opacity` 只建
-   合成层/层叠上下文，实测 fixed 后代坐标不变。`animation-fill-mode: both` 也不能
-   替代（`.pop-in` 末帧 transform 非 none，会永久改包含块并锁死 active:scale）。
-   ⚠ 条件：只按 `pointer: coarse`（触屏主指针），**不叠加 dpr 门槛** —— 低 dpr
-   触屏机同样是「弱机」高发面，漏修代价高于收益。代价：触屏 Windows（低 DPI +
-   ClearType）打开移动端 Web 时，浮层打开期小字会走灰度 AA（ui.md 该条要防的
-   场景，属边缘场景）；手机/平板（灰度 AA）无可见差异。
-   ⚠ 卡片内 `fixed + backdrop-blur` 的对话框会以卡片为 backdrop root（遮罩叠加
-   层数变化，实测有细微差异）；Sheet 遮罩自带 backdrop-blur 兜底。要彻底消除应
-   把该对话框 portal 到 body（契约 55），另开改动。
-   ⚠ 只挂打开期有界的浮层（菜单/抽屉/灯箱），严禁挂常驻列表卡与正文。 */
+/* ============ 弹层进/离场：稳定合成层与零终态重光栅 ============
+   卡片直接承担 transform 动画时，即便常驻 will-change: opacity，Chromium 仍会在
+   动画停止、重算 raster translation 时重建高分 tiling；dpr3 大卡片在「上浮到顶」
+   那一拍整片重光栅，弱机表现为内容闪烁。位移统一交给全视口 .sheet-track：
+   它常驻 will-change: transform，且静止/动画时都是 fixed 后代的视口包含块。
+   .sheet-layer 只保活 opacity；严禁把 will-change: transform 或位移动画放回卡片。
+   dock 轨道位移量由 useSheetTrack 实测卡片高度，不能用轨道自身的 100%。
+   只按 pointer: coarse 挂合成提示，不叠 dpr 门槛；桌面 fine 保留 ClearType。 */
 @media (pointer: coarse) {
-  .pop-in {
-    will-change: opacity;
-  }
-
+  .pop-in,
   .sheet-layer {
     will-change: opacity;
   }
+
+  .sheet-track {
+    will-change: transform;
+  }
 }
 
-/* 悬浮卡片弹层：下方轻浮上来 + 淡入（比 dock 短、幅度小） */
-@keyframes sheet-card-up {
+/* 悬浮卡片：轨道位移/缩放，卡片透明度分离；两者属性节点都全程稳定。 */
+@keyframes sheet-card-rise {
   from {
-    opacity: 0;
     transform: translateY(18px) scale(0.97);
   }
   to {
-    opacity: 1;
     transform: none;
   }
 }
 
 .sheet-card-in {
-  /* 只用 backwards：进场动画结束后不得继续占据 transform（`both` 会把末帧
-     transform:none 一直压住内联 translateY(dragY)，拖拽手势不跟手）。 */
-  animation: sheet-card-up 220ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
+  transform-origin: var(--sheet-origin-x, 50%) var(--sheet-origin-y, 50%);
+  animation: sheet-card-rise 220ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
 }
 
 .sheet-card-out {
-  animation: sheet-card-up 170ms ease-in reverse both;
+  transform-origin: var(--sheet-origin-x, 50%) var(--sheet-origin-y, 50%);
+  animation: sheet-card-rise 170ms ease-in reverse both;
 }
 
-/* 贴底抽屉弹层：整程滑入/滑出（house 曲线进、ease-in 出） */
+.sheet-card-fade-in {
+  animation: overlay-fade 220ms ease-out backwards;
+}
+
+.sheet-card-fade-out {
+  animation: overlay-fade-out 170ms ease-in both;
+}
+
+/* 贴底抽屉：卡片包全屏轨道，fullscreen 覆盖层自身即轨道。 */
 @keyframes sheet-dock-up {
   from {
     transform: translateY(100%);
@@ -1340,20 +1333,34 @@ body {
   }
 }
 
+@keyframes sheet-track-dock-up {
+  from {
+    transform: translateY(var(--sheet-travel, 100%));
+  }
+  to {
+    transform: none;
+  }
+}
+
 .sheet-dock-in {
-  /* 同 .sheet-card-in：进场动画不得在结束后继续压住内联拖拽位移。 */
   animation: sheet-dock-up 280ms cubic-bezier(0.32, 0.72, 0, 1) backwards;
 }
 
-/* 拖拽关闭期：CSS 动画的声明值优先级高于内联样式，进场动画尚在 220/280ms
-   窗口内时也必须显式关掉，否则 translateY(dragY) 不生效。Sheet 同时会摘掉
-   进场类（拖拽结束不回挂，避免动画重播），本规则是双保险。 */
+.sheet-track.sheet-dock-in {
+  animation-name: sheet-track-dock-up;
+}
+
+/* 拖拽期关闭轨道动画；Sheet 同时摘进场类，松手后不会重播。 */
 .sheet-dragging {
   animation: none;
 }
 
 .sheet-dock-out {
   animation: sheet-dock-up 220ms ease-in reverse both;
+}
+
+.sheet-track.sheet-dock-out {
+  animation-name: sheet-track-dock-up;
 }
 
 /* 锚定弹出菜单（＋/⋯）：进场复用 .pop-in / .overlay-in，离场反向播放 */

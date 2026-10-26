@@ -94,7 +94,7 @@ describe('Sheet 键盘避让', () => {
         </Sheet>,
       );
     });
-    return host.querySelector('.sheet-dock-in') as HTMLElement;
+    return host.querySelector('.sheet-layer') as HTMLElement;
   };
 
   it('fullHeight 抽屉：布局盒不缩时同时抬升并扣减高度', async () => {
@@ -145,7 +145,7 @@ describe('Sheet 键盘避让', () => {
       );
     });
     const overlay = host.querySelector('.sheet-overlay-in') as HTMLElement;
-    const card = host.querySelector('.sheet-dock-in') as HTMLElement;
+    const card = host.querySelector('.sheet-layer') as HTMLElement;
     expect(overlay.className).toContain('z-50');
     expect(overlay.className).toContain('bg-black/50');
     expect(card.className).toContain('h-[88vh]');
@@ -173,7 +173,7 @@ describe('Sheet 键盘避让', () => {
       );
     });
     const overlay = host.querySelector('.sheet-overlay-in') as HTMLElement;
-    const card = host.querySelector('.sheet-dock-in') as HTMLElement;
+    const card = host.querySelector('.sheet-layer') as HTMLElement;
     expect(card).toBeTruthy();
     expect(overlay.className).toContain('z-50');
     expect(card.className).toContain('overflow-hidden');

@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-10-26 追加（移动端弹层上浮到顶闪烁根治更正 —— 卡片 transform 终态重光栅 · 全视口轨道承接位移 · 卡片只保 opacity · 契约 462 更正 / BP-UI-006，纯代码 bug 更正，详见 [index.md](index.md) 与 [04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目）**：用户复报「导出对话、用量统计等标题菜单弹层动画到顶部后内容总闪一下」。2026-10-21 将根因归为 Layer De-promotion、只给卡片加 `will-change: opacity`，实测不足：卡片自身 `transform` 动画停止时 Chromium 仍会重算 raster translation 并重建高分 tiling，dpr3 大卡片整片重光栅。属**纯代码 bug 更正（非功能设计遗漏）**。
+> - **① 根因更正** —— Chromium `PictureLayerImpl::CalculateRasterTranslation` 在动画结束后恢复像素对齐，重建 high-res tiling；`will-change: opacity` 只保图层存活，不阻止 tiling 重建。旧文档的 Layer De-promotion 结论不完整。
+> - **② 修复（`mobile/src/hooks/useSheetTrack.ts` / `Sheet.tsx` / `FolderBrowser.tsx` / `WorkspaceSheet.tsx` / `styles/index.css`）** —— 新增全视口 `.sheet-track` 承接进/离场位移，常驻 `will-change: transform`；卡片 `.sheet-layer` 只保 opacity。dock 位移量由 `useSheetTrack` 实测卡片高度并经 `ResizeObserver` 同步，不能用轨道自身 `100%`。`TerminalOverlay` / `SideChatOverlay` / `LiveScreenOverlay` 自身即全视口，直接挂 `.sheet-track`。
+> - **③ 行为保持** —— 轨道静止与动画时都是 fixed 后代的视口等大包含块，内嵌 fixed 对话框定位/裁剪不变；拖拽位移迁到轨道，松手 260ms 回弹与键盘避让保持不变。
+> - **④ 验证** —— Chromium Pixel 5 仿真 + CDP 光栅追踪：旧结构动画结束附近 **20–32 个 `RasterTask`**，修复后真实 `SessionUsageSheet` / `ExportSheet` / float 弹层均为 **0**；拖拽跟手、回弹与 fixed 子层视口定位实测通过。定向 10 文件 **156 例全绿**；`typecheck:mobile` / `typecheck:tests`、`oxlint`、`agents-md check` 通过；按契约 417 **未跑全量**。**待用户真机实测**：标题菜单反复打开导出对话/用量统计，上浮到顶后内容不再闪烁。
+>
+> 最后更新：2026-10-26（**移动端弹层上浮到顶闪烁根治更正（纯代码 bug）** —— 根因更正为卡片 transform 终态重光栅 · 全视口 `.sheet-track` 承接位移 · 卡片只保 opacity · fixed 子层与拖拽/键盘行为保持 · CDP 旧 20–32 / 新 0 个 RasterTask · 定向 10 文件 156 例全绿 · 契约 462 更正 / BP-UI-006 登记，待用户实测）
+
 > 🆕 **2026-10-26 追加（用量自动合并卡头提示收口 —— 常驻说明移除 · 桌面改用项目 Tip 悬浮 · 手机点击 chip 弹气泡，功能设计收口，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 同日条目）**：用户裁决「按渠道 + 模型合并」文字不要常驻在卡头，悬浮/点击「已自动合并」tag 后才出现。此前开启态把该说明作为副标题常驻（手机端被截断成「按渠道 + 模型合并，费用与合计不…」），与 chip 语义重复且挤占标题行；属「合并状态 chip 只规划了常驻副标题、未规划按需披露」的功能设计收口。
 > - **① 桌面（`UsageView.tsx`）** —— 移除开启态常驻副标题；`已自动合并` 包回项目 `Tip` 组件（悬浮出现、portal 定位/避边/主题色一致）。关闭开关时仍显示原「跨引擎同名模型已合并」。
 > - **② 手机（`UsageStatsTab.tsx`）** —— 同样移除常驻副标题与 `sr-only` 说明；chip 改为点击弹小气泡（点外部关闭），触屏无 hover 也能读到口径。

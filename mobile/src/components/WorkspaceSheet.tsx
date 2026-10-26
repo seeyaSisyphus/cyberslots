@@ -22,6 +22,7 @@ import { baseName } from '@shared/format';
 import { BrandSpinner } from './BrandSpinner';
 import { FolderBrowser } from './FolderBrowser';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useSheetTrack } from '../hooks/useSheetTrack';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 
@@ -53,6 +54,7 @@ export function WorkspaceSheet({
   const t = useT();
   // 进/离场动画：关闭先播滑出，播完才卸载（open 由父级驱动）
   const { mounted, leaving } = useEnterLeave(open, 240);
+  const { trackRef, cardRef, measured } = useSheetTrack(mounted);
   const kbInset = useKeyboardInset();
   const [roots, setRoots] = useState<string[]>(() =>
     meta.workspaceRoots?.length ? [...meta.workspaceRoots] : meta.cwd ? [meta.cwd] : [],
@@ -216,19 +218,24 @@ export function WorkspaceSheet({
   if (!mounted) return null;
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-end justify-center bg-black/40 ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
+      className={`fixed inset-0 z-50 bg-black/40 ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       onClick={close}
     >
       <div
-        className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-sheet sheet-layer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
-        style={{
-          background: 'var(--bg)',
-          marginBottom: kbInset || undefined,
-          maxHeight: kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
-        }}
-        onClick={(e) => e.stopPropagation()}
+        ref={trackRef}
+        className={`sheet-track absolute inset-0 flex items-end justify-center ${leaving ? 'sheet-dock-out' : measured ? 'sheet-dock-in' : ''}`}
       >
+      <div
+        ref={cardRef}
+        className="flex max-h-[82vh] w-full max-w-md flex-col rounded-t-sheet sheet-layer"
+          style={{
+            background: 'var(--bg)',
+            marginBottom: kbInset || undefined,
+            maxHeight: kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[13px] font-medium">工作区</span>
           <button onClick={close} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label="关闭">
@@ -370,6 +377,7 @@ export function WorkspaceSheet({
         )}
 
         <FolderBrowser open={showAdd} onClose={() => setShowAdd(false)} onPick={addToRoots} />
+      </div>
       </div>
     </div>
   );
