@@ -120,10 +120,10 @@
 
 ### 4. HEAD 可构建性修复（工程）
 
-并行会话此前**提交了消费方却漏提交被依赖模块**，使 `HEAD` 快照的 `tsc` 无法通过（`git archive HEAD` 实测 node 配置 1144 条错误）。本次补齐：`spawnProbe.ts` 的进度版、`engineResumableDownload.ts`（+测试）、渲染层 CLI 升级文案键、手机端错误徽标文案键；`remoteService.ts` 把 `steerAcked` 从「已消费项」挪回「队列镜像项」（字段语义本就属于队列项）。补齐后 HEAD 快照四配置 `tsc` 归零。
+并行会话此前**提交了消费方却漏提交被依赖模块**，使 `HEAD` 快照的 `tsc` 无法通过（本次复核前 `git archive HEAD` 实测 node 配置 1144 条错误）。本次补齐：`spawnProbe.ts` 的进度版、`engineResumableDownload.ts`（+测试）、渲染层 CLI 升级文案键、手机端错误徽标文案键；`remoteService.ts` 把 `steerAcked` 从「已消费项」挪回「队列镜像项」（字段语义本就属于队列项）。补齐后 HEAD 快照四配置 `tsc` 归零。
 
 ### 5. 验证（补记）
 
 - 定向：`engineRetry` / `OpencodeAdapter` / `CronSheet.dshPreset` / `ScheduledView.dshPreset` / `HomePage.dshMode` / `SessionUsageChip.disclosure` / `SessionUsageSheet` 共 **7 文件 161 例全绿**；`engineResumableDownload` + `spawnProbe` **2 文件 30 例全绿**。
-- 门禁：`typecheck:node` / `typecheck:mobile` / `typecheck:tests` exit 0；`typecheck:web` 的 tsc 与 arch-budget / airspace / reuse / deps / ui / hooks / agents-md / notes / engine-literals 全通过（`arch-budget` 新增越界 0、基线增长 0）；`lint` 通过（基线外无新增）。`contract-verify` 仍被并发会话新增的契约 471 / 472 / 473 无绑定阻断（非本批范围）。
+- 门禁：`typecheck:node` / `typecheck:mobile` / `typecheck:tests` exit 0；`typecheck:web` 的 tsc 与 arch-budget / airspace / reuse / deps / ui / hooks / agents-md / notes / engine-literals 全通过（`arch-budget` 新增越界 0、基线增长 0）；`lint` 通过（基线外无新增）。`contract-verify` 仍被并发会话新增的契约 471 / 472 无绑定阻断（非本批范围；契约 473 已由其作者补齐绑定）。
 - 按契约 417 **未跑全量**。
