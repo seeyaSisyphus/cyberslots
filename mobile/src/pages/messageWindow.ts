@@ -42,6 +42,16 @@ export function hasOlderMessages(w: MessageWindow): boolean {
   return w.start > 0 || w.gap != null;
 }
 
+/** 赛马摘录需要的宿主历史窗口（消息 / 覆盖完整性 / 缺口下标）。 */
+export function raceSeedHistory(w?: MessageWindow): { messages: RemoteMessage[]; incomplete: boolean; gapIndex?: number } {
+  return {
+    messages: w?.items ?? [],
+    incomplete: w ? hasOlderMessages(w) : false,
+    gapIndex: w?.gap?.start === undefined ? undefined : w.gap.start - w.start,
+  };
+}
+
+
 /** 「向更早加载」一页要用的**锚点**：紧随本页之后那条**已知**消息的 id。
  *
  *  锚点用于校验取回的一页没有被服务端的前插顶偏（活跃回合里 messageFold 会把迟到

@@ -5,13 +5,14 @@
  * - 条目勾选、就地编辑（只改摘录，不动宿主对话）、全选/全不选回调
  * - 关闭「携带」时条目勾选框禁用
  * - 说明图标的收件人清单取自共享契约表（执行/审计恒定不收）
+ * - 双模式分段（仅我的要求 / 完整对话脉络）与单轮助手分析胶囊
  */
 
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { RaceSeedItem } from '@shared/raceSeed';
+import { serializeContextSeed, type RaceSeedItem } from '@shared/raceSeed';
 
 import { translate } from '../../i18n';
 import ContextSeedEditor, { seedRecipientLabels } from './ContextSeedEditor';
@@ -22,12 +23,29 @@ const seedItems = (): RaceSeedItem[] => [
   { id: 'u3', text: '把设置页的旧版按钮删掉', kind: 'dup', checked: false },
 ];
 
+/** 一轮带助手正文 + 两个文件锚点的宿主轮次（驱动双模式与胶囊）。 */
+const ASSISTANT_TEXT = '涉及文件：a.ts、b.ts\n\n助手分析正文';
+const seedItemsWithAssistant = (): RaceSeedItem[] => [
+  {
+    id: 'u1',
+    text: '先看 A 模块',
+    kind: 'normal',
+    checked: true,
+    assistantText: ASSISTANT_TEXT,
+    fileCount: 2,
+    includeAssistant: true,
+  },
+  { id: 'u2', text: '继续', kind: 'ack', checked: false },
+];
+
 const roots: Root[] = [];
 let container: HTMLDivElement;
 let onToggle: ReturnType<typeof vi.fn>;
 let onEdit: ReturnType<typeof vi.fn>;
 let onToggleAll: ReturnType<typeof vi.fn>;
 let onToggleEnabled: ReturnType<typeof vi.fn>;
+let onModeChange: ReturnType<typeof vi.fn>;
+let onToggleAssistant: ReturnType<typeof vi.fn>;
 
 function render(props: Partial<React.ComponentProps<typeof ContextSeedEditor>> = {}): void {
   const root = createRoot(container);
@@ -43,6 +61,8 @@ function render(props: Partial<React.ComponentProps<typeof ContextSeedEditor>> =
         onToggle={onToggle as never}
         onEdit={onEdit as never}
         onToggleAll={onToggleAll as never}
+        onModeChange={onModeChange as never}
+        onToggleAssistant={onToggleAssistant as never}
         {...props}
       />,
     );
@@ -54,6 +74,12 @@ const click = (el: Element): void => {
     el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
 };
+
+/** 按可见文案找按钮（模式分段与胶囊都是原生 button）。 */
+const buttonByText = (text: string | RegExp): HTMLButtonElement | undefined =>
+  [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+    typeof text === 'string' ? b.textContent === text : text.test(b.textContent ?? ''),
+  );
 
 const textareaEdit = (el: HTMLTextAreaElement, value: string): void => {
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
@@ -73,6 +99,8 @@ describe('ContextSeedEditor', () => {
     onEdit = vi.fn();
     onToggleAll = vi.fn();
     onToggleEnabled = vi.fn();
+    onModeChange = vi.fn();
+    onToggleAssistant = vi.fn();
   });
 
   afterEach(() => {
@@ -136,6 +164,111 @@ describe('ContextSeedEditor', () => {
     click(container.querySelector('button')!);
     expect(boxes().slice(1).every((b) => b.disabled)).toBe(true);
     expect(container.textContent ?? '').not.toMatch(/约 \d+ 字/);
+  });
+
+  it('有助手分析时在块头下方渲染双模式分段，点击回调 onModeChange', () => {
+    render({ items: seedItemsWithAssistant() });
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button')];
+    const expand = buttons[0]!;
+    const userOnly = buttonByText(translate('raceContextModeUserOnly'));
+    const conversation = buttonByText(translate('raceContextModeConversation'));
+    expect(userOnly).toBeTruthy();
+    expect(conversation).toBeTruthy();
+    // 分段必须在块头（第一个展开钮）之后 —— 不得插到块头第一行。
+    expect(buttons.indexOf(expand)).toBeLessThan(buttons.indexOf(userOnly!));
+    expect(buttons.indexOf(expand)).toBeLessThan(buttons.indexOf(conversation!));
+    expect(userOnly!.getAttribute('aria-pressed')).toBe('true');
+    expect(conversation!.getAttribute('aria-pressed')).toBe('false');
+    click(conversation!);
+    expect(onModeChange).toHaveBeenCalledWith('conversation');
+  });
+
+  it('mode=conversation 时高亮完整对话脉络档，切回仅我的要求同样回调', () => {
+    render({ items: seedItemsWithAssistant(), mode: 'conversation' });
+    const userOnly = buttonByText(translate('raceContextModeUserOnly'))!;
+    const conversation = buttonByText(translate('raceContextModeConversation'))!;
+    expect(conversation.getAttribute('aria-pressed')).toBe('true');
+    expect(userOnly.getAttribute('aria-pressed')).toBe('false');
+    click(userOnly);
+    expect(onModeChange).toHaveBeenCalledWith('user-only');
+  });
+
+  it('无助手分析时不渲染模式分段（旧行为不变）', () => {
+    render();
+    expect(buttonByText(translate('raceContextModeUserOnly'))).toBeUndefined();
+    expect(buttonByText(translate('raceContextModeConversation'))).toBeUndefined();
+  });
+
+  it('展开后助手胶囊显示字数与文件数，点击回调 onToggleAssistant', () => {
+    render({ items: seedItemsWithAssistant() });
+    const expected = translate('raceSeedAssistantOnFiles', {
+      n: String(ASSISTANT_TEXT.length),
+      files: '2',
+    });
+    // 收起态不展开条目内容，胶囊也不外露。
+    expect(buttonByText(expected)).toBeUndefined();
+    click(container.querySelector('button')!); // 块头展开钮
+    const chip = buttonByText(expected);
+    expect(chip).toBeTruthy();
+    click(chip!);
+    expect(onToggleAssistant).toHaveBeenCalledWith('u1');
+  });
+
+  it('无文件锚点时助手胶囊只显示字数', () => {
+    const first = seedItemsWithAssistant()[0]!;
+    render({ items: [{ ...first, assistantText: '助手正文', fileCount: undefined }] });
+    click(container.querySelector('button')!);
+    const chip = buttonByText(translate('raceSeedAssistantOn', { n: '4' }));
+    expect(chip).toBeTruthy();
+    expect(buttonByText(/个文件/)).toBeUndefined();
+  });
+
+  it('includeAssistant=false 时胶囊显示恢复文案，点击仍回调 onToggleAssistant', () => {
+    const [first, second] = seedItemsWithAssistant();
+    render({ items: [{ ...first!, includeAssistant: false }, second!] });
+    click(container.querySelector('button')!);
+    const chip = buttonByText(translate('raceSeedAssistantOff'));
+    expect(chip).toBeTruthy();
+    click(chip!);
+    expect(onToggleAssistant).toHaveBeenCalledWith('u1');
+  });
+
+  it('关闭携带时模式分段与助手胶囊均禁用', () => {
+    render({ items: seedItemsWithAssistant(), enabled: false });
+    expect(buttonByText(translate('raceContextModeUserOnly'))!.disabled).toBe(true);
+    expect(buttonByText(translate('raceContextModeConversation'))!.disabled).toBe(true);
+    click(container.querySelector('button')!);
+    const chip = buttonByText(
+      translate('raceSeedAssistantOnFiles', { n: String(ASSISTANT_TEXT.length), files: '2' }),
+    );
+    expect(chip!.disabled).toBe(true);
+  });
+
+  it('未提供可选回调时模式分段与助手胶囊禁用（向后兼容）', () => {
+    render({ items: seedItemsWithAssistant(), onModeChange: undefined, onToggleAssistant: undefined });
+    expect(buttonByText(translate('raceContextModeUserOnly'))!.disabled).toBe(true);
+    expect(buttonByText(translate('raceContextModeConversation'))!.disabled).toBe(true);
+    click(container.querySelector('button')!);
+    const chip = buttonByText(
+      translate('raceSeedAssistantOnFiles', { n: String(ASSISTANT_TEXT.length), files: '2' }),
+    );
+    expect(chip!.disabled).toBe(true);
+  });
+
+  it('默认 user-only 字符数不等于 conversation（硬编码完整脉络会红）', () => {
+    const items = seedItemsWithAssistant();
+    const userOnly = serializeContextSeed(items, 'zh', 'user-only').length;
+    const conversation = serializeContextSeed(items, 'zh', 'conversation').length;
+    expect(userOnly).not.toBe(conversation);
+    render({ items });
+    expect(container.textContent ?? '').toContain(translate('raceSeedChars', { n: String(userOnly) }));
+    expect(container.textContent ?? '').not.toContain(translate('raceSeedChars', { n: String(conversation) }));
+  });
+
+  it('字符数按当前模式统计（完整脉络计入助手分析）', () => {
+    render({ items: seedItemsWithAssistant(), mode: 'conversation' });
+    const expected = serializeContextSeed(seedItemsWithAssistant(), 'zh', 'conversation').length;
+    expect(container.textContent ?? '').toContain(translate('raceSeedChars', { n: String(expected) }));
   });
 
   it('收件人清单取自共享契约表：选手/裁判/初审收到，执行与审计不收', () => {

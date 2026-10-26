@@ -7069,8 +7069,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           open={raceFireOpen}
           onClose={() => setRaceFireOpen(false)}
           sessionId={sessionId}
-          messages={msgWindow.items}
-          historyIncomplete={hasOlderMessages(msgWindow)}
+          historyWindow={msgWindow}
         />
 
       <CronSheet

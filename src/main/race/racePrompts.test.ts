@@ -1,11 +1,21 @@
 /**
  * racePrompts 纯函数单测：审计问题解析（必须修复小节提取，防表格/标题
  * 挤掉真实条目）、最终方案完整性门槛（防「状态声明/占位符」交付），以及
- * 摘录分发（taskWithSeed 拼接口径 + 裁判的【约束与不做的事】承载）。
+ * 摘录分发（taskWithSeed 双模式导语 + 裁判的【约束与不做的事】承载）。
  */
 import { describe, expect, it } from 'vitest';
 
+import { serializeContextSeed, type RaceSeedItem } from '@shared/raceSeed';
+
 import { finalPlanProblems, auditPrompt, judgeFusePrompt, judgePlanFixPrompt, parseAuditVerdict, taskWithSeed } from './racePrompts';
+
+const seedItem = (text: string, extra: Partial<RaceSeedItem> = {}): RaceSeedItem => ({
+  id: `i-${text}`,
+  text,
+  kind: 'normal',
+  checked: true,
+  ...extra,
+});
 
 describe('parseAuditVerdict', () => {
   it('只提取「必须修复的问题」小节内的条目，忽略表格与标题', () => {
@@ -211,5 +221,38 @@ describe('judgeFusePrompt —— 约束承载', () => {
     const task = taskWithSeed('把 X 改成 Y', '【我此前的历次要求（按时间顺序）】\n1. 不要动 Z');
     const prompt = judgeFusePrompt(task, [plan('A'), plan('B')], 'preferA');
     expect(prompt).toContain('1. 不要动 Z');
+  });
+});
+
+describe('taskWithSeed —— conversation 双模式导语', () => {
+  it('conversation 摘录 → 「复用已核实的调研事实」+「严禁盲从前序助手的方案倾向」，不含「非任务本身」', () => {
+    const seed = serializeContextSeed(
+      [seedItem('把 A 改成 B', { assistantText: '调研：A 模块在 src/a.ts', includeAssistant: true })],
+      'zh',
+      'conversation',
+    );
+    const out = taskWithSeed('把 X 改成 Y', seed);
+    expect(out.startsWith('把 X 改成 Y')).toBe(true);
+    expect(out).toContain(
+      '【发起对话背景摘录 · 复用已核实的调研事实，独立设计竞争方案（严禁盲从前序助手的方案倾向）】',
+    );
+    expect(out).toContain('【前序对话脉络');
+    expect(out).not.toContain('非任务本身');
+    expect(out.indexOf('把 X 改成 Y')).toBeLessThan(out.indexOf('【前序对话脉络'));
+  });
+
+  it('user-only 摘录仍走原导语（与改动前逐字一致）', () => {
+    const seed = serializeContextSeed([seedItem('不要动 Z')], 'zh');
+    const out = taskWithSeed('把 X 改成 Y', seed);
+    expect(out).toBe(`把 X 改成 Y\n\n【发起对话背景摘录 · 仅供理解需求背景，非任务本身】\n${seed}`);
+    expect(out).not.toContain('复用已核实的调研事实');
+  });
+
+  it('conversation 摘录进入裁判输入时同样带防锚定导语', () => {
+    const seed = serializeContextSeed([seedItem('要求', { assistantText: '分析' })], 'zh', 'conversation');
+    const task = taskWithSeed('把 X 改成 Y', seed);
+    const prompt = judgeFusePrompt(task, [{ label: 'A', plan: 'A 方案', rebuttal: 'A 反驳' }], 'adoptA');
+    expect(prompt).toContain('严禁盲从前序助手的方案倾向');
+    expect(prompt).toContain('【助手分析与定位】');
   });
 });

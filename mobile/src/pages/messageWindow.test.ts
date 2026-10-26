@@ -4,6 +4,7 @@ import type { RemoteMessage } from '../rpc/protocol';
 import {
   emptyWindow,
   hasOlderMessages,
+  raceSeedHistory,
   mergeGapWindow,
   mergeOlderWindow,
   mergeTailWindow,
@@ -59,6 +60,14 @@ describe('messageWindow', () => {
     expect(second.items.length).toBe(420);
     expect(second.items[0]!.id).toBe('80');
     expect(second.items.at(-1)!.id).toBe('499');
+  });
+
+  it('raceSeedHistory keeps gap index and completeness in one window-derived contract', () => {
+    const initial = mergeTailWindow(windowFromTail('s', 100, tail(100, 20)), 500, tail(500, 20));
+    expect(raceSeedHistory(initial)).toEqual({ messages: initial.items, incomplete: true, gapIndex: 20 });
+    const filled = mergeGapWindow(mergeGapWindow(initial, 440, range(440, 480), 500), 100, range(100, 440), 500);
+    expect(raceSeedHistory(filled)).toEqual({ messages: filled.items, incomplete: true, gapIndex: undefined });
+    expect(raceSeedHistory(emptyWindow('s'))).toEqual({ messages: [], incomplete: false, gapIndex: undefined });
   });
 
   it('mergeOlder prepends before a contiguous window', () => {

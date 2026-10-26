@@ -5,6 +5,7 @@
  */
 
 import type { RaceAdoptStrategy, RacePreJudgeRecommendation, RaceRepairDecision, RaceRole } from '@shared/race';
+import { isConversationSeed } from '@shared/raceSeed';
 import { L } from '../i18n';
 
 /**
@@ -20,6 +21,13 @@ export function withGuard(text: string, needsGuard: boolean): string {
   return needsGuard ? `${READONLY_GUARD}\n\n${text}` : text;
 }
 
+/** 摘录导语：user-only = 防锚定（助手方案不进，摘录只帮我理解需求）。 */
+const SEED_INTRO_USER_ONLY = '【发起对话背景摘录 · 仅供理解需求背景，非任务本身】';
+
+/** 摘录导语：conversation = 含助手分析与文件定位，要求复用事实但独立设计。 */
+const SEED_INTRO_CONVERSATION =
+  '【发起对话背景摘录 · 复用已核实的调研事实，独立设计竞争方案（严禁盲从前序助手的方案倾向）】';
+
 /**
  * 任务书 + 用户摘录（选手规划回合 / 裁判 / AI 初审共用）。
  *
@@ -27,9 +35,16 @@ export function withGuard(text: string, needsGuard: boolean): string {
  * 执行只吃最终方案（它越界会直接写盘，而审计按「是否符合方案」判，越界恰是
  * 它最看不见的），因此用户约束改由裁判在最终方案的【约束与不做的事】小节承载。
  * 改分发必须同步 `@shared/raceSeed` 的 SEED_RECEIVER_ROLES 与编辑区说明 tip。
+ *
+ * **双模式导语**：`user-only` 摘录（默认）沿用「非任务本身」框注；`conversation`
+ * 摘录带助手分析/文件定位/历史方案，导语改为「复用已核实事实、独立设计、严禁
+ * 盲从」—— 否则整段助手方案会把选手锚定到同一方向，吃掉赛马独立竞速的价值。
+ * 判据走 `isConversationSeed` 单一真源，任务书恒在前、摘录恒在后。
  */
 export function taskWithSeed(prompt: string, seed?: string): string {
-  return seed ? `${prompt}\n\n【发起对话背景摘录 · 仅供理解需求背景，非任务本身】\n${seed}` : prompt;
+  if (!seed) return prompt;
+  const intro = isConversationSeed(seed) ? SEED_INTRO_CONVERSATION : SEED_INTRO_USER_ONLY;
+  return `${prompt}\n\n${intro}\n${seed}`;
 }
 
 /** ① Planning: each racer plans the task independently (blind, parallel). */

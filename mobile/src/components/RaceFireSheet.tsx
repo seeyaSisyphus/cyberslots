@@ -4,24 +4,29 @@
  * - 任务附件 = 图片 + 非图片文档：图片复用 addImageFiles（默认 6 张 / ≤5MB；任一
  *   收图选手为 omp 时收口到 5 张），文档走 attachments 服务（不压缩、按共享策略
  *   白名单/张数/体积校验），发令时文档随 race.create 的 attachments 上送
- * - 信任/上下文由桌面 race.create 自动处理，手机无开关
+ * - 摘录由手机本机生成（默认 user-only；有助手产出时可切「完整对话脉络」），
+ *   服务端仅在参数缺席（老客户端）时按旧口径兜底
  * - 无草稿：每次打开都从默认配置重新初始化，关闭即丢弃
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Lock, Mic, Paperclip, Square, X } from 'lucide-react';
+import { ChevronRight, CircleHelp, ImagePlus, Lock, Mic, Paperclip, Square, X } from 'lucide-react';
 
 import {
-  SEED_EXCLUDED_ROLES,
   buildSeedItems,
-  classifySeedText,
-  defaultSeedChecked,
+  editSeedItemText,
+  hasSeedAssistantContext,
+  mergeSeedItems,
+  reclassifySeedItems,
   seedReceiverRoles,
   serializeContextSeed,
+  setAllSeedItemsChecked,
+  toggleSeedItem,
+  toggleSeedItemAssistant,
   type RaceSeedItem,
-  type RaceSeedItemKind,
+  type RaceSeedMode,
 } from '@shared/raceSeed';
-import { useLocale, useT, type MobileMsgKey } from '../i18n';
+import { useLocale, useT } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { engineLabel as getEngineLabel, type EngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -42,6 +47,7 @@ import AttachmentChip from './AttachmentChip';
 import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
+import MobileContextSeedEditor from './MobileContextSeedEditor';
 import { Segmented } from './Segmented';
 import { SelectSheet, type SelectOption } from './SelectSheet';
 import { Sheet } from './Sheet';
@@ -53,20 +59,11 @@ import type {
   RemoteRaceAdoptStrategy,
   RemoteRaceDefaults,
   RemoteRacePreJudgeMode,
-  RemoteMessage,
   RemoteRaceRole,
   RemoteRaceRoleConfig,
 } from '../rpc/protocol';
 
-type SeedKind = Exclude<RaceSeedItemKind, 'normal'>;
-
-/** 非正式要求的原因标签（normal 不展示）。 */
-const SEED_KIND_KEY: Record<SeedKind, MobileMsgKey> = {
-  ack: 'raceSeedKindAck',
-  op: 'raceSeedKindOp',
-  vague: 'raceSeedKindVague',
-  dup: 'raceSeedKindDup',
-};
+import { raceSeedHistory, type MessageWindow } from '../pages/messageWindow';
 
 type RoleField = 'engine' | 'model' | 'effort';
 
@@ -100,16 +97,13 @@ export default function RaceFireSheet({
   open,
   onClose,
   sessionId,
-  messages,
-  historyIncomplete,
+  historyWindow,
 }: {
   open: boolean;
   onClose: () => void;
   sessionId: string;
-  /** 宿主对话已加载的消息（摘录条目来源：只取 kind === 'user'）。 */
-  messages?: RemoteMessage[];
-  /** 宿主对话还有更早的消息未加载 —— 摘录只覆盖已加载部分，面板需如实提示。 */
-  historyIncomplete?: boolean;
+  /** 宿主对话已加载消息窗口（消息 / start / gap 同源，缺口用于防止跨轮错配）。 */
+  historyWindow?: MessageWindow;
 }): JSX.Element | null {
   const t = useT();
   const [locale] = useLocale();
@@ -131,13 +125,17 @@ export default function RaceFireSheet({
   /** 非图片任务附件（PDF / Office / 文本 / 代码）：与图片同生命周期，发令后丢弃。 */
   const [docs, setDocs] = useState<DraftDocument[]>([]);
   const [sending, setSending] = useState(false);
-  // 摘录「携带我历次的要求」：条目可勾选/编辑，发令时序列化随 race.create 上传。
+  // 摘录「携带本对话上下文」：条目可勾选/编辑，发令时序列化随 race.create 上传。
   const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
   const [withContext, setWithContext] = useState(true);
-  const [seedExpanded, setSeedExpanded] = useState(false);
-  const [seedEditingId, setSeedEditingId] = useState<string | null>(null);
-  const [seedTipOpen, setSeedTipOpen] = useState(false);
+  /** 摘录模式：仅我的要求（默认，防锚定）/ 完整对话脉络（含助手分析与文件定位）。 */
+  const [seedMode, setSeedMode] = useState<RaceSeedMode>('user-only');
   const seedTouched = useRef<Set<string>>(new Set());
+  /** 本次打开是否已经建过摘录（区分「首次打开重建」与「打开期间消息更新合并」）。 */
+  const seedOpened = useRef(false);
+  /** 供消息更新 effect 读取最新任务书，避免把 prompt 放进依赖导致每次输入重扫消息。 */
+  const promptRef = useRef('');
+  promptRef.current = prompt;
   const [picker, setPicker] = useState<{ role: RemoteRaceRole; field: RoleField } | null>(null);
   // 只读 DSH 附翼的 ⓘ 原因说明展开态（按角色互斥，同一时间最多展开一行）。
   const [presetWhyRole, setPresetWhyRole] = useState<RemoteRaceRole | null>(null);
@@ -188,45 +186,63 @@ export default function RaceFireSheet({
     hapticOnStop: true,
   });
 
-  // 打开即按宿主对话重建摘录条目（每次发令都是新的一场，手动痕迹清空）。
+  // 打开即按宿主对话重建摘录条目（每次发令都是新的一场，手动痕迹与模式清空）。
   useEffect(() => {
     if (!open) return;
     seedTouched.current = new Set();
-    setSeedItems(buildSeedItems(messages ?? [], ''));
     setWithContext(true);
-    setSeedExpanded(false);
-    setSeedEditingId(null);
-    setSeedTipOpen(false);
+    setSeedMode('user-only');
   }, [open]);
 
-  // 任务书变化 → 重算条目分类与默认勾选态（用户手动碰过的条目保持不动）。
+  // 摘录条目：首次打开重建；打开期间宿主对话仍在流式完成 / 窗口补拉时，
+  // 按消息 ID 合并最新助手素材，保留用户已编辑文本、勾选态与单轮助手开关。
+  useEffect(() => {
+    if (!open) {
+      seedOpened.current = false;
+      return;
+    }
+    // 先捕获本次是否为「更新合并」：updater 可能在后续 render 才执行，
+    // 若在 setSeedItems 之后再改 ref，重开时会误走 merge 而沿用上一场编辑。
+    const shouldMerge = seedOpened.current;
+    const history = raceSeedHistory(historyWindow);
+    const fresh = buildSeedItems(history.messages, '', locale, history.gapIndex);
+    setSeedItems((prev) => {
+      const merged = shouldMerge ? mergeSeedItems(prev, fresh) : fresh;
+      return reclassifySeedItems(merged, promptRef.current, seedTouched.current);
+    });
+    seedOpened.current = true;
+  }, [open, historyWindow, locale]);
+
+  const historyIncomplete = raceSeedHistory(historyWindow).incomplete;
+
+  // 助手素材消失时，已选的完整脉络必须退回仅我的要求（同桌面）。
   useEffect(() => {
     if (!open) return;
-    setSeedItems((prev) => {
-      let changed = false;
-      const next = prev.map((it) => {
-        const kind = classifySeedText(it.text, prompt);
-        const checked = seedTouched.current.has(it.id) ? it.checked : defaultSeedChecked(kind);
-        if (kind === it.kind && checked === it.checked) return it;
-        changed = true;
-        return { ...it, kind, checked };
-      });
-      return changed ? next : prev;
-    });
+    if (seedMode === 'conversation' && !hasSeedAssistantContext(seedItems)) setSeedMode('user-only');
+  }, [open, seedMode, seedItems]);
+
+  // 任务书变化 → 重算条目分类与默认勾选态（共享实现；用户手动碰过的条目保持不动）。
+  useEffect(() => {
+    if (!open) return;
+    setSeedItems((prev) => reclassifySeedItems(prev, prompt, seedTouched.current));
   }, [open, prompt]);
 
-  const toggleSeedItem = (id: string): void => {
+  const handleToggleSeed = (id: string): void => {
     seedTouched.current.add(id);
-    setSeedItems((prev) => prev.map((it) => (it.id === id ? { ...it, checked: !it.checked } : it)));
+    setSeedItems((prev) => toggleSeedItem(prev, id));
   };
   /** 编辑只改摘录条目，绝不回写宿主对话的原消息。 */
-  const editSeedItem = (id: string, text: string): void => {
+  const handleEditSeed = (id: string, text: string): void => {
     seedTouched.current.add(id);
-    setSeedItems((prev) => prev.map((it) => (it.id === id ? { ...it, text } : it)));
+    setSeedItems((prev) => editSeedItemText(prev, id, text));
   };
-  const toggleAllSeedItems = (checked: boolean): void => {
+  const handleToggleAllSeeds = (checked: boolean): void => {
     seedTouched.current = new Set(seedItems.map((it) => it.id));
-    setSeedItems((prev) => prev.map((it) => ({ ...it, checked })));
+    setSeedItems((prev) => setAllSeedItemsChecked(prev, checked));
+  };
+  /** 单轮助手分析开关：只影响 conversation 模式的序列化，不动勾选态。 */
+  const handleToggleSeedAssistant = (id: string): void => {
+    setSeedItems((prev) => toggleSeedItemAssistant(prev, id));
   };
 
   const fileRef = useRef<HTMLInputElement>(null);
@@ -468,7 +484,7 @@ export default function RaceFireSheet({
         documents: docs.length > 0 ? draftDocumentsToPayload(docs) : undefined,
         // 摘要载荷：宿主消息在手上时**总是**带上（关掉 = 空串，服务端以参数存在
         // 为准，不回落自动生成）；手里没有消息时才缺席，交服务端按同口径兜底。
-        contextSeed: (messages?.length ?? 0) > 0 ? (withContext ? serializeContextSeed(seedItems, locale) : '') : undefined,
+        contextSeed: raceSeedHistory(historyWindow).messages.length > 0 ? (withContext ? serializeContextSeed(seedItems, locale, seedMode) : '') : undefined,
       });
       onClose();
       showToast(t('raceFireSuccess'));
@@ -482,15 +498,8 @@ export default function RaceFireSheet({
     }
   };
 
-  const seedCheckedCount = seedItems.filter((it) => it.checked).length;
-  const seedChars = serializeContextSeed(seedItems, locale).length;
-  /** 说明图标的收件人清单取自共享契约表（后端改分发时 UI 自动跟随）。 */
-  const roleLabel = (role: string): string => t(`raceRole${role[0]!.toUpperCase()}${role.slice(1)}` as MobileMsgKey);
+  /** 本场实际收件人（选手 C / AI 初审按当场配置出现），摘录编辑器据此渲染说明。 */
   const seedRecipients = seedReceiverRoles({ racerC, preJudge: preJudgeMode === 'suggest' || preJudgeMode === 'auto' });
-  const receiverLabels = {
-    to: seedRecipients.map(roleLabel).join(' · '),
-    not: SEED_EXCLUDED_ROLES.map((r) => roleLabel(r)).join(' · '),
-  };
 
   const visibleRoles = [...ROLE_ORDER.filter((r) => r !== 'racerC' || racerC), ...(preJudgeMode === 'suggest' || preJudgeMode === 'auto' ? (['preJudge'] as RemoteRaceRole[]) : [])];
   const pickerRole = picker?.role;
@@ -653,120 +662,22 @@ export default function RaceFireSheet({
             )}
           </div>
 
-          {/* 摘录：携带我历次的要求（只带用户原话；逐条勾选 / 就地编辑） */}
-          {seedItems.length > 0 && (
-            <div className="mt-3 rounded-xl" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
-              <div className="flex items-center gap-2 px-3 py-2">
-                <label className="flex items-center gap-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-                  <input type="checkbox" checked={withContext} onChange={(e) => setWithContext(e.target.checked)} />
-                  {t('raceWithContext')}
-                </label>
-                {/* 说明图标：纯 CSS 上下文锚定 + 显式锚定角（契约 175），零运行时测量 */}
-                <div className="relative shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setSeedTipOpen((v) => !v)}
-                    aria-label={t('raceSeedTipTitle')}
-                    className="flex items-center transition active:scale-90"
-                    style={{ color: 'var(--ink-faint)' }}
-                  >
-                    <CircleHelp size={13} />
-                  </button>
-                  {seedTipOpen && (
-                    <div
-                      className="absolute bottom-full left-0 z-40 mb-1 space-y-1.5 rounded-xl p-2.5 text-[11px] shadow-lg"
-                      style={{
-                        width: 'min(280px, calc(100vw - 59px))',
-                        transformOrigin: 'bottom left',
-                        background: 'var(--bg-panel)',
-                        border: '1px solid var(--line)',
-                      }}
-                    >
-                      <div className="font-medium" style={{ color: 'var(--ink)' }}>{t('raceSeedTipTitle')}</div>
-                      <div style={{ color: 'var(--ink-soft)' }}>✓ {receiverLabels.to}</div>
-                      <div style={{ color: 'var(--ink-soft)' }}>✕ {receiverLabels.not}</div>
-                      <div className="leading-relaxed" style={{ color: 'var(--ink-faint)' }}>{t('raceSeedTipWhy')}</div>
-                    </div>
-                  )}
-                </div>
-                <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                  {t('raceSeedCount', { n: seedCheckedCount, total: seedItems.length })}
-                  {withContext && seedCheckedCount > 0 ? ` · ${t('raceSeedChars', { n: seedChars })}` : ''}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setSeedExpanded((v) => !v)}
-                  aria-label={t('raceSeedExpand')}
-                  className="ml-auto flex items-center transition active:scale-90"
-                  style={{ color: 'var(--ink-faint)' }}
-                >
-                  <ChevronDown
-                    size={14}
-                    style={{ transform: seedExpanded ? 'rotate(180deg)' : undefined, transition: 'transform 200ms' }}
-                  />
-                </button>
-              </div>
-              {/* 覆盖范围提示：手机只持有已加载窗口，未加载的早期提问不在列表里，
-                  而本机生成的是权威载荷（服务端不兜底）—— 必须常驻可见，不能只在展开区。 */}
-              {historyIncomplete && (
-                <div className="px-3 pb-1.5 text-[10.5px]" style={{ color: 'var(--warn)' }}>
-                  · {t('raceSeedHistoryPartial')}
-                </div>
-              )}
-              {seedExpanded && (
-                <div className="px-3 py-2" style={{ borderTop: '1px solid var(--line)' }}>
-                  <div className="mb-1 flex items-center gap-3 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                    <button type="button" onClick={() => toggleAllSeedItems(true)}>{t('raceSeedSelectAll')}</button>
-                    <button type="button" onClick={() => toggleAllSeedItems(false)}>{t('raceSeedSelectNone')}</button>
-                    <span className="ml-auto truncate">{t('raceSeedEditHint')}</span>
-                  </div>
-                  <div className={`max-h-56 overflow-y-auto ${withContext ? '' : 'opacity-50'}`}>
-                    {seedItems.map((it) => (
-                      <div key={it.id} className="flex items-start gap-2 py-1">
-                        <input
-                          type="checkbox"
-                          className="mt-1.5 shrink-0"
-                          checked={it.checked}
-                          disabled={!withContext}
-                          onChange={() => toggleSeedItem(it.id)}
-                        />
-                        <div className="min-w-0 flex-1">
-                          {seedEditingId === it.id ? (
-                            <textarea
-                              autoFocus
-                              value={it.text}
-                              rows={3}
-                              onChange={(e) => editSeedItem(it.id, e.target.value)}
-                              onBlur={() => setSeedEditingId(null)}
-                              className="w-full resize-none rounded-lg px-2 py-1 text-[12px] leading-snug outline-none"
-                              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-                            />
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setSeedEditingId(it.id)}
-                              className="block w-full text-left text-[12px] leading-snug"
-                              style={{ color: 'var(--ink)' }}
-                            >
-                              <span className="line-clamp-2">{it.text}</span>
-                            </button>
-                          )}
-                          {it.kind !== 'normal' && seedEditingId !== it.id && (
-                            <span
-                              className="mt-0.5 inline-block rounded px-1.5 py-0.5 text-[10.5px]"
-                              style={{ background: 'var(--bg-hover)', color: 'var(--ink-faint)' }}
-                            >
-                              {t(SEED_KIND_KEY[it.kind as SeedKind])}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
+          {/* 摘录：携带本对话上下文（逐条勾选 / 就地编辑；有助手产出时可选完整脉络） */}
+          <MobileContextSeedEditor
+            items={seedItems}
+            enabled={withContext}
+            open={open}
+            mode={seedMode}
+            recipients={seedRecipients}
+            lang={locale}
+            historyIncomplete={historyIncomplete}
+            onToggleEnabled={setWithContext}
+            onModeChange={setSeedMode}
+            onToggle={handleToggleSeed}
+            onEdit={handleEditSeed}
+            onToggleAll={handleToggleAllSeeds}
+            onToggleAssistant={handleToggleSeedAssistant}
+          />
 
           {/* 角色配置 */}
           <div className="mt-3">

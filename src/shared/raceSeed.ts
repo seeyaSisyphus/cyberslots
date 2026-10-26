@@ -7,15 +7,18 @@
  * SEED_EXCLUDED_ROLES）。
  *
  * 设计要点：
- *  - 只收用户原话，不收助手正文 —— 助手正文本身是一份进行中的方案，
- *    整段喂给选手会把两份方案锚定到同一方向，吃掉赛马"独立竞速"的价值。
+ *  - 双模式（RaceSeedMode）：`user-only`（默认）只收用户原话 —— 助手正文本身
+ *    是一份进行中的方案，整段喂给选手会把两份方案锚定到同一方向，吃掉赛马
+ *    "独立竞速"的价值；`conversation` 由用户显式选择，按轮次额外携带助手最终
+ *    分析、工具文件定位与历史赛马交付方案（每条助手块还可单独关闭）。
  *  - 分类（确认类/操作指令/无信息量/与任务重复）只决定**默认勾选态**，
  *    不删条目：误判成本不对称，宁可漏判留噪音，不可误杀用户真要求。
  *  - 平台无关（无 Electron / DOM / i18n 依赖），双端经 `@shared/raceSeed`
- *    复用同一实现（契约 24：跨端共享纯逻辑单实现）。
+ *    复用同一实现（契约 24：跨端共享纯逻辑单实现 / 契约 202：单真源收口）。
  */
 
 import type { RaceRole } from './race';
+import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 
 export type SeedLang = 'zh' | 'en';
 
@@ -61,17 +64,130 @@ export interface RaceSeedItem {
   kind: RaceSeedItemKind;
   /** 勾选态（默认由 defaultSeedChecked 决定）。 */
   checked: boolean;
+  /** conversation 模式：本轮助手最终分析（工具文件锚点 + 正文）。无助手产出时省略。 */
+  assistantText?: string;
+  /** 本轮去重文件数（UI 胶囊显示）。 */
+  fileCount?: number;
+  /** conversation 模式下本轮是否带助手分析；有 assistantText 时默认 true。 */
+  includeAssistant?: boolean;
+  /** 该条来自历史赛马交付卡（上一场赛马的最终方案）。 */
+  isRaceResult?: boolean;
+  /** 历史赛马卡的任务要求（conversation 模式的顶层行用它，user-only 仍用原 text）。 */
+  raceResultPrompt?: string;
+  /** 历史赛马卡是否已交付（未交付时如实标注，不冒充「已核实事实」）。 */
+  raceResultDelivered?: boolean;
+  /** 历史赛马卡审计是否通过（false 时标注审计未通过）。 */
+  raceResultAuditPassed?: boolean;
+  /** 历史赛马卡是否人工放行（与 auditPassed:false 组合标注）。 */
+  raceResultOverridden?: boolean;
+  /** 用户是否编辑过本条目（conversation 模式对赛马卡改用编辑后的文本）。 */
+  textEdited?: boolean;
 }
 
-/** buildSeedItems 的最小结构要求（UnifiedMessage 结构兼容：非文本成员无 text）。 */
+/** 摘录模式：仅我的要求（默认，防锚定）/ 完整对话脉络（含助手分析与文件定位）。 */
+export type RaceSeedMode = 'user-only' | 'conversation';
+
+/** buildSeedItems 的最小结构要求（UnifiedMessage / RemoteMessage 顶层同构）。 */
 export interface SeedSourceMessage {
   kind: string;
   id: string;
   text?: string;
+  /** 回合号：手机消息窗口可能有缺口，归属校验用它，避免跨轮错配。 */
+  turnId?: number;
+  /** text 消息是否仍在流式（true 不纳入）。 */
+  streaming?: boolean;
+  /** 引擎声明的计划正文卡：即使内容像围栏/记账也保留（既有例外语义）。 */
+  planDoc?: boolean;
+  /** user 消息携带的赛马交付卡。 */
+  raceResult?: {
+    raceId: string;
+    prompt: string;
+    finalPlan: string;
+    version: number;
+    delivered: boolean;
+    auditPassed?: boolean;
+    overridden?: boolean;
+  };
+  /** tool_call 的路径/状态（桌面 UnifiedMessage 与手机 RemoteMessage 顶层同构）。 */
+  toolName?: string;
+  toolKind?: string;
+  status?: string;
+  locations?: readonly string[];
+}
+
+/**
+ * 摘录条目数（按顶层 `N. ` 编号行计），供 RaceView 回看 chip 与测试共用。
+ * 条目正文续行在序列化时统一缩进，故用户正文中的编号列表不会被误计。
+ */
+export function countSeedEntries(seed: string): number {
+  const numbered = seed.split('\n').filter((line) => /^\d+\.\s/.test(line)).length;
+  return numbered || Math.max(1, seed.split('\n').length - 1);
 }
 
 /** 摘录正文上限（字符）。超出按**条目边界**截断并注明，绝不从中途切句。 */
 export const SEED_TEXT_MAX = 8000;
+
+/** conversation 模式总预算：用户要求优先占满，助手分析只吃剩余额度。 */
+export const SEED_CONVERSATION_TEXT_MAX = 24_000;
+
+/** 单轮助手分析上限（作用于文件轨迹 + 历史赛马方案 + 本轮正文的最终合成文本）。 */
+export const SEED_ASSISTANT_TURN_MAX = 6000;
+
+/** 单轮工具文件轨迹上限（去重后）。 */
+const SEED_TURN_FILES_MAX = 12;
+
+/** 助手分析截断标记（保头保尾之间的可见信号）。 */
+const SEED_ASSISTANT_TRUNC: Record<SeedLang, string> = {
+  zh: '\n…（本轮助手分析过长，已截断）…\n',
+  en: '\n… (assistant analysis truncated) …\n',
+};
+
+/** 工具文件轨迹前缀。 */
+const SEED_FILES_PREFIX: Record<SeedLang, string> = {
+  zh: '涉及文件：',
+  en: 'Files: ',
+};
+
+/** 历史赛马卡在 conversation 模式下的顶层要求前缀。 */
+const SEED_RACE_PREFIX: Record<SeedLang, string> = {
+  zh: '上一场赛马：',
+  en: 'Previous race: ',
+};
+
+/** 历史赛马卡未交付时的顶层要求前缀（不冒充「已核实事实」）。 */
+const SEED_RACE_PREFIX_UNDELIVERED: Record<SeedLang, string> = {
+  zh: '上一场赛马（未交付）：',
+  en: 'Previous race (not delivered): ',
+};
+
+/** 历史赛马卡审计未通过但人工放行时的顶层要求前缀。 */
+const SEED_RACE_PREFIX_MANUAL: Record<SeedLang, string> = {
+  zh: '上一场赛马（审计未通过 · 人工放行）：',
+  en: 'Previous race (audit failed · manually approved): ',
+};
+
+/** 历史赛马最终方案块标题（未交付 / 审计未通过人工放行都如实标注）。 */
+function racePlanHeader(
+  lang: SeedLang,
+  version: number,
+  delivered: boolean,
+  auditPassed?: boolean,
+  overridden?: boolean,
+): string {
+  if (!delivered) {
+    return lang === 'en'
+      ? `[Previous race final plan v${version} (not delivered)]`
+      : `【上一场赛马最终方案 v${version}（未交付）】`;
+  }
+  if (overridden || auditPassed === false) {
+    return lang === 'en'
+      ? `[Previous race final plan v${version} (audit failed · manually approved)]`
+      : `【上一场赛马最终方案 v${version}（审计未通过 · 人工放行）】`;
+  }
+  return lang === 'en'
+    ? `[Previous race final plan v${version}]`
+    : `【上一场赛马最终方案 v${version}】`;
+}
 
 // -------------------------------------------------------------- 分类
 
@@ -154,20 +270,281 @@ export function defaultSeedChecked(kind: RaceSeedItemKind): boolean {
   return kind === 'normal';
 }
 
+/** 一轮草稿：一条 user 开启，其后到下一个 user 之前的助手正文/工具轨迹归入本轮。 */
+interface SeedRound {
+  item: RaceSeedItem;
+  /** raceResult 的既有方案正文（与助手正文/文件轨迹合成后统一受 6000 字上限）。 */
+  base?: string;
+  /** 本轮助手正文（已 trim，按出现顺序）。 */
+  bodies: string[];
+  /** 本轮工具文件路径（去重、保序、上限 SEED_TURN_FILES_MAX）。 */
+  files: string[];
+  /** 本轮的 turnId（用于手机窗口缺口时拒绝跨轮错配）。 */
+  turnId?: number;
+}
+
+/** 单轮助手分析上限：作用于「文件轨迹 + 历史赛马方案 + 本轮正文」的最终合成文本；
+ *  超限时保头 70% + 截断标记 + 尾部 30%，含标记总长 ≤ 上限。 */
+function capAssistantText(text: string, lang: SeedLang): string {
+  if (text.length <= SEED_ASSISTANT_TURN_MAX) return text;
+  const marker = SEED_ASSISTANT_TRUNC[lang];
+  const budget = SEED_ASSISTANT_TURN_MAX - marker.length;
+  const head = Math.floor(budget * 0.7);
+  const tail = budget - head;
+  return `${text.slice(0, head)}${marker}${text.slice(-tail)}`;
+}
+
+/** 收集工具文件路径：去重、保序、上限 12；失败工具仍保留（失败尝试也是线索）。 */
+function pushTurnFiles(files: string[], locations: readonly string[] | undefined): void {
+  if (!locations?.length) return;
+  for (const raw of locations) {
+    if (files.length >= SEED_TURN_FILES_MAX) return;
+    const path = raw.trim();
+    if (!path || files.includes(path)) continue;
+    files.push(path);
+  }
+}
+
+/** 合成 assistantText：先列文件、再接正文；两者都无 → undefined（字段整体省略）。 */
+function assembleAssistantText(files: readonly string[], body: string, lang: SeedLang): string | undefined {
+  const parts: string[] = [];
+  if (files.length) parts.push(`${SEED_FILES_PREFIX[lang]}${files.join(lang === 'en' ? ', ' : '、')}`);
+  if (body) parts.push(body);
+  return parts.length ? parts.join('\n\n') : undefined;
+}
+
 /**
  * 宿主对话 → 候选条目（仅用户消息，时间正序，带分类与默认勾选态）。
- * 助手正文、工具卡片、思考均不进 —— 见文件头设计要点。
+ *
+ * 轮次归属：每条 user 开启一轮；其后到下一个 user 之前的 `text` / `tool_call`
+ * 归入该轮，合成 `assistantText`（工具文件锚点 + 助手正文）与 `fileCount`。
+ * 手机消息窗口可能 prefix + tail 中间有缺口：用 `turnId` 校验归属，turnId 不一致
+ * 即视为不可确认的尾部内容并丢弃，绝不把后一轮分析挂到前一轮要求上。
+ * user-only 模式只消费 `text`，这些新字段不影响旧输出（§1.2.6：无助手产出的
+ * 轮次整体省略字段，旧断言 `toEqual` 不受影响）。
  */
-export function buildSeedItems(messages: readonly SeedSourceMessage[], prompt: string): RaceSeedItem[] {
+export function buildSeedItems(
+  messages: readonly SeedSourceMessage[],
+  prompt: string,
+  lang: SeedLang = 'zh',
+  /** 手机消息窗口中间缺口在 messages 数组中的起始下标（prefix 段之后）。
+   *  缺口后的前导助手正文/工具轨迹不可归属，必须丢弃到下一个 user 为止。 */
+  gapIndex?: number,
+): RaceSeedItem[] {
   const out: RaceSeedItem[] = [];
-  for (const m of messages) {
-    if (m.kind !== 'user') continue;
-    const text = (m.text ?? '').trim();
-    if (!text) continue;
-    const kind = classifySeedText(text, prompt);
-    out.push({ id: m.id, text, kind, checked: defaultSeedChecked(kind) });
+  let round: SeedRound | null = null;
+  let afterGap = false;
+
+  const closeRound = (): void => {
+    if (!round) return;
+    const cur = round;
+    round = null;
+    const collected = cur.bodies.join('\n\n').trim();
+    const body = [cur.base, collected].filter((s): s is string => !!s).join('\n\n');
+    // 单轮上限必须作用于「文件轨迹 + 正文」的最终合成文本：历史赛马最终方案
+    // 走 cur.base，若只截 bodies 会让 raceResult 的整份方案绕过 6000 字上限。
+    const raw = assembleAssistantText(cur.files, body, lang);
+    const assistantText = raw ? capAssistantText(raw, lang) : undefined;
+    if (!assistantText) return;
+    cur.item.assistantText = assistantText;
+    cur.item.fileCount = cur.files.length;
+    cur.item.includeAssistant = true;
+  };
+
+  /** 当前轮与消息 turnId 不匹配 → 该内容不可归属，整轮封口并丢弃后续尾部内容。
+   *  仅对正数 turnId 严格校验：-1（乐观/未回填）与 0（远程 echo/会话级）是哨兵，
+   *  按旧行为顺序归轮，避免把真实助手正文误判成窗口缺口。 */
+  const belongsToRound = (m: SeedSourceMessage): boolean => {
+    if (!round) return false;
+    const a = round.turnId;
+    const b = m.turnId;
+    if (a === undefined || b === undefined || a <= 0 || b <= 0) return true;
+    return a === b;
+  };
+
+  for (let idx = 0; idx < messages.length; idx++) {
+    const m = messages[idx]!;
+    if (gapIndex !== undefined && idx === gapIndex) {
+      // 缺口边界：先封口 prefix 段；tail 段在遇到可确认的新 user 前一律丢弃。
+      closeRound();
+      afterGap = true;
+    }
+    if (m.kind === 'user') {
+      closeRound();
+      afterGap = false;
+      // 历史赛马交付卡：text 保持宿主原消息（user-only 逐字节兼容）；
+      // conversation 模式另用 raceResultPrompt 生成友好顶层行。
+      const text = (m.text ?? '').trim();
+      if (!text) continue;
+      const kind = classifySeedText(text, prompt);
+      const item: RaceSeedItem = { id: m.id, text, kind, checked: defaultSeedChecked(kind) };
+      out.push(item);
+      const race = m.raceResult;
+      if (race) {
+        const plan = (race.finalPlan ?? '').trim();
+        item.isRaceResult = true;
+        item.raceResultPrompt = (race.prompt ?? '').trim();
+        const delivered = race.delivered !== false;
+        item.raceResultDelivered = delivered;
+        item.raceResultAuditPassed = race.auditPassed;
+        item.raceResultOverridden = race.overridden;
+        const header = racePlanHeader(lang, race.version, delivered, race.auditPassed, race.overridden);
+        round = { item, base: plan ? `${header}\n${plan}` : header, bodies: [], files: [], turnId: m.turnId };
+      } else {
+        round = { item, bodies: [], files: [], turnId: m.turnId };
+      }
+      continue;
+    }
+    // 缺口后的前导助手内容不可归属：丢弃到下一个 user 为止（含 tool_call）。
+    if (afterGap) continue;
+    // 只有参与助手分析聚合的 text / tool_call 才做归属校验；system/plan/error 等
+    // 公告与卡片插在回合中间时必须直接跳过，绝不能 closeRound 把后续正文丢掉。
+    if (m.kind === 'text') {
+      if (!round) continue; // 首条 user 之前的助手产出无归属轮次
+      if (!belongsToRound(m)) {
+        // 手机窗口缺口：后面的 tail 属于缺失的 user 轮次，不能挂到当前要求上。
+        closeRound();
+        continue;
+      }
+      if (m.streaming) continue;
+      const text = (m.text ?? '').trim();
+      if (!text) continue;
+      // 引擎内部记账（omp 自动压缩的 <analysis>/<summary> 信封）与裸围栏碎片
+      // 不是助手对用户的回复，不能进入赛马摘录；判据与对话流/transcript 同源。
+      // planDoc 是引擎声明的权威计划正文，保留既有例外。
+      if (!m.planDoc && (isEngineBookkeepingText(text) || isFenceOnlyText(text))) continue;
+      round.bodies.push(text);
+      continue;
+    }
+    if (m.kind === 'tool_call') {
+      if (!round) continue;
+      if (!belongsToRound(m)) {
+        closeRound();
+        continue;
+      }
+      pushTurnFiles(round.files, m.locations);
+    }
   }
+  closeRound();
   return out;
+}
+
+/**
+ * 消息流更新（流式完成 / 手机窗口补拉）时，把最新助手素材合并进现有条目：
+ *  - 保留用户已编辑的 `text`、勾选态与单轮助手开关；
+ *  - 用 fresh 的助手正文/文件数/赛马卡元信息覆盖旧值；
+ *  - 新出现的用户消息直接追加。
+ * 无变化时返回原数组引用（React 据此省一次渲染）。
+ */
+export function mergeSeedItems(prev: readonly RaceSeedItem[], fresh: readonly RaceSeedItem[]): RaceSeedItem[] {
+  const prevById = new Map(prev.map((it) => [it.id, it]));
+  let changed = prev.length !== fresh.length;
+  const next = fresh.map((f) => {
+    const p = prevById.get(f.id);
+    if (!p) {
+      changed = true;
+      return f;
+    }
+    const merged: RaceSeedItem = {
+      ...f,
+      // 只有用户真的编辑过才保留旧文本；未编辑条目必须接受宿主最新文本
+      // （例如 raceResult 交付态被主进程改写后，面板不能继续带过期报告）。
+      text: p.textEdited ? p.text : f.text,
+      checked: p.checked,
+      ...(p.includeAssistant !== undefined ? { includeAssistant: p.includeAssistant } : {}),
+      ...(p.textEdited ? { textEdited: true } : {}),
+    };
+    const same =
+      p.text === merged.text &&
+      p.checked === merged.checked &&
+      p.kind === merged.kind &&
+      p.assistantText === merged.assistantText &&
+      p.fileCount === merged.fileCount &&
+      p.includeAssistant === merged.includeAssistant &&
+      p.isRaceResult === merged.isRaceResult &&
+      p.raceResultPrompt === merged.raceResultPrompt &&
+      p.raceResultDelivered === merged.raceResultDelivered &&
+      p.raceResultAuditPassed === merged.raceResultAuditPassed &&
+      p.raceResultOverridden === merged.raceResultOverridden &&
+      p.textEdited === merged.textEdited;
+    if (!same) changed = true;
+    return merged;
+  });
+  return changed ? next : (prev as RaceSeedItem[]);
+}
+
+// ------------------------------------------------------ 条目状态转换（双端共用）
+
+/**
+ * 任务书变化 → 重算分类与默认勾选态（用户手动碰过的条目保留原勾选）。
+ * 无任何变化时返回原数组引用（React 据此省一次渲染）。
+ */
+export function reclassifySeedItems(
+  items: readonly RaceSeedItem[],
+  prompt: string,
+  touchedIds: ReadonlySet<string>,
+): RaceSeedItem[] {
+  let changed = false;
+  const next = items.map((it) => {
+    const kind = classifySeedText(it.text, prompt);
+    const checked = touchedIds.has(it.id) ? it.checked : defaultSeedChecked(kind);
+    if (kind === it.kind && checked === it.checked) return it;
+    changed = true;
+    return { ...it, kind, checked };
+  });
+  return changed ? next : (items as RaceSeedItem[]);
+}
+
+/** 勾选/取消单条（其余条目原样）。 */
+export function toggleSeedItem(items: readonly RaceSeedItem[], id: string): RaceSeedItem[] {
+  let changed = false;
+  const next = items.map((it) => {
+    if (it.id !== id) return it;
+    changed = true;
+    return { ...it, checked: !it.checked };
+  });
+  return changed ? next : (items as RaceSeedItem[]);
+}
+
+/** 编辑单条文本（只改摘录条目，绝不回写宿主对话）。 */
+export function editSeedItemText(items: readonly RaceSeedItem[], id: string, text: string): RaceSeedItem[] {
+  let changed = false;
+  const next = items.map((it) => {
+    if (it.id !== id || it.text === text) return it;
+    changed = true;
+    return { ...it, text, textEdited: true };
+  });
+  return changed ? next : (items as RaceSeedItem[]);
+}
+
+/**
+ * 切换单轮助手分析：只对带 assistantText 的条目生效（默认 true → 关 → 开）。
+ * 没有助手内容的条目原样返回（避免 UI 胶囊在空条目上撒谎）。
+ */
+export function toggleSeedItemAssistant(items: readonly RaceSeedItem[], id: string): RaceSeedItem[] {
+  let changed = false;
+  const next = items.map((it) => {
+    if (it.id !== id || !it.assistantText) return it;
+    changed = true;
+    return { ...it, includeAssistant: !(it.includeAssistant ?? true) };
+  });
+  return changed ? next : (items as RaceSeedItem[]);
+}
+
+/** 全选/全不选（手动决定，调用方负责把它们记入 touchedIds）。 */
+export function setAllSeedItemsChecked(items: readonly RaceSeedItem[], checked: boolean): RaceSeedItem[] {
+  let changed = false;
+  const next = items.map((it) => {
+    if (it.checked === checked) return it;
+    changed = true;
+    return { ...it, checked };
+  });
+  return changed ? next : (items as RaceSeedItem[]);
+}
+
+/** 是否存在可切换的助手分析（决定编辑区是否展示「仅我的要求 / 完整对话脉络」分段）。 */
+export function hasSeedAssistantContext(items: readonly RaceSeedItem[]): boolean {
+  return items.some((it) => !!it.assistantText?.trim());
 }
 
 // ---------------------------------------------------------- 序列化
@@ -189,11 +566,172 @@ const SEED_TRUNCATED: Record<SeedLang, string> = {
 /** 首条就超上限时的保头留白（给序号与省略号留位）。 */
 const SEED_FIRST_RESERVE = 24;
 
+/** conversation 模式标题（isConversationSeed 的判据真源；导出供测试与提示词层复用）。 */
+export const SEED_CONVERSATION_TITLE: Record<SeedLang, string> = {
+  zh: '【前序对话脉络（按时间顺序 · 含我方要求与助手调研分析）】',
+  en: '[Prior conversation context (chronological · my requests + assistant research)]',
+};
+
+/** conversation 顶层要求行标签（顶层编号供回看计数）。 */
+const SEED_CONVERSATION_REQUEST: Record<SeedLang, string> = {
+  zh: '【我的要求】',
+  en: '[My request]',
+};
+
+/** 助手分析块标签（块内每行统一再缩进 3 空格）。 */
+const SEED_CONVERSATION_ASSISTANT: Record<SeedLang, string> = {
+  zh: '   【助手分析与定位】',
+  en: '   [Assistant analysis & locations]',
+};
+
+/** 单行成本口径与 user-only 一致：正文 + 1 个换行位。 */
+function lineCost(lines: readonly string[]): number {
+  let n = 0;
+  for (const line of lines) n += line.length + 1;
+  return n;
+}
+
+/** 截断信号行：预算只够一行时用它如实告知「此处有助手内容被截断」。 */
+const SEED_ASSISTANT_ELLIPSIS = '   …';
+
 /**
- * 勾选条目 → 摘录正文（注入 prompt 的最终文本）。
- * 空数组 / 无勾选 → 空串（调用方据此传 undefined，避免拼出空标题）。
+ * 渲染一条助手块（标签行 + 每行缩进 3 空格）；超出预算时尾部截断并加 `…`。
+ *
+ * 预算放不下整块时**绝不静默吞掉**用户显式选择的助手分析：只要还剩一行
+ * `   …` 的位置就输出该信号行（连标签都放不下时只输出信号行）；预算连信号行
+ * 都放不下（< 5 字）才返回空块 —— 此时不追加任何行，但仍标记 `truncated`
+ * 让后续助手块整体让位，且用户要求行一条都不会丢。
+ *
+ * 不变量：返回的 `lines` 的 `lineCost` 恒 ≤ `budget`（输出绝不越过
+ * SEED_CONVERSATION_TEXT_MAX）。
  */
-export function serializeContextSeed(items: readonly RaceSeedItem[], lang: SeedLang = 'zh'): string {
+function renderAssistantBlock(
+  label: string,
+  text: string,
+  budget: number,
+): { lines: string[]; truncated: boolean } {
+  const labelCost = label.length + 1;
+  const full = [label, ...text.split('\n').map((line) => `   ${line}`)];
+  if (lineCost(full) <= budget) return { lines: full, truncated: false };
+  const signalCost = SEED_ASSISTANT_ELLIPSIS.length + 1;
+  if (budget < labelCost + signalCost) {
+    return { lines: budget >= signalCost ? [SEED_ASSISTANT_ELLIPSIS] : [], truncated: true };
+  }
+  const lines: string[] = [label];
+  let remaining = budget - labelCost - signalCost;
+  for (const raw of text.split('\n')) {
+    const line = `   ${raw}`;
+    if (line.length + 1 <= remaining) {
+      lines.push(line);
+      remaining -= line.length + 1;
+      continue;
+    }
+    const room = remaining - 5; // 3 空格 + 省略号 + 换行 = 5 字开销
+    if (room > 0) lines.push(`   ${raw.slice(0, room)}…`);
+    lines.push(SEED_ASSISTANT_ELLIPSIS);
+    return { lines, truncated: true };
+  }
+  // 理论不可达（full 已判超预算，循环必在某个换行处返回）；兜底给可见信号。
+  lines.push(SEED_ASSISTANT_ELLIPSIS);
+  return { lines, truncated: true };
+}
+
+/**
+ * conversation 模式：用户要求行优先占满预算，助手块只吃剩余额度。
+ * 某个助手块装不下时尾部截断并加 `…`，后续助手块不再追加 —— 但**任何**用户
+ * 要求行都不会因助手块而丢失（阶段一已为全部要求行预留预算）。
+ */
+/** conversation 顶层要求行：历史赛马卡用任务要求（未交付如实标注），其余用用户原文。 */
+function conversationRequestText(it: RaceSeedItem, lang: SeedLang): string {
+  if (it.isRaceResult && it.raceResultPrompt && !it.textEdited) {
+    const prefix = it.raceResultDelivered === false
+      ? SEED_RACE_PREFIX_UNDELIVERED[lang]
+      : (it.raceResultOverridden || it.raceResultAuditPassed === false)
+        ? SEED_RACE_PREFIX_MANUAL[lang]
+        : SEED_RACE_PREFIX[lang];
+    return `${prefix}${it.raceResultPrompt}`;
+  }
+  // 用户编辑过（或旧卡无 prompt）→ 所见即所带，使用当前 text。
+  return it.text.trim();
+}
+
+function serializeConversationSeed(items: readonly RaceSeedItem[], lang: SeedLang): string {
+  const kept = items.filter((it) => it.checked && it.text.trim());
+  if (!kept.length) return '';
+  // 无实际助手块时只切换标题/导语（让 taskWithSeed 用 user-only 框注），
+  // 但仍走 conversationRequestText、编号格式与 24k 预算 —— 绝不能复用
+  // serializeUserOnlySeed：那会把历史赛马卡的宿主汇报全文重新带回，并把预算降回 8k。
+  const hasAssistantBlock = kept.some((it) => it.includeAssistant !== false && !!it.assistantText?.trim());
+  const title = hasAssistantBlock ? SEED_CONVERSATION_TITLE[lang] : SEED_TITLE[lang];
+
+  // 阶段一：仅要求行 —— 先算出它们占用的预算（含条目边界截断判定）。
+  //
+  // **截断标记也要占预算**：若首轮按满额 24k 排完要求行才发现还有条目装不下，
+  // 直接追加「已省略」标记会把输出顶出上限（实测 23960+2 条时越界 18 字）。
+  // 故先按满额试排；一旦判定会截断，再按「上限 − 标记成本」重排一次。这样
+  // 「不截断」路径仍可逐字用满 24k（既有精确预算用例锁定），截断路径也不越界。
+  // 例外：首条超限且首条保留位（SEED_FIRST_RESERVE）本身已覆盖标记成本时
+  // （zh 17 < 24），保留原有逐字长度（既有精确预算用例锁定）。
+  const buildRequestLines = (
+    limit: number,
+  ): { lines: string[]; used: number; truncated: boolean; firstItem: boolean } => {
+    const lines: string[] = [];
+    let used = title.length;
+    for (let i = 0; i < kept.length; i++) {
+      const body = conversationRequestText(kept[i]!, lang);
+      const prefix = `${i + 1}. ${SEED_CONVERSATION_REQUEST[lang]}`;
+      const line = `${prefix}${body.replaceAll('\n', '\n   ')}`;
+      if (used + line.length + 1 <= limit) {
+        lines.push(line);
+        used += line.length + 1;
+        continue;
+      }
+      // 首条就装不下：保头截断（行为同 user-only 的 SEED_FIRST_RESERVE）。
+      if (i === 0) {
+        const room = limit - used - SEED_FIRST_RESERVE - prefix.length;
+        if (room > 0) lines.push(`${prefix}${body.replaceAll('\n', '\n   ').slice(0, room)}…`);
+      }
+      return { lines, used, truncated: true, firstItem: i === 0 };
+    }
+    return { lines, used, truncated: false, firstItem: false };
+  };
+  let requestStage = buildRequestLines(SEED_CONVERSATION_TEXT_MAX);
+  if (requestStage.truncated) {
+    const markerCost = SEED_TRUNCATED[lang].length + 1;
+    // 首条超限且不重排时：输出 = limit − 22 + markerCost（保留位 24 扣掉
+    // 换行与首条省略号 2 字），故 markerCost ≤ 22 才安全；超过必须重排。
+    if (!requestStage.firstItem || markerCost > SEED_FIRST_RESERVE - 2) {
+      requestStage = buildRequestLines(SEED_CONVERSATION_TEXT_MAX - markerCost);
+    }
+  }
+  if (requestStage.truncated) return [title, ...requestStage.lines, SEED_TRUNCATED[lang]].join('\n');
+  const requestLines = requestStage.lines;
+
+  // 阶段二：剩余预算按序分配给助手块（与要求行交错排布）。
+  const out: string[] = [title];
+  let budget = SEED_CONVERSATION_TEXT_MAX - requestStage.used;
+  let assistantClosed = false;
+  for (let i = 0; i < kept.length; i++) {
+    out.push(requestLines[i]!);
+    const it = kept[i]!;
+    if (assistantClosed || it.includeAssistant === false) continue;
+    const text = it.assistantText?.trim();
+    if (!text) continue;
+    const block = renderAssistantBlock(SEED_CONVERSATION_ASSISTANT[lang], text, budget);
+    if (!block.lines.length) {
+      // 剩余预算连一行 `…` 都放不下（< 5 字）：助手块整体让位（用户要求仍在）。
+      assistantClosed = true;
+      continue;
+    }
+    out.push(...block.lines);
+    budget -= lineCost(block.lines);
+    if (block.truncated) assistantClosed = true;
+  }
+  return out.join('\n');
+}
+
+/** user-only 模式（单行载荷逐字保持；多行仅缩进续行以区分条目与正文编号）。 */
+function serializeUserOnlySeed(items: readonly RaceSeedItem[], lang: SeedLang): string {
   const kept = items.filter((it) => it.checked && it.text.trim());
   if (!kept.length) return '';
   const title = SEED_TITLE[lang];
@@ -202,7 +740,7 @@ export function serializeContextSeed(items: readonly RaceSeedItem[], lang: SeedL
   let truncated = false;
   for (let i = 0; i < kept.length; i++) {
     const body = kept[i]!.text.trim();
-    const line = `${i + 1}. ${body}`;
+    const line = `${i + 1}. ${body.replaceAll('\n', '\n   ')}`;
     if (used + line.length + 1 <= SEED_TEXT_MAX) {
       lines.push(line);
       used += line.length + 1;
@@ -211,11 +749,31 @@ export function serializeContextSeed(items: readonly RaceSeedItem[], lang: SeedL
     // 首条就装不下：保头截断，至少让选手看到这条要求；其余条目整体省略。
     if (i === 0) {
       const room = SEED_TEXT_MAX - used - SEED_FIRST_RESERVE;
-      if (room > 0) lines.push(`${i + 1}. ${body.slice(0, room)}…`);
+      if (room > 0) lines.push(`${i + 1}. ${body.replaceAll('\n', '\n   ').slice(0, room)}…`);
     }
     truncated = true;
     break;
   }
   if (truncated) lines.push(SEED_TRUNCATED[lang]);
   return lines.join('\n');
+}
+
+/**
+ * 勾选条目 → 摘录正文（注入 prompt 的最终文本）。
+ * 空数组 / 无勾选 → 空串（调用方据此传 undefined，避免拼出空标题）。
+ *
+ * 第三参缺省 `user-only`：与双模式落地前的输出逐字节一致（旧客户端/服务端
+ * 兜底 `buildRaceContextSeed` 不传第三参，行为不变）。
+ */
+export function serializeContextSeed(
+  items: readonly RaceSeedItem[],
+  lang: SeedLang = 'zh',
+  mode: RaceSeedMode = 'user-only',
+): string {
+  return mode === 'conversation' ? serializeConversationSeed(items, lang) : serializeUserOnlySeed(items, lang);
+}
+
+/** conversation 摘录判据（taskWithSeed 据此切换防锚定导语）。 */
+export function isConversationSeed(seed: string): boolean {
+  return seed.startsWith(SEED_CONVERSATION_TITLE.zh) || seed.startsWith(SEED_CONVERSATION_TITLE.en);
 }

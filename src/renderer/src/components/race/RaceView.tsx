@@ -16,6 +16,7 @@ import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES, raceOutcome, stageAccumulatedMs as stageElapsedMs, tuneableRolesForStage } from '@shared/race';
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { repairReviewRound } from '@shared/raceTranscript';
+import { countSeedEntries } from '@shared/raceSeed';
 import { useChatStore } from '../../store/chatStore';
 import { useRoleModelLabel } from './modelCatalogs';
 import { useRaceStore } from '../../store/raceStore';
@@ -33,12 +34,6 @@ import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
 import { useEscClose } from '../../hooks/useEscClose';
 import { IconButton } from '../IconButton';
-
-/** 摘录条目数（按 `N. ` 编号行计），用于只读回看按钮的计数。 */
-function seedLineCount(seed: string): number {
-  const numbered = seed.split('\n').filter((line) => /^\d+\.\s/.test(line)).length;
-  return numbered || Math.max(1, seed.split('\n').length - 1);
-}
 
 /** 角色副标题 = 「引擎 · 模型 · 思考档」。模型位走 useRoleModelLabel —— claude
  *  别名槽位被第三方网关转接时显示实际模型名，不把 sonnet 这类槽位名当模型名。 */
@@ -219,7 +214,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
               className="flex shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               <ListChecks size={12} />
-              {t('raceSeedReadback', { n: seedLineCount(race.contextSeed) })}
+              {t('raceSeedReadback', { n: countSeedEntries(race.contextSeed) })}
             </button>
           </Tip>
         )}

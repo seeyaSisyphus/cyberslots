@@ -124,6 +124,7 @@
   - **⑦ 赛后只读回看** —— 摘录随 `RaceGroup.contextSeed` 持久化，发令后不可改；赛马视图顶栏提供只读回看入口（chip 显示带入条数 + 展开面板显示全文），一周后仍可复现「这场当初带了什么」。手机端**不做**回看：`RemoteRaceGroup` 等 RPC 投影不得外发 contextSeed（沿用《远程控制实施规格》「API key / contextSeed / engineSessionId / token / hostSecret 永不进任何 RPC 返回或事件」）；日后如需手机回看，正解是新增按需拉取的单品 RPC（类似 `race.artifact`），而非扩大投影。
   - **⑧ 手机端覆盖范围如实提示** —— 手机只持有**已加载的消息窗口**（非全量历史），而本机生成的是权威载荷（服务端不兜底），故窗口未加载完时在摘录块头**常驻**提示「只列出本机已加载的提问，更早的未加载（不会被带入）」——提示不能藏进展开区，否则用户看不到自己漏了什么。
   - **⑨ 验证** —— `src/shared/raceSeed.test.ts`（22 例）、`ContextSeedEditor.test.tsx`（7 例）、`rpcHandler.raceCreateSeed.test.ts`（5 例，含变异验证：实现退化为 falsy 合并时空串/空白两例立刻变红）、`RaceFireSheet.seed.test.tsx`（4 例，端到端断言上传载荷与关断语义）、`racePrompts.test.ts`（`taskWithSeed` 拼接口径 + 裁判约束小节）、`raceProjection.test.ts`（兜底口径改写）全绿；`npm run typecheck` 与移动端 `tsc --noEmit -p mobile/tsconfig.json` 零错误。契约 36 沉淀于 `AGENTS.md`。
+   - **⑩ 后续演进（2026-10-26）** —— 摘录升级为双模式：默认 `user-only` 仍只收用户原话；用户可显式切「完整对话脉络」，按轮携带助手最终分析、工具文件定位与历史赛马交付方案，且每轮助手块可单独关闭。详见本节末《赛马上下文摘录双模式（2026-10-26 追加）》。
 
 - **★ 角色会话 prompt 回显去预览截断（2026-08-23，功能设计收口）**：`RaceManager.prompt()` 此前对编排器直发的 prompt 做 **2000 字符预览截断 + 附「…（预览截断 · 完整指令已完整发送给引擎）」标注**（引擎侧收到的指令本就未截，截断只发生在用户气泡回显上）——赛马角色会话已是用户上下文中的「角色会话」（侧栏隐藏、宿主回流），气泡既非陌生人发的内容、又会被渲染层既有的「超长提问折叠（MessageItem.tsx 限高 + 展开/收起）」同款二次截断，「预览截断」与「折叠」语义重复且后者是全应用统一的长消息交互。属「赛马角色会话回显只按字面截断 + 标注『完整指令已发送』规划、未按『全应用超长提问折叠同款收纳』规划」的功能设计收口。落地：`src/main/race/RaceManager.ts` `prompt()` 删除 2000 字符截断与中英标注，`echo = text` 全文回显；引擎照常拿全文。
 
@@ -300,5 +301,51 @@
 **背景与判据（功能设计遗漏补齐）**：赛马路径历史修复中位数约 2 天，根因之一是状态合法性在编排器 / RPC / 桌面 / 手机各写一遍、`races.json` 无版本且终态有多个写入点、阶段秩三份实现互相矛盾（`repairing` 分别算 auditing / auditing / building）。本轮新增 `src/shared/raceMachine.ts`（14 命令准入表 + `raceCommandAllowed` / `raceTerminalPatch`）与 `src/main/race/RaceRepository.ts`（版本化信封 + 旧数组迁移 + 更高版本拒绝加载 + 载入期对账纯函数 + 终态统一），`RaceOrchestrator` 与 `rpcHandler` 的内联状态闸全部委托；`raceCircuitRank` 收口三份私有 `stageRank/stageIndex`，手机赛马协议类型改 `@shared` 再导出。
 
 **验证**：`raceMachine.test.ts` 16 例、`RaceRepository.test.ts`、场景 J1–J4（含旧 `races.json` 升级）全绿；定向赛马套件 64 文件 571 例全绿；`check-reuse` R1 新增 `stageRank` / `stageIndex` / `raceStageRank` / `raceCircuitRank` 防回抄。**待用户实测**：手机端 repairing 进度节点与桌面一致；重启后等待采纳的赛马原样恢复。
+
+## 赛马上下文摘录双模式（2026-10-26 追加）
+
+**背景与判据（功能新增）**：用户提问「赛马如何能带上本对话的历史上下文，基于历史上下文开始新的赛马方案呢。怎么设计交互与双端界面，以及实现机制。原对话的agent实例和赛马选手应该是不同实例不共享上下文的吧？」。原摘录（契约 36，2026-09-20）只收用户原话以保护「独立竞速」，但真实场景中用户常先在宿主对话完成调研、代码定位与方案讨论，再发起赛马出实施计划：只带原话会让「每个要有详细实施步骤」这类指代失去所指，前序调研也全部白费；而把助手整段方案直接塞给选手，又会把两份方案锚定到同一方向。因此把摘录升级为**双模式**，默认仍防锚定、完整脉络由用户显式选择。
+
+**实例隔离不变**：原对话 Agent 与赛马各角色（选手/裁判/执行者/审计/AI 初审）始终是不同会话实例、不同引擎进程，不共享 `engineSessionId` 或原生上下文；`parentSessionId` 只用于家族树挂载与「最近更新」冒泡。跨实例上下文只经发令面板显式装配为 `contextSeed` 字符串，随 `race.create` 下发。
+
+### ① 共享领域层（`src/shared/raceSeed.ts`）
+
+- `RaceSeedMode = 'user-only' | 'conversation'`，默认 `user-only`。
+- `buildSeedItems(messages, prompt, lang = 'zh', gapIndex?)`：每条 user 开启一轮，聚合该轮助手 `text`（`@shared/mdFence` 过滤引擎记账/裸围栏，`planDoc` 例外保留）、工具 `locations`（去重、保序、上限 12）、历史赛马 `raceResult`（交付态、审计未通过人工放行如实标注）；流式正文不入；手机窗口中间缺口用 `gapIndex` 硬边界丢弃缺口后的前导助手内容，避免跨轮错配。
+- `mergeSeedItems(prev, fresh)`：面板打开期间按消息 id 合并最新助手素材，保留用户已编辑文本、勾选态与单轮助手开关；无变化返回原引用。
+- 纯状态函数：`toggleSeedItem` / `editSeedItemText` / `toggleSeedItemAssistant` / `setAllSeedItemsChecked` / `reclassifySeedItems` / `hasSeedAssistantContext` / `countSeedEntries`。
+
+### ② 序列化与预算
+
+- `serializeContextSeed(items, lang = 'zh', mode = 'user-only')`：第三参缺省保证旧调用与老客户端兜底 `buildRaceContextSeed` 行为不变。
+- `user-only`：标题【我此前的历次要求】，`SEED_TEXT_MAX = 8000`，单行载荷逐字兼容；多行正文仅对续行加 3 空格缩进（内容不增删），保证回看计数与顶层条目区分。
+- `conversation`：标题【前序对话脉络（按时间顺序 · 含我方要求与助手调研分析）】，每轮一条顶层编号 + 3 空格缩进助手块；用户要求优先占满 `SEED_CONVERSATION_TEXT_MAX = 24000`，单轮助手上限 `SEED_ASSISTANT_TURN_MAX = 6000`；某个助手块超预算时尾部截断并加 `…`，后续助手块让位，但任何用户要求不丢；无助手块时退回 user-only 标题/导语，但仍走 conversation 请求行与 24k 预算，绝不把历史赛马汇报全文重新带回。
+
+### ③ 提示词分发（`src/main/race/racePrompts.ts`）
+
+- `taskWithSeed` 以 `isConversationSeed` 单源识别：`conversation` 导语为「复用已核实的调研事实，独立设计竞争方案（严禁盲从前序助手的方案倾向）」；`user-only` 保持「仅供理解需求背景，非任务本身」。
+- 任务书恒在前、摘录恒在后；执行者/审计仍不接收摘录（`SEED_EXCLUDED_ROLES`），约束由裁判写进最终方案【约束与不做的事】。
+
+### ④ 桌面端（`src/renderer/src/components/race/ContextSeedEditor.tsx` / `RaceSetup.tsx`）
+
+- 有助手产出时块头下出现「仅我的要求 / 完整对话脉络」分段；展开后每轮显示「含助手分析 · 约 N 字 · M 个文件」胶囊，可单轮关闭。
+- 打开面板期间宿主消息更新按 id 合并；关闭重开重置模式、编辑态与单轮开关；关闭携带时模式与条目禁用；发令按当前模式序列化。
+
+### ⑤ 手机端（`mobile/src/components/MobileContextSeedEditor.tsx` / `RaceFireSheet.tsx` / `mobile/src/pages/messageWindow.ts`）
+
+- 摘录块抽为叶子组件 `MobileContextSeedEditor`（Props 与桌面对齐），`RaceFireSheet` 改吃 `historyWindow: MessageWindow`；`messageWindow.raceSeedHistory()` 单源推导消息、完整性、`gapIndex`，effect 依赖窗口全量，窗口补拉/流式完成/缺口变化都会重建。
+- 关闭携带时模式分段置灰且不可切换；手机不投影 `contextSeed`（既有安全契约），赛后回看仍在桌面。
+
+### ⑥ 回看与 i18n
+
+- `RaceView` 回看 chip 改用共享 `countSeedEntries`（与序列化同源），不再维护私有 `seedLineCount`。
+- 新增/更新 `raceContextMode*` / `raceSeedAssistant*` / `raceSeedHistoryPartial` 等键，桌面 zh/en 与手机 zh/en/types 四处齐备；`raceSeedReadback*` 文案由「要求」改为「上下文」。
+
+### ⑦ 验证
+
+- 定向 15 个测试文件 / 218 例全绿：`src/shared/raceSeed.test.ts`、`mobile/src/pages/messageWindow.test.ts`、`mobile/src/components/RaceFireSheet.seed.test.tsx`、`src/renderer/src/components/race/RaceSetup.test.tsx`、`ContextSeedEditor.test.tsx`、`src/main/race/racePrompts.test.ts`、`src/main/remote/raceProjection.test.ts`、`rpcHandler.raceCreateSeed.test.ts`、`RaceView.auditCard/repairReview/interruptedTune`、`RaceFireSheet.attachments/dsh/voice`、`test/i18nParity.test.ts`。
+- `npm run typecheck:web`（tsc 段）、`npm run typecheck:mobile`、`npm run typecheck:node`、`npm run typecheck:tests` 零错误；`node scripts/check-reuse.mjs`、`node scripts/ui-guard.mjs` 通过；`arch-budget-guard` 中 `SessionPage` 低于基线（本功能无新增债），其余红项属并行会话。
+- 反例自检：临时副本恢复旧截断逻辑后「多行首条截断点之前含正文编号」用例得到 2≠1 转红，当前实现通过。
+- 按契约 417 **未跑全量**。**待用户实测**：① 桌面/手机在有「用户提问+助手分析+工具读文件」的宿主对话打开发令面板，确认双档分段；切「完整对话脉络」发令后桌面赛马顶栏回看可见【前序对话脉络】与助手分析；② 单轮胶囊关闭后该轮助手正文不进入载荷；③ 多行含 `1.`/`2.` 的用户要求发令后回看 chip 显示 1 条而非多条；④ 面板打开期间助手流式完成无需重开即可看到完整脉络。
 
 > [← 返回总览](../index.md)
