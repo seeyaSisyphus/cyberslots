@@ -84,6 +84,7 @@ import { BackgroundLedger } from '../backgroundLedger';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { dshHome } from './resolveDsh';
 import { probeDshSession } from './dshSessionProbe';
+import { dshToolCardParts, parseJsonObject } from './dshFileEdit';
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
@@ -1308,24 +1309,21 @@ export class DshAdapter implements EngineAdapter {
         //     真正的命令在引擎自己的执行包装里（`try { Invoke-Expression "<cmd>" } …`），
         //     取出来当标签，否则整屏卡面都是同一个词、完全无法分辨。
         const inner = isBareInterpreter(evt.name) ? invokeExpressionPayload(args) : undefined;
-        const kind = mapToolKind(evt.name);
+        const parts = dshToolCardParts(evt.name, args, mapToolKind(evt.name));
         // 命令类卡：原始命令行（引擎给的完整参数文本）进 content.command —— 卡面 title
         // 只做展示清洗，展开区随时能查「到底怎么执行的」（Command 段）；不再写 text
         //（结果帧才写 text=输出，避免参数在结果到达前被当输出显示、或与 Command 段重复）。
-        // 非命令类卡仍走 text 承载参数（ToolLine 只读 text）。两者都保留 20KB 上限。
+        // 非命令类卡仍走 text 承载参数（ToolLine 只读 text）。编辑路径与内容回执按原生参数提取。
         const opened = buildToolCard(
           {
             turnId: this.turnId,
             toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
             title: inner ?? evt.name,
-            toolKind: kind,
+            toolKind: parts.toolKind,
             toolName: evt.name,
             status: 'in_progress',
-            content: args
-              ? buildToolContent(
-                  kind === 'execute' ? { command: args.slice(0, 20_000) } : { text: args.slice(0, 20_000) },
-                )
-              : undefined,
+            locations: parts.locations,
+            content: parts.content,
           },
           { cwd: this.opts.cwd },
         );
@@ -3590,17 +3588,6 @@ function mapToolKind(name: string): string {
  */
 function isSubagentToolName(name: string): boolean {
   return name === 'subagent' || name.startsWith('subagent_');
-}
-
-/** 工具入参 JSON → 对象（解析失败/非对象返回 undefined，不抛）。 */
-function parseJsonObject(text: string): Record<string, unknown> | undefined {
-  if (!text.trim()) return undefined;
-  try {
-    const value: unknown = JSON.parse(text);
-    return isObj(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 /** 非空字符串取值（空串与缺省同义 —— 空标题/空任务书都不该建键）。 */
