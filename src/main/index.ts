@@ -908,6 +908,10 @@ function startApp(): void {
       (outcome) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.engineCliUpdateDone, outcome);
       },
+      // 升级实时进度（阶段 / 字节 / 速度 / ETA）：主进程已节流，这里只负责送到窗口。
+      (progress) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.engineCliUpdateProgress, progress);
+      },
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
