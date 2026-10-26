@@ -643,6 +643,9 @@ function parseCatalogItems(data: unknown): KimiCatalogModel[] {
     });
     out.push({
       model,
+      // provider 是 wire 上的权威分组键（`modelCatalogItemSchema.provider`）：
+      // `model` 可能是 config.toml 的用户别名键（`GLM 5.3` 无 `/`），前缀不可推导。
+      ...(typeof rec?.provider === 'string' && rec.provider ? { provider: rec.provider } : {}),
       ...(typeof rec?.display_name === 'string' && rec.display_name ? { displayName: rec.display_name } : {}),
       ...(typeof rec?.max_context_size === 'number' && rec.max_context_size > 0
         ? { maxContextSize: rec.max_context_size }

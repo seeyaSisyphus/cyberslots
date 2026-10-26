@@ -172,3 +172,38 @@
 ③ **另一疑点（`truncZh` / `truncEn` 疑似披露子句丢失）经核实为误报**：该子句由 `@shared/engineSwitch` 的 `formatEngineSwitchDetail` 依调用方传入的 `truncated` 旗标产出（`seed?.truncated` 来自 `serializeHistoryFitted` / `serializeHistoryWithStats`，`historySeed` 会置位），本地那对是重构后遗留的死变量（删除正确）；已补回归钉（`engineSwitch.test.ts`，正/负断言，能红实测后 13/13 全绿）并把注释校正为指向实现位。
 
 **待用户实测** —— 手机端在空白会话（先发一条再回退清空）切换引擎到 omp：模型选择器应出现 loading 并随后列出 omp 全量模型；输入框短暂显示「引擎启动中…（发送后自动投递）」。
+
+---
+
+## 6. 模型列表 provider 分组权威面 `models.providers`（2026-10-26，功能设计遗漏补齐）
+
+### 6.1 用户诉求与根因
+
+用户附手机端实拍截图问：「为何 kimi code 引擎，模型列表中间那块没显示 provider」。截图抽屉为 kimi 会话：`WB` 组头下是 `wb/deepseek-flash` / `wb/g:deepseek-flash`，随后 `GLM 5.3` / `Kimi K3` 两条**没有任何组头**，最后才是 `KIMI` 组头下的 `K3.1 Pro`。
+
+**根因（功能设计遗漏：契约 260 只投影了目录的 `displayName`，漏了同属目录元数据的权威 `provider`）** —— 手机端 `SessionToolbar.groupModels` 的分组键 = 模型 id 的 `provider/` 前缀（`ModelList.modelSlugProvider`）。而 kimi 的模型 id 是 `~/.kimi-code/config.toml` 里的**用户别名键**：`[models."GLM 5.3"]` / `[models."Kimi K3"]` 实际都是 `provider = "wb"`，但键名没有 `/` → 分组键为空 → `ModelList` 对空 group 不渲染组头（该行为本身正确），于是这两条在 `WB` 与 `KIMI` 之间形成「无组头的第三块」。引擎其实在 KAP `GET /api/v1/models` 的每条 item 上都下发了 `provider`，但 `KapServerHost.parseCatalogItems` 只取 `model` / `display_name` / 档位 / 窗口，**把 `provider` 丢了**，手机端只能拿 id 前缀猜。
+
+### 6.2 改法（引擎权威面 → 主进程投影 → 手机端消费）
+
+- **① 引擎权威面（`src/main/engine/kimi/KapServerHost.ts` / `src/shared/types.ts`）** —— `parseCatalogItems` 解析 wire 的 `provider`（`modelCatalogItemSchema.provider`，恒非空；旧 CLI 未下发时字段缺省、不猜值）；`KimiCatalogModel` 增可选 `provider`。
+- **② 跨端投影（`src/main/remote/rpcHandler.ts` / `remoteService.ts` / `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`）** —— kimi 目录水合时按 `model → provider` 落位引擎级 `modelProviders` 表（`setModelProviders`）；`buildRuntimeView` 只投影**当前可见集合**为 `models.providers`（缺省 = 引擎未提供，常态 wire 逐字节不变）；与 `models.labels` 同源同生命周期：空表清旧表、拉取失败保留旧表防抖。
+- **③ 手机端消费（`mobile/src/components/ModelList.tsx` / `SessionToolbar.tsx`）** —— `modelSlugProvider(value, providers?)` 优先权威表、缺条目才回落 `provider/` 前缀；模型抽屉（`groupModels`）、`ModelPicker` 与子代理模型选择器统一传入 `runtime.models?.providers`。
+- **④ 下发真值不变** —— `models.current` / `models.available` 仍是唯一选择与下发真值；`providers` 只影响分组展示。
+
+### 6.3 验证与测试
+
+1. **真实 KAP 目录核对**：以本机运行的 kimi web server 拉 `GET /api/v1/models`，按新口径重放分组，输出 `WB: wb/deepseek-flash · wb/g:deepseek-flash · GLM 5.3 · Kimi K3` / `KIMI: K3.1 Pro`，与期望一致。
+2. **服务端解析（`src/main/engine/kimi/KapServerHost.test.ts`）**：目录解析用例断言每条 entry 带 `provider`。
+3. **投影（`src/main/remote/remoteService.runtimeLabels.test.ts`）**：provider 表进入 `models.providers`、别名 id 同样有组、只投影可见集合、空表清旧表、未水合省略字段、引擎间隔离。
+4. **水合接线（`src/main/remote/rpcHandler.modelLabels.test.ts`）**：`session.warmUp` 从 KAP 目录投影 provider；旧 CLI 无 provider 时不调用。
+5. **手机端（`mobile/src/components/ModelList.test.tsx` / `SessionToolbar.labels.test.tsx`）**：权威表优先于 id 前缀；kimi 抽屉只剩两个组容器、`GLM 5.3` / `Kimi K3` 落在 `WB` 容器内、`K3.1 Pro` 落在 `KIMI` 容器内。
+6. **契约 203 能红自检**：把 `groupModels` 改回不传 providers → 新用例 `list.children` 期望 2 实际 3 精准转红；恢复后绿。
+7. **静态检查**：定向 6 文件 **54 例全绿**；`typecheck:mobile` / `typecheck:tests` 通过，`typecheck:node` / `typecheck:web` 的 tsc 段通过；全仓静态门禁链被并发会话在途契约绑定缺口阻断（与本功能无关）。按契约 417 **未跑全量**。
+
+### 6.4 待用户实测
+
+重启桌面客户端（主进程需跑新代码）+ 重新部署手机端 PWA 并刷新后：打开 kimi 会话 → 输入框底栏「模型 & 思考深度」→ 模型列表：`GLM 5.3` / `Kimi K3` 应与 `wb/*` 同处 `WB` 组头下，`KIMI` 组只剩 `K3.1 Pro`，中间不再出现无组头的裸块；点选任一行仍下发原始 id。
+
+### 6.5 已接受的缺口（如实标注）
+
+设置页「引擎默认模型」选择器复用同一 `modelOptionOf` 分组口径，但其数据源 `engine.settingsCatalog` 的 kimi 段目前只下发 `{ value, label, efforts }`、不含 provider，故该处仍按 id 前缀分组（kimi 无前缀别名会在设置页呈现同样的无组头块）。本次按最小改动面未动；补齐需在聚合目录段增 `provider` 字段并接线，属后续独立改动。

@@ -337,6 +337,9 @@ describe('KapServerHost 模型目录（/models）', () => {
     expect(entries).toEqual([
       {
         model: 'kimi/k3',
+        // provider 是分组权威面（wire `provider`）；`model` 可能是 config.toml 的
+        // 用户别名键（`GLM 5.3` 无 `/`），手机端不得按 id 前缀推 provider。
+        provider: 'kimi',
         displayName: 'Kimi K3',
         maxContextSize: 262144,
         efforts: ['off', 'low', 'high'],
@@ -344,12 +347,13 @@ describe('KapServerHost 模型目录（/models）', () => {
       },
       {
         model: 'kimi/k3-256k',
+        provider: 'kimi',
         efforts: ['low', 'high'],
         defaultEffort: 'high',
         upgrade: { model: 'kimi/k3', migrationMarkdown: '改用 k3', retirementAt: '2026-12-01' },
       },
       // 无 capabilities/support_efforts → 无档位面；其余字段缺省即不出现（绝不猜值）。
-      { model: 'kimi/plain' },
+      { model: 'kimi/plain', provider: 'kimi' },
     ]);
   });
 

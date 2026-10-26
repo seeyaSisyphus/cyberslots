@@ -2989,6 +2989,12 @@ export class RpcHandler {
               const cfg = cfgs.find((c) => c.alias === e.slug);
               return cfg?.model !== e.displayName;
             });
+          // 分组权威面（契约 260 的同源投影）：`model` 是 config.toml 的别名键时
+          // 前缀推不出 provider（`GLM 5.3`），手机端按前缀分组会把同一 provider
+          // 拆成无组头的中间块。空表（旧 CLI 未下发）不动旧表，与 labels 同策。
+          const providers: Record<string, string> = {};
+          for (const m of entries) if (m.provider) providers[m.model] = m.provider;
+          if (Object.keys(providers).length) this.deps.service.setModelProviders('kimi', providers);
         }
       } else if (meta.engine === 'claude') {
         efforts = CLAUDE_EFFORTS;

@@ -173,11 +173,10 @@ interface ModelGroup {
   models: string[];
 }
 
-function groupModels(available: string[]): ModelGroup[] {
+function groupModels(available: string[], providers?: Record<string, string>): ModelGroup[] {
   const out = new Map<string, string[]>();
   for (const m of available) {
-    const slash = m.indexOf('/');
-    const provider = slash > 0 ? m.slice(0, slash) : '';
+    const provider = modelSlugProvider(m, providers);
     const list = out.get(provider) ?? [];
     list.push(m);
     out.set(provider, list);
@@ -237,7 +236,7 @@ export function ModelPicker({
       <ModelSheet
         open={open}
         current={current}
-        groups={groupModels(available)}
+        groups={groupModels(available, runtime.models?.providers)}
         anchorRef={btnRef}
         onPick={(id) => {
           setOpen(false);
@@ -672,16 +671,17 @@ export function ModelEffortPicker({
   /** 角色选择器选项：可见模型（服务端已按展示黑名单过滤 runtime.available）；
    *  **当前角色模型即使被隐藏也保留** —— 否则选择器显示空值、用户也无法改回原模型。 */
   const subagentOptionsFor = (role: { slug: string; model?: string }): { value: string; label: string; group?: string }[] => {
+    const providers = runtime.models?.providers;
     const base = [
       { value: 'inherit', label: inheritLabel(role.slug) },
-      ...subagentModels.map((m) => ({ value: m, label: labelModel(m), group: modelSlugProvider(m) })),
+      ...subagentModels.map((m) => ({ value: m, label: labelModel(m), group: modelSlugProvider(m, providers) })),
     ];
     const current = role.model ?? 'inherit';
     if (current === 'inherit' || base.some((o) => o.value === current)) return base;
-    return [{ value: current, label: labelModel(current), group: modelSlugProvider(current) }, ...base];
+    return [{ value: current, label: labelModel(current), group: modelSlugProvider(current, providers) }, ...base];
   };
 
-  const groups = groupModels(availableModels);
+  const groups = groupModels(availableModels, runtime.models?.providers);
   const q = query.trim().toLowerCase();
 
   const filteredGroups = q

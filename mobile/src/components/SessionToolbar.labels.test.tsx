@@ -154,4 +154,55 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     });
     expect(setModel).toHaveBeenCalledWith('session.setModel', { sessionId: 's1', modelId: 'workbuddy/deepseek-v4.1-flash' }, 60_000);
   });
+
+  it('★ kimi 带 providers：无 `/` 的用户别名也归到真实 provider 组头（不再出现无组头中间块）', () => {
+    // 实测配置（2026-10-26）：`[models."GLM 5.3"]` / `[models."Kimi K3"]` 都是
+    // `provider = "wb"`，但 id 没有 `/` —— 按 id 前缀分组会拆出一个无组头的中间块。
+    act(() => {
+      root.render(
+        React.createElement(ModelEffortPicker, {
+          sessionId: 's1',
+          runtime: baseRuntime({
+            models: {
+              current: 'kimi/k3.1-pro',
+              available: ['wb/deepseek-flash', 'wb/g:deepseek-flash', 'GLM 5.3', 'Kimi K3', 'kimi/k3.1-pro'],
+              labels: { 'kimi/k3.1-pro': 'K3.1 Pro' },
+              providers: {
+                'wb/deepseek-flash': 'wb',
+                'wb/g:deepseek-flash': 'wb',
+                'GLM 5.3': 'wb',
+                'Kimi K3': 'wb',
+                'kimi/k3.1-pro': 'kimi',
+              },
+            },
+          }),
+          engine: 'kimi',
+          onToast: () => undefined,
+        }),
+      );
+    });
+    const trigger = host.querySelector('button')!;
+    expect(trigger.textContent).toBe('K3.1 Pro');
+
+    // 进入模型列表二级视图（仪表盘主模型行 onClick，非 button）
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const mainRow = Array.from(document.querySelectorAll('div')).find(
+      (d) => d.className?.includes?.('cursor-pointer') && d.textContent?.includes('K3.1 Pro'),
+    );
+    act(() => {
+      mainRow!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // 两个组头（wb / kimi），且 GLM 5.3 与 Kimi K3 落在 wb 组容器内 ——
+    // 修复前它们是第三个「空 group」容器（无组头），断言会红。
+    const list = document.querySelector('[data-model-list]')!;
+    const headers = Array.from(list.querySelectorAll('div')).filter((d) => d.className.includes('font-mono'));
+    expect(headers.map((h) => h.textContent)).toEqual(['wb', 'kimi']);
+    expect(list.children).toHaveLength(2);
+    expect(headers[0]!.parentElement!.textContent).toContain('GLM 5.3');
+    expect(headers[0]!.parentElement!.textContent).toContain('Kimi K3');
+    expect(headers[1]!.parentElement!.textContent).toContain('K3.1 Pro');
+  });
 });

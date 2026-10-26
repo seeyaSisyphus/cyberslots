@@ -36,11 +36,13 @@ vi.mock('../config/engineConfigs', () => ({
 
 /** 可控的 omp 目录（每次 warmUp 都会经 fetchOmpCatalogCached 读它）。 */
 let ompCatalog: { models: Array<{ slug: string; provider: string; modelID: string; displayName?: string }>; error?: string } = { models: [] };
+/** 可控的 KAP 目录（kimi 分支读 `sessions.kimiCatalog()`；`provider` 是分组权威面）。 */
+let kimiCatalog: KimiCatalogModel[] = [];
 vi.mock('../engine/ompShared/resolveOmp', () => ({
   fetchOmpCatalogCached: async () => ompCatalog,
 }));
 
-import type { AppSettings, SessionMeta } from '@shared/types';
+import type { AppSettings, KimiCatalogModel, SessionMeta } from '@shared/types';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
 
 const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
@@ -55,22 +57,35 @@ const OMP_META = {
   sidechat: false,
 } as unknown as SessionMeta;
 
+const KIMI_META = {
+  id: 's2',
+  engine: 'kimi',
+  modelId: 'kimi/k3.1-pro',
+  permissionMode: 'default',
+  planMode: false,
+  archived: false,
+  sidechat: false,
+} as unknown as SessionMeta;
+
 function makeHandler(): {
   rpc: RpcHandler;
   labelCalls: Array<{ engine: string; labels: Record<string, string> }>;
   fallbackCalls: Array<{ engine: string; models: string[] }>;
+  providerCalls: Array<{ engine: string; providers: Record<string, string> }>;
 } {
   const labelCalls: Array<{ engine: string; labels: Record<string, string> }> = [];
   const fallbackCalls: Array<{ engine: string; models: string[] }> = [];
+  const providerCalls: Array<{ engine: string; providers: Record<string, string> }> = [];
   const rpc = new RpcHandler({
     settings: {
       get: () => ({ language: 'zh', remote: { enabled: false } }) as unknown as AppSettings,
       set: (p: Partial<AppSettings>) => p as AppSettings,
     } as never,
     sessions: {
-      list: () => [OMP_META],
+      list: () => [OMP_META, KIMI_META],
       warmUp: async () => undefined,
       engineEffortsFor: async () => ({ efforts: ['off', 'auto'], defaultEffort: 'auto' }),
+      kimiCatalog: async () => kimiCatalog,
       isUndoing: () => false,
     } as never,
     notifications: {} as never,
@@ -88,11 +103,14 @@ function makeHandler(): {
       setModelFallback: (engine: string, models: string[]) => {
         fallbackCalls.push({ engine, models });
       },
+      setModelProviders: (engine: string, providers: Record<string, string>) => {
+        providerCalls.push({ engine, providers });
+      },
     } as never,
     webPush: {} as never,
     onSettingsChanged: vi.fn(),
   } as never);
-  return { rpc, labelCalls, fallbackCalls };
+  return { rpc, labelCalls, fallbackCalls, providerCalls };
 }
 
 describe('session.warmUp — 目录模型展示名水合', () => {
@@ -138,5 +156,39 @@ describe('session.warmUp — 目录模型展示名水合', () => {
     const h = makeHandler();
     await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
     expect(h.labelCalls).toEqual([]);
+  });
+});
+
+describe('session.warmUp — kimi 目录 provider 投影（手机端分组权威面）', () => {
+  it('★ KAP 目录的 provider 按 model 投影：无 `/` 的用户别名也能归到真实 provider', async () => {
+    // 实测（2026-10-26）：config.toml 的 `[models."GLM 5.3"]` / `[models."Kimi K3"]`
+    // 都是 `provider = "wb"`，但 id 没有 `/` —— 手机端按 id 前缀分组会把它们拆成
+    // 一个无组头的中间块。provider 只在 wire 上（`provider`），必须由主进程投影。
+    kimiCatalog = [
+      { model: 'wb/deepseek-flash', provider: 'wb' },
+      { model: 'GLM 5.3', provider: 'wb' },
+      { model: 'Kimi K3', provider: 'wb' },
+      { model: 'kimi/k3.1-pro', provider: 'kimi', displayName: 'K3.1 Pro' },
+    ];
+    const h = makeHandler();
+    await h.rpc.handle('session.warmUp', { sessionId: 's2' }, ctx);
+    expect(h.providerCalls).toEqual([
+      {
+        engine: 'kimi',
+        providers: {
+          'wb/deepseek-flash': 'wb',
+          'GLM 5.3': 'wb',
+          'Kimi K3': 'wb',
+          'kimi/k3.1-pro': 'kimi',
+        },
+      },
+    ]);
+  });
+
+  it('旧 CLI 未下发 provider → 不调（保留旧表，客户端回落 slug 前缀）', async () => {
+    kimiCatalog = [{ model: 'kimi/k3.1-pro' }];
+    const h = makeHandler();
+    await h.rpc.handle('session.warmUp', { sessionId: 's2' }, ctx);
+    expect(h.providerCalls).toEqual([]);
   });
 });

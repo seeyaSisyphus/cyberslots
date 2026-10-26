@@ -1401,6 +1401,15 @@ export class RemoteService {
     // （`setModelLabels`，与桌面 modelDisplayLabel 的目录分支同源）。
     const labels = meta.engine === 'claude' ? this.claudeAliasLabels() : this.modelLabels[meta.engine];
     if (labels && Object.keys(labels).length) models.labels = labels;
+    const providers = this.modelProviders[meta.engine];
+    if (providers) {
+      const visible: Record<string, string> = {};
+      for (const id of models.available) {
+        const provider = providers[id];
+        if (provider) visible[id] = provider;
+      }
+      if (Object.keys(visible).length) models.providers = visible;
+    }
     let thinking = c.thinking ?? snap?.thinking;
     // 值域归属比对（omp 的 thinking[] 随模型变化）：快照带 model 标记时与当前
     // 模型不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型
@@ -1602,6 +1611,18 @@ export class RemoteService {
   setModelLabels(engine: EngineId, labels: Record<string, string>): void {
     if (Object.keys(labels).length === 0) delete this.modelLabels[engine];
     else this.modelLabels[engine] = labels;
+  }
+
+  /** 引擎目录的模型 provider 表（`engine → 模型 id → provider`）。kimi 的模型 id
+   *  可能是 config.toml 的用户别名键（`GLM 5.3` 无 `/`），手机端按 id 前缀分组会
+   *  把同一 provider 拆成无组头的中间块 —— 本表是分组的权威面（KAP 目录的
+   *  `provider`）。与 labels 同源同生命周期：空表 = 引擎未提供 → 清掉旧表回落
+   *  slug 前缀；拉取失败不调本方法，保留旧表防抖。 */
+  private readonly modelProviders: Partial<Record<EngineId, Record<string, string>>> = {};
+
+  setModelProviders(engine: EngineId, providers: Record<string, string>): void {
+    if (Object.keys(providers).length === 0) delete this.modelProviders[engine];
+    else this.modelProviders[engine] = providers;
   }
 
   /** 引擎模型目录的**暂定兜底**（契约 380：主进程投影，消费端不本地判定）。

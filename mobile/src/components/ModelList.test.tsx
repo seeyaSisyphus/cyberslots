@@ -23,6 +23,18 @@ describe('modelSlugProvider', () => {
     expect(modelSlugProvider('sonnet')).toBe('');
     expect(modelSlugProvider('/leading')).toBe(''); // 空 provider 不当作分组
   });
+
+  it('★ 引擎权威 provider 表优先于 id 前缀（kimi 的 id 是用户别名，可无 `/`）', () => {
+    const providers = { 'GLM 5.3': 'wb', 'Kimi K3': 'wb', 'kimi/k3.1-pro': 'moonshot' };
+    // 无 `/` 的别名 → 表里有就按真实 provider 归组（否则会落入无组头的中间块）。
+    expect(modelSlugProvider('GLM 5.3', providers)).toBe('wb');
+    expect(modelSlugProvider('Kimi K3', providers)).toBe('wb');
+    // 表值覆盖前缀：id 前缀只是兜底，不是真源。
+    expect(modelSlugProvider('kimi/k3.1-pro', providers)).toBe('moonshot');
+    // 表里没有的条目仍按前缀 / 不分组。
+    expect(modelSlugProvider('wb/deepseek-flash', providers)).toBe('wb');
+    expect(modelSlugProvider('sonnet', providers)).toBe('');
+  });
 });
 
 describe('groupModelItems', () => {

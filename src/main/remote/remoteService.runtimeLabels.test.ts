@@ -130,3 +130,62 @@ describe('RemoteService 目录型引擎 models.labels 投影', () => {
     expect(svc.buildRuntimeView(OMP_META).models.labels).toBeUndefined();
   });
 });
+
+describe('RemoteService models.providers 投影（kimi 别名 id 的权威分组面）', () => {
+  /** kimi 会话：模型 id 是 config.toml 的用户别名键（`GLM 5.3` 无 `/`），
+   *  手机端按 id 前缀分组会拆出「无组头的中间块」—— provider 必须由主进程投影。 */
+  const KIMI_META = {
+    id: 's3',
+    engine: 'kimi',
+    modelId: 'kimi/k3.1-pro',
+    permissionMode: 'default',
+    planMode: false,
+    archived: false,
+    sidechat: false,
+  } as unknown as SessionMeta;
+
+  it('★ provider 表进入 providers（别名 id 同样有组），只投影当前可见集合', () => {
+    const svc = makeService(KIMI_META);
+    svc.setModelFallback('kimi', ['wb/deepseek-flash', 'GLM 5.3', 'Kimi K3', 'kimi/k3.1-pro']);
+    svc.setModelProviders('kimi', {
+      'wb/deepseek-flash': 'wb',
+      'GLM 5.3': 'wb',
+      'Kimi K3': 'wb',
+      'kimi/k3.1-pro': 'kimi',
+      // 不在 available 里（目录已删/被隐藏）→ 不下发，控帧体积。
+      'gone/x': 'wb',
+    });
+    const view = svc.buildRuntimeView(KIMI_META);
+    expect(view.models.providers).toEqual({
+      'wb/deepseek-flash': 'wb',
+      'GLM 5.3': 'wb',
+      'Kimi K3': 'wb',
+      'kimi/k3.1-pro': 'kimi',
+    });
+    // 下发真值不受分组影响。
+    expect(view.models.current).toBe('kimi/k3.1-pro');
+  });
+
+  it('未水合 → 省略字段；空表清旧表（客户端回落 slug 前缀，不沿用陈旧分组）', () => {
+    const svc = makeService(KIMI_META);
+    expect(svc.buildRuntimeView(KIMI_META).models.providers).toBeUndefined();
+    svc.setModelFallback('kimi', ['GLM 5.3']);
+    svc.setModelProviders('kimi', { 'GLM 5.3': 'wb' });
+    expect(svc.buildRuntimeView(KIMI_META).models.providers).toEqual({ 'GLM 5.3': 'wb' });
+    svc.setModelProviders('kimi', {});
+    expect(svc.buildRuntimeView(KIMI_META).models.providers).toBeUndefined();
+  });
+
+  it('provider 表只对所属引擎生效（kimi 的表不泄漏给 omp 会话）', () => {
+    const svc = makeService(KIMI_META);
+    svc.setModelProviders('kimi', { 'GLM 5.3': 'wb' });
+    const ompMeta = {
+      ...KIMI_META,
+      id: 's4',
+      engine: 'omp',
+      modelId: 'workbuddy/glm-5.3',
+    } as unknown as SessionMeta;
+    svc.setModelFallback('omp', ['workbuddy/glm-5.3']);
+    expect(svc.buildRuntimeView(ompMeta).models.providers).toBeUndefined();
+  });
+});

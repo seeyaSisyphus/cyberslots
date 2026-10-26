@@ -6,7 +6,8 @@
  * provider 分组 + 当前项勾选」在两处各写一遍，样式与分组口径随之分叉（2026-10-17
  * 用户实测：子代理选择器没有 provider 分类）。本组件把**列表本身**收成单一实现：
  *
- *  · 分组 = 调用方给的 `group`（手机端统一口径 = slug 的 `provider/` 前缀）；
+ *  · 分组 = 调用方给的 `group`（手机端统一口径：引擎权威 provider 优先，缺条目
+ *    才回落 slug 的 `provider/` 前缀 —— 见 `modelSlugProvider`）；
  *  · 组头等宽小字（`font-mono`，与桌面/对话内一致），空 group 不渲染组头；
  *  · 当前项 = 强调色 + 右侧 ✓（**不是**整行底色：模型列表的选中态是「当前值」，
  *    与通用选择器的「高亮候选」语义不同）。
@@ -33,9 +34,14 @@ export interface ModelListProps {
   className?: string;
 }
 
-/** 模型 slug → provider 分组键（手机端统一口径：`provider/model` 的第一个 `/` 之前）。
- *  无斜杠的槽位（claude 别名、`inherit`、kimi 裸别名）返回空串 = 不分组。 */
-export function modelSlugProvider(value: string): string {
+/** 模型 id → provider 分组键。**优先引擎权威表**（`runtime.models.providers`）：
+ *  kimi 的模型 id 可能是 config.toml 的用户别名键（`GLM 5.3` 这类无 `/` 前缀），
+ *  按前缀分组会把同一 provider 拆成「无组头的中间块」；有表项时以它为准。
+ *  缺省回落 `provider/model` 的第一个 `/` 之前；无斜杠的槽位（claude 别名、
+ *  `inherit`）返回空串 = 不分组。 */
+export function modelSlugProvider(value: string, providers?: Record<string, string>): string {
+  const known = providers?.[value];
+  if (known) return known;
   const slash = value.indexOf('/');
   return slash > 0 ? value.slice(0, slash) : '';
 }
