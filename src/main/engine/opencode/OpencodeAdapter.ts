@@ -47,7 +47,7 @@
 
 import { realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type {
@@ -76,10 +76,11 @@ import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
-import { readCommandBody, substituteArgs } from '../../slash/slashService';
+import { buildSkillExpansionText, readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
 import { OC_V2_ROUTES, looksLikeHtml, ocV2SessionRoute } from './opencodeProtocol';
 import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
+import { EngineRetryTracker } from './engineRetry';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 import type { OpencodeV2InjectTransport } from '../codec/opencodeCodec';
 
@@ -332,6 +333,11 @@ export class OpencodeAdapter implements EngineAdapter {
   private turnDone: (() => void) | undefined;
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
+  private readonly engineRetry = new EngineRetryTracker({
+    turnId: () => this.turnId,
+    emit: (event) => this.emit(event),
+    now: () => Date.now(),
+  });
   /** 用户主动点停止 → cancel() 置 true，finishTurn 据此区分 cancelled vs error。 */
   private cancelRequested = false;
   private turnStartedAt = 0;
@@ -618,6 +624,7 @@ export class OpencodeAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.engineRetry.clear();
     // 携带池里若还有未冲账的后台子代理用量 → **如实记审计 + 告警**（绝不静默）：
     // 调用方应在 dispose 前 `takeBackgroundUsage()` 冲进台账（SessionManager 的
     // close/rehome/退出三条路都这么做）；走到这里还有残量，说明那条路没接上，
@@ -650,11 +657,11 @@ export class OpencodeAdapter implements EngineAdapter {
     this.childModels.clear();
     this.childUsage.clear();
     this.pendingSteerAck.clear();
+    this.cancelledInboxIds.clear();
     // 在途撤回：拆会话后事件不会再对账，waiter 一律以 unknown 收口（不留悬空 Promise/定时器）。
     for (const waiter of this.pendingSteerCancels.values()) {
       clearTimeout(waiter.timer);
       waiter.resolve('unknown');
-    this.cancelledInboxIds.clear();
     }
     this.pendingSteerCancels.clear();
     this.pendingChildIds.clear();
@@ -773,11 +780,6 @@ export class OpencodeAdapter implements EngineAdapter {
       // （真正的确认仍由 `session.inbox.delivered` 给出，超时兜底照旧）。
       // 只有当**不是我们自己的 id**时才可能是真冲突 —— 那属于异常，照旧记审计。
       if (res.status === 409 && engineId) {
-        log.warn('engine.opencode', 'steer id already admitted — treating as delivered', {
-          sessionId: this.sessionID,
-          inboxId: engineId,
-        });
-        return true;
         // 先排除「这条 id 是我们刚撤回的」：id 命名空间持久，撤回后重投同 id
         // 必然 409，但它并未进入引擎。按未投递返回 false，让调用方降级为队首
         // 排队（回合结束按普通 prompt 派发，不再复用这个已作废的 steer id）。
@@ -789,6 +791,11 @@ export class OpencodeAdapter implements EngineAdapter {
           });
           return false;
         }
+        log.warn('engine.opencode', 'steer id already admitted — treating as delivered', {
+          sessionId: this.sessionID,
+          inboxId: engineId,
+        });
+        return true;
       }
       // 404 = 会话刚被关掉/换代（预期竞态，调用方降级即可，不污染审计面板）；
       // 其余一律上审计表 —— codex 的教训：字段名错会让原生引导**从未生效**却不报错。
@@ -952,6 +959,15 @@ export class OpencodeAdapter implements EngineAdapter {
   private handleInboxCancelled(inboxId: string): void {
     const messageId = this.pendingSteerAck.get(inboxId);
     const known = this.pendingSteerAck.delete(inboxId);
+    if (known) {
+      // 记住「这条 id 已被用户撤回」：同 id 重投的 409 不是「已入队」。
+      this.cancelledInboxIds.add(inboxId);
+      while (this.cancelledInboxIds.size > 64) {
+        const oldest = this.cancelledInboxIds.values().next().value;
+        if (oldest === undefined) break;
+        this.cancelledInboxIds.delete(oldest);
+      }
+    }
     // 撤回 waiter 在途 = 这是用户主动撤回的成功路径；没有 waiter = 引擎自行
     // 丢弃（回合收尾）。reason 如实区分，避免与 SessionManager 的 user 帧矛盾。
     const userInitiated = this.pendingSteerCancels.has(inboxId);
@@ -968,15 +984,6 @@ export class OpencodeAdapter implements EngineAdapter {
     );
     log.warn('engine.opencode', 'steer cancelled by engine (never delivered)', { messageId, inboxId });
   }
-    if (known) {
-      // 记住「这条 id 已被用户撤回」：同 id 重投的 409 不是「已入队」。
-      this.cancelledInboxIds.add(inboxId);
-      while (this.cancelledInboxIds.size > 64) {
-        const oldest = this.cancelledInboxIds.values().next().value;
-        if (oldest === undefined) break;
-        this.cancelledInboxIds.delete(oldest);
-      }
-    }
 
   private confirmSteer(inboxId: string): void {
     const messageId = this.pendingSteerAck.get(inboxId);
@@ -1001,15 +1008,8 @@ export class OpencodeAdapter implements EngineAdapter {
     if (!this.serverCommands.has(name.toLowerCase()) && path) {
       log.info('session', 'opencode command fallback: client-side expansion', { name });
       const raw = await readCommandBody(path);
-      const text = isSkill
-        ? [
-            `请严格按以下技能文件 ${path} 的说明执行任务（其中的相对路径以 ${dirname(path)} 为基准解析）：`,
-            '',
-            raw,
-            '',
-            args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
-          ].join('\n')
-        : substituteArgs(raw, args);
+      // 与发送侧折叠共用 slashService 的唯一实现（契约 202：禁止第二份文案）。
+      const text = isSkill ? buildSkillExpansionText(path, raw, args) : substituteArgs(raw, args);
       const { files, pathNotes } = this.buildAttachments(attachments);
       let full = text;
       if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
@@ -1152,7 +1152,11 @@ export class OpencodeAdapter implements EngineAdapter {
       : (((res.json as Json | undefined)?.data as Json[] | undefined) ?? []);
     if (!Array.isArray(rows)) return;
     const commands = rows
-      .map((c) => ({ name: String(c.name ?? ''), description: c.description == null ? undefined : String(c.description) }))
+      .map((c) => ({
+        name: String(c.name ?? ''),
+        description: c.description == null ? undefined : String(c.description),
+        source: c.source as string | undefined,
+      }))
       .filter((c) => c.name);
     this.serverCommands = new Map(commands.map((c) => [c.name.toLowerCase(), c.name]));
     if (commands.length) this.emit({ type: 'commands.update', commands });
@@ -2451,6 +2455,8 @@ export class OpencodeAdapter implements EngineAdapter {
     switch (evt.type) {
       // -------------------------------------------- 回合收尾（v2 唯一真源）
       case 'session.execution.succeeded': {
+        // 重试后重新产出成功步骤 = 重试链已恢复（step.started 通常已结算，幂等）。
+        this.engineRetry.settle('recovered');
         if (this.spontaneous) this.closeSpontaneousTurn();
         else this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'end_turn');
         return;
@@ -2478,6 +2484,9 @@ export class OpencodeAdapter implements EngineAdapter {
             ...(raw ? { raw } : {}),
           });
         }
+        // 重试链终态：**先落错误卡再结算**，脚注才能挂到刚落的这张卡上
+        //（「已自动重试 N 次仍失败」）；用户中止时无卡可挂，只清渲染层状态。
+        this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
         if (this.spontaneous) this.closeSpontaneousTurn();
         else this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
         return;
@@ -2485,6 +2494,9 @@ export class OpencodeAdapter implements EngineAdapter {
       case 'session.execution.interrupted': {
         const reason = String(d.reason ?? 'user');
         if (reason !== 'user' && !this.cancelRequested) this.turnHadError = true;
+        this.engineRetry.settle(
+          this.cancelRequested || reason === 'user' ? 'cancelled' : 'exhausted',
+        );
         if (this.spontaneous) this.closeSpontaneousTurn();
         else this.finishTurn(this.cancelRequested || reason === 'user' ? 'cancelled' : 'error');
         return;
@@ -2708,17 +2720,11 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       case 'session.retry.scheduled': {
-        const err = (d.error ?? {}) as Json;
-        this.emit({
-          type: 'error',
-          turnId: this.turnId,
-          source: 'provider',
-          transient: true,
-          message: L(
-            `上游重试中（第 ${num(d.attempt)} 次）：${String(err.message ?? '')}`,
-            `Retrying upstream (attempt ${num(d.attempt)}): ${String(err.message ?? '')}`,
-          ),
-        });
+        this.engineRetry.scheduled(d);
+        return;
+      }
+      case 'session.step.started': {
+        this.engineRetry.stepStarted(d);
         return;
       }
       default:
@@ -3119,6 +3125,9 @@ export class OpencodeAdapter implements EngineAdapter {
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
     const done = this.turnDone;
     if (!done) return;
+    // 安全网：旁路收尾（server 退出 / 看门狗强杀 / 自发回合）也不能把重试状态
+    // 带进下一回合。execution.* 三条主路径已按成功/失败/中断结算，这里是幂等兜底。
+    this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
     this.turnDone = undefined;
     this.spontaneous = false;
     this.envelopeKind = undefined;

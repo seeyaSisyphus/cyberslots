@@ -51,7 +51,7 @@ import { app } from 'electron';
 
 import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
-import { capabilityOf } from '@shared/engineCapabilities';
+import { capabilityOf, isFrozenEngine } from '@shared/engineCapabilities';
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 
@@ -436,6 +436,11 @@ export type SlashRoute =
   | { type: 'command'; name: string; args: string; path?: string; skill?: boolean }
   | { type: 'skill'; name: string; path: string; args: string };
 
+/** 注册表条目的 wire 扩展：`source` 只在部分引擎 wire 里出现（opencode v2 的
+ *  `Command.Info` 目前没有），共享 `SlashCommandInfo` 不为单个可选字段扩面；
+ *  发送侧按**条目**读取（`source === 'skill'`）判定本地技能是否优先。 */
+export type RegistryCommandInfo = SlashCommandInfo & { source?: string };
+
 /** 引擎自带斜杠文本解析的通道 — 透传即可：claude CLI 原生解析（2.1.220
  *  实测 stream-json 下命令模板展开 / 技能激活均生效）；kimi ACP（内置命令
  *  + skill:name 引擎侧解析）与 KAP（适配器拦截走 :activate）；
@@ -461,6 +466,126 @@ export function multiRootWhitelistViolations(): EngineId[] {
   return (Object.keys(MULTI_ROOT_SKILL_SUBDIRS) as EngineId[]).filter((e) => !NATIVE_SLASH_ENGINES.has(e));
 }
 
+// ------------------------------- 发送侧组合决策（纯决策；命令形状仅一次根目录探针）
+
+/** 引擎是否**自解析**斜杠文本（claude/kimi/omp）—— 发送侧必须保持 `/` 在行首，
+ *  不得加任何前缀（seed / 工作区事实前置都会让引擎不再把它当命令）。 */
+export function parsesSlashTextNatively(engine: EngineId): boolean {
+  return NATIVE_SLASH_ENGINES.has(engine);
+}
+
+/** 单段 POSIX 根目录名：`/tmp`、`/home` 这类文本是路径而不是斜杠命令。
+ *  刻意只用**静态集合**（不 stat 宿主机）：判据必须与宿主环境无关，且不在每条 prompt 的
+ *  决策路径上做同步文件系统 I/O；自定义单段根（`/data`）由 `knownCommands` 或
+ *  「命令形状」兜底 —— 误判的代价只是这一条不加事实前缀，下一跳即可恢复。 */
+const POSIX_ROOT_DIR_NAMES = new Set([
+  'bin', 'boot', 'dev', 'etc', 'home', 'lib', 'lib32', 'lib64', 'media', 'mnt',
+  'opt', 'proc', 'root', 'run', 'sbin', 'srv', 'sys', 'tmp', 'usr', 'var',
+]);
+
+/** 本条文本是否「引擎自解析的斜杠命令」：必须是**命令形状**，不能只看 `startsWith('/')`。
+ *  POSIX 绝对路径（`/home/...`、`/tmp/foo.md`、`/etc/hosts`）同样以 `/` 开头 —— 误判成
+ *  命令会让这条消息既不带工作区事实也不带 seed，模型又不知道其它根（缺陷在路径消息上
+ *  复发）。判据分三层：
+ *  1. 命令名按 Unicode 字母/数字/下划线类（`/技能`、`/skill:技能` 是合法原生命令名），
+ *     不含 `/`，故多段路径永不命中；
+ *  2. 单段根目录（`/tmp`、`/home`、`/usr`、`/etc` …）按路径处理（静态根名集合，判据与
+ *     宿主环境无关）；
+ *  3. `knownCommands`（本引擎注册表推送的原生命令/技能名）命中时优先判命令 —— 覆盖
+ *     「命令名恰好与某个根目录同名」的极端形态。未知名字仍按命令形状放行：本端还没
+ *     拿到目录时把 `/compact` 误判成普通文本，会反过来给它加事实前缀。 */
+export function isNativeSlashText(
+  engine: EngineId,
+  text: string,
+  knownCommands?: readonly { name?: string }[],
+): boolean {
+  if (!parsesSlashTextNatively(engine)) return false;
+  const m = /^\/([\p{L}\p{N}_][\p{L}\p{N}_:.-]*)(?=\s|$)/u.exec(text.trimStart());
+  if (!m) return false;
+  const lower = m[1]!.toLowerCase();
+  if (knownCommands?.some((c) => (c.name ?? '').replace(/^\//, '').trim().toLowerCase() === lower)) {
+    return true;
+  }
+  return !POSIX_ROOT_DIR_NAMES.has(lower);
+}
+
+/** 技能**全文**展开的唯一实现（契约 202）：OpencodeAdapter 的客户端兜底与发送侧折叠共用
+ *  同一份文案。只发「请读取技能文件 <path>」指针会让模型多一跳、且依赖读权限 —— 用户现场
+ *  正是「模型读不到 / 找不到」，故折叠必须内联全文（含 `dirname` 相对路径基准）。 */
+export function buildSkillExpansionText(path: string, raw: string, args: string): string {
+  return [
+    `请严格按以下技能文件 ${path} 的说明执行任务（其中的相对路径以 ${dirname(path)} 为基准解析）：`,
+    '',
+    raw,
+    '',
+    args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
+  ].join('\n');
+}
+
+/** 「读技能文件并执行」指令：无原生技能注入面的引擎兜底（路由兜底与发送侧同一句）。
+ *  文案逐字复刻旧内联实现 —— 单根无 seed 的既有行为不得变化。 */
+export function skillReadInstruction(path: string, args: string): string {
+  return [
+    `请读取技能文件 ${path}，严格按其中的说明执行任务。`,
+    args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
+  ].join('\n');
+}
+
+/** `routeSlashPrompt` 的发送侧选项。
+ *  `expandForFacts`：本条有工作区事实 / 待投递 seed 时为 true —— 原生 args 承载不了上下文，
+ *  技能与本地模板命令改客户端**全文**展开成普通 prompt（冻结引擎恒忽略，见实现）。 */
+export interface SlashRouteOptions {
+  expandForFacts?: boolean;
+}
+
+/** 发送侧组合决策的结果（供 SessionManager 直接消费，主文件零新增分支）。 */
+export interface PromptDispatchPlan {
+  seedAttached: boolean;
+  engineText: string;
+  route: SlashRoute | null;
+  expanded: boolean;
+}
+
+/**
+ * 一次投递的「seed × 斜杠路由 × 原生斜杠」取舍（决策表单一直源）：
+ * - 冻结引擎（antigravity）：seed 优先（route 丢弃）→ 无 seed 时 text 路由仍要消费
+ *   （旧「读技能文件」/ 模板文案）→ 其余保持 route（旧行为逐字）；
+ * - 原生斜杠：原文透传，seed **保留**到下一条（`/` 必须留在行首）；
+ * - text 路由：seed 折进同一载荷（本条消费）；
+ * - command/skill 路由：保持 route、seed 保留（原生 args 不能承载上下文）；
+ * - 普通文本：seed 前置。
+ */
+export function planPromptDispatch(input: {
+  engine: EngineId;
+  seed: string | undefined;
+  route: SlashRoute | null;
+  text: string;
+  nativeSlash: boolean;
+}): PromptDispatchPlan {
+  const { engine, seed, route, text, nativeSlash } = input;
+  if (isFrozenEngine(engine)) {
+    if (seed) return { seedAttached: true, engineText: `${seed}\n\n用户消息：${text}`, route: null, expanded: false };
+    if (route?.type === 'text') return { seedAttached: false, engineText: route.text, route: null, expanded: true };
+    return { seedAttached: false, engineText: text, route, expanded: false };
+  }
+  if (nativeSlash) return { seedAttached: false, engineText: text, route: null, expanded: false };
+  if (route?.type === 'text') {
+    return {
+      seedAttached: !!seed,
+      engineText: seed ? `${seed}\n\n${route.text}` : route.text,
+      route: null,
+      expanded: true,
+    };
+  }
+  if (route) return { seedAttached: false, engineText: text, route, expanded: false };
+  return {
+    seedAttached: !!seed,
+    engineText: seed ? `${seed}\n\n用户消息：${text}` : text,
+    route: null,
+    expanded: false,
+  };
+}
+
 /**
  * 发送侧斜杠路由 — 引擎侧不解析斜杠文本时由客户端补齐执行语义：
  * - opencode command → 原生 POST /session/{id}/command（调用方走 adapter.command）；
@@ -480,9 +605,15 @@ export function multiRootWhitelistViolations(): EngineId[] {
  * **同名的抢占次序（U1 收口）**：引擎注册表命中**优先于同名通用技能**（`visible()`
  * 对 dsh/… 放行 `engine==='generic'`，故 `~/.agents/skills/feedback/SKILL.md` 存在时
  * 旧次序会把 `/feedback` 路由成「读技能文件」文本，永远进不了 `commands/execute`）。
- * 本地**文件型命令**（`kind==='command'`）保持优先：它的路由带 `path`，供 opencode
- * 服务端清单缺项时客户端展开兜底 —— 注册表项本就来自同一个服务端清单，命中即说明
- * 服务端认识该命令，无需降级展开。两个能力面各管一段，判据全部走能力面单一真源
+ * **唯一例外（条目级、前向兼容）**：有工作区事实 / 待投递 seed（`expandForFacts`）时，
+ * 命中的注册表条目**自身被标注为技能**（`source === 'skill'`）才让本地技能条目优先 ——
+ * 原生 command 的 args 承载不了上下文，否则该轮既无事实也无技能正文。opencode v2.1.3
+ * 实测 `GET /api/command` 的 `Command.Info` 只有 name/description（无 `source`；技能在
+ * 独立 `/api/skill`），故真实 wire 上不命中；常规命令/内置命令（`source` 缺省，如 dsh 的
+ * `/feedback`）一律继续抢占，不得被同名通用技能降级成文本。
+ * 本地**文件型命令**（`kind==='command'`）：无事实/seed 时保持原有「带 `path` 返回
+ * command」语义（服务端清单缺项时由 opencode 客户端展开兜底）；有事实/seed 时改客户端
+ * 模板展开 —— 原生 args 同样承载不了上下文。两个能力面各管一段，判据全部走能力面单一真源
  * （契约 311：禁止按引擎名硬编码；契约 282：「无此能力」不得靠猜）：
  *   · `commandCatalog`     —— 有没有**可读的命令目录**（探针面：本端确实读到了引擎注册表）；
  *   · `nativeSlashCommand` —— 能不能把命令**派发**进引擎（`adapter.command`）。
@@ -491,14 +622,21 @@ export function multiRootWhitelistViolations(): EngineId[] {
  *
  * @param engineCommands 该会话最近一次 `commands.update` 的引擎命令清单（主进程
  *   `runtimeSnaps.commands`）。缺省 = 本端尚未拿到注册表 → 回落「原样透传」。
+ * @param opts 发送侧选项（`expandForFacts`）：有工作区事实 / 待投递 seed 时把技能与
+ *   本地模板命令改成**客户端全文展开**（原生 args 承载不了上下文）；注册表条目自身
+ *   是技能时让本地技能优先。缺省 = 既有形态逐字不变。
  */
 export async function routeSlashPrompt(
   cwd: string,
   engine: EngineId,
   text: string,
-  engineCommands?: SlashCommandInfo[],
+  engineCommands?: readonly RegistryCommandInfo[],
+  opts?: SlashRouteOptions,
 ): Promise<SlashRoute | null> {
   if (NATIVE_SLASH_ENGINES.has(engine)) return null;
+  // 原生 args 不能承载工作区上下文：有事实/seed 时改客户端全文展开。冻结引擎恒 false
+  // （AGENTS.md antigravity 冻结：行为保持现状）。
+  const expandForFacts = opts?.expandForFacts === true && !isFrozenEngine(engine);
   // 名字字符类含 '/'（opencode 子路径命令 sub/cmd）与 ':'（claude 命名空间）。
   const m = /^\/([A-Za-z0-9][\w:./-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (!m) return null;
@@ -507,6 +645,12 @@ export async function routeSlashPrompt(
   const items = await listSlashItems(cwd, engine);
   const item = items.find((it) => it.name.toLowerCase() === name);
   // 注册表抢占：只在「本地没有同名**文件型命令**」时生效（见函数头抢占次序）。
+  // **条目级例外（前向兼容，生产当前不可达）**：只有命中的注册表条目自身被标注为技能
+  // （`source === 'skill'`）时，才让本地技能优先 —— 该轮既要有工作区事实又要有技能正文，
+  // 而原生 command 的 args 承载不了上下文。opencode v2.1.3 实测 `GET /api/command` 的
+  // `Command.Info` 只有 name/description（无 `source`；技能在独立 `/api/skill`），故真实
+  // wire 上不会命中此分支；常规命令/内置命令（`source` 缺省，如 dsh 的 `/feedback`）一律
+  // 继续 U1 抢占 —— 否则同名通用技能会把真实命令永远挡在 `commands/execute` 之外。
   const registryHit =
     (!item || item.kind !== 'command') &&
     engineCommands?.length &&
@@ -514,9 +658,16 @@ export async function routeSlashPrompt(
     capabilityOf(engine, 'nativeSlashCommand')?.state === 'native'
       ? engineCommands.find((c) => (c.name ?? '').replace(/^\//, '').trim().toLowerCase() === name)
       : undefined;
-  if (registryHit) return { type: 'command', name: registryHit.name.replace(/^\//, '').trim(), args };
+  const registrySkillHit = expandForFacts && item?.kind === 'skill' && registryHit?.source === 'skill';
+  if (registryHit && !registrySkillHit) {
+    return { type: 'command', name: registryHit.name.replace(/^\//, '').trim(), args };
+  }
   if (item) {
     if (item.kind === 'command') {
+      // 有事实/seed：模板客户端全文展开（原生 args 承载不了上下文，与文本兜底同一实现）。
+      if (expandForFacts && item.path) {
+        return { type: 'text', text: substituteArgs(await readCommandBody(item.path), args) };
+      }
       // native 集 {opencode,dsh}；dsh 无本地 prompts/commands 扫描根，此分支对其不可达。
       if (capabilityOf(engine, 'nativeSlashCommand')?.state === 'native') {
         return { type: 'command', name: item.name, args, path: item.path };
@@ -524,18 +675,18 @@ export async function routeSlashPrompt(
       return { type: 'text', text: substituteArgs(await readCommandBody(item.path), args) };
     }
     if (item.kind !== 'skill') return null;
+    // 有事实/seed：技能内联**全文**（原生 promptSkill / 服务端 command 的 args 承载不了
+    // 上下文；只发「读文件」指针又会让模型多一跳，用户现场正是「模型读不到」）。
+    if (expandForFacts) {
+      return { type: 'text', text: buildSkillExpansionText(item.path, await readCommandBody(item.path), args) };
+    }
     if (engine === 'opencode') return { type: 'command', name: item.name, args, path: item.path, skill: true };
     if (capabilityOf(engine, 'nativeSkillPrompt')?.state === 'native') {
       return { type: 'skill', name: item.name, path: item.path, args };
     }
-    // antigravity：通用激活指令 — 与 TUI 侧的斜杠展开等效（模型自行读 SKILL.md）。
-    return {
-      type: 'text',
-      text: [
-        `请读取技能文件 ${item.path}，严格按其中的说明执行任务。`,
-        args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
-      ].join('\n'),
-    };
+    // 无原生技能注入面（dsh / antigravity）：通用激活指令 — 与 TUI 侧的斜杠展开等效
+    // （模型自行读 SKILL.md）；冻结引擎恒走这里（expandForFacts 恒 false），文案逐字不变。
+    return { type: 'text', text: skillReadInstruction(item.path, args) };
   }
   // 本地扫描无源文件且注册表也没有（dsh 无 prompts/commands 扫描根，菜单项即注册表项）：
   // 未命中即原样透传，不误吞用户文本。

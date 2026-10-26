@@ -66,7 +66,7 @@ import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
-import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
+import { capabilityOf, isFrozenEngine, projectSessionCapabilities } from '@shared/engineCapabilities';
 import { readTowerSnapshot } from '../tower/towerSnapshot';
 import { readTowerInbox } from '../tower/towerInbox';
 import { readTowerBranches } from '../tower/towerBranches';
@@ -104,10 +104,11 @@ import { L } from '../i18n';
 import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
 import { mapRootToWorktree, mapWorktreeToRoot, sharesWorktree, uniqueWorktreeEntries, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { notifyWithSession } from '../notify';
-import { routeSlashPrompt } from '../slash/slashService';
+import { isNativeSlashText, planPromptDispatch, routeSlashPrompt, skillReadInstruction } from '../slash/slashService';
 import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs, tomlScalar } from '../extension/mcpProjection';
 import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
 import { buildInitialContextSeed, mergeSystemPrompt } from './systemPromptSeed';
+import { joinSeed, rebindNote, warningNote, withWorkspaceFacts, workspaceChangeNote, workspaceFactsText, worktreeMigrateNote } from './workspaceFacts';
 import {
   canonicalWorkspaceFolders,
   canonicalWorkspaceRoot,
@@ -2230,11 +2231,20 @@ export class SessionManager {
     // 图片转写随后与引擎启动并行 —— 带图首条消息不再「先等引擎再等转写」。
     // 两个等待都可在投递期被停止键打断（无需等 spawn/握手或路由解析完成）。
     const runtime = this.abortable(signal, this.ensureRuntime(s));
+    // 工作区事实（发送时现算的只读投影）与原生斜杠判定 —— 必须在路由解析前算好：
+    // 有事实/种子时技能与本地命令改客户端全文展开（原生 args 不能承载上下文）。
+    const nativeSlash = isNativeSlashText(s.meta.engine, text, this.runtimeSnaps.get(sessionId)?.commands);
+    const wt = s.meta.worktree;
+    const roots = this.effectiveWorkspaceRoots(s.meta);
+    // 隔离会话只投**映射后**的检出路径（旧快照是源目录，直传泄露；契约 369/47）。
+    const mapped = wt?.entries?.length ? roots.map((r) => mapRootToWorktree(wt, r)) : roots;
+    const facts = nativeSlash ? undefined : workspaceFactsText(s.meta, mapped, s.meta.contextSeed);
+    const expandForFacts = !!s.meta.contextSeed || !!facts;
     // 斜杠路由带上该会话的引擎命令清单（runtimeSnaps 由 commands.update 事件喂值）：
     // dsh 这类「命令真源在引擎注册表、本地无命令文件」的引擎，路由必须靠它才能把
     // 引擎命令派发到 command() 而不是当文本发给模型（见 slashService.routeSlashPrompt）。
     const routePromise = text.startsWith('/')
-      ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.runtimeSnaps.get(sessionId)?.commands).catch(() => null)
+      ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.runtimeSnaps.get(sessionId)?.commands, { expandForFacts }).catch(() => null)
       : Promise.resolve(null);
     let route = await this.abortable(signal, routePromise);
     // **首条手输斜杠命令的路由窗口**（U1 收口，契约 203）：上面这次求值用的是**此刻**
@@ -2265,15 +2275,12 @@ export class SessionManager {
       await this.abortable(signal, awaitFirstCommandCatalog(s, runtime)).catch(() => undefined);
       route = await this.abortable(
         signal,
-        routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.runtimeSnaps.get(sessionId)?.commands).catch(() => null),
+        routeSlashPrompt(s.meta.cwd, s.meta.engine, text, this.runtimeSnaps.get(sessionId)?.commands, { expandForFacts }).catch(() => null),
       );
     }
     // Fallback-fork branches carry the parent history as a one-shot prefix.
     let engineText = text;
     let seedAttached = false;
-    // 发送侧斜杠路由文本展开标记（仅日志用；command/skill 分支提前 return
-    // 不到日志点，text 型路由才走展开）。
-    let slashCommand = false;
     // 当条消息的图片转写（prompt/command/skill 共用同一套配置判定）。
     const visionCfg = () => this.settings.get().vision;
     // 转写进度跟踪（vision.progress 事件 → 渲染层「正在转写图片」状态提示）；
@@ -2385,9 +2392,13 @@ export class SessionManager {
           this.persistMetas();
         }
       }
-      seedAttached = true;
-      engineText = `${s.meta.contextSeed}\n\n用户消息：${text}`;
-    } else if (route) {
+    }
+    // seed × 路由 × 原生斜杠的取舍收在纯函数里（本文件零新增分支；冻结引擎 seed 优先）。
+    const plan = planPromptDispatch({ engine: s.meta.engine, seed: s.meta.contextSeed, route, text, nativeSlash });
+    seedAttached = plan.seedAttached;
+    engineText = plan.engineText;
+    route = plan.route;
+    if (route) {
       // 发送侧斜杠路由：引擎不解析斜杠文本时客户端补齐执行语义
       //（opencode 命令/技能走原生端点；codex 技能原生注入；
       //  codex/antigravity 展开模板/技能文本）。
@@ -2479,14 +2490,7 @@ export class SessionManager {
         }
         // 无原生注入面的引擎（理论兜底 — 目前仅 codex 返回 skill 路由且
         // CodexAdapter 已实现 promptSkill）：退回「读技能文件」文本展开。
-        engineText = [
-          `请读取技能文件 ${route.path}，严格按其中的说明执行任务。`,
-          route.args ? `任务输入：${route.args}` : '（无附加输入，按技能默认流程执行。）',
-          ].join('\n');
-      }
-      if (route.type === 'text') {
-        engineText = route.text;
-        slashCommand = true;
+        engineText = skillReadInstruction(route.path, route.args);
       }
     }
     // 附件预处理：先做本地文档文本提取（PDF/Word/Excel），命中视觉配置时再
@@ -2554,6 +2558,8 @@ export class SessionManager {
       }
       throwIfAborted(signal);
       if (historyNote) engineText = `${historyNote}\n\n${engineText}`;
+      // 事实块最后前置：视觉转写/历史补注的 base 不含它（不把根清单发给视觉模型）。
+      engineText = withWorkspaceFacts(engineText, facts);
     } finally {
       tracker.close();
     }
@@ -2569,7 +2575,8 @@ export class SessionManager {
       // 渲染层下发的就是界面显示档（含未显选时的默认档，所见即所得）；
       // undefined = 该引擎/模型无档位面（antigravity/目录未就绪）→ 跟随引擎当前档。
       effort: effort ?? 'engine-current',
-      slashCommand,
+      // 折叠技能/模板命令也记 true（plan.expanded）。
+      slashCommand: plan.expanded,
       historyNote: !!historyNote,
     });
     try {
@@ -2600,10 +2607,11 @@ export class SessionManager {
         s.meta.contextSeedIsHandover = undefined;
         this.persistMetas();
       }
-      // 交接回执与种子同生命周期：**投递成功即清**。刻意放在 seedAttached 之外 ——
+      // 交接回执与种子同生命周期：**种子真正消费后才清**。刻意放在 seedAttached 之外 ——
       // 原生 transcript 交接没有 contextSeed（seedAttached 恒 false），挂在种子上
       // 会让回执滞留到会话删除；投递失败时两者都要留着等重试（上面 if 同理）。
-      this.handoverReceipts.delete(s.meta.id);
+      // 原生斜杠/注册表命令轮 seed 未投递 → 回执保留（清了会「UI 有历史、引擎空」）。
+      if (!s.meta.contextSeed) this.handoverReceipts.delete(s.meta.id);
       log.info('session', 'prompt turn completed', { sessionId, ms: Date.now() - promptStart });
     } catch (err) {
       // 原生文档发送失败的自动纠偏：错误明确指向「不支持该文档类型」时记负缓存，
@@ -6516,27 +6524,22 @@ export class SessionManager {
 
     // 只给本会话注入一次性目录公告（实体编辑不再有广播通道）。
     // label 走共享真源（与实体落库、手机端预览同一答案）——严禁在此内联再抄 basename 版。
-    const label = workspaceName ?? workspaceDisplayName(members);
-    const removedText = removed.length
-      ? L(`已从本会话移除：${removed.join('\n')}`, `Removed from this conversation:\n${removed.join('\n')}`)
-      : '';
-    const seed =
-      added.length || removed.length
-        ? L(
-            `本会话工作区已更新为「${label}」。\n当前工作目录（相对路径基准）：${activeCwd}\n当前根目录列表（按 slot 顺序，均可用绝对路径访问）：\n${members.join('\n')}${removedText ? `\n${removedText}` : ''}`,
-            `This conversation's workspace is now "${label}".\nCurrent working directory (base for relative paths): ${activeCwd}\nCurrent roots in slot order (all accessible via absolute paths):\n${members.join('\n')}${removedText ? `\n${removedText}` : ''}`,
-          )
-        : activeChanged
-          ? L(
-              `本会话当前工作目录已切换为：${activeCwd}（其余根目录仍可用绝对路径访问）`,
-              `Current working directory switched to: ${activeCwd} (other roots remain accessible via absolute paths)`,
-            )
-          : undefined;
-    if (seed || midJoinWarnings.length > 0) {
-      const warn = midJoinWarnings.length > 0 ? midJoinWarnings.map((w) => `⚠ ${w}`).join('\n') : '';
-      s.meta.contextSeed = [s.meta.contextSeed, seed, warn].filter(Boolean).join('\n\n');
-      this.persistMetas();
-    }
+    // 公告下沉 workspaceFacts：冻结引擎保留旧根清单逐字，其余引擎只写增量。
+    s.meta.contextSeed = joinSeed(
+      s.meta.contextSeed,
+      workspaceChangeNote({
+        label: workspaceName,
+        fallbackLabel: workspaceDisplayName(members),
+        activeCwd,
+        roots: members,
+        added,
+        removed,
+        activeChanged,
+        includeRoots: isFrozenEngine(s.meta.engine),
+      }),
+      warningNote(midJoinWarnings),
+    );
+    this.persistMetas();
 
     log.info('session', 'session workspace updated', {
       sessionId: s.meta.id,
@@ -7074,11 +7077,7 @@ export class SessionManager {
       type: 'session.meta',
       patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: undefined },
     });
-    const seed = L(
-      `隔离区的改动已合并回源仓库，本会话已回到源目录继续工作。当前工作目录（相对路径基准）：${s.meta.cwd}`,
-      `The isolated checkout was merged back; this conversation now works in the source folder. Current working directory: ${s.meta.cwd}`,
-    );
-    s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
+    s.meta.contextSeed = joinSeed(s.meta.contextSeed, rebindNote(s.meta.cwd));
     this.persistMetas();
     if (s.adapter) {
       const adapter = s.adapter;
@@ -7126,11 +7125,11 @@ export class SessionManager {
         type: 'session.meta',
         patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
       });
-      const seed = L(
-        `本会话已迁移到隔离 worktree（分支 ${created.worktree.branch}）继续工作，改动不再直接写入源目录。当前工作目录（相对路径基准）：${s.meta.cwd}\n当前根目录列表：\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
-        `This conversation was migrated to an isolated worktree (branch ${created.worktree.branch}); changes no longer write to the source folders directly. Current working directory: ${s.meta.cwd}\nRoots:\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
+      // 公告下沉 workspaceFacts（契约 202；冻结保留根清单，其余只说增量）。
+      s.meta.contextSeed = joinSeed(
+        s.meta.contextSeed,
+        worktreeMigrateNote(created.worktree.branch, s.meta.cwd, s.meta.workspaceRoots, isFrozenEngine(s.meta.engine)),
       );
-      s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
       this.persistMetas();
       if (warnings.length > 0) {
         const note: UnifiedMessage = {
@@ -10117,7 +10116,12 @@ export class SessionManager {
           // **当场退役掉生成它自己的标记**并落盘，于是「首开分支看一眼 → 重启」后保护
           // 失效、假超窗复活（2026-10-03 评审主要项 M1）。适配器实报帧一律**不带 origin**
           //（claude/codex/dsh/kimi/omp/opencode 发射点均无 origin），故「无 origin = 引擎真值」。
-          const retireBranchSeed = s.meta.branchSeedTokens !== undefined && event.origin !== 'resume-seed';
+          const retireBranchSeed =
+            s.meta.branchSeedTokens !== undefined &&
+            event.origin !== 'resume-seed' &&
+            // 原生斜杠 / 注册表命令轮：seed 仍 pending 且本条**未投递**它 —— 提前退役会让
+            // 下一条普通消息送 seed 时行条不报占用（潜在超窗无预警，04-268 同源）。
+            !(s.meta.contextSeed && !this.seedPreserve.has(sessionId));
           if (retireBranchSeed) {
             s.meta.branchSeedTokens = undefined;
             this.usageSeedCache.delete(sessionId);

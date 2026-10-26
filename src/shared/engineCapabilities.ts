@@ -68,6 +68,36 @@ import type { EngineId } from './types';
  */
 type CapabilityEngineId = EngineId;
 
+/**
+ * **冻结引擎**（行为兼容声明，不是能力声明）：AGENTS.md「Antigravity 引擎冻结」要求该引擎
+ * 保持现状 —— 不修改、不重构、不迁移、不顺手优化（除非它导致构建/启动/类型检查直接失败）；
+ * 新功能（含子代理派发 / swarm）一律不覆盖。
+ *
+ * 为什么声明在本文件：本文件是 engine-literals 门禁（`scripts/check-engine-literals.mjs`，
+ * 契约 311「能力判定禁止硬编码」/ 450「能力判定具名谓词单一真源」）**唯一的产品侧 EXEMPT 面**。
+ * 冻结判定若写成 `engine === 'antigravity'` 散落到消费点，新文件会直接让门禁变红、存量文件
+ * 会抬高计数；故收敛为这里的具名谓词，消费方只调 `isFrozenEngine`，不得再写第二份名单。
+ *
+ * `Record<EngineId, boolean>` 是**编译期穷举**（契约 200「能改为 `Record<EngineId, …>` 的
+ * 声明点一律改」）：新增引擎必须显式表态是否冻结，漏填即 typecheck 红 —— 冻结语义不靠默认值
+ * 静默继承。本声明**不改变** `ENGINE_CAPABILITIES` / `SUBAGENT_CARD_FIELDS` 的任何格子
+ * （antigravity 仍按现状逐面登记）。
+ */
+export const FROZEN_ENGINES: Record<EngineId, boolean> = {
+  kimi: false,
+  codex: false,
+  opencode: false,
+  omp: false,
+  antigravity: true,
+  claude: false,
+  dsh: false,
+};
+
+/** 引擎是否处于冻结期（AGENTS.md antigravity 冻结；名单见 `FROZEN_ENGINES`）。 */
+export function isFrozenEngine(engine: EngineId | undefined): boolean {
+  return engine !== undefined && FROZEN_ENGINES[engine];
+}
+
 /** 能力面的形态与接缝。 */
 export type CapabilitySeam =
   /** 命令型：`EngineAdapter` 上的可选方法 / 属性（存在性可机械核对）。 */
