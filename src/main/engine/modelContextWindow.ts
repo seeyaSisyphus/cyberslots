@@ -15,6 +15,7 @@ import { readCodexConfigAsync, readKimiConfigAsync } from '../config/engineConfi
 import { log } from '../log/logger';
 import type { EngineId } from '@shared/types';
 import type { DshCatalogService } from './dsh/DshCatalog';
+import { getPiCatalog } from './pi/piCatalog';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import { resolveClaudeActualModelId, resolveClaudeCustomModelId } from './claude/resolveClaude';
 import { claudeModelWindows } from './claude/modelWindows';
@@ -186,6 +187,19 @@ export async function resolveModelContextWindow(
         if (window === undefined && catalog) {
           logWindowMiss('dsh', modelId, catalog, slugKnown(catalog.models, modelId));
         }
+        return window;
+      }
+      case 'pi': {
+        // Pi 目录只能从活会话的 `get_available_models` 得到（无独立 CLI 目录命令），
+        // 故读进程级缓存（适配器启动/切模型时写入）。缓存空 = 尚无会话拉过目录 →
+        // 如实 miss（调用方回退已学窗口/静态地板，不编造）。
+        const catalog = getPiCatalog();
+        const window = catalog
+          ? windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
+              logSuffixHit('pi', modelId, hit),
+            )
+          : undefined;
+        if (window === undefined) logWindowMiss('pi', modelId, catalog, !!catalog && slugKnown(catalog.models, modelId));
         return window;
       }
       case 'claude': {

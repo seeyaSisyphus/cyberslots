@@ -21,29 +21,29 @@
       "bytes": 158127
     },
     "mobile/src/pages/HomePage.tsx": {
-      "branches": 503,
-      "statements": 934,
-      "bytes": 134530
+      "branches": 479,
+      "statements": 902,
+      "bytes": 128614
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1588,
+      "branches": 1585,
       "statements": 3484,
-      "bytes": 386151
+      "bytes": 377834
     },
     "src/main/browser/BrowserService.ts": {
-      "branches": 690,
-      "statements": 1731,
-      "bytes": 161783
+      "branches": 650,
+      "statements": 1730,
+      "bytes": 161592
     },
     "src/main/config/settings.ts": {
-      "branches": 617,
+      "branches": 616,
       "statements": 788,
-      "bytes": 78224
+      "bytes": 78066
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2249,
-      "statements": 5084,
-      "bytes": 678213
+      "branches": 2248,
+      "statements": 5102,
+      "bytes": 682080
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -73,7 +73,7 @@
     "src/main/engine/kimi/KimiKapAdapter.ts": {
       "branches": 778,
       "statements": 1543,
-      "bytes": 173051
+      "bytes": 172977
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1200,
@@ -83,7 +83,7 @@
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 721,
       "statements": 1654,
-      "bytes": 185118
+      "bytes": 185093
     },
     "src/main/remote/remoteService.ts": {
       "branches": 490,
@@ -91,14 +91,14 @@
       "bytes": 99256
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1279,
-      "statements": 2418,
-      "bytes": 261837
+      "branches": 1270,
+      "statements": 2407,
+      "bytes": 262895
     },
     "src/main/webbrowser/WebBrowserService.ts": {
-      "branches": 1052,
-      "statements": 2558,
-      "bytes": 225018
+      "branches": 1041,
+      "statements": 2528,
+      "bytes": 224057
     },
     "src/main/worktree/WorktreeService.ts": {
       "branches": 440,
@@ -118,7 +118,7 @@
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 825,
       "statements": 1429,
-      "bytes": 273094
+      "bytes": 272602
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -126,14 +126,14 @@
       "bytes": 150159
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1193,
+      "branches": 1192,
       "statements": 2676,
-      "bytes": 332920
+      "bytes": 332859
     },
     "src/shared/types.ts": {
       "branches": 8,
-      "statements": 233,
-      "bytes": 219914
+      "statements": 234,
+      "bytes": 220461
     }
   },
   "history": [
@@ -2104,6 +2104,198 @@
         "bytes": 219914
       },
       "reason": "kimi 模型列表 provider 分组（契约 260 同源投影）：KAP 目录 provider 解析 → SessionRuntimeView.models.providers → 手机端分组优先权威 provider。上涨为本次功能新增（kimi 模型 id 是 config.toml 用户别名，可无 / 前缀，前缀推不出 provider）；另 3 个文件的 lower 为当前工作树实测下降（他人在途改动），按棘轮机制收紧。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "mobile/src/pages/HomePage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 503,
+        "statements": 934,
+        "bytes": 134530
+      },
+      "to": {
+        "branches": 479,
+        "statements": 902,
+        "bytes": 128614
+      },
+      "reason": "实测下降：branches 503→479, statements 934→902, bytes 134530→128614"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1588,
+        "statements": 3484,
+        "bytes": 386151
+      },
+      "to": {
+        "branches": 1585,
+        "statements": 3484,
+        "bytes": 377834
+      },
+      "reason": "实测下降：branches 1588→1585, bytes 386151→377834"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 690,
+        "statements": 1731,
+        "bytes": 161783
+      },
+      "to": {
+        "branches": 650,
+        "statements": 1730,
+        "bytes": 161592
+      },
+      "reason": "实测下降：branches 690→650, statements 1731→1730, bytes 161783→161592"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/config/settings.ts",
+      "action": "lower",
+      "from": {
+        "branches": 617,
+        "statements": 788,
+        "bytes": 78224
+      },
+      "to": {
+        "branches": 616,
+        "statements": 788,
+        "bytes": 78066
+      },
+      "reason": "实测下降：branches 617→616, bytes 78224→78066"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 778,
+        "statements": 1543,
+        "bytes": 173051
+      },
+      "to": {
+        "branches": 778,
+        "statements": 1543,
+        "bytes": 172977
+      },
+      "reason": "实测下降：bytes 173051→172977"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 721,
+        "statements": 1654,
+        "bytes": 185118
+      },
+      "to": {
+        "branches": 721,
+        "statements": 1654,
+        "bytes": 185093
+      },
+      "reason": "实测下降：bytes 185118→185093"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2249,
+        "statements": 5084,
+        "bytes": 678213
+      },
+      "to": {
+        "branches": 2248,
+        "statements": 5102,
+        "bytes": 682080
+      },
+      "reason": "Pi 引擎接入（M4/P1）：EngineId 新增成员带来的编译期穷举登记（buildAdapter 分发分支 / 远端目录投影 / 引擎快照类型与设置字段）。均为新引擎必需的注册面，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1279,
+        "statements": 2418,
+        "bytes": 261837
+      },
+      "to": {
+        "branches": 1270,
+        "statements": 2407,
+        "bytes": 262895
+      },
+      "reason": "Pi 引擎接入（M4/P1）：EngineId 新增成员带来的编译期穷举登记（buildAdapter 分发分支 / 远端目录投影 / 引擎快照类型与设置字段）。均为新引擎必需的注册面，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1052,
+        "statements": 2558,
+        "bytes": 225018
+      },
+      "to": {
+        "branches": 1041,
+        "statements": 2528,
+        "bytes": 224057
+      },
+      "reason": "实测下降：branches 1052→1041, statements 2558→2528, bytes 225018→224057"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 825,
+        "statements": 1429,
+        "bytes": 273094
+      },
+      "to": {
+        "branches": 825,
+        "statements": 1429,
+        "bytes": 272602
+      },
+      "reason": "实测下降：bytes 273094→272602"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1193,
+        "statements": 2676,
+        "bytes": 332920
+      },
+      "to": {
+        "branches": 1192,
+        "statements": 2676,
+        "bytes": 332859
+      },
+      "reason": "实测下降：branches 1193→1192, bytes 332920→332859"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 233,
+        "bytes": 219914
+      },
+      "to": {
+        "branches": 8,
+        "statements": 234,
+        "bytes": 220461
+      },
+      "reason": "Pi 引擎接入（M4/P1）：EngineId 新增成员带来的编译期穷举登记（buildAdapter 分发分支 / 远端目录投影 / 引擎快照类型与设置字段）。均为新引擎必需的注册面，无顺手重构。"
     }
   ],
   "policyHistory": []

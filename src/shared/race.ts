@@ -327,7 +327,7 @@ export interface RaceRoleMode {
  *（非持久 tool-bash，见 resolveRoleMode）。
  */
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
-  return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh' || engine === 'omp'
+  return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh' || engine === 'omp' || engine === 'pi'
     ? { permissionMode: 'auto', planMode: false }
     : { permissionMode: 'default', planMode: true };
 }

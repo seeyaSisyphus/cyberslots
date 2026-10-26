@@ -47,6 +47,9 @@ export const MODEL_SWITCH_EFFECT: Record<EngineId, ModelSwitchEffect> = {
   antigravity: 'next-turn',
   claude: 'hot',
   dsh: 'next-turn',
+  // Pi 的 `set_model` 是**会话级** RPC（1.4.0 默认 persist:false），有 data 回执且
+  // 下一次模型调用即生效 —— 与 omp 同口径『hot』。
+  pi: 'hot',
 };
 
 /** 该引擎的切模型生效方式；未知引擎返回 `next-turn`（保守侧：绝不谎报「已热切」）。 */

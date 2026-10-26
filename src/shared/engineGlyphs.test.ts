@@ -28,6 +28,8 @@ const PATH_FINGERPRINTS: Record<EngineGlyphId, string> = {
   'omp': '24a47fcf8ac395a9',
   claude: '28f2999d9f995a7c',
   dsh: 'ee2dbb84f81fb75b',
+  // pi：自绘 π 字形（新增引擎，无迁移前指纹 —— 首次登记即当前值）。
+  pi: '90e05e4267a1369e',
 };
 
 /** 迁移前录制的拱线 / 渐变指纹（JSON 序列化串）。 */
@@ -40,11 +42,11 @@ const STOP_FINGERPRINTS = {
 
 describe('@shared/engineGlyphs 字形数据真源', () => {
   it('键集合 = EngineId 去掉 antigravity（无缺无多）', () => {
-    const expected: Array<Exclude<EngineId, 'antigravity'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
+    const expected: Array<Exclude<EngineId, 'antigravity'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
     expect([...Object.keys(ENGINE_GLYPH_PATHS)].sort()).toEqual([...expected].sort());
   });
 
-  it('6 个引擎 path 字节未漂移', () => {
+  it('7 个引擎 path 字节未漂移', () => {
     for (const [id, expected] of Object.entries(PATH_FINGERPRINTS)) {
       const d = ENGINE_GLYPH_PATHS[id as EngineGlyphId];
       expect({ id, fp: fingerprint(d) }, `引擎 ${id} 字形漂移：${fingerprint(d)} ≠ ${expected}`).toEqual({ id, fp: expected });

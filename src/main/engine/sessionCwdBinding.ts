@@ -22,8 +22,10 @@ import { isSameWorkspacePath } from '../workspace/workspacePaths';
  *  omp 按 cwd 分目录落盘（会话目录 = `~/.omp/agent/sessions/<编码 cwd>/…`），
  *  换目录后 `--session <旧路径>` 虽仍可精确恢复，但会话的**工作区归属**已与 meta.cwd
  *  失配（目录级元数据/工件定位按新 cwd 求值而落空）——按同口径跳过
- *  resume 直接新建，历史由 contextSeed 重播兜底。 */
-export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp', 'opencode']);
+ *  resume 直接新建，历史由 contextSeed 重播兜底。
+ *  pi 同列：会话文件路径本身可跨目录打开，但 Pi 以**会话头里的 cwd** 运行工具 ——
+ *  换目录后 resume 会让工具在旧目录里跑（UI 显示新 cwd，静默错位），故按 cwd 绑定处理。 */
+export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp', 'opencode', 'pi']);
 
 /**
  * 是否应跳过本次 resume：cwd 绑死引擎 + 有恢复目标 + 锚点 cwd 与当前 cwd

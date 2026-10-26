@@ -1,0 +1,106 @@
+[
+  {
+    "turnId": 1,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "text": "Hello",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": " world",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "content": {
+      "command": "ls -la"
+    },
+    "status": "in_progress",
+    "title": "ls -la",
+    "toolCallId": "call_abc123",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "total 0"
+    },
+    "status": "completed",
+    "toolCallId": "call_abc123",
+    "toolKind": "execute",
+    "toolName": "bash",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 143
+  },
+  {
+    "available": [
+      "off",
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+    ],
+    "current": "high",
+    "model": "anthropic/claude-sonnet-4",
+    "type": "thinking.update"
+  },
+  {
+    "text": "Command blocked by user",
+    "turnId": 1,
+    "type": "system.notice"
+  },
+  {
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "byModel": [
+        {
+          "cachedInputTokens": 40,
+          "calls": 1,
+          "inputTokens": 140,
+          "model": "anthropic/claude-sonnet-4",
+          "outputTokens": 3
+        }
+      ],
+      "cachedInputTokens": 40,
+      "contextMax": 200000,
+      "contextUsed": 143,
+      "inputTokens": 140,
+      "outputTokens": 3,
+      "totalTokens": 143
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  },
+  {
+    "costUsd": 0.02,
+    "size": 200000,
+    "type": "usage.update",
+    "used": 1200
+  },
+  {
+    "detail": "disposed",
+    "status": "closed",
+    "type": "session.status"
+  }
+]

@@ -87,6 +87,10 @@ import { isModelNotFoundError, pickReplacementModel } from './modelHeal';
 import { OmpAdapter, OMP_GOAL_OVERLAY_YAML } from './omp/OmpAdapter';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
 import type { HostMcpServerSpec } from './omp/hostToolsBridge';
+import { PiAdapter } from './pi/PiAdapter';
+import { piEffortsForModel } from './pi/piCatalog';
+import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './pi/piMcp';
+import { piSessionsDir } from './pi/resolvePi';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows, repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
@@ -669,6 +673,11 @@ export class SessionManager {
       if (engine === 'dsh') {
         const entry = (await this.dshCatalog.get(false)).models.find((m) => m.slug === modelId);
         return entry?.efforts?.length ? { efforts: entry.efforts, defaultEffort: entry.defaultEffort } : undefined;
+      }
+      if (engine === 'pi') {
+        // Pi 目录只来自活会话（`get_available_models` → 进程级缓存）。缓存未就绪
+        // 返回 undefined（手机端用静态超集兜底），不编造档位。
+        return piEffortsForModel(modelId);
       }
     } catch {
       /* 目录不可得静默（引擎未装/未启用等）：与 codex/kimi 分支同口径 */
@@ -9439,6 +9448,68 @@ export class SessionManager {
         this.dshHost,
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
         this.dshCatalog,
+      );
+    }
+    if (meta.engine === 'pi') {
+      // 常驻 `pi --mode rpc` 子进程（严格 LF JSONL；无握手帧）。模型/凭据完全委托
+      // Pi 自身（`~/.pi/agent`，本程序只读不写）；会话文件落**本程序** userData
+      // （`--session-dir`），不污染用户终端里的 pi 会话。
+      //
+      // MCP：Pi 1.4.0 有原生 MCP（@earendil-works/pi-mcp + codemode），配置面是用户
+      // 全局 `~/.pi/agent/mcp.json` 或项目 `.pi/mcp.json`（需 project trust，且会在
+      // 用户仓库落文件）——两条都越过「不写用户领地」。故走**官方扩展 API**
+      // `pi.registerMcpServer`（per-session、不保存），扩展文件由适配器生成并用
+      // `--extension` 加载；**不注入任何审批扩展**（Pi 核心没有权限面）。
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
+      const builtinMcp = [
+        ...(browserTools?.acpMcpServers(meta.id) ?? []),
+        ...(computerTools?.acpMcpServers(meta.id) ?? []),
+        ...(visionTools?.acpMcpServers(meta.id) ?? []),
+      ].flatMap((server) => {
+        const config = piMcpConfigFromAcp(server);
+        if (!config) {
+          // SSE / 畸形条目：逐条跳过并留痕（不猜传输，猜错 = 工具静默不可用）。
+          log.warn('extension.mcp', 'mcp server has unsupported transport for pi, skipped', {
+            sessionId: meta.id,
+            name: server.name,
+          });
+          return [];
+        }
+        return [{ name: server.name, config }];
+      });
+      const mcpServers = mergePiMcpServers(builtinMcp, piMcpServersFromRegistry(mcpEntries));
+      browserTools?.prewarm?.();
+      return new PiAdapter(
+        {
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          effort: meta.effort,
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          // resume 主锚 = **会话文件绝对路径**（适配器 get_state 取得）：换 cwd 后
+          // 路径仍可打开，但会话内工具会按文件头里的旧 cwd 运行 —— 故 pi 登记为
+          // cwd 绑定引擎（`CWD_BOUND_SESSION_ENGINES`），换目录时由上层跳过 resume
+          // 并改走 contextSeed 重播。
+          resumeSessionId: effectiveResumeSessionId,
+          // 惰性分叉：分支首启 `--fork <源会话路径>` 建新会话，源进程不被切走。
+          forkFromSessionPath: effectiveResumeSessionId ? undefined : meta.forkPendingFromId,
+          quietResumeFallback,
+          // 真注入面（`--append-system-prompt`）—— 故 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
+          // 不收 pi（收了会双份重复）。
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+          sessionDir: piSessionsDir(this.userDataDir),
+          cliPath: settings.piCliPath || undefined,
+          extensionDir: join(this.userDataDir, 'pi-extensions'),
+          mcpServers: mcpServers.length ? mcpServers : undefined,
+          // Pi 无审批面：该值不改变适配器行为（保留统一构造签名）。
+          unattended: this.policyOf(meta).unattended,
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
+        },
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'omp') {

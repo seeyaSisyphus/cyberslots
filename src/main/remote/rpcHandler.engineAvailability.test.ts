@@ -39,6 +39,8 @@ function snapOf(dshInstalled: boolean) {
     antigravity: { installed: true },
     claude: { installed: true },
     dsh: { installed: dshInstalled },
+    // Pi 快照（新增引擎：EngineConfigsSnapshot 是 Record<EngineId,…>，夹具必须补格）。
+    pi: { installed: false },
   };
 }
 

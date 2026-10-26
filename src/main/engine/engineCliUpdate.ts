@@ -2,7 +2,7 @@
  * engineCliUpdate — 引擎 CLI「版本检测 + 一键升级已装引擎」的主进程唯一实现。
  *
  * ## 覆盖范围（重要）
- * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp / claude。按安装形态分流：
+ * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp / claude / pi。按安装形态分流：
  *   · npm 全局根 → 本程序锚定后执行 npm 安装；
  *   · 原生安装 / 只能经 PATH 解析 → **委托引擎自带更新器**（omp `update`、
  *     claude `update`、opencode `upgrade`、codex `update`、kimi `upgrade --yes`）。
@@ -97,6 +97,7 @@ import { resolveClaudeCli } from './claude/resolveClaude';
 import { resolveCodexCli } from './codex/resolveCodex';
 import { resolveKimiCli } from './kimi/resolveKimi';
 import { resolveOmpCli } from './ompShared/resolveOmp';
+import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
 
 // --------------------------------------------------------------- 引擎声明表
@@ -283,6 +284,18 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
         tagOf: (version) => `v${version.replace(/^v/i, '')}`,
         updaterTimeoutMs: 15 * 60_000,
       },
+    },
+  },
+  pi: {
+    npmPackage: PI_NPM_PACKAGE,
+    // 1.4.0 的官方自更新入口是包管理器子命令 `pi update self`（`package-manager-cli.ts`
+    // 的 update 族；`self` 是 `pi` 的别名）。原生 bun 二进制形态由 Pi 自己按安装形态
+    // 路由；不可自更新时它打印明确提示（manualPattern 捕获）。
+    resolve: (settings) => resolvePiCli([], settings.piCliPath),
+    selfUpdater: {
+      updateArgs: ['update', 'self'],
+      upToDatePattern: /already\s+up to date|is\s+up to date/i,
+      manualPattern: /cannot self-update|update manually|please upgrade manually/i,
     },
   },
   claude: {

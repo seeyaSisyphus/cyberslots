@@ -1771,6 +1771,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           claude: snap.claude.installed,
           // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
           dsh: snap.dsh.installed,
+          pi: snap.pi.installed,
         },
       });
       return snap;

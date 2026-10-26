@@ -116,15 +116,17 @@ function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId
       return snap.dsh?.version;
     case 'antigravity':
       return snap.antigravity.version;
+    case 'pi':
+      return snap.pi.version;
   }
 }
 
 function readEngineConfigsCached(
   force: boolean,
-  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string },
+  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string },
 ): Promise<EngineConfigsSnapshot> {
   // 缓存键覆盖所有影响探测结果的设置项，改路径后下一次读取自动失效。
-  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}`;
+  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}`;
   const now = Date.now();
   if (
     !force &&
@@ -613,7 +615,7 @@ export function registerIpc(
   // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
   handle(IPC.engineConfigsGet, (_e, force?: boolean) => {
     const s = settings.get();
-    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir });
+    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath });
   });
   // Claude ProposeSkills 能力探针（设置页开关用；5min 缓存，force = 重新检测）。
   handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) => {
@@ -631,6 +633,7 @@ export function registerIpc(
       claudeCliPath: s.claudeCliPath ?? '',
       dshCliPath: s.dshCliPath,
       dshSourceDir: s.dshSourceDir,
+      piCliPath: s.piCliPath,
     });
     const versions = await computeAllEngineCliPlans(
       s,
@@ -642,6 +645,7 @@ export function registerIpc(
         claude: snap.claude.version,
         dsh: snap.dsh?.version,
         antigravity: snap.antigravity.version,
+        pi: snap.pi.version,
       },
       !!force,
     );
@@ -665,6 +669,7 @@ export function registerIpc(
         claudeCliPath: s.claudeCliPath ?? '',
         dshCliPath: s.dshCliPath,
         dshSourceDir: s.dshSourceDir,
+        piCliPath: s.piCliPath,
       });
       return engineVersionFromSnapshot(snap, e);
     },

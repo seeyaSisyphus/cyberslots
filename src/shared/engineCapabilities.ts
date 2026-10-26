@@ -91,6 +91,7 @@ export const FROZEN_ENGINES: Record<EngineId, boolean> = {
   antigravity: true,
   claude: false,
   dsh: false,
+  pi: false,
 };
 
 /** 引擎是否处于冻结期（AGENTS.md antigravity 冻结；名单见 `FROZEN_ENGINES`）。 */
@@ -1323,6 +1324,144 @@ export const ENGINE_CAPABILITIES = {
       '上下文丢失提示由通用 error 卡承载',
     ),
   },
+  // ---------------------------------------------------------------- pi（1.4.0）
+  // 官方协议事实（`/home/user/ai-agent/engines/pi` @ 58c0b02，docs/rpc*.md +
+  // src/modes/rpc/rpc-types.ts）：无权限面、无 plan/todo、无子代理、无后台任务、
+  // 无 goal/swarm/tower、无上下文丢失事件、无原生文档 part、无协议级历史注入。
+  // 有：steer/follow_up、fork/clone、compact、get_commands（模板+技能+扩展命令）、
+  // `/skill:<name>` 展开、图片附件、usage、扩展 UI 对话框、会话级 set_model /
+  // set_thinking_level（默认不写全局）。
+  pi: {
+    goal: U(
+      'Pi 核心无 goal 概念：RPC 命令表（rpc-types.ts 的 RpcCommand）没有 goal 面，扩展也无法把 goal 变成引擎级元数据',
+      '双端隐藏 goal 入口；提交退回普通 prompt 回合',
+    ),
+    goalLiveEdit: U(
+      '无 goal 面即无中途替换语义（supportsLiveGoalEdit 缺省），不存在可替换的引擎级目标槽',
+      'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
+    ),
+    steer: N('test/conformance/capability.anchors.test.ts', 'pi.steer：在途回合 steer 命令按 disposition 判定受理'),
+    steerCancel: U(
+      'Pi 只有整队清空 clear_queue（返回全部 steering/followUp 文本），协议没有按消息 id 撤回单条已受理输入的端点',
+      '引导中行只显示引导中态；撤回只能整队清空（由用户显式触发），不伪造单条撤回',
+    ),
+    fork: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.fork：clone + switch_session 两步原生分叉（源进程不被切走）',
+      '`clone` 会把**当前进程**切到新会话（rpc-mode.ts 的 rebindSession），故实现为 clone → get_state 取新路径 → switch_session 切回源；源会话进程不受影响。分支适配器以 `--session <新路径>` 续接。',
+    ),
+    compact: N('test/conformance/capability.anchors.test.ts', 'pi.compact：compact 命令 + background/compact 回合收尾'),
+    swarm: U(
+      'Pi 核心无 swarm 模式位：并发/集群由调用方进程模型决定，协议上没有可切换的引擎级开关',
+      '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    tower: U(
+      'Pi 核心无塔/多 Agent 编排层：没有 mission/worktree/成员台账概念，也无对应 RPC',
+      '不渲染塔开关与塔行条',
+    ),
+    subagentRoles: U(
+      'Pi 核心无子代理工具、无 agent 定义面：模型无法派生子会话，故没有逐角色模型可下发',
+      '设置页不渲染子代理角色区',
+    ),
+    builtinAgentSwitches: U(
+      'Pi 没有编译期内置代理名（工具面是 read/bash/edit/write 等扁平工具），无内置代理开关可下发',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'Pi 协议无 agent 定义面，无内置代理名可被本应用角色顶替',
+      '设置页不渲染同名接管区',
+    ),
+    nativeSlashCommand: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.nativeSlashCommand：/name 命令经 prompt 由引擎展开（不是当普通文本）',
+      'prompt 在发送前展开 prompt 模板与 `/skill:` 技能命令（docs/rpc-commands.md#prompt 的 Input expansion）；扩展命令由引擎直接执行。未知 `/foo` 原样作为正文 —— 与「客户端展开」语义不同，故引擎自解析通道成立。',
+    ),
+    commandCatalog: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.commandCatalog：get_commands 拉取归一为 commands.update',
+      '`get_commands` 返回 extension/prompt/skill 三类命令（name + description + sourceInfo），本端归一为 `SlashCommandInfo[]` 并经 `commands.update` 下发；首拉 settle 后 resolve `commandsReady`（契约 203）。',
+    ),
+    nativeSkillPrompt: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.promptSkill：/skill:<name> 由引擎展开；目录缺席时读技能文件兜底',
+      '技能经 `get_commands` 出现在目录里时以 `/skill:<name>` 发送（引擎展开）；不在目录里时如实降级为「读技能文件」文本（不静默发一条无效斜杠）。',
+    ),
+    nativeInject: U(
+      'Pi 无协议级历史注入端点（switch_session 只能打开已有会话文件，new_session 不带消息），交接只能走文本种子重放',
+      '换引擎交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: U(
+      'Pi 的 prompt 只接受文本与图片块（RpcCommand.prompt 的 images: ImageContent[]），没有文档 part，故不声明原生文档扩展名',
+      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
+    ),
+    modelDocDetection: U(
+      'Pi 的 Model 元数据只有 input: ("text"|"image")[]，没有文档能力位，无法自动识别文档输入',
+      '按「信任原生发送」的保守口径处理；文档实际走本地提取',
+    ),
+    inFlightUsage: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.inFlightUsage：message_update 的累计 usage 差分进在途槽（message_end 清槽）',
+      '`message_update.usage` 是当前 assistant 响应的累计 provider usage；本端按响应内差分进 inFlight，`message_end` 以权威 usage 入账并 clearInFlight —— 快照与结算行同源（turnUsage 累加器）。',
+    ),
+    contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'pi.contextWindowPush：setContextWindow 可下发（方法存在）'),
+    askUserForm: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.askUserForm：extension_ui_request 的 select/confirm/input/editor 归一为 permission.request',
+      '扩展 UI 是 1.4.0 的**原生协议通道**（rpc-extension-ui.md）：dialog 方法阻塞等 `extension_ui_response`，本端映射为提问卡；`notify` 映射为系统公告。核心本身不弹审批（无权限面），故这是「扩展提问」面而非「核心审批」面。',
+    ),
+    askUserFreeText: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.askUserFreeText：note 原样作为 extension_ui_response.value 回喂',
+      'select/input/editor 的应答是自由字符串（`{value}`），故 note 可原样回喂；confirm 的应答是布尔（`{confirmed}`），note 非空时按肯定词判定并在判不出时如实回 false（不假装消费了自由文本）。',
+    ),
+    planStream: U(
+      'Pi 核心无计划模式/计划通道（RPC 命令表无 plan 面），计划只能以普通正文流产出',
+      '计划以普通正文卡呈现（planStreamsAsText 兜底口径）',
+    ),
+    backgroundLedger: U(
+      'Pi 核心无后台任务：run 结束后没有跨回合存活的工作，也不存在 background.status 事件源',
+      '后台计数恒 0（UI 不显示后台态），回合边界即结束',
+    ),
+    usageMetering: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.usageMetering：每条 assistant usage 三桶增量入账并推 usage.update',
+      '`Usage` 三桶互斥（calculateCost 以 input+cacheRead+cacheWrite 为计费输入）；每条 assistant 消息的 usage 是该次调用的量（非会话累计），逐条 add 即回合总量。',
+    ),
+    goalState: U(
+      'Pi 无 goal 状态机，不存在 goal.update 事件源（与 goal 面同为 unsupported）',
+      'GoalBar 不出现',
+    ),
+    swarmState: U(
+      'Pi 无 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件',
+    ),
+    towerState: U(
+      'Pi 无塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件',
+    ),
+    subagentCards: U(
+      'Pi 核心无子代理工具与派发帧（工具面只有 read/bash/edit/write/grep/find/ls 等），不会产出子代理卡',
+      '不渲染子代理任务卡；模型没有派生能力时 UI 不提供入口',
+    ),
+    subagentCardFields: U(
+      'Pi 无子代理概念（无任务书/过程流/结果/用量/模型元数据面），8 个卡字段全部无来源',
+      '不渲染子代理卡，故字段级 UI（statsMissing/modelBadge/bgTracking）均不可达',
+    ),
+    thinkingTier: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.thinkingTier：get_available_thinking_levels + thinking_level_changed 归一为 thinking.update',
+      '`get_available_thinking_levels` 返回当前模型支持的档（非 reasoning 模型只有 off；xhigh/max 需 thinkingLevelMap 显式映射）；`thinking_level_changed` 是权威回声。1.4.0 的 `set_thinking_level` 默认 session-only，不写用户全局设置。',
+    ),
+    steerAck: N(
+      'test/conformance/capability.anchors.test.ts',
+      'pi.steerAck：queue_update + 被消费的用户消息判定真正消费并发 steer.confirmed',
+      'Pi 没有按 messageId 的消费确认事件：本端以「受理台账 + 该文本以用户消息进入会话」判定消费，`queue_update` 中消失但未以用户消息出现的条目判为引擎丢弃（steer.cancelled reason=engine）。',
+    ),
+    contextLostSignal: U(
+      'Pi 无上下文丢失专用事件；会话文件损坏/恢复失败走进程退出与 resume 降级通道',
+      '上下文丢失提示由通用 error 卡承载',
+    ),
+  },
 } satisfies Record<CapabilityEngineId, Record<CapabilityFaceId, CapabilityDeclaration>>;
 
 // ---------------------------------------------------------------- 字段级并列表
@@ -1535,6 +1674,44 @@ export const SUBAGENT_CARD_FIELDS = {
       '卡面不渲染角色徽标（`subagentRoleBadge` 收到空值即不产标，无占位空间）',
     ),
     model: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
+  },
+  // ---------------------------------------------------------------- pi（无子代理面）
+  // Pi 核心没有子代理工具（工具面是 read/bash/edit/write/grep/find/ls 等扁平工具），
+  // 也不存在派发帧/子会话/逐代理用量 —— 8 个字段**全部无来源**。逐格写死是刻意的：
+  // 防下个接入者把「协议写错」伪装成「引擎不支持」（本表的存在理由）。
+  pi: {
+    taskPrompt: U(
+      'Pi 无子代理派发帧：模型没有 task/agent 工具，不存在任务书入参可捕获',
+      '不渲染子代理卡，任务书区不可达',
+    ),
+    transcript: U(
+      'Pi 无子会话概念（单进程单会话），没有子代理过程流可转录',
+      '不渲染子代理卡，过程流区不可达',
+    ),
+    resultText: U(
+      'Pi 无子代理结果帧；工具结果只属于主线程的工具卡（不是子代理结果落点）',
+      '不渲染子代理卡，结果区不可达',
+    ),
+    stats: U(
+      'Pi 无逐子代理用量通道：所有 token 都在主会话 assistant usage 里（本端按回合三桶入账）',
+      '不渲染子代理卡，用量区不可达',
+    ),
+    background: U(
+      'Pi 无跨回合后台工作（run 结束后无存活任务），不存在可标 background 的子代理',
+      '不渲染子代理卡，后台徽标不可达',
+    ),
+    bgTracking: U(
+      'Pi 没有后台子代理终态通道，也没有可跟踪的异步成员',
+      '不渲染子代理卡，跟踪微标不可达',
+    ),
+    agentType: U(
+      'Pi 无 agent/角色定义面（无 agent 类型枚举），不存在可映射的 agentType',
+      '不渲染子代理卡，角色徽标不可达',
+    ),
+    model: U(
+      'Pi 无子代理模型面：会话只有当前主模型（set_model 是会话级单槽），无逐代理模型可报',
+      '不渲染子代理卡，模型徽标不可达',
+    ),
   },
 } satisfies Record<CapabilityEngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;
 
