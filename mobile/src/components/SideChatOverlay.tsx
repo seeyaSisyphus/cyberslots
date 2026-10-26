@@ -32,6 +32,7 @@ import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { Ic, useTurnTexts } from './TurnParts';
 import { RenderItemNode, buildRenderItems, renderItemKey, type StreamRenderContext } from './StreamItems';
+import { OverlayScrollThumb } from './OverlayScrollThumb';
 import { SessionIdContext } from './sessionScope';
 import { hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
@@ -950,13 +951,15 @@ export default function SideChatOverlay({
         </button>
       </div>
 
-      {/* 消息区（min-h-0：flex 子项收缩到剩余高度；overscroll 由 session-scroll 管控） */}
+      {/* 消息区（min-h-0：flex 子项收缩到剩余高度；overscroll 由 session-scroll 管控）
+          滚动条策略与主对话正文同源（`no-scrollbar` + 对称 `px-4`，契约 96/357）：
+          分支里也是同一套提问气泡，滚动条一旦占位就会把气泡挤窄、在换行边界上重排。 */}
       <div className="relative min-h-0 min-w-0 w-full flex-1">
         <div
           ref={listRef}
           onScroll={onListScroll}
           onWheel={onListWheel}
-          className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3"
+          className="session-scroll no-scrollbar h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3"
           style={{
             WebkitMaskImage: hasScrolledTop
               ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 100%)'
@@ -1032,6 +1035,7 @@ export default function SideChatOverlay({
             {tailLoaded && visibleItems.length > 0 && busy && !hasVisibleActivity(shown) && (sending || shouldShowWorkingTail(shown)) && workingRow}
           </div>
         </div>
+        <OverlayScrollThumb scrollRef={listRef} sessionId={sessionId} />
       </div>
 
       {/* 迷你 composer（无斜线/排队）：与 SessionPage 输入区同构 ——

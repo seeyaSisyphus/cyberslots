@@ -91,6 +91,7 @@ import {
   type RemoteScreencastSubscribeResult,
   type RemoteScreencastSnapshotResult,
   type RemoteScreencastUnlockResult,
+  type RemoteTurnOutlineResult,
 } from '@shared/remote';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
@@ -116,6 +117,7 @@ import type { CronService } from '../cron/CronService';
 import { normalizeCronHandover } from '../cron/cronHandover';
 import { sanitizeCronAgentPreset } from '../cron/CronService';
 import { actCronRail, attachCronRail } from '../cron/rail';
+import { buildRemoteTurnOutline, sliceRemoteMessages, tailRemoteMessages } from './sessionMessageReads';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
 import { setMainLang } from '../i18n';
@@ -1135,6 +1137,8 @@ export class RpcHandler {
         return this.sessionMessageBody(params);
         case 'session.getMessagesTail':
           return this.sessionGetMessagesTail(params);
+      case 'session.getTurnOutline':
+        return this.sessionGetTurnOutline(params);
       case 'session.exportData':
         return this.sessionExportData(params);
       case 'session.exportToHost':
@@ -1901,39 +1905,19 @@ export class RpcHandler {
 
   private sessionGetMessages(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
     const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
-    let offset = 0;
-    if (params.offset !== undefined) {
-      if (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0) {
-        throw new RemoteError(-32602, 'invalid_params: offset');
-      }
-      offset = params.offset;
-    }
-    let limit = 50;
-    if (params.limit !== undefined) {
-      if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
-        throw new RemoteError(-32602, 'invalid_params: limit');
-      }
-      limit = params.limit;
-    }
-    const all = this.deps.sessions.getMessages(meta.id);
-    return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit), this.msgLang()) };
+    return sliceRemoteMessages(this.deps.sessions.getMessages(meta.id), params, this.msgLang());
   }
 
-  /** 手机端渐进式首屏专用：一次 RPC 同时返回 total 与尾部窗口。
-   *  等价于 getMessages(offset=total-limit) —— 省掉先拉 total 的第二个往返，
-   *  也避免把整个尾部窗口拆成两次全量 JSON 读盘。 */
+  /** 手机端渐进式首屏专用：一次 RPC 同时返回 total 与尾部窗口。 */
   private sessionGetMessagesTail(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
     const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
-    let limit = 80;
-    if (params.limit !== undefined) {
-      if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
-        throw new RemoteError(-32602, 'invalid_params: limit');
-      }
-      limit = params.limit;
-    }
-    const all = this.deps.sessions.getMessages(meta.id);
-    const count = Math.min(limit, all.length);
-    return { total: all.length, items: toRemoteMessages(all.slice(all.length - count), this.msgLang()) };
+    return tailRemoteMessages(this.deps.sessions.getMessages(meta.id), params, this.msgLang());
+  }
+
+  /** session.getTurnOutline：手机端「回合目录」抽屉读取全会话轻量问答大纲（放行已归档会话）。 */
+  private sessionGetTurnOutline(params: Record<string, unknown>): RemoteTurnOutlineResult {
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
+    return buildRemoteTurnOutline(this.deps.sessions.getMessages(meta.id), meta.forkSeedCount);
   }
 
   /** session.messageBody：手机端展开工具卡时按需拉取**全文正文**。
@@ -2425,6 +2409,13 @@ export class RpcHandler {
       serial: typeof p.serial === 'boolean' ? p.serial : undefined,
       stopOnError: typeof p.stopOnError === 'boolean' ? p.stopOnError : undefined,
       switchEngine,
+      agentPreset: sanitizeCronAgentPreset({
+        engine: str(p.engine, 'engine', 64),
+        switchEngine,
+        sessionId,
+        sessionIds,
+        agentPreset: p.agentPreset,
+      }),
       handover: parseCronHandover(p.handover),
       onceAt: typeof p.onceAt === 'number' && Number.isFinite(p.onceAt) ? p.onceAt : undefined,
       onceAfter: p.onceAfter === 'delete' ? 'delete' : p.onceAfter === 'disable' ? 'disable' : undefined,

@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import { useQueueDrag } from '../hooks/useQueueDrag';
@@ -34,6 +34,10 @@ import { ContextRing, ModeSwitch, ModelEffortPicker, TowerSwitch } from '../comp
 import { Ic, useTurnTexts } from '../components/TurnParts';
 import { BackToBottom } from '../components/BackToBottom';
 import { QuestionPin } from '../components/QuestionPin';
+import { OverlayScrollThumb } from '../components/OverlayScrollThumb';
+import { SessionTitleMenu } from '../components/SessionTitleMenu';
+import { TurnOutlineSheet } from '../components/TurnOutlineSheet';
+import { collectTurnOutline, MIN_TURNS } from '@shared/turnOutline';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
 import { SessionIdContext } from '../components/sessionScope';
 import { ApprovalCard } from '../components/ApprovalCard';
@@ -744,6 +748,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
   };
   const [showUsageSheet, setShowUsageSheet] = useState(false);
+  const [showTurnOutline, setShowTurnOutline] = useState(false);
   // 远程终端全屏覆盖层（桌面 dock 终端的远程对等物）
   const [showTerm, setShowTerm] = useState(false);
   // 实时画面观测层（browser/computer 远程推流 + 触控接管）
@@ -850,7 +855,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const moreMenu = useEnterLeave(showMore, 160);
   const planTipMenu = useEnterLeave(showPlanTip, 160);
   const goalTipMenu = useEnterLeave(showGoalTip, 160);
-  const titleMenu = useEnterLeave(showTitleMenu, 160);
   const termOverlay = useEnterLeave(showTerm, 220);
   const liveOverlay = useEnterLeave(showLive, 220);
   const engineMenu = useEnterLeave(showEnginePicker, 160);
@@ -3326,6 +3330,28 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     jumpBeginRef.current(msgId, { align: 'start' });
   }, []);
 
+  /** 回合目录跳转：目标已在本地窗口则直接走定位事务；若落在未前插的更早历史中，
+   *  先由定位锁压住后台自动暖加载，再按整段或分页补齐历史，由 RO 自动对位并闪烁目标提问。 */
+  const handleJumpToTurn = async (msgId: string): Promise<void> => {
+    if (!jumpBeginRef.current(msgId, { align: 'start' })) return;
+    if (findJumpNode(msgId)) return;
+    if (!windowRef.current.gap && windowRef.current.start <= FULL_LOAD_PAGE * 6) {
+      await loadAllOlder();
+      if (findJumpNode(msgId)) return;
+    }
+    for (
+      let i = 0;
+      i < 24 &&
+      jumpLockRef.current.active &&
+      jumpLockRef.current.messageId === msgId &&
+      !findJumpNode(msgId) &&
+      hasOlderMessages(windowRef.current);
+      i++
+    ) {
+      await loadOlder();
+    }
+  };
+
   // ResizeObserver 追高（同桌面）：贴底期间内容/视口任何高度变化（新消息、
   // 流式增长、图片加载、键盘顶起视口）都逐帧贴底，离底则完全不干预。
   // 注意依赖可渲染状态：sessionsLoaded/session 就绪前列表未挂载（refs 为
@@ -5501,6 +5527,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             )}
           </div>
         </div>
+        <OverlayScrollThumb scrollRef={listRef} sessionId={sessionId} />
         <QuestionPin
           sessionId={sessionId}
           scrollRef={listRef}
@@ -6544,242 +6571,82 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       )}
 
         {/* 标题操作菜单：点击标题后在标题下方弹出；完全无缝无硬线，列表行点击微缩放 */}
-        {titleMenu.mounted && (
-          <div
-            className={`fixed inset-0 z-30 ${titleMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
-            style={titleMenu.leaving ? { pointerEvents: 'none' } : undefined}
-            onClick={() => setShowTitleMenu(false)}
-          >
-            <div
-              style={{ ...titleMenuStyle(), background: 'var(--bg)', transformOrigin: 'top left', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
-              className={`w-64 rounded-sheet p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="space-y-0.5">
-                {!effectiveArchivedView ? (
-                  <>
-                    {/* 组 1：基础配置与工作区 */}
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        setRenameDraft(session?.title ?? '');
-                        setShowRename(true);
-                        setTimeout(() => renameInputRef.current?.select(), 60);
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">✏️</span>
-                      <span>{t('rename')}</span>
-                    </button>
-                    {session?.chatMode === 'work' && (
-                      <button
-                        onClick={() => {
-                          haptics.impact('light');
-                          void openWorkspaceSheet();
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                      >
-                        <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗂</span>
-                        <span>工作区与目录</span>
-                      </button>
-                    )}
-                    {session?.chatMode === 'work' && (
-                      <button
-                        onClick={() => {
-                          haptics.impact('light');
-                          void openFilesSheet();
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                      >
-                        <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📄</span>
-                        <span>文件与变更</span>
-                      </button>
-                    )}
-                    {session?.chatMode === 'work' && (
-                      <button
-                        onClick={() => {
-                          haptics.impact('light');
-                          setShowTitleMenu(false);
-                          setShowTerm(true);
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                      >
-                        <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🖥</span>
-                        <span>终端</span>
-                      </button>
-                    )}
-                    {/* 画面观测入口（能力投影开启时；acting 驱动的行条之外的手动入口） */}
-                    {liveCapable && (
-                      <button
-                        onClick={() => {
-                          haptics.impact('light');
-                          setShowTitleMenu(false);
-                          setShowLive(true);
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                      >
-                        <span className="flex w-5 shrink-0 items-center justify-center">
-                          <MonitorSmartphone size={14} />
-                        </span>
-                        <span>{t('liveMenuEntry')}</span>
-                      </button>
-                    )}
-
-                    {/* 分隔线 */}
-                    <div className="my-1 mx-1 border-t border-line/40" />
-
-                    {/* 组 2：状态、分支与归档 */}
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        void pinSession(sessionId, !session?.pinned);
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                        {session?.pinned ? <PinOff size={14} /> : <Pin size={14} />}
-                      </span>
-                      <span>{session?.pinned ? t('unpin') : t('pin')}</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        void lockSession(sessionId, !session?.locked);
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                        {session?.locked ? <LockOpen size={14} /> : <Lock size={14} />}
-                      </span>
-                      <span>{session?.locked ? t('unlock') : t('lock')}</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        openSidechat();
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🌿</span>
-                      <span>{t('sidechatTitle')}</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        void forkChat();
-                      }}
-                      disabled={forking}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                        {forking ? <BrandSpinner size={14} color="var(--accent)" /> : <GitFork size={14} />}
-                      </span>
-                      <span>{t('forkChat')}</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        if (session?.locked) {
-                          showToast(t('archiveLockedToast'));
-                          return;
-                        }
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        void archiveSession(sessionId).then(() => {
-                          window.location.hash = '#/';
-                        });
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗃️</span>
-                      <span>{t('archive')}</span>
-                    </button>
-
-                    {/* 分隔线 */}
-                    <div className="my-1 mx-1 border-t border-line/40" />
-
-                    {/* 组 3：定时任务 */}
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        setCronInitialCreate(true);
-                        setShowCron(true);
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">➕</span>
-                      <span>新建定时任务</span>
-                    </button>
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        setCronInitialCreate(false);
-                        setShowCron(true);
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
-                      <span>查看定时任务</span>
-                    </button>
-
-                    {/* 分隔线 */}
-                    <div className="my-1 mx-1 border-t border-line/40" />
-                  </>
-                ) : (
-                  <>
-                    {/* 已归档会话可用只读菜单项 */}
-                    <button
-                      onClick={() => {
-                        haptics.impact('light');
-                        setShowTitleMenu(false);
-                        setCronInitialCreate(false);
-                        setShowCron(true);
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
-                      <span>查看定时任务</span>
-                    </button>
-                    {/* 分隔线 */}
-                    <div className="my-1 mx-1 border-t border-line/40" />
-                  </>
-                )}
-
-                {/* 组 4：数据导出与用量 */}
-                <button
-                  onClick={() => {
-                    haptics.impact('light');
-                    setShowTitleMenu(false);
-                    setShowExport(true);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px] text-accent">
-                    <FileDown size={15} />
-                  </span>
-                  <span className="font-medium text-ink">{t('exportChat')}</span>
-                </button>
-                <button
-                  onClick={() => {
-                    haptics.impact('light');
-                    setShowTitleMenu(false);
-                    setShowUsageSheet(true);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📊</span>
-                  <span>用量统计</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        <SessionTitleMenu
+          open={showTitleMenu}
+          onClose={() => setShowTitleMenu(false)}
+          getAnchorStyle={titleMenuStyle}
+          session={session}
+          archivedView={effectiveArchivedView}
+          liveCapable={liveCapable}
+          forking={forking}
+          showTurnOutline={collectTurnOutline(shown).length >= MIN_TURNS || hasOlderMessages(msgWindow)}
+          turnCount={hasOlderMessages(msgWindow) ? undefined : collectTurnOutline(shown).length}
+          onRename={() => {
+            setShowTitleMenu(false);
+            setRenameDraft(session?.title ?? '');
+            setShowRename(true);
+            setTimeout(() => renameInputRef.current?.select(), 60);
+          }}
+          onOpenWorkspace={() => void openWorkspaceSheet()}
+          onOpenFiles={() => void openFilesSheet()}
+          onOpenTerm={() => {
+            setShowTitleMenu(false);
+            setShowTerm(true);
+          }}
+          onOpenLive={() => {
+            setShowTitleMenu(false);
+            setShowLive(true);
+          }}
+          onTogglePin={() => {
+            setShowTitleMenu(false);
+            void pinSession(sessionId, !session?.pinned);
+          }}
+          onToggleLock={() => {
+            setShowTitleMenu(false);
+            void lockSession(sessionId, !session?.locked);
+          }}
+          onOpenSidechat={() => {
+            setShowTitleMenu(false);
+            openSidechat();
+          }}
+          onForkChat={() => {
+            setShowTitleMenu(false);
+            void forkChat();
+          }}
+          onArchive={() => {
+            if (session?.locked) {
+              showToast(t('archiveLockedToast'));
+              return;
+            }
+            haptics.impact('light');
+            setShowTitleMenu(false);
+            void archiveSession(sessionId).then(() => {
+              window.location.hash = '#/';
+            });
+          }}
+          onCreateCron={() => {
+            setShowTitleMenu(false);
+            setCronInitialCreate(true);
+            setShowCron(true);
+          }}
+          onViewCron={() => {
+            setShowTitleMenu(false);
+            setCronInitialCreate(false);
+            setShowCron(true);
+          }}
+          onOpenTurnOutline={() => {
+            setShowTitleMenu(false);
+            setShowTurnOutline(true);
+          }}
+          onOpenExport={() => {
+            setShowTitleMenu(false);
+            setShowExport(true);
+          }}
+          onOpenUsage={() => {
+            setShowTitleMenu(false);
+            setShowUsageSheet(true);
+          }}
+        />
 
       {/* 重命名编辑弹层：编辑类弹窗不做点击外部关闭（防误触丢输入），只走取消/确定 */}
       <Sheet open={showRename} onClose={() => setShowRename(false)} dismissable={false}>
@@ -7018,6 +6885,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         sessionId={sessionId}
         sessionTitle={session?.title}
         sessionCwd={session?.cwd}
+      />
+      <TurnOutlineSheet
+        open={showTurnOutline}
+        onClose={() => setShowTurnOutline(false)}
+        sessionId={sessionId}
+        localMessages={shown}
+        hasOlder={hasOlderMessages(msgWindow)}
+        turnBusy={turnBusy}
+        scrollRef={listRef}
+        onJump={(msgId) => void handleJumpToTurn(msgId)}
       />
       {/* 远程终端全屏覆盖层（work 会话；关层即 dispose 远程 PTY）；xterm chunk 首次打开时按需加载 */}
       {termOverlay.mounted && session && (

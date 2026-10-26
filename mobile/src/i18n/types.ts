@@ -125,6 +125,9 @@ export interface MobileTranslations {
   filterInterrupted: string;
   filterUnread: string;
   sortAndView: string;
+  sortBy: string;
+  filter: string;
+  reset: string;
   sortArchivedRecent: string;
   sortArchivedOldest: string;
   sortRecent: string;
@@ -169,6 +172,7 @@ export interface MobileTranslations {
   releaseToRestore: string;
   releaseToDelete: string;
   viewFolders: string;
+  viewByProject: string;
   viewFlat: string;
   archivedCleanup: string;
   archivedCleanupDays: string;
@@ -1564,6 +1568,14 @@ export interface MobileTranslations {
   bgRailCollapse: string;
   bgRailDismissToast: string;
   bgRailDismissHint: string;
+
+  // 会话回合目录抽屉（与桌面 transcript 域同键）
+  turnRailPending: string;
+  turnOutline: string;
+  turnOutlineSearch: string;
+  turnOutlineEmpty: string;
+  turnOutlineOrderAsc: string;
+  turnOutlineOrderDesc: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

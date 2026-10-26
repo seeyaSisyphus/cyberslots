@@ -9,23 +9,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import type { UnifiedMessage } from '@shared/types';
+import { collectTurnOutline, MIN_TURNS, type TurnOutlineItem } from '@shared/turnOutline';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 
-/** 2 轮及以上问答才显示刻度条（单轮时左缘一根孤线没有导航价值） */
-const MIN_TURNS = 2;
 /** 刻度最多渲染这么多根，轮数超出时均匀抽稀（首末轮必保留） */
 const MAX_TICKS = 24;
 /** 每根刻度的垂直步进 px（按钮热区高，浮卡定位同步使用） */
 const TICK_STEP = 14;
-
-interface Turn {
-  id: string; // 用户消息 id，同时是滚动锚点（data-msg-id）
-  question: string;
-  heading?: string; // 回答中的第一个 markdown 标题
-  snippet?: string; // 回答纯文本摘要
-}
 
 export default function TurnRail({
   sessionId,
@@ -44,7 +35,7 @@ export default function TurnRail({
   const [hoverTick, setHoverTick] = useState<number>();
   const leaveTimer = useRef<ReturnType<typeof setTimeout>>();
 
-  const turns = useMemo(() => collectTurns(messages ?? []), [messages]);
+  const turns = useMemo(() => collectTurnOutline(messages ?? []), [messages]);
   const turnKey = turns.map((x) => x.id).join('|');
 
   // 轮数过多时均匀抽稀成 MAX_TICKS 根刻度，保证刻度簇紧凑居中
@@ -53,7 +44,7 @@ export default function TurnRail({
     const step = (turns.length - 1) / (MAX_TICKS - 1);
     return Array.from({ length: MAX_TICKS }, (_, i) => Math.round(i * step))
       .map((ti) => ({ turn: turns[ti], turnIndex: ti }))
-      .filter((x): x is { turn: Turn; turnIndex: number } => x.turn != null);
+      .filter((x): x is { turn: TurnOutlineItem; turnIndex: number } => x.turn != null);
   }, [turns]);
 
   // 记录每轮锚点在全文中的 offsetTop（滚动联动 + 点击跳转会用到）
@@ -214,7 +205,7 @@ export default function TurnRail({
               onClick={jump(hoveredTurn.id)}
               className="pointer-events-auto w-64 cursor-pointer rounded-xl border border-line bg-bg-panel p-3 shadow-lg"
             >
-              <div className="line-clamp-2 text-[12px] leading-[18px] text-ink-faint">{hoveredTurn.question}</div>
+              <div className="line-clamp-2 text-[12px] leading-[18px] text-ink-faint">{hoveredTurn.question || t('pinnedQuestionImage')}</div>
               {/* Question / answer 之间的虚线分隔 —— dashed 让边线有呼吸感而非硬切割，1px 不抢外边框 */}
               <div className="my-2 border-t border-dashed border-line" />
               {hoveredTurn.heading && (
@@ -231,73 +222,4 @@ export default function TurnRail({
       </div>
     </div>
   );
-}
-
-// ---------------------------------------------------------------- helpers
-
-/** 每轮问答 = 一条 user 消息 + 同 turnId 的首条 text 回答（turn.started 回填后的新数据）。
- *  turnId 缺失时（乐观 -1 / 修复前的持久化旧历史 / steer·cron 的 echo 固定为 0）退化为
- *  位置配对：该提问之后、下一个提问之前的首条 text —— 对全历史稳健。
- *  乐观写入的 user 消息（turnId=-1）与引擎 user.echo 会重叠，按文本去重。 */
-function collectTurns(messages: UnifiedMessage[]): Turn[] {
-  const firstText = new Map<number, string>();
-  const entries: { msg: Extract<UnifiedMessage, { kind: 'user' }>; pos: number }[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i]!;
-    if (m.kind === 'text') {
-      if (!firstText.has(m.turnId)) firstText.set(m.turnId, m.text);
-    } else if (m.kind === 'user') {
-      entries.push({ msg: m, pos: i });
-    }
-  }
-  const all = entries.map((e) => e.msg);
-  const turns: Turn[] = [];
-  for (let e = 0; e < entries.length; e++) {
-    const { msg, pos } = entries[e]!;
-    if (msg.turnId === -1 && all.some((x) => x.turnId >= 0 && x.text === msg.text)) continue;
-    let answer = msg.turnId >= 0 ? firstText.get(msg.turnId) : undefined;
-    if (!answer) {
-      // 位置兜底：该提问之后、下一个提问之前的首条 text。
-      const end = e + 1 < entries.length ? entries[e + 1]!.pos : messages.length;
-      for (let i = pos + 1; i < end; i++) {
-        const x = messages[i]!;
-        if (x.kind === 'text') {
-          answer = x.text;
-          break;
-        }
-      }
-    }
-    const heading = answer ? firstHeading(answer) : undefined;
-    let snippet = answer ? plainText(answer) : '';
-    if (heading && snippet.startsWith(heading)) snippet = snippet.slice(heading.length).trim();
-    turns.push({
-      id: msg.id,
-      question: msg.text.replace(/\s+/g, ' ').trim(),
-      heading,
-      snippet: snippet.slice(0, 180) || undefined,
-    });
-  }
-  return turns;
-}
-
-/** markdown → 纯文本（缩略卡摘要用，够用即可不求完备） */
-function plainText(md: string): string {
-  return md
-    .replace(/```[\s\S]*?(```|$)/g, ' ')
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
-    .replace(/^\s*[-*+]\s+/gm, '')
-    .replace(/^\s*\d+\.\s+/gm, '')
-    .replace(/^\s*>\s?/gm, '')
-    .replace(/\|/g, ' ')
-    .replace(/[*_~]{1,3}([^*_~]+)[*_~]{1,3}/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function firstHeading(md: string): string | undefined {
-  const m = /^\s{0,3}#{1,3}\s+(.+)$/m.exec(md);
-  return m?.[1] ? m[1].replace(/[*_`]/g, '').trim() : undefined;
 }

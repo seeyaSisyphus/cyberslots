@@ -124,6 +124,9 @@ export const zh: MobileTranslations = {
   filterInterrupted: '已打断',
   filterUnread: '未读',
   sortAndView: '排序与视图',
+  sortBy: '排序',
+  filter: '过滤',
+  reset: '重置',
   sortArchivedRecent: '最近归档',
   sortArchivedOldest: '最早归档',
   sortRecent: '最近更新',
@@ -168,6 +171,7 @@ export const zh: MobileTranslations = {
   releaseToRestore: '松手还原',
   releaseToDelete: '松手删除',
   viewFolders: '文件夹',
+  viewByProject: '按项目',
   viewFlat: '平铺',
   archivedCleanup: '按天清理',
   archivedCleanupDays: '天前的归档会话',
@@ -1530,4 +1534,12 @@ export const zh: MobileTranslations = {
   bgRailCollapse: '收起后台任务',
   bgRailDismissToast: '后台任务已隐藏，有变化时会自动出现',
   bgRailDismissHint: '隐藏这条后台任务栏（任务有变化后自动恢复）',
+
+  // 会话回合目录抽屉
+  turnRailPending: '回答生成中…',
+  turnOutline: '回合目录',
+  turnOutlineSearch: '筛选本对话提问或回答…',
+  turnOutlineEmpty: '没有匹配的回合',
+  turnOutlineOrderAsc: '正序（从早到晚）',
+  turnOutlineOrderDesc: '倒序（从近到远）',
 };

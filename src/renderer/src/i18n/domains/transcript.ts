@@ -6,6 +6,11 @@
 export const zh = {
   turnRailJump: "跳转到这一轮问答",
   turnRailPending: "回答生成中…",
+  turnOutline: "回合目录",
+  turnOutlineSearch: "筛选本对话提问或回答…",
+  turnOutlineEmpty: "没有匹配的回合",
+  turnOutlineOrderAsc: "正序（从早到晚）",
+  turnOutlineOrderDesc: "倒序（从近到远）",
   pinnedQuestionJump: "回到这条提问",
   pinnedQuestionImage: "[图片]",
   sidechatTitle: "Sidechat 分支",
@@ -183,6 +188,11 @@ export const zh = {
 export const en: Record<keyof typeof zh, string> = {
   turnRailJump: "Jump to this turn",
   turnRailPending: "Answer pending…",
+  turnOutline: "Turn outline",
+  turnOutlineSearch: "Filter questions or answers…",
+  turnOutlineEmpty: "No matching turns",
+  turnOutlineOrderAsc: "Oldest first",
+  turnOutlineOrderDesc: "Newest first",
   pinnedQuestionJump: "Back to this question",
   pinnedQuestionImage: "[Image]",
   sidechatTitle: "Sidechat branch",

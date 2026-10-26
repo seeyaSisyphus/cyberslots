@@ -2163,3 +2163,20 @@ export interface RemoteBootVerdict {
   reachedAuthOk?: boolean;
   errors?: { scope: string; name?: string; message: string }[];
 }
+
+/** session.getTurnOutline 单条回合目录投影（全量历史轻量摘要，不含工具调用大报文）。 */
+export interface RemoteTurnOutlineItem {
+  id: string;
+  turnIndex: number;
+  msgIndex: number;
+  question: string;
+  imageOnly?: boolean;
+  heading?: string;
+  snippet?: string;
+}
+
+/** session.getTurnOutline 返回体。 */
+export interface RemoteTurnOutlineResult {
+  totalMessages: number;
+  items: RemoteTurnOutlineItem[];
+}

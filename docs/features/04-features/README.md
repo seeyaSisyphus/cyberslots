@@ -1,4 +1,4 @@
-本章 314 个功能模块（编号至 4.332）已按模块拆分为独立文件：
+本章 315 个功能模块（编号至 4.333）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -316,3 +316,4 @@
 | 4.330 浏览器控制可靠性与生命周期重构（动作作用域 + 真实写屏障 · 稳定 pageId/owner/builtin 键 · 连接/宿主/CDP app 代次 · 网络 hop 隔离与二进制/UTF-8 预算 · 数据出口脱敏与上传准入 · 采集多等待者与推流串行 · 契约 448 叶子拆分） | [04-330-browser-control-reliability-refactor.md](04-330-browser-control-reliability-refactor.md) |
 | 4.331 架构审核与整改批次（跨端 steer 回执三态：受理 / 投递 / 结果未决不得混同（`ack:'dispatch'` + `pending` 语义 + 同队列项单飞幂等）· DSH 模式有效默认值双端同源 `resolveEffectiveDshPreset` + 桌面定时任务补模式入口 · 用量面板速率回归 `合并 output / 合并 genMs`） | [04-331-architecture-review-remediation.md](04-331-architecture-review-remediation.md) |
 | 4.332 移动端贴底就地展开滚动容器统一收敛（点按即时释放触摸态 + StreamPane 内容 ResizeObserver 跟随 + 废除卡片级补底与 rAF 循环 · 契约 467 重构） | [04-332-mobile-expand-scroll-container-unification.md](04-332-mobile-expand-scroll-container-unification.md) |
+| 4.333 移动端对话正文零布局占用滚动指示线与跨端同源回合目录抽屉（.no-scrollbar 根除气泡换行抖动 · 2px 纯浮层自动淡出进度线 · 标题菜单回合目录抽屉 · 全量历史轻量大纲 RPC · 契约 474） | [04-333-mobile-session-zero-layout-scrollbar-and-turn-outline.md](04-333-mobile-session-zero-layout-scrollbar-and-turn-outline.md) |

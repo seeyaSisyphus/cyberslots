@@ -8,5 +8,6 @@
 - 轮数超过 24 时均匀抽稀为 24 根刻度（首末轮必保留），滚动联动与点击跳转映射到最近刻度
 - 刻度数据：每轮 = 一条 user 消息 + 同 turnId 首条 text 回答；乐观写入的 user 消息（turnId=-1）与引擎 user.echo 按文本去重；锚点 = 消息包装 div 的 `data-msg-id`；ResizeObserver 跟踪流式输出/折叠展开导致的高度变化重测偏移
 - 实现：`src/renderer/src/components/TurnRail.tsx`（挂载于 ChatView 消息滚动区左缘）；i18n 词条 `turnRailJump` / `turnRailPending`（zh+en）；显示门槛的边界由 `src/renderer/src/components/TurnRail.test.tsx` 钉住（1 轮不渲染 / 2·3·4 轮分别渲染 2·3·4 根刻度）
+- 跨端单一真源与同源下沉（2026-10-26）：显示门槛 `MIN_TURNS = 2` 与回合提炼算法 `collectTurnOutline` 整体下沉至 `src/shared/turnOutline.ts`（契约 202），桌面 `TurnRail.tsx` 移除本地重复提取代码，与移动端标题菜单「回合目录」抽屉（`TurnOutlineSheet`）共用同一套判据与数据模型；详见 [4.333 移动端对话正文零布局占用滚动指示线与跨端同源回合目录抽屉](04-333-mobile-session-zero-layout-scrollbar-and-turn-outline.md)
 
 > [← 返回总览](../index.md)

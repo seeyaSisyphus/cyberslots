@@ -124,6 +124,9 @@ export const en: MobileTranslations = {
   filterInterrupted: 'Interrupted',
   filterUnread: 'Unread',
   sortAndView: 'Sort & View',
+  sortBy: 'Sort',
+  filter: 'Filter',
+  reset: 'Reset',
   sortArchivedRecent: 'Recently Archived',
   sortArchivedOldest: 'Oldest Archived',
   sortRecent: 'Recently Updated',
@@ -168,6 +171,7 @@ export const en: MobileTranslations = {
   releaseToRestore: 'Release to restore',
   releaseToDelete: 'Release to delete',
   viewFolders: 'Folders',
+  viewByProject: 'By project',
   viewFlat: 'Flat',
   archivedCleanup: 'Clean up by age',
   archivedCleanupDays: 'days ago',
@@ -1527,4 +1531,12 @@ export const en: MobileTranslations = {
   bgRailCollapse: 'Collapse background tasks',
   bgRailDismissToast: 'Background tasks hidden; they reappear when something changes',
   bgRailDismissHint: 'Hide this background task bar (reappears when tasks change)',
+
+  // Turn outline sheet
+  turnRailPending: 'Answer pending…',
+  turnOutline: 'Turn outline',
+  turnOutlineSearch: 'Filter questions or answers…',
+  turnOutlineEmpty: 'No matching turns',
+  turnOutlineOrderAsc: 'Oldest first',
+  turnOutlineOrderDesc: 'Newest first',
 };

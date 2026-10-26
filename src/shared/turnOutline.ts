@@ -1,0 +1,146 @@
+/**
+ * turnOutline — 会话「回合目录 / 回合刻度」提取与显示门槛的跨端唯一真源（契约 202）。
+ *
+ * 桌面 `TurnRail`（左缘刻度条 + 悬浮预览卡）与手机端 `TurnOutlineSheet`（标题菜单
+ * 「回合目录」半屏抽屉）及主进程 `session.getTurnOutline` RPC 共用本模块：
+ *  - 显示门槛统一为 `MIN_TURNS = 2`（单轮时当前就在唯一一轮中，无跨轮跳转价值；
+ *    2 轮及以上即开放导航）；
+ *  - 「哪些 user 消息算一轮提问」复用 `@shared/questionPin` 同源判据：排除系统投递的
+ *    `raceResult` 汇报卡，放行纯图片 / 纯文档（无文字）提问并标记 `imageOnly: true`；
+ *  - 乐观写入（`turnId === -1`）与引擎回显重叠时按文本去重；
+ *  - 回答摘要优先按同 `turnId` 首条 `text` 配对，`turnId` 缺失/为 0 时退化为
+ *    「本条提问之后、下一条提问之前的首条 text」位置配对，兼容全量历史形态。
+ */
+
+import { isPinnableQuestion } from './questionPin';
+
+/** 2 轮及以上问答才显示回合导航（桌面刻度条与手机标题菜单「回合目录」共用）。 */
+export const MIN_TURNS = 2;
+
+/** 回合摘要生成的文本长度上限（够桌面 3 行预览与手机单行摘要，避免大报文驻留内存或跨网传输）。 */
+const SNIPPET_MAX_CHARS = 180;
+
+/** 输入消息的最小结构形状（同时兼容 `UnifiedMessage` 与 `RemoteMessage`）。 */
+export interface TurnOutlineSourceMessage {
+  id: string;
+  kind: string;
+  turnId: number;
+  text?: string;
+  streaming?: boolean;
+  imageCount?: number;
+  documentCount?: number;
+  documentNames?: readonly string[];
+  attachments?: readonly unknown[];
+  raceResult?: unknown;
+}
+
+/** 单轮问答的目录条目。 */
+export interface TurnOutlineItem {
+  /** 用户提问消息 id（DOM `[data-msg-id]` 滚动定位锚点）。 */
+  id: string;
+  /** 0-based 轮次下标（界面展示为 `#${turnIndex + 1}`）。 */
+  turnIndex: number;
+  /** 该提问在输入消息数组中的下标（用于手机端未加载分页时测算前插范围）。 */
+  msgIndex: number;
+  /** 归一化单行空白后的提问文本；纯图片/纯文档无文字提问时为空串。 */
+  question: string;
+  /** 纯图片或纯文档提问（无文字正文，消费端据此展示 `[图片]` 等本地化占位）。 */
+  imageOnly?: boolean;
+  /** 本轮 AI 回复中的首个 Markdown 标题（`# ~ ###`）。 */
+  heading?: string;
+  /** 本轮 AI 回复清洗 Markdown 后的纯文本摘要（已剥除首个标题前缀）。 */
+  snippet?: string;
+}
+
+/** 该 user 消息是否算作一轮有效用户提问（覆盖图片 + 文档无文字提问，排除赛马结果卡）。 */
+export function isTurnQuestionMessage(m: TurnOutlineSourceMessage): boolean {
+  if (m.kind !== 'user') return false;
+  if (m.raceResult) return false;
+  if (isPinnableQuestion(m)) return true;
+  return (m.documentCount ?? 0) > 0 || (m.documentNames?.length ?? 0) > 0;
+}
+
+/** 从有序消息序列提炼回合目录列表（oldest → newest）。 */
+export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]): TurnOutlineItem[] {
+  const firstText = new Map<number, string>();
+  const entries: { msg: TurnOutlineSourceMessage; pos: number }[] = [];
+
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.kind === 'text') {
+      if (typeof m.text === 'string' && m.text.length > 0 && !firstText.has(m.turnId)) {
+        firstText.set(m.turnId, m.text);
+      }
+    } else if (isTurnQuestionMessage(m)) {
+      entries.push({ msg: m, pos: i });
+    }
+  }
+
+  const allUser = entries.map((e) => e.msg);
+  const turns: TurnOutlineItem[] = [];
+
+  for (let e = 0; e < entries.length; e++) {
+    const { msg, pos } = entries[e]!;
+    const rawText = typeof msg.text === 'string' ? msg.text : '';
+    if (
+      msg.turnId === -1 &&
+      allUser.some((x) => x.turnId >= 0 && (typeof x.text === 'string' ? x.text : '') === rawText)
+    ) {
+      continue;
+    }
+
+    let answer = msg.turnId > 0 ? firstText.get(msg.turnId) : undefined;
+    if (!answer) {
+      const end = e + 1 < entries.length ? entries[e + 1]!.pos : messages.length;
+      for (let i = pos + 1; i < end; i++) {
+        const x = messages[i]!;
+        if (x.kind === 'text' && typeof x.text === 'string' && x.text.length > 0) {
+          answer = x.text;
+          break;
+        }
+      }
+    }
+
+    const question = rawText.replace(/\s+/g, ' ').trim();
+    const heading = answer ? firstHeading(answer) : undefined;
+    let snippet = answer ? plainText(answer) : '';
+    if (heading && snippet.startsWith(heading)) {
+      snippet = snippet.slice(heading.length).trim();
+    }
+
+    const item: TurnOutlineItem = {
+      id: msg.id,
+      turnIndex: turns.length,
+      msgIndex: pos,
+      question,
+    };
+    if (!question) item.imageOnly = true;
+    if (heading) item.heading = heading;
+    if (snippet) item.snippet = snippet.slice(0, SNIPPET_MAX_CHARS);
+    turns.push(item);
+  }
+
+  return turns;
+}
+
+/** Markdown → 纯文本（回合目录摘要用，剥除围栏代码块、链接语法、列表符与表格竖线）。 */
+function plainText(md: string): string {
+  return md
+    .replace(/```[\s\S]*?(```|$)/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*+]\s+/gm, '')
+    .replace(/^\s*\d+\.\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/\|/g, ' ')
+    .replace(/[*_~]{1,3}([^*_~]+)[*_~]{1,3}/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function firstHeading(md: string): string | undefined {
+  const m = /^\s{0,3}#{1,3}\s+(.+)$/m.exec(md);
+  return m?.[1] ? m[1].replace(/[*_`]/g, '').trim() : undefined;
+}
