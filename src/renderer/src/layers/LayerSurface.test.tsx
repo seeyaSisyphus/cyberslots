@@ -195,4 +195,31 @@ describe('LayerRoot / LayerSurface', () => {
     const byClass = document.body.querySelector('[data-layer-source="test.classLeaving"]') as HTMLElement;
     expect(byClass.style.pointerEvents).toBe('none');
   });
+
+  it('默认遮罩单一真源（契约 289）：未传背景类时 window 自动注入 modal-backdrop、column 自动注入 bg-transparent', async () => {
+    await mountWithRoot(
+      'window',
+      <LayerSurface mode="window" z="z-50" source="test.winBackdrop">
+        <div>win</div>
+      </LayerSurface>,
+    );
+    const winSurface = document.body.querySelector('[data-layer-source="test.winBackdrop"]') as HTMLElement;
+    expect(winSurface.className).toContain('modal-backdrop');
+    expect(winSurface.className).not.toContain('bg-transparent');
+
+    await act(async () => root.unmount());
+    document.body.innerHTML = '';
+
+    await mountWithRoot(
+      'column',
+      <LayerScopeProvider scope="column">
+        <LayerSurface mode="column" z="z-40" source="test.colBackdrop">
+          <div>col</div>
+        </LayerSurface>
+      </LayerScopeProvider>,
+    );
+    const colSurface = container.querySelector('[data-layer-source="test.colBackdrop"]') as HTMLElement;
+    expect(colSurface.className).toContain('bg-transparent');
+    expect(colSurface.className).not.toContain('modal-backdrop');
+  });
 });

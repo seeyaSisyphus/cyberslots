@@ -5,12 +5,12 @@
  */
 
 import { Download, MessageSquarePlus, X } from 'lucide-react';
-import { useEffect } from 'react';
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
 import { IconButton } from '../IconButton';
+import OverlaySurface from '../OverlaySurface';
 
 export default function ArtifactZoom({
   title,
@@ -24,16 +24,17 @@ export default function ArtifactZoom({
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
 
   return (
-    <div data-airspace-safe="race-view-overlay" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8" onClick={onClose}>
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      airspaceKind="overlay"
+      source="race.artifactZoom"
+      onEscape={onClose}
+      className="flex items-center justify-center modal-backdrop p-8"
+      onClick={onClose}
+    >
       <div
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"
@@ -73,6 +74,6 @@ export default function ArtifactZoom({
           <MdRender text={text} className="md-body text-[13px]" a={MdLink} />
         </div>
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

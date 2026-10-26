@@ -10,12 +10,18 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import ColumnOverlay from './ColumnOverlay';
+import { reset } from '../layers/layerStore';
+import { expectRootPath, mountWithLayerRoot } from '../layers/testUtils';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 
 const roots: Root[] = [];
+
+beforeEach(() => {
+  reset();
+});
 
 async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElement; root: Root }> {
   const container = document.createElement('div');
@@ -41,7 +47,7 @@ afterEach(async () => {
 describe('ColumnOverlay airspace 避让', () => {
   it('无宿主时渲染 fixed 全屏遮罩（原行为退化）', async () => {
     await mount(
-      <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
+      <ColumnOverlay z="z-40" className="flex items-center justify-center">
         <div>card</div>
       </ColumnOverlay>,
     );
@@ -51,7 +57,7 @@ describe('ColumnOverlay airspace 避让', () => {
     expect(overlay.className).toContain('fixed');
     expect(overlay.className).toContain('inset-0');
     expect(overlay.className).toContain('z-40');
-    expect(overlay.className).toContain('bg-black/30');
+    expect(overlay.className).toContain('bg-transparent');
   });
 
   it('有宿主时 portal 进宿主并改用 absolute', async () => {
@@ -59,7 +65,7 @@ describe('ColumnOverlay airspace 避让', () => {
     document.body.appendChild(host);
     act(() => useOverlayHostStore.getState().setHost(host));
     const { container } = await mount(
-      <ColumnOverlay z="z-50" className="bg-black/60">
+      <ColumnOverlay z="z-50">
         <div>lightbox</div>
       </ColumnOverlay>,
     );
@@ -99,5 +105,24 @@ describe('ColumnOverlay airspace 避让', () => {
     });
     expect(useOverlayHostStore.getState().activeCount).toBe(0);
     container.remove();
+  });
+
+  it('root 路径：父 C 下 portal 到 column root，带 data-layer-* 与内联 zIndex', async () => {
+    const h = await mountWithLayerRoot(
+      'column',
+      <ColumnOverlay z="z-50">
+        <div>lightbox</div>
+      </ColumnOverlay>,
+      'column',
+    );
+    const surface = h.container.querySelector('[data-layer-scope="column"]') as HTMLElement;
+    expectRootPath(surface, h.rootEl);
+    expect(surface.dataset.layerScope).toBe('column');
+    expect(surface.dataset.layerPriority).toBe('50');
+    expect(surface.style.zIndex).toBe(
+      String(50 * 100000 + Number(surface.dataset.layerSeq)),
+    );
+    expect(h.container.textContent).toContain('lightbox');
+    await h.unmount();
   });
 });

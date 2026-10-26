@@ -156,7 +156,10 @@ describe('全局浮层自动登记', () => {
   it('SelectionViewerModal：open → window 模式 portal 到 body + reason', async () => {
     await mount(<SelectionViewerModal open onClose={() => undefined} selections={[]} />);
     expect(reasons()).toEqual([{ kind: 'overlay', source: 'selection.viewer' }]);
-    expect(document.querySelector('body > div.fixed.inset-0')).not.toBeNull();
+    const overlay = document.querySelector('body > div.fixed.inset-0') as HTMLElement;
+    expect(overlay).not.toBeNull();
+    expect(overlay.className).toContain('modal-backdrop');
+    expect(overlay.className).not.toContain('bg-black/');
   });
 
   it('WorkspaceDialog：无宿主时就地 fixed、不登记；有宿主时列内也不登记', async () => {
@@ -209,12 +212,15 @@ describe('源码形状锚点（迁移不得回退）', () => {
     const expected: [string, string][] = [
       ['SettingsView.tsx', "useAirspaceLayer(mounted && !!settings, 'view', 'view.settings')"],
       ['UsageView.tsx', "useAirspaceLayer(mounted, 'view', 'view.usage')"],
-      ['ScheduledView.tsx', "useAirspaceLayer(mounted, 'view', 'view.scheduled')"],
+      ['ScheduledView.tsx', 'source="view.scheduled"'],
       ['ArchivedView.tsx', "useAirspaceLayer(mounted, 'view', 'view.archived')"],
     ];
     for (const [file, needle] of expected) {
       expect(src(file), file).toContain(needle);
     }
+    const scheduled = src('ScheduledView.tsx');
+    expect(scheduled).toContain('airspaceKind="view"');
+    expect(scheduled).not.toContain('useAirspaceLayer(');
   });
 
   it('WebBrowserPanel 不再消费 sendGate/password/acceptCompare/race/dockMenu 信号', () => {

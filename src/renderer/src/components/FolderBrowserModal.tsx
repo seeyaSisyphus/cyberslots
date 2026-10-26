@@ -7,8 +7,9 @@ import { formatMtime } from '@shared/format';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import OverlaySurface from './OverlaySurface';
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
-import { useEscClose } from '../hooks/useEscClose';
+import { useLayerEscape } from '../layers/useLayerEscape';
+import { useLayerTransition } from '../layers/useLayerTransition';
+import { MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 
 export interface FolderBrowserModalProps {
@@ -58,8 +59,7 @@ export function FolderBrowserModal({
   title,
   multi = true,
 }: FolderBrowserModalProps): JSX.Element | null {
-  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
-  useEscClose(open, onClose);
+  const { mounted, stage } = useLayerTransition(open, MODAL_DURATION);
 
   const [listing, setListing] = useState<RemoteFsListing | null>(null);
   const [loading, setLoading] = useState(false);
@@ -73,17 +73,9 @@ export function FolderBrowserModal({
   const sortBtnRef = useRef<HTMLButtonElement>(null);
   const { menuOpen: sortMenuOpen, leaving: sortMenuLeaving } = useMenuAnimation(sortOpen);
 
-  useEffect(() => {
-    if (!sortOpen) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setSortOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [sortOpen]);
+  // 排序菜单是局部浮层：注册进 layer Esc 栈的 65 优先级，Esc 只关菜单，
+  // 不会把整个文件夹选择器一起关掉。
+  useLayerEscape(sortOpen, () => setSortOpen(false), { priority: 65 });
 
   const sortedDirs = useMemo(() => {
     if (!listing?.dirs) return [];
@@ -205,8 +197,12 @@ export function FolderBrowserModal({
     <OverlaySurface
       mode="window"
       z="z-50"
+      active={open}
+      mounted={mounted}
+      leaving={stage === 'leaving'}
       source="folder.browser"
-      className={`flex items-center justify-center bg-black/40 ${backdropCls}`}
+      onEscape={onClose}
+      className={`flex items-center justify-center modal-backdrop ${backdropCls}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -627,7 +623,7 @@ export function FolderBrowserModal({
           <>
             <div
               data-airspace-safe="folder-browser-sort-menu"
-              className={`fixed inset-0 z-[60] ${sortMenuLeaving ? 'overlay-out pointer-events-none' : 'overlay-in'}`}
+              className={`fixed inset-0 z-[65] ${sortMenuLeaving ? 'overlay-out pointer-events-none' : 'overlay-in'}`}
               onClick={() => setSortOpen(false)}
             />
             <div
@@ -638,7 +634,7 @@ export function FolderBrowserModal({
                   position: 'fixed',
                   top: r.bottom + 6,
                   right: window.innerWidth - r.right,
-                  zIndex: 61,
+                  zIndex: 66,
                 };
               })()}
               className={`w-48 overflow-hidden rounded-xl border border-line bg-bg-panel p-1 shadow-2xl ${

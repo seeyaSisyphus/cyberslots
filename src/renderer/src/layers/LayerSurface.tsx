@@ -163,13 +163,24 @@ export default function LayerSurface({
   // 立刻停止命中：CSS 的 `.overlay-fade-out { pointer-events:none }` 会被内联
   // style 覆盖，所以由这里显式裁决。`leaving` 未传时按离场 class 兜底，覆盖
   // 尚未补 active/mounted 的 legacy 调用点。
-  const leavingByClass = className.split(/\s+/).includes('overlay-fade-out');
+  const tokens = className.split(/\s+/).filter(Boolean);
+  const leavingByClass = tokens.includes('overlay-fade-out');
   const isLeaving = leaving ?? leavingByClass;
   const interactive = mounted && active && !isLeaving;
 
+  // 遮罩底色单一真源（契约 289）：调用点未显式传入背景令牌（modal-backdrop / bg-*）时，
+  // 由 LayerSurface 按生效作用域自动注入默认遮罩 —— column 会话列内一律零蒙层
+  // （bg-transparent，防三栏局部黑块割裂），window 全屏模态一律自适应毛玻璃（modal-backdrop）。
+  const hasExplicitBackdrop = tokens.some((t) => t === 'modal-backdrop' || t.startsWith('bg-'));
+  const defaultBackdropClass = hasExplicitBackdrop
+    ? ''
+    : placement.scope === 'column'
+      ? 'bg-transparent'
+      : 'modal-backdrop';
+
   const content = (
     <div
-      className={`${positionClass} ${legacyZClass} ${className}`}
+      className={[positionClass, legacyZClass, defaultBackdropClass, className].filter(Boolean).join(' ')}
       style={{
         pointerEvents: interactive ? 'auto' : 'none',
         ...(rootPath ? { zIndex: priority * 100000 + seq } : {}),

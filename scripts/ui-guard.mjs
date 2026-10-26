@@ -570,6 +570,154 @@ export function findSquashedGridTracks(sources) {
   return hits;
 }
 
+/**
+ * U8：桌面端模态与浮层遮罩守卫（契约 289，硬零容忍）。
+ *
+ * 为什么立硬门禁：历史上已发生 5 次「新增或改造弹窗时手写 bg-black/30~60，导致浅色模式
+ * 下整个窗口或中间会话列被蒙上一层水泥灰/泥浆黑块」。机制层已由 LayerSurface 按生效
+ * 作用域自动注入默认遮罩（window -> modal-backdrop，column -> bg-transparent），本规则
+ * 在 AST 与 CSS 两端焊死防线：
+ *  · U8a：桌面浮层原语（OverlaySurface / ColumnOverlay / LayerSurface / DialogFrame /
+ *    PopoverSurface）及全屏/全容器遮罩节点（同时含 inset-0 与 fixed/absolute）严禁出现
+ *    `bg-black/*` 硬编码深色遮罩（冻结的 AntigravityAccountDialog.tsx 除外）。
+ *  · U8b：会话列局部浮层（ColumnOverlay 或 mode="column" 的 OverlaySurface / LayerSurface）
+ *    严禁挂载 `modal-backdrop`（必须保持 bg-transparent 零蒙层，防三栏局部毛玻璃补丁割裂）。
+ *  · U8c：`src/renderer/src/styles/index.css` 的 `.modal-backdrop` 必须保持浅色低浓度
+ *    （alpha <= 0.15 + backdrop-filter: blur）与暗色分支（[data-mode='dark'] alpha >= 0.35）。
+ */
+const OVERLAY_PRIMITIVE_TAGS = new Set([
+  'OverlaySurface',
+  'ColumnOverlay',
+  'LayerSurface',
+  'DialogFrame',
+  'PopoverSurface',
+]);
+const FROZEN_U8_FILES = new Set(['src/renderer/src/components/AntigravityAccountDialog.tsx']);
+
+function attrStringsOf(sf, node, attrNames) {
+  const out = [];
+  for (const attr of node.attributes.properties) {
+    if (!ts.isJsxAttribute(attr)) continue;
+    const name = attr.name.getText(sf);
+    if (!attrNames.has(name)) continue;
+    const init = attr.initializer;
+    if (!init) continue;
+    if (ts.isStringLiteral(init)) {
+      out.push(init.text);
+    } else if (ts.isJsxExpression(init) && init.expression) {
+      const collect = (n) => {
+        if (
+          ts.isStringLiteral(n) ||
+          ts.isNoSubstitutionTemplateLiteral(n) ||
+          ts.isTemplateHead(n) ||
+          ts.isTemplateMiddle(n) ||
+          ts.isTemplateTail(n)
+        ) {
+          out.push(n.text);
+        }
+        ts.forEachChild(n, collect);
+      };
+      collect(init.expression);
+    }
+  }
+  return out;
+}
+
+function hasStaticAttrValue(sf, node, attrName, expected) {
+  for (const attr of node.attributes.properties) {
+    if (!ts.isJsxAttribute(attr) || attr.name.getText(sf) !== attrName) continue;
+    const init = attr.initializer;
+    if (!init) continue;
+    if (ts.isStringLiteral(init) && init.text === expected) return true;
+    if (ts.isJsxExpression(init) && init.expression && ts.isStringLiteral(init.expression) && init.expression.text === expected) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function findHardcodedModalBackdrops(sources) {
+  const hits = [];
+  const classAttrs = new Set(['className', 'class', 'backdropClassName']);
+  for (const { path: relPath, text } of sources) {
+    if (FROZEN_U8_FILES.has(relPath)) continue;
+    const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tag = node.tagName.getText(sf);
+        const raws = attrStringsOf(sf, node, classAttrs);
+        const tokens = new Set(raws.join(' ').split(/\s+/).filter(Boolean));
+        const isPrimitive = OVERLAY_PRIMITIVE_TAGS.has(tag);
+        const isFullBleed = tokens.has('inset-0') && (tokens.has('fixed') || tokens.has('absolute'));
+        const isColumnScoped =
+          tag === 'ColumnOverlay' ||
+          ((tag === 'OverlaySurface' || tag === 'LayerSurface') && hasStaticAttrValue(sf, node, 'mode', 'column'));
+
+        if ((isPrimitive || isFullBleed) && [...tokens].some((t) => /^bg-black\//.test(t))) {
+          hits.push({
+            file: relPath,
+            line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+            raw: raws.join(' ').trim(),
+            reason: 'U8a-bg-black-backdrop',
+          });
+        } else if (isColumnScoped && tokens.has('modal-backdrop')) {
+          hits.push({
+            file: relPath,
+            line: sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1,
+            raw: raws.join(' ').trim(),
+            reason: 'U8b-column-modal-backdrop',
+          });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
+}
+
+const DESKTOP_STYLE_ENTRY = 'src/renderer/src/styles/index.css';
+
+export function checkModalBackdropCss(readCss = (rel) => readFileSync(join(PKG_ROOT, rel), 'utf8')) {
+  const problems = [];
+  let css;
+  try {
+    css = readCss(DESKTOP_STYLE_ENTRY);
+  } catch {
+    return [`${DESKTOP_STYLE_ENTRY}: 读不到样式入口`];
+  }
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const lightMatch = /(?:^|[\r\n}])\s*\.modal-backdrop\s*\{([^}]*)\}/.exec(clean);
+  if (!lightMatch) {
+    problems.push(`${DESKTOP_STYLE_ENTRY}: 缺少顶层 .modal-backdrop 规则块`);
+  } else {
+    const body = lightMatch[1];
+    const rgba = /background-color\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*([0-9.]+)\s*\)/.exec(body);
+    if (!rgba) {
+      problems.push(`${DESKTOP_STYLE_ENTRY}: .modal-backdrop 缺少 rgba(0, 0, 0, <alpha>) 背景定义`);
+    } else {
+      const alpha = Number(rgba[1]);
+      if (!(alpha > 0 && alpha <= 0.15)) {
+        problems.push(`${DESKTOP_STYLE_ENTRY}: .modal-backdrop 浅色 alpha=${alpha} 超出 0.15 上限（会导致水泥灰污浊感）`);
+      }
+    }
+    if (!/backdrop-filter\s*:\s*blur\(/.test(body)) {
+      problems.push(`${DESKTOP_STYLE_ENTRY}: .modal-backdrop 缺少 backdrop-filter: blur(...)`);
+    }
+  }
+  const darkMatch = /\[data-mode=['"]dark['"]\]\s+\.modal-backdrop\s*\{([^}]*)\}/.exec(clean);
+  if (!darkMatch) {
+    problems.push(`${DESKTOP_STYLE_ENTRY}: 缺少 [data-mode='dark'] .modal-backdrop 暗色规则块`);
+  } else {
+    const rgba = /background-color\s*:\s*rgba\(\s*0\s*,\s*0\s*,\s*0\s*,\s*([0-9.]+)\s*\)/.exec(darkMatch[1]);
+    const alpha = rgba ? Number(rgba[1]) : NaN;
+    if (!(alpha >= 0.35 && alpha <= 0.7)) {
+      problems.push(`${DESKTOP_STYLE_ENTRY}: [data-mode='dark'] .modal-backdrop alpha=${rgba?.[1] ?? 'missing'} 应在 [0.35, 0.7] 区间`);
+    }
+  }
+  return problems;
+}
+
 function selftest() {
   const bad = [
     { path: 'src/renderer/src/components/A.tsx', text: 'export const A = () => <button title="x" />;\n' },
@@ -699,12 +847,50 @@ function selftest() {
   if (u7BadHits.length !== 2) failures.push(`U7 合成违例应命中 2 处，实际 ${u7BadHits.length}`);
   if (u7GoodHits.length !== 0) failures.push(`U7 合成正例不应命中，实际 ${u7GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
 
+  // U8 反例自检：浮层原语与 fixed/absolute inset-0 遮罩严禁 bg-black/*，column 浮层严禁 modal-backdrop；
+  // 非遮罩局部元素（缩略图底衬 / 角标圆钮）与合法 modal-backdrop / bg-transparent 放行。
+  const u8Bad = [
+    { path: 'src/renderer/src/components/M1.tsx', text: 'export const M1 = () => <OverlaySurface mode="window" className="flex items-center justify-center bg-black/50 backdrop-blur-sm" />;\n' },
+    { path: 'src/renderer/src/components/M2.tsx', text: 'export const M2 = ({ s }: { s: string }) => <ColumnOverlay className={`flex bg-black/40 ${s}`} />;\n' },
+    { path: 'src/renderer/src/components/M3.tsx', text: 'export const M3 = () => <DialogFrame open onClose={() => {}} backdropClassName="bg-black/30"><div /></DialogFrame>;\n' },
+    { path: 'src/renderer/src/components/M4.tsx', text: 'export const M4 = () => <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" />;\n' },
+    { path: 'src/renderer/src/components/M5.tsx', text: 'export const M5 = () => <div className="absolute inset-0 z-20 flex bg-black/30" />;\n' },
+    { path: 'src/renderer/src/components/M6.tsx', text: 'export const M6 = () => <ColumnOverlay className="flex items-center justify-center modal-backdrop" />;\n' },
+    { path: 'src/renderer/src/components/M7.tsx', text: 'export const M7 = () => <OverlaySurface mode="column" className="flex modal-backdrop" />;\n' },
+  ];
+  const u8Good = [
+    { path: 'src/renderer/src/components/N1.tsx', text: 'export const N1 = () => <OverlaySurface mode="window" className="flex items-center justify-center modal-backdrop" />;\n' },
+    { path: 'src/renderer/src/components/N2.tsx', text: 'export const N2 = () => <ColumnOverlay className="flex items-center justify-center bg-transparent" />;\n' },
+    { path: 'src/renderer/src/components/N3.tsx', text: 'export const N3 = () => <div className="fixed inset-0 z-50 flex items-center justify-center modal-backdrop" />;\n' },
+    // 非遮罩元素（无 inset-0 的缩略图黑底、角标按钮）不得误报
+    { path: 'src/renderer/src/components/N4.tsx', text: 'export const N4 = () => <div className="flex aspect-video items-center justify-center bg-black/20"><button className="absolute right-0.5 top-0.5 bg-black/60" /></div>;\n' },
+  ];
+  const u8BadHits = findHardcodedModalBackdrops(u8Bad);
+  const u8GoodHits = findHardcodedModalBackdrops(u8Good);
+  if (u8BadHits.length !== 7) failures.push(`U8 合成违例应命中 7 处，实际 ${u8BadHits.length}`);
+  if (u8GoodHits.length !== 0) failures.push(`U8 合成正例不应命中，实际 ${u8GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+
+  const backdropCssGood = '.modal-backdrop { background-color: rgba(0, 0, 0, 0.10); backdrop-filter: blur(4px); }\n[data-mode=\'dark\'] .modal-backdrop { background-color: rgba(0, 0, 0, 0.45); }\n';
+  if (checkModalBackdropCss(() => backdropCssGood).length !== 0) {
+    failures.push('U8c CSS 正例不应命中');
+  }
+  for (const [label, css] of [
+    ['缺 .modal-backdrop', '[data-mode=\'dark\'] .modal-backdrop { background-color: rgba(0, 0, 0, 0.45); }'],
+    ['浅色 alpha 过高 (0.40)', '.modal-backdrop { background-color: rgba(0, 0, 0, 0.40); backdrop-filter: blur(4px); }\n[data-mode=\'dark\'] .modal-backdrop { background-color: rgba(0, 0, 0, 0.45); }'],
+    ['缺 backdrop-filter', '.modal-backdrop { background-color: rgba(0, 0, 0, 0.10); }\n[data-mode=\'dark\'] .modal-backdrop { background-color: rgba(0, 0, 0, 0.45); }'],
+    ['缺暗色规则块', '.modal-backdrop { background-color: rgba(0, 0, 0, 0.10); backdrop-filter: blur(4px); }'],
+  ]) {
+    if (checkModalBackdropCss(() => css).length === 0) {
+      failures.push(`U8c CSS 反例未命中：${label}`);
+    }
+  }
+
   if (failures.length) {
     console.error('ui-guard --selftest: FAIL');
     for (const f of failures) console.error(`  ${f}`);
     process.exit(1);
   }
-  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} / U2 ${u2BadHits.length} / U3 ${u3BadHits.length} / U4 ${u4BadHits.length} / U6 ${u6BadHits.length} / U7 ${u7BadHits.length} 处违例命中；U5 8 形态反例命中；${good.length + u2Good.length + u3Good.length + u4Good.length + u6Good.length + u7Good.length} 条正例无误报）`);
+  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} / U2 ${u2BadHits.length} / U3 ${u3BadHits.length} / U4 ${u4BadHits.length} / U6 ${u6BadHits.length} / U7 ${u7BadHits.length} / U8 ${u8BadHits.length} 处违例命中；U5 8 形态 + U8c 4 形态反例命中；${good.length + u2Good.length + u3Good.length + u4Good.length + u6Good.length + u7Good.length + u8Good.length} 条正例无误报）`);
 }
 
 const isMain = process.argv[1] && process.argv[1].endsWith('ui-guard.mjs');
@@ -796,6 +982,23 @@ if (isMain) {
       process.exit(1);
     }
     console.log('ui-guard: OK（U7 限高 grid 轨道压缩 0 处）');
+
+    // U8：桌面端模态与浮层遮罩守卫（契约 289：禁 bg-black/* 水泥灰硬编码、column 禁 modal-backdrop、CSS 真源完好）。
+    const u8Hits = findHardcodedModalBackdrops(loadSources());
+    const u8Css = checkModalBackdropCss();
+    if (u8Hits.length > 0 || u8Css.length > 0) {
+      console.error('ui-guard: 发现桌面端违规弹窗遮罩或 .modal-backdrop 真源损坏（U8 / 契约 289）：');
+      for (const h of u8Hits) {
+        const hint =
+          h.reason === 'U8b-column-modal-backdrop'
+            ? '会话列局部浮层（ColumnOverlay / mode="column"）必须保持 bg-transparent 零蒙层，禁止挂 modal-backdrop'
+            : '禁止硬编码 bg-black/*（浅色模式下呈水泥灰脏块）；全屏模态改用 modal-backdrop，会话列浮层改用 bg-transparent（或省略由 LayerSurface 自动注入）';
+        console.error(`  ${h.file}:${h.line} [${h.reason}]: class="${h.raw}" -> ${hint}`);
+      }
+      for (const m of u8Css) console.error(`  ${m}`);
+      process.exit(1);
+    }
+    console.log('ui-guard: OK（U8 桌面模态遮罩 bg-black/* 0 处 & .modal-backdrop 真源在位）');
   }
 }
 

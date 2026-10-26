@@ -569,7 +569,7 @@ export default function ArchivedView(): JSX.Element | null {
   return (
     <>
       {createPortal(
-        <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+        <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
           {/* 固定 80vh 高（不用 max-h）——搜索/过滤时结果数变化不再引起弹窗高度跳动；
               列表区 flex-1 吸收剩余空间自行滚动。
               编辑/输入类弹窗：遮罩不挂 click-outside，只有关闭按钮 / Esc 可关。 */}
@@ -1049,7 +1049,7 @@ export default function ArchivedView(): JSX.Element | null {
       )}
       {clearAllConfirmTransition.mounted &&
         createPortal(
-          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${clearAllConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center modal-backdrop ${clearAllConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
               className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${clearAllConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
@@ -1091,7 +1091,7 @@ export default function ArchivedView(): JSX.Element | null {
         )}
       {confirmTransition.mounted &&
         createPortal(
-          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center modal-backdrop ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
               className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
@@ -1157,7 +1157,7 @@ export default function ArchivedView(): JSX.Element | null {
         )}
       {batchConfirmTransition.mounted &&
         createPortal(
-          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${batchConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+          <div data-airspace-safe="archived-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center modal-backdrop ${batchConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
               className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${batchConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
@@ -1656,7 +1656,7 @@ function ArchivedRow({
                     )}
                     <span className="truncate">{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
                   </span>
-                  <span className="line-clamp-2 text-[11.5px] leading-4 text-ink-soft">
+                  <span className="line-clamp-2 pb-0.5 text-[11.5px] leading-normal text-ink-soft">
                     <HighlightText text={hit.snippet} query={searchQuery} />
                   </span>
                 </button>

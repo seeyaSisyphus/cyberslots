@@ -146,7 +146,7 @@ export default function SelectionViewerModal({
       z="z-50"
       source="selection.viewer"
       onClick={onClose}
-      className={`flex items-center justify-center bg-black/45 backdrop-blur-[2px] ${backdropCls}`}
+      className={`flex items-center justify-center modal-backdrop ${backdropCls}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}

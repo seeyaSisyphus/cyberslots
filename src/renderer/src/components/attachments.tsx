@@ -12,7 +12,7 @@ import { Tip } from './Tip';
 
 import { useT } from '../i18n';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useLayerTransition } from '../layers/useLayerTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { IconButton } from './IconButton';
 
@@ -35,17 +35,6 @@ export function draftLightboxSlots(
 /** 可作图片附件（缩略图预览）的扩展名。 */
 export const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
-/** Escape 关闭（同 Composer 内的 useEscClose，独立副本避免互相拉扯）；关闭态不注册，避免每条消息常挂监听。 */
-function useEscClose(open: boolean, onClose: () => void): void {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-}
 
 /** 输入框内图片缩略图：点击放大预览，悬停右上角 × 移除。 */
 export function ImageThumb({ att, onOpen, onRemove }: { att: DraftAttachment; onOpen: () => void; onRemove: () => void }): JSX.Element {
@@ -136,7 +125,7 @@ export function Lightbox({
   };
   const prevIdx = curIdx != null ? stepTo(curIdx, -1) : null;
   const nextIdx = curIdx != null ? stepTo(curIdx, 1) : null;
-  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
   // 离场动画期间父级已把 index 置 null，缓存最后一张图/失败态避免动画中闪空或错显。
   const lastSrc = useRef<string | null>(null);
   const lastFailed = useRef(false);
@@ -158,7 +147,6 @@ export function Lightbox({
   const viewportRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ px: number; py: number } | null>(null);
 
-  useEscClose(open, onClose);
   // 换图/重开时复位缩放与平移。
   useEffect(() => setView(FIT_VIEW), [curSrc]);
 
@@ -250,7 +238,11 @@ export function Lightbox({
   return (
     <ColumnOverlay
       z="z-50"
-      className={`flex items-center justify-center bg-black/60 ${leaving ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+      active={open}
+      mounted={mounted}
+      leaving={leaving}
+      onEscape={onClose}
+      className={`flex items-center justify-center ${leaving ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       onClick={onClose}
     >
       <div

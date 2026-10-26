@@ -14,6 +14,7 @@ import { RaceHorse } from '../RaceHorse';
 import type { EngineId } from '@shared/types';
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES, raceOutcome, stageAccumulatedMs as stageElapsedMs, tuneableRolesForStage } from '@shared/race';
+import { raceCommandAllowed } from '@shared/raceMachine';
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { repairReviewRound } from '@shared/raceTranscript';
 import { countSeedEntries } from '@shared/raceSeed';
@@ -647,7 +648,7 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
   return (
-    <div data-airspace-safe="race-view-overlay" className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8" onClick={onClose}>
+    <div data-airspace-safe="race-view-overlay" className="fixed inset-0 z-50 flex items-center justify-center modal-backdrop p-8" onClick={onClose}>
       <div
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"
@@ -733,6 +734,10 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   // 审计卡头 💬 追加指令按钮的展开态（泳道 hideHeader，按钮挂卡头；输入框仍在泳道内嵌）。
   const [auditorSteeringOpen, setAuditorSteeringOpen] = useState(false);
   const audit = race.audit;
+  // 放行准入走 @shared/raceMachine 单一真源：`audit 未通过 && 未交付` 只是必要条件，
+  // 「用户中止」(aborted) 的场次同样满足这两条，但编排器拒绝放行（见
+  // RaceOrchestrator.overrideAudit 的门卫注释）—— 按钮必须同步不可点，不能点了个空。
+  const overrideAllowed = raceCommandAllowed(race, { type: 'overrideAudit' }).ok;
 
   const auditorSessionId = race.sessions.auditor;
   // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（钩子/记忆化
@@ -960,8 +965,9 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
         <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
           <Tip content={t('raceOverrideAuditTitle')}>
             <button
+              disabled={!overrideAllowed}
               onClick={() => void overrideAudit()}
-              className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
+              className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
             >
               {t('raceOverrideAudit')}
             </button>

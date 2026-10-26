@@ -75,6 +75,26 @@
   - `ColumnOverlay` 在挂载与卸载时自动维护计数，并在卸载时保证归零安全；
   - `ChatView` 监听 `overlayActive = activeCount > 0`，在浮层在途期间为 `<header>` 自动挂载 `pointer-events-none select-none`，保持视觉 100% 锐利清晰但物理阻断改名、菜单、用量小窗等误触与竞态冲突。
 
+### ⑥ 会话列内容型弹窗宽度 ≥ 正文列宽（2026-10-22 追加）
+- **病灶**：会话列正文排版宽度是 `ChatView` 的 `max-w-3xl`（768px，`px-6` 后正文 720px）。零蒙层范式下遮罩纯透明，若弹窗窄于正文列（如技能提案详情原为 620px），底层正文会从弹窗左右两侧各漏出约 74px，弹窗内读 Markdown / 代码时视线被两侧切断的文字持续干扰。
+- **判据**：承载「读」的内容型弹窗（Markdown、SKILL.md 源码、搜索结果、文件清单、多行表单）宽度必须 ≥ 正文列宽，统一使用 `DialogFrame` 导出的 `COLUMN_DIALOG_WIDTH = 'w-[780px] max-w-full'`（780px 比 768px 多 6px 安全边，窄窗口由 `max-w-full` 收敛到会话列宽）；仅「一两句短确认」类微弹窗（420–520px）保持紧凑。
+- **在册收口（9 处）**：`SkillProposalCard`（620 → 780）、`TowerRail` 收件箱（560 → 780）、`GlobalSearchDialog`（768 → 780）、`Composer` 长文编辑（760 → 780）、`UndoConfirmDialog`（440 → 780）、`SessionWorkspaceDialog`（480 → 780）、`WorkspaceDialog`（520 → 780）、`WorktreeMergePanel`（520 → 780）、`MessageItem` 赛马预览（780 保持）；另 `SubagentTranscript` 遮罩内边距 `p-8` → `p-4`、`HtmlPreviewZoom` 宽度 `92%` → `calc(100%-24px)`，保证窄会话列下仍覆盖正文。
+- **防回归**：`ColumnDialogWidth.test.ts` 静态扫描在册清单，断言共享令牌含 `w-[780px]` / `max-w-full`、九个内容型弹窗宽度均 ≥ 780px（令牌或字面量）、且不得回退到历史窄宽度。
+
+
+### ⑦ 全屏模态弹窗遮罩原语收口与 AST 静态门禁（2026-10-24 根治收口）
+- **病灶与复发根因**：用户附截图报障工作流全景大窗（`WorkflowRail.tsx`）背景蒙层「太丑了」。排查发现历史提交曾多次修改该问题，但因缺少底层默认值和静态门禁而屡次回归：
+  1. `WorkflowRail.tsx`（`bg-black/50 backdrop-blur-sm`）、`FolderBrowserModal.tsx`（`bg-black/40`）、`SelectionViewerModal.tsx`（`bg-black/45`）、`ArchivedView.tsx` 三处确认弹窗（`bg-black/40`）、`ArtifactZoom.tsx`（`bg-black/40`）、`RaceView.tsx` 泳道放大（`bg-black/40`）等 6 处全屏弹窗硬编码深色遮罩，浅色模式下叠加 40%~50% 纯黑呈现出严重泥浆灰/水泥灰污浊；
+  2. `LayerSurface` / `OverlaySurface` / `ColumnOverlay` 底座自身过去未设置默认遮罩，迫使每个调用点手写 `className`，开发本能极易写出 `bg-black/*`；
+  3. 契约 289 长期仅作为文字规范，缺乏自动化门禁。
+- **架构级根治措施**：
+  1. **原语层单一真源（`src/renderer/src/layers/LayerSurface.tsx`）**：调用方未显式传入背景类时，由 `LayerSurface` 根据生效作用域 `placement.scope` 自动注入默认遮罩——`window` 自动注入 `modal-backdrop`（浅色 10% 微黑 + 4px 模糊，暗色 45% 压暗），`column` 自动注入 `bg-transparent`（零蒙层）。
+  2. **存量收口**：将 6 处遗留的 `bg-black/40~50` 统一改为 `modal-backdrop`；`attachments.tsx`（`Lightbox`）移除 `bg-black/60` 交由底层按作用域自适应；`ColumnOverlay.test.tsx` / `OverlaySurface.test.tsx` 示范用例同步清退 `bg-black/*`。
+  3. **静态门禁硬守卫（`scripts/ui-guard.mjs` 规则 `U8`）**：在 `typecheck:web` 链路上增加零容忍 AST 扫描与 CSS 真源守卫：
+     - `U8a`：全屏/全容器遮罩与浮层原语严禁硬编码 `bg-black/*`（冻结的 AntigravityAccountDialog 除外）；
+     - `U8b`：会话列局部浮层（`ColumnOverlay` 或 `mode="column"`）严禁挂载 `modal-backdrop`；
+     - `U8c`：`styles/index.css` 的 `.modal-backdrop` 浅色 alpha 严格限制 $\le 0.15$ 且必须带模糊滤镜。
+     - 附带 `--selftest` 覆盖 7 种 JSX 违规 + 4 种 CSS 破坏形态反例与正例测试。
 ---
 
 ## 4. 研发规范沉淀
@@ -107,3 +127,11 @@
 3. `src/renderer/src/components/AirspaceMigration.test.tsx`：`WorkspaceDialog` 源码锚点从「只用 column 模式」扩为「column 模式 + `bg-transparent` + 禁 `bg-black/`」。
 4. 定向 `npx vitest run` 上述三个测试文件：**4 文件 / 54 例全绿**；`tsc -p tsconfig.web.json --composite false --incremental`（含 hooks-guard / airspace-guard / check-reuse / ui-guard 等守卫链）0 错误。按契约 417 **未跑全量**。
 5. **待用户实测**：浅色模式下展开子代理执行过程（⤢）、新建 / 编辑工作区、放大 HTML 代码块预览 —— 会话列不再出现黑灰方块，仅卡片自身投影悬浮；遮罩仍能点空白关闭并阻断底层误触。
+
+### 2026-10-24 模态遮罩原语与静态门禁根治保障
+1. `src/renderer/src/layers/LayerSurface.test.tsx`：断言未传背景类时 `window` 自动注入 `modal-backdrop`，`column` 自动注入 `bg-transparent`。
+2. `src/renderer/src/components/WorkflowRail.test.tsx`：断言大窗遮罩含 `modal-backdrop` 且不含 `bg-black/`。
+3. `src/renderer/src/components/FolderBrowserModal.test.tsx`：断言选择器遮罩含 `modal-backdrop` 且不含 `bg-black/`。
+4. `src/renderer/src/components/AirspaceMigration.test.tsx`：断言 `SelectionViewerModal` 遮罩含 `modal-backdrop` 且不含 `bg-black/`。
+5. `scripts/ui-guard.mjs --selftest`：U8 规则 7 种 JSX 违规与 4 种 CSS 破坏形态反例自检全部通过。
+6. `npx vitest run` 覆盖上述 7 个测试文件 **56 例全绿**；`npm run typecheck` 静态门禁链通过。

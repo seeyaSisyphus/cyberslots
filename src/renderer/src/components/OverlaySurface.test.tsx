@@ -10,6 +10,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { WebViewState } from '@shared/webBrowser';
 import OverlaySurface from './OverlaySurface';
+import { reset } from '../layers/layerStore';
+import { expectRootPath, mountWithLayerRoot } from '../layers/testUtils';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
 import { useOverlayHostStore } from '../store/overlayHostStore';
@@ -87,6 +89,7 @@ function setHost(): HTMLElement {
 }
 
 beforeEach(() => {
+  reset();
   act(() => {
     useAirspaceStore.getState().clear();
     useOverlayHostStore.setState({ el: null, activeCount: 0 });
@@ -113,7 +116,7 @@ describe('OverlaySurface', () => {
     const host = setHost();
     setDockPresent(true);
     await mount(
-      <OverlaySurface mode="column" z="z-50" className="bg-black/40">
+      <OverlaySurface mode="column" z="z-50">
         <div>card</div>
       </OverlaySurface>,
     );
@@ -192,14 +195,14 @@ describe('OverlaySurface', () => {
     setDockPresent(false);
     let clicked = 0;
     await mount(
-      <OverlaySurface mode="window" z="z-[60]" className="bg-black/50" onClick={() => (clicked += 1)}>
+      <OverlaySurface mode="window" z="z-[60]" className="modal-backdrop" onClick={() => (clicked += 1)}>
         <div>dialog</div>
       </OverlaySurface>,
     );
     const overlay = document.querySelector('body > div.fixed.inset-0') as HTMLElement;
     expect(overlay).not.toBeNull();
     expect(overlay.className).toContain('z-[60]');
-    expect(overlay.className).toContain('bg-black/50');
+    expect(overlay.className).toContain('modal-backdrop');
     act(() => overlay.click());
     expect(clicked).toBe(1);
   });
@@ -221,5 +224,40 @@ describe('OverlaySurface', () => {
     await act(async () => root.unmount());
     expect(useOverlayHostStore.getState().activeCount).toBe(0);
     expect(useAirspaceStore.getState().reasons.size).toBe(0);
+  });
+
+  it('root 路径（window）：portal 到 window root、data-layer-* 齐备、内联 zIndex', async () => {
+    const h = await mountWithLayerRoot(
+      'window',
+      <OverlaySurface mode="window" z="z-50" source="test.rootWindow">
+        <div>dialog</div>
+      </OverlaySurface>,
+    );
+    const surface = document.body.querySelector('[data-layer-source="test.rootWindow"]') as HTMLElement;
+    expectRootPath(surface, h.rootEl);
+    expect(surface.dataset.layerScope).toBe('window');
+    expect(surface.dataset.layerPriority).toBe('50');
+    expect(surface.style.zIndex).toBe(
+      String(50 * 100000 + Number(surface.dataset.layerSeq)),
+    );
+    expect(useAirspaceStore.getState().reasons.size).toBe(1);
+    await h.unmount();
+  });
+
+  it('root 路径（column）：父 C 下 portal 到 column root、z-50 高于 z-40、不登记 reason', async () => {
+    const h = await mountWithLayerRoot(
+      'column',
+      <OverlaySurface mode="column" z="z-50" source="test.rootColumn">
+        <div>card</div>
+      </OverlaySurface>,
+      'column',
+    );
+    const surface = h.container.querySelector('[data-layer-source="test.rootColumn"]') as HTMLElement;
+    expectRootPath(surface, h.rootEl);
+    expect(surface.dataset.layerScope).toBe('column');
+    expect(surface.dataset.layerPriority).toBe('50');
+    expect(Number(surface.style.zIndex)).toBeGreaterThan(40 * 100000);
+    expect(useAirspaceStore.getState().reasons.size).toBe(0);
+    await h.unmount();
   });
 });

@@ -75,4 +75,13 @@ describe('FolderBrowserModal 起始位置（缺省起点 / 显式回根层）', 
 
     expect(fsBrowse).toHaveBeenLastCalledWith('');
   });
+
+  it('遮罩层采用自适应毛玻璃 modal-backdrop 且不含 bg-black/ 硬编码深色', async () => {
+    await mount();
+
+    const overlay = document.body.querySelector('.fixed.inset-0');
+    expect(overlay).not.toBeNull();
+    expect(overlay?.className).toContain('modal-backdrop');
+    expect(overlay?.className).not.toContain('bg-black/');
+  });
 });

@@ -8,10 +8,10 @@
 | ID | 症状 | 次数 | 域 | 修复模式 |
 |---|---|---|---|---|
 | BP-ENG-004 | 工作流卡聚合用量把累计快照逐拍累加，卡头按结算顺序膨胀 | 15 | engine | 聚合行取成员累计快照只增不减（`Math.max`），时长才增量 |
+| BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 5 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 |
 | BP-ENG-005 | 版本缓存作废后在途探测迟到写回，升级后仍显示「未安装」 | 2 | engine | 作废代数 + 在途结果不写回（`cliVersionProbe` / `engineConfigs`） |
 | BP-ENG-001 | 合成 toolCallId 用局部计数器/墙钟，跨适配器代并进历史旧卡 | 1 | engine | 一律 `toolCard.syntheticCardId(randomUUID)` |
-| BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` |
 
 ## 活跃模式
 
@@ -37,6 +37,7 @@
 | BP-UI-002 | 文件选择器 accept 用扩展名 token，`.ts`→video/mp2t 触发 Android 相册 | 1 | ui | accept 只列 MIME（共享表 + `text/*` 兜底），禁扩展名 token | ✅ 单测锚点 | 2026-10-22 |
 | BP-UI-003 | 手势结束宽限期误伤点击展开，贴底内容被顶出视口再上浮闪动 | 1 | ui | 手势层区分 tap/drag，点按同步释放触摸态并补齐流式漂移，由容器 RO 同帧钉底 | ✅ 单测锚点 | 2026-10-26 |
 | BP-UI-004 | 目录/清单未就绪时按空集回写配置，已存值被静默抹掉 | 1 | ui | 目录不可用时原样保留已存值，只有就绪才做有效性收敛 | ✅ 单测锚点 | 2026-10-26 |
+| BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 5 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 | ✅ 静态守卫 | 2026-10-24 |
 
 ## 归档
 
