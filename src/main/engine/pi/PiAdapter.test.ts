@@ -8,9 +8,16 @@
  *   · pending 请求在进程退出/dispose 时全部兑现（不靠重启清账）。
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+
+// 图片内联依赖 Electron `nativeImage`（单测环境没有）：按路径桩掉，用于
+// 「混合附件逐项注记」的回归（gif 内联、pdf 走路径注记）。
+vi.mock('../imageCap', () => ({
+  readInlineImageCapped: (p: string) =>
+    p.endsWith('.gif') ? { mediaType: 'image/gif', data: 'R0lGOD' } : undefined,
+}));
 
 import { PiAdapter, type PiAdapterOptions } from './PiAdapter';
 import { FakePiChannel, PI_TEST_MODELS } from './fixtures/fakeChannel';
@@ -354,7 +361,9 @@ describe('PiAdapter · 工具卡', () => {
     const h = makeAdapter();
     await h.adapter.start();
     h.events.length = 0;
-    h.channel.emit({ type: 'turn_start' });
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
     h.channel.emit({
       type: 'tool_execution_start',
       toolCallId: 'call-2',
@@ -365,36 +374,41 @@ describe('PiAdapter · 工具卡', () => {
     expect(card?.toolKind).toBe('edit');
     expect(card?.locations).toEqual(['src/a.ts']);
     expect(card?.content?.diff).toMatchObject({ path: 'src/a.ts', oldText: 'a', newText: 'b' });
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
   });
 });
 
 describe('PiAdapter · steer 与扩展 UI', () => {
-  it('steer：无在途回合返回 false；在途时按 disposition 受理', async () => {
+  it('steer：无在途回合返回 false；在途时按 disposition 受理（不伪造确认）', async () => {
     const h = makeAdapter();
     await h.adapter.start();
+    // 诚实降级：1.4.0 的 steer 不回声 per-message id → 不打 steerConfirmable。
+    expect((h.adapter as unknown as { steerConfirmable?: boolean }).steerConfirmable).toBeUndefined();
     expect(await h.adapter.steer('later')).toBe(false);
     const done = h.adapter.prompt('hi');
     await Promise.resolve();
     h.channel.emit({ type: 'agent_start' });
     expect(await h.adapter.steer('change direction', undefined, 'm-1')).toBe(true);
     expect(h.channel.last('steer')).toMatchObject({ type: 'steer', message: 'change direction' });
-    // 真正消费 = 该文本以用户消息进入会话 → 延迟回显。
-    h.channel.emit({ type: 'message_start', message: { role: 'user', content: 'change direction' } });
-    h.channel.emit({ type: 'message_end', message: { role: 'user', content: 'change direction' } });
-    expect(of(h.events, 'steer.confirmed')).toEqual([{ type: 'steer.confirmed', turnId: 1, messageId: 'm-1' }]);
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done;
   });
 
-  it('queue_update：已受理但被引擎丢弃的 steer 发 steer.cancelled（不假报已消费）', async () => {
+  it('★ 官方队列顺序（queue_update → message_start）不产生任何 steer 确认/取消事件', async () => {
     const h = makeAdapter();
     await h.adapter.start();
     const done = h.adapter.prompt('hi');
     await Promise.resolve();
     h.channel.emit({ type: 'agent_start' });
     await h.adapter.steer('queued one', undefined, 'm-2');
+    // 官方 core/agent-session.ts：message_start 之前就移出 steering 队列并发 queue_update。
     h.channel.emit({ type: 'queue_update', steering: [], followUp: [] });
-    expect(of(h.events, 'steer.cancelled')).toEqual([{ type: 'steer.cancelled', messageId: 'm-2', reason: 'engine' }]);
+    h.channel.emit({ type: 'message_start', message: { role: 'user', content: 'queued one' } });
+    h.channel.emit({ type: 'message_end', message: { role: 'user', content: 'queued one' } });
+    // 文本匹配会在这里误判「已消费」或「被丢弃」—— 本端两者都不发（契约 446）。
+    expect(of(h.events, 'steer.confirmed')).toEqual([]);
+    expect(of(h.events, 'steer.cancelled')).toEqual([]);
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done;
   });
@@ -452,24 +466,25 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
   it('fork：clone → 取新路径 → switch_session 切回源（源进程不被切走）', async () => {
     const h = makeAdapter();
     await h.adapter.start();
-    // start() 的 get_state 已用默认应答；此后 fork 的 get_state 必须给出 clone 路径。
+    // 有状态假引擎：clone 把当前会话切到 clone，switch_session 切回目标；
+    // get_state.sessionFile 是唯一权威读数（fork 每个出口都核实）。
+    const sourcePath = '/tmp/pi-sessions/-work/sess-1.jsonl';
+    const clonePath = '/tmp/pi-sessions/-work/sess-clone.jsonl';
+    let current = sourcePath;
     const original = h.channel.request.bind(h.channel);
     h.channel.request = (cmd, opts) => {
       if (cmd.type === 'get_state') {
-        return Promise.resolve({
-          type: 'response',
-          command: 'get_state',
-          success: true,
-          data: { sessionId: 'x', sessionFile: '/tmp/pi-sessions/-work/sess-clone.jsonl' },
-        });
+        return Promise.resolve({ type: 'response', command: 'get_state', success: true, data: { sessionId: 'x', sessionFile: current } });
       }
+      if (cmd.type === 'clone') current = clonePath;
+      if (cmd.type === 'switch_session') current = String(cmd.sessionPath);
       return original(cmd, opts);
     };
     const fork = await h.adapter.fork();
-    expect(fork).toEqual({ engineSessionId: '/tmp/pi-sessions/-work/sess-clone.jsonl' });
-    expect(h.channel.last('switch_session')).toMatchObject({ sessionPath: '/tmp/pi-sessions/-work/sess-1.jsonl' });
-    // 适配器仍锚在源会话。
-    expect(h.channel.last('get_state')).toBeDefined();
+    expect(fork).toEqual({ engineSessionId: clonePath });
+    expect(h.channel.last('switch_session')).toMatchObject({ sessionPath: sourcePath });
+    // 权威核实：返回后进程确实在源会话（适配器锚点未漂移）。
+    expect(current).toBe(sourcePath);
   });
 
   it('compact：以 background/compact 回合收尾并计入压缩调用用量', async () => {
@@ -555,5 +570,251 @@ describe('PiAdapter · 协议漂移留痕', () => {
   it('PI_TEST_MODELS 覆盖 max 映射与非 reasoning 模型（夹具自检）', () => {
     expect(PI_TEST_MODELS[0]?.thinkingLevelMap?.max).toBe('max');
     expect(PI_TEST_MODELS[2]?.reasoning).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------- R1 回归
+
+describe('PiAdapter · R1 回归（官方帧序）', () => {
+  it('★ 自动重试成功：清掉历史错误，最终按 end_turn 收尾且不发 529 error', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    // 第一次尝试失败（529）：message_end stopReason=error + agent_end{willRetry}
+    h.channel.emit({
+      type: 'message_end',
+      message: { ...assistantMessage({ text: '' }), stopReason: 'error', errorMessage: '529 overloaded', rawStopReason: 'error' },
+    });
+    h.channel.emit({ type: 'agent_end', messages: [], willRetry: true });
+    h.channel.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 10, errorMessage: '529 overloaded' });
+    // 重试成功：新的 assistant 响应覆盖历史错误。
+    h.channel.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    h.channel.emit({ type: 'message_end', message: assistantMessage({ text: 'ok', usage: { input: 5, output: 1 } }) });
+    h.channel.emit({ type: 'auto_retry_end', success: true, attempt: 2 });
+    h.channel.emit({ type: 'agent_end', messages: [], willRetry: false });
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'turn.ended')[0]?.stopReason).toBe('end_turn');
+    expect(of(h.events, 'error')).toEqual([]);
+    expect(of(h.events, 'turn.retry.recovered')).toHaveLength(1);
+  });
+
+  it('★ fork：switch_session 失败时如实跟随 clone（返回 null + 改锚点），绝不假装源已恢复', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const sourcePath = '/tmp/pi-sessions/-work/sess-1.jsonl';
+    const clonePath = '/tmp/pi-sessions/-work/sess-clone.jsonl';
+    let current = sourcePath;
+    const original = h.channel.request.bind(h.channel);
+    h.channel.request = (cmd, opts) => {
+      if (cmd.type === 'get_state') {
+        return Promise.resolve({ type: 'response', command: 'get_state', success: true, data: { sessionId: 'x', sessionFile: current } });
+      }
+      if (cmd.type === 'clone') {
+        current = clonePath;
+        return Promise.resolve({ type: 'response', command: 'clone', success: true, data: { cancelled: false } });
+      }
+      if (cmd.type === 'switch_session') {
+        return Promise.resolve({ type: 'response', command: 'switch_session', success: false, error: 'refused' });
+      }
+      return original(cmd, opts);
+    };
+    expect(await h.adapter.fork()).toBeNull();
+    // 进程真的停在 clone 上：适配器锚点跟随现实（session.meta 同步）。
+    expect(of(h.events, 'session.meta').at(-1)?.patch).toMatchObject({ engineSessionId: clonePath });
+  });
+
+  it('★ fork：clone 后拿不到新路径 → 切回源并核实（返回 null，锚点不变）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    const sourcePath = '/tmp/pi-sessions/-work/sess-1.jsonl';
+    let current = sourcePath;
+    let getStateCalls = 0;
+    const original = h.channel.request.bind(h.channel);
+    h.channel.request = (cmd, opts) => {
+      if (cmd.type === 'get_state') {
+        getStateCalls += 1;
+        if (getStateCalls === 1) {
+          // start() 的首次读数（此时 override 还没装，不会走到这里）
+          return original(cmd, opts);
+        }
+        // clone 后第一次读失败（拿不到新路径），切回源后再读成功。
+        if (getStateCalls === 2) return Promise.reject(new Error('state unavailable'));
+        return Promise.resolve({ type: 'response', command: 'get_state', success: true, data: { sessionId: 'x', sessionFile: current } });
+      }
+      if (cmd.type === 'clone') {
+        current = '/tmp/pi-sessions/-work/sess-clone.jsonl';
+        return Promise.resolve({ type: 'response', command: 'clone', success: true, data: { cancelled: false } });
+      }
+      if (cmd.type === 'switch_session') {
+        current = String(cmd.sessionPath);
+        return Promise.resolve({ type: 'response', command: 'switch_session', success: true, data: { cancelled: false } });
+      }
+      return original(cmd, opts);
+    };
+    expect(await h.adapter.fork()).toBeNull();
+    expect(current).toBe(sourcePath);
+  });
+
+  it('★ 混合附件逐项注记：[pdf, gif] → gif 内联、pdf 出现在路径注记（不按数量切片）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    const done = h.adapter.prompt('see files', ['/work/report.pdf', '/work/sample.gif']);
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    const sent = h.channel.last('prompt') as unknown as { message: string; images?: unknown[] };
+    expect(sent.images).toHaveLength(1);
+    expect(sent.message).toContain('/work/report.pdf');
+    expect(sent.message).not.toContain('/work/sample.gif');
+  });
+
+  it('★ 看门狗：扩展 UI 出卡 pause，作答最后一张卡后 resume', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    const wd = (h.adapter as unknown as { turnWatchdog: { paused: boolean } }).turnWatchdog;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-a', method: 'select', title: 'Pick', options: ['A', 'B'] });
+    expect(wd.paused).toBe(true);
+    h.adapter.answerPermission('ui-a', 'A');
+    expect(wd.paused).toBe(false);
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+  });
+
+  it('★ 看门狗：auto_retry_start 只暂停延迟窗，到点恢复（重试 attempt 仍有超时保护）', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter({ turnTimeoutMin: 30 });
+      await h.adapter.start();
+      const wd = (h.adapter as unknown as { turnWatchdog: { paused: boolean } }).turnWatchdog;
+      const done = h.adapter.prompt('hi');
+      await Promise.resolve();
+      h.channel.emit({ type: 'agent_start' });
+      h.channel.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: '529' });
+      expect(wd.paused).toBe(true);
+      vi.advanceTimersByTime(1300);
+      expect(wd.paused).toBe(false);
+      h.channel.emit({ type: 'agent_settled', aborted: false });
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 看门狗强杀：真正终止进程（closed/engine-exited）且旧代迟到帧被丢弃', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    (h.adapter as unknown as { onWatchdogKill: () => void }).onWatchdogKill();
+    await done;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(of(h.events, 'turn.ended')[0]?.stopReason).toBe('error');
+    expect(of(h.events, 'session.status').at(-1)).toMatchObject({ status: 'closed', detail: 'engine-exited' });
+    expect(h.channel.exited).toBe(true);
+    // 旧进程的迟到正文不得写进任何回合。
+    h.channel.emit({ type: 'message_update', usage: { input: 1, output: 1 }, assistantMessageEvent: { type: 'text_delta', delta: 'late' } });
+    expect(of(h.events, 'text.delta')).toEqual([]);
+  });
+
+  it('★ setMode / setPlanMode：不支持的档显式失败，modes.update 只报真实值域', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    await expect(h.adapter.setMode('auto')).rejects.toThrow(/没有权限模式/);
+    await expect(h.adapter.setMode('yolo')).rejects.toThrow(/没有权限模式/);
+    await h.adapter.setMode('default');
+    await expect(h.adapter.setPlanMode(true)).rejects.toThrow(/没有计划模式/);
+    await h.adapter.setPlanMode(false);
+    const modes = of(h.events, 'modes.update');
+    expect(modes.length).toBeGreaterThan(0);
+    expect(modes.at(-1)).toMatchObject({ current: 'default', available: ['default'], planMode: false });
+  });
+
+  it('★ set_thinking_level 被拒：不谎报生效（notice + 档位不变）', async () => {
+    const h = makeAdapter(
+      {},
+      new FakePiChannel((cmd) => (cmd.type === 'set_thinking_level' ? { success: false, error: 'unsupported level' } : undefined)),
+    );
+    await h.adapter.start();
+    const notices = of(h.events, 'system.notice').filter((n) => n.text.includes('思考档未生效'));
+    expect(notices).toHaveLength(1);
+    expect(of(h.events, 'thinking.update').at(-1)?.current).toBe('off');
+  });
+
+  it('★ repairStream：权威全文不以已见为前缀时不拼接（abc + xyz123 ≠ abc123）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    h.channel.emit({ type: 'message_update', usage: { input: 1, output: 1 }, assistantMessageEvent: { type: 'text_delta', delta: 'abc' } });
+    h.channel.emit({ type: 'message_update', usage: { input: 1, output: 2 }, assistantMessageEvent: { type: 'text_end', content: 'xyz123' } });
+    expect(of(h.events, 'text.delta').map((e) => e.text)).toEqual(['abc']);
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+  });
+
+  it('★ Windows PATH 形态：resolveSpawn 的 shell 透传到传输层', async () => {
+    const h = makeAdapter({ resolveSpawn: (args) => ({ command: 'pi', args, shell: true }) });
+    await h.adapter.start();
+    expect(h.channel.transportOptions?.shell).toBe(true);
+  });
+
+  it('★ 工具进度正文不在数据层截断（契约 225）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    const big = 'x'.repeat(9_000);
+    h.channel.emit({ type: 'tool_execution_start', toolCallId: 'c-big', toolName: 'bash', args: { command: 'cat big' } });
+    h.channel.emit({ type: 'tool_execution_update', toolCallId: 'c-big', toolName: 'bash', args: {}, partialResult: { content: [{ type: 'text', text: big }] } });
+    const progress = of(h.events, 'tool.upsert').filter((c) => c.toolCallId === 'c-big').at(-1);
+    expect(progress?.content?.text).toHaveLength(9_000);
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+  });
+
+  it('★ 扩展 UI 原生形态：input.placeholder / editor.prefill 随提问卡下行', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-in', method: 'input', title: 'Name?', placeholder: 'type here' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-ed', method: 'editor', title: 'Edit', prefill: 'Line 1' });
+    const reqs = of(h.events, 'permission.request');
+    expect(reqs[0]).toMatchObject({ requestId: 'ui-in', placeholder: 'type here' });
+    expect(reqs[1]).toMatchObject({ requestId: 'ui-ed', prefill: 'Line 1' });
+    await h.adapter.dispose();
+  });
+
+  it('★ cancel 被引擎拒绝：如实报错并终止进程（不假装已停止）', async () => {
+    const h = makeAdapter(
+      {},
+      new FakePiChannel((cmd) => (cmd.type === 'abort' ? { success: false, error: 'cannot abort' } : undefined)),
+    );
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    await h.adapter.cancel();
+    await done;
+    expect(of(h.events, 'error').at(-1)?.code).toBe('pi-abort-rejected');
+    expect(of(h.events, 'turn.ended')[0]?.stopReason).toBe('cancelled');
+    expect(h.channel.exited).toBe(true);
   });
 });

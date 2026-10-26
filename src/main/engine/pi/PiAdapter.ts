@@ -78,9 +78,7 @@ import {
   type PiMcpServerSpec,
 } from './resolvePi';
 
-/** 卡片标题/工具进度文本的显示上限（**只用于工具卡**；数据层不截断）。 */
-const TOOL_PROGRESS_CHARS = 8_000;
-/** 工具进度帧最小间隔（同一 toolCallId）。 */
+/** 工具进度帧最小间隔（同一 toolCallId）。**只限频率、不截断数据**（契约 225）。 */
 const TOOL_PROGRESS_MIN_INTERVAL_MS = 200;
 
 export interface PiAdapterOptions {
@@ -113,8 +111,9 @@ export interface PiAdapterOptions {
   createChannel?: (options: PiTransportOptions) => PiChannel;
   /** 测试注入：版本探测（默认走 `probePiVersion`，会 spawn `pi --version`）。 */
   probeVersion?: (cliPath?: string) => string | undefined;
-  /** 测试注入：CLI 解析（默认 `resolvePiCli`，会读文件系统与系统 Node）。 */
-  resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[] };
+  /** 测试注入：CLI 解析（默认 `resolvePiCli`，会读文件系统与系统 Node）。
+   *  `shell` 必须透传（Windows 的 PATH 形态是 `pi.cmd`，不经 shell 起不来）。 */
+  resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[]; shell?: boolean };
 }
 
 /** 本端对 Pi 的会话级思考档台账（`thinking.update` 的 `model` 字段用同一 slug）。 */
@@ -137,8 +136,6 @@ export class PiAdapter implements EngineAdapter {
   private catalog: PiModel[] = [];
   private thinkingLevel: PiThinkingLevel = 'off';
   private thinkingLevels: PiThinkingLevel[] = ['off'];
-  private mode: PermissionMode;
-  private planMode: boolean;
   private contextMax = 0;
   private contextUsed = 0;
   private sessionCostUsd = 0;
@@ -157,24 +154,20 @@ export class PiAdapter implements EngineAdapter {
   private streamThinking = '';
   private streamUsage: ReturnType<typeof bucketsToBreakdown> | undefined;
   private readonly pendingUi = new Map<string, PiPendingUi>();
-  /** 已受理、尚未被引擎消费的 steer（messageId → 文本）。用于 `steer.confirmed`：
-   *  Pi 没有「按 id 确认消费」的事件，但被消费的 steer 会以**用户消息**进入会话，
-   *  且 `queue_update` 的 steering 队列同步缩短 —— 两者合起来可判定。 */
-  private readonly pendingSteer = new Map<string, { messageId: string; text: string }>();
   private readonly turnWatchdog: TurnWatchdog;
+  /** 自动重试的「延迟期暂停」定时器：官方 `auto_retry_end` 只在重试**结束**后到达，
+   *  只靠它恢复会让真正的重试 attempt 全程无超时保护 —— 故按 `auto_retry_start.delayMs`
+   *  定时恢复（见 handleEvent）。 */
+  private retryResumeTimer: ReturnType<typeof setTimeout> | undefined;
   /** 首次命令目录拉取的落地信号（契约 203；失败也 resolve，消费方自带上限）。 */
   readonly commandsReady: Promise<void>;
   private markCommandsReady: (() => void) | undefined;
-  /** `steerConfirmable`：本端确会发 `steer.confirmed`（真正消费时才回显）。 */
-  readonly steerConfirmable = true;
   /** 无原生撤回通道（`clear_queue` 是整队清空，不能按 id 撤单条）。 */
   private readonly modelSlugOf = (model: PiModel | undefined): string => piModelSlug(model);
 
   constructor(opts: PiAdapterOptions, emit: EngineEventSink) {
     this.opts = opts;
     this.emit = emit;
-    this.mode = opts.permissionMode;
-    this.planMode = !!opts.planMode;
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin,
       (min) => this.onWatchdogFire(min),
@@ -256,6 +249,8 @@ export class PiAdapter implements EngineAdapter {
     this.channel = create({
       command: spec.command,
       args: spec.args,
+      // Windows PATH 形态（pi.cmd）必须经 shell 启动；npm 形态是 node + cli.js，shell 关。
+      shell: spec.shell === true,
       cwd: this.opts.cwd,
       env,
       onFrame: (frame) => this.handleFrame(frame),
@@ -316,7 +311,7 @@ export class PiAdapter implements EngineAdapter {
       await this.setThinkingLevel(clampPiThinkingLevel(this.model, effort)).catch(() => undefined);
     }
     const images = this.collectImages(attachments);
-    const noteText = this.attachmentNotes(attachments, images.count);
+    const noteText = this.attachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
     this.startTurn(false);
     let response;
@@ -354,13 +349,28 @@ export class PiAdapter implements EngineAdapter {
     try {
       // `abort` 的响应在会话真正 idle 后才回（官方语义）；`agent_settled{aborted}`
       // 与之同批到达，故这里不额外等。
-      await channel.request({ type: 'abort' }, { timeoutMs: 60_000 });
+      const res = await channel.request({ type: 'abort' }, { timeoutMs: 60_000 });
+      if (!res.success) {
+        // 引擎明确拒绝中止：**不能假装停了**。如实报错并终止进程（停止是用户
+        // 的硬意图；继续跑且无 UI 信号比杀进程更糟）。
+        compatAudit.record('pi', 'rejected-method', 'abort rejected', res.error);
+        this.emit({
+          type: 'error',
+          turnId: this.turnId,
+          source: 'engine',
+          message: L(`Pi 拒绝了中止请求（${res.error ?? 'unknown'}），已终止引擎进程`, `Pi rejected the abort (${res.error ?? 'unknown'}); the engine process was terminated`),
+          code: 'pi-abort-rejected',
+        });
+        this.finishTurn('cancelled');
+        await this.terminate();
+      }
     } catch (err) {
       compatAudit.record('pi', 'protocol-mismatch', 'abort-failed', {
         message: err instanceof Error ? err.message : String(err),
       });
-      // 传输层失败 = 进程可能已死：按回合失败收尾，避免 UI 永久 running。
+      // 传输层失败 = 进程可能已死：按回合失败收尾，并终止残留进程。
       this.failTurn(err instanceof Error ? err : new Error(String(err)));
+      await this.terminate();
     }
   }
 
@@ -380,16 +390,28 @@ export class PiAdapter implements EngineAdapter {
     await this.applyModel(modelId);
   }
 
-  /** Pi 核心**没有权限面**（无逐工具审批、无沙盒档位）。这里只记本地档位并投影
-   *  `modes.update`（UI 的权限选择器仍在，实际约束靠 pi 自身；不伪造审批事件）。 */
+  /** Pi 核心**没有权限面**（无逐工具审批、无沙箱档位）。
+   *
+   *  **不伪造生效**：只接受中性档 `default`；`auto`/`yolo` 显式拒绝（调用方拿到
+   *  真实错误，而不是本地布尔 + `modes.update` 谎报「已自动放行」）。`modes.update`
+   *  的值域恒为 `['default']`，UI 据此不会渲染出假的权限选择。 */
   async setMode(mode: PermissionMode): Promise<void> {
-    this.mode = mode;
+    if (mode !== 'default') {
+      throw new Error(
+        L(
+          `Pi 核心没有权限模式（无逐工具审批/沙箱档位），只支持 default；收到 ${mode}`,
+          `Pi has no permission modes (no per-tool approvals or sandbox levels); only "default" is supported (got ${mode})`,
+        ),
+      );
+    }
     this.emitModes();
   }
 
-  /** Pi 无原生 Plan 模式（核心无 plan 通道）。保留本地位只为 UI 一致。 */
+  /** Pi 无原生 Plan 模式（核心无 plan 通道）：请求 true 显式失败，绝不本地记 true。 */
   async setPlanMode(active: boolean): Promise<void> {
-    this.planMode = active;
+    if (active) {
+      throw new Error(L('Pi 核心没有计划模式（无 plan 通道）', 'Pi has no plan mode (no plan channel)'));
+    }
     this.emitModes();
   }
 
@@ -408,7 +430,7 @@ export class PiAdapter implements EngineAdapter {
       return;
     }
     this.pendingUi.delete(requestId);
-    const noteText = typeof note === 'string' ? note.trim() : '';
+    const noteText = note?.trim() ?? '';
     const option = Array.isArray(optionId) ? optionId[0] : optionId;
     let response: PiExtensionUIResponse;
     if (pending.method === 'confirm') {
@@ -425,11 +447,25 @@ export class PiAdapter implements EngineAdapter {
     }
     this.requireChannel().write(response);
     this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText || undefined });
-    if (this.turnActive) this.emit({ type: 'session.status', status: 'running' });
+    if (this.turnActive) {
+      this.emit({ type: 'session.status', status: 'running' });
+      // 最后一张提问卡结算后恢复看门狗（出卡时 pause 过；漏 resume 会永久停表，
+      // 用户在作答后卡住的回合再也没有超时保护）。
+      if (this.pendingUi.size === 0) {
+        this.turnWatchdog.resume();
+        this.turnWatchdog.feed();
+      }
+    }
   }
 
   /** 原生分叉（sidechat）：Pi 的 `clone` 把**当前进程**切到新会话，故这里
    *  「clone → 取新路径 → switch_session 切回源」两步完成，源会话进程不受影响。
+   *
+   *  **每个失败出口都必须权威核实源会话**（`get_state.sessionFile === sourcePath`）：
+   *  clone 成功后进程已经停在新会话上，任何一条提前 return 而不切回都会让本适配器
+   *  声称的会话与实际进程分叉（后续 prompt 写进分支）。切不回时**如实跟随现实**
+   *  （改锚点 + `session.meta`），绝不假装源已恢复。
+   *
    *  返回新会话文件路径（分支适配器用 `--session <path>` 续接）。 */
   async fork(): Promise<{ engineSessionId: string } | null> {
     const channel = this.requireChannel();
@@ -443,19 +479,27 @@ export class PiAdapter implements EngineAdapter {
         return null;
       }
       const data = res.data as { cancelled?: boolean } | undefined;
+      // 扩展取消了 clone：官方 `runtimeHost.fork` 在 cancelled 时不 rebind，进程仍在
+      // 源会话（无需回切；`get_state` 核实由后续分支负责）。
       if (data?.cancelled) return null;
-      const state = await this.getState();
-      const clonePath = typeof state.sessionFile === 'string' ? state.sessionFile : undefined;
-      if (!clonePath || clonePath === sourcePath) return null;
-      try {
-        await channel.request({ type: 'switch_session', sessionPath: sourcePath }, { timeoutMs: 60_000 });
-      } catch (err) {
+      const clonePath = await this.currentSessionFile();
+      if (!clonePath || clonePath === sourcePath) {
+        // 拿不到新路径（或 clone 未生效）：进程可能已在别处 —— 一律核实回源。
+        await this.restoreSourceSession(sourcePath);
+        return null;
+      }
+      if (!(await this.switchToSession(sourcePath))) {
         // 切不回去：进程**真的**停在新会话上 —— 如实跟随现实（改本适配器锚点），
         // 而不是继续声称自己在源会话（那会把后续回合写进分支）。
-        log.error('engine.pi', 'switch back after clone failed — following the clone', { sourcePath, clonePath }, err instanceof Error ? err : undefined);
-        this.sessionFile = clonePath;
-        this.engineSessionId = clonePath;
-        this.emit({ type: 'session.meta', patch: { engineSessionId: clonePath } });
+        log.error('engine.pi', 'switch back after clone failed — following the clone', { sourcePath, clonePath });
+        this.adoptSession(clonePath);
+        return null;
+      }
+      const verified = await this.currentSessionFile();
+      if (verified !== sourcePath) {
+        // switch_session 回执成功但 `get_state` 说不在源：以权威读数为准。
+        compatAudit.record('pi', 'protocol-mismatch', 'fork-source-mismatch', { sourcePath, verified });
+        this.adoptSession(verified ?? clonePath);
         return null;
       }
       return { engineSessionId: clonePath };
@@ -463,8 +507,56 @@ export class PiAdapter implements EngineAdapter {
       compatAudit.record('pi', 'protocol-mismatch', 'fork failed', {
         message: err instanceof Error ? err.message : String(err),
       });
+      await this.restoreSourceSession(sourcePath);
       return null;
     }
+  }
+
+  /** 权威读取当前会话文件（`get_state.sessionFile`）。失败返回 undefined（不猜）。 */
+  private async currentSessionFile(): Promise<string | undefined> {
+    try {
+      const state = await this.getState();
+      return typeof state.sessionFile === 'string' && state.sessionFile ? state.sessionFile : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** `switch_session` → 回执成功且未被扩展取消。 */
+  private async switchToSession(sessionPath: string): Promise<boolean> {
+    try {
+      const res = await this.requireChannel().request({ type: 'switch_session', sessionPath }, { timeoutMs: 60_000 });
+      if (!res.success) {
+        compatAudit.record('pi', 'rejected-method', 'switch_session rejected', res.error);
+        return false;
+      }
+      return (res.data as { cancelled?: boolean } | undefined)?.cancelled !== true;
+    } catch (err) {
+      compatAudit.record('pi', 'protocol-mismatch', 'switch_session failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  /** 尽力把进程切回源并核实；失败时按权威读数如实跟随（见 `adoptSession`）。 */
+  private async restoreSourceSession(sourcePath: string): Promise<boolean> {
+    if (await this.switchToSession(sourcePath)) {
+      if ((await this.currentSessionFile()) === sourcePath) return true;
+    }
+    const actual = await this.currentSessionFile();
+    if (actual && actual !== sourcePath) {
+      compatAudit.record('pi', 'protocol-mismatch', 'fork-source-not-restored', { sourcePath, actual });
+      this.adoptSession(actual);
+    }
+    return false;
+  }
+
+  /** 本适配器的会话锚点跟随实际进程（fork 失败且无法回源时的唯一诚实出口）。 */
+  private adoptSession(path: string): void {
+    this.sessionFile = path;
+    this.engineSessionId = path;
+    this.emit({ type: 'session.meta', patch: { engineSessionId: path } });
   }
 
   /** 惰性分叉源（`fork()` 已实现，本方法只在 clone 被拒时作为兜底 —— 分支首启
@@ -526,19 +618,26 @@ export class PiAdapter implements EngineAdapter {
     await this.prompt(skillReadInstruction(path, args));
   }
 
-  /** 引导注入（Pi `steer`）：仅在有在途回合时可用；`disposition` 只表示
-   *  「已入队/已被处理器消费」，不保证一定被 LLM 消费 —— 真正的消费确认经
-   *  `queue_update` + 用户消息到达后发 `steer.confirmed`。
+  /** 引导注入（Pi `steer`）：仅在有在途回合时可用。
+   *
+   *  **不伪造 `steer.confirmed`**（契约 446）：1.4.0 的 steer 不回声任何 per-message
+   *  id，且官方在 `message_start` 之前就先把该文本移出队列并发 `queue_update`
+   *  （`core/agent-session.ts` 的 `_handleAgentEvent`）—— 文本匹配永远晚一拍，会把
+   *  「已消费」误判成「被丢弃」。故本适配器**不设** `steerConfirmable`：
+   *  SessionManager 在 steer 受理后立即回显（诚实降级，能力面 `steerAck` 登记为
+   *  emulated），不承诺「引擎已消费」。
    *
    *  **刻意不用 `follow_up`**：它是「等 agent 结束后再投递」的引擎侧排队，而
    *  CyberSlots 的发送队列（outbox）已经是回合结束派发的**唯一权威**。两套队列并存
    *  会让同一条排队消息被投递两次（客户端出队 + 引擎队列），故 Pi 侧的
-   *  follow_up 通道保留不用（不是「没有能力」，是不引入第二个队列真源）。 */
-  async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+   *  follow_up 通道保留不用（不是「没有能力」，是不引入第二个队列真源）。
+   *
+   *  `messageId` 仍接收（接口对齐），但**不参与任何确认判定**。 */
+  async steer(text: string, attachments?: string[], _messageId?: string): Promise<boolean> {
     const channel = this.channel;
     if (!channel || !this.turnActive) return false;
     const images = this.collectImages(attachments);
-    const noteText = this.attachmentNotes(attachments, images.count);
+    const noteText = this.attachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
     const res = await channel.request(
       { type: 'steer', message, ...(images.blocks.length ? { images: images.blocks } : {}) },
@@ -548,14 +647,7 @@ export class PiAdapter implements EngineAdapter {
       compatAudit.record('pi', 'rejected-method', 'steer rejected', res.error);
       return false;
     }
-    const disposition = (res.data as { disposition?: string } | undefined)?.disposition;
-    if (disposition === 'handled') {
-      // 已被输入处理器消费：立即回显（不会再以用户消息出现）。
-      if (messageId) this.emit({ type: 'steer.confirmed', turnId: this.turnId, messageId });
-      return true;
-    }
-    // 台账键 = messageId（同文本连发两条 steer 时不会互相覆盖）；缺 id 时退回文本。
-    if (messageId) this.pendingSteer.set(messageId, { messageId, text });
+    // `handled` / `queued` 都只代表「已受理」；消费确认在 Pi 侧没有可靠信号。
     return true;
   }
 
@@ -566,7 +658,7 @@ export class PiAdapter implements EngineAdapter {
     const channel = this.channel;
     this.channel = undefined;
     this.pendingUi.clear();
-    this.pendingSteer.clear();
+    this.clearRetryTimer();
     // 未完成回合的账必须收尾（红线 2：终态减记）。
     this.failTurn(new Error('pi adapter disposed'));
     if (channel) await channel.dispose();
@@ -675,8 +767,17 @@ export class PiAdapter implements EngineAdapter {
   private async setThinkingLevel(level: PiThinkingLevel): Promise<void> {
     const res = await this.requireChannel().request({ type: 'set_thinking_level', level }, { timeoutMs: 30_000 });
     if (!res.success) {
+      // 引擎明确拒绝：留痕 + 用户可见（不把「发出去」当「已生效」）；不更新本地档。
       compatAudit.record('pi', 'rejected-method', 'set_thinking_level rejected', res.error);
-      return;
+      this.emit({
+        type: 'system.notice',
+        turnId: this.turnId,
+        text: L(
+          `Pi 思考档未生效（${level}：${res.error ?? 'rejected'}），沿用引擎当前档`,
+          `Pi thinking level was not applied (${level}: ${res.error ?? 'rejected'}); the engine keeps its current level`,
+        ),
+      });
+      throw new Error(res.error ?? 'set_thinking_level rejected');
     }
     this.thinkingLevel = level;
     this.emitThinking();
@@ -772,6 +873,7 @@ export class PiAdapter implements EngineAdapter {
     this.turnDone = undefined;
     this.turnActive = false;
     this.turnWatchdog.disarm();
+    this.clearRetryTimer();
     const turnId = this.turnId;
     // 上下文水位只存不参与算术；出口前同步一次（与 dsh 同口径），否则 turn.ended
     // 的 usage 缺 contextUsed/contextMax（压缩卡片算不出百分比）。
@@ -845,14 +947,44 @@ export class PiAdapter implements EngineAdapter {
 
   private onWatchdogKill(): void {
     if (!this.turnActive) return;
-    // 强杀由 SessionManager 的适配器重建路径兜底；这里只把回合如实收尾。
+    // 强杀**必须真的终止旧进程**：只把回合标 error 会让旧进程继续输出，迟到帧
+    // 污染后续回合（SessionManager 的适配器重建不是必然路径）。terminate 会：
+    // ① 立即停收新帧（disposed）；② kill 整棵进程树；③ 发 closed/engine-exited，
+    // 让 SessionManager 丢弃死适配器、下次 prompt 走 resume 重建。
     this.turnError = { message: 'pi turn watchdog timeout', code: 'pi-watchdog', transient: true };
     this.finishTurn('error');
+    void this.terminate();
+  }
+
+  /** 终止旧进程并让上层丢弃本适配器（迟到的旧代帧由 `disposed` 闸门丢弃）。 */
+  private async terminate(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.turnWatchdog.disarm();
+    this.clearRetryTimer();
+    this.pendingUi.clear();
+    const channel = this.channel;
+    this.channel = undefined;
+    try {
+      await channel?.dispose();
+    } finally {
+      this.emit({ type: 'session.status', status: 'closed', detail: 'engine-exited' });
+    }
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryResumeTimer) {
+      clearTimeout(this.retryResumeTimer);
+      this.retryResumeTimer = undefined;
+    }
   }
 
   // ---------------------------------------------------------------- 事件投影
 
   private handleFrame(frame: PiFrame): void {
+    // 旧代隔离：terminate/dispose 之后到达的帧一律丢弃（进程树可能尚未死透，
+    // 迟到 delta/工具帧不得写进已结束或新回合）。
+    if (this.disposed) return;
     if (isPiResponse(frame)) {
       // 无主响应（无 id 的 parse 失败帧 / 迟到的已超时响应）：留痕不崩。
       compatAudit.record('pi', 'protocol-mismatch', `unsolicited-response:${frame.command}`, frame.error);
@@ -889,6 +1021,10 @@ export class PiAdapter implements EngineAdapter {
           isQuestion: true,
           title: req.title ?? req.method,
           body: req.message,
+          // 原生形态不丢：`input` 的占位提示与 `editor` 的预填正文随卡下行
+          //（渲染层提问卡的输入行据此显示/预填；缺省用客户端默认）。
+          ...(req.placeholder ? { placeholder: req.placeholder } : {}),
+          ...(req.prefill ? { prefill: req.prefill } : {}),
           options,
           origin: 'engine',
         });
@@ -938,12 +1074,15 @@ export class PiAdapter implements EngineAdapter {
       }
       case 'agent_settled': {
         const aborted = frame.aborted === true;
+        this.clearRetryTimer();
         if (!this.turnActive) return;
         const stop = this.turnCancelRequested || aborted ? 'cancelled' : this.turnError ? 'error' : this.spontaneous ? 'background' : 'end_turn';
         this.finishTurn(stop, this.spontaneous && stop === 'background' ? 'task' : undefined);
         return;
       }
       case 'turn_start':
+        // 重试 attempt 真正开始：恢复看门狗（见 message_start 同款理由）。
+        if (this.pendingUi.size === 0) this.turnWatchdog.resume();
         this.turnWatchdog.feed();
         return;
       case 'turn_end': {
@@ -958,6 +1097,12 @@ export class PiAdapter implements EngineAdapter {
       }
       case 'message_start': {
         const message = frame.message;
+        // 重试/压缩后的新响应开始 = 有真实进展：恢复看门狗（重试 attempt 期间
+        // 不能因为 auto_retry_start 的 pause 而全程无超时保护）。
+        if (this.pendingUi.size === 0) {
+          this.turnWatchdog.resume();
+          this.turnWatchdog.feed();
+        }
         if (isRecord(message) && message.role === 'assistant') {
           this.streamText = '';
           this.streamThinking = '';
@@ -1043,13 +1188,27 @@ export class PiAdapter implements EngineAdapter {
           nextAt: Date.now() + delayMs,
           message,
         });
+        // 只暂停**重试延迟窗**：官方 `auto_retry_end` 在重试真正跑完（成功/失败）
+        // 后才到，若一直 pause，重试 attempt 卡死时永远等不到超时保护。
+        this.clearRetryTimer();
         this.turnWatchdog.pause();
+        this.retryResumeTimer = setTimeout(() => {
+          this.retryResumeTimer = undefined;
+          if (this.disposed || !this.turnActive) return;
+          this.turnWatchdog.resume();
+          this.turnWatchdog.feed();
+        }, Math.max(0, delayMs) + 250);
+        this.retryResumeTimer.unref?.();
         return;
       }
       case 'auto_retry_end': {
         const success = frame.success === true;
         const attempt = typeof frame.attempt === 'number' ? frame.attempt : 1;
+        this.clearRetryTimer();
         if (success) {
+          // 重试成功 = 之前的失败已被恢复：清掉「最终错误」，否则回合仍按 error 收尾
+          // 且会把 529 的 error 事件发出去（用户看到「重试成功但红卡」）。
+          this.turnError = undefined;
           this.emit({ type: 'turn.retry.recovered', turnId: this.turnId, retryId: `pi-retry-${this.turnId}`, attempts: attempt });
         } else {
           const finalError = typeof frame.finalError === 'string' ? frame.finalError : undefined;
@@ -1092,6 +1251,8 @@ export class PiAdapter implements EngineAdapter {
   }
 
   private handleMessageUpdate(frame: PiEventFrame): void {
+    // 迟到帧隔离：回合已收尾（含看门狗强杀后的旧代帧）不得再写正文/用量。
+    if (!this.turnActive) return;
     const usage = frame.usage as PiUsage | undefined;
     const buckets = piUsageBuckets(usage);
     if (buckets) {
@@ -1131,20 +1292,22 @@ export class PiAdapter implements EngineAdapter {
     }
   }
 
-  /** 权威全文到达时补发缺口（漏收 delta / 顺序错乱时的自愈；只发后缀，不重发全文）。 */
+  /** 权威全文到达时补发缺口（漏收 delta 时的自愈；**只发确定的前缀后缀**）。
+   *
+   *  权威全文不以已见文本为前缀 = 两段内容对不上（乱序/丢帧/上游改语义）。此时
+   *  **绝不**按已见长度切一段后缀拼上去 —— `abc` + `xyz123` 会拼成 `abc123`
+   *  （错字且不可回溯）。只留痕并停止追加，以权威全文更新台账；渲染层在下一条
+   *  权威帧（`message_end`）拿到完整正文。 */
   private repairStream(kind: 'text' | 'thinking', authoritative: string): void {
     const seen = kind === 'text' ? this.streamText : this.streamThinking;
     if (authoritative === seen) return;
     if (!authoritative.startsWith(seen)) {
-      // 对不上前缀：不猜（乱序拼接会产出错字）；以权威全文为准，只补「权威比已见长」的尾巴。
-      if (authoritative.length > seen.length) {
-        const tail = authoritative.slice(seen.length);
-        if (kind === 'text') this.streamText = authoritative;
-        else this.streamThinking = authoritative;
-        this.emit({ type: kind === 'text' ? 'text.delta' : 'thinking.delta', turnId: this.turnId, text: tail });
-      } else {
-        compatAudit.record('pi', 'protocol-mismatch', `${kind}-end-not-prefix`, { seen: seen.length, authoritative: authoritative.length });
-      }
+      compatAudit.record('pi', 'protocol-mismatch', `${kind}-end-not-prefix`, {
+        seen: seen.length,
+        authoritative: authoritative.length,
+      });
+      if (kind === 'text') this.streamText = authoritative;
+      else this.streamThinking = authoritative;
       return;
     }
     const tail = authoritative.slice(seen.length);
@@ -1156,11 +1319,9 @@ export class PiAdapter implements EngineAdapter {
 
   private handleMessageEnd(message: unknown): void {
     if (!isRecord(message)) return;
+    // 迟到帧隔离：回合已结束（或适配器已换代）后到达的 message_end 不得再记账。
+    if (!this.turnActive) return;
     const role = message.role;
-    if (role === 'user') {
-      this.handleUserMessage(message);
-      return;
-    }
     if (role !== 'assistant') return;
     const usage = message.usage as PiUsage | undefined;
     const buckets = piUsageBuckets(usage);
@@ -1196,8 +1357,10 @@ export class PiAdapter implements EngineAdapter {
     if (stopReason === 'error') {
       const detail = typeof message.errorMessage === 'string' && message.errorMessage ? message.errorMessage : 'provider error';
       this.turnError = { message: detail, code: typeof message.rawStopReason === 'string' ? message.rawStopReason : undefined };
-    } else if (stopReason === 'aborted') {
-      this.turnCancelRequested = true;
+    } else {
+      // 成功（或中止）的响应**取代**之前的失败：自动重试成功后不得再按原错误收尾。
+      this.turnError = undefined;
+      if (stopReason === 'aborted') this.turnCancelRequested = true;
     }
   }
 
@@ -1208,38 +1371,17 @@ export class PiAdapter implements EngineAdapter {
     return this.modelSlug || undefined;
   }
 
-  /** 被消费的 steer 会以用户消息进入会话（Pi 没有按 id 的确认事件）：
-   *  按文本匹配已受理台账 → 发 `steer.confirmed`（延迟回显，与官方客户端同观感）。 */
-  private handleUserMessage(message: Record<string, unknown>): void {
-    if (this.pendingSteer.size === 0) return;
-    const text = piAssistantText(message).trim();
-    if (!text) return;
-    for (const [key, entry] of this.pendingSteer) {
-      if (text === entry.text.trim() || text.startsWith(entry.text.trim())) {
-        this.pendingSteer.delete(key);
-        this.emit({ type: 'steer.confirmed', turnId: this.turnId, messageId: entry.messageId });
-        return;
-      }
-    }
-  }
-
-  /** `queue_update` 是**当前队列全量**：已不在 steering 队列里的条目要么被消费
-   *  （用户消息路径确认），要么被引擎丢弃（如 abort 后 clear_queue）—— 后者发
-   *  `steer.cancelled{reason:'engine'}` 让渲染层把队列项还原为普通排队项。 */
-  private handleQueueUpdate(frame: PiEventFrame): void {
-    if (this.pendingSteer.size === 0) return;
-    const steering = Array.isArray(frame.steering) ? frame.steering.filter((s): s is string => typeof s === 'string') : [];
-    for (const [key, entry] of this.pendingSteer) {
-      if (!steering.some((s) => s.trim() === entry.text.trim())) {
-        this.pendingSteer.delete(key);
-        this.emit({ type: 'steer.cancelled', messageId: entry.messageId, reason: 'engine' });
-      }
-    }
+  /** `queue_update` 只作活性信号（真正的消费确认在 Pi 侧没有 per-message 信号，
+   *  见 `steer()` 的说明）。**不做文本匹配**：官方在 `message_start` 前就移出队列，
+   *  按文本推断会把「已消费」误判成「被丢弃」。 */
+  private handleQueueUpdate(_frame: PiEventFrame): void {
+    this.turnWatchdog.feed();
   }
 
   // ---------------------------------------------------------------- 工具卡
 
   private handleToolStart(frame: PiEventFrame): void {
+    if (!this.turnActive) return;
     const id = typeof frame.toolCallId === 'string' ? frame.toolCallId : '';
     const name = typeof frame.toolName === 'string' ? frame.toolName : '';
     if (!id || !name) return;
@@ -1283,6 +1425,7 @@ export class PiAdapter implements EngineAdapter {
   }
 
   private handleToolUpdate(frame: PiEventFrame): void {
+    if (!this.turnActive) return;
     const id = typeof frame.toolCallId === 'string' ? frame.toolCallId : '';
     if (!id) return;
     const now = Date.now();
@@ -1299,7 +1442,8 @@ export class PiAdapter implements EngineAdapter {
         toolName: name || undefined,
         toolKind: piToolKind(name),
         status: 'in_progress',
-        content: { text: text.length > TOOL_PROGRESS_CHARS ? text.slice(0, TOOL_PROGRESS_CHARS) : text },
+        // 数据层不截断（契约 225）：工具进度正文原样下发，收缩交给渲染层折叠/滚动。
+        content: { text },
       },
       { cwd: this.opts.cwd, settled: this.settledTools },
     );
@@ -1308,6 +1452,7 @@ export class PiAdapter implements EngineAdapter {
   }
 
   private handleToolEnd(frame: PiEventFrame): void {
+    if (!this.turnActive) return;
     const id = typeof frame.toolCallId === 'string' ? frame.toolCallId : '';
     if (!id) return;
     this.turnWatchdog.releaseTool(id);
@@ -1355,21 +1500,29 @@ export class PiAdapter implements EngineAdapter {
 
   /** 图片内联（Pi `ImageContent`：`{type:'image', data, mimeType}`）。
    *  非白名单格式 / 读盘失败不丢信息 —— 退化为路径引用文本（见 attachmentNotes）。 */
-  private collectImages(attachments?: string[]): { blocks: Array<{ type: 'image'; data: string; mimeType: string }>; count: number } {
+  private collectImages(attachments?: string[]): {
+    blocks: Array<{ type: 'image'; data: string; mimeType: string }>;
+    /** **逐项**记录成功内联的路径（不是计数：混合附件按数量切片会把中间的
+     *  失败项错算成已内联、把后面的成功图片错列进未内联清单）。 */
+    inlined: Set<string>;
+  } {
     const blocks: Array<{ type: 'image'; data: string; mimeType: string }> = [];
+    const inlined = new Set<string>();
     for (const path of attachments ?? []) {
       const img = readInlineImageCapped(path);
-      if (img) blocks.push({ type: 'image', data: img.data, mimeType: img.mediaType });
+      if (img) {
+        blocks.push({ type: 'image', data: img.data, mimeType: img.mediaType });
+        inlined.add(path);
+      }
     }
-    return { blocks, count: blocks.length };
+    return { blocks, inlined };
   }
 
-  /** 未内联的附件以路径告知模型（Pi 的 read 工具能读绝对路径；不静默丢附件）。 */
-  private attachmentNotes(attachments: string[] | undefined, inlined: number): string | undefined {
-    const list = attachments ?? [];
-    if (list.length === 0) return undefined;
-    if (list.length === inlined) return undefined;
-    const leftover = list.slice(inlined);
+  /** 未内联的附件以路径告知模型（Pi 的 read 工具能读绝对路径；不静默丢附件）。
+   *  **逐项**按路径集合取差集（图片读盘失败、非白名单格式、PDF 等文档都进清单）。 */
+  private attachmentNotes(attachments: string[] | undefined, inlined: ReadonlySet<string>): string | undefined {
+    const leftover = (attachments ?? []).filter((p) => !inlined.has(p));
+    if (leftover.length === 0) return undefined;
     return L(
       `附件（未内联，可用 read 工具读取）：\n${leftover.map((p) => `- ${p}`).join('\n')}`,
       `Attachments (not inlined; readable with the read tool):\n${leftover.map((p) => `- ${p}`).join('\n')}`,
@@ -1378,8 +1531,9 @@ export class PiAdapter implements EngineAdapter {
 
   // ---------------------------------------------------------------- 事件辅助
 
+  /** 权限/计划轴的真实值域：Pi 只有一个中性档、没有 plan 模式（不随请求变化）。 */
   private emitModes(): void {
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.planMode });
+    this.emit({ type: 'modes.update', current: 'default', available: ['default'], planMode: false });
   }
 
   private emitThinking(): void {

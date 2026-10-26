@@ -409,7 +409,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: W('dsh 无编译期内置代理名（spawn provider 是宿主插件，不向本端暴露具名代理），无内置代理可登记'),
     pi: W('Pi 无编译期内置代理名：工具面是 read/bash/edit/write/grep/find/ls 等扁平工具，没有「引擎硬编码、本端改不动」的具名代理可登记'),
   },
-  'registry.defaultEngineOrder': { kimi: R, codex: R, opencode: R, 'omp': R, antigravity: R, claude: R, dsh: R,   pi: W('P5 桌面集成任务（M5）负责渲染层接线：本阶段 P1 只做主进程注册与协议层，合入后由 M5 把本格翻成 registered（否则引擎在选择器里不可见）'),
+  'registry.defaultEngineOrder': { kimi: R, codex: R, opencode: R, 'omp': R, antigravity: R, claude: R, dsh: R,   pi: R,
   },
   'registry.settingsEngineIds': { kimi: R, codex: R, opencode: R, 'omp': R, antigravity: R, claude: R, dsh: R,   pi: R,
   },
@@ -491,7 +491,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     antigravity: W('agy 已冻结，且视觉转写不覆盖它（无图片内联通道，只能给路径让模型自己 view_file）'),
     claude: R,
     dsh: R,
-    pi: W('P5 桌面集成任务（M5）负责设置页视觉目标列表接线：本阶段 P1 只做主进程注册，合入后由 M5 把本格翻成 registered'),
+    pi: R,
   },
   'registry.docOverrideEngines': {
     kimi: R,
@@ -527,7 +527,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     antigravity: W('同 codex：源码注释明示它走 codex 目录匹配'),
     claude: W('同 codex：源码注释明示它走 codex 目录匹配（真实窗口另有 claudeModelWindows 习得表在回合末回填）'),
     dsh: R,
-    pi: W('P5 桌面集成任务（M5）负责渲染层窗口兜底面：主进程侧窗口由适配器自报 + getPiCatalog 提供，本阶段不改渲染层分派'),
+    pi: R,
   },
   'fallback.thinkingTier': {
     kimi: R,
@@ -540,7 +540,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     antigravity: W('已核实并成文：renderer/src/effort.ts 的 default 分支明写「antigravity 等：无档位面，不下发」—— 控件完全隐藏是该口径的正确结果，与 registry 侧一致'),
     claude: R,
     dsh: R,
-    pi: W('P5 桌面集成任务（M5）负责渲染层档位分派：主进程已提供模型级档位值域（thinking.update / engineEffortsFor），本阶段不改 Composer'),
+    pi: R,
   },
   'fallback.raceModelCatalogs': {
     kimi: R,
@@ -550,7 +550,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     antigravity: R,
     claude: R,
     dsh: R,
-    pi: W('P5 桌面集成任务（M5）负责赛马模型目录分派：主进程已提供 Pi 目录投影，本阶段不改渲染层目录表'),
+    pi: R,
   },
   'fallback.settingEffectToast': {
     kimi: R,
@@ -564,7 +564,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     // 已还清：dsh 显式具名走 settingEffectPermDsh（文案按 DshAdapter.setMode 的真语义写：
     // 热切权限预设 + auto/yolo 自动放行挂起审批），不再落 default 显示 codex 文案。
     dsh: R,
-    pi: W('P5 桌面集成任务（M5）负责设置生效提示分派：Pi 的模型/档位切换是会话级热切，文案需在 M5 补齐（本阶段不落渲染层）'),
+    pi: R,
   },
   'fallback.settingsSubagents': {
     // **核实后撤诉**（原 fixTask 的前提不成立）：① kimi 走 unified 单卡

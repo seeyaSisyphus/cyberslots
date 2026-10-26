@@ -50,3 +50,14 @@ describe('modelDisplayLabel · kimi 目录展示名', () => {
     expect(label('wb/g:deepseek-flash')).toBe('wb/g:deepseek-flash');
   });
 });
+
+describe('modelDisplayLabel · pi 目录展示名', () => {
+  it('目录命中显示 displayName；缺条目去 provider 前缀（与 omp/opencode 同款兜底）', () => {
+    const piModels = [
+      { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', displayName: 'Claude Sonnet 4', efforts: ['off', 'max'], defaultEffort: 'max' },
+    ];
+    expect(modelDisplayLabel('pi', 'anthropic/claude-sonnet-4', { piModels, lang: 'zh' })).toBe('Claude Sonnet 4');
+    expect(modelDisplayLabel('pi', 'anthropic/unknown', { piModels, lang: 'zh' })).toBe('unknown');
+    expect(modelDisplayLabel('pi', 'anthropic/claude-sonnet-4', { lang: 'zh' })).toBe('claude-sonnet-4');
+  });
+});

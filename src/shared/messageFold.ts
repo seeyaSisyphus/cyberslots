@@ -580,6 +580,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             multiSelect: event.multiSelect,
             canBack: event.canBack,
             body: event.body,
+            ...(event.placeholder ? { placeholder: event.placeholder } : {}),
+            ...(event.prefill ? { prefill: event.prefill } : {}),
             planReviewIntent: event.planReviewIntent,
             options: event.options,
             answeredOptionId: undefined,
@@ -607,6 +609,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           ? {
               kind: 'ask_user',
               id: uuid(),
+              ...(event.placeholder ? { placeholder: event.placeholder } : {}),
+              ...(event.prefill ? { prefill: event.prefill } : {}),
               turnId: event.turnId,
               requestId: event.requestId,
               question: event.title,

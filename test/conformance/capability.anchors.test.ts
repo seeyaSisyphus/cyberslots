@@ -1669,19 +1669,22 @@ describe('capability anchors · pi（1.4.0 原生面）', () => {
     const { adapter, channel, start } = pi();
     await start();
     const original = channel.request.bind(channel);
+    // 有状态假引擎：clone 把「当前会话」切到 clone，switch_session 切回目标。
+    // 官方 `get_state.sessionFile` 是唯一权威读数 —— fork 的每个出口都用它核实。
+    let current = '/tmp/pi-sessions/-work/sess-1.jsonl';
+    const clonePath = '/tmp/pi-sessions/-work/sess-clone.jsonl';
     channel.request = (cmd, opts) => {
       if (cmd.type === 'get_state') {
-        return Promise.resolve({
-          type: 'response',
-          command: 'get_state',
-          success: true,
-          data: { sessionId: 'x', sessionFile: '/tmp/pi-sessions/-work/sess-clone.jsonl' },
-        });
+        return Promise.resolve({ type: 'response', command: 'get_state', success: true, data: { sessionId: 'x', sessionFile: current } });
       }
+      if (cmd.type === 'clone') current = clonePath;
+      if (cmd.type === 'switch_session') current = String(cmd.sessionPath);
       return original(cmd, opts);
     };
-    expect(await adapter.fork()).toEqual({ engineSessionId: '/tmp/pi-sessions/-work/sess-clone.jsonl' });
+    expect(await adapter.fork()).toEqual({ engineSessionId: clonePath });
     expect(channel.last('switch_session')).toMatchObject({ sessionPath: '/tmp/pi-sessions/-work/sess-1.jsonl' });
+    // 权威核实：fork 返回后进程确实回到源会话。
+    expect(current).toBe('/tmp/pi-sessions/-work/sess-1.jsonl');
     await adapter.dispose();
   });
 
@@ -1829,18 +1832,22 @@ describe('capability anchors · pi（1.4.0 原生面）', () => {
     await adapter.dispose();
   });
 
-  it('pi.steerAck：queue_update + 被消费的用户消息判定真正消费并发 steer.confirmed', async () => {
+  it('pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）', async () => {
     const { adapter, channel, events, start } = pi();
     await start();
+    // 诚实降级：不设置 steerConfirmable → SessionManager 在 steer 受理后立即回显。
+    expect((adapter as unknown as { steerConfirmable?: boolean }).steerConfirmable).toBeUndefined();
     const done = adapter.prompt('hi');
     await Promise.resolve();
     channel.emit({ type: 'agent_start' });
-    await adapter.steer('change direction', undefined, 'm-1');
-    // 受理 ≠ 消费：先不发确认。
-    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    expect(await adapter.steer('change direction', undefined, 'm-1')).toBe(true);
+    // 官方顺序（core/agent-session.ts）：先 queue_update 移出队列，再 message_start。
+    channel.emit({ type: 'queue_update', steering: [], followUp: [] });
     channel.emit({ type: 'message_start', message: { role: 'user', content: 'change direction' } });
     channel.emit({ type: 'message_end', message: { role: 'user', content: 'change direction' } });
-    expect(of(events, 'steer.confirmed')).toEqual([{ type: 'steer.confirmed', turnId: 1, messageId: 'm-1' }]);
+    // 全程不伪造确认 / 不伪造「被引擎丢弃」。
+    expect(of(events, 'steer.confirmed')).toEqual([]);
+    expect(of(events, 'steer.cancelled')).toEqual([]);
     channel.emit({ type: 'agent_settled', aborted: false });
     await done;
     await adapter.dispose();

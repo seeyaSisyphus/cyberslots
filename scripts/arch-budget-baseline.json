@@ -93,7 +93,7 @@
     "src/main/remote/rpcHandler.ts": {
       "branches": 1270,
       "statements": 2407,
-      "bytes": 262895
+      "bytes": 262627
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1041,
@@ -106,9 +106,9 @@
       "bytes": 109078
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 945,
-      "statements": 1631,
-      "bytes": 227344
+      "branches": 951,
+      "statements": 1647,
+      "bytes": 228181
     },
     "src/renderer/src/components/MessageItem.tsx": {
       "branches": 404,
@@ -126,14 +126,14 @@
       "bytes": 150159
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1192,
-      "statements": 2676,
-      "bytes": 332859
+      "branches": 1194,
+      "statements": 2677,
+      "bytes": 333567
     },
     "src/shared/types.ts": {
       "branches": 8,
-      "statements": 234,
-      "bytes": 220461
+      "statements": 235,
+      "bytes": 221846
     }
   },
   "history": [
@@ -2296,6 +2296,70 @@
         "bytes": 220461
       },
       "reason": "Pi 引擎接入（M4/P1）：EngineId 新增成员带来的编译期穷举登记（buildAdapter 分发分支 / 远端目录投影 / 引擎快照类型与设置字段）。均为新引擎必需的注册面，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1270,
+        "statements": 2407,
+        "bytes": 262895
+      },
+      "to": {
+        "branches": 1270,
+        "statements": 2407,
+        "bytes": 262627
+      },
+      "reason": "实测下降：bytes 262895→262627"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 945,
+        "statements": 1631,
+        "bytes": 227344
+      },
+      "to": {
+        "branches": 951,
+        "statements": 1647,
+        "bytes": 228181
+      },
+      "reason": "Pi R1 返工：按审查要求把六格渲染层兜底面从 waived 翻成真实注册（DEFAULT_ENGINE_ORDER / contextWindowForModel / 思考档 pick / 赛马目录 / 生效提示 / 视觉目标）+ permission.request 的 placeholder/prefill 字段。均为新引擎注册面与原生形态保真，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1192,
+        "statements": 2676,
+        "bytes": 332859
+      },
+      "to": {
+        "branches": 1194,
+        "statements": 2677,
+        "bytes": 333567
+      },
+      "reason": "Pi R1 返工：按审查要求把六格渲染层兜底面从 waived 翻成真实注册（DEFAULT_ENGINE_ORDER / contextWindowForModel / 思考档 pick / 赛马目录 / 生效提示 / 视觉目标）+ permission.request 的 placeholder/prefill 字段。均为新引擎注册面与原生形态保真，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 234,
+        "bytes": 220461
+      },
+      "to": {
+        "branches": 8,
+        "statements": 235,
+        "bytes": 221846
+      },
+      "reason": "Pi R1 返工：按审查要求把六格渲染层兜底面从 waived 翻成真实注册（DEFAULT_ENGINE_ORDER / contextWindowForModel / 思考档 pick / 赛马目录 / 生效提示 / 视觉目标）+ permission.request 的 placeholder/prefill 字段。均为新引擎注册面与原生形态保真，无顺手重构。"
     }
   ],
   "policyHistory": []

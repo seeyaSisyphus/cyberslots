@@ -23,18 +23,18 @@
     "src/main/remote/rpcHandler.ts": 33,
     "src/main/slash/slashService.ts": 9,
     "src/main/trust/trustService.ts": 7,
-    "src/renderer/src/components/Composer.tsx": 31,
+    "src/renderer/src/components/Composer.tsx": 32,
     "src/renderer/src/components/DshModeChip.tsx": 1,
     "src/renderer/src/components/MessageItem.tsx": 1,
     "src/renderer/src/components/NewSessionView.tsx": 3,
-    "src/renderer/src/components/SettingEffectToast.tsx": 7,
+    "src/renderer/src/components/SettingEffectToast.tsx": 8,
     "src/renderer/src/components/SettingsSubagents.tsx": 13,
     "src/renderer/src/components/SettingsView.tsx": 21,
     "src/renderer/src/components/SettingsVision.tsx": 4,
     "src/renderer/src/components/race/RaceSetup.tsx": 2,
-    "src/renderer/src/components/race/modelCatalogs.ts": 24,
-    "src/renderer/src/effort.ts": 6,
-    "src/renderer/src/store/chatStore.ts": 13,
+    "src/renderer/src/components/race/modelCatalogs.ts": 28,
+    "src/renderer/src/effort.ts": 7,
+    "src/renderer/src/store/chatStore.ts": 14,
     "src/shared/claudeModelLabels.ts": 1,
     "src/shared/messageFold.ts": 1,
     "src/shared/mobileImagePolicy.ts": 1,
@@ -74,6 +74,13 @@
       "reason": "Pi 引擎接入（M4/P1）：新增引擎必需的注册面分支（buildAdapter 分发 / 远端目录段 / CLI 版本快照 / cron 可用性 / 赛马只读档）。均为编译期穷举强制点，非顺手硬编码；能力判定仍走 @shared/engineCapabilities。",
       "total": 322,
       "up": 6,
+      "down": 0
+    },
+    {
+      "date": "2026-10-26",
+      "reason": "Pi R1 返工：六格渲染层兜底面真实接线（Composer 档位 pick / SettingEffectToast 权限文案 / 赛马目录 / effort 解析 / chatStore 窗口）带来的引擎字面量比较；均为注册面分派，能力判定仍走 @shared/engineCapabilities。",
+      "total": 330,
+      "up": 5,
       "down": 0
     }
   ]

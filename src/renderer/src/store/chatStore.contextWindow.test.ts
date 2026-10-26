@@ -36,6 +36,9 @@ const snap = {
     ],
     presets: [],
   },
+  piModels: [
+    { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', contextWindow: 200_000, efforts: ['off', 'high', 'max'], defaultEffort: 'max' },
+  ],
 };
 
 describe('contextWindowForModel', () => {
@@ -59,6 +62,11 @@ describe('contextWindowForModel', () => {
   it('resolves the dsh catalog context window', () => {
     expect(contextWindowForModel(snap, 'dsh', 'deepseek/deepseek-chat')).toBe(128_000);
     expect(contextWindowForModel(snap, 'dsh', 'deepseek/nope')).toBeUndefined();
+  });
+
+  it('resolves the pi catalog context window (and never falls back to codex)', () => {
+    expect(contextWindowForModel(snap, 'pi', 'anthropic/claude-sonnet-4')).toBe(200_000);
+    expect(contextWindowForModel(snap, 'pi', 'anthropic/nope')).toBeUndefined();
   });
 
   it('returns undefined for unknown models / engines without catalog info', () => {

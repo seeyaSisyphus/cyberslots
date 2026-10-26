@@ -1452,10 +1452,10 @@ export const ENGINE_CAPABILITIES = {
       'pi.thinkingTier：get_available_thinking_levels + thinking_level_changed 归一为 thinking.update',
       '`get_available_thinking_levels` 返回当前模型支持的档（非 reasoning 模型只有 off；xhigh/max 需 thinkingLevelMap 显式映射）；`thinking_level_changed` 是权威回声。1.4.0 的 `set_thinking_level` 默认 session-only，不写用户全局设置。',
     ),
-    steerAck: N(
-      'test/conformance/capability.anchors.test.ts',
-      'pi.steerAck：queue_update + 被消费的用户消息判定真正消费并发 steer.confirmed',
-      'Pi 没有按 messageId 的消费确认事件：本端以「受理台账 + 该文本以用户消息进入会话」判定消费，`queue_update` 中消失但未以用户消息出现的条目判为引擎丢弃（steer.cancelled reason=engine）。',
+    steerAck: E(
+      'SessionManager.steerInner：pi 不打 steerConfirmable（1.4.0 的 steer 不回声 per-message id；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ steer 受理后立即回显（诚实降级）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
     ),
     contextLostSignal: U(
       'Pi 无上下文丢失专用事件；会话文件损坏/恢复失败走进程退出与 resume 降级通道',

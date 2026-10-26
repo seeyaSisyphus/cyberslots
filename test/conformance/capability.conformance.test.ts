@@ -368,6 +368,10 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
   it('pi：每条 assistant usage 三桶入账 → usage.update（used = 本次调用总量，不是回合累计）', async () => {
     const p = makePi();
     await p.ready;
+    // 用量只在**在途回合**内入账（迟到帧隔离）—— 先开一个回合。
+    const turn = p.adapter.prompt('hi');
+    await Promise.resolve();
+    p.feed({ type: 'agent_start' });
     p.feed({
       type: 'message_end',
       message: {
@@ -381,6 +385,8 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     });
     const updates = of(p.events, 'usage.update');
     expect(updates.some((u) => u.used === 160 && u.size === 200_000)).toBe(true);
+    p.feed({ type: 'agent_settled', aborted: false });
+    await turn;
     await p.dispose();
   });
 

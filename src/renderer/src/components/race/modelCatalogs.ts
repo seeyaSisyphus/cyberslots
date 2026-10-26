@@ -11,7 +11,7 @@
 
 import { useEffect, useState } from 'react';
 
-import type { CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, KimiConfigModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
+import type { CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, KimiConfigModel, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { CLAUDE_MODELS, CLAUDE_LABELS, claudeModelLabel, engineRoleModelLabel } from '@shared/claudeModelLabels';
 export { CLAUDE_LABELS, claudeModelLabel, engineRoleModelLabel } from '@shared/claudeModelLabels';
@@ -99,6 +99,7 @@ export function modelDisplayLabel(
     ompCatalog?: OmpCatalog | null;
     opencodeCatalog?: OpencodeCatalog | null;
     dshCatalog?: DshCatalog | null;
+    piModels?: PiConfigModelView[];
     kimiCatalog?: KimiCatalogModel[];
     /** config.toml 的用户别名表（`[models.X]`）—— 别名即用户选定的展示名，见下。 */
     kimiModels?: KimiConfigModel[];
@@ -130,6 +131,13 @@ export function modelDisplayLabel(
 	if (engine === 'dsh') {
 		const dshName = ctx.dshCatalog?.models.find((m) => m.slug === id)?.displayName;
 		if (dshName) return dshName;
+		// 目录缺条目 → 去 provider/ 前缀显示裸模型 id（omp 同款兜底）。
+		const slash = id.indexOf('/');
+		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
+	}
+	if (engine === 'pi') {
+		const piName = ctx.piModels?.find((m) => m.slug === id)?.displayName;
+		if (piName) return piName;
 		// 目录缺条目 → 去 provider/ 前缀显示裸模型 id（omp 同款兜底）。
 		const slash = id.indexOf('/');
 		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
@@ -185,6 +193,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const piModels = useChatStore((s) => s.piModels);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
@@ -239,6 +248,13 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       // 同 opencode/omp 平铺 <select>：provider 前缀防重名混淆。
       return (dshCatalog?.models ?? []).map((m) => ({ value: m.slug, label: dshModelLabel(m) }));
     }
+    if (engine === 'pi') {
+      // 目录来自活会话的 get_available_models（主进程缓存投影）；平铺加 provider 前缀。
+      return piModels.map((m) => ({
+        value: m.slug,
+        label: `${m.provider} / ${m.displayName ?? m.modelID}`,
+      }));
+    }
     // 默认 fallthrough = opencode：同上，加 provider 前缀防重名混淆。
     return ocVisible.map((m) => ({ value: m.slug, label: opencodeModelLabel(m) }));
   };
@@ -251,6 +267,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     if (engine === 'claude') return 'default';
     // dsh 目录无默认模型字段 — 取目录首项（空目录 = 引擎默认）。
     if (engine === 'dsh') return dshCatalog?.models[0]?.slug ?? '';
+    if (engine === 'pi') return piModels[0]?.slug ?? '';
     if (ocCatalog) {
       const def = ocVisible.find((m) => ocCatalog.defaults[m.providerID] === m.modelID);
       return def?.slug ?? ocVisible[0]?.slug ?? '';
@@ -276,6 +293,10 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       // 值域来自 DshModelEntry.efforts 声明（DeepSeek adapter：off/low/high/max）；
       // 无声明的模型禁用控件。
       return dshCatalog?.models.find((m) => m.slug === modelId)?.efforts ?? [];
+    }
+    if (engine === 'pi') {
+      // 值域来自活会话目录投影（已按 thinkingLevelMap 过滤；非 reasoning 只有 off）。
+      return piModels.find((m) => m.slug === modelId)?.efforts ?? [];
     }
     if (engine === 'omp') {
       // 值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型禁用控件。omp 同目录。

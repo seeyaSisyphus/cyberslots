@@ -273,11 +273,29 @@ export function piDefaultThinkingLevel(model: PiModel | undefined): PiThinkingLe
   return 'off';
 }
 
-/** 把请求档收敛到该模型实际可用档（Pi 自己会 clamp，本端先算是为了 UI 与下发值一致）。 */
+/**
+ * 把请求档收敛到该模型实际可用档 —— **逐字复刻官方 `clampThinkingLevel`**
+ * （`packages/ai/src/models.ts`）：可用则原样；否则**先向上、再向下**找最近的
+ * 可用档（如显式 low 不可用但 high 可用 → high），都没有才回落首档。
+ *
+ * 与「默认档」分开：未显式给档（undefined）才走 `piDefaultThinkingLevel`（用户口径
+ * 「默认 max」）。此前把任何不支持档都收敛到默认最高档，会与官方语义分叉。
+ */
 export function clampPiThinkingLevel(model: PiModel | undefined, level: string | undefined): PiThinkingLevel {
   const levels = piThinkingLevels(model);
-  if (level && (levels as string[]).includes(level)) return level as PiThinkingLevel;
-  return piDefaultThinkingLevel(model);
+  if (!level) return piDefaultThinkingLevel(model);
+  if ((levels as string[]).includes(level)) return level as PiThinkingLevel;
+  const requestedIndex = PI_THINKING_LEVELS.indexOf(level as PiThinkingLevel);
+  if (requestedIndex === -1) return levels[0] ?? 'off';
+  for (let i = requestedIndex; i < PI_THINKING_LEVELS.length; i++) {
+    const candidate = PI_THINKING_LEVELS[i];
+    if (candidate && levels.includes(candidate)) return candidate;
+  }
+  for (let i = requestedIndex - 1; i >= 0; i--) {
+    const candidate = PI_THINKING_LEVELS[i];
+    if (candidate && levels.includes(candidate)) return candidate;
+  }
+  return levels[0] ?? 'off';
 }
 
 // ---------------------------------------------------------------- 消息内容

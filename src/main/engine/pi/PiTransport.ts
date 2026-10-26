@@ -55,6 +55,9 @@ export type PiCommand = { type: string } & Record<string, unknown>;
 export interface PiTransportOptions {
   command: string;
   args: string[];
+  /** Windows PATH 形态（`pi.cmd`）必须经 shell 启动（契约 408 的跨平台形态）；
+   *  npm 形态是 `node <cli.js>`，恒 false。 */
+  shell?: boolean;
   cwd: string;
   env: NodeJS.ProcessEnv;
   /** 帧 tap：**start() 之前**由适配器注册，启动期帧不丢。 */
@@ -131,8 +134,14 @@ export class PiProcessTransport implements PiChannel {
 
   /** spawn 子进程。Pi 没有握手帧，spawn 成功即「可发命令」。 */
   start(): void {
-    const { command, args, cwd, env } = this.options;
-    const child = spawn(command, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const { command, args, cwd, env, shell } = this.options;
+    const child = spawn(command, args, {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: shell === true,
+    });
     this.child = child;
     log.info('engine.pi', 'engine spawned', { command, args: args.join(' '), cwd, pid: child.pid });
 

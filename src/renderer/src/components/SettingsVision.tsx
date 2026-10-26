@@ -35,7 +35,7 @@ interface VisionPaneProps {
 /** 可选引擎（antigravity 无注入面不提供；kimi/opencode/dsh 供高级用户按需添加）。
  *  dsh 无 per-session MCP 挂载面，但主进程发送路径的自动转写照常生效 ——
  *  默认名单含 dsh（DeepSeek 纯文本模型，图片一律转写）。 */
-const VISION_ENGINE_OPTIONS: EngineId[] = ['codex', 'claude', 'omp', 'dsh', 'kimi', 'opencode'];
+const VISION_ENGINE_OPTIONS: EngineId[] = ['codex', 'claude', 'omp', 'dsh', 'kimi', 'opencode', 'pi'];
 
 const INPUT_CLS =
   'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';

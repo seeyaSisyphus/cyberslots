@@ -2495,6 +2495,7 @@ export function ModelPicker({
   const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const piModels = useChatStore((s) => s.piModels);
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
@@ -2648,7 +2649,7 @@ export function ModelPicker({
   const ompEntryOf = (id: string): OmpModelEntry | undefined => (isOmp ? ompCatalog?.models.find((c) => c.slug === id) : undefined);
   const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (isOpencode ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
+    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
   const activeId = current || available[0]!;
 
   const subagentCap = subagentCapability(meta?.engine);
@@ -2669,6 +2670,7 @@ export function ModelPicker({
     opencodeCatalog: ocCatalog,
     ompCatalog,
     dshCatalog,
+    piModels,
     ompThinking,
   });
 
@@ -2733,6 +2735,20 @@ export function ModelPicker({
       domainKnown = !!dEntry;
       newOptions = dEntry?.efforts ?? [];
       defaultEffort = dEntry?.defaultEffort;
+    } else if (meta?.engine === 'pi') {
+      // 运行时 `thinking.update`（带 model 归属）优先：它由引擎的
+      // get_available_thinking_levels 归一，与当前模型严格同源。
+      const rtOptions = ompThinking?.model === id && ompThinking.available.length ? ompThinking.available : undefined;
+      const entry = piModels.find((m) => m.slug === id);
+      if (rtOptions) {
+        newOptions = [...rtOptions];
+        defaultEffort = ompThinking?.current ?? rtOptions[rtOptions.length - 1];
+        domainKnown = true;
+      } else if (entry) {
+        domainKnown = true;
+        newOptions = [...entry.efforts];
+        defaultEffort = entry.defaultEffort;
+      }
     } else if (meta?.engine === 'kimi') {
       // 目录优先、config 别名表回落（与 resolveEffectiveEffort 同源）：目录里有、
       // config 未声明的模型也有档位面；目录缺该 id（用户自建别名）时才回落。
@@ -3251,6 +3267,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const piModels = useChatStore((s) => s.piModels);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
@@ -3316,6 +3333,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     opencodeCatalog: ocCatalog,
     ompCatalog,
     dshCatalog,
+    piModels,
     ompThinking,
   });
   // kimi：值域来自 config.toml 声明（off + support_efforts，always_thinking

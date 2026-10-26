@@ -124,11 +124,23 @@ describe('piProtocol · 模型与思考档', () => {
     expect(piDefaultThinkingLevel({ ...base, thinkingLevelMap: { low: null, medium: null, high: null } })).toBe('minimal');
   });
 
-  it('clamp：请求档不在值域时收敛到默认档', () => {
-    expect(clampPiThinkingLevel(base, 'max')).toBe('high');
+  it('clamp：逐字复刻官方「先向上、再向下」（显式档不可用时取最近可用档）', () => {
+    // 官方 packages/ai/src/models.ts clampThinkingLevel：indexOf 之后先向后（更高）
+    // 找，再向前（更低）找。只有 off/minimal/high 可用时，显式 low → high（向上），
+    // 显式 max → high（向下）。
+    const sparse: PiModel = { ...base, thinkingLevelMap: { low: null, medium: null } };
+    expect(piThinkingLevels(sparse)).toEqual(['off', 'minimal', 'high']);
+    expect(clampPiThinkingLevel(sparse, 'low')).toBe('high');
+    expect(clampPiThinkingLevel(sparse, 'max')).toBe('high');
+    // 只有 off/minimal 可用：显式 max 向下取 minimal。
+    const lowOnly: PiModel = { ...base, thinkingLevelMap: { low: null, medium: null, high: null } };
+    expect(clampPiThinkingLevel(lowOnly, 'max')).toBe('minimal');
+    // 已可用原样返回；未知档回落首档（官方 requestedIndex === -1 分支）。
     expect(clampPiThinkingLevel(base, 'low')).toBe('low');
+    expect(clampPiThinkingLevel(base, 'bogus')).toBe('off');
+    // 未显式给档才走「默认 max」链（与 clamp 分离）。
     expect(clampPiThinkingLevel(base, undefined)).toBe('high');
-    expect(clampPiThinkingLevel(base, 'bogus')).toBe('high');
+    expect(clampPiThinkingLevel({ ...base, thinkingLevelMap: { max: 'max' } }, undefined)).toBe('max');
   });
 
   it('档位全序与 Pi EXTENDED_THINKING_LEVELS 一致（含 max）', () => {

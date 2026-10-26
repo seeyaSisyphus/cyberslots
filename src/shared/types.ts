@@ -1301,6 +1301,10 @@ export type UnifiedMessage =
       question: string;
       /** 问题补充正文（KAP question 的 header/body）。 */
       body?: string;
+      /** 扩展 UI `input` 的占位提示（Pi）；缺省 = 客户端默认文案。 */
+      placeholder?: string;
+      /** 扩展 UI `editor` 的预填正文（Pi）；缺省 = 空。 */
+      prefill?: string;
       options: PermissionOptionView[];
       answeredOptionId?: string;
       /** 多选题（模型经 multiSelect/multiple/multi_select 声明）：
@@ -2375,6 +2379,12 @@ export type EngineEvent =
       title: string;
       /** 富确认正文（计划全文/objective/长命令），可选。 */
       body?: string;
+      /** 引擎扩展 UI `input` 的输入占位提示（Pi `extension_ui_request.placeholder`）。
+       *  仅 `askUserFreeText` 原生引擎会带；缺省 = 客户端默认文案。 */
+      placeholder?: string;
+      /** 引擎扩展 UI `editor` 的预填正文（Pi `extension_ui_request.prefill`）——
+       *  提问卡自定义回答行的初始值；缺省 = 空。 */
+      prefill?: string;
       /** plan_review（退出计划模式评审）标记 — 渲染层据此把 body 落成
        *  planDoc 正文卡（审批卡作答后会被过滤，计划需另有留痕）。 */
       planReview?: boolean;
@@ -3058,13 +3068,31 @@ export interface DshConfigSnapshot {
   error?: string;
 }
 
+/** Pi 模型目录条目（主进程 `getPiCatalog()` 的只读投影）。
+ *  仅用于**展示/窗口/档位值域**：真源仍是活会话的 `get_available_models`。 */
+export interface PiConfigModelView {
+  /** `provider/modelId`（本端模型标识）。 */
+  slug: string;
+  provider: string;
+  modelID: string;
+  displayName?: string;
+  contextWindow?: number;
+  reasoning?: boolean;
+  /** 该模型支持的思考档（已按 thinkingLevelMap 过滤）。 */
+  efforts: string[];
+  /** 本端默认档（用户口径「默认 max」，不可用时向下收敛）。 */
+  defaultEffort?: string;
+}
+
 /** Pi CLI（`@earendil-works/pi-coding-agent`）只读快照。
- *  模型目录/凭据由 Pi 自身管理（`~/.pi/agent`），本程序只读版本与可执行路径。 */
+ *  模型目录/凭据由 Pi 自身管理（`~/.pi/agent`），本程序只读版本与可执行路径；
+ *  `models` = 本进程内**已拉过目录的活会话**写入的缓存（无会话时为空，不编造）。 */
 export interface PiConfigSnapshot {
   installed: boolean;
   version?: string;
   cliPath?: string;
   error?: string;
+  models?: PiConfigModelView[];
 }
 
 /** omp (oh-my-pi) `omp models --json` 归一化后的单个模型条目。
