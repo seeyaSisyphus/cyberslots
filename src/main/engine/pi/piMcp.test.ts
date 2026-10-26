@@ -16,9 +16,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
-import { PI_MCP_ENV, writePiMcpExtension } from './resolvePi';
+import { PI_MCP_ENV, PI_MCP_GLOBAL_KEY, writePiMcpExtension } from './resolvePi';
 import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './piMcp';
 import type { McpServerEntry } from '@shared/types';
 
@@ -98,6 +98,12 @@ describe('piMcp · 配置投影', () => {
   });
 });
 
+/** 清掉进程级复用键（同一 vitest 进程内多个用例共享 globalThis）。 */
+afterEach(() => {
+  delete (globalThis as unknown as Record<symbol, unknown>)[Symbol.for(PI_MCP_GLOBAL_KEY)];
+  delete process.env[PI_MCP_ENV];
+});
+
 describe('piMcp · 生成扩展（凭据泄漏回归）', () => {
   it('★ 工厂在任何注册前删除聚合 env（MCP 子进程无法继承其它服务的凭据）', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'cs-pi-mcp-'));
@@ -125,6 +131,18 @@ describe('piMcp · 生成扩展（凭据泄漏回归）', () => {
         expect(registered.map(([name]) => name)).toEqual(['browser', 'docs']);
         expect(registered[0]?.[1]).toEqual(servers.browser);
         expect(registered[1]?.[1]).toEqual(servers.docs);
+
+        // ③ 同一 factory 再执行（runtime 重建 / clone→switch / reload）：**重新注册**。
+        const second: Array<[string, unknown]> = [];
+        mod.default({ registerMcpServer: (name, config) => second.push([name, config]) });
+        expect(second.map(([name]) => name)).toEqual(['browser', 'docs']);
+
+        // ④ 新的模块实例（loader 重新 import，moduleCache:false）也能从 globalThis 复用。
+        const mod2 = (await import(`${pathToFileURL(path).href}?t=${Date.now()}-b`)) as typeof mod;
+        const third: Array<[string, unknown]> = [];
+        mod2.default({ registerMcpServer: (name, config) => third.push([name, config]) });
+        expect(third.map(([name]) => name)).toEqual(['browser', 'docs']);
+        expect(third[0]?.[1]).toEqual(servers.browser);
       } finally {
         delete process.env[PI_MCP_ENV];
       }

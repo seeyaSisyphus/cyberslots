@@ -157,6 +157,30 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     expect(record).toHaveBeenCalledWith('claude', 'steer-unconfirmed', 'steer', expect.stringContaining('60s'));
   });
 
+  it('pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）', async () => {
+    const sm = makeSM();
+    internals(sm).sessions.set('s-pi', {
+      meta: metaOf('s-pi', 'pi'),
+      // Pi 1.4.0 的 steer 不回声 per-message id（官方在 message_start 前移出队列），
+      // 适配器不设 steerConfirmable —— 客户端必须走「受理即回显」的诚实降级。
+      adapter: { steer: vi.fn(async () => true), dispose: async () => undefined },
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    const forwarded = captureForward(sm);
+    const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+
+    await expect(sm.steer('s-pi', 'hi', undefined, 'm-pi')).resolves.toBe(true);
+    expect(forwarded).toEqual([
+      { sessionId: 's-pi', event: { type: 'user.echo', turnId: 0, text: 'hi', attachments: undefined, messageId: 'm-pi' } },
+    ]);
+    // 不登记待确认：60s 后不得再补发、也不得产生 steer-unconfirmed 审计。
+    await vi.advanceTimersByTimeAsync(60_100);
+    expect(forwarded).toHaveLength(1);
+    expect(record).not.toHaveBeenCalled();
+  });
+
   it('close 清定时器：再推进 60s 不回显不审计', async () => {
     const sm = makeSM();
     injectConfirmableSession(sm, 's1');

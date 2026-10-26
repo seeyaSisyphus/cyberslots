@@ -23,6 +23,7 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { basename } from 'node:path';
 
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
@@ -52,12 +53,53 @@ export interface PiExit {
 /** 一条 stdin 命令（`type` 必填；`id` 由 `request` 分配）。 */
 export type PiCommand = { type: string } & Record<string, unknown>;
 
+/** 需要脱敏取值的启动参数（值是正文/路径/秘密，绝不落日志）。 */
+const REDACTED_ARG_FLAGS = new Set([
+  '--append-system-prompt',
+  '--session',
+  '--session-dir',
+  '--extension',
+]);
+
+/**
+ * 启动参数的**脱敏摘要**（日志规范：只记摘要，禁正文/payload）。
+ *
+ * 为什么单列纯函数：`--append-system-prompt` 的取值是完整系统提示词正文，
+ * `--session/--session-dir` 是用户绝对路径 —— 直接 `args.join(' ')` 会把正文与
+ * 路径落盘（R2 审查发现）。这里只给「参数名 / 计数 / 正文长度 / 会话文件名基名」，
+ * 值本身一律不出现；单测直接钉死「摘要里不含正文与完整路径」。
+ */
+export function summarizeSpawnArgs(args: readonly string[]): {
+  argCount: number;
+  flags: string[];
+  /** 系统提示词正文长度（只给长度，不给内容）。 */
+  promptChars?: number;
+  /** 会话文件基名（只给基名，不给目录）。 */
+  sessionFile?: string;
+  redactedValues: number;
+} {
+  const flags: string[] = [];
+  let promptChars: number | undefined;
+  let sessionFile: string | undefined;
+  let redactedValues = 0;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg.startsWith('--')) {
+      flags.push(arg);
+      continue;
+    }
+    const prev = args[i - 1];
+    if (!prev || !REDACTED_ARG_FLAGS.has(prev)) continue;
+    redactedValues += 1;
+    if (prev === '--append-system-prompt') promptChars = arg.length;
+    else if (prev === '--session') sessionFile = basename(arg);
+  }
+  return { argCount: args.length, flags, redactedValues, ...(promptChars !== undefined ? { promptChars } : {}), ...(sessionFile ? { sessionFile } : {}) };
+}
+
 export interface PiTransportOptions {
   command: string;
   args: string[];
-  /** Windows PATH 形态（`pi.cmd`）必须经 shell 启动（契约 408 的跨平台形态）；
-   *  npm 形态是 `node <cli.js>`，恒 false。 */
-  shell?: boolean;
   cwd: string;
   env: NodeJS.ProcessEnv;
   /** 帧 tap：**start() 之前**由适配器注册，启动期帧不丢。 */
@@ -134,16 +176,25 @@ export class PiProcessTransport implements PiChannel {
 
   /** spawn 子进程。Pi 没有握手帧，spawn 成功即「可发命令」。 */
   start(): void {
-    const { command, args, cwd, env, shell } = this.options;
+    const { command, args, cwd, env } = this.options;
+    // **永不 shell**：Windows 的 .cmd/.ps1 入口已在 resolvePi 里解析成
+    // 「node + cli.js」（参数边界由 argv 数组保证，契约 408）。这里再加一道断言，
+    // 防止将来有人把 shell 选项带回来。
     const child = spawn(command, args, {
       cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      shell: shell === true,
+      shell: false,
     });
     this.child = child;
-    log.info('engine.pi', 'engine spawned', { command, args: args.join(' '), cwd, pid: child.pid });
+    log.info('engine.pi', 'engine spawned', {
+      // 只记摘要：命令基名 + 参数名/计数 + 正文长度 + 会话文件基名（不含正文与完整路径）。
+      command: basename(command),
+      cwd,
+      pid: child.pid,
+      ...summarizeSpawnArgs(args),
+    });
 
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => this.reader.push(chunk));

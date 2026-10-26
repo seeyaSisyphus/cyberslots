@@ -111,8 +111,8 @@ export function modelDisplayLabel(
 ): string {
 	if (!id) return '';
 	if (engine === 'claude') return claudeModelLabel(id, ctx.claudeLabels?.[id], ctx.lang, { short: ctx.short });
-	const codexName = ctx.codexCatalog?.find((c) => c.slug === id)?.displayName;
-	if (codexName) return codexName;
+	// **先按引擎分派**：各引擎只查自己的目录（同 slug 时不得被 codex 目录抢先命中）。
+	// 只有 codex / antigravity / 未指定引擎才回落 codex 目录（历史上它们共用该目录）。
 	if (engine === 'omp') {
 		const ompName = ctx.ompCatalog?.models.find((m) => m.slug === id)?.displayName;
 		if (ompName) return ompName;
@@ -157,6 +157,9 @@ export function modelDisplayLabel(
 			if (cfg?.model !== kimiName) return kimiName;
 		}
 	}
+	// codex / antigravity / 未指定引擎：codex 目录展示名 → 静态品牌表 → 原 slug。
+	const codexName = ctx.codexCatalog?.find((c) => c.slug === id)?.displayName;
+	if (codexName) return codexName;
 	return ANTIGRAVITY_LABELS[id] ?? CLAUDE_LABELS[id] ?? id;
 }
 

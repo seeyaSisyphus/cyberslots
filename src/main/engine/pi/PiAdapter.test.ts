@@ -741,15 +741,35 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     expect(modes.at(-1)).toMatchObject({ current: 'default', available: ['default'], planMode: false });
   });
 
-  it('★ set_thinking_level 被拒：不谎报生效（notice + 档位不变）', async () => {
-    const h = makeAdapter(
-      {},
-      new FakePiChannel((cmd) => (cmd.type === 'set_thinking_level' ? { success: false, error: 'unsupported level' } : undefined)),
-    );
+  it('★ set_thinking_level 被拒：保留 get_state 的权威档（不是硬编码 off）', async () => {
+    const channel = new FakePiChannel((cmd) => (cmd.type === 'set_thinking_level' ? { success: false, error: 'unsupported level' } : undefined));
+    // 引擎真实档 = high；请求显式 max → 下发被拒 → 本地必须仍是 high。
+    channel.stateOverride = { thinkingLevel: 'high' };
+    const h = makeAdapter({ effort: 'max' }, channel);
     await h.adapter.start();
     const notices = of(h.events, 'system.notice').filter((n) => n.text.includes('思考档未生效'));
     expect(notices).toHaveLength(1);
-    expect(of(h.events, 'thinking.update').at(-1)?.current).toBe('off');
+    // R2 审查：此前本地从 off 起跑，拒绝后谎报 off，测试还钉住了这个假值。
+    expect(of(h.events, 'thinking.update').at(-1)?.current).toBe('high');
+  });
+
+  it('★ 摘要/压缩重试可见（契约 425）：第 n/m 次 + 原因，同一 attempt 去重', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    const scheduled = { type: 'summarization_retry_scheduled', attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: 'terminated', source: 'compaction', reason: 'threshold' };
+    h.channel.emit(scheduled);
+    h.channel.emit(scheduled); // 重复帧不刷屏
+    h.channel.emit({ type: 'summarization_retry_attempt_start', source: 'compaction', reason: 'threshold' });
+    const notices = of(h.events, 'system.notice').filter((n) => n.text.includes('重试 1/3'));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.text).toContain('threshold');
+    expect(notices[0]?.text).toContain('terminated');
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
   });
 
   it('★ repairStream：权威全文不以已见为前缀时不拼接（abc + xyz123 ≠ abc123）', async () => {
@@ -765,12 +785,6 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     expect(of(h.events, 'text.delta').map((e) => e.text)).toEqual(['abc']);
     h.channel.emit({ type: 'agent_settled', aborted: false });
     await done;
-  });
-
-  it('★ Windows PATH 形态：resolveSpawn 的 shell 透传到传输层', async () => {
-    const h = makeAdapter({ resolveSpawn: (args) => ({ command: 'pi', args, shell: true }) });
-    await h.adapter.start();
-    expect(h.channel.transportOptions?.shell).toBe(true);
   });
 
   it('★ 工具进度正文不在数据层截断（契约 225）', async () => {
@@ -816,5 +830,132 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     expect(of(h.events, 'error').at(-1)?.code).toBe('pi-abort-rejected');
     expect(of(h.events, 'turn.ended')[0]?.stopReason).toBe('cancelled');
     expect(h.channel.exited).toBe(true);
+  });
+});
+
+describe('PiAdapter · R2 fork 权威核实（回执不可信）', () => {
+  it('★ clone 已应用但 get_state 持续失败且 switch 被拒 → terminate，后续 prompt 拒绝', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const original = h.channel.request.bind(h.channel);
+    h.channel.request = (cmd, opts) => {
+      if (cmd.type === 'get_state') return Promise.reject(new Error('state unavailable'));
+      if (cmd.type === 'clone') return Promise.resolve({ type: 'response', command: 'clone', success: true, data: { cancelled: false } });
+      if (cmd.type === 'switch_session') return Promise.resolve({ type: 'response', command: 'switch_session', success: false, error: 'refused' });
+      return original(cmd, opts);
+    };
+    expect(await h.adapter.fork()).toBeNull();
+    // 无法核实 → 终止旧适配器（不保留可能错误的锚点）。
+    expect(h.channel.exited).toBe(true);
+    expect(of(h.events, 'session.status').at(-1)).toMatchObject({ status: 'closed', detail: 'engine-exited' });
+    await expect(h.adapter.prompt('after fork')).rejects.toThrow(/未启动|not running/);
+  });
+
+  it('★ 实际已切回 source、但 switch 回执 success:false → 锚点保持 source（不猜 clone）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.events.length = 0;
+    const sourcePath = '/tmp/pi-sessions/-work/sess-1.jsonl';
+    const clonePath = '/tmp/pi-sessions/-work/sess-clone.jsonl';
+    let current = sourcePath;
+    const original = h.channel.request.bind(h.channel);
+    h.channel.request = (cmd, opts) => {
+      if (cmd.type === 'get_state') {
+        return Promise.resolve({ type: 'response', command: 'get_state', success: true, data: { sessionId: 'x', sessionFile: current } });
+      }
+      if (cmd.type === 'clone') {
+        current = clonePath;
+        return Promise.resolve({ type: 'response', command: 'clone', success: true, data: { cancelled: false } });
+      }
+      if (cmd.type === 'switch_session') {
+        // 官方 rpc-mode 在后续步骤失败时仍回 success:false —— 但会话其实已经切回。
+        current = String(cmd.sessionPath);
+        return Promise.resolve({ type: 'response', command: 'switch_session', success: false, error: 'late failure' });
+      }
+      return original(cmd, opts);
+    };
+    // 分支已建立（clonePath 有效）且源已恢复 → 返回分支路径；锚点仍是 source。
+    expect(await h.adapter.fork()).toEqual({ engineSessionId: clonePath });
+    // 权威读数 = source → 锚点不得被猜成 clone（不得发 engineSessionId=clone 的 meta）。
+    expect(current).toBe(sourcePath);
+    expect((h.adapter as unknown as { sessionFile?: string }).sessionFile).toBe(sourcePath);
+    expect(of(h.events, 'session.meta').filter((m) => m.patch.engineSessionId === clonePath)).toEqual([]);
+  });
+});
+
+describe('PiAdapter · R2 UI timeout 与看门狗原因归属', () => {
+  it('★ 引擎 timeout：本地结算卡片并恢复看门狗；迟到作答不回喂、不重复 resolved', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter({ turnTimeoutMin: 30 });
+      await h.adapter.start();
+      h.events.length = 0;
+      const wd = (h.adapter as unknown as { turnWatchdog: { paused: boolean } }).turnWatchdog;
+      const done = h.adapter.prompt('hi');
+      await Promise.resolve();
+      h.channel.emit({ type: 'agent_start' });
+      h.channel.emit({ type: 'extension_ui_request', id: 'ui-t', method: 'input', title: 'Name?', timeout: 50 });
+      expect(of(h.events, 'permission.request')).toHaveLength(1);
+      expect(wd.paused).toBe(true);
+      vi.advanceTimersByTime(60);
+      // 引擎按默认值继续：本地卡片结算 + 最后一个 UI 原因解除。
+      expect(of(h.events, 'permission.resolved')).toHaveLength(1);
+      expect(wd.paused).toBe(false);
+      // 迟到的用户作答：不产生 resolved、不回喂引擎（请求已不存在）。
+      h.adapter.answerPermission('ui-t', undefined, 'late');
+      expect(h.channel.uiResponses).toHaveLength(0);
+      expect(of(h.events, 'permission.resolved')).toHaveLength(1);
+      h.channel.emit({ type: 'agent_settled', aborted: false });
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 三原因重叠：UI + retry + compaction 任一存在都不提前 resume，最后结束才恢复', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter({ turnTimeoutMin: 30 });
+      await h.adapter.start();
+      const wd = (h.adapter as unknown as { turnWatchdog: { paused: boolean } }).turnWatchdog;
+      const done = h.adapter.prompt('hi');
+      await Promise.resolve();
+      h.channel.emit({ type: 'agent_start' });
+      h.channel.emit({ type: 'extension_ui_request', id: 'ui-m', method: 'confirm', title: 'OK?', message: 'x' });
+      h.channel.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: '529' });
+      h.channel.emit({ type: 'compaction_start', reason: 'threshold' });
+      expect(wd.paused).toBe(true);
+      // 作答 UI：retry + compaction 仍在 → 保持暂停。
+      h.adapter.answerPermission('ui-m', 'confirm');
+      expect(wd.paused).toBe(true);
+      // 重试延迟窗结束：compaction 仍在 → 保持暂停。
+      vi.advanceTimersByTime(1300);
+      expect(wd.paused).toBe(true);
+      // 压缩结束：最后一个原因结束 → 恢复。
+      h.channel.emit({ type: 'compaction_end', reason: 'threshold', aborted: false });
+      expect(wd.paused).toBe(false);
+      h.channel.emit({ type: 'agent_settled', aborted: false });
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ auto_retry_end 在仍有 UI 卡时不得提前恢复看门狗', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    const wd = (h.adapter as unknown as { turnWatchdog: { paused: boolean } }).turnWatchdog;
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-r', method: 'input', title: 'Name?' });
+    h.channel.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 10_000, errorMessage: '529' });
+    h.channel.emit({ type: 'auto_retry_end', success: true, attempt: 2 });
+    expect(wd.paused).toBe(true);
+    h.adapter.answerPermission('ui-r', undefined, 'done');
+    expect(wd.paused).toBe(false);
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
   });
 });

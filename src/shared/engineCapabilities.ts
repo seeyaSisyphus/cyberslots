@@ -1455,7 +1455,7 @@ export const ENGINE_CAPABILITIES = {
     steerAck: E(
       'SessionManager.steerInner：pi 不打 steerConfirmable（1.4.0 的 steer 不回声 per-message id；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ steer 受理后立即回显（诚实降级）',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+      { file: 'src/main/engine/SessionManager.steerEcho.test.ts', title: 'pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）' },
     ),
     contextLostSignal: U(
       'Pi 无上下文丢失专用事件；会话文件损坏/恢复失败走进程退出与 resume 降级通道',

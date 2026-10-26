@@ -16,9 +16,9 @@
  * 语法/API 不支持，且错误看起来像「Pi 坏了」）。
  */
 
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
 import type { PiConfigModelView, PiConfigSnapshot } from '@shared/types';
 
@@ -26,7 +26,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compareVersions, newestNpmPackage } from '../npmGlobal';
 import { createCliVersionProbe } from '../cliVersionProbe';
-import { classifyEntry, type CliInstallType } from '../cliInstallType';
+import type { CliInstallType } from '../cliInstallType';
 import { resolveSystemNode } from '../systemNode';
 import { getPiCatalog } from './piCatalog';
 import type { SpawnSpec } from '../kimi/resolveKimi';
@@ -42,6 +42,17 @@ export const PI_MIN_VERSION = '1.4.0';
 export interface PiSpawnSpec extends SpawnSpec {
   /** 安装形态（升级定位用；与 spawn 路径同一份解析结果）。 */
   installType: CliInstallType;
+  /** 实际入口（展示/诊断用）：npm 形态是 cli.js，原生形态是二进制/脚本。 */
+  entry?: string;
+}
+
+/** 启动形态的解析结果（`command` + 前置 args；**永远不经 shell**）。 */
+interface ResolvedEntry {
+  command: string;
+  args: string[];
+  label: string;
+  installType: CliInstallType;
+  entry: string;
 }
 
 function isFile(path: string): boolean {
@@ -52,46 +63,177 @@ function isFile(path: string): boolean {
   }
 }
 
-/** 定位 Pi CLI 并产出 spawn spec（不 spawn）。
+/**
+ * 从 npm / bun 生成的 Windows shim（`.cmd` / `.bat` / `.ps1`）里解析**真实 JS 入口**。
  *
- *  顺序：显式设置路径 → npm 全局包（**取最高版本**，跨多根）→ PATH 裸命令。
+ * 为什么必须解析而不是交给 shell（契约 408）：`spawn(command, args, {shell:true})` 会把
+ * args 拼成一条命令行字符串（Node DEP0190），路径里的空格、system prompt 里的换行与
+ * shell 元字符都会被解释 —— 轻则起不来，重则执行注入片段。这里读出 shim 内容里的
+ * `cli.js` 路径，改用「系统 node + cli.js + 原始 args 数组」启动，参数边界由
+ * `spawn` 的 argv 传递保证（与 shell 无关）。
+ *
+ * 识别的形态（npm/pnpm/bun 生成器）：
+ *   · `"%dp0%\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js" %*`
+ *   · `"%~dp0\..\node_modules\...\cli.js"`（pnpm 布局）
+ *   · `"$PSScriptRoot/node_modules/.../cli.js"` / `"$basedir/.../cli.js"`（.ps1）
+ * 返回绝对路径（存在才返回）；解析不出返回 undefined（调用方给可行动错误，**不回落 shell**）。
+ */
+export function parsePiShimEntry(shimPath: string): string | undefined {
+  let text: string;
+  try {
+    // shim 是几百字节的文本；上限防御（读不到/非文本即放弃解析）。
+    if (statSync(shimPath).size > 64 * 1024) return undefined;
+    text = readFileSync(shimPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+  const dir = dirname(shimPath);
+  const m = text.match(/([^\s"'`=]+?cli\.js)/i);
+  if (!m) return undefined;
+  let raw = m[1]!
+    .replace(/%~?dp0%?/gi, dir)
+    .replace(/%dp0%/gi, dir)
+    .replace(/\$PSScriptRoot/gi, dir)
+    .replace(/\$basedir/gi, dir);
+  // shim 里的路径是 Windows 分隔符；Node 在 Windows 上也接受 `/`，统一成正斜杠
+  // 后再判断绝对/相对（否则 POSIX 上解析 Windows 形态 shim 的测试与跨平台复核会失败）。
+  raw = raw.replace(/\\/g, '/');
+  // 绝对路径也要 `resolve()` 归一（shim 里常见 `bin/../lib/...`）——否则同一入口
+  // 在不同拼法下比较不相等（fork/版本缓存都会受影响）。
+  const resolved = /^[A-Za-z]:[\\/]/.test(raw) || isAbsolute(raw) ? resolve(raw) : resolve(dir, raw.replace(/^[\\/]+/, ''));
+  return isFile(resolved) ? resolved : undefined;
+}
+
+/** shim 同目录/上级的 npm 包布局兜底（shim 内容被改写/压缩时仍能找到入口）。 */
+function findSiblingCliJs(dir: string): string | undefined {
+  const candidates = [
+    join(dir, 'node_modules', PI_NPM_PACKAGE, 'dist', 'bundle', 'cli.js'),
+    join(dir, '..', 'node_modules', PI_NPM_PACKAGE, 'dist', 'bundle', 'cli.js'),
+    join(dir, '..', 'lib', 'node_modules', PI_NPM_PACKAGE, 'dist', 'bundle', 'cli.js'),
+  ];
+  for (const c of candidates) {
+    if (isFile(c)) return resolve(c);
+  }
+  return undefined;
+}
+
+/** 系统 Node + JS 入口（Pi 1.4 要求 Node ≥22.19；Electron 内置 Node 不可用）。 */
+function nodeSpec(jsPath: string, entry: string): ResolvedEntry {
+  const node = resolveSystemNode('PI_NODE');
+  if (!node) {
+    throw new Error(
+      L(
+        `Pi 需要 Node.js ≥ 22.19.0，但本机未找到系统 Node（可用环境变量 PI_NODE 指定）。请安装 Node 22+ 后重试。`,
+        `Pi requires Node.js ≥ 22.19.0, but no system Node was found (set PI_NODE to override). Install Node 22+ and retry.`,
+      ),
+    );
+  }
+  return { command: node, args: [jsPath], label: `node ${jsPath}`, installType: 'npm', entry };
+}
+
+/** 把一个候选入口解析成**不经 shell**的启动形态。
+ *
+ *  · `.js/.mjs/.cjs`（含 POSIX 符号链接的真实目标）→ 系统 node + 该文件；
+ *  · `.cmd/.bat/.ps1` → 解析 shim 里的 cli.js（或同目录 npm 布局）→ node + cli.js；
+ *  · 原生可执行（`.exe` / 无扩展名的二进制）→ 直接执行（argv 原样传递）。
+ *  解析不出返回 undefined（调用方报可行动错误，**绝不回落 `shell:true`**）。 */
+export function resolvePiEntry(entryPath: string): ResolvedEntry | undefined {
+  let target = entryPath;
+  try {
+    target = realpathSync(entryPath);
+  } catch {
+    /* 非符号链接/不可读：按原路径继续判断 */
+  }
+  const ext = extname(target).toLowerCase();
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return nodeSpec(target, entryPath);
+  if (ext === '.cmd' || ext === '.bat' || ext === '.ps1') {
+    const js = parsePiShimEntry(entryPath) ?? findSiblingCliJs(dirname(entryPath));
+    if (js) return nodeSpec(js, entryPath);
+    if (ext === '.ps1') {
+      // PowerShell shim 旁边通常有同名 .cmd（npm 生成两者）—— 再解析一次。
+      const cmd = `${entryPath.slice(0, -4)}.cmd`;
+      if (isFile(cmd)) {
+        const jsFromCmd = parsePiShimEntry(cmd) ?? findSiblingCliJs(dirname(cmd));
+        if (jsFromCmd) return nodeSpec(jsFromCmd, cmd);
+      }
+    }
+    return undefined;
+  }
+  // 原生二进制 / 带 shebang 的脚本：直接执行（spawn 的 argv 数组，不经 shell）。
+  return { command: entryPath, args: [], label: entryPath, installType: 'native', entry: entryPath };
+}
+
+/** 在 PATH 里找 Pi 入口（Windows 按 PATHEXT 常见顺序；POSIX 只认 `pi`）。 */
+export function findPiOnPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const dirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
+  const names = process.platform === 'win32' ? ['pi.exe', 'pi.cmd', 'pi.bat', 'pi.ps1', 'pi'] : ['pi'];
+  for (const dir of dirs) {
+    for (const name of names) {
+      const p = join(dir, name);
+      if (isFile(p)) return p;
+    }
+  }
+  return undefined;
+}
+
+/** 定位 Pi CLI 并产出 spawn spec（不 spawn、**永不 shell**）。
+ *
+ *  顺序：显式设置路径 → npm 全局包（**取最高版本**，跨多根）→ PATH 入口。
+ *  每条路径都先解析成「node + cli.js」或原生二进制；解析不出就抛可行动错误
+ *  （指向 cli.js / 重装），**绝不**用 `shell:true` 兜底（契约 408：参数边界）。
  *  刻意**不**读 `~/.pi` 的任何文件：本程序只经官方 CLI 面与 Pi 交互。 */
 export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpawnSpec {
   const explicit = explicitPath?.trim();
-  if (explicit && isFile(explicit)) {
-    return { command: explicit, args: extraArgs, label: explicit, installType: classifyEntry(explicit) };
+  if (explicit) {
+    if (!isFile(explicit)) {
+      throw new Error(
+        L(`Pi CLI 路径不存在：${explicit}`, `Pi CLI path does not exist: ${explicit}`),
+      );
+    }
+    const spec = resolvePiEntry(explicit);
+    if (!spec) {
+      throw new Error(
+        L(
+          `无法解析 Pi 启动入口：${explicit}（.cmd/.ps1 shim 里找不到 cli.js）。请把路径指向 dist/bundle/cli.js 或原生 pi 可执行文件。`,
+          `Cannot resolve the Pi launch entry: ${explicit} (no cli.js in the .cmd/.ps1 shim). Point it at dist/bundle/cli.js or the native pi executable.`,
+        ),
+      );
+    }
+    return { ...spec, args: [...spec.args, ...extraArgs] };
   }
   const hit = newestNpmPackage(PI_NPM_PACKAGE);
   if (hit) {
     const cliJs = join(hit.packageRoot, 'dist', 'bundle', 'cli.js');
     if (isFile(cliJs)) {
-      const node = resolveSystemNode('PI_NODE');
-      if (!node) {
-        throw new Error(
-          L(
-            `Pi 需要 Node.js ≥ 22.19.0，但本机未找到系统 Node（可用环境变量 PI_NODE 指定）。请安装 Node 22+ 后重试。`,
-            `Pi requires Node.js ≥ 22.19.0, but no system Node was found (set PI_NODE to override). Install Node 22+ and retry.`,
-          ),
-        );
-      }
+      const spec = nodeSpec(cliJs, cliJs);
+      return { ...spec, args: [...spec.args, ...extraArgs] };
+    }
+  }
+  const onPath = findPiOnPath();
+  if (onPath) {
+    const spec = resolvePiEntry(onPath);
+    if (spec) {
       return {
-        command: node,
-        args: [cliJs, ...extraArgs],
-        label: `node ${cliJs}`,
-        installType: 'npm',
+        ...spec,
+        // PATH 形态的安装归属：解析到 cli.js 说明是包管理器 shim（npm），否则原生。
+        installType: spec.installType === 'npm' ? 'npm' : 'path',
+        args: [...spec.args, ...extraArgs],
       };
     }
   }
-  // PATH 形态：裸命令名交给 shell（Windows 上是 pi.cmd；POSIX 上是 shebang 脚本）。
-  return { command: 'pi', args: extraArgs, label: 'pi (PATH)', shell: true, installType: 'path' };
+  throw new Error(
+    L(
+      `未找到可用的 Pi CLI（已查 PATH、npm 全局根）。请安装：npm i -g ${PI_NPM_PACKAGE}（Node ≥ 22.19），或在设置里指定 piCliPath。`,
+      `No usable Pi CLI found (checked PATH and npm global roots). Install with: npm i -g ${PI_NPM_PACKAGE} (Node ≥ 22.19), or set piCliPath in settings.`,
+    ),
+  );
 }
 
-/** 设置页快照用的可执行路径（找不到返回 undefined；不 spawn）。 */
+/** 设置页快照用的可执行路径（找不到返回 undefined；不 spawn）。
+ *  返回**实际入口**（npm 形态是 cli.js，原生形态是二进制），不是 node 运行时。 */
 export function findPiBinary(explicitPath?: string): string | undefined {
   try {
-    const spec = resolvePiCli([], explicitPath);
-    if (spec.installType === 'path') return undefined;
-    return spec.command === 'pi' ? undefined : spec.command;
+    return resolvePiCli([], explicitPath).entry;
   } catch {
     return undefined;
   }
@@ -208,6 +350,11 @@ export function piAgentDir(): string {
 const MCP_EXTENSION_FILE = 'cyberslots-mcp.mjs';
 /** 服务器配置经环境变量传入（扩展与宿主同一进程，env 是最小通道）。 */
 export const PI_MCP_ENV = 'CYBERSLOTS_PI_MCP_SERVERS';
+/** 配置在 Pi 进程内的复用键（`globalThis[Symbol.for(...)]`）。
+ *  为什么需要：官方要求扩展**每次 load / runtime 重建都重新注册**（clone、switch_session、
+ *  /reload 都会重建 runtime），而聚合 env 必须在任何 MCP 子进程创建前删除。故首次
+ *  load 从 env 取出后转存到进程级 globalThis，后续 load 直接复用（不进 env/argv/文件）。 */
+export const PI_MCP_GLOBAL_KEY = 'cyberslots.pi.mcpServers.v1';
 
 export interface PiMcpServerSpec {
   name: string;
@@ -220,17 +367,24 @@ export function writePiMcpExtension(dir: string): string {
   const body = `// Generated by CyberSlots. Registers per-session MCP servers through the
 // official extension API (pi.registerMcpServer). Regenerating this file is safe.
 export default function cyberslotsMcp(pi) {
-  // 聚合载荷含**所有**服务的凭据/请求头；官方 MCP stdio 传输默认继承宿主
-  // process.env（packages/mcp/src/transports/stdio.ts 的 {...process.env, ...env}），
-  // 故必须在任何 MCP 子进程创建前把它从环境里删除，否则任一 server 都能读到
-  // 其它服务的 token。扩展工厂在 session_start（MCP 连接时机）之前执行。
-  const raw = process.env.${PI_MCP_ENV};
-  delete process.env.${PI_MCP_ENV};
-  if (!raw) return;
-  // 载荷由本程序生成；解析失败即本程序的 bug —— 让它抛出（Pi 会报 extension_error，
-  // 本端映射为系统公告 + compatAudit），不静默退化成「没有工具」。
-  const servers = JSON.parse(raw);
-  if (!servers || typeof servers !== 'object') return;
+  const KEY = Symbol.for('${PI_MCP_GLOBAL_KEY}');
+  let servers = globalThis[KEY];
+  if (!servers) {
+    // 首次 load：聚合载荷含**所有**服务的凭据/请求头；官方 MCP stdio 传输默认继承
+    // 宿主 process.env（packages/mcp/src/transports/stdio.ts 的 {...process.env, ...env}），
+    // 故必须在任何 MCP 子进程创建前把它从环境里删除，否则任一 server 都能读到
+    // 其它服务的 token。删除后转存到进程级 globalThis，供后续 load 复用。
+    const raw = process.env.${PI_MCP_ENV};
+    delete process.env.${PI_MCP_ENV};
+    if (!raw) return;
+    // 载荷由本程序生成；解析失败即本程序的 bug —— 让它抛出（Pi 会报 extension_error，
+    // 本端映射为系统公告 + compatAudit），不静默退化成「没有工具」。
+    servers = JSON.parse(raw);
+    if (!servers || typeof servers !== 'object') return;
+    globalThis[KEY] = servers;
+  }
+  // 官方要求：registration 不保存 —— 每次 extension load / runtime 重建（clone /
+  // switch_session / reload）都必须重新注册，否则原生 fork 后源会话的工具全部消失。
   for (const [name, config] of Object.entries(servers)) {
     pi.registerMcpServer(name, config);
   }
