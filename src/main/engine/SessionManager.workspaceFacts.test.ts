@@ -1597,3 +1597,53 @@ describe('S35：视觉转写/历史补注之后才前置事实（视觉 base 不
     expect(visionCalls.some((c) => c.path === historyImage), '历史图片也必须被转写').toBe(true);
   });
 });
+
+// ------------------------------------------------------------------ S36 native 斜杠的 historyNote 后置
+
+/**
+ * S36（R4 P2-3）：native 斜杠轮的 `historyNote` 必须**追加在命令之后**。
+ *
+ * 引擎要求命令在首行（Pi/claude/kimi/omp 都如此）：把历史图片补注前置会让 `/` 不再
+ * 在行首，引擎不再展开命令。修复前形态 = `${historyNote}\n\n${engineText}`；本用例
+ * 断言最终载荷以命令原文开头且 note 在其后，把顺序改回前置即红。
+ */
+describe('S36：native 斜杠 + 历史图片 → historyNote 追加在命令之后（行首保留 /）', () => {
+  it('★ pi 原生斜杠 + 历史图片：载荷 = /命令 在前、historyNote 在后', async () => {
+    const sm = makeSM({
+      vision: {
+        enabled: true,
+        targets: [{ engine: 'pi', models: ['test-model'], onError: 'note' }],
+        prompt: '请描述这张图片。',
+        queryConditioned: true,
+        deadlineMs: 90_000,
+        timeoutMs: 45_000,
+      },
+    });
+    const a = mkDir('s36-a');
+    const historyImage = join(a, 'history.png');
+    sm.setVisionTools({
+      describeImagePath: async () => 'S36_HISTORY_DESC',
+    } as never);
+    const { adapter, calls } = fakeAdapter();
+    const historyMessage: UnifiedMessage = {
+      kind: 'user',
+      id: 's36-h1',
+      turnId: 1,
+      text: '历史带图',
+      attachments: [historyImage],
+      createdAt: 100,
+    };
+    // 单根 + 无 seed：expandForFacts=false，路由未命中 → 原生命令透传（本用例要测的形态）。
+    injectSession(sm, metaOf('s36', { engine: 'pi', cwd: a }), adapter, [historyMessage]);
+
+    await expect(sm.prompt('s36', '/engine-only hi')).resolves.toEqual({ delivered: true });
+
+    const sent = calls.prompt[0]!;
+    expect(sent.startsWith('/engine-only hi'), '命令必须在行首（前置 note 会让引擎不再展开）').toBe(true);
+    expect(sent).toContain('【历史图片转写】');
+    expect(sent).toContain('S36_HISTORY_DESC');
+    expect(sent.indexOf('【历史图片转写】')).toBeGreaterThan(sent.indexOf('/engine-only hi'));
+    // 反证：修复前的「note 前置」形态不得出现。
+    expect(sent.startsWith('【历史图片转写】')).toBe(false);
+  });
+});

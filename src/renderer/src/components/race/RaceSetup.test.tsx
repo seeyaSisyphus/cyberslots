@@ -25,6 +25,7 @@ const ENGINE_SNAPSHOT = {
   antigravity: { installed: true },
   claude: { installed: true },
   dsh: { installed: true },
+  pi: { installed: false, models: [] },
 };
 
 const roots: Root[] = [];

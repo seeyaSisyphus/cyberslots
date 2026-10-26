@@ -376,3 +376,110 @@ describe('routeSlashPrompt · Pi 应用扫描项 vs 引擎自有命令', () => {
     expect(passthrough.engineText).toBe('/engine-only hi');
   });
 });
+
+/**
+ * native 斜杠 + 待投递 seed（`expandForFacts`）的语义钉板（R4 P2-2）。
+ *
+ * 契约 471 两句的分工：
+ *  1. 「有事实或待投递 seed 时技能与本地模板命令必须客户端**全文**展开」——
+ *     seed 是下一条消息的上下文，原生 args 承载不了；不展开则该轮既无技能正文、
+ *     也没有 seed 可投递（`/app-skill` 对 claude/kimi 是引擎不认识的裸文本）。
+ *  2. 「原生斜杠（claude/kimi/omp）不得加任何前缀」—— 指**事实块**不得前置到
+ *     引擎自有命令之前（该轮无事实登记为已知 gap），不是禁止技能展开。
+ *
+ * 因此本组钉死：**引擎推送目录里的命令**即便有 seed 仍透传（引擎展开）；**应用扫描项**
+ * （引擎自己没加载、推送目录里也没有）有 seed 时改为客户端全文展开，seed 随同一条
+ * 载荷投递。无 seed 时应用项仍透传 —— 能力面 unsupported（claude/kimi 无 promptSkill
+ * / command 通道），既有行为不变。
+ */
+describe('routeSlashPrompt · native 斜杠 + 待投递 seed（契约 471 的技能全文展开）', () => {
+  let CC_CWD = '';
+  const CC_SKILL = 'cc-seed-skill';
+  const CC_CMD = 'cc-seed-cmd';
+  const KIMI_SKILL = 'kimi-seed-skill';
+
+  beforeAll(() => {
+    CC_CWD = join(FX, 'cwd-native-seed');
+    mkdirSync(join(CC_CWD, '.git'), { recursive: true });
+    // claude 项目级应用项（引擎未推送 → 推送目录查不到）
+    mkdirSync(join(CC_CWD, '.claude', 'skills', CC_SKILL), { recursive: true });
+    writeFileSync(
+      join(CC_CWD, '.claude', 'skills', CC_SKILL, 'SKILL.md'),
+      '---\nname: cc-seed-skill\ndescription: app skill\n---\nCC_SKILL_BODY_MARKER\n',
+      'utf8',
+    );
+    mkdirSync(join(CC_CWD, '.claude', 'commands'), { recursive: true });
+    writeFileSync(
+      join(CC_CWD, '.claude', 'commands', `${CC_CMD}.md`),
+      '---\ndescription: app command\n---\nCC_CMD_BODY_MARKER $ARGUMENTS\n',
+      'utf8',
+    );
+    // kimi 的 generic 技能（git 根单级可见）
+    mkdirSync(join(CC_CWD, '.agents', 'skills', KIMI_SKILL), { recursive: true });
+    writeFileSync(
+      join(CC_CWD, '.agents', 'skills', KIMI_SKILL, 'SKILL.md'),
+      '---\nname: kimi-seed-skill\ndescription: app skill\n---\nKIMI_SKILL_BODY_MARKER\n',
+      'utf8',
+    );
+  });
+
+  it('★ 前置：无 seed 时应用项仍透传（能力面 unsupported，既有行为不变）', async () => {
+    expect(await routeSlashPrompt(CC_CWD, 'claude', `/${CC_SKILL} hi`)).toBeNull();
+    expect(await routeSlashPrompt(CC_CWD, 'claude', `/${CC_CMD} hi`)).toBeNull();
+    expect(await routeSlashPrompt(CC_CWD, 'kimi', `/${KIMI_SKILL} hi`)).toBeNull();
+  });
+
+  it('★ 有 seed 时 claude 应用技能 → 客户端全文展开（不是裸 /命令 透传）', async () => {
+    const route = await routeSlashPrompt(CC_CWD, 'claude', `/${CC_SKILL} hi`, undefined, { expandForFacts: true });
+    expect(route).toMatchObject({ type: 'text' });
+    const text = (route as { text: string }).text;
+    expect(text).toContain('CC_SKILL_BODY_MARKER');
+    // frontmatter 不进正文（readCommandBody 既有语义）。
+    expect(text).not.toContain('description: app skill');
+  });
+
+  it('★ 有 seed 时 claude 应用模板命令 → 客户端展开 + $ARGUMENTS 代入', async () => {
+    expect(await routeSlashPrompt(CC_CWD, 'claude', `/${CC_CMD} hi`, undefined, { expandForFacts: true })).toEqual({
+      type: 'text',
+      text: 'CC_CMD_BODY_MARKER hi',
+    });
+  });
+
+  it('★ 有 seed 时 kimi 的 generic 技能同样全文展开（判据走能力面/扫描，不按引擎名硬编码）', async () => {
+    const route = await routeSlashPrompt(CC_CWD, 'kimi', `/${KIMI_SKILL} hi`, undefined, { expandForFacts: true });
+    expect(route).toMatchObject({ type: 'text' });
+    expect((route as { text: string }).text).toContain('KIMI_SKILL_BODY_MARKER');
+  });
+
+  it('★ 引擎推送目录里的命令即便有 seed 仍透传（引擎自己展开，客户端不抢）', async () => {
+    for (const engine of ['claude', 'kimi'] as const) {
+      expect(
+        await routeSlashPrompt(CC_CWD, engine, `/${CC_SKILL} hi`, [{ name: CC_SKILL }], { expandForFacts: true }),
+        engine,
+      ).toBeNull();
+    }
+  });
+
+  it('★ planPromptDispatch：text 路由 + nativeSlash + seed → seed 随展开文本同条投递', () => {
+    const plan = planPromptDispatch({
+      engine: 'claude',
+      seed: 'SEED-X',
+      route: { type: 'text', text: 'CC_SKILL_BODY_MARKER' },
+      text: `/${CC_SKILL} hi`,
+      nativeSlash: true,
+    });
+    expect(plan.seedAttached).toBe(true);
+    expect(plan.engineText).toBe('SEED-X\n\nCC_SKILL_BODY_MARKER');
+    expect(plan.expanded).toBe(true);
+    // 对照：无 route 的原生命令仍保留 seed 到下一条（不得把 seed 塞进 /命令 行前）。
+    const passthrough = planPromptDispatch({
+      engine: 'claude',
+      seed: 'SEED-X',
+      route: null,
+      text: '/engine-only hi',
+      nativeSlash: true,
+    });
+    expect(passthrough.seedAttached).toBe(false);
+    expect(passthrough.engineText).toBe('/engine-only hi');
+  });
+});

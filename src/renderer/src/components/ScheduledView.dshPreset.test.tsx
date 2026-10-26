@@ -41,6 +41,7 @@ const ENGINE_SNAPSHOT = {
   antigravity: { installed: true },
   claude: { installed: true },
   dsh: { installed: true },
+  pi: { installed: false, models: [] },
 };
 
 /** 测试桥：jsdom 无 cyberslots 类型声明；测试只按字符串键面使用（无运行时校验价值）。 */

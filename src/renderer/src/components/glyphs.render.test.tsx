@@ -18,7 +18,7 @@ import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename a
 import { EngineIcon } from './EngineIcon';
 import { BrandLogoGlyph, brandSpecFor, brandSpecForFilename, buildBrandLogoNode, type BrandSpec } from './fileBrandLogos';
 
-const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'] as const;
+const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'] as const;
 
 /** 挂载组件并返回渲染出的根元素（jsdom 环境）。 */
 function mount(node: ReactElement): { el: Element; unmount: () => void } {
@@ -101,7 +101,7 @@ describe('品牌字形壳 → @shared/fileBrandLogos（唯一真源贯通）', (
 
 
 describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () => {
-  it('6 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
+  it('8 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
     for (const id of ENGINE_IDS) {
       const { el, unmount } = mount(createElement(EngineIcon, { engine: id }));
       expect(el.tagName.toLowerCase()).toBe('svg');

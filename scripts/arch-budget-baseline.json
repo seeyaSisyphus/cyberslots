@@ -118,7 +118,7 @@
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 825,
       "statements": 1429,
-      "bytes": 272602
+      "bytes": 272704
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -128,7 +128,7 @@
     "src/renderer/src/store/chatStore.ts": {
       "branches": 1194,
       "statements": 2677,
-      "bytes": 333567
+      "bytes": 333671
     },
     "src/shared/types.ts": {
       "branches": 8,
@@ -2392,6 +2392,38 @@
         "bytes": 262781
       },
       "reason": "Pi R3 返工：worktree fork 的 cwd 变更惰性分叉决策（SessionManager，数据隔离修复）+ Pi 档位兜底改为「未就绪不下发」（rpcHandler）。均为审查要求的正确性修复，无顺手重构。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 825,
+        "statements": 1429,
+        "bytes": 272602
+      },
+      "to": {
+        "branches": 825,
+        "statements": 1429,
+        "bytes": 272704
+      },
+      "reason": "R4 P1-1：snap.pi 缺失时 applySnapshot/SettingsView 抛 TypeError（5 个渲染层夹具 exit 1）——按 dsh 同款 ?. 兜底 + 防御注释，属必要字节增长"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1194,
+        "statements": 2677,
+        "bytes": 333567
+      },
+      "to": {
+        "branches": 1194,
+        "statements": 2677,
+        "bytes": 333671
+      },
+      "reason": "R4 P1-1：snap.pi 缺失时 applySnapshot/SettingsView 抛 TypeError（5 个渲染层夹具 exit 1）——按 dsh 同款 ?. 兜底 + 防御注释，属必要字节增长"
     }
   ],
   "policyHistory": []

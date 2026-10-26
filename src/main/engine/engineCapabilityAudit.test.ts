@@ -51,7 +51,7 @@ afterAll(() => {
 });
 
 const FACE = 'commandCatalog' as const;
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'];
 
 /** `commands.update` 的载荷（本面对外归一形状 = `SlashCommandInfo[]`）。 */
 const catalogsOf = (events: EngineEvent[]): SlashCommandInfo[][] =>
@@ -121,7 +121,7 @@ describe('commandCatalog · 面登记与审计接缝', () => {
     expect(missing, `adapter-method 面缺 FACE_ADAPTER_MEMBER 条目：${missing.join(',')}`).toEqual([]);
   });
 
-  it('★ 矩阵覆盖：7 引擎 × commandCatalog 全有格子（面未登记 / 漏格即红）', () => {
+  it('★ 矩阵覆盖：8 引擎 × commandCatalog 全有格子（面未登记 / 漏格即红）', () => {
     expect(CAPABILITY_FACE_IDS).toContain(FACE);
     for (const engine of ENGINES) {
       expect(ENGINE_CAPABILITIES[engine][FACE], `${engine}.commandCatalog 无声明`).toBeTruthy();

@@ -1765,7 +1765,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
         claudeModelLabels: snap.claude.modelLabels ?? null,
         // Pi 目录由主进程活会话写入（无会话 = 空表，不编造）。
-        piModels: snap.pi.models ?? [],
+        // 主进程 Pi 探测尚未填充时 snap.pi 可能为 undefined — 防御性可选链。
+        piModels: snap.pi?.models ?? [],
         // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
         // 近似（装过并登录/初始化过才会有 config.toml）。
         engineAvailability: {
@@ -1778,7 +1779,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           claude: snap.claude.installed,
           // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
           dsh: snap.dsh.installed,
-          pi: snap.pi.installed,
+          pi: !!snap.pi?.installed,
         },
       });
       return snap;
