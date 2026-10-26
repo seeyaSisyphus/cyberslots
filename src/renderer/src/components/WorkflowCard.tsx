@@ -185,12 +185,10 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
     return t('workflowAgents', { n: render.total });
   };
 
-  /** 卡头胶囊：进度态补「N 个子代理」；只有实际渲染了阶段行时才补「N 个阶段」。
-   *  0 成员时阶段行整批不渲染，再报「N 个阶段」会让卡头与内容区互相打脸。 */
+  /** 卡头胶囊：进度态 `done/total` 分母已含子代理总数，不再重复追加「N 个子代理」；
+   *  只有实际渲染了阶段行时才补「N 个阶段」（0 成员时阶段行整批不渲染，防卡头与内容区互相打脸）。 */
   const phaseText = phaseCount > 0 ? ` · ${t('workflowPhases', { n: phaseCount })}` : '';
-  const headerCount = summary.kind === 'progress'
-    ? `${countText(summary)} · ${t('workflowAgents', { n: summary.total })}${phaseText}`
-    : `${countText(summary)}${phaseText}`;
+  const headerCount = `${countText(summary)}${phaseText}`;
 
   /** 阶段行计数（同一口径）：运行态 `2/3`、终态该阶段结局分解。终态恒为 `N/N` 的旧式
    *  在阶段层面同样把失败算成完成 —— 卡头已如实分解，阶段行不得留旧口径。 */
@@ -461,11 +459,10 @@ export function WorkflowCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
           const runningAgents = phase.agents.filter((a) => a.state === 'running').length;
           const doneAgents = phase.agents.filter((a) => a.state === 'done').length;
           const failedAgents = phase.agents.filter((a) => a.state === 'failed').length;
-          const cancelledAgents = phase.agents.filter((a) => a.state === 'cancelled').length;
 
           const isPhaseRunning = active && runningAgents > 0;
           const isPhaseFailed = failedAgents > 0 && !isPhaseRunning;
-          const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAgents) && failedAgents === 0;
+          const isPhaseDone = totalAgents > 0 && doneAgents === totalAgents;
           const isPhaseEmpty = totalAgents === 0;
 
           // 箭头与 aria 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠，契约 385）

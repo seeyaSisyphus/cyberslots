@@ -90,7 +90,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 407. 移动端流尾临时行的残影重绘保护契约
 443. 移动端输入框上方行条（TopRails）单向顶线防重叠与去实体硬线契约
 462. 移动端弹层进场终态合成层保活契约
-467. 移动端卡内就地展开 / 收起的贴底钉距底量契约
+467. 移动端卡内就地展开 / 收起的贴底由滚动容器统一兑现契约
 468. 移动端文件选择器 accept 契约
 472. 移动端 PWA 中继故障切换的状态归属与首屏失败态契约
 
@@ -495,7 +495,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - 构建 / 打包：`npm run build`（先跑 typecheck）/ `npm run dist`（先跑 typecheck + test，覆盖全部 dist:* 入口；紧急跳过 `node scripts/dist.mjs --skip-checks`）
 - 打包闸口两档（`scripts/dist.mjs`）：**通用档**（typecheck + `test/packGate.smoke.test.ts` 测试基建自检，秒级）每个 dist 入口都跑；**全量档**（`npm test`；人工入口 `npm run test:full`）只在发布态入口（`dist` / `dist:win` / `dist:installer` / `dist:portable`）默认跑。`pack:dir` 是开发自测产物，默认免全量（要跑加 `--full-test`）。理由：全量里有一批负载敏感用例（真 git 子进程 / 墙钟性能断言）在 8 核满载下会假红，会把「打包失败」与「代码有问题」搅成同一信号。**单测超时口径**：全局 `testTimeout` 为 60s（`vitest.config.ts`），显式超时一律 ≥60s —— 真 git/文件系统子进程在满载下会被 I/O 争用顶到 20s 以上，健康用例会精确卡在超时线上假红；超时不削弱断言强度，退化实现照样会红。墙钟性能断言取宽阈值并注明实测依据（隔离值 + 满载值 + 退化基线）。**测试基建自检不可省**：`createRoot` 挂载后清空 `document.body` 却不 `unmount()` 会让 vitest 记 unhandled error —— 用例全绿也把退出码打成 1（2026-09-29 `Composer.goalRounds` 事故，pack:dir 每次必挂）。
 - OS 图标重新生成：`node scripts/gen-icon.mjs` → 产出 `resources/icon.png`
-- 移动端 PWA 双端全量部署（LAN + WAN 对齐）：`npm run deploy:all`（自动检测依赖自愈、本地局域网免重启热生效与云端 VPS 原子部署对账）
+- 移动端 PWA 全量部署（**本地局域网 + 香港中继 VPS**，云端只部署香港一台）：`npm run deploy:all`（自动检测依赖自愈、本地局域网免重启热生效与云端 VPS 原子部署对账；云端目标与凭据来自不入库的 `.dev/deploy-targets.local.json`，新增节点改该文件、不改脚本）
 
 ### 机器化门禁（棘轮模式：存量记基线，只减不增）
 

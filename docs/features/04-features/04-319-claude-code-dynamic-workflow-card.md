@@ -1041,3 +1041,57 @@ cd mobile && npm run dev
 2. 点按某个子代理成员行或其右端的放大图标 `⤢`。
 3. 观察被点击的子代理行：点击瞬间及松手后，整行无浅灰/浅蓝高亮背景色块残留，背景与同组未被点击的成员行完全一致。
 4. 在桌面端悬停与点击工作流子代理成员行，整行同样保持中性透明底色。
+
+---
+
+# 4.319.18 工作流阶段行已取消状态收口（双端阶段完成判据剔除已取消成员 · 杜绝已取消阶段误出绿色 CircleCheck 对号 · 契约 374）
+
+## 1. 背景与诉求
+
+用户附手机端截图报障：「已取消的怎么还是绿色对号」——在动态工作流（Workflow）卡片中，W3 Synthesize 阶段包含 1 个已取消的子代理（`synth:authoritative-spec`，状态为 `cancelled`），卡头已正确显示「已取消 1 / 已取消」，阶段右侧胶囊文本也已如实显示「已取消 1」，但左侧却赫然渲染着一个成功态的绿色圆圈对号（`CircleCheck`）。
+
+## 2. 判据结论
+
+属**功能设计遗漏与状态机口径失范（收口）**：卡头计数虽然此前已在契约 374 中按生命周期重规划（终态出结局分解），但阶段行（Phase Row）内部的状态机判定中，`isPhaseDone` 却把 `cancelledAgents` 粗暴加进了完成判定：
+```ts
+const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAgents) && failedAgents === 0;
+```
+将「已落定（settled）」错误等同于「全部完成（done）」——当阶段内的子代理全部被取消（例如 `cancelled: 1, done: 0, failed: 0`）或部分取消时，`isPhaseDone` 恒被误判为 `true`。移动端右侧胶囊与桌面端左侧图标插槽直接按 `isPhaseDone` 挂载了绿色的 `<CircleCheck size={10} className="text-ok/80" />`，导致「绿对号」与「已取消」同框出现严重认知混乱。
+
+## 3. 落地细节
+
+### 3.1 阶段完成状态机判据收敛（双端同构：`TurnParts.tsx` / `WorkflowCard.tsx`）
+- **严格收口 `isPhaseDone` 语义**：只有阶段内所有子代理**真正成功完成**时才判定为 `isPhaseDone`：
+  ```ts
+  const isPhaseDone = totalAgents > 0 && doneAgents === totalAgents;
+  ```
+- **剔除冗余变量**：移除未使用的 `cancelledAgents` 声明，杜绝触发 `no-unused-vars` 门禁。
+- **全态收敛**：凡阶段包含已取消（`cancelled`）成员或未完成成员时，`isPhaseDone` 均为 `false`；移动端右侧计数胶囊不挂载任何图标，仅以中性弱墨色呈现结局文本（如 `已取消 1`、`成功 2 · 已取消 1`）；桌面端左侧插槽走兜底分支呈现中性灰色空心小圆圈（`<Circle size={9} className="text-ink-faint/60" />`），与子代理成员行取消态视觉层级完全同构。
+
+### 3.2 契约 374 强化
+- 在 `docs/agents/ui.md` 契约 374 中补充阶段行状态机同源约束：阶段行只有全成功才出绿色对勾，包含取消时必须中性分解呈现。
+
+## 4. 关键文件与改动
+
+| 文件 | 改动 |
+|---|---|
+| `mobile/src/components/TurnParts.tsx` | 阶段完成判据 `isPhaseDone` 剔除已取消成员，全成功才出绿对号 |
+| `src/renderer/src/components/WorkflowCard.tsx` | 桌面端阶段完成判据同步收口，双端同构 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 新增已取消阶段绝不得出现绿色 CircleCheck 勾选断言 |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 桌面端同步新增已取消阶段断言 |
+| `docs/agents/ui.md` | 契约 374 补充阶段行状态机同源约束 |
+
+## 5. 验证
+
+- 定向测试：`npx vitest run mobile/src/components/TurnParts.workflowCard.test.tsx src/renderer/src/components/MessageItem.workflowCard.test.tsx`（2 文件 / 60 例全绿）。
+- **能红自检（可失败性，契约 203）**：
+  - 临时向移动端 `TurnParts.tsx` 还原旧逻辑（将 cancelled 计入 isPhaseDone）：`AssertionError: 已取消阶段绝不得出现绿色 CircleCheck 对号: expected SVGSVGElement to be null` 精准转红（退出码 1）。
+  - 恢复正确代码后重新执行全部绿灯通过。
+- 类型检查：`npm run typecheck:mobile` 0 错误；`npm run lint` 0 新增违规。
+- 按契约 417 未跑全量。
+
+## 6. 待用户实测
+
+1. 在移动端或桌面端打开包含取消任务的工作流卡片。
+2. 展开工作流，观察存在已取消（cancelled）子代理的阶段分类行（如 `W3 Synthesize`）。
+3. 验证阶段标题右侧胶囊：仅显示中性灰色文本（如「已取消 1」），**绝不再带有绿色的 `CircleCheck` 对号图标**；全成功的阶段（如「成功 4」）保持绿对号。

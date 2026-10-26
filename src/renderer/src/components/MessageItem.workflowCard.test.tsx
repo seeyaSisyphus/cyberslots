@@ -167,8 +167,9 @@ describe('桌面端动态工作流卡接线', () => {
     await act(async () => {
       root.render(<MessageItem msg={mk('in_progress')} sessionId="s" />);
     });
-    // 运行态：进度语义成立，分子就是已落地数（2/2），失败显式化不在卡头（成员行有红叹号）。
+    // 运行态：进度语义成立，分子就是已落地数（2/2），分母已含子代理总数故不得再重复拼「2 个子代理」。
     expect(host.textContent, '运行态必须显示进度 2/2').toContain('2/2');
+    expect(host.textContent, '运行态分母已含总数，不得重复显示「N 个子代理」').not.toContain('个子代理');
     expect(host.textContent, '运行态不得出终态结局词').not.toContain('成功');
 
     await act(async () => {
@@ -1190,6 +1191,68 @@ describe('桌面端动态工作流卡接线', () => {
       // 4. 步骤 3 为空阶段（0/0）：文字弱化呈现淡色
       const emptyBtn = phaseButtons[2]!;
       expect(emptyBtn.textContent).toContain('0/0');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('★ 桌面端工作流阶段行：已取消阶段左侧不得出现绿色 CircleCheck，胶囊如实显示「已取消 N」', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const wfMsg: UnifiedMessage = {
+      id: 'm-wf-desktop-cancel-phase',
+      turnId: 1,
+      kind: 'tool_call',
+      toolCallId: 'tu-wf-desktop-cancel-phase',
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'cancel-test',
+      status: 'canceled',
+      createdAt: 1,
+      content: {
+        workflow: {
+          name: 'cancel-test',
+          status: 'canceled',
+          phases: [
+            {
+              title: 'W2b Critique',
+              agents: [
+                { id: 'c1', label: 'critic-1', state: 'done' },
+                { id: 'c2', label: 'critic-2', state: 'done' },
+              ],
+            },
+            {
+              title: 'W3 Synthesize',
+              agents: [{ id: 's1', label: 'synth-1', state: 'cancelled' }],
+            },
+          ],
+          agentsTotal: 3,
+          agentsDone: 2,
+        },
+      },
+    };
+
+    try {
+      await act(async () => {
+        root.render(<MessageItem msg={wfMsg} sessionId="s" />);
+      });
+
+      const phaseButtons = host.querySelectorAll<HTMLButtonElement>('button.group\\/phase');
+      expect(phaseButtons.length).toBe(2);
+
+      // 阶段 1 全完成：左侧必须带有绿色 CircleCheck
+      const doneBtn = phaseButtons[0]!;
+      expect(doneBtn.textContent).toContain('W2b Critique');
+      expect(doneBtn.textContent).toContain('成功 2');
+      expect(doneBtn.firstElementChild?.querySelector('svg.text-ok\\/80'), '全成功阶段必须有绿色 CircleCheck').toBeTruthy();
+
+      // 阶段 2 已取消：左侧绝不得带有绿色 CircleCheck，右侧胶囊显示「已取消 1」
+      const cancelBtn = phaseButtons[1]!;
+      expect(cancelBtn.textContent).toContain('W3 Synthesize');
+      expect(cancelBtn.textContent).toContain('已取消 1');
+      expect(cancelBtn.firstElementChild?.querySelector('svg.text-ok\\/80'), '已取消阶段绝不得出现绿色 CircleCheck 对号').toBeNull();
     } finally {
       await act(async () => root.unmount());
       host.remove();
