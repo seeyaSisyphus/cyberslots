@@ -112,10 +112,19 @@ describe('UsageView 按模型自动合并', () => {
       .find((s) => s.textContent === name)
       ?.closest('div') as HTMLElement | undefined;
 
-  it('开启：卡头出现只读 chip，金额三分支（— / ≥ / 金额）', async () => {
+  it('开启：卡头出现只读 chip，悬浮 Tip 才显示口径；金额三分支（— / ≥ / 金额）', async () => {
     const container = await mount(<UsageView />);
     expect(container.textContent).toContain('已自动合并');
-    expect(container.textContent).toContain('按渠道 + 模型合并');
+    // 用户裁决 2026-10-26：卡头常驻说明文字不再显示，桌面端走项目 Tip（悬浮才出）。
+    expect(container.textContent).not.toContain('按渠道 + 模型合并');
+    const chip = Array.from(container.querySelectorAll('span')).find((s) => s.textContent === '已自动合并');
+    expect(chip).toBeTruthy();
+    await act(async () => {
+      chip!.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 10, clientY: 10 }));
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+    // Tip portal 到 document.body，不在用量面板容器内。
+    expect(document.body.textContent).toContain('按渠道 + 模型合并');
     // 行级三态（totals.costPartial=false，页面唯一的「≥」只能来自行级分支）。
     expect(rowOf(container, 'unpriced-model')?.textContent).toContain('—');
     expect(rowOf(container, 'mixed-model')?.textContent).toContain('≥');

@@ -100,6 +100,12 @@ describe('UsageStatsTab 自动合并只读状态', () => {
     });
     await renderTab();
     expect(host.textContent).toContain('已自动合并');
+    // 用户裁决 2026-10-26：卡头常驻说明文字不再显示，点击 chip 才出 tip。
+    expect(host.textContent).not.toContain('按渠道 + 模型合并');
+    const chip = Array.from(host.querySelectorAll('button')).find((b) => b.textContent === '已自动合并');
+    expect(chip).toBeTruthy();
+    await act(async () => chip!.click());
+    expect(host.textContent).toContain('按渠道 + 模型合并');
     // 行级三态（totals.costPartial=false，页面唯一的「≥」只能来自行级分支）。
     const rowOf = (name: string): HTMLElement | undefined =>
       Array.from(host.querySelectorAll('span'))

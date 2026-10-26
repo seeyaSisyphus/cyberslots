@@ -302,9 +302,9 @@ export default function UsageView(): JSX.Element | null {
                     </Tip>
                   )}
                 </div>
-                <span className="text-ui text-ink-faint">
-                  {t(usageGroupingEnabled ? 'usageAutoGroupedHint' : 'usageByModelHint')}
-                </span>
+                {!usageGroupingEnabled && (
+                  <span className="text-ui text-ink-faint">{t('usageByModelHint')}</span>
+                )}
               </div>
               <ModelBreakdown rows={data.byModel} lang={lang} />
             </div>

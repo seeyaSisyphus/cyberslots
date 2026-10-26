@@ -218,6 +218,17 @@ export default function UsageStatsTab(): JSX.Element {
   // 「自动合并」开关（桌面 SSOT 投影，手机只读）：进 load 依赖，否则 chip 已翻转
   // 而数据行要等 30s 轮询才重算，二者矛盾。
   const usageGroupingEnabled = settings?.usageGrouping?.enabled === true;
+  // 口径说明只在点击 chip 后出现（用户裁决 2026-10-26：卡头常驻提示会挤占标题行）。
+  const [groupingTipOpen, setGroupingTipOpen] = useState(false);
+  const groupingChipRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!groupingTipOpen) return;
+    const onPointerDown = (e: PointerEvent): void => {
+      if (!groupingChipRef.current?.contains(e.target as Node)) setGroupingTipOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [groupingTipOpen]);
   const engines = settings?.engineOrder ?? [];
   const [engine, setEngine] = useState<string>('all');
   const [range, setRange] = useState<RangePreset>('today');
@@ -437,18 +448,33 @@ export default function UsageStatsTab(): JSX.Element {
                 <div className="flex items-baseline gap-1.5 min-w-0">
                   <h2 className="text-[13px] font-semibold shrink-0" style={{ color: 'var(--ink)' }}>{t('usageByModel')}</h2>
                   {usageGroupingEnabled && (
-                    <span
-                      className="shrink-0 self-center rounded px-1.5 py-0.5 text-[10px]"
-                      style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                    >
-                      {t('usageAutoGrouped')}
-                      {/* 触屏无 hover：chip 不挂 title，语义走 sr-only（契约 430）。 */}
-                      <span className="sr-only">{t('usageAutoGroupedHint')}</span>
+                    <span className="relative shrink-0 self-center">
+                      <button
+                        ref={groupingChipRef}
+                        type="button"
+                        aria-expanded={groupingTipOpen}
+                        onClick={() => setGroupingTipOpen((v) => !v)}
+                        className="rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        {t('usageAutoGrouped')}
+                      </button>
+                      {groupingTipOpen && (
+                        <span
+                          role="tooltip"
+                          className="absolute left-0 top-full z-20 mt-1.5 block w-60 rounded-xl border p-2 text-[11px] leading-4 shadow-lg"
+                          style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+                        >
+                          {t('usageAutoGroupedHint')}
+                        </span>
+                      )}
                     </span>
                   )}
-                  <span className="text-[10.5px] truncate" style={{ color: 'var(--ink-faint)' }}>
-                    {t(usageGroupingEnabled ? 'usageAutoGroupedHint' : 'usageMergedByName')}
-                  </span>
+                  {!usageGroupingEnabled && (
+                    <span className="text-[10.5px] truncate" style={{ color: 'var(--ink-faint)' }}>
+                      {t('usageMergedByName')}
+                    </span>
+                  )}
                 </div>
                 <button
                   ref={sortBtnRef}
