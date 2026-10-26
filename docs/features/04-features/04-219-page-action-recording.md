@@ -78,8 +78,8 @@ if (on === active && mode === 'annotate') return true;
 | `press`（仅 Enter / Tab / Esc） | 普通打字 | 打字已并入 `fill` |
 | `navigate`（含 SPA 路由） | `scroll` | 路由跳转界定流程阶段；滚动是噪声 |
 
-- **双击合并**：单击延迟 240ms 上报；窗口内第二击撤销待发的 `click` 改判 `dblclick`。
-- **fill 封口三条件**：`blur` / `Enter` / 600ms 无输入，三者任一触发即合并为一步，取**最终值**。
+- **双击合并**：单击延迟 240ms 上报；只有**同元素**且第二击 `event.detail >= 2` 才撤销待发的 `click` 改判 `dblclick`；跨元素快速单击各记一步（2026-10-26 收口）。
+- **fill 封口**：`blur` / 后续语义动作（click/select/press）/ 600ms 无输入任一触发即合并为一步，取**最终值**；同一聚合窗内切换输入目标先兑现旧字段，点击 / Tab 等动作前先收口 fill，保持步骤因果顺序（2026-10-26 收口）。
 - **红线**：过滤必须发生在**页面侧**，原始事件流转给主进程再过滤是错的——既是性能问题，也是隐私问题（原始键盘流不该进主进程）。到达 binding 的量天然是每会话几十条，不需要批处理。
 
 ### 3.4 采集期就地脱敏（**安全核心**）
@@ -323,7 +323,36 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 11. 相关模块
+## 11. 录制动作因果顺序与双击判据收口（2026-10-26）
+
+对照 Playwright MCP 的 `browser_start_recording` / `browser_stop_recording` 与仓内现有录制链路后确认：页面录制主架构（注入层采集、主进程步骤 SSOT、复核交付）已经完整，不需要重写。缺口在**两个独立聚合窗的交互规则**：`fill` 600ms 与单击 240ms 各自有封口，却漏了动作交错时的先后关系；双击改判只按窗口时间，漏了目标元素身份与浏览器 `event.detail`。属**功能设计遗漏**，本次按最小改动收口。
+
+### 11.1 因果顺序
+
+- 点击、`select`、Enter/Tab/Escape 入账前先调用 `flushFill()`，避免 240ms 的 click 抢在 600ms 的 fill 前，或 Tab 的 press 抢在 fill 前。
+- 同一 600ms 窗内切换输入目标时，先兑现旧字段再开始新字段，避免前一字段整步被后一字段覆盖。
+- 待发单击遇到不同目标或 `detail < 2` 时先按单击兑现，再处理当前击。
+
+### 11.2 双击判据
+
+- 只有**同元素**且 `event.detail >= 2` 才撤销待发 `click` 并改判 `dblclick`；跨元素快速两次单击保持两步。
+- 首击已因 240ms 窗口超时入账时，后续 `detail >= 2` 仍按双击保留语义。
+- 停录时同步清空待点击元素引用，避免跨轮次误判与旧 DOM 引用残留。
+
+### 11.3 架构边界
+
+改动只落在 `src/main/webbrowser/annotationLayer.ts` 的页面侧聚合逻辑与对应测试，不新增依赖，不改 IPC、共享类型、主进程步骤 SSOT、交付格式或远程推流。
+
+### 11.4 验证与验收
+
+- 真实 `ANNOTATION_LAYER_SRC` 的 jsdom 测试新增 5 例：输入即点击、Tab、跨字段、跨元素单击、同元素真双击。
+- 新增用例在旧实现上 4 例精准转红；修复后 `src/main/webbrowser` 22 文件 430 例全绿，录制/交付定向 3 文件 40 例全绿。
+- `typecheck:web` / `typecheck:mobile` / `typecheck:tests` 通过；`git diff --check` 与契约同步检查通过。全仓 `typecheck` / `build` 仍被并发会话在途文件阻断，按契约 417 未跑全量。
+- **待用户实测**：输入后立即点击/Tab、快速切换字段、两个按钮快速各点一次、同一按钮真实双击；复核清单顺序和动作类型应与实际操作一致，敏感字段仍只显示脱敏内容。
+
+---
+
+## 12. 相关模块
 
 - [04-40 内置浏览器面板](04-40-builtin-browser-panel.md) —— 宿主面板与批注闭环（录制与其共享注入层）
 - [04-33 快捷键体系](04-33-keyboard-shortcuts.md) —— `Ctrl+Shift+E` 白名单键位

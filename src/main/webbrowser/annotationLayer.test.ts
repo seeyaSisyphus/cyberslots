@@ -182,3 +182,92 @@ describe('role 是行结构注入点', () => {
     expect(buildRecordingSelectionText([step('   ')], true)).toContain('## 1 click 「查询」');
   });
 });
+
+type ScriptedEvent = {
+  selector: string;
+  kind: 'click' | 'input' | 'keydown';
+  value?: string;
+  detail?: number;
+  key?: string;
+};
+
+/** 连续事件之间刻意不等聚合窗，复现真实「输入后立即点击/切换」的时序。 */
+async function recordScripted(events: ScriptedEvent[]): Promise<Step[]> {
+  const dom = new JSDOM(HTML, { runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window as unknown as Record<string, any>;
+  const got: { type?: string; step?: Step }[] = [];
+  w.__cyberAnnotateSend = (json: string): void => { got.push(JSON.parse(json)); };
+  w.eval(ANNOTATION_LAYER_SRC);
+  expect(w.__cyberAnnotate.setRecord(true, { lang: 'zh' })).toBe(true);
+  for (const event of events) {
+    const el = dom.window.document.querySelector(event.selector) as {
+      value: string;
+      dispatchEvent(e: unknown): void;
+    } | null;
+    expect(el, `夹具缺 ${event.selector}`).toBeTruthy();
+    if (event.kind === 'input') {
+      el!.value = event.value ?? '';
+      el!.dispatchEvent(new dom.window.Event('input', { bubbles: true, composed: true }));
+    } else if (event.kind === 'click') {
+      el!.dispatchEvent(new dom.window.MouseEvent('click', {
+        bubbles: true, composed: true, detail: event.detail ?? 1,
+      }));
+    } else {
+      el!.dispatchEvent(new dom.window.KeyboardEvent('keydown', {
+        bubbles: true, composed: true, key: event.key ?? '',
+      }));
+    }
+  }
+  await new Promise((r) => setTimeout(r, 750));
+  w.__cyberAnnotate.setRecord(false);
+  return got.filter((p) => p.type === 'record-step').map((p) => p.step!);
+}
+
+describe('录制动作因果顺序与双击判据', () => {
+  it('输入后立即点击：先收口 fill，再记录 click', async () => {
+    const steps = await recordScripted([
+      { selector: '#plain', kind: 'input', value: '先输入' },
+      { selector: '#panel [role="button"]', kind: 'click' },
+    ]);
+    expect(steps.map((s) => s.action)).toEqual(['fill', 'click']);
+    expect(steps[0]?.value).toBe('先输入');
+  });
+
+  it('Tab 离开输入框：fill 必须排在 press 之前', async () => {
+    const steps = await recordScripted([
+      { selector: '#plain', kind: 'input', value: '先输入' },
+      { selector: '#plain', kind: 'keydown', key: 'Tab' },
+    ]);
+    expect(steps.map((s) => s.action)).toEqual(['fill', 'press']);
+    expect(steps[1]?.value).toBe('Tab');
+  });
+
+  it('聚合窗内切换输入目标：前一字段不被后一字段覆盖', async () => {
+    const steps = await recordScripted([
+      { selector: '#plain', kind: 'input', value: '第一字段' },
+      { selector: '#pw', kind: 'input', value: 'hunter2' },
+    ]);
+    expect(steps.map((s) => s.action)).toEqual(['fill', 'fill']);
+    expect(steps[0]?.value).toBe('第一字段');
+    expect(steps[1]?.redacted).toBe(true);
+    expect(JSON.stringify(steps)).not.toContain('hunter2');
+  });
+
+  it('快速跨元素两次单击不得合并为双击', async () => {
+    const steps = await recordScripted([
+      { selector: '#plain', kind: 'click', detail: 1 },
+      { selector: '#panel [role="button"]', kind: 'click', detail: 1 },
+    ]);
+    expect(steps.map((s) => s.action)).toEqual(['click', 'click']);
+    expect(steps[0]?.selector).toBe('#plain');
+    expect(steps[1]?.selector).toBe('[role="button"][aria-label="提交订单"]');
+  });
+
+  it('同一元素 event.detail=2 仍合并为双击', async () => {
+    const steps = await recordScripted([
+      { selector: '#panel [role="button"]', kind: 'click', detail: 1 },
+      { selector: '#panel [role="button"]', kind: 'click', detail: 2 },
+    ]);
+    expect(steps.map((s) => s.action)).toEqual(['dblclick']);
+  });
+});

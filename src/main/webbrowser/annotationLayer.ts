@@ -871,8 +871,9 @@ export const ANNOTATION_LAYER_SRC = `
   let recElapsed = 0;       // 秒；暂停期间不累加
   let recBar = null;
   let recTimer = null;
-  let clickTimer = null;    // 单击延迟上报（窗口内第二击改判 dblclick）
+  let clickTimer = null;    // 单击延迟上报（窗口内同元素第二击改判 dblclick）
   let clickBase = null;
+  let clickEl = null;       // 双击必须与首击同目标；跨元素快速单击仍是两步
   let fillEl = null;        // fill 聚合目标（同一输入框连续输入合并为一步）
   let fillValue = '';
   let fillSensitive = false;
@@ -1003,7 +1004,7 @@ export const ANNOTATION_LAYER_SRC = `
     return true;
   }
 
-  /** fill 封口：blur / Enter / 600ms 无输入 三者任一触发，取**最终值**。 */
+  /** fill 封口：blur / 后续语义动作 / 600ms 无输入，取**最终值**并保持因果顺序。 */
   function flushFill() {
     if (fillTimer) { clearTimeout(fillTimer); fillTimer = null; }
     if (!fillEl) return false;
@@ -1021,6 +1022,7 @@ export const ANNOTATION_LAYER_SRC = `
     clickTimer = null;
     const base = clickBase;
     clickBase = null;
+    clickEl = null;
     return reportStep(base || {}, 'click');
   }
 
@@ -1029,20 +1031,32 @@ export const ANNOTATION_LAYER_SRC = `
     const path = e.composedPath ? e.composedPath() : [];
     const el = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
     if (!el) return;
+    // 点击发生在输入之后：不能让 240ms 的 click 抢在 600ms 的 fill 前入账。
+    flushFill();
+    // 不同目标或 detail=1 的快速点击都是独立单击，先兑现前一步再处理当前击。
+    if (clickTimer && (e.detail < 2 || clickEl !== el)) flushPendingClick();
     if (clickTimer) {
-      // 窗口内第二击：撤销待发的 click，改判 dblclick（页面侧已合并，主进程无需回改）
+      // 同元素第二击：撤销待发的 click，改判 dblclick（页面侧已合并，主进程无需回改）。
       clearTimeout(clickTimer);
       clickTimer = null;
       const base = clickBase;
       clickBase = null;
+      clickEl = null;
       reportStep(base || {}, 'dblclick');
       return;
     }
+    // 首击已因较慢双击超时而入账时，仍按浏览器 detail 保留这次双击语义。
+    if (e.detail >= 2) {
+      reportStep(recordBase(el, e), 'dblclick');
+      return;
+    }
+    clickEl = el;
     clickBase = recordBase(el, e);
     clickTimer = setTimeout(() => {
       clickTimer = null;
       const base = clickBase;
       clickBase = null;
+      clickEl = null;
       reportStep(base || {}, 'click');
     }, 240);
   }
@@ -1051,6 +1065,8 @@ export const ANNOTATION_LAYER_SRC = `
     if (!recording || recPaused || inOwnUi(e)) return;
     const el = e.target;
     if (!el || el.nodeType !== 1 || !isEditableField(el)) return;
+    // 聚焦/脚本切换目标可能不产生 focusout；先兑现旧字段，绝不能被新字段覆盖。
+    if (fillEl && fillEl !== el) flushFill();
     const sens = isSensitiveField(el);
     fillEl = el;
     fillSensitive = sens;
@@ -1070,6 +1086,7 @@ export const ANNOTATION_LAYER_SRC = `
       const opt = el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
       if (opt) label = opt.label || opt.textContent || '';
     } catch { /* 选项读取失败按空值上报 */ }
+    flushFill();
     reportStep(recordBase(el, e), 'select', { value: String(label).trim().slice(0, 80) });
   }
 
@@ -1090,7 +1107,8 @@ export const ANNOTATION_LAYER_SRC = `
     if (!recording || recPaused || inOwnUi(e)) return;
     const k = e.key;
     if (k !== 'Enter' && k !== 'Tab' && k !== 'Escape') return; // 普通打字已并入 fill
-    if (k === 'Enter') flushFill(); // Enter 即提交：先收口 fill，再记按键
+    // Enter/Tab/Escape 都发生在既有输入之后；Tab 的 keydown 又先于 focusout。
+    flushFill();
     const el = e.target && e.target.nodeType === 1 ? e.target : null;
     reportStep(el ? recordBase(el, null) : {}, 'press', { value: k });
   }
@@ -1205,6 +1223,7 @@ export const ANNOTATION_LAYER_SRC = `
     recording = false;
     if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
     clickBase = null;
+    clickEl = null;
     if (fillTimer) { clearTimeout(fillTimer); fillTimer = null; }
     fillEl = null; fillValue = ''; fillSensitive = false;
     clearInterval(recTimer);
